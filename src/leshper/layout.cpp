@@ -1386,6 +1386,7 @@ void lay_out(cluster_pool& pool, const layout_input& in, layout& made) {
 	made.popup_rect = rect{};
 	made.doc_rect = rect{};
 	made.prompt_marks.clear();
+	made.prompt_marks.aid = in.mark_aid;
 	made.screen.resize(0, 0);
 	made.screen.cursor() = cursor_placement{};
 	for (std::uint8_t i = 0; i < made.panel_count; ++i) {

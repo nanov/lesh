@@ -332,6 +332,9 @@ struct layout_input {
 	// (`layout::prompt_marks`). False - the default, and every frame a
 	// terminal without the integration paints - records nothing.
 	bool semantic_marks = false;
+	// The A mark's `aid` (the shell's pid in decimal), borrowed into
+	// `layout::prompt_marks`. Empty writes none.
+	std::string_view mark_aid{};
 };
 
 // The state's own half of the input, so the loop does not restate it and cannot

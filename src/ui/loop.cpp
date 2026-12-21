@@ -825,6 +825,10 @@ void event_loop::enter_read() {
 	// THE TERMINAL INTEGRATION (#405): a terminal this loop manages, and one
 	// that is a terminal - never a pipe a test drives.
 	_integrate = _options.manage_terminal && _fds.output >= 0 && _terminal.is_terminal();
+	// The marks' `aid`: this shell's pid, the process that paints the prompt.
+	_aid.clear();
+	if (_integrate)
+		_aid.append(tl::decimal{static_cast<long long>(::getpid())}.view());
 	begin_prompt_integration();
 	_needs_render = true;
 }
@@ -837,7 +841,8 @@ void event_loop::begin_prompt_integration() {
 	// D for the command the last prompt ran - bare when it ran none - and
 	// nothing before the first prompt, which follows no command.
 	if (want.marks && _prompted)
-		terminal_integration::append_command_end(_integration_owed, _command_ran, _command_status);
+		terminal_integration::append_command_end(_integration_owed, _command_ran, _command_status,
+		                                           std::string_view{_aid.data(), _aid.size()});
 	_command_ran = false;
 	_prompted = true;
 	if (want.cwd)
@@ -2240,6 +2245,7 @@ void event_loop::render() {
 	// THE SEMANTIC PROMPT MARKS (#405): where OSC 133 A, P and B go.
 	const bool marking = _integrate && _options.terminal.marks;
 	in.semantic_marks = marking;
+	in.mark_aid = std::string_view{_aid.data(), _aid.size()};
 	in.width = _options.width;
 	in.prompt_pen = _options.prompt_pen;
 	in.text_pen = _options.text_pen;

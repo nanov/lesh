@@ -6767,10 +6767,11 @@ TEST(UiPtyBindkey, BindkeyMinusVIsViModeAndTheListingSaysSo) {
 
 namespace {
 
-constexpr std::string_view kMarkA = "\x1b]133;A;cl=line\a";
+// A prompt start up to its `aid`, which is the shell's pid.
+constexpr std::string_view kMarkA = "\x1b]133;P;k=i\a\x1b]133;A;redraw=last;cl=line;aid=";
 constexpr std::string_view kMarkP = "\x1b]133;P;k=s\a";
 constexpr std::string_view kMarkB = "\x1b]133;B\a";
-constexpr std::string_view kMarkC = "\x1b]133;C\a";
+constexpr std::string_view kMarkC = "\x1b]133;C;\a";
 
 // Whether `needles` appear in `wire` in this order, each after the last, from
 // `from` on; the answer is where the last one ends, or npos.
@@ -6824,6 +6825,11 @@ TEST(UiPtyExecution, TheMarksWrapEachPromptAndEachCommandInBothModes) {
 		EXPECT_NE(in_order(shell.seen(), {kMarkA, kPrompt, kMarkB}), std::string::npos)
 			<< mode_name(execution) << ": saw: " << shell.seen();
 		EXPECT_EQ(shell.count_of("\x1b]133;D"), 0u) << mode_name(execution);
+		// A's and D's `aid` is the shell's own pid.
+		const std::string aid = std::to_string(shell.child());
+		const std::string mark_a = std::string{kMarkA} + aid + "\a";
+		EXPECT_NE(shell.seen().find(mark_a), std::string::npos)
+			<< mode_name(execution) << ": saw: " << shell.seen();
 
 		// C after the Enter's newline and before the output; D with the status
 		// before the next prompt's A.
@@ -6832,13 +6838,14 @@ TEST(UiPtyExecution, TheMarksWrapEachPromptAndEachCommandInBothModes) {
 		ASSERT_TRUE(shell.wait_for(kMarkB, 2)) << mode_name(execution) << ": saw: " << shell.seen();
 		const std::string newline_c = std::string{"\r\n"} + std::string{kMarkC};
 		EXPECT_NE(in_order(shell.seen(),
-		                   {newline_c, "ran-42", "\x1b]133;D;0\a", kMarkA, kPrompt, kMarkB}, before),
+		                   {newline_c, "ran-42", "\x1b]133;D;0;aid=" + aid + "\a", mark_a, kPrompt, kMarkB},
+		                   before),
 		          std::string::npos)
 			<< mode_name(execution) << ": saw: " << shell.seen();
 
 		// A failing command's D carries its status.
 		shell.type("false\r");
-		ASSERT_TRUE(shell.wait_for("\x1b]133;D;1\a"))
+		ASSERT_TRUE(shell.wait_for("\x1b]133;D;1;aid=" + aid + "\a"))
 			<< mode_name(execution) << ": saw: " << shell.seen();
 		ASSERT_TRUE(shell.wait_for(kMarkB, 3)) << mode_name(execution);
 

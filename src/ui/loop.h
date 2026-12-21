@@ -1533,7 +1533,8 @@ private:
 	// frame's write leads with. `_command_ran`/`_command_status`: whether a C
 	// went out since the last prompt, and the status its D reports.
 	// `_cursor_shape`: the DECSCUSR number last written, 0 for the terminal's
-	// default. `_hostname`: `gethostname`, once.
+	// default. `_hostname`: `gethostname`, once. `_aid`: the pid every OSC 133
+	// A and D carries, set at the read entry.
 	bool _integrate = false;
 	bool _prompted = false;
 	bool _command_ran = false;
@@ -1542,6 +1543,7 @@ private:
 	tl::small_string _integration_owed;
 	tl::small_string _accept_bytes;
 	tl::small_string _hostname;
+	tl::small_string _aid;
 	// `bind -x` (#186): the console and what a function left in it.
 	buffer_console _editor_console;
 	tl::small_string _function_text;

@@ -27,17 +27,25 @@
 namespace lesh::leshper {
 
 enum class semantic_mark_kind : std::uint8_t {
-	prompt_start,         // OSC 133;A;cl=line - the prompt's first cell
+	prompt_start,         // OSC 133;P;k=i then OSC 133;A;redraw=last;cl=line;aid=PID
 	prompt_continuation,  // OSC 133;P;k=s - a later line of the prompt, or a PS2 line
 	input_start,          // OSC 133;B - the first cell after a prompt
 };
 
-// The bytes of each mark. BEL-terminated, as Ghostty's own zsh integration
-// writes them; `cl=line` lets a click on the input line move the cursor.
+// The bytes of each mark, BEL-terminated, in the form Ghostty's bash
+// integration writes them. A prompt start is two sequences: `P;k=i` names the
+// line the input is typed on, then A carries `redraw=last` (the terminal may
+// clear the prompt's last line on a resize, since the shell repaints it),
+// `cl=line` (a click on the input line moves the cursor) and `aid=` the
+// shell's pid, which `semantic_marks::aid` holds as text. A prompt start's
+// bytes are the head, the aid and the tail; with no aid the A carries none.
+inline constexpr std::string_view prompt_start_head = "\x1b]133;P;k=i\a\x1b]133;A;redraw=last;cl=line";
+inline constexpr std::string_view aid_key = ";aid=";
+
 [[nodiscard]] constexpr std::string_view semantic_mark_bytes(semantic_mark_kind kind) noexcept {
 	switch (kind) {
 		case semantic_mark_kind::prompt_start:
-			return "\x1b]133;A;cl=line\a";
+			return prompt_start_head;  // then `;aid=PID` and BEL: see the blitter
 		case semantic_mark_kind::prompt_continuation:
 			return "\x1b]133;P;k=s\a";
 		case semantic_mark_kind::input_start:
@@ -59,6 +67,9 @@ struct semantic_marks {
 	static constexpr std::size_t most = 32;
 	std::array<semantic_mark, most> at{};
 	std::uint8_t count = 0;
+	// The A mark's `aid`: the shell's pid in decimal, from
+	// `layout_input::mark_aid`. Borrowed; empty writes no `aid=`.
+	std::string_view aid{};
 
 	void add(std::uint16_t row, std::uint16_t column, semantic_mark_kind kind) noexcept {
 		if (count < most)
@@ -79,6 +90,9 @@ struct semantic_marks {
 		const std::uint8_t held = a.count;
 		a.count = b.count;
 		b.count = held;
+		const std::string_view aid = a.aid;
+		a.aid = b.aid;
+		b.aid = aid;
 	}
 
 	friend bool operator==(const semantic_marks& a, const semantic_marks& b) noexcept {

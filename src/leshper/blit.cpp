@@ -633,7 +633,15 @@ void blitter::emit(const surface* previous, const cursor_placement* from,
 	const auto marks_before = [&](std::uint16_t row, std::uint16_t column) {
 		while (next_mark < mark_count && marks->at[next_mark].row == row
 		       && marks->at[next_mark].column <= column) {
-			out.append(semantic_mark_bytes(marks->at[next_mark].kind));
+			const semantic_mark_kind kind = marks->at[next_mark].kind;
+			out.append(semantic_mark_bytes(kind));
+			if (kind == semantic_mark_kind::prompt_start) {
+				if (!marks->aid.empty()) {
+					out.append(aid_key);
+					out.append(marks->aid);
+				}
+				out.push_back('\a');
+			}
 			++next_mark;
 		}
 	};

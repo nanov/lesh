@@ -128,7 +128,7 @@ TEST(LeshperSemanticMarks, ARepaintWritesEachMarkBeforeItsCell) {
 	lesh::tl::small_string out;
 	blit.paint_into(made.screen, out, &made.prompt_marks);
 	EXPECT_EQ(text_of(out),
-	          "\x1b]133;A;cl=line\a$ \x1b]133;B\als\x1b[K\r\x1b[1B"
+	          "\x1b]133;P;k=i\a\x1b]133;A;redraw=last;cl=line\a$ \x1b]133;B\als\x1b[K\r\x1b[1B"
 	          "\x1b]133;P;k=s\a> \x1b]133;B\ax\x1b[K");
 }
 
@@ -142,7 +142,22 @@ TEST(LeshperSemanticMarks, AnEmptyInputStillGetsItsB) {
 	blit.paint_into(made.screen, out, &made.prompt_marks);
 	// The blank tail is erased first, then B at the cell after the prompt -
 	// where the cursor is placed anyway, so the move costs nothing extra.
-	EXPECT_EQ(text_of(out), "\x1b]133;A;cl=line\a$\x1b[K\r\x1b[2C\x1b]133;B\a");
+	EXPECT_EQ(text_of(out), "\x1b]133;P;k=i\a\x1b]133;A;redraw=last;cl=line\a$\x1b[K\r\x1b[2C\x1b]133;B\a");
+}
+
+TEST(LeshperSemanticMarks, ThePromptStartCarriesTheAid) {
+	cluster_pool pool;
+	layout_input in = marked(20, 4);
+	in.prompt = "$ ";
+	in.buffer = "ls";
+	in.cursor = position::from_byte_offset(2);
+	in.mark_aid = "4242";
+	const layout made = lay_out(pool, in);
+	const blitter blit{pool};
+	lesh::tl::small_string out;
+	blit.paint_into(made.screen, out, &made.prompt_marks);
+	EXPECT_EQ(text_of(out),
+	          "\x1b]133;P;k=i\a\x1b]133;A;redraw=last;cl=line;aid=4242\a$ \x1b]133;B\als\x1b[K");
 }
 
 TEST(LeshperSemanticMarks, ADiffWritesNoMark) {
@@ -184,9 +199,11 @@ TEST(LeshperSemanticMarks, WithoutMarksARepaintIsTheSameBytesAsBefore) {
 TEST(UiTerminalIntegration, CommandStartAndEnd) {
 	lesh::tl::small_string out;
 	integration::append_command_start(out);
-	integration::append_command_end(out, true, 127);
-	integration::append_command_end(out, false, 3);
-	EXPECT_EQ(text_of(out), "\x1b]133;C\a\x1b]133;D;127\a\x1b]133;D\a");
+	integration::append_command_end(out, true, 127, "4242");
+	integration::append_command_end(out, true, 0);
+	integration::append_command_end(out, false, 3, "4242");
+	EXPECT_EQ(text_of(out),
+	          "\x1b]133;C;\a\x1b]133;D;127;aid=4242\a\x1b]133;D;0\a\x1b]133;D\a");
 }
 
 TEST(UiTerminalIntegration, TheCwdIsAFileUrlWithItsPathEncoded) {

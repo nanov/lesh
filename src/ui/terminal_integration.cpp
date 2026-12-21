@@ -61,15 +61,19 @@ void append_clean(tl::small_string& out, std::string_view text, std::size_t room
 
 } // namespace
 
-void append_command_start(tl::small_string& out) { out.append("\x1b]133;C\a"); }
+void append_command_start(tl::small_string& out) { out.append("\x1b]133;C;\a"); }
 
-void append_command_end(tl::small_string& out, bool ran, int status) {
+void append_command_end(tl::small_string& out, bool ran, int status, std::string_view aid) {
 	if (!ran) {
 		out.append("\x1b]133;D\a");
 		return;
 	}
 	out.append("\x1b]133;D;");
 	out.append(tl::decimal{status}.view());
+	if (!aid.empty()) {
+		out.append(";aid=");
+		out.append(aid);
+	}
 	out.push_back('\a');
 }
 

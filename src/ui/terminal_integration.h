@@ -4,14 +4,19 @@
 // (ui/loop.cpp); this file decides what, and appends it to a buffer the loop
 // was going to write anyway, so no mark costs a write of its own.
 //
-// THE CONTRACT is Ghostty's zsh integration, which Rex and Nex inherit by
-// embedding libghostty, and which kitty and WezTerm read too:
+// THE CONTRACT is Ghostty's bash integration, the richer of its two (Rex and
+// Nex inherit it by embedding libghostty; kitty and WezTerm read it too):
 //
-//   OSC 133;A;cl=line   the prompt starts        (leshper/semantic_marks.h,
-//   OSC 133;P;k=s       a later prompt line       written among the frame's
-//   OSC 133;B           the input starts          cells by the blitter)
-//   OSC 133;C           a command starts: after accept, before it runs
-//   OSC 133;D[;status]  it finished; bare when nothing ran
+//   OSC 133;P;k=i       the input line            (leshper/semantic_marks.h,
+//   OSC 133;A;redraw=last;cl=line;aid=PID          written among the frame's
+//                       the prompt starts          cells by the blitter)
+//   OSC 133;P;k=s       a later prompt line, a PS2 line
+//   OSC 133;B           the input starts
+//   OSC 133;C;          a command starts: after accept, before it runs
+//   OSC 133;D;status;aid=PID   it finished; a bare D when nothing ran
+//
+// `aid` is the shell's pid, so a terminal can tell a nested lesh's prompts
+// from its parent's.
 //   OSC 7;file://HOST/PATH   the working directory
 //   OSC 2;TEXT          the title
 //   CSI n q             the cursor's shape (DECSCUSR)
@@ -28,12 +33,13 @@
 
 namespace lesh::ui::terminal_integration {
 
-// OSC 133;C.
+// OSC 133;C; - with the trailing `;`, as Ghostty's bash integration writes it.
 void append_command_start(tl::small_string& out);
 
-// OSC 133;D;status, or a bare OSC 133;D when no command ran since the last
-// prompt (an empty line, a Ctrl-C at the prompt, the first prompt).
-void append_command_end(tl::small_string& out, bool ran, int status);
+// OSC 133;D;status;aid=AID (no `aid=` when `aid` is empty), or a bare
+// OSC 133;D when no command ran since the last prompt (an empty line, a
+// Ctrl-C at the prompt): with no status there is no command to tag.
+void append_command_end(tl::small_string& out, bool ran, int status, std::string_view aid = {});
 
 // OSC 7 in the `file://` form: `file://` HOST PATH, the path percent-encoded
 // (RFC 8089) and the host's and path's control bytes dropped.
