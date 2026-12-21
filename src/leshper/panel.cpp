@@ -110,8 +110,11 @@ void clip_fill(surface& into, const rect& clip, std::uint16_t row, std::uint16_t
 		return;
 	const int begin = std::max<int>(from, clip.column);
 	const int end = std::min({static_cast<int>(to), clip.right(), static_cast<int>(into.columns())});
+	if (begin >= end)
+		return;
+	cell* const line = into.touch_run(row, static_cast<std::uint16_t>(begin), static_cast<std::uint16_t>(end));
 	for (int c = begin; c < end; ++c) {
-		cell& one = into.at(row, static_cast<std::uint16_t>(c));
+		cell& one = line[c];
 		one = blank_cell;
 		one.pen = pen;
 	}
@@ -2176,11 +2179,13 @@ void composite(surface& into, const surface& from, const rect& at, const rect& c
 		const auto source_row = static_cast<std::uint16_t>(r - at.row);
 		if (source_row >= from.rows())
 			break;
-		for (std::uint16_t c = target.column; c < target.right(); ++c) {
-			const auto source_column = static_cast<std::uint16_t>(c - at.column);
-			if (source_column >= from.columns())
-				break;
-			into.at(r, c) = from.at(source_row, source_column);
+		// The run that has a source column, copied under one touch mark.
+		const int stop = std::min<int>(target.right(), at.column + from.columns());
+		if (stop > target.column) {
+			cell* const line = into.touch_run(r, target.column, static_cast<std::uint16_t>(stop));
+			const cell* const source = &from.at(source_row, 0);
+			for (int c = target.column; c < stop; ++c)
+				line[c] = source[c - at.column];
 		}
 		if (!repair_edges)
 			continue;
