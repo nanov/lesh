@@ -570,6 +570,24 @@ TEST_F(ExecutorTest, TheSavedCopyIsOutOfReachOfALaterRedirection) {
 	std::remove(path.c_str());
 }
 
+TEST_F(ExecutorTest, APutBackFdKeepsItsCloseOnExecFlag) {
+	// dup2 clears FD_CLOEXEC on the fd it writes, so the restore made a
+	// descriptor the process keeps for itself inheritable: every command run
+	// after `{ :; } 5>&2` held it. In this binary those were the git prompt
+	// cache's watched directories, found open in a `more` eight hours old.
+	const int keep = ::fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, 5);
+	const int plain = ::fcntl(STDERR_FILENO, F_DUPFD, keep + 1);
+	ASSERT_GE(keep, 5);
+	ASSERT_GT(plain, keep);
+	const std::string script = "{ :; } " + std::to_string(keep) + ">&2 " +
+	                           std::to_string(plain) + ">&2";
+	EXPECT_EQ(run(script), 0);
+	EXPECT_EQ(::fcntl(keep, F_GETFD) & FD_CLOEXEC, FD_CLOEXEC);
+	EXPECT_EQ(::fcntl(plain, F_GETFD) & FD_CLOEXEC, 0);
+	::close(keep);
+	::close(plain);
+}
+
 TEST_F(ExecutorTest, ARedirectionFailureReportsTwo) {
 	state.install_emulation({emulation::sh, true});  // POSIX's answer
 	// dash answers 2 in every position; lesh answered 1, which is also what a
