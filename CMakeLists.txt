@@ -980,6 +980,7 @@ add_executable(lesh_tests
 	tests/unit/args_tests.cpp
 	tests/unit/executor_tests.cpp
 	tests/unit/spawn_tests.cpp
+	tests/unit/pipeline_lane_tests.cpp
 	tests/unit/script_host_tests.cpp
 	tests/unit/environment_tests.cpp
 	tests/unit/file_palette_tests.cpp

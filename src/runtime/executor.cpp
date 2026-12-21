@@ -5436,6 +5436,14 @@ tree_walking_executor::spawn_without_fork(tl::arena_array<char*>& argv, const sp
 	// none of the shell's spares - which is what the forked child, holding no
 	// spares at all, saw.
 	tl::arena_array<saved_fd> saved{_pool, 4};
+	// A pipeline stage's read end goes onto fd 0 the same way (never-fork phase
+	// 1): before the stage's own redirections, as the forked stage's dup2 was.
+	if (ctx.input_fd != STDIN_FILENO) {
+		if (!save_fd(STDIN_FILENO, &saved) || ::dup2(ctx.input_fd, STDIN_FILENO) == -1) {
+			restore_fds(saved);
+			return {.pid = 0, .status = 1};
+		}
+	}
 	// A `$( )`'s capture pipe goes onto fd 1 FIRST, and the command's own
 	// redirections after it, which is the order the forked substitution had: its
 	// `dup2` onto fd 1 came before the command was even read, so `2>&1` names
@@ -5496,8 +5504,15 @@ tree_walking_executor::spawn_without_fork(tl::arena_array<char*>& argv, const sp
 	// Reported with the redirections still in place, as the child reported it:
 	// `nosuch 2>/dev/null` says nothing in either lane.
 	spawned result{.pid = pid};
-	if (failure != 0)
+	// No process to spare is the fork lane's failed fork, not the command's:
+	// reported as `fork:` with no pid, which a caller answers 1 and a pipeline
+	// takes as a stage that could not start (#268).
+	if (failure == EAGAIN) [[unlikely]] {
+		report("fork: %s", std::strerror(failure));
+		result = {.pid = -1, .status = 1};
+	} else if (failure != 0) {
 		result = {.pid = 0, .status = report_exec_failure(argv[0], failure)};
+	}
 	restore_fds(saved);
 	return result;
 }
@@ -8382,9 +8397,345 @@ int tree_walking_executor::run_last_stage_in_shell(const tree& t, node_index sta
 	return status;
 }
 
+namespace {
+
+// A pipe whose two ends no command inherits except where a dup2 puts one.
+bool pipe_cloexec(int (&fds)[2]) noexcept {
+	if (::pipe(fds) == -1)
+		return false;
+	(void)::fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+	(void)::fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+	return true;
+}
+
+void close_if_open(int& fd) noexcept {
+	if (fd >= 0)
+		(void)::close(fd);
+	fd = -1;
+}
+
+} // namespace
+
+// Whether the pipeline lane can take stage `stage` (index `i` of `count`)
+// before anything is expanded: one simple command whose words, assignments and
+// redirection operands leave nothing behind when the shell expands them, so
+// expanding them here rather than in a forked stage (#50) cannot be told apart.
+bool tree_walking_executor::stage_fits_lane(const tree& t, node_index stage, uint32_t i,
+                                            uint32_t count) const {
+	const node& self = t[stage];
+	if (self.kind != node_kind::simple_command || self.children_count == 0)
+		return false;
+	const bool nounset = _state.opts().error_on_unset;
+	const bool multios = _state.opts().on(zsh_opt::opt::multios);
+	for (uint32_t k = 0; k < self.children_count; ++k) {
+		const node& child = t[t.child_of(self, k)];
+		switch (child.kind) {
+			case node_kind::word:
+			case node_kind::assignment:
+				if ((t.token_at(child.first_token).flags & syntax::flag_process_sub) != 0 ||
+				    !expands_without_effects(t.text_of(child), nounset) ||
+				    may_fail_to_match(t.text_of(child)))
+					return false;
+				break;
+			case node_kind::redirect:
+			case node_kind::here_doc: {
+				// Under multios a stage's pipe is one more target of its own
+				// redirection of that fd (#353): `echo hi >a | cat` writes both.
+				// The spawn applies the redirection in the shell, which knows no
+				// stage pipes, so such a stage keeps its fork.
+				if (!multios)
+					break;
+				const int fd = child.kind == node_kind::here_doc
+				                   ? static_cast<int>(t.here_doc_at(child.aux).fd)
+				               : child.aux == 0xFFFFFFFFu
+				                   ? default_fd_for(syntax::redirect_operator(t, child).kind)
+				                   : static_cast<int>(child.aux);
+				if ((fd == STDIN_FILENO && i > 0) || (fd == STDOUT_FILENO && i + 1 < count))
+					return false;
+			} break;
+			default:
+				return false;
+		}
+	}
+	return true;
+}
+
+// THE PIPELINE LANE (never-fork phase 1, docs/research/never-fork.md section 8).
+// A pipeline whose every stage is an external command or a #291-pure builtin
+// runs with no fork: each external is spawned by the shell with its pipe ends
+// on fds 0 and 1, and a pure builtin runs right here into an output_sink, its
+// bytes fed to the next stage the way #352 feeds a here-string. `capture` is a
+// `$( )` whose whole body is this pipeline: the last stage writes into it.
+//
+// Decided in full BEFORE anything runs - every stage expanded and classified -
+// so a refusal (kLaneRefused) leaves nothing behind and the caller takes the
+// fork path. LESH_SPAWN=fork refuses everything.
+//
+// What a buffered pure stage changes (section 6.2, owner decision 1): it is
+// done before the next stage starts, so its stderr comes first, and a reader
+// that leaves early cannot make it 141. Over 64 KiB of output it is fed by a
+// forked writer instead, which is today's process and today's SIGPIPE.
+int tree_walking_executor::run_pipeline_without_fork(const tree& t, node_index n,
+                                                     tl::arena_array<char>* capture) {
+	if (!_state.spawns_without_fork() || !_process_subs.empty())
+		return kLaneRefused;
+	// A terminal to hand over, or groups to form, is phase 8's. A `$( )`'s
+	// subshell had neither: it dropped the tty and stayed in the shell's group.
+	if (capture == nullptr && (_state.tty_fd() >= 0 || _state.forms_process_groups()))
+		return kLaneRefused;
+	// `set -x` traces each stage through PS4, which may expand anything, in the
+	// stage's process; `set -n` runs nothing.
+	if (_state.opts().trace || (_state.opts().no_exec && !_state.interactive()))
+		return kLaneRefused;
+	if (_state.lookup_function("command_not_found_handler") != nullptr) [[unlikely]]
+		return kLaneRefused;
+	const node& self = t[n];
+	const uint32_t count = self.children_count;
+	for (uint32_t i = 0; i < count; ++i)
+		if (!stage_fits_lane(t, t.child_of(self, i), i, count))
+			return kLaneRefused;
+	// A closed fd 0 or 1 would be where pipe(2) puts a stage's end.
+	if (::fcntl(STDIN_FILENO, F_GETFD) == -1 || ::fcntl(STDOUT_FILENO, F_GETFD) == -1)
+		return kLaneRefused;
+
+	// EXPANDED AND CLASSIFIED, every stage, into one argv run: stage i's words
+	// start at stages[i].argv_at and end at a null.
+	struct lane_stage {
+		uint32_t argv_at;
+		uint32_t assign_at;
+		uint32_t assign_end;
+		bool pure;
+	};
+	tl::arena_blocks blocks{_pool};
+	tl::arena_array<char*> words{_pool, 16};
+	const operand_scope operands_of_these_commands{_state, words};
+	tl::arena_array<std::string_view> assigns{_pool, 4};
+	tl::arena_array<lane_stage> stages{_pool, count};
+	_expansion_error = false;
+	for (uint32_t i = 0; i < count; ++i) {
+		const node_index stage = t.child_of(self, i);
+		const auto at = static_cast<uint32_t>(words.size());
+		const auto assign_at = static_cast<uint32_t>(assigns.size());
+		// Nothing can fail to expand, after stage_fits_lane. No name means the
+		// stage assigns or redirects with no command: the subshell's.
+		if (!build_argv(t, stage, words, blocks, &assigns) || _expansion_error ||
+		    _saw_extended_assignment || words.size() == at || words[at] == nullptr)
+			return kLaneRefused;
+		const char* name = words[at];
+		const bool redirected = has_redirections(t, stage);
+		const auto assign_end = static_cast<uint32_t>(assigns.size());
+		if (_state.has_function(name))
+			return kLaneRefused;
+		bool pure = false;
+		if (classify_builtin(_state, name) != builtin_kind::none) {
+			// The #291 list, with no prefix and no redirection.
+			if (redirected || assign_end != assign_at || !builtin_fits_capture(&words[at]))
+				return kLaneRefused;
+			pure = true;
+		} else {
+			for (uint32_t a = assign_at; a < assign_end; ++a) {
+				const size_t eq = assigns[a].find('=');
+				if (eq == std::string_view::npos || _state.is_readonly(assigns[a].substr(0, eq)))
+					return kLaneRefused;
+			}
+			if (redirected && !redirections_fit_spawn(t, stage))
+				return kLaneRefused;
+		}
+		stages.push({.argv_at = at, .assign_at = assign_at, .assign_end = assign_end, .pure = pure});
+	}
+	++_pipelines_without_fork;
+
+	// Under lastpipe (#399) the last stage is the shell's own in both lanes when
+	// #399 says so; it runs through #399's runner, here as there.
+	const bool shell_runs_last = capture == nullptr && _state.opts().on(zsh_opt::opt::lastpipe) &&
+	                             last_stage_in_shell(t, t.child_of(self, count - 1));
+
+	int capture_pipe[2] = {-1, -1};
+	if (capture != nullptr && !stages[count - 1].pure && !pipe_cloexec(capture_pipe)) {
+		report("pipe: %s", std::strerror(errno));
+		return 1;
+	}
+
+	// Per stage: the pid to wait for, or 0 with the status already known.
+	tl::arena_array<pid_t> pids{_pool, count};
+	tl::arena_array<int> statuses{_pool, count};
+	int input = -1;  // the read end the next stage gets; -1 is the shell's fd 0
+	bool launch_failed = false;
+	constexpr size_t kPureStageCap = 64 * 1024;  // owner decision 1
+
+	for (uint32_t i = 0; i < count; ++i) {
+		const bool is_last = i + 1 == count;
+		const node_index stage = t.child_of(self, i);
+		const lane_stage& s = stages[i];
+		char** const argv = words.data() + s.argv_at;
+
+		if (is_last && shell_runs_last) {
+			const int status = run_last_stage_in_shell(t, stage, input);
+			input = -1;
+			pids.push(0);
+			statuses.push(status);
+			break;
+		}
+
+		if (s.pure) {
+			const bool to_stdout = is_last && capture == nullptr;
+			_capture_text.clear();
+			if (!to_stdout)
+				_state.set_captured_output(&_capture_text);
+			builtin_result result{};
+			if (!try_run_builtin(_state, argv, result, false)) {
+				report("%s: not implemented", argv[0]);
+				result.status = 127;
+			}
+			_state.set_captured_output(nullptr);
+			if (to_stdout)
+				std::fflush(nullptr);
+			// The builtin never reads: what an earlier stage writes now meets a
+			// closed pipe, as it met an exited stage.
+			close_if_open(input);
+			pids.push(0);
+			statuses.push(result.status);
+			if (is_last) {
+				if (capture != nullptr)
+					for (const char c : _capture_text)
+						capture->push(c);
+				break;
+			}
+			const std::string_view text{_capture_text.data(), _capture_text.size()};
+			if (text.size() <= kPureStageCap) {
+				input = input_holding(text);
+				if (input == -1) {
+					launch_failed = true;
+					break;
+				}
+				(void)::fcntl(input, F_SETFD, FD_CLOEXEC);
+				continue;
+			}
+			// OVER THE CAP: a writer process streams the bytes, today's shape.
+			int ends[2];
+			if (!pipe_cloexec(ends)) {
+				report("pipe: %s", std::strerror(errno));
+				launch_failed = true;
+				break;
+			}
+			std::fflush(nullptr);
+			const pid_t writer = fork();
+			if (writer == 0) {
+				_state.enter_subshell(subshell_role::foreground_job);
+				(void)::close(ends[0]);
+				size_t done = 0;
+				while (done < text.size()) {
+					const ssize_t put = ::write(ends[1], text.data() + done, text.size() - done);
+					if (put < 0 && errno == EINTR)
+						continue;
+					if (put <= 0)
+						_exit(1);
+					done += static_cast<size_t>(put);
+				}
+				_exit(result.status);
+			}
+			(void)::close(ends[1]);
+			if (writer == -1) {
+				report("fork: %s", std::strerror(errno));
+				(void)::close(ends[0]);
+				launch_failed = true;
+				break;
+			}
+			pids[pids.size() - 1] = writer;
+			input = ends[0];
+			continue;
+		}
+
+		int ends[2] = {-1, -1};
+		if (!is_last && !pipe_cloexec(ends)) {
+			report("pipe: %s", std::strerror(errno));
+			launch_failed = true;
+			break;
+		}
+		const int output = !is_last ? ends[1] : capture != nullptr ? capture_pipe[1] : STDOUT_FILENO;
+		// The stage's own argv and prefix, as spawn_without_fork takes them.
+		size_t argc = 0;
+		while (argv[argc] != nullptr)
+			++argc;
+		tl::arena_array<char*> stage_argv{_pool, argc + 1};
+		for (size_t k = 0; k <= argc; ++k)
+			stage_argv.push(argv[k]);
+		tl::arena_array<std::string_view> prefix{_pool, 1};
+		for (uint32_t a = s.assign_at; a < s.assign_end; ++a)
+			prefix.push(assigns[a]);
+		tl::arena_array<std::string_view> expanded{_pool, 1};
+		spawned child{.pid = 0, .status = 1};
+		if (expand_prefix(prefix, expanded, blocks)) {
+			std::fflush(nullptr);
+			// Not remembered in the hash table: the forked stage searched in a
+			// copy of the shell, as capture_by_spawn's subshell did.
+			const exec_plan plan = plan_exec(stage_argv[0], &expanded, false);
+			child = spawn_without_fork(stage_argv,
+			                           {.input_fd = input < 0 ? STDIN_FILENO : input,
+			                            .output_fd = output,
+			                            .in_shells_group = true},
+			                           plan, t, stage);
+		}
+		close_if_open(input);
+		close_if_open(ends[1]);
+		input = ends[0];
+		if (child.pid == -1) {
+			launch_failed = true;
+			break;
+		}
+		pids.push(child.pid > 0 ? child.pid : 0);
+		statuses.push(child.pid > 0 ? 0 : child.status);
+	}
+	close_if_open(input);
+	close_if_open(capture_pipe[1]);
+	if (capture_pipe[0] >= 0) {
+		// Drained even when nothing ran: `$(nosuch 2>&1 | cat)`'s cat is the one.
+		if (!launch_failed)
+			drain_capture(capture_pipe[0], *capture);
+		close_if_open(capture_pipe[0]);
+	}
+
+	if (launch_failed) {
+		// run_pipeline's answer to #268: the stages started are ended and reaped.
+		for (size_t i = 0; i < pids.size(); ++i)
+			if (pids[i] > 0) {
+				::kill(pids[i], SIGTERM);
+				::kill(pids[i], SIGCONT);
+			}
+		for (size_t i = 0; i < pids.size(); ++i)
+			if (pids[i] > 0) {
+				int ignored = 0;
+				(void)reap(pids[i], 0, &ignored);
+			}
+		return 1;
+	}
+
+	// Composed as run_pipeline composes it, pipefail read after the run.
+	int last_status = 0;
+	int rightmost_failure = 0;
+	for (size_t i = 0; i < pids.size(); ++i) {
+		int status = statuses[i];
+		if (pids[i] > 0) {
+			int wait_status = 0;
+			(void)reap(pids[i], WUNTRACED, &wait_status);
+			status = foreground_status(pids[i], wait_status);
+		}
+		if (status != 0)
+			rightmost_failure = status;
+		if (i + 1 == pids.size())
+			last_status = status;
+	}
+	return _state.opts().pipefail ? rightmost_failure : last_status;
+}
+
 int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool background) {
 	const node& self = t[n];
 	LESH_ASSERT(self.children_count >= 2);
+	// Externals and pure builtins only: no fork at all (never-fork phase 1).
+	if (!background) {
+		if (const int status = run_pipeline_without_fork(t, n, nullptr); status != kLaneRefused)
+			return status;
+	}
 
 	tl::arena_array<pid_t> pids{_pool, self.children_count};
 	pid_t group = 0;  // the first child becomes the leader; the rest join it
@@ -8895,6 +9246,18 @@ bool tree_walking_executor::capture_without_fork(const tree& inner, tl::arena_ar
 		return false;
 	const node_index command = inner.child_of(inner[root], 0);
 	const node& self = inner[command];
+	// A PIPELINE of externals and pure builtins (never-fork phase 1): its last
+	// stage writes into `out`, and no subshell is made around it.
+	if (self.kind == node_kind::pipeline) {
+		const origin_guard origin{_state};
+		_state.set_command_origin(inner, inner.span_of(self).offset);
+		const int status = run_pipeline_without_fork(inner, command, &out);
+		if (status == kLaneRefused)
+			return false;
+		_state.set_last_status(status);
+		++_substitutions;
+		return true;
+	}
 	if (self.kind != node_kind::simple_command || self.children_count == 0)
 		return false;
 	// `set -x` traces through PS4, which may expand anything, and `set -n` runs

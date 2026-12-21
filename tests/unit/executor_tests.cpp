@@ -663,11 +663,22 @@ TEST_F(ExecutorTest, AForkThatFailsIsReportedAndFailsTheConstruct) {
 	// A PIPELINE WHOSE STAGE CANNOT BE STARTED FAILS (#268), as in dash, bash and
 	// zsh. It answered 0 - no stage ran, so no stage failed - and reported every
 	// stage's fork in turn; now the first failure ends the launch.
-	EXPECT_EQ(run_without_fork(": | : | :"), 1);
+	// Compound stages fork; the pipeline lane's shapes are below.
+	EXPECT_EQ(run_without_fork("{ :; } | { :; } | :"), 1);
 	const std::string said = diagnostic();
 	EXPECT_NE(said.find("fork"), std::string::npos) << said;
 	EXPECT_EQ(said.find("fork"), said.rfind("fork")) << "reported once: " << said;
-	EXPECT_EQ(run_without_fork("set -o pipefail; : | :"), 1);
+	EXPECT_EQ(run_without_fork("set -o pipefail; { :; } | :"), 1);
+
+	// THE PIPELINE LANE (never-fork phase 1) needs no process for a pure
+	// builtin stage, so pure builtins alone run with none to spare. An external
+	// stage's spawn that fails the same way is the same failed launch, reported
+	// once as `fork:`.
+	EXPECT_EQ(run_without_fork(": | : | :"), 0) << diagnostic();
+	EXPECT_EQ(run_without_fork("echo a | /usr/bin/true | /usr/bin/true"), 1);
+	const std::string spawn_said = diagnostic();
+	EXPECT_NE(spawn_said.find("fork"), std::string::npos) << spawn_said;
+	EXPECT_EQ(spawn_said.find("fork"), spawn_said.rfind("fork")) << "reported once: " << spawn_said;
 }
 
 TEST_F(ExecutorTest, ARedirectionFailureOnASpecialBuiltinExitsANonInteractiveShell) {
