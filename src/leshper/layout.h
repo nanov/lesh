@@ -322,6 +322,11 @@ struct layout_input {
 	// popup opening and closing never moves the prompt.
 	std::uint16_t frame_top = no_frame_top;
 	std::uint16_t reserve_rows = 0;
+	// THE SAVE-UNDER (#406): rows directly above the frame's top whose cells
+	// the host has read back from the terminal and can restore. A popup that
+	// does not fit below opens over them (`layout::popup_over`). 0, the
+	// default, is a terminal nobody can read.
+	std::uint16_t save_under_rows = 0;
 
 	// #108's width seam, passed through to every measurement and to the
 	// surface, so one policy answers for the layout and the cells alike.
@@ -472,6 +477,11 @@ struct layout {
 	// none shows. And its documentation window, beside it.
 	rect popup_rect{};
 	rect doc_rect{};
+	// The popup went OVER the output above the frame (#406): it is not in
+	// `screen`. Its picture is `panels[popup_slot]`, its columns are
+	// `popup_rect`'s, and its bottom row is the screen row above the frame's.
+	bool popup_over = false;
+	std::uint8_t popup_slot = 0;
 
 	// EACH PANEL'S OWN PICTURE (A-6, decision 6; ADR-0023), as it was rendered
 	// before being composited into `screen`, and the rect it went to. The
@@ -524,6 +534,8 @@ struct layout {
 		swap(a.reserve_rows, b.reserve_rows);
 		swap(a.popup_rect, b.popup_rect);
 		swap(a.doc_rect, b.doc_rect);
+		swap(a.popup_over, b.popup_over);
+		swap(a.popup_slot, b.popup_slot);
 		const std::uint8_t used = a.panel_count > b.panel_count ? a.panel_count : b.panel_count;
 		for (std::uint8_t i = 0; i < used; ++i) {
 			swap(a.panels[i], b.panels[i]);

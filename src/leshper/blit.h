@@ -177,6 +177,15 @@ public:
 	void paint_from(const cursor_placement& start, const surface& desired,
 	                tl::small_string& out) const;
 
+	// `from` at an ABSOLUTE place on the screen (#406): each row positioned
+	// with CUP at zero-based `top + row`, `left`, its cells written, the pen
+	// reset at the end. For the completion popup painted over rows the frame
+	// does not own; the caller brackets it with a cursor save and restore, so
+	// nothing here moves the frame's cursor for good. Cells that reach the last
+	// column are the caller's to avoid.
+	void paint_at(const surface& from, std::uint16_t top, std::uint16_t left,
+	              tl::small_string& out) const;
+
 	// The `_into` forms onto any other string with `append(const char*, size_t)`
 	// - a test's. Through a `tl::small_string` first, then appended, so these
 	// cost a copy the loop's own path does not.

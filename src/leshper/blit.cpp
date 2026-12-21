@@ -755,6 +755,27 @@ tl::small_string blitter::update(const surface& previous, const surface& desired
 	return out;
 }
 
+void blitter::paint_at(const surface& from, std::uint16_t top, std::uint16_t left,
+                       tl::small_string& out) const {
+	// Absolute positions, so the emitter's own row and column bookkeeping is
+	// never consulted: it is made as wide as it can be, which keeps it from
+	// ever believing in a pending wrap.
+	emitter terminal(out, *_pool, _caps, cursor_placement{}, 0xFFFFu, 0);
+	for (std::uint16_t row = 0; row < from.rows(); ++row) {
+		out.append("\x1b[");
+		append_uint(out, static_cast<unsigned>(top + row + 1));
+		out.push_back(';');
+		append_uint(out, static_cast<unsigned>(left + 1));
+		out.push_back('H');
+		for (std::uint16_t column = 0; column < from.columns(); ++column) {
+			const cell& one = from.at(row, column);
+			if (!one.glyph.is_continuation())
+				terminal.put(one);
+		}
+	}
+	terminal.reset_pen();
+}
+
 void blitter::paint_into(const surface& desired, tl::small_string& out) const {
 	emit(nullptr, nullptr, desired.rows(), desired, out);
 }

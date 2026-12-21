@@ -773,11 +773,21 @@ void render_panel(surface& into, cluster_pool& pool, const panel_paint& paint,
 // Nothing scrolls to make room when either side fits. With the row unknown:
 // above only into rows the frame owns, else below, growing the frame and
 // shrunk to the screen.
+//
+// OVER THE OUTPUT (#406), before either rule: `over_rows` is how many rows
+// directly above the frame's top the host has saved and can restore (a
+// save-under, `src/ui/rex/save_under.h`). When the rows under the word cannot
+// hold the whole popup and `over_rows` can, it goes there, `over` set: `at` is
+// then `{0, column, height, width}` with the row meaning nothing - the popup's
+// bottom row is the screen row just above the frame's top - and the popup is
+// NOT part of the frame: the host paints it. Its width stops one column short
+// of the screen's last.
 inline constexpr std::uint16_t popup_min_rows = 3;
 inline constexpr std::uint16_t no_frame_top = 0xFFFFu;
 struct popup_placement {
 	bool shown = false;
 	bool above = false;
+	bool over = false;          // over the saved rows above the frame (#406)
 	rect at{};                  // frame coordinates, AFTER the reserve is added
 	std::uint16_t grow = 0;     // rows past `frame_rows` below
 	std::uint16_t reserve = 0;  // rows to add above the edit line
@@ -788,7 +798,8 @@ struct popup_placement {
                                           std::uint16_t frame_rows, std::uint16_t frame_top,
                                           std::uint16_t terminal_rows,
                                           std::uint16_t terminal_columns,
-                                          popup_side side = popup_side::below) noexcept;
+                                          popup_side side = popup_side::below,
+                                          std::uint16_t over_rows = 0) noexcept;
 
 void composite(surface& into, const surface& from, const rect& at, const rect& clip,
                bool repair_edges) noexcept;

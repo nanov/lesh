@@ -1357,6 +1357,8 @@ void lay_out(cluster_pool& pool, const layout_input& in, layout& made) {
 	made.above_rows = 0;
 	made.reserve_rows = 0;
 	made.popup_rect = rect{};
+	made.popup_over = false;
+	made.popup_slot = 0;
 	made.doc_rect = rect{};
 	made.screen.resize(0, 0);
 	made.screen.cursor() = cursor_placement{};
@@ -1568,7 +1570,8 @@ void lay_out(cluster_pool& pool, const layout_input& in, layout& made) {
 			                   static_cast<std::uint16_t>(word.cursor_row - top + above),
 			                   static_cast<int>(word.cursor_column) - popup.lead,
 			                   static_cast<std::uint16_t>(above + shown + below), frame_top,
-			                   in.rows, in.columns, look.placement);
+			                   in.rows, in.columns, look.placement,
+			                   in.save_under_rows);
 		};
 		popup_at = place();
 		const int more = std::min<int>(popup_at.reserve, reserve_room());
@@ -1684,6 +1687,8 @@ void lay_out(cluster_pool& pool, const layout_input& in, layout& made) {
 		popup_slot = made.panel_count++;
 		made.panel_rects[popup_slot] = popup_at.at;
 		made.popup_rect = popup_at.at;
+		made.popup_over = popup_at.over;
+		made.popup_slot = popup_slot;
 		fill_popup(made.popup, popup, *in.pager, look,
 		           static_cast<std::uint16_t>(popup_at.at.rows - popup_outer.rows));
 		panel_paint paint;
@@ -1706,7 +1711,7 @@ void lay_out(cluster_pool& pool, const layout_input& in, layout& made) {
 			popup_frame_top != no_frame_top
 				? static_cast<int>(in.rows) - popup_frame_top - popup_at.at.row
 				: static_cast<int>(popup_at.at.rows);
-		const rect doc = look.doc && made.panel_count < made.panels.size()
+		const rect doc = look.doc && !popup_at.over && made.panel_count < made.panels.size()
 		                     ? place_doc(made.popup, *in.pager, in, look, popup_at.at, popup_at.above,
 		                                 room_below)
 		                     : rect{};
@@ -1853,7 +1858,8 @@ void lay_out(cluster_pool& pool, const layout_input& in, layout& made) {
 		paint_float(order[next]);
 
 	// The popup over everything, zindex 100: nothing else is open with it.
-	if (made.popup_rect.rows != 0)
+	// Over the output (#406), it is the host's to paint, outside the frame.
+	if (made.popup_rect.rows != 0 && !made.popup_over)
 		composite(screen, made.panels[popup_slot], made.popup_rect, clips.top(), true);
 	if (made.doc_rect.rows != 0)
 		composite(screen, made.panels[doc_slot], made.doc_rect, clips.top(), true);
