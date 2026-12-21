@@ -476,6 +476,7 @@ private:
 	void enter_flagged_function(const shell_state::function_definition& target, const char* name,
 	                            uint32_t& caller_sticky, bool& sticky, int& caller_trace);
 	[[nodiscard]] uint32_t traced_fixed_line(const shell_state::function_definition& target) const;
+	void report_funcnest(const char* name) const;
 	bool consume_loop_flow(bool& should_break);
 	// Parses and runs source in this environment. Used by `eval`, `.` and a trap
 	// body.

@@ -4181,8 +4181,12 @@ bool tree_walking_executor::search_path_for_dot(std::string_view name,
 		// parameters for the run and put the caller's back; with none it sees
 		// the caller's.
 		const bool own_args = args != nullptr && args[0] != nullptr;
-		if (own_args) [[unlikely]]
-			_state.push_positional(args);
+		if (own_args) [[unlikely]] {
+			tl::vector<std::string_view> views;
+			for (char* const* a = args; *a != nullptr; ++a)
+				views.push_back(*a);
+			_state.push_positional(std::span<const std::string_view>{views.data(), views.size()});
+		}
 		status = run_source(source, /*echo_as_read=*/true, path);
 		if (own_args) [[unlikely]]
 			_state.pop_positional();
@@ -4305,6 +4309,22 @@ int tree_walking_executor::run_function_definition(const tree& t, node_index n) 
 	return 0;
 }
 
+// FUNCNEST's message. zsh names the function being entered, at its
+// caller's line, and gives no line when it is 0, as its zwarning does.
+[[gnu::cold, gnu::noinline]] void tree_walking_executor::report_funcnest(const char* name) const {
+	if (!_state.opts().on(zsh_opt::opt::zshdiagnostics)) {
+		report("%s: maximum nested function level reached; increase FUNCNEST?", name);
+		return;
+	}
+	const shell_state::zsh_frame frame = _state.zsh_frame_now();
+	const uint32_t line = _state.where().line;
+	if (line > frame.line_base)
+		std::fprintf(stderr, "%s:%u: ", name, line - frame.line_base);
+	else
+		std::fprintf(stderr, "%s: ", name);
+	std::fputs("maximum nested function level reached; increase FUNCNEST?\n", stderr);
+}
+
 // A call to a function with a sticky emulation or a flag, or made inside a
 // `functions -T` trace. `functions -t` (zsh's PM_TAGGED) runs the body under
 // xtrace; `-T` (PM_TAGGED_LOCAL) traces the body and the anonymous functions
@@ -4367,20 +4387,8 @@ bool tree_walking_executor::try_run_function(const tree&, tl::arena_array<char*>
 	// and is back at the prompt with `$?` at 1 - measured on zsh 5.9 over a pty:
 	// `f() { f; f; }; f; echo same-line` prints the message and nothing else, and
 	// `echo $?` then prints 1.
-	if (_function_depth >= _state.function_nest_limit()) {
-		if (_state.opts().on(zsh_opt::opt::zshdiagnostics)) [[unlikely]] {
-			// zsh names the function being entered, at its caller's line.
-			const shell_state::zsh_frame frame = _state.zsh_frame_now();
-			// No line when it is 0, as zsh's zwarning has none.
-			const uint32_t line = _state.where().line;
-			if (line > frame.line_base)
-				std::fprintf(stderr, "%s:%u: ", argv[0], line - frame.line_base);
-			else
-				std::fprintf(stderr, "%s: ", argv[0]);
-			std::fputs("maximum nested function level reached; increase FUNCNEST?\n", stderr);
-		} else {
-			report("%s: maximum nested function level reached; increase FUNCNEST?", argv[0]);
-		}
+	if (_function_depth >= _state.function_nest_limit()) [[unlikely]] {
+		report_funcnest(argv[0]);
 		status = 1;
 		if (!_state.interactive())
 			_exit_requested = true;

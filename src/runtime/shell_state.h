@@ -769,6 +769,11 @@ public:
 		_positional.push(argv_count(argv),
 		                 [argv](size_t i) { return std::string_view{argv[i]}; });
 	}
+	// A dot script's arguments. Its own form, so the argv one keeps a single
+	// caller, the function call, and stays inlined there.
+	void push_positional(std::span<const std::string_view> args) {
+		_positional.push(args.size(), [args](size_t i) { return args[i]; });
+	}
 	void pop_positional() noexcept { _positional.pop(); }
 	// Frames on the positional stack: 1 at the top level, one more per call.
 	[[nodiscard]] size_t positional_depth() const noexcept { return _positional.depth(); }
