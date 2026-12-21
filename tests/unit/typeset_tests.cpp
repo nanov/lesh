@@ -446,7 +446,17 @@ TEST_F(ExecutorTypeset, IntegerAddsOnAppend) {
 // `-A` is built (#365); its `+A` is not.
 TEST_F(ExecutorTypeset, UnsupportedLettersAreRefused) {
 	EXPECT_EQ(capture("typeset +A m 2>/dev/null; echo $?"), "2\n");
-	EXPECT_EQ(capture("typeset -i 16 h 2>/dev/null; echo $?"), "2\n");
+	EXPECT_EQ(capture("typeset -i 37 h 2>/dev/null; echo $?"), "2\n") << "no such base";
+}
+
+// zsh's `typeset -i N`: the integer shown in base N, and `typeset -p` and
+// `+m` say which; -Z pads after the base's prefix.
+TEST_F(ExecutorTypeset, AnIntegerTakesAnOutputBase) {
+	EXPECT_EQ(capture("integer -i 16 x=-255; echo $x; typeset -p x; typeset +m x"),
+	          "-16#FF\ntypeset -i16 x=-255\ninteger 16 x\n");
+	EXPECT_EQ(capture("integer -Z 8 -i 2 b=5; echo $b; integer -i2 b; echo $b"), "2#000101\n2#000101\n");
+	EXPECT_EQ(capture("setopt cbases; integer -Z 10 -i 16 c=42; echo $c; c=-42; echo $c"),
+	          "0x0000002A\n-0x000002A\n");
 }
 
 TEST_F(ExecutorTypeset, LocalRefusesDashG) {

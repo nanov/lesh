@@ -169,6 +169,7 @@ struct typeset_opts {
 	bool numeric = false;
 	char numeric_kind = 0;
 	uint8_t precision = 0;
+	uint8_t base = 0;  // -i N, 0 when no N was given
 	// Any letter that changes a variable, as opposed to one that lists.
 	[[nodiscard]] bool changes() const noexcept {
 		return on != 0 || off != 0 || array || assoc || export_on || export_off || readonly_on ||
@@ -242,12 +243,12 @@ char** parse_options(const shell_state& state, std::string_view who, char** argv
 					o.numeric = minus;
 					o.numeric_kind = 0;
 					const uint32_t base = minus ? letter_number(letter, word) : 0;
-					if (base != 0 && base != 10) {
-						complain(state, who, "-i %u: an integer base other than 10 is not supported",
-						         base);
+					if (base != 0 && (base < 2 || base > 36)) {
+						complain(state, who, "invalid base: %u", base);
 						status = 2;
 						return nullptr;
 					}
+					o.base = static_cast<uint8_t>(base);
 					break;
 				}
 				case 'l':
@@ -395,8 +396,10 @@ struct described {
 	uint8_t attrs = 0;
 	uint32_t width = 0;
 	char numeric_kind = 0;  // -E or -F
+	uint8_t base = 10;      // an integer's, -i N
 	uint32_t level = 0;
 	std::string_view value;     // as assigned, for a scalar
+	tl::string float_text;      // a float's value in its form, which value views
 	array_view elements;
 	// A side of a tie (#367): the other side's name, the separator, and the
 	// array's elements, which a declaration of either side prints.
@@ -420,9 +423,20 @@ described describe(const shell_state& state, const shell_state::variable_row& ro
 	d.attrs = state.attributes(row.name);
 	d.width = state.attribute_width(row.name);
 	d.numeric_kind = state.numeric_kind(row.name);
+	d.base = state.numeric_base(row.name);
 	d.level = state.binding_level(row.name);
-	if (!state.assigned_text(row.name, d.value))
+	if (!state.assigned_text(row.name, d.value)) {
 		d.value = row.value;
+	} else if (d.numeric_kind != 0) [[unlikely]] {
+		// A float lists the value in its form, not every digit it keeps.
+		char text[400];
+		const uint8_t precision = state.numeric_precision(row.name);
+		const size_t n = format_float(std::strtod(tl::string{d.value}.c_str(), nullptr),
+		                              d.numeric_kind, precision != 0 ? precision : 10, text,
+		                              sizeof text);
+		d.float_text.assign(std::string_view{text, n});
+		d.value = d.float_text.view();
+	}
 	if (shell_state::tie_view t; state.tie_of(row.name, t)) [[unlikely]] {
 		d.tied = true;
 		d.partner = row.name == t.scalar ? t.array : t.scalar;
@@ -448,14 +462,26 @@ void put_value(output_sink& out, const described& d, int style) {
 		return;
 	}
 	if (d.is_hash) {
-		// zsh's `( [k]=v [k2]=v2 )`, and `( )` for none.
-		out.put("( ");
-		for (uint32_t i = 0; i < d.elements.count; ++i) {
-			out.put('[');
+		// zsh's `( [k]=v [k2]=v2 )`, and `( )` for none - with -p1 `()`, and
+		// a pair per line. zsh lists the keys sorted, whatever order its
+		// table keeps them in.
+		tl::vector<uint32_t> order;
+		order.reserve(d.elements.count);
+		for (uint32_t i = 0; i < d.elements.count; ++i)
+			order.push_back(i);
+		std::sort(order.begin(), order.end(),
+		          [&](uint32_t a, uint32_t b) { return d.keys[a] < d.keys[b]; });
+		if (style == 1 && d.elements.count == 0) {
+			out.put("()");
+			return;
+		}
+		out.put(style == 1 ? "(\n" : "( ");
+		for (const uint32_t i : order) {
+			out.put(style == 1 ? "  [" : "[");
 			put_quoted(out, d.keys[i]);
 			out.put("]=");
 			put_quoted(out, d.elements[i]);
-			out.put(' ');
+			out.put(style == 1 ? '\n' : ' ');
 		}
 		out.put(')');
 		return;
@@ -598,7 +624,8 @@ void put_declaration(output_sink& out, const shell_state& state, const described
 		}
 	};
 	if ((d.attrs & attr::attr_integer) != 0)
-		letter(d.numeric_kind == 'e' ? 'E' : d.numeric_kind == 'f' ? 'F' : 'i', 0);
+		letter(d.numeric_kind == 'e' ? 'E' : d.numeric_kind == 'f' ? 'F' : 'i',
+		       d.numeric_kind == 0 && d.base != 10 ? d.base : 0);
 	if (d.is_hash)
 		letter('A', 0);
 	else if (d.is_array)
@@ -658,8 +685,11 @@ void put_attribute_words(output_sink& out, const described& d) {
 		if (d.width != 0)
 			word(tl::decimal{d.width});
 	};
-	if ((d.attrs & attr::attr_integer) != 0)
+	if ((d.attrs & attr::attr_integer) != 0) {
 		word(d.numeric_kind != 0 ? "float" : "integer");
+		if (d.numeric_kind == 0 && d.base != 10)
+			word(tl::decimal{d.base});
+	}
 	if (d.is_hash)
 		word("association");
 	else if (d.is_array)
@@ -943,7 +973,7 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 					continue;
 				if (o.changes()) {
 					if (o.numeric && (o.on & attr::attr_integer) != 0)
-						state.set_numeric_format(row.name, o.numeric_kind, o.precision);
+						state.set_numeric_format(row.name, o.numeric_kind, o.precision, o.base);
 					if (!state.change_attributes(row.name, o.on, o.off, o.width))
 						status = 1;
 					continue;
@@ -1000,9 +1030,54 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 				has_value = true;
 			}
 		}
+		if (!is_name(name) && op == nullptr && name.size() > 2 && name.back() == ']')
+			[[unlikely]] {
+			// `typeset "h[key]=v"`, quoted so no assignment was parsed: the
+			// text between the brackets is the key as it stands (#394), or a
+			// plain index of an Array.
+			const size_t bracket = name.find('[');
+			const std::string_view base = name.substr(0, bracket);
+			const std::string_view sub =
+				bracket == std::string_view::npos
+					? std::string_view{}
+					: name.substr(bracket + 1, name.size() - bracket - 2);
+			if (bracket != std::string_view::npos && is_name(base)) {
+				int64_t index = 0;
+				const auto parsed = std::from_chars(sub.data(), sub.data() + sub.size(), index);
+				const bool numeric =
+					parsed.ec == std::errc{} && parsed.ptr == sub.data() + sub.size();
+				if (make_local && !state.is_local(base)) {
+					complain(state, who, "%.*s: can't create local array elements",
+					         static_cast<int>(name.size()), name.data());
+					status = 1;
+					continue;
+				}
+				if (state.is_hash(base) || numeric) {
+					const bool ok = state.is_hash(base)
+						? state.set_key(base, sub, value, false)
+						: state.set_element(
+							  base,
+							  zsh_opt::subscript_index(index,
+							                           state.opts().on(zsh_opt::opt::ksharrays)),
+							  value);
+					if (!ok) {
+						shell_state::report_readonly(who, base);
+						status = 1;
+					}
+					continue;
+				}
+			}
+		}
 		if (!is_name(name)) {
-			complain(state, who, "%.*s: bad variable name", static_cast<int>(arg.size()),
-			         arg.data());
+			// zsh's `{X}` is a redirection's fd variable, which a declaration
+			// cannot hold.
+			if (name.size() > 2 && name.front() == '{' && name.back() == '}' &&
+			    is_name(name.substr(1, name.size() - 2)))
+				complain(state, who, "not valid in this context: %.*s",
+				         static_cast<int>(arg.size()), arg.data());
+			else
+				complain(state, who, "%.*s: bad variable name", static_cast<int>(arg.size()),
+				         arg.data());
 			status = 1;
 			continue;
 		}
@@ -1075,6 +1150,9 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 		// A declaration that names an existing binding and changes nothing
 		// lists it, as zsh does without TYPESET_SILENT - but never with -g.
 		if (!created && !has_value && !o.changes() && !o.global) {
+			static constexpr auto kSilent = static_cast<size_t>(zsh_opt::row("typesetsilent"));
+			if (state.zsh_option_on(kSilent))
+				continue;
 			const auto rows = state.variables();
 			if (const auto* row = find_row(rows, name); row != nullptr && row->assigned)
 				put_listing(out, state, describe(state, *row), listing::value, 0);
@@ -1139,7 +1217,7 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 			state.unmark_readonly(name);
 		}
 		if (o.numeric && (o.on & attr::attr_integer) != 0)
-			state.set_numeric_format(name, o.numeric_kind, o.precision);
+			state.set_numeric_format(name, o.numeric_kind, o.precision, o.base);
 		if ((o.on != 0 || o.off != 0) && !state.change_attributes(name, o.on, o.off, o.width)) {
 			shell_state::report_readonly(who, name);
 			status = 1;
@@ -1152,10 +1230,56 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 		if (has_value) {
 			bool ok = false;
 			const bool hash = state.is_hash(name);
-			if (op != nullptr && op->keyed && !hash) {
-				complain(state, who, "%.*s: [key]=value needs an associative array",
-				         static_cast<int>(name.size()), name.data());
+			if (op != nullptr && op->mixed && hash) {
+				// zsh names no builtin here: `(eval):1: bad [key]=value ...`.
+				if (state.opts().on(zsh_opt::opt::zshdiagnostics))
+					report_zsh({}, "bad [key]=value syntax for associative array");
+				else
+					complain(state, who, "bad [key]=value syntax for associative array");
 				status = 1;
+				continue;
+			}
+			if (op != nullptr && (op->keyed || op->mixed) && !hash) {
+				// zsh 5.9's `local a=([1]=x [3]=z)` and `(a [3]=c d)`: `[i]=v`
+				// sets element i, a plain word the element after the last
+				// one set.
+				tl::vector<tl::string> built;
+				size_t next = 0;
+				bool bad = false;
+				const bool ksh = state.opts().on(zsh_opt::opt::ksharrays);
+				for (size_t i = 0; i + 1 < op->values.size(); i += 2) {
+					size_t at = next;
+					if (!op->mixed || op->plain[i / 2] == 0) {
+						const std::string_view key = op->values[i].view();
+						int64_t index = 0;
+						const auto parsed =
+							std::from_chars(key.data(), key.data() + key.size(), index);
+						index = zsh_opt::subscript_index(index, ksh);
+						if (parsed.ec != std::errc{} || parsed.ptr != key.data() + key.size() ||
+						    index < 1 || index > (int64_t{1} << 24)) {
+							complain(state, who, "bad subscript for direct array assignment: %.*s",
+							         static_cast<int>(key.size()), key.data());
+							bad = true;
+							break;
+						}
+						at = static_cast<size_t>(index - 1);
+					}
+					while (built.size() <= at)
+						built.emplace_back();
+					built[at] = op->values[i + 1];
+					next = at + 1;
+				}
+				if (bad) {
+					status = 1;
+					continue;
+				}
+				const tl::vector<std::string_view> with = views_of(built);
+				if (!state.set_array(name, {with.data(), with.size()})) {
+					shell_state::report_readonly(who, name);
+					status = 1;
+				}
+				if (o.readonly_on)
+					state.mark_readonly(name);
 				continue;
 			}
 			if (hash && !list) {

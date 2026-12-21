@@ -162,3 +162,9 @@ typeset -T Z z; z=(1 2); typeset -p Z z; typeset -U z; typeset -p z; export Z; t
 
 --- typeset -p shows a separator that is not a colon
 typeset -T -U Q q ';'; q=(a b); typeset -p Q q; typeset -T E e; typeset -p E e
+
+--- -U on the tied scalar deduplicates the array too
+typeset -T S=l:o:c:a:l arr; typeset -U S; echo $S $arr; typeset -p S arr
+
+--- tying again with a new separator joins the array with it and splits again
+typeset -T V=a+b v; typeset -T V v +; echo $v; typeset -T W w=(a b a b); typeset -UuT W w +; echo $W

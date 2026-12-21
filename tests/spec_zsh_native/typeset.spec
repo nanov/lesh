@@ -288,3 +288,30 @@ x=1; readonly foo=bar; readonly | grep -e '^x=' -e '^foo='
 
 --- typeset reports in zsh's place
 f() { typeset -p nosuch; }; eval f 2>&1; echo $?
+
+--- an Array's [i]=v in a declaration, mixed with plain words
+f() { local a=([1]=one [3]=three); print -l "${a[@]}"; local b=(first [2]=second third [6]=sixth seventh [5]=fifth new); print -l "${b[@]}"; }; f
+
+--- a hash refuses a mixed list
+f() { eval 'local -A h=(1 one [2]=two 3 three)' 2>/dev/null; echo $?; }; f
+
+--- typeset -p lists a hash's keys sorted, and -p1 a pair per line
+typeset -A h=(z 1 a 2 m 3); typeset -p h; typeset -A e; typeset -p1 e h
+
+--- an integer's output base
+integer -i 16 x=-255; echo $x; typeset -p x; typeset +m x; integer -Z 8 -i 2 b=5; echo $b
+
+--- cbases and -Z with a base
+setopt cbases; integer -Z 10 -i 16 c=42; echo $c; c=-42; echo $c; integer -Z 3 -i 16 d=255; echo $d
+
+--- ${(P)name} names what was assigned, not the case-converted value
+f() { local c=upper; typeset -u c; upper=yes; echo $c ${(P)c}; }; f
+
+--- typesetsilent: an existing name declared again lists nothing
+f() { local x=1; setopt typesetsilent; typeset x; unsetopt typesetsilent; typeset x; }; f
+
+--- a {name} operand is not valid in a declaration
+(typeset {X}) 2>&1 | sed 's/^[^:]*:typeset:[0-9]*: //'
+
+--- a float keeps every digit across a change of form, and lists unpadded
+float -E3 f=3.14159; echo $f; float -F f; echo $f; typeset -p f; typeset -FL10 g=-4.91; typeset -p g

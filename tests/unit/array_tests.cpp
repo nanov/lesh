@@ -266,9 +266,10 @@ TEST_F(ExecutorArray, ATraceSpellsTheListAsZshDoes) {
 
 TEST_F(ExecutorArray, AnArrayAssignmentCannotPrefixACommand) {
 	state.set_interactive(true);  // report and carry on
-	EXPECT_EQ(run("f=(a b) true 2>/dev/null"), 2);
+	// Status 1: under errorabort a refused write is zsh's error abort (#394).
+	EXPECT_EQ(run("f=(a b) true 2>/dev/null"), 1);
 	EXPECT_FALSE(state.is_array("f"));
-	EXPECT_EQ(run("f+=x true 2>/dev/null"), 2);
+	EXPECT_EQ(run("f+=x true 2>/dev/null"), 1);
 }
 
 TEST_F(ExecutorArray, AScalarPrefixPutsAnArrayBack) {
@@ -626,13 +627,13 @@ TEST_F(ExpanderArray, TheIndicesAreListedUnderKshArrays) {
 	EXPECT_TRUE(fatal) << "zsh refuses it";
 }
 
-TEST_F(ExpanderArray, AnAbsentDefaultCannotAssignThroughASubscript) {
+// zsh and bash both assign the element (#394): `${f[3]=x}` is `x`, and f
+// has three elements after it.
+TEST_F(ExpanderArray, AnAbsentDefaultAssignsThroughASubscript) {
 	set("f", {"a"});
-	testing::internal::CaptureStderr();
-	(void)expand("echo ${f[3]=x}", false);
-	(void)testing::internal::GetCapturedStderr();
-	EXPECT_TRUE(fatal);
-	EXPECT_EQ(state.array_length("f"), 1u);
+	EXPECT_EQ(expand("echo ${f[3]=x}", false), (strings{"echo", "x"}));
+	EXPECT_FALSE(fatal);
+	EXPECT_EQ(state.array_length("f"), 3u);
 }
 
 // --- subscript_end -------------------------------------------------------------
@@ -839,8 +840,12 @@ TEST_F(ExecutorArray, UnsetBlanksAnElement) {
 TEST_F(ExecutorArray, ARefusedElementWriteIsAnAssignmentError) {
 	state.set_interactive(true);
 	ASSERT_EQ(run("f=(a b)"), 0);
-	EXPECT_EQ(run("f[0]=z 2>/dev/null"), 2);
-	EXPECT_EQ(run("f[2]+=(x) 2>/dev/null"), 2);
+	// zsh's error abort, status 1, under errorabort (#394); 2 without it.
+	EXPECT_EQ(run("f[0]=z 2>/dev/null"), 1);
+	EXPECT_EQ(run("f[2]+=(x) 2>/dev/null"), 1);
+	EXPECT_EQ(elements_of(state, "f"), (strings{"a", "b"}));
+	state.install_emulation({emulation::sh, true});
+	EXPECT_EQ(run("f[-9]=z 2>/dev/null"), 2);
 	EXPECT_EQ(elements_of(state, "f"), (strings{"a", "b"}));
 }
 

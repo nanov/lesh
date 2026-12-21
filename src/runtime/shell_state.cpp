@@ -1371,10 +1371,23 @@ element_write shell_state::set_element_value(std::string_view name, int64_t inde
 	return element_write::ok;
 }
 
-void shell_state::set_numeric_format(std::string_view name, char kind, uint8_t precision) {
+void shell_state::set_numeric_format(std::string_view name, char kind, uint8_t precision,
+                                     uint8_t base) {
 	attribute_extra& extra = _attribute_extras[name];
 	extra.numeric_kind = kind;
-	extra.precision = precision;
+	// zsh: `float -F f` after `float -E3 f` keeps the precision 3.
+	if (precision != 0)
+		extra.precision = precision;
+	if (base != 0)
+		extra.base = base;
+}
+
+uint8_t shell_state::numeric_base(std::string_view name) const noexcept {
+	const auto v = _vars.find(name);
+	if (v == nullptr || (v->attrs & attr_integer) == 0)
+		return 10;
+	const auto it = _attribute_extras.find(name);
+	return it == nullptr || it->numeric_kind != 0 || it->base == 0 ? 10 : it->base;
 }
 
 char shell_state::numeric_kind(std::string_view name) const noexcept {
@@ -1383,6 +1396,11 @@ char shell_state::numeric_kind(std::string_view name) const noexcept {
 		return 0;
 	const auto it = _attribute_extras.find(name);
 	return it == nullptr ? 0 : it->numeric_kind;
+}
+
+uint8_t shell_state::numeric_precision(std::string_view name) const noexcept {
+	const auto it = _attribute_extras.find(name);
+	return it == nullptr ? 0 : it->precision;
 }
 
 bool shell_state::assign_parameter(std::string_view name, std::string_view value) {
@@ -1400,6 +1418,25 @@ bool shell_state::assign_array(std::string_view name,
                                std::span<const std::string_view> elements) {
 	// `${(A)name=word}`: worded as an array assignment's refusals are.
 	return set_array(name, elements);
+}
+
+bool shell_state::assign_key(std::string_view name, std::string_view key,
+                             std::string_view value) {
+	if (!set_key(name, key, value, false)) {
+		report_readonly({}, name);
+		return false;
+	}
+	return true;
+}
+
+bool shell_state::assign_element(std::string_view name, int64_t first, int64_t last,
+                                 std::string_view value) {
+	const std::string_view one[] = {value};
+	if (!splice(name, first, last, one)) {
+		report_readonly({}, name);
+		return false;
+	}
+	return true;
 }
 
 // `${(t)name}` (zsh's paramsubst order): the type, then `local`, the
@@ -1637,9 +1674,13 @@ void shell_state::report_readonly(std::string_view who, std::string_view name) {
 	t_refusal = nullptr;
 	// zsh's words under zshdiagnostics (#285, #329): `(eval):3: read-only
 	// variable: r`, whichever builtin refused, and for a plain assignment too.
-	if (t_readonly_reported && g_diagnostic_state != nullptr &&
+	if (g_diagnostic_state != nullptr &&
 	    g_diagnostic_state->opts().on(zsh_opt::opt::zshdiagnostics)) {
-		report_zsh({}, "read-only variable: %.*s", static_cast<int>(name.size()), name.data());
+		if (t_readonly_reported)
+			report_zsh({}, "read-only variable: %.*s", static_cast<int>(name.size()),
+			           name.data());
+		else
+			report_zsh(who, "%.*s: %s", static_cast<int>(name.size()), name.data(), why);
 		return;
 	}
 	if (who.empty()) {
@@ -2960,6 +3001,15 @@ void justify_right(tl::small_string& value, uint32_t width, bool zeros, bool num
 			++t;
 		if (numeric && t < value.size() && value[t] == '-')
 			++t;
+		if (numeric) {
+			// And after an integer's base: `16#00002A`, `0x0000002A`.
+			const std::string_view rest = std::string_view{value}.substr(t);
+			const size_t hash = rest.find('#');
+			if (hash != std::string_view::npos)
+				t += hash + 1;
+			else if (rest.size() > 1 && rest[0] == '0' && (rest[1] == 'x' || rest[1] == 'X'))
+				t += 2;
+		}
 		prefix = t;
 		zero = t < value.size() && (numeric || (value[t] >= '0' && value[t] <= '9'));
 	}
@@ -2974,7 +3024,7 @@ void justify_right(tl::small_string& value, uint32_t width, bool zeros, bool num
 
 bool shell_state::derive_value(uint8_t attrs, uint32_t width, std::string_view raw,
                                tl::small_string& out, bool evaluate_integer, char numeric_kind,
-                               uint8_t precision) {
+                               uint8_t precision, uint8_t base) {
 	out.assign(raw);
 	if (evaluate_integer && (attrs & attr_integer) != 0) {
 		// Blank is zero, as `$((  ))` is.
@@ -3000,14 +3050,31 @@ bool shell_state::derive_value(uint8_t attrs, uint32_t width, std::string_view r
 			}
 		}
 		if (numeric_kind != 0) [[unlikely]] {
-			// `typeset -E` and `-F`: the value in its float form.
+			// `typeset -E` and `-F`: the value in its float form - or, for
+			// 'g', every digit of it, which is what the variable keeps.
 			char text[400];
 			const size_t n = format_float(is_float ? real : static_cast<double>(number),
-			                              numeric_kind, precision != 0 ? precision : 10, text,
-			                              sizeof text);
+			                              numeric_kind == 'g' ? 0 : numeric_kind,
+			                              precision != 0 ? precision : 10, text, sizeof text);
 			out.assign(std::string_view{text, n});
 		} else {
 			out.assign(tl::decimal{number});
+		}
+	}
+	if (base > 1 && base != 10 && (attrs & attr_integer) != 0) [[unlikely]] {
+		// `typeset -i 16`: the number in its base, as `$(( [#16] x ))`
+		// prints it - `16#FF`, `0xFF` under cbases.
+		int64_t number = 0;
+		const std::string_view text = out;
+		const auto parsed = std::from_chars(text.data(), text.data() + text.size(), number);
+		if (parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size()) {
+			arithmetic_format f{};
+			f.base = base;
+			f.c_bases = (_recorded_mode & arith_c_bases) != 0;
+			f.octal_zeroes = _options.on(zsh_opt::opt::octalzeroes);
+			char digits[kArithmeticTextMax];
+			const size_t n = format_arithmetic(number, f, digits, sizeof digits);
+			out.assign(std::string_view{digits, n});
 		}
 	}
 	if ((attrs & (attr_lower | attr_upper)) != 0) {
@@ -3036,10 +3103,23 @@ bool shell_state::set_with_attributes(variable& v, std::string_view name, std::s
 		found = _attribute_extras.try_emplace(name).first;
 	attribute_extra& extra = *found;
 	tl::small_string number;
+	tl::small_string shown_number;
+	std::string_view to_show;
 	if ((v.attrs & attr_integer) != 0) {
-		if (!derive_value(attr_integer, 0, value, number, true, extra.numeric_kind, extra.precision))
+		// A float keeps every digit, and shows them in its form: `float -E3
+		// f=3.14159; float -F f` is 3.142, as zsh's double gives it.
+		if (!derive_value(attr_integer, 0, value, number, true,
+		                  extra.numeric_kind != 0 ? 'g' : 0, 0))
 			return false;
 		value = number;
+		if (extra.numeric_kind != 0) [[unlikely]] {
+			char text[400];
+			const size_t n = format_float(std::strtod(number.c_str(), nullptr), extra.numeric_kind,
+			                              extra.precision != 0 ? extra.precision : 10, text,
+			                              sizeof text);
+			shown_number.assign(std::string_view{text, n});
+			to_show = shown_number;
+		}
 	}
 	// The text as assigned is kept; an integer keeps the number it came to, so
 	// `typeset -p` prints `i=3` for `i=1+2`, as zsh does.
@@ -3048,7 +3128,8 @@ bool shell_state::set_with_attributes(variable& v, std::string_view name, std::s
 	if (extra.width == 0 && (v.attrs & (attr_left | attr_right | attr_zero)) != 0)
 		extra.width = static_cast<uint32_t>(characters(raw));
 	tl::small_string shown;
-	if (!derive_value(v.attrs, extra.width, raw, shown, false))
+	if (!derive_value(v.attrs, extra.width, to_show.data() != nullptr ? to_show : raw.view(),
+	                  shown, false, 0, 0, extra.numeric_kind == 0 ? extra.base : 0))
 		return false;
 	extra.raw = std::move(raw);
 	const bool unchanged = in_environment(v) && v.value == shown;
@@ -3344,6 +3425,21 @@ shell_state::tie_refusal shell_state::tie(std::string_view scalar, std::string_v
 			return tie_refusal::scalar_tied;
 	}
 	if (same != _ties.size() && scalar_tied && array_tied) {
+		if (_ties[same].separator != separator && sv->assigned) {
+			// A new separator: zsh joins the array with it and splits that
+			// again, so `typeset -T V v +` on `V=a+b` makes v `(a b)`.
+			_ties[same].separator = separator;
+			tl::string joined;
+			if (parameter_value now; lookup_value(array, now) && now.is_array) {
+				for (uint32_t i = 0; i < now.elements.count; ++i) {
+					if (i != 0)
+						joined.push_back(separator);
+					joined.append(now.elements[i]);
+				}
+			}
+			const tie_view t{_ties[same].scalar, _ties[same].array, separator, false};
+			(void)write_tied(*sv, scalar, joined.view(), t);
+		}
 		_ties[same].separator = separator;
 		return tie_refusal::none;
 	}
@@ -3481,6 +3577,21 @@ bool shell_state::change_attributes(std::string_view name, uint8_t on, uint8_t o
 			after_array_write(name, v);
 		}
 		return true;
+	}
+	if ((on & attr_unique) != 0 && (v.attrs & (attr_unique | attr_tied)) == attr_tied &&
+	    v.assigned) [[unlikely]] {
+		// -U on a tied scalar: its value is written again, deduplicated, and
+		// the array with it.
+		v.attrs = static_cast<uint8_t>(v.attrs | attr_unique);
+		if (tie_view t; tie_for(name, &v, has_write_hook(name), t)) {
+			std::string_view current = v.value;
+			if (const auto extra = _attribute_extras.find(name);
+			    extra != nullptr && (v.attrs & kValueAttributes) != 0)
+				current = extra->raw;
+			const tl::string held{current};
+			if (!write_tied(v, name, held.view(), t))
+				return false;
+		}
 	}
 	// A tied scalar whose value the change rewrote rewrites its array (#367).
 	const auto follow = [&] {

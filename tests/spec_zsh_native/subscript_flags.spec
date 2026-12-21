@@ -72,3 +72,51 @@ s=abc; echo ${s:#abc}- ${s:#ab}- ${s:#a*}-
 
 --- set -A assigns an Array and set +A only its first elements
 set -A a 1 2 3; echo $a; set +A a x; echo $a; set -A a; echo ${#a}
+
+--- (w) reads a scalar in words, clamped to the words there are (#394)
+x='a  b c'; echo ${x[(w)2]} ${x[(w)-1]} ${x[(w)9]} ${x[(w)0]}
+
+--- (f) reads a scalar in lines, an empty line skipped
+y=$'l1\nl2\n\nl4'; echo ${y[(f)1]} ${y[(f)3]} ${#y[(f)1,(f)2]}
+
+--- (s:x:) splits the words on x, and (p) reads escapes in it
+x='a:b::c'; echo ${x[(ws.:.)3]} ${x[(ws.:.)2,(ws.:.)3]}; z=$'a\tb c'; echo ${z[(pws.\t.)2]}
+
+--- the search flags on words: the word, or the character it starts at
+t='one two  three'; echo ${t[(wr)t*]} ${t[(wR)t*]} ${t[(wi)t*]} ${t[(wn:2:r)t*]} ${t[(wi)zz]}
+
+--- on an Array the word flags read nothing
+a=(one 'two three'); echo ${a[(w)2]} ${a[(f)1]}
+
+--- each side of a range takes its own flags
+s=foobarbaz; echo ${s[(r)b,(r)z]} ${s[2,(r)b?]} ${s[2,(R)b?]} ${s[(R)x,3]} ${s[2,(r)x]}-
+
+--- a range end lands where the match ends, shortest forward and longest back
+s=aXbXc; echo ${s[1,(r)X*]} ${s[1,(R)X*]} ${s[(r)X*,-1]}
+
+--- a range of words, and a word to a character position
+t='one two  three'; echo ${t[1,(w)2]} ${t[(w)2,(w)3]} ${t[(w)2,-1]} ${t[(wr)t*,(wR)t*]}
+
+--- an Array range between searches, a missing end past either end
+a=(a b c d); echo ${a[(r)b,(r)c]} ${a[(r)b,(r)x]} ${a[(R)x,(r)x]} ${a[(r)x,(R)x]}-
+
+--- a pattern's backslash escapes a pattern character and is a byte before any other
+a=('x"y' 'x\"y' 'x*y' 'x\*y' 'x$y' 'xay' 'x\ay'); echo ${a[(i)x\"y]} ${a[(i)x\*y]} ${a[(i)x\$y]} ${a[(i)x\ay]} ${a[(ie)x\*y]}
+
+--- doubled backslashes in a pattern
+a=('1' ']' '?' '\2' '\]' '\?' '\\3'); print -R ${a[(i)\\\\?]} ${a[(i)\\\\\?]} ${a[(i)\]]} ${a[(i)\\\\\]]}
+
+--- an assignment through flags
+a=(a b c d); a[2,(r)c]=(M); echo $a; a[(r)z]=e; a[(i)M]=N; echo $a; s='one two three'; s[(w)2]=X; s[(r)t*]=Y; echo $s
+
+--- a range from 0 starts at 1, and the searches that miss replace the whole Array
+s=abc; s[0,1]=Z; a=(x y z); a[0,2]=(P); echo $s $a; a[(R)q,(r)q]=(n e w); echo $a
+
+--- kshzerosubscript makes element 0 the first
+a=(one two); s=Why; setopt kshzerosubscript; echo ${a[0]} ${s[0]} ${a[(R)zz]}; a[0]=ONE; echo $a
+
+--- a refused element write is an error eval contains
+a=(x); eval 'a[0]=y'; echo $? $a; s=abc; eval 's[0]=!'; echo $? $s
+
+--- ${name[sub]=word} assigns the element or the key
+a=(1 2); echo ${a[3]:=x} $a; s=abc; echo ${s[5]:=Q} $s; typeset -A h; echo ${h[k]=v} ${h[k]::=w} $h[k]

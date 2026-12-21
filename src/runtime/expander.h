@@ -176,6 +176,14 @@ public:
 		(void)capacity;
 		return 0;
 	}
+	// A scalar's value as assigned, before `typeset -u`, `-l` and the like
+	// made it what `$name` reads: what `${(P)name}` names. False when the
+	// port keeps no such value, and the caller reads `$name`.
+	[[nodiscard]] virtual bool assigned_value(std::string_view name, std::string_view& out) const {
+		(void)name;
+		(void)out;
+		return false;
+	}
 };
 
 // What a command substitution DID. Three answers, not two.
@@ -243,6 +251,24 @@ public:
 	                                        std::span<const std::string_view> elements) {
 		(void)name;
 		(void)elements;
+		return false;
+	}
+	// `${h[key]=word}`: the hash's key takes `value`; and `${a[i]=word}`,
+	// `${s[i,j]::=word}`: the elements or characters `first` to `last`, 1-based.
+	// Refused as assign_parameter's are; the defaults refuse quietly.
+	[[nodiscard]] virtual bool assign_key(std::string_view name, std::string_view key,
+	                                      std::string_view value) {
+		(void)name;
+		(void)key;
+		(void)value;
+		return false;
+	}
+	[[nodiscard]] virtual bool assign_element(std::string_view name, int64_t first, int64_t last,
+	                                          std::string_view value) {
+		(void)name;
+		(void)first;
+		(void)last;
+		(void)value;
 		return false;
 	}
 };
@@ -381,6 +407,16 @@ public:
 	// subscript inside double quotes, where `\"` is a quote. A refusal is
 	// reported here and makes fatal_error() true.
 	[[nodiscard]] std::string_view hash_key(std::string_view interior, bool double_quoted) noexcept;
+	// `${name[sub]=word}` and its kin: the element, or the hash's key, takes
+	// `value` through the assigner. False when refused or not a subscript
+	// lesh writes, reported.
+	[[nodiscard, gnu::noinline, gnu::cold]] bool assign_subscripted(std::string_view name,
+	                                                               std::string_view subscripts,
+	                                                               std::string_view value,
+	                                                               bool double_quoted) noexcept;
+	[[nodiscard, gnu::noinline]] expansion_status flagged_write_subscript(
+		std::string_view name, std::string_view interior, int64_t& first, int64_t& last,
+		bool& range) noexcept;
 
 	// True when an expansion reported an error POSIX makes FATAL to a
 	// non-interactive shell: `${x?message}` fired, or `set -u` met an unset
@@ -827,6 +863,9 @@ private:
 	                                          uint32_t depth) noexcept;
 	// Words brace expansion has made for the current word; capped (#283).
 	size_t _brace_words = 0;
+	// A hash's subscript inside double quotes is being expanded: a nested
+	// subscript's `\"` is a quote (hash_key).
+	bool _quoted_subscript = false;
 	// `given`, when not null, is the value subscripted instead of `name`'s:
 	// a nested expansion's words (`${${(@)a}[2]}`).
 	[[nodiscard]] expansion_status select_subscripts(std::string_view name,
@@ -907,10 +946,51 @@ private:
 	[[nodiscard, gnu::noinline]] bool expand_indices(std::string_view spec, expand_context ctx,
 	                                                 tl::arena_array<std::string_view>& out,
 	                                                 bool& no_content) noexcept;
-	[[nodiscard]] expansion_status parse_subscript_flags(std::string_view inner, char& how,
-	                                                     bool& exact, int64_t& nth,
-	                                                     std::string_view& pattern,
-	                                                     int64_t* begin = nullptr) noexcept;
+	// One side of a subscript that opens with flags (#368, #394). No member
+	// initialisers: select_subscripts keeps them in raw storage, so a
+	// subscript without flags constructs none.
+	struct subscript_flags {
+		std::string_view pattern;    // a search's, expanded
+		std::string_view separator;  // `(s:x:)`, `(f)`'s newline; empty is blanks
+		int64_t nth;                 // `(n:N:)`, 1 for the first match
+		int64_t begin;               // `(b:N:)`, 0 for none
+		char how;                    // r R i I k K, or 0: no search
+		bool present;                // the parenthesis held flags
+		bool exact;                  // `(e)`
+		bool word;                   // `(w)` or `(f)`
+	};
+	enum class subscript_state : uint8_t { unset, scalar, list };
+	[[nodiscard]] expansion_status parse_subscript_flags(std::string_view inner,
+	                                                     subscript_flags& f,
+	                                                     std::string_view& rest) noexcept;
+	enum class search_text : uint8_t { pattern, string, key };
+	[[nodiscard]] expansion_status subscript_pattern(std::string_view text, search_text kind,
+	                                                 bool double_quoted,
+	                                                 std::string_view& out) noexcept;
+	void subscript_words(std::string_view value, std::string_view separator,
+	                     tl::arena_array<std::string_view>& out) noexcept;
+	[[nodiscard]] int64_t subscript_search(const subscript_flags& f, bool list,
+	                                       array_view elements, uint32_t first, int64_t n,
+	                                       std::string_view value, int64_t* length) noexcept;
+	[[nodiscard]] expansion_status read_subscript_side(std::string_view text,
+	                                                   subscript_flags* f, int64_t& value,
+	                                                   size_t& end) noexcept;
+	[[nodiscard]] int64_t flagged_position(const subscript_flags& f, int64_t plain, bool end,
+	                                       bool list, array_view elements, uint32_t first,
+	                                       int64_t n, std::string_view value) noexcept;
+	[[nodiscard]] int64_t word_search(const subscript_flags& f,
+	                                  const tl::arena_array<std::string_view>& words) noexcept;
+	[[gnu::noinline]] void apply_flagged_group(const subscript_flags* fa,
+	                                           const subscript_flags* fb, bool range, int64_t a,
+	                                           int64_t b, array_view elements,
+	                                           subscript_state& now, std::string_view& value,
+	                                           uint32_t& first, uint32_t& last) noexcept;
+	// kshzerosubscript: subscript 0 is the first element, unless ksharrays
+	// already counts from it.
+	[[nodiscard]] bool zero_is_first() const noexcept {
+		return _options.on(zsh_opt::opt::kshzerosubscript) &&
+		       !_options.on(zsh_opt::opt::ksharrays);
+	}
 	// What `(k)`, `(v)` and `(kv)` ask of a hash (#365): its keys, its
 	// values, or both, a key before its value. `natural` is neither flag:
 	// the values, or the keys a `(i)` or `(I)` found.
