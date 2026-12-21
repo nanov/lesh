@@ -1609,7 +1609,8 @@ private:
 	tl::small_string _accepted;
 	// THE TERMINAL INTEGRATION'S STATE (#405). `_integrate`: decided at the
 	// read entry, a tty this loop manages. `_integration_owed`: bytes the next
-	// frame's write leads with. `_command_ran`/`_command_status`: whether a C
+	// frame's write leads with - a clear-screen's too (#411), or the erase
+	// before a bound function when no frame comes first. `_command_ran`/`_command_status`: whether a C
 	// went out since the last prompt, and the status its D reports.
 	// `_cursor_shape`: the DECSCUSR number last written, 0 for the terminal's
 	// default. `_hostname`: `gethostname`, once. `_aid`: the pid every OSC 133

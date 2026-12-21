@@ -18,7 +18,8 @@
 //   2. OPEN: the layout is told how many saved rows sit directly above the
 //      frame (`rows_above`); a popup that does not fit below and fits there
 //      is placed OVER them (`popup_placement::over`) and painted here, at
-//      absolute rows, inside `?2026` with DECSC/DECRC. Filtering repaints it
+//      absolute rows, with DECSC/DECRC, as a frame of its own: `?2026` around
+//      it when the terminal takes the bracket (#411). Filtering repaints it
 //      from the snapshot it has; nothing is read again.
 //   3. CLOSE: a fresh read verifies the screen. The popup found where it was:
 //      the saved rows go back. Found `k` rows higher (output scrolled the
@@ -33,6 +34,7 @@
 #include "leshper/blit.h"
 #include "leshper/panel.h"
 #include "leshper/surface.h"
+#include "leshper/synchronized_output.h"
 #include "leshtl/heap.h"
 #include "leshtl/small_string.h"
 #include "ui/rex/client.h"
@@ -88,6 +90,11 @@ public:
 	[[nodiscard]] bool wants_snapshot(std::uint16_t frame_rows, std::uint16_t popup_rows) const noexcept;
 	void owe_snapshot(std::uint16_t popup_rows) noexcept;
 
+	// SYNCHRONIZED OUTPUT (#411): the terminal's one flag, which brackets every
+	// paint here as it does every frame the loop writes. Null, as a test's
+	// save-under has it, is a terminal that does not take the bracket.
+	void bracket_with(const leshper::synchronized_output* sync) noexcept { _sync = sync; }
+
 	// --- the layout's one question -------------------------------------------
 
 	// Saved rows directly above the frame's top that a popup may cover.
@@ -126,6 +133,15 @@ public:
 
 private:
 	void restore_all(tl::small_string& out);
+	// The bracket for one paint: `open` before its first byte, `close` after its
+	// last, in the same buffer.
+	[[nodiscard]] std::size_t open_frame(tl::small_string& out) const {
+		return _sync != nullptr ? _sync->open(out) : leshper::synchronized_output::unopened;
+	}
+	void close_frame(tl::small_string& out, std::size_t opened) const {
+		if (_sync != nullptr)
+			_sync->close(out, opened);
+	}
 	void shift_up(int rows) noexcept;
 
 	tl::unique<transport> _via;
@@ -133,6 +149,7 @@ private:
 	rex_client _client;
 	write_fn _write;
 	void* _context;
+	const leshper::synchronized_output* _sync = nullptr;
 
 	bool _off = false;
 	std::uint64_t _generation = 0;

@@ -8,6 +8,7 @@
 #include "leshper/registry.h"
 #include "leshper/state.h"
 #include "leshper/surface.h"
+#include "leshper/synchronized_output.h"
 #include "leshper/undo.h"
 
 #include <gtest/gtest.h>
@@ -1286,6 +1287,41 @@ TEST(LeshperDecodeColors, TheAnswersAreNotedAndNeverTyped) {
 	EXPECT_EQ(bad.decoder.take_reports(), 0u);
 }
 
+// #411: DECRPM for mode 2026, the answer to the startup batch's DECRQM.
+TEST(LeshperDecodeSynchronizedOutput, OneOrTwoIsSupportedZeroOrFourIsNot) {
+	for (const auto& [reply, supported] : {std::pair{"\x1B[?2026;1$y", true},
+	                                       std::pair{"\x1B[?2026;2$y", true},
+	                                       std::pair{"\x1B[?2026;0$y", false},
+	                                       std::pair{"\x1B[?2026;4$y", false}}) {
+		driver d;
+		d.feed(std::string{"a"} + reply + "b");
+		EXPECT_EQ(d.seen(), (lines{"U+0061", "U+0062"})) << reply << ": the reply was typed";
+		EXPECT_EQ(d.decoder.take_reports(), terminal_report::synchronized_output) << reply;
+		EXPECT_EQ(d.decoder.synchronized_output(), supported) << reply;
+	}
+	// Another mode's answer, or one without the `$`, says nothing about 2026.
+	driver other;
+	other.feed("\x1B[?2027;2$y\x1B[?2026;2y");
+	EXPECT_EQ(other.decoder.take_reports(), 0u);
+	EXPECT_FALSE(other.decoder.synchronized_output());
+	EXPECT_TRUE(other.events.empty());
+}
+
+TEST(LeshperDecodeSynchronizedOutput, ASplitAnswerIsOneAnswerAheadOfTheOthers) {
+	static constexpr std::string_view batch = "\x1B[?2026;2$y\x1B[?0u\x1B[?62;22c";
+	for (size_t at = 1; at < batch.size(); ++at) {
+		driver d;
+		d.feed(batch.substr(0, at));
+		d.feed(batch.substr(at));
+		EXPECT_TRUE(d.events.empty()) << "split after " << at;
+		EXPECT_EQ(d.decoder.take_reports(), terminal_report::synchronized_output
+		                                        | terminal_report::keyboard_flags
+		                                        | terminal_report::primary_attributes)
+			<< "split after " << at;
+		EXPECT_TRUE(d.decoder.synchronized_output()) << "split after " << at;
+	}
+}
+
 // #381, ADR-0023 B15: the answer to DECXCPR (`CSI ? 6 n`), the frame's row.
 TEST(LeshperDecodePosition, TheDecPrivateAnswerIsNotedWheneverItComes) {
 	driver d;
@@ -1906,6 +1942,57 @@ TEST(LeshperBlitter, NothingChangedIsNoBytes) {
 	const surface after = before;
 
 	EXPECT_EQ(blitter{pool}.update(before, after), "");
+}
+
+// #411: the bracket every frame is written in, around each of the blitter's
+// three ways of writing one.
+TEST(LeshperSynchronizedOutput, EachFrameKindIsWrappedOnlyWhenTheTerminalTakesIt) {
+	cluster_pool pool;
+	surface before{10, 2};
+	before.write(pool, 0, 0, "echo hi", style{});
+	surface after = before;
+	after.write(pool, 0, 5, "yo", style{});
+	const blitter blit{pool};
+	const auto frame = [&](const synchronized_output& sync, int kind) {
+		lesh::tl::small_string out;
+		const std::size_t opened = sync.open(out);
+		if (kind == 0)
+			blit.update_into(before, after, out);
+		else if (kind == 1)
+			blit.paint_into(after, out);
+		else
+			blit.paint_from(cursor_placement{1, 0}, 2, after, out);
+		sync.close(out, opened);
+		return std::string{out.view()};
+	};
+	synchronized_output on;
+	on.set(true);
+	const synchronized_output off;
+	for (int kind = 0; kind < 3; ++kind) {
+		const std::string plain = frame(off, kind);
+		ASSERT_FALSE(plain.empty()) << kind;
+		EXPECT_EQ(plain.find("\x1b[?2026"), std::string::npos) << kind;
+		EXPECT_EQ(frame(on, kind), "\x1b[?2026h" + plain + "\x1b[?2026l") << kind;
+	}
+}
+
+TEST(LeshperSynchronizedOutput, AnEmptyFrameWritesNoMarkers) {
+	cluster_pool pool;
+	surface same{10, 1};
+	same.write(pool, 0, 0, "echo", style{});
+	synchronized_output sync;
+	sync.set(true);
+	lesh::tl::small_string out{"before"};
+	const std::size_t opened = sync.open(out);
+	blitter{pool}.update_into(same, same, out);
+	sync.close(out, opened);
+	EXPECT_EQ(out.view(), "before") << "the begin is taken back out, nothing else touched";
+	// A flag that went down mid-frame still closes what it opened.
+	const std::size_t again = sync.open(out);
+	out.append(std::string_view{"x"});
+	sync.set(false);
+	sync.close(out, again);
+	EXPECT_EQ(out.view(), "before\x1b[?2026hx\x1b[?2026l");
 }
 
 TEST(LeshperBlitter, OneChangedCellMovesThereAndWritesOnlyIt) {

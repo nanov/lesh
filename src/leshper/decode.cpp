@@ -621,7 +621,8 @@ size_t input_decoder::consume_csi(std::string_view rest, event_sink out) {
 	const size_t consumed = at + 1;
 	const csi_parameters parameters = parse_parameters(rest.substr(2, parameters_end - 2));
 	if (parameters.private_use) {
-		note_report(rest, final_byte, parameters.first);
+		note_report(rest, at > parameters_end ? byte_at(rest, parameters_end) : 0, final_byte,
+		            parameters.first, parameters.second);
 		return consumed;
 	}
 
@@ -748,8 +749,10 @@ size_t input_decoder::consume_osc(std::string_view rest) {
 	return length;
 }
 
-void input_decoder::note_report(std::string_view rest, unsigned char final_byte,
-                                unsigned row) noexcept {
+void input_decoder::note_report(std::string_view rest, unsigned char intermediate,
+                                unsigned char final_byte, unsigned first,
+                                unsigned second) noexcept {
+	const unsigned row = first;
 	// `?` straight after the `[`: the DEC private form both answers use. DA2's
 	// `CSI > ... c` is a different question, and nobody asked it.
 	if (byte_at(rest, 2) != '?')
@@ -760,6 +763,12 @@ void input_decoder::note_report(std::string_view rest, unsigned char final_byte,
 		_reports |= terminal_report::primary_attributes;
 		// The colour answers come before the DA1 one, or not at all.
 		_awaiting_colors = false;
+	}
+	else if (final_byte == 'y' && intermediate == '$' && first == 2026) {
+		// DECRPM for synchronized output (#411). 1 set, 2 reset: the terminal
+		// knows the mode. 0 not recognised, 4 permanently reset: it does not.
+		_synchronized_output = second == 1 || second == 2;
+		_reports |= terminal_report::synchronized_output;
 	}
 	else if (final_byte == 'R' && row > 0) {
 		// DECXCPR, `CSI ? row ; column R`: unambiguous, so taken whenever it

@@ -700,7 +700,9 @@ TEST(UiPty, AShellThatSetsNoPS1PaintsTheNativePrompt) {
 	// later - which is exactly what happens if the session constructor does not
 	// refresh before `run`. The `$` alone, without its space, because the blitter
 	// would erase to end of line rather than emit the space.
-	EXPECT_EQ(shell.count_of("$"), 0u) << "the POSIX stub was painted; saw: " << shell.seen();
+	// The one `$` that is not a prompt is the startup batch's DECRQM (#411).
+	EXPECT_EQ(shell.count_of("$"), shell.count_of("\x1b[?2026$p"))
+		<< "the POSIX stub was painted; saw: " << shell.seen();
 
 	// A prompt and not a banner: a command runs and it comes back.
 	shell.type("echo native-on\r");
@@ -5914,6 +5916,129 @@ TEST(UiPty, ALegacyTerminalIsAskedOnceAndNeverPushed) {
 	EXPECT_EQ(shell.count_of(kKittyQuery), 1u);
 	EXPECT_EQ(shell.count_of(kKittyPush), 0u) << shell.seen();
 	EXPECT_EQ(shell.count_of(kKittyPop), 0u) << shell.seen();
+}
+
+// ===========================================================================
+// SYNCHRONIZED OUTPUT (#411)
+// ===========================================================================
+//
+// DECRQM `CSI ? 2026 $ p` rides in front of the kitty query, in the same write;
+// the harness answers DECRPM the way a terminal would. From the answer on,
+// every frame is `CSI ? 2026 h` ... `CSI ? 2026 l`, and a command is never
+// handed the terminal with a bracket open.
+
+namespace {
+
+constexpr std::string_view kSyncQuery = "\x1b[?2026$p";
+constexpr std::string_view kSyncBegin = "\x1b[?2026h";
+constexpr std::string_view kSyncEnd = "\x1b[?2026l";
+
+// Every begin in `wire` from `from` on has its end before the next begin.
+[[nodiscard]] ::testing::AssertionResult brackets_pair(std::string_view wire, std::size_t from) {
+	std::size_t at = from;
+	for (std::size_t begin = wire.find(kSyncBegin, at); begin != std::string_view::npos;
+	     begin = wire.find(kSyncBegin, at)) {
+		const std::size_t end = wire.find(kSyncEnd, begin);
+		if (end == std::string_view::npos)
+			return ::testing::AssertionFailure() << "a bracket left open at " << begin;
+		const std::size_t next = wire.find(kSyncBegin, begin + 1);
+		if (next != std::string_view::npos && next < end)
+			return ::testing::AssertionFailure() << "brackets nested at " << next;
+		at = end;
+	}
+	return ::testing::AssertionSuccess();
+}
+
+// A prompt on a terminal that answered DECRPM 2026 with `answer` - or, with
+// null, a terminal that answered DA1 alone.
+[[nodiscard]] bool reach_a_prompt_answering(shell_on_a_pty& shell, const char* answer) {
+	if (!shell.wait_for(kSyncQuery) || !shell.wait_for(kKittyQuery) || !shell.wait_for(kPrompt))
+		return false;
+	// In the order asked: the DECRPM, then DA1.
+	shell.type(std::string{answer != nullptr ? answer : ""} + std::string{kLegacyAnswer});
+	return true;
+}
+
+} // namespace
+
+TEST(UiPty, TheSynchronizedOutputQueryRidesTheStartupBatch) {
+	const scratch_home home{kRc};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kKittyQuery));
+	// One write, DECRQM first, so DA1 still closes the batch.
+	EXPECT_EQ(shell.count_of(std::string{kSyncQuery} + std::string{kKittyQuery}), 1u)
+		<< shell.seen();
+}
+
+TEST(UiPty, FramesAreBracketedOnceTheTerminalAnswersTwo) {
+	const scratch_home home{kRc};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(reach_a_prompt_answering(shell, "\x1b[?2026;2$y")) << shell.seen();
+	// The answer is in once a keystroke's frame comes back bracketed.
+	shell.type("e");
+	ASSERT_TRUE(shell.wait_for(kSyncBegin)) << "never bracketed: " << shell.seen();
+	const std::size_t from = shell.seen().find(kSyncBegin);
+	shell.type("cho sync$((1 + 1))");
+	ASSERT_TRUE(shell.wait_for_uncoloured("echo sync$((1 + 1))")) << shell.seen();
+
+	// The accept, typed while frames are still going out: none is left open when
+	// the command writes, and the hand-off itself ends the mode with paste off.
+	shell.type("\r");
+	ASSERT_TRUE(shell.wait_for("sync2")) << shell.seen();
+	ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << shell.seen();
+	const std::string wire = shell.seen();
+	const std::size_t output = wire.find("sync2");
+	EXPECT_TRUE(brackets_pair(std::string_view{wire}.substr(0, output), from)) << wire;
+	EXPECT_LT(wire.rfind(kSyncEnd, output), output);
+	const std::size_t handed = wire.rfind("\x1b[?2026l\x1b[?2004l", output);
+	EXPECT_NE(handed, std::string::npos) << "leave_raw did not end the mode: " << wire;
+	EXPECT_EQ(wire.find(kSyncBegin, handed), wire.find(kSyncBegin, output))
+		<< "a frame opened between the hand-off and the command's output";
+
+	// And on the way out.
+	shell.type("exit\r");
+	ASSERT_TRUE(shell.reap().has_value());
+	const std::string& last = shell.seen();
+	EXPECT_TRUE(brackets_pair(last, from)) << last;
+	EXPECT_EQ(shell.count_of(kSyncQuery), 1u) << "asked twice";
+}
+
+TEST(UiPty, NoBracketWhenTheTerminalAnswersZeroOrNothing) {
+	for (const char* answer : {"\x1b[?2026;0$y", static_cast<const char*>(nullptr)}) {
+		const scratch_home home{kRc};
+		shell_on_a_pty shell{home};
+		ASSERT_TRUE(shell.alive());
+		ASSERT_TRUE(reach_a_prompt_answering(shell, answer)) << shell.seen();
+		shell.type("echo plain$((1 + 1))\r");
+		ASSERT_TRUE(shell.wait_for("plain2")) << shell.seen();
+		ASSERT_TRUE(shell.wait_for(kPrompt, 2));
+		shell.type("exit\r");
+		ASSERT_TRUE(shell.reap().has_value());
+		EXPECT_EQ(shell.count_of(kSyncBegin), 0u) << (answer ? "0" : "none") << shell.seen();
+		EXPECT_EQ(shell.count_of(kSyncEnd), 0u) << (answer ? "0" : "none") << shell.seen();
+	}
+}
+
+TEST(UiPty, DashCAsksNothingAndBracketsNothing) {
+	// A `lesh -c` on the same terminal: not interactive, so no query and no
+	// frame - only the parent's own prompt is bracketed.
+	const scratch_home home{kRc};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(reach_a_prompt_answering(shell, "\x1b[?2026;2$y")) << shell.seen();
+	shell.type("'" + std::string{LESH_BINARY} + "' -c 'echo dashc$((1 + 1))'\r");
+	ASSERT_TRUE(shell.wait_for("dashc2")) << shell.seen();
+	ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << shell.seen();
+	const std::string wire = shell.seen();
+	const std::size_t accepted = wire.rfind("\x1b[?2004l", wire.find("dashc2"));
+	ASSERT_NE(accepted, std::string::npos) << wire;
+	const std::string_view child =
+		std::string_view{wire}.substr(accepted, wire.find("dashc2") - accepted);
+	EXPECT_EQ(child.find("\x1b[?2026"), std::string_view::npos)
+		<< "the -c child wrote a mode or a query: " << wire;
+	EXPECT_EQ(shell.count_of(kSyncQuery), 1u) << "the -c child asked: " << wire;
 }
 
 // ===========================================================================

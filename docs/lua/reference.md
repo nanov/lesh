@@ -516,6 +516,24 @@ prompt.
 Control bytes in a directory name, a command line or the host name are dropped
 before they are written, so text from outside cannot end a sequence early.
 
+Two more things happen on such a terminal with no setting, because neither
+changes what is shown (#411):
+
+- **What lesh asks.** At the first prompt it sends one batch of queries in one
+  write: DECRQM `CSI ? 2026 $ p` (does the terminal support synchronized
+  output?), the kitty keyboard query `CSI ? u`, and DA1 `CSI c`. Nothing waits
+  for the answers. They are read as input, and a terminal that never answers
+  is treated as one that said no.
+- **Synchronized output.** When the terminal answers DECRPM 2026 with 1 or 2,
+  every frame the line editor writes goes between `CSI ? 2026 h` and
+  `CSI ? 2026 l`: the prompt, each redraw with its highlight, autosuggestion,
+  menu, popup, panels and pickers, the clear-screen and the erase before a
+  command. The terminal then shows each frame whole, with no flicker or
+  half-drawn popup. Both markers travel in the frame's own write, 16 bytes per
+  frame, and a frame that changes nothing writes neither. `CSI ? 2026 l` goes
+  out again with bracketed paste off before every command and on exit, so a
+  command never starts with the screen frozen.
+
 ## `lesh.var` — shell variables
 
 | Name | Signature | Cost | Errors | Status |

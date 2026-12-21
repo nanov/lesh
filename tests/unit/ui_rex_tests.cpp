@@ -978,6 +978,8 @@ struct save_under_rig {
 	std::string written;
 	leshper::cluster_pool pool;
 	leshper::blitter blit{pool, leshper::terminal_capabilities::floor()};
+	// The terminal's one flag (#411); off, as a terminal that never answered.
+	leshper::synchronized_output sync;
 	terminal screen{80, 24};
 
 	static void write(void* context, std::string_view bytes) noexcept {
@@ -990,6 +992,7 @@ struct save_under_rig {
 		rex->foreground_pid = kPid;
 		rex->snapshot = fixture("rich.ghostsnp");
 		under = tl::make_unique<save_under>(std::move(made), where(), kPid, &save_under_rig::write, this);
+		under->bracket_with(&sync);
 		snapshot_reader reader;
 		(void)reader.feed(rex->snapshot);
 		screen_grid grid;
@@ -1025,7 +1028,9 @@ TEST(UiRexSaveUnder, OpensOverTheOutputAndPutsItBack) {
 	tl::small_string out;
 	const leshper::surface menu = rig.popup(8, 30, "item");
 	EXPECT_FALSE(under.paint(&menu, 5, rig.blit, rig.pool, out));
-	EXPECT_TRUE(std::string_view{out.view()}.starts_with("\x1b[?2026h\x1b" "7"));
+	EXPECT_TRUE(std::string_view{out.view()}.starts_with("\x1b" "7"))
+		<< "no bracket for a terminal that never said it takes one (#411)";
+	EXPECT_EQ(std::string_view{out.view()}.find("\x1b[?2026"), std::string_view::npos);
 	rig.screen.feed(out.view());
 	EXPECT_NE(rig.screen.diff(before), "");
 	EXPECT_EQ(rig.screen.r, 23);
@@ -1152,6 +1157,65 @@ TEST(UiRexSaveUnder, AbandonedRestoresWithoutAsking) {
 	rig.screen.feed(out.view());
 	EXPECT_EQ(rig.screen.diff(before), "");
 	EXPECT_FALSE(under.busy());
+}
+
+// #411: every paint the save-under writes - open, reshape, the verified
+// restore, the abandoned one - is ONE synchronized update when the terminal
+// takes it: the bracket from the terminal's one flag, outside the cursor save
+// and restore, never nested and never doubled.
+TEST(UiRexSaveUnder, EveryPaintIsExactlyOneBracket) {
+	constexpr std::string_view begin = "\x1b[?2026h";
+	constexpr std::string_view end = "\x1b[?2026l";
+	const auto one_bracket = [&](std::string_view bytes) {
+		std::size_t begins = 0;
+		std::size_t ends = 0;
+		for (std::size_t at = bytes.find(begin); at != std::string_view::npos;
+		     at = bytes.find(begin, at + 1))
+			++begins;
+		for (std::size_t at = bytes.find(end); at != std::string_view::npos;
+		     at = bytes.find(end, at + 1))
+			++ends;
+		return begins == 1 && ends == 1 && bytes.starts_with(std::string{begin} + "\x1b" "7")
+		       && bytes.ends_with(std::string{"\x1b" "8"} + std::string{end});
+	};
+	for (const bool abandoned : {false, true}) {
+		save_under_rig rig;
+		rig.sync.set(true);
+		const terminal before = rig.screen;
+		save_under& under = *rig.under;
+		under.note_frame(23, 0, 80, 24);
+		under.owe_snapshot(12);
+		under.work(rig.pool);
+		ASSERT_TRUE(under.holds_snapshot());
+
+		tl::small_string out;
+		const leshper::surface menu = rig.popup(8, 30, "item");
+		(void)under.paint(&menu, 5, rig.blit, rig.pool, out);
+		EXPECT_TRUE(one_bracket(out.view())) << "the open: " << out.view();
+		rig.screen.feed(out.view());
+		const leshper::surface narrow = rig.popup(4, 20, "item");
+		out.clear();
+		(void)under.paint(&narrow, 5, rig.blit, rig.pool, out);
+		EXPECT_TRUE(one_bracket(out.view())) << "the reshape, restore and paint together: "
+		                                     << out.view();
+		rig.screen.feed(out.view());
+
+		out.clear();
+		if (abandoned) {
+			under.abandon(out);
+			EXPECT_TRUE(one_bracket(out.view())) << "the abandoned restore: " << out.view();
+			rig.screen.feed(out.view());
+		} else {
+			rig.rex->vt = rig.screen.to_vt();
+			under.client().force_format = true;
+			EXPECT_TRUE(under.paint(nullptr, 0, rig.blit, rig.pool, out));
+			EXPECT_TRUE(out.empty()) << "the close itself writes nothing";
+			under.work(rig.pool);
+			EXPECT_TRUE(one_bracket(rig.written)) << "the verified restore: " << rig.written;
+			rig.screen.feed(rig.written);
+		}
+		EXPECT_EQ(rig.screen.diff(before), "") << (abandoned ? "abandoned" : "verified");
+	}
 }
 
 TEST(UiRexSaveUnder, TheFrameScrollingMovesThePopupWithIt) {
