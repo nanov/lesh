@@ -1311,8 +1311,8 @@ public:
 	[[nodiscard]] bool has_global_aliases() const noexcept override {
 		return _global_aliases != 0 && _options.on(zsh_opt::opt::aliases);
 	}
-	[[nodiscard]] uint8_t grammar_options() const noexcept override {
-		uint8_t g = 0;
+	[[nodiscard]] uint16_t grammar_options() const noexcept override {
+		uint16_t g = 0;
 		if (!_options.on(zsh_opt::opt::ignorebraces) && !_options.on(zsh_opt::opt::ignoreclosebraces))
 			g |= close_brace_ends_command;
 		if (!_options.on(zsh_opt::opt::shglob))
@@ -1331,7 +1331,10 @@ public:
 		if (_emulation.shell != emulation::sh && _emulation.shell != emulation::bash)
 			g |= zsh_grammar;
 		if (_emulation.shell != emulation::sh)
-			g |= amp_redirects;
+			g |= amp_redirects | process_substitution;
+		// zsh's `=(cmd)` (#400): bash has no such thing, and dash neither.
+		if (_emulation.shell != emulation::sh && _emulation.shell != emulation::bash)
+			g |= equals_substitution;
 		return g;
 	}
 	[[nodiscard]] bool lookup_global_alias(std::string_view name,

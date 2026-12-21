@@ -6118,6 +6118,8 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 
 	expansion_status status = expansion_status::ok;
 	lexer lx{text};
+	if (ctx.process_subs) [[unlikely]]
+		lx.allow_process_subs(true, true);
 
 	for (;;) {
 		const token seg = lx.next(ctx.mode);
@@ -6935,6 +6937,32 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 				}
 			} break;
 
+			case token_kind::seg_process_sub: {
+				// `<(...)`, `>(...)`, `=(...)` (#400): the runner starts it and keeps
+				// it until the command is over, and the word gets its pathname. One
+				// value, as zsh and bash give it: never split, never a pattern.
+				if (_runner == nullptr) {
+					status = expansion_status::command_substitution_unavailable;
+					break;
+				}
+				tl::string path;
+				switch (_runner->process_substitution(body, path)) {
+					case substitution_result::ok:
+						append_quoted(path.view(), ctx);
+						break;
+					case substitution_result::malformed:
+						_fatal_error = true;
+						status = expansion_status::malformed_expansion;
+						break;
+					case substitution_result::interrupted:
+					case substitution_result::unavailable:
+						// Both reported or silent as their `$( )` twins are above.
+						_fatal_error = true;
+						status = expansion_status::expansion_error;
+						break;
+				}
+			} break;
+
 			case token_kind::seg_arithmetic: {
 				// The lexer spans `$((...))`; strip the delimiters and evaluate. The
 				// delimiters are at fixed offsets only once the line continuations
@@ -7017,6 +7045,15 @@ void declaration_scan::note_expanded_word(std::string_view field) noexcept {
 }
 
 // One VALUE rather than a field list, in the caller's own quoting rules.
+std::string_view expander::expand_assignment_with_process_subs(std::string_view text) noexcept {
+	expand_context ctx;
+	ctx.split = false;
+	ctx.fields = false;
+	ctx.process_subs = true;
+	ctx.mode = lex_mode::assignment_interior;
+	return expand_to_value(text, ctx);
+}
+
 std::string_view expander::expand_value(std::string_view text,
                                         value_context context) noexcept {
 	expand_context ctx;
@@ -7256,7 +7293,9 @@ expansion_status expander::expand_word(const syntax::tree& t, syntax::node_index
 	// zsh's `=cmd` (#342), on any word but a pattern: an unquoted `=` first and
 	// something after it. A word with a brace group gets it per word, in
 	// expand_braces, unless ignorebraces leaves the braces as text.
-	if (text.size() > 1 && text[0] == '=') [[unlikely]] {
+	// Not `=(cmd)`, a process substitution (#400).
+	if (text.size() > 1 && text[0] == '=' && (tok.flags & syntax::flag_process_sub) == 0)
+		[[unlikely]] {
 		const auto role = n.kind == syntax::node_kind::word ? static_cast<syntax::word_role>(n.aux)
 		                                                     : syntax::word_role::ordinary;
 		if (_options.on(zsh_opt::opt::equals) && _runner != nullptr &&
@@ -7335,14 +7374,18 @@ expansion_status expander::expand_word(const syntax::tree& t, syntax::node_index
 	                       role == syntax::word_role::redirect_target ||
 	                       role == syntax::word_role::cond_operand || cond_pattern ||
 	                       role == syntax::word_role::cond_regex;
+	// A word with a process substitution in it (#400): the lexer that splits
+	// it is told, and only then looks for one.
+	const bool process_subs = (tok.flags & syntax::flag_process_sub) != 0;
 	const expand_context ctx = one_value
 		? expand_context{.split = false, .fields = false,
 		                 .pattern = role == syntax::word_role::pattern || cond_pattern,
 		                 .literal_values = (role == syntax::word_role::pattern || cond_pattern) &&
 		                                   !_options.on(zsh_opt::opt::globsubst),
 		                 .regex = role == syntax::word_role::cond_regex &&
-		                          _options.on(zsh_opt::opt::rematchquoteliteral)}
-		: expand_context{};
+		                          _options.on(zsh_opt::opt::rematchquoteliteral),
+		                 .process_subs = process_subs}
+		: expand_context{.process_subs = process_subs};
 
 	// One variable and nothing else (#326), in every role whose value is the
 	// value: a pattern escapes its quoted bytes and a regex escapes them for

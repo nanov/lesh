@@ -147,6 +147,15 @@ public:
 	// zsh's `&|` and `&!`: `&` that disowns. Off in sh and bash, where dash
 	// reads `&` then `!` and bash refuses `&|`.
 	constexpr void allow_zsh_operators(bool on) noexcept { _zsh_operators = on; }
+	// zsh's and bash's process substitution, `<(cmd)` and `>(cmd)` (#400), and
+	// zsh's `=(cmd)`: one word, taken whole, and flag_process_sub on it. Off in
+	// the sh preset, where dash reads `<` then a `(` it refuses. In word
+	// interior the same switch makes a seg_process_sub of one: the expander,
+	// the parser and the painter turn it on for a word that carries the flag.
+	constexpr void allow_process_subs(bool on, bool equals = false) noexcept {
+		_process_subs = on;
+		_equals_subs = on && equals;
+	}
 	[[nodiscard]] constexpr std::string_view source() const noexcept { return _source; }
 
 	// The bytes a token spans. Borrowed from the source, never copied.
@@ -160,6 +169,23 @@ private:
 	bool _word_groups = false;
 	bool _amp_redirects = false;
 	bool _zsh_operators = false;
+	bool _process_subs = false;
+	bool _equals_subs = false;
+	// Process substitution's (#400), out of line, all four, so a lexer that was
+	// not told pays one test. lex_word_segment's, and the `<(` it starts with.
+	[[gnu::cold, gnu::noinline]] token lex_segment_with_process_subs(lex_mode mode) noexcept;
+	// Where a process substitution starting at the byte lex_word stands on
+	// ends, its opener in `opened_at`; zero for none.
+	[[gnu::cold, gnu::noinline]] uint32_t word_process_sub_end(uint32_t start,
+	                                                          uint32_t& opened_at,
+	                                                          bool& closed) const noexcept;
+	// The same for a segment starting at `start`; zero for none.
+	[[gnu::cold, gnu::noinline]] uint32_t segment_process_sub_end(uint32_t start, lex_mode mode,
+	                                                             bool& closed) const noexcept;
+	// Where a literal run from `start` to `end` stops for a `<(` or `>(` in
+	// it (#400): at the first, or `end` for none.
+	[[gnu::cold, gnu::noinline]] uint32_t end_before_process_sub(uint32_t start,
+	                                                            uint32_t end) const noexcept;
 	bool _incomplete = false;
 	// The last scan gave up for DEPTH rather than running out of input. Set by
 	// the const scan, read by whoever finishes the token, cleared by next(): the
@@ -264,7 +290,9 @@ private:
 	bool skip_blanks() noexcept;  // returns whether anything was skipped
 	token lex_operator() noexcept;
 	token lex_word(lex_mode mode) noexcept;
-	token lex_word_segment(lex_mode mode) noexcept;
+	// Inlined into its two callers: next(), where every word pays for it, and the
+	// cold lex_segment_with_process_subs (#400).
+	[[gnu::always_inline]] token lex_word_segment(lex_mode mode) noexcept;
 };
 
 // Does `line` equal the here-document delimiter spelled `raw`, once quote removal
@@ -323,6 +351,9 @@ struct here_doc_extent {
 // It is a free function over (source, token) for the reason the lexer itself is
 // restartable at any offset: a caller holding a token and the bytes it came from
 // can ask, without a parse.
+//
+// A process substitution's segment (#400) has one too: past its two-byte
+// opener, `<(`, `>(` or `=(`.
 //
 // Returns false when there is no interior a SPAN can honestly describe - a
 // backquoted body carrying a backslash, whose interior is text POSIX rewrites

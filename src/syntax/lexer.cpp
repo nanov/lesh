@@ -42,6 +42,9 @@ enum : uint8_t {
 	byte_close_bracket = 1 << 4,
 	byte_close_brace = 1 << 5,
 	byte_extended = 1 << 6,  // `#` or `^`: extendedglob's, see flag_extended
+	// Not a byte's: set by lex_word when it takes a process substitution whole
+	// (#400), so the flag rides the test that already reads the brace bits.
+	byte_process_sub = 1 << 7,
 };
 constexpr uint8_t kBracketPair = byte_open_bracket | byte_close_bracket;
 constexpr std::array<uint8_t, 256> kWordByte = [] {
@@ -129,7 +132,8 @@ bool lexer::starts_a_command(uint32_t p, uint32_t begin) const noexcept {
 
 bool command_sub_interior(std::string_view source, const token& segment,
                           uint32_t& begin, uint32_t& end) noexcept {
-	if (segment.kind != token_kind::seg_command_sub)
+	if (segment.kind != token_kind::seg_command_sub &&
+	    segment.kind != token_kind::seg_process_sub)
 		return false;
 	// A token drawn from an ALIAS body sits above the input in the tree's virtual
 	// text space (see tree::add_text_region), and this function is handed the
@@ -146,7 +150,9 @@ bool command_sub_interior(std::string_view source, const token& segment,
 		--stop;
 
 	uint32_t open;
-	if (source[segment.offset] == '`') {
+	if (segment.kind == token_kind::seg_process_sub) {
+		open = segment.offset + 2;
+	} else if (source[segment.offset] == '`') {
 		open = segment.offset + 1;
 		// BACKQUOTES ARE EXCLUDED THE MOMENT A BACKSLASH APPEARS. POSIX 2.6.3 makes
 		// the backquoted text the interior AFTER removing a `\` that precedes `$`,
@@ -633,6 +639,11 @@ uint32_t lexer::skip_quoted_or_expansion(uint32_t at, bool inside_double_quotes,
 		} else {
 			return at;
 		}
+	} else if ((first == '<' || first == '>' || first == '=') && as_command &&
+	           char_at(p + 1) == '(') {
+		// A process substitution (#400): a command list, as `$(` opens one.
+		p += 1;
+		open(')', 1, /*single_is_ordinary=*/false);
 	} else if (first == '(' && bare_paren) {
 		// `((` with no `$`: an arithmetic command, scanned as `$((` is.
 		open(')', 1, /*single_is_ordinary=*/false, /*arithmetic=*/true);
@@ -982,6 +993,9 @@ token lexer::lex_operator() noexcept {
 		case '(': return emit(token_kind::lparen, at1);
 		case ')': return emit(token_kind::rparen, at1);
 		case '<':
+			// zsh's `cat <<(cmd)`: a `<` from a process substitution (#400).
+			if (c1 == '<' && c2 == '(' && _equals_subs) [[unlikely]]
+				return emit(token_kind::less, at1);
 			if (c1 == '<' && c2 == '<') return emit(token_kind::tless, at3);
 			if (c1 == '<' && c2 == '-') return emit(token_kind::dless_dash, at3);
 			if (c1 == '<') return emit(token_kind::dless, at2);
@@ -1058,9 +1072,11 @@ token lexer::lex_word(lex_mode mode) noexcept {
 				flag_literal |
 				((bytes & byte_open_bracket) != 0 && t.length > 1 ? flag_open_bracket : 0) |
 				((bytes & byte_extended) != 0 ? flag_extended : 0));
-		if ((bytes & (byte_brace | byte_close_brace)) != 0) [[unlikely]]
-			t.flags |= static_cast<uint8_t>(((bytes & byte_brace) != 0 ? flag_brace : 0) |
-			                                ((bytes & byte_close_brace) != 0 ? flag_close_brace : 0));
+		if ((bytes & (byte_brace | byte_close_brace | byte_process_sub)) != 0) [[unlikely]]
+			t.flags |= static_cast<uint8_t>(
+				((bytes & byte_brace) != 0 ? flag_brace : 0) |
+				((bytes & byte_close_brace) != 0 ? flag_close_brace : 0) |
+				((bytes & byte_process_sub) != 0 ? flag_process_sub : 0));
 		return t;
 	};
 
@@ -1271,6 +1287,29 @@ token lexer::lex_word(lex_mode mode) noexcept {
 			}
 			++_position;
 			continue;
+		}
+
+		// A PROCESS SUBSTITUTION (#400), taken whole wherever the word stands:
+		// `cat <(ls)`, zsh's and bash's `pre<(ls)post` and `2>(ls)`, and `=(ls)`
+		// only where the word begins, since `x=(a b)` is an array. Delimited by
+		// the scan `$(` takes, so a `)` in quotes, a comment or a `case` pattern
+		// closes nothing. Only where the lexer was told: anywhere else `<` and
+		// `>` are the operators they always were, and a `(` ends the word.
+		// The `=` was taken as a plain byte, so `=(` is seen at its paren.
+		if (_process_subs && mode == lex_mode::command && (c == '<' || c == '>' || c == '('))
+			[[unlikely]] {
+			uint32_t opened_at = 0;
+			bool closed = false;
+			if (const uint32_t end = word_process_sub_end(start, opened_at, closed); end != 0) {
+				literal = false;
+				bytes |= byte_process_sub;
+				_position = end;
+				if (!closed) {
+					_incomplete = true;
+					return finish(token_error::unterminated_command_sub, opened_at);
+				}
+				continue;
+			}
 		}
 
 		// zsh's group inside a word (#347); see allow_word_groups.
@@ -1575,6 +1614,82 @@ token lexer::lex_word_segment(lex_mode mode) noexcept {
 	return finish(token_kind::seg_literal);
 }
 
+// A segment where the word was found to hold a process substitution (#400):
+// `<(` and `>(` anywhere outside quotes, `=(` where the word begins - at the
+// start of the text, or past the blank or operator before it when the scan
+// runs over the whole line, as the parser's does. Around lex_word_segment
+// rather than inside it, so a word without one pays a single test in next().
+token lexer::lex_segment_with_process_subs(lex_mode mode) noexcept {
+	const uint32_t start = _position;
+	const char c = _source[start];
+	if ((c == '<' || c == '>' || c == '=') &&
+	    (mode == lex_mode::word_interior || mode == lex_mode::assignment_interior)) {
+		bool closed = false;
+		if (const uint32_t end = segment_process_sub_end(start, mode, closed); end != 0) {
+			_position = end;
+			token t;
+			t.kind = token_kind::seg_process_sub;
+			t.offset = start;
+			t.length = end - start;
+			if (!closed) {
+				_incomplete = true;
+				t.error = _too_deep ? token_error::nested_too_deeply
+				                    : token_error::unterminated_command_sub;
+				if (_too_deep)
+					_incomplete = false;
+				else
+					t.error_offset = start;
+			}
+			return t;
+		}
+	}
+	token t = lex_word_segment(mode);
+	// A literal run stops before one, found after the run rather than tested
+	// per byte in it.
+	if (t.kind == token_kind::seg_literal &&
+	    (mode == lex_mode::word_interior || mode == lex_mode::assignment_interior)) {
+		_position = end_before_process_sub(start, _position);
+		t.length = _position - start;
+	}
+	return t;
+}
+
+uint32_t lexer::word_process_sub_end(uint32_t start, uint32_t& opened_at,
+                                     bool& closed) const noexcept {
+	const char c = _source[_position];
+	if ((c == '<' || c == '>') && char_at(_position + 1) == '(')
+		opened_at = _position;
+	else if (c == '(' && _equals_subs && _position == start + 1 && _source[start] == '=')
+		opened_at = start;
+	else
+		return 0;
+	return skip_quoted_or_expansion(opened_at, false, &closed, /*as_command=*/true);
+}
+
+uint32_t lexer::segment_process_sub_end(uint32_t start, lex_mode mode,
+                                        bool& closed) const noexcept {
+	const char c = _source[start];
+	if (char_at(start + 1) != '(' ||
+	    (mode != lex_mode::word_interior && mode != lex_mode::assignment_interior) ||
+	    (c == '=' && start != 0 && !is_word_terminator(_source[start - 1])))
+		return 0;
+	return skip_quoted_or_expansion(start, false, &closed, /*as_command=*/true);
+}
+
+uint32_t lexer::end_before_process_sub(uint32_t start, uint32_t end) const noexcept {
+	for (uint32_t p = start; p < end; ++p) {
+		const char ch = _source[p];
+		if (ch == '\\') {
+			++p;  // the escaped byte, or the newline of a continuation
+			continue;
+		}
+		if ((ch == '<' || ch == '>') && p > start && p + 1 < _source.size() &&
+		    _source[p + 1] == '(')
+			return p;
+	}
+	return end;
+}
+
 uint32_t subscript_end(std::string_view text, uint32_t open, bool inside_double_quotes) noexcept {
 	if (open >= text.size() || text[open] != '[')
 		return open;
@@ -1617,6 +1732,8 @@ token lexer::next(lex_mode mode) noexcept {
 			t.offset = _position;
 			return t;
 		}
+		if (_process_subs) [[unlikely]]
+			return lex_segment_with_process_subs(mode);
 		return lex_word_segment(mode);
 	}
 
@@ -1693,8 +1810,11 @@ token lexer::next(lex_mode mode) noexcept {
 				fits = false;
 			ahead = past_continuations(ahead + 1);
 		}
+		// `2>(cmd)` is a word, `2` and a process substitution, as zsh and bash
+		// read it (#400).
 		if (fits && ahead < _source.size() &&
-		    (_source[ahead] == '<' || _source[ahead] == '>')) {
+		    (_source[ahead] == '<' || _source[ahead] == '>') &&
+		    !(_process_subs && char_at(ahead + 1) == '(')) {
 			token t;
 			t.kind = token_kind::io_number;
 			t.offset = _position;
@@ -1759,7 +1879,10 @@ token lexer::next(lex_mode mode) noexcept {
 		 ((mode >= lex_mode::conditional_operand) && c != '(' &&
 		  !(regex && c == '|' && peek(1) != '|') &&
 		  !(c == '<' && scan_numeric_range(_position) != 0)));
-	token t = operator_here ? lex_operator() : lex_word(mode);
+	// `<(` and `>(` begin a WORD where the lexer was told (#400).
+	const bool process_sub = operator_here && (c == '<' || c == '>') && _process_subs &&
+	                         mode == lex_mode::command && peek(1) == '(';
+	token t = operator_here && !process_sub ? lex_operator() : lex_word(mode);
 	if (skipped)
 		t.flags |= flag_preceded_by_blank;
 	return t;

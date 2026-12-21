@@ -20,9 +20,10 @@ namespace {
 class zsh_grammar final : public alias_source {
 public:
 	bool lookup_alias(std::string_view, std::string_view&) const override { return false; }
-	uint8_t grammar_options() const noexcept override {
+	uint16_t grammar_options() const noexcept override {
 		return close_brace_ends_command | groups_in_words | zsh_loop_forms | short_loops |
-		       short_repeat | zsh_grammar_bit | amp_redirects;
+		       short_repeat | zsh_grammar_bit | amp_redirects | process_substitution |
+		       equals_substitution;
 	}
 
 private:
@@ -65,6 +66,14 @@ TEST(Deparse, AssignmentsAndRedirections) {
 	                  "f () {\n\tx=1 y=(a b) cmd > out 2>&1 < in\n\tc a > o\n\tx=2 \n\ta[2]=5 \n}\n");
 	expect_round_trip("f() { a 2>/dev/null >>f 3<&0 4<>g >|h &>i &>>j; exec 3>&-; }");
 	expect_round_trip("f() { typeset -a arr=(1 2); local y=3 z; typeset foo; }");
+}
+
+// #400: printed as written, the way zsh prints them, and parsed back the same.
+TEST(Deparse, ProcessSubstitutions) {
+	expect_round_trip("f() { cat <(echo a) =(echo b) >(cat) 2>(x) < <(echo \"(\"); diff <(ls; echo \")\") pre<(a)post; }",
+	                  "f () {\n\tcat <(echo a) =(echo b) >(cat) 2>(x) < <(echo \"(\")\n"
+	                  "\tdiff <(ls; echo \")\") pre<(a)post\n}\n");
+	expect_round_trip("f() { while read l; do :; done < <(cmd) }");
 }
 
 TEST(Deparse, IfAndLoops) {

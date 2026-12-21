@@ -153,6 +153,19 @@ using lesh::ui::highlighter;
 // ordinary case, which is what "zero heap on the compute path" means.
 using lesh::tl::arena_blocks;
 
+// The highlight parse's one grammar option (#400): process substitution, so
+// `cat <(ls)` and `diff =(a) =(b)` are words with a substitution in them and
+// not a `<` before a `(` painted as an error. Still no alias table, for #95's
+// reason below, and nothing else the shell's options would change.
+class highlight_grammar final : public alias_source {
+public:
+	bool lookup_alias(std::string_view, std::string_view&) const override { return false; }
+	[[nodiscard]] std::uint16_t grammar_options() const noexcept override {
+		return process_substitution | equals_substitution;
+	}
+};
+const highlight_grammar kHighlightGrammar{};
+
 // --- The painter ------------------------------------------------------------
 //
 // EMISSION ORDER IS THE CONTRACT, and it is the only thing standing in for a
@@ -266,6 +279,7 @@ private:
 			case token_kind::seg_double_quoted:        return _styles->string_double;
 			case token_kind::seg_parameter:            return _styles->expansion_parameter;
 			case token_kind::seg_command_sub:          return _styles->expansion_command;
+			case token_kind::seg_process_sub:          return _styles->expansion_command;
 			case token_kind::seg_arithmetic:           return _styles->expansion_arithmetic;
 			case token_kind::seg_tilde:                return _styles->expansion_tilde;
 			default:                                   return LESH_STYLE_NONE;
@@ -288,10 +302,13 @@ private:
 	// The lexed text is a view into the snapshot, so this borrows and copies
 	// nothing.
 	void paint_segments(std::string_view text, std::uint32_t base, lex_mode mode,
-	                    int depth) const noexcept {
+	                    int depth, bool process_subs = false) const noexcept {
 		if (depth >= kMaxSegmentDepth || text.empty())
 			return;
 		lexer scan(text);
+		// A word the parse found a `<(...)` in (#400) is lexed as the expander
+		// lexes it, with the substitution one segment.
+		scan.allow_process_subs(process_subs, true);
 		for (;;) {
 			const token seg = scan.next(mode);
 			if (seg.kind == token_kind::end)
@@ -363,12 +380,13 @@ private:
 				(_is_assignment != nullptr && _is_assignment[i] != 0)
 					? text.find('=')
 					: std::string_view::npos;
+			const bool process_subs = (t.flags & flag_process_sub) != 0;
 			if (eq != std::string_view::npos)
 				paint_segments(text.substr(eq + 1),
 				               t.offset + static_cast<std::uint32_t>(eq) + 1,
-				               lex_mode::assignment_interior, 0);
+				               lex_mode::assignment_interior, 0, process_subs);
 			else
-				paint_segments(text, t.offset, lex_mode::word_interior, 0);
+				paint_segments(text, t.offset, lex_mode::word_interior, 0, process_subs);
 		}
 		return superseded() ? LESH_ERR_SUPERSEDED : LESH_OK;
 	}
@@ -560,8 +578,8 @@ std::int32_t highlight(lesh_request* request, void* userdata) {
 	}
 
 	const std::string_view source{snapshot == nullptr ? "" : snapshot, length};
-	// THE HIGHLIGHT PARSE PASSES NO ALIAS TABLE, which is parse()'s default and
-	// #95's whole finding: with a table, `alias e='echo '` puts the substituted
+	// THE HIGHLIGHT PARSE PASSES NO ALIAS TABLE - only a grammar (#400) - and
+	// that is #95's whole finding: with a table, `alias e='echo '` puts the substituted
 	// tokens in a text region and the `e` the user typed is covered by no token
 	// at all. The painter paints what was typed.
 	//
@@ -569,7 +587,7 @@ std::int32_t highlight(lesh_request* request, void* userdata) {
 	// not on the one the line will run on (parse_context). A line deeper than it
 	// is painted down to the limit and left plain below; the accepted line is
 	// parsed again with the execution limit.
-	const tree parsed = parse(self->pool, source, nullptr, parse_context::reactor);
+	const tree parsed = parse(self->pool, source, &kHighlightGrammar, parse_context::reactor);
 	char* assignments =
 		parsed.token_count() == 0 ? nullptr : blocks.take(parsed.token_count(), 1);
 	painter paint{request, parsed, *self, assignments};

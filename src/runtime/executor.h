@@ -617,6 +617,12 @@ private:
 	};
 	[[nodiscard]] assignment_parts expand_assignment_parts(std::string_view text,
 	                                                       tl::arena_blocks& blocks);
+	// expand_assignment_parts for an assignment of a tree with a process
+	// substitution in it (#400): zsh's `x=<(ls)` starts it. Out of line, so
+	// the assignment of every other tree runs the code it ran before.
+	[[gnu::noinline]] assignment_parts expand_assignment_parts_of(const syntax::tree& t,
+	                                                             syntax::node_index word,
+	                                                             tl::arena_blocks& blocks);
 	// `NAME=value` from the two halves, in `blocks`.
 	[[nodiscard]] static std::string_view join_assignment(const assignment_parts& parts,
 	                                                      tl::arena_blocks& blocks);
@@ -733,12 +739,23 @@ private:
 	class loop_scope : private unwind_canary::guard {
 	public:
 		explicit loop_scope(tree_walking_executor& owner) noexcept
-			: _owner(owner) { ++_owner._loop_depth; }
+			: _owner(owner), _process_subs_mark(owner._process_subs.size()) {
+			++_owner._loop_depth;
+		}
 		~loop_scope() { --_owner._loop_depth; }
 		loop_scope(const loop_scope&) = delete;
 		loop_scope& operator=(const loop_scope&) = delete;
+		// After each run of the body: the process substitutions its commands
+		// started end with it (#400). A body that is one command - `repeat 200
+		// cat <(x)`, `for i (a b) cat <(x)` - is no list, so no list element
+		// finishes them, and without this every iteration left a child unreaped.
+		void end_iteration(const syntax::tree& t) const noexcept {
+			if (t.has_process_subs() && _owner.process_subs_since(_process_subs_mark)) [[unlikely]]
+				_owner.finish_process_subs(_process_subs_mark);
+		}
 	private:
 		tree_walking_executor& _owner;
+		size_t _process_subs_mark;
 	};
 	void run_pending_traps();
 	void abandon_line(int status);
@@ -946,6 +963,18 @@ private:
 	                            const syntax::tree* t = nullptr,
 	                            syntax::node_index command = 0,
 	                            bool standard_path = false);
+	[[nodiscard]] spawned spawn_command(tl::arena_array<char*>& argv, const spawn_context& ctx,
+	                                    const tl::arena_array<std::string_view>* assignments,
+	                                    const syntax::tree* t, syntax::node_index command,
+	                                    bool standard_path);
+	// spawn for a command with a process substitution pending or named by a
+	// redirection (#400): starts the operands', hands the command what is not
+	// yet handed - close-on-exec cleared, so it holds them across exec or
+	// `posix_spawn` alike - and closes the shell's copies once it has them.
+	[[gnu::noinline]] spawned spawn_with_process_subs(
+		tl::arena_array<char*>& argv, const spawn_context& ctx,
+		const tl::arena_array<std::string_view>* assignments, const syntax::tree* t,
+		syntax::node_index command, bool standard_path);
 
 	// Whether a command may take the spawn lane: `posix_spawn` with the
 	// redirections applied in this process gives the process the fork lane's
@@ -1179,6 +1208,78 @@ private:
 	[[nodiscard]] substitution_result capture(std::string_view code,
 	                                          tl::arena_array<char>& out);
 
+	// PROCESS SUBSTITUTION (#400): `<(cmd)`, `>(cmd)` and zsh's `=(cmd)`, `whole`
+	// as written. Forks the child, keeps the shell's end of its pipe - above 9 and
+	// close-on-exec, as zsh keeps it - or the temporary file `=()` filled, and
+	// writes the pathname into `path`. See process_sub for what is kept and
+	// process_sub_scope for when it goes.
+	[[nodiscard]] substitution_result start_process_sub(std::string_view whole, tl::string& path);
+	// What a process substitution leaves until its command is over.
+	struct process_sub {
+		int fd = -1;          // the shell's end, `/dev/fd/N`; -1 once closed
+		pid_t pid = 0;        // the child; 0 once reaped
+		bool waited = false;  // zsh's `>(...)`: waited for after the command
+		bool inherited = false;  // close-on-exec cleared: the command holds it
+		tl::string file;      // `=(...)`'s temporary file, removed after
+	};
+	// Clears close-on-exec on what the command's expansion started from `mark`
+	// on, so the command and what it runs hold the fds (#400): an external
+	// command, a function body's commands, the commands of a `for` body. Before
+	// that, a fork for anything else - a sibling substitution, a `$( )` - does
+	// not keep a pipe open its reader is waiting to see closed.
+	[[gnu::cold, gnu::noinline]] void inherit_process_subs(size_t mark) noexcept;
+	// A function body's commands hold the fds of the call's words: those not
+	// yet handed to a command (#400). Reached only from a tree that has one.
+	[[gnu::cold, gnu::noinline]] void hand_process_subs_to_body() noexcept;
+	// Closes the shell's ends from `mark` on, once the command has them: an
+	// external command right after it starts.
+	void close_process_sub_fds(size_t mark) noexcept;
+	// The command is over: closes, waits for zsh's `>(...)`, removes the
+	// `=(...)` files, and reaps the children no one waits for that have ended.
+	void finish_process_subs(size_t mark) noexcept;
+	// In a child forked while a command's substitutions are being started:
+	// closes the ones not yet handed to the command, whose readers or writers
+	// must not wait on this process, and forgets them.
+	void drop_unhanded_process_subs() noexcept;
+	// An external command's redirection to a process substitution - `cmd >
+	// >(x)`, `cmd < <(y)` - is started before the fork, so the shell removes
+	// an `=(...)` file after the command and reaps the children; the forked
+	// child applies the operand as expanded (_started_operands). False when
+	// an expansion failed, which has been reported.
+	[[nodiscard]] bool start_operand_process_subs(const syntax::tree& t, syntax::node_index command);
+	struct started_operand {
+		const syntax::node* redirect = nullptr;
+		tl::string text;
+	};
+	// Where the substitutions not yet handed to a command begin: the current
+	// command's, past those an outer command - a function call - holds.
+	[[nodiscard]] size_t first_unhanded_process_sub() const noexcept {
+		size_t i = _process_subs.size();
+		while (i > 0 && !_process_subs[i - 1].inherited)
+			--i;
+		return i;
+	}
+	[[nodiscard]] bool process_subs_since(size_t mark) const noexcept {
+		return _process_subs.size() != mark;
+	}
+	// Finishes on the way out whatever the command started past where it began.
+	class process_sub_scope {
+	public:
+		explicit process_sub_scope(tree_walking_executor& owner) noexcept
+			: _owner(owner), _mark(owner._process_subs.size()) {}
+		~process_sub_scope() {
+			if (_owner._process_subs.size() != _mark) [[unlikely]]
+				_owner.finish_process_subs(_mark);
+		}
+		process_sub_scope(const process_sub_scope&) = delete;
+		process_sub_scope& operator=(const process_sub_scope&) = delete;
+		[[nodiscard]] size_t mark() const noexcept { return _mark; }
+		[[nodiscard]] bool any() const noexcept { return _owner._process_subs.size() != _mark; }
+	private:
+		tree_walking_executor& _owner;
+		size_t _mark;
+	};
+
 	// A `$( )` body run WITHOUT the subshell's fork (#291), when the subshell
 	// could not have been told apart: one simple command whose expansions leave
 	// nothing behind. True when it ran here, `$?` and the substitution count
@@ -1212,6 +1313,10 @@ private:
 		}
 		bool command_path(std::string_view name, tl::string& out) override {
 			return _owner.command_path(name, out);
+		}
+		substitution_result process_substitution(std::string_view whole,
+		                                         tl::string& path) override {
+			return _owner.start_process_sub(whole, path);
 		}
 	private:
 		tree_walking_executor& _owner;
@@ -1408,6 +1513,15 @@ private:
 	// The ZERR trap's body is running, and does not run again for its own
 	// failures (_trap_running's, for the one condition that is not a signal).
 	bool _zerr_running = false;
+	// The process substitutions the commands being run have started (#400),
+	// innermost last. Last, so no member a command reads moves.
+	tl::vector<process_sub> _process_subs;
+	// bash's `$!` after a process substitution: the last one's pid, left
+	// unreaped so `wait $!` can still have its status.
+	pid_t _process_sub_bang = 0;
+	// The operands start_operand_process_subs expanded, for the child's
+	// apply_redirection; emptied once the command has started.
+	tl::vector<started_operand> _started_operands;
 };
 
 } // namespace lesh::runtime
