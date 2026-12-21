@@ -142,6 +142,13 @@ public:
 	[[nodiscard]] int run_input(std::string_view source, bool echo_when_verbose = true,
 	                            script_input* input = nullptr);
 
+	// THE INPUT IS ALL THE SHELL WILL RUN (#420): `lesh -c`, whose process ends
+	// with it. Its last command may then replace the shell instead of being
+	// spawned and waited for, as dash, bash and zsh do - under #306's rules
+	// plus the shell's own (see may_replace_child). Main's to set, never a unit
+	// test's: a test's executor runs in the test process.
+	void set_last_in_place(bool on) noexcept { _input_is_the_shell = on; }
+
 	// `eval SOURCE` without the word: in this environment, one command at a
 	// time, under the same 500-deep bound as `eval` and `.`. Lua's `lesh.cmd`
 	// (#258) is the caller - a foreign entry that re-enters the shell is a
@@ -468,9 +475,14 @@ private:
 	int run_async(const syntax::tree& t, syntax::node_index n);
 	// Marks the command `body` ends in as the last thing this forked child
 	// runs, so it may replace the child rather than fork from it (#306).
-	void claim_last_command(const syntax::tree& t, syntax::node_index body) noexcept;
+	// `shells_own` when the process is the shell itself, ending with its input
+	// (#420); run_if and run_case pass the claim on with the flag it had.
+	void claim_last_command(const syntax::tree& t, syntax::node_index body,
+	                        bool shells_own = false) noexcept;
 	// True when `n` is that command and nothing still needs the shell alive.
 	[[nodiscard]] bool may_replace_child(const syntax::tree& t, syntax::node_index n) const;
+	// What the shell itself would still do on its way out (#420).
+	[[nodiscard]] bool shell_has_more_to_do() const noexcept;
 	// True when `n` is that claimed node, whatever the traps say: an `if` or a
 	// `case` passes the claim on to the branch it takes (#307).
 	[[nodiscard]] bool is_claimed(const syntax::tree& t, syntax::node_index n) const noexcept {
@@ -1442,6 +1454,11 @@ private:
 	// address could match a command the claim was never made for.
 	uint64_t _last_tree = 0;
 	syntax::node_index _last_node = syntax::no_node;
+	// The claim was made in the shell itself, on the last command of `-c`
+	// (#420), and not in a forked child: see shell_has_more_to_do.
+	bool _claim_is_shells = false;
+	// Set by main for `-c`: see set_last_in_place.
+	bool _input_is_the_shell = false;
 	// Set by break, continue and return; consumed by the enclosing loop or
 	// function. _flow_level implements `break 2`.
 	control_flow _flow = control_flow::normal;

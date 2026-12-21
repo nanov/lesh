@@ -1740,6 +1740,11 @@ public:
 	// Read once, in the constructor; a forked child inherits the answer.
 	void set_spawns_without_fork(bool v) noexcept { _spawns_without_fork = v; }
 	[[nodiscard]] bool spawns_without_fork() const noexcept { return _spawns_without_fork; }
+	// Whether the last command of `lesh -c` may replace the shell (#420). True
+	// unless the process was started with `LESH_LAST=wait`, which puts it back
+	// on a spawn (or fork) and a wait: the bisect switch for #420. Read once, in
+	// the constructor.
+	[[nodiscard]] bool last_in_place() const noexcept { return _last_in_place; }
 
 	// Where a builtin's standard output goes while a `$( )` runs it in this
 	// process (#291), or null for stdout. Read through output_sink by the
@@ -2429,6 +2434,7 @@ private:
 	bool _forms_process_groups = false;
 	// See spawns_without_fork.
 	bool _spawns_without_fork = true;
+	bool _last_in_place = true;
 	// See captured_output.
 	lesh::tl::string* _captured_output = nullptr;
 	// Non-owning; see set_binding_console. Null in every non-interactive shell,
