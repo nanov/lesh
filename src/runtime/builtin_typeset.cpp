@@ -1490,8 +1490,6 @@ option_query query_option(const shell_state& state, std::string_view word) {
 
 namespace {
 
-enum class option_change { applied, unknown, refused };
-
 // One zsh option word: an alias resolved and a state option judged first,
 // then lesh's own option when it has one and a recorded one otherwise, the
 // name before the name without its `no`, as zsh looks them up.
@@ -1528,6 +1526,10 @@ option_change apply_zsh_option(shell_state& state, std::string_view word, bool e
 
 bool set_option_word(shell_state& state, std::string_view word, bool enable) {
 	return apply_zsh_option(state, word, enable) == option_change::applied;
+}
+
+option_change change_option_word(shell_state& state, std::string_view word, bool enable) {
+	return apply_zsh_option(state, word, enable);
 }
 
 namespace {

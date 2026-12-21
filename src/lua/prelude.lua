@@ -98,6 +98,8 @@ local function closest_option(name)
 		end
 		option_names[#option_names + 1] = "wordchars"
 	end
+	-- zsh's spelling (#415): case and underscores do not count.
+	name = string.lower((string.gsub(name, "_", "")))
 	local best, best_d = nil, 3
 	for _, candidate in next, option_names do
 		local d = distance(name, candidate)
@@ -112,6 +114,16 @@ local function unknown_option(file, line, name)
 	local near = closest_option(name)
 	warn(file, line, "unknown option '" .. name .. "'"
 		.. (near and (" (did you mean '" .. near .. "'?)") or ""))
+end
+
+-- A failed write: an option zsh will not change (`interactive`, ...), or one
+-- that does not exist.
+local function option_failed(file, line, name, why)
+	if why == "refused" then
+		warn(file, line, "can't change option '" .. name .. "'")
+	else
+		unknown_option(file, line, name)
+	end
 end
 
 local function is_name(name)
@@ -183,10 +195,10 @@ local opt = setmetatable({}, {
 		end
 		local file, line = caller(1)
 		one[name] = value
-		local failed = api.option_set(one, file, line)
+		local failed, failures = api.option_set(one, file, line)
 		one[name] = nil
 		if failed ~= 0 then
-			unknown_option(file, line, name)
+			option_failed(file, line, name, failures[name])
 		end
 	end,
 	__call = function(_, map)
@@ -227,7 +239,7 @@ local opt = setmetatable({}, {
 		local failed, failures = api.option_set(map, file, line)
 		if failed ~= 0 then
 			for _, name in next, sorted_keys(failures) do
-				unknown_option(file, line, name)
+				option_failed(file, line, name, failures[name])
 			end
 		end
 	end,

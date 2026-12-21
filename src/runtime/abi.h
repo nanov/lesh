@@ -63,19 +63,25 @@ typedef struct lesh_origin {
 
 /* --- options -------------------------------------------------------------- */
 
-/* `*enable_out` is 0 or 1. LESH_ERR_NOTFOUND for a name `set -o` does not
- * know. */
+/* EVERY OPTION `setopt` OR `set -o` NAMES (#415), by zsh's rules: case and
+ * underscores do not count, and a `no` in front turns an option around
+ * unless the whole word is an option (`nomatch`, `notify`). A `set -o` name
+ * spelled exactly is looked up first. */
+
+/* `*enable_out` is 0 or 1. LESH_ERR_NOTFOUND for a name no option has. */
 int32_t lesh_option_get(lesh_shell* shell, const char* name, size_t name_len,
                         int32_t* enable_out);
 
-/* `enable[i]` is 0 or 1. Per entry: LESH_OK, or LESH_ERR_NOTFOUND for an
- * unknown name (nothing changed for it). */
+/* `enable[i]` is 0 or 1. Per entry: LESH_OK; LESH_ERR_NOTFOUND for an
+ * unknown name; LESH_ERR_REFUSED for an option zsh will not change
+ * (`interactive`, ...). Nothing changed for a failed entry. */
 int32_t lesh_option_set(lesh_shell* shell, const char* const* names, const size_t* name_lens,
                         const int32_t* enable, size_t count, const lesh_origin* origin,
                         int32_t* status);
 
-/* The `index`th option long name (0-based), in `set -o`'s order;
- * LESH_ERR_NOTFOUND past the last. For did-you-mean, and for listing. */
+/* The `index`th option name (0-based): `set -o`'s long names in its order,
+ * then every other row `setopt` knows, in zsh's order. LESH_ERR_NOTFOUND past
+ * the last. For did-you-mean, and for listing. */
 int32_t lesh_option_name(lesh_shell* shell, size_t index, char* out, size_t capacity,
                          size_t* length_out);
 

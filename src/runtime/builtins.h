@@ -834,6 +834,11 @@ enum class option_query { off, on, unknown };
 // `set -o word` as zsh reads it, any option `setopt` names: false when there
 // is no such option or it may not change.
 [[nodiscard]] bool set_option_word(shell_state& state, std::string_view word, bool enable);
+// The same, saying why a word was not applied: no such option, or one zsh
+// refuses to change (`interactive`, ...). `lesh.opt`'s write (#415).
+enum class option_change { applied, unknown, refused };
+[[nodiscard]] option_change change_option_word(shell_state& state, std::string_view word,
+                                               bool enable);
 // The option row (zsh_opt::at) a word names as `setopt` and `emulate -o` read
 // it - zsh's spelling rules, an alias resolved, a `no` turning it around in
 // `enable` - or -1. The command line's `-o NAME` falls back to it (#329).
