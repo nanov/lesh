@@ -106,8 +106,9 @@ lesh::runtime::emulation started_as(const char* argv0) {
 int run_shell(std::string_view source, lesh::tl::buffer_pool& pool,
               lesh::runtime::shell_state& state,
               bool echo_when_verbose = true,
-              lesh::runtime::script_input* input = nullptr) {
+              lesh::runtime::script_input* input = nullptr, bool last_in_place = false) {
 	lesh::runtime::tree_walking_executor executor{pool, state};
+	executor.set_last_in_place(last_in_place);
 	return executor.run_input(source, echo_when_verbose, input);
 }
 
@@ -537,8 +538,10 @@ int start_shell(int argc, char** argv, const char* own_path) {
 			state.set_command_string_name(slash == std::string_view::npos ? zero
 			                                                              : zero.substr(slash + 1));
 		}
-		// `-c` does not echo under `set -v`; see run_shell.
-		return run_shell(command_string, pool, state, false);
+		// `-c` does not echo under `set -v`; see run_shell. Its last command may
+		// replace the shell, as in dash, bash and zsh (#420) - a script's does
+		// not, in any of the three, and does not here.
+		return run_shell(command_string, pool, state, false, nullptr, state.last_in_place());
 	}
 	if (script_path) {
 		int script = ::open(script_path, O_RDONLY | O_CLOEXEC);

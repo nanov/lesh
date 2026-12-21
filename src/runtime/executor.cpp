@@ -2256,6 +2256,26 @@ size_t script_input::resume_at(size_t fallback, size_t limit) noexcept {
 	return moved > limit ? limit : moved;
 }
 
+// Whether nothing executable follows `at`: blanks, newlines and `#` comments.
+// A comment can start here only where a word could, which is after a blank or
+// a newline - and where the parser stopped, a command ended.
+static bool only_comments_left(std::string_view source, size_t at) noexcept {
+	while (at < source.size()) {
+		const char c = source[at];
+		if (c == ' ' || c == '\t' || c == '\n') {
+			++at;
+		} else if (c == '#') {
+			const size_t eol = source.find('\n', at);
+			if (eol == std::string_view::npos)
+				return true;
+			at = eol + 1;
+		} else {
+			return false;
+		}
+	}
+	return true;
+}
+
 int tree_walking_executor::run_input(std::string_view source, bool echo_when_verbose,
                                      script_input* input) {
 	int status = _state.last_status();
@@ -2282,6 +2302,10 @@ int tree_walking_executor::run_input(std::string_view source, bool echo_when_ver
 		// reading fd 0 finds it positioned at the byte after itself (#67).
 		if (input != nullptr)
 			input->hand_back(at);
+		// The last command of `-c` may replace the shell (#420): nothing is read
+		// after this tree, so its last command is the shell's last.
+		if (_input_is_the_shell && only_comments_left(source, at)) [[unlikely]]
+			claim_last_command(parsed, parsed.root(), /*shells_own=*/true);
 		status = run_parsed(parsed);
 		_state.forget_origin(parsed);
 		// THIS is the prompt an interrupted command returns to (#52). Clearing the
@@ -3100,7 +3124,7 @@ int tree_walking_executor::run_if(const tree& t, node_index n) {
 			return cond;
 		if (cond == 0) {
 			if (last)
-				claim_last_command(t, t.child_of(self, i * 2 + 1));
+				claim_last_command(t, t.child_of(self, i * 2 + 1), _claim_is_shells);
 			return run_node(t, t.child_of(self, i * 2 + 1));
 		}
 	}
@@ -3108,7 +3132,7 @@ int tree_walking_executor::run_if(const tree& t, node_index n) {
 	// Whatever follows the (condition, body) pairs is the else branch.
 	if (self.children_count > pairs * 2) {
 		if (last)
-			claim_last_command(t, t.child_of(self, pairs * 2));
+			claim_last_command(t, t.child_of(self, pairs * 2), _claim_is_shells);
 		return run_node(t, t.child_of(self, pairs * 2));
 	}
 	// POSIX: an if with no matching branch has status zero, not the condition's.
@@ -3720,7 +3744,7 @@ inline int tree_walking_executor::run_case_items(const tree& t, const node& self
 			const bool final_body = !falls_through || cur + 1 >= self.children_count;
 			const bool has_body = cur_item.children_count > cur_patterns;
 			if (last && final_body && has_body && !tests_on)
-				claim_last_command(t, t.child_of(cur_item, cur_patterns));
+				claim_last_command(t, t.child_of(cur_item, cur_patterns), _claim_is_shells);
 			const int status = has_body ? run_node(t, t.child_of(cur_item, cur_patterns)) : 0;
 			// zsh's `;|`: the items after this one are TESTED again.
 			if (tests_on && !_exit_requested && _flow == control_flow::normal) [[unlikely]] {
@@ -4642,7 +4666,8 @@ bool tree_walking_executor::try_run_function(const tree& t, tl::arena_array<char
 // A brace group's redirections are applied in this process before its body
 // runs, so a command exec'd from inside it inherits them exactly as a command
 // forked from inside it did - and nothing is left to restore.
-void tree_walking_executor::claim_last_command(const tree& t, node_index body) noexcept {
+void tree_walking_executor::claim_last_command(const tree& t, node_index body,
+                                               bool shells_own) noexcept {
 	node_index n = body;
 	while (n != syntax::no_node) {
 		const node& self = t[n];
@@ -4662,6 +4687,7 @@ void tree_walking_executor::claim_last_command(const tree& t, node_index body) n
 	}
 	_last_tree = n == syntax::no_node ? 0 : t.serial();
 	_last_node = n;
+	_claim_is_shells = shells_own;
 }
 
 // Checked when the command is reached, not when it was claimed: `( trap 'echo
@@ -4673,7 +4699,19 @@ bool tree_walking_executor::may_replace_child(const tree& t, node_index n) const
 	// became the command could not wait for a `>(...)` or remove an `=(...)`
 	// file after it. One an operand of the command's own redirections names is
 	// not started yet, and is the child's, as in zsh.
-	return is_claimed(t, n) && !_state.signals().any_handler() && _process_subs.empty();
+	return is_claimed(t, n) && !_state.signals().any_handler() && _process_subs.empty() &&
+	       !(_claim_is_shells && shell_has_more_to_do());
+}
+
+// THE SHELL ITSELF IS ABOUT TO END (#420), and what it would still do on the way
+// out keeps it alive: zsh's zshexit hook (zsh execs past it and the hook never
+// runs; lesh keeps it), an interactive shell's next prompt, job control's
+// terminal and groups, and a session's deferred EXIT trap. A forked child does
+// none of these. Asked when the command is reached, so `set -m; cmd` and
+// `zshexit() { ...; }; cmd` count.
+bool tree_walking_executor::shell_has_more_to_do() const noexcept {
+	return _state.interactive() || _state.opts().monitor || _defer_exit_trap ||
+	       _state.has_hook(shell_state::hook_function::zshexit);
 }
 
 namespace {
