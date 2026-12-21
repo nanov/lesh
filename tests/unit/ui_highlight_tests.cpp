@@ -254,6 +254,22 @@ TEST(UiHighlight, ExpansionsAndSubstitutionsArePaintedByKind) {
 	EXPECT_TRUE(fixture.has(line, "~", "expansion.tilde"));
 }
 
+TEST(UiHighlight, AProcessSubstitutionIsACommandExpansionAndNoError) {
+	// #400: without the grammar the highlight parse read `<` and then a `(` it
+	// called a syntax error.
+	highlight_fixture fixture;
+	scoped_path path{"/bin"};
+	const std::string_view line = "diff <(sh -c a) >(cat) =(ls) < <(x)";
+	EXPECT_FALSE(fixture.any_of_style(line, "error.syntax"));
+	EXPECT_TRUE(fixture.has(line, "<(sh -c a)", "expansion.command"));
+	EXPECT_TRUE(fixture.has(line, ">(cat)", "expansion.command"));
+	EXPECT_TRUE(fixture.has(line, "=(ls)", "expansion.command"));
+	EXPECT_TRUE(fixture.has(line, "<(x)", "expansion.command"));
+	// And descends into it, as into `$( )`.
+	EXPECT_TRUE(fixture.has(line, "sh", "command.path"));
+	EXPECT_FALSE(fixture.any_of_style("cat <(ls", "error.syntax"));
+}
+
 TEST(UiHighlight, AnAssignmentsValueIsLexedTheWayTheExecutorLexesIt) {
 	// POSIX 2.6.1 confines the after-a-colon tilde to assignments, which is the
 	// whole of what lex_mode::assignment_interior is for. Painted as a plain word
