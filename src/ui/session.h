@@ -287,7 +287,8 @@ struct provider_bundle {
 // #97's floor is ANSI escapes plus 256 colours plus bracketed paste, and the
 // detection is "assume first": the trivial environment read and nothing else,
 // never terminfo, never a startup query. So the only terminal that fails is one
-// that has said it is not a terminal - `dumb`, or no `$TERM` at all.
+// that has said it is not a terminal - `dumb`. No `$TERM` at all is assumed
+// xterm-256color internally, and the environment stays unset (#393).
 //
 // NOT the same question as `terminal_capabilities::from_env`, which answers what
 // the terminal can DO: `NO_COLOR=1` makes an ordinary xterm monochrome and is a

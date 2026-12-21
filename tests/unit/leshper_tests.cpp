@@ -2324,7 +2324,9 @@ TEST(LeshperBlitter, ReadsCapabilitiesFromTheEnvironmentAndNeverAsksTheTerminal)
 	EXPECT_EQ(caps::from_env("xterm-256color", "24bit", nullptr).colors,
 	          color_depth::truecolor);
 	EXPECT_EQ(caps::from_env("dumb", "truecolor", nullptr).colors, color_depth::monochrome);
-	EXPECT_EQ(caps::from_env(nullptr, "truecolor", nullptr).colors, color_depth::monochrome);
+	// Unset TERM is assumed xterm-256color (#393).
+	EXPECT_EQ(caps::from_env(nullptr, "truecolor", nullptr).colors, color_depth::truecolor);
+	EXPECT_EQ(caps::from_env(nullptr, nullptr, nullptr).colors, color_depth::indexed_256);
 	EXPECT_EQ(caps::from_env("xterm-256color", "truecolor", "1").colors,
 	          color_depth::monochrome);
 	// Nothing announces undercurl and #97 forbids asking, so it stays off.
@@ -2343,8 +2345,9 @@ TEST(LeshperBlitter, TheShellsValuesAnswerAsTheEnvironmentDoes) {
 	EXPECT_EQ(caps::from_values("xterm-256color", "truecolor", "").colors, color_depth::truecolor);
 	EXPECT_EQ(caps::from_values("xterm-256color", "truecolor", "1").colors, color_depth::monochrome);
 	EXPECT_EQ(caps::from_values("dumb", unset, unset).colors, color_depth::monochrome);
-	EXPECT_EQ(caps::from_values(unset, unset, unset).colors, color_depth::monochrome);
-	EXPECT_EQ(caps::from_values("", unset, unset).colors, color_depth::monochrome);
+	EXPECT_EQ(caps::from_values(unset, unset, unset).colors, color_depth::indexed_256);
+	EXPECT_EQ(caps::from_values("", unset, unset).colors, color_depth::indexed_256);
+	EXPECT_EQ(caps::from_values(unset, unset, "1").colors, color_depth::monochrome);
 
 	cluster_pool pool;
 	blitter b{pool};

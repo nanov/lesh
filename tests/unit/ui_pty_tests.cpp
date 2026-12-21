@@ -156,7 +156,11 @@ public:
 			if (::login_tty(_slave) != 0)
 				::_exit(120);
 			::setenv("HOME", home_path.c_str(), 1);
-			::setenv("TERM", term, 1);
+			// A null `term` leaves TERM UNSET in the child (#393).
+			if (term != nullptr)
+				::setenv("TERM", term, 1);
+			else
+				::unsetenv("TERM");
 			// SET, NOT INHERITED. The default theme is indexed now (#215) and an
 			// indexed pen is never rewritten by `$COLORTERM` either way, but a
 			// theme a user configures (stage 2) may still author truecolor, and
@@ -1605,6 +1609,59 @@ TEST(UiPty, ATerminalBelowTheFloorIsRefusedInOneLine) {
 	EXPECT_NE(shell.seen().find("below the terminal floor"), std::string::npos)
 		<< "saw: " << shell.seen();
 	EXPECT_EQ(shell.count_of(kPrompt), 0u) << "it started anyway";
+}
+
+TEST(UiPty, AnUnsetTermIsAssumedXterm256ColorAndStaysUnset) {
+	// #393: lesh never exports a TERM it invented. With none, the editor still
+	// paints in colour (its own capabilities assume xterm-256color) and the
+	// environment a command sees has no TERM.
+	const scratch_home home{kRc};
+	shell_on_a_pty shell{home, nullptr};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt)) << "saw: " << shell.seen();
+
+	shell.type("exit");
+	EXPECT_TRUE(shell.wait_for(kRunnable))
+		<< "no colour with an unset TERM; saw: " << shell.seen();
+	shell.type("\x03");
+	ASSERT_TRUE(shell.wait_for("^C"));
+	shell.type("print -r -- unset$((1 + 1))=[${TERM-none}]\r");
+	EXPECT_TRUE(shell.wait_for("unset2=[none]")) << "saw: " << shell.seen();
+}
+
+namespace {
+// What `lesh -c` prints for `body` with `$TERM` set to `term`, or unset when
+// null. popen, no pty: scripts and `-c` are not interactive (#393).
+std::string run_c_with_term(const char* term, const char* body) {
+	std::string command = term != nullptr ? std::string{"TERM='"} + term + "' " : "env -u TERM ";
+	command += std::string{"'"} + LESH_BINARY + "' -c '" + body + "' 2>&1 </dev/null";
+	std::string out;
+	std::FILE* pipe = ::popen(command.c_str(), "r");
+	if (pipe == nullptr)
+		return out;
+	char chunk[512];
+	std::size_t got = 0;
+	while ((got = std::fread(chunk, 1, sizeof chunk, pipe)) > 0)
+		out.append(chunk, got);
+	::pclose(pipe);
+	return out;
+}
+} // namespace
+
+TEST(UiPty, ADashCNeverInventsATerm) {
+	// #393: lesh used to `setenv("TERM", "xterm-256color")` unconditionally.
+	const char* const body = "print -r -- \"[$TERM]\"; env | grep ^TERM= || echo no-term-in-env";
+	EXPECT_EQ(run_c_with_term("tmux-256color", body), "[tmux-256color]\nTERM=tmux-256color\n");
+	EXPECT_EQ(run_c_with_term(nullptr, body), "[]\nno-term-in-env\n");
+}
+
+TEST(UiPty, ASetTermReachesTheShellAsItIs) {
+	const scratch_home home{kRc};
+	shell_on_a_pty shell{home, "tmux-256color"};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt));
+	shell.type("print -r -- set$((1 + 1))=[$TERM]\r");
+	EXPECT_TRUE(shell.wait_for("set2=[tmux-256color]")) << "saw: " << shell.seen();
 }
 
 TEST(UiPty, ABoundKeyAcceptsTheSuggestionTheLoopApplied) {

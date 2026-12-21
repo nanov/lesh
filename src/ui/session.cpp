@@ -139,7 +139,8 @@ void history_store_source::for_each_newest_first(
 }
 
 bool terminal_meets_floor(const char* term) noexcept {
-	return term != nullptr && term[0] != '\0' && std::strcmp(term, "dumb") != 0;
+	// Unset and empty are assumed xterm-256color (#393); only `dumb` is below.
+	return term == nullptr || std::strcmp(term, "dumb") != 0;
 }
 
 namespace {
