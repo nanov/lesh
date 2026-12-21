@@ -10,6 +10,7 @@
 #include "runtime/zle.h"
 #include "substrate/args.h"
 #include "substrate/char_utils.h"
+#include "substrate/grapheme.h"
 #include "substrate/numeric.h"
 #include "leshtl/decimal.h"
 #include "leshtl/nul_terminated.h"
@@ -331,7 +332,11 @@ bool search_cdpath(const shell_state& state, std::string_view operand,
 		struct stat info{};
 		if (::stat(candidate.c_str(), &info) == 0 && S_ISDIR(info.st_mode)) {
 			out = std::move(candidate);
-			announce = !entry.empty();
+			// zsh is silent for a `.` entry too, which dash and bash announce.
+			const emulation shell = state.current_emulation().shell;
+			announce = !entry.empty() &&
+			           !((entry == "." || entry == "./") &&
+			             (shell == emulation::zsh || shell == emulation::lesh));
 			return true;
 		}
 		if (colon == std::string_view::npos)
@@ -2384,11 +2389,15 @@ struct input_line {
 };
 
 // Into `line`, emptied first: the caller's buffers, kept between reads (#350).
-void read_input_line(shell_state& state, int fd, char delimiter, bool raw, input_line& line) {
+// `delimiter` is one character, of one byte or (zsh's `-d £`) several: a
+// multibyte one ends the line when its last byte completes it.
+void read_input_line(shell_state& state, int fd, std::string_view delimiter, bool raw,
+                     input_line& line) {
 	line.text.clear();
 	line.escaped.clear();
 	line.at_eof = false;
 	line.interrupted = false;
+	const char last = delimiter.back();
 	for (;;) {
 		char c = '\0';
 		if (const byte_read got = read_byte(state, fd, c); got != byte_read::byte) {
@@ -2396,8 +2405,18 @@ void read_input_line(shell_state& state, int fd, char delimiter, bool raw, input
 			line.interrupted = got == byte_read::interrupted;
 			break;
 		}
-		if (c == delimiter)
-			break;
+		if (c == last) {
+			if (delimiter.size() == 1)
+				break;
+			const size_t lead = delimiter.size() - 1;
+			const std::string_view text = line.text.view();
+			if (text.size() >= lead && text.substr(text.size() - lead) == delimiter.substr(0, lead) &&
+			    line.escaped.view().substr(text.size() - lead).find('\1') == std::string_view::npos) {
+				line.text.resize(text.size() - lead);
+				line.escaped.resize(text.size() - lead);
+				break;
+			}
+		}
 		if (!raw && c == '\\') {
 			char next = '\0';
 			if (const byte_read got = read_byte(state, fd, next); got != byte_read::byte) {
@@ -2422,6 +2441,23 @@ bool is_ifs_at(const input_line& line, std::string_view ifs, size_t i) {
 	return line.escaped[i] == '\0' && ifs.find(line.text[i]) != std::string_view::npos;
 }
 
+// The length of the IFS character at `i`, 0 for none. A byte below 0x80 is
+// asked as `is_ifs_at` asks it; any other is the whole character there, which
+// is an IFS character only when IFS holds it whole (zsh's `IFS=«`).
+size_t ifs_length_at(const input_line& line, std::string_view ifs, size_t i) {
+	if (static_cast<unsigned char>(line.text[i]) < 0x80) [[likely]]
+		return is_ifs_at(line, ifs, i) ? 1 : 0;
+	if (line.escaped[i] != '\0')
+		return 0;
+	const std::string_view text = line.text.view();
+	const size_t length = grapheme::character_length(text, i);
+	const std::string_view character = text.substr(i, length);
+	for (size_t at = 0; at < ifs.size(); at += grapheme::character_length(ifs, at))
+		if (ifs.substr(at, length) == character)
+			return length;
+	return 0;
+}
+
 // "IFS white space" is the subset of IFS that is space, tab or newline. POSIX
 // treats it differently from the rest of IFS at both ends of the line and around
 // a delimiter, which is the whole reason read-p.tst has twelve field-splitting
@@ -2444,7 +2480,8 @@ void split_line(const input_line& line, std::string_view ifs, tl::vector<line_fi
 		++at;  // leading IFS white space is not a delimiter
 	while (at < n) {
 		const size_t start = at;
-		while (at < n && !is_ifs_at(line, ifs, at))
+		size_t delimiter = 0;
+		while (at < n && (delimiter = ifs_length_at(line, ifs, at)) == 0)
 			++at;
 		fields.push_back({start, at});
 		// ONE delimiter is IFS white space, then at most one non-white-space IFS
@@ -2456,8 +2493,8 @@ void split_line(const input_line& line, std::string_view ifs, tl::vector<line_fi
 		// special-cased.
 		while (at < n && is_ifs_space_at(line, ifs, at))
 			++at;
-		if (at < n && is_ifs_at(line, ifs, at)) {
-			++at;
+		if (at < n && (delimiter = ifs_length_at(line, ifs, at)) != 0) {
+			at += delimiter;
 			while (at < n && is_ifs_space_at(line, ifs, at))
 				++at;
 		}
@@ -2493,6 +2530,9 @@ struct read_opts {
 	std::string_view timeout;         // -t: seconds to wait for the first byte
 	bool echo_only = false;           // -e: zsh's, echo the line, assign nothing
 	bool echo = false;                // -E: zsh's, echo the line and assign it
+	bool array = false;               // -A: zsh's, the fields into the first name
+	bool query = false;               // -q: zsh's, one character, y or n
+	bool characters = false;          // -k[N]: zsh's, N characters (the count stripped first)
 };
 
 constexpr auto kRead = args::spec<read_opts>(
@@ -2509,20 +2549,92 @@ constexpr auto kRead = args::spec<read_opts>(
 	args::option{'e', args::field<&read_opts::echo_only>}
 		.help("echo the line to standard output and assign nothing (zsh)"),
 	args::option{'E', args::field<&read_opts::echo>}
-		.help("echo the line to standard output as well (zsh)"));
+		.help("echo the line to standard output as well (zsh)"),
+	args::option{'A', args::field<&read_opts::array>}
+		.help("assign the fields to the first name as an array (zsh)"),
+	args::option{'q', args::field<&read_opts::query>}
+		.help("read one character: y for y or Y, n otherwise (zsh)"),
+	args::option{'k', args::field<&read_opts::characters>}
+		.help("-kN: read N characters, one without N (zsh)"));
+
+// zsh's `-kN`: the count is attached digits the option table cannot read, so
+// it is taken off the word first. 0 when no option word holds a `k`.
+size_t strip_character_count(char** argv, tl::small_string& kept, char*& word) {
+	for (size_t i = 1; argv[i] != nullptr && argv[i][0] == '-' && argv[i][1] != '\0'; ++i) {
+		const std::string_view w = argv[i];
+		if (w == "--")
+			break;
+		// A value-taking letter ends the word's options: `-dk` reads to `k`,
+		// and `-d k` takes the next word as its value.
+		size_t k = 1;
+		while (k < w.size() && w[k] != 'k' && w[k] != 'd' && w[k] != 'u' && w[k] != 't')
+			++k;
+		if (k == w.size() || w[k] != 'k') {
+			if (k + 1 == w.size() && argv[i + 1] != nullptr)
+				++i;
+			continue;
+		}
+		const std::string_view digits = w.substr(k + 1);
+		const digit_run run =
+			scan_digits(digits.substr(0, std::min(digits.find_first_not_of("0123456789"), digits.size())),
+			            10, 1u << 20);
+		if (run.consumed == 0)
+			return 1;
+		const size_t end = k + 1 + run.consumed;
+		const size_t count = static_cast<size_t>(run.value);
+		kept.assign(w.substr(0, k + 1));
+		kept.append(w.substr(end));
+		word = argv[i];
+		argv[i] = kept.data();
+		return count;
+	}
+	return 0;
+}
+
+// One character from `fd`, whole: a lead byte's continuation bytes are read
+// with it. Empty at the end of input.
+void read_one_character(shell_state& state, int fd, tl::string& out) {
+	char c = '\0';
+	if (read_byte(state, fd, c) != byte_read::byte)
+		return;
+	out += c;
+	const auto lead = static_cast<unsigned char>(c);
+	const size_t more = lead >= 0xF0 ? 3 : lead >= 0xE0 ? 2 : lead >= 0xC0 ? 1 : 0;
+	for (size_t i = 0; i < more; ++i) {
+		if (read_byte(state, fd, c) != byte_read::byte)
+			return;
+		out += c;
+		if ((static_cast<unsigned char>(c) & 0xC0) != 0x80)
+			return;
+	}
+}
 
 builtin_result builtin_read(shell_state& state, char** argv) {
 	// POSIX: reads ONE line, splits it on IFS, and assigns to the named variables
 	// with the LAST one receiving everything that remains - which is what makes
 	// `read first rest` work.
+	tl::small_string stripped;
+	char* stripped_word = nullptr;
+	const size_t character_count = strip_character_count(argv, stripped, stripped_word);
 	const auto parsed = args::parse(kRead, argv);
+	if (stripped_word != nullptr) [[unlikely]] {
+		for (size_t i = 1; argv[i] != nullptr; ++i)
+			if (argv[i] == stripped.data())
+				argv[i] = stripped_word;
+	}
 	if (parsed.err)
 		return {report_option_error("read", parsed.err)};
 	const bool raw = parsed.opts.raw;
 	// The delimiter is the rest of the word (`-d:`) or the next one (`-d :`) - the
 	// table takes both, as XBD 12.2 Guideline 7 requires and as this loop already
-	// did. An EMPTY one means NUL, as it does in bash.
-	const char delimiter = parsed.opts.delimiter.empty() ? '\0' : parsed.opts.delimiter.front();
+	// did. An EMPTY one means NUL, as it does in bash. Its first CHARACTER, which
+	// zsh's `-d £` makes several bytes.
+	const std::string_view given = parsed.opts.delimiter;
+	const std::string_view delimiter =
+		given.empty() ? std::string_view{"\0", 1}
+		              : given.substr(0, static_cast<unsigned char>(given.front()) < 0x80
+		                                    ? 1
+		                                    : grapheme::character_length(given, 0));
 	size_t first = static_cast<size_t>(parsed.rest - argv);
 	int fd = STDIN_FILENO;
 	if (!parsed.opts.fd.empty()) [[unlikely]] {
@@ -2569,6 +2681,28 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 	const bool echo_line = zsh_echo && (parsed.opts.echo || parsed.opts.echo_only);
 	const bool assign_none = zsh_echo && parsed.opts.echo_only;
 
+	// zsh's `-q` and `-kN`: characters, not a line, and no splitting.
+	if (zsh_echo && (parsed.opts.query || parsed.opts.characters)) [[unlikely]] {
+		const size_t want = parsed.opts.query || character_count == 0 ? 1 : character_count;
+		tl::string got;
+		size_t read = 0;
+		for (; read < want; ++read) {
+			const size_t before = got.size();
+			read_one_character(state, fd, got);
+			if (got.size() == before)
+				break;
+		}
+		const std::string_view target =
+			parsed.rest[0] != nullptr ? std::string_view{parsed.rest[0]} : std::string_view{"REPLY"};
+		const bool yes = got.view() == "y" || got.view() == "Y";
+		const std::string_view value = !parsed.opts.query ? got.view() : yes ? "y" : "n";
+		if (!state.set(target, value)) {
+			shell_state::report_readonly("read", target);
+			return {2};
+		}
+		return {parsed.opts.query ? (yes ? 0 : 1) : (read == want ? 0 : 1)};
+	}
+
 	read_scratch* scratch = &shared_read_scratch();
 	read_scratch own;
 	if (scratch->busy)
@@ -2613,7 +2747,7 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 
 	// No operands: bash, ksh and zsh assign REPLY; dash makes it an error. Kept
 	// because no conformance assertion covers it and `while read; do` is common.
-	if (argv[first] == nullptr)
+	if (argv[first] == nullptr && !parsed.opts.array)
 		return {assign("REPLY", line.text) ? status : 2};
 
 	// A COPY, because IFS may be one of the targets (#271 B-1): `read IFS x y`
@@ -2625,6 +2759,20 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 	split_line(line, ifs, scratch->fields);
 	const tl::vector<line_field>& fields = scratch->fields;
 	const size_t names = argc_of(argv) - first;
+
+	// zsh's `-A name`: every field an element.
+	if (parsed.opts.array && zsh_echo) [[unlikely]] {
+		tl::vector<std::string_view> elements;
+		elements.reserve(fields.size());
+		for (const line_field& f : fields)
+			elements.push_back(std::string_view{line.text}.substr(f.start, f.end - f.start));
+		const std::string_view target = argv[first] != nullptr ? argv[first] : "reply";
+		if (!state.set_array(target, std::span<const std::string_view>{elements.data(), elements.size()})) {
+			shell_state::report_readonly("read", target);
+			return {2};
+		}
+		return {status};
+	}
 
 	for (size_t v = 0; v < names; ++v) {
 		std::string_view value;

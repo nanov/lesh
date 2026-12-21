@@ -20,6 +20,7 @@
 #include "runtime/modifiers.h"
 
 #include "substrate/char_utils.h"
+#include "substrate/grapheme.h"
 #include "substrate/numeric.h"
 
 #include "syntax/lexer.h"
@@ -56,7 +57,7 @@ constexpr char closing_delimiter(char open) noexcept {
 // One past the operand of `s` that starts at `at` and ends at `delimiter`, or
 // npos when nothing ends it. A backslash takes the byte after it, so `\/` is
 // part of the operand, and a nested `${...}` or `$(...)` is skipped whole.
-size_t operand_end(std::string_view text, size_t at, char delimiter) noexcept {
+size_t operand_end(std::string_view text, size_t at, std::string_view delimiter) noexcept {
 	size_t depth = 0;
 	for (size_t i = at; i < text.size(); ++i) {
 		const char c = text[i];
@@ -69,7 +70,7 @@ size_t operand_end(std::string_view text, size_t at, char delimiter) noexcept {
 			++depth;
 		} else if (depth > 0 && (c == '}' || c == ')')) {
 			--depth;
-		} else if (depth == 0 && c == delimiter) {
+		} else if (depth == 0 && c == delimiter[0] && text.substr(i, delimiter.size()) == delimiter) {
 			return i;
 		}
 	}
@@ -182,19 +183,22 @@ size_t expander::read_modifier(std::string_view text, size_t at, bool braced, mo
 		case 's': {
 			if (at + 1 >= text.size())
 				return 0;
-			const char delimiter = text[at + 1];
-			const size_t left_end = operand_end(text, at + 2, delimiter);
+			// The delimiter is one character, several bytes for `:s£a£b£`.
+			const std::string_view delimiter =
+				text.substr(at + 1, grapheme::character_length(text, at + 1));
+			const size_t d = delimiter.size();
+			const size_t left_end = operand_end(text, at + 1 + d, delimiter);
 			if (left_end == std::string_view::npos)
 				return 0;
-			size_t right_end = operand_end(text, left_end + 1, delimiter);
+			size_t right_end = operand_end(text, left_end + d, delimiter);
 			step.letter = 's';
-			step.left = text.substr(at + 2, left_end - at - 2);
+			step.left = text.substr(at + 1 + d, left_end - at - 1 - d);
 			if (right_end == std::string_view::npos) {
-				step.right = text.substr(left_end + 1);
+				step.right = text.substr(left_end + d);
 				return text.size();
 			}
-			step.right = text.substr(left_end + 1, right_end - left_end - 1);
-			return right_end + 1;
+			step.right = text.substr(left_end + d, right_end - left_end - d);
+			return right_end + d;
 		}
 		default:
 			bad = letter;

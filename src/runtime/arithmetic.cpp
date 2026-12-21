@@ -1474,7 +1474,9 @@ private:
 		std::string_view text;
 		if (!_live || !_vars.read_text(name, text) || text.empty())
 			return {};
-		return V{static_cast<int64_t>(grapheme::decode(text, 0).cp)};
+		// A byte that starts no character is its own value, as zsh reads it.
+		const grapheme::decoded d = grapheme::decode(text, 0);
+		return V{d.valid ? static_cast<int64_t>(d.cp) : static_cast<int64_t>(static_cast<unsigned char>(text[0]))};
 	}
 
 	// One key as zsh's getkeystring reads it for `##`.

@@ -77,6 +77,7 @@
 #include "runtime/pattern.h"
 #include "runtime/print_engine.h"
 #include "runtime/prompt_escapes.h"
+#include "substrate/grapheme.h"
 #include "substrate/numeric.h"
 
 #include <algorithm>
@@ -196,7 +197,8 @@ struct tab_expander {
 
 	void put(output_sink& out, std::string_view text, bool argument) {
 		bool leading = argument;
-		for (const char c : text) {
+		for (size_t i = 0; i < text.size(); ++i) {
+			const char c = text[i];
 			if (c == '\t') {
 				const size_t to = (column / static_cast<size_t>(stop) + 1) * static_cast<size_t>(stop);
 				if (all || leading)
@@ -213,8 +215,16 @@ struct tab_expander {
 				continue;
 			}
 			leading = false;
-			if (c != '\0' && (static_cast<unsigned char>(c) & 0xc0) != 0x80)
+			const auto byte = static_cast<unsigned char>(c);
+			if (byte >= 0xc0) [[unlikely]] {
+				// A character's columns: two for a wide one (`ＺＳＨ`).
+				const grapheme::decoded d = grapheme::decode(text, i);
+				column += d.valid ? static_cast<size_t>(grapheme::default_width_policy.resolve(
+				                        grapheme::codepoint_width_class(d.cp)))
+				                  : 1;
+			} else if (c != '\0' && (byte & 0xc0) != 0x80) {
 				++column;
+			}
 		}
 	}
 };

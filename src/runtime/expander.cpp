@@ -3579,12 +3579,22 @@ bool expander::flag_argument(std::string_view body, size_t& at, bool dollar_name
                              std::string_view& arg) noexcept {
 	if (at >= body.size())
 		return false;
-	const char close = closing_delimiter(body[at]);
-	const size_t end = body.find(close, at + 1);
-	if (end == std::string_view::npos)
-		return false;
-	arg = body.substr(at + 1, end - at - 1);
-	at = end + 1;
+	if (static_cast<unsigned char>(body[at]) >= 0x80) [[unlikely]] {
+		// A multibyte delimiter, `(r£5££X£)`: the same character closes it.
+		const std::string_view open = body.substr(at, grapheme::character_length(body, at));
+		const size_t end = body.find(open, at + open.size());
+		if (end == std::string_view::npos)
+			return false;
+		arg = body.substr(at + open.size(), end - at - open.size());
+		at = end + open.size();
+	} else {
+		const char close = closing_delimiter(body[at]);
+		const size_t end = body.find(close, at + 1);
+		if (end == std::string_view::npos)
+			return false;
+		arg = body.substr(at + 1, end - at - 1);
+		at = end + 1;
+	}
 	if (!escapes)
 		return true;
 	if (dollar_name && arg.size() > 1 && arg[0] == '$' &&
@@ -3722,19 +3732,20 @@ bool expander::parse_parameter_flags(std::string_view body, flag_spec& f, size_t
 				flag_spec::pad& p = c == 'l' ? f.left : f.right;
 				if (at >= body.size())
 					return false;
-				const char open = body[at];
+				const std::string_view open = body.substr(at, grapheme::character_length(body, at));
+				const auto opens = [&] { return body.substr(at, open.size()) == open; };
 				std::string_view expr;
 				if (!flag_argument(body, at, false, false, expr) || !arithmetic(expr, p.width))
 					return false;
 				p.on = true;
 				p.fill = {};
 				p.has_first = false;
-				if (at < body.size() && body[at] == open) {
+				if (at < body.size() && opens()) {
 					if (!flag_argument(body, at, print_escapes, true, p.fill))
 						return false;
 					if (p.fill.empty())
 						p.fill = pin(_params.ifs().substr(0, 1));
-					if (at < body.size() && body[at] == open) {
+					if (at < body.size() && opens()) {
 						if (!flag_argument(body, at, print_escapes, true, p.first))
 							return false;
 						if (p.first.empty())
@@ -4408,7 +4419,17 @@ void quote_backslashes(std::string_view w, tl::arena_array<char>& out) {
 	}
 	for (size_t i = 0; i < w.size(); ++i) {
 		const auto c = static_cast<unsigned char>(w[i]);
-		if (!is_printable(c)) {
+		if (c >= 0x80) [[unlikely]] {
+			// A whole character is shown as it is; a byte that is not part of
+			// one is `$'\300'`, as zsh spells it.
+			const grapheme::decoded d = grapheme::decode(w, i);
+			if (d.valid) {
+				copy_bytes(out.extend(d.length), w.data() + i, d.length);
+				i += d.length - 1;
+				continue;
+			}
+		}
+		if (!is_printable(c) || c >= 0x80) {
 			out.push('$');
 			out.push('\'');
 			dollar_escape(c, false, out);
@@ -5745,10 +5766,19 @@ operated:
 		if (words.size() != 1)
 			is_array = true;
 	}
-	// 22: padding.
+	// 22: padding. Widths, fills and `first` strings all count characters, so
+	// a multibyte fill (`(l.3..¥.)`) pads by whole characters.
 	if (f.left.on || f.right.on) {
-		const auto fill_char = [](std::string_view fill, size_t k) {
-			return fill.empty() ? ' ' : fill[k % fill.size()];
+		// The k-th character of `fill`, cyclically; a space when there is none.
+		const auto fill_char = [](std::string_view fill, size_t k) -> std::string_view {
+			if (fill.empty())
+				return " ";
+			const size_t n = grapheme::characters(fill);
+			const size_t at = grapheme::advance_characters(fill, 0, k % n);
+			return fill.substr(at, grapheme::character_length(fill, at));
+		};
+		const auto push = [](tl::arena_array<char>& b, std::string_view text) {
+			copy_bytes(b.extend(text.size()), text.data(), text.size());
 		};
 		rewrite([&](std::string_view w, tl::arena_array<char>& b) {
 			const size_t chars = grapheme::characters(w);
@@ -5767,35 +5797,36 @@ operated:
 					const size_t pad = left_width - left_chars;
 					// `first` beside the word, then `fill` repeated outwards.
 					const std::string_view first = f.left.has_first ? f.left.first : std::string_view{};
-					const size_t first_n = first.size() < pad ? first.size() : pad;
+					const size_t first_chars = grapheme::characters(first);
+					const size_t first_n = first_chars < pad ? first_chars : pad;
 					const size_t fill_n = pad - first_n;
 					const std::string_view fill = f.left.fill;
+					const size_t fill_chars = fill.empty() ? 1 : grapheme::characters(fill);
 					for (size_t k = 0; k < fill_n; ++k) {
 						const size_t from_word = fill_n - 1 - k;
-						b.push(fill.empty() ? ' ' : fill[fill.size() - 1 - from_word % fill.size()]);
+						push(b, fill_char(fill, fill_chars - 1 - from_word % fill_chars));
 					}
-					const std::string_view shown = first.substr(first.size() - first_n);
-					copy_bytes(b.extend(shown.size()), shown.data(), shown.size());
+					push(b, first.substr(grapheme::advance_characters(first, 0, first_chars - first_n)));
 				}
-				copy_bytes(b.extend(left_part.size()), left_part.data(), left_part.size());
+				push(b, left_part);
 			} else {
-				copy_bytes(b.extend(left_part.size()), left_part.data(), left_part.size());
+				push(b, left_part);
 			}
 			if (f.right.on) {
 				if (right_chars >= right_width) {
-					right_part = right_part.substr(0, grapheme::advance_characters(right_part, 0, right_width));
-					copy_bytes(b.extend(right_part.size()), right_part.data(), right_part.size());
+					push(b, right_part.substr(0, grapheme::advance_characters(right_part, 0, right_width)));
 				} else {
-					copy_bytes(b.extend(right_part.size()), right_part.data(), right_part.size());
+					push(b, right_part);
 					const size_t pad = right_width - right_chars;
 					const std::string_view first = f.right.has_first ? f.right.first : std::string_view{};
-					const size_t first_n = first.size() < pad ? first.size() : pad;
-					copy_bytes(b.extend(first_n), first.data(), first_n);
+					const size_t first_chars = grapheme::characters(first);
+					const size_t first_n = first_chars < pad ? first_chars : pad;
+					push(b, first.substr(0, grapheme::advance_characters(first, 0, first_n)));
 					for (size_t k = 0; k < pad - first_n; ++k)
-						b.push(fill_char(f.right.fill, k));
+						push(b, fill_char(f.right.fill, k));
 				}
 			} else {
-				copy_bytes(b.extend(right_part.size()), right_part.data(), right_part.size());
+				push(b, right_part);
 			}
 		});
 	}
