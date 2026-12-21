@@ -476,6 +476,8 @@ local complete = setmetatable({}, {
 -- `lesh.terminal.cursor = true` and `lesh.terminal.cursor` write and read one.
 -- Every setting is a boolean; the host reads them at every prompt.
 
+local terminal
+do
 local terminal_names = { "marks", "cwd", "title", "cursor", "steady" }
 
 local function terminal_error(key, why, value, level)
@@ -504,7 +506,7 @@ local function terminal_apply(map, level)
 	end
 end
 
-local terminal = setmetatable({}, {
+terminal = setmetatable({}, {
 	__index = function(_, name)
 		local value, why = api.terminal_get(type(name) == "string" and name or "")
 		if why ~= nil then
@@ -526,6 +528,7 @@ local terminal = setmetatable({}, {
 		terminal_apply(map, 2)
 	end,
 })
+end
 
 -- --- lesh.var and lesh.env -------------------------------------------------------
 
@@ -1939,13 +1942,16 @@ end
 -- wins and attributes OR. Named styles resolve on first touch from the constant
 -- map below; a string is parsed once and kept.
 
-local floor = math.floor
+local floor, wide_fg, wide_bg, wide_attrs, check_style, NONE, styles
+do
+floor = math.floor
 local COLOR_INDEXED, COLOR_RGB = 0x100, 0x1000000
 local ATTR_SPAN, BG_UNIT = 0x80, 0x100000000                       -- 2^7, 2^32
 local FG_LIMIT = (COLOR_RGB + 257) * ATTR_SPAN                     -- past the last code
 local BG_LIMIT = 257 * BG_UNIT
 local WIDE, STYLE_LIMIT = 0x20000000000, 0x40000000000           -- 2^41, 2^42
-local wide_fg, wide_bg, wide_attrs, wide_index = {}, {}, {}, {}
+local wide_index
+wide_fg, wide_bg, wide_attrs, wide_index = {}, {}, {}, {}
 local wide_count = 0
 local style_of_spec = {}
 
@@ -2042,7 +2048,7 @@ reactor_style_parts = function(v)
 	end
 end
 
-local function check_style(value, who, level)
+function check_style(value, who, level)
 	if type(value) == "number" and is_style(value) then
 		return value
 	end
@@ -2053,7 +2059,7 @@ local function check_style(value, who, level)
 	return id
 end
 
-local NONE = 0
+NONE = 0
 -- The named styles, packed: palette entry n as a foreground is (n + 1) * 2^7.
 local style_codes = {
 	black = 0x80, red = 0x100, green = 0x180, yellow = 0x200,
@@ -2090,7 +2096,7 @@ local styles_methods = {
 	end,
 }
 
-local styles = setmetatable({}, {
+styles = setmetatable({}, {
 	__index = function(t, name)
 		local v = style_codes[name] or styles_methods[name]
 		if v == nil then
@@ -2187,6 +2193,7 @@ end
 -- booleans and numbers are spelled here, a column list joined with commas, a
 -- `lesh.styles` value turned into the grammar's spelling.
 
+end
 local function panel_value(option, value)
 	local t = type(value)
 	if t == "string" then
@@ -2340,6 +2347,8 @@ local panels = setmetatable({
 -- else. (3) One owner coroutine, only while records are unconsumed: building
 -- from another coroutine raises until the owner's next set.
 
+local prompt, prompt_methods
+do
 local running = coroutine.running
 local FIELD, CODE = 0x1000000, 0x40000000000            -- 2^24, 2^42
 local LEAF, HANDLE = 0x10000000000000, 0x8000000000000  -- 2^52, 2^51
@@ -2636,7 +2645,7 @@ local function check_surface(v)
 	error("lesh.prompt.set: expected lesh.prompt(...) or a template string, not " .. what, 3)
 end
 
-local prompt_methods = {
+prompt_methods = {
 	MAIN = 0,
 	CONTINUATION = 1,
 	-- One blank: a plain string, so a constant.
@@ -2683,7 +2692,7 @@ local prompt_methods = {
 	end,
 }
 
-local prompt = setmetatable({}, {
+prompt = setmetatable({}, {
 	-- `P.path(style, opts)`, `P.git(...)`, any module by name: one constructor
 	-- each, made on first touch. The engine checks the name at `set`.
 	__index = function(t, name)
@@ -2706,6 +2715,7 @@ local prompt = setmetatable({}, {
 
 -- `lesh.prompt.module` answers the module's constructor: made here, so the
 -- table above holds it before `module` returns.
+end
 local register_module = prompt_methods.module
 prompt_methods.module = function(name, fn)
 	register_module(name, fn)

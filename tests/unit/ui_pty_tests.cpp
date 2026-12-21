@@ -6855,7 +6855,10 @@ constexpr std::string_view kMarkC = "\x1b]133;C;\a";
 		out += escaped;
 	}
 	return out;
-=======
+}
+
+} // namespace
+
 // ---------------------------------------------------------------------------
 // THE POPUP'S CHROME THROUGH BOTH DOORS (#381 follow-up): `.leshrc` sets the
 // variable, `init.lua` sets it through `lesh.complete`, and the real binary
@@ -7112,6 +7115,8 @@ TEST(UiPty, NeitherDashCNorAScriptWritesAnyOfTheIntegration) {
 	const std::string from_script = run_on_a_pty({"lesh", script.c_str()});
 	EXPECT_NE(from_script.find("script-ran"), std::string::npos) << from_script;
 	EXPECT_EQ(from_script.find('\x1b'), std::string::npos) << from_script;
+}
+
 TEST(UiPtyCompletion, TheChromeVariableFromLeshrcDrawsItsBorder) {
 	const scratch_home home{"PS1='lesh-test>'\nLESH_POPUP_CHROME='border=double'\n"};
 	home.write_config("init.lua", "lesh.complete{ menu = 'popup' }\n");

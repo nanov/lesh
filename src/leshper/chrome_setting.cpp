@@ -220,7 +220,7 @@ const panel_chrome_override& default_component_chrome(ui_component component) no
 	static const panel_chrome_override popup = [] {
 		panel_chrome_override made;
 		made.set = panel_chrome_override::border | panel_chrome_override::padding;
-		made.values.border = border_style::rounded;
+		made.values.border = border_style::none;
 		made.values.padding = {0, 1, 0, 1};
 		return made;
 	}();
