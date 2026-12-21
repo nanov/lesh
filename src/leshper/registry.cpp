@@ -492,6 +492,10 @@ static_assert(static_cast<std::uint32_t>(pager_kind::directory) == LESH_PAGER_DI
 static_assert(static_cast<std::uint32_t>(pager_kind::executable) == LESH_PAGER_EXECUTABLE);
 static_assert(static_cast<std::uint32_t>(pager_kind::symlink) == LESH_PAGER_SYMLINK);
 static_assert(static_cast<std::uint32_t>(pager_kind::file) == LESH_PAGER_FILE);
+static_assert(static_cast<std::uint32_t>(lesh::leshper::complete_menu::select) == LESH_PAGER_MENU_SELECT);
+static_assert(static_cast<std::uint32_t>(lesh::leshper::complete_menu::cycle) == LESH_PAGER_MENU_CYCLE);
+static_assert(static_cast<std::uint32_t>(lesh::leshper::complete_menu::list) == LESH_PAGER_MENU_LIST);
+static_assert(static_cast<std::uint32_t>(lesh::leshper::complete_menu::popup) == LESH_PAGER_MENU_POPUP);
 static_assert(static_cast<std::uint32_t>(lesh::leshper::pager_origin::command) == LESH_PAGER_ORIGIN_COMMAND);
 static_assert(static_cast<std::uint32_t>(lesh::leshper::pager_origin::builtin) == LESH_PAGER_ORIGIN_BUILTIN);
 static_assert(static_cast<std::uint32_t>(lesh::leshper::pager_origin::function) == LESH_PAGER_ORIGIN_FUNCTION);
@@ -528,6 +532,8 @@ bool kind_is_known(std::uint32_t kind) noexcept {
 // the policy a configuration surface (#101).
 pager_grid grid_of(const lesh_editor* editor) noexcept {
 	const lesh::leshper::state& target = *editor->target;
+	if (target.pager.menu == lesh::leshper::complete_menu::popup)
+		return lesh::leshper::measure_popup(target.pager, target.rows);
 	return lesh::leshper::measure_pager(target.pager, target.columns,
 	                                    lesh::leshper::pager_row_budget(target.rows));
 }
@@ -546,6 +552,21 @@ void stage_insertion(lesh_editor* editor, std::string_view with) {
 	editor->buffer_written = true;
 	editor->staged_cursor = begin + with.size();
 	editor->cursor_written = true;
+}
+
+// The panel role names, interned once, so a paint resolves the pens by id. The
+// first panel definition does it, and so does the first completion popup,
+// which is drawn by the panel core without a definition of its own.
+void intern_panel_roles(lesh_registry* registry) {
+	if (registry == nullptr || registry->panels.roles_interned)
+		return;
+	lesh::leshper::panel_registry& panels = registry->panels;
+	for (std::size_t r = 0; r < lesh::leshper::panel_role_count; ++r) {
+		// The names are literals, so their bytes end in a NUL.
+		(void)lesh_style_intern(registry, lesh::leshper::panel_roles[r].name.data(),
+		                        &panels.role_ids[r]);
+	}
+	panels.roles_interned = true;
 }
 
 // Drops the pager AND the layer it pushed. Popping only when the top layer is
@@ -2459,6 +2480,16 @@ int32_t lesh_pager_moved(lesh_editor* editor, int32_t* moved_out) {
 	return LESH_OK;
 }
 
+int32_t lesh_pager_menu(lesh_editor* editor, uint32_t* menu_out) {
+	LESH_EDITOR_HANDLE(editor);
+	const pager_state& pager = editor->target->pager;
+	if (!pager.showing())
+		return LESH_ERR_NOTFOUND;
+	if (menu_out != nullptr)
+		*menu_out = static_cast<std::uint32_t>(pager.menu);
+	return LESH_OK;
+}
+
 int32_t lesh_pager_commit(lesh_editor* editor, uint32_t* outcome_out) {
 	LESH_EDITOR_HANDLE(editor);
 	pager_state& pager = editor->target->pager;
@@ -2499,6 +2530,9 @@ int32_t lesh_pager_commit(lesh_editor* editor, uint32_t* outcome_out) {
 			// writes it into the line, zsh's `menu_complete`.
 			pager.menu = menu_for(editor);
 			pager.unselected = pager.menu == lesh::leshper::complete_menu::list;
+			pager.moved = false;
+			if (pager.menu == lesh::leshper::complete_menu::popup)
+				intern_panel_roles(editor->registry);
 			if (pager.menu == lesh::leshper::complete_menu::cycle)
 				cycle_into_buffer(editor);
 			editor->target->keymaps.push(pager_keymap_name);
@@ -2586,6 +2620,7 @@ int32_t lesh_pager_move(lesh_editor* editor, int64_t by, uint32_t axis) {
 	if (pager.unselected) {
 		pager.unselected = false;
 		pager.selected = by >= 0 ? 0 : pager.candidates.size() - 1;
+		pager.moved = true;
 		lesh::leshper::pager_reveal(pager, grid);
 		if (pager.menu == lesh::leshper::complete_menu::cycle)
 			cycle_into_buffer(editor);
@@ -2601,6 +2636,7 @@ int32_t lesh_pager_move(lesh_editor* editor, int64_t by, uint32_t axis) {
 	// answer, and `by` is an extension's int64 that a product can overflow.
 	const auto lap = static_cast<std::int64_t>(pager.candidates.size());
 	lesh::leshper::pager_move(pager, (by % lap) * step);
+	pager.moved = true;
 	lesh::leshper::pager_reveal(pager, grid);
 	if (pager.menu == lesh::leshper::complete_menu::cycle)
 		cycle_into_buffer(editor);
@@ -2625,7 +2661,13 @@ int32_t lesh_pager_show(lesh_editor* editor) {
 	// A RE-LIST opens on nothing unless the menu is `select` (#371): a `cycle`
 	// writing its first entry over what was just typed would undo the typing.
 	pager.menu = menu_for(editor);
-	pager.unselected = pager.menu != lesh::leshper::complete_menu::select;
+	// The popup opens on its first entry, as `select` does, and a re-list
+	// forgets the last move: Enter runs the line until the user moves again.
+	pager.unselected = pager.menu == lesh::leshper::complete_menu::cycle
+	                   || pager.menu == lesh::leshper::complete_menu::list;
+	pager.moved = false;
+	if (pager.menu == lesh::leshper::complete_menu::popup)
+		intern_panel_roles(editor->registry);
 	// Guarded where `commit`'s push is not, because `show` is the verb a
 	// refresh calls: `lesh_pager_open` popped the layer if this pager held it,
 	// but a caller that showed twice without reopening must not stack two.
@@ -2835,13 +2877,7 @@ int32_t lesh_panel_define(lesh_registry* registry, const char* name, size_t name
 
 	// The role names, interned once, so a paint resolves the pens by id.
 	panel_registry& panels = registry->panels;
-	if (!panels.roles_interned) {
-		for (std::size_t r = 0; r < panel_role_count; ++r) {
-			// The names are literals, so their bytes end in a NUL.
-			(void)lesh_style_intern(registry, panel_roles[r].name.data(), &panels.role_ids[r]);
-		}
-		panels.roles_interned = true;
-	}
+	intern_panel_roles(registry);
 
 	const std::uint32_t id = panels.define(std::string_view{name, name_length}, made);
 	panel_definition& def = *panels.find(id);

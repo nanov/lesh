@@ -848,6 +848,7 @@ add_executable(lesh_tests
 	tests/unit/leshper_layout_tests.cpp
 	tests/unit/leshper_pager_tests.cpp
 	tests/unit/leshper_panel_tests.cpp
+	tests/unit/leshper_popup_tests.cpp
 	tests/unit/leshnici_builtins_tests.cpp
 	tests/unit/leshnici_git_tests.cpp
 	tests/unit/leshnici_git_cache_tests.cpp

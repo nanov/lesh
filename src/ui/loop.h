@@ -960,6 +960,10 @@ public:
 	void retire_overlay();
 	// The same for the right prompt, under TRANSIENT_RPROMPT (#370).
 	void retire_right_prompt();
+	// And the completion popup's reserve (#381, ADR-0023 B10): the line is
+	// repainted at the frame's top with the reserve rows erased, so no blank
+	// rows go into the scrollback. One repaint, and only when a reserve was made.
+	void retire_reserve();
 	// Forgets `previous`, so the next render repaints everything.
 	void invalidate() noexcept { _have_previous = false; }
 	// What the terminal can show (#377), recomputed by the session at a
@@ -1357,6 +1361,9 @@ private:
 	bool _have_previous = false;
 	// True for the one repaint `retire_right_prompt` makes.
 	bool _right_prompt_retired = false;
+	// The reserve this line made for the completion popup (#381), handed back
+	// to every layout until the line ends.
+	std::uint16_t _line_reserve = 0;
 
 	// THE PREVIOUS FRAME'S INPUT, kept beside the previous frame itself (#185).
 	//

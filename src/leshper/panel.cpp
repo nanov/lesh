@@ -555,6 +555,65 @@ float_placement place_float(const panel_config& config, std::uint16_t content_ro
 	return out;
 }
 
+popup_placement place_popup(std::uint16_t height, std::uint16_t width, std::uint16_t anchor_row,
+                            int left, std::uint16_t frame_rows, std::uint16_t frame_top,
+                            std::uint16_t terminal_rows, std::uint16_t terminal_columns) noexcept {
+	popup_placement out;
+	if (height == 0 || width == 0 || terminal_rows == 0 || terminal_columns == 0)
+		return out;
+	const std::uint16_t wide = std::min(width, terminal_columns);
+	if (left + wide > terminal_columns)
+		left = static_cast<int>(terminal_columns) - wide;
+	if (left < 0)
+		left = 0;
+	const auto column = static_cast<std::uint16_t>(left);
+	const auto put_above = [&](std::uint16_t rows, std::uint16_t reserve) {
+		out.shown = true;
+		out.above = true;
+		out.reserve = reserve;
+		const auto anchor = static_cast<std::uint16_t>(anchor_row + reserve);
+		out.at = rect{static_cast<std::uint16_t>(anchor - rows), column, rows, wide};
+		return out;
+	};
+
+	// Rows the frame owns above the word: these never move anything.
+	if (anchor_row >= height)
+		return put_above(height, 0);
+
+	// The screen's last row the frame may reach, counted from the frame's top.
+	const bool known = frame_top != no_frame_top && frame_top < terminal_rows;
+	const int limit = known ? static_cast<int>(terminal_rows) - frame_top : terminal_rows;
+	const int below_top = anchor_row + 1;
+	const bool fits_below = below_top + height <= limit;
+
+	// NEAR THE BOTTOM: the popup below would scroll the screen, so the rows go
+	// above instead and the scroll that makes them keeps the prompt still.
+	if (known && !fits_below) {
+		const int lacking = height - anchor_row;
+		const int room = static_cast<int>(terminal_rows) - frame_rows;
+		const int reserve = std::max(0, std::min(lacking, room));
+		const int rows = anchor_row + reserve;
+		if (rows > 0)
+			return put_above(static_cast<std::uint16_t>(std::min<int>(rows, height)),
+			                 static_cast<std::uint16_t>(reserve));
+	}
+
+	// BELOW, shrunk to the screen.
+	const int rows = std::min<int>(height, limit - below_top);
+	if (rows >= 1) {
+		out.shown = true;
+		out.at = rect{static_cast<std::uint16_t>(below_top), column,
+		              static_cast<std::uint16_t>(rows), wide};
+		const int bottom = below_top + rows;
+		out.grow = bottom > frame_rows ? static_cast<std::uint16_t>(bottom - frame_rows) : 0;
+		return out;
+	}
+	// The last resort: whatever the frame owns above.
+	if (anchor_row >= 1)
+		return put_above(anchor_row, 0);
+	return popup_placement{};
+}
+
 // ===========================================================================
 // Rendering.
 // ===========================================================================
@@ -1115,6 +1174,15 @@ panel_size measure_panel(const panel_paint& paint, std::uint16_t max_columns) {
 	out.columns = clamp_u16(out.columns + box.left + box.right + (chrome.shadow ? 1 : 0));
 	out.columns = std::min(out.columns, max_columns);
 	return out;
+}
+
+panel_size panel_chrome_size(const panel_definition& definition,
+                             const panel_chrome& theme) noexcept {
+	const panel_chrome resolved = resolve_chrome(theme, definition.config.chrome);
+	const chrome_box box = chrome_of(definition, resolved);
+	const int shadow = resolved.shadow ? 1 : 0;
+	return panel_size{clamp_u16(box.top + box.bottom + shadow),
+	                  clamp_u16(box.left + box.right + shadow)};
 }
 
 std::uint16_t panel_list_rows(const panel_definition& definition, const panel_chrome& chrome,

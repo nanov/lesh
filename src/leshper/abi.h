@@ -1413,6 +1413,16 @@ int32_t lesh_pager_span(lesh_editor* editor, size_t start, size_t end);
  * LESH_ERR_NOTFOUND when the pager is not showing. */
 int32_t lesh_pager_moved(lesh_editor* editor, int32_t* moved_out);
 
+/* Which menu the showing pager is (#381): one of the LESH_PAGER_MENU_*
+ * constants, numbered as `lesh.complete{ menu }`'s values. A pager a client
+ * other than completion filled is always SELECT. LESH_ERR_NOTFOUND when the
+ * pager is not showing. */
+#define LESH_PAGER_MENU_SELECT 0u
+#define LESH_PAGER_MENU_CYCLE 1u
+#define LESH_PAGER_MENU_LIST 2u
+#define LESH_PAGER_MENU_POPUP 3u
+int32_t lesh_pager_menu(lesh_editor* editor, uint32_t* menu_out);
+
 /* RETIRED (#230, with F-29): the filter these two verbs fed no longer exists -
  * a printable typed over an open pager edits the BUFFER through the ordinary
  * `self_insert` floor and the completer re-runs over the grown token. The

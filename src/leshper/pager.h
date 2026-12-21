@@ -150,6 +150,18 @@ struct pager_grid {
 	const pager_state& pager, std::uint16_t columns, std::uint16_t max_rows,
 	const grapheme::width_policy& policy = grapheme::default_width_policy);
 
+// THE COMPLETION POPUP'S HEIGHT (#381, ADR-0023 B9): ten rows, never more than
+// the screen less the edit line's row.
+inline constexpr std::uint16_t popup_rows_default = 10;
+[[nodiscard]] std::uint16_t popup_row_budget(std::uint16_t rows) noexcept;
+
+// The popup's "grid": one candidate per row, no header rows (the popup draws
+// its groups as kind letters, not headers), `popup_row_budget` rows shown.
+// `columns` and the widths are left at one and zero: the popup's widths are
+// the panel core's to measure. `pager_reveal` and `lesh_pager_move` read it
+// exactly as they read the below menu's.
+[[nodiscard]] pager_grid measure_popup(const pager_state& pager, std::uint16_t rows) noexcept;
+
 // The two pens the picture is painted with. Two, not a theme, for the reason
 // layout_input's pair gives: theming is configuration (#101) and no ticket has
 // decided it. The selected entry defaults to reverse video, which is what a

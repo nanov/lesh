@@ -303,6 +303,16 @@ struct layout_input {
 	// The ASCII glyph set (a non-UTF-8 locale, or the user's `ascii = true`).
 	bool ascii = false;
 
+	// THE COMPLETION POPUP'S TWO FACTS ABOUT THE SCREEN (#381, ADR-0023 B3,
+	// B10). `frame_top` is the screen row of the frame's top row, which is what
+	// "the prompt is near the bottom" is a question about; `no_frame_top` when
+	// nobody knows it, and then the popup goes above only into rows the frame
+	// already owns. `reserve_rows` is the reserve this line already made: that
+	// many blank rows above the edit line, kept until the line ends so the
+	// popup opening and closing never moves the prompt.
+	std::uint16_t frame_top = no_frame_top;
+	std::uint16_t reserve_rows = 0;
+
 	// #108's width seam, passed through to every measurement and to the
 	// surface, so one policy answers for the layout and the cells alike.
 	grapheme::width_policy width{};
@@ -358,6 +368,17 @@ inline void attach_panels(layout_input& in, const state& s, const panel_registry
 	}
 }
 
+// THE COMPLETION POPUP'S PANEL (#381): a definition, a window and a slot that
+// `lay_out` fills from the pager every paint, kept in the layout so their
+// storage is reused and a warm keystroke allocates nothing. A function of the
+// input like every other field, so it never makes two layouts differ.
+struct popup_scratch {
+	panel_definition definition;
+	panel_window window;
+	panel_slot_state slot;
+	friend bool operator==(const popup_scratch&, const popup_scratch&) noexcept { return true; }
+};
+
 // A laid-out picture: the surface the blitter paints, and the geometry that
 // produced it.
 //
@@ -396,6 +417,15 @@ struct layout {
 	// the edit line is painted under them. Zero with none open.
 	std::uint16_t above_rows = 0;
 
+	// The blank reserve rows at the top of `screen` (#381), part of
+	// `above_rows`: the input's reserve, grown when the popup needed one. The
+	// caller hands it back as `reserve_rows` for the rest of the line.
+	std::uint16_t reserve_rows = 0;
+
+	// Where the completion popup went, in `screen` coordinates; empty when
+	// none shows.
+	rect popup_rect{};
+
 	// EACH PANEL'S OWN PICTURE (A-6, decision 6; ADR-0023), as it was rendered
 	// before being composited into `screen`, and the rect it went to. The
 	// pager's or the picker's is slot 0 when either shows. Slots past
@@ -424,6 +454,10 @@ struct layout {
 	// True when the view is a window rather than the whole content.
 	[[nodiscard]] bool scrolled() const noexcept { return content_rows > edit_rows(); }
 
+	// The popup's scratch, deliberately left out of `swap`: each of the two
+	// buffers keeps its own storage.
+	popup_scratch popup;
+
 	friend bool operator==(const layout&, const layout&) noexcept = default;
 
 	// The double buffer's swap (#293), field by field and only over the panel
@@ -439,6 +473,8 @@ struct layout {
 		swap(a.cursor_column, b.cursor_column);
 		swap(a.pager_rows, b.pager_rows);
 		swap(a.above_rows, b.above_rows);
+		swap(a.reserve_rows, b.reserve_rows);
+		swap(a.popup_rect, b.popup_rect);
 		const std::uint8_t used = a.panel_count > b.panel_count ? a.panel_count : b.panel_count;
 		for (std::uint8_t i = 0; i < used; ++i) {
 			swap(a.panels[i], b.panels[i]);

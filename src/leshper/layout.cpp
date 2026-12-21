@@ -759,6 +759,144 @@ bool is_band(const panel_definition& def) noexcept {
 	return def.config.placement != panel_placement::floating;
 }
 
+// ---------------------------------------------------------------------------
+// THE COMPLETION POPUP (#381, ADR-0023 step 3): the pager's candidates drawn
+// by the panel core as a float at the start of the completed word.
+// ---------------------------------------------------------------------------
+
+bool shows_popup(const layout_input& in) noexcept {
+	return in.pager != nullptr && in.pager->showing() && in.pager->menu == complete_menu::popup;
+}
+
+// The kind letter (ADR-0023 B4): where the name came from first, a command
+// being a command whichever table holds it, then what the file is.
+panel_item_kind popup_kind(const pager_candidate& one) noexcept {
+	switch (static_cast<pager_origin>(one.origin)) {
+		case pager_origin::command:
+		case pager_origin::builtin:
+		case pager_origin::function:
+		case pager_origin::alias: return panel_item_kind::command;
+		case pager_origin::variable: return panel_item_kind::variable;
+		case pager_origin::none: break;
+	}
+	switch (one.kind) {
+		case pager_kind::directory: return panel_item_kind::directory;
+		case pager_kind::executable: return panel_item_kind::executable;
+		case pager_kind::symlink: return panel_item_kind::symlink;
+		case pager_kind::file: return panel_item_kind::file;
+		case pager_kind::plain:
+		case pager_kind::word: break;
+	}
+	return panel_item_kind::none;
+}
+
+// The dim right-hand detail: which table a command name came from, when the
+// letter `c` alone does not say. The only detail the completer has today.
+std::string_view popup_detail(const pager_candidate& one) noexcept {
+	switch (static_cast<pager_origin>(one.origin)) {
+		case pager_origin::builtin: return "builtin";
+		case pager_origin::function: return "function";
+		case pager_origin::alias: return "alias";
+		default: return {};
+	}
+}
+
+// The kind column's width: a letter and a gap, as the panel core draws it.
+constexpr int popup_kind_width = 2;
+
+// What `build_popup` decided: the popup's outer size, and how far left of the
+// word's first cell its left edge sits so the label lines up under the word.
+struct popup_shape {
+	std::uint16_t rows = 0;
+	std::uint16_t columns = 0;
+	int lead = 0;
+};
+
+// Fills `scratch` from the pager: one list node with the kind column, the
+// label column as wide as the widest candidate (so the popup does not change
+// width as it scrolls), and a right-aligned detail column when any candidate
+// has a detail. Only the visible rows go into the window.
+popup_shape build_popup(popup_scratch& scratch, const pager_state& pager, const layout_input& in) {
+	const pager_grid grid = measure_popup(pager, in.rows);
+	if (grid.empty())
+		return {};
+	panel_definition& def = scratch.definition;
+	def.config.placement = panel_placement::floating;
+	def.config.relative = panel_relative::word_start;
+	def.config.zindex = 100;
+	def.config.focusable = false;
+	// One cell of padding left and right, inside whatever border the theme
+	// gives the popup.
+	def.config.chrome.set = panel_chrome_override::padding;
+	def.config.chrome.values.padding = {0, 1, 0, 1};
+	if (def.views.empty())
+		def.views.emplace_back();
+	panel_tree& tree = def.views[0].tree;
+	tree.clear();
+	panel_node list;
+	list.kind = panel_component::list;
+	list.kinds = true;
+	const std::uint16_t root = tree.add(list);
+
+	int label = 1;
+	int detail = 0;
+	for (const pager_candidate& one : pager.candidates) {
+		label = std::max(label, grapheme::string_width(one.text, in.width));
+		detail = std::max(detail, grapheme::string_width(popup_detail(one), in.width));
+	}
+	const panel_chrome& theme = in.chrome == nullptr ? default_panel_chrome : *in.chrome;
+	const panel_chrome chrome = resolve_chrome(theme, def.config.chrome);
+	const panel_size outer = panel_chrome_size(def, theme);
+	const int room = static_cast<int>(in.columns) - outer.columns - popup_kind_width;
+	if (detail > 0 && label + 1 + detail > room)
+		detail = 0;
+	label = std::max(1, std::min(label, room - (detail > 0 ? detail + 1 : 0)));
+	panel_column label_column;
+	label_column.width.fixed.cells = static_cast<std::uint16_t>(label);
+	(void)tree.add_column(root, label_column);
+	if (detail > 0) {
+		panel_column detail_column;
+		detail_column.width.fixed.cells = static_cast<std::uint16_t>(detail);
+		detail_column.align = panel_align::right;
+		detail_column.role = panel_role::detail;
+		(void)tree.add_column(root, detail_column);
+	}
+
+	panel_window& window = scratch.window;
+	window.begin();
+	window.first = grid.first_row;
+	window.total = pager.candidates.size();
+	const std::size_t end = std::min<std::size_t>(window.first + grid.visible_rows,
+	                                              pager.candidates.size());
+	for (std::size_t i = window.first; i < end; ++i) {
+		const pager_candidate& one = pager.candidates[i];
+		window.add_row(0, static_cast<std::uint8_t>(popup_kind(one)));
+		(void)window.add_cell(one.text);
+		for (std::uint32_t s = 0; s < one.span_count; ++s) {
+			const std::size_t at = one.first_span + s;
+			if (at < pager.spans.size())
+				window.add_span(pager.spans[at].start, pager.spans[at].end);
+		}
+		if (detail > 0)
+			(void)window.add_cell(popup_detail(one));
+	}
+
+	panel_slot_state& slot = scratch.slot;
+	slot.selected = pager.unselected ? static_cast<std::size_t>(-1) : pager.selected;
+	slot.first = window.first;
+	slot.replace_from = pager.replace_from;
+	slot.replace_to = pager.replace_to;
+
+	popup_shape shape;
+	shape.rows = static_cast<std::uint16_t>(grid.visible_rows + outer.rows);
+	shape.columns = static_cast<std::uint16_t>(
+		std::min<int>(in.columns, outer.columns + popup_kind_width + label
+		                              + (detail > 0 ? detail + 1 : 0)));
+	shape.lead = (chrome.border != border_style::none ? 1 : 0) + chrome.padding[3]
+	             + popup_kind_width;
+	return shape;
+}
+
 } // namespace
 
 layout lay_out(cluster_pool& pool, const layout_input& in) {
@@ -781,6 +919,8 @@ void lay_out(cluster_pool& pool, const layout_input& in, layout& made) {
 	made.cursor_column = 0;
 	made.pager_rows = 0;
 	made.above_rows = 0;
+	made.reserve_rows = 0;
+	made.popup_rect = rect{};
 	made.screen.resize(0, 0);
 	made.screen.cursor() = cursor_placement{};
 	for (std::uint8_t i = 0; i < made.panel_count; ++i) {
@@ -813,7 +953,8 @@ void lay_out(cluster_pool& pool, const layout_input& in, layout& made) {
 		if (in.picker != nullptr && in.picker->active) {
 			render_picker(page, pool, *in.picker, in.columns, pager_row_budget(in.rows),
 			              in.picker_pen, in.width);
-		} else if (in.pager != nullptr && in.pager->showing()) {
+		} else if (in.pager != nullptr && in.pager->showing()
+		           && in.pager->menu != complete_menu::popup) {
 			const pager_grid grid =
 				measure_pager(*in.pager, in.columns, pager_row_budget(in.rows), in.width);
 			if (!grid.empty())
@@ -869,8 +1010,16 @@ void lay_out(cluster_pool& pool, const layout_input& in, layout& made) {
 				floats[float_count++] = i;
 	}
 	const std::uint8_t band_end = made.panel_count;
+	// THE RESERVE (#381, B10): blank rows above the edit line, part of
+	// `above`, made by an earlier popup in this line and kept until it ends.
+	// Never so many that the edit line loses its last row.
+	const auto reserve_room = [&]() {
+		return std::max(0, static_cast<int>(in.rows) - 1 - below - above);
+	};
+	made.reserve_rows = static_cast<std::uint16_t>(std::min<int>(in.reserve_rows, reserve_room()));
+	above = static_cast<std::uint16_t>(above + made.reserve_rows);
 	// The bands never take the last row, so this is at least one.
-	const std::uint16_t edit_rows = static_cast<std::uint16_t>(in.rows - below - above);
+	std::uint16_t edit_rows = static_cast<std::uint16_t>(in.rows - below - above);
 	LESH_ASSERT(edit_rows >= 1);
 
 	const geometry content =
@@ -882,8 +1031,48 @@ void lay_out(cluster_pool& pool, const layout_input& in, layout& made) {
 	made.cursor_column = content.cursor_column;
 	made.first_visible_row = first_visible_row(content, edit_rows);
 
-	const std::uint16_t shown = std::min(content.content_rows, edit_rows);
-	const std::uint16_t top = made.first_visible_row;
+	std::uint16_t shown = std::min(content.content_rows, edit_rows);
+	std::uint16_t top = made.first_visible_row;
+
+	// THE COMPLETION POPUP, placed before anything is painted: a reserve it
+	// makes moves the edit line down, and the frame's height must be known
+	// before `resize`. The word's cell comes from a probe walk, as the
+	// overlay's anchor does.
+	popup_shape popup;
+	popup_placement popup_at;
+	if (shows_popup(in) && made.panel_count < made.panels.size()) {
+		popup = build_popup(made.popup, *in.pager, in);
+		layout_input probe = in;
+		probe.cursor = in.pager->replace_from;
+		const geometry word =
+			walker{probe, [](std::uint16_t, std::uint16_t, std::string_view, const style&) {},
+			       [](std::uint16_t, bool) {}}.run();
+		const auto place = [&]() {
+			if (popup.rows == 0 || word.cursor_row < top || word.cursor_row - top >= shown)
+				return popup_placement{};
+			return place_popup(popup.rows, popup.columns,
+			                   static_cast<std::uint16_t>(word.cursor_row - top + above),
+			                   static_cast<int>(word.cursor_column) - popup.lead,
+			                   static_cast<std::uint16_t>(above + shown + below), in.frame_top,
+			                   in.rows, in.columns);
+		};
+		popup_at = place();
+		const int more = std::min<int>(popup_at.reserve, reserve_room());
+		if (more > 0) {
+			// The frame grows by the rows the popup lacks above the word, and
+			// the edit view is laid out again under them.
+			made.reserve_rows = static_cast<std::uint16_t>(made.reserve_rows + more);
+			above = static_cast<std::uint16_t>(above + more);
+			edit_rows = static_cast<std::uint16_t>(in.rows - below - above);
+			made.first_visible_row = first_visible_row(content, edit_rows);
+			shown = std::min(content.content_rows, edit_rows);
+			top = made.first_visible_row;
+			popup_at = place();
+			popup_at.reserve = 0;
+		} else if (popup_at.reserve > 0) {
+			popup_at = popup_placement{};
+		}
+	}
 
 	// THE OVERLAY (#232), decided HERE because a below-placement may GROW the
 	// surface by up to the whole box (rows + 2) and `resize` clears - the height
@@ -906,7 +1095,7 @@ void lay_out(cluster_pool& pool, const layout_input& in, layout& made) {
 	// suppresses it for the same reason.
 	overlay_placement widget;
 	overlay_shape box;
-	if (!in.overlay.text.empty() && below == 0)
+	if (!in.overlay.text.empty() && below == 0 && !popup_at.shown)
 		box = measure_overlay(in.overlay.text, in.columns, in.width);
 	if (box.rows > 0) {
 		layout_input probe = in;
@@ -966,6 +1155,25 @@ void lay_out(cluster_pool& pool, const layout_input& in, layout& made) {
 		made.panel_rects[slot] = placed.at;
 		render_panel(made.panels[slot], pool, paint, placed.at.rows, placed.at.columns);
 		float_grow = std::max(float_grow, placed.grow);
+	}
+
+	// The popup's picture, into a slot of its own like any float's.
+	std::uint8_t popup_slot = 0;
+	if (popup_at.shown && made.panel_count < made.panels.size()) {
+		popup_slot = made.panel_count++;
+		made.panel_rects[popup_slot] = popup_at.at;
+		made.popup_rect = popup_at.at;
+		panel_paint paint;
+		paint.definition = &made.popup.definition;
+		paint.slot = &made.popup.slot;
+		paint.window = &made.popup.window;
+		paint.pens = in.panel_pen;
+		paint.chrome = in.chrome;
+		paint.theme = in.theme;
+		paint.ascii = in.ascii;
+		paint.width = in.width;
+		render_panel(made.panels[popup_slot], pool, paint, popup_at.at.rows, popup_at.at.columns);
+		float_grow = std::max(float_grow, popup_at.grow);
 	}
 
 	made.screen.resize(in.columns,
@@ -1088,6 +1296,10 @@ void lay_out(cluster_pool& pool, const layout_input& in, layout& made) {
 
 	for (; next < ordered; ++next)
 		paint_float(order[next]);
+
+	// The popup over everything, zindex 100: nothing else is open with it.
+	if (made.popup_rect.rows != 0)
+		composite(screen, made.panels[popup_slot], made.popup_rect, clips.top(), true);
 
 	// The window is derived FROM the cursor, so it contains it by construction.
 	LESH_ASSERT(made.cursor_row >= top

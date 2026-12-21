@@ -1564,6 +1564,59 @@ TEST_F(AllocationTest, PaintingAnOverlayAddsNothingToWhatALayoutAlreadyCosts) {
 	EXPECT_EQ(cost(boxed), 0u) << "painting the overlay reached the heap";
 }
 
+// ADR-0023 step 3, #381: a key in the open completion popup - the step that
+// moves the selection and the repaint that draws it - allocates nothing once
+// warm. The popup is built into scratch the layout keeps (its definition,
+// window and slot), so a count here would mean a paint grew a container.
+TEST_F(AllocationTest, AKeyInTheCompletionPopupAllocatesNothing) {
+	using namespace lesh::leshper;
+	state s;
+	apply_edit(s, position{}, position{}, "git ch");
+	s.columns = 60;
+	s.rows = 24;
+	for (const char* name : {"checkout", "cherry", "cherry-pick", "check-attr", "check-ignore",
+	                         "check-mailmap", "check-ref-format", "checkout-index", "chmod",
+	                         "chown", "chroot", "chsh"}) {
+		pager_candidate one;
+		one.text.assign(name);
+		one.kind = pager_kind::word;
+		one.origin = static_cast<std::uint8_t>(pager_origin::command);
+		one.first_span = static_cast<std::uint32_t>(s.pager.spans.size());
+		one.span_count = 1;
+		s.pager.spans.push_back(panel_span{0, 2});
+		s.pager.candidates.push_back(one);
+	}
+	s.pager.open = true;
+	s.pager.menu = complete_menu::popup;
+	s.pager.replace_from = position::from_byte_offset(4);
+	s.pager.replace_to = s.buffer.end_position();
+	s.keymaps.push(keymap_registry::pager);
+
+	cluster_pool pool;
+	layout reused;
+	const auto key = [&](named_key which) {
+		(void)step(s, key_event::of(which));
+		layout_input in = input_for(s, "$ ");
+		lay_out(pool, in, reused);
+	};
+	// Warm: down past the window's end and back, so the scroll has moved.
+	for (int i = 0; i < 14; ++i)
+		key(named_key::down);
+	for (int i = 0; i < 14; ++i)
+		key(named_key::up);
+	ASSERT_TRUE(s.pager.open);
+	ASSERT_TRUE(s.pager.moved) << "the keys did not reach the popup";
+	ASSERT_NE(reused.popup_rect.rows, 0u) << "no popup was drawn; nothing is measured";
+
+	const size_t counted = mallocs_during([&] {
+		for (int i = 0; i < 14; ++i)
+			key(named_key::down);
+		for (int i = 0; i < 14; ++i)
+			key(named_key::up);
+	});
+	EXPECT_EQ(counted, 0u) << "a key in the warm popup reached the heap";
+}
+
 // ADR-0023 section 8, #381: a warm repaint with panels open allocates nothing,
 // for each placement alone and with three open at once (a band below, one
 // above, a float). Each panel renders into its own reused surface in the

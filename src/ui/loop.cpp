@@ -1749,6 +1749,7 @@ void event_loop::carry_out(const leshper::effects& produced) {
 				// `finish_cancelled_line` is how they are asked for - the loop still
 				// does not own exit statuses, it owns the handoff.
 				retire_overlay();
+				retire_reserve();
 				if (_options.manage_terminal || _fds.output >= 0)
 					write_all(_fds.output, "^C\r\n");
 				apply_edit(_state, leshper::position{}, _state.buffer.end_position(), "");
@@ -2190,13 +2191,19 @@ void event_loop::render() {
 	// THE PANELS (ADR-0023, #381): the state's open ones with the registry's
 	// definitions, and their pens resolved through the same theme. Gated on one
 	// being open, so a plain repaint pays one emptiness test.
-	if (!_state.panels.open.empty() && _registry != nullptr) {
-		leshper::attach_panels(in, _state, _registry->panels);
+	// The completion popup (#381) is drawn by the panel core too, with the same
+	// pens, and without a definition in the registry.
+	const bool popup = in.pager != nullptr && in.pager->showing()
+	                   && in.pager->menu == leshper::complete_menu::popup;
+	if ((!_state.panels.open.empty() || popup) && _registry != nullptr) {
+		if (!_state.panels.open.empty())
+			leshper::attach_panels(in, _state, _registry->panels);
 		if (_registry->panels.roles_interned) {
 			leshper::resolve_panel_pens(_theme, _registry->panels.role_ids, _panel_pens);
 			in.panel_pen = &_panel_pens;
 		}
 	}
+	in.reserve_rows = _line_reserve;
 
 	// THE FILE PALETTE, RESOLVED PER PAINT AND HANDED DOWN (#229). This is the
 	// one place the two sides can meet: the pager colours by `(kind, name)`
@@ -2249,6 +2256,7 @@ void event_loop::render() {
 	// previous one. A repaint the size of the last two allocates nothing.
 	lay_out(_pool, in, _next);
 	const leshper::layout& desired = _next;
+	_line_reserve = desired.reserve_rows;
 
 	_out.clear();
 	if (_have_previous && can_diff(_previous, desired)) {
@@ -2442,6 +2450,9 @@ event_loop::replaced_frame event_loop::frame_top_above_cursor() {
 	was.width = _previous_input.width;
 	was.prompt_pen = _previous_input.prompt_pen;
 	was.text_pen = _previous_input.text_pen;
+	// The reserve is rows above the edit line, so the cursor sits that much
+	// lower in the frame (#381).
+	was.reserve_rows = _previous.reserve_rows;
 	was.columns = _state.columns;
 	was.rows = _state.rows;
 	// THE ROW COUNT DELIBERATELY UNDER-COUNTS THE PAGER (#231): `was` carries no
@@ -2567,6 +2578,15 @@ void event_loop::retire_right_prompt() {
 	_right_prompt_retired = false;
 }
 
+void event_loop::retire_reserve() {
+	if (_line_reserve == 0)
+		return;
+	_line_reserve = 0;
+	if (!_have_previous || _fds.output < 0)
+		return;
+	render();
+}
+
 std::optional<std::int32_t> event_loop::accept_current_line() {
 	_accepted.assign(_state.buffer.text());
 
@@ -2579,6 +2599,7 @@ std::optional<std::int32_t> event_loop::accept_current_line() {
 		render();
 	retire_overlay();
 	retire_right_prompt();
+	retire_reserve();
 
 	// The cursor is left wherever the layout put it; the command's output has to
 	// start on a fresh row below the edit line (F-39 scrolls output above the

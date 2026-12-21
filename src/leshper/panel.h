@@ -501,6 +501,12 @@ public:
 	// Appends a column to list `node`; refused (false) for a node that is not a
 	// list or whose columns would stop being contiguous.
 	bool add_column(std::uint16_t node, const panel_column& column);
+	// Empties the tree and keeps its storage, for a tree rebuilt every paint
+	// (the completion popup's, whose column widths follow its candidates).
+	void clear() noexcept {
+		_nodes.clear();
+		_columns.clear();
+	}
 
 	[[nodiscard]] const tl::vector<panel_node>& nodes() const noexcept { return _nodes; }
 	[[nodiscard]] const tl::vector<panel_column>& columns() const noexcept { return _columns; }
@@ -653,6 +659,44 @@ void render_panel(surface& into, cluster_pool& pool, const panel_paint& paint,
 // Copies `from` into `into` at `at`'s corner, under `clip`. A float's copy
 // also blanks a wide cluster it cut in half at either edge, so every row stays
 // a well-formed grid.
+// The rows and columns `definition`'s chrome takes under `theme` (border,
+// padding, header and footer rows, shadow): what a client that sizes its own
+// content adds to get the panel's outer size.
+[[nodiscard]] panel_size panel_chrome_size(const panel_definition& definition,
+                                           const panel_chrome& theme) noexcept;
+
+// THE COMPLETION POPUP'S PLACEMENT (#381, ADR-0023 section 3 and B3). Frame
+// coordinates throughout: `anchor_row` is the frame row of the completed
+// word, `left` the column the popup's left edge wants, `frame_rows` the frame
+// before the popup.
+//
+// - ABOVE when the frame already owns `height` rows above the anchor: a
+//   multi-line buffer, above bands, or a reserve made earlier in the line.
+// - Else, when the frame's screen row is known (`frame_top`, `no_frame_top`
+//   when it is not) and the popup below would run off the screen's bottom,
+//   ABOVE with a RESERVE: the frame grows by the rows it lacks, which at the
+//   bottom of the screen is a scroll that leaves the prompt on its row.
+//   `reserve` says how many rows the caller must add above the edit line.
+// - Else BELOW, growing the frame downward; shrunk to the screen, and when
+//   not even one row fits, into the owned rows above.
+//
+// The prompt never moves mid-screen: a reserve is made only when the popup
+// below would have scrolled the screen anyway.
+inline constexpr std::uint16_t no_frame_top = 0xFFFFu;
+struct popup_placement {
+	bool shown = false;
+	bool above = false;
+	rect at{};                  // frame coordinates, AFTER the reserve is added
+	std::uint16_t grow = 0;     // rows past `frame_rows` below
+	std::uint16_t reserve = 0;  // rows to add above the edit line
+	friend constexpr bool operator==(const popup_placement&, const popup_placement&) noexcept = default;
+};
+[[nodiscard]] popup_placement place_popup(std::uint16_t height, std::uint16_t width,
+                                          std::uint16_t anchor_row, int left,
+                                          std::uint16_t frame_rows, std::uint16_t frame_top,
+                                          std::uint16_t terminal_rows,
+                                          std::uint16_t terminal_columns) noexcept;
+
 void composite(surface& into, const surface& from, const rect& at, const rect& clip,
                bool repair_edges) noexcept;
 
