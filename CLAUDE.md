@@ -221,6 +221,16 @@ purpose, so `$!` is the command's pid in both lanes. Read once at startup. If a
 command's signals, fds or status differ between a script and the prompt, set it
 and compare. `ExecutorSpawnEquivalence` runs every case in both lanes.
 
+**`LESH_LAST=wait` keeps the shell for the last command of `lesh -c`** (#420).
+Unset, the last command of `-c` replaces the shell (exec in place), as dash and
+zsh do, unless something could still run after it: a trap with a handler, a
+deferred EXIT trap, a zshexit hook, `set -m`, an interactive shell. It reuses
+#306's claim walk (list tail, `&&`/`||` right side, the taken `if`/`case`
+branch, a brace group or `( )` whose redirections apply first); a pipeline,
+`!`, loops, function calls, `eval` and `time` stop it. One rule for every
+preset. Scripts and stdin are not claimed, like dash, bash and zsh. Read once
+at startup. `LastInPlaceEquivalence` runs every case both ways.
+
 **`LESH_SCRIPT=exec` puts lesh's own scripts back on a re-exec of lesh** (#330).
 Unset, a script lesh would have exec'd itself for - one with no shebang (the
 ENOEXEC fallback, which re-ran `own_path`) or one whose shebang names this
