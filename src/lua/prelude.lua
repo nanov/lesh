@@ -1569,6 +1569,137 @@ style_to_spec = function(id)
 	return style_spec(id)
 end
 
+
+-- --- lesh.panels (ADR-0023 step 5, #381) ----------------------------------------
+--
+-- A built-in panel is CONFIGURED, never redefined (owner, ADR-0023):
+--
+--   lesh.panels.history{
+--     height = 20,                         -- the defaults, for every action
+--     actions = {
+--       history_search = { columns = { "age", "command" } },
+--       history_up = { height = 35, reverse = true },
+--     },
+--     styles = { ["panel.scale.5"] = S.red },
+--   }
+--
+-- Each action's set is its built-in one (B9) under the panel's defaults under
+-- its own. Every value is checked before any applies, and a reload's raise
+-- puts the panel back (ADR-0024 sections 3 and 6). The C side takes strings:
+-- booleans and numbers are spelled here, a column list joined with commas, a
+-- `lesh.styles` value turned into the grammar's spelling.
+
+local function panel_value(option, value)
+	local t = type(value)
+	if t == "string" then
+		return value
+	elseif t == "boolean" then
+		return value and "true" or "false"
+	elseif t == "number" then
+		if option == "max_height" and value > 0 and value <= 1 then
+			return string.format("%.3f", value)
+		end
+		if value == math.floor(value) then
+			return string.format("%d", value)
+		end
+		return tostring(value)
+	elseif t == "table" and option == "columns" then
+		for i = 1, #value do
+			if type(value[i]) ~= "string" then
+				return nil
+			end
+		end
+		return table.concat(value, ",")
+	end
+	return nil
+end
+
+local function panel_config(panel, map, level)
+	local where = "lesh.panels." .. panel
+	if type(map) ~= "table" then
+		error(where .. ": expected a table, not " .. type(map), level + 1)
+	end
+	local list = {}
+	local function add(action, option, value, path)
+		if type(option) ~= "string" then
+			error(where .. ": " .. path .. "option names are strings, not " .. type(option), level + 2)
+		end
+		list[#list + 1] = { action, option, panel_value(option, value), path .. option, value }
+	end
+	for key, value in next, map do
+		if key == "actions" then
+			if type(value) ~= "table" then
+				error(where .. ": actions: expected a table, not " .. type(value), level + 1)
+			end
+			for action, set in next, value do
+				if type(action) ~= "string" or type(set) ~= "table" then
+					error(where .. ": actions: each is a name and a table", level + 1)
+				end
+				for option, one in next, set do
+					add(action, option, one, "actions." .. action .. ".")
+				end
+			end
+		elseif key == "styles" then
+			if type(value) ~= "table" then
+				error(where .. ": styles: expected a table, not " .. type(value), level + 1)
+			end
+			for role, style in next, value do
+				local spec = style
+				if type(style) == "number" then
+					spec = style_to_spec(style)
+				end
+				if type(role) ~= "string" then
+					error(where .. ": styles: role names are strings, not " .. type(role), level + 1)
+				end
+				list[#list + 1] = { "styles", role, type(spec) == "string" and spec or nil,
+					"styles." .. role, style }
+			end
+		else
+			add("", key, value, "")
+		end
+	end
+	local bad, why = api.panel_set(panel, list)
+	if bad == nil then
+		return
+	end
+	if why == "panel" then
+		error(where .. ": no such panel", level + 1)
+	end
+	local entry = list[bad]
+	if why == "action" then
+		error(where .. ": actions: no action '" .. tostring(entry[1]) .. "' opens this panel", level + 1)
+	elseif why == "name" then
+		error(where .. ": unknown " .. (entry[1] == "styles" and "role" or "option") .. " '"
+			.. entry[4] .. "'", level + 1)
+	elseif why == "type" then
+		error(where .. ": " .. entry[4] .. ": not a value it takes: " .. type(entry[5]), level + 1)
+	end
+	error(where .. ": " .. entry[4] .. ": not a value it takes: '" .. tostring(entry[3]) .. "'",
+		level + 1)
+end
+
+-- `lesh.panels.history{...}` configures; `lesh.panels.get("history",
+-- "history_up", "height")` reads the set an action opens with ("" for the
+-- panel's defaults).
+local panels = setmetatable({
+	get = function(panel, action, option)
+		local value, why = api.panel_get(panel, action or "", option)
+		if why ~= nil then
+			error("lesh.panels.get: no such " .. why, 2)
+		end
+		return value
+	end,
+}, {
+	__index = function(_, panel)
+		if type(panel) ~= "string" then
+			return nil
+		end
+		return function(map)
+			return panel_config(panel, map, 1)   -- a tail call: no frame of its own
+		end
+	end,
+})
+
 -- --- lesh.prompt (#260, #284) ---------------------------------------------------------
 --
 -- A PROMPT IS A TYPED VALUE, AND NO VALUE IS A TABLE (#284). `P.set` builds
@@ -1976,6 +2107,6 @@ return {
 	keys = keys, actions = actions, keymaps = keymaps, keymap = keymap, action = action,
 	theme = theme, run = run, on = on, hooks = hooks, builtin = builtin, styles = styles, prompt = prompt,
 	timer = timer, sleep = api.sleep, async = api.async, job = job, reactor = reactor, lazy = lazy,
-	complete = complete, banner = banner,
+	complete = complete, banner = banner, panels = panels,
 	jit = api.jit,
 }
