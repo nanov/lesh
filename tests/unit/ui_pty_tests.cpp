@@ -3442,7 +3442,8 @@ void with_al_files(const scratch_home& home) {
 TEST(UiPtyCompletion, AtTheScreensBottomThePopupOpensAboveAndThePromptKeepsItsRow) {
 	for (const char* execution : kExecutionModes) {
 		const scratch_home home{kRc};
-		home.write_config("init.lua", "lesh.complete{ menu = 'popup' }\n");
+		home.write_config("init.lua",
+		                  "lesh.complete{ menu = 'popup', popup = { placement = 'above' } }\n");
 		with_al_files(home);
 		shell_on_a_pty shell{home, "xterm-256color", execution};
 		ASSERT_TRUE(shell.alive()) << mode_name(execution);
@@ -3483,7 +3484,8 @@ TEST(UiPtyCompletion, MidScreenThePopupOpensBelowAndNothingScrolls) {
 
 TEST(UiPtyCompletion, AnAnswerSplitAcrossReadsWithTypeaheadAroundItIsOneAnswer) {
 	const scratch_home home{kRc};
-	home.write_config("init.lua", "lesh.complete{ menu = 'popup' }\n");
+	home.write_config("init.lua",
+	                  "lesh.complete{ menu = 'popup', popup = { placement = 'above' } }\n");
 	with_al_files(home);
 	shell_on_a_pty shell{home};
 	ASSERT_TRUE(shell.wait_for(kPrompt));
@@ -3501,6 +3503,57 @@ TEST(UiPtyCompletion, AnAnswerSplitAcrossReadsWithTypeaheadAroundItIsOneAnswer) 
 	EXPECT_TRUE(shell.wait_for(kReserveOfTwo)) << "the answer was not read; saw: " << shell.seen();
 	EXPECT_TRUE(shell.wait_for_uncoloured("f album.txt")) << "saw: " << shell.seen();
 	EXPECT_EQ(shell.seen().find("4;1R"), std::string::npos) << "the answer was typed";
+}
+
+// The default placement (owner, 2026-12-21): below the word even at the
+// screen's bottom, the frame growing by the popup - no reserve above.
+TEST(UiPtyCompletion, AtTheScreensBottomThePopupStillOpensBelow) {
+	const scratch_home home{kRc};
+	home.write_config("init.lua", "lesh.complete{ menu = 'popup' }\n");
+	with_al_files(home);
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.wait_for(kPrompt));
+	shell.type("cd \"$HOME\"\r");
+	ASSERT_TRUE(shell.wait_for(kPrompt, 2));
+	ASSERT_TRUE(shell.wait_for(kPositionQuery, 2)) << "saw: " << shell.seen();
+	shell.type("\x1b[?24;1R");
+	shell.type("cat al");
+	ASSERT_TRUE(shell.wait_for_uncoloured("cat al"));
+	shell.type("\t");
+	EXPECT_TRUE(shell.wait_for_uncoloured("f alpha.txt")) << "saw: " << shell.seen();
+	EXPECT_EQ(shell.seen().find(kReserveOfTwo), std::string::npos) << "saw: " << shell.seen();
+	shell.type("\x1b[B\r\r");
+	EXPECT_TRUE(shell.wait_for("content-of-alpha")) << "saw: " << shell.seen();
+}
+
+// THE TRIGGER IS AN ACTION (owner, 2026-12-21): `complete_popup` opens the
+// popup from any key while Tab keeps the menu below the line, and the popup
+// it opens asks for the frame's row the prompt did not.
+TEST(UiPtyCompletion, ThePopupOpensFromAnyKeyBoundToCompletePopup) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		home.write_config("init.lua", "lesh.keymap.set('emacs', 'ctrl+k', 'complete_popup')\n");
+		with_al_files(home);
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
+		shell.type("cd \"$HOME\"\r");
+		ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << mode_name(execution);
+		shell.type("cat al");
+		ASSERT_TRUE(shell.wait_for_uncoloured("cat al")) << mode_name(execution);
+		EXPECT_EQ(shell.seen().find(kPositionQuery), std::string::npos)
+			<< mode_name(execution) << ": the default menu asked the terminal";
+		shell.type("\x0b");   // Ctrl-K
+		EXPECT_TRUE(shell.wait_for_uncoloured("f alpha.txt"))
+			<< mode_name(execution) << ": no popup; saw: " << shell.seen();
+		EXPECT_TRUE(shell.wait_for(kPositionQuery))
+			<< mode_name(execution) << ": the popup did not ask for its row; saw: " << shell.seen();
+		// The popup's keys: Down, Enter takes it, Enter runs the line.
+		shell.type("\x1b[B\r\r");
+		EXPECT_TRUE(shell.wait_for("content-of-alpha"))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+		ASSERT_TRUE(shell.wait_for(kPrompt, 3)) << mode_name(execution);
+	}
 }
 
 TEST(UiPtyCompletion, WithNoAnswerThePopupOpensBelowAndWithTheDefaultMenuNothingIsAsked) {

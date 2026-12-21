@@ -134,6 +134,7 @@ bool editor_host::carry_out(const leshper::want_completion& what,
 	                                      : std::string_view{what.buffer, what.length};
 	query.cursor = what.cursor;
 	query.settings = what.settings;
+	query.popup = what.popup;
 	_completion->complete(query, _answer);
 
 	answer.computed_against = what.computed_against;
@@ -146,6 +147,8 @@ bool editor_host::carry_out(const leshper::want_completion& what,
 	static constexpr leshper::panel_span none{};
 	answer.spans = !_answer.has_spans ? nullptr
 	                                  : _answer.spans.empty() ? &none : _answer.spans.data();
+	answer.descriptions = _answer.descriptions.empty() ? nullptr : _answer.descriptions.data();
+	answer.descriptions_size = _answer.descriptions.size();
 	return true;
 }
 

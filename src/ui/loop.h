@@ -1361,6 +1361,9 @@ private:
 	// that grew past the bottom scrolled the screen.
 	bool _ask_position = false;
 	bool _position_asked = false;
+	// Whether this prompt asked, or will: a popup opened by an action asks at
+	// its first paint when the prompt did not (#381).
+	bool _position_tried = false;
 	std::uint16_t _position_cursor_row = 0;
 	std::uint16_t _rows_since_ask = 0;
 	std::uint16_t _frame_top = leshper::no_frame_top;

@@ -508,6 +508,19 @@ bool copy_completion_spans(lesh_editor* editor, size_t index) {
 	return true;
 }
 
+// Candidate `index`'s description (#308, #381) onto the candidate just added.
+// False once the answer carries none, so a list with no descriptions asks
+// once. One too long for the scratch is left out, never cut mid-character.
+bool copy_completion_description(lesh_editor* editor, size_t index) {
+	char text[1024];
+	size_t length = 0;
+	if (lesh_completion_description(editor, index, text, sizeof text, &length) == LESH_ERR_NOTFOUND)
+		return false;
+	if (length != 0 && length <= sizeof text)
+		(void)lesh_pager_describe(editor, text, length);
+	return true;
+}
+
 int32_t offer_completion(lesh_editor* editor, uint32_t* outcome, bool list_only = false) {
 	size_t count = 0;
 	int32_t status = lesh_complete(editor, &count);
@@ -528,6 +541,7 @@ int32_t offer_completion(lesh_editor* editor, uint32_t* outcome, bool list_only 
 		return status;
 
 	bool spans = true;
+	bool described = true;
 	char text[kCandidateBytes];
 	for (size_t index = 0; index < count; ++index) {
 		size_t length = 0;
@@ -541,8 +555,12 @@ int32_t offer_completion(lesh_editor* editor, uint32_t* outcome, bool list_only 
 			continue;
 		if (length > sizeof(text))
 			continue;
-		if (lesh_pager_add(editor, text, length, kind) == LESH_OK && spans)
+		if (lesh_pager_add(editor, text, length, kind) != LESH_OK)
+			continue;
+		if (spans)
 			spans = copy_completion_spans(editor, index);
+		if (described)
+			described = copy_completion_description(editor, index);
 	}
 	// COMMIT EVEN WITH NOTHING ADDED. An empty commit closes whatever the pager
 	// held and answers NOTHING, which is what Tab on an unmatched prefix should
@@ -597,6 +615,22 @@ int32_t complete_word(lesh_editor* editor, const lesh_invocation*, void*) {
 	if (status != LESH_OK || entered == 0)
 		return status;
 	return offer_completion(editor, &outcome);
+}
+
+// THE POPUP'S TRIGGER (#381, owner 2026-12-21): `complete_word`, opened as the
+// completion popup whatever `lesh.complete{ menu }` says, so the popup can live
+// on any key - `lesh.keymap.set("viins", "C-k", "complete_popup")` - while Tab
+// keeps the menu below. A Tab under `menu = "popup"` is the same popup.
+int32_t complete_popup(lesh_editor* editor, const lesh_invocation* how, void* data) {
+	int32_t status = lesh_pager_force_menu(editor, LESH_PAGER_MENU_POPUP);
+	if (status != LESH_OK)
+		return status;
+	status = complete_word(editor, how, data);
+	// Nothing opened: the request goes with the pager it was for.
+	int32_t open = 0;
+	if (lesh_pager_status(editor, &open, nullptr, nullptr) == LESH_OK && open == 0)
+		(void)lesh_pager_close(editor);
+	return status;
 }
 
 // zsh's `up-line-or-history` / `down-line-or-history`, and fish's `up-or-search`
@@ -1225,6 +1259,7 @@ constexpr builtin builtins[] = {
 	// there. zsh calls it `expand-or-complete`, readline `complete`, fish
 	// `complete`; `complete_word` says which of the two things Tab could mean.
 	{"complete_word", complete_word},
+	{"complete_popup", complete_popup},
 	// #374's: the zsh widgets a .zshrc binds, as lesh actions. zle.cpp maps the
 	// widget names; keymap.cpp binds the ones fish and zsh give keys.
 	{"backward_word", backward_word},

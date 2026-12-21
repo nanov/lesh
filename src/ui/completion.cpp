@@ -754,7 +754,7 @@ void shell_completer::complete(const completion_query& query, completion_result&
 	// the candidates as offered. Against the candidate's TEXT, which is the
 	// name as inserted: a name that needed quoting may not match its own
 	// escaped spelling, and is then drawn with no highlight.
-	if (settings.menu != leshper::complete_menu::popup)
+	if (settings.menu != leshper::complete_menu::popup && !query.popup)
 		return;
 	into.has_spans = true;
 	for (candidate& one : into.candidates) {

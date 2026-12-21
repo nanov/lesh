@@ -181,6 +181,19 @@ bool copy_completion_spans(lesh_editor* editor, size_t index) {
 	return true;
 }
 
+// Candidate `index`'s description (#308, #381) onto the candidate just added.
+// False once the answer carries none, so a list with no descriptions asks
+// once. One too long for the scratch is left out, never cut mid-character.
+bool copy_completion_description(lesh_editor* editor, size_t index) {
+	char text[1024];
+	size_t length = 0;
+	if (lesh_completion_description(editor, index, text, sizeof text, &length) == LESH_ERR_NOTFOUND)
+		return false;
+	if (length != 0 && length <= sizeof text)
+		(void)lesh_pager_describe(editor, text, length);
+	return true;
+}
+
 int32_t relist_completions(lesh_editor* editor) {
 	size_t count = 0;
 	int32_t status = lesh_complete(editor, &count);
@@ -197,6 +210,7 @@ int32_t relist_completions(lesh_editor* editor) {
 	if (status != LESH_OK)
 		return status;
 	bool spans = true;
+	bool described = true;
 	char candidate[kCandidateBytes];
 	for (size_t index = 0; index < count; ++index) {
 		size_t length = 0;
@@ -208,8 +222,12 @@ int32_t relist_completions(lesh_editor* editor) {
 			continue;
 		if (length > sizeof(candidate))
 			continue;
-		if (lesh_pager_add(editor, candidate, length, kind) == LESH_OK && spans)
+		if (lesh_pager_add(editor, candidate, length, kind) != LESH_OK)
+			continue;
+		if (spans)
 			spans = copy_completion_spans(editor, index);
+		if (described)
+			described = copy_completion_description(editor, index);
 	}
 	return lesh_pager_show(editor);
 }

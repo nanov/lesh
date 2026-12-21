@@ -184,10 +184,15 @@ struct want_completion {
 	std::size_t cursor = 0;
 	// The registry's completion settings (#371), borrowed; null is the defaults.
 	const completion_settings* settings = nullptr;
+	// The answer is for the completion popup (#381): the settings name it, or
+	// an action (`complete_popup`) asked for it. The completer records match
+	// spans for it and for nothing else.
+	bool popup = false;
 
 	friend bool operator==(const want_completion& a, const want_completion& b) noexcept {
 		return a.computed_against == b.computed_against && a.buffer == b.buffer
-		       && a.length == b.length && a.cursor == b.cursor && a.settings == b.settings;
+		       && a.length == b.length && a.cursor == b.cursor && a.settings == b.settings
+		       && a.popup == b.popup;
 	}
 };
 

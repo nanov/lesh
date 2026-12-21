@@ -323,6 +323,12 @@ struct lesh_registry {
 	// query, the pager when it opens.
 	lesh::leshper::completion_settings completion;
 
+	// THE THEME'S KIND GLYPHS (#381, owner 2026-12-21): one table for every
+	// reader that marks a row's kind - the completion popup today, the other
+	// panels, `ls` and the prompt as they take it. Written by
+	// `lesh_theme_kind_set` (`lesh.theme.kinds{}`), read by the paint.
+	lesh::leshper::kind_glyphs kinds;
+
 	// #374's editor memory that no keystroke reads, HERE AND NOT IN `state` on
 	// purpose (owner, 2026-12-20): growing `state::walk` cost the type-x /
 	// backspace bench 4% in cycles at an unchanged instruction count.
