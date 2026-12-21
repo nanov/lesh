@@ -91,6 +91,9 @@ struct record {
 	// Low 64 bits of the session's uuidv7. Exists only for the dedup
 	// tie-break in #193's merge walk; it is not an identity anybody looks up.
 	std::uint64_t session_id = 0;
+	// Milliseconds from the command's start to its end (ADR-0023 B8); -1 is
+	// unknown, which is what every record written before the field reads as.
+	std::int64_t duration_ms = -1;
 };
 
 // ---------------------------------------------------------------------------

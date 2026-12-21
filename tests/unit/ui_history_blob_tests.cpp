@@ -309,6 +309,62 @@ TEST(UiHistoryBlob, AStandaloneRecordRoundTripsEveryField) {
 	EXPECT_EQ(read.session_id, 0x0123'4567'89AB'CDEFull);
 }
 
+TEST(UiHistoryBlob, DurationRoundTripsInBothBuffers) {
+	// ADR-0023 B8: the appended field, through the log frame's buffer and the
+	// blob's. -1 (unknown) is the default and is written as nothing at all.
+	record written = make_record("sleep 2", 1'724'000'002ull, "/tmp", 0, 7);
+	written.duration_ms = 2004;
+	record_writer writer;
+	const std::span<const std::byte> built = writer.build(written);
+	const std::vector<std::byte> buffer{built.begin(), built.end()};
+	record_reader reader;
+	record read;
+	ASSERT_TRUE(reader.read(buffer, read));
+	EXPECT_EQ(read.duration_ms, 2004);
+
+	lesh::testing::temp_path scratch;
+	const std::string path = scratch.file("history.data");
+	const record both[] = {written, make_record("ls")};
+	write_blob(path, both);
+	mapped_blob blob;
+	ASSERT_EQ(blob.open(path), blob_status::ok);
+	ASSERT_EQ(blob.records().size(), 2u);
+	EXPECT_EQ(blob.records()[0].duration_ms, 2004);
+	EXPECT_EQ(blob.records()[1].duration_ms, -1) << "never measured";
+}
+
+TEST(UiHistoryBlob, ARecordFromBeforeDurationReadsItAsUnknown) {
+	// The bytes of one log payload as lesh wrote it before ADR-0023 B8 -
+	// `make`, run at 1724000000 from `/src`, exit 2 - produced by the previous
+	// schema's generated `CreateRecord`: its vtable has five fields. The
+	// appended sixth reads as its default, -1, "unknown"; nothing else moves.
+	alignas(8) static constexpr unsigned char old_payload[] = {
+		0x18, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0e, 0x00,
+		0x20, 0x00, 0x04, 0x00, 0x10, 0x00, 0x08, 0x00, 0x0c, 0x00, 0x18, 0x00,
+		0x0e, 0x00, 0x00, 0x00, 0x24, 0x00, 0x00, 0x00, 0x18, 0x00, 0x00, 0x00,
+		0x02, 0x00, 0x00, 0x00, 0x00, 0x27, 0xc2, 0x66, 0x00, 0x00, 0x00, 0x00,
+		0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0x04, 0x00, 0x00, 0x00,
+		0x2f, 0x73, 0x72, 0x63, 0x04, 0x00, 0x00, 0x00, 0x6d, 0x61, 0x6b, 0x65,
+	};
+	record_reader reader;
+	record read;
+	ASSERT_TRUE(reader.read(std::as_bytes(std::span{old_payload}), read));
+	EXPECT_EQ(as_text(read.cmd), "make");
+	EXPECT_EQ(as_text(read.cwd), "/src");
+	EXPECT_EQ(read.when, 1'724'000'000ull);
+	EXPECT_EQ(read.exit_code, 2);
+	EXPECT_EQ(read.session_id, 0x1122'3344'5566'7788ull);
+	EXPECT_EQ(read.duration_ms, -1);
+
+	// And a record written today with no duration is those same bytes: an
+	// older lesh reading a newer file loses nothing it could read before.
+	record_writer writer;
+	const record same = make_record("make", 1'724'000'000ull, "/src", 2, 0x1122'3344'5566'7788ull);
+	const std::span<const std::byte> built = writer.build(same);
+	ASSERT_EQ(built.size(), sizeof old_payload);
+	EXPECT_EQ(std::memcmp(built.data(), old_payload, sizeof old_payload), 0);
+}
+
 TEST(UiHistoryBlob, AStandaloneRecordBorrowsTheBytesItWasReadFrom) {
 	record_writer writer;
 	const record written = make_record("cat /etc/hosts", 3, "/etc");
