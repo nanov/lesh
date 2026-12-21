@@ -74,12 +74,18 @@ struct geometry {
 template <typename Emit, typename Note>
 class walker {
 public:
-	walker(const layout_input& in, Emit emit, Note note)
-	    : _in(in), _emit(std::move(emit)), _note(std::move(note)) {}
+	// `record`, when given, collects the semantic prompt marks (#405) in
+	// CONTENT coordinates: the painting pass asks, the probes do not.
+	walker(const layout_input& in, Emit emit, Note note, semantic_marks* record = nullptr)
+	    : _in(in), _emit(std::move(emit)), _note(std::move(note)), _record(record) {}
 
 	geometry run() {
+		if (_record != nullptr)
+			_record->add(0, 0, semantic_mark_kind::prompt_start);
+		_in_prompt = true;
 		place(_in.prompt, _in.prompt_pen, escapes::skip, no_cursor, secondary::no,
 		      annotate::no);
+		_in_prompt = false;
 
 		// THE WIDTH INVARIANT, checked rather than only tested. #131 made a
 		// prompt's SGR set a pen instead of being merely skipped, and the thing
@@ -98,6 +104,8 @@ public:
 		// A prompt that filled its last row leaves the buffer to start below it.
 		const std::uint16_t input_row =
 			_column >= _in.columns && _row < last_row ? static_cast<std::uint16_t>(_row + 1) : _row;
+		if (_record != nullptr)
+			mark_input();
 
 		// The one place this file reads a byte offset out of a `position`
 		// (text.h: every such call is a site #88 must revisit). It is a
@@ -192,9 +200,17 @@ private:
 
 			if (ends_the_line) {
 				break_line();
-				if (continuations == secondary::yes)
+				// A later line of the prompt, or a buffer line that the
+				// continuation prompt heads (#405): P where it starts, and B
+				// where the continuation prompt ends.
+				if (_record != nullptr && (_in_prompt || continuations == secondary::yes))
+					_record->add(_row, 0, semantic_mark_kind::prompt_continuation);
+				if (continuations == secondary::yes) {
 					place(_in.continuation, _in.prompt_pen, escapes::skip, no_cursor,
 					      secondary::no, annotate::no);
+					if (_record != nullptr)
+						mark_input();
+				}
 				i = end;
 				continue;
 			}
@@ -369,6 +385,15 @@ private:
 			++_row;
 	}
 
+	// B at the cell the next cluster will take: below a full row, the next
+	// row's first column, which is where the terminal's pending wrap puts it.
+	void mark_input() {
+		if (_column >= _in.columns && _row < last_row)
+			_record->add(static_cast<std::uint16_t>(_row + 1), 0, semantic_mark_kind::input_start);
+		else
+			_record->add(_row, _column, semantic_mark_kind::input_start);
+	}
+
 	void note_row(std::uint16_t row) {
 		if (row > _max_row)
 			_max_row = row;
@@ -377,6 +402,8 @@ private:
 	const layout_input& _in;
 	Emit _emit;
 	Note _note;
+	semantic_marks* _record = nullptr;
+	bool _in_prompt = false;
 
 	std::uint16_t _row = 0;
 	std::uint16_t _column = 0;
@@ -1358,6 +1385,7 @@ void lay_out(cluster_pool& pool, const layout_input& in, layout& made) {
 	made.reserve_rows = 0;
 	made.popup_rect = rect{};
 	made.doc_rect = rect{};
+	made.prompt_marks.clear();
 	made.screen.resize(0, 0);
 	made.screen.cursor() = cursor_placement{};
 	for (std::uint8_t i = 0; i < made.panel_count; ++i) {
@@ -1765,7 +1793,22 @@ void lay_out(cluster_pool& pool, const layout_input& in, layout& made) {
 		       if (on_screen >= shown)
 			       return;
 		       screen.set_row_starts_hard_line(static_cast<std::uint16_t>(on_screen + above), hard);
-	       }}.run();
+	       },
+	       in.semantic_marks ? &made.prompt_marks : nullptr}.run();
+	// The marks, recorded in content rows, moved onto the screen with the
+	// cells: the window's rows, under the above bands. A mark the view
+	// scrolled away is dropped. In place, so a frame keeps no second array.
+	if (made.prompt_marks.count != 0) {
+		std::uint8_t kept = 0;
+		for (std::uint8_t i = 0; i < made.prompt_marks.count; ++i) {
+			semantic_mark one = made.prompt_marks.at[i];
+			if (one.row < top || one.row - top >= shown)
+				continue;
+			one.row = static_cast<std::uint16_t>(one.row - top + above);
+			made.prompt_marks.at[kept++] = one;
+		}
+		made.prompt_marks.count = kept;
+	}
 
 	// THE RIGHT PROMPT (#370), zsh's placement: its last column one short of the
 	// right edge (ZLE_RPROMPT_INDENT's 1), on the row the buffer starts on, and

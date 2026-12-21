@@ -3,6 +3,7 @@
 #include "leshper/event.h"
 #include "leshper/pager.h"
 #include "leshper/panel.h"
+#include "leshper/semantic_marks.h"
 #include "leshper/state.h"
 #include "leshper/surface.h"
 #include "leshper/text.h"
@@ -326,6 +327,11 @@ struct layout_input {
 	// #108's width seam, passed through to every measurement and to the
 	// surface, so one policy answers for the layout and the cells alike.
 	grapheme::width_policy width{};
+
+	// THE SEMANTIC PROMPT MARKS (#405): record where OSC 133 A, P and B go
+	// (`layout::prompt_marks`). False - the default, and every frame a
+	// terminal without the integration paints - records nothing.
+	bool semantic_marks = false;
 };
 
 // The state's own half of the input, so the loop does not restate it and cannot
@@ -473,6 +479,11 @@ struct layout {
 	rect popup_rect{};
 	rect doc_rect{};
 
+	// Where the semantic prompt marks go, in `screen` coordinates (#405):
+	// empty unless `layout_input::semantic_marks` asked. A mark the view
+	// scrolled away is not here.
+	semantic_marks prompt_marks;
+
 	// EACH PANEL'S OWN PICTURE (A-6, decision 6; ADR-0023), as it was rendered
 	// before being composited into `screen`, and the rect it went to. The
 	// pager's or the picker's is slot 0 when either shows. Slots past
@@ -524,6 +535,7 @@ struct layout {
 		swap(a.reserve_rows, b.reserve_rows);
 		swap(a.popup_rect, b.popup_rect);
 		swap(a.doc_rect, b.doc_rect);
+		swap(a.prompt_marks, b.prompt_marks);
 		const std::uint8_t used = a.panel_count > b.panel_count ? a.panel_count : b.panel_count;
 		for (std::uint8_t i = 0; i < used; ++i) {
 			swap(a.panels[i], b.panels[i]);
