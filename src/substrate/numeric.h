@@ -129,6 +129,7 @@ enum class numeric_site : uint8_t {
 	prompt_variable,              // `$SHLVL` for `%L`          prompt_escapes.cpp
 	panel_option,                 // `height = 35`, `max_height = 0.5`  panel.cpp
 	completion_setting,           // `popup.max_height = 8`  completion_settings.h
+	rex_message,                  // `"pid":4242` in a Rex reply       rex/wire.cpp
 	count_,                       // must stay last
 };
 
@@ -300,6 +301,9 @@ inline constexpr numeric_policy kNumericPolicies[] = {
 	// `lesh.complete`'s counts, and the whole part and the decimals of
 	// `popup.max_width`. Which range a setting takes is the caller's.
 	{numeric_site::completion_setting,         0,              INT64_MAX,      false, numeric_blanks::none},
+	// A JSON integer in a Rex control message (#406): a pid, a size, a byte
+	// count. JSON's own range as lesh can hold it; what it means is the caller's.
+	{numeric_site::rex_message,                INT64_MIN,      INT64_MAX,      true,  numeric_blanks::none},
 };
 
 // The registry guard, in #35's shape. The first catches a site added to the enum

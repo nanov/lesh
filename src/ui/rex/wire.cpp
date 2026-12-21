@@ -1,5 +1,7 @@
 #include "ui/rex/wire.h"
 
+#include "substrate/numeric.h"
+
 #include <array>
 #include <cstring>
 
@@ -313,26 +315,11 @@ std::string_view json_plain_string(std::string_view raw) noexcept {
 }
 
 bool json_integer(std::string_view raw, std::int64_t& out) noexcept {
-	raw = trim(raw);
-	if (raw.empty())
+	// No fraction, no exponent: every integer Rex sends is written plainly.
+	const numeric_result read = parse_integer(trim(raw), numeric_site::rex_message);
+	if (read.status != numeric_parse::ok)
 		return false;
-	bool negative = false;
-	std::size_t i = 0;
-	if (raw[0] == '-') {
-		negative = true;
-		i = 1;
-	}
-	if (i >= raw.size())
-		return false;
-	std::int64_t v = 0;
-	for (; i < raw.size(); ++i) {
-		if (raw[i] < '0' || raw[i] > '9')
-			return false;
-		if (v > (INT64_MAX - 9) / 10)
-			return false;
-		v = v * 10 + (raw[i] - '0');
-	}
-	out = negative ? -v : v;
+	out = read.value;
 	return true;
 }
 

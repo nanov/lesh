@@ -1,6 +1,7 @@
 #include "ui/rex/grid.h"
 
 #include "substrate/grapheme.h"
+#include "substrate/numeric.h"
 
 #include <algorithm>
 
@@ -20,17 +21,12 @@ void append_uint(tl::small_string& out, unsigned value) {
 }
 
 unsigned parse_uint(std::string_view s, unsigned fallback) noexcept {
-	if (s.empty())
+	// A CSI parameter, as the key decoder reads one. Past a screen's size it is
+	// nonsense in a screen dump, and the fallback.
+	const numeric_result read = parse_integer(s, numeric_site::csi_parameter);
+	if (read.status != numeric_parse::ok || read.value > 100000)
 		return fallback;
-	unsigned v = 0;
-	for (const char c : s) {
-		if (c < '0' || c > '9')
-			return fallback;
-		v = v * 10 + static_cast<unsigned>(c - '0');
-		if (v > 100000)
-			return fallback;
-	}
-	return v;
+	return static_cast<unsigned>(read.value);
 }
 
 } // namespace

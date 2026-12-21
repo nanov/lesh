@@ -1,6 +1,7 @@
 #include "ui/rex/client.h"
 
 #include "substrate/log.h"
+#include "substrate/numeric.h"
 
 #include <cerrno>
 #include <cstdlib>
@@ -128,9 +129,10 @@ rex_presence detect_rex(const char* (*get)(const char* name), rex_environment& o
 	out.socket_path.clear();
 	for (std::size_t i = scheme.size(); i < url.size(); ++i) {
 		if (url[i] == '%') {
-			if (i + 2 >= url.size() + 0 || hex_value(url[i + 1]) < 0 || hex_value(url[i + 2]) < 0)
+			const digit_run byte = scan_digits(url.substr(i + 1, 2), 16, 255);
+			if (byte.consumed != 2)
 				return rex_presence::malformed;
-			out.socket_path.push_back(static_cast<char>(hex_value(url[i + 1]) * 16 + hex_value(url[i + 2])));
+			out.socket_path.push_back(static_cast<char>(byte.value));
 			i += 2;
 		} else {
 			out.socket_path.push_back(url[i]);
