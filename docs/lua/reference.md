@@ -1008,6 +1008,8 @@ unsetting it (`unset LESH_COLOR_POPUP_HINT`) puts the link back. Links chain:
 | `ui.float.footer` | its footer | dim |
 | `ui.menu` | a list's rows | → `ui.float` |
 | `ui.menu.selection` | the selected row | reverse |
+| `ui.menu.selection.text` | the selected row's text | → `ui.menu.selection` |
+| `ui.menu.selection.extra` | the selected row's description and source | → `ui.menu.extra` |
 | `ui.menu.extra` | a row's description | dim |
 | `ui.menu.kind` | a row's kind glyph | → `ui.menu.extra` |
 | `ui.menu.match` | the letters that matched | bold, underline |
@@ -1018,7 +1020,9 @@ unsetting it (`unset LESH_COLOR_POPUP_HINT`) puts the link back. Links chain:
 | `ui.number` | row numbers | dim |
 | `ui.header` | headers and status lines | dim |
 
-The defaults are the look lesh had before the generic roles existed.
+The Default column is the palette look: what lesh draws before the terminal
+has said what its colours are, at 256 colours, and under `NO_COLOR`. A
+truecolor terminal that answers gets the adaptive default below.
 
 | Component role | Links to |
 |---|---|
@@ -1027,17 +1031,57 @@ The defaults are the look lesh had before the generic roles existed.
 | `panel.title`, `panel.footer` | `ui.float.title`, `ui.float.footer` |
 | `panel.header`, `panel.hint`, `panel.number` | `ui.header`, `ui.hint`, `ui.number` |
 | `panel.selection`, `panel.match` | `ui.menu.selection`, `ui.menu.match` |
+| `panel.selection.text`, `panel.selection.extra` | `ui.menu.selection.text`, `ui.menu.selection.extra` |
 | `panel.detail` | `ui.menu.extra` |
 | `panel.doc` | `ui.float` |
 | `panel.scrollbar`, `panel.scrollbar.thumb` | `ui.scrollbar.gutter`, `ui.scrollbar.thumb` |
 | `popup.<suffix>`, `history.<suffix>`, `dirs.<suffix>` | `panel.<suffix>` |
-| `menu.selection`, `menu.header` | `ui.menu.selection`, `ui.header` |
+| `menu.selection`, `menu.selection.text`, `menu.header` | `ui.menu.selection`, `ui.menu.selection.text`, `ui.header` |
 
 `panel.*` keeps working: a theme written for it still colours every panel, and
 the generic roles sit under it. `<suffix>` is any of the `panel` roles above
 (`popup.selection`, `history.border`, `dirs.match`). The menu below the line
 (`menu`) has an empty pen of its own, so it stays on the terminal's background
-whatever `ui.float` says.
+whatever `ui.float` says. It has no description column, so it has no
+`menu.selection.extra`.
+
+### The default look
+
+Once a truecolor terminal has answered its foreground and background, the
+popup, the panels and the doc box are flat cards a shade off the terminal's own
+background, with no border: lighter on a dark scheme, darker on a light one.
+The selected row is a band tinted toward lesh's blue, `#4c7dff`, in bold, and
+the matched letters are that blue pulled toward the foreground, in bold. No
+palette slot is read, so the default asks no OSC 4.
+
+The recipe, as you would write it yourself:
+
+```lua
+lesh.theme.set{
+  ["ui.float"]                = "+elevate(bg,0.06)",
+  ["panel.doc"]               = "+elevate(ui.float.bg,0.04)",
+  ["ui.menu.selection"]       = "bold.+elevate(mix(ui.float.bg,#4c7dff,0.22),0.02)",
+  ["ui.menu.selection.extra"] = "mix(fg,ui.menu.selection.bg,0.25)",
+  ["ui.menu.match"]           = "bold.mix(#4c7dff,fg,0.35)",
+  ["ui.menu.extra"]           = "mix(fg,ui.float.bg,0.4)",
+  ["ui.scrollbar.thumb"]      = "mix(fg,ui.float.bg,0.6)",
+  ["suggestion"]              = "mix(fg,bg,0.55)",
+}
+```
+
+Writing it out is not quite the same as the built-in, which keeps the palette
+look until it can derive every colour of a role: with no answer, at 256
+colours, and under `NO_COLOR`. A role you set replaces its default, and
+unsetting it brings the default back. The roles derived from another one
+follow it: set `ui.float` and the selection, the description and the doc box
+move with it.
+
+To sink the cards below the background instead of raising them, flip the one
+role the others derive from:
+
+```lua
+lesh.theme.set{ ["ui.float"] = { bg = "elevate(bg,-0.06)" } }
+```
 
 ### The grammar
 
@@ -1047,15 +1091,20 @@ items.
 
 ```
 derived := darken(src, amount) | lighten(src, amount)
+         | elevate(src, [-]amount)
          | saturate(src, amount) | desaturate(src, amount)
          | mix(src, src, amount) | alpha(src, src, amount)
 src     := fg | bg                    the terminal's own colours
          | <role>.fg | <role>.bg      another role's resolved colour
          | a colour | derived
-amount  := 0 to 1, or 0% to 100%
+amount  := 0 to 1, or 0% to 100%; elevate also takes -1 to 0
 ```
 
 The maths is in OKLab. `darken` and `lighten` move lightness by `amount`;
+`elevate` lightens a dark colour (OKLab L below 0.5) and darkens a light one,
+and with a negative amount does the opposite. It steps in Okhsl's
+toe-corrected lightness, so the step shows on a black background too:
+`lighten(#000000,0.06)` is `#010101`, `elevate(#000000,0.06)` is `#0b0b0b`;
 `saturate` and `desaturate` scale chroma by `1 ± amount`; `mix(a, b, t)` is `t`
 of the way from `a` to `b`; `alpha(a, b, t)` is `a` at opacity `t` over `b`.
 
@@ -1098,13 +1147,14 @@ lesh.theme.set{
 A table's keys are `fg`, `bg` and the attributes (`bold`, `dim`, `italic`,
 `underline`, `undercurl`, `strikethrough`, `reverse`). A colour is a string, a
 palette number, or a derivation: `{ from = c, darken = t }` (or `lighten`,
-`saturate`, `desaturate`), `{ from = a, mix = b, amount = t }`, or
+`elevate`, `saturate`, `desaturate`; `elevate` takes -1 to 1), `{ from = a, mix = b, amount = t }`, or
 `{ from = a, over = b, alpha = t }`, nested as deep as wanted. Every value is
 checked, cycles included, before anything is written.
 
 | Name | Signature | Cost | Errors |
 |---|---|---|---|
-| `darken`, `lighten`, `saturate`, `desaturate` | `lesh.color.darken("#rrggbb", t) -> "#rrggbb"` | pure | raises for a colour that is not `#rrggbb` or `t` that is not a number |
+| `darken`, `lighten`, `saturate`, `desaturate` | `lesh.color.darken("#rrggbb", t) -> "#rrggbb"` | pure | raises for a colour that is not `#rrggbb` or `t` that is not a number from 0 to 1 |
+| `elevate` | `lesh.color.elevate("#rrggbb", t) -> "#rrggbb"` | pure | as above, with `t` from -1 to 1 |
 | `mix` | `lesh.color.mix(a, b, t) -> "#rrggbb"` | pure | as above |
 | `alpha_over` | `lesh.color.alpha_over(fg, bg, t) -> "#rrggbb"` | pure | as above |
 | `get` | `lesh.color.get(role) -> { fg, bg, attrs }` or nil | config | raises for a name that is not a string |
@@ -1137,13 +1187,13 @@ title_align=left|center|right  footer_align=left|center|right
 A glyph is at most 16 bytes with no space, comma or control byte. Layers, each
 over the one before: lesh's base (no border, no padding), the component's
 default, `LESH_UI_CHROME`, the component's own variable. The popup's default
-is a rounded border with one cell of padding left and right; nothing else has
-a default, so a panel's chrome is unchanged unless you set one. A key
+is no border and one cell of padding left and right; nothing else has a
+default, so a panel's chrome is unchanged unless you set one. A key
 `LESH_UI_CHROME` sets reaches the popup too: `border=double` there makes the
 popup double, as `winborder` reaches a Neovim float that set no border.
 
 The popup's placement counts its chrome. Below the word it shrinks to the free
-rows but keeps at least three list rows plus its border; above, the reserve
+rows but keeps at least three list rows plus any border; above, the reserve
 holds the border rows too. It never covers the terminal's last column. The
 scrollbar takes the last cell of the right padding, inside the border, and a
 popup with no right padding has none.
