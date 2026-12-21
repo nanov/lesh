@@ -85,17 +85,21 @@ bool set_volume(float volume) noexcept;
 // MIDI events that play through the SoundFont `load_soundfont` loaded, or
 // through the synth without one. A handle, 1 or more, for `stop(handle)`; 0
 // with `why` set when the file cannot be played, 0 with `why` null when sound
-// is unavailable. At most eight play at once.
-[[nodiscard]] uint32_t play(std::string_view path, const char*& why) noexcept;
+// is unavailable. At most eight play at once. The first song after
+// `load_soundfont` reads the SoundFont; if it cannot be loaded, `font_why`
+// says why (that once) and songs play on the synth.
+[[nodiscard]] uint32_t play(std::string_view path, const char*& why,
+                            const char*& font_why) noexcept;
 
 // Stops what `handle` names - a file playing or a held note - at once.
 bool stop(uint32_t handle) noexcept;
 
-// Loads an .sf2 for songs to play through, replacing the one before (songs
-// already playing keep theirs). False with `why` set when it cannot be read
-// or is not a SoundFont; false with `why` null when sound is unavailable.
+// Names the .sf2 songs play through, replacing the one before (songs already
+// playing keep theirs). LAZY: a stat and nothing else - no detection, no
+// read - so init.lua can call it every start; the first song that needs it
+// reads and parses it (`play`). False with `why` when there is no such file.
 [[nodiscard]] bool load_soundfont(std::string_view path, const char*& why) noexcept;
-// The path of the loaded SoundFont, or empty.
+// The path `load_soundfont` named, loaded yet or not, or empty.
 [[nodiscard]] std::string_view soundfont() noexcept;
 
 // Closes the device and frees everything (ADR-0007). A no-op in a process
@@ -113,6 +117,8 @@ struct statistics {
 	uint32_t sounding = 0;     // voices sounding at the last callback
 	uint32_t sample_rate = 0;  // of the open device, or 0
 	uint32_t playing = 0;      // files and songs playing at the last callback
+	uint32_t font_loads = 0;   // SoundFont reads so far
+	uint32_t live = 0;         // players handed to the audio side, not yet freed
 };
 [[nodiscard]] statistics stats() noexcept;
 

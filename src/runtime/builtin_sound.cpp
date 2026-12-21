@@ -9,7 +9,8 @@
 //   sound stop [HANDLE]                           stop everything, or what HANDLE names
 //   sound play PATH                               play a .wav .flac .mp3 .mid or .abc file;
 //                                                 prints its handle
-//   sound font [PATH]                             load an .sf2 for songs, or print the loaded one
+//   sound font [PATH]                             name the .sf2 songs play through (read on
+//                                                 the first song), or print it
 //   sound volume [LEVEL]                          set the master volume 0..1, or print it
 //   sound available                               the status answers
 //
@@ -204,7 +205,13 @@ builtin_result builtin_sound(shell_state& state, char** argv) {
 		if (!state.sound_enabled())
 			return {1};
 		const char* why = nullptr;
-		const uint32_t handle = sound::play(argv[2], why);
+		const char* font_why = nullptr;
+		const uint32_t handle = sound::play(argv[2], why, font_why);
+		if (font_why != nullptr) {
+			const std::string_view font = sound::soundfont();
+			report("sound: %.*s: %s (songs play on the synth)", static_cast<int>(font.size()),
+			       font.data(), font_why);
+		}
 		if (handle == 0) {
 			if (why == nullptr)
 				return {1};
@@ -227,7 +234,10 @@ builtin_result builtin_sound(shell_state& state, char** argv) {
 			out.put("\n");
 			return {0};
 		}
-		if (!state.sound_enabled())
+		// Names the file and reads nothing - not even whether there is a
+		// device - so the rc can say it every start. The held option, not the
+		// detected one.
+		if (!state.opts().sound)
 			return {1};
 		const char* why = nullptr;
 		if (sound::load_soundfont(argv[2], why))

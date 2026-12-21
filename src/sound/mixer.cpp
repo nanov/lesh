@@ -46,6 +46,11 @@ file_kind kind_of(std::string_view path) noexcept {
 
 } // namespace
 
+bool needs_font(std::string_view path) noexcept {
+	const file_kind kind = kind_of(path);
+	return kind == file_kind::midi || kind == file_kind::abc;
+}
+
 player* open_player(std::string_view path, uint32_t rate, tsf* font, const char*& why) noexcept {
 	why = nullptr;
 	const file_kind kind = kind_of(path);
