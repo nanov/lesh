@@ -620,19 +620,20 @@ int default_fd_for(token_kind op) noexcept {
 bool tree_walking_executor::save_fd(int fd, tl::arena_array<saved_fd>* restore) {
 	if (restore == nullptr)
 		return true;
-	const int copy = fcntl(fd, F_DUPFD_CLOEXEC, 10);
+	// EBADF is not a failure: it is the answer. The fd was CLOSED, so putting
+	// it back means closing it, and that is what the sentinel records. Pushing
+	// nothing here is what leaked fds past their construct (#34).
+	const int flags = fcntl(fd, F_GETFD);
+	if (flags == -1 && errno == EBADF) {
+		restore->push({fd, saved_fd::closed});
+		return true;
+	}
+	const int copy = flags == -1 ? -1 : fcntl(fd, F_DUPFD_CLOEXEC, 10);
 	if (copy == -1) {
-		// EBADF is not a failure: it is the answer. The fd was CLOSED, so putting
-		// it back means closing it, and that is what the sentinel records. Pushing
-		// nothing here is what leaked fds past their construct (#34).
-		if (errno == EBADF) {
-			restore->push({fd, saved_fd::closed});
-			return true;
-		}
 		report("%d: %s", fd, std::strerror(errno));
 		return false;
 	}
-	restore->push({fd, copy});
+	restore->push({fd, copy, (flags & FD_CLOEXEC) != 0});
 	return true;
 }
 
@@ -1938,6 +1939,8 @@ void tree_walking_executor::restore_fds(tl::arena_array<saved_fd>& saved) {
 			continue;
 		}
 		dup2(entry.saved, entry.original);
+		if (entry.cloexec) [[unlikely]]
+			(void)fcntl(entry.original, F_SETFD, FD_CLOEXEC);
 		close(entry.saved);
 	}
 	// A multio's writer (#353) ends when the last holder of its pipe lets go, and

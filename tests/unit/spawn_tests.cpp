@@ -1106,6 +1106,9 @@ TEST_F(ExecutorSpawnLane, ACaptureOfAnyOtherRedirectionForks) {
 	EXPECT_EQ(captured("f=" + f + "; set -u; x=$(<$f); set +u"), 0u);
 	EXPECT_EQ(value_of("x"), "a");
 	EXPECT_EQ(captured("x=$(<" + f + " 2>/dev/null)"), 0u);
+	// Under the lesh preset these two run a null command on the inherited stdin,
+	// as zsh does: `3<f` is $READNULLCMD (`more`), `<&0` is $NULLCMD (`cat`).
+	// They finish because test_main makes that stdin /dev/null.
 	EXPECT_EQ(captured("x=$(3<" + f + ")"), 0u);
 	EXPECT_EQ(captured("x=$(<>" + f + ")"), 0u);
 	EXPECT_EQ(captured("x=$(<&0)"), 0u);

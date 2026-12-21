@@ -182,6 +182,23 @@ TEST_F(FileWatch, RefusalsAreAnswersWithAReason) {
 	EXPECT_TRUE(readable_within(watch.fd(), 2000));
 }
 
+// Every descriptor the watch holds sits at 10 or above, out of the way of the
+// ones a script names: a redirection's save and restore over a low one cleared
+// its close-on-exec flag, and the git prompt's watched directories reached a
+// `more` the shell ran later (high_fd.h).
+TEST_F(FileWatch, ItsDescriptorsStayAboveTheOnesAScriptNames) {
+	const int probe = ::open("/dev/null", O_RDONLY);
+	ASSERT_GE(probe, 0);
+	::close(probe);
+	ASSERT_LT(probe, 10) << "the test needs a free descriptor below 10";
+	ASSERT_TRUE(watch.open());
+	ASSERT_TRUE(watch.add_directory(scratch.dir().c_str()));
+	EXPECT_GE(watch.fd(), 10);
+	const int after = ::open("/dev/null", O_RDONLY);
+	::close(after);
+	EXPECT_EQ(after, probe) << "a held descriptor took a slot below 10";
+}
+
 TEST_F(FileWatch, TheDescriptorIsCloseOnExecAndCloseReleasesIt) {
 	ASSERT_TRUE(watch.open());
 	ASSERT_TRUE(watch.add_directory(scratch.dir().c_str()));

@@ -3,6 +3,7 @@
 #include "leshtl/small_string.h"
 #include "leshtl/vector.h"
 #include "substrate/fork_guard.h"
+#include "substrate/high_fd.h"
 
 #include <algorithm>
 #include <array>
@@ -865,9 +866,9 @@ bool git_head_cache::watch(const git_watch_targets& targets) {
 		// `O_EVTONLY` on macOS for the reason `file_watch` opens its directories
 		// with it: a descriptor held for notifications must not pin the volume.
 #ifdef O_EVTONLY
-		const int fd = ::open(file.c_str(), O_RDONLY | O_CLOEXEC | O_EVTONLY);
+		const int fd = move_high(::open(file.c_str(), O_RDONLY | O_CLOEXEC | O_EVTONLY));
 #else
-		const int fd = ::open(file.c_str(), O_RDONLY | O_CLOEXEC);
+		const int fd = move_high(::open(file.c_str(), O_RDONLY | O_CLOEXEC));
 #endif
 		if (fd < 0) {
 			unwatch();

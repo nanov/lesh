@@ -1,5 +1,7 @@
 #include "substrate/file_watch.h"
 
+#include "substrate/high_fd.h"
+
 #include <cerrno>
 #include <iterator>
 #include <utility>
@@ -110,6 +112,7 @@ bool file_watch::open() noexcept {
 	// NONBLOCK because `drain` reads to empty and needs EAGAIN to know when it
 	// is; CLOEXEC because this is a shell and every command line forks.
 	_fd = ::inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+	_fd = move_high(_fd);
 	return _fd >= 0 || refuse(errno);
 }
 
@@ -190,6 +193,7 @@ bool file_watch::open() noexcept {
 	// of its own - but it is on some BSDs, and this shell forks to run shell
 	// code. One `fcntl` is cheaper than the platform footnote.
 	(void)::fcntl(_fd, F_SETFD, FD_CLOEXEC);
+	_fd = move_high(_fd);
 	return true;
 }
 
@@ -216,8 +220,9 @@ bool file_watch::add_directory(const char* path) noexcept {
 	if (_fd < 0)
 		return refuse(EBADF);
 	// O_EVTONLY (Darwin): "this descriptor is for notifications" - it does not
-	// count as a reference that would stop the volume being unmounted.
-	const int held = ::open(path, O_RDONLY | O_CLOEXEC | O_EVTONLY | O_DIRECTORY);
+	// count as a reference that would stop the volume being unmounted. Held for
+	// the watch's life, so above the descriptors a script names (high_fd.h).
+	const int held = move_high(::open(path, O_RDONLY | O_CLOEXEC | O_EVTONLY | O_DIRECTORY));
 	if (held < 0)
 		return refuse(errno);
 	if (remote(held)) {

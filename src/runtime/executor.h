@@ -212,6 +212,11 @@ private:
 		static constexpr int writer = -2;
 		int original;
 		int saved;
+		// The original held FD_CLOEXEC. dup2 clears the flag on the fd it
+		// writes, so restore_fds sets it again: without that, a redirection
+		// over a descriptor the shell keeps for itself handed it to every
+		// command run after the construct.
+		bool cloexec = false;
 	};
 
 	// MULTIOS (#353): one command's redirections as apply_redirections walks

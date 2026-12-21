@@ -1,10 +1,40 @@
-// lesh_tests' main: gtest_main's, plus the working-directory listener (#257).
+// lesh_tests' main: gtest_main's, plus the working-directory listener (#257),
+// on a standard input that is /dev/null and with SIGINT and SIGQUIT at their
+// defaults.
 
 #include "working_directory.h"
 
 #include <gtest/gtest.h>
 
+#include <csignal>
+#include <fcntl.h>
+#include <unistd.h>
+
 int main(int argc, char** argv) {
+	// STDIN IS /dev/null, whoever started the binary. A test that runs shell code
+	// in this process hands this fd to every command it starts, and a command
+	// that reads it waits for an end of file that a terminal, or the socket an
+	// agent's shell gives ctest, never sends. Under the lesh preset a
+	// redirection with no command reads it: `$(3<f)` runs $READNULLCMD (`more`)
+	// on the inherited stdin, `$(<&0)` runs $NULLCMD (`cat`), and one such case
+	// held a sanitized gate for eight hours. The binary harnesses already run
+	// the shell `</dev/null`; this gives the in-process ones the same stdin, so
+	// the case reads an empty file and finishes. A test that needs input on fd 0
+	// sets it up itself.
+	const int null_fd = ::open("/dev/null", O_RDONLY);
+	if (null_fd > STDIN_FILENO) {
+		::dup2(null_fd, STDIN_FILENO);
+		::close(null_fd);
+	}
+	// AND SIGINT AND SIGQUIT AT THEIR DEFAULTS, whoever started the binary. A
+	// non-interactive shell starts `cmd &` with both ignored, and a shell keeps a
+	// signal that was ignored on entry ignored, whatever `trap` says. So a gate
+	// run from a backgrounded script had every in-process `trap ... INT` quietly
+	// do nothing, and a case that ends its wait with a real SIGINT -
+	// `LeshniciUtilitiesFollowTest`'s `tail -f` under a trap - waited forever.
+	// A test about an inherited ignore sets the ignore itself.
+	::signal(SIGINT, SIG_DFL);
+	::signal(SIGQUIT, SIG_DFL);
 	::testing::InitGoogleTest(&argc, argv);
 	// Appended, so it runs BEFORE the default printer at the end of a case: see
 	// the note on the class.
