@@ -334,6 +334,11 @@ terminal::push_back_result terminal::push_back_input(std::string_view bytes) noe
 	return result;
 }
 
+int terminal::queued_input() const noexcept {
+	int queued = 0;
+	return ::ioctl(_fd, FIONREAD, &queued) == 0 ? queued : -1;
+}
+
 bool terminal::is_terminal() const noexcept { return _fd >= 0 && isatty(_fd) == 1; }
 
 bool terminal::apply(const struct termios& modes) noexcept { return set_modes(_fd, modes); }

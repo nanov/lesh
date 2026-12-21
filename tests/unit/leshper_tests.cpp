@@ -1348,6 +1348,37 @@ TEST(LeshperDecodePosition, ASplitAnswerIsOneAnswer) {
 	}
 }
 
+// #396: the answer cut in two with the escape timeout passing between the
+// halves - a busy machine, a slow link. `ESC [ ?` is no key, so it waits for
+// `report_timeout` and is still one answer; nothing of it is typed.
+TEST(LeshperDecodePosition, AnAnswerCutPastTheEscapeTimeoutIsStillOneAnswer) {
+	driver d;
+	d.decoder.expect_position();
+	d.feed("\x1B[?2");
+	d.wait(default_escape_timeout * 4);
+	EXPECT_TRUE(d.events.empty()) << "the first half was typed: " << ::testing::PrintToString(d.seen());
+	d.feed("4;1Rl");
+	EXPECT_EQ(d.decoder.take_position(), 24u);
+	ASSERT_EQ(d.events.size(), 1u) << ::testing::PrintToString(d.seen());
+	EXPECT_EQ(std::get<key_event>(d.events[0]).codepoint, U'l');
+}
+
+// And one that never ends loses no key: past `report_timeout` the ordinary
+// rule types it, as an unanswered Escape would be.
+TEST(LeshperDecodePosition, AReportThatNeverEndsIsTypedAfterItsLongerWait) {
+	driver d;
+	d.feed("\x1B[?2");
+	d.wait(default_escape_timeout * 4);
+	EXPECT_TRUE(d.events.empty());
+	d.wait(report_timeout);
+	EXPECT_EQ(d.events.size(), 4u) << ::testing::PrintToString(d.seen());
+	// And a lone Escape after it waits the ordinary 25 ms, not the longer one.
+	d.events.clear();
+	d.feed("\x1B");
+	d.wait(default_escape_timeout);
+	EXPECT_EQ(d.events.size(), 1u) << ::testing::PrintToString(d.seen());
+}
+
 TEST(LeshperDecodePosition, APlainAnswerIsReadOnlyWhileAwaitedAndNeverAtRowOne) {
 	// Awaited, row above 1: the answer, and the wait is over.
 	driver d;

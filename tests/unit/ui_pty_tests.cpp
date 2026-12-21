@@ -3410,6 +3410,14 @@ TEST(UiPtyCompletion, SmartCaseAndTheSelectMenuFromInitLua) {
 // step speaks by running: `cat` prints the file the popup picked, and Enter on
 // a popup nobody moved runs the line as typed (B6), which `cat` answers with
 // an error about `al`.
+//
+// THE WAITS ARE LOOSER THAN THEY READ (#396). Opening and closing the popup
+// repaints the frame, prompt and all, so `kPrompt` is on the wire more often
+// than once a line and the prompt counts below are met early; so are the
+// second `al: No such file` and every `cat al`. Only `content-of-alpha` and
+// `content-of-album` are waited for. Steps three and four are therefore typed
+// ahead, while a command runs and across an accept, which is how this case
+// found the push-back reordering the keys after an Enter.
 TEST(UiPtyCompletion, ThePopupOpensMovesFiltersAndKeepsEntersRuleInBothModes) {
 	for (const char* execution : kExecutionModes) {
 		const scratch_home home{kRc};

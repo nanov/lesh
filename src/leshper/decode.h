@@ -29,6 +29,15 @@ using input_instant = std::chrono::steady_clock::time_point;
 // more - and the constructor takes it.
 inline constexpr std::chrono::milliseconds default_escape_timeout{25};
 
+// How much longer a TERMINAL REPORT split across reads waits for its end
+// (#396). A held `ESC [` followed by a private marker (`<` `=` `>` `?`) is no
+// key: no keyboard encoding puts one there, so it is an answer the terminal is
+// still sending - `CSI ? 24 ; 1 R` cut after `CSI ? 2` by a slow link or a
+// busy machine. Resolving it as Escape at 25 ms would type the rest of the
+// answer into the line. It gets this long instead, and after it the ordinary
+// rule, so a sequence that never ends still loses no keystroke.
+inline constexpr std::chrono::milliseconds report_timeout{1000};
+
 // What the terminal said back to the host's query (#278), as bits of
 // `input_decoder::take_reports`.
 //
@@ -265,6 +274,9 @@ private:
 
 	std::chrono::milliseconds _escape_timeout;
 	std::optional<input_instant> _deadline;
+	// The held prefix is a report in flight and already had its longer wait
+	// (`report_timeout`): the next expiry resolves it the ordinary way.
+	bool _report_waited = false;
 
 	// The prefix that did not complete an event. Short by construction: at most
 	// one partial UTF-8 scalar or one partial escape sequence.

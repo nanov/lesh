@@ -3019,9 +3019,14 @@ void event_loop::quiesce() {
 			settle_keyboard_query();
 			if (_keys_owed)
 				gather_keys_for_command(clock::now());
-			_terminal.leave_raw();
+			// PUSHED WHILE RAW (#396), where the queue can be counted. The input
+			// flags (ICRNL) apply as they are pushed; turning ICANON on then
+			// makes them the command's line, and the BSD driver echoes them
+			// when it is read (PENDIN) - keys bash's readline left unread get
+			// the same.
 			if (!_for_command.empty())
 				push_keys_to_command();
+			_terminal.leave_raw();
 		}
 		_keys_owed = false;
 		_decoder.reset();
@@ -3298,6 +3303,10 @@ void event_loop::gather_keys_for_command(leshper::input_instant now) {
 	// since the turn's read - would be read by the command BEFORE the keys that
 	// were typed ahead of it. Taking it here, while the terminal is still raw
 	// and still speaks the protocol it was read in, keeps the order.
+	read_queued_keys(now);
+}
+
+void event_loop::read_queued_keys(leshper::input_instant now) {
 	std::size_t total = 0;
 	while (total < _options.readahead_limit) {
 		struct pollfd more{};
@@ -3321,7 +3330,17 @@ void event_loop::gather_keys_for_command(leshper::input_instant now) {
 	}
 }
 
+void event_loop::push_for_command(tl::vector<leshper::event> keys, void (*between)(void*),
+                                  void* data) {
+	_for_command = std::move(keys);
+	_push_interloper = between;
+	_push_interloper_data = data;
+	push_keys_to_command();
+}
+
 void event_loop::push_keys_to_command() {
+	if (_push_interloper != nullptr)
+		std::exchange(_push_interloper, nullptr)(_push_interloper_data);
 	// ONE EVENT AT A TIME, in the order typed, each as a legacy terminal would
 	// have sent it (`append_legacy_bytes`): the command reads a cooked terminal
 	// with the protocol popped, and a key it was never going to see from a
@@ -3331,36 +3350,96 @@ void event_loop::push_keys_to_command() {
 	// moment later. A paste still open at the accept is dropped with the
 	// decoder's other held bytes, as it always was.
 	//
+	// AND COUNTED AFTERWARDS (#396). The drain before this and the pushes are
+	// separate system calls, and TIOCSTI appends: a key that reaches the queue
+	// between them is read before every key pushed after it. Typing on through
+	// an Enter did exactly that - `b`, Tab, Ctrl-Y and Enter landing ahead of
+	// the `cat al` and Tab still in hand, and the next prompt reading a line
+	// nobody typed. So the terminal is still raw here, where FIONREAD is every
+	// queued byte: as many as were pushed is the common case and the end of it.
+	// More means a key came in between. The queue is read back, the pushed
+	// bytes are taken out of it in order, and what is left - typed after all of
+	// them - is decoded behind them for the next round.
+	//
 	// THE QUEUE IS THE KERNEL'S, and so is its size: macOS holds about a
 	// kilobyte of canonical input, and a push past that is lost there exactly as
 	// typing past it would be.
-	std::size_t at = 0;
-	for (; at < _for_command.size(); ++at) {
+	constexpr int kMostRounds = 4;
+	tl::small_string queued;
+	tl::small_string later;
+	for (int round = 0; round < kMostRounds; ++round) {
 		_push_bytes.clear();
-		if (const auto* key = std::get_if<leshper::key_event>(&_for_command[at]))
-			(void)leshper::append_legacy_bytes(*key, _push_bytes);
-		else if (const auto* paste = std::get_if<leshper::paste_event>(&_for_command[at]))
-			_push_bytes.append(std::string_view{paste->text});
-		if (_push_bytes.empty())
-			continue;
-		const terminal::push_back_result pushed = _terminal.push_back_input(_push_bytes);
-		if (pushed.refused) {
-			// REFUSED, AND FOR GOOD: the rest of the session reads per byte,
-			// and these keys - all of this one's if none of it went back - wait
-			// for the next prompt, which is where they went before #264.
-			LESH_LOG(log::level::info, log::category::loop,
-			         "TIOCSTI refused (%s): reading the terminal per byte from here",
-			         std::strerror(errno));
-			_per_byte_reads = true;
-			if (pushed.pushed != 0)
-				++at;
+		std::size_t at = 0;
+		bool refused = false;
+		for (; at < _for_command.size(); ++at) {
+			_push_one.clear();
+			if (const auto* key = std::get_if<leshper::key_event>(&_for_command[at]))
+				(void)leshper::append_legacy_bytes(*key, _push_one);
+			else if (const auto* paste = std::get_if<leshper::paste_event>(&_for_command[at]))
+				_push_one.append(std::string_view{paste->text});
+			if (_push_one.empty())
+				continue;
+			const terminal::push_back_result pushed = _terminal.push_back_input(_push_one);
+			_push_bytes.append(std::string_view{_push_one}.substr(0, pushed.pushed));
+			if (pushed.refused) {
+				// REFUSED, AND FOR GOOD: the rest of the session reads per
+				// byte, and these keys - all of this one's if none of it went
+				// back - wait for the next prompt, which is where they went
+				// before #264.
+				LESH_LOG(log::level::info, log::category::loop,
+				         "TIOCSTI refused (%s): reading the terminal per byte from here",
+				         std::strerror(errno));
+				_per_byte_reads = true;
+				if (pushed.pushed != 0)
+					++at;
+				refused = true;
+				break;
+			}
+		}
+		if (refused) {
+			if (at < _for_command.size())
+				_typeahead.insert(_typeahead.begin(),
+				                  std::make_move_iterator(_for_command.begin()
+				                                          + static_cast<std::ptrdiff_t>(at)),
+				                  std::make_move_iterator(_for_command.end()));
 			break;
 		}
+		const int count = _terminal.queued_input();
+		// The last round leaves the queue as it is: out of order beats lost.
+		if (count < 0 || static_cast<std::size_t>(count) <= _push_bytes.size()
+		    || round + 1 == kMostRounds)
+			break;
+		// SOMETHING CAME IN BETWEEN: the whole queue back ...
+		queued.clear();
+		while (queued.size() < static_cast<std::size_t>(count)) {
+			char chunk[4096];
+			const ssize_t n = ::read(_fds.input, chunk, sizeof(chunk));
+			if (n < 0 && errno == EINTR)
+				continue;
+			if (n <= 0)
+				break;
+			queued.append(std::string_view{chunk, static_cast<std::size_t>(n)});
+		}
+		// ... the pushed bytes out of it, in order ...
+		later.clear();
+		std::size_t next = 0;
+		for (const char byte : std::string_view{queued}) {
+			if (next < _push_bytes.size() && byte == _push_bytes[next])
+				++next;
+			else
+				later.push_back(byte);
+		}
+		LESH_LOG(log::level::debug, log::category::loop,
+		         "topic=typeahead %zu byte(s) slipped in ahead of a push; pushing again",
+		         later.size());
+		// ... and the rest decoded behind the keys in hand, as typed after them.
+		const std::size_t from = _for_command.size();
+		_decoder.feed(std::string_view{later}, clock::now(), _for_command);
+		if (const unsigned reports = _decoder.take_reports(); reports != 0)
+			note_terminal_reports(reports);
+		if (_terminal.keyboard_pushed())
+			interrupt_from_keys(_for_command, from);
 	}
-	if (at < _for_command.size())
-		_typeahead.insert(_typeahead.begin(),
-		                  std::make_move_iterator(_for_command.begin() + static_cast<std::ptrdiff_t>(at)),
-		                  std::make_move_iterator(_for_command.end()));
 	_for_command.clear();
 }
 
