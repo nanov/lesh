@@ -327,8 +327,22 @@ both data in `src/leshper/theme.h` and both free of shell vocabulary:
   - padding (top, right, bottom, left);
   - the scrollbar track and thumb glyphs, and whether a scrollbar is shown;
   - the selection marker glyph (`>`, or empty for the reverse-video bar);
-  - the kind-marker glyph for each kind;
   - the shadow (off, or a one-cell offset painted with `panel.shadow`).
+
+  **The kind glyphs are the theme's, not a panel's** (owner, 2026-12-21).
+  One table, `kind_glyphs` in `src/leshper/theme.h` beside the pens, held on
+  the registry and read by every row that shows a kind: the completion popup
+  now, and the below menu, the history and directory panels, `ls` and the
+  prompt as they take it. It is a preset (`letters`, the default, or `nerd`)
+  plus per-kind overrides, set with `lesh.theme.kinds("nerd")` or
+  `lesh.theme.kinds{ preset = ..., dir = "D" }` through
+  `lesh_theme_kind_set`. It is a function of its own and not a key of
+  `lesh.theme.set`, because `set` maps slots to styles and a glyph is not a
+  style, and because it is a registry of its own with its own reload undo
+  (ADR-0024 section 6). A kind's colour stays the `panel.kind.<kind>` role.
+  A preset glyph's ASCII fallback is its letter; an override's is itself
+  when it is ASCII and the letter otherwise. `panel_chrome` no longer holds
+  kind glyphs.
 
   **Every glyph is a pair, Unicode and ASCII** (`╭`/`+`, `│`/`|`, `▐`/`#`, a
   nerd-font kind icon/a letter). The host picks the set once from the locale
@@ -673,8 +687,9 @@ word being completed. Its parts:
 - **Keys.** Up/Down move, Tab and Enter accept, Esc closes. Typing keeps
   filtering live, because the layer is non-modal: a printable edits the
   buffer and re-runs the completer over the grown word, #230's existing rule.
-- **Placement.** Above the line by section 3's reserve rule, below
-  otherwise.
+- **Placement.** Below the word by default, shrunk at the screen's bottom
+  (B3 as amended); with `placement = "above"`, above the line by section 3's
+  reserve rule and below otherwise.
 
 What the popup needs from completion that it lacks today:
 
@@ -792,6 +807,50 @@ picture as before:
   (`e` in `cafe` plus U+0301) now covers the whole cluster. The old renderer
   dropped the combining mark there.
 
+**As built: the popup's design decisions** (owner, 2026-12-21). What the
+owner settled after living with step 3:
+
+- **The trigger is an action.** `complete_popup` is `complete_word` with
+  the menu forced to the popup (`lesh_pager_force_menu`), so it can sit on
+  any key while Tab keeps the menu below:
+  `lesh.keymap.set("viins", "ctrl+k", "complete_popup")`. The forced menu is
+  kept on `pager_state::forced_menu` across the re-lists typing makes and
+  dropped when the pager closes. The completer records match spans when the
+  query says the answer is for the popup (`want_completion::popup`), whether
+  the settings or the action asked. A popup opened this way asks the
+  terminal for the frame's row at its first paint, once per prompt, since
+  the prompt did not ask. With `menu = "popup"`, Tab is the same popup.
+  As-you-type (`auto`, B6) is not built. The seam is `pager_self_insert`'s
+  re-list: `auto` would run `complete_popup`'s list-only half after a
+  printable is inserted at the prompt with no pager open.
+- **The layout is configuration**, blink.cmp's shape:
+  `lesh.complete{ popup = { columns = { {"kind"}, {"label", "description",
+  gap = 1} } } }`. Columns are `kind`, `label`, `description`, `source` and
+  `origin`, each its own aligned list column (`panel_column` gained `gap`
+  and `ellipsis`). A group's columns are `gap` cells apart and groups one
+  cell apart. Description, source and origin are dim and right-aligned. The
+  popup is as wide as its widest rows, capped at `max_width` (0.6 of the
+  screen, or cells). Past the cap the description narrows first, then source,
+  then origin, each dropped under three cells, and the label last; a cut
+  cell ends in `…`. The kind column reads the theme's glyph table.
+- **Descriptions are a candidate field.** `pager_candidate` gained
+  `description_at`/`description_length` into an arena
+  (`pager_state::descriptions`, `completion_result::descriptions`), carried
+  through `completion_candidates::descriptions`,
+  `lesh_completion_description` and `lesh_pager_describe`. #308's sources
+  fill it. Until one does, the `description` column falls back to the
+  origin (`builtin`, `function`, `alias`), which is today's detail.
+- **The documentation window** is `doc = { enabled, max_width,
+  max_height }`, off by default (B5). It is a second float of the popup's
+  scratch, a word-wrapped `text` node in `panel.doc`, right of the popup
+  when it fits there, else left. Its top is level with the popup's, or its
+  bottom when the popup is above the line.
+- **Placement (B3 amended below).** `placement = "below"` is the default, and
+  `"above"` keeps step 3's rule. The list shows at most `max_height` rows (10)
+  and scrolls inside. A one-cell scrollbar in `panel.scrollbar` and
+  `panel.scrollbar.thumb` takes the right padding's cell when the list
+  overflows, so the popup does not change width.
+
 **As built in step 5** (amended). The full history panel, and the option
 sets that select it:
 
@@ -890,6 +949,7 @@ lesh.theme.set{
   chrome = { border = "none", scrollbar = false, padding = { 0, 1 } },  -- all panels
   ["panel.detail"] = lesh.styles.fg(7),  -- one quiet role, recoloured by name
 }
+lesh.theme.kinds("nerd")                           -- the kind glyphs, every panel
 lesh.panels.overlay{ border = "rounded" }          -- a per-panel chrome override
 ```
 
@@ -1035,12 +1095,21 @@ The questions below were put to the owner. The answers:
 - **B15 (2026-12-21): ask the terminal once per prompt** with DECXCPR,
   only while `menu = "popup"`, never waited for. B3 is then placed by
   space: below if it fits, else above if it fits, else the larger side,
-  shrunk. This relaxes #97 for that one query.
+  shrunk. This relaxes #97 for that one query. A popup opened by the
+  `complete_popup` action under another menu asks at its first paint.
+- **B3 amended (owner, 2026-12-21): below by default.** The popup opens
+  below the word. When the free rows under it do not hold it, it shrinks to
+  them, but never under three rows (or its own height when shorter), and the
+  frame grows past the screen's bottom by the rows still missing: the screen
+  scrolls by that shortfall and no more. With the row unknown it opens whole
+  below. `lesh.complete{ popup = { placement = "above" } }` keeps the rule
+  below as an option.
 - **B1, B3 and B8 decided as recommended.**
   - B1: the walk stays Up's default, and binding Up to the `history_up` action
     is the opt-in.
   - B3: the popup opens above when the prompt is near the screen bottom (a
-    scroll), otherwise below; the prompt never moves mid-screen.
+    scroll), otherwise below; the prompt never moves mid-screen. Since
+    amended to below by default (above).
   - B8: `duration_ms` is appended to `Record`, with no hostname and no host
     filter.
 - **B11 decided differently from the recommendation.** Panel colours come
@@ -1083,8 +1152,8 @@ B4. **Kind markers: glyphs or letters.** *Recommend:* letters by default, in
     the narrow dim kind column of the reference look
     (`c` command, `f` file, `d` dir, `o` option, `v` variable, `b` branch). They
     render in every font and need no fallback. Nerd-font glyphs are a
-    one-line theme switch (`kinds = "nerd"`), and their ASCII fallback is the
-    letter set.
+    one-line theme switch (`lesh.theme.kinds("nerd")`, global to every
+    panel), and their ASCII fallback is the letter set.
 B5. **Doc box on by default?** *Recommend:* off by default, `doc = true` to
     enable. It needs #308's provider registry to have anything to show beyond
     the detail column, and it doubles the popup's footprint on a narrow
