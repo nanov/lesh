@@ -530,6 +530,117 @@ TEST_F(LuaTheme, ABadStyleRaisesAndSetsNothing) {
 	EXPECT_FALSE(run("lesh.theme.set('suggestion', true)"));
 }
 
+// --- UI styling (#381 follow-up): one grammar, two doors --------------------------
+
+TEST_F(LuaTheme, ATableSpecCompilesToTheVariablesGrammar) {
+	ASSERT_TRUE(run("lesh.theme.set{ ['ui.float'] = { bg = { from = 'bg', darken = 0.06 } },\n"
+	                "  ['ui.menu.selection'] = { fg = '#ffffff', bg = { from = 'ui.float.bg', lighten = 0.12 }, bold = true },\n"
+	                "  ['ui.hint'] = { fg = { from = 'fg', mix = '#808080', amount = 0.5 } },\n"
+	                "  ['ui.ghost'] = { fg = { from = 'fg', over = 'bg', alpha = 0.4 }, italic = true } }"))
+		<< lua.last_error();
+	EXPECT_EQ(var("LESH_COLOR_UI_FLOAT"), "+darken(bg,0.06)");
+	EXPECT_EQ(var("LESH_COLOR_UI_MENU_SELECTION"), "#ffffff+lighten(ui.float.bg,0.12).bold");
+	EXPECT_EQ(var("LESH_COLOR_UI_HINT"), "mix(fg,#808080,0.5)");
+	EXPECT_EQ(var("LESH_COLOR_UI_GHOST"), "alpha(fg,bg,0.4).italic");
+	// The string form is the same grammar, so it says the same thing.
+	ASSERT_TRUE(run("lesh.theme.set('ui.float', '+darken(bg,6%)')")) << lua.last_error();
+	EXPECT_EQ(var("LESH_COLOR_UI_FLOAT"), "+darken(bg,6%)");
+}
+
+TEST_F(LuaTheme, ACycleIsRefusedBeforeAnythingIsSet) {
+	EXPECT_FALSE(run("lesh.theme.set{ ['ui.hint'] = 'red',\n"
+	                 "  ['ui.float'] = { bg = { from = 'ui.menu.bg', darken = 0.1 } },\n"
+	                 "  ['ui.menu'] = { bg = { from = 'ui.float.bg', lighten = 0.1 } } }"));
+	EXPECT_NE(lua.last_error().find("derives from itself"), std::string::npos) << lua.last_error();
+	EXPECT_EQ(var("LESH_COLOR_UI_HINT"), "<unset>") << "validated before anything applied";
+	EXPECT_EQ(var("LESH_COLOR_UI_FLOAT"), "<unset>");
+	// A role naming itself, and a cycle closed through a variable already set.
+	EXPECT_FALSE(run("lesh.theme.set('ui.hint', '+lighten(ui.hint.bg,0.1)')"));
+	ASSERT_TRUE(run("lesh.theme.set('ui.header', 'darken(ui.number.fg,0.1)')")) << lua.last_error();
+	EXPECT_FALSE(run("lesh.theme.set('ui.number', 'lighten(ui.header.fg,0.1)')"));
+	EXPECT_NE(lua.last_error().find("derives from itself"), std::string::npos) << lua.last_error();
+	// A bad amount, a bad call and an unknown key are refused with the offset.
+	EXPECT_FALSE(run("lesh.theme.set('ui.hint', 'darken(bg,2)')"));
+	EXPECT_NE(lua.last_error().find("not a style"), std::string::npos) << lua.last_error();
+	EXPECT_FALSE(run("lesh.theme.set('ui.hint', { fg = { from = 'bg', darken = 1.5 } })"));
+	EXPECT_FALSE(run("lesh.theme.set('ui.hint', { colour = 'red' })"));
+	EXPECT_NE(lua.last_error().find("unknown key 'colour'"), std::string::npos) << lua.last_error();
+}
+
+TEST_F(LuaTheme, TheColorHelpersArePureOklabMaths) {
+	ASSERT_TRUE(run("assert(lesh.color.darken('#1e1e2e', 0.06) == '#11101f', lesh.color.darken('#1e1e2e', 0.06))\n"
+	                "assert(lesh.color.lighten('#1e1e2e', 0.12) == '#3c3c4e')\n"
+	                "assert(lesh.color.saturate('#89b4fa', 0.2) == '#80b3ff')\n"
+	                "assert(lesh.color.desaturate('#89b4fa', 0.5) == '#9fb4d7')\n"
+	                "assert(lesh.color.mix('#000000', '#ffffff', 0.5) == '#636363')\n"
+	                "assert(lesh.color.alpha_over('#ffffff', '#000000', 0.25) == '#404040')"))
+		<< lua.last_error();
+	EXPECT_FALSE(run("lesh.color.darken('red', 0.1)"));
+	EXPECT_NE(lua.last_error().find("argument 1"), std::string::npos) << lua.last_error();
+	EXPECT_FALSE(run("lesh.color.mix('#000000', '#ffffff')"));
+	EXPECT_NE(lua.last_error().find("argument 3"), std::string::npos) << lua.last_error();
+}
+
+TEST_F(LuaTheme, GetAnswersARoleAsTheThemeResolvesIt) {
+	// A literal and a derivation from it, through a link: `panel.selection`
+	// wears `ui.menu.selection`.
+	ASSERT_TRUE(run("lesh.theme.set{ ['ui.float'] = '+#1e1e2e',\n"
+	                "  ['ui.menu.selection'] = { bg = { from = 'ui.float.bg', lighten = 0.12 } } }"))
+		<< lua.last_error();
+	EXPECT_TRUE(run("local c = lesh.color.get('ui.float')\n"
+	                "assert(c.bg == '#1e1e2e', tostring(c.bg))\n"
+	                "assert(lesh.color.get('panel.selection').bg == '#3c3c4e', tostring(lesh.color.get('panel.selection').bg))\n"
+	                "assert(lesh.color.get('popup.selection').bg == '#3c3c4e')\n"
+	                "assert(lesh.color.get('ui.float').fg == nil)\n"
+	                "assert(lesh.color.get('suggestion').fg == 8)"))
+		<< lua.last_error();
+}
+
+TEST_F(LuaTheme, UiSetsTheGlobalChromeAndReadsItBack) {
+	ASSERT_TRUE(run("lesh.ui{ border = 'single', padding = { 0, 2, 0, 2 }, shadow = true,\n"
+	                "  scrollbar = { thumb = '#' }, title_align = 'center' }"))
+		<< lua.last_error();
+	EXPECT_EQ(var("LESH_UI_CHROME").find("border=single"), 0u) << var("LESH_UI_CHROME");
+	EXPECT_NE(var("LESH_UI_CHROME").find("padding=0,2,0,2"), std::string::npos);
+	EXPECT_NE(var("LESH_UI_CHROME").find("shadow=on"), std::string::npos);
+	EXPECT_NE(var("LESH_UI_CHROME").find("thumb=#"), std::string::npos);
+	EXPECT_TRUE(run("local c = lesh.ui()\n"
+	                "assert(c.border == 'single' and c.shadow and c.padding[2] == 2)\n"
+	                "assert(c.scrollbar.thumb == '#' and c.title_align == 'center')\n"
+	                // The popup: the global setting over its default.
+	                "local p = lesh.complete.popup.chrome\n"
+	                "assert(p.border == 'single' and p.shadow, p.border)"))
+		<< lua.last_error();
+	// A merge: a later call changes the keys it names; false drops one.
+	ASSERT_TRUE(run("lesh.ui{ border = 'double', shadow = false, padding = false }")) << lua.last_error();
+	EXPECT_TRUE(run("local c = lesh.ui()\n"
+	                "assert(c.border == 'double' and not c.shadow and c.padding[2] == 0)\n"
+	                "assert(c.title_align == 'center')"))
+		<< lua.last_error();
+	// Refused before anything is written.
+	const std::string before = var("LESH_UI_CHROME");
+	EXPECT_FALSE(run("lesh.ui{ border = 'dotted' }"));
+	EXPECT_FALSE(run("lesh.ui{ colour = 'red' }"));
+	EXPECT_NE(lua.last_error().find("unknown key 'colour'"), std::string::npos) << lua.last_error();
+	EXPECT_EQ(var("LESH_UI_CHROME"), before);
+	ASSERT_TRUE(run("lesh.ui.reset()")) << lua.last_error();
+	EXPECT_EQ(var("LESH_UI_CHROME"), "<unset>");
+}
+
+TEST_F(LuaTheme, EachComponentsChromeIsItsVariable) {
+	ASSERT_TRUE(run("lesh.complete{ popup = { chrome = { border = 'none', marker = '>' } } }\n"
+	                "lesh.panels.history{ chrome = { border = 'rounded' } }\n"
+	                "lesh.panels.directories{ chrome = { padding = 1 } }"))
+		<< lua.last_error();
+	EXPECT_EQ(var("LESH_POPUP_CHROME"), "border=none marker=>");
+	EXPECT_EQ(var("LESH_HISTORY_CHROME"), "border=rounded");
+	EXPECT_EQ(var("LESH_DIRS_CHROME"), "padding=1");
+	EXPECT_TRUE(run("assert(lesh.complete.popup.chrome.border == 'none')")) << lua.last_error();
+	// The popup's other settings still go where they did.
+	EXPECT_FALSE(run("lesh.complete{ popup = { chrome = { border = 'dotted' }, max_height = 4 } }"));
+	EXPECT_EQ(var("LESH_POPUP_CHROME"), "border=none marker=>");
+}
+
 // --- the completion settings (#371) ----------------------------------------------
 
 using LuaComplete = lua_keys;

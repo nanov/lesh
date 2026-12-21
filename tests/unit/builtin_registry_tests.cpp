@@ -872,6 +872,7 @@ bool hooked_by_a_list(std::string_view name) {
 	       write_hooks::prompt_partner(name, partner) ||
 	       write_hooks::is_count_variable(name) || write_hooks::is_history_setting(name) ||
 	       write_hooks::is_editor_setting(name) || write_hooks::is_terminal_setting(name) ||
+	       write_hooks::is_ui_setting(name) ||
 	       write_hooks::special_tie(name, scalar, array) || name == "OPTIND" ||
 	       name == "PATH" || name == "FUNCNEST";
 }
@@ -884,7 +885,9 @@ TEST(WriteHooks, ThePrecheckAcceptsExactlyTheNamesTheHookListsHold) {
 	                                      "manpath",  "MAILPATH", "mailpath",     "MODULE_PATH",
 	                                      "module_path", "WORDCHARS", "TERM", "COLORTERM", "NO_COLOR",
 	                                      "PS1", "PS2", "PS3", "PS4", "PROMPT", "PROMPT2",
-	                                      "PROMPT3", "PROMPT4", "RPS1", "RPS2", "RPROMPT", "RPROMPT2"};
+	                                      "PROMPT3", "PROMPT4", "RPS1", "RPS2", "RPROMPT", "RPROMPT2",
+	                                      "LESH_COLOR_KEYWORD", "LESH_COLOR_UI_FLOAT", "LESH_UI_CHROME",
+	                                      "LESH_POPUP_CHROME", "LESH_HISTORY_CHROME", "LESH_DIRS_CHROME"};
 	std::vector<std::string> candidates = hooked;
 	for (const std::string_view other :
 	     {"IFS", "HOME", "PWD", "OLDPWD", "PS0", "PS5", "LINENO", "RANDOM", "SECONDS",

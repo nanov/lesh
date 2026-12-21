@@ -254,6 +254,69 @@ struct idle_shell final : public ui::shell_side {
 	std::int32_t port_call(std::string_view) override { return 0; }
 };
 
+// A THEME FOR THE KEY ROWS (#381 follow-up): `LESH_BENCH_THEME=plain` or
+// `=derived` gives the editor, menu and picker loops a registry and a shell
+// holding that theme's variables, with the shell's write count, as a real
+// session has. Plain is hex pens; derived is chains of links and derivations.
+// The two must time the same: the theme is resolved when it changes, and a
+// key reads the stored pens. Unset, the loops paint with no theme at all.
+struct theme_knowledge final : public ui::shell_knowledge {
+	[[nodiscard]] ui::command_kind classify(std::string_view) const override {
+		return ui::command_kind::unknown;
+	}
+	[[nodiscard]] bool path(std::string_view&) const override { return false; }
+	[[nodiscard]] bool variable(std::string_view name, std::string_view& out) const override {
+		for (const auto& [key, value] : values)
+			if (key == name) {
+				out = value;
+				return true;
+			}
+		return false;
+	}
+	[[nodiscard]] bool ui_settings_generation(std::uint64_t& out) const override {
+		out = 1;
+		return true;
+	}
+	std::vector<std::pair<std::string, std::string>> values;
+};
+
+void apply_bench_theme(ui::event_loop& loop) {
+	const char* const which = std::getenv("LESH_BENCH_THEME");
+	if (which == nullptr)
+		return;
+	static idle_shell shell;
+	static theme_knowledge plain;
+	static theme_knowledge derived;
+	if (plain.values.empty()) {
+		plain.values = {
+			{"LESH_COLOR_UI_FLOAT", "+#1e1e2e"},
+			{"LESH_COLOR_UI_MENU_SELECTION", "#ffffff+#45475a.bold"},
+			{"LESH_COLOR_UI_MENU_MATCH", "#89b4fa.bold"},
+			{"LESH_COLOR_UI_FLOAT_BORDER", "#6c7086"},
+			{"LESH_COLOR_UI_HINT", "#9399b2"},
+			{"LESH_COLOR_UI_MENU_EXTRA", "#7f849c"},
+			{"LESH_COLOR_KEYWORD", "#cba6f7"},
+		};
+		derived.values = {
+			{"LESH_COLOR_UI_FLOAT", "+darken(#1e1e2e,0.02)"},
+			{"LESH_COLOR_UI_MENU_SELECTION", "#ffffff+lighten(ui.float.bg,0.12).bold"},
+			{"LESH_COLOR_UI_MENU_MATCH", "saturate(mix(ui.menu.selection.bg,#89b4fa,80%),0.2).bold"},
+			{"LESH_COLOR_UI_FLOAT_BORDER", "alpha(#ffffff,ui.float.bg,0.3)"},
+			{"LESH_COLOR_UI_HINT", "desaturate(ui.menu.match.fg,0.4)"},
+			{"LESH_COLOR_UI_MENU_EXTRA", "mix(ui.hint.fg,ui.float.bg,0.3)"},
+			{"LESH_COLOR_KEYWORD", "lighten(ui.menu.match.fg,0.05)"},
+		};
+	}
+	leshper::registry& reg = leshper::context_of(loop.editor()).actions();
+	for (const char* name : {"keyword", "ui.float", "ui.menu.selection", "ui.menu.match"}) {
+		std::uint32_t ignored = 0;
+		(void)lesh_style_intern(&reg, name, &ignored);
+	}
+	loop.attach_registry(reg);
+	loop.attach_shell(shell, nullptr, nullptr,
+	                  std::string_view{which} == "derived" ? &derived : &plain);
+}
+
 // The process `$PATH`, split the way `resolves_on_path` splits it.
 std::vector<std::string> path_entries() {
 	const char* const value = std::getenv("PATH");
@@ -552,6 +615,7 @@ void bench_editor() {
 	const auto render_row = [&](const char* name, std::size_t length, std::size_t iterations) {
 		driven_loop driver;
 		ui::event_loop loop{driver.fds(), driver.options};
+		apply_bench_theme(loop);
 		loop.enter_read();
 		leshper::state& s = loop.editor();
 		s.columns = 80;
@@ -651,6 +715,7 @@ void bench_menu(std::string_view only) {
 	const auto menu_row = [](const char* name, leshper::complete_menu menu) {
 		driven_loop driver;
 		ui::event_loop loop{driver.fds(), driver.options};
+		apply_bench_theme(loop);
 		loop.enter_read();
 		leshper::state& s = loop.editor();
 		s.columns = 80;
@@ -714,6 +779,7 @@ void bench_picker(std::string_view only) {
 	const auto row = [&](const char* name, std::size_t iterations, auto&& set, auto&& one) {
 		driven_loop driver;
 		ui::event_loop loop{driver.fds(), driver.options};
+		apply_bench_theme(loop);
 		loop.enter_read();
 		leshper::state& s = loop.editor();
 		s.columns = 80;

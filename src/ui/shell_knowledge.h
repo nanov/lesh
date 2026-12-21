@@ -242,6 +242,16 @@ public:
 		return false;
 	}
 
+	// WHETHER A UI SETTING MAY HAVE MOVED (#381 follow-up): the shell's count
+	// of writes to `LESH_COLOR_*` and `LESH_<SCOPE>_CHROME`, into `out`. The
+	// loop reads those variables again only when it moved. False - the default,
+	// for a knowledge with no such count - is "unknown", and the loop reads
+	// them every repaint, as it did before the count existed.
+	[[nodiscard]] virtual bool ui_settings_generation(std::uint64_t& out) const {
+		(void)out;
+		return false;
+	}
+
 	// --- The enumeration read (#130's third verb, #139, spec 6.9) -------------
 
 	// Every name of one domain, APPENDED to `into`. The caller clears.

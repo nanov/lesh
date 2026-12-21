@@ -388,7 +388,29 @@ bool terminal::enter_raw() noexcept {
 	// paste toggle, which stays the last thing written ahead of the prompt.
 	if (_keyboard_query_wanted && !_keyboard_queried) {
 		_keyboard_queried = true;
-		write_all(_fd, kKeyboardProtocolQuery);
+		// ONE WRITE: the colours, the palette when it is wanted, the keyboard
+		// query and its DA1.
+		char batch[kColorQuery.size() + kPaletteQuery.size() + kKeyboardProtocolQuery.size()];
+		std::size_t used = 0;
+		const auto put = [&](std::string_view part) {
+			std::memcpy(batch + used, part.data(), part.size());
+			used += part.size();
+		};
+		put(kColorQuery);
+		if (_palette_wanted) {
+			put(kPaletteQuery);
+			_palette_queried = true;
+		}
+		put(kKeyboardProtocolQuery);
+		write_all(_fd, std::string_view{batch, used});
+		++_query_writes;
+	} else if (_palette_wanted && !_palette_queried) {
+		_palette_queried = true;
+		char batch[kPaletteQuery.size() + kPrimaryAttributesQuery.size()];
+		std::memcpy(batch, kPaletteQuery.data(), kPaletteQuery.size());
+		std::memcpy(batch + kPaletteQuery.size(), kPrimaryAttributesQuery.data(), kPrimaryAttributesQuery.size());
+		write_all(_fd, std::string_view{batch, sizeof batch});
+		++_query_writes;
 	}
 	if (_keyboard == keyboard_protocol::kitty)
 		push_keyboard();
@@ -446,6 +468,13 @@ bool terminal::request_keyboard_query() noexcept {
 	if (_keyboard_query_wanted || !is_terminal())
 		return false;
 	_keyboard_query_wanted = true;
+	return true;
+}
+
+bool terminal::request_palette_query() noexcept {
+	if (_palette_wanted || !is_terminal())
+		return false;
+	_palette_wanted = true;
 	return true;
 }
 

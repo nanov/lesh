@@ -155,89 +155,7 @@ void distribute(const panel_axis* sizes, const std::uint16_t* natural, const boo
 // The theme: pen roles and chrome.
 // ===========================================================================
 
-// The pen roles (ADR-0023 section 1). ORDERED so that every role's parent comes
-// before it: resolution is one pass.
-enum class panel_role : std::uint8_t {
-	panel,
-	border,
-	border_focus,
-	header,
-	title,
-	footer,
-	hint,
-	mode,
-	tab,
-	tab_active,
-	selection,
-	marker,
-	match,
-	number,
-	detail,
-	kind_command,
-	kind_file,
-	kind_directory,
-	kind_executable,
-	kind_symlink,
-	kind_option,
-	kind_variable,
-	kind_branch,
-	doc,
-	doc_border,
-	scrollbar,
-	scrollbar_thumb,
-	shadow,
-	scale_1,
-	scale_2,
-	scale_3,
-	scale_4,
-	scale_5,
-	count,
-};
-
-inline constexpr std::size_t panel_role_count = static_cast<std::size_t>(panel_role::count);
-
-struct panel_role_info {
-	std::string_view name;
-	panel_role parent;
-};
-
-// Names and fallbacks. A role with neither a pen nor an alias falls back to
-// its parent, so a theme that sets only `panel` is complete.
-inline constexpr std::array<panel_role_info, panel_role_count> panel_roles{{
-	{"panel", panel_role::panel},
-	{"panel.border", panel_role::panel},
-	{"panel.border.focus", panel_role::border},
-	{"panel.header", panel_role::panel},
-	{"panel.title", panel_role::header},
-	{"panel.footer", panel_role::panel},
-	{"panel.hint", panel_role::panel},
-	{"panel.mode", panel_role::panel},
-	{"panel.tab", panel_role::header},
-	{"panel.tab.active", panel_role::tab},
-	{"panel.selection", panel_role::panel},
-	{"panel.marker", panel_role::panel},
-	{"panel.match", panel_role::panel},
-	{"panel.number", panel_role::panel},
-	{"panel.detail", panel_role::panel},
-	{"panel.kind.command", panel_role::detail},
-	{"panel.kind.file", panel_role::detail},
-	{"panel.kind.directory", panel_role::detail},
-	{"panel.kind.executable", panel_role::detail},
-	{"panel.kind.symlink", panel_role::detail},
-	{"panel.kind.option", panel_role::detail},
-	{"panel.kind.variable", panel_role::detail},
-	{"panel.kind.branch", panel_role::detail},
-	{"panel.doc", panel_role::panel},
-	{"panel.doc.border", panel_role::border},
-	{"panel.scrollbar", panel_role::panel},
-	{"panel.scrollbar.thumb", panel_role::scrollbar},
-	{"panel.shadow", panel_role::panel},
-	{"panel.scale.1", panel_role::panel},
-	{"panel.scale.2", panel_role::scale_1},
-	{"panel.scale.3", panel_role::panel},
-	{"panel.scale.4", panel_role::scale_5},
-	{"panel.scale.5", panel_role::panel},
-}};
+// The pen roles, their names and parents: `theme_roles.h`.
 
 // One resolved pen per role, NOT YET LAYERED: a role's own colours and
 // attributes. The renderer layers each over the row it paints on
@@ -338,6 +256,8 @@ struct panel_chrome_override {
 		shadow = 1u << 4,
 		title_align = 1u << 5,
 		footer_align = 1u << 6,
+		// The scrollbar's glyphs alone; `scrollbar` is whether it shows.
+		scrollbar_glyphs = 1u << 7,
 	};
 	std::uint32_t set = 0;
 	panel_chrome values{};
@@ -408,6 +328,10 @@ struct panel_config {
 	bool background = true;
 	// What the rows are; the host interprets it. 0 is a static panel.
 	std::uint32_t source = 0;
+	// WHOSE ROLES IT WEARS (#381 follow-up): `panel.*` for a panel a user
+	// defines; `history.*`, `dirs.*` and `popup.*` for the built-in ones,
+	// each linked to `panel.*` until the theme sets it.
+	ui_component component = ui_component::panel;
 };
 
 // ===========================================================================
@@ -633,9 +557,12 @@ public:
 	[[nodiscard]] std::uint32_t id_of(std::string_view name) const noexcept;
 	[[nodiscard]] std::size_t size() const noexcept { return _defs.size(); }
 
-	// The interned ids of the role names, filled on the first define.
-	std::array<std::uint32_t, panel_role_count> role_ids{};
-	bool roles_interned = false;
+	// The interned ids of each component's role names (`theme_roles.h`):
+	// the panel family's on the first define, a component's when it first
+	// shows - so a session that never opens the popup never interns, and never
+	// reads the variables of, the popup's roles.
+	std::array<std::array<std::uint32_t, panel_role_count>, ui_component_count> role_ids{};
+	std::array<bool, ui_component_count> roles_interned{};
 
 private:
 	tl::vector<panel_definition> _defs;
@@ -782,6 +709,9 @@ void render_panel(surface& into, cluster_pool& pool, const panel_paint& paint,
 // bottom row is the screen row just above the frame's top - and the popup is
 // NOT part of the frame: the host paints it. Its width stops one column short
 // of the screen's last.
+//
+// `popup_min_rows` counts LIST rows: a framed popup's floor is that plus its
+// `chrome_rows` (the border's two), so a border never eats the list.
 inline constexpr std::uint16_t popup_min_rows = 3;
 inline constexpr std::uint16_t no_frame_top = 0xFFFFu;
 struct popup_placement {
@@ -799,7 +729,8 @@ struct popup_placement {
                                           std::uint16_t terminal_rows,
                                           std::uint16_t terminal_columns,
                                           popup_side side = popup_side::below,
-                                          std::uint16_t over_rows = 0) noexcept;
+                                          std::uint16_t over_rows = 0,
+                                          std::uint16_t chrome_rows = 0) noexcept;
 
 void composite(surface& into, const surface& from, const rect& at, const rect& clip,
                bool repair_edges) noexcept;

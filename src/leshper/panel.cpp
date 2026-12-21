@@ -204,14 +204,9 @@ const panel_pens& default_panel_pens() noexcept {
 	static const panel_pens made = [] {
 		panel_pens out;
 		for (std::size_t r = 0; r < panel_role_count; ++r) {
-			const std::string_view name = panel_roles[r].name;
-			if (const theme_entry* own = find_default_style(name)) {
-				out.pen[r] = own->pen;
-				continue;
-			}
-			if (const std::string_view target = find_theme_alias(name); !target.empty()) {
-				const theme_entry* aliased = find_default_style(target);
-				out.pen[r] = aliased == nullptr ? style{} : aliased->pen;
+			const std::uint16_t row = role_row_of(ui_component::panel, static_cast<panel_role>(r));
+			if (const style* pen = default_pen_of(row)) {
+				out.pen[r] = *pen;
 				continue;
 			}
 			out.pen[r] = r == 0 ? style{} : out[panel_roles[r].parent];
@@ -285,8 +280,9 @@ panel_chrome resolve_chrome(const panel_chrome& theme, const panel_chrome_overri
 	}
 	if ((over.set & panel_chrome_override::padding) != 0)
 		out.padding = v.padding;
-	if ((over.set & panel_chrome_override::scrollbar) != 0) {
+	if ((over.set & panel_chrome_override::scrollbar) != 0)
 		out.scrollbar = v.scrollbar;
+	if ((over.set & panel_chrome_override::scrollbar_glyphs) != 0) {
 		out.track = v.track;
 		out.thumb = v.thumb;
 	}
@@ -1026,7 +1022,8 @@ float_placement place_float(const panel_config& config, std::uint16_t content_ro
 popup_placement place_popup(std::uint16_t height, std::uint16_t width, std::uint16_t anchor_row,
                             int left, std::uint16_t frame_rows, std::uint16_t frame_top,
                             std::uint16_t terminal_rows, std::uint16_t terminal_columns,
-                            popup_side side, std::uint16_t over_rows) noexcept {
+                            popup_side side, std::uint16_t over_rows,
+                            std::uint16_t chrome_rows) noexcept {
 	popup_placement out;
 	if (height == 0 || width == 0 || terminal_rows == 0 || terminal_columns == 0)
 		return out;
@@ -1052,9 +1049,14 @@ popup_placement place_popup(std::uint16_t height, std::uint16_t width, std::uint
 			return out;
 		}
 	}
-	const std::uint16_t wide = std::min(width, terminal_columns);
-	if (left + wide > terminal_columns)
-		left = static_cast<int>(terminal_columns) - wide;
+	// NEVER THE LAST COLUMN (#381 follow-up): a cell written there leaves the
+	// terminal's wrap pending, and a box edge there is the one a resize or a
+	// narrower terminal's margin eats first.
+	const std::uint16_t usable =
+		terminal_columns > 1 ? static_cast<std::uint16_t>(terminal_columns - 1) : terminal_columns;
+	const std::uint16_t wide = std::min(width, usable);
+	if (left + wide > usable)
+		left = static_cast<int>(usable) - wide;
 	if (left < 0)
 		left = 0;
 	const auto column = static_cast<std::uint16_t>(left);
@@ -1087,7 +1089,7 @@ popup_placement place_popup(std::uint16_t height, std::uint16_t width, std::uint
 		if (frame_top != no_frame_top && frame_top < terminal_rows) {
 			// The free rows, and at least the floor: the shortfall scrolls.
 			const int free_below = static_cast<int>(terminal_rows) - frame_top - below_top;
-			const int floor = std::min<int>(height, popup_min_rows);
+			const int floor = std::min<int>(height, popup_min_rows + chrome_rows);
 			rows = std::min(rows, std::max(free_below, floor));
 		}
 		return put_below(rows);
@@ -1352,14 +1354,38 @@ struct painter {
 		write(area.row, last_column, g.top_right.pick(ascii), pen);
 		write(last_row, area.column, g.bottom_left.pick(ascii), pen);
 		write(last_row, last_column, g.bottom_right.pick(ascii), pen);
-		for (std::uint16_t c = static_cast<std::uint16_t>(area.column + 1); c < last_column; ++c) {
-			write(area.row, c, g.top.pick(ascii), pen);
-			write(last_row, c, g.bottom.pick(ascii), pen);
-		}
-		for (std::uint16_t r = static_cast<std::uint16_t>(area.row + 1); r < last_row; ++r) {
-			write(r, area.column, g.left.pick(ascii), pen);
-			write(r, last_column, g.right.pick(ascii), pen);
-		}
+		// AN EDGE IS ONE GLYPH REPEATED (#381 follow-up: the popup's default box
+		// is drawn every key): segmented, measured and interned once, then the
+		// cell copied along the edge - when it is one column wide and the whole
+		// edge is inside the clip. Otherwise each cell is written.
+		const rect& clip = clips.top();
+		const auto edge = [&](std::uint16_t row, std::uint16_t column, std::uint16_t count, bool across,
+		                      std::string_view glyph) {
+			if (count == 0)
+				return;
+			write(row, column, glyph, pen);
+			const auto end_row = static_cast<std::uint16_t>(across ? row + 1 : row + count);
+			const auto end_column = static_cast<std::uint16_t>(across ? column + count : column + 1);
+			const bool inside = row >= clip.row && end_row <= clip.bottom() && column >= clip.column
+			                    && end_column <= clip.right() && end_column <= into.columns()
+			                    && end_row <= into.rows();
+			const cell first = into.at(row, column);
+			if (!inside || first.width != 1) {
+				for (std::uint16_t i = 1; i < count; ++i)
+					write(across ? row : static_cast<std::uint16_t>(row + i),
+					      across ? static_cast<std::uint16_t>(column + i) : column, glyph, pen);
+				return;
+			}
+			for (std::uint16_t i = 1; i < count; ++i)
+				into.at(across ? row : static_cast<std::uint16_t>(row + i),
+				        across ? static_cast<std::uint16_t>(column + i) : column) = first;
+		};
+		const auto inner_columns = static_cast<std::uint16_t>(area.columns - 2);
+		const auto inner_rows = static_cast<std::uint16_t>(area.rows - 2);
+		edge(area.row, static_cast<std::uint16_t>(area.column + 1), inner_columns, true, g.top.pick(ascii));
+		edge(last_row, static_cast<std::uint16_t>(area.column + 1), inner_columns, true, g.bottom.pick(ascii));
+		edge(static_cast<std::uint16_t>(area.row + 1), area.column, inner_rows, false, g.left.pick(ascii));
+		edge(static_cast<std::uint16_t>(area.row + 1), last_column, inner_rows, false, g.right.pick(ascii));
 	}
 
 	// The text of a slot, into `scratch` when it has to be made.

@@ -130,6 +130,8 @@ enum class numeric_site : uint8_t {
 	panel_option,                 // `height = 35`, `max_height = 0.5`  panel.cpp
 	completion_setting,           // `popup.max_height = 8`  completion_settings.h
 	rex_message,                  // `"pid":4242` in a Rex reply       rex/wire.cpp
+	osc_color_reply,              // `OSC 4 ; 12 ; rgb:8/8/8`          decode.cpp
+	theme_amount,                 // `darken(bg,6%)`, `0.06`      theme_spec.cpp
 	count_,                       // must stay last
 };
 
@@ -304,6 +306,11 @@ inline constexpr numeric_policy kNumericPolicies[] = {
 	// A JSON integer in a Rex control message (#406): a pid, a size, a byte
 	// count. JSON's own range as lesh can hold it; what it means is the caller's.
 	{numeric_site::rex_message,                INT64_MIN,      INT64_MAX,      true,  numeric_blanks::none},
+	// A terminal's colour answer (#381 follow-up): the palette slot and each
+	// channel's one to four hex digits. Which range each takes is the caller's.
+	{numeric_site::osc_color_reply,            0,              INT64_MAX,      false, numeric_blanks::none},
+	// A derived colour's amount: the whole part and the decimals, each a run.
+	{numeric_site::theme_amount,               0,              INT64_MAX,      false, numeric_blanks::none},
 };
 
 // The registry guard, in #35's shape. The first catches a site added to the enum

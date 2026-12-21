@@ -99,6 +99,11 @@ public:
 		return _state->lookup(name, out);
 	}
 
+	[[nodiscard]] bool ui_settings_generation(std::uint64_t& out) const override {
+		out = _state->ui_settings_generation();
+		return true;
+	}
+
 	// The SHELL's `$PATH` - the variable, not the environment. They part company
 	// the moment the line being typed is `PATH=/opt/bin` and the assignment has
 	// run, which is exactly the case #124 recorded `getenv` as getting wrong.

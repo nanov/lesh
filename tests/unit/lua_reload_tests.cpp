@@ -197,6 +197,21 @@ TEST_F(LuaReload, TheSameStateRequireIsCached) {
 	EXPECT_EQ(var("MOD"), "second");
 }
 
+TEST_F(LuaReload, ARaisedReloadPutsTheStylingBack) {
+	start("lesh.theme.set{ ['ui.float'] = { bg = { from = 'bg', darken = 0.06 } } }\n"
+	      "lesh.ui{ border = 'single' }\n"
+	      "lesh.complete{ popup = { chrome = { border = 'heavy' } } }\n");
+	EXPECT_NE(reload("lesh.theme.set{ ['ui.float'] = '+#000000', ['ui.hint'] = 'red' }\n"
+	                 "lesh.ui{ border = 'double' }\n"
+	                 "lesh.complete{ popup = { chrome = { border = 'none' } } }\n"
+	                 "error('late')\n"),
+	          0);
+	EXPECT_EQ(var("LESH_COLOR_UI_FLOAT"), "+darken(bg,0.06)");
+	EXPECT_EQ(var("LESH_COLOR_UI_HINT"), "<unset>");
+	EXPECT_EQ(var("LESH_UI_CHROME"), "border=single");
+	EXPECT_EQ(var("LESH_POPUP_CHROME"), "border=heavy");
+}
+
 // --- a reload that raises -------------------------------------------------------------
 
 // #415: a setopt name, written in any of zsh's spellings, is undone too.

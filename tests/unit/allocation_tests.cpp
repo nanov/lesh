@@ -1455,6 +1455,59 @@ TEST_F(AllocationTest, AThemeOverrideHeldConstantCostsTheRepaintNothing) {
 	EXPECT_EQ(counted, 0u) << "reading the theme's variables allocated on the repaint path";
 }
 
+TEST_F(AllocationTest, ADerivedAndLinkedThemeCostsAKeyNothing) {
+	// #381 follow-up, the hard rule: links, derived colours and the terminal's
+	// answers are resolved when an input changes, into pens a paint indexes. A
+	// key and its repaint under a theme of chains, derivations and links -
+	// `popup.hint` to `panel.hint` to `ui.hint`, a colour mixed from another
+	// role's lightened background - allocate nothing.
+	using namespace lesh::leshper;
+
+	loop_over_a_pipe driven;
+	registry& reg = context_of(driven.loop().editor()).actions();
+	std::uint32_t keyword = 0;
+	std::uint32_t linked = 0;
+	ASSERT_EQ(lesh_style_intern(&reg, "keyword", &keyword), LESH_OK);
+	ASSERT_EQ(lesh_style_intern(&reg, "popup.hint", &linked), LESH_OK);
+
+	settled_variables knowledge;
+	knowledge.set("LESH_COLOR_UI_FLOAT", "+darken(#1e1e2e,0.02)");
+	knowledge.set("LESH_COLOR_UI_MENU_SELECTION", "#ffffff+lighten(ui.float.bg,0.12).bold");
+	knowledge.set("LESH_COLOR_UI_HINT", "mix(ui.menu.selection.bg,#89b4fa,40%).italic");
+	knowledge.set("LESH_COLOR_KEYWORD", "saturate(ui.hint.fg,0.2)+alpha(#ffffff,ui.float.bg,0.1)");
+
+	silent_shell shell;
+	driven.loop().attach_registry(reg);
+	driven.loop().attach_shell(shell, nullptr, nullptr, &knowledge);
+
+	leshper::state& s = driven.loop().editor();
+	apply_edit(s, position{}, position{}, "for x in one two; do echo $x; done");
+	lesh::tl::vector<leshper::decoration_span> spans{
+		leshper::decoration_span{0, 3, keyword},
+		leshper::decoration_span{4, 5, linked},
+	};
+	lesh::tl::vector<leshper::virtual_text> texts;
+	s.marks.apply("test", spans, texts);
+	s.gen.bump();
+	const position end = s.buffer.end_position();
+	const auto round = [&] {
+		driven.loop().editor().cursor = end;
+		driven.type("\x02");
+		(void)driven.loop().turn(0);
+		driven.loop().render();
+	};
+	for (int i = 0; i < 8; ++i)
+		round();
+	driven.drain_output();
+	const std::uint64_t resolved = driven.loop().theme_resolutions();
+	const size_t counted = mallocs_during([&] {
+		for (int i = 0; i < 100; ++i)
+			round();
+	});
+	EXPECT_EQ(counted, 0u) << "a key under a derived theme allocated";
+	EXPECT_EQ(driven.loop().theme_resolutions(), resolved) << "a key resolved the theme";
+}
+
 TEST_F(AllocationTest, PaintingDecorationsAddsNothingToWhatALayoutAlreadyCosts) {
 	// #141's half of the repaint pin above, and the reason `decoration.h`
 	// normalizes at application time rather than in the walk.

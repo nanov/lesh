@@ -405,6 +405,8 @@ add_library(lesh_leshper STATIC
 	src/leshper/pager.h
 	src/leshper/pager_actions.cpp
 	src/leshper/panel.cpp
+	src/leshper/theme_spec.cpp
+	src/leshper/chrome_setting.cpp
 	src/leshper/panel_actions.cpp
 	src/leshper/proposal.cpp
 	src/leshper/proposal.h
@@ -876,6 +878,7 @@ add_executable(lesh_tests
 	tests/unit/leshper_layout_tests.cpp
 	tests/unit/leshper_pager_tests.cpp
 	tests/unit/leshper_panel_tests.cpp
+	tests/unit/leshper_theme_roles_tests.cpp
 	tests/unit/leshper_popup_tests.cpp
 	tests/unit/leshnici_builtins_tests.cpp
 	tests/unit/leshnici_git_tests.cpp

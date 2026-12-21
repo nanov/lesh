@@ -582,6 +582,8 @@ size_t input_decoder::consume_escape(std::string_view rest, event_sink out) {
 		return consume_csi(rest, out);
 	if (next == 'O')
 		return consume_ss3(rest, out);
+	if (next == ']' && _awaiting_colors)
+		return consume_osc(rest);
 	if (next == static_cast<unsigned char>(escape_byte)) {
 		// ESC ESC. The first is a key press in its own right and the second
 		// begins whatever follows it; resolving that here rather than waiting is
@@ -670,6 +672,82 @@ size_t input_decoder::consume_csi(std::string_view rest, event_sink out) {
 	return consumed;
 }
 
+namespace {
+
+// `rgb:R/G/B`, each channel one to four hex digits (xterm's `XParseColor`).
+bool parse_osc_rgb(std::string_view text, rgb& out) noexcept {
+	if (text.substr(0, 4) != "rgb:")
+		return false;
+	text.remove_prefix(4);
+	std::uint8_t channel[3];
+	for (int i = 0; i < 3; ++i) {
+		const std::size_t slash = text.find('/');
+		const std::string_view part = i < 2 ? text.substr(0, slash) : text;
+		if (part.empty() || part.size() > 4 || (i < 2 && slash == std::string_view::npos))
+			return false;
+		const auto limit = static_cast<std::uint64_t>(policy_for(numeric_site::osc_color_reply).high);
+		const digit_run run = scan_digits(part, 16, limit);
+		if (run.consumed != part.size())
+			return false;
+		const auto value = static_cast<unsigned>(run.value);
+		const unsigned most = (1u << (4 * part.size())) - 1;
+		channel[i] = static_cast<std::uint8_t>((value * 255 + most / 2) / most);
+		if (i < 2)
+			text.remove_prefix(slash + 1);
+	}
+	out = {channel[0], channel[1], channel[2]};
+	return true;
+}
+
+} // namespace
+
+// An OSC reply, `ESC ] body (BEL | ESC \)`: consumed whole, and read when it
+// is one of the colour answers. Zero while its end has not arrived.
+size_t input_decoder::consume_osc(std::string_view rest) {
+	std::size_t end = 2;
+	std::size_t length = 0;
+	for (; end < rest.size(); ++end) {
+		if (rest[end] == '\x07') {
+			length = end + 1;
+			break;
+		}
+		if (rest[end] == escape_byte && end + 1 < rest.size() && rest[end + 1] == '\\') {
+			length = end + 2;
+			break;
+		}
+	}
+	if (length == 0)
+		return 0;
+	std::string_view body = rest.substr(2, end - 2);
+	rgb value;
+	if (body.substr(0, 3) == "10;" && parse_osc_rgb(body.substr(3), value)) {
+		_colors.fg = value;
+		_colors.fg_known = true;
+		_reports |= terminal_report::colors;
+	} else if (body.substr(0, 3) == "11;" && parse_osc_rgb(body.substr(3), value)) {
+		_colors.bg = value;
+		_colors.bg_known = true;
+		_reports |= terminal_report::colors;
+	} else if (body.substr(0, 2) == "4;") {
+		body.remove_prefix(2);
+		const std::size_t semi = body.find(';');
+		bool digits = semi != 0 && semi != std::string_view::npos && semi <= 3;
+		unsigned slot = 0;
+		if (digits) {
+			const digit_run run = scan_digits(body.substr(0, semi), 10,
+			                                  static_cast<std::uint64_t>(policy_for(numeric_site::osc_color_reply).high));
+			digits = run.consumed == semi;
+			slot = static_cast<unsigned>(run.value);
+		}
+		if (digits && slot < 16 && parse_osc_rgb(body.substr(semi + 1), value)) {
+			_colors.ansi[slot] = value;
+			_colors.ansi_known = static_cast<std::uint16_t>(_colors.ansi_known | (1u << slot));
+			_reports |= terminal_report::colors;
+		}
+	}
+	return length;
+}
+
 void input_decoder::note_report(std::string_view rest, unsigned char final_byte,
                                 unsigned row) noexcept {
 	// `?` straight after the `[`: the DEC private form both answers use. DA2's
@@ -678,8 +756,11 @@ void input_decoder::note_report(std::string_view rest, unsigned char final_byte,
 		return;
 	if (final_byte == 'u')
 		_reports |= terminal_report::keyboard_flags;
-	else if (final_byte == 'c')
+	else if (final_byte == 'c') {
 		_reports |= terminal_report::primary_attributes;
+		// The colour answers come before the DA1 one, or not at all.
+		_awaiting_colors = false;
+	}
 	else if (final_byte == 'R' && row > 0) {
 		// DECXCPR, `CSI ? row ; column R`: unambiguous, so taken whenever it
 		// comes - a late answer to a query the loop has stopped waiting for

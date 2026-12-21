@@ -4,6 +4,12 @@
 
 #include "leshper/abi.h"
 #include "leshper/banner.h"
+#include "leshper/chrome_setting.h"
+#include "leshper/color_math.h"
+#include "leshper/registry.h"
+#include "leshper/theme.h"
+#include "leshper/theme_spec.h"
+#include "leshper/style_grammar.h"
 #include "lua/callbacks.h"
 #include "lua/check.h"
 #include "lua/context.h"
@@ -32,6 +38,8 @@ extern "C" {
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <algorithm>
+#include <cstdio>
 #include <unistd.h>
 
 // `lesh.api`: see api.h. Every function here is ADR-0019's three phases
@@ -1403,6 +1411,293 @@ int api_style_check(lua_State* L) {
 	return 1;
 }
 
+// --- UI styling (#381 follow-up) ---------------------------------------------
+
+// `LESH_COLOR_` + the role, as the loop derives it: `ui.float.bg` is
+// `LESH_COLOR_UI_FLOAT_BG`.
+void color_variable_of(std::string_view role, lesh::tl::small_string& out) {
+	out.assign("LESH_COLOR_");
+	for (const char c : role) {
+		const bool lower = c >= 'a' && c <= 'z';
+		const bool digit = c >= '0' && c <= '9';
+		out.push_back(lower ? static_cast<char>(c - 'a' + 'A') : digit ? c : '_');
+	}
+}
+
+// The spec a role has as things stand: `pending` (the map being set) first,
+// else its `LESH_COLOR_*` variable. False when neither says anything.
+bool spec_of(lua_State* L, int pending, ::lesh::runtime::shell_state& state, std::string_view role,
+             std::string_view& out) {
+	lua_pushlstring(L, role.data(), role.size());
+	lua_rawget(L, pending);
+	if (lua_type(L, -1) == LUA_TSTRING) {
+		size_t n = 0;
+		const char* const text = lua_tolstring(L, -1, &n);
+		out = {text, n};
+		lua_pop(L, 1);   // the map keeps the string alive
+		return true;
+	}
+	lua_pop(L, 1);
+	lesh::tl::small_string name;
+	color_variable_of(role, name);
+	return state.lookup(name, out);
+}
+
+// Whether following `role`'s references (and links) comes back to `target`.
+bool reaches(lua_State* L, int pending, ::lesh::runtime::shell_state& state, std::string_view role,
+             std::string_view target, int depth) {
+	if (depth > 32)
+		return true;
+	std::string_view spec;
+	if (!spec_of(L, pending, state, role, spec)) {
+		// No spec: the role wears its link.
+		const std::string_view link = leshper::find_theme_alias(role);
+		if (link.empty())
+			return false;
+		return link == target || reaches(L, pending, state, link, target, depth + 1);
+	}
+	const leshper::theme_spec_parse parsed = leshper::parse_theme_spec(spec);
+	if (!parsed.ok)
+		return false;
+	bool found = false;
+	for (const std::string_view expr : {parsed.fg_expr, parsed.bg_expr}) {
+		leshper::for_each_color_reference(expr, [&](std::string_view ref) {
+			if (!found)
+				found = ref == target || reaches(L, pending, state, ref, target, depth + 1);
+		});
+	}
+	return found;
+}
+
+// `theme_spec_check(map)` -> nil, or the first role whose spec is refused, the
+// byte offset and why: "syntax" or "cycle". Every value a string (the prelude
+// spells tables and `lesh.styles` values first).
+int api_theme_spec_check(lua_State* L) {
+	if (lua_type(L, 1) != LUA_TTABLE)
+		luaL_error(L, "lesh.api.theme_spec_check: expected a table, not %s", luaL_typename(L, 1));
+	::lesh::runtime::shell_state& state = bindings_of(L).shell();
+	lua_settop(L, 1);
+	lua_pushnil(L);
+	while (lua_next(L, 1) != 0) {
+		if (lua_type(L, -2) != LUA_TSTRING || lua_type(L, -1) != LUA_TSTRING) {
+			lua_pop(L, 1);
+			lua_pushinteger(L, 0);
+			lua_pushstring(L, "syntax");
+			return 3;
+		}
+		size_t n = 0;
+		const char* const spec = lua_tolstring(L, -1, &n);
+		size_t role_n = 0;
+		const char* const role = lua_tolstring(L, -2, &role_n);
+		const leshper::theme_spec_parse parsed = leshper::parse_theme_spec({spec, n});
+		if (!parsed.ok) {
+			lua_pop(L, 1);
+			lua_pushinteger(L, static_cast<lua_Integer>(parsed.error_at));
+			lua_pushstring(L, "syntax");
+			return 3;
+		}
+		bool cycle = false;
+		for (const std::string_view expr : {parsed.fg_expr, parsed.bg_expr})
+			leshper::for_each_color_reference(expr, [&](std::string_view ref) {
+				cycle = cycle || ref == std::string_view{role, role_n}
+				        || reaches(L, 1, state, ref, {role, role_n}, 0);
+			});
+		if (cycle) {
+			lua_pop(L, 1);
+			lua_pushinteger(L, 0);
+			lua_pushstring(L, "cycle");
+			return 3;
+		}
+		lua_pop(L, 1);
+	}
+	lua_pushnil(L);
+	return 1;
+}
+
+bool parse_hex(lua_State* L, int at, leshper::rgb& out) {
+	size_t n = 0;
+	const char* const text = lua_tolstring(L, at, &n);
+	leshper::color c;
+	if (text == nullptr || n != 7 || text[0] != '#'
+	    || !leshper::style_grammar_detail::parse_color({text, n}, c))
+		return false;
+	out = {c.r, c.g, c.b};
+	return true;
+}
+
+void push_hex(lua_State* L, leshper::rgb c) {
+	char text[8];
+	std::snprintf(text, sizeof text, "#%02x%02x%02x", c.r, c.g, c.b);
+	lua_pushlstring(L, text, 7);
+}
+
+// `color_op(op, a, b, amount)` -> "#rrggbb", or nil and the argument at fault.
+// Pure: `op` is darken, lighten, saturate, desaturate, mix or alpha; `b` is
+// read for mix and alpha only.
+int api_color_op(lua_State* L) {
+	size_t op_n = 0;
+	const char* const op_text = luaL_checklstring(L, 1, &op_n);
+	const std::string_view op{op_text, op_n};
+	const bool two = op == "mix" || op == "alpha";
+	leshper::rgb a, b;
+	if (!parse_hex(L, 2, a)) {
+		lua_pushnil(L);
+		lua_pushinteger(L, 1);
+		return 2;
+	}
+	if (two && !parse_hex(L, 3, b)) {
+		lua_pushnil(L);
+		lua_pushinteger(L, 2);
+		return 2;
+	}
+	const int amount_at = two ? 4 : 3;
+	if (lua_type(L, amount_at) != LUA_TNUMBER) {
+		lua_pushnil(L);
+		lua_pushinteger(L, two ? 3 : 2);
+		return 2;
+	}
+	const double amount = lua_tonumber(L, amount_at);
+	leshper::rgb out;
+	if (op == "darken") out = leshper::darken(a, amount);
+	else if (op == "lighten") out = leshper::lighten(a, amount);
+	else if (op == "saturate") out = leshper::saturate(a, amount);
+	else if (op == "desaturate") out = leshper::desaturate(a, amount);
+	else if (op == "mix") out = leshper::mix(a, b, amount);
+	else if (op == "alpha") out = leshper::alpha_over(a, b, amount);
+	else luaL_error(L, "lesh.api.color_op: unknown operation '%s'", op_text);
+	push_hex(L, out);
+	return 1;
+}
+
+// One colour as `lesh.color.get` answers it: "#rrggbb" when its RGB is known,
+// else the grammar's spelling ("8", or nil for the terminal's own colour).
+void push_color(lua_State* L, const leshper::color& c, bool background,
+                const leshper::terminal_colors& term) {
+	leshper::rgb value;
+	if (leshper::rgb_of(c, background, term, value)) {
+		push_hex(L, value);
+		return;
+	}
+	if (c.kind == leshper::color_kind::indexed) {
+		lua_pushinteger(L, c.index);
+		return;
+	}
+	lua_pushnil(L);
+}
+
+// `color_get(role)` -> { fg, bg, attrs } as the theme resolves it NOW: the
+// catalogue's defaults and links, every `LESH_COLOR_*` the shell holds, and
+// the terminal's colours as far as they are known. Config time: it builds a
+// table of its own, so a value set a line earlier is seen.
+int api_color_get(lua_State* L) {
+	size_t n = 0;
+	const char* const role = luaL_checklstring(L, 1, &n);
+	lesh_registry* const reg = registry_of(L);
+	::lesh::runtime::shell_state& state = bindings_of(L).shell();
+	if (reg == nullptr || n == 0) {
+		lua_pushnil(L);
+		return 1;
+	}
+	const lesh::tl::small_string wanted{std::string_view{role, n}};
+	std::uint32_t id = 0;
+	(void)lesh_style_intern(reg, wanted.c_str(), &id);
+	leshper::style_table table;
+	table.sync(reg->styles, reg->literal_pens);
+	table.set_terminal(reg->terminal_colors);
+	table.begin_batch();
+	lesh::tl::small_string name;
+	for (std::size_t i = 1; i < reg->styles.size(); ++i) {
+		if (reg->styles[i].empty())
+			continue;
+		color_variable_of(reg->styles[i], name);
+		std::string_view value;
+		if (state.lookup(name, value))
+			(void)table.bind_spec(static_cast<std::uint32_t>(i), value);
+	}
+	table.end_batch();
+	if (!table.knows(id)) {
+		lua_pushnil(L);
+		return 1;
+	}
+	const leshper::style pen = table.over(id, leshper::style{});
+	lua_createtable(L, 0, 3);
+	push_color(L, pen.fg, false, reg->terminal_colors);
+	lua_setfield(L, -2, "fg");
+	push_color(L, pen.bg, true, reg->terminal_colors);
+	lua_setfield(L, -2, "bg");
+	lua_pushinteger(L, static_cast<lua_Integer>(pen.attrs));
+	lua_setfield(L, -2, "attrs");
+	return 1;
+}
+
+// `chrome_check(text)` -> nil, or the byte offset and why.
+int api_chrome_check(lua_State* L) {
+	size_t n = 0;
+	const char* const text = luaL_checklstring(L, 1, &n);
+	leshper::chrome_parse_error error;
+	if (leshper::check_chrome_setting({text, n}, &error)) {
+		lua_pushnil(L);
+		return 1;
+	}
+	lua_pushinteger(L, static_cast<lua_Integer>(error.at));
+	lua_pushlstring(L, error.why.data(), error.why.size());
+	return 2;
+}
+
+// `chrome_get(scope_text, global_text, component)` -> the chrome a component
+// wears under those two values, as a table `lesh.ui()` answers.
+int api_chrome_get(lua_State* L) {
+	size_t global_n = 0, own_n = 0;
+	const char* const global_text = luaL_optlstring(L, 1, "", &global_n);
+	const char* const own_text = luaL_optlstring(L, 2, "", &own_n);
+	const auto component = static_cast<leshper::ui_component>(
+		std::clamp<lua_Integer>(luaL_optinteger(L, 3, 0), 0, leshper::ui_component_count - 1));
+	leshper::chrome_setting global, own;
+	(void)global.assign({global_text, global_n});
+	(void)own.assign({own_text, own_n});
+	const leshper::panel_chrome made =
+		component == leshper::ui_component::panel
+			? leshper::resolve_chrome(leshper::default_panel_chrome, global.over())
+			: leshper::component_chrome(leshper::default_panel_chrome, component, global.over(), own.over());
+	static constexpr const char* borders[] = {"none", "single", "rounded", "double", "heavy", "custom"};
+	static constexpr const char* aligns[] = {"left", "center", "right"};
+	lua_createtable(L, 0, 8);
+	if (made.border == leshper::border_style::custom) {
+		const leshper::border_glyphs& g = made.custom;
+		const leshper::glyph_pair* const eight[8] = {&g.top_left, &g.top, &g.top_right, &g.left,
+		                                             &g.right, &g.bottom_left, &g.bottom, &g.bottom_right};
+		lua_createtable(L, 8, 0);
+		for (int i = 0; i < 8; ++i) {
+			lua_pushlstring(L, eight[i]->unicode.data(), eight[i]->unicode.size());
+			lua_rawseti(L, -2, i + 1);
+		}
+	} else {
+		lua_pushstring(L, borders[static_cast<int>(made.border)]);
+	}
+	lua_setfield(L, -2, "border");
+	lua_createtable(L, 4, 0);
+	for (int i = 0; i < 4; ++i) {
+		lua_pushinteger(L, made.padding[static_cast<std::size_t>(i)]);
+		lua_rawseti(L, -2, i + 1);
+	}
+	lua_setfield(L, -2, "padding");
+	lua_pushboolean(L, made.shadow);
+	lua_setfield(L, -2, "shadow");
+	lua_pushlstring(L, made.marker.unicode.data(), made.marker.unicode.size());
+	lua_setfield(L, -2, "marker");
+	lua_createtable(L, 0, 2);
+	lua_pushlstring(L, made.track.unicode.data(), made.track.unicode.size());
+	lua_setfield(L, -2, "track");
+	lua_pushlstring(L, made.thumb.unicode.data(), made.thumb.unicode.size());
+	lua_setfield(L, -2, "thumb");
+	lua_setfield(L, -2, "scrollbar");
+	lua_pushstring(L, aligns[static_cast<int>(made.title_align)]);
+	lua_setfield(L, -2, "title_align");
+	lua_pushstring(L, aligns[static_cast<int>(made.footer_align)]);
+	lua_setfield(L, -2, "footer_align");
+	return 1;
+}
+
 // `action_register(name, fn, file, line, label)` -> id. A bad name raises: it
 // is the caller's mistake.
 // `action_reuse(file, line, label) -> name` or nil (#277): during a reload,
@@ -2287,6 +2582,11 @@ constexpr luaL_Reg kVerbs[] = {
 	{"action_origin", api_action_origin},
 	{"hook_list", api_hook_list},
 	{"style_check", api_style_check},
+	{"theme_spec_check", api_theme_spec_check},
+	{"color_op", api_color_op},
+	{"color_get", api_color_get},
+	{"chrome_check", api_chrome_check},
+	{"chrome_get", api_chrome_get},
 	{"complete_set", api_complete_set},
 	{"complete_get", api_complete_get},
 	{"terminal_set", api_terminal_set},

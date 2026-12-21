@@ -713,7 +713,7 @@ cannot split a character.
 
 | Name | Signature | Cost | Errors | Status |
 |---|---|---|---|---|
-| `set` | `lesh.theme.set(slot, style)` | config | raises for a style the style grammar rejects (it accepts `"cyan.bold"`, `"#89dceb"`, `"#fff+#333"`) or a number that is not a `lesh.styles` value | available; style values since #260 |
+| `set` | `lesh.theme.set(slot, style)` | config | raises for a style the grammar rejects (it accepts `"cyan.bold"`, `"#89dceb"`, `"#fff+#333"`, derived colours such as `"+darken(bg,6%)"`, and spec tables; see [UI styling](#ui-styling)), a role that derives from itself, or a number that is not a `lesh.styles` value | available; style values since #260, derived colours and tables since #381 |
 | table form | `lesh.theme.set{ [slot] = style, ... }` | config, one crossing | raises before anything applies | available |
 | `kinds` | `lesh.theme.kinds(preset)`, `lesh.theme.kinds{ preset = ..., [kind] = glyph, ... }` | config, one crossing | raises for an unknown kind, a preset other than `letters` or `nerd`, or a glyph over 16 bytes or with a control character; nothing applies unless every entry checks | available |
 | `kinds`, read | `lesh.theme.kinds() -> { preset = ..., [kind] = glyph }` | config | none | available |
@@ -745,6 +745,199 @@ It is a function of its own rather than a key of `lesh.theme.set`, because
 `set` maps slots to styles and a glyph is not a style. The colour of a kind's
 glyph is still the theme's `panel.kind.<kind>` role. The C door is
 `lesh_theme_kind_check`, `_set` and `_get` (`src/leshper/abi.h`).
+
+## UI styling
+
+Every floating thing lesh draws (the completion popup, the menu below the line,
+the history and directories panels) takes its colours from **roles** and its
+frame from **chrome**. Both are shell variables, so `.leshrc` and `init.lua`
+set the same thing: `lesh.theme.set` writes `LESH_COLOR_<ROLE>`, and `lesh.ui`,
+`lesh.complete{ popup = { chrome = ... } }` and the panels' `chrome` key write
+`LESH_<SCOPE>_CHROME`. One parser reads each grammar on both doors. A value the
+grammar refuses is refused at the assignment, with a message, and the variable
+keeps what it had.
+
+Colours and chrome are worked out when an input changes: a variable assigned,
+the terminal's colours arriving, the colour depth changing, a reload. The
+result is a flat table of final pens. A keystroke and a repaint index that
+table and resolve nothing.
+
+### Roles
+
+The model is Neovim's highlight groups as blink.cmp uses them: a few generic
+roles hold the pens, and each component's roles **link** to them. A role with
+no pen of its own wears its link's. Setting a role gives it its own pen, and
+unsetting it (`unset LESH_COLOR_POPUP_HINT`) puts the link back. Links chain:
+`popup.hint` wears `panel.hint`, which wears `ui.hint`.
+
+| Generic role | Used for | Default |
+|---|---|---|
+| `ui.float` | a floating window's background | palette 8 background |
+| `ui.float.border` | its border | dim |
+| `ui.float.title` | its title | → `ui.header` |
+| `ui.float.footer` | its footer | dim |
+| `ui.menu` | a list's rows | → `ui.float` |
+| `ui.menu.selection` | the selected row | reverse |
+| `ui.menu.extra` | a row's description | dim |
+| `ui.menu.kind` | a row's kind glyph | → `ui.menu.extra` |
+| `ui.menu.match` | the letters that matched | bold, underline |
+| `ui.scrollbar.thumb` | the scrollbar's thumb | → `ui.scrollbar.gutter` |
+| `ui.scrollbar.gutter` | the scrollbar's track | dim |
+| `ui.ghost` | the autosuggestion | → `suggestion` (palette 8) |
+| `ui.hint` | key hints | dim |
+| `ui.number` | row numbers | dim |
+| `ui.header` | headers and status lines | dim |
+
+The defaults are the look lesh had before the generic roles existed.
+
+| Component role | Links to |
+|---|---|
+| `panel` | `ui.menu` |
+| `panel.border` | `ui.float.border` |
+| `panel.title`, `panel.footer` | `ui.float.title`, `ui.float.footer` |
+| `panel.header`, `panel.hint`, `panel.number` | `ui.header`, `ui.hint`, `ui.number` |
+| `panel.selection`, `panel.match` | `ui.menu.selection`, `ui.menu.match` |
+| `panel.detail` | `ui.menu.extra` |
+| `panel.doc` | `ui.float` |
+| `panel.scrollbar`, `panel.scrollbar.thumb` | `ui.scrollbar.gutter`, `ui.scrollbar.thumb` |
+| `popup.<suffix>`, `history.<suffix>`, `dirs.<suffix>` | `panel.<suffix>` |
+| `menu.selection`, `menu.header` | `ui.menu.selection`, `ui.header` |
+
+`panel.*` keeps working: a theme written for it still colours every panel, and
+the generic roles sit under it. `<suffix>` is any of the `panel` roles above
+(`popup.selection`, `history.border`, `dirs.match`). The menu below the line
+(`menu`) has an empty pen of its own, so it stays on the terminal's background
+whatever `ui.float` says.
+
+### The grammar
+
+A role's value is the style grammar (`red.bold`, `#89dceb`, `#fff+#333`) with
+derived colours added. `+` separates foreground and background; `.` joins
+items.
+
+```
+derived := darken(src, amount) | lighten(src, amount)
+         | saturate(src, amount) | desaturate(src, amount)
+         | mix(src, src, amount) | alpha(src, src, amount)
+src     := fg | bg                    the terminal's own colours
+         | <role>.fg | <role>.bg      another role's resolved colour
+         | a colour | derived
+amount  := 0 to 1, or 0% to 100%
+```
+
+The maths is in OKLab. `darken` and `lighten` move lightness by `amount`;
+`saturate` and `desaturate` scale chroma by `1 ± amount`; `mix(a, b, t)` is `t`
+of the way from `a` to `b`; `alpha(a, b, t)` is `a` at opacity `t` over `b`.
+
+```sh
+LESH_COLOR_UI_FLOAT='+darken(bg,6%)'
+LESH_COLOR_UI_MENU_SELECTION='#ffffff+lighten(ui.float.bg,0.12).bold'
+```
+
+A derived colour that cannot be worked out yet, because it reads the terminal's
+background before the terminal has said what it is, keeps the colour of the
+items before it: `+8.+lighten(bg,6%)` is palette 8 until the answer arrives.
+A role that derives from itself, directly or through others, is refused by
+`lesh.theme.set`. A cycle made through variables set by hand keeps its
+fallback.
+
+At a terminal without truecolor a derived colour is stored as the nearest of
+the 256-colour palette, once. lesh has no 16-colour depth to quantize to.
+
+**The terminal's colours.** When lesh manages a terminal it asks its foreground
+and background (OSC 10 and 11) once a session, in the same write as the
+keyboard query at the first prompt, and does not wait for the answer. The
+sixteen palette slots (OSC 4) are asked once, and only when a pen in use derives
+from one. A terminal that answers nothing leaves derived colours at their
+fallback. Scripts and pipes ask nothing.
+
+### `lesh.theme.set` with tables, and `lesh.color`
+
+`lesh.theme.set` takes a table as well as a string, and compiles it to the
+grammar above:
+
+```lua
+lesh.theme.set{
+  ["ui.float"] = { bg = { from = "bg", darken = 0.06 } },
+  ["ui.menu.selection"] = { fg = "#ffffff", bg = { from = "ui.float.bg", lighten = 0.12 }, bold = true },
+  ["ui.hint"] = { fg = { from = "fg", mix = "#808080", amount = 0.5 } },
+  ["ui.ghost"] = { fg = { from = "fg", over = "bg", alpha = 0.4 }, italic = true },
+}
+```
+
+A table's keys are `fg`, `bg` and the attributes (`bold`, `dim`, `italic`,
+`underline`, `undercurl`, `strikethrough`, `reverse`). A colour is a string, a
+palette number, or a derivation: `{ from = c, darken = t }` (or `lighten`,
+`saturate`, `desaturate`), `{ from = a, mix = b, amount = t }`, or
+`{ from = a, over = b, alpha = t }`, nested as deep as wanted. Every value is
+checked, cycles included, before anything is written.
+
+| Name | Signature | Cost | Errors |
+|---|---|---|---|
+| `darken`, `lighten`, `saturate`, `desaturate` | `lesh.color.darken("#rrggbb", t) -> "#rrggbb"` | pure | raises for a colour that is not `#rrggbb` or `t` that is not a number |
+| `mix` | `lesh.color.mix(a, b, t) -> "#rrggbb"` | pure | as above |
+| `alpha_over` | `lesh.color.alpha_over(fg, bg, t) -> "#rrggbb"` | pure | as above |
+| `get` | `lesh.color.get(role) -> { fg, bg, attrs }` or nil | config | raises for a name that is not a string |
+
+`lesh.color.get` answers a role as the theme resolves it now: links followed,
+derivations worked out, the terminal's answers used where they have arrived.
+A colour is `"#rrggbb"` when its RGB is known, a palette number when only the
+slot is, and nil for the terminal's own colour.
+
+### Chrome
+
+| Variable | Scope |
+|---|---|
+| `LESH_UI_CHROME` | every floating UI (Neovim's `winborder`) |
+| `LESH_POPUP_CHROME` | the completion popup and its documentation window |
+| `LESH_HISTORY_CHROME` | the history panel |
+| `LESH_DIRS_CHROME` | the directories panel |
+
+A value is space-separated `key=value` words, each optional:
+
+```
+border=none|single|rounded|double|heavy|<tl>,<t>,<tr>,<l>,<r>,<bl>,<b>,<br>
+padding=<n>|<top>,<right>,<bottom>,<left>      0 to 9 cells
+shadow=on|off
+marker=<glyph>                                 marker= is none
+track=<glyph> thumb=<glyph>                    the scrollbar's glyphs
+title_align=left|center|right  footer_align=left|center|right
+```
+
+A glyph is at most 16 bytes with no space, comma or control byte. Layers, each
+over the one before: lesh's base (no border, no padding), the component's
+default, `LESH_UI_CHROME`, the component's own variable. The popup's default
+is a rounded border with one cell of padding left and right; nothing else has
+a default, so a panel's chrome is unchanged unless you set one. A key
+`LESH_UI_CHROME` sets reaches the popup too: `border=double` there makes the
+popup double, as `winborder` reaches a Neovim float that set no border.
+
+The popup's placement counts its chrome. Below the word it shrinks to the free
+rows but keeps at least three list rows plus its border; above, the reserve
+holds the border rows too. It never covers the terminal's last column. The
+scrollbar takes the last cell of the right padding, inside the border, and a
+popup with no right padding has none.
+
+```lua
+lesh.ui{ border = "single", padding = { 0, 1, 0, 1 }, scrollbar = { thumb = "█" } }
+lesh.complete{ popup = { chrome = { border = "none", marker = ">" } } }
+lesh.panels.history{ chrome = { border = "rounded" } }
+print(lesh.ui().border, lesh.complete.popup.chrome.border)
+```
+
+| Name | Signature | Cost | Errors |
+|---|---|---|---|
+| `lesh.ui` | `lesh.ui{ border, padding, shadow, marker, scrollbar = { track, thumb }, title_align, footer_align }` | config | raises for an unknown key or a value the grammar refuses; nothing is written |
+| read | `lesh.ui() -> { border, padding, shadow, marker, scrollbar, title_align, footer_align }` | config | none |
+| `reset` | `lesh.ui.reset()` | config | none |
+
+A call merges into what the variable holds: a key given replaces that key,
+`false` drops it, the others stay. `border` is a style name or a list of eight
+glyphs; `padding` is a number or four. `lesh.complete.popup.chrome` reads the
+popup's chrome the same way. Each of these writes its variable through the
+reload journal, so a reload that raises puts them back.
+
+There is no event for a theme change yet. `on_theme_change` is #410's.
 
 ## Handles
 
