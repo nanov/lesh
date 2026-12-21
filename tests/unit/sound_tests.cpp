@@ -11,8 +11,10 @@
 #include "runtime/executor.h"
 #include "runtime/shell_state.h"
 #include "sound/engine.h"
+#include "sound/mixer.h"
 #include "sound/note.h"
 #include "sound/queue.h"
+#include "sound/song.h"
 #include "sound/synth.h"
 #include "syntax/parser.h"
 
@@ -24,10 +26,12 @@
 #include <chrono>
 #include <cmath>
 #include <fstream>
+#include <initializer_list>
 #include <memory>
 #include <sstream>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace sound = lesh::sound;
@@ -589,5 +593,687 @@ TEST_F(SoundLua, NoDeviceReadsOffAndRefusesOnWithAWarning) {
 	                "assert(lesh.sound.note('C4') == false)\n"
 	                "lesh.opt.sound = true\n"
 	                "assert(lesh.opt.sound == false)"))
+		<< error();
+}
+
+// --- phase 2: files, songs and SoundFonts ------------------------------------------
+//
+// Every fixture is made here: a MIDI file built byte by byte, a WAV of a
+// generated sine, an .sf2 holding one generated sine sample, and ABC
+// transcriptions of traditional public-domain melodies written for these
+// tests. Nothing is read from outside the test's own scratch directory.
+
+namespace {
+
+void le16(std::string& s, unsigned v) {
+	s += static_cast<char>(v & 0xff);
+	s += static_cast<char>((v >> 8) & 0xff);
+}
+void le32(std::string& s, uint32_t v) {
+	le16(s, v & 0xffff);
+	le16(s, v >> 16);
+}
+void be16(std::string& s, unsigned v) {
+	s += static_cast<char>((v >> 8) & 0xff);
+	s += static_cast<char>(v & 0xff);
+}
+void be32(std::string& s, uint32_t v) {
+	be16(s, v >> 16);
+	be16(s, v & 0xffff);
+}
+std::string fixed(const char* text, std::size_t size) {
+	std::string s{text};
+	s.resize(size, '\0');
+	return s;
+}
+
+void write_file(const std::string& path, const std::string& bytes) {
+	std::ofstream out{path, std::ios::binary};
+	out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+}
+
+// --- a Standard MIDI File -------------------------------------------------------
+
+// One track's events: each a delta in ticks and the message bytes.
+struct track {
+	std::string bytes;
+	void event(uint32_t delta, std::initializer_list<int> message) {
+		char buf[5];
+		int n = 0;
+		buf[n++] = static_cast<char>(delta & 0x7f);
+		while ((delta >>= 7) != 0)
+			buf[n++] = static_cast<char>(0x80 | (delta & 0x7f));
+		while (n > 0)
+			bytes += buf[--n];
+		for (const int b : message)
+			bytes += static_cast<char>(b);
+	}
+};
+
+// 480 ticks to the quarter.
+std::string midi_file(unsigned format, std::vector<track> tracks) {
+	std::string s{"MThd"};
+	be32(s, 6);
+	be16(s, format);
+	be16(s, static_cast<unsigned>(tracks.size()));
+	be16(s, 480);
+	for (track& t : tracks) {
+		t.event(0, {0xff, 0x2f, 0x00});
+		s += "MTrk";
+		be32(s, static_cast<uint32_t>(t.bytes.size()));
+		s += t.bytes;
+	}
+	return s;
+}
+
+// C major from middle C, a quarter each at 120 bpm: 500 ms a note.
+std::string c_major_scale() {
+	track t;
+	t.event(0, {0xff, 0x51, 0x03, 0x07, 0xa1, 0x20});  // 500000 us a quarter
+	for (const int key : {60, 62, 64, 65, 67, 69, 71, 72}) {
+		t.event(0, {0x90, key, 100});
+		t.event(480, {0x80, key, 0});
+	}
+	return midi_file(0, {t});
+}
+
+// --- a WAV and an .sf2, both of a generated sine ---------------------------------
+
+std::string wav_file(double hz, double seconds, uint32_t rate = 44100) {
+	const auto frames = static_cast<uint32_t>(seconds * rate);
+	std::string data;
+	for (uint32_t i = 0; i < frames; ++i)
+		le16(data, static_cast<uint16_t>(static_cast<int16_t>(
+			16000 * std::sin(2 * M_PI * hz * i / rate))));
+	std::string s{"RIFF"};
+	le32(s, static_cast<uint32_t>(36 + data.size()));
+	s += "WAVEfmt ";
+	le32(s, 16);
+	le16(s, 1);  // PCM
+	le16(s, 1);  // mono
+	le32(s, rate);
+	le32(s, rate * 2);
+	le16(s, 2);
+	le16(s, 16);
+	s += "data";
+	le32(s, static_cast<uint32_t>(data.size()));
+	return s + data;
+}
+
+std::string riff_chunk(const char* id, const std::string& body) {
+	std::string s{id, 4};
+	le32(s, static_cast<uint32_t>(body.size()));
+	s += body;
+	if (body.size() % 2 != 0)
+		s += '\0';
+	return s;
+}
+
+// A SoundFont of one sample - ten periods of a 440 Hz sine at 44 kHz, looped -
+// and two instruments over it: "plain", keyed as recorded (A4 sounds 440 Hz),
+// and "high", whose root key is A3 so that A4 sounds 880 Hz. Presets: 0 in
+// bank 0 is plain, 1 in bank 0 is high, and 0 in bank 128 (the drums) is high.
+std::string sf2_file() {
+	std::string ifil;
+	le16(ifil, 2);
+	le16(ifil, 1);
+	const std::string info = riff_chunk("ifil", ifil) +
+	                         riff_chunk("isng", fixed("EMU8000", 8)) +
+	                         riff_chunk("INAM", fixed("lesh test", 10));
+	std::string smpl;
+	for (int i = 0; i < 1000; ++i)
+		le16(smpl, static_cast<uint16_t>(static_cast<int16_t>(16000 * std::sin(2 * M_PI * i / 100))));
+	for (int i = 0; i < 46; ++i)
+		le16(smpl, 0);
+
+	std::string phdr;
+	const auto preset = [&](const char* name, unsigned number, unsigned bank, unsigned bag) {
+		phdr += fixed(name, 20);
+		le16(phdr, number);
+		le16(phdr, bank);
+		le16(phdr, bag);
+		le32(phdr, 0);
+		le32(phdr, 0);
+		le32(phdr, 0);
+	};
+	preset("plain", 0, 0, 0);
+	preset("high", 1, 0, 1);
+	preset("kit", 0, 128, 2);
+	preset("EOP", 0, 0, 3);
+	std::string pbag;
+	for (unsigned i = 0; i < 4; ++i) {
+		le16(pbag, i);  // one generator a zone
+		le16(pbag, 0);
+	}
+	const std::string pmod(10, '\0');
+	std::string pgen;
+	for (const unsigned instrument : {0u, 1u, 1u}) {
+		le16(pgen, 41);  // instrument
+		le16(pgen, instrument);
+	}
+	le32(pgen, 0);
+	std::string inst = fixed("plain", 20);
+	le16(inst, 0);
+	inst += fixed("high", 20);
+	le16(inst, 1);
+	inst += fixed("EOI", 20);
+	le16(inst, 2);
+	std::string ibag;
+	for (const unsigned gen : {0u, 2u, 5u}) {
+		le16(ibag, gen);
+		le16(ibag, 0);
+	}
+	const std::string imod(10, '\0');
+	std::string igen;
+	for (const auto& [oper, amount] : std::vector<std::pair<unsigned, unsigned>>{
+	         {54, 1}, {53, 0},            // plain: looped, sample 0
+	         {58, 57}, {54, 1}, {53, 0},  // high: root key A3, looped, sample 0
+	         {0, 0}}) {
+		le16(igen, oper);
+		le16(igen, amount);
+	}
+	std::string shdr = fixed("sine", 20);
+	le32(shdr, 0);
+	le32(shdr, 1000);
+	le32(shdr, 0);
+	le32(shdr, 1000);
+	le32(shdr, 44000);
+	shdr += static_cast<char>(69);  // A4
+	shdr += '\0';
+	le16(shdr, 0);
+	le16(shdr, 1);  // mono
+	shdr += fixed("EOS", 46);
+
+	const std::string pdta = riff_chunk("phdr", phdr) + riff_chunk("pbag", pbag) +
+	                         riff_chunk("pmod", pmod) + riff_chunk("pgen", pgen) +
+	                         riff_chunk("inst", inst) + riff_chunk("ibag", ibag) +
+	                         riff_chunk("imod", imod) + riff_chunk("igen", igen) +
+	                         riff_chunk("shdr", shdr);
+	const std::string body = std::string{"sfbk"} + riff_chunk("LIST", "INFO" + info) +
+	                         riff_chunk("LIST", "sdta" + riff_chunk("smpl", smpl)) +
+	                         riff_chunk("LIST", "pdta" + pdta);
+	return riff_chunk("RIFF", body);
+}
+
+// --- ABC: traditional melodies, transcribed for these tests -----------------------
+
+constexpr const char* kTwinkle =
+	"X:1\n"
+	"T:Twinkle, Twinkle, Little Star (traditional)\n"
+	"M:4/4\n"
+	"L:1/4\n"
+	"Q:1/4=120\n"
+	"K:C\n"
+	"CCGG|AAG2|FFEE|DDC2|]\n";
+
+// Beethoven's Ode to Joy, the first phrase, in G: every F is sharp.
+constexpr const char* kOdeToJoy =
+	"X:2\n"
+	"T:Ode to Joy (Beethoven, 1824)\n"
+	"M:4/4\n"
+	"L:1/4\n"
+	"K:G\n"
+	"BBcd|dcBA|GGAB|B>AA2|]\n";
+
+struct onset {
+	uint32_t ms;
+	int key;
+	bool operator==(const onset&) const = default;
+};
+
+std::vector<onset> onsets(const sound::song_events& events, int channel = -1) {
+	std::vector<onset> out;
+	for (const sound::song_event& e : events)
+		if (e.what == sound::song_event::kind::note_on && (channel < 0 || e.channel == channel))
+			out.push_back({e.ms, e.a});
+	return out;
+}
+
+std::vector<int> keys(const std::vector<onset>& list) {
+	std::vector<int> out;
+	for (const onset& o : list)
+		out.push_back(o.key);
+	return out;
+}
+
+std::vector<uint32_t> times(const std::vector<onset>& list) {
+	std::vector<uint32_t> out;
+	for (const onset& o : list)
+		out.push_back(o.ms);
+	return out;
+}
+
+std::vector<onset> abc(std::string_view text) {
+	sound::song_events events;
+	const char* why = nullptr;
+	EXPECT_TRUE(sound::parse_abc(text, events, why)) << (why ? why : "");
+	return onsets(events);
+}
+
+std::vector<onset> tune_of(std::string_view body, std::string_view header = "L:1/8\n") {
+	std::string text{"X:1\n"};
+	text += header;
+	text += "K:C\n";
+	text += body;
+	text += "\n";
+	return abc(text);
+}
+
+} // namespace
+
+TEST(SoundAbc, TwinkleTwinkle) {
+	const auto notes = abc(kTwinkle);
+	EXPECT_EQ(keys(notes), (std::vector<int>{60, 60, 67, 67, 69, 69, 67, 65, 65, 64, 64, 62, 62, 60}));
+	EXPECT_EQ(times(notes), (std::vector<uint32_t>{0, 500, 1000, 1500, 2000, 2500, 3000, 4000, 4500,
+	                                               5000, 5500, 6000, 6500, 7000}));
+}
+
+TEST(SoundAbc, OdeToJoyKeepsItsKeySignatureAndBrokenRhythm) {
+	const auto notes = abc(kOdeToJoy);
+	EXPECT_EQ(keys(notes), (std::vector<int>{71, 71, 72, 74, 74, 72, 71, 69, 67, 67, 69, 71, 71,
+	                                         69, 69}));
+	// No Q: a quarter at 120. `B>A` is a dotted quarter and an eighth.
+	const auto t = times(notes);
+	ASSERT_EQ(t.size(), 15u);
+	EXPECT_EQ(t[12], 6000u);
+	EXPECT_EQ(t[13], 6750u);
+	EXPECT_EQ(t[14], 7000u);
+}
+
+TEST(SoundAbc, KeySignaturesAndBarAccidentals) {
+	EXPECT_EQ(keys(abc("X:1\nK:G\nF|\n")), (std::vector<int>{66}));
+	EXPECT_EQ(keys(abc("X:1\nK:F\nB|\n")), (std::vector<int>{70}));
+	EXPECT_EQ(keys(abc("X:1\nK:Dm\nB|\n")), (std::vector<int>{70}));
+	EXPECT_EQ(keys(abc("X:1\nK:Ador\nF|\n")), (std::vector<int>{66}));
+	EXPECT_EQ(keys(abc("X:1\nK:Bb\nE|\n")), (std::vector<int>{63}));
+	// An accidental holds to the bar line; `=` restores the natural.
+	EXPECT_EQ(keys(tune_of("^F F|F _B =B")), (std::vector<int>{66, 66, 65, 70, 71}));
+	EXPECT_EQ(keys(tune_of("^^C __E")), (std::vector<int>{62, 62}));
+}
+
+TEST(SoundAbc, OctavesLengthsRestsAndTies) {
+	EXPECT_EQ(keys(tune_of("C, C c c' C,,")), (std::vector<int>{48, 60, 72, 84, 36}));
+	// L:1/8 at the default quarter = 120: an eighth is 250 ms.
+	EXPECT_EQ(times(tune_of("C2 C/ C3/2 C// C")), (std::vector<uint32_t>{0, 500, 625, 1000, 1063}));
+	EXPECT_EQ(times(tune_of("C z C x2 C")), (std::vector<uint32_t>{0, 500, 1250}));
+	EXPECT_EQ(times(tune_of("C Z D")), (std::vector<uint32_t>{0, 2250}));
+	// A tie joins two notes of one pitch into one.
+	sound::song_events events;
+	const char* why = nullptr;
+	ASSERT_TRUE(sound::parse_abc("X:1\nL:1/4\nK:C\nC2-C2 D\n", events, why));
+	ASSERT_EQ(events.size(), 4u);
+	EXPECT_EQ(events[0].ms, 0u);
+	EXPECT_EQ(events[1].what, sound::song_event::kind::note_off);
+	EXPECT_GT(events[1].ms, 1900u);
+	EXPECT_EQ(events[2].ms, 2000u);
+}
+
+TEST(SoundAbc, ChordsTupletsAndTempo) {
+	const auto chord = tune_of("[CEG]2 C");
+	EXPECT_EQ(keys(chord), (std::vector<int>{60, 64, 67, 60}));
+	EXPECT_EQ(times(chord), (std::vector<uint32_t>{0, 0, 0, 500}));
+	EXPECT_EQ(times(tune_of("(3CDE F")), (std::vector<uint32_t>{0, 167, 333, 500}));
+	EXPECT_EQ(times(tune_of("C D", "L:1/4\nQ:1/4=60\n")), (std::vector<uint32_t>{0, 1000}));
+	EXPECT_EQ(times(tune_of("C [Q:1/4=240] D E", "L:1/4\n")), (std::vector<uint32_t>{0, 500, 750}));
+}
+
+TEST(SoundAbc, RepeatsAndEndings) {
+	EXPECT_EQ(keys(tune_of("|: C D :| E")), (std::vector<int>{60, 62, 60, 62, 64}));
+	EXPECT_EQ(keys(tune_of("C |: D :: E :| F")), (std::vector<int>{60, 62, 62, 64, 64, 65}));
+	EXPECT_EQ(keys(tune_of("|: C |1 D :|2 E |]")), (std::vector<int>{60, 62, 60, 64}));
+	EXPECT_EQ(keys(tune_of("|: C [1 D :| [2 E |]")), (std::vector<int>{60, 62, 60, 64}));
+}
+
+TEST(SoundAbc, WhatIsSkipped) {
+	EXPECT_EQ(keys(tune_of("\"Am\"C !trill!D {g}E ~F (GA) .B % a comment C\nw: la la\n")),
+	          (std::vector<int>{60, 62, 64, 65, 67, 69, 71}));
+	EXPECT_EQ(keys(abc("some text before the tune\n\nX:1\nK:C\nC\n\nX:2\nK:C\nD\n")),
+	          (std::vector<int>{60}));  // the first tune only
+}
+
+TEST(SoundAbc, NotATuneIsRefused) {
+	sound::song_events events;
+	const char* why = nullptr;
+	EXPECT_FALSE(sound::parse_abc("hello, world\n", events, why));
+	EXPECT_NE(why, nullptr);
+	why = nullptr;
+	EXPECT_FALSE(sound::parse_abc("X:1\nT:Silence\nK:C\n", events, why));
+	EXPECT_NE(why, nullptr);
+}
+
+TEST(SoundMidi, AScaleBuiltInTheTest) {
+	const std::string bytes = c_major_scale();
+	sound::song_events events;
+	const char* why = nullptr;
+	ASSERT_TRUE(sound::parse_midi(bytes.data(), bytes.size(), events, why)) << why;
+	const auto notes = onsets(events);
+	EXPECT_EQ(keys(notes), (std::vector<int>{60, 62, 64, 65, 67, 69, 71, 72}));
+	EXPECT_EQ(times(notes), (std::vector<uint32_t>{0, 500, 1000, 1500, 2000, 2500, 3000, 3500}));
+	EXPECT_EQ(events.back().what, sound::song_event::kind::note_off);
+	EXPECT_EQ(events.back().ms, 4000u);
+}
+
+TEST(SoundMidi, TypeOneMergesTracksWithProgramsAndDrums) {
+	track tempo;
+	tempo.event(0, {0xff, 0x51, 0x03, 0x0f, 0x42, 0x40});  // 1000000 us a quarter: 60 bpm
+	track melody;
+	melody.event(0, {0xc0, 5});
+	melody.event(480, {0x90, 64, 90});
+	melody.event(480, {0x90, 64, 0});  // a zero velocity is a note off
+	track drums;
+	drums.event(0, {0x99, 36, 120});
+	drums.event(240, {0x89, 36, 0});
+	const std::string bytes = midi_file(1, {tempo, melody, drums});
+	sound::song_events events;
+	const char* why = nullptr;
+	ASSERT_TRUE(sound::parse_midi(bytes.data(), bytes.size(), events, why)) << why;
+	EXPECT_EQ(onsets(events, 0), (std::vector<onset>{{1000, 64}}));
+	EXPECT_EQ(onsets(events, 9), (std::vector<onset>{{0, 36}}));
+	bool program = false;
+	for (const sound::song_event& e : events)
+		program = program || (e.what == sound::song_event::kind::program && e.channel == 0 && e.a == 5);
+	EXPECT_TRUE(program);
+}
+
+TEST(SoundMidi, NotMidiIsRefused) {
+	sound::song_events events;
+	const char* why = nullptr;
+	const std::string junk = "MThd but not really a MIDI file at all";
+	EXPECT_FALSE(sound::parse_midi(junk.data(), junk.size(), events, why));
+	EXPECT_NE(why, nullptr);
+}
+
+// --- the mixer, driven directly: what the callback would hear ---------------------
+
+namespace {
+
+class SoundMixer : public ::testing::Test {
+protected:
+	static constexpr uint32_t kRate = 44100;
+	lesh::testing::temp_path scratch;
+	sound::mixer mix{kRate};
+
+	std::string file(const std::string& name, const std::string& bytes) {
+		const std::string path = scratch.file(name);
+		write_file(path, bytes);
+		return path;
+	}
+
+	// Left-channel frames.
+	std::vector<float> left(std::size_t frames) {
+		std::vector<float> stereo(2 * frames);
+		mix.render(stereo.data(), static_cast<uint32_t>(frames), 2);
+		std::vector<float> out(frames);
+		for (std::size_t i = 0; i < frames; ++i)
+			out[i] = stereo[2 * i];
+		return out;
+	}
+
+	uint32_t play(sound::player* p, uint32_t handle = 7) {
+		p->handle = handle;
+		sound::command c;
+		c.what = sound::command::kind::play;
+		c.song = p;
+		mix.apply(c);
+		return handle;
+	}
+
+	// Frees what the mixer handed back; how many.
+	int reclaim() {
+		int n = 0;
+		sound::player* p = nullptr;
+		while (mix.retired().pop(p)) {
+			sound::free_player(p);
+			++n;
+		}
+		return n;
+	}
+
+	void TearDown() override {
+		mix.retire_all();
+		reclaim();
+	}
+};
+
+// The pitch heard after the first 20 ms (a chunk's start and the attack).
+double hz_of(const std::vector<float>& s) {
+	const std::size_t from = 882;
+	return static_cast<double>(upward_crossings(s, from, s.size())) * 44100.0 /
+	       static_cast<double>(s.size() - from);
+}
+
+} // namespace
+
+TEST_F(SoundMixer, AnAbcSongPlaysOnTheSynthAndIsHandedBack) {
+	const char* why = nullptr;
+	sound::player* p = sound::open_player(
+		file("a.abc", "X:1\nL:1/4\nQ:1/4=300\nK:C\nA\n"), kRate, nullptr, why);
+	ASSERT_NE(p, nullptr) << why;
+	play(p);
+	EXPECT_EQ(mix.playing(), 1u);
+	const auto heard = left(kRate / 10);  // 100 ms of a 200 ms A4
+	EXPECT_NEAR(hz_of(heard), 440, 15);
+	EXPECT_GT(rms(heard, 0, heard.size()), 0.01);
+	(void)left(kRate / 2);
+	EXPECT_EQ(mix.playing(), 0u);
+	EXPECT_EQ(reclaim(), 1);
+}
+
+TEST_F(SoundMixer, AWavDecodesAtTheMixersRate) {
+	const char* why = nullptr;
+	sound::player* p = sound::open_player(file("tone.WAV", wav_file(330, 0.25, 22050)), kRate,
+	                                      nullptr, why);
+	ASSERT_NE(p, nullptr) << why;
+	play(p);
+	const auto heard = left(kRate / 5);
+	EXPECT_NEAR(hz_of(heard), 330, 15);
+	(void)left(kRate / 5);
+	EXPECT_EQ(mix.playing(), 0u);
+	EXPECT_EQ(reclaim(), 1);
+}
+
+TEST_F(SoundMixer, StopOneStopsOnlyThatPlayer) {
+	const char* why = nullptr;
+	const std::string path = file("long.mid", c_major_scale());
+	play(sound::open_player(path, kRate, nullptr, why), 1);
+	play(sound::open_player(path, kRate, nullptr, why), 2);
+	(void)left(1024);
+	EXPECT_EQ(mix.playing(), 2u);
+	sound::command c;
+	c.what = sound::command::kind::stop_one;
+	c.handle = 1;
+	mix.apply(c);
+	EXPECT_EQ(mix.playing(), 1u);
+	EXPECT_EQ(reclaim(), 1);
+	c.what = sound::command::kind::stop;
+	mix.apply(c);
+	EXPECT_EQ(mix.playing(), 0u);
+	EXPECT_EQ(reclaim(), 1);
+}
+
+TEST_F(SoundMixer, UnplayableFilesSayWhy) {
+	const char* why = nullptr;
+	EXPECT_EQ(sound::open_player(file("x.txt", "hello"), kRate, nullptr, why), nullptr);
+	EXPECT_NE(std::string{why}.find("unsupported"), std::string::npos);
+	EXPECT_EQ(sound::open_player(scratch.file("missing.mid"), kRate, nullptr, why), nullptr);
+	EXPECT_NE(std::string{why}.find("cannot read"), std::string::npos);
+	EXPECT_EQ(sound::open_player(file("x.wav", "RIFF nonsense"), kRate, nullptr, why), nullptr);
+	EXPECT_NE(std::string{why}.find("cannot decode"), std::string::npos);
+	EXPECT_EQ(sound::open_player(file("x.abc", "no tune here"), kRate, nullptr, why), nullptr);
+	EXPECT_NE(why, nullptr);
+}
+
+TEST_F(SoundMixer, ASoundFontPlaysProgramsAndDrums) {
+	const char* why = nullptr;
+	tsf* const font = sound::load_font(file("sine.sf2", sf2_file()), why);
+	ASSERT_NE(font, nullptr) << why;
+
+	const auto pitch_of = [&](track t) {
+		const char* reason = nullptr;
+		sound::player* p = sound::open_player(file("one.mid", midi_file(0, {t})), kRate, font, reason);
+		EXPECT_NE(p, nullptr) << reason;
+		if (p == nullptr)
+			return 0.0;
+		play(p);
+		const auto heard = left(kRate / 5);
+		mix.retire_all();
+		reclaim();
+		return hz_of(heard);
+	};
+	track plain;  // channel 0, program 0: the sample as recorded
+	plain.event(0, {0x90, 69, 100});
+	plain.event(960, {0x80, 69, 0});
+	EXPECT_NEAR(pitch_of(plain), 440, 15);
+	track program;  // program 1 on channel 0: the octave-up instrument
+	program.event(0, {0xc0, 1});
+	program.event(0, {0x90, 69, 100});
+	program.event(960, {0x80, 69, 0});
+	EXPECT_NEAR(pitch_of(program), 880, 25);
+	track drums;  // channel 10: bank 128's kit
+	drums.event(0, {0x99, 69, 100});
+	drums.event(960, {0x89, 69, 0});
+	EXPECT_NEAR(pitch_of(drums), 880, 25);
+	sound::close_font(font);
+}
+
+TEST_F(SoundMixer, ASongThroughASoundFontEndsWhenItsVoicesDo) {
+	const char* why = nullptr;
+	tsf* const font = sound::load_font(file("sine.sf2", sf2_file()), why);
+	ASSERT_NE(font, nullptr) << why;
+	sound::player* p = sound::open_player(file("short.abc", "X:1\nL:1/8\nQ:1/4=600\nK:C\nCDE\n"),
+	                                      kRate, font, why);
+	ASSERT_NE(p, nullptr) << why;
+	play(p);
+	const auto heard = left(kRate / 20);
+	EXPECT_GT(rms(heard, 0, heard.size()), 0.01);
+	(void)left(kRate);
+	EXPECT_EQ(mix.playing(), 0u);
+	EXPECT_EQ(reclaim(), 1);
+	sound::close_font(font);  // after its copy: the samples outlive neither
+}
+
+TEST_F(SoundMixer, NotASoundFontIsRefused) {
+	const char* why = nullptr;
+	EXPECT_EQ(sound::load_font(file("junk.sf2", "RIFF....sfbk"), why), nullptr);
+	EXPECT_NE(why, nullptr);
+	EXPECT_EQ(sound::load_font(scratch.file("missing.sf2"), why), nullptr);
+	EXPECT_NE(std::string{why}.find("cannot read"), std::string::npos);
+}
+
+// --- the engine on the null device -------------------------------------------------
+
+namespace {
+
+class SoundPlay : public SoundEngine {
+protected:
+	lesh::testing::temp_path scratch;
+	std::string file(const std::string& name, const std::string& bytes) {
+		const std::string path = scratch.file(name);
+		write_file(path, bytes);
+		return path;
+	}
+};
+
+} // namespace
+
+TEST_F(SoundPlay, AFilePlaysToItsEnd) {
+	const char* why = nullptr;
+	const uint32_t h = sound::play(file("t.abc", "X:1\nL:1/4\nQ:1/4=600\nK:C\nCDEF\n"), why);
+	ASSERT_GE(h, 1u) << (why ? why : "");
+	EXPECT_TRUE(eventually([] { return sound::stats().playing == 1; }));
+	EXPECT_TRUE(eventually([] { return sound::stats().playing == 0; }));
+}
+
+TEST_F(SoundPlay, EightAtOnceAndStopFreesThem) {
+	const std::string path = file("long.mid", c_major_scale());
+	const char* why = nullptr;
+	std::vector<uint32_t> handles;
+	for (int i = 0; i < 8; ++i)
+		handles.push_back(sound::play(path, why));
+	for (const uint32_t h : handles)
+		EXPECT_GE(h, 1u);
+	EXPECT_EQ(sound::play(path, why), 0u);
+	ASSERT_NE(why, nullptr);
+	EXPECT_NE(std::string{why}.find("too many"), std::string::npos);
+	EXPECT_TRUE(sound::stop(handles[0]));
+	EXPECT_TRUE(eventually([] { return sound::stats().playing == 7; }));
+	EXPECT_GE(sound::play(path, why), 1u);  // the stopped one's place
+	EXPECT_TRUE(sound::stop());
+	EXPECT_TRUE(eventually([] { return sound::stats().playing == 0; }));
+	EXPECT_GE(sound::play(path, why), 1u);
+}
+
+TEST_F(SoundPlay, ASoundFontIsLoadedOnceAndKept) {
+	const char* why = nullptr;
+	EXPECT_TRUE(sound::soundfont().empty());
+	const std::string path = file("sine.sf2", sf2_file());
+	ASSERT_TRUE(sound::load_soundfont(path, why)) << why;
+	EXPECT_EQ(sound::soundfont(), path);
+	EXPECT_FALSE(sound::load_soundfont(file("junk.sf2", "nope"), why));
+	EXPECT_NE(why, nullptr);
+	EXPECT_EQ(sound::soundfont(), path);  // a failed load keeps the one before
+	EXPECT_GE(sound::play(file("t.mid", c_major_scale()), why), 1u);
+	EXPECT_TRUE(eventually([] { return sound::stats().playing == 1; }));
+	ASSERT_TRUE(sound::load_soundfont(path, why));  // replaced under a song playing
+	EXPECT_TRUE(sound::stop());
+	EXPECT_TRUE(eventually([] { return sound::stats().playing == 0; }));
+}
+
+TEST_F(SoundPlay, NoDeviceIsSilent) {
+	sound::testing::select(sound::testing::backend::none);
+	const char* why = "unset";
+	EXPECT_EQ(sound::play(file("t.abc", kTwinkle), why), 0u);
+	EXPECT_EQ(why, nullptr);
+	EXPECT_FALSE(sound::load_soundfont(file("sine.sf2", sf2_file()), why));
+	EXPECT_EQ(why, nullptr);
+	EXPECT_FALSE(sound::stop(1));
+}
+
+TEST_F(SoundShell, PlayStopAndFont) {
+	const std::string song = scratch.file("twinkle.abc");
+	write_file(song, kTwinkle);
+	const std::string font = scratch.file("sine.sf2");
+	write_file(font, sf2_file());
+	std::string out;
+	std::string err;
+	EXPECT_EQ(run("sound font", &out), 1);  // none loaded
+	EXPECT_EQ(run("sound font " + font), 0);
+	EXPECT_EQ(run("sound font", &out), 0);
+	EXPECT_EQ(out, font + "\n");
+	EXPECT_EQ(run("sound play " + song, &out), 0);
+	ASSERT_FALSE(out.empty());
+	EXPECT_EQ(run("sound stop " + out.substr(0, out.size() - 1)), 0);
+	EXPECT_EQ(run("sound play " + scratch.file("x.ogg"), nullptr, &err), 2);
+	EXPECT_NE(err.find("unsupported file type"), std::string::npos);
+	EXPECT_EQ(run("sound font " + song, nullptr, &err), 2);
+	EXPECT_NE(err.find("not a SoundFont"), std::string::npos);
+	EXPECT_EQ(run("sound play"), 2);
+	EXPECT_EQ(run("sound stop x"), 2);
+	EXPECT_EQ(run("unsetopt sound; sound play " + song), 1);
+}
+
+TEST_F(SoundLua, PlayStopAndSoundfont) {
+	const std::string song = scratch.file("ode.abc");
+	write_file(song, kOdeToJoy);
+	const std::string font = scratch.file("sine.sf2");
+	write_file(font, sf2_file());
+	const std::string junk = scratch.file("junk.sf2");
+	write_file(junk, "nope");
+	ASSERT_TRUE(lua("local s = require('lesh.sound')\n"
+	                "assert(s.soundfont() == nil)\n"
+	                "assert(s.soundfont('" + font + "') == true)\n"
+	                "assert(s.soundfont() == '" + font + "')\n"
+	                "assert(s.soundfont('" + junk + "') == false)\n"
+	                "local h = s.play('" + song + "')\n"
+	                "assert(type(h) == 'number' and h >= 1, tostring(h))\n"
+	                "assert(s.stop(h) == true)\n"
+	                "local none, why = s.play('" + scratch.file("x.ogg") + "')\n"
+	                "assert(none == nil and why:find('unsupported'), why)\n"
+	                "assert(s.stop() == true)\n"
+	                "lesh.opt.sound = false\n"
+	                "assert(s.play('" + song + "') == false)"))
+		<< error();
+	ASSERT_TRUE(lua("local ok, err = pcall(lesh.sound.play, 42)\n"
+	                "assert(not ok and err:find('expected a path'), err)"))
 		<< error();
 }
