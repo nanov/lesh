@@ -583,6 +583,8 @@ add_library(lesh_lua STATIC
 	src/lua/cache.cpp
 	src/lua/callbacks.cpp
 	src/lua/callbacks.h
+	src/lua/providers.cpp
+	src/lua/providers.h
 	src/lua/cache.h
 	src/lua/check.cpp
 	src/lua/check.h
@@ -649,6 +651,11 @@ add_library(lesh_ui STATIC
 	src/ui/completion_provider.h
 	src/ui/fish_completion.cpp
 	src/ui/fish_completion.h
+	src/ui/completion_core.cpp
+	src/ui/completion_provider.cpp
+	src/ui/completion_provider.h
+	src/ui/fish_completion.cpp
+	src/ui/fish_completion.h
 	src/ui/directory_cache.cpp
 	src/ui/directory_cache.h
 	src/ui/directory_picker.cpp
@@ -681,6 +688,7 @@ add_library(lesh_ui STATIC
 	src/ui/loop.cpp
 	src/ui/lua_check.cpp
 	src/ui/lua_check.h
+	src/ui/lua_complete_verbs.h
 	src/ui/lua_host.cpp
 	src/ui/loop.h
 	src/ui/prompt/abi.h

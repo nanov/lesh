@@ -1174,11 +1174,12 @@ end
 --
 -- ONE METATABLE for the four kinds made here, and two `lesh.api` verbs:
 -- `handle_close` and `handle_alive` take the kind (1 hook, 2 timer, 3 builtin,
--- 4 reactor), the key - `id` for the first two, `name` for the others - and
+-- 4 reactor, 5 completion provider), the key - `id` for the first two, `name`
+-- for the others - and
 -- the generation. One table and two closures at startup, whatever the kinds
 -- number. A close in a reload is journalled like any other write.
 local handle_close, handle_alive = api.handle_close, api.handle_alive
-local handle_key = { "id", "id", "name", "name" }
+local handle_key = { "id", "id", "name", "name", "name" }
 
 local handle_meta = {
 	__index = {
@@ -1385,6 +1386,106 @@ local function builtin(name, fn)
 	end
 	return setmetatable({ kind = 3, name = name, generation = generation }, handle_meta)
 end
+
+-- --- lesh.complete.provider (#308) ------------------------------------------------
+--
+-- `lesh.complete.provider(name, fn)` answers Tab on `name`'s arguments (`*`:
+-- every command nothing else answered), ahead of the shipped providers and
+-- fish's files. `fn(ctx)` gets `{ words, current, prefix, context, command }`
+-- and returns nil to pass, or a list of candidates - strings or `{ label,
+-- description, kind = "option" }` - with `files`, `dirs` or `commands` set to
+-- add those. A TABLE is the declarative form, compiled here once:
+--
+--   lesh.complete.provider("mytool", {
+--     options = { ["--force"] = "overwrite", { "-v", "verbose" } },
+--     args = { "start", "stop" },     -- or a function, or "files" / "dirs"
+--   })
+--
+-- Options answer a word that starts with `-`; `args` answers the rest. A
+-- missing `args` passes the operands down a tier. Runs inside the keystroke,
+-- so it may neither fork nor wait. Answers ADR-0024's handle.
+
+local provider_fields = { options = true, args = true }
+local provider_wants = { files = true, dirs = true, directories = true, commands = true }
+
+local function provider_items(list, what, name, kind)
+	local out = {}
+	if type(list) ~= "table" then
+		error("lesh.complete.provider: " .. name .. ": " .. what .. " must be a table, not " .. type(list), 3)
+	end
+	for k, v in next, list do
+		local label, description
+		if type(k) == "number" then
+			if type(v) == "string" then
+				label = v
+			elseif type(v) == "table" and type(v[1]) == "string" then
+				label, description = v[1], v[2] or v.description
+			end
+		elseif type(k) == "string" then
+			label = k
+			description = type(v) == "string" and v or nil
+		end
+		if label == nil then
+			error("lesh.complete.provider: " .. name .. ": " .. what .. " entries are strings or { label, description }", 3)
+		end
+		out[#out + 1] = { label, description, kind = kind }
+	end
+	return out
+end
+
+local function table_provider(name, spec)
+	for k in next, spec do
+		if not provider_fields[k] then
+			error("lesh.complete.provider: " .. name .. ": unknown field '" .. tostring(k)
+				.. "' (expected options, args)", 3)
+		end
+	end
+	local options = spec.options ~= nil and provider_items(spec.options, "options", name, "option") or nil
+	local args = spec.args
+	local arg_list
+	if type(args) == "string" then
+		if not provider_wants[args] then
+			error("lesh.complete.provider: " .. name .. ": args must be a list, a function, "
+				.. "'files', 'dirs' or 'commands', not '" .. args .. "'", 3)
+		end
+		arg_list = { [args == "directories" and "dirs" or args] = true }
+	elseif type(args) == "table" then
+		arg_list = provider_items(args, "args", name, nil)
+	elseif args ~= nil and type(args) ~= "function" then
+		error("lesh.complete.provider: " .. name .. ": args must be a list, a function, "
+			.. "'files', 'dirs' or 'commands', not " .. type(args), 3)
+	end
+	return function(ctx)
+		if options ~= nil and sub(ctx.prefix, 1, 1) == "-" then
+			return options
+		end
+		if type(args) == "function" then
+			return args(ctx)
+		end
+		return arg_list
+	end
+end
+
+local function complete_provider(name, spec)
+	if type(name) ~= "string" or (name ~= "*" and (not is_alias_name(name) or find(name, "/", 1, true))) then
+		error("lesh.complete.provider: " .. tostring(name) .. ": not a command name", 2)
+	end
+	local fn
+	if type(spec) == "function" then
+		fn = spec
+	elseif type(spec) == "table" then
+		fn = table_provider(name, spec)
+	else
+		error("lesh.complete.provider: " .. name .. ": expected a function or a table, not " .. type(spec), 2)
+	end
+	local file, line = caller(1)
+	local generation = api.complete_provider(name, fn, file, line)
+	if generation == nil then
+		return nil, "no line editor"
+	end
+	return setmetatable({ kind = 5, name = name, generation = generation }, handle_meta)
+end
+rawset(complete, "provider", complete_provider)
 
 -- --- lesh.lazy (#277) -----------------------------------------------------------------
 --

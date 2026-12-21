@@ -46,6 +46,7 @@ namespace lesh::lua {
 class jobs;
 class key_bindings;
 class journal;
+class completion_providers;
 
 // The prompt verbs this binding calls, handed in by the host that links them
 // (`lesh_lua` sits below `lesh_ui`, which defines them). Null until a host with
@@ -80,6 +81,10 @@ public:
 	[[nodiscard]] lesh_registry* registry() const noexcept { return _registry; }
 	// The jobs a hook or a builtin starts are scoped to its call (#261).
 	void set_jobs(jobs* owner) noexcept { _jobs = owner; }
+	// `lesh.complete.provider`'s records (#308), reached by the api verbs
+	// through here. Borrowed; the runtime owns them.
+	void set_providers(completion_providers* owner) noexcept { _providers = owner; }
+	[[nodiscard]] completion_providers* providers() const noexcept { return _providers; }
 
 	// A RELOAD (#277, reload.h). `begin_reload` marks the hooks that predate
 	// it: one of them removed while the reload runs is parked rather than
@@ -168,6 +173,7 @@ private:
 	std::uint32_t _builtin_depth = 0;
 	lesh_shell* _shell;
 	jobs* _jobs = nullptr;
+	completion_providers* _providers = nullptr;
 	// Where the current context and a reload's journal are (#277, #316).
 	key_bindings* _tasks;
 	std::size_t _reload_mark = 0;

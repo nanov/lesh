@@ -1,0 +1,101 @@
+#pragma once
+
+// `lesh.complete.provider` (#308 phase 1): a Lua function that answers Tab for
+// one command - or, under `*`, for every command nothing else answered.
+//
+// THE REGISTRY IS THE UI'S (`ui/completion_provider.h`), and this library is
+// below the UI, so it is reached through function pointers the host hands in -
+// `complete_abi`, the same shape as the prompt verbs' `prompt_abi`. The registry
+// stores a function and a record of this class's; the function turns the call
+// into a Lua one.
+//
+// A PROVIDER RUNS INSIDE THE KEYSTROKE (ADR-0024 lane 1): one protected call,
+// under the `provider` context, which may neither fork nor wait. It gets one
+// context table - `{ words, current, prefix, context, command }`, reused across
+// calls - and returns nil (pass the question to the next tier) or a list of
+// candidates: strings, or `{ label, description, kind = "..." }`, with
+// `files`, `dirs` or `commands` set to ask for those as well.
+//
+// ITS HANDLE is ADR-0024's: `:close()` unregisters it, `:alive()` answers
+// whether this registration is still the name's.
+
+#include "leshtl/heap.h"
+#include "leshtl/small_string.h"
+#include "leshtl/vector.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <string_view>
+
+struct lua_State;
+
+namespace lesh::lua {
+
+class key_bindings;
+
+// The registry's verbs, as the UI fills them in. `call` is the registry's
+// opaque per-request pointer, valid only during the provider function.
+struct complete_abi {
+	void* registry = nullptr;
+	// Registers `fn(call, userdata)` for `name` (`*` for the fallback); a null
+	// `fn` removes the registration.
+	void (*set)(void* registry, std::string_view name, bool (*fn)(void* call, void* userdata),
+	            void* userdata) = nullptr;
+	std::size_t (*word_count)(void* call) = nullptr;
+	std::string_view (*word)(void* call, std::size_t at) = nullptr;
+	std::size_t (*current)(void* call) = nullptr;
+	std::string_view (*context)(void* call) = nullptr;
+	// A candidate. `kind` is a LESH_PAGER_* kind with a LESH_PAGER_ORIGIN_*
+	// in bits 16-23, as `lesh_pager_add` takes it.
+	void (*add)(void* call, std::string_view label, std::string_view description,
+	            std::uint32_t kind) = nullptr;
+	// 0 the files of the word's directory, 1 only its directories, 2 command
+	// names.
+	void (*want)(void* call, std::uint32_t what) = nullptr;
+};
+
+class completion_providers {
+public:
+	completion_providers(lua_State* L, key_bindings& tasks) noexcept;
+	~completion_providers();
+	LESH_TL_CLASS_HEAP
+
+	completion_providers(const completion_providers&) = delete;
+	completion_providers& operator=(const completion_providers&) = delete;
+
+	// The registry's verbs; null - a unit test with no session, a config
+	// check - means `add` answers "no line editor". Attaching registers every
+	// live record with the new registry.
+	void attach(const complete_abi* abi) noexcept;
+
+	// `lesh.api.complete_provider(name, fn, file, line)`: LESH_OK with
+	// `generation` naming this registration, or LESH_ERR_NOTFOUND with no
+	// registry to register in.
+	std::int32_t add(lua_State* L, std::string_view name, int fn_index, std::string_view file,
+	                 std::uint32_t line, std::uint32_t& generation);
+	// A handle's `close`: LESH_ERR_NOTFOUND unless `generation` is still the
+	// name's live registration.
+	std::int32_t remove(std::string_view name, std::uint32_t generation) noexcept;
+	[[nodiscard]] bool live(std::string_view name, std::uint32_t generation) const noexcept;
+
+	// How many times `name`'s provider raised, for the tests.
+	[[nodiscard]] std::uint64_t errors(std::string_view name) const noexcept;
+
+	struct record;
+
+private:
+	static bool on_complete(void* call, void* record);
+	[[nodiscard]] record* find(std::string_view name) const noexcept;
+
+	lua_State* _L;
+	lua_State* _lane = nullptr;
+	int _lane_ref = -2;  // LUA_NOREF
+	int _ctx_ref = -2;
+	int _words_ref = -2;
+	std::size_t _words_length = 0;
+	key_bindings* _tasks;
+	const complete_abi* _abi = nullptr;
+	tl::vector<tl::unique<record>> _records;
+};
+
+} // namespace lesh::lua
