@@ -45,6 +45,7 @@ struct fixture {
 		facts.history = 42;
 		facts.shlvl = 2;
 		facts.lineno = 7;
+		facts.file_line = 7;
 		facts.columns = 80;
 	}
 

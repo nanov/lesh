@@ -261,7 +261,9 @@ TEST_F(ExecutorArray, TheStatusIsTheLastCommandSubstitutions) {
 }
 
 TEST_F(ExecutorArray, ATraceSpellsTheListAsZshDoes) {
-	EXPECT_EQ(capture("set -x; f=(a b); f+=c; set +x", "2"), "+ f=( a b )\n+ f+=c\n+ set +x\n");
+	// zsh ends a line of assignments alone with a space.
+	EXPECT_EQ(capture("PS4='+ '; set -x; f=(a b); f+=c; set +x", "2"),
+	          "+ f=( a b ) \n+ f+=c \n+ set +x\n");
 }
 
 TEST_F(ExecutorArray, AnArrayAssignmentCannotPrefixACommand) {
@@ -842,7 +844,7 @@ TEST_F(ExecutorArray, ARefusedElementWriteIsAnAssignmentError) {
 	ASSERT_EQ(run("f=(a b)"), 0);
 	// zsh's error abort, status 1, under errorabort (#394); 2 without it.
 	EXPECT_EQ(run("f[0]=z 2>/dev/null"), 1);
-	EXPECT_EQ(run("f[2]+=(x) 2>/dev/null"), 1);
+	EXPECT_EQ(run("s=x; s[1]+=(y) 2>/dev/null"), 1) << "a list into a scalar";
 	EXPECT_EQ(elements_of(state, "f"), (strings{"a", "b"}));
 	state.install_emulation({emulation::sh, true});
 	EXPECT_EQ(run("f[-9]=z 2>/dev/null"), 2);
@@ -850,6 +852,6 @@ TEST_F(ExecutorArray, ARefusedElementWriteIsAnAssignmentError) {
 }
 
 TEST_F(ExecutorArray, AnElementWriteIsTraced) {
-	EXPECT_EQ(capture("f=(a b); set -x; f[2]=x; f[3]=(y z); set +x", "2"),
-	          "+ f[2]=x\n+ f[3]=( y z )\n+ set +x\n");
+	EXPECT_EQ(capture("PS4='+ '; f=(a b); set -x; f[2]=x; f[3]=(y z); set +x", "2"),
+	          "+ f[2]=x \n+ f[3]=( y z ) \n+ set +x\n");
 }

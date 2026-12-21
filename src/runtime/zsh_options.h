@@ -305,6 +305,7 @@ enum class opt : uint8_t {
 	clobberempty,         // under noclobber, `>` may still truncate an empty file
 	shnullcmd,            // a command of only redirections is `:`, not $NULLCMD
 	kshzerosubscript,     // subscript 0 is the first element, not nothing
+	globassign,           // an assignment's value is globbed (#395)
 	count_,
 };
 inline constexpr std::array<std::string_view, static_cast<size_t>(opt::count_)> kOptNames = {
@@ -318,7 +319,7 @@ inline constexpr std::array<std::string_view, static_cast<size_t>(opt::count_)> 
 	"pushdminus", "pushdsilent", "pushdtohome", "globdots", "markdirs", "numericglobsort",
 	"errreturn", "printexitvalue", "appendcreate", "braceccl", "rcexpandparam", "rcquotes",
 	"aliases", "localloops", "posixtraps", "extendedglob", "kshglob", "bareglobqual",
-	"badpattern", "clobberempty", "shnullcmd", "kshzerosubscript",
+	"badpattern", "clobberempty", "shnullcmd", "kshzerosubscript", "globassign",
 };
 static_assert(kOptNames.size() <= 64);
 static_assert(std::all_of(kOptNames.begin(), kOptNames.end(),

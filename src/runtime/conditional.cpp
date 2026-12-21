@@ -195,6 +195,17 @@ int tree_walking_executor::condition_unary(const tree& t, const node& self, expa
 	std::string_view operand;
 	if (!condition_operand(t, t.child_of(self, 0), ex, scratch, operand))
 		return kExpansionError;
+	if (_cond_trace != nullptr) [[unlikely]] {
+		// A lone operand is `-n` in zsh's trace, as in its parse.
+		const syntax::token& written = t.token_at(self.first_token);
+		const std::string_view name = t.text_of_token(written);
+		_cond_trace->append(name.starts_with('-') && t[t.child_of(self, 0)].first_token != self.first_token
+		                        ? name
+		                        : std::string_view{"-n"});
+		_cond_trace->push_back(' ');
+		put_trace_word(*_cond_trace, operand);
+		_cond_trace->push_back(' ');
+	}
 	const auto truth = [](bool b) { return b ? 0 : 1; };
 
 	switch (op) {
@@ -428,6 +439,8 @@ int tree_walking_executor::condition_binary(const tree& t, const node& self, exp
 		return kExpansionError;
 	if (!condition_operand(t, t.child_of(self, 1), ex, scratch, right))
 		return kExpansionError;
+	if (_cond_trace != nullptr) [[unlikely]]
+		trace_condition_binary(t, self, left, right);
 	const auto truth = [](bool b) { return b ? 0 : 1; };
 	switch (op) {
 		case cond_op::str_eq: return condition_match(right, left);
@@ -471,6 +484,8 @@ int tree_walking_executor::condition(const tree& t, node_index n, expander& ex,
 		case node_kind::cond_unary:  return condition_unary(t, self, ex, scratch);
 		case node_kind::cond_binary: return condition_binary(t, self, ex, scratch);
 		case node_kind::cond_not: {
+			if (_cond_trace != nullptr) [[unlikely]]
+				_cond_trace->append("! ");
 			const int s = condition(t, t.child_of(self, 0), ex, scratch);
 			return s > 1 ? s : 1 - s;
 		}
@@ -480,8 +495,11 @@ int tree_walking_executor::condition(const tree& t, node_index n, expander& ex,
 			// that is not false.
 			const int keep_going = self.kind == node_kind::cond_and ? 0 : 1;
 			int s = keep_going;
-			for (uint32_t i = 0; i < self.children_count && s == keep_going; ++i)
+			for (uint32_t i = 0; i < self.children_count && s == keep_going; ++i) {
+				if (i != 0 && _cond_trace != nullptr) [[unlikely]]
+					_cond_trace->append(keep_going == 0 ? "&& " : "|| ");
 				s = condition(t, t.child_of(self, i), ex, scratch);
+			}
 			return s;
 		}
 		default:
@@ -495,7 +513,50 @@ int tree_walking_executor::run_conditional(const tree& t, node_index n) {
 		return 2;
 	expander ex = make_expander(false);
 	tl::arena_array<std::string_view> scratch{_pool, 2};
-	return condition(t, t.child_of(self, 0), ex, scratch);
+	if (!_state.opts().trace) [[likely]]
+		return condition(t, t.child_of(self, 0), ex, scratch);
+	// `set -x`: what was evaluated, as zsh writes it - `[[ -n a ]]` for
+	// `[[ -n a || -z b ]]`, the parentheses gone (#395).
+	tl::string traced{"[[ "};
+	tl::string* const outer = _cond_trace;
+	_cond_trace = &traced;
+	const int status = condition(t, t.child_of(self, 0), ex, scratch);
+	_cond_trace = outer;
+	tl::string line;
+	trace_prefix(line);
+	line.append(traced.view());
+	line.append("]]\n");
+	write_trace(line.view());
+	return status;
+}
+
+// One binary test of a traced `[[ ]]`: the left operand quoted, the operator as
+// written, and a pattern as the matcher reads it.
+void tree_walking_executor::trace_condition_binary(const tree& t, const node& self,
+                                                   std::string_view left, std::string_view right) {
+	const auto op = static_cast<cond_op>(self.aux);
+	put_trace_word(*_cond_trace, left);
+	_cond_trace->push_back(' ');
+	_cond_trace->append(t.text_of_token(t.token_at(t[t.child_of(self, 0)].last_token + 1)));
+	_cond_trace->push_back(' ');
+	if (op == cond_op::str_eq || op == cond_op::str_ne) {
+		// The pattern holds a quoted pattern character escaped already; a
+		// literal the shell would read otherwise - a space, a quote, `$` - is
+		// escaped as zsh shows it: `f\ x*` for `'f x'*`.
+		for (size_t i = 0; i < right.size(); ++i) {
+			const char c = right[i];
+			if (c == '\\' && i + 1 < right.size()) {
+				_cond_trace->push_back(c);
+				_cond_trace->push_back(right[++i]);
+				continue;
+			}
+			if (std::strchr(" \t\n'\"$;&{}=`", c) != nullptr)
+				_cond_trace->push_back('\\');
+			_cond_trace->push_back(c);
+		}
+	} else
+		put_trace_word(*_cond_trace, right);
+	_cond_trace->push_back(' ');
 }
 
 } // namespace lesh::runtime

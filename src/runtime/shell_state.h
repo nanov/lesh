@@ -769,6 +769,11 @@ public:
 		_positional.push(argv_count(argv),
 		                 [argv](size_t i) { return std::string_view{argv[i]}; });
 	}
+	// A dot script's arguments. Its own form, so the argv one keeps a single
+	// caller, the function call, and stays inlined there.
+	void push_positional(std::span<const std::string_view> args) {
+		_positional.push(args.size(), [args](size_t i) { return args[i]; });
+	}
 	void pop_positional() noexcept { _positional.pop(); }
 	// Frames on the positional stack: 1 at the top level, one more per call.
 	[[nodiscard]] size_t positional_depth() const noexcept { return _positional.depth(); }
@@ -897,6 +902,15 @@ public:
 	struct zsh_frame {
 		std::string_view name; // empty: origin_file()
 		uint32_t line_base = 0;
+		// One more than the line a function whose body is not `{ }` reports:
+		// its caller's, since zsh sets no line of its own for `f() g`
+		// (E02xtrace's `+f:4> g`). Zero for every other frame, and set only
+		// when the call is traced (#395).
+		uint32_t fixed_line = 0;
+		// The line zsh's `%i` says for `line`, a line of the source.
+		[[nodiscard]] uint32_t relative(uint32_t line) const noexcept {
+			return fixed_line != 0 ? fixed_line - 1 : line > line_base ? line - line_base : 0;
+		}
 	};
 	[[nodiscard]] zsh_frame zsh_frame_now() const noexcept { return _zsh_frame; }
 

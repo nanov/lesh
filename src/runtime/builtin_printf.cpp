@@ -69,6 +69,7 @@
 #include "runtime/shell_state.h"
 #include "substrate/args.h"
 #include "substrate/char_utils.h"
+#include "substrate/grapheme.h"
 #include "substrate/numeric.h"
 
 #include <cerrno>
@@ -546,9 +547,17 @@ const char* put_simple(engine& e, const char* f, sink& out) {
 	if (conversion == 's' && (!zero || e.zsh)) {
 		const char* text = e.take();
 		std::string_view bytes{text != nullptr ? text : ""};
-		if (precise && bytes.size() > precision)
+		// zsh counts both in characters: `%4.3s` of `főobar` is ` főo`.
+		size_t length = bytes.size();
+		if (e.zsh && grapheme::ascii_prefix(bytes) != bytes.size()) [[unlikely]] {
+			if (precise)
+				bytes = bytes.substr(0, grapheme::advance_characters(bytes, 0, precision));
+			length = grapheme::characters(bytes);
+		} else if (precise && bytes.size() > precision) {
 			bytes = bytes.substr(0, precision);
-		const size_t pad = width > bytes.size() ? width - bytes.size() : 0;
+			length = precision;
+		}
+		const size_t pad = width > length ? width - length : 0;
 		if (!left)
 			put_fill(out, ' ', pad);
 		out.put(bytes);
@@ -793,8 +802,10 @@ pass run_format(engine& e, const char* format, sink& out) {
 				if (e.zsh) {
 					scratch& s = buffers();
 					s.bytes.clear();
+					// A missing argument is nothing, not the `''` of an empty one.
 					const char* text = argument();
-					quote_q(text != nullptr ? text : "", s.bytes);
+					if (text != nullptr)
+						quote_q(text, s.bytes);
 					spec.data()[spec.size() - 1] = 's';
 					formatted = out.format(spec.c_str(), stars, count, s.bytes.c_str());
 					break;

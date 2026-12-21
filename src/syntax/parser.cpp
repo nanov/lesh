@@ -98,6 +98,26 @@ assignment_head classify_head(std::string_view text) noexcept {
 	return head;
 }
 
+// zsh's `2=x` and `3+=y`, which set a positional parameter: digits, then `=`
+// or `+=`. No list and no subscript.
+assignment_head classify_positional(std::string_view text) noexcept {
+	assignment_head head;
+	if (text.empty() || text[0] < '1' || text[0] > '9')
+		return head;
+	size_t i = 1;
+	while (i < text.size() && text[i] >= '0' && text[i] <= '9')
+		++i;
+	if (i < text.size() && text[i] == '+') {
+		head.flags |= extended_append;
+		head.extended = true;
+		++i;
+	}
+	if (i >= text.size() || text[i] != '=')
+		return {};
+	head.assignment = true;
+	return head;
+}
+
 // Reserved words are recognised by POSITION, not lexically. `if` is a keyword in
 // command position and an ordinary argument elsewhere - `echo if` prints `if`.
 // The lexer deliberately has no reserved-word token kind (#9); this is where the
@@ -1882,11 +1902,27 @@ private:
 		accept_keyword();  // `function`
 		_plain_word_position = false;
 		parse_error defect = parse_error::none;
+		// zsh's options: `-T` defines it traced, `--` ends them, so
+		// `function -- -T { }` is a function named `-T`.
+		uint32_t traced = 0;
+		if (_zsh_grammar) [[unlikely]] {
+			while (peek().kind == token_kind::word && peek_reserved() == reserved::none) {
+				const std::string_view option = text_of_token(_index);
+				if (option == "-T") {
+					traced = kFunctionTraced;
+					advance();
+					continue;
+				}
+				if (option == "--")
+					advance();
+				break;
+			}
+		}
 		uint32_t name_token = _index;
 		// `function { body } args`: zsh's anonymous function.
 		if (_zsh_grammar && peek_reserved() == reserved::kw_lbrace) [[unlikely]] {
 			_scratch.truncate(mark);
-			return parse_anonymous_function(first, 0);
+			return parse_anonymous_function(first, 0, traced);
 		}
 		if (peek().kind == token_kind::word && peek_reserved() == reserved::none)
 			name_token = advance();
@@ -1911,7 +1947,7 @@ private:
 		n.error = defect;
 		n.first_token = first;
 		n.last_token = _index > first ? _index - 1 : first;
-		n.aux = name_token;
+		n.aux = name_token | traced;
 		commit_children(n, mark);
 		return _tree.add_node(n);
 	}
@@ -1936,7 +1972,8 @@ private:
 
 	// zsh's anonymous function: `skip` tokens (`(` and `)`), the body, then
 	// the words and redirections of its call, read as a simple command's.
-	[[gnu::noinline]] node_index parse_anonymous_function(uint32_t first, int skip) noexcept {
+	[[gnu::noinline]] node_index parse_anonymous_function(uint32_t first, int skip,
+	                                                      uint32_t traced = 0) noexcept {
 		const uint32_t mark = mark_scratch();
 		for (int i = 0; i < skip; ++i)
 			advance();
@@ -1962,7 +1999,7 @@ private:
 		n.kind = node_kind::function_definition;
 		n.first_token = first;
 		n.last_token = _index > first ? _index - 1 : first;
-		n.aux = first | kFunctionAnonymous;
+		n.aux = first | kFunctionAnonymous | traced;
 		commit_children(n, mark);
 		return _tree.add_node(n);
 	}
@@ -2625,7 +2662,9 @@ private:
 					// One read of the word answers both: a plain assignment, an
 					// assignment POSIX has no spelling for (#283), or the command
 					// name. After the name `f+=x` is an argument like any other.
-					const assignment_head head = classify_head(text_of_token(at));
+					assignment_head head = classify_head(text_of_token(at));
+					if (!head.assignment && _zsh_grammar) [[unlikely]]
+						head = classify_positional(text_of_token(at));
 					if (head.list_capable && peek().kind == token_kind::lparen &&
 					    (peek().flags & flag_preceded_by_blank) == 0) [[unlikely]] {
 						_scratch.push(parse_array_list(at, head.flags));

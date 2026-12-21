@@ -60,6 +60,8 @@ void shell_state::close_parent_fds() noexcept {
 
 namespace {
 
+constexpr std::string_view kZshPs4 = "+%N:%i> ";
+
 // This process's own executable path. There is no portable call for it: macOS has
 // _NSGetExecutablePath, Linux has /proc/self/exe. The alternative - trusting
 // argv[0] - is wrong the moment the shell is found on PATH.
@@ -114,6 +116,8 @@ tl::string resolve_own_path() {
 thread_local const char* t_refusal = nullptr;
 // element_target's refusal of a scalar, compared by address.
 constexpr const char* kScalarRefusal = "subscript assignment to a scalar is not supported";
+// An odd list for a hash, which zsh words without the name.
+constexpr const char* kOddPairs = "bad set of key/value pairs for associative array";
 // A refusal that names the value (#262), worded into storage that outlives the
 // call so `report_readonly` can print it.
 thread_local tl::string t_refusal_text;
@@ -333,7 +337,9 @@ shell_state::shell_state() {
 	// default to be overridden.
 	_vars.insert_or_assign("PS1", variable{"$ ", false});
 	_vars.insert_or_assign("PS2", variable{"> ", false});
-	_vars.insert_or_assign("PS4", variable{"+ ", false});
+	// zsh's PS4 names the function and its line, `+%N:%i> `; the sh, ksh and
+	// bash presets put POSIX's back (untie_specials).
+	_vars.insert_or_assign("PS4", variable{kZshPs4, false});
 	// zsh's PROMPT, PROMPT2 and PROMPT4 are PS1, PS2 and PS4 by other names
 	// (prompt_partner), which the sh, ksh and bash presets take away again. An
 	// inherited PROMPT names the prompt, as it does in zsh.
@@ -1679,6 +1685,8 @@ void shell_state::report_readonly(std::string_view who, std::string_view name) {
 		if (t_readonly_reported)
 			report_zsh({}, "read-only variable: %.*s", static_cast<int>(name.size()),
 			           name.data());
+		else if (why == kOddPairs)
+			report_zsh(who, "%s", why);
 		else
 			report_zsh(who, "%.*s: %s", static_cast<int>(name.size()), name.data(), why);
 		return;
@@ -2657,7 +2665,7 @@ bool shell_state::fill_hash(variable& v, std::span<const std::string_view> pairs
 	// zsh refuses an odd list; bash gives the last key an empty value.
 	const bool odd = (pairs.size() & 1) != 0;
 	if (odd && !_options.on(zsh_opt::opt::basharrays)) {
-		t_refusal = "bad set of key/value pairs for associative array";
+		t_refusal = kOddPairs;
 		return false;
 	}
 	hash_storage& h = *storage_of(v).hash;
@@ -3520,9 +3528,13 @@ void shell_state::untie_specials() noexcept {
 	                                    {"PS2", "> "}, {"PS4", "+ "}}) {
 		std::string_view zsh;
 		(void)write_hooks::prompt_partner(posix, zsh);
+		const auto p = _vars.find(posix);
+		if (p == nullptr)
+			continue;
 		if (const auto v = _vars.find(zsh); v != nullptr && v->exported)
-			if (const auto p = _vars.find(posix); p != nullptr)
-				p->value = seeded;
+			p->value = seeded;
+		else if (posix == "PS4" && p->value.view() == kZshPs4)
+			p->value = seeded;
 	}
 	// The arrays tie_specials made: under sh, ksh and bash they are no names.
 	for (const auto& p : write_hooks::kSpecialTies) {

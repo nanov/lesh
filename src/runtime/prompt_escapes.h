@@ -48,12 +48,13 @@ struct prompt_facts {
 	std::string_view user;     // %n
 	std::string_view host;     // %m %M
 	std::string_view tty;      // %l %y: ttyname(0); empty but non-null is "no tty"
-	std::string_view script;   // %N: $0, a function's name inside one
+	std::string_view script;   // %N: $0, a function's name, `(eval)`, a dot script
 	std::string_view file;     // %x: the file the running code came from
 	int status = 0;            // %? and %(?..)
 	std::size_t jobs = 0;      // %j and %(j..)
 	std::int64_t shlvl = 0;    // %L and %(L..)
-	std::int64_t lineno = 0;   // %i %I
+	std::int64_t lineno = 0;   // %i: counted from a function's definition, as zsh does
+	std::int64_t file_line = 0; // %I: the line in the file %x names
 	std::uint64_t history = 0; // %h %! and PROMPT_BANG's `!`
 	std::int64_t seconds = 0;  // %(S..)
 	std::int64_t columns = 80; // %(-Nl..)

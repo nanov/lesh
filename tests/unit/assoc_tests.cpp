@@ -345,7 +345,8 @@ TEST_F(ExecutorHash, TheFlagsChooseKeysValuesOrBoth) {
 }
 
 TEST_F(ExecutorHash, ATraceSpellsTheKeyAsItLanded) {
-	EXPECT_EQ(capture("typeset -A h; k=x; set -x; h[$k]=v; set +x", "2"), "+ h[x]=v\n+ set +x\n");
+	EXPECT_EQ(capture("PS4='+ '; typeset -A h; k=x; set -x; h[$k]=v; set +x", "2"),
+	          "+ h[x]=v \n+ set +x\n");
 }
 
 TEST_F(ExecutorHash, UnsetTakesOneKeyAsWritten) {

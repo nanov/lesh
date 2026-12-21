@@ -462,7 +462,7 @@ TEST_F(OptionsTest, APipelineThatEnablesPipefailDoesNotAffectItself) {
 }
 
 TEST_F(OptionsTest, XtraceWritesTheExpandedCommandToStandardError) {
-	EXPECT_EQ(capture_stderr("set -x; foo=bar; echo $foo > /dev/null"),
+	EXPECT_EQ(capture_stderr("PS4='+ '; set -x; foo=bar; echo $foo > /dev/null"),
 	          "+ foo=bar\n+ echo bar\n")
 		<< "the trace shows what runs, not the source text";
 }

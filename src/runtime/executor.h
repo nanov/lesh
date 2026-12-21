@@ -104,6 +104,9 @@ public:
 // Records when the shell began, for zsh's bare `time` (job_keywords.cpp).
 void note_shell_started() noexcept;
 
+// One word of a `set -x` line, quoted as zsh's and bash's xtrace quote it.
+void put_trace_word(tl::string& out, std::string_view word);
+
 class tree_walking_executor final : public executor, private shell_state::hook_runner {
 public:
 	// Installs itself as the state's hook runner (#368) for as long as it
@@ -434,6 +437,8 @@ private:
 	// `[[ ... ]]` (#320), in conditional.cpp. Each helper answers 0 for true, 1
 	// for false and anything else for an error that ends the evaluation.
 	int run_conditional(const syntax::tree& t, syntax::node_index n);
+	void trace_condition_binary(const syntax::tree& t, const syntax::node& self,
+	                            std::string_view left, std::string_view right);
 	int condition(const syntax::tree& t, syntax::node_index n, expander& ex,
 	              tl::arena_array<std::string_view>& scratch);
 	int condition_unary(const syntax::tree& t, const syntax::node& self, expander& ex,
@@ -468,6 +473,10 @@ private:
 	// could have changed the table (#326); nullptr looks it up here.
 	bool try_run_function(const syntax::tree& t, tl::arena_array<char*>& argv, int& status,
 	                      const shell_state::function_definition* known = nullptr);
+	void enter_flagged_function(const shell_state::function_definition& target, const char* name,
+	                            uint32_t& caller_sticky, bool& sticky, int& caller_trace);
+	[[nodiscard]] uint32_t traced_fixed_line(const shell_state::function_definition& target) const;
+	void report_funcnest(const char* name) const;
 	bool consume_loop_flow(bool& should_break);
 	// Parses and runs source in this environment. Used by `eval`, `.` and a trap
 	// body.
@@ -687,6 +696,10 @@ private:
 	// One `set -x` trace line: the expanded PS4, then the command as it will run.
 	void trace_command(const tl::arena_array<std::string_view>& prefix,
 	                   char* const* argv);
+	// The expanded PS4 a trace line starts with, appended to `line`.
+	void trace_prefix(tl::string& line);
+	// A whole trace line, onto `_xtrace_fd`.
+	void write_trace(std::string_view line);
 
 	// True when a failing command must exit the shell rather than merely end a list.
 	[[nodiscard]] bool errexit_fires(int status) const noexcept {
@@ -737,7 +750,8 @@ private:
 	// Finds and runs a dot script, `.`'s whole job. False when the script could not
 	// be found or read, having reported it: the caller decides what that costs, the
 	// answer being different for an interactive shell and for `command .`.
-	bool run_dot_script(std::string_view operand, int& status);
+	bool run_dot_script(std::string_view operand, int& status, char* const* args = nullptr,
+	                    bool here_first = false);
 	// The pathname $PATH gives for a dot script. Separate from search_path_for
 	// because a dot script need only be READABLE - see the definition.
 	[[nodiscard]] bool search_path_for_dot(std::string_view name,
@@ -835,6 +849,25 @@ private:
 	// One extended assignment (#283) - `f=(...)`, `f+=(...)`, `f+=x` - expanded
 	// and applied, its trace text pushed to `traced`. False when it was refused,
 	// having reported why; an expansion error sets _expansion_error instead.
+	[[nodiscard]] bool refuse_element_append(std::string_view name, bool list);
+	[[nodiscard]] int glob_assignment(std::string_view text, tl::arena_blocks& blocks,
+	                                  tl::arena_array<std::string_view>& traced);
+	[[nodiscard]] bool insert_elements(std::string_view name, int64_t at,
+	                                   std::span<const std::string_view> with);
+	[[nodiscard]] bool apply_whole_assignment(const syntax::tree& t, syntax::node_index n,
+	                                          std::string_view head, std::string_view name,
+	                                          size_t eq, expander& ex, tl::arena_blocks& blocks,
+	                                          tl::arena_array<std::string_view>& traced);
+	// zsh's `2=x` and `3+=y`: a positional parameter by its number (#395). Only
+	// zsh's grammar reads such a word as an assignment.
+	[[nodiscard]] static bool is_positional_name(std::string_view name) noexcept {
+		return !name.empty() && static_cast<unsigned char>(name[0] - '1') < 9;
+	}
+	[[nodiscard]] bool assign_positional(std::string_view name, std::string_view value,
+	                                     bool append);
+	[[nodiscard]] std::string_view traced_list(std::string_view head,
+	                                           std::span<const std::string_view> values,
+	                                           tl::arena_blocks& blocks, bool list = true);
 	[[nodiscard]] bool apply_extended_assignment(const syntax::tree& t, syntax::node_index n,
 	                                             tl::arena_blocks& blocks,
 	                                             tl::arena_array<std::string_view>& traced);
@@ -1255,6 +1288,14 @@ private:
 	// `if`, the loop or the function call it travels out of does not fail again.
 	// That one bit, alone, does cross a function call.
 	uint8_t _status_tested = 0;
+	// `set -x`'s line for the `[[ ]]` being evaluated: what each operand and
+	// operator evaluated said, as zsh traces it (#395). Null when not tracing.
+	tl::string* _cond_trace = nullptr;
+	// Where `set -x` writes: stderr, or the stderr an `eval` or `.` was handed
+	// before its own redirections moved fd 2 (#395).
+	int _xtrace_fd = STDERR_FILENO;
+	// The trace on is `functions -T`'s, which a named function's call turns off.
+	bool _local_trace = false;
 	static constexpr uint8_t kTested = 1;
 	static constexpr uint8_t kZerrDone = 2;
 	// Set when the expansion of the command being run failed fatally. Cleared at
