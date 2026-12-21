@@ -114,12 +114,12 @@ public:
 		std::size_t to = end < text.size() ? end : text.size();
 		if (to <= from)
 			return;
-		if (from > 0 && from < text.size()) {
+		if (from > 0 && from < text.size() && !ascii_boundary(text, from)) {
 			const std::size_t back = grapheme::prev_boundary(text, from);
 			if (grapheme::next_boundary(text, back) != from)
 				from = back;
 		}
-		if (to < text.size()) {
+		if (to < text.size() && !ascii_boundary(text, to)) {
 			const std::size_t back = grapheme::prev_boundary(text, to);
 			const std::size_t forward = grapheme::next_boundary(text, back);
 			if (forward != to)
@@ -135,6 +135,14 @@ public:
 		}
 		_spans.push_back(panel_span{static_cast<std::uint32_t>(from), static_cast<std::uint32_t>(to)});
 		++cell.span_count;
+	}
+
+	// Between two ASCII bytes there is always a cluster boundary but CR LF's
+	// (UAX #29 GB3): the common case, answered without the segmenter.
+	[[nodiscard]] static bool ascii_boundary(std::string_view text, std::size_t at) noexcept {
+		const auto before = static_cast<unsigned char>(text[at - 1]);
+		const auto after = static_cast<unsigned char>(text[at]);
+		return before < 0x80 && after < 0x80 && !(before == '\r' && after == '\n');
 	}
 
 	[[nodiscard]] std::size_t row_count() const noexcept { return _row_count; }
@@ -155,6 +163,28 @@ private:
 	tl::vector<panel_cell> _cells;
 	std::size_t _cell_count = 0;
 	tl::vector<panel_span> _spans;
+};
+
+// AN OPEN'S OPTION SET (ADR-0023 section 6): what one action opening a panel
+// sets for that open, over the definition's defaults. A typed struct read by
+// field load, `completion_settings`' pattern; the open copies it into the
+// panel's state, so a later key reads one struct.
+//
+// STEP 4 HOLDS WHAT CTRL-R USES (#381): ten rows (B9), the query on the edit
+// line (B7) and the source's first filter, which for history is global. The
+// in-panel query, columns, reverse, numbers and the initial-query modes are
+// step 5's, with `history_up`.
+struct panel_options {
+	// Rows of list the panel shows at most; the band is also held to half the
+	// screen, so a short terminal shows fewer.
+	std::uint16_t height = 10;
+	// The query on the edit line, where the terminal cursor stays. False - the
+	// query inside the panel - is refused at the open until step 5.
+	bool input_on_line = true;
+	// The filter the list opens on; the host wraps it into its source's range.
+	std::uint32_t filter = 0;
+
+	friend bool operator==(const panel_options&, const panel_options&) noexcept = default;
 };
 
 // One open panel, the input half.

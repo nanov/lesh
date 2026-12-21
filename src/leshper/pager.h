@@ -303,50 +303,17 @@ struct pager_decision {
                                           bool fold_case = false);
 
 // ---------------------------------------------------------------------------
-// The picker's picture (#251): the same surface, one column, a header row.
-//
-// THE PAGER'S RENDERING, ANOTHER SHAPE. The completion grid is many short names
-// across the screen; a history search is a few long lines, best first, each with
-// the matched spans picked out, which is a single column - fish's history pager
-// draws exactly that through the pager it completes with. What is shared is
-// what makes both the same widget: a surface of the picker's own composited
-// under the edit line by `lay_out`, `pager_row_budget`'s half-the-screen rule,
-// and the reverse-video selection bar the whole row wide. What is new is the
-// header row - the host's word for the filter and where the selection is in the
-// list - and the match pens.
+// The picker's window (#251). Its picture is the `history` and `directories`
+// panels' since ADR-0023 step 4 (#381), drawn by the panel core: a header row
+// with the host's word for the filter and where the selection is, then one
+// column of entries, the selection a reverse-video bar the whole row wide.
 // ---------------------------------------------------------------------------
 
-// Rows of MATCHES a picker shows on a terminal `rows` tall: ten, fewer when half
-// the screen less the header cannot hold ten, and ten for an unknown size (a
-// test's state, before any resize), which is what the window is asked at.
-[[nodiscard]] std::uint16_t picker_visible_rows(std::uint16_t rows) noexcept;
-
-struct picker_pens {
-	style header{style{color::of_default(), color::of_default(), attribute::dim}};
-	style entry{};
-	style selected{style{color::of_default(), color::of_default(), attribute::reverse}};
-	// A matched span: bold and underlined, which survives reverse video on the
-	// selected row and needs no colour - the floor's own attributes (#97).
-	attribute match = attribute::bold | attribute::underline;
-
-	friend bool operator==(const picker_pens&, const picker_pens&) noexcept = default;
-};
-
-// The picture: a header row, then the window's rows from the top, at most
-// `max_rows` rows in all and as wide as the terminal. Empty for a closed picker
-// or a budget of no rows.
-//
-// A row is ONE line on screen whatever its entry holds: a newline in a
-// multi-line entry is drawn as `↵`, a tab as a space, and anything past the
-// right edge is clipped - the whole entry is what an accept takes, not what fits.
-[[nodiscard]] surface render_picker(
-	cluster_pool& pool, const picker_state& picker, std::uint16_t columns,
-	std::uint16_t max_rows, const picker_pens& pens = {},
-	const grapheme::width_policy& policy = grapheme::default_width_policy);
-
-// Into a surface the caller keeps, as `render_pager`'s second overload (#293).
-void render_picker(surface& into, cluster_pool& pool, const picker_state& picker,
-                   std::uint16_t columns, std::uint16_t max_rows, const picker_pens& pens = {},
-                   const grapheme::width_policy& policy = grapheme::default_width_policy);
+// Rows of MATCHES a picker shows on a terminal `rows` tall: `height` (the
+// open's option, ten by default), fewer when half the screen less the header
+// cannot hold that many, and `height` for an unknown size (a test's state,
+// before any resize), which is what the window is asked at.
+[[nodiscard]] std::uint16_t picker_visible_rows(std::uint16_t rows,
+                                                std::uint16_t height = 10) noexcept;
 
 } // namespace lesh::leshper

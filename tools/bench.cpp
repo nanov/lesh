@@ -40,6 +40,7 @@
 #include "ui/editor_host.h"
 #include "ui/prompt/abi.h"
 #include "ui/prompt/prompt.h"
+#include "ui/history/store.h"
 #include "ui/history_search.h"
 #include "ui/loop.h"
 #include "ui/reactor_call.h"
@@ -602,6 +603,97 @@ void bench_menu(std::string_view only) {
 		menu_row("popup (Down/Up + render)", leshper::complete_menu::popup);
 }
 
+// CTRL-R AND THE FIRST UP (#251, #378, #381 step 4), on a 100k-entry history
+// through the session's own host, each one `step` and one `render` on an 80x40
+// screen. `open` is Ctrl-R and Esc, alternating - the open takes the index's
+// snapshot, so it is the human-rate cost; `move` is Down and Up inside the
+// window, which asks the host nothing, so it is the picker's own dispatch and
+// paint; `key` is a letter typed and erased in an open Ctrl-R, the
+// per-keystroke filter, window and repaint; `first Up` is Up with `make` typed,
+// the walk opened over the kept index, then the line put back.
+void bench_picker(std::string_view only) {
+	std::printf("\nCtrl-R and first Up (100k entries, step + render, ns per op, median of 5)\n");
+	ui::history::store storage;   // memory-only: nothing to open
+	for (int at = 0; at < 100000; ++at) {
+		const std::string cmd = (at % 7 == 0 ? "git status --short " : "make test ")
+		                        + std::to_string(at);
+		(void)storage.add(cmd, "/tmp", false);
+	}
+	ui::editor_host host;
+	host.set_history(&storage);
+	const auto row = [&](const char* name, std::size_t iterations, auto&& set, auto&& one) {
+		driven_loop driver;
+		ui::event_loop loop{driver.fds(), driver.options};
+		loop.enter_read();
+		leshper::state& s = loop.editor();
+		s.columns = 80;
+		s.rows = 40;
+		leshper::context_of(s).actions().host = &host;
+		set(s);
+		const auto timed = [&] {
+			one(s);
+			loop.render();
+		};
+		for (int i = 0; i < 20; ++i)
+			timed();
+		std::printf("  %-40s %12.1f ns\n", name, median_ns(iterations, timed));
+	};
+	const auto press = [](leshper::state& s, char32_t key) {
+		(void)leshper::step(s, leshper::event{leshper::key_event::of(key)});
+	};
+	if (only.empty() || only == "open") {
+		bool open = true;
+		row("Ctrl-R open / Esc (+ render)", 2000, [](leshper::state&) {},
+		    [&](leshper::state& s) {
+			    press(s, open ? 0x12 : 0x1B);
+			    open = !open;
+		    });
+	}
+	if (only.empty() || only == "move") {
+		bool down = true;
+		row("Ctrl-R Down/Up (+ render)", 20000,
+		    [&](leshper::state& s) {
+			    press(s, 0x12);
+			    for (const char one : std::string_view{"git"})
+				    press(s, static_cast<char32_t>(one));
+		    },
+		    [&](leshper::state& s) {
+			    (void)leshper::step(s, leshper::event{leshper::key_event::of(
+				                           down ? leshper::named_key::down : leshper::named_key::up)});
+			    down = !down;
+		    });
+	}
+	if (only.empty() || only == "key") {
+		bool type = true;
+		row("Ctrl-R key (type/erase + render)", 2000,
+		    [&](leshper::state& s) {
+			    press(s, 0x12);
+			    for (const char one : std::string_view{"git sh"})
+				    press(s, static_cast<char32_t>(one));
+		    },
+		    [&](leshper::state& s) {
+			    if (type)
+				    press(s, U'o');
+			    else
+				    (void)leshper::step(s, leshper::event{leshper::key_event::of(
+					                           leshper::named_key::backspace)});
+			    type = !type;
+		    });
+	}
+	if (only.empty() || only == "up")
+		row("first Up with text", 2000,
+		    [](leshper::state& s) {
+			    leshper::apply_edit(s, leshper::position{}, s.buffer.end_position(), "make");
+		    },
+		    [](leshper::state& s) {
+			    (void)leshper::step(
+				    s, leshper::event{leshper::key_event::of(leshper::named_key::up)});
+			    s.walk.end();
+			    leshper::apply_edit(s, leshper::position{}, s.buffer.end_position(), "make");
+			    s.cursor = s.buffer.end_position();
+		    });
+}
+
 // ONE TAB'S COMPLETER (#371). `shell_completer::complete` over a warm
 // `directory_cache`, which is what a session's Tab calls before the pager sees
 // anything: the token is classified, the listing is searched and the
@@ -1011,6 +1103,12 @@ int main(int argc, char** argv) {
 	// `lesh_bench menu` runs the menu-key rows alone (#381).
 	if (argc > 1 && std::string_view{argv[1]} == "menu") {
 		bench_menu(argc > 2 ? std::string_view{argv[2]} : std::string_view{});
+		return 0;
+	}
+	// `lesh_bench picker [open|move|key|up]` runs the Ctrl-R and first-Up rows
+	// alone (#381 step 4), one row for a process-wide instruction count.
+	if (argc > 1 && std::string_view{argv[1]} == "picker") {
+		bench_picker(argc > 2 ? std::string_view{argv[2]} : std::string_view{});
 		return 0;
 	}
 	// `lesh_bench completion` runs the completion rows alone (#371).

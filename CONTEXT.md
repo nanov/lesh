@@ -715,8 +715,9 @@ The one primitive for anything drawn that is not the edit line: a window
 config (placement `below`, `above` or `float`; anchor; size constraints;
 z-index; focusable; keymap layer), held as data on the registry, over a tree
 of content components (box, list, text, input), placed by `lay_out` into rows
-the frame owns. The pager, the **History picker**, the **Directory picker**
-and the **Overlay** are meant to become panels. A focused panel's keymap is
+the frame owns. The **History picker** and the **Directory picker** are the
+`history` and `directories` panels (step 4); the pager's drawing and the
+**Overlay** are meant to follow. A focused panel's keymap is
 pushed on the **Keymap** stack; the theme owns its pens and its chrome.
 _Avoid_: window (Neovim's word, and the terminal's), widget, popup as the
 general name - "the popup" is the completion panel's float variant.
@@ -1207,9 +1208,11 @@ _Avoid_: calling it a search - that is the **History picker**, and vi command
 mode's `<C-r>` is still redo; re-walking the store per keypress.
 
 **History picker** _[lesh]_:
-Emacs `<C-r>` (#251): a ten-row list under the prompt, drawn by the pager's
-renderer, with the query on the edit line and the buffer untouched until the
-picker closes. The query opens as the current line. Its words are split on
+Emacs `<C-r>` (#251): a ten-row list under the prompt, with the query on the
+edit line and the buffer untouched until the picker closes. It is the
+`history` **Panel** (ADR-0023 step 4), opened by the `history_search` action
+with its option set, and its keymap is `history`, a copy of `picker` (zsh's
+`isearch`). The query opens as the current line. Its words are split on
 spaces and every word must appear as a substring, in any order; a word with an
 uppercase letter is case-sensitive and the rest are not (fzf's per-word smart
 case, which atuin also follows). A paste types into the query at its cursor, a
@@ -1226,7 +1229,7 @@ query narrows the previous answer, Backspace returns to an answer already
 computed, and a warm keystroke allocates nothing. vi modes leave `<C-r>`
 alone: zsh 5.9's viins binds it to redisplay, fish 4.9's vi insert leaves it
 unbound, and vi command mode's is redo.
-_Avoid_: calling it the pager (it reuses the pager's drawing, not its state or
+_Avoid_: calling it the pager (it shares neither the pager's state nor its
 keymap); expecting the directory filter to find a command whose newest run was
 elsewhere - one entry is kept per command line, with that run's cwd.
 
@@ -1273,7 +1276,8 @@ live.
 
 **Directory picker** _[lesh]_:
 `zi [WORD...]` (#251): the **History picker**'s list over the **Directory
-store**, opened by a command. The header says `dirs`; the rows are the store's
+store**, opened by a command: the `directories` **Panel**, under the `picker`
+keymap. The header says `dirs`; the rows are the store's
 existing directories, best first, snapshotted once per `zi`; WORD... is the
 initial query, matched by `z`'s keyword rule as it is typed. Enter cds (a
 **Visit**, as any `cd` is), and so do Tab and Right, since there is no line

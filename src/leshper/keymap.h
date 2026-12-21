@@ -272,9 +272,13 @@ public:
 	// above are: registry.cpp's ABI doors push and pop it through THIS constant,
 	// so the map the pager opens and the map that closes it cannot drift.
 	static constexpr std::string_view pager = "pager";
-	// The picker's (#251): Ctrl-R's history search, and `zi` next. Opaque, so a
-	// key it does not bind never reaches the buffer it is searching on behalf of.
+	// The picker's (#251): `zi`'s directory list, and any picker the host opens
+	// through `lesh_picker_open`. Opaque, so a key it does not bind never
+	// reaches the buffer it is searching on behalf of.
 	static constexpr std::string_view picker = "picker";
+	// The `history` panel's (ADR-0023 step 4): Ctrl-R's, made as a copy of
+	// `picker` so a key added to it does not reach `zi`.
+	static constexpr std::string_view history = "history";
 
 	// Creates (or replaces) `name`, optionally as a copy of `copy_from`. Null
 	// `copy_from` makes an empty one; a non-null name that does not exist is a

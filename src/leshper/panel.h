@@ -90,9 +90,12 @@ private:
 // are written in one call, a cluster cut by an edge is not drawn, and a row
 // outside the clip writes nothing. Answers the column after the text, as
 // though it had all been written, so a caller can lay out past the edge.
+// `measure_cut` false skips measuring what the right edge cut and answers a
+// column past the edge instead - for a caller that lays out only inside the
+// clip, which a long history entry would otherwise pay a second walk for.
 std::uint16_t clip_write(surface& into, cluster_pool& pool, const rect& clip, std::uint16_t row,
                          std::uint16_t column, std::string_view text, const style& pen,
-                         const grapheme::width_policy& policy);
+                         const grapheme::width_policy& policy, bool measure_cut = true);
 
 // Blanks `[from, to)` of `row` in `pen`, inside `clip`.
 void clip_fill(surface& into, const rect& clip, std::uint16_t row, std::uint16_t from,
@@ -388,7 +391,9 @@ enum class panel_relative : std::uint8_t { cursor, word_start, line, prompt };
 enum class panel_anchor : std::uint8_t { nw, ne, sw, se };
 
 // What a header or footer slot shows.
-enum class panel_slot_kind : std::uint8_t { none, literal, label, tabs, position, hints };
+// `status` is the picker's header (#251): the label, two spaces and `N/T`, or
+// `no matches`, in `panel.header`.
+enum class panel_slot_kind : std::uint8_t { none, literal, label, tabs, position, hints, status };
 
 struct panel_slot_spec {
 	panel_slot_kind kind = panel_slot_kind::none;
@@ -428,6 +433,12 @@ struct panel_config {
 	tl::small_string keys;
 	// `winhighlight`: an interned style id per role, 0 for the theme's.
 	std::array<std::uint32_t, panel_role_count> styles{};
+	// Whether the panel wears the `panel` pen's background. False is the
+	// terminal's own background under every role that would have worn it: the
+	// look the bands below the line have always had (the pager's and the
+	// picker's, #138 and #251), kept for the built-in `history` and
+	// `directories` panels.
+	bool background = true;
 	// What the rows are; the host interprets it. 0 is a static panel.
 	std::uint32_t source = 0;
 };
@@ -478,6 +489,9 @@ struct panel_node {
 	bool numbers = false;     // quick-pick labels 1..9 on the nearest rows
 	bool kinds = false;       // the kind column
 	bool multi_column = false; // the pager's row-major grid
+	// A row is ONE line on screen whatever its cell holds (the picker's rule,
+	// #251): a newline is drawn as a dim `↵` and a tab as a space.
+	bool one_line = false;
 	// Which column's text an accept takes.
 	std::uint16_t value_column = 0;
 
@@ -537,7 +551,24 @@ struct panel_definition {
 	// paint: `<key>: label, ...` for every entry of the panel's keymap whose
 	// action has a hint label.
 	tl::small_string hints;
+	// The option set an open gets when its action brings none of its own
+	// (ADR-0023 section 6).
+	panel_options options;
+	// ROWS THROUGH THE PICKER'S LANE (#251): `want_picker`, one text per row,
+	// into `state::picker`, which is this panel's slot. The built-in `history`
+	// and `directories` panels, until their hosts answer `want_panel`.
+	bool picker_lane = false;
 };
+
+// THE PICKER'S LOOK AS A PANEL (#251, ADR-0023 step 4): a header row with the
+// `status` slot and one list of one column, one line per row, on the
+// terminal's own background. Into `def`'s views and slots; its config is the
+// caller's. The `history` and `directories` definitions are made with it.
+void make_picker_panel(panel_definition& def);
+
+// That look under the default config: what a picker draws as when the layout
+// was handed no definition (a test's input, a state whose definition is gone).
+[[nodiscard]] const panel_definition& default_picker_panel();
 
 // The hint label an action carries (`exit`, `run`, ...), or empty.
 [[nodiscard]] std::string_view panel_action_hint(std::string_view action) noexcept;

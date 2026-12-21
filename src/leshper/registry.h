@@ -738,6 +738,15 @@ std::size_t register_pager_actions(registry& reg);
 // shape and reason.
 std::size_t register_panel_actions(registry& reg);
 
+// Defines the built-in picker panels (ADR-0023 step 4, #381): `history`, which
+// Ctrl-R's `history_search` opens, and `directories`, `zi`'s. Each is the
+// picker's look (`make_picker_panel`) with today's option set - ten rows,
+// below, the query on the edit line, the source's first filter - and its rows
+// through the picker's lane. Called once, on a registry with no panels yet,
+// so the ids are LESH_PANEL_HISTORY and LESH_PANEL_DIRECTORIES. The role
+// names are interned at the first open, as the popup's are, not here.
+void install_builtin_panels(registry& reg);
+
 // THE BUILT-IN REACTORS ARE THE HOST'S (#168 Phase B). The highlighter
 // (F-20/F-21/F-22) and the autosuggester (F-24 to F-26) were declared here and
 // defined in `src/leshper/builtin_reactors.cpp`; they are `src/ui/reactors.h`

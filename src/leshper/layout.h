@@ -225,8 +225,13 @@ struct layout_input {
 	// two are never open at once (`lesh_picker_open` closes the pager), and the
 	// picker wins if a hand-built input says otherwise. Borrowed like the pager;
 	// null or inactive is no picker.
+	//
+	// DRAWN AS ITS PANEL (ADR-0023 step 4): `picker_definition` is the
+	// registry's `history` or `directories` definition, borrowed for this call
+	// (`attach_panels` sets it); null is `default_picker_panel`, the same look.
+	// Its pens are `panel_pen`'s.
 	const picker_state* picker = nullptr;
-	picker_pens picker_pen{};
+	const panel_definition* picker_definition = nullptr;
 
 	// The FILE palette a file-shaped pager candidate's name wears (#229).
 	// Borrowed for THIS layout call only - it is #228's cached resolution, valid
@@ -358,6 +363,7 @@ struct layout_input {
 // The state's open panels, onto `in`, with their definitions from `defs` (the
 // registry's). A panel whose definition is gone is skipped. Allocates nothing.
 inline void attach_panels(layout_input& in, const state& s, const panel_registry& defs) noexcept {
+	in.picker_definition = s.picker.active ? defs.find(s.picker.definition) : nullptr;
 	in.panel_count = 0;
 	for (const panel_slot_state& slot : s.panels.open) {
 		const panel_definition* def = defs.find(slot.definition);
@@ -377,6 +383,18 @@ struct popup_scratch {
 	panel_window window;
 	panel_slot_state slot;
 	friend bool operator==(const popup_scratch&, const popup_scratch&) noexcept { return true; }
+};
+
+// THE PICKER'S PANEL INPUT (#381 step 4): its rows as a panel window and its
+// selection as a slot, filled from `picker_state` every paint into storage the
+// layout keeps, the popup's way. At most a window of rows, so a warm Ctrl-R
+// keystroke copies a screenful into strings that already hold one.
+struct picker_scratch {
+	panel_window window;
+	panel_slot_state slot;
+	// The `picker_state::answer` the window holds a copy of; 0 for none.
+	std::uint64_t answer = 0;
+	friend bool operator==(const picker_scratch&, const picker_scratch&) noexcept { return true; }
 };
 
 // A laid-out picture: the surface the blitter paints, and the geometry that
@@ -454,9 +472,10 @@ struct layout {
 	// True when the view is a window rather than the whole content.
 	[[nodiscard]] bool scrolled() const noexcept { return content_rows > edit_rows(); }
 
-	// The popup's scratch, deliberately left out of `swap`: each of the two
-	// buffers keeps its own storage.
+	// The popup's and the picker's scratch, deliberately left out of `swap`:
+	// each of the two buffers keeps its own storage.
 	popup_scratch popup;
+	picker_scratch picker;
 
 	friend bool operator==(const layout&, const layout&) noexcept = default;
 

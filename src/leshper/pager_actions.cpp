@@ -330,17 +330,19 @@ int32_t pager_show_suggestions(lesh_editor* editor, const lesh_invocation*, void
 // verbs through abi.h and nothing else - so a binding could write every one of
 // these, and `zi` (#251's second track) reuses all but the opener.
 
-// `<C-r>` in emacs: open the picker over the history with the LINE AS THE
-// QUERY, atuin's and fish's behaviour - `git` then Ctrl-R searches for `git`.
-// A line longer than the scratch opens with an empty query rather than a
-// truncated one: half a query matches things the whole one would not.
+// `<C-r>` in emacs: open the `history` panel (ADR-0023 step 4) with the LINE
+// AS THE QUERY, atuin's and fish's behaviour - `git` then Ctrl-R searches for
+// `git` - and the definition's option set, which is today's: ten rows below
+// the line, the query on the edit line, the global filter first. A line longer
+// than the scratch opens with an empty query rather than a truncated one: half
+// a query matches things the whole one would not.
 int32_t history_search(lesh_editor* editor, const lesh_invocation*, void*) {
 	char query[kCandidateBytes];
 	size_t length = 0;
 	if (lesh_buffer_get(editor, query, sizeof(query), &length) != LESH_OK
 	    || length > sizeof(query))
 		length = 0;
-	const int32_t status = lesh_picker_open(editor, LESH_PICKER_HISTORY, query, length);
+	const int32_t status = lesh_panel_open(editor, LESH_PANEL_HISTORY, query, length);
 	// No host is no history: the key does nothing, which is not an error.
 	return status == LESH_ERR_NOTFOUND ? LESH_OK : status;
 }

@@ -1035,6 +1035,13 @@ void keymap_registry::install_defaults() {
 	bind_notation(*picker_map, "<C-a>", "picker_beginning_of_line");
 	bind_notation(*picker_map, "<End>", "picker_end_of_line");
 	bind_notation(*picker_map, "<C-e>", "picker_end_of_line");
+
+	// --- history: Ctrl-R's panel (ADR-0023 step 4, #381) ----------------------
+	//
+	// A COPY of `picker`, made here, so the history panel starts with every
+	// key Ctrl-R had and a binding added to it later does not reach `zi`,
+	// which keeps `picker`.
+	(void)create(history, picker);
 }
 
 // ---------------------------------------------------------------------------
@@ -1055,6 +1062,8 @@ editing_context::editing_context() {
 	// The panel actions (ADR-0023), the same rule.
 	register_panel_actions(_actions);
 	_keymaps.install_defaults();
+	// The built-in picker panels (ADR-0023 step 4), after the keymaps they name.
+	install_builtin_panels(_actions);
 }
 
 editing_context& context_handle::make() {

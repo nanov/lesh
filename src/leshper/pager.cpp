@@ -487,127 +487,18 @@ pager_decision decide_pager(const pager_state& pager, std::string_view typed, bo
 }
 
 // ---------------------------------------------------------------------------
-// The picker's picture (#251).
+// The picker's window (#251).
 // ---------------------------------------------------------------------------
 
-namespace {
-
-// Rows of matches a picker shows at most: atuin's inline height and about what
-// fish's history pager fills on an ordinary terminal.
-constexpr std::uint16_t picker_rows_most = 10;
-
-// Paints `text` - a slice of one entry, all of it inside or all of it outside a
-// match - from `column`, one display line whatever it holds. A newline is a
-// glyph, not a row break: the row is one line of a list. A tab is a space, and
-// any other control is dropped by `write`, which is the surface's own rule.
-std::uint16_t paint_slice(cluster_pool& pool, surface& page, std::uint16_t row,
-                          std::uint16_t column, std::string_view text, const style& pen,
-                          const style& newline_pen, const grapheme::width_policy& policy) {
-	while (!text.empty() && column < page.columns()) {
-		std::size_t stop = 0;
-		while (stop < text.size() && text[stop] != '\n' && text[stop] != '\t')
-			++stop;
-		if (stop > 0)
-			column = page.write(pool, row, column, text.substr(0, stop), pen, policy);
-		if (stop == text.size())
-			break;
-		column = page.write(pool, row, column, text[stop] == '\n' ? "↵" : " ",
-		                    text[stop] == '\n' ? newline_pen : pen, policy);
-		text.remove_prefix(stop + 1);
-	}
-	return column;
-}
-
-} // namespace
-
-std::uint16_t picker_visible_rows(std::uint16_t rows) noexcept {
+std::uint16_t picker_visible_rows(std::uint16_t rows, std::uint16_t height) noexcept {
+	if (height == 0)
+		height = 1;
 	if (rows == 0)
-		return picker_rows_most;
+		return height;
 	const std::uint16_t budget = pager_row_budget(rows);
 	if (budget <= 1)
 		return 1;
-	return std::min<std::uint16_t>(picker_rows_most, static_cast<std::uint16_t>(budget - 1));
-}
-
-surface render_picker(cluster_pool& pool, const picker_state& picker, std::uint16_t columns,
-                      std::uint16_t max_rows, const picker_pens& pens,
-                      const grapheme::width_policy& policy) {
-	surface page;
-	render_picker(page, pool, picker, columns, max_rows, pens, policy);
-	return page;
-}
-
-void render_picker(surface& page, cluster_pool& pool, const picker_state& picker,
-                   std::uint16_t columns, std::uint16_t max_rows, const picker_pens& pens,
-                   const grapheme::width_policy& policy) {
-	page.cursor() = cursor_placement{};
-	if (!picker.active || columns == 0 || max_rows == 0) {
-		page.resize(0, 0);
-		return;
-	}
-	const std::size_t shown_rows =
-		std::min<std::size_t>(picker.row_count, static_cast<std::size_t>(max_rows - 1));
-	page.resize(columns, static_cast<std::uint16_t>(1 + shown_rows));
-
-	// THE HEADER: the host's word for the filter, then where the selection is in
-	// the list. Formatted into a stack buffer - this is every keystroke's repaint.
-	char where[64];
-	int written = 0;
-	if (picker.total == 0)
-		written = std::snprintf(where, sizeof(where), "  no matches");
-	else
-		written = std::snprintf(where, sizeof(where), "  %zu/%zu", picker.selected + 1,
-		                        picker.total);
-	std::uint16_t column = page.write(pool, 0, 0, picker.label, pens.header, policy);
-	if (written > 0)
-		page.write(pool, 0, column,
-		           std::string_view{where, std::min<std::size_t>(static_cast<std::size_t>(written),
-		                                                         sizeof(where) - 1)},
-		           pens.header, policy);
-
-	const std::size_t selected_row = picker.selected_row();
-	style newline_pen = pens.entry;
-	newline_pen.attrs = newline_pen.attrs | attribute::dim;
-	for (std::size_t at = 0; at < shown_rows; ++at) {
-		const picker_row& one = picker.rows[at];
-		const std::uint16_t row = static_cast<std::uint16_t>(1 + at);
-		const bool is_selected = at == selected_row;
-		const style& pen = is_selected ? pens.selected : pens.entry;
-		// The bar is the whole row, the pager's rule (render_pager says why).
-		if (is_selected) {
-			for (std::uint16_t x = 0; x < page.columns(); ++x) {
-				cell& one_cell = page.at(row, x);
-				one_cell = blank_cell;
-				one_cell.pen = pen;
-			}
-		}
-		style match_pen = pen;
-		match_pen.attrs = match_pen.attrs | pens.match;
-		style row_newline = is_selected ? pen : newline_pen;
-
-		// The spans are sorted and disjoint (the host's promise, `picker_span`),
-		// so the walk alternates plain and matched slices left to right.
-		const std::string_view text{one.text};
-		std::size_t from = 0;
-		std::uint16_t x = 0;
-		const std::size_t last_span =
-			std::min<std::size_t>(static_cast<std::size_t>(one.first_span) + one.span_count,
-			                      picker.spans.size());
-		for (std::size_t s = one.first_span; s < last_span && x < page.columns(); ++s) {
-			const picker_span& span = picker.spans[s];
-			const std::size_t start = std::min<std::size_t>(span.start, text.size());
-			const std::size_t end = std::min<std::size_t>(span.end, text.size());
-			if (start < from || end <= start)
-				continue;
-			x = paint_slice(pool, page, row, x, text.substr(from, start - from), pen,
-			                row_newline, policy);
-			x = paint_slice(pool, page, row, x, text.substr(start, end - start), match_pen,
-			                row_newline, policy);
-			from = end;
-		}
-		if (from < text.size())
-			paint_slice(pool, page, row, x, text.substr(from), pen, row_newline, policy);
-	}
+	return std::min<std::uint16_t>(height, static_cast<std::uint16_t>(budget - 1));
 }
 
 } // namespace lesh::leshper
