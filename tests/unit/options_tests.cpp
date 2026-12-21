@@ -448,8 +448,10 @@ TEST_F(OptionsTest, PipefailReportsTheRightmostFailingStage) {
 	EXPECT_EQ(run("exit 1 | exit 2 | exit 0"), 0);
 	EXPECT_EQ(run("set -o pipefail; exit 1 | exit 2 | exit 0"), 2);
 	state.mutable_opts() = {};
+	SetUp();  // and the sh preset again: lastpipe (#399) would make `exit 0` the shell
 	EXPECT_EQ(run("set -o pipefail; exit 3 | exit 0 | exit 0"), 3);
 	state.mutable_opts() = {};
+	SetUp();  // and the sh preset again: lastpipe (#399) would make `exit 0` the shell
 	EXPECT_EQ(run("set -o pipefail; exit 0 | exit 0 | exit 0"), 0);
 }
 

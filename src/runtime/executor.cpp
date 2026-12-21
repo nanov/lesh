@@ -8212,7 +8212,8 @@ int tree_walking_executor::run_pipeline_stage(const tree& t, node_index stage) {
 	// A function or builtin in a pipeline stage runs in ITS OWN process - this one -
 	// so its effects do not reach the shell. POSIX allows either, and running it in
 	// a subshell is what dash does, which is why `f | cat` cannot set a variable in
-	// the parent and `echo a | read x` cannot either.
+	// the parent and `echo a | read x` cannot either - under sh and bash. Under
+	// lastpipe (#399) a last stage like that never forks: last_stage_in_shell.
 	//
 	// A `command` prefix takes the FUNCTION table out of the question, so a stage
 	// written `command f` where f is only a function is an external command that
@@ -8300,6 +8301,85 @@ int tree_walking_executor::run_pipeline_stage(const tree& t, node_index stage) {
 	               cmd.standard_path);
 }
 
+// WHICH LAST STAGE THE SHELL RUNS ITSELF (#399), decided before anything forks.
+// Everything but an external command: a builtin, a function, a compound
+// command, an assignment or a redirection with no command, and a command whose
+// name is not a plain word, since only expanding it says what it is - zsh
+// expands it in the shell too. An external command named by a literal word
+// keeps the fork it always had - the stage forks, expands and execs - so a
+// pipeline ending in one costs what it did. Unless a word or an assignment
+// could leave something behind: zsh expands an external command's words in
+// the shell and globs them in the child, so `echo a | cat ${x:=1}` sets x and
+// `set -u; echo a | cat $nosuch` stops the shell, while `cat *.none` fails
+// the command alone. Its redirections it expands in the child, and so does
+// the forked stage. A `( )` runs here and forks itself, as in zsh.
+bool tree_walking_executor::last_stage_in_shell(const tree& t, node_index stage) const {
+	const node& self = t[stage];
+	if (self.kind != node_kind::simple_command)
+		return true;
+	constexpr uint8_t kLiteralTest = syntax::flag_literal | syntax::flag_brace |
+	                                 syntax::flag_open_bracket | syntax::flag_extended;
+	bool named = false;
+	for (uint32_t i = 0; i < self.children_count; ++i) {
+		const node& w = t[t.child_of(self, i)];
+		if (w.kind != node_kind::word && w.kind != node_kind::assignment)
+			continue;
+		const syntax::token& first = t.token_at(w.first_token);
+		const bool literal = w.first_token == w.last_token &&
+		                     (first.flags & kLiteralTest) == syntax::flag_literal;
+		if (w.kind == node_kind::word && !named) {
+			if (!literal)
+				return true;
+			const std::string_view name = t.text_of_token(first);
+			if (_state.has_function(name) || classify_builtin(_state, name) != builtin_kind::none)
+				return true;
+			named = true;
+			continue;
+		}
+		if (!literal && !expands_without_effects(t.text_of(w), _state.opts().error_on_unset))
+			return true;
+	}
+	return !named;
+}
+
+// The last stage, run in the shell with the pipe on its fd 0 (#399). The pipe
+// is connected BEFORE the stage's words expand, as for a forked stage (#50), so
+// `echo a | echo $(cat)` reads the pipe; zsh expands first and reads the
+// shell's own input there, which hangs on a terminal. The shell's fd 0 is held
+// at 10 or above, close-on-exec so `echo a | exec cat` does not leak it, and
+// comes back when the stage is done - which is also when the shell lets go of
+// the pipe, so `yes | read v` ends on the SIGPIPE that close gives `yes`. An
+// `exec 0<f` in the stage is undone with it, where zsh is left reading a
+// stray pipe.
+int tree_walking_executor::run_last_stage_in_shell(const tree& t, node_index stage, int input_fd) {
+	// A shell started with fd 0 closed may have been handed the pipe there.
+	const bool pipe_on_stdin = input_fd == STDIN_FILENO;
+	const int saved = pipe_on_stdin ? -1 : fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 10);
+	if (!pipe_on_stdin) {
+		dup2(input_fd, STDIN_FILENO);
+		close(input_fd);
+	}
+	// Under multios the pipe is a source of the stage's own `<` (#353), in the
+	// shell as in a forked stage.
+	const syntax::tree* const outer_tree = _stage_tree;
+	const node_index outer_command = _stage_command;
+	const uint32_t outer_pipes = _stage_pipes;
+	_stage_tree = &t;
+	_stage_command = stage;
+	_stage_pipes = 1u;
+	const int status = run_node(t, stage);
+	_stage_tree = outer_tree;
+	_stage_command = outer_command;
+	_stage_pipes = outer_pipes;
+	if (saved >= 0) {
+		dup2(saved, STDIN_FILENO);
+		close(saved);
+	} else {
+		close(STDIN_FILENO);
+	}
+	return status;
+}
+
 int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool background) {
 	const node& self = t[n];
 	LESH_ASSERT(self.children_count >= 2);
@@ -8319,6 +8399,17 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool backgr
 	// The status is 1, zsh's and what every other failed fork in this file
 	// answers.
 	bool launch_failed = false;
+	// THE LAST STAGE IN THE SHELL (#399): zsh's answer, and bash's lastpipe.
+	// `echo x | read v` sets v, and a loop at the end of a pipeline keeps its
+	// counts. Read once, at launch, from the option the emulation sets: on in
+	// the zsh and lesh presets, off under `emulate sh` and `emulate bash`. Not
+	// for `a | b &`, and not while the shell hands the terminal to its jobs:
+	// there the stages own the terminal while the shell runs, and a command the
+	// stage starts, a Ctrl-Z or a Ctrl-C would each need the shell's part of
+	// the job to be part of the job - which is how bash's lastpipe is gated too.
+	const bool lastpipe =
+		!background && _state.tty_fd() < 0 && _state.opts().on(zsh_opt::opt::lastpipe);
+	int in_shell_status = -1;  // the last stage's, when the shell ran it
 
 	for (uint32_t i = 0; i < self.children_count; ++i) {
 		const bool is_last = (i + 1 == self.children_count);
@@ -8331,6 +8422,10 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool backgr
 		}
 
 		const node_index stage = t.child_of(self, i);
+		if (is_last && lastpipe && last_stage_in_shell(t, stage)) {
+			in_shell_status = run_last_stage_in_shell(t, stage, input_fd);
+			break;
+		}
 
 		// The fork comes FIRST, before anything in the stage is evaluated. POSIX
 		// 2.9.2 puts each stage in a subshell environment with its input already
@@ -8547,6 +8642,12 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool backgr
 	// (the earlier ones already reaped) it returns to the prompt where the other
 	// three still do not. Getting further than that needs the job table #98 keeps
 	// out of scope, which is the seam `foreground_status` marks.
+	// `exit` in a last stage the shell ran leaves at once, as in zsh: `sleep 5 |
+	// exit 3` ends the shell without waiting for the sleep. `break`, `return`
+	// and every other unwind wait for the stages first, as zsh's do - an error
+	// abort too, which an `eval` may stop, and which must not leave them unreaped.
+	if (in_shell_status >= 0 && _exit_requested && _exit_called) [[unlikely]]
+		return in_shell_status;
 	int last_status = 0;
 	int rightmost_failure = 0;
 	// The WAIT status beside each derived one, for the interrupt note below. The
@@ -8569,10 +8670,22 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool backgr
 			last_wait = wait_status;
 		}
 	}
-	// The option is read AFTER the pipeline ran, so a stage that turns it on cannot
-	// change the status of the pipeline it belongs to - pipeline-p.tst's 'pipeline
-	// enabling pipefail does not affect itself'. Every stage forks, so it could not
-	// anyway, but the read order is what says so rather than the process model.
+	// The shell's own stage is the rightmost member. It was no process and has
+	// no wait status; with no terminal handed out, the note below has nothing
+	// to ask of it anyway.
+	if (in_shell_status >= 0) {
+		last_status = in_shell_status;
+		last_wait = 0;
+		if (in_shell_status != 0) {
+			rightmost_failure = in_shell_status;
+			rightmost_failure_wait = 0;
+		}
+	}
+	// The option is read AFTER the pipeline ran. Under sh every stage is its own
+	// process, so a stage that turns it on cannot change the status of the
+	// pipeline it belongs to - pipeline-p.tst's 'pipeline enabling pipefail does
+	// not affect itself'. Under lastpipe (#399) the shell's own last stage can,
+	// and does, as in zsh: `false | set -o pipefail` is 1 there.
 	// ONCE, into a local, because the interrupt note below has to be answered by
 	// the same option the status is.
 	const bool pipefail = _state.opts().pipefail;
