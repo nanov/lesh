@@ -107,15 +107,10 @@ std::optional<double> parse_note(std::string_view text) noexcept {
 		return hz ? in_range(*hz) : std::nullopt;
 	}
 	if (text[0] >= '0' && text[0] <= '9') {
-		int midi = 0;
-		for (const char c : text) {
-			if (c < '0' || c > '9')
-				return std::nullopt;
-			midi = midi * 10 + (c - '0');
-			if (midi > 127)
-				return std::nullopt;
-		}
-		return in_range(midi_to_hz(midi));
+		const digit_run midi = scan_digits(text, 10, 128);
+		if (midi.consumed != text.size() || midi.value > 127)
+			return std::nullopt;
+		return in_range(midi_to_hz(static_cast<int>(midi.value)));
 	}
 	return parse_name(text);
 }
