@@ -6085,8 +6085,12 @@ bool tree_walking_executor::apply_key_assignment(const tree& t, node_index n, ex
 	const std::string_view subscript = head.substr(name.size() + 1, close - name.size() - 2);
 	const size_t eq = close + (append ? 1 : 0);
 	if (list || subscript == "@" || subscript == "*") {
-		report("%.*s: attempt to set slice of associative array",
-		       static_cast<int>(name.size()), name.data());
+		if (_state.opts().on(zsh_opt::opt::zshdiagnostics))
+			report_zsh({}, "%.*s: attempt to set slice of associative array",
+			           static_cast<int>(name.size()), name.data());
+		else
+			report("%.*s: attempt to set slice of associative array",
+			       static_cast<int>(name.size()), name.data());
 		return false;
 	}
 	const std::string_view key =
@@ -6133,7 +6137,14 @@ bool tree_walking_executor::apply_element_assignment(const tree& t, node_index n
 	int64_t first = 0;
 	int64_t last = 0;
 	bool range = false;
-	if (ex.evaluate_subscript(subscript, first, last, range) != expansion_status::ok) {
+	// Flags (#368, #394) find their positions in what the name holds now,
+	// past ksharrays already - so does arithmetic read with them, which a
+	// parenthesis anywhere routes there; plain arithmetic is shifted below.
+	const bool flagged = subscript.find('(') != std::string_view::npos;
+	const expansion_status where =
+		flagged ? ex.flagged_write_subscript(name, subscript, first, last, range)
+		        : ex.evaluate_subscript(subscript, first, last, range);
+	if (where != expansion_status::ok) {
 		(void)expansion_failed(ex);
 		return true;
 	}
@@ -6154,8 +6165,19 @@ bool tree_walking_executor::apply_element_assignment(const tree& t, node_index n
 		return true;
 	const std::span<const std::string_view> with{values.data(), values.size()};
 	const bool ksh = _state.opts().on(zsh_opt::opt::ksharrays);  // 0-based (#345)
-	first = zsh_opt::subscript_index(first, ksh);
-	last = zsh_opt::subscript_index(last, ksh);
+	if (!flagged) {
+		first = zsh_opt::subscript_index(first, ksh);
+		last = zsh_opt::subscript_index(last, ksh);
+	}
+	if (first == 0 && !ksh) [[unlikely]] {
+		// A range from 0 starts at 1, as zsh's does: `s[0,3]=x` replaces the
+		// first three characters. Alone, 0 is the first element only under
+		// kshzerosubscript, and otherwise refused.
+		if (range ? last != 0 : _state.opts().on(zsh_opt::opt::kshzerosubscript))
+			first = 1;
+		if (!range)
+			last = first;
+	}
 	bool ok = false;
 	if (list || range)
 		ok = _state.splice(name, first, range ? last : first, with);
@@ -6260,11 +6282,14 @@ bool tree_walking_executor::expand_prefix(const tl::arena_array<std::string_view
 // because every assignment site - a bare `x=1`, a command prefix, a `for` variable,
 // `exec`'s prefix, a function call's prefix - must not decide it separately.
 //
-// EXCEPT A READONLY ONE UNDER errorabort (#285, #329, owner 2026-12-19): zsh's
+// EXCEPT UNDER errorabort (#285, #329, owner 2026-12-19): zsh's
 // error abort, status 1, contained by the nearest `eval`, dot script or
 // subshell. See abort_to_eval.
 [[gnu::cold]] int tree_walking_executor::assignment_error() {
-	if (shell_state::take_readonly_report() && _state.opts().on(zsh_opt::opt::errorabort))
+	// zsh's error abort takes every refused write, not only a readonly one:
+	// `eval 'a[0]=x'` is status 1 and the script goes on.
+	(void)shell_state::take_readonly_report();
+	if (_state.opts().on(zsh_opt::opt::errorabort))
 		return abort_to_eval();
 	if (!_state.interactive())
 		_exit_requested = true;

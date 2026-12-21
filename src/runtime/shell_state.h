@@ -256,6 +256,10 @@ public:
 	bool assign_parameter(std::string_view name, std::string_view value) override;
 	bool assign_array(std::string_view name,
 	                  std::span<const std::string_view> elements) override;
+	bool assign_key(std::string_view name, std::string_view key,
+	                std::string_view value) override;
+	bool assign_element(std::string_view name, int64_t first, int64_t last,
+	                    std::string_view value) override;
 	size_t describe_parameter(std::string_view name, char* out,
 	                          size_t capacity) const override;
 	[[nodiscard]] bool unset(std::string_view name);

@@ -1402,6 +1402,25 @@ bool shell_state::assign_array(std::string_view name,
 	return set_array(name, elements);
 }
 
+bool shell_state::assign_key(std::string_view name, std::string_view key,
+                             std::string_view value) {
+	if (!set_key(name, key, value, false)) {
+		report_readonly({}, name);
+		return false;
+	}
+	return true;
+}
+
+bool shell_state::assign_element(std::string_view name, int64_t first, int64_t last,
+                                 std::string_view value) {
+	const std::string_view one[] = {value};
+	if (!splice(name, first, last, one)) {
+		report_readonly({}, name);
+		return false;
+	}
+	return true;
+}
+
 // `${(t)name}` (zsh's paramsubst order): the type, then `local`, the
 // justification and case attributes, `readonly`, `tied`, `export`, `unique`
 // and `special`.
@@ -1637,9 +1656,13 @@ void shell_state::report_readonly(std::string_view who, std::string_view name) {
 	t_refusal = nullptr;
 	// zsh's words under zshdiagnostics (#285, #329): `(eval):3: read-only
 	// variable: r`, whichever builtin refused, and for a plain assignment too.
-	if (t_readonly_reported && g_diagnostic_state != nullptr &&
+	if (g_diagnostic_state != nullptr &&
 	    g_diagnostic_state->opts().on(zsh_opt::opt::zshdiagnostics)) {
-		report_zsh({}, "read-only variable: %.*s", static_cast<int>(name.size()), name.data());
+		if (t_readonly_reported)
+			report_zsh({}, "read-only variable: %.*s", static_cast<int>(name.size()),
+			           name.data());
+		else
+			report_zsh(who, "%.*s: %s", static_cast<int>(name.size()), name.data(), why);
 		return;
 	}
 	if (who.empty()) {

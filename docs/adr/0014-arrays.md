@@ -91,7 +91,8 @@ space.
 
 - A refused array write and a bad subscript exit 2, as every assignment and
   arithmetic error does in lesh; zsh exits 1. The spec corpus records each as a
-  divergence.
+  divergence. Amended by #394: under errorabort (the zsh and lesh presets) every
+  refused write is zsh's error abort, status 1, contained by `eval`.
 - Without `set -o zsh`, `$s[1]`, `$#s` and `$nosuch[1]` keep their POSIX meaning.
   A script that wants zsh's reading turns the option on.
 - The whole-array pattern and replacement operators (`${f#a}`, `${f/a/b}`),

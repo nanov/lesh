@@ -1000,6 +1000,44 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 				has_value = true;
 			}
 		}
+		if (!is_name(name) && op == nullptr && name.size() > 2 && name.back() == ']')
+			[[unlikely]] {
+			// `typeset "h[key]=v"`, quoted so no assignment was parsed: the
+			// text between the brackets is the key as it stands (#394), or a
+			// plain index of an Array.
+			const size_t bracket = name.find('[');
+			const std::string_view base = name.substr(0, bracket);
+			const std::string_view sub =
+				bracket == std::string_view::npos
+					? std::string_view{}
+					: name.substr(bracket + 1, name.size() - bracket - 2);
+			if (bracket != std::string_view::npos && is_name(base)) {
+				int64_t index = 0;
+				const auto parsed = std::from_chars(sub.data(), sub.data() + sub.size(), index);
+				const bool numeric =
+					parsed.ec == std::errc{} && parsed.ptr == sub.data() + sub.size();
+				if (make_local && !state.is_local(base)) {
+					complain(state, who, "%.*s: can't create local array elements",
+					         static_cast<int>(name.size()), name.data());
+					status = 1;
+					continue;
+				}
+				if (state.is_hash(base) || numeric) {
+					const bool ok = state.is_hash(base)
+						? state.set_key(base, sub, value, false)
+						: state.set_element(
+							  base,
+							  zsh_opt::subscript_index(index,
+							                           state.opts().on(zsh_opt::opt::ksharrays)),
+							  value);
+					if (!ok) {
+						shell_state::report_readonly(who, base);
+						status = 1;
+					}
+					continue;
+				}
+			}
+		}
 		if (!is_name(name)) {
 			complain(state, who, "%.*s: bad variable name", static_cast<int>(arg.size()),
 			         arg.data());

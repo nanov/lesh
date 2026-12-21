@@ -78,15 +78,11 @@ x=5; typeset -A x; echo ${(t)x} ${#x}
 --- a scalar write over a hash makes a scalar
 typeset -A h=(a 1); h=x; echo ${(t)h} $h
 
---- an odd list is refused [divergence: zsh's status is 1; a refused array write is 2 in lesh (ADR-0014)]
+--- an odd list is refused, status 1 under errorabort as in zsh
 typeset -A h; (h=(a 1 b)) 2>/dev/null; echo $? ${#h}
-=== expect
-2 0
 
---- a slice write is refused [divergence: zsh's status is 1; a refused array write is 2 in lesh (ADR-0014)]
+--- a slice write is refused, status 1 under errorabort as in zsh
 typeset -A h=(a 1); (h[*]=2) 2>/dev/null; echo $?
-=== expect
-2
 
 --- (r) and (R) match the values
 typeset -A h=(a x1 b y2 c x3); echo ${h[(r)y*]} ${(o)h[(R)x*]} ${h[(r)q]-unset}
@@ -117,3 +113,15 @@ typeset -A h=(a 1 b 2); for k in ${(k)h}; do echo "$k=$h[$k]"; done | sort
 
 --- a 1000-key hash
 typeset -A h; for ((i=0; i<1000; i++)); do h[k$i]=$i; done; echo ${#h} $h[k999] $h[k0]; for ((i=0; i<1000; i+=2)); do unset "h[k$i]"; done; echo ${#h} ${+h[k2]} $h[k3]
+
+--- (e) alone takes the key as written
+typeset -A h; h[(e)*]=star; h[\*]=back; echo $h[(e)*] ${h[\*]} ${(o)h}
+
+--- a nested search in a key keeps its own brackets (#394)
+typeset -A h=('[' obrack ']' cbrack); s='a[b]c'; echo $h[$s[(r)\[]] $h[(r)$s[(r)\]]]
+
+--- a quoted typeset operand writes a key
+typeset -A h; typeset -g "h[a\"b]"=QQ; typeset -g 'h[a\"b]'=qq; echo "$h[a\"b]" $h[a\"b]
+
+--- inside double quotes a nested search's \" is a quote
+typeset -A h; h[a\"b]=q; h[a\"b\"]=bs; h[a'"'b'"']=dq; print -r -- "$h[$h[(i)a\"b\"]]" $h[$h[(i)a\"b\"]]
