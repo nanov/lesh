@@ -844,6 +844,18 @@ private:
 	// One extended assignment (#283) - `f=(...)`, `f+=(...)`, `f+=x` - expanded
 	// and applied, its trace text pushed to `traced`. False when it was refused,
 	// having reported why; an expansion error sets _expansion_error instead.
+	[[nodiscard]] bool refuse_element_append(std::string_view name, bool list);
+	[[nodiscard]] int glob_assignment(std::string_view text, tl::arena_blocks& blocks,
+	                                  tl::arena_array<std::string_view>& traced);
+	[[nodiscard]] bool insert_elements(std::string_view name, int64_t at,
+	                                   std::span<const std::string_view> with);
+	[[nodiscard]] bool apply_whole_assignment(const syntax::tree& t, syntax::node_index n,
+	                                          std::string_view head, std::string_view name,
+	                                          size_t eq, expander& ex, tl::arena_blocks& blocks,
+	                                          tl::arena_array<std::string_view>& traced);
+	[[nodiscard]] static bool is_positional_name(std::string_view name) noexcept;
+	[[nodiscard]] bool assign_positional(std::string_view name, std::string_view value,
+	                                     bool append);
 	[[nodiscard]] std::string_view traced_list(std::string_view head,
 	                                           std::span<const std::string_view> values,
 	                                           tl::arena_blocks& blocks, bool list = true);

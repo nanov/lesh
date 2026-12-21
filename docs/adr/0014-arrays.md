@@ -104,7 +104,9 @@ space.
   `${f[@]:i:n}`, and `${f:i:n}` without ksharrays, take elements from a
   0-based offset in zsh's rules (a negative offset clamps, a negative length
   counts from the end); and under ksharrays `${!f[@]}` and `${!f[*]}` list the
-  indices, as bash and ksh93 do.
+  indices, as bash and ksh93 do. `f[i]+=(...)` came with #395: the list goes
+  in after element i, and `f[a,b]+=v` appends to the element the range ends
+  at, as in zsh. A write counted back past the start is still refused.
 - Outside braces a subscript cannot hold a blank or an operator byte, because the
   word ends there: `$d[ i ]` and `$d[(1+1)]` need `${d[ i ]}`.
 - Two differential suites test the zsh side: `spec_zsh` (option off, against

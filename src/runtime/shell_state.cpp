@@ -116,6 +116,8 @@ tl::string resolve_own_path() {
 thread_local const char* t_refusal = nullptr;
 // element_target's refusal of a scalar, compared by address.
 constexpr const char* kScalarRefusal = "subscript assignment to a scalar is not supported";
+// An odd list for a hash, which zsh words without the name.
+constexpr const char* kOddPairs = "bad set of key/value pairs for associative array";
 // A refusal that names the value (#262), worded into storage that outlives the
 // call so `report_readonly` can print it.
 thread_local tl::string t_refusal_text;
@@ -1683,6 +1685,8 @@ void shell_state::report_readonly(std::string_view who, std::string_view name) {
 		if (t_readonly_reported)
 			report_zsh({}, "read-only variable: %.*s", static_cast<int>(name.size()),
 			           name.data());
+		else if (why == kOddPairs)
+			report_zsh(who, "%s", why);
 		else
 			report_zsh(who, "%.*s: %s", static_cast<int>(name.size()), name.data(), why);
 		return;
@@ -2661,7 +2665,7 @@ bool shell_state::fill_hash(variable& v, std::span<const std::string_view> pairs
 	// zsh refuses an odd list; bash gives the last key an empty value.
 	const bool odd = (pairs.size() & 1) != 0;
 	if (odd && !_options.on(zsh_opt::opt::basharrays)) {
-		t_refusal = "bad set of key/value pairs for associative array";
+		t_refusal = kOddPairs;
 		return false;
 	}
 	hash_storage& h = *storage_of(v).hash;

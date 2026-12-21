@@ -5676,7 +5676,43 @@ std::string_view tree_walking_executor::expand_assignment(std::string_view text,
 //
 // Handed the name and the value apart (#326): joining them to `NAME=value` only
 // to find the `=` again was a copy and a scan per assignment.
+// zsh's `2=x` and `3+=y`: a positional parameter by its number (#395). Only
+// zsh's grammar reads such a word as an assignment.
+bool tree_walking_executor::is_positional_name(std::string_view name) noexcept {
+	return !name.empty() && name[0] >= '1' && name[0] <= '9';
+}
+
+[[gnu::cold]] bool tree_walking_executor::assign_positional(std::string_view name,
+                                                            std::string_view value, bool append) {
+	const numeric_result parsed = parse_integer(name, numeric_site::positional_parameter_index);
+	if (parsed.status != numeric_parse::ok || parsed.value < 1 || parsed.value > 1000000)
+		return false;
+	const auto index = static_cast<size_t>(parsed.value);
+	const size_t count = _state.positional_count();
+	tl::vector<tl::string> held;
+	held.reserve(index > count ? index : count);
+	for (size_t i = 1; i <= count; ++i) {
+		std::string_view arg;
+		(void)_state.positional_at(i, arg);
+		held.emplace_back(arg);
+	}
+	while (held.size() < index)
+		held.emplace_back();
+	if (append)
+		held[index - 1].append(value);
+	else
+		held[index - 1] = tl::string{value};
+	tl::vector<std::string_view> views;
+	views.reserve(held.size());
+	for (const tl::string& s : held)
+		views.push_back(s.view());
+	_state.set_positional(std::span<const std::string_view>{views.data(), views.size()});
+	return true;
+}
+
 bool tree_walking_executor::apply_assignment_parts(const assignment_parts& parts) {
+	if (is_positional_name(parts.name)) [[unlikely]]
+		return assign_positional(parts.name, parts.value, false);
 	if (!parts.valid || _state.set(parts.name, parts.value))
 		return true;
 	shell_state::report_readonly({}, parts.name);
@@ -6112,7 +6148,12 @@ bool tree_walking_executor::apply_extended_assignment(const tree& t, node_index 
 	if (expansion_failed(ex))
 		return true;
 	bool ok = false;
-	if (_state.is_array(name)) {
+	if (is_positional_name(name)) [[unlikely]] {
+		ok = assign_positional(name, value, true);
+	} else if (_state.is_hash(name) && !_state.opts().on(zsh_opt::opt::ksharrays)) [[unlikely]] {
+		// zsh's `h+=str` makes h the scalar `str`, as `h=str` does.
+		ok = _state.set(name, value);
+	} else if (_state.is_array(name)) {
 		// Under ksharrays `f+=v` is `f[0]+=v`, as `$f` is `${f[0]}` (#345),
 		// and bash's `h+=v` is `h[0]+=v` (#365).
 		const std::string_view one[] = {value};
@@ -6147,7 +6188,11 @@ bool tree_walking_executor::apply_key_assignment(const tree& t, node_index n, ex
 	const uint32_t close = syntax::subscript_end(head, static_cast<uint32_t>(name.size()), false);
 	const std::string_view subscript = head.substr(name.size() + 1, close - name.size() - 2);
 	const size_t eq = close + (append ? 1 : 0);
-	if (list || subscript == "@" || subscript == "*") {
+	// `(I)` and `(R)` name every match, which zsh calls a slice too.
+	const bool every_match =
+		subscript.starts_with('(') &&
+		subscript.substr(0, subscript.find(')')).find_first_of("IR") != std::string_view::npos;
+	if (list || subscript == "@" || subscript == "*" || every_match) {
 		if (_state.opts().on(zsh_opt::opt::zshdiagnostics))
 			report_zsh({}, "%.*s: attempt to set slice of associative array",
 			           static_cast<int>(name.size()), name.data());
@@ -6179,6 +6224,78 @@ bool tree_walking_executor::apply_key_assignment(const tree& t, node_index n, ex
 	return true;
 }
 
+// What zsh refuses of `f[...]+=`: a list onto a scalar or a number, and any
+// append into a number's characters. False, having said so.
+[[gnu::cold]] bool tree_walking_executor::refuse_element_append(std::string_view name, bool list) {
+	parameter_value now;
+	if (!_state.lookup_value(name, now) || now.is_array || now.is_hash)
+		return true;
+	const bool numeric = (_state.attributes(name) & shell_state::attr_integer) != 0;
+	if (!list && !numeric)
+		return true;
+	const bool zsh = _state.opts().on(zsh_opt::opt::zshdiagnostics);
+	if (list) {
+		if (zsh)
+			report_zsh({}, "%.*s: attempt to assign array value to non-array",
+			           static_cast<int>(name.size()), name.data());
+		else
+			report("%.*s: attempt to assign array value to non-array",
+			       static_cast<int>(name.size()), name.data());
+	} else if (zsh) {
+		report_zsh({}, "attempt to add to slice of a numeric variable");
+	} else {
+		report("%.*s: attempt to add to slice of a numeric variable",
+		       static_cast<int>(name.size()), name.data());
+	}
+	return false;
+}
+
+// zsh's `f[i]+=(...)`: the list goes in AFTER element `at`, counted back from
+// the end when negative; one before the start inserts at the start.
+[[gnu::cold]] bool tree_walking_executor::insert_elements(std::string_view name, int64_t at,
+                                                          std::span<const std::string_view> with) {
+	parameter_value now;
+	const int64_t count =
+		_state.lookup_value(name, now) && now.is_array ? static_cast<int64_t>(now.elements.count) : 0;
+	const int64_t end = at < 0 ? count + at + 1 : at;
+	const int64_t after = end > 0 ? end : 0;
+	// `a > b` is an insertion before `a`, which splice writes nothing over.
+	return _state.splice(name, after + 1, after, with);
+}
+
+// `f[@]=...` and `f[*]+=...`: the name as a whole, as zsh has them.
+[[gnu::cold]] bool tree_walking_executor::apply_whole_assignment(
+	const tree& t, node_index n, std::string_view head, std::string_view name, size_t eq,
+	expander& ex, tl::arena_blocks& blocks, tl::arena_array<std::string_view>& traced) {
+	const node& self = t[n];
+	const bool append = (self.aux & syntax::extended_append) != 0;
+	const bool list = (self.aux & syntax::extended_list) != 0;
+	tl::arena_array<std::string_view> values{_pool, 8};
+	if (list) {
+		for (uint32_t i = 0; i < self.children_count; ++i)
+			(void)ex.expand_word(t, t.child_of(self, i), values);
+	} else {
+		values.push(ex.expand_value(head.substr(eq + 1), value_context::assignment));
+	}
+	if (expansion_failed(ex))
+		return true;
+	const std::span<const std::string_view> with{values.data(), values.size()};
+	parameter_value now;
+	const bool scalar = _state.lookup_value(name, now) && !now.is_array && !now.is_hash;
+	bool ok = false;
+	if (scalar && !list)
+		ok = append ? _state.append_scalar(name, values[0]) : _state.set(name, values[0]);
+	else
+		ok = append ? _state.append_array(name, with) : _state.set_array(name, with);
+	if (!ok) {
+		shell_state::report_readonly({}, name);
+		return false;
+	}
+	if (_state.opts().trace)
+		traced.push(traced_list(head.substr(0, eq + 1), with, blocks, list));
+	return true;
+}
+
 // `f[i]=v`, `f[i]+=v`, `f[a,b]=v`, `f[i]=(...)` and `f[a,b]=(...)` (#283 step
 // 4). The subscript is evaluated first, then the value, as zsh orders them, and
 // nothing is written until both have expanded.
@@ -6192,6 +6309,10 @@ bool tree_walking_executor::apply_element_assignment(const tree& t, node_index n
 	const bool list = (self.aux & syntax::extended_list) != 0;
 	if (_state.is_hash(name)) [[unlikely]]
 		return apply_key_assignment(t, n, ex, blocks, traced);
+	// `f[@]` and `f[*]` are the whole name: `f[@]+=x` is `f+=x`.
+	if ((subscript == "@" || subscript == "*") && !_state.opts().on(zsh_opt::opt::basharrays))
+		[[unlikely]]
+		return apply_whole_assignment(t, n, head, name, eq, ex, blocks, traced);
 	int64_t first = 0;
 	int64_t last = 0;
 	bool range = false;
@@ -6206,12 +6327,8 @@ bool tree_walking_executor::apply_element_assignment(const tree& t, node_index n
 		(void)expansion_failed(ex);
 		return true;
 	}
-	if (append && (list || range)) {
-		// zsh's `f[i]+=(...)` and `f[a,b]+=v` have no lesh spelling yet.
-		report("%.*s: appending to a subscript range or with a list is not supported",
-		       static_cast<int>(head.size() - 1), head.data());
+	if (append && !refuse_element_append(name, list)) [[unlikely]]
 		return false;
-	}
 	tl::arena_array<std::string_view> values{_pool, 8};
 	if (list) {
 		for (uint32_t i = 0; i < self.children_count; ++i)
@@ -6237,10 +6354,13 @@ bool tree_walking_executor::apply_element_assignment(const tree& t, node_index n
 			last = first;
 	}
 	bool ok = false;
-	if (list || range)
-		ok = _state.splice(name, first, range ? last : first, with);
+	if (append && list) [[unlikely]]
+		ok = insert_elements(name, range ? last : first, with);
 	else if (append)
-		ok = _state.append_element(name, first, values[0]);
+		// zsh's `f[a,b]+=v` appends to the element the range ends at.
+		ok = _state.append_element(name, range ? last : first, values[0]);
+	else if (list || range)
+		ok = _state.splice(name, first, range ? last : first, with);
 	else
 		ok = _state.set_element(name, first, values[0]);
 	if (!ok) {
@@ -6257,6 +6377,41 @@ bool tree_walking_executor::apply_element_assignment(const tree& t, node_index n
 	return true;
 }
 
+// zsh's GLOB_ASSIGN: `name=pattern` globs, and more than one word makes the
+// name an Array. One word replaces the name, attributes and all - `integer
+// x; x=*2` leaves x a plain scalar, as zsh does. -1 when `text` has no
+// pattern and is an ordinary assignment; otherwise the status, 0 for done.
+[[gnu::cold]] int tree_walking_executor::glob_assignment(std::string_view text,
+                                                         tl::arena_blocks& blocks,
+                                                         tl::arena_array<std::string_view>& traced) {
+	const size_t eq = text.find('=');
+	if (eq == std::string_view::npos)
+		return -1;
+	const std::string_view name = text.substr(0, eq);
+	const std::string_view value = text.substr(eq + 1);
+	if (value.find_first_of("*?[") == std::string_view::npos)
+		return -1;
+	expander ex = make_expander();
+	tl::arena_array<std::string_view> fields{_pool, 8};
+	(void)ex.expand_globbed_target(value, fields);
+	if (expansion_failed(ex))
+		return _no_match ? 1 : kExpansionError;
+	bool ok = false;
+	if (fields.size() == 1) {
+		ok = _state.unset(name) && _state.set(name, fields[0]);
+	} else {
+		ok = _state.set_array(name, {fields.data(), fields.size()});
+	}
+	if (!ok) {
+		shell_state::report_readonly({}, name);
+		return assignment_error();
+	}
+	if (_state.opts().trace)
+		traced.push(traced_list(text.substr(0, eq + 1), {fields.data(), fields.size()}, blocks,
+		                        fields.size() != 1));
+	return 0;
+}
+
 int tree_walking_executor::apply_assignments_in_order(const tree& t, node_index n,
                                                       tl::arena_blocks& blocks,
                                                       tl::arena_array<std::string_view>& traced) {
@@ -6265,6 +6420,16 @@ int tree_walking_executor::apply_assignments_in_order(const tree& t, node_index 
 		const node_index child = t.child_of(self, i);
 		const node_kind kind = t[child].kind;
 		if (kind == node_kind::assignment) {
+			static constexpr int kGlobAssign = zsh_opt::row("globassign");
+			static_assert(kGlobAssign >= 0);
+			if (_state.zsh_option_on(static_cast<size_t>(kGlobAssign))) [[unlikely]] {
+				if (const int globbed = glob_assignment(t.text_of(t[child]), blocks, traced);
+				    globbed >= 0) {
+					if (globbed != 0)
+						return globbed;
+					continue;
+				}
+			}
 			const assignment_parts parts = expand_assignment_parts(t.text_of(t[child]), blocks);
 			// Checked BEFORE the assignment lands: dash leaves x unset after
 			// `sh -u -c 'x=${y}'` rather than assigning the empty string it never

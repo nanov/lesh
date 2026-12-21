@@ -98,6 +98,26 @@ assignment_head classify_head(std::string_view text) noexcept {
 	return head;
 }
 
+// zsh's `2=x` and `3+=y`, which set a positional parameter: digits, then `=`
+// or `+=`. No list and no subscript.
+assignment_head classify_positional(std::string_view text) noexcept {
+	assignment_head head;
+	if (text.empty() || text[0] < '1' || text[0] > '9')
+		return head;
+	size_t i = 1;
+	while (i < text.size() && text[i] >= '0' && text[i] <= '9')
+		++i;
+	if (i < text.size() && text[i] == '+') {
+		head.flags |= extended_append;
+		head.extended = true;
+		++i;
+	}
+	if (i >= text.size() || text[i] != '=')
+		return {};
+	head.assignment = true;
+	return head;
+}
+
 // Reserved words are recognised by POSITION, not lexically. `if` is a keyword in
 // command position and an ordinary argument elsewhere - `echo if` prints `if`.
 // The lexer deliberately has no reserved-word token kind (#9); this is where the
@@ -2642,7 +2662,9 @@ private:
 					// One read of the word answers both: a plain assignment, an
 					// assignment POSIX has no spelling for (#283), or the command
 					// name. After the name `f+=x` is an argument like any other.
-					const assignment_head head = classify_head(text_of_token(at));
+					assignment_head head = classify_head(text_of_token(at));
+					if (!head.assignment && _zsh_grammar) [[unlikely]]
+						head = classify_positional(text_of_token(at));
 					if (head.list_capable && peek().kind == token_kind::lparen &&
 					    (peek().flags & flag_preceded_by_blank) == 0) [[unlikely]] {
 						_scratch.push(parse_array_list(at, head.flags));

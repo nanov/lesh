@@ -844,7 +844,7 @@ TEST_F(ExecutorArray, ARefusedElementWriteIsAnAssignmentError) {
 	ASSERT_EQ(run("f=(a b)"), 0);
 	// zsh's error abort, status 1, under errorabort (#394); 2 without it.
 	EXPECT_EQ(run("f[0]=z 2>/dev/null"), 1);
-	EXPECT_EQ(run("f[2]+=(x) 2>/dev/null"), 1);
+	EXPECT_EQ(run("s=x; s[1]+=(y) 2>/dev/null"), 1) << "a list into a scalar";
 	EXPECT_EQ(elements_of(state, "f"), (strings{"a", "b"}));
 	state.install_emulation({emulation::sh, true});
 	EXPECT_EQ(run("f[-9]=z 2>/dev/null"), 2);
