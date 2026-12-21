@@ -24,6 +24,10 @@ true | false
 --- pipeline status is the last command's, inverted
 false | true
 
+--- the last stage of a pipeline is a subshell under sh (#399)
+v=old; echo x | read v; echo "[$v]"; n=0; printf 'a\nb\n' | while read l; do n=$((n+1)); done; echo $n
+f() { g=1; }; echo a | f; echo "${g-unset}"; echo a | cd /; pwd | grep -c '^/$' || :
+
 --- single quotes suppress expansion
 echo 'literal $HOME'
 
