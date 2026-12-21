@@ -1105,6 +1105,21 @@ The questions below were put to the owner. The answers:
   scrolls by that shortfall and no more. With the row unknown it opens whole
   below. `lesh.complete{ popup = { placement = "above" } }` keeps the rule
   below as an option.
+- **The popup over the output (owner, 2026-12-21; #406 phase 1).** When the
+  prompt sits at the screen's bottom and the popup does not fit below, it
+  opens directly above the frame, over the previous output, and the output
+  comes back exactly when it closes. Nothing scrolls. This needs a terminal
+  that can be read back, and today that is Rex: lesh reads the rows above the
+  prompt once per prompt (GHOSTSNP, falling back to `format vt`), paints the
+  popup at absolute rows inside `?2026` with DECSC/DECRC, and on close reads
+  the screen again to find the popup before restoring: in place, `k` rows
+  higher if output scrolled meanwhile, or not at all if it is gone. A resize
+  drops the saved rows. There is **no setting**: detection is automatic (the
+  `REX_*` variables, a socket, no multiplexer or ssh in between, and the
+  block confirmed to be this lesh's terminal at the first read), and any
+  failure turns the path off for the session and leaves the placement above.
+  The only switch is internal, for tests (`event_loop::install_save_under`).
+  The code is `src/ui/rex/`.
 - **B1, B3 and B8 decided as recommended.**
   - B1: the walk stays Up's default, and binding Up to the `history_up` action
     is the opt-in.
