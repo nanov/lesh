@@ -240,86 +240,242 @@ private:
 		return out;
 	}
 
-	void add_param(tl::small_string& params, std::string_view text) const {
-		if (!params.empty())
-			params.push_back(';');
-		params.append(text);
-	}
-	void add_param(tl::small_string& params, unsigned value) const {
-		if (!params.empty())
-			params.push_back(';');
-		append_uint(params, value);
-	}
+	// One SGR sequence, `ESC[` through `m`, built on the stack (#395). The
+	// longest one `change_into` can write - the off-switches, the attributes and
+	// two truecolour colours - is under seventy bytes, and building in place
+	// keeps a style switch off the heap and costs the output one append.
+	class sgr_sequence {
+	public:
+		sgr_sequence() noexcept {
+			_bytes[0] = '\x1b';
+			_bytes[1] = '[';
+		}
 
-	void add_color(tl::small_string& params, bool foreground, color which) const {
+		void add(unsigned value) noexcept {
+			separate();
+			LESH_ASSERT(value < 1000);
+			if (value >= 100)
+				_bytes[_size++] = static_cast<char>('0' + value / 100);
+			if (value >= 10)
+				_bytes[_size++] = static_cast<char>('0' + value / 10 % 10);
+			_bytes[_size++] = static_cast<char>('0' + value % 10);
+		}
+		void add(std::string_view text) noexcept {
+			separate();
+			std::memcpy(_bytes + _size, text.data(), text.size());
+			_size = static_cast<std::uint8_t>(_size + text.size());
+		}
+
+		[[nodiscard]] bool empty() const noexcept { return _size == PREFIX; }
+		// The bytes the finished sequence will be, `m` included.
+		[[nodiscard]] std::size_t length() const noexcept { return _size + 1u; }
+		void append_to(tl::small_string& out) noexcept {
+			_bytes[_size] = 'm';
+			out.append(_bytes, _size + 1u);
+		}
+
+	private:
+		static constexpr std::uint8_t PREFIX = 2;
+		void separate() noexcept {
+			LESH_ASSERT(_size + 18u < sizeof _bytes);  // room for `;38;2;255;255;255`
+			if (_size > PREFIX)
+				_bytes[_size++] = ';';
+		}
+
+		char _bytes[96];
+		std::uint8_t _size = PREFIX;
+	};
+
+	void add_color(sgr_sequence& params, bool foreground, color which) const {
 		const unsigned base = foreground ? 30u : 40u;
 		switch (which.kind) {
 			case color_kind::terminal_default:
-				add_param(params, base + 9);  // 39 / 49
+				params.add(base + 9);  // 39 / 49
 				break;
 			case color_kind::indexed:
 				// Already a palette slot. Never rewritten: the user may have
 				// redefined it, and resolving it to RGB would replace their
 				// choice with ours.
-				add_param(params, base + 8);
-				add_param(params, 5u);
-				add_param(params, which.index);
+				params.add(base + 8);
+				params.add(5u);
+				params.add(which.index);
 				break;
 			case color_kind::truecolor:
-				add_param(params, base + 8);
+				params.add(base + 8);
 				if (_caps.colors == color_depth::truecolor) {
-					add_param(params, 2u);
-					add_param(params, which.r);
-					add_param(params, which.g);
-					add_param(params, which.b);
+					params.add(2u);
+					params.add(which.r);
+					params.add(which.g);
+					params.add(which.b);
 				} else {
-					add_param(params, 5u);
-					add_param(params, quantize_to_256(which.r, which.g, which.b));
+					params.add(5u);
+					params.add(quantize_to_256(which.r, which.g, which.b));
 				}
 				break;
 		}
 	}
 
+	// The underline as the terminal holds it: ONE state, not two bits. `4`
+	// replaces a curl and `4:3` replaces a plain line, so moving between them
+	// needs no `24` first; `resolved` has already folded the curl into a plain
+	// line where the terminal has none.
+	[[nodiscard]] static unsigned underline_level(attribute attrs) noexcept {
+		if (has(attrs, attribute::undercurl))
+			return 2;
+		return has(attrs, attribute::underline) ? 1 : 0;
+	}
+
+	// The parameters that take the terminal from `from` to `to`, turning off
+	// with the specific switches (#395): 22 bold and dim, 23 italic, 24 the
+	// underline, 27 reverse, 29 strikethrough, 39/49 the colours. Answers
+	// whether `to` is default; from it, `ESC[0;...m` restating `to` whole.
+	//
+	// 22 IS NORMAL INTENSITY, which clears bold and dim TOGETHER - ECMA-48 has
+	// no switch for one of them. So when either goes off, both go, and whichever
+	// `to` keeps is restated after it: "dim off, bold on" is `22;1`.
+	void change_into(sgr_sequence& params, const style& from, const style& to) const {
+		attribute kept = from.attrs;
+		if ((from.attrs & INTENSITY & ~to.attrs) != attribute::none) {
+			params.add(22u);
+			kept = kept & ~INTENSITY;
+		}
+		const attribute added = to.attrs & ~kept;
+		if (has(added, attribute::bold))
+			params.add(1u);
+		if (has(added, attribute::dim))
+			params.add(2u);
+
+		const auto toggle = [&](attribute which, unsigned on, unsigned off) {
+			const bool was = has(from.attrs, which);
+			if (was != has(to.attrs, which))
+				params.add(was ? off : on);
+		};
+		toggle(attribute::italic, 3u, 23u);
+
+		const unsigned line_from = underline_level(from.attrs);
+		const unsigned line_to = underline_level(to.attrs);
+		if (line_from != line_to) {
+			if (line_to == 0)
+				params.add(24u);
+			else if (line_to == 1)
+				params.add(4u);
+			else
+				params.add(std::string_view{"4:3"});
+		}
+		toggle(attribute::reverse, 7u, 27u);
+		toggle(attribute::strikethrough, 9u, 29u);
+
+		if (to.fg != from.fg)
+			add_color(params, true, to.fg);
+		if (to.bg != from.bg)
+			add_color(params, false, to.bg);
+	}
+
+	static constexpr attribute INTENSITY = attribute::bold | attribute::dim;
+	// The attributes with an off-switch of their own.
+	static constexpr attribute TOGGLED =
+		attribute::italic | attribute::reverse | attribute::strikethrough;
+
+	[[nodiscard]] static std::size_t count(attribute set) noexcept {
+		return static_cast<std::size_t>(__builtin_popcount(static_cast<unsigned>(set)));
+	}
+
+	// What a parameter of `value` costs, its separator counted: a sequence is
+	// `ESC[`, then each parameter and one byte after it (a `;`, or the `m`).
+	[[nodiscard]] static std::size_t parameter_cost(unsigned value) noexcept {
+		return value >= 100 ? 4 : value >= 10 ? 3 : 2;
+	}
+
+	// What `add_color` writes for `which`, by the same count.
+	[[nodiscard]] std::size_t color_cost(color which) const noexcept {
+		switch (which.kind) {
+			case color_kind::terminal_default:
+				return 3;  // 39 / 49
+			case color_kind::indexed:
+				return 5 + parameter_cost(which.index);  // 38;5;n
+			case color_kind::truecolor:
+				if (_caps.colors == color_depth::truecolor)
+					return 5 + parameter_cost(which.r) + parameter_cost(which.g)
+					     + parameter_cost(which.b);
+				return 5 + parameter_cost(quantize_to_256(which.r, which.g, which.b));
+		}
+		return 0;
+	}
+
+	// Whether `ESC[0;...m` restating `to` is no longer than the switches
+	// `change_into(from, to)` writes - COUNTED, not built, so a switch builds
+	// one sequence. Only the parts the two spell differently are counted: a
+	// colour that changed to a non-default value is the same parameters in
+	// both. When nothing turns off, the switches are a subset of the restate's
+	// parameters and the answer is no without counting.
+	[[nodiscard]] bool reset_is_no_longer(const style& from, const style& to) const noexcept {
+		bool turned_off = false;
+		std::size_t change = 0;
+		std::size_t restate = 2;  // the `0`
+
+		attribute kept = from.attrs;
+		if ((from.attrs & INTENSITY & ~to.attrs) != attribute::none) {
+			change += 3;  // 22
+			kept = kept & ~INTENSITY;
+			turned_off = true;
+		}
+		change += 2 * count(to.attrs & ~kept & INTENSITY);
+		const attribute went_off = from.attrs & ~to.attrs & TOGGLED;
+		change += 3 * count(went_off) + 2 * count(to.attrs & ~from.attrs & TOGGLED);
+		turned_off = turned_off || went_off != attribute::none;
+		restate += 2 * count(to.attrs & (INTENSITY | TOGGLED));
+
+		const unsigned line_from = underline_level(from.attrs);
+		const unsigned line_to = underline_level(to.attrs);
+		if (line_from != line_to) {
+			change += line_to == 0 ? 3 : line_to == 1 ? 2 : 4;
+			turned_off = turned_off || line_to == 0;
+		}
+		restate += line_to == 2 ? 4 : line_to == 1 ? 2 : 0;
+
+		const auto colour = [&](color was, color now) {
+			if (was != now) {
+				if (now == color::of_default()) {
+					change += 3;  // 39 / 49
+					turned_off = true;
+				}
+			} else if (now != color::of_default()) {
+				restate += color_cost(now);
+			}
+		};
+		colour(from.fg, to.fg);
+		colour(from.bg, to.bg);
+		return turned_off && restate <= change;
+	}
+
+	// THE SHORTEST CORRECT SWITCH (#395). Two candidates: the specific
+	// off-switches plus whatever turns on, or `0` and the whole of `want`
+	// restated - in one sequence, `ESC[0;1;...m`. A tie goes to the reset,
+	// which states the whole pen.
 	void set_pen(const style& raw) {
 		const style want = resolved(raw);
 		if (want == _pen)
 			return;
 
-		if ((_pen.attrs & ~want.attrs) != attribute::none) {
-			// Something has to turn OFF, and the off-switches do not partition
-			// the attributes: SGR 22 clears bold and dim together, so "dim off,
-			// bold still on" cannot be said in one parameter. Reset and restate.
-			_out.append("\x1b[0m");
-			_pen = style{};
-			if (want == _pen)
-				return;
+		const bool reset = reset_is_no_longer(_pen, want);
+#ifdef LESH_ENABLE_ASSERTS
+		{
+			sgr_sequence change;
+			change_into(change, _pen, want);
+			sgr_sequence restate;
+			restate.add(0u);
+			change_into(restate, style{}, want);
+			LESH_ASSERT(reset == (restate.length() <= change.length()) || change.empty());
 		}
-
-		tl::small_string params;
-		const attribute added = want.attrs & ~_pen.attrs;
-		if (has(added, attribute::bold))
-			add_param(params, 1u);
-		if (has(added, attribute::dim))
-			add_param(params, 2u);
-		if (has(added, attribute::italic))
-			add_param(params, 3u);
-		if (has(added, attribute::undercurl))
-			add_param(params, "4:3");  // resolved() already removed it when unsupported
-		else if (has(added, attribute::underline))
-			add_param(params, 4u);
-		if (has(added, attribute::reverse))
-			add_param(params, 7u);
-		if (has(added, attribute::strikethrough))
-			add_param(params, 9u);
-		if (want.fg != _pen.fg)
-			add_color(params, true, want.fg);
-		if (want.bg != _pen.bg)
-			add_color(params, false, want.bg);
-
-		LESH_ASSERT(!params.empty());
-		_out.append("\x1b[");
-		_out.append(params);
-		_out.push_back('m');
+#endif
+		sgr_sequence params;
+		if (reset)
+			params.add(0u);
+		change_into(params, reset ? style{} : _pen, want);
+		// Empty only when the two pens are the same picture - a curl that is
+		// also flagged a plain underline, say - and then there is nothing to say.
+		if (!params.empty())
+			params.append_to(_out);
 		_pen = want;
 	}
 

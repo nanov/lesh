@@ -771,7 +771,7 @@ TEST(LeshperLayoutSgr, EveryAttributeAndItsOff) {
 	                          | attribute::strikethrough));
 
 	// 22 clears bold AND dim, which is not this reader being lossy - it is why
-	// the blitter resets and restates rather than turning one attribute off.
+	// the blitter restates whichever of the two stays on after a 22 (#395).
 	EXPECT_FALSE(has(apply_sgr("\x1B[22m", all).attrs, attribute::bold));
 	EXPECT_FALSE(has(apply_sgr("\x1B[22m", all).attrs, attribute::dim));
 	EXPECT_TRUE(has(apply_sgr("\x1B[22m", all).attrs, attribute::italic));

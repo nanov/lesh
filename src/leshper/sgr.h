@@ -256,9 +256,9 @@ constexpr void read_extended_color(parameters& params, color& out) noexcept {
 			case 9:  pen.attrs |= attribute::strikethrough; break;
 
 			// 22 clears bold AND dim, which is not this file being lossy - it is
-			// the reason `set_pen` resets and restates rather than turning one
-			// attribute off. The off-switches do not partition the attributes in
-			// either direction.
+			// why `set_pen` restates whichever of the two stays on after a 22
+			// (#395). The off-switches do not partition the attributes in either
+			// direction.
 			case 22: pen.attrs = pen.attrs & ~(attribute::bold | attribute::dim); break;
 			case 23: pen.attrs = pen.attrs & ~attribute::italic; break;
 			case 24: pen.attrs = pen.attrs & ~(attribute::underline | attribute::undercurl);

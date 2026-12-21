@@ -19,6 +19,8 @@
 #include "fiber/scheduler.h"
 #include "leshnici/leshnici.h"
 #include "leshper/abi.h"
+#include "leshper/blit.h"
+#include "leshper/surface.h"
 #include "leshper/registry.h"
 #include "leshper/editor.h"
 #include "leshper/keymap.h"
@@ -148,7 +150,17 @@ struct driven_loop {
 	driven_loop() {
 		std::ignore = ::pipe(_in);
 		::fcntl(_in[0], F_SETFL, O_NONBLOCK);
-		_null = ::open("/dev/null", O_WRONLY);
+		// `LESH_BENCH_BYTES=1` sends the frames to an unlinked temp file instead
+		// of /dev/null (#395), so a row can report the bytes it wrote per op. A
+		// separate pass: the timed rows keep /dev/null and stay comparable.
+		if (counting_bytes()) {
+			char name[] = "/tmp/lesh_bench_bytes.XXXXXX";
+			_null = ::mkstemp(name);
+			if (_null >= 0)
+				::unlink(name);
+		} else {
+			_null = ::open("/dev/null", O_WRONLY);
+		}
 		options.manage_terminal = false;
 		options.prompt = "> ";
 	}
@@ -163,6 +175,18 @@ struct driven_loop {
 	[[nodiscard]] ui::loop_fds fds() const { return ui::loop_fds{_in[0], _null}; }
 	void type(std::string_view bytes) const {
 		std::ignore = ::write(_in[1], bytes.data(), bytes.size());
+	}
+
+	[[nodiscard]] static bool counting_bytes() {
+		static const bool on = std::getenv("LESH_BENCH_BYTES") != nullptr;
+		return on;
+	}
+	// Bytes the loop has written so far; zero unless `counting_bytes`.
+	[[nodiscard]] long long written() const {
+		struct stat st {};
+		if (!counting_bytes() || ::fstat(_null, &st) != 0)
+			return 0;
+		return static_cast<long long>(st.st_size);
 	}
 
 	ui::loop_options options;
@@ -495,6 +519,19 @@ double median_ns(std::size_t iterations, F&& body) {
 	return rounds[2];
 }
 
+// Under `LESH_BENCH_BYTES`, what `one` writes per call over 1000 calls: the
+// frame bytes a row costs the terminal, printed under the row's timing.
+template <typename F>
+void report_bytes(const driven_loop& driver, F&& one) {
+	if (!driven_loop::counting_bytes())
+		return;
+	const long long before = driver.written();
+	for (int i = 0; i < 1000; ++i)
+		one();
+	std::printf("  %-40s %12.1f bytes/op\n", "",
+	            static_cast<double>(driver.written() - before) / 1000.0);
+}
+
 void bench_editor() {
 	std::printf("\neditor (ns per op, median of 5)\n");
 	const std::string line(60, 'x');
@@ -533,6 +570,7 @@ void bench_editor() {
 		for (int i = 0; i < 100; ++i)
 			one();
 		std::printf("  %-40s %12.1f ns\n", name, median_ns(iterations, one));
+		report_bytes(driver, one);
 	};
 	render_row("render (edit + render, 60 bytes)", 60, 20000);
 	render_row("long redraw (edit + render, 2000 bytes)", 2000, 5000);
@@ -557,6 +595,57 @@ void bench_editor() {
 // one `render` through the loop, over twelve candidates on an 80x40 screen.
 // Once with the menu below the line, once with the completion popup, so the
 // two compare like with like.
+// THE BLITTER ALONE (#395): a twelve-row popup-shaped frame - a reverse,
+// coloured selection, bold underlined match text, a dimmed description - with
+// the selection moving down one row and back, as `update` sees a menu key; and
+// the whole frame painted, as an open does. No layout and no write, so the
+// rows price the diff and the SGR switches and nothing else.
+void bench_blit() {
+	std::printf("\nblitter (popup-shaped 40x12 frame, ns per op, median of 5)\n");
+	using leshper::attribute;
+	using leshper::color;
+	using leshper::style;
+	leshper::cluster_pool pool;
+	const auto frame = [&](std::uint16_t selected) {
+		leshper::surface made{40, 12};
+		const style frame_pen{color::of_index(2), color::of_index(8), attribute::none};
+		const style hit{color::of_default(), color::of_default(),
+		                attribute::bold | attribute::underline};
+		const style tail{color::of_index(244), color::of_default(), attribute::dim};
+		for (std::uint16_t row = 0; row < 12; ++row) {
+			const bool on = row == selected;
+			const style sel{color::of_index(2), on ? color::of_index(8) : color::of_default(),
+			                on ? attribute::reverse : attribute::none};
+			std::uint16_t at = made.write(pool, row, 0, " c", sel);
+			at = static_cast<std::uint16_t>(at + made.write(pool, row, at, " ", frame_pen));
+			at = static_cast<std::uint16_t>(at + made.write(pool, row, at, "ch", hit));
+			at = static_cast<std::uint16_t>(at + made.write(pool, row, at, "eckout", style{}));
+			(void)made.write(pool, row, static_cast<std::uint16_t>(at + 4), "switch branches", tail);
+		}
+		return made;
+	};
+	const leshper::surface first = frame(0);
+	const leshper::surface second = frame(1);
+	const leshper::blitter blit{pool};
+	tl::small_string out;
+	bool down = true;
+	const auto move = [&] {
+		out.clear();
+		blit.update_into(down ? first : second, down ? second : first, out);
+		down = !down;
+		benchmark_sink += static_cast<int>(out.size());
+	};
+	std::printf("  %-40s %12.1f ns  (%zu bytes)\n", "update (selection moves)",
+	            median_ns(200000, move), out.size());
+	const auto paint = [&] {
+		out.clear();
+		blit.paint_into(first, out);
+		benchmark_sink += static_cast<int>(out.size());
+	};
+	std::printf("  %-40s %12.1f ns  (%zu bytes)\n", "paint (whole frame)", median_ns(50000, paint),
+	            out.size());
+}
+
 void bench_menu(std::string_view only) {
 	std::printf("\nmenu key (step + render, ns per key, median of 5)\n");
 	const auto menu_row = [](const char* name, leshper::complete_menu menu) {
@@ -594,6 +683,7 @@ void bench_menu(std::string_view only) {
 		for (int i = 0; i < 100; ++i)
 			one();
 		std::printf("  %-40s %12.1f ns\n", name, median_ns(20000, one));
+		report_bytes(driver, one);
 	};
 	// `lesh_bench menu below` or `menu popup` runs one row, for a process-wide
 	// instruction count of one menu.
@@ -637,6 +727,7 @@ void bench_picker(std::string_view only) {
 		for (int i = 0; i < 20; ++i)
 			timed();
 		std::printf("  %-40s %12.1f ns\n", name, median_ns(iterations, timed));
+		report_bytes(driver, timed);
 	};
 	const auto press = [](leshper::state& s, char32_t key) {
 		(void)leshper::step(s, leshper::event{leshper::key_event::of(key)});
@@ -1129,6 +1220,11 @@ int main(int argc, char** argv) {
 	// `lesh_bench typeahead [bytes]` runs the terminal read path alone (#264).
 	if (argc > 1 && std::string_view{argv[1]} == "typeahead") {
 		bench_typeahead(argc > 2 && std::string_view{argv[2]} == "bytes");
+		return 0;
+	}
+	// `lesh_bench blit` runs the blitter rows alone (#395).
+	if (argc > 1 && std::string_view{argv[1]} == "blit") {
+		bench_blit();
 		return 0;
 	}
 	// `lesh_bench menu` runs the menu-key rows alone (#381).
