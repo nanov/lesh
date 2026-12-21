@@ -1227,7 +1227,10 @@ private:
 	// command, a function body's commands, the commands of a `for` body. Before
 	// that, a fork for anything else - a sibling substitution, a `$( )` - does
 	// not keep a pipe open its reader is waiting to see closed.
-	void inherit_process_subs(size_t mark) noexcept;
+	[[gnu::cold, gnu::noinline]] void inherit_process_subs(size_t mark) noexcept;
+	// A function body's commands hold the fds of the call's words: those not
+	// yet handed to a command (#400). Reached only from a tree that has one.
+	[[gnu::cold, gnu::noinline]] void hand_process_subs_to_body() noexcept;
 	// Closes the shell's ends from `mark` on, once the command has them: an
 	// external command right after it starts.
 	void close_process_sub_fds(size_t mark) noexcept;

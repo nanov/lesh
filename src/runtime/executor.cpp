@@ -3229,13 +3229,18 @@ int tree_walking_executor::run_for(const tree& t, node_index n) {
 			items.push(std::string_view{copy, arg.size()});
 		}
 	} else {
-		const size_t process_subs_mark = _process_subs.size();
-		for (uint32_t i = 0; i < word_count; ++i)
-			ex.expand_word(t, t.child_of(self, i), items);
 		// `for f in <(ls); do cat $f; done`: the body's commands hold the fd
-		// (#400).
-		if (process_subs_since(process_subs_mark)) [[unlikely]]
-			inherit_process_subs(process_subs_mark);
+		// (#400). A tree without one never reads the pending list.
+		if (t.has_process_subs()) [[unlikely]] {
+			const size_t process_subs_mark = _process_subs.size();
+			for (uint32_t i = 0; i < word_count; ++i)
+				ex.expand_word(t, t.child_of(self, i), items);
+			if (process_subs_since(process_subs_mark))
+				inherit_process_subs(process_subs_mark);
+		} else {
+			for (uint32_t i = 0; i < word_count; ++i)
+				ex.expand_word(t, t.child_of(self, i), items);
+		}
 		// The word list is the loop's whole input, so a fatal expansion here means
 		// there is nothing to iterate and nothing to decide from. It was REPORTED
 		// and then ignored: `sh -u -c 'for i in $nope; do echo x; done; echo reached'`
@@ -4320,11 +4325,10 @@ bool tree_walking_executor::search_path_for_dot(std::string_view name,
 		tl::arena_array<char*> words{_pool, 8};
 		_expansion_error = false;
 		_no_match = false;
-		const size_t process_subs_mark = _process_subs.size();
 		(void)build_argv(t, call, words, blocks, nullptr);
 		// `() { cat $1 } <(ls)`: the body's commands hold the fd (#400).
-		if (process_subs_since(process_subs_mark)) [[unlikely]]
-			inherit_process_subs(process_subs_mark);
+		if (t.has_process_subs()) [[unlikely]]
+			hand_process_subs_to_body();
 		if (_expansion_error) {
 			_state.unset_function(kName);
 			return _no_match ? 1 : kExpansionError;
@@ -4450,7 +4454,7 @@ int tree_walking_executor::run_function_definition(const tree& t, node_index n) 
 	return _state.zsh_frame_now().relative(_state.where().line) + 1;
 }
 
-bool tree_walking_executor::try_run_function(const tree&, tl::arena_array<char*>& argv,
+bool tree_walking_executor::try_run_function(const tree& t, tl::arena_array<char*>& argv,
                                              int& status,
                                              const shell_state::function_definition* known) {
 	const shell_state::function_definition* found =
@@ -4467,9 +4471,11 @@ bool tree_walking_executor::try_run_function(const tree&, tl::arena_array<char*>
 	const shell_state::function_definition target = *found;
 	const shell_state::command_origin caller = _state.command_origin_now();
 	// `f <(ls)`: the body's commands hold the fd (#400), and the list that
-	// called f finishes it once f is over.
-	if (!_process_subs.empty()) [[unlikely]]
-		inherit_process_subs(first_unhanded_process_sub());
+	// called f finishes it once f is over. Only a tree with one in it - the
+	// caller's, which holds the call's words - can have started one, so a call
+	// from any other reads the tree's bit and nothing else.
+	if (t.has_process_subs()) [[unlikely]]
+		hand_process_subs_to_body();
 
 	// zsh's FUNCNEST (#269), and zsh's words. The depth is this PROCESS's, and a
 	// subshell is a fork that inherits it, so `f() { x=$(f); }` stops at the limit
@@ -9261,6 +9267,11 @@ substitution_result tree_walking_executor::start_process_sub(std::string_view wh
 	path.assign("/dev/fd/");
 	path.append(tl::decimal(fd).view());
 	return substitution_result::ok;
+}
+
+void tree_walking_executor::hand_process_subs_to_body() noexcept {
+	if (!_process_subs.empty())
+		inherit_process_subs(first_unhanded_process_sub());
 }
 
 void tree_walking_executor::inherit_process_subs(size_t mark) noexcept {
