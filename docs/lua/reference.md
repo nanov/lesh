@@ -400,6 +400,46 @@ sets of names are disjoint.
 `false`. `lesh.api.complete_set(map)` and `lesh.api.complete_get(name)` bind
 them. `zstyle` (#372) can write the same struct through the same verbs.
 
+### Providers
+
+`lesh.complete.provider(name, fn_or_table) -> handle` (#308) answers Tab for
+the words after command `name`. `"*"` registers the fallback, asked for a
+command nothing else answers. A user provider comes first, then lesh's own
+(cd, kill, git, ssh and the rest), then the command's fish completion file,
+then the fallback. Registering a name again replaces the first registration,
+whose handle then reports `alive() == false`. `handle:close()` removes it,
+and a config reload undoes it like any other registration. Without a line
+editor the call returns `nil, "no line editor"`.
+
+A function receives `ctx` with `words` (the command's words, unquoted),
+`current` (1-based index of the word being completed), `prefix` (that word),
+`context` (`"argument"`, `"option"`, `"option_value"`) and `command`. It
+returns one of:
+
+- a list whose items are strings or `{label, description, kind = "option"}`
+  rows (`label` and `description` also work as named fields), plus
+  `files = true`, `dirs = true` or `commands = true` to add those;
+- the string `"files"`, `"dirs"` or `"commands"`;
+- nil, which passes the question to the next tier.
+
+```lua
+lesh.complete.provider("deploy", function(ctx)
+  if ctx.current == 2 then
+    return { { "staging" }, { "production", "the real one" } }
+  end
+  return "files"
+end)
+
+lesh.complete.provider("mytask", {
+  options = { ["--force"] = "overwrite", { "-v", "verbose" }, "--quiet" },
+  args = { "build", { "test", "run the tests" } },   -- or "files", "dirs", a function
+})
+```
+
+The table form offers `options` when the prefix starts with `-`, and `args`
+otherwise. A provider runs in the provider context: it may not run a command
+(`lesh.run` raises there), and an error is reported once and then passes.
+
 ## `lesh.var` — shell variables
 
 | Name | Signature | Cost | Errors | Status |
