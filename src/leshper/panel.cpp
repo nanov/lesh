@@ -1623,7 +1623,14 @@ struct painter {
 						: columns == nullptr ? panel_role::panel
 						                     : columns[c].role;
 					const panel_align align = columns == nullptr ? panel_align::left : columns[c].align;
-					const style pen = cell_pen(one->style_id, role, row_pen);
+					// THE SELECTED ROW'S TEXT AND ITS QUIET COLUMNS wear their
+					// own roles (`ui.menu.selection.text`, `.extra`), so a
+					// selection band with a colour keeps it under the label.
+					const panel_role worn = !is_selected                ? role
+					                        : role == panel_role::panel  ? panel_role::selection_text
+					                        : role == panel_role::detail ? panel_role::selection_extra
+					                                                     : role;
+					const style pen = cell_pen(one->style_id, worn, row_pen);
 					// A one-line row's `↵` is dim, except on the selection bar.
 					style newline = pen;
 					if (!is_selected)
@@ -1692,11 +1699,13 @@ struct painter {
 			const auto column = static_cast<std::uint16_t>(
 				area.column + (r % static_cast<std::size_t>(across)) * column_width);
 			const panel_cell* one = window.cell(window.row(r), 0);
-			const style pen = window.first + r == selected ? on(panel_role::selection, base()) : base();
+			const bool is_selected = window.first + r == selected;
+			const style pen = is_selected ? on(panel_role::selection, base()) : base();
 			clip_fill(into, clips.top(), line, column, clamp_u16(column + column_width - 2), pen);
 			if (one != nullptr)
 				cell_text(line, column, clamp_u16(column_width - 2), one->text, window.spans_of(*one),
-				          one->span_count, panel_align::left, cell_pen(one->style_id, panel_role::panel, pen));
+				          one->span_count, panel_align::left,
+				          cell_pen(one->style_id, is_selected ? panel_role::selection_text : panel_role::panel, pen));
 		}
 	}
 
@@ -1983,6 +1992,7 @@ void paint_plain_list(surface& into, cluster_pool& pool, const panel_paint& pain
 	if (shown == 0)
 		return;
 	const style selection = layer_pen(role_pen(paint, panel_role::selection, clear, under), base);
+	const style selection_text = role_pen(paint, panel_role::selection_text, clear, under);
 	const style match = role_pen(paint, panel_role::match, clear, under);
 	const std::size_t selected =
 		paint.slot == nullptr ? static_cast<std::size_t>(-1) : paint.slot->selected;
@@ -2001,7 +2011,7 @@ void paint_plain_list(surface& into, cluster_pool& pool, const panel_paint& pain
 			clip_fill(into, rect{0, 0, rows, columns}, line, 0, columns, row_pen);
 		if (cell == nullptr)
 			continue;
-		style mine = own;
+		style mine = is_selected ? selection_text : own;
 		if (cell->style_id != 0 && paint.theme != nullptr)
 			mine = paint.theme->over(cell->style_id, mine);
 		const style pen = layer_pen(mine, row_pen);

@@ -2520,6 +2520,7 @@ void event_loop::render() {
 			(void)lesh_style_intern(_registry, "menu", &_menu_ids[0]);
 			(void)lesh_style_intern(_registry, "menu.selection", &_menu_ids[1]);
 			(void)lesh_style_intern(_registry, "menu.header", &_menu_ids[2]);
+			(void)lesh_style_intern(_registry, "menu.selection.text", &_menu_ids[3]);
 			_theme.sync(_registry->styles, _registry->literal_pens);
 			apply_theme_overrides(_registry->styles);
 		}
@@ -2528,6 +2529,7 @@ void event_loop::render() {
 			_menu_pens.entry = _theme.over(_menu_ids[0], plain.entry);
 			_menu_pens.selected = _theme.over(_menu_ids[1], plain.selected);
 			_menu_pens.header = _theme.over(_menu_ids[2], plain.header);
+			_menu_pens.selected_text = _theme.over(_menu_ids[3], plain.selected_text);
 			_menu_pens_generation = _theme.generation();
 		}
 		in.pager_pen = _menu_pens;
@@ -2816,10 +2818,6 @@ void event_loop::apply_theme_overrides(
 			continue;
 		}
 		derive_color_variable(names[id], row.name);
-		const auto* const found = leshper::find_default_style(names[id]);
-		row.has_base = found != nullptr;
-		if (found != nullptr)
-			row.base = found->pen;
 		_theme_overrides.push_back(std::move(row));
 	}
 
@@ -2854,16 +2852,12 @@ void event_loop::apply_theme_overrides(
 		theme_override& row = _theme_overrides[id];
 		if (row.literal)
 			continue;
-		const auto restore_default = [&] {
-			if (row.has_base)
-				_theme.bind(static_cast<std::uint32_t>(id), row.base);
-			else
-				// No default row at all - a plugin's own vocabulary. Back to
-				// theme.h's degradation: the id is unknown again and `over` hands
-				// the caller's pen straight back, which is ordinary text rather
-				// than a colour nobody chose.
-				_theme.unbind(static_cast<std::uint32_t>(id));
-		};
+		// Back to the catalogue's default - its pen or link, and its adaptive
+		// spec. A name with no row at all - a plugin's own vocabulary - goes
+		// back to theme.h's degradation: the id is unknown again and `over`
+		// hands the caller's pen straight back, which is ordinary text rather
+		// than a colour nobody chose.
+		const auto restore_default = [&] { _theme.restore(static_cast<std::uint32_t>(id)); };
 
 		std::string_view value;
 		if (!_shell_knowledge->variable(row.name, value)) {

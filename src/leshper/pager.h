@@ -173,6 +173,9 @@ struct pager_pens {
 	style header{style{color::of_default(), color::of_default(), attribute::dim}};
 	style entry{};
 	style selected{style{color::of_default(), color::of_default(), attribute::reverse}};
+	// The selected entry's name over `selected` (`menu.selection.text`):
+	// nothing of its own by default.
+	style selected_text{};
 
 	friend bool operator==(const pager_pens&, const pager_pens&) noexcept = default;
 };

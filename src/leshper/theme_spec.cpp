@@ -23,11 +23,12 @@ std::size_t find_top(std::string_view text, char want, std::size_t from = 0) noe
 	return std::string_view::npos;
 }
 
-enum class call_op : std::uint8_t { none, darken, lighten, saturate, desaturate, mix, alpha };
+enum class call_op : std::uint8_t { none, darken, lighten, elevate, saturate, desaturate, mix, alpha };
 
 call_op op_named(std::string_view name) noexcept {
 	if (name == "darken") return call_op::darken;
 	if (name == "lighten") return call_op::lighten;
+	if (name == "elevate") return call_op::elevate;
 	if (name == "saturate") return call_op::saturate;
 	if (name == "desaturate") return call_op::desaturate;
 	if (name == "mix") return call_op::mix;
@@ -36,8 +37,14 @@ call_op op_named(std::string_view name) noexcept {
 }
 
 // `N`, `N.D`, `.D`, each with an optional `%`: the digits through the one
-// numeric parser (substrate/numeric.h), the point and the scale here.
-bool parse_amount(std::string_view text, double& out) noexcept {
+// numeric parser (substrate/numeric.h), the point and the scale here. A
+// leading `-` only where `negative` allows it (`elevate`'s sink).
+bool parse_amount(std::string_view text, double& out, bool negative = false) noexcept {
+	bool minus = false;
+	if (negative && !text.empty() && text.front() == '-') {
+		minus = true;
+		text.remove_prefix(1);
+	}
 	bool percent = false;
 	if (!text.empty() && text.back() == '%') {
 		percent = true;
@@ -61,7 +68,11 @@ bool parse_amount(std::string_view text, double& out) noexcept {
 	out = static_cast<double>(whole.value) + static_cast<double>(fraction.value) / scale;
 	if (percent)
 		out /= 100;
-	return out <= 1.0;
+	if (out > 1.0)
+		return false;
+	if (minus)
+		out = -out;
+	return true;
 }
 
 bool is_role_char(char c) noexcept {
@@ -131,7 +142,7 @@ bool check_call(std::string_view text, int depth) noexcept {
 	if (!split_call(text, call))
 		return false;
 	double amount = 0;
-	if (!parse_amount(call.args[call.count - 1], amount))
+	if (!parse_amount(call.args[call.count - 1], amount, call.op == call_op::elevate))
 		return false;
 	for (std::size_t i = 0; i + 1 < call.count; ++i)
 		if (!check_source(call.args[i], depth + 1))
@@ -178,7 +189,7 @@ bool eval_call(std::string_view text, const terminal_colors& term, color_lookup 
 	if (!split_call(text, call))
 		return false;
 	double amount = 0;
-	if (!parse_amount(call.args[call.count - 1], amount))
+	if (!parse_amount(call.args[call.count - 1], amount, call.op == call_op::elevate))
 		return false;
 	rgb a;
 	if (!eval_source(call.args[0], term, lookup, a, depth + 1))
@@ -186,6 +197,7 @@ bool eval_call(std::string_view text, const terminal_colors& term, color_lookup 
 	switch (call.op) {
 	case call_op::darken: out = darken(a, amount); return true;
 	case call_op::lighten: out = lighten(a, amount); return true;
+	case call_op::elevate: out = elevate(a, amount); return true;
 	case call_op::saturate: out = saturate(a, amount); return true;
 	case call_op::desaturate: out = desaturate(a, amount); return true;
 	case call_op::mix:

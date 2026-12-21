@@ -1137,16 +1137,18 @@ local style_to_spec
 
 -- A colour of a role spec table: a string as the grammar spells it ("bg",
 -- "ui.float.bg", "#1e1e2e", "red", "8"), a palette number, or a derivation
--- `{ from = <colour>, darken = 0.06 }` (lighten, saturate, desaturate the
--- same), `{ from = a, mix = b, amount = t }` or `{ from = fg, over = bg,
+-- `{ from = <colour>, darken = 0.06 }` (lighten, elevate, saturate,
+-- desaturate the same; elevate also takes -1..0, which sinks), `{ from = a,
+-- mix = b, amount = t }` or `{ from = fg, over = bg,
 -- alpha = t }`, nested as deep as wanted. Compiled to the spec grammar.
 local spec_of_table
 do
-local derive_ops = { "darken", "lighten", "saturate", "desaturate" }
+local derive_ops = { "darken", "lighten", "elevate", "saturate", "desaturate" }
 
-local function amount_text(value, who)
-	if type(value) ~= "number" or value ~= value or value < 0 or value > 1 then
-		error(who .. ": an amount is a number from 0 to 1, not " .. tostring(value), 4)
+local function amount_text(value, who, signed)
+	local low = signed and -1 or 0
+	if type(value) ~= "number" or value ~= value or value < low or value > 1 then
+		error(who .. ": an amount is a number from " .. low .. " to 1, not " .. tostring(value), 4)
 	end
 	local text = string.format("%.6f", value):gsub("0+$", ""):gsub("%.$", "")
 	return text
@@ -1175,7 +1177,7 @@ local function color_text(value, who)
 	for _, name in ipairs(derive_ops) do
 		if value[name] ~= nil then
 			if op ~= nil then
-				error(who .. ": one of darken, lighten, saturate or desaturate, not both " .. op .. " and " .. name, 4)
+				error(who .. ": one of darken, lighten, elevate, saturate or desaturate, not both " .. op .. " and " .. name, 4)
 			end
 			op, amount = name, value[name]
 		end
@@ -1183,7 +1185,7 @@ local function color_text(value, who)
 	if op == nil then
 		return "lighten(" .. base .. ",0)"
 	end
-	return op .. "(" .. base .. "," .. amount_text(amount, who) .. ")"
+	return op .. "(" .. base .. "," .. amount_text(amount, who, op == "elevate") .. ")"
 end
 
 local spec_attributes = { "bold", "dim", "italic", "underline", "undercurl", "strikethrough", "reverse" }
@@ -1314,7 +1316,8 @@ local function color_op(op, two)
 		if out == nil then
 			local last = two and 3 or 2
 			error(who .. ": argument " .. bad .. ": expected "
-				.. (bad == last and "a number from 0 to 1" or "a colour '#rrggbb'"), 2)
+				.. (bad == last and (op == "elevate" and "a number from -1 to 1" or "a number from 0 to 1")
+					or "a colour '#rrggbb'"), 2)
 		end
 		return out
 	end
@@ -1323,6 +1326,7 @@ end
 color = {
 	darken = color_op("darken"),
 	lighten = color_op("lighten"),
+	elevate = color_op("elevate"),
 	saturate = color_op("saturate"),
 	desaturate = color_op("desaturate"),
 	mix = color_op("mix", true),

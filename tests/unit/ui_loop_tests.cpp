@@ -1681,6 +1681,13 @@ public:
 	}
 	[[nodiscard]] event_loop& loop() noexcept { return *_loop; }
 
+	// The terminal's OSC 10/11 answer, read as the startup query's would be.
+	void answer_colors(std::string_view reply) {
+		_loop->expect_terminal_colors();
+		_tty.type(reply);
+		(void)_loop->turn(0);
+	}
+
 	lesh::testing::fake_knowledge knowledge;
 
 private:
@@ -4353,6 +4360,36 @@ TEST(UiLoopTheme, ADerivedThemeResolvesOnceAndRepaintsResolveNothing) {
 	for (int i = 0; i < 10; ++i)
 		(void)line.repaint();
 	EXPECT_EQ(line.loop().theme_resolutions(), resolved + 1);
+}
+
+// THE ADAPTIVE DEFAULT (owner, 2026-12-21): today's palette pens until a
+// truecolor terminal answers its colours, then the card derived from them -
+// resolved once, at the answer, and never by a repaint.
+TEST(UiLoopTheme, TheDefaultFloatIsDerivedFromTheAnswerOnceAndRepaintsResolveNothing) {
+	themed_line line{"ui.float", /*truecolor=*/true};
+	line.knowledge.generation_known = true;
+	const std::string before = line.repaint();
+	EXPECT_NE(before.find("48;5;8"), std::string::npos) << "no answer: today's palette 8: " << before;
+	const std::uint64_t resolved = line.loop().theme_resolutions();
+	line.answer_colors("\x1b]10;rgb:cdcd/d6d6/f4f4\x1b\\\x1b]11;rgb:1e1e/1e1e/2e2e\x07");
+	EXPECT_EQ(line.loop().theme_resolutions(), resolved + 1) << "the answer, once";
+	const std::string after = line.repaint();
+	EXPECT_NE(after.find("48;2;44;44;61"), std::string::npos) << "elevate(bg,0.06) of #1e1e2e: " << after;
+	for (int i = 0; i < 20; ++i)
+		(void)line.repaint();
+	EXPECT_EQ(line.loop().theme_resolutions(), resolved + 1) << "a repaint resolved the theme";
+	// The one-line flip, and unsetting it.
+	line.knowledge.set_variable("LESH_COLOR_UI_FLOAT", "+elevate(bg,-0.06)");
+	EXPECT_EQ(line.repaint().find("48;2;44;44;61"), std::string::npos);
+	line.knowledge.unset_variable("LESH_COLOR_UI_FLOAT");
+	EXPECT_NE(line.repaint().find("48;2;44;44;61"), std::string::npos) << "unset: the default card again";
+}
+
+TEST(UiLoopTheme, At256ColoursTheDefaultStaysTodaysWhateverTheAnswer) {
+	themed_line line{"ui.float", /*truecolor=*/false};
+	line.answer_colors("\x1b]10;rgb:cdcd/d6d6/f4f4\x07\x1b]11;rgb:1e1e/1e1e/2e2e\x07");
+	const std::string painted = line.repaint();
+	EXPECT_NE(painted.find("48;5;8"), std::string::npos) << painted;
 }
 
 TEST(UiLoopTheme, AComponentRoleWearsItsLinkUntilItIsSetAndAgainWhenUnset) {

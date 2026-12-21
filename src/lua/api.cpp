@@ -1557,9 +1557,16 @@ int api_color_op(lua_State* L) {
 		return 2;
 	}
 	const double amount = lua_tonumber(L, amount_at);
+	// `elevate` sinks on a negative amount; every amount is within one.
+	if (!(amount <= 1.0 && amount >= (op == "elevate" ? -1.0 : 0.0))) {
+		lua_pushnil(L);
+		lua_pushinteger(L, two ? 3 : 2);
+		return 2;
+	}
 	leshper::rgb out;
 	if (op == "darken") out = leshper::darken(a, amount);
 	else if (op == "lighten") out = leshper::lighten(a, amount);
+	else if (op == "elevate") out = leshper::elevate(a, amount);
 	else if (op == "saturate") out = leshper::saturate(a, amount);
 	else if (op == "desaturate") out = leshper::desaturate(a, amount);
 	else if (op == "mix") out = leshper::mix(a, b, amount);

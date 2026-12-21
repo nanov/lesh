@@ -987,7 +987,7 @@ Neovim's highlight groups as blink.cmp uses them, and on `winborder`.
 `docs/lua/reference.md`, "UI styling", is the user's account; this is what
 was decided and why.
 
-- *Three tiers of roles.* Fifteen generic `ui.*` roles hold the pens; the
+- *Three tiers of roles.* Seventeen generic `ui.*` roles hold the pens; the
   `panel.*` roles link to them; each component's roles (`popup.*`,
   `history.*`, `dirs.*`, generated as `<component>.<panel suffix>`) link to
   `panel.*`; `menu.*` links to `ui.*`. `panel.*` stays because every theme
@@ -996,7 +996,7 @@ was decided and why.
   pens, so the look did not change. `ui.ghost` links to `suggestion` rather
   than the other way round, because `suggestion` is the role the
   highlighter and the autosuggester already intern.
-- *A catalogue with a perfect hash.* The 172 names (own pens, links,
+- *A catalogue with a perfect hash.* The 183 names (own pens, links,
   generated component names) are one constexpr table
   (`src/leshper/theme_roles.h`), with static_asserts that every link
   resolves and no name repeats. A name is found by FNV-1a and a
@@ -1022,8 +1022,9 @@ was decided and why.
   for it is `lesh.ui`, not `lesh.theme.chrome`, because a border is an
   option like `winborder`, not a colour scheme.
 - *Layers.* Base, the component's default, the global setting, the
-  component's setting. The popup's default is a rounded border with one
-  cell of padding left and right; the global default stays no border.
+  component's setting. The popup's default is no border with one cell of
+  padding left and right (the owner turned the rounded border off the same
+  day); the global default stays no border.
   A definition's own code-level override still wins over all four (the full
   history look keeps its `>` marker).
 - *Placement counts the chrome.* The popup's three-row floor counts list
@@ -1036,6 +1037,21 @@ was decided and why.
   when a pen in use derives from a palette slot. Until an answer arrives a
   derived colour keeps its fallback. Without truecolor a derived colour is
   quantized to 256 colours once; there is no 16-colour depth in lesh.
+- *The adaptive default* (owner, 2026-12-21). Floats are flat cards a shade
+  off the terminal's background, depth from colour and not from lines. A
+  catalogue row may carry an adaptive spec beside its palette pen; it
+  replaces the pen only when the terminal is truecolor, answered both
+  colours, every colour the spec reads is known and nobody set the role, and
+  it is all or nothing per role, so a half-adapted pen never shows. At 256
+  colours the palette pens stay rather than quantizing subtle shades into
+  the grey ramp. The new operator `elevate` steps in Okhsl's toe-corrected
+  lightness because OKLab L crushes the bottom: 0.06 lifts `#1e1e2e` to
+  `#2c2c3d` but black only to `#010101` in L, `#0b0b0b` with the toe. The
+  accent is lesh's own `#4c7dff` mixed toward the foreground rather than
+  palette slot 4: reading a slot would put the sixteen-slot OSC 4 query in
+  every session's startup write, and the owner asked for lesh's own palette.
+  `ui.menu.selection.text` and `.extra` exist because the label's pen
+  carried the panel's background over a coloured band.
 - *No theme event yet.* `lesh.on` events are command-lane (preexec, precmd,
   chpwd, exit); a theme change is not one. #410's `on_theme_change` is where
   it goes.

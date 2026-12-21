@@ -13,6 +13,16 @@
 //   darken / lighten   OKLab lightness L minus / plus `amount` (absolute, L in
 //                      [0, 1]); `lighten(c, 0.06)` is six points lighter.
 //   saturate / desaturate   OKLCh chroma times (1 + amount) / (1 - amount).
+//   elevate(c, amount) lighten on a dark colour (OKLab L < 0.5), darken on a
+//                      light one: away from the colour, whichever way that
+//                      is. A NEGATIVE amount sinks instead - darker on dark,
+//                      lighter on light. `elevate(bg, 0.06)` is a card a
+//                      shade off the terminal's background on any scheme.
+//                      The step is taken in Ottosson's toe-corrected
+//                      lightness (Okhsl's Lr), not in L: L crushes the
+//                      bottom, so `lighten(#000000, 0.06)` is #010101, while
+//                      `elevate(#000000, 0.06)` is #0b0b0b - a step a black
+//                      terminal shows. Near white the two agree.
 //   mix(a, b, t)       OKLab interpolation, t = 0 is a, t = 1 is b.
 //   alpha(fg, bg, t)   `fg` at opacity t over `bg`, in sRGB as a terminal or
 //                      a browser composites.
@@ -83,6 +93,32 @@ namespace color_math_detail {
 }
 
 [[nodiscard]] inline rgb darken(rgb c, double amount) noexcept { return lighten(c, -amount); }
+
+namespace color_math_detail {
+
+// Okhsl's toe (Ottosson, 2021): L to the lightness CIELab's L* would give,
+// and back.
+inline constexpr double toe_k1 = 0.206, toe_k2 = 0.03, toe_k3 = (1.0 + toe_k1) / (1.0 + toe_k2);
+
+[[nodiscard]] inline double toe(double x) noexcept {
+	const double t = toe_k3 * x - toe_k1;
+	return 0.5 * (t + std::sqrt(t * t + 4.0 * toe_k2 * toe_k3 * x));
+}
+
+[[nodiscard]] inline double toe_inverse(double x) noexcept {
+	return (x * x + toe_k1 * x) / (toe_k3 * (x + toe_k2));
+}
+
+} // namespace color_math_detail
+
+[[nodiscard]] inline rgb elevate(rgb c, double amount) noexcept {
+	using namespace color_math_detail;
+	oklab lab = to_oklab(c);
+	double lr = toe(lab.l) + (lab.l < 0.5 ? amount : -amount);
+	lr = lr < 0 ? 0 : (lr > 1 ? 1 : lr);
+	lab.l = toe_inverse(lr);
+	return from_oklab(lab);
+}
 
 [[nodiscard]] inline rgb saturate(rgb c, double amount) noexcept {
 	oklab lab = to_oklab(c);

@@ -581,6 +581,26 @@ TEST_F(LuaTheme, TheColorHelpersArePureOklabMaths) {
 	EXPECT_NE(lua.last_error().find("argument 3"), std::string::npos) << lua.last_error();
 }
 
+TEST_F(LuaTheme, ElevateRaisesAndANegativeAmountSinksInBothDoors) {
+	ASSERT_TRUE(run("assert(lesh.color.elevate('#1e1e2e', 0.06) == '#2c2c3d', lesh.color.elevate('#1e1e2e', 0.06))\n"
+	                "assert(lesh.color.elevate('#fafafa', 0.06) == '#e9e9e9')\n"
+	                "assert(lesh.color.elevate('#1e1e2e', -0.06) < '#1e1e2e')"))
+		<< lua.last_error();
+	EXPECT_FALSE(run("lesh.color.elevate('#1e1e2e', -1.5)"));
+	EXPECT_NE(lua.last_error().find("a number from -1 to 1"), std::string::npos) << lua.last_error();
+	EXPECT_FALSE(run("lesh.color.darken('#1e1e2e', -0.1)"));
+	EXPECT_NE(lua.last_error().find("a number from 0 to 1"), std::string::npos) << lua.last_error();
+	// The one-line flip of the default look, in the table form and the string
+	// form: the same grammar.
+	ASSERT_TRUE(run("lesh.theme.set{ ['ui.float'] = { bg = { from = 'bg', elevate = -0.06 } } }")) << lua.last_error();
+	EXPECT_EQ(var("LESH_COLOR_UI_FLOAT"), "+elevate(bg,-0.06)");
+	ASSERT_TRUE(run("lesh.theme.set{ ['ui.float'] = { bg = 'elevate(bg,-0.06)' } }")) << lua.last_error();
+	EXPECT_EQ(var("LESH_COLOR_UI_FLOAT"), "+elevate(bg,-0.06)");
+	EXPECT_FALSE(run("lesh.theme.set('ui.hint', { fg = { from = 'bg', elevate = -1.5 } })"));
+	EXPECT_FALSE(run("lesh.theme.set('ui.hint', { fg = { from = 'bg', lighten = -0.5 } })"));
+	EXPECT_FALSE(run("lesh.theme.set('ui.hint', 'darken(bg,-0.1)')"));
+}
+
 TEST_F(LuaTheme, GetAnswersARoleAsTheThemeResolvesIt) {
 	// A literal and a derivation from it, through a link: `panel.selection`
 	// wears `ui.menu.selection`.

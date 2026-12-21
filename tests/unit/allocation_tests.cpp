@@ -429,7 +429,7 @@ namespace {
 // loop everywhere: never the process's own tty.
 class loop_over_a_pipe {
 public:
-	loop_over_a_pipe() {
+	explicit loop_over_a_pipe(bool truecolor = false) {
 		[&] { ASSERT_EQ(::pipe(_in), 0); }();
 		[&] { ASSERT_EQ(::pipe(_out), 0); }();
 		::fcntl(_in[0], F_SETFL, O_NONBLOCK);
@@ -437,6 +437,8 @@ public:
 		ui::loop_options options;
 		options.manage_terminal = false;
 		options.prompt = "> ";
+		if (truecolor)
+			options.capabilities.colors = leshper::color_depth::truecolor;
 		_loop = std::make_unique<ui::event_loop>(ui::loop_fds{_in[0], _out[1]},
 		                                             std::move(options));
 		_loop->enter_read();
@@ -460,10 +462,14 @@ public:
 		}();
 	}
 
-	void drain_output() const {
+	void drain_output() const { (void)output(); }
+
+	[[nodiscard]] std::string output() const {
+		std::string all;
 		char chunk[4096];
-		while (::read(_out[0], chunk, sizeof(chunk)) > 0) {
-		}
+		for (ssize_t n; (n = ::read(_out[0], chunk, sizeof(chunk))) > 0;)
+			all.append(chunk, static_cast<std::size_t>(n));
+		return all;
 	}
 
 private:
@@ -1534,6 +1540,58 @@ TEST_F(AllocationTest, ADerivedAndLinkedThemeCostsAKeyNothing) {
 			round();
 	});
 	EXPECT_EQ(counted, 0u) << "a key under a derived theme allocated";
+	EXPECT_EQ(driven.loop().theme_resolutions(), resolved) << "a key resolved the theme";
+}
+
+TEST_F(AllocationTest, TheAdaptiveDefaultThemeCostsAKeyNothing) {
+	// The default theme once the terminal has answered its colours (owner,
+	// 2026-12-21): the card, the tinted selection and the accent are derived
+	// at the answer, and a key under them allocates nothing and resolves
+	// nothing.
+	using namespace lesh::leshper;
+
+	loop_over_a_pipe driven{/*truecolor=*/true};
+	registry& reg = context_of(driven.loop().editor()).actions();
+	std::uint32_t floating = 0;
+	std::uint32_t selection = 0;
+	ASSERT_EQ(lesh_style_intern(&reg, "popup", &floating), LESH_OK);
+	ASSERT_EQ(lesh_style_intern(&reg, "popup.selection.extra", &selection), LESH_OK);
+
+	settled_variables knowledge;
+	silent_shell shell;
+	driven.loop().attach_registry(reg);
+	driven.loop().attach_shell(shell, nullptr, nullptr, &knowledge);
+	driven.loop().expect_terminal_colors();
+	driven.type("\x1b]10;rgb:cdcd/d6d6/f4f4\x07\x1b]11;rgb:1e1e/1e1e/2e2e\x07");
+	(void)driven.loop().turn(0);
+
+	leshper::state& s = driven.loop().editor();
+	apply_edit(s, position{}, position{}, "for x in one two; do echo $x; done");
+	lesh::tl::vector<leshper::decoration_span> spans{
+		leshper::decoration_span{0, 3, floating},
+		leshper::decoration_span{4, 5, selection},
+	};
+	lesh::tl::vector<leshper::virtual_text> texts;
+	s.marks.apply("test", spans, texts);
+	s.gen.bump();
+	const position end = s.buffer.end_position();
+	const auto round = [&] {
+		driven.loop().editor().cursor = end;
+		driven.type("\x02");
+		(void)driven.loop().turn(0);
+		driven.loop().render();
+	};
+	driven.loop().invalidate();
+	for (int i = 0; i < 8; ++i)
+		round();
+	const std::string painted = driven.output();
+	ASSERT_NE(painted.find("48;2;44;44;61"), std::string::npos) << "the card was not derived: " << painted;
+	const std::uint64_t resolved = driven.loop().theme_resolutions();
+	const size_t counted = mallocs_during([&] {
+		for (int i = 0; i < 100; ++i)
+			round();
+	});
+	EXPECT_EQ(counted, 0u) << "a key under the adaptive default allocated";
 	EXPECT_EQ(driven.loop().theme_resolutions(), resolved) << "a key resolved the theme";
 }
 
