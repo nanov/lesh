@@ -1658,7 +1658,22 @@ lesh::leshper::state popup_over(action_fixture& fixture, std::string_view line) 
 
 } // namespace
 
-TEST(UiCompletePopup, TabOpensItOnTheFirstEntryAndNothingIsMovedYet) {
+namespace {
+
+lesh::leshper::state popup_with(action_fixture& fixture, bool preselect, complete_enter enter) {
+	fixture.reg.completion.preselect = preselect;
+	fixture.reg.completion.enter = enter;
+	with_re_files(fixture);
+	return popup_over(fixture, "cat re");
+}
+
+int32_t key(action_fixture& fixture, lesh::leshper::state& s, const char* action, const char* bytes) {
+	return fixture.loop.invoke(s, action, typed(bytes)).status;
+}
+
+} // namespace
+
+TEST(UiCompletePopup, DefaultsOpenOnTheFirstEntryAndEnterWaitsForAMove) {
 	action_fixture fixture;
 	with_re_files(fixture);
 	lesh::leshper::state s = popup_over(fixture, "cat re");
@@ -1669,77 +1684,173 @@ TEST(UiCompletePopup, TabOpensItOnTheFirstEntryAndNothingIsMovedYet) {
 	EXPECT_FALSE(s.pager.moved);
 	EXPECT_EQ(s.keymaps.layers.back(), "pager") << "the completion panel's layer, unrenamed";
 	EXPECT_EQ(s.buffer.text(), "cat re") << "opening writes nothing";
-}
-
-TEST(UiCompletePopup, EnterBeforeAnyMoveRunsTheLine) {
-	action_fixture fixture;
-	with_re_files(fixture);
-	lesh::leshper::state s = popup_over(fixture, "cat re");
-	ASSERT_EQ(fixture.loop.invoke(s, "pager_accept", typed("\r")).status, LESH_OK);
+	ASSERT_EQ(key(fixture, s, "pager_accept", "\r"), LESH_OK);
 	EXPECT_FALSE(s.pager.open);
 	EXPECT_EQ(s.buffer.text(), "cat re") << "nothing inserted";
 	EXPECT_EQ(s.pending.injected, "\r") << "the line's Enter gets the key";
 }
 
-TEST(UiCompletePopup, EnterAfterAMoveTakesTheSelection) {
+TEST(UiCompletePopup, EnterMovedTakesTheRowAfterAMove) {
 	action_fixture fixture;
-	with_re_files(fixture);
-	lesh::leshper::state s = popup_over(fixture, "cat re");
-	ASSERT_EQ(fixture.loop.invoke(s, "pager_next_row", typed("\x1b[B")).status, LESH_OK);
+	lesh::leshper::state s = popup_with(fixture, true, complete_enter::moved);
+	ASSERT_EQ(key(fixture, s, "pager_next_row", "\x1b[B"), LESH_OK);
 	EXPECT_TRUE(s.pager.moved);
 	EXPECT_EQ(s.pager.selected, 1u) << "one row is one candidate";
-	ASSERT_EQ(fixture.loop.invoke(s, "pager_previous_row", typed("\x1b[A")).status, LESH_OK);
-	EXPECT_EQ(s.pager.selected, 0u);
-	ASSERT_EQ(fixture.loop.invoke(s, "pager_accept", typed("\r")).status, LESH_OK);
+	ASSERT_EQ(key(fixture, s, "pager_previous_row", "\x1b[A"), LESH_OK);
+	ASSERT_EQ(key(fixture, s, "pager_accept", "\r"), LESH_OK);
 	EXPECT_FALSE(s.pager.open);
 	EXPECT_EQ(s.buffer.text(), "cat readme ");
 	EXPECT_TRUE(s.pending.injected.empty());
 }
 
+TEST(UiCompletePopup, EnterAcceptTakesTheHighlightedRowUnmoved) {
+	action_fixture fixture;
+	lesh::leshper::state s = popup_with(fixture, true, complete_enter::accept);
+	ASSERT_EQ(key(fixture, s, "pager_accept", "\r"), LESH_OK);
+	EXPECT_EQ(s.buffer.text(), "cat readme ");
+	EXPECT_TRUE(s.pending.injected.empty());
+}
+
+TEST(UiCompletePopup, EnterAcceptRunsTheLineWithNothingHighlighted) {
+	action_fixture fixture;
+	lesh::leshper::state s = popup_with(fixture, false, complete_enter::accept);
+	ASSERT_TRUE(s.pager.unselected);
+	ASSERT_EQ(key(fixture, s, "pager_accept", "\r"), LESH_OK);
+	EXPECT_FALSE(s.pager.open);
+	EXPECT_EQ(s.buffer.text(), "cat re");
+	EXPECT_EQ(s.pending.injected, "\r");
+}
+
+TEST(UiCompletePopup, EnterLineAlwaysRunsTheLine) {
+	action_fixture fixture;
+	lesh::leshper::state s = popup_with(fixture, true, complete_enter::line);
+	ASSERT_EQ(key(fixture, s, "pager_next", "\t"), LESH_OK);
+	ASSERT_EQ(key(fixture, s, "pager_accept", "\r"), LESH_OK);
+	EXPECT_FALSE(s.pager.open);
+	EXPECT_EQ(s.buffer.text(), "cat re");
+	EXPECT_EQ(s.pending.injected, "\r");
+}
+
+TEST(UiCompletePopup, PreselectFalseOpensOnNothingAndDownPicksTheFirst) {
+	action_fixture fixture;
+	lesh::leshper::state s = popup_with(fixture, false, complete_enter::moved);
+	EXPECT_TRUE(s.pager.unselected);
+	ASSERT_EQ(key(fixture, s, "pager_accept", "\r"), LESH_OK);
+	EXPECT_EQ(s.buffer.text(), "cat re") << "Enter on nothing runs the line";
+	EXPECT_EQ(s.pending.injected, "\r");
+
+	lesh::leshper::state again = popup_over(fixture, "cat re");
+	ASSERT_EQ(key(fixture, again, "pager_next_row", "\x1b[B"), LESH_OK);
+	EXPECT_FALSE(again.pager.unselected);
+	EXPECT_EQ(again.pager.selected, 0u);
+	ASSERT_EQ(key(fixture, again, "pager_accept", "\r"), LESH_OK);
+	EXPECT_EQ(again.buffer.text(), "cat readme ");
+}
+
+TEST(UiCompletePopup, UpFromNothingHighlightsTheLastEntry) {
+	action_fixture fixture;
+	lesh::leshper::state s = popup_with(fixture, false, complete_enter::moved);
+	ASSERT_EQ(key(fixture, s, "pager_previous_row", "\x1b[A"), LESH_OK);
+	EXPECT_FALSE(s.pager.unselected);
+	EXPECT_EQ(s.pager.selected, s.pager.candidates.size() - 1);
+}
+
+TEST(UiCompletePopup, TabMovesAndWrapsAndCountsAsAMoveButNeverAccepts) {
+	action_fixture fixture;
+	lesh::leshper::state s = popup_with(fixture, false, complete_enter::moved);
+	ASSERT_EQ(key(fixture, s, "pager_next", "\t"), LESH_OK);
+	EXPECT_EQ(s.pager.selected, 0u) << "from nothing, Tab highlights the first row";
+	EXPECT_TRUE(s.pager.moved);
+	ASSERT_EQ(key(fixture, s, "pager_next", "\t"), LESH_OK);
+	EXPECT_EQ(s.pager.selected, 1u);
+	ASSERT_EQ(key(fixture, s, "pager_next", "\t"), LESH_OK);
+	EXPECT_EQ(s.pager.selected, 0u) << "Tab wraps";
+	ASSERT_EQ(key(fixture, s, "pager_previous", "\x1b[Z"), LESH_OK);
+	EXPECT_EQ(s.pager.selected, 1u) << "Shift-Tab goes back, wrapping";
+	EXPECT_EQ(s.buffer.text(), "cat re") << "the popup is a select menu, not a cycle";
+	EXPECT_TRUE(s.pager.open);
+	ASSERT_EQ(key(fixture, s, "pager_accept", "\r"), LESH_OK);
+	EXPECT_EQ(s.buffer.text(), "cat report ");
+}
+
+TEST(UiCompletePopup, CtrlYTakesTheHighlightedRowWhateverEnterSays) {
+	action_fixture fixture;
+	lesh::leshper::state s = popup_with(fixture, true, complete_enter::line);
+	ASSERT_EQ(key(fixture, s, "pager_confirm", "\x19"), LESH_OK);
+	EXPECT_FALSE(s.pager.open);
+	EXPECT_EQ(s.buffer.text(), "cat readme ");
+	EXPECT_TRUE(s.pending.injected.empty());
+}
+
+TEST(UiCompletePopup, CtrlYWithNothingHighlightedChangesNothing) {
+	action_fixture fixture;
+	lesh::leshper::state s = popup_with(fixture, false, complete_enter::moved);
+	ASSERT_EQ(key(fixture, s, "pager_confirm", "\x19"), LESH_OK);
+	EXPECT_TRUE(s.pager.open);
+	EXPECT_EQ(s.buffer.text(), "cat re");
+}
+
 TEST(UiCompletePopup, TypingFiltersLiveAndForgetsTheMove) {
 	action_fixture fixture;
-	with_re_files(fixture);
 	fixture.directories.file("", "revert");
-	lesh::leshper::state s = popup_over(fixture, "cat re");
+	lesh::leshper::state s = popup_with(fixture, true, complete_enter::moved);
 	ASSERT_EQ(s.pager.candidates.size(), 3u);
-	ASSERT_EQ(fixture.loop.invoke(s, "pager_next", typed("\t")).status, LESH_OK);
+	ASSERT_EQ(key(fixture, s, "pager_next", "\t"), LESH_OK);
 	EXPECT_TRUE(s.pager.moved);
-	ASSERT_EQ(fixture.loop.invoke(s, "pager_self_insert", typed("p")).status, LESH_OK);
+	ASSERT_EQ(key(fixture, s, "pager_self_insert", "p"), LESH_OK);
 	EXPECT_EQ(s.buffer.text(), "cat rep");
 	ASSERT_TRUE(s.pager.open);
 	EXPECT_EQ(s.pager.menu, complete_menu::popup);
 	ASSERT_EQ(s.pager.candidates.size(), 1u);
 	EXPECT_FALSE(s.pager.moved) << "a re-list is a fresh popup";
-	EXPECT_FALSE(s.pager.unselected);
+	EXPECT_FALSE(s.pager.unselected) << "preselect is true";
 	ASSERT_EQ(s.pager.spans.size(), 1u) << "the re-list carries spans too";
 	EXPECT_EQ(s.pager.spans[0], (panel_span{0, 3}));
+	ASSERT_EQ(key(fixture, s, "pager_self_insert", "o"), LESH_OK);
+	EXPECT_EQ(s.pager.candidates.size(), 1u) << "a lone candidate in a re-list stays open";
 }
 
-TEST(UiCompletePopup, TabCyclesAndTakesTheOnlyCandidate) {
+TEST(UiCompletePopup, TypingReturnsToNothingWhenPreselectIsOff) {
 	action_fixture fixture;
-	with_re_files(fixture);
-	lesh::leshper::state s = popup_over(fixture, "cat re");
-	ASSERT_EQ(fixture.loop.invoke(s, "pager_next", typed("\t")).status, LESH_OK);
-	EXPECT_EQ(s.pager.selected, 1u);
-	ASSERT_EQ(fixture.loop.invoke(s, "pager_next", typed("\t")).status, LESH_OK);
-	EXPECT_EQ(s.pager.selected, 0u) << "Tab wraps";
-	EXPECT_EQ(s.buffer.text(), "cat re") << "the popup is a select menu, not a cycle";
+	fixture.directories.file("", "revert");
+	lesh::leshper::state s = popup_with(fixture, false, complete_enter::moved);
+	ASSERT_EQ(key(fixture, s, "pager_next", "\t"), LESH_OK);
+	ASSERT_EQ(key(fixture, s, "pager_self_insert", "p"), LESH_OK);
+	ASSERT_TRUE(s.pager.open);
+	EXPECT_TRUE(s.pager.unselected);
+}
 
-	ASSERT_EQ(fixture.loop.invoke(s, "pager_self_insert", typed("a")).status, LESH_OK);
-	ASSERT_EQ(s.pager.candidates.size(), 1u);
-	ASSERT_EQ(fixture.loop.invoke(s, "pager_next", typed("\t")).status, LESH_OK);
+TEST(UiCompletePopup, ALoneCandidateIsInsertedAndNoPopupOpens) {
+	action_fixture fixture;
+	fixture.reg.completion.menu = complete_menu::popup;
+	fixture.directories.file("", "readme");
+	lesh::leshper::state s = action_fixture::line("cat re");
+	ASSERT_EQ(fixture.tab(s).status, LESH_OK);
 	EXPECT_FALSE(s.pager.open);
 	EXPECT_EQ(s.buffer.text(), "cat readme ");
 }
 
-TEST(UiCompletePopup, EscClosesAndLeavesTheLine) {
+TEST(UiCompletePopup, EscAndCtrlEAbortLeavingTheLineAsItWasEvenAfterMoves) {
+	for (const char* abort_key : {"\x1b", "\x05"}) {
+		action_fixture fixture;
+		lesh::leshper::state s = popup_with(fixture, true, complete_enter::accept);
+		ASSERT_EQ(key(fixture, s, "pager_next", "\t"), LESH_OK);
+		ASSERT_EQ(key(fixture, s, "pager_next", "\t"), LESH_OK);
+		ASSERT_EQ(key(fixture, s, "pager_close", abort_key), LESH_OK);
+		EXPECT_FALSE(s.pager.open);
+		EXPECT_EQ(s.buffer.text(), "cat re");
+		EXPECT_NE(s.keymaps.layers.back(), "pager");
+		EXPECT_TRUE(s.pending.injected.empty()) << "abort does not run the line";
+	}
+}
+
+TEST(UiCompletePopup, AnInsertedCandidateIsOneUndoStep) {
 	action_fixture fixture;
-	with_re_files(fixture);
-	lesh::leshper::state s = popup_over(fixture, "cat re");
-	ASSERT_EQ(fixture.loop.invoke(s, "pager_close", typed("\x1b")).status, LESH_OK);
-	EXPECT_FALSE(s.pager.open);
-	EXPECT_EQ(s.buffer.text(), "cat re");
-	EXPECT_NE(s.keymaps.layers.back(), "pager");
+	lesh::leshper::state s = popup_with(fixture, true, complete_enter::accept);
+	ASSERT_EQ(key(fixture, s, "pager_accept", "\r"), LESH_OK);
+	ASSERT_EQ(s.buffer.text(), "cat readme ");
+	ASSERT_EQ(fixture.loop.invoke(s, "undo", invocation{}).status, LESH_OK);
+	EXPECT_EQ(s.buffer.text(), "cat re") << "one undo restores the text from before";
 }
 
 TEST(UiCompletePopup, TheBelowMenuKeepsItsEnter) {

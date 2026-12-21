@@ -262,7 +262,7 @@ local banner = setmetatable({
 -- grows later (`provider`, #308) is a raw field and wins over the proxy, and
 -- the two name sets are disjoint.
 
-local complete_names = { "case", "fuzzy", "menu", "colors", "groups", "dirs_first" }
+local complete_names = { "case", "fuzzy", "menu", "colors", "groups", "dirs_first", "preselect", "enter" }
 local complete_values = {
 	case = "'sensitive', 'insensitive' or 'smart'",
 	menu = "'select', 'cycle', 'list', 'below' or 'popup'",
@@ -270,6 +270,8 @@ local complete_values = {
 	fuzzy = "true or false",
 	groups = "true or false",
 	dirs_first = "true or false",
+	preselect = "true or false",
+	enter = "'moved', 'accept' or 'line'",
 }
 
 local function complete_error(key, why, value, level)

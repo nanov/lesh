@@ -3392,17 +3392,27 @@ TEST(UiPtyCompletion, ThePopupOpensMovesFiltersAndKeepsEntersRuleInBothModes) {
 		shell.type("\r");
 		ran("al: No such file");
 
-		// Down, then Enter takes `alpha.txt`; the second Enter runs it.
+		// `album.txt` opens highlighted; Down moves to `alpha.txt`, Enter
+		// takes it and the second Enter runs it.
 		open_popup();
 		shell.type("\x1b[B");
 		shell.type("\r");
 		shell.type("\r");
 		ran("content-of-alpha");
 
-		// Typing narrows it to one, and Tab takes the one.
+		// Ctrl-E aborts after a move: the line is as typed, so Enter runs it.
+		open_popup();
+		shell.type("\x1b[B");
+		shell.type("\x05");
+		shell.type("\r");
+		ran("al: No such file");
+
+		// Typing narrows it to one, Tab moves onto it (it does not take it),
+		// and Ctrl-Y takes it.
 		open_popup();
 		shell.type("b");
 		shell.type("\t");
+		shell.type("\x19");
 		shell.type("\r");
 		ran("content-of-album");
 	}

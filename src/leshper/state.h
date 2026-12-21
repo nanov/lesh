@@ -500,14 +500,17 @@ struct pager_state {
 	// false after F-30 inserted a common prefix instead of opening.
 	bool open = false;
 
-	// OPEN WITH NOTHING SELECTED (#371): a `list` menu, and a `cycle` menu
-	// re-listed after typing, until a Tab picks the first entry.
+	// OPEN WITH NOTHING SELECTED (#371, #381): a `list` menu, a `popup` with
+	// `preselect = false`, and a `cycle` menu re-listed after typing, until a
+	// move picks an entry.
 	bool unselected = false;
 
-	// THE POPUP'S ENTER RULE (#381, ADR-0023 B6): set by the first move. An
-	// Enter on a popup nobody moved in runs the line, so a habitual Enter
-	// never inserts a candidate the user did not pick.
+	// THE POPUP'S ENTER RULE (#381, ADR-0023 B6): set by the first move. Under
+	// `enter = "moved"` an Enter on a popup nobody moved in runs the line.
 	bool moved = false;
+
+	// `complete_enter`, copied from the settings when the popup opens.
+	complete_enter enter = complete_enter::moved;
 
 	// The candidates' match spans, each candidate a run of it (`first_span`,
 	// `span_count`). Empty unless the popup asked for them.
@@ -532,6 +535,7 @@ struct pager_state {
 		open = false;
 		unselected = false;
 		moved = false;
+		enter = complete_enter::moved;
 		spans.clear();
 		menu = complete_menu::select;
 		replace_from = position{};

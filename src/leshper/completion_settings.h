@@ -39,6 +39,13 @@ enum class complete_menu : std::uint8_t {
 	popup = 3,
 };
 
+// What Enter does in the completion popup (#381, ADR-0023 B6).
+enum class complete_enter : std::uint8_t {
+	moved = 0,   // inserts only after the user moved the highlight, else runs the line
+	accept = 1,  // inserts the highlighted row if any, else runs the line
+	line = 2,    // always closes the popup and runs the line as typed
+};
+
 // What paints a file-shaped candidate's name.
 enum class complete_colors : std::uint8_t {
 	ls = 0,    // `LS_COLORS`/`LSCOLORS`, or the index defaults (#229)
@@ -52,6 +59,9 @@ struct completion_settings {
 	bool fuzzy = true;
 	complete_menu menu = complete_menu::select;
 	complete_colors colors = complete_colors::ls;
+	// The popup opens with its first row highlighted (nvim-cmp `select`).
+	bool preselect = true;
+	complete_enter enter = complete_enter::moved;
 	// A header row per kind (commands, builtins, directories, files ...),
 	// zsh's `group-name ''` with a `format`.
 	bool groups = false;
@@ -70,7 +80,7 @@ enum class setting_status : std::uint8_t {
 
 // The settings' names, in the order `lesh.complete` documents them.
 inline constexpr std::string_view completion_setting_names[] = {
-	"case", "fuzzy", "menu", "colors", "groups", "dirs_first",
+	"case", "fuzzy", "menu", "colors", "groups", "dirs_first", "preselect", "enter",
 };
 
 // Writes `name = value` into `into`. Booleans are spelled `true` and `false`.
@@ -112,6 +122,17 @@ inline constexpr std::string_view completion_setting_names[] = {
 			return setting_status::bad_value;
 		return setting_status::ok;
 	}
+	if (name == "enter") {
+		if (value == "moved")
+			into.enter = complete_enter::moved;
+		else if (value == "accept")
+			into.enter = complete_enter::accept;
+		else if (value == "line")
+			into.enter = complete_enter::line;
+		else
+			return setting_status::bad_value;
+		return setting_status::ok;
+	}
 	if (name == "colors") {
 		if (value == "ls")
 			into.colors = complete_colors::ls;
@@ -127,6 +148,8 @@ inline constexpr std::string_view completion_setting_names[] = {
 		return boolean(into.groups);
 	if (name == "dirs_first")
 		return boolean(into.dirs_first);
+	if (name == "preselect")
+		return boolean(into.preselect);
 	return setting_status::unknown_name;
 }
 
@@ -150,6 +173,13 @@ inline constexpr std::string_view completion_setting_names[] = {
 			case complete_menu::popup: return "popup";
 		}
 	}
+	if (name == "enter") {
+		switch (from.enter) {
+			case complete_enter::moved: return "moved";
+			case complete_enter::accept: return "accept";
+			case complete_enter::line: return "line";
+		}
+	}
 	if (name == "colors")
 		return from.colors == complete_colors::ls ? "ls" : "none";
 	if (name == "fuzzy")
@@ -158,6 +188,8 @@ inline constexpr std::string_view completion_setting_names[] = {
 		return boolean(from.groups);
 	if (name == "dirs_first")
 		return boolean(from.dirs_first);
+	if (name == "preselect")
+		return boolean(from.preselect);
 	return {};
 }
 
@@ -169,7 +201,9 @@ inline constexpr std::string_view completion_setting_names[] = {
 		return "'select', 'cycle', 'list', 'below' or 'popup'";
 	if (name == "colors")
 		return "'ls' or 'none'";
-	if (name == "fuzzy" || name == "groups" || name == "dirs_first")
+	if (name == "enter")
+		return "'moved', 'accept' or 'line'";
+	if (name == "fuzzy" || name == "groups" || name == "dirs_first" || name == "preselect")
 		return "true or false";
 	return {};
 }

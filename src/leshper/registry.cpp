@@ -589,6 +589,18 @@ lesh::leshper::complete_menu menu_for(const lesh_editor* editor) noexcept {
 	return lesh::leshper::complete_menu::select;
 }
 
+// Whether a completion popup opens with its first row highlighted (#381).
+bool preselects(const lesh_editor* editor) noexcept {
+	return editor->completion_ran && editor->registry != nullptr
+	       && editor->registry->completion.preselect;
+}
+
+lesh::leshper::complete_enter enter_for(const lesh_editor* editor) noexcept {
+	if (editor->completion_ran && editor->registry != nullptr)
+		return editor->registry->completion.enter;
+	return lesh::leshper::complete_enter::moved;
+}
+
 // A `cycle` menu's write (#371): the selected candidate, bare of its trailer,
 // over the span, and the span moved to cover it so the next Tab replaces it.
 void cycle_into_buffer(lesh_editor* editor) {
@@ -2480,6 +2492,16 @@ int32_t lesh_pager_moved(lesh_editor* editor, int32_t* moved_out) {
 	return LESH_OK;
 }
 
+int32_t lesh_pager_enter(lesh_editor* editor, uint32_t* enter_out) {
+	LESH_EDITOR_HANDLE(editor);
+	const pager_state& pager = editor->target->pager;
+	if (!pager.showing())
+		return LESH_ERR_NOTFOUND;
+	if (enter_out != nullptr)
+		*enter_out = static_cast<uint32_t>(pager.enter);
+	return LESH_OK;
+}
+
 int32_t lesh_pager_menu(lesh_editor* editor, uint32_t* menu_out) {
 	LESH_EDITOR_HANDLE(editor);
 	const pager_state& pager = editor->target->pager;
@@ -2529,8 +2551,11 @@ int32_t lesh_pager_commit(lesh_editor* editor, uint32_t* outcome_out) {
 			// always has; `list` opens on none; `cycle` opens on the first and
 			// writes it into the line, zsh's `menu_complete`.
 			pager.menu = menu_for(editor);
-			pager.unselected = pager.menu == lesh::leshper::complete_menu::list;
+			pager.unselected = pager.menu == lesh::leshper::complete_menu::list
+			                   || (pager.menu == lesh::leshper::complete_menu::popup
+			                       && !preselects(editor));
 			pager.moved = false;
+			pager.enter = enter_for(editor);
 			if (pager.menu == lesh::leshper::complete_menu::popup)
 				intern_panel_roles(editor->registry);
 			if (pager.menu == lesh::leshper::complete_menu::cycle)
@@ -2619,8 +2644,8 @@ int32_t lesh_pager_move(lesh_editor* editor, int64_t by, uint32_t axis) {
 	// entry, backward the last.
 	if (pager.unselected) {
 		pager.unselected = false;
-		pager.selected = by >= 0 ? 0 : pager.candidates.size() - 1;
 		pager.moved = true;
+		pager.selected = by >= 0 ? 0 : pager.candidates.size() - 1;
 		lesh::leshper::pager_reveal(pager, grid);
 		if (pager.menu == lesh::leshper::complete_menu::cycle)
 			cycle_into_buffer(editor);
@@ -2661,11 +2686,14 @@ int32_t lesh_pager_show(lesh_editor* editor) {
 	// A RE-LIST opens on nothing unless the menu is `select` (#371): a `cycle`
 	// writing its first entry over what was just typed would undo the typing.
 	pager.menu = menu_for(editor);
-	// The popup opens on its first entry, as `select` does, and a re-list
-	// forgets the last move: Enter runs the line until the user moves again.
+	// The popup re-lists as it opens (`preselect`), and the move is forgotten:
+	// under `enter = "moved"` Enter runs the line until the user moves again.
 	pager.unselected = pager.menu == lesh::leshper::complete_menu::cycle
-	                   || pager.menu == lesh::leshper::complete_menu::list;
+	                   || pager.menu == lesh::leshper::complete_menu::list
+	                   || (pager.menu == lesh::leshper::complete_menu::popup
+	                       && !preselects(editor));
 	pager.moved = false;
+	pager.enter = enter_for(editor);
 	if (pager.menu == lesh::leshper::complete_menu::popup)
 		intern_panel_roles(editor->registry);
 	// Guarded where `commit`'s push is not, because `show` is the verb a

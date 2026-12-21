@@ -283,6 +283,20 @@ TEST(LeshperPopupPens, MatchedLettersWearTheMatchPenAndTheSelectionIsABand) {
 	EXPECT_NE(screen.at(2, 23).pen.fg, screen.at(2, 23).pen.bg);
 }
 
+TEST(LeshperPopupPens, OpenOnNothingDrawsNoBand) {
+	framed f;
+	state s = popup_state("echo g", 5, g_commands());
+	s.pager.unselected = true;
+	draw(f, s, 5);
+	const panel_pens& pens = default_panel_pens();
+	const style plain = pens[panel_role::panel];
+	const style band = layer_pen(pens[panel_role::selection], plain);
+	for (std::uint16_t row = 1; row <= 3; ++row)
+		for (std::uint16_t column : {6, 12, 23})
+			EXPECT_NE(f.made.screen.at(row, column).pen, band) << row << "," << column;
+	EXPECT_EQ(f.made.screen.at(1, 6).pen, plain);
+}
+
 TEST(LeshperPopupPens, TheBelowMenuIsNotDrawnAsAPopup) {
 	framed f;
 	state s = popup_state("echo g", 5, g_commands());
