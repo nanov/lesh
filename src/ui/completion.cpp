@@ -11,6 +11,7 @@
 #include <cerrno>
 #include <cstdlib>
 #include <dirent.h>
+#include <optional>
 #include <string_view>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -838,12 +839,10 @@ public:
 				quote_into(label, one.text);
 			else
 				one.text.assign(label);
-			if (row.description_length != 0) {
-				one.description_at = static_cast<std::uint32_t>(_into.descriptions.size());
-				one.description_length = row.description_length;
-				_into.descriptions.append(std::string_view{
-					o._staged_text.data() + row.description_at, row.description_length});
-			}
+			std::size_t length = row.description_length;
+			if (one.set_description(_into.descriptions.size(), length))
+				_into.descriptions.append(
+					std::string_view{o._staged_text.data() + row.description_at, length});
 			_into.candidates.push_back(std::move(one));
 		}
 		if (_want_files || _want_directories)
@@ -986,9 +985,14 @@ void shell_completer::complete(const completion_query& query, completion_result&
 	// THE PROVIDER REGISTRY (#308): an argument - and only an argument - asks
 	// the command's providers first, ONCE, before any matching. What they put
 	// into the sink is filtered below by the same stages as everything else.
-	completer_sink sink{*this, found, into};
-	const bool answered = _providers != nullptr && found.source == completion_source::path
-	                      && !found.redirect_target && sink.ask(query.buffer, cursor);
+	// A command name, a variable and a redirection's target never get here, and
+	// pay nothing: not the sink, not the word split.
+	std::optional<completer_sink> sink;
+	bool answered = false;
+	if (_providers != nullptr && found.source == completion_source::path && !found.redirect_target) {
+		sink.emplace(*this, found, into);
+		answered = sink->ask(query.buffer, cursor);
+	}
 
 	// PREFIX FIRST, AND THE FALLBACKS ONLY WHEN IT FOUND NOTHING (#371): fish's
 	// order - names that contain what was typed, then names that contain its
@@ -999,7 +1003,7 @@ void shell_completer::complete(const completion_query& query, completion_result&
 	for (std::size_t at = 0; at < passes && into.candidates.empty(); ++at) {
 		pass.match.stage = stages[at];
 		if (answered) {
-			sink.emit(pass);
+			sink->emit(pass);
 			continue;
 		}
 		switch (found.source) {

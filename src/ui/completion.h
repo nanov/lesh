@@ -118,8 +118,8 @@ struct completion_result {
 	tl::vector<leshper::panel_span> spans;
 	bool has_spans = false;
 
-	// THE DESCRIPTIONS (#308), each candidate's `description_at` /
-	// `description_length` a run of this arena. Empty when no provider
+	// THE DESCRIPTIONS (#308), each candidate's packed `description` a run of
+	// this arena. Empty when no provider
 	// described anything - every Tab the registry does not answer.
 	tl::small_string descriptions;
 

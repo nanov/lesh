@@ -457,8 +457,8 @@ state described_state(std::uint16_t columns = 60) {
 	state s = popup_state("echo g", 5, described(), columns);
 	pager_candidate& git = s.pager.candidates[2];
 	const std::string_view text = "the stupid content tracker";
-	git.description_at = static_cast<std::uint32_t>(s.pager.descriptions.size());
-	git.description_length = static_cast<std::uint16_t>(text.size());
+	std::size_t length = text.size();
+	(void)git.set_description(s.pager.descriptions.size(), length);
 	s.pager.descriptions.append(text);
 	return s;
 }
@@ -588,8 +588,8 @@ TEST(LeshperPopupDoc, WithNoRoomRightItGoesLeft) {
 	state s = popup_state("echo something g", 15, described(), 30);
 	pager_candidate& git = s.pager.candidates[2];
 	const std::string_view text = "one two three four five six";
-	git.description_at = 0;
-	git.description_length = static_cast<std::uint16_t>(text.size());
+	std::size_t length = text.size();
+	(void)git.set_description(0, length);
 	s.pager.descriptions.append(text);
 	s.pager.selected = 2;
 	framed f;

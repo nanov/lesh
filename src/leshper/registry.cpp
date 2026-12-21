@@ -2285,11 +2285,11 @@ int32_t lesh_completion_description(lesh_editor* editor, size_t index, char* out
 	    || answer.items == nullptr)
 		return LESH_ERR_NOTFOUND;
 	const lesh::leshper::pager_candidate& one = answer.items[index];
-	if (one.description_length == 0 || one.description_at >= answer.descriptions_size)
+	if (one.description == 0 || one.description_at() >= answer.descriptions_size)
 		return LESH_OK;
-	const std::size_t length = std::min<std::size_t>(one.description_length,
-	                                                 answer.descriptions_size - one.description_at);
-	return copy_out(std::string_view{answer.descriptions + one.description_at, length}, out,
+	const std::size_t length = std::min<std::size_t>(one.description_length(),
+	                                                 answer.descriptions_size - one.description_at());
+	return copy_out(std::string_view{answer.descriptions + one.description_at(), length}, out,
 	                capacity, length_out);
 }
 
@@ -2746,13 +2746,18 @@ int32_t lesh_pager_describe(lesh_editor* editor, const char* bytes, size_t lengt
 		return LESH_ERR_NOTFOUND;
 	if (length == 0)
 		return LESH_OK;
-	// A description is one paragraph; one longer than a candidate field holds
-	// is cut, never refused, so the name is still offered.
-	const std::size_t kept = std::min<std::size_t>(length, 0xFFFFu);
+	// A description is one paragraph; one longer than a candidate holds (1023
+	// bytes) is cut, never refused, so the name is still offered - and cut
+	// before a character, never inside one.
+	std::size_t kept = length;
+	if (kept > pager_candidate::kDescriptionMaxLength) {
+		kept = pager_candidate::kDescriptionMaxLength;
+		while (kept > 0 && (static_cast<unsigned char>(bytes[kept]) & 0xC0u) == 0x80u)
+			--kept;
+	}
 	pager_candidate& last = pager.candidates.back();
-	last.description_at = static_cast<std::uint32_t>(pager.descriptions.size());
-	last.description_length = static_cast<std::uint16_t>(kept);
-	pager.descriptions.append(std::string_view{bytes, kept});
+	if (last.set_description(pager.descriptions.size(), kept))
+		pager.descriptions.append(std::string_view{bytes, kept});
 	return LESH_OK;
 }
 

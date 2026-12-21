@@ -168,8 +168,8 @@ struct fixture {
 		for (const candidate& one : result.candidates) {
 			row r;
 			r.text = one.text;
-			r.description.assign(result.descriptions.data() + one.description_at,
-			                     one.description_length);
+			r.description.assign(result.descriptions.data() + one.description_at(),
+			                     one.description_length());
 			r.kind = one.kind;
 			r.origin = static_cast<pager_origin>(one.origin);
 			out.push_back(std::move(r));
@@ -617,7 +617,7 @@ TEST(UiCompleteProviderDescriptions, TheyReachThePagerAndThePopupsDetailColumn) 
 	ASSERT_EQ(s.pager.candidates.size(), 3u);
 	const pager_candidate& segv = s.pager.candidates[0];
 	EXPECT_EQ(std::string_view(segv.text), "-SEGV");
-	EXPECT_EQ(std::string_view(s.pager.descriptions).substr(segv.description_at, segv.description_length),
+	EXPECT_EQ(std::string_view(s.pager.descriptions).substr(segv.description_at(), segv.description_length()),
 	          "segmentation fault");
 	const std::string screen = screen_text(s);
 	EXPECT_NE(screen.find("segmentation fault"), std::string::npos) << screen;
@@ -630,7 +630,7 @@ TEST(UiCompleteProviderDescriptions, ATrioAnswerCarriesNone) {
 	ASSERT_TRUE(s.pager.open);
 	EXPECT_TRUE(s.pager.descriptions.empty());
 	for (const pager_candidate& one : s.pager.candidates)
-		EXPECT_EQ(one.description_length, 0u);
+		EXPECT_EQ(one.description, 0u);
 }
 
 // ---------------------------------------------------------------------------
