@@ -703,6 +703,16 @@ add_library(lesh_ui STATIC
 	src/ui/reactor_call.h
 	src/ui/reactors.cpp
 	src/ui/reactors.h
+	src/ui/rex/client.cpp
+	src/ui/rex/client.h
+	src/ui/rex/ghostsnp.cpp
+	src/ui/rex/ghostsnp.h
+	src/ui/rex/grid.cpp
+	src/ui/rex/grid.h
+	src/ui/rex/save_under.cpp
+	src/ui/rex/save_under.h
+	src/ui/rex/wire.cpp
+	src/ui/rex/wire.h
 	src/ui/session.cpp
 	src/ui/session.h
 	src/ui/shell_knowledge.h
@@ -880,6 +890,7 @@ add_executable(lesh_tests
 	tests/unit/ui_proposal_tests.cpp
 	tests/unit/ui_loop_tests.cpp
 	tests/unit/ui_reactor_fiber_tests.cpp
+	tests/unit/ui_rex_tests.cpp
 	tests/unit/args_tests.cpp
 	tests/unit/executor_tests.cpp
 	tests/unit/spawn_tests.cpp

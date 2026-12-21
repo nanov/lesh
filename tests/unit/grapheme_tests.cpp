@@ -225,6 +225,31 @@ TEST(GraphemeWidth, VariationSelectorsOutrankTheDefaultPresentation) {
 	EXPECT_EQ(cluster_width(encode({0x2764, 0xFE0E})), 1);    // VS15: text
 }
 
+// THE WIDTHS REX DRAWS (#406). The popup's save-under restores cells Rex
+// measured, and paints cells lesh measured beside them, so the two must agree.
+// Each case was measured in a throwaway Rex 1.0.1 session (libghostty), by the
+// cursor's column after the cluster.
+TEST(GraphemeWidth, AgreesWithLibghostty) {
+	EXPECT_EQ(cluster_width(encode({0x2764, 0xFE0F})), 2);             // red heart
+	EXPECT_EQ(cluster_width(encode({0x263A, 0xFE0F})), 2);             // smiling face, emoji
+	EXPECT_EQ(cluster_width(encode({0x263A})), 1);                     // and as text
+	EXPECT_EQ(cluster_width(encode({0x1F469, 0x200D, 0x1F4BB})), 2);   // woman technologist
+	EXPECT_EQ(cluster_width(encode({0x1F1E7, 0x1F1EC})), 2);           // BG flag
+	EXPECT_EQ(cluster_width(encode({0x1F44D, 0x1F3FD})), 2);           // thumbs up, skin tone
+	EXPECT_EQ(cluster_width(encode({0x0915, 0x094D, 0x0937})), 2);     // ksha, a conjunct
+	EXPECT_EQ(cluster_width(encode({0x0915, 0x093F})), 2);             // ki, a spacing mark
+	EXPECT_EQ(cluster_width(encode({0x0915, 0x094D})), 1);             // half ka
+	EXPECT_EQ(string_width(encode({0x0928, 0x092E, 0x0938, 0x094D, 0x0924, 0x0947})), 4);
+	EXPECT_EQ(cluster_width(encode({0x0E01, 0x0E48})), 1);             // Thai, a tone mark
+	EXPECT_EQ(cluster_width(encode({0x0061, 0xFE0F})), 1);             // VS16 on a letter
+	EXPECT_EQ(cluster_width(encode({0x0031, 0xFE0F})), 2);             // and on a keycap base
+	EXPECT_EQ(cluster_width(encode({0x0023, 0xFE0F})), 2);
+	EXPECT_EQ(cluster_width(encode({0x2714, 0xFE0E})), 1);             // heavy check, text
+	EXPECT_EQ(cluster_width(encode({0x231A, 0xFE0E})), 1);             // watch, text
+	EXPECT_EQ(cluster_width(encode({0x00A9, 0xFE0F})), 2);             // copyright, emoji
+	EXPECT_EQ(cluster_width(encode({0x1F468, 0x200D, 0x1F469, 0x200D, 0x1F467})), 2);
+}
+
 TEST(GraphemeWidth, ControlsOccupyNoColumn) {
 	EXPECT_EQ(cluster_width("\t"), 0);
 	EXPECT_EQ(cluster_width("\n"), 0);
