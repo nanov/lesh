@@ -45,6 +45,7 @@
 #include "lua/context.h"
 #include "lua/run.h"
 #include "lua/stdlib.h"
+#include "lua/terminal.h"
 #include "leshtl/clock.h"
 #include "leshtl/small_string.h"
 #include "leshtl/vector.h"
@@ -132,6 +133,9 @@ public:
 			_resume_registered = false;
 		_registry = registry;
 	}
+	// The terminal integration's settings (#405), or null with no host.
+	[[nodiscard]] terminal_settings* terminal() const noexcept { return _terminal; }
+	void set_terminal(terminal_settings* settings) noexcept { _terminal = settings; }
 	// The `lua_resume` action, registered once per registry. False with none.
 	bool ensure_resume();
 	[[nodiscard]] ::lesh::runtime::shell_state& shell() noexcept { return _shell; }
@@ -312,6 +316,7 @@ private:
 	::lesh::runtime::shell_state& _shell;
 	lesh_registry* _registry;
 	binding_host* _host = nullptr;
+	terminal_settings* _terminal = nullptr;
 	tl::vector<tl::unique<action_record>> _actions;
 	tl::vector<tl::unique<slot>> _slots;
 	// `lesh.async`'s origins, one per call site, found by file and line.

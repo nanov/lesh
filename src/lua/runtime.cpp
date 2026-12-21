@@ -232,6 +232,12 @@ void runtime::set_check(check_counts* counts) noexcept {
 		_bindings->set_check(counts);
 }
 
+void runtime::attach_terminal(terminal_settings* settings) noexcept {
+	_terminal = settings;
+	if (_bindings != nullptr)
+		_bindings->set_terminal(settings);
+}
+
 void runtime::attach_completion(const complete_abi* verbs) noexcept {
 	_complete = verbs;
 	if (_providers != nullptr)
@@ -283,6 +289,7 @@ lua_State* runtime::state() {
 
 	_bindings = tl::make_unique<key_bindings>(L, _state, _registry);
 	_bindings->set_host(_host);
+	_bindings->set_terminal(_terminal);
 	_callbacks = tl::make_unique<callbacks>(L, lesh::runtime::abi_handle(_state), *_bindings);
 	_callbacks->set_prompt(_prompt, _registry);
 	_providers = tl::make_unique<completion_providers>(L, *_bindings);
