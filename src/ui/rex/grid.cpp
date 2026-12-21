@@ -360,9 +360,9 @@ void cursor_to(int row, int column, tl::small_string& out) {
 	out.push_back('H');
 }
 
-void begin_overpaint(tl::small_string& out) { out.append("\x1b[?2026h\x1b" "7"); }
+void begin_overpaint(tl::small_string& out) { out.append("\x1b" "7"); }
 
-void end_overpaint(tl::small_string& out) { out.append("\x1b[0m\x1b" "8\x1b[?2026l"); }
+void end_overpaint(tl::small_string& out) { out.append("\x1b[0m\x1b" "8"); }
 
 void encode_restore(const screen_grid& grid, int r0, int r1, int shift, std::uint16_t c0,
                     std::uint16_t c1, tl::small_string& out) {

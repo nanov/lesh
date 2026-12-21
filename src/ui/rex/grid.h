@@ -136,8 +136,9 @@ private:
 void encode_restore(const screen_grid& grid, int r0, int r1, int shift, std::uint16_t c0,
                     std::uint16_t c1, tl::small_string& out);
 
-// `?2026` synchronized output and DECSC/DECRC around a paint that leaves the
-// cursor and pen where the editor had them.
+// DECSC/DECRC around a paint that leaves the cursor and pen where the editor
+// had them. Synchronized output is not theirs (#411): the save-under brackets
+// the whole paint through the terminal's one `leshper::synchronized_output`.
 void begin_overpaint(tl::small_string& out);
 void end_overpaint(tl::small_string& out);
 // CUP to the zero-based screen cell.

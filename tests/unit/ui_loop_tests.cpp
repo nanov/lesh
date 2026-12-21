@@ -1454,6 +1454,151 @@ TEST(UiLoopRender, TheFirstPaintOfAReadErasesNothing) {
 }
 
 // ===========================================================================
+// Synchronized output (#411)
+// ===========================================================================
+//
+// Every frame between `CSI ? 2026 h` and `CSI ? 2026 l`, in its own buffer,
+// once a terminal has said it takes the bracket. A pipe is never asked, so the
+// cases here say yes for it with `assume_synchronized_output` - the bench's
+// seam; the asking and the answer are `UiPty`'s.
+
+namespace {
+
+constexpr std::string_view kSyncBegin = "\x1b[?2026h";
+constexpr std::string_view kSyncEnd = "\x1b[?2026l";
+
+std::size_t occurrences(std::string_view haystack, std::string_view needle) {
+	std::size_t count = 0;
+	for (std::size_t at = haystack.find(needle); at != std::string_view::npos;
+	     at = haystack.find(needle, at + needle.size()))
+		++count;
+	return count;
+}
+
+// One bracket, around all of it: the begin is the first byte, the end the last.
+::testing::AssertionResult one_bracket(std::string_view painted) {
+	if (occurrences(painted, kSyncBegin) != 1 || occurrences(painted, kSyncEnd) != 1
+	    || !painted.starts_with(kSyncBegin) || !painted.ends_with(kSyncEnd))
+		return ::testing::AssertionFailure() << "not one bracket around the frame: "
+		                                     << ::testing::PrintToString(std::string{painted});
+	return ::testing::AssertionSuccess();
+}
+
+} // namespace
+
+TEST(UiLoopSynchronizedOutput, NoMarkersUntilTheTerminalSaysItTakesThem) {
+	fake_tty tty;
+	event_loop loop{tty.fds(), pipe_options()};
+	loop.enter_read();
+	loop.render();
+	tty.type("abc");
+	loop.turn(50);
+	const std::string painted = tty.painted();
+	ASSERT_FALSE(painted.empty());
+	EXPECT_EQ(painted.find("\x1b[?2026"), std::string::npos) << painted;
+	EXPECT_FALSE(loop.tty().synchronized().on()) << "a pipe is never asked, so never answers";
+}
+
+TEST(UiLoopSynchronizedOutput, EveryKindOfFrameIsOneBracket) {
+	fake_tty tty;
+	event_loop loop{tty.fds(), pipe_options()};
+	loop.tty().assume_synchronized_output(true);
+	loop.enter_read();
+
+	// The first paint of a read (`paint_into`).
+	loop.render();
+	EXPECT_TRUE(one_bracket(tty.painted())) << "the first paint";
+
+	// A keystroke's diff (`update_into`).
+	tty.type("a");
+	loop.turn(50);
+	EXPECT_TRUE(one_bracket(tty.painted())) << "a keystroke";
+
+	// A repaint over a frame still on screen (`paint_from`): a resize.
+	tty.type(std::string(60, 'b'));
+	loop.turn(50);
+	(void)tty.painted();
+	loop.editor().columns = 40;
+	loop.render();
+	const std::string narrower = tty.painted();
+	EXPECT_TRUE(one_bracket(narrower)) << "a resize";
+	EXPECT_TRUE(narrower.starts_with(std::string{kSyncBegin} + "\r\x1b[1A\x1b[J"))
+		<< "the walk up and the erase are inside the bracket";
+
+	// A forced repaint (`invalidate`, the clear-screen's and a function's path).
+	loop.invalidate();
+	loop.render();
+	EXPECT_TRUE(one_bracket(tty.painted())) << "a forced repaint";
+}
+
+TEST(UiLoopSynchronizedOutput, AFrameThatWritesNothingWritesNoMarkers) {
+	fake_tty tty;
+	event_loop loop{tty.fds(), pipe_options()};
+	loop.tty().assume_synchronized_output(true);
+	loop.enter_read();
+	loop.render();
+	ASSERT_TRUE(one_bracket(tty.painted()));
+	// Nothing changed: no cells, no cursor, and so no bracket either.
+	loop.render();
+	EXPECT_EQ(tty.painted(), "");
+}
+
+TEST(UiLoopSynchronizedOutput, AClearScreenAndTheFrameOnItAreOneUpdate) {
+	fake_tty tty;
+	event_loop loop{tty.fds(), pipe_options()};
+	loop.tty().assume_synchronized_output(true);
+	loop.enter_read();
+	tty.type("abc");
+	loop.turn(50);
+	(void)tty.painted();
+	tty.type("\x0c");  // Ctrl-L, `clear_screen`
+	loop.turn(50);
+	const std::string painted = tty.painted();
+	EXPECT_TRUE(one_bracket(painted));
+	EXPECT_TRUE(painted.starts_with(std::string{kSyncBegin} + "\x1b[H\x1b[2J"))
+		<< "the home and erase lead the frame painted on the cleared screen: " << painted;
+	EXPECT_NE(painted.find("abc"), std::string::npos) << painted;
+}
+
+TEST(UiLoopSynchronizedOutput, AnAcceptedLineLeavesNoBracketOpen) {
+	fake_tty tty;
+	fake_shell shell;
+	event_loop loop{tty.fds(), pipe_options()};
+	loop.tty().assume_synchronized_output(true);
+	loop.attach_shell(shell);
+	loop.enter_read();
+	editing_context& context = context_of(loop.editor());
+	ASSERT_EQ(lesh_action_register(&context.actions(), "ask_accept", &accepting_action, nullptr),
+	          LESH_OK);
+	keymap* map = context.keymaps().find(keymap_registry::emacs);
+	ASSERT_NE(map, nullptr);
+	std::string encoded;
+	ASSERT_TRUE(parse_key_notation("<C-a>", encoded));
+	map->bind(encoded, "ask_accept");
+	std::string wire;
+	shell.on_execute = [&] { wire = tty.painted(); };
+
+	// The keys and the accept in one read: frames cut short by the accept.
+	tty.type("echo hi\x01");
+	loop.turn(50);
+	ASSERT_EQ(shell.executed, "echo hi");
+	// What the command was handed: every begin has its end, in order, and the
+	// last end comes before the line's newline.
+	ASSERT_GE(occurrences(wire, kSyncBegin), 1u) << wire;
+	EXPECT_EQ(occurrences(wire, kSyncBegin), occurrences(wire, kSyncEnd)) << wire;
+	std::size_t at = 0;
+	for (std::size_t begin = wire.find(kSyncBegin); begin != std::string::npos;
+	     begin = wire.find(kSyncBegin, at)) {
+		const std::size_t end = wire.find(kSyncEnd, begin);
+		ASSERT_NE(end, std::string::npos) << wire;
+		const std::size_t next = wire.find(kSyncBegin, begin + 1);
+		EXPECT_TRUE(next == std::string::npos || end < next) << "nested brackets: " << wire;
+		at = end;
+	}
+	EXPECT_LT(wire.rfind(kSyncEnd), wire.rfind("\r\n")) << wire;
+}
+
+// ===========================================================================
 // The theme's variable overrides (#216)
 // ===========================================================================
 //

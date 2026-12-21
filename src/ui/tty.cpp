@@ -27,6 +27,9 @@ struct exit_restore_state {
 	// pops them, so a shell that dies at the prompt does not leave the parent's
 	// terminal sending `CSI 99;5u` for Ctrl-C.
 	volatile sig_atomic_t keyboard_pushed = 0;
+	// The terminal takes synchronized output (#411): the restore ends it in the
+	// paste-off write, so a frame a crash cut short is not left frozen.
+	volatile sig_atomic_t synchronized = 0;
 };
 
 exit_restore_state g_exit_restore;
@@ -410,7 +413,9 @@ bool terminal::leave_raw() noexcept {
 	// keyboard protocol goes first for the same reason (#278): a child reading
 	// keys must get the legacy bytes it was written for.
 	pop_keyboard();
-	write_all(_fd, kBracketedPasteOff);
+	// Synchronized output's end rides the same write (#411): no syscall more,
+	// and whatever runs next never inherits a frame left open.
+	write_all(_fd, _synchronized.on() ? kSynchronizedEndPasteOff : kBracketedPasteOff);
 
 	struct termios cooked = _original;
 	// What a foreground command expects to find, forced on rather than merely
@@ -457,6 +462,15 @@ void terminal::keyboard_flags_reported() noexcept {
 		push_keyboard();
 }
 
+void terminal::synchronized_output_reported(bool supported) noexcept {
+	// Asked only of a terminal, so an answer before the asking is not one.
+	if (!_keyboard_queried)
+		return;
+	_synchronized.set(supported);
+	if (g_exit_restore.fd == _fd)
+		g_exit_restore.synchronized = supported ? 1 : 0;
+}
+
 void terminal::primary_attributes_reported() noexcept {
 	// Answers arrive in the order asked, so DA1 with nothing before it is a no.
 	// A flags answer arriving after one is still believed.
@@ -486,6 +500,7 @@ void terminal::arm_exit_restore() const noexcept {
 	(void)once;
 	g_exit_restore.fd = _fd;
 	g_exit_restore.modes = _original;
+	g_exit_restore.synchronized = _synchronized.on() ? 1 : 0;
 	g_exit_restore.armed = 1;
 }
 
@@ -517,7 +532,9 @@ void restore_terminal_for_exit() noexcept {
 		ignored = ::write(fd, kKeyboardProtocolPop.data(), kKeyboardProtocolPop.size());
 		g_exit_restore.keyboard_pushed = 0;
 	}
-	ignored = ::write(fd, kBracketedPasteOff.data(), kBracketedPasteOff.size());
+	const std::string_view off =
+		g_exit_restore.synchronized != 0 ? kSynchronizedEndPasteOff : kBracketedPasteOff;
+	ignored = ::write(fd, off.data(), off.size());
 	(void)ignored;
 }
 
@@ -551,6 +568,7 @@ int install_fatal_restore_handlers() noexcept {
 void disarm_exit_restore() noexcept {
 	g_exit_restore.armed = 0;
 	g_exit_restore.fd = -1;
+	g_exit_restore.synchronized = 0;
 }
 
 bool exit_restore_armed() noexcept { return g_exit_restore.armed != 0; }

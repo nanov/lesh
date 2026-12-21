@@ -91,6 +91,8 @@
 // file-scope POD; there is no container in this file, which is what lets the
 // exit path be a `write(2)` and two ioctls from a signal handler.
 
+#include "leshper/synchronized_output.h"
+
 #include <cstdint>
 #include <string_view>
 #include <termios.h>
@@ -342,7 +344,8 @@ public:
 	// and only ever on a terminal that SAID it speaks it.
 	//
 	// Asked once, never waited for here. The next `enter_raw` after
-	// `request_keyboard_query` writes `CSI ? u` and a DA1 `CSI c` behind it -
+	// `request_keyboard_query` writes `CSI ? u` and a DA1 `CSI c` behind it
+	// (with #411's DECRQM in front, in the same write) -
 	// AFTER the raw modes are in, so the answer cannot be echoed by a cooked
 	// line discipline, and BEFORE bracketed paste goes on, so the prompt still
 	// follows the paste toggle directly on the wire. The answers arrive as
@@ -370,6 +373,25 @@ public:
 	// The flags are on the terminal's stack right now.
 	[[nodiscard]] bool keyboard_pushed() const noexcept { return _keyboard_pushed; }
 
+	// SYNCHRONIZED OUTPUT (#411), the one flag every frame is bracketed by. The
+	// startup batch asks DECRQM `CSI ? 2026 $ p` ahead of the kitty query, so
+	// DA1 still closes the batch; the DECRPM answer lands here through the
+	// loop. Believed only once the batch went out - only a terminal is asked -
+	// so bytes typed into a pipe cannot turn it on, and it stays off until a
+	// terminal says 1 or 2.
+	//
+	// NEVER LEFT ON. Every frame carries its own end marker, and while the
+	// flag is up `leave_raw` and the exit restore send one more in the write
+	// they already make, so a frame cut short by a failed write cannot hand a
+	// command, an `exec` or a dying shell's parent a frozen screen.
+	void synchronized_output_reported(bool supported) noexcept;
+	// The answer without the asking: a test's or the bench's terminal that
+	// said yes over a pipe. The shell never calls it.
+	void assume_synchronized_output(bool supported) noexcept { _synchronized.set(supported); }
+	[[nodiscard]] const leshper::synchronized_output& synchronized() const noexcept {
+		return _synchronized;
+	}
+
 private:
 	bool apply(const struct termios& modes) noexcept;
 	void push_keyboard() noexcept;
@@ -383,6 +405,7 @@ private:
 	bool _keyboard_queried = false;
 	bool _keyboard_settled = false;
 	bool _keyboard_pushed = false;
+	leshper::synchronized_output _synchronized;
 	// The modes at the first `enter_raw`: what the world gets back.
 	struct termios _original{};
 };
@@ -397,7 +420,8 @@ private:
 //
 // Async-signal-safe means what it says: one `tcgetpgrp`, one `tcsetattr`, one
 // `write(2)` of the keyboard-protocol pop when one is pushed (#278) and one of
-// the bracketed-paste-off sequence, and no allocation, no stdio,
+// the bracketed-paste-off sequence - synchronized output's end in front of it
+// when the terminal takes the bracket (#411) - and no allocation, no stdio,
 // no lock. It reads a file-scope POD armed by `terminal::arm_exit_restore`.
 //
 // Restores ONLY IF WE STILL OWN THE TTY (fish's `restore_term_mode`:
@@ -441,6 +465,9 @@ int install_fatal_restore_handlers() noexcept;
 // rather than an escape literal it retyped.
 inline constexpr std::string_view kBracketedPasteOn = "\x1b[?2004h";
 inline constexpr std::string_view kBracketedPasteOff = "\x1b[?2004l";
+// The same, behind synchronized output's end (#411): what `leave_raw` and the
+// exit restore write, in one write, while the terminal takes the bracket.
+inline constexpr std::string_view kSynchronizedEndPasteOff = "\x1b[?2026l\x1b[?2004l";
 
 // The kitty keyboard protocol's three (#278). PUSH flag 1, disambiguate - Esc,
 // Alt and Ctrl chords as `CSI ... u` - plus flag 4, report alternate keys, and
@@ -449,9 +476,10 @@ inline constexpr std::string_view kBracketedPasteOff = "\x1b[?2004l";
 // and a Ctrl chord on a non-Latin layout needs the base-layout key to find its
 // control code. POP one entry, the one we pushed, so whatever a parent pushed
 // beneath it survives. QUERY is the support question, with DA1 behind it as
-// the sentinel the spec recommends.
+// the sentinel the spec recommends - and the startup batch, so DECRQM for
+// synchronized output (#411) rides in front of it in the same write.
 inline constexpr std::string_view kKeyboardProtocolPush = "\x1b[>5u";
 inline constexpr std::string_view kKeyboardProtocolPop = "\x1b[<u";
-inline constexpr std::string_view kKeyboardProtocolQuery = "\x1b[?u\x1b[c";
+inline constexpr std::string_view kKeyboardProtocolQuery = "\x1b[?2026$p\x1b[?u\x1b[c";
 
 } // namespace lesh::ui

@@ -729,6 +729,9 @@ event_loop::~event_loop() {
 
 void event_loop::install_save_under(tl::unique<rex::save_under> made) noexcept {
 	_save_under = std::move(made);
+	// The same bracket as every other frame (#411), by the one flag.
+	if (_save_under)
+		_save_under->bracket_with(&_terminal.synchronized());
 }
 
 void event_loop::save_under_write(void* context, std::string_view bytes) noexcept {
@@ -1611,6 +1614,8 @@ void event_loop::note_terminal_reports(unsigned reports) noexcept {
 		_terminal.primary_attributes_reported();
 	if ((reports & leshper::terminal_report::cursor_position) != 0)
 		note_position(_decoder.take_position());
+	if ((reports & leshper::terminal_report::synchronized_output) != 0)
+		_terminal.synchronized_output_reported(_decoder.synchronized_output());
 	// THE ANSWER IS IN (#281): a Ctrl+Shift+letter binding init.lua made before
 	// it held its warning, and it is printed now if the answer is legacy - with
 	// the prompt up, so the frame is drawn again below it.
@@ -1950,8 +1955,10 @@ void event_loop::carry_out(const leshper::effects& produced) {
 	if (bool& clear = context_of(_state).actions().clear_screen_pending; clear) {
 		clear = false;
 		if (!_picking) {
+			// Not written here: the next frame leads with it (#411), so the
+			// terminal shows the cleared screen and the prompt in one update.
 			if (_fds.output >= 0)
-				write_all(_fds.output, "\x1b[H\x1b[2J");
+				_integration_owed.append(std::string_view{"\x1b[H\x1b[2J"});
 			_have_previous = false;
 			_needs_render = true;
 		}
@@ -2529,8 +2536,15 @@ void event_loop::render() {
 	_line_reserve = desired.reserve_rows;
 
 	_out.clear();
+	// THE FRAME'S BRACKET (#411): synchronized output from its first byte to
+	// its last, in this one buffer and this one write. Nothing written, no
+	// markers either - `close` takes the begin back out.
+	const leshper::synchronized_output& sync = _terminal.synchronized();
+	const std::size_t opened = sync.open(_out);
 	// WHAT A NEW PROMPT OWES THE TERMINAL (#405) - D, OSC 7, the title -
-	// leads its first frame's bytes, in the same write.
+	// leads its first frame's bytes, in the same write. A clear-screen's home
+	// and erase wait here too (#411), so the cleared screen and the frame on it
+	// show together.
 	if (!_integration_owed.empty()) {
 		_out.append(_integration_owed);
 		_integration_owed.clear();
@@ -2614,6 +2628,7 @@ void event_loop::render() {
 			_cursor_shape = shape;
 		}
 	}
+	sync.close(_out, opened);
 
 	if (!_out.empty() && _fds.output >= 0) {
 		// #98: the redraw goes out through the loop, like every other byte the
@@ -3332,15 +3347,26 @@ void event_loop::take_walk_tail(tl::vector<leshper::event>& into) {
 
 void event_loop::erase_frame() {
 	settle_save_under();
-	if (_have_previous && _fds.output >= 0) {
-		const replaced_frame frame = frame_top_above_cursor();
-		tl::small_string erase{"\r"};
-		if (frame.top.row > 0) {
-			erase += "\x1b[";
-			erase += tl::decimal{frame.top.row};
-			erase += 'A';
+	// A frame like any other (#411): the erase is bracketed too. What the next
+	// frame owed - a clear-screen's home and erase, the one thing that can be
+	// waiting here - goes out with it rather than after whatever runs next.
+	if (_fds.output >= 0 && (_have_previous || !_integration_owed.empty())) {
+		tl::small_string erase;
+		const leshper::synchronized_output& sync = _terminal.synchronized();
+		const std::size_t opened = sync.open(erase);
+		erase.append(_integration_owed);
+		_integration_owed.clear();
+		if (_have_previous) {
+			const replaced_frame frame = frame_top_above_cursor();
+			erase += '\r';
+			if (frame.top.row > 0) {
+				erase += "\x1b[";
+				erase += tl::decimal{frame.top.row};
+				erase += 'A';
+			}
+			erase += "\x1b[J";
 		}
-		erase += "\x1b[J";
+		sync.close(erase, opened);
 		write_all(_fds.output, erase);
 	}
 	_have_previous = false;

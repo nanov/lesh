@@ -147,11 +147,13 @@ std::uint16_t save_under::rows_above() const noexcept {
 void save_under::restore_all(tl::small_string& out) {
 	if (_popup.rows() == 0)
 		return;
+	const std::size_t opened = open_frame(out);
 	begin_overpaint(out);
 	encode_restore(_grid, _popup_top, _popup_top + _popup.rows() - 1, 0,
 	               static_cast<std::uint16_t>(_popup_left),
 	               static_cast<std::uint16_t>(_popup_left + _popup.columns()), out);
 	end_overpaint(out);
+	close_frame(out, opened);
 }
 
 bool save_under::paint(const leshper::surface* popup, std::uint16_t left,
@@ -172,10 +174,11 @@ bool save_under::paint(const leshper::surface* popup, std::uint16_t left,
 	const int top = static_cast<int>(_frame_top) - popup->rows();
 	if (_shown && top == _popup_top && left == _popup_left && *popup == _popup)
 		return false;
+	const std::size_t opened = open_frame(out);
 	begin_overpaint(out);
 	// A popup that changed its shape gives back every row it had first, then
-	// paints over what it covers now - in one synchronized update, so nothing
-	// shows between the two.
+	// paints over what it covers now - in one synchronized update (#411), so
+	// nothing shows between the two.
 	if (_shown && (top != _popup_top || left != _popup_left || popup->rows() != _popup.rows()
 	               || popup->columns() != _popup.columns()))
 		encode_restore(_grid, _popup_top, _popup_top + _popup.rows() - 1, 0,
@@ -183,6 +186,7 @@ bool save_under::paint(const leshper::surface* popup, std::uint16_t left,
 		               static_cast<std::uint16_t>(_popup_left + _popup.columns()), out);
 	blit.paint_at(*popup, static_cast<std::uint16_t>(top), left, out);
 	end_overpaint(out);
+	close_frame(out, opened);
 	_popup = *popup;
 	_popup_top = top;
 	_popup_left = left;
@@ -209,6 +213,7 @@ void save_under::work(const leshper::cluster_pool& pool) {
 			} else if (_fresh.columns() == _grid.columns() && _fresh.screen_rows() == _grid.screen_rows()) {
 				const restore_plan plan = plan_restore(_popup, pool, _popup_top, _popup_left, _fresh);
 				if (plan.found) {
+					const std::size_t opened = open_frame(_bytes);
 					begin_overpaint(_bytes);
 					for (int i = 0; i < _popup.rows(); ++i) {
 						if (!plan.intact[static_cast<std::size_t>(i)])
@@ -219,6 +224,7 @@ void save_under::work(const leshper::cluster_pool& pool) {
 						               _bytes);
 					}
 					end_overpaint(_bytes);
+					close_frame(_bytes, opened);
 				}
 				// Moved or gone: the rows read are no longer where they are.
 				if (!plan.found || plan.shift != 0)

@@ -1157,6 +1157,35 @@ TEST_F(AllocationTest, AWarmLoopRepaintAllocatesNothing) {
 	EXPECT_EQ(counted, 0u) << "a warm repaint reached the heap";
 }
 
+TEST_F(AllocationTest, ASynchronizedKeystrokeRepaintAllocatesNothing) {
+	// #411: the bracket is sixteen bytes in the buffer the frame already has,
+	// and a frame that writes nothing takes its begin back out.
+	loop_over_a_pipe driven;
+	driven.loop().tty().assume_synchronized_output(true);
+	leshper::state& s = driven.loop().editor();
+	const auto key = [&](int i) {
+		const leshper::position end = s.buffer.end_position();
+		if (i % 2 == 0)
+			leshper::apply_edit(s, end, end, "x");
+		else
+			leshper::apply_edit(s, leshper::position::from_byte_offset(end.byte_offset() - 1),
+			                    end, "");
+		s.cursor = s.buffer.end_position();
+	};
+	for (int i = 0; i < 8; ++i) {
+		key(i);
+		driven.loop().render();
+	}
+	driven.drain_output();
+	std::size_t total = 0;
+	for (int i = 0; i < 100; ++i) {
+		key(i);
+		total += mallocs_during([&] { driven.loop().render(); });
+		driven.drain_output();
+	}
+	EXPECT_EQ(total, 0u) << "a bracketed keystroke repaint reached the heap";
+}
+
 namespace {
 
 // Renders `times` frames, calling `change` before each, and answers how many
