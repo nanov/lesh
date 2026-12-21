@@ -586,8 +586,9 @@ TEST_F(UiHistoryRecall, AQueryUpOverAHundredThousandRecordsStaysInteractive) {
 		            "%.1f us after one new command, %.1f us with nothing new\n",
 		            static_cast<int>(query.size()), query.data(), built, folded, unchanged);
 		if (query == "absent")
-			std::printf("[ query  ] the kept index over %zu entries holds %zu bytes\n",
-			            index.entries(), index.resident_bytes());
+			std::printf("[ query  ] the kept index over %zu entries holds %zu bytes, %zu of them "
+			            "the per-entry time, status and duration (ADR-0023 B8)\n",
+			            index.entries(), index.resident_bytes(), index.facts_bytes());
 	}
 
 	// And Ctrl-R, which shares the index: its open and first screen, then a

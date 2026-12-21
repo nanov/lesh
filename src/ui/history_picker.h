@@ -106,8 +106,14 @@ public:
 	// `which` (wrapped into the filter range), into `answer`. Every pointer in
 	// `answer` is into this object and valid until the next `answer`, `close`
 	// or refresh.
+	//
+	// `facts` (the `leshper::picker_facts_*` bits) says what each row carries
+	// beside its text (ADR-0023 step 5): when it ran, its exit status and how
+	// long it took, from the index's per-entry arrays; its directory; and its
+	// time as local text. `now` is the clock the answer names, for the ages.
 	void answer(std::string_view query, std::uint32_t which, std::size_t first,
-	            std::size_t count, leshper::picker_rows& answer);
+	            std::size_t count, leshper::picker_rows& answer, std::uint32_t facts = 0,
+	            std::int64_t now = 0);
 
 	// --- Up with text (#378) ---------------------------------------------------
 
@@ -137,6 +143,11 @@ public:
 	// The heap the kept index holds, by capacity: the arenas, the per-entry
 	// arrays and the interned directories' table.
 	[[nodiscard]] std::size_t resident_bytes() const noexcept;
+	// The share of it the per-entry facts take (ADR-0023 B8): when, exit
+	// status and duration, twelve bytes an entry, by capacity.
+	[[nodiscard]] std::size_t facts_bytes() const noexcept {
+		return _facts.capacity() * sizeof(facts_row);
+	}
 
 private:
 	static constexpr std::uint32_t k_no_directory = UINT32_MAX;
@@ -146,6 +157,18 @@ private:
 		std::uint32_t length = 0;
 		std::uint32_t cwd = 0;       // interned; 0 is "not known"
 		bool retired = false;
+	};
+
+	// WHAT THE PANEL'S COLUMNS SHOW (ADR-0023 B8), per entry, beside `entry`
+	// rather than in it: a scan reads `_entries` and never these, so the hot
+	// array stays sixteen bytes an entry. Twelve bytes here: unix seconds (0
+	// unknown, good to 2106), the exit status, and milliseconds saturated at
+	// `k_no_duration - 1` (49 days), `k_no_duration` being unknown.
+	static constexpr std::uint32_t k_no_duration = UINT32_MAX;
+	struct facts_row {
+		std::uint32_t when = 0;
+		std::int32_t exit_code = 0;
+		std::uint32_t duration = k_no_duration;
 	};
 
 	// One query's words, split and classified once per question.
@@ -171,8 +194,9 @@ private:
 	// The index.
 	void refresh(const history_source& source);
 	void rebuild(const history_source& source);
-	void fold(std::string_view text, std::string_view cwd);
-	bool append(std::string_view text, std::uint32_t cwd);
+	void fold(const history_cursor::item& one);
+	bool append(std::string_view text, std::uint32_t cwd, const history_cursor::item& one);
+	[[nodiscard]] std::string_view directory_name(std::uint32_t id) const noexcept;
 	[[nodiscard]] std::uint32_t intern(std::string_view cwd);
 	[[nodiscard]] std::uint32_t directory_of(std::string_view pwd) const;
 	[[nodiscard]] std::string_view raw_of(const entry& one) const noexcept {
@@ -211,10 +235,15 @@ private:
 	tl::small_string _arena;   // lowered
 	tl::small_string _raw;     // as recorded
 	tl::vector<entry> _entries;
+	tl::vector<facts_row> _facts;
 	tl::vector<std::uint32_t> _hashes;
 	std::size_t _base = 0;         // entries the build walked; the rest are folded
 	std::size_t _own_prefix = 0;   // base entries that are this session's
 	tl::name_table<std::uint32_t> _directories;   // cwd -> id, from 1
+	// And back: id `n`'s bytes are `_directory_bytes` at `_directory_at[n - 1]`
+	// up to the next one, for the path column and Inspect.
+	tl::small_string _directory_bytes;
+	tl::vector<std::uint32_t> _directory_at;
 	// Bumped by every refresh that changed the index; a session opened at
 	// another value is over.
 	std::uint64_t _changes = 0;
@@ -244,6 +273,7 @@ private:
 
 	tl::vector<leshper::picker_span> _spans;
 	tl::vector<leshper::picker_row_view> _rows;
+	tl::small_string _time_texts;   // the window's `time_text`s, 16 bytes each
 	tl::vector<std::size_t> _row_spans;   // where each row's spans start
 
 	// --- A query walk: its typed text, the matches in tier order, how far the

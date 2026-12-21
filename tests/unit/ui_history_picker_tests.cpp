@@ -306,6 +306,67 @@ TEST_F(UiHistoryPickerStore, GlobalRanksOwnFirstSessionIsOwnOnlyDirectoryIsThePw
 	EXPECT_EQ(ask(picker, "", 3).filter, history_picker::global) << "the fourth filter is the first";
 }
 
+TEST_F(UiHistoryPickerStore, EveryEntryCarriesItsTimeStatusAndDurationWhenAsked) {
+	// ADR-0023 step 5 (B8): the index keeps when, exit status and duration per
+	// entry, and a question that asks for them gets them for its window. One
+	// that does not - Ctrl-R's plain list - gets none and pays for none.
+	store mine;
+	mine.set_automatic_vacuum(false);
+	(void)mine.open(_temp.dir());
+	tick();
+	ASSERT_EQ(mine.add("make test", "/src/lesh"), add_status::added);
+	mine.resolve_pending(2, 61'500);
+	run(mine, "ls", "/home");   // never timed
+
+	history_picker picker;
+	picker.open(mine, "/src/lesh");
+	lesh::leshper::picker_rows raw{};
+	picker.answer("", history_picker::global, 0, 10, raw);
+	ASSERT_EQ(raw.row_count, 2u);
+	EXPECT_FALSE(raw.rows[0].facts.has_status) << "no facts asked, none given";
+	EXPECT_EQ(raw.rows[0].facts.time, 0);
+	EXPECT_EQ(raw.rows[0].facts.path, nullptr);
+	EXPECT_EQ(std::string_view(raw.mode, raw.mode_length), "GLOBAL");
+
+	picker.answer("", history_picker::global, 0, 10, raw,
+	              lesh::leshper::picker_facts_numbers | lesh::leshper::picker_facts_path
+	                  | lesh::leshper::picker_facts_time_text,
+	              1'700'000'100);
+	ASSERT_EQ(raw.row_count, 2u);
+	EXPECT_EQ(raw.now, 1'700'000'100);
+	const lesh::leshper::picker_facts& ls = raw.rows[0].facts;
+	const lesh::leshper::picker_facts& make = raw.rows[1].facts;
+	EXPECT_EQ(std::string_view(raw.rows[1].text, raw.rows[1].length), "make test");
+	EXPECT_EQ(make.time, 1'700'000'001);
+	EXPECT_EQ(make.duration_ms, 61'500);
+	EXPECT_TRUE(make.has_status);
+	EXPECT_EQ(make.status, 2);
+	EXPECT_TRUE(make.own);
+	EXPECT_EQ(std::string_view(make.path, make.path_length), "/src/lesh");
+	EXPECT_EQ(make.time_text_length, 16u) << std::string_view(make.time_text, make.time_text_length);
+	EXPECT_EQ(make.time_text[4], '-');
+	EXPECT_EQ(make.time_text[13], ':');
+	EXPECT_EQ(ls.duration_ms, -1) << "a command never timed reads as unknown";
+	EXPECT_EQ(ls.status, 0);
+	EXPECT_EQ(std::string_view(ls.path, ls.path_length), "/home");
+	EXPECT_EQ(std::string_view(raw.mode, raw.mode_length), "GLOBAL");
+	picker.answer("", history_picker::session, 0, 10, raw);
+	EXPECT_EQ(std::string_view(raw.mode, raw.mode_length), "SESSION");
+}
+
+TEST(UiHistoryPicker, AVectorSourcesEntriesHaveNoFacts) {
+	// A provider that knows only the text (A-13): unknown time, no duration.
+	const vector_history_source history = source_of({"echo a"});
+	history_picker picker;
+	picker.open(history, {});
+	lesh::leshper::picker_rows raw{};
+	picker.answer("", 0, 0, 10, raw, lesh::leshper::picker_facts_numbers, 5);
+	ASSERT_EQ(raw.row_count, 1u);
+	EXPECT_EQ(raw.rows[0].facts.time, 0);
+	EXPECT_EQ(raw.rows[0].facts.duration_ms, -1);
+	EXPECT_FALSE(raw.rows[0].facts.own);
+}
+
 TEST_F(UiHistoryPickerStore, ASiblingsCommandMidSearchWaitsForTheNextOpen) {
 	store sibling;
 	sibling.set_automatic_vacuum(false);

@@ -301,13 +301,44 @@ struct history_entry {
 // the source's range - so cycling is "ask for the next one" and the editor never
 // needs to know how many filters a source has. `label` is the host's word for
 // it, drawn in the list's header row.
+//
+// FACTS (ADR-0023 step 5, #381): what a row is beside its text, filled only
+// when the question asked for them (`want_picker::facts`, the
+// `picker_facts_*` bits), so Ctrl-R's plain list costs the host nothing more.
+// The numbers are generic - a time, a duration, a status, a path and whether
+// the row is this session's own - and the host says what they mean: for
+// history, when the command ran, how long it took, its exit status and its
+// directory. `time_text` is the host's local rendering of `time` (the editor
+// knows no time zone). -1 is an unknown duration, 0 an unknown time.
+// The `want_picker::facts` bits: the numbers (time, duration, status, own),
+// the path, and the host's rendering of the time.
+inline constexpr std::uint32_t picker_facts_numbers = 1u << 0;
+inline constexpr std::uint32_t picker_facts_path = 1u << 1;
+inline constexpr std::uint32_t picker_facts_time_text = 1u << 2;
+
+struct picker_facts {
+	std::int64_t time = 0;
+	std::int64_t duration_ms = -1;
+	std::int32_t status = 0;
+	bool has_status = false;
+	bool own = false;
+	const char* path = nullptr;
+	std::size_t path_length = 0;
+	const char* time_text = nullptr;
+	std::size_t time_text_length = 0;
+};
+
 struct picker_row_view {
 	const char* text = nullptr;
 	std::size_t length = 0;
 	const picker_span* spans = nullptr;
 	std::size_t span_count = 0;
+	picker_facts facts{};
 };
 
+// `now` is the host's clock when it answered (unix seconds), what an age is
+// measured against; 0 when it did not say. `mode` is the filter's short name
+// (`GLOBAL`), drawn in an in-panel query's footer as `[ GLOBAL ]`.
 struct picker_rows {
 	generation computed_against;
 	std::uint32_t filter = 0;
@@ -316,6 +347,9 @@ struct picker_rows {
 	std::size_t total = 0;
 	const picker_row_view* rows = nullptr;
 	std::size_t row_count = 0;
+	std::int64_t now = 0;
+	const char* mode = nullptr;
+	std::size_t mode_length = 0;
 };
 
 // The HOST's answer to `want_panel` (ADR-0023, #381), borrowed like

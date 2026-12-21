@@ -226,7 +226,8 @@ bool editor_host::carry_out(const leshper::want_picker& what, leshper::picker_ro
 	if (what.fresh || !_picker.is_open())
 		_picker.open(*_history, logical_pwd());
 	_picker.answer(std::string_view{what.query == nullptr ? "" : what.query, what.query_length},
-	               what.filter, what.first, what.count, answer);
+	               what.filter, what.first, what.count, answer, what.facts,
+	               what.facts == 0 ? 0 : static_cast<std::int64_t>(std::time(nullptr)));
 	answer.computed_against = what.computed_against;
 	return true;
 }
