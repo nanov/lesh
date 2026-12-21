@@ -738,9 +738,32 @@ void draw_chrome(framed& into, const state& s, const panel_chrome& chrome, std::
 
 } // namespace
 
-TEST(LeshperPopupChrome, TheDefaultIsARoundedBoxWithOneCellOfPadding) {
+TEST(LeshperPopupChrome, TheDefaultIsAFlatCardWithOneCellOfPadding) {
+	// Owner, 2026-12-21: no border by default; one cell of padding left and
+	// right, so the card's colour shows past the text.
 	framed f;
 	draw_chrome(f, popup_state("echo g", 5, g_commands()), popup_chrome("", ""), 5);
+	const std::vector<std::string> expected{
+		"$ echo g                      ",
+		"     c gawk                   ",
+		"     c gbuiltin  builtin      ",
+		"     c gfunc    function      ",
+	};
+	EXPECT_EQ(f.grid, expected) << dump(f.grid);
+	EXPECT_EQ(f.made.popup_rect, (rect{1, 4, 3, 21}));
+	// With no loop, the layout's own fallback is the same box.
+	framed g;
+	const state s = popup_state("echo g", 5, g_commands());
+	layout_input in = input_for(s, "$ ");
+	in.frame_top = 5;
+	in.popup_look = wide();
+	lay_out(g.pool, in, g.made);
+	EXPECT_EQ(rows_of(g.pool, g.made.screen), expected);
+}
+
+TEST(LeshperPopupChrome, ARoundedBoxKeepsTheLabelUnderTheWord) {
+	framed f;
+	draw_chrome(f, popup_state("echo g", 5, g_commands()), popup_chrome("", "border=rounded"), 5);
 	const std::vector<std::string> expected{
 		"$ echo g                      ",
 		"   ╭─────────────────────╮    ",
@@ -753,14 +776,6 @@ TEST(LeshperPopupChrome, TheDefaultIsARoundedBoxWithOneCellOfPadding) {
 	// The label still starts under the word (column 7): the border took the
 	// cell the padding had, and the box moved left by one.
 	EXPECT_EQ(f.made.popup_rect, (rect{1, 3, 5, 23}));
-	// With no loop, the layout's own fallback is the same box.
-	framed g;
-	const state s = popup_state("echo g", 5, g_commands());
-	layout_input in = input_for(s, "$ ");
-	in.frame_top = 5;
-	in.popup_look = wide();
-	lay_out(g.pool, in, g.made);
-	EXPECT_EQ(rows_of(g.pool, g.made.screen), expected);
 }
 
 TEST(LeshperPopupChrome, EveryBorderStyleDrawsItsCorners) {
@@ -792,7 +807,7 @@ TEST(LeshperPopupChrome, EveryBorderStyleDrawsItsCorners) {
 
 TEST(LeshperPopupChrome, PaddingOnEverySideIsBlankCellsInsideTheBorder) {
 	framed f;
-	draw_chrome(f, popup_state("echo g", 5, g_commands()), popup_chrome("", "padding=1,2,1,2"), 5);
+	draw_chrome(f, popup_state("echo g", 5, g_commands()), popup_chrome("", "border=rounded padding=1,2,1,2"), 5);
 	EXPECT_EQ(f.made.popup_rect.rows, 7u) << dump(f.grid);
 	EXPECT_EQ(f.grid[2].rfind("  │", 0), 0u) << dump(f.grid);
 	EXPECT_EQ(f.grid[2].find_first_not_of(" │"), std::string::npos) << "the top padding row is blank: " << dump(f.grid);
@@ -805,7 +820,7 @@ TEST(LeshperPopupChrome, AShadowAndAMarker) {
 	state s = popup_state("echo g", 5, g_commands());
 	s.pager.unselected = false;
 	s.pager.selected = 1;
-	draw_chrome(f, s, popup_chrome("", "shadow=on marker=>"), 5);
+	draw_chrome(f, s, popup_chrome("", "border=rounded shadow=on marker=>"), 5);
 	EXPECT_EQ(f.made.popup_rect.rows, 6u) << "the shadow is a row below and a column right: " << dump(f.grid);
 	EXPECT_NE(f.grid[3].find(">"), std::string::npos) << "the marker is on the selected row: " << dump(f.grid);
 	EXPECT_EQ(f.grid[2].find(">"), std::string::npos) << dump(f.grid);
@@ -817,7 +832,7 @@ TEST(LeshperPopupChrome, TheScrollbarIsTheRightPaddingInsideTheBorder) {
 	state s = popup_state("ls ", 3, thirteen_files());
 	s.pager.selected = 5;
 	framed f;
-	draw_chrome(f, s, popup_chrome("", ""), 2, &look);
+	draw_chrome(f, s, popup_chrome("", "border=rounded"), 2, &look);
 	const std::vector<std::string> expected{
 		"$ ls                          ",
 		" ╭──────╮                     ",
@@ -830,7 +845,7 @@ TEST(LeshperPopupChrome, TheScrollbarIsTheRightPaddingInsideTheBorder) {
 	EXPECT_EQ(f.grid, expected) << dump(f.grid);
 	// Custom glyphs, from the setting.
 	framed g;
-	draw_chrome(g, s, popup_chrome("", "track=: thumb=#"), 2, &look);
+	draw_chrome(g, s, popup_chrome("", "border=rounded track=: thumb=#"), 2, &look);
 	EXPECT_EQ(g.grid[2], " │ f a2:│                     ") << dump(g.grid);
 	EXPECT_EQ(g.grid[3], " │ f a3#│                     ") << dump(g.grid);
 }
@@ -840,19 +855,19 @@ TEST(LeshperPopupChrome, AtTheBottomThePlacementCountsTheBorderRows) {
 	// One free row under the prompt: three list rows and the two border rows,
 	// the frame growing past the screen by the rest.
 	framed f;
-	draw_chrome(f, s, popup_chrome("", ""), 18, nullptr);
+	draw_chrome(f, s, popup_chrome("", "border=rounded"), 18, nullptr);
 	EXPECT_EQ(f.made.popup_rect.rows, 5u) << dump(f.grid);
 	EXPECT_EQ(f.made.popup_rect.row, 1u);
 	EXPECT_EQ(f.made.screen.rows(), 6u) << dump(f.grid);
 	EXPECT_EQ(f.made.reserve_rows, 0u);
 	// Seven free rows: five list rows inside the border, flush with the bottom.
 	framed g;
-	draw_chrome(g, s, popup_chrome("", ""), 12, nullptr);
+	draw_chrome(g, s, popup_chrome("", "border=rounded"), 12, nullptr);
 	EXPECT_EQ(g.made.popup_rect.rows, 7u) << dump(g.grid);
 	EXPECT_EQ(12 + g.made.screen.rows(), 20) << dump(g.grid);
 	// Above, on a reserve: the reserve holds the border rows too.
 	framed h;
-	draw_chrome(h, popup_state("echo g", 5, g_commands(), 30, 20), popup_chrome("", ""), 19, wide_above());
+	draw_chrome(h, popup_state("echo g", 5, g_commands(), 30, 20), popup_chrome("", "border=rounded"), 19, wide_above());
 	EXPECT_EQ(h.made.popup_rect.rows, 5u) << dump(h.grid);
 	EXPECT_EQ(h.made.reserve_rows, 5u) << dump(h.grid);
 	EXPECT_EQ(h.grid[0], "   ╭─────────────────────╮    ") << dump(h.grid);
@@ -862,7 +877,7 @@ TEST(LeshperPopupChrome, NeverCoversTheLastColumn) {
 	// A word near the right edge: the box shifts left and its right border
 	// stays off the last column.
 	framed f;
-	draw_chrome(f, popup_state("echo something g", 15, g_commands(), 30, 20), popup_chrome("", ""), 5);
+	draw_chrome(f, popup_state("echo something g", 15, g_commands(), 30, 20), popup_chrome("", "border=rounded"), 5);
 	EXPECT_LE(f.made.popup_rect.column + f.made.popup_rect.columns, 29) << dump(f.grid);
 	for (std::size_t r = 1; r < f.grid.size(); ++r)
 		EXPECT_EQ(f.grid[r].back(), ' ') << dump(f.grid);
@@ -876,7 +891,7 @@ TEST(LeshperPopupChrome, TheGlobalSettingReachesThePopupAndItsOwnWins) {
 	EXPECT_EQ(popup_chrome("border=double", "border=heavy").border, border_style::heavy);
 	// A key the global does not set keeps the popup's default.
 	const panel_chrome padded = popup_chrome("shadow=on", "");
-	EXPECT_EQ(padded.border, border_style::rounded);
+	EXPECT_EQ(padded.border, border_style::none);
 	EXPECT_TRUE(padded.shadow);
 	EXPECT_EQ(padded.padding, (std::array<std::uint8_t, 4>{0, 1, 0, 1}));
 	// And the global default is still no border: a panel's chrome is unchanged.

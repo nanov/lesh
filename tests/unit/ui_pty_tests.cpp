@@ -3455,10 +3455,10 @@ TEST(UiPtyCompletion, ThePopupOpensMovesFiltersAndKeepsEntersRuleInBothModes) {
 			const std::size_t times = ++expected_counts[expect];
 			EXPECT_TRUE(shell.wait_for(expect, times))
 				<< mode_name(execution) << ": wanted `" << expect << "`; saw: " << shell.seen();
-			// A prompt after a command, which turns bracketed paste back on: a
-			// frame repainted under the popup draws the prompt's text again
-			// and is not one.
-			EXPECT_TRUE(shell.wait_for("\x1b[?2004hlesh-test>", prompts))
+			// A prompt after a command, counted by the bracketed-paste toggle
+			// each read entry writes: a frame repainted under the popup draws
+			// the prompt's text again and is not one.
+			EXPECT_TRUE(shell.wait_for("\x1b[?2004h", prompts))
 				<< mode_name(execution) << ": no prompt; saw: " << shell.seen();
 		};
 
@@ -3504,9 +3504,6 @@ constexpr std::string_view kPositionQuery = "\x1b[?6n";
 // Two candidates, the cursor on the screen's last row (frame row 0): two
 // newlines scroll the screen, and the paint climbs two rows to the reserve.
 constexpr std::string_view kReserveOfTwo = "\r\n\r\n\r\x1b[2A";   // the pty maps \n to \r\n
-// The same two in the popup's default box (#381 follow-up): its rounded
-// border's top and bottom rows are reserved with the list's.
-constexpr std::string_view kReserveOfFour = "\r\n\r\n\r\n\r\n\r\x1b[4A";
 
 void with_al_files(const scratch_home& home) {
 	std::ofstream album{home.path() + "/album.txt"};
@@ -3534,7 +3531,7 @@ TEST(UiPtyCompletion, AtTheScreensBottomThePopupOpensAboveAndThePromptKeepsItsRo
 		shell.type("cat al");
 		ASSERT_TRUE(shell.wait_for_uncoloured("cat al")) << mode_name(execution);
 		shell.type("\t");
-		EXPECT_TRUE(shell.wait_for(kReserveOfFour))
+		EXPECT_TRUE(shell.wait_for(kReserveOfTwo))
 			<< mode_name(execution) << ": no reserve made; saw: " << shell.seen();
 		EXPECT_TRUE(shell.wait_for_uncoloured("f alpha.txt"))
 			<< mode_name(execution) << ": no popup; saw: " << shell.seen();
@@ -3558,12 +3555,10 @@ TEST(UiPtyCompletion, MidScreenThePopupOpensBelowAndNothingScrolls) {
 	shell.type("cat al\t");
 	EXPECT_TRUE(shell.wait_for_uncoloured("f alpha.txt")) << "saw: " << shell.seen();
 	EXPECT_EQ(shell.seen().find(kReserveOfTwo), std::string::npos) << "saw: " << shell.seen();
-	EXPECT_EQ(shell.seen().find(kReserveOfFour), std::string::npos) << "saw: " << shell.seen();
-	// THE DEFAULT BOX (#381 follow-up): rounded, one cell of padding each side,
-	// drawn by the real binary.
-	EXPECT_TRUE(shell.wait_for_uncoloured("╭─")) << "saw: " << shell.seen();
-	EXPECT_TRUE(shell.wait_for_uncoloured("│ f alpha.txt │")) << "saw: " << shell.seen();
-	EXPECT_TRUE(shell.wait_for_uncoloured("─╯")) << "saw: " << shell.seen();
+	// THE DEFAULT CARD (owner, 2026-12-21): no border, one cell of padding
+	// each side, drawn by the real binary.
+	EXPECT_TRUE(shell.wait_for_uncoloured(" f alpha.txt ")) << "saw: " << shell.seen();
+	EXPECT_EQ(shell.uncoloured().find("╭"), std::string::npos) << "saw: " << shell.seen();
 }
 
 TEST(UiPtyCompletion, AnAnswerSplitAcrossReadsWithTypeaheadAroundItIsOneAnswer) {
@@ -3584,7 +3579,7 @@ TEST(UiPtyCompletion, AnAnswerSplitAcrossReadsWithTypeaheadAroundItIsOneAnswer) 
 	ASSERT_TRUE(shell.wait_for_uncoloured("cat al")) << "the typeahead was lost; saw: "
 	                                                 << shell.seen();
 	shell.type("\t");
-	EXPECT_TRUE(shell.wait_for(kReserveOfFour)) << "the answer was not read; saw: " << shell.seen();
+	EXPECT_TRUE(shell.wait_for(kReserveOfTwo)) << "the answer was not read; saw: " << shell.seen();
 	EXPECT_TRUE(shell.wait_for_uncoloured("f album.txt")) << "saw: " << shell.seen();
 	EXPECT_EQ(shell.seen().find("4;1R"), std::string::npos) << "the answer was typed";
 }
@@ -7208,7 +7203,14 @@ TEST(UiPty, LeshTerminalTurnsEachPartOff) {
 	shell.type("echo seen-$SEEN\r");
 	ASSERT_TRUE(shell.wait_for("seen-falsefalse")) << "saw: " << shell.seen();
 	ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << "saw: " << shell.seen();
-	EXPECT_EQ(shell.seen().find("\x1b]"), std::string::npos) << "saw: " << shell.seen();
+	// No OSC of the integration. The startup batch's colour query (#381
+	// follow-up, OSC 10 and 11) is a question, not a mark, and is asked
+	// whatever `lesh.terminal` says, so it is taken out first.
+	std::string wire = shell.seen();
+	constexpr std::string_view color_query = "\x1b]10;?\a\x1b]11;?\a";
+	if (const std::size_t at = wire.find(color_query); at != std::string::npos)
+		wire.erase(at, color_query.size());
+	EXPECT_EQ(wire.find("\x1b]"), std::string::npos) << "saw: " << shell.seen();
 }
 
 // `lesh -c` and a script, on a terminal: no line editor, so nothing of the
@@ -7283,8 +7285,8 @@ TEST(UiPtyCompletion, ABadUiValueIsRefusedWithAMessage) {
 		<< "saw: " << shell.seen();
 	EXPECT_TRUE(shell.wait_for_uncoloured("LESH_COLOR_UI_FLOAT: 'lighten(bg': not a style (at byte 1)"))
 		<< "saw: " << shell.seen();
-	// Refused, so the default box.
-	EXPECT_TRUE(shell.wait_for_uncoloured("╭─")) << "saw: " << shell.seen();
+	// Refused, so the default card: no border.
+	EXPECT_EQ(shell.uncoloured().find("╭"), std::string::npos) << "saw: " << shell.seen();
 	shell.type("\x1b");
 	shell.type("\x15" "echo \"[${LESH_POPUP_CHROME-unset}]\"\r");
 	EXPECT_TRUE(shell.wait_for_uncoloured("[unset]")) << "saw: " << shell.seen();
