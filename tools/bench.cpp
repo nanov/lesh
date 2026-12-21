@@ -177,6 +177,14 @@ struct driven_loop {
 		std::ignore = ::write(_in[1], bytes.data(), bytes.size());
 	}
 
+	// `LESH_BENCH_SYNC=1` brackets every frame in synchronized output (#411),
+	// as on a terminal that answered DECRQM 2026 with yes.
+	static void prepare(ui::event_loop& loop) {
+		static const bool on = std::getenv("LESH_BENCH_SYNC") != nullptr;
+		if (on)
+			loop.tty().assume_synchronized_output(true);
+	}
+
 	[[nodiscard]] static bool counting_bytes() {
 		static const bool on = std::getenv("LESH_BENCH_BYTES") != nullptr;
 		return on;
@@ -552,6 +560,7 @@ void bench_editor() {
 	const auto render_row = [&](const char* name, std::size_t length, std::size_t iterations) {
 		driven_loop driver;
 		ui::event_loop loop{driver.fds(), driver.options};
+		driven_loop::prepare(loop);
 		loop.enter_read();
 		leshper::state& s = loop.editor();
 		s.columns = 80;
@@ -651,6 +660,7 @@ void bench_menu(std::string_view only) {
 	const auto menu_row = [](const char* name, leshper::complete_menu menu) {
 		driven_loop driver;
 		ui::event_loop loop{driver.fds(), driver.options};
+		driven_loop::prepare(loop);
 		loop.enter_read();
 		leshper::state& s = loop.editor();
 		s.columns = 80;
@@ -714,6 +724,7 @@ void bench_picker(std::string_view only) {
 	const auto row = [&](const char* name, std::size_t iterations, auto&& set, auto&& one) {
 		driven_loop driver;
 		ui::event_loop loop{driver.fds(), driver.options};
+		driven_loop::prepare(loop);
 		loop.enter_read();
 		leshper::state& s = loop.editor();
 		s.columns = 80;
