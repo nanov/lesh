@@ -235,6 +235,9 @@ struct lesh_registry {
 	// Interned style names. Index 0 is LESH_STYLE_NONE and is never a name.
 	// An empty name past index 0 is a literal pen (#310), kept below.
 	lesh::tl::vector<lesh::tl::small_string> styles{lesh::tl::small_string{}};
+	// Each catalogue role's interned id (`theme_roles.h`), 0 until interned:
+	// interning a built-in name is the perfect hash and one load, not a scan.
+	std::array<std::uint32_t, lesh::leshper::role_row_count> role_style_ids{};
 
 	// The pens `lesh_style_intern_pen` minted ids for, in id order, at most
 	// `kMaxLiteralPens` of them (theme.h).

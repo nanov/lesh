@@ -53,6 +53,8 @@
 // interned.
 
 #include "leshper/surface.h"
+#include "leshper/theme_roles.h"
+#include "leshper/theme_spec.h"
 #include "leshtl/small_string.h"
 #include "leshtl/vector.h"
 
@@ -64,155 +66,19 @@
 
 namespace lesh::leshper {
 
-// One row of the default theme.
-struct theme_entry {
-	std::string_view name;
-	style pen;
-};
-
-// The default mapping, and it is MINIMAL on purpose.
-//
-// #124's vocabulary is sixteen names plus #133's `suggestion`, and this table
-// collapses several of them onto one pen: the four "the shell would run this"
-// kinds are all green, the three string kinds are all yellow, the four expansion
-// kinds are all cyan. That is not the table being unfinished - it is the table
-// declining to invent a palette. The names stay distinct because they MEAN
-// distinct things and a theme that wants a different green for an alias changes
-// one row; a default that shipped seventeen colours would be a design nobody
-// chose being hard to undo.
-//
-// Legibility is delegated, not applied: every pen names a palette slot and
-// leaves what that slot LOOKS like to the user's terminal theme, which is the
-// user's own legibility choice, already made, for every other program they
-// run in that terminal. That is the same trade zsh and fish made picking
-// indices over fixed RGB, and no pen sets a background.
-inline constexpr theme_entry default_theme[] = {
-	// The shell would run it.
-	{"command.path", style{color::of_index(2)}},
-	{"command.builtin", style{color::of_index(2)}},
-	{"command.function", style{color::of_index(2)}},
-	{"command.alias", style{color::of_index(2)}},
-	// It would not.
-	{"command.unknown", style{color::of_index(1)}},
-
-	// Its own slot rather than yellow's (3, strings) or green's (2, commands):
-	// zsh's yellow keyword would collide with a string, and #124 drew that
-	// vocabulary line on purpose.
-	{"keyword", style{color::of_index(5)}},
-	{"comment", style{color::of_index(8)}},
-
-	{"string.single", style{color::of_index(3)}},
-	{"string.double", style{color::of_index(3)}},
-	{"string.ansi_c", style{color::of_index(3)}},
-
-	{"expansion.parameter", style{color::of_index(6)}},
-	{"expansion.command", style{color::of_index(6)}},
-	{"expansion.arithmetic", style{color::of_index(6)}},
-	{"expansion.tilde", style{color::of_index(6)}},
-
-	{"redirect.target", style{color::of_index(4)}},
-
-	// The one row that is not a colour alone. An error and an unknown command
-	// are both red, and they are not the same statement: the undercurl is what
-	// separates "the shell cannot parse this" from "the shell cannot find this",
-	// and #97 made it the one opportunistic attribute precisely so a terminal
-	// without it degrades to a plain underline rather than to nothing.
-	{"error.syntax",
-	 style{color::of_index(1), color::of_default(), attribute::undercurl}},
-
-	// #133's, and the only one whose job is to be UNOBTRUSIVE: a suggestion the
-	// user has not accepted must not read as text they typed. Slot 8 is the
-	// same choice zsh-autosuggestions (`fg=8`) and fish (`brblack`) made.
-	{"suggestion", style{color::of_index(8)}},
-
-	// #270's overlay box: the TEXT's pen, and the terminal's default, so the
-	// box reads like ordinary output. The border is this pen dimmed, derived in
-	// layout.cpp rather than given a row of its own, so recolouring the box
-	// (`LESH_COLOR_OVERLAY`) recolours its frame to match.
-	{"overlay", style{}},
-};
-
-// THE PANEL ROLES THAT ARE NOT A COLOUR OF SOME OTHER ROLE (ADR-0023 B11), and
-// the path roles the panel's file kinds alias. A table of their own rather than
-// rows of `default_theme`, because two of them break that table's rule on
-// purpose: `panel` is the one default with a BACKGROUND (palette 8, the slot
-// every scheme makes a grey off its background), and `panel.selection` and
-// `panel.match` are attributes with no colour at all - the two pens that
-// survive `NO_COLOR`.
-//
-// THE PATH ROLES (owner, amending B11): a file kind's colour is the theme's
-// `path.*`, NOT `LS_COLORS`. `LS_COLORS` is the opt-in (`colors = "ls"`), and
-// the pager's `colors` default is unchanged by this table: these rows name
-// what a panel's kind column wears, and nothing reads them for a typed path
-// yet. ls's own defaults, as palette slots: `di=01;34`, `ex=01;32`,
-// `ln=01;36`, and a plain file in the terminal's own colour.
-inline constexpr theme_entry default_panel_theme[] = {
-	{"panel", style{color::of_default(), color::of_index(8)}},
-	{"panel.selection", style{color::of_default(), color::of_default(), attribute::reverse}},
-	// THE QUIET TEXT ON THE PANEL: the default foreground, dimmed. Not an
-	// alias of `comment`, which is palette 8 - the panel's own background -
-	// and so drew it invisible (#381, the gap steps 1-2 shipped with). Dim is
-	// an attribute, so it reads wherever the background does and survives
-	// `NO_COLOR`, as the selection and the match do.
-	{"panel.border", style{color::of_default(), color::of_default(), attribute::dim}},
-	{"panel.detail", style{color::of_default(), color::of_default(), attribute::dim}},
-	{"panel.hint", style{color::of_default(), color::of_default(), attribute::dim}},
-	{"panel.number", style{color::of_default(), color::of_default(), attribute::dim}},
-	{"panel.header", style{color::of_default(), color::of_default(), attribute::dim}},
-	{"panel.footer", style{color::of_default(), color::of_default(), attribute::dim}},
-	{"panel.scrollbar", style{color::of_default(), color::of_default(), attribute::dim}},
-	{"panel.match",
-	 style{color::of_default(), color::of_default(), attribute::bold | attribute::underline}},
-	{"path.directory", style{color::of_index(4), color::of_default(), attribute::bold}},
-	{"path.file", style{}},
-	{"path.executable", style{color::of_index(2), color::of_default(), attribute::bold}},
-	{"path.link", style{color::of_index(6), color::of_default(), attribute::bold}},
-};
-
-// A PANEL ROLE THAT MEANS SOMETHING LESH ALREADY THEMES IS AN ALIAS of that
-// role, not a pen of its own (ADR-0023 B11), so a user theme that recolours
-// `keyword` recolours the option kind and the mode label with it. `style_table::sync` resolves
-// the alias by name; an explicit pen for the role (`LESH_COLOR_PANEL_BORDER`,
-// `lesh.theme.set`) wins over it, and unbinding that pen goes back to the alias.
-struct theme_alias {
-	std::string_view name;
-	std::string_view target;
-};
-
-inline constexpr theme_alias default_theme_aliases[] = {
-	{"panel.kind.command", "command.builtin"},
-	{"panel.kind.variable", "expansion.parameter"},
-	{"panel.kind.option", "keyword"},
-	{"panel.mode", "keyword"},
-	{"panel.kind.file", "path.file"},
-	{"panel.kind.directory", "path.directory"},
-	{"panel.kind.executable", "path.executable"},
-	{"panel.kind.symlink", "path.link"},
-	{"panel.scale.1", "command.builtin"},
-	{"panel.scale.3", "string.single"},
-	{"panel.scale.5", "command.unknown"},
-};
-
-// The default pen for a semantic name, or null when this table has no opinion.
-[[nodiscard]] constexpr const theme_entry* find_default_style(std::string_view name) noexcept {
-	for (const theme_entry& one : default_theme) {
-		if (one.name == name)
-			return &one;
-	}
-	for (const theme_entry& one : default_panel_theme) {
-		if (one.name == name)
-			return &one;
-	}
-	return nullptr;
+// The default pen for a name, or null when the catalogue has no pen of the
+// name's own (an unthemed name, or a role that only links). A perfect-hash
+// lookup (`theme_roles.h`), at set time only.
+[[nodiscard]] constexpr const role_row* find_default_style(std::string_view name) noexcept {
+	const std::uint16_t row = find_role(name);
+	return row != no_role_row && role_rows[row].own ? &role_rows[row] : nullptr;
 }
 
-// The role `name` is an alias of, or empty when it is no alias.
+// The role `name` links to, or empty when it links nowhere.
 [[nodiscard]] constexpr std::string_view find_theme_alias(std::string_view name) noexcept {
-	for (const theme_alias& one : default_theme_aliases) {
-		if (one.name == name)
-			return one.target;
-	}
-	return {};
+	const std::uint16_t row = find_role(name);
+	return row != no_role_row && role_rows[row].link != no_role_row ? role_rows[role_rows[row].link].name
+	                                                                 : std::string_view{};
 }
 
 // ===========================================================================
@@ -367,101 +233,183 @@ inline constexpr std::size_t kMaxLiteralPens = 256;
 //
 // A VECTOR INDEXED BY ID and not a map, because the id IS an index: the registry
 // interns by appending to a vector and hands back the position (registry.cpp),
-// so the lookup on the render path is a bounds check and a load. Nothing here
-// keeps the names - `sync` reads them once, when a new one appears, and the
-// render walk never sees a string.
+// so the lookup on the render path is a bounds check and a load.
+//
+// CALCULATED AND STORED ONCE (#381 follow-up, owner 2026-12-21). Every row
+// keeps the pen the paint path reads, `resolved`, computed when an input
+// changes - a bind, an unbind, a new name, the terminal's colours or depth -
+// by following links and evaluating derived colours (`theme_spec.h`). `over`
+// and `knows` index that and nothing else: no link walk, no maths, no branch
+// on "is derived". `resolutions` counts the passes, for the test that says a
+// keystroke makes none.
+//
+// A LINK (ADR-0023 B11, blink's `default = true`): a row with no pen of its own
+// answers with its link's resolved pen, through any number of links. A pen
+// bound on the row wins; `unbind` goes back to the link.
 class style_table {
 public:
-	// Whether this table knows what `id` looks like. False for id 0, which is
-	// abi.h's LESH_STYLE_NONE and is never a name, and false for an id that was
-	// interned under a name the theme has no row for.
-	//
-	// AN ALIAS (ADR-0023 B11) IS KNOWN WHILE ITS TARGET IS: an id with no pen of
-	// its own answers through the role it aliases. One level deep by
-	// construction - no alias names another alias.
+	// Whether this table knows what `id` looks like: a pen of its own or one
+	// through its links. False for id 0, LESH_STYLE_NONE.
 	[[nodiscard]] bool knows(std::uint32_t id) const noexcept {
-		if (id == 0 || id >= _pens.size())
-			return false;
-		const entry& one = _pens[id];
-		return one.known || (one.alias != 0 && one.alias < _pens.size() && _pens[one.alias].known);
+		return id != 0 && id < _pens.size() && _pens[id].resolved_known;
 	}
 
-	// The pen for `id` OVER `under`: the theme's pen when it has one, and
-	// otherwise `under` untouched. The whole reason a caller passes what it was
-	// going to paint in - an unknown id degrades to ordinary text rather than to
-	// the terminal's default colour.
+	// The pen for `id` OVER `under`: the resolved pen when there is one, and
+	// otherwise `under` untouched, so an unknown id degrades to ordinary text.
 	[[nodiscard]] style over(std::uint32_t id, style under) const noexcept {
 		if (id == 0 || id >= _pens.size())
 			return under;
 		const entry& one = _pens[id];
-		if (one.known)
-			return one.pen;
-		if (one.alias != 0 && one.alias < _pens.size() && _pens[one.alias].known)
-			return _pens[one.alias].pen;
-		return under;
+		return one.resolved_known ? one.resolved : under;
 	}
 
-	// Binds one id to one pen. The seam a real theme arrives at: a configured
-	// table calls this instead of `sync`, and nothing else in leshper changes.
-	// An alias stays recorded under the pen, so an `unbind` goes back to it.
+	// Binds one id to one pen. Its link stays recorded, so `unbind` goes back.
 	void bind(std::uint32_t id, style pen) {
 		grow(id);
 		_pens[id].pen = pen;
 		_pens[id].known = true;
+		drop_derived(id);
+		settle();
 	}
 
-	// The inverse, and the row goes back to UNKNOWN rather than to black (#216).
-	//
-	// `bind`'s opposite is not "bind the default pen" - a name the default table
-	// has no row for has no default pen, and the honest state for it is the one
-	// the file header describes: an id this table does not know leaves the pen it
-	// was asked to paint over exactly as it was. `unset LESH_COLOR_RAINBOW_SPARKLE`
-	// has to be able to get back to that, and only this can say it.
-	//
-	// IT DOES NOT UNDO `sync`, deliberately. `sync` never revisits an id below
-	// `_synced`, so an unbound row stays unbound however many times the render
-	// path re-syncs - which is correct, because the side that took the row away is
-	// the side that owns putting it back. In this tree that side is the loop's
-	// variable overlay, which holds each id's default beside the derived name and
-	// re-binds it when the override goes away.
-	//
-	// An id past the end was never bound and needs no row minted to say so.
+	// Binds one id to a THEME SPEC (`theme_spec.h`): a style with derived
+	// colours, evaluated now and again whenever their inputs change. False,
+	// and nothing changed, for a spec that does not parse.
+	bool bind_spec(std::uint32_t id, std::string_view spec) {
+		const theme_spec_parse parsed = parse_theme_spec(spec);
+		if (!parsed.ok)
+			return false;
+		grow(id);
+		_pens[id].pen = parsed.value;
+		_pens[id].known = true;
+		if (parsed.fg_expr.empty() && parsed.bg_expr.empty()) {
+			drop_derived(id);
+		} else {
+			if (_pens[id].derived == 0) {
+				_derived.emplace_back();
+				_pens[id].derived = static_cast<std::uint32_t>(_derived.size());
+			}
+			derived_spec& one = _derived[_pens[id].derived - 1];
+			one.fg.assign(parsed.fg_expr);
+			one.bg.assign(parsed.bg_expr);
+		}
+		settle();
+		return true;
+	}
+
+	// The inverse, and the row goes back to its link, or to UNKNOWN rather
+	// than to black (#216): an id the table does not know leaves the caller's
+	// pen as it was. `sync` never revisits an id below `_synced`, so an unbound
+	// row stays unbound; the side that took it away puts it back.
 	void unbind(std::uint32_t id) noexcept {
-		if (id < _pens.size())
-			_pens[id] = entry{style{}, false, _pens[id].alias};
+		if (id >= _pens.size())
+			return;
+		_pens[id].pen = style{};
+		_pens[id].known = false;
+		drop_derived(id);
+		settle();
 	}
 
-	// Binds every id the registry has interned and this table has not seen yet,
-	// through the default table above. `names` is the registry's own style
-	// vector, whose index IS the id.
-	//
-	// INCREMENTAL, because the render path calls it: after the first turn it is
-	// a size comparison, and a binding that interns a new name mid-session
-	// costs exactly the new names. That is what keeps the repaint pin in
-	// allocation_tests.cpp - zero per warm repaint since #293 - true with a
-	// theme in it.
+	// Binds every id the registry has interned and this table has not seen
+	// yet, through the catalogue (`theme_roles.h`). `names` is the registry's
+	// own style vector, whose index IS the id. INCREMENTAL: after the first
+	// turn it is a size comparison, which is what keeps the repaint pin in
+	// allocation_tests.cpp at zero.
 	//
 	// A LITERAL PEN IS BOUND TO ITSELF (#310): an id with an empty name is one
-	// of `literals`, which the registry keeps sorted by id, and its row is the
-	// pen it was interned with.
+	// of `literals`, which the registry keeps sorted by id.
 	void sync(const tl::vector<tl::small_string>& names,
 	          const tl::vector<literal_pen>& literals = {}) {
-		for (std::size_t id = _synced; id < names.size(); ++id) {
+		if (_synced >= names.size())
+			return;
+		const std::size_t from = _synced;
+		for (std::size_t id = from; id < names.size(); ++id) {
 			grow(static_cast<std::uint32_t>(id));
+			entry& row = _pens[id];
 			if (id != 0 && names[id].empty()) {
 				const literal_pen* const found = find_literal(literals, static_cast<std::uint32_t>(id));
-				_pens[id] = entry{found == nullptr ? style{} : found->pen, found != nullptr};
+				row.pen = found == nullptr ? style{} : found->pen;
+				row.known = found != nullptr;
 				continue;
 			}
-			const theme_entry* found = find_default_style(names[id]);
-			_pens[id] = entry{found == nullptr ? style{} : found->pen, found != nullptr,
-			                  found == nullptr ? alias_id(names, names[id]) : 0u};
+			if (id == 0)
+				continue;
+			const std::uint16_t at = find_role(names[id]);
+			if (at == no_role_row) {
+				_plugin_names.emplace_back(names[id]);
+				_plugin_ids.push_back(static_cast<std::uint32_t>(id));
+				continue;
+			}
+			if (_row_ids[at] == 0)
+				_row_ids[at] = static_cast<std::uint32_t>(id);
+			if (role_rows[at].own) {
+				row.pen = role_rows[at].pen;
+				row.known = true;
+			}
+		}
+		// The links, once every new name has its row: a target is interned
+		// before its role, but a hand-built table need not be.
+		for (std::size_t id = from; id < names.size(); ++id) {
+			if (id == 0 || names[id].empty())
+				continue;
+			const std::uint16_t at = find_role(names[id]);
+			if (at != no_role_row && role_rows[at].link != no_role_row)
+				_pens[id].alias = _row_ids[role_rows[at].link];
 		}
 		_synced = names.size();
+		settle();
+	}
+
+	// The terminal's colours and depth: what derived colours are made from and
+	// stored as. Re-resolves only when they changed.
+	void set_terminal(const terminal_colors& colors) {
+		if (colors == _terminal)
+			return;
+		_terminal = colors;
+		if (!_derived.empty())
+			settle();
+	}
+	[[nodiscard]] const terminal_colors& terminal() const noexcept { return _terminal; }
+
+	// A BATCH holds the resolution until it ends, so the loop's pass over the
+	// variables resolves once however many rows it binds.
+	void begin_batch() noexcept { ++_batch; }
+	void end_batch() {
+		if (_batch > 0 && --_batch == 0 && _dirty)
+			settle();
+	}
+
+	// Bumped by every resolution: a reader that derived something from the
+	// table (the panels' pens) re-derives when this moves, and only then.
+	[[nodiscard]] std::uint64_t generation() const noexcept { return _generation; }
+	[[nodiscard]] std::uint64_t resolutions() const noexcept { return _generation; }
+
+	// The resolved colour of a role by NAME, for `lesh.color.get` and a
+	// derivation's reference: interned through the catalogue's perfect hash,
+	// else a plugin's name; a catalogue role nobody interned answers its
+	// default. False when nothing is known.
+	[[nodiscard]] bool role_pen(std::string_view name, style& out) const noexcept {
+		const std::uint32_t id = id_of(name);
+		if (id != 0) {
+			if (!knows(id))
+				return false;
+			out = _pens[id].resolved;
+			return true;
+		}
+		const std::uint16_t at = find_role(name);
+		if (const style* pen = at == no_role_row ? nullptr : default_pen_of(at)) {
+			out = *pen;
+			return true;
+		}
+		return false;
 	}
 
 	void clear() noexcept {
 		_pens.clear();
+		_derived.clear();
+		_plugin_names.clear();
+		_plugin_ids.clear();
+		_row_ids.fill(0);
 		_synced = 0;
 	}
 
@@ -475,37 +423,129 @@ private:
 		return at != literals.end() && at->id == id ? &*at : nullptr;
 	}
 
-	// The id of the role `name` aliases, or 0. The registry interns an alias's
-	// target before the alias (`lesh_style_intern`), so a target is always
-	// below it in `names`; a hand-built table without it gets no alias, which
-	// is the ordinary unknown id.
-	[[nodiscard]] static std::uint32_t alias_id(const tl::vector<tl::small_string>& names,
-	                                            std::string_view name) noexcept {
-		const std::string_view target = find_theme_alias(name);
-		if (target.empty())
-			return 0;
-		for (std::size_t id = 1; id < names.size(); ++id) {
-			if (std::string_view{names[id]} == target)
-				return static_cast<std::uint32_t>(id);
-		}
+	[[nodiscard]] std::uint32_t id_of(std::string_view name) const noexcept {
+		const std::uint16_t at = find_role(name);
+		if (at != no_role_row)
+			return _row_ids[at];
+		for (std::size_t i = 0; i < _plugin_names.size(); ++i)
+			if (std::string_view{_plugin_names[i]} == name)
+				return _plugin_ids[i];
 		return 0;
 	}
 
 	struct entry {
 		style pen;
 		bool known = false;
-		// The role this one aliases (ADR-0023 B11), answered while no pen of
-		// its own is bound. 0 is none.
+		// The row this one links to, answered while no pen of its own is bound.
 		std::uint32_t alias = 0;
+		// Index + 1 into `_derived`, 0 for a pen with no derived colour.
+		std::uint32_t derived = 0;
+		// What the paint path reads.
+		style resolved;
+		bool resolved_known = false;
+		// The resolution pass's mark: 0 not yet, 1 in progress, 2 done.
+		std::uint8_t mark = 0;
 	};
+
+	struct derived_spec {
+		tl::small_string fg;
+		tl::small_string bg;
+	};
+
+	void drop_derived(std::uint32_t id) noexcept {
+		if (id < _pens.size() && _pens[id].derived != 0) {
+			_derived[_pens[id].derived - 1].fg.clear();
+			_derived[_pens[id].derived - 1].bg.clear();
+		}
+	}
 
 	void grow(std::uint32_t id) {
 		if (id >= _pens.size())
 			_pens.resize(static_cast<std::size_t>(id) + 1);
 	}
 
+	// THE ONE RESOLUTION PASS: every row's paint-time pen, from its own pen and
+	// derived colours or through its links. A row reached again while it is in
+	// progress is a cycle, and answers "unknown" to the reference that closed
+	// it, so a derived colour in a cycle keeps its fallback.
+	void settle() {
+		if (_batch > 0) {
+			_dirty = true;
+			return;
+		}
+		_dirty = false;
+		++_generation;
+		for (entry& one : _pens)
+			one.mark = 0;
+		for (std::size_t id = 1; id < _pens.size(); ++id)
+			resolve(static_cast<std::uint32_t>(id));
+	}
+
+	void resolve(std::uint32_t id) {
+		entry& one = _pens[id];
+		if (one.mark != 0)
+			return;
+		one.mark = 1;
+		if (one.known) {
+			style pen = one.pen;
+			if (one.derived != 0) {
+				const derived_spec& spec = _derived[one.derived - 1];
+				const auto lookup = [this](std::string_view role, bool background, color& out) {
+					return reference(role, background, out);
+				};
+				rgb value;
+				if (!spec.fg.empty() && eval_color_expr(spec.fg, _terminal, lookup, value))
+					pen.fg = stored_color(value, _terminal);
+				if (!spec.bg.empty() && eval_color_expr(spec.bg, _terminal, lookup, value))
+					pen.bg = stored_color(value, _terminal);
+			}
+			one.resolved = pen;
+			one.resolved_known = true;
+		} else if (one.alias != 0 && one.alias < _pens.size() && one.alias != id) {
+			resolve(one.alias);
+			const entry& target = _pens[one.alias];
+			one.resolved = target.resolved;
+			one.resolved_known = target.mark == 2 && target.resolved_known;
+		} else {
+			one.resolved = style{};
+			one.resolved_known = false;
+		}
+		one.mark = 2;
+	}
+
+	bool reference(std::string_view role, bool background, color& out) {
+		const std::uint32_t id = id_of(role);
+		style pen;
+		if (id != 0 && id < _pens.size()) {
+			resolve(id);
+			const entry& target = _pens[id];
+			if (target.mark != 2 || !target.resolved_known)
+				return false;
+			pen = target.resolved;
+		} else {
+			const std::uint16_t at = find_role(role);
+			const style* found = at == no_role_row ? nullptr : default_pen_of(at);
+			if (found == nullptr)
+				return false;
+			pen = *found;
+		}
+		out = background ? pen.bg : pen.fg;
+		return true;
+	}
+
 	tl::vector<entry> _pens;
+	tl::vector<derived_spec> _derived;
+	// The interned id of each catalogue row, 0 for one never interned: a
+	// reference by name is the perfect hash and one load.
+	std::array<std::uint32_t, role_row_count> _row_ids{};
+	// The names outside the catalogue (a plugin's), for references by name.
+	tl::vector<tl::small_string> _plugin_names;
+	tl::vector<std::uint32_t> _plugin_ids;
+	terminal_colors _terminal{};
 	std::size_t _synced = 0;
+	std::uint64_t _generation = 0;
+	std::uint32_t _batch = 0;
+	bool _dirty = false;
 };
 
 } // namespace lesh::leshper

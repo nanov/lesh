@@ -478,7 +478,7 @@ TEST(LeshperPanelTheme, ResolvingAThemeSeesAnOverrideOfTheBackground) {
 	panel_pens pens;
 	resolve_panel_pens(table, ids, pens);
 	EXPECT_EQ(pens[panel_role::panel].bg, color::of_index(0));
-	EXPECT_EQ(pens[panel_role::detail], find_default_style("panel.detail")->pen)
+	EXPECT_EQ(pens[panel_role::detail], *default_pen_of(find_role("panel.detail")))
 		<< "still the default's";
 }
 

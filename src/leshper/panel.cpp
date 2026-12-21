@@ -204,14 +204,9 @@ const panel_pens& default_panel_pens() noexcept {
 	static const panel_pens made = [] {
 		panel_pens out;
 		for (std::size_t r = 0; r < panel_role_count; ++r) {
-			const std::string_view name = panel_roles[r].name;
-			if (const theme_entry* own = find_default_style(name)) {
-				out.pen[r] = own->pen;
-				continue;
-			}
-			if (const std::string_view target = find_theme_alias(name); !target.empty()) {
-				const theme_entry* aliased = find_default_style(target);
-				out.pen[r] = aliased == nullptr ? style{} : aliased->pen;
+			const std::uint16_t row = role_row_of(ui_component::panel, static_cast<panel_role>(r));
+			if (const style* pen = default_pen_of(row)) {
+				out.pen[r] = *pen;
 				continue;
 			}
 			out.pen[r] = r == 0 ? style{} : out[panel_roles[r].parent];

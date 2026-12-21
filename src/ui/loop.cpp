@@ -2435,7 +2435,7 @@ void event_loop::apply_theme_overrides(
 			continue;
 		}
 		derive_color_variable(names[id], row.name);
-		const leshper::theme_entry* const found = leshper::find_default_style(names[id]);
+		const auto* const found = leshper::find_default_style(names[id]);
 		row.has_base = found != nullptr;
 		if (found != nullptr)
 			row.base = found->pen;
@@ -2444,6 +2444,13 @@ void event_loop::apply_theme_overrides(
 
 	if (_shell_knowledge == nullptr)
 		return;
+
+	// ONE RESOLUTION for the whole pass, however many rows it binds.
+	_theme.begin_batch();
+	struct batch_end {
+		leshper::style_table& theme;
+		~batch_end() { theme.end_batch(); }
+	} ending{_theme};
 
 	// FROM 1, because id 0 is abi.h's LESH_STYLE_NONE. The registry seeds its
 	// intern table with an empty name at that index and `style_table::knows`
@@ -2484,10 +2491,9 @@ void event_loop::apply_theme_overrides(
 		// "no styling" and answers `style{}`, which is the user's "uncolor this" -
 		// a bound row that paints plain text, and a different statement from an
 		// unset variable, which puts the default back.
-		const leshper::style_parse parsed = leshper::parse_style(value);
-		if (parsed.ok)
-			_theme.bind(static_cast<std::uint32_t>(id), parsed.value);
-		else
+		// A THEME SPEC (#381 follow-up): the style grammar plus derived
+		// colours, evaluated here, once, and stored.
+		if (!_theme.bind_spec(static_cast<std::uint32_t>(id), value))
 			restore_default();
 	}
 }

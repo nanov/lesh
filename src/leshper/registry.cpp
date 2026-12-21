@@ -1344,27 +1344,41 @@ int32_t lesh_reactor_exists(lesh_registry* registry, const char* name, int32_t* 
 
 // --- Styles ----------------------------------------------------------------
 
+namespace {
+
+// A catalogue role's id, its links interned first (ADR-0023 B11): a link's
+// target always has the lower id. The perfect hash finds the row; a row's id
+// is remembered, so a second intern is one load.
+std::uint32_t intern_role(lesh_registry* registry, std::uint16_t row) {
+	using lesh::leshper::role_rows;
+	if (const std::uint32_t known = registry->role_style_ids[row]; known != 0)
+		return known;
+	if (role_rows[row].link != lesh::leshper::no_role_row)
+		(void)intern_role(registry, role_rows[row].link);
+	registry->styles.emplace_back(role_rows[row].name);
+	const auto id = static_cast<std::uint32_t>(registry->styles.size() - 1);
+	registry->role_style_ids[row] = id;
+	return id;
+}
+
+} // namespace
+
 int32_t lesh_style_intern(lesh_registry* registry, const char* name, uint32_t* out) {
 	if (registry == nullptr || name == nullptr || out == nullptr)
 		return LESH_ERR_INVAL;
 	const std::string_view given{name};
 	if (given.empty())
 		return LESH_ERR_INVAL;
+	if (const std::uint16_t row = lesh::leshper::find_role(given); row != lesh::leshper::no_role_row) {
+		*out = intern_role(registry, row);
+		return LESH_OK;
+	}
+	// A name outside the catalogue (a plugin's): the table, scanned.
 	for (std::size_t i = 1; i < registry->styles.size(); ++i) {
 		if (registry->styles[i] == given) {
 			*out = static_cast<std::uint32_t>(i);
 			return LESH_OK;
 		}
-	}
-	// AN ALIAS'S TARGET FIRST (ADR-0023 B11): `style_table::sync` resolves an
-	// alias to an id below it, so `panel.border` interns `comment` if nobody
-	// has yet. One level: no target is itself an alias.
-	if (const std::string_view target = lesh::leshper::find_theme_alias(given); !target.empty()) {
-		bool interned = false;
-		for (std::size_t i = 1; i < registry->styles.size() && !interned; ++i)
-			interned = registry->styles[i] == target;
-		if (!interned)
-			registry->styles.emplace_back(target);
 	}
 	registry->styles.emplace_back(given);
 	*out = static_cast<std::uint32_t>(registry->styles.size() - 1);
