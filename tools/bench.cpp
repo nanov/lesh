@@ -163,6 +163,10 @@ struct driven_loop {
 		}
 		options.manage_terminal = false;
 		options.prompt = "> ";
+		// The adaptive default derives only at a truecolor terminal.
+		if (const char* theme = std::getenv("LESH_BENCH_THEME");
+		    theme != nullptr && std::string_view{theme} == "adaptive")
+			options.capabilities.colors = leshper::color_depth::truecolor;
 	}
 	~driven_loop() {
 		for (int fd : {_in[0], _in[1], _null})
@@ -265,7 +269,9 @@ struct idle_shell final : public ui::shell_side {
 // A THEME FOR THE KEY ROWS (#381 follow-up): `LESH_BENCH_THEME=plain` or
 // `=derived` gives the editor, menu and picker loops a registry and a shell
 // holding that theme's variables, with the shell's write count, as a real
-// session has. Plain is hex pens; derived is chains of links and derivations.
+// session has. Plain is hex pens; derived is chains of links and derivations;
+// adaptive is no variables at a truecolor terminal that answered #1e1e2e on
+// #cdd6f4, so the default theme's adaptive pens are the ones painted.
 // The two must time the same: the theme is resolved when it changes, and a
 // key reads the stored pens. Unset, the loops paint with no theme at all.
 struct theme_knowledge final : public ui::shell_knowledge {
@@ -288,13 +294,14 @@ struct theme_knowledge final : public ui::shell_knowledge {
 	std::vector<std::pair<std::string, std::string>> values;
 };
 
-void apply_bench_theme(ui::event_loop& loop) {
+void apply_bench_theme(ui::event_loop& loop, const driven_loop& driver) {
 	const char* const which = std::getenv("LESH_BENCH_THEME");
 	if (which == nullptr)
 		return;
 	static idle_shell shell;
 	static theme_knowledge plain;
 	static theme_knowledge derived;
+	static theme_knowledge adaptive;
 	if (plain.values.empty()) {
 		plain.values = {
 			{"LESH_COLOR_UI_FLOAT", "+#1e1e2e"},
@@ -321,8 +328,13 @@ void apply_bench_theme(ui::event_loop& loop) {
 		(void)lesh_style_intern(&reg, name, &ignored);
 	}
 	loop.attach_registry(reg);
+	const std::string_view name{which};
 	loop.attach_shell(shell, nullptr, nullptr,
-	                  std::string_view{which} == "derived" ? &derived : &plain);
+	                  name == "derived" ? &derived : name == "adaptive" ? &adaptive : &plain);
+	if (name == "adaptive") {
+		loop.expect_terminal_colors();
+		driver.type("\x1b]10;rgb:cdcd/d6d6/f4f4\x07\x1b]11;rgb:1e1e/1e1e/2e2e\x07");
+	}
 }
 
 // The process `$PATH`, split the way `resolves_on_path` splits it.
@@ -623,7 +635,7 @@ void bench_editor() {
 	const auto render_row = [&](const char* name, std::size_t length, std::size_t iterations) {
 		driven_loop driver;
 		ui::event_loop loop{driver.fds(), driver.options};
-		apply_bench_theme(loop);
+		apply_bench_theme(loop, driver);
 		driven_loop::prepare(loop);
 		loop.enter_read();
 		leshper::state& s = loop.editor();
@@ -724,7 +736,7 @@ void bench_menu(std::string_view only) {
 	const auto menu_row = [](const char* name, leshper::complete_menu menu) {
 		driven_loop driver;
 		ui::event_loop loop{driver.fds(), driver.options};
-		apply_bench_theme(loop);
+		apply_bench_theme(loop, driver);
 		driven_loop::prepare(loop);
 		loop.enter_read();
 		leshper::state& s = loop.editor();
@@ -789,7 +801,7 @@ void bench_picker(std::string_view only) {
 	const auto row = [&](const char* name, std::size_t iterations, auto&& set, auto&& one) {
 		driven_loop driver;
 		ui::event_loop loop{driver.fds(), driver.options};
-		apply_bench_theme(loop);
+		apply_bench_theme(loop, driver);
 		driven_loop::prepare(loop);
 		loop.enter_read();
 		leshper::state& s = loop.editor();
