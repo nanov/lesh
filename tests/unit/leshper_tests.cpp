@@ -1898,9 +1898,8 @@ TEST(LeshperBlitter, EmitsOneSgrPerStyleRun) {
 	EXPECT_EQ(blitter{pool}.update(before, after), "\x1b[1;38;5;1mab\x1b[0m\r");
 }
 
-TEST(LeshperBlitter, TurningAnAttributeOffResetsRatherThanGuessing) {
-	// SGR 22 clears bold and dim together, so "dim off, bold still on" is not
-	// expressible as one parameter. Reset and restate is the only correct move.
+TEST(LeshperBlitter, TurningEverythingOffIsTheResetWhichIsShortest) {
+	// Bold to plain: `0` is one byte where `22` is two, so the reset wins.
 	cluster_pool pool;
 	surface before{5, 1};
 	surface after = before;
@@ -1909,6 +1908,314 @@ TEST(LeshperBlitter, TurningAnAttributeOffResetsRatherThanGuessing) {
 	after.write(pool, 0, 1, "b", style{});
 
 	EXPECT_EQ(blitter{pool}.update(before, after), "\x1b[1ma\x1b[0mb\r");
+}
+
+namespace {
+
+// Two cells, `a` in `first` and `b` in `second`, painted onto a blank row: the
+// bytes of the one style switch between them are what each case below pins.
+std::string two_pens(style first, style second,
+                     terminal_capabilities caps = terminal_capabilities::floor()) {
+	cluster_pool pool;
+	surface before{5, 1};
+	surface after = before;
+	after.write(pool, 0, 0, "a", first);
+	after.write(pool, 0, 1, "b", second);
+	lesh::tl::small_string bytes = blitter{pool, caps}.update(before, after);
+	return std::string{bytes.data(), bytes.size()};
+}
+
+constexpr color RED = color::of_index(1);
+constexpr color BLUE = color::of_index(4);
+constexpr color NONE = color::of_default();
+
+} // namespace
+
+TEST(LeshperBlitter, BoldOffUnderAColourIsTwentyTwoNotAReset) {
+	// #395: `22` keeps the colour; the reset would have to restate it.
+	EXPECT_EQ(two_pens(style{RED, NONE, attribute::bold}, style{RED, NONE, attribute::none}),
+	          "\x1b[1;38;5;1ma\x1b[22mb\x1b[0m\r");
+}
+
+TEST(LeshperBlitter, DimToBoldClearsIntensityThenRestatesBold) {
+	// 22 is normal intensity: it clears bold AND dim, so the one that stays is
+	// said again after it. Under a colour that beats the reset.
+	EXPECT_EQ(two_pens(style{RED, NONE, attribute::dim}, style{RED, NONE, attribute::bold}),
+	          "\x1b[2;38;5;1ma\x1b[22;1mb\x1b[0m\r");
+	// With nothing else to restate, `0;1` is a byte shorter than `22;1`.
+	EXPECT_EQ(two_pens(style{NONE, NONE, attribute::dim}, style{NONE, NONE, attribute::bold}),
+	          "\x1b[2ma\x1b[0;1mb\x1b[0m\r");
+	// Bold and dim to dim: the same 22, and dim restated.
+	EXPECT_EQ(two_pens(style{RED, NONE, attribute::bold | attribute::dim},
+	                   style{RED, NONE, attribute::dim}),
+	          "\x1b[1;2;38;5;1ma\x1b[22;2mb\x1b[0m\r");
+}
+
+TEST(LeshperBlitter, ReverseItalicUnderlineAndStrikeEachHaveTheirOwnOff) {
+	const style blue_bg{NONE, BLUE, attribute::none};
+	const auto with = [&](attribute one) { return style{NONE, BLUE, one}; };
+	EXPECT_EQ(two_pens(with(attribute::reverse), blue_bg), "\x1b[7;48;5;4ma\x1b[27mb\x1b[0m\r");
+	EXPECT_EQ(two_pens(with(attribute::italic), blue_bg), "\x1b[3;48;5;4ma\x1b[23mb\x1b[0m\r");
+	EXPECT_EQ(two_pens(with(attribute::underline), blue_bg), "\x1b[4;48;5;4ma\x1b[24mb\x1b[0m\r");
+	EXPECT_EQ(two_pens(with(attribute::strikethrough), blue_bg),
+	          "\x1b[9;48;5;4ma\x1b[29mb\x1b[0m\r");
+}
+
+TEST(LeshperBlitter, AColourBackToDefaultIsThirtyNineOrFortyNine) {
+	EXPECT_EQ(two_pens(style{RED, NONE, attribute::bold}, style{NONE, NONE, attribute::bold}),
+	          "\x1b[1;38;5;1ma\x1b[39mb\x1b[0m\r");
+	EXPECT_EQ(two_pens(style{NONE, BLUE, attribute::bold}, style{NONE, NONE, attribute::bold}),
+	          "\x1b[1;48;5;4ma\x1b[49mb\x1b[0m\r");
+}
+
+TEST(LeshperBlitter, CombinedTransitionsPickTheShorterOfTheTwo) {
+	// Reverse off and a new foreground, bold kept: `27;38;5;4` beats
+	// `0;1;38;5;4`.
+	EXPECT_EQ(two_pens(style{RED, NONE, attribute::bold | attribute::reverse},
+	                   style{BLUE, NONE, attribute::bold}),
+	          "\x1b[1;7;38;5;1ma\x1b[27;38;5;4mb\x1b[0m\r");
+	// Bold, italic and the foreground off, a background on: the specific
+	// switches (`22;23;39;48;5;4`) lose to the reset (`0;48;5;4`).
+	EXPECT_EQ(two_pens(style{RED, NONE, attribute::bold | attribute::italic},
+	                   style{NONE, BLUE, attribute::none}),
+	          "\x1b[1;3;38;5;1ma\x1b[0;48;5;4mb\x1b[0m\r");
+	// Italic off and reverse on: `23;7` against `0;7`, the reset again.
+	EXPECT_EQ(two_pens(style{NONE, NONE, attribute::italic}, style{NONE, NONE, attribute::reverse}),
+	          "\x1b[3ma\x1b[0;7mb\x1b[0m\r");
+}
+
+TEST(LeshperBlitter, CurlAndPlainUnderlineReplaceEachOtherWithoutAnOff) {
+	// One underline state at the terminal: `4` replaces a curl, `4:3` a line.
+	terminal_capabilities curly;
+	curly.undercurl = true;
+	EXPECT_EQ(two_pens(style{RED, NONE, attribute::undercurl},
+	                   style{RED, NONE, attribute::underline}, curly),
+	          "\x1b[4:3;38;5;1ma\x1b[4mb\x1b[0m\r");
+	EXPECT_EQ(two_pens(style{RED, NONE, attribute::underline},
+	                   style{RED, NONE, attribute::undercurl}, curly),
+	          "\x1b[4;38;5;1ma\x1b[4:3mb\x1b[0m\r");
+}
+
+namespace {
+
+// THE EQUIVALENCE (#395): a tiny SGR interpreter, independent of `sgr.h`,
+// holding the cell state a terminal holds - intensity as two flags that `22`
+// clears together, the underline as one three-way state - and the colours as
+// the parameter text that set them.
+struct terminal_pen {
+	bool bold = false, dim = false, italic = false, reverse = false, strike = false;
+	int underline = 0;  // 0 none, 1 plain, 2 curl
+	std::string fg, bg;
+	friend bool operator==(const terminal_pen&, const terminal_pen&) = default;
+};
+
+// The pen each printable byte of `bytes` was drawn in.
+std::vector<terminal_pen> drawn_pens(std::string_view bytes) {
+	std::vector<terminal_pen> drawn;
+	terminal_pen pen;
+	for (std::size_t at = 0; at < bytes.size(); ++at) {
+		const char c = bytes[at];
+		if (c == '\x1b' && at + 1 < bytes.size() && bytes[at + 1] == '[') {
+			std::size_t end = at + 2;
+			while (end < bytes.size() && !(bytes[end] >= 0x40 && bytes[end] <= 0x7E))
+				++end;
+			const std::string_view body = bytes.substr(at + 2, end - at - 2);
+			if (end < bytes.size() && bytes[end] == 'm') {
+				std::vector<std::string_view> fields;
+				std::size_t from = 0;
+				while (true) {
+					const std::size_t semi = body.find(';', from);
+					fields.push_back(body.substr(from, semi - from));
+					if (semi == std::string_view::npos)
+						break;
+					from = semi + 1;
+				}
+				for (std::size_t i = 0; i < fields.size(); ++i) {
+					const std::string_view f = fields[i];
+					if (f == "" || f == "0") pen = terminal_pen{};
+					else if (f == "1") pen.bold = true;
+					else if (f == "2") pen.dim = true;
+					else if (f == "3") pen.italic = true;
+					else if (f == "4") pen.underline = 1;
+					else if (f == "4:3") pen.underline = 2;
+					else if (f == "7") pen.reverse = true;
+					else if (f == "9") pen.strike = true;
+					else if (f == "22") pen.bold = pen.dim = false;
+					else if (f == "23") pen.italic = false;
+					else if (f == "24") pen.underline = 0;
+					else if (f == "27") pen.reverse = false;
+					else if (f == "29") pen.strike = false;
+					else if (f == "39") pen.fg.clear();
+					else if (f == "49") pen.bg.clear();
+					else if (f == "38" || f == "48") {
+						const std::size_t count = fields[i + 1] == "5" ? 2 : 4;
+						std::string spelled;
+						for (std::size_t k = 1; k <= count; ++k)
+							spelled.append(fields[i + k]).push_back(';');
+						(f == "38" ? pen.fg : pen.bg) = spelled;
+						i += count;
+					} else {
+						ADD_FAILURE() << "unexpected SGR parameter " << f;
+					}
+				}
+			}
+			at = end;
+			continue;
+		}
+		if (static_cast<unsigned char>(c) >= 0x20)
+			drawn.push_back(pen);
+	}
+	return drawn;
+}
+
+// The SGR switch the blitter emitted before #395: anything off, reset; then
+// what is on, in a second sequence. Only to replay the old byte stream.
+std::string old_colour(bool fg, color which, const terminal_capabilities& caps) {
+	const std::string base = fg ? "3" : "4";
+	switch (which.kind) {
+		case color_kind::terminal_default: return base + "9";
+		case color_kind::indexed: return base + "8;5;" + std::to_string(which.index);
+		case color_kind::truecolor:
+			if (caps.colors == color_depth::truecolor)
+				return base + "8;2;" + std::to_string(which.r) + ";" + std::to_string(which.g)
+				       + ";" + std::to_string(which.b);
+			return base + "8;5;" + std::to_string(quantize_to_256(which.r, which.g, which.b));
+	}
+	return {};
+}
+
+style resolved_for(style raw, const terminal_capabilities& caps) {
+	if (caps.colors == color_depth::monochrome)
+		raw.fg = raw.bg = color::of_default();
+	if (!caps.undercurl && has(raw.attrs, attribute::undercurl))
+		raw.attrs = (raw.attrs & ~attribute::undercurl) | attribute::underline;
+	return raw;
+}
+
+std::string old_switch(style& pen, style want, const terminal_capabilities& caps) {
+	std::string out;
+	if (want == pen)
+		return out;
+	if ((pen.attrs & ~want.attrs) != attribute::none) {
+		out += "\x1b[0m";
+		pen = style{};
+		if (want == pen)
+			return out;
+	}
+	std::string params;
+	const auto add = [&](std::string_view one) {
+		if (!params.empty())
+			params.push_back(';');
+		params.append(one);
+	};
+	const attribute added = want.attrs & ~pen.attrs;
+	if (has(added, attribute::bold)) add("1");
+	if (has(added, attribute::dim)) add("2");
+	if (has(added, attribute::italic)) add("3");
+	if (has(added, attribute::undercurl)) add("4:3");
+	else if (has(added, attribute::underline)) add("4");
+	if (has(added, attribute::reverse)) add("7");
+	if (has(added, attribute::strikethrough)) add("9");
+	if (want.fg != pen.fg) add(old_colour(true, want.fg, caps));
+	if (want.bg != pen.bg) add(old_colour(false, want.bg, caps));
+	pen = want;
+	if (!params.empty())
+		out += "\x1b[" + params + "m";
+	return out;
+}
+
+// The pen a glyph in a cell styled `raw` must be drawn in, spelled from the
+// default pen - where the old switch has no off to get wrong. Both underline
+// bits mean the curl.
+terminal_pen pen_of(style raw, const terminal_capabilities& caps) {
+	raw = resolved_for(raw, caps);
+	if (has(raw.attrs, attribute::undercurl))
+		raw.attrs = raw.attrs & ~attribute::underline;
+	style from;
+	return drawn_pens(old_switch(from, raw, caps) + "a").back();
+}
+
+} // namespace
+
+TEST(LeshperBlitter, SpecificOffsDrawTheSamePensAsResetAndRestateOverRandomPairs) {
+	// #395's equivalence: over many random rows of pens, every glyph the blitter
+	// paints is drawn in the pen its cell asks for, and in the same terminal
+	// state the reset-and-restate bytes from before drew it in - and the rows
+	// cost fewer bytes in all.
+	//
+	// One exception turns the second comparison off: a pen flagged with BOTH
+	// underline bits. The old switch added a plain `4` over a curl that stayed
+	// on, which made it plain; the new one compares underline states rather
+	// than bits. Those rows are checked against the cells alone.
+	const color palette[] = {color::of_default(), color::of_index(1), color::of_index(200),
+	                         color::of_rgb(255, 0, 0), color::of_rgb(10, 20, 30)};
+	terminal_capabilities depths[3];
+	depths[1].colors = color_depth::truecolor;
+	depths[1].undercurl = true;
+	depths[2].colors = color_depth::monochrome;
+
+	std::uint32_t seed = 395;
+	const auto next = [&] {
+		seed = seed * 1664525u + 1013904223u;
+		return seed >> 8;
+	};
+	constexpr std::uint16_t width = 48;
+	constexpr attribute both_lines = attribute::underline | attribute::undercurl;
+	std::size_t new_bytes = 0, old_bytes = 0, compared_rows = 0;
+	for (const terminal_capabilities& caps : depths) {
+		for (int round = 0; round < 600; ++round) {
+			// Four pens a row, so runs repeat and switches go both ways.
+			style pens[4];
+			bool both = false;
+			for (style& pen : pens) {
+				pen = style{palette[next() % 5], palette[next() % 5],
+				            static_cast<attribute>(next() % 128)};
+				if ((pen.attrs & both_lines) == both_lines && round % 2 == 0)
+					pen.attrs = pen.attrs & ~attribute::underline;
+				both = both || (pen.attrs & both_lines) == both_lines;
+			}
+			cluster_pool pool;
+			surface row{width, 1};
+			std::vector<terminal_pen> wanted;
+			std::string old_stream;
+			style old_pen;
+			for (std::uint16_t column = 0; column < width; ++column) {
+				const style pen = pens[next() % 4];
+				row.write(pool, 0, column, "a", pen);
+				wanted.push_back(pen_of(pen, caps));
+				old_stream += old_switch(old_pen, resolved_for(pen, caps), caps);
+				old_stream += 'a';
+			}
+			if (old_pen != style{})
+				old_stream += "\x1b[0m";
+
+			const lesh::tl::small_string painted = blitter{pool, caps}.paint(row);
+			const std::string_view now{painted.data(), painted.size()};
+			const std::vector<terminal_pen> drawn_now = drawn_pens(now);
+			const std::vector<terminal_pen> drawn_before = drawn_pens(old_stream);
+			ASSERT_EQ(drawn_now.size(), width);
+			ASSERT_EQ(drawn_before.size(), width);
+			for (std::size_t at = 0; at < width; ++at) {
+				ASSERT_TRUE(drawn_now[at] == wanted[at])
+					<< "round " << round << ", glyph " << at << "\n  now: "
+					<< testing::PrintToString(std::string{now});
+				if (!both)
+					ASSERT_TRUE(drawn_now[at] == drawn_before[at])
+						<< "round " << round << ", glyph " << at << "\n  now:    "
+						<< testing::PrintToString(std::string{now}) << "\n  before: "
+						<< testing::PrintToString(old_stream);
+			}
+			// And the row ends on the default pen, as the contract says.
+			EXPECT_EQ(drawn_pens(std::string{now} + "x").back(), terminal_pen{});
+			if (!both) {
+				new_bytes += now.size();
+				old_bytes += old_stream.size();
+				++compared_rows;
+			}
+		}
+	}
+	EXPECT_GT(compared_rows, 900u);
+	EXPECT_LT(new_bytes, old_bytes);
 }
 
 TEST(LeshperBlitter, EmitsTruecolorWhenTheTerminalHasItAndQuantizesWhenItDoesNot) {
