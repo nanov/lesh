@@ -1,3 +1,5 @@
 # Release lesh's dynamic surface (tools/dynamic_surface.py). Moves down only.
+# Raised once by hand, 207 -> 209 (#406): `socket` and `connect`, for the
+# popup's save-under reading the screen back from Rex over its Unix socket.
 dylib /usr/lib/libSystem.B.dylib
-imports libSystem 207
+imports libSystem 209

@@ -122,6 +122,10 @@
 
 namespace lesh::ui {
 
+namespace rex {
+class save_under;
+} // namespace rex
+
 // ---------------------------------------------------------------------------
 // The signal topic.
 // ---------------------------------------------------------------------------
@@ -534,6 +538,9 @@ enum class fiber_group : std::uint8_t {
 	// IDLE WORK (#356): the one fiber that runs `set_idle_work`'s step after a
 	// frame is on the screen. Parked with the emitters while a command runs.
 	idle = 3,
+	// THE POPUP'S SAVE-UNDER (#406): the one fiber that reads the screen back
+	// from Rex. Parked with the emitters while a command runs.
+	save_under = 4,
 };
 
 [[nodiscard]] inline constexpr std::uint8_t group_index(fiber_group which) noexcept {
@@ -1000,6 +1007,16 @@ public:
 	}
 	void owe_idle_work() noexcept { _idle_owed = true; }
 	[[nodiscard]] bool idle_work_owed() const noexcept { return _idle_owed; }
+	// --- The popup's save-under (#406) ------------------------------------
+	//
+	// INTERNAL. The constructor installs one by itself when `rex::detect_rex`
+	// finds a Rex terminal under a loop that manages its terminal; there is no
+	// setting. This is the test seam: a test hands in one over a fake transport
+	// (or null, to take the detected one away). Not for anything else.
+	void install_save_under(tl::unique<rex::save_under> made) noexcept;
+	[[nodiscard]] rex::save_under* save_under_for_tests() const noexcept { return _save_under.get(); }
+	[[nodiscard]] const fiber::fiber* save_under_fiber() const noexcept { return _save_under_fiber; }
+
 	// The idle fiber, or null before the first frame that found work owed.
 	[[nodiscard]] const fiber::fiber* idle_fiber() const noexcept { return _idle; }
 	// A full repaint on this turn: for idle work that had to write to the
@@ -1185,7 +1202,8 @@ private:
 	static constexpr std::uint8_t sliced_lanes =
 		static_cast<std::uint8_t>(group_mask(fiber_group::emitters)
 		                          | group_mask(fiber_group::execution)
-		                          | group_mask(fiber_group::idle));
+		                          | group_mask(fiber_group::idle)
+		                          | group_mask(fiber_group::save_under));
 	// Rebuilds `_dispatch_table` from the registry's reactor map. Called only
 	// when the cheap staleness check in `notify_reactors` says the copy is out of
 	// date; the steady state never reaches it.
@@ -1244,6 +1262,16 @@ private:
 	// After a frame at the prompt: wakes (or spawns) the idle fiber when work is
 	// owed.
 	void start_idle_work();
+	// THE SAVE-UNDER'S HALF OF A FRAME (#406): the frame's facts in, the popup
+	// painted over the output or taken off it, a read owed when one is due.
+	void paint_save_under(const leshper::layout& desired);
+	void consider_save_under();
+	void wake_save_under();
+	// Before the line ends: a popup still over the output is put back, the
+	// verification read driven to its end on this stack for at most its budget.
+	void settle_save_under();
+	static void save_under_body(fiber::scheduler& on, void* userdata);
+	static void save_under_write(void* context, std::string_view bytes) noexcept;
 	// ONE OUTSTANDING WAIT, ON THE WAITING FIBER'S OWN STACK - AND ONE TABLE FOR
 	// EVERY KIND OF WAIT (#208, #209; made one by #211 §1.1). The entry is a local
 	// in `await_child`'s or `await_readable`'s frame and the table holds its
@@ -1649,6 +1677,13 @@ private:
 	fiber::fiber* _execution = nullptr;
 	// THE IDLE FIBER (#356) and its one job. Null until a frame finds work owed.
 	fiber::fiber* _idle = nullptr;
+	// THE SAVE-UNDER (#406): null unless a Rex terminal was detected, and its fiber
+	// null until the first snapshot is owed.
+	tl::unique<rex::save_under> _save_under;
+	fiber::fiber* _save_under_fiber = nullptr;
+	// Raised by the destructor: every wait of the read in flight answers "give up".
+	bool _save_under_cancel = false;
+	bool _save_under_parked = false;
 	idle_step_fn _idle_step = nullptr;
 	void* _idle_userdata = nullptr;
 	bool _idle_owed = false;

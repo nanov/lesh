@@ -1,0 +1,24 @@
+hello
+world red
+third line
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+~/lesh on  main ❯ git che

@@ -13,6 +13,7 @@
 #include "leshtl/small_string.h"
 #include "leshtl/vector.h"
 #include "leshtl/decimal.h"
+#include "ui/rex/save_under.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -651,6 +652,37 @@ event_loop::event_loop(loop_fds fds, loop_options options)
 	// nothing back and reads as it always has, unless a test asks.
 	_per_byte_reads = _options.per_byte_reads
 	                  || (_options.manage_terminal && !input_push_back_permitted());
+
+	// THE POPUP'S SAVE-UNDER (#406), AUTOMATIC AND WITHOUT A SETTING: a Rex
+	// terminal under a loop that owns its terminal. The candidate check is two
+	// `getenv`s and a `stat`; the block is confirmed to be this terminal at the
+	// first read, and any failure turns the path off for the session, quietly.
+	if (_options.manage_terminal) {
+		rex::rex_environment where;
+		const rex::rex_presence found = rex::detect_rex(
+			[](const char* name) -> const char* { return ::getenv(name); }, where);
+		if (found == rex::rex_presence::usable) {
+			// Every wait the client makes parks the save-under fiber.
+			const rex::unix_transport::wait_fn wait = [](void* context, int fd, int ms) noexcept {
+				event_loop& self = *static_cast<event_loop*>(context);
+				if (self._save_under_cancel)
+					return false;
+				if (fd >= 0) {
+					const int one[1] = {fd};
+					self.await_deadline(ms, std::span<const int>{one, 1});
+				} else {
+					self.await_deadline(ms);
+				}
+				return !self._save_under_cancel;
+			};
+			install_save_under(tl::make_unique<rex::save_under>(
+				tl::make_unique<rex::unix_transport>(wait, this), where,
+				static_cast<std::int64_t>(::getpid()), &event_loop::save_under_write, this));
+		} else if (found != rex::rex_presence::absent) {
+			LESH_LOG(log::level::debug, log::category::render,
+			         "rex: not reading the screen back (%d)", static_cast<int>(found));
+		}
+	}
 }
 
 event_loop::~event_loop() {
@@ -674,6 +706,133 @@ event_loop::~event_loop() {
 	LESH_ASSERT(!has_execution_fiber_mid_command()
 	            && "a loop destroyed with a command still on the execution fiber");
 	drain_emitters();
+	// AND A SCREEN READ IN FLIGHT (#406) owns its connections' buffers on the
+	// save-under fiber's stack: every wait is told to give up, the one it is in
+	// is ended (a deadline wait is over when a signal is counted), and the
+	// fiber runs out to its park owning nothing.
+	if (_save_under_fiber != nullptr && !_save_under_parked) {
+		_save_under_cancel = true;
+		if (_sched.group_parked(group_index(fiber_group::save_under)))
+			(void)_sched.resume_group(group_index(fiber_group::save_under));
+		for (int i = 0; i < 64 && !_save_under_parked; ++i) {
+			++_signals_drained;
+			service_awaits();
+			(void)_sched.tick(group_mask(fiber_group::save_under));
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// The popup's save-under (#406)
+// ---------------------------------------------------------------------------
+
+void event_loop::install_save_under(tl::unique<rex::save_under> made) noexcept {
+	_save_under = std::move(made);
+}
+
+void event_loop::save_under_write(void* context, std::string_view bytes) noexcept {
+	event_loop& self = *static_cast<event_loop*>(context);
+	if (self._fds.output >= 0)
+		(void)write_all(self._fds.output, bytes);
+}
+
+void event_loop::save_under_body(fiber::scheduler& on, void* userdata) {
+	event_loop& self = *static_cast<event_loop*>(userdata);
+	for (;;) {
+		if (!self._save_under_cancel && self._save_under && self._save_under->owed())
+			self._save_under->work(self._pool);
+		self._save_under_parked = true;
+		on.park();
+		self._save_under_parked = false;
+	}
+}
+
+void event_loop::wake_save_under() {
+	if (!_save_under || _phase != phase::editing || _picking)
+		return;
+	if (_sched.group_parked(group_index(fiber_group::save_under)))
+		(void)_sched.resume_group(group_index(fiber_group::save_under));
+	if (_save_under_fiber == nullptr) {
+		_save_under_fiber = &_sched.spawn(&event_loop::save_under_body, this, "save-under",
+		                                  group_index(fiber_group::save_under));
+		return;
+	}
+	if (_save_under_parked && _save_under_fiber->parked())
+		_sched.wake(*_save_under_fiber);
+}
+
+void event_loop::consider_save_under() {
+	if (!_save_under || !_have_previous || _phase != phase::editing || _picking
+	    || _registry == nullptr || _registry->completion.menu != leshper::complete_menu::popup)
+		return;
+	_save_under->note_frame(_frame_top, _previous.screen.cursor().row, _state.columns, _state.rows);
+	// The tallest popup with its border: a frame with fewer rows under it than
+	// that is one a popup would not fit below.
+	const auto popup_rows =
+		static_cast<std::uint16_t>(_registry->completion.popup.max_height + 2);
+	if (_save_under->wants_snapshot(_previous.screen.rows(), popup_rows))
+		_save_under->owe_snapshot(popup_rows);
+	// And a read left in flight by the last command runs out now, so the next
+	// can start.
+	if (_save_under->busy())
+		wake_save_under();
+}
+
+void event_loop::paint_save_under(const leshper::layout& desired) {
+	_save_under->note_frame(_frame_top, desired.screen.cursor().row, _state.columns, _state.rows);
+	const leshper::surface* over =
+		desired.popup_over ? &desired.panels[desired.popup_slot] : nullptr;
+	if (over == nullptr && !_save_under->shown())
+		return;
+	_out.clear();
+	const bool verify = _save_under->paint(over, desired.popup_rect.column, _blitter, _pool, _out);
+	if (!_out.empty() && _fds.output >= 0)
+		(void)write_all(_fds.output, _out);
+	if (verify)
+		wake_save_under();
+}
+
+void event_loop::settle_save_under() {
+	if (!_save_under)
+		return;
+	if (_save_under->shown()) {
+		_out.clear();
+		(void)_save_under->paint(nullptr, 0, _blitter, _pool, _out);
+	}
+	if (!_save_under->closing()) {
+		// Only a snapshot in flight, for a prompt that is ending: dropped.
+		if (_save_under->busy()) {
+			_out.clear();
+			_save_under->abandon(_out);
+		}
+		return;
+	}
+	// THE VERIFICATION, DRIVEN HERE: the line's newline must not go out before
+	// the rows under the popup are back, and the fiber's waits are answered by
+	// this loop's poll, which is not turning. So it is turned by hand, for the
+	// fiber's group and its waits alone, for at most the read's budget.
+	wake_save_under();
+	const clock::time_point give_up = clock::now() + _save_under->verify_budget
+	                                  + std::chrono::milliseconds{50};
+	while (_save_under->busy() && clock::now() < give_up) {
+		(void)_sched.tick(group_mask(fiber_group::save_under));
+		if (!_save_under->busy())
+			break;
+		std::array<struct pollfd, kMaxAwaits * runtime::cooperation::kMaxWakeDescriptors> set{};
+		nfds_t count = 0;
+		for (std::size_t i = 0; i < _await_count; ++i)
+			for (const int fd : _awaits[i]->fds)
+				if (fd >= 0 && count < set.size())
+					set[count++] = pollfd{fd, POLLIN, 0};
+		(void)::poll(set.data(), count, 5);
+		service_awaits();
+	}
+	if (_save_under->busy() || _save_under->closing()) {
+		_out.clear();
+		_save_under->abandon(_out);
+		if (!_out.empty() && _fds.output >= 0)
+			(void)write_all(_fds.output, _out);
+	}
 }
 
 void event_loop::attach_registry(leshper::registry& reg) noexcept { _registry = &reg; }
@@ -821,10 +980,13 @@ void event_loop::enter_read() {
 	                && _registry->completion.menu == leshper::complete_menu::popup;
 	_position_tried = _ask_position;
 	refresh_size_from_terminal();
+	if (_save_under)
+		_save_under->new_prompt();
 	_needs_render = true;
 }
 
 void event_loop::leave_read() {
+	settle_save_under();
 	// #152: THE PARENT'S PROMPT STARTS AT COLUMN 0. fish and zsh both move to a
 	// fresh line on their way out; zsh's inverse `%` marker is what a shell that
 	// does not looks like from the outside, and it is what the owner saw.
@@ -1368,6 +1530,8 @@ void event_loop::note_position(unsigned row) noexcept {
 	const int top = static_cast<int>(row) - 1 - _position_cursor_row;
 	_frame_top = static_cast<std::uint16_t>(
 		std::max(0, std::min<int>(top, _state.rows - _rows_since_ask)));
+	// The row is what a snapshot waits for (#406): it may be owed now.
+	consider_save_under();
 }
 
 void event_loop::note_terminal_reports(unsigned reports) noexcept {
@@ -1510,6 +1674,9 @@ void event_loop::drain_signal_topic(turn_result& result) {
 		// A reflow moves the frame's rows: its screen row is not known now.
 		_frame_top = leshper::no_frame_top;
 		_position_asked = false;
+		// And the rows a popup covers went with it (#406): nothing is painted.
+		if (_save_under)
+			_save_under->resized();
 	}
 
 	for (int signo : _signal_numbers) {
@@ -2208,6 +2375,7 @@ void event_loop::render() {
 	}
 	in.reserve_rows = _line_reserve;
 	in.frame_top = _frame_top;
+	in.save_under_rows = _save_under ? _save_under->rows_above() : 0;
 	if (_registry != nullptr) {
 		in.popup_look = &_registry->completion.popup;
 		in.kinds = &_registry->kinds;
@@ -2369,6 +2537,11 @@ void event_loop::render() {
 	// A swap of two layouts trades their vectors' storage, and allocates nothing.
 	swap(_previous, _next);  // layout's own: the used panel slots only
 	_have_previous = true;
+	// The popup over the output, or off it, and a snapshot owed (#406).
+	if (_save_under) {
+		paint_save_under(_previous);
+		consider_save_under();
+	}
 	// The input beside the picture, so the next repaint can ask where the
 	// terminal has since moved this frame's top row to (#185). `assign` into
 	// strings that already have the capacity, which is what keeps the repaint
@@ -2556,6 +2729,9 @@ void event_loop::quiesce() {
 		// And the idle work with them (#356): it touches what the command may
 		// change, and it comes back with the next frame, not with the resume.
 		_sched.park_group(group_index(fiber_group::idle));
+		// And the screen reads (#406): a read in flight resumes, out of time, at
+		// the next prompt's first wake and finds its generation gone.
+		_sched.park_group(group_index(fiber_group::save_under));
 		if (_options.manage_terminal) {
 			settle_keyboard_query();
 			if (_keys_owed)
@@ -2600,6 +2776,8 @@ void event_loop::resume_after_execution() {
 	// AND THE EDITOR IS BACK. The emitters are runnable again from here, and
 	// each of them is parked on `recv` owning nothing of the line that just
 	// ran - the supersede at `quiesce` is what made that true.
+	if (_save_under)
+		_save_under->new_prompt();
 	_phase = phase::editing;
 	_sched.resume_group(group_index(fiber_group::emitters));
 }
@@ -2670,6 +2848,8 @@ std::optional<std::int32_t> event_loop::accept_current_line() {
 	retire_overlay();
 	retire_right_prompt();
 	retire_reserve();
+	// The output under a popup back before the newline (#406).
+	settle_save_under();
 
 	// The cursor is left wherever the layout put it; the command's output has to
 	// start on a fresh row below the edit line (F-39 scrolls output above the
@@ -2903,6 +3083,7 @@ void event_loop::finish_cancelled_line() {
 	// THE QUIESCE IS NOT CEREMONY. A trap body is arbitrary shell code and may
 	// fork, so the emitters have to be parked and the terminal handed back before
 	// the call is made, on the identical path an accepted line takes.
+	settle_save_under();
 	if (_shell == nullptr)
 		return;
 	quiesce();
@@ -3010,6 +3191,7 @@ void event_loop::take_walk_tail(tl::vector<leshper::event>& into) {
 }
 
 void event_loop::erase_frame() {
+	settle_save_under();
 	if (_have_previous && _fds.output >= 0) {
 		const replaced_frame frame = frame_top_above_cursor();
 		tl::small_string erase{"\r"};

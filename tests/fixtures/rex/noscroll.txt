@@ -1,0 +1,13 @@
+truecolor bg+256 bold dim ital under curly rev strike hid blink over
+red bright bgpal dbl dot dash mix
+中文字符表示宽度测试 😀 é ñ ❤️ ❤ ☺ ☺️ 👩‍💻 🇧🇬 👍🏽 क्ष ✔︎ a 红色 end
+┌──────┬──────┐ hyperlink after idlink
+│ cell │ cell │ trailing spaces   
+BCE: this row was erased with a blue background
+truecolor BCE
+soft-wrapped line soft-wrapped line soft-wrapped line soft-wrapped line soft-wra
+pped line soft-wrapped line 
+xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+宽
+tab     here    and          gap
+~/lesh on  main ❯ git che
