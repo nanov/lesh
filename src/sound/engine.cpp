@@ -1,8 +1,9 @@
 #include "sound/engine.h"
 
 #include "leshtl/heap.h"
+#include "leshtl/small_string.h"
+#include "sound/mixer.h"
 #include "sound/queue.h"
-#include "sound/synth.h"
 #include "substrate/log.h"
 
 #include "miniaudio.h"
@@ -37,11 +38,12 @@ struct engine {
 	bool device_open = false;
 	spsc_queue<command, kQueueCapacity> queue;
 	// Constructed into this storage when the device opens, at its rate.
-	alignas(synth) unsigned char synth_bytes[sizeof(synth)];
-	synth* voices = nullptr;
+	alignas(mixer) unsigned char mixer_bytes[sizeof(mixer)];
+	mixer* voices = nullptr;
 	// Frames rendered in a row with nothing sounding; the callback writes it.
 	std::atomic<uint64_t> idle_frames{0};
 	std::atomic<uint32_t> sounding{0};
+	std::atomic<uint32_t> playing{0};
 
 	pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 	pthread_cond_t wake = PTHREAD_COND_INITIALIZER;
@@ -60,6 +62,17 @@ uint32_t g_opens = 0;
 uint32_t g_closes = 0;
 double g_idle_seconds = 10.0;
 testing::backend g_backend = testing::backend::platform;
+// Players handed to the audio side and not yet handed back (#416 phase 2).
+uint32_t g_live = 0;
+constexpr uint32_t kMaxLive = mixer::kPlayers;
+
+// The SoundFont `soundfont()` loaded: the master every song copies. Made on
+// the first load and kept until shutdown.
+struct font_state {
+	tsf* font = nullptr;
+	tl::small_string path;
+};
+font_state* g_font = nullptr;
 
 // Not the process that opened it: a forked child. Checked FIRST by every
 // entry point, before anything the parent's threads might hold is read.
@@ -82,7 +95,19 @@ void data_callback(ma_device* device, void* out, const void*, ma_uint32 frames) 
 		e.idle_frames.fetch_add(frames, std::memory_order_relaxed);
 	else
 		e.idle_frames.store(0, std::memory_order_relaxed);
-	e.sounding.store(static_cast<uint32_t>(e.voices->sounding()), std::memory_order_relaxed);
+	e.sounding.store(static_cast<uint32_t>(e.voices->voices().sounding()), std::memory_order_relaxed);
+	e.playing.store(static_cast<uint32_t>(e.voices->playing()), std::memory_order_relaxed);
+}
+
+// Shell side, under `lock`: frees what the audio side has handed back.
+void reclaim(engine& e) noexcept {
+	if (e.voices == nullptr)
+		return;
+	player* p = nullptr;
+	while (e.voices->retired().pop(p)) {
+		free_player(p);
+		--g_live;
+	}
 }
 
 // Under `lock`.
@@ -91,10 +116,20 @@ void close_device(engine& e) noexcept {
 		return;
 	ma_device_uninit(&e.device);
 	e.device_open = false;
-	e.voices->~synth();
+	// The callback has stopped: what is still queued or playing comes back.
+	command c;
+	while (e.queue.pop(c))
+		if (c.what == command::kind::play) {
+			free_player(c.song);
+			--g_live;
+		}
+	e.voices->retire_all();
+	reclaim(e);
+	e.voices->~mixer();
 	e.voices = nullptr;
 	e.queue.reset();
 	e.sounding.store(0, std::memory_order_relaxed);
+	e.playing.store(0, std::memory_order_relaxed);
 }
 
 // THE IDLE HELPER. Wakes four times a second while the device is open and
@@ -196,7 +231,7 @@ bool open_device(engine& e) noexcept {
 		give_up("the output device did not open", r);
 		return false;
 	}
-	e.voices = ::new (e.synth_bytes) synth(e.device.sampleRate);
+	e.voices = ::new (e.mixer_bytes) mixer(e.device.sampleRate);
 	e.queue.reset();
 	e.idle_frames.store(0, std::memory_order_relaxed);
 	e.device_open = true;
@@ -222,6 +257,7 @@ bool send(const command* commands, std::size_t count) noexcept {
 		return false;
 	engine& e = *g_engine;
 	pthread_mutex_lock(&e.lock);
+	reclaim(e);
 	bool ok = open_device(e);
 	if (ok) {
 		e.idle_frames.store(0, std::memory_order_relaxed);
@@ -332,6 +368,80 @@ bool set_volume(float value) noexcept {
 
 float volume() noexcept { return g_volume; }
 
+// --- files and songs (#416 phase 2) -------------------------------------------
+
+uint32_t play(std::string_view path, const char*& why) noexcept {
+	why = nullptr;
+	if (!detect())
+		return 0;
+	engine& e = *g_engine;
+	pthread_mutex_lock(&e.lock);
+	reclaim(e);
+	uint32_t handle = 0;
+	player* p = nullptr;
+	if (g_live >= kMaxLive) {
+		why = "too many files playing (8)";
+	} else if (open_device(e)) {
+		// Read and built under the lock: the device's rate is the decoder's
+		// and the SoundFont's, and the idle helper must not close it meanwhile.
+		p = open_player(path, e.device.sampleRate, g_font != nullptr ? g_font->font : nullptr, why);
+		if (p != nullptr) {
+			p->handle = next_handle();
+			command c;
+			c.what = command::kind::play;
+			c.song = p;
+			e.idle_frames.store(0, std::memory_order_relaxed);
+			if (e.queue.push(c)) {
+				++g_live;
+				handle = p->handle;
+			} else {
+				++g_dropped;
+				why = "the sound queue is full";
+			}
+		}
+	}
+	pthread_mutex_unlock(&e.lock);
+	if (handle == 0)
+		free_player(p);
+	return handle;
+}
+
+bool stop(uint32_t handle) noexcept {
+	if (!detect())
+		return false;
+	if (g_engine != nullptr && !g_engine->device_open)
+		return true;
+	command c;
+	c.what = command::kind::stop_one;
+	c.handle = handle;
+	return send(&c, 1);
+}
+
+bool load_soundfont(std::string_view path, const char*& why) noexcept {
+	why = nullptr;
+	if (!detect())
+		return false;
+	tsf* const loaded = load_font(path, why);
+	if (loaded == nullptr)
+		return false;
+	if (g_font == nullptr)
+		g_font = tl::make<font_state>();
+	// Songs playing keep their copies, which share the old samples until they
+	// end. tsf counts the sharers in a plain int, and the idle helper may close
+	// a copy, so the master is closed under the same lock.
+	engine& e = *g_engine;
+	pthread_mutex_lock(&e.lock);
+	close_font(g_font->font);
+	g_font->font = loaded;
+	pthread_mutex_unlock(&e.lock);
+	g_font->path = tl::small_string{path};
+	return true;
+}
+
+std::string_view soundfont() noexcept {
+	return g_font != nullptr && g_font->font != nullptr ? g_font->path.view() : std::string_view{};
+}
+
 void shutdown() noexcept {
 	if (foreign_process() || g_engine == nullptr)
 		return;
@@ -349,6 +459,11 @@ void shutdown() noexcept {
 	pthread_cond_destroy(&e.wake);
 	tl::destroy(g_engine);
 	g_engine = nullptr;
+	if (g_font != nullptr) {
+		close_font(g_font->font);
+		tl::destroy(g_font);
+		g_font = nullptr;
+	}
 }
 
 statistics stats() noexcept {
@@ -363,7 +478,9 @@ statistics stats() noexcept {
 		pthread_mutex_lock(&e.lock);
 		s.open = e.device_open;
 		if (e.device_open) {
-			s.stolen = e.voices->stolen();
+			reclaim(e);
+			s.stolen = e.voices->voices().stolen();
+			s.playing = e.playing.load(std::memory_order_relaxed);
 			s.sample_rate = e.device.sampleRate;
 			s.sounding = e.sounding.load(std::memory_order_relaxed);
 		}

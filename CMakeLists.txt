@@ -292,13 +292,14 @@ target_link_libraries(lesh_substrate PUBLIC lesh_leshtl)
 # sanitizers). Its `MA_*` configuration is compile definitions here, not
 # macros in that file, because `synth.cpp` and `engine.cpp` include the header
 # too and must see the same struct layouts. What it keeps: device playback,
-# `ma_waveform` and `ma_noise`. What it drops: decoding, encoding, the resource
-# manager, the node graph and the engine. Backends: CoreAudio on macOS, ALSA
+# `ma_waveform`, `ma_noise` and, since #416's phase 2, decoding - its three
+# built-in decoders, WAV, FLAC and MP3, for `sound play`. What it drops:
+# encoding, the resource manager, the node graph and the engine. Backends: CoreAudio on macOS, ALSA
 # and PulseAudio elsewhere, and the null device, which only the tests select.
 # Runtime linking is miniaudio's default: the audio libraries are dlopen'd on
 # the first sound and never linked, so no dylib is added (ADR-0005).
 set(LESH_MINIAUDIO_CONFIG
-	MA_NO_DECODING MA_NO_ENCODING MA_NO_RESOURCE_MANAGER MA_NO_NODE_GRAPH MA_NO_ENGINE
+	MA_NO_ENCODING MA_NO_RESOURCE_MANAGER MA_NO_NODE_GRAPH MA_NO_ENGINE
 	MA_ENABLE_ONLY_SPECIFIC_BACKENDS MA_ENABLE_NULL)
 if(APPLE)
 	list(APPEND LESH_MINIAUDIO_CONFIG MA_ENABLE_COREAUDIO)
@@ -311,18 +312,32 @@ add_library(lesh_miniaudio OBJECT src/sound/miniaudio.c)
 target_include_directories(lesh_miniaudio SYSTEM PRIVATE "${PROJECT_SOURCE_DIR}/third_party/miniaudio")
 target_compile_definitions(lesh_miniaudio PRIVATE ${LESH_MINIAUDIO_CONFIG})
 target_compile_options(lesh_miniaudio PRIVATE -w)
+# TinySoundFont and TinyMidiLoader (#416 phase 2): SoundFont rendering and
+# the Standard MIDI File reader, one C file the same way, with no stdio.
+set(LESH_TINYSOUNDFONT_CONFIG TSF_NO_STDIO TML_NO_STDIO)
+add_library(lesh_tinysoundfont OBJECT src/sound/tinysoundfont.c)
+target_include_directories(lesh_tinysoundfont SYSTEM PRIVATE "${PROJECT_SOURCE_DIR}/third_party/tinysoundfont")
+target_compile_definitions(lesh_tinysoundfont PRIVATE ${LESH_TINYSOUNDFONT_CONFIG})
+target_compile_options(lesh_tinysoundfont PRIVATE -w)
 add_library(lesh_sound STATIC
 	$<TARGET_OBJECTS:lesh_miniaudio>
+	$<TARGET_OBJECTS:lesh_tinysoundfont>
+	src/sound/abc.cpp
 	src/sound/engine.cpp
 	src/sound/engine.h
+	src/sound/midi.cpp
+	src/sound/mixer.cpp
+	src/sound/mixer.h
 	src/sound/note.cpp
 	src/sound/note.h
 	src/sound/queue.h
+	src/sound/song.h
 	src/sound/synth.cpp
 	src/sound/synth.h)
 target_link_libraries(lesh_sound PUBLIC lesh_substrate)
-target_include_directories(lesh_sound SYSTEM PRIVATE "${PROJECT_SOURCE_DIR}/third_party/miniaudio")
-target_compile_definitions(lesh_sound PRIVATE ${LESH_MINIAUDIO_CONFIG})
+target_include_directories(lesh_sound SYSTEM PRIVATE "${PROJECT_SOURCE_DIR}/third_party/miniaudio"
+	"${PROJECT_SOURCE_DIR}/third_party/tinysoundfont")
+target_compile_definitions(lesh_sound PRIVATE ${LESH_MINIAUDIO_CONFIG} ${LESH_TINYSOUNDFONT_CONFIG})
 if(NOT APPLE)
 	target_link_libraries(lesh_sound PUBLIC ${CMAKE_DL_LIBS} m pthread)
 endif()

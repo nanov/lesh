@@ -22,6 +22,8 @@
 
 namespace lesh::sound {
 
+struct player;
+
 // One request from the shell to the audio side. Plain data, copied through
 // the queue.
 struct command {
@@ -30,6 +32,8 @@ struct command {
 		note_off,  // release the voice playing `handle`
 		stop,      // release every voice and forget every scheduled note
 		volume,    // master volume = `value`
+		play,      // the mixer takes `song` (#416 phase 2)
+		stop_one,  // the mixer stops the player or releases the voice `handle` names
 	};
 	kind what = kind::note_on;
 	wave shape = wave::sine;
@@ -39,6 +43,7 @@ struct command {
 	float seconds = 0;      // note_on: release after this long; <= 0 holds until note_off
 	float delay = 0;        // note_on: start this long after the command arrives
 	float value = 1;        // volume
+	player* song = nullptr; // play: built by the shell, handed back on `retired`
 };
 
 class synth {

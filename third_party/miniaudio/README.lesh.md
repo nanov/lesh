@@ -24,8 +24,10 @@ its own side (#416, ADR-0025):
   sanitizer flags (`-w`), like the other vendored code.
 - The `MA_*` configuration macros are compile definitions on the
   `lesh_sound` target in `CMakeLists.txt`, so every file that includes the
-  header sees the same struct layouts. They turn off decoding, encoding, the
-  resource manager, the node graph and the engine, and enable only CoreAudio
+  header sees the same struct layouts. They turn off encoding, the resource
+  manager, the node graph and the engine. Decoding stays on for its three
+  built-in decoders, WAV, FLAC and MP3 (#416 phase 2, `sound play`); 0.11 has
+  no other built-in decoder to turn off. They enable only CoreAudio
   on macOS, ALSA and PulseAudio on Linux (PipeWire answers through its
   PulseAudio server; 0.11 has no PipeWire backend of its own), plus the null
   backend, which only the tests select.

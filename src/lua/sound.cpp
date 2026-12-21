@@ -1,6 +1,7 @@
 #include "lua/sound.h"
 
 #include "lua/runtime.h"
+#include "runtime/abi.h"
 #include "runtime/shell_state.h"
 #include "sound/engine.h"
 #include "sound/note.h"
@@ -225,8 +226,86 @@ int l_tune(lua_State* L) {
 	return 1;
 }
 
+// stop() stops everything; stop(handle) what one handle names - a file
+// playing or a held note.
 int l_stop(lua_State* L) {
-	lua_pushboolean(L, enabled(L) && sound::stop() ? 1 : 0);
+	if (lua_isnoneornil(L, 1)) {
+		lua_pushboolean(L, enabled(L) && sound::stop() ? 1 : 0);
+		return 1;
+	}
+	constexpr const char* who = "lesh.sound.stop";
+	if (lua_type(L, 1) != LUA_TNUMBER)
+		luaL_error(L, "%s: expected a handle, not %s", who, luaL_typename(L, 1));
+	const double handle = lua_tonumber(L, 1);
+	if (!(handle >= 1 && handle <= 0xffffffffu && handle == std::floor(handle)))
+		luaL_error(L, "%s: not a handle: %f", who, handle);
+	lua_pushboolean(L, enabled(L) && sound::stop(static_cast<uint32_t>(handle)) ? 1 : 0);
+	return 1;
+}
+
+const char* check_path(lua_State* L, const char* who, std::size_t& length) {
+	if (lua_type(L, 1) != LUA_TSTRING)
+		luaL_error(L, "%s: expected a path, not %s", who, luaL_typename(L, 1));
+	return lua_tolstring(L, 1, &length);
+}
+
+// play(path) -> handle; false with no sound; nil and the reason when the file
+// cannot be played.
+int l_play(lua_State* L) {
+	std::size_t length = 0;
+	const char* const path = check_path(L, "lesh.sound.play", length);
+	if (!enabled(L)) {
+		lua_pushboolean(L, 0);
+		return 1;
+	}
+	const char* why = nullptr;
+	const uint32_t handle = sound::play({path, length}, why);
+	if (handle != 0) {
+		lua_pushinteger(L, static_cast<lua_Integer>(handle));
+		return 1;
+	}
+	if (why == nullptr) {
+		lua_pushboolean(L, 0);
+		return 1;
+	}
+	lua_pushnil(L);
+	lua_pushstring(L, why);
+	return 2;
+}
+
+// soundfont(path) -> true, or false with one warning; soundfont() -> the
+// loaded one's path, or nil.
+int l_soundfont(lua_State* L) {
+	if (lua_isnoneornil(L, 1)) {
+		const std::string_view path = sound::soundfont();
+		if (path.empty())
+			lua_pushnil(L);
+		else
+			lua_pushlstring(L, path.data(), path.size());
+		return 1;
+	}
+	constexpr const char* who = "lesh.sound.soundfont";
+	std::size_t length = 0;
+	const char* const path = check_path(L, who, length);
+	if (!enabled(L)) {
+		lua_pushboolean(L, 0);
+		return 1;
+	}
+	const char* why = nullptr;
+	if (sound::load_soundfont({path, length}, why)) {
+		lua_pushboolean(L, 1);
+		return 1;
+	}
+	if (why != nullptr) {
+		luaL_where(L, 1);
+		lua_pushfstring(L, "%s%s: %s: %s", lua_tostring(L, -1), who, path, why);
+		std::size_t n = 0;
+		const char* const text = lua_tolstring(L, -1, &n);
+		auto* const self = static_cast<runtime*>(lua_touserdata(L, lua_upvalueindex(1)));
+		(void)lesh_report(lesh::runtime::abi_handle(self->shell()), text, n);
+		lua_pop(L, 2);
+	}
+	lua_pushboolean(L, 0);
 	return 1;
 }
 
@@ -249,7 +328,8 @@ int l_available(lua_State* L) {
 constexpr luaL_Reg kFunctions[] = {
 	{"note", l_note},         {"tone", l_tone},   {"note_on", l_note_on},
 	{"note_off", l_note_off}, {"tune", l_tune},   {"stop", l_stop},
-	{"volume", l_volume},     {"available", l_available},
+	{"volume", l_volume},     {"available", l_available}, {"play", l_play},
+	{"soundfont", l_soundfont},
 };
 
 // The preload loader: builds the module. Upvalue 1 is the runtime.

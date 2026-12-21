@@ -6,7 +6,10 @@
 //   sound tune TUNE [TEMPO [WAVE [VELOCITY]]]     `C4 E4:2 r G4:0.5` at TEMPO bpm (120)
 //   sound on NOTE [WAVE [VELOCITY]]               start a held note; prints its handle
 //   sound off HANDLE                              release it
-//   sound stop                                    release everything
+//   sound stop [HANDLE]                           stop everything, or what HANDLE names
+//   sound play PATH                               play a .wav .flac .mp3 .mid or .abc file;
+//                                                 prints its handle
+//   sound font [PATH]                             load an .sf2 for songs, or print the loaded one
 //   sound volume [LEVEL]                          set the master volume 0..1, or print it
 //   sound available                               the status answers
 //
@@ -36,7 +39,7 @@ constexpr double kDefaultTempo = 120;
 constexpr double kMaxSeconds = 60;
 
 builtin_result usage() {
-	report("sound: usage: sound note|tone|tune|on|off|stop|volume|available [argument...]");
+	report("sound: usage: sound note|tone|tune|on|off|stop|play|font|volume|available [argument...]");
 	return {2};
 }
 
@@ -85,6 +88,21 @@ bool read_tail(char** argv, std::size_t at, bool has_number, tail& out, builtin_
 		error = usage();
 		return false;
 	}
+	return true;
+}
+
+void print_handle(shell_state& state, uint32_t handle) {
+	char text[16];
+	const int n = std::snprintf(text, sizeof text, "%u\n", handle);
+	output_sink out{state.captured_output()};
+	out.put(std::string_view{text, static_cast<std::size_t>(n)});
+}
+
+bool read_handle(const char* word, uint32_t& handle) {
+	const auto n = sound::parse_number(word);
+	if (!n || *n != std::floor(*n) || *n > 0xffffffffu)
+		return false;
+	handle = static_cast<uint32_t>(*n);
 	return true;
 }
 
@@ -152,30 +170,72 @@ builtin_result builtin_sound(shell_state& state, char** argv) {
 		const uint32_t handle = sound::note_on(*hz, t.shape, t.velocity);
 		if (handle == 0)
 			return {1};
-		char text[16];
-		const int n = std::snprintf(text, sizeof text, "%u\n", handle);
-		output_sink out{state.captured_output()};
-		out.put(std::string_view{text, static_cast<std::size_t>(n)});
+		print_handle(state, handle);
 		return {0};
 	}
 
 	if (verb == "off") {
 		if (argv[2] == nullptr || argv[3] != nullptr)
 			return usage();
-		const auto n = sound::parse_number(argv[2]);
-		if (!n || *n != std::floor(*n) || *n > 0x7fffffff)
+		uint32_t handle = 0;
+		if (!read_handle(argv[2], handle))
 			return bad("handle", argv[2]);
 		if (!state.sound_enabled())
 			return {1};
-		return {sound::note_off(static_cast<uint32_t>(*n)) ? 0 : 1};
+		return {sound::note_off(handle) ? 0 : 1};
 	}
 
 	if (verb == "stop") {
-		if (argv[2] != nullptr)
+		if (argv[2] != nullptr && argv[3] != nullptr)
+			return usage();
+		uint32_t handle = 0;
+		if (argv[2] != nullptr && !read_handle(argv[2], handle))
+			return bad("handle", argv[2]);
+		if (!state.sound_enabled())
+			return {1};
+		return {(argv[2] == nullptr ? sound::stop() : sound::stop(handle)) ? 0 : 1};
+	}
+
+	// A file that cannot be played is the call's fault: 2 with the reason.
+	// No sound at all stays silent, as everywhere else.
+	if (verb == "play") {
+		if (argv[2] == nullptr || argv[3] != nullptr)
 			return usage();
 		if (!state.sound_enabled())
 			return {1};
-		return {sound::stop() ? 0 : 1};
+		const char* why = nullptr;
+		const uint32_t handle = sound::play(argv[2], why);
+		if (handle == 0) {
+			if (why == nullptr)
+				return {1};
+			report("sound: %s: %s", argv[2], why);
+			return {2};
+		}
+		print_handle(state, handle);
+		return {0};
+	}
+
+	if (verb == "font") {
+		if (argv[2] != nullptr && argv[3] != nullptr)
+			return usage();
+		if (argv[2] == nullptr) {
+			const std::string_view path = sound::soundfont();
+			if (path.empty())
+				return {1};
+			output_sink out{state.captured_output()};
+			out.put(path);
+			out.put("\n");
+			return {0};
+		}
+		if (!state.sound_enabled())
+			return {1};
+		const char* why = nullptr;
+		if (sound::load_soundfont(argv[2], why))
+			return {0};
+		if (why == nullptr)
+			return {1};
+		report("sound: %s: %s", argv[2], why);
+		return {2};
 	}
 
 	if (verb == "volume") {

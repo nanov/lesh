@@ -44,6 +44,7 @@
 
 #include <cstdint>
 #include <span>
+#include <string_view>
 
 namespace lesh::sound {
 
@@ -78,6 +79,25 @@ bool stop() noexcept;
 bool set_volume(float volume) noexcept;
 [[nodiscard]] float volume() noexcept;
 
+// FILES AND SONGS (#416, phase 2). `path` is read on the shell's side and
+// chosen by its extension: .wav .flac .mp3 decode through miniaudio; .mid
+// (Standard MIDI File, types 0 and 1) and .abc (a subset, see abc.cpp) become
+// MIDI events that play through the SoundFont `load_soundfont` loaded, or
+// through the synth without one. A handle, 1 or more, for `stop(handle)`; 0
+// with `why` set when the file cannot be played, 0 with `why` null when sound
+// is unavailable. At most eight play at once.
+[[nodiscard]] uint32_t play(std::string_view path, const char*& why) noexcept;
+
+// Stops what `handle` names - a file playing or a held note - at once.
+bool stop(uint32_t handle) noexcept;
+
+// Loads an .sf2 for songs to play through, replacing the one before (songs
+// already playing keep theirs). False with `why` set when it cannot be read
+// or is not a SoundFont; false with `why` null when sound is unavailable.
+[[nodiscard]] bool load_soundfont(std::string_view path, const char*& why) noexcept;
+// The path of the loaded SoundFont, or empty.
+[[nodiscard]] std::string_view soundfont() noexcept;
+
 // Closes the device and frees everything (ADR-0007). A no-op in a process
 // that is not the one that opened it.
 void shutdown() noexcept;
@@ -92,6 +112,7 @@ struct statistics {
 	uint32_t stolen = 0;       // voices taken from a sounding note
 	uint32_t sounding = 0;     // voices sounding at the last callback
 	uint32_t sample_rate = 0;  // of the open device, or 0
+	uint32_t playing = 0;      // files and songs playing at the last callback
 };
 [[nodiscard]] statistics stats() noexcept;
 

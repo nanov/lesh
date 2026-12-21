@@ -98,6 +98,13 @@ void synth::apply(const command& c) noexcept {
 	case command::kind::volume:
 		_volume = std::clamp(c.value, 0.0f, 1.0f);
 		return;
+	case command::kind::stop_one:
+		for (voice& v : _voices)
+			if (v.handle == c.handle && c.handle != 0)
+				release(v, kStopSeconds);
+		return;
+	case command::kind::play:
+		return;  // the mixer's
 	}
 }
 

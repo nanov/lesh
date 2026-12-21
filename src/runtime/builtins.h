@@ -390,7 +390,7 @@ constexpr std::array<builtin_descriptor, 62> kBuiltinRegistry = {{
 	// `sound` (#416) is lesh's own: tones on the audio device, the engine
 	// `lesh.sound` drives. Reported by name - there is no `/usr/bin/sound`.
 	{"sound", builtin_kind::regular, builtin_home::table, builtin_report::name,
-	 "sound note|tone|tune|on|off|stop|volume|available [argument...]"},
+	 "sound note|tone|tune|on|off|stop|play|font|volume|available [argument...]"},
 	{"typeset", builtin_kind::regular, builtin_home::table, builtin_report::name,
 	 "typeset [-aiglLmpRrUuxZ] [+gilLmRrUuxZ] [name[=value]...]",
 	 builtin_output::declares},
