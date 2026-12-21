@@ -3313,6 +3313,33 @@ TEST(UiPtyCompletion, TabPaintsTheCompletionMenu) {
 		<< "half a menu; saw: " << shell.seen();
 }
 
+// #308: `cd <Tab>` asks the provider registry, which offers directories only.
+// A directory and a file share the prefix; the trio would list both and write
+// nothing, the provider has one answer and writes it. The line speaks by
+// running: `pwd` prints where the completed `cd` went.
+TEST(UiPtyCompletion, CdTabOffersOnlyDirectories) {
+	const scratch_home home{kRc};
+	std::filesystem::create_directory(home.path() + "/place_dir");
+	{
+		std::ofstream file{home.path() + "/place_file.txt"};
+	}
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt)) << "no prompt; saw: " << shell.seen();
+	shell.type("cd \"$HOME\"\r");
+	ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << "saw: " << shell.seen();
+
+	shell.type("cd place_");
+	ASSERT_TRUE(shell.wait_for_uncoloured("cd place_")) << "saw: " << shell.seen();
+	shell.type("\t");
+	ASSERT_TRUE(shell.wait_for("dir/")) << "nothing written; saw: " << shell.seen();
+	shell.type("\r");
+	shell.type("pwd\r");
+	EXPECT_TRUE(shell.wait_for("place_dir\r\n")) << "saw: " << shell.seen();
+	EXPECT_EQ(shell.seen().find("place_file.txt"), std::string::npos)
+		<< "a file was offered; saw: " << shell.seen();
+}
+
 // #371: the completion settings on the real binary. `lesh.complete{}` in
 // init.lua, then smart case (lowercase `do` finds `Documents.txt` and
 // `Downloads.txt`, and the first Tab writes their agreement in THEIR case) and

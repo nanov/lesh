@@ -1,0 +1,762 @@
+#include "leshper/abi.h"
+#include "leshper/keymap.h"
+#include "leshper/layout.h"
+#include "leshper/registry.h"
+#include "leshper/state.h"
+#include "lua/locations.h"
+#include "lua/runtime.h"
+#include "runtime/executor.h"
+#include "runtime/shell_state.h"
+#include "ui/completion.h"
+#include "ui/completion_provider.h"
+#include "ui/editor_host.h"
+#include "ui/fish_completion.h"
+#include "ui/lua_complete_verbs.h"
+#include "ui/shell_knowledge.h"
+
+#include "temp_path.h"
+#include "leshtl_print.h"
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+// #308 phase 1: context-aware completion through the provider registry.
+//
+// The core providers, the fish reader over hand-written fixtures
+// (tests/fixtures/fish), the tiers' priority, the descriptions reaching the
+// pager and the popup's rows, and `lesh.complete.provider`. Each case runs the
+// real `shell_completer` with a registry attached, over a fake knowledge and a
+// fake filesystem, exactly as ui_completion_tests.cpp runs the trio.
+
+using namespace lesh::leshper;
+using namespace lesh::ui;
+
+namespace {
+
+std::filesystem::path repository_root() {
+	std::filesystem::path here{__FILE__};
+	return here.parent_path().parent_path().parent_path();
+}
+
+std::string fixtures() { return (repository_root() / "tests" / "fixtures" / "fish").string(); }
+
+// The shell's tables as a map, with a description per name and the variables
+// `variable` answers.
+class fake_shell final : public shell_knowledge {
+public:
+	void define(name_domain which, std::vector<std::pair<std::string, std::string>> rows) {
+		_tables.insert_or_assign(static_cast<int>(which), std::move(rows));
+	}
+	void set(std::string name, std::string value) { _variables[std::move(name)] = std::move(value); }
+
+	[[nodiscard]] command_kind classify(std::string_view) const override {
+		return command_kind::unknown;
+	}
+	[[nodiscard]] bool path(std::string_view& out) const override { return variable("PATH", out); }
+	[[nodiscard]] bool variable(std::string_view name, std::string_view& out) const override {
+		const auto found = _variables.find(std::string{name});
+		if (found == _variables.end())
+			return false;
+		out = found->second;
+		return true;
+	}
+	void enumerate(name_domain which, lesh::tl::vector<lesh::tl::small_string>& into) const override {
+		if (which == name_domain::path_directory) {
+			std::string_view value;
+			if (path(value) && !value.empty())
+				into.emplace_back(value);
+			return;
+		}
+		const auto found = _tables.find(static_cast<int>(which));
+		if (found != _tables.end())
+			for (const auto& row : found->second)
+				into.emplace_back(row.first);
+	}
+	void enumerate_described(name_domain which, lesh::tl::vector<lesh::tl::small_string>& names,
+	                         lesh::tl::vector<lesh::tl::small_string>& details) const override {
+		const auto found = _tables.find(static_cast<int>(which));
+		if (found == _tables.end())
+			return;
+		for (const auto& row : found->second) {
+			names.emplace_back(row.first);
+			details.emplace_back(row.second);
+		}
+	}
+
+private:
+	std::map<int, std::vector<std::pair<std::string, std::string>>> _tables;
+	std::map<std::string, std::string> _variables;
+};
+
+class fake_directories final : public directory_reader {
+public:
+	void file(std::string where, std::string name, bool executable = false) {
+		entry one;
+		one.name.assign(name);
+		one.executable = executable;
+		_tree[std::move(where)].push_back(std::move(one));
+	}
+	void directory(std::string where, std::string name) {
+		entry one;
+		one.name.assign(name);
+		one.directory = true;
+		_tree[std::move(where)].push_back(std::move(one));
+	}
+	bool read(std::string_view path, lesh::tl::vector<entry>& into) const override {
+		const auto found = _tree.find(std::string{path});
+		if (found == _tree.end())
+			return false;
+		into.insert(into.end(), found->second.begin(), found->second.end());
+		return true;
+	}
+
+private:
+	std::map<std::string, std::vector<entry>> _tree;
+};
+
+struct row {
+	std::string text;
+	std::string description;
+	pager_kind kind = pager_kind::word;
+	pager_origin origin = pager_origin::none;
+};
+
+struct fixture {
+	fake_shell shell;
+	fake_directories directories;
+	provider_registry providers;
+	shell_completer completer{&shell, directories};
+
+	explicit fixture(std::vector<std::string> fish_directories = {fixtures()}) {
+		lesh::tl::vector<lesh::tl::small_string> dirs;
+		for (const std::string& one : fish_directories)
+			dirs.emplace_back(one);
+		providers.set_fish(lesh::tl::make_unique<fish_completions>(std::move(dirs)));
+		completer.set_providers(&providers);
+		// The working directory's listing.
+		directories.directory("", "alpha");
+		directories.directory("", "beta");
+		directories.file("", "alpha.txt");
+		directories.file("", "notes.md");
+	}
+
+	completion_result run(std::string_view buffer, const completion_settings* settings = nullptr) {
+		completion_result result;
+		completion_query query{buffer, buffer.size()};
+		query.settings = settings;
+		completer.complete(query, result);
+		return result;
+	}
+
+	static std::vector<std::string> texts(const completion_result& result) {
+		std::vector<std::string> out;
+		for (const candidate& one : result.candidates)
+			out.emplace_back(one.text);
+		return out;
+	}
+
+	static std::vector<row> rows(const completion_result& result) {
+		std::vector<row> out;
+		for (const candidate& one : result.candidates) {
+			row r;
+			r.text = one.text;
+			r.description.assign(result.descriptions.data() + one.description_at,
+			                     one.description_length);
+			r.kind = one.kind;
+			r.origin = static_cast<pager_origin>(one.origin);
+			out.push_back(std::move(r));
+		}
+		return out;
+	}
+
+	static std::string description_of(const completion_result& result, std::string_view text) {
+		for (const row& r : rows(result))
+			if (r.text == text)
+				return r.description;
+		return "<absent>";
+	}
+};
+
+bool contains(const std::vector<std::string>& list, std::string_view one) {
+	return std::find(list.begin(), list.end(), one) != list.end();
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// The words a provider is given
+// ---------------------------------------------------------------------------
+
+namespace {
+
+std::vector<std::string> words_of(std::string_view buffer) {
+	lesh::tl::small_string arena;
+	lesh::tl::vector<std::uint32_t> bounds;
+	command_words(buffer, buffer.size(), arena, bounds);
+	std::vector<std::string> out;
+	for (std::size_t i = 0; i + 1 < bounds.size(); i += 2)
+		out.emplace_back(arena.data() + bounds[i], bounds[i + 1]);
+	return out;
+}
+
+} // namespace
+
+TEST(UiCompleteProviderWords, TheCommandsWordsUnquotedWithTheTypedWordLast) {
+	EXPECT_EQ(words_of("git 'ch"), (std::vector<std::string>{"git", "ch"}));
+	EXPECT_EQ(words_of("git checkout "), (std::vector<std::string>{"git", "checkout", ""}));
+	EXPECT_EQ(words_of("ls | FOO=1 sudo -u x git ch"),
+	          (std::vector<std::string>{"sudo", "-u", "x", "git", "ch"}));
+	EXPECT_EQ(words_of("if true; then ls -l"), (std::vector<std::string>{"ls", "-l"}));
+	EXPECT_EQ(words_of("cat <in fi"), (std::vector<std::string>{"cat", "fi"}));
+}
+
+TEST(UiCompleteProviderWords, TheContextComesFromTheWords) {
+	const std::vector<std::string_view> words{"tool", "--color", "-v", ""};
+	EXPECT_EQ(context_for(words, 0), completion_context::command);
+	EXPECT_EQ(context_for(words, 2), completion_context::option);
+	EXPECT_EQ(context_for(words, 3), completion_context::option_value);
+	const std::vector<std::string_view> plain{"tool", "a", ""};
+	EXPECT_EQ(context_for(plain, 2), completion_context::argument);
+}
+
+// ---------------------------------------------------------------------------
+// The core providers
+// ---------------------------------------------------------------------------
+
+TEST(UiCompleteProviders, CdOffersOnlyDirectories) {
+	fixture f;
+	const completion_result result = f.run("cd al");
+	EXPECT_EQ(fixture::texts(result), (std::vector<std::string>{"alpha"}));
+	EXPECT_EQ(result.source, provider_source::core);
+	ASSERT_FALSE(result.candidates.empty());
+	EXPECT_EQ(result.candidates[0].kind, pager_kind::directory);
+	// rmdir, pushd and zi too.
+	for (const char* line : {"rmdir al", "pushd al", "zi al"})
+		EXPECT_EQ(fixture::texts(f.run(line)), (std::vector<std::string>{"alpha"})) << line;
+}
+
+TEST(UiCompleteProviders, WithoutARegistryCdStillListsEverything) {
+	fixture f;
+	f.completer.set_providers(nullptr);
+	EXPECT_EQ(fixture::texts(f.run("cd al")), (std::vector<std::string>{"alpha", "alpha.txt"}));
+}
+
+TEST(UiCompleteProviders, CdpathAddsItsDirectoriesSubdirectories) {
+	fixture f;
+	f.shell.set("CDPATH", "/projects:.");
+	f.directories.directory("/projects/", "lesh");
+	f.directories.file("/projects/", "lesson.txt");
+	EXPECT_EQ(fixture::texts(f.run("cd le")), (std::vector<std::string>{"lesh"}));
+	// An absolute word does not look under CDPATH.
+	EXPECT_TRUE(fixture::texts(f.run("cd /le")).empty());
+}
+
+TEST(UiCompleteProviders, CdDashOffersTheDirectoryStack) {
+	fixture f;
+	f.shell.define(name_domain::directory_stack, {{"/src/lesh", ""}, {"/tmp", ""}});
+	f.shell.set("OLDPWD", "/home/u");
+	const completion_result result = f.run("cd -");
+	EXPECT_EQ(fixture::texts(result), (std::vector<std::string>{"-", "/src/lesh", "/tmp"}));
+	EXPECT_EQ(fixture::description_of(result, "/src/lesh"), "+1");
+	EXPECT_EQ(fixture::description_of(result, "/tmp"), "+2");
+	EXPECT_EQ(fixture::description_of(result, "-"), "/home/u");
+	// pushd takes the positions themselves.
+	const completion_result positions = f.run("pushd +");
+	EXPECT_EQ(fixture::texts(positions), (std::vector<std::string>{"+1", "+2"}));
+	EXPECT_EQ(fixture::description_of(positions, "+2"), "/tmp");
+}
+
+TEST(UiCompleteProviders, SourceOffersFiles) {
+	fixture f;
+	EXPECT_EQ(fixture::texts(f.run("source al")), (std::vector<std::string>{"alpha", "alpha.txt"}));
+	EXPECT_EQ(fixture::texts(f.run(". no")), (std::vector<std::string>{"notes.md"}));
+}
+
+TEST(UiCompleteProviders, KillOffersSignalsWithDescriptionsAndJobs) {
+	fixture f;
+	const completion_result signals = f.run("kill -TE");
+	EXPECT_EQ(fixture::texts(signals), (std::vector<std::string>{"-TERM"}));
+	EXPECT_EQ(fixture::description_of(signals, "-TERM"), "terminate");
+	ASSERT_FALSE(signals.candidates.empty());
+	EXPECT_EQ(signals.candidates[0].origin, static_cast<std::uint8_t>(pager_origin::option));
+	EXPECT_EQ(fixture::texts(f.run("kill -s HU")), (std::vector<std::string>{"HUP"}));
+
+	f.shell.define(name_domain::job, {{"4242", "background job"}});
+	const completion_result jobs = f.run("kill ");
+	EXPECT_EQ(fixture::texts(jobs), (std::vector<std::string>{"4242"}));
+	EXPECT_EQ(fixture::description_of(jobs, "4242"), "background job");
+	for (const char* line : {"fg ", "bg ", "wait ", "disown ", "jobs "})
+		EXPECT_EQ(fixture::texts(f.run(line)), (std::vector<std::string>{"4242"})) << line;
+}
+
+TEST(UiCompleteProviders, TheShellsTablesWithTheirValues) {
+	fixture f;
+	f.shell.define(name_domain::variable, {{"HOME", "/home/u"}, {"HISTFILE", "/h"}, {"PATH", "/bin"}});
+	f.shell.define(name_domain::alias, {{"ll", "ls -l"}});
+	f.shell.define(name_domain::function, {{"greet", ""}});
+	f.shell.define(name_domain::option, {{"autocd", "off"}, {"autopushd", "on"}});
+
+	const completion_result variables = f.run("unset H");
+	EXPECT_EQ(fixture::texts(variables), (std::vector<std::string>{"HISTFILE", "HOME"}));
+	EXPECT_EQ(fixture::description_of(variables, "HOME"), "/home/u");
+	ASSERT_FALSE(variables.candidates.empty());
+	EXPECT_EQ(variables.candidates[0].origin, static_cast<std::uint8_t>(pager_origin::variable));
+	for (const char* line : {"export H", "typeset H", "local H", "readonly H"})
+		EXPECT_EQ(fixture::texts(f.run(line)).size(), 2u) << line;
+	// `export NAME=va<Tab>` is a value, which the table passes on: no names.
+	EXPECT_EQ(f.run("export HOME=/h").source, provider_source::none);
+
+	const completion_result aliases = f.run("unalias l");
+	EXPECT_EQ(fixture::texts(aliases), (std::vector<std::string>{"ll"}));
+	EXPECT_EQ(fixture::description_of(aliases, "ll"), "ls -l");
+	EXPECT_EQ(fixture::texts(f.run("unfunction g")), (std::vector<std::string>{"greet"}));
+	EXPECT_EQ(fixture::texts(f.run("functions g")), (std::vector<std::string>{"greet"}));
+	const completion_result options = f.run("setopt autop");
+	EXPECT_EQ(fixture::texts(options), (std::vector<std::string>{"autopushd"}));
+	EXPECT_EQ(fixture::description_of(options, "autopushd"), "on");
+	EXPECT_EQ(fixture::texts(f.run("unsetopt autoc")), (std::vector<std::string>{"autocd"}));
+}
+
+TEST(UiCompleteProviders, BindkeyAndZleOfferWidgetsAndKeymaps) {
+	fixture f;
+	// A state's own registry: its actions, and the keymaps it owns.
+	state s;
+	registry& editor = context_of(s).actions();
+	f.providers.set_editor_registry(&editor);
+	const std::vector<std::string> widgets = fixture::texts(f.run("zle complete_w"));
+	EXPECT_TRUE(contains(widgets, "complete_word")) << widgets.size();
+	// `bindkey KEY WIDGET`: nothing for the key, widgets after it.
+	EXPECT_TRUE(fixture::texts(f.run("bindkey ")).empty());
+	EXPECT_TRUE(contains(fixture::texts(f.run("bindkey '^I' complete_w")), "complete_word"));
+	EXPECT_TRUE(contains(fixture::texts(f.run("bindkey -M ema")), "emacs"));
+}
+
+TEST(UiCompleteProviders, WrappersCompleteACommandThenDelegate) {
+	fixture f;
+	f.shell.set("PATH", "/bin");
+	f.directories.file("/bin", "git", true);
+	f.directories.file("/bin", "gzip", true);
+	EXPECT_EQ(fixture::texts(f.run("sudo g")), (std::vector<std::string>{"git", "gzip"}));
+	EXPECT_EQ(fixture::texts(f.run("sudo -u root g")), (std::vector<std::string>{"git", "gzip"}));
+	const completion_result delegated = f.run("sudo -u root git chec");
+	EXPECT_EQ(fixture::texts(delegated), (std::vector<std::string>{"checkout"}));
+	EXPECT_EQ(fixture::description_of(delegated, "checkout"), "switch branches or restore files");
+	EXPECT_EQ(fixture::texts(f.run("env FOO=1 kill -TE")), (std::vector<std::string>{"-TERM"}));
+	EXPECT_EQ(fixture::texts(f.run("nice -n 5 cd al")), (std::vector<std::string>{"alpha"}));
+	EXPECT_EQ(fixture::texts(f.run("time cd al")), (std::vector<std::string>{"alpha"}));
+	// A command nobody provides for, wrapped: its files.
+	EXPECT_EQ(fixture::texts(f.run("sudo gzip no")), (std::vector<std::string>{"notes.md"}));
+	for (const char* line : {"which g", "man g", "command g", "exec g"})
+		EXPECT_EQ(fixture::texts(f.run(line)), (std::vector<std::string>{"git", "gzip"})) << line;
+}
+
+TEST(UiCompleteProviders, SshAndScpOfferHostsFromTheConfigAndKnownHosts) {
+	lesh::testing::temp_path home;
+	std::filesystem::create_directories(home.file(".ssh"));
+	{
+		std::ofstream config{home.file(".ssh/config")};
+		config << "Host alpha beta\n  HostName 10.0.0.9\nhost *.internal\nHost=gamma\n";
+		std::ofstream known{home.file(".ssh/known_hosts")};
+		known << "delta,10.0.0.1 ssh-ed25519 AAAA\n[epsilon]:2222 ssh-rsa BBBB\n"
+		         "|1|hashed= ssh-rsa CCCC\n@cert-authority zeta ssh-rsa DDDD\n";
+	}
+	fixture f;
+	f.shell.set("HOME", home.dir());
+	const completion_result hosts = f.run("ssh ");
+	EXPECT_EQ(fixture::texts(hosts), (std::vector<std::string>{"10.0.0.1", "alpha", "beta", "delta",
+	                                                           "epsilon", "gamma", "zeta"}));
+	EXPECT_EQ(fixture::description_of(hosts, "alpha"), "host");
+	EXPECT_EQ(fixture::texts(f.run("ssh me@al")), (std::vector<std::string>{"me@alpha"}));
+	// scp: `host:` and the local files beside it.
+	const std::vector<std::string> copies = fixture::texts(f.run("scp al"));
+	EXPECT_EQ(copies, (std::vector<std::string>{"alpha", "alpha.txt", "alpha:"}));
+	EXPECT_TRUE(fixture::texts(f.run("scp alpha:/e")).empty()) << "a remote path is the remote's";
+}
+
+TEST(UiCompleteProviders, GitOffersSubcommandsBranchesAndRemotes) {
+	lesh::testing::temp_path repo;
+	std::filesystem::create_directories(repo.file(".git/refs/heads/feature"));
+	std::filesystem::create_directories(repo.file(".git/refs/remotes/origin"));
+	std::filesystem::create_directories(repo.file("sub/dir"));
+	std::ofstream{repo.file(".git/refs/heads/main")} << "0\n";
+	std::ofstream{repo.file(".git/refs/heads/feature/x")} << "0\n";
+	std::ofstream{repo.file(".git/refs/remotes/origin/main")} << "0\n";
+	std::ofstream{repo.file(".git/refs/remotes/origin/HEAD")} << "ref: x\n";
+	std::ofstream{repo.file(".git/packed-refs")}
+		<< "# pack-refs with: peeled\n1111 refs/heads/old\n2222 refs/tags/v1\n^3333\n";
+	std::ofstream{repo.file(".git/config")}
+		<< "[core]\n\tbare = false\n[remote \"origin\"]\n\turl = x\n[remote \"fork\"]\n";
+
+	fixture f;
+	f.shell.set("PWD", repo.file("sub/dir"));
+	const completion_result subcommands = f.run("git ch");
+	EXPECT_EQ(fixture::texts(subcommands), (std::vector<std::string>{"checkout", "cherry-pick"}));
+	EXPECT_EQ(fixture::description_of(subcommands, "cherry-pick"),
+	          "apply the changes of existing commits");
+	const completion_result branches = f.run("git switch ");
+	EXPECT_EQ(fixture::texts(branches),
+	          (std::vector<std::string>{"feature/x", "main", "old", "origin/main"}));
+	ASSERT_FALSE(branches.candidates.empty());
+	EXPECT_EQ(branches.candidates[0].origin, static_cast<std::uint8_t>(pager_origin::branch));
+	// A branch with a slash replaces only what follows the slash.
+	EXPECT_EQ(fixture::texts(f.run("git switch feature/")), (std::vector<std::string>{"x"}));
+	EXPECT_EQ(fixture::texts(f.run("git push ")), (std::vector<std::string>{"fork", "origin"}));
+	EXPECT_EQ(fixture::texts(f.run("git push origin ma")), (std::vector<std::string>{"main"}));
+	EXPECT_EQ(fixture::texts(f.run("git -C . sw")), (std::vector<std::string>{"switch"}));
+	// Outside a repository: the subcommands still, and no branches.
+	f.shell.set("PWD", "/");
+	EXPECT_TRUE(fixture::texts(f.run("git branch ")).empty());
+}
+
+// ---------------------------------------------------------------------------
+// fish's files
+// ---------------------------------------------------------------------------
+
+TEST(UiCompleteFish, TheReaderKeepsWhatNeedsNoFishAndCountsTheRest) {
+	std::ifstream in{fixtures() + "/mytool.fish"};
+	const std::string source{std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}};
+	fish_spec spec;
+	parse_fish_completions("mytool", source, spec);
+	EXPECT_EQ(spec.lines, 13u);
+	EXPECT_EQ(spec.unsupported, 4u) << "the condition, two expansions, another command";
+	std::vector<std::string> longs;
+	for (const fish_spec::option& one : spec.options)
+		longs.emplace_back(spec.view(one.long_name));
+	EXPECT_EQ(longs, (std::vector<std::string>{"help", "verbose", "", "color", "output", "level",
+	                                           "dry-run", "profile"}));
+	EXPECT_EQ(spec.view(spec.options[0].short_name), "h");
+	EXPECT_EQ(spec.view(spec.options[0].description), "Print help");
+	EXPECT_EQ(spec.view(spec.options[2].old_name), "fast");
+	EXPECT_TRUE(spec.options[3].takes_value);
+	EXPECT_TRUE(spec.options[3].no_files);
+	EXPECT_TRUE(spec.options[4].takes_value);
+	EXPECT_FALSE(spec.options[4].no_files);
+	EXPECT_TRUE(spec.no_files);
+	std::vector<std::string> operands;
+	for (const fish_spec::argument& one : spec.arguments)
+		if (one.option < 0)
+			operands.push_back(std::string{spec.view(one.label)} + "=" + std::string{spec.view(one.description)});
+	EXPECT_EQ(operands, (std::vector<std::string>{"start=Start the service", "stop=Stop it",
+	                                              "status=Show the state"}));
+}
+
+TEST(UiCompleteFish, OptionsValuesAndOperandsWithDescriptions) {
+	fixture f;
+	const completion_result longs = f.run("mytool --co");
+	EXPECT_EQ(fixture::texts(longs), (std::vector<std::string>{"--color"}));
+	EXPECT_EQ(fixture::description_of(longs, "--color"), "When to colour");
+	EXPECT_EQ(longs.source, provider_source::fish);
+	EXPECT_EQ(fixture::texts(f.run("mytool -")).size(), 11u)
+		<< "7 long, 3 short, 1 old";
+	EXPECT_EQ(fixture::texts(f.run("mytool -fa")), (std::vector<std::string>{"-fast"}));
+	EXPECT_EQ(fixture::texts(f.run("mytool --color ")),
+	          (std::vector<std::string>{"always", "auto", "never"}));
+	EXPECT_EQ(fixture::texts(f.run("mytool --level ")), (std::vector<std::string>{"1", "2", "3"}));
+	// `-r` without `-x`: the option's value is a file.
+	EXPECT_EQ(fixture::texts(f.run("mytool -o no")), (std::vector<std::string>{"notes.md"}));
+	// The operands, and no files: the spec said `-f`.
+	const completion_result operands = f.run("mytool st");
+	EXPECT_EQ(fixture::texts(operands), (std::vector<std::string>{"start", "status", "stop"}));
+	EXPECT_EQ(fixture::description_of(operands, "stop"), "Stop it");
+}
+
+TEST(UiCompleteFish, AFileWhoseEveryLineNeedsFishPassesTheQuestionOn) {
+	fixture f;
+	EXPECT_EQ(fixture::texts(f.run("onlycond al")), (std::vector<std::string>{"alpha", "alpha.txt"}));
+	EXPECT_EQ(f.run("onlycond al").source, provider_source::none);
+}
+
+TEST(UiCompleteFish, ASpecIsParsedOncePerCommandAndAMissIsRemembered) {
+	fixture f;
+	fish_completions& fish = *f.providers.fish();
+	(void)f.run("mytool --co");
+	(void)f.run("mytool --he");
+	(void)f.run("mytool ");
+	EXPECT_EQ(fish.parses(), 1u);
+	(void)f.run("nosuchtool a");
+	(void)f.run("nosuchtool b");
+	EXPECT_EQ(fish.parses(), 1u);
+}
+
+TEST(UiCompleteFish, AChangedDirectoryIsSeenAtTheNextCommandBoundary) {
+	lesh::testing::temp_path dir;
+	fixture f{{dir.dir()}};
+	EXPECT_EQ(f.run("latecomer x").source, provider_source::none);
+	// The watch is opened on the first look; the directory changes after it.
+	std::ofstream{dir.file("latecomer.fish")} << "complete -c latecomer -f -a 'xray'\n";
+	EXPECT_EQ(f.run("latecomer x").source, provider_source::none) << "a miss is remembered";
+	f.providers.command_boundary();
+	EXPECT_EQ(fixture::texts(f.run("latecomer x")), (std::vector<std::string>{"xray"}));
+}
+
+// ---------------------------------------------------------------------------
+// Priority
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// A user provider that offers one fixed word, or passes.
+struct fixed_user {
+	std::string word;
+	bool answer = true;
+	int calls = 0;
+
+	static bool call(void* call, void* self_) {
+		auto& self = *static_cast<fixed_user*>(self_);
+		++self.calls;
+		if (!self.answer)
+			return false;
+		static_cast<provider_call*>(call)->sink->add(self.word, pager_kind::word, "from the user");
+		return true;
+	}
+};
+
+} // namespace
+
+TEST(UiCompleteProviderPriority, UserThenCoreThenFishThenTheFallback) {
+	fixture f;
+	// The core answers `kill`, though a fish file exists for it.
+	EXPECT_FALSE(contains(fixture::texts(f.run("kill --fr")), "--from-fish"));
+	EXPECT_EQ(f.run("kill -TE").source, provider_source::core);
+
+	// A user provider outranks the core...
+	fixed_user mine{"alphabet"};
+	f.providers.set_user("cd", &fixed_user::call, &mine);
+	const completion_result user = f.run("cd al");
+	EXPECT_EQ(fixture::texts(user), (std::vector<std::string>{"alphabet"}));
+	EXPECT_EQ(user.source, provider_source::user);
+	EXPECT_EQ(fixture::description_of(user, "alphabet"), "from the user");
+	// ...and passing hands the question back to it.
+	mine.answer = false;
+	EXPECT_EQ(fixture::texts(f.run("cd al")), (std::vector<std::string>{"alpha"}));
+	f.providers.set_user("cd", nullptr, nullptr);
+	EXPECT_FALSE(f.providers.has_user("cd"));
+
+	// The fallback answers a command nobody else does, and never one fish does.
+	fixed_user fallback{"anything"};
+	f.providers.set_user("*", &fixed_user::call, &fallback);
+	const completion_result last = f.run("unknowntool a");
+	EXPECT_EQ(fixture::texts(last), (std::vector<std::string>{"anything"}));
+	EXPECT_EQ(last.source, provider_source::fallback);
+	EXPECT_EQ(f.run("mytool st").source, provider_source::fish);
+	EXPECT_EQ(fallback.calls, 1);
+}
+
+TEST(UiCompleteProviderPriority, ACommandWithNoProviderGetsThePathsItAlwaysGot) {
+	fixture f{{}};
+	const completion_result result = f.run("ls al");
+	EXPECT_EQ(fixture::texts(result), (std::vector<std::string>{"alpha", "alpha.txt"}));
+	EXPECT_EQ(result.source, provider_source::none);
+	EXPECT_TRUE(result.descriptions.empty());
+	// And a redirection's target is a file whatever the command.
+	EXPECT_EQ(fixture::texts(f.run("cd > al")), (std::vector<std::string>{"alpha", "alpha.txt"}));
+}
+
+// ---------------------------------------------------------------------------
+// Descriptions reach the pager and the popup's rows
+// ---------------------------------------------------------------------------
+
+namespace {
+
+struct editor_fixture {
+	fixture f;
+	registry reg;
+	loop_harness loop{reg};
+	editor_host host{&f.shell, &f.completer};
+
+	editor_fixture() {
+		register_builtin_actions(reg);
+		register_pager_actions(reg);
+		reg.host = &host;
+		reg.completion.menu = complete_menu::popup;
+	}
+
+	state tab(std::string_view text) {
+		state s;
+		s.buffer.replace(s.buffer.begin_position(), s.buffer.begin_position(), text);
+		s.cursor = s.buffer.end_position();
+		s.gen.bump();
+		s.columns = 60;
+		s.rows = 20;
+		EXPECT_EQ(loop.invoke(s, "complete_word", invocation{}).status, LESH_OK);
+		return s;
+	}
+};
+
+std::string screen_text(const state& s) {
+	cluster_pool pool;
+	layout made;
+	layout_input in = input_for(s, "$ ");
+	lay_out(pool, in, made);
+	std::string out;
+	for (std::uint16_t row = 0; row < made.screen.rows(); ++row) {
+		for (std::uint16_t column = 0; column < made.screen.columns(); ++column) {
+			const cell& one = made.screen.at(row, column);
+			if (!one.glyph.is_continuation())
+				out.append(pool.cluster_of(one.glyph));
+		}
+		out.push_back('\n');
+	}
+	return out;
+}
+
+} // namespace
+
+TEST(UiCompleteProviderDescriptions, TheyReachThePagerAndThePopupsDetailColumn) {
+	editor_fixture e;
+	const state s = e.tab("kill -S");
+	ASSERT_TRUE(s.pager.open);
+	ASSERT_EQ(s.pager.candidates.size(), 3u);
+	const pager_candidate& segv = s.pager.candidates[0];
+	EXPECT_EQ(std::string_view(segv.text), "-SEGV");
+	EXPECT_EQ(std::string_view(s.pager.descriptions).substr(segv.description_at, segv.description_length),
+	          "segmentation fault");
+	const std::string screen = screen_text(s);
+	EXPECT_NE(screen.find("segmentation fault"), std::string::npos) << screen;
+	EXPECT_NE(screen.find("stop, cannot be caught"), std::string::npos) << screen;
+}
+
+TEST(UiCompleteProviderDescriptions, ATrioAnswerCarriesNone) {
+	editor_fixture e;
+	const state s = e.tab("ls ");
+	ASSERT_TRUE(s.pager.open);
+	EXPECT_TRUE(s.pager.descriptions.empty());
+	for (const pager_candidate& one : s.pager.candidates)
+		EXPECT_EQ(one.description_length, 0u);
+}
+
+// ---------------------------------------------------------------------------
+// lesh.complete.provider
+// ---------------------------------------------------------------------------
+
+namespace {
+
+class lua_providers : public ::testing::Test {
+protected:
+	lesh::testing::temp_path dir;
+	lesh::tl::buffer_pool pool{1024 * 64};
+	lesh::runtime::shell_state shell;
+	lesh::runtime::tree_walking_executor executor{pool, shell};
+	fixture f;
+	lesh::lua::complete_abi abi = make_complete_abi(f.providers);
+	lesh::lua::runtime lua{shell, executor,
+	                       lesh::lua::locations{dir.file("config/lesh"), dir.file("cache/luac")}};
+
+	void SetUp() override {
+		lua.set_reporting(false);
+		lua.attach_completion(&abi);
+	}
+
+	bool run(std::string_view code) { return lua.run_string(code, "t"); }
+};
+
+} // namespace
+
+using LuaCompleteProvider = lua_providers;
+
+TEST_F(LuaCompleteProvider, AFunctionAnswersWithLabelsDescriptionsAndKinds) {
+	ASSERT_TRUE(run(R"(
+		lesh.complete.provider("deploy", function(ctx)
+			seen = ctx.command .. ":" .. ctx.current .. ":" .. ctx.prefix .. ":" .. ctx.context
+				.. ":" .. #ctx.words
+			return { "staging", { "production", "the real one" }, { label = "--dry", kind = "option" } }
+		end)
+	)")) << lua.last_error();
+	const completion_result result = f.run("deploy pr");
+	EXPECT_EQ(fixture::texts(result), (std::vector<std::string>{"production"}));
+	EXPECT_EQ(fixture::description_of(result, "production"), "the real one");
+	EXPECT_EQ(result.source, provider_source::user);
+	ASSERT_TRUE(run("assert(seen == 'deploy:2:pr:argument:2', seen)")) << lua.last_error();
+	const completion_result option = f.run("deploy --d");
+	ASSERT_EQ(option.candidates.size(), 1u);
+	EXPECT_EQ(option.candidates[0].origin, static_cast<std::uint8_t>(pager_origin::option));
+}
+
+TEST_F(LuaCompleteProvider, ATableIsTheDeclarativeForm) {
+	ASSERT_TRUE(run(R"(
+		lesh.complete.provider("mytask", {
+			options = { ["--force"] = "overwrite", { "-v", "verbose" }, "--quiet" },
+			args = { "build", { "test", "run the tests" } },
+		})
+		lesh.complete.provider("mydirs", { args = "dirs" })
+	)")) << lua.last_error();
+	const completion_result options = f.run("mytask --");
+	EXPECT_EQ(fixture::texts(options), (std::vector<std::string>{"--force", "--quiet"}));
+	EXPECT_EQ(fixture::description_of(options, "--force"), "overwrite");
+	EXPECT_EQ(fixture::texts(f.run("mytask -v")), (std::vector<std::string>{"-v"}));
+	EXPECT_EQ(fixture::description_of(f.run("mytask t"), "test"), "run the tests");
+	EXPECT_EQ(fixture::texts(f.run("mydirs al")), (std::vector<std::string>{"alpha"}));
+}
+
+TEST_F(LuaCompleteProvider, NilPassesAndTheHandleClosesIt) {
+	ASSERT_TRUE(run(R"(
+		h = lesh.complete.provider("cd", function(ctx)
+			if ctx.prefix == "x" then return { "xylophone", files = true } end
+			return nil
+		end)
+	)")) << lua.last_error();
+	EXPECT_EQ(fixture::texts(f.run("cd al")), (std::vector<std::string>{"alpha"})) << "the core's";
+	EXPECT_EQ(fixture::texts(f.run("cd x")), (std::vector<std::string>{"xylophone"}));
+	ASSERT_TRUE(run("assert(h:alive()); h:close(); assert(not h:alive())")) << lua.last_error();
+	EXPECT_FALSE(f.providers.has_user("cd"));
+	EXPECT_TRUE(fixture::texts(f.run("cd x")).empty());
+}
+
+TEST_F(LuaCompleteProvider, ARegistrationAgainReplacesTheFirstAndItsHandle) {
+	ASSERT_TRUE(run(R"(
+		a = lesh.complete.provider("tool", { args = { "one" } })
+		b = lesh.complete.provider("tool", { args = { "two" } })
+		assert(not a:alive() and b:alive())
+		a:close()
+	)")) << lua.last_error();
+	EXPECT_EQ(fixture::texts(f.run("tool ")), (std::vector<std::string>{"two"}));
+}
+
+TEST_F(LuaCompleteProvider, AProviderMayNotForkAndAnErrorPasses) {
+	ASSERT_TRUE(run(R"(
+		lesh.complete.provider("forky", function() lesh.run({ "true" }) return { "never" } end)
+		lesh.complete.provider("*", function(ctx) return { "fallback-" .. ctx.command } end)
+	)")) << lua.last_error();
+	::testing::internal::CaptureStderr();
+	const completion_result result = f.run("forky ");
+	const std::string said = ::testing::internal::GetCapturedStderr();
+	EXPECT_NE(said.find("not available"), std::string::npos) << said;
+	EXPECT_EQ(fixture::texts(result), (std::vector<std::string>{"fallback-forky"}));
+	EXPECT_EQ(result.source, provider_source::fallback);
+	// Reported once.
+	::testing::internal::CaptureStderr();
+	(void)f.run("forky ");
+	EXPECT_TRUE(::testing::internal::GetCapturedStderr().empty());
+}
+
+TEST_F(LuaCompleteProvider, MistakesRaiseAtTheUsersLine) {
+	EXPECT_FALSE(run("lesh.complete.provider('a/b', function() end)"));
+	EXPECT_NE(lua.last_error().find("not a command name"), std::string::npos) << lua.last_error();
+	EXPECT_FALSE(run("lesh.complete.provider('t', 42)"));
+	EXPECT_NE(lua.last_error().find("expected a function or a table"), std::string::npos);
+	EXPECT_FALSE(run("lesh.complete.provider('t', { argz = {} })"));
+	EXPECT_NE(lua.last_error().find("unknown field 'argz'"), std::string::npos) << lua.last_error();
+	EXPECT_FALSE(run("lesh.complete.provider('t', { args = 'filez' })"));
+}
+
+TEST(LuaCompleteProviderDetached, WithNoRegistryItAnswersNoLineEditor) {
+	lesh::testing::temp_path dir;
+	lesh::tl::buffer_pool pool{1024 * 64};
+	lesh::runtime::shell_state shell;
+	lesh::runtime::tree_walking_executor executor{pool, shell};
+	lesh::lua::runtime lua{shell, executor,
+	                       lesh::lua::locations{dir.file("config/lesh"), dir.file("cache/luac")}};
+	lua.set_reporting(false);
+	ASSERT_TRUE(lua.run_string(R"(
+		local h, err = lesh.complete.provider("x", { args = { "y" } })
+		assert(h == nil and err == "no line editor", tostring(err))
+	)", "t")) << lua.last_error();
+}
