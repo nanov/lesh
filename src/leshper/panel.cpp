@@ -1331,14 +1331,38 @@ struct painter {
 		write(area.row, last_column, g.top_right.pick(ascii), pen);
 		write(last_row, area.column, g.bottom_left.pick(ascii), pen);
 		write(last_row, last_column, g.bottom_right.pick(ascii), pen);
-		for (std::uint16_t c = static_cast<std::uint16_t>(area.column + 1); c < last_column; ++c) {
-			write(area.row, c, g.top.pick(ascii), pen);
-			write(last_row, c, g.bottom.pick(ascii), pen);
-		}
-		for (std::uint16_t r = static_cast<std::uint16_t>(area.row + 1); r < last_row; ++r) {
-			write(r, area.column, g.left.pick(ascii), pen);
-			write(r, last_column, g.right.pick(ascii), pen);
-		}
+		// AN EDGE IS ONE GLYPH REPEATED (#381 follow-up: the popup's default box
+		// is drawn every key): segmented, measured and interned once, then the
+		// cell copied along the edge - when it is one column wide and the whole
+		// edge is inside the clip. Otherwise each cell is written.
+		const rect& clip = clips.top();
+		const auto edge = [&](std::uint16_t row, std::uint16_t column, std::uint16_t count, bool across,
+		                      std::string_view glyph) {
+			if (count == 0)
+				return;
+			write(row, column, glyph, pen);
+			const auto end_row = static_cast<std::uint16_t>(across ? row + 1 : row + count);
+			const auto end_column = static_cast<std::uint16_t>(across ? column + count : column + 1);
+			const bool inside = row >= clip.row && end_row <= clip.bottom() && column >= clip.column
+			                    && end_column <= clip.right() && end_column <= into.columns()
+			                    && end_row <= into.rows();
+			const cell first = into.at(row, column);
+			if (!inside || first.width != 1) {
+				for (std::uint16_t i = 1; i < count; ++i)
+					write(across ? row : static_cast<std::uint16_t>(row + i),
+					      across ? static_cast<std::uint16_t>(column + i) : column, glyph, pen);
+				return;
+			}
+			for (std::uint16_t i = 1; i < count; ++i)
+				into.at(across ? row : static_cast<std::uint16_t>(row + i),
+				        across ? static_cast<std::uint16_t>(column + i) : column) = first;
+		};
+		const auto inner_columns = static_cast<std::uint16_t>(area.columns - 2);
+		const auto inner_rows = static_cast<std::uint16_t>(area.rows - 2);
+		edge(area.row, static_cast<std::uint16_t>(area.column + 1), inner_columns, true, g.top.pick(ascii));
+		edge(last_row, static_cast<std::uint16_t>(area.column + 1), inner_columns, true, g.bottom.pick(ascii));
+		edge(static_cast<std::uint16_t>(area.row + 1), area.column, inner_rows, false, g.left.pick(ascii));
+		edge(static_cast<std::uint16_t>(area.row + 1), last_column, inner_rows, false, g.right.pick(ascii));
 	}
 
 	// The text of a slot, into `scratch` when it has to be made.
