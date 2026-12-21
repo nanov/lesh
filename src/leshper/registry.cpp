@@ -502,6 +502,8 @@ static_assert(static_cast<std::uint32_t>(lesh::leshper::pager_origin::builtin) =
 static_assert(static_cast<std::uint32_t>(lesh::leshper::pager_origin::function) == LESH_PAGER_ORIGIN_FUNCTION);
 static_assert(static_cast<std::uint32_t>(lesh::leshper::pager_origin::alias) == LESH_PAGER_ORIGIN_ALIAS);
 static_assert(static_cast<std::uint32_t>(lesh::leshper::pager_origin::variable) == LESH_PAGER_ORIGIN_VARIABLE);
+static_assert(static_cast<std::uint32_t>(lesh::leshper::pager_origin::option) == LESH_PAGER_ORIGIN_OPTION);
+static_assert(static_cast<std::uint32_t>(lesh::leshper::pager_origin::branch) == LESH_PAGER_ORIGIN_BRANCH);
 
 // The keymap `commit` pushes and `close` pops, by the ONE name that is its
 // identity (#117 decision 3). Reached through keymap.h rather than spelled again
@@ -515,7 +517,7 @@ constexpr std::string_view pager_keymap_name = lesh::leshper::keymap_registry::p
 bool kind_is_known(std::uint32_t kind) noexcept {
 	return (kind & 0xFFu) <= LESH_PAGER_FILE
 	       && ((kind >> LESH_PAGER_GROUP_SHIFT) & 0xFFu) <= LESH_PAGER_GROUP_FILES
-	       && (kind >> LESH_PAGER_ORIGIN_SHIFT) <= LESH_PAGER_ORIGIN_VARIABLE;
+	       && (kind >> LESH_PAGER_ORIGIN_SHIFT) <= LESH_PAGER_ORIGIN_BRANCH;
 }
 
 // The grid the CURRENT terminal size implies. The row question a binding cannot

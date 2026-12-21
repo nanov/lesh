@@ -1453,6 +1453,8 @@ int32_t lesh_last_change_replayable(lesh_editor* editor, int32_t* out);
 #define LESH_PAGER_ORIGIN_FUNCTION 3u
 #define LESH_PAGER_ORIGIN_ALIAS 4u
 #define LESH_PAGER_ORIGIN_VARIABLE 5u
+#define LESH_PAGER_ORIGIN_OPTION 6u    /* an option of the command (#308) */
+#define LESH_PAGER_ORIGIN_BRANCH 7u    /* a git branch or remote (#308) */
 
 /* What `lesh_pager_commit` did. */
 #define LESH_PAGER_NOTHING 0u   /* no candidates; nothing changed */

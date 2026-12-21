@@ -467,6 +467,8 @@ enum class pager_origin : std::uint8_t {
 	function = 3,
 	alias = 4,
 	variable = 5,
+	option = 6,    // an option of the command being completed (#308)
+	branch = 7,    // a git branch or remote (#308)
 };
 
 // The pager's whole state (F-28: candidates, selection, scroll).
