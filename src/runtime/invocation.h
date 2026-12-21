@@ -2,7 +2,9 @@
 
 #include "runtime/shell_state.h"
 
+#include <array>
 #include <cstdint>
+#include <string_view>
 #include <optional>
 #include <utility>
 #include "leshtl/vector.h"
@@ -84,5 +86,15 @@ struct invocation {
 };
 
 [[nodiscard]] invocation parse_invocation(int argc, char** argv);
+
+// THE INTERACTIVE DEFAULTS (#415): what an interactive shell in the lesh
+// preset turns on before init.lua and the rc run, which may turn any of them
+// off. A script, `-c` and the other presets keep zsh's defaults, all off.
+inline constexpr std::array<std::string_view, 4> kInteractiveDefaults = {
+	"autocd", "autopushd", "pushdignoredups", "pushdminus"};
+// Turns each on, except one `named` (the command line's zsh options) already
+// set either way.
+void apply_interactive_defaults(shell_state& state,
+                                const lesh::tl::vector<std::pair<uint16_t, bool>>& named);
 
 } // namespace lesh::runtime
