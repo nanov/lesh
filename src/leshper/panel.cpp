@@ -1025,7 +1025,8 @@ float_placement place_float(const panel_config& config, std::uint16_t content_ro
 
 popup_placement place_popup(std::uint16_t height, std::uint16_t width, std::uint16_t anchor_row,
                             int left, std::uint16_t frame_rows, std::uint16_t frame_top,
-                            std::uint16_t terminal_rows, std::uint16_t terminal_columns) noexcept {
+                            std::uint16_t terminal_rows, std::uint16_t terminal_columns,
+                            popup_side side) noexcept {
 	popup_placement out;
 	if (height == 0 || width == 0 || terminal_rows == 0 || terminal_columns == 0)
 		return out;
@@ -1053,6 +1054,22 @@ popup_placement place_popup(std::uint16_t height, std::uint16_t width, std::uint
 		out.grow = bottom > frame_rows ? static_cast<std::uint16_t>(bottom - frame_rows) : 0;
 		return out;
 	};
+
+	// BELOW, THE DEFAULT (owner, 2026-12-21). Never more rows than fit under
+	// the word with the frame scrolled to the screen's top.
+	if (side == popup_side::below) {
+		const int most = static_cast<int>(terminal_rows) - below_top;
+		if (most < 1)
+			return popup_placement{};
+		int rows = std::min<int>(height, most);
+		if (frame_top != no_frame_top && frame_top < terminal_rows) {
+			// The free rows, and at least the floor: the shortfall scrolls.
+			const int free_below = static_cast<int>(terminal_rows) - frame_top - below_top;
+			const int floor = std::min<int>(height, popup_min_rows);
+			rows = std::min(rows, std::max(free_below, floor));
+		}
+		return put_below(rows);
+	}
 
 	// THE SCREEN ROW KNOWN (B3 as the owner settled it, B15): by the space on
 	// each side of the word, on screen.
@@ -1264,15 +1281,20 @@ struct painter {
 	// `text` in `[column, column + room)`, aligned, its spans in the match pen.
 	void cell_text(std::uint16_t row, std::uint16_t column, std::uint16_t room,
 	               std::string_view text, const panel_span* spans, std::size_t span_count,
-	               panel_align align, const style& pen, const style* newline = nullptr) {
+	               panel_align align, const style& pen, const style* newline = nullptr,
+	               bool ellipsis = false) {
 		if (room == 0)
 			return;
 		int start = column;
-		// Measured only to align: left needs no width.
-		if (align != panel_align::left) {
-			const int wide = width_of(text, width());
-			if (wide < room)
-				start += align == panel_align::right ? room - wide : (room - wide) / 2;
+		// Measured only to align, or to know a cut: left needs no width.
+		const int wide = align != panel_align::left || ellipsis ? width_of(text, width()) : 0;
+		if (align != panel_align::left && wide < room)
+			start += align == panel_align::right ? room - wide : (room - wide) / 2;
+		// A CUT CELL ENDS IN AN ELLIPSIS: the text gets one cell less and the
+		// last cell says there was more.
+		if (ellipsis && wide > room && room >= 2) {
+			write(row, static_cast<std::uint16_t>(column + room - 1), paint.ascii ? "." : "…", pen);
+			--room;
 		}
 		if (!clips.push(rect{row, column, 1, room}))
 			return;
@@ -1501,7 +1523,9 @@ struct painter {
 					natural[c] = std::max(natural[c], clamp_u16(width_of(one->text, width())));
 		}
 		const int content = static_cast<int>(body.columns) - prefix;
-		const int gutters = static_cast<int>(count) - 1;
+		int gutters = 0;
+		for (std::size_t c = 0; c + 1 < count; ++c)
+			gutters += columns == nullptr ? 1 : columns[c].gap;
 		distribute(sizes.data(), natural.data(), flex.data(), count, body.columns,
 		           clamp_u16(content - gutters), widths.data());
 
@@ -1539,8 +1563,8 @@ struct painter {
 			if (kind_width != 0) {
 				const auto kind = static_cast<panel_item_kind>(
 					row.kind < panel_item_kind_count ? row.kind : 0);
-				write(line, at, chrome.kinds[static_cast<std::size_t>(kind)].pick(paint.ascii),
-				      on(kind_role(kind), row_pen));
+				const kind_glyphs& kinds = paint.kinds == nullptr ? default_kind_glyphs() : *paint.kinds;
+				write(line, at, kinds.glyph(kind).pick(paint.ascii), on(kind_role(kind), row_pen));
 				at = static_cast<std::uint16_t>(at + kind_width);
 			}
 			for (std::size_t c = 0; c < count; ++c) {
@@ -1557,9 +1581,10 @@ struct painter {
 					if (!is_selected)
 						newline.attrs = newline.attrs | attribute::dim;
 					cell_text(line, at, widths[c], one->text, window->spans_of(*one), one->span_count,
-					          align, pen, node.one_line ? &newline : nullptr);
+					          align, pen, node.one_line ? &newline : nullptr,
+					          columns != nullptr && columns[c].ellipsis);
 				}
-				at = clamp_u16(at + widths[c] + 1);
+				at = clamp_u16(at + widths[c] + (columns == nullptr ? 1 : columns[c].gap));
 			}
 		}
 
@@ -1569,14 +1594,33 @@ struct painter {
 			const std::size_t visible = body.rows;
 			const std::size_t thumb = std::max<std::size_t>(1, visible * visible / total);
 			const std::size_t travel = visible - std::min(thumb, visible);
+			// Rounded, so a list scrolled part of the way shows the thumb moved.
 			const std::size_t top =
-				total > visible ? std::min(travel, window->first * travel / (total - visible)) : 0;
+				total > visible
+					? std::min(travel, (2 * window->first * travel + (total - visible)) / (2 * (total - visible)))
+					: 0;
+			// Each glyph is measured and interned once: a later row of the same
+			// glyph copies the first one's cell (a one-column cell inside the
+			// clip), which is what keeps the bar off the popup's per-key cost.
+			int drawn[2] = {-1, -1};   // track, thumb: the row each was first written on
+			const rect& clip = clips.top();
+			const style track_pen = on(panel_role::scrollbar, base());
+			const style thumb_pen = on(panel_role::scrollbar_thumb, base());
 			for (std::size_t r = 0; r < visible; ++r) {
 				const bool on_thumb = r >= top && r < top + thumb;
 				const auto line = static_cast<std::uint16_t>(
 					node.bottom ? body.row + body.rows - 1 - r : body.row + r);
+				int& first = drawn[on_thumb ? 1 : 0];
+				const bool inside = line >= clip.row && line < clip.bottom() && column >= clip.column
+				                    && column < clip.right() && column < into.columns();
+				if (first >= 0 && inside) {
+					into.at(line, column) = into.at(static_cast<std::uint16_t>(first), column);
+					continue;
+				}
 				write(line, column, on_thumb ? chrome.thumb.pick(paint.ascii) : chrome.track.pick(paint.ascii),
-				      on(on_thumb ? panel_role::scrollbar_thumb : panel_role::scrollbar, base()));
+				      on_thumb ? thumb_pen : track_pen);
+				if (inside && into.at(line, column).width == 1)
+					first = line;
 			}
 		}
 	}
@@ -1630,19 +1674,9 @@ struct painter {
 			}
 			std::size_t at = 0;
 			do {
-				// The clusters that fit this line.
-				std::size_t end = at;
-				int used = 0;
-				while (end < all.size()) {
-					const std::size_t next = grapheme::next_boundary(all, end);
-					const int one_width = grapheme::cluster_width(all.substr(end, next - end), width());
-					if (used + one_width > area.columns && end > at)
-						break;
-					used += one_width;
-					end = next;
-				}
-				write(line++, area.column, all.substr(at, end - at), pen);
-				at = end;
+				const wrap_cut cut = wrap_line(all, at, area.columns, width(), node.wrap_words);
+				write(line++, area.column, all.substr(at, cut.end - at), pen);
+				at = cut.next;
 			} while (at < all.size() && line < area.bottom());
 		}
 	}
@@ -1962,6 +1996,31 @@ void paint_plain_list(surface& into, cluster_pool& pool, const panel_paint& pain
 }
 
 } // namespace
+
+wrap_cut wrap_line(std::string_view text, std::size_t at, int columns,
+                   const grapheme::width_policy& policy, bool words) {
+	std::size_t end = at;
+	std::size_t space = std::string_view::npos;
+	int used = 0;
+	while (end < text.size()) {
+		const std::size_t next = grapheme::next_boundary(text, end);
+		const int one = grapheme::cluster_width(text.substr(end, next - end), policy);
+		if (used + one > columns && end > at)
+			break;
+		if (text[end] == ' ')
+			space = end;
+		used += one;
+		end = next;
+	}
+	if (end < text.size() && words) {
+		// The break falls on a space: the line ends there and the next skips it.
+		if (text[end] == ' ')
+			return wrap_cut{end, end + 1};
+		if (space != std::string_view::npos && space > at)
+			return wrap_cut{space, space + 1};
+	}
+	return wrap_cut{end, end};
+}
 
 panel_size measure_panel(const panel_paint& paint, std::uint16_t max_columns) {
 	panel_size out;

@@ -324,12 +324,49 @@ load: no Lua runs and no variable is looked up while completing.
 |---|---|---|---|
 | `case` | `"sensitive"`, `"insensitive"`, `"smart"` | `"smart"` | How typed letters match names. `smart` ignores case until the typed text holds an uppercase letter, zsh's `matcher-list 'm:{a-z}={A-Z}'`. Only ASCII letters fold. When a match ignored case, a Tab that inserts the candidates' agreement writes it in their case: `cd do` Tab over `Documents` and `Downloads` gives `cd Do`. |
 | `fuzzy` | `true`, `false` | `true` | When no name starts with the typed text, offer names that contain it, and when none do, names that contain its letters in order (`gco` finds `git-checkout`). fish's fallback order. A Tab whose prefix matches never runs the fallbacks. |
-| `menu` | `"select"` (or `"below"`), `"cycle"`, `"list"`, `"popup"` | `"select"` | What an ambiguous Tab opens. `select` is a navigable menu on the first entry: Tab and the arrows move, Enter takes the entry (zsh's `menu select`). `cycle` writes each entry into the line as Tab moves to it, and Enter adds the trailer (zsh's `menu_complete`). `list` shows the candidates with nothing selected; the next key closes the list and then does what it does on the line, so Enter runs the line and Tab lists again (bash). These three draw the menu below the line. `popup` draws a small list at the start of the word being completed instead: a kind letter (`c` command, `v` variable, `d` directory, `f` file, `x` executable, `l` link), the name with the matched letters highlighted, and a dim detail (`builtin`, `function`, `alias`). See `preselect` and `enter` for what is highlighted on open and what Enter does. Up and Down move (from nothing highlighted, Down or Tab picks the first entry and Up or Shift-Tab the last), Tab and Shift-Tab move to the next and previous entry, wrapping, and count as a move for `enter = "moved"`, Ctrl-Y takes the highlighted entry, typing narrows the list, and Esc or Ctrl-E closes it, leaving the line exactly as it was when the popup opened. After an entry was inserted, one undo restores the text from before it. It opens below the word when it fits there, else above when it fits there, else on the side with more room. To know which, lesh asks the terminal for the cursor's row (`CSI ? 6 n`) once per prompt, and only while `menu = "popup"`. A terminal that does not answer gets the popup below. |
+| `menu` | `"select"` (or `"below"`), `"cycle"`, `"list"`, `"popup"` | `"select"` | What an ambiguous Tab opens. `select` is a navigable menu on the first entry: Tab and the arrows move, Enter takes the entry (zsh's `menu select`). `cycle` writes each entry into the line as Tab moves to it, and Enter adds the trailer (zsh's `menu_complete`). `list` shows the candidates with nothing selected; the next key closes the list and then does what it does on the line, so Enter runs the line and Tab lists again (bash). These three draw the menu below the line. `popup` draws a small list at the start of the word being completed instead: by default a kind glyph (`lesh.theme.kinds`; the letters `c` command, `v` variable, `d` directory, `f` file, `x` executable, `l` link), the name with the matched letters highlighted, and a dim description (until a source supplies descriptions, the table a command came from: `builtin`, `function`, `alias`). `popup` below sets its columns, size and placement. See `preselect` and `enter` for what is highlighted on open and what Enter does. Up and Down move (from nothing highlighted, Down or Tab picks the first entry and Up or Shift-Tab the last), Tab and Shift-Tab move to the next and previous entry, wrapping, and count as a move for `enter = "moved"`, Ctrl-Y takes the highlighted entry, typing narrows the list, and Esc or Ctrl-E closes it, leaving the line exactly as it was when the popup opened. After an entry was inserted, one undo restores the text from before it. It opens below the word, shrunk to the free rows under it when it does not fit, but never under three rows; only the rows it still lacks scroll the screen. `popup = { placement = "above" }` keeps the older rule. To know how many rows are free, lesh asks the terminal for the cursor's row (`CSI ? 6 n`) once per prompt while `menu = "popup"`, and at the first paint of a popup opened by `complete_popup` otherwise. A terminal that does not answer gets the whole popup below, which may scroll the screen by all of it. |
 | `colors` | `"ls"`, `"none"` | `"ls"` | `ls` paints file names from `LS_COLORS` or `LSCOLORS`, or from the defaults `ls` uses when neither is set, the same palette lesh's `ls` builtin resolves and caches. `none` paints nothing. |
 | `groups` | `true`, `false` | `false` | A header row above each kind: `commands`, `builtins`, `functions`, `aliases`, `variables`, `directories`, `files`, in that order (zsh's `group-name ''` with a `format`). Directories therefore come before files. |
 | `dirs_first` | `true`, `false` | `false` | Directories before everything else, each half sorted (zsh's `list-dirs-first`). With `groups` on, the groups already order them. |
 | `preselect` | `true`, `false` | `true` | Only for `menu = "popup"`. Whether the first row is highlighted when the popup opens, and again after typing re-lists it. `false` opens on nothing (nvim-cmp's `select = false`): Down or Tab highlights the first entry, Up the last. |
+| `popup` | a table, below | | The popup's look. A call changes only the fields it names. |
 | `enter` | `"moved"`, `"accept"`, `"line"` | `"moved"` | Only for `menu = "popup"`. What Enter does. `moved` inserts the highlighted row only after you moved the highlight, and otherwise runs the line. `accept` inserts the highlighted row if there is one, and otherwise runs the line. `line` always closes the popup and runs the line as typed. |
+
+**The popup** (`lesh.complete{ popup = { ... } }`, #381). Its layout is
+configuration, as in blink.cmp and nvim-cmp:
+
+| Field | Values | Default | Effect |
+|---|---|---|---|
+| `columns` | a list of groups, each a list of column names with an optional `gap` | `{ {"kind"}, {"label", "description", gap = 1} }` | What each row shows, left to right. The names are `kind` (the theme's kind glyph), `label` (the name, matched letters highlighted), `description` (dim, right-aligned), `source` (`command`, `variable`, `directory` or `file`) and `origin` (`builtin`, `function` or `alias`). Each name at most once, and `label` must be there. Columns in a group are `gap` cells apart (0 to 8); groups are one cell apart. Every column lines up across rows. A column no candidate fills is left out. A bare string is a group of one: `{ "kind", "label" }`. |
+| `max_width` | a fraction in (0, 1], or cells from 2 to 1000 | `0.6` | The popup's width cap. It is as wide as its widest row up to the cap. Past the cap the `description` column narrows first, then `source`, then `origin`, each dropped when it would be under three cells, and the label last. A cut cell ends in `…`. |
+| `max_height` | 1 to 100 | `10` | The most rows the list shows; past it the list scrolls. |
+| `placement` | `"below"`, `"above"` | `"below"` | `below` is described under `menu`. `above` is the rule from before: below when the rows under the word hold the popup, else above when the rows above do, scrolling the output up so the prompt keeps its screen row, else the side with more room. |
+| `scrollbar` | `true`, `false` | `true` | A one-cell scrollbar on the popup's right edge when the list is longer than the popup, in the theme's `panel.scrollbar` and `panel.scrollbar.thumb` roles. It takes the right padding's cell, so the popup is as wide with it as without. |
+| `doc` | `{ enabled, max_width, max_height }`, or a boolean for `enabled` | `{ enabled = false, max_width = 60, max_height = 12 }` | A box beside the popup with the selected candidate's whole description, word-wrapped, in `panel.doc`. It goes right of the popup when it fits there, else left. Nothing is drawn while no row is selected or the row has no description. |
+
+```lua
+lesh.complete{ menu = "popup", popup = {
+  columns = { {"label", "description", gap = 2}, {"kind"} },
+  max_width = 50, max_height = 8,
+  doc = { enabled = true, max_width = 40 },
+} }
+print(lesh.complete.popup.max_height)   -- 8
+```
+
+The table crosses as dotted settings (`popup.max_height`, `popup.doc.enabled`;
+`columns` as `kind;label,description`, groups split by `;`), so a bad field
+raises with its dotted name and nothing applies.
+
+**Opening it from any key.** The `complete_popup` action is `complete_word`
+opened as the popup, whatever `menu` says. Tab keeps the menu below, and the
+popup is on another key:
+
+```lua
+lesh.keymap.set("viins", "ctrl+k", "complete_popup")
+```
+
+With `menu = "popup"`, Tab opens the same popup. Opening it as you type (`auto`)
+is not built.
 
 The defaults follow fish, which matches case smartly, falls back to fuzzy
 matching and opens a navigable menu. Before #371 lesh matched case-sensitively
@@ -562,12 +599,36 @@ cannot split a character.
 |---|---|---|---|---|
 | `set` | `lesh.theme.set(slot, style)` | config | raises for a style the style grammar rejects (it accepts `"cyan.bold"`, `"#89dceb"`, `"#fff+#333"`) or a number that is not a `lesh.styles` value | available; style values since #260 |
 | table form | `lesh.theme.set{ [slot] = style, ... }` | config, one crossing | raises before anything applies | available |
+| `kinds` | `lesh.theme.kinds(preset)`, `lesh.theme.kinds{ preset = ..., [kind] = glyph, ... }` | config, one crossing | raises for an unknown kind, a preset other than `letters` or `nerd`, or a glyph over 16 bytes or with a control character; nothing applies unless every entry checks | available |
+| `kinds`, read | `lesh.theme.kinds() -> { preset = ..., [kind] = glyph }` | config | none | available |
 
 Slots are the theme's names: `command.unknown`, `keyword`, `string.double`,
 `suggestion`, and any name a plugin interns. A slot's style is the variable
 `LESH_COLOR_<SLOT>` (`command.unknown` is `LESH_COLOR_COMMAND_UNKNOWN`), which
 `lesh.theme.set` writes, so `lesh.var.LESH_COLOR_COMMAND_UNKNOWN = "red.bold"`
 does the same without the style check.
+
+**The kind glyphs** (#381). One table for every row that shows what it is: the
+completion popup now, and the menu below the line, the history and directory
+panels, `ls` and the prompt as they adopt it. The preset is `letters` (`c`
+command, `f` file, `d` directory, `x` executable, `l` symlink, `o` option, `v`
+variable, `b` branch) or `nerd` (Nerd Font icons). An override replaces one
+kind's glyph and keeps the preset for the rest; `""` restores the preset's.
+The kinds are `command`, `file`, `directory` (`dir`), `executable` (`exec`),
+`symlink` (`link`), `option`, `variable` and `branch`. Every glyph has an ASCII
+fallback, used when lesh draws in ASCII: a preset's is its letter, and so is an
+override's unless the override is ASCII already.
+
+```lua
+lesh.theme.kinds("nerd")
+lesh.theme.kinds{ preset = "letters", dir = "D", branch = "\u{e0a0}" }
+print(lesh.theme.kinds().directory)   -- D
+```
+
+It is a function of its own rather than a key of `lesh.theme.set`, because
+`set` maps slots to styles and a glyph is not a style. The colour of a kind's
+glyph is still the theme's `panel.kind.<kind>` role. The C door is
+`lesh_theme_kind_check`, `_set` and `_get` (`src/leshper/abi.h`).
 
 ## Handles
 

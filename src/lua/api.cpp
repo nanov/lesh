@@ -808,7 +808,9 @@ int api_action_origin(lua_State* L) {
 // file:line. No registry (a script, or `lesh --check`) checks and applies
 // nothing: there is no completer to configure.
 
-// A value as the verb spells it: a string's bytes, or `true`/`false`.
+// A value as the verb spells it: a string's bytes, or `true`/`false`. A
+// number reaches here as a string: the prelude spells the popup's numbers
+// before the crossing, so `lua_next`'s key is never converted under it.
 bool setting_value(lua_State* L, int index, const char*& bytes, size_t& length) {
 	switch (lua_type(L, index)) {
 		case LUA_TSTRING:
@@ -824,16 +826,18 @@ bool setting_value(lua_State* L, int index, const char*& bytes, size_t& length) 
 }
 
 // What a reload rolls back to: every setting's value, by name, in fixed
-// storage (the longest value is `insensitive`).
+// storage (the longest value is a `popup.columns` spelling).
 struct completion_snapshot {
-	static constexpr size_t kSettings = 8;
-	static constexpr size_t kLongest = 16;
+	static constexpr size_t kSettings = 16;
+	static constexpr size_t kLongest = 128;
 	char values[kSettings][kLongest] = {};
 	size_t lengths[kSettings] = {};
 };
 
 constexpr const char* kCompletionSettingNames[completion_snapshot::kSettings] = {
 	"case", "fuzzy", "menu", "colors", "groups", "dirs_first", "preselect", "enter",
+	"popup.columns", "popup.max_width", "popup.max_height", "popup.placement", "popup.scrollbar",
+	"popup.doc.enabled", "popup.doc.max_width", "popup.doc.max_height",
 };
 
 void remember_completion(journal& j, lesh_registry* reg) {
@@ -935,6 +939,120 @@ int api_complete_get(lua_State* L) {
 		lua_pushboolean(L, text == "true" ? 1 : 0);
 	else
 		lua_pushlstring(L, value, length);
+	return 1;
+}
+
+// --- The theme's kind glyphs (#381) ------------------------------------------
+//
+// `theme_kinds(map)` -> nil, or the first bad key and why ("name", "type" or
+// "value"), `complete_set`'s three phases: check every entry, remember the
+// table for a reload's rollback, apply, answer. `map` holds `preset` and kind
+// names; a value is a string (empty restores the preset's glyph).
+
+constexpr const char* kKindNames[] = {
+	"preset", "command", "file", "directory", "executable", "symlink", "option", "variable", "branch",
+};
+constexpr size_t kKindEntries = sizeof kKindNames / sizeof kKindNames[0];
+
+struct kinds_snapshot {
+	static constexpr size_t kLongest = 16;
+	char values[kKindEntries][kLongest] = {};
+	size_t lengths[kKindEntries] = {};
+};
+
+void remember_kinds(journal& j, lesh_registry* reg) {
+	kinds_snapshot was;
+	for (size_t i = 0; i < kKindEntries; ++i) {
+		const char* const name = kKindNames[i];
+		if (lesh_theme_kind_get(reg, name, std::strlen(name), LESH_THEME_KIND_OWN, was.values[i],
+		                        kinds_snapshot::kLongest, &was.lengths[i])
+		    != LESH_OK)
+			was.lengths[i] = 0;
+	}
+	j.undo([reg, was] {
+		for (size_t i = 0; i < kKindEntries; ++i) {
+			const char* const name = kKindNames[i];
+			if (was.lengths[i] <= kinds_snapshot::kLongest)
+				(void)lesh_theme_kind_set(reg, name, std::strlen(name), was.values[i], was.lengths[i]);
+		}
+	});
+}
+
+int api_theme_kinds(lua_State* L) {
+	if (lua_type(L, 1) != LUA_TTABLE)
+		luaL_error(L, "lesh.api.theme_kinds: expected a table, not %s", luaL_typename(L, 1));
+	lua_settop(L, 1);
+	lua_pushnil(L);
+	while (lua_next(L, 1) != 0) {
+		const char* why = nullptr;
+		if (lua_type(L, -2) != LUA_TSTRING) {
+			why = "name";
+		} else {
+			size_t name_len = 0;
+			const char* const name = lua_tolstring(L, -2, &name_len);
+			if (lua_type(L, -1) != LUA_TSTRING) {
+				why = lesh_theme_kind_check(name, name_len, "", 0) == LESH_ERR_NOTFOUND ? "name" : "type";
+			} else {
+				size_t value_len = 0;
+				const char* const value = lua_tolstring(L, -1, &value_len);
+				const int32_t rc = lesh_theme_kind_check(name, name_len, value, value_len);
+				if (rc == LESH_ERR_NOTFOUND)
+					why = "name";
+				else if (rc != LESH_OK)
+					why = "value";
+			}
+		}
+		if (why != nullptr) {
+			lua_pop(L, 1);
+			lua_pushstring(L, why);
+			return 2;
+		}
+		lua_pop(L, 1);
+	}
+	lesh_registry* const reg = registry_of(L);
+	if (reg != nullptr) {
+		if (journal* const j = journal_of(L); j != nullptr)
+			remember_kinds(*j, reg);
+		// The preset first, so an override in the same table lands over it.
+		lua_getfield(L, 1, "preset");
+		if (lua_type(L, -1) == LUA_TSTRING) {
+			size_t value_len = 0;
+			const char* const value = lua_tolstring(L, -1, &value_len);
+			(void)lesh_theme_kind_set(reg, "preset", 6, value, value_len);
+		}
+		lua_pop(L, 1);
+		lua_pushnil(L);
+		while (lua_next(L, 1) != 0) {
+			size_t name_len = 0;
+			const char* const name = lua_tolstring(L, -2, &name_len);
+			size_t value_len = 0;
+			const char* const value = lua_tolstring(L, -1, &value_len);
+			if (std::string_view{name, name_len} != "preset")
+				(void)lesh_theme_kind_set(reg, name, name_len, value, value_len);
+			lua_pop(L, 1);
+		}
+	}
+	lua_pushnil(L);
+	return 1;
+}
+
+// `theme_kinds_get()` -> `{ preset = ..., command = glyph, ... }`, the glyphs
+// as drawn. Without a registry the defaults answer.
+int api_theme_kinds_get(lua_State* L) {
+	lesh_registry* const reg = registry_of(L);
+	lua_createtable(L, 0, static_cast<int>(kKindEntries));
+	for (size_t i = 0; i < kKindEntries; ++i) {
+		const char* const name = kKindNames[i];
+		char value[kinds_snapshot::kLongest];
+		size_t length = 0;
+		if (lesh_theme_kind_get(reg, name, std::strlen(name), LESH_THEME_KIND_DRAWN, value,
+		                        sizeof value, &length)
+		        != LESH_OK
+		    || length > sizeof value)
+			continue;
+		lua_pushlstring(L, value, length);
+		lua_setfield(L, -2, name);
+	}
 	return 1;
 }
 
@@ -2067,6 +2185,8 @@ constexpr luaL_Reg kVerbs[] = {
 	{"style_check", api_style_check},
 	{"complete_set", api_complete_set},
 	{"complete_get", api_complete_get},
+	{"theme_kinds", api_theme_kinds},
+	{"theme_kinds_get", api_theme_kinds_get},
 	{"panel_set", api_panel_set},
 	{"panel_get", api_panel_get},
 	{"wordchars_set", api_wordchars_set},

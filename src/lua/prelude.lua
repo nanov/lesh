@@ -262,7 +262,11 @@ local banner = setmetatable({
 -- grows later (`provider`, #308) is a raw field and wins over the proxy, and
 -- the two name sets are disjoint.
 
-local complete_names = { "case", "fuzzy", "menu", "colors", "groups", "dirs_first", "preselect", "enter" }
+local complete_names = {
+	"case", "fuzzy", "menu", "colors", "groups", "dirs_first", "preselect", "enter", "popup",
+	"popup.columns", "popup.max_width", "popup.max_height", "popup.placement", "popup.scrollbar",
+	"popup.doc", "popup.doc.enabled", "popup.doc.max_width", "popup.doc.max_height",
+}
 local complete_values = {
 	case = "'sensitive', 'insensitive' or 'smart'",
 	menu = "'select', 'cycle', 'list', 'below' or 'popup'",
@@ -272,7 +276,119 @@ local complete_values = {
 	dirs_first = "true or false",
 	preselect = "true or false",
 	enter = "'moved', 'accept' or 'line'",
+	popup = "a table",
+	["popup.columns"] = "a list of column groups such as { {'kind'}, {'label', 'description', gap = 1} }"
+		.. " of 'kind', 'label', 'description', 'source' and 'origin', each at most once, 'label' among them",
+	["popup.max_width"] = "a fraction of the screen in (0, 1] or a number of cells from 2 to 1000",
+	["popup.max_height"] = "a number from 1 to 100",
+	["popup.placement"] = "'below' or 'above'",
+	["popup.scrollbar"] = "true or false",
+	["popup.doc"] = "a table or a boolean",
+	["popup.doc.enabled"] = "true or false",
+	["popup.doc.max_width"] = "a number from 8 to 500",
+	["popup.doc.max_height"] = "a number from 1 to 100",
 }
+
+-- THE POPUP'S TABLE (#381) crosses as dotted settings: `popup = { max_height =
+-- 8, doc = { enabled = true } }` is `popup.max_height = "8"` and
+-- `popup.doc.enabled = true`, and `columns` is spelled `kind;label,description`
+-- (groups by `;`, columns by `,`, a group's gap as `:N`). The C side checks
+-- every one; a value this cannot spell crosses as a table and answers "type".
+local function spell_columns(columns)
+	if type(columns) ~= "table" or #columns == 0 then
+		return columns
+	end
+	local groups = {}
+	for i = 1, #columns do
+		local group = columns[i]
+		if type(group) == "string" then
+			group = { group }
+		end
+		if type(group) ~= "table" or #group == 0 then
+			return ""
+		end
+		local names = {}
+		for k = 1, #group do
+			if type(group[k]) ~= "string" then
+				return ""
+			end
+			names[k] = group[k]
+		end
+		local spelled = table.concat(names, ",")
+		if group.gap ~= nil then
+			spelled = spelled .. ":" .. tostring(group.gap)
+		end
+		groups[i] = spelled
+	end
+	return table.concat(groups, ";")
+end
+
+local function unspell_columns(spelled)
+	local columns = {}
+	for group in string.gmatch(spelled, "[^;]+") do
+		local names, gap = string.match(group, "^([^:]*):?(%d*)$")
+		local one = {}
+		for name in string.gmatch(names or "", "[^,]+") do
+			one[#one + 1] = name
+		end
+		if gap ~= nil and gap ~= "" then
+			one.gap = tonumber(gap)
+		end
+		columns[#columns + 1] = one
+	end
+	return columns
+end
+
+local function spell_setting(value)
+	if type(value) == "number" then
+		return tostring(value)
+	end
+	return value
+end
+
+-- `map` as the door takes it, and each crossing key's value as the user wrote
+-- it, for the error message.
+local function flatten_complete(map)
+	local flat, shown = {}, {}
+	for key, value in next, map do
+		if key == "popup" and type(value) == "table" then
+			for pkey, pvalue in next, value do
+				local name = "popup." .. tostring(pkey)
+				if pkey == "doc" and type(pvalue) == "table" then
+					for dkey, dvalue in next, pvalue do
+						local dname = "popup.doc." .. tostring(dkey)
+						flat[dname], shown[dname] = spell_setting(dvalue), dvalue
+					end
+				elseif pkey == "doc" and type(pvalue) == "boolean" then
+					flat["popup.doc.enabled"], shown["popup.doc.enabled"] = pvalue, pvalue
+				elseif pkey == "columns" then
+					flat[name], shown[name] = spell_columns(pvalue), pvalue
+				else
+					flat[name], shown[name] = spell_setting(pvalue), pvalue
+				end
+			end
+		else
+			flat[key], shown[key] = value, value
+		end
+	end
+	return flat, shown
+end
+
+local function popup_settings()
+	local get = api.complete_get
+	return {
+		columns = unspell_columns(get("popup.columns")),
+		max_width = tonumber(get("popup.max_width")),
+		max_height = tonumber(get("popup.max_height")),
+		placement = get("popup.placement"),
+		scrollbar = get("popup.scrollbar"),
+		doc = {
+			enabled = get("popup.doc.enabled"),
+			max_width = tonumber(get("popup.doc.max_width")),
+			max_height = tonumber(get("popup.doc.max_height")),
+		},
+	}
+end
 
 local function complete_error(key, why, value, level)
 	local name = tostring(key)
@@ -289,12 +405,23 @@ local function complete_error(key, why, value, level)
 		error("lesh.complete: unknown setting '" .. name .. "'"
 			.. (best and (" (did you mean '" .. best .. "'?)") or ""), level + 1)
 	end
-	error("lesh.complete: " .. name .. ": expected " .. complete_values[name] .. ", not "
-		.. (type(value) == "string" and ("'" .. value .. "'") or type(value)), level + 1)
+	error("lesh.complete: " .. name .. ": expected " .. (complete_values[name] or "a valid value")
+		.. ", not " .. (type(value) == "string" and ("'" .. value .. "'") or type(value)), level + 1)
+end
+
+local function complete_apply(map, level)
+	local flat, shown = flatten_complete(map)
+	local bad, why = api.complete_set(flat)
+	if bad ~= nil then
+		complete_error(bad, why, shown[bad], level + 1)
+	end
 end
 
 local complete = setmetatable({}, {
 	__index = function(_, name)
+		if name == "popup" then
+			return popup_settings()
+		end
 		local value, why = api.complete_get(type(name) == "string" and name or "")
 		if why ~= nil then
 			complete_error(name, why, nil, 2)
@@ -304,23 +431,15 @@ local complete = setmetatable({}, {
 	__newindex = function(_, name, value)
 		if value == nil then
 			local _, unknown = api.complete_get(type(name) == "string" and name or "")
-			complete_error(name, unknown or "type", nil, 2)
+			complete_error(name, name == "popup" and "type" or unknown or "type", nil, 2)
 		end
-		one[name] = value
-		local bad, why = api.complete_set(one)
-		one[name] = nil
-		if bad ~= nil then
-			complete_error(bad, why, value, 2)
-		end
+		complete_apply({ [name] = value }, 2)
 	end,
 	__call = function(_, map)
 		if type(map) ~= "table" then
 			error("lesh.complete: expected a table, not " .. type(map), 2)
 		end
-		local bad, why = api.complete_set(map)
-		if bad ~= nil then
-			complete_error(bad, why, map[bad], 2)
-		end
+		complete_apply(map, 2)
 	end,
 })
 
@@ -946,7 +1065,40 @@ local function check_styles(map)
 	end
 end
 
+-- THE KIND GLYPHS (#381): one table for every row that shows a kind - the
+-- completion popup, and the other panels, `ls` and the prompt as they take it.
+-- `lesh.theme.kinds("nerd")`, `lesh.theme.kinds{ preset = "letters", dir = "D" }`,
+-- and `lesh.theme.kinds()` for the glyphs drawn now.
+local kind_list = "preset, command, file, directory (dir), executable (exec), symlink (link), option,"
+	.. " variable or branch"
+
+local function theme_kinds(arg)
+	if arg == nil then
+		return api.theme_kinds_get()
+	end
+	local map = arg
+	if type(arg) == "string" then
+		map = { preset = arg }
+	elseif type(arg) ~= "table" then
+		error("lesh.theme.kinds: expected a preset name or a table, not " .. type(arg), 2)
+	end
+	local bad, why = api.theme_kinds(map)
+	if bad == nil then
+		return
+	end
+	local value = map[bad]
+	local shown = type(value) == "string" and ("'" .. value .. "'") or type(value)
+	if why == "name" then
+		error("lesh.theme.kinds: unknown kind '" .. tostring(bad) .. "' (expected " .. kind_list .. ")", 2)
+	elseif bad == "preset" then
+		error("lesh.theme.kinds: preset: expected 'letters' or 'nerd', not " .. shown, 2)
+	end
+	error("lesh.theme.kinds: " .. bad .. ": expected a glyph of at most 16 bytes with no control"
+		.. " character, or '' for the preset's, not " .. shown, 2)
+end
+
 local theme = {
+	kinds = theme_kinds,
 	set = function(slot, style)
 		local map = slot
 		if type(slot) ~= "table" or style ~= nil then

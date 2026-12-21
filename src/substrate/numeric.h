@@ -128,6 +128,7 @@ enum class numeric_site : uint8_t {
 	prompt_argument,              // `%3~`, `%F{123}`, `#ff0000`  prompt_escapes.cpp
 	prompt_variable,              // `$SHLVL` for `%L`          prompt_escapes.cpp
 	panel_option,                 // `height = 35`, `max_height = 0.5`  panel.cpp
+	completion_setting,           // `popup.max_height = 8`  completion_settings.h
 	count_,                       // must stay last
 };
 
@@ -296,6 +297,9 @@ inline constexpr numeric_policy kNumericPolicies[] = {
 	// and the digits after a `max_height` fraction's point. Which range an
 	// option takes is the caller's.
 	{numeric_site::panel_option,               0,              INT64_MAX,      false, numeric_blanks::none},
+	// `lesh.complete`'s counts, and the whole part and the decimals of
+	// `popup.max_width`. Which range a setting takes is the caller's.
+	{numeric_site::completion_setting,         0,              INT64_MAX,      false, numeric_blanks::none},
 };
 
 // The registry guard, in #35's shape. The first catches a site added to the enum

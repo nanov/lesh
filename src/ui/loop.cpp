@@ -819,6 +819,7 @@ void event_loop::enter_read() {
 	_position_asked = false;
 	_ask_position = _options.manage_terminal && _registry != nullptr
 	                && _registry->completion.menu == leshper::complete_menu::popup;
+	_position_tried = _ask_position;
 	refresh_size_from_terminal();
 	_needs_render = true;
 }
@@ -2207,6 +2208,18 @@ void event_loop::render() {
 	}
 	in.reserve_rows = _line_reserve;
 	in.frame_top = _frame_top;
+	if (_registry != nullptr) {
+		in.popup_look = &_registry->completion.popup;
+		in.kinds = &_registry->kinds;
+	}
+	// A POPUP AN ACTION OPENED (`complete_popup` on a key while `menu` names
+	// another menu) asks for the frame's row at its first paint, once per
+	// prompt: the prompt did not ask, because nothing said a popup would come.
+	// The answer places it from the next paint on.
+	if (popup && !_position_tried && !_position_asked && _frame_top == leshper::no_frame_top) {
+		_position_tried = true;
+		_ask_position = _options.manage_terminal;
+	}
 
 	// THE FILE PALETTE, RESOLVED PER PAINT AND HANDED DOWN (#229). This is the
 	// one place the two sides can meet: the pager colours by `(kind, name)`
@@ -2875,6 +2888,7 @@ void event_loop::start_line_mode() {
 	_position_asked = false;
 	_ask_position = _options.manage_terminal && _registry != nullptr
 	                && _registry->completion.menu == leshper::complete_menu::popup;
+	_position_tried = _ask_position;
 	if (!_options.line_mode.empty() && _state.keymaps.mode() != _options.line_mode)
 		_state.keymaps.set_mode(_options.line_mode);
 }

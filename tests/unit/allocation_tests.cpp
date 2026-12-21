@@ -1635,6 +1635,43 @@ TEST_F(AllocationTest, AKeyInTheCompletionPopupAllocatesNothing) {
 			key(named_key::up);
 	});
 	EXPECT_EQ(counted, 0u) << "a key in the warm popup reached the heap";
+
+	// #381, owner 2026-12-21: the configured look - every column, the theme's
+	// Nerd glyphs, a narrowed description, the scrollbar and the documentation
+	// window - is no more expensive in the heap's terms.
+	for (pager_candidate& one : s.pager.candidates) {
+		const std::string_view text = "a description long enough to be cut and wrapped";
+		one.description_at = static_cast<std::uint32_t>(s.pager.descriptions.size());
+		one.description_length = static_cast<std::uint16_t>(text.size());
+		s.pager.descriptions.append(text);
+	}
+	completion_settings set;
+	ASSERT_EQ(set_completion_setting(set, "popup.columns", "kind;label,description;source,origin:2"),
+	          setting_status::ok);
+	set.popup.doc = true;
+	set.popup.max_height = 6;
+	kind_glyphs kinds;
+	kinds.preset = kind_preset::nerd;
+	const auto styled = [&](named_key which) {
+		(void)step(s, key_event::of(which));
+		layout_input in = input_for(s, "$ ");
+		in.popup_look = &set.popup;
+		in.kinds = &kinds;
+		in.frame_top = 20;
+		lay_out(pool, in, reused);
+	};
+	for (int i = 0; i < 14; ++i)
+		styled(named_key::down);
+	for (int i = 0; i < 14; ++i)
+		styled(named_key::up);
+	ASSERT_NE(reused.doc_rect.rows, 0u) << "no documentation window was drawn";
+	const size_t styled_count = mallocs_during([&] {
+		for (int i = 0; i < 14; ++i)
+			styled(named_key::down);
+		for (int i = 0; i < 14; ++i)
+			styled(named_key::up);
+	});
+	EXPECT_EQ(styled_count, 0u) << "a key in the configured popup reached the heap";
 }
 
 // ADR-0023 section 8, #381: a warm repaint with panels open allocates nothing,

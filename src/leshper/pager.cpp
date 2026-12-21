@@ -353,16 +353,16 @@ void pager_move(pager_state& pager, std::int64_t by) {
 	pager.selected = static_cast<std::size_t>(at);
 }
 
-std::uint16_t popup_row_budget(std::uint16_t rows) noexcept {
-	if (rows <= 1)
+std::uint16_t popup_row_budget(std::uint16_t rows, std::uint16_t most) noexcept {
+	if (rows <= 1 || most == 0)
 		return 0;
-	return std::min<std::uint16_t>(popup_rows_default, static_cast<std::uint16_t>(rows - 1));
+	return std::min<std::uint16_t>(most, static_cast<std::uint16_t>(rows - 1));
 }
 
-pager_grid measure_popup(const pager_state& pager, std::uint16_t rows) noexcept {
+pager_grid measure_popup(const pager_state& pager, std::uint16_t rows, std::uint16_t most) noexcept {
 	pager_grid grid;
 	grid.count = pager.candidates.size();
-	const std::uint16_t budget = popup_row_budget(rows);
+	const std::uint16_t budget = popup_row_budget(rows, most);
 	if (grid.count == 0 || budget == 0)
 		return grid;
 	grid.columns = 1;

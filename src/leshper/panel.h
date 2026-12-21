@@ -16,6 +16,7 @@
 // the layout reuses, a fixed clip stack) and allocates nothing once warm. What
 // allocates is config time: defining a panel, adding a node or a column.
 
+#include "leshper/completion_settings.h"
 #include "leshper/panel_state.h"
 #include "leshper/surface.h"
 #include "leshper/theme.h"
@@ -278,18 +279,6 @@ void resolve_panel_pens(const style_table& theme,
                         const std::array<std::uint32_t, panel_role_count>& ids,
                         panel_pens& out) noexcept;
 
-// A glyph and its ASCII fallback (ADR-0023: every glyph is a pair).
-struct glyph_pair {
-	std::string_view unicode;
-	std::string_view ascii;
-
-	[[nodiscard]] constexpr std::string_view pick(bool use_ascii) const noexcept {
-		return use_ascii ? ascii : unicode;
-	}
-
-	friend constexpr bool operator==(const glyph_pair&, const glyph_pair&) noexcept = default;
-};
-
 enum class border_style : std::uint8_t { none, single, rounded, double_line, heavy, custom };
 
 // Eight corner and edge glyphs and the four junctions a title, a tab strip or
@@ -307,21 +296,10 @@ struct border_glyphs {
 
 enum class panel_align : std::uint8_t { left, center, right };
 
-// What a row's kind column shows (B4: letters by default).
-enum class panel_item_kind : std::uint8_t {
-	none,
-	command,
-	file,
-	directory,
-	executable,
-	symlink,
-	option,
-	variable,
-	branch,
-	count,
-};
-
-inline constexpr std::size_t panel_item_kind_count = static_cast<std::size_t>(panel_item_kind::count);
+// What a row's kind column shows: the theme's kind table (`theme.h`,
+// `kind_glyphs`), letters by default (B4).
+using panel_item_kind = item_kind;
+inline constexpr std::size_t panel_item_kind_count = item_kind_count;
 
 // The role a kind's marker wears.
 [[nodiscard]] panel_role kind_role(panel_item_kind kind) noexcept;
@@ -339,17 +317,6 @@ struct panel_chrome {
 	glyph_pair thumb{"▐", "#"};
 	// The selection marker; empty is the reverse-video bar alone.
 	glyph_pair marker{};
-	std::array<glyph_pair, panel_item_kind_count> kinds{{
-		{"", ""},
-		{"c", "c"},
-		{"f", "f"},
-		{"d", "d"},
-		{"x", "x"},
-		{"l", "l"},
-		{"o", "o"},
-		{"v", "v"},
-		{"b", "b"},
-	}};
 	// A one-cell offset shadow, painted with `panel.shadow`.
 	bool shadow = false;
 
@@ -468,6 +435,12 @@ struct panel_column {
 	bool scaled = false;
 	// The role the cell wears under its own style id.
 	panel_role role = panel_role::panel;
+	// The cells between this column and the next (the completion popup's
+	// group gap, #381). One is every other panel's gutter.
+	std::uint8_t gap = 1;
+	// A cell wider than the column ends in `…` (`.` in ASCII) rather than
+	// being cut: the popup sets it on a column it narrowed.
+	bool ellipsis = false;
 };
 
 // One node: a kind, its options, its parent and a child range. Children are
@@ -500,6 +473,9 @@ struct panel_node {
 
 	// text
 	bool wrap = false;
+	// Wrapped at the last space that fits rather than mid-word (the popup's
+	// documentation window); a word longer than the line is still cut.
+	bool wrap_words = false;
 	panel_role text_role = panel_role::panel;
 
 	// input
@@ -721,6 +697,17 @@ struct float_placement {
 // Rendering a panel into a surface of its own.
 // ===========================================================================
 
+// One wrapped line of `text` from byte `at`, at most `columns` cells: whole
+// clusters, and with `words` up to the last space that fits when the rest does
+// not (a word longer than the line is cut). `end` is where the line's bytes
+// stop, `next` where the following line starts (past that space).
+struct wrap_cut {
+	std::size_t end = 0;
+	std::size_t next = 0;
+};
+[[nodiscard]] wrap_cut wrap_line(std::string_view text, std::size_t at, int columns,
+                                 const grapheme::width_policy& policy, bool words);
+
 // Everything a panel's picture depends on, borrowed for one paint.
 struct panel_paint {
 	const panel_definition* definition = nullptr;
@@ -729,6 +716,7 @@ struct panel_paint {
 	const panel_pens* pens = nullptr;          // null: the default pens
 	const panel_chrome* chrome = nullptr;      // null: the default chrome
 	const style_table* theme = nullptr;        // a cell's style id; null: none
+	const kind_glyphs* kinds = nullptr;        // the theme's kind table; null: letters
 	bool ascii = false;
 	bool focused = false;
 	grapheme::width_policy width{};
@@ -766,18 +754,26 @@ void render_panel(surface& into, cluster_pool& pool, const panel_paint& paint,
 // word, `left` the column the popup's left edge wants, `frame_rows` the frame
 // before the popup.
 //
-// WITH THE FRAME'S SCREEN ROW KNOWN (`frame_top`; B3 and B15 as decided), by
-// the space on screen on each side of the word:
+// `popup_side::below`, THE DEFAULT (owner, 2026-12-21): always under the word.
+// With the frame's screen row known (`frame_top`, B15), the whole popup when
+// the free rows below hold it; else shrunk to those rows, but never under
+// `popup_min_rows` (or its own height when shorter) - the frame grows past
+// the screen's bottom by the shortfall, which scrolls the screen by exactly
+// that and no more. With the row unknown, the whole popup, which may scroll
+// the screen by all of it.
+//
+// `popup_side::above`, step 3's rule (B3 and B15 as decided then), by the
+// space on screen on each side of the word:
 // 1. BELOW when the rows under the word hold the whole popup;
 // 2. else ABOVE when the rows above it on screen do. Rows the frame owns go
 //    first (a multi-line buffer, a reserve made earlier in the line); the
 //    rest is a RESERVE, `reserve` rows the caller adds above the edit line
 //    by scrolling the screen that much, so the prompt keeps its row;
 // 3. else the side with more rows, the popup shrunk to them.
-// Nothing scrolls to make room when either side fits.
-//
-// WITH IT UNKNOWN (`no_frame_top`): above only into rows the frame owns,
-// else below, growing the frame and shrunk to the screen.
+// Nothing scrolls to make room when either side fits. With the row unknown:
+// above only into rows the frame owns, else below, growing the frame and
+// shrunk to the screen.
+inline constexpr std::uint16_t popup_min_rows = 3;
 inline constexpr std::uint16_t no_frame_top = 0xFFFFu;
 struct popup_placement {
 	bool shown = false;
@@ -791,7 +787,8 @@ struct popup_placement {
                                           std::uint16_t anchor_row, int left,
                                           std::uint16_t frame_rows, std::uint16_t frame_top,
                                           std::uint16_t terminal_rows,
-                                          std::uint16_t terminal_columns) noexcept;
+                                          std::uint16_t terminal_columns,
+                                          popup_side side = popup_side::below) noexcept;
 
 void composite(surface& into, const surface& from, const rect& at, const rect& clip,
                bool repair_edges) noexcept;

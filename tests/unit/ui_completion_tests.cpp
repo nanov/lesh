@@ -1533,7 +1533,7 @@ span_list spans_of(const lesh::tl::vector<panel_span>& spans, std::uint32_t firs
 	return out;
 }
 
-completion_settings popup_settings() {
+completion_settings popup_menu_settings() {
 	completion_settings settings;
 	settings.menu = complete_menu::popup;
 	return settings;
@@ -1580,7 +1580,7 @@ TEST(UiCompleteSpans, OnlyThePopupRecordsThemAndTheOrderIsUnchanged) {
 	EXPECT_FALSE(below.has_spans);
 	EXPECT_TRUE(below.spans.empty());
 
-	const completion_result popup = run_with(fixture, popup_settings(), "ls do");
+	const completion_result popup = run_with(fixture, popup_menu_settings(), "ls do");
 	EXPECT_TRUE(popup.has_spans);
 	ASSERT_EQ(texts_of(popup), texts_of(below)) << "the spans change no order";
 	for (const candidate& one : popup.candidates)
@@ -1592,7 +1592,7 @@ TEST(UiCompleteSpans, TheFuzzyFallbackHighlightsOnlyTheMatchedLetters) {
 	complete_fixture fixture;
 	fixture.directories.file("", "git-checkout");
 	fixture.directories.file("", "grep");
-	const completion_result result = run_with(fixture, popup_settings(), "ls gco");
+	const completion_result result = run_with(fixture, popup_menu_settings(), "ls gco");
 	ASSERT_EQ(texts_of(result), (std::vector<std::string>{"git-checkout"}));
 	const candidate& one = result.candidates[0];
 	EXPECT_EQ(spans_of(result.spans, one.first_span, one.span_count),

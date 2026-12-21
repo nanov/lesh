@@ -447,6 +447,13 @@ struct pager_candidate {
 	// the completer. Filled only for the popup.
 	std::uint16_t span_count = 0;
 	std::uint32_t first_span = 0;
+	// THE CANDIDATE'S DESCRIPTION (#308, #381): a run of the owner's text arena
+	// - `pager_state::descriptions` here, `completion_result::descriptions` in
+	// the completer - `description_length` bytes from `description_at`. Zero
+	// length is none. The popup's `description` column and its documentation
+	// window read it; a source that knows what a name does fills it.
+	std::uint32_t description_at = 0;
+	std::uint16_t description_length = 0;
 
 	friend bool operator==(const pager_candidate&, const pager_candidate&) noexcept = default;
 };
@@ -516,9 +523,19 @@ struct pager_state {
 	// `span_count`). Empty unless the popup asked for them.
 	tl::vector<panel_span> spans;
 
+	// The candidates' descriptions, each candidate a run of it
+	// (`description_at`, `description_length`).
+	tl::small_string descriptions;
+
 	// How the selection behaves, copied from the completion settings when a
 	// COMPLETION fills the pager; every other client gets `select`.
 	complete_menu menu = complete_menu::select;
+
+	// THE MENU AN ACTION ASKED FOR (#381): `complete_popup` opens the popup
+	// whatever `menu` the settings name. 0 is none, else a `complete_menu` plus
+	// one. Kept across a re-list (`lesh_pager_open` over an open pager), and
+	// dropped with everything else when the pager closes.
+	std::uint8_t forced_menu = 0;
 
 	// The span an accepted candidate replaces. The client's, set at open: the
 	// token under the cursor for completion, the whole buffer for history
@@ -537,13 +554,24 @@ struct pager_state {
 		moved = false;
 		enter = complete_enter::moved;
 		spans.clear();
+		descriptions.clear();
 		menu = complete_menu::select;
+		forced_menu = 0;
 		replace_from = position{};
 		replace_to = position{};
 	}
 
 	friend bool operator==(const pager_state&, const pager_state&) noexcept = default;
 };
+
+// The description `one` carries in `pager`'s arena; empty for none.
+[[nodiscard]] inline std::string_view description_of(const pager_state& pager,
+                                                     const pager_candidate& one) noexcept {
+	const std::string_view all = pager.descriptions;
+	if (one.description_length == 0 || one.description_at >= all.size())
+		return {};
+	return all.substr(one.description_at, one.description_length);
+}
 
 // Input delivered but not yet consumed (A-1, F-7).
 //

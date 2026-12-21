@@ -57,6 +57,7 @@
 #include "leshtl/vector.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <string_view>
@@ -212,6 +213,137 @@ inline constexpr theme_alias default_theme_aliases[] = {
 			return one.target;
 	}
 	return {};
+}
+
+// ===========================================================================
+// THE KIND GLYPHS (#381, owner 2026-12-21): what marks a row's kind - a
+// command, a file, a directory, an option, a branch - wherever a row has one:
+// the completion popup, the menu below the line, the history and directory
+// panels, `ls`, the prompt. ONE TABLE FOR THE SHELL, owned by the theme next
+// to the pens, so a user who picks Nerd Font icons picks them once.
+//
+// A PRESET plus PER-KIND OVERRIDES. `letters` is the default (`c`, `f`, `d`
+// ...); `nerd` is Nerd Font icons. An override replaces one kind's glyph and
+// keeps the rest. EVERY GLYPH HAS AN ASCII FALLBACK: a preset's is its letter,
+// and an override that is not plain ASCII falls back to the letter too, so a
+// terminal in the ASCII glyph set never draws a byte it cannot show.
+// ===========================================================================
+
+// A glyph and its ASCII fallback (ADR-0023: every glyph is a pair).
+struct glyph_pair {
+	std::string_view unicode;
+	std::string_view ascii;
+
+	[[nodiscard]] constexpr std::string_view pick(bool use_ascii) const noexcept {
+		return use_ascii ? ascii : unicode;
+	}
+
+	friend constexpr bool operator==(const glyph_pair&, const glyph_pair&) noexcept = default;
+};
+
+// What a row is, for its kind marker. Appended to, never reordered: the
+// panels' rows carry it as a byte.
+enum class item_kind : std::uint8_t {
+	none,
+	command,
+	file,
+	directory,
+	executable,
+	symlink,
+	option,
+	variable,
+	branch,
+	count,
+};
+
+inline constexpr std::size_t item_kind_count = static_cast<std::size_t>(item_kind::count);
+
+// The kinds' names, as `lesh.theme.kinds{}` and the `panel.kind.<kind>` roles
+// spell them. `none` has no name and no glyph.
+inline constexpr std::array<std::string_view, item_kind_count> item_kind_names{{
+	"", "command", "file", "directory", "executable", "symlink", "option", "variable", "branch",
+}};
+
+// A kind by name; the short spellings `dir`, `exec` and `link` too. `none`
+// when nothing matches.
+[[nodiscard]] constexpr item_kind item_kind_named(std::string_view name) noexcept {
+	if (name == "dir")
+		return item_kind::directory;
+	if (name == "exec")
+		return item_kind::executable;
+	if (name == "link")
+		return item_kind::symlink;
+	for (std::size_t k = 1; k < item_kind_count; ++k)
+		if (item_kind_names[k] == name)
+			return static_cast<item_kind>(k);
+	return item_kind::none;
+}
+
+enum class kind_preset : std::uint8_t { letters, nerd };
+
+// The presets. The letters are B4's; the icons are Nerd Font code points in
+// the Basic Multilingual Plane's private use area, one cell wide in every
+// Nerd Font, each with its letter as the ASCII fallback.
+inline constexpr std::array<glyph_pair, item_kind_count> kind_letters{{
+	{"", ""},
+	{"c", "c"},
+	{"f", "f"},
+	{"d", "d"},
+	{"x", "x"},
+	{"l", "l"},
+	{"o", "o"},
+	{"v", "v"},
+	{"b", "b"},
+}};
+inline constexpr std::array<glyph_pair, item_kind_count> kind_nerd{{
+	{"", ""},
+	{"\xef\x84\xa0", "c"},   // U+F120 terminal
+	{"\xef\x85\x9b", "f"},   // U+F15B file
+	{"\xef\x81\xbb", "d"},   // U+F07B folder
+	{"\xef\x80\x93", "x"},   // U+F013 gear
+	{"\xef\x83\x81", "l"},   // U+F0C1 link
+	{"\xef\x87\x9e", "o"},   // U+F1DE sliders
+	{"\xee\xaa\x88", "v"},   // U+EA88 symbol-variable
+	{"\xee\x82\xa0", "b"},   // U+E0A0 branch
+}};
+
+// The most bytes one override holds: a cluster of a few code points.
+inline constexpr std::size_t kind_glyph_most_bytes = 16;
+
+// Whether `glyph` may be a kind's: at most `kind_glyph_most_bytes`, and no
+// control byte (it is drawn into one row).
+[[nodiscard]] constexpr bool kind_glyph_ok(std::string_view glyph) noexcept {
+	if (glyph.size() > kind_glyph_most_bytes)
+		return false;
+	for (const char c : glyph)
+		if (static_cast<unsigned char>(c) < 0x20 || c == 0x7F)
+			return false;
+	return true;
+}
+
+// The table: the preset, and the kinds the user overrode. Config time writes
+// it (`lesh_theme_kind_set`); a paint reads `glyph` and allocates nothing.
+struct kind_glyphs {
+	kind_preset preset = kind_preset::letters;
+	std::array<tl::small_string, item_kind_count> own{};
+
+	[[nodiscard]] glyph_pair glyph(item_kind kind) const noexcept {
+		const auto k = static_cast<std::size_t>(kind) < item_kind_count ? static_cast<std::size_t>(kind) : 0;
+		const glyph_pair& base = preset == kind_preset::nerd ? kind_nerd[k] : kind_letters[k];
+		const std::string_view mine = own[k];
+		if (mine.empty())
+			return base;
+		bool plain = true;
+		for (const char c : mine)
+			plain = plain && static_cast<unsigned char>(c) < 0x80;
+		return glyph_pair{mine, plain ? mine : kind_letters[k].ascii};
+	}
+};
+
+// The letters with nothing overridden: what a reader with no table draws.
+[[nodiscard]] inline const kind_glyphs& default_kind_glyphs() noexcept {
+	static const kind_glyphs made{};
+	return made;
 }
 
 // A LITERAL PEN (#310): an id the registry minted for a colour rather than a

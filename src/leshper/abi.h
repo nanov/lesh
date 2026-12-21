@@ -733,6 +733,15 @@ int32_t lesh_complete(lesh_editor* editor, size_t* count_out);
  *   dirs_first  true | false                             (false)
  *   preselect   true | false                             (true)
  *   enter       moved | accept | line                    (moved)
+ *   popup.columns        groups by `;`, columns by `,`, `:N` a group's gap
+ *                        (kind;label,description)
+ *   popup.max_width      a fraction in (0, 1] or cells 2..1000  (0.6)
+ *   popup.max_height     1..100                          (10)
+ *   popup.placement      below | above                   (below)
+ *   popup.scrollbar      true | false                    (true)
+ *   popup.doc.enabled    true | false                    (false)
+ *   popup.doc.max_width  8..500                          (60)
+ *   popup.doc.max_height 1..100                          (12)
  *
  * `_check` is pure: LESH_OK for a value the setting takes, LESH_ERR_NOTFOUND
  * for a name that is no setting, LESH_ERR_INVAL for a value it does not take.
@@ -747,6 +756,32 @@ int32_t lesh_complete_setting_get(lesh_registry* registry, const char* name, siz
 /* The default value of `name`, as `_get` would copy it out of a fresh registry. */
 int32_t lesh_complete_setting_default(const char* name, size_t name_len, char* out,
                                       size_t capacity, size_t* length_out);
+
+/* THE THEME'S KIND GLYPHS (#381): `lesh.theme.kinds{}`'s door. One table for
+ * every reader that marks a row's kind - the completion popup, and the other
+ * panels, `ls` and the prompt as they take it.
+ *
+ *   preset       letters | nerd                          (letters)
+ *   command, file, directory (dir), executable (exec), symlink (link),
+ *   option, variable, branch
+ *                a glyph of at most 16 bytes and no control byte, or empty
+ *                for the preset's
+ *
+ * `_check` is pure: LESH_OK, LESH_ERR_NOTFOUND for a name that is neither
+ * `preset` nor a kind, LESH_ERR_INVAL for a value it does not take. `_set`
+ * answers the same and writes only on LESH_OK. `_get` copies out the preset's
+ * name, or for a kind: LESH_THEME_KIND_DRAWN the glyph drawn, LESH_THEME_KIND_ASCII
+ * its ASCII fallback, LESH_THEME_KIND_OWN the override (empty when none). A null
+ * registry answers the defaults. */
+#define LESH_THEME_KIND_DRAWN 0u
+#define LESH_THEME_KIND_ASCII 1u
+#define LESH_THEME_KIND_OWN 2u
+int32_t lesh_theme_kind_check(const char* name, size_t name_len, const char* glyph,
+                              size_t glyph_len);
+int32_t lesh_theme_kind_set(lesh_registry* registry, const char* name, size_t name_len,
+                            const char* glyph, size_t glyph_len);
+int32_t lesh_theme_kind_get(lesh_registry* registry, const char* name, size_t name_len,
+                            uint32_t which, char* out, size_t capacity, size_t* length_out);
 
 /* zsh's `$WORDCHARS` (#374), PUSHED and never pulled: the host calls this when
  * the variable is written or unset, and once at startup for an inherited
@@ -800,6 +835,14 @@ int32_t lesh_completion_candidate(lesh_editor* editor, size_t index, char* out,
  * none at all, so a caller can stop asking after the first candidate. */
 int32_t lesh_completion_spans(lesh_editor* editor, size_t index, uint32_t* pairs_out,
                               size_t capacity, size_t* count_out);
+
+/* Candidate `index`'s DESCRIPTION (#308, #381): what the name does, for the
+ * popup's `description` column and its documentation window. LESH_OK with
+ * `*length_out` 0 when this candidate has none; LESH_ERR_NOTFOUND when the
+ * answer carries no descriptions at all, so a caller copying a list asks once
+ * and stops. The copy-out rules of every reader. */
+int32_t lesh_completion_description(lesh_editor* editor, size_t index, char* out,
+                                    size_t capacity, size_t* length_out);
 
 /* ------------------------------------------------------------------------- */
 /* History navigation, from the ACTION side (#253)                            */
@@ -1487,6 +1530,18 @@ int32_t lesh_pager_move(lesh_editor* editor, int64_t by, uint32_t axis);
  * write `alpha.txt ` into the buffer - text nobody typed. This verb is the
  * refresh half of "typing narrows the menu because the token grew". */
 int32_t lesh_pager_show(lesh_editor* editor);
+
+/* The description of the candidate just added (#308, #381), drawn by the
+ * popup's `description` column. Stored in the pager's own arena; at most 65535
+ * bytes are kept. LESH_ERR_NOTFOUND with no candidate added. */
+int32_t lesh_pager_describe(lesh_editor* editor, const char* bytes, size_t length);
+
+/* THE MENU THIS COMPLETION OPENS AS (#381), whatever `lesh.complete{ menu }`
+ * says: a LESH_PAGER_MENU_* value, set before `lesh_complete` so the completer
+ * records what that menu draws. Kept across the re-lists typing makes, and
+ * dropped when the pager closes - a caller that opened nothing closes it. The
+ * `complete_popup` action is this, then `complete_word`'s three moves. */
+int32_t lesh_pager_force_menu(lesh_editor* editor, uint32_t menu);
 
 /* A MATCH SPAN on the candidate added last (#381): bytes `[start, end)` of its
  * text, drawn in the popup's `panel.match` pen. Spans are added in order and

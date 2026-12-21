@@ -117,12 +117,17 @@ struct completion_result {
 	tl::vector<leshper::panel_span> spans;
 	bool has_spans = false;
 
+	// THE DESCRIPTIONS (#308, #381), each candidate's `description_at` /
+	// `description_length` a run of this arena. Empty when no source gave one.
+	tl::small_string descriptions;
+
 	void clear() noexcept {
 		replace_from = 0;
 		replace_to = 0;
 		candidates.clear();
 		spans.clear();
 		has_spans = false;
+		descriptions.clear();
 	}
 };
 
@@ -133,6 +138,9 @@ struct completion_query {
 	// The settings (#371), borrowed from the registry for this one call; null
 	// is the defaults.
 	const leshper::completion_settings* settings = nullptr;
+	// The answer is for the completion popup (#381), which draws the matched
+	// letters: the settings' `menu`, or an action that asked for the popup.
+	bool popup = false;
 };
 
 // ---------------------------------------------------------------------------

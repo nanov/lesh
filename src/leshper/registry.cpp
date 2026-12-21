@@ -534,7 +534,10 @@ bool kind_is_known(std::uint32_t kind) noexcept {
 pager_grid grid_of(const lesh_editor* editor) noexcept {
 	const lesh::leshper::state& target = *editor->target;
 	if (target.pager.menu == lesh::leshper::complete_menu::popup)
-		return lesh::leshper::measure_popup(target.pager, target.rows);
+		return lesh::leshper::measure_popup(
+			target.pager, target.rows,
+			editor->registry != nullptr ? editor->registry->completion.popup.max_height
+			                            : lesh::leshper::popup_rows_default);
 	return lesh::leshper::measure_pager(target.pager, target.columns,
 	                                    lesh::leshper::pager_row_budget(target.rows));
 }
@@ -585,6 +588,8 @@ void close_pager(lesh_editor* editor) {
 // settings' when the list came from `lesh_complete`, `select` for every other
 // client - a history search or a suggestion list is never a cycle.
 lesh::leshper::complete_menu menu_for(const lesh_editor* editor) noexcept {
+	if (const std::uint8_t forced = editor->target->pager.forced_menu; forced != 0)
+		return static_cast<lesh::leshper::complete_menu>(forced - 1);
 	if (editor->completion_ran && editor->registry != nullptr)
 		return editor->registry->completion.menu;
 	return lesh::leshper::complete_menu::select;
@@ -2197,6 +2202,10 @@ int32_t lesh_complete(lesh_editor* editor, size_t* count_out) {
 	asked.length = editor->staged.size();
 	asked.cursor = editor->staged_cursor;
 	asked.settings = &editor->registry->completion;
+	asked.popup = editor->target != nullptr && editor->target->pager.forced_menu != 0
+	                  ? editor->target->pager.forced_menu - 1
+	                        == static_cast<std::uint8_t>(lesh::leshper::complete_menu::popup)
+	                  : editor->registry->completion.menu == lesh::leshper::complete_menu::popup;
 
 	// CARRIED OUT WHERE IT IS RAISED. Every other effect leaves on the vector
 	// `step` returns and is performed by the driver afterwards; this one cannot
@@ -2263,6 +2272,25 @@ int32_t lesh_completion_spans(lesh_editor* editor, size_t index, uint32_t* pairs
 	return LESH_OK;
 }
 
+int32_t lesh_completion_description(lesh_editor* editor, size_t index, char* out,
+                                    size_t capacity, size_t* length_out) {
+	LESH_EDITOR_HANDLE(editor);
+	if (length_out == nullptr || (out == nullptr && capacity != 0))
+		return LESH_ERR_INVAL;
+	*length_out = 0;
+	const lesh::leshper::completion_candidates& answer = editor->completion;
+	if (!editor->completion_ran || answer.descriptions == nullptr || index >= answer.count
+	    || answer.items == nullptr)
+		return LESH_ERR_NOTFOUND;
+	const lesh::leshper::pager_candidate& one = answer.items[index];
+	if (one.description_length == 0 || one.description_at >= answer.descriptions_size)
+		return LESH_OK;
+	const std::size_t length = std::min<std::size_t>(one.description_length,
+	                                                 answer.descriptions_size - one.description_at);
+	return copy_out(std::string_view{answer.descriptions + one.description_at, length}, out,
+	                capacity, length_out);
+}
+
 // --- The completion settings (#371) -----------------------------------------
 
 int32_t lesh_complete_setting_check(const char* name, size_t name_len, const char* value,
@@ -2317,8 +2345,9 @@ int32_t lesh_complete_setting_get(lesh_registry* registry, const char* name, siz
 	if (registry == nullptr || length_out == nullptr || (name == nullptr && name_len != 0))
 		return LESH_ERR_INVAL;
 	*length_out = 0;
+	lesh::leshper::setting_scratch scratch;
 	const std::string_view value =
-		lesh::leshper::completion_setting(registry->completion, view_of(name, name_len));
+		lesh::leshper::completion_setting(registry->completion, view_of(name, name_len), scratch);
 	if (value.empty())
 		return LESH_ERR_NOTFOUND;
 	return copy_out(value, out, capacity, length_out);
@@ -2330,10 +2359,79 @@ int32_t lesh_complete_setting_default(const char* name, size_t name_len, char* o
 		return LESH_ERR_INVAL;
 	*length_out = 0;
 	const lesh::leshper::completion_settings defaults;
+	lesh::leshper::setting_scratch scratch;
 	const std::string_view value =
-		lesh::leshper::completion_setting(defaults, view_of(name, name_len));
+		lesh::leshper::completion_setting(defaults, view_of(name, name_len), scratch);
 	if (value.empty())
 		return LESH_ERR_NOTFOUND;
+	return copy_out(value, out, capacity, length_out);
+}
+
+// --- The theme's kind glyphs (#381, owner 2026-12-21) -----------------------
+
+namespace {
+
+// `preset` and a kind's name (`dir`, `exec` and `link` too), or nothing.
+bool kind_entry(std::string_view name, lesh::leshper::item_kind& kind) noexcept {
+	kind = lesh::leshper::item_kind_named(name);
+	return kind != lesh::leshper::item_kind::none;
+}
+
+} // namespace
+
+int32_t lesh_theme_kind_check(const char* name, size_t name_len, const char* glyph,
+                              size_t glyph_len) {
+	if ((name == nullptr && name_len != 0) || (glyph == nullptr && glyph_len != 0))
+		return LESH_ERR_INVAL;
+	const std::string_view key = view_of(name, name_len);
+	const std::string_view value = view_of(glyph, glyph_len);
+	if (key == "preset")
+		return value == "letters" || value == "nerd" ? LESH_OK : LESH_ERR_INVAL;
+	lesh::leshper::item_kind kind{};
+	if (!kind_entry(key, kind))
+		return LESH_ERR_NOTFOUND;
+	return lesh::leshper::kind_glyph_ok(value) ? LESH_OK : LESH_ERR_INVAL;
+}
+
+int32_t lesh_theme_kind_set(lesh_registry* registry, const char* name, size_t name_len,
+                            const char* glyph, size_t glyph_len) {
+	if (registry == nullptr)
+		return LESH_ERR_INVAL;
+	const int32_t checked = lesh_theme_kind_check(name, name_len, glyph, glyph_len);
+	if (checked != LESH_OK)
+		return checked;
+	const std::string_view key = view_of(name, name_len);
+	const std::string_view value = view_of(glyph, glyph_len);
+	if (key == "preset") {
+		registry->kinds.preset =
+			value == "nerd" ? lesh::leshper::kind_preset::nerd : lesh::leshper::kind_preset::letters;
+		return LESH_OK;
+	}
+	lesh::leshper::item_kind kind{};
+	(void)kind_entry(key, kind);
+	registry->kinds.own[static_cast<std::size_t>(kind)].assign(value);
+	return LESH_OK;
+}
+
+int32_t lesh_theme_kind_get(lesh_registry* registry, const char* name, size_t name_len,
+                            uint32_t which, char* out, size_t capacity, size_t* length_out) {
+	if (length_out == nullptr || (name == nullptr && name_len != 0) || which > 2)
+		return LESH_ERR_INVAL;
+	*length_out = 0;
+	const lesh::leshper::kind_glyphs& table =
+		registry != nullptr ? registry->kinds : lesh::leshper::default_kind_glyphs();
+	const std::string_view key = view_of(name, name_len);
+	if (key == "preset")
+		return copy_out(table.preset == lesh::leshper::kind_preset::nerd ? "nerd" : "letters", out,
+		                capacity, length_out);
+	lesh::leshper::item_kind kind{};
+	if (!kind_entry(key, kind))
+		return LESH_ERR_NOTFOUND;
+	const lesh::leshper::glyph_pair drawn = table.glyph(kind);
+	const std::string_view value = which == LESH_THEME_KIND_OWN
+	                                   ? std::string_view{table.own[static_cast<std::size_t>(kind)]}
+	                               : which == LESH_THEME_KIND_ASCII ? drawn.ascii
+	                                                                : drawn.unicode;
 	return copy_out(value, out, capacity, length_out);
 }
 
@@ -2602,7 +2700,11 @@ int32_t lesh_buffer_push(lesh_editor* editor) {
 
 int32_t lesh_pager_open(lesh_editor* editor, size_t from, size_t to) {
 	LESH_EDITOR_HANDLE(editor);
+	// A menu an action asked for (`complete_popup`) outlives the re-list a
+	// typed key makes, and is set before the first open by the action itself.
+	const std::uint8_t forced = editor->target->pager.forced_menu;
 	close_pager(editor);
+	editor->target->pager.forced_menu = forced;
 
 	const std::string_view text{editor->staged};
 	std::size_t begin = clamp_into(text, from);
@@ -2630,6 +2732,33 @@ int32_t lesh_pager_add(lesh_editor* editor, const char* bytes, size_t length,
 	pager_state& pager = editor->target->pager;
 	one.first_span = static_cast<std::uint32_t>(pager.spans.size());
 	pager.candidates.push_back(std::move(one));
+	return LESH_OK;
+}
+
+int32_t lesh_pager_describe(lesh_editor* editor, const char* bytes, size_t length) {
+	LESH_EDITOR_HANDLE(editor);
+	if (bytes == nullptr && length != 0)
+		return LESH_ERR_INVAL;
+	pager_state& pager = editor->target->pager;
+	if (pager.candidates.empty())
+		return LESH_ERR_NOTFOUND;
+	if (length == 0)
+		return LESH_OK;
+	// A description is one paragraph; one longer than a candidate field holds
+	// is cut, never refused, so the name is still offered.
+	const std::size_t kept = std::min<std::size_t>(length, 0xFFFFu);
+	pager_candidate& last = pager.candidates.back();
+	last.description_at = static_cast<std::uint32_t>(pager.descriptions.size());
+	last.description_length = static_cast<std::uint16_t>(kept);
+	pager.descriptions.append(std::string_view{bytes, kept});
+	return LESH_OK;
+}
+
+int32_t lesh_pager_force_menu(lesh_editor* editor, uint32_t menu) {
+	LESH_EDITOR_HANDLE(editor);
+	if (menu > LESH_PAGER_MENU_POPUP)
+		return LESH_ERR_INVAL;
+	editor->target->pager.forced_menu = static_cast<std::uint8_t>(menu + 1);
 	return LESH_OK;
 }
 

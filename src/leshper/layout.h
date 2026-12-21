@@ -307,6 +307,11 @@ struct layout_input {
 	const panel_chrome* chrome = nullptr;
 	// The ASCII glyph set (a non-UTF-8 locale, or the user's `ascii = true`).
 	bool ascii = false;
+	// THE COMPLETION POPUP'S LOOK (#381): its columns, size, placement and
+	// documentation window, borrowed from the registry's settings; and the
+	// theme's kind glyphs. Null is the defaults.
+	const popup_settings* popup_look = nullptr;
+	const kind_glyphs* kinds = nullptr;
 
 	// THE COMPLETION POPUP'S TWO FACTS ABOUT THE SCREEN (#381, ADR-0023 B3,
 	// B10). `frame_top` is the screen row of the frame's top row, which is what
@@ -388,6 +393,10 @@ struct popup_scratch {
 	panel_definition definition;
 	panel_window window;
 	panel_slot_state slot;
+	// The documentation window's (`popup = { doc = { enabled = true } }`).
+	panel_definition doc_definition;
+	panel_window doc_window;
+	panel_slot_state doc_slot;
 	friend bool operator==(const popup_scratch&, const popup_scratch&) noexcept { return true; }
 };
 
@@ -460,8 +469,9 @@ struct layout {
 	std::uint16_t reserve_rows = 0;
 
 	// Where the completion popup went, in `screen` coordinates; empty when
-	// none shows.
+	// none shows. And its documentation window, beside it.
 	rect popup_rect{};
+	rect doc_rect{};
 
 	// EACH PANEL'S OWN PICTURE (A-6, decision 6; ADR-0023), as it was rendered
 	// before being composited into `screen`, and the rect it went to. The
@@ -513,6 +523,7 @@ struct layout {
 		swap(a.above_rows, b.above_rows);
 		swap(a.reserve_rows, b.reserve_rows);
 		swap(a.popup_rect, b.popup_rect);
+		swap(a.doc_rect, b.doc_rect);
 		const std::uint8_t used = a.panel_count > b.panel_count ? a.panel_count : b.panel_count;
 		for (std::uint8_t i = 0; i < used; ++i) {
 			swap(a.panels[i], b.panels[i]);
