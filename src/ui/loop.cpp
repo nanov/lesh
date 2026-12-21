@@ -1,4 +1,5 @@
 #include "ui/loop.h"
+#include "ui/terminal_integration.h"
 #include "leshtl/clock.h"
 
 #include "fiber/slot.h"
@@ -821,7 +822,60 @@ void event_loop::enter_read() {
 	                && _registry->completion.menu == leshper::complete_menu::popup;
 	_position_tried = _ask_position;
 	refresh_size_from_terminal();
+	// THE TERMINAL INTEGRATION (#405): a terminal this loop manages, and one
+	// that is a terminal - never a pipe a test drives.
+	_integrate = _options.manage_terminal && _fds.output >= 0 && _terminal.is_terminal();
+	begin_prompt_integration();
 	_needs_render = true;
+}
+
+void event_loop::begin_prompt_integration() {
+	_integration_owed.clear();
+	if (!_integrate)
+		return;
+	const lua::terminal_settings& want = _options.terminal;
+	// D for the command the last prompt ran - bare when it ran none - and
+	// nothing before the first prompt, which follows no command.
+	if (want.marks && _prompted)
+		terminal_integration::append_command_end(_integration_owed, _command_ran, _command_status);
+	_command_ran = false;
+	_prompted = true;
+	if (want.cwd)
+		append_cwd(_integration_owed);
+	if (want.title && _shell_knowledge != nullptr) {
+		std::string_view pwd;
+		std::string_view home;
+		if (_shell_knowledge->variable("PWD", pwd) && !pwd.empty()) {
+			if (!_shell_knowledge->variable("HOME", home))
+				home = {};
+			terminal_integration::append_directory_title(_integration_owed, pwd, home);
+		}
+	}
+}
+
+std::string_view event_loop::hostname() {
+	if (_hostname.empty()) {
+		char name[256] = {};
+		if (::gethostname(name, sizeof name - 1) != 0 || name[0] == '\0')
+			std::strcpy(name, "localhost");
+		_hostname.assign(std::string_view{name});
+	}
+	return _hostname;
+}
+
+void event_loop::append_cwd(tl::small_string& out) {
+	std::string_view pwd;
+	if (_shell_knowledge == nullptr || !_shell_knowledge->variable("PWD", pwd) || pwd.empty())
+		return;
+	terminal_integration::append_cwd(out, hostname(), pwd);
+}
+
+void event_loop::report_directory(std::string_view pwd) noexcept {
+	if (!_integrate || !_options.terminal.cwd || _fds.output < 0 || pwd.empty())
+		return;
+	tl::small_string bytes;
+	terminal_integration::append_cwd(bytes, hostname(), pwd);
+	write_all(_fds.output, bytes);
 }
 
 void event_loop::leave_read() {
@@ -842,6 +896,11 @@ void event_loop::leave_read() {
 	// does (#98).
 	if (_have_previous && _previous.screen.cursor().column != 0 && _fds.output >= 0)
 		write_all(_fds.output, "\r\n");
+	// The terminal's own cursor shape back (#405), for whatever runs next.
+	if (_cursor_shape != 0 && _fds.output >= 0) {
+		write_all(_fds.output, "\x1b[0 q");
+		_cursor_shape = 0;
+	}
 	if (_options.manage_terminal)
 		_terminal.leave_raw();
 	// The bytes still held belong to whoever has the terminal next (#111's
@@ -1620,6 +1679,12 @@ void event_loop::handle(const leshper::event& incoming, turn_result& result) {
 	const leshper::position before_cursor = _state.cursor;
 	const leshper::position before_anchor = _state.selection_anchor();
 	const bool before_active = _state.selection_active();
+	// THE CURSOR'S SHAPE FOLLOWS THE MODE (#405): `i` from vi command mode
+	// changes no cell, so the mode is what asks for the frame that carries
+	// the new shape. Read only when the shape is the integration's to set.
+	const bool shaping = _integrate && _options.terminal.cursor;
+	const bool before_block =
+		shaping && _state.keymaps.mode() == leshper::keymap_registry::vi_command;
 
 	// KEYBOARD INTERRUPT, BEFORE THE EDITOR SEES IT (#98 decision 2). Ctrl-C in
 	// raw mode never arrives as a byte - ISIG stays on precisely so the kernel
@@ -1672,6 +1737,8 @@ void event_loop::handle(const leshper::event& incoming, turn_result& result) {
 	if (!(_state.selection_anchor() == before_anchor)
 	    || _state.selection_active() != before_active)
 		kinds |= LESH_EVENT_SELECTION_CHANGED;
+	if (shaping && before_block != (_state.keymaps.mode() == leshper::keymap_registry::vi_command))
+		_needs_render = true;
 
 	// NOT WHILE PICKING (#251): the emitters are parked with the command, and
 	// what a pick does to the state is put back when it ends.
@@ -1771,6 +1838,7 @@ void event_loop::carry_out(const leshper::effects& produced) {
 				_have_previous = false;
 				_needs_render = true;
 				finish_cancelled_line();
+				begin_prompt_integration();
 				break;
 
 			case effect_index<leshper::end_of_file>:
@@ -2169,6 +2237,9 @@ void event_loop::render() {
 	leshper::layout_input in = input_for(_state, _options.prompt, _options.continuation);
 	if (!_right_prompt_retired)
 		in.right_prompt = _options.right_prompt;
+	// THE SEMANTIC PROMPT MARKS (#405): where OSC 133 A, P and B go.
+	const bool marking = _integrate && _options.terminal.marks;
+	in.semantic_marks = marking;
 	in.width = _options.width;
 	in.prompt_pen = _options.prompt_pen;
 	in.text_pen = _options.text_pen;
@@ -2279,7 +2350,23 @@ void event_loop::render() {
 	_line_reserve = desired.reserve_rows;
 
 	_out.clear();
-	if (_have_previous && can_diff(_previous, desired)) {
+	// WHAT A NEW PROMPT OWES THE TERMINAL (#405) - D, OSC 7, the title -
+	// leads its first frame's bytes, in the same write.
+	if (!_integration_owed.empty()) {
+		_out.append(_integration_owed);
+		_integration_owed.clear();
+	}
+	// A PROMPT THAT CHANGED IS PAINTED WHOLE when the marks are on (#405): a
+	// diff would rewrite prompt cells with the terminal in its input state,
+	// and the marks are written only among a repaint's cells. Async prompt
+	// updates, a reset-prompt and a new continuation prompt all land here; a
+	// keystroke compares two strings.
+	const leshper::semantic_marks* const marks = marking ? &desired.prompt_marks : nullptr;
+	const bool prompt_moved =
+		marking && _have_previous
+		&& (std::string_view{in.prompt} != std::string_view{_previous_input.prompt}
+		    || std::string_view{in.continuation} != std::string_view{_previous_input.continuation});
+	if (_have_previous && !prompt_moved && can_diff(_previous, desired)) {
 		_blitter.update_into(_previous.screen, desired.screen, _out);
 	} else if (_have_previous) {
 		// A REPAINT WITH A FRAME STILL ON SCREEN (#185, F-38): a resize or a frame
@@ -2324,14 +2411,29 @@ void event_loop::render() {
 		         "repaint: the frame's top is %u row(s) up, %u row(s) shown (%s)",
 		         static_cast<unsigned>(frame.top.row), static_cast<unsigned>(frame.rows),
 		         _options.assume_reflow ? "reflowed" : "unreflowed");
-		_blitter.paint_from(frame.top, frame.rows, desired.screen, _out);
+		_blitter.paint_from(frame.top, frame.rows, desired.screen, _out, marks);
 	} else {
 		// The first paint of a read: the cursor IS at the surface's origin,
 		// because the shell has just written the newline that put it there.
 		// Wherever that is on screen, nothing known about the last frame holds.
 		_frame_top = leshper::no_frame_top;
 		_position_asked = false;
-		_blitter.paint_into(desired.screen, _out);
+		_blitter.paint_into(desired.screen, _out, marks);
+	}
+
+	// THE CURSOR'S SHAPE (#405): a block in vi command mode, a bar in every
+	// other, written when it changes - a keystroke that keeps the mode adds
+	// nothing - and the terminal's own again when the setting goes off.
+	if (_integrate) {
+		std::uint8_t shape = 0;
+		if (_options.terminal.cursor)
+			shape = terminal_integration::cursor_shape(
+				_state.keymaps.mode() == leshper::keymap_registry::vi_command,
+				_options.terminal.steady);
+		if (shape != _cursor_shape) {
+			terminal_integration::append_cursor_shape(_out, shape);
+			_cursor_shape = shape;
+		}
 	}
 
 	if (!_out.empty() && _fds.output >= 0) {
@@ -2556,6 +2658,12 @@ void event_loop::quiesce() {
 		// And the idle work with them (#356): it touches what the command may
 		// change, and it comes back with the next frame, not with the resume.
 		_sched.park_group(group_index(fiber_group::idle));
+		// Whatever runs gets the terminal's own cursor shape (#405). An
+		// accepted line already said so in its own write.
+		if (_cursor_shape != 0 && _fds.output >= 0) {
+			write_all(_fds.output, "\x1b[0 q");
+			_cursor_shape = 0;
+		}
 		if (_options.manage_terminal) {
 			settle_keyboard_query();
 			if (_keys_owed)
@@ -2674,8 +2782,27 @@ std::optional<std::int32_t> event_loop::accept_current_line() {
 	// The cursor is left wherever the layout put it; the command's output has to
 	// start on a fresh row below the edit line (F-39 scrolls output above the
 	// prompt, which only works if the prompt is the last thing on screen).
+	// THE COMMAND STARTS (#405), in the same write: OSC 133;C, the command
+	// as the title, the terminal's own cursor shape. A blank line runs
+	// nothing, so its prompt's D is bare.
+	_accept_bytes.assign(std::string_view{"\r\n"});
+	if (_integrate) {
+		const bool blank = std::all_of(_accepted.begin(), _accepted.end(), [](char c) {
+			return c == ' ' || c == '\t' || c == '\n';
+		});
+		if (!blank && _options.terminal.marks) {
+			terminal_integration::append_command_start(_accept_bytes);
+			_command_ran = true;
+		}
+		if (!blank && _options.terminal.title)
+			terminal_integration::append_title(_accept_bytes, _accepted);
+		if (_cursor_shape != 0) {
+			terminal_integration::append_cursor_shape(_accept_bytes, 0);
+			_cursor_shape = 0;
+		}
+	}
 	if (_fds.output >= 0)
-		write_all(_fds.output, "\r\n");
+		write_all(_fds.output, _accept_bytes);
 	_have_previous = false;
 
 	// THE KEYS TYPED AFTER THIS ENTER ARE THE COMMAND'S (#264), as they are in
@@ -2695,6 +2822,7 @@ std::optional<std::int32_t> event_loop::accept_current_line() {
 		status = run_the_line(_accepted);
 		_exit_status = *status;
 	}
+	_command_status = status.value_or(0);
 
 	// THE LINE THAT JUST RAN MAY HAVE BEEN AN `exit` (#152). Only the shell can
 	// know that, and it says so by `request_stop()` from inside the call above -
@@ -2747,6 +2875,7 @@ std::optional<std::int32_t> event_loop::accept_current_line() {
 	// A picker accept closed its picker before the line was accepted; this is
 	// for an accept that came some other way while one was open (#251).
 	leshper::end_picker(_state);
+	begin_prompt_integration();
 	_needs_render = true;
 	render();
 	return status;

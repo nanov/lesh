@@ -557,6 +557,10 @@ builtin_result cd_to(shell_state& state, char** argv, bool stack_move) {
 	// zsh's autopushd: a cd pushes the directory it left, as pushd would.
 	if (!stack_move && !previous_pwd.empty() && state.opts().on(zsh_opt::opt::autopushd)) [[unlikely]]
 		push_directory(state, previous_pwd);
+	// THE TERMINAL HEARS IT (#405): OSC 7 from the line editor's host, now
+	// rather than at the next prompt. A script's host has nobody to tell.
+	if (state.interactive() && !pwd_unknown) [[unlikely]]
+		state.cooperation().on_directory_changed(std::string_view{next_pwd.data(), next_pwd.size()});
 	// `chpwd` and `chpwd_functions` (#368), in every shell and not only at a
 	// prompt, as zsh runs them from cd itself - `cd .` included, `cd -q` not.
 	// Their status is not cd's, unless the shell is leaving from inside one.

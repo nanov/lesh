@@ -3,6 +3,7 @@
 #include "leshtl/heap.h"
 #include <cstddef>
 #include <span>
+#include <string_view>
 
 #include <sys/types.h>
 
@@ -156,6 +157,12 @@ public:
 	// by draining its watch and stat'ing its files.
 	static constexpr std::size_t kMaxWakeDescriptors = 2;
 	virtual void await_deadline(int ms, std::span<const int> wake_on) noexcept = 0;
+
+	// THE SHELL'S `cd` MOVED (#405), after PWD is set: an interactive host
+	// tells the terminal (OSC 7). Not pure, and a no-op here: every host but
+	// the line editor's has nobody to tell, and a forked child's no-op host is
+	// what keeps a `( cd x )` from reporting a directory its parent is not in.
+	virtual void on_directory_changed(std::string_view pwd) noexcept { (void)pwd; }
 };
 
 // The non-interactive answer, and the default every `shell_state` starts with.

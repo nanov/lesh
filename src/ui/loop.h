@@ -98,6 +98,7 @@
 #include "lua/key_bindings.h"
 #include "lua/run.h"
 #include "lua/runtime.h"
+#include "lua/terminal.h"
 #include "runtime/cooperation.h"
 #include "ui/consoles.h"
 #include "ui/reactor_call.h"
@@ -471,6 +472,13 @@ struct loop_options {
 	// Terminal.app a soft-wrapped row is still where it was, and the old row count
 	// is still the answer.
 	bool assume_reflow = true;
+
+	// THE TERMINAL INTEGRATION (#405): OSC 133 marks, OSC 7, the title and
+	// the cursor's shape, as `lesh.terminal{}` sets them - read at every
+	// prompt, so a change applies from the next one. Written only when the
+	// loop manages a terminal that is one, never over a pipe. (`TERM=dumb`
+	// never gets here: the shell refuses to edit on it.)
+	lua::terminal_settings terminal{};
 
 	// WHICH OF THE TWO WAYS AN ACCEPTED LINE IS RUN (#208). `LESH_EXECUTION=inline`
 	// picks the other one at the wiring site; every `UiLoop*` and `UiPty*` case
@@ -947,6 +955,11 @@ public:
 	// has no timeout of its own to wake for.
 	void await_deadline(int ms, std::span<const int> wake_on = {}) noexcept;
 
+	// WHAT `cooperation::on_directory_changed` BECOMES (#405): the shell's
+	// `cd` moved, and the terminal hears OSC 7 at once rather than at the
+	// next prompt, so a split opened while `cd x && make` runs opens in `x`.
+	void report_directory(std::string_view pwd) noexcept;
+
 	// --- Rendering -----------------------------------------------------------
 
 	// Lays out and blits. `previous` is kept here, and a full repaint is what
@@ -1317,6 +1330,15 @@ private:
 	// screen, and nothing left to diff against. What a bound function (#186) and
 	// a pick (#251) do before and after they draw over where the prompt was.
 	void erase_frame();
+	// THE TERMINAL INTEGRATION (#405). `begin_prompt_integration` stages what
+	// a new prompt owes the terminal - D for the command before it, OSC 7,
+	// the title - into `_integration_owed`, which the next frame's write
+	// carries. `integrating` is whether anything is written at all.
+	[[nodiscard]] bool integrating() const noexcept { return _integrate; }
+	void begin_prompt_integration();
+	void append_cwd(tl::small_string& out);
+	// `gethostname`, asked once.
+	[[nodiscard]] std::string_view hostname();
 	// The outer walk's events after the one being handled, moved onto the end
 	// of `into` and gone from the walk. Nothing when no outer walk is running.
 	void take_walk_tail(tl::vector<leshper::event>& into);
@@ -1506,6 +1528,20 @@ private:
 	std::uint64_t _signals_drained = 0;
 	tl::small_string _out;
 	tl::small_string _accepted;
+	// THE TERMINAL INTEGRATION'S STATE (#405). `_integrate`: decided at the
+	// read entry, a tty this loop manages. `_integration_owed`: bytes the next
+	// frame's write leads with. `_command_ran`/`_command_status`: whether a C
+	// went out since the last prompt, and the status its D reports.
+	// `_cursor_shape`: the DECSCUSR number last written, 0 for the terminal's
+	// default. `_hostname`: `gethostname`, once.
+	bool _integrate = false;
+	bool _prompted = false;
+	bool _command_ran = false;
+	std::uint8_t _cursor_shape = 0;
+	int _command_status = 0;
+	tl::small_string _integration_owed;
+	tl::small_string _accept_bytes;
+	tl::small_string _hostname;
 	// `bind -x` (#186): the console and what a function left in it.
 	buffer_console _editor_console;
 	tl::small_string _function_text;
@@ -1741,6 +1777,11 @@ public:
 	// AND THE THIRD (#179), the same five lines again.
 	void await_deadline(int ms, std::span<const int> wake_on) noexcept override {
 		_loop->await_deadline(ms, wake_on);
+	}
+
+	// AND `cd`'s (#405): the terminal hears the new directory.
+	void on_directory_changed(std::string_view pwd) noexcept override {
+		_loop->report_directory(pwd);
 	}
 
 private:
