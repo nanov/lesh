@@ -44,6 +44,11 @@ inline constexpr unsigned primary_attributes = 1u << 1;
 // plain `CSI row ; column R` some terminals send instead, accepted only while
 // a query is outstanding. `input_decoder::take_position` has the row.
 inline constexpr unsigned cursor_position = 1u << 2;
+// `CSI ? 2026 ; Ps $ y`, DECRPM's answer to the DECRQM `CSI ? 2026 $ p` for
+// synchronized output (#411). `input_decoder::synchronized_output` says what
+// it answered: Ps 1 or 2 is a terminal that takes the bracket, 0 or 4 (or
+// anything else) one that does not.
+inline constexpr unsigned synchronized_output = 1u << 3;
 } // namespace terminal_report
 
 // Shared with #259's key codes (`key_codes.cpp`), which fold a Ctrl chord the
@@ -225,6 +230,9 @@ public:
 	[[nodiscard]] bool awaiting_position() const noexcept { return _awaiting_position; }
 	[[nodiscard]] unsigned take_position() noexcept { return std::exchange(_position_row, 0u); }
 
+	// The last DECRPM for mode 2026 (#411): true when it said set or reset.
+	[[nodiscard]] bool synchronized_output() const noexcept { return _synchronized_output; }
+
 	// Drops everything held. For the loop's use when the terminal is handed to a
 	// child and taken back (#98), where the bytes in flight belonged to the child.
 	void reset() noexcept;
@@ -240,7 +248,8 @@ private:
 	size_t consume_csi(std::string_view rest, event_sink out);
 	size_t consume_ss3(std::string_view rest, event_sink out);
 	size_t consume_paste(std::string_view rest, event_sink out);
-	void note_report(std::string_view rest, unsigned char final_byte, unsigned row) noexcept;
+	void note_report(std::string_view rest, unsigned char intermediate, unsigned char final_byte,
+	                 unsigned first, unsigned second) noexcept;
 
 	std::chrono::milliseconds _escape_timeout;
 	std::optional<input_instant> _deadline;
@@ -259,6 +268,7 @@ private:
 	unsigned _reports = 0;
 	bool _awaiting_position = false;
 	unsigned _position_row = 0;   // 1-based; 0 is none
+	bool _synchronized_output = false;
 };
 
 // Replaces malformed UTF-8 with U+FFFD, taking ownership (N-4).
