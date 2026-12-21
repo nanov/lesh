@@ -3,3 +3,5 @@
 third_party/luajit/** -text
 # Vendored zsh Test/*.ztst (#295) are kept byte for byte: some carry raw control bytes.
 third_party/zsh-tests/** -text
+# Rex screen captures (#406) are kept byte for byte: format vt ends rows with CRLF.
+tests/fixtures/rex/** -text
