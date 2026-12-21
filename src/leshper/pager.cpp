@@ -258,12 +258,14 @@ void render_pager(surface& page, cluster_pool& pool, const pager_state& pager,
 			// selection drawn as a reverse-video BAR is what every pager looks
 			// like; painting only the letters would leave a ragged highlight
 			// whose width was the candidate's rather than the column's.
-			for (std::uint16_t at_column = start;
-			     at_column < start + grid.entry_width && at_column < page.columns();
-			     ++at_column) {
-				cell& one_cell = page.at(row, at_column);
-				one_cell = blank_cell;
-				one_cell.pen = pen;
+			const int slot_end = std::min<int>(start + grid.entry_width, page.columns());
+			if (slot_end > start) {
+				cell* const line = page.touch_run(row, start, static_cast<std::uint16_t>(slot_end));
+				for (int at_column = start; at_column < slot_end; ++at_column) {
+					cell& one_cell = line[at_column];
+					one_cell = blank_cell;
+					one_cell.pen = pen;
+				}
 			}
 
 			// THE FILE PALETTE COLOURS THE NAME AND ONLY THE NAME (#229), which

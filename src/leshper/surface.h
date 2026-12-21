@@ -4,6 +4,7 @@
 #include "leshtl/name_table.h"
 #include "leshtl/vector.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <string_view>
@@ -276,6 +277,15 @@ public:
 	// Resizes and clears. Deliberately not "resizes and preserves": F-38 owns
 	// what a resize does to content, and a half-answer here would be the thing
 	// its ticket has to unpick. Every row comes back HARD - see below.
+	//
+	// WHAT IT COSTS IS WHAT WAS DRAWN (#401). Every layout sizes its surfaces
+	// to zero and back to the frame, and refilling the whole grid was ~14% of
+	// a popup key on an 80x40 screen. So the storage never shrinks, every cell
+	// of it is blank except the TOUCHED ones - each row keeps the column span a
+	// mutable access has reached since the last clear - and a resize or clear
+	// blanks exactly those spans under the geometry they were drawn in. Cells
+	// a grow adds come blank from the vector. Nothing else changes: the cells
+	// a caller sees after a resize are `blank_cell`, as they always were.
 	void resize(std::uint16_t columns, std::uint16_t rows);
 
 	// Every cell back to `blank_cell`, and every row back to hard: the content
@@ -308,7 +318,14 @@ public:
 	void set_row_starts_hard_line(std::uint16_t row, bool starts) noexcept;
 
 	[[nodiscard]] const cell& at(std::uint16_t row, std::uint16_t column) const noexcept;
+	// Marks the cell touched (#401): a mutable reference is a cell that may
+	// stop being blank, and the next clear has to know to blank it.
 	[[nodiscard]] cell& at(std::uint16_t row, std::uint16_t column) noexcept;
+
+	// The cells [from, to) of `row`, marked touched once - the loops that fill
+	// or copy a run take this rather than pay `at`'s mark per cell. `from <
+	// to <= columns()` and `row < rows()`.
+	[[nodiscard]] cell* touch_run(std::uint16_t row, std::uint16_t from, std::uint16_t to) noexcept;
 
 	[[nodiscard]] cursor_placement& cursor() noexcept { return _cursor; }
 	[[nodiscard]] const cursor_placement& cursor() const noexcept { return _cursor; }
@@ -346,11 +363,32 @@ public:
 	                    const grapheme::width_policy& policy = grapheme::default_width_policy);
 
 	friend bool operator==(const surface& a, const surface& b) noexcept {
+		// The grids only: the storage past them is blank spare (#401).
 		return a._columns == b._columns && a._rows == b._rows && a._cursor == b._cursor
-		    && a._cells == b._cells;
+		    && (a.cell_count() == 0
+		        || std::equal(a._cells.begin(), a._cells.begin() + a.cell_count(), b._cells.begin()));
 	}
 
 private:
+	// One row's touched columns, [begin, end); empty when `begin >= end`.
+	struct touched_span {
+		std::uint16_t begin = 0xFFFF;
+		std::uint16_t end = 0;
+	};
+
+	[[nodiscard]] std::size_t cell_count() const noexcept {
+		return static_cast<std::size_t>(_columns) * _rows;
+	}
+	void touch(std::uint16_t row, std::uint16_t from, std::uint16_t to) noexcept {
+		touched_span& span = _touched[row];
+		if (from < span.begin)
+			span.begin = from;
+		if (to > span.end)
+			span.end = to;
+	}
+	// Blanks every touched cell under the current geometry and forgets the spans.
+	void scrub() noexcept;
+
 	std::uint16_t _columns = 0;
 	std::uint16_t _rows = 0;
 	cursor_placement _cursor;
@@ -364,6 +402,9 @@ private:
 	// a few does not reallocate.
 	static constexpr std::size_t hard_rows_reserved = 64;
 	tl::vector<bool> _hard_rows;
+	// One span per row (#401), sized with `_hard_rows`. Every cell of `_cells`
+	// outside these spans is `blank_cell`, including the spare past the grid.
+	tl::vector<touched_span> _touched;
 };
 
 } // namespace lesh::leshper

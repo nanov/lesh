@@ -65,6 +65,18 @@ constexpr std::array<uint8_t, 256> kWordByte = [] {
 	return t;
 }();
 
+// The bytes skip_quoted_or_expansion's scan stops at: every closer, quote and
+// expansion opener, and the first byte of each word or operator a command list
+// reads (`#`, `<<`, a newline, `case`/`in`/`esac`, a nesting paren). Any other
+// byte is stepped over in a tight loop rather than through a dozen tests
+// (#402) - `$((i+1))` is scanned on every run of the command that holds it.
+constexpr std::array<bool, 256> kScanStop = [] {
+	std::array<bool, 256> t{};
+	for (const char c : std::string_view("\\'\"`$#<\n(){}cie"))
+		t[static_cast<unsigned char>(c)] = true;
+	return t;
+}();
+
 } // namespace
 
 bool lexer::skip_blanks() noexcept {
@@ -652,6 +664,10 @@ uint32_t lexer::skip_quoted_or_expansion(uint32_t at, bool inside_double_quotes,
 	}
 
 	while (depth > 0 && p < _source.size()) {
+		if (!kScanStop[static_cast<unsigned char>(_source[p])]) {
+			++p;
+			continue;
+		}
 		level& cur = stack[depth - 1];
 		// Whether the bytes at this level are a COMMAND LIST. Only there do `case`,
 		// `esac` and `<<` mean what the shell grammar says they mean; inside quotes,

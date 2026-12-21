@@ -1819,6 +1819,41 @@ TEST(LeshperSurface, StartsBlankAndResizeClears) {
 	EXPECT_EQ(glyphs_of(pool, painted, 0), "   ");
 }
 
+// #401: a resize blanks only what was touched, so every door that changes a
+// cell - `write`, a mutable `at`, `touch_run` - has to be seen by the next
+// one, under any geometry the storage is read in after it.
+TEST(LeshperSurface, EveryTouchedCellIsBlankAfterAResizeToAnyShape) {
+	cluster_pool pool;
+	style red;
+	red.attrs = attribute::bold;
+	const auto all_blank = [](const surface& s) {
+		for (std::uint16_t r = 0; r < s.rows(); ++r)
+			for (std::uint16_t c = 0; c < s.columns(); ++c)
+				if (!(s.at(r, c) == blank_cell))
+					return false;
+		return true;
+	};
+	surface s{10, 4};
+	const std::pair<std::uint16_t, std::uint16_t> shapes[] = {
+		{0, 0}, {10, 4}, {3, 13}, {40, 1}, {7, 6}, {10, 4}, {1, 40}};
+	for (const auto& [columns, rows] : shapes) {
+		s.write(pool, 0, 2, "ab\xe4\xb8\x96", red);   // a wide cluster at the end
+		s.write(pool, 3, 9, "z", red);
+		s.at(1, 0).glyph = grapheme_ref::of_ascii('q');
+		cell* run = s.touch_run(2, 4, 8);
+		for (int c = 4; c < 8; ++c)
+			run[c].pen = red;
+		s.resize(columns, rows);
+		EXPECT_TRUE(all_blank(s)) << columns << "x" << rows;
+		s.resize(10, 4);
+		EXPECT_TRUE(all_blank(s));
+	}
+	s.write(pool, 1, 1, "hello", red);
+	s.clear();
+	EXPECT_TRUE(all_blank(s));
+	EXPECT_TRUE(s == surface(10, 4));
+}
+
 TEST(LeshperSurface, LaysAsciiOneCellPerColumnAndCarriesTheStyle) {
 	cluster_pool pool;
 	surface painted{6, 1};
