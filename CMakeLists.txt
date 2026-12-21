@@ -644,6 +644,11 @@ target_link_libraries(lesh_lua PUBLIC lesh_runtime lesh_leshper PRIVATE lesh_lua
 add_library(lesh_ui STATIC
 	src/ui/completion.cpp
 	src/ui/completion.h
+	src/ui/completion_core.cpp
+	src/ui/completion_provider.cpp
+	src/ui/completion_provider.h
+	src/ui/fish_completion.cpp
+	src/ui/fish_completion.h
 	src/ui/directory_cache.cpp
 	src/ui/directory_cache.h
 	src/ui/directory_picker.cpp
