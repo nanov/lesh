@@ -120,9 +120,16 @@ struct overlay_decoration {
 // layout.h promises a walk that carries nothing.
 //
 // LATER WINS, in both directions: a later layer over an earlier one, and within
-// a layer a later span over an earlier one. That is the order
-// `lesh_proposal_read` already reads applied batches in, and it is what makes
-// nesting come out right without an emitter having to sort anything.
+// a layer a later span over an earlier one. It is what makes nesting come out
+// right without an emitter having to sort anything.
+//
+// "LATER" FOR LAYERS IS RANK, NOT ARRIVAL (#424). The layers are kept sorted by
+// `layer::priority` - the reactor's paint priority, then its registration order
+// (`reactor_entry::rank`) - so a later-registered reactor paints over an
+// earlier one whichever's batch for the line landed first. Before #424 it was
+// application order, and the highlighter and a user's reactor traded places
+// from one line to the next. The overlay rule was already rank, and is the same
+// rank.
 class decorations {
 public:
 	// One reactor's last word.
@@ -131,8 +138,9 @@ public:
 		tl::vector<decoration_span> spans;
 		tl::vector<virtual_text> texts;
 		overlay_decoration overlay;
-		// The reactor's registration order (#270), which decides whose overlay
-		// is shown when two layers hold one. Larger is later, and later wins.
+		// The reactor's rank (#270, #424): paint priority, then registration
+		// order. Decides where the layer paints and whose overlay is shown when
+		// two layers hold one. Larger is later, and later wins.
 		std::uint64_t priority = 0;
 
 		friend bool operator==(const layer&, const layer&) noexcept = default;
@@ -262,6 +270,7 @@ private:
 
 	void rebuild();
 	void pick_overlay() noexcept;
+	layer& place(std::size_t from, std::uint64_t priority);
 
 	tl::vector<layer> _layers;
 	// Index of the layer whose overlay wins, or past the end for none.

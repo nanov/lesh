@@ -39,9 +39,14 @@ bool decorations::apply(std::string_view reactor, tl::vector<decoration_span>& s
 		}
 	}
 	if (held == nullptr) {
-		_layers.emplace_back();
-		held = &_layers.back();
+		held = &place(_layers.size(), priority);
 		held->reactor.assign(reactor);
+	} else if (held->priority != priority) {
+		// RE-RANKED (#424): a paint priority set, or a reactor registered again
+		// under its name. The layer moves to where its new rank paints; its
+		// storage moves with it, so nothing is allocated but the shift.
+		const auto at = static_cast<std::size_t>(held - _layers.data());
+		held = &place(at, priority);
 	}
 	const bool painted_before = !held->spans.empty() || !held->texts.empty();
 	const bool painted_now = !spans.empty() || !texts.empty();
@@ -61,6 +66,28 @@ bool decorations::apply(std::string_view reactor, tl::vector<decoration_span>& s
 		rebuild();
 	pick_overlay();
 	return painted_before || painted_now || boxed;
+}
+
+// THE LAYERS ARE KEPT IN PAINT ORDER (#424): ascending rank, and among equal
+// ranks in the order they arrived. `rebuild`'s "later wins" then reads the
+// rank, not which reactor's first batch of the line happened to land first -
+// which is what made the highlighter's spans sit over a user reactor's on one
+// line and under them on the next.
+//
+// `from` is the layer to move, or `_layers.size()` for a new one; answers the
+// layer at its new position. Upper bound, so a layer of equal rank goes above
+// the ones already there - the order a plain append gave before ranks existed.
+decorations::layer& decorations::place(std::size_t from, std::uint64_t priority) {
+	layer moving;
+	if (from < _layers.size()) {
+		moving = std::move(_layers[from]);
+		_layers.erase(_layers.begin() + static_cast<std::ptrdiff_t>(from));
+	}
+	moving.priority = priority;
+	std::size_t at = _layers.size();
+	while (at > 0 && _layers[at - 1].priority > priority)
+		--at;
+	return *_layers.insert(_layers.begin() + static_cast<std::ptrdiff_t>(at), std::move(moving));
 }
 
 void decorations::pick_overlay() noexcept {
@@ -142,8 +169,8 @@ void decorations::rebuild() {
 	// the bottom is what makes the vector's SIZE honest again.
 	std::size_t written = 0;
 
-	// Emission order across the layers, which is application order: the layer
-	// applied later paints over the one applied earlier.
+	// Emission order across the layers, which is paint order (#424, `place`):
+	// the layer of higher rank paints over the one below it.
 	std::size_t total = 0;
 	for (const layer& one : _layers)
 		total += one.spans.size();

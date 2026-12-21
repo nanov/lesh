@@ -37,7 +37,9 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <atomic>
+#include <cstdio>
 #include <dirent.h>
 #include <fcntl.h>
 #include <filesystem>
@@ -597,6 +599,79 @@ TEST_F(AllocationTest, ATimerExpiryCostsNoHeap) {
 	EXPECT_EQ(counted, 0u) << "a timer expiry reached the heap";
 
 	EXPECT_EQ(lesh_timer_stop(&actions, id), LESH_OK);
+}
+
+// --- An animating reactor's frame (#424) ------------------------------------
+
+namespace {
+
+// The rainbow word, in C: one span per byte, its style picked from a table
+// interned before the first frame by the virtual tick, and a rerun asked for
+// on every frame. What a Lua reactor animating with `req:again` does, minus the
+// interpreter.
+struct rainbow {
+	std::array<std::uint32_t, 8> wheel{};
+	std::size_t frames = 0;
+};
+
+std::int32_t rainbow_frame(lesh_request* request, void* userdata) {
+	auto& self = *static_cast<rainbow*>(userdata);
+	std::uint64_t tick = 0;
+	lesh_request_tick(request, &tick);
+	std::size_t length = 0;
+	lesh_request_buffer_length(request, &length);
+	for (std::size_t i = 0; i < length; ++i)
+		lesh_emit_span(request, i, i + 1, self.wheel[(tick + i) % self.wheel.size()]);
+	lesh_request_wake_in(request, 1);
+	++self.frames;
+	return LESH_OK;
+}
+
+} // namespace
+
+TEST_F(AllocationTest, AnAnimatingReactorsFrameCostsNoHeap) {
+	// #424's acceptance: a reactor that runs again every tick through
+	// `lesh_request_wake_in` reaches the heap zero times per frame on lesh's
+	// side - the one deadline, the timer send, the snapshot into the lane's own
+	// storage, the compute, the apply, the sweep and the paint.
+	//
+	// EVERY FRAME CHANGES EVERY SPAN'S STYLE, so the sweep and the paint have
+	// real work each time; the line is the same, so their storage is warm.
+	rainbow wheel;  // before the loop: `~event_loop` drains the emitters, which reads it
+	loop_over_a_pipe driven;
+	leshper::registry& actions = context_of(driven.loop().editor()).actions();
+	driven.loop().attach_registry(actions);
+	for (std::size_t i = 0; i < wheel.wheel.size(); ++i) {
+		char name[16];
+		std::snprintf(name, sizeof(name), "rainbow_%zu", i);
+		ASSERT_EQ(lesh_style_intern(&actions, name, &wheel.wheel[i]), LESH_OK);
+	}
+	ASSERT_EQ(lesh_reactor_register(&actions, "rainbow", LESH_EVENT_BUFFER_CHANGED,
+	                                &rainbow_frame, &wheel),
+	          LESH_OK);
+
+	const auto wait_turn = [&] {
+		int timeout = driven.loop().poll_timeout_ms();
+		if (timeout < 0 || timeout > 50)
+			timeout = 50;
+		driven.loop().turn(timeout);
+	};
+
+	driven.type("lesh is a shell");
+	for (int i = 0; i < 400 && driven.loop().reactor_reruns("rainbow") < 6u; ++i)
+		wait_turn();
+	driven.drain_output();
+	ASSERT_GE(driven.loop().reactor_reruns("rainbow"), 6u) << "the reactor never animated";
+
+	const std::size_t before = driven.loop().reactor_reruns("rainbow");
+	const size_t counted = mallocs_during([&] {
+		for (int i = 0; i < 400 && driven.loop().reactor_reruns("rainbow") < before + 10; ++i)
+			wait_turn();
+	});
+	driven.drain_output();
+	EXPECT_GE(driven.loop().reactor_reruns("rainbow"), before + 10)
+		<< "the frames never came; the count below would be measuring nothing";
+	EXPECT_EQ(counted, 0u) << "an animating reactor's frame reached the heap";
 }
 
 // --- The shell-state reactor's round (the reorg cleanup; #201) -------------

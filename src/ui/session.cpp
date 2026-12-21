@@ -1,4 +1,5 @@
 #include "ui/session.h"
+#include "ui/virtual_clock.h"
 #include "leshtl/clock.h"
 
 #include "leshper/abi.h"
@@ -500,14 +501,8 @@ struct prompt_facts {
 	}
 };
 
-// §6.10's virtual clock: ticks of 10 ms off the monotonic clock. Not the wall
-// clock, which steps when the machine's does - a spinner must not stall or
-// double-step because ntp moved the hour.
-[[nodiscard]] std::uint64_t tick_now() noexcept {
-	const auto since = tl::steady_clock::now().time_since_epoch();
-	const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(since).count();
-	return static_cast<std::uint64_t>(ms) / 10;
-}
+// §6.10's virtual clock is `ui/virtual_clock.h`'s `tick_now`, shared with the
+// reactors' reruns (#424).
 
 // And the wall clock, which IS what the `time` module shows. `localtime_r`
 // rather than `localtime`: the tick path calls this too, and the non-`_r` form

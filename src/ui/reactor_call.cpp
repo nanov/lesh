@@ -33,6 +33,7 @@ void take_snapshot(request_snapshot& into, const leshper::state& target,
 	// not obviously wrong at the point of use. A caller that wants one sets it
 	// after (see the field's note, and `event_loop::notify_reactors`).
 	into.host = nullptr;
+	into.tick = 0;
 }
 
 request_snapshot snapshot_of(const leshper::state& target, std::uint32_t event_kind) {
@@ -60,6 +61,7 @@ void run_reactor_here(std::string_view reactor, lesh_reactor_fn fn, void* userda
 	into.overlay.style_id = 0;
 	into.overlay.generation = 0;
 	into.overlay.cursor = 0;
+	into.wake_in = 0;
 
 	leshper::request_token token;
 	// Moved, not copied: the snapshot has no second reader. It goes BACK at the
@@ -89,6 +91,8 @@ void run_reactor_here(std::string_view reactor, lesh_reactor_fn fn, void* userda
 	token.texts = &into.texts;
 	token.proposals = &into.proposals;
 	token.overlay = &into.overlay;
+	token.tick = snapshot.tick;
+	token.wake_in = &into.wake_in;
 	// Any non-zero value satisfies the ABI's only requirement of a live token,
 	// and since #211 §1.3 it is the whole requirement: the thread key this used to
 	// stamp beside it was a second copy of registry.cpp's, kept so that the two

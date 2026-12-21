@@ -1073,6 +1073,15 @@ public:
 	// Batches dropped because their generation had moved on (N-4, counted).
 	[[nodiscard]] std::size_t dropped_batches() const noexcept { return _dropped; }
 	[[nodiscard]] std::size_t timer_dispatches() const noexcept { return _timer_dispatches; }
+	// THE REACTORS' RERUNS (#424). The one deadline every pending
+	// `lesh_request_wake_in` and `lesh_reactor_wake` is folded into, as a tick
+	// of the virtual clock (`ui/virtual_clock.h`), or 0 when none is pending -
+	// and then the poll timeout does not hear of reactors at all. `reactor_wake_at`
+	// is one reactor's own pending tick, 0 for none; `reactor_reruns` counts the
+	// LESH_EVENT_TIMER sends it has had.
+	[[nodiscard]] std::uint64_t reactor_wake_deadline() const noexcept { return _reactor_wake_next; }
+	[[nodiscard]] std::uint64_t reactor_wake_at(std::string_view reactor) const noexcept;
+	[[nodiscard]] std::size_t reactor_reruns(std::string_view reactor) const noexcept;
 
 	// --- The reactor fibers (#202) -------------------------------------------
 
@@ -1209,6 +1218,24 @@ private:
 	void drain_signal_topic(turn_result& result);
 	void drain_watch_topic(std::size_t slot, int polled_fd, turn_result& result);
 	void fire_timers(leshper::input_instant now, turn_result& result);
+	// THE REACTORS' RERUNS (#424), the timer topic's second half. `lesh_reactor_wake`
+	// calls taken off the registry become reruns due now; then every lane whose
+	// tick has come is sent LESH_EVENT_TIMER and the one deadline is recomputed.
+	// At the prompt only, as a timer is: while a command runs they wait.
+	void fire_reactor_wakes(leshper::input_instant now);
+	// One lane's rerun due at `tick`, folded into the one deadline.
+	void schedule_rerun(reactor_lane& lane, std::uint64_t tick) noexcept;
+	// The earliest pending rerun over every lane, into `_reactor_wake_next`.
+	void recompute_reactor_wake() noexcept;
+	// Every pending rerun dropped, the registry's wake flags with them: the line
+	// they were asked for is accepted or cancelled.
+	void cancel_reactor_wakes() noexcept;
+	// One send to one lane, with the snapshot the send carries. What a keystroke's
+	// fan-out does per reactor and what a rerun does; `kinds` is the event kind.
+	void send_to_lane(reactor_lane& lane, std::uint32_t kinds, bool host_stamped,
+	                  std::uint64_t tick);
+	// The dispatch table, rebuilt if the registry moved under it.
+	void ensure_dispatch_table();
 
 	void handle(const leshper::event& incoming, turn_result& result);
 	// Everything a turn's effects ask for, and the ONE place any of it happens
@@ -1754,6 +1781,10 @@ private:
 	std::size_t _applied = 0;
 	std::size_t _dropped = 0;
 	std::size_t _timer_dispatches = 0;
+	// The earliest tick any lane's rerun is due at, 0 for none (#424); and the
+	// registry's `reactor_wakes` as this loop last took it.
+	std::uint64_t _reactor_wake_next = 0;
+	std::uint64_t _reactor_wakes_seen = 0;
 
 	// THE SCHEDULER, AND THE FIBERS IN IT. Declared after everything a fiber's body
 	// reaches through `this`, and BEFORE nothing - a fiber never outlives the loop,

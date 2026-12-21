@@ -140,13 +140,17 @@ void remember_reactor(journal& j, lesh_registry* registry, std::string_view name
 	void* userdata = nullptr;
 	std::uint32_t mask = 0;
 	std::uint64_t priority = 0;
+	std::int32_t paint_priority = 0;
 	const bool had = lesh_reactor_lookup(registry, key.c_str(), &fn, &userdata, &mask) == LESH_OK
-	                 && lesh_reactor_priority(registry, key.c_str(), &priority) == LESH_OK;
-	// Put back at its old priority (#312), not as the newest registration.
-	j.undo([registry, key = std::move(key), had, fn, userdata, mask, priority] {
-		if (had)
+	                 && lesh_reactor_priority(registry, key.c_str(), &priority) == LESH_OK
+	                 && lesh_reactor_paint_priority(registry, key.c_str(), &paint_priority) == LESH_OK;
+	// Put back at its old priority (#312), not as the newest registration, and
+	// at its old paint priority (#424).
+	j.undo([registry, key = std::move(key), had, fn, userdata, mask, priority, paint_priority] {
+		if (had) {
 			(void)lesh_reactor_restore(registry, key.c_str(), mask, fn, userdata, priority);
-		else
+			(void)lesh_reactor_set_paint_priority(registry, key.c_str(), paint_priority);
+		} else
 			(void)lesh_reactor_unregister(registry, key.c_str());
 	});
 }

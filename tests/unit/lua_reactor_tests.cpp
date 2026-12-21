@@ -256,6 +256,56 @@ TEST_F(LuaReactor, AHandleUnregistersItsReactor) {
 	EXPECT_EQ(reg.reactors.find("r"), nullptr);
 }
 
+// #424: `req:again(ms)` runs the reactor again on the same line with the
+// "timer" event, `req:tick()` is the virtual clock it was taken at, and
+// `lesh.now()` is that clock in milliseconds.
+TEST_F(LuaReactor, AgainRunsTheReactorOnTheSameLineWithTheTimerEvent) {
+	ASSERT_TRUE(run("events, ticks = {}, {}\n"
+	                "local t0 = lesh.now()\n"
+	                "assert(type(t0) == 'number' and lesh.now() >= t0)\n"
+	                "h = lesh.reactor{ name = 'rain', events = { 'buffer_changed' }, priority = 5,\n"
+	                "  run = function(req)\n"
+	                "    events[#events + 1] = req:event()\n"
+	                "    ticks[#ticks + 1] = req:tick()\n"
+	                "    assert(req:tick() <= math.floor(lesh.now() / 10))\n"
+	                "    if #events < 4 then req:again(5) end\n"
+	                "    req:span(1, req:len(), 'error')\n"
+	                "  end }\n"
+	                "assert(h)"))
+		<< lua.last_error();
+	ASSERT_NE(reg.reactors.find("rain"), nullptr);
+	EXPECT_EQ(reg.reactors.find("rain")->paint_priority, 5);
+	start();
+	tty.type("x");
+	ASSERT_TRUE(turn_until([&] { return run("assert(#events == 4)"); })) << lua.last_error();
+	EXPECT_TRUE(run("assert(events[1] == 'buffer_changed', events[1])\n"
+	                "for i = 2, 4 do assert(events[i] == 'timer', events[i]) end\n"
+	                "for i = 2, 4 do assert(ticks[i] > ticks[i - 1]) end"))
+		<< lua.last_error();
+	EXPECT_EQ(loop->reactor_wake_deadline(), 0u) << "it stopped asking and nothing is pending";
+
+	// `handle:wake()` asks for one more run; a closed handle wakes nothing.
+	ASSERT_TRUE(run("assert(h:wake() == true)")) << lua.last_error();
+	ASSERT_TRUE(turn_until([&] { return run("assert(#events == 5)"); })) << lua.last_error();
+	EXPECT_TRUE(run("assert(events[5] == 'timer')")) << lua.last_error();
+	EXPECT_TRUE(run("h:close(); local ok, err = h:wake(); assert(ok == nil and err == 'closed')"))
+		<< lua.last_error();
+}
+
+TEST_F(LuaReactor, APriorityThatIsNotAnIntegerRaisesAndAgainChecksItsArgument) {
+	EXPECT_FALSE(run("lesh.reactor{ name = 'p', events = { 'cursor_moved' }, run = print, priority = 1.5 }"));
+	EXPECT_NE(lua.last_error().find("priority must be an integer"), std::string::npos)
+		<< lua.last_error();
+	EXPECT_FALSE(run("lesh.reactor{ name = 'p', events = { 'cursor_moved' }, run = print, priority = 'high' }"));
+	ASSERT_TRUE(run("failed = nil\n"
+	                "lesh.reactor{ name = 'q', events = { 'buffer_changed' },\n"
+	                "  run = function(req) failed = not pcall(req.again, req, -1) end }"))
+		<< lua.last_error();
+	start();
+	tty.type("y");
+	ASSERT_TRUE(turn_until([&] { return run("assert(failed == true)"); })) << lua.last_error();
+}
+
 // THE RUNAWAY GUARD (#309). A reactor that loops without polling is stopped
 // once its slice passes the budget, the error is reported once, and the loop
 // goes on: the next keystroke is read and the same reactor runs normally on it.
