@@ -2,6 +2,7 @@
 
 #include "leshper/blit.h"
 #include "leshper/style_grammar.h"
+#include "substrate/numeric.h"
 
 namespace lesh::leshper {
 
@@ -34,6 +35,8 @@ call_op op_named(std::string_view name) noexcept {
 	return call_op::none;
 }
 
+// `N`, `N.D`, `.D`, each with an optional `%`: the digits through the one
+// numeric parser (substrate/numeric.h), the point and the scale here.
 bool parse_amount(std::string_view text, double& out) noexcept {
 	bool percent = false;
 	if (!text.empty() && text.back() == '%') {
@@ -42,26 +45,20 @@ bool parse_amount(std::string_view text, double& out) noexcept {
 	}
 	if (text.empty() || text.size() > 12)
 		return false;
-	double whole = 0, frac = 0, scale = 1;
-	bool dot = false, digits = false;
-	for (const char c : text) {
-		if (c == '.' && !dot) {
-			dot = true;
-			continue;
-		}
-		if (c < '0' || c > '9')
-			return false;
-		digits = true;
-		if (dot) {
-			scale /= 10;
-			frac += (c - '0') * scale;
-		} else {
-			whole = whole * 10 + (c - '0');
-		}
-	}
-	if (!digits)
+	const auto limit = static_cast<std::uint64_t>(policy_for(numeric_site::theme_amount).high);
+	const std::size_t dot = text.find('.');
+	const std::string_view whole_text = text.substr(0, dot);
+	const std::string_view fraction_text =
+		dot == std::string_view::npos ? std::string_view{} : text.substr(dot + 1);
+	const digit_run whole = scan_digits(whole_text, 10, limit);
+	const digit_run fraction = scan_digits(fraction_text, 10, limit);
+	if (whole.consumed != whole_text.size() || fraction.consumed != fraction_text.size()
+	    || whole.consumed + fraction.consumed == 0)
 		return false;
-	out = whole + frac;
+	double scale = 1;
+	for (std::size_t i = 0; i < fraction.consumed; ++i)
+		scale *= 10;
+	out = static_cast<double>(whole.value) + static_cast<double>(fraction.value) / scale;
 	if (percent)
 		out /= 100;
 	return out <= 1.0;

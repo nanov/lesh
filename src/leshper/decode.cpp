@@ -685,15 +685,11 @@ bool parse_osc_rgb(std::string_view text, rgb& out) noexcept {
 		const std::string_view part = i < 2 ? text.substr(0, slash) : text;
 		if (part.empty() || part.size() > 4 || (i < 2 && slash == std::string_view::npos))
 			return false;
-		unsigned value = 0;
-		for (const char c : part) {
-			const int nibble = c >= '0' && c <= '9' ? c - '0'
-			                   : c >= 'a' && c <= 'f' ? c - 'a' + 10
-			                   : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
-			if (nibble < 0)
-				return false;
-			value = value * 16 + static_cast<unsigned>(nibble);
-		}
+		const auto limit = static_cast<std::uint64_t>(policy_for(numeric_site::osc_color_reply).high);
+		const digit_run run = scan_digits(part, 16, limit);
+		if (run.consumed != part.size())
+			return false;
+		const auto value = static_cast<unsigned>(run.value);
 		const unsigned most = (1u << (4 * part.size())) - 1;
 		channel[i] = static_cast<std::uint8_t>((value * 255 + most / 2) / most);
 		if (i < 2)
@@ -735,11 +731,13 @@ size_t input_decoder::consume_osc(std::string_view rest) {
 	} else if (body.substr(0, 2) == "4;") {
 		body.remove_prefix(2);
 		const std::size_t semi = body.find(';');
-		unsigned slot = 0;
 		bool digits = semi != 0 && semi != std::string_view::npos && semi <= 3;
-		for (std::size_t i = 0; digits && i < semi; ++i) {
-			digits = body[i] >= '0' && body[i] <= '9';
-			slot = slot * 10 + static_cast<unsigned>(body[i] - '0');
+		unsigned slot = 0;
+		if (digits) {
+			const digit_run run = scan_digits(body.substr(0, semi), 10,
+			                                  static_cast<std::uint64_t>(policy_for(numeric_site::osc_color_reply).high));
+			digits = run.consumed == semi;
+			slot = static_cast<unsigned>(run.value);
 		}
 		if (digits && slot < 16 && parse_osc_rgb(body.substr(semi + 1), value)) {
 			_colors.ansi[slot] = value;

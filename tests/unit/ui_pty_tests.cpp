@@ -15,6 +15,7 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -3406,11 +3407,20 @@ TEST(UiPtyCompletion, ThePopupOpensMovesFiltersAndKeepsEntersRuleInBothModes) {
 			EXPECT_TRUE(shell.wait_for_uncoloured("f alpha.txt"))
 				<< mode_name(execution) << ": half a popup; saw: " << shell.seen();
 		};
+		// Each expected line counted, so a later step that expects the same
+		// line as an earlier one waits for its own (#381 follow-up: the third
+		// step's `al: No such file` was satisfied by the first's, and the
+		// fourth step's keys reached the third's command).
+		std::map<std::string, std::size_t> expected_counts;
 		const auto ran = [&](const std::string& expect) {
 			++prompts;
-			EXPECT_TRUE(shell.wait_for(expect))
+			const std::size_t times = ++expected_counts[expect];
+			EXPECT_TRUE(shell.wait_for(expect, times))
 				<< mode_name(execution) << ": wanted `" << expect << "`; saw: " << shell.seen();
-			EXPECT_TRUE(shell.wait_for(kPrompt, prompts))
+			// A prompt after a command, which turns bracketed paste back on: a
+			// frame repainted under the popup draws the prompt's text again
+			// and is not one.
+			EXPECT_TRUE(shell.wait_for("\x1b[?2004hlesh-test>", prompts))
 				<< mode_name(execution) << ": no prompt; saw: " << shell.seen();
 		};
 

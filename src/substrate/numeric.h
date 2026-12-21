@@ -129,6 +129,8 @@ enum class numeric_site : uint8_t {
 	prompt_variable,              // `$SHLVL` for `%L`          prompt_escapes.cpp
 	panel_option,                 // `height = 35`, `max_height = 0.5`  panel.cpp
 	completion_setting,           // `popup.max_height = 8`  completion_settings.h
+	osc_color_reply,              // `OSC 4 ; 12 ; rgb:8/8/8`          decode.cpp
+	theme_amount,                 // `darken(bg,6%)`, `0.06`      theme_spec.cpp
 	count_,                       // must stay last
 };
 
@@ -300,6 +302,11 @@ inline constexpr numeric_policy kNumericPolicies[] = {
 	// `lesh.complete`'s counts, and the whole part and the decimals of
 	// `popup.max_width`. Which range a setting takes is the caller's.
 	{numeric_site::completion_setting,         0,              INT64_MAX,      false, numeric_blanks::none},
+	// A terminal's colour answer (#381 follow-up): the palette slot and each
+	// channel's one to four hex digits. Which range each takes is the caller's.
+	{numeric_site::osc_color_reply,            0,              INT64_MAX,      false, numeric_blanks::none},
+	// A derived colour's amount: the whole part and the decimals, each a run.
+	{numeric_site::theme_amount,               0,              INT64_MAX,      false, numeric_blanks::none},
 };
 
 // The registry guard, in #35's shape. The first catches a site added to the enum
