@@ -2,6 +2,7 @@
 
 #include "leshtl/heap.h"
 #include "leshtl/small_string.h"
+#include "sound/libc_shim.h"
 #include "sound/mixer.h"
 #include "sound/queue.h"
 #include "substrate/log.h"
@@ -173,6 +174,14 @@ bool detect() noexcept {
 		return false;
 	if (g_engine != nullptr)
 		return true;
+#if defined(__APPLE__)
+	// The threads, dlopen and stdio miniaudio uses, resolved now rather than at
+	// every exec (libc_shim.h). Before anything below can call one.
+	if (!lesh_shim_load()) {
+		give_up("libSystem's functions could not be resolved", MA_ERROR);
+		return false;
+	}
+#endif
 	ma_backend backends[2]{};
 	ma_uint32 count = 0;
 	switch (g_backend) {

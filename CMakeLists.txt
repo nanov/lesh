@@ -319,12 +319,30 @@ add_library(lesh_tinysoundfont OBJECT src/sound/tinysoundfont.c)
 target_include_directories(lesh_tinysoundfont SYSTEM PRIVATE "${PROJECT_SOURCE_DIR}/third_party/tinysoundfont")
 target_compile_definitions(lesh_tinysoundfont PRIVATE ${LESH_TINYSOUNDFONT_CONFIG})
 target_compile_options(lesh_tinysoundfont PRIVATE -w)
+# Sound's libc on macOS (libc_shim.h): every file above and every sound
+# source below is compiled with the header forced in first, which renames the
+# 34 libSystem functions nothing else in lesh imports to wrappers resolved on
+# the first sound, so no exec binds them (tools/dynamic_surface.py holds the
+# count). The wrappers' own file is a separate C object without that header,
+# and with -fno-builtin so its math stays the `pow` and `exp` lesh already
+# imports. _FORTIFY_SOURCE is off for the vendored C, whose checked memset
+# would import __memset_chk.
+set(LESH_SOUND_SHIM "")
+if(APPLE)
+	set(LESH_SOUND_SHIM "SHELL:-include ${PROJECT_SOURCE_DIR}/src/sound/libc_shim.h")
+	target_compile_options(lesh_miniaudio PRIVATE ${LESH_SOUND_SHIM} -DLESH_SHIM_POW -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0)
+	target_compile_options(lesh_tinysoundfont PRIVATE ${LESH_SOUND_SHIM} -DLESH_SHIM_POW -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0)
+endif()
+add_library(lesh_sound_shim OBJECT src/sound/libc_shim.c)
+target_compile_options(lesh_sound_shim PRIVATE -w -fno-builtin)
 add_library(lesh_sound STATIC
 	$<TARGET_OBJECTS:lesh_miniaudio>
 	$<TARGET_OBJECTS:lesh_tinysoundfont>
+	$<TARGET_OBJECTS:lesh_sound_shim>
 	src/sound/abc.cpp
 	src/sound/engine.cpp
 	src/sound/engine.h
+	src/sound/libc_shim.h
 	src/sound/midi.cpp
 	src/sound/mixer.cpp
 	src/sound/mixer.h
@@ -338,6 +356,7 @@ target_link_libraries(lesh_sound PUBLIC lesh_substrate)
 target_include_directories(lesh_sound SYSTEM PRIVATE "${PROJECT_SOURCE_DIR}/third_party/miniaudio"
 	"${PROJECT_SOURCE_DIR}/third_party/tinysoundfont")
 target_compile_definitions(lesh_sound PRIVATE ${LESH_MINIAUDIO_CONFIG} ${LESH_TINYSOUNDFONT_CONFIG})
+target_compile_options(lesh_sound PRIVATE ${LESH_SOUND_SHIM})
 if(NOT APPLE)
 	target_link_libraries(lesh_sound PUBLIC ${CMAKE_DL_LIBS} m pthread)
 endif()
