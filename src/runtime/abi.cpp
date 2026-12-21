@@ -150,7 +150,10 @@ int32_t lesh_option_get(lesh_shell* shell, const char* name, size_t name_len, in
 	const std::string_view wanted = view(name, name_len);
 	for (const auto& row : shell_state::option_table()) {
 		if (!row.name.empty() && row.name == wanted) {
-			*enable_out = state_of(shell).opts().*(row.field) ? 1 : 0;
+			const shell_state& state = state_of(shell);
+			*enable_out = (row.field == &shell_state::options::sound ? state.sound_on()
+			                                                         : state.opts().*(row.field))
+			                  ? 1 : 0;
 			return LESH_OK;
 		}
 	}
@@ -168,6 +171,12 @@ int32_t lesh_option_set(lesh_shell* shell, const char* const* names, const size_
 	int32_t failed = 0;
 	for (size_t i = 0; i < count; ++i) {
 		const std::string_view name = entry(names, name_lens, i);
+		// #416: `sound` on where there is no audio device stays off.
+		if (name == "sound" && state.sound_refused(enable[i] != 0)) {
+			status[i] = LESH_ERR_REFUSED;
+			++failed;
+			continue;
+		}
 		const bool known = !name.empty() && state.set_option(name, enable[i] != 0, where);
 		status[i] = known ? LESH_OK : LESH_ERR_NOTFOUND;
 		failed += known ? 0 : 1;

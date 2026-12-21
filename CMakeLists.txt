@@ -281,6 +281,52 @@ add_library(lesh_substrate STATIC
 	src/substrate/unwind_canary.h)
 target_link_libraries(lesh_substrate PUBLIC lesh_leshtl)
 
+# sound: simple tones on the audio device (#416, ADR-0025) - the note and
+# tune parser, the SPSC queue, the synth the audio callback runs, and the lazy
+# engine over miniaudio. Below lesh_runtime, beside lesh_syntax: the `sound`
+# builtin and `lesh.sound` both reach it, and it reaches nothing of the shell -
+# what it depends on is assertions, the logger and libc.
+#
+# miniaudio is compiled ONCE, as C, in `src/sound/miniaudio.c`, with `-w` and
+# without lesh_options (vendored code is held to neither our warnings nor our
+# sanitizers). Its `MA_*` configuration is compile definitions here, not
+# macros in that file, because `synth.cpp` and `engine.cpp` include the header
+# too and must see the same struct layouts. What it keeps: device playback,
+# `ma_waveform` and `ma_noise`. What it drops: decoding, encoding, the resource
+# manager, the node graph and the engine. Backends: CoreAudio on macOS, ALSA
+# and PulseAudio elsewhere, and the null device, which only the tests select.
+# Runtime linking is miniaudio's default: the audio libraries are dlopen'd on
+# the first sound and never linked, so no dylib is added (ADR-0005).
+set(LESH_MINIAUDIO_CONFIG
+	MA_NO_DECODING MA_NO_ENCODING MA_NO_RESOURCE_MANAGER MA_NO_NODE_GRAPH MA_NO_ENGINE
+	MA_ENABLE_ONLY_SPECIFIC_BACKENDS MA_ENABLE_NULL)
+if(APPLE)
+	list(APPEND LESH_MINIAUDIO_CONFIG MA_ENABLE_COREAUDIO)
+else()
+	list(APPEND LESH_MINIAUDIO_CONFIG MA_ENABLE_ALSA MA_ENABLE_PULSEAUDIO)
+endif()
+# An OBJECT library of its own, so that nothing of lesh_options reaches it:
+# not our warnings, not the sanitizers, not the C++-only flags.
+add_library(lesh_miniaudio OBJECT src/sound/miniaudio.c)
+target_include_directories(lesh_miniaudio SYSTEM PRIVATE "${PROJECT_SOURCE_DIR}/third_party/miniaudio")
+target_compile_definitions(lesh_miniaudio PRIVATE ${LESH_MINIAUDIO_CONFIG})
+target_compile_options(lesh_miniaudio PRIVATE -w)
+add_library(lesh_sound STATIC
+	$<TARGET_OBJECTS:lesh_miniaudio>
+	src/sound/engine.cpp
+	src/sound/engine.h
+	src/sound/note.cpp
+	src/sound/note.h
+	src/sound/queue.h
+	src/sound/synth.cpp
+	src/sound/synth.h)
+target_link_libraries(lesh_sound PUBLIC lesh_substrate)
+target_include_directories(lesh_sound SYSTEM PRIVATE "${PROJECT_SOURCE_DIR}/third_party/miniaudio")
+target_compile_definitions(lesh_sound PRIVATE ${LESH_MINIAUDIO_CONFIG})
+if(NOT APPLE)
+	target_link_libraries(lesh_sound PUBLIC ${CMAKE_DL_LIBS} m pthread)
+endif()
+
 # syntax: lexer, tokens, and (later) the parser. The replacement front end.
 # Depends only on the substrate - never on legacy, never on the executor. That is
 # the dependency rule from the scope spec, made enforceable: this target does not
@@ -308,6 +354,7 @@ add_library(lesh_runtime STATIC
 	src/runtime/builtin_bindkey.cpp
 	src/runtime/builtin_print.cpp
 	src/runtime/builtin_printf.cpp
+	src/runtime/builtin_sound.cpp
 	src/runtime/builtin_functions.cpp
 	src/runtime/builtin_typeset.cpp
 	src/runtime/builtins.cpp
@@ -348,7 +395,7 @@ add_library(lesh_runtime STATIC
 	src/runtime/zle.cpp
 	src/runtime/zle.h
 	src/runtime/shell_state.h)
-target_link_libraries(lesh_runtime PUBLIC lesh_syntax)
+target_link_libraries(lesh_runtime PUBLIC lesh_syntax lesh_sound)
 
 # leshper: the line editor's state machine, its events and its effects.
 #
@@ -609,6 +656,8 @@ add_library(lesh_lua STATIC
 	"${CMAKE_CURRENT_BINARY_DIR}/generated/lua/prelude.cpp"
 	src/lua/run.cpp
 	src/lua/run.h
+	src/lua/sound.cpp
+	src/lua/sound.h
 	src/lua/runtime.cpp
 	src/lua/runtime.h
 	src/lua/stdlib.cpp
@@ -943,6 +992,7 @@ add_executable(lesh_tests
 	tests/unit/test_builtin_tests.cpp
 	tests/unit/utility_builtins_tests.cpp
 	tests/unit/signal_tests.cpp
+	tests/unit/sound_tests.cpp
 	tests/unit/substrate_contract_tests.cpp)
 # `lesh_fiber` IS NO LONGER NAMED HERE (#202). It used to be, because nothing
 # else in the tree linked it; `lesh_ui` links it PUBLIC now, so it arrives
@@ -1033,6 +1083,7 @@ file(GLOB_RECURSE LESH_PUBLIC_HEADERS
 	${PROJECT_SOURCE_DIR}/src/substrate/*.h
 	${PROJECT_SOURCE_DIR}/src/syntax/*.h
 	${PROJECT_SOURCE_DIR}/src/fiber/*.h
+	${PROJECT_SOURCE_DIR}/src/sound/*.h
 	${PROJECT_SOURCE_DIR}/src/leshper/*.h
 	${PROJECT_SOURCE_DIR}/src/leshnici/*.h
 	${PROJECT_SOURCE_DIR}/src/runtime/*.h

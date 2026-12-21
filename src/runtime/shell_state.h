@@ -1133,6 +1133,13 @@ public:
 		// command search and nothing else, and a script that wants `ls` in-process
 		// says `set -o leshnici` at its top.
 		bool leshnici = false;        // -o leshnici
+		// -o sound (#416): lesh's own, like `highlight`. What it HOLDS is the
+		// user's wish; what it READS as is the wish AND the platform's support
+		// (`sound_on`), which asks the sound engine's one-time detection. ON
+		// by default; turning it on where there is no device is refused and
+		// leaves it off; off makes every `sound` and `lesh.sound` call a no-op
+		// answering false.
+		bool sound = true;            // -o sound
 		// THE OPTIONS LESH READS WHERE THE PRESETS DIFFER (#329): one bit per
 		// zsh_opt::opt, so a read is one AND - the `[[` and the expander read
 		// it on every word. Starts at the lesh preset, which is zsh's; `emulate`
@@ -1161,7 +1168,7 @@ public:
 		std::string_view name;  // empty when POSIX gives it no `-o` spelling
 		bool options::*field;
 	};
-	static constexpr size_t kOptionCount = 19;
+	static constexpr size_t kOptionCount = 20;
 	[[nodiscard]] static const std::array<option_descriptor, kOptionCount>&
 		option_table() noexcept;
 
@@ -1974,6 +1981,19 @@ public:
 	[[nodiscard]] bool extension_builtins_enabled() const noexcept {
 		return _options.leshnici && _extension_builtin_count != 0;
 	}
+
+	// `-o sound` as every door reads it (#416): wanted AND supported. The
+	// first read where it is wanted runs the sound engine's detection, once
+	// per process (src/sound/engine.h); `set -o` and `setopt` with no operand
+	// list what is held and detect nothing.
+	[[nodiscard]] bool sound_on() const noexcept;
+	// The same answer, and where there is no support the held value is turned
+	// off too, so the listings agree from then on. What `sound` and
+	// `lesh.sound` ask before every call.
+	[[nodiscard]] bool sound_enabled() noexcept;
+	// Whether turning `sound` on is refused: it is off now and the platform
+	// has no audio device. Asking detects; turning it off is never refused.
+	[[nodiscard]] bool sound_refused(bool enable) const noexcept;
 
 private:
 	struct variable {

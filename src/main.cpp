@@ -42,6 +42,7 @@ x .d88"               z`    ^%    .uef^"
 #include "runtime/invocation.h"
 #include "runtime/script_host.h"
 #include "runtime/shell_state.h"
+#include "sound/engine.h"
 #include "substrate/fork_guard.h"
 #include "substrate/log.h"
 #include "substrate/unwind_canary.h"
@@ -274,6 +275,8 @@ int run_interactive(lesh::runtime::shell_state& state, lesh::tl::buffer_pool& po
 	if (tty_fd != -1)
 		::close(tty_fd);
 	// ADR-0007: the logger owns two descriptors, and this is where they go back.
+	// The sound engine first: it may log as it closes the device (#416).
+	lesh::sound::shutdown();
 	lesh::log::shutdown();
 	return status;
 }
@@ -334,6 +337,12 @@ int count_of(char** argv) {
 // without a terminal - and without the usage error, whose `exit` would run
 // this process's atexit handlers. Anything else is exec'd, as it was.
 bool fresh_accepts(char** argv) {
+	// A process that has loaded the system's audio libraries (#416) has their
+	// threads; a forked child of it cannot use them (CoreFoundation refuses
+	// after a fork), and a script run in place would be silent. The exec'd one
+	// starts with none and plays.
+	if (lesh::sound::touched())
+		return false;
 	if (const auto used = inherited_stack(static_cast<const char*>(__builtin_frame_address(0)));
 	    used && *used > stack_limit() / 16)
 		return false;
@@ -376,7 +385,9 @@ bool fresh_accepts(char** argv) {
 // deleted, so the variable is no longer read and setting it does nothing.
 int main(int argc, char **argv) {
 	g_stack_top = static_cast<char*>(__builtin_frame_address(0));
-	return start_shell(argc, argv, nullptr);
+	const int status = start_shell(argc, argv, nullptr);
+	lesh::sound::shutdown();  // ADR-0007; nothing to do unless a sound played (#416)
+	return status;
 }
 
 namespace {

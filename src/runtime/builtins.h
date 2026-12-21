@@ -216,7 +216,7 @@ struct builtin_descriptor {
 // `getopts` is regular and not special: POSIX 2.14 lists it nowhere in the
 // special set, so its failure must not exit a non-interactive shell - `getopts`
 // with too few operands has to report and carry on, the way dash does.
-constexpr std::array<builtin_descriptor, 61> kBuiltinRegistry = {{
+constexpr std::array<builtin_descriptor, 62> kBuiltinRegistry = {{
 	// POSIX XCU 2.14, the special builtins. The list is closed and the membership
 	// matters: a failure in one of these exits a non-interactive shell, and
 	// assignments preceding one persist.
@@ -387,6 +387,10 @@ constexpr std::array<builtin_descriptor, 61> kBuiltinRegistry = {{
 	 builtin_output::declares},
 	{"setopt", builtin_kind::regular, builtin_home::table, builtin_report::name,
 	 "setopt [option...]"},
+	// `sound` (#416) is lesh's own: tones on the audio device, the engine
+	// `lesh.sound` drives. Reported by name - there is no `/usr/bin/sound`.
+	{"sound", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "sound note|tone|tune|on|off|stop|volume|available [argument...]"},
 	{"typeset", builtin_kind::regular, builtin_home::table, builtin_report::name,
 	 "typeset [-aiglLmpRrUuxZ] [+gilLmRrUuxZ] [name[=value]...]",
 	 builtin_output::declares},
@@ -813,6 +817,9 @@ builtin_result hash(shell_state& state, char** argv);
 
 // `printf` (#299), defined in builtin_printf.cpp.
 builtin_result builtin_printf(shell_state& state, char** argv);
+
+// `sound` (#416), defined in builtin_sound.cpp.
+builtin_result builtin_sound(shell_state& state, char** argv);
 
 // zsh's `bindkey` and `zle` (#369), defined in builtin_bindkey.cpp.
 builtin_result builtin_bindkey(shell_state& state, char** argv);

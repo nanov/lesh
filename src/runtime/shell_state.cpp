@@ -3,6 +3,7 @@
 
 #include "runtime/diagnostic.h"
 #include "runtime/prompt_escapes.h"
+#include "sound/engine.h"
 #include "syntax/deparse.h"
 #include "syntax/parser.h"
 #include "substrate/grapheme.h"
@@ -1936,12 +1937,25 @@ constexpr std::array<shell_state::option_descriptor, shell_state::kOptionCount> 
 	{'\0', "leshnici",  &options::leshnici},
 	{'\0', "nolog",     &options::no_log},
 	{'\0', "pipefail",  &options::pipefail},
+	{'\0', "sound",     &options::sound},
 	{'\0', "vi",        &options::vi},
 	// `zsh` was a row here (#283) until #329 made `set -o zsh` mean
 	// `emulate zsh`: an alias for a preset is not a value `set +o` could
 	// list and restore.
 }};
 } // namespace
+
+bool shell_state::sound_on() const noexcept { return _options.sound && sound::supported(); }
+
+bool shell_state::sound_enabled() noexcept {
+	if (_options.sound && !sound::supported())
+		_options.sound = false;
+	return _options.sound;
+}
+
+bool shell_state::sound_refused(bool enable) const noexcept {
+	return enable && !_options.sound && !sound::supported();
+}
 
 const std::array<shell_state::option_descriptor, shell_state::kOptionCount>&
 shell_state::option_table() noexcept {

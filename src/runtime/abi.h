@@ -64,12 +64,14 @@ typedef struct lesh_origin {
 /* --- options -------------------------------------------------------------- */
 
 /* `*enable_out` is 0 or 1. LESH_ERR_NOTFOUND for a name `set -o` does not
- * know. */
+ * know. `sound` reads as on only where it is set AND the platform can play,
+ * which runs the sound engine's one-time detection (#416). */
 int32_t lesh_option_get(lesh_shell* shell, const char* name, size_t name_len,
                         int32_t* enable_out);
 
-/* `enable[i]` is 0 or 1. Per entry: LESH_OK, or LESH_ERR_NOTFOUND for an
- * unknown name (nothing changed for it). */
+/* `enable[i]` is 0 or 1. Per entry: LESH_OK, LESH_ERR_NOTFOUND for an
+ * unknown name, or LESH_ERR_REFUSED for turning `sound` on where there is no
+ * audio device (#416); nothing changed for a failed entry. */
 int32_t lesh_option_set(lesh_shell* shell, const char* const* names, const size_t* name_lens,
                         const int32_t* enable, size_t count, const lesh_origin* origin,
                         int32_t* status);

@@ -1446,6 +1446,9 @@ bool state_option_on(const shell_state& state, state_option which) noexcept {
 bool refuses_change(const shell_state& state, std::string_view name, bool enable) noexcept {
 	if (name == "exec")
 		return !enable && state.interactive();
+	// #416: on where the platform has no audio device stays off.
+	if (name == "sound")
+		return state.sound_refused(enable);
 	const state_option which = state_option_named(name);
 	if (which == state_option::none)
 		return false;
@@ -1481,7 +1484,9 @@ option_query query_option(const shell_state& state, std::string_view word) {
 			return answer(state_option_on(state, which), want);
 		for (const auto& row : shell_state::option_table())
 			if (!row.name.empty() && row.name == name.view())
-				return answer(state.opts().*row.field, want);
+				return answer(row.field == &shell_state::options::sound ? state.sound_on()
+				                                                        : state.opts().*row.field,
+				              want);
 		if (const int row = zsh_option_row(name); row >= 0)
 			return answer(state.zsh_option_on(static_cast<size_t>(row)), want);
 	}
@@ -1656,7 +1661,10 @@ builtin_result run_setopt(shell_state& state, char** argv, bool enable) {
 			status = 1;
 			break;
 		case option_change::refused:
-			complain(state, who, "can't change option: %s", *word);
+			if (option_spelling(*word).view() == "sound")
+				complain(state, who, "sound: no audio device");
+			else
+				complain(state, who, "can't change option: %s", *word);
 			status = 1;
 			break;
 		}
