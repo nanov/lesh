@@ -1054,3 +1054,24 @@ and 8 shell code, in 9 files. Of those files, 3 read `$!`, 4 use `wait` and
 Owner questions for this track: macOS `cmd &` in scripts, (a), (b) or (d)?
 Virtual shell-code jobs at all, given the loss of parallelism and the missing
 pid? If so, materialise lazily by fork, or decide statically and spawn-self?
+
+---
+
+## 11. Owner decisions (2026-12-21)
+
+1. **Pure stages buffer, with a cap.** A pure builtin stage (`echo`, `printf`, ...) runs in the shell and is
+   fed to the next stage here-string style, capped at 64 KiB; over the cap it takes today's path. The cap is
+   temporary: phase 9's fibers stream such a stage through the pipe (park when full) with no ordering change.
+2. **Two isolation mechanisms.** #285's undo list for `( )`, `$( )` and functions (a variable read stays one
+   lookup); the layered scope chain only for stages that run concurrently (a layer per stage over a frozen
+   base, the last stage's layer committed at the end).
+3. **Stages that change per-process state fork - for now, not forever.** Fibers make workarounds ksh cannot
+   use: a per-stage directory fd with `*at()` path resolution and `posix_spawn_file_actions_addfchdir_np` for
+   its externals (`cd` never touches the process cwd); process-wide state (`umask`, the real cwd when needed)
+   switched on fiber switch, since fibers share one thread; per-stage redirections remapped in the spawn's
+   file actions. Planned for phase 9; until then such a stage forks.
+4. **Fork is the accepted last-resort fallback.**
+5. **In-process utilities (tiers 1-3) are low priority**; their scripts/preset question is deferred, and they
+   move after phase 6 in the order.
+6. Questions 6-8 (a fiber scheduler for scripts / ADR-0011, blocking and CPU budgets, Ctrl-Z for in-process
+   stages) are decided at phases 8-9. `&` jobs stay a separate, later track (section 10).
