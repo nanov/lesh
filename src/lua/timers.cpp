@@ -114,7 +114,7 @@ std::uint32_t timers::start(lua_State* L, std::uint64_t interval_ms, int fn_inde
 	r.fn_ref = luaL_ref(L, LUA_REGISTRYINDEX);
 	// THE LOAD THAT OWNS IT (#277): the config file's run, when this is it and
 	// not a task it started.
-	r.load = _tasks.in_task(L) ? 0 : _tasks.config_load();
+	r.load = _tasks.current().kind == entry::task ? 0 : _tasks.config_load();
 	if (journal* const j = _tasks.reload_journal(); j != nullptr)
 		j->undo([this, id = id_of(r)] { (void)stop(id); });
 	if (r.event_ref == LUA_NOREF) {

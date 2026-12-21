@@ -197,6 +197,25 @@ TEST_F(LuaReactor, AnErrorIsReportedOnceAndForkingRaises) {
 	EXPECT_EQ(err.find("reactor forker: "), err.rfind("reactor forker: ")) << "reported twice: " << err;
 }
 
+// ONE CONTEXT, NOT A THREAD SCAN (#316): a coroutine the reactor makes is
+// another Lua thread, and asking which thread was running let it through. The
+// context is the entry's, so the coroutine is refused like the reactor, and
+// the error names the reactor's line.
+TEST_F(LuaReactor, ACoroutineInsideAReactorCannotForkEither) {
+	ASSERT_TRUE(run("why = nil\n"
+	                "lesh.reactor{ name = 'sneaky', events = { 'buffer_changed' },\n"
+	                "  run = function(req)\n"
+	                "    local ok, err = pcall(coroutine.wrap(function() lesh.cmd('true') end))\n"
+	                "    why = err\n"
+	                "  end }"))
+		<< lua.last_error();
+	start();
+	tty.type("a");
+	ASSERT_TRUE(turn_until([&] { return run("assert(why ~= nil)"); }));
+	ASSERT_TRUE(run("assert(why:find('t:4: lesh.cmd is not available in a reactor', 1, true), why)"))
+		<< lua.last_error();
+}
+
 TEST_F(LuaReactor, ARequestKeptPastItsRunRaises) {
 	ASSERT_TRUE(run("kept = nil\n"
 	                "lesh.reactor{ name = 'keeper', events = { 'buffer_changed' },\n"
@@ -222,6 +241,19 @@ TEST_F(LuaReactor, MistakesRaiseAndNoEditorAnswersNil) {
 	EXPECT_TRUE(run("local ok, err = lesh.reactor{ name = 'r', events = { 'cursor_moved' }, run = print }\n"
 	                "assert(ok == nil and err == 'no line editor', err)"))
 		<< lua.last_error();
+}
+
+// THE HANDLE (#316): `lesh.reactor` answers one, and `close` unregisters the
+// reactor it names; a handle from before a re-registration names nothing.
+TEST_F(LuaReactor, AHandleUnregistersItsReactor) {
+	ASSERT_TRUE(run("a = lesh.reactor{ name = 'r', events = { 'cursor_moved' }, run = print }\n"
+	                "b = lesh.reactor{ name = 'r', events = { 'cursor_moved' }, run = print }\n"
+	                "assert(not a:alive() and b:alive())\n"
+	                "a:close()"))
+		<< lua.last_error();
+	EXPECT_NE(reg.reactors.find("r"), nullptr);
+	ASSERT_TRUE(run("b:close(); assert(not b:alive())")) << lua.last_error();
+	EXPECT_EQ(reg.reactors.find("r"), nullptr);
 }
 
 // THE RUNAWAY GUARD (#309). A reactor that loops without polling is stopped

@@ -61,8 +61,20 @@ struct stream_cursor {
 	mutable std::size_t scan = 0;
 };
 
+// WHERE A JOB CAME FROM (#316): the one child-process path. `lesh.job` hands
+// out a handle over it; `lesh.run` from a key binding is a job its task waits
+// on, with no handle, whose result goes to the task and which a Ctrl-C at the
+// prompt interrupts; #280's `lesh.cmd.start` is the third source, over the
+// same record and the same handle.
+enum class job_source : std::uint8_t { job, run };
+
 struct job_record {
 	child_run child;
+	job_source from = job_source::job;
+	// A `run`: the task slot waiting on it, and whether a Ctrl-C reached it -
+	// then the task is abandoned rather than resumed.
+	std::uint32_t waiter = 0;
+	bool cancelled = false;
 	run_outcome outcome;
 	stream_cursor out_at;
 	stream_cursor err_at;
@@ -111,6 +123,15 @@ public:
 	std::int32_t start(lua_State* L, job_record*& made) noexcept;
 	// Phase 3: pushes the handle of a record `start` made.
 	int push_handle(lua_State* L, job_record& job);
+	// `lesh.run` from a task (#316): `spec` as a job owned by `owner`, whose
+	// result goes to task slot `waiter`. LESH_OK with `made` the record;
+	// LESH_ERR_REFUSED at the job limit; LESH_ERR_NOTFOUND when the child did
+	// not start, `made->outcome` saying why.
+	std::int32_t start_run(const run_spec& spec, std::uint64_t owner, std::uint32_t waiter,
+	                       job_record*& made) noexcept;
+	// Ctrl-C at the prompt: SIGINT to every `lesh.run` still running, whose
+	// tasks are abandoned once it is reaped. False when there was none.
+	bool interrupt_runs() noexcept;
 
 	// --- the loop's side -----------------------------------------------------
 
@@ -128,19 +149,10 @@ public:
 
 	// --- ownership -----------------------------------------------------------
 
-	// A hook or a builtin call is a scope: enter answers the scope that was
-	// current, leave puts it back and stops the jobs the call started.
-	std::uint64_t enter_scope() noexcept;
-	void leave_scope(std::uint64_t previous) noexcept;
-	// Stops every job `owner` started that was not detached.
+	// A job's owner is the current context's scope (context.h): a task's
+	// serial, a hook's or a builtin's call, or 0 for config time and
+	// `detach = true`. Stops every job `owner` started that was not detached.
 	void end_scope(std::uint64_t owner) noexcept;
-	// Makes `to` the current scope and answers the one it replaces; stops
-	// nothing. A lazy module's load runs under 0, config time's (#313).
-	std::uint64_t swap_scope(std::uint64_t to) noexcept {
-		const std::uint64_t previous = _scope;
-		_scope = to;
-		return previous;
-	}
 
 	// --- for `key_bindings` ------------------------------------------------------
 
@@ -165,7 +177,6 @@ private:
 	std::array<job_record, kMaxJobs> _records;
 	std::size_t _active = 0;
 	std::size_t _in_use = 0;
-	std::uint64_t _scope = 0;
 	run_spec _spec;   // reused by every start
 };
 

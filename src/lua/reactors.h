@@ -50,10 +50,18 @@ public:
 	// `mask` and `fn` checked by the binding. Phase 2 of the binding (#361):
 	// raises nothing. LESH_OK, LESH_ERR_NOTFOUND with no line editor, or
 	// LESH_ERR_REFUSED when the registry would not take it.
-	std::int32_t add(lua_State* L, std::string_view name, std::uint32_t mask) noexcept;
+	// `generation` names this registration for the handle (#316).
+	std::int32_t add(lua_State* L, std::string_view name, std::uint32_t mask,
+	                 std::uint32_t& generation) noexcept;
+	// A reactor handle's `close` (#316): unregisters `name` if `generation` is
+	// still its registration. LESH_ERR_NOTFOUND otherwise, changing nothing.
+	std::int32_t remove(std::string_view name, std::uint32_t generation) noexcept;
+	// A reactor handle's `alive`.
+	[[nodiscard]] bool live(std::string_view name, std::uint32_t generation) const noexcept;
 
-	// Whether `L` is a reactor's thread: where forking and waiting raise.
-	[[nodiscard]] bool owns(const lua_State* L) const noexcept;
+	// Whether a reactor's Lua is running now, on its fiber - not parked in
+	// `req:superseded()`. The current context's reactor half (context.h).
+	[[nodiscard]] static bool running() noexcept;
 
 	// The style argument at `at` as an interned id: nil and `S.none` are
 	// LESH_STYLE_NONE; a name, or a `lesh.styles` number as a literal pen

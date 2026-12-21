@@ -138,7 +138,9 @@ Running something from Lua:
 
 `lesh.run` called from a key binding suspends the binding, not the editor: you
 keep typing while the program runs, and the binding resumes with the result.
-`lesh.cmd` runs shell code in the shell itself and waits, from a binding too.
+`lesh.cmd` runs shell code in the shell itself and waits. From a binding the
+editor steps aside for it, as for a `bind -x` function, and the binding resumes
+with its status.
 
 ### Cost classes
 
@@ -246,7 +248,7 @@ local timing = lesh.on("precmd", function(ev)
     io.stderr:write(("took %.1fs\n"):format(ev.duration_ms / 1000))
   end
 end)
--- timing:off() unsubscribes.
+-- timing:close() unsubscribes; every handle has :close() and :alive().
 
 lesh.builtin("mkcd", function(argv)
   if not argv[2] then return 2 end

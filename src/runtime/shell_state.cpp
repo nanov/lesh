@@ -47,6 +47,17 @@ extern char** environ;
 
 namespace lesh::runtime {
 
+// `enter_subshell`'s sixth fact (#316): in the child, the parent's private
+// descriptors. The table is the parent's copy, so it is only cleared here.
+void shell_state::close_parent_fds() noexcept {
+	for (int& each : _parent_fds)
+		if (each >= 0) {
+			(void)::close(each);
+			each = -1;
+		}
+	_parent_fd_count = 0;
+}
+
 namespace {
 
 // This process's own executable path. There is no portable call for it: macOS has

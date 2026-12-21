@@ -292,10 +292,10 @@ TEST_F(LuaReload, ARaiseKeepsHooksBuiltinsAndThePrompt) {
 
 TEST_F(LuaReload, ARaiseKeepsAHookTheFileTookOff) {
 	start("COUNT = 0\nH = lesh.on('precmd', function() COUNT = COUNT + 1 end)");
-	EXPECT_EQ(reload("H:off()\nerror('no')"), 2);
+	EXPECT_EQ(reload("H:close()\nerror('no')"), 2);
 	fire_precmd();
 	EXPECT_EQ(eval("COUNT"), "1") << "parked, then put back";
-	EXPECT_EQ(reload("H:off() "), 0) << error;
+	EXPECT_EQ(reload("H:close() "), 0) << error;
 	fire_precmd();
 	EXPECT_EQ(eval("COUNT"), "1") << "a commit removes it";
 }
@@ -393,7 +393,7 @@ TEST_F(LuaReload, TheOldLoadsTimersStopWhenAReloadCommits) {
 
 TEST_F(LuaReload, ATimerStoppedByAFailedReloadIsArmedAgain) {
 	start("T = lesh.timer(1000, function() end)");
-	EXPECT_EQ(reload("T:stop()\nerror('no')"), 2);
+	EXPECT_EQ(reload("T:close()\nerror('no')"), 2);
 	EXPECT_EQ(lua.shell_timers()->live(), 1u);
 	EXPECT_EQ(registry().armed_timers.size(), 1u);
 }
@@ -431,7 +431,7 @@ TEST_F(LuaReload, LeshReloadAnswersTrueOrNilAndTheError) {
 TEST_F(LuaReload, LeshReloadRaisesWhileAConfigLoads) {
 	init("lesh.reload()");
 	ASSERT_TRUE(lua.run_init());
-	EXPECT_NE(lua.last_error().find("init.lua:1: lesh.reload: not while a config is loading"),
+	EXPECT_NE(lua.last_error().find("init.lua:1: lesh.reload is not available while a config is loading"),
 	          std::string::npos)
 		<< lua.last_error();
 }
@@ -504,15 +504,15 @@ TEST_F(LuaReload, AStaleTimerIdStopsNothing) {
 	ASSERT_EQ(lua.shell_timers()->live(), 1u);
 	EXPECT_NE(eval("T.id"), eval("V.id")) << "the slot is reused, the id is not";
 	EXPECT_EQ(eval("lesh.api.timer_stop(T.id) and 'stopped'"), "nil");
-	EXPECT_TRUE(run("T:stop(); T:stop()")) << lua.last_error();
+	EXPECT_TRUE(run("T:close(); T:close()")) << lua.last_error();
 	EXPECT_EQ(lua.shell_timers()->live(), 1u) << "V is still armed";
-	EXPECT_TRUE(run("V:stop(); V:stop()")) << lua.last_error();
+	EXPECT_TRUE(run("V:close(); V:close()")) << lua.last_error();
 	EXPECT_EQ(lua.shell_timers()->live(), 0u);
 }
 
 TEST_F(LuaReload, ATimerStoppedByAFailedReloadKeepsItsId) {
 	start("T = lesh.timer(1000, function() end)");
-	EXPECT_EQ(reload("T:stop()\nlesh.timer(10, function() end)\nerror('no')"), 2);
+	EXPECT_EQ(reload("T:close()\nlesh.timer(10, function() end)\nerror('no')"), 2);
 	EXPECT_EQ(lua.shell_timers()->live(), 1u);
 	EXPECT_EQ(eval("lesh.api.timer_stop(T.id) and 'live'"), "live");
 }
@@ -594,7 +594,7 @@ TEST_F(LuaReload, NFailedReloadsLeaveNoRecordsBehind) {
 TEST_F(LuaReload, NOneShotHooksKeepTheHookTableBounded) {
 	start("COUNT = 0");
 	for (int i = 0; i < 200; ++i) {
-		ASSERT_TRUE(run("local h; h = lesh.on('precmd', function() COUNT = COUNT + 1; h:off() end)"))
+		ASSERT_TRUE(run("local h; h = lesh.on('precmd', function() COUNT = COUNT + 1; h:close() end)"))
 			<< lua.last_error();
 		fire_precmd();
 	}
@@ -608,7 +608,7 @@ TEST_F(LuaReload, AHookThatTakesItselfOffAndAddsAnotherStaysBounded) {
 	// dispatch is over, not only on an add outside one.
 	start("COUNT = 0\n"
 	      "local function again() local h; h = lesh.on('precmd', function()\n"
-	      "  COUNT = COUNT + 1; h:off(); again() end) end\n"
+	      "  COUNT = COUNT + 1; h:close(); again() end) end\n"
 	      "again()\n");
 	for (int i = 0; i < 200; ++i)
 		fire_precmd();

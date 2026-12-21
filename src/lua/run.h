@@ -60,6 +60,10 @@ struct run_spec {
 	double timeout = 0;
 	std::size_t max_bytes = kDefaultMaxBytes;
 	bool tty = false;
+	// `lesh.cmd` from a task (#316): shell code, not a program - run by the
+	// shell itself once the host has handed the terminal over, as `tty = true`
+	// is. `argv` is empty then.
+	std::optional<tl::small_string> command;
 
 	void clear() {
 		argv.clear();
@@ -72,6 +76,7 @@ struct run_spec {
 		timeout = 0;
 		max_bytes = kDefaultMaxBytes;
 		tty = false;
+		command.reset();
 	}
 };
 
@@ -151,12 +156,16 @@ public:
 
 private:
 	void close_all() noexcept;
+	// Closes the stdin write end, first taking it out of the shell's table of
+	// descriptors a forked subshell closes (#316).
+	void close_in() noexcept;
 	void signal_group(int signo) noexcept;
 	bool read_into(int& fd, tl::small_string& into, run_outcome& outcome);
 
 	pid_t _pid = -1;
 	bool _own_group = false;
 	int _out = -1, _err = -1, _in = -1;
+	::lesh::runtime::shell_state* _shell = nullptr;
 	tl::small_string _stdin_buf;
 	std::size_t _stdin_at = 0;
 	bool _stdin_keep_open = false;

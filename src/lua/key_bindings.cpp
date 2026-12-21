@@ -60,7 +60,7 @@ struct key_bindings::slot {
 	enum class phase : std::uint8_t { idle, running, requested, waiting, ready, sleeping, joining };
 	// What a `ready` slot is resumed with: `lesh.run`'s answer, nothing, or a
 	// job's (`job:wait`).
-	enum class answer : std::uint8_t { run, none, job };
+	enum class answer : std::uint8_t { run, none, job, status };
 	phase at = phase::idle;
 	answer owed = answer::run;
 	std::uint32_t index = 0;
@@ -520,6 +520,10 @@ std::int32_t key_bindings::resume_action(lesh_editor* editor, const lesh_invocat
 	int answers = 0;
 	if (s.owed == slot::answer::run)
 		answers = push_run_answer(s.thread, s.outcome);
+	else if (s.owed == slot::answer::status) {
+		lua_pushinteger(s.thread, s.outcome.code);
+		answers = 1;
+	}
 	else if (s.owed == slot::answer::job) {
 		answers = jobs::push_wait_answer(s.thread, s.handle_ref, s.timed_out);
 		luaL_unref(self._L, LUA_REGISTRYINDEX, s.handle_ref);
@@ -533,7 +537,11 @@ std::int32_t key_bindings::drive(slot& s, lesh_editor* editor, int nargs) {
 	s.filled = false;
 	s.at = slot::phase::running;
 	const auto started = tl::steady_clock::now();
-	const int status = protected_resume(s.thread, nargs);
+	int status = 0;
+	{
+		const entered in{*this, entry::task, s.serial};
+		status = protected_resume(s.thread, nargs);
+	}
 	time_slice(*s.origin, tl::steady_clock::now() - started);
 	s.editor = nullptr;
 
@@ -617,9 +625,13 @@ key_bindings::slot* key_bindings::running_slot(lua_State* L) const noexcept {
 	return nullptr;
 }
 
-std::uint64_t key_bindings::task_of(lua_State* L) const noexcept {
-	const slot* const s = running_slot(L);
-	return s != nullptr ? s->serial : 0;
+context key_bindings::current() const noexcept {
+	// A REACTOR'S LUA IS RUNNING when the guard names one (context.h): it is
+	// set at the compute's entry and cleared at every park, so the host's own
+	// value below is never the reactor's.
+	if (reactors::running())
+		return context{entry::reactor, false, 0};
+	return _context;
 }
 
 // A WAIT THAT CANNOT YIELD changes nothing (#315). Under a C function that
@@ -676,10 +688,6 @@ void key_bindings::async(lua_State* L, int fn_index) noexcept {
 	// The thread holds the function now; the registry need not.
 	luaL_unref(L, LUA_REGISTRYINDEX, fn_ref);
 	launch(index, nullptr, 0);
-}
-
-bool key_bindings::in_reactor(const lua_State* L) const noexcept {
-	return _reactors != nullptr && _reactors->owns(L);
 }
 
 bool key_bindings::join(lua_State* L, const job_record& job, int handle_index, double seconds) {
@@ -804,6 +812,20 @@ const run_outcome& key_bindings::run_now(lua_State* L) noexcept {
 	return _blocking_outcome;
 }
 
+bool key_bindings::suspend_command(lua_State* L, std::string_view source) {
+	if (_host == nullptr || lua_isyieldable(L) == 0)
+		return false;
+	slot* const each = running_slot(L);
+	if (each == nullptr)
+		return false;
+	each->at = slot::phase::requested;
+	each->owed = slot::answer::status;
+	each->spec.clear();
+	each->spec.tty = true;
+	each->spec.command.emplace(source);
+	return true;
+}
+
 bool key_bindings::suspend(lua_State* L, run_spec*& spec) {
 	if (_host == nullptr)
 		return false;
@@ -837,14 +859,48 @@ bool key_bindings::take_request(std::uint32_t& index, const run_spec*& spec,
 
 run_outcome& key_bindings::outcome_of(std::uint32_t index) { return _slots[index]->outcome; }
 
-void key_bindings::abandon(std::uint32_t index) {
+bool key_bindings::run_as_job(std::uint32_t index, const run_spec& spec) {
 	slot& s = *_slots[index];
+	job_record* made = nullptr;
+	const std::int32_t rc = _jobs != nullptr ? _jobs->start_run(spec, s.serial, index, made)
+	                                         : LESH_ERR_REFUSED;
+	if (_waiting > 0)
+		--_waiting;
+	if (rc == LESH_OK) {
+		s.at = slot::phase::joining;
+		s.owed = slot::answer::run;
+		s.joined = made;
+		s.joined_generation = made->generation;
+		s.has_due = false;
+		s.timed_out = false;
+		++_dormant;
+		return true;
+	}
+	s.outcome.clear();
+	if (rc == LESH_ERR_NOTFOUND && made != nullptr)
+		std::swap(s.outcome, made->outcome);
+	else
+		s.outcome.error = rc == LESH_ERR_REFUSED && _jobs != nullptr ? "job limit (64) reached"
+		                                                             : "no job table";
+	make_ready(s);
+	return false;
+}
+
+void key_bindings::run_over(std::uint32_t index, job_record& job) {
+	slot& s = *_slots[index];
+	if (s.at != slot::phase::joining || s.owed != slot::answer::run || s.joined != &job
+	    || s.joined_generation != job.generation)
+		return;
+	if (!job.cancelled) {
+		std::swap(s.outcome, job.outcome);
+		return;
+	}
 	// A suspended coroutine cannot be unwound from here, and a fresh one is
 	// cheaper than reasoning about one that is half-way through a call.
 	s.outcome.clear();
 	end_task(s, true);
-	if (_waiting > 0)
-		--_waiting;
+	if (_dormant > 0)
+		--_dormant;
 }
 
 void key_bindings::complete(std::uint32_t index, run_outcome& outcome) {

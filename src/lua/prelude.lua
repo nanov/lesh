@@ -1007,6 +1007,45 @@ local function run(argv, opts)
 	return result, err
 end
 
+-- --- handles (#316, ADR-0024) -----------------------------------------------------
+--
+-- ONE SHAPE for everything a call starts that outlives the call: a hook, a
+-- timer, a builtin, a reactor, a job (jobs.cpp, a userdata with the same two
+-- methods) and #381's windows. `h:close()` ends it and is a no-op the second
+-- time; `h:alive()` says whether it still runs. A handle names a registration
+-- and its generation, never the name alone, so one kept after the thing was
+-- replaced, closed elsewhere or ended by its owner answers `alive() == false`
+-- and closes nothing. Dropping a handle closes nothing either: it is a name,
+-- not an owner.
+--
+-- ONE METATABLE for the four kinds made here, and two `lesh.api` verbs:
+-- `handle_close` and `handle_alive` take the kind (1 hook, 2 timer, 3 builtin,
+-- 4 reactor), the key - `id` for the first two, `name` for the others - and
+-- the generation. One table and two closures at startup, whatever the kinds
+-- number. A close in a reload is journalled like any other write.
+local handle_close, handle_alive = api.handle_close, api.handle_alive
+local handle_key = { "id", "id", "name", "name" }
+
+local handle_meta = {
+	__index = {
+		close = function(self)
+			local kind = rawget(self, "kind")
+			local key = handle_key[kind]
+			local k = rawget(self, key)
+			if k ~= nil then
+				handle_close(kind, k, rawget(self, "generation"))
+				remember(self, key)
+				self[key] = nil
+			end
+		end,
+		alive = function(self)
+			local kind = rawget(self, "kind")
+			local k = rawget(self, handle_key[kind])
+			return k ~= nil and handle_alive(kind, k, rawget(self, "generation")) == true
+		end,
+	},
+}
+
 -- --- lesh.on (#260) --------------------------------------------------------------
 --
 -- A subscription is `lesh_hook_add` with a record carrying the function, its
@@ -1014,17 +1053,6 @@ end
 
 local hook_names
 
-local handle_meta = {
-	__index = {
-		off = function(self)
-			if self.id ~= nil then
-				api.hook_remove(self.id)
-				remember(self, "id")
-				self.id = nil
-			end
-		end,
-	},
-}
 
 -- lesh.hooks.list(): the subscribed handlers, { event, file, line, errors }
 -- each, in the order they subscribed (#277).
@@ -1047,8 +1075,11 @@ local function on(event, fn)
 		error("lesh.on: unknown event '" .. event .. "'" .. hint(closest(event, hook_names)), 2)
 	end
 	local file, line = caller(1)
-	local id = api.hook_add(id_of_event, fn, file, line)
-	return setmetatable({ id = id, event = event }, handle_meta)
+	local id, err = api.hook_add(id_of_event, fn, file, line)
+	if id == nil then
+		return nil, err
+	end
+	return setmetatable({ kind = 1, id = id, event = event }, handle_meta)
 end
 
 -- --- lesh.timer, lesh.sleep and lesh.async (#261) ---------------------------------
@@ -1057,17 +1088,6 @@ end
 -- callback runs as a task. `lesh.sleep` and `lesh.async` are `lesh.api`'s own
 -- functions, handed out as they are, so a raise names the caller's line.
 
-local timer_meta = {
-	__index = {
-		stop = function(self)
-			if self.id ~= nil then
-				api.timer_stop(self.id)
-				remember(self, "id")
-				self.id = nil
-			end
-		end,
-	},
-}
 
 local function timer(ms, fn)
 	if type(ms) ~= "number" or ms < 1 then
@@ -1081,7 +1101,7 @@ local function timer(ms, fn)
 	if id == nil then
 		return nil, err
 	end
-	return setmetatable({ id = id }, timer_meta)
+	return setmetatable({ kind = 2, id = id }, handle_meta)
 end
 
 -- --- lesh.job (#261) ----------------------------------------------------------------
@@ -1188,7 +1208,11 @@ local function reactor(spec)
 			unknown(file, line, "lesh.reactor field", k, reactor_field_names)
 		end
 	end
-	return api.reactor_register(name, mask, run, file, line, reactor_style_parts)
+	local generation, err = api.reactor_register(name, mask, run, file, line, reactor_style_parts)
+	if generation == nil then
+		return nil, err
+	end
+	return setmetatable({ kind = 4, name = name, generation = generation }, handle_meta)
 end
 
 -- --- lesh.builtin (#260) ------------------------------------------------------------
@@ -1201,9 +1225,11 @@ local function builtin(name, fn)
 		error("lesh.builtin: " .. name .. ": body must be a function, not " .. type(fn), 2)
 	end
 	local file, line = caller(1)
-	if api.builtin_register(name, fn, file, line) == nil then
+	local generation = api.builtin_register(name, fn, file, line)
+	if generation == nil then
 		error("lesh.builtin: " .. name .. ": is a shell builtin and cannot be replaced", 2)
 	end
+	return setmetatable({ kind = 3, name = name, generation = generation }, handle_meta)
 end
 
 -- --- lesh.lazy (#277) -----------------------------------------------------------------

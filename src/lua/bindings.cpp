@@ -4,6 +4,7 @@
 #include "lua/api.h"
 #include "lua/callbacks.h"
 #include "lua/check.h"
+#include "lua/context.h"
 #include "lua/key_bindings.h"
 #include "lua/prelude.h"
 #include "lua/protected.h"
@@ -36,7 +37,9 @@ namespace {
 // 6: lesh.opt.vi, .emacs, .autosuggest and .highlight as real settings (#262).
 // 7: lesh.keymap.list, lesh.action.list, lesh.hooks.list and lesh.lazy (#277).
 // 8: lesh.reload (#277).
-constexpr int kApiLevel = 8;
+// 9: one handle shape, :close() and :alive(), on hooks, timers, jobs, builtins
+//    and reactors; :off, :stop and :running are gone (#316).
+constexpr int kApiLevel = 9;
 
 runtime& owner(lua_State* L) {
 	return *static_cast<runtime*>(lua_touserdata(L, lua_upvalueindex(1)));
@@ -57,10 +60,8 @@ std::string_view check_string(lua_State* L, int index) {
 int cmd(lua_State* L) {
 	const std::string_view source = check_string(L, 1);
 	runtime& self = owner(L);
-	if (self.shell_callbacks() != nullptr && self.shell_callbacks()->in_module())
-		luaL_error(L, "lesh.cmd is not available in a prompt module: it must not fork or wait");
-	if (self.bindings() != nullptr && self.bindings()->in_reactor(L))
-		luaL_error(L, "lesh.cmd is not available in a reactor: it must not fork or wait");
+	if (self.bindings() != nullptr)
+		refuse_unless_allowed(L, self.bindings()->current(), needs::fork, "lesh.cmd");
 	// A CHECK RUNS NO SHELL CODE (ADR-0013): counted, and answered 0.
 	if (check_counts* const counts = self.bindings() != nullptr ? self.bindings()->check() : nullptr;
 	    counts != nullptr) {
@@ -68,15 +69,13 @@ int cmd(lua_State* L) {
 		lua_pushinteger(L, 0);
 		return 1;
 	}
-	// Phase 2 is the shell itself: every entry it makes back into Lua is
-	// protected, so nothing raises out of it (#361).
-	int status = 0;
-	{
-		const no_raise phase_two;
-		status = self.executor().run_eval(source);
-		self.shell().set_last_status(status);
-	}
-	lua_pushinteger(L, status);
+	// FROM A TASK AT THE PROMPT (#316) the editor's frame is on the screen and
+	// the terminal is raw: the task yields, and the host runs the command as it
+	// runs `bind -x` - frame erased, terminal handed over - and resumes the task
+	// with the status. Elsewhere it runs here.
+	if (self.bindings() != nullptr && self.bindings()->suspend_command(L, source))
+		return lua_yield(L, 0);
+	lua_pushinteger(L, self.run_command(source));
 	return 1;
 }
 
@@ -85,24 +84,10 @@ int cmd(lua_State* L) {
 // Not a `lesh.api` verb either, for `lesh.cmd`'s reason: it runs a file, which
 // no shell-state verb does.
 
-// Raises `message` at the Lua caller's file:line.
-int raise_at_caller(lua_State* L, const char* message) {
-	lua_Debug ar;
-	if (lua_getstack(L, 1, &ar) != 0 && lua_getinfo(L, "Sl", &ar) != 0 && ar.currentline > 0)
-		lua_pushfstring(L, "%s:%d: %s", ar.short_src, ar.currentline, message);
-	else
-		lua_pushstring(L, message);
-	return lua_error(L);
-}
-
 int reload(lua_State* L) {
 	runtime& self = owner(L);
-	if (self.shell_callbacks() != nullptr && self.shell_callbacks()->in_module())
-		return raise_at_caller(L, "lesh.reload is not available in a prompt module");
-	if (self.bindings() != nullptr && self.bindings()->in_reactor(L))
-		return raise_at_caller(L, "lesh.reload is not available in a reactor");
-	if (self.bindings() != nullptr && self.bindings()->in_config())
-		return raise_at_caller(L, "lesh.reload: not while a config is loading");
+	if (self.bindings() != nullptr)
+		refuse_unless_allowed(L, self.bindings()->current(), needs::reload, "lesh.reload");
 	// Phase 2, and phase 3 from the runtime's buffer: nothing in this frame
 	// has a destructor.
 	if (self.reload_for_lua() == 2) {

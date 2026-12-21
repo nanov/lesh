@@ -103,9 +103,12 @@ reactors, timers and `lesh.lazy` specs.
 options, the table forms below cost one crossing; `lesh.cmd` costs a parse per
 call.
 
-`lesh.cmd` waits for what it runs, from a key binding too. A slow one there
-holds the line and trips the duration warning below; run a program with
-`lesh.run` instead, which does not hold it.
+From a task at the prompt (a key binding, a timer or job callback, `lesh.async`)
+`lesh.cmd` yields. The frame is erased and the terminal handed to the command
+as for a `bind -x` function, and the task resumes with the status on a
+repainted line. Anywhere else (config time, a hook, a Lua builtin) it runs in
+place and waits. Either way it holds the line while it runs; to run a program
+without holding it, use `lesh.run` or `lesh.job`.
 
 ## `lesh.run` — run a program
 
@@ -138,7 +141,9 @@ The result:
 Each run gets a process group of its own, so a timeout or a Ctrl-C takes
 anything it started with it.
 
-**From a key binding** `lesh.run` suspends the binding. The editor keeps reading
+**From a key binding** `lesh.run` suspends the binding. The program runs as a
+job the binding waits on, so it counts against the 64-job limit and is stopped
+when the binding's task ends. The editor keeps reading
 keys and painting while the program runs, and when it ends the binding resumes
 with the result and a fresh buffer view; `buf:changed()` says whether the line
 moved meanwhile. Ctrl-C while a program runs interrupts its process group and
@@ -181,7 +186,10 @@ finds a function and not nil:
 ## Standard libraries
 
 LuaJIT's `string`, `table`, `math`, `coroutine`, `debug`, `bit` and `jit`
-are there as LuaJIT ships them, with the base functions. `os`, `io`,
+are there as LuaJIT ships them, with the base functions, built with Lua 5.2
+compatibility (#316): `table.pack`, `table.unpack`, `__pairs`, `__ipairs` and
+`__len` on tables, the 5.2 `load` and `xpcall`, and `coroutine.running()`
+answering the main coroutine and `true` on the main thread. `os`, `io`,
 `package` and `require` are lesh's own (#362): LuaJIT's versions import C
 functions lesh has no other use for, such as `popen`, `system`, `mktime` and
 `dlopen`, and every import costs every `lesh` launch, whether Lua runs or not.
@@ -193,6 +201,14 @@ functions lesh has no other use for, such as `popen`, `system`, `mktime` and
 | file handles | `read`, `write`, `lines`, `flush`, `close` |
 | `package` | `loaded`, `preload`, `loaders`, `path` |
 | `require` | `package.preload`, then the config directory's `lua/` through the bytecode cache, in `package.loaders` order |
+
+**Output reaches the terminal when Lua returns to the shell** (#316). What
+`print` and `io.write` put on `io.stdout` is buffered, and flushed when the Lua
+code the shell called returns: a hook, a Lua builtin, a key binding or other
+task's slice, a lazy module's load, the config. So a hook's output is on the
+terminal before the next command's, with no `io.stdout:flush()`. A reactor and
+a prompt module run while the editor paints and must not write at all.
+`io.stderr` is unbuffered.
 
 `file:read` takes `"l"` (the default), `"L"`, `"a"` and a byte count, with or
 without LuaJIT's `*`. `os.time` with a date table ignores `isdst`: in the hour
@@ -551,12 +567,35 @@ Slots are the theme's names: `command.unknown`, `keyword`, `string.double`,
 `lesh.theme.set` writes, so `lesh.var.LESH_COLOR_COMMAND_UNKNOWN = "red.bold"`
 does the same without the style check.
 
+## Handles
+
+Everything a call starts that outlives the call answers a **handle**, with the
+same two methods (ADR-0024):
+
+| Handle | From | `:close()` | `:alive()` |
+|---|---|---|---|
+| subscription | `lesh.on` | unsubscribes | still subscribed |
+| timer | `lesh.timer` | stops it | still armed |
+| builtin | `lesh.builtin` | unregisters it; a shipped one comes back | still this registration |
+| reactor | `lesh.reactor` | unregisters it | still this registration |
+| job | `lesh.job` | `SIGTERM`, then `SIGKILL`; `on_exit` runs | not over |
+
+`:close()` is a no-op the second time and never raises; `:alive()` never
+raises. A handle names one registration, not a name: after the same name is
+registered again, or the thing ended another way (its owner ended, a reload
+replaced it), the old handle answers `alive() == false` and closing it does
+nothing. Dropping a handle closes nothing; it is garbage, the thing it named
+keeps running. A verb on a handle that is closed answers `nil, "closed"`
+(`job:write`, `job:kill`). In a reload, a close is undone with the rest of a
+file that raises.
+
 ## `lesh.on` — events
 
 | Name | Signature | Cost | Errors | Status |
 |---|---|---|---|---|
-| `on` | `lesh.on(event, fn) -> handle` | config to subscribe; `fn` runs at the event's class | raises for an unknown event name (with did-you-mean) or a non-function | available |
-| `:off` | `handle:off()` | config | none; a second `off` is a no-op | available |
+| `on` | `lesh.on(event, fn) -> handle` or `nil, err` | config to subscribe; `fn` runs at the event's class | raises for an unknown event name (with did-you-mean) or a non-function; `nil, err` when the shell refuses the subscription | available |
+| `:close` | `handle:close()` | config | none; a second `close` is a no-op | available |
+| `:alive` | `handle:alive() -> boolean` | config | none | available |
 | `list` | `lesh.hooks.list() -> { { event, file, line, errors }, ... }` | config | none | available |
 
 | Event | When | Class | Event table |
@@ -590,7 +629,9 @@ with its count.
 
 | Name | Signature | Cost | Errors | Status |
 |---|---|---|---|---|
-| `builtin` | `lesh.builtin(name, fn(argv) -> status)` | config to register; `fn` is command | raises for a name that collides with a core builtin, a name that cannot be a command word, or a non-function | available |
+| `builtin` | `lesh.builtin(name, fn(argv) -> status) -> handle` | config to register; `fn` is command | raises for a name that collides with a core builtin, a name that cannot be a command word, or a non-function | available |
+| `:close` | `handle:close()` | config | none; unregisters the name, and a builtin leshnici ships that it replaced comes back. A handle from before the name was registered again closes nothing. | available |
+| `:alive` | `handle:alive() -> boolean` | config | none | available |
 
 Interactive shells only: a Lua builtin sits in the table leshnici's builtins
 use, which `set -o leshnici` turns on (on by default in an interactive shell).
@@ -706,15 +747,17 @@ lesh wait raises.
 | Name | Signature | Cost | Errors | Status |
 |---|---|---|---|---|
 | `timer` | `lesh.timer(ms, fn(ev)) -> handle` or `nil, err` | config or command to start; `fn` is key | raises for `ms < 1` or a non-function; `nil, "timer limit (256) reached"` at the cap; `nil, "no line editor"` without one | available |
-| `:stop` | `handle:stop()` | key | none; stopping twice is a no-op | available |
+| `:close` | `handle:close()` | key | none; closing twice is a no-op | available |
+| `:alive` | `handle:alive() -> boolean` | key | none | available |
 | `sleep` | `lesh.sleep(ms)` | yields the task | raises outside a task and in a prompt module | available |
 | `async` | `lesh.async(fn)` runs `fn` as a task, at once, until its first wait | key | raises for a non-function; an error in `fn` is reported once per call site | available |
 | `job` | `lesh.job(argv[, opts]) -> job` or `nil, err` | command to start; callbacks are key | raises for a non-list `argv`, an empty one, a non-string element, an option of the wrong type, `tty`, and in a prompt module or a reactor; an unknown option warns. `nil, err` when the program cannot start, and `nil, "job limit (64) reached"` past 64 live jobs. | available |
 | `:wait` | `job:wait([seconds]) -> result` or `nil, "timeout"` | yields the task | raises outside a task, and in the job's own `stdout` or `stderr` callback. A timeout does not kill the job. A job already over answers its result at once. | available |
-| `:write` | `job:write(data) -> true` or `nil, "closed"` | key | raises for a non-string, or when the job was started without `stdin = true` | available |
+| `:write` | `job:write(data) -> true` or `nil, "closed"` | key | raises for a non-string, or when the job was started without `stdin = true`. `"closed"` once stdin is closed or the job is over. | available |
 | `:close_stdin` | `job:close_stdin()` | key | none | available |
-| `:kill` | `job:kill([signal]) -> true` or `nil, "not running"` | key | raises for an unknown signal name. `signal` is a name (`"INT"`, `"SIGINT"`) or a number; the default is `TERM`. It signals the job's process group. | available |
-| `:running` | `job:running() -> boolean` | key | none | available |
+| `:kill` | `job:kill([signal]) -> true` or `nil, "closed"` | key | raises for an unknown signal name. `signal` is a name (`"INT"`, `"SIGINT"`) or a number; the default is `TERM`. It signals the job's process group. | available |
+| `:close` | `job:close()` | key | none. Ends the job as its owner's end would: `SIGTERM` to the process group, `SIGKILL` two seconds later, `on_exit` still runs. A job that is over: nothing. | available |
+| `:alive` | `job:alive() -> boolean`: not over | key | none | available |
 | `.pid` | `job.pid` | key | none | available |
 
 A timer repeats every `ms` until stopped. Its event table is `{ missed }`, the
@@ -758,14 +801,18 @@ shell code, pass `{ "sh", "-c", code }` and accept what that means.
 
 | Name | Signature | Cost | Errors | Status |
 |---|---|---|---|---|
-| `reactor` | `lesh.reactor{ name, events = { "buffer_changed", ... }, run = function(req) } -> true` or `nil, err` | config to register; `run` is key, on the reactor's own fiber | raises for a bad name, an unknown or empty event list, or a non-function `run`; an unknown field warns; `nil, "no line editor"` without one | available |
+| `reactor` | `lesh.reactor{ name, events = { "buffer_changed", ... }, run = function(req) } -> handle` or `nil, err` | config to register; `run` is key, on the reactor's own fiber | raises for a bad name, an unknown or empty event list, or a non-function `run`; an unknown field warns; `nil, "no line editor"` without one | available |
 | `complete.provider` | `lesh.complete.provider(name, fn(req))` | config to register; `fn` is key | raises for a bad name | [#308]: the C door it opens for Lua is not designed yet. The completion settings share the table; see [`lesh.complete`](#leshcomplete--completion-settings) |
 
 The events are `buffer_changed`, `cursor_moved` and `selection_changed`.
-Registering a name again replaces the reactor. Each reactor runs on its own
+Registering a name again replaces the reactor; the earlier handle is then not
+alive and closing it does nothing. `handle:close()` unregisters the reactor.
+Each reactor runs on its own
 fiber with its own Lua thread. `req` is live only while `run` runs; kept and
 used later, it raises. `lesh.run`, `lesh.job` and `lesh.cmd` raise in a
-reactor, and `lesh.sleep` raises because a reactor is not a task. An error is
+reactor, and `lesh.sleep`, `lesh.async` and `lesh.reload` raise because a
+reactor is not a task. A coroutine created inside `run` is still the reactor:
+the same calls raise in it. An error is
 reported once per reactor.
 
 A reactor whose Lua spends 25 ms of CPU time without calling
@@ -829,12 +876,14 @@ loops.
 | `style_check` | `lesh.api.style_check({ [slot] = style, ... }) -> nil` or the first bad slot | config | raises for a non-table | available |
 | `keyboard_protocol` | `lesh.api.keyboard_protocol() -> "kitty"` or `"legacy"` | config | none | available |
 | `run` | `lesh.api.run(argv, opts)`, what `lesh.run` calls after checking | as `lesh.run` | none of its own | available |
-| `timer_start`, `timer_stop` | `lesh.api.timer_start(ms, fn, file, line) -> id` or `nil, err`; `lesh.api.timer_stop(id)`, what `lesh.timer` and `:stop` call | as `lesh.timer` | none of their own | available |
+| `timer_start`, `timer_stop` | `lesh.api.timer_start(ms, fn, file, line) -> id` or `nil, err`; `lesh.api.timer_stop(id)` | as `lesh.timer` | none of their own | available |
 | `sleep`, `async`, `jit` | `lesh.sleep`, `lesh.async` and `lesh.jit` themselves | as those | as those | available |
 | `job` | `lesh.api.job(argv, opts, file, line) -> job` or `nil, err`, what `lesh.job` calls after checking | as `lesh.job` | none of its own | available |
 | `keymap_list` | `lesh.api.keymap_list(map_id) -> { { key, action, file, line }, ... }` or `nil, "notfound"` | config | raises for a non-number | available |
 | `action_origin` | `lesh.api.action_origin(name) -> file, line`, nothing for an action Lua did not register | config | raises for a non-string | available |
 | `hook_list` | `lesh.api.hook_list()`, what `lesh.hooks.list` returns | config | none | available |
+| `builtin_register`, `reactor_register` | `lesh.api.builtin_register(name, fn, file, line) -> generation` or `nil, "refused"`; `lesh.api.reactor_register(...) -> generation` or `nil, err` | config | as `lesh.builtin`, `lesh.reactor` | available |
+| `handle_close`, `handle_alive` | `lesh.api.handle_close(kind, key, generation) -> true` or `nil, "notfound"`; `lesh.api.handle_alive(kind, key, generation) -> boolean`. `kind` is 1 a hook, 2 a timer (`key` the id, no generation), 3 a builtin, 4 a reactor (`key` the name). What every handle's `:close` and `:alive` call. | config | `handle_close` raises for an unknown kind or a wrong key type; `handle_alive` never raises | available |
 | `lazy_register` | `lesh.api.lazy_register(module, flat_keys, commands, event_ids, file, line) -> nil` or the refused command name, what `lesh.lazy` calls after checking | config | raises for a non-table list | available |
 | `config_time` | `lesh.api.config_time() -> boolean`, whether a config is loading | config | none | available |
 | `reactor_register` | `lesh.api.reactor_register(name, mask, fn, file, line) -> true` or `nil, err`, `mask` a bitwise or of `LESH_EVENT_*` | config | none of its own | available |

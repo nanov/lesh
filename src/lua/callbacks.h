@@ -66,7 +66,7 @@ struct prompt_abi {
 
 class callbacks {
 public:
-	callbacks(lua_State* L, lesh_shell* shell) noexcept;
+	callbacks(lua_State* L, lesh_shell* shell, key_bindings& tasks) noexcept;
 	~callbacks();
 
 	callbacks(const callbacks&) = delete;
@@ -80,9 +80,6 @@ public:
 	[[nodiscard]] lesh_registry* registry() const noexcept { return _registry; }
 	// The jobs a hook or a builtin starts are scoped to its call (#261).
 	void set_jobs(jobs* owner) noexcept { _jobs = owner; }
-	// Where a reload's journal is found (#277): every add and remove here
-	// records its undo while one is attached.
-	void set_tasks(key_bindings* tasks) noexcept { _tasks = tasks; }
 
 	// A RELOAD (#277, reload.h). `begin_reload` marks the hooks that predate
 	// it: one of them removed while the reload runs is parked rather than
@@ -120,17 +117,22 @@ public:
 	// Whether a Lua builtin of that name is registered.
 	[[nodiscard]] bool has_builtin(std::string_view name) const noexcept;
 
-	// `lesh.api.builtin_register(name, fn, file, line)`.
+	// `lesh.api.builtin_register(name, fn, file, line)`. `generation` names
+	// this registration for the handle (#316): a later one of the name moves it.
 	std::int32_t add_builtin(lua_State* L, std::string_view name, int fn_index,
-	                         std::string_view file, std::uint32_t line) noexcept;
+	                         std::string_view file, std::uint32_t line,
+	                         std::uint32_t& generation) noexcept;
+	// A builtin handle's `close` (#316): unregisters `name` if `generation` is
+	// still its registration, so a shipped builtin it replaced comes back.
+	// LESH_ERR_NOTFOUND otherwise, having changed nothing.
+	std::int32_t remove_builtin(std::string_view name, std::uint32_t generation) noexcept;
+	// The handles' `alive` (#316).
+	[[nodiscard]] bool builtin_live(std::string_view name, std::uint32_t generation) const noexcept;
+	[[nodiscard]] bool hook_live(std::uint64_t id) const noexcept;
 
 	// `lesh.api.prompt_module_register(name, fn, file, line)`.
 	std::int32_t add_module(lua_State* L, std::string_view name, int fn_index,
 	                        std::string_view file, std::uint32_t line) noexcept;
-
-	// Whether a prompt module is running: `lesh.run` and `lesh.cmd` raise inside
-	// one, because a module must not fork or wait (ADR-0013's per-prompt class).
-	[[nodiscard]] bool in_module() const noexcept { return _in_module; }
 
 	// For tests: how many times hook `id` failed, and how many lines were
 	// printed for failures of any kind.
@@ -166,7 +168,8 @@ private:
 	std::uint32_t _builtin_depth = 0;
 	lesh_shell* _shell;
 	jobs* _jobs = nullptr;
-	key_bindings* _tasks = nullptr;
+	// Where the current context and a reload's journal are (#277, #316).
+	key_bindings* _tasks;
 	std::size_t _reload_mark = 0;
 	// The next hook record's `seq`, and how deep handlers are running: no
 	// record is erased while one is (#315).
@@ -183,7 +186,6 @@ private:
 	tl::vector<lesh_prompt_segment> _layout;
 	tl::small_string _layout_text;
 	std::size_t _reports = 0;
-	bool _in_module = false;
 };
 
 } // namespace lesh::lua

@@ -274,7 +274,7 @@ lua_State* runtime::state() {
 
 	_bindings = tl::make_unique<key_bindings>(L, _state, _registry);
 	_bindings->set_host(_host);
-	_callbacks = tl::make_unique<callbacks>(L, lesh::runtime::abi_handle(_state));
+	_callbacks = tl::make_unique<callbacks>(L, lesh::runtime::abi_handle(_state), *_bindings);
 	_callbacks->set_prompt(_prompt, _registry);
 	_timers = tl::make_unique<timers>(L, *_bindings);
 	_jobs = tl::make_unique<jobs>(L, _state, *_bindings);
@@ -282,7 +282,6 @@ lua_State* runtime::state() {
 	_reactors = tl::make_unique<reactors>(*_bindings);
 	_bindings->set_reactors(_reactors.get());
 	_callbacks->set_jobs(_jobs.get());
-	_callbacks->set_tasks(_bindings.get());
 	_bindings->set_check(_check);
 	_lazy = tl::make_unique<lazy>(L, *this, *_bindings, *_callbacks);
 	install_lesh_global(L, *this);
@@ -295,10 +294,10 @@ bool runtime::call_loaded(int load_status, std::string_view chunkname) {
 	if (load_status == 0) {
 		interpret_only(L);
 		// CONFIG TIME (#277) for as long as the chunk runs: what `lesh.lazy`
-		// asks before it agrees to anything.
-		_bindings->enter_config();
+		// asks before it agrees to anything. A job it starts belongs to the
+		// session (scope 0).
+		const entered in{*_bindings, entry::config};
 		load_status = protected_call(L, 0, 0);
-		_bindings->leave_config();
 		if (load_status == 0) {
 			_last_error.clear();
 			return true;
@@ -333,6 +332,13 @@ bool runtime::run_init() {
 	(void)run_file(file, "init.lua");
 	_bindings->set_config_load(0);
 	return true;
+}
+
+int runtime::run_command(std::string_view source) noexcept {
+	const no_raise phase_two;
+	const int status = _executor.run_eval(source);
+	_state.set_last_status(status);
+	return status;
 }
 
 int runtime::reload(tl::small_string& error, bool report) {

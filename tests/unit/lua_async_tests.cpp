@@ -16,6 +16,8 @@
 
 #include <gtest/gtest.h>
 
+#include <sys/stat.h>
+
 #include <chrono>
 #include <string>
 #include <string_view>
@@ -107,7 +109,7 @@ TEST_F(LuaTimer, FiresItsCallbackWithTheEventTableUntilStopped) {
 	fire(0);
 	ASSERT_TRUE(run("assert(n == 2, n)\n"
 	                "assert(seen.missed == 0, seen.missed)\n"
-	                "t:stop(); t:stop()"))
+	                "t:close(); t:close()"))
 		<< lua.last_error();
 	fire(0);
 	EXPECT_TRUE(run("assert(n == 2, n)")) << lua.last_error();
@@ -158,7 +160,7 @@ TEST_F(LuaTimer, TheCapIs256LiveTimersAndStoppingOneMakesRoom) {
 	                "for i = 1, 256 do hs[i] = assert(lesh.timer(1000, function() end)) end\n"
 	                "local t, err = lesh.timer(1000, function() end)\n"
 	                "assert(t == nil and err == 'timer limit (256) reached', err)\n"
-	                "hs[7]:stop()\n"
+	                "hs[7]:close()\n"
 	                "assert(lesh.timer(1000, function() end))"))
 		<< lua.last_error();
 	EXPECT_EQ(lua.shell_timers()->live(), 256u);
@@ -299,12 +301,12 @@ TEST_F(LuaJob, OnExitGetsLeshRunsResultAndTheHandleSaysSo) {
 	                "h = assert(lesh.job({ 'sh', '-c', 'echo out; echo err >&2; exit 3' }, {\n"
 	                "  on_exit = function(r) res = r end }))\n"
 	                "assert(type(h.pid) == 'number' and h.pid > 0)\n"
-	                "assert(h:running())"))
+	                "assert(h:alive())"))
 		<< lua.last_error();
 	ASSERT_TRUE(pump_until("res ~= nil")) << lua.last_error();
 	EXPECT_TRUE(run("assert(res.code == 3 and res.ok == false, res.code)\n"
 	                "assert(res.stdout == 'out\\n' and res.stderr == 'err\\n')\n"
-	                "assert(not h:running())"))
+	                "assert(not h:alive())"))
 		<< lua.last_error();
 }
 
@@ -338,7 +340,7 @@ TEST_F(LuaJob, AWaitTimeoutAnswersNilAndLeavesTheJobRunning) {
 	                "lesh.async(function()\n"
 	                "  local h = lesh.job({ 'sleep', '5' }, { detach = true })\n"
 	                "  local r, err = h:wait(0.02)\n"
-	                "  why, still = err, h:running()\n"
+	                "  why, still = err, h:alive()\n"
 	                "  h:kill()\n"
 	                "end)"))
 		<< lua.last_error();
@@ -363,6 +365,49 @@ TEST_F(LuaJob, StdinTrueKeepsThePipeOpenForWrite) {
 	EXPECT_NE(lua.last_error().find("stdin = true"), std::string::npos) << lua.last_error();
 }
 
+// `close` ends a job as its owner's end would: SIGTERM, then on_exit (#316).
+TEST_F(LuaJob, CloseEndsTheJobAndOnExitStillRuns) {
+	ASSERT_TRUE(run("res = nil\n"
+	                "h = lesh.job({ 'sleep', '5' }, { stdin = true, on_exit = function(r) res = r end })\n"
+	                "h:close()"))
+		<< lua.last_error();
+	ASSERT_TRUE(pump_until("res ~= nil")) << lua.last_error();
+	EXPECT_TRUE(run("assert(res.signal == 'SIGTERM', tostring(res.signal))\n"
+	                "assert(not h:alive()); h:close()\n"
+	                "local ok, err = h:write('x')\n"
+	                "assert(ok == nil and err == 'closed', err)"))
+		<< lua.last_error();
+}
+
+// #316 point 8: a subshell the shell forks and does not exec - `( ... ) &` -
+// must not keep a job's stdin pipe open, or `close_stdin` delivers no EOF
+// until it ends.
+TEST_F(LuaJob, ASubshellForkedMeanwhileDoesNotHoldTheJobsStdinOpen) {
+	ASSERT_TRUE(run("res = nil\n"
+	                "h = lesh.job({ 'cat' }, { stdin = true, on_exit = function(r) res = r end })"))
+		<< lua.last_error();
+	const std::string fifo = dir.file("never");
+	ASSERT_EQ(::mkfifo(fifo.c_str(), 0600), 0);
+	// `read` from a FIFO nobody writes: a builtin, so the subshell lives on
+	// without exec'ing anything.
+	(void)executor.run_input("( read -t 3 x <>'" + fifo + "' ) >/dev/null 2>&1 & SUB=$!");
+	ASSERT_TRUE(run("h:close_stdin()")) << lua.last_error();
+	const auto started = clock_type::now();
+	ASSERT_TRUE(pump_until("res ~= nil")) << lua.last_error();
+	EXPECT_LT(clock_type::now() - started, std::chrono::milliseconds{1500})
+		<< "cat saw EOF only when the subshell ended";
+	(void)executor.run_input("kill $SUB 2>/dev/null; wait $SUB 2>/dev/null");
+}
+
+// #316 point 7: a handle verb the user calls raises at the user's line.
+TEST_F(LuaJob, AMisusedVerbNamesTheCallersLine) {
+	EXPECT_FALSE(run("h = lesh.job({ 'true' })\n"
+	                 "h:write('x')"));
+	EXPECT_EQ(lua.last_error().rfind("t:2: job:write:", 0), 0u) << lua.last_error();
+	EXPECT_FALSE(run("\nlesh.sleep(-1)"));
+	EXPECT_EQ(lua.last_error().rfind("t:2: lesh.sleep:", 0), 0u) << lua.last_error();
+}
+
 TEST_F(LuaJob, KillTakesANameOrANumber) {
 	ASSERT_TRUE(run("res = nil\n"
 	                "h = lesh.job({ 'sleep', '5' }, { on_exit = function(r) res = r end })\n"
@@ -371,7 +416,7 @@ TEST_F(LuaJob, KillTakesANameOrANumber) {
 	ASSERT_TRUE(pump_until("res ~= nil")) << lua.last_error();
 	EXPECT_TRUE(run("assert(res.signal == 'SIGINT', tostring(res.signal))\n"
 	                "local ok, err = h:kill()\n"
-	                "assert(ok == nil and err == 'not running')"))
+	                "assert(ok == nil and err == 'closed')"))
 		<< lua.last_error();
 	EXPECT_FALSE(run("lesh.job({ 'true' }):kill('NOPE')"));
 	EXPECT_NE(lua.last_error().find("unknown signal"), std::string::npos) << lua.last_error();
@@ -388,6 +433,22 @@ TEST_F(LuaJob, AJobATaskStartedStopsWhenTheTaskEndsUnlessDetached) {
 	EXPECT_TRUE(run("assert(owned.signal == 'SIGTERM', tostring(owned.signal))\n"
 	                "assert(free.ok)"))
 		<< lua.last_error();
+}
+
+// A COROUTINE OF THE USER'S IS STILL THE TASK'S (#316): the owner is the
+// context's scope, not the running thread's, so a job started inside a
+// `coroutine.wrap` the task made is stopped with the task. It used to belong
+// to nobody and run on.
+TEST_F(LuaJob, AJobStartedInACoroutineInsideATaskBelongsToTheTask) {
+	ASSERT_TRUE(run("owned = nil\n"
+	                "lesh.async(function()\n"
+	                "  coroutine.wrap(function()\n"
+	                "    lesh.job({ 'sleep', '5' }, { on_exit = function(r) owned = r end })\n"
+	                "  end)()\n"
+	                "end)"))
+		<< lua.last_error();
+	ASSERT_TRUE(pump_until("owned ~= nil")) << lua.last_error();
+	EXPECT_TRUE(run("assert(owned.signal == 'SIGTERM', tostring(owned.signal))")) << lua.last_error();
 }
 
 TEST_F(LuaJob, AJobStartedAtConfigTimeBelongsToTheSession) {
@@ -485,14 +546,14 @@ TEST_F(LuaJob, ProgrammerMistakesRaiseAndACommandThatIsNotThereAnswersNil) {
 TEST_F(LuaJob, AHandleKeptAfterTheJobIsGoneStillAnswers) {
 	ASSERT_TRUE(run("old = lesh.job({ 'sh', '-c', 'echo first' }, { on_exit = function() end })"))
 		<< lua.last_error();
-	ASSERT_TRUE(pump_until("not old:running()")) << lua.last_error();
+	ASSERT_TRUE(pump_until("not old:alive()")) << lua.last_error();
 	// Its record is reused by the next job.
 	ASSERT_TRUE(run("new = lesh.job({ 'sleep', '0.05' })")) << lua.last_error();
 	ASSERT_TRUE(run("got = nil\n"
 	                "lesh.async(function() got = old:wait().stdout end)"))
 		<< lua.last_error();
 	EXPECT_TRUE(run("assert(got == 'first\\n', got)\n"
-	                "assert(new:running() and not old:running())"))
+	                "assert(new:alive() and not old:alive())"))
 		<< lua.last_error();
 }
 

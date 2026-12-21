@@ -6,6 +6,7 @@
 #include "leshper/banner.h"
 #include "lua/callbacks.h"
 #include "lua/check.h"
+#include "lua/context.h"
 #include "lua/key_bindings.h"
 #include "lua/lazy.h"
 #include "lua/protected.h"
@@ -1208,11 +1209,8 @@ callbacks& callbacks_of(lua_State* L) {
 int api_run(lua_State* L) {
 	if (lua_type(L, 1) != LUA_TTABLE)
 		luaL_error(L, "lesh.api.run: argv must be a list, not %s", luaL_typename(L, 1));
-	if (callbacks_of(L).in_module())
-		luaL_error(L, "lesh.run is not available in a prompt module: it must not fork or wait");
 	key_bindings& kb = bindings_of(L);
-	if (kb.in_reactor(L))
-		luaL_error(L, "lesh.run is not available in a reactor: it must not fork or wait");
+	refuse_unless_allowed(L, kb.current(), needs::fork, "lesh.run");
 	// A CHECK RUNS NO PROGRAM (#277): the answer is a run that succeeded with
 	// no output, so the config goes on as it would.
 	if (check_counts* const counts = kb.check(); counts != nullptr) {
@@ -1240,17 +1238,6 @@ int api_run(lua_State* L) {
 // Upvalue 5: the timers.
 timers& timers_of(lua_State* L) {
 	return *static_cast<timers*>(lua_touserdata(L, lua_upvalueindex(5)));
-}
-
-// A raise naming the line that called this C function - which, for
-// `lesh.sleep` and `lesh.async`, is the user's: the prelude hands them out as
-// they are.
-[[noreturn]] void raise_at_caller(lua_State* L, const char* message) {
-	luaL_where(L, 1);
-	lua_pushstring(L, message);
-	lua_concat(L, 2);
-	lua_error(L);
-	__builtin_unreachable();
 }
 
 // `timer_start(ms, fn, file, line) -> id` or `nil, err`.
@@ -1292,12 +1279,11 @@ constexpr const char* kOnlyInATask =
 // `sleep(ms)`: yields the running task until `ms` from now. Raises outside one.
 int api_sleep(lua_State* L) {
 	if (lua_type(L, 1) != LUA_TNUMBER || lua_tonumber(L, 1) < 0)
-		luaL_error(L, "lesh.sleep: ms must be a non-negative number, not %s", luaL_typename(L, 1));
-	if (callbacks_of(L).in_module())
-		raise_at_caller(L, "lesh.sleep is not available in a prompt module");
+		raise_at_userf(L, "lesh.sleep: ms must be a non-negative number, not %s", luaL_typename(L, 1));
+	refuse_unless_allowed(L, bindings_of(L).current(), needs::wait, "lesh.sleep");
 	if (!bindings_of(L).sleep(L, lua_tonumber(L, 1))) {
 		lua_pushfstring(L, "lesh.sleep is %s", kOnlyInATask);
-		raise_at_caller(L, lua_tostring(L, -1));
+		raise_at_user(L, lua_tostring(L, -1));
 	}
 	return lua_yield(L, 0);
 }
@@ -1305,8 +1291,7 @@ int api_sleep(lua_State* L) {
 // `async(fn)`: `fn` as a task, run now to its end or its first wait.
 int api_async(lua_State* L) {
 	luaL_checktype(L, 1, LUA_TFUNCTION);
-	if (callbacks_of(L).in_module())
-		raise_at_caller(L, "lesh.async is not available in a prompt module");
+	refuse_unless_allowed(L, bindings_of(L).current(), needs::wait, "lesh.async");
 	bindings_of(L).async(L, 1);
 	return 0;
 }
@@ -1315,10 +1300,7 @@ int api_async(lua_State* L) {
 int api_job(lua_State* L) {
 	if (lua_type(L, 1) != LUA_TTABLE)
 		luaL_error(L, "lesh.api.job: argv must be a list, not %s", luaL_typename(L, 1));
-	if (callbacks_of(L).in_module())
-		luaL_error(L, "lesh.job is not available in a prompt module: it must not fork");
-	if (bindings_of(L).in_reactor(L))
-		luaL_error(L, "lesh.job is not available in a reactor: it must not fork");
+	refuse_unless_allowed(L, bindings_of(L).current(), needs::fork, "lesh.job");
 	// A CHECK STARTS NO PROGRAM (#277): the environment-failure answer, which a
 	// config already has to handle.
 	if (check_counts* const counts = check_of(L); counts != nullptr) {
@@ -1366,7 +1348,8 @@ int api_reactor_register(lua_State* L) {
 	luaL_checktype(L, 3, LUA_TFUNCTION);
 	if (check_counts* const counts = check_of(L); counts != nullptr)
 		++counts->reactors;
-	const int32_t rc = bindings_of(L).lua_reactors()->add(L, std::string_view{name, n}, mask);
+	uint32_t generation = 0;
+	const int32_t rc = bindings_of(L).lua_reactors()->add(L, std::string_view{name, n}, mask, generation);
 	if (rc != LESH_OK) {
 		lua_pushnil(L);
 		if (rc == LESH_ERR_NOTFOUND)
@@ -1375,7 +1358,7 @@ int api_reactor_register(lua_State* L) {
 			lua_pushliteral(L, "cannot register the reactor");
 		return 2;
 	}
-	lua_pushboolean(L, 1);
+	lua_pushinteger(L, generation);
 	return 1;
 }
 
@@ -1443,8 +1426,8 @@ int api_hook_list(lua_State* L) {
 	return 1;
 }
 
-// `builtin_register(name, fn, file, line) -> true` or `nil, "refused"` for a
-// core builtin's name. A name that cannot be a command word raises.
+// `builtin_register(name, fn, file, line) -> generation` or `nil, "refused"`
+// for a core builtin's name. A name that cannot be a command word raises.
 int api_builtin_register(lua_State* L) {
 	size_t n = 0;
 	const char* const name = check_name(L, "builtin_register", n);
@@ -1453,12 +1436,13 @@ int api_builtin_register(lua_State* L) {
 	const std::string_view file = file_at(L, 3, line);
 	if (check_counts* const counts = check_of(L); counts != nullptr)
 		++counts->builtins;
-	const int32_t rc = callbacks_of(L).add_builtin(L, std::string_view{name, n}, 2, file, line);
+	uint32_t generation = 0;
+	const int32_t rc = callbacks_of(L).add_builtin(L, std::string_view{name, n}, 2, file, line, generation);
 	if (rc == LESH_ERR_INVAL)
 		luaL_error(L, "lesh.api.builtin_register: %s: not a command name", name);
 	if (rc != LESH_OK)
 		return push_failure(L, rc);
-	lua_pushboolean(L, 1);
+	lua_pushinteger(L, generation);
 	return 1;
 }
 
@@ -1754,8 +1738,7 @@ void remember_surfaces(journal& j, callbacks& cb, const lesh_prompt_surface_spec
 int api_prompt_set(lua_State* L) {
 	// A MODULE RUNS INSIDE A RENDER (#313), which holds a view of the program
 	// this would replace and free.
-	if (callbacks_of(L).in_module())
-		luaL_error(L, "lesh.prompt.set is not available in a prompt module: it would replace the prompt being rendered");
+	refuse_unless_allowed(L, bindings_of(L).current(), needs::replace, "lesh.prompt.set");
 	lua_settop(L, kCharBytes);
 	const bool have_stack = lua_type(L, kStack) == LUA_TTABLE;
 	int roots[2] = {0, 0};
@@ -1858,6 +1841,58 @@ int api_lazy_register(lua_State* L) {
 	return 1;
 }
 
+// THE HANDLES' TWO VERBS (#316, ADR-0024): `handle_close(kind, key,
+// generation)` and `handle_alive(kind, key, generation)`, kind 1 a hook (key
+// its id), 2 a timer (its id), 3 a builtin (its name) and 4 a reactor (its
+// name). One pair for every kind, so the api table grows by two closures and
+// the prelude needs one metatable. `close` answers true or `nil, "notfound"`.
+int api_handle_close(lua_State* L) {
+	const lua_Integer kind = luaL_checkinteger(L, 1);
+	int32_t rc = LESH_ERR_NOTFOUND;
+	if (kind == 1 || kind == 2) {
+		if (lua_type(L, 2) != LUA_TNUMBER)
+			luaL_error(L, "lesh.api.handle_close: id must be a number, not %s", luaL_typename(L, 2));
+		if (kind == 1)
+			rc = callbacks_of(L).remove_hook(static_cast<uint64_t>(lua_tonumber(L, 2)));
+		else
+			rc = timers_of(L).stop(static_cast<uint32_t>(lua_tointeger(L, 2))) ? LESH_OK : LESH_ERR_NOTFOUND;
+	} else if (kind == 3 || kind == 4) {
+		size_t n = 0;
+		const char* const name = luaL_checklstring(L, 2, &n);
+		const auto generation = static_cast<uint32_t>(luaL_checkinteger(L, 3));
+		if (kind == 3)
+			rc = callbacks_of(L).remove_builtin(std::string_view{name, n}, generation);
+		else if (reactors* const owner = bindings_of(L).lua_reactors(); owner != nullptr)
+			rc = owner->remove(std::string_view{name, n}, generation);
+	} else {
+		luaL_error(L, "lesh.api.handle_close: no handle kind %d", static_cast<int>(kind));
+	}
+	if (rc != LESH_OK)
+		return push_failure(L, rc);
+	lua_pushboolean(L, 1);
+	return 1;
+}
+
+int api_handle_alive(lua_State* L) {
+	const lua_Integer kind = luaL_checkinteger(L, 1);
+	bool live = false;
+	if (kind == 1 || kind == 2) {
+		if (lua_type(L, 2) == LUA_TNUMBER)
+			live = kind == 1 ? callbacks_of(L).hook_live(static_cast<uint64_t>(lua_tonumber(L, 2)))
+			                 : timers_of(L).live(static_cast<uint32_t>(lua_tointeger(L, 2)));
+	} else if ((kind == 3 || kind == 4) && lua_type(L, 2) == LUA_TSTRING && lua_type(L, 3) == LUA_TNUMBER) {
+		size_t n = 0;
+		const char* const name = lua_tolstring(L, 2, &n);
+		const auto generation = static_cast<uint32_t>(lua_tointeger(L, 3));
+		if (kind == 3)
+			live = callbacks_of(L).builtin_live(std::string_view{name, n}, generation);
+		else if (const reactors* const owner = bindings_of(L).lua_reactors(); owner != nullptr)
+			live = owner->live(std::string_view{name, n}, generation);
+	}
+	lua_pushboolean(L, live ? 1 : 0);
+	return 1;
+}
+
 constexpr luaL_Reg kVerbs[] = {
 	{"config_time", api_config_time},
 	{"lazy_register", api_lazy_register},
@@ -1866,6 +1901,8 @@ constexpr luaL_Reg kVerbs[] = {
 	{"hook_add", api_hook_add},
 	{"hook_remove", api_hook_remove},
 	{"builtin_register", api_builtin_register},
+	{"handle_close", api_handle_close},
+	{"handle_alive", api_handle_alive},
 	{"prompt_module_register", api_prompt_module_register},
 	{"prompt_set", api_prompt_set},
 	{"style_parse", api_style_parse},

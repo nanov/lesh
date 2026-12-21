@@ -1,4 +1,5 @@
 #include "lua/jobs.h"
+#include "lua/context.h"
 #include "leshtl/small_string.h"
 
 #include "lua/api.h"
@@ -66,7 +67,8 @@ int handle_wait(lua_State* L);
 int handle_write(lua_State* L);
 int handle_close_stdin(lua_State* L);
 int handle_kill(lua_State* L);
-int handle_running(lua_State* L);
+int handle_alive(lua_State* L);
+int handle_close(lua_State* L);
 
 int handle_index(lua_State* L) {
 	const job_handle& h = handle_at(L);
@@ -131,13 +133,15 @@ std::int32_t jobs::start(lua_State* L, job_record*& made) noexcept {
 		}
 	}
 	job.in_use = true;
+	job.from = job_source::job;
+	job.cancelled = false;
 	job.over = job.settled = false;
 	job.writable = _spec.stdin_open;
 	job.lines = lines;
 	job.out_at = job.err_at = stream_cursor{};
 	job.max_bytes = _spec.max_bytes;
 	job.callback = nullptr;
-	job.owner = detach ? 0 : (_tasks.task_of(L) != 0 ? _tasks.task_of(L) : _scope);
+	job.owner = detach ? 0 : _tasks.current().scope;
 	++_in_use;
 	++_active;
 	size_t n = 0;
@@ -165,13 +169,64 @@ std::int32_t jobs::start(lua_State* L, job_record*& made) noexcept {
 	return LESH_OK;
 }
 
+std::int32_t jobs::start_run(const run_spec& spec, std::uint64_t owner, std::uint32_t waiter,
+                             job_record*& made) noexcept {
+	made = nullptr;
+	if (_in_use >= kMaxJobs)
+		return LESH_ERR_REFUSED;
+	job_record* free = nullptr;
+	for (job_record& each : _records)
+		if (!each.in_use) {
+			free = &each;
+			break;
+		}
+	job_record& job = *free;
+	made = &job;
+	job.outcome.clear();
+	if (!job.child.start(spec, _shell, job.outcome))
+		return LESH_ERR_NOTFOUND;   // not in use: `outcome.error` says why
+	job.in_use = true;
+	job.from = job_source::run;
+	job.waiter = waiter;
+	job.cancelled = false;
+	job.over = job.settled = false;
+	job.writable = false;
+	job.lines = false;
+	job.out_at = job.err_at = stream_cursor{};
+	job.max_bytes = spec.max_bytes;
+	job.callback = nullptr;
+	job.owner = owner;
+	job.origin.file.clear();
+	job.origin.line = 0;
+	job.origin.label = "lesh.run";
+	job.origin.warned_slow = job.origin.reported_error = false;
+	job.origin.live = 0;
+	job.out_fn = job.err_fn = job.exit_fn = job.handle_ref = LUA_NOREF;
+	++_in_use;
+	++_active;
+	return LESH_OK;
+}
+
+bool jobs::interrupt_runs() noexcept {
+	bool any = false;
+	if (_active == 0)
+		return false;
+	for (job_record& each : _records)
+		if (each.in_use && each.from == job_source::run && !each.over && !each.cancelled) {
+			each.cancelled = true;
+			each.child.interrupt(each.outcome);
+			any = true;
+		}
+	return any;
+}
+
 int jobs::push_handle(lua_State* L, job_record& job) {
 	auto* h = static_cast<job_handle*>(lua_newuserdata(L, sizeof(job_handle)));
 	*h = job_handle{this, &job, job.generation, static_cast<int>(job.child.pid())};
 	if (luaL_newmetatable(L, kHandleMeta) != 0) {
 		constexpr luaL_Reg kMethods[] = {
 			{"wait", handle_wait},   {"write", handle_write}, {"close_stdin", handle_close_stdin},
-			{"kill", handle_kill},   {"running", handle_running},
+			{"kill", handle_kill},   {"alive", handle_alive}, {"close", handle_close},
 		};
 		lua_pushlightuserdata(L, this);
 		lua_createtable(L, 0, static_cast<int>(sizeof kMethods / sizeof kMethods[0]));
@@ -303,6 +358,16 @@ void jobs::dispatch() {
 	for (job_record& job : _records) {
 		if (!job.in_use || job.origin.live != 0)
 			continue;
+		// A `lesh.run`: no callbacks and no handle. Over, its result goes to the
+		// task waiting on it - which `wake` then finds ready, the record
+		// released - or, after a Ctrl-C, the task is dropped.
+		if (job.from == job_source::run) {
+			if (!job.over)
+				continue;
+			_tasks.run_over(job.waiter, job);
+			release(job);
+			continue;
+		}
 		if (job.settled) {
 			// `on_exit` has ended: nothing of the job's is running any more.
 			release(job);
@@ -349,17 +414,6 @@ void jobs::release(job_record& job) {
 	--_in_use;
 }
 
-std::uint64_t jobs::enter_scope() noexcept {
-	const std::uint64_t previous = _scope;
-	_scope = _tasks.new_scope();
-	return previous;
-}
-
-void jobs::leave_scope(std::uint64_t previous) noexcept {
-	end_scope(_scope);
-	_scope = previous;
-}
-
 void jobs::end_scope(std::uint64_t owner) noexcept {
 	if (_active == 0 || owner == 0)
 		return;
@@ -391,13 +445,13 @@ int handle_wait(lua_State* L) {
 	double seconds = -1;
 	if (!lua_isnoneornil(L, 2)) {
 		if (lua_type(L, 2) != LUA_TNUMBER || lua_tonumber(L, 2) < 0)
-			luaL_error(L, "job:wait: seconds must be a non-negative number, not %s", luaL_typename(L, 2));
+			raise_at_userf(L, "job:wait: seconds must be a non-negative number, not %s", luaL_typename(L, 2));
 		seconds = lua_tonumber(L, 2);
 	}
 	jobs& self = jobs_of(L);
 	key_bindings& tasks = self.tasks();
 	if (!tasks.in_task(L))
-		luaL_error(L, "job:wait is only inside lesh.async, a key binding, or a timer or job callback");
+		raise_at_userf(L, "job:wait is only inside lesh.async, a key binding, or a timer or job callback");
 	if (!live(h)) {
 		lua_getfenv(L, 1);
 		raw_get_field(L, -1, "result");
@@ -406,7 +460,7 @@ int handle_wait(lua_State* L) {
 	// ITS OWN OUTPUT CALLBACK (#314): the job is not over until every callback
 	// has returned, and this one would not return until the job was over.
 	if (h.record->origin.live != 0 && h.record->callback == L)
-		luaL_error(L, "job:wait: a job's stdout or stderr callback cannot wait for that job");
+		raise_at_userf(L, "job:wait: a job's stdout or stderr callback cannot wait for that job");
 	(void)tasks.join(L, *h.record, 1, seconds);
 	return lua_yield(L, 0);
 }
@@ -416,9 +470,9 @@ int handle_write(lua_State* L) {
 	size_t n = 0;
 	const char* const data = lua_type(L, 2) == LUA_TSTRING ? lua_tolstring(L, 2, &n) : nullptr;
 	if (data == nullptr)
-		luaL_error(L, "job:write: data must be a string, not %s", luaL_typename(L, 2));
+		raise_at_userf(L, "job:write: data must be a string, not %s", luaL_typename(L, 2));
 	if (h.record->generation == h.generation && h.record->in_use && !h.record->writable)
-		luaL_error(L, "job:write: the job was started without stdin = true");
+		raise_at_userf(L, "job:write: the job was started without stdin = true");
 	if (!live(h) || !h.record->child.write(std::string_view{data, n})) {
 		lua_pushnil(L);
 		lua_pushliteral(L, "closed");
@@ -445,23 +499,33 @@ int handle_kill(lua_State* L) {
 		const char* const name = lua_tolstring(L, 2, &n);
 		signo = signal_number(std::string_view{name, n});
 		if (signo == 0)
-			luaL_error(L, "job:kill: unknown signal '%s'", name);
+			raise_at_userf(L, "job:kill: unknown signal '%s'", name);
 	} else if (!lua_isnoneornil(L, 2)) {
-		luaL_error(L, "job:kill: a signal is a name or a number, not %s", luaL_typename(L, 2));
+		raise_at_userf(L, "job:kill: a signal is a name or a number, not %s", luaL_typename(L, 2));
 	}
 	if (!live(h) || h.record->over || !h.record->child.signal(signo)) {
 		lua_pushnil(L);
-		lua_pushliteral(L, "not running");
+		lua_pushliteral(L, "closed");
 		return 2;
 	}
 	lua_pushboolean(L, 1);
 	return 1;
 }
 
-int handle_running(lua_State* L) {
+// THE HANDLE CONVENTION (#316, ADR-0024): `alive` is "not over" and `close`
+// ends it as its owner's end would - SIGTERM to the group, SIGKILL after the
+// grace - with `on_exit` still to run. Closing one that is over does nothing.
+int handle_alive(lua_State* L) {
 	const job_handle& h = handle_at(L);
 	lua_pushboolean(L, live(h) && !h.record->over);
 	return 1;
+}
+
+int handle_close(lua_State* L) {
+	const job_handle& h = handle_at(L);
+	if (live(h) && !h.record->over)
+		h.record->child.terminate();
+	return 0;
 }
 
 } // namespace

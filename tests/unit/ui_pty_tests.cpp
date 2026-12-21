@@ -5776,6 +5776,30 @@ TEST(UiPtyExecution, AJobsCallbackRunsAtThePromptNotDuringACommandInBothModes) {
 	}
 }
 
+// #316 point 8: `lesh.cmd` from a key binding ran the shell under the frame,
+// with the terminal raw. It is handed the terminal as `bind -x` is now: the
+// command sees a cooked tty, and the binding resumes on a repainted line.
+TEST(UiPtyExecution, LeshCmdFromABindingGetsTheTerminalInBothModes) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		home.write_config("init.lua",
+		                  "lesh.keymap.set('emacs', 'ctrl+g', function(buf)\n"
+		                  "  local status = lesh.cmd(\"stty -a | grep -o -- '-\\\\?icanon' | head -1; (exit 3)\")\n"
+		                  "  buf:insert('st' .. status)\n"
+		                  "end)\n");
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("echo x");
+		ASSERT_TRUE(shell.wait_for_uncoloured("echo x")) << mode_name(execution);
+		shell.type("\x07");
+		ASSERT_TRUE(shell.wait_for("icanon")) << mode_name(execution) << ": saw: " << shell.seen();
+		EXPECT_EQ(shell.count_of("-icanon"), 0u) << mode_name(execution) << ": the command ran raw";
+		shell.type("\r");
+		EXPECT_TRUE(shell.wait_for("xst3")) << mode_name(execution) << ": saw: " << shell.seen();
+	}
+}
+
 TEST(UiPtyExecution, ControlCCancelsALeshRunAndKillsTheChildInBothModes) {
 	for (const char* execution : kExecutionModes) {
 		const scratch_home home{kRc};
