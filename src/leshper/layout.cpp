@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdio>
 #include <string_view>
 #include <utility>
 
@@ -752,6 +753,7 @@ void fill_picker(picker_scratch& scratch, const picker_state& picker) {
 	if (picker.answer != 0 && scratch.answer == picker.answer)
 		return;
 	scratch.answer = picker.answer;
+	scratch.full_answer = 0;   // the full look's copy is gone
 	panel_window& window = scratch.window;
 	window.begin();
 	window.label.assign(picker.label);
@@ -769,6 +771,142 @@ void fill_picker(picker_scratch& scratch, const picker_state& picker) {
 		for (std::size_t s = one.first_span; s < last; ++s)
 			window.add_span(picker.spans[s].start, picker.spans[s].end);
 	}
+}
+
+// THE FULL LOOK'S ROWS (ADR-0023 step 5): one cell per option column, the
+// duration on the theme's scale and a failed exit status on its top step; or,
+// in the Inspect view, the selected row's facts as lines.
+void fill_picker_full(picker_scratch& scratch, const picker_state& picker) {
+	panel_slot_state& slot = scratch.slot;
+	slot.selected = picker.selected;
+	slot.first = picker.first;
+	slot.filter = picker.filter;
+	slot.view = picker.view;
+	slot.query.assign(picker.query);
+	slot.query_cursor = picker.cursor;
+	if (picker.answer != 0 && scratch.full_answer == picker.answer && scratch.full_view == picker.view
+	    && (picker.view == 0 || scratch.full_selected == picker.selected))
+		return;
+	scratch.answer = 0;   // the plain look's copy is gone
+	scratch.full_answer = picker.answer;
+	scratch.full_view = picker.view;
+	scratch.full_selected = picker.selected;
+	panel_window& window = scratch.window;
+	tl::small_string& text = scratch.format;
+	window.begin();
+	window.label.assign(picker.label);
+	window.mode.assign(picker.mode);
+	window.first = picker.first;
+	window.total = picker.total;
+	window.filter = picker.filter;
+	const panel_options& options = picker.options;
+	const std::size_t rows = std::min(picker.row_count, picker.rows.size());
+	if (picker.view == 0) {
+		panel_column scale;
+		scale.scale = duration_scale;
+		scale.scaled = true;
+		for (std::size_t r = 0; r < rows; ++r) {
+			const picker_row& one = picker.rows[r];
+			window.add_row();
+			for (std::size_t c = 0; c < options.column_count && c < panel_field_count; ++c) {
+				text.clear();
+				std::uint8_t role = no_role;
+				switch (options.columns[c]) {
+					case panel_field::command: {
+						(void)window.add_cell(one.text);
+						const std::size_t last = std::min<std::size_t>(
+							static_cast<std::size_t>(one.first_span) + one.span_count, picker.spans.size());
+						for (std::size_t s = one.first_span; s < last; ++s)
+							window.add_span(picker.spans[s].start, picker.spans[s].end);
+						continue;
+					}
+					case panel_field::duration:
+						if (one.duration_ms >= 0) {
+							format_duration(one.duration_ms, text);
+							role = static_cast<std::uint8_t>(scale_role(scale, one.duration_ms));
+						}
+						break;
+					case panel_field::age:
+						if (one.time > 0 && picker.now > 0)
+							format_age(std::max<std::int64_t>(0, picker.now - one.time), text);
+						break;
+					case panel_field::status:
+						if (one.has_status) {
+							char digits[16];
+							const int n = std::snprintf(digits, sizeof digits, "%d", one.status);
+							text.assign(digits, n > 0 ? static_cast<std::size_t>(n) : 0);
+							if (one.status != 0)
+								role = static_cast<std::uint8_t>(panel_role::scale_5);
+						}
+						break;
+					case panel_field::path:
+						text.assign(one.path);
+						break;
+				}
+				(void)window.add_cell(text, 0, role);
+			}
+		}
+		return;
+	}
+	// Inspect: the selected row, one fact a line.
+	const std::size_t at = picker.selected_row();
+	if (at >= rows)
+		return;
+	const picker_row& one = picker.rows[at];
+	const auto line = [&](std::string_view name) {
+		text.assign(name);
+		for (std::size_t pad = name.size(); pad < 11; ++pad)
+			text.push_back(' ');
+	};
+	line("command");
+	for (const char c : std::string_view{one.text}) {
+		if (c == '\n')
+			text.append("↵");
+		else
+			text.push_back(c == '\t' ? ' ' : c);
+	}
+	window.add_row();
+	(void)window.add_cell(text);
+	line("time");
+	if (one.time_text.empty()) {
+		text.append("unknown");
+	} else {
+		text.append(one.time_text);
+		if (one.time > 0 && picker.now > 0) {
+			format_age(std::max<std::int64_t>(0, picker.now - one.time), scratch.piece);
+			text.append(" (");
+			text.append(scratch.piece);
+			text.append(")");
+		}
+	}
+	window.add_row();
+	(void)window.add_cell(text);
+	line("duration");
+	if (one.duration_ms >= 0) {
+		format_duration(one.duration_ms, scratch.piece);
+		text.append(scratch.piece);
+	} else {
+		text.append("unknown");
+	}
+	window.add_row();
+	(void)window.add_cell(text);
+	line("exit");
+	{
+		char digits[16];
+		const int n = std::snprintf(digits, sizeof digits, "%d", one.status);
+		text.append(std::string_view{digits, n > 0 ? static_cast<std::size_t>(n) : 0});
+	}
+	window.add_row();
+	(void)window.add_cell(text, 0,
+	                      one.status != 0 ? static_cast<std::uint8_t>(panel_role::scale_5) : no_role);
+	line("directory");
+	text.append(one.path.empty() ? std::string_view{"unknown"} : std::string_view{one.path});
+	window.add_row();
+	(void)window.add_cell(text);
+	line("session");
+	text.append(one.own ? "this one" : "another");
+	window.add_row();
+	(void)window.add_cell(text);
 }
 
 // A panel's paint context from its layout input.
@@ -979,9 +1117,50 @@ void lay_out(cluster_pool& pool, const layout_input& in, layout& made) {
 	// completion panel's `max_height = 0.5`), nearest the edit line.
 	std::uint16_t below = 0;
 	std::uint16_t above = 0;
+	// The picker's band above the line (`placement = "above"`), and its query
+	// row holding the terminal cursor (`input = "panel"`).
+	bool picker_above = false;
+	bool picker_cursor = false;
 	{
 		surface& page = made.panels[0];
-		if (in.picker != nullptr && in.picker->active) {
+		if (in.picker != nullptr && in.picker->active
+		    && (!in.picker->options.plain() || in.picker->view != 0)) {
+			// THE HISTORY PANEL'S FULL LOOK (ADR-0023 step 5): its definition
+			// from the options, rebuilt only when they change; a band of the
+			// chrome plus the list rows the options give, the same height in
+			// every view so Inspect does not move the line.
+			const panel_options& options = in.picker->options;
+			const panel_definition* base =
+				in.picker_definition != nullptr ? in.picker_definition : &default_picker_panel();
+			picker_scratch& scratch = made.picker;
+			if (!scratch.built || scratch.built_from != base || !(scratch.built_for == options)
+			    || !(std::string_view{scratch.definition.hints} == std::string_view{base->hints})) {
+				make_history_panel(scratch.definition, *base, options);
+				scratch.built = true;
+				scratch.built_from = base;
+				scratch.built_for = options;
+				scratch.full_answer = 0;
+			}
+			fill_picker_full(scratch, *in.picker);
+			panel_paint paint;
+			paint.definition = &scratch.definition;
+			paint.slot = &scratch.slot;
+			paint.window = &scratch.window;
+			paint.pens = in.panel_pen;
+			paint.chrome = in.chrome;
+			paint.theme = in.theme;
+			paint.ascii = in.ascii;
+			paint.focused = true;
+			paint.width = in.width;
+			const int wanted = options.chrome_rows() + picker_list_rows(in.rows, options);
+			const auto height =
+				static_cast<std::uint16_t>(std::clamp(wanted, 0, std::max(0, static_cast<int>(in.rows) - 1)));
+			if (height != 0) {
+				render_panel(page, pool, paint, height, in.columns);
+				picker_above = options.above;
+				picker_cursor = !options.input_on_line;
+			}
+		} else if (in.picker != nullptr && in.picker->active) {
 			// THE PICKER IS ITS PANEL (step 4): `history` or `directories`, a
 			// band as tall as its header and the rows its window holds, held to
 			// the band's half of the screen by the definition's height.
@@ -1016,7 +1195,10 @@ void lay_out(cluster_pool& pool, const layout_input& in, layout& made) {
 		if (page.rows() != 0) {
 			made.panel_count = 1;
 			made.page_shown = true;
-			below = page.rows();
+			if (picker_above)
+				above = page.rows();
+			else
+				below = page.rows();
 		} else {
 			page.resize(0, 0);
 			page.cursor() = cursor_placement{};
@@ -1298,8 +1480,9 @@ void lay_out(cluster_pool& pool, const layout_input& in, layout& made) {
 	for (std::uint8_t slot = 0; slot < band_end; ++slot) {
 		const surface& band = made.panels[slot];
 		const bool up = slot >= band_first
-		                && in.panels[band_of[slot]].definition->config.placement
-		                       == panel_placement::above;
+		                    ? in.panels[band_of[slot]].definition->config.placement
+		                          == panel_placement::above
+		                    : picker_above;
 		rect at{0, 0, band.rows(), in.columns};
 		if (up) {
 			above_at = static_cast<std::uint16_t>(above_at - band.rows());
@@ -1364,6 +1547,13 @@ void lay_out(cluster_pool& pool, const layout_input& in, layout& made) {
 	screen.cursor().row = static_cast<std::uint16_t>(made.cursor_row - top + above);
 	screen.cursor().column = made.cursor_column;
 	screen.cursor().visible = true;
+	// THE QUERY ROW HOLDS THE CURSOR when the history panel's query is in it
+	// (ADR-0023 step 5): the panel's own cursor, moved to where the band is.
+	if (picker_cursor && made.page_shown) {
+		const cursor_placement& in_panel = made.panels[0].cursor();
+		screen.cursor().row = static_cast<std::uint16_t>(made.panel_rects[0].row + in_panel.row);
+		screen.cursor().column = in_panel.column;
+	}
 }
 
 layout reflow(cluster_pool& pool, layout_input in, const resize_event& to) {

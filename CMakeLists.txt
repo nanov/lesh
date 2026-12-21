@@ -898,6 +898,7 @@ add_executable(lesh_tests
 	tests/unit/leshper_history_tests.cpp
 	tests/unit/leshper_zsh_widget_tests.cpp
 	tests/unit/leshper_picker_tests.cpp
+	tests/unit/leshper_history_panel_tests.cpp
 	tests/unit/ui_command_kind_tests.cpp
 	tests/unit/ui_knowledge_tests.cpp
 	tests/unit/ui_completion_tests.cpp

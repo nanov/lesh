@@ -626,10 +626,21 @@ struct picker_span {
 
 // One row of the window. Its spans are a run of `picker_state::spans`, so a
 // row is one string and two integers and the window's spans are one vector.
+//
+// THE FACTS (ADR-0023 step 5) are copied only when the open's options asked
+// for them (`picker_fact_mask`): Ctrl-R's plain list never does, and its rows
+// stay a string and two integers' worth of work.
 struct picker_row {
 	tl::small_string text;
 	std::uint32_t first_span = 0;
 	std::uint32_t span_count = 0;
+	std::int64_t time = 0;          // unix seconds; 0 unknown
+	std::int64_t duration_ms = -1;  // -1 unknown
+	std::int32_t status = 0;
+	bool has_status = false;
+	bool own = false;               // this session's
+	tl::small_string path;
+	tl::small_string time_text;
 
 	friend bool operator==(const picker_row&, const picker_row&) noexcept = default;
 };
@@ -645,12 +656,18 @@ struct picker_state {
 	tl::small_string query;
 	// Byte offset into `query`, on a grapheme boundary.
 	std::size_t cursor = 0;
+	// The view (ADR-0023 step 5): 0 the list, 1 the history panel's Inspect.
+	std::uint16_t view = 0;
 
 	// The host's last answer: its words for the filter, the window and the
 	// count. Rows and spans are REUSED across answers - assigned into, never
 	// rebuilt - so a keystroke that refills the window allocates nothing once
 	// the window has held rows as long as these.
 	tl::small_string label;
+	// The filter's short name (`GLOBAL`) and the clock the ages are against,
+	// when the answer carried them.
+	tl::small_string mode;
+	std::int64_t now = 0;
 	tl::vector<picker_row> rows;
 	std::size_t row_count = 0;   // rows in use; `rows` may hold more, idle
 	tl::vector<picker_span> spans;
@@ -688,7 +705,10 @@ struct picker_state {
 		filter = 0;
 		query.clear();
 		cursor = 0;
+		view = 0;
 		label.clear();
+		mode.clear();
+		now = 0;
 		row_count = 0;
 		spans.clear();
 		first = 0;
@@ -704,7 +724,7 @@ struct picker_state {
 	friend bool operator==(const picker_state& a, const picker_state& b) noexcept {
 		return a.active == b.active && a.definition == b.definition && a.options == b.options
 		    && a.source == b.source && a.filter == b.filter && a.query == b.query
-		    && a.cursor == b.cursor;
+		    && a.cursor == b.cursor && a.view == b.view;
 	}
 };
 

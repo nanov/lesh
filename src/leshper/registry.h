@@ -305,6 +305,18 @@ struct lesh_registry {
 	// environment and not state. `lesh_panel_define` writes them; a paint
 	// borrows them by pointer.
 	lesh::leshper::panel_registry panels;
+	// The panels' reload tokens (ADR-0024 section 6): the user's layers of a
+	// panel's option sets as `lesh_panel_save` found them.
+	struct panel_saved {
+		std::uint64_t token = 0;
+		std::uint32_t panel = 0;
+		lesh::leshper::panel_options user;
+		std::uint32_t user_set = 0;
+		lesh::tl::vector<lesh::leshper::panel_action_options> actions;
+		std::array<std::uint32_t, lesh::leshper::panel_role_count> styles{};
+	};
+	lesh::tl::vector<panel_saved> panel_saves;
+	std::uint64_t next_panel_save = 1;
 
 	// THE COMPLETION SETTINGS (#371), written by `lesh_complete_setting_set`
 	// (`lesh.complete{}`) and read by a field load: the completer through its

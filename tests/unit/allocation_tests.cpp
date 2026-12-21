@@ -1722,6 +1722,86 @@ TEST_F(AllocationTest, AWarmRepaintWithPanelsOpenAllocatesNothing) {
 	}
 }
 
+TEST_F(AllocationTest, AWarmRepaintOfTheFullHistoryPanelAllocatesNothing) {
+	// ADR-0023 step 5: `history_up`'s look - header with hints, the strip, a
+	// duration and an age column, numbers, the marker, the reversed list and
+	// the query row. The definition its options make is built once and kept;
+	// a selection that moves inside the window repaints from the copy; the
+	// Inspect view refills its lines into strings that already held them.
+	leshper::cluster_pool pool;
+	leshper::panel_definition base;
+	leshper::make_picker_panel(base);
+	base.hints.assign("<esc>: exit, <tab>: edit, <enter>: run, <c-o>: view, <c-r>: filter");
+	leshper::picker_state picker;
+	picker.active = true;
+	picker.definition = LESH_PANEL_HISTORY;
+	picker.options.height = 35;
+	picker.options.max_permille = 1000;
+	picker.options.input_on_line = false;
+	picker.options.reverse = true;
+	picker.options.numbers = true;
+	picker.options.hints = true;
+	picker.options.tabs = true;
+	picker.options.query = leshper::panel_query::prefix;
+	picker.options.column_count = 3;
+	picker.options.columns = {leshper::panel_field::duration, leshper::panel_field::age,
+	                          leshper::panel_field::command, leshper::panel_field::command,
+	                          leshper::panel_field::command};
+	picker.query.assign("git");
+	picker.cursor = 3;
+	picker.label.assign("history · global");
+	picker.mode.assign("GLOBAL");
+	picker.now = 1'700'000'000;
+	const char* texts[] = {"git push", "git status --short", "git commit -m wip", "git log --oneline"};
+	picker.rows.resize(4);
+	for (std::size_t r = 0; r < 4; ++r) {
+		leshper::picker_row& row = picker.rows[r];
+		row.text.assign(texts[r]);
+		row.first_span = static_cast<std::uint32_t>(picker.spans.size());
+		row.span_count = 1;
+		picker.spans.push_back(leshper::picker_span{0, 3});
+		row.time = picker.now - 600 * static_cast<std::int64_t>(r + 1);
+		row.duration_ms = r == 3 ? -1 : 1500 * static_cast<std::int64_t>(r + 1);
+		row.status = static_cast<std::int32_t>(r % 2);
+		row.has_status = true;
+		row.path.assign("/home/someone/src/lesh");
+		row.time_text.assign("2023-11-14 22:13");
+	}
+	picker.row_count = 4;
+	picker.total = 4;
+	picker.answer = 42;
+
+	leshper::layout_input in;
+	in.columns = 100;
+	in.rows = 30;
+	in.prompt = "$ ";
+	in.buffer = "git";
+	in.cursor = leshper::position::from_byte_offset(3);
+	in.picker = &picker;
+	in.picker_definition = &base;
+
+	leshper::layout reused;
+	const auto sweep = [&] {
+		for (std::uint16_t view = 0; view < 2; ++view) {
+			picker.view = view;
+			for (std::size_t at = 0; at < 4; ++at) {
+				picker.selected = at;
+				picker.cursor = at % 4;
+				lay_out(pool, in, reused);
+			}
+		}
+	};
+	for (int i = 0; i < 3; ++i)
+		sweep();
+	ASSERT_EQ(reused.screen.rows(), 30u) << "the panel is drawn: the edit line and 29 rows";
+
+	const size_t counted = mallocs_during([&] {
+		for (int i = 0; i < 10; ++i)
+			sweep();
+	});
+	EXPECT_EQ(counted, 0u) << "a warm repaint of the full history panel reached the heap";
+}
+
 // §6.10's steady-state cost for the prompt composer (#157), as the number it is
 // stated in: a WARM render allocates nothing at all.
 //

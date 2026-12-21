@@ -830,7 +830,17 @@ TEST(LeshperPicker, TheHistoryKeymapIsACopyOfPickerThatDivergesFreely) {
 	const keymap* picker = maps.find(keymap_registry::picker);
 	ASSERT_NE(history, nullptr);
 	ASSERT_NE(picker, nullptr);
-	EXPECT_TRUE(*history == *picker) << "Ctrl-R starts with every key it had";
+	// Ctrl-R starts with every key it had; ADR-0023 step 5 adds Ctrl-O (the
+	// next view) and Alt-1..9 (quick pick), which `zi`'s map does not get.
+	for (const keymap::entry& one : picker->entries()) {
+		const auto& all = history->entries();
+		EXPECT_NE(std::find(all.begin(), all.end(), one), all.end()) << std::string_view{one.action};
+	}
+	EXPECT_EQ(history->entries().size(), picker->entries().size() + 10);
+	std::size_t picks = 0;
+	for (const keymap::entry& one : history->entries())
+		picks += std::string_view{one.action} == "panel_pick" ? 1u : 0u;
+	EXPECT_EQ(picks, 9u);
 	EXPECT_NE(static_cast<const keymap*>(history), picker) << "a copy, not an alias";
 }
 
@@ -875,7 +885,7 @@ TEST(LeshperPicker, ThePanelVerbsActOnAnOpenPicker) {
 	EXPECT_EQ(seen.edited, LESH_OK);
 	EXPECT_EQ(seen.cycled, LESH_OK);
 	EXPECT_EQ(seen.view, LESH_OK);
-	EXPECT_EQ(seen.bad_view, LESH_ERR_INVAL) << "a picker panel has the one view";
+	EXPECT_EQ(seen.bad_view, LESH_OK) << "history has Search and Inspect (ADR-0023 step 5)";
 	EXPECT_EQ(seen.status, LESH_OK);
 	EXPECT_EQ(seen.opened, 1);
 	EXPECT_EQ(seen.panel, LESH_PANEL_HISTORY);
