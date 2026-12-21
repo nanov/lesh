@@ -1015,7 +1015,9 @@ typedef struct lesh_panel_config {
 /* Defines (or redefines, keeping its id) the panel `name`. Config time. Key
  * hints for its header are derived here from its keymap's bindings, so a
  * rebinding is seen by defining again. LESH_ERR_INVAL for an empty name, a
- * NULL config or a value outside its constants. */
+ * NULL config or a value outside its constants. LESH_ERR_REFUSED for a
+ * built-in's name (`history`, `directories`): those are configured through
+ * their option sets, never redefined. */
 int32_t lesh_panel_define(lesh_registry* registry, const char* name, size_t name_length,
                           const lesh_panel_config* config, uint32_t* id_out);
 

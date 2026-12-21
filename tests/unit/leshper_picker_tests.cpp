@@ -923,3 +923,20 @@ TEST(LeshperPicker, ThePickerVerbsAreWrappersThatStillAnswerNotFoundWhenClosed) 
 	EXPECT_EQ(s.keymaps.layers.back(), keymap_registry::picker);
 	EXPECT_EQ(selected_text(s), "make");
 }
+
+TEST(LeshperPicker, TheBuiltInPanelsAreNotRedefined) {
+	// Owner, ADR-0023: a built-in is configured through its option set
+	// (`lesh.panels.history{...}`), never redefined - a definition from the
+	// ABI would drop the picker's look and its lane.
+	state s;
+	registry& reg = context_of(s).actions();
+	lesh_panel_config config{};
+	config.size = sizeof(config);
+	uint32_t id = 0;
+	for (const std::string_view name : {std::string_view{"history"}, std::string_view{"directories"}})
+		EXPECT_EQ(lesh_panel_define(&reg, name.data(), name.size(), &config, &id), LESH_ERR_REFUSED)
+			<< name;
+	EXPECT_TRUE(reg.panels.find(LESH_PANEL_HISTORY)->picker_lane);
+	EXPECT_EQ(reg.panels.find(LESH_PANEL_HISTORY)->config.keys, keymap_registry::history);
+	EXPECT_EQ(lesh_panel_define(&reg, "mine", 4, &config, &id), LESH_OK) << "any other name is free";
+}

@@ -2913,9 +2913,18 @@ int32_t lesh_panel_define(lesh_registry* registry, const char* name, size_t name
 	    || given.anchor > LESH_PANEL_ANCHOR_SE || given.border > LESH_PANEL_BORDER_HEAVY
 	    || (given.keys == nullptr && given.keys_length != 0))
 		return LESH_ERR_INVAL;
+	// THE BUILT-INS ARE NOT REDEFINED (owner, ADR-0023): they are configured
+	// through their option sets, and a definition from here would drop the
+	// picker's look and lane.
+	{
+		const std::string_view wanted{name, name_length};
+		const std::uint32_t existing = registry->panels.id_of(wanted);
+		if (existing != 0 && registry->panels.find(existing)->picker_lane)
+			return LESH_ERR_REFUSED;
+	}
 
 	using namespace lesh::leshper;
-	const auto extent = [](lesh_panel_extent e) { return panel_extent{e.cells, e.permille}; };
+	const auto extent =[](lesh_panel_extent e) { return panel_extent{e.cells, e.permille}; };
 	panel_config made;
 	made.placement = static_cast<panel_placement>(given.placement);
 	made.relative = static_cast<panel_relative>(given.relative);
