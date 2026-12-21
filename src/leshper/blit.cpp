@@ -355,10 +355,15 @@ terminal_capabilities terminal_capabilities::from_values(std::string_view term,
                                                          std::string_view no_color) noexcept {
 	// Unset and set-empty answer alike for all three, so the null data a view
 	// uses for unset needs no test of its own.
+	//
+	// AN UNSET OR EMPTY TERM IS ASSUMED xterm-256color (#393). lesh never
+	// exports a TERM it invented, so the floor ("assume first") is applied
+	// here, to lesh's own picture of the terminal, and the environment stays as
+	// the user left it. Only `dumb` says "not a terminal".
 	terminal_capabilities caps;
 	if (!no_color.empty())
 		caps.colors = color_depth::monochrome;
-	else if (term.empty() || term == "dumb")
+	else if (term == "dumb")
 		caps.colors = color_depth::monochrome;
 	else if (colorterm == "truecolor" || colorterm == "24bit")
 		caps.colors = color_depth::truecolor;

@@ -390,8 +390,8 @@ int start_shell(int argc, char** argv, const char* own_path) {
 		std::printf("lesh (%s)\n", LESH_BUILD_TYPE);
 		return 0;
 	}
-	// `--banner`, on the same terms: first or not at all, and before the
-	// `setenv("TERM")` below, so the depth is the user's terminal's.
+	// `--banner`, on the same terms: first or not at all, and on the
+	// user's own TERM.
 	if (argc > 1 && std::string_view{argv[1]} == "--banner")
 		return lesh::leshper::write_banner(
 			       STDOUT_FILENO, lesh::leshper::terminal_capabilities::from_env(
@@ -417,12 +417,11 @@ int start_shell(int argc, char** argv, const char* own_path) {
 	const bool interactive = inv.interactive.value_or(
 		!command_string && !script_path && isatty(STDIN_FILENO) && isatty(STDERR_FILENO));
 
-	// THE USER'S `$TERM`, read BEFORE the line below overwrites it. #97's floor
-	// check is about the terminal the user is actually on, and the `setenv` is a
-	// conformance-corpus convenience that would otherwise answer the question for
-	// every terminal in the world with the same string.
+	// THE USER'S `$TERM`, for #97's floor check. lesh never exports a TERM it
+	// invented (#393): a set TERM is used as-is by lesh and its children, and an
+	// unset or empty one on an interactive tty is assumed xterm-256color by
+	// lesh's own terminal_capabilities while the environment stays unset.
 	const char* const term_on_entry = std::getenv("TERM");
-	setenv("TERM", "xterm-256color", 1);
 
 
 	// BEFORE the state, so it outlives it: the state holds the trees a function

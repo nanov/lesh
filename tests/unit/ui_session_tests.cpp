@@ -244,9 +244,13 @@ TEST(UiSessionHistory, TheRecordedDirectoryIsTheShellsLogicalPwd) {
 // ===========================================================================
 
 TEST(UiSessionFloor, ATerminalThatSaidItIsNotOneIsBelowTheFloor) {
-	EXPECT_FALSE(terminal_meets_floor(nullptr));
-	EXPECT_FALSE(terminal_meets_floor(""));
 	EXPECT_FALSE(terminal_meets_floor("dumb"));
+}
+
+TEST(UiSessionFloor, AnUnsetOrEmptyTermIsAssumedXterm256Color) {
+	// #393: lesh assumes it internally and never exports it.
+	EXPECT_TRUE(terminal_meets_floor(nullptr));
+	EXPECT_TRUE(terminal_meets_floor(""));
 }
 
 TEST(UiSessionFloor, EverythingElseIsAssumedCapable) {
