@@ -294,6 +294,10 @@ local complete_values = {
 -- `popup.doc.enabled = true`, and `columns` is spelled `kind;label,description`
 -- (groups by `;`, columns by `,`, a group's gap as `:N`). The C side checks
 -- every one; a value this cannot spell crosses as a table and answers "type".
+-- The chrome's readers and writers (`lesh.ui` below); `lesh.complete` takes
+-- the popup's.
+local chrome_read, chrome_prepare
+
 local function spell_columns(columns)
 	if type(columns) ~= "table" or #columns == 0 then
 		return columns
@@ -363,6 +367,8 @@ local function flatten_complete(map)
 					flat["popup.doc.enabled"], shown["popup.doc.enabled"] = pvalue, pvalue
 				elseif pkey == "columns" then
 					flat[name], shown[name] = spell_columns(pvalue), pvalue
+				elseif pkey == "chrome" then
+					flat[name] = nil   -- the popup's chrome is LESH_POPUP_CHROME
 				else
 					flat[name], shown[name] = spell_setting(pvalue), pvalue
 				end
@@ -382,6 +388,7 @@ local function popup_settings()
 		max_height = tonumber(get("popup.max_height")),
 		placement = get("popup.placement"),
 		scrollbar = get("popup.scrollbar"),
+		chrome = chrome_read("popup"),
 		doc = {
 			enabled = get("popup.doc.enabled"),
 			max_width = tonumber(get("popup.doc.max_width")),
@@ -410,10 +417,17 @@ local function complete_error(key, why, value, level)
 end
 
 local function complete_apply(map, level)
+	local write_chrome
+	if type(map.popup) == "table" and map.popup.chrome ~= nil then
+		write_chrome = chrome_prepare("popup", map.popup.chrome, "lesh.complete: popup.chrome")
+	end
 	local flat, shown = flatten_complete(map)
 	local bad, why = api.complete_set(flat)
 	if bad ~= nil then
 		complete_error(bad, why, shown[bad], level + 1)
+	end
+	if write_chrome ~= nil then
+		write_chrome(level + 1)
 	end
 end
 
@@ -1041,8 +1055,92 @@ end
 -- A `lesh.styles` value as the grammar's spelling (#260); set below.
 local style_to_spec
 
+-- A colour of a role spec table: a string as the grammar spells it ("bg",
+-- "ui.float.bg", "#1e1e2e", "red", "8"), a palette number, or a derivation
+-- `{ from = <colour>, darken = 0.06 }` (lighten, saturate, desaturate the
+-- same), `{ from = a, mix = b, amount = t }` or `{ from = fg, over = bg,
+-- alpha = t }`, nested as deep as wanted. Compiled to the spec grammar.
+local spec_of_table
+do
+local derive_ops = { "darken", "lighten", "saturate", "desaturate" }
+
+local function amount_text(value, who)
+	if type(value) ~= "number" or value ~= value or value < 0 or value > 1 then
+		error(who .. ": an amount is a number from 0 to 1, not " .. tostring(value), 4)
+	end
+	local text = string.format("%.6f", value):gsub("0+$", ""):gsub("%.$", "")
+	return text
+end
+
+local function color_text(value, who)
+	local t = type(value)
+	if t == "string" then
+		return value
+	elseif t == "number" then
+		return tostring(math.floor(value))
+	elseif t ~= "table" then
+		error(who .. ": a colour is a string, a palette number or a table, not " .. t, 4)
+	end
+	if value.from == nil then
+		error(who .. ": a derived colour needs 'from'", 4)
+	end
+	local base = color_text(value.from, who)
+	if value.mix ~= nil then
+		return "mix(" .. base .. "," .. color_text(value.mix, who) .. "," .. amount_text(value.amount, who) .. ")"
+	end
+	if value.over ~= nil then
+		return "alpha(" .. base .. "," .. color_text(value.over, who) .. "," .. amount_text(value.alpha, who) .. ")"
+	end
+	local op, amount
+	for _, name in ipairs(derive_ops) do
+		if value[name] ~= nil then
+			if op ~= nil then
+				error(who .. ": one of darken, lighten, saturate or desaturate, not both " .. op .. " and " .. name, 4)
+			end
+			op, amount = name, value[name]
+		end
+	end
+	if op == nil then
+		return "lighten(" .. base .. ",0)"
+	end
+	return op .. "(" .. base .. "," .. amount_text(amount, who) .. ")"
+end
+
+local spec_attributes = { "bold", "dim", "italic", "underline", "undercurl", "strikethrough", "reverse" }
+local spec_keys = { fg = true, bg = true }
+for _, word in ipairs(spec_attributes) do
+	spec_keys[word] = true
+end
+
+-- A role spec table, `{ fg = ..., bg = ..., bold = true }`, as the grammar
+-- spells it: what `LESH_COLOR_<ROLE>` holds.
+spec_of_table = function(t, who)
+	for key in next, t do
+		if not spec_keys[key] then
+			error(who .. ": unknown key '" .. tostring(key) .. "' (fg, bg or an attribute)", 4)
+		end
+	end
+	local parts = {}
+	local fg = t.fg ~= nil and color_text(t.fg, who) or nil
+	local bg = t.bg ~= nil and color_text(t.bg, who) or nil
+	if fg ~= nil or bg ~= nil then
+		parts[1] = (fg or "") .. (bg ~= nil and ("+" .. bg) or "")
+	end
+	for _, word in ipairs(spec_attributes) do
+		if t[word] then
+			parts[#parts + 1] = word
+		end
+	end
+	return table.concat(parts, ".")
+end
+end
+
 local function check_styles(map)
 	for slot, style in next, map do
+		if type(style) == "table" then
+			style = spec_of_table(style, "lesh.theme.set: " .. tostring(slot))
+			map[slot] = style
+		end
 		if type(style) == "number" then
 			local spec = style_to_spec(style)
 			if spec == nil then
@@ -1059,9 +1157,12 @@ local function check_styles(map)
 				.. type(style), 3)
 		end
 	end
-	local bad = api.style_check(map)
+	local bad, at, why = api.theme_spec_check(map)
 	if bad ~= nil then
-		error("lesh.theme.set: " .. bad .. ": not a style: '" .. map[bad] .. "'", 3)
+		if why == "cycle" then
+			error("lesh.theme.set: " .. bad .. ": '" .. map[bad] .. "' derives from itself", 3)
+		end
+		error("lesh.theme.set: " .. bad .. ": not a style: '" .. map[bad] .. "' (at byte " .. (at + 1) .. ")", 3)
 	end
 end
 
@@ -1113,6 +1214,180 @@ local theme = {
 		api.var_set(vars, file, line)
 	end,
 }
+
+-- --- lesh.color (#381 follow-up) -----------------------------------------------
+--
+-- Pure colour maths on "#rrggbb" strings, in OKLab: the same functions a
+-- derived spec runs when the theme changes.
+
+local color, ui
+do
+local function color_op(op, two)
+	local who = "lesh.color." .. op
+	return function(a, b, c)
+		local out, bad
+		if two then
+			out, bad = api.color_op(op == "alpha_over" and "alpha" or op, a, b, c)
+		else
+			out, bad = api.color_op(op, a, b)
+		end
+		if out == nil then
+			local last = two and 3 or 2
+			error(who .. ": argument " .. bad .. ": expected "
+				.. (bad == last and "a number from 0 to 1" or "a colour '#rrggbb'"), 2)
+		end
+		return out
+	end
+end
+
+color = {
+	darken = color_op("darken"),
+	lighten = color_op("lighten"),
+	saturate = color_op("saturate"),
+	desaturate = color_op("desaturate"),
+	mix = color_op("mix", true),
+	alpha_over = color_op("alpha_over", true),
+	-- A role as the theme resolves it now: { fg, bg, attrs }, each colour
+	-- "#rrggbb" when its RGB is known, a palette number when only the slot
+	-- is, nil for the terminal's own.
+	get = function(role)
+		if type(role) ~= "string" then
+			error("lesh.color.get: expected a role name, not " .. type(role), 2)
+		end
+		return api.color_get(role)
+	end,
+}
+
+-- --- lesh.ui: the chrome (#381 follow-up) ----------------------------------------
+--
+-- `lesh.ui{ border = "rounded", padding = 1 }` sets the chrome every floating
+-- UI wears (Neovim's `winborder`); `lesh.ui()` reads it. The table compiles to
+-- the `LESH_UI_CHROME` variable's words, and merges into what it holds: a key
+-- given replaces that key, `false` drops it, the others stay.
+
+local chrome_keys = {
+	border = true, padding = true, shadow = true, marker = true, scrollbar = true,
+	title_align = true, footer_align = true,
+}
+
+local chrome_order = {
+	"border", "padding", "shadow", "marker", "track", "thumb", "title_align", "footer_align",
+}
+
+local function chrome_words(text)
+	local words = {}
+	for word in string.gmatch(text or "", "%S+") do
+		local key = word:match("^([^=]*)=")
+		if key ~= nil then
+			words[key] = word
+		end
+	end
+	return words
+end
+
+-- `t` merged into `current`, as the variable's text.
+local function chrome_text(t, current, who)
+	if type(t) ~= "table" then
+		error(who .. ": expected a table, not " .. type(t), 4)
+	end
+	local words = chrome_words(current)
+	local function put(key, word)
+		words[key] = word
+	end
+	for key, value in next, t do
+		if not chrome_keys[key] then
+			error(who .. ": unknown key '" .. tostring(key)
+				.. "' (border, padding, shadow, marker, scrollbar, title_align or footer_align)", 4)
+		end
+		if value == false and key ~= "shadow" then
+			words[key] = nil
+			if key == "scrollbar" then
+				words.track, words.thumb = nil, nil
+			end
+		elseif key == "border" then
+			if type(value) == "table" then
+				if #value ~= 8 then
+					error(who .. ": border: a style name or a list of eight glyphs", 4)
+				end
+				put("border", "border=" .. table.concat(value, ","))
+			else
+				put("border", "border=" .. tostring(value))
+			end
+		elseif key == "padding" then
+			if type(value) == "table" then
+				put("padding", "padding=" .. table.concat(value, ","))
+			else
+				put("padding", "padding=" .. tostring(value))
+			end
+		elseif key == "shadow" then
+			put("shadow", "shadow=" .. (value and "on" or "off"))
+		elseif key == "scrollbar" then
+			if type(value) ~= "table" then
+				error(who .. ": scrollbar: expected { track = ..., thumb = ... }", 4)
+			end
+			for part, glyph in next, value do
+				if part ~= "track" and part ~= "thumb" then
+					error(who .. ": scrollbar: unknown key '" .. tostring(part) .. "' (track or thumb)", 4)
+				end
+				put(part, part .. "=" .. tostring(glyph))
+			end
+		else
+			put(key, key .. "=" .. tostring(value))
+		end
+	end
+	-- In one order whatever order the table iterated in, so a setting reads
+	-- the same every time it is written.
+	local out = {}
+	for _, key in ipairs(chrome_order) do
+		if words[key] ~= nil then
+			out[#out + 1] = words[key]
+		end
+	end
+	local text = table.concat(out, " ")
+	local at, why = api.chrome_check(text)
+	if at ~= nil then
+		error(who .. ": " .. why, 4)
+	end
+	return text
+end
+
+local chrome_scope = { ui = 0, popup = 1, history = 2, directories = 3 }
+local chrome_variable = {
+	ui = "LESH_UI_CHROME", popup = "LESH_POPUP_CHROME",
+	history = "LESH_HISTORY_CHROME", directories = "LESH_DIRS_CHROME",
+}
+
+-- The chrome `scope` wears now, as a table.
+chrome_read = function(scope)
+	local global = api.var_get("LESH_UI_CHROME")
+	local own = scope ~= "ui" and api.var_get(chrome_variable[scope]) or nil
+	return api.chrome_get(global or "", own or "", chrome_scope[scope])
+end
+
+-- Compiles and checks `t` for `scope`, and answers a function that writes it:
+-- every value is checked before anything applies.
+chrome_prepare = function(scope, t, who)
+	local text = chrome_text(t, api.var_get(chrome_variable[scope]), who)
+	return function(level)
+		local file, line = caller(level + 1)
+		api.var_set({ [chrome_variable[scope]] = text }, file, line)
+	end
+end
+
+ui = setmetatable({
+	reset = function()
+		local file, line = caller(1)
+		api.var_set({ LESH_UI_CHROME = false }, file, line)
+	end,
+}, {
+	__call = function(_, t)
+		if t == nil then
+			return chrome_read("ui")
+		end
+		chrome_prepare("ui", t, "lesh.ui")(1)
+	end,
+})
+end
 
 -- --- lesh.run -------------------------------------------------------------------
 
@@ -1872,6 +2147,13 @@ local function panel_config(panel, map, level)
 	if type(map) ~= "table" then
 		error(where .. ": expected a table, not " .. type(map), level + 1)
 	end
+	local write_chrome
+	if map.chrome ~= nil then
+		if panel ~= "history" and panel ~= "directories" then
+			error(where .. ": chrome: only the history and directories panels take one", level + 1)
+		end
+		write_chrome = chrome_prepare(panel, map.chrome, where .. ": chrome")
+	end
 	local list = {}
 	local function add(action, option, value, path)
 		if type(option) ~= "string" then
@@ -1892,6 +2174,8 @@ local function panel_config(panel, map, level)
 					add(action, option, one, "actions." .. action .. ".")
 				end
 			end
+		elseif key == "chrome" then
+			-- Written after every other option is in: LESH_<PANEL>_CHROME.
 		elseif key == "styles" then
 			if type(value) ~= "table" then
 				error(where .. ": styles: expected a table, not " .. type(value), level + 1)
@@ -1913,6 +2197,9 @@ local function panel_config(panel, map, level)
 	end
 	local bad, why = api.panel_set(panel, list)
 	if bad == nil then
+		if write_chrome ~= nil then
+			write_chrome(level + 1)
+		end
 		return
 	end
 	if why == "panel" then
@@ -2358,7 +2645,7 @@ end
 return {
 	api = api, opt = opt, var = var, env = env, alias = alias,
 	keys = keys, actions = actions, keymaps = keymaps, keymap = keymap, action = action,
-	theme = theme, run = run, on = on, hooks = hooks, builtin = builtin, styles = styles, prompt = prompt,
+	theme = theme, color = color, ui = ui, run = run, on = on, hooks = hooks, builtin = builtin, styles = styles, prompt = prompt,
 	timer = timer, sleep = api.sleep, async = api.async, job = job, reactor = reactor, lazy = lazy,
 	complete = complete, banner = banner, panels = panels,
 	jit = api.jit,
