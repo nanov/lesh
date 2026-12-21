@@ -114,12 +114,12 @@ public:
 		std::size_t to = end < text.size() ? end : text.size();
 		if (to <= from)
 			return;
-		if (from > 0 && from < text.size()) {
+		if (from > 0 && from < text.size() && !ascii_boundary(text, from)) {
 			const std::size_t back = grapheme::prev_boundary(text, from);
 			if (grapheme::next_boundary(text, back) != from)
 				from = back;
 		}
-		if (to < text.size()) {
+		if (to < text.size() && !ascii_boundary(text, to)) {
 			const std::size_t back = grapheme::prev_boundary(text, to);
 			const std::size_t forward = grapheme::next_boundary(text, back);
 			if (forward != to)
@@ -135,6 +135,14 @@ public:
 		}
 		_spans.push_back(panel_span{static_cast<std::uint32_t>(from), static_cast<std::uint32_t>(to)});
 		++cell.span_count;
+	}
+
+	// Between two ASCII bytes there is always a cluster boundary but CR LF's
+	// (UAX #29 GB3): the common case, answered without the segmenter.
+	[[nodiscard]] static bool ascii_boundary(std::string_view text, std::size_t at) noexcept {
+		const auto before = static_cast<unsigned char>(text[at - 1]);
+		const auto after = static_cast<unsigned char>(text[at]);
+		return before < 0x80 && after < 0x80 && !(before == '\r' && after == '\n');
 	}
 
 	[[nodiscard]] std::size_t row_count() const noexcept { return _row_count; }

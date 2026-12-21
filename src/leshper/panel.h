@@ -90,9 +90,12 @@ private:
 // are written in one call, a cluster cut by an edge is not drawn, and a row
 // outside the clip writes nothing. Answers the column after the text, as
 // though it had all been written, so a caller can lay out past the edge.
+// `measure_cut` false skips measuring what the right edge cut and answers a
+// column past the edge instead - for a caller that lays out only inside the
+// clip, which a long history entry would otherwise pay a second walk for.
 std::uint16_t clip_write(surface& into, cluster_pool& pool, const rect& clip, std::uint16_t row,
                          std::uint16_t column, std::string_view text, const style& pen,
-                         const grapheme::width_policy& policy);
+                         const grapheme::width_policy& policy, bool measure_cut = true);
 
 // Blanks `[from, to)` of `row` in `pen`, inside `clip`.
 void clip_fill(surface& into, const rect& clip, std::uint16_t row, std::uint16_t from,

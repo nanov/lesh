@@ -48,23 +48,43 @@ rect intersect(const rect& a, const rect& b) noexcept {
 
 std::uint16_t clip_write(surface& into, cluster_pool& pool, const rect& clip, std::uint16_t row,
                          std::uint16_t column, std::string_view text, const style& pen,
-                         const grapheme::width_policy& policy) {
+                         const grapheme::width_policy& policy, bool measure_cut) {
 	if (row < clip.row || row >= clip.bottom() || clip.empty())
 		return clamp_u16(column + width_of(text, policy));
+	// A clip that runs to the surface's right edge, entered inside it: the
+	// surface cuts there by the same rule (a cluster that does not fit is not
+	// drawn), so one walk does, rather than a fit walk and then the write's.
+	// The picker's rows on a band are exactly this, every slice of every row.
+	if (!measure_cut && column >= clip.column && clip.right() >= into.columns())
+		return into.write(pool, row, column, text, pen, policy);
 	int col = column;
 	std::size_t at = 0;
 	// Clusters left of the clip are skipped whole: a wide one cut by the left
 	// edge leaves its visible half blank rather than drawing half a glyph.
+	// Printable ASCII is one column and its own cluster (#301), the shortcut
+	// `string_width` and `surface::write` take: a history entry is mostly that.
 	while (at < text.size() && col < clip.column) {
+		if (grapheme::is_lone_printable_ascii(text, at)) {
+			++col;
+			++at;
+			continue;
+		}
 		const std::size_t next = grapheme::next_boundary(text, at);
-		col += grapheme::cluster_width(text.substr(at, next - at), policy);
+		col += grapheme::cluster_width_general(text.substr(at, next - at), policy);
 		at = next;
 	}
 	const std::size_t begin = at;
 	const int begin_column = col;
 	while (at < text.size()) {
+		if (grapheme::is_lone_printable_ascii(text, at)) {
+			if (col + 1 > clip.right())
+				break;
+			++col;
+			++at;
+			continue;
+		}
 		const std::size_t next = grapheme::next_boundary(text, at);
-		const int one = grapheme::cluster_width(text.substr(at, next - at), policy);
+		const int one = grapheme::cluster_width_general(text.substr(at, next - at), policy);
 		if (col + one > clip.right())
 			break;
 		col += one;
@@ -73,8 +93,13 @@ std::uint16_t clip_write(surface& into, cluster_pool& pool, const rect& clip, st
 	if (at > begin && begin_column < into.columns() && row < into.rows())
 		(void)into.write(pool, row, static_cast<std::uint16_t>(begin_column),
 		                 text.substr(begin, at - begin), pen, policy);
-	if (at < text.size())
+	if (at < text.size()) {
+		// Cut at the right edge: past it, unmeasured, when the caller only
+		// lays out inside the clip.
+		if (!measure_cut)
+			return clamp_u16(std::max(col + 1, clip.right()));
 		col += width_of(text.substr(at), policy);
+	}
 	return clamp_u16(col);
 }
 
@@ -733,19 +758,21 @@ struct painter {
 	// picker's rule): a newline is a `↵` in `newline` and a tab a space.
 	std::uint16_t slice(std::uint16_t row, std::uint16_t at, std::string_view text,
 	                    const style& pen, const style* newline) {
+		// Laid out inside the cell's clip only, so a cut is not measured.
+		const rect& clip = clips.top();
 		if (newline == nullptr)
-			return clip_write(into, pool, clips.top(), row, at, text, pen, width());
-		while (!text.empty()) {
+			return clip_write(into, pool, clip, row, at, text, pen, width(), false);
+		while (!text.empty() && at < clip.right()) {
 			std::size_t stop = 0;
 			while (stop < text.size() && text[stop] != '\n' && text[stop] != '\t')
 				++stop;
 			if (stop > 0)
-				at = clip_write(into, pool, clips.top(), row, at, text.substr(0, stop), pen, width());
+				at = clip_write(into, pool, clip, row, at, text.substr(0, stop), pen, width(), false);
 			if (stop == text.size())
 				break;
 			at = text[stop] == '\n'
-			         ? clip_write(into, pool, clips.top(), row, at, "↵", *newline, width())
-			         : clip_write(into, pool, clips.top(), row, at, " ", pen, width());
+			         ? clip_write(into, pool, clip, row, at, "↵", *newline, width(), false)
+			         : clip_write(into, pool, clip, row, at, " ", pen, width(), false);
 			text.remove_prefix(stop + 1);
 		}
 		return at;
@@ -757,20 +784,20 @@ struct painter {
 	               panel_align align, const style& pen, const style* newline = nullptr) {
 		if (room == 0)
 			return;
-		const int wide = width_of(text, width());
 		int start = column;
-		if (wide < room) {
-			if (align == panel_align::right)
-				start += room - wide;
-			else if (align == panel_align::center)
-				start += (room - wide) / 2;
+		// Measured only to align: left needs no width.
+		if (align != panel_align::left) {
+			const int wide = width_of(text, width());
+			if (wide < room)
+				start += align == panel_align::right ? room - wide : (room - wide) / 2;
 		}
 		if (!clips.push(rect{row, column, 1, room}))
 			return;
 		const style matched = on(panel_role::match, pen);
 		std::uint16_t at = clamp_u16(start);
 		std::size_t from = 0;
-		for (std::size_t s = 0; s < span_count; ++s) {
+		const int right = clips.top().right();
+		for (std::size_t s = 0; s < span_count && at < right; ++s) {
 			const std::size_t begin = std::min<std::size_t>(spans[s].start, text.size());
 			const std::size_t end = std::min<std::size_t>(spans[s].end, text.size());
 			if (begin > from)
@@ -779,7 +806,7 @@ struct painter {
 				at = slice(row, at, text.substr(begin, end - begin), matched, newline);
 			from = std::max(from, end);
 		}
-		if (from < text.size())
+		if (from < text.size() && at < right)
 			(void)slice(row, at, text.substr(from), pen, newline);
 		clips.pop();
 	}
@@ -893,16 +920,19 @@ struct painter {
 					paint.window == nullptr ? std::string_view{} : std::string_view{paint.window->label};
 				char where[64];
 				const std::string_view suffix = status_suffix(where);
-				const int wide = width_of(label, width()) + width_of(suffix, width());
+				// Measured only to centre or right-align: the picker's header is
+				// the left slot, drawn every frame, and its label is not ASCII
+				// (`history · global`).
 				int at = left;
-				if (i == 1)
-					at = left + std::max(0, (room - wide) / 2);
-				else if (i == 2)
-					at = std::max<int>(left, right - wide);
+				if (i != 0) {
+					const int wide = width_of(label, width()) + width_of(suffix, width());
+					at = i == 1 ? left + std::max(0, (room - wide) / 2)
+					            : std::max<int>(left, right - wide);
+				}
 				const style pen = on(panel_role::header, base());
-				const std::uint16_t after =
-					clip_write(into, pool, clips.top(), row, clamp_u16(at), label, pen, width());
-				write(row, after, suffix, pen);
+				const std::uint16_t after = clip_write(into, pool, clips.top(), row, clamp_u16(at),
+				                                       label, pen, width(), false);
+				(void)clip_write(into, pool, clips.top(), row, after, suffix, pen, width(), false);
 				continue;
 			}
 			tl::small_string scratch;
@@ -959,12 +989,21 @@ struct painter {
 				flex[c] = true;
 			}
 		}
-		for (std::size_t r = 0; r < shown; ++r) {
+		// Only a column sized by its content reads its natural width: a flex
+		// or fixed one never does (`distribute`), and measuring every row of a
+		// one-column list was the picker's repaint paying for nothing.
+		std::array<bool, most_children> measured{};
+		bool any_measured = false;
+		for (std::size_t c = 0; c < count; ++c) {
+			measured[c] = !flex[c] && !sizes[c].fixed.set();
+			any_measured = any_measured || measured[c];
+		}
+		for (std::size_t r = 0; any_measured && r < shown; ++r) {
 			const panel_row& row = window->row(r);
 			if (row.header)
 				continue;
 			for (std::size_t c = 0; c < count; ++c)
-				if (const panel_cell* one = window->cell(row, c))
+				if (const panel_cell* one = measured[c] ? window->cell(row, c) : nullptr)
 					natural[c] = std::max(natural[c], clamp_u16(width_of(one->text, width())));
 		}
 		const int content = static_cast<int>(body.columns) - prefix;
@@ -986,8 +1025,10 @@ struct painter {
 			const bool is_selected = window->first + r == selected;
 			const style row_pen = is_selected ? on(panel_role::selection, base()) : base();
 			// The whole row wears the row's pen: the selection is a full-width
-			// band, never a ragged highlight the width of the text.
-			clip_fill(into, clips.top(), line, body.column, clamp_u16(body.right()), row_pen);
+			// band, never a ragged highlight the width of the text. Any other
+			// row's pen is the base the whole panel was filled with.
+			if (is_selected)
+				clip_fill(into, clips.top(), line, body.column, clamp_u16(body.right()), row_pen);
 			std::uint16_t at = body.column;
 			if (marker_width != 0) {
 				if (is_selected)
@@ -1315,9 +1356,12 @@ void render_panel(surface& into, cluster_pool& pool, const panel_paint& paint, s
 			clip_fill(into, p.clips.top(), r, area.columns, columns, shadow);
 		clip_fill(into, p.clips.top(), area.rows, 1, columns, shadow);
 	}
+	// `resize` left every cell blank, so a base in the blank cell's pen (a
+	// panel with no background) is already painted.
 	const style base = p.base();
-	for (std::uint16_t r = area.row; r < area.bottom(); ++r)
-		clip_fill(into, p.clips.top(), r, area.column, clamp_u16(area.right()), base);
+	if (!(base == blank_cell.pen))
+		for (std::uint16_t r = area.row; r < area.bottom(); ++r)
+			clip_fill(into, p.clips.top(), r, area.column, clamp_u16(area.right()), base);
 
 	const chrome_box box = chrome_of(*paint.definition, p.chrome);
 	const bool framed = p.chrome.border != border_style::none;
