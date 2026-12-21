@@ -1204,6 +1204,12 @@ if(ZSH_EXECUTABLE AND Python3_Interpreter_FOUND)
 			--ref ${ZSH_EXECUTABLE}
 			--ref-arg=-f
 			${PROJECT_SOURCE_DIR}/tests/spec_zsh_native)
+	# The never-fork yardstick's correctness step (tools/nofork_cases.py): five
+	# cases, same output in lesh, lesh under LESH_SPAWN=fork and zsh. Its timing
+	# step is release-only and run by hand.
+	add_test(NAME nofork_cases
+		COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tools/nofork_cases.py
+			--check-only --lesh $<TARGET_FILE:lesh> --zsh ${ZSH_EXECUTABLE})
 else()
 	message(STATUS "spec_zsh tests skipped: need zsh and python3")
 endif()
