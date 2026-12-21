@@ -4106,7 +4106,7 @@ constexpr executor_builtin executor_builtin_named(std::string_view name) noexcep
 	if (name == "exec") return executor_builtin::exec;
 	if (name == "command") return executor_builtin::command;
 	if (name == "eval") return executor_builtin::eval;
-	if (name == ".") return executor_builtin::dot;
+	if (name == "." || name == "source") return executor_builtin::dot;
 	if (name == "wait") return executor_builtin::wait;
 	if (name == "fc") return executor_builtin::fc;
 	if (name == "emulate") return executor_builtin::emulate;

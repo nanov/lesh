@@ -4139,9 +4139,12 @@ bool tree_walking_executor::search_path_for_dot(std::string_view name,
 }
 
 [[gnu::noinline]] bool tree_walking_executor::run_dot_script(std::string_view operand, int& status,
-                                                               char* const* args) {
+                                                               char* const* args, bool here_first) {
 	tl::string path;
 	if (operand.find('/') != std::string_view::npos) {
+		path.assign(operand);
+	} else if (here_first && ::access(tl::string{operand}.c_str(), R_OK) == 0) [[unlikely]] {
+		// zsh's `source` looks in the current directory before $path.
 		path.assign(operand);
 	} else if (!search_path_for_dot(operand, path)) {
 		if (_state.opts().on(zsh_opt::opt::zshdiagnostics)) [[unlikely]]
@@ -4280,7 +4283,16 @@ int tree_walking_executor::run_function_definition(const tree& t, node_index n) 
 		// backslash and a newline, so calling `func` reported "No such file or
 		// directory" (quote-p.tst's 'line continuation in function definition').
 		tl::arena_blocks blocks{_pool};
-		const tl::string name{joined_text(t.text_of_token(t.token_at(i)), blocks)};
+		tl::string name{joined_text(t.text_of_token(t.token_at(i)), blocks)};
+		// zsh expands the name: `function f$$ () { }` defines f and the pid.
+		if (name.view().find_first_of("$`") != std::string_view::npos &&
+		    _state.current_emulation().shell != emulation::sh) [[unlikely]] {
+			expander ex = make_expander();
+			const std::string_view expanded = ex.expand_value(name.view(), value_context::assignment);
+			if (expansion_failed(ex))
+				return 1;
+			name = tl::string{expanded};
+		}
 		// Recorded in SHELL STATE, which COPIES the body into storage the function
 		// owns (#234): `t` may be an `eval`'s or a dot script's tree, and dies with
 		// it. A redefinition replaces - and frees - the previous body there.
@@ -4320,7 +4332,19 @@ bool tree_walking_executor::try_run_function(const tree&, tl::arena_array<char*>
 	// `f() { f; f; }; f; echo same-line` prints the message and nothing else, and
 	// `echo $?` then prints 1.
 	if (_function_depth >= _state.function_nest_limit()) {
-		report("%s: maximum nested function level reached; increase FUNCNEST?", argv[0]);
+		if (_state.opts().on(zsh_opt::opt::zshdiagnostics)) [[unlikely]] {
+			// zsh names the function being entered, at its caller's line.
+			const shell_state::zsh_frame frame = _state.zsh_frame_now();
+			// No line when it is 0, as zsh's zwarning has none.
+			const uint32_t line = _state.where().line;
+			if (line > frame.line_base)
+				std::fprintf(stderr, "%s:%u: ", argv[0], line - frame.line_base);
+			else
+				std::fprintf(stderr, "%s: ", argv[0]);
+			std::fputs("maximum nested function level reached; increase FUNCNEST?\n", stderr);
+		} else {
+			report("%s: maximum nested function level reached; increase FUNCNEST?", argv[0]);
+		}
 		status = 1;
 		if (!_state.interactive())
 			_exit_requested = true;
@@ -5071,6 +5095,9 @@ bool tree_walking_executor::spawn_lane_fits(const spawn_context& ctx, const tree
 	// the two is the child's, and the shell cannot reproduce it around a spawn.
 	if (ctx.input_fd != STDIN_FILENO || ctx.output_fd != STDOUT_FILENO)
 		return false;
+	// A command not found runs zsh's handler, which is shell code: the fork's.
+	if (_state.lookup_function("command_not_found_handler") != nullptr) [[unlikely]]
+		return false;
 	return redirections_fit_spawn(t, command);
 }
 
@@ -5581,6 +5608,27 @@ void tree_walking_executor::become_command(tl::arena_array<char*>& argv, exec_pl
 	// read again; the rare case pays, in this child, what every command used to.
 	if (_state.variable_generation() != plan.written)
 		plan = plan_exec(argv[0], assignments, standard_path_wanted);
+	// zsh's command_not_found_handler: a command no search found runs it, in
+	// this child, with the command's words; its status is the command's.
+	if (const shell_state::function_definition* handler =
+	        _state.lookup_function("command_not_found_handler");
+	    handler != nullptr) [[unlikely]] {
+		const int failure = search_and_exec(argv.data(), plan.envp, plan.path, _state.own_path(),
+		                                    plan.remembered, &_state, _argv0_override);
+		if (failure != ENOENT)
+			_exit(report_exec_failure(argv[0], failure));
+		tl::arena_array<char*> words{_pool, argv.size() + 1};
+		char name[] = "command_not_found_handler";
+		words.push(name);
+		for (char* word : argv)
+			words.push(word);
+		if (words[words.size() - 1] != nullptr)
+			words.push(nullptr);
+		int status = 0;
+		(void)try_run_function(*handler->tree, words, status, handler);
+		std::fflush(nullptr);
+		_exit(status);
+	}
 	exec_or_die(argv.data(), plan.envp, plan.path, _state.own_path(), plan.remembered, &_state,
 	            _argv0_override);
 }
@@ -7277,14 +7325,16 @@ bool tree_walking_executor::search_path_for(std::string_view name, bool standard
 			status = kDotNotFound;
 			if (!cmd.present && !_state.interactive())
 				_exit_requested = true;
-		} else if (!run_dot_script(argv[operand], status, argv.data() + operand + 1)) {
+		} else if (!run_dot_script(argv[operand], status, argv.data() + operand + 1,
+		                           argv[0][0] == 's')) {
 			// `.` is a SPECIAL builtin, so failing to FIND or READ the script is fatal
 			// to a non-interactive shell - the rule #34 established for a redirection
 			// failure and #35 extended to `readonly`. `. _no_such_file_; echo not
 			// reached` printed `not reached`. Only the search failure, never a non-zero
 			// status the script itself reported: `. ./exits3` answering 3 must leave
-			// the caller running. `command .` demotes it, which cmd.present records.
-			if (!cmd.present && !_state.interactive())
+			// the caller running. `command .` demotes it, which cmd.present records,
+			// and `source` is a regular builtin.
+			if (special && !cmd.present && !_state.interactive())
 				_exit_requested = true;
 		}
 	} else if (which == executor_builtin::command) {

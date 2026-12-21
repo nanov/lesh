@@ -746,7 +746,8 @@ private:
 	// Finds and runs a dot script, `.`'s whole job. False when the script could not
 	// be found or read, having reported it: the caller decides what that costs, the
 	// answer being different for an interactive shell and for `command .`.
-	bool run_dot_script(std::string_view operand, int& status, char* const* args = nullptr);
+	bool run_dot_script(std::string_view operand, int& status, char* const* args = nullptr,
+	                    bool here_first = false);
 	// The pathname $PATH gives for a dot script. Separate from search_path_for
 	// because a dot script need only be READABLE - see the definition.
 	[[nodiscard]] bool search_path_for_dot(std::string_view name,
