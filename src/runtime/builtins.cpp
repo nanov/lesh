@@ -3244,7 +3244,7 @@ builtin_result builtin_alias(shell_state& state, char** argv) {
 	if (argv[first] == nullptr) {
 		for (const auto& row : state.aliases())
 			if (which == kind::any || state.alias_is_global(row.name) == (which == kind::global))
-				print_alias(row.name, row.value);
+				print_alias(state, row.name, row.value);
 		return {0};
 	}
 	int status = 0;
@@ -3258,7 +3258,7 @@ builtin_result builtin_alias(shell_state& state, char** argv) {
 			state.set_alias(arg.substr(0, eq), arg.substr(eq + 1));
 			state.set_alias_global(arg.substr(0, eq), which == kind::global);
 		} else if (std::string_view value; state.find_alias(arg, value)) {
-			print_alias(arg, value);
+			print_alias(state, arg, value);
 		} else {
 			report("alias: %.*s: not found",
 			       static_cast<int>(arg.size()), arg.data());
@@ -4567,9 +4567,15 @@ int report_bad_number(std::string_view builtin, std::string_view operand,
 	return 2;
 }
 
-void print_alias(std::string_view name, std::string_view value) {
+void print_alias(const shell_state& state, std::string_view name, std::string_view value) {
 	std::printf("%.*s=", static_cast<int>(name.size()), name.data());
-	print_single_quoted(value);
+	const emulation shell = state.current_emulation().shell;
+	if (shell == emulation::zsh || shell == emulation::lesh) {
+		output_sink out;
+		put_zsh_quoted(out, value);
+	} else {
+		print_single_quoted(value);
+	}
 	std::fputc('\n', stdout);
 }
 

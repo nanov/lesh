@@ -1180,7 +1180,10 @@ struct builtin_lookup {
 // shell reads it back as exactly these bytes. `alias` lists with it and
 // `command -v` describes with it, because POSIX writes an alias as a command line
 // that re-creates it - `eval "$(command -v abc)"` has to define the same alias.
-void print_alias(std::string_view name, std::string_view value);
+// Under the zsh and lesh presets the value is quoted as zsh quotes it, only
+// when it must (`rd=rmdir`, `md='mkdir -p'`, #415); dash and bash quote every
+// value, and so do the sh, ksh and bash presets.
+void print_alias(const shell_state& state, std::string_view name, std::string_view value);
 
 // How `command -v` must write this builtin's name. `builtin_report::name` for a
 // name that is not a builtin at all, which no caller asks about: classify_builtin
