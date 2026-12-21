@@ -745,6 +745,38 @@ section left open:
   otherwise. The reserve collapses at accept and at Ctrl-C.
 - **The row comes from the terminal** (B15). See the decision below.
 
+**As built in step 4** (amended). Ctrl-R and `zi` are panels, with the same
+picture as before:
+
+- **Two built-in definitions, fixed ids.** The editor defines `history`
+  (`LESH_PANEL_HISTORY`) and `directories` (`LESH_PANEL_DIRECTORIES`) when
+  it is made, before anything else can. They live in `src/leshper`
+  (`install_builtin_panels`), not `src/ui`, because the picture is all
+  leshper's and the ABI has no view or slot verbs yet.
+- **The option set is `panel_options`**: height 10, the query on the edit
+  line, the first filter. It is the definition's default, copied into the
+  slot at open. There is one action, so there are no per-action overrides
+  yet (step 5). An option set with the query in the panel is refused with
+  `LESH_ERR_INVAL` until step 5 builds it.
+- **The slot stays `state::picker`, and the rows stay on `want_picker`**
+  (`panel_definition::picker_lane`), rather than a `panels.open` entry and
+  `want_panel`. The host's history index (#378) answers exactly as it did.
+  While a picker is open it is modal and topmost, so every panel verb acts
+  on it first. The `lesh_picker_*` verbs wrap the panel verbs.
+  `lesh_picker_open` opens `directories` over the caller's source, so it
+  keeps the `picker` keymap its ABI comment promised.
+- **No panel background** (`panel_config::background = false`). B11's
+  `panel` pen has a background the picker never had, so a picker definition
+  sends every role wearing it back to the terminal's. The list is
+  `one_line`, so a newline is a dim `↵` and a tab a space. The header is a
+  new `status` slot: the filter's label, then `N/T` or `no matches`.
+- **Keymaps.** `history` is made as a copy of `picker` when the defaults are
+  installed. zsh's `isearch` names `history` now, so `bindkey -M isearch`
+  no longer reaches `zi`.
+- **The one picture that moved.** A match ending inside a grapheme cluster
+  (`e` in `cafe` plus U+0301) now covers the whole cluster. The old renderer
+  dropped the combining mark there.
+
 **Illustrative sketch only** (the field names are this ADR's proposal):
 
 ```lua
