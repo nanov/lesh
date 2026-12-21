@@ -158,7 +158,10 @@ inline constexpr uint32_t kFunctionSeveralNames = 1u << 31;
 // defined and called at once, named `(anon)`. Its children are the body and,
 // when words or redirections follow it, a simple_command holding them.
 inline constexpr uint32_t kFunctionAnonymous = 1u << 30;
-inline constexpr uint32_t kFunctionNameMask = kFunctionAnonymous - 1;
+// zsh's `function -T name { }` and `function -T { }`: defined traced, as
+// `functions -T name` would leave it.
+inline constexpr uint32_t kFunctionTraced = 1u << 29;
+inline constexpr uint32_t kFunctionNameMask = kFunctionTraced - 1;
 
 // What a conditional's test is (#320). Resolved by the parser from the
 // operator's text, so the executor switches on a number and never compares a

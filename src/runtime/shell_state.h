@@ -897,6 +897,15 @@ public:
 	struct zsh_frame {
 		std::string_view name; // empty: origin_file()
 		uint32_t line_base = 0;
+		// One more than the line a function whose body is not `{ }` reports:
+		// its caller's, since zsh sets no line of its own for `f() g`
+		// (E02xtrace's `+f:4> g`). Zero for every other frame, and set only
+		// when the call is traced (#395).
+		uint32_t fixed_line = 0;
+		// The line zsh's `%i` says for `line`, a line of the source.
+		[[nodiscard]] uint32_t relative(uint32_t line) const noexcept {
+			return fixed_line != 0 ? fixed_line - 1 : line > line_base ? line - line_base : 0;
+		}
 	};
 	[[nodiscard]] zsh_frame zsh_frame_now() const noexcept { return _zsh_frame; }
 

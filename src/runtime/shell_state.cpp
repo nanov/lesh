@@ -60,6 +60,8 @@ void shell_state::close_parent_fds() noexcept {
 
 namespace {
 
+constexpr std::string_view kZshPs4 = "+%N:%i> ";
+
 // This process's own executable path. There is no portable call for it: macOS has
 // _NSGetExecutablePath, Linux has /proc/self/exe. The alternative - trusting
 // argv[0] - is wrong the moment the shell is found on PATH.
@@ -333,7 +335,9 @@ shell_state::shell_state() {
 	// default to be overridden.
 	_vars.insert_or_assign("PS1", variable{"$ ", false});
 	_vars.insert_or_assign("PS2", variable{"> ", false});
-	_vars.insert_or_assign("PS4", variable{"+ ", false});
+	// zsh's PS4 names the function and its line, `+%N:%i> `; the sh, ksh and
+	// bash presets put POSIX's back (untie_specials).
+	_vars.insert_or_assign("PS4", variable{kZshPs4, false});
 	// zsh's PROMPT, PROMPT2 and PROMPT4 are PS1, PS2 and PS4 by other names
 	// (prompt_partner), which the sh, ksh and bash presets take away again. An
 	// inherited PROMPT names the prompt, as it does in zsh.
@@ -3520,9 +3524,13 @@ void shell_state::untie_specials() noexcept {
 	                                    {"PS2", "> "}, {"PS4", "+ "}}) {
 		std::string_view zsh;
 		(void)write_hooks::prompt_partner(posix, zsh);
+		const auto p = _vars.find(posix);
+		if (p == nullptr)
+			continue;
 		if (const auto v = _vars.find(zsh); v != nullptr && v->exported)
-			if (const auto p = _vars.find(posix); p != nullptr)
-				p->value = seeded;
+			p->value = seeded;
+		else if (posix == "PS4" && p->value.view() == kZshPs4)
+			p->value = seeded;
 	}
 	// The arrays tie_specials made: under sh, ksh and bash they are no names.
 	for (const auto& p : write_hooks::kSpecialTies) {

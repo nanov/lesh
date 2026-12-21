@@ -261,7 +261,9 @@ TEST_F(ExecutorArray, TheStatusIsTheLastCommandSubstitutions) {
 }
 
 TEST_F(ExecutorArray, ATraceSpellsTheListAsZshDoes) {
-	EXPECT_EQ(capture("set -x; f=(a b); f+=c; set +x", "2"), "+ f=( a b )\n+ f+=c\n+ set +x\n");
+	// zsh ends a line of assignments alone with a space.
+	EXPECT_EQ(capture("PS4='+ '; set -x; f=(a b); f+=c; set +x", "2"),
+	          "+ f=( a b ) \n+ f+=c \n+ set +x\n");
 }
 
 TEST_F(ExecutorArray, AnArrayAssignmentCannotPrefixACommand) {
@@ -850,6 +852,6 @@ TEST_F(ExecutorArray, ARefusedElementWriteIsAnAssignmentError) {
 }
 
 TEST_F(ExecutorArray, AnElementWriteIsTraced) {
-	EXPECT_EQ(capture("f=(a b); set -x; f[2]=x; f[3]=(y z); set +x", "2"),
-	          "+ f[2]=x\n+ f[3]=( y z )\n+ set +x\n");
+	EXPECT_EQ(capture("PS4='+ '; f=(a b); set -x; f[2]=x; f[3]=(y z); set +x", "2"),
+	          "+ f[2]=x \n+ f[3]=( y z ) \n+ set +x\n");
 }

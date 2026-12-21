@@ -328,8 +328,8 @@ private:
 			case 'L': if (print) put_number(out, _facts.shlvl); return true;
 			case 'h':
 			case '!': if (print) put_number(out, static_cast<std::int64_t>(_facts.history)); return true;
-			case 'i':
-			case 'I': if (print) put_number(out, _facts.lineno); return true;
+			case 'i': if (print) put_number(out, _facts.lineno); return true;
+			case 'I': if (print) put_number(out, _facts.file_line); return true;
 			case 'N': if (print) out.append(_facts.script); return true;
 			case 'x': if (print) out.append(_facts.file); return true;
 			case 'e': if (print) out.push_back('0'); return true;
@@ -665,12 +665,19 @@ void expand_prompt(const shell_state& state, std::string_view text, prompt_expan
 	facts.home = state.lookup("HOME", value) ? value : std::string_view{};
 	if (state.lookup("USERNAME", value))
 		facts.user = value;
-	facts.script = state.script_name_value();
+	// zsh's `scriptname` and its `lineno`: a function's name with its lines
+	// counted from the definition, `(eval)`, a dot script's path, the shell's
+	// name for `-c` text and $0 otherwise - the place a zsh diagnostic names
+	// (shell_state::zsh_frame).
+	const shell_state::zsh_frame frame = state.zsh_frame_now();
+	facts.script = !frame.name.empty() ? frame.name : state.zsh_origin_file();
 	facts.file = state.origin_file();
 	facts.status = state.last_status();
 	facts.jobs = state.live_jobs();
 	facts.shlvl = number_of(state, "SHLVL");
-	facts.lineno = number_of(state, "LINENO");
+	const std::uint32_t line = state.where().line;
+	facts.file_line = line;
+	facts.lineno = frame.relative(line);
 	facts.seconds = number_of(state, "SECONDS");
 	facts.history = state.history_event();
 	facts.columns = number_of(state, "COLUMNS");

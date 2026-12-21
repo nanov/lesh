@@ -1882,11 +1882,27 @@ private:
 		accept_keyword();  // `function`
 		_plain_word_position = false;
 		parse_error defect = parse_error::none;
+		// zsh's options: `-T` defines it traced, `--` ends them, so
+		// `function -- -T { }` is a function named `-T`.
+		uint32_t traced = 0;
+		if (_zsh_grammar) [[unlikely]] {
+			while (peek().kind == token_kind::word && peek_reserved() == reserved::none) {
+				const std::string_view option = text_of_token(_index);
+				if (option == "-T") {
+					traced = kFunctionTraced;
+					advance();
+					continue;
+				}
+				if (option == "--")
+					advance();
+				break;
+			}
+		}
 		uint32_t name_token = _index;
 		// `function { body } args`: zsh's anonymous function.
 		if (_zsh_grammar && peek_reserved() == reserved::kw_lbrace) [[unlikely]] {
 			_scratch.truncate(mark);
-			return parse_anonymous_function(first, 0);
+			return parse_anonymous_function(first, 0, traced);
 		}
 		if (peek().kind == token_kind::word && peek_reserved() == reserved::none)
 			name_token = advance();
@@ -1911,7 +1927,7 @@ private:
 		n.error = defect;
 		n.first_token = first;
 		n.last_token = _index > first ? _index - 1 : first;
-		n.aux = name_token;
+		n.aux = name_token | traced;
 		commit_children(n, mark);
 		return _tree.add_node(n);
 	}
@@ -1936,7 +1952,8 @@ private:
 
 	// zsh's anonymous function: `skip` tokens (`(` and `)`), the body, then
 	// the words and redirections of its call, read as a simple command's.
-	[[gnu::noinline]] node_index parse_anonymous_function(uint32_t first, int skip) noexcept {
+	[[gnu::noinline]] node_index parse_anonymous_function(uint32_t first, int skip,
+	                                                      uint32_t traced = 0) noexcept {
 		const uint32_t mark = mark_scratch();
 		for (int i = 0; i < skip; ++i)
 			advance();
@@ -1962,7 +1979,7 @@ private:
 		n.kind = node_kind::function_definition;
 		n.first_token = first;
 		n.last_token = _index > first ? _index - 1 : first;
-		n.aux = first | kFunctionAnonymous;
+		n.aux = first | kFunctionAnonymous | traced;
 		commit_children(n, mark);
 		return _tree.add_node(n);
 	}

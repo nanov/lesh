@@ -119,7 +119,7 @@ private:
 				break;
 			case node_kind::function_definition:
 				out.aux = ((n.aux & kFunctionNameMask) - _token_base) |
-				          (n.aux & (kFunctionSeveralNames | kFunctionAnonymous));
+				          (n.aux & (kFunctionSeveralNames | kFunctionAnonymous | kFunctionTraced));
 				break;
 			case node_kind::for_loop:
 				out.aux = ((n.aux & for_name_mask) - _token_base) | (n.aux & ~for_name_mask);

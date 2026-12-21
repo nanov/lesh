@@ -6,6 +6,7 @@
 #include "runtime/diagnostic.h"
 #include "runtime/builtins.h"
 #include "runtime/pattern.h"
+#include "runtime/prompt_escapes.h"
 #include "runtime/zpattern.h"
 #include "runtime/script_host.h"
 #include "runtime/signals.h"
@@ -4137,7 +4138,8 @@ bool tree_walking_executor::search_path_for_dot(std::string_view name,
 	return true;
 }
 
-[[gnu::noinline]] bool tree_walking_executor::run_dot_script(std::string_view operand, int& status) {
+[[gnu::noinline]] bool tree_walking_executor::run_dot_script(std::string_view operand, int& status,
+                                                               char* const* args) {
 	tl::string path;
 	if (operand.find('/') != std::string_view::npos) {
 		path.assign(operand);
@@ -4172,7 +4174,15 @@ bool tree_walking_executor::search_path_for_dot(std::string_view name,
 		// zsh names the file too, even from inside a function.
 		const zsh_frame_guard frame{_state, {}};
 		const argzero_guard zero{_state, operand};
+		// `. file a b`: zsh and bash give the script its own positional
+		// parameters for the run and put the caller's back; with none it sees
+		// the caller's.
+		const bool own_args = args != nullptr && args[0] != nullptr;
+		if (own_args) [[unlikely]]
+			_state.push_positional(args);
 		status = run_source(source, /*echo_as_read=*/true, path);
+		if (own_args) [[unlikely]]
+			_state.pop_positional();
 	}
 	// zsh's error abort stops at a dot script too, which returns 126: zsh's
 	// `.` answers 128 minus SOURCE_ERROR (abort_to_eval).
@@ -4205,6 +4215,8 @@ bool tree_walking_executor::search_path_for_dot(std::string_view name,
 	const node& self = t[n];
 	static constexpr std::string_view kName{"(anon)"};
 	_state.define_function(kName, t, t.child_of(self, 0), _state.current_sticky());
+	if ((self.aux & syntax::kFunctionTraced) != 0) [[unlikely]]
+		(void)_state.set_function_flags(kName, shell_state::function_traced_local, 0);
 	tl::arena_blocks blocks{_pool};
 	tl::arena_array<char*> argv{_pool, 8};
 	char name[] = "(anon)";
@@ -4235,6 +4247,11 @@ bool tree_walking_executor::search_path_for_dot(std::string_view name,
 		}
 	}
 	argv.push(nullptr);
+	// Traced as zsh traces it: a command named `'(anon)'`.
+	if (_state.opts().trace) [[unlikely]] {
+		const tl::arena_array<std::string_view> no_prefix{_pool, 1};
+		trace_command(no_prefix, argv.data());
+	}
 	int status = 0;
 	(void)try_run_function(t, argv, status, nullptr);
 	if (redirected) {
@@ -4270,6 +4287,8 @@ int tree_walking_executor::run_function_definition(const tree& t, node_index n) 
 		// Under `emulate X -c`, or inside a function that runs under one, the
 		// definition takes that sticky emulation with it (#286).
 		_state.define_function(name, t, t.child_of(self, 0), _state.current_sticky());
+		if ((self.aux & syntax::kFunctionTraced) != 0) [[unlikely]]
+			(void)_state.set_function_flags(name, shell_state::function_traced_local, 0);
 	}
 	return 0;
 }
@@ -4359,7 +4378,12 @@ bool tree_walking_executor::try_run_function(const tree&, tl::arena_array<char*>
 	bool sticky = false;
 	// `functions -t` (zsh's PM_TAGGED): the body runs under xtrace, and the
 	// caller's setting comes back when it returns.
+	//
+	// `functions -T` (PM_TAGGED_LOCAL) traces the body and the anonymous
+	// functions in it, and no named function it calls that is not traced
+	// itself; `_local_trace` says the trace is that one.
 	int caller_trace = -1;
+	const bool caller_local = _local_trace;
 	if ((target.sticky | target.flags) != 0) [[unlikely]] {
 		if (target.sticky != 0) {
 			caller_sticky = _state.current_sticky();
@@ -4368,15 +4392,27 @@ bool tree_walking_executor::try_run_function(const tree&, tl::arena_array<char*>
 				_state.install_sticky(target.sticky);
 		}
 		if ((target.flags & (shell_state::function_traced | shell_state::function_traced_local)) !=
-		        0 &&
-		    !_state.opts().trace) {
-			caller_trace = 0;
-			_state.mutable_opts().trace = true;
+		    0) {
+			if (!_state.opts().trace) {
+				caller_trace = 0;
+				_state.mutable_opts().trace = true;
+			}
+			_local_trace = (target.flags & shell_state::function_traced_local) != 0;
 		}
+	} else if (_local_trace && std::string_view{argv[0]} != "(anon)") [[unlikely]] {
+		caller_trace = 1;
+		_state.mutable_opts().trace = false;
+		_local_trace = false;
 	}
 	{
-		// zsh names the function and counts lines from its definition.
-		const zsh_frame_guard frame{_state, {argv[0], target.tree->first_line()}};
+		// zsh names the function and counts lines from its definition - except
+		// for a body that is not `{ }`, which reports its caller's line.
+		shell_state::zsh_frame named{argv[0], target.tree->first_line()};
+		if (_state.opts().trace &&
+		    (*target.tree)[target.body].kind != node_kind::brace_group) [[unlikely]] {
+			named.fixed_line = _state.zsh_frame_now().relative(_state.where().line) + 1;
+		}
+		const zsh_frame_guard frame{_state, named};
 		const argzero_guard zero{_state, argv[0]};
 		status = run_node(*target.tree, target.body);
 	}
@@ -4390,8 +4426,9 @@ bool tree_walking_executor::try_run_function(const tree&, tl::arena_array<char*>
 	const bool restored = _state.leave_function_scope(sticky);
 	if (sticky) [[unlikely]]
 		_state.set_current_sticky(caller_sticky);
-	if (caller_trace == 0) [[unlikely]]
-		_state.mutable_opts().trace = false;
+	if (caller_trace >= 0) [[unlikely]]
+		_state.mutable_opts().trace = caller_trace == 1;
+	_local_trace = caller_local;
 	_state.leave_optind_frame(optind);
 	_loop_depth = caller_loops;
 	_hidden_loops = caller_hidden;
@@ -5990,6 +6027,30 @@ bool tree_walking_executor::expand_declaration_operand(
 	return true;
 }
 
+// An assignment as `set -x` shows it, in `blocks`: `head` then the values,
+// `f=( a b )` for a list, each quoted as a traced word is outside POSIX's sh.
+std::string_view tree_walking_executor::traced_list(std::string_view head,
+                                                    std::span<const std::string_view> values,
+                                                    tl::arena_blocks& blocks, bool list) {
+	const bool quoted = _state.current_emulation().shell != emulation::sh;
+	tl::string shown{head};
+	if (list)
+		shown.append("( ");
+	for (const std::string_view v : values) {
+		if (quoted)
+			put_trace_word(shown, v);
+		else
+			shown.append(v);
+		if (list)
+			shown.push_back(' ');
+	}
+	if (list)
+		shown.push_back(')');
+	char* line = blocks.take(shown.size() == 0 ? 1 : shown.size(), 1);
+	std::memcpy(line, shown.data(), shown.size());
+	return {line, shown.size()};
+}
+
 bool tree_walking_executor::apply_extended_assignment(const tree& t, node_index n,
                                                       tl::arena_blocks& blocks,
                                                       tl::arena_array<std::string_view>& traced) {
@@ -6041,26 +6102,8 @@ bool tree_walking_executor::apply_extended_assignment(const tree& t, node_index 
 				return false;
 			}
 		}
-		if (_state.opts().trace) {
-			// `f=( a b )`, zsh's spelling of the trace.
-			size_t bytes = head.size() + 3;
-			for (const std::string_view e : elements)
-				bytes += e.size() + 1;
-			char* line = blocks.take(bytes, 1);
-			size_t at = 0;
-			const auto put = [&](std::string_view piece) {
-				std::memcpy(line + at, piece.data(), piece.size());
-				at += piece.size();
-			};
-			put(head);
-			put("( ");
-			for (const std::string_view e : elements) {
-				put(e);
-				put(" ");
-			}
-			put(")");
-			traced.push({line, at});
-		}
+		if (_state.opts().trace)
+			traced.push(traced_list(head, {elements.data(), elements.size()}, blocks));
 		return true;
 	}
 	// `NAME+=value`: one more element of an Array, or more text on a scalar.
@@ -6083,12 +6126,8 @@ bool tree_walking_executor::apply_extended_assignment(const tree& t, node_index 
 		shell_state::report_readonly({}, name);
 		return false;
 	}
-	if (_state.opts().trace) {
-		char* line = blocks.take(eq + 1 + value.size(), 1);
-		std::memcpy(line, head.data(), eq + 1);
-		std::memcpy(line + eq + 1, value.data(), value.size());
-		traced.push({line, eq + 1 + value.size()});
-	}
+	if (_state.opts().trace)
+		traced.push(traced_list(head.substr(0, eq + 1), {&value, 1}, blocks, false));
 	return true;
 }
 
@@ -6131,16 +6170,11 @@ bool tree_walking_executor::apply_key_assignment(const tree& t, node_index n, ex
 	}
 	if (_state.opts().trace) {
 		// `h[key]=value`, with the key as it landed.
-		const size_t bytes = name.size() + key.size() + 3 + value.size() + (append ? 1 : 0);
-		char* line = blocks.take(bytes, 1);
-		size_t at = 0;
-		for (const std::string_view piece :
-		     {name, std::string_view{"["}, key, std::string_view{append ? "]+=" : "]="}, value}) {
-			if (!piece.empty())
-				std::memcpy(line + at, piece.data(), piece.size());
-			at += piece.size();
-		}
-		traced.push({line, at});
+		tl::string head_text{name};
+		head_text.push_back('[');
+		head_text.append(key);
+		head_text.append(append ? "]+=" : "]=");
+		traced.push(traced_list(head_text.view(), {&value, 1}, blocks, false));
 	}
 	return true;
 }
@@ -6215,27 +6249,10 @@ bool tree_walking_executor::apply_element_assignment(const tree& t, node_index n
 	}
 	if (_state.opts().trace) {
 		// The head as written, then what landed: `f[2]=v`, `f[2]=( a b )`.
-		size_t bytes = eq + 1 + 3;
-		for (const std::string_view v : values)
-			bytes += v.size() + 1;
-		char* line = blocks.take(bytes, 1);
-		size_t at = 0;
-		const auto put = [&](std::string_view piece) {
-			std::memcpy(line + at, piece.data(), piece.size());
-			at += piece.size();
-		};
-		put(head.substr(0, eq + 1));
-		if (list) {
-			put("( ");
-			for (const std::string_view v : values) {
-				put(v);
-				put(" ");
-			}
-			put(")");
-		} else {
-			put(values[0]);
-		}
-		traced.push({line, at});
+		if (list)
+			traced.push(traced_list(head.substr(0, eq + 1), {values.data(), values.size()}, blocks));
+		else
+			traced.push(traced_list(head.substr(0, eq + 1), {values.data(), 1}, blocks, false));
 	}
 	return true;
 }
@@ -6257,8 +6274,19 @@ int tree_walking_executor::apply_assignments_in_order(const tree& t, node_index 
 			if (!apply_assignment_parts(parts))
 				return assignment_error();
 			// Joined only for `set -x`, the one reader of `traced` (#326).
-			if (_state.opts().trace)
-				traced.push(join_assignment(parts, blocks));
+			if (_state.opts().trace) {
+				if (_state.current_emulation().shell == emulation::sh) {
+					traced.push(join_assignment(parts, blocks));
+				} else {
+					// zsh's and bash's `z=''`, `y='p q'`.
+					tl::string shown{parts.name};
+					shown.push_back('=');
+					put_trace_word(shown, parts.value);
+					char* line = blocks.take(shown.size(), 1);
+					std::memcpy(line, shown.data(), shown.size());
+					traced.push({line, shown.size()});
+				}
+			}
 		} else if (kind == node_kind::extended_assignment) {
 			if (!apply_extended_assignment(t, child, blocks, traced))
 				return assignment_error();
@@ -6343,20 +6371,140 @@ bool tree_walking_executor::expand_prefix(const tl::arena_array<std::string_view
 // `prefix` holds ALREADY-EXPANDED `NAME=value` assignments; `argv` the expanded
 // words. Tracing is what the expansion is for: `+ echo bar` is the point, not
 // `+ echo $foo`.
-void tree_walking_executor::trace_command(const tl::arena_array<std::string_view>& prefix,
-                                          char* const* argv) {
-	std::string_view ps4 = "+ ";
+//
+// zsh's PS4 is a PROMPT (#395): `+%N:%i> ` names the function and its line,
+// and PROMPT_SUBST, when set, expands `$` in it first as in any prompt. Under
+// POSIX's sh promptpercent is off, and PS4 is the parameter expansion it was.
+void tree_walking_executor::trace_prefix(tl::string& line) {
+	static constexpr int kPromptPercent = zsh_opt::row("promptpercent");
+	static_assert(kPromptPercent >= 0);
 	std::string_view raw;
-	tl::string expanded_ps4;
-	if (_state.lookup("PS4", raw)) {
+	if (!_state.lookup("PS4", raw)) {
+		line.append("+ ");
+	} else if (_state.zsh_option_on(static_cast<size_t>(kPromptPercent))) {
+		expand_prompt(_state, raw, prompt_expansion::full, line);
+	} else {
 		// A separate expander with NO runner: a command substitution in PS4 would
 		// otherwise recurse into tracing itself.
 		expander ex{_pool, _state, nullptr, false, &_state, &_state, false,
 		            zsh_opt::option_flags{_state.opts().flags}};
-		expanded_ps4.assign(ex.expand_value(raw, value_context::assignment));
-		ps4 = expanded_ps4;
+		line.append(ex.expand_value(raw, value_context::assignment));
 	}
-	tl::string line{ps4};
+}
+
+namespace {
+
+// The length of the valid UTF-8 sequence at `at`, or 0 when there is none.
+size_t utf8_run(std::string_view s, size_t at) noexcept {
+	const auto lead = static_cast<unsigned char>(s[at]);
+	const size_t n = lead >= 0xf5 ? 0 : lead >= 0xf0 ? 4 : lead >= 0xe0 ? 3 : lead >= 0xc2 ? 2 : 0;
+	if (n == 0 || at + n > s.size())
+		return 0;
+	for (size_t i = 1; i < n; ++i)
+		if ((static_cast<unsigned char>(s[at + i]) & 0xc0) != 0x80)
+			return 0;
+	return n;
+}
+
+} // namespace
+
+// A word as zsh's and bash's xtrace write it (zsh's quotedzputs): bare when
+// nothing in it is special, `''` when empty, `$'...'` when it holds a byte no
+// terminal prints (`\C-A`, `\M-\C-@`), single quotes otherwise - a quote
+// inside as `'\''`, and no empty `''` left at either end by one there.
+void put_trace_word(tl::string& out, std::string_view w) {
+	if (w.empty()) {
+		out.append("''");
+		return;
+	}
+	bool special = false;
+	bool unprintable = false;
+	for (size_t i = 0; i < w.size(); ++i) {
+		const auto u = static_cast<unsigned char>(w[i]);
+		if (u >= 0x80) {
+			const size_t n = utf8_run(w, i);
+			unprintable = unprintable || n == 0;
+			i += n == 0 ? 0 : n - 1;
+		} else if (u < 0x20 || u == 0x7f) {
+			unprintable = true;
+		} else if (std::strchr("#$^*()=|{}[]`<>?~;&\\'\" ", static_cast<char>(u)) != nullptr) {
+			special = true;
+		}
+	}
+	if (unprintable) {
+		out.append("$'");
+		for (size_t i = 0; i < w.size(); ++i) {
+			auto u = static_cast<unsigned char>(w[i]);
+			if (u >= 0x80) {
+				if (const size_t n = utf8_run(w, i); n != 0) {
+					out.append(w.substr(i, n));
+					i += n - 1;
+					continue;
+				}
+				out.append("\\M-");
+				u &= 0x7f;
+			}
+			if (u == '\n') {
+				out.append("\\n");
+			} else if (u == '\t') {
+				out.append("\\t");
+			} else if (u == '\\' || u == '\'') {
+				out.push_back('\\');
+				out.push_back(static_cast<char>(u));
+			} else if (u < 0x20 || u == 0x7f) {
+				out.append("\\C-");
+				out.push_back(u == 0x7f ? '?' : static_cast<char>(u + 0x40));
+			} else {
+				out.push_back(static_cast<char>(u));
+			}
+		}
+		out.push_back('\'');
+		return;
+	}
+	if (!special) {
+		out.append(w);
+		return;
+	}
+	tl::string quoted;
+	quoted.push_back('\'');
+	for (const char c : w) {
+		if (c == '\'')
+			quoted.append("'\\''");
+		else
+			quoted.push_back(c);
+	}
+	quoted.push_back('\'');
+	std::string_view shown = quoted.view();
+	if (w.front() == '\'')
+		shown.remove_prefix(2);
+	if (w.back() == '\'' && shown.size() >= 2)
+		shown.remove_suffix(2);
+	out.append(shown);
+}
+
+// stderr, per POSIX, and written whole so a trace line cannot be interleaved
+// with a child's output half-way through.
+void tree_walking_executor::write_trace(std::string_view line) {
+	if (_xtrace_fd == STDERR_FILENO) [[likely]] {
+		std::fwrite(line.data(), 1, line.size(), stderr);
+		return;
+	}
+	while (!line.empty()) {
+		const ssize_t wrote = ::write(_xtrace_fd, line.data(), line.size());
+		if (wrote < 0 && errno == EINTR)
+			continue;
+		if (wrote <= 0)
+			return;
+		line.remove_prefix(static_cast<size_t>(wrote));
+	}
+}
+
+void tree_walking_executor::trace_command(const tl::arena_array<std::string_view>& prefix,
+                                          char* const* argv) {
+	tl::string line;
+	trace_prefix(line);
+	// zsh and bash quote a word that needs it; POSIX's sh and dash do not.
+	const bool quoted = _state.current_emulation().shell != emulation::sh;
 	bool first = true;
 	for (const auto& p : prefix) {
 		if (!first)
@@ -6367,13 +6515,18 @@ void tree_walking_executor::trace_command(const tl::arena_array<std::string_view
 	for (size_t i = 0; argv != nullptr && argv[i] != nullptr; ++i) {
 		if (!first)
 			line += ' ';
-		line += argv[i];
+		if (quoted)
+			put_trace_word(line, argv[i]);
+		else
+			line += argv[i];
 		first = false;
 	}
+	// zsh ends a line of assignments alone with a space after the last.
+	if (const emulation e = _state.current_emulation().shell;
+	    argv == nullptr && !first && (e == emulation::zsh || e == emulation::lesh))
+		line += ' ';
 	line += '\n';
-	// stderr, per POSIX, and written whole so a trace line cannot be interleaved
-	// with a child's output half-way through.
-	std::fwrite(line.data(), 1, line.size(), stderr);
+	write_trace(line.view());
 }
 
 // `exec [--] [command [argument...]]`.
@@ -6909,6 +7062,16 @@ bool tree_walking_executor::search_path_for(std::string_view name, bool standard
 	const bool special = builtin.kind == builtin_kind::special;
 	tl::arena_array<saved_fd> saved{_pool, 4};
 	flush_command_streams();
+	// zsh traces what `eval` and `.` run on the stderr the builtin was given
+	// BEFORE its own redirections: `. ./f 2>log` leaves log without f's trace,
+	// where a function's or a `{ }`'s trace follows the redirection (#395).
+	const int caller_xtrace_fd = _xtrace_fd;
+	int own_xtrace_fd = -1;
+	if (_state.opts().trace && has_redirections(t, n)) [[unlikely]] {
+		own_xtrace_fd = fcntl(_xtrace_fd, F_DUPFD_CLOEXEC, 10);
+		if (own_xtrace_fd >= 0)
+			_xtrace_fd = own_xtrace_fd;
+	}
 	const bool ok = apply_redirections(t, n, &saved);
 	const size_t restore_vars = _prefix_saves.size();
 	bool refused = false;
@@ -6949,7 +7112,7 @@ bool tree_walking_executor::search_path_for(std::string_view name, bool standard
 			status = kDotNotFound;
 			if (!cmd.present && !_state.interactive())
 				_exit_requested = true;
-		} else if (!run_dot_script(argv[operand], status)) {
+		} else if (!run_dot_script(argv[operand], status, argv.data() + operand + 1)) {
 			// `.` is a SPECIAL builtin, so failing to FIND or READ the script is fatal
 			// to a non-interactive shell - the rule #34 established for a redirection
 			// failure and #35 extended to `readonly`. `. _no_such_file_; echo not
@@ -6999,6 +7162,10 @@ bool tree_walking_executor::search_path_for(std::string_view name, bool standard
 	}
 	flush_command_streams();
 	restore_fds(saved);
+	if (own_xtrace_fd >= 0) [[unlikely]] {
+		::close(own_xtrace_fd);
+		_xtrace_fd = caller_xtrace_fd;
+	}
 	restore_prefix(restore_vars);
 	if (refused)
 		status = assignment_error();
