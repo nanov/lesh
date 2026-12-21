@@ -582,6 +582,11 @@ constexpr width_class codepoint_width_class(char32_t cp) {
 	bool have_base = false;
 	bool has_zwj = false, has_vs15 = false, has_vs16 = false;
 	int pictographs = 0, regional_indicators = 0;
+	// Every codepoint's own columns, summed: what a cluster with no emoji rule
+	// below costs (#406). A conjunct (`U+0915 U+094D U+0937`) or a base with
+	// a spacing mark is as wide as its spacing letters, two at most - which is
+	// what libghostty (Rex, Ghostty) draws, measured cell for cell.
+	int spacing = 0;
 
 	const std::size_t end = next_boundary(cluster, 0);
 	while (i < end) {
@@ -593,6 +598,7 @@ constexpr width_class codepoint_width_class(char32_t cp) {
 		if (p.extended_pictographic) ++pictographs;
 		if (d.cp == VS15) has_vs15 = true;
 		if (d.cp == VS16) has_vs16 = true;
+		spacing += policy.resolve(codepoint_width_class(d.cp));
 		i += d.length;
 	}
 	if (!have_base)
@@ -619,18 +625,22 @@ constexpr width_class codepoint_width_class(char32_t cp) {
 	}
 
 	// A variation selector is an explicit request, and it outranks the default
-	// presentation of the base - including on bases that are not pictographic at
-	// all, which is how U+2764 U+FE0F becomes a two-column heart.
+	// presentation of the base, which is how U+2764 U+FE0F becomes a two-column
+	// heart. VS16 asks for an EMOJI presentation, so it widens only a base that
+	// has one - a pictograph, or a keycap base (`1`, `#`, `*`). On a letter it
+	// is ignored: `a` U+FE0F is one column, as libghostty draws it (#406).
 	if (has_vs15)
 		return 1;
-	if (has_vs16)
+	const properties p = lookup(base);
+	if (has_vs16 && (p.extended_pictographic || (base >= U'0' && base <= U'9') || base == U'#'
+	                 || base == U'*'))
 		return policy.emoji_presentation;
 
-	const properties p = lookup(base);
 	if (p.extended_pictographic && p.emoji_presentation)
 		return policy.emoji_presentation;
 
-	return policy.resolve(codepoint_width_class(base));
+	const int own = policy.resolve(codepoint_width_class(base));
+	return spacing > own ? (spacing > 2 ? 2 : spacing) : own;
 }
 
 // Columns for one grapheme cluster. Given more than one cluster it measures the
