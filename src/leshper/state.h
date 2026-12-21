@@ -639,8 +639,8 @@ struct picker_row {
 	std::int32_t status = 0;
 	bool has_status = false;
 	bool own = false;               // this session's
-	tl::small_string path;
-	tl::small_string time_text;
+	tl::small_string path{};
+	tl::small_string time_text{};
 
 	friend bool operator==(const picker_row&, const picker_row&) noexcept = default;
 };
