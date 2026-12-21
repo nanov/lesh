@@ -7301,7 +7301,7 @@ TEST(UiPtyCompletion, ABadUiValueIsRefusedWithAMessage) {
 
 namespace {
 
-constexpr std::string_view kStartupBatch = "\x1b]10;?\a\x1b]11;?\a\x1b[?u\x1b[c";
+constexpr std::string_view kStartupBatch = "\x1b]10;?\a\x1b]11;?\a\x1b[?2026$p\x1b[?u\x1b[c";
 constexpr std::string_view kPaletteSlotOne = "\x1b]4;1;?\a";
 
 } // namespace
