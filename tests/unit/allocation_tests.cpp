@@ -1641,8 +1641,8 @@ TEST_F(AllocationTest, AKeyInTheCompletionPopupAllocatesNothing) {
 	// window - is no more expensive in the heap's terms.
 	for (pager_candidate& one : s.pager.candidates) {
 		const std::string_view text = "a description long enough to be cut and wrapped";
-		one.description_at = static_cast<std::uint32_t>(s.pager.descriptions.size());
-		one.description_length = static_cast<std::uint16_t>(text.size());
+		std::size_t length = text.size();
+		(void)one.set_description(s.pager.descriptions.size(), length);
 		s.pager.descriptions.append(text);
 	}
 	completion_settings set;

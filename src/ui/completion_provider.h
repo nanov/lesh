@@ -1,0 +1,233 @@
+#pragma once
+
+// THE PROVIDER REGISTRY (#308 phase 1): context-aware completion, fish's shape.
+//
+// WHAT CHANGES AT TAB. The v1 trio (completion.h) answered every argument with
+// paths. A Tab on an ARGUMENT now first asks the registry for the command the
+// argument belongs to - one hash lookup on its name - and a provider that
+// answers decides what is offered: `cd` answers directories, `kill` signals
+// and jobs, `git` its subcommands and branches. A command nobody provides for
+// pays that one lookup and gets the paths it always got. Command position, a
+// `$name` and a redirection target never reach the registry: the trio already
+// answers those exactly.
+//
+// FOUR TIERS, first answer wins: the USER's (`lesh.complete.provider`, Lua),
+// the hand-written CORE (completion_core.cpp), FISH's completion files read at
+// runtime (fish_completion.h), and the generic FALLBACK - a user's `*`
+// provider, then the paths. A provider that returns false passes the question
+// down a tier, which is how a user provider can refine one command and leave
+// the rest of it to the core.
+//
+// A PROVIDER FINDS, THE COMPLETER FILTERS. A provider is called ONCE per Tab
+// and puts every candidate it has into the sink, unfiltered; the completer
+// then runs its own matcher over them, stage by stage, exactly as it does over
+// a directory listing - so `case`, `fuzzy`, quoting and the popup's match
+// spans apply to a provider's candidates for free and no provider re-implements
+// them. What a provider cannot list - the files of the word's directory, the
+// commands on `$PATH` - it asks for (`files`, `directories`, `commands`), and
+// the completer's own cached walks answer.
+//
+// NOTHING ALLOCATES PER KEYSTROKE. The registry is touched only by a Tab (and
+// by the re-list a typed character over an open menu is). The staging arena,
+// the word arena and the candidate vectors are the completer's members, kept
+// across Tabs at their high-water marks.
+
+#include "ui/shell_knowledge.h"
+#include "leshper/state.h"
+#include "leshtl/heap.h"
+#include "leshtl/name_table.h"
+#include "leshtl/small_string.h"
+#include "leshtl/vector.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <string_view>
+
+typedef struct lesh_registry lesh_registry;
+
+namespace lesh::ui {
+
+class fish_completions;
+class provider_sink;
+
+// Where in the command the word being completed sits (#308). Command
+// position, a parameter and a redirection target are answered by the trio and
+// never reach a provider; they are named so a provider's context is one
+// vocabulary with the completer's.
+enum class completion_context : std::uint8_t {
+	argument = 0,      // an operand
+	option = 1,        // the word starts with `-`
+	option_value = 2,  // the word after one that starts with `-`
+	command = 3,
+	parameter = 4,
+	redirection = 5,
+};
+
+// The context's name, as Lua sees it.
+[[nodiscard]] std::string_view context_name(completion_context context) noexcept;
+
+// Which tier answered.
+enum class provider_source : std::uint8_t {
+	none = 0,      // the trio, no provider asked
+	user = 1,      // `lesh.complete.provider`
+	core = 2,      // hand-written, shipped
+	fish = 3,      // a fish completion file
+	fallback = 4,  // the user's `*` provider
+};
+
+// What a provider is asked.
+//
+// `words` are the words of the simple command the cursor is in, UNQUOTED, the
+// command name first and the word being completed last - as typed up to the
+// cursor. Assignments before the command and redirections are not words.
+// Views into the completer's arena, valid for the call.
+struct provider_request {
+	std::span<const std::string_view> words;
+	std::size_t current = 0;  // into `words`; always its last index
+	std::string_view prefix;  // `words[current]`
+	completion_context context = completion_context::argument;
+	// The shell's tables, or null with no shell attached.
+	const shell_knowledge* knowledge = nullptr;
+
+	[[nodiscard]] std::string_view word(std::size_t at) const noexcept {
+		return at < words.size() ? words[at] : std::string_view{};
+	}
+	// The command's name: `words[0]` with any directory taken off, so
+	// `/usr/bin/git` asks for `git`.
+	[[nodiscard]] std::string_view command() const noexcept;
+	// The word before the one being completed, or empty.
+	[[nodiscard]] std::string_view previous() const noexcept {
+		return current == 0 ? std::string_view{} : words[current - 1];
+	}
+};
+
+// One provider. Stateless as far as the registry is concerned: called on the
+// loop's thread, inside an action, and never concurrently.
+class completion_provider {
+public:
+	completion_provider() = default;
+	virtual ~completion_provider() = default;
+	LESH_TL_CLASS_HEAP
+
+	completion_provider(const completion_provider&) = delete;
+	completion_provider& operator=(const completion_provider&) = delete;
+
+	// True when it answered, even with nothing; false passes the request to the
+	// next tier.
+	[[nodiscard]] virtual bool complete(const provider_request& request,
+	                                    provider_sink& sink) const = 0;
+};
+
+// What a provider writes into. Implemented by the completer (completion.cpp),
+// which owns every byte of it.
+class provider_sink {
+public:
+	provider_sink() = default;
+	provider_sink(const provider_sink&) = delete;
+	provider_sink& operator=(const provider_sink&) = delete;
+
+	// One candidate: its bare label (quoted by the completer), how it trails,
+	// its description (clipped, at a character boundary, to 200 bytes), and
+	// where it came from - which is what the popup's kind letter says.
+	virtual void add(std::string_view label,
+	                 leshper::pager_kind kind = leshper::pager_kind::word,
+	                 std::string_view description = {},
+	                 leshper::pager_origin origin = leshper::pager_origin::none) = 0;
+	// A candidate the matcher does NOT filter: it replaces the word whatever
+	// was typed (`cd -<Tab>` offering the directory stack).
+	virtual void add_replacement(std::string_view label, leshper::pager_kind kind,
+	                             std::string_view description) = 0;
+
+	// The generic answers, from the completer's own walks: the entries of the
+	// word's directory, only its directories, the subdirectories of `base`
+	// (CDPATH) offered as names relative to it, and the command names.
+	virtual void files() = 0;
+	virtual void directories() = 0;
+	virtual void directories_in(std::string_view base) = 0;
+	virtual void commands() = 0;
+
+	// Completes as if `words[from]` were the command: `sudo git ch<Tab>`
+	// asks git's provider. Files when nothing answers.
+	virtual void delegate(const provider_request& request, std::size_t from) = 0;
+
+	// The editor's registry, for the widget and keymap names; null without one.
+	[[nodiscard]] virtual lesh_registry* editor_registry() const noexcept = 0;
+
+protected:
+	~provider_sink() = default;
+};
+
+// A user's provider, as the registry stores it: a function and its data.
+// `request` is an opaque `provider_call` the function hands back to the
+// accessors below; true when it answered.
+using user_provider_fn = bool (*)(void* call, void* userdata);
+
+// The accessors a `user_provider_fn` reaches its call through - what the Lua
+// door (`lesh.complete.provider`) calls, and what a C++ test does.
+struct provider_call {
+	const provider_request* request;
+	provider_sink* sink;
+};
+
+// THE REGISTRY. Owned by the session; the completer borrows it.
+class provider_registry {
+public:
+	provider_registry() noexcept;
+	~provider_registry();
+	LESH_TL_CLASS_HEAP
+
+	provider_registry(const provider_registry&) = delete;
+	provider_registry& operator=(const provider_registry&) = delete;
+
+	// The hand-written core for `name`, replacing any. Borrowed: the core's
+	// providers are statics. The constructor registers the shipped set.
+	void set_core(std::string_view name, const completion_provider* provider);
+
+	// A user provider for `name` (`*` is the fallback tier), replacing the
+	// one registered before; a null `fn` removes it. The registrant keeps the
+	// handle's generation: this table only knows who answers now.
+	void set_user(std::string_view name, user_provider_fn fn, void* userdata);
+	[[nodiscard]] bool has_user(std::string_view name) const noexcept;
+
+	// Fish's files (fish_completion.h). Owned; replaceable for tests.
+	void set_fish(tl::unique<fish_completions> fish) noexcept;
+	[[nodiscard]] fish_completions* fish() noexcept { return _fish.get(); }
+
+	// The editor's registry, for widget and keymap names. Borrowed.
+	void set_editor_registry(lesh_registry* registry) noexcept { _editor = registry; }
+	[[nodiscard]] lesh_registry* editor_registry() const noexcept { return _editor; }
+
+	// The end of a command: the fish directories' watch is drained, and a
+	// change forgets every spec read so far.
+	void command_boundary() noexcept;
+
+	// Asks the tiers for `request`, in order. True when one answered, and
+	// `source` says which.
+	bool dispatch(const provider_request& request, provider_sink& sink, provider_source& source);
+
+	// For the tests and the bench: how many lookups found no entry at all.
+	[[nodiscard]] std::size_t lookups() const noexcept { return _lookups; }
+
+private:
+	struct user_slot {
+		user_provider_fn fn = nullptr;
+		void* userdata = nullptr;
+	};
+	struct entry {
+		user_slot user;
+		const completion_provider* core = nullptr;
+	};
+
+	tl::name_table<entry> _entries;
+	user_slot _fallback;
+	tl::unique<fish_completions> _fish;
+	lesh_registry* _editor = nullptr;
+	std::size_t _lookups = 0;
+};
+
+// The shipped core (completion_core.cpp): registers every hand-written
+// provider into `into`.
+void register_core_providers(provider_registry& into);
+
+} // namespace lesh::ui

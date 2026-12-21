@@ -1453,6 +1453,8 @@ int32_t lesh_last_change_replayable(lesh_editor* editor, int32_t* out);
 #define LESH_PAGER_ORIGIN_FUNCTION 3u
 #define LESH_PAGER_ORIGIN_ALIAS 4u
 #define LESH_PAGER_ORIGIN_VARIABLE 5u
+#define LESH_PAGER_ORIGIN_OPTION 6u    /* an option of the command (#308) */
+#define LESH_PAGER_ORIGIN_BRANCH 7u    /* a git branch or remote (#308) */
 
 /* What `lesh_pager_commit` did. */
 #define LESH_PAGER_NOTHING 0u   /* no candidates; nothing changed */
@@ -1532,8 +1534,8 @@ int32_t lesh_pager_move(lesh_editor* editor, int64_t by, uint32_t axis);
 int32_t lesh_pager_show(lesh_editor* editor);
 
 /* The description of the candidate just added (#308, #381), drawn by the
- * popup's `description` column. Stored in the pager's own arena; at most 65535
- * bytes are kept. LESH_ERR_NOTFOUND with no candidate added. */
+ * popup's `description` column. Stored in the pager's own arena; at most 1023
+ * bytes are kept, cut before a character. LESH_ERR_NOTFOUND with no candidate added. */
 int32_t lesh_pager_describe(lesh_editor* editor, const char* bytes, size_t length);
 
 /* THE MENU THIS COMPLETION OPENS AS (#381), whatever `lesh.complete{ menu }`

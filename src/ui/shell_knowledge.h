@@ -92,6 +92,13 @@ enum class name_domain : std::uint8_t {
 	// The elements of `$PATH`, in order, already split. Directories, not
 	// commands: what is IN them is the completer's readdir.
 	path_directory = 4,
+	// The provider registry's domains (#308), appended and never reordered.
+	// The shell's background jobs still running, as process ids.
+	job = 5,
+	// The option names `setopt` takes.
+	option = 6,
+	// zsh's directory stack below the working directory, nearest first.
+	directory_stack = 7,
 };
 
 // ADR-0009's rule, made checkable (#151) - AND IT IS ABOUT EXECUTION, NOT ABOUT
@@ -276,6 +283,16 @@ public:
 	virtual void enumerate(name_domain which, tl::vector<tl::small_string>& into) const {
 		(void)which;
 		(void)into;
+	}
+
+	// `enumerate`, with a short DESCRIPTION per name appended to `details` in
+	// step (#308): a variable's or an alias's value, an option's state, a
+	// stack entry's position. What a completion popup's detail column shows.
+	// Defaulted to `enumerate` with every description empty.
+	virtual void enumerate_described(name_domain which, tl::vector<tl::small_string>& names,
+	                                 tl::vector<tl::small_string>& details) const {
+		enumerate(which, names);
+		details.resize(names.size());
 	}
 
 	// --- The interrupt read (#241) -------------------------------------------

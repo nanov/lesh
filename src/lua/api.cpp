@@ -10,6 +10,7 @@
 #include "lua/key_bindings.h"
 #include "lua/lazy.h"
 #include "lua/protected.h"
+#include "lua/providers.h"
 #include "lua/run.h"
 #include "lua/timers.h"
 #include "lua/jobs.h"
@@ -1709,6 +1710,25 @@ int api_builtin_register(lua_State* L) {
 	return 1;
 }
 
+// `complete_provider(name, fn, file, line) -> generation`, or `nil,
+// "notfound"` with no completion registry to register in (#308).
+int api_complete_provider(lua_State* L) {
+	size_t n = 0;
+	const char* const name = check_name(L, "complete_provider", n);
+	luaL_checktype(L, 2, LUA_TFUNCTION);
+	uint32_t line = 0;
+	const std::string_view file = file_at(L, 3, line);
+	completion_providers* const owner = callbacks_of(L).providers();
+	uint32_t generation = 0;
+	const int32_t rc = owner == nullptr
+		? LESH_ERR_NOTFOUND
+		: owner->add(L, std::string_view{name, n}, 2, file, line, generation);
+	if (rc != LESH_OK)
+		return push_failure(L, rc);
+	lua_pushinteger(L, generation);
+	return 1;
+}
+
 // `prompt_module_register(name, fn, file, line) -> true`, or `nil, "notfound"`
 // with no prompt engine. A name that is not snake_case raises.
 int api_prompt_module_register(lua_State* L) {
@@ -2119,12 +2139,16 @@ int api_handle_close(lua_State* L) {
 			rc = callbacks_of(L).remove_hook(static_cast<uint64_t>(lua_tonumber(L, 2)));
 		else
 			rc = timers_of(L).stop(static_cast<uint32_t>(lua_tointeger(L, 2))) ? LESH_OK : LESH_ERR_NOTFOUND;
-	} else if (kind == 3 || kind == 4) {
+	} else if (kind == 3 || kind == 4 || kind == 5) {
 		size_t n = 0;
 		const char* const name = luaL_checklstring(L, 2, &n);
 		const auto generation = static_cast<uint32_t>(luaL_checkinteger(L, 3));
 		if (kind == 3)
 			rc = callbacks_of(L).remove_builtin(std::string_view{name, n}, generation);
+		else if (kind == 5) {
+			if (completion_providers* const owner = callbacks_of(L).providers(); owner != nullptr)
+				rc = owner->remove(std::string_view{name, n}, generation);
+		}
 		else if (reactors* const owner = bindings_of(L).lua_reactors(); owner != nullptr)
 			rc = owner->remove(std::string_view{name, n}, generation);
 	} else {
@@ -2143,12 +2167,16 @@ int api_handle_alive(lua_State* L) {
 		if (lua_type(L, 2) == LUA_TNUMBER)
 			live = kind == 1 ? callbacks_of(L).hook_live(static_cast<uint64_t>(lua_tonumber(L, 2)))
 			                 : timers_of(L).live(static_cast<uint32_t>(lua_tointeger(L, 2)));
-	} else if ((kind == 3 || kind == 4) && lua_type(L, 2) == LUA_TSTRING && lua_type(L, 3) == LUA_TNUMBER) {
+	} else if ((kind == 3 || kind == 4 || kind == 5) && lua_type(L, 2) == LUA_TSTRING && lua_type(L, 3) == LUA_TNUMBER) {
 		size_t n = 0;
 		const char* const name = lua_tolstring(L, 2, &n);
 		const auto generation = static_cast<uint32_t>(lua_tointeger(L, 3));
 		if (kind == 3)
 			live = callbacks_of(L).builtin_live(std::string_view{name, n}, generation);
+		else if (kind == 5) {
+			const completion_providers* const owner = callbacks_of(L).providers();
+			live = owner != nullptr && owner->live(std::string_view{name, n}, generation);
+		}
 		else if (const reactors* const owner = bindings_of(L).lua_reactors(); owner != nullptr)
 			live = owner->live(std::string_view{name, n}, generation);
 	}
@@ -2164,6 +2192,7 @@ constexpr luaL_Reg kVerbs[] = {
 	{"hook_add", api_hook_add},
 	{"hook_remove", api_hook_remove},
 	{"builtin_register", api_builtin_register},
+	{"complete_provider", api_complete_provider},
 	{"handle_close", api_handle_close},
 	{"handle_alive", api_handle_alive},
 	{"prompt_module_register", api_prompt_module_register},

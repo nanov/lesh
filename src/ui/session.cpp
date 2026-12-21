@@ -9,6 +9,8 @@
 #include "ui/lua_prompt_verbs.h"
 #include "ui/prompt/abi.h"
 #include "ui/completion.h"
+#include "ui/completion_provider.h"
+#include "ui/lua_complete_verbs.h"
 #include "ui/consoles.h"
 #include "ui/directory_cache.h"
 #include "ui/editor_host.h"
@@ -654,6 +656,11 @@ private:
 	// `run` was given Lua locations; built there, before init.lua, and AFTER the
 	// executor in this list so it is destroyed first - `lua_close` while the
 	// executor its `lesh.cmd` re-enters still exists (ADR-0007).
+	// THE COMPLETION PROVIDER REGISTRY (#308) and the verbs Lua registers into
+	// it through. DECLARED BEFORE `_lua`, so it outlives the Lua runtime whose
+	// destructor takes its registrations back out of it.
+	provider_registry _completion_providers;
+	lua::complete_abi _complete_abi;
 	std::optional<lua::runtime> _lua;
 	// `leshper lua reload` (#277): the console that reaches `_lua`, installed
 	// with it and declared after it, so it is gone - and the console it
@@ -917,6 +924,10 @@ session::session(runtime::shell_state& state, tl::buffer_pool& pool,
 	// outlives the registry, and it is the route every `lesh_request_command_kind`
 	// and every `lesh_complete` takes out of the editor.
 	context.actions().host = &_host;
+	// THE PROVIDER REGISTRY (#308): an argument's Tab asks it first.
+	_completer.set_providers(&_completion_providers);
+	_completion_providers.set_editor_registry(&context.actions());
+	_complete_abi = make_complete_abi(_completion_providers);
 	// §6.10's engine, lent to the registry the same way and on the same terms:
 	// BORROWED, null when there is no session, and the route every
 	// `lesh_prompt_*` verb takes into the composer. A binding that registers a
@@ -1222,6 +1233,9 @@ void session::refresh_prompt() {
 	// so this is where an entry's kept kind goes stale: a `chmod +x` the command
 	// just ran is seen by the next highlight and the next Tab.
 	_directories.command_boundary();
+	// And fish's completion directories' watch (#308): a changed directory
+	// forgets the specs read from it.
+	_completion_providers.command_boundary();
 	// AND THE EDITOR'S SETTINGS (#262): `set -o vi`, `set +o highlight` or
 	// `lesh.opt.autosuggest = false`, from whichever door, take effect here.
 	apply_editor_settings();
@@ -2003,6 +2017,8 @@ int session::run(std::string_view rc_path, const lua::locations* lua) {
 		_lua->attach_editor(&context_of(_loop.editor()).actions(), &_loop.lua_host());
 		// And the prompt verbs `lesh.prompt` reaches the engine through (#260).
 		_lua->attach_prompt(&kLuaPromptVerbs);
+		// And the completion registry `lesh.complete.provider` writes (#308).
+		_lua->attach_completion(&_complete_abi);
 		_loop.attach_lua(&*_lua);
 		_lua_console.emplace(_state, *_lua);
 		if (_lua->run_init())

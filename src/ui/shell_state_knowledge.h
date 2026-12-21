@@ -24,9 +24,14 @@
 #include "ui/shell_knowledge.h"
 #include "runtime/builtins.h"
 #include "runtime/shell_state.h"
+#include "runtime/zsh_options.h"
 #include "substrate/assert.h"
 #include "leshtl/small_string.h"
 #include "leshtl/vector.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <sys/types.h>
 
 #include <csignal>
 #include <cstddef>
@@ -164,7 +169,61 @@ public:
 			case name_domain::path_directory:
 				split_path(into);
 				break;
+			case name_domain::job:
+			case name_domain::option:
+			case name_domain::directory_stack: {
+				tl::vector<tl::small_string> details;
+				enumerate_described(which, into, details);
+				break;
+			}
 		}
+	}
+
+	// The described read (#308). Every description is a VALUE the shell holds,
+	// clipped: a popup row has room for a glance, not for a function body.
+	void enumerate_described(name_domain which, tl::vector<tl::small_string>& names,
+	                         tl::vector<tl::small_string>& details) const override {
+		assert_readable();
+		const auto put = [&](std::string_view name, std::string_view detail) {
+			names.emplace_back(name);
+			details.emplace_back(detail.substr(0, std::min<std::size_t>(detail.size(), 60)));
+		};
+		switch (which) {
+			case name_domain::variable:
+				for (const runtime::shell_state::variable_row& row : _state->variables())
+					put(row.name, row.is_array ? std::string_view{"array"}
+					              : row.is_hash ? std::string_view{"association"} : row.value);
+				return;
+			case name_domain::alias:
+				for (const runtime::shell_state::alias_row& row : _state->aliases())
+					put(row.name, row.value);
+				return;
+			case name_domain::job: {
+				tl::vector<pid_t> pids;
+				_state->background_pids(pids);
+				char digits[24];
+				for (const pid_t pid : pids) {
+					const int n = std::snprintf(digits, sizeof digits, "%d", static_cast<int>(pid));
+					put(std::string_view{digits, static_cast<std::size_t>(n)}, "background job");
+				}
+				return;
+			}
+			case name_domain::option:
+				for (std::size_t row = 0; row < runtime::zsh_opt::kRowCount; ++row) {
+					put(runtime::zsh_opt::at(row).name,
+					    _state->zsh_option_on(row) ? std::string_view{"on"} : std::string_view{"off"});
+				}
+				return;
+			case name_domain::directory_stack: {
+				const auto& stack = const_cast<runtime::shell_state*>(_state)->directory_stack();
+				for (const auto& dir : stack)
+					put(std::string_view{dir.data(), dir.size()}, {});
+				return;
+			}
+			default:
+				break;
+		}
+		shell_knowledge::enumerate_described(which, names, details);
 	}
 
 private:

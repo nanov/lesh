@@ -947,6 +947,8 @@ panel_item_kind popup_kind(const pager_candidate& one) noexcept {
 		case pager_origin::function:
 		case pager_origin::alias: return panel_item_kind::command;
 		case pager_origin::variable: return panel_item_kind::variable;
+		case pager_origin::option: return panel_item_kind::option;
+		case pager_origin::branch: return panel_item_kind::branch;
 		case pager_origin::none: break;
 	}
 	switch (one.kind) {
@@ -979,6 +981,8 @@ std::string_view popup_source(const pager_candidate& one) noexcept {
 		case pager_origin::function:
 		case pager_origin::alias: return "command";
 		case pager_origin::variable: return "variable";
+		case pager_origin::option: return "option";
+		case pager_origin::branch: return "branch";
 		case pager_origin::none: break;
 	}
 	switch (one.kind) {

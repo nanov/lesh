@@ -1,4 +1,5 @@
 #include "lua/runtime.h"
+#include "lua/providers.h"
 #include "lua/protected.h"
 #include "leshtl/small_string.h"
 
@@ -199,6 +200,8 @@ runtime::~runtime() {
 	// which they ask whether a module took a command's name over.
 	_lazy.reset();
 	_timers.reset();
+	// Its registrations leave the completion registry, which outlives this.
+	_providers.reset();
 	_callbacks.reset();
 	// The children: killed and reaped, before the state their callbacks lived in.
 	if (_bindings != nullptr)
@@ -227,6 +230,12 @@ void runtime::set_check(check_counts* counts) noexcept {
 	_check = counts;
 	if (_bindings != nullptr)
 		_bindings->set_check(counts);
+}
+
+void runtime::attach_completion(const complete_abi* verbs) noexcept {
+	_complete = verbs;
+	if (_providers != nullptr)
+		_providers->attach(verbs);
 }
 
 void runtime::attach_prompt(const prompt_abi* verbs) noexcept {
@@ -276,6 +285,9 @@ lua_State* runtime::state() {
 	_bindings->set_host(_host);
 	_callbacks = tl::make_unique<callbacks>(L, lesh::runtime::abi_handle(_state), *_bindings);
 	_callbacks->set_prompt(_prompt, _registry);
+	_providers = tl::make_unique<completion_providers>(L, *_bindings);
+	_providers->attach(_complete);
+	_callbacks->set_providers(_providers.get());
 	_timers = tl::make_unique<timers>(L, *_bindings);
 	_jobs = tl::make_unique<jobs>(L, _state, *_bindings);
 	_bindings->set_jobs(_jobs.get());

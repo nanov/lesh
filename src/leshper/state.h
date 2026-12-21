@@ -449,14 +449,48 @@ struct pager_candidate {
 	std::uint32_t first_span = 0;
 	// THE CANDIDATE'S DESCRIPTION (#308, #381): a run of the owner's text arena
 	// - `pager_state::descriptions` here, `completion_result::descriptions` in
-	// the completer - `description_length` bytes from `description_at`. Zero
-	// length is none. The popup's `description` column and its documentation
+	// the completer - `description_length()` bytes from `description_at()`.
+	// Zero is none. The popup's `description` column and its documentation
 	// window read it; a source that knows what a name does fills it.
-	std::uint32_t description_at = 0;
-	std::uint16_t description_length = 0;
+	//
+	// PACKED INTO ONE WORD: the offset in the high 22 bits, the length (at most
+	// 1023 bytes) in the low 10. One word sits in what was the row's tail
+	// padding; two fields grew every candidate by 8 bytes, and every Tab
+	// copies and sorts the whole list - +2.9% instructions on Tab after `gi`,
+	// a path no source describes. The static_assert below holds the size.
+	std::uint32_t description = 0;
+
+	static constexpr std::uint32_t kDescriptionLengthBits = 10;
+	static constexpr std::size_t kDescriptionMaxLength = (std::size_t{1} << kDescriptionLengthBits) - 1;
+	static constexpr std::size_t kDescriptionMaxOffset =
+		(std::size_t{1} << (32 - kDescriptionLengthBits)) - 1;
+
+	[[nodiscard]] std::size_t description_at() const noexcept {
+		return description >> kDescriptionLengthBits;
+	}
+	[[nodiscard]] std::size_t description_length() const noexcept {
+		return description & kDescriptionMaxLength;
+	}
+	// The run [at, at + length). `length` is clipped to the most one word
+	// holds, and the caller appends that many bytes. False, and no
+	// description, for an empty run or an offset past what the word holds.
+	bool set_description(std::size_t at, std::size_t& length) noexcept {
+		if (length > kDescriptionMaxLength)
+			length = kDescriptionMaxLength;
+		if (length == 0 || at > kDescriptionMaxOffset) {
+			description = 0;
+			length = 0;
+			return false;
+		}
+		description = static_cast<std::uint32_t>((at << kDescriptionLengthBits) | length);
+		return true;
+	}
 
 	friend bool operator==(const pager_candidate&, const pager_candidate&) noexcept = default;
 };
+
+// The row is the name and 16 bytes, as it was before descriptions (#308).
+static_assert(sizeof(pager_candidate) == sizeof(tl::small_string) + 16);
 
 // Where a candidate's name came from (#381): numbered as the ABI's
 // LESH_PAGER_ORIGIN_* constants, appended to and never reordered.
@@ -467,6 +501,8 @@ enum class pager_origin : std::uint8_t {
 	function = 3,
 	alias = 4,
 	variable = 5,
+	option = 6,    // an option of the command being completed (#308)
+	branch = 7,    // a git branch or remote (#308)
 };
 
 // The pager's whole state (F-28: candidates, selection, scroll).
@@ -524,7 +560,7 @@ struct pager_state {
 	tl::vector<panel_span> spans;
 
 	// The candidates' descriptions, each candidate a run of it
-	// (`description_at`, `description_length`).
+	// (`pager_candidate::description`).
 	tl::small_string descriptions;
 
 	// How the selection behaves, copied from the completion settings when a
@@ -568,9 +604,9 @@ struct pager_state {
 [[nodiscard]] inline std::string_view description_of(const pager_state& pager,
                                                      const pager_candidate& one) noexcept {
 	const std::string_view all = pager.descriptions;
-	if (one.description_length == 0 || one.description_at >= all.size())
+	if (one.description == 0 || one.description_at() >= all.size())
 		return {};
-	return all.substr(one.description_at, one.description_length);
+	return all.substr(one.description_at(), one.description_length());
 }
 
 // Input delivered but not yet consumed (A-1, F-7).

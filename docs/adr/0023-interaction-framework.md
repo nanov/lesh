@@ -834,12 +834,13 @@ owner settled after living with step 3:
   then origin, each dropped under three cells, and the label last; a cut
   cell ends in `…`. The kind column reads the theme's glyph table.
 - **Descriptions are a candidate field.** `pager_candidate` gained
-  `description_at`/`description_length` into an arena
+  one packed word, a run (offset, length up to 1023 bytes) of an arena
   (`pager_state::descriptions`, `completion_result::descriptions`), carried
   through `completion_candidates::descriptions`,
-  `lesh_completion_description` and `lesh_pager_describe`. #308's sources
-  fill it. Until one does, the `description` column falls back to the
-  origin (`builtin`, `function`, `alias`), which is today's detail.
+  `lesh_completion_description` and `lesh_pager_describe`. One word, not
+  two fields, because it fits the row's tail padding: every Tab copies and
+  sorts the list (#308). #308's providers fill it; without a description the
+  column falls back to the origin (`builtin`, `function`, `alias`).
 - **The documentation window** is `doc = { enabled, max_width,
   max_height }`, off by default (B5). It is a second float of the popup's
   scratch, a word-wrapped `text` node in `panel.doc`, right of the popup

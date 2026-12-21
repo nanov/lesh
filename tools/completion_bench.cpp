@@ -7,12 +7,16 @@
 //   lesh_completion_bench classify <name> <n> uncached|cached
 //   lesh_completion_bench tab <prefix> <n> uncached|cached
 //   lesh_completion_bench list <dir> <prefix> <n> uncached|cached
+//   lesh_completion_bench line <line> <n> uncached|cached   with the registry (#308)
+//   lesh_completion_bench fish                               every fish file found
 //
 // The three single-case forms run one case `n` times and nothing else, so
 // `/usr/bin/time -l` around two values of `n` gives instructions retired per
 // call. `$PATH` is the process environment's - this machine's real one.
 
 #include "ui/completion.h"
+#include "ui/completion_provider.h"
+#include "ui/fish_completion.h"
 #include "ui/directory_cache.h"
 #include "ui/editor_host.h"
 #include "ui/shell_knowledge.h"
@@ -21,6 +25,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -86,14 +93,17 @@ const environment_path g_shell;
 struct runner {
 	directory_cache cache;
 	std::optional<shell_completer> completer;
+	lesh::ui::provider_registry providers;
 	completion_result result;
 	std::size_t found = 0;
 
-	explicit runner(bool cached) {
+	explicit runner(bool cached, bool with_providers = false) {
 		if (cached)
 			completer.emplace(&g_shell, cache);
 		else
 			completer.emplace(&g_shell);
+		if (with_providers)
+			completer->set_providers(&providers);
 	}
 
 	void classify(std::string_view name, bool cached) {
@@ -113,6 +123,8 @@ void report(const char* what, bool cached, double ns, const runner& r, std::size
 	            cached ? "cached" : "uncached", ns,
 	            static_cast<double>(r.cache.reads()) / static_cast<double>(n), r.found / n);
 }
+
+void lines(bool cached);
 
 int all() {
 	for (const bool cached : {false, true}) {
@@ -151,6 +163,67 @@ int all() {
 			report(label.c_str(), cached, ns, r, n);
 		}
 	}
+	lines(true);
+	return 0;
+}
+
+// #308: a Tab past the command name with the registry attached. `ls` is a miss
+// in every tier (the cost the registry adds to the trio's answer); the others
+// are the core's.
+const char* const kLines[] = {"ls /usr/bin/z", "cd /usr/", "kill -", "git ch", "sudo -u root gi"};
+
+void lines(bool cached) {
+	for (const char* line : kLines) {
+		for (const bool with : {false, true}) {
+			runner r{cached, with};
+			r.complete(line);
+			r.found = 0;
+			const std::size_t n = 2000;
+			const double ns = ns_per(n, [&] { r.complete(line); });
+			std::string label = std::string{with ? "registry `" : "trio     `"} + line + "`";
+			report(label.c_str(), cached, ns, r, n);
+		}
+	}
+}
+
+// Every fish file on this machine's search path: whether it yields anything
+// without fish, and what one parse costs.
+int fish() {
+	lesh::ui::fish_completions resolved;
+	(void)resolved.spec("lesh-bench-nothing", &g_shell);
+	std::size_t files = 0;
+	std::size_t usable = 0;
+	std::size_t lines = 0;
+	std::size_t unsupported = 0;
+	double total_ns = 0;
+	for (const lesh::tl::small_string& directory : resolved.directories()) {
+		std::error_code ec;
+		for (const auto& one : std::filesystem::directory_iterator{std::string{directory}, ec}) {
+			const std::filesystem::path path = one.path();
+			if (path.extension() != ".fish")
+				continue;
+			std::ifstream in{path};
+			const std::string source{std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}};
+			const std::string command = path.stem().string();
+			lesh::ui::fish_spec spec;
+			const std::size_t n = 200;
+			const double ns = ns_per(n, [&] {
+				spec.clear();
+				lesh::ui::parse_fish_completions(command, source, spec);
+			});
+			++files;
+			total_ns += ns;
+			lines += spec.lines;
+			unsupported += spec.unsupported;
+			const bool yields = !spec.empty();
+			usable += yields ? 1 : 0;
+			std::printf("%-24s %6zu bytes %10.0f ns  lines=%-4zu unsupported=%-4zu options=%-4zu args=%-4zu%s\n",
+			            command.c_str(), source.size(), ns, static_cast<std::size_t>(spec.lines), static_cast<std::size_t>(spec.unsupported),
+			            spec.options.size(), spec.arguments.size(), yields ? "" : "  (nothing)");
+		}
+	}
+	std::printf("%zu files, %zu yield a spec; %zu lines, %zu unsupported; mean parse %.0f ns\n", files,
+	            usable, lines, unsupported, files == 0 ? 0.0 : total_ns / static_cast<double>(files));
 	return 0;
 }
 
@@ -185,6 +258,16 @@ int main(int argc, char** argv) {
 		report("Tab in a directory", cached, ns, r, n);
 		return 0;
 	}
+	if (mode == "line" && argc == 5) {
+		const bool cached = std::strcmp(argv[4], "cached") == 0;
+		runner r{cached, true};
+		const std::size_t n = std::strtoull(argv[3], nullptr, 10);
+		const double ns = ns_per(n, [&] { r.complete(argv[2]); });
+		report("Tab with the registry", cached, ns, r, n);
+		return 0;
+	}
+	if (mode == "fish")
+		return fish();
 	std::fprintf(stderr,
 	             "usage: lesh_completion_bench [classify <name> <n> | tab <prefix> <n> | "
 	             "list <dir> <prefix> <n>] uncached|cached\n");

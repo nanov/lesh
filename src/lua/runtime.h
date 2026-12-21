@@ -60,6 +60,8 @@ class reactors;
 class lazy;
 struct prompt_abi;
 struct check_counts;
+struct complete_abi;
+class completion_providers;
 
 // THE JIT ENGINE (#261, ADR-0013). Off: ADR-0006's global off, every function
 // interpreted. On: the engine runs, but every chunk lesh loads - the prelude,
@@ -139,6 +141,11 @@ public:
 	// Attached before or after the state exists; must outlive this object.
 	void attach_prompt(const prompt_abi* verbs) noexcept;
 
+	// The completion registry's verbs `lesh.complete.provider` registers
+	// through (#308), from the host that owns the registry; null means none.
+	// Attached before or after the state exists; must outlive this object.
+	void attach_completion(const complete_abi* verbs) noexcept;
+
 	// The bindings: null until the state exists.
 	[[nodiscard]] key_bindings* bindings() noexcept { return _bindings.get(); }
 	// Hooks, builtins and prompt modules (#260): null until the state exists.
@@ -177,12 +184,14 @@ private:
 	lesh_registry* _registry = nullptr;
 	binding_host* _host = nullptr;
 	const prompt_abi* _prompt = nullptr;
+	const complete_abi* _complete = nullptr;
 	tl::unique<key_bindings> _bindings;
 	tl::unique<callbacks> _callbacks;
 	tl::unique<timers> _timers;
 	tl::unique<jobs> _jobs;
 	tl::unique<reactors> _reactors;
 	tl::unique<lazy> _lazy;
+	tl::unique<completion_providers> _providers;
 	check_counts* _check = nullptr;
 	std::uint32_t _generation = 0;
 	tl::small_string _last_error;

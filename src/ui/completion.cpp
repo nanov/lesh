@@ -11,6 +11,7 @@
 #include <cerrno>
 #include <cstdlib>
 #include <dirent.h>
+#include <optional>
 #include <string_view>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -561,6 +562,7 @@ token_under_cursor classify_token(std::string_view buffer, std::size_t cursor) {
 	bool covering_is_word = false;
 	token target{};
 	bool target_at_command_start = true;
+	bool target_redirect = false;
 
 	lexer scan{buffer};
 	for (;;) {
@@ -579,6 +581,7 @@ token_under_cursor classify_token(std::string_view buffer, std::size_t cursor) {
 		if (inside || (ends_here && (is_word || one.kind == token_kind::comment))) {
 			target = one;
 			target_at_command_start = at_command_start && !expecting_redirect_target;
+			target_redirect = expecting_redirect_target;
 			covering_is_word = is_word;
 			break;
 		}
@@ -607,6 +610,7 @@ token_under_cursor classify_token(std::string_view buffer, std::size_t cursor) {
 		found.source = (at_command_start && !expecting_redirect_target)
 			? completion_source::command
 			: completion_source::path;
+		found.redirect_target = expecting_redirect_target;
 		return found;
 	}
 	if (!covering_is_word)
@@ -665,6 +669,7 @@ token_under_cursor classify_token(std::string_view buffer, std::size_t cursor) {
 	}
 
 	found.source = completion_source::path;
+	found.redirect_target = target_redirect;
 	if (slash == std::string_view::npos) {
 		found.from = component;
 	} else {
@@ -682,6 +687,262 @@ const directory_reader& posix_directory_reader() noexcept {
 	static const posix_reader one;
 	return one;
 }
+
+// ---------------------------------------------------------------------------
+// The provider registry's side of the completer (#308)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// The reserved words that OPEN a command: `then ls -<Tab>` completes `ls`'s
+// options, not `then`'s. A lex cannot tell a reserved word from an argument
+// spelled the same, so only at command start - where the grammar makes them
+// reserved - are they stepped over.
+[[nodiscard]] bool opens_a_command(std::string_view word) noexcept {
+	return word == "if" || word == "then" || word == "else" || word == "elif" || word == "do"
+	       || word == "while" || word == "until" || word == "!" || word == "{";
+}
+
+// A description as the popup can hold it: clipped to 200 bytes, never inside
+// a UTF-8 sequence.
+[[nodiscard]] std::string_view clip_description(std::string_view text) noexcept {
+	constexpr std::size_t kMost = 200;
+	if (text.size() <= kMost)
+		return text;
+	std::size_t end = kMost;
+	while (end > 0 && (static_cast<unsigned char>(text[end]) & 0xC0u) == 0x80u)
+		--end;
+	return text.substr(0, end);
+}
+
+} // namespace
+
+void command_words(std::string_view buffer, std::size_t cursor, tl::small_string& arena,
+                   tl::vector<std::uint32_t>& bounds) {
+	arena.clear();
+	bounds.clear();
+	if (cursor > buffer.size())
+		cursor = buffer.size();
+	const auto push = [&](std::string_view raw) {
+		const auto at = static_cast<std::uint32_t>(arena.size());
+		unquote_into(raw, arena);
+		bounds.push_back(at);
+		bounds.push_back(static_cast<std::uint32_t>(arena.size()) - at);
+	};
+
+	bool at_command_start = true;
+	bool expecting_redirect_target = false;
+	lexer scan{buffer};
+	for (;;) {
+		const token one = scan.next();
+		if (one.kind == token_kind::end || one.offset > cursor)
+			break;
+		const bool is_word = one.kind == token_kind::word;
+		const bool inside = cursor >= one.offset && cursor < one.end_offset();
+		if (is_word && (inside || one.end_offset() == cursor)) {
+			push(buffer.substr(one.offset, cursor - one.offset));
+			return;
+		}
+		if (inside)
+			return;  // an operator or a comment: nothing here is a word
+		if (starts_a_command(one.kind)) {
+			arena.clear();
+			bounds.clear();
+			at_command_start = true;
+			expecting_redirect_target = false;
+		} else if (is_redirection(one.kind) || syntax::is_io_prefix(one.kind)) {
+			expecting_redirect_target = is_redirection(one.kind);
+		} else if (is_word) {
+			const std::string_view text = buffer.substr(one.offset, one.length);
+			if (expecting_redirect_target) {
+				expecting_redirect_target = false;
+			} else if (at_command_start && (is_assignment(text) || opens_a_command(text))) {
+				// before the command: not one of its words
+			} else {
+				at_command_start = false;
+				push(text);
+			}
+		}
+		if (one.end_offset() >= cursor)
+			break;
+	}
+	push(std::string_view{});  // a fresh word begins at the cursor
+}
+
+completion_context context_for(std::span<const std::string_view> words,
+                               std::size_t current) noexcept {
+	if (current >= words.size())
+		return completion_context::argument;
+	if (current == 0)
+		return completion_context::command;
+	const std::string_view word = words[current];
+	if (!word.empty() && word.front() == '-')
+		return completion_context::option;
+	const std::string_view before = words[current - 1];
+	if (before.size() > 1 && before.front() == '-' && before != "--")
+		return completion_context::option_value;
+	return completion_context::argument;
+}
+
+// WHAT A PROVIDER WRITES INTO: rows in the completer's staging arena, plus
+// which of the generic walks it asked for. `ask` runs the registry once;
+// `emit` turns the rows into candidates under one matcher stage, and runs the
+// walks under the same stage - so a provider is called once per Tab however
+// many stages the matcher needs.
+class completer_sink final : public provider_sink {
+public:
+	completer_sink(const shell_completer& owner, const token_under_cursor& found,
+	               completion_result& into) noexcept
+		: _owner(owner), _found(found), _into(into) {}
+
+	bool ask(std::string_view buffer, std::size_t cursor) {
+		const shell_completer& o = _owner;
+		o._staged.clear();
+		o._staged_text.clear();
+		o._cdpath.clear();
+		o._cdpath_bounds.clear();
+		command_words(buffer, cursor, o._word_arena, o._word_bounds);
+		o._words.clear();
+		for (std::size_t i = 0; i + 1 < o._word_bounds.size(); i += 2)
+			o._words.push_back(std::string_view{o._word_arena.data() + o._word_bounds[i],
+			                                    o._word_bounds[i + 1]});
+		// A word with nothing before it is a command name: `./scr<Tab>` is a
+		// path in command position, and no provider owns it.
+		if (o._words.size() < 2)
+			return false;
+		_directory.clear();
+		unquote_into(_found.directory, _directory);
+
+		provider_request request;
+		request.words = std::span<const std::string_view>{o._words.data(), o._words.size()};
+		request.current = o._words.size() - 1;
+		request.prefix = o._words.back();
+		request.context = context_for(request.words, request.current);
+		request.knowledge = o._knowledge;
+		provider_source source = provider_source::none;
+		if (!o._providers->dispatch(request, *this, source))
+			return false;
+		_into.source = source;
+		return true;
+	}
+
+	void emit(const shell_completer::gather_pass& pass) {
+		const shell_completer& o = _owner;
+		for (const shell_completer::staged_candidate& row : o._staged) {
+			const std::string_view label{o._staged_text.data() + row.label_at, row.label_length};
+			if (!row.replacement && !pass.match(label))
+				continue;
+			candidate one;
+			one.kind = row.kind;
+			one.origin = row.origin;
+			if (needs_quoting(label))
+				quote_into(label, one.text);
+			else
+				one.text.assign(label);
+			std::size_t length = row.description_length;
+			if (one.set_description(_into.descriptions.size(), length))
+				_into.descriptions.append(
+					std::string_view{o._staged_text.data() + row.description_at, length});
+			_into.candidates.push_back(std::move(one));
+		}
+		if (_want_files || _want_directories)
+			o.gather_paths(_found.directory, pass, _into.candidates, !_want_files);
+		for (std::size_t i = 0; i + 1 < o._cdpath_bounds.size(); i += 2)
+			o.gather_paths(_found.directory, pass, _into.candidates, true,
+			               std::string_view{o._cdpath.data() + o._cdpath_bounds[i],
+			                                o._cdpath_bounds[i + 1]});
+		if (_want_commands) {
+			tl::vector<tl::small_string> names;
+			o.gather_commands(pass, _into.candidates, names);
+		}
+	}
+
+	void add(std::string_view label, leshper::pager_kind kind, std::string_view description,
+	         leshper::pager_origin origin) override {
+		// THE WORD'S DIRECTORY IS NOT REPLACED: the candidates replace the
+		// component after the last `/` (completion.h), so a label must carry
+		// that directory to be offered, and is offered without it.
+		if (!_directory.empty()) {
+			if (label.size() <= _directory.size()
+			    || label.substr(0, _directory.size()) != std::string_view{_directory})
+				return;
+			label.remove_prefix(_directory.size());
+		}
+		stage(label, kind, description, origin, false);
+	}
+
+	void add_replacement(std::string_view label, leshper::pager_kind kind,
+	                     std::string_view description) override {
+		stage(label, kind, description, leshper::pager_origin::none, true);
+	}
+
+	void files() override { _want_files = true; }
+	void directories() override { _want_directories = true; }
+	void commands() override { _want_commands = true; }
+
+	void directories_in(std::string_view base) override {
+		if (base.empty())
+			return;
+		const shell_completer& o = _owner;
+		o._cdpath_bounds.push_back(static_cast<std::uint32_t>(o._cdpath.size()));
+		o._cdpath_bounds.push_back(static_cast<std::uint32_t>(base.size()));
+		o._cdpath.append(base);
+	}
+
+	void delegate(const provider_request& request, std::size_t from) override {
+		if (from >= request.words.size() || from > request.current || _depth >= 4) {
+			files();
+			return;
+		}
+		provider_request inner = request;
+		inner.words = request.words.subspan(from);
+		inner.current = request.current - from;
+		inner.context = context_for(inner.words, inner.current);
+		if (inner.current == 0) {
+			commands();
+			return;
+		}
+		++_depth;
+		provider_source source = provider_source::none;
+		const bool answered = _owner._providers->dispatch(inner, *this, source);
+		--_depth;
+		if (!answered)
+			files();
+	}
+
+	[[nodiscard]] lesh_registry* editor_registry() const noexcept override {
+		return _owner._providers->editor_registry();
+	}
+
+private:
+	void stage(std::string_view label, leshper::pager_kind kind, std::string_view description,
+	           leshper::pager_origin origin, bool replacement) {
+		if (label.empty())
+			return;
+		const shell_completer& o = _owner;
+		shell_completer::staged_candidate row;
+		row.label_at = static_cast<std::uint32_t>(o._staged_text.size());
+		row.label_length = static_cast<std::uint32_t>(label.size());
+		o._staged_text.append(label);
+		description = clip_description(description);
+		row.description_at = static_cast<std::uint32_t>(o._staged_text.size());
+		row.description_length = static_cast<std::uint16_t>(description.size());
+		o._staged_text.append(description);
+		row.kind = kind;
+		row.origin = static_cast<std::uint8_t>(origin);
+		row.replacement = replacement;
+		o._staged.push_back(row);
+	}
+
+	const shell_completer& _owner;
+	const token_under_cursor& _found;
+	completion_result& _into;
+	tl::small_string _directory;
+	bool _want_files = false;
+	bool _want_directories = false;
+	bool _want_commands = false;
+	std::uint8_t _depth = 0;
+};
 
 // ---------------------------------------------------------------------------
 // The completer
@@ -721,6 +982,18 @@ void shell_completer::complete(const completion_query& query, completion_result&
 	pass.match.fold_case = folds_case(settings.match_case, typed);
 	pass.groups = settings.groups;
 
+	// THE PROVIDER REGISTRY (#308): an argument - and only an argument - asks
+	// the command's providers first, ONCE, before any matching. What they put
+	// into the sink is filtered below by the same stages as everything else.
+	// A command name, a variable and a redirection's target never get here, and
+	// pay nothing: not the sink, not the word split.
+	std::optional<completer_sink> sink;
+	bool answered = false;
+	if (_providers != nullptr && found.source == completion_source::path && !found.redirect_target) {
+		sink.emplace(*this, found, into);
+		answered = sink->ask(query.buffer, cursor);
+	}
+
 	// PREFIX FIRST, AND THE FALLBACKS ONLY WHEN IT FOUND NOTHING (#371): fish's
 	// order - names that contain what was typed, then names that contain its
 	// letters in order. A Tab whose prefix matches pays for none of it.
@@ -729,6 +1002,10 @@ void shell_completer::complete(const completion_query& query, completion_result&
 	const std::size_t passes = settings.fuzzy && !typed.empty() ? 3 : 1;
 	for (std::size_t at = 0; at < passes && into.candidates.empty(); ++at) {
 		pass.match.stage = stages[at];
+		if (answered) {
+			sink->emit(pass);
+			continue;
+		}
 		switch (found.source) {
 			case completion_source::command:
 				gather_commands(pass, into.candidates, names);
@@ -835,14 +1112,23 @@ void shell_completer::gather_commands(const gather_pass& pass, tl::vector<candid
 }
 
 void shell_completer::gather_paths(std::string_view directory, const gather_pass& pass,
-                                   tl::vector<candidate>& out) const {
+                                   tl::vector<candidate>& out, bool dirs_only,
+                                   std::string_view base) const {
 	tl::small_string unquoted_directory;
 	unquote_into(directory, unquoted_directory);
-	const tl::small_string where = expand_tilde_for_listing(_knowledge, unquoted_directory);
+	tl::small_string where = expand_tilde_for_listing(_knowledge, unquoted_directory);
 	if (where.empty() && !unquoted_directory.empty())
 		return;  // `~user/`, or a `$HOME` that is not set: nothing to walk
+	// CDPATH's base (#308): a relative directory read from under it.
+	if (!base.empty() && (where.empty() || where.front() != '/')) {
+		tl::small_string joined{base};
+		if (joined.back() != '/')
+			joined.push_back('/');
+		joined.append(where);
+		where = std::move(joined);
+	}
 	if (_cache != nullptr) {
-		gather_cached_paths(where, pass, out);
+		gather_cached_paths(where, pass, out, dirs_only);
 		return;
 	}
 
@@ -855,6 +1141,8 @@ void shell_completer::gather_paths(std::string_view directory, const gather_pass
 	const bool wants_hidden = !typed.empty() && typed.front() == '.';
 	for (const directory_reader::entry& one : entries) {
 		if (!wants_hidden && !one.name.empty() && one.name.front() == '.')
+			continue;
+		if (dirs_only && !one.directory)
 			continue;
 		if (!pass.match(one.name))
 			continue;
@@ -947,7 +1235,7 @@ void shell_completer::gather_cached_commands(const gather_pass& pass,
 }
 
 void shell_completer::gather_cached_paths(std::string_view where, const gather_pass& pass,
-                                          tl::vector<candidate>& out) const {
+                                          tl::vector<candidate>& out, bool dirs_only) const {
 	const directory_listing* listing = _cache->listing(where);
 	if (listing == nullptr)
 		return;
@@ -958,6 +1246,8 @@ void shell_completer::gather_cached_paths(std::string_view where, const gather_p
 		if (!wants_hidden && name.front() == '.')
 			return;
 		const std::uint8_t kind = listing->kind_of(one);
+		if (dirs_only && (kind & entry_directory) == 0)
+			return;
 		const leshper::pager_kind as = (kind & entry_directory) != 0 ? leshper::pager_kind::directory
 			: (kind & entry_symlink) != 0                           ? leshper::pager_kind::symlink
 			: (kind & entry_executable) != 0                        ? leshper::pager_kind::executable

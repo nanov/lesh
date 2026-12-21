@@ -276,7 +276,7 @@ struct completion_candidates {
 	// menu but the popup - which `lesh_completion_spans` answers NOTFOUND.
 	const panel_span* spans = nullptr;
 	// The candidates' descriptions (#308, #381), each candidate's
-	// `description_at` / `description_length` a run of it. Null when the
+	// packed `description` a run of it. Null when the
 	// completer recorded none, which `lesh_completion_description` answers
 	// NOTFOUND.
 	const char* descriptions = nullptr;

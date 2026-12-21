@@ -55,6 +55,7 @@
 // `directory_cache` (`ui/directory_cache.h`): the `$PATH` directories and the
 // directories Tab lists, kept until a file watch says their entries changed.
 
+#include "ui/completion_provider.h"
 #include "ui/shell_knowledge.h"
 #include "leshtl/heap.h"
 #include "leshper/state.h"
@@ -117,9 +118,13 @@ struct completion_result {
 	tl::vector<leshper::panel_span> spans;
 	bool has_spans = false;
 
-	// THE DESCRIPTIONS (#308, #381), each candidate's `description_at` /
-	// `description_length` a run of this arena. Empty when no source gave one.
+	// THE DESCRIPTIONS (#308), each candidate's packed `description` a run of
+	// this arena. Empty when no provider
+	// described anything - every Tab the registry does not answer.
 	tl::small_string descriptions;
+
+	// Which tier answered (#308); `none` for the trio.
+	provider_source source = provider_source::none;
 
 	void clear() noexcept {
 		replace_from = 0;
@@ -128,6 +133,7 @@ struct completion_result {
 		spans.clear();
 		has_spans = false;
 		descriptions.clear();
+		source = provider_source::none;
 	}
 };
 
@@ -266,7 +272,13 @@ public:
 
 	void complete(const completion_query& query, completion_result& into) const override;
 
+	// THE PROVIDER REGISTRY (#308), borrowed; null - every completer a test or
+	// the bench builds without one - is the v1 trio exactly, at exactly its
+	// cost. With one, an argument's command is looked up once per Tab.
+	void set_providers(provider_registry* providers) noexcept { _providers = providers; }
+
 private:
+	friend class completer_sink;
 	// What one pass over the sources asks: the name test, and whether the
 	// candidates carry their group.
 	struct gather_pass {
@@ -281,16 +293,43 @@ private:
 	// The three tables plus the `$PATH` walk.
 	void gather_commands(const gather_pass& pass, tl::vector<candidate>& out,
 	                     tl::vector<tl::small_string>& scratch) const;
+	// `dirs_only` keeps the directories (#308's `cd`); a non-empty `base` is
+	// where a relative `directory` is read from instead of the working
+	// directory (CDPATH).
 	void gather_paths(std::string_view directory, const gather_pass& pass,
-	                  tl::vector<candidate>& out) const;
+	                  tl::vector<candidate>& out, bool dirs_only = false,
+	                  std::string_view base = {}) const;
 
 	void gather_cached_commands(const gather_pass& pass, tl::vector<candidate>& out) const;
 	void gather_cached_paths(std::string_view where, const gather_pass& pass,
-	                         tl::vector<candidate>& out) const;
+	                         tl::vector<candidate>& out, bool dirs_only) const;
 
 	const shell_knowledge* _knowledge;
 	const directory_reader* _directories;
 	directory_cache* _cache = nullptr;
+	provider_registry* _providers = nullptr;
+
+	// THE PROVIDERS' SCRATCH (#308), kept across Tabs at its high-water mark:
+	// the words of the command (an arena and its bounds), and what a provider
+	// put into the sink before the matcher ran (an arena and its rows). Mutable
+	// for `const complete`'s reason above - one thread, and what changes is
+	// capacity, never an answer.
+	struct staged_candidate {
+		std::uint32_t label_at = 0;
+		std::uint32_t label_length = 0;
+		std::uint32_t description_at = 0;
+		std::uint16_t description_length = 0;
+		leshper::pager_kind kind = leshper::pager_kind::word;
+		std::uint8_t origin = 0;
+		bool replacement = false;
+	};
+	mutable tl::small_string _word_arena;
+	mutable tl::vector<std::uint32_t> _word_bounds;
+	mutable tl::vector<std::string_view> _words;
+	mutable tl::small_string _staged_text;
+	mutable tl::vector<staged_candidate> _staged;
+	mutable tl::small_string _cdpath;
+	mutable tl::vector<std::uint32_t> _cdpath_bounds;
 };
 
 // ---------------------------------------------------------------------------
@@ -314,6 +353,9 @@ struct token_under_cursor {
 	// The directory part of a path token, AS TYPED - `~/`, `../`, `/usr/`, or
 	// empty. Empty for the other two sources.
 	std::string_view directory;
+	// A path that is a REDIRECTION's target (#308): files, whatever the
+	// command, so the provider registry is not asked.
+	bool redirect_target = false;
 };
 
 // C-6, and nothing above it: classify the token under `cursor` (#139, §6.9).
@@ -326,6 +368,19 @@ struct token_under_cursor {
 // parser instead would mean asking a half-typed line for a tree, and the answer
 // on `if [ -f x ]; then gre` is that there is no tree yet.
 [[nodiscard]] token_under_cursor classify_token(std::string_view buffer, std::size_t cursor);
+
+// THE WORDS OF THE COMMAND UNDER THE CURSOR (#308), for the provider registry:
+// the simple command's words up to the cursor, unquoted into `arena` and
+// recorded as (offset, length) pairs in `bounds`, the last pair the word being
+// typed (empty when a fresh word begins). Leading assignments, redirections
+// and their targets, and the reserved words that open a command (`if`,
+// `then`, `do`...) are not words. The same lex as `classify_token`.
+void command_words(std::string_view buffer, std::size_t cursor, tl::small_string& arena,
+                   tl::vector<std::uint32_t>& bounds);
+
+// The context a provider is told (#308), from the words alone.
+[[nodiscard]] completion_context context_for(std::span<const std::string_view> words,
+                                             std::size_t current) noexcept;
 
 // True when `text` contains a byte the shell would not read back literally, or
 // a control byte.
