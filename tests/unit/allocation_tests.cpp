@@ -1226,6 +1226,26 @@ TEST_F(AllocationTest, ARepaintThatChangesTheFrameAllocatesNothingOnceWarm) {
 		 [](leshper::state& s, int i) {
 			 s.pager.selected = static_cast<std::size_t>(i) % s.pager.candidates.size();
 		 }},
+		{"Ctrl-R picker",
+		 [](leshper::state& s) {
+			 set_buffer(s, "draft");
+			 leshper::picker_state& picker = s.picker;
+			 picker.active = true;
+			 picker.label = "global";
+			 picker.query = "git";
+			 picker.cursor = 3;
+			 for (const char* one : {"git status --short", "git log\n--oneline", "git\tdiff",
+			                         "git commit -m 'a message long enough to clip'"}) {
+				 picker.rows.push_back({one, static_cast<std::uint32_t>(picker.spans.size()), 1});
+				 picker.spans.push_back({0, 3});
+			 }
+			 picker.row_count = picker.rows.size();
+			 picker.total = 40;
+		 },
+		 [](leshper::state& s, int i) {
+			 s.picker.selected = static_cast<std::size_t>(i) % s.picker.row_count;
+			 s.picker.cursor = static_cast<std::size_t>(i) % 4;
+		 }},
 		{"autosuggestion",
 		 [](leshper::state& s) {
 			 set_buffer(s, "git com");
