@@ -447,7 +447,10 @@ struct panel_config {
 // Components: a tree stored as a flat node array.
 // ===========================================================================
 
-enum class panel_component : std::uint8_t { box, list, text, input };
+// `tabs` is the view strip on a row of its own (the history panel's
+// `Search | Inspect`, ADR-0023 step 5); the `tabs` slot draws the same strip
+// in a header or footer.
+enum class panel_component : std::uint8_t { box, list, text, input, tabs };
 enum class box_axis : std::uint8_t { vertical, horizontal, stack };
 enum class panel_formatter : std::uint8_t { text, duration, age, count, path };
 
@@ -515,6 +518,11 @@ public:
 	// Appends a column to list `node`; refused (false) for a node that is not a
 	// list or whose columns would stop being contiguous.
 	bool add_column(std::uint16_t node, const panel_column& column);
+	// Which column an accept takes, on list `node`.
+	void set_value_column(std::uint16_t node, std::uint16_t column) noexcept {
+		if (node < _nodes.size())
+			_nodes[node].value_column = column;
+	}
 	// Empties the tree and keeps its storage, for a tree rebuilt every paint
 	// (the completion popup's, whose column widths follow its candidates).
 	void clear() noexcept {
@@ -542,6 +550,19 @@ struct panel_view_def {
 // Definitions: config time, on the registry.
 // ===========================================================================
 
+// ONE ACTION'S OPTION SET (ADR-0023 section 6, step 5): `history_search` and
+// `history_up` open the same panel with sets of their own. `builtin` is B9's
+// for the action, `own` what the user gave the action (`own_set` says which
+// options), and `resolved` the three layered - built-in, then the user's
+// defaults for the panel, then the action's own - which is what an open reads.
+struct panel_action_options {
+	tl::small_string action;
+	panel_options builtin;
+	panel_options own;
+	std::uint32_t own_set = 0;
+	panel_options resolved;
+};
+
 struct panel_definition {
 	tl::small_string name;
 	panel_config config;
@@ -552,8 +573,30 @@ struct panel_definition {
 	// action has a hint label.
 	tl::small_string hints;
 	// The option set an open gets when its action brings none of its own
-	// (ADR-0023 section 6).
+	// (ADR-0023 section 6): `builtin_options` under the user's defaults.
 	panel_options options;
+	panel_options builtin_options;
+	// The user's defaults for every action (`lesh.panels.history{...}`'s
+	// top level), the options `user_set` names.
+	panel_options user;
+	std::uint32_t user_set = 0;
+	tl::vector<panel_action_options> actions;
+
+	// The set `action` opens with: its own entry's, else `options`.
+	[[nodiscard]] const panel_options& options_for(std::string_view action) const noexcept {
+		for (const panel_action_options& one : actions)
+			if (std::string_view{one.action} == action)
+				return one.resolved;
+		return options;
+	}
+	[[nodiscard]] panel_action_options* action_entry(std::string_view action) noexcept {
+		for (panel_action_options& one : actions)
+			if (std::string_view{one.action} == action)
+				return &one;
+		return nullptr;
+	}
+	// `options` and every action's `resolved`, from the layers.
+	void resolve_options() noexcept;
 	// ROWS THROUGH THE PICKER'S LANE (#251): `want_picker`, one text per row,
 	// into `state::picker`, which is this panel's slot. The built-in `history`
 	// and `directories` panels, until their hosts answer `want_panel`.
@@ -569,6 +612,28 @@ void make_picker_panel(panel_definition& def);
 // That look under the default config: what a picker draws as when the layout
 // was handed no definition (a test's input, a state whose definition is gone).
 [[nodiscard]] const panel_definition& default_picker_panel();
+
+// THE HISTORY PANEL'S FULL LOOK (ADR-0023 step 5), for an option set that is
+// not Ctrl-R's plain list: `base`'s config and hints, then
+//   - a header row, the status on the left and, with `hints`, the key hints
+//     on the right;
+//   - with `tabs`, the `Search | Inspect` strip;
+//   - the list: `options.columns`, a `>` marker, numbers 1-9 with `numbers`,
+//     row 0 at the bottom with `reverse`;
+//   - with the query in the panel, a query row, `[ GLOBAL ] query`, nearest
+//     the list's row 0: under the list when reversed, over it otherwise.
+// View 1 (Inspect) keeps the header, the strip and the query row and puts a
+// text node where the list was. Config time for the layout: rebuilt only
+// when the options change, never per paint.
+void make_history_panel(panel_definition& def, const panel_definition& base,
+                        const panel_options& options);
+
+// The rows the history panel's chrome takes under `options` (header, strip,
+// query row): what a band's height adds to its list rows.
+[[nodiscard]] std::uint16_t history_chrome_rows(const panel_options& options) noexcept;
+
+// The theme scale for a duration column: under 1s, 10s, 1m, 5m, and past.
+inline constexpr std::array<std::int64_t, 4> duration_scale{1'000, 10'000, 60'000, 300'000};
 
 // The hint label an action carries (`exit`, `run`, ...), or empty.
 [[nodiscard]] std::string_view panel_action_hint(std::string_view action) noexcept;

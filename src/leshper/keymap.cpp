@@ -1041,7 +1041,17 @@ void keymap_registry::install_defaults() {
 	// A COPY of `picker`, made here, so the history panel starts with every
 	// key Ctrl-R had and a binding added to it later does not reach `zi`,
 	// which keeps `picker`.
-	(void)create(history, picker);
+	keymap* history_map = create(history, picker);
+	// ADR-0023 step 5: Ctrl-O shows the next view (Search, Inspect), and
+	// Alt-1..9 take the numbered row (B12) - only in this layer, so only
+	// while the panel is focused, and a set without numbers refuses them.
+	if (history_map != nullptr) {
+		bind_notation(*history_map, "<C-o>", "panel_view_next");
+		constexpr std::string_view digits[] = {"<M-1>", "<M-2>", "<M-3>", "<M-4>", "<M-5>",
+		                                       "<M-6>", "<M-7>", "<M-8>", "<M-9>"};
+		for (const std::string_view one : digits)
+			bind_notation(*history_map, one, "panel_pick");
+	}
 }
 
 // ---------------------------------------------------------------------------

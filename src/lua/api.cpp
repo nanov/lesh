@@ -938,6 +938,151 @@ int api_complete_get(lua_State* L) {
 	return 1;
 }
 
+
+// --- The panels' option sets (ADR-0023 step 5, #381) -------------------------
+//
+// `panel_set(name, entries)` -> nil, or the index of the first bad entry and
+// why: "panel" (no such panel), "action" (one the panel has no set for),
+// "name" (no such option or role), "type" (a value the prelude could not
+// spell) or "value" (one the option does not take). Each entry is
+// `{action, option, value}` - action "" for the panel's defaults, "styles" as
+// the action for a role's pen - with every value already a string; the
+// prelude flattens `lesh.panels.history{...}` into this list.
+//
+// THE THREE PHASES (#361): check every entry with the pure checks; save the
+// panel's token (ADR-0024 section 6) for a reload's undo and apply, neither
+// of which raises; push nil. No registry (a script, `lesh --check`) checks
+// names and values and applies nothing.
+
+constexpr std::string_view kStylesAction = "styles";
+
+int api_panel_set(lua_State* L) {
+	size_t panel_len = 0;
+	const char* const panel_name = luaL_checklstring(L, 1, &panel_len);
+	luaL_checktype(L, 2, LUA_TTABLE);
+	lua_settop(L, 2);
+	lesh_registry* const reg = registry_of(L);
+	uint32_t panel = 0;
+	if (reg != nullptr && lesh_panel_id(reg, panel_name, panel_len, &panel) != LESH_OK) {
+		lua_pushinteger(L, 0);
+		lua_pushliteral(L, "panel");
+		return 2;
+	}
+	const auto bad = [L](lua_Integer at, const char* why) {
+		lua_pushinteger(L, at);
+		lua_pushstring(L, why);
+		return 2;
+	};
+	const auto field = [L](int index, const char*& bytes, size_t& length) {
+		lua_rawgeti(L, -1, index);
+		const bool ok = lua_type(L, -1) == LUA_TSTRING;
+		bytes = ok ? lua_tolstring(L, -1, &length) : nullptr;
+		if (!ok)
+			length = 0;
+		lua_pop(L, 1);   // the string stays alive: the entry table holds it
+		return ok;
+	};
+	const lua_Integer count = static_cast<lua_Integer>(lua_objlen(L, 2));
+
+	// Phase 1: read and check.
+	for (lua_Integer i = 1; i <= count; ++i) {
+		lua_rawgeti(L, 2, static_cast<int>(i));
+		if (lua_type(L, -1) != LUA_TTABLE)
+			return bad(i, "type");
+		const char* action = nullptr;
+		const char* name = nullptr;
+		const char* value = nullptr;
+		size_t action_len = 0, name_len = 0, value_len = 0;
+		if (!field(1, action, action_len))
+			return bad(i, "action");
+		if (!field(2, name, name_len))
+			return bad(i, "name");
+		const bool spelled = field(3, value, value_len);
+		lua_pop(L, 1);
+		if (std::string_view{action, action_len} == kStylesAction) {
+			if (!spelled)
+				return bad(i, "type");
+			const int32_t rc = lesh_panel_style_check(name, name_len, value, value_len);
+			if (rc == LESH_ERR_NOTFOUND)
+				return bad(i, "name");
+			if (rc != LESH_OK)
+				return bad(i, "value");
+			continue;
+		}
+		uint32_t which = 0;
+		const int32_t rc = lesh_panel_option_check(reg, panel, action, action_len, name, name_len,
+		                                           spelled ? value : "", spelled ? value_len : 0, &which);
+		if (rc == LESH_ERR_NOTFOUND)
+			return bad(i, which == 1 ? "action" : "name");
+		if (!spelled)
+			return bad(i, "type");
+		if (rc != LESH_OK)
+			return bad(i, "value");
+	}
+
+	// Phase 2: apply. Nothing below raises.
+	if (reg != nullptr) {
+		uint64_t token = 0;
+		if (lesh_panel_save(reg, panel, &token) == LESH_OK) {
+			if (journal* const j = journal_of(L); j != nullptr) {
+				j->undo([reg, token] { (void)lesh_panel_restore(reg, token); });
+				j->done([reg, token] { (void)lesh_panel_discard(reg, token); });
+			} else {
+				(void)lesh_panel_discard(reg, token);
+			}
+		}
+		for (lua_Integer i = 1; i <= count; ++i) {
+			lua_rawgeti(L, 2, static_cast<int>(i));
+			const char* action = nullptr;
+			const char* name = nullptr;
+			const char* value = nullptr;
+			size_t action_len = 0, name_len = 0, value_len = 0;
+			(void)field(1, action, action_len);
+			(void)field(2, name, name_len);
+			(void)field(3, value, value_len);
+			if (std::string_view{action, action_len} == kStylesAction)
+				(void)lesh_panel_style_set(reg, panel, name, name_len, value, value_len);
+			else
+				(void)lesh_panel_option_set(reg, panel, action, action_len, name, name_len, value,
+				                            value_len);
+			lua_pop(L, 1);
+		}
+	}
+
+	// Phase 3: answer.
+	lua_pushnil(L);
+	return 1;
+}
+
+// `panel_get(name, action, option)` -> the value as its option spells it, or
+// nil and "panel", "action" or "name". Without a registry: nil and "panel".
+int api_panel_get(lua_State* L) {
+	size_t panel_len = 0, action_len = 0, name_len = 0;
+	const char* const panel_name = luaL_checklstring(L, 1, &panel_len);
+	const char* const action = luaL_checklstring(L, 2, &action_len);
+	const char* const name = luaL_checklstring(L, 3, &name_len);
+	lesh_registry* const reg = registry_of(L);
+	uint32_t panel = 0;
+	if (reg == nullptr || lesh_panel_id(reg, panel_name, panel_len, &panel) != LESH_OK) {
+		lua_pushnil(L);
+		lua_pushliteral(L, "panel");
+		return 2;
+	}
+	char value[64];
+	size_t length = 0;
+	const int32_t rc =
+		lesh_panel_option_get(reg, panel, action, action_len, name, name_len, value, sizeof value, &length);
+	if (rc != LESH_OK || length > sizeof value) {
+		lua_pushnil(L);
+		uint32_t which = 0;
+		(void)lesh_panel_option_check(reg, panel, action, action_len, "height", 6, "1", 1, &which);
+		lua_pushstring(L, which == 1 ? "action" : "name");
+		return 2;
+	}
+	lua_pushlstring(L, value, length);
+	return 1;
+}
+
 // --- The word characters (#375) ----------------------------------------------
 //
 // `wordchars_set(text)` -> nil, or why not: "type" (not a string) or "value"
@@ -1922,6 +2067,8 @@ constexpr luaL_Reg kVerbs[] = {
 	{"style_check", api_style_check},
 	{"complete_set", api_complete_set},
 	{"complete_get", api_complete_get},
+	{"panel_set", api_panel_set},
+	{"panel_get", api_panel_get},
 	{"wordchars_set", api_wordchars_set},
 	{"wordchars_get", api_wordchars_get},
 	{"banner", api_banner},

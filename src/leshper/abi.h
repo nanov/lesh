@@ -1084,6 +1084,72 @@ int32_t lesh_panel_status(lesh_editor* editor, int32_t* open_out, uint32_t* pane
 int32_t lesh_panel_selected(lesh_editor* editor, uint32_t column, char* out, size_t capacity,
                             size_t* length_out);
 
+/* --- Option sets (ADR-0023 section 6, step 5) ----------------------------- */
+/*                                                                            */
+/* An action opens a panel with an option set of its own: `history_search`   */
+/* (Ctrl-R) and `history_up` open `history` with different ones. A set is     */
+/* three layers: the built-in set for the action (B9), the user's defaults    */
+/* for the panel (action ""), and the user's set for the action, each option  */
+/* taken from the last layer that names it. The options, as names and values: */
+/*                                                                            */
+/*   height      rows of list, 1-1000                                         */
+/*   max_height  the band's ceiling: cells (2-1000) or a fraction `0.5`       */
+/*   placement   below | above                                                */
+/*   input       line | panel        where the query is typed (B7)            */
+/*   filter      global | session | directory                                 */
+/*   query       empty | line | prefix   what the query starts as             */
+/*   columns     duration,age,exit,cwd,command (any order, each once)         */
+/*   reverse, numbers, hints, tabs   true | false                             */
+/* ------------------------------------------------------------------------- */
+
+/* The id of the panel named `name`. LESH_ERR_NOTFOUND for none. */
+int32_t lesh_panel_id(lesh_registry* registry, const char* name, size_t name_length,
+                      uint32_t* id_out);
+
+/* Opens `panel` with `action`'s option set, its query from the line as the set
+ * says (`query`). Otherwise `lesh_panel_open`. */
+int32_t lesh_panel_open_as(lesh_editor* editor, uint32_t panel, const char* action,
+                           size_t action_length);
+
+/* Whether `name = value` is an option it takes: LESH_OK, LESH_ERR_NOTFOUND for
+ * no such option, LESH_ERR_INVAL for a value it does not take. With a registry,
+ * an `action` the panel has no option set for is LESH_ERR_NOTFOUND too
+ * (`*which_out` 1 then, else 0); without one only the name and value are
+ * checked. Writes nothing. */
+int32_t lesh_panel_option_check(lesh_registry* registry, uint32_t panel, const char* action,
+                                size_t action_length, const char* name, size_t name_length,
+                                const char* value, size_t value_length, uint32_t* which_out);
+
+/* Sets option `name` in `action`'s layer of `panel` (action "" is the user's
+ * defaults for every action) and re-resolves the panel's sets. An open panel
+ * keeps the set it opened with. Errors as `lesh_panel_option_check`'s. */
+int32_t lesh_panel_option_set(lesh_registry* registry, uint32_t panel, const char* action,
+                              size_t action_length, const char* name, size_t name_length,
+                              const char* value, size_t value_length);
+
+/* Option `name` of the set `action` opens with (action "": the default set),
+ * copied out under `lesh_buffer_get`'s protocol. */
+int32_t lesh_panel_option_get(lesh_registry* registry, uint32_t panel, const char* action,
+                              size_t action_length, const char* name, size_t name_length,
+                              char* out, size_t capacity, size_t* length_out);
+
+/* A panel's own pen for theme role `role` (`panel.scale.1`, `panel.marker`,
+ * ...; Neovim's `winhighlight`), from a style spec in the theme grammar; an
+ * empty spec is the theme's again. LESH_ERR_NOTFOUND for no such role,
+ * LESH_ERR_INVAL for a spec that does not parse. `check` writes nothing and
+ * takes no registry. */
+int32_t lesh_panel_style_check(const char* role, size_t role_length, const char* spec,
+                               size_t spec_length);
+int32_t lesh_panel_style_set(lesh_registry* registry, uint32_t panel, const char* role,
+                             size_t role_length, const char* spec, size_t spec_length);
+
+/* ADR-0024 section 6's reload token: `save` remembers the user's layers of
+ * `panel` and its own pens, `restore` puts them back and ends the token,
+ * `discard` ends it. */
+int32_t lesh_panel_save(lesh_registry* registry, uint32_t panel, uint64_t* token_out);
+int32_t lesh_panel_restore(lesh_registry* registry, uint64_t token);
+int32_t lesh_panel_discard(lesh_registry* registry, uint64_t token);
+
 /* ------------------------------------------------------------------------- */
 /* Modes and the keymap stack (#117 decision 5, #119)                         */
 /*                                                                            */

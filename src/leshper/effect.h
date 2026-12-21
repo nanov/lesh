@@ -262,6 +262,10 @@ struct want_picker {
 	bool fresh = false;
 	bool closing = false;
 	bool accepted = false;
+	// Which `picker_facts` the rows should carry (the `picker_facts_*` bits,
+	// event.h);
+	// 0, Ctrl-R's plain list, asks for none.
+	std::uint32_t facts = 0;
 };
 
 // Ask the HOST for a window of a PANEL's rows (ADR-0023, #381): `want_picker`

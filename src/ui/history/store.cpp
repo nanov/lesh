@@ -320,6 +320,7 @@ struct store::log_tier {
 		std::uint64_t when = 0;
 		std::uint64_t session_id = 0;
 		std::int32_t exit_code = 0;
+		std::int64_t duration_ms = -1;
 	};
 	tl::vector<row> rows;
 	tl::stable_bytes bytes;
@@ -660,6 +661,7 @@ bool store::read_log_tail() {
 				.when = one.when,
 				.session_id = one.session_id,
 				.exit_code = one.exit_code,
+				.duration_ms = one.duration_ms,
 			});
 			grew = true;
 		});
@@ -851,7 +853,7 @@ bool store::replace_pending(std::string_view cmd) {
 	return true;
 }
 
-void store::resolve_pending(std::int32_t exit_code) {
+void store::resolve_pending(std::int32_t exit_code, std::int64_t duration_ms) {
 	// The pending item is always the back: `add` puts it there and nothing adds
 	// behind it. Nothing pending is not an error - a cancelled line never
 	// reached `add`, and a second call has nothing left to do.
@@ -865,6 +867,7 @@ void store::resolve_pending(std::int32_t exit_code) {
 	own_row& resolved = _rows[_new_items.back()];
 	resolved.pending = false;
 	resolved.exit_code = exit_code;
+	resolved.duration_ms = duration_ms;
 	resolved.born = next_generation();
 
 	// THIS IS THE POINT THAT APPENDS THE FRAME (ADR-0010 §Recording). Before the
@@ -977,6 +980,7 @@ bool store::flush() {
 					.cwd = as_bytes(one.cwd),
 					.exit_code = one.exit_code,
 					.session_id = one.session_id,
+					.duration_ms = one.duration_ms,
 				};
 				if (_appender.append(write_fd, framed) != append_status::ok) {
 					// A full disk, or a frame that will not fit a u32 length.
@@ -1082,6 +1086,7 @@ vacuum_result store::vacuum_now(std::span<const record> imported) {
 			.cwd = as_bytes(one.cwd),
 			.exit_code = one.exit_code,
 			.session_id = one.session_id,
+			.duration_ms = one.duration_ms,
 		});
 	}
 
@@ -1314,6 +1319,7 @@ struct store::walker {
 						.cwd = as_bytes(one.cwd),
 						.exit_code = one.exit_code,
 						.session_id = one.session_id,
+						.duration_ms = one.duration_ms,
 					};
 					out.from = merged_entry::origin::log;
 					return true;
@@ -1361,6 +1367,7 @@ private:
 			.cwd = as_bytes(one.cwd),
 			.exit_code = one.exit_code,
 			.session_id = one.session_id,
+			.duration_ms = one.duration_ms,
 		};
 		out.from = merged_entry::origin::session;
 		return true;
@@ -1424,6 +1431,9 @@ public:
 		entry.text = as_text(_scratch.what.cmd);
 		entry.cwd = as_text(_scratch.what.cwd);
 		entry.own = _scratch.from == merged_entry::origin::session;
+		entry.when = _scratch.what.when;
+		entry.exit_code = _scratch.what.exit_code;
+		entry.duration_ms = _scratch.what.duration_ms;
 		return true;
 	}
 
@@ -1458,7 +1468,7 @@ std::uint64_t store::own_since(std::uint64_t from,
 		// A row merged into a newer one is dead; the newer one is further on.
 		if (one.born > generation || one.dead <= generation || one.archived <= generation)
 			continue;
-		fn(history_cursor::item{one.cmd, one.cwd, true});
+		fn(history_cursor::item{one.cmd, one.cwd, true, one.when, one.exit_code, one.duration_ms});
 	}
 	return end < from ? from : end;
 }

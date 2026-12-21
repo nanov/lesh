@@ -1,5 +1,6 @@
 #include "leshper/abi.h"
 #include "leshper/keymap.h"
+#include "leshper/panel.h"
 #include "leshper/registry.h"
 #include "leshper/state.h"
 #include "lua/callbacks.h"
@@ -230,6 +231,26 @@ TEST_F(LuaReload, ARaiseReportsFileAndLineAndKeepsTheShellTables) {
 	EXPECT_EQ(alias("gs"), "<none>");
 	EXPECT_EQ(var("LESH_COLOR_SUGGESTION"), "240");
 	EXPECT_EQ(lua.config_generation(), 1u);
+}
+
+TEST_F(LuaReload, ARaiseKeepsThePanelsOptionSets) {
+	// ADR-0024 section 6: `lesh.panels.history` saves a token before it writes,
+	// so a reload that raises puts the user's layers and pens back.
+	start("lesh.panels.history{ height = 15, actions = { history_up = { height = 25 } } }\n");
+	const lesh::leshper::panel_definition& def =
+		*registry().panels.find(LESH_PANEL_HISTORY);
+	EXPECT_EQ(reload("lesh.panels.history{ height = 40, actions = { history_up = { tabs = false } },"
+	                 " styles = { ['panel.scale.1'] = 'green' } }\n"
+	                 "error('late')\n"),
+	          2);
+	EXPECT_EQ(def.options_for("history_search").height, 15u);
+	EXPECT_EQ(def.options_for("history_up").height, 25u);
+	EXPECT_TRUE(def.options_for("history_up").tabs);
+	EXPECT_EQ(def.config.styles[static_cast<std::size_t>(lesh::leshper::panel_role::scale_1)], 0u);
+	EXPECT_TRUE(registry().panel_saves.empty()) << "the token is spent";
+	EXPECT_EQ(reload("lesh.panels.history{ height = 40 }\n"), 0);
+	EXPECT_EQ(def.options_for("history_search").height, 40u);
+	EXPECT_TRUE(registry().panel_saves.empty()) << "a commit discards it";
 }
 
 TEST_F(LuaReload, ARaiseKeepsKeymapsAndActions) {

@@ -792,6 +792,79 @@ picture as before:
   (`e` in `cafe` plus U+0301) now covers the whole cluster. The old renderer
   dropped the combining mark there.
 
+**As built in step 5** (amended). The full history panel, and the option
+sets that select it:
+
+- **Duration is recorded (B8).** `Record` gains `duration_ms: int64 = -1`,
+  appended at the end, so a record written before it reads as unknown and
+  today's writer with no duration writes the old bytes. The session passes
+  the `before_prompt` duration to `resolve_pending`. The history index keeps
+  12 bytes per entry beside its arrays: `when`, `exit_code` and the
+  duration, with `UINT32_MAX` for unknown. At 100,016 entries that is
+  1,572,864 of the index's 7,209,015 resident bytes (the capacity; 1.2 MB is
+  in use). The rows carry these facts only when the option set draws them,
+  so Ctrl-R's answer is unchanged.
+- **The option set is three layers**, resolved into one `panel_options`
+  per action: the action's built-in set (B9), the user's defaults for the
+  panel, then the action's own. The options are `height`, `max_height` (a
+  count of rows, or a fraction of the screen when 1 or less), `placement`
+  (`below`, `above`), `input` (`line`, `panel`), `filter` (`global`,
+  `session`, `directory`), `reverse`, `numbers`, `hints`, `tabs`, `query`
+  (`empty`, `line`, `prefix`) and `columns` (any of `duration`, `age`,
+  `exit`, `cwd`, `command`, none twice). The ABI sets them by name and
+  value: `lesh_panel_option_check` (pure), `lesh_panel_option_set`,
+  `lesh_panel_option_get`, and `lesh_panel_style_set` for a role's pen on
+  this panel. `lesh_panel_save`, `_restore` and `_discard` are the
+  reload's undo (ADR-0024 section 6). The step-4 refusal of the query in
+  the panel is gone.
+- **`history_up` is a second action on the one panel.** Its built-in set is
+  the owner's look: height 35 (clamped to the screen), the query in the
+  panel and starting as the line's prefix, reversed, numbered, hints and
+  tabs on, columns `duration,age,command`. It is unbound: Up stays the walk
+  (B1). `lesh.keymap.set("emacs", "up", "history_up")` binds it. Ctrl-R's
+  built-in set is still #251's plain list on the direct paint. With equal
+  options the two actions give equal state and equal cells (a test holds
+  this).
+- **The look is built from the options, not defined.** When a set is not
+  the plain list, the layout builds a scratch definition with
+  `make_history_panel`: a header with the status on the left and the key
+  hints on the right, a `Search | Inspect` strip, the list (columns, `>`
+  marker, numbers 1-9 counted from the input, newest at the bottom when
+  reversed) and the `[ GLOBAL ] query` row, which holds the terminal
+  cursor. The definition is kept until the options, the base or the hints
+  change, so a warm repaint allocates nothing (an `AllocationTest` holds
+  it). The duration column takes `panel.scale.1..5` at 1 s, 10 s, 1 min and
+  5 min; a non-zero exit takes `panel.scale.5`.
+- **Inspect is the panel's second view.** Ctrl-O shows the selected entry's
+  command, time (with its age), duration, exit status, directory, and
+  whether the session is this one or another.
+- **Keys.** The `history` keymap adds `<C-o>` → `panel_view_next` and
+  `<M-1>`..`<M-9>` → `panel_pick`. `panel_pick` is refused when the set
+  draws no numbers (B12). In a reversed list Up moves to the older row.
+  The header shows one key per hint label, preferring Enter, Esc and Tab.
+- **The Lua door is `lesh.panels.history{...}`**: the top level is the
+  defaults, `actions = { history_search = {...}, history_up = {...} }` each
+  action's own, and `styles` a role's pen for this panel (a `lesh.styles`
+  value or a spec). The prelude flattens the table to name and value
+  strings. `panel_set` checks every entry before it applies any, saves the
+  panel's token, then applies. A bad entry raises naming it at the
+  caller's line. `lesh.panels.get(panel, action, option)` reads a resolved
+  value back.
+- **The lane stays `want_picker`.** Moving the rows to `want_panel` would
+  give up three things the lane has and the panel lane does not yet: the
+  picker's answer cache; the plain list's
+  direct paint; and Ctrl-R's rows within 1% of base. The full look is a
+  scratch definition over the same `picker_state`, so nothing above the
+  layout needed to change. `want_panel` stays the lane for Lua-defined
+  panels.
+
+**Not built in step 5.** The duration thresholds are fixed rather than an
+option (the sketch's `duration_scale`). Placement `above` does not reserve
+rows the way B10's popup does. `header`/`footer` and `marker` are not
+options; the look's pieces are switched by `hints`, `tabs` and `input`.
+Inspect's session is only "this one" or "another"; the history has no
+session names to show.
+
 **Illustrative sketch only** (the field names are this ADR's proposal):
 
 ```lua

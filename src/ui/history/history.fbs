@@ -32,6 +32,11 @@ table Record {
 	cwd:        [ubyte];             // logical $PWD bytes at add time
 	exit_code:  int32;
 	session_id: uint64;              // low 64 bits of the session's uuidv7
+	// Appended by ADR-0023 B8 (#381): wall time from the command's start to its
+	// end, in milliseconds. -1 is UNKNOWN, and it is the default, so every
+	// record written before the field existed reads as unknown and costs no
+	// byte; a writer that never measured leaves it out the same way.
+	duration_ms: int64 = -1;
 }
 
 table HistoryFile { records: [Record]; }

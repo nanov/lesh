@@ -680,6 +680,37 @@ void bench_picker(std::string_view only) {
 			    type = !type;
 		    });
 	}
+	// `history_up` (ADR-0023 step 5): the full panel - columns, numbers, the
+	// strip, the query row - opened over `make` and closed, and Down/Up in it.
+	if (only.empty() || only == "hup") {
+		for (const std::string_view line : {std::string_view{}, std::string_view{"make"}}) {
+			bool open = true;
+			row(line.empty() ? "history_up open / Esc (+ render)"
+			                 : "history_up open over `make` / Esc",
+			    2000,
+			    [&](leshper::state& s) {
+				    leshper::apply_edit(s, leshper::position{}, s.buffer.end_position(), line);
+			    },
+			    [&](leshper::state& s) {
+				    if (open)
+					    (void)leshper::context_of(s).loop().invoke(s, "history_up",
+					                                               leshper::invocation{});
+				    else
+					    press(s, 0x1B);
+				    open = !open;
+			    });
+		}
+		bool down = true;
+		row("history_up Down/Up (+ render)", 20000,
+		    [](leshper::state& s) {
+			    (void)leshper::context_of(s).loop().invoke(s, "history_up", leshper::invocation{});
+		    },
+		    [&](leshper::state& s) {
+			    (void)leshper::step(s, leshper::event{leshper::key_event::of(
+				                           down ? leshper::named_key::up : leshper::named_key::down)});
+			    down = !down;
+		    });
+	}
 	if (only.empty() || only == "up")
 		row("first Up with text", 2000,
 		    [](leshper::state& s) {
@@ -1105,7 +1136,7 @@ int main(int argc, char** argv) {
 		bench_menu(argc > 2 ? std::string_view{argv[2]} : std::string_view{});
 		return 0;
 	}
-	// `lesh_bench picker [open|move|key|up]` runs the Ctrl-R and first-Up rows
+	// `lesh_bench picker [open|move|key|up|hup]` runs the Ctrl-R and first-Up rows
 	// alone (#381 step 4), one row for a process-wide instruction count.
 	if (argc > 1 && std::string_view{argv[1]} == "picker") {
 		bench_picker(argc > 2 ? std::string_view{argv[2]} : std::string_view{});

@@ -18,6 +18,7 @@
 #include "leshtl/small_string.h"
 #include "leshtl/vector.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <string_view>
@@ -36,11 +37,17 @@ struct panel_span {
 
 // One cell of a row: bytes the formatter already produced, a style id (0 is
 // the column's own pen) and a run of the window's span vector.
+//
+// `role` replaces the column's pen role for this cell (a `panel_role`, panel.h),
+// or `no_role` for the column's own: a duration's place on the theme scale is a
+// property of the value, not of the column (ADR-0023 step 5).
+inline constexpr std::uint8_t no_role = 0xFFu;
 struct panel_cell {
 	tl::small_string text;
 	std::uint32_t style_id = 0;
 	std::uint32_t first_span = 0;
 	std::uint32_t span_count = 0;
+	std::uint8_t role = no_role;
 };
 
 // One row: a run of the window's cells. `header` is a group's title row (the
@@ -62,12 +69,15 @@ struct panel_row {
 class panel_window {
 public:
 	tl::small_string label;   // the host's words for the filter
+	// The filter's short name, for an in-panel query's `[ GLOBAL ]`.
+	tl::small_string mode;
 	std::size_t first = 0;
 	std::size_t total = 0;
 	std::uint32_t filter = 0;
 
 	void begin() noexcept {
 		label.clear();
+		mode.clear();
 		first = 0;
 		total = 0;
 		_row_count = 0;
@@ -87,7 +97,7 @@ public:
 	}
 
 	// A cell on the last row; false (nothing added) before any row.
-	bool add_cell(std::string_view bytes, std::uint32_t style_id = 0) {
+	bool add_cell(std::string_view bytes, std::uint32_t style_id = 0, std::uint8_t role = no_role) {
 		if (_row_count == 0)
 			return false;
 		if (_cell_count == _cells.size())
@@ -95,6 +105,7 @@ public:
 		panel_cell& cell = _cells[_cell_count++];
 		cell.text.assign(bytes);
 		cell.style_id = style_id;
+		cell.role = role;
 		cell.first_span = static_cast<std::uint32_t>(_spans.size());
 		cell.span_count = 0;
 		++_rows[_row_count - 1].cell_count;
@@ -170,22 +181,106 @@ private:
 // field load, `completion_settings`' pattern; the open copies it into the
 // panel's state, so a later key reads one struct.
 //
-// STEP 4 HOLDS WHAT CTRL-R USES (#381): ten rows (B9), the query on the edit
-// line (B7) and the source's first filter, which for history is global. The
-// in-panel query, columns, reverse, numbers and the initial-query modes are
-// step 5's, with `history_up`.
+// THE DEFAULT IS CTRL-R'S LOOK SINCE #251 (B9): ten rows below the line, at
+// most half the screen, the query on the edit line (B7), the source's first
+// filter, one column. Every other value is ADR-0023 step 5's history panel:
+// atuin's columns, the reversed list, quick-pick numbers, the tabs and the
+// query inside the panel - `history_up`'s set, and anything a user configures
+// through `lesh.panels.history{...}`.
+
+// What a list column shows of a history row.
+enum class panel_field : std::uint8_t { command, duration, age, status, path };
+inline constexpr std::size_t panel_field_count = 5;
+
+// What the query starts as when the panel opens.
+enum class panel_query : std::uint8_t {
+	empty,    // nothing
+	line,     // the whole line (Ctrl-R since #251)
+	prefix,   // the line up to the cursor (`history_up`)
+};
+
 struct panel_options {
-	// Rows of list the panel shows at most; the band is also held to half the
-	// screen, so a short terminal shows fewer.
+	// Rows of list the panel shows at most.
 	std::uint16_t height = 10;
-	// The query on the edit line, where the terminal cursor stays. False - the
-	// query inside the panel - is refused at the open until step 5.
+	// The band's ceiling, chrome included, in cells or thousandths of the
+	// screen; unset is half the screen (`pager_row_budget`). Never past the
+	// screen less the edit line's row.
+	std::uint16_t max_cells = 0;
+	std::uint16_t max_permille = 0;
+	// Above the edit line instead of below it.
+	bool above = false;
+	// The query on the edit line, where the terminal cursor stays (B7);
+	// false is a query row inside the panel, `[ GLOBAL ] query`, with the
+	// cursor there.
 	bool input_on_line = true;
 	// The filter the list opens on; the host wraps it into its source's range.
 	std::uint32_t filter = 0;
+	// Row 0 - the best, the newest - nearest the input at the panel's
+	// bottom, and Up moving away from it (atuin's default layout).
+	bool reverse = false;
+	// Quick-pick numbers 1-9 on the rows nearest the input; Alt-1..9 take one
+	// (B12), and only while they are drawn.
+	bool numbers = false;
+	// The key hints on the header's right.
+	bool hints = false;
+	// The `Search | Inspect` strip under the header.
+	bool tabs = false;
+	panel_query query = panel_query::line;
+	// The list's columns, left to right; the first `column_count` are used.
+	std::uint8_t column_count = 1;
+	std::array<panel_field, panel_field_count> columns{panel_field::command, panel_field::command,
+	                                                  panel_field::command, panel_field::command,
+	                                                  panel_field::command};
+
+	// Ctrl-R's look exactly: the plain list the panel core paints directly.
+	[[nodiscard]] bool plain() const noexcept {
+		return input_on_line && !reverse && !numbers && !hints && !tabs && !above
+		    && column_count == 1 && columns[0] == panel_field::command;
+	}
+	// The rows the history panel's chrome takes: its header, the strip, the
+	// query row.
+	[[nodiscard]] std::uint16_t chrome_rows() const noexcept {
+		return static_cast<std::uint16_t>(1 + (tabs ? 1 : 0) + (input_on_line ? 0 : 1));
+	}
+	// Whether a column shows `field`.
+	[[nodiscard]] bool shows(panel_field field) const noexcept {
+		for (std::size_t i = 0; i < column_count && i < panel_field_count; ++i)
+			if (columns[i] == field)
+				return true;
+		return false;
+	}
 
 	friend bool operator==(const panel_options&, const panel_options&) noexcept = default;
 };
+
+// THE OPTION SET AS NAMES AND VALUES (ADR-0023 section 6), what
+// `lesh.panels.history{...}` writes and the ABI's `lesh_panel_option_*` take.
+// Each option is one bit, so a set records which options it names: an
+// action's own set over the user's defaults over the built-in set (B9).
+enum panel_option_bit : std::uint32_t {
+	option_height = 1u << 0,
+	option_max_height = 1u << 1,
+	option_placement = 1u << 2,
+	option_input = 1u << 3,
+	option_filter = 1u << 4,
+	option_reverse = 1u << 5,
+	option_numbers = 1u << 6,
+	option_hints = 1u << 7,
+	option_tabs = 1u << 8,
+	option_query = 1u << 9,
+	option_columns = 1u << 10,
+};
+
+// `name = value` into `into`, answering the option's bit, or 0 when `name` is
+// no option (`*known` false) or `value` is not one it takes (`*known` true).
+// Pure: a check is a parse into a scratch set.
+std::uint32_t parse_panel_option(panel_options& into, std::string_view name,
+                                 std::string_view value, bool* known) noexcept;
+// Option `name` of `from` as `parse_panel_option` spells it, into `out`
+// (cleared first); false for no such option.
+bool format_panel_option(const panel_options& from, std::string_view name, tl::small_string& out);
+// The fields `bits` names, from `from` into `into`.
+void copy_panel_options(panel_options& into, const panel_options& from, std::uint32_t bits) noexcept;
 
 // One open panel, the input half.
 struct panel_slot_state {

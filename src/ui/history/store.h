@@ -274,7 +274,11 @@ public:
 	//
 	// Nothing pending is not an error: a cancelled line, or a second call, does
 	// nothing.
-	void resolve_pending(std::int32_t exit_code);
+	//
+	// `duration_ms` is how long it ran (ADR-0023 B8), measured by the caller
+	// around the run it already times; -1 is unknown, the default, which is
+	// what a record from before the field reads as.
+	void resolve_pending(std::int32_t exit_code, std::int64_t duration_ms = -1);
 
 	// `fc -s` and `fc -e` (#274): the pending item's text becomes the command
 	// line `fc` ran in its place, before `resolve_pending` writes it - so the
@@ -545,6 +549,8 @@ private:
 		std::uint64_t archived = k_never;
 		// Filled by `resolve_pending`, which is the only thing that knows it.
 		std::int32_t exit_code = 0;
+		// Likewise (ADR-0023 B8); -1 until then, and for an item never timed.
+		std::int64_t duration_ms = -1;
 		persist_mode mode = persist_mode::disk;
 		// Added, running, not yet finished: EXCLUDED FROM READS until
 		// `resolve_pending`. A session that dies holding one loses it, by design

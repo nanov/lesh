@@ -1,6 +1,7 @@
 #include "leshper/panel.h"
 
 #include "leshper/keymap.h"
+#include "substrate/numeric.h"
 
 #include <algorithm>
 #include <string_view>
@@ -361,6 +362,7 @@ std::string_view panel_action_hint(std::string_view action) noexcept {
 		// follows a rebinding of them as it does of the panel actions.
 		{"picker_cancel", "exit"},        {"picker_accept", "edit"},
 		{"picker_accept_line", "run"},    {"picker_cycle_filter", "filter"},
+		{"panel_pick", "pick"},
 	};
 	for (const row& one : hints)
 		if (one.action == action)
@@ -370,6 +372,25 @@ std::string_view panel_action_hint(std::string_view action) noexcept {
 
 void derive_hints(const keymap& map, tl::small_string& out) {
 	out.clear();
+	// ONE KEY PER LABEL, the first the keymap lists: Enter and Ctrl-J both
+	// run, and the header says so once.
+	// The key a label shows is its most nameable: Enter, Esc or Tab, then any
+	// key without a modifier, then the first; the labels in the order their
+	// first key is listed.
+	struct chosen {
+		std::string_view hint;
+		tl::small_string key;
+		int rank = 3;
+	};
+	std::array<chosen, 8> labels{};
+	std::size_t count = 0;
+	const auto rank_of = [](std::string_view key) {
+		if (key == "<enter>" || key == "<esc>" || key == "<tab>")
+			return 0;
+		if (key.size() > 3 && key[0] == '<' && key[2] == '-')
+			return 2;
+		return key == "<nl>" ? 2 : 1;
+	};
 	for (const keymap::entry& one : map.entries()) {
 		const std::string_view hint = panel_action_hint(one.action);
 		if (hint.empty())
@@ -378,11 +399,28 @@ void derive_hints(const keymap& map, tl::small_string& out) {
 		for (char& c : key)
 			if (c >= 'A' && c <= 'Z')
 				c = static_cast<char>(c - 'A' + 'a');
+		if (std::string_view{key} == "<c-m>" || std::string_view{key} == "<cr>")
+			key.assign("<enter>");
+		const int rank = rank_of(key);
+		std::size_t at = 0;
+		while (at < count && labels[at].hint != hint)
+			++at;
+		if (at == count) {
+			if (count == labels.size())
+				continue;
+			labels[count++].hint = hint;
+		}
+		if (rank < labels[at].rank) {
+			labels[at].rank = rank;
+			labels[at].key = std::move(key);
+		}
+	}
+	for (std::size_t i = 0; i < count; ++i) {
 		if (!out.empty())
 			out.append(", ");
-		out.append(key);
+		out.append(labels[i].key);
 		out.append(": ");
-		out.append(hint);
+		out.append(labels[i].hint);
 	}
 }
 
@@ -424,6 +462,387 @@ const panel_definition& default_picker_panel() {
 		return def;
 	}();
 	return made;
+}
+
+namespace {
+// The list node's accept column, set after its columns are known.
+void tree_value_column(panel_tree& tree, std::uint16_t node, std::uint16_t column) noexcept {
+	tree.set_value_column(node, column);
+}
+} // namespace
+
+// ===========================================================================
+// The history panel's option set and full look (ADR-0023 step 5).
+// ===========================================================================
+
+namespace {
+
+struct field_name {
+	std::string_view name;
+	panel_field field;
+};
+// The column names `lesh.panels.history{ columns = ... }` takes.
+constexpr field_name field_names[] = {
+	{"duration", panel_field::duration}, {"age", panel_field::age},
+	{"exit", panel_field::status},       {"cwd", panel_field::path},
+	{"command", panel_field::command},
+};
+
+constexpr std::string_view filter_names[] = {"global", "session", "directory"};
+constexpr std::string_view query_names[] = {"empty", "line", "prefix"};
+
+bool parse_bool(std::string_view value, bool& out) noexcept {
+	if (value == "true") {
+		out = true;
+		return true;
+	}
+	if (value == "false") {
+		out = false;
+		return true;
+	}
+	return false;
+}
+
+// A decimal in [low, high].
+bool parse_count(std::string_view value, std::uint32_t low, std::uint32_t high,
+                 std::uint32_t& out) noexcept {
+	const numeric_result parsed = parse_integer(value, numeric_site::panel_option);
+	if (parsed.status != numeric_parse::ok || parsed.value < low || parsed.value > high)
+		return false;
+	out = static_cast<std::uint32_t>(parsed.value);
+	return true;
+}
+
+// `0.35` or `1.0`: a fraction in (0, 1], as thousandths.
+bool parse_fraction(std::string_view value, std::uint16_t& out) noexcept {
+	const std::size_t dot = value.find('.');
+	if (dot == std::string_view::npos || dot == 0 || value.size() > 8)
+		return false;
+	std::uint32_t whole = 0;
+	if (!parse_count(value.substr(0, dot), 0, 1, whole))
+		return false;
+	// Thousandths: up to three digits after the point, padded on the right.
+	const std::string_view digits = value.substr(dot + 1);
+	if (digits.empty() || digits.size() > 3)
+		return false;
+	std::uint32_t part = 0;
+	if (!parse_count(digits, 0, 999, part))
+		return false;
+	for (std::size_t i = digits.size(); i < 3; ++i)
+		part *= 10;
+	const std::uint32_t permille = whole * 1000 + part;
+	if (permille == 0 || permille > 1000)
+		return false;
+	out = static_cast<std::uint16_t>(permille);
+	return true;
+}
+
+void put_count(tl::small_string& out, std::uint32_t v) {
+	char digits[12];
+	int n = 0;
+	do {
+		digits[n++] = static_cast<char>('0' + v % 10);
+		v /= 10;
+	} while (v != 0);
+	while (n > 0)
+		out.push_back(digits[--n]);
+}
+
+} // namespace
+
+std::uint32_t parse_panel_option(panel_options& into, std::string_view name,
+                                 std::string_view value, bool* known) noexcept {
+	if (known != nullptr)
+		*known = true;
+	std::uint32_t n = 0;
+	if (name == "height") {
+		if (!parse_count(value, 1, 1000, n))
+			return 0;
+		into.height = static_cast<std::uint16_t>(n);
+		return option_height;
+	}
+	if (name == "max_height") {
+		std::uint16_t permille = 0;
+		if (parse_fraction(value, permille)) {
+			into.max_cells = 0;
+			into.max_permille = permille;
+			return option_max_height;
+		}
+		if (!parse_count(value, 2, 1000, n))
+			return 0;
+		into.max_cells = static_cast<std::uint16_t>(n);
+		into.max_permille = 0;
+		return option_max_height;
+	}
+	if (name == "placement") {
+		if (value != "below" && value != "above")
+			return 0;
+		into.above = value == "above";
+		return option_placement;
+	}
+	if (name == "input") {
+		if (value != "line" && value != "panel")
+			return 0;
+		into.input_on_line = value == "line";
+		return option_input;
+	}
+	if (name == "filter") {
+		for (std::size_t i = 0; i < std::size(filter_names); ++i)
+			if (value == filter_names[i]) {
+				into.filter = static_cast<std::uint32_t>(i);
+				return option_filter;
+			}
+		return 0;
+	}
+	if (name == "query") {
+		for (std::size_t i = 0; i < std::size(query_names); ++i)
+			if (value == query_names[i]) {
+				into.query = static_cast<panel_query>(i);
+				return option_query;
+			}
+		return 0;
+	}
+	if (name == "columns") {
+		// `duration,age,command`: each known, none twice, at least one.
+		std::array<panel_field, panel_field_count> columns{};
+		std::size_t count = 0;
+		std::size_t at = 0;
+		while (at <= value.size()) {
+			const std::size_t comma = value.find(',', at);
+			const std::string_view one =
+				value.substr(at, comma == std::string_view::npos ? std::string_view::npos : comma - at);
+			bool found = false;
+			for (const field_name& f : field_names) {
+				if (f.name != one)
+					continue;
+				for (std::size_t i = 0; i < count; ++i)
+					if (columns[i] == f.field)
+						return 0;
+				if (count == panel_field_count)
+					return 0;
+				columns[count++] = f.field;
+				found = true;
+			}
+			if (!found)
+				return 0;
+			if (comma == std::string_view::npos)
+				break;
+			at = comma + 1;
+		}
+		if (count == 0)
+			return 0;
+		into.columns = columns;
+		for (std::size_t i = count; i < panel_field_count; ++i)
+			into.columns[i] = panel_field::command;
+		into.column_count = static_cast<std::uint8_t>(count);
+		return option_columns;
+	}
+	struct flag {
+		std::string_view name;
+		bool panel_options::*field;
+		std::uint32_t bit;
+	};
+	static constexpr flag flags[] = {
+		{"reverse", &panel_options::reverse, option_reverse},
+		{"numbers", &panel_options::numbers, option_numbers},
+		{"hints", &panel_options::hints, option_hints},
+		{"tabs", &panel_options::tabs, option_tabs},
+	};
+	for (const flag& one : flags) {
+		if (name != one.name)
+			continue;
+		bool v = false;
+		if (!parse_bool(value, v))
+			return 0;
+		into.*one.field = v;
+		return one.bit;
+	}
+	if (known != nullptr)
+		*known = false;
+	return 0;
+}
+
+bool format_panel_option(const panel_options& from, std::string_view name, tl::small_string& out) {
+	out.clear();
+	if (name == "height") {
+		put_count(out, from.height);
+	} else if (name == "max_height") {
+		if (from.max_cells != 0) {
+			put_count(out, from.max_cells);
+		} else {
+			const std::uint32_t permille = from.max_permille == 0 ? 500 : from.max_permille;
+			put_count(out, permille / 1000);
+			out.push_back('.');
+			const char digits[3] = {static_cast<char>('0' + permille / 100 % 10),
+			                        static_cast<char>('0' + permille / 10 % 10),
+			                        static_cast<char>('0' + permille % 10)};
+			std::size_t keep = 3;
+			while (keep > 1 && digits[keep - 1] == '0')
+				--keep;
+			out.append(std::string_view{digits, keep});
+		}
+	} else if (name == "placement") {
+		out.append(from.above ? "above" : "below");
+	} else if (name == "input") {
+		out.append(from.input_on_line ? "line" : "panel");
+	} else if (name == "filter") {
+		if (from.filter < std::size(filter_names))
+			out.append(filter_names[from.filter]);
+		else
+			put_count(out, from.filter);
+	} else if (name == "query") {
+		out.append(query_names[static_cast<std::size_t>(from.query)]);
+	} else if (name == "columns") {
+		for (std::size_t i = 0; i < from.column_count && i < panel_field_count; ++i) {
+			if (i != 0)
+				out.push_back(',');
+			for (const field_name& f : field_names)
+				if (f.field == from.columns[i])
+					out.append(f.name);
+		}
+	} else if (name == "reverse" || name == "numbers" || name == "hints" || name == "tabs") {
+		const bool v = name == "reverse"   ? from.reverse
+		               : name == "numbers" ? from.numbers
+		               : name == "hints"   ? from.hints
+		                                   : from.tabs;
+		out.append(v ? "true" : "false");
+	} else {
+		return false;
+	}
+	return true;
+}
+
+void copy_panel_options(panel_options& into, const panel_options& from, std::uint32_t bits) noexcept {
+	if ((bits & option_height) != 0)
+		into.height = from.height;
+	if ((bits & option_max_height) != 0) {
+		into.max_cells = from.max_cells;
+		into.max_permille = from.max_permille;
+	}
+	if ((bits & option_placement) != 0)
+		into.above = from.above;
+	if ((bits & option_input) != 0)
+		into.input_on_line = from.input_on_line;
+	if ((bits & option_filter) != 0)
+		into.filter = from.filter;
+	if ((bits & option_reverse) != 0)
+		into.reverse = from.reverse;
+	if ((bits & option_numbers) != 0)
+		into.numbers = from.numbers;
+	if ((bits & option_hints) != 0)
+		into.hints = from.hints;
+	if ((bits & option_tabs) != 0)
+		into.tabs = from.tabs;
+	if ((bits & option_query) != 0)
+		into.query = from.query;
+	if ((bits & option_columns) != 0) {
+		into.columns = from.columns;
+		into.column_count = from.column_count;
+	}
+}
+
+void panel_definition::resolve_options() noexcept {
+	options = builtin_options;
+	copy_panel_options(options, user, user_set);
+	for (panel_action_options& one : actions) {
+		one.resolved = one.builtin;
+		copy_panel_options(one.resolved, user, user_set);
+		copy_panel_options(one.resolved, one.own, one.own_set);
+	}
+}
+
+std::uint16_t history_chrome_rows(const panel_options& options) noexcept {
+	return options.chrome_rows();
+}
+
+void make_history_panel(panel_definition& def, const panel_definition& base,
+                        const panel_options& options) {
+	def.name.assign(base.name);
+	def.config = base.config;
+	def.config.chrome.set |= panel_chrome_override::marker;
+	def.config.chrome.values.marker = glyph_pair{">", ">"};
+	def.hints.assign(base.hints);
+	def.options = options;
+	def.picker_lane = base.picker_lane;
+	def.slots = {};
+	def.slots[static_cast<std::size_t>(panel_slot::header_left)].kind = panel_slot_kind::status;
+	if (options.hints)
+		def.slots[static_cast<std::size_t>(panel_slot::header_right)].kind = panel_slot_kind::hints;
+
+	if (def.views.size() != 2)
+		def.views.resize(2);
+	def.views[0].name.assign("Search");
+	def.views[1].name.assign("Inspect");
+	for (std::size_t v = 0; v < 2; ++v) {
+		panel_tree& tree = def.views[v].tree;
+		tree.clear();
+		panel_node root;
+		root.kind = panel_component::box;
+		root.axis = box_axis::vertical;
+		const std::uint16_t top = tree.add(root);
+		panel_node one_row;
+		one_row.size.fixed.cells = 1;
+		const bool input = !options.input_on_line;
+		panel_node query = one_row;
+		query.kind = panel_component::input;
+		query.input_on_line = false;
+		if (input && !options.reverse)
+			(void)tree.add(query, top);
+		if (options.tabs) {
+			panel_node strip = one_row;
+			strip.kind = panel_component::tabs;
+			(void)tree.add(strip, top);
+		}
+		if (v == 0) {
+			panel_node list;
+			list.kind = panel_component::list;
+			list.one_line = true;
+			list.bottom = options.reverse;
+			list.numbers = options.numbers;
+			const std::uint16_t at = tree.add(list, top);
+			for (std::size_t c = 0; c < options.column_count && c < panel_field_count; ++c) {
+				panel_column column;
+				switch (options.columns[c]) {
+					case panel_field::command:
+						list.value_column = static_cast<std::uint16_t>(c);
+						break;
+					case panel_field::duration:
+						column.width.max.cells = 7;
+						column.align = panel_align::right;
+						column.format = panel_formatter::duration;
+						column.scale = duration_scale;
+						column.scaled = true;
+						column.role = panel_role::scale_1;
+						break;
+					case panel_field::age:
+						column.width.max.cells = 8;
+						column.align = panel_align::right;
+						column.format = panel_formatter::age;
+						column.role = panel_role::detail;
+						break;
+					case panel_field::status:
+						column.width.max.cells = 4;
+						column.align = panel_align::right;
+						column.format = panel_formatter::count;
+						column.role = panel_role::detail;
+						break;
+					case panel_field::path:
+						column.width.max.permille = 300;
+						column.format = panel_formatter::path;
+						column.role = panel_role::detail;
+						break;
+				}
+				(void)tree.add_column(at, column);
+			}
+			tree_value_column(tree, at, list.value_column);
+		} else {
+			panel_node text;
+			text.kind = panel_component::text;
+			(void)tree.add(text, top);
+		}
+		if (input && options.reverse)
+			(void)tree.add(query, top);
+	}
 }
 
 // ===========================================================================
@@ -963,6 +1382,9 @@ struct painter {
 		const std::uint16_t room = static_cast<std::uint16_t>(right - left);
 		if (!clips.push(rect{row, left, 1, room}))
 			return;
+		// The column after the left slot's text: a right slot that would
+		// reach it is cut back to the items that fit (ADR-0023 step 5).
+		std::uint16_t used = left;
 		for (std::size_t i = 0; i < 3; ++i) {
 			const panel_slot_spec& spec = def.slots[first + i];
 			if (spec.kind == panel_slot_kind::none)
@@ -988,18 +1410,34 @@ struct painter {
 				const style pen = on(panel_role::header, base());
 				const std::uint16_t after = clip_write(into, pool, clips.top(), row, clamp_u16(at),
 				                                       label, pen, width(), false);
-				(void)clip_write(into, pool, clips.top(), row, after, suffix, pen, width(), false);
+				const std::uint16_t end =
+					clip_write(into, pool, clips.top(), row, after, suffix, pen, width(), false);
+				if (i == 0)
+					used = end;
 				continue;
 			}
 			tl::small_string scratch;
-			const std::string_view text = slot_text(spec, scratch);
-			const int wide = width_of(text, width());
+			std::string_view text = slot_text(spec, scratch);
+			int wide = width_of(text, width());
 			int at = left;
-			if (i == 1)
+			if (i == 1) {
 				at = left + std::max(0, (room - wide) / 2);
-			else if (i == 2)
-				at = std::max<int>(left, right - wide);
-			write(row, clamp_u16(at), text, on(slot_role(spec.kind, header), base()));
+			} else if (i == 2) {
+				// HINTS ARE A LIST: drop whole items from its end until it fits
+				// two columns clear of the left slot, or drop it all.
+				const int floor = used == left ? left : used + 2;
+				while (wide > right - floor && spec.kind == panel_slot_kind::hints) {
+					const std::size_t comma = text.rfind(", ");
+					text = comma == std::string_view::npos ? std::string_view{} : text.substr(0, comma);
+					wide = width_of(text, width());
+				}
+				at = std::max<int>(floor, right - wide);
+			}
+			const style pen = on(slot_role(spec.kind, header), base());
+			const std::uint16_t end = clip_write(into, pool, clips.top(), row, clamp_u16(at), text, pen,
+			                                     width(), false);
+			if (i == 0)
+				used = end;
 		}
 		clips.pop();
 	}
@@ -1108,7 +1546,10 @@ struct painter {
 			for (std::size_t c = 0; c < count; ++c) {
 				const panel_cell* one = window->cell(row, c);
 				if (one != nullptr) {
-					const panel_role role = columns == nullptr ? panel_role::panel : columns[c].role;
+					const panel_role role =
+						one->role != no_role ? static_cast<panel_role>(one->role)
+						: columns == nullptr ? panel_role::panel
+						                     : columns[c].role;
 					const panel_align align = columns == nullptr ? panel_align::left : columns[c].align;
 					const style pen = cell_pen(one->style_id, role, row_pen);
 					// A one-line row's `↵` is dim, except on the selection bar.
@@ -1179,7 +1620,9 @@ struct painter {
 				++line;
 				continue;
 			}
-			const style pen = cell_pen(one->style_id, node.text_role, base());
+			const style pen = cell_pen(
+				one->style_id, one->role != no_role ? static_cast<panel_role>(one->role) : node.text_role,
+				base());
 			const std::string_view all = one->text;
 			if (!node.wrap) {
 				write(line++, area.column, all, pen);
@@ -1204,12 +1647,32 @@ struct painter {
 		}
 	}
 
-	// THE INPUT, a stub until the in-panel query lands (ADR-0023 step 5): the
-	// query drawn on one row. The terminal cursor stays on the edit line.
+	// THE QUERY ROW (ADR-0023 step 5): `[ GLOBAL ] query`, the filter's short
+	// name in `panel.mode`, and the terminal cursor at the query's cursor -
+	// into the surface's cursor, which the layout moves the screen's to.
 	void input(const panel_node& node, const rect& area) {
 		if (node.input_on_line || paint.slot == nullptr || area.empty())
 			return;
-		write(area.row, area.column, paint.slot->query, base());
+		std::uint16_t at = area.column;
+		const std::string_view mode =
+			paint.window == nullptr ? std::string_view{} : std::string_view{paint.window->mode};
+		if (!mode.empty()) {
+			const style pen = on(panel_role::mode, base());
+			at = clip_write(into, pool, clips.top(), area.row, at, "[ ", pen, width(), false);
+			at = clip_write(into, pool, clips.top(), area.row, at, mode, pen, width(), false);
+			at = clip_write(into, pool, clips.top(), area.row, at, " ]", pen, width(), false);
+			at = static_cast<std::uint16_t>(at + 1);
+		}
+		const std::string_view query{paint.slot->query};
+		const std::size_t cursor = std::min(paint.slot->query_cursor, query.size());
+		const std::uint16_t caret =
+			clip_write(into, pool, clips.top(), area.row, at, query.substr(0, cursor), base(), width(), false);
+		(void)clip_write(into, pool, clips.top(), area.row, caret, query.substr(cursor), base(), width(),
+		                 false);
+		into.cursor().row = area.row;
+		into.cursor().column =
+			std::min<std::uint16_t>(caret, static_cast<std::uint16_t>(clips.top().right() - 1));
+		into.cursor().visible = true;
 	}
 
 	void node(std::uint16_t index, const rect& area) {
@@ -1223,6 +1686,7 @@ struct painter {
 			case panel_component::list: list(one, area); break;
 			case panel_component::text: text(one, area); break;
 			case panel_component::input: input(one, area); break;
+			case panel_component::tabs: tabs(area.row, area.column, clamp_u16(area.right())); break;
 		}
 		clips.pop();
 	}
@@ -1321,6 +1785,12 @@ panel_size natural_of(const panel_paint& paint, const panel_tree& tree, const pa
 					out.columns = std::max(out.columns, clamp_u16(width_of(cell->text, paint.width)));
 			return out;
 		}
+		case panel_component::tabs:
+			out.rows = 1;
+			if (paint.definition != nullptr)
+				for (const panel_view_def& v : paint.definition->views)
+					out.columns = clamp_u16(out.columns + width_of(v.name, paint.width) + 3);
+			return out;
 		case panel_component::input:
 			out.rows = one.input_on_line ? 0 : 1;
 			out.columns = paint.slot == nullptr ? 1 : clamp_u16(width_of(paint.slot->query, paint.width) + 1);

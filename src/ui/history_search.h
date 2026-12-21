@@ -101,10 +101,17 @@ public:
 	// The same step with what a picker filters on (#251): the logical `$PWD`
 	// the command ran in, and whether it is THIS session's. Both views stay
 	// valid for the cursor's lifetime, like `entry`.
+	//
+	// And what the history panel's columns and Inspect show (ADR-0023 B8):
+	// when it ran (unix seconds, 0 unknown), its exit status, and how long it
+	// took (milliseconds, -1 unknown - every record from before the field).
 	struct item {
 		std::string_view text;
 		std::string_view cwd;
 		bool own = false;
+		std::uint64_t when = 0;
+		std::int32_t exit_code = 0;
+		std::int64_t duration_ms = -1;
 	};
 
 	// THE DEFAULT KNOWS ONLY THE TEXT: no directory, nobody's own - which is
@@ -114,7 +121,7 @@ public:
 		std::string_view text;
 		if (!next(text))
 			return false;
-		entry = item{text, {}, false};
+		entry = item{text, {}, false, 0, 0, -1};
 		return true;
 	}
 };

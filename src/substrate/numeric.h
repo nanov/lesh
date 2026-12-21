@@ -127,6 +127,7 @@ enum class numeric_site : uint8_t {
 	modifier_count,               // `${x:h2}`             expander_modifiers.cpp
 	prompt_argument,              // `%3~`, `%F{123}`, `#ff0000`  prompt_escapes.cpp
 	prompt_variable,              // `$SHLVL` for `%L`          prompt_escapes.cpp
+	panel_option,                 // `height = 35`, `max_height = 0.5`  panel.cpp
 	count_,                       // must stay last
 };
 
@@ -291,6 +292,10 @@ inline constexpr numeric_policy kNumericPolicies[] = {
 	// `$SHLVL`, `$LINENO`, `$SECONDS` and `$COLUMNS` read for the prompt. A
 	// value that is not a number is 0, as zsh's own integer parameters read it.
 	{numeric_site::prompt_variable,            INT64_MIN,      INT64_MAX,      true,  numeric_blanks::none},
+	// A panel's option set (ADR-0023 step 5): `height`, a `max_height` count,
+	// and the digits after a `max_height` fraction's point. Which range an
+	// option takes is the caller's.
+	{numeric_site::panel_option,               0,              INT64_MAX,      false, numeric_blanks::none},
 };
 
 // The registry guard, in #35's shape. The first catches a site added to the enum

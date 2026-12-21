@@ -5196,6 +5196,51 @@ TEST(UiPtyExecution, CtrlRTabPutsThePickOnTheLineAndCtrlGRestoresInBothModes) {
 	}
 }
 
+// ADR-0023 step 5: init.lua binds Up to `history_up` and configures its set
+// through `lesh.panels.history`; Up then opens the full history panel - the
+// `Search | Inspect` strip, the `[ GLOBAL ]` query row typed from the line's
+// prefix, a duration column - and Alt-2 takes the second-newest match onto the
+// line, which Enter runs.
+TEST(UiPtyExecution, UpBoundToHistoryUpFromInitLuaOpensTheFullPanelInBothModes) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		home.write_config("init.lua",
+		                  "lesh.keymap.set('emacs', 'up', 'history_up')\n"
+		                  "lesh.panels.history{ actions = { history_up = { height = 6,"
+		                  " columns = { 'duration', 'command' } } } }\n");
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": saw: " << shell.seen();
+
+		shell.type("echo first-$((1+1))\r");
+		ASSERT_TRUE(shell.wait_for("first-2")) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << mode_name(execution);
+		shell.type("sleep 0.2; echo second-$((2+2))\r");
+		ASSERT_TRUE(shell.wait_for("second-4")) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt, 3)) << mode_name(execution);
+
+		shell.type("ech");
+		ASSERT_TRUE(shell.wait_for_uncoloured("ech")) << mode_name(execution);
+		shell.type("\x1b[A");
+		EXPECT_TRUE(shell.wait_for("Search | Inspect"))
+			<< mode_name(execution) << ": no history panel; saw: " << shell.seen();
+		EXPECT_TRUE(shell.wait_for_uncoloured("[ GLOBAL ] ech"))
+			<< mode_name(execution) << ": the query row is not the line's prefix; saw: "
+			<< shell.seen();
+		// `sleep 0.2` took a fifth of a second or more: its duration is drawn.
+		EXPECT_TRUE(shell.wait_for_uncoloured("s sleep"))
+			<< mode_name(execution) << ": no duration column; saw: " << shell.seen();
+
+		// Alt-2: the second-newest match, onto the line; Enter runs it.
+		shell.type("\x1b" "2");
+		shell.type("\r");
+		EXPECT_TRUE(shell.wait_for("first-2", 2))
+			<< mode_name(execution) << ": Alt-2 did not take row 2; saw: " << shell.seen();
+		ASSERT_TRUE(shell.wait_for(kPrompt, 4)) << mode_name(execution);
+		EXPECT_EQ(shell.count_of("second-4"), 1u) << mode_name(execution);
+	}
+}
+
 // ===========================================================================
 // `z` and the visited directories, on the real binary (#251)
 // ===========================================================================

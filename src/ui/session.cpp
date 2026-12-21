@@ -1630,12 +1630,15 @@ std::int32_t session::execute(std::string_view line) {
 		const int status = _executor.run_input(line);
 		const auto elapsed = tl::steady_clock::now() - began;
 
-		// AFTER THE WAIT, which is the point of the split: this is where the
-		// exit code exists, and it is where the frame reaches the log.
-		if (recorded)
-			_providers.recorder->resolve_pending(status);
 		_last_duration_ms = static_cast<std::uint64_t>(
 			std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count());
+		// AFTER THE WAIT, which is the point of the split: this is where the
+		// exit code exists, and it is where the frame reaches the log. The
+		// duration (ADR-0023 B8) is the one the prompt's `duration` module
+		// shows, measured above: recording it reads no clock of its own.
+		if (recorded)
+			_providers.recorder->resolve_pending(status,
+			                                     static_cast<std::int64_t>(_last_duration_ms));
 	}
 
 	// An `exit` typed at the prompt ends the session, and the shell is the only

@@ -316,4 +316,11 @@ struct pager_decision {
 [[nodiscard]] std::uint16_t picker_visible_rows(std::uint16_t rows,
                                                 std::uint16_t height = 10) noexcept;
 
+// The same for an option set (ADR-0023 step 5): `options.height` rows, fewer
+// when the band's ceiling - `max_height`, else half the screen, never past the
+// screen less the edit line - less the chrome (`chrome_rows`) cannot hold
+// them, and never fewer than one. Ctrl-R's set answers `picker_visible_rows`.
+[[nodiscard]] std::uint16_t picker_list_rows(std::uint16_t rows,
+                                             const panel_options& options) noexcept;
+
 } // namespace lesh::leshper

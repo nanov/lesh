@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <ctime>
 
 namespace lesh::ui {
 
@@ -17,6 +18,41 @@ constexpr std::string_view k_labels[history_picker::filter_count] = {
 	"history · session",
 	"history · directory",
 };
+
+// The same three as the in-panel query's footer names them (`[ GLOBAL ]`,
+// atuin's spelling).
+constexpr std::string_view k_modes[history_picker::filter_count] = {
+	"GLOBAL",
+	"SESSION",
+	"DIRECTORY",
+};
+
+// `YYYY-MM-DD HH:MM` in local time into `out` (16 bytes), or nothing for an
+// unknown time. No strftime: sixteen digits and three separators.
+std::size_t local_time_text(std::int64_t when, char* out) noexcept {
+	if (when <= 0)
+		return 0;
+	const std::time_t at = static_cast<std::time_t>(when);
+	std::tm parts{};
+	if (::localtime_r(&at, &parts) == nullptr)
+		return 0;
+	const auto two = [](char* to, int v) {
+		to[0] = static_cast<char>('0' + (v / 10) % 10);
+		to[1] = static_cast<char>('0' + v % 10);
+	};
+	const int year = parts.tm_year + 1900;
+	two(out, year / 100);
+	two(out + 2, year % 100);
+	out[4] = '-';
+	two(out + 5, parts.tm_mon + 1);
+	out[7] = '-';
+	two(out + 8, parts.tm_mday);
+	out[10] = ' ';
+	two(out + 11, parts.tm_hour);
+	out[13] = ':';
+	two(out + 14, parts.tm_min);
+	return 16;
+}
 
 // Matched spans drawn per row at most. A row with more occurrences than this is
 // still a match - the rest are simply not highlighted - so a pathological entry
@@ -84,7 +120,7 @@ void history_picker::refresh(const history_source& source) {
 	if (now.own == _revision.own)
 		return;   // THE COMMON CASE: nothing to do, and nothing done
 	_revision.own = source.own_since(
-		_revision.own, [this](const history_cursor::item& one) { fold(one.text, one.cwd); });
+		_revision.own, [this](const history_cursor::item& one) { fold(one); });
 	++_changes;
 }
 
@@ -99,8 +135,11 @@ void history_picker::rebuild(const history_source& source) {
 	_arena.clear();
 	_raw.clear();
 	_entries.clear();
+	_facts.clear();
 	_hashes.clear();
 	_directories.clear();
+	_directory_bytes.clear();
+	_directory_at.clear();
 	_base = 0;
 	_own_prefix = 0;
 
@@ -120,7 +159,7 @@ void history_picker::rebuild(const history_source& source) {
 			last_cwd = one.cwd;
 			last_id = intern(one.cwd);
 		}
-		if (!append(one.text, last_id))
+		if (!append(one.text, last_id, one))
 			break;   // a 4 GiB history is not one this index holds
 		// The own tiers come first in the walk, so "this session" is a PREFIX of
 		// the base. An own entry after another session's cannot happen in the
@@ -137,7 +176,8 @@ void history_picker::rebuild(const history_source& source) {
 // This session's newest command, on top. Its older copy - in the base or folded
 // before - is retired, which is the store's dedup ("each line once at its
 // highest rank") done once here instead of on every walk.
-void history_picker::fold(std::string_view text, std::string_view cwd) {
+void history_picker::fold(const history_cursor::item& item) {
+	const std::string_view text = item.text;
 	const std::uint32_t hash = hash_of(text);
 	const std::uint32_t* const hashes = _hashes.data();
 	const std::size_t count = _hashes.size();
@@ -165,11 +205,12 @@ void history_picker::fold(std::string_view text, std::string_view cwd) {
 	for (; at < count; ++at)
 		if (hashes[at] == hash)
 			retire_if_same(at);
-	if (append(text, intern(cwd)))
+	if (append(text, intern(item.cwd), item))
 		++_folds;
 }
 
-bool history_picker::append(std::string_view text, std::uint32_t cwd) {
+bool history_picker::append(std::string_view text, std::uint32_t cwd,
+                            const history_cursor::item& one) {
 	if (text.size() > UINT32_MAX - _arena.size() - 1)
 		return false;
 	const auto offset = static_cast<std::uint32_t>(_arena.size());
@@ -178,6 +219,14 @@ bool history_picker::append(std::string_view text, std::uint32_t cwd) {
 	_raw.append(text);
 	_raw.append(1, '\0');
 	_entries.push_back(entry{offset, static_cast<std::uint32_t>(text.size()), cwd, false});
+	facts_row facts;
+	facts.when = one.when > UINT32_MAX ? UINT32_MAX : static_cast<std::uint32_t>(one.when);
+	facts.exit_code = one.exit_code;
+	if (one.duration_ms >= 0)
+		facts.duration = one.duration_ms >= k_no_duration
+		                     ? k_no_duration - 1
+		                     : static_cast<std::uint32_t>(one.duration_ms);
+	_facts.push_back(facts);
 	_hashes.push_back(hash_of(text));
 	return true;
 }
@@ -186,7 +235,20 @@ std::uint32_t history_picker::intern(std::string_view cwd) {
 	if (cwd.empty())
 		return 0;
 	const auto next = static_cast<std::uint32_t>(_directories.size() + 1);
-	return *_directories.try_emplace(cwd, next).first;
+	const auto made = _directories.try_emplace(cwd, next);
+	if (made.second) {
+		_directory_at.push_back(static_cast<std::uint32_t>(_directory_bytes.size()));
+		_directory_bytes.append(cwd);
+	}
+	return *made.first;
+}
+
+std::string_view history_picker::directory_name(std::uint32_t id) const noexcept {
+	if (id == 0 || id > _directory_at.size())
+		return {};
+	const std::size_t from = _directory_at[id - 1];
+	const std::size_t to = id < _directory_at.size() ? _directory_at[id] : _directory_bytes.size();
+	return std::string_view{_directory_bytes}.substr(from, to - from);
 }
 
 std::uint32_t history_picker::directory_of(std::string_view pwd) const {
@@ -199,6 +261,9 @@ std::uint32_t history_picker::directory_of(std::string_view pwd) const {
 std::size_t history_picker::resident_bytes() const noexcept {
 	std::size_t total = _arena.capacity() + _raw.capacity()
 	                    + _entries.capacity() * sizeof(entry)
+	                    + _facts.capacity() * sizeof(facts_row)
+	                    + _directory_bytes.capacity()
+	                    + _directory_at.capacity() * sizeof(std::uint32_t)
 	                    + (_hashes.capacity() + _order.capacity() + _here.capacity()
 	                       + _folded_hits.capacity() + _walk_hits.capacity()
 	                       + _walk_order.capacity())
@@ -571,7 +636,8 @@ void history_picker::spans_of(const entry& one, tl::vector<leshper::picker_span>
 }
 
 void history_picker::answer(std::string_view query, std::uint32_t which, std::size_t first,
-                            std::size_t count, leshper::picker_rows& out) {
+                            std::size_t count, leshper::picker_rows& out, std::uint32_t facts,
+                            std::int64_t now) {
 	which %= filter_count;
 	prepare_bases(which);
 	if (_depth == 0 || which != _filter)
@@ -586,12 +652,37 @@ void history_picker::answer(std::string_view query, std::uint32_t which, std::si
 	_rows.clear();
 	_spans.clear();
 	_row_spans.clear();
+	const bool time_text = (facts & leshper::picker_facts_time_text) != 0;
+	if (time_text)
+		_time_texts.resize(16 * (end > first ? end - first : 0));
 	for (std::size_t at = first; at < end; ++at) {
-		const entry& one = _entries[level_at(found, at)];
+		const std::uint32_t index = level_at(found, at);
+		const entry& one = _entries[index];
 		_row_spans.push_back(_spans.size());
 		spans_of(one, _spans);
 		_rows.push_back(leshper::picker_row_view{_raw.data() + one.offset, one.length, nullptr,
 		                                         _spans.size() - _row_spans.back()});
+		if (facts == 0)
+			continue;
+		// THE FACTS, only when asked: Ctrl-R's plain list asks for none.
+		leshper::picker_facts& made = _rows.back().facts;
+		const facts_row& known = _facts[index];
+		made.time = known.when;
+		made.duration_ms = known.duration == k_no_duration ? std::int64_t{-1}
+		                                                     : std::int64_t{known.duration};
+		made.status = known.exit_code;
+		made.has_status = true;
+		made.own = is_own(index);
+		if ((facts & leshper::picker_facts_path) != 0) {
+			const std::string_view path = directory_name(one.cwd);
+			made.path = path.data();
+			made.path_length = path.size();
+		}
+		if (time_text) {
+			char* const into = _time_texts.data() + 16 * (at - first);
+			made.time_text = into;
+			made.time_text_length = local_time_text(known.when, into);
+		}
 	}
 	// The span pointers once the vector has stopped growing.
 	for (std::size_t row = 0; row < _rows.size(); ++row)
@@ -603,6 +694,9 @@ void history_picker::answer(std::string_view query, std::uint32_t which, std::si
 	out.total = total;
 	out.rows = _rows.data();
 	out.row_count = _rows.size();
+	out.now = now;
+	out.mode = k_modes[which].data();
+	out.mode_length = k_modes[which].size();
 }
 
 } // namespace lesh::ui

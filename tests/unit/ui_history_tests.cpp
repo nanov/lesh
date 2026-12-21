@@ -340,6 +340,53 @@ TEST(UiHistoryRecording, ASecondResolveDoesNothingAndIsNotAnError) {
 	EXPECT_EQ(walk_merged(storage)[0].exit_code, 0);
 }
 
+TEST(UiHistoryRecording, ResolveRecordsHowLongTheCommandRanAndASiblingReadsIt) {
+	// ADR-0023 B8: `duration_ms` is the run's wall time, written with the exit
+	// status into the frame, so another session's walk reads it from the log.
+	lesh::testing::temp_path scratch;
+	store first;
+	(void)open_quietly(first, scratch.file("lesh"));
+	ASSERT_EQ(first.add("make test", "/src"), add_status::added);
+	first.resolve_pending(2, 1234);
+	run_command(first, "ls");   // never timed: unknown
+	{
+		std::vector<std::int64_t> durations;
+		first.for_each_merged_newest_first([&](const merged_entry& one) {
+			durations.push_back(one.what.duration_ms);
+			return true;
+		});
+		EXPECT_EQ(durations, (std::vector<std::int64_t>{-1, 1234}));
+	}
+	ASSERT_TRUE(first.save());
+
+	store second;
+	(void)open_quietly(second, scratch.file("lesh"));
+	std::int64_t seen = 0;
+	std::int32_t status = 0;
+	second.for_each_merged_newest_first([&](const merged_entry& one) {
+		if (as_text(one.what.cmd) == "make test") {
+			seen = one.what.duration_ms;
+			status = one.what.exit_code;
+		}
+		return true;
+	});
+	EXPECT_EQ(seen, 1234);
+	EXPECT_EQ(status, 2);
+
+	// And a cursor's item carries it, which is what the picker's index reads.
+	const auto cursor = static_cast<const lesh::ui::history_source&>(second).open_cursor();
+	lesh::ui::history_cursor::item one;
+	bool found = false;
+	while (cursor->next_item(one))
+		if (one.text == "make test") {
+			found = true;
+			EXPECT_EQ(one.duration_ms, 1234);
+			EXPECT_EQ(one.exit_code, 2);
+			EXPECT_GT(one.when, 0u);
+		}
+	EXPECT_TRUE(found);
+}
+
 TEST(UiHistoryRecording, BlankLinesAreNeverHistory) {
 	// fish #6032. The rule is the store's and not the call site's, so that the
 	// second call site cannot get it wrong.

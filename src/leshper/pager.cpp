@@ -501,4 +501,17 @@ std::uint16_t picker_visible_rows(std::uint16_t rows, std::uint16_t height) noex
 	return std::min<std::uint16_t>(height, static_cast<std::uint16_t>(budget - 1));
 }
 
+std::uint16_t picker_list_rows(std::uint16_t rows, const panel_options& options) noexcept {
+	const std::uint16_t height = options.height == 0 ? std::uint16_t{1} : options.height;
+	if (rows == 0)
+		return height;
+	int band = options.max_cells != 0 ? options.max_cells
+	           : options.max_permille != 0
+	               ? static_cast<int>(static_cast<std::uint32_t>(rows) * options.max_permille / 1000u)
+	               : pager_row_budget(rows);
+	band = std::min(band, static_cast<int>(rows) - 1);
+	const int list = band - options.chrome_rows();
+	return static_cast<std::uint16_t>(std::clamp(list, 1, static_cast<int>(height)));
+}
+
 } // namespace lesh::leshper

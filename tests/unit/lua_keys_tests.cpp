@@ -1,6 +1,7 @@
 #include "leshper/editor.h"
 #include "leshper/event.h"
 #include "leshper/keymap.h"
+#include "leshper/panel.h"
 #include "leshper/registry.h"
 #include "leshper/state.h"
 #include "lua/jobs.h"
@@ -628,6 +629,71 @@ TEST_F(LuaComplete, ABadValueRaisesNamingTheKeyAndTheValuesItTakes) {
 TEST_F(LuaComplete, TheTableIsNotKept) {
 	ASSERT_TRUE(run("local t = { menu = 'list' }\nlesh.complete(t)\nt.menu = 'cycle'")) << lua.last_error();
 	EXPECT_EQ(context_of(s).actions().completion.menu, complete_menu::list);
+}
+
+// --- the history panel's option sets (ADR-0023 step 5) ----------------------------
+
+using LuaPanels = lua_keys;
+
+TEST_F(LuaPanels, TheTableFormSetsTheDefaultsAndEachActionsOwn) {
+	ASSERT_TRUE(run("lesh.panels.history{ height = 20, numbers = true,\n"
+	                "  actions = {\n"
+	                "    history_search = { columns = { 'age', 'command' }, query = 'empty' },\n"
+	                "    history_up = { height = 30, max_height = 0.75, placement = 'above' },\n"
+	                "  } }"))
+		<< lua.last_error();
+	const panel_definition& def = *context_of(s).actions().panels.find(LESH_PANEL_HISTORY);
+	const panel_options& search = def.options_for("history_search");
+	EXPECT_EQ(search.height, 20u) << "the defaults reach Ctrl-R";
+	EXPECT_TRUE(search.numbers);
+	EXPECT_EQ(search.column_count, 2u);
+	EXPECT_EQ(search.columns[0], panel_field::age);
+	EXPECT_EQ(search.query, panel_query::empty);
+	const panel_options& up = def.options_for("history_up");
+	EXPECT_EQ(up.height, 30u) << "its own over the defaults";
+	EXPECT_EQ(up.max_permille, 750u);
+	EXPECT_TRUE(up.above);
+	EXPECT_TRUE(up.reverse) << "the built-in set (B9) under both";
+	EXPECT_TRUE(run("assert(lesh.panels.get('history', 'history_up', 'height') == '30')\n"
+	                "assert(lesh.panels.get('history', 'history_search', 'columns') == 'age,command')\n"
+	                "assert(lesh.panels.get('history', '', 'height') == '20')"))
+		<< lua.last_error();
+}
+
+TEST_F(LuaPanels, AnythingWrongRaisesNamingItAndAppliesNothing) {
+	const panel_definition& def = *context_of(s).actions().panels.find(LESH_PANEL_HISTORY);
+	const std::pair<std::string_view, std::string_view> cases[] = {
+		{"lesh.panels.history{ height = 12, heigth = 3 }",
+		 "t:1: lesh.panels.history: unknown option 'heigth'"},
+		{"lesh.panels.history{ height = 12, actions = { history_up = { reverse = 'yes' } } }",
+		 "t:1: lesh.panels.history: actions.history_up.reverse: not a value it takes: 'yes'"},
+		{"lesh.panels.history{ height = 12, actions = { history_down = { height = 3 } } }",
+		 "t:1: lesh.panels.history: actions: no action 'history_down' opens this panel"},
+		{"lesh.panels.history{ height = 12, columns = { 'age', 'age' } }",
+		 "t:1: lesh.panels.history: columns: not a value it takes: 'age,age'"},
+		{"lesh.panels.history{ height = 12, filter = {} }",
+		 "t:1: lesh.panels.history: filter: not a value it takes: table"},
+		{"lesh.panels.history{ height = 12, styles = { ['panel.nope'] = 'red' } }",
+		 "t:1: lesh.panels.history: unknown role 'styles.panel.nope'"},
+		{"lesh.panels.nope{ height = 12 }", "t:1: lesh.panels.nope: no such panel"},
+		{"lesh.panels.history('x')", "t:1: lesh.panels.history: expected a table, not string"},
+	};
+	for (const auto& [code, message] : cases) {
+		EXPECT_FALSE(run(code)) << code;
+		EXPECT_NE(lua.last_error().find(message), std::string::npos) << lua.last_error();
+		EXPECT_EQ(def.options_for("history_search").height, 10u) << code;
+	}
+}
+
+TEST_F(LuaPanels, StylesAreLeshStylesValuesOnTheRolesThePanelWears) {
+	ASSERT_TRUE(run("local S = lesh.styles\n"
+	                "lesh.panels.history{ styles = { ['panel.scale.5'] = S.red,"
+	                " ['panel.marker'] = 'cyan.bold' } }"))
+		<< lua.last_error();
+	const panel_definition& def = *context_of(s).actions().panels.find(LESH_PANEL_HISTORY);
+	EXPECT_NE(def.config.styles[static_cast<std::size_t>(panel_role::scale_5)], 0u);
+	EXPECT_NE(def.config.styles[static_cast<std::size_t>(panel_role::marker)], 0u);
+	EXPECT_EQ(def.config.styles[static_cast<std::size_t>(panel_role::scale_1)], 0u);
 }
 
 // --- the word characters (#375) --------------------------------------------------

@@ -336,14 +336,23 @@ int32_t pager_show_suggestions(lesh_editor* editor, const lesh_invocation*, void
 // the line, the query on the edit line, the global filter first. A line longer
 // than the scratch opens with an empty query rather than a truncated one: half
 // a query matches things the whole one would not.
+//
+// SINCE ADR-0023 STEP 5 the open is `history_search`'s option set, which is
+// that by default (B9) and whatever `lesh.panels.history{...}` made it since.
 int32_t history_search(lesh_editor* editor, const lesh_invocation*, void*) {
-	char query[kCandidateBytes];
-	size_t length = 0;
-	if (lesh_buffer_get(editor, query, sizeof(query), &length) != LESH_OK
-	    || length > sizeof(query))
-		length = 0;
-	const int32_t status = lesh_panel_open(editor, LESH_PANEL_HISTORY, query, length);
+	static constexpr char action[] = "history_search";
+	const int32_t status = lesh_panel_open_as(editor, LESH_PANEL_HISTORY, action, sizeof action - 1);
 	// No host is no history: the key does nothing, which is not an error.
+	return status == LESH_ERR_NOTFOUND ? LESH_OK : status;
+}
+
+// `history_up` (ADR-0023 step 5): the same panel with its own set - the
+// owner's atuin-like look, the query typed in the panel from the line's
+// prefix. Unbound: Up stays the history walk (B1), and
+// `lesh.keymap.set("emacs", "<Up>", "history_up")` is how one opts in.
+int32_t history_up(lesh_editor* editor, const lesh_invocation*, void*) {
+	static constexpr char action[] = "history_up";
+	const int32_t status = lesh_panel_open_as(editor, LESH_PANEL_HISTORY, action, sizeof action - 1);
 	return status == LESH_ERR_NOTFOUND ? LESH_OK : status;
 }
 
@@ -468,6 +477,7 @@ constexpr builtin builtins[] = {
 	// #251's. `history_search` is what emacs's `<C-r>` opens; the rest are the
 	// picker keymap's.
 	{"history_search", history_search},
+	{"history_up", history_up},
 	{"picker_self_insert", picker_self_insert},
 	{"picker_backward_delete_char", picker_backward_delete_char},
 	{"picker_delete_char", picker_delete_char},

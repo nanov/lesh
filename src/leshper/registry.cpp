@@ -617,6 +617,23 @@ void cycle_into_buffer(lesh_editor* editor) {
 
 constexpr std::string_view picker_keymap_name = lesh::leshper::keymap_registry::picker;
 
+// What the rows must carry beside their text (ADR-0023 step 5): the numbers
+// for a duration, age or exit column, the path for a cwd column, and all of
+// it with the time's text for Inspect. Ctrl-R's plain list asks for nothing.
+std::uint32_t picker_fact_mask(const lesh::leshper::picker_state& picker) noexcept {
+	using lesh::leshper::panel_field;
+	if (picker.view != 0)
+		return lesh::leshper::picker_facts_numbers | lesh::leshper::picker_facts_path
+		       | lesh::leshper::picker_facts_time_text;
+	const lesh::leshper::panel_options& o = picker.options;
+	std::uint32_t mask = 0;
+	if (o.shows(panel_field::duration) || o.shows(panel_field::age) || o.shows(panel_field::status))
+		mask |= lesh::leshper::picker_facts_numbers;
+	if (o.shows(panel_field::path))
+		mask |= lesh::leshper::picker_facts_path;
+	return mask;
+}
+
 // Asks the host for the window the selection is in and copies it into the
 // state. The window is the VISIBLE one - `picker_visible_rows` at the state's
 // terminal height - and it scrolls the least it can to keep the selection in
@@ -632,8 +649,7 @@ bool ask_picker(lesh_editor* editor, bool fresh) {
 		return false;
 	lesh::leshper::host& door = *editor->registry->host;
 
-	const std::size_t count =
-		lesh::leshper::picker_visible_rows(target.rows, picker.options.height);
+	const std::size_t count = lesh::leshper::picker_list_rows(target.rows, picker.options);
 	if (picker.selected < picker.first)
 		picker.first = picker.selected;
 	else if (picker.selected >= picker.first + count)
@@ -649,10 +665,17 @@ bool ask_picker(lesh_editor* editor, bool fresh) {
 		.count = count,
 		.fresh = fresh,
 		.closing = false,
+		.facts = picker_fact_mask(picker),
 	};
 	lesh::leshper::picker_rows answer{};
 	if (!door.carry_out(asked, answer))
 		return false;
+	const bool facts = asked.facts != 0;
+	if (facts || !picker.options.plain()) {
+		picker.mode.assign(answer.mode == nullptr ? std::string_view{}
+		                                          : std::string_view{answer.mode, answer.mode_length});
+		picker.now = answer.now;
+	}
 
 	picker.filter = answer.filter;
 	picker.label.assign(answer.label == nullptr
@@ -671,6 +694,19 @@ bool ask_picker(lesh_editor* editor, bool fresh) {
 		into.span_count = static_cast<std::uint32_t>(from.span_count);
 		for (std::size_t s = 0; s < from.span_count; ++s)
 			picker.spans.push_back(from.spans[s]);
+		if (facts) {
+			const lesh::leshper::picker_facts& known = from.facts;
+			into.time = known.time;
+			into.duration_ms = known.duration_ms;
+			into.status = known.status;
+			into.has_status = known.has_status;
+			into.own = known.own;
+			into.path.assign(known.path == nullptr ? std::string_view{}
+			                                       : std::string_view{known.path, known.path_length});
+			into.time_text.assign(known.time_text == nullptr
+			                          ? std::string_view{}
+			                          : std::string_view{known.time_text, known.time_text_length});
+		}
 	}
 	picker.row_count = answer.row_count;
 	// A list that shrank under the selection - it cannot, today, because every
@@ -1007,18 +1043,22 @@ int32_t requery(lesh_editor* editor) {
 bool picker_open(const lesh_editor* editor) noexcept { return editor->target->picker.active; }
 
 // Opens picker panel `definition` over `source` with its option set.
+// `options` is the opening action's set; null is the definition's default.
 int32_t open_picker_panel(lesh_editor* editor, std::uint32_t definition, std::uint32_t source,
-                          const char* query, std::size_t length) {
+                          const char* query, std::size_t length,
+                          const lesh::leshper::panel_options* chosen = nullptr) {
 	if (query == nullptr && length != 0)
 		return LESH_ERR_INVAL;
 	if (editor->registry == nullptr || editor->registry->host == nullptr)
 		return LESH_ERR_NOTFOUND;
-	const panel_definition* def = editor->registry->panels.find(definition);
+	panel_definition* def = editor->registry->panels.find(definition);
 	const lesh::leshper::panel_options options =
-		def == nullptr ? lesh::leshper::panel_options{} : def->options;
-	// The query inside the panel is step 5's, with `history_up`.
-	if (!options.input_on_line)
-		return LESH_ERR_INVAL;
+		chosen != nullptr ? *chosen : def == nullptr ? lesh::leshper::panel_options{} : def->options;
+	// THE HEADER'S HINTS, from the panel's keymap as it is now, so a key the
+	// user rebound since is the key it names. Only for a set that draws them.
+	if (def != nullptr && options.hints && editor->registry->keymaps != nullptr)
+		if (const auto* map = editor->registry->keymaps->find(picker_keys(editor, definition)))
+			lesh::leshper::derive_hints(*map, def->hints);
 	close_picker(editor);
 	// ONE MENU AT A TIME: a completion pager open under the picker would be a
 	// second opaque layer the picker's Esc does not close.
@@ -1060,6 +1100,10 @@ int32_t picker_move(lesh_editor* editor, std::int64_t by) {
 	lesh::leshper::picker_state& picker = editor->target->picker;
 	if (picker.total == 0 || by == 0)
 		return LESH_OK;
+	// A REVERSED LIST grows upward from the input (atuin's layout): Up - a
+	// negative step - goes to an older row, which is up the screen.
+	if (picker.options.reverse)
+		by = by == INT64_MIN ? INT64_MAX : -by;
 	// CLAMPED, not wrapped: the far end of a history is its oldest entry, and a
 	// Down that wrapped to the top of a ten-thousand-line list would be a jump
 	// nobody meant. atuin clamps too.
@@ -3067,7 +3111,7 @@ int32_t lesh_panel_move(lesh_editor* editor, int64_t by, uint32_t axis) {
 	if (picker_open(editor)) {
 		if (axis == LESH_PANEL_BY_PAGE) {
 			const auto page = static_cast<std::int64_t>(
-				lesh::leshper::picker_visible_rows(target.rows, target.picker.options.height));
+				lesh::leshper::picker_list_rows(target.rows, target.picker.options));
 			by = by > INT64_MAX / page ? INT64_MAX : by < INT64_MIN / page ? INT64_MIN : by * page;
 		}
 		return picker_move(editor, by);
@@ -3139,9 +3183,24 @@ int32_t lesh_panel_edit(lesh_editor* editor, uint32_t op, const char* bytes, siz
 
 int32_t lesh_panel_view(lesh_editor* editor, uint32_t index) {
 	LESH_EDITOR_HANDLE(editor);
-	// A picker panel has the one view.
-	if (picker_open(editor))
-		return index == 0 || index == LESH_PANEL_VIEW_NEXT ? LESH_OK : LESH_ERR_INVAL;
+	// A picker panel has the one view, but history: Search and Inspect
+	// (ADR-0023 step 5). Inspect asks again, for the facts it shows.
+	if (picker_open(editor)) {
+		lesh::leshper::picker_state& picker = editor->target->picker;
+		const std::uint32_t views = picker.definition == LESH_PANEL_HISTORY ? 2u : 1u;
+		if (index == LESH_PANEL_VIEW_NEXT)
+			index = (picker.view + 1u) % views;
+		else if (index >= views)
+			return LESH_ERR_INVAL;
+		if (index == picker.view)
+			return LESH_OK;
+		picker.view = static_cast<std::uint16_t>(index);
+		if (!ask_picker(editor, false)) {
+			close_picker(editor);
+			return LESH_ERR_NOTFOUND;
+		}
+		return LESH_OK;
+	}
 	lesh::leshper::state& target = *editor->target;
 	panel_slot_state* slot = acting_panel(target);
 	if (slot == nullptr)
@@ -3232,6 +3291,9 @@ int32_t lesh_panel_pick(lesh_editor* editor, uint32_t n) {
 	lesh::leshper::state& target = *editor->target;
 	if (picker_open(editor)) {
 		lesh::leshper::picker_state& picker = target.picker;
+		// B12: a quick pick takes a number the panel DRAWS.
+		if (!picker.options.numbers)
+			return LESH_ERR_NOTFOUND;
 		const std::size_t row = picker.first + (n - 1);
 		if (row >= picker.total || n - 1 >= picker.row_count)
 			return LESH_ERR_NOTFOUND;
@@ -3261,7 +3323,7 @@ int32_t lesh_panel_status(lesh_editor* editor, int32_t* open_out, uint32_t* pane
 		if (panel_out != nullptr)
 			*panel_out = picker.definition;
 		if (view_out != nullptr)
-			*view_out = 0;
+			*view_out = picker.view;
 		if (filter_out != nullptr)
 			*filter_out = picker.filter;
 		if (total_out != nullptr)
@@ -3309,6 +3371,237 @@ int32_t lesh_panel_selected(lesh_editor* editor, uint32_t column, char* out, siz
 		return LESH_ERR_NOTFOUND;
 	}
 	return copy_out(cell->text, out, capacity, length_out);
+}
+
+// --- Option sets (ADR-0023 section 6, step 5) -------------------------------
+
+int32_t lesh_panel_id(lesh_registry* registry, const char* name, size_t name_length,
+                      uint32_t* id_out) {
+	if (registry == nullptr || (name == nullptr && name_length != 0))
+		return LESH_ERR_INVAL;
+	const std::uint32_t id = registry->panels.id_of(std::string_view{name, name_length});
+	if (id_out != nullptr)
+		*id_out = id;
+	return id == 0 ? LESH_ERR_NOTFOUND : LESH_OK;
+}
+
+int32_t lesh_panel_open_as(lesh_editor* editor, uint32_t panel, const char* action,
+                           size_t action_length) {
+	LESH_EDITOR_HANDLE(editor);
+	if (action == nullptr && action_length != 0)
+		return LESH_ERR_INVAL;
+	if (editor->registry == nullptr)
+		return LESH_ERR_NOTFOUND;
+	const panel_definition* def = editor->registry->panels.find(panel);
+	if (def == nullptr)
+		return LESH_ERR_INVAL;
+	const lesh::leshper::panel_options options =
+		def->options_for(std::string_view{action, action_length});
+	const std::string_view line{editor->staged};
+	std::size_t length = 0;
+	switch (options.query) {
+		case lesh::leshper::panel_query::empty: break;
+		case lesh::leshper::panel_query::line: length = line.size(); break;
+		case lesh::leshper::panel_query::prefix:
+			length = snap_back(line, std::min(editor->staged_cursor, line.size()));
+			break;
+	}
+	// The query is a copy: the open stages nothing, but it is the line's bytes.
+	const lesh::tl::small_string query{line.substr(0, length)};
+	if (def->picker_lane)
+		return open_picker_panel(editor, panel, def->config.source, query.data(), query.size(),
+		                         &options);
+	return lesh_panel_open(editor, panel, query.data(), query.size());
+}
+
+namespace {
+
+// Checks `action` against `panel`'s sets: "" always, else one it has.
+bool panel_has_action(const panel_definition& def, std::string_view action) noexcept {
+	if (action.empty())
+		return true;
+	for (const lesh::leshper::panel_action_options& one : def.actions)
+		if (std::string_view{one.action} == action)
+			return true;
+	return false;
+}
+
+} // namespace
+
+int32_t lesh_panel_option_check(lesh_registry* registry, uint32_t panel, const char* action,
+                                size_t action_length, const char* name, size_t name_length,
+                                const char* value, size_t value_length, uint32_t* which_out) {
+	if (which_out != nullptr)
+		*which_out = 0;
+	if ((action == nullptr && action_length != 0) || (name == nullptr && name_length != 0)
+	    || (value == nullptr && value_length != 0))
+		return LESH_ERR_INVAL;
+	if (registry != nullptr) {
+		const panel_definition* def = registry->panels.find(panel);
+		if (def == nullptr)
+			return LESH_ERR_INVAL;
+		if (!panel_has_action(*def, std::string_view{action, action_length})) {
+			if (which_out != nullptr)
+				*which_out = 1;
+			return LESH_ERR_NOTFOUND;
+		}
+	}
+	lesh::leshper::panel_options scratch;
+	bool known = false;
+	const std::uint32_t bit = lesh::leshper::parse_panel_option(
+		scratch, std::string_view{name, name_length}, std::string_view{value, value_length}, &known);
+	if (!known)
+		return LESH_ERR_NOTFOUND;
+	return bit == 0 ? LESH_ERR_INVAL : LESH_OK;
+}
+
+int32_t lesh_panel_option_set(lesh_registry* registry, uint32_t panel, const char* action,
+                              size_t action_length, const char* name, size_t name_length,
+                              const char* value, size_t value_length) {
+	if (registry == nullptr)
+		return LESH_ERR_INVAL;
+	const int32_t checked = lesh_panel_option_check(registry, panel, action, action_length, name,
+	                                                name_length, value, value_length, nullptr);
+	if (checked != LESH_OK)
+		return checked;
+	panel_definition& def = *registry->panels.find(panel);
+	const std::string_view which{action, action_length};
+	lesh::leshper::panel_options* into = &def.user;
+	std::uint32_t* bits = &def.user_set;
+	if (!which.empty()) {
+		lesh::leshper::panel_action_options* entry = def.action_entry(which);
+		into = &entry->own;
+		bits = &entry->own_set;
+	}
+	*bits |= lesh::leshper::parse_panel_option(*into, std::string_view{name, name_length},
+	                                           std::string_view{value, value_length}, nullptr);
+	def.resolve_options();
+	return LESH_OK;
+}
+
+int32_t lesh_panel_option_get(lesh_registry* registry, uint32_t panel, const char* action,
+                              size_t action_length, const char* name, size_t name_length,
+                              char* out, size_t capacity, size_t* length_out) {
+	if (registry == nullptr || (action == nullptr && action_length != 0)
+	    || (name == nullptr && name_length != 0))
+		return LESH_ERR_INVAL;
+	const panel_definition* def = registry->panels.find(panel);
+	if (def == nullptr)
+		return LESH_ERR_INVAL;
+	const std::string_view which{action, action_length};
+	if (!panel_has_action(*def, which))
+		return LESH_ERR_NOTFOUND;
+	lesh::tl::small_string text;
+	if (!lesh::leshper::format_panel_option(def->options_for(which),
+	                                        std::string_view{name, name_length}, text))
+		return LESH_ERR_NOTFOUND;
+	return copy_out(text, out, capacity, length_out);
+}
+
+namespace {
+
+std::size_t panel_role_index(std::string_view name) noexcept {
+	for (std::size_t r = 0; r < lesh::leshper::panel_role_count; ++r)
+		if (lesh::leshper::panel_roles[r].name == name)
+			return r;
+	return lesh::leshper::panel_role_count;
+}
+
+} // namespace
+
+int32_t lesh_panel_style_check(const char* role, size_t role_length, const char* spec,
+                               size_t spec_length) {
+	if ((role == nullptr && role_length != 0) || (spec == nullptr && spec_length != 0))
+		return LESH_ERR_INVAL;
+	if (panel_role_index(std::string_view{role, role_length}) == lesh::leshper::panel_role_count)
+		return LESH_ERR_NOTFOUND;
+	if (spec_length == 0)
+		return LESH_OK;
+	return lesh_style_check(spec, spec_length) == LESH_OK ? LESH_OK : LESH_ERR_INVAL;
+}
+
+int32_t lesh_panel_style_set(lesh_registry* registry, uint32_t panel, const char* role,
+                             size_t role_length, const char* spec, size_t spec_length) {
+	if (registry == nullptr)
+		return LESH_ERR_INVAL;
+	panel_definition* def = registry->panels.find(panel);
+	if (def == nullptr)
+		return LESH_ERR_INVAL;
+	const int32_t checked = lesh_panel_style_check(role, role_length, spec, spec_length);
+	if (checked != LESH_OK)
+		return checked;
+	const std::size_t at = panel_role_index(std::string_view{role, role_length});
+	if (spec_length == 0) {
+		def->config.styles[at] = 0;
+		return LESH_OK;
+	}
+	uint32_t fg = 0;
+	uint32_t bg = 0;
+	uint32_t attrs = 0;
+	if (lesh_style_parse(spec, spec_length, &fg, &bg, &attrs) != LESH_OK)
+		return LESH_ERR_INVAL;
+	uint32_t id = 0;
+	const int32_t interned = lesh_style_intern_pen(registry, fg, bg, attrs, &id);
+	if (interned != LESH_OK)
+		return interned;
+	def->config.styles[at] = id;
+	return LESH_OK;
+}
+
+int32_t lesh_panel_save(lesh_registry* registry, uint32_t panel, uint64_t* token_out) {
+	if (registry == nullptr || token_out == nullptr)
+		return LESH_ERR_INVAL;
+	const panel_definition* def = registry->panels.find(panel);
+	if (def == nullptr)
+		return LESH_ERR_INVAL;
+	lesh_registry::panel_saved& saved = registry->panel_saves.emplace_back();
+	saved.token = registry->next_panel_save++;
+	saved.panel = panel;
+	saved.user = def->user;
+	saved.user_set = def->user_set;
+	saved.actions = def->actions;
+	saved.styles = def->config.styles;
+	*token_out = saved.token;
+	return LESH_OK;
+}
+
+namespace {
+
+std::size_t saved_at(const lesh_registry& registry, std::uint64_t token) noexcept {
+	for (std::size_t i = 0; i < registry.panel_saves.size(); ++i)
+		if (registry.panel_saves[i].token == token)
+			return i;
+	return registry.panel_saves.size();
+}
+
+} // namespace
+
+int32_t lesh_panel_restore(lesh_registry* registry, uint64_t token) {
+	if (registry == nullptr)
+		return LESH_ERR_INVAL;
+	const std::size_t at = saved_at(*registry, token);
+	if (at == registry->panel_saves.size())
+		return LESH_ERR_NOTFOUND;
+	lesh_registry::panel_saved& saved = registry->panel_saves[at];
+	if (panel_definition* def = registry->panels.find(saved.panel)) {
+		def->user = saved.user;
+		def->user_set = saved.user_set;
+		def->actions = saved.actions;
+		def->config.styles = saved.styles;
+		def->resolve_options();
+	}
+	registry->panel_saves.erase(registry->panel_saves.begin() + static_cast<std::ptrdiff_t>(at));
+	return LESH_OK;
+}
+
+int32_t lesh_panel_discard(lesh_registry* registry, uint64_t token) {
+	if (registry == nullptr)
+		return LESH_ERR_INVAL;
+	const std::size_t at = saved_at(*registry, token);
+	if (at == registry->panel_saves.size())
+		return LESH_ERR_NOTFOUND;
+	registry->panel_saves.erase(registry->panel_saves.begin() + static_cast<std::ptrdiff_t>(at));
+	return LESH_OK;
 }
 
 } // extern "C"
@@ -3731,8 +4024,33 @@ void install_builtin_panels(registry& reg) {
 		LESH_ASSERT(id == one.id);
 		panel_definition& def = *reg.panels.find(id);
 		make_picker_panel(def);
-		def.options = panel_options{};
+		def.builtin_options = panel_options{};
 		def.picker_lane = true;
+		if (id == LESH_PANEL_HISTORY) {
+			// TWO ACTIONS, TWO SETS (B9). Ctrl-R's is today's list. `history_up`'s
+			// is the owner's atuin-like panel: 35 rows clamped to the screen,
+			// newest at the bottom over a query row typed from the line's prefix,
+			// numbered for Alt-1..9, with the duration and age columns, the key
+			// hints and the Search | Inspect strip.
+			panel_action_options& search = def.actions.emplace_back();
+			search.action.assign("history_search");
+			search.builtin = panel_options{};
+			panel_action_options& up = def.actions.emplace_back();
+			up.action.assign("history_up");
+			panel_options& b9 = up.builtin;
+			b9.height = 35;
+			b9.max_permille = 1000;
+			b9.input_on_line = false;
+			b9.reverse = true;
+			b9.numbers = true;
+			b9.hints = true;
+			b9.tabs = true;
+			b9.query = panel_query::prefix;
+			b9.column_count = 3;
+			b9.columns = {panel_field::duration, panel_field::age, panel_field::command,
+			              panel_field::command, panel_field::command};
+		}
+		def.resolve_options();
 	}
 }
 

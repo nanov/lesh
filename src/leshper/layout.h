@@ -349,10 +349,16 @@ struct layout_input {
 	// cursor never leaves the edit line, and the frame arithmetic a resize does
 	// (`frame_top_above_cursor`) holds with no picker case in it. The buffer's
 	// decorations are about the buffer, not the query, so they are not drawn.
+	//
+	// UNLESS THE QUERY IS IN THE PANEL (ADR-0023 step 5, `history_up`): then
+	// the edit line keeps the buffer, undecorated, and the cursor is the
+	// panel's query row's.
 	if (s.picker.active) {
 		in.picker = &s.picker;
-		in.buffer = s.picker.query;
-		in.cursor = position::from_byte_offset(s.picker.cursor);
+		if (s.picker.options.input_on_line) {
+			in.buffer = s.picker.query;
+			in.cursor = position::from_byte_offset(s.picker.cursor);
+		}
 		in.marks = nullptr;
 		in.pager = nullptr;
 		in.overlay = {};
@@ -394,6 +400,19 @@ struct picker_scratch {
 	panel_slot_state slot;
 	// The `picker_state::answer` the window holds a copy of; 0 for none.
 	std::uint64_t answer = 0;
+	// THE HISTORY PANEL'S FULL LOOK (ADR-0023 step 5): the definition its
+	// options make (`make_history_panel`), rebuilt only when they or the base
+	// change; and which answer, view and selection the window was filled
+	// from in that look, so a warm repaint copies nothing.
+	panel_definition definition;
+	panel_options built_for;
+	const panel_definition* built_from = nullptr;
+	bool built = false;
+	std::uint64_t full_answer = 0;
+	std::uint16_t full_view = 0;
+	std::size_t full_selected = 0;
+	tl::small_string format;   // a formatter's output, reused
+	tl::small_string piece;    // and a part of one
 	friend bool operator==(const picker_scratch&, const picker_scratch&) noexcept { return true; }
 };
 
