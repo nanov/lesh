@@ -207,6 +207,46 @@ From [ksh93-virtual-subshells.md](ksh93-virtual-subshells.md):
   (`:363-376`). **So on macOS ksh93u+m forks for every interactive foreground
   command.**
 
+### 2.2.1 What went wrong in ksh93 (att/ast#480, 2018)
+
+The ksh maintainers debated removing virtual subshells because of the bugs.
+They kept them, and the remedy they settled on was the one above: fork lazily
+and conservatively whenever a layer changes something hard to undo. The bugs
+in that thread are test cases for lesh's layer:
+
+- **att/ast#73: `unset -f` and redefining a function in `( )` were silently
+  ignored**, so the wrong code ran. `(unset -f ls; ls "$@")` recursed forever.
+  Functions, traps and aliases changed inside a layer must be undone exactly,
+  or trigger the fork.
+- **SIGPIPE goes to the shell.** In `ksh -c '(echo foo); echo done >&2' | :`
+  the in-process `echo` took SIGPIPE in the main shell, and `done` never
+  printed. lesh prints `done` today, because `( )` forks. When `( )` becomes
+  a layer, a builtin writing to a dead pipe must fail that layer, not kill
+  the shell.
+- **Resource limits leak.** In `ksh -c 'ulimit -t 1; (while :; do :; done);
+  echo done'` the whole shell was killed. ksh forks on `ulimit` inside a
+  layer; lesh's trigger list keeps it.
+- **The subshell counter.** `${.sh.subshell}` counted virtual levels but reset
+  to 0 in a forked child. lesh has neither `$ZSH_SUBSHELL` nor
+  `$BASH_SUBSHELL` yet (both expand empty, 2026-12-22); when they land they
+  must count the same in both lanes, and the equivalence suites check it.
+
+The thread also has numbers and two ideas:
+
+- **Benchmarks.** `for ((i=0;i<50000;i++)) { a=$(echo x); }`: ksh 0.94 s
+  (virtual), ksh `${ echo x; }` 0.40 s, bash 50 s (fork), bash with
+  `/bin/echo` 127 s (fork+exec). And the recursive `fib 20`, written with
+  `$( )` (21,890 subshells): ksh 0.69 s, dash 15.7 s, zsh 18.9 s, bash 29.9 s.
+  Both are extra yardstick cases on the release binary only, under
+  `ulimit -u` (fib nests 20 deep; see CLAUDE.md on the debug binary).
+- **Counters.** ksh exposes `${.sh.stats.subshell}`, `.forks` and `.spawns`.
+  The same three counters in lesh would let a test assert "this ran with no
+  fork" directly, without dtrace.
+- **`${ cmd; }`**, a command substitution with no subshell at all, exists in
+  ksh93, mksh and bash 5.3 (with `${| cmd; }`), and not in zsh. lesh answers
+  `bad substitution` today. It is POSIX/bash parity, so it ranks after the
+  zsh work.
+
 ### 2.3 zsh and bash, for contrast
 
 - zsh forks a builtin or function that has an `output` (a non-last stage), and
