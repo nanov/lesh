@@ -66,3 +66,32 @@ them, and reads as on only where the platform can play.
 - The synth's shape beyond simple tones (ADSR, plucked strings, SoundFonts,
   WAV playback) is still to be settled with the owner; this ADR covers the
   library and the engine, not the instrument.
+
+## Addendum: files, songs and SoundFonts (#416 phase 2, owner 2026-12-21)
+
+The owner settled the next step: `play(path)` for `.wav`, `.flac`, `.mp3`,
+`.mid` and `.abc`, and `soundfont(path)` for `.sf2`.
+
+- **Two more vendored single-header libraries**, compiled the same way as
+  miniaudio (one C file, `-w`, no sanitizers): TinySoundFont (MIT) renders
+  SoundFonts, and TinyMidiLoader (zlib) reads Standard MIDI Files. Both are
+  built with `TSF_NO_STDIO` and `TML_NO_STDIO`: lesh reads every file itself.
+  miniaudio's decoding is turned back on for its three built-in decoders, WAV,
+  FLAC and MP3. The ABC reader is lesh's own (`src/sound/abc.cpp`), a subset
+  documented in `docs/lua/reference.md`.
+- **Everything is built on the shell's side and handed over.** `play` reads
+  the file, parses it into MIDI events or opens a decoder over the bytes, and
+  for a song takes its own `tsf_copy` of the loaded SoundFont, with its voices
+  (`tsf_set_max_voices`) and its sixteen channels allocated. A pointer to that
+  player goes through the command queue. The callback steps through the events,
+  renders, and when the player ends or is stopped sends the pointer back on a
+  second SPSC queue; the shell frees it the next time it calls in, under the
+  same lock as the idle helper, which frees whatever is still out when it
+  closes the device. The callback still allocates nothing, takes no lock and
+  logs nothing.
+- **At most eight files play at once.** The ninth `play` answers why.
+- **The SoundFont is loaded once and kept** until it is replaced or the shell
+  exits. Song copies share its samples; tsf counts the sharers in a plain
+  `int`, so the master is closed under the engine's lock, as the copies are.
+- Without a SoundFont, songs play on the phase-1 synth: a triangle per
+  channel and noise for the drums.

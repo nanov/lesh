@@ -482,7 +482,9 @@ sound.note{ "C4", dur = 0.3, wave = "sine", vel = 0.8 }
 | `tune` | `tune(TUNE, { tempo =, wave =, vel = }) -> boolean` | as `note`; every note is scheduled on the audio side | raises for a bad word in the tune (naming it) or an unknown option | available |
 | `note_on` | `note_on{ NOTE, wave =, vel = } -> handle` or `false`; also `note_on(NOTE, wave, vel)` | as `note` | as `note` | available |
 | `note_off` | `note_off(handle) -> boolean` | as `note` | raises for a value that is not a handle | available |
-| `stop` | `stop() -> boolean` | as `note` | never | available |
+| `stop` | `stop() -> boolean`; `stop(handle) -> boolean` | as `note` | raises for a value that is not a handle | available |
+| `play` | `play(path) -> handle`, `false`, or `nil, why` | reads and parses the file on the shell's side, then an enqueue | raises for a path that is not a string | available (#416 phase 2) |
+| `soundfont` | `soundfont(path) -> boolean`; `soundfont() -> path` or `nil` | reads the whole `.sf2` once | raises for a path that is not a string; a file that cannot be loaded warns and answers `false` | available (#416 phase 2) |
 | `volume` | `volume(level) -> boolean`; `volume() -> number` | as `note` | raises for a level outside 0..1 | available |
 | `available` | `available() -> boolean` | the first call detects the device | never | available |
 
@@ -564,13 +566,88 @@ sound tone HZ [SECONDS [WAVE [VELOCITY]]]     # sound tone 440 0.2
 sound tune TUNE [TEMPO [WAVE [VELOCITY]]]     # sound tune 'C4 E4 G4 C5:2' 140
 sound on NOTE [WAVE [VELOCITY]]               # prints a handle
 sound off HANDLE
-sound stop
+sound stop [HANDLE]                           # everything, or one note or file
+sound play PATH                               # prints a handle
+sound font [PATH]                             # no PATH: prints the loaded one
 sound volume [LEVEL]                          # no LEVEL: prints the volume
 sound available
 ```
 
 It returns 0 when the call went through, 1 (silently) when there is no sound,
-and 2 with a message for a malformed call.
+and 2 with a message for a malformed call. A file `sound play` or `sound font`
+cannot use is a malformed call: 2, and the reason.
+
+### Files, songs and SoundFonts
+
+`play` takes a file and picks how to play it from the extension, in any case:
+
+| Extension | What plays it |
+|---|---|
+| `.wav`, `.flac`, `.mp3` | miniaudio's decoders, resampled to the device |
+| `.mid`, `.midi` | a Standard MIDI File, type 0 or 1, through the loaded SoundFont |
+| `.abc` | the first tune in an ABC file (the subset below), through the loaded SoundFont |
+
+`play` answers a handle for `stop(handle)`. It answers `false` when there is no
+sound, and `nil` plus the reason when the file cannot be played (an unknown
+extension, a file that cannot be read or decoded, a song with no notes, eight
+files already playing). The file is read and parsed before `play` returns; the
+playing happens on the audio device's thread. `stop()` stops every file as well
+as every note.
+
+**SoundFonts.** `soundfont(path)` loads an `.sf2` and keeps it for the session.
+MIDI and ABC songs started after it play through it: program changes choose
+the instrument, and channel 10 plays General MIDI drums (bank 128). Loading
+another replaces it; songs already playing finish with the one they started
+with. A file that cannot be read, or is not a SoundFont, leaves the loaded one
+in place, warns once and answers `false`. Without a SoundFont, songs play on
+the built-in synth: a triangle wave for every channel, short bursts of noise
+for the drums, and no instruments.
+
+A large SoundFont is read whole into memory once, when `soundfont` is called,
+so call it from init.lua or when you first need it, not on every key.
+
+Keep songs and SoundFonts outside the repository you are working in, for
+example:
+
+```lua
+local sound = require("lesh.sound")
+sound.soundfont(os.getenv("HOME") .. "/.config/lesh/sf/piano.sf2")
+lesh.keymap.set("emacs", "<M-m>", function()
+  sound.play(os.getenv("HOME") .. "/.config/lesh/songs/waltz.mid")
+end)
+```
+
+```sh
+sound font ~/.config/lesh/sf/piano.sf2
+h=$(sound play ~/.config/lesh/songs/reel.abc)
+sound stop "$h"
+```
+
+**The ABC subset.** Enough for single-voice tunes:
+
+- Header fields: `X:` starts a tune, `M:` meter (`4/4`, `C`, `C|`), `L:` the
+  unit note length (default 1/8, or 1/16 under a meter below 3/4), `Q:` tempo
+  (`1/4=120`, or a bare `120` for quarters; default a quarter at 120), `K:` key
+  (`G`, `Dm`, `F#m`, `Bb`, modes such as `Ador` or `Emix`, `none`). `K:` ends
+  the header. `M:`, `L:`, `Q:` and `K:` also work later, on their own line or
+  inline as `[K:D]`. Every other field (`T:`, `C:`, `w:` ...) is skipped.
+- Notes: `C` to `B` is the octave from middle C, `c` to `b` the octave above;
+  each `,` lowers an octave and each `'` raises one. `^` sharp, `^^` double
+  sharp, `_` flat, `__` double flat, `=` natural. An accidental lasts until the
+  bar line; otherwise the key signature applies.
+- Lengths multiply `L:`: `C2`, `C3/2`, `C/2`, `C/` (half), `C//` (quarter).
+  `C>D` and `C<D` are broken rhythm.
+- Rests: `z` and `x` take a length; `Z` and `Z4` rest whole bars.
+- Ties: `C2-C2` is one note. Chords: `[CEG]`, with the length after `]` or on
+  the first note. Tuplets: `(2`, `(3`, `(4`.
+- Bars `|`, `||`, `|]`, `[|`; repeats `|:` ... `:|`, `::`; first and second
+  endings `|1` ... `:|2`, or `[1` ... `[2`.
+- Skipped: `%` comments, `"Am"` chord symbols and annotations, `!trill!` and
+  `+...+` decorations, the one-letter decorations `.~HLMOPSTuv`, `{g}` grace
+  notes and slurs.
+- Not read: more than one voice (`V:` is ignored, so the voices would play one
+  after the other), nested repeats, third and later endings, and any tune
+  after the first.
 
 ### Keys that play
 
