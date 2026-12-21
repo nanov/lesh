@@ -631,6 +631,103 @@ TEST_F(LuaComplete, TheTableIsNotKept) {
 	EXPECT_EQ(context_of(s).actions().completion.menu, complete_menu::list);
 }
 
+// --- the popup's look (#381, owner 2026-12-21) ---------------------------------------
+
+TEST_F(LuaComplete, ThePopupTableCrossesAsDottedSettingsAndReadsBack) {
+	ASSERT_TRUE(run("lesh.complete{ menu = 'popup', popup = {\n"
+	                "  columns = { {'label', 'description', gap = 2}, {'kind'} },\n"
+	                "  max_width = 0.5, max_height = 8, placement = 'above', scrollbar = false,\n"
+	                "  doc = { enabled = true, max_width = 40, max_height = 6 } } }"))
+		<< lua.last_error();
+	const popup_settings& look = context_of(s).actions().completion.popup;
+	EXPECT_EQ(look.column_count, 3u);
+	EXPECT_EQ(look.columns[0], (popup_column{popup_field::label, 0, 2}));
+	EXPECT_EQ(look.columns[1], (popup_column{popup_field::description, 0, 2}));
+	EXPECT_EQ(look.columns[2], (popup_column{popup_field::kind, 1, 1}));
+	EXPECT_EQ(look.max_width_permille, 500u);
+	EXPECT_EQ(look.max_height, 8u);
+	EXPECT_EQ(look.placement, popup_side::above);
+	EXPECT_FALSE(look.scrollbar);
+	EXPECT_TRUE(look.doc);
+	EXPECT_EQ(look.doc_max_width, 40u);
+	EXPECT_EQ(look.doc_max_height, 6u);
+	EXPECT_TRUE(run("local p = lesh.complete.popup\n"
+	                "assert(p.columns[1][1] == 'label' and p.columns[1][2] == 'description')\n"
+	                "assert(p.columns[1].gap == 2 and p.columns[2][1] == 'kind')\n"
+	                "assert(p.max_width == 0.5 and p.max_height == 8 and p.placement == 'above')\n"
+	                "assert(p.scrollbar == false and p.doc.enabled == true and p.doc.max_width == 40)"))
+		<< lua.last_error();
+	// A later call merges: the cells form of the width, and `doc = false`.
+	ASSERT_TRUE(run("lesh.complete{ popup = { max_width = 50, doc = false } }")) << lua.last_error();
+	EXPECT_EQ(look.max_width_cells, 50u);
+	EXPECT_FALSE(look.doc);
+	EXPECT_EQ(look.max_height, 8u);
+	ASSERT_TRUE(run("lesh.complete.popup = { columns = { 'kind', 'label' } }")) << lua.last_error();
+	EXPECT_EQ(look.column_count, 2u);
+}
+
+TEST_F(LuaComplete, ABadPopupFieldRaisesNamingItAndAppliesNothing) {
+	const std::pair<std::string_view, std::string_view> cases[] = {
+		{"lesh.complete{ popup = { max_heigth = 3 } }",
+		 "lesh.complete: unknown setting 'popup.max_heigth' (did you mean 'popup.max_height'?)"},
+		{"lesh.complete{ popup = { columns = { {'kind'} } } }",
+		 "lesh.complete: popup.columns: expected a list of column groups"},
+		{"lesh.complete{ popup = { columns = { {'label', 'nope'} } } }",
+		 "lesh.complete: popup.columns: expected a list of column groups"},
+		{"lesh.complete{ popup = { max_width = 2.5 } }",
+		 "lesh.complete: popup.max_width: expected a fraction of the screen in (0, 1] or a number of "
+		 "cells from 2 to 1000, not number"},
+		{"lesh.complete{ popup = { placement = 'left' } }",
+		 "lesh.complete: popup.placement: expected 'below' or 'above', not 'left'"},
+		{"lesh.complete{ popup = { doc = { enabled = 'yes' } } }",
+		 "lesh.complete: popup.doc.enabled: expected true or false, not 'yes'"},
+	};
+	for (const auto& [code, want] : cases) {
+		EXPECT_FALSE(run(std::string{code})) << code;
+		EXPECT_NE(lua.last_error().find(want), std::string::npos) << code << "\n" << lua.last_error();
+	}
+	EXPECT_EQ(context_of(s).actions().completion, completion_settings{});
+}
+
+// --- the theme's kind glyphs (#381, owner 2026-12-21) ---------------------------------
+
+using LuaThemeKinds = lua_keys;
+
+TEST_F(LuaThemeKinds, APresetAndOverridesWriteTheThemesTable) {
+	const kind_glyphs& kinds = context_of(s).actions().kinds;
+	EXPECT_EQ(kinds.preset, kind_preset::letters);
+	ASSERT_TRUE(run("lesh.theme.kinds('nerd')")) << lua.last_error();
+	EXPECT_EQ(kinds.preset, kind_preset::nerd);
+	ASSERT_TRUE(run("lesh.theme.kinds{ preset = 'letters', dir = 'D', branch = '\\u{e0a0}' }"))
+		<< lua.last_error();
+	EXPECT_EQ(kinds.preset, kind_preset::letters);
+	EXPECT_EQ(kinds.glyph(item_kind::directory).unicode, "D");
+	EXPECT_EQ(kinds.glyph(item_kind::branch).unicode, "\xee\x82\xa0");
+	EXPECT_EQ(kinds.glyph(item_kind::branch).ascii, "b");
+	EXPECT_EQ(kinds.glyph(item_kind::file).unicode, "f");
+	EXPECT_TRUE(run("local k = lesh.theme.kinds()\n"
+	                "assert(k.preset == 'letters' and k.directory == 'D' and k.file == 'f')"))
+		<< lua.last_error();
+	// An empty glyph goes back to the preset's.
+	ASSERT_TRUE(run("lesh.theme.kinds{ directory = '' }")) << lua.last_error();
+	EXPECT_EQ(kinds.glyph(item_kind::directory).unicode, "d");
+}
+
+TEST_F(LuaThemeKinds, AnythingWrongRaisesAndAppliesNothing) {
+	const std::pair<std::string_view, std::string_view> cases[] = {
+		{"lesh.theme.kinds{ dir = 'D', folder = 'x' }", "lesh.theme.kinds: unknown kind 'folder'"},
+		{"lesh.theme.kinds('emoji')", "lesh.theme.kinds: preset: expected 'letters' or 'nerd', not 'emoji'"},
+		{"lesh.theme.kinds{ dir = 'D', file = 'a\\tb' }", "lesh.theme.kinds: file: expected a glyph"},
+		{"lesh.theme.kinds{ dir = 3 }", "lesh.theme.kinds: dir: expected a glyph"},
+		{"lesh.theme.kinds(true)", "lesh.theme.kinds: expected a preset name or a table, not boolean"},
+	};
+	for (const auto& [code, want] : cases) {
+		EXPECT_FALSE(run(std::string{code})) << code;
+		EXPECT_NE(lua.last_error().find(want), std::string::npos) << code << "\n" << lua.last_error();
+	}
+	EXPECT_EQ(context_of(s).actions().kinds.glyph(item_kind::directory).unicode, "d");
+}
+
 // --- the history panel's option sets (ADR-0023 step 5) ----------------------------
 
 using LuaPanels = lua_keys;
