@@ -492,6 +492,8 @@ public:
 	[[nodiscard]] uint8_t numeric_base(std::string_view name) const noexcept;
 	// The form, 0 for an integer or a variable that is not numeric.
 	[[nodiscard]] char numeric_kind(std::string_view name) const noexcept;
+	// A float's precision, `typeset -F N`; 0 is zsh's ten.
+	[[nodiscard]] uint8_t numeric_precision(std::string_view name) const noexcept;
 	// The value as ASSIGNED, before the attributes made it what readers see:
 	// what `typeset -p` prints. The plain value when there are none.
 	[[nodiscard]] bool assigned_text(std::string_view name, std::string_view& out) const;

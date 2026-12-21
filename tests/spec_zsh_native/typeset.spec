@@ -312,3 +312,6 @@ f() { local x=1; setopt typesetsilent; typeset x; unsetopt typesetsilent; typese
 
 --- a {name} operand is not valid in a declaration
 (typeset {X}) 2>&1 | sed 's/^[^:]*:typeset:[0-9]*: //'
+
+--- a float keeps every digit across a change of form, and lists unpadded
+float -E3 f=3.14159; echo $f; float -F f; echo $f; typeset -p f; typeset -FL10 g=-4.91; typeset -p g

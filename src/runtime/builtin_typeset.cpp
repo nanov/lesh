@@ -399,6 +399,7 @@ struct described {
 	uint8_t base = 10;      // an integer's, -i N
 	uint32_t level = 0;
 	std::string_view value;     // as assigned, for a scalar
+	tl::string float_text;      // a float's value in its form, which value views
 	array_view elements;
 	// A side of a tie (#367): the other side's name, the separator, and the
 	// array's elements, which a declaration of either side prints.
@@ -424,8 +425,18 @@ described describe(const shell_state& state, const shell_state::variable_row& ro
 	d.numeric_kind = state.numeric_kind(row.name);
 	d.base = state.numeric_base(row.name);
 	d.level = state.binding_level(row.name);
-	if (!state.assigned_text(row.name, d.value))
+	if (!state.assigned_text(row.name, d.value)) {
 		d.value = row.value;
+	} else if (d.numeric_kind != 0) [[unlikely]] {
+		// A float lists the value in its form, not every digit it keeps.
+		char text[400];
+		const uint8_t precision = state.numeric_precision(row.name);
+		const size_t n = format_float(std::strtod(tl::string{d.value}.c_str(), nullptr),
+		                              d.numeric_kind, precision != 0 ? precision : 10, text,
+		                              sizeof text);
+		d.float_text.assign(std::string_view{text, n});
+		d.value = d.float_text.view();
+	}
 	if (shell_state::tie_view t; state.tie_of(row.name, t)) [[unlikely]] {
 		d.tied = true;
 		d.partner = row.name == t.scalar ? t.array : t.scalar;

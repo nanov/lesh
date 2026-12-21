@@ -1375,7 +1375,9 @@ void shell_state::set_numeric_format(std::string_view name, char kind, uint8_t p
                                      uint8_t base) {
 	attribute_extra& extra = _attribute_extras[name];
 	extra.numeric_kind = kind;
-	extra.precision = precision;
+	// zsh: `float -F f` after `float -E3 f` keeps the precision 3.
+	if (precision != 0)
+		extra.precision = precision;
 	if (base != 0)
 		extra.base = base;
 }
@@ -1394,6 +1396,11 @@ char shell_state::numeric_kind(std::string_view name) const noexcept {
 		return 0;
 	const auto it = _attribute_extras.find(name);
 	return it == nullptr ? 0 : it->numeric_kind;
+}
+
+uint8_t shell_state::numeric_precision(std::string_view name) const noexcept {
+	const auto it = _attribute_extras.find(name);
+	return it == nullptr ? 0 : it->precision;
 }
 
 bool shell_state::assign_parameter(std::string_view name, std::string_view value) {
@@ -3043,11 +3050,12 @@ bool shell_state::derive_value(uint8_t attrs, uint32_t width, std::string_view r
 			}
 		}
 		if (numeric_kind != 0) [[unlikely]] {
-			// `typeset -E` and `-F`: the value in its float form.
+			// `typeset -E` and `-F`: the value in its float form - or, for
+			// 'g', every digit of it, which is what the variable keeps.
 			char text[400];
 			const size_t n = format_float(is_float ? real : static_cast<double>(number),
-			                              numeric_kind, precision != 0 ? precision : 10, text,
-			                              sizeof text);
+			                              numeric_kind == 'g' ? 0 : numeric_kind,
+			                              precision != 0 ? precision : 10, text, sizeof text);
 			out.assign(std::string_view{text, n});
 		} else {
 			out.assign(tl::decimal{number});
@@ -3095,10 +3103,23 @@ bool shell_state::set_with_attributes(variable& v, std::string_view name, std::s
 		found = _attribute_extras.try_emplace(name).first;
 	attribute_extra& extra = *found;
 	tl::small_string number;
+	tl::small_string shown_number;
+	std::string_view to_show;
 	if ((v.attrs & attr_integer) != 0) {
-		if (!derive_value(attr_integer, 0, value, number, true, extra.numeric_kind, extra.precision))
+		// A float keeps every digit, and shows them in its form: `float -E3
+		// f=3.14159; float -F f` is 3.142, as zsh's double gives it.
+		if (!derive_value(attr_integer, 0, value, number, true,
+		                  extra.numeric_kind != 0 ? 'g' : 0, 0))
 			return false;
 		value = number;
+		if (extra.numeric_kind != 0) [[unlikely]] {
+			char text[400];
+			const size_t n = format_float(std::strtod(number.c_str(), nullptr), extra.numeric_kind,
+			                              extra.precision != 0 ? extra.precision : 10, text,
+			                              sizeof text);
+			shown_number.assign(std::string_view{text, n});
+			to_show = shown_number;
+		}
 	}
 	// The text as assigned is kept; an integer keeps the number it came to, so
 	// `typeset -p` prints `i=3` for `i=1+2`, as zsh does.
@@ -3107,8 +3128,8 @@ bool shell_state::set_with_attributes(variable& v, std::string_view name, std::s
 	if (extra.width == 0 && (v.attrs & (attr_left | attr_right | attr_zero)) != 0)
 		extra.width = static_cast<uint32_t>(characters(raw));
 	tl::small_string shown;
-	if (!derive_value(v.attrs, extra.width, raw, shown, false, 0, 0,
-	                  extra.numeric_kind == 0 ? extra.base : 0))
+	if (!derive_value(v.attrs, extra.width, to_show.data() != nullptr ? to_show : raw.view(),
+	                  shown, false, 0, 0, extra.numeric_kind == 0 ? extra.base : 0))
 		return false;
 	extra.raw = std::move(raw);
 	const bool unchanged = in_environment(v) && v.value == shown;
