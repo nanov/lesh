@@ -3,6 +3,7 @@
 // defaults.
 
 #include "working_directory.h"
+#include "sound/engine.h"
 
 #include <gtest/gtest.h>
 
@@ -35,10 +36,18 @@ int main(int argc, char** argv) {
 	// A test about an inherited ignore sets the ignore itself.
 	::signal(SIGINT, SIG_DFL);
 	::signal(SIGQUIT, SIG_DFL);
+	// NO TEST MAKES A SOUND (#416). Anything in this process that reaches the
+	// sound engine - a `sound` builtin, `lesh.sound`, `setopt sound` - gets
+	// miniaudio's null device, which renders into nothing on a thread of its
+	// own. The real binary the pty tests exec keeps the platform's device, and
+	// no case there plays.
+	lesh::sound::testing::select(lesh::sound::testing::backend::null);
 	::testing::InitGoogleTest(&argc, argv);
 	// Appended, so it runs BEFORE the default printer at the end of a case: see
 	// the note on the class.
 	::testing::UnitTest::GetInstance()->listeners().Append(
 		new lesh::testing::working_directory_listener);
-	return RUN_ALL_TESTS();
+	const int status = RUN_ALL_TESTS();
+	lesh::sound::shutdown();
+	return status;
 }
