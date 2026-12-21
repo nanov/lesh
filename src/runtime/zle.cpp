@@ -172,14 +172,16 @@ struct keymap_row {
 
 // zsh's keymaps lesh has. `command` (execute-named-cmd's prompt) and `.safe`
 // have no counterpart, and `menuselect` is what zsh/complist adds - lesh's
-// completion menu is always there.
+// completion menu is always there. `isearch` is Ctrl-R's, which is the
+// `history` panel's keymap since ADR-0023 step 4 (#381); `zi`'s `picker`, the
+// map it was copied from, has no zsh name.
 constexpr keymap_row kKeymaps[] = {
 	{"emacs", "emacs"},
 	{"viins", "vi_insert"},
 	{"vicmd", "vi_command"},
 	{"viopp", "vi_operator_pending"},
 	{"visual", "vi_visual"},
-	{"isearch", "picker"},
+	{"isearch", "history"},
 	{"menuselect", "pager"},
 };
 
@@ -200,7 +202,7 @@ std::string_view lesh_keymap_name(std::string_view zsh_name) noexcept {
 }
 
 family family_of(std::string_view lesh_keymap) noexcept {
-	if (lesh_keymap == "picker")
+	if (lesh_keymap == "history" || lesh_keymap == "picker")
 		return family::isearch;
 	if (lesh_keymap == "pager")
 		return family::menu;
@@ -341,7 +343,8 @@ constexpr widget_row kLine[] = {
 	{"autosuggest-execute", "execute_autosuggestion"},
 };
 
-// The history search's keymap (zsh's `isearch`, lesh's `picker`).
+// The history search's keymap (zsh's `isearch`, lesh's `history`), and the
+// `picker` map `zi` keeps: the same actions.
 constexpr widget_row kIsearch[] = {
 	{"accept-line", "picker_accept_line"},
 	{"accept-search", "picker_accept"},

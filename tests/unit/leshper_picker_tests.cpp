@@ -14,12 +14,17 @@
 #include "leshper/host.h"
 #include "leshper/keymap.h"
 #include "leshper/layout.h"
+#include "leshper/pager.h"
+#include "leshper/panel.h"
 #include "leshper/registry.h"
 #include "leshper/state.h"
+#include "leshper/surface.h"
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstddef>
+#include <cstdio>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -158,7 +163,8 @@ TEST(LeshperPicker, CtrlROpensOverTheLineWithTheLineAsTheQuery) {
 	const effects produced = press(s, ctrl_r);
 
 	ASSERT_TRUE(s.picker.active);
-	EXPECT_EQ(top_layer(s), keymap_registry::picker);
+	EXPECT_EQ(top_layer(s), keymap_registry::history) << "the history panel's copy of `picker`";
+	EXPECT_EQ(s.picker.definition, LESH_PANEL_HISTORY);
 	EXPECT_EQ(s.picker.query, "git") << "atuin and fish both search for what was typed";
 	EXPECT_EQ(s.picker.cursor, 3u);
 	EXPECT_EQ(text_of(s), "git") << "the buffer is not touched by opening";
@@ -501,4 +507,379 @@ TEST(LeshperPicker, TheHostOpensAPickerWithNoActionAndNoBufferChange) {
 	          LESH_ERR_NOTFOUND);
 	EXPECT_FALSE(t.picker.active);
 	EXPECT_EQ(t.keymaps.layers.size(), 1u);
+}
+
+// ===========================================================================
+// The picture on the panel core (ADR-0023 step 4, #381)
+// ===========================================================================
+//
+// THE ORACLE is #251's `render_picker`, copied here as it was in pager.cpp the
+// commit before step 4 deleted it, with the pens the loop always gave it (it
+// never set `picker_pen`, so these defaults were the only ones ever drawn). The
+// panel core must draw every state below cell for cell as it did: glyph, pen
+// and width, on a band of the same rows.
+
+namespace {
+
+struct oracle_pens {
+	style header{style{color::of_default(), color::of_default(), attribute::dim}};
+	style entry{};
+	style selected{style{color::of_default(), color::of_default(), attribute::reverse}};
+	attribute match = attribute::bold | attribute::underline;
+};
+
+std::uint16_t oracle_slice(cluster_pool& pool, surface& page, std::uint16_t row,
+                           std::uint16_t column, std::string_view text, const style& pen,
+                           const style& newline_pen) {
+	while (!text.empty() && column < page.columns()) {
+		std::size_t stop = 0;
+		while (stop < text.size() && text[stop] != '\n' && text[stop] != '\t')
+			++stop;
+		if (stop > 0)
+			column = page.write(pool, row, column, text.substr(0, stop), pen);
+		if (stop == text.size())
+			break;
+		column = page.write(pool, row, column, text[stop] == '\n' ? "↵" : " ",
+		                    text[stop] == '\n' ? newline_pen : pen);
+		text.remove_prefix(stop + 1);
+	}
+	return column;
+}
+
+void oracle_render(surface& page, cluster_pool& pool, const picker_state& picker,
+                   std::uint16_t columns, std::uint16_t max_rows) {
+	const oracle_pens pens;
+	page.cursor() = cursor_placement{};
+	if (!picker.active || columns == 0 || max_rows == 0) {
+		page.resize(0, 0);
+		return;
+	}
+	const std::size_t shown_rows =
+		std::min<std::size_t>(picker.row_count, static_cast<std::size_t>(max_rows - 1));
+	page.resize(columns, static_cast<std::uint16_t>(1 + shown_rows));
+	char where[64];
+	int written = 0;
+	if (picker.total == 0)
+		written = std::snprintf(where, sizeof(where), "  no matches");
+	else
+		written = std::snprintf(where, sizeof(where), "  %zu/%zu", picker.selected + 1,
+		                        picker.total);
+	const std::uint16_t column = page.write(pool, 0, 0, picker.label, pens.header);
+	if (written > 0)
+		page.write(pool, 0, column,
+		           std::string_view{where, std::min<std::size_t>(static_cast<std::size_t>(written),
+		                                                         sizeof(where) - 1)},
+		           pens.header);
+	const std::size_t selected_row = picker.selected_row();
+	style newline_pen = pens.entry;
+	newline_pen.attrs = newline_pen.attrs | attribute::dim;
+	for (std::size_t at = 0; at < shown_rows; ++at) {
+		const picker_row& one = picker.rows[at];
+		const auto row = static_cast<std::uint16_t>(1 + at);
+		const bool is_selected = at == selected_row;
+		const style& pen = is_selected ? pens.selected : pens.entry;
+		if (is_selected)
+			for (std::uint16_t x = 0; x < page.columns(); ++x) {
+				cell& one_cell = page.at(row, x);
+				one_cell = blank_cell;
+				one_cell.pen = pen;
+			}
+		style match_pen = pen;
+		match_pen.attrs = match_pen.attrs | pens.match;
+		const style row_newline = is_selected ? pen : newline_pen;
+		const std::string_view text{one.text};
+		std::size_t from = 0;
+		std::uint16_t x = 0;
+		const std::size_t last_span =
+			std::min<std::size_t>(static_cast<std::size_t>(one.first_span) + one.span_count,
+			                      picker.spans.size());
+		for (std::size_t s = one.first_span; s < last_span && x < page.columns(); ++s) {
+			const picker_span& span = picker.spans[s];
+			const std::size_t start = std::min<std::size_t>(span.start, text.size());
+			const std::size_t end = std::min<std::size_t>(span.end, text.size());
+			if (start < from || end <= start)
+				continue;
+			x = oracle_slice(pool, page, row, x, text.substr(from, start - from), pen, row_newline);
+			x = oracle_slice(pool, page, row, x, text.substr(start, end - start), match_pen,
+			                 row_newline);
+			from = end;
+		}
+		if (from < text.size())
+			oracle_slice(pool, page, row, x, text.substr(from), pen, row_newline);
+	}
+}
+
+// Cell for cell: glyph text (the pools differ), pen and width.
+::testing::AssertionResult same_picture(const surface& want, const cluster_pool& want_pool,
+                                        const surface& got, const cluster_pool& got_pool) {
+	if (want.rows() != got.rows() || want.columns() != got.columns())
+		return ::testing::AssertionFailure()
+		       << "size " << got.rows() << "x" << got.columns() << ", oracle " << want.rows()
+		       << "x" << want.columns();
+	for (std::uint16_t r = 0; r < want.rows(); ++r)
+		for (std::uint16_t c = 0; c < want.columns(); ++c) {
+			const cell& a = want.at(r, c);
+			const cell& b = got.at(r, c);
+			const std::string_view ga = a.glyph.is_continuation() ? std::string_view{"<cont>"}
+			                                                      : want_pool.cluster_of(a.glyph);
+			const std::string_view gb = b.glyph.is_continuation() ? std::string_view{"<cont>"}
+			                                                      : got_pool.cluster_of(b.glyph);
+			if (ga != gb || !(a.pen == b.pen) || a.width != b.width)
+				return ::testing::AssertionFailure()
+				       << "cell " << r << "," << c << ": got '" << gb << "' w" << int{b.width}
+				       << " attrs " << static_cast<int>(b.pen.attrs) << ", oracle '" << ga
+				       << "' w" << int{a.width} << " attrs " << static_cast<int>(a.pen.attrs);
+		}
+	return ::testing::AssertionSuccess();
+}
+
+struct fixture_row {
+	const char* text;
+	std::vector<picker_span> spans;
+};
+
+void fill(picker_state& picker, std::string_view label, const std::vector<fixture_row>& rows,
+          std::size_t total, std::size_t selected) {
+	picker.active = true;
+	picker.label = label;
+	picker.rows.clear();
+	picker.spans.clear();
+	for (const fixture_row& one : rows) {
+		picker.rows.push_back({one.text, static_cast<std::uint32_t>(picker.spans.size()),
+		                       static_cast<std::uint32_t>(one.spans.size())});
+		for (const picker_span& span : one.spans)
+			picker.spans.push_back(span);
+	}
+	picker.row_count = rows.size();
+	picker.total = total;
+	picker.first = 0;
+	picker.selected = selected;
+}
+
+} // namespace
+
+TEST(LeshperPicker, ThePanelCoreDrawsWhatRenderPickerDrew) {
+	// Spans on cluster boundaries, as the host's index produces them.
+	const std::vector<std::vector<fixture_row>> lists{
+		{},
+		{{"git status", {{0, 3}}}},
+		{{"git status --short", {{0, 3}, {4, 10}}},
+		 {"git log\n--oneline\n-n 5", {{0, 3}}},
+		 {"git\tdiff\t--stat", {{0, 3}}},
+		 {"make -j8", {}},
+		 {"", {}},
+		 {"echo 日本語 and more", {{5, 14}}},
+		 {"printf x 🙂 y", {{9, 13}}},
+		 {"cafe\xCC\x81 au lait", {{0, 6}}},
+		 {"ls -la /usr/local/share/very/long/path/that/goes/on/and/on/past/the/edge", {{3, 6}}},
+		 {"tail\n", {{0, 4}}},
+		 {"\n\n", {}},
+		 {"echo done", {{0, 9}}}},
+	};
+	const std::vector<std::string_view> labels{"global", "",
+	                                           "a label far wider than any narrow screen"};
+	const std::uint16_t widths[] = {1, 2, 3, 5, 8, 13, 20, 40, 80};
+	const std::uint16_t heights[] = {1, 2, 3, 4, 6, 12, 24, 40};
+	std::size_t compared = 0;
+	for (const auto& rows : lists)
+		for (const std::string_view label : labels)
+			for (const std::size_t selected : {std::size_t{0}, std::size_t{2}, std::size_t{30}})
+				for (const std::uint16_t columns : widths)
+					for (const std::uint16_t height : heights) {
+						state s;
+						s.columns = columns;
+						s.rows = height;
+						const std::size_t total = rows.empty() ? 0 : rows.size() + 30;
+						fill(s.picker, label, rows, total, rows.empty() ? 0 : selected);
+						cluster_pool got_pool;
+						const layout_input in = input_for(s, "$ ");
+						const layout made = lay_out(got_pool, in);
+						cluster_pool want_pool;
+						surface want;
+						oracle_render(want, want_pool, s.picker, columns, pager_row_budget(height));
+						SCOPED_TRACE(::testing::Message()
+						             << rows.size() << " rows, label '" << label << "', selected "
+						             << selected << ", " << columns << "x" << height);
+						ASSERT_TRUE(same_picture(want, want_pool, made.page(), got_pool));
+						ASSERT_EQ(made.pager_rows, want.rows());
+						++compared;
+					}
+	EXPECT_GT(compared, 1000u);
+}
+
+TEST(LeshperPicker, AMatchEndingInsideAClusterTakesTheWholeCluster) {
+	// THE ONE PLACE THE PICTURE DIFFERS, on purpose. `cafe` + U+0301 searched
+	// for `e` is a match that ends between the base and its mark: the host's
+	// substring spans are on code points, not clusters. `render_picker` wrote
+	// the two halves separately and the mark was lost - a bare `e`. The panel
+	// core snaps a span out to the cluster (`panel_window::add_span`), so the
+	// cell is the `é` that was typed, in the match pen.
+	state s;
+	s.columns = 20;
+	s.rows = 12;
+	fill(s.picker, "global", {{"cafe\xCC\x81", {{3, 4}}}}, 1, 0);
+	cluster_pool got_pool;
+	const layout made = lay_out(got_pool, input_for(s, "$ "));
+	cluster_pool want_pool;
+	surface want;
+	oracle_render(want, want_pool, s.picker, s.columns, pager_row_budget(s.rows));
+	EXPECT_EQ(want_pool.cluster_of(want.at(1, 3).glyph), "e") << "the old picture lost the mark";
+	const cell& got = made.page().at(1, 3);
+	EXPECT_EQ(got_pool.cluster_of(got.glyph), "e\xCC\x81");
+	EXPECT_TRUE(got.pen.attrs == (attribute::reverse | attribute::bold | attribute::underline));
+}
+
+TEST(LeshperPicker, TheBuiltInDefinitionsDrawTheSamePicture) {
+	// Through the registry's `history` and `directories`, as the loop attaches
+	// them, rather than the fallback a bare layout input takes.
+	for (const std::uint32_t id : {LESH_PANEL_HISTORY, LESH_PANEL_DIRECTORIES}) {
+		state s;
+		s.columns = 30;
+		s.rows = 12;
+		const panel_registry& panels = context_of(s).actions().panels;
+		ASSERT_NE(panels.find(id), nullptr);
+		fill(s.picker, "dirs",
+		     {{"git status", {{0, 3}}}, {"git log\n--oneline", {{0, 3}}},
+		      {"日本語 git\tdiff", {{10, 13}}}},
+		     3, 1);
+		s.picker.definition = id;
+		layout_input in = input_for(s, "$ ");
+		attach_panels(in, s, panels);
+		ASSERT_EQ(in.picker_definition, panels.find(id));
+		cluster_pool got_pool;
+		const layout made = lay_out(got_pool, in);
+		cluster_pool want_pool;
+		surface want;
+		oracle_render(want, want_pool, s.picker, s.columns, pager_row_budget(s.rows));
+		EXPECT_TRUE(same_picture(want, want_pool, made.page(), got_pool)) << "panel " << id;
+	}
+}
+
+// ===========================================================================
+// The panels (ADR-0023 step 4, #381)
+// ===========================================================================
+
+TEST(LeshperPicker, HistoryAndDirectoriesAreBuiltInPanelsWithTodaysOptionSet) {
+	state s;
+	const panel_registry& panels = context_of(s).actions().panels;
+	const panel_definition* history = panels.find(LESH_PANEL_HISTORY);
+	const panel_definition* directories = panels.find(LESH_PANEL_DIRECTORIES);
+	ASSERT_NE(history, nullptr);
+	ASSERT_NE(directories, nullptr);
+	EXPECT_EQ(panels.id_of("history"), LESH_PANEL_HISTORY);
+	EXPECT_EQ(panels.id_of("directories"), LESH_PANEL_DIRECTORIES);
+	EXPECT_EQ(history->config.keys, keymap_registry::history);
+	EXPECT_EQ(directories->config.keys, keymap_registry::picker) << "zi keeps `picker`";
+	EXPECT_EQ(history->config.source, LESH_PICKER_HISTORY);
+	EXPECT_EQ(directories->config.source, LESH_PICKER_DIRECTORIES);
+	for (const panel_definition* one : {history, directories}) {
+		EXPECT_TRUE(one->picker_lane);
+		EXPECT_EQ(one->options.height, 10u);
+		EXPECT_TRUE(one->options.input_on_line) << "B7: the query is the edit line";
+		EXPECT_EQ(one->options.filter, 0u) << "global first";
+		EXPECT_EQ(one->config.placement, panel_placement::below);
+		EXPECT_TRUE(one->config.focusable);
+		EXPECT_TRUE(one->config.modal);
+	}
+}
+
+TEST(LeshperPicker, TheHistoryKeymapIsACopyOfPickerThatDivergesFreely) {
+	state s;
+	keymap_registry& maps = context_of(s).keymaps();
+	keymap* history = maps.find(keymap_registry::history);
+	const keymap* picker = maps.find(keymap_registry::picker);
+	ASSERT_NE(history, nullptr);
+	ASSERT_NE(picker, nullptr);
+	EXPECT_TRUE(*history == *picker) << "Ctrl-R starts with every key it had";
+	EXPECT_NE(static_cast<const keymap*>(history), picker) << "a copy, not an alias";
+}
+
+namespace {
+
+struct panel_probe {
+	int32_t open = -1, moved = -1, status = -1, cycled = -1, edited = -1, view = -1,
+	        bad_view = -1;
+	int32_t opened = 0;
+	uint32_t panel = 0, filter = 0;
+	size_t total = 0, selected = 0;
+	char picked[32]{};
+	size_t picked_length = 0;
+};
+
+} // namespace
+
+TEST(LeshperPicker, ThePanelVerbsActOnAnOpenPicker) {
+	vector_host door{{"git status", "git log", "git diff", "make"}};
+	state s = attached(door, "git");
+	panel_probe seen;
+	ASSERT_EQ(lesh_action_register(
+		          &context_of(s).actions(), "probe_panels",
+		          [](lesh_editor* e, const lesh_invocation*, void* data) -> int32_t {
+			          auto& p = *static_cast<panel_probe*>(data);
+			          p.open = lesh_panel_open(e, LESH_PANEL_HISTORY, "git", 3);
+			          p.moved = lesh_panel_move(e, 1, LESH_PANEL_BY_ROW);
+			          p.edited = lesh_panel_edit(e, LESH_PICKER_INSERT, " ", 1);
+			          p.cycled = lesh_panel_cycle_filter(e);
+			          p.view = lesh_panel_view(e, 0);
+			          p.bad_view = lesh_panel_view(e, 1);
+			          p.status = lesh_panel_status(e, &p.opened, &p.panel, nullptr, &p.filter,
+			                                       &p.total, &p.selected);
+			          (void)lesh_panel_selected(e, 0, p.picked, sizeof(p.picked), &p.picked_length);
+			          return LESH_OK;
+		          },
+		          &seen),
+	          LESH_OK);
+	ASSERT_EQ(context_of(s).loop().invoke(s, "probe_panels", invocation{}).status, LESH_OK);
+	EXPECT_EQ(seen.open, LESH_OK);
+	EXPECT_EQ(seen.moved, LESH_OK);
+	EXPECT_EQ(seen.edited, LESH_OK);
+	EXPECT_EQ(seen.cycled, LESH_OK);
+	EXPECT_EQ(seen.view, LESH_OK);
+	EXPECT_EQ(seen.bad_view, LESH_ERR_INVAL) << "a picker panel has the one view";
+	EXPECT_EQ(seen.status, LESH_OK);
+	EXPECT_EQ(seen.opened, 1);
+	EXPECT_EQ(seen.panel, LESH_PANEL_HISTORY);
+	EXPECT_EQ(seen.filter, 1u);
+	EXPECT_EQ(s.picker.query, "git ");
+	EXPECT_EQ(s.keymaps.layers.back(), keymap_registry::history);
+	EXPECT_EQ(std::string(seen.picked, seen.picked_length), selected_text(s));
+
+	// The accept is the panel verb too.
+	ASSERT_EQ(lesh_action_register(&context_of(s).actions(), "probe_accept",
+	                               [](lesh_editor* e, const lesh_invocation*, void*) -> int32_t {
+		                               return lesh_panel_accept(e, LESH_PANEL_ACCEPT_EDIT);
+	                               },
+	                               nullptr),
+	          LESH_OK);
+	const std::string chosen = selected_text(s);
+	ASSERT_EQ(context_of(s).loop().invoke(s, "probe_accept", invocation{}).status, LESH_OK);
+	EXPECT_FALSE(s.picker.active);
+	EXPECT_EQ(text_of(s), chosen);
+	EXPECT_EQ(s.keymaps.layers.size(), 1u);
+	EXPECT_TRUE(door.asked.back().accepted);
+}
+
+TEST(LeshperPicker, ThePickerVerbsAreWrappersThatStillAnswerNotFoundWhenClosed) {
+	vector_host door{{"git status", "make"}};
+	state s = attached(door);
+	ASSERT_EQ(lesh_action_register(
+		          &context_of(s).actions(), "probe_closed",
+		          [](lesh_editor* e, const lesh_invocation*, void*) -> int32_t {
+			          if (lesh_picker_move(e, 1) != LESH_ERR_NOTFOUND
+			              || lesh_picker_edit(e, LESH_PICKER_INSERT, "x", 1) != LESH_ERR_NOTFOUND
+			              || lesh_picker_cycle_filter(e) != LESH_ERR_NOTFOUND
+			              || lesh_picker_accept(e) != LESH_ERR_NOTFOUND
+			              || lesh_picker_close(e) != LESH_OK)
+				          return LESH_ERR_INVAL;
+			          // `lesh_picker_open` is `zi`'s: the `picker` map, whatever the source.
+			          return lesh_picker_open(e, LESH_PICKER_HISTORY, "ma", 2);
+		          },
+		          nullptr),
+	          LESH_OK);
+	ASSERT_EQ(context_of(s).loop().invoke(s, "probe_closed", invocation{}).status, LESH_OK);
+	EXPECT_TRUE(s.picker.active);
+	EXPECT_EQ(s.picker.definition, LESH_PANEL_DIRECTORIES);
+	EXPECT_EQ(s.picker.source, LESH_PICKER_HISTORY) << "the source is the caller's";
+	EXPECT_EQ(s.keymaps.layers.back(), keymap_registry::picker);
+	EXPECT_EQ(selected_text(s), "make");
 }

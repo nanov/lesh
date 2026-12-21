@@ -268,12 +268,14 @@ TEST(LeshperKeymapRegistry, TheDefaultsAreTheModesPlusTheirSubModes) {
 	// sub-modes they push - operator-pending, visual, and the two one-shot maps
 	// that catch the argument key of `f` and `r` - and the pager pushes a fifth.
 	// Every one of them is an ordinary keymap, which is the point: nothing in
-	// dispatch knows that five of these are pushed rather than swapped.
+	// dispatch knows that five of these are pushed rather than swapped. The
+	// picker's (#251) and, since ADR-0023 step 4, the `history` panel's copy
+	// of it are two more.
 	keymap_registry maps;
 	maps.install_defaults();
 	std::vector<std::string> names;
 	maps.names(names);
-	EXPECT_EQ(names, (std::vector<std::string>{"emacs", "pager", "picker", "vi_command",
+	EXPECT_EQ(names, (std::vector<std::string>{"emacs", "history", "pager", "picker", "vi_command",
 	                                           "vi_find_char", "vi_insert",
 	                                           "vi_operator_pending",
 	                                           "vi_replace_char", "vi_visual"}));

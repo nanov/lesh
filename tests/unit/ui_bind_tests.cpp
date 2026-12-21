@@ -157,7 +157,7 @@ TEST(UiBind, ListsTheKeymapsItHas) {
 	const bind_run ran = run_bind({"bind", "-l"});
 	EXPECT_EQ(ran.status, 0);
 	EXPECT_EQ(ran.output,
-	          "emacs\npager\npicker\nvi_command\nvi_find_char\nvi_insert\n"
+	          "emacs\nhistory\npager\npicker\nvi_command\nvi_find_char\nvi_insert\n"
 	          "vi_operator_pending\nvi_replace_char\nvi_visual\n");
 }
 
@@ -1024,7 +1024,8 @@ TEST(UiBindkey, AZshWidgetBindsTheLeshActionAtBindTime) {
 	EXPECT_EQ(run_bind({"bindkey", "-a", "H", "vi-beginning-of-line"}).status, 0);
 	EXPECT_EQ(bound(context, "vi_command", "H"), "beginning_of_line");
 	EXPECT_EQ(run_bind({"bindkey", "-M", "isearch", "^G", "send-break"}).status, 0);
-	EXPECT_EQ(bound(context, "picker", "<C-g>"), "picker_cancel");
+	EXPECT_EQ(bound(context, "history", "<C-g>"), "picker_cancel")
+		<< "isearch is Ctrl-R's keymap, the history panel's (ADR-0023 step 4)";
 
 	// `undefined-key` and `-r` both unbind.
 	EXPECT_EQ(run_bind({"bindkey", "^G", "undefined-key"}).status, 0);

@@ -619,7 +619,8 @@ bool ask_picker(lesh_editor* editor, bool fresh) {
 		return false;
 	lesh::leshper::host& door = *editor->registry->host;
 
-	const std::size_t count = lesh::leshper::picker_visible_rows(target.rows);
+	const std::size_t count =
+		lesh::leshper::picker_visible_rows(target.rows, picker.options.height);
 	if (picker.selected < picker.first)
 		picker.first = picker.selected;
 	else if (picker.selected >= picker.first + count)
@@ -672,13 +673,22 @@ bool ask_picker(lesh_editor* editor, bool fresh) {
 	return true;
 }
 
+// The keymap an open picker pushed: its panel definition's, else `picker`.
+std::string_view picker_keys(const lesh_editor* editor, std::uint32_t definition) noexcept {
+	const lesh::leshper::panel_definition* def =
+		editor->registry == nullptr ? nullptr : editor->registry->panels.find(definition);
+	return def == nullptr || def->config.keys.empty() ? picker_keymap_name
+	                                                  : std::string_view{def->config.keys};
+}
+
 // Closes the picker: the layer it pushed, the host's snapshot, the state.
 // `accepted`: closed by an accept of the selected match, which the host is told.
 void close_picker(lesh_editor* editor, bool accepted = false) {
 	lesh::leshper::state& target = *editor->target;
 	if (!target.picker.active)
 		return;
-	if (!target.keymaps.layers.empty() && target.keymaps.layers.back() == picker_keymap_name)
+	if (!target.keymaps.layers.empty()
+	    && target.keymaps.layers.back() == picker_keys(editor, target.picker.definition))
 		target.keymaps.pop();
 	if (editor->registry->host != nullptr) {
 		lesh::leshper::want_picker closing{};
@@ -962,6 +972,123 @@ int32_t requery(lesh_editor* editor) {
 		close_picker(editor);
 		return LESH_ERR_NOTFOUND;
 	}
+	return LESH_OK;
+}
+
+// --- The picker panels (ADR-0023 step 4, #381) -------------------------------
+//
+// `history` and `directories` are panels whose slot is `state::picker` and
+// whose rows come through `want_picker`. While one is open it is modal and
+// topmost, so every panel verb acts on it first, through these; the
+// `lesh_picker_*` verbs are wrappers over the panel verbs.
+//
+// WRITTEN THROUGH TO THE STATE, the pager's reasoning: the picker is not in the
+// undo history and dispatch reads the keymap stack back the instant the action
+// returns. The one write that touches the buffer - the accept - stages, so it
+// is one undo entry through the ordinary commit.
+
+bool picker_open(const lesh_editor* editor) noexcept { return editor->target->picker.active; }
+
+// Opens picker panel `definition` over `source` with its option set.
+int32_t open_picker_panel(lesh_editor* editor, std::uint32_t definition, std::uint32_t source,
+                          const char* query, std::size_t length) {
+	if (query == nullptr && length != 0)
+		return LESH_ERR_INVAL;
+	if (editor->registry == nullptr || editor->registry->host == nullptr)
+		return LESH_ERR_NOTFOUND;
+	const panel_definition* def = editor->registry->panels.find(definition);
+	const lesh::leshper::panel_options options =
+		def == nullptr ? lesh::leshper::panel_options{} : def->options;
+	// The query inside the panel is step 5's, with `history_up`.
+	if (!options.input_on_line)
+		return LESH_ERR_INVAL;
+	close_picker(editor);
+	// ONE MENU AT A TIME: a completion pager open under the picker would be a
+	// second opaque layer the picker's Esc does not close.
+	close_pager(editor);
+	// The role names, so the loop draws the panel through the theme's pens.
+	intern_panel_roles(editor->registry);
+
+	lesh::leshper::picker_state& picker = editor->target->picker;
+	picker.active = true;
+	picker.definition = definition;
+	picker.options = options;
+	picker.source = source;
+	picker.filter = options.filter;
+	picker.query.assign(query == nullptr ? "" : query, length);
+	picker.cursor = picker.query.size();
+	picker.selected = 0;
+	picker.first = 0;
+	if (!ask_picker(editor, true)) {
+		picker.end();
+		return LESH_ERR_NOTFOUND;
+	}
+	editor->target->keymaps.push(picker_keys(editor, definition));
+	return LESH_OK;
+}
+
+int32_t picker_edit(lesh_editor* editor, std::uint32_t op, const char* bytes, std::size_t length) {
+	lesh::leshper::picker_state& picker = editor->target->picker;
+	bool changed = false;
+	const int32_t status = edit_query(picker.query, picker.cursor, op, bytes, length, changed);
+	if (status != LESH_OK)
+		return status;
+	if (changed)
+		return requery(editor);
+	++picker.revision;
+	return LESH_OK;
+}
+
+int32_t picker_move(lesh_editor* editor, std::int64_t by) {
+	lesh::leshper::picker_state& picker = editor->target->picker;
+	if (picker.total == 0 || by == 0)
+		return LESH_OK;
+	// CLAMPED, not wrapped: the far end of a history is its oldest entry, and a
+	// Down that wrapped to the top of a ten-thousand-line list would be a jump
+	// nobody meant. atuin clamps too.
+	const std::size_t last = picker.total - 1;
+	std::size_t to = picker.selected;
+	if (by > 0)
+		to = static_cast<std::uint64_t>(by) >= last - to ? last : to + static_cast<std::size_t>(by);
+	else
+		to = static_cast<std::uint64_t>(-(by + 1)) + 1 >= to
+		         ? 0
+		         : to - (static_cast<std::size_t>(-(by + 1)) + 1);
+	if (to == picker.selected)
+		return LESH_OK;
+	picker.selected = to;
+	// INSIDE THE WINDOW IS A REPAINT, OUTSIDE IS A QUESTION: the host is asked
+	// only when the selection scrolls the list.
+	if (picker.selected_row() < picker.row_count) {
+		++picker.revision;
+		return LESH_OK;
+	}
+	if (!ask_picker(editor, false)) {
+		close_picker(editor);
+		return LESH_ERR_NOTFOUND;
+	}
+	return LESH_OK;
+}
+
+int32_t picker_cycle_filter(lesh_editor* editor) {
+	++editor->target->picker.filter;   // the host wraps it into the source's range
+	return requery(editor);
+}
+
+// THE WHOLE BUFFER, cursor at the end - where a recall lands (#253), and where
+// atuin and fish leave it. The host is told WHICH match was taken as the
+// picker closes, so a host that opened it for its own question (`zi`) has its
+// answer.
+int32_t picker_accept(lesh_editor* editor) {
+	const lesh::leshper::picker_state& picker = editor->target->picker;
+	const std::size_t row = picker.selected_row();
+	if (row >= picker.row_count)
+		return LESH_ERR_NOTFOUND;
+	editor->staged.assign(picker.rows[row].text);
+	editor->staged_cursor = editor->staged.size();
+	editor->buffer_written = true;
+	editor->cursor_written = true;
+	close_picker(editor, true);
 	return LESH_OK;
 }
 
@@ -2695,122 +2822,52 @@ int32_t lesh_pager_filter_pop(lesh_editor* editor) {
 
 // --- The picker (#251) -------------------------------------------------------
 //
-// WRITTEN THROUGH TO THE STATE, the pager's reasoning: the picker is not in the
-// undo history and dispatch reads the keymap stack back the instant the action
-// returns. The one write that touches the buffer - the accept - stages, so it
-// is one undo entry through the ordinary commit.
+// THIN WRAPPERS OVER THE PANEL VERBS since ADR-0023 step 4 (#381): a picker is
+// the `directories` or `history` panel, and the panel verbs act on it. Each
+// keeps its own answer for "no picker open", LESH_ERR_NOTFOUND, so a panel
+// open beside no picker is never what one of these moves.
 
 int32_t lesh_picker_open(lesh_editor* editor, uint32_t source, const char* query,
                          size_t length) {
 	LESH_EDITOR_HANDLE(editor);
-	if (query == nullptr && length != 0)
-		return LESH_ERR_INVAL;
-	if (editor->registry == nullptr || editor->registry->host == nullptr)
-		return LESH_ERR_NOTFOUND;
-	close_picker(editor);
-	// ONE MENU AT A TIME: a completion pager open under the picker would be a
-	// second opaque layer the picker's Esc does not close.
-	close_pager(editor);
-
-	lesh::leshper::picker_state& picker = editor->target->picker;
-	picker.active = true;
-	picker.source = source;
-	picker.filter = 0;
-	picker.query.assign(query == nullptr ? "" : query, length);
-	picker.cursor = picker.query.size();
-	picker.selected = 0;
-	picker.first = 0;
-	if (!ask_picker(editor, true)) {
-		picker.end();
-		return LESH_ERR_NOTFOUND;
-	}
-	editor->target->keymaps.push(picker_keymap_name);
-	return LESH_OK;
+	return open_picker_panel(editor, LESH_PANEL_DIRECTORIES, source, query, length);
 }
 
 int32_t lesh_picker_edit(lesh_editor* editor, uint32_t op, const char* bytes, size_t length) {
 	LESH_EDITOR_HANDLE(editor);
 	if (bytes == nullptr && length != 0)
 		return LESH_ERR_INVAL;
-	lesh::leshper::picker_state& picker = editor->target->picker;
-	if (!picker.active)
+	if (!picker_open(editor))
 		return LESH_ERR_NOTFOUND;
-
-	bool changed = false;
-	const int32_t status = edit_query(picker.query, picker.cursor, op, bytes, length, changed);
-	if (status != LESH_OK)
-		return status;
-	if (changed)
-		return requery(editor);
-	++picker.revision;
-	return LESH_OK;
+	return lesh_panel_edit(editor, op, bytes, length);
 }
 
 int32_t lesh_picker_move(lesh_editor* editor, int64_t by) {
 	LESH_EDITOR_HANDLE(editor);
-	lesh::leshper::picker_state& picker = editor->target->picker;
-	if (!picker.active)
+	if (!picker_open(editor))
 		return LESH_ERR_NOTFOUND;
-	if (picker.total == 0 || by == 0)
-		return LESH_OK;
-	// CLAMPED, not wrapped: the far end of a history is its oldest entry, and a
-	// Down that wrapped to the top of a ten-thousand-line list would be a jump
-	// nobody meant. atuin clamps too.
-	const std::size_t last = picker.total - 1;
-	std::size_t to = picker.selected;
-	if (by > 0)
-		to = static_cast<std::uint64_t>(by) >= last - to ? last : to + static_cast<std::size_t>(by);
-	else
-		to = static_cast<std::uint64_t>(-(by + 1)) + 1 >= to
-		         ? 0
-		         : to - (static_cast<std::size_t>(-(by + 1)) + 1);
-	if (to == picker.selected)
-		return LESH_OK;
-	picker.selected = to;
-	// INSIDE THE WINDOW IS A REPAINT, OUTSIDE IS A QUESTION: the host is asked
-	// only when the selection scrolls the list.
-	if (picker.selected_row() < picker.row_count) {
-		++picker.revision;
-		return LESH_OK;
-	}
-	if (!ask_picker(editor, false)) {
-		close_picker(editor);
-		return LESH_ERR_NOTFOUND;
-	}
-	return LESH_OK;
+	return lesh_panel_move(editor, by, LESH_PANEL_BY_ROW);
 }
 
 int32_t lesh_picker_cycle_filter(lesh_editor* editor) {
 	LESH_EDITOR_HANDLE(editor);
-	lesh::leshper::picker_state& picker = editor->target->picker;
-	if (!picker.active)
+	if (!picker_open(editor))
 		return LESH_ERR_NOTFOUND;
-	++picker.filter;   // the host wraps it into the source's range
-	return requery(editor);
+	return lesh_panel_cycle_filter(editor);
 }
 
 int32_t lesh_picker_accept(lesh_editor* editor) {
 	LESH_EDITOR_HANDLE(editor);
-	const lesh::leshper::picker_state& picker = editor->target->picker;
-	if (!picker.active)
+	if (!picker_open(editor))
 		return LESH_ERR_NOTFOUND;
-	const std::size_t row = picker.selected_row();
-	if (row >= picker.row_count)
-		return LESH_ERR_NOTFOUND;
-	// THE WHOLE BUFFER, cursor at the end - where a recall lands (#253), and
-	// where atuin and fish leave it.
-	editor->staged.assign(picker.rows[row].text);
-	editor->staged_cursor = editor->staged.size();
-	editor->buffer_written = true;
-	editor->cursor_written = true;
-	close_picker(editor, true);
-	return LESH_OK;
+	return lesh_panel_accept(editor, LESH_PANEL_ACCEPT_EDIT);
 }
 
 int32_t lesh_picker_close(lesh_editor* editor) {
 	LESH_EDITOR_HANDLE(editor);
-	close_picker(editor);
-	return LESH_OK;
+	if (!picker_open(editor))
+		return LESH_OK;
+	return lesh_panel_close(editor);
 }
 
 int32_t lesh_picker_status(lesh_editor* editor, int32_t* open_out, uint32_t* source_out,
@@ -2905,6 +2962,8 @@ int32_t lesh_panel_open(lesh_editor* editor, uint32_t panel, const char* query, 
 	const panel_definition* def = editor->registry->panels.find(panel);
 	if (def == nullptr)
 		return LESH_ERR_INVAL;
+	if (def->picker_lane)
+		return open_picker_panel(editor, panel, def->config.source, query, length);
 	lesh::leshper::state& target = *editor->target;
 	panel_set& set = target.panels;
 	// RE-OPENING closes the open one first, so a definition is open once.
@@ -2948,6 +3007,10 @@ int32_t lesh_panel_open(lesh_editor* editor, uint32_t panel, const char* query, 
 
 int32_t lesh_panel_close(lesh_editor* editor) {
 	LESH_EDITOR_HANDLE(editor);
+	if (picker_open(editor)) {
+		close_picker(editor);
+		return LESH_OK;
+	}
 	lesh::leshper::state& target = *editor->target;
 	if (panel_slot_state* slot = acting_panel(target))
 		close_panel_at(editor, index_of(target.panels, *slot));
@@ -2959,6 +3022,14 @@ int32_t lesh_panel_move(lesh_editor* editor, int64_t by, uint32_t axis) {
 	if (axis != LESH_PANEL_BY_ROW && axis != LESH_PANEL_BY_PAGE)
 		return LESH_ERR_INVAL;
 	lesh::leshper::state& target = *editor->target;
+	if (picker_open(editor)) {
+		if (axis == LESH_PANEL_BY_PAGE) {
+			const auto page = static_cast<std::int64_t>(
+				lesh::leshper::picker_visible_rows(target.rows, target.picker.options.height));
+			by = by > INT64_MAX / page ? INT64_MAX : by < INT64_MIN / page ? INT64_MIN : by * page;
+		}
+		return picker_move(editor, by);
+	}
 	panel_slot_state* slot = acting_panel(target);
 	if (slot == nullptr)
 		return LESH_ERR_NOTFOUND;
@@ -2999,6 +3070,8 @@ int32_t lesh_panel_edit(lesh_editor* editor, uint32_t op, const char* bytes, siz
 	LESH_EDITOR_HANDLE(editor);
 	if (bytes == nullptr && length != 0)
 		return LESH_ERR_INVAL;
+	if (picker_open(editor))
+		return picker_edit(editor, op, bytes, length);
 	lesh::leshper::state& target = *editor->target;
 	panel_slot_state* slot = acting_panel(target);
 	if (slot == nullptr)
@@ -3024,6 +3097,9 @@ int32_t lesh_panel_edit(lesh_editor* editor, uint32_t op, const char* bytes, siz
 
 int32_t lesh_panel_view(lesh_editor* editor, uint32_t index) {
 	LESH_EDITOR_HANDLE(editor);
+	// A picker panel has the one view.
+	if (picker_open(editor))
+		return index == 0 || index == LESH_PANEL_VIEW_NEXT ? LESH_OK : LESH_ERR_INVAL;
 	lesh::leshper::state& target = *editor->target;
 	panel_slot_state* slot = acting_panel(target);
 	if (slot == nullptr)
@@ -3049,6 +3125,8 @@ int32_t lesh_panel_view(lesh_editor* editor, uint32_t index) {
 
 int32_t lesh_panel_cycle_filter(lesh_editor* editor) {
 	LESH_EDITOR_HANDLE(editor);
+	if (picker_open(editor))
+		return picker_cycle_filter(editor);
 	lesh::leshper::state& target = *editor->target;
 	panel_slot_state* slot = acting_panel(target);
 	if (slot == nullptr)
@@ -3070,6 +3148,13 @@ int32_t lesh_panel_accept(lesh_editor* editor, uint32_t how) {
 	LESH_EDITOR_HANDLE(editor);
 	if (how != LESH_PANEL_ACCEPT_EDIT && how != LESH_PANEL_ACCEPT_RUN)
 		return LESH_ERR_INVAL;
+	if (picker_open(editor)) {
+		const int32_t status = picker_accept(editor);
+		if (status != LESH_OK || how != LESH_PANEL_ACCEPT_RUN)
+			return status;
+		lesh_invocation none{};
+		return lesh_action_invoke(editor, "accept_line", &none);
+	}
 	lesh::leshper::state& target = *editor->target;
 	panel_slot_state* slot = acting_panel(target);
 	if (slot == nullptr)
@@ -3103,6 +3188,14 @@ int32_t lesh_panel_pick(lesh_editor* editor, uint32_t n) {
 	if (n < 1 || n > 9)
 		return LESH_ERR_INVAL;
 	lesh::leshper::state& target = *editor->target;
+	if (picker_open(editor)) {
+		lesh::leshper::picker_state& picker = target.picker;
+		const std::size_t row = picker.first + (n - 1);
+		if (row >= picker.total || n - 1 >= picker.row_count)
+			return LESH_ERR_NOTFOUND;
+		picker.selected = row;
+		return lesh_panel_accept(editor, LESH_PANEL_ACCEPT_EDIT);
+	}
 	panel_slot_state* slot = acting_panel(target);
 	if (slot == nullptr)
 		return LESH_ERR_NOTFOUND;
@@ -3119,6 +3212,22 @@ int32_t lesh_panel_status(lesh_editor* editor, int32_t* open_out, uint32_t* pane
                           size_t* selected_out) {
 	LESH_EDITOR_HANDLE(editor);
 	lesh::leshper::state& target = *editor->target;
+	if (picker_open(editor)) {
+		const lesh::leshper::picker_state& picker = target.picker;
+		if (open_out != nullptr)
+			*open_out = 1;
+		if (panel_out != nullptr)
+			*panel_out = picker.definition;
+		if (view_out != nullptr)
+			*view_out = 0;
+		if (filter_out != nullptr)
+			*filter_out = picker.filter;
+		if (total_out != nullptr)
+			*total_out = picker.total;
+		if (selected_out != nullptr)
+			*selected_out = picker.selected;
+		return LESH_OK;
+	}
 	const panel_slot_state* slot = acting_panel(target);
 	if (open_out != nullptr)
 		*open_out = slot == nullptr ? 0 : 1;
@@ -3139,6 +3248,16 @@ int32_t lesh_panel_selected(lesh_editor* editor, uint32_t column, char* out, siz
                             size_t* length_out) {
 	LESH_EDITOR_HANDLE(editor);
 	lesh::leshper::state& target = *editor->target;
+	if (picker_open(editor)) {
+		const lesh::leshper::picker_state& picker = target.picker;
+		const std::size_t row = picker.selected_row();
+		if (column != 0 || row >= picker.row_count) {
+			if (length_out != nullptr)
+				*length_out = 0;
+			return LESH_ERR_NOTFOUND;
+		}
+		return copy_out(picker.rows[row].text, out, capacity, length_out);
+	}
 	const panel_slot_state* slot = acting_panel(target);
 	const lesh::leshper::panel_cell* cell =
 		slot == nullptr ? nullptr : selected_cell(target, *slot, column);
@@ -3543,6 +3662,36 @@ bool apply_batch(state& target, reactor_batch& batch, bool& changed) {
 	target.proposals.apply(batch.reactor, batch.proposals);
 	changed = marked || offered || !batch.proposals.empty();
 	return true;
+}
+
+void install_builtin_panels(registry& reg) {
+	struct builtin {
+		std::string_view name;
+		std::uint32_t id;
+		std::uint32_t source;
+		std::string_view keys;
+	};
+	static constexpr builtin panels[] = {
+		{"history", LESH_PANEL_HISTORY, LESH_PICKER_HISTORY, keymap_registry::history},
+		{"directories", LESH_PANEL_DIRECTORIES, LESH_PICKER_DIRECTORIES, keymap_registry::picker},
+	};
+	for (const builtin& one : panels) {
+		// TODAY'S OPTION SET (#251) is the definition's default: ten rows below
+		// the line, at most half the screen, the query on the edit line, the
+		// source's first filter.
+		panel_config config;
+		config.placement = panel_placement::below;
+		config.focusable = true;
+		config.modal = true;
+		config.source = one.source;
+		config.keys.assign(one.keys);
+		const std::uint32_t id = reg.panels.define(one.name, config);
+		LESH_ASSERT(id == one.id);
+		panel_definition& def = *reg.panels.find(id);
+		make_picker_panel(def);
+		def.options = panel_options{};
+		def.picker_lane = true;
+	}
 }
 
 } // namespace lesh::leshper

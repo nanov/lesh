@@ -900,7 +900,14 @@ int32_t lesh_buffer_push(lesh_editor* editor);
  * empty), cursor at its end, the selection on the best row, and pushes the
  * `picker` keymap. Asks the host for a FRESH snapshot. LESH_ERR_NOTFOUND when
  * no host is attached or the host has no such source; nothing is opened then.
- * Opening over an open picker re-opens it. */
+ * Opening over an open picker re-opens it.
+ *
+ * SINCE ADR-0023 STEP 4 (#381) the pickers are PANELS. This opens the
+ * `directories` panel (LESH_PANEL_DIRECTORIES, `zi`'s) over `source`, which is
+ * the #251 picture and the `picker` keymap whatever the source; Ctrl-R opens
+ * LESH_PANEL_HISTORY through `lesh_panel_open`. The verbs below are thin
+ * wrappers over the panel verbs, answering LESH_ERR_NOTFOUND as before when
+ * no picker is open. */
 int32_t lesh_picker_open(lesh_editor* editor, uint32_t source, const char* query,
                          size_t length);
 
@@ -944,9 +951,10 @@ int32_t lesh_picker_query(lesh_editor* editor, char* out, size_t capacity, size_
 /* floating at an anchor, driven by a keymap layer of its own. A definition is */
 /* config time, on the registry; opening one and the verbs a key runs inside  */
 /* it are per keystroke, on the editor, and act on the FOCUSED panel (or the   */
-/* last one opened when none is focusable). Rows come from the host through   */
-/* `want_panel`, the picker's lane. The pager, picker and overlay verbs above  */
-/* are unchanged.                                                              */
+/* last one opened when none is focusable; an open picker panel before any).  */
+/* Rows come from the host through `want_panel`, or for the picker panels     */
+/* through `want_picker`. The picker verbs above wrap these; the pager and    */
+/* overlay verbs are unchanged.                                                */
 /* ------------------------------------------------------------------------- */
 
 #define LESH_PANEL_BELOW 0u
@@ -1010,6 +1018,15 @@ typedef struct lesh_panel_config {
  * NULL config or a value outside its constants. */
 int32_t lesh_panel_define(lesh_registry* registry, const char* name, size_t name_length,
                           const lesh_panel_config* config, uint32_t* id_out);
+
+/* THE BUILT-IN PICKER PANELS (ADR-0023 step 4, #381), defined when the editor
+ * is made and before anything else, so their ids are fixed. `history` is
+ * Ctrl-R's (`history_search`, the `history` keymap); `directories` is `zi`'s
+ * (the `picker` keymap). Their rows come through the picker's lane - the host's
+ * `want_picker`, one text per row - and every panel verb below acts on an open
+ * one; `lesh_panel_status` names it by these ids. */
+#define LESH_PANEL_HISTORY 1u
+#define LESH_PANEL_DIRECTORIES 2u
 
 /* Opens panel `panel` with `query` as its initial query (may be empty). A
  * focusable panel takes focus and pushes its keymap. A panel with a source asks
