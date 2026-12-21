@@ -176,6 +176,14 @@ public:
 		(void)capacity;
 		return 0;
 	}
+	// A scalar's value as assigned, before `typeset -u`, `-l` and the like
+	// made it what `$name` reads: what `${(P)name}` names. False when the
+	// port keeps no such value, and the caller reads `$name`.
+	[[nodiscard]] virtual bool assigned_value(std::string_view name, std::string_view& out) const {
+		(void)name;
+		(void)out;
+		return false;
+	}
 };
 
 // What a command substitution DID. Three answers, not two.

@@ -262,6 +262,9 @@ public:
 	                    std::string_view value) override;
 	size_t describe_parameter(std::string_view name, char* out,
 	                          size_t capacity) const override;
+	bool assigned_value(std::string_view name, std::string_view& out) const override {
+		return assigned_text(name, out);
+	}
 	[[nodiscard]] bool unset(std::string_view name);
 	[[nodiscard]] bool is_exported(std::string_view name) const;
 
@@ -481,7 +484,12 @@ public:
 	// assignment is evaluated arithmetically" - with a float form kept beside
 	// it: `kind` 'e' or 'f', 0 for an integer, and the precision, 0 for zsh's
 	// ten. Set before change_attributes, which derives the value in that form.
-	void set_numeric_format(std::string_view name, char kind, uint8_t precision);
+	// `base`, from `-i N`, is the integer's output base; 0 keeps the one it
+	// has, which starts at ten.
+	void set_numeric_format(std::string_view name, char kind, uint8_t precision,
+	                        uint8_t base = 0);
+	// An integer's output base, 10 unless `typeset -i N` said otherwise.
+	[[nodiscard]] uint8_t numeric_base(std::string_view name) const noexcept;
 	// The form, 0 for an integer or a variable that is not numeric.
 	[[nodiscard]] char numeric_kind(std::string_view name) const noexcept;
 	// The value as ASSIGNED, before the attributes made it what readers see:
@@ -565,6 +573,11 @@ public:
 		bool hash_key = false;
 		bool keyed = false;
 		lesh::tl::string key;
+		// A list mixing `[i]=v` with plain words, `(a [3]=c d)`: `values` are
+		// pairs as for `keyed`, and `plain` says which pairs are a plain word
+		// (an empty key, the word as the value). Only an Array takes it.
+		bool mixed = false;
+		lesh::tl::vector<uint8_t> plain;
 	};
 	[[nodiscard]] lesh::tl::vector<declaration_operand>& declaration_operands() noexcept {
 		return _declaration_operands;
@@ -1980,6 +1993,8 @@ private:
 		// `typeset -F`, with its precision, 0 for zsh's ten.
 		char numeric_kind = 0;
 		uint8_t precision = 0;
+		// An integer's output base, `typeset -i N`; 0 is ten.
+		uint8_t base = 0;
 	};
 	lesh::tl::name_table<attribute_extra> _attribute_extras;
 	// The value readers see, from the text as assigned. False with the
@@ -1993,7 +2008,8 @@ private:
 	                                    std::string_view shown);
 	[[nodiscard]] bool derive_value(uint8_t attrs, uint32_t width, std::string_view raw,
 	                                lesh::tl::small_string& out, bool evaluate_integer,
-	                                char numeric_kind = 0, uint8_t precision = 0);
+	                                char numeric_kind = 0, uint8_t precision = 0,
+	                                uint8_t base = 0);
 	// The write a variable with value attributes takes instead of the plain one.
 	[[nodiscard]] bool set_with_attributes(variable& v, std::string_view name,
 	                                       std::string_view value);

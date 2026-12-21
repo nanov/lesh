@@ -3369,6 +3369,11 @@ bool expander::indirect_target(std::string_view name, std::string_view& target) 
 			return false;
 		}
 		value = v.elements[0];
+	} else {
+		// The name as assigned: `typeset -u x=upper` still names `upper`.
+		std::string_view raw;
+		if (_params.assigned_value(name, raw))
+			value = raw;
 	}
 	const size_t n = value.empty() ? 0 : parameter_name_length(value);
 	if (n == 0)

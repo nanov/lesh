@@ -5953,7 +5953,31 @@ bool tree_walking_executor::expand_declaration_operand(
 		}
 		if (!mixed && expand_keyed_list(t, self, ex, elements) == 1)
 			operand.keyed = true;
-		for (uint32_t i = 0; !operand.keyed && i < self.children_count; ++i)
+		if (mixed) [[unlikely]] {
+			// `(a [3]=c d)`: an Array's, each plain word a pair of its own.
+			operand.mixed = true;
+			tl::arena_array<std::string_view> words{_pool, 4};
+			for (uint32_t i = 0; i < self.children_count; ++i) {
+				const node_index child = t.child_of(self, i);
+				const std::string_view text = t.text_of(t[child]);
+				const uint32_t close = keyed_element(text);
+				if (close != 0) {
+					elements.push(ex.expand_value(text.substr(1, close - 2),
+					                              value_context::redirection_operand));
+					elements.push(ex.expand_value(text.substr(close + 1), value_context::assignment));
+					operand.plain.push_back(0);
+					continue;
+				}
+				words.truncate(0);
+				(void)ex.expand_word(t, child, words);
+				for (const std::string_view w : words) {
+					elements.push(std::string_view{});
+					elements.push(w);
+					operand.plain.push_back(1);
+				}
+			}
+		}
+		for (uint32_t i = 0; !operand.keyed && !operand.mixed && i < self.children_count; ++i)
 			(void)ex.expand_word(t, t.child_of(self, i), elements);
 		operand.values.reserve(elements.size());
 		for (const std::string_view e : elements)
