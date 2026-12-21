@@ -207,31 +207,17 @@ From [ksh93-virtual-subshells.md](ksh93-virtual-subshells.md):
   (`:363-376`). **So on macOS ksh93u+m forks for every interactive foreground
   command.**
 
-### 2.2.1 What went wrong in ksh93 (att/ast#480, 2018)
+### 2.2.1 att/ast#480 (2018): the debate that led to ksh93u+m
 
-The ksh maintainers debated removing virtual subshells because of the bugs.
-They kept them, and the remedy they settled on was the one above: fork lazily
-and conservatively whenever a layer changes something hard to undo. The bugs
-in that thread are test cases for lesh's layer:
-
-- **att/ast#73: `unset -f` and redefining a function in `( )` were silently
-  ignored**, so the wrong code ran. `(unset -f ls; ls "$@")` recursed forever.
-  Functions, traps and aliases changed inside a layer must be undone exactly,
-  or trigger the fork.
-- **SIGPIPE goes to the shell.** In `ksh -c '(echo foo); echo done >&2' | :`
-  the in-process `echo` took SIGPIPE in the main shell, and `done` never
-  printed. lesh prints `done` today, because `( )` forks. When `( )` becomes
-  a layer, a builtin writing to a dead pipe must fail that layer, not kill
-  the shell.
-- **Resource limits leak.** In `ksh -c 'ulimit -t 1; (while :; do :; done);
-  echo done'` the whole shell was killed. ksh forks on `ulimit` inside a
-  layer; lesh's trigger list keeps it.
-- **The subshell counter.** `${.sh.subshell}` counted virtual levels but reset
-  to 0 in a forked child. lesh has neither `$ZSH_SUBSHELL` nor
-  `$BASH_SUBSHELL` yet (both expand empty, 2026-12-22); when they land they
-  must count the same in both lanes, and the equivalence suites check it.
-
-The thread also has numbers and two ideas:
+Martijn Dekker (McDutchie) proposed removing virtual subshells over their bugs:
+att/ast#73 (`unset -f` or a redefinition inside `( )` silently ignored, so the
+wrong code ran), SIGPIPE from an in-process builtin killing the shell, and
+`ulimit -t` inside `( )` limiting the whole shell. The thread settled on keeping
+them and forking lazily for what cannot be undone. Dekker then started
+ksh93u+m, which fixed all three: a function view layer, swallowed EPIPE in
+builtins, and `ulimit` on the `sh_subfork` trigger list. Section 2.2 and
+[ksh93-virtual-subshells.md](ksh93-virtual-subshells.md) already cover the
+fixed design and its NEWS bug list. The thread adds:
 
 - **Benchmarks.** `for ((i=0;i<50000;i++)) { a=$(echo x); }`: ksh 0.94 s
   (virtual), ksh `${ echo x; }` 0.40 s, bash 50 s (fork), bash with
