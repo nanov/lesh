@@ -670,18 +670,18 @@ void render_panel(surface& into, cluster_pool& pool, const panel_paint& paint,
 // word, `left` the column the popup's left edge wants, `frame_rows` the frame
 // before the popup.
 //
-// - ABOVE when the frame already owns `height` rows above the anchor: a
-//   multi-line buffer, above bands, or a reserve made earlier in the line.
-// - Else, when the frame's screen row is known (`frame_top`, `no_frame_top`
-//   when it is not) and the popup below would run off the screen's bottom,
-//   ABOVE with a RESERVE: the frame grows by the rows it lacks, which at the
-//   bottom of the screen is a scroll that leaves the prompt on its row.
-//   `reserve` says how many rows the caller must add above the edit line.
-// - Else BELOW, growing the frame downward; shrunk to the screen, and when
-//   not even one row fits, into the owned rows above.
+// WITH THE FRAME'S SCREEN ROW KNOWN (`frame_top`; B3 and B15 as decided), by
+// the space on screen on each side of the word:
+// 1. BELOW when the rows under the word hold the whole popup;
+// 2. else ABOVE when the rows above it on screen do. Rows the frame owns go
+//    first (a multi-line buffer, a reserve made earlier in the line); the
+//    rest is a RESERVE, `reserve` rows the caller adds above the edit line
+//    by scrolling the screen that much, so the prompt keeps its row;
+// 3. else the side with more rows, the popup shrunk to them.
+// Nothing scrolls to make room when either side fits.
 //
-// The prompt never moves mid-screen: a reserve is made only when the popup
-// below would have scrolled the screen anyway.
+// WITH IT UNKNOWN (`no_frame_top`): above only into rows the frame owns,
+// else below, growing the frame and shrunk to the screen.
 inline constexpr std::uint16_t no_frame_top = 0xFFFFu;
 struct popup_placement {
 	bool shown = false;

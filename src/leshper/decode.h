@@ -40,6 +40,10 @@ inline constexpr std::chrono::milliseconds default_escape_timeout{25};
 namespace terminal_report {
 inline constexpr unsigned keyboard_flags = 1u << 0;
 inline constexpr unsigned primary_attributes = 1u << 1;
+// `CSI ? row ; column R`, DECXCPR's answer to `CSI ? 6 n` (#381, B15), or the
+// plain `CSI row ; column R` some terminals send instead, accepted only while
+// a query is outstanding. `input_decoder::take_position` has the row.
+inline constexpr unsigned cursor_position = 1u << 2;
 } // namespace terminal_report
 
 // Shared with #259's key codes (`key_codes.cpp`), which fold a Ctrl chord the
@@ -210,6 +214,17 @@ public:
 	// cleared by it. Zero is the ordinary answer and costs one load.
 	[[nodiscard]] unsigned take_reports() noexcept { return std::exchange(_reports, 0u); }
 
+	// THE CURSOR POSITION REPORT (#381, ADR-0023 B15). The loop calls
+	// `expect_position` when it sends `CSI ? 6 n`; the answer's row (1-based)
+	// is then `take_position`'s, once. A plain `CSI row ; column R` - what a
+	// terminal that drops the `?` sends - is read as the answer only while one
+	// is expected and only with a row above 1: `CSI 1 ; m R` is also a modified
+	// F3, and a key is never swallowed for a position. Row 1 is where the
+	// popup goes below anyway, so reading it as F3 loses nothing.
+	void expect_position() noexcept { _awaiting_position = true; }
+	[[nodiscard]] bool awaiting_position() const noexcept { return _awaiting_position; }
+	[[nodiscard]] unsigned take_position() noexcept { return std::exchange(_position_row, 0u); }
+
 	// Drops everything held. For the loop's use when the terminal is handed to a
 	// child and taken back (#98), where the bytes in flight belonged to the child.
 	void reset() noexcept;
@@ -225,7 +240,7 @@ private:
 	size_t consume_csi(std::string_view rest, event_sink out);
 	size_t consume_ss3(std::string_view rest, event_sink out);
 	size_t consume_paste(std::string_view rest, event_sink out);
-	void note_report(std::string_view rest, unsigned char final_byte) noexcept;
+	void note_report(std::string_view rest, unsigned char final_byte, unsigned row) noexcept;
 
 	std::chrono::milliseconds _escape_timeout;
 	std::optional<input_instant> _deadline;
@@ -242,6 +257,8 @@ private:
 	// `terminal_report` bits not yet collected. Not cleared by `reset`: a report
 	// is a fact about the terminal, not input that belonged to a child.
 	unsigned _reports = 0;
+	bool _awaiting_position = false;
+	unsigned _position_row = 0;   // 1-based; 0 is none
 };
 
 // Replaces malformed UTF-8 with U+FFFD, taking ownership (N-4).

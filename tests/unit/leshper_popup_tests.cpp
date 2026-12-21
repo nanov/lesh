@@ -213,6 +213,53 @@ TEST(LeshperPopupPlacement, TheHeightIsTenRowsAndTheSelectionStaysVisible) {
 	EXPECT_EQ(g.made.popup_rect.rows, 5u);
 }
 
+// B3 by the space on each side (the owner's rule, B15): the popup's own
+// height decides, not the ten-row maximum.
+TEST(LeshperPopupPlacement, AShortPopupNearTheBottomStillFitsBelow) {
+	framed f;
+	// Three free rows under the prompt, three candidates: below, no scroll.
+	draw(f, popup_state("echo g", 5, g_commands()), 16);
+	EXPECT_EQ(f.made.popup_rect, (rect{1, 4, 3, 21})) << dump(f.grid);
+	EXPECT_EQ(f.made.reserve_rows, 0u);
+	// Two free rows: above, on a reserve of three.
+	framed g;
+	draw(g, popup_state("echo g", 5, g_commands()), 17);
+	EXPECT_EQ(g.made.popup_rect, (rect{0, 4, 3, 21})) << dump(g.grid);
+	EXPECT_EQ(g.made.reserve_rows, 3u);
+}
+
+TEST(LeshperPopupPlacement, WithTheRowKnownBelowWinsOverOwnedRowsAbove) {
+	framed f;
+	draw(f, popup_state("a\nb\nc\necho g", 11, g_commands()), 2);
+	EXPECT_EQ(f.made.popup_rect.row, 4u) << dump(f.grid);
+	EXPECT_EQ(f.made.reserve_rows, 0u);
+	// Near the bottom the owned rows take it, and no reserve is needed.
+	framed g;
+	draw(g, popup_state("a\nb\nc\necho g", 11, g_commands()), 16);
+	EXPECT_EQ(g.made.popup_rect.row, 0u) << dump(g.grid);
+	EXPECT_EQ(g.made.reserve_rows, 0u);
+}
+
+TEST(LeshperPopupPlacement, WhenNeitherSideFitsTheLargerOneTakesItShrunk) {
+	std::vector<offered> many;
+	static const char* names[] = {"a0", "a1", "a2", "a3", "a4", "a5", "a6",
+	                              "a7", "a8", "a9", "b0", "b1", "b2"};
+	for (const char* one : names)
+		many.push_back({one, pager_kind::file, pager_origin::none, {}});
+	// Eight rows: the popup wants seven. Four free below, three above.
+	framed f;
+	draw(f, popup_state("ls ", 3, many, 30, 8), 3);
+	EXPECT_EQ(f.made.popup_rect.row, 1u) << dump(f.grid);
+	EXPECT_EQ(f.made.popup_rect.rows, 4u);
+	EXPECT_EQ(f.made.reserve_rows, 0u);
+	// Two free below, five above: above, five rows on a reserve of five.
+	framed g;
+	draw(g, popup_state("ls ", 3, many, 30, 8), 5);
+	EXPECT_EQ(g.made.popup_rect, (rect{0, 2, 5, g.made.popup_rect.columns})) << dump(g.grid);
+	EXPECT_EQ(g.made.reserve_rows, 5u);
+	EXPECT_EQ(g.made.screen.cursor().row, 5u);
+}
+
 TEST(LeshperPopupPens, MatchedLettersWearTheMatchPenAndTheSelectionIsABand) {
 	framed f;
 	draw(f, popup_state("echo g", 5, g_commands()), 5);

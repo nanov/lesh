@@ -3408,6 +3408,115 @@ TEST(UiPtyCompletion, ThePopupOpensMovesFiltersAndKeepsEntersRuleInBothModes) {
 	}
 }
 
+// #381, ADR-0023 B15: the frame's screen row, asked with DECXCPR once per prompt
+// when the popup is the menu. The harness plays the terminal's part and answers.
+// No emulator here, so the placement is read off the bytes: a reserve made at
+// the screen's bottom is newlines from the last row and then a climb of as many
+// rows to the frame's new top - the prompt's row is where the cursor was.
+namespace {
+
+constexpr std::string_view kPositionQuery = "\x1b[?6n";
+// Two candidates, the cursor on the screen's last row (frame row 0): two
+// newlines scroll the screen, and the paint climbs two rows to the reserve.
+constexpr std::string_view kReserveOfTwo = "\r\n\r\n\r\x1b[2A";   // the pty maps \n to \r\n
+
+void with_al_files(const scratch_home& home) {
+	std::ofstream album{home.path() + "/album.txt"};
+	album << "content-of-album\n";
+	std::ofstream alpha{home.path() + "/alpha.txt"};
+	alpha << "content-of-alpha\n";
+}
+
+} // namespace
+
+TEST(UiPtyCompletion, AtTheScreensBottomThePopupOpensAboveAndThePromptKeepsItsRow) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		home.write_config("init.lua", "lesh.complete{ menu = 'popup' }\n");
+		with_al_files(home);
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
+		shell.type("cd \"$HOME\"\r");
+		ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPositionQuery, 2))
+			<< mode_name(execution) << ": the prompt asked nothing; saw: " << shell.seen();
+		shell.type("\x1b[?24;1R");   // the last row of 24
+		shell.type("cat al");
+		ASSERT_TRUE(shell.wait_for_uncoloured("cat al")) << mode_name(execution);
+		shell.type("\t");
+		EXPECT_TRUE(shell.wait_for(kReserveOfTwo))
+			<< mode_name(execution) << ": no reserve made; saw: " << shell.seen();
+		EXPECT_TRUE(shell.wait_for_uncoloured("f alpha.txt"))
+			<< mode_name(execution) << ": no popup; saw: " << shell.seen();
+		shell.type("\x1b[B\r\r");
+		EXPECT_TRUE(shell.wait_for("content-of-alpha"))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+		EXPECT_TRUE(shell.wait_for(kPrompt, 3)) << mode_name(execution);
+	}
+}
+
+TEST(UiPtyCompletion, MidScreenThePopupOpensBelowAndNothingScrolls) {
+	const scratch_home home{kRc};
+	home.write_config("init.lua", "lesh.complete{ menu = 'popup' }\n");
+	with_al_files(home);
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.wait_for(kPrompt));
+	shell.type("cd \"$HOME\"\r");
+	ASSERT_TRUE(shell.wait_for(kPrompt, 2));
+	ASSERT_TRUE(shell.wait_for(kPositionQuery, 2)) << "saw: " << shell.seen();
+	shell.type("\x1b[?5;1R");
+	shell.type("cat al\t");
+	EXPECT_TRUE(shell.wait_for_uncoloured("f alpha.txt")) << "saw: " << shell.seen();
+	EXPECT_EQ(shell.seen().find(kReserveOfTwo), std::string::npos) << "saw: " << shell.seen();
+}
+
+TEST(UiPtyCompletion, AnAnswerSplitAcrossReadsWithTypeaheadAroundItIsOneAnswer) {
+	const scratch_home home{kRc};
+	home.write_config("init.lua", "lesh.complete{ menu = 'popup' }\n");
+	with_al_files(home);
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.wait_for(kPrompt));
+	shell.type("cd \"$HOME\"\r");
+	ASSERT_TRUE(shell.wait_for(kPrompt, 2));
+	ASSERT_TRUE(shell.wait_for(kPositionQuery, 2)) << "saw: " << shell.seen();
+	// Keys before, between the halves of, and after the answer.
+	shell.type("cat a");
+	shell.type("\x1b[?2");
+	shell.type("4;1R");
+	shell.type("l");
+	ASSERT_TRUE(shell.wait_for_uncoloured("cat al")) << "the typeahead was lost; saw: "
+	                                                 << shell.seen();
+	shell.type("\t");
+	EXPECT_TRUE(shell.wait_for(kReserveOfTwo)) << "the answer was not read; saw: " << shell.seen();
+	EXPECT_TRUE(shell.wait_for_uncoloured("f album.txt")) << "saw: " << shell.seen();
+	EXPECT_EQ(shell.seen().find("4;1R"), std::string::npos) << "the answer was typed";
+}
+
+TEST(UiPtyCompletion, WithNoAnswerThePopupOpensBelowAndWithTheDefaultMenuNothingIsAsked) {
+	{
+		const scratch_home home{kRc};
+		home.write_config("init.lua", "lesh.complete{ menu = 'popup' }\n");
+		with_al_files(home);
+		shell_on_a_pty shell{home};
+		ASSERT_TRUE(shell.wait_for(kPrompt));
+		shell.type("cd \"$HOME\"\r");
+		ASSERT_TRUE(shell.wait_for(kPrompt, 2));
+		ASSERT_TRUE(shell.wait_for(kPositionQuery, 2)) << "saw: " << shell.seen();
+		shell.type("cat al\t");   // never answered: nothing waits on it
+		EXPECT_TRUE(shell.wait_for_uncoloured("f alpha.txt")) << "saw: " << shell.seen();
+		EXPECT_EQ(shell.seen().find(kReserveOfTwo), std::string::npos);
+	}
+	const scratch_home home{kRc};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.wait_for(kPrompt));
+	shell.type("echo asked-$((1 + 1))\r");
+	ASSERT_TRUE(shell.wait_for("asked-2"));
+	ASSERT_TRUE(shell.wait_for(kPrompt, 2));
+	EXPECT_EQ(shell.seen().find(kPositionQuery), std::string::npos)
+		<< "the default menu asked the terminal";
+}
+
 // A bad value is a config-time error with the key in it, and the shell comes
 // up with the defaults.
 TEST(UiPtyCompletion, ABadCompletionSettingIsReportedAtStartup) {

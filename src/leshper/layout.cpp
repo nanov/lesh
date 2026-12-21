@@ -1047,13 +1047,16 @@ void lay_out(cluster_pool& pool, const layout_input& in, layout& made) {
 		const geometry word =
 			walker{probe, [](std::uint16_t, std::uint16_t, std::string_view, const style&) {},
 			       [](std::uint16_t, bool) {}}.run();
+		// A reserve scrolls the screen by its rows, so the frame's top moves up
+		// by them: the second placement asks about the frame as it will be.
+		std::uint16_t frame_top = in.frame_top;
 		const auto place = [&]() {
 			if (popup.rows == 0 || word.cursor_row < top || word.cursor_row - top >= shown)
 				return popup_placement{};
 			return place_popup(popup.rows, popup.columns,
 			                   static_cast<std::uint16_t>(word.cursor_row - top + above),
 			                   static_cast<int>(word.cursor_column) - popup.lead,
-			                   static_cast<std::uint16_t>(above + shown + below), in.frame_top,
+			                   static_cast<std::uint16_t>(above + shown + below), frame_top,
 			                   in.rows, in.columns);
 		};
 		popup_at = place();
@@ -1061,6 +1064,8 @@ void lay_out(cluster_pool& pool, const layout_input& in, layout& made) {
 		if (more > 0) {
 			// The frame grows by the rows the popup lacks above the word, and
 			// the edit view is laid out again under them.
+			if (frame_top != no_frame_top)
+				frame_top = static_cast<std::uint16_t>(std::max(0, frame_top - more));
 			made.reserve_rows = static_cast<std::uint16_t>(made.reserve_rows + more);
 			above = static_cast<std::uint16_t>(above + more);
 			edit_rows = static_cast<std::uint16_t>(in.rows - below - above);

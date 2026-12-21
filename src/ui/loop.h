@@ -1364,6 +1364,18 @@ private:
 	// The reserve this line made for the completion popup (#381), handed back
 	// to every layout until the line ends.
 	std::uint16_t _line_reserve = 0;
+	// THE FRAME'S SCREEN ROW (#381, ADR-0023 B15): asked once per prompt with
+	// DECXCPR when `menu = "popup"`, and only then. `_frame_top` is the row of
+	// the frame's top, `no_frame_top` until an answer arrives. The answer names
+	// the row the cursor was on when the query was written, so the cursor's
+	// frame row then is kept, with the tallest frame painted since: a frame
+	// that grew past the bottom scrolled the screen.
+	bool _ask_position = false;
+	bool _position_asked = false;
+	std::uint16_t _position_cursor_row = 0;
+	std::uint16_t _rows_since_ask = 0;
+	std::uint16_t _frame_top = leshper::no_frame_top;
+	void note_position(unsigned row) noexcept;
 
 	// THE PREVIOUS FRAME'S INPUT, kept beside the previous frame itself (#185).
 	//

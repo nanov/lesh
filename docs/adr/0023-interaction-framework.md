@@ -728,14 +728,22 @@ section left open:
   built.
 - **The selection band** covers the list area. The popup's one-cell
   padding keeps the panel pen.
-- **Placement.** The layout takes the frame's screen row as an input
-  (`layout_input::frame_top`) and makes the reserve from it. **The loop
-  does not know that row**: lesh sends no cursor-position query (#97). So
-  in the shell itself the popup opens above only into rows the frame
-  already owns, and below everywhere else, scrolling at the bottom of the
-  screen as the below menu does. The reserve, its collapse at accept and
-  Ctrl-C, and the above-at-bottom rule are built and covered by the cell
-  grids. They take effect once something supplies the row (question B15).
+- **Placement** (B3 as the owner settled it with B15). The layout takes
+  the frame's screen row as `layout_input::frame_top`, and with it known
+  the popup goes by the space on screen on each side of the word, using
+  its own height (the candidate count, at most 10):
+  1. below, when the rows under the word hold it;
+  2. else above, when the rows above the word hold it. The frame's own
+     rows come first, and the rest is a reserve. The loop makes the reserve
+     by scrolling the screen that many rows before it paints, so the
+     prompt keeps its screen row and the scrolled output goes into the
+     scrollback;
+  3. else the side with more rows, the popup shrunk to them.
+
+  Nothing scrolls to make room when either side fits. With the row
+  unknown, the popup opens above only into rows the frame owns, and below
+  otherwise. The reserve collapses at accept and at Ctrl-C.
+- **The row comes from the terminal** (B15). See the decision below.
 
 **Illustrative sketch only** (the field names are this ADR's proposal):
 
@@ -904,6 +912,10 @@ in C++, and the repaint stays allocation-free on lesh's side.
 
 The questions below were put to the owner. The answers:
 
+- **B15 (2026-12-21): ask the terminal once per prompt** with DECXCPR,
+  only while `menu = "popup"`, never waited for. B3 is then placed by
+  space: below if it fits, else above if it fits, else the larger side,
+  shrunk. This relaxes #97 for that one query.
 - **B1, B3 and B8 decided as recommended.**
   - B1: the walk stays Up's default, and binding Up to the `history_up` action
     is the opt-in.
@@ -1003,9 +1015,19 @@ B14. **Fuzzy matching for the popup.** Today fuzzy is a greedy, unscored
      best positions and ranking) is a separate ticket, measured with
      `lesh_completion_bench`, because it changes the order Tab has always
      produced.
-B15. **Where does the frame's screen row come from?** (Open, raised in
-     step 3.) B3's "near the bottom" is a question about the screen row
-     of the prompt, and the loop has never known it. Options:
+B15. **Where does the frame's screen row come from?** (Raised in step 3.)
+     **Decided: ask the terminal once per prompt.** After a prompt's first
+     paint the loop sends DECXCPR (`CSI ? 6 n`) and reads the answer
+     `CSI ? row ; column R` asynchronously. Some terminals drop the `?`,
+     so a plain `CSI row ; column R` is also read, but only while an
+     answer is awaited and only with a row above 1: `CSI 1 ; m R` is a
+     modified F3, and the key wins. Losing row 1 costs nothing, because
+     the popup goes below there anyway. Nothing waits for the answer and
+     the first paint never stalls. With no answer the row stays unknown,
+     which degrades to below. A resize or a fresh paint forgets the row.
+     **The query is sent only while `menu = "popup"`**, so the default
+     menu sends nothing. **This relaxes #97's "no queries" for this one
+     query only.** The options that were weighed:
      - a DECXCPR query (`CSI ?6n`) once per prompt, answered asynchronously.
        The `?` form avoids the clash between plain CPR and a modified F3,
        which both arrive as `CSI 1;nR`. The cost is #97's rule against
@@ -1014,7 +1036,7 @@ B15. **Where does the frame's screen row come from?** (Open, raised in
        counts). This is fragile under other programs' output;
      - accepting "below, scrolling at the bottom" as the popup's
        behaviour.
-     The layout already takes the row as `layout_input::frame_top`.
+     The layout takes the row as `layout_input::frame_top`.
 
 ### The Lua door and the Elm loop (last)
 
