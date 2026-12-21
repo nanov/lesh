@@ -8642,12 +8642,11 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool backgr
 	// (the earlier ones already reaped) it returns to the prompt where the other
 	// three still do not. Getting further than that needs the job table #98 keeps
 	// out of scope, which is the seam `foreground_status` marks.
-	// `exit` in a last stage the shell ran leaves at once, as in zsh: `sleep 5 |
-	// exit 3` ends the shell without waiting for the sleep. `break`, `return`
-	// and every other unwind wait for the stages first, as zsh's do - an error
-	// abort too, which an `eval` may stop, and which must not leave them unreaped.
-	if (in_shell_status >= 0 && _exit_requested && _exit_called) [[unlikely]]
-		return in_shell_status;
+	// The stages are waited even when the shell's own last stage ran `exit`
+	// (#399). zsh leaves at once there, and `sleep 5 | exit 3` takes it no
+	// time; here it takes the sleep. An executor that outlives the `exit` - a
+	// test's, an embedder's - would otherwise keep a zombie no one reaps, and
+	// a later wait with SIGCHLD ignored blocks on it for good.
 	int last_status = 0;
 	int rightmost_failure = 0;
 	// The WAIT status beside each derived one, for the interrupt note below. The

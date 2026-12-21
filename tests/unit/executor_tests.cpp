@@ -2228,14 +2228,14 @@ TEST_F(ExecutorTest, TheLastStagesStatusAndPipefail) {
 	EXPECT_EQ(run("set +o pipefail; ! echo a | read v"), 1);
 }
 
-TEST_F(ExecutorTest, ExitInTheLastStageLeavesWithoutWaiting) {
-	// zsh's answer: `exit` there ends the shell at once; `break` and `return`
-	// wait for the other stages.
-	// In a subshell, so the `sleep` left running is not this test process's
-	// child: an unreaped one would be waited on by a later test.
-	const auto start = std::chrono::steady_clock::now();
-	EXPECT_EQ(capture("(sleep 2 | exit 3; echo not-reached); echo $?"), "3\n");
-	EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::milliseconds(1500));
+TEST_F(ExecutorTest, ExitInTheLastStageReapsTheOtherStages) {
+	// `exit` there ends the shell, but not before the other stages are reaped:
+	// this executor outlives the `exit`, as an embedder's does, and a stage
+	// left behind is a zombie a later SIGCHLD-ignoring wait blocks on. zsh
+	// leaves at once instead.
+	EXPECT_EQ(run("true | exit 3"), 3);
+	EXPECT_LE(waitpid(-1, nullptr, WNOHANG), 0) << "a stage was left unreaped";
+	EXPECT_EQ(capture("(echo a | exit 3; echo not-reached); echo $?"), "3\n");
 	EXPECT_EQ(capture("f() { echo a | return 4; echo inside; }; f; echo $?"), "4\n");
 	EXPECT_EQ(capture("for i in 1 2; do echo a | break; echo no; done; echo out"), "out\n");
 }
