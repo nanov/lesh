@@ -392,6 +392,8 @@ struct popup_scratch {
 struct picker_scratch {
 	panel_window window;
 	panel_slot_state slot;
+	// The `picker_state::answer` the window holds a copy of; 0 for none.
+	std::uint64_t answer = 0;
 	friend bool operator==(const picker_scratch&, const picker_scratch&) noexcept { return true; }
 };
 

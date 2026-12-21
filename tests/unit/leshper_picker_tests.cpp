@@ -707,6 +707,46 @@ TEST(LeshperPicker, ThePanelCoreDrawsWhatRenderPickerDrew) {
 	EXPECT_GT(compared, 1000u);
 }
 
+TEST(LeshperPicker, AReusedLayoutRedrawsANewAnswerAndKeepsItsCopyForAMove) {
+	// The layout copies the rows into its panel window once per host answer
+	// (`picker_state::answer`). A move inside the window repaints from that
+	// copy; a keystroke that re-asks must not.
+	vector_host door{{"git status", "git log", "make"}};
+	state s = attached(door);
+	s.columns = 30;
+	s.rows = 12;
+	(void)press(s, ctrl_r);
+	cluster_pool pool;
+	layout made;
+	const auto row_text = [&](std::uint16_t row) {
+		std::string out;
+		for (std::uint16_t column = 0; column < made.page().columns(); ++column) {
+			const cell& one = made.page().at(row, column);
+			if (!one.glyph.is_continuation())
+				out.append(pool.cluster_of(one.glyph));
+		}
+		while (!out.empty() && out.back() == ' ')
+			out.pop_back();
+		return out;
+	};
+	lay_out(pool, input_for(s, "$ "), made);
+	ASSERT_EQ(made.page().rows(), 4u);
+	EXPECT_EQ(row_text(1), "git status");
+
+	const std::uint64_t answer = s.picker.answer;
+	(void)press(s, named_key::down);
+	EXPECT_EQ(s.picker.answer, answer) << "a move inside the window asks nothing";
+	lay_out(pool, input_for(s, "$ "), made);
+	EXPECT_TRUE(made.page().at(2, 0).pen.attrs == attribute::reverse) << "the bar moved";
+	EXPECT_EQ(row_text(2), "git log");
+
+	type(s, "ma");
+	EXPECT_NE(s.picker.answer, answer);
+	lay_out(pool, input_for(s, "$ "), made);
+	ASSERT_EQ(made.page().rows(), 2u);
+	EXPECT_EQ(row_text(1), "make") << "the new answer, not the copy";
+}
+
 TEST(LeshperPicker, AMatchEndingInsideAClusterTakesTheWholeCluster) {
 	// THE ONE PLACE THE PICTURE DIFFERS, on purpose. `cafe` + U+0301 searched
 	// for `e` is a match that ends between the base and its mark: the host's

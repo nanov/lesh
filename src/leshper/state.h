@@ -661,6 +661,13 @@ struct picker_state {
 	// contents (the pager's #214 rule, one integer instead of four).
 	std::uint64_t revision = 0;
 
+	// Which host answer the label, rows, spans, window and count are: a
+	// process-wide number `ask_picker` takes for each one, so the layout copies
+	// the rows into its panel window only when they changed - a Down inside the
+	// window repaints from the copy it has. 0 is "not from an answer" (a caller
+	// that wrote the rows itself), which is copied every paint.
+	std::uint64_t answer = 0;
+
 	// The row of the window the selection is on, or `row_count` when it is not
 	// in the window (which a settled picker never is).
 	[[nodiscard]] std::size_t selected_row() const noexcept {
@@ -683,6 +690,7 @@ struct picker_state {
 		first = 0;
 		total = 0;
 		selected = 0;
+		answer = 0;
 		++revision;
 	}
 

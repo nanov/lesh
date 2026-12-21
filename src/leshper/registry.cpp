@@ -11,6 +11,7 @@
 #include "leshtl/vector.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <string_view>
 #include <utility>
@@ -669,6 +670,10 @@ bool ask_picker(lesh_editor* editor, bool fresh) {
 	} else if (picker.selected >= picker.total) {
 		picker.selected = picker.total - 1;
 	}
+	// Unique across editors, so a layout that drew one state's answer never
+	// takes another's for it.
+	static std::atomic<std::uint64_t> answers{0};
+	picker.answer = answers.fetch_add(1, std::memory_order_relaxed) + 1;
 	++picker.revision;
 	return true;
 }

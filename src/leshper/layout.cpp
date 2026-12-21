@@ -744,6 +744,14 @@ void paint_overlay(surface& screen, cluster_pool& pool, const layout_input& in,
 // (`picker_scratch`): assigned into what the scratch holds, so a warm paint
 // reaches no heap.
 void fill_picker(picker_scratch& scratch, const picker_state& picker) {
+	scratch.slot.selected = picker.selected;
+	scratch.slot.first = picker.first;
+	scratch.slot.filter = picker.filter;
+	// The same answer as last paint: the selection moved inside the window, or
+	// the query's cursor did, and the rows are the copy already made.
+	if (picker.answer != 0 && scratch.answer == picker.answer)
+		return;
+	scratch.answer = picker.answer;
 	panel_window& window = scratch.window;
 	window.begin();
 	window.label.assign(picker.label);
@@ -761,9 +769,6 @@ void fill_picker(picker_scratch& scratch, const picker_state& picker) {
 		for (std::size_t s = one.first_span; s < last; ++s)
 			window.add_span(picker.spans[s].start, picker.spans[s].end);
 	}
-	scratch.slot.selected = picker.selected;
-	scratch.slot.first = picker.first;
-	scratch.slot.filter = picker.filter;
 }
 
 // A panel's paint context from its layout input.
