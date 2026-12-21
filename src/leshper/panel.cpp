@@ -1,6 +1,7 @@
 #include "leshper/panel.h"
 
 #include "leshper/keymap.h"
+#include "substrate/numeric.h"
 
 #include <algorithm>
 #include <string_view>
@@ -505,17 +506,10 @@ bool parse_bool(std::string_view value, bool& out) noexcept {
 // A decimal in [low, high].
 bool parse_count(std::string_view value, std::uint32_t low, std::uint32_t high,
                  std::uint32_t& out) noexcept {
-	if (value.empty() || value.size() > 6)
+	const numeric_result parsed = parse_integer(value, numeric_site::panel_option);
+	if (parsed.status != numeric_parse::ok || parsed.value < low || parsed.value > high)
 		return false;
-	std::uint32_t v = 0;
-	for (const char c : value) {
-		if (c < '0' || c > '9')
-			return false;
-		v = v * 10 + static_cast<std::uint32_t>(c - '0');
-	}
-	if (v < low || v > high)
-		return false;
-	out = v;
+	out = static_cast<std::uint32_t>(parsed.value);
 	return true;
 }
 
@@ -527,14 +521,16 @@ bool parse_fraction(std::string_view value, std::uint16_t& out) noexcept {
 	std::uint32_t whole = 0;
 	if (!parse_count(value.substr(0, dot), 0, 1, whole))
 		return false;
-	std::uint32_t permille = whole * 1000;
-	std::uint32_t scale = 100;
-	for (const char c : value.substr(dot + 1)) {
-		if (c < '0' || c > '9')
-			return false;
-		permille += static_cast<std::uint32_t>(c - '0') * scale;
-		scale /= 10;
-	}
+	// Thousandths: up to three digits after the point, padded on the right.
+	const std::string_view digits = value.substr(dot + 1);
+	if (digits.empty() || digits.size() > 3)
+		return false;
+	std::uint32_t part = 0;
+	if (!parse_count(digits, 0, 999, part))
+		return false;
+	for (std::size_t i = digits.size(); i < 3; ++i)
+		part *= 10;
+	const std::uint32_t permille = whole * 1000 + part;
 	if (permille == 0 || permille > 1000)
 		return false;
 	out = static_cast<std::uint16_t>(permille);
