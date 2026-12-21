@@ -560,19 +560,42 @@ void stage_insertion(lesh_editor* editor, std::string_view with) {
 	editor->cursor_written = true;
 }
 
-// The panel role names, interned once, so a paint resolves the pens by id. The
-// first panel definition does it, and so does the first completion popup,
-// which is drawn by the panel core without a definition of its own.
-void intern_panel_roles(lesh_registry* registry) {
-	if (registry == nullptr || registry->panels.roles_interned)
+namespace {
+
+// A catalogue role's id, its links interned first (ADR-0023 B11): a link's
+// target always has the lower id. The perfect hash finds the row; a row's id
+// is remembered, so a second intern is one load.
+std::uint32_t intern_role(lesh_registry* registry, std::uint16_t row) {
+	using lesh::leshper::role_rows;
+	if (const std::uint32_t known = registry->role_style_ids[row]; known != 0)
+		return known;
+	if (role_rows[row].link != lesh::leshper::no_role_row)
+		(void)intern_role(registry, role_rows[row].link);
+	registry->styles.emplace_back(role_rows[row].name);
+	const auto id = static_cast<std::uint32_t>(registry->styles.size() - 1);
+	registry->role_style_ids[row] = id;
+	return id;
+}
+
+} // namespace
+
+// The panel role names, interned once, so a paint resolves the pens by id: the
+// panel family's, and `component`'s when it is another. The first panel
+// definition does it, the first completion popup, the first picker.
+void intern_panel_roles(lesh_registry* registry,
+                        lesh::leshper::ui_component component = lesh::leshper::ui_component::panel) {
+	if (registry == nullptr)
 		return;
 	lesh::leshper::panel_registry& panels = registry->panels;
-	for (std::size_t r = 0; r < lesh::leshper::panel_role_count; ++r) {
-		// The names are literals, so their bytes end in a NUL.
-		(void)lesh_style_intern(registry, lesh::leshper::panel_roles[r].name.data(),
-		                        &panels.role_ids[r]);
+	for (const lesh::leshper::ui_component c : {lesh::leshper::ui_component::panel, component}) {
+		const auto at = static_cast<std::size_t>(c);
+		if (panels.roles_interned[at])
+			continue;
+		for (std::size_t r = 0; r < lesh::leshper::panel_role_count; ++r)
+			panels.role_ids[at][r] =
+				intern_role(registry, lesh::leshper::role_row_of(c, static_cast<lesh::leshper::panel_role>(r)));
+		panels.roles_interned[at] = true;
 	}
-	panels.roles_interned = true;
 }
 
 // Drops the pager AND the layer it pushed. Popping only when the top layer is
@@ -1071,7 +1094,12 @@ int32_t open_picker_panel(lesh_editor* editor, std::uint32_t definition, std::ui
 	// second opaque layer the picker's Esc does not close.
 	close_pager(editor);
 	// The role names, so the loop draws the panel through the theme's pens.
-	intern_panel_roles(editor->registry);
+	{
+		const lesh::leshper::panel_definition* shown =
+			editor->registry->panels.find(definition);
+		intern_panel_roles(editor->registry,
+		                   shown == nullptr ? lesh::leshper::ui_component::panel : shown->config.component);
+	}
 
 	lesh::leshper::picker_state& picker = editor->target->picker;
 	picker.active = true;
@@ -1344,24 +1372,6 @@ int32_t lesh_reactor_exists(lesh_registry* registry, const char* name, int32_t* 
 
 // --- Styles ----------------------------------------------------------------
 
-namespace {
-
-// A catalogue role's id, its links interned first (ADR-0023 B11): a link's
-// target always has the lower id. The perfect hash finds the row; a row's id
-// is remembered, so a second intern is one load.
-std::uint32_t intern_role(lesh_registry* registry, std::uint16_t row) {
-	using lesh::leshper::role_rows;
-	if (const std::uint32_t known = registry->role_style_ids[row]; known != 0)
-		return known;
-	if (role_rows[row].link != lesh::leshper::no_role_row)
-		(void)intern_role(registry, role_rows[row].link);
-	registry->styles.emplace_back(role_rows[row].name);
-	const auto id = static_cast<std::uint32_t>(registry->styles.size() - 1);
-	registry->role_style_ids[row] = id;
-	return id;
-}
-
-} // namespace
 
 int32_t lesh_style_intern(lesh_registry* registry, const char* name, uint32_t* out) {
 	if (registry == nullptr || name == nullptr || out == nullptr)
@@ -2883,7 +2893,7 @@ int32_t lesh_pager_commit(lesh_editor* editor, uint32_t* outcome_out) {
 			pager.moved = false;
 			pager.enter = enter_for(editor);
 			if (pager.menu == lesh::leshper::complete_menu::popup)
-				intern_panel_roles(editor->registry);
+				intern_panel_roles(editor->registry, lesh::leshper::ui_component::popup);
 			if (pager.menu == lesh::leshper::complete_menu::cycle)
 				cycle_into_buffer(editor);
 			editor->target->keymaps.push(pager_keymap_name);
@@ -3021,7 +3031,7 @@ int32_t lesh_pager_show(lesh_editor* editor) {
 	pager.moved = false;
 	pager.enter = enter_for(editor);
 	if (pager.menu == lesh::leshper::complete_menu::popup)
-		intern_panel_roles(editor->registry);
+		intern_panel_roles(editor->registry, lesh::leshper::ui_component::popup);
 	// Guarded where `commit`'s push is not, because `show` is the verb a
 	// refresh calls: `lesh_pager_open` popped the layer if this pager held it,
 	// but a caller that showed twice without reopening must not stack two.
@@ -4170,6 +4180,8 @@ void install_builtin_panels(registry& reg) {
 		config.modal = true;
 		config.source = one.source;
 		config.keys.assign(one.keys);
+		config.component =
+			one.id == LESH_PANEL_HISTORY ? ui_component::history : ui_component::dirs;
 		const std::uint32_t id = reg.panels.define(one.name, config);
 		LESH_ASSERT(id == one.id);
 		panel_definition& def = *reg.panels.find(id);

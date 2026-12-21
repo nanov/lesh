@@ -256,6 +256,8 @@ struct panel_chrome_override {
 		shadow = 1u << 4,
 		title_align = 1u << 5,
 		footer_align = 1u << 6,
+		// The scrollbar's glyphs alone; `scrollbar` is whether it shows.
+		scrollbar_glyphs = 1u << 7,
 	};
 	std::uint32_t set = 0;
 	panel_chrome values{};
@@ -326,6 +328,10 @@ struct panel_config {
 	bool background = true;
 	// What the rows are; the host interprets it. 0 is a static panel.
 	std::uint32_t source = 0;
+	// WHOSE ROLES IT WEARS (#381 follow-up): `panel.*` for a panel a user
+	// defines; `history.*`, `dirs.*` and `popup.*` for the built-in ones,
+	// each linked to `panel.*` until the theme sets it.
+	ui_component component = ui_component::panel;
 };
 
 // ===========================================================================
@@ -551,9 +557,12 @@ public:
 	[[nodiscard]] std::uint32_t id_of(std::string_view name) const noexcept;
 	[[nodiscard]] std::size_t size() const noexcept { return _defs.size(); }
 
-	// The interned ids of the role names, filled on the first define.
-	std::array<std::uint32_t, panel_role_count> role_ids{};
-	bool roles_interned = false;
+	// The interned ids of each component's role names (`theme_roles.h`):
+	// the panel family's on the first define, a component's when it first
+	// shows - so a session that never opens the popup never interns, and never
+	// reads the variables of, the popup's roles.
+	std::array<std::array<std::uint32_t, panel_role_count>, ui_component_count> role_ids{};
+	std::array<bool, ui_component_count> roles_interned{};
 
 private:
 	tl::vector<panel_definition> _defs;
@@ -691,6 +700,8 @@ void render_panel(surface& into, cluster_pool& pool, const panel_paint& paint,
 // Nothing scrolls to make room when either side fits. With the row unknown:
 // above only into rows the frame owns, else below, growing the frame and
 // shrunk to the screen.
+// `popup_min_rows` counts LIST rows: a framed popup's floor is that plus its
+// `chrome_rows` (the border's two), so a border never eats the list.
 inline constexpr std::uint16_t popup_min_rows = 3;
 inline constexpr std::uint16_t no_frame_top = 0xFFFFu;
 struct popup_placement {
@@ -706,7 +717,8 @@ struct popup_placement {
                                           std::uint16_t frame_rows, std::uint16_t frame_top,
                                           std::uint16_t terminal_rows,
                                           std::uint16_t terminal_columns,
-                                          popup_side side = popup_side::below) noexcept;
+                                          popup_side side = popup_side::below,
+                                          std::uint16_t chrome_rows = 0) noexcept;
 
 void composite(surface& into, const surface& from, const rect& at, const rect& clip,
                bool repair_edges) noexcept;

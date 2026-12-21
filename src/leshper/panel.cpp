@@ -280,8 +280,9 @@ panel_chrome resolve_chrome(const panel_chrome& theme, const panel_chrome_overri
 	}
 	if ((over.set & panel_chrome_override::padding) != 0)
 		out.padding = v.padding;
-	if ((over.set & panel_chrome_override::scrollbar) != 0) {
+	if ((over.set & panel_chrome_override::scrollbar) != 0)
 		out.scrollbar = v.scrollbar;
+	if ((over.set & panel_chrome_override::scrollbar_glyphs) != 0) {
 		out.track = v.track;
 		out.thumb = v.thumb;
 	}
@@ -1021,13 +1022,18 @@ float_placement place_float(const panel_config& config, std::uint16_t content_ro
 popup_placement place_popup(std::uint16_t height, std::uint16_t width, std::uint16_t anchor_row,
                             int left, std::uint16_t frame_rows, std::uint16_t frame_top,
                             std::uint16_t terminal_rows, std::uint16_t terminal_columns,
-                            popup_side side) noexcept {
+                            popup_side side, std::uint16_t chrome_rows) noexcept {
 	popup_placement out;
 	if (height == 0 || width == 0 || terminal_rows == 0 || terminal_columns == 0)
 		return out;
-	const std::uint16_t wide = std::min(width, terminal_columns);
-	if (left + wide > terminal_columns)
-		left = static_cast<int>(terminal_columns) - wide;
+	// NEVER THE LAST COLUMN (#381 follow-up): a cell written there leaves the
+	// terminal's wrap pending, and a box edge there is the one a resize or a
+	// narrower terminal's margin eats first.
+	const std::uint16_t usable =
+		terminal_columns > 1 ? static_cast<std::uint16_t>(terminal_columns - 1) : terminal_columns;
+	const std::uint16_t wide = std::min(width, usable);
+	if (left + wide > usable)
+		left = static_cast<int>(usable) - wide;
 	if (left < 0)
 		left = 0;
 	const auto column = static_cast<std::uint16_t>(left);
@@ -1060,7 +1066,7 @@ popup_placement place_popup(std::uint16_t height, std::uint16_t width, std::uint
 		if (frame_top != no_frame_top && frame_top < terminal_rows) {
 			// The free rows, and at least the floor: the shortfall scrolls.
 			const int free_below = static_cast<int>(terminal_rows) - frame_top - below_top;
-			const int floor = std::min<int>(height, popup_min_rows);
+			const int floor = std::min<int>(height, popup_min_rows + chrome_rows);
 			rows = std::min(rows, std::max(free_below, floor));
 		}
 		return put_below(rows);

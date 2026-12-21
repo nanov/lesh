@@ -238,6 +238,9 @@ struct lesh_registry {
 	// Each catalogue role's interned id (`theme_roles.h`), 0 until interned:
 	// interning a built-in name is the perfect hash and one load, not a scan.
 	std::array<std::uint32_t, lesh::leshper::role_row_count> role_style_ids{};
+	// What the terminal said its colours are (OSC 10, 11, 4) and whether it
+	// draws truecolor: the loop's, kept here so `lesh.color.get` sees them.
+	lesh::leshper::terminal_colors terminal_colors{};
 
 	// The pens `lesh_style_intern_pen` minted ids for, in id order, at most
 	// `kMaxLiteralPens` of them (theme.h).

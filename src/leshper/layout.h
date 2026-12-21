@@ -304,7 +304,14 @@ struct layout_input {
 	std::uint8_t panel_count = 0;
 	// The theme's pens per panel role and its chrome; null is the defaults.
 	const panel_pens* panel_pen = nullptr;
+	// Per component (`theme_roles.h`), resolved when the theme changed; a
+	// null one is `panel_pen`'s.
+	std::array<const panel_pens*, ui_component_count> component_pen{};
 	const panel_chrome* chrome = nullptr;
+	// EACH COMPONENT'S CHROME, the global one with the component's default and
+	// the user's `LESH_<COMPONENT>_CHROME` over it, made by the loop when one
+	// of them changed. A null one is `chrome` with the component's default.
+	std::array<const panel_chrome*, ui_component_count> component_chrome{};
 	// The ASCII glyph set (a non-UTF-8 locale, or the user's `ascii = true`).
 	bool ascii = false;
 	// THE COMPLETION POPUP'S LOOK (#381): its columns, size, placement and
@@ -397,6 +404,9 @@ struct popup_scratch {
 	panel_definition doc_definition;
 	panel_window doc_window;
 	panel_slot_state doc_slot;
+	// The popup's padding as its chrome gives it, before the scrollbar takes
+	// a cell of the right one.
+	std::array<std::uint8_t, 4> padding{};
 	friend bool operator==(const popup_scratch&, const popup_scratch&) noexcept { return true; }
 };
 

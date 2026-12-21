@@ -1,5 +1,6 @@
 #include "leshper/layout.h"
 
+#include "leshper/chrome_setting.h"
 #include "leshper/pager.h"
 #include "leshper/sgr.h"
 #include "substrate/assert.h"
@@ -909,14 +910,40 @@ void fill_picker_full(picker_scratch& scratch, const picker_state& picker) {
 	(void)window.add_cell(text);
 }
 
+// The pens `def`'s component wears, resolved by the loop when the theme
+// changed: a pointer, chosen once per paint.
+const panel_pens* component_pens(const layout_input& in, const panel_definition* def) noexcept {
+	const auto c = def == nullptr ? std::size_t{0} : static_cast<std::size_t>(def->config.component);
+	return in.component_pen[c] != nullptr ? in.component_pen[c] : in.panel_pen;
+}
+
+// The chrome `component` wears: the loop's, made when an input changed, or
+// with no loop (a test's input) the global chrome under the component's
+// default.
+const panel_chrome& chrome_of_component(const layout_input& in, ui_component component) {
+	const auto c = static_cast<std::size_t>(component);
+	if (const panel_chrome* mine = in.component_chrome[c]; mine != nullptr)
+		return *mine;
+	const panel_chrome& global = in.chrome == nullptr ? default_panel_chrome : *in.chrome;
+	if (default_component_chrome(component).set == 0)
+		return global;
+	thread_local std::array<panel_chrome, ui_component_count> made{};
+	made[c] = resolve_chrome(global, default_component_chrome(component));
+	return made[c];
+}
+
+const panel_chrome& chrome_of_definition(const layout_input& in, const panel_definition* def) {
+	return chrome_of_component(in, def == nullptr ? ui_component::panel : def->config.component);
+}
+
 // A panel's paint context from its layout input.
 panel_paint paint_of(const layout_input& in, const layout_input::panel_input& one) {
 	panel_paint paint;
 	paint.definition = one.definition;
 	paint.slot = one.slot;
 	paint.window = one.window;
-	paint.pens = in.panel_pen;
-	paint.chrome = in.chrome;
+	paint.pens = component_pens(in, one.definition);
+	paint.chrome = &chrome_of_definition(in, one.definition);
 	paint.theme = in.theme;
 	paint.kinds = in.kinds;
 	paint.ascii = in.ascii;
@@ -1037,21 +1064,21 @@ std::string_view popup_text(const popup_shape& shape, popup_field field, const p
 	return {};
 }
 
-// The popup's window config and its chrome override: one cell of padding left
-// and right, inside whatever border the theme gives it. Set before measuring,
-// so `panel_chrome_size` answers for the popup as it will be drawn.
+// The popup's window config and its chrome override: the popup chrome's own
+// padding (one cell left and right by default, inside a rounded border) and
+// no scrollbar yet. Set before measuring, so `panel_chrome_size` answers for
+// the popup as it will be drawn.
 void prepare_popup(popup_scratch& scratch, const layout_input& in) {
 	panel_definition& def = scratch.definition;
+	def.config.component = ui_component::popup;
 	def.config.placement = panel_placement::floating;
 	def.config.relative = panel_relative::word_start;
 	def.config.zindex = 100;
 	def.config.focusable = false;
-	const panel_chrome& theme = in.chrome == nullptr ? default_panel_chrome : *in.chrome;
+	scratch.padding = chrome_of_component(in, ui_component::popup).padding;
 	def.config.chrome.set = panel_chrome_override::padding | panel_chrome_override::scrollbar;
-	def.config.chrome.values.padding = {0, 1, 0, 1};
+	def.config.chrome.values.padding = scratch.padding;
 	def.config.chrome.values.scrollbar = false;
-	def.config.chrome.values.track = theme.track;
-	def.config.chrome.values.thumb = theme.thumb;
 }
 
 // THE POPUP'S WIDTH (#381, owner 2026-12-21). Every configured column as wide
@@ -1128,7 +1155,7 @@ popup_shape measure_popup_shape(const pager_state& pager, const layout_input& in
 	};
 
 	const int chrome = outer.columns;
-	const int cap = std::min<int>(look.width_cap(in.columns), in.columns);
+	const int cap = std::min<int>(look.width_cap(in.columns), std::max(1, in.columns - 1));
 	const int room = std::max(1, cap - chrome);
 	for (const popup_field giving : {popup_field::description, popup_field::source, popup_field::origin}) {
 		for (std::size_t i = 0; i < shape.count; ++i) {
@@ -1168,7 +1195,7 @@ popup_shape measure_popup_shape(const pager_state& pager, const layout_input& in
 	if (shape.count != 0)
 		shape.gap[shape.count - 1] = 0;
 
-	shape.columns = static_cast<std::uint16_t>(std::min<int>(in.columns, chrome + total()));
+	shape.columns = static_cast<std::uint16_t>(std::min<int>(cap, chrome + total()));
 	// The label's first cell under the word's.
 	shape.lead = left;
 	for (std::size_t i = 0; i < shape.count && shape.field[i] != popup_field::label; ++i)
@@ -1197,11 +1224,14 @@ std::size_t popup_first(const pager_state& pager, std::size_t rows) noexcept {
 void fill_popup(popup_scratch& scratch, const popup_shape& shape, const pager_state& pager,
                 const popup_settings& look, std::uint16_t rows) {
 	const std::size_t first = popup_first(pager, rows);
-	// THE SCROLLBAR TAKES THE RIGHT PADDING'S CELL, so the popup is as wide
-	// with it as without.
-	const bool bar = look.scrollbar && pager.candidates.size() > rows;
+	// THE SCROLLBAR TAKES A CELL OF THE RIGHT PADDING, inside the border, so
+	// the popup is as wide with it as without; with no right padding there is
+	// no cell to take, and no scrollbar.
+	const bool bar = look.scrollbar && pager.candidates.size() > rows && scratch.padding[1] > 0;
 	panel_definition& def = scratch.definition;
-	def.config.chrome.values.padding = {0, static_cast<std::uint8_t>(bar ? 0 : 1), 0, 1};
+	def.config.chrome.values.padding = scratch.padding;
+	if (bar)
+		--def.config.chrome.values.padding[1];
 	def.config.chrome.values.scrollbar = bar;
 	if (def.views.empty())
 		def.views.emplace_back();
@@ -1290,31 +1320,37 @@ rect place_doc(popup_scratch& scratch, const pager_state& pager, const layout_in
 	const std::string_view text = popup_description(pager, pager.candidates[pager.selected]);
 	if (text.empty())
 		return {};
+	// The box's chrome is the popup's: its border and its padding.
+	const panel_chrome& chrome = chrome_of_component(in, ui_component::popup);
+	const int framed = chrome.border != border_style::none ? 2 : 0;
+	const int side = framed + chrome.padding[1] + chrome.padding[3];
+	const int ends = framed + chrome.padding[0] + chrome.padding[2];
 	const int right_room = static_cast<int>(in.columns) - popup.right();
 	const int left_room = popup.column;
-	const int want = std::min<int>(grapheme::string_width(text, in.width) + 2, look.doc_max_width);
+	const int want = std::min<int>(grapheme::string_width(text, in.width) + side, look.doc_max_width);
 	const bool right = right_room >= want || right_room >= left_room;
 	const int columns = std::min(want, right ? right_room : left_room);
-	if (columns < 4)
+	if (columns < side + 2)
 		return {};
 	const int most_rows = above ? popup.bottom() : room_below;
 	const std::uint16_t rows = wrapped_rows(
-		text, columns - 2, static_cast<std::uint16_t>(std::clamp<int>(std::min<int>(look.doc_max_height, most_rows), 0, 0xFFFF)),
+		text, columns - side,
+		static_cast<std::uint16_t>(std::clamp<int>(std::min<int>(look.doc_max_height, most_rows - ends), 0, 0xFFFF)),
 		in.width);
 	if (rows == 0)
 		return {};
 	rect at;
-	at.rows = rows;
+	at.rows = static_cast<std::uint16_t>(rows + ends);
 	at.columns = static_cast<std::uint16_t>(columns);
 	at.column = static_cast<std::uint16_t>(right ? popup.right() : popup.column - columns);
 	at.row = static_cast<std::uint16_t>(above ? popup.bottom() - rows : popup.row);
 
 	panel_definition& def = scratch.doc_definition;
+	def.config.component = ui_component::popup;
 	def.config.placement = panel_placement::floating;
 	def.config.focusable = false;
 	def.config.zindex = 100;
-	def.config.chrome.set = panel_chrome_override::padding;
-	def.config.chrome.values.padding = {0, 1, 0, 1};
+	def.config.chrome.set = 0;
 	if (def.views.empty())
 		def.views.emplace_back();
 	panel_tree& tree = def.views[0].tree;
@@ -1414,8 +1450,8 @@ void lay_out(cluster_pool& pool, const layout_input& in, layout& made) {
 			paint.definition = &scratch.definition;
 			paint.slot = &scratch.slot;
 			paint.window = &scratch.window;
-			paint.pens = in.panel_pen;
-			paint.chrome = in.chrome;
+			paint.pens = component_pens(in, &scratch.definition);
+			paint.chrome = &chrome_of_definition(in, &scratch.definition);
 			paint.theme = in.theme;
 			paint.kinds = in.kinds;
 			paint.ascii = in.ascii;
@@ -1439,14 +1475,14 @@ void lay_out(cluster_pool& pool, const layout_input& in, layout& made) {
 				in.picker_definition != nullptr ? in.picker_definition : &default_picker_panel();
 			paint.slot = &made.picker.slot;
 			paint.window = &made.picker.window;
-			paint.pens = in.panel_pen;
-			paint.chrome = in.chrome;
+			paint.pens = component_pens(in, paint.definition);
+			paint.chrome = &chrome_of_definition(in, paint.definition);
 			paint.theme = in.theme;
 			paint.kinds = in.kinds;
 			paint.ascii = in.ascii;
 			paint.focused = true;
 			paint.width = in.width;
-			const panel_chrome& theme = in.chrome == nullptr ? default_panel_chrome : *in.chrome;
+			const panel_chrome& theme = *paint.chrome;
 			const int content = panel_chrome_size(*paint.definition, theme).rows
 			                    + static_cast<int>(made.picker.window.row_count());
 			const std::uint16_t height =
@@ -1549,10 +1585,15 @@ void lay_out(cluster_pool& pool, const layout_input& in, layout& made) {
 	std::uint16_t popup_frame_top = in.frame_top;
 	if (shows_popup(in) && made.panel_count < made.panels.size()) {
 		prepare_popup(made.popup, in);
-		const panel_chrome& theme = in.chrome == nullptr ? default_panel_chrome : *in.chrome;
+		const panel_chrome& theme = chrome_of_component(in, ui_component::popup);
 		popup_outer = panel_chrome_size(made.popup.definition, theme);
+		// The marker's cells are the rows' lead, inside the left padding.
+		const std::string_view marker = theme.marker.pick(in.ascii);
+		const int marker_cells = marker.empty() ? 0 : grapheme::display_width(marker, in.width) + 1;
+		popup_outer.columns = static_cast<std::uint16_t>(popup_outer.columns + marker_cells);
 		popup = measure_popup_shape(*in.pager, in, look, popup_outer,
-		                            (theme.border != border_style::none ? 1 : 0) + 1);
+		                            (theme.border != border_style::none ? 1 : 0) + theme.padding[3]
+		                                + marker_cells);
 		layout_input probe = in;
 		probe.cursor = in.pager->replace_from;
 		const geometry word =
@@ -1568,7 +1609,7 @@ void lay_out(cluster_pool& pool, const layout_input& in, layout& made) {
 			                   static_cast<std::uint16_t>(word.cursor_row - top + above),
 			                   static_cast<int>(word.cursor_column) - popup.lead,
 			                   static_cast<std::uint16_t>(above + shown + below), frame_top,
-			                   in.rows, in.columns, look.placement);
+			                   in.rows, in.columns, look.placement, popup_outer.rows);
 		};
 		popup_at = place();
 		const int more = std::min<int>(popup_at.reserve, reserve_room());
@@ -1690,8 +1731,8 @@ void lay_out(cluster_pool& pool, const layout_input& in, layout& made) {
 		paint.definition = &made.popup.definition;
 		paint.slot = &made.popup.slot;
 		paint.window = &made.popup.window;
-		paint.pens = in.panel_pen;
-		paint.chrome = in.chrome;
+		paint.pens = component_pens(in, paint.definition);
+		paint.chrome = &chrome_of_component(in, ui_component::popup);
 		paint.theme = in.theme;
 		paint.kinds = in.kinds;
 		paint.ascii = in.ascii;
@@ -1718,8 +1759,8 @@ void lay_out(cluster_pool& pool, const layout_input& in, layout& made) {
 			docs.definition = &made.popup.doc_definition;
 			docs.slot = &made.popup.doc_slot;
 			docs.window = &made.popup.doc_window;
-			docs.pens = in.panel_pen;
-			docs.chrome = in.chrome;
+			docs.pens = component_pens(in, docs.definition);
+			docs.chrome = &chrome_of_component(in, ui_component::popup);
 			docs.theme = in.theme;
 			docs.ascii = in.ascii;
 			docs.width = in.width;

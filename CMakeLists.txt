@@ -406,6 +406,7 @@ add_library(lesh_leshper STATIC
 	src/leshper/pager_actions.cpp
 	src/leshper/panel.cpp
 	src/leshper/theme_spec.cpp
+	src/leshper/chrome_setting.cpp
 	src/leshper/panel_actions.cpp
 	src/leshper/proposal.cpp
 	src/leshper/proposal.h
