@@ -61,6 +61,7 @@ class lazy;
 struct prompt_abi;
 struct check_counts;
 struct complete_abi;
+struct terminal_settings;
 class completion_providers;
 
 // THE JIT ENGINE (#261, ADR-0013). Off: ADR-0006's global off, every function
@@ -146,6 +147,12 @@ public:
 	// Attached before or after the state exists; must outlive this object.
 	void attach_completion(const complete_abi* verbs) noexcept;
 
+	// The terminal integration's settings `lesh.terminal` writes (#405), the
+	// host's; null - a script, `lesh --check`, a unit test - checks and
+	// applies nothing. Attached before or after the state exists; must
+	// outlive this object.
+	void attach_terminal(terminal_settings* settings) noexcept;
+
 	// The bindings: null until the state exists.
 	[[nodiscard]] key_bindings* bindings() noexcept { return _bindings.get(); }
 	// Hooks, builtins and prompt modules (#260): null until the state exists.
@@ -185,6 +192,7 @@ private:
 	binding_host* _host = nullptr;
 	const prompt_abi* _prompt = nullptr;
 	const complete_abi* _complete = nullptr;
+	terminal_settings* _terminal = nullptr;
 	tl::unique<key_bindings> _bindings;
 	tl::unique<callbacks> _callbacks;
 	tl::unique<timers> _timers;

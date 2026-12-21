@@ -443,6 +443,64 @@ local complete = setmetatable({}, {
 	end,
 })
 
+-- --- lesh.terminal ---------------------------------------------------------------
+--
+-- The terminal integration (#405), `lesh.complete`'s shape: `lesh.terminal{
+-- title = false, cursor = true }` merges the given fields over what is set,
+-- `lesh.terminal.cursor = true` and `lesh.terminal.cursor` write and read one.
+-- Every setting is a boolean; the host reads them at every prompt.
+
+local terminal_names = { "marks", "cwd", "title", "cursor", "steady" }
+
+local function terminal_error(key, why, value, level)
+	local name = tostring(key)
+	if why == "name" then
+		local best, best_d = nil, 3
+		if type(key) == "string" then
+			for _, candidate in next, terminal_names do
+				local d = distance(key, candidate)
+				if d < best_d then
+					best, best_d = candidate, d
+				end
+			end
+		end
+		error("lesh.terminal: unknown setting '" .. name .. "'"
+			.. (best and (" (did you mean '" .. best .. "'?)") or ""), level + 1)
+	end
+	error("lesh.terminal: " .. name .. ": expected true or false, not "
+		.. (type(value) == "string" and ("'" .. value .. "'") or type(value)), level + 1)
+end
+
+local function terminal_apply(map, level)
+	local bad, why = api.terminal_set(map)
+	if bad ~= nil then
+		terminal_error(bad, why, map[bad], level + 1)
+	end
+end
+
+local terminal = setmetatable({}, {
+	__index = function(_, name)
+		local value, why = api.terminal_get(type(name) == "string" and name or "")
+		if why ~= nil then
+			terminal_error(name, why, nil, 2)
+		end
+		return value
+	end,
+	__newindex = function(_, name, value)
+		if value == nil then
+			local _, unknown = api.terminal_get(type(name) == "string" and name or "")
+			terminal_error(name, unknown or "type", nil, 2)
+		end
+		terminal_apply({ [name] = value }, 2)
+	end,
+	__call = function(_, map)
+		if type(map) ~= "table" then
+			error("lesh.terminal: expected a table, not " .. type(map), 2)
+		end
+		terminal_apply(map, 2)
+	end,
+})
+
 -- --- lesh.var and lesh.env -------------------------------------------------------
 
 -- The variables the shell refuses anything but a count for (#262), checked here
@@ -2360,6 +2418,6 @@ return {
 	keys = keys, actions = actions, keymaps = keymaps, keymap = keymap, action = action,
 	theme = theme, run = run, on = on, hooks = hooks, builtin = builtin, styles = styles, prompt = prompt,
 	timer = timer, sleep = api.sleep, async = api.async, job = job, reactor = reactor, lazy = lazy,
-	complete = complete, banner = banner, panels = panels,
+	complete = complete, banner = banner, panels = panels, terminal = terminal,
 	jit = api.jit,
 }

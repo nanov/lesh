@@ -6,6 +6,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <csignal>
@@ -5654,11 +5655,13 @@ TEST(UiPtyExecution, APasteIntoCtrlRIsTheQueryAndNeverTheLineInBothModes) {
 		EXPECT_TRUE(shell.wait_for("alpha-2 one", 2))
 			<< mode_name(execution) << ": saw: " << shell.seen();
 		// A FRESH prompt, counted by the bracketed-paste switch only a new prompt
-		// writes: the picker repaints `kPrompt` while it is open, so counting
-		// `kPrompt` alone is satisfied before the command has even run, and the
-		// next Ctrl-R would reach a cooked terminal (VREPRINT on macOS).
-		const std::string fresh_prompt = std::string{"\x1b[?2004h"} + std::string{kPrompt};
-		ASSERT_TRUE(shell.wait_for(fresh_prompt, 4)) << mode_name(execution);
+		// writes and the OSC 133 D that follows a command (#405): the picker
+		// repaints `kPrompt` while it is open, so counting `kPrompt` alone is
+		// satisfied before the command has even run, and the next Ctrl-R would
+		// reach a cooked terminal (VREPRINT on macOS). The first prompt follows
+		// no command and has no D, so this is the third.
+		const std::string fresh_prompt = "\x1b[?2004h\x1b]133;D;";
+		ASSERT_TRUE(shell.wait_for(fresh_prompt, 3)) << mode_name(execution);
 
 		// Esc leaves the line as it was - empty - whatever was pasted.
 		shell.type("\x12");
@@ -6751,4 +6754,298 @@ TEST(UiPtyBindkey, BindkeyMinusVIsViModeAndTheListingSaysSo) {
 
 	shell.type("bindkey -lL main\r");
 	EXPECT_TRUE(shell.wait_for("bindkey -A viins main\r\n")) << "saw: " << shell.seen();
+}
+
+// ===========================================================================
+// THE TERMINAL'S SHELL INTEGRATION (#405)
+// ===========================================================================
+//
+// OSC 133 A/P/B around every prompt and C/D round every command, OSC 7 at
+// every prompt and on `cd`, OSC 2 for the title and DECSCUSR for the cursor -
+// asserted as bytes on the wire, because the wire is the contract a terminal
+// reads.
+
+namespace {
+
+// A prompt start up to its `aid`, which is the shell's pid.
+constexpr std::string_view kMarkA = "\x1b]133;P;k=i\a\x1b]133;A;redraw=last;cl=line;aid=";
+constexpr std::string_view kMarkP = "\x1b]133;P;k=s\a";
+constexpr std::string_view kMarkB = "\x1b]133;B\a";
+constexpr std::string_view kMarkC = "\x1b]133;C;\a";
+
+// Whether `needles` appear in `wire` in this order, each after the last, from
+// `from` on; the answer is where the last one ends, or npos.
+[[nodiscard]] std::size_t in_order(std::string_view wire,
+                                   std::initializer_list<std::string_view> needles,
+                                   std::size_t from = 0) {
+	std::size_t at = from;
+	for (const std::string_view needle : needles) {
+		at = wire.find(needle, at);
+		if (at == std::string_view::npos)
+			return at;
+		at += needle.size();
+	}
+	return at;
+}
+
+[[nodiscard]] std::string this_host() {
+	char name[256] = {};
+	if (::gethostname(name, sizeof name - 1) != 0 || name[0] == '\0')
+		return "localhost";
+	return name;
+}
+
+// `path` as OSC 7 spells it: everything outside RFC 3986's path set as %XX.
+[[nodiscard]] std::string url_path(std::string_view path) {
+	std::string out;
+	for (const char c : path) {
+		const auto byte = static_cast<unsigned char>(c);
+		if (std::isalnum(byte) != 0
+		    || std::string_view{"-._~/!$&'()*+,;=:@"}.find(c) != std::string_view::npos) {
+			out.push_back(c);
+			continue;
+		}
+		char escaped[4];
+		std::snprintf(escaped, sizeof escaped, "%%%02X", byte);
+		out += escaped;
+	}
+	return out;
+}
+
+} // namespace
+
+TEST(UiPtyExecution, TheMarksWrapEachPromptAndEachCommandInBothModes) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kMarkB)) << mode_name(execution) << ": saw: " << shell.seen();
+		// A where the prompt starts, B where it ends - and no D before the
+		// first prompt, which follows no command.
+		EXPECT_NE(in_order(shell.seen(), {kMarkA, kPrompt, kMarkB}), std::string::npos)
+			<< mode_name(execution) << ": saw: " << shell.seen();
+		EXPECT_EQ(shell.count_of("\x1b]133;D"), 0u) << mode_name(execution);
+		// A's and D's `aid` is the shell's own pid.
+		const std::string aid = std::to_string(shell.child());
+		const std::string mark_a = std::string{kMarkA} + aid + "\a";
+		EXPECT_NE(shell.seen().find(mark_a), std::string::npos)
+			<< mode_name(execution) << ": saw: " << shell.seen();
+
+		// C after the Enter's newline and before the output; D with the status
+		// before the next prompt's A.
+		const std::size_t before = shell.seen().size();
+		shell.type("echo ran-$((40 + 2))\r");
+		ASSERT_TRUE(shell.wait_for(kMarkB, 2)) << mode_name(execution) << ": saw: " << shell.seen();
+		const std::string newline_c = std::string{"\r\n"} + std::string{kMarkC};
+		EXPECT_NE(in_order(shell.seen(),
+		                   {newline_c, "ran-42", "\x1b]133;D;0;aid=" + aid + "\a", mark_a, kPrompt, kMarkB},
+		                   before),
+		          std::string::npos)
+			<< mode_name(execution) << ": saw: " << shell.seen();
+
+		// A failing command's D carries its status.
+		shell.type("false\r");
+		ASSERT_TRUE(shell.wait_for("\x1b]133;D;1;aid=" + aid + "\a"))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+		ASSERT_TRUE(shell.wait_for(kMarkB, 3)) << mode_name(execution);
+
+		// An empty line runs nothing: no C, and a bare D.
+		const std::size_t blank = shell.seen().size();
+		shell.type("\r");
+		ASSERT_TRUE(shell.wait_for(kMarkB, 4)) << mode_name(execution) << ": saw: " << shell.seen();
+		const std::string_view after = std::string_view{shell.seen()}.substr(blank);
+		EXPECT_EQ(after.find(kMarkC), std::string_view::npos) << mode_name(execution);
+		EXPECT_NE(after.find("\x1b]133;D\a"), std::string_view::npos)
+			<< mode_name(execution) << ": saw: " << shell.seen();
+	}
+}
+
+TEST(UiPtyExecution, AMultiLinePromptAndTheContinuationPromptAreMarkedInBothModes) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{"PS1='top-line\nlesh-test>'\nPS2='more>'\n"};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kMarkB)) << mode_name(execution) << ": saw: " << shell.seen();
+		// A before the first line, P before the second, B after it.
+		EXPECT_NE(in_order(shell.seen(), {kMarkA, "top-line", kMarkP, kPrompt, kMarkB}),
+		          std::string::npos)
+			<< mode_name(execution) << ": saw: " << shell.seen();
+
+		// An incomplete line grows a PS2 line: the frame is painted again with
+		// P before `more>` and B after it.
+		const std::size_t before = shell.seen().size();
+		shell.type("echo \"one\r");
+		ASSERT_TRUE(shell.wait_for("more>")) << mode_name(execution) << ": saw: " << shell.seen();
+		ASSERT_TRUE(shell.wait_for(kMarkB, 3)) << mode_name(execution) << ": saw: " << shell.seen();
+		EXPECT_NE(in_order(shell.seen(),
+		                   {kMarkA, "top-line", kMarkP, kPrompt, kMarkB, "one", kMarkP, "more>",
+		                    kMarkB},
+		                   before),
+		          std::string::npos)
+			<< mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("two\"\r");
+		EXPECT_TRUE(shell.wait_for("one\r\ntwo")) << mode_name(execution) << ": saw: " << shell.seen();
+	}
+}
+
+TEST(UiPty, AResizeRepaintsThePromptWithItsMarks) {
+	const scratch_home home{kRc};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kMarkB)) << "saw: " << shell.seen();
+	shell.type("typed");
+	ASSERT_TRUE(shell.wait_for_uncoloured("typed")) << "saw: " << shell.seen();
+	// A keystroke is a diff and writes no mark.
+	EXPECT_EQ(shell.count_of(kMarkA), 1u) << "saw: " << shell.seen();
+
+	const std::size_t before = shell.seen().size();
+	shell.resize(100);
+	ASSERT_TRUE(shell.wait_for(kMarkA, 2)) << "no repaint with marks; saw: " << shell.seen();
+	ASSERT_TRUE(shell.wait_for(kMarkB, 2)) << "saw: " << shell.seen();
+	EXPECT_NE(in_order(shell.seen(), {kMarkA, kPrompt, kMarkB, "typed"}, before), std::string::npos)
+		<< "saw: " << shell.seen();
+}
+
+TEST(UiPty, APromptThatChangesUnderTheLineIsRepaintedWithItsMarks) {
+	// An async prompt update: the clock module wakes every second and moves
+	// the prompt while a line is being edited. The new prompt is painted
+	// whole, A to B with the line after it, not diffed in.
+	const scratch_home home{"prompt '{time::24hs}>'\n"};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kMarkB)) << "saw: " << shell.seen();
+	shell.type("kept");
+	ASSERT_TRUE(shell.wait_for_uncoloured("kept")) << "saw: " << shell.seen();
+	const std::size_t typed = shell.seen().size();
+	ASSERT_TRUE(shell.wait_for(kMarkA, 2, std::chrono::seconds{3}))
+		<< "the tick did not repaint with marks; saw: " << shell.seen();
+	ASSERT_TRUE(shell.wait_for(kMarkB, 2)) << "saw: " << shell.seen();
+	EXPECT_NE(in_order(shell.seen(), {kMarkA, ">", kMarkB, "kept"}, typed), std::string::npos)
+		<< "saw: " << shell.seen();
+}
+
+TEST(UiPtyExecution, TheWorkingDirectoryIsReportedAtThePromptAndOnCdInBothModes) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		const std::string spaced = home.path() + "/with space";
+		std::filesystem::create_directory(spaced);
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kMarkB)) << mode_name(execution) << ": saw: " << shell.seen();
+		const std::string start = "\x1b]7;file://" + url_path(this_host())
+		                          + url_path(std::filesystem::current_path().string()) + "\a";
+		EXPECT_TRUE(shell.wait_for(start)) << mode_name(execution) << ": saw: " << shell.seen();
+
+		// `cd` reports at once - before the command after it runs - and the
+		// next prompt again.
+		const std::string moved = "\x1b]7;file://" + url_path(this_host()) + url_path(spaced) + "\a";
+		const std::size_t before = shell.seen().size();
+		shell.type("cd \"$HOME/with space\"; echo after-cd\r");
+		ASSERT_TRUE(shell.wait_for(kMarkB, 2)) << mode_name(execution) << ": saw: " << shell.seen();
+		EXPECT_NE(in_order(shell.seen(), {moved, "after-cd", moved, kMarkA}, before),
+		          std::string::npos)
+			<< mode_name(execution) << ": saw: " << shell.seen();
+		// The title is the directory, `~` for $HOME.
+		EXPECT_NE(shell.seen().find("\x1b]2;~/with space\a", before), std::string::npos)
+			<< mode_name(execution) << ": saw: " << shell.seen();
+	}
+}
+
+TEST(UiPtyExecution, TheTitleIsTheCommandWhileItRunsInBothModes) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kMarkB)) << mode_name(execution) << ": saw: " << shell.seen();
+		const std::size_t before = shell.seen().size();
+		// A control byte typed into the line (Ctrl-V Ctrl-G inserts a BEL) is
+		// not let into the title, where it would end the sequence.
+		shell.type("echo title-\x16\x07$((1 + 1))\r");
+		ASSERT_TRUE(shell.wait_for("title-")) << mode_name(execution) << ": saw: " << shell.seen();
+		ASSERT_TRUE(shell.wait_for(kMarkB, 2)) << mode_name(execution) << ": saw: " << shell.seen();
+		EXPECT_NE(in_order(shell.seen(), {kMarkC, "\x1b]2;echo title-$((1 + 1))\a"}, before),
+		          std::string::npos)
+			<< mode_name(execution) << ": saw: " << shell.seen();
+	}
+}
+
+TEST(UiPty, TheCursorIsABlockInViCommandModeAndABarToType) {
+	const scratch_home home{std::string{kRc} + "set -o vi\n"};
+	home.write_config("init.lua", "lesh.terminal{ cursor = true }\n");
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kMarkB)) << "saw: " << shell.seen();
+	// Insert mode: a blinking bar.
+	ASSERT_TRUE(shell.wait_for("\x1b[5 q")) << "saw: " << shell.seen();
+	shell.type("echo shaped");
+	ASSERT_TRUE(shell.wait_for_uncoloured("echo shaped"));
+	EXPECT_EQ(shell.count_of("\x1b[5 q"), 1u)
+		<< "a keystroke repeated the shape; saw: " << shell.seen();
+	// Escape: a block.
+	shell.type("\x1b");
+	ASSERT_TRUE(shell.wait_for("\x1b[1 q")) << "saw: " << shell.seen();
+	// `i`: the bar again.
+	shell.type("i");
+	ASSERT_TRUE(shell.wait_for("\x1b[5 q", 2)) << "saw: " << shell.seen();
+	// The command runs with the terminal's own shape, after the C.
+	shell.type("\r");
+	ASSERT_TRUE(shell.wait_for("shaped\r\n")) << "saw: " << shell.seen();
+	EXPECT_NE(in_order(shell.seen(), {kMarkC, "\x1b[0 q", "shaped\r\n"}), std::string::npos)
+		<< "saw: " << shell.seen();
+	// And the next prompt has its bar back.
+	ASSERT_TRUE(shell.wait_for("\x1b[5 q", 3)) << "saw: " << shell.seen();
+}
+
+TEST(UiPty, LeshTerminalTurnsEachPartOff) {
+	const scratch_home home{kRc};
+	home.write_config("init.lua",
+	                  "lesh.terminal{ marks = false, cwd = false }\n"
+	                  "lesh.terminal.title = false\n"
+	                  "lesh.var.SEEN = tostring(lesh.terminal.marks) .. tostring(lesh.terminal.cursor)\n");
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt)) << "saw: " << shell.seen();
+	shell.type("echo seen-$SEEN\r");
+	ASSERT_TRUE(shell.wait_for("seen-falsefalse")) << "saw: " << shell.seen();
+	ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << "saw: " << shell.seen();
+	EXPECT_EQ(shell.seen().find("\x1b]"), std::string::npos) << "saw: " << shell.seen();
+}
+
+// `lesh -c` and a script, on a terminal: no line editor, so nothing of the
+// integration - not even the `cd`'s OSC 7.
+TEST(UiPty, NeitherDashCNorAScriptWritesAnyOfTheIntegration) {
+	const lesh::testing::temp_path dir;
+	const std::string script = dir.file("script.sh");
+	std::ofstream{script} << "cd /tmp\necho script-ran\n";
+	const auto run_on_a_pty = [](std::vector<const char*> argv) {
+		int master = -1;
+		struct winsize size{};
+		size.ws_col = 80;
+		size.ws_row = 24;
+		const pid_t child = ::forkpty(&master, nullptr, nullptr, &size);
+		if (child == 0) {
+			::setenv("TERM", "xterm-256color", 1);
+			argv.push_back(nullptr);
+			::execv(LESH_BINARY, const_cast<char* const*>(argv.data()));
+			::_exit(121);
+		}
+		std::string seen;
+		char chunk[512];
+		for (;;) {
+			const ssize_t n = ::read(master, chunk, sizeof chunk);
+			if (n <= 0)
+				break;
+			seen.append(chunk, static_cast<std::size_t>(n));
+		}
+		int status = 0;
+		::waitpid(child, &status, 0);
+		::close(master);
+		return seen;
+	};
+	const std::string dash_c = run_on_a_pty({"lesh", "-c", "cd /tmp; echo dash-c-ran"});
+	EXPECT_NE(dash_c.find("dash-c-ran"), std::string::npos) << dash_c;
+	EXPECT_EQ(dash_c.find('\x1b'), std::string::npos) << dash_c;
+	const std::string from_script = run_on_a_pty({"lesh", script.c_str()});
+	EXPECT_NE(from_script.find("script-ran"), std::string::npos) << from_script;
+	EXPECT_EQ(from_script.find('\x1b'), std::string::npos) << from_script;
 }

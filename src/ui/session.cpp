@@ -2019,6 +2019,7 @@ int session::run(std::string_view rc_path, const lua::locations* lua) {
 		_lua->attach_prompt(&kLuaPromptVerbs);
 		// And the completion registry `lesh.complete.provider` writes (#308).
 		_lua->attach_completion(&_complete_abi);
+		_lua->attach_terminal(&_loop.options().terminal);
 		_loop.attach_lua(&*_lua);
 		_lua_console.emplace(_state, *_lua);
 		if (_lua->run_init())

@@ -440,6 +440,34 @@ The table form offers `options` when the prefix starts with `-`, and `args`
 otherwise. A provider runs in the provider context: it may not run a command
 (`lesh.run` raises there), and an error is reported once and then passes.
 
+## `lesh.terminal` — shell integration
+
+| Name | Signature | Cost | Errors | Status |
+|---|---|---|---|---|
+| table form | `lesh.terminal{ NAME = bool, ... }` | config, one crossing | raises for an unknown name (with did-you-mean) or a value that is not a boolean, naming the key; nothing applies unless every entry checks | available |
+| write | `lesh.terminal.NAME = bool` | config, one crossing | as the table form; assigning nil raises | available |
+| read | `lesh.terminal.NAME -> bool` | config | raises for an unknown name | available |
+
+The sequences Ghostty's zsh integration writes, written by the line editor
+itself (#405). Ghostty, Rex and Nex (which embed libghostty), kitty and WezTerm
+read them: jump to the previous or next prompt, select a command's output,
+click to move the cursor on the input line, redraw the prompt on a resize, open
+a new split in the same directory. They are written only by an interactive
+shell on a terminal, inside the bytes the prompt's frame writes anyway: a
+script, `lesh -c` and a pipe get none of them. A change applies from the next
+prompt.
+
+| Setting | Default | What is written |
+|---|---|---|
+| `marks` | `true` | OSC 133, in the form of Ghostty's bash integration. `P;k=i` then `A;redraw=last;cl=line;aid=PID` where the prompt starts, `P;k=s` at each later line of a multi-line prompt and at each continuation (`PS2`) line, `B` where the input starts. All of them again on every full redraw of the prompt: a resize, `reset-prompt`, a prompt module's update. `C;` after Enter, before the command runs. `D;status;aid=PID` before the next prompt, or a bare `D` when the line ran nothing (an empty line, Ctrl-C). `PID` is the shell's own pid, so a terminal can tell a nested lesh's prompts from its parent's. The right prompt is not marked, as in Ghostty's integration. |
+| `cwd` | `true` | OSC 7 `file://HOST/PATH` at every prompt and on every `cd`, so a `cd x && make` reports `x` while `make` runs. The path is percent-encoded. `file://` rather than kitty's `kitty-shell-cwd://` because every one of these terminals reads it and WezTerm reads only it. |
+| `title` | `true` | OSC 2: at the prompt, the directory as zsh's `%(4~\|…/%3~\|%~)` writes it; while a command runs, its command line. |
+| `cursor` | `false` | DECSCUSR: a bar in emacs mode and vi insert mode, a block in vi command and visual mode, and the terminal's own shape (`CSI 0 q`) before a command runs and when the shell exits. Off by default because it overrides the cursor the terminal's own settings choose; a vi user turns it on. |
+| `steady` | `false` | With `cursor`, the steady shapes instead of the blinking ones. |
+
+Control bytes in a directory name, a command line or the host name are dropped
+before they are written, so text from outside cannot end a sequence early.
+
 ## `lesh.var` — shell variables
 
 | Name | Signature | Cost | Errors | Status |

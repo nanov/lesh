@@ -9,6 +9,7 @@
 #include "lua/locations.h"
 #include "lua/run.h"
 #include "lua/runtime.h"
+#include "lua/terminal.h"
 #include "runtime/executor.h"
 #include "runtime/shell_state.h"
 
@@ -998,5 +999,54 @@ TEST_F(LuaRun, AnUnknownOptionWarnsAndAWrongTypeRaises) {
 	EXPECT_FALSE(run("lesh.run('true')"));
 	EXPECT_FALSE(run("lesh.run{}"));
 }
+
+// --- lesh.terminal (#405) -------------------------------------------------------
+
+using LuaTerminal = lua_keys;
+
+TEST_F(LuaTerminal, TheDefaultsReadBackWithNoHost) {
+	ASSERT_TRUE(run("assert(lesh.terminal.marks == true and lesh.terminal.cwd == true)\n"
+	                "assert(lesh.terminal.title == true and lesh.terminal.cursor == false)\n"
+	                "assert(lesh.terminal.steady == false)\n"
+	                "lesh.terminal{ cursor = true }\n"
+	                "assert(lesh.terminal.cursor == false, 'no host: nothing applies')"))
+		<< lua.last_error();
+}
+
+TEST_F(LuaTerminal, TheTableAndSingleFormsWriteTheHostsSettings) {
+	lesh::lua::terminal_settings settings;
+	lua.attach_terminal(&settings);
+	ASSERT_TRUE(run("lesh.terminal{ cursor = true, title = false }\n"
+	                "lesh.terminal.steady = true\n"
+	                "assert(lesh.terminal.cursor and lesh.terminal.steady and not lesh.terminal.title)"))
+		<< lua.last_error();
+	EXPECT_TRUE(settings.cursor);
+	EXPECT_TRUE(settings.steady);
+	EXPECT_FALSE(settings.title);
+	EXPECT_TRUE(settings.marks);
+	EXPECT_TRUE(settings.cwd);
+	lua.attach_terminal(nullptr);
+}
+
+TEST_F(LuaTerminal, ABadNameOrValueRaisesAndAppliesNothing) {
+	lesh::lua::terminal_settings settings;
+	lua.attach_terminal(&settings);
+	EXPECT_FALSE(run("lesh.terminal{ cursor = true, mark = false }"));
+	EXPECT_NE(lua.last_error().find("t:1: lesh.terminal: unknown setting 'mark' (did you mean 'marks'?)"),
+	          std::string::npos)
+		<< lua.last_error();
+	EXPECT_FALSE(settings.cursor);
+	EXPECT_FALSE(run("lesh.terminal.title = 'no'"));
+	EXPECT_NE(lua.last_error().find("lesh.terminal: title: expected true or false, not 'no'"),
+	          std::string::npos)
+		<< lua.last_error();
+	EXPECT_TRUE(settings.title);
+	EXPECT_FALSE(run("lesh.terminal.cwd = nil"));
+	EXPECT_FALSE(run("local _ = lesh.terminal.colour"));
+	EXPECT_NE(lua.last_error().find("unknown setting 'colour'"), std::string::npos) << lua.last_error();
+	EXPECT_FALSE(run("lesh.terminal(true)"));
+	lua.attach_terminal(nullptr);
+}
+
 
 } // namespace

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "leshper/semantic_marks.h"
 #include "leshper/surface.h"
 #include "leshtl/small_string.h"
 
@@ -144,7 +145,9 @@ public:
 	// shell has just started drawing and false of every later repaint. It emits
 	// no ESC[J, because there is nothing below it that is ours to erase.
 	[[nodiscard]] tl::small_string paint(const surface& desired) const;
-	void paint_into(const surface& desired, tl::small_string& out) const;
+	// `marks` (#405): the semantic prompt marks to write among the cells.
+	void paint_into(const surface& desired, tl::small_string& out,
+	                const semantic_marks* marks = nullptr) const;
 
 	// The repaint that REPLACES a frame instead of appending one (#185, F-38).
 	//
@@ -173,7 +176,8 @@ public:
 	// knows the frame on screen is at least as tall as `desired` - it passes
 	// `desired.rows()` and is byte-for-byte the old behaviour.
 	void paint_from(const cursor_placement& start, std::uint16_t frame_rows,
-	                const surface& desired, tl::small_string& out) const;
+	                const surface& desired, tl::small_string& out,
+	                const semantic_marks* marks = nullptr) const;
 	void paint_from(const cursor_placement& start, const surface& desired,
 	                tl::small_string& out) const;
 
@@ -222,7 +226,8 @@ private:
 	// is read only when `from` is non-null (#231): it is that frame's height,
 	// the emitter's bound on which rows ESC[B may be trusted to reach.
 	void emit(const surface* previous, const cursor_placement* from,
-	          std::uint16_t frame_rows, const surface& desired, tl::small_string& out) const;
+	          std::uint16_t frame_rows, const surface& desired, tl::small_string& out,
+	          const semantic_marks* marks = nullptr) const;
 
 	const cluster_pool* _pool;
 	terminal_capabilities _caps;

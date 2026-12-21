@@ -574,8 +574,8 @@ std::uint8_t quantize_to_256(std::uint8_t r, std::uint8_t g, std::uint8_t b) noe
 // ---------------------------------------------------------------------------
 
 void blitter::emit(const surface* previous, const cursor_placement* from,
-                   std::uint16_t frame_rows, const surface& desired,
-                   tl::small_string& out) const {
+                   std::uint16_t frame_rows, const surface& desired, tl::small_string& out,
+                   const semantic_marks* marks) const {
 	// A size change is a repaint. fish computes a whole new layout on resize
 	// rather than diffing across one, and for the same reason: the two grids
 	// stop being comparable cell by cell, and answering what a row means at a
@@ -623,6 +623,28 @@ void blitter::emit(const surface* previous, const cursor_placement* from,
 		terminal.move_to_frame_top(from->row);
 		terminal.clear_to_end_of_screen();
 	}
+
+	// THE SEMANTIC MARKS (#405), on a repaint only: each one's bytes go out
+	// with the cursor on the cell it names, immediately before that cell is
+	// written, so the terminal tags what follows. In row-major order, like
+	// the cells.
+	std::uint8_t next_mark = 0;
+	const std::uint8_t mark_count = repaint && marks != nullptr ? marks->count : 0;
+	const auto marks_before = [&](std::uint16_t row, std::uint16_t column) {
+		while (next_mark < mark_count && marks->at[next_mark].row == row
+		       && marks->at[next_mark].column <= column) {
+			const semantic_mark_kind kind = marks->at[next_mark].kind;
+			out.append(semantic_mark_bytes(kind));
+			if (kind == semantic_mark_kind::prompt_start) {
+				if (!marks->aid.empty()) {
+					out.append(aid_key);
+					out.append(marks->aid);
+				}
+				out.push_back('\a');
+			}
+			++next_mark;
+		}
+	};
 
 	const std::uint16_t columns = desired.columns();
 	for (std::uint16_t row = 0; row < desired.rows() && columns > 0; ++row) {
@@ -729,10 +751,18 @@ void blitter::emit(const surface* previous, const cursor_placement* from,
 			if (one.glyph.is_continuation())
 				continue;  // the cluster to its left already covered this column
 			terminal.move_to(row, static_cast<std::uint16_t>(column));
+			if (mark_count != 0)
+				marks_before(row, static_cast<std::uint16_t>(column));
 			terminal.put(one);
 		}
 		if (clear_tail)
 			terminal.clear_to_end_of_line();
+		// A mark past the row's last written cell - the B after a prompt
+		// with nothing typed yet - goes where it says, over the blank tail.
+		while (next_mark < mark_count && marks->at[next_mark].row == row) {
+			terminal.move_to(row, marks->at[next_mark].column);
+			marks_before(row, marks->at[next_mark].column);
+		}
 	}
 
 	// The contract's other half: pen default, cursor where the surface says.
@@ -755,8 +785,9 @@ tl::small_string blitter::update(const surface& previous, const surface& desired
 	return out;
 }
 
-void blitter::paint_into(const surface& desired, tl::small_string& out) const {
-	emit(nullptr, nullptr, desired.rows(), desired, out);
+void blitter::paint_into(const surface& desired, tl::small_string& out,
+                         const semantic_marks* marks) const {
+	emit(nullptr, nullptr, desired.rows(), desired, out, marks);
 }
 
 tl::small_string blitter::paint(const surface& desired) const {
@@ -766,8 +797,9 @@ tl::small_string blitter::paint(const surface& desired) const {
 }
 
 void blitter::paint_from(const cursor_placement& start, std::uint16_t frame_rows,
-                         const surface& desired, tl::small_string& out) const {
-	emit(nullptr, &start, frame_rows, desired, out);
+                         const surface& desired, tl::small_string& out,
+                         const semantic_marks* marks) const {
+	emit(nullptr, &start, frame_rows, desired, out, marks);
 }
 
 void blitter::paint_from(const cursor_placement& start, const surface& desired,

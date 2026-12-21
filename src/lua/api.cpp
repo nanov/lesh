@@ -943,6 +943,81 @@ int api_complete_get(lua_State* L) {
 	return 1;
 }
 
+// --- The terminal integration (#405) ----------------------------------------
+//
+// `terminal_set(map)` -> nil, or the first bad key and why: "name" or "type"
+// (every setting is a boolean). `complete_set`'s three phases: check every
+// entry, remember the settings for a reload's rollback, apply, answer. With
+// no host attached it checks and applies nothing.
+
+terminal_settings* terminal_of(lua_State* L) {
+	return static_cast<key_bindings*>(lua_touserdata(L, lua_upvalueindex(3)))->terminal();
+}
+
+int api_terminal_set(lua_State* L) {
+	// Phase 1: read and check.
+	if (lua_type(L, 1) != LUA_TTABLE)
+		luaL_error(L, "lesh.api.terminal_set: expected a table, not %s", luaL_typename(L, 1));
+	lua_settop(L, 1);
+	terminal_settings probe;
+	lua_pushnil(L);
+	while (lua_next(L, 1) != 0) {
+		const char* why = nullptr;
+		if (lua_type(L, -2) != LUA_TSTRING) {
+			why = "name";
+		} else {
+			size_t name_len = 0;
+			const char* const name = lua_tolstring(L, -2, &name_len);
+			if (terminal_setting(probe, std::string_view{name, name_len}) == nullptr)
+				why = "name";
+			else if (lua_type(L, -1) != LUA_TBOOLEAN)
+				why = "type";
+		}
+		if (why != nullptr) {
+			lua_pop(L, 1);  // the value; the key stays
+			lua_pushstring(L, why);
+			return 2;
+		}
+		lua_pop(L, 1);
+	}
+
+	// Phase 2: apply. Nothing below raises.
+	if (terminal_settings* const settings = terminal_of(L); settings != nullptr) {
+		if (journal* const j = journal_of(L); j != nullptr)
+			j->undo([settings, was = *settings] { *settings = was; });
+		lua_pushnil(L);
+		while (lua_next(L, 1) != 0) {
+			size_t name_len = 0;
+			const char* const name = lua_tolstring(L, -2, &name_len);
+			*terminal_setting(*settings, std::string_view{name, name_len}) =
+				lua_toboolean(L, -1) != 0;
+			lua_pop(L, 1);
+		}
+	}
+
+	// Phase 3: answer.
+	lua_pushnil(L);
+	return 1;
+}
+
+// `terminal_get(name)` -> the boolean, or nil and "name" for no such setting.
+// Without a host the defaults answer.
+int api_terminal_get(lua_State* L) {
+	size_t name_len = 0;
+	const char* const name = luaL_checklstring(L, 1, &name_len);
+	terminal_settings defaults;
+	terminal_settings* const settings = terminal_of(L);
+	const bool* const value =
+		terminal_setting(settings != nullptr ? *settings : defaults, std::string_view{name, name_len});
+	if (value == nullptr) {
+		lua_pushnil(L);
+		lua_pushliteral(L, "name");
+		return 2;
+	}
+	lua_pushboolean(L, *value ? 1 : 0);
+	return 1;
+}
+
 // --- The theme's kind glyphs (#381) ------------------------------------------
 //
 // `theme_kinds(map)` -> nil, or the first bad key and why ("name", "type" or
@@ -2214,6 +2289,8 @@ constexpr luaL_Reg kVerbs[] = {
 	{"style_check", api_style_check},
 	{"complete_set", api_complete_set},
 	{"complete_get", api_complete_get},
+	{"terminal_set", api_terminal_set},
+	{"terminal_get", api_terminal_get},
 	{"theme_kinds", api_theme_kinds},
 	{"theme_kinds_get", api_theme_kinds_get},
 	{"panel_set", api_panel_set},
