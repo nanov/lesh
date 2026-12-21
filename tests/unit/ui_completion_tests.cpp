@@ -1,4 +1,6 @@
 #include "leshper/abi.h"
+#include "leshper/editor.h"
+#include "leshper/keymap.h"
 #include "ui/completion.h"
 #include "ui/directory_cache.h"
 #include "ui/editor_host.h"
@@ -1788,6 +1790,28 @@ TEST(UiCompletePopup, CtrlYWithNothingHighlightedChangesNothing) {
 	ASSERT_EQ(key(fixture, s, "pager_confirm", "\x19"), LESH_OK);
 	EXPECT_TRUE(s.pager.open);
 	EXPECT_EQ(s.buffer.text(), "cat re");
+}
+
+// #396: the keys as one batch, the way type-ahead arrives - no turn, no paint,
+// no reactor between them - through the real keymaps and the real completer.
+// `b` narrows the popup to `album.txt` within its own key, so the Tab and the
+// Ctrl-Y behind it act on the narrowed list.
+TEST(UiCompletePopup, TabThenTypingThenTabAndCtrlYInOneBatchTakeTheNarrowedEntry) {
+	action_fixture fixture;
+	fixture.directories.file("", "album.txt");
+	fixture.directories.file("", "alpha.txt");
+	lesh::leshper::state s = action_fixture::line("cat al");
+	editing_context& context = context_of(s);
+	context.actions().host = &fixture.host;
+	context.actions().completion.menu = complete_menu::popup;
+	std::string tab;
+	ASSERT_TRUE(parse_key_notation("<Tab>", tab));
+	context.keymaps().find(keymap_registry::emacs)->bind(tab, "complete_word");
+
+	for (const char32_t key : {U'\t', U'b', U'\t', char32_t{0x19}})
+		(void)step(s, key_event::of(key));
+	EXPECT_FALSE(s.pager.open);
+	EXPECT_EQ(s.buffer.text(), "cat album.txt ");
 }
 
 TEST(UiCompletePopup, TypingFiltersLiveAndForgetsTheMove) {
