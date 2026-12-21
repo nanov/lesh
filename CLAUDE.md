@@ -195,8 +195,14 @@ here-docs and here-strings spawn too: the shell fills a pipe (up to 64 KiB) or
 an unlinked temp file before the command starts, so no writer is forked. A
 here-doc or here-string whose text fails `expands_without_effects`, several
 inputs on one fd (multios), an operand whose expansion could assign, fail or
-run something, noclobber, `<>` and a self-dup keep the fork, and so do pipeline stages and every
-interactive foreground command. `expands_without_effects` is that test, for a
+run something, noclobber, `<>` and a self-dup keep the fork, and so does every
+interactive foreground command. Since never-fork phase 1 a PIPELINE of
+externals and pure builtins spawns too, at top level without a terminal and as a
+whole `$( )` body (`run_pipeline_without_fork`): externals are spawned, a pure
+builtin stage runs in the shell and feeds the next stage like a here-string
+(64 KiB, then a forked writer). Stages with functions, compound commands or
+effects keep the fork. `ExecutorPipelineEquivalence` runs every case in both
+lanes, and `tools/nofork_cases.py` is the five-case yardstick. `expands_without_effects` is that test, for a
 redirection operand and for a `$( )` body's words alike (#303): reads and the
 `:-` `-` `:+` `+` `#` `##` `%` `%%` operators pass; `=`, `?`, `$( )`, a
 backquote, `$(( ))`, a non-literal subscript, `LINENO` and anything under
