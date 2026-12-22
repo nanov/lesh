@@ -1058,6 +1058,15 @@ public:
 		_have_previous = false;
 		_needs_render = true;
 	}
+	// A full repaint of the frame the terminal is STILL SHOWING (#426): new
+	// pens, nothing written under it. Not `repaint_all`, whose paint starts
+	// wherever the cursor is because it assumes something was written below
+	// the frame; here the cursor is inside the frame, at its own cursor cell,
+	// and a paint from there draws a second prompt below the first.
+	void repaint_in_place() noexcept {
+		_repaint_in_place = true;
+		_needs_render = true;
+	}
 
 	// --- What the loop learned -----------------------------------------------
 
@@ -1458,6 +1467,10 @@ private:
 	leshper::layout _next;
 	leshper::layout _reflowed;
 	bool _have_previous = false;
+	// The next render paints the frame whole, IN PLACE (#426): `_previous` is
+	// still what the terminal shows, so the paint walks back to its top first.
+	// Read only while `_have_previous` holds; every render clears it.
+	bool _repaint_in_place = false;
 	// True for the one repaint `retire_right_prompt` makes.
 	bool _right_prompt_retired = false;
 	// The reserve this line made for the completion popup (#381), handed back

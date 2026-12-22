@@ -1658,8 +1658,10 @@ void event_loop::note_terminal_colors() noexcept {
 	_theme.set_terminal(colors);
 	if (_registry != nullptr)
 		_registry->terminal_colors = colors;
+	// In place (#426): the answer arrives with the first frame on the screen
+	// and the cursor at that frame's input cell, not at its origin.
 	if (_theme.generation() != before)
-		repaint_all();
+		repaint_in_place();
 }
 
 void event_loop::note_terminal_reports(unsigned reports) noexcept {
@@ -2787,7 +2789,10 @@ void event_loop::render() {
 		marking && _have_previous
 		&& (std::string_view{in.prompt} != std::string_view{_previous_input.prompt}
 		    || std::string_view{in.continuation} != std::string_view{_previous_input.continuation});
-	if (_have_previous && !prompt_moved && can_diff(_previous, desired)) {
+	// A NEW THEME REPAINTS IN PLACE (#426): every pen may have changed, and the
+	// frame is still on the screen, so it goes the replacing way below.
+	const bool in_place = std::exchange(_repaint_in_place, false);
+	if (_have_previous && !prompt_moved && !in_place && can_diff(_previous, desired)) {
 		_blitter.update_into(_previous.screen, desired.screen, _out);
 	} else if (_have_previous) {
 		// A REPAINT WITH A FRAME STILL ON SCREEN (#185, F-38): a resize or a frame
