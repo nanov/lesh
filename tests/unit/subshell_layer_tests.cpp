@@ -1297,6 +1297,18 @@ TEST_F(SubshellLayerEquivalence, ParenthesesUnderATrap) {
 	          "sub-int\nafter-kill\nsubtrap 0\n");
 }
 
+TEST_F(SubshellLayerEquivalence, ASigintTheBodySendsToTheShellIsTheShells) {
+	// `kill -INT $$` from a lazily forked child (the kill builtin forks the
+	// body): the child lives on, so the SIGINT was not the group's keyboard
+	// interrupt. The trap runs after the `( )`, which ends as it would have.
+	EXPECT_EQ(run("trap 'echo trapped $?' INT\n"
+	              "k() (trap 'sleep 0' EXIT; (trap 'sleep 0' EXIT; command kill \"$@\"))\n"
+	              "(exit 1); k -INT $$; echo \"st=$?\"\n"
+	              "trap '(exit 2); exit' INT\n"
+	              "(exit 1); k -INT $$; echo not reached\n"),
+	          (outcome{"trapped 0\nst=0\n", 0}));
+}
+
 TEST_F(SubshellLayerEquivalence, WithoutATrapAKilledParentIsTheShellInParentheses) {
 	// The divergence #331 phase 5 accepted (spec R08), now for `( )`: a
 	// command spawned from the layer has this shell as its parent, so `kill

@@ -1548,6 +1548,10 @@ private:
 	// have exec'd it (#438): a SIGINT the shell then has is its own, not one
 	// that killed a subshell. Cleared at every layer boundary.
 	bool _last_command_spawned = false;
+	// A SIGINT pending since a lazily forked child outlived it: sent to this
+	// shell, not the group's keyboard interrupt (fork_out_of_layer). Cleared
+	// when the shell takes it outside every layer.
+	bool _sigint_sent_to_shell = false;
 	// How many layered `$( )` bodies are running, innermost last. While one
 	// is, nothing in the body may fork: body_fits_layer made sure of it.
 	uint32_t _capture_layers = 0;

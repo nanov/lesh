@@ -2354,6 +2354,14 @@ bool tree_walking_executor::fork_out_of_layer(shell_state::unscoped why) {
 			(void)reap(pid, 0, &wait_status);
 	}
 	_layer_fork_status = status_from_wait(wait_status);
+	// A keyboard SIGINT reaches the whole group, the child in it too, whose
+	// INT the trap reset made the default: one the shell has while the child
+	// lived through it was sent to the shell itself - `kill -INT $$` from the
+	// body, as yash's macOS `kill() ( ... )` wrapper does it. The parent of a
+	// forked subshell ran its trap after the wait, and so does the layer.
+	if (_state.signals().pending(SIGINT) &&
+	    !(WIFSIGNALED(wait_status) && WTERMSIG(wait_status) == SIGINT))
+		_sigint_sent_to_shell = true;
 	_layer_forked = _exit_requested = true;
 	_state.set_last_status(_layer_fork_status);
 	return true;
@@ -2418,6 +2426,7 @@ void tree_walking_executor::forget_layers_in_child() noexcept {
 		::close(pending.fd);
 	_pending_captures.clear();
 	_layer_lifeline = -1;
+	_sigint_sent_to_shell = false;
 	// `exec`'s saved descriptors are put back by nobody now.
 	for (const saved_fd& held : _layer_fds)
 		if (held.original >= 0 && held.saved >= 0)
@@ -3248,14 +3257,19 @@ void tree_walking_executor::run_pending_traps() {
 		// Not after the body's last command was spawned in the child's place
 		// (spawn_in_layer): the forked child had become that command, so the
 		// shell's copy is all there is, and the status is the command's.
+		// Nor when a lazily forked child outlived it (#331 phase 6): the
+		// SIGINT was sent to this shell, not to the group - see
+		// fork_out_of_layer - so it waits for the boundary like any other.
 		if (signo == SIGINT && _state.layer_depth() != 0) [[unlikely]] {
 			deferred.set(static_cast<size_t>(signo));
-			if (!_last_command_spawned) {
+			if (!_last_command_spawned && !_sigint_sent_to_shell) {
 				_exit_requested = true;
 				_state.set_last_status(128 + SIGINT);
 			}
 			continue;
 		}
+		if (signo == SIGINT)
+			_sigint_sent_to_shell = false;
 		if (_state.signals().interrupts_command(signo)) {
 			interrupted_by = signo;
 			continue;
@@ -10825,6 +10839,12 @@ bool tree_walking_executor::subshell_fits_layer() const noexcept {
 	    _state.tty_fd() >= 0 || _state.forms_process_groups())
 		return false;
 	if (_state.opts().trace || _state.opts().no_exec)
+		return false;
+	// The interactive host's, wherever a test or a widget installs them
+	// without `interactive()`: a cooperation host waits on the subshell as a
+	// foreground job, and an editor console answers BUFFER and LBUFFER, whose
+	// writes no layer could put back.
+	if (&_state.cooperation() != &noop_cooperation() || _state.editor() != nullptr)
 		return false;
 	// Nothing collects fd 1 here, as nothing did for the fork.
 	if (_state.captured_output() != nullptr)

@@ -1039,6 +1039,20 @@ exec 2>&1 9>&1
 x=$( { exec 9>&1; } 6>&2 9<&-; echo in >&9 ); echo "[$x]"; echo test >&9
 ( exec 9>/dev/null; { exec 9>&1; } 9<&-; echo hidden >&9 ); echo shown >&9
 
+# S11: phase 6 (a SIGINT the body sends to `$$` from a lazily forked child is
+# the parent's: its trap runs after the `( )`, which goes on, with `$?` the
+# kill's - yash's macOS `kill() ( ... )` wrapper, exit-p.tst:89)
+--- S11
+trap 'echo trapped $?' INT
+k() (trap 'sleep 0' EXIT; (trap 'sleep 0' EXIT; command kill "$@"))
+(exit 1)
+k -INT $$
+echo "st=$?"
+trap '(exit 2); exit' INT
+(exit 1)
+k -INT $$
+echo not reached
+
 
 # ---- L. leshnici's builtins in a `$( )` (#433) ----
 #
