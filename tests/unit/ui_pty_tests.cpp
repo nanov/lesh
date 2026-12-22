@@ -4002,8 +4002,19 @@ private:
 					csi(wire[at], count, counted);
 			} else if (kind == ']') {
 				at += 2;
+				const std::size_t body = at;
 				while (at < wire.size() && wire[at] != '\a')
 					++at;
+				// A PROMPT START AWAY FROM COLUMN ZERO FRESH-LINES (#426), as
+				// Ghostty and kitty do with shell integration on: the prompt
+				// begins on a row of its own, below whatever the cursor was
+				// after.
+				if (wire.substr(body, at - body).starts_with("133;A")
+				    && (_column != 0 || _pending_wrap)) {
+					down_or_scroll();
+					_column = 0;
+					_pending_wrap = false;
+				}
 			} else {
 				++at;
 			}
@@ -7117,6 +7128,120 @@ TEST(UiPty, APromptThatChangesUnderTheLineIsRepaintedWithItsMarks) {
 	ASSERT_TRUE(shell.wait_for(kMarkB, 2)) << "saw: " << shell.seen();
 	EXPECT_NE(in_order(shell.seen(), {kMarkA, ">", kMarkB, "kept"}, typed), std::string::npos)
 		<< "saw: " << shell.seen();
+}
+
+// ---------------------------------------------------------------------------
+// THE STARTUP REPLIES REPAINT IN PLACE (#426). The terminal's colours arrive
+// with the first frame already on the screen and the cursor at its input
+// cell; the theme they change repaints that frame, and the repaint must walk
+// back to the frame's top before its marks. Painted from where the cursor
+// was, the A landed mid-row and a terminal with shell integration (Ghostty,
+// kitty) fresh-lined it: a second prompt on every start. `replayed_screen`
+// fresh-lines an A away from column zero the same way.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+constexpr std::string_view kColourReplies =
+	"\x1b]10;rgb:cdcd/d6d6/f4f4\a\x1b]11;rgb:1e1e/1e1e/2e2e\a";
+constexpr std::string_view kOtherReplies = "\x1b[?2026;2$y\x1b[?0u\x1b[?62;22c";
+
+// The bytes from `from` up to the first prompt start after it: what the
+// repaint wrote before its marks. Npos-safe: empty when no A came.
+[[nodiscard]] std::string before_the_mark(const shell_on_a_pty& shell, std::size_t from) {
+	const std::string& wire = shell.seen();
+	const std::size_t mark = wire.find(kMarkA, from);
+	return mark == std::string::npos ? std::string{} : wire.substr(from, mark - from);
+}
+
+[[nodiscard]] int rows_holding(const replayed_screen& screen, std::string_view needle,
+                               std::uint16_t rows) {
+	int found = 0;
+	for (std::uint16_t at = 0; at < rows; ++at)
+		found += screen.row(at).find(needle) != std::string::npos ? 1 : 0;
+	return found;
+}
+
+} // namespace
+
+TEST(UiPty, TheStartupRepliesRepaintTheFrameFromItsOrigin) {
+	const scratch_home home{kRc};
+	shell_on_a_pty shell{home, "xterm-256color", nullptr, 80, 24};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kMarkB)) << "saw: " << shell.seen();
+	const std::size_t before = shell.seen().size();
+	shell.type(std::string{kColourReplies} + std::string{kOtherReplies});
+	ASSERT_TRUE(shell.wait_for(kMarkA, 2)) << "no repaint; saw: " << shell.seen();
+	ASSERT_TRUE(shell.wait_for(kMarkB, 2)) << "saw: " << shell.seen();
+
+	const std::string moves = before_the_mark(shell, before);
+	EXPECT_NE(moves.find('\r'), std::string::npos)
+		<< "the repaint's A was written where the cursor was: " << shell.seen().substr(before);
+	ASSERT_TRUE(screen_reaches(shell, 80, 24, [](const replayed_screen& screen) {
+		return screen.cursor_column() == kPrompt.size();
+	})) << replayed_screen{shell.seen(), 80, 24}.dump();
+	const replayed_screen screen{shell.seen(), 80, 24};
+	EXPECT_EQ(rows_holding(screen, kPrompt, 24), 1) << screen.dump();
+	EXPECT_EQ(screen.row_holding(kPrompt), 0) << screen.dump();
+	EXPECT_EQ(screen.cursor_row(), 0) << screen.dump();
+}
+
+TEST(UiPty, LateAndSplitStartupRepliesRepaintTheLineInPlace) {
+	// The replies after a key, one at a time, and the DA1 cut in two across
+	// the escape timeout (#396's report wait): the theme lands under a line
+	// being edited, with no synchronized output known yet.
+	const scratch_home home{kRc};
+	shell_on_a_pty shell{home, "xterm-256color", nullptr, 80, 24};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kMarkB)) << "saw: " << shell.seen();
+	shell.type("typed");
+	ASSERT_TRUE(shell.wait_for_uncoloured("typed")) << "saw: " << shell.seen();
+	shell.drain_for(std::chrono::milliseconds{150});
+	const std::size_t before = shell.seen().size();
+	shell.type(kColourReplies);
+	ASSERT_TRUE(shell.wait_for(kMarkA, 2)) << "no repaint; saw: " << shell.seen();
+	shell.drain_for(std::chrono::milliseconds{150});
+	shell.type("\x1b[?2026;2$y\x1b[?0u\x1b[?6");
+	shell.drain_for(std::chrono::milliseconds{150});
+	shell.type("2;22c");
+	shell.drain_for(std::chrono::milliseconds{150});
+
+	EXPECT_NE(before_the_mark(shell, before).find('\r'), std::string::npos)
+		<< "saw: " << shell.seen().substr(before);
+	ASSERT_TRUE(screen_reaches(shell, 80, 24, [](const replayed_screen& screen) {
+		return screen.cursor_column() == kPrompt.size() + 5;
+	})) << replayed_screen{shell.seen(), 80, 24}.dump();
+	const replayed_screen screen{shell.seen(), 80, 24};
+	EXPECT_EQ(rows_holding(screen, kPrompt, 24), 1) << screen.dump();
+	EXPECT_EQ(screen.row(0), std::string{kPrompt} + "typed") << screen.dump();
+	EXPECT_EQ(shell.seen().find("2;22c", before), std::string::npos) << "the answer was typed";
+}
+
+TEST(UiPty, TheStartupRepliesRepaintATwoLinePromptWithARightPromptInPlace) {
+	// The cursor sits on the frame's SECOND row: a `\r` alone would paint the
+	// first line over the second. The repaint climbs to the top row.
+	const scratch_home home{"PROMPT='top-line\nlesh-test>'\nRPROMPT='<rp>'\n"};
+	shell_on_a_pty shell{home, "xterm-256color", nullptr, 80, 24};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kMarkB)) << "saw: " << shell.seen();
+	ASSERT_TRUE(shell.wait_for_uncoloured("<rp>")) << "saw: " << shell.seen();
+	const std::size_t before = shell.seen().size();
+	shell.type(std::string{kColourReplies} + std::string{kOtherReplies});
+	ASSERT_TRUE(shell.wait_for(kMarkA, 2)) << "no repaint; saw: " << shell.seen();
+	ASSERT_TRUE(shell.wait_for(kMarkB, 2)) << "saw: " << shell.seen();
+
+	const std::string moves = before_the_mark(shell, before);
+	EXPECT_NE(moves.find("\r\x1b[1A"), std::string::npos)
+		<< "saw: " << shell.seen().substr(before);
+	ASSERT_TRUE(screen_reaches(shell, 80, 24, [](const replayed_screen& screen) {
+		return screen.cursor_row() == 1 && screen.cursor_column() == kPrompt.size();
+	})) << replayed_screen{shell.seen(), 80, 24}.dump();
+	const replayed_screen screen{shell.seen(), 80, 24};
+	EXPECT_EQ(rows_holding(screen, "top-line", 24), 1) << screen.dump();
+	EXPECT_EQ(rows_holding(screen, kPrompt, 24), 1) << screen.dump();
+	EXPECT_EQ(rows_holding(screen, "<rp>", 24), 1) << screen.dump();
+	EXPECT_EQ(screen.row_holding("top-line"), 0) << screen.dump();
+	EXPECT_EQ(screen.row_holding(kPrompt), 1) << screen.dump();
 }
 
 TEST(UiPtyExecution, TheWorkingDirectoryIsReportedAtThePromptAndOnCdInBothModes) {
