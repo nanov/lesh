@@ -977,6 +977,9 @@ private:
 	// Whether a command's own redirections read or name fd 1, which in a
 	// forked body was the capture pipe.
 	[[nodiscard]] bool redirections_reach_stdout(const syntax::tree& t, syntax::node_index command) const;
+	// Whether an EXPANDED redirection target opens fd 1 by another name:
+	// `> "$f"`, `> dev/stdout` from /, `>/dev/./fd/1` (#440).
+	[[nodiscard]] bool target_reaches_stdout(std::string_view target) const;
 	// True when a builtin's output could not be written, having reported it and
 	// thrown away whatever stdio still holds.
 	[[nodiscard]] bool wants_null_command(const syntax::tree& t, syntax::node_index n) const noexcept;

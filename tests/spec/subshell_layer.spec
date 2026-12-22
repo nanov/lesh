@@ -1152,3 +1152,19 @@ x=$(cd /; [ -f dev/fd/1 ] && echo file; :); echo "3 [$x]"
 x=$([ -p //dev/stdout ] && echo pipe; :); echo "4 [$x]"
 x=$(cd /dev; test -p stdout); echo "5 $?"
 } >"$T/o"; cat "$T/o"; rm -f "$T/o"
+
+# T06: a redirection that opens fd 1 by another name writes the capture,
+# however the expanded target spells it; in ( ) fd 1 is the real one (#440).
+--- T06
+T=$PWD; f=/dev/stdout; g() { echo 7 >"$f"; }
+{
+x=$(cd /; y=1; echo 1 >dev/stdout); echo "1 [$x]"
+x=$(y=1; echo 2 >"$f"); echo "2 [$x]"
+x=$(y=1; echo 3 >//dev/stdout; echo 3b >/dev/./fd/1); echo "3 [$x]"
+x=$(y=1; echo 4 >>"$f"; echo 4b >|"$f"); echo "4 [$x]"
+x=$(y=1; exec >"$f"; echo 5); echo "5 [$x]"
+x=$(y=1; echo 6 3>"$f" >&3); echo "6 [$x]"
+x=$(g); echo "7 [$x]"
+x=$(cd /dev; y=1; echo 8 >stdout); echo "8 [$x]"
+(y=1; echo 9 >"$f")
+} >"$T/o"; cat "$T/o"; rm -f "$T/o"
