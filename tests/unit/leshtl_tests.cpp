@@ -1006,6 +1006,8 @@ constexpr std::string_view kMigrated[] = {
 	// The fiber scheduler since #350 stage 6c; its five files that were already
 	// clean on 2026-12-19 were listed here one by one.
 	"src/fiber/",
+	// The command spec model (#407), clean from its first commit.
+	"src/spec/",
 	// leshnici's builtins, prompt modules and jump as whole directories since
 	// #350 stage 6c; their files that were clean on 2026-12-19 were listed here.
 	"src/leshnici/coreutils/",

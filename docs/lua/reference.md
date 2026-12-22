@@ -573,6 +573,38 @@ The table form offers `options` when the prefix starts with `-`, and `args`
 otherwise. A provider runs in the provider context: it may not run a command
 (`lesh.run` raises there), and an error is reported once and then passes.
 
+### Spec tables
+
+A table passed to `lesh.complete.provider` is a spec (#407, ADR-0026). It is
+compiled into lesh's command spec model, the form the shipped `kill` and `git`
+completions use, on the command's first Tab. Registering it only checks the
+top-level fields (`options`, `args`, and the kind of `args`). A malformed
+entry deeper in the table is reported once on stderr at that first Tab, with
+the file and line of the registration, and the question then passes to the
+next tier. Later Tabs read the compiled spec and call no Lua unless `args` is
+a function.
+
+| Field | Form | Meaning |
+|---|---|---|
+| `options` | list of `"--quiet"`, `{ "-v", "verbose" }`, `{ "-v", description = "..." }`, or `["--force"] = "overwrite"` | flags, offered when the word starts with `-` |
+| `args` | a list in the same forms | the words every operand may be |
+| `args` | `"files"`, `"dirs"` (`"directories"`), `"commands"` | that generic list |
+| `args` | a function | called at Tab exactly as a provider function is, with the same `ctx` and return values |
+| `args` absent | | the operands pass to the next tier |
+
+The walk over a spec follows the command line, not just the word under the
+cursor:
+
+- an option already on the line is not offered again;
+- `--` ends the options, and a later word that starts with `-` is an operand;
+- a spec with no `options` passes an option word to the next tier.
+
+The model also has subcommands, option values (`--opt VALUE`, `--opt=VALUE`,
+`-oVALUE`), positional slots, repeatable and mutually exclusive options and
+named sources (signals, jobs, hosts, branches, remotes, the shell's tables).
+The Lua fields that reach those are not decided yet. Until they are, the
+table accepts only the two fields above.
+
 ## `lesh.terminal` — shell integration
 
 | Name | Signature | Cost | Errors | Status |

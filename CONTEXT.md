@@ -286,7 +286,9 @@ compiled into `lesh_X`. `src/substrate/` is the one flat exception — it is
 `lesh::` with no second component, because it is what everything else is built
 out of. `src/leshtl/` (#350, ADR-0019) is `lesh::tl`: the arena, its containers and
 the one allocation entry point, below the substrate. The order is
-`leshtl ← substrate ← {syntax ← runtime ← lua, leshper} ← ui ← leshnici ← lesh`, and each target
+`leshtl ← substrate ← {syntax ← runtime ← lua, leshper, spec} ← ui ← leshnici ← lesh`
+(`lesh_spec`, the command spec model of #407 and ADR-0026, is linked by both
+`lesh_lua` and `lesh_ui`), and each target
 names every dependency it uses rather than inheriting one: a layer violation is a
 link failure, not a review comment. Two rules are load-bearing and worth saying
 out loud — **leshper never includes `ui/` or `runtime/`** (the editor declares

@@ -10,6 +10,7 @@
 #include "ui/completion_provider.h"
 
 #include "ui/completion.h"
+#include "ui/spec_completion.h"
 #include "leshper/abi.h"
 #include "substrate/read_file.h"
 #include "leshtl/small_string.h"
@@ -158,30 +159,24 @@ constexpr signal_row kSignals[] = {
 #endif
 };
 
-class kill_provider final : public completion_provider {
-public:
-	bool complete(const provider_request& request, provider_sink& sink) const override {
-		const std::string_view before = request.previous();
-		if (before == "-s" || before == "-n") {
-			for (const signal_row& one : kSignals)
-				sink.add(one.name, pager_kind::word, one.description);
-			return true;
-		}
-		if (!request.prefix.empty() && request.prefix.front() == '-') {
-			tl::small_string spelled;
-			for (const signal_row& one : kSignals) {
-				spelled.assign("-");
-				spelled.append(one.name);
-				sink.add(spelled, pager_kind::word, one.description, pager_origin::option);
-			}
-			sink.add("-l", pager_kind::word, "list the signal names", pager_origin::option);
-			sink.add("-s", pager_kind::word, "send the signal named next", pager_origin::option);
-			return true;
-		}
-		offer_domain(request, sink, name_domain::job, pager_origin::none);
-		return true;
+// A SPEC (#407): `-s`/`-n` take a signal, every `-NAME` is one, the operands
+// are jobs.
+tl::unique<spec::command_spec> build_kill() {
+	spec::builder b{"kill", "send a signal to a process or job"};
+	const spec::index signal = b.value(spec::signal, "SIGNAL");
+	b.option(spec::builder::root, {"-s"}, "send the signal named next", signal);
+	b.option(spec::builder::root, {"-n"}, "send the signal numbered next", signal);
+	b.option(spec::builder::root, {"-l"}, "list the signal names");
+	char spelled[16] = {'-'};
+	for (const signal_row& one : kSignals) {
+		const std::size_t n = one.name.size() < sizeof spelled - 1 ? one.name.size() : sizeof spelled - 1;
+		for (std::size_t i = 0; i < n; ++i)
+			spelled[i + 1] = one.name[i];
+		b.option(spec::builder::root, {std::string_view{spelled, n + 1}}, one.description);
 	}
-};
+	b.rest(spec::builder::root, b.value(spec::job, "JOB"));
+	return b.finish();
+}
 
 // --- fg, bg, wait, disown, jobs --------------------------------------------------
 
@@ -498,6 +493,12 @@ private:
 	bool _read = false;
 };
 
+// One list for the ssh family and for a spec's `host` source.
+host_list& shared_hosts() {
+	static host_list one;
+	return one;
+}
+
 class hosts_provider final : public completion_provider {
 public:
 	bool complete(const provider_request& request, provider_sink& sink) const override {
@@ -524,7 +525,7 @@ public:
 			? std::string_view{}
 			: prefix.substr(0, at_sign + 1);
 		tl::small_string label;
-		for (const tl::small_string& host : _hosts.hosts(request.knowledge)) {
+		for (const tl::small_string& host : shared_hosts().hosts(request.knowledge)) {
 			label.assign(user);
 			label.append(host);
 			if (copies)
@@ -535,9 +536,6 @@ public:
 			sink.files();
 		return true;
 	}
-
-private:
-	mutable host_list _hosts;
 };
 
 // --- git -------------------------------------------------------------------------
@@ -755,102 +753,60 @@ void read_remotes(const git_repository& repository, tl::vector<tl::small_string>
 	}
 }
 
-class git_provider final : public completion_provider {
-public:
-	bool complete(const provider_request& request, provider_sink& sink) const override {
-		// The subcommand: the first word after git's own options (`-C dir`,
-		// `-c name=value` take one).
-		std::size_t sub = 0;
-		for (std::size_t i = 1; i < request.current; ++i) {
-			const std::string_view w = request.words[i];
-			if (w == "-C" || w == "-c" || w == "--git-dir" || w == "--work-tree") {
-				++i;
-				continue;
-			}
-			if (is_option(w))
-				continue;
-			sub = i;
-			break;
-		}
-		if (sub == 0) {
-			if (is_option(request.prefix))
-				return false;
-			for (const git_subcommand& one : kGitSubcommands)
-				sink.add(one.name, pager_kind::word, one.summary);
-			return true;
-		}
-		if (is_option(request.prefix))
-			return false;
-		const std::string_view command = request.words[sub];
-		// The operands so far, after the subcommand: which one this is.
-		std::size_t operand = 0;
-		for (std::size_t i = sub + 1; i < request.current; ++i)
-			if (!is_option(request.words[i]))
-				++operand;
+// A SPEC (#407). Git's own options are declared only so `-C dir` is parsed
+// past - the rest of them, and every subcommand's, are fish's to list.
+tl::unique<spec::command_spec> build_git() {
+	constexpr spec::builder::node_id root = spec::builder::root;
+	spec::builder b{"git", "the stupid content tracker"};
+	b.set_node_flags(root, spec::node_options_incomplete);
+	const spec::index directory = b.value(spec::directory, "DIR");
+	const spec::index nothing = b.value(0, "VALUE");
+	const spec::index files = b.value(spec::file, "PATH");
+	const spec::index branches = b.value(spec::branch | spec::remote_branch, "BRANCH");
+	const spec::index local = b.value(spec::branch, "BRANCH");
+	const spec::index refs_or_files = b.value(spec::branch | spec::remote_branch | spec::file, "REF");
+	const spec::index remote = b.value(spec::remote, "REMOTE");
+	b.option(root, {"-C"}, "run as if started in DIR", directory);
+	b.option(root, {"-c"}, "set a configuration variable", nothing);
+	b.option(root, {"--git-dir"}, "the repository", directory);
+	b.option(root, {"--work-tree"}, "the working tree", directory);
+	// A subcommand not listed here: its paths.
+	b.rest(root, files);
 
-		git_repository repository;
-		const bool in_repository = find_repository(request.knowledge, repository);
-		const auto branches = [&](bool remote_too) {
-			if (!in_repository)
-				return;
-			tl::vector<tl::small_string> names;
-			read_refs(repository, "heads", names);
-			for (const tl::small_string& one : names)
-				sink.add(one, pager_kind::word, "branch", pager_origin::branch);
-			if (!remote_too)
-				return;
-			names.clear();
-			read_refs(repository, "remotes", names);
-			for (const tl::small_string& one : names)
-				if (!starts_with(one, "HEAD") && one.find("/HEAD") == std::string_view::npos)
-					sink.add(one, pager_kind::word, "remote branch", pager_origin::branch);
-		};
-		const auto remotes = [&] {
-			if (!in_repository)
-				return;
-			tl::vector<tl::small_string> names;
-			read_remotes(repository, names);
-			for (const tl::small_string& one : names)
-				sink.add(one, pager_kind::word, "remote", pager_origin::branch);
-		};
-
-		if (command == "switch" || command == "merge" || command == "rebase"
-		    || command == "cherry-pick" || command == "branch") {
-			branches(command != "branch");
-			return true;
+	const auto is = [](std::string_view name, std::initializer_list<std::string_view> among) {
+		for (const std::string_view one : among)
+			if (one == name)
+				return true;
+		return false;
+	};
+	for (const git_subcommand& one : kGitSubcommands) {
+		const spec::builder::node_id sub = b.subcommand(root, one.name, one.summary);
+		if (is(one.name, {"switch", "merge", "rebase", "cherry-pick"})) {
+			b.rest(sub, branches);
+		} else if (one.name == "branch") {
+			b.rest(sub, local);
+		} else if (is(one.name, {"checkout", "diff", "log", "reset", "show", "revert"})) {
+			b.rest(sub, refs_or_files);
+		} else if (is(one.name, {"push", "pull", "fetch"})) {
+			b.positional(sub, remote);
+			b.rest(sub, local);
+		} else if (one.name == "remote") {
+			b.rest(sub, remote);
+			for (const git_subcommand& verb : kGitRemoteSubcommands)
+				b.rest(b.subcommand(sub, verb.name, verb.summary),
+				       verb.name == "add" ? nothing : remote);
+		} else {
+			b.rest(sub, files);
 		}
-		if (command == "checkout" || command == "diff" || command == "log" || command == "reset"
-		    || command == "show" || command == "revert") {
-			branches(true);
-			sink.files();
-			return true;
-		}
-		if (command == "push" || command == "pull" || command == "fetch") {
-			if (operand == 0)
-				remotes();
-			else
-				branches(false);
-			return true;
-		}
-		if (command == "remote") {
-			if (operand == 0) {
-				for (const git_subcommand& one : kGitRemoteSubcommands)
-					sink.add(one.name, pager_kind::word, one.summary);
-			} else {
-				remotes();
-			}
-			return true;
-		}
-		sink.files();
-		return true;
 	}
-};
+	return b.finish();
+}
 
 // --- the registrations ------------------------------------------------------------
 
 const directories_provider kDirectories;
 const files_provider kFiles;
-const kill_provider kKill;
+const spec_provider kKill{&build_kill};
 const jobs_provider kJobs;
 const table_provider kParameters{name_domain::variable, pager_origin::variable};
 const table_provider kAliases{name_domain::alias, pager_origin::alias};
@@ -860,9 +816,64 @@ const widgets_provider kWidgets;
 const wrapper_provider kWrapper;
 const command_names_provider kCommandNames;
 const hosts_provider kHosts;
-const git_provider kGit;
+const spec_provider kGit{&build_git};
 
 } // namespace
+
+void offer_sources(spec::sources from, const provider_request& request, provider_sink& sink) {
+	if ((from & spec::file) != 0)
+		sink.files();
+	else if ((from & spec::directory) != 0)
+		sink.directories();
+	if ((from & spec::command) != 0)
+		sink.commands();
+	if ((from & spec::signal) != 0)
+		for (const signal_row& one : kSignals)
+			sink.add(one.name, pager_kind::word, one.description);
+	if ((from & spec::job) != 0)
+		offer_domain(request, sink, name_domain::job, pager_origin::none);
+	if ((from & spec::variable) != 0)
+		offer_domain(request, sink, name_domain::variable, pager_origin::variable);
+	if ((from & spec::alias) != 0)
+		offer_domain(request, sink, name_domain::alias, pager_origin::alias);
+	if ((from & spec::function) != 0)
+		offer_domain(request, sink, name_domain::function, pager_origin::function);
+	if ((from & spec::shell_option) != 0)
+		offer_domain(request, sink, name_domain::option, pager_origin::option);
+	if ((from & spec::host) != 0)
+		for (const tl::small_string& host : shared_hosts().hosts(request.knowledge))
+			sink.add(host, pager_kind::word, "host");
+	if ((from & spec::widget) != 0)
+		offer_registry_names(sink, false);
+	if ((from & spec::keymap) != 0)
+		offer_registry_names(sink, true);
+
+	constexpr spec::sources kRepository = spec::branch | spec::remote_branch | spec::remote;
+	if ((from & kRepository) == 0)
+		return;
+	git_repository repository;
+	if (!find_repository(request.knowledge, repository))
+		return;
+	tl::vector<tl::small_string> names;
+	if ((from & spec::branch) != 0) {
+		read_refs(repository, "heads", names);
+		for (const tl::small_string& one : names)
+			sink.add(one, pager_kind::word, "branch", pager_origin::branch);
+	}
+	if ((from & spec::remote_branch) != 0) {
+		names.clear();
+		read_refs(repository, "remotes", names);
+		for (const tl::small_string& one : names)
+			if (!starts_with(one, "HEAD") && one.find("/HEAD") == std::string_view::npos)
+				sink.add(one, pager_kind::word, "remote branch", pager_origin::branch);
+	}
+	if ((from & spec::remote) != 0) {
+		names.clear();
+		read_remotes(repository, names);
+		for (const tl::small_string& one : names)
+			sink.add(one, pager_kind::word, "remote", pager_origin::branch);
+	}
+}
 
 void register_core_providers(provider_registry& into) {
 	for (const std::string_view name : {"cd", "pushd", "popd", "rmdir", "zi"})

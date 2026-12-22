@@ -32,6 +32,7 @@
 // the word arena and the candidate vectors are the completer's members, kept
 // across Tabs at their high-water marks.
 
+#include "spec/command_spec.h"
 #include "ui/shell_knowledge.h"
 #include "leshper/state.h"
 #include "leshtl/heap.h"
@@ -139,6 +140,12 @@ public:
 	virtual void add_replacement(std::string_view label, leshper::pager_kind kind,
 	                             std::string_view description) = 0;
 
+	// What follows completes only the word's tail past its first `bytes`
+	// (unquoted) bytes: `--color=al<Tab>` narrows by 8 and offers `always`,
+	// which replaces `al` (#407). Ignored when those bytes are quoted in the
+	// buffer; call it before adding.
+	virtual void narrow(std::size_t bytes) = 0;
+
 	// The generic answers, from the completer's own walks: the entries of the
 	// word's directory, only its directories, the subdirectories of `base`
 	// (CDPATH) offered as names relative to it, and the command names.
@@ -188,6 +195,10 @@ public:
 	// one registered before; a null `fn` removes it. The registrant keeps the
 	// handle's generation: this table only knows who answers now.
 	void set_user(std::string_view name, user_provider_fn fn, void* userdata);
+	// A user SPEC for `name` (#407), in the same slot: `hooks` resolve it -
+	// building it on its first Tab - and answer its escape hatches. Borrowed;
+	// replaced or removed as `set_user` replaces and removes.
+	void set_user_spec(std::string_view name, const spec::owner_hooks* hooks, void* userdata);
 	[[nodiscard]] bool has_user(std::string_view name) const noexcept;
 
 	// Fish's files (fish_completion.h). Owned; replaceable for tests.
@@ -212,7 +223,12 @@ public:
 private:
 	struct user_slot {
 		user_provider_fn fn = nullptr;
+		const spec::owner_hooks* spec = nullptr;
 		void* userdata = nullptr;
+
+		[[nodiscard]] bool live() const noexcept { return fn != nullptr || spec != nullptr; }
+		// Asks it; true when it answered.
+		bool ask(const provider_request& request, provider_sink& sink) const;
 	};
 	struct entry {
 		user_slot user;

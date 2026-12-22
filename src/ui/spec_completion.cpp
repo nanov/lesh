@@ -1,0 +1,104 @@
+#include "ui/spec_completion.h"
+
+#include "leshper/state.h"
+
+namespace lesh::ui {
+namespace {
+
+using leshper::pager_kind;
+using leshper::pager_origin;
+
+void offer_value(const spec::command_spec& spec, spec::index v, const provider_request& request,
+                 provider_sink& sink, const spec::owner_hooks* hooks, void* userdata) {
+	const spec::value& one = spec.value_at(v);
+	for (const spec::choice& c : spec.choices(one))
+		sink.add(spec.view(c.label), pager_kind::word, spec.view(c.description));
+	if (one.from != 0)
+		offer_sources(one.from, request, sink);
+	if (one.dynamic != spec::kNone && hooks != nullptr && hooks->dynamic != nullptr) {
+		provider_call call{&request, &sink};
+		(void)hooks->dynamic(&call, userdata, one.dynamic);
+	}
+}
+
+// Whether `o` may still be offered: unused, or repeatable, and excluded by
+// nothing used.
+[[nodiscard]] bool still_open(const spec::command_spec& spec, spec::index o,
+                              const spec::position& at) noexcept {
+	const spec::option& one = spec.option_at(o);
+	if (at.was_used(o) && (one.flags & spec::option_repeatable) == 0)
+		return false;
+	for (const spec::index other : spec.exclusions(one))
+		if (at.was_used(other))
+			return false;
+	return true;
+}
+
+bool offer_options(const spec::command_spec& spec, const spec::position& at, provider_sink& sink) {
+	// Options declared only to parse by: someone else lists them.
+	if ((spec.at(at.node).flags & spec::node_options_incomplete) != 0)
+		return false;
+	bool any = false;
+	for (spec::index n = at.node; n != spec::kNone; n = spec.at(n).parent) {
+		const spec::node& one = spec.at(n);
+		for (spec::index o = one.first_option; o < one.first_option + one.option_count; ++o) {
+			const spec::option& option = spec.option_at(o);
+			if (n != at.node && (option.flags & spec::option_persistent) == 0)
+				continue;
+			any = true;
+			if (!still_open(spec, o, at))
+				continue;
+			const std::string_view description = spec.view(option.description);
+			for (const spec::text& name : spec.names(option))
+				sink.add(spec.view(name), pager_kind::word, description, pager_origin::option);
+		}
+	}
+	return any;
+}
+
+} // namespace
+
+bool complete_from_spec(const spec::command_spec& spec, const provider_request& request,
+                        provider_sink& sink, const spec::owner_hooks* hooks, void* userdata) {
+	spec::position at;
+	spec::resolve(spec, request.words, request.current, at);
+	switch (at.what) {
+		case spec::position::kind::unknown:
+			return false;
+		case spec::position::kind::option_name:
+			return offer_options(spec, at, sink);
+		case spec::position::kind::option_value: {
+			if (at.value_at != 0)
+				sink.narrow(at.value_at);
+			offer_value(spec, spec.option_at(at.option).value, request, sink, hooks, userdata);
+			return true;
+		}
+		case spec::position::kind::operand:
+			break;
+	}
+	const spec::node& here = spec.at(at.node);
+	if (at.subcommand)
+		for (spec::index c = here.first_child; c < here.first_child + here.child_count; ++c)
+			sink.add(spec.view(spec.at(c).name), pager_kind::word, spec.view(spec.at(c).description));
+	// Where a subcommand may be named, `rest` is what an operand that names
+	// none is: only a declared first positional is offered beside them.
+	const spec::index v = !at.subcommand ? spec.operand_value(at.node, at.operand)
+	                      : here.positional_count != 0 ? spec.operand_value(at.node, 0)
+	                                                   : spec::kNone;
+	if (v == spec::kNone)
+		return at.subcommand;
+	offer_value(spec, v, request, sink, hooks, userdata);
+	return true;
+}
+
+bool spec_provider::complete(const provider_request& request, provider_sink& sink) const {
+	return complete_from_spec(spec(), request, sink);
+}
+
+const spec::command_spec& spec_provider::spec() const {
+	if (_spec == nullptr)
+		_spec = _build();
+	return *_spec;
+}
+
+} // namespace lesh::ui

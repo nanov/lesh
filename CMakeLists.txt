@@ -181,6 +181,7 @@ enable_testing()
 # Current graph:
 #
 #   lesh_leshtl ───► lesh_substrate ──► lesh_syntax ──► lesh_runtime ──► lesh_lua ─┐
+#                            ├──► lesh_spec (#407) ──► lesh_lua, lesh_ui        │
 #                            │                                          ▲ ▼        ▼
 #                            └───────────► lesh_leshper ────────────────┴► lesh_ui ───────────► lesh
 #                                                                      │                       ▲
@@ -285,6 +286,17 @@ add_library(lesh_substrate STATIC
 	src/substrate/unwind_canary.h)
 target_link_libraries(lesh_substrate PUBLIC lesh_leshtl)
 set_source_files_properties(src/substrate/lazy_symbol.c PROPERTIES COMPILE_OPTIONS "-w;-fno-builtin")
+
+# spec: the command spec (#407, ADR-0026) - commands, subcommands, options and
+# operands in one flat interned form every completion source compiles into, and
+# the walk that says where in it a command line's cursor is. BELOW lesh_lua and
+# lesh_ui on purpose: a Lua table compiles into it on the Lua side, the
+# completer reads it on the UI side, and a Lua builtin's help and validation
+# (#422) will read it too. Pure computation: no descriptor, no import.
+add_library(lesh_spec STATIC
+	src/spec/command_spec.cpp
+	src/spec/command_spec.h)
+target_link_libraries(lesh_spec PUBLIC lesh_substrate)
 
 # sound: simple tones on the audio device (#416, ADR-0025) - the note and
 # tune parser, the SPSC queue, the synth the audio callback runs, and the lazy
@@ -674,6 +686,8 @@ add_library(lesh_lua STATIC
 	src/lua/callbacks.h
 	src/lua/providers.cpp
 	src/lua/providers.h
+	src/lua/spec_compile.cpp
+	src/lua/spec_compile.h
 	src/lua/cache.h
 	src/lua/check.cpp
 	src/lua/check.h
@@ -710,7 +724,7 @@ add_library(lesh_lua STATIC
 	src/lua/timers.h)
 # `lesh_leshper` because `lesh.keymap`, `lesh.action` and the keys bound to Lua
 # (#259) speak the editor's flat ABI - `leshper/abi.h` and nothing above it.
-target_link_libraries(lesh_lua PUBLIC lesh_runtime lesh_leshper PRIVATE lesh_luajit)
+target_link_libraries(lesh_lua PUBLIC lesh_runtime lesh_leshper lesh_spec PRIVATE lesh_luajit)
 
 
 # ui: THE HOST. The session that runs an interactive shell, the loop that drives
@@ -744,6 +758,8 @@ add_library(lesh_ui STATIC
 	src/ui/completion_provider.h
 	src/ui/fish_completion.cpp
 	src/ui/fish_completion.h
+	src/ui/spec_completion.cpp
+	src/ui/spec_completion.h
 	src/ui/directory_cache.cpp
 	src/ui/directory_cache.h
 	src/ui/directory_picker.cpp
@@ -1029,6 +1045,7 @@ add_executable(lesh_tests
 	tests/unit/ui_knowledge_tests.cpp
 	tests/unit/ui_completion_tests.cpp
 	tests/unit/ui_completion_provider_tests.cpp
+	tests/unit/ui_completion_spec_tests.cpp
 	tests/unit/ui_directory_cache_tests.cpp
 	tests/unit/ui_directory_store_tests.cpp
 	tests/unit/invocation_tests.cpp

@@ -2121,12 +2121,14 @@ int api_builtin_register(lua_State* L) {
 	return 1;
 }
 
-// `complete_provider(name, fn, file, line) -> generation`, or `nil,
+// `complete_provider(name, fn_or_spec, file, line) -> generation`, or `nil,
 // "notfound"` with no completion registry to register in (#308).
 int api_complete_provider(lua_State* L) {
 	size_t n = 0;
 	const char* const name = check_name(L, "complete_provider", n);
-	luaL_checktype(L, 2, LUA_TFUNCTION);
+	// A function, or a table: a spec compiled on its first Tab (#407).
+	if (lua_type(L, 2) != LUA_TTABLE)
+		luaL_checktype(L, 2, LUA_TFUNCTION);
 	uint32_t line = 0;
 	const std::string_view file = file_at(L, 3, line);
 	completion_providers* const owner = callbacks_of(L).providers();

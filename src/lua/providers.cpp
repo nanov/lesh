@@ -5,6 +5,7 @@
 #include "lua/key_bindings.h"
 #include "lua/protected.h"
 #include "lua/reload.h"
+#include "lua/spec_compile.h"
 
 extern "C" {
 #include "lauxlib.h"
@@ -20,7 +21,14 @@ struct completion_providers::record {
 	tl::small_string name;
 	tl::small_string file;
 	std::uint32_t line = 0;
+	// The function, or - for a SPEC (#407) - the table, compiled into `spec`
+	// on its first Tab.
 	int fn_ref = LUA_NOREF;
+	bool is_spec = false;
+	tl::unique<spec::command_spec> spec;
+	// The spec's escape hatches: the id a value carries is an index here.
+	tl::vector<int> functions;
+	bool compile_failed = false;
 	// Moved on by every registration of the name, so a handle from an earlier
 	// one names nothing; false once a handle closed it.
 	std::uint32_t generation = 0;
@@ -54,6 +62,26 @@ namespace {
 }
 
 } // namespace
+
+const spec::owner_hooks completion_providers::kSpecHooks{&completion_providers::on_resolve,
+                                                         &completion_providers::on_dynamic};
+
+void completion_providers::publish(record& one) const noexcept {
+	if (_abi == nullptr)
+		return;
+	if (one.is_spec && _abi->set_spec != nullptr)
+		_abi->set_spec(_abi->registry, one.name, &kSpecHooks, &one);
+	else if (!one.is_spec)
+		_abi->set(_abi->registry, one.name, &on_complete, &one);
+}
+
+void completion_providers::forget_compiled(record& one) noexcept {
+	for (const int ref : one.functions)
+		luaL_unref(_L, LUA_REGISTRYINDEX, ref);
+	one.functions.clear();
+	one.spec.reset();
+	one.compile_failed = false;
+}
 
 completion_providers::completion_providers(lua_State* L, key_bindings& tasks) noexcept
 	: _L(L), _tasks(&tasks) {
@@ -89,7 +117,7 @@ void completion_providers::attach(const complete_abi* abi) noexcept {
 	if (_abi != nullptr)
 		for (const tl::unique<record>& each : _records)
 			if (each->live)
-				_abi->set(_abi->registry, each->name, &on_complete, each.get());
+				publish(*each);
 }
 
 completion_providers::record* completion_providers::find(std::string_view name) const noexcept {
@@ -102,6 +130,7 @@ completion_providers::record* completion_providers::find(std::string_view name) 
 std::int32_t completion_providers::add(lua_State* L, std::string_view name, int fn_index,
                                        std::string_view file, std::uint32_t line,
                                        std::uint32_t& generation) {
+	const bool is_spec = lua_type(L, fn_index) == LUA_TTABLE;
 	if (_abi == nullptr)
 		return LESH_ERR_NOTFOUND;
 	const no_raise phase_two;
@@ -117,8 +146,11 @@ std::int32_t completion_providers::add(lua_State* L, std::string_view name, int 
 		lua_rawgeti(L, LUA_REGISTRYINDEX, found->fn_ref);   // nil for LUA_NOREF
 		const int old_ref = luaL_ref(L, LUA_REGISTRYINDEX);
 		j->undo([this, one = found, fresh, old_ref, file = found->file, line = found->line,
-		         was = found->generation, was_live = found->live] {
+		         was = found->generation, was_live = found->live, was_spec = found->is_spec] {
 			luaL_unref(_L, LUA_REGISTRYINDEX, one->fn_ref);
+			// What was compiled was the new table's: the old one compiles again
+			// on its next Tab.
+			forget_compiled(*one);
 			if (fresh) {
 				if (_abi != nullptr)
 					_abi->set(_abi->registry, one->name, nullptr, nullptr);
@@ -135,9 +167,13 @@ std::int32_t completion_providers::add(lua_State* L, std::string_view name, int 
 			one->line = line;
 			one->generation = was;
 			one->live = was_live;
-			if (_abi != nullptr)
-				_abi->set(_abi->registry, one->name, was_live ? &on_complete : nullptr,
-				          was_live ? one : nullptr);
+			one->is_spec = was_spec;
+			if (_abi != nullptr) {
+				if (was_live)
+					publish(*one);
+				else
+					_abi->set(_abi->registry, one->name, nullptr, nullptr);
+			}
 		});
 		j->done([this, old_ref] { luaL_unref(_L, LUA_REGISTRYINDEX, old_ref); });
 		// The old reference now belongs to the journal.
@@ -145,14 +181,16 @@ std::int32_t completion_providers::add(lua_State* L, std::string_view name, int 
 	} else if (found->fn_ref != LUA_NOREF) {
 		luaL_unref(L, LUA_REGISTRYINDEX, found->fn_ref);
 	}
+	forget_compiled(*found);
 	lua_pushvalue(L, fn_index);
 	found->fn_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+	found->is_spec = is_spec;
 	found->file.assign(file);
 	found->line = line;
 	found->live = true;
 	found->reported = false;
 	generation = ++found->generation;
-	_abi->set(_abi->registry, found->name, &on_complete, found);
+	publish(*found);
 	return LESH_OK;
 }
 
@@ -163,8 +201,7 @@ std::int32_t completion_providers::remove(std::string_view name, std::uint32_t g
 	if (journal* const j = _tasks->reload_journal(); j != nullptr)
 		j->undo([this, found] {
 			found->live = true;
-			if (_abi != nullptr)
-				_abi->set(_abi->registry, found->name, &on_complete, found);
+			publish(*found);
 		});
 	found->live = false;
 	if (_abi != nullptr)
@@ -182,15 +219,56 @@ std::uint64_t completion_providers::errors(std::string_view name) const noexcept
 	return found == nullptr ? 0 : found->errors;
 }
 
+void completion_providers::report(record& one, const char* message) {
+	++one.errors;
+	if (one.reported)
+		return;
+	one.reported = true;
+	std::fprintf(stderr, "lesh: completion provider %s (%s:%u): %s\n", one.name.c_str(),
+	             one.file.c_str(), one.line, message != nullptr ? message : "(error object is not a string)");
+	std::fflush(stderr);
+}
+
+const spec::command_spec* completion_providers::on_resolve(void* record_) {
+	auto& one = *static_cast<record*>(record_);
+	if (one.spec != nullptr)
+		return one.spec.get();
+	if (one.compile_failed)
+		return nullptr;
+	// THE FIRST TAB compiles the table (#407), on the lane, in one walk.
+	completion_providers& self = *one.owner;
+	lua_State* const L = self._lane;
+	lua_rawgeti(L, LUA_REGISTRYINDEX, one.fn_ref);
+	tl::small_string error;
+	one.spec = compile_spec(L, -1, one.name, one.functions, error);
+	lua_pop(L, 1);
+	if (one.spec == nullptr) {
+		one.compile_failed = true;
+		self.report(one, error.c_str());
+	}
+	return one.spec.get();
+}
+
+bool completion_providers::on_dynamic(void* call, void* record_, std::uint32_t id) {
+	auto& one = *static_cast<record*>(record_);
+	if (id >= one.functions.size())
+		return false;
+	return one.owner->call_function(one, one.functions[id], call);
+}
+
 bool completion_providers::on_complete(void* call, void* record_) {
 	auto& one = *static_cast<record*>(record_);
-	completion_providers& self = *one.owner;
+	return one.owner->call_function(one, one.fn_ref, call);
+}
+
+bool completion_providers::call_function(record& one, int fn_ref, void* call) {
+	completion_providers& self = *this;
 	const complete_abi& abi = *self._abi;
 	lua_State* const L = self._lane;
 	const int base = lua_gettop(L);
 
 	// The context table, refreshed in place: the words, then the rest.
-	lua_rawgeti(L, LUA_REGISTRYINDEX, one.fn_ref);
+	lua_rawgeti(L, LUA_REGISTRYINDEX, fn_ref);
 	lua_rawgeti(L, LUA_REGISTRYINDEX, self._ctx_ref);
 	lua_rawgeti(L, LUA_REGISTRYINDEX, self._words_ref);
 	const std::size_t count = abi.word_count(call);
@@ -225,15 +303,7 @@ bool completion_providers::on_complete(void* call, void* record_) {
 	}
 	bool answered = false;
 	if (rc != 0) {
-		++one.errors;
-		if (!one.reported) {
-			one.reported = true;
-			const char* const message = lua_tostring(L, -1);
-			std::fprintf(stderr, "lesh: completion provider %s (%s:%u): %s\n", one.name.c_str(),
-			             one.file.c_str(), one.line,
-			             message != nullptr ? message : "(error object is not a string)");
-			std::fflush(stderr);
-		}
+		self.report(one, lua_tostring(L, -1));
 	} else if (lua_type(L, -1) == LUA_TTABLE) {
 		answered = true;
 		const int list = lua_gettop(L);
