@@ -1,6 +1,6 @@
 #pragma once
 
-// A LUA TABLE INTO A COMMAND SPEC (#407 phase 1, ADR-0026).
+// A LUA TABLE INTO A COMMAND SPEC (#407, ADR-0026).
 //
 // `lesh.complete.provider(name, table)` keeps the table and compiles it here
 // on the command's first Tab - one walk, in one crossing, into the flat spec
@@ -8,17 +8,25 @@
 // functions it holds stay Lua's: each is referenced, and its position in
 // `functions` is the id the spec's value carries for its escape hatch.
 //
-// THE SHAPE is #308's declarative form, `{ options = ..., args = ... }`:
+// THE SHAPE is the owner's decision on #407 (2026-12-22), #308's form grown to
+// the whole model. A node - the table itself, or a subcommand's - has:
 //
-//   options  a list of option labels: `"--quiet"`, `{ "-v", "verbose" }` or
-//            `{ "-v", description = "verbose" }`, or `["--force"] = "overwrite"`.
-//   args     what every operand is: a list of words in the same forms, a
-//            function (the escape hatch: called at Tab as a provider is), or
-//            `"files"`, `"dirs"` / `"directories"`, `"commands"`. Absent: the
-//            operands pass to the next tier.
+//   options     a list of entries: `"--quiet"`; `{ "-v", "--verbose",
+//               "say more", arg = V, repeatable = true, persistent = true,
+//               excludes = { "-q" } }` (the leading strings that start with
+//               `-` are spellings, the next string the description, or
+//               `desc =`); or `["--force"] = "overwrite"`.
+//   positional  a list of values, one per operand.
+//   args        the value of every operand past them.
+//   commands    `{ name = { desc = ..., <a node's fields> } }`, to any depth.
 //
-// The full model's surface - subcommands, option values, positional slots,
-// named sources - is NOT decided (#407); this compiles what #308 shipped.
+// A VALUE V is a list of words (`"x"`, `{ "x", "description" }`, `x = "..."`),
+// a source's name (`"file"`, `"dir"`, `"branch"`, ... - `kSourceWords`), a
+// function (the escape hatch, called at Tab as a provider is), or `{ type =
+// source or list of them, choices = words, placeholder = "N" }`.
+//
+// Every key is checked: an unknown one is an error, with the path to it
+// (`commands.build.options[2]: unknown field 'repeat'`).
 
 #include "spec/command_spec.h"
 #include "leshtl/heap.h"

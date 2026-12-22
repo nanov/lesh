@@ -1,6 +1,6 @@
 # ADR-0026: One command spec model that every completion source compiles into
 
-**Status:** Proposed (#407 phase 1; the Lua surface for the full model is open)
+**Status:** Accepted (#407 phase 1 built the model; phase 2 the Lua table shape, decided by the owner 2026-12-22)
 **Date:** 2026-12-22
 
 Issue #407 (the completion spec system), with #308 (the provider registry)
@@ -97,22 +97,84 @@ A Lua table costs less than half what it did, because a static table no longer
 calls Lua at Tab. `AllocationTest.AWarmTabOnASpecdCommandCostsNoHeap` pins a
 warm Tab on `kill` and `git` at zero real mallocs.
 
+## The Lua table shape (phase 2)
+
+The owner decided the shape on 2026-12-22. It extends #308's `options` /
+`args`, and #422 adopts the same table. `docs/lua/reference.md` ("Spec
+tables") documents it with examples.
+
+- A node (the table, or a subcommand's) has `options`, `positional` (one value
+  per operand), `args` (every operand after those, as #308 shipped it) and
+  `commands = { name = { ... } }`, nested to any depth. A subcommand also has
+  `desc`.
+- An option entry lists its spellings first (the first string, then each one
+  that starts with `-`), then a description, so `{ "-v", "verbose" }` keeps
+  working. Its fields are `desc`, `arg = <value>`, `repeatable = true` (not
+  `repeat`, a Lua keyword; Fig calls it `isRepeatable`), `persistent = true`
+  and `excludes = { "-q", ... }`.
+- A value is a list of words or `{ word, desc }` entries, a source name, a
+  function, or `{ type = <source or list>, choices = { ... }, placeholder =
+  "..." }`. The source names are the model's, plus #308's plurals; `branch`
+  means local and remote-tracking, `local_branch` and `remote_branch` one side
+  each.
+- A function gets the provider `ctx` plus `ctx.path` (the subcommands the line
+  named) and `ctx.option` (the option whose value is wanted). `owner_hooks::
+  dynamic` now takes the resolved `position` so the owner can fill them.
+- Every key at every level is checked. The prelude checks the top level at
+  registration. `lua/spec_compile.cpp` checks the rest at the first Tab and
+  reports the path to the entry (`commands.build.options[1]: unknown field
+  'repeat'`). A table that contains itself stops at 32 levels of `commands`.
+- A Lua table or function named in several places compiles to one value row
+  and one registry reference.
+
+**The builder was trimmed in the same phase.** The pending rows are flat
+vectors with no per-row allocation. What a row owns (spellings, choices,
+children, exclusions, positionals) is placed in `finish()` by a counting sort,
+and the finished vectors are exactly the size they hold. Strings are interned
+through an open-addressing index into the spec's own text instead of a
+`name_table` copy. A 64-entry cache of recently interned addresses, checked
+against the bytes, skips the hash for a string given again (a literal, a Lua
+string).
+
+Release build, 2026-12-22, on the phase 1 synthetic spec of 150 subcommands
+with 20 options each:
+
+| | Phase 1 | Phase 2 |
+|---|---|---|
+| builder alone (names formatted before the clock) | 165 us | 73 us |
+| as phase 1 measured it (6,150 `snprintf` calls inside the loop) | 373 us | 296 us |
+| bytes held | 217,728 | 156,712 |
+| the six-node test spec | 1,744 bytes | 1,450 bytes |
+
+Most of phase 1's 373 us was the benchmark's own `snprintf`. A Lua table of
+that size takes about 370 us on its first Tab, most of it in the Lua C API
+walk. The reference's `mytool` example takes 4 us.
+
+Warm Tab, 20,000 repetitions, ns per Tab:
+
+| Line | ns |
+|---|---|
+| `mytask --` (#308's shape) | 159 |
+| `mytask t` (#308's shape) | 116 |
+| `mytool --` (full shape) | 264 |
+| `mytool --color=a` | 211 |
+| `mytool -v deploy rollback ` | 196 |
+| `mytool build -j 4 l` | 212 |
+| `ls al` (no provider, control) | 148 |
+
+`AllocationTest.AWarmTabOnALuaFullSpecCostsNoHeap` pins a warm Tab on a
+full-shape Lua spec at zero real mallocs.
+
 ## Consequences
 
 - One reader serves every source. Fig's offline conversion, the persistent
   compiled cache and fish's reader (which could compile into the model rather
   than keep `fish_spec`) all target `builder`.
-- The Lua surface for subcommands, option values, positional slots and named
-  sources is not decided. #407's owner comments settle the model but not the
-  table shape, and #422's sketch (`flags`, subcommands inside `args`) differs
-  from #308's shipped `options` / `args`. Until the owner picks, the Lua
-  compiler accepts only #308's shape.
 - A Lua spec's deep mistakes are reported at its first Tab, once, with the
   registration's file and line, rather than raised at registration. That is
   the cost of compiling lazily.
-- Whether a large spec compiles per subtree on descent is left to measurement
-  (#422's refinement). Measured in this phase: the six-node test spec holds
-  1,744 bytes; a synthetic spec of 150 subcommands with 20 options each
-  builds in 373 us and holds 218 KB (vector capacities included). The build
-  allocates per pending row, so trimming the builder is the first step if a
-  bulk source makes the first Tab too slow.
+- A Lua spec compiles whole on its first Tab. That is a few microseconds for a
+  hand-written spec. A very large one (thousands of options) costs a few
+  hundred microseconds once, which is where compiling a subtree on descent
+  (#422's refinement) would pay off. Built-in and offline-converted specs go
+  through the builder directly and stay under 100 us at that size.

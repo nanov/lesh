@@ -141,6 +141,44 @@ TEST(UiCompleteSpecModel, AnOptionIsFoundByEverySpellingAndWithItsValueJoined) {
 	EXPECT_EQ(option_name(*s, s->find_option(build, "--jobs", joined)), "-j");
 }
 
+TEST(UiCompleteSpecModel, TheBuilderLaysOutExactlyWhatItWasGiven) {
+	// Rows in any order: a subcommand's option before the root's, children
+	// declared out of order, an exclusion given twice from both ends.
+	builder b{"t"};
+	b.reserve(4, 4, 2, 64);
+	const builder::node_id zed = b.subcommand(builder::root, "zed", "last");
+	const spec::index z = b.option(zed, {"-z"});
+	const spec::index a = b.option(builder::root, {"-a", "--all"});
+	const spec::index c = b.option(builder::root, {"-c"});
+	const builder::node_id alpha = b.subcommand(builder::root, "alpha", "first");
+	b.exclusive(a, c);
+	b.exclusive(c, a);
+	const spec::index words = b.value();
+	b.choice(words, "w2");
+	b.positional(alpha, b.value(spec::file));
+	b.choice(words, "w1");
+	b.positional(alpha, words);
+	EXPECT_TRUE(b.spelled(a, "--all"));
+	EXPECT_FALSE(b.spelled(z, "-a"));
+	const auto s = b.finish();
+	ASSERT_EQ(s->node_count(), 3u);
+	EXPECT_EQ(s->view(s->at(1).name), "alpha");
+	EXPECT_EQ(s->view(s->at(2).name), "zed");
+	EXPECT_EQ(s->at(0).option_count, 2u);
+	EXPECT_EQ(s->at(2).option_count, 1u);
+	std::size_t joined = 0;
+	const spec::option& all = s->option_at(s->find_option(0, "-a", joined));
+	ASSERT_EQ(all.exclusion_count, 1u) << "an exclusion given twice is one";
+	EXPECT_EQ(s->exclusions(all)[0], s->find_option(0, "-c", joined));
+	EXPECT_EQ(s->option_at(s->exclusions(all)[0]).exclusion_count, 1u);
+	ASSERT_EQ(s->at(1).positional_count, 2u);
+	const spec::value& second = s->value_at(s->operand_value(1, 1));
+	ASSERT_EQ(second.choice_count, 2u);
+	EXPECT_EQ(s->view(s->choices(second)[0].label), "w2");
+	EXPECT_EQ(s->view(s->choices(second)[1].label), "w1");
+	EXPECT_EQ(s->value_at(s->operand_value(1, 0)).from, spec::file);
+}
+
 TEST(UiCompleteSpecModel, SourcesAreNamedBothWays) {
 	EXPECT_EQ(spec::source_named("remote_branch"), spec::remote_branch);
 	EXPECT_EQ(spec::source_name(spec::shell_option), "shell_option");
@@ -281,7 +319,7 @@ struct owner {
 		++me.resolves;
 		return me.spec.get();
 	}
-	static bool dynamic(void* call, void* self, std::uint32_t id) {
+	static bool dynamic(void* call, void* self, std::uint32_t id, const spec::position&) {
 		auto& me = *static_cast<owner*>(self);
 		const provider_call& c = *static_cast<provider_call*>(call);
 		me.asked.emplace_back(c.request->prefix);
@@ -531,7 +569,7 @@ TEST_F(LuaCompleteSpec, ATableIsCompiledOnItsFirstTabNotAtRegistration) {
 	::testing::internal::CaptureStderr();
 	const completion_result result = f.run("broken no");
 	const std::string said = ::testing::internal::GetCapturedStderr();
-	EXPECT_NE(said.find("args entries are strings or { label, description }"), std::string::npos)
+	EXPECT_NE(said.find("args: words are strings, { word, description } or [word] = description"), std::string::npos)
 		<< said;
 	EXPECT_NE(said.find("broken"), std::string::npos) << said;
 	EXPECT_EQ(spec_fixture::texts(result), (strings{"notes.md"}));
@@ -568,6 +606,337 @@ TEST_F(LuaCompleteSpec, ARegistrationAgainRecompiles) {
 }
 
 // ---------------------------------------------------------------------------
+// The full shape (#407 phase 2, the owner's decision of 2026-12-22)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// The reference's example: every field once.
+constexpr std::string_view kMytool = R"(
+	lesh.complete.provider("mytool", {
+		options = {
+			{ "-v", "--verbose", "say more", repeatable = true, persistent = true },
+			{ "-q", "--quiet", desc = "say nothing", excludes = { "-v" } },
+			{ "-o", "--output", "write to a file", arg = "file" },
+			{ "--color", "when to colour", arg = { "always", "never", { "auto", "on a terminal" } } },
+		},
+		commands = {
+			build = {
+				desc = "build a target",
+				options = { { "-j", "--jobs", "in parallel", arg = { placeholder = "N" } } },
+				positional = { { "all", "lib", "docs" } },
+				args = "file",
+			},
+			deploy = {
+				desc = "ship it",
+				positional = { { staging = "the rehearsal", production = "the real one" } },
+				commands = {
+					rollback = { desc = "undo the last deploy", args = { "now" } },
+				},
+			},
+		},
+	})
+)";
+
+} // namespace
+
+TEST_F(LuaCompleteSpec, TheFullShapeOptionsAndTheirFields) {
+	ASSERT_TRUE(run(kMytool)) << lua.last_error();
+	const completion_result all = f.run("mytool -");
+	EXPECT_EQ(spec_fixture::texts(all), (strings{"--color", "--output", "--quiet", "--verbose", "-o",
+	                                             "-q", "-v"}));
+	EXPECT_EQ(spec_fixture::description_of(all, "--quiet"), "say nothing");
+	EXPECT_EQ(spec_fixture::description_of(all, "-v"), "say more");
+	EXPECT_EQ(all.source, provider_source::user);
+	// repeatable: `-v` again; excludes: `-q` gone, and the other way round.
+	const strings verbose = spec_fixture::texts(f.run("mytool -v -"));
+	EXPECT_EQ(std::count(verbose.begin(), verbose.end(), "-v"), 1);
+	EXPECT_EQ(std::count(verbose.begin(), verbose.end(), "-q"), 0);
+	const strings quiet = spec_fixture::texts(f.run("mytool -q -"));
+	EXPECT_EQ(std::count(quiet.begin(), quiet.end(), "--verbose"), 0);
+	EXPECT_EQ(std::count(quiet.begin(), quiet.end(), "-q"), 0) << "not repeatable";
+	// arg: a source, and a list with a described word, separate and joined.
+	EXPECT_EQ(spec_fixture::texts(f.run("mytool -o no")), (strings{"notes.md"}));
+	EXPECT_EQ(spec_fixture::texts(f.run("mytool --output=no")), (strings{"notes.md"}));
+	const completion_result color = f.run("mytool --color=a");
+	EXPECT_EQ(spec_fixture::texts(color), (strings{"always", "auto"}));
+	EXPECT_EQ(spec_fixture::description_of(color, "auto"), "on a terminal");
+	EXPECT_EQ(spec_fixture::texts(f.run("mytool --color n")), (strings{"never"}));
+}
+
+TEST_F(LuaCompleteSpec, TheFullShapeSubcommandsPositionalsAndInheritance) {
+	ASSERT_TRUE(run(kMytool)) << lua.last_error();
+	const completion_result top = f.run("mytool ");
+	EXPECT_EQ(spec_fixture::texts(top), (strings{"build", "deploy"}));
+	EXPECT_EQ(spec_fixture::description_of(top, "deploy"), "ship it");
+	// build: its first operand from `positional`, the rest from `args`.
+	EXPECT_EQ(spec_fixture::texts(f.run("mytool build ")), (strings{"all", "docs", "lib"}));
+	EXPECT_EQ(spec_fixture::texts(f.run("mytool build all no")), (strings{"notes.md"}));
+	EXPECT_EQ(spec_fixture::texts(f.run("mytool -o x build -j 4 lib no")), (strings{"notes.md"}));
+	// Its own options and the persistent `-v` above it - not the root's `-q`.
+	EXPECT_EQ(spec_fixture::texts(f.run("mytool build -")), (strings{"--jobs", "--verbose", "-j", "-v"}));
+	// A placeholder-only value answers, with nothing.
+	EXPECT_TRUE(spec_fixture::texts(f.run("mytool build -j ")).empty());
+	EXPECT_EQ(f.run("mytool build -j ").source, provider_source::user);
+	// A word map with descriptions, and a second level.
+	const completion_result where = f.run("mytool deploy ");
+	EXPECT_EQ(spec_fixture::texts(where), (strings{"production", "rollback", "staging"}));
+	EXPECT_EQ(spec_fixture::description_of(where, "staging"), "the rehearsal");
+	EXPECT_EQ(spec_fixture::description_of(where, "rollback"), "undo the last deploy");
+	EXPECT_EQ(spec_fixture::texts(f.run("mytool -v deploy rollback ")), (strings{"now"}));
+	EXPECT_EQ(spec_fixture::texts(f.run("mytool deploy rollback -")), (strings{"--verbose", "-v"}));
+	// deploy declares no `args`: its second operand passes down a tier.
+	EXPECT_EQ(f.run("mytool deploy staging no").source, provider_source::none);
+}
+
+TEST_F(LuaCompleteSpec, EveryValueForm) {
+	ASSERT_TRUE(run(R"(
+		lesh.complete.provider("vals", {
+			options = {
+				{ "-s", arg = "signal" },
+				{ "-d", arg = "dir" },
+				{ "-u", arg = { type = { "dir", "command" }, choices = { { "alright", "a word" } } } },
+				{ "-w", arg = { placeholder = "WHEN", choices = { now = "at once", later = "not yet" } } },
+				{ "-f", arg = function(ctx) return { "from-a-function" } end },
+			},
+			positional = { "dir", { "one", "two" } },
+			args = { type = "file" },
+		})
+	)")) << lua.last_error();
+	EXPECT_EQ(spec_fixture::texts(f.run("vals -s HU")), (strings{"HUP"}));
+	EXPECT_EQ(spec_fixture::texts(f.run("vals -d al")), (strings{"alpha"}));
+	const strings union_ = spec_fixture::texts(f.run("vals -u al"));
+	EXPECT_NE(std::find(union_.begin(), union_.end(), "alpha"), union_.end());
+	EXPECT_NE(std::find(union_.begin(), union_.end(), "alright"), union_.end());
+	EXPECT_EQ(std::find(union_.begin(), union_.end(), "alpha.txt"), union_.end()) << "dirs, not files";
+	const completion_result when = f.run("vals -w ");
+	EXPECT_EQ(spec_fixture::texts(when), (strings{"later", "now"}));
+	EXPECT_EQ(spec_fixture::description_of(when, "now"), "at once");
+	EXPECT_EQ(spec_fixture::texts(f.run("vals -f ")), (strings{"from-a-function"}));
+	// positional slots, then args for the rest.
+	EXPECT_EQ(spec_fixture::texts(f.run("vals al")), (strings{"alpha"}));
+	EXPECT_EQ(spec_fixture::texts(f.run("vals alpha t")), (strings{"two"}));
+	EXPECT_EQ(spec_fixture::texts(f.run("vals alpha two no")), (strings{"notes.md"}));
+}
+
+TEST_F(LuaCompleteSpec, EverySourceNameRegistersAndCompiles) {
+	for (const char* name : {"file", "files", "dir", "dirs", "directory", "directories", "command",
+	                         "commands", "signal", "job", "variable", "alias", "function",
+	                         "shell_option", "host", "branch", "local_branch", "remote_branch",
+	                         "remote", "widget", "keymap"}) {
+		const std::string code = std::string{"lesh.complete.provider('src', { args = '"} + name
+		                         + "', options = { { '-x', arg = { type = '" + name + "' } } } })";
+		ASSERT_TRUE(run(code)) << name << ": " << lua.last_error();
+		::testing::internal::CaptureStderr();
+		(void)f.run("src -x ");
+		const std::string said = ::testing::internal::GetCapturedStderr();
+		EXPECT_TRUE(said.empty()) << name << ": " << said;
+	}
+}
+
+TEST_F(LuaCompleteSpec, TheEscapeHatchIsToldTheSubcommandPathAndTheOption) {
+	ASSERT_TRUE(run(R"(
+		local function where(ctx)
+			seen = table.concat(ctx.path, "/") .. "|" .. tostring(ctx.option) .. "|" .. ctx.prefix
+			return { "answered" }
+		end
+		lesh.complete.provider("hatch2", {
+			options = { { "-C", arg = where, persistent = true } },
+			args = where,
+			commands = {
+				remote = { commands = { add = { options = { { "--name", "-n", arg = where } },
+				                                 positional = { where } } } },
+			},
+		})
+		lesh.complete.provider("plain", function(ctx)
+			plain_seen = tostring(ctx.path) .. "|" .. tostring(ctx.option)
+			return { "p" }
+		end)
+	)")) << lua.last_error();
+	// The root names subcommands: its first operand offers them, the second is `args`.
+	EXPECT_EQ(spec_fixture::texts(f.run("hatch2 x ")), (strings{"answered"}));
+	ASSERT_TRUE(run("assert(seen == '|nil|', seen)")) << lua.last_error();
+	(void)f.run("hatch2 remote add --name=n");
+	ASSERT_TRUE(run("assert(seen == 'remote/add|--name|--name=n', seen)")) << lua.last_error();
+	(void)f.run("hatch2 remote add -n ");
+	ASSERT_TRUE(run("assert(seen == 'remote/add|--name|', seen)")) << lua.last_error();
+	(void)f.run("hatch2 remote -C ");
+	ASSERT_TRUE(run("assert(seen == 'remote|-C|', seen)")) << lua.last_error();
+	(void)f.run("hatch2 remote add y");
+	ASSERT_TRUE(run("assert(seen == 'remote/add|nil|y', seen)")) << lua.last_error();
+	// The path left by a hatch is not a provider function's.
+	EXPECT_EQ(spec_fixture::texts(f.run("plain ")), (strings{"p"}));
+	ASSERT_TRUE(run("assert(plain_seen == 'nil|nil', plain_seen)")) << lua.last_error();
+	// One function named four times is one reference.
+	EXPECT_EQ(f.run("hatch2 remote add -n ").source, provider_source::user);
+}
+
+TEST_F(LuaCompleteSpec, DeepErrorsAreReportedOnceAtTheFirstTabWithTheirPath) {
+	struct one_case {
+		const char* spec;
+		const char* says;
+	};
+	const one_case cases[] = {
+		{"{ options = { { '-v', ['repeat'] = true } } }",
+		 "options[1]: unknown field 'repeat' (expected desc, arg, repeatable, persistent, excludes)"},
+		{"{ options = { { '-q', excludes = { '-x' } } } }", "options: excludes '-x', which is no option here"},
+		{"{ commands = { build = { options = { { '-j', arg = 'fiels' } } } } }",
+		 "commands.build.options[1].arg: 'fiels' is not a source"},
+		{"{ commands = { build = { dsec = 'x' } } }",
+		 "commands.build: unknown field 'dsec' (expected desc, options, commands, args, positional)"},
+		{"{ positional = { 'file', 42 } }", "positional[2]: a value is a list of words"},
+		{"{ options = { { '-v', repeatable = 'yes' } } }", "options[1]: repeatable must be true or false"},
+		{"{ args = { type = 'file', choises = { 'a' } } }",
+		 "args: unknown field 'choises' (expected type, choices, placeholder)"},
+		{"{ options = { { '-v', 'verbose', 'more' } } }",
+		 "options[1]: an option's list is its spellings, then one description"},
+		{"{ commands = { build = 'x' } }", "commands: commands is a table of name = { ... }"},
+	};
+	int n = 0;
+	for (const one_case& one : cases) {
+		const std::string name = "bad" + std::to_string(n++);
+		ASSERT_TRUE(run("lesh.complete.provider('" + name + "', " + one.spec + ")"))
+			<< one.spec << ": " << lua.last_error();
+		::testing::internal::CaptureStderr();
+		const completion_result result = f.run(name + " no");
+		const std::string said = ::testing::internal::GetCapturedStderr();
+		EXPECT_NE(said.find(one.says), std::string::npos) << one.spec << "\n" << said;
+		EXPECT_NE(said.find("(t:"), std::string::npos) << "the registration's file and line: " << said;
+		EXPECT_EQ(result.source, provider_source::none) << one.spec;
+		::testing::internal::CaptureStderr();
+		(void)f.run(name + " no");
+		EXPECT_TRUE(::testing::internal::GetCapturedStderr().empty()) << "reported once: " << one.spec;
+	}
+	// A table that holds itself nests without end: stopped, not overflowed.
+	ASSERT_TRUE(run("local t = {}; t.commands = { again = t }; lesh.complete.provider('loop', t)"))
+		<< lua.last_error();
+	::testing::internal::CaptureStderr();
+	EXPECT_EQ(f.run("loop again again ").source, provider_source::none);
+	EXPECT_NE(::testing::internal::GetCapturedStderr().find("commands nest deeper than 32 levels"),
+	          std::string::npos);
+}
+
+TEST_F(LuaCompleteSpec, TheRegistrationChecksTheTopLevelFields) {
+	EXPECT_FALSE(run("lesh.complete.provider('x', { command = {} })"));
+	EXPECT_NE(lua.last_error().find("unknown field 'command' (did you mean 'commands'?)"), std::string::npos)
+		<< lua.last_error();
+	EXPECT_FALSE(run("lesh.complete.provider('x', { commands = 'build' })"));
+	EXPECT_NE(lua.last_error().find("commands must be a table, not string"), std::string::npos)
+		<< lua.last_error();
+	EXPECT_FALSE(run("lesh.complete.provider('x', { positional = 'file' })"));
+	EXPECT_NE(lua.last_error().find("positional must be a table"), std::string::npos) << lua.last_error();
+	EXPECT_FALSE(run("lesh.complete.provider('x', { args = 'fiels' })"));
+	EXPECT_NE(lua.last_error().find("args: 'fiels' is not a source (did you mean 'file'?)"),
+	          std::string::npos)
+		<< lua.last_error();
+	EXPECT_FALSE(run("lesh.complete.provider('x', { args = 42 })"));
+	EXPECT_NE(lua.last_error().find("args must be a list, a source name"), std::string::npos)
+		<< lua.last_error();
+	// The error is the caller's line, not the prelude's.
+	EXPECT_NE(lua.last_error().find("t:1:"), std::string::npos) << lua.last_error();
+}
+
+TEST_F(LuaCompleteSpec, SubcommandDescriptionsReachThePopup) {
+	ASSERT_TRUE(run(kMytool)) << lua.last_error();
+	registry reg;
+	loop_harness loop{reg};
+	editor_host host{nullptr, &f.completer};
+	register_builtin_actions(reg);
+	register_pager_actions(reg);
+	reg.host = &host;
+	reg.completion.menu = complete_menu::popup;
+
+	state s;
+	const std::string_view line = "mytool deploy ";
+	s.buffer.replace(s.buffer.begin_position(), s.buffer.begin_position(), line);
+	s.cursor = s.buffer.end_position();
+	s.gen.bump();
+	s.columns = 60;
+	s.rows = 20;
+	ASSERT_EQ(loop.invoke(s, "complete_word", invocation{}).status, LESH_OK);
+	ASSERT_TRUE(s.pager.open);
+	ASSERT_EQ(s.pager.candidates.size(), 3u);
+
+	cluster_pool pool;
+	layout made;
+	layout_input in = input_for(s, "$ ");
+	lay_out(pool, in, made);
+	std::string screen;
+	for (std::uint16_t row = 0; row < made.screen.rows(); ++row)
+		for (std::uint16_t column = 0; column < made.screen.columns(); ++column)
+			if (!made.screen.at(row, column).glyph.is_continuation())
+				screen.append(pool.cluster_of(made.screen.at(row, column).glyph));
+	EXPECT_NE(screen.find("undo the last deploy"), std::string::npos) << screen;
+	EXPECT_NE(screen.find("the rehearsal"), std::string::npos) << screen;
+}
+
+// A warm Tab on a Lua spec in #308's shape and in the full one, printed.
+// Disabled: run it on the release binary with --gtest_also_run_disabled_tests.
+TEST_F(LuaCompleteSpec, DISABLED_WarmTabLatency) {
+	ASSERT_TRUE(run(R"(
+		lesh.complete.provider("mytask", {
+			options = { ["--force"] = "overwrite", { "-v", "verbose" }, "--dry-run" },
+			args = { "test", "build", "lint" },
+		})
+	)")) << lua.last_error();
+	ASSERT_TRUE(run(kMytool)) << lua.last_error();
+	constexpr int kRounds = 20000;
+	for (const char* line : {"mytask --", "mytask t", "mytool --", "mytool --color=a",
+	                         "mytool -v deploy rollback ", "mytool build -j 4 l", "ls al"}) {
+		completion_result result;
+		const completion_query query{line, std::string_view{line}.size()};
+		for (int i = 0; i < 100; ++i)
+			f.completer.complete(query, result);
+		const auto start = std::chrono::steady_clock::now();
+		for (int i = 0; i < kRounds; ++i)
+			f.completer.complete(query, result);
+		const auto took = std::chrono::steady_clock::now() - start;
+		std::printf("%-28s %6.0f ns\n", line,
+		            std::chrono::duration<double, std::nano>(took).count() / kRounds);
+	}
+}
+
+TEST_F(LuaCompleteSpec, DISABLED_FirstTabCompileCost) {
+	// The first Tab of a Lua spec: 150 subcommands of 20 options each, built
+	// as a table in Lua and compiled on one Tab.
+	ASSERT_TRUE(run(R"(
+		local commands = {}
+		for s = 1, 150 do
+			local options = {}
+			for o = 1, 20 do
+				options[o] = { "-" .. string.char(96 + o), "--option-" .. o, "an option",
+				               arg = (o % 2 == 0) and "file" or nil }
+			end
+			commands["sub" .. s] = { desc = "a subcommand", options = options, args = "file" }
+		end
+		big = { commands = commands }
+	)")) << lua.last_error();
+	constexpr int kRounds = 50;
+	double total = 0;
+	for (int round = 0; round < kRounds; ++round) {
+		ASSERT_TRUE(run("lesh.complete.provider('big', big)")) << lua.last_error();
+		completion_result result;
+		const completion_query query{"big sub1 -", 10};
+		const auto start = std::chrono::steady_clock::now();
+		f.completer.complete(query, result);
+		total += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
+	}
+	std::printf("Lua 150x20 spec: %.0f us for the first Tab\n", total / kRounds);
+
+	// The reference's example, a spec of ordinary size.
+	total = 0;
+	for (int round = 0; round < kRounds; ++round) {
+		ASSERT_TRUE(run(kMytool)) << lua.last_error();
+		completion_result result;
+		const completion_query query{"mytool build -", 14};
+		const auto start = std::chrono::steady_clock::now();
+		f.completer.complete(query, result);
+		total += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
+	}
+	std::printf("Lua mytool spec: %.1f us for the first Tab\n", total / kRounds);
+}
+
+// ---------------------------------------------------------------------------
 // What a spec costs to build and hold, printed (#407). Disabled: run it on the
 // release binary with --gtest_also_run_disabled_tests.
 // ---------------------------------------------------------------------------
@@ -599,6 +968,34 @@ TEST(UiCompleteSpecCost, DISABLED_BuildTimeAndBytes) {
 		bytes = b.finish()->bytes();
 	}
 	const auto took = std::chrono::steady_clock::now() - start;
-	std::printf("150x20 spec: %.0f us to build, %zu bytes\n",
+	std::printf("150x20 spec: %.0f us to build, %zu bytes (names formatted in the loop, as phase 1 measured)\n",
 	            std::chrono::duration<double, std::micro>(took).count() / kRounds, bytes);
+
+	// The builder alone: the 6,150 names formatted before the clock starts,
+	// since `snprintf` was most of the number above.
+	std::vector<std::string> subs;
+	std::vector<std::string> shorts;
+	std::vector<std::string> longs;
+	for (int sub = 0; sub < 150; ++sub)
+		subs.push_back("sub" + std::to_string(sub));
+	for (int o = 0; o < 20; ++o) {
+		shorts.push_back(std::string{"-"} + static_cast<char>('a' + o));
+		longs.push_back("--option-" + std::to_string(o));
+	}
+	const auto alone = std::chrono::steady_clock::now();
+	for (int round = 0; round < kRounds; ++round) {
+		builder b{"big"};
+		for (int sub = 0; sub < 150; ++sub) {
+			const builder::node_id node = b.subcommand(builder::root, subs[sub], "a subcommand");
+			const spec::index v = b.value(spec::file, "FILE");
+			for (int o = 0; o < 20; ++o)
+				b.option(node, {std::string_view{shorts[o]}, std::string_view{longs[o]}}, "an option",
+				         o % 2 == 0 ? v : spec::kNone);
+			b.rest(node, v);
+		}
+		bytes = b.finish()->bytes();
+	}
+	const auto builder_took = std::chrono::steady_clock::now() - alone;
+	std::printf("150x20 spec: %.0f us in the builder alone\n",
+	            std::chrono::duration<double, std::micro>(builder_took).count() / kRounds);
 }
