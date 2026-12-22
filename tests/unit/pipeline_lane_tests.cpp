@@ -82,23 +82,73 @@ TEST_F(ExecutorPipelineLane, ExternalsAndPureBuiltinsTakeIt) {
 	EXPECT_EQ(std::string(std::istreambuf_iterator<char>{in}, {}), "b\n");
 }
 
-// #425: the lane filled no hash entry, so every run searched PATH serially.
-TEST_F(ExecutorPipelineLane, RemembersItsStagesInTheCommandHash) {
-	const auto remembered = [&](std::string_view name) {
+// #425: the lane searches through a private cache; `hash` never lists what a
+// pipeline stage or a `$( )` ran, as a forked child's copy never did.
+TEST_F(ExecutorPipelineLane, TheVisibleHashTableIsLeftAlone) {
+	state.install_emulation({emulation::sh, true});
+	const auto listed = [&](std::string_view name) {
 		return state.commands().find(name, state.search_path()) != nullptr;
 	};
-	ASSERT_FALSE(remembered("cat"));
-	ASSERT_FALSE(remembered("wc"));
 	EXPECT_EQ(laned("cat /dev/null | wc -l >/dev/null"), 1u);
-	EXPECT_TRUE(remembered("cat"));
-	EXPECT_TRUE(remembered("wc"));
+	EXPECT_FALSE(listed("cat"));
+	EXPECT_FALSE(listed("wc"));
+	EXPECT_EQ(laned("x=$(cat /dev/null | wc -l)"), 1u);
+	EXPECT_FALSE(listed("cat"));
+	EXPECT_TRUE(state.commands().empty(state.search_path()));
 }
 
-TEST_F(ExecutorPipelineLane, ACaptureBodyRemembersItsCommands) {
-	ASSERT_EQ(state.commands().find("cat", state.search_path()), nullptr);
-	EXPECT_EQ(laned("x=$(cat /dev/null | wc -l)"), 1u);
-	EXPECT_NE(state.commands().find("cat", state.search_path()), nullptr);
-	EXPECT_NE(state.commands().find("wc", state.search_path()), nullptr);
+TEST_F(ExecutorPipelineLane, TheKshHashIsolationCases) {
+	state.install_emulation({emulation::sh, true});
+	const auto listed = [&] { return state.commands().find("ls", state.search_path()) != nullptr; };
+	laned("hash -r; (hash ls)");
+	EXPECT_FALSE(listed());
+	laned("hash -r; (ls / >/dev/null)");
+	EXPECT_FALSE(listed());
+	laned("hash ls; (hash -r)");
+	EXPECT_TRUE(listed());
+	laned("hash -r; hash ls; (PATH=$PATH); (unset PATH)");
+	EXPECT_TRUE(listed());
+}
+
+namespace {
+void make_tool(const std::string& dir, int status) {
+	::mkdir(dir.c_str(), 0755);
+	const std::string path = dir + "/tool425";
+	::unlink(path.c_str());
+	std::ofstream{path} << "#!/bin/sh\nexit " << status << "\n";
+	::chmod(path.c_str(), 0755);
+}
+} // namespace
+
+TEST_F(ExecutorPipelineLane, HashRAndAPathChangeEmptyThePrivateCache) {
+	state.install_emulation({emulation::sh, true});
+	const std::string a = scratch.file("a"), e = scratch.file("e");
+	make_tool(a, 3);
+	laned("PATH=" + a + ":/usr/bin:/bin; : | tool425; s=$?");
+	EXPECT_EQ(value_of("s"), "3");
+	make_tool(e, 5);
+	laned("PATH=" + e + ":" + a + ":/usr/bin:/bin; : | tool425; s=$?");
+	EXPECT_EQ(value_of("s"), "5") << "a changed PATH is a different key";
+	laned("PATH=" + a + ":/usr/bin:/bin; : | tool425; s=$?");
+	EXPECT_EQ(value_of("s"), "3");
+	make_tool(e, 9);
+	laned("PATH=" + e + ":" + a + ":/usr/bin:/bin; hash -r; : | tool425; s=$?");
+	EXPECT_EQ(value_of("s"), "9");
+}
+
+TEST_F(ExecutorPipelineLane, AStaleCachedEntryIsSearchedAgain) {
+	state.install_emulation({emulation::sh, true});
+	const std::string a = scratch.file("a"), b = scratch.file("b");
+	make_tool(a, 3);
+	::mkdir(b.c_str(), 0755);
+	laned("PATH=" + a + ":" + b + ":/usr/bin:/bin; : | tool425; s=$?");
+	EXPECT_EQ(value_of("s"), "3");
+	::unlink((a + "/tool425").c_str());
+	make_tool(b, 4);
+	laned(": | tool425; s=$?");
+	EXPECT_EQ(value_of("s"), "4");
+	laned("x=$(: | tool425); s=$?");
+	EXPECT_EQ(value_of("s"), "4");
 }
 
 TEST_F(ExecutorPipelineLane, APathAssigningPrefixRemembersNothing) {

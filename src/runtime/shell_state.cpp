@@ -616,6 +616,20 @@ shell_state::origin shell_state::option_origin(std::string_view name) const {
 	return {};
 }
 
+const char* shell_state::lane_command(std::string_view name, std::string_view path_value) {
+	if (_lane_generation != _commands.generation()) {
+		_lane_commands.clear();
+		_lane_generation = _commands.generation();
+	}
+	if (const char* const hit = _lane_commands.find(name, path_value)) {
+		if (::access(hit, F_OK) == 0)
+			return hit;
+		(void)_lane_commands.forget(name, path_value);
+	}
+	const command_hash::entry* const found = _lane_commands.remember(name, path_value, false);
+	return found == nullptr ? nullptr : found->path.c_str();
+}
+
 bool shell_state::set_option(std::string_view name, bool enable, origin where) {
 	const auto& table = option_table();
 	for (size_t i = 0; i < table.size(); ++i) {
