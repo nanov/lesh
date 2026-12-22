@@ -874,7 +874,8 @@ bool hooked_by_a_list(std::string_view name) {
 	       write_hooks::is_editor_setting(name) || write_hooks::is_terminal_setting(name) ||
 	       write_hooks::is_ui_setting(name) || write_hooks::is_context_setting(name) ||
 	       write_hooks::special_tie(name, scalar, array) || name == "OPTIND" ||
-	       name == "PATH" || name == "FUNCNEST";
+	       name == "PATH" || name == "FUNCNEST" || name == "pipestatus" ||
+	       name == "PIPESTATUS";
 }
 
 TEST(WriteHooks, ThePrecheckAcceptsExactlyTheNamesTheHookListsHold) {
@@ -889,7 +890,7 @@ TEST(WriteHooks, ThePrecheckAcceptsExactlyTheNamesTheHookListsHold) {
 	                                      "LESH_COLOR_KEYWORD", "LESH_COLOR_UI_FLOAT", "LESH_UI_CHROME",
 	                                      "LESH_POPUP_CHROME", "LESH_HISTORY_CHROME", "LESH_DIRS_CHROME",
 	                                      "CLICOLOR", "CLICOLOR_FORCE", "LANG", "LC_ALL", "LC_CTYPE",
-	                                      "HOME", "PWD", "SHLVL"};
+	                                      "HOME", "PWD", "SHLVL", "pipestatus", "PIPESTATUS"};
 	std::vector<std::string> candidates = hooked;
 	for (const std::string_view other :
 	     {"IFS", "OLDPWD", "PS0", "PS5", "LINENO", "RANDOM", "SECONDS",

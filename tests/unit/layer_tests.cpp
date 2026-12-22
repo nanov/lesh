@@ -56,7 +56,8 @@ protected:
 	}
 
 	// Everything the shell can say about its own state, less the lines that
-	// change by themselves (`$_`, the clocks, the random numbers, the line).
+	// change by themselves (`$_`, the clocks, the random numbers, the line) and
+	// `$pipestatus`, which the dump moves itself: its `{ } > file` records.
 	// The environment an external command is handed goes in as its NAMES and
 	// the values of this file's own variables only: the test's environment is
 	// the user's, and a failure message must not print it.
@@ -79,7 +80,7 @@ protected:
 			bool volatile_line = false;
 			for (const std::string_view name :
 			     {"_", "RANDOM", "SECONDS", "LINENO", "EPOCHREALTIME", "EPOCHSECONDS", "SRANDOM",
-			      "?", "!"}) {
+			      "?", "!", "pipestatus"}) {
 				std::string with{name};
 				with += '=';
 				const size_t at = line.find(with);

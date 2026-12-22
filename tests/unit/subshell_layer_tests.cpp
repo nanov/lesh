@@ -17,6 +17,7 @@
 #include "syntax/parser.h"
 
 #include "interactive_signal_guard.h"
+#include "pipeline_status_script.h"
 #include "temp_path.h"
 #include "working_directory.h"
 
@@ -1450,4 +1451,12 @@ TEST_F(SubshellLayerInterrupt, ParenthesesEndAsAForkedOneDoes) {
 	const outcome died = both("echo ready\n(:; sleep 10; echo no); echo after\n");
 	EXPECT_EQ(died.out, "ready\n");
 	EXPECT_EQ(died.status, 128 + SIGINT);
+}
+
+TEST_F(SubshellLayerEquivalence, EveryStagesStatus) {
+	// #421: a `( )` and a `$( )` in a layer leave $pipestatus as a forked one
+	// does, in every preset and lane (run asserts them equal).
+	EXPECT_EQ(run(lesh::testing::kPipelineStatusScript).out, lesh::testing::kPipelineStatusZsh);
+	EXPECT_EQ(run_in(lesh::testing::kPipelineStatusScript, "", "--emulate bash").out,
+	          lesh::testing::kPipelineStatusBash);
 }

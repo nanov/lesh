@@ -278,6 +278,7 @@ bool prompt_partner(std::string_view name, std::string_view& partner) noexcept {
 			       name == "MAILPATH" || name == "mailpath" || name == "NO_COLOR" ||
 			       name == "RPROMPT2" || name == "CLICOLOR" || name == "LC_CTYPE";
 		case 9:  return name == "WORDCHARS" || name == "COLORTERM";
+		case 10: return name == "pipestatus" || name == "PIPESTATUS";
 		case 11: return name == "MODULE_PATH" || name == "module_path";
 		case 12: return name == "LESH_HISTDIR" || is_ui_setting(name);
 		case 14: return name == "CLICOLOR_FORCE" || (name[0] == 'L' && is_ui_setting(name));
@@ -1639,6 +1640,11 @@ bool shell_state::set_variable(std::string_view name, std::string_view value, co
 	// loop's variable, `read`, and `${x=default}` all obey it - which is what dash
 	// does, verified with `dash -a -c 'for i in 1; do sh -c "echo \${i-unset}"; done'`.
 	const bool exported = _options.all_export;
+	// A scalar written to $pipestatus is the Array's one element (#421).
+	if (hooked && name.size() == 10) [[unlikely]] {
+		if (const int written = assign_statuses_scalar(name, value); written >= 0)
+			return written != 0;
+	}
 	const auto it = _vars.find(name);
 	if (it != nullptr) {
 		// POSIX: a readonly variable cannot be assigned to. Refused here, in the
@@ -1805,12 +1811,26 @@ tl::vector<shell_state::variable_row> shell_state::variables() const {
 		}
 		rows.push_back(row);
 	});
+	// The record behind $pipestatus / $PIPESTATUS (#421), unless a write's
+	// entry stands in for it and was listed above.
+	if (const std::string_view name = statuses_name(); !name.empty() && statuses_parameter(name)) {
+		const auto it = _vars.find(name);
+		if (it == nullptr || !it->assigned) {
+			if (it != nullptr)
+				tl::erase_if(rows, [&](const variable_row& r) { return r.name == name; });
+			variable_row row{name, {}, true, false, it != nullptr && it->readonly, true, false,
+			                 statuses_view(), {}};
+			rows.push_back(row);
+		}
+	}
 	std::sort(rows.begin(), rows.end(),
 	          [](const variable_row& a, const variable_row& b) { return a.name < b.name; });
 	return rows;
 }
 
 bool shell_state::unset(std::string_view name) {
+	if (name.size() == 10) [[unlikely]]
+		unset_statuses(name);
 	// POSIX: unsetting a readonly variable is an error. Checked before the OPTIND
 	// hook, so a refused `unset OPTIND` does not restart getopts as a side effect
 	// of failing.
@@ -1887,6 +1907,9 @@ bool shell_state::run_assignment_hooks(std::string_view name, std::string_view v
 		_commands.clear();
 	if (name == "FUNCNEST")
 		note_function_nest(&value);
+	// A write to $pipestatus stands until the next record (#421).
+	if (name.size() == 10 && name == statuses_name())
+		_status_shadowed = true;
 	if (refuse_history_value(name, value))
 		return false;
 	if (_ui_setting_check != nullptr && is_ui_setting(name)) [[unlikely]] {
@@ -2154,10 +2177,13 @@ shell_state::variable* shell_state::array_target(std::string_view name, bool& cr
 			return nullptr;
 		}
 	}
-	const auto it = _vars.find(name);
+	auto it = _vars.find(name);
 	if (it != nullptr && it->readonly)
 		return nullptr;
 	const bool hooked = has_write_hook(name);
+	// `pipestatus[2]=7` writes into the record as it stands (#421).
+	if (hooked && name.size() == 10 && seed_status_entry(name)) [[unlikely]]
+		it = _vars.find(name);
 	// The scalar side of a tie takes no Array, as in zsh (#367).
 	if (hooked || (it != nullptr && (it->attrs & attr_tied) != 0)) [[unlikely]] {
 		if (tie_view t; tie_for(name, it, hooked, t) && name == t.scalar) {
@@ -2518,11 +2544,15 @@ bool shell_state::clear_element(std::string_view name, int64_t index) {
 
 bool shell_state::is_array(std::string_view name) const {
 	const auto it = _vars.find(name);
+	if ((it == nullptr || !it->assigned) && statuses_parameter(name)) [[unlikely]]
+		return true;
 	return it != nullptr && it->array_slot != 0;
 }
 
 size_t shell_state::array_length(std::string_view name) const {
 	const auto it = _vars.find(name);
+	if ((it == nullptr || !it->assigned) && statuses_parameter(name)) [[unlikely]]
+		return _status_count;
 	if (it == nullptr || it->array_slot == 0)
 		return 0;
 	const array_storage& a = storage_of(*it);
@@ -2573,7 +2603,7 @@ template <bool Whole>
 				                static_cast<uint32_t>(l.value_ends.size())};
 				return true;
 			}
-			return false;
+			return name.size() == 10 && answer_statuses(name, out);
 		}
 	}
 	out.is_array = false;
@@ -2589,9 +2619,163 @@ template <bool Whole>
 		                static_cast<uint32_t>(l.value_ends.size())};
 		return true;
 	}
+	if ((it == nullptr || !it->assigned) && name.size() == 10 && answer_statuses(name, out))
+		[[unlikely]] return true;
 	if (it == nullptr || !it->assigned || it->array_slot == 0)
 		return false;
 	array(*it);
+	return true;
+}
+
+// --- $pipestatus and $PIPESTATUS (#421) ----------------------------------------
+
+std::string_view shell_state::statuses_name() const noexcept {
+	switch (statuses_style()) {
+		case status_style::zsh: return "pipestatus";
+		case status_style::bash: return "PIPESTATUS";
+		case status_style::none: break;
+	}
+	return {};
+}
+
+bool shell_state::answer_statuses(std::string_view name, parameter_value& out) const {
+	if (!statuses_named(name))
+		return false;
+	out.is_array = true;
+	out.is_hash = false;
+	out.elements = statuses_view();
+	return true;
+}
+
+int shell_state::assign_statuses_scalar(std::string_view name, std::string_view value) {
+	if (name != statuses_name())
+		return -1;
+	if (const auto it = _vars.find(name); it != nullptr && it->readonly)
+		return -1;
+	// zsh's is an Array of the one value; bash's takes it as element 0.
+	const std::string_view one[] = {value};
+	const bool done = statuses_style() == status_style::zsh ? set_array(name, one)
+	                                                        : set_element(name, 1, value);
+	return done ? 1 : 0;
+}
+
+// $pipestatus is gone for good, as zsh's is; $PIPESTATUS until the next
+// command records it again, as bash's.
+void shell_state::unset_statuses(std::string_view name) {
+	if (name != statuses_name())
+		return;
+	if (const auto it = _vars.find(name); it != nullptr && it->readonly)
+		return;
+	if (statuses_style() == status_style::zsh)
+		_status_gone = true;
+	else
+		_status_present = false;
+	_status_shadowed = false;
+}
+
+bool shell_state::statuses_named(std::string_view name) const {
+	switch (statuses_style()) {
+		case status_style::zsh: return !_status_gone && name == "pipestatus";
+		case status_style::bash: return _status_present && name == "PIPESTATUS";
+		case status_style::none: break;
+	}
+	return false;
+}
+
+array_view shell_state::statuses_view() const {
+	if (_status_stale) {
+		_status_bytes.clear();
+		_status_ends.clear();
+		const int* const statuses = status_data();
+		for (uint32_t i = 0; i < _status_count; ++i) {
+			char digits[12];
+			const auto [end, ec] = std::to_chars(digits, digits + sizeof digits, statuses[i]);
+			_status_bytes.append(digits, static_cast<size_t>(end - digits));
+			_status_ends.push_back(static_cast<uint32_t>(_status_bytes.size()));
+		}
+		_status_stale = false;
+	}
+	return {_status_bytes.data(), _status_ends.data(), _status_count};
+}
+
+void shell_state::record_statuses(std::span<const int> statuses) {
+	if (_status_shadowed) [[unlikely]]
+		drop_status_shadow();
+	auto count = static_cast<uint32_t>(statuses.size());
+	// zsh keeps MAX_PIPESTATS, 256; bash keeps them all.
+	if (count > 256 && statuses_style() == status_style::zsh) [[unlikely]]
+		count = 256;
+	if (count <= kInlineStatuses) {
+		std::copy_n(statuses.data(), count, _status_inline);
+	} else {
+		_status_more.clear();
+		_status_more.append(statuses.data(), count);
+	}
+	_status_count = count;
+	_status_present = true;
+	_status_stale = true;
+}
+
+shell_state::status_snapshot shell_state::save_statuses() const {
+	status_snapshot saved;
+	saved.count = _status_count;
+	saved.present = _status_present;
+	saved.shadowed = _status_shadowed;
+	if (_status_count <= kInlineStatuses)
+		std::copy_n(_status_inline, _status_count, saved.first);
+	else
+		saved.more.append(_status_more.data(), _status_count);
+	return saved;
+}
+
+void shell_state::restore_statuses(const status_snapshot& saved) {
+	// An entry a write made since the save goes (record_statuses drops it);
+	// one that was there at the save stays, and a layer puts its value back.
+	if (saved.shadowed)
+		_status_shadowed = false;
+	if (saved.count <= kInlineStatuses)
+		record_statuses({saved.first, saved.count});
+	else
+		record_statuses({saved.more.data(), saved.count});
+	_status_present = saved.present;
+	_status_shadowed = saved.shadowed;
+}
+
+void shell_state::drop_status_shadow() {
+	_status_shadowed = false;
+	// After zsh's `unset pipestatus` the name is an ordinary one.
+	if (_status_gone)
+		return;
+	const std::string_view name = statuses_name();
+	if (name.empty())
+		return;
+	const auto it = _vars.find(name);
+	if (it == nullptr)
+		return;
+	note_write(in_environment(*it));
+	if (it->array_slot != 0)
+		release_array(*it);
+	if (it->attrs != 0)
+		clear_attributes(*it, name);
+	erase_variable(it);
+}
+
+bool shell_state::seed_status_entry(std::string_view name) {
+	if (name != statuses_name())
+		return false;
+	_status_shadowed = true;
+	if (!statuses_parameter(name) || _vars.find(name) != nullptr)
+		return true;
+	variable* const v = _vars.try_emplace(name, std::string_view{}, false).first;
+	array_storage& a = make_array(*v);
+	const array_view now = statuses_view();
+	a.bytes.clear();
+	a.ends.clear();
+	if (now.count != 0) {
+		a.bytes.append(now.bytes, now.ends[now.count - 1]);
+		a.ends.append(now.ends, now.count);
+	}
+	v->assigned = true;
 	return true;
 }
 
@@ -4581,6 +4765,7 @@ void shell_state::install_emulation(emulation_mode mode) {
 			set_zsh_option(row, o.on_in(mode.shell));
 	}
 	_emulation = mode;
+	_status_style = statuses_style_of(mode.shell);
 }
 
 uint32_t shell_state::intern_sticky(sticky_emulation sticky) {
@@ -4610,6 +4795,7 @@ void shell_state::put_option_state(const option_state& saved) noexcept {
 	_options = saved.opts;
 	_recorded_options = saved.recorded;
 	_emulation = saved.mode;
+	_status_style = statuses_style_of(saved.mode.shell);
 	refresh_recorded_mode();
 }
 
