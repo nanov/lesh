@@ -980,6 +980,18 @@ void event_loop::end_job_control() {
 	give_back_process_group(_fds.input, std::exchange(_original_group, 0));
 }
 
+void event_loop::want_event_modes() noexcept {
+	// MODE 2031 (#410) only while a `color_scheme` handler listens: one flag
+	// test otherwise, and nothing written.
+	(void)_terminal.set_mode(terminal_mode::color_scheme_reports,
+	                         _shell != nullptr && _shell->terminal_hooked(LESH_HOOK_COLOR_SCHEME));
+	// MODE 1004 likewise, for a `focus` handler, unless the terminal said it
+	// has no such mode.
+	(void)_terminal.set_mode(terminal_mode::focus_reporting,
+	                         _shell != nullptr && _shell->terminal_hooked(LESH_HOOK_FOCUS)
+	                             && _caps.focus_reporting != capability::no);
+}
+
 void event_loop::enter_read() {
 	if (_options.manage_terminal) {
 		take_terminal();
@@ -999,10 +1011,7 @@ void event_loop::enter_read() {
 			if (_theme.wants_palette())
 				(void)_terminal.request_palette_query();
 		}
-		// MODE 2031 (#410) only while a `color_scheme` handler listens: one
-		// flag test otherwise, and nothing written.
-		(void)_terminal.set_mode(terminal_mode::color_scheme_reports,
-		                         _shell != nullptr && _shell->terminal_hooked(LESH_HOOK_COLOR_SCHEME));
+		want_event_modes();
 		const unsigned queried = _terminal.query_writes();
 		const bool asking = _terminal.request_keyboard_query();
 		_terminal.enter_raw();
@@ -1727,6 +1736,15 @@ void event_loop::note_terminal_reports(unsigned reports) noexcept {
 		if (scheme != _caps.color_scheme) {
 			_caps.color_scheme = scheme;
 			_color_scheme_owed = true;
+		}
+	}
+	// FOCUS IN OR OUT (#410), CSI I / CSI O: owed to `focus` when it changed
+	// what the terminal said before.
+	if ((reports & leshper::terminal_report::focus) != 0) {
+		const std::uint8_t focus = _decoder.replies().focus;
+		if (focus != _focus) {
+			_focus = focus;
+			_focus_owed = true;
 		}
 	}
 	// THE ANSWER IS IN (#281): a Ctrl+Shift+letter binding init.lua made before
@@ -3261,6 +3279,7 @@ void event_loop::resume_after_execution() {
 		// terminal comes back, then the modes, then the size.
 		ignore_background_write_signals();
 		_terminal.reclaim();
+		want_event_modes();
 		_terminal.enter_raw();
 	}
 	// The counter only; see `enter_read`. The command that just ran may well have

@@ -7913,3 +7913,122 @@ TEST(UiPty, AnOscInACommandGoesAtOnceAndABadOneFailsTheBuiltin) {
 	ASSERT_TRUE(shell.wait_for("status=1")) << shell.seen();
 	EXPECT_NE(shell.seen().find("non-negative integer"), std::string::npos) << shell.seen();
 }
+
+// --- focus and the clipboard (#410) ---------------------------------------------
+//
+// The test is the terminal: it reads what lesh writes on the pty's master and
+// types the reports back. No OSC 52 reaches a real terminal.
+
+namespace {
+
+constexpr std::string_view kFocusInit =
+	"lesh.on('focus', function(ev) lesh.term.osc(7775, 'focus=' .. tostring(ev.focused)) end)\n";
+
+} // namespace
+
+TEST(UiPty, FocusTurnsOn1004AndFiresOnEachChange) {
+	const scratch_home home{kRc};
+	home.write_config("init.lua", kFocusInit);
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt)) << shell.seen();
+	ASSERT_TRUE(shell.wait_for("\x1b[?1004h")) << "a handler listens: " << shell.seen();
+
+	shell.type("\x1b[O");
+	ASSERT_TRUE(shell.wait_for("\x1b]7775;focus=false\x1b\\")) << shell.seen();
+	// The same state again is no change.
+	shell.type("\x1b[O\x1b[I");
+	ASSERT_TRUE(shell.wait_for("\x1b]7775;focus=true\x1b\\")) << shell.seen();
+	EXPECT_EQ(shell.count_of("\x1b]7775;"), 2u) << shell.seen();
+
+	// Never typed into the line; and 1004 is off while a command runs.
+	shell.type("echo line$((1 + 1))\r");
+	ASSERT_TRUE(shell.wait_for("line2")) << shell.seen();
+	const std::string wire = shell.seen();
+	EXPECT_EQ(wire.find("echo line$((1 + 1))\x1b"), std::string::npos) << wire;
+	const std::size_t off = wire.find("\x1b[?1004l");
+	ASSERT_NE(off, std::string::npos) << wire;
+	EXPECT_LT(off, wire.find("line2")) << wire;
+	ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << shell.seen();
+	ASSERT_TRUE(shell.wait_for("\x1b[?1004h", 2)) << "back at the prompt: " << shell.seen();
+}
+
+TEST(UiPty, NoFocusHandlerNo1004AndAReportIsStillNeverTyped) {
+	const scratch_home home{kRc};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt)) << shell.seen();
+	shell.type("\x1b[O\x1b[Iecho x$((1 + 1))\r");
+	ASSERT_TRUE(shell.wait_for("x2")) << shell.seen();
+	ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << shell.seen();
+	EXPECT_EQ(shell.count_of("\x1b[?1004h"), 0u) << shell.seen();
+	EXPECT_EQ(shell.count_of("command not found"), 0u) << shell.seen();
+}
+
+TEST(UiPty, TheClipboardIsOsc52FramedAtThePromptAndAtOnceFromACommand) {
+	const scratch_home home{kRc};
+	home.write_config("init.lua",
+	                  "lesh.builtin('copy', function(argv)\n"
+	                  "  local text = argv[2] == 'big' and string.rep('x', 75001) or argv[2]\n"
+	                  "  return lesh.term.clipboard(text) and 0 or 1\n"
+	                  "end)\n"
+	                  "lesh.on('precmd', function() lesh.term.clipboard('from precmd') end)\n"
+	                  "lesh.on('focus', function() lesh.term.clipboard('at the prompt') end)\n");
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt)) << shell.seen();
+	// base64('from precmd')
+	ASSERT_TRUE(shell.wait_for("\x1b]52;c;ZnJvbSBwcmVjbWQ=\x1b\\")) << shell.seen();
+	shell.type("copy hello; echo status=$?\r");
+	ASSERT_TRUE(shell.wait_for("status=0")) << shell.seen();
+	const std::string wire = shell.seen();
+	const std::size_t copied = wire.find("\x1b]52;c;aGVsbG8=\x1b\\");
+	ASSERT_NE(copied, std::string::npos) << wire;
+	EXPECT_LT(copied, wire.find("status=0")) << "written before the command went on: " << wire;
+	shell.type("copy big; echo status=$?\r");
+	ASSERT_TRUE(shell.wait_for("status=1")) << "over the cap: " << shell.seen();
+	EXPECT_EQ(shell.count_of("eHh4eHh4eHh4eHh4"), 0u) << "nothing of it written";
+	// From a handler at the prompt: with the frame its run asked for.
+	ASSERT_TRUE(shell.wait_for(kPrompt, 3)) << shell.seen();
+	shell.type("\x1b[O");
+	ASSERT_TRUE(shell.wait_for("\x1b]52;c;YXQgdGhlIHByb21wdA==\x1b\\")) << shell.seen();
+}
+
+TEST(UiPty, ATerminalWithNo1004IsNotAskedAgain) {
+	const scratch_home home{kRc};
+	home.write_config("init.lua", kFocusInit);
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for("\x1b[?u\x1b[c")) << shell.seen();
+	ASSERT_TRUE(shell.wait_for(kPrompt)) << shell.seen();
+	ASSERT_TRUE(shell.wait_for("\x1b[?1004h")) << "unknown until it answers: " << shell.seen();
+	shell.type("\x1b[?1004;0$y\x1b[?62;22c");
+	shell.type("echo x$((1 + 1))\r");
+	ASSERT_TRUE(shell.wait_for("x2")) << shell.seen();
+	ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << shell.seen();
+	shell.type("echo y$((1 + 1))\r");
+	ASSERT_TRUE(shell.wait_for("y2")) << shell.seen();
+	ASSERT_TRUE(shell.wait_for(kPrompt, 3)) << shell.seen();
+	EXPECT_EQ(shell.count_of("\x1b[?1004h"), 1u) << shell.seen();
+}
+
+TEST(UiPty, TheLastFocusHandlerGoneTurns1004OffAtTheNextPrompt) {
+	const scratch_home home{kRc};
+	home.write_config("init.lua",
+	                  "local h = lesh.on('focus', function() end)\n"
+	                  "lesh.builtin('unfocus', function() h:close(); return 0 end)\n");
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt)) << shell.seen();
+	shell.type("echo x$((1 + 1))\r");
+	ASSERT_TRUE(shell.wait_for("x2")) << shell.seen();
+	ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << shell.seen();
+	EXPECT_EQ(shell.count_of("\x1b[?1004h"), 2u) << "on at each prompt: " << shell.seen();
+	shell.type("unfocus; echo y$((1 + 1))\r");
+	ASSERT_TRUE(shell.wait_for("y2")) << shell.seen();
+	ASSERT_TRUE(shell.wait_for(kPrompt, 3)) << shell.seen();
+	shell.type("echo z$((1 + 1))\r");
+	ASSERT_TRUE(shell.wait_for("z2")) << shell.seen();
+	ASSERT_TRUE(shell.wait_for(kPrompt, 4)) << shell.seen();
+	EXPECT_EQ(shell.count_of("\x1b[?1004h"), 2u) << "never again: " << shell.seen();
+}

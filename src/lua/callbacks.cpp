@@ -117,6 +117,11 @@ void seed_event_table(lua_State* L, std::uint32_t event, key_bindings& bindings)
 		push_color_scheme(L, 1);
 		raw_set_field(L, -2, "scheme");
 		break;
+	case LESH_HOOK_FOCUS:
+		lua_createtable(L, 0, 1);
+		lua_pushboolean(L, 1);
+		raw_set_field(L, -2, "focused");
+		break;
 	case LESH_HOOK_PREEXEC:
 		lua_createtable(L, 0, 1);
 		lua_pushliteral(L, "");
@@ -151,6 +156,10 @@ void refresh_event_table(lua_State* L, const lesh_hook_event& ev) {
 	case LESH_HOOK_COLOR_SCHEME:
 		push_color_scheme(L, ev.status);
 		raw_set_field(L, -2, "scheme");
+		break;
+	case LESH_HOOK_FOCUS:
+		lua_pushboolean(L, ev.status == 1 ? 1 : 0);
+		raw_set_field(L, -2, "focused");
 		break;
 	case LESH_HOOK_PREEXEC:
 		lua_pushlstring(L, ev.line != nullptr ? ev.line : "", ev.line_len);

@@ -16,6 +16,7 @@
 #include "leshper/decode.h"
 #include "leshper/terminal_replies.h"
 #include "substrate/terminal_host.h"
+#include "ui/clipboard.h"
 #include "ui/terminal_caps.h"
 #include "ui/terminal_modes.h"
 #include "ui/tty.h"
@@ -174,6 +175,94 @@ TEST(LeshperDecodeProbe, AColorSchemeReportOfNeitherIsNoise) {
 	EXPECT_TRUE(f.events.empty());
 	EXPECT_EQ(f.decoder.replies().color_scheme, 0u);
 	EXPECT_EQ(f.reports, 0u);
+}
+
+// FOCUS (mode 1004): xterm's `CSI I` and `CSI O`, exactly. Unasked - the
+// terminal sends them on a switch - and never typed, whether 1004 was asked
+// for or not.
+TEST(LeshperDecodeProbe, AFocusReportIsReadAskedOrNotAndNeverTyped) {
+	for (const bool asked : {true, false}) {
+		fed f{asked};
+		f.feed("\x1b[O");
+		EXPECT_TRUE(f.events.empty()) << asked;
+		EXPECT_EQ(f.decoder.replies().focus, 2u) << asked;
+		EXPECT_EQ(f.reports, report::focus) << asked;
+		f.reports = 0;
+		f.feed("\x1b[");
+		f.feed("I");
+		EXPECT_TRUE(f.events.empty()) << asked;
+		EXPECT_EQ(f.decoder.replies().focus, 1u) << asked;
+		EXPECT_EQ(f.reports, report::focus) << asked;
+	}
+}
+
+TEST(LeshperDecodeProbe, OnlyTheBareFormsAreFocusAndTheNextKeyIsAKey) {
+	fed f{false};
+	f.feed("\x1b[1I\x1b[2O");
+	EXPECT_TRUE(f.events.empty()) << "consumed, never typed";
+	EXPECT_EQ(f.decoder.replies().focus, 0u);
+	EXPECT_EQ(f.reports & report::focus, 0u);
+	f.feed("\x1b[Ix");
+	ASSERT_EQ(f.events.size(), 1u) << "the x";
+	EXPECT_EQ(f.decoder.replies().focus, 1u);
+}
+
+// ===========================================================================
+// OSC 52: the bytes, the cap, the gate
+// ===========================================================================
+
+std::string osc52_of(std::string_view text) {
+	std::string out(lesh::ui::osc52_size(text.size()), '?');
+	lesh::ui::encode_osc52(text, out.data());
+	return out;
+}
+
+std::string base64_of(std::string_view bytes) {
+	std::string out(lesh::ui::base64_size(bytes.size()), '?');
+	lesh::ui::encode_base64(bytes, out.data());
+	return out;
+}
+
+TEST(UiClipboard, Base64IsRfc4648sTestVectors) {
+	// RFC 4648 section 10.
+	EXPECT_EQ(base64_of(""), "");
+	EXPECT_EQ(base64_of("f"), "Zg==");
+	EXPECT_EQ(base64_of("fo"), "Zm8=");
+	EXPECT_EQ(base64_of("foo"), "Zm9v");
+	EXPECT_EQ(base64_of("foob"), "Zm9vYg==");
+	EXPECT_EQ(base64_of("fooba"), "Zm9vYmE=");
+	EXPECT_EQ(base64_of("foobar"), "Zm9vYmFy");
+	// NUL, the high bytes, and both 62 and 63 (`+`, `/`).
+	EXPECT_EQ(base64_of(std::string_view{"\x00\xff\xfe\xfb\xef\xbe", 6}), "AP/+++++");
+}
+
+TEST(UiClipboard, TheSequenceIsOsc52OnTheClipboardSelectionEndedBySt) {
+	EXPECT_EQ(osc52_of("hello"), "\x1b]52;c;aGVsbG8=\x1b\\");
+	EXPECT_EQ(osc52_of(""), "\x1b]52;c;\x1b\\");
+	EXPECT_EQ(osc52_of("t\xc3\xaftle \xe2\x9c\x93\n"), "\x1b]52;c;dMOvdGxlIOKckwo=\x1b\\");
+	EXPECT_EQ(lesh::ui::osc52_size(3), 7u + 4u + 2u);
+}
+
+TEST(UiClipboard, TheCapIsAHundredThousandEncodedBytes) {
+	EXPECT_EQ(lesh::ui::base64_size(lesh::ui::kClipboardLimit), 100'000u);
+	EXPECT_GT(lesh::ui::base64_size(lesh::ui::kClipboardLimit + 1), 100'000u);
+}
+
+TEST(UiClipboard, RefusedOnlyByATerminalThatSaidNoAndIsNotKnownToTakeIt) {
+	using lesh::ui::clipboard_refused;
+	EXPECT_FALSE(clipboard_refused(terminal_caps{})) << "unknown: try";
+	EXPECT_FALSE(clipboard_refused(caps_of(kGhosttyReplies))) << "DA1 52";
+	EXPECT_FALSE(clipboard_refused(caps_of(kFootReplies)));
+	EXPECT_TRUE(clipboard_refused(caps_of(kTmuxReplies))) << "tmux: DA1 without 52";
+	EXPECT_TRUE(clipboard_refused(caps_of("\x1b[?62;22c")));
+	// kitty, iTerm2 and WezTerm take OSC 52 and leave 52 out of DA1.
+	for (const terminal_host host : {terminal_host::kitty, terminal_host::iterm,
+	                                 terminal_host::wezterm, terminal_host::rex}) {
+		terminal_caps caps = caps_of("\x1b[?62;22c");
+		caps.host = host;
+		EXPECT_EQ(caps.clipboard, capability::no);
+		EXPECT_FALSE(clipboard_refused(caps)) << static_cast<int>(host);
+	}
 }
 
 // ===========================================================================
@@ -369,6 +458,23 @@ TEST(UiTerminalModes, ColorSchemeReportsAreAModeLikeTheOthers) {
 	EXPECT_EQ(modes.enter().view(), "\x1b[?2027h\x1b[?2031h\x1b[?2004h");
 	EXPECT_EQ(modes.set(terminal_mode::color_scheme_reports, false).view(), "\x1b[?2031l");
 	EXPECT_EQ(modes.restore().view(), "\x1b[?2027l\x1b[?2004l");
+}
+
+// Mode 1004 (#410) enters after the keypad and before 2027, leaves in the
+// reverse order, and costs nothing until wanted.
+TEST(UiTerminalModes, FocusReportingIsAModeInItsPlace) {
+	mode_stack modes;
+	(void)modes.set(terminal_mode::bracketed_paste, true);
+	(void)modes.set(terminal_mode::grapheme_clusters, true);
+	(void)modes.set(terminal_mode::application_keypad, true);
+	EXPECT_EQ(modes.enter().view(), "\x1b=\x1b[?2027h\x1b[?2004h");
+	EXPECT_EQ(modes.set(terminal_mode::focus_reporting, true).view(), "\x1b[?1004h")
+		<< "wanted with the prompt up: on at once";
+	EXPECT_EQ(modes.set(terminal_mode::focus_reporting, true).view(), "") << "once";
+	EXPECT_EQ(modes.leave().view(), "\x1b[?2027l\x1b[?1004l\x1b>\x1b[?2004l");
+	EXPECT_EQ(modes.enter().view(), "\x1b=\x1b[?1004h\x1b[?2027h\x1b[?2004h");
+	EXPECT_EQ(modes.set(terminal_mode::focus_reporting, false).view(), "\x1b[?1004l");
+	EXPECT_EQ(modes.restore().view(), "\x1b[?2027l\x1b>\x1b[?2004l");
 }
 
 TEST(UiTerminalModes, ThePromptGetsItsModesBackAndTheKittyPushIsNeverDoubled) {

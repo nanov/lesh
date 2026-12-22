@@ -78,6 +78,10 @@ inline constexpr unsigned probe = 1u << 5;
 // dark (1) or light (2), sent unasked while mode 2031 is set.
 // `terminal_replies::color_scheme` has it.
 inline constexpr unsigned color_scheme = 1u << 6;
+// `CSI I` / `CSI O` (#410): the terminal window gained or lost focus, sent
+// unasked while mode 1004 is set. Consumed whenever it comes, never typed.
+// `terminal_replies::focus` has it.
+inline constexpr unsigned focus = 1u << 7;
 } // namespace terminal_report
 
 // Shared with #259's key codes (`key_codes.cpp`), which fold a Ctrl chord the

@@ -674,6 +674,14 @@ size_t input_decoder::consume_csi(std::string_view rest, event_sink out) {
 		return consumed;
 	}
 
+	// FOCUS (#410), `CSI I` and `CSI O` exactly: no key ends in either, so
+	// taken whenever they come, mode 1004 asked for or not.
+	if ((final_byte == 'I' || final_byte == 'O') && parameters_end == 2 && at == 2) {
+		_replies.focus = final_byte == 'I' ? 1 : 2;
+		_reports |= terminal_report::focus;
+		return consumed;
+	}
+
 	if (final_byte == 'u') {
 		// The kitty keyboard protocol (#278). A legacy terminal never sends this
 		// form for a key, so it reaching here at all means the host pushed the

@@ -115,6 +115,13 @@ public:
 		(void)text;
 		return false;
 	}
+	// `lesh.term.clipboard`: OSC 52 with `text` for the system clipboard,
+	// where `write_osc` would put it. False when nothing was written: no
+	// terminal, too long, or a terminal that refuses (ui/clipboard.h).
+	virtual bool write_clipboard(std::string_view text) {
+		(void)text;
+		return false;
+	}
 	// A `lesh.on` subscription was made (`seq` is its place in the order), so
 	// the host can deliver what already happened (`term_caps`) or turn on what
 	// the event needs (mode 2031 for `color_scheme`).

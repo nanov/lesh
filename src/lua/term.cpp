@@ -255,6 +255,21 @@ int term_osc(lua_State* L) {
 	return 1;
 }
 
+// lesh.term.clipboard(text) -> boolean. Upvalue 1 is the key bindings. Any
+// bytes: base64 carries them. The host encodes, caps and gates.
+int term_clipboard(lua_State* L) {
+	auto& bindings = *static_cast<key_bindings*>(lua_touserdata(L, lua_upvalueindex(1)));
+	if (lua_type(L, 1) != LUA_TSTRING)
+		return luaL_error(L, "lesh.term.clipboard: text must be a string, not %s",
+		                  luaL_typename(L, 1));
+	std::size_t length = 0;
+	const char* const text = lua_tolstring(L, 1, &length);
+	binding_host* const host = bindings.host();
+	const bool written = host != nullptr && host->write_clipboard(std::string_view{text, length});
+	lua_pushboolean(L, written ? 1 : 0);
+	return 1;
+}
+
 void push_string(lua_State* L, std::string_view s) { lua_pushlstring(L, s.data(), s.size()); }
 
 } // namespace
@@ -317,12 +332,15 @@ void push_term(lua_State* L, key_bindings& bindings) {
 	if (lua_istable(L, -1))
 		return;
 	lua_pop(L, 1);
-	lua_createtable(L, 0, 2);
+	lua_createtable(L, 0, 3);
 	push_term_caps(L, bindings);
 	raw_set_field(L, -2, "caps");
 	lua_pushlightuserdata(L, &bindings);
 	lua_pushcclosure(L, term_osc, 1);
 	raw_set_field(L, -2, "osc");
+	lua_pushlightuserdata(L, &bindings);
+	lua_pushcclosure(L, term_clipboard, 1);
+	raw_set_field(L, -2, "clipboard");
 	lua_pushvalue(L, -1);
 	lua_setfield(L, LUA_REGISTRYINDEX, kTermKey);
 }

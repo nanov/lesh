@@ -138,6 +138,7 @@ int32_t lesh_alias_set(lesh_shell* shell, const char* const* names, const size_t
 #define LESH_HOOK_EXIT 3u    /* the shell is about to tear down */
 #define LESH_HOOK_TERM_CAPS 4u    /* the terminal answered the probe (#410) */
 #define LESH_HOOK_COLOR_SCHEME 5u /* the terminal switched light/dark (#410) */
+#define LESH_HOOK_FOCUS 6u        /* the terminal gained or lost focus (#410) */
 
 /* One event, BORROWED: every pointer is valid during the call only. Only the
  * fields the event names are set; the rest are zero.
@@ -147,6 +148,7 @@ int32_t lesh_alias_set(lesh_shell* shell, const char* const* names, const size_t
  *   exit     `status`: what the shell is about to exit with
  *   term_caps     nothing: the answer is the host's to read
  *   color_scheme  `status`: 1 dark, 2 light (DSR 997's own numbers)
+ *   focus         `status`: 1 focused (CSI I), 2 not (CSI O)
  * Frozen at birth, as every struct on this boundary: a new field is a new
  * verb's struct, never an appended one. */
 typedef struct lesh_hook_event {
