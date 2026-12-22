@@ -6,6 +6,7 @@
 #include "lua/key_bindings.h"
 #include "lua/reload.h"
 #include "lua/stdlib.h"
+#include "lua/term.h"
 #include "runtime/abi.h"
 
 extern "C" {
@@ -102,8 +103,20 @@ namespace {
 
 // The fields an event's table carries, set once at subscription so a refresh
 // only overwrites: a table that never grows never reallocates.
-void seed_event_table(lua_State* L, std::uint32_t event) {
+void seed_event_table(lua_State* L, std::uint32_t event, key_bindings& bindings) {
 	switch (event) {
+	case LESH_HOOK_TERM_CAPS:
+		// THE VIEW ITSELF (#410): live, so there is nothing to refresh.
+		push_term_caps(L, bindings);
+		break;
+	case LESH_HOOK_COLOR_SCHEME:
+		// The view pins `dark` and `light`, so a refresh finds them.
+		push_term_caps(L, bindings);
+		lua_pop(L, 1);
+		lua_createtable(L, 0, 1);
+		push_color_scheme(L, 1);
+		raw_set_field(L, -2, "scheme");
+		break;
 	case LESH_HOOK_PREEXEC:
 		lua_createtable(L, 0, 1);
 		lua_pushliteral(L, "");
@@ -133,6 +146,12 @@ void seed_event_table(lua_State* L, std::uint32_t event) {
 
 void refresh_event_table(lua_State* L, const lesh_hook_event& ev) {
 	switch (ev.event) {
+	case LESH_HOOK_TERM_CAPS:
+		break;
+	case LESH_HOOK_COLOR_SCHEME:
+		push_color_scheme(L, ev.status);
+		raw_set_field(L, -2, "scheme");
+		break;
 	case LESH_HOOK_PREEXEC:
 		lua_pushlstring(L, ev.line != nullptr ? ev.line : "", ev.line_len);
 		raw_set_field(L, -2, "line");
@@ -178,8 +197,12 @@ std::int32_t callbacks::add_hook(lua_State* L, std::uint32_t event, int fn_index
 	record.live = true;
 	lua_pushvalue(L, fn_index);
 	record.fn_ref = luaL_ref(L, LUA_REGISTRYINDEX);
-	seed_event_table(L, event);
+	seed_event_table(L, event, *_tasks);
 	record.event_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+	// The host delivers what already happened, or turns on what the event
+	// needs (#410).
+	if (binding_host* const host = _tasks->host(); host != nullptr)
+		host->hook_subscribed(event, record.seq);
 	if (journal* const j = reload_journal(); j != nullptr)
 		j->undo([this, id = record.id] { (void)remove_hook(id); });
 	return LESH_OK;

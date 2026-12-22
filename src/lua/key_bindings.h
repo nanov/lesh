@@ -65,6 +65,9 @@ typedef struct lesh_invocation lesh_invocation;
 namespace lesh::runtime {
 class shell_state;
 }
+namespace lesh::ui {
+struct terminal_caps;
+}
 
 namespace lesh::lua {
 
@@ -97,6 +100,28 @@ public:
 	// A binding suspended: a request is waiting in `take_request`. Called from
 	// inside the action, so the host only notes it.
 	virtual void binding_suspended() noexcept = 0;
+
+	// THE TERMINAL (#410), for `lesh.term`. Null caps is a host that probes
+	// nothing; the view then reads every field as unknown.
+	[[nodiscard]] virtual const ui::terminal_caps* terminal_caps() const noexcept {
+		return nullptr;
+	}
+	// `lesh.term.osc`: `ESC ] n ; text ST` written through the host's own
+	// output - with the next frame while the editor is on screen, at once
+	// otherwise. False when there is no terminal to write to. `text` is
+	// already checked.
+	virtual bool write_osc(std::uint32_t n, std::string_view text) {
+		(void)n;
+		(void)text;
+		return false;
+	}
+	// A `lesh.on` subscription was made (`seq` is its place in the order), so
+	// the host can deliver what already happened (`term_caps`) or turn on what
+	// the event needs (mode 2031 for `color_scheme`).
+	virtual void hook_subscribed(std::uint32_t event, std::size_t seq) noexcept {
+		(void)event;
+		(void)seq;
+	}
 };
 
 // WHERE A TASK CAME FROM: what a report and the duration warning name, and how

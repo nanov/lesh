@@ -1,5 +1,6 @@
 #include "ui/loop.h"
 #include "ui/terminal_integration.h"
+#include "runtime/abi.h"
 #include "leshtl/clock.h"
 
 #include "fiber/slot.h"
@@ -998,6 +999,10 @@ void event_loop::enter_read() {
 			if (_theme.wants_palette())
 				(void)_terminal.request_palette_query();
 		}
+		// MODE 2031 (#410) only while a `color_scheme` handler listens: one
+		// flag test otherwise, and nothing written.
+		(void)_terminal.set_mode(terminal_mode::color_scheme_reports,
+		                         _shell != nullptr && _shell->terminal_hooked(LESH_HOOK_COLOR_SCHEME));
 		const unsigned queried = _terminal.query_writes();
 		const bool asking = _terminal.request_keyboard_query();
 		_terminal.enter_raw();
@@ -1144,6 +1149,9 @@ int event_loop::poll_timeout_ms() const noexcept {
 		soonest = _picking ? _decoder.deadline() : std::nullopt;
 	// And a resume owed at the prompt is work for this turn.
 	if (_lua_resumes_owed != 0 && _phase == phase::editing && !_picking)
+		return 0;
+	// So is a terminal event owed (#410).
+	if (terminal_events_owed() && _phase == phase::editing && !_picking)
 		return 0;
 	// A LUA TASK ASLEEP (#261) wakes at the prompt only, like a timer; a job's
 	// callback owed is work for this turn there.
@@ -1501,6 +1509,9 @@ turn_result event_loop::turn(int timeout_ms) {
 	// NO RENDER WHILE A COMMAND RUNS (#208). The screen is the command's, the
 	// terminal is out of raw mode, and the frame that goes back up is the full
 	// repaint `resume_after_execution` asks for.
+	// THE TERMINAL'S EVENTS (#410), at the prompt and before its render.
+	if (terminal_events_owed() && _phase == phase::editing && !_picking && !_exiting)
+		deliver_terminal_events();
 	if (_needs_render && !_exiting && (_phase != phase::executing || _picking)) {
 		render();
 		result.rendered = true;
@@ -1690,9 +1701,22 @@ void event_loop::note_terminal_reports(unsigned reports) noexcept {
 	if ((reports & kProbeReports) != 0 && _terminal.query_writes() != 0) {
 		const terminal_host host = _caps.host;
 		const bool truecolor = _caps.truecolor;
+		const bool answered = _caps.answered;
 		_caps.absorb(_decoder.replies());
 		if (_shell != nullptr && (_caps.answered || host != _caps.host || truecolor != _caps.truecolor))
 			_shell->terminal_probed(_caps);
+		// `term_caps` (#410), once: the batch has just closed.
+		if (_caps.answered && !answered)
+			_term_caps_owed = true;
+	}
+	// A LIGHT/DARK SWITCH (#410), DSR 997: owed to `color_scheme` when it
+	// changed what the terminal said before.
+	if ((reports & leshper::terminal_report::color_scheme) != 0) {
+		const std::uint8_t scheme = _decoder.replies().color_scheme;
+		if (scheme != _caps.color_scheme) {
+			_caps.color_scheme = scheme;
+			_color_scheme_owed = true;
+		}
 	}
 	// THE ANSWER IS IN (#281): a Ctrl+Shift+letter binding init.lua made before
 	// it held its warning, and it is printed now if the answer is legacy - with
@@ -2795,6 +2819,11 @@ void event_loop::render() {
 		_out.append(_integration_owed);
 		_integration_owed.clear();
 	}
+	// `lesh.term.osc`'s (#410), inside the same bracket.
+	if (!_osc_owed.empty()) {
+		_out.append(_osc_owed);
+		_osc_owed.clear();
+	}
 	// A PROMPT THAT CHANGED IS PAINTED WHOLE when the marks are on (#405): a
 	// diff would rewrite prompt cells with the terminal in its input state,
 	// and the marks are written only among a repaint's cells. Async prompt
@@ -3316,7 +3345,10 @@ std::optional<std::int32_t> event_loop::accept_current_line() {
 	// THE COMMAND STARTS (#405), in the same write: OSC 133;C, the command
 	// as the title, the terminal's own cursor shape. A blank line runs
 	// nothing, so its prompt's D is bare.
-	_accept_bytes.assign(std::string_view{"\r\n"});
+	// An osc still waiting for a frame goes first (#410).
+	_accept_bytes.assign(_osc_owed);
+	_osc_owed.clear();
+	_accept_bytes.append(std::string_view{"\r\n"});
 	if (_integrate) {
 		const bool blank = std::all_of(_accepted.begin(), _accepted.end(), [](char c) {
 			return c == ' ' || c == '\t' || c == '\n';

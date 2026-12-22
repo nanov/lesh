@@ -53,7 +53,8 @@ enum class terminal_mode : std::uint8_t {
 	focus_reporting,     // ?1004
 	mouse,               // ?1000 with SGR encoding ?1006
 	grapheme_clusters,   // ?2027
-	alternate_screen,    // ?1049
+	color_scheme_reports, // ?2031: DSR 997 on a light/dark switch (#410)
+	alternate_screen,   // ?1049
 	bracketed_paste,     // ?2004 (#97's floor)
 	count,
 };
@@ -73,6 +74,7 @@ inline constexpr std::array<terminal_mode_bytes, kTerminalModeCount> kTerminalMo
 	{"\x1b[?1004h", "\x1b[?1004l"},
 	{"\x1b[?1000h\x1b[?1006h", "\x1b[?1006l\x1b[?1000l"},
 	{"\x1b[?2027h", "\x1b[?2027l"},
+	{"\x1b[?2031h", "\x1b[?2031l"},
 	{"\x1b[?1049h", "\x1b[?1049l"},
 	{"\x1b[?2004h", "\x1b[?2004l"},
 }};

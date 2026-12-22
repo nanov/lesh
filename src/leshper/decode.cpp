@@ -857,6 +857,14 @@ void input_decoder::note_report(std::string_view rest, unsigned char intermediat
 			_reports |= first == 2026 ? terminal_report::synchronized_output : terminal_report::probe;
 		}
 	}
+	else if (final_byte == 'n' && first == 997) {
+		// DSR 997 (#410): unambiguous - no key ends in `n` after `CSI ?` - so
+		// taken whenever it comes. Anything but 1 or 2 is noise.
+		if (second == 1 || second == 2) {
+			_replies.color_scheme = static_cast<std::uint8_t>(second);
+			_reports |= terminal_report::color_scheme;
+		}
+	}
 	else if (final_byte == 'R' && row > 0) {
 		// DECXCPR, `CSI ? row ; column R`: unambiguous, so taken whenever it
 		// comes - a late answer to a query the loop has stopped waiting for

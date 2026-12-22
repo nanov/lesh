@@ -563,8 +563,11 @@ private:
 	//
 	// `claim_last` is a forked `$( )` child's (#289): its last command may replace
 	// the child, as `( )`'s does. See claim_last_command.
+	//
+	// `whole` is zsh's `eval` (#398): the source is parsed in one piece before
+	// any of it runs, instead of one complete command at a time.
 	int run_source(std::string_view source, bool echo_as_read = false,
-	               std::string_view file = {}, bool claim_last = false);
+	               std::string_view file = {}, bool claim_last = false, bool whole = false);
 	// `eval`'s operand: run_source under zsh's `(eval)` name for a diagnostic.
 	// Out of line so the builtin dispatch that calls it carries no guard.
 	[[gnu::noinline]] int run_eval_builtin(std::string_view source);

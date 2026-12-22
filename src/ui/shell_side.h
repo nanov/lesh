@@ -84,6 +84,20 @@ public:
 	// context (#433). Called from the loop's turn, at most a few times a
 	// session; the default ignores it, as every fake in the loop's tests does.
 	virtual void terminal_probed(const terminal_caps& caps) { (void)caps; }
+
+	// THE TERMINAL'S EVENTS (#410): `LESH_HOOK_TERM_CAPS` once the probe has
+	// answered, `LESH_HOOK_COLOR_SCHEME` (status 1 dark, 2 light) on a DSR 997.
+	// `terminal_hooked` is the whole cost when nobody listens; `terminal_event`
+	// runs the subscribers, at the prompt, between two turns' keys. Both
+	// default to nobody, as every fake in the loop's tests has.
+	[[nodiscard]] virtual bool terminal_hooked(std::uint32_t event) const {
+		(void)event;
+		return false;
+	}
+	virtual void terminal_event(std::uint32_t event, std::int32_t status) {
+		(void)event;
+		(void)status;
+	}
 };
 
 } // namespace lesh::ui
