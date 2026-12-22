@@ -22,6 +22,7 @@
 #include "spec/command_spec.h"
 #include "leshtl/heap.h"
 #include "leshtl/small_string.h"
+#include "leshtl/name_table.h"
 #include "leshtl/vector.h"
 
 #include <cstddef>
@@ -57,6 +58,21 @@ struct complete_abi {
 	// escape hatches, with `userdata`. Removed as `set` removes.
 	void (*set_spec)(void* registry, std::string_view name, const spec::owner_hooks* hooks,
 	                 void* userdata) = nullptr;
+	// Registers a LUA BUILTIN'S spec for `name` (#422), in the registry's
+	// builtin slot: asked after a user provider of the name and before the
+	// shipped core, and the one the highlighter checks a line against. Null
+	// `hooks` removes it.
+	void (*set_builtin_spec)(void* registry, std::string_view name, const spec::owner_hooks* hooks,
+	                         void* userdata) = nullptr;
+};
+
+// A builtin spec's flags (#422).
+enum : std::uint8_t {
+	// `--help` is the builtin's own word: no help is generated.
+	builtin_spec_no_help = 1u << 0,
+	// Declared on a `lesh.lazy` line: kept when the module it loads registers
+	// the builtin without a spec of its own.
+	builtin_spec_lazy = 1u << 1,
 };
 
 class completion_providers {
@@ -89,6 +105,28 @@ public:
 
 	struct record;
 
+	// A LUA BUILTIN'S SPEC (#422): the table at `table_index` (0: none), kept
+	// as it is and compiled on its first use - a call, a `--help`, a Tab, a
+	// highlight. Works with no registry attached: a script validates too. No
+	// table removes the name's spec, except one a `lesh.lazy` line declared
+	// (`builtin_spec_lazy`) when this registration is not from one. Raises
+	// nothing.
+	void set_builtin_spec(lua_State* L, std::string_view name, int table_index,
+	                      std::string_view usage, std::uint8_t flags, std::string_view file,
+	                      std::uint32_t line);
+	// Whether any builtin has a spec: one load, so a builtin without one pays
+	// nothing more.
+	[[nodiscard]] bool has_builtin_specs() const noexcept { return _builtin_live != 0; }
+	// The live builtin spec record of `name`, or null.
+	[[nodiscard]] record* builtin_record(std::string_view name) const noexcept;
+	// Its compiled spec - compiled now if it was not - or null when it cannot
+	// be (reported once). `expand` builds deferred node `node` of `spec` and
+	// answers the spec that holds it.
+	const spec::command_spec* resolve(record& one);
+	const spec::command_spec* expand(record& one, const spec::command_spec& spec, spec::index node);
+	[[nodiscard]] static std::string_view usage(const record& one) noexcept;
+	[[nodiscard]] static std::uint8_t flags(const record& one) noexcept;
+
 private:
 	static bool on_complete(void* call, void* record);
 	static const spec::command_spec* on_resolve(void* record);
@@ -103,6 +141,8 @@ private:
 	bool call_function(record& one, int fn_ref, void* call, const spec::position* at = nullptr);
 	void report(record& one, const char* message);
 	void publish(record& one) const noexcept;
+	// Every live registration out of the attached registry.
+	void unpublish_all() noexcept;
 	void forget_compiled(record& one) noexcept;
 	[[nodiscard]] record* find(std::string_view name) const noexcept;
 
@@ -117,6 +157,12 @@ private:
 	key_bindings* _tasks;
 	const complete_abi* _abi = nullptr;
 	tl::vector<tl::unique<record>> _records;
+	// The builtins' specs (#422), one per name, apart from the providers: a
+	// name may have both, and the user's provider answers its Tab first.
+	tl::vector<tl::unique<record>> _builtin_specs;
+	// By name, for the check before every call: one hash, not a scan.
+	tl::name_table<record*> _builtin_index;
+	std::size_t _builtin_live = 0;
 };
 
 } // namespace lesh::lua

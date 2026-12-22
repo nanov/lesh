@@ -82,6 +82,9 @@ inline constexpr theme_entry default_theme[] = {
 	{"redirect.target", style{color::of_index(4)}},
 	// The undercurl separates "cannot parse" from "cannot find" (#97).
 	{"error.syntax", style{color::of_index(1), color::of_default(), attribute::undercurl}},
+	// A Lua builtin's argument its spec refuses (#422): red like a command
+	// that cannot be found, underlined, since the line still parses.
+	{"error.argument", style{color::of_index(1), color::of_default(), attribute::underline}},
 	// #133's: unobtrusive, zsh-autosuggestions' `fg=8` and fish's `brblack`.
 	// `ui.ghost` links here, so the generic name and today's both work.
 	{"suggestion", style{color::of_index(8)}, "mix(fg,bg,0.55)"},

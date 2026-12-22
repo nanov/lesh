@@ -33,6 +33,7 @@
 #include "leshtl/small_string.h"
 #include "leshtl/vector.h"
 
+#include <cstddef>
 #include <cstdint>
 #include "leshtl/heap.h"
 #include <string_view>
@@ -126,11 +127,25 @@ public:
 	// `lesh.in_subshell()` reads it.
 	[[nodiscard]] const lesh_builtin_context* builtin_context() const noexcept { return _context; }
 
-	// `lesh.api.builtin_register(name, fn, file, line)`. `generation` names
-	// this registration for the handle (#316): a later one of the name moves it.
+	// `lesh.api.builtin_register(name, fn, file, line, spec, usage, flags)`.
+	// `generation` names this registration for the handle (#316): a later one
+	// of the name moves it. `spec_index` the builtin's spec table (#422), 0 for
+	// none; `usage` and `flags` (`builtin_spec_*`) go with it.
 	std::int32_t add_builtin(lua_State* L, std::string_view name, int fn_index,
 	                         std::string_view file, std::uint32_t line,
-	                         std::uint32_t& generation) noexcept;
+	                         std::uint32_t& generation, int spec_index = 0,
+	                         std::string_view usage = {}, std::uint8_t flags = 0) noexcept;
+
+	// THE SPEC'S GATE (#422), before a Lua builtin runs - its own trampoline's
+	// and a `lesh.lazy` placeholder's, which answers without loading its module:
+	// `--help` is written to fd 1 and answers 0, a word the spec refuses is
+	// reported on fd 2 and answers 2. -1: run it. A builtin with no spec pays
+	// one load.
+	std::int32_t spec_gate(const lesh_builtin_context* ctx, char** argv);
+	// `help NAME`'s writer for a Lua builtin (`lesh_builtin_set_help`): the
+	// spec's help, or LESH_ERR_NOTFOUND for a builtin with none.
+	static std::int32_t on_help(const lesh_builtin_context* ctx, const char* name, std::size_t name_len,
+	                            void* self);
 	// A builtin handle's `close` (#316): unregisters `name` if `generation` is
 	// still its registration, so a shipped builtin it replaced comes back.
 	// LESH_ERR_NOTFOUND otherwise, having changed nothing.
@@ -165,6 +180,9 @@ private:
 	void compact_hooks();
 	void report_once(bool& reported, std::uint64_t& errors, lua_State* L);
 	void push_argv(char** argv);
+	// The parsed view a spec'd builtin's `run` gets as its second argument
+	// (#422), refilled in place: false when the spec could not be read again.
+	bool push_opts(const char* const* argv);
 
 	lua_State* _L;
 	lua_State* _lane = nullptr;
@@ -173,6 +191,8 @@ private:
 	// the argv tables by nesting depth.
 	int _builtins_ref = -2;
 	int _argv_tables_ref = -2;
+	// The parsed views by nesting depth (#422): `{ path, options, operands }`.
+	int _opts_tables_ref = -2;
 	tl::vector<std::uint32_t> _argv_lengths;
 	std::uint32_t _builtin_depth = 0;
 	// The running Lua builtin's context (#433), null outside one.

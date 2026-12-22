@@ -343,6 +343,18 @@ int32_t lesh_builtin_register(lesh_shell* shell, const char* name, size_t name_l
  * back. LESH_ERR_NOTFOUND when the name was not registered here. */
 int32_t lesh_builtin_unregister(lesh_shell* shell, const char* name, size_t name_len);
 
+/* What `help NAME` writes for a registered builtin (#422): its help, through
+ * `ctx->write`, and LESH_OK - or LESH_ERR_NOTFOUND when it has none, and
+ * `help` writes the bare `usage: NAME`. */
+typedef int32_t (*lesh_builtin_help_fn)(const lesh_builtin_context* ctx, const char* name,
+                                        size_t name_len, void* userdata);
+
+/* Sets the help writer of the builtin registered under `name`; null clears it.
+ * A registration of the name clears it too. LESH_ERR_NOTFOUND when this verb's
+ * table has no such name. */
+int32_t lesh_builtin_set_help(lesh_shell* shell, const char* name, size_t name_len,
+                              lesh_builtin_help_fn fn, void* userdata);
+
 /* What `lesh_builtin_register` registered under `name` (#277's reload): its
  * function and userdata, copied out, so a binder that replaced the row can put
  * it back. LESH_ERR_NOTFOUND when this verb registered nothing of that name - a

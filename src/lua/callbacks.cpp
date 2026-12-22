@@ -4,7 +4,9 @@
 
 #include "lua/jobs.h"
 #include "lua/key_bindings.h"
+#include "lua/providers.h"
 #include "lua/reload.h"
+#include "spec/check.h"
 #include "lua/stdlib.h"
 #include "lua/term.h"
 #include "runtime/abi.h"
@@ -68,6 +70,8 @@ callbacks::callbacks(lua_State* L, lesh_shell* shell, key_bindings& tasks) noexc
 	_builtins_ref = luaL_ref(L, LUA_REGISTRYINDEX);
 	lua_newtable(L);
 	_argv_tables_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+	lua_newtable(L);
+	_opts_tables_ref = luaL_ref(L, LUA_REGISTRYINDEX);
 }
 
 callbacks::~callbacks() {
@@ -343,6 +347,10 @@ std::int32_t callbacks::remove_builtin(std::string_view name, std::uint32_t gene
 	if (j != nullptr)
 		remember_builtin(*j, _shell, name);
 	(void)lesh_builtin_unregister(_shell, name.data(), name.size());
+	// Its spec goes with it, whoever declared it: a removal flagged as a lazy
+	// line's takes a lazy line's spec too.
+	if (_providers != nullptr)
+		_providers->set_builtin_spec(_L, name, 0, {}, builtin_spec_lazy, {}, 0);
 	// The function stays in the dispatch table until it is registered again:
 	// nothing calls a name the shell no longer has.
 	found->live = false;
@@ -391,7 +399,8 @@ std::uint64_t callbacks::hook_errors(std::uint64_t id) const noexcept {
 
 std::int32_t callbacks::add_builtin(lua_State* L, std::string_view name, int fn_index,
                                     std::string_view file, std::uint32_t line,
-                                    std::uint32_t& generation) noexcept {
+                                    std::uint32_t& generation, int spec_index,
+                                    std::string_view usage, std::uint8_t flags) noexcept {
 	const no_raise phase_two;
 	journal* const j = reload_journal();
 	if (j != nullptr)
@@ -399,6 +408,10 @@ std::int32_t callbacks::add_builtin(lua_State* L, std::string_view name, int fn_
 	const std::int32_t rc = lesh_builtin_register(_shell, name.data(), name.size(), &on_builtin, this);
 	if (rc != LESH_OK)
 		return rc;
+	(void)lesh_builtin_set_help(_shell, name.data(), name.size(), &on_help, this);
+	// ITS SPEC (#422), kept as a table until something needs it compiled.
+	if (_providers != nullptr)
+		_providers->set_builtin_spec(L, name, spec_index, usage, flags, file, line);
 	lua_rawgeti(L, LUA_REGISTRYINDEX, _builtins_ref);
 	lua_pushlstring(L, name.data(), name.size());
 	// A RELOAD (#277) keeps the function the name dispatched to, to put back.
@@ -480,11 +493,197 @@ void callbacks::push_argv(char** argv) {
 	_argv_lengths[depth] = n;
 }
 
+// --- a builtin's spec (#422) ---------------------------------------------------------
+
+namespace {
+
+// Where a builtin writes: the shell's descriptor through its context, which
+// knows a capture, or straight to the descriptor without one.
+void write_to(const lesh_builtin_context* ctx, int fd, std::string_view text) {
+	if (ctx != nullptr && ctx->write != nullptr) {
+		(void)ctx->write(ctx, fd, text.data(), text.size());
+		return;
+	}
+	std::FILE* const stream = fd == 1 ? stdout : stderr;
+	std::fwrite(text.data(), 1, text.size(), stream);
+	std::fflush(stream);
+}
+
+// `t`'s every key gone, in place: a table that is refilled keeps its size.
+void clear_table(lua_State* L, int t) {
+	lua_pushnil(L);
+	while (lua_next(L, t) != 0) {
+		lua_pop(L, 1);
+		lua_pushvalue(L, -1);
+		lua_pushnil(L);
+		lua_rawset(L, t);
+	}
+}
+
+// The checked line into `{ path, options, operands }` (#422), the three tables
+// at `path`, `options` and `operands`.
+class opts_filler final : public spec::check_visitor {
+public:
+	opts_filler(lua_State* L, const spec::command_spec& spec, int path, int options, int operands)
+		: L(L), _spec(spec), _path(path), _options(options), _operands(operands) {}
+
+	void subcommand(spec::index node) override {
+		const std::string_view name = _spec.view(_spec.at(node).name);
+		lua_pushlstring(L, name.data(), name.size());
+		lua_rawseti(L, _path, ++_path_n);
+	}
+
+	void option(spec::index o, std::string_view value, bool has_value) override {
+		const std::string_view key = spec::option_key(_spec, o);
+		const bool repeatable = (_spec.option_at(o).flags & spec::option_repeatable) != 0;
+		lua_pushlstring(L, key.data(), key.size());
+		if (!repeatable) {
+			// A flag is true, a value its string; the last one given wins.
+			if (has_value)
+				lua_pushlstring(L, value.data(), value.size());
+			else
+				lua_pushboolean(L, 1);
+			lua_rawset(L, _options);
+			return;
+		}
+		lua_pushvalue(L, -1);
+		lua_rawget(L, _options);
+		if (!has_value) {
+			// A repeatable flag counts: `-vvv` is 3.
+			const lua_Integer was = lua_type(L, -1) == LUA_TNUMBER ? lua_tointeger(L, -1) : 0;
+			lua_pop(L, 1);
+			lua_pushinteger(L, was + 1);
+			lua_rawset(L, _options);
+			return;
+		}
+		// A repeatable value is a list of them, in order.
+		if (lua_type(L, -1) != LUA_TTABLE) {
+			lua_pop(L, 1);
+			lua_createtable(L, 2, 0);
+			lua_pushvalue(L, -2);
+			lua_pushvalue(L, -2);
+			lua_rawset(L, _options);
+		}
+		lua_pushlstring(L, value.data(), value.size());
+		lua_rawseti(L, -2, static_cast<int>(lua_objlen(L, -2)) + 1);
+		lua_pop(L, 2);
+	}
+
+	void operand(std::string_view word, spec::index, std::uint32_t) override {
+		lua_pushlstring(L, word.data(), word.size());
+		lua_rawseti(L, _operands, ++_operands_n);
+	}
+
+private:
+	lua_State* L;
+	const spec::command_spec& _spec;
+	int _path;
+	int _options;
+	int _operands;
+	int _path_n = 0;
+	int _operands_n = 0;
+};
+
+// How many deferred subtrees one check may build: one per subcommand word.
+constexpr int kExpansions = 64;
+
+} // namespace
+
+std::int32_t callbacks::spec_gate(const lesh_builtin_context* ctx, char** argv) {
+	// NO SPEC, ONE LOAD: nothing below runs for a builtin without one.
+	if (_providers == nullptr || !_providers->has_builtin_specs() || argv == nullptr || argv[0] == nullptr)
+		return -1;
+	completion_providers::record* const one = _providers->builtin_record(argv[0]);
+	if (one == nullptr)
+		return -1;
+	const spec::command_spec* spec = _providers->resolve(*one);
+	const spec::word_list words = spec::argv_words(argv);
+	const std::uint32_t flags =
+		(completion_providers::flags(*one) & builtin_spec_no_help) != 0 ? spec::check_no_help : 0;
+	spec::check_result verdict;
+	for (int round = 0; spec != nullptr; ++round) {
+		verdict = spec::check(*spec, words, nullptr, flags);
+		if (verdict.what != spec::check_result::problem::deferred)
+			break;
+		spec = round < kExpansions ? _providers->expand(*one, *spec, verdict.node) : nullptr;
+	}
+	// A spec that cannot be compiled was reported once; the builtin runs.
+	if (spec == nullptr || verdict.ok())
+		return -1;
+	tl::small_string text;
+	if (verdict.what == spec::check_result::problem::help) {
+		spec::write_help(*spec, verdict.node, completion_providers::usage(*one), text);
+		write_to(ctx, 1, text);
+		return 0;
+	}
+	spec::describe(*spec, words, verdict, text);
+	text.push_back('\n');
+	write_to(ctx, 2, text);
+	return 2;
+}
+
+bool callbacks::push_opts(const char* const* argv) {
+	lua_State* const L = _lane;
+	completion_providers::record* const one = _providers->builtin_record(argv[0]);
+	const spec::command_spec* const spec = one == nullptr ? nullptr : _providers->resolve(*one);
+	if (spec == nullptr)
+		return false;
+	// One table per nesting depth, as argv's, with its three made once.
+	const std::uint32_t depth = _builtin_depth;
+	lua_rawgeti(L, LUA_REGISTRYINDEX, _opts_tables_ref);
+	lua_rawgeti(L, -1, static_cast<int>(depth) + 1);
+	if (lua_isnil(L, -1)) {
+		lua_pop(L, 1);
+		lua_createtable(L, 0, 3);
+		for (const char* field : {"path", "options", "operands"}) {
+			lua_newtable(L);
+			raw_set_field(L, -2, field);
+		}
+		lua_pushvalue(L, -1);
+		lua_rawseti(L, -3, static_cast<int>(depth) + 1);
+	}
+	lua_remove(L, -2);
+	const int opts = lua_gettop(L);
+	raw_get_field(L, opts, "path");
+	raw_get_field(L, opts, "options");
+	raw_get_field(L, opts, "operands");
+	const int path = opts + 1;
+	for (int t = path; t <= opts + 3; ++t)
+		clear_table(L, t);
+	opts_filler fill{L, *spec, path, path + 1, path + 2};
+	const std::uint32_t flags =
+		(completion_providers::flags(*one) & builtin_spec_no_help) != 0 ? spec::check_no_help : 0;
+	(void)spec::check(*spec, spec::argv_words(argv), &fill, flags);
+	lua_settop(L, opts);
+	return true;
+}
+
+std::int32_t callbacks::on_help(const lesh_builtin_context* ctx, const char* name, std::size_t name_len,
+                                void* self_) {
+	callbacks& self = *static_cast<callbacks*>(self_);
+	if (self._providers == nullptr || name == nullptr)
+		return LESH_ERR_NOTFOUND;
+	completion_providers::record* const one = self._providers->builtin_record({name, name_len});
+	if (one == nullptr || (completion_providers::flags(*one) & builtin_spec_no_help) != 0)
+		return LESH_ERR_NOTFOUND;
+	const spec::command_spec* const spec = self._providers->resolve(*one);
+	if (spec == nullptr)
+		return LESH_ERR_NOTFOUND;
+	tl::small_string text;
+	spec::write_help(*spec, 0, completion_providers::usage(*one), text);
+	write_to(ctx, 1, text);
+	return LESH_OK;
+}
+
 std::int32_t callbacks::on_builtin(const lesh_builtin_context* ctx, char** argv, void* self_) {
 	callbacks& self = *static_cast<callbacks*>(self_);
 	lua_State* const L = self._lane;
 	if (argv == nullptr || argv[0] == nullptr)
 		return 2;
+	// THE SPEC FIRST (#422): `--help`, or a word it refuses, and `run` is not
+	// called at all.
+	if (const std::int32_t gated = self.spec_gate(ctx, argv); gated >= 0)
+		return gated;
 	// THE CALL'S CONTEXT (#433): what `lesh.in_subshell()` reads, and inside
 	// an in-process `$( )` where `print` and `io.write` go - the capture.
 	const lesh_builtin_context* const outer_context = self._context;
@@ -506,12 +705,16 @@ std::int32_t callbacks::on_builtin(const lesh_builtin_context* ctx, char** argv,
 		return 127;
 	}
 	self.push_argv(argv);
+	// A spec'd builtin's `run(argv, opts)`: the parsed view, for it alone.
+	int args = 1;
+	if (self._providers != nullptr && self._providers->has_builtin_specs() && self.push_opts(argv))
+		args = 2;
 	++self._builtin_depth;
 	const std::uint64_t scope = self._tasks->new_scope();
 	int rc = 0;
 	{
 		const entered in{*self._tasks, entry::builtin, scope};
-		rc = protected_call(L, 1, 1);
+		rc = protected_call(L, args, 1);
 	}
 	if (self._jobs != nullptr)
 		self._jobs->end_scope(scope);

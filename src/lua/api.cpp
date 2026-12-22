@@ -2111,14 +2111,39 @@ int api_builtin_register(lua_State* L) {
 	const std::string_view file = file_at(L, 3, line);
 	if (check_counts* const counts = check_of(L); counts != nullptr)
 		++counts->builtins;
+	// The spec (#422): a table, its usage line and its flags, all checked by
+	// the prelude.
+	const int spec = lua_type(L, 5) == LUA_TTABLE ? 5 : 0;
+	size_t usage_n = 0;
+	const char* const usage = lua_type(L, 6) == LUA_TSTRING ? lua_tolstring(L, 6, &usage_n) : "";
+	const auto flags = static_cast<std::uint8_t>(lua_tointeger(L, 7));
 	uint32_t generation = 0;
-	const int32_t rc = callbacks_of(L).add_builtin(L, std::string_view{name, n}, 2, file, line, generation);
+	const int32_t rc = callbacks_of(L).add_builtin(L, std::string_view{name, n}, 2, file, line, generation,
+	                                               spec, std::string_view{usage, usage_n}, flags);
 	if (rc == LESH_ERR_INVAL)
 		luaL_error(L, "lesh.api.builtin_register: %s: not a command name", name);
 	if (rc != LESH_OK)
 		return push_failure(L, rc);
 	lua_pushinteger(L, generation);
 	return 1;
+}
+
+// `builtin_spec(name, spec, usage, flags, file, line)` (#422): a spec for a
+// command a `lesh.lazy` line declared, kept until its first use. Raises nothing
+// past the name.
+int api_builtin_spec(lua_State* L) {
+	size_t n = 0;
+	const char* const name = check_name(L, "builtin_spec", n);
+	luaL_checktype(L, 2, LUA_TTABLE);
+	size_t usage_n = 0;
+	const char* const usage = lua_type(L, 3) == LUA_TSTRING ? lua_tolstring(L, 3, &usage_n) : "";
+	const auto flags = static_cast<std::uint8_t>(lua_tointeger(L, 4));
+	uint32_t line = 0;
+	const std::string_view file = file_at(L, 5, line);
+	if (completion_providers* const owner = callbacks_of(L).providers(); owner != nullptr)
+		owner->set_builtin_spec(L, std::string_view{name, n}, 2, std::string_view{usage, usage_n},
+		                        flags, file, line);
+	return 0;
 }
 
 // `complete_provider(name, fn_or_spec, file, line) -> generation`, or `nil,
@@ -2605,6 +2630,7 @@ constexpr luaL_Reg kVerbs[] = {
 	{"hook_add", api_hook_add},
 	{"hook_remove", api_hook_remove},
 	{"builtin_register", api_builtin_register},
+	{"builtin_spec", api_builtin_spec},
 	{"complete_provider", api_complete_provider},
 	{"handle_close", api_handle_close},
 	{"handle_alive", api_handle_alive},

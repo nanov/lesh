@@ -296,6 +296,8 @@ set_source_files_properties(src/substrate/lazy_symbol.c PROPERTIES COMPILE_OPTIO
 # image format (#407 phase 4) is bytes in, bytes out; the file it lives in is
 # lesh_ui's (src/ui/spec_cache).
 add_library(lesh_spec STATIC
+	src/spec/check.cpp
+	src/spec/check.h
 	src/spec/command_spec.cpp
 	src/spec/command_spec.h
 	src/spec/spec_image.cpp
@@ -984,6 +986,7 @@ add_executable(lesh_tests
 	tests/unit/leshper_replay_tests.cpp
 	tests/unit/log_tests.cpp
 	tests/unit/lua_tests.cpp
+	tests/unit/lua_builtin_spec_tests.cpp
 	tests/unit/lua_hooks_tests.cpp
 	tests/unit/lua_term_tests.cpp
 	tests/unit/lua_keys_tests.cpp

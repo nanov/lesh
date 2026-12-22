@@ -9,6 +9,7 @@
 #include "lua/check.h"
 #include "lua/jobs.h"
 #include "lua/key_bindings.h"
+#include "lua/providers.h"
 #include "lua/reload.h"
 #include "lua/runtime.h"
 #include "runtime/abi.h"
@@ -267,6 +268,9 @@ int lazy::add(lua_State* L, std::string_view module) noexcept {
 			return 1;   // the name, still on the stack
 		}
 		lua_pop(L, 1);
+		// `help NAME` reads a spec the lazy line declared (#422) without the load.
+		(void)lesh_builtin_set_help(shell, c->name.data(), c->name.size(), &callbacks::on_help,
+		                            &_callbacks);
 		c->registered = true;
 		s.commands.push_back(std::move(c));
 	}
@@ -450,6 +454,9 @@ void lazy::settle(spec& s) {
 		// otherwise the placeholder goes, and the name means whatever else it
 		// means - a function the module defined, an alias, a program.
 		put_back(shell, *c);
+		// A spec the lazy line declared (#422) stays only for a Lua builtin.
+		if (!_callbacks.has_builtin(c->name) && _callbacks.providers() != nullptr)
+			_callbacks.providers()->set_builtin_spec(_lane, c->name, 0, {}, builtin_spec_lazy, {}, 0);
 	}
 }
 
@@ -496,10 +503,15 @@ std::int32_t lazy::on_key(lesh_editor* editor, const lesh_invocation* how, void*
 	return lesh_action_invoke(editor, target.c_str(), how);
 }
 
-std::int32_t lazy::on_command(const lesh_builtin_context*, char** argv, void* trigger) {
+std::int32_t lazy::on_command(const lesh_builtin_context* ctx, char** argv, void* trigger) {
 	auto& c = *static_cast<command_trigger*>(trigger);
 	spec& s = *c.owner;
 	lazy& self = *s.self;
+	// A SPEC ON THE LAZY LINE (#422) answers `--help` and refuses a bad word
+	// with the module still unloaded.
+	if (s.at == spec::phase::waiting)
+		if (const std::int32_t gated = self._callbacks.spec_gate(ctx, argv); gated >= 0)
+			return gated;
 	self.load(s);
 	// A command that fired while its own module was loading - the module ran
 	// it at load time - has nothing to hand on to yet.

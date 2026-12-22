@@ -146,11 +146,22 @@ public:
 			const std::string_view key = lua_type(L, -2) == LUA_TSTRING ? string_at(L, -2) : std::string_view{};
 			lua_pop(L, 1);
 			if (key != "options" && key != "commands" && key != "args" && key != "positional"
-			    && (root || key != "desc")) {
+			    && key != "desc") {
 				lua_pop(L, 1);
-				return root ? fail_field(key, "options, commands, args, positional")
-				            : fail_field(key, "desc, options, commands, args, positional");
+				return fail_field(key, "desc, options, commands, args, positional");
 			}
+		}
+		// The command's own description (#422): a subcommand's is read where
+		// its node is made.
+		if (root) {
+			raw_field(L, t, "desc");
+			if (!lua_isnil(L, -1) && lua_type(L, -1) != LUA_TSTRING) {
+				lua_pop(L, 1);
+				return fail("desc must be a string");
+			}
+			if (!lua_isnil(L, -1))
+				b.describe(at, string_at(L, -1));
+			lua_pop(L, 1);
 		}
 
 		const option_id first_option = static_cast<option_id>(b.option_count());

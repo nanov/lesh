@@ -380,6 +380,15 @@ int32_t lesh_builtin_unregister(lesh_shell* shell, const char* name, size_t name
 	                                                                      : LESH_ERR_NOTFOUND;
 }
 
+int32_t lesh_builtin_set_help(lesh_shell* shell, const char* name, size_t name_len,
+                              lesh_builtin_help_fn fn, void* userdata) {
+	++g_crossings;
+	if (shell == nullptr || (name == nullptr && name_len != 0))
+		return LESH_ERR_INVAL;
+	return state_of(shell).set_extension_help(view(name, name_len), fn, userdata) ? LESH_OK
+	                                                                              : LESH_ERR_NOTFOUND;
+}
+
 int32_t lesh_builtin_lookup(lesh_shell* shell, const char* name, size_t name_len,
                             lesh_builtin_fn* fn_out, void** userdata_out) {
 	++g_crossings;

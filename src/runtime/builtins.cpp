@@ -4508,6 +4508,10 @@ builtin_result builtin_help(shell_state& state, char** argv) {
 		if (found != nullptr) {
 			if (found->usage != nullptr) {
 				found->usage(out);
+			} else if (found->abi_help != nullptr
+			           && found->abi_help(&state.builtin_context_for_call(), name.data(), name.size(),
+			                              found->help_userdata) == LESH_OK) {
+				// A registered builtin's own help (#422): a Lua builtin's spec.
 			} else {
 				out("usage: ");
 				out(name);
@@ -4679,6 +4683,8 @@ std::int32_t shell_state::add_extension_builtin(std::string_view name, lesh_buil
 		if (mine.name == name) {
 			mine.abi_fn = fn;
 			mine.userdata = userdata;
+			mine.abi_help = nullptr;
+			mine.help_userdata = nullptr;
 			merge_extension_builtins();
 			return LESH_OK;
 		}
@@ -4703,6 +4709,17 @@ bool shell_state::remove_extension_builtin(std::string_view name) {
 		merge_extension_builtins();
 		return true;
 	}
+	return false;
+}
+
+bool shell_state::set_extension_help(std::string_view name, lesh_builtin_help_fn fn, void* userdata) {
+	for (extension_builtin& mine : _registered_builtins)
+		if (mine.name == name) {
+			mine.abi_help = fn;
+			mine.help_userdata = fn == nullptr ? nullptr : userdata;
+			merge_extension_builtins();
+			return true;
+		}
 	return false;
 }
 

@@ -73,6 +73,23 @@ void provider_registry::set_user_spec(std::string_view name, const spec::owner_h
 		_entries[name].user = slot;
 }
 
+void provider_registry::set_builtin_spec(std::string_view name, const spec::owner_hooks* hooks,
+                                         void* userdata) {
+	if (hooks == nullptr) {
+		if (entry* found = _entries.find(name); found != nullptr)
+			found->builtin = user_slot{};
+		return;
+	}
+	_entries[name].builtin = user_slot{nullptr, hooks, userdata};
+}
+
+const spec::command_spec* provider_registry::builtin_spec(std::string_view name) const {
+	const entry* found = _entries.find(name);
+	if (found == nullptr || found->builtin.spec == nullptr)
+		return nullptr;
+	return found->builtin.spec->resolve(found->builtin.userdata);
+}
+
 bool provider_registry::has_user(std::string_view name) const noexcept {
 	if (name == "*")
 		return _fallback.live();
@@ -108,6 +125,10 @@ bool provider_registry::dispatch(const provider_request& request, provider_sink&
 	// ONE LOOKUP for the two tiers this table holds.
 	if (const entry* found = _entries.find(command); found != nullptr) {
 		if (found->user.live() && found->user.ask(request, sink)) {
+			source = provider_source::user;
+			return true;
+		}
+		if (found->builtin.live() && found->builtin.ask(request, sink)) {
 			source = provider_source::user;
 			return true;
 		}

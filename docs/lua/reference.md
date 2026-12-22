@@ -1592,7 +1592,7 @@ with its count.
 
 | Name | Signature | Cost | Errors | Status |
 |---|---|---|---|---|
-| `builtin` | `lesh.builtin(name, fn(argv) -> status) -> handle` | config to register; `fn` is command | raises for a name that collides with a core builtin, a name that cannot be a command word, or a non-function | available |
+| `builtin` | `lesh.builtin(name, fn(argv) -> status) -> handle`, or `lesh.builtin{ name, run = fn(argv, opts), desc, usage, help, options, commands, positional, args } -> handle` | config to register; `fn` is command; a spec is compiled on its first use, then a call's check reads it without allocating | raises for a name that collides with a core builtin, a name that cannot be a command word, a non-function, an unknown field (with did-you-mean) or a top-level field of the wrong type; a mistake deeper in the spec is printed once, at its first use, and the builtin then runs unchecked | available |
 | `:close` | `handle:close()` | config | none; unregisters the name, and a builtin leshnici ships that it replaced comes back. A handle from before the name was registered again closes nothing. | available |
 | `:alive` | `handle:alive() -> boolean` | config | none | available |
 
@@ -1613,6 +1613,62 @@ as a subshell's would be. What it changes in Lua itself (a global, a table, an
 upvalue) stays: the Lua state belongs to the shell, not to the subshell. In a
 pipeline stage the builtin still runs in a forked child, and nothing it
 changes in Lua reaches the parent. `lesh.in_subshell()` tells the two apart.
+
+### A builtin's spec (#422)
+
+The table form declares the command's arguments once. `desc`, `options`,
+`commands`, `positional` and `args` are the spec table `lesh.complete.provider`
+takes (#407; see `lesh.complete.provider` under [`lesh.complete`](#leshcomplete--completion-settings)):
+
+```lua
+lesh.builtin{
+  name = "music", desc = "Play songs",
+  options = {
+    { "-v", "--volume", "volume", arg = { placeholder = "LEVEL" }, persistent = true },
+    { "--color", "when to colour", arg = { "always", "never", "auto" } },
+  },
+  commands = {
+    play = { desc = "play a song", positional = { { type = "file", placeholder = "NAME" } } },
+    stop = { desc = "stop" },
+  },
+  run = function(argv, opts)
+    -- music -v 0.5 play x: opts.path = { "play" }, opts.options.volume = "0.5",
+    -- opts.operands = { "x" }
+  end,
+}
+```
+
+The spec drives:
+
+- **Completion.** Tab on the builtin's line offers its options, values and
+  subcommands with their descriptions. A `lesh.complete.provider` of the same
+  name answers first.
+- **Help.** `music --help` (and `music play --help` for a subcommand) prints a
+  page built from the spec, and so does `help music`. `usage = "..."` replaces
+  the generated usage line. `help = false` leaves `--help` to `run`.
+- **A check before `run`.** An option the spec does not declare, an option
+  with no value after it, a value outside a list of choices, an operand where
+  only a subcommand may stand, or an option used with one it `excludes` is
+  reported as `music: unknown option '--volme' (did you mean '--volume'?)`
+  with status 2, and `run` is not called. Operands the spec says nothing about
+  are accepted. A spec that declares no options anywhere on the way leaves
+  option words to `run`.
+- **Highlighting.** The first argument the check would refuse is painted
+  `error.argument` while the line is typed. The word at the end of the line
+  is not marked, because it may still be on its way to a good one.
+
+`run` gets `argv` and `opts`: `opts.path` lists the subcommands named,
+`opts.options` maps each option given to its value (`true` for a flag, a count
+for a `repeatable` flag, a list for a `repeatable` option with a value), keyed
+by its first long name without the dashes (`volume`), else its first name's.
+`opts.operands` lists the other words. The four tables are reused from call to
+call. The two-argument form gets no `opts` and is not checked.
+
+A `lesh.lazy` line can carry the spec of a command it declares:
+`commands = { { "music", desc = ..., options = ..., commands = ... } }`. The
+command then completes, answers `--help` and refuses a bad line without
+loading the module. A line that passes loads it, and a module that registers
+the builtin without a spec of its own keeps the one from the lazy line.
 
 | Name | Signature | Cost | Errors | Status |
 |---|---|---|---|---|
@@ -1906,9 +1962,10 @@ loops.
 | `keymap_list` | `lesh.api.keymap_list(map_id) -> { { key, action, file, line }, ... }` or `nil, "notfound"` | config | raises for a non-number | available |
 | `action_origin` | `lesh.api.action_origin(name) -> file, line`, nothing for an action Lua did not register | config | raises for a non-string | available |
 | `hook_list` | `lesh.api.hook_list()`, what `lesh.hooks.list` returns | config | none | available |
-| `builtin_register`, `reactor_register` | `lesh.api.builtin_register(name, fn, file, line) -> generation` or `nil, "refused"`; `lesh.api.reactor_register(...) -> generation` or `nil, err` | config | as `lesh.builtin`, `lesh.reactor` | available |
+| `builtin_register`, `reactor_register` | `lesh.api.builtin_register(name, fn, file, line, spec, usage, flags) -> generation` or `nil, "refused"` (`spec` a table or nil, `flags` 1 for `help = false`); `lesh.api.reactor_register(...) -> generation` or `nil, err` | config | as `lesh.builtin`, `lesh.reactor` | available |
 | `reactor_wake`, `now` | `lesh.api.reactor_wake(name, generation) -> true` or `nil, "notfound"`, what a reactor handle's `:wake` calls; `lesh.api.now`, which is `lesh.now` | config | `reactor_wake` raises for a wrong argument type | available (#424) |
 | `handle_close`, `handle_alive` | `lesh.api.handle_close(kind, key, generation) -> true` or `nil, "notfound"`; `lesh.api.handle_alive(kind, key, generation) -> boolean`. `kind` is 1 a hook, 2 a timer (`key` the id, no generation), 3 a builtin, 4 a reactor (`key` the name). What every handle's `:close` and `:alive` call. | config | `handle_close` raises for an unknown kind or a wrong key type; `handle_alive` never raises | available |
+| `builtin_spec` | `lesh.api.builtin_spec(name, spec, usage, flags, file, line)`: the spec of a command a `lesh.lazy` line declared (#422); `flags` 1 for `help = false`, 2 for a lazy line's | config | raises for a bad name or a non-table spec | available |
 | `lazy_register` | `lesh.api.lazy_register(module, flat_keys, commands, event_ids, file, line) -> nil` or the refused command name, what `lesh.lazy` calls after checking | config | raises for a non-table list | available |
 | `config_time` | `lesh.api.config_time() -> boolean`, whether a config is loading | config | none | available |
 | `reactor_register` | `lesh.api.reactor_register(name, mask, fn, file, line) -> true` or `nil, err`, `mask` a bitwise or of `LESH_EVENT_*` | config | none of its own | available |

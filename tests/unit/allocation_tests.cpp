@@ -3853,6 +3853,63 @@ TEST_F(AllocationTest, AWarmTabOnALuaFullSpecCostsNoHeap) {
 	}
 }
 
+// A LUA BUILTIN'S SPEC (#422): once compiled, the check before every call -
+// options, values joined and separate, a closed choice, a short cluster, a
+// subcommand, a persistent option below it - and a warm Tab on the builtin's
+// line read the flat spec and allocate nothing.
+TEST_F(AllocationTest, ACheckedBuiltinCallAndAWarmTabOnItsSpecCostNoHeap) {
+	lesh::testing::temp_path dir;
+	tl::buffer_pool lua_pool{BUFFER_POOL_SIZE};
+	runtime::shell_state shell;
+	runtime::tree_walking_executor executor{lua_pool, shell};
+	ui::provider_registry providers;
+	const lua::complete_abi abi = ui::make_complete_abi(providers);
+	lua::runtime lua{shell, executor, lua::locations{dir.file("config"), dir.file("cache")}};
+	lua.set_reporting(false);
+	lua.attach_completion(&abi);
+	ASSERT_TRUE(lua.run_string(R"(
+		lesh.builtin{
+			name = "music", desc = "play",
+			options = {
+				{ "-v", "--volume", "volume", arg = { placeholder = "N" }, persistent = true },
+				{ "-q", "--quiet", "quiet" }, { "-l", "--loud", "loud", repeatable = true },
+				{ "--color", "colour", arg = { "always", "never" } },
+			},
+			commands = { play = { desc = "play one", args = "file" }, stop = { desc = "stop" } },
+			run = function() end,
+		}
+	)", "t")) << lua.last_error();
+	ASSERT_NE(lua.shell_callbacks(), nullptr);
+	lua::callbacks& calls = *lua.shell_callbacks();
+	const char* argv[] = {"music", "-v", "3", "--color=never", "-ql", "--loud", "play", "-v2", "a", nullptr};
+	char** const words = const_cast<char**>(argv);
+	ASSERT_EQ(calls.spec_gate(nullptr, words), -1);  // compiles it
+	const size_t gated = mallocs_during([&] {
+		for (int i = 0; i < 100; ++i)
+			(void)calls.spec_gate(nullptr, words);
+	});
+	EXPECT_EQ(gated, 0u) << "the check before a spec'd builtin's call reached the heap";
+	// A builtin with no spec pays nothing either.
+	const char* other[] = {"plain", "--x", nullptr};
+	EXPECT_EQ(calls.spec_gate(nullptr, const_cast<char**>(other)), -1);
+	EXPECT_EQ(mallocs_during([&] { (void)calls.spec_gate(nullptr, const_cast<char**>(other)); }), 0u);
+
+	ui::shell_completer completer{nullptr, ui::posix_directory_reader()};
+	completer.set_providers(&providers);
+	for (const char* line : {"music --", "music --color=n", "music p", "music play -"}) {
+		ui::completion_result result;
+		const ui::completion_query query{line, std::string_view{line}.size()};
+		for (int i = 0; i < 4; ++i)
+			completer.complete(query, result);
+		ASSERT_FALSE(result.candidates.empty()) << line;
+		const size_t counted = mallocs_during([&] {
+			for (int i = 0; i < 100; ++i)
+				completer.complete(query, result);
+		});
+		EXPECT_EQ(counted, 0u) << line << ": a warm Tab on a builtin's spec reached the heap";
+	}
+}
+
 // The same for a fish file (#407 phase 3): read and compiled on the command's
 // first Tab, then a warm Tab walks the compiled spec - subcommands a condition
 // made, a hidden one, an option's values, `--opt=` - with nothing allocated.

@@ -1030,6 +1030,10 @@ struct extension_builtin {
 	// later stages run (run_pipeline_without_fork): a fork would have scoped
 	// nothing it does. Never set for a row registered through the ABI.
 	bool reader = false;
+	// What `help NAME` asks of a row registered through the ABI (#422,
+	// `lesh_builtin_set_help`); null for none.
+	lesh_builtin_help_fn abi_help = nullptr;
+	void* help_userdata = nullptr;
 };
 
 // Whether `name` is a visible extension builtin whose row says `reader`.

@@ -39,6 +39,11 @@ struct completion_providers::record {
 	bool live = false;
 	bool reported = false;
 	std::uint64_t errors = 0;
+	// A Lua builtin's spec (#422) rather than a provider: its `--help` usage
+	// line and its `builtin_spec_*` flags.
+	bool builtin = false;
+	std::uint8_t spec_flags = 0;
+	tl::small_string usage;
 };
 
 namespace {
@@ -74,6 +79,11 @@ const spec::owner_hooks completion_providers::kSpecHooks{&completion_providers::
 void completion_providers::publish(record& one) const noexcept {
 	if (_abi == nullptr)
 		return;
+	if (one.builtin) {
+		if (_abi->set_builtin_spec != nullptr)
+			_abi->set_builtin_spec(_abi->registry, one.name, one.live ? &kSpecHooks : nullptr, &one);
+		return;
+	}
 	if (one.is_spec && _abi->set_spec != nullptr)
 		_abi->set_spec(_abi->registry, one.name, &kSpecHooks, &one);
 	else if (!one.is_spec)
@@ -112,21 +122,111 @@ completion_providers::~completion_providers() {
 	// registered with it: every registration goes first. The references go
 	// with the state.
 	if (_abi != nullptr)
-		for (const tl::unique<record>& each : _records)
+		unpublish_all();
+}
+
+void completion_providers::unpublish_all() noexcept {
+	for (const tl::unique<record>& each : _records)
+		if (each->live)
+			_abi->set(_abi->registry, each->name, nullptr, nullptr);
+	if (_abi->set_builtin_spec != nullptr)
+		for (const tl::unique<record>& each : _builtin_specs)
 			if (each->live)
-				_abi->set(_abi->registry, each->name, nullptr, nullptr);
+				_abi->set_builtin_spec(_abi->registry, each->name, nullptr, nullptr);
 }
 
 void completion_providers::attach(const complete_abi* abi) noexcept {
 	if (_abi != nullptr && _abi != abi)
-		for (const tl::unique<record>& each : _records)
-			if (each->live)
-				_abi->set(_abi->registry, each->name, nullptr, nullptr);
+		unpublish_all();
 	_abi = abi;
-	if (_abi != nullptr)
+	if (_abi != nullptr) {
 		for (const tl::unique<record>& each : _records)
 			if (each->live)
 				publish(*each);
+		for (const tl::unique<record>& each : _builtin_specs)
+			if (each->live)
+				publish(*each);
+	}
+}
+
+// --- a builtin's spec (#422) ------------------------------------------------------
+
+completion_providers::record* completion_providers::builtin_record(std::string_view name) const noexcept {
+	record* const* const found = _builtin_index.find(name);
+	return found != nullptr && (*found)->live ? *found : nullptr;
+}
+
+std::string_view completion_providers::usage(const record& one) noexcept { return one.usage; }
+std::uint8_t completion_providers::flags(const record& one) noexcept { return one.spec_flags; }
+
+const spec::command_spec* completion_providers::resolve(record& one) { return on_resolve(&one); }
+
+const spec::command_spec* completion_providers::expand(record& one, const spec::command_spec& spec,
+                                                       spec::index node) {
+	return on_expand(&one, spec, node);
+}
+
+void completion_providers::set_builtin_spec(lua_State* L, std::string_view name, int table_index,
+                                            std::string_view usage, std::uint8_t flags,
+                                            std::string_view file, std::uint32_t line) {
+	const no_raise phase_two;
+	record* const* const indexed = _builtin_index.find(name);
+	record* found = indexed == nullptr ? nullptr : *indexed;
+	if (table_index == 0) {
+		// No spec: the name's goes, unless a lazy line declared it and this
+		// is the module it loads registering the builtin bare.
+		if (found == nullptr || !found->live
+		    || ((found->spec_flags & builtin_spec_lazy) != 0 && (flags & builtin_spec_lazy) == 0))
+			return;
+	}
+	if (found == nullptr) {
+		found = _builtin_specs.emplace_back(tl::make_unique<record>()).get();
+		found->owner = this;
+		found->builtin = true;
+		found->is_spec = true;
+		found->name.assign(name);
+		_builtin_index[name] = found;
+	}
+	// A RELOAD (#277) puts the name's spec back as it was if the file raises.
+	if (journal* const j = _tasks->reload_journal(); j != nullptr) {
+		lua_rawgeti(L, LUA_REGISTRYINDEX, found->fn_ref);   // nil for LUA_NOREF
+		const int old_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+		j->undo([this, one = found, old_ref, file = found->file, line = found->line,
+		         was_live = found->live, was_flags = found->spec_flags, was_usage = found->usage] {
+			luaL_unref(_L, LUA_REGISTRYINDEX, one->fn_ref);
+			forget_compiled(*one);
+			if (one->live != was_live)
+				was_live ? ++_builtin_live : --_builtin_live;
+			one->fn_ref = old_ref;
+			one->file = file;
+			one->line = line;
+			one->live = was_live;
+			one->spec_flags = was_flags;
+			one->usage = was_usage;
+			one->reported = false;
+			publish(*one);
+		});
+		j->done([this, old_ref] { luaL_unref(_L, LUA_REGISTRYINDEX, old_ref); });
+		found->fn_ref = LUA_NOREF;
+	} else if (found->fn_ref != LUA_NOREF) {
+		luaL_unref(L, LUA_REGISTRYINDEX, found->fn_ref);
+		found->fn_ref = LUA_NOREF;
+	}
+	forget_compiled(*found);
+	const bool was_live = found->live;
+	found->live = table_index != 0;
+	if (found->live) {
+		lua_pushvalue(L, table_index);
+		found->fn_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+	}
+	if (found->live != was_live)
+		found->live ? ++_builtin_live : --_builtin_live;
+	found->spec_flags = flags;
+	found->usage.assign(usage);
+	found->file.assign(file);
+	found->line = line;
+	found->reported = false;
+	publish(*found);
 }
 
 completion_providers::record* completion_providers::find(std::string_view name) const noexcept {
@@ -233,8 +333,9 @@ void completion_providers::report(record& one, const char* message) {
 	if (one.reported)
 		return;
 	one.reported = true;
-	std::fprintf(stderr, "lesh: completion provider %s (%s:%u): %s\n", one.name.c_str(),
-	             one.file.c_str(), one.line, message != nullptr ? message : "(error object is not a string)");
+	std::fprintf(stderr, "lesh: %s %s (%s:%u): %s\n", one.builtin ? "builtin spec" : "completion provider",
+	             one.name.c_str(), one.file.c_str(), one.line,
+	             message != nullptr ? message : "(error object is not a string)");
 	std::fflush(stderr);
 }
 

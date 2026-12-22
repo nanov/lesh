@@ -23,6 +23,10 @@
 #include <cstddef>
 #include <string_view>
 
+namespace lesh::spec {
+class command_spec;
+}
+
 // The registry handle, declared and not included. `lesh_registry` is a C
 // typedef of an incomplete type in `leshper/abi.h`; these two functions take a
 // reference to it and never touch one, so a caller that already has a registry
@@ -53,6 +57,15 @@ void highlighter_destroy(highlighter* self) noexcept;
 // Registers the built-in reactors (F-20/F-22) through the ABI and by no other
 // route (A-11). `self` must outlive `reg`. Answers how many were registered.
 std::size_t register_reactors(::lesh_registry& reg, highlighter& self);
+
+// WHERE A LUA BUILTIN'S SPEC IS (#422): `lookup(userdata, name)` answers the
+// compiled spec of builtin `name`, or null, and the highlighter marks the first
+// argument it refuses - an unknown option, a value outside its choices, an
+// unknown subcommand - as `error.argument`. A function and not the completion
+// registry itself, so this file still sees no header of the editor's. Unset:
+// nothing is checked.
+using builtin_spec_lookup = const spec::command_spec* (*)(void* userdata, std::string_view name);
+void highlighter_set_specs(highlighter& self, builtin_spec_lookup lookup, void* userdata) noexcept;
 
 // The owner ADR-0007 asks for, so no caller has to remember the pair above.
 class owned_highlighter {
