@@ -7734,3 +7734,114 @@ TEST(UiPtyColors, AThemeDerivedFromASlotAsksThePaletteOnce) {
 	EXPECT_EQ(shell.count_of(kStartupBatch) + shell.count_of("\x1b]11;?\a\x1b]4;0;?"), 1u)
 		<< "OSC 10 and 11 still once: " << wire;
 }
+
+// --- lesh.term (#410) ------------------------------------------------------------
+//
+// The two events through the real binary: init.lua's handlers answer with an
+// `lesh.term.osc` of their own, so the wire shows each one firing and what it
+// was handed. The answers are typed back as a terminal would send them. The
+// host is not asserted: a probe's answer cannot move a Rex host off Rex, and
+// these may run inside one.
+
+namespace {
+
+constexpr std::string_view kTermInit =
+	"lesh.on('term_caps', function(c)\n"
+	"  lesh.term.osc(7770, 'caps=' .. c.version .. ',' .. c.clipboard .. ',' .. tostring(c.answered))\n"
+	"end)\n"
+	"lesh.on('color_scheme', function(ev) lesh.term.osc(7771, 'scheme=' .. ev.scheme) end)\n"
+	"local precmds = 0\n"
+	"lesh.on('precmd', function()\n"
+	"  precmds = precmds + 1\n"
+	"  if precmds == 2 then\n"
+	"    lesh.on('term_caps', function(c) lesh.term.osc(7772, 'late=' .. c.version) end)\n"
+	"  end\n"
+	"end)\n";
+
+constexpr std::string_view kGhosttyAnswer = "\x1bP>|ghostty 1.2.0\x1b\\\x1b[?62;22;52c";
+
+} // namespace
+
+TEST(UiPty, TermCapsFiresOnceWhenTheProbeAnswersAndALateHandlerGetsItToo) {
+	const scratch_home home{kRc};
+	home.write_config("init.lua", kTermInit);
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for("\x1b[?u\x1b[c")) << shell.seen();
+	ASSERT_TRUE(shell.wait_for(kPrompt)) << shell.seen();
+	EXPECT_EQ(shell.count_of("\x1b]7770;"), 0u) << "fired before the answer";
+
+	shell.type(kGhosttyAnswer);
+	ASSERT_TRUE(shell.wait_for("\x1b]7770;caps=ghostty 1.2.0,yes,true\x1b\\")) << shell.seen();
+
+	// A command, then its precmd subscribes another: the answer is in, so it
+	// is delivered at the prompt - to it alone.
+	shell.type("echo ran$((1 + 1))\r");
+	ASSERT_TRUE(shell.wait_for("ran2")) << shell.seen();
+	ASSERT_TRUE(shell.wait_for("\x1b]7772;late=ghostty 1.2.0\x1b\\")) << shell.seen();
+	ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << shell.seen();
+	shell.type("echo again$((1 + 1))\r");
+	ASSERT_TRUE(shell.wait_for("again2")) << shell.seen();
+	ASSERT_TRUE(shell.wait_for(kPrompt, 3)) << shell.seen();
+	EXPECT_EQ(shell.count_of("\x1b]7770;"), 1u) << shell.seen();
+	EXPECT_EQ(shell.count_of("\x1b]7772;"), 1u) << shell.seen();
+}
+
+TEST(UiPty, ColorSchemeTurnsOn2031AndFiresOnEachSwitch) {
+	const scratch_home home{kRc};
+	home.write_config("init.lua", kTermInit);
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt)) << shell.seen();
+	ASSERT_TRUE(shell.wait_for("\x1b[?2031h")) << "a handler listens: " << shell.seen();
+
+	shell.type("\x1b[?997;2n");
+	ASSERT_TRUE(shell.wait_for("\x1b]7771;scheme=light\x1b\\")) << shell.seen();
+	// The same scheme again is no switch.
+	shell.type("\x1b[?997;2n\x1b[?997;1n");
+	ASSERT_TRUE(shell.wait_for("\x1b]7771;scheme=dark\x1b\\")) << shell.seen();
+	EXPECT_EQ(shell.count_of("\x1b]7771;"), 2u) << shell.seen();
+
+	// Never typed into the line; and 2031 is off while a command runs.
+	shell.type("echo line$((1 + 1))\r");
+	ASSERT_TRUE(shell.wait_for("line2")) << shell.seen();
+	const std::string wire = shell.seen();
+	EXPECT_EQ(wire.find("997"), std::string::npos) << "a report was echoed: " << wire;
+	const std::size_t off = wire.find("\x1b[?2031l");
+	ASSERT_NE(off, std::string::npos) << wire;
+	EXPECT_LT(off, wire.find("line2")) << wire;
+}
+
+TEST(UiPty, NoColorSchemeHandlerNo2031) {
+	const scratch_home home{kRc};
+	home.write_config("init.lua", "lesh.on('term_caps', function() end)\n");
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt)) << shell.seen();
+	shell.type("echo x$((1 + 1))\r");
+	ASSERT_TRUE(shell.wait_for("x2")) << shell.seen();
+	ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << shell.seen();
+	EXPECT_EQ(shell.count_of("\x1b[?2031h"), 0u) << shell.seen();
+}
+
+TEST(UiPty, AnOscInACommandGoesAtOnceAndABadOneFailsTheBuiltin) {
+	const scratch_home home{kRc};
+	home.write_config("init.lua",
+	                  "lesh.builtin('osc', function(argv)\n"
+	                  "  return lesh.term.osc(tonumber(argv[2]), argv[3]) and 0 or 1\n"
+	                  "end)\n"
+	                  "lesh.on('precmd', function() lesh.term.osc(7773, 'precmd') end)\n");
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt)) << shell.seen();
+	EXPECT_TRUE(shell.wait_for("\x1b]7773;precmd\x1b\\")) << shell.seen();
+	shell.type("osc 7774 from-a-command; echo status=$?\r");
+	ASSERT_TRUE(shell.wait_for("status=0")) << shell.seen();
+	const std::string wire = shell.seen();
+	const std::size_t command = wire.find("\x1b]7774;from-a-command\x1b\\");
+	ASSERT_NE(command, std::string::npos) << wire;
+	EXPECT_LT(command, wire.find("status=0")) << "written before the command went on: " << wire;
+	shell.type("osc -1 x; echo status=$?\r");
+	ASSERT_TRUE(shell.wait_for("status=1")) << shell.seen();
+	EXPECT_NE(shell.seen().find("non-negative integer"), std::string::npos) << shell.seen();
+}

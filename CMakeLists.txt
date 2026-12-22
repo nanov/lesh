@@ -704,6 +704,8 @@ add_library(lesh_lua STATIC
 	src/lua/runtime.h
 	src/lua/stdlib.cpp
 	src/lua/stdlib.h
+	src/lua/term.cpp
+	src/lua/term.h
 	src/lua/timers.cpp
 	src/lua/timers.h)
 # `lesh_leshper` because `lesh.keymap`, `lesh.action` and the keys bound to Lua
@@ -961,6 +963,7 @@ add_executable(lesh_tests
 	tests/unit/log_tests.cpp
 	tests/unit/lua_tests.cpp
 	tests/unit/lua_hooks_tests.cpp
+	tests/unit/lua_term_tests.cpp
 	tests/unit/lua_keys_tests.cpp
 	tests/unit/lua_lazy_tests.cpp
 	tests/unit/lua_safety_tests.cpp

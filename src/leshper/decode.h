@@ -74,6 +74,10 @@ inline constexpr unsigned synchronized_output = 1u << 4;
 // The rest of the probe (#410): DECRPM for any probed mode, DA2, XTVERSION's
 // `DCS > | text ST`. `input_decoder::replies` has them.
 inline constexpr unsigned probe = 1u << 5;
+// `CSI ? 997 ; 1|2 n`, DSR 997 (#410): the terminal's colour scheme is now
+// dark (1) or light (2), sent unasked while mode 2031 is set.
+// `terminal_replies::color_scheme` has it.
+inline constexpr unsigned color_scheme = 1u << 6;
 } // namespace terminal_report
 
 // Shared with #259's key codes (`key_codes.cpp`), which fold a Ctrl chord the

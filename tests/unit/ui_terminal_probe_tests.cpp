@@ -149,6 +149,33 @@ TEST(LeshperDecodeProbe, ARunawayDcsIsDroppedNotHeldForEver) {
 	ASSERT_EQ(f.events.size(), 1u) << "the next key is a key again";
 }
 
+// DSR 997 (mode 2031): Ghostty's `\x1b[?997;{d}n`, 1 dark and 2 light
+// (`src/termio/stream_handler.zig`). Unasked - the terminal sends it on a
+// switch - and never typed.
+TEST(LeshperDecodeProbe, AColorSchemeReportIsReadAskedOrNot) {
+	for (const bool asked : {true, false}) {
+		fed f{asked};
+		f.feed("\x1b[?997;2n");
+		EXPECT_TRUE(f.events.empty()) << asked;
+		EXPECT_EQ(f.decoder.replies().color_scheme, 2u) << asked;
+		EXPECT_EQ(f.reports, report::color_scheme) << asked;
+		f.reports = 0;
+		f.feed("\x1b[?997;");
+		f.feed("1n");
+		EXPECT_TRUE(f.events.empty()) << asked;
+		EXPECT_EQ(f.decoder.replies().color_scheme, 1u) << asked;
+		EXPECT_EQ(f.reports, report::color_scheme) << asked;
+	}
+}
+
+TEST(LeshperDecodeProbe, AColorSchemeReportOfNeitherIsNoise) {
+	fed f;
+	f.feed("\x1b[?997;3n\x1b[?997n\x1b[?996;1n");
+	EXPECT_TRUE(f.events.empty());
+	EXPECT_EQ(f.decoder.replies().color_scheme, 0u);
+	EXPECT_EQ(f.reports, 0u);
+}
+
 // ===========================================================================
 // terminal_caps: the host and the features
 // ===========================================================================
@@ -277,6 +304,21 @@ TEST(UiTerminalModes, EnterIsEntryOrderAndLeaveIsTheRestoreOrder) {
 	EXPECT_EQ(modes.restore().view(), "") << "nothing on, nothing to restore";
 	EXPECT_EQ(modes.cursor_shape(), 0u);
 	EXPECT_TRUE(modes.wanted(terminal_mode::kitty_keyboard)) << "wanted for the next prompt";
+}
+
+// Mode 2031 (#410) sits after 2027 on the way in and before it on the way
+// out, and costs nothing until wanted.
+TEST(UiTerminalModes, ColorSchemeReportsAreAModeLikeTheOthers) {
+	mode_stack modes;
+	(void)modes.set(terminal_mode::bracketed_paste, true);
+	(void)modes.set(terminal_mode::grapheme_clusters, true);
+	EXPECT_EQ(modes.enter().view(), "\x1b[?2027h\x1b[?2004h");
+	EXPECT_EQ(modes.set(terminal_mode::color_scheme_reports, true).view(), "\x1b[?2031h")
+		<< "wanted with the prompt up: on at once";
+	EXPECT_EQ(modes.leave().view(), "\x1b[?2031l\x1b[?2027l\x1b[?2004l");
+	EXPECT_EQ(modes.enter().view(), "\x1b[?2027h\x1b[?2031h\x1b[?2004h");
+	EXPECT_EQ(modes.set(terminal_mode::color_scheme_reports, false).view(), "\x1b[?2031l");
+	EXPECT_EQ(modes.restore().view(), "\x1b[?2027l\x1b[?2004l");
 }
 
 TEST(UiTerminalModes, ThePromptGetsItsModesBackAndTheKittyPushIsNeverDoubled) {

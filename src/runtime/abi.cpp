@@ -111,7 +111,8 @@ int32_t set_variables(lesh_shell* shell, const char* const* names, const size_t*
 }
 
 // The hook events' names, in `LESH_HOOK_*` order (#260).
-constexpr std::string_view kHookNames[] = {"preexec", "precmd", "chpwd", "exit"};
+constexpr std::string_view kHookNames[] = {"preexec", "precmd", "chpwd", "exit", "term_caps",
+                                           "color_scheme"};
 static_assert(std::size(kHookNames) == shell_state::kHookEvents);
 
 // A word that can be typed as a command name and found by the command search:

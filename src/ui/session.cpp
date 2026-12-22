@@ -565,6 +565,21 @@ public:
 	void terminal_probed(const terminal_caps& caps) override {
 		_state.set_terminal_probe(static_cast<std::uint8_t>(caps.host), caps.truecolor);
 	}
+	// `term_caps` and `color_scheme` (#410), at the prompt: `$?` is the last
+	// command's before and after, whatever a handler ran.
+	[[nodiscard]] bool terminal_hooked(std::uint32_t event) const override {
+		return _state.hooked(event);
+	}
+	void terminal_event(std::uint32_t event, std::int32_t status) override {
+		if (!_state.hooked(event))
+			return;
+		lesh_hook_event ev{};
+		ev.event = event;
+		ev.status = status;
+		const int kept = _state.last_status();
+		_state.run_hooks(ev);
+		_state.set_last_status(kept);
+	}
 	// zsh's `edit-command-line` (#374), run where `run_function` runs a bound
 	// function: the terminal handed back and `$BUFFER` live.
 	std::int32_t edit_command_line();
