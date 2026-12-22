@@ -965,6 +965,7 @@ add_executable(lesh_tests
 	tests/unit/leshper_panel_tests.cpp
 	tests/unit/leshper_theme_roles_tests.cpp
 	tests/unit/leshper_popup_tests.cpp
+	tests/unit/leshper_row_template_tests.cpp
 	tests/unit/leshnici_builtins_tests.cpp
 	tests/unit/leshnici_git_tests.cpp
 	tests/unit/leshnici_git_cache_tests.cpp
