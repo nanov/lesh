@@ -200,6 +200,13 @@ public:
 	// replaced or removed as `set_user` replaces and removes.
 	void set_user_spec(std::string_view name, const spec::owner_hooks* hooks, void* userdata);
 	[[nodiscard]] bool has_user(std::string_view name) const noexcept;
+	// A LUA BUILTIN'S SPEC (#422), in a slot of its own: asked after the user
+	// provider of the name and before the core. Null `hooks` removes it.
+	void set_builtin_spec(std::string_view name, const spec::owner_hooks* hooks, void* userdata);
+	// The builtin spec of `name`, built if it was not; null for none. What the
+	// highlighter checks a line against: a builtin's spec is the whole truth
+	// about its arguments, where a completion source's need not be.
+	[[nodiscard]] const spec::command_spec* builtin_spec(std::string_view name) const;
 
 	// Fish's files (fish_completion.h). Owned; replaceable for tests.
 	void set_fish(tl::unique<fish_completions> fish) noexcept;
@@ -240,6 +247,7 @@ private:
 	};
 	struct entry {
 		user_slot user;
+		user_slot builtin;
 		const completion_provider* core = nullptr;
 	};
 

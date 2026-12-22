@@ -63,6 +63,7 @@
 
 #include "leshtl/arena.h"
 #include "leshtl/arena_blocks.h"
+#include "spec/check.h"
 #include "syntax/ast.h"
 #include "syntax/lexer.h"
 #include "syntax/parser.h"
@@ -135,6 +136,11 @@ struct highlighter {
 	std::uint32_t expansion_tilde = LESH_STYLE_NONE;
 	std::uint32_t redirect_target = LESH_STYLE_NONE;
 	std::uint32_t error_syntax = LESH_STYLE_NONE;
+	std::uint32_t error_argument = LESH_STYLE_NONE;
+
+	// Lua builtins' specs (#422): see highlighter_set_specs.
+	builtin_spec_lookup specs = nullptr;
+	void* specs_userdata = nullptr;
 };
 
 } // namespace lesh::ui
@@ -400,8 +406,12 @@ private:
 			// Between commands, which is where a cooperative poll belongs: it is
 			// often enough that a 100 KiB paste gives up promptly, and rare enough
 			// that the atomic load is not the walk's cost.
-			if (n.kind == node_kind::simple_command && superseded())
-				return LESH_ERR_SUPERSEDED;
+			if (n.kind == node_kind::simple_command) {
+				if (superseded())
+					return LESH_ERR_SUPERSEDED;
+				check_arguments(n);
+				continue;
+			}
 			if (n.kind != node_kind::word)
 				continue;
 			const span at = _tree->span_of(n);
@@ -424,6 +434,61 @@ private:
 			}
 		}
 		return LESH_OK;
+	}
+
+	// A LUA BUILTIN'S ARGUMENTS AGAINST ITS SPEC (#422): the first word the
+	// check before `run` would refuse is painted `error.argument` - an option
+	// it does not declare, a value outside its choices, a subcommand it does
+	// not have, an option used with one it excludes.
+	//
+	// The literal words only, from the command name on: a word that is not
+	// provably literal ends the walk, as `classify_command` declines to guess,
+	// and nothing after it is checked. The word under construction is left
+	// alone - the one that ends the line, `--vol` on its way to `--volume` -
+	// and so is a value not yet typed. The spec walk reads the compiled rows
+	// and the words in place: nothing is allocated past the first use, which
+	// compiles the spec as a Tab would.
+	void check_arguments(const node& command) const noexcept {
+		if (_styles->specs == nullptr || _styles->error_argument == LESH_STYLE_NONE)
+			return;
+		static constexpr std::size_t kWords = 64;
+		std::string_view words[kWords];
+		span spans[kWords];
+		std::size_t count = 0;
+		for (std::uint32_t c = 0; c < command.children_count && count < kWords; ++c) {
+			const node& w = (*_tree)[_tree->child_of(command, c)];
+			if (w.kind != node_kind::word)
+				continue;
+			const auto role = static_cast<word_role>(w.aux);
+			if ((count == 0) != (role == word_role::command_name))
+				break;
+			const span at = _tree->span_of(w);
+			if (at.end() > _source.size() || (_tree->token_at(w.first_token).flags & flag_literal) == 0)
+				break;
+			words[count] = _source.substr(at.offset, at.length);
+			spans[count] = at;
+			++count;
+		}
+		if (count < 2)
+			return;
+		const lesh::spec::command_spec* const spec = _styles->specs(_styles->specs_userdata, words[0]);
+		if (spec == nullptr)
+			return;
+		struct view {
+			static std::string_view at(const void* data, std::size_t i) {
+				return static_cast<const std::string_view*>(data)[i];
+			}
+		};
+		const lesh::spec::word_list list{words, count, &view::at};
+		const lesh::spec::check_result verdict = lesh::spec::check(*spec, list);
+		using problem = lesh::spec::check_result::problem;
+		if (verdict.what != problem::unknown_option && verdict.what != problem::bad_choice
+		    && verdict.what != problem::unknown_command && verdict.what != problem::excluded)
+			return;
+		const span at = spans[verdict.word];
+		if (at.end() == _source.size())
+			return;
+		emit(at.offset + static_cast<std::uint32_t>(verdict.value_at), at.end(), _styles->error_argument);
 	}
 
 	// Comments are trivia on a side list (#103), covered by no token in the array
@@ -620,6 +685,7 @@ constexpr style_slot kStyles[] = {
 	{"expansion.tilde", &highlighter::expansion_tilde},
 	{"redirect.target", &highlighter::redirect_target},
 	{"error.syntax", &highlighter::error_syntax},
+	{"error.argument", &highlighter::error_argument},
 };
 
 } // namespace
@@ -631,6 +697,11 @@ namespace lesh::ui {
 highlighter* highlighter_create() { return tl::make<highlighter>(); }
 
 void highlighter_destroy(highlighter* self) noexcept { tl::destroy(self); }
+
+void highlighter_set_specs(highlighter& self, builtin_spec_lookup lookup, void* userdata) noexcept {
+	self.specs = lookup;
+	self.specs_userdata = userdata;
+}
 
 std::size_t register_reactors(lesh_registry& reg, highlighter& self) {
 	// Interning is the loop's (ADR-0008), so a reactor interns everything it will

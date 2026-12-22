@@ -1767,7 +1767,79 @@ end
 
 -- --- lesh.builtin (#260) ------------------------------------------------------------
 
+--
+-- `lesh.builtin(name, fn)`, or the TABLE FORM (#422), a command with its spec:
+--
+--   lesh.builtin{
+--     name = "music", desc = "play songs",
+--     usage = "music [start | play NAME | stop]",    -- the --help usage line
+--     options = { { "-v", "--volume", "volume", arg = { placeholder = "LEVEL" } } },
+--     commands = { play = { desc = "play a song", positional = { "file" } } },
+--     run = function(argv, opts) end,
+--   }
+--
+-- `desc`, `options`, `commands`, `positional` and `args` are #407's spec table
+-- (spec_compile.h); it drives completion, `music --help` and `help music`, the
+-- highlighter's marks, and a check before `run`: an unknown option, a missing
+-- value, a value outside its choices or an unknown subcommand is reported with
+-- status 2 and `run` is not called. `run` gets argv and the parsed line, `{
+-- path = { subcommands }, options = { verbose = true, output = "f" }, operands
+-- = { ... } }`. `help = false` leaves `--help` to `run`. The spec is kept as it
+-- is and compiled on its first use; a mistake deep in it is reported then.
+
+local builtin_fields = { name = true, run = true, desc = true, usage = true, help = true,
+	options = true, commands = true, positional = true, args = true }
+local builtin_field_names = sorted_keys(builtin_fields)
+local BUILTIN_NO_HELP, BUILTIN_LAZY = 1, 2
+
+-- The spec fields of `t` as a spec table, its usage and flags; nil for none.
+-- `who` names the caller in an error.
+local function spec_of(who, name, t)
+	local function fail(what)
+		error(who .. ": " .. name .. ": " .. what, 4)
+	end
+	for _, field in ipairs({ "options", "commands", "positional" }) do
+		local v = t[field]
+		if v ~= nil and type(v) ~= "table" then
+			fail(field .. " must be a table, not " .. type(v))
+		end
+	end
+	if t.desc ~= nil and type(t.desc) ~= "string" then
+		fail("desc must be a string, not " .. type(t.desc))
+	end
+	if t.usage ~= nil and type(t.usage) ~= "string" then
+		fail("usage must be a string, not " .. type(t.usage))
+	end
+	if t.help ~= nil and type(t.help) ~= "boolean" then
+		fail("help must be true or false, not " .. type(t.help))
+	end
+	local args = t.args
+	if args ~= nil and type(args) ~= "string" and type(args) ~= "table" and type(args) ~= "function" then
+		fail("args must be a list, a source name, a function or { type, choices, placeholder }, not "
+			.. type(args))
+	end
+	if t.desc == nil and t.options == nil and t.commands == nil and t.positional == nil and args == nil then
+		return nil
+	end
+	return { desc = t.desc, options = t.options, commands = t.commands, positional = t.positional,
+		args = args }, t.usage, t.help == false and BUILTIN_NO_HELP or 0
+end
+
 local function builtin(name, fn)
+	local spec, usage, flags
+	if type(name) == "table" and fn == nil then
+		local t = name
+		name, fn = t.name, t.run
+		for k in next, t do
+			if not builtin_fields[k] then
+				error("lesh.builtin: " .. tostring(name) .. ": unknown field '" .. tostring(k) .. "'"
+					.. hint(closest(tostring(k), builtin_field_names)), 2)
+			end
+		end
+		if type(name) == "string" then
+			spec, usage, flags = spec_of("lesh.builtin", name, t)
+		end
+	end
 	if type(name) ~= "string" or not is_alias_name(name) or find(name, "/", 1, true) then
 		error("lesh.builtin: " .. tostring(name) .. ": not a command name", 2)
 	end
@@ -1775,7 +1847,7 @@ local function builtin(name, fn)
 		error("lesh.builtin: " .. name .. ": body must be a function, not " .. type(fn), 2)
 	end
 	local file, line = caller(1)
-	local generation = api.builtin_register(name, fn, file, line)
+	local generation = api.builtin_register(name, fn, file, line, spec, usage, flags or 0)
 	if generation == nil then
 		error("lesh.builtin: " .. name .. ": is a shell builtin and cannot be replaced", 2)
 	end
@@ -1901,12 +1973,42 @@ local function lazy(spec)
 			check_key(k, "lesh.lazy")
 		end
 	end
+	-- A command may carry its spec (#422): `{ "music", desc = ..., options =
+	-- ..., commands = ... }`, lesh.builtin's fields. It completes, answers
+	-- `--help` and is checked with the module still unloaded.
+	local names, specs = commands, nil
 	for i = 1, #commands do
 		local name = commands[i]
+		if type(name) == "table" then
+			local entry = name
+			name = entry[1]
+			if names == commands then
+				names = {}
+				for j = 1, i - 1 do
+					names[j] = commands[j]
+				end
+			end
+			if type(name) == "string" then
+				for k in next, entry do
+					if k ~= 1 and (not builtin_fields[k] or k == "name" or k == "run") then
+						error("lesh.lazy: " .. module .. ": " .. name .. ": unknown field '" .. tostring(k) .. "'", 2)
+					end
+				end
+				local spec, usage, flags = spec_of("lesh.lazy", name, entry)
+				if spec ~= nil then
+					specs = specs or {}
+					specs[#specs + 1] = { name, spec, usage, flags }
+				end
+			end
+		end
+		if names ~= commands then
+			names[i] = name
+		end
 		if type(name) ~= "string" or not is_alias_name(name) or find(name, "/", 1, true) then
 			error("lesh.lazy: " .. module .. ": " .. tostring(name) .. ": not a command name", 2)
 		end
 	end
+	commands = names
 	local event_ids = {}
 	for i = 1, #events do
 		local e = events[i]
@@ -1948,6 +2050,12 @@ local function lazy(spec)
 	local refused = api.lazy_register(module, flat, commands, event_ids, file, line)
 	if refused ~= nil then
 		error("lesh.lazy: " .. module .. ": " .. refused .. ": is a shell builtin and cannot be replaced", 2)
+	end
+	if specs ~= nil then
+		for i = 1, #specs do
+			local one = specs[i]
+			api.builtin_spec(one[1], one[2], one[3], one[4] + BUILTIN_LAZY, file, line)
+		end
 	end
 end
 

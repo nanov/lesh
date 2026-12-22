@@ -974,6 +974,13 @@ session::session(runtime::shell_state& state, tl::buffer_pool& pool,
 	_completer.set_providers(&_completion_providers);
 	_completion_providers.set_editor_registry(&context.actions());
 	_complete_abi = make_complete_abi(_completion_providers);
+	// The highlighter checks a Lua builtin's arguments against its spec (#422).
+	highlighter_set_specs(
+		_highlighter.get(),
+		[](void* r, std::string_view name) -> const spec::command_spec* {
+			return static_cast<const provider_registry*>(r)->builtin_spec(name);
+		},
+		&_completion_providers);
 	// §6.10's engine, lent to the registry the same way and on the same terms:
 	// BORROWED, null when there is no session, and the route every
 	// `lesh_prompt_*` verb takes into the composer. A binding that registers a

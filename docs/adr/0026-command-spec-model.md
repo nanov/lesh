@@ -332,6 +332,30 @@ and read back by later sessions instead of parsing the file again.
   or eviction exists. A temp file left by a crash between `mkstemp` and
   `rename` stays until someone deletes it.
 
+## Lua builtins (#422)
+
+A Lua builtin declares its arguments in the same table (`lesh.builtin{ name,
+run, desc, usage, help, options, commands, positional, args }`), and the
+compiled spec does four jobs. Completion reads it from a registry slot of its
+own, after a user provider of the name and before the core. `spec::check`
+(`src/spec/check.h`) walks a line the way the command would parse it and stops
+at the first word it refuses; the builtin's trampoline runs it before `run`
+(status 2 and a did-you-mean message), `spec::write_help` answers `--help` and
+`help NAME`, and the highlighter paints the refused word `error.argument`. A
+`lesh.lazy` line may carry a command's spec, so the command completes, answers
+`--help` and refuses a bad line without loading its module.
+
+Release, 2026-12-22, a 5-option, 4-subcommand spec: the check before a call
+costs 15 ns for `music stop`, 213 ns for a 9-word line, and 4 ns for a
+builtin with no spec while 100 others have one (one hash). With an empty
+`run`, a whole call takes 1.38 us against 0.85 us for a plain builtin; the
+difference is mostly the parsed view's Lua tables, refilled in place. The
+check allocates nothing (`AllocationTest`). Compiling one spec takes 4.6 us
+and holds 1,136 bytes. Registering 100 spec'd builtins takes 2.1 ms against
+0.36 ms for 100 plain ones, including the chunk's parse, and keeps 235 KB of
+spec tables on the Lua heap. 100 lazy commands with specs take 0.83 ms
+against 0.22 ms bare, and keep 89 KB.
+
 ## Consequences
 
 - One reader serves every source. Fish's files compile into it (phase 3).

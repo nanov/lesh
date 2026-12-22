@@ -2,6 +2,7 @@
 #include "leshper/registry.h"
 #include "leshper/state.h"
 #include "leshtl/arena.h"
+#include "spec/command_spec.h"
 #include "ui/editor_host.h"
 #include "ui/reactors.h"
 #include "leshper/theme.h"
@@ -576,4 +577,47 @@ TEST(UiReactorTheme, EverySemanticNameTheBuiltinReactorsInternHasADefault) {
 	ASSERT_EQ(lesh_style_intern(&reg, "suggestion", &suggestion), LESH_OK);
 	table.sync(reg.styles);
 	EXPECT_TRUE(table.knows(suggestion));
+}
+
+// A LUA BUILTIN'S ARGUMENTS (#422): the first word its spec refuses is painted
+// `error.argument` while the line is typed - but not the word that ends the
+// line, which may still be on its way to a good one, and nothing past a word
+// that is not literal.
+namespace {
+
+const lesh::spec::command_spec& music_spec() {
+	static const lesh::tl::unique<lesh::spec::command_spec> built = [] {
+		lesh::spec::builder b{"music", "play songs"};
+		(void)b.option(lesh::spec::builder::root, {"-v", "--volume"}, "volume", b.value(0, "N"));
+		const auto colors = b.value();
+		b.choice(colors, "always");
+		b.choice(colors, "never");
+		(void)b.option(lesh::spec::builder::root, {"--color"}, "colour", colors);
+		(void)b.subcommand(lesh::spec::builder::root, "play", "play one");
+		(void)b.subcommand(lesh::spec::builder::root, "stop", "stop");
+		return b.finish();
+	}();
+	return *built;
+}
+
+const lesh::spec::command_spec* music_only(void*, std::string_view name) {
+	return name == "music" ? &music_spec() : nullptr;
+}
+
+} // namespace
+
+TEST(UiHighlight, ALuaBuiltinsRefusedArgumentIsMarked) {
+	highlight_fixture fixture;
+	highlighter_set_specs(fixture.self.get(), &music_only, nullptr);
+	EXPECT_TRUE(fixture.has("music --nope play", "--nope", "error.argument"));
+	EXPECT_TRUE(fixture.has("music stpo now", "stpo", "error.argument"));
+	EXPECT_TRUE(fixture.has("music --color=sometimes play", "sometimes", "error.argument"));
+	EXPECT_TRUE(fixture.has("music --color bad play", "bad", "error.argument"));
+	// A good line, the word being typed, a word that is not literal, and a
+	// command with no spec: nothing.
+	for (const char* clean : {"music -v 3 play x", "music --vol", "music sto", "music $x --nope y",
+	                          "other --nope y", "music play; music --nope"})
+		EXPECT_FALSE(fixture.any_of_style(clean, "error.argument")) << clean;
+	// Each command of a list is its own check.
+	EXPECT_TRUE(fixture.has("music --nope x; music stop", "--nope", "error.argument"));
 }
