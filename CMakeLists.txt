@@ -809,7 +809,10 @@ add_library(lesh_ui STATIC
 	src/ui/shell_knowledge.h
 	src/ui/shell_side.h
 	src/ui/shell_state_knowledge.h
+	src/ui/terminal_caps.cpp
+	src/ui/terminal_caps.h
 	src/ui/terminal_integration.cpp
+	src/ui/terminal_modes.h
 	src/ui/tty.cpp
 	src/ui/tty.h)
 # `lesh_fiber` since #202: `event_loop` owns a `fiber::scheduler` and gives every
@@ -986,6 +989,7 @@ add_executable(lesh_tests
 	tests/unit/ui_loop_tests.cpp
 	tests/unit/ui_reactor_fiber_tests.cpp
 	tests/unit/ui_rex_tests.cpp
+	tests/unit/ui_terminal_probe_tests.cpp
 	tests/unit/args_tests.cpp
 	tests/unit/executor_tests.cpp
 	tests/unit/spawn_tests.cpp

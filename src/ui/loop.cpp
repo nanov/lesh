@@ -665,11 +665,16 @@ event_loop::event_loop(loop_fds fds, loop_options options)
 	_per_byte_reads = _options.per_byte_reads
 	                  || (_options.manage_terminal && !input_push_back_permitted());
 
+	// THE ENVIRONMENT'S ANSWER (#410) until the probe's: a handful of `getenv`s.
+	if (_options.manage_terminal)
+		_caps = terminal_caps::from_environment([](const char* name) { return ::getenv(name); });
+
 	// THE POPUP'S SAVE-UNDER (#406), AUTOMATIC AND WITHOUT A SETTING: a Rex
 	// terminal under a loop that owns its terminal. The candidate check is two
 	// `getenv`s and a `stat`; the block is confirmed to be this terminal at the
 	// first read, and any failure turns the path off for the session, quietly.
-	if (_options.manage_terminal) {
+	// The host is the caps' (#410): no other terminal pays the candidate check.
+	if (_options.manage_terminal && _caps.host == terminal_host::rex) {
 		rex::rex_environment where;
 		const rex::rex_presence found = rex::detect_rex(
 			[](const char* name) -> const char* { return ::getenv(name); }, where);
@@ -997,7 +1002,7 @@ void event_loop::enter_read() {
 		const bool asking = _terminal.request_keyboard_query();
 		_terminal.enter_raw();
 		if (_terminal.query_writes() != queried)
-			_decoder.expect_colors();
+			_decoder.expect_replies();
 		if (asking)
 			_keyboard_query_deadline = clock::now() + kKeyboardQueryBound;
 	}
@@ -1100,11 +1105,8 @@ void event_loop::leave_read() {
 	// does (#98).
 	if (_have_previous && _previous.screen.cursor().column != 0 && _fds.output >= 0)
 		write_all(_fds.output, "\r\n");
-	// The terminal's own cursor shape back (#405), for whatever runs next.
-	if (_cursor_shape != 0 && _fds.output >= 0) {
-		write_all(_fds.output, "\x1b[0 q");
-		_cursor_shape = 0;
-	}
+	// The terminal's own cursor shape back (#405), for whatever runs next: the
+	// mode stack's restore carries it, in `leave_raw`'s one write (#410).
 	if (_options.manage_terminal)
 		_terminal.leave_raw();
 	// The bytes still held belong to whoever has the terminal next (#111's
@@ -1678,6 +1680,20 @@ void event_loop::note_terminal_reports(unsigned reports) noexcept {
 		note_terminal_colors();
 	if ((reports & leshper::terminal_report::synchronized_output) != 0)
 		_terminal.synchronized_output_reported(_decoder.synchronized_output());
+	// THE PROBE'S ANSWER (#410), folded in as it arrives - only what the
+	// terminal was asked: a report bit is never raised by typing into a pipe
+	// the loop asked nothing of.
+	constexpr unsigned kProbeReports = leshper::terminal_report::keyboard_flags
+	                                   | leshper::terminal_report::primary_attributes
+	                                   | leshper::terminal_report::synchronized_output
+	                                   | leshper::terminal_report::probe;
+	if ((reports & kProbeReports) != 0 && _terminal.query_writes() != 0) {
+		const terminal_host host = _caps.host;
+		const bool truecolor = _caps.truecolor;
+		_caps.absorb(_decoder.replies());
+		if (_shell != nullptr && (_caps.answered || host != _caps.host || truecolor != _caps.truecolor))
+			_shell->terminal_probed(_caps);
+	}
 	// THE ANSWER IS IN (#281): a Ctrl+Shift+letter binding init.lua made before
 	// it held its warning, and it is printed now if the answer is legacy - with
 	// the prompt up, so the frame is drawn again below it.
@@ -2856,9 +2872,9 @@ void event_loop::render() {
 			shape = terminal_integration::cursor_shape(
 				_state.keymaps.mode() == leshper::keymap_registry::vi_command,
 				_options.terminal.steady);
-		if (shape != _cursor_shape) {
+		if (shape != _terminal.modes().cursor_shape()) {
 			terminal_integration::append_cursor_shape(_out, shape);
-			_cursor_shape = shape;
+			_terminal.cursor_shape_written(shape);
 		}
 	}
 	sync.close(_out, opened);
@@ -3164,12 +3180,9 @@ void event_loop::quiesce() {
 		// And the idle work with them (#356): it touches what the command may
 		// change, and it comes back with the next frame, not with the resume.
 		_sched.park_group(group_index(fiber_group::idle));
-		// Whatever runs gets the terminal's own cursor shape (#405). An
-		// accepted line already said so in its own write.
-		if (_cursor_shape != 0 && _fds.output >= 0) {
-			write_all(_fds.output, "\x1b[0 q");
-			_cursor_shape = 0;
-		}
+		// Whatever runs gets the terminal's own cursor shape (#405): the mode
+		// stack's restore carries it in `leave_raw` below (#410). An accepted
+		// line already said so in its own write.
 		// And the screen reads (#406): a read in flight resumes, out of time, at
 		// the next prompt's first wake and finds its generation gone.
 		_sched.park_group(group_index(fiber_group::save_under));
@@ -3314,9 +3327,9 @@ std::optional<std::int32_t> event_loop::accept_current_line() {
 		}
 		if (!blank && _options.terminal.title)
 			terminal_integration::append_title(_accept_bytes, _accepted);
-		if (_cursor_shape != 0) {
+		if (_terminal.modes().cursor_shape() != 0) {
 			terminal_integration::append_cursor_shape(_accept_bytes, 0);
-			_cursor_shape = 0;
+			_terminal.cursor_shape_written(0);
 		}
 	}
 	if (_fds.output >= 0)

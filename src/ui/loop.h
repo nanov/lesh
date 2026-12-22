@@ -105,6 +105,7 @@
 #include "ui/reactor_call.h"
 #include "ui/shell_knowledge.h"
 #include "ui/shell_side.h"
+#include "ui/terminal_caps.h"
 #include "ui/tty.h"
 #include "substrate/grapheme.h"
 #include "leshtl/small_string.h"
@@ -1016,7 +1017,12 @@ public:
 	// Reads the next OSC 10/11 answer as colours, as after the loop's own
 	// query: what lets a test over a pipe, where no query is written, feed
 	// the answer through the decoder the real one takes.
-	void expect_terminal_colors() noexcept { _decoder.expect_colors(); }
+	void expect_terminal_colors() noexcept { _decoder.expect_replies(); }
+	// WHAT THE TERMINAL IS AND TAKES (#410): the environment's answer from the
+	// start, the probe's as its replies arrive. Nothing waits on it.
+	[[nodiscard]] const ui::terminal_caps& terminal_caps() const noexcept { return _caps; }
+	// The terminal's mode stack (#410), for the tests' byte assertions.
+	[[nodiscard]] const mode_stack& terminal_modes() const noexcept { return _terminal.modes(); }
 
 	// --- Idle work (#356) ----------------------------------------------------
 	//
@@ -1663,13 +1669,13 @@ private:
 	// frame's write leads with - a clear-screen's too (#411), or the erase
 	// before a bound function when no frame comes first. `_command_ran`/`_command_status`: whether a C
 	// went out since the last prompt, and the status its D reports.
-	// `_cursor_shape`: the DECSCUSR number last written, 0 for the terminal's
-	// default. `_hostname`: `gethostname`, once. `_aid`: the pid every OSC 133
+	// The DECSCUSR number last written is the mode stack's (#410), which puts
+	// the terminal's own back on every restore. `_hostname`: `gethostname`, once. `_aid`: the pid every OSC 133
 	// A and D carries, set at the read entry.
 	bool _integrate = false;
 	bool _prompted = false;
 	bool _command_ran = false;
-	std::uint8_t _cursor_shape = 0;
+	ui::terminal_caps _caps;
 	int _command_status = 0;
 	tl::small_string _integration_owed;
 	tl::small_string _accept_bytes;

@@ -1229,11 +1229,12 @@ TEST(LeshperDecodeKitty, TheQueryAnswersAreNotedAndNeverTyped) {
 	          terminal_report::keyboard_flags | terminal_report::primary_attributes);
 	EXPECT_EQ(d.decoder.take_reports(), 0u) << "taking them clears them";
 
-	// DA1 alone is a terminal that does not speak the protocol; DA2 and a
-	// non-`?` private reply are not answers to anything asked.
+	// DA1 alone is a terminal that does not speak the protocol. DA2 is the
+	// probe's (#410), not the keyboard's; `CSI > 1 u` answers nothing asked.
 	driver legacy;
 	legacy.feed("\x1B[?64;1;2c\x1B[>1;10;0c\x1B[>1u");
-	EXPECT_EQ(legacy.decoder.take_reports(), terminal_report::primary_attributes);
+	EXPECT_EQ(legacy.decoder.take_reports(),
+	          terminal_report::primary_attributes | terminal_report::probe);
 	EXPECT_TRUE(legacy.events.empty());
 
 	// Split across reads, the report survives; a `reset` does not forget it.
@@ -1248,7 +1249,7 @@ TEST(LeshperDecodeKitty, TheQueryAnswersAreNotedAndNeverTyped) {
 // DA1 that closes the keyboard query. Read only while that query is out.
 TEST(LeshperDecodeColors, TheAnswersAreNotedAndNeverTyped) {
 	driver d;
-	d.decoder.expect_colors();
+	d.decoder.expect_replies();
 	d.feed("\x1B]10;rgb:cdcd/d6d6/f4f4\x1B\\" "a" "\x1B]11;rgb:1e/1e/2e\x07"
 	       "\x1B]4;1;rgb:f3f3/8b8b/a8a8\x07" "\x1B]4;12;rgb:8/8/8\x07");
 	EXPECT_EQ(d.seen(), (lines{"U+0061"}));
@@ -1263,7 +1264,7 @@ TEST(LeshperDecodeColors, TheAnswersAreNotedAndNeverTyped) {
 
 	// Split across reads, the answer waits and is read whole.
 	driver split;
-	split.decoder.expect_colors();
+	split.decoder.expect_replies();
 	split.feed("\x1B]11;rgb:00");
 	split.feed("00/0000/ff");
 	split.feed("ff\x07");
@@ -1272,7 +1273,7 @@ TEST(LeshperDecodeColors, TheAnswersAreNotedAndNeverTyped) {
 
 	// After DA1, `ESC ]` is Alt-] again: nothing was asked.
 	driver after;
-	after.decoder.expect_colors();
+	after.decoder.expect_replies();
 	after.feed("\x1B[?62;22c");
 	after.feed("\x1B]");
 	EXPECT_EQ(after.seen(), (lines{"M-U+005D"}));
@@ -1280,7 +1281,7 @@ TEST(LeshperDecodeColors, TheAnswersAreNotedAndNeverTyped) {
 
 	// A garbled answer is consumed and changes nothing.
 	driver bad;
-	bad.decoder.expect_colors();
+	bad.decoder.expect_replies();
 	bad.feed("\x1B]11;rgb:zz/00/00\x07" "b");
 	EXPECT_EQ(bad.seen(), (lines{"U+0062"}));
 	EXPECT_FALSE(bad.decoder.colors().bg_known);
@@ -1299,10 +1300,11 @@ TEST(LeshperDecodeSynchronizedOutput, OneOrTwoIsSupportedZeroOrFourIsNot) {
 		EXPECT_EQ(d.decoder.take_reports(), terminal_report::synchronized_output) << reply;
 		EXPECT_EQ(d.decoder.synchronized_output(), supported) << reply;
 	}
-	// Another mode's answer, or one without the `$`, says nothing about 2026.
+	// Another mode's answer is the probe's (#410), and one without the `$`
+	// says nothing: neither is about 2026.
 	driver other;
 	other.feed("\x1B[?2027;2$y\x1B[?2026;2y");
-	EXPECT_EQ(other.decoder.take_reports(), 0u);
+	EXPECT_EQ(other.decoder.take_reports(), terminal_report::probe);
 	EXPECT_FALSE(other.decoder.synchronized_output());
 	EXPECT_TRUE(other.events.empty());
 }

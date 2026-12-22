@@ -1206,11 +1206,25 @@ The questions below were put to the owner. The answers:
   turns the bracket on, 0, 4 or no answer leaves it off. Both markers go in
   the frame's own buffer and the same `write(2)`, and a frame with nothing in
   it writes neither. The one flag and the one helper are
-  `leshper::synchronized_output`, owned by `ui::terminal` so the mode manager
-  (#410) can take it over. The end marker also goes out with bracketed paste
-  off whenever the terminal is handed to a command and on the exit and
-  fatal-signal restore, so a frame cut short by a failed write never leaves
-  the screen frozen.
+  `leshper::synchronized_output`, held by the mode stack (#410). The end
+  marker also goes out with bracketed paste off whenever the terminal is
+  handed to a command and on the exit and fatal-signal restore, so a frame cut
+  short by a failed write never leaves the screen frozen.
+- **One probe, one mode stack (#410).** The startup batch is the capability
+  probe: OSC 10/11, XTVERSION `CSI > 0 q`, DA2 `CSI > c`, DECRQM for 2027,
+  2031, 1004 and 1006, #411's DECRQM 2026, the kitty query and DA1, in one
+  write and never waited for. Replies become `ui::terminal_caps`: the host
+  (XTVERSION names it, the environment until then, and `REX_SERVER` keeps Rex
+  Rex because it answers as libghostty) and yes/no/unknown per feature, with
+  every feature off until it says yes. The host and its 24-bit colour reach the
+  builtin context. Every mode the editor turns on goes through
+  `ui::mode_stack` (src/ui/terminal_modes.h): set sequences in a fixed entry
+  order with bracketed paste last, resets in one write in a fixed restore order
+  (cursor shape, kitty pop, the other modes in reverse, 2026 end, paste off)
+  before every command, and the same bytes on exit and in the fatal-signal
+  handler, which a forked child does not write. The reset forms are what is
+  restored; the terminal's original values are not asked. A cache of the
+  probe across sessions is still open (where it would live).
 - **B1, B3 and B8 decided as recommended.**
   - B1: the walk stays Up's default, and binding Up to the `history_up` action
     is the opt-in.

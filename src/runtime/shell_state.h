@@ -1954,6 +1954,16 @@ public:
 	}
 	// One more change for the next call to see.
 	void note_context_change() noexcept { ++_context_generation; }
+	// WHAT THE TERMINAL SAID (#410): the interactive session's probe names the
+	// host (a LESH_HOST_*) and whether it draws 24-bit colour. Until then the
+	// context reads the environment, as every non-interactive shell does.
+	void set_terminal_probe(uint8_t host, bool truecolor) noexcept {
+		if (host == _probed_host && truecolor == _probed_truecolor)
+			return;
+		_probed_host = host;
+		_probed_truecolor = truecolor;
+		note_context_change();
+	}
 	// A nested builtin's caller gets its own facts back (run_extension); the
 	// next call refreshes them.
 	void restore_builtin_context(const builtin_context& outer) noexcept {
@@ -2710,6 +2720,9 @@ private:
 	// The terminal emulator, read from the environment once (it is the
 	// process's, not a variable's).
 	uint8_t _context_host = 0xFF;
+	// See set_terminal_probe; 0xFF until the probe answers.
+	uint8_t _probed_host = 0xFF;
+	bool _probed_truecolor = false;
 	// See raise_lazy_floor.
 	uint32_t _lazy_floor = 0;
 	// Non-owning; see set_binding_console. Null in every non-interactive shell,

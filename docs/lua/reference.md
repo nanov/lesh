@@ -605,10 +605,14 @@ Two more things happen on such a terminal with no setting, because neither
 changes what is shown (#411):
 
 - **What lesh asks.** At the first prompt it sends one batch of queries in one
-  write: DECRQM `CSI ? 2026 $ p` (does the terminal support synchronized
-  output?), the kitty keyboard query `CSI ? u`, and DA1 `CSI c`. Nothing waits
-  for the answers. They are read as input, and a terminal that never answers
-  is treated as one that said no.
+  write: its colours (OSC 10 and 11), its name and version (XTVERSION
+  `CSI > 0 q`), DA2 `CSI > c`, DECRQM `CSI ? Ps $ p` for modes 2027, 2031,
+  1004, 1006 and 2026 (synchronized output), the kitty keyboard query
+  `CSI ? u`, and DA1 `CSI c`. Nothing waits for the answers. They are read as
+  input, and a terminal that never answers is treated as one that said no.
+  Extension builtins see the terminal the answer names in their context's
+  `host`, and a terminal known to draw 24-bit colour raises `color_depth` to
+  truecolor even where `COLORTERM` was dropped (ssh, sudo).
 - **Synchronized output.** When the terminal answers DECRPM 2026 with 1 or 2,
   every frame the line editor writes goes between `CSI ? 2026 h` and
   `CSI ? 2026 l`: the prompt, each redraw with its highlight, autosuggestion,

@@ -92,6 +92,7 @@
 // exit path be a `write(2)` and two ioctls from a signal handler.
 
 #include "leshper/synchronized_output.h"
+#include "ui/terminal_modes.h"
 
 #include <cstdint>
 #include <string_view>
@@ -344,25 +345,38 @@ public:
 	// write whatever was in the uninitialised struct to the user's terminal.
 	void arm_exit_restore() const noexcept;
 
+	// THE MODES (#410). Every mode the editor turns on is one of `mode_stack`'s
+	// (terminal_modes.h): `enter_raw` writes the wanted ones, `leave_raw` and
+	// the exit restore write their resets, and nothing else in the tree writes
+	// a set sequence. Bracketed paste is wanted from the start (#97's floor);
+	// the kitty flags once the terminal says it speaks them.
+	//
+	// `set_mode` is how a later feature (focus, mouse, 2027) turns its mode on
+	// or off: written at once while the editor owns the terminal, otherwise at
+	// the next `enter_raw`. Answers false only when the write failed.
+	bool set_mode(terminal_mode mode, bool on) noexcept;
+	[[nodiscard]] const mode_stack& modes() const noexcept { return _modes; }
+	// The loop wrote a DECSCUSR into a frame (#405): its reset rides the
+	// stack's restore. 0 is the loop having written the reset itself.
+	void cursor_shape_written(std::uint8_t shape) noexcept;
+
 	// THE KITTY KEYBOARD PROTOCOL (#278), a terminal mode like bracketed paste:
 	// on while the editor owns the terminal, off whenever anything else may read
-	// it. Pushed by `enter_raw`, popped by `leave_raw` and by the exit restore,
-	// and only ever on a terminal that SAID it speaks it.
+	// it - and only ever on a terminal that SAID it speaks it.
 	//
-	// Asked once, never waited for here. The next `enter_raw` after
-	// `request_keyboard_query` writes `CSI ? u` and a DA1 `CSI c` behind it
-	// (with #411's DECRQM in front, in the same write) -
-	// AFTER the raw modes are in, so the answer cannot be echoed by a cooked
-	// line discipline, and BEFORE bracketed paste goes on, so the prompt still
-	// follows the paste toggle directly on the wire. The answers arrive as
-	// input, the decoder notes them (`terminal_report`), and the loop hands them
-	// here. A `CSI ? flags u` is support, and pushes at once if the editor is
-	// reading; a DA1 answer with none before it is a terminal that does not -
-	// terminals answer in the order asked. A terminal that answers neither stays
-	// `unknown`, which behaves exactly as `legacy` does.
+	// THE PROBE (#410) asks, once, never waited for here. The next `enter_raw`
+	// after `request_keyboard_query` writes `kStartupProbe` - AFTER the raw
+	// modes are in, so the answers cannot be echoed by a cooked line
+	// discipline, and BEFORE the modes go on, so the prompt still follows the
+	// paste toggle directly on the wire. The answers arrive as input, the
+	// decoder notes them (`terminal_report`), and the loop hands them here and
+	// to `terminal_caps`. A `CSI ? flags u` is support, and pushes at once if
+	// the editor is reading; a DA1 answer with none before it is a terminal that
+	// does not - terminals answer in the order asked. A terminal that answers
+	// neither stays `unknown`, which behaves exactly as `legacy` does.
 	enum class keyboard_protocol : std::uint8_t { unknown, legacy, kitty };
 
-	// Asks for the query at the next `enter_raw`. True the first time, on a
+	// Asks for the probe at the next `enter_raw`. True the first time, on a
 	// terminal - which is to say, when that `enter_raw` will write it.
 	bool request_keyboard_query() noexcept;
 	// The decoder saw the `CSI ? flags u` answer.
@@ -386,7 +400,9 @@ public:
 		return _keyboard_queried && !_keyboard_settled;
 	}
 	// The flags are on the terminal's stack right now.
-	[[nodiscard]] bool keyboard_pushed() const noexcept { return _keyboard_pushed; }
+	[[nodiscard]] bool keyboard_pushed() const noexcept {
+		return _modes.on(terminal_mode::kitty_keyboard);
+	}
 
 	// SYNCHRONIZED OUTPUT (#411), the one flag every frame is bracketed by. The
 	// startup batch asks DECRQM `CSI ? 2026 $ p` ahead of the kitty query, so
@@ -402,15 +418,19 @@ public:
 	void synchronized_output_reported(bool supported) noexcept;
 	// The answer without the asking: a test's or the bench's terminal that
 	// said yes over a pipe. The shell never calls it.
-	void assume_synchronized_output(bool supported) noexcept { _synchronized.set(supported); }
+	void assume_synchronized_output(bool supported) noexcept {
+		_modes.set_synchronized(supported);
+		publish_restore();
+	}
 	[[nodiscard]] const leshper::synchronized_output& synchronized() const noexcept {
-		return _synchronized;
+		return _modes.synchronized();
 	}
 
 private:
 	bool apply(const struct termios& modes) noexcept;
-	void push_keyboard() noexcept;
-	void pop_keyboard() noexcept;
+	bool write_modes(const mode_bytes& bytes) noexcept;
+	// The stack's restore, copied to the exit path's POD after every change.
+	void publish_restore() const noexcept;
 
 	int _fd = -1;
 	bool _raw = false;
@@ -419,11 +439,14 @@ private:
 	bool _keyboard_query_wanted = false;
 	bool _keyboard_queried = false;
 	bool _keyboard_settled = false;
-	bool _keyboard_pushed = false;
 	bool _palette_wanted = false;
 	bool _palette_queried = false;
 	unsigned _query_writes = 0;
-	leshper::synchronized_output _synchronized;
+	mode_stack _modes = [] {
+		mode_stack floor;
+		(void)floor.set(terminal_mode::bracketed_paste, true);
+		return floor;
+	}();
 	// The modes at the first `enter_raw`: what the world gets back.
 	struct termios _original{};
 };
@@ -436,11 +459,12 @@ private:
 // normal exit, the assert-and-die path, a fatal-signal handler, and before
 // every command.
 //
-// Async-signal-safe means what it says: one `tcgetpgrp`, one `tcsetattr`, one
-// `write(2)` of the keyboard-protocol pop when one is pushed (#278) and one of
-// the bracketed-paste-off sequence - synchronized output's end in front of it
-// when the terminal takes the bracket (#411) - and no allocation, no stdio,
-// no lock. It reads a file-scope POD armed by `terminal::arm_exit_restore`.
+// Async-signal-safe means what it says: one `tcgetpgrp`, one `tcsetattr` and
+// one `write(2)` of the mode stack's restore (#410) - the bytes `leave_raw`
+// would write at that instant, copied into a file-scope POD after every mode
+// change - and no allocation, no stdio, no lock. Nothing is written for the
+// modes when the editor did not own the terminal: a command was running, and
+// it had them all back already.
 //
 // Restores ONLY IF WE STILL OWN THE TTY (fish's `restore_term_mode`:
 // `if (getpgrp() == tcgetpgrp(STDIN_FILENO))`). Two things go wrong without the
@@ -479,26 +503,32 @@ int install_fatal_restore_handlers() noexcept;
 // file-scope POD.
 [[nodiscard]] bool exit_restore_armed() noexcept;
 
-// The two sequences the exit path writes, named so a test can assert the bytes
-// rather than an escape literal it retyped.
-inline constexpr std::string_view kBracketedPasteOn = "\x1b[?2004h";
-inline constexpr std::string_view kBracketedPasteOff = "\x1b[?2004l";
-// The same, behind synchronized output's end (#411): what `leave_raw` and the
-// exit restore write, in one write, while the terminal takes the bracket.
-inline constexpr std::string_view kSynchronizedEndPasteOff = "\x1b[?2026l\x1b[?2004l";
+// Bracketed paste's two, the mode stack's (terminal_modes.h).
+inline constexpr std::string_view kBracketedPasteOn =
+	kTerminalModeBytes[static_cast<std::size_t>(terminal_mode::bracketed_paste)].on;
+inline constexpr std::string_view kBracketedPasteOff =
+	kTerminalModeBytes[static_cast<std::size_t>(terminal_mode::bracketed_paste)].off;
 
-// The kitty keyboard protocol's three (#278). PUSH flag 1, disambiguate - Esc,
+// The kitty keyboard protocol's (#278). PUSH flag 1, disambiguate - Esc,
 // Alt and Ctrl chords as `CSI ... u` - plus flag 4, report alternate keys, and
 // 4 is NEEDED rather than nice: under flag 1 alone Alt-Shift-. arrives as `.`
 // with two modifiers, losing the `>` that `ESC >` carried and that M-> binds,
 // and a Ctrl chord on a non-Latin layout needs the base-layout key to find its
 // control code. POP one entry, the one we pushed, so whatever a parent pushed
-// beneath it survives. QUERY is the support question, with DA1 behind it as
-// the sentinel the spec recommends - and the startup batch, so DECRQM for
-// synchronized output (#411) rides in front of it in the same write.
-inline constexpr std::string_view kKeyboardProtocolPush = "\x1b[>5u";
-inline constexpr std::string_view kKeyboardProtocolPop = "\x1b[<u";
-inline constexpr std::string_view kKeyboardProtocolQuery = "\x1b[?2026$p\x1b[?u\x1b[c";
+// beneath it survives. The two are the mode stack's (terminal_modes.h).
+inline constexpr std::string_view kKeyboardProtocolPush =
+	kTerminalModeBytes[static_cast<std::size_t>(terminal_mode::kitty_keyboard)].on;
+inline constexpr std::string_view kKeyboardProtocolPop =
+	kTerminalModeBytes[static_cast<std::size_t>(terminal_mode::kitty_keyboard)].off;
+// THE PROBE (#410), after the colours below and in the same write: XTVERSION
+// `CSI > 0 q` (the terminal's name and version, `DCS > | text ST`), DA2
+// `CSI > c`, DECRQM for 2027, 2031, 1004 and 1006, then #411's DECRQM for
+// 2026, the kitty keyboard query `CSI ? u` and DA1 `CSI c` - the sentinel the
+// kitty spec recommends, and last because terminals answer in the order
+// asked. Nothing waits on any of it; `ui::terminal_caps` is what came back.
+inline constexpr std::string_view kStartupProbe =
+	"\x1b[>0q\x1b[>c\x1b[?2027$p\x1b[?2031$p\x1b[?1004$p\x1b[?1006$p"
+	"\x1b[?2026$p\x1b[?u\x1b[c";
 // THE TERMINAL'S COLOURS (#381 follow-up, owner 2026-12-21): its foreground
 // (OSC 10) and background (OSC 11), asked ONCE A SESSION, in the same write as
 // the keyboard query and ahead of it, so both answers come before its DA1

@@ -1125,6 +1125,31 @@ for at most 50 ms after the query; no other line waits.
 _Avoid_: "CSI u mode" for the whole protocol; CSI u is the key encoding,
 and the mode is the pushed flags.
 
+**Capability probe** _[lesh]_:
+The one write of terminal queries at the first interactive prompt (#410):
+OSC 10/11, XTVERSION `CSI > 0 q`, DA2 `CSI > c`, DECRQM for 2027, 2031, 1004,
+1006 and 2026, the kitty query `CSI ? u`, and DA1 `CSI c` last, because
+terminals answer in the order asked. Nothing waits for it. The decoder reads
+the replies like keys, and `ui::terminal_caps` turns them into a **host**
+(Rex, Ghostty, kitty, iTerm2, WezTerm, other) and a yes/no/unknown per feature.
+Until the replies arrive the caps are the environment's, every feature is
+`unknown`, and an `unknown` feature is not used. The host and whether it draws
+24-bit colour reach every extension builtin through the builtin context.
+_Avoid_: "terminal detection" for the environment sniffing alone; the probe is
+the terminal answering for itself.
+
+**Mode stack** _[lesh]_:
+`ui::mode_stack` (#410), the one owner of every terminal mode the editor turns
+on: bracketed paste, the kitty flags, focus, mouse, 2027, application
+cursor/keypad, the alternate screen, plus the cursor shape and the
+synchronized-output end marker. `enter` writes the wanted modes in a fixed
+order, and `leave` writes all their resets in one write before any command
+gets the terminal, which also covers `exec` and Ctrl-Z. The same restore bytes
+go to the exit path and the fatal-signal handler, and only the process that
+armed them writes them.
+_Avoid_: writing a mode's set sequence anywhere else; a mode the stack does not
+know is a mode nothing restores.
+
 **Bind** _[lesh]_:
 The builtin that edits keymaps from shell code: `bind KEYS ACTION`, `bind -m
 KEYMAP`, `bind -N`, `bind -l` (#117), `bind -a` and `bind -r` (#256), and `bind -x KEYS FUNCTION` (#186), which

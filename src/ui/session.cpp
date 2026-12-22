@@ -561,6 +561,10 @@ public:
 	std::int32_t execute(std::string_view line) override;
 	std::int32_t port_call(std::string_view code) override;
 	std::int32_t run_function(std::string_view name) override;
+	// The probe's host and depth into the builtin context (#410, #433).
+	void terminal_probed(const terminal_caps& caps) override {
+		_state.set_terminal_probe(static_cast<std::uint8_t>(caps.host), caps.truecolor);
+	}
 	// zsh's `edit-command-line` (#374), run where `run_function` runs a bound
 	// function: the terminal handed back and `$BUFFER` live.
 	std::int32_t edit_command_line();

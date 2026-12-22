@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstddef>
+#include <cstring>
 #include <optional>
 #include <string_view>
 #include <utility>
@@ -507,6 +508,14 @@ tl::small_string well_formed(tl::small_string text) {
 }
 
 void input_decoder::feed_to(std::string_view bytes, input_instant now, event_sink out) {
+	// THE PROBE'S WINDOW (#410) is bounded from the first input after it: a
+	// terminal that never sends DA1 gets Alt-] and Alt-P back after that.
+	if (_awaiting_replies) {
+		if (!_replies_until)
+			_replies_until = now + reply_timeout;
+		else if (now >= *_replies_until)
+			_awaiting_replies = false;
+	}
 	_held.append(bytes);
 	drain(out);
 	arm(now);
@@ -520,8 +529,13 @@ void input_decoder::expire_to(input_instant now, event_sink out) {
 		return;
 	// A REPORT CUT IN TWO (#396) waits `report_timeout` more, once: `ESC [`
 	// and a private marker is never a key.
-	if (!_report_waited && _held.size() >= 3 && _held[1] == '['
-	    && static_cast<unsigned char>(_held[2]) >= '<' && static_cast<unsigned char>(_held[2]) <= '?') {
+	// So is an OSC or an XTVERSION answer while the probe's are awaited (#410).
+	const bool private_csi = _held.size() >= 3 && _held[1] == '['
+	                         && static_cast<unsigned char>(_held[2]) >= '<'
+	                         && static_cast<unsigned char>(_held[2]) <= '?';
+	const bool probe_reply = _awaiting_replies && _held.size() >= 2
+	                         && (_held[1] == ']' || (_held[1] == 'P' && (_held.size() == 2 || _held[2] == '>')));
+	if (!_report_waited && (private_csi || probe_reply)) {
 		_report_waited = true;
 		_deadline = now + report_timeout;
 		return;
@@ -599,8 +613,16 @@ size_t input_decoder::consume_escape(std::string_view rest, event_sink out) {
 		return consume_csi(rest, out);
 	if (next == 'O')
 		return consume_ss3(rest, out);
-	if (next == ']' && _awaiting_colors)
+	if (next == ']' && _awaiting_replies)
 		return consume_osc(rest);
+	// XTVERSION's `DCS > | text ST` (#410), only while the probe is answered:
+	// otherwise `ESC P` is Alt-P. `ESC P` alone waits for its next byte.
+	if (next == 'P' && _awaiting_replies) {
+		if (rest.size() < 3)
+			return 0;
+		if (byte_at(rest, 2) == '>')
+			return consume_dcs(rest);
+	}
 	if (next == static_cast<unsigned char>(escape_byte)) {
 		// ESC ESC. The first is a key press in its own right and the second
 		// begins whatever follows it; resolving that here rather than waiting is
@@ -766,26 +788,74 @@ size_t input_decoder::consume_osc(std::string_view rest) {
 	return length;
 }
 
+// An XTVERSION answer, `ESC P > | text ESC \` (#410): consumed whole and
+// kept. Zero while its end has not arrived; a string that runs past any
+// plausible answer is dropped rather than held for ever.
+size_t input_decoder::consume_dcs(std::string_view rest) {
+	constexpr std::size_t kLongest = 512;
+	const std::size_t end = rest.find("\x1b\\", 2);
+	if (end == std::string_view::npos)
+		return rest.size() > kLongest ? rest.size() : 0;
+	std::string_view body = rest.substr(2, end - 2);
+	if (body.substr(0, 2) == ">|") {
+		body.remove_prefix(2);
+		const std::size_t keep = std::min(body.size(), sizeof _replies.version);
+		std::memcpy(_replies.version, body.data(), keep);
+		_replies.version_size = static_cast<std::uint8_t>(keep);
+		_reports |= terminal_report::probe;
+	}
+	return end + 2;
+}
+
 void input_decoder::note_report(std::string_view rest, unsigned char intermediate,
                                 unsigned char final_byte, unsigned first,
                                 unsigned second) noexcept {
 	const unsigned row = first;
-	// `?` straight after the `[`: the DEC private form both answers use. DA2's
-	// `CSI > ... c` is a different question, and nobody asked it.
+	// DA2, `CSI > Pp ; Pv ; Pc c` (#410): the terminal's type and version.
+	if (byte_at(rest, 2) == '>') {
+		if (final_byte == 'c') {
+			_replies.secondary = true;
+			_replies.secondary_type = first;
+			_replies.secondary_version = second;
+			_reports |= terminal_report::probe;
+		}
+		return;
+	}
+	// `?` straight after the `[`: the DEC private form the other answers use.
 	if (byte_at(rest, 2) != '?')
 		return;
-	if (final_byte == 'u')
+	if (final_byte == 'u') {
+		_replies.kitty_keyboard = true;
 		_reports |= terminal_report::keyboard_flags;
-	else if (final_byte == 'c') {
+	} else if (final_byte == 'c') {
 		_reports |= terminal_report::primary_attributes;
-		// The colour answers come before the DA1 one, or not at all.
-		_awaiting_colors = false;
+		_replies.primary = true;
+		// The attributes, each below 64 a bit: `62;22;52` is a VT220 with ANSI
+		// colour and OSC 52.
+		// The digits are the one numeric parser's, as in `parse_parameters`.
+		const auto limit = static_cast<std::uint64_t>(policy_for(numeric_site::csi_parameter).high);
+		std::uint64_t attributes = 0;
+		for (std::size_t at = 3; at < rest.size();) {
+			const digit_run run = scan_digits(rest.substr(at), 10, limit);
+			if (run.consumed != 0 && run.value < 64)
+				attributes |= std::uint64_t{1} << run.value;
+			at += run.consumed;
+			if (at >= rest.size() || rest[at] != ';')
+				break;
+			++at;
+		}
+		_replies.primary_attributes = attributes;
+		// Every other answer comes before the DA1 one, or not at all.
+		_awaiting_replies = false;
 	}
-	else if (final_byte == 'y' && intermediate == '$' && first == 2026) {
-		// DECRPM for synchronized output (#411). 1 set, 2 reset: the terminal
-		// knows the mode. 0 not recognised, 4 permanently reset: it does not.
-		_synchronized_output = second == 1 || second == 2;
-		_reports |= terminal_report::synchronized_output;
+	else if (final_byte == 'y' && intermediate == '$') {
+		// DECRPM: 1 set, 2 reset, 3 and 4 permanently so, 0 not recognised.
+		for (std::size_t i = 0; i < probed_mode_numbers.size(); ++i) {
+			if (probed_mode_numbers[i] != first)
+				continue;
+			_replies.modes[i] = static_cast<std::uint8_t>(std::min(second, 4u));
+			_reports |= first == 2026 ? terminal_report::synchronized_output : terminal_report::probe;
+		}
 	}
 	else if (final_byte == 'R' && row > 0) {
 		// DECXCPR, `CSI ? row ; column R`: unambiguous, so taken whenever it

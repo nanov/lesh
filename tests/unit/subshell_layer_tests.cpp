@@ -565,6 +565,27 @@ TEST_F(SubshellLayerLane, TheContextIsPreparedNotBuiltPerCall) {
 	EXPECT_NE(state.builtin_context_for_call().stdout_kind, LESH_STREAM_CAPTURE);
 }
 
+TEST_F(SubshellLayerLane, TheProbesHostAndDepthReachTheContext) {
+	// #410: what the interactive session's probe heard wins over the
+	// environment, once, and a host that draws 24-bit colour lifts a depth TERM
+	// alone put at 256.
+	(void)layered("TERM=xterm-256color; COLORTERM=");
+	EXPECT_EQ(state.builtin_context_for_call().color_depth, LESH_COLOR_DEPTH_256);
+	const uint64_t refreshes = state.builtin_context_refreshes();
+	state.set_terminal_probe(LESH_HOST_WEZTERM, true);
+	EXPECT_EQ(state.builtin_context_for_call().host, LESH_HOST_WEZTERM);
+	EXPECT_EQ(state.builtin_context_for_call().color_depth, LESH_COLOR_DEPTH_TRUECOLOR);
+	state.set_terminal_probe(LESH_HOST_WEZTERM, true);
+	(void)state.builtin_context_for_call();
+	EXPECT_EQ(state.builtin_context_refreshes(), refreshes + 1) << "the same answer moves nothing";
+	state.set_terminal_probe(LESH_HOST_OTHER, false);
+	EXPECT_EQ(state.builtin_context_for_call().color_depth, LESH_COLOR_DEPTH_256);
+	// TERM=dumb stays no colour whatever the host.
+	state.set_terminal_probe(LESH_HOST_KITTY, true);
+	(void)layered("TERM=dumb");
+	EXPECT_EQ(state.builtin_context_for_call().color_depth, LESH_COLOR_DEPTH_NONE);
+}
+
 TEST_F(SubshellLayerLane, TheSwitchTurnsTheLaneOff) {
 	state.set_subshells_in_layer(false);
 	EXPECT_EQ(layered("x=$(if true; then echo a; fi)"), 0u);
