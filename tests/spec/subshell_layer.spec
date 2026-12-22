@@ -928,6 +928,102 @@ x=$( (/bin/sh -c 'kill -s TERM $PPID'; echo not printed); echo "inner $?"); s=$?
 echo end
 
 
+# ---- S. #331 phase 6: a `( )` in a script runs in a layer ----
+#
+# No terminal to hand over, so the `( )` is a layer of the shell's own process
+# rather than a fork: its state comes back at the boundary, its unwinds stop
+# there, and its commands are spawned from the layer (phase 5) or fork it
+# where it stands (phase 4). Most cases above with a top-level `( )` run on it
+# too; these are the shapes the phase names.
+
+# S01: phase 6 (cd, and the command that runs where the body is)
+--- S01
+mkdir d; : >d/inside; T=$PWD
+( cd d; ls ); ( cd /tmp && pwd )
+[ "$PWD" = "$T" ] && echo home
+
+# S02: phase 6 (status, exit, errexit and an exiting function stop at the boundary)
+--- S02
+( exit 3 ); echo $?
+( exit 300 ); echo $?
+( set -e; false; echo no ); echo $?
+e() { exit 5; }; ( e; echo no ); echo "fn $?"
+f() { ( return 7 ); echo "ret $?"; }; f
+for i in 1 2; do ( break ); echo "i=$i"; done
+( false ) || echo or-ok
+! ( true ); echo "neg $?"
+
+# S03: phase 6 (the body's EXIT trap runs at its boundary; the shell's does not run there)
+--- S03
+( trap 'echo t' EXIT; : ); echo after
+( trap 'echo T; exit 7' EXIT; echo body ); echo $?
+trap 'echo parent-exit' EXIT
+( echo inside ); echo outside
+
+# S04: phase 6 (nested, and the state each level hands back)
+--- S04
+x=1; ( x=2; ( echo $x; x=3; ( echo $x; exit 4 ); echo "inner $?" ); echo $x ); echo $x
+( ( echo nested; exit 4 ); echo "inner $?" ); echo "outer $?"
+a=1; set -- p q r
+( a=2; set -- s t; shift; readonly ro=1; export EX=x; g() { :; }; echo "$a $1 $#" )
+echo "$a $# $1 ${ro-unset} ${EX-unset}"; command -v g >/dev/null || echo no-g
+
+# S05: phase 6 (exec's redirections last until the boundary)
+--- S05
+( exec >file; echo x ); echo "file: $(cat file)"
+( exec 3>f3 ); { echo hi >&3; } 2>/dev/null || echo fd3-closed
+( exec 2>/dev/null; ls /nonexistent ); echo "st=$?"
+
+# S06: phase 6 (externals and pipelines spawned from the layer; #306's last command)
+--- S06
+( /bin/echo ext; echo b | tr b B ); echo "pipe $?"
+( sh -c 'exit 6' ); echo $?
+( printf 'a\nb\n' | while read l; do echo "<$l>"; done )
+( a=1; export a; /usr/bin/env | grep '^a=' ); /usr/bin/env | grep -c '^a=' || :
+( exec /bin/echo exec-ok; echo no )
+( echo a; /bin/echo b; echo c ) >out; cat out
+( x=$(/bin/echo in-cs; echo more); echo "[$x]" )
+( PATH=/nonexistent; ls 2>/dev/null; echo "ls $?" ); ls / >/dev/null && echo ls-back
+
+# S07: phase 6, #434 (under a trap, a command signalling its parent signals the
+# subshell the layer stands for; an outsider's signal runs the trap after it)
+--- S07
+exec 2>/dev/null
+trap 'echo trapped-int' INT
+trap 'echo trapped-term' TERM
+( /bin/sh -c 'kill -s INT $PPID'; echo not printed ); echo "int $?"
+( :; /bin/sh -c 'kill -s TERM $PPID' | cat; echo not printed ); echo "pipe $?"
+( ( /bin/sh -c 'kill -s TERM $PPID'; echo not printed ); echo "inner $?" ); echo "outer $?"
+me=$$
+( sleep 0.2; kill -s TERM $me ) &
+( :; sleep 0.6; echo printed ); echo "outsider $?"
+wait
+trap - INT TERM
+( trap 'echo sub-int' INT; /bin/sh -c 'kill -s INT $PPID'; echo after-kill ); echo "subtrap $?"
+
+# S08: phase 6, no trap: R08's divergence for `( )`
+--- S08 [divergence: #331 phase 5's accepted $PPID divergence, for `( )`. dash, bash and zsh run the command under a subshell, so the kill ends the subshell, $? is 143 and `after 143` is printed; LESH_SPAWN=fork and LESH_SUBSHELL=fork do the same. -15: lesh dies of the SIGTERM]
+( /bin/sh -c 'kill -s TERM $PPID'; echo not printed ); echo "after $?"
+=== expect [status: -15]
+
+# S09: phase 6 (what forks the body where it stands: ulimit, a job, an
+# alias; and what it hands back)
+--- S09
+( ulimit -n 64; ulimit -n ); ulimit -n | grep -qv '^64$' && echo ulimit-back
+( sleep 0.1 & ); echo bg-ok
+( alias q='echo aliased'
+q ) 2>/dev/null; q 2>/dev/null || echo no-alias
+m=$(umask); ( umask 077; umask ); [ "$(umask)" = "$m" ] && echo umask-back
+
+# S10: phase 6 (an `exec` inside a command whose own redirection holds the same
+# fd: the command puts the fd back, and the layer's boundary leaves it so - G03
+# in a `$( )`, and a second `exec` on the fd before it)
+--- S10
+exec 2>&1 9>&1
+x=$( { exec 9>&1; } 6>&2 9<&-; echo in >&9 ); echo "[$x]"; echo test >&9
+( exec 9>/dev/null; { exec 9>&1; } 9<&-; echo hidden >&9 ); echo shown >&9
+
+
 # ---- L. leshnici's builtins in a `$( )` (#433) ----
 #
 # Under `set -o leshnici` cat, head, tail and ls are lesh's own builtins and run

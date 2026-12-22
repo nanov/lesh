@@ -54,7 +54,15 @@ protected:
 		const auto parsed = parse(pool, source, &state);
 		last_status = ex.run(parsed);
 		forked = ex.forked_out_of_layer();
+		spawned = ex.spawned_in_layer();
+		parentheses = ex.subshells_layered();
 		return ex.captured_in_layer();
+	}
+
+	// Runs `src` and answers how many `( )` ran in a layer (#331 phase 6).
+	uint64_t layered_parentheses(std::string_view src) {
+		(void)layered(src);
+		return parentheses;
 	}
 
 	std::string value_of(std::string_view name) const {
@@ -65,6 +73,10 @@ protected:
 	int last_status = 0;
 	// How many of the last run's layered bodies forked partway (#331 phase 4).
 	uint64_t forked = 0;
+	// And how many commands and pipelines they spawned (phase 5).
+	uint64_t spawned = 0;
+	// How many `( )` the last run ran in a layer (phase 6).
+	uint64_t parentheses = 0;
 };
 
 } // namespace
@@ -994,6 +1006,210 @@ TEST_F(SubshellLayerInterrupt, ASpawnedCommandEndsTheBodyAsAForkedOneDoes) {
 	                             "x=$(f; sleep 10; echo no); echo \"after $? [$x]\"\n");
 	EXPECT_EQ(trapped.out, "ready\ncaught\nafter 130 []\n");
 	const outcome died = both("f() { :; }\necho ready\nx=$(f; sleep 10; echo no); echo after\n");
+	EXPECT_EQ(died.out, "ready\n");
+	EXPECT_EQ(died.status, 128 + SIGINT);
+}
+
+// --- #331 phase 6: a `( )` with no terminal runs in a layer -----------------
+
+TEST_F(SubshellLayerLane, ParenthesesRunInTheLayer) {
+	const std::string before = shell_state::physical_working_directory().c_str();
+	EXPECT_EQ(layered_parentheses("a=1; set -- p q; (a=2; b=3; cd /; set -- x; f() { :; };"
+	                              " readonly ro=1; export EX=1; alias q=r; umask 077); one=$1"),
+	          1u);
+	EXPECT_EQ(forked, 0u);
+	EXPECT_EQ(value_of("a"), "1");
+	EXPECT_EQ(value_of("b"), "<unset>");
+	EXPECT_EQ(value_of("ro"), "<unset>");
+	EXPECT_EQ(value_of("EX"), "<unset>");
+	EXPECT_EQ(value_of("one"), "p");
+	EXPECT_FALSE(state.has_function("f"));
+	EXPECT_EQ(std::string{shell_state::physical_working_directory().c_str()}, before);
+	const mode_t mask = ::umask(022);
+	::umask(mask);
+	EXPECT_NE(mask, 077);
+}
+
+TEST_F(SubshellLayerLane, NestedParenthesesAreLayersInsideTheFirst) {
+	// Only the outermost counts: the inner ones are layers of a layer.
+	EXPECT_EQ(layered_parentheses("x=1; (x=2; (x=3; (exit 4)); y=$?; [ $x = 2 ] && [ $y = 4 ]); z=$?"),
+	          1u);
+	EXPECT_EQ(value_of("x"), "1");
+	EXPECT_EQ(value_of("y"), "<unset>");
+	EXPECT_EQ(value_of("z"), "0");
+	EXPECT_EQ(layered_parentheses("(:); (:); x=$( (:) )"), 2u);
+}
+
+TEST_F(SubshellLayerLane, StatusAndUnwindsStopAtTheParentheses) {
+	EXPECT_EQ(layered_parentheses("(exit 3)"), 1u);
+	EXPECT_EQ(last_status, 3);
+	EXPECT_EQ(layered_parentheses("(set -e; false; a=no); s=$?"), 1u);
+	EXPECT_EQ(value_of("s"), "1");
+	EXPECT_FALSE(state.opts().exit_on_error);
+	EXPECT_EQ(layered_parentheses("f() { (return 5); r=$?; }; f"), 1u);
+	EXPECT_EQ(value_of("r"), "5");
+	EXPECT_EQ(layered_parentheses("for i in 1 2; do (break); done"), 2u);
+	EXPECT_EQ(value_of("i"), "2");
+	EXPECT_EQ(layered_parentheses("e() { exit 6; }; (e; a=no); s=$?"), 1u);
+	EXPECT_EQ(value_of("s"), "6");
+	EXPECT_EQ(layered_parentheses("(trap 'w=t' EXIT; :); t=${w-unset}"), 1u);
+	EXPECT_EQ(value_of("t"), "unset");
+}
+
+TEST_F(SubshellLayerLane, CommandsInsideAreSpawnedNotForked) {
+	EXPECT_EQ(layered_parentheses("(cd / && /usr/bin/true; /usr/bin/true); s=$?"), 1u);
+	EXPECT_EQ(spawned, 2u);
+	EXPECT_EQ(forked, 0u);
+	EXPECT_EQ(layered_parentheses("(echo a | /usr/bin/tr a b >/dev/null; /bin/sh -c 'exit 7'); s=$?"),
+	          1u);
+	EXPECT_EQ(spawned, 2u);
+	EXPECT_EQ(forked, 0u);
+	EXPECT_EQ(value_of("s"), "7");
+}
+
+TEST_F(SubshellLayerLane, WhatTheLayerCannotCarryForksTheParentheses) {
+	EXPECT_EQ(layered_parentheses("(a=1; exec /bin/sh -c 'exit 4'); s=$?"), 1u);
+	EXPECT_EQ(forked, 1u);
+	EXPECT_EQ(value_of("s"), "4");
+	EXPECT_EQ(layered_parentheses("(ulimit -n 64; exit 2); s=$?"), 1u);
+	EXPECT_EQ(forked, 1u);
+	EXPECT_EQ(value_of("s"), "2");
+}
+
+TEST_F(SubshellLayerLane, ParenthesesNestPastTheLayerCap) {
+	// 70 levels in this process: the 65th forks out of the 64th layer (one
+	// fork, not 70 - this runs on the debug binary), and the rest are layers
+	// of that child, whose status comes back through every boundary.
+	std::string script;
+	for (int i = 0; i < 70; ++i)
+		script += "( a=" + std::to_string(i) + "; ";
+	script += "exit 3";
+	for (int i = 0; i < 70; ++i)
+		script += " )";
+	script += "; s=$?";
+	EXPECT_EQ(layered_parentheses(script), 1u);
+	EXPECT_EQ(forked, 1u);
+	EXPECT_EQ(value_of("s"), "3");
+	EXPECT_EQ(value_of("a"), "<unset>");
+}
+
+TEST_F(SubshellLayerLane, WhatKeepsTheForkOfTheParentheses) {
+	EXPECT_EQ(layered_parentheses("{ set -x; (a=1); set +x; } 2>/dev/null"), 0u);
+	EXPECT_EQ(layered_parentheses("trap 'echo z' ZERR; (a=1); trap - ZERR"), 0u);
+	// A job and a pipeline stage: the child is forked first, and the `( )`
+	// replaces it (#306).
+	EXPECT_EQ(layered_parentheses("(a=1) & wait"), 0u);
+	EXPECT_EQ(layered_parentheses("(a=1) | :"), 0u);
+	state.set_subshells_in_layer(false);
+	EXPECT_EQ(layered_parentheses("(a=1)"), 0u);
+	state.set_subshells_in_layer(true);
+}
+
+TEST_F(SubshellLayerEquivalence, ParenthesesHandBackTheState) {
+	EXPECT_EQ(run("T=$PWD; a=1; set -- p q r\n"
+	              "(a=2; cd /; set -- s t; shift; readonly ro=1; export EX=x; echo \"$a $PWD $1 $#\")\n"
+	              "echo \"$a $# $1 ${ro-unset} ${EX-unset}\"\n"
+	              "[ \"$PWD\" = \"$T\" ] && echo home\n"
+	              "(g() { echo def; }; g); g 2>/dev/null || echo no-g\n"
+	              "x=1; (x=2; (echo $x; x=3); echo $x); echo $x\n"
+	              "m=$(umask); (umask 077); [ \"$(umask)\" = \"$m\" ] && echo umask-back\n"
+	              "(export EE=1); /usr/bin/env | grep -c '^EE=' || :\n"
+	              "(exec 3>f3); { echo hi >&3; } 2>/dev/null || echo fd3-closed\n"
+	              "(exec >f; echo x); echo \"file: $(cat f)\"\n"
+	              "(PATH=/nonexistent; ls 2>/dev/null; echo \"ls $?\"); ls / >/dev/null && echo ls-back\n")
+	              .out,
+	          "2 / t 1\n1 3 p unset unset\nhome\ndef\nno-g\n2\n2\n1\numask-back\n0\nfd3-closed\n"
+	          "file: x\nls 127\nls-back\n");
+}
+
+TEST_F(SubshellLayerEquivalence, ParenthesesStatusExitAndTraps) {
+	EXPECT_EQ(run("(exit 3); echo $?\n"
+	              "(exit 300); echo $?\n"
+	              "(set -e; false; echo no); echo \"st=$?\"\n"
+	              "(trap 'echo t' EXIT; :); echo after\n"
+	              "(trap 'echo T; exit 7' EXIT; echo body); echo $?\n"
+	              "( (echo nested; exit 4); echo \"inner $?\"); echo \"outer $?\"\n"
+	              "e() { exit 5; }; (e; echo no); echo \"fn $?\"\n"
+	              "f() { (return 7); echo \"ret $?\"; }; f\n"
+	              "for i in 1 2; do (break); echo \"i=$i\"; done\n"
+	              "(false) || echo or-ok\n"
+	              "! (true); echo \"neg $?\"\n"
+	              "trap 'echo parent-exit' EXIT\n"
+	              "(echo inside); echo outside\n"
+	              "set -e; (false); echo not-reached\n")
+	              .out,
+	          "3\n44\nst=1\nt\nafter\nbody\nT\n7\nnested\ninner 4\nouter 0\nfn 5\nret 7\ni=1\ni=2\n"
+	          "or-ok\nneg 1\ninside\noutside\nparent-exit\n");
+}
+
+TEST_F(SubshellLayerEquivalence, ParenthesesAndTheCommandsInThem) {
+	EXPECT_EQ(run("mkdir -p d; : >d/inside\n"
+	              "(cd d; ls); (cd /tmp && pwd)\n"
+	              "(/bin/echo ext; echo b | tr b B); echo \"pipe $?\"\n"
+	              "(sh -c 'exit 6'); echo $?\n"
+	              "(printf 'a\\nb\\n' | while read l; do echo \"<$l>\"; done)\n"
+	              "(a=1; export a; /usr/bin/env | grep '^a='); /usr/bin/env | grep -c '^a=' || :\n"
+	              "(exec /bin/echo exec-ok; echo no)\n"
+	              "(echo a; /bin/echo b; echo c) >out; cat out\n"
+	              "(echo err >&2; /bin/sh -c 'echo err2 >&2') 2>&1\n"
+	              "(x=$(/bin/echo in-cs; echo more); echo \"[$x]\")\n"
+	              "(sleep 0.1 &); echo bg-ok\n"
+	              "(cat <<EOF\nhere\nEOF\n)\n"
+	              "(echo $$) | grep -q \"^$$\\$\" && echo pid-same\n")
+	              .out,
+	          "inside\n/tmp\next\nB\npipe 0\n6\n<a>\n<b>\na=1\n0\nexec-ok\na\nb\nc\nerr\nerr2\n"
+	          "[in-cs\nmore]\nbg-ok\nhere\npid-same\n");
+}
+
+TEST_F(SubshellLayerEquivalence, ParenthesesUnderATrap) {
+	// A command signalling its parent signals the subshell the layer stands
+	// for: it ends with 128+signo and the shell's trap never runs for it
+	// (#434). An outsider's signal runs the trap, after the `( )`.
+	EXPECT_EQ(run("exec 2>/dev/null\n"
+	              "trap 'echo trapped-int' INT\n"
+	              "trap 'echo trapped-term' TERM\n"
+	              "(/bin/sh -c 'kill -s INT $PPID'; echo not printed); echo \"int $?\"\n"
+	              "(:; /bin/sh -c 'kill -s TERM $PPID' | cat; echo not printed); echo \"pipe $?\"\n"
+	              "( (/bin/sh -c 'kill -s TERM $PPID'; echo not printed); echo \"inner $?\");"
+	              " echo \"outer $?\"\n"
+	              "me=$$\n"
+	              "(sleep 0.2; kill -s TERM $me) &\n"
+	              "(:; sleep 0.6; echo printed); echo \"outsider $?\"\n"
+	              "wait\n"
+	              "trap - INT TERM\n"
+	              "(trap 'echo sub-int' INT; /bin/sh -c 'kill -s INT $PPID'; echo after-kill);"
+	              " echo \"subtrap $?\"\n")
+	              .out,
+	          "int 130\npipe 143\ninner 143\nouter 0\nprinted\ntrapped-term\noutsider 0\n"
+	          "sub-int\nafter-kill\nsubtrap 0\n");
+}
+
+TEST_F(SubshellLayerEquivalence, WithoutATrapAKilledParentIsTheShellInParentheses) {
+	// The divergence #331 phase 5 accepted (spec R08), now for `( )`: a
+	// command spawned from the layer has this shell as its parent, so `kill
+	// $PPID` with the default disposition ends the shell; under either fork
+	// switch it ends the subshell and the script goes on.
+	const std::string script =
+		"exec 2>/dev/null\n(/bin/sh -c 'kill -s TERM $PPID'; echo not printed); echo \"after $?\"\n";
+	for (const char* lane : {"LESH_SUBSHELL=fork ", "LESH_SPAWN=fork "}) {
+		const outcome forked = run_in(script, lane, "");
+		EXPECT_EQ(forked.out, "after 143\n") << lane;
+		EXPECT_EQ(forked.status, 0) << lane;
+	}
+	const outcome spawned = run_in(script, "", "");
+	EXPECT_EQ(spawned.out, "");
+	EXPECT_EQ(spawned.status, 128 + SIGTERM);
+}
+
+TEST_F(SubshellLayerInterrupt, ParenthesesEndAsAForkedOneDoes) {
+	const outcome looping = both("trap 'echo caught' INT\necho ready\n"
+	                             "(while :; do :; done); echo \"after $?\"\n");
+	EXPECT_EQ(looping.out, "ready\ncaught\nafter 130\n");
+	EXPECT_EQ(looping.status, 0);
+	const outcome waiting = both("trap 'echo caught' INT\necho ready\n"
+	                             "(:; sleep 10; echo no); echo \"after $?\"\n");
+	EXPECT_EQ(waiting.out, "ready\ncaught\nafter 130\n");
+	const outcome died = both("echo ready\n(:; sleep 10; echo no); echo after\n");
 	EXPECT_EQ(died.out, "ready\n");
 	EXPECT_EQ(died.status, 128 + SIGINT);
 }

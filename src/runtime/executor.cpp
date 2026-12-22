@@ -651,8 +651,10 @@ bool tree_walking_executor::save_fd(int fd, tl::arena_array<saved_fd>* restore) 
 	// it back means closing it, and that is what the sentinel records. Pushing
 	// nothing here is what leaked fds past their construct (#34).
 	const int flags = fcntl(fd, F_GETFD);
+	const uint32_t mark =
+		in_layer() ? static_cast<uint32_t>(_layer_fds.size()) : saved_fd::kNoLayer;
 	if (flags == -1 && errno == EBADF) {
-		restore->push({fd, saved_fd::closed});
+		restore->push({fd, saved_fd::closed, false, mark});
 		return true;
 	}
 	const int copy = flags == -1 ? -1 : fcntl(fd, F_DUPFD_CLOEXEC, 10);
@@ -663,7 +665,7 @@ bool tree_walking_executor::save_fd(int fd, tl::arena_array<saved_fd>* restore) 
 	// The copy a lazy fork's child points at its pipe (become_layer_child).
 	if (stood_aside) [[unlikely]]
 		_suspended_sinks.back().copy = copy;
-	restore->push({fd, copy, (flags & FD_CLOEXEC) != 0});
+	restore->push({fd, copy, (flags & FD_CLOEXEC) != 0, mark});
 	return true;
 }
 
@@ -2029,11 +2031,36 @@ int tree_walking_executor::drop_unwritable_output(const char* name, const tree& 
 }
 
 void tree_walking_executor::restore_fds(tl::arena_array<saved_fd>& saved) {
+	// AN `exec` INSIDE THIS COMMAND, IN A LAYER (#331): `( { exec 9>&1; } 9<&- )`.
+	// The exec recorded fd 9 as the command had it - closed - for the layer's
+	// boundary; the restore below puts back what fd 9 was before the command,
+	// and the exec's change is gone with it, as it is in a forked child. The
+	// record would close fd 9 again at the boundary, so it goes now.
+	if (_layer_fds.size() > 0) [[unlikely]]
+		drop_layer_fds_under(saved);
 	restore_fd_entries({saved.data(), saved.size()});
 	// Emptied because this is now the only thing that CLOSES fds: a second call on
 	// the same array would close descriptors that have since been handed out to
 	// something else.
 	saved.truncate(0);
+}
+
+void tree_walking_executor::drop_layer_fds_under(const tl::arena_array<saved_fd>& saved) noexcept {
+	for (const saved_fd& entry : saved) {
+		if (entry.original < 0 || entry.layer_mark == saved_fd::kNoLayer)
+			continue;
+		size_t kept = std::min<size_t>(entry.layer_mark, _layer_fds.size());
+		for (size_t i = kept; i < _layer_fds.size(); ++i) {
+			const saved_fd& held = _layer_fds[i];
+			if (held.original != entry.original) {
+				_layer_fds[kept++] = held;
+				continue;
+			}
+			if (held.saved >= 0)
+				::close(held.saved);
+		}
+		_layer_fds.resize(kept);
+	}
 }
 
 void tree_walking_executor::restore_fd_entries(std::span<const saved_fd> saved) {
@@ -5231,8 +5258,10 @@ int tree_walking_executor::run_subshell(const tree& t, node_index n) {
 	// shell's own EXIT trap cannot be set, or this would not be reached.
 	//
 	// Inside a layered `$( )` the `( )` is one layer more (#331 phase 3): its
-	// output must reach the capture's sink, and nothing in there forks.
-	if (_capture_layers != 0) [[unlikely]]
+	// output must reach the capture's sink, and nothing in there forks. So is
+	// one inside a layered `( )` (phase 6), and for a reason that comes before
+	// the claim below: this process is the shell, not a child to replace.
+	if (_capture_layers != 0 || lazy_layer()) [[unlikely]]
 		return run_subshell_in_layer(t, n);
 	if (may_replace_child(t, n)) {
 		_state.enter_subshell(subshell_role::foreground_job);
@@ -5248,6 +5277,16 @@ int tree_walking_executor::run_subshell(const tree& t, node_index n) {
 			status = from_trap;
 		return status;
 	}
+	// With no terminal to hand over, the body runs in a layer of this process
+	// instead (#331 phase 6): see subshell_fits_layer.
+	if (subshell_fits_layer()) {
+		if (const int status = run_subshell_as_layer(t, n); status != kLayerRefused)
+			return status;
+	}
+	return run_subshell_forked(t, n);
+}
+
+int tree_walking_executor::run_subshell_forked(const tree& t, node_index n) {
 	// A separate execution environment whose changes do not escape. Forking gives
 	// that for free: the child mutates its own copy of shell state.
 	std::fflush(nullptr);
@@ -10576,18 +10615,22 @@ int tree_walking_executor::spawn_in_layer(tl::arena_array<char*>& argv,
 // aside (fd 1 is then a file, the forked body's case, kept there), or
 // under a trap on a stop signal, as spawn_in_layer. A signal a stage sends
 // this shell is answered as spawn_in_layer answers its command's (#434).
+//
+// With no `$( )` open at all - a layered `( )` (#331 phase 6) - there is no
+// sink: the last stage writes the shell's own fd 1, as at top level.
 int tree_walking_executor::pipeline_in_layer(const tree& t, node_index n) {
 	tl::string* const sink = _state.captured_output();
-	if (sink == nullptr || _state.signals_need_a_subshell())
+	if ((sink == nullptr && _capture_layers != 0) || _state.signals_need_a_subshell())
 		return kLaneRefused;
 	tl::arena_array<char> out{_pool, 256};
 	int ended_by = 0;
-	const int status = run_pipeline_without_fork(t, n, &out, _state.signals_a_subshell_resets(),
-	                                             &ended_by);
+	const int status = run_pipeline_without_fork(t, n, sink != nullptr ? &out : nullptr,
+	                                             _state.signals_a_subshell_resets(), &ended_by);
 	if (status == kLaneRefused)
 		return status;
 	++_spawned_in_layer;
-	sink->append(std::string_view{out.data(), out.size()});
+	if (sink != nullptr)
+		sink->append(std::string_view{out.data(), out.size()});
 	if (ended_by != 0) [[unlikely]]
 		return end_layer_by_signal(ended_by);
 	return status;
@@ -10610,22 +10653,72 @@ int tree_walking_executor::run_subshell_in_layer(const tree& t, node_index n) {
 	if (!enter_layer(entry, subshell_role::detached)) [[unlikely]] {
 		if (fork_out_of_layer(shell_state::unscoped::process))
 			return 0;
-		return run_subshell(t, n);
+		// The child of that fork has no layer left, and the `( )` is an
+		// ordinary one there; a layer nobody can fork out of forks the `( )`.
+		return _layer_stack.empty() ? run_subshell(t, n) : run_subshell_forked(t, n);
 	}
 	// Its output is where the `( )` is: the capture's string, or the fd a
 	// redirection around it named.
 	entry.lazy = true;
 	entry.sink = _state.captured_output();
-	int status = 0;
-	if (t[n].children_count > 0) {
-		// The `( )` that would have replaced a forked child passes the claim
-		// to its own last command (#306), which then replaces the lazy fork's
-		// child. Nothing in the layer itself execs: an external forks first.
-		if (is_claimed(t, n))
-			claim_last_command(t, t.child_of(t[n], 0));
-		status = run_node(t, t.child_of(t[n], 0));
-	}
-	return leave_layer(entry, status);
+	return leave_layer(entry, run_layered_subshell_body(t, n));
+}
+
+// The body of a layered `( )`, its last command claimed (#306) as the forked
+// child claimed it: a lazy fork's child then execs that command rather than
+// forking once more, since the child ends at this `( )`'s boundary. Nothing
+// in the layer itself execs - an external is spawned or forks first - and
+// the claim this shell had is put back afterwards.
+int tree_walking_executor::run_layered_subshell_body(const tree& t, node_index n) {
+	if (t[n].children_count == 0)
+		return 0;
+	const uint64_t claimed_tree = _last_tree;
+	const node_index claimed_node = _last_node;
+	const bool claimed_shells = _claim_is_shells;
+	claim_last_command(t, t.child_of(t[n], 0));
+	const int status = run_node(t, t.child_of(t[n], 0));
+	_last_tree = claimed_tree;
+	_last_node = claimed_node;
+	_claim_is_shells = claimed_shells;
+	return status;
+}
+
+// A `( )` WITH NO TERMINAL TO HAND OVER RUNS IN A LAYER (#331 phase 6): a
+// script's, `-c`'s, a forked child's. Not in an interactive shell or under
+// `set -m`, where a foreground `( )` keeps the terminal for the jobs it runs
+// and Ctrl-Z must stop it (the interactive fiber's phase, not this one); not
+// under LESH_SUBSHELL=fork; and not where capture_in_layer refuses a `$( )`:
+// `set -x` (PS4 may expand anything), `set -n` and a ZERR trap. A `( ) &`
+// and a `( )` pipeline stage never get here as a fork of this shell: their
+// child is forked first, and the `( )` replaces it (#306).
+bool tree_walking_executor::subshell_fits_layer() const noexcept {
+	if (!_state.subshells_in_layer() || _state.interactive() || _state.opts().monitor ||
+	    _state.tty_fd() >= 0 || _state.forms_process_groups())
+		return false;
+	if (_state.opts().trace || _state.opts().no_exec)
+		return false;
+	// Nothing collects fd 1 here, as nothing did for the fork.
+	if (_state.captured_output() != nullptr)
+		return false;
+	return _state.signals().disposition_of(kZerrTrap) != disposition::handler;
+}
+
+// THE `( )`'S FORK, SKIPPED (#331 phase 6). The body runs in a layer of this
+// process whose boundary is the child's `_exit` (leave_layer): its state comes
+// back, its unwinds stop there, its EXIT trap runs there. Its standard output
+// is the shell's own fd 1, so no sink. An external command or a pipeline
+// inside is spawned from the layer (spawn_in_layer, pipeline_in_layer) under
+// the signal window; what the layer cannot carry forks the body where it is
+// (fork_out_of_layer), and the child finishes it. The last external is
+// spawned, and its status is the `( )`'s, as the command exec'd in the
+// child's place (#306) gave it; `$!` is not touched by either.
+int tree_walking_executor::run_subshell_as_layer(const tree& t, node_index n) {
+	layer_entry entry;
+	if (!enter_layer(entry, subshell_role::detached)) [[unlikely]]
+		return kLayerRefused;
+	entry.lazy = true;
+	++_subshells_layered;
+	return leave_layer(entry, run_layered_subshell_body(t, n));
 }
 
 // WHAT A BUILTIN MAY DO IN A LAYERED `$( )` (#331 phase 4), asked when the
