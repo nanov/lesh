@@ -263,6 +263,15 @@ TEST_F(SubshellLayerLane, WhatTheSpawnLaneCannotCarryForks) {
 	// A job.
 	EXPECT_EQ(run_counting("x=$(:; /bin/echo j & wait)", spawned), 1u);
 	EXPECT_EQ(value_of("x"), "j");
+	// A trap on a real signal: the command's parent must be a subshell.
+	EXPECT_EQ(run_counting("trap ': ' USR2; x=$(:; /bin/echo t; echo u | tr u U)", spawned), 1u);
+	EXPECT_EQ(spawned, 0u);
+	EXPECT_EQ(value_of("x"), "t\nU");
+	EXPECT_EQ(layered("x=$(/bin/echo s; echo v)"), 0u);   // starts with it: the forked lane
+	EXPECT_EQ(value_of("x"), "s\nv");
+	EXPECT_EQ(run_counting("trap - USR2; trap ': ' EXIT; x=$(:; /bin/echo e)", spawned), 0u);
+	EXPECT_EQ(spawned, 1u);
+	EXPECT_EQ(run_counting("trap - EXIT", spawned), 0u);
 	// LESH_SPAWN=fork: phase 4's lazy fork, and a body that starts with an
 	// external keeps the forked lane.
 	state.set_spawns_without_fork(false);
@@ -653,6 +662,39 @@ TEST_F(SubshellLayerEquivalence, ThePathTheBodySetIsTheOneSearched) {
 	              "tool 2>/dev/null || echo \"none $?\"\n")
 	              .out,
 	          "[in-a\n0]\n[in-b\n0]\n[in-a\nin-b]\n[127]\nnone 127\n");
+}
+
+TEST_F(SubshellLayerEquivalence, ATrapOnARealSignalKeepsTheFork) {
+	// yash's sigint1-p.tst "cmdsub, other, command -> keep": the command signals
+	// its parent, which must be a subshell whose traps were reset - so the
+	// subshell dies and the shell's trap never runs, in all three lanes.
+	EXPECT_EQ(run("exec 2>/dev/null\n"
+	              "trap 'echo trapped; trap - INT' INT\n"
+	              "x=$(/bin/sh -c 'kill -s INT $PPID'; echo not printed); s=$?; echo \"[$x] $s\"\n"
+	              "f() { :; }\n"
+	              "x=$(f; /bin/sh -c 'kill -s INT $PPID'; echo not printed); s=$?; echo \"[$x] $s\"\n"
+	              "trap 'echo trapped-term' TERM\n"
+	              "x=$(f; /bin/sh -c 'kill -s TERM $PPID' | cat; echo not printed); s=$?;"
+	              " echo \"[$x] $s\"\n")
+	              .out,
+	          "[] 130\n[] 130\n[] 143\n");
+}
+
+TEST_F(SubshellLayerEquivalence, WithoutATrapAKilledParentIsTheShellInTheSpawnLane) {
+	// The owner's open question on #331 phase 5, documented per lane: a command
+	// spawned from the layer has this shell as its parent, so `kill $PPID` with
+	// the default disposition ends the shell; under either fork switch it ends
+	// the subshell and the script goes on.
+	const std::string script =
+		"exec 2>/dev/null\nx=$(/bin/sh -c 'kill -s TERM $PPID'; echo not printed); echo \"after $?\"\n";
+	for (const char* lane : {"LESH_SUBSHELL=fork ", "LESH_SPAWN=fork "}) {
+		const outcome forked = run_in(script, lane, "");
+		EXPECT_EQ(forked.out, "after 143\n") << lane;
+		EXPECT_EQ(forked.status, 0) << lane;
+	}
+	const outcome spawned = run_in(script, "", "");
+	EXPECT_EQ(spawned.out, "");
+	EXPECT_EQ(spawned.status, 128 + SIGTERM);
 }
 
 TEST_F(SubshellLayerInterrupt, ASpawnedCommandEndsTheBodyAsAForkedOneDoes) {

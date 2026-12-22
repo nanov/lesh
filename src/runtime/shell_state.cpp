@@ -4047,7 +4047,14 @@ uint32_t shell_state::binding_level(std::string_view name) const noexcept {
 bool shell_state::enter_layer(subshell_role role) {
 	if (_layers.size() >= kMaxLayerDepth)
 		return false;
+	// Read before the reset below, and only when some trap has an action: the
+	// common case pays the any_handler scan it already paid.
+	const bool handlers = _signals.any_handler();
+	const bool signal_handlers = _layers.empty()
+	                                 ? handlers && _signals.any_signal_handler()
+	                                 : _layers.back().signal_handlers;
 	layer_frame& f = _layers.emplace_back();
+	f.signal_handlers = signal_handlers;
 	f.undo_mark = static_cast<uint32_t>(_shadowed.size());
 	f.scope_depth = static_cast<uint32_t>(_scope_marks.size());
 	f.array_mark = static_cast<uint32_t>(_layer_arrays.size());
@@ -4069,7 +4076,7 @@ bool shell_state::enter_layer(subshell_role role) {
 	_signals.set_table_only(true);
 	// What enter_subshell does to the state, as table state: see the header.
 	// The trap table is copied only when the reset changes it.
-	if (_signals.any_handler()) {
+	if (handlers) {
 		save_traps();
 		_signals.reset_handlers_in_table();
 	}
