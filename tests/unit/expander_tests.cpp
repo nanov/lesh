@@ -1879,6 +1879,61 @@ TEST_F(SubstringTest, AnUnsupportedModifierIsABadSubstitution) {
 	}
 }
 
+// bash's case modification (#429): bash's preset only. Every expectation was
+// measured against bash 5.3 under a UTF-8 locale; zsh 5.9 and dash call each
+// form a bad substitution, and so do the lesh and sh presets.
+TEST_F(SubstringTest, CaseModificationIsBashsAndOnlyBashs) {
+	params.vars["x"] = "hello World";
+	for (const char* form : {"${x^^}", "${x^}", "${x,,}", "${x,}", "${x~~}", "${x~}", "${x^^[lo]}"}) {
+		const std::string src = std::string("echo ") + form;
+		EXPECT_TRUE(refused(src)) << "lesh: " << form;
+	}
+	install_sh();
+	EXPECT_TRUE(refused("echo ${x^^}")) << "sh";
+	options = zsh_opt::option_flags{zsh_opt::preset_flags(emulation::bash)};
+	EXPECT_EQ(e("echo ${x^^} ${x,,} ${x^} ${x,} ${x~~} ${x~}"),
+	          (fields_t{"echo", "HELLO", "WORLD", "hello", "world", "Hello", "World", "hello",
+	                    "World", "HELLO", "wORLD", "Hello", "World"}));
+}
+
+TEST_F(SubstringTest, CaseModificationMatchesOneCharacterAtATime) {
+	options = zsh_opt::option_flags{zsh_opt::preset_flags(emulation::bash)};
+	params.vars["x"] = "hello World";
+	params.vars["p"] = "l";
+	params.vars["y"] = "ab";
+	EXPECT_EQ(e("echo \"${x^^[lo]}\" \"${x,,[W]}\" \"${x^[h]}\" \"${x^[e]}\""),
+	          (fields_t{"echo", "heLLO WOrLd", "hello world", "Hello World", "hello World"}))
+		<< "the single operators look at the first character only";
+	EXPECT_EQ(e("echo \"${x^^?}\" \"${x^^*}\" \"${x^^ll}\" \"${x~~[a-h]}\" \"${x^^$p}\""),
+	          (fields_t{"echo", "HELLO WORLD", "HELLO WORLD", "hello World", "HEllo WorlD",
+	                    "heLLo WorLd"}));
+	EXPECT_EQ(e("echo ${y^^\"a\"} ${y^^[!a]} ${y^^\\b}"), (fields_t{"echo", "Ab", "aB", "aB"}))
+		<< "a quoted pattern character is itself";
+}
+
+TEST_F(SubstringTest, CaseModificationMapsBeyondAscii) {
+	options = zsh_opt::option_flags{zsh_opt::preset_flags(emulation::bash)};
+	params.vars["x"] = "ünï Δέλτα";
+	params.vars["s"] = "ÿß";
+	params.vars["h"] = "héllo";
+	EXPECT_EQ(e("echo \"${x^^}\" \"${x~~}\" \"${x^}\" ${s^^}"),
+	          (fields_t{"echo", "ÜNÏ ΔΈΛΤΑ", "ÜNÏ δΈΛΤΑ", "Ünï Δέλτα", "Ÿß"}))
+		<< "Unicode's simple mapping: ß has no one-character upper case";
+	EXPECT_EQ(e("echo ${h^^[é]} ${h^^[[:alpha:]]} ${h^^?}"),
+	          (fields_t{"echo", "hÉllo", "HÉLLO", "HÉLLO"}))
+		<< "a pattern character is a code point, not a byte";
+}
+
+TEST_F(SubstringTest, CaseModificationOnArgumentsAndAnUnsetName) {
+	options = zsh_opt::option_flags{zsh_opt::preset_flags(emulation::bash)};
+	params.args = {"abc", "dEf"};
+	params.separators = " \t\n";
+	EXPECT_EQ(e("echo \"${@^^}\" \"${*^}\" ${*~~}"),
+	          (fields_t{"echo", "ABC", "DEF", "Abc DEf", "ABC", "DeF"}))
+		<< "each argument on its own, then \"${*^}\" joined";
+	EXPECT_EQ(e("echo \"[${unset^^}]\""), (fields_t{"echo", "[]"}));
+}
+
 TEST_F(SubstringTest, TheOperatorsAroundItAreUntouched) {
 	params.vars["x"] = "abcdef";
 	params.args = {"a", "b"};

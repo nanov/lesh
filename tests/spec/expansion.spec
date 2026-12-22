@@ -793,3 +793,6 @@ cat <<-'E'
 
 --- a dollar before = or ~ is text: zsh's switches are not POSIX (#351)
 v='a b'; set -- x; echo $=v $~v "$=v" $=1 $==v
+
+--- bash's case modification is a bad substitution here (#429)
+for f in '${x^^}' '${x,}' '${x~~}' '${x^[a]}'; do (x=ab; eval "echo $f"; echo no) 2>/dev/null; echo "st=$?"; done

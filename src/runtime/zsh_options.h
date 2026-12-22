@@ -269,7 +269,8 @@ enum class opt : uint8_t {
 	// bash's associative arrays (#365): a hash subscript's quotes are removed,
 	// an odd `(k v ...)` list gives its last key an empty value, a conversion
 	// between an indexed and an associative array is refused, and `typeset -p`
-	// prints bash's `declare` form.
+	// prints bash's `declare` form. Also bash's case modification, `${x^^}`
+	// and its kin (#429), which zsh refuses as a bad substitution.
 	basharrays,
 	zsharithmetic,        // floating point, `#c`, `[#16]`: zsh's arithmetic
 	// The directory options, read by `cd`, `pushd` and `popd` and, for

@@ -195,6 +195,7 @@ enum class param_op {
 	replace,            // ${x/pat/rep} and its forms, see replace_kind  (#240)
 	filter,             // ${x:#pat}: the value, or each element, unless it matches (#368)
 	modify,             // ${x:h}, ${x:gs/l/r/}: zsh's modifiers, `argument` the chain (#372)
+	change_case,        // ${x^pat} ${x^^pat} ${x,pat} ${x,,pat} ${x~pat} ${x~~pat}: bash's (#429)
 	// Anything else. A "bad substitution", never a value: before #239 an operator
 	// lesh did not know was read as part of the NAME or dropped, so `${x:1:1}`
 	// substituted all of x and `${x/a/b}` nothing, both at status zero.
@@ -209,8 +210,9 @@ struct parsed_parameter {
 	std::string_view argument;   // for `substring`, the offset; for `replace`, the pattern
 	std::string_view length;     // `substring` only, when has_length
 	// `replace`: the replacement. `substring`: the modifier chain after the
-	// offset or the length, zsh's `${x:1:2:h}` (#372), or empty - one field for
-	// the two rather than a member every `$x` parse would have to clear.
+	// offset or the length, zsh's `${x:1:2:h}` (#372), or empty. `change_case`:
+	// the operator as written, `^^` or `,` (#429). One field for the three
+	// rather than a member every `$x` parse would have to clear.
 	std::string_view replacement;
 	bool colon = false;  // the colon variants also treat empty as unset
 	bool has_length = false;
@@ -543,7 +545,15 @@ parsed_parameter parse_parameter(std::string_view body) noexcept {
 		case '+': out.op = param_op::use_alternate; break;
 		case '#': out.op = doubled ? param_op::trim_prefix_long : param_op::trim_prefix_short; break;
 		case '%': out.op = doubled ? param_op::trim_suffix_long : param_op::trim_suffix_short; break;
-		default: out.op = param_op::invalid; return out;  // `${x^^}`, `${x,}`
+		case '^': case ',': case '~':
+			// bash's case modification (#429), `argument` the pattern each
+			// character is matched against. The expander refuses it outside
+			// the bash preset, as zsh and dash do.
+			out.op = param_op::change_case;
+			out.replacement = body.substr(at, at + 1 < body.size() && body[at + 1] == op ? 2 : 1);
+			out.argument = body.substr(at + out.replacement.size());
+			return out;
+		default: out.op = param_op::invalid; return out;  // `${x@Q}`, `${x!}`
 	}
 	at += doubled ? 2 : 1;
 	out.argument = at <= body.size() ? body.substr(at) : std::string_view{};
@@ -2366,6 +2376,11 @@ expander::array_step expander::expand_array_parameter(
 		// zsh's modifiers on each element (#372), after the slice when there
 		// is one: the operators' evaluation, as below.
 		step.status = expand_modifier_operator(name, true, body, ctx, out, step.no_content);
+		return step;
+	}
+	if (op == param_op::change_case) [[unlikely]] {
+		// bash's, each element before any join (#429).
+		step.status = case_elements(sel, replacement, argument, body, ctx, out, step.no_content);
 		return step;
 	}
 	if (op != param_op::use_default && op != param_op::assign_default &&
@@ -4292,7 +4307,7 @@ void expander::report_unset_message(std::string_view name, std::string_view mess
 	_zsh_exit = _zsh_error;
 }
 
-// bash's `${x^}: bad substitution`, or zsh's bare `bad substitution`.
+// bash's `${x@Z}: bad substitution`, or zsh's bare `bad substitution`.
 void expander::bad_substitution(std::string_view body) noexcept {
 	if (_options.on(zsh_opt::opt::zshdiagnostics))
 		fail("bad substitution");
@@ -5450,6 +5465,16 @@ bool expander::expand_with_flags(const flag_spec& f, std::string_view rest, expa
 					}
 					break;
 				}
+				case param_op::change_case: {
+					// bash's (#429), behind zsh's flags in the bash preset only.
+					if (!_options.on(zsh_opt::opt::basharrays))
+						return false;
+					const std::string_view pat =
+						p.argument.empty() ? p.argument : filter_pattern(p.argument);
+					for (size_t i = 0; i < words.size(); ++i)
+						words[i] = case_changed(words[i], p.replacement, pat);
+					break;
+				}
 				case param_op::none:
 				case param_op::length:
 				case param_op::invalid:
@@ -5846,6 +5871,126 @@ operated:
 		return expansion_status::expansion_error;
 	}
 	return status;
+}
+
+// bash 5.3's case modification (#429). The pattern is matched against one
+// character at a time - a code point, not a grapheme, as bash reads it - so
+// `${x^^ll}` changes nothing and `${x^^*}` everything. The single operators
+// look at the first character only: `${x^[e]}` on `hello` is `hello`. The
+// mapping is Unicode's simple one, (U)'s and typeset -u's (#397), so `ß`
+// stays and `ÿ` becomes `Ÿ`, as bash 5.3 gives in a UTF-8 locale; lesh reads
+// every word as UTF-8, where bash in the C locale maps ASCII only. `~`
+// toggles: a character with a lower case is lowered, any other raised.
+std::string_view expander::case_changed(std::string_view value, std::string_view spelling,
+                                        std::string_view pattern) noexcept {
+	const char mode = spelling[0];
+	const bool every = spelling.size() == 2;
+	tl::arena_array<char> built{_pool, value.size() + 8};
+	for (size_t i = 0; i < value.size();) {
+		const grapheme::decoded d = grapheme::decode(value, i);
+		const size_t length = d.valid ? d.length : 1;
+		const std::string_view character = value.substr(i, length);
+		if ((!every && i > 0) || !d.valid ||
+		    (!pattern.empty() && !pmatch(pattern, character))) {
+			copy_bytes(built.extend(length), character.data(), length);
+			i += length;
+			if (!every) {
+				const std::string_view rest = value.substr(i);
+				copy_bytes(built.extend(rest.size()), rest.data(), rest.size());
+				break;
+			}
+			continue;
+		}
+		char32_t mapped = d.cp;
+		if (mode == '^') {
+			mapped = unicode::to_upper(d.cp);
+		} else if (mode == ',') {
+			mapped = unicode::to_lower(d.cp);
+		} else {
+			mapped = unicode::to_lower(d.cp);
+			if (mapped == d.cp)
+				mapped = unicode::to_upper(d.cp);
+		}
+		char bytes[4];
+		const size_t n = unicode::encode_utf8(mapped, bytes);
+		copy_bytes(built.extend(n), bytes, n);
+		i += length;
+	}
+	return pin(std::string_view{built.data(), built.size()});
+}
+
+[[gnu::noinline]] expansion_status expander::expand_case_operator(
+	std::string_view name, bool found, std::string_view value, std::string_view spelling,
+	std::string_view argument, std::string_view body, expand_context ctx,
+	tl::arena_array<std::string_view>& out, bool& nothing) noexcept {
+	if (!_options.on(zsh_opt::opt::basharrays)) {
+		bad_substitution(body);
+		_fatal_error = true;
+		return expansion_status::expansion_error;
+	}
+	// The pattern is not content of the word, and may assign the variable.
+	const bool outer_empty_at = _saw_empty_at;
+	const bool outer_other = _saw_other_content;
+	value = pin_value(value, argument);
+	const std::string_view pat = argument.empty() ? argument : filter_pattern(argument);
+	_saw_empty_at = outer_empty_at;
+	_saw_other_content = outer_other;
+	if (name == "@" || name == "*") {
+		if (name == "*" && ctx.double_quoted) {
+			// Each argument on its own, then joined: `"${*^}"` on `ab cd` is
+			// `Ab Cd`.
+			const std::string_view sep = _params.ifs();
+			for (size_t i = 1; i <= _params.positional_count(); ++i) {
+				std::string_view arg;
+				if (!_params.positional_at(i, arg))
+					continue;
+				if (i > 1 && !sep.empty())
+					append_value(sep.substr(0, 1), ctx);
+				append_value(case_changed(arg, spelling, pat), ctx);
+			}
+			_field_started = true;
+			return expansion_status::ok;
+		}
+		each_argument(ctx, out, nothing, [&](std::string_view arg, const auto& into) {
+			into(case_changed(arg, spelling, pat));
+		});
+		return expansion_status::ok;
+	}
+	if (!found) {
+		if (report_unset(name))
+			return expansion_status::parameter_unset;
+		value = {};
+	}
+	const std::string_view built = case_changed(value, spelling, pat);
+	if (ctx.split)
+		append_unquoted(built, ctx, _options.on(zsh_opt::opt::shwordsplit), out);
+	else
+		append_value(built, ctx);
+	return expansion_status::ok;
+}
+
+[[gnu::noinline]] expansion_status expander::case_elements(
+	const selection& sel, std::string_view spelling, std::string_view argument,
+	std::string_view body, expand_context ctx, tl::arena_array<std::string_view>& out,
+	bool& nothing) noexcept {
+	if (!_options.on(zsh_opt::opt::basharrays)) {
+		bad_substitution(body);
+		_fatal_error = true;
+		return expansion_status::expansion_error;
+	}
+	// COPIED before the pattern is expanded, which may write the variable
+	// `sel` views (array_view's rule).
+	const uint32_t n = sel.last - sel.first;
+	auto* const views = reinterpret_cast<std::string_view*>(
+		_blocks.take((n == 0 ? 1 : n) * sizeof(std::string_view), alignof(std::string_view)));
+	for (uint32_t i = 0; i < n; ++i)
+		views[i] = sel.elements[sel.first + i];
+	const array_view copy = pack_views(views, n);
+	const std::string_view pat = argument.empty() ? argument : filter_pattern(argument);
+	for (uint32_t i = 0; i < n; ++i)
+		views[i] = case_changed(copy[i], spelling, pat);
+	nothing = !emit_elements(pack_views(views, n), 0, n, sel.as_fields, ctx, out);
+	return expansion_status::ok;
 }
 
 // `${!a[@]}` and `${!a[*]}` (#348): an Array's indices, 0-based as ksharrays
@@ -6789,6 +6934,17 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 							p.name, found, body, ctx, out, nothing);
 						if (modified != expansion_status::ok)
 							status = modified;
+						if (nothing)
+							segment_is_content = false;
+						break;
+					}
+
+					case param_op::change_case: {
+						bool nothing = false;
+						const expansion_status changed = expand_case_operator(
+							p.name, found, value, p.replacement, p.argument, body, ctx, out, nothing);
+						if (changed != expansion_status::ok)
+							status = changed;
 						if (nothing)
 							segment_is_content = false;
 						break;
