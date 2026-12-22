@@ -28,6 +28,10 @@ struct completion_providers::record {
 	tl::unique<spec::command_spec> spec;
 	// The spec's escape hatches: the id a value carries is an index here.
 	tl::vector<int> functions;
+	// The subcommands a Tab descended into, each its path of names joined by
+	// `\x1f`: compiled whole, where the rest of a large table is only names
+	// (#407 phase 3).
+	tl::vector<tl::small_string> expanded;
 	bool compile_failed = false;
 	// Moved on by every registration of the name, so a handle from an earlier
 	// one names nothing; false once a handle closed it.
@@ -64,7 +68,8 @@ namespace {
 } // namespace
 
 const spec::owner_hooks completion_providers::kSpecHooks{&completion_providers::on_resolve,
-                                                         &completion_providers::on_dynamic};
+                                                         &completion_providers::on_dynamic,
+                                                         &completion_providers::on_expand};
 
 void completion_providers::publish(record& one) const noexcept {
 	if (_abi == nullptr)
@@ -79,6 +84,7 @@ void completion_providers::forget_compiled(record& one) noexcept {
 	for (const int ref : one.functions)
 		luaL_unref(_L, LUA_REGISTRYINDEX, ref);
 	one.functions.clear();
+	one.expanded.clear();
 	one.spec.reset();
 	one.compile_failed = false;
 }
@@ -239,17 +245,50 @@ const spec::command_spec* completion_providers::on_resolve(void* record_) {
 	if (one.compile_failed)
 		return nullptr;
 	// THE FIRST TAB compiles the table (#407), on the lane, in one walk.
-	completion_providers& self = *one.owner;
-	lua_State* const L = self._lane;
+	return one.owner->compile(one);
+}
+
+const spec::command_spec* completion_providers::compile(record& one) {
+	lua_State* const L = _lane;
+	// A recompile references every function again.
+	for (const int ref : one.functions)
+		luaL_unref(_L, LUA_REGISTRYINDEX, ref);
+	one.functions.clear();
 	lua_rawgeti(L, LUA_REGISTRYINDEX, one.fn_ref);
 	tl::small_string error;
-	one.spec = compile_spec(L, -1, one.name, one.functions, error);
+	one.spec = compile_spec(L, -1, one.name, one.functions, error,
+	                        std::span<const tl::small_string>{one.expanded.data(), one.expanded.size()});
 	lua_pop(L, 1);
 	if (one.spec == nullptr) {
 		one.compile_failed = true;
-		self.report(one, error.c_str());
+		report(one, error.c_str());
 	}
 	return one.spec.get();
+}
+
+const spec::command_spec* completion_providers::on_expand(void* record_, const spec::command_spec& old,
+                                                          spec::index node) {
+	auto& one = *static_cast<record*>(record_);
+	if (one.compile_failed || one.spec.get() != &old)
+		return nullptr;
+	// THE FIRST DESCENT into a deferred subcommand compiles the table again
+	// with that subtree whole (#407 phase 3): the root and the subtrees
+	// already descended into are walked again, the rest stay names.
+	spec::index chain[64];
+	std::size_t depth = 0;
+	for (spec::index n = node; n != 0 && n != spec::kNone && depth < 64; n = old.at(n).parent)
+		chain[depth++] = n;
+	tl::small_string path;
+	for (std::size_t i = depth; i-- > 0;) {
+		if (i + 1 != depth)
+			path.push_back('\x1f');
+		path.append(old.view(old.at(chain[i]).name));
+	}
+	for (const tl::small_string& seen : one.expanded)
+		if (std::string_view{seen} == std::string_view{path})
+			return nullptr;
+	one.expanded.push_back(std::move(path));
+	return one.owner->compile(one);
 }
 
 bool completion_providers::on_dynamic(void* call, void* record_, std::uint32_t id,

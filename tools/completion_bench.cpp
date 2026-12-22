@@ -8,7 +8,7 @@
 //   lesh_completion_bench tab <prefix> <n> uncached|cached
 //   lesh_completion_bench list <dir> <prefix> <n> uncached|cached
 //   lesh_completion_bench line <line> <n> uncached|cached   with the registry (#308)
-//   lesh_completion_bench fish                               every fish file found
+//   lesh_completion_bench fish [dir]                         every fish file found, or in dir
 //
 // The three single-case forms run one case `n` times and nothing else, so
 // `/usr/bin/time -l` around two values of `n` gives instructions retired per
@@ -21,6 +21,7 @@
 #include "ui/editor_host.h"
 #include "ui/shell_knowledge.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -186,44 +187,72 @@ void lines(bool cached) {
 	}
 }
 
-// Every fish file on this machine's search path: whether it yields anything
-// without fish, and what one parse costs.
-int fish() {
-	lesh::ui::fish_completions resolved;
-	(void)resolved.spec("lesh-bench-nothing", &g_shell);
+// Every fish file on this machine's search path, or in `directory`: what
+// became of its lines (#407 phase 3) and what one compile costs - the first
+// Tab's share for that command.
+int fish(const char* directory) {
+	std::vector<std::string> directories;
+	if (directory != nullptr) {
+		directories.emplace_back(directory);
+	} else {
+		lesh::ui::fish_completions resolved;
+		(void)resolved.spec("lesh-bench-nothing", &g_shell);
+		for (const lesh::tl::small_string& one : resolved.directories())
+			directories.emplace_back(one);
+	}
 	std::size_t files = 0;
 	std::size_t usable = 0;
-	std::size_t lines = 0;
-	std::size_t unsupported = 0;
+	lesh::ui::fish_coverage total;
+	std::size_t total_before = 0;
 	double total_ns = 0;
-	for (const lesh::tl::small_string& directory : resolved.directories()) {
+	std::printf("%-14s %7s %9s %6s %6s %5s %7s %5s %5s %5s %5s %6s %5s\n", "command", "bytes", "compile",
+	            "lines", "mapped", "(-n)", "partial", "cond", "expn", "other", "nodes", "%mapd", "#308");
+	for (const std::string& one_directory : directories) {
 		std::error_code ec;
-		for (const auto& one : std::filesystem::directory_iterator{std::string{directory}, ec}) {
-			const std::filesystem::path path = one.path();
-			if (path.extension() != ".fish")
-				continue;
+		std::vector<std::filesystem::path> paths;
+		for (const auto& one : std::filesystem::directory_iterator{one_directory, ec})
+			if (one.path().extension() == ".fish")
+				paths.push_back(one.path());
+		std::sort(paths.begin(), paths.end());
+		for (const std::filesystem::path& path : paths) {
 			std::ifstream in{path};
 			const std::string source{std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}};
 			const std::string command = path.stem().string();
-			lesh::ui::fish_spec spec;
-			const std::size_t n = 200;
+			lesh::ui::fish_coverage coverage;
+			bool yields = false;
+			const std::size_t n = 100;
 			const double ns = ns_per(n, [&] {
-				spec.clear();
-				lesh::ui::parse_fish_completions(command, source, spec);
+				yields = lesh::ui::compile_fish_completions(command, source, &coverage) != nullptr;
 			});
+			lesh::ui::fish_coverage before;
+			(void)lesh::ui::compile_fish_completions(command, source, &before, false);
+			total_before += before.mapped;
 			++files;
 			total_ns += ns;
-			lines += spec.lines;
-			unsupported += spec.unsupported;
-			const bool yields = !spec.empty();
 			usable += yields ? 1 : 0;
-			std::printf("%-24s %6zu bytes %10.0f ns  lines=%-4zu unsupported=%-4zu options=%-4zu args=%-4zu%s\n",
-			            command.c_str(), source.size(), ns, static_cast<std::size_t>(spec.lines), static_cast<std::size_t>(spec.unsupported),
-			            spec.options.size(), spec.arguments.size(), yields ? "" : "  (nothing)");
+			total.lines += coverage.lines;
+			total.mapped += coverage.mapped;
+			total.with_condition += coverage.with_condition;
+			total.partial += coverage.partial;
+			total.condition += coverage.condition;
+			total.expansion += coverage.expansion;
+			total.other += coverage.other;
+			const unsigned ours = coverage.lines - coverage.other;
+			std::printf("%-14s %7zu %7.1fus %6u %6u %5u %7u %5u %5u %5u %5u %5.0f%% %5u%s\n", command.c_str(),
+			            source.size(), ns / 1000.0, coverage.lines, coverage.mapped,
+			            coverage.with_condition, coverage.partial, coverage.condition,
+			            coverage.expansion, coverage.other, coverage.nodes,
+			            ours == 0 ? 0.0 : 100.0 * coverage.mapped / ours, before.mapped,
+			            yields ? "" : "  (nothing)");
 		}
 	}
-	std::printf("%zu files, %zu yield a spec; %zu lines, %zu unsupported; mean parse %.0f ns\n", files,
-	            usable, lines, unsupported, files == 0 ? 0.0 : total_ns / static_cast<double>(files));
+	const unsigned ours = total.lines - total.other;
+	std::printf("%zu files, %zu yield a spec; %u lines: %u mapped (%u through a condition), %u partial, "
+	            "%u condition, %u expansion, %u other; %.0f%% of their own mapped (#308: %zu lines); mean compile %.1f us\n",
+	            files, usable, total.lines, total.mapped, total.with_condition, total.partial,
+	            total.condition, total.expansion, total.other,
+	            ours == 0 ? 0.0 : 100.0 * total.mapped / ours, total_before,
+	            files == 0 ? 0.0 : total_ns / static_cast<double>(files) / 1000.0);
 	return 0;
 }
 
@@ -267,7 +296,7 @@ int main(int argc, char** argv) {
 		return 0;
 	}
 	if (mode == "fish")
-		return fish();
+		return fish(argc > 2 ? argv[2] : nullptr);
 	std::fprintf(stderr,
 	             "usage: lesh_completion_bench [classify <name> <n> | tab <prefix> <n> | "
 	             "list <dir> <prefix> <n>] uncached|cached\n");

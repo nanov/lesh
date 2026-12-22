@@ -27,12 +27,21 @@
 //
 // Every key is checked: an unknown one is an error, with the path to it
 // (`commands.build.options[2]: unknown field 'repeat'`).
+//
+// ONE SUBTREE AT A TIME (#407 phase 3). A `commands` table of more than
+// `kEagerCommands` entries compiles each entry to its name and description
+// only, a `node_deferred` node, unless its path is in `expanded` (the names
+// from the command down, joined by `\x1f`): the owner adds a path on the first
+// Tab that descends into it and compiles again. A mistake inside a deferred
+// subtree is reported when a Tab first descends into it.
 
 #include "spec/command_spec.h"
 #include "leshtl/heap.h"
 #include "leshtl/small_string.h"
 #include "leshtl/vector.h"
 
+#include <cstddef>
+#include <span>
 #include <string_view>
 
 struct lua_State;
@@ -41,9 +50,10 @@ namespace lesh::lua {
 
 // The table at `index` as `command`'s spec, or null with `error` saying why.
 // Raises nothing; references every function it keeps into `functions`.
-[[nodiscard]] tl::unique<spec::command_spec> compile_spec(lua_State* L, int index,
-                                                          std::string_view command,
-                                                          tl::vector<int>& functions,
-                                                          tl::small_string& error);
+inline constexpr std::size_t kEagerCommands = 16;
+
+[[nodiscard]] tl::unique<spec::command_spec> compile_spec(
+	lua_State* L, int index, std::string_view command, tl::vector<int>& functions,
+	tl::small_string& error, std::span<const tl::small_string> expanded = {});
 
 } // namespace lesh::lua

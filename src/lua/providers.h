@@ -93,7 +93,11 @@ private:
 	static bool on_complete(void* call, void* record);
 	static const spec::command_spec* on_resolve(void* record);
 	static bool on_dynamic(void* call, void* record, std::uint32_t id, const spec::position& at);
+	static const spec::command_spec* on_expand(void* record, const spec::command_spec& spec,
+	                                           spec::index node);
 	static const spec::owner_hooks kSpecHooks;
+	// Compiles `one`'s table with the subtrees it has descended into.
+	const spec::command_spec* compile(record& one);
 	// `at`: where a spec's escape hatch was asked, for `ctx.path` and `ctx.option`;
 	// null for a provider function.
 	bool call_function(record& one, int fn_ref, void* call, const spec::position* at = nullptr);

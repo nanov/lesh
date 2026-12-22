@@ -193,6 +193,10 @@ builder::node_id builder::subcommand(node_id parent, std::string_view name,
 
 void builder::set_node_flags(node_id at, std::uint8_t flags) { _nodes[at].flags = flags; }
 
+void builder::describe(node_id at, std::string_view description) {
+	_nodes[at].description = intern(description);
+}
+
 builder::option_id builder::option(node_id at, std::span<const std::string_view> names,
                                    std::string_view description, value_id takes,
                                    std::uint8_t flags) {
@@ -497,6 +501,10 @@ void resolve(const command_spec& spec, std::span<const std::string_view> words, 
 			const index child = spec.find_child(out.node, word);
 			if (child != kNone) {
 				out.node = child;
+				if ((spec.at(child).flags & node_deferred) != 0) {
+					out.deferred = child;
+					return;
+				}
 				continue;
 			}
 		}

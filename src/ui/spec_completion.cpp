@@ -59,10 +59,23 @@ bool offer_options(const spec::command_spec& spec, const spec::position& at, pro
 
 } // namespace
 
-bool complete_from_spec(const spec::command_spec& spec, const provider_request& request,
+bool complete_from_spec(const spec::command_spec& whole, const provider_request& request,
                         provider_sink& sink, const spec::owner_hooks* hooks, void* userdata) {
+	// A DEFERRED SUBTREE on the way is built by its owner, and the walk done
+	// again over the spec that holds it; once built, it never stops a walk.
+	const spec::command_spec* built = &whole;
 	spec::position at;
-	spec::resolve(spec, request.words, request.current, at);
+	for (int expansions = 0;; ++expansions) {
+		spec::resolve(*built, request.words, request.current, at);
+		if (at.deferred == spec::kNone)
+			break;
+		if (hooks == nullptr || hooks->expand == nullptr || expansions == 64)
+			return false;
+		built = hooks->expand(userdata, *built, at.deferred);
+		if (built == nullptr)
+			return false;
+	}
+	const spec::command_spec& spec = *built;
 	switch (at.what) {
 		case spec::position::kind::unknown:
 			return false;
@@ -80,7 +93,8 @@ bool complete_from_spec(const spec::command_spec& spec, const provider_request& 
 	const spec::node& here = spec.at(at.node);
 	if (at.subcommand)
 		for (spec::index c = here.first_child; c < here.first_child + here.child_count; ++c)
-			sink.add(spec.view(spec.at(c).name), pager_kind::word, spec.view(spec.at(c).description));
+			if ((spec.at(c).flags & spec::node_hidden) == 0)
+				sink.add(spec.view(spec.at(c).name), pager_kind::word, spec.view(spec.at(c).description));
 	// Where a subcommand may be named, `rest` is what an operand that names
 	// none is: only a declared first positional is offered beside them.
 	const spec::index v = !at.subcommand ? spec.operand_value(at.node, at.operand)

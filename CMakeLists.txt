@@ -1046,6 +1046,8 @@ add_executable(lesh_tests
 	tests/unit/ui_knowledge_tests.cpp
 	tests/unit/ui_completion_tests.cpp
 	tests/unit/ui_completion_provider_tests.cpp
+	tests/unit/fish_reference.cpp
+	tests/unit/ui_fish_spec_tests.cpp
 	tests/unit/ui_completion_spec_tests.cpp
 	tests/unit/ui_directory_cache_tests.cpp
 	tests/unit/ui_directory_store_tests.cpp

@@ -4,6 +4,7 @@
 #include "ui/completion.h"
 #include "ui/completion_provider.h"
 #include "ui/directory_cache.h"
+#include "ui/fish_completion.h"
 #include "ui/lua_complete_verbs.h"
 #include "ui/loop.h"
 #include "ui/reactor_call.h"
@@ -3849,6 +3850,34 @@ TEST_F(AllocationTest, AWarmTabOnALuaFullSpecCostsNoHeap) {
 				completer.complete(query, result);
 		});
 		EXPECT_EQ(counted, 0u) << line << ": a warm Tab on a Lua spec reached the heap";
+	}
+}
+
+// The same for a fish file (#407 phase 3): read and compiled on the command's
+// first Tab, then a warm Tab walks the compiled spec - subcommands a condition
+// made, a hidden one, an option's values, `--opt=` - with nothing allocated.
+TEST_F(AllocationTest, AWarmTabOnAFishFileCostsNoHeap) {
+	const std::filesystem::path fixtures =
+		std::filesystem::path{__FILE__}.parent_path().parent_path() / "fixtures" / "fish";
+	ui::provider_registry providers;
+	tl::vector<tl::small_string> directories;
+	directories.emplace_back(fixtures.string());
+	providers.set_fish(tl::make_unique<ui::fish_completions>(std::move(directories)));
+	ui::shell_completer completer{nullptr, ui::posix_directory_reader()};
+	completer.set_providers(&providers);
+	for (const char* line : {"subtool b", "subtool -", "subtool build --j", "subtool build --jobs ",
+	                         "subtool build --jobs=", "subtool remote add --n", "mytool start --n",
+	                         "mytool st"}) {
+		ui::completion_result result;
+		const ui::completion_query query{line, std::string_view{line}.size()};
+		for (int i = 0; i < 4; ++i)
+			completer.complete(query, result);
+		ASSERT_FALSE(result.candidates.empty()) << line;
+		const size_t counted = mallocs_during([&] {
+			for (int i = 0; i < 100; ++i)
+				completer.complete(query, result);
+		});
+		EXPECT_EQ(counted, 0u) << line << ": a warm Tab on a fish file reached the heap";
 	}
 }
 
