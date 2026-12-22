@@ -1,0 +1,106 @@
+# Never-fork regression net, lesh preset against zsh: arrays, RANDOM, options and
+# traps that a `( )` or `$( )` body must hand back. Ported from ksh93u+m's
+# tests/*.sh (docs/research/ksh93-tests-for-never-fork.md, #427). Each case's
+# comment gives its ID, the ksh file:line and the phase of #331 it guards.
+
+
+# ---- A. Variables, arrays, attributes, environment ----
+
+# A04: ksh arrays.sh:288-306; phase 5
+--- A04
+x=(1 2 3); (x[2]=8; x+=(9); echo ${#x[@]} $x[2]); echo ${#x[@]} $x[2]
+
+# A05: ksh arrays.sh:297-306; phase 5
+--- A05
+typeset -A x; x=(one 1 two 2); (x[two]=8; x[four]=4; echo ${#x}); echo ${#x} $x[two]
+
+# A06: ksh arrays.sh:690-712; phase 5
+--- A06
+unset foo; (typeset -a foo=(1 2 3)); echo ${+foo}
+(typeset -A foo; foo=(a b)); echo ${+foo}
+
+# A07: ksh arrays.sh:228-236; phase 4
+--- A07
+: $(list=(foo bar)); echo ${#list}
+list=(foo bar bam); (list=(one two three four)); echo $list[2]
+
+# A08: ksh arrays.sh:1087-1092; phase 5
+--- A08
+typeset -a a; a=(1 2 3); (typeset -A b; b=(k v); a=(x)); echo ${(t)a} $a
+
+# A15: ksh variables.sh:229-232; phase 5
+--- A15
+typeset -i x=3; y=1/0; ( x=y ) 2>/dev/null && echo assigned || echo refused; echo $x
+
+# A18: ksh arrays2.sh:330-348; phase 5
+--- A18
+typeset -A a; a=(k1 v1 k2 v2); (unset 'a[k1]'; echo ${#a}); echo ${#a} $a[k1]
+
+
+# ---- C. Special variables ----
+
+# C07: ksh variables.sh:118-127; phase 4
+--- C07
+RANDOM=456; a="$RANDOM $RANDOM"; RANDOM=456; : $(: $RANDOM $RANDOM); b="$RANDOM $RANDOM"; [ "$a" = "$b" ] && echo same
+
+# C08: ksh variables.sh:88-95 (zsh semantics: no reseed); phase 4,5
+--- C08
+RANDOM=7; a=$(echo $RANDOM); b=$RANDOM; [ $a = $b ] && echo same || echo differ
+
+
+# ---- G. File descriptors and redirections ----
+
+# G09: ksh subshell.sh:1533-1542; phase 4
+--- G09
+got=$(
+for i in a b c
+do read A; printf %s "$A"; X=$(<&-)
+done <<EOF
+y
+y
+y
+EOF
+); echo $got
+
+# G26: ksh io.sh:536-538; phase 5
+--- G26
+n=$(exec {n}</dev/null; echo $n); [ -r /dev/fd/$n ] && echo open || echo closed
+
+
+# ---- I. Traps, signals, exit status, options ----
+
+# I11: ksh basic.sh:831-838; phase 4,5
+--- I11
+# lesh has no DEBUG trap (`trap ':' DEBUG` fails): the status half is kept, stderr and
+# the final status of `trap - DEBUG` are not asserted
+exec 2>/dev/null
+trap ':' DEBUG; (exit 123); echo $?; r=$(exit 123); echo $?; trap - DEBUG; :
+
+# I13: ksh subshell.sh:1116-1121; phase 4,5
+--- I13
+e1=$( (f() { return 267; }; f); echo $? ); e2=$( (ulimit -t unlimited; f() { return 267; }; f); echo $? ); echo $e1 $e2
+
+# I24: ksh options.sh:384-389; phase 4,5
+--- I24
+( set -o pipefail; false | true; echo $? ); false | true; echo $?
+(set -e); false; echo still; (set -u); echo "[$nosuch]"; (set -f); echo /bi?
+
+# I26: ksh options.sh:613-616 (#121); phase 1,5
+--- I26
+set -e -o pipefail; (exit 3) | true; echo "still here"
+
+# I30: ksh functions.sh:1146-1158 (zsh: function-scoped EXIT trap); phase 4
+--- I30
+A() { trap 'echo TRAP A' EXIT; }; B() { trap 'echo TRAP B' EXIT; A; }; x=$(B); echo $x
+
+# I31: ksh options.sh:595-608; phase 4,5
+--- I31
+set -o ignorebraces; echo $(echo {a,b}) $( (echo {a,b}) ) `echo {a,b}`
+
+
+# ---- M. Nesting, here-documents, eval, scripts ----
+
+# M05: ksh subshell.sh:548-551; phase 4
+--- M05
+x="$(sed 's/^/Hello /' <(echo Fred | sort))"; echo $x
+for i in 1 2; do echo "$(cat <(echo n$i))"; done
