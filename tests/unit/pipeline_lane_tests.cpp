@@ -82,6 +82,49 @@ TEST_F(ExecutorPipelineLane, ExternalsAndPureBuiltinsTakeIt) {
 	EXPECT_EQ(std::string(std::istreambuf_iterator<char>{in}, {}), "b\n");
 }
 
+// #425: the lane filled no hash entry, so every run searched PATH serially.
+TEST_F(ExecutorPipelineLane, RemembersItsStagesInTheCommandHash) {
+	const auto remembered = [&](std::string_view name) {
+		return state.commands().find(name, state.search_path()) != nullptr;
+	};
+	ASSERT_FALSE(remembered("cat"));
+	ASSERT_FALSE(remembered("wc"));
+	EXPECT_EQ(laned("cat /dev/null | wc -l >/dev/null"), 1u);
+	EXPECT_TRUE(remembered("cat"));
+	EXPECT_TRUE(remembered("wc"));
+}
+
+TEST_F(ExecutorPipelineLane, ACaptureBodyRemembersItsCommands) {
+	ASSERT_EQ(state.commands().find("cat", state.search_path()), nullptr);
+	EXPECT_EQ(laned("x=$(cat /dev/null | wc -l)"), 1u);
+	EXPECT_NE(state.commands().find("cat", state.search_path()), nullptr);
+	EXPECT_NE(state.commands().find("wc", state.search_path()), nullptr);
+}
+
+TEST_F(ExecutorPipelineLane, APathAssigningPrefixRemembersNothing) {
+	EXPECT_EQ(laned("PATH=/usr/bin:/bin cat /dev/null | PATH=/usr/bin:/bin wc -l >/dev/null"), 1u);
+	EXPECT_EQ(state.commands().find("cat", state.search_path()), nullptr);
+	EXPECT_EQ(state.commands().find("wc", state.search_path()), nullptr);
+}
+
+// #425: a failed posix_spawn per PATH directory is what the lane paid; the
+// probe skips missing candidates and must change nothing else.
+TEST_F(ExecutorPipelineLane, ALongPathFindsLateAndReportsMissingAsTheForkDoes) {
+	std::string path;
+	for (int i = 0; i < 20; ++i)
+		path += "/nonexistent_425_" + std::to_string(i) + ":";
+	path += "/usr/bin:/bin";
+	const std::string head = "PATH=" + path + "; ";
+	EXPECT_EQ(laned(head + "x=$(echo a | cat | tr a b); y=$x"), 1u);
+	EXPECT_EQ(value_of("y"), "b");
+	EXPECT_EQ(laned(head + "echo a | cat >/dev/null; s=$?"), 1u);
+	EXPECT_EQ(value_of("s"), "0");
+	EXPECT_EQ(laned(head + "echo a | nosuch_425; s=$?"), 1u);
+	EXPECT_EQ(value_of("s"), "127");
+	EXPECT_EQ(laned(head + "x=$(nosuch_425 2>/dev/null); s=$?"), 0u);
+	EXPECT_EQ(value_of("s"), "127");
+}
+
 TEST_F(ExecutorPipelineLane, AWholeCaptureBodyTakesIt) {
 	EXPECT_EQ(laned("x=$(echo a | /usr/bin/tr a b)"), 1u);
 	EXPECT_EQ(value_of("x"), "b");
