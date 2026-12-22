@@ -21,15 +21,20 @@ namespace {
 // handler that observes `armed` observes the rest of it too.
 struct exit_restore_state {
 	int fd = -1;
+	// The process that armed it. A forked child - a `$( )`, a reactor's spawn
+	// fallback - inherits the POD, and its exit must not pop the shell's kitty
+	// flags or turn its paste mode off under the prompt (#410).
+	pid_t owner = 0;
 	struct termios modes{};
 	volatile sig_atomic_t armed = 0;
-	// The kitty keyboard flags are on the terminal's stack (#278): the restore
-	// pops them, so a shell that dies at the prompt does not leave the parent's
-	// terminal sending `CSI 99;5u` for Ctrl-C.
-	volatile sig_atomic_t keyboard_pushed = 0;
-	// The terminal takes synchronized output (#411): the restore ends it in the
-	// paste-off write, so a frame a crash cut short is not left frozen.
-	volatile sig_atomic_t synchronized = 0;
+	// The mode stack's restore (#410): the kitty pop (#278), so a shell that
+	// dies at the prompt does not leave the parent's terminal sending
+	// `CSI 99;5u` for Ctrl-C; synchronized output's end (#411), so a frame a
+	// crash cut short is not left frozen; bracketed paste off. Rewritten after
+	// every mode change with `size` zeroed first, so a handler that lands
+	// mid-copy writes nothing rather than half a sequence.
+	volatile sig_atomic_t size = 0;
+	char bytes[sizeof(mode_bytes::data)];
 };
 
 exit_restore_state g_exit_restore;
@@ -394,38 +399,36 @@ bool terminal::enter_raw() noexcept {
 	// THE KITTY QUERY AND PUSH (#278) once the modes are raw - an answer echoed
 	// by a cooked line discipline would land on the screen - and before the
 	// paste toggle, which stays the last thing written ahead of the prompt.
+	// ONE WRITE (#410): the probe when it is owed - the colours, the palette
+	// when it is wanted, the rest of the probe and its DA1 - and then the modes.
+	char batch[kColorQuery.size() + kPaletteQuery.size() + kStartupProbe.size()
+	           + sizeof(mode_bytes::data)];
+	std::size_t used = 0;
+	const auto put = [&](std::string_view part) {
+		std::memcpy(batch + used, part.data(), part.size());
+		used += part.size();
+	};
 	if (_keyboard_query_wanted && !_keyboard_queried) {
 		_keyboard_queried = true;
-		// ONE WRITE: the colours, the palette when it is wanted, the keyboard
-		// query and its DA1.
-		char batch[kColorQuery.size() + kPaletteQuery.size() + kKeyboardProtocolQuery.size()];
-		std::size_t used = 0;
-		const auto put = [&](std::string_view part) {
-			std::memcpy(batch + used, part.data(), part.size());
-			used += part.size();
-		};
 		put(kColorQuery);
 		if (_palette_wanted) {
 			put(kPaletteQuery);
 			_palette_queried = true;
 		}
-		put(kKeyboardProtocolQuery);
-		write_all(_fd, std::string_view{batch, used});
+		put(kStartupProbe);
 		++_query_writes;
 	} else if (_palette_wanted && !_palette_queried) {
 		_palette_queried = true;
-		char batch[kPaletteQuery.size() + kPrimaryAttributesQuery.size()];
-		std::memcpy(batch, kPaletteQuery.data(), kPaletteQuery.size());
-		std::memcpy(batch + kPaletteQuery.size(), kPrimaryAttributesQuery.data(), kPrimaryAttributesQuery.size());
-		write_all(_fd, std::string_view{batch, sizeof batch});
+		put(kPaletteQuery);
+		put(kPrimaryAttributesQuery);
 		++_query_writes;
 	}
-	if (_keyboard == keyboard_protocol::kitty)
-		push_keyboard();
 	// #97's floor includes bracketed paste, and #111's decoder is written
 	// against the markers, so turning it on is part of entering the editor's
-	// modes rather than a separate feature.
-	write_all(_fd, kBracketedPasteOn);
+	// modes rather than a separate feature. The stack writes it last.
+	put(_modes.enter().view());
+	publish_restore();
+	write_all(_fd, std::string_view{batch, used});
 	return true;
 }
 
@@ -434,15 +437,15 @@ bool terminal::leave_raw() noexcept {
 	if (!is_terminal() || !_saved)
 		return true;
 
-	// Bracketed paste goes off BEFORE the modes go back: a foreground command
-	// that reads the terminal must not be handed paste markers, and the order
-	// matters because the write is what the child would otherwise race. The
-	// keyboard protocol goes first for the same reason (#278): a child reading
-	// keys must get the legacy bytes it was written for.
-	pop_keyboard();
-	// Synchronized output's end rides the same write (#411): no syscall more,
-	// and whatever runs next never inherits a frame left open.
-	write_all(_fd, _synchronized.on() ? kSynchronizedEndPasteOff : kBracketedPasteOff);
+	// THE MODES GO OFF BEFORE THE TERMIOS GOES BACK, in one write (#410): a
+	// foreground command that reads the terminal must not be handed paste
+	// markers, and the order matters because the write is what the child would
+	// otherwise race. The stack's order puts the keyboard pop first (#278) - a
+	// child reading keys gets the legacy bytes it was written for - and
+	// synchronized output's end (#411) before paste off, so whatever runs next
+	// never inherits a frame left open.
+	write_modes(_modes.leave());
+	publish_restore();
 
 	struct termios cooked = _original;
 	// What a foreground command expects to find, forced on rather than merely
@@ -454,24 +457,30 @@ bool terminal::leave_raw() noexcept {
 	return apply(cooked);
 }
 
-void terminal::push_keyboard() noexcept {
-	// Once: `enter_raw` re-asserts on every read entry, and a second push would
-	// leave an entry behind on the terminal's stack after the pop.
-	if (_keyboard_pushed)
-		return;
-	_keyboard_pushed = true;
-	if (g_exit_restore.fd == _fd)
-		g_exit_restore.keyboard_pushed = 1;
-	write_all(_fd, kKeyboardProtocolPush);
+bool terminal::write_modes(const mode_bytes& bytes) noexcept {
+	return bytes.empty() || write_all(_fd, bytes.view());
 }
 
-void terminal::pop_keyboard() noexcept {
-	if (!_keyboard_pushed)
+void terminal::publish_restore() const noexcept {
+	if (g_exit_restore.fd != _fd)
 		return;
-	write_all(_fd, kKeyboardProtocolPop);
-	_keyboard_pushed = false;
-	if (g_exit_restore.fd == _fd)
-		g_exit_restore.keyboard_pushed = 0;
+	const mode_bytes restore = _modes.restore();
+	g_exit_restore.size = 0;
+	std::memcpy(g_exit_restore.bytes, restore.data, restore.size);
+	g_exit_restore.size = static_cast<sig_atomic_t>(restore.size);
+}
+
+bool terminal::set_mode(terminal_mode mode, bool on) noexcept {
+	if (!is_terminal())
+		return true;
+	const bool written = write_modes(_modes.set(mode, on));
+	publish_restore();
+	return written;
+}
+
+void terminal::cursor_shape_written(std::uint8_t shape) noexcept {
+	_modes.cursor_shape_written(shape);
+	publish_restore();
 }
 
 bool terminal::request_keyboard_query() noexcept {
@@ -490,19 +499,18 @@ bool terminal::request_palette_query() noexcept {
 
 void terminal::keyboard_flags_reported() noexcept {
 	_keyboard = keyboard_protocol::kitty;
-	// The answer usually lands while the first prompt is up: push now rather than
-	// at the next read entry, or the first line would be typed in legacy keys.
-	if (_raw)
-		push_keyboard();
+	// The answer usually lands while the first prompt is up: the stack pushes
+	// now rather than at the next read entry, or the first line would be typed
+	// in legacy keys.
+	(void)set_mode(terminal_mode::kitty_keyboard, true);
 }
 
 void terminal::synchronized_output_reported(bool supported) noexcept {
 	// Asked only of a terminal, so an answer before the asking is not one.
 	if (!_keyboard_queried)
 		return;
-	_synchronized.set(supported);
-	if (g_exit_restore.fd == _fd)
-		g_exit_restore.synchronized = supported ? 1 : 0;
+	_modes.set_synchronized(supported);
+	publish_restore();
 }
 
 void terminal::primary_attributes_reported() noexcept {
@@ -533,8 +541,9 @@ void terminal::arm_exit_restore() const noexcept {
 	static const bool once = [] { return std::atexit(&restore_terminal_for_exit) == 0; }();
 	(void)once;
 	g_exit_restore.fd = _fd;
+	g_exit_restore.owner = ::getpid();
 	g_exit_restore.modes = _original;
-	g_exit_restore.synchronized = _synchronized.on() ? 1 : 0;
+	publish_restore();
 	g_exit_restore.armed = 1;
 }
 
@@ -546,7 +555,7 @@ void restore_terminal_for_exit() noexcept {
 	if (g_exit_restore.armed == 0)
 		return;
 	const int fd = g_exit_restore.fd;
-	if (fd < 0)
+	if (fd < 0 || ::getpid() != g_exit_restore.owner)
 		return;
 
 	// ONLY IF IT IS STILL OURS (fish `restore_term_mode`). Neither `tcgetpgrp`
@@ -561,15 +570,12 @@ void restore_terminal_for_exit() noexcept {
 
 	// A raw `write(2)`, not `write_all`: this path may be a signal handler and
 	// a short write of eight bytes to a terminal is not a case worth a loop.
-	ssize_t ignored = 0;
-	if (g_exit_restore.keyboard_pushed != 0) {
-		ignored = ::write(fd, kKeyboardProtocolPop.data(), kKeyboardProtocolPop.size());
-		g_exit_restore.keyboard_pushed = 0;
+	const sig_atomic_t size = g_exit_restore.size;
+	g_exit_restore.size = 0;
+	if (size > 0) {
+		const ssize_t ignored = ::write(fd, g_exit_restore.bytes, static_cast<std::size_t>(size));
+		(void)ignored;
 	}
-	const std::string_view off =
-		g_exit_restore.synchronized != 0 ? kSynchronizedEndPasteOff : kBracketedPasteOff;
-	ignored = ::write(fd, off.data(), off.size());
-	(void)ignored;
 }
 
 int install_fatal_restore_handlers() noexcept {
@@ -602,7 +608,7 @@ int install_fatal_restore_handlers() noexcept {
 void disarm_exit_restore() noexcept {
 	g_exit_restore.armed = 0;
 	g_exit_restore.fd = -1;
-	g_exit_restore.synchronized = 0;
+	g_exit_restore.size = 0;
 }
 
 bool exit_restore_armed() noexcept { return g_exit_restore.armed != 0; }

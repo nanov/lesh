@@ -1,0 +1,439 @@
+// #410: the capability probe and the mode stack.
+//
+// THE REPLY BYTES ARE REAL. tmux's are captured: tmux 3.8a, the probe written
+// from a pane by a raw-mode script, every byte it sent back kept. The others
+// are the terminals' own format strings, filled in the way the source fills
+// them - Ghostty `src/termio/stream_handler.zig` (DA1 `\x1B[?62;22;52c`, DA2
+// `\x1B[>1;10;0c`, XTVERSION `\x1BP>|{s} {s}\x1B\\` with "ghostty" and the
+// version), foot `csi.c` (DA1 `\033[?62%s;22;28%sc`, XTVERSION
+// `\033P>|foot(%u.%u.%u%s%s)\033\\`, DECRPM `\033[?%u;%u$y`), WezTerm
+// `term/src/terminalstate/mod.rs` (XTVERSION `>|{term_program} {version}`,
+// DA2 `\x1b[>1;277;0c`).
+//
+// THE MODE BYTES ARE SPELLED OUT, never taken from the headers: the stack does
+// not get to agree with itself.
+
+#include "leshper/decode.h"
+#include "leshper/terminal_replies.h"
+#include "substrate/terminal_host.h"
+#include "ui/terminal_caps.h"
+#include "ui/terminal_modes.h"
+#include "ui/tty.h"
+
+#include <gtest/gtest.h>
+
+#include <csignal>
+#include <cstdlib>
+#include <fcntl.h>
+#include <string>
+#include <string_view>
+#include <sys/ioctl.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <util.h>
+#include <vector>
+
+using lesh::terminal_host;
+using lesh::leshper::input_decoder;
+using lesh::leshper::probed_mode;
+using lesh::leshper::terminal_replies;
+using lesh::ui::capability;
+using lesh::ui::mode_stack;
+using lesh::ui::terminal_caps;
+using lesh::ui::terminal_mode;
+
+namespace {
+
+namespace report = lesh::leshper::terminal_report;
+
+constexpr std::string_view kTmuxReplies =
+	"\x1bP>|tmux 3.8a\x1b\\\x1b[>84;0;0c\x1b[?2027;0$y\x1b[?2031;2$y\x1b[?1004;2$y"
+	"\x1b[?1006;2$y\x1b[?2026;2$y\x1b[?1;2;4c";
+
+constexpr std::string_view kGhosttyReplies =
+	"\x1b]10;rgb:ffff/ffff/ffff\x1b\\\x1b]11;rgb:2828/2c2c/3434\x1b\\"
+	"\x1bP>|ghostty 1.2.0\x1b\\\x1b[>1;10;0c\x1b[?2027;2$y\x1b[?2031;2$y\x1b[?1004;2$y"
+	"\x1b[?1006;2$y\x1b[?2026;2$y\x1b[?0u\x1b[?62;22;52c";
+
+constexpr std::string_view kFootReplies =
+	"\x1bP>|foot(1.21.0)\x1b\\\x1b[>1;012100;0c\x1b[?2027;4$y\x1b[?2031;2$y\x1b[?1004;2$y"
+	"\x1b[?1006;2$y\x1b[?2026;2$y\x1b[?0u\x1b[?62;4;22;28;52c";
+
+constexpr std::string_view kWeztermReplies =
+	"\x1bP>|WezTerm 20240203-110809-5046fc22\x1b\\\x1b[>1;277;0c\x1b[?2027;3$y"
+	"\x1b[?2031;0$y\x1b[?1004;2$y\x1b[?1006;2$y\x1b[?2026;2$y\x1b[?0u"
+	"\x1b[?65;4;6;18;22;52c";
+
+struct fed {
+	input_decoder decoder;
+	std::vector<lesh::leshper::event> events;
+	unsigned reports = 0;
+
+	explicit fed(bool asked = true) {
+		if (asked)
+			decoder.expect_replies();
+	}
+	void feed(std::string_view bytes) {
+		decoder.feed(bytes, std::chrono::steady_clock::now(), events);
+		reports |= decoder.take_reports();
+	}
+};
+
+terminal_caps caps_of(std::string_view replies, terminal_host from_environment = terminal_host::unknown) {
+	fed f;
+	f.feed(replies);
+	terminal_caps caps;
+	caps.host = from_environment;
+	caps.absorb(f.decoder.replies());
+	return caps;
+}
+
+} // namespace
+
+// ===========================================================================
+// The decoder's half: replies are read, never typed
+// ===========================================================================
+
+TEST(LeshperDecodeProbe, TmuxsRealAnswersAreReadWholeAndNothingIsTyped) {
+	fed f;
+	f.feed(kTmuxReplies);
+	EXPECT_TRUE(f.events.empty());
+	const terminal_replies& r = f.decoder.replies();
+	EXPECT_EQ(r.version_text(), "tmux 3.8a");
+	EXPECT_TRUE(r.secondary);
+	EXPECT_EQ(r.secondary_type, 84u);
+	EXPECT_EQ(r.mode(probed_mode::grapheme_clusters), 0u);
+	EXPECT_EQ(r.mode(probed_mode::color_scheme_reports), 2u);
+	EXPECT_EQ(r.mode(probed_mode::focus_reporting), 2u);
+	EXPECT_EQ(r.mode(probed_mode::sgr_mouse), 2u);
+	EXPECT_EQ(r.mode(probed_mode::synchronized_output), 2u);
+	EXPECT_FALSE(r.kitty_keyboard);
+	EXPECT_TRUE(r.primary);
+	EXPECT_EQ(r.primary_attributes, (1ull << 1) | (1ull << 2) | (1ull << 4));
+	EXPECT_EQ(f.reports, report::probe | report::synchronized_output | report::primary_attributes);
+	EXPECT_FALSE(f.decoder.awaiting_replies()) << "DA1 closes the batch";
+}
+
+TEST(LeshperDecodeProbe, AnAnswerSplitAtAnyByteIsTheSameAnswer) {
+	for (const std::string_view replies : {kTmuxReplies, kGhosttyReplies, kFootReplies}) {
+		for (std::size_t at = 1; at < replies.size(); ++at) {
+			fed f;
+			f.feed(replies.substr(0, at));
+			f.feed(replies.substr(at));
+			ASSERT_TRUE(f.events.empty()) << "split after " << at << " of " << replies;
+			const terminal_replies& r = f.decoder.replies();
+			ASSERT_TRUE(r.primary) << "split after " << at;
+			ASSERT_FALSE(r.version_text().empty()) << "split after " << at;
+		}
+	}
+}
+
+TEST(LeshperDecodeProbe, EscPIsAltPWhenNothingWasAskedOrOnceDa1IsIn) {
+	fed unasked{false};
+	unasked.feed("\x1bP>|x\x1b\\");
+	EXPECT_FALSE(unasked.events.empty()) << "typed, not read as an answer";
+	EXPECT_TRUE(unasked.decoder.replies().version_text().empty());
+
+	fed after;
+	after.feed("\x1b[?62c");
+	after.feed("\x1bPq");
+	ASSERT_FALSE(after.events.empty());
+	EXPECT_TRUE(after.decoder.replies().version_text().empty());
+}
+
+TEST(LeshperDecodeProbe, ARunawayDcsIsDroppedNotHeldForEver) {
+	fed f;
+	f.feed("\x1bP>|" + std::string(600, 'x'));
+	EXPECT_TRUE(f.events.empty());
+	f.feed("a");
+	ASSERT_EQ(f.events.size(), 1u) << "the next key is a key again";
+}
+
+// ===========================================================================
+// terminal_caps: the host and the features
+// ===========================================================================
+
+TEST(UiTerminalCaps, NothingIsKnownBeforeTheAnswerAndNothingWaitsForIt) {
+	terminal_caps caps;
+	caps.absorb(terminal_replies{});
+	EXPECT_FALSE(caps.answered);
+	EXPECT_EQ(caps.host, terminal_host::unknown);
+	EXPECT_EQ(caps.kitty_keyboard, capability::unknown);
+	EXPECT_EQ(caps.synchronized_output, capability::unknown);
+	EXPECT_EQ(caps.focus_reporting, capability::unknown);
+}
+
+TEST(UiTerminalCaps, TmuxIsAnotherTerminalThatSyncsButHasNoKittyKeys) {
+	// Under tmux the terminal lesh talks to IS tmux, whatever the environment
+	// inherited from the one outside says.
+	const terminal_caps caps = caps_of(kTmuxReplies, terminal_host::kitty);
+	EXPECT_TRUE(caps.answered);
+	EXPECT_EQ(caps.host, terminal_host::other);
+	EXPECT_EQ(caps.version_text(), "tmux 3.8a");
+	EXPECT_FALSE(caps.truecolor);
+	EXPECT_EQ(caps.kitty_keyboard, capability::no);
+	EXPECT_EQ(caps.synchronized_output, capability::yes);
+	EXPECT_EQ(caps.grapheme_clusters, capability::no) << "DECRPM 0: not recognised";
+	EXPECT_EQ(caps.color_scheme_reports, capability::yes);
+	EXPECT_EQ(caps.focus_reporting, capability::yes);
+	EXPECT_EQ(caps.sgr_mouse, capability::yes);
+	EXPECT_EQ(caps.clipboard, capability::no);
+}
+
+TEST(UiTerminalCaps, GhosttyNamesItselfAndTakesEverything) {
+	const terminal_caps caps = caps_of(kGhosttyReplies);
+	EXPECT_EQ(caps.host, terminal_host::ghostty);
+	EXPECT_EQ(caps.version_text(), "ghostty 1.2.0");
+	EXPECT_TRUE(caps.truecolor);
+	EXPECT_EQ(caps.kitty_keyboard, capability::yes);
+	EXPECT_EQ(caps.synchronized_output, capability::yes);
+	EXPECT_EQ(caps.grapheme_clusters, capability::yes);
+	EXPECT_EQ(caps.clipboard, capability::yes) << "DA1 attribute 52";
+}
+
+TEST(UiTerminalCaps, RexStaysRexThoughItAnswersAsGhostty) {
+	// libghostty inside: the XTVERSION is Ghostty's, REX_SERVER is Rex's alone.
+	const terminal_caps caps = caps_of(kGhosttyReplies, terminal_host::rex);
+	EXPECT_EQ(caps.host, terminal_host::rex);
+	EXPECT_TRUE(caps.truecolor);
+}
+
+TEST(UiTerminalCaps, FootAndWeztermByTheirOwnFormats) {
+	const terminal_caps foot = caps_of(kFootReplies);
+	EXPECT_EQ(foot.host, terminal_host::other);
+	EXPECT_EQ(foot.version_text(), "foot(1.21.0)");
+	EXPECT_EQ(foot.grapheme_clusters, capability::no) << "4: permanently reset";
+	EXPECT_EQ(foot.clipboard, capability::yes);
+
+	const terminal_caps wez = caps_of(kWeztermReplies);
+	EXPECT_EQ(wez.host, terminal_host::wezterm);
+	EXPECT_TRUE(wez.truecolor);
+	EXPECT_EQ(wez.grapheme_clusters, capability::yes) << "3: permanently set";
+	EXPECT_EQ(wez.color_scheme_reports, capability::no);
+}
+
+TEST(UiTerminalCaps, DaOneAloneIsATerminalThatSaidNoToEverything) {
+	const terminal_caps caps = caps_of("\x1b[?62;22c");
+	EXPECT_TRUE(caps.answered);
+	EXPECT_EQ(caps.host, terminal_host::other);
+	EXPECT_EQ(caps.kitty_keyboard, capability::no);
+	EXPECT_EQ(caps.synchronized_output, capability::no);
+	EXPECT_EQ(caps.grapheme_clusters, capability::no);
+}
+
+TEST(UiTerminalCaps, TheEnvironmentNamesTheHostBeforeAnyAnswer) {
+	const auto env = [](std::initializer_list<std::pair<const char*, const char*>> vars) {
+		return [vars](const char* name) -> const char* {
+			for (const auto& [key, value] : vars)
+				if (std::string_view{key} == name)
+					return value;
+			return nullptr;
+		};
+	};
+	EXPECT_EQ(terminal_caps::from_environment(env({{"REX_SERVER", "unix:///x"}, {"TERM_PROGRAM", "ghostty"}})).host,
+	          terminal_host::rex);
+	EXPECT_EQ(terminal_caps::from_environment(env({{"TERM_PROGRAM", "ghostty"}})).host, terminal_host::ghostty);
+	EXPECT_EQ(terminal_caps::from_environment(env({{"TERM", "xterm-kitty"}})).host, terminal_host::kitty);
+	EXPECT_EQ(terminal_caps::from_environment(env({{"TERM_PROGRAM", "iTerm.app"}})).host, terminal_host::iterm);
+	EXPECT_EQ(terminal_caps::from_environment(env({{"TERM_PROGRAM", "WezTerm"}})).host, terminal_host::wezterm);
+	EXPECT_EQ(terminal_caps::from_environment(env({{"TERM", "xterm-256color"}})).host, terminal_host::other);
+	EXPECT_EQ(terminal_caps::from_environment(env({})).host, terminal_host::unknown);
+	EXPECT_TRUE(terminal_caps::from_environment(env({{"TERM", "xterm-kitty"}})).truecolor);
+	EXPECT_EQ(lesh::terminal_host_from_version("iTerm2 3.5.10"), terminal_host::iterm);
+	EXPECT_EQ(lesh::terminal_host_from_version("kitty(0.39.1)"), terminal_host::kitty);
+	EXPECT_EQ(lesh::terminal_host_from_version("kittyish 1"), terminal_host::other);
+}
+
+// ===========================================================================
+// The mode stack: push, pop and restore, byte for byte
+// ===========================================================================
+
+TEST(UiTerminalModes, NothingWantedWritesNothing) {
+	mode_stack modes;
+	EXPECT_EQ(modes.enter().view(), "");
+	EXPECT_TRUE(modes.engaged());
+	EXPECT_EQ(modes.leave().view(), "");
+	EXPECT_FALSE(modes.engaged());
+}
+
+TEST(UiTerminalModes, EnterIsEntryOrderAndLeaveIsTheRestoreOrder) {
+	mode_stack modes;
+	for (const terminal_mode m : {terminal_mode::bracketed_paste, terminal_mode::kitty_keyboard,
+	                              terminal_mode::focus_reporting, terminal_mode::mouse,
+	                              terminal_mode::grapheme_clusters, terminal_mode::application_cursor,
+	                              terminal_mode::application_keypad, terminal_mode::alternate_screen})
+		EXPECT_EQ(modes.set(m, true).view(), "") << "wanting writes nothing";
+	EXPECT_EQ(modes.enter().view(),
+	          "\x1b[>5u\x1b[?1h\x1b=\x1b[?1004h\x1b[?1000h\x1b[?1006h\x1b[?2027h\x1b[?1049h\x1b[?2004h");
+	modes.set_synchronized(true);
+	modes.cursor_shape_written(6);
+	EXPECT_EQ(modes.restore().view(),
+	          "\x1b[0 q\x1b[<u\x1b[?1049l\x1b[?2027l\x1b[?1006l\x1b[?1000l\x1b[?1004l\x1b>\x1b[?1l"
+	          "\x1b[?2026l\x1b[?2004l");
+	EXPECT_EQ(modes.leave().view(),
+	          "\x1b[0 q\x1b[<u\x1b[?1049l\x1b[?2027l\x1b[?1006l\x1b[?1000l\x1b[?1004l\x1b>\x1b[?1l"
+	          "\x1b[?2026l\x1b[?2004l")
+		<< "leave writes what restore said";
+	EXPECT_EQ(modes.restore().view(), "") << "nothing on, nothing to restore";
+	EXPECT_EQ(modes.cursor_shape(), 0u);
+	EXPECT_TRUE(modes.wanted(terminal_mode::kitty_keyboard)) << "wanted for the next prompt";
+}
+
+TEST(UiTerminalModes, ThePromptGetsItsModesBackAndTheKittyPushIsNeverDoubled) {
+	mode_stack modes;
+	(void)modes.set(terminal_mode::bracketed_paste, true);
+	EXPECT_EQ(modes.enter().view(), "\x1b[?2004h");
+	// The kitty answer lands with the prompt up: pushed at once.
+	EXPECT_EQ(modes.set(terminal_mode::kitty_keyboard, true).view(), "\x1b[>5u");
+	// A read entry again, with no command between: paste re-asserted, no push.
+	EXPECT_EQ(modes.enter().view(), "\x1b[?2004h");
+	EXPECT_EQ(modes.leave().view(), "\x1b[<u\x1b[?2004l");
+	// The command ran; the next prompt gets both back.
+	EXPECT_EQ(modes.enter().view(), "\x1b[>5u\x1b[?2004h");
+	// Turned off while engaged: the reset at once, and no restore owed for it.
+	EXPECT_EQ(modes.set(terminal_mode::kitty_keyboard, false).view(), "\x1b[<u");
+	EXPECT_EQ(modes.restore().view(), "\x1b[?2004l");
+}
+
+TEST(UiTerminalModes, SynchronizedOutputEndsBeforePasteOffOnlyWhenTaken) {
+	mode_stack modes;
+	(void)modes.set(terminal_mode::bracketed_paste, true);
+	(void)modes.enter();
+	EXPECT_EQ(modes.restore().view(), "\x1b[?2004l");
+	modes.set_synchronized(true);
+	EXPECT_EQ(modes.restore().view(), "\x1b[?2026l\x1b[?2004l");
+}
+
+// ===========================================================================
+// ui::terminal over a pty: the bytes on the wire
+// ===========================================================================
+
+namespace {
+
+struct pty {
+	int master = -1;
+	int slave = -1;
+	pty() {
+		if (::openpty(&master, &slave, nullptr, nullptr, nullptr) != 0)
+			master = slave = -1;
+		else
+			::fcntl(master, F_SETFL, O_NONBLOCK);
+	}
+	~pty() {
+		(void)drain();
+		if (slave >= 0)
+			::close(slave);
+		if (master >= 0)
+			::close(master);
+	}
+	std::string drain() const {
+		std::string all;
+		char chunk[512];
+		for (;;) {
+			const ssize_t n = ::read(master, chunk, sizeof chunk);
+			if (n <= 0)
+				break;
+			all.append(chunk, static_cast<std::size_t>(n));
+		}
+		return all;
+	}
+};
+
+} // namespace
+
+TEST(UiTerminalModes, ATerminalWritesTheStacksBytesAndNothingElse) {
+	pty p;
+	ASSERT_GE(p.master, 0);
+	lesh::ui::disarm_exit_restore();
+	{
+		lesh::ui::terminal tty{p.slave};
+		ASSERT_TRUE(tty.enter_raw());
+		EXPECT_EQ(p.drain(), "\x1b[?2004h");
+		tty.keyboard_flags_reported();
+		EXPECT_EQ(p.drain(), "\x1b[>5u") << "pushed while the prompt is up";
+		tty.assume_synchronized_output(true);
+		tty.cursor_shape_written(6);
+		ASSERT_TRUE(tty.leave_raw());
+		EXPECT_EQ(p.drain(), "\x1b[0 q\x1b[<u\x1b[?2026l\x1b[?2004l") << "one write, the restore order";
+		ASSERT_TRUE(tty.enter_raw());
+		EXPECT_EQ(p.drain(), "\x1b[>5u\x1b[?2004h");
+		ASSERT_TRUE(tty.set_mode(terminal_mode::focus_reporting, true));
+		EXPECT_EQ(p.drain(), "\x1b[?1004h");
+		ASSERT_TRUE(tty.leave_raw());
+		EXPECT_EQ(p.drain(), "\x1b[<u\x1b[?1004l\x1b[?2026l\x1b[?2004l");
+	}
+	lesh::ui::disarm_exit_restore();
+}
+
+TEST(UiTerminalModes, TheProbeIsOneWriteAheadOfTheModes) {
+	pty p;
+	ASSERT_GE(p.master, 0);
+	lesh::ui::disarm_exit_restore();
+	{
+		lesh::ui::terminal tty{p.slave};
+		ASSERT_TRUE(tty.request_keyboard_query());
+		ASSERT_TRUE(tty.enter_raw());
+		EXPECT_EQ(p.drain(),
+		          "\x1b]10;?\a\x1b]11;?\a\x1b[>0q\x1b[>c\x1b[?2027$p\x1b[?2031$p\x1b[?1004$p\x1b[?1006$p"
+		          "\x1b[?2026$p\x1b[?u\x1b[c\x1b[?2004h");
+		EXPECT_EQ(tty.query_writes(), 1u);
+		ASSERT_TRUE(tty.leave_raw());
+		ASSERT_TRUE(tty.enter_raw());
+		EXPECT_EQ(p.drain(), "\x1b[?2004l\x1b[?2004h") << "asked once a session";
+	}
+	lesh::ui::disarm_exit_restore();
+}
+
+// THE CRASH PATH. A child takes the pty as its controlling terminal, enters the
+// editor's modes and aborts - `LESH_ASSERT`'s way out - with the fatal-signal
+// restore installed. The terminal must get exactly the stack's restore. A
+// grandchild forked while the modes are on and exiting through the same path
+// must write nothing: the modes are its parent's.
+TEST(UiTerminalModes, AnAbortWritesTheRestoreAndAForkedChildDoesNot) {
+	pty p;
+	ASSERT_GE(p.master, 0);
+	const pid_t child = ::fork();
+	ASSERT_GE(child, 0);
+	if (child == 0) {
+		::setsid();
+		if (::ioctl(p.slave, TIOCSCTTY, 0) != 0)
+			::_exit(3);
+		struct sigaction dfl{};
+		dfl.sa_handler = SIG_DFL;
+		sigemptyset(&dfl.sa_mask);
+		::sigaction(SIGABRT, &dfl, nullptr);
+		lesh::ui::terminal tty{p.slave};
+		if (!tty.enter_raw())
+			::_exit(4);
+		tty.keyboard_flags_reported();
+		tty.assume_synchronized_output(true);
+		tty.cursor_shape_written(2);
+		const pid_t grandchild = ::fork();
+		if (grandchild == 0) {
+			lesh::ui::restore_terminal_for_exit();
+			::_exit(0);
+		}
+		int ignored = 0;
+		::waitpid(grandchild, &ignored, 0);
+		(void)lesh::ui::install_fatal_restore_handlers();
+		std::abort();
+	}
+	// DRAINED WHILE WAITED FOR: the child's exit closes its controlling
+	// terminal, and that close waits for queued output to be read.
+	int status = 0;
+	std::string wire;
+	pid_t reaped = 0;
+	for (int i = 0; i < 1000 && reaped == 0; ++i) {
+		wire += p.drain();
+		reaped = ::waitpid(child, &status, WNOHANG);
+		if (reaped == 0)
+			::usleep(5000);
+	}
+	if (reaped == 0)
+		::kill(child, SIGKILL);
+	ASSERT_EQ(reaped, child);
+	ASSERT_TRUE(WIFSIGNALED(status)) << "exit status " << WEXITSTATUS(status);
+	EXPECT_EQ(WTERMSIG(status), SIGABRT);
+	wire += p.drain();
+	EXPECT_EQ(wire, "\x1b[?2004h\x1b[>5u\x1b[0 q\x1b[<u\x1b[?2026l\x1b[?2004l");
+}

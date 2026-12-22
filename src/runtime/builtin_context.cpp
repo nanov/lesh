@@ -5,6 +5,7 @@
 #include "runtime/signals.h"
 #include "substrate/grapheme.h"
 #include "substrate/numeric.h"
+#include "substrate/terminal_host.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -159,22 +160,17 @@ bool names_utf8(std::string_view locale) noexcept {
 }
 
 uint8_t host_of_environment() noexcept {
-	const auto set = [](const char* name) {
-		const char* v = std::getenv(name);
-		return v != nullptr && *v != '\0';
-	};
-	const auto is = [](const char* name, std::string_view what) {
-		const char* v = std::getenv(name);
-		return v != nullptr && std::string_view{v} == what;
-	};
-	if (set("REX_SERVER"))
-		return LESH_HOST_REX;
-	if (is("TERM_PROGRAM", "ghostty") || is("TERM", "xterm-ghostty"))
-		return LESH_HOST_GHOSTTY;
-	if (is("TERM", "xterm-kitty") || set("KITTY_WINDOW_ID"))
-		return LESH_HOST_KITTY;
-	return set("TERM") ? LESH_HOST_OTHER : LESH_HOST_UNKNOWN;
+	return static_cast<uint8_t>(
+	    terminal_host_from_environment([](const char* name) { return std::getenv(name); }));
 }
+
+static_assert(static_cast<unsigned>(terminal_host::unknown) == LESH_HOST_UNKNOWN);
+static_assert(static_cast<unsigned>(terminal_host::rex) == LESH_HOST_REX);
+static_assert(static_cast<unsigned>(terminal_host::ghostty) == LESH_HOST_GHOSTTY);
+static_assert(static_cast<unsigned>(terminal_host::kitty) == LESH_HOST_KITTY);
+static_assert(static_cast<unsigned>(terminal_host::other) == LESH_HOST_OTHER);
+static_assert(static_cast<unsigned>(terminal_host::iterm) == LESH_HOST_ITERM);
+static_assert(static_cast<unsigned>(terminal_host::wezterm) == LESH_HOST_WEZTERM);
 
 } // namespace
 
@@ -254,7 +250,12 @@ void shell_state::refresh_builtin_context() {
 	c.utf8 = locale.empty() || names_utf8(locale) ? 1 : 0;
 	if (_context_host == 0xFF)
 		_context_host = host_of_environment();
-	c.host = _context_host;
+	// THE PROBE'S ANSWER WINS ONCE IT IS IN (#410): XTVERSION names the
+	// terminal through ssh and sudo, and a host known to draw 24-bit colour
+	// lifts a depth only TERM guessed - the COLORTERM those dropped.
+	c.host = _probed_host != 0xFF ? _probed_host : _context_host;
+	if (_probed_truecolor && (c.color_depth == LESH_COLOR_DEPTH_16 || c.color_depth == LESH_COLOR_DEPTH_256))
+		c.color_depth = LESH_COLOR_DEPTH_TRUECOLOR;
 
 	// The shell.
 	c.interactive = _interactive ? 1 : 0;

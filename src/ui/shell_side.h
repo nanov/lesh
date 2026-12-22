@@ -33,6 +33,8 @@
 
 namespace lesh::ui {
 
+struct terminal_caps;
+
 // Both run ON THE CALLING THREAD, synchronously, with nothing else of the
 // shell's running - and since #201 the calling thread is the loop's, which is
 // main. Neither may touch the terminal: the loop has restored the modes and
@@ -76,6 +78,12 @@ public:
 		(void)name;
 		return 127;
 	}
+
+	// THE PROBE ANSWERED (#410): the terminal named itself, or the batch
+	// closed. The session hands the host and the colour depth to the builtin
+	// context (#433). Called from the loop's turn, at most a few times a
+	// session; the default ignores it, as every fake in the loop's tests does.
+	virtual void terminal_probed(const terminal_caps& caps) { (void)caps; }
 };
 
 } // namespace lesh::ui

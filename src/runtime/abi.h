@@ -225,18 +225,23 @@ int32_t lesh_hook_event_name(size_t index, char* out, size_t capacity, size_t* l
 #define LESH_EMULATION_BASH 4u
 #define LESH_EMULATION_LESH 5u
 
-/* How many colours the terminal takes, from TERM and COLORTERM. */
+/* How many colours the terminal takes, from TERM and COLORTERM - lifted to
+ * TRUECOLOR when the probe names a host that draws it (#410). */
 #define LESH_COLOR_DEPTH_NONE 0u
 #define LESH_COLOR_DEPTH_16 1u
 #define LESH_COLOR_DEPTH_256 2u
 #define LESH_COLOR_DEPTH_TRUECOLOR 3u
 
-/* The terminal emulator, from the environment the shell was started in. */
+/* The terminal emulator: from the environment the shell was started in, and
+ * in an interactive shell from the terminal's own XTVERSION answer once it
+ * arrives (#410). Appended to, never renumbered. */
 #define LESH_HOST_UNKNOWN 0u
 #define LESH_HOST_REX 1u
 #define LESH_HOST_GHOSTTY 2u
 #define LESH_HOST_KITTY 3u
 #define LESH_HOST_OTHER 4u
+#define LESH_HOST_ITERM 5u
+#define LESH_HOST_WEZTERM 6u
 
 /* The layout's number; see `size` and `version`. */
 #define LESH_BUILTIN_CONTEXT_VERSION 1u

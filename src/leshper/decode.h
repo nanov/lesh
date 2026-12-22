@@ -1,6 +1,7 @@
 #pragma once
 
 #include "leshper/event.h"
+#include "leshper/terminal_replies.h"
 #include "leshper/theme_spec.h"
 #include "leshtl/small_string.h"
 #include "leshtl/function_ref.h"
@@ -38,6 +39,12 @@ inline constexpr std::chrono::milliseconds default_escape_timeout{25};
 // rule, so a sequence that never ends still loses no keystroke.
 inline constexpr std::chrono::milliseconds report_timeout{1000};
 
+// How long after the first input that follows the probe (#410) an `ESC ]` or
+// an `ESC P >` is still read as the terminal's answer rather than as Alt-] or
+// Alt-P. DA1 ends the wait at once; this bounds it for a terminal that never
+// sends DA1 at all.
+inline constexpr std::chrono::milliseconds reply_timeout{2000};
+
 // What the terminal said back to the host's query (#278), as bits of
 // `input_decoder::take_reports`.
 //
@@ -64,6 +71,9 @@ inline constexpr unsigned colors = 1u << 3;
 // it answered: Ps 1 or 2 is a terminal that takes the bracket, 0 or 4 (or
 // anything else) one that does not.
 inline constexpr unsigned synchronized_output = 1u << 4;
+// The rest of the probe (#410): DECRPM for any probed mode, DA2, XTVERSION's
+// `DCS > | text ST`. `input_decoder::replies` has them.
+inline constexpr unsigned probe = 1u << 5;
 } // namespace terminal_report
 
 // Shared with #259's key codes (`key_codes.cpp`), which fold a Ctrl chord the
@@ -245,13 +255,26 @@ public:
 	[[nodiscard]] bool awaiting_position() const noexcept { return _awaiting_position; }
 	[[nodiscard]] unsigned take_position() noexcept { return std::exchange(_position_row, 0u); }
 
-	// THE TERMINAL'S COLOURS (#381 follow-up). `expect_colors` when the OSC
+	// THE TERMINAL'S COLOURS (#381 follow-up). `expect_replies` when the OSC
 	// queries go out; an `ESC ]` is then a reply rather than Alt-], until the
 	// DA1 answer that follows them. `colors` is everything answered so far.
-	void expect_colors() noexcept { _awaiting_colors = true; }
+	//
+	// THE WHOLE PROBE (#410) shares the window: while it is open an `ESC P >`
+	// is XTVERSION's answer rather than Alt-P. It closes at DA1, or
+	// `reply_timeout` after the first input that follows the asking.
+	void expect_replies() noexcept {
+		_awaiting_replies = true;
+		_replies_until.reset();
+	}
+	[[nodiscard]] bool awaiting_replies() const noexcept { return _awaiting_replies; }
 	[[nodiscard]] const terminal_colors& colors() const noexcept { return _colors; }
+	// Everything else the probe was answered (#410).
+	[[nodiscard]] const terminal_replies& replies() const noexcept { return _replies; }
 	// The last DECRPM for mode 2026 (#411): true when it said set or reset.
-	[[nodiscard]] bool synchronized_output() const noexcept { return _synchronized_output; }
+	[[nodiscard]] bool synchronized_output() const noexcept {
+		const std::uint8_t value = _replies.mode(probed_mode::synchronized_output);
+		return value == 1 || value == 2;
+	}
 
 	// Drops everything held. For the loop's use when the terminal is handed to a
 	// child and taken back (#98), where the bytes in flight belonged to the child.
@@ -269,6 +292,7 @@ private:
 	size_t consume_ss3(std::string_view rest, event_sink out);
 	size_t consume_paste(std::string_view rest, event_sink out);
 	size_t consume_osc(std::string_view rest);
+	size_t consume_dcs(std::string_view rest);
 	void note_report(std::string_view rest, unsigned char intermediate, unsigned char final_byte,
 	                 unsigned first, unsigned second) noexcept;
 
@@ -292,9 +316,10 @@ private:
 	unsigned _reports = 0;
 	bool _awaiting_position = false;
 	unsigned _position_row = 0;   // 1-based; 0 is none
-	bool _awaiting_colors = false;
+	bool _awaiting_replies = false;
+	std::optional<input_instant> _replies_until;
 	terminal_colors _colors{};
-	bool _synchronized_output = false;
+	terminal_replies _replies{};
 };
 
 // Replaces malformed UTF-8 with U+FFFD, taking ownership (N-4).

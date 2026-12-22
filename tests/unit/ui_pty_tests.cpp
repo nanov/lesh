@@ -701,8 +701,8 @@ TEST(UiPty, AShellThatSetsNoPS1PaintsTheNativePrompt) {
 	// later - which is exactly what happens if the session constructor does not
 	// refresh before `run`. The `$` alone, without its space, because the blitter
 	// would erase to end of line rather than emit the space.
-	// The one `$` that is not a prompt is the startup batch's DECRQM (#411).
-	EXPECT_EQ(shell.count_of("$"), shell.count_of("\x1b[?2026$p"))
+	// The only `$`s that are not a prompt are the probe's DECRQMs (#411, #410).
+	EXPECT_EQ(shell.count_of("$"), shell.count_of("$p"))
 		<< "the POSIX stub was painted; saw: " << shell.seen();
 
 	// A prompt and not a banner: a command runs and it comes back.
@@ -6151,6 +6151,132 @@ TEST(UiPty, DashCAsksNothingAndBracketsNothing) {
 }
 
 // ===========================================================================
+// THE MODE STACK, END TO END (#410)
+// ===========================================================================
+//
+// The harness answers the whole probe the way Ghostty does (its
+// stream_handler.zig: XTVERSION `ghostty <version>`, DA2 `1;10;0`, DA1
+// `62;22;52`) with kitty keys and synchronized output. From then on every
+// hand-off is ONE write of the stack's restore, in its order, and every prompt
+// gets the modes back in ONE write, in entry order.
+
+namespace {
+
+constexpr std::string_view kGhosttyAnswers =
+	"\x1bP>|ghostty 1.2.0\x1b\\\x1b[>1;10;0c\x1b[?2027;2$y\x1b[?2031;2$y\x1b[?1004;2$y"
+	"\x1b[?1006;2$y\x1b[?2026;2$y\x1b[?0u\x1b[?62;22;52c";
+constexpr std::string_view kRestore = "\x1b[<u\x1b[?2026l\x1b[?2004l";
+constexpr std::string_view kModesBack = "\x1b[>5u\x1b[?2004h";
+
+[[nodiscard]] bool reach_a_probed_prompt(shell_on_a_pty& shell) {
+	if (!shell.wait_for("\x1b[?u\x1b[c") || !shell.wait_for(kPrompt))
+		return false;
+	shell.type(kGhosttyAnswers);
+	return shell.wait_for(kKittyPush);
+}
+
+// No set sequence of any mode the stack owns in `wire` between `from` and `to`.
+[[nodiscard]] ::testing::AssertionResult no_mode_set(std::string_view wire, std::size_t from,
+                                                     std::size_t to) {
+	const std::string_view span = wire.substr(from, to - from);
+	for (const std::string_view set : {"\x1b[>5u", "\x1b[?2004h", "\x1b[?2026h", "\x1b[?1004h",
+	                                   "\x1b[?1000h", "\x1b[?2027h"})
+		if (span.find(set) != std::string_view::npos)
+			return ::testing::AssertionFailure() << "a mode was on for the command";
+	return ::testing::AssertionSuccess();
+}
+
+} // namespace
+
+TEST(UiPtyExecution, ACommandGetsTheOriginalModesAndThePromptGetsThemBackInBothModes) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(reach_a_probed_prompt(shell)) << mode_name(execution) << ": " << shell.seen();
+
+		shell.type("echo modes$((1 + 1))\r");
+		ASSERT_TRUE(shell.wait_for("modes2\r\n")) << mode_name(execution) << ": " << shell.seen();
+		ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kModesBack)) << mode_name(execution) << ": " << shell.seen();
+
+		const std::string wire = shell.seen();
+		const std::size_t output = wire.find("modes2\r\n");
+		const std::size_t handed = wire.rfind(kRestore, output);
+		ASSERT_NE(handed, std::string::npos)
+			<< mode_name(execution) << ": the restore was not one write in its order: " << wire;
+		EXPECT_TRUE(no_mode_set(wire, handed, output)) << mode_name(execution) << ": " << wire;
+		const std::size_t back = wire.find(kModesBack, output);
+		ASSERT_NE(back, std::string::npos) << mode_name(execution) << ": " << wire;
+		EXPECT_EQ(wire.find("\x1b[?2004h", output), back + kKittyPush.size())
+			<< mode_name(execution) << ": the modes came back in more than one piece";
+		EXPECT_EQ(shell.count_of("\x1b[>0q"), 1u) << mode_name(execution) << ": probed twice";
+
+		shell.type("exit\r");
+		ASSERT_TRUE(shell.reap().has_value()) << mode_name(execution);
+		const std::string& last = shell.seen();
+		EXPECT_GT(last.rfind(kRestore), last.rfind(kKittyPush)) << mode_name(execution);
+	}
+}
+
+TEST(UiPty, AStoppedCommandHandsThePromptItsModesBack) {
+	// Ctrl-Z stops the command, not the shell (which ignores SIGTSTP): the
+	// command had the terminal's own modes, and the prompt that comes back gets
+	// the editor's in one write.
+	const scratch_home home{kRc};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(reach_a_probed_prompt(shell)) << shell.seen();
+	shell.type("sleep 30\r");
+	ASSERT_TRUE(shell.wait_for(kRestore)) << shell.seen();
+	std::this_thread::sleep_for(std::chrono::milliseconds{300});
+	const std::size_t before_stop = shell.seen().size();
+	shell.type("\x1a");
+	ASSERT_TRUE(shell.wait_for("stopped: pid ")) << shell.seen();
+	ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << shell.seen();
+	ASSERT_TRUE(shell.wait_for(kModesBack)) << shell.seen();
+	const std::string wire = shell.seen();
+	EXPECT_NE(wire.find(kModesBack, before_stop), std::string::npos) << wire;
+	const pid_t stopped = pid_in_stopped_report(wire);
+	ASSERT_GT(stopped, 0) << wire;
+	::kill(stopped, SIGKILL);
+	shell.type("echo after$((1 + 1))\r");
+	ASSERT_TRUE(shell.wait_for("after2\r\n")) << shell.seen();
+	const std::string again = shell.seen();
+	const std::size_t output = again.find("after2\r\n");
+	EXPECT_NE(again.rfind(kRestore, output), std::string::npos) << again;
+}
+
+TEST(UiPty, ExecFromThePromptReplacesAShellThatAlreadyGaveTheModesBack) {
+	const scratch_home home{kRc};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(reach_a_probed_prompt(shell)) << shell.seen();
+	shell.type("exec /bin/sh -c 'echo execd$((1 + 1))'\r");
+	ASSERT_TRUE(shell.wait_for("execd2")) << shell.seen();
+	ASSERT_TRUE(shell.reap().has_value());
+	const std::string& wire = shell.seen();
+	const std::size_t output = wire.find("execd2");
+	const std::size_t handed = wire.rfind(kRestore, output);
+	ASSERT_NE(handed, std::string::npos) << wire;
+	EXPECT_TRUE(no_mode_set(wire, handed, wire.size())) << "a mode outlived the exec: " << wire;
+}
+
+TEST(UiPty, TheFirstPromptDoesNotWaitForTheProbe) {
+	// Nothing answers: the prompt is painted all the same, after the probe's
+	// one write and in a write of its own.
+	const scratch_home home{kRc};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt)) << shell.seen();
+	const std::string wire = shell.seen();
+	const std::size_t probe = wire.find("\x1b[>0q");
+	ASSERT_NE(probe, std::string::npos) << wire;
+	EXPECT_LT(probe, wire.find(kPrompt));
+	EXPECT_EQ(shell.count_of("\x1b[>0q"), 1u);
+}
+
+// ===========================================================================
 // TYPE-AHEAD AFTER THE ENTER THAT STARTS A COMMAND (#264)
 // ===========================================================================
 //
@@ -7521,7 +7647,11 @@ TEST(UiPtyCompletion, ABadUiValueIsRefusedWithAMessage) {
 
 namespace {
 
-constexpr std::string_view kStartupBatch = "\x1b]10;?\a\x1b]11;?\a\x1b[?2026$p\x1b[?u\x1b[c";
+// The whole probe (#410): the colours, XTVERSION, DA2, DECRQM for 2027, 2031,
+// 1004 and 1006, then #411's DECRQM, the kitty query and DA1.
+constexpr std::string_view kStartupBatch =
+	"\x1b]10;?\a\x1b]11;?\a\x1b[>0q\x1b[>c\x1b[?2027$p\x1b[?2031$p\x1b[?1004$p\x1b[?1006$p"
+	"\x1b[?2026$p\x1b[?u\x1b[c";
 constexpr std::string_view kPaletteSlotOne = "\x1b]4;1;?\a";
 
 } // namespace
