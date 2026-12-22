@@ -270,6 +270,28 @@ TEST(LeshperLayout, WidthComesFromThePolicySeamSoWrappingDoesToo) {
 	EXPECT_EQ(lay_out(pool, wide).content_rows, 2);
 }
 
+TEST(LeshperLayout, TheCursorFollowsTheTerminalsWidthModel) {
+	// #410: a terminal in mode 2027 draws a ZWJ sequence and a flag as one
+	// two-cell glyph each; one that does not cluster draws every codepoint.
+	// The cursor sits where the terminal will have put it, under either.
+	constexpr std::string_view FLAG = "\xF0\x9F\x87\xA9\xF0\x9F\x87\xAA";   // DE
+	cluster_pool pool;
+	layout_input clustered = sized(40, 4);
+	clustered.prompt = "$ ";
+	const std::string text = std::string(FAMILY).append(FLAG).append("x");
+	clustered.buffer = text;
+	clustered.cursor = at(text.size() - 1);  // on the x
+	layout_input summed = clustered;
+	summed.width.clusters = false;
+
+	const layout one = lay_out(pool, clustered);
+	EXPECT_EQ(one.cursor_column, 2 + 2 + 2);
+	EXPECT_EQ(pool.cluster_of(one.screen.at(0, 6).glyph), "x");
+	const layout many = lay_out(pool, summed);
+	EXPECT_EQ(many.cursor_column, 2 + 4 + 4);
+	EXPECT_EQ(pool.cluster_of(many.screen.at(0, 10).glyph), "x");
+}
+
 TEST(LeshperLayout, AClusterWiderThanTheWholeTerminalStillTerminates) {
 	// One column and a two-column cluster: it can never be placed, and the one
 	// thing that must not happen is a walk that fails to advance.

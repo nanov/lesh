@@ -68,4 +68,33 @@ struct terminal_caps {
 	void absorb(const leshper::terminal_replies& replies) noexcept;
 };
 
+// MODE 2027, GRAPHEME CLUSTERS (#410): what the editor does with DECRPM's
+// answer. contour's terminal-unicode-core defines the mode; with it set the
+// terminal segments by UAX #29 and gives a cluster one width, so the editor
+// measures clusters (`grapheme::width_policy::clusters`).
+//
+//   2, reset but settable  - set it. The stack resets it before a command and
+//                            on exit, which is where it was.
+//   1, set; 3, permanently - already clustering; nothing written. Ghostty
+//                            answers 1 by default (`grapheme-width-method =
+//                            unicode` sets the mode at startup), and a stack
+//                            that set it would reset it for every command,
+//                            switching a child to legacy widths.
+//   4, permanently reset   - the terminal says it never clusters (foot built
+//                            without grapheme shaping): per-codepoint widths.
+//   0 or no answer         - nothing known either way: the widths stay the
+//                            cluster ones lesh has always used.
+struct grapheme_mode {
+	bool set = false;
+	bool clusters = true;
+};
+
+[[nodiscard]] constexpr grapheme_mode grapheme_mode_for(std::uint8_t decrpm) noexcept {
+	switch (decrpm) {
+		case 2: return {true, true};
+		case 4: return {false, false};
+		default: return {false, true};
+	}
+}
+
 } // namespace lesh::ui

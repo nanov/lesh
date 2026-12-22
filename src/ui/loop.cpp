@@ -1705,6 +1705,17 @@ void event_loop::note_terminal_reports(unsigned reports) noexcept {
 		_caps.absorb(_decoder.replies());
 		if (_shell != nullptr && (_caps.answered || host != _caps.host || truecolor != _caps.truecolor))
 			_shell->terminal_probed(_caps);
+		// MODE 2027 (#410): set where the terminal takes it, and the width
+		// model follows what it said - one flag on the measuring path. A
+		// changed model redraws the frame still on screen in its new geometry.
+		const ui::grapheme_mode graphemes = ui::grapheme_mode_for(
+			_decoder.replies().mode(leshper::probed_mode::grapheme_clusters));
+		if (graphemes.set)
+			(void)_terminal.set_mode(terminal_mode::grapheme_clusters, true);
+		if (graphemes.clusters != _terminal_clusters) {
+			_terminal_clusters = graphemes.clusters;
+			repaint_in_place();
+		}
 		// `term_caps` (#410), once: the batch has just closed.
 		if (_caps.answered && !answered)
 			_term_caps_owed = true;
@@ -2657,6 +2668,7 @@ void event_loop::render() {
 	in.semantic_marks = marking;
 	in.mark_aid = std::string_view{_aid.data(), _aid.size()};
 	in.width = _options.width;
+	in.width.clusters = in.width.clusters && _terminal_clusters;
 	in.prompt_pen = _options.prompt_pen;
 	in.text_pen = _options.text_pen;
 

@@ -6162,8 +6162,10 @@ TEST(UiPty, DashCAsksNothingAndBracketsNothing) {
 
 namespace {
 
+// 2027 answers 1, set: Ghostty's default `grapheme-width-method = unicode`
+// sets the mode at startup, so the stack has nothing to set or reset (#410).
 constexpr std::string_view kGhosttyAnswers =
-	"\x1bP>|ghostty 1.2.0\x1b\\\x1b[>1;10;0c\x1b[?2027;2$y\x1b[?2031;2$y\x1b[?1004;2$y"
+	"\x1bP>|ghostty 1.2.0\x1b\\\x1b[>1;10;0c\x1b[?2027;1$y\x1b[?2031;2$y\x1b[?1004;2$y"
 	"\x1b[?1006;2$y\x1b[?2026;2$y\x1b[?0u\x1b[?62;22;52c";
 constexpr std::string_view kRestore = "\x1b[<u\x1b[?2026l\x1b[?2004l";
 constexpr std::string_view kModesBack = "\x1b[>5u\x1b[?2004h";
@@ -6260,6 +6262,72 @@ TEST(UiPty, ExecFromThePromptReplacesAShellThatAlreadyGaveTheModesBack) {
 	const std::size_t handed = wire.rfind(kRestore, output);
 	ASSERT_NE(handed, std::string::npos) << wire;
 	EXPECT_TRUE(no_mode_set(wire, handed, wire.size())) << "a mode outlived the exec: " << wire;
+}
+
+// MODE 2027 END TO END (#410). The harness answers the probe as a terminal
+// already clustering (1, Ghostty's default), as one whose 2027 is settable
+// (2) and as one that never clusters (4), types a ZWJ
+// family (man, woman, girl) and a flag, then `x`, and moves the cursor one
+// left, onto the `x`. The column the editor sends it to is the width model:
+// after the 10-column prompt, a clustering terminal drew the family and the
+// flag in two cells each (column 14); one that does not drew every pictograph
+// and every regional indicator in two (column 20).
+namespace {
+
+constexpr std::string_view kFamilyFlag =
+	"\xF0\x9F\x91\xA8\xE2\x80\x8D\xF0\x9F\x91\xA9\xE2\x80\x8D\xF0\x9F\x91\xA7"   // family
+	"\xF0\x9F\x87\xA9\xF0\x9F\x87\xAA";                                            // DE
+
+std::string answers_with_2027(char reply) {
+	std::string out{kGhosttyAnswers};
+	const std::size_t at = out.find("\x1b[?2027;");
+	out[at + 8] = reply;
+	return out;
+}
+
+} // namespace
+
+TEST(UiPty, Mode2027SetsTheModeAndTheCursorFollowsTheWidthModel) {
+	struct one_case {
+		char reply;
+		std::string_view onto_x;
+	};
+	for (const one_case c : {one_case{'1', "\r\x1b[14C"}, one_case{'2', "\r\x1b[14C"},
+	                         one_case{'4', "\r\x1b[20C"}}) {
+		const scratch_home home{kRc};
+		shell_on_a_pty shell{home};
+		ASSERT_TRUE(shell.alive());
+		ASSERT_TRUE(shell.wait_for("\x1b[?u\x1b[c") && shell.wait_for(kPrompt)) << shell.seen();
+		shell.type(answers_with_2027(c.reply));
+		ASSERT_TRUE(shell.wait_for(kKittyPush)) << c.reply << ": " << shell.seen();
+		if (c.reply == '2')
+			ASSERT_TRUE(shell.wait_for("\x1b[?2027h")) << "settable, so set: " << shell.seen();
+		shell.type(kFamilyFlag);
+		shell.type("x");
+		ASSERT_TRUE(shell.wait_for("x")) << shell.seen();
+		const std::size_t before_left = shell.seen().size();
+		shell.type("\x1b[D");
+		ASSERT_TRUE(shell.wait_for("\x1b[?2026l", shell.count_of("\x1b[?2026l") + 1))
+			<< c.reply << ": " << shell.seen();
+		const std::string wire = shell.seen();
+		EXPECT_NE(wire.find(c.onto_x, before_left), std::string::npos)
+			<< c.reply << ": " << ::testing::PrintToString(wire.substr(before_left));
+
+		// Ctrl-C under the kitty protocol. Prompts are counted: the 4 answer
+		// repainted the first one in its new geometry.
+		const std::size_t prompts = shell.count_of(kPrompt);
+		shell.type("\x1b[99;5u");
+		ASSERT_TRUE(shell.wait_for(kPrompt, prompts + 1)) << c.reply << ": " << shell.seen();
+		shell.type("exit\r");
+		ASSERT_TRUE(shell.reap().has_value()) << c.reply << ": " << ::testing::PrintToString(shell.seen().substr(shell.seen().size() > 600 ? shell.seen().size() - 600 : 0));
+		const std::string& last = shell.seen();
+		if (c.reply == '2') {
+			EXPECT_GT(last.rfind("\x1b[<u\x1b[?2027l\x1b[?2026l\x1b[?2004l"), last.rfind("\x1b[?2027h"))
+				<< "the mode reset on exit, in the restore's order: " << last;
+		} else {
+			EXPECT_EQ(shell.count_of("\x1b[?2027"), 1u) << "only asked, never set or reset: " << last;
+		}
+	}
 }
 
 TEST(UiPty, TheFirstPromptDoesNotWaitForTheProbe) {

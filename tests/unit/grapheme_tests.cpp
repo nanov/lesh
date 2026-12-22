@@ -250,6 +250,54 @@ TEST(GraphemeWidth, AgreesWithLibghostty) {
 	EXPECT_EQ(cluster_width(encode({0x1F468, 0x200D, 0x1F469, 0x200D, 0x1F467})), 2);
 }
 
+// THE TWO MODELS (#410), one cluster class per line: what a terminal draws with
+// mode 2027 on (the cluster is one glyph) and with it off (each codepoint its
+// own cells). Ghostty is the reference for both: src/unicode/grapheme.zig
+// `graphemeWidthEffect` for the first, `width` in src/build/uucode_config.zig
+// for the second.
+TEST(GraphemeWidth, ClusterClassesUnderBothModels) {
+	width_policy codepoints;
+	codepoints.clusters = false;
+	struct one_case {
+		const char* name;
+		std::vector<char32_t> cps;
+		int clustered;
+		int summed;
+	};
+	const std::vector<one_case> cases{
+		{"ZWJ family", {0x1F468, 0x200D, 0x1F469, 0x200D, 0x1F467}, 2, 6},
+		{"woman-ZWJ-boy", {0x1F469, 0x200D, 0x1F466}, 2, 4},
+		{"flag", {0x1F1E9, 0x1F1EA}, 2, 4},
+		{"lone regional indicator", {0x1F1E9}, 2, 2},
+		{"skin tone on an emoji", {0x1F44D, 0x1F3FD}, 2, 4},
+		{"skin tone on a text-default base", {0x261D, 0x1F3FB}, 2, 3},
+		{"lone skin tone", {0x1F3FB}, 2, 2},
+		{"VS16 on a text-default pictograph", {0x2764, 0xFE0F}, 2, 1},
+		{"VS16 on a keycap base", {0x0031, 0xFE0F, 0x20E3}, 2, 1},
+		{"VS15 on an emoji-default pictograph", {0x231A, 0xFE0E}, 1, 2},
+		{"VS15 on a CJK ideograph: ignored", {0x4E00, 0xFE0E}, 2, 2},
+		{"combining marks", {0x0041, 0x0301, 0x0308}, 1, 1},
+		{"emoji presentation", {0x1F600}, 2, 2},
+		{"CJK", {0x4E00}, 2, 2},
+		{"Hangul L V T", {0x1100, 0x1161, 0x11A8}, 2, 2},
+		{"conjunct", {0x0915, 0x094D, 0x0937}, 2, 2},
+		{"tone mark", {0x0E01, 0x0E48}, 1, 1},
+	};
+	for (const one_case& c : cases) {
+		std::string text;
+		for (const char32_t cp : c.cps)
+			text += encode(cp);
+		EXPECT_EQ(cluster_width(text), c.clustered) << c.name << ", clustered";
+		EXPECT_EQ(cluster_width(text, codepoints), c.summed) << c.name << ", summed";
+		EXPECT_EQ(next_boundary(text, 0), text.size()) << c.name << " is one cluster";
+	}
+	// Segmentation does not depend on the model: a line still steps by cluster.
+	const std::string line = encode({0x1F468, 0x200D, 0x1F469, 0x200D, 0x1F467, 0x1F1E9, 0x1F1EA});
+	EXPECT_EQ(string_width(line), 4);
+	EXPECT_EQ(string_width(line, codepoints), 10);
+	EXPECT_EQ(string_width("plain", codepoints), 5);
+}
+
 TEST(GraphemeWidth, ControlsOccupyNoColumn) {
 	EXPECT_EQ(cluster_width("\t"), 0);
 	EXPECT_EQ(cluster_width("\n"), 0);
@@ -272,7 +320,7 @@ TEST(GraphemeWidth, PolicyBendsTheAnswerWithoutTouchingTheTables) {
 	EXPECT_EQ(cluster_width(encode({0x1F469}), unicode8), 1);
 
 	width_policy no_clustering;
-	no_clustering.zwj_sequence_is_one_image = false;
+	no_clustering.clusters = false;
 	EXPECT_EQ(cluster_width(encode({0x1F469, 0x200D, 0x1F466}), no_clustering), 4);
 
 	// The default is unchanged by any of that.
@@ -304,10 +352,10 @@ std::vector<width_policy> every_policy_knob() {
 	std::vector<width_policy> policies(5);
 	policies[1].ambiguous = 2;
 	policies[2].emoji_presentation = 1;
-	policies[3].zwj_sequence_is_one_image = false;
+	policies[3].clusters = false;
 	policies[4].ambiguous = 2;
 	policies[4].emoji_presentation = 1;
-	policies[4].zwj_sequence_is_one_image = false;
+	policies[4].clusters = false;
 	return policies;
 }
 

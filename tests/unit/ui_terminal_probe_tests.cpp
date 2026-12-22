@@ -306,6 +306,56 @@ TEST(UiTerminalModes, EnterIsEntryOrderAndLeaveIsTheRestoreOrder) {
 	EXPECT_TRUE(modes.wanted(terminal_mode::kitty_keyboard)) << "wanted for the next prompt";
 }
 
+// MODE 2027 (#410): DECRPM's answer decides whether the editor sets the mode
+// and which width model it measures with. Only 2 is set (1 and 3 are on
+// already, and a reset of them would switch a command to legacy widths); only
+// 4 takes per-codepoint widths.
+TEST(UiTerminalProbe, Mode2027AnswersDecideTheModeAndTheWidthModel) {
+	using lesh::ui::grapheme_mode_for;
+	EXPECT_TRUE(grapheme_mode_for(2).set);
+	EXPECT_TRUE(grapheme_mode_for(2).clusters);
+	for (const std::uint8_t on : {1, 3}) {
+		EXPECT_FALSE(grapheme_mode_for(on).set) << int{on};
+		EXPECT_TRUE(grapheme_mode_for(on).clusters) << int{on};
+	}
+	EXPECT_FALSE(grapheme_mode_for(4).set);
+	EXPECT_FALSE(grapheme_mode_for(4).clusters);
+	for (const std::uint8_t unknown : {std::uint8_t{0}, lesh::leshper::no_mode_reply}) {
+		EXPECT_FALSE(grapheme_mode_for(unknown).set) << int{unknown};
+		EXPECT_TRUE(grapheme_mode_for(unknown).clusters) << int{unknown};
+	}
+}
+
+TEST(UiTerminalProbe, Mode2027FromRealAnswers) {
+	const auto mode_of = [](std::string_view replies) {
+		fed f;
+		f.feed(replies);
+		return lesh::ui::grapheme_mode_for(f.decoder.replies().mode(probed_mode::grapheme_clusters));
+	};
+	EXPECT_TRUE(mode_of(kGhosttyReplies).set) << "2: settable, so set";
+	EXPECT_FALSE(mode_of(kFootReplies).clusters) << "4: never clusters";
+	EXPECT_FALSE(mode_of(kWeztermReplies).set) << "3: on for good";
+	EXPECT_TRUE(mode_of(kWeztermReplies).clusters);
+	EXPECT_FALSE(mode_of(kTmuxReplies).set) << "0: not known";
+	EXPECT_TRUE(mode_of(kTmuxReplies).clusters);
+}
+
+// The answer lands with the prompt up: 2027 goes on at once, and from then on
+// it is reset before every command, behind kitty's pop and before paste's end,
+// and back on at every prompt.
+TEST(UiTerminalModes, GraphemeClustersSetWithThePromptUpRideEveryRestore) {
+	mode_stack modes;
+	(void)modes.set(terminal_mode::kitty_keyboard, true);
+	(void)modes.set(terminal_mode::bracketed_paste, true);
+	EXPECT_EQ(modes.enter().view(), "\x1b[>5u\x1b[?2004h");
+	EXPECT_EQ(modes.set(terminal_mode::grapheme_clusters, true).view(), "\x1b[?2027h");
+	EXPECT_EQ(modes.set(terminal_mode::grapheme_clusters, true).view(), "")
+		<< "a second answer writes nothing";
+	EXPECT_EQ(modes.restore().view(), "\x1b[<u\x1b[?2027l\x1b[?2004l");
+	EXPECT_EQ(modes.leave().view(), "\x1b[<u\x1b[?2027l\x1b[?2004l");
+	EXPECT_EQ(modes.enter().view(), "\x1b[>5u\x1b[?2027h\x1b[?2004h");
+}
+
 // Mode 2031 (#410) sits after 2027 on the way in and before it on the way
 // out, and costs nothing until wanted.
 TEST(UiTerminalModes, ColorSchemeReportsAreAModeLikeTheOthers) {
