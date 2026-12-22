@@ -365,6 +365,9 @@ struct panel_column {
 	// A cell wider than the column ends in `…` (`.` in ASCII) rather than
 	// being cut: the popup sets it on a column it narrowed.
 	bool ellipsis = false;
+	// A row template's inline style (#414), drawn over the cell's role pen.
+	bool styled = false;
+	style pen{};
 };
 
 // One node: a kind, its options, its parent and a child range. Children are

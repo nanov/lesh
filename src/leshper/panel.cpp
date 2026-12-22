@@ -550,10 +550,18 @@ void put_count(tl::small_string& out, std::uint32_t v) {
 } // namespace
 
 std::uint32_t parse_panel_option(panel_options& into, std::string_view name,
-                                 std::string_view value, bool* known) noexcept {
+                                 std::string_view value, bool* known, row_fields fields) noexcept {
 	if (known != nullptr)
 		*known = true;
 	std::uint32_t n = 0;
+	if (name == "row") {
+		// A preset's name or a template (#414); one option with `columns`.
+		row_template made;
+		if (!compile_row_template(value, fields, made).ok)
+			return 0;
+		into.row = made;
+		return option_columns;
+	}
 	if (name == "height") {
 		if (!parse_count(value, 1, 1000, n))
 			return 0;
@@ -634,6 +642,7 @@ std::uint32_t parse_panel_option(panel_options& into, std::string_view name,
 		for (std::size_t i = count; i < panel_field_count; ++i)
 			into.columns[i] = panel_field::command;
 		into.column_count = static_cast<std::uint8_t>(count);
+		into.row = row_template{};
 		return option_columns;
 	}
 	struct flag {
@@ -661,9 +670,28 @@ std::uint32_t parse_panel_option(panel_options& into, std::string_view name,
 	return 0;
 }
 
-bool format_panel_option(const panel_options& from, std::string_view name, tl::small_string& out) {
+bool format_panel_option(const panel_options& from, std::string_view name, tl::small_string& out,
+                         row_fields fields) {
 	out.clear();
-	if (name == "height") {
+	if (name == "row") {
+		struct put_into {
+			tl::small_string& out;
+			void put(std::string_view bytes) { out.append(bytes); }
+		} sink{out};
+		spell_row_template(from.effective_row(), fields, sink);
+	} else if (name == "columns" && !from.row.empty()) {
+		// A template's fields, as `columns` names them.
+		for (std::size_t i = 0; i < from.row.count; ++i) {
+			const row_item& one = from.row.items[i];
+			if (one.literal())
+				continue;
+			if (!out.empty())
+				out.push_back(',');
+			for (const field_name& f : field_names)
+				if (static_cast<std::uint8_t>(f.field) == one.field)
+					out.append(f.name);
+		}
+	} else if (name == "height") {
 		put_count(out, from.height);
 	} else if (name == "max_height") {
 		if (from.max_cells != 0) {
@@ -737,6 +765,7 @@ void copy_panel_options(panel_options& into, const panel_options& from, std::uin
 	if ((bits & option_columns) != 0) {
 		into.columns = from.columns;
 		into.column_count = from.column_count;
+		into.row = from.row;
 	}
 }
 
@@ -799,14 +828,35 @@ void make_history_panel(panel_definition& def, const panel_definition& base,
 			list.bottom = options.reverse;
 			list.numbers = options.numbers;
 			const std::uint16_t at = tree.add(list, top);
-			for (std::size_t c = 0; c < options.column_count && c < panel_field_count; ++c) {
+			// THE ROW TEMPLATE'S ITEMS ARE THE COLUMNS (#414): a field's width
+			// rule and alignment are its own, its role the template's, and a
+			// literal is a column as wide as its text.
+			const row_template row = options.effective_row();
+			for (std::size_t c = 0; c < row.count; ++c) {
+				const row_item& item = row.items[c];
 				panel_column column;
-				switch (options.columns[c]) {
+				column.gap = item.gap;
+				column.styled = item.styled;
+				column.pen = item.pen;
+				const bool named = item.role != row_role_own && item.role != row_role_kind;
+				const auto affixes = static_cast<std::uint16_t>(
+					item.affixed() ? width_of(row.prefix(item), grapheme::width_policy{})
+					                     + width_of(row.postfix(item), grapheme::width_policy{})
+					               : 0);
+				if (item.literal()) {
+					column.width.fixed.cells =
+						static_cast<std::uint16_t>(width_of(row.text(item), grapheme::width_policy{}));
+					if (named)
+						column.role = static_cast<panel_role>(item.role);
+					(void)tree.add_column(at, column);
+					continue;
+				}
+				switch (static_cast<panel_field>(item.field)) {
 					case panel_field::command:
 						list.value_column = static_cast<std::uint16_t>(c);
 						break;
 					case panel_field::duration:
-						column.width.max.cells = 7;
+						column.width.max.cells = static_cast<std::uint16_t>(7 + affixes);
 						column.align = panel_align::right;
 						column.format = panel_formatter::duration;
 						column.scale = duration_scale;
@@ -814,22 +864,23 @@ void make_history_panel(panel_definition& def, const panel_definition& base,
 						column.role = panel_role::scale_1;
 						break;
 					case panel_field::age:
-						column.width.max.cells = 8;
+						column.width.max.cells = static_cast<std::uint16_t>(8 + affixes);
 						column.align = panel_align::right;
 						column.format = panel_formatter::age;
-						column.role = panel_role::detail;
 						break;
 					case panel_field::status:
-						column.width.max.cells = 4;
+						column.width.max.cells = static_cast<std::uint16_t>(4 + affixes);
 						column.align = panel_align::right;
 						column.format = panel_formatter::count;
-						column.role = panel_role::detail;
 						break;
 					case panel_field::path:
 						column.width.max.permille = 300;
 						column.format = panel_formatter::path;
-						column.role = panel_role::detail;
 						break;
+				}
+				if (named) {
+					column.role = static_cast<panel_role>(item.role);
+					column.scaled = false;
 				}
 				(void)tree.add_column(at, column);
 			}
@@ -1633,7 +1684,9 @@ struct painter {
 					                        : role == panel_role::panel  ? panel_role::selection_text
 					                        : role == panel_role::detail ? panel_role::selection_extra
 					                                                     : role;
-					const style pen = cell_pen(one->style_id, worn, row_pen);
+					style pen = cell_pen(one->style_id, worn, row_pen);
+					if (columns != nullptr && columns[c].styled)
+						pen = layer_pen(columns[c].pen, pen);
 					// A one-line row's `↵` is dim, except on the selection bar.
 					style newline = pen;
 					if (!is_selected)

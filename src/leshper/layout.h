@@ -421,6 +421,11 @@ struct popup_scratch {
 	// The popup's padding as its chrome gives it, before the scrollbar takes
 	// a cell of the right one.
 	std::array<std::uint8_t, 4> padding{};
+	// The `columns` as a row template (#414), when the look sets none: made
+	// when the columns it came from change, into storage the layout keeps.
+	row_template derived;
+	std::array<popup_column, popup_settings::most_columns> derived_from{};
+	std::uint8_t derived_count = 0;
 	friend bool operator==(const popup_scratch&, const popup_scratch&) noexcept { return true; }
 };
 
@@ -439,6 +444,9 @@ struct picker_scratch {
 	// from in that look, so a warm repaint copies nothing.
 	panel_definition definition;
 	panel_options built_for;
+	// The row template the definition was built from (#414): `built_for`'s
+	// `effective_row`, which the rows are filled by.
+	row_template row;
 	const panel_definition* built_from = nullptr;
 	bool built = false;
 	std::uint64_t full_answer = 0;

@@ -79,6 +79,9 @@ std::uint64_t fingerprint(const cluster_pool& pool, const surface& screen) {
 	return f.h;
 }
 
+// The last picture fingerprinted, for a failure's message.
+std::string g_last;
+
 std::string grid_of(const cluster_pool& pool, const surface& screen) {
 	std::string out;
 	for (std::uint16_t row = 0; row < screen.rows(); ++row) {
@@ -169,7 +172,7 @@ void draw_popup(popup_picture& into, const state& s, const popup_settings* look,
 std::uint64_t popup_print(const state& s, const popup_settings* look, bool ascii = false) {
 	popup_picture p;
 	draw_popup(p, s, look, ascii);
-	std::printf("%s", grid_of(p.pool, p.made.screen).c_str());
+	g_last = grid_of(p.pool, p.made.screen);
 	return fingerprint(p.pool, p.made.screen);
 }
 
@@ -293,7 +296,7 @@ std::uint64_t panel_print(state& s) {
 	layout_input in = input_for(s, "$ ");
 	attach_panels(in, s, context_of(s).actions().panels);
 	lay_out(pool, in, made);
-	std::printf("%s", grid_of(pool, made.screen).c_str());
+	g_last = grid_of(pool, made.screen);
 	return fingerprint(pool, made.screen);
 }
 
@@ -312,33 +315,33 @@ void type(state& s, std::string_view text) {
 TEST(LeshperRowTemplateGolden, ThePopupsDefaultLooks) {
 	{
 		const state s = mixed_state();
-		EXPECT_EQ(popup_print(s, nullptr), 5881109231574996864u) << "the default popup";
+		EXPECT_EQ(popup_print(s, nullptr), 5881109231574996864u) << "the default popup\n" << g_last;
 	}
 	{
 		state s = mixed_state();
 		s.pager.selected = 3;
-		EXPECT_EQ(popup_print(s, nullptr), 7010648309576448000u) << "the selection on git";
+		EXPECT_EQ(popup_print(s, nullptr), 7010648309576448000u) << "the selection on git\n" << g_last;
 	}
 	{
 		const state s = mixed_state();
 		const popup_settings narrow = settings_with({{"popup.max_width", "16"}});
-		EXPECT_EQ(popup_print(s, &narrow), 814514304945456153u) << "narrowed past the cap";
+		EXPECT_EQ(popup_print(s, &narrow), 814514304945456153u) << "narrowed past the cap\n" << g_last;
 	}
 	{
 		state s = mixed_state();
 		s.pager.selected = 1;
 		const popup_settings all =
 			settings_with({{"popup.columns", "kind;label,description;source,origin:2"}, {"popup.max_width", "1"}});
-		EXPECT_EQ(popup_print(s, &all), 4296039258851641859u) << "every column, regrouped";
+		EXPECT_EQ(popup_print(s, &all), 4296039258851641859u) << "every column, regrouped\n" << g_last;
 	}
 	{
 		const state s = mixed_state();
 		const popup_settings reordered = settings_with({{"popup.columns", "label,source:3;kind"}});
-		EXPECT_EQ(popup_print(s, &reordered), 6140809845127592027u) << "the label first, the kind last";
+		EXPECT_EQ(popup_print(s, &reordered), 6140809845127592027u) << "the label first, the kind last\n" << g_last;
 	}
 	{
 		const state s = mixed_state();
-		EXPECT_EQ(popup_print(s, nullptr, true), 16876621840546442054u) << "ascii";
+		EXPECT_EQ(popup_print(s, nullptr, true), 16876621840546442054u) << "ascii\n" << g_last;
 	}
 }
 
@@ -348,13 +351,13 @@ TEST(LeshperRowTemplateGolden, TheHistoryPanelsBuiltInSets) {
 		state s = attached(door);
 		run(s, "history_search");
 		type(s, "git");
-		EXPECT_EQ(panel_print(s), 5101058319327925832u) << "Ctrl-R's plain list";
+		EXPECT_EQ(panel_print(s), 5101058319327925832u) << "Ctrl-R's plain list\n" << g_last;
 	}
 	{
 		facts_host door{five()};
 		state s = attached(door);
 		run(s, "history_up");
-		EXPECT_EQ(panel_print(s), 3677172198563667683u) << "history_up's atuin look";
+		EXPECT_EQ(panel_print(s), 3677172198563667683u) << "history_up's atuin look\n" << g_last;
 	}
 	{
 		facts_host door{five()};
@@ -363,14 +366,14 @@ TEST(LeshperRowTemplateGolden, TheHistoryPanelsBuiltInSets) {
 		          LESH_OK);
 		run(s, "history_up");
 		type(s, "s");
-		EXPECT_EQ(panel_print(s), 4458408969408454215u) << "every column";
+		EXPECT_EQ(panel_print(s), 4458408969408454215u) << "every column\n" << g_last;
 	}
 	{
 		facts_host door{five()};
 		state s = attached(door);
 		ASSERT_EQ(set_option(s, LESH_PANEL_HISTORY, "history_search", "columns", "age,command"), LESH_OK);
 		run(s, "history_search");
-		EXPECT_EQ(panel_print(s), 2864148997524480652u) << "Ctrl-R with an age column";
+		EXPECT_EQ(panel_print(s), 2864148997524480652u) << "Ctrl-R with an age column\n" << g_last;
 	}
 }
 
@@ -378,5 +381,448 @@ TEST(LeshperRowTemplateGolden, TheDirectoriesPanel) {
 	facts_host door{{{"/src/lesh"}, {"/src/lesh/build"}, {"/tmp"}}};
 	state s = attached(door);
 	ASSERT_EQ(context_of(s).loop().open_picker(s, LESH_PICKER_DIRECTORIES, "src"), LESH_OK);
-	EXPECT_EQ(panel_print(s), 8274846909226003401u) << "zi's list";
+	EXPECT_EQ(panel_print(s), 8274846909226003401u) << "zi's list\n" << g_last;
+}
+
+// ===========================================================================
+// The language.
+// ===========================================================================
+
+namespace {
+
+row_template compiled(std::string_view text, row_fields fields = row_fields::popup) {
+	row_template made;
+	const row_check answer = compile_row_template(text, fields, made);
+	EXPECT_TRUE(answer.ok) << text << ": " << row_error_text(answer.error) << " at " << answer.at;
+	return made;
+}
+
+struct spelled {
+	std::string text;
+	void put(std::string_view bytes) { text.append(bytes); }
+};
+
+std::string spell(const row_template& row, row_fields fields = row_fields::popup) {
+	spelled out;
+	spell_row_template(row, fields, out);
+	return out.text;
+}
+
+row_check refused(std::string_view text, row_fields fields = row_fields::popup) {
+	row_template made;
+	const row_check answer = compile_row_template(text, fields, made);
+	EXPECT_FALSE(answer.ok) << text;
+	EXPECT_TRUE(made.empty()) << "a refusal writes nothing";
+	return answer;
+}
+
+} // namespace
+
+// The shipped presets compile at compile time, into the template their
+// spelling is.
+static_assert([] {
+	row_template preset;
+	row_template spelled_out;
+	return compile_row_template("medium", row_fields::popup, preset).ok
+	    && compile_row_template("{kind} {label:match} {description:extra}", row_fields::popup, spelled_out).ok
+	    && preset == spelled_out && preset.count == 3;
+}());
+static_assert(plain_picker_row.count == 1 && plain_picker_row.items[0].match);
+
+TEST(LeshperRowTemplateLanguage, EachPresetIsATemplateOfItsPanelsFields) {
+	for (const row_fields fields : {row_fields::popup, row_fields::history, row_fields::directories})
+		for (const std::string_view name : row_preset_names) {
+			const std::string_view spelling = row_preset_spelling(fields, name);
+			ASSERT_FALSE(spelling.empty()) << name;
+			EXPECT_EQ(compiled(name, fields), compiled(spelling, fields)) << name;
+			EXPECT_EQ(spell(compiled(name, fields), fields), spelling) << "presets are canonical";
+		}
+	EXPECT_EQ(row_preset_spelling(row_fields::popup, "long"),
+	          "{kind} {label:match} {description:extra} {source:extra} {origin:extra}");
+	EXPECT_EQ(row_preset_spelling(row_fields::history, "long"),
+	          "{command:match} {duration} {exit:extra} {age:extra} {cwd:extra}");
+	EXPECT_EQ(row_preset_spelling(row_fields::history, "short"), "{command:match}");
+	EXPECT_TRUE(row_preset_spelling(row_fields::popup, "huge").empty());
+}
+
+TEST(LeshperRowTemplateLanguage, TheColumnsAreSugarForTheMediumAndBuiltInTemplates) {
+	// The popup's default columns spell `medium`; history_up's built-in
+	// `duration,age,command` is history's `medium`, Ctrl-R's `command` its
+	// `short`.
+	EXPECT_EQ(spell(row_from_columns(popup_settings{})), row_preset_spelling(row_fields::popup, "medium"));
+	panel_options atuin;
+	ASSERT_NE(parse_panel_option(atuin, "columns", "duration,age,command", nullptr), 0u);
+	EXPECT_EQ(atuin.effective_row(), compiled("medium", row_fields::history));
+	EXPECT_EQ(panel_options{}.effective_row(), compiled("short", row_fields::history));
+	EXPECT_EQ(panel_options{}.effective_row(), plain_picker_row);
+	// Groups and gaps: `kind;label,description:2;source`.
+	completion_settings set;
+	ASSERT_EQ(set_completion_setting(set, "popup.columns", "kind;label,description:2;source"),
+	          setting_status::ok);
+	EXPECT_EQ(spell(row_from_columns(set.popup)),
+	          "{kind} {label:match}  {description:extra} {source:extra}");
+}
+
+TEST(LeshperRowTemplateLanguage, TheStyleSlotIsARoleOrAnInlineStyle) {
+	const row_template row = compiled(
+		"{kind:ui.menu.kind} {label:text} {description:ui.menu.extra} {source:popup.scale.3} "
+		"{origin:cyan.bold}");
+	ASSERT_EQ(row.count, 5u);
+	EXPECT_EQ(row.items[0].role, row_role_kind);
+	EXPECT_EQ(row.items[1].role, static_cast<std::uint8_t>(panel_role::panel));
+	EXPECT_FALSE(row.items[1].match) << "`text` is the label without its matched letters";
+	EXPECT_EQ(row.items[2].role, static_cast<std::uint8_t>(panel_role::detail));
+	EXPECT_EQ(row.items[3].role, static_cast<std::uint8_t>(panel_role::scale_3));
+	EXPECT_TRUE(row.items[4].styled);
+	EXPECT_EQ(row.items[4].pen, parse_style("cyan.bold").value);
+	EXPECT_EQ(compiled("{label:number}").items[0].role, static_cast<std::uint8_t>(panel_role::number));
+	EXPECT_EQ(compiled("{label:extra}").items[0].role, static_cast<std::uint8_t>(panel_role::detail));
+	EXPECT_TRUE(compiled("{label:ui.menu.match}").items[0].match);
+	EXPECT_TRUE(compiled("{label:panel.match}").items[0].match);
+	EXPECT_EQ(compiled("{label:history.kind.directory}").items[0].role,
+	          static_cast<std::uint8_t>(panel_role::kind_directory));
+}
+
+TEST(LeshperRowTemplateLanguage, SpacesAreGapsAndOtherTextIsAColumn) {
+	const row_template row = compiled("{kind}  │ {label:match}{source}");
+	ASSERT_EQ(row.count, 4u);
+	EXPECT_EQ(row.items[0].gap, 2u);
+	EXPECT_TRUE(row.items[1].literal());
+	EXPECT_EQ(row.text(row.items[1]), "│");
+	EXPECT_EQ(row.items[1].gap, 1u);
+	EXPECT_EQ(row.items[2].gap, 0u) << "adjacent placements touch";
+	const row_template lead = compiled("  {label}");
+	ASSERT_EQ(lead.count, 2u);
+	EXPECT_EQ(lead.text(lead.items[0]), "  ") << "blanks first in the row are a column of blanks";
+	const row_template styled = compiled("{literal:extra::» }{label}");
+	EXPECT_EQ(styled.text(styled.items[0]), "» ");
+	EXPECT_EQ(styled.items[0].role, static_cast<std::uint8_t>(panel_role::detail));
+	EXPECT_EQ(compiled("{label:}").items[0], compiled("{label}").items[0]) << "a trailing colon is legal";
+}
+
+TEST(LeshperRowTemplateLanguage, ASpelledTemplateCompilesBackToItself) {
+	for (const std::string_view text : {
+	         "{kind} {label:match} {description:extra}",
+	         "  {kind:kind} \\{x\\} {label:match::‹:›}   {source:cyan.italic::(:)} {origin:::: !}",
+	         "{label}{literal:red::a\\:b}\\n{description}",
+	     }) {
+		const row_template once = compiled(text);
+		const std::string back = spell(once);
+		EXPECT_EQ(compiled(back), once) << text << " -> " << back;
+	}
+	EXPECT_EQ(spell(compiled("{label:match::<:>}")), "{label:match::<:>}");
+	EXPECT_EQ(spell(compiled("{label::::!}")), "{label::::!}") << "a postfix alone keeps its empty slots";
+}
+
+TEST(LeshperRowTemplateLanguage, AMistakeIsRefusedWithWhereItIs) {
+	EXPECT_EQ(refused("{kind} {lable}").error, row_error::unknown_field);
+	EXPECT_EQ(refused("{kind} {lable}").at, 8u);
+	EXPECT_EQ(refused("{label:blod}").error, row_error::bad_style);
+	EXPECT_EQ(refused("{label:red.blod}").at, 11u) << "the failing style item";
+	EXPECT_EQ(refused("{label::short}").error, row_error::takes_no_type);
+	EXPECT_EQ(refused("({label})").error, row_error::no_groups);
+	EXPECT_EQ(refused("{label} {label}").error, row_error::field_twice);
+	EXPECT_EQ(refused("words only").error, row_error::no_field);
+	EXPECT_EQ(refused("{kind} {description}").error, row_error::needs_label);
+	EXPECT_EQ(refused("{label} \\q").error, row_error::bad_escape);
+	EXPECT_EQ(refused("{label:a:b:c:d:e}").error, row_error::too_many_fields);
+	EXPECT_EQ(refused("{label").error, row_error::unclosed_placement);
+	EXPECT_EQ(refused("{literal:red}").error, row_error::literal_needs_text);
+	EXPECT_EQ(refused("{literal:red:x:y}").error, row_error::literal_takes_no_type);
+	EXPECT_EQ(refused("{:red}").error, row_error::empty_name);
+	EXPECT_EQ(refused("{label}a{literal:::b}c{literal:::d}e{literal:::f}g{literal:::h}i").error,
+	          row_error::too_many_items);
+	EXPECT_EQ(refused(std::string(70, 'x') + "{label}").error, row_error::too_long);
+	// Each panel its own fields.
+	EXPECT_EQ(refused("{path}", row_fields::history).error, row_error::unknown_field);
+	EXPECT_EQ(refused("{cwd}", row_fields::directories).error, row_error::unknown_field);
+}
+
+TEST(LeshperRowTemplateLanguage, ThePopupSettingReadsBackAndColumnsEmptyIt) {
+	completion_settings set;
+	setting_scratch scratch;
+	EXPECT_EQ(completion_setting(set, "popup.row", scratch), "{kind} {label:match} {description:extra}");
+	ASSERT_EQ(set_completion_setting(set, "popup.row", "short"), setting_status::ok);
+	EXPECT_EQ(completion_setting(set, "popup.row", scratch), "{kind} {label:match}");
+	EXPECT_EQ(completion_setting(set, "popup.columns", scratch), "kind;label")
+		<< "a template's fields read back as columns";
+	ASSERT_EQ(set_completion_setting(set, "popup.columns", "kind;label,description"), setting_status::ok);
+	EXPECT_TRUE(set.popup.row.empty()) << "columns are the row again";
+	// The columns' own template keeps the columns, so `popup.columns` reads as written.
+	ASSERT_EQ(set_completion_setting(set, "popup.row", "medium"), setting_status::ok);
+	EXPECT_TRUE(set.popup.row.empty());
+	EXPECT_EQ(completion_setting(set, "popup.columns", scratch), "kind;label,description");
+	EXPECT_EQ(set_completion_setting(set, "popup.row", "{kind}"), setting_status::bad_value);
+	EXPECT_TRUE(set.popup.row.empty()) << "a refused value writes nothing";
+}
+
+// ===========================================================================
+// The completion popup.
+// ===========================================================================
+
+namespace {
+
+std::vector<std::string> lines_of(const cluster_pool& pool, const surface& screen) {
+	std::vector<std::string> out;
+	for (std::uint16_t row = 0; row < screen.rows(); ++row) {
+		std::string one;
+		for (std::uint16_t column = 0; column < screen.columns(); ++column) {
+			const cell& c = screen.at(row, column);
+			if (!c.glyph.is_continuation())
+				one.append(pool.cluster_of(c.glyph));
+		}
+		while (!one.empty() && one.back() == ' ')
+			one.pop_back();
+		out.push_back(one);
+	}
+	return out;
+}
+
+std::vector<std::string> popup_rows(const state& s, const popup_settings& look, popup_picture& p) {
+	draw_popup(p, s, &look);
+	g_last = grid_of(p.pool, p.made.screen);
+	return lines_of(p.pool, p.made.screen);
+}
+
+} // namespace
+
+TEST(LeshperRowTemplatePopup, TheMediumPresetIsTheDefaultCellForCell) {
+	const state s = mixed_state();
+	const popup_settings medium = settings_with({{"popup.row", "medium"}});
+	EXPECT_EQ(popup_print(s, &medium), 5881109231574996864u) << g_last;
+	// Spelled with a second blank it is a template of its own, drawn by the
+	// same program: only the gap moves.
+	const popup_settings wider = settings_with({{"popup.row", "{kind} {label:match}  {description:extra}"}});
+	ASSERT_FALSE(wider.row.empty());
+	popup_picture before;
+	const std::vector<std::string> plain = popup_rows(s, medium, before);
+	popup_picture p;
+	const std::vector<std::string> rows = popup_rows(s, wider, p);
+	// The popup is at its width cap, so the wider gap comes out of the
+	// narrowed description: git's loses one more cell.
+	EXPECT_EQ(rows[2], plain[2]) << g_last;
+	EXPECT_EQ(plain[4], "     c git       the stupid content tr…");
+	EXPECT_EQ(rows[4], "     c git        the stupid content t…") << g_last;
+}
+
+TEST(LeshperRowTemplatePopup, MinimalShortAndLong) {
+	const state s = mixed_state();
+	popup_picture a;
+	const std::vector<std::string> minimal = popup_rows(s, settings_with({{"popup.row", "minimal"}}), a);
+	EXPECT_EQ(minimal[1], "       gawk") << "the label still starts under the word\n" << g_last;
+	EXPECT_EQ(minimal[2], "       gbuiltin") << g_last;
+	popup_picture b;
+	const std::vector<std::string> shorter = popup_rows(s, settings_with({{"popup.row", "short"}}), b);
+	EXPECT_EQ(shorter[2], "     c gbuiltin") << g_last;
+	popup_picture c;
+	const std::vector<std::string> longer =
+		popup_rows(s, settings_with({{"popup.row", "long"}, {"popup.max_width", "1"}}), c);
+	const std::string& builtin = longer[2];
+	EXPECT_NE(builtin.find("command"), std::string::npos) << g_last;
+	EXPECT_NE(builtin.find("builtin"), builtin.rfind("builtin")) << "the description and the origin\n" << g_last;
+	EXPECT_NE(longer[6].find("directory"), std::string::npos) << g_last;
+	EXPECT_EQ(longer[6].find("builtin"), std::string::npos) << g_last;
+}
+
+TEST(LeshperRowTemplatePopup, AffixesShowOnlyWithTheirFieldAndLiteralsAreColumns) {
+	const state s = mixed_state();
+	popup_picture p;
+	const std::vector<std::string> rows =
+		popup_rows(s, settings_with({{"popup.row", "{kind} │ {label:match::‹:›} {origin:extra::(:)}"}}), p);
+	// The label's column - its prefix first - starts under the word, column 7.
+	EXPECT_EQ(rows[1], "   c │ ‹gawk›") << "no origin, no parentheses\n" << g_last;
+	EXPECT_EQ(rows[2], "   c │ ‹gbuiltin›   (builtin)") << g_last;
+	EXPECT_EQ(rows[6], "   d │ ‹gdir›") << g_last;
+	// The matched letter moved past the prefix: `g` is at column 8.
+	const panel_pens& pens = default_panel_pens();
+	const style band = layer_pen(pens[panel_role::selection], pens[panel_role::panel]);
+	EXPECT_EQ(p.made.screen.at(1, 8).pen, layer_pen(pens[panel_role::match], layer_pen(pens[panel_role::selection_text], band)))
+		<< "row 1 is selected\n" << g_last;
+	EXPECT_EQ(p.made.screen.at(2, 8).pen, layer_pen(pens[panel_role::match], pens[panel_role::panel])) << g_last;
+	EXPECT_EQ(p.made.screen.at(2, 7).pen, pens[panel_role::panel]) << "the prefix is not matched";
+}
+
+TEST(LeshperRowTemplatePopup, RolesStylesAndTheSelectionsOwnRolesStillApply) {
+	panel_pens pens = default_panel_pens();
+	pens[panel_role::panel] = style{color::of_default(), color::of_rgb(0x2c, 0x2c, 0x3d)};
+	pens[panel_role::selection] = style{color::of_default(), color::of_rgb(0x39, 0x43, 0x69), attribute::bold};
+	pens[panel_role::selection_text] = style{color::of_rgb(0xff, 0xff, 0xff)};
+	pens[panel_role::selection_extra] = style{color::of_rgb(0xa5, 0xaf, 0xd0)};
+	pens[panel_role::detail] = style{color::of_rgb(0x88, 0x8d, 0xa6)};
+	state s = mixed_state();
+	s.pager.selected = 1;
+	const popup_settings look =
+		settings_with({{"popup.row", "{kind} {label}  {origin:extra} {source:green}"}, {"popup.max_width", "1"}});
+	popup_picture p;
+	layout_input in = input_for(s, "$ ");
+	in.frame_top = 2;
+	in.popup_look = &look;
+	in.component_pen[static_cast<std::size_t>(ui_component::popup)] = &pens;
+	lay_out(p.pool, in, p.made);
+	const surface& screen = p.made.screen;
+	const std::string grid = grid_of(p.pool, screen);
+	const style band = layer_pen(pens[panel_role::selection], pens[panel_role::panel]);
+	// Row 2 is selected: `c gbuiltin   builtin   command`, the label from
+	// column 7, the origin right-aligned in 18-25, the source in 27-35.
+	EXPECT_EQ(screen.at(2, 7).pen, layer_pen(pens[panel_role::selection_text], band))
+		<< "`{label}` without `match`: the `g` is plain text\n" << grid;
+	EXPECT_EQ(screen.at(2, 19).pen, layer_pen(pens[panel_role::selection_extra], band)) << grid;
+	const style green = parse_style("green").value;
+	EXPECT_EQ(screen.at(2, 34).pen, layer_pen(green, layer_pen(pens[panel_role::selection_text], band)))
+		<< "an inline style over the selected row's text\n" << grid;
+	EXPECT_EQ(screen.at(3, 34).pen, layer_pen(green, pens[panel_role::panel])) << grid;
+	EXPECT_EQ(screen.at(3, 19).pen, layer_pen(pens[panel_role::detail], pens[panel_role::panel])) << grid;
+}
+
+// ===========================================================================
+// The history and directories panels.
+// ===========================================================================
+
+namespace {
+
+std::vector<std::string> history_lines(state& s) {
+	cluster_pool pool;
+	layout made;
+	layout_input in = input_for(s, "$ ");
+	attach_panels(in, s, context_of(s).actions().panels);
+	lay_out(pool, in, made);
+	g_last = grid_of(pool, made.screen);
+	return lines_of(pool, made.screen);
+}
+
+std::string option(state& s, std::uint32_t panel, std::string_view action, std::string_view name) {
+	char value[512];
+	std::size_t length = 0;
+	EXPECT_EQ(lesh_panel_option_get(&context_of(s).actions(), panel, action.data(), action.size(),
+	                                name.data(), name.size(), value, sizeof value, &length),
+	          LESH_OK);
+	return std::string{value, length};
+}
+
+bool starts(const std::string& row, std::string_view with) { return row.rfind(with, 0) == 0; }
+bool ends(const std::string& row, std::string_view with) {
+	return row.size() >= with.size() && row.compare(row.size() - with.size(), with.size(), with) == 0;
+}
+
+} // namespace
+
+TEST(LeshperRowTemplateHistory, ThePresetsAreTheBuiltInLooksCellForCell) {
+	{
+		facts_host door{five()};
+		state s = attached(door);
+		ASSERT_EQ(set_option(s, LESH_PANEL_HISTORY, "history_search", "row", "short"), LESH_OK);
+		run(s, "history_search");
+		EXPECT_TRUE(s.picker.options.plain()) << "short is Ctrl-R's plain list";
+		type(s, "git");
+		EXPECT_EQ(panel_print(s), 5101058319327925832u) << g_last;
+	}
+	{
+		facts_host door{five()};
+		state s = attached(door);
+		ASSERT_EQ(set_option(s, LESH_PANEL_HISTORY, "history_up", "row", "medium"), LESH_OK);
+		run(s, "history_up");
+		EXPECT_EQ(panel_print(s), 3677172198563667683u) << g_last;
+	}
+	{
+		facts_host door{five()};
+		state s = attached(door, 80);
+		ASSERT_EQ(set_option(s, LESH_PANEL_HISTORY, "history_up", "row", "long"), LESH_OK);
+		run(s, "history_up");
+		type(s, "s");
+		EXPECT_EQ(panel_print(s), 4458408969408454215u) << "long is every column\n" << g_last;
+	}
+}
+
+TEST(LeshperRowTemplateHistory, TheAtuinLookWithAffixesLiteralsAndTheDurationScale) {
+	facts_host door{five()};
+	state s = attached(door);
+	ASSERT_EQ(set_option(s, LESH_PANEL_HISTORY, "history_up", "row",
+	                     "{duration} {age:extra::(:)} · {command:match} {exit:extra::exit }"),
+	          LESH_OK);
+	run(s, "history_up");
+	const std::vector<std::string> rows = history_lines(s);
+	EXPECT_TRUE(starts(rows[14], "> 1  2.4s (5m ago) · git push")) << g_last;
+	EXPECT_TRUE(ends(rows[14], " exit 0")) << g_last;
+	EXPECT_TRUE(starts(rows[13], "  2 1m01s (1h ago) · make test")) << g_last;
+	EXPECT_TRUE(ends(rows[13], " exit 2")) << g_last;
+	EXPECT_TRUE(starts(rows[10], "  5       (2d ago) · git status")) << "an unknown duration is blank\n" << g_last;
+	// Read back: the template as compiled, and its fields as `columns`.
+	EXPECT_EQ(option(s, LESH_PANEL_HISTORY, "history_up", "row"),
+	          "{duration} {age:extra::(:)} · {command:match} {exit:extra::exit }");
+	EXPECT_EQ(option(s, LESH_PANEL_HISTORY, "history_up", "columns"), "duration,age,command,exit");
+	EXPECT_EQ(option(s, LESH_PANEL_HISTORY, "history_search", "row"), "{command:match}")
+		<< "Ctrl-R's own set is untouched";
+}
+
+namespace {
+
+// The pen on `row`, `column` of history_up drawn with `row_text` (empty: its
+// built-in look).
+style history_pen(std::string_view row_text, std::uint16_t row, std::uint16_t column) {
+	facts_host door{five()};
+	state s = attached(door);
+	if (!row_text.empty())
+		EXPECT_EQ(set_option(s, LESH_PANEL_HISTORY, "history_up", "row", row_text), LESH_OK);
+	run(s, "history_up");
+	cluster_pool pool;
+	layout made;
+	layout_input in = input_for(s, "$ ");
+	attach_panels(in, s, context_of(s).actions().panels);
+	lay_out(pool, in, made);
+	g_last = grid_of(pool, made.screen);
+	return made.screen.at(row, column).pen;
+}
+
+} // namespace
+
+TEST(LeshperRowTemplateHistory, TheDurationKeepsItsScaleUnlessARoleIsNamed) {
+	// Row 13 is `  2 1m01s ...`, not selected; column 4 is the duration's.
+	const style built_in = history_pen("", 13, 4);
+	const style age = history_pen("", 13, 10);
+	EXPECT_EQ(history_pen("{duration::::s} {command:match}", 13, 4), built_in)
+		<< "1m01s on the scale, affixed or not\n" << g_last;
+	EXPECT_EQ(history_pen("{duration:extra} {age:extra} {command:match}", 13, 4), age)
+		<< "a named role replaces the scale: the duration wears the age's pen\n" << g_last;
+	EXPECT_NE(age, built_in);
+}
+
+TEST(LeshperRowTemplateHistory, ColumnsAndRowAreOneOptionLayeredAsOne) {
+	facts_host door{five()};
+	state s = attached(door);
+	// The panel's defaults say a template; history_up's own set says columns,
+	// and wins whole.
+	ASSERT_EQ(set_option(s, LESH_PANEL_HISTORY, "", "row", "long"), LESH_OK);
+	ASSERT_EQ(set_option(s, LESH_PANEL_HISTORY, "history_up", "columns", "age,command"), LESH_OK);
+	EXPECT_EQ(option(s, LESH_PANEL_HISTORY, "history_up", "row"), "{age:extra} {command:match}");
+	EXPECT_EQ(option(s, LESH_PANEL_HISTORY, "history_search", "row"),
+	          row_preset_spelling(row_fields::history, "long"));
+	EXPECT_EQ(set_option(s, LESH_PANEL_HISTORY, "history_up", "row", "{path}"), LESH_ERR_INVAL)
+		<< "the history panel has no `path` field";
+}
+
+TEST(LeshperRowTemplateDirectories, PathIsTheRowsTextAndItsPresetIsThePlainList) {
+	{
+		facts_host door{{{"/src/lesh"}, {"/src/lesh/build"}, {"/tmp"}}};
+		state s = attached(door);
+		ASSERT_EQ(set_option(s, LESH_PANEL_DIRECTORIES, "", "row", "{path:match}"), LESH_OK);
+		ASSERT_EQ(context_of(s).loop().open_picker(s, LESH_PICKER_DIRECTORIES, "src"), LESH_OK);
+		EXPECT_TRUE(s.picker.options.plain());
+		EXPECT_EQ(panel_print(s), 8274846909226003401u) << g_last;
+	}
+	{
+		facts_host door{{{"/src/lesh"}, {"/src/lesh/build"}, {"/tmp"}}};
+		state s = attached(door);
+		ASSERT_EQ(set_option(s, LESH_PANEL_DIRECTORIES, "", "row", "{literal:extra::cd} {path:match::‹:›}"),
+		          LESH_OK);
+		EXPECT_EQ(option(s, LESH_PANEL_DIRECTORIES, "", "row"), "{literal:extra::cd} {path:match::‹:›}");
+		ASSERT_EQ(context_of(s).loop().open_picker(s, LESH_PICKER_DIRECTORIES, "src"), LESH_OK);
+		const std::vector<std::string> rows = history_lines(s);
+		EXPECT_EQ(rows[2], "> cd ‹/src/lesh›") << g_last;
+		EXPECT_EQ(rows[3], "  cd ‹/src/lesh/build›") << g_last;
+	}
+	facts_host door{std::vector<fact_entry>{}};
+	state s = attached(door);
+	EXPECT_EQ(set_option(s, LESH_PANEL_DIRECTORIES, "", "row", "{cwd}"), LESH_ERR_INVAL);
+	EXPECT_EQ(set_option(s, LESH_PANEL_DIRECTORIES, "", "row", "medium"), LESH_OK);
+	EXPECT_EQ(option(s, LESH_PANEL_DIRECTORIES, "", "row"), "{path:match}");
 }

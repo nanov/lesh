@@ -3643,6 +3643,12 @@ bool panel_has_action(const panel_definition& def, std::string_view action) noex
 	return false;
 }
 
+// Whose fields a `row` template of `panel` names (#414).
+lesh::leshper::row_fields panel_row_fields(uint32_t panel) noexcept {
+	return panel == LESH_PANEL_DIRECTORIES ? lesh::leshper::row_fields::directories
+	                                       : lesh::leshper::row_fields::history;
+}
+
 } // namespace
 
 int32_t lesh_panel_option_check(lesh_registry* registry, uint32_t panel, const char* action,
@@ -3666,7 +3672,8 @@ int32_t lesh_panel_option_check(lesh_registry* registry, uint32_t panel, const c
 	lesh::leshper::panel_options scratch;
 	bool known = false;
 	const std::uint32_t bit = lesh::leshper::parse_panel_option(
-		scratch, std::string_view{name, name_length}, std::string_view{value, value_length}, &known);
+		scratch, std::string_view{name, name_length}, std::string_view{value, value_length}, &known,
+		panel_row_fields(panel));
 	if (!known)
 		return LESH_ERR_NOTFOUND;
 	return bit == 0 ? LESH_ERR_INVAL : LESH_OK;
@@ -3691,7 +3698,8 @@ int32_t lesh_panel_option_set(lesh_registry* registry, uint32_t panel, const cha
 		bits = &entry->own_set;
 	}
 	*bits |= lesh::leshper::parse_panel_option(*into, std::string_view{name, name_length},
-	                                           std::string_view{value, value_length}, nullptr);
+	                                           std::string_view{value, value_length}, nullptr,
+	                                           panel_row_fields(panel));
 	def.resolve_options();
 	return LESH_OK;
 }
@@ -3710,7 +3718,8 @@ int32_t lesh_panel_option_get(lesh_registry* registry, uint32_t panel, const cha
 		return LESH_ERR_NOTFOUND;
 	lesh::tl::small_string text;
 	if (!lesh::leshper::format_panel_option(def->options_for(which),
-	                                        std::string_view{name, name_length}, text))
+	                                        std::string_view{name, name_length}, text,
+	                                        panel_row_fields(panel)))
 		return LESH_ERR_NOTFOUND;
 	return copy_out(text, out, capacity, length_out);
 }

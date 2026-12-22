@@ -283,8 +283,8 @@ local banner = setmetatable({
 
 local complete_names = {
 	"case", "fuzzy", "menu", "colors", "groups", "dirs_first", "preselect", "enter", "popup",
-	"popup.columns", "popup.max_width", "popup.max_height", "popup.placement", "popup.scrollbar",
-	"popup.doc", "popup.doc.enabled", "popup.doc.max_width", "popup.doc.max_height",
+	"popup.columns", "popup.row", "popup.max_width", "popup.max_height", "popup.placement",
+	"popup.scrollbar", "popup.doc", "popup.doc.enabled", "popup.doc.max_width", "popup.doc.max_height",
 }
 local complete_values = {
 	case = "'sensitive', 'insensitive' or 'smart'",
@@ -298,6 +298,9 @@ local complete_values = {
 	popup = "a table",
 	["popup.columns"] = "a list of column groups such as { {'kind'}, {'label', 'description', gap = 1} }"
 		.. " of 'kind', 'label', 'description', 'source' and 'origin', each at most once, 'label' among them",
+	["popup.row"] = "a preset ('minimal', 'short', 'medium' or 'long') or a row template such as"
+		.. " '{kind} {label:match} {description:extra}' of 'kind', 'label', 'description', 'source'"
+		.. " and 'origin', 'label' among them",
 	["popup.max_width"] = "a fraction of the screen in (0, 1] or a number of cells from 2 to 1000",
 	["popup.max_height"] = "a number from 1 to 100",
 	["popup.placement"] = "'below' or 'above'",
@@ -403,6 +406,7 @@ local function popup_settings()
 	local get = api.complete_get
 	return {
 		columns = unspell_columns(get("popup.columns")),
+		row = get("popup.row"),
 		max_width = tonumber(get("popup.max_width")),
 		max_height = tonumber(get("popup.max_height")),
 		placement = get("popup.placement"),
@@ -439,6 +443,11 @@ local function complete_apply(map, level)
 	local write_chrome
 	if type(map.popup) == "table" and map.popup.chrome ~= nil then
 		write_chrome = chrome_prepare("popup", map.popup.chrome, "lesh.complete: popup.chrome")
+	end
+	-- `row` and `columns` spell one setting (#414); which one a table means
+	-- cannot hang on the order `next` visits them in.
+	if type(map.popup) == "table" and map.popup.row ~= nil and map.popup.columns ~= nil then
+		error("lesh.complete: popup: give 'row' or 'columns', not both", level + 1)
 	end
 	local flat, shown = flatten_complete(map)
 	local bad, why = api.complete_set(flat)
@@ -2268,6 +2277,19 @@ local function panel_config(panel, map, level)
 			error(where .. ": chrome: only the history and directories panels take one", level + 1)
 		end
 		write_chrome = chrome_prepare(panel, map.chrome, where .. ": chrome")
+	end
+	-- `row` and `columns` are one option (#414); which one a set means
+	-- cannot hang on the order `next` visits them in.
+	local function one_row(set, path)
+		if type(set) == "table" and set.row ~= nil and set.columns ~= nil then
+			error(where .. ": " .. path .. "give 'row' or 'columns', not both", level + 2)
+		end
+	end
+	one_row(map, "")
+	if type(map.actions) == "table" then
+		for action, set in next, map.actions do
+			one_row(set, "actions." .. tostring(action) .. ": ")
+		end
 	end
 	local list = {}
 	local function add(action, option, value, path)

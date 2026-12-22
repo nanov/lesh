@@ -837,17 +837,19 @@ bool setting_value(lua_State* L, int index, const char*& bytes, size_t& length) 
 }
 
 // What a reload rolls back to: every setting's value, by name, in fixed
-// storage (the longest value is a `popup.columns` spelling).
+// storage (the longest value is a `popup.row` spelling). `popup.row` comes
+// after `popup.columns`, which empties it, so a restore puts a template back.
 struct completion_snapshot {
-	static constexpr size_t kSettings = 16;
-	static constexpr size_t kLongest = 128;
+	static constexpr size_t kSettings = 17;
+	static constexpr size_t kLongest = 512;
 	char values[kSettings][kLongest] = {};
 	size_t lengths[kSettings] = {};
 };
 
 constexpr const char* kCompletionSettingNames[completion_snapshot::kSettings] = {
 	"case", "fuzzy", "menu", "colors", "groups", "dirs_first", "preselect", "enter",
-	"popup.columns", "popup.max_width", "popup.max_height", "popup.placement", "popup.scrollbar",
+	"popup.columns", "popup.row", "popup.max_width", "popup.max_height", "popup.placement",
+	"popup.scrollbar",
 	"popup.doc.enabled", "popup.doc.max_width", "popup.doc.max_height",
 };
 
@@ -1272,7 +1274,7 @@ int api_panel_get(lua_State* L) {
 		lua_pushliteral(L, "panel");
 		return 2;
 	}
-	char value[64];
+	char value[512];   // a `row` template spelled back (#414)
 	size_t length = 0;
 	const int32_t rc =
 		lesh_panel_option_get(reg, panel, action, action_len, name, name_len, value, sizeof value, &length);

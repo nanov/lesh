@@ -20,6 +20,7 @@
 #include <iterator>
 #include <string_view>
 
+#include "leshper/row_template.h"
 #include "substrate/numeric.h"
 
 namespace lesh::leshper {
@@ -117,6 +118,10 @@ struct popup_settings {
 	bool doc = false;
 	std::uint16_t doc_max_width = 60;
 	std::uint16_t doc_max_height = 12;
+	// THE ROW TEMPLATE (#414): what a row shows, in the prompt's template
+	// language. Empty is the `columns` above as a template
+	// (`row_from_columns`); a `columns` write empties it again.
+	row_template row{};
 
 	[[nodiscard]] constexpr std::uint16_t width_cap(std::uint16_t screen) const noexcept {
 		if (max_width_cells != 0)
@@ -161,13 +166,13 @@ enum class setting_status : std::uint8_t {
 // reaches the door as `popup.doc.enabled = true`.
 inline constexpr std::string_view completion_setting_names[] = {
 	"case", "fuzzy", "menu", "colors", "groups", "dirs_first", "preselect", "enter",
-	"popup.columns", "popup.max_width", "popup.max_height", "popup.placement", "popup.scrollbar",
+	"popup.columns", "popup.row", "popup.max_width", "popup.max_height", "popup.placement", "popup.scrollbar",
 	"popup.doc.enabled", "popup.doc.max_width", "popup.doc.max_height",
 };
 inline constexpr std::size_t completion_setting_count = std::size(completion_setting_names);
 
-// The longest value a setting spells (`popup.columns` at its longest).
-inline constexpr std::size_t completion_setting_most_bytes = 128;
+// The longest value a setting spells (`popup.row` at its longest).
+inline constexpr std::size_t completion_setting_most_bytes = 512;
 
 // Where a spelled-out value is built when it is not a literal.
 struct setting_scratch {
@@ -295,6 +300,35 @@ constexpr void spell_popup_columns(const popup_settings& from, setting_scratch& 
 
 } // namespace detail
 
+// THE COLUMNS AS A ROW TEMPLATE (#414): `columns` is sugar for the template
+// that draws the same row. Each column a field: the kind in its kind's role,
+// the label with its matched letters, the rest in `extra`; a group's gap
+// between its columns, one cell between groups.
+[[nodiscard]] constexpr row_template row_from_columns(const popup_settings& look) noexcept {
+	row_template made;
+	const std::size_t count =
+		look.column_count < popup_settings::most_columns ? look.column_count : popup_settings::most_columns;
+	for (std::size_t c = 0; c < count && c < row_template::most_items; ++c) {
+		const popup_column& column = look.columns[c];
+		row_item one;
+		one.field = static_cast<std::uint8_t>(column.field);
+		one.group = column.group;
+		std::string_view spec;
+		if (column.field == popup_field::label) {
+			one.match = true;
+			spec = "match";
+		} else if (column.field != popup_field::kind) {
+			one.role = static_cast<std::uint8_t>(panel_role::detail);
+			spec = "extra";
+		}
+		(void)made.keep(spec, one.spec_at, one.spec_length);
+		if (c + 1 < count)
+			one.gap = look.columns[c + 1].group == column.group ? column.gap : std::uint8_t{1};
+		made.items[made.count++] = one;
+	}
+	return made;
+}
+
 // Writes `name = value` into `into`. Booleans are spelled `true` and `false`.
 // Nothing is written unless the answer is `ok`. Pure, and the one parser both
 // the ABI's check and its set go through.
@@ -367,9 +401,26 @@ constexpr void spell_popup_columns(const popup_settings& from, setting_scratch& 
 	if (name == "preselect")
 		return boolean(into.preselect);
 	popup_settings& popup = into.popup;
-	if (name == "popup.columns")
-		return detail::parse_popup_columns(value, popup) ? setting_status::ok
-		                                                  : setting_status::bad_value;
+	if (name == "popup.columns") {
+		if (!detail::parse_popup_columns(value, popup))
+			return setting_status::bad_value;
+		popup.row = row_template{};
+		return setting_status::ok;
+	}
+	if (name == "popup.row") {
+		row_template made;
+		if (!compile_row_template(value, row_fields::popup, made).ok)
+			return setting_status::bad_value;
+		// The columns' own template is no template: the columns stay the row,
+		// and `popup.columns` reads back as they were written. A reload's
+		// restore writes `popup.row` after `popup.columns` and relies on it.
+		setting_scratch wrote;
+		spell_row_template(made, row_fields::popup, wrote);
+		setting_scratch columns;
+		spell_row_template(row_from_columns(popup), row_fields::popup, columns);
+		popup.row = wrote.view() == columns.view() ? row_template{} : made;
+		return setting_status::ok;
+	}
 	if (name == "popup.max_width") {
 		// A fraction of the screen (`0.6`) or cells (`40`).
 		std::uint16_t v = 0;
@@ -455,7 +506,27 @@ constexpr void spell_popup_columns(const popup_settings& from, setting_scratch& 
 	const popup_settings& popup = from.popup;
 	if (name == "popup.columns") {
 		scratch.length = 0;
-		detail::spell_popup_columns(popup, scratch);
+		if (popup.row.empty()) {
+			detail::spell_popup_columns(popup, scratch);
+			return scratch.view();
+		}
+		// A template's fields, each a group of its own.
+		for (std::size_t i = 0; i < popup.row.count; ++i) {
+			const row_item& one = popup.row.items[i];
+			if (one.literal() || one.field >= popup_field_count)
+				continue;
+			if (scratch.length != 0)
+				scratch.put(";");
+			scratch.put(popup_field_names[one.field]);
+		}
+		return scratch.view();
+	}
+	if (name == "popup.row") {
+		scratch.length = 0;
+		if (popup.row.empty())
+			spell_row_template(row_from_columns(popup), row_fields::popup, scratch);
+		else
+			spell_row_template(popup.row, row_fields::popup, scratch);
 		return scratch.view();
 	}
 	if (name == "popup.max_width") {
@@ -505,6 +576,9 @@ constexpr void spell_popup_columns(const popup_settings& from, setting_scratch& 
 	if (name == "popup.columns")
 		return "a list of column groups of 'kind', 'label', 'description', 'source' and 'origin', "
 		       "each at most once, 'label' among them";
+	if (name == "popup.row")
+		return "a preset ('minimal', 'short', 'medium' or 'long') or a row template of 'kind', "
+		       "'label', 'description', 'source' and 'origin', 'label' among them";
 	if (name == "popup.max_width")
 		return "a fraction of the screen in (0, 1] or a number of cells from 2 to 1000";
 	if (name == "popup.max_height" || name == "popup.doc.max_height")
