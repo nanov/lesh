@@ -8,6 +8,7 @@
 #include "syntax/parser.h"
 #include "substrate/grapheme.h"
 #include "substrate/high_fd.h"
+#include "substrate/lazy_symbol.h"
 #include "substrate/numeric.h"
 #include "substrate/unicode_ctype.h"
 #include "leshtl/decimal.h"
@@ -63,6 +64,19 @@ void shell_state::close_parent_fds() noexcept {
 }
 
 namespace {
+
+// fchdir restores a layer's directory from the held fd. On macOS it is resolved
+// on first use, not imported: nothing at exec needs it (dynamic_surface.py).
+// An unresolved symbol is a failed fchdir.
+bool lazy_fchdir(int fd) noexcept {
+#if defined(__APPLE__)
+	using fn_t = int (*)(int);
+	static const fn_t fn = reinterpret_cast<fn_t>(lesh_lazy_symbol("fchdir"));
+	return fn != nullptr && fn(fd) == 0;
+#else
+	return ::fchdir(fd) == 0;
+#endif
+}
 
 constexpr std::string_view kZshPs4 = "+%N:%i> ";
 
@@ -4165,7 +4179,7 @@ shell_state::layer_exit shell_state::leave_layer() noexcept {
 		(void)::umask(static_cast<mode_t>(f.umask));
 	layer_exit result = layer_exit::restored;
 	if (f.cwd_fd >= 0) {
-		if (::fchdir(f.cwd_fd) != 0)
+		if (!lazy_fchdir(f.cwd_fd))
 			result = layer_exit::cwd_lost;
 		::close(f.cwd_fd);
 	}

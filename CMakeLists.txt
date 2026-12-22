@@ -274,6 +274,8 @@ add_library(lesh_substrate STATIC
 	src/substrate/file_watch.h
 	src/substrate/fork_guard.h
 	src/substrate/grapheme.h
+	src/substrate/lazy_symbol.c
+	src/substrate/lazy_symbol.h
 	src/substrate/log.cpp
 	src/substrate/log.h
 	src/substrate/measure.h
@@ -282,6 +284,7 @@ add_library(lesh_substrate STATIC
 	src/substrate/unicode_tables.h
 	src/substrate/unwind_canary.h)
 target_link_libraries(lesh_substrate PUBLIC lesh_leshtl)
+set_source_files_properties(src/substrate/lazy_symbol.c PROPERTIES COMPILE_OPTIONS "-w;-fno-builtin")
 
 # sound: simple tones on the audio device (#416, ADR-0025) - the note and
 # tune parser, the SPSC queue, the synth the audio callback runs, and the lazy
