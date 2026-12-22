@@ -92,9 +92,11 @@ public:
 private:
 	static bool on_complete(void* call, void* record);
 	static const spec::command_spec* on_resolve(void* record);
-	static bool on_dynamic(void* call, void* record, std::uint32_t id);
+	static bool on_dynamic(void* call, void* record, std::uint32_t id, const spec::position& at);
 	static const spec::owner_hooks kSpecHooks;
-	bool call_function(record& one, int fn_ref, void* call);
+	// `at`: where a spec's escape hatch was asked, for `ctx.path` and `ctx.option`;
+	// null for a provider function.
+	bool call_function(record& one, int fn_ref, void* call, const spec::position* at = nullptr);
 	void report(record& one, const char* message);
 	void publish(record& one) const noexcept;
 	void forget_compiled(record& one) noexcept;
@@ -106,6 +108,8 @@ private:
 	int _ctx_ref = -2;
 	int _words_ref = -2;
 	std::size_t _words_length = 0;
+	int _path_ref = -2;
+	std::size_t _path_length = 0;
 	key_bindings* _tasks;
 	const complete_abi* _abi = nullptr;
 	tl::vector<tl::unique<record>> _records;

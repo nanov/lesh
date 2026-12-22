@@ -26,7 +26,6 @@
 // need (#422); the candidates themselves are the UI's (`ui/spec_completion.h`).
 
 #include "leshtl/heap.h"
-#include "leshtl/name_table.h"
 #include "leshtl/small_string.h"
 #include "leshtl/vector.h"
 
@@ -200,6 +199,14 @@ private:
 
 // Builds a spec. Rows go in in any order; `finish` lays them out. Ids are the
 // builder's and mean nothing in the finished spec except `root`.
+//
+// FLAT ROWS (#407 phase 2). Every pending row is a fixed-size entry of one
+// `tl::vector` per kind, and what a row owns - an option's spellings, a value's
+// choices, a node's children - is found in `finish` by counting, not kept in a
+// vector of its own: a build costs a handful of allocations however many rows
+// it has, and the finished spec's vectors are exactly the size they hold. The
+// strings are interned through an index into the spec's own text, so none is
+// copied twice.
 class builder {
 public:
 	using node_id = index;
@@ -211,6 +218,12 @@ public:
 	~builder();
 	builder(const builder&) = delete;
 	builder& operator=(const builder&) = delete;
+
+	// Room for this many rows of each kind and bytes of text, so a source that
+	// knows its size grows nothing while it builds. A hint: going past it costs
+	// a regrowth, nothing else.
+	void reserve(std::size_t nodes, std::size_t options, std::size_t values,
+	             std::size_t text_bytes);
 
 	node_id subcommand(node_id parent, std::string_view name, std::string_view description = {});
 	void set_node_flags(node_id at, std::uint8_t flags);
@@ -227,6 +240,11 @@ public:
 	}
 	// `a` and `b` exclude each other.
 	void exclusive(option_id a, option_id b);
+	// Whether `o` is spelled `name`; and its flags. For a source that names
+	// options by spelling (a Lua table's `excludes`).
+	[[nodiscard]] bool spelled(option_id o, std::string_view name) const noexcept;
+	[[nodiscard]] std::uint8_t option_flags(option_id o) const noexcept { return _options[o].flags; }
+	[[nodiscard]] std::size_t option_count() const noexcept { return _options.size(); }
 
 	value_id value(sources from = 0, std::string_view placeholder = {});
 	void choice(value_id to, std::string_view label, std::string_view description = {});
@@ -240,17 +258,56 @@ public:
 	[[nodiscard]] tl::unique<command_spec> finish();
 
 private:
-	struct pending_node;
-	struct pending_option;
-	struct pending_value;
+	struct pending_node {
+		text name;
+		text description;
+		node_id parent = kNone;
+		value_id rest = kNone;
+		std::uint8_t flags = 0;
+	};
+	struct pending_option {
+		node_id node = 0;
+		index first_name = 0;  // into `_names`, a run per option
+		std::uint32_t name_count = 0;
+		text description;
+		value_id value = kNone;
+		std::uint8_t flags = 0;
+	};
+	struct pending_choice {
+		value_id to = 0;
+		spec::choice one;
+	};
+	// An exclusion (two options) or a positional (a node and its value).
+	struct pending_pair {
+		index a = 0;
+		index b = 0;
+	};
 
 	[[nodiscard]] text intern(std::string_view s);
+	[[nodiscard]] text intern_hashed(std::string_view s);
+	void rehash(std::size_t buckets);
+
+	// The strings interned last, by address: most of a spec's are the same
+	// few given again and again (a description every option shares).
+	struct recent {
+		const char* data = nullptr;
+		text made;
+	};
+	static constexpr std::size_t kRecent = 64;
+	recent _recent[kRecent];
 
 	tl::unique<command_spec> _spec;
-	tl::name_table<text> _interned;
-	tl::vector<tl::unique<pending_node>> _nodes;
-	tl::vector<tl::unique<pending_option>> _options;
-	tl::vector<tl::unique<pending_value>> _values;
+	// The interned strings: open addressing over `_interned`, each bucket the
+	// string's 32-bit hash and its position there plus one (0: empty).
+	tl::vector<std::uint64_t> _index;
+	tl::vector<text> _interned;
+	tl::vector<pending_node> _nodes;
+	tl::vector<pending_option> _options;
+	tl::vector<text> _names;
+	tl::vector<spec::value> _values;
+	tl::vector<pending_choice> _choices;
+	tl::vector<pending_pair> _exclusions;
+	tl::vector<pending_pair> _positionals;
 };
 
 // WHERE THE CURSOR IS, in a spec's terms: the deepest subcommand the words
@@ -295,9 +352,11 @@ void resolve(const command_spec& spec, std::span<const std::string_view> words, 
 // What a spec's owner answers for it, through the registry (#407): `resolve`
 // the spec - building it on the first call, null when it cannot be built -
 // and `dynamic` a value's escape hatch, `call` the registry's request.
+// `at` is where the cursor was found: the hatch may ask which subcommand and
+// which option the value is for (#407 phase 2).
 struct owner_hooks {
 	const command_spec* (*resolve)(void* userdata) = nullptr;
-	bool (*dynamic)(void* call, void* userdata, std::uint32_t id) = nullptr;
+	bool (*dynamic)(void* call, void* userdata, std::uint32_t id, const position& at) = nullptr;
 };
 
 } // namespace lesh::spec

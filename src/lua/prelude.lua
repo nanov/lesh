@@ -1794,37 +1794,53 @@ end
 -- (src/lua/spec_compile.cpp):
 --
 --   lesh.complete.provider("mytool", {
---     options = { ["--force"] = "overwrite", { "-v", "verbose" } },
---     args = { "start", "stop" },     -- or a function, or "files" / "dirs"
+--     options = { { "-v", "--verbose", "say more", repeatable = true },
+--                 { "-o", "--output", "write to", arg = "file" } },
+--     commands = { build = { desc = "build it", args = { "all", "lib" } } },
+--     args = "file",       -- or a list, a function, { type =, choices = }
 --   })
 --
--- Options answer a word that starts with `-`; `args` answers the rest. A
--- missing `args` passes the operands down a tier. The top-level fields are
--- checked here; a bad entry is reported, once, at that first Tab. Runs inside
--- the keystroke, so it may neither fork nor wait. Answers ADR-0024's handle.
+-- Options answer a word that starts with `-`; `positional` and `args` answer
+-- the operands, `commands` the subcommands, to any depth. A missing `args`
+-- passes the operands down a tier. The top-level fields are checked here; a
+-- bad entry deeper in is reported, once, at that first Tab. Runs inside the
+-- keystroke, so it may neither fork nor wait. Answers ADR-0024's handle.
 
-local provider_fields = { options = true, args = true }
-local provider_wants = { files = true, dirs = true, directories = true, commands = true }
+local provider_fields = { options = true, commands = true, args = true, positional = true }
+local provider_field_names = sorted_keys(provider_fields)
+-- The source names a value may be (spec_compile.cpp's kSourceWords).
+local provider_sources = {}
+for word in string.gmatch("file files dir dirs directory directories command commands signal "
+	.. "job variable alias function shell_option host branch local_branch remote_branch remote "
+	.. "widget keymap", "%S+") do
+	provider_sources[word] = true
+end
+local provider_source_names = sorted_keys(provider_sources)
 
 local function check_spec(name, spec)
+	local function fail(what)
+		error("lesh.complete.provider: " .. name .. ": " .. what, 4)
+	end
 	for k in next, spec do
 		if not provider_fields[k] then
-			error("lesh.complete.provider: " .. name .. ": unknown field '" .. tostring(k)
-				.. "' (expected options, args)", 3)
+			fail("unknown field '" .. tostring(k) .. "'" .. hint(closest(tostring(k), provider_field_names))
+				.. " (expected options, commands, args, positional)")
 		end
 	end
-	local options, args = spec.options, spec.args
-	if options ~= nil and type(options) ~= "table" then
-		error("lesh.complete.provider: " .. name .. ": options must be a table, not " .. type(options), 3)
+	for _, field in ipairs({ "options", "commands", "positional" }) do
+		local v = spec[field]
+		if v ~= nil and type(v) ~= "table" then
+			fail(field .. " must be a table, not " .. type(v))
+		end
 	end
+	local args = spec.args
 	if type(args) == "string" then
-		if not provider_wants[args] then
-			error("lesh.complete.provider: " .. name .. ": args must be a list, a function, "
-				.. "'files', 'dirs' or 'commands', not '" .. args .. "'", 3)
+		if not provider_sources[args] then
+			fail("args: '" .. args .. "' is not a source" .. hint(closest(args, provider_source_names)))
 		end
 	elseif args ~= nil and type(args) ~= "table" and type(args) ~= "function" then
-		error("lesh.complete.provider: " .. name .. ": args must be a list, a function, "
-			.. "'files', 'dirs' or 'commands', not " .. type(args), 3)
+		fail("args must be a list, a source name, a function or { type, choices, placeholder }, not "
+			.. type(args))
 	end
 end
 

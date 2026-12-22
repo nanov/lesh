@@ -575,35 +575,142 @@ otherwise. A provider runs in the provider context: it may not run a command
 
 ### Spec tables
 
-A table passed to `lesh.complete.provider` is a spec (#407, ADR-0026). It is
-compiled into lesh's command spec model, the form the shipped `kill` and `git`
-completions use, on the command's first Tab. Registering it only checks the
-top-level fields (`options`, `args`, and the kind of `args`). A malformed
-entry deeper in the table is reported once on stderr at that first Tab, with
-the file and line of the registration, and the question then passes to the
-next tier. Later Tabs read the compiled spec and call no Lua unless `args` is
-a function.
+A table passed to `lesh.complete.provider` is a spec (#407, ADR-0026). It
+describes what a command accepts: its options, the values they take, its
+operands and its subcommands. lesh compiles it into its command spec model on
+the command's first Tab. The shipped `kill` and `git` completions use the same
+model.
+
+```lua
+lesh.complete.provider("mytool", {
+  options = {
+    { "-v", "--verbose", "say more", repeatable = true, persistent = true },
+    { "-q", "--quiet", "say nothing", excludes = { "-v" } },
+    { "-o", "--output", "write to a file", arg = "file" },
+    { "--color", "when to colour",
+      arg = { "always", "never", { "auto", "on a terminal" } } },
+  },
+  commands = {
+    build = {
+      desc = "build a target",
+      options = { { "-j", "--jobs", "in parallel", arg = { placeholder = "N" } } },
+      positional = { { "all", "lib", "docs" } },   -- the first operand
+      args = "file",                               -- every operand after it
+    },
+    deploy = {
+      desc = "ship it",
+      positional = { { staging = "the rehearsal", production = "the real one" } },
+      commands = {
+        rollback = { desc = "undo the last deploy" },
+      },
+    },
+  },
+})
+```
+
+With this spec, `mytool -v -` offers `-v` again but not `-q`, and
+`mytool --color=a` offers `always` and `auto`. `mytool build ` offers the
+three targets, and `mytool build all ` offers files. `mytool build -` offers
+`-j`, `--jobs` and the persistent `-v`, `--verbose`. `mytool deploy ` offers
+`rollback` beside the two targets.
+
+**A node** is the table itself or a subcommand's table:
 
 | Field | Form | Meaning |
 |---|---|---|
-| `options` | list of `"--quiet"`, `{ "-v", "verbose" }`, `{ "-v", description = "..." }`, or `["--force"] = "overwrite"` | flags, offered when the word starts with `-` |
-| `args` | a list in the same forms | the words every operand may be |
-| `args` | `"files"`, `"dirs"` (`"directories"`), `"commands"` | that generic list |
-| `args` | a function | called at Tab exactly as a provider function is, with the same `ctx` and return values |
-| `args` absent | | the operands pass to the next tier |
+| `options` | a list of option entries | offered when the word starts with `-` |
+| `positional` | a list of values | one value per operand, in order |
+| `args` | a value | every operand after the `positional` ones |
+| `commands` | `{ name = { ... }, ... }` | subcommands, each a node, nested to any depth |
+| `desc` | a string | a subcommand's description, shown in the popup (not on the top-level table) |
 
-The walk over a spec follows the command line, not just the word under the
-cursor:
+**An option entry** is one of these:
 
-- an option already on the line is not offered again;
-- `--` ends the options, and a later word that starts with `-` is an operand;
-- a spec with no `options` passes an option word to the next tier.
+- `"--quiet"`: a flag with no description.
+- `["--force"] = "overwrite"`: a flag and its description.
+- `{ "-v", "--verbose", "say more", field = ... }`: the leading strings are its
+  spellings (the first one always is, and each later one that starts with
+  `-`), and the next string is its description. The description can also be
+  given as `desc = "..."`. `{ "-v", "verbose" }` and `{ "-v", description =
+  "verbose" }` from the first form of this table still work.
 
-The model also has subcommands, option values (`--opt VALUE`, `--opt=VALUE`,
-`-oVALUE`), positional slots, repeatable and mutually exclusive options and
-named sources (signals, jobs, hosts, branches, remotes, the shell's tables).
-The Lua fields that reach those are not decided yet. Until they are, the
-table accepts only the two fields above.
+| Option field | Form | Meaning |
+|---|---|---|
+| `arg` | a value | the option takes one: `-o FILE`, `--output=FILE`, `-oFILE` |
+| `repeatable` | `true` | offered again after it was used |
+| `persistent` | `true` | valid in every subcommand below the node that declares it |
+| `excludes` | `{ "-q", ... }` | spellings of options it cannot be used with, in either order. Each must name an option of the same node or a persistent one above it. |
+
+**A value** says what an option's argument or an operand can be:
+
+| Form | Meaning |
+|---|---|
+| `{ "always", { "auto", "on a terminal" }, never = "not once" }` | these words, with optional descriptions (`{ word, desc = "..." }` also works) |
+| `"file"` | a named source, listed when Tab is pressed (see below) |
+| a function | called at Tab as a provider function is, with the same `ctx` and return values, plus `ctx.path` and `ctx.option` |
+| `{ type = "branch", choices = { ... }, placeholder = "REF" }` | a source (or a list of them: `type = { "branch", "file" }`), extra words, and the name help shows for it. Any of the three may be left out. |
+
+The sources are `file` (`files`), `dir` (`dirs`, `directory`,
+`directories`), `command` (`commands`), `signal`, `job`, `variable`, `alias`,
+`function`, `shell_option`, `host`, `branch` (local and remote-tracking),
+`local_branch`, `remote_branch`, `remote`, `widget` and `keymap`. A word list
+spelled as a map cannot use the keys `type`, `choices` or `placeholder`,
+because a table with one of them is read as the last form. Use the list form
+`{ "type", "..." }` for such a word.
+
+**The function form.** A function used as a value gets two more fields in
+`ctx`. `ctx.path` lists the subcommands named on the line (`{ "remote", "add" }`,
+or `{}` at the top). `ctx.option` is the first spelling of the option whose
+value is being completed, or nil for an operand. One function can then serve
+several places:
+
+```lua
+local function refs(ctx)
+  if ctx.option == "--onto" then return { "main" } end
+  return { "HEAD", "HEAD~1" }
+end
+lesh.complete.provider("rebase-helper", {
+  options = { { "--onto", arg = refs } },
+  args = refs,
+})
+```
+
+**How the line is read.** The completion follows the whole command line, not
+only the word under the cursor:
+
+- An option already on the line is not offered again unless it is
+  `repeatable`, and an option that something on the line `excludes` is not
+  offered.
+- An option's value is skipped as an operand. Short flags cluster (`-vo FILE`).
+- The first operand that names a subcommand moves into it. While no operand
+  has been given, the subcommands are offered, beside the first `positional`
+  value if there is one.
+- `--` ends the options, and a later word that starts with `-` is an operand.
+
+Whatever the spec does not cover passes to the next tier (fish's files, then
+plain paths): an operand with no `positional` or `args` value, an option word
+at a node that declares no options (and inherits no persistent ones), and
+`--name=` for an option the spec does not know.
+
+**Errors.** Registering a table checks only its top-level fields: an unknown
+field (with a did-you-mean), `options`, `commands` or `positional` that is not
+a table, and `args` that is not a value. Everything deeper is checked at the
+first Tab. A mistake there is reported once on stderr, with the registration's
+file and line and the path to the entry, and the question passes to the next
+tier:
+
+```
+lesh: completion provider mytool (init.lua:12): commands.build.options[1]: unknown field 'repeat' (expected desc, arg, repeatable, persistent, excludes)
+```
+
+Unknown keys are errors at every level, so a misspelled field does not
+silently do nothing.
+
+**Cost.** Nothing is compiled when init.lua loads. The first Tab compiles the
+table in one walk: about 4 us for the example above, and about 370 us for a
+spec of 150 subcommands with 20 options each. Every later Tab reads the
+compiled spec, allocates nothing, and calls no Lua unless the value under the
+cursor is a function. A warm Tab on the example costs about 200 to 270 ns.
 
 ## `lesh.terminal` — shell integration
 

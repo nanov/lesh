@@ -1,5 +1,9 @@
 #include "spec/command_spec.h"
 
+#include "leshtl/hash.h"
+
+#include <algorithm>
+
 namespace lesh::spec {
 
 // ---------------------------------------------------------------------------
@@ -104,202 +108,308 @@ std::size_t command_spec::bytes() const noexcept {
 // The builder
 // ---------------------------------------------------------------------------
 
-struct builder::pending_node {
-	LESH_TL_CLASS_HEAP
-	text name;
-	text description;
-	node_id parent = kNone;
-	tl::vector<node_id> children;
-	tl::vector<option_id> options;
-	tl::vector<value_id> positionals;
-	value_id rest = kNone;
-	std::uint8_t flags = 0;
-	index laid = kNone;  // its index in the finished spec
-};
-
-struct builder::pending_option {
-	LESH_TL_CLASS_HEAP
-	tl::vector<text> names;
-	text description;
-	value_id value = kNone;
-	tl::vector<option_id> exclusions;
-	std::uint8_t flags = 0;
-	index laid = kNone;
-};
-
-struct builder::pending_value {
-	LESH_TL_CLASS_HEAP
-	sources from = 0;
-	tl::vector<spec::choice> choices;
-	std::uint32_t dynamic = kNone;
-	text placeholder;
-};
-
 builder::builder(std::string_view command, std::string_view description)
 	: _spec(tl::make_unique<command_spec>()) {
-	auto& root_node = *_nodes.emplace_back(tl::make_unique<pending_node>());
-	root_node.name = intern(command);
-	root_node.description = intern(description);
+	pending_node& top = _nodes.emplace_back();
+	top.name = intern(command);
+	top.description = intern(description);
 }
 
 builder::~builder() = default;
 
+void builder::reserve(std::size_t nodes, std::size_t options, std::size_t values,
+                      std::size_t text_bytes) {
+	_nodes.reserve(nodes);
+	_options.reserve(options);
+	_names.reserve(options * 2);
+	_values.reserve(values);
+	_spec->_text.reserve(text_bytes);
+	std::size_t buckets = 64;
+	while (buckets < (nodes + options * 2) * 2)
+		buckets *= 2;
+	if (buckets > _index.size())
+		rehash(buckets);
+}
+
+void builder::rehash(std::size_t buckets) {
+	_index.assign(buckets, 0);
+	const std::size_t mask = buckets - 1;
+	for (std::size_t at = 0; at < _interned.size(); ++at) {
+		const std::uint64_t hash = tl::hash_bytes(_spec->view(_interned[at]));
+		const auto folded = static_cast<std::uint32_t>(hash ^ (hash >> 32));
+		std::size_t i = folded & mask;
+		while (_index[i] != 0)
+			i = (i + 1) & mask;
+		_index[i] = (std::uint64_t{folded} << 32) | (at + 1);
+	}
+}
+
 text builder::intern(std::string_view s) {
 	if (s.empty())
 		return {};
-	const auto [found, fresh] = _interned.try_emplace(s);
-	if (fresh) {
-		found->at = static_cast<std::uint32_t>(_spec->_text.size());
-		found->length = static_cast<std::uint32_t>(s.size());
-		_spec->_text.append(s);
+	// THE SAME BYTES AT THE SAME ADDRESS, again: a literal, a Lua string, a
+	// name the caller keeps. Checked against the text, so a buffer reused for
+	// other bytes only misses.
+	recent& seen = _recent[(reinterpret_cast<std::uintptr_t>(s.data()) >> 3) % kRecent];
+	if (seen.data == s.data() && seen.made.length == s.size()
+	    && _spec->view(seen.made) == s)
+		return seen.made;
+	const text made = intern_hashed(s);
+	seen = recent{s.data(), made};
+	return made;
+}
+
+text builder::intern_hashed(std::string_view s) {
+	if ((_interned.size() + 1) * 2 > _index.size())
+		rehash(_index.empty() ? 64 : _index.size() * 2);
+	const std::uint64_t hash = tl::hash_bytes(s);
+	const auto folded = static_cast<std::uint32_t>(hash ^ (hash >> 32));
+	const std::size_t mask = _index.size() - 1;
+	std::size_t i = folded & mask;
+	for (; _index[i] != 0; i = (i + 1) & mask) {
+		if (static_cast<std::uint32_t>(_index[i] >> 32) != folded)
+			continue;
+		const text seen = _interned[static_cast<std::uint32_t>(_index[i]) - 1];
+		if (_spec->view(seen) == s)
+			return seen;
 	}
-	return *found;
+	const text made{static_cast<std::uint32_t>(_spec->_text.size()),
+	                static_cast<std::uint32_t>(s.size())};
+	_spec->_text.append(s);
+	_interned.push_back(made);
+	_index[i] = (std::uint64_t{folded} << 32) | _interned.size();
+	return made;
 }
 
 builder::node_id builder::subcommand(node_id parent, std::string_view name,
                                      std::string_view description) {
 	const auto id = static_cast<node_id>(_nodes.size());
-	auto& made = *_nodes.emplace_back(tl::make_unique<pending_node>());
+	pending_node& made = _nodes.emplace_back();
 	made.name = intern(name);
 	made.description = intern(description);
 	made.parent = parent;
-	_nodes[parent]->children.push_back(id);
 	return id;
 }
 
-void builder::set_node_flags(node_id at, std::uint8_t flags) { _nodes[at]->flags = flags; }
+void builder::set_node_flags(node_id at, std::uint8_t flags) { _nodes[at].flags = flags; }
 
 builder::option_id builder::option(node_id at, std::span<const std::string_view> names,
                                    std::string_view description, value_id takes,
                                    std::uint8_t flags) {
 	const auto id = static_cast<option_id>(_options.size());
-	auto& made = *_options.emplace_back(tl::make_unique<pending_option>());
+	pending_option& made = _options.emplace_back();
+	made.node = at;
+	made.first_name = static_cast<index>(_names.size());
 	for (const std::string_view name : names)
 		if (!name.empty())
-			made.names.push_back(intern(name));
+			_names.push_back(intern(name));
+	made.name_count = static_cast<std::uint32_t>(_names.size() - made.first_name);
 	made.description = intern(description);
 	made.value = takes;
 	made.flags = flags;
-	_nodes[at]->options.push_back(id);
 	return id;
 }
 
 void builder::exclusive(option_id a, option_id b) {
-	if (a == b)
-		return;
-	_options[a]->exclusions.push_back(b);
-	_options[b]->exclusions.push_back(a);
+	if (a != b)
+		_exclusions.push_back(pending_pair{a, b});
+}
+
+bool builder::spelled(option_id o, std::string_view name) const noexcept {
+	const pending_option& one = _options[o];
+	for (index n = one.first_name; n < one.first_name + one.name_count; ++n)
+		if (_spec->view(_names[n]) == name)
+			return true;
+	return false;
 }
 
 builder::value_id builder::value(sources from, std::string_view placeholder) {
 	const auto id = static_cast<value_id>(_values.size());
-	auto& made = *_values.emplace_back(tl::make_unique<pending_value>());
+	spec::value& made = _values.emplace_back();
 	made.from = from;
 	made.placeholder = intern(placeholder);
 	return id;
 }
 
 void builder::choice(value_id to, std::string_view label, std::string_view description) {
-	if (label.empty())
-		return;
-	_values[to]->choices.push_back(spec::choice{intern(label), intern(description)});
+	if (!label.empty())
+		_choices.push_back(pending_choice{to, spec::choice{intern(label), intern(description)}});
 }
 
-void builder::dynamic(value_id to, std::uint32_t id) { _values[to]->dynamic = id; }
+void builder::dynamic(value_id to, std::uint32_t id) { _values[to].dynamic = id; }
 
-void builder::positional(node_id at, value_id v) { _nodes[at]->positionals.push_back(v); }
+void builder::positional(node_id at, value_id v) { _positionals.push_back(pending_pair{at, v}); }
 
-void builder::rest(node_id at, value_id v) { _nodes[at]->rest = v; }
+void builder::rest(node_id at, value_id v) { _nodes[at].rest = v; }
+
+namespace {
+
+// Each count becomes where its key's run starts: a counting sort's prefix sum.
+void runs_from_counts(tl::vector<index>& counts) noexcept {
+	index sum = 0;
+	for (index& at : counts) {
+		const index here = at;
+		at = sum;
+		sum += here;
+	}
+}
+
+// An exact-sized copy, for a vector that grew while building and is only read
+// from now on.
+template <typename T>
+void fit(tl::vector<T>& v) {
+	if (v.capacity() == v.size())
+		return;
+	tl::vector<T> exact;
+	exact.reserve(v.size());
+	exact.append(v.data(), v.size());
+	v = std::move(exact);
+}
+
+} // namespace
 
 tl::unique<command_spec> builder::finish() {
 	command_spec& out = *_spec;
+	const std::size_t node_total = _nodes.size();
+	const std::size_t option_total = _options.size();
 
-	// THE NODES, BREADTH FIRST, so a node's children are one run. Each run is
-	// sorted by name for `find_child`'s binary search.
+	// THE CHILDREN of each node as one run, by a counting sort on the parent;
+	// each run then sorted by name for `find_child`'s binary search.
+	tl::vector<index> child_first(node_total + 1, 0);
+	for (std::size_t n = 1; n < node_total; ++n)
+		++child_first[_nodes[n].parent];
+	runs_from_counts(child_first);
+	tl::vector<node_id> children(node_total, 0);
+	tl::vector<index> fill{child_first};
+	for (std::size_t n = 1; n < node_total; ++n)
+		children[fill[_nodes[n].parent]++] = static_cast<node_id>(n);
+	for (std::size_t n = 0; n < node_total; ++n)
+		if (child_first[n + 1] - child_first[n] > 1)
+			std::sort(children.data() + child_first[n], children.data() + child_first[n + 1],
+			          [&](node_id a, node_id b) {
+				          return out.view(_nodes[a].name) < out.view(_nodes[b].name);
+			          });
+
+	// THE NODES, BREADTH FIRST, so a node's children are one run of the spec.
 	tl::vector<node_id> order;
-	order.reserve(_nodes.size());
+	order.reserve(node_total);
+	tl::vector<index> laid(node_total, kNone);
 	order.push_back(root);
-	_nodes[root]->laid = 0;
+	laid[root] = 0;
 	for (std::size_t at = 0; at < order.size(); ++at) {
-		pending_node& parent = *_nodes[order[at]];
-		tl::vector<node_id>& kids = parent.children;
-		for (std::size_t i = 1; i < kids.size(); ++i)
-			for (std::size_t j = i; j > 0; --j) {
-				const std::string_view a = out.view(_nodes[kids[j - 1]]->name);
-				const std::string_view b = out.view(_nodes[kids[j]]->name);
-				if (a <= b)
-					break;
-				const node_id swap = kids[j - 1];
-				kids[j - 1] = kids[j];
-				kids[j] = swap;
-			}
-		for (const node_id kid : kids) {
-			_nodes[kid]->laid = static_cast<index>(order.size());
-			order.push_back(kid);
+		const node_id parent = order[at];
+		for (index c = child_first[parent]; c < child_first[parent + 1]; ++c) {
+			laid[children[c]] = static_cast<index>(order.size());
+			order.push_back(children[c]);
 		}
 	}
 
-	// The options, node by node, so each node's are one run.
-	for (const node_id id : order)
-		for (const option_id o : _nodes[id]->options) {
-			_options[o]->laid = static_cast<index>(out._options.size());
-			out._options.emplace_back();
-		}
-	// The options were appended as empty rows; fill them.
-	for (const tl::unique<pending_option>& from : _options) {
-		if (from->laid == kNone)
-			continue;
-		spec::option& made = out._options[from->laid];
-		made.first_name = static_cast<index>(out._names.size());
-		made.name_count = static_cast<std::uint32_t>(from->names.size());
-		for (const text& name : from->names)
-			out._names.push_back(name);
-		made.description = from->description;
-		made.value = from->value;
-		made.flags = from->flags;
+	// THE OPTIONS, node by node in laid order, each node's in the order given.
+	tl::vector<index> option_first(node_total + 1, 0);
+	for (const pending_option& one : _options)
+		++option_first[laid[one.node]];
+	runs_from_counts(option_first);
+	tl::vector<index> option_laid(option_total, 0);
+	fill = option_first;
+	for (std::size_t o = 0; o < option_total; ++o)
+		option_laid[o] = fill[laid[_options[o].node]]++;
+
+	// Their exclusions, both ways, each option's run without repeats.
+	tl::vector<index> exclusion_first(option_total + 1, 0);
+	for (const pending_pair& pair : _exclusions) {
+		++exclusion_first[option_laid[pair.a]];
+		++exclusion_first[option_laid[pair.b]];
+	}
+	runs_from_counts(exclusion_first);
+	tl::vector<std::uint32_t> exclusion_count(option_total, 0);
+	tl::vector<index> excluded(_exclusions.size() * 2, 0);
+	const auto exclude = [&](index from, index other) {
+		index* const run = excluded.data() + exclusion_first[from];
+		for (std::uint32_t i = 0; i < exclusion_count[from]; ++i)
+			if (run[i] == other)
+				return;
+		run[exclusion_count[from]++] = other;
+	};
+	for (const pending_pair& pair : _exclusions) {
+		exclude(option_laid[pair.a], option_laid[pair.b]);
+		exclude(option_laid[pair.b], option_laid[pair.a]);
+	}
+
+	out._options.resize(option_total);
+	for (std::size_t o = 0; o < option_total; ++o) {
+		const pending_option& from = _options[o];
+		spec::option& made = out._options[option_laid[o]];
+		made.first_name = from.first_name;
+		made.name_count = from.name_count;
+		made.description = from.description;
+		made.value = from.value;
+		made.flags = from.flags;
+	}
+	std::size_t exclusion_total = 0;
+	for (const std::uint32_t n : exclusion_count)
+		exclusion_total += n;
+	out._exclusions.reserve(exclusion_total);
+	for (std::size_t o = 0; o < option_total; ++o) {
+		spec::option& made = out._options[o];
 		made.first_exclusion = static_cast<index>(out._exclusions.size());
-		for (const option_id other : from->exclusions)
-			if (_options[other]->laid != kNone) {
-				out._exclusions.push_back(_options[other]->laid);
-				++made.exclusion_count;
-			}
+		made.exclusion_count = exclusion_count[o];
+		out._exclusions.append(excluded.data() + exclusion_first[o], exclusion_count[o]);
 	}
+	// The spellings stay where they were given: a run per option already.
+	out._names = std::move(_names);
+	fit(out._names);
 
-	// The values, in id order, so an option's and a node's value ids stand.
-	for (const tl::unique<pending_value>& from : _values) {
-		spec::value& made = out._values.emplace_back();
-		made.from = from->from;
-		made.first_choice = static_cast<index>(out._choices.size());
-		made.choice_count = static_cast<std::uint32_t>(from->choices.size());
-		for (const spec::choice& one : from->choices)
-			out._choices.push_back(one);
-		made.dynamic = from->dynamic;
-		made.placeholder = from->placeholder;
+	// THE VALUES, in id order, so an option's and a node's value ids stand;
+	// their choices by a counting sort on the value.
+	tl::vector<index> choice_first(_values.size() + 1, 0);
+	for (const pending_choice& one : _choices)
+		++choice_first[one.to];
+	runs_from_counts(choice_first);
+	out._choices.resize(_choices.size());
+	fill = choice_first;
+	for (const pending_choice& one : _choices)
+		out._choices[fill[one.to]++] = one.one;
+	for (std::size_t v = 0; v < _values.size(); ++v) {
+		_values[v].first_choice = choice_first[v];
+		_values[v].choice_count = choice_first[v + 1] - choice_first[v];
 	}
+	out._values = std::move(_values);
+	fit(out._values);
 
-	index next_option = 0;
-	for (const node_id id : order) {
-		const pending_node& from = *_nodes[id];
+	// THE POSITIONALS, node by node, each node's in the order given.
+	tl::vector<index> positional_first(node_total + 1, 0);
+	for (const pending_pair& pair : _positionals)
+		++positional_first[laid[pair.a]];
+	runs_from_counts(positional_first);
+	out._positionals.resize(_positionals.size());
+	fill = positional_first;
+	for (const pending_pair& pair : _positionals)
+		out._positionals[fill[laid[pair.a]]++] = pair.b;
+
+	out._nodes.reserve(node_total);
+	for (std::size_t at = 0; at < node_total; ++at) {
+		const node_id id = order[at];
+		const pending_node& from = _nodes[id];
 		node& made = out._nodes.emplace_back();
 		made.name = from.name;
 		made.description = from.description;
-		made.parent = from.parent == kNone ? kNone : _nodes[from.parent]->laid;
-		made.first_option = next_option;
-		made.option_count = static_cast<std::uint32_t>(from.options.size());
-		next_option += made.option_count;
-		made.first_child = from.children.empty() ? 0 : _nodes[from.children.front()]->laid;
-		made.child_count = static_cast<std::uint32_t>(from.children.size());
-		made.first_positional = static_cast<index>(out._positionals.size());
-		made.positional_count = static_cast<std::uint32_t>(from.positionals.size());
-		for (const value_id v : from.positionals)
-			out._positionals.push_back(v);
+		made.parent = from.parent == kNone ? kNone : laid[from.parent];
+		made.first_option = option_first[at];
+		made.option_count = option_first[at + 1] - option_first[at];
+		made.child_count = child_first[id + 1] - child_first[id];
+		made.first_child = made.child_count == 0 ? 0 : laid[children[child_first[id]]];
+		made.first_positional = positional_first[at];
+		made.positional_count = positional_first[at + 1] - positional_first[at];
 		made.rest = from.rest;
 		made.flags = from.flags;
 	}
 
-	_nodes.clear();
-	_options.clear();
-	_values.clear();
+	if (out._text.capacity() > out._text.size()) {
+		tl::small_string exact;
+		exact.reserve(out._text.size());
+		exact.append(std::string_view{out._text});
+		out._text = std::move(exact);
+	}
 	return std::move(_spec);
 }
 

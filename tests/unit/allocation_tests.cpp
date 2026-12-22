@@ -4,6 +4,7 @@
 #include "ui/completion.h"
 #include "ui/completion_provider.h"
 #include "ui/directory_cache.h"
+#include "ui/lua_complete_verbs.h"
 #include "ui/loop.h"
 #include "ui/reactor_call.h"
 #include "ui/reactors.h"
@@ -3802,6 +3803,52 @@ TEST_F(AllocationTest, AWarmTabOnASpecdCommandCostsNoHeap) {
 				completer.complete(query, result);
 		});
 		EXPECT_EQ(counted, 0u) << line << ": a warm Tab on a spec'd command reached the heap";
+	}
+}
+
+// The same for a Lua table in the full shape (#407 phase 2): compiled on its
+// first Tab, read from the flat spec on every later one - options, a value's
+// choices, subcommands three deep, a persistent option inherited - with no
+// Lua called and nothing allocated.
+TEST_F(AllocationTest, AWarmTabOnALuaFullSpecCostsNoHeap) {
+	lesh::testing::temp_path dir;
+	tl::buffer_pool lua_pool{BUFFER_POOL_SIZE};
+	runtime::shell_state shell;
+	runtime::tree_walking_executor executor{lua_pool, shell};
+	ui::provider_registry providers;
+	const lua::complete_abi abi = ui::make_complete_abi(providers);
+	lua::runtime lua{shell, executor, lua::locations{dir.file("config"), dir.file("cache")}};
+	lua.set_reporting(false);
+	lua.attach_completion(&abi);
+	ASSERT_TRUE(lua.run_string(R"(
+		lesh.complete.provider("mytool", {
+			options = {
+				{ "-v", "--verbose", "say more", repeatable = true, persistent = true },
+				{ "-q", "--quiet", "say nothing", excludes = { "-v" } },
+				{ "--color", "when to colour", arg = { "always", "never", { "auto", "on a tty" } } },
+			},
+			commands = {
+				build = { desc = "build", positional = { { "all", "lib" } }, args = "signal" },
+				remote = { desc = "remotes", commands = {
+					add = { desc = "add one", commands = { now = { desc = "at once" } } },
+				} },
+			},
+		})
+	)", "t")) << lua.last_error();
+	ui::shell_completer completer{nullptr, ui::posix_directory_reader()};
+	completer.set_providers(&providers);
+	for (const char* line : {"mytool --", "mytool --color=a", "mytool build l", "mytool -v build -",
+	                         "mytool remote add n", "mytool build all HU"}) {
+		ui::completion_result result;
+		const ui::completion_query query{line, std::string_view{line}.size()};
+		for (int i = 0; i < 4; ++i)
+			completer.complete(query, result);
+		ASSERT_FALSE(result.candidates.empty()) << line;
+		const size_t counted = mallocs_during([&] {
+			for (int i = 0; i < 100; ++i)
+				completer.complete(query, result);
+		});
+		EXPECT_EQ(counted, 0u) << line << ": a warm Tab on a Lua spec reached the heap";
 	}
 }
 

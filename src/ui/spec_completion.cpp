@@ -9,7 +9,8 @@ using leshper::pager_kind;
 using leshper::pager_origin;
 
 void offer_value(const spec::command_spec& spec, spec::index v, const provider_request& request,
-                 provider_sink& sink, const spec::owner_hooks* hooks, void* userdata) {
+                 provider_sink& sink, const spec::owner_hooks* hooks, void* userdata,
+                 const spec::position& at) {
 	const spec::value& one = spec.value_at(v);
 	for (const spec::choice& c : spec.choices(one))
 		sink.add(spec.view(c.label), pager_kind::word, spec.view(c.description));
@@ -17,7 +18,7 @@ void offer_value(const spec::command_spec& spec, spec::index v, const provider_r
 		offer_sources(one.from, request, sink);
 	if (one.dynamic != spec::kNone && hooks != nullptr && hooks->dynamic != nullptr) {
 		provider_call call{&request, &sink};
-		(void)hooks->dynamic(&call, userdata, one.dynamic);
+		(void)hooks->dynamic(&call, userdata, one.dynamic, at);
 	}
 }
 
@@ -70,7 +71,7 @@ bool complete_from_spec(const spec::command_spec& spec, const provider_request& 
 		case spec::position::kind::option_value: {
 			if (at.value_at != 0)
 				sink.narrow(at.value_at);
-			offer_value(spec, spec.option_at(at.option).value, request, sink, hooks, userdata);
+			offer_value(spec, spec.option_at(at.option).value, request, sink, hooks, userdata, at);
 			return true;
 		}
 		case spec::position::kind::operand:
@@ -87,7 +88,7 @@ bool complete_from_spec(const spec::command_spec& spec, const provider_request& 
 	                                                   : spec::kNone;
 	if (v == spec::kNone)
 		return at.subcommand;
-	offer_value(spec, v, request, sink, hooks, userdata);
+	offer_value(spec, v, request, sink, hooks, userdata, at);
 	return true;
 }
 

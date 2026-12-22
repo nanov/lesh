@@ -87,7 +87,7 @@ completion_providers::completion_providers(lua_State* L, key_bindings& tasks) no
 	: _L(L), _tasks(&tasks) {
 	_lane = lua_newthread(L);
 	_lane_ref = luaL_ref(L, LUA_REGISTRYINDEX);
-	lua_createtable(L, 0, 5);
+	lua_createtable(L, 0, 7);
 	_ctx_ref = luaL_ref(L, LUA_REGISTRYINDEX);
 	lua_createtable(L, 8, 0);
 	lua_pushvalue(L, -1);
@@ -96,6 +96,9 @@ completion_providers::completion_providers(lua_State* L, key_bindings& tasks) no
 	lua_pushvalue(L, -2);
 	raw_set_field(L, -2, "words");
 	lua_pop(L, 2);
+	// `ctx.path`, refilled in place like `words`: set only for a spec's hatch.
+	lua_createtable(L, 4, 0);
+	_path_ref = luaL_ref(L, LUA_REGISTRYINDEX);
 }
 
 completion_providers::~completion_providers() {
@@ -249,11 +252,12 @@ const spec::command_spec* completion_providers::on_resolve(void* record_) {
 	return one.spec.get();
 }
 
-bool completion_providers::on_dynamic(void* call, void* record_, std::uint32_t id) {
+bool completion_providers::on_dynamic(void* call, void* record_, std::uint32_t id,
+                                      const spec::position& at) {
 	auto& one = *static_cast<record*>(record_);
 	if (id >= one.functions.size())
 		return false;
-	return one.owner->call_function(one, one.functions[id], call);
+	return one.owner->call_function(one, one.functions[id], call, &at);
 }
 
 bool completion_providers::on_complete(void* call, void* record_) {
@@ -261,7 +265,8 @@ bool completion_providers::on_complete(void* call, void* record_) {
 	return one.owner->call_function(one, one.fn_ref, call);
 }
 
-bool completion_providers::call_function(record& one, int fn_ref, void* call) {
+bool completion_providers::call_function(record& one, int fn_ref, void* call,
+                                         const spec::position* at) {
 	completion_providers& self = *this;
 	const complete_abi& abi = *self._abi;
 	lua_State* const L = self._lane;
@@ -295,6 +300,39 @@ bool completion_providers::call_function(record& one, int fn_ref, void* call) {
 	const std::string_view command = abi.word(call, 0);
 	lua_pushlstring(L, command.data(), command.size());
 	raw_set_field(L, -2, "command");
+	// A spec's hatch is told where it was asked (#407 phase 2): the
+	// subcommands the line named, and the option whose value is wanted.
+	if (at != nullptr && one.spec != nullptr) {
+		const spec::command_spec& s = *one.spec;
+		spec::index chain[64];
+		std::size_t depth = 0;
+		for (spec::index n = at->node; n != 0 && n != spec::kNone && depth < 64; n = s.at(n).parent)
+			chain[depth++] = n;
+		lua_rawgeti(L, LUA_REGISTRYINDEX, self._path_ref);
+		for (std::size_t i = 0; i < depth; ++i) {
+			const std::string_view name = s.view(s.at(chain[depth - 1 - i]).name);
+			lua_pushlstring(L, name.data(), name.size());
+			lua_rawseti(L, -2, static_cast<int>(i) + 1);
+		}
+		for (std::size_t i = depth; i < self._path_length; ++i) {
+			lua_pushnil(L);
+			lua_rawseti(L, -2, static_cast<int>(i) + 1);
+		}
+		self._path_length = depth;
+		raw_set_field(L, -2, "path");
+		if (at->what == spec::position::kind::option_value && at->option != spec::kNone) {
+			const std::string_view name = s.view(s.names(s.option_at(at->option))[0]);
+			lua_pushlstring(L, name.data(), name.size());
+		} else {
+			lua_pushnil(L);
+		}
+		raw_set_field(L, -2, "option");
+	} else {
+		lua_pushnil(L);
+		raw_set_field(L, -2, "path");
+		lua_pushnil(L);
+		raw_set_field(L, -2, "option");
+	}
 
 	int rc = 0;
 	{
