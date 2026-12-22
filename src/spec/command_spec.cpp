@@ -49,14 +49,48 @@ sources source_named(std::string_view name) noexcept {
 // The spec
 // ---------------------------------------------------------------------------
 
+command_spec::~command_spec() {
+	if (_release != nullptr)
+		_release(_image, _image_size);
+}
+
+void command_spec::seal() noexcept {
+	_rows.text = _text.data();
+	_rows.nodes = _nodes.data();
+	_rows.options = _options.data();
+	_rows.names = _names.data();
+	_rows.values = _values.data();
+	_rows.choices = _choices.data();
+	_rows.positionals = _positionals.data();
+	_rows.exclusions = _exclusions.data();
+	_rows.counts[kText] = static_cast<std::uint32_t>(_text.size());
+	_rows.counts[kNodes] = static_cast<std::uint32_t>(_nodes.size());
+	_rows.counts[kOptions] = static_cast<std::uint32_t>(_options.size());
+	_rows.counts[kNames] = static_cast<std::uint32_t>(_names.size());
+	_rows.counts[kValues] = static_cast<std::uint32_t>(_values.size());
+	_rows.counts[kChoices] = static_cast<std::uint32_t>(_choices.size());
+	_rows.counts[kPositionals] = static_cast<std::uint32_t>(_positionals.size());
+	_rows.counts[kExclusions] = static_cast<std::uint32_t>(_exclusions.size());
+}
+
+tl::unique<command_spec> adopt_rows(const command_spec::rows& rows, const void* image,
+                                    std::size_t size, command_spec::image_release release) {
+	tl::unique<command_spec> out = tl::make_unique<command_spec>();
+	out->_rows = rows;
+	out->_image = image;
+	out->_image_size = size;
+	out->_release = release;
+	return out;
+}
+
 index command_spec::find_child(index parent, std::string_view name) const noexcept {
-	const node& one = _nodes[parent];
+	const node& one = _rows.nodes[parent];
 	std::uint32_t low = 0;
 	std::uint32_t high = one.child_count;
 	while (low < high) {
 		const std::uint32_t middle = low + (high - low) / 2;
 		const index at = one.first_child + middle;
-		const std::string_view here = view(_nodes[at].name);
+		const std::string_view here = view(_rows.nodes[at].name);
 		if (here == name)
 			return at;
 		if (here < name)
@@ -69,10 +103,10 @@ index command_spec::find_child(index parent, std::string_view name) const noexce
 
 index command_spec::find_option(index at, std::string_view word, std::size_t& joined) const noexcept {
 	joined = 0;
-	for (index n = at; n != kNone; n = _nodes[n].parent) {
-		const node& one = _nodes[n];
+	for (index n = at; n != kNone; n = _rows.nodes[n].parent) {
+		const node& one = _rows.nodes[n];
 		for (index o = one.first_option; o < one.first_option + one.option_count; ++o) {
-			const option& candidate = _options[o];
+			const option& candidate = _rows.options[o];
 			if (n != at && (candidate.flags & option_persistent) == 0)
 				continue;
 			for (const text& spelled : names(candidate)) {
@@ -98,6 +132,8 @@ index command_spec::find_option(index at, std::string_view word, std::size_t& jo
 }
 
 std::size_t command_spec::bytes() const noexcept {
+	if (_image != nullptr)
+		return sizeof *this + _image_size;
 	return sizeof *this + _text.capacity() + _nodes.capacity() * sizeof(node)
 	       + _options.capacity() * sizeof(option) + _names.capacity() * sizeof(text)
 	       + _values.capacity() * sizeof(value) + _choices.capacity() * sizeof(choice)
@@ -135,7 +171,7 @@ void builder::rehash(std::size_t buckets) {
 	_index.assign(buckets, 0);
 	const std::size_t mask = buckets - 1;
 	for (std::size_t at = 0; at < _interned.size(); ++at) {
-		const std::uint64_t hash = tl::hash_bytes(_spec->view(_interned[at]));
+		const std::uint64_t hash = tl::hash_bytes(_spec->built_view(_interned[at]));
 		const auto folded = static_cast<std::uint32_t>(hash ^ (hash >> 32));
 		std::size_t i = folded & mask;
 		while (_index[i] != 0)
@@ -152,7 +188,7 @@ text builder::intern(std::string_view s) {
 	// other bytes only misses.
 	recent& seen = _recent[(reinterpret_cast<std::uintptr_t>(s.data()) >> 3) % kRecent];
 	if (seen.data == s.data() && seen.made.length == s.size()
-	    && _spec->view(seen.made) == s)
+	    && _spec->built_view(seen.made) == s)
 		return seen.made;
 	const text made = intern_hashed(s);
 	seen = recent{s.data(), made};
@@ -170,7 +206,7 @@ text builder::intern_hashed(std::string_view s) {
 		if (static_cast<std::uint32_t>(_index[i] >> 32) != folded)
 			continue;
 		const text seen = _interned[static_cast<std::uint32_t>(_index[i]) - 1];
-		if (_spec->view(seen) == s)
+		if (_spec->built_view(seen) == s)
 			return seen;
 	}
 	const text made{static_cast<std::uint32_t>(_spec->_text.size()),
@@ -222,7 +258,7 @@ void builder::exclusive(option_id a, option_id b) {
 bool builder::spelled(option_id o, std::string_view name) const noexcept {
 	const pending_option& one = _options[o];
 	for (index n = one.first_name; n < one.first_name + one.name_count; ++n)
-		if (_spec->view(_names[n]) == name)
+		if (_spec->built_view(_names[n]) == name)
 			return true;
 	return false;
 }
@@ -291,7 +327,7 @@ tl::unique<command_spec> builder::finish() {
 		if (child_first[n + 1] - child_first[n] > 1)
 			std::sort(children.data() + child_first[n], children.data() + child_first[n + 1],
 			          [&](node_id a, node_id b) {
-				          return out.view(_nodes[a].name) < out.view(_nodes[b].name);
+				          return out.built_view(_nodes[a].name) < out.built_view(_nodes[b].name);
 			          });
 
 	// THE NODES, BREADTH FIRST, so a node's children are one run of the spec.
@@ -414,6 +450,7 @@ tl::unique<command_spec> builder::finish() {
 		exact.append(std::string_view{out._text});
 		out._text = std::move(exact);
 	}
+	out.seal();
 	return std::move(_spec);
 }
 

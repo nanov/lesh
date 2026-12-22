@@ -112,6 +112,9 @@ struct option {
 	index first_exclusion = 0;
 	std::uint32_t exclusion_count = 0;
 	std::uint8_t flags = 0;
+	// The padding, named so it is zero: a row is written to the spec cache
+	// byte for byte (#407 phase 4), and no byte of it is left undefined.
+	std::uint8_t spare[3] = {};
 
 	[[nodiscard]] bool takes_value() const noexcept { return value != kNone; }
 };
@@ -148,36 +151,38 @@ struct node {
 	// passed down a tier, as a command with no spec is.
 	index rest = kNone;
 	std::uint8_t flags = 0;
+	std::uint8_t spare[3] = {};  // as `option::spare`
 };
 
 class command_spec {
 public:
 	command_spec() = default;
+	~command_spec();
 	LESH_TL_CLASS_HEAP
 
 	command_spec(const command_spec&) = delete;
 	command_spec& operator=(const command_spec&) = delete;
 
 	[[nodiscard]] std::string_view view(text t) const noexcept {
-		return std::string_view{_text.data() + t.at, t.length};
+		return std::string_view{_rows.text + t.at, t.length};
 	}
 
-	[[nodiscard]] const node& at(index n) const noexcept { return _nodes[n]; }
-	[[nodiscard]] const option& option_at(index o) const noexcept { return _options[o]; }
-	[[nodiscard]] const value& value_at(index v) const noexcept { return _values[v]; }
+	[[nodiscard]] const node& at(index n) const noexcept { return _rows.nodes[n]; }
+	[[nodiscard]] const option& option_at(index o) const noexcept { return _rows.options[o]; }
+	[[nodiscard]] const value& value_at(index v) const noexcept { return _rows.values[v]; }
 	[[nodiscard]] std::span<const text> names(const option& o) const noexcept {
-		return {_names.data() + o.first_name, o.name_count};
+		return {_rows.names + o.first_name, o.name_count};
 	}
 	[[nodiscard]] std::span<const choice> choices(const value& v) const noexcept {
-		return {_choices.data() + v.first_choice, v.choice_count};
+		return {_rows.choices + v.first_choice, v.choice_count};
 	}
 	[[nodiscard]] std::span<const index> exclusions(const option& o) const noexcept {
-		return {_exclusions.data() + o.first_exclusion, o.exclusion_count};
+		return {_rows.exclusions + o.first_exclusion, o.exclusion_count};
 	}
 	// The value of operand `n` (0-based) of node `at`, or kNone.
 	[[nodiscard]] index operand_value(index at, std::uint32_t n) const noexcept {
-		const node& one = _nodes[at];
-		return n < one.positional_count ? _positionals[one.first_positional + n] : one.rest;
+		const node& one = _rows.nodes[at];
+		return n < one.positional_count ? _rows.positionals[one.first_positional + n] : one.rest;
 	}
 
 	// The child of `parent` named `name`, or kNone. A binary search.
@@ -189,14 +194,50 @@ public:
 	// takes one. kNone when it names none.
 	[[nodiscard]] index find_option(index at, std::string_view word, std::size_t& joined) const noexcept;
 
-	[[nodiscard]] std::size_t node_count() const noexcept { return _nodes.size(); }
-	[[nodiscard]] std::size_t option_count() const noexcept { return _options.size(); }
+	[[nodiscard]] std::size_t node_count() const noexcept { return _rows.counts[kNodes]; }
+	[[nodiscard]] std::size_t option_count() const noexcept { return _rows.counts[kOptions]; }
 	// What the spec holds, in bytes: the measure ADR-0026 quotes.
 	[[nodiscard]] std::size_t bytes() const noexcept;
 
+	// THE ROWS, WHEREVER THEY ARE (#407 phase 4). A built spec's rows are its
+	// own vectors; a spec read from a compiled image (`spec/spec_image.h`) -
+	// the on-disk cache, later the bundled Fig specs - reads them in place,
+	// from the image's bytes, and copies nothing. Every accessor above reads
+	// through these pointers, so the two are one type to every reader.
+	enum table : std::uint8_t {
+		kText, kNodes, kOptions, kNames, kValues, kChoices, kPositionals, kExclusions, kTables
+	};
+	struct rows {
+		const char* text = nullptr;
+		const node* nodes = nullptr;
+		const option* options = nullptr;
+		const spec::text* names = nullptr;
+		const value* values = nullptr;
+		const choice* choices = nullptr;
+		const index* positionals = nullptr;
+		const index* exclusions = nullptr;
+		// Rows per table; bytes for `kText`.
+		std::uint32_t counts[kTables] = {};
+	};
+	[[nodiscard]] const rows& table_rows() const noexcept { return _rows; }
+
+	// Releases an image a spec reads in place: called once, with the image,
+	// when the spec is destroyed.
+	using image_release = void (*)(const void* image, std::size_t size) noexcept;
+
 private:
 	friend class builder;
+	friend tl::unique<command_spec> adopt_rows(const rows& rows, const void* image,
+	                                           std::size_t size, image_release release);
 
+	// The text being built: `view` reads `_rows`, which `seal` points here.
+	[[nodiscard]] std::string_view built_view(text t) const noexcept {
+		return std::string_view{_text.data() + t.at, t.length};
+	}
+	// Points `_rows` at the owned vectors, once they hold the finished spec.
+	void seal() noexcept;
+
+	rows _rows;
 	tl::small_string _text;
 	tl::vector<node> _nodes;
 	tl::vector<option> _options;
@@ -205,7 +246,18 @@ private:
 	tl::vector<choice> _choices;
 	tl::vector<index> _positionals;
 	tl::vector<index> _exclusions;
+	// The image `_rows` reads, when it is not the vectors above.
+	const void* _image = nullptr;
+	std::size_t _image_size = 0;
+	image_release _release = nullptr;
 };
+
+// A spec that reads `rows` in place, and releases `image` with `release` when
+// it is destroyed (null: nothing to release). The rows are taken as they are:
+// `spec/spec_image.h` checks them before it calls this.
+[[nodiscard]] tl::unique<command_spec> adopt_rows(const command_spec::rows& rows,
+                                                  const void* image, std::size_t size,
+                                                  command_spec::image_release release);
 
 // Builds a spec. Rows go in in any order; `finish` lays them out. Ids are the
 // builder's and mean nothing in the finished spec except `root`.

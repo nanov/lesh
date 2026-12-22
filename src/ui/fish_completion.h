@@ -46,9 +46,19 @@
 // command per session - a hit is compiled once, a miss is remembered - and a
 // file watch on the directories forgets everything at the next command
 // boundary after one of them changes, as the directory cache does.
+//
+// AND KEPT ACROSS SESSIONS (#407 phase 4). A compiled file is stored in the
+// spec cache (`ui/spec_cache.h`) as `<command>.fish`, keyed by the file's
+// path, mtime, size and inode and by `kFishCompilerVersion`; the next session
+// reads that image in place of the file, and recompiles only when the file
+// changed - or this compiler did. Writing an entry costs a few hundred
+// microseconds of file system, so a session DEFERS it (`defer_stores`): the
+// Tab that compiled the file answers first, and the entry is written as idle
+// work, after the frame that shows the answer.
 
 #include "spec/command_spec.h"
 #include "ui/completion_provider.h"
+#include "ui/spec_cache.h"
 #include "substrate/file_watch.h"
 #include "leshtl/heap.h"
 #include "leshtl/name_table.h"
@@ -60,6 +70,11 @@
 #include <string_view>
 
 namespace lesh::ui {
+
+// What `compile_fish_completions` makes of a file. BUMP IT whenever the same
+// file would compile to a different spec: it is part of every cached entry's
+// key, so the entries the old compiler wrote are recompiled.
+inline constexpr std::uint32_t kFishCompilerVersion = 1;
 
 // What became of a file's `complete` lines.
 struct fish_coverage {
@@ -84,10 +99,13 @@ struct fish_coverage {
 class fish_completions {
 public:
 	// fish's own search path, resolved on first use: the user's, the
-	// vendors', then fish's data directory (`$__fish_data_dir`).
+	// vendors', then fish's data directory (`$__fish_data_dir`); and the
+	// spec cache in `${XDG_CACHE_HOME:-~/.cache}/lesh/specs`.
 	fish_completions() noexcept = default;
-	// Exactly these directories, in this order - for the tests.
-	explicit fish_completions(tl::vector<tl::small_string> directories);
+	// Exactly these directories, in this order, and the spec cache in
+	// `cache_directory` - none when it is empty - for the tests.
+	explicit fish_completions(tl::vector<tl::small_string> directories,
+	                          tl::small_string cache_directory = {});
 	~fish_completions() = default;
 	LESH_TL_CLASS_HEAP
 
@@ -106,8 +124,21 @@ public:
 	// Drains the watch; a change forgets every spec.
 	void command_boundary() noexcept;
 
+	// From now on a compiled spec's cache entry is not written in `spec` but
+	// owed: `owe` is called, and `store_step` writes it later. Without this a
+	// spec is stored as soon as it is compiled.
+	using owe_fn = void (*)(void* userdata) noexcept;
+	void defer_stores(owe_fn owe, void* userdata) noexcept {
+		_owe = owe;
+		_owe_userdata = userdata;
+	}
+	[[nodiscard]] bool stores_owed() const noexcept { return !_owed.empty(); }
+	// Writes one owed entry; false when none was owed.
+	bool store_step();
+
 	// What has been parsed this session, for the tests and the bench.
 	[[nodiscard]] std::size_t parses() const noexcept { return _parses; }
+	[[nodiscard]] const spec_cache& cache() const noexcept { return _cache; }
 	[[nodiscard]] const tl::vector<tl::small_string>& directories() const noexcept {
 		return _directories;
 	}
@@ -117,7 +148,12 @@ private:
 		bool found = false;
 		tl::unique<spec::command_spec> spec;
 		fish_coverage coverage;
+		// What an owed store writes: the file the spec was compiled from.
+		tl::small_string path;
+		source_stamp stamp;
 	};
+
+	void store(std::string_view command, const slot& from);
 
 	void resolve(const shell_knowledge* knowledge);
 	void watch_directories() noexcept;
@@ -126,6 +162,10 @@ private:
 	bool _resolved = false;
 	tl::name_table<slot> _specs;
 	file_watch _watch;
+	spec_cache _cache;
+	owe_fn _owe = nullptr;
+	void* _owe_userdata = nullptr;
+	tl::vector<tl::small_string> _owed;  // commands whose entry is owed
 	tl::small_string _path;
 	tl::small_string _source;
 	std::size_t _parses = 0;

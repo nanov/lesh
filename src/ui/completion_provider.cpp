@@ -82,6 +82,19 @@ bool provider_registry::has_user(std::string_view name) const noexcept {
 
 void provider_registry::set_fish(tl::unique<fish_completions> fish) noexcept {
 	_fish = std::move(fish);
+	if (_fish != nullptr && _owe != nullptr)
+		_fish->defer_stores(_owe, _owe_userdata);
+}
+
+void provider_registry::defer_cache_writes(owe_fn owe, void* userdata) noexcept {
+	_owe = owe;
+	_owe_userdata = userdata;
+	if (_fish != nullptr)
+		_fish->defer_stores(owe, userdata);
+}
+
+bool provider_registry::cache_write_step() {
+	return _fish != nullptr && _fish->store_step();
 }
 
 void provider_registry::command_boundary() noexcept {

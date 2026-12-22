@@ -3881,4 +3881,39 @@ TEST_F(AllocationTest, AWarmTabOnAFishFileCostsNoHeap) {
 	}
 }
 
+// And for a fish file's spec read back from the spec cache (#407 phase 4): the
+// rows are read in place from the cached image, and a warm Tab on them
+// allocates nothing either. The first session writes the entry, the second
+// reads it.
+TEST_F(AllocationTest, AWarmTabOnACachedFishSpecCostsNoHeap) {
+	const std::filesystem::path fixtures =
+		std::filesystem::path{__FILE__}.parent_path().parent_path() / "fixtures" / "fish";
+	const lesh::testing::temp_path cache;
+	for (int session = 0; session < 2; ++session) {
+		ui::provider_registry providers;
+		tl::vector<tl::small_string> directories;
+		directories.emplace_back(fixtures.string());
+		auto fish = tl::make_unique<ui::fish_completions>(std::move(directories),
+		                                                  tl::small_string{cache.dir()});
+		const ui::fish_completions& reads = *fish;
+		providers.set_fish(std::move(fish));
+		ui::shell_completer completer{nullptr, ui::posix_directory_reader()};
+		completer.set_providers(&providers);
+		for (const char* line : {"subtool b", "subtool build --jobs=", "subtool remote add --n"}) {
+			ui::completion_result result;
+			const ui::completion_query query{line, std::string_view{line}.size()};
+			for (int i = 0; i < 4; ++i)
+				completer.complete(query, result);
+			ASSERT_FALSE(result.candidates.empty()) << line;
+			const size_t counted = mallocs_during([&] {
+				for (int i = 0; i < 100; ++i)
+					completer.complete(query, result);
+			});
+			EXPECT_EQ(counted, 0u) << line << ": a warm Tab on a cached fish spec reached the heap";
+		}
+		EXPECT_EQ(reads.parses(), session == 0 ? 1u : 0u);
+		EXPECT_EQ(reads.cache().stats().hits, session == 0 ? 0u : 1u);
+	}
+}
+
 #endif

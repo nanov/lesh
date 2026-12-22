@@ -856,8 +856,9 @@ tl::unique<spec::command_spec> compile_fish_completions(std::string_view command
 // The cache
 // ---------------------------------------------------------------------------
 
-fish_completions::fish_completions(tl::vector<tl::small_string> directories)
-	: _directories(std::move(directories)), _resolved(true) {
+fish_completions::fish_completions(tl::vector<tl::small_string> directories,
+                                   tl::small_string cache_directory)
+	: _directories(std::move(directories)), _resolved(true), _cache(std::move(cache_directory)) {
 	watch_directories();
 }
 
@@ -903,6 +904,7 @@ void fish_completions::resolve(const shell_knowledge* knowledge) {
 	under("/opt/homebrew", "/share/fish/completions");
 	under("/usr/local", "/share/fish/completions");
 	under("/usr", "/share/fish/completions");
+	_cache = spec_cache{spec_cache::directory_for(variable("XDG_CACHE_HOME"), home)};
 	watch_directories();
 }
 
@@ -920,15 +922,56 @@ const spec::command_spec* fish_completions::spec(std::string_view command,
 		_path.push_back('/');
 		_path.append(command);
 		_path.append(".fish");
+		source_stamp stamp;
+		if (!stamp_file(_path.c_str(), stamp))
+			continue;
+		fresh.found = true;
+		const std::span<std::byte> coverage{reinterpret_cast<std::byte*>(&fresh.coverage),
+		                                    sizeof fresh.coverage};
+		if (_cache.enabled()) {
+			fresh.spec = _cache.load("fish", command, kFishCompilerVersion, _path, stamp, coverage);
+			if (fresh.spec != nullptr)
+				break;
+		}
 		_source.clear();
 		if (!read_file(_path, _source))
-			continue;
+			break;
 		fresh.spec = compile_fish_completions(command, _source, &fresh.coverage);
 		++_parses;
-		fresh.found = true;
+		if (fresh.spec == nullptr || !_cache.enabled())
+			break;
+		// The stamp from before the read: a file changed since is a miss next
+		// time, never a stale hit.
+		fresh.path.assign(_path);
+		fresh.stamp = stamp;
+		if (_owe == nullptr) {
+			store(command, fresh);
+		} else {
+			_owed.emplace_back(command);
+			_owe(_owe_userdata);
+		}
 		break;
 	}
 	return fresh.spec.get();
+}
+
+void fish_completions::store(std::string_view command, const slot& from) {
+	const std::span<const std::byte> coverage{reinterpret_cast<const std::byte*>(&from.coverage),
+	                                          sizeof from.coverage};
+	_cache.store("fish", command, kFishCompilerVersion, from.path, from.stamp, *from.spec, coverage);
+}
+
+bool fish_completions::store_step() {
+	if (_owed.empty())
+		return false;
+	const tl::small_string command = std::move(_owed.back());
+	_owed.pop_back();
+	// Forgotten since - the directories changed - or read back from the cache
+	// after that: nothing is owed for it.
+	if (const slot* known = _specs.find(command);
+	    known != nullptr && known->spec != nullptr && !known->path.empty())
+		store(command, *known);
+	return true;
 }
 
 const fish_coverage* fish_completions::coverage(std::string_view command) const noexcept {

@@ -213,6 +213,14 @@ public:
 	// change forgets every spec read so far.
 	void command_boundary() noexcept;
 
+	// The spec cache's writes (#407 phase 4), owed rather than made on the
+	// Tab that compiled a source: `owe` is called when one is owed, and
+	// `cache_write_step` makes one, false when none was owed. The session pays
+	// them as idle work, after the frame.
+	using owe_fn = void (*)(void* userdata) noexcept;
+	void defer_cache_writes(owe_fn owe, void* userdata) noexcept;
+	bool cache_write_step();
+
 	// Asks the tiers for `request`, in order. True when one answered, and
 	// `source` says which.
 	bool dispatch(const provider_request& request, provider_sink& sink, provider_source& source);
@@ -238,6 +246,8 @@ private:
 	tl::name_table<entry> _entries;
 	user_slot _fallback;
 	tl::unique<fish_completions> _fish;
+	owe_fn _owe = nullptr;
+	void* _owe_userdata = nullptr;
 	lesh_registry* _editor = nullptr;
 	std::size_t _lookups = 0;
 };

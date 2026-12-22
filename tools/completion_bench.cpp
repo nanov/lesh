@@ -9,6 +9,7 @@
 //   lesh_completion_bench list <dir> <prefix> <n> uncached|cached
 //   lesh_completion_bench line <line> <n> uncached|cached   with the registry (#308)
 //   lesh_completion_bench fish [dir]                         every fish file found, or in dir
+//   lesh_completion_bench fishcache <cache> <dir> [cmd...]   first Tab with the spec cache (#407)
 //
 // The three single-case forms run one case `n` times and nothing else, so
 // `/usr/bin/time -l` around two values of `n` gives instructions retired per
@@ -20,6 +21,8 @@
 #include "ui/directory_cache.h"
 #include "ui/editor_host.h"
 #include "ui/shell_knowledge.h"
+#include "ui/spec_cache.h"
+#include "spec/spec_image.h"
 
 #include <algorithm>
 #include <chrono>
@@ -33,6 +36,11 @@
 #include <string>
 #include <string_view>
 #include <vector>
+
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 using lesh::ui::completion_query;
 using lesh::ui::completion_result;
@@ -256,6 +264,206 @@ int fish(const char* directory) {
 	return 0;
 }
 
+// #407 phase 4: a command's first Tab with the spec cache - cold (no cache),
+// a miss that compiles and stores, a hit - and the layout the cache could
+// have had instead: every entry in one database file with an index, read by
+// mmap or by pread. `cache_dir` is written and must be a throwaway directory.
+double median(std::vector<double> v) {
+	std::sort(v.begin(), v.end());
+	return v[v.size() / 2];
+}
+
+int fish_cache(const char* cache_dir, const char* directory, int argc, char** argv) {
+	namespace ui = lesh::ui;
+	namespace spec = lesh::spec;
+	const std::string cache{cache_dir};
+	std::filesystem::create_directories(cache);
+	std::vector<std::string> commands;
+	for (int i = 0; i < argc; ++i)
+		commands.emplace_back(argv[i]);
+	if (commands.empty())
+		for (const auto& one : std::filesystem::directory_iterator{directory})
+			if (one.path().extension() == ".fish")
+				commands.push_back(one.path().stem().string());
+	std::sort(commands.begin(), commands.end());
+	const auto dirs = [&] {
+		lesh::tl::vector<lesh::tl::small_string> out;
+		out.emplace_back(directory);
+		return out;
+	};
+	constexpr int kRounds = 200;
+	// One first Tab's spec lookup, in a fresh provider: what a new session pays.
+	const auto first_tab = [&](const std::string& command, const std::string& with_cache, bool remove) {
+		std::vector<double> times;
+		for (int i = 0; i < kRounds; ++i) {
+			if (remove)
+				std::filesystem::remove(with_cache + "/" + command + ".fish");
+			ui::fish_completions fish{dirs(), lesh::tl::small_string{with_cache}};
+			const std::int64_t start = now_ns();
+			const spec::command_spec* got = fish.spec(command, nullptr);
+			times.push_back(static_cast<double>(now_ns() - start));
+			if (got == nullptr)
+				return -1.0;
+		}
+		return median(times) / 1000.0;
+	};
+	std::printf("%-12s %8s %9s %9s %9s | %9s %9s %9s %9s %9s\n", "command", "image", "cold", "miss+st",
+	            "hit", "load", "file-mmap", "db-mmap", "db-pread", "checks");
+
+	// The database layout, built from every command's entry: an index of
+	// (name, offset, size) rows sorted by name, then the images, 8-aligned.
+	std::vector<std::pair<std::string, std::string>> images;
+	for (const std::string& command : commands) {
+		(void)first_tab(command, cache, false);
+		std::ifstream in{cache + "/" + command + ".fish", std::ios::binary};
+		std::string bytes{std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}};
+		if (!bytes.empty())
+			images.emplace_back(command, std::move(bytes));
+	}
+	struct row {
+		char name[48];
+		std::uint64_t offset;
+		std::uint64_t size;
+	};
+	std::string db;
+	{
+		std::vector<row> index(images.size());
+		std::uint64_t at = 8 + index.size() * sizeof(row);
+		for (std::size_t i = 0; i < images.size(); ++i) {
+			std::memset(index[i].name, 0, sizeof index[i].name);
+			std::memcpy(index[i].name, images[i].first.data(), std::min<std::size_t>(47, images[i].first.size()));
+			index[i].offset = at;
+			index[i].size = images[i].second.size();
+			at = (at + images[i].second.size() + 7) & ~std::uint64_t{7};
+		}
+		const std::uint64_t count = index.size();
+		db.append(reinterpret_cast<const char*>(&count), 8);
+		db.append(reinterpret_cast<const char*>(index.data()), index.size() * sizeof(row));
+		for (std::size_t i = 0; i < images.size(); ++i) {
+			db.resize(index[i].offset);
+			db.append(images[i].second);
+		}
+		std::ofstream out{cache + "/all.db", std::ios::binary | std::ios::trunc};
+		out.write(db.data(), static_cast<std::streamsize>(db.size()));
+	}
+	const std::string db_path = cache + "/all.db";
+	// A hit in the database: open, fstat, map (or pread the record), find the
+	// row, check the image.
+	const auto db_hit = [&](const std::string& command, std::string_view key, bool map) {
+		std::vector<double> times;
+		for (int i = 0; i < kRounds; ++i) {
+			const std::int64_t start = now_ns();
+			const int fd = ::open(db_path.c_str(), O_RDONLY | O_CLOEXEC);
+			struct stat st{};
+			(void)::fstat(fd, &st);
+			const auto size = static_cast<std::size_t>(st.st_size);
+			lesh::tl::unique<spec::command_spec> got;
+			std::span<const std::byte> extra;
+			if (map) {
+				void* base = ::mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
+				::close(fd);
+				const auto* bytes = static_cast<const char*>(base);
+				std::uint64_t count = 0;
+				std::memcpy(&count, bytes, 8);
+				const row* index = reinterpret_cast<const row*>(bytes + 8);
+				const row* found = std::lower_bound(index, index + count, command, [](const row& r, const std::string& n) {
+					return std::strncmp(r.name, n.c_str(), 48) < 0;
+				});
+				got = spec::read_image(bytes + found->offset, found->size, key, extra, nullptr);
+				::munmap(base, size);
+			} else {
+				std::uint64_t count = 0;
+				(void)::pread(fd, &count, 8, 0);
+				std::vector<row> index(count);
+				(void)::pread(fd, index.data(), count * sizeof(row), 8);
+				const auto found = std::lower_bound(index.begin(), index.end(), command, [](const row& r, const std::string& n) {
+					return std::strncmp(r.name, n.c_str(), 48) < 0;
+				});
+				void* image = lesh::tl::alloc(found->size);
+				(void)::pread(fd, image, found->size, static_cast<off_t>(found->offset));
+				::close(fd);
+				got = spec::read_image(image, found->size, key, extra, nullptr);
+				lesh::tl::free(image);
+			}
+			times.push_back(static_cast<double>(now_ns() - start));
+			if (got == nullptr)
+				return -1.0;
+		}
+		return median(times) / 1000.0;
+	};
+
+	for (const auto& [command, image] : images) {
+		const double cold = first_tab(command, {}, false);
+		const double miss = first_tab(command, cache, true);
+		const double hit = first_tab(command, cache, false);
+		// The cache's own share of a hit, without the directory probe.
+		ui::source_stamp stamp;
+		const std::string source = std::string{directory} + "/" + command + ".fish";
+		(void)ui::stamp_file(source.c_str(), stamp);
+		ui::fish_coverage coverage;
+		const std::span<std::byte> extra{reinterpret_cast<std::byte*>(&coverage), sizeof coverage};
+		double load = 0;
+		{
+			ui::spec_cache c{lesh::tl::small_string{cache}};
+			std::vector<double> times;
+			for (int i = 0; i < kRounds; ++i) {
+				const std::int64_t start = now_ns();
+				auto got = c.load("fish", command, ui::kFishCompilerVersion, source, stamp, extra);
+				times.push_back(static_cast<double>(now_ns() - start));
+				if (got == nullptr)
+					times.back() = -1e9;
+			}
+			load = median(times) / 1000.0;
+		}
+		// The key the image was stored under, read back from the entry itself.
+		std::uint32_t key_size = 0;
+		std::memcpy(&key_size, image.data() + 32, 4);
+		const std::string_view key{image.data() + 72, key_size};
+		// The same entry mapped instead of read: open, fstat, mmap, checks, munmap.
+		double file_map = 0;
+		{
+			const std::string entry = cache + "/" + command + ".fish";
+			std::vector<double> times;
+			for (int i = 0; i < kRounds; ++i) {
+				const std::int64_t start = now_ns();
+				const int fd = ::open(entry.c_str(), O_RDONLY | O_CLOEXEC);
+				struct stat st{};
+				(void)::fstat(fd, &st);
+				const auto size = static_cast<std::size_t>(st.st_size);
+				void* base = ::mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
+				::close(fd);
+				std::span<const std::byte> stored;
+				const bool ok = spec::read_image(base, size, key, stored, nullptr) != nullptr;
+				::munmap(base, size);
+				times.push_back(ok ? static_cast<double>(now_ns() - start) : -1e9);
+			}
+			file_map = median(times) / 1000.0;
+		}
+		// The image's checks alone, in memory.
+		double in_memory = 0;
+		{
+			void* copy = lesh::tl::alloc(image.size());
+			std::memcpy(copy, image.data(), image.size());
+			std::vector<double> times;
+			std::span<const std::byte> stored;
+			for (int i = 0; i < kRounds; ++i) {
+				const std::int64_t start = now_ns();
+				const bool ok = spec::read_image(copy, image.size(), key, stored, nullptr) != nullptr;
+				times.push_back(ok ? static_cast<double>(now_ns() - start) : -1e9);
+			}
+			lesh::tl::free(copy);
+			in_memory = median(times) / 1000.0;
+		}
+		const double db_map = db_hit(command, key, true);
+		const double db_read = db_hit(command, key, false);
+		std::printf("%-12s %8zu %7.1fus %7.1fus %7.1fus | %7.1fus %7.1fus %7.1fus %7.1fus %7.1fus\n",
+		            command.c_str(), image.size(), cold, miss, hit, load, file_map, db_map, db_read,
+		            in_memory);
+	}
+	std::printf("database: %zu entries, %zu bytes\n", images.size(), db.size());
+	return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -297,6 +505,8 @@ int main(int argc, char** argv) {
 	}
 	if (mode == "fish")
 		return fish(argc > 2 ? argv[2] : nullptr);
+	if (mode == "fishcache" && argc >= 4)
+		return fish_cache(argv[2], argv[3], argc - 4, argv + 4);
 	std::fprintf(stderr,
 	             "usage: lesh_completion_bench [classify <name> <n> | tab <prefix> <n> | "
 	             "list <dir> <prefix> <n>] uncached|cached\n");

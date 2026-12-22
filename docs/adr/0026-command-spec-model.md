@@ -277,6 +277,61 @@ under load and alternated with main's binary:
 Warm Tabs on the phase 2 lines are within noise of main's (`mytool --` 266
 to 280 ns against 276, `ls al` 148 against 152).
 
+## The persistent spec cache (phase 4)
+
+A compiled fish file is written to `${XDG_CACHE_HOME:-~/.cache}/lesh/specs/`
+and read back by later sessions instead of parsing the file again.
+
+- **The image** (`src/spec/spec_image.*`, in `lesh_spec`, no I/O). The spec's
+  text and its seven row tables are copied verbatim behind a 72-byte header,
+  each section 8-aligned. The header holds the magic, a 64-bit `hash_bytes`
+  checksum of everything after it, a byte-order marker, `kFormatVersion`, the
+  size of every row kind, the caller's key and the caller's extra bytes.
+  `command_spec` now reads every table through pointers: a built spec points
+  them at its own vectors, and a loaded one points them into the image. The
+  loaded spec copies nothing and decodes nothing. Rows have no undefined
+  padding bytes (`spare` fields, checked with
+  `has_unique_object_representations`), so an image is deterministic.
+- **Checked before it is trusted.** A load checks the checksum, then every
+  index and text run against its table, and that every parent comes before
+  its child, so a parent walk always ends. Any failure counts as a miss and
+  the source is compiled again. These checks cost 14.5 us for git's 153 KB
+  image, and the checksum is 12.6 us of that.
+- **The key** is the source path, mtime in ns, size, inode, device, the
+  producer's version (`kFishCompilerVersion`) and the kind. Any change misses,
+  and the entry is rewritten the next time it is used.
+- **Writes** go to `mkstemp` beside the entry, then `rename`. Two shells
+  writing the same entry leave one whole copy. Any failure is silent. Writing
+  costs 130 to 400 us, so the session does not write on the Tab. The Tab
+  only records the entry as owed, and the session's idle work (#356) writes
+  it after the frame that shows the answer.
+- **Layout: one file per command, `<command>.<kind>`, read with `read(2)`.**
+  Measured against two alternatives in the same run: the same file mapped,
+  and one database file holding every entry behind a sorted index, mapped or
+  `pread`. Release build, load average about 12, medians of 200 runs, 30
+  entries (`lesh_completion_bench fishcache`):
+
+| entry | image | cold (no cache) | hit (`spec()`, probe included) | per-file read | per-file mmap | db mmap | db pread |
+|---|---|---|---|---|---|---|---|
+| git | 153 KB | 933 us | 35.5 us | 34.2 us | 41.5 us | 44.3 us | 36.9 us |
+| uv | 276 KB | 2611 us | 50.6 us | 50.1 us | 55.1 us | 56.0 us | 50.8 us |
+| cargo | 54 KB | 305 us | 25.0 us | 23.0 us | 28.0 us | 29.4 us | 23.6 us |
+| kill | 1.2 KB | 22 us | 19.3 us | 16.0 us | 23.7 us | 25.0 us | 17.3 us |
+
+  A database `pread` reads as fast as a per-file read, and every mapped
+  variant is 5 to 8 us slower because of its page faults and the `munmap`.
+  The database would also cost the most to write: adding one command rewrites
+  every entry (939 KB for these 30), and two shells adding different commands
+  at the same time lose one of the two additions. The per-file layout gets
+  the same read speed from the simplest write, which is why it was chosen. A
+  hit of about 16 us is mostly `open`, `fstat`, `read` and `close` on this
+  machine, and that floor is why files of a few KB gain little.
+- **Cleanup**: entries are named after the command, not the source, so a
+  stale entry is overwritten rather than added beside the old one. The
+  directory holds at most one file per command ever completed. No size cap
+  or eviction exists. A temp file left by a crash between `mkstemp` and
+  `rename` stays until someone deletes it.
+
 ## Consequences
 
 - One reader serves every source. Fish's files compile into it (phase 3).
@@ -292,4 +347,6 @@ to 280 ns against 276, `ls al` 148 against 152).
   compile would. Built-in and offline-converted specs go through the builder
   directly and stay under 100 us at that size.
 - A fish file's first Tab costs its whole parse: about 1 ms for git's and
-  2.5 ms for uv's. Only the persistent cache removes that cost.
+  2.5 ms for uv's. With the persistent cache (phase 4), that cost is paid
+  once per changed file, not once per session. A later session's first Tab
+  reads the image: 35 us for git, 51 us for uv.
