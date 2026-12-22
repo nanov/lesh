@@ -10,6 +10,7 @@
 #include "lua/protected.h"
 #include "lua/runtime.h"
 #include "lua/sound.h"
+#include "lua/term.h"
 #include "runtime/abi.h"
 #include "runtime/executor.h"
 #include "runtime/shell_state.h"
@@ -172,6 +173,9 @@ int lesh_index(lua_State* L) {
 		lua_pushvalue(L, 2);
 		lua_rawget(L, -2);
 		lua_remove(L, -2);
+	} else if (key == "term") {
+		// `lesh.term` (#410): built in C, without the prelude.
+		push_term(L, *self.bindings());
 	} else if (key == "sound") {
 		// `require("lesh.sound")` under its alias (#416): the same table.
 		push_sound(L);

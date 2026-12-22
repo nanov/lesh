@@ -50,6 +50,10 @@ struct terminal_replies {
 	// XTVERSION's text, `DCS > | text ST`, cut at the buffer's size.
 	std::uint8_t version_size = 0;
 	char version[63] = {};
+	// The last DSR 997, `CSI ? 997 ; Ps n` (mode 2031's report): 1 dark, 2
+	// light, 0 none yet. Not a probe answer - the terminal sends it unasked
+	// whenever its scheme changes while 2031 is set - but a fact about it.
+	std::uint8_t color_scheme = 0;
 	std::array<std::uint8_t, static_cast<std::size_t>(probed_mode::count)> modes = [] {
 		std::array<std::uint8_t, static_cast<std::size_t>(probed_mode::count)> all{};
 		all.fill(no_mode_reply);

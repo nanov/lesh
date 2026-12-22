@@ -612,7 +612,9 @@ changes what is shown (#411):
   input, and a terminal that never answers is treated as one that said no.
   Extension builtins see the terminal the answer names in their context's
   `host`, and a terminal known to draw 24-bit colour raises `color_depth` to
-  truecolor even where `COLORTERM` was dropped (ssh, sudo).
+  truecolor even where `COLORTERM` was dropped (ssh, sudo). Lua reads the
+  answer as `lesh.term.caps`, and `lesh.on('term_caps', fn)` runs when it
+  arrives (see `lesh.term` below).
 - **Synchronized output.** When the terminal answers DECRPM 2026 with 1 or 2,
   every frame the line editor writes goes between `CSI ? 2026 h` and
   `CSI ? 2026 l`: the prompt, each redraw with its highlight, autosuggestion,
@@ -622,6 +624,68 @@ changes what is shown (#411):
   frame, and a frame that changes nothing writes neither. `CSI ? 2026 l` goes
   out again with bracketed paste off before every command and on exit, so a
   command never starts with the screen frozen.
+
+## `lesh.term` — what the terminal is
+
+| Name | Signature | Cost | Errors | Status |
+|---|---|---|---|---|
+| `caps` | `lesh.term.caps.FIELD -> string \| boolean` | none: no allocation per read | raises on a write, and on a name that is not a field | available |
+| `osc` | `lesh.term.osc(n, text) -> boolean` | one append to the next frame | raises when `n` is not an integer from 0 to 2^32-1, when `text` is not a string, or when `text` holds a C0 control, DEL, a C1 control (U+0080 to U+009F) or a byte that is not valid UTF-8 | available |
+
+`lesh.term.caps` is the answer to the probe described under "What lesh asks"
+above. It is not a table. It is a view of the line editor's own record, so a
+field read after the answer came in gives the new value. Every string it
+returns is made once, when `lesh.term` is first touched, so a read allocates
+nothing: a million reads of `caps.host` leave `collectgarbage('count')` where
+it was. Assigning to a field raises. `pairs(lesh.term.caps)` walks the fields
+in the order below, also without allocating.
+
+| Field | Values | Source |
+|---|---|---|
+| `host` | `"rex"`, `"ghostty"`, `"kitty"`, `"iterm"`, `"wezterm"`, `"other"`, `"unknown"` | the environment at startup; XTVERSION once it answers (Rex stays Rex) |
+| `answered` | boolean | DA1 came back, so every `"unknown"` below is final |
+| `version` | string, `""` when not said | XTVERSION's text, `ghostty 1.2.0` |
+| `color_scheme` | `"dark"`, `"light"`, `"unknown"` | the last DSR 997 report (mode 2031) |
+| `truecolor` | boolean | the host draws 24-bit colour |
+| `kitty_keyboard` | `"yes"`, `"no"`, `"unknown"` | `CSI ? u` |
+| `synchronized_output` | same | DECRQM 2026 |
+| `grapheme_clusters` | same | DECRQM 2027 |
+| `color_scheme_reports` | same | DECRQM 2031 |
+| `focus_reporting` | same | DECRQM 1004 |
+| `sgr_mouse` | same | DECRQM 1006 |
+| `clipboard` | same | DA1 attribute 52 (OSC 52) |
+
+Until the terminal answers, each field reads what is known: the host from the
+environment, every capability `"unknown"`. A script, `lesh -c` and `lesh
+--check` have no terminal to ask, and read those values for good.
+
+`lesh.term.osc(n, text)` writes `ESC ] n ; text ESC \` to the terminal through
+the line editor. At the prompt it goes out with the next frame, inside that
+frame's synchronized update, so it never lands in the middle of a redraw. From
+a command (a Lua builtin), or a `precmd` or `preexec` handler, no frame is on
+the screen and it is written at once. It returns `true` when written or queued,
+and `false` when there is no terminal: in a script, `lesh -c` and `lesh
+--check` it does nothing.
+
+Two events go with it (see `lesh.on`). `term_caps` runs once, when DA1 closes
+the probe; a handler subscribed after that runs at the next turn of the prompt,
+alone. Its argument is `lesh.term.caps` itself. `color_scheme` runs when the
+terminal reports a switch between light and dark. While at least one
+`color_scheme` handler is subscribed, lesh turns on mode 2031 at each prompt
+(`CSI ? 2031 h`) and turns it off before every command, with the other modes.
+With no handler the mode is never written. A report of the scheme the
+terminal already reported is not a switch and runs nothing. The handler's
+`ev.scheme` is `"dark"` or `"light"`.
+
+```lua
+lesh.on('term_caps', function(caps)
+  if caps.host == 'kitty' then lesh.terminal.cursor = true end
+end)
+lesh.on('color_scheme', function(ev)
+  lesh.var.LESH_COLOR_COMMAND = ev.scheme == 'light' and 'blue' or 'cyan'
+end)
+lesh.term.osc(9, 'build finished')   -- a notification, where the terminal shows them
+```
 
 ## `lesh.sound` — simple tones
 
@@ -1351,6 +1415,8 @@ file that raises.
 | `precmd` | after it finishes, before the prompt | command | `{ status, duration_ms }` |
 | `chpwd` | after the working directory changes | command | `{ old, new }` |
 | `exit` | before the shell tears down | command | `{ status }` |
+| `term_caps` | once, when the terminal answers the probe; at the next prompt turn for a handler subscribed later | prompt | `lesh.term.caps` itself |
+| `color_scheme` | the terminal switched between light and dark (mode 2031, on only while a handler exists) | prompt | `{ scheme }`, `"dark"` or `"light"` |
 
 Each handler gets one event table, made when it subscribes and refreshed in
 place for every call, so keep a field's value rather than the table. Handlers
@@ -1359,6 +1425,13 @@ default, the host's stack with `LESH_EXECUTION=inline`. `lesh.run` in a handler
 waits there, as a command would. `precmd` also runs before the first prompt,
 with status 0 and no time; `chpwd` fires once per line that moved the directory,
 not for the one the shell starts in.
+
+The two `prompt` events run while the line editor is on the screen, at the end
+of a turn of the loop and before that turn's redraw, so a colour or setting a
+handler changes is drawn at once. They run on the host's stack: `lesh.run` in
+one holds the prompt until the program ends. `$?` is the same after them as
+before. Anything a handler prints lands over the prompt, so change state and
+leave the drawing to the editor (or use `lesh.term.osc`).
 
 The same events, except `exit`, exist as shell functions: `preexec` (with the
 line as `$1`, `$2` and `$3`), `precmd` and `chpwd`, zsh's names, each followed

@@ -4,10 +4,13 @@
 
 #include "ui/loop.h"
 
+#include "lua/callbacks.h"
 #include "lua/key_bindings.h"
 #include "lua/run.h"
 #include "lua/runtime.h"
+#include "runtime/abi.h"
 #include "runtime/shell_state.h"
+#include "leshtl/decimal.h"
 #include "substrate/log.h"
 
 #include <csignal>
@@ -89,6 +92,65 @@ void event_loop::owe_lua_resumes() {
 		_lua_resume_action = leshper::intern_timer_action(*_registry, lua::kResumeAction);
 	for (; _lua_resumes_owed > 0; --_lua_resumes_owed)
 		_events.push_back(leshper::timer_fired{0, _lua_resume_action});
+}
+
+// --- lesh.term (#410) ----------------------------------------------------------
+
+void event_loop::hook_subscribed(std::uint32_t event, std::size_t seq) noexcept {
+	// ALREADY ANSWERED: a late `term_caps` handler is not left waiting for an
+	// answer that has come and gone. It gets it at the end of this turn, or of
+	// the first one at the prompt - it alone, as `lesh.lazy`'s late handlers do.
+	if (event == LESH_HOOK_TERM_CAPS && _caps.answered)
+		_term_caps_late = std::min(_term_caps_late, seq);
+	// The first `color_scheme` handler turns 2031 on now, not at the next
+	// prompt; written at once only while the editor owns the terminal.
+	if (event == LESH_HOOK_COLOR_SCHEME && _options.manage_terminal)
+		(void)_terminal.set_mode(terminal_mode::color_scheme_reports, true);
+}
+
+void event_loop::deliver_terminal_events() {
+	const bool answered = std::exchange(_term_caps_owed, false);
+	const std::size_t late = std::exchange(_term_caps_late, kNoLateHandler);
+	const bool scheme = std::exchange(_color_scheme_owed, false);
+	if (_shell == nullptr)
+		return;
+	if (answered) {
+		_shell->terminal_event(LESH_HOOK_TERM_CAPS, 0);
+	} else if (late != kNoLateHandler && _lua != nullptr && _lua->shell_callbacks() != nullptr) {
+		lesh_hook_event ev{};
+		ev.event = LESH_HOOK_TERM_CAPS;
+		const int kept = _lua->shell().last_status();
+		_lua->shell_callbacks()->deliver_since(late, ev);
+		_lua->shell().set_last_status(kept);
+	}
+	if (scheme && _caps.color_scheme != 0)
+		_shell->terminal_event(LESH_HOOK_COLOR_SCHEME, _caps.color_scheme);
+	// What a handler changed - a theme, a setting - is drawn by this turn's
+	// render.
+	_needs_render = true;
+}
+
+bool event_loop::write_osc(std::uint32_t n, std::string_view text) {
+	if (_fds.output < 0 || _exiting)
+		return false;
+	// AT THE PROMPT the frame is on the screen and its bytes are the loop's:
+	// the sequence rides the next frame's write, inside its synchronized
+	// update, so it can never land between two halves of a frame.
+	const bool framed = _phase == phase::editing;
+	tl::small_string now;
+	tl::small_string& into = framed ? _osc_owed : now;
+	into.append(std::string_view{"\x1b]"});
+	into.append(tl::decimal{static_cast<unsigned long long>(n)}.view());
+	into.push_back(';');
+	into.append(text);
+	into.append(std::string_view{"\x1b\\"});
+	if (framed) {
+		_needs_render = true;
+		return true;
+	}
+	// A COMMAND, A HOOK OR THE BOUNDARY has the screen: no frame to keep
+	// whole, so the bytes go now.
+	return write_all(_fds.output, now);
 }
 
 bool event_loop::interrupt_lua_runs() {

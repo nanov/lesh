@@ -116,8 +116,8 @@ start, against 1.55 ms for the same settings in `.leshrc`
 (`tools/lua_vs_rc_bench.py`, #276).
 
 **Nothing subscribed costs nothing.** The shell checks a flag before it builds
-an event for `precmd`, `preexec`, `chpwd` or `exit`, and enters Lua only when a
-handler exists. `lesh.*` submodules are built the first time you touch them. A
+an event for `precmd`, `preexec`, `chpwd`, `exit`, `term_caps` or
+`color_scheme`, and enters Lua only when a handler exists. `lesh.*` submodules are built the first time you touch them. A
 plugin can wait for its first key, command or event before it loads at all
 (`lesh.lazy`).
 

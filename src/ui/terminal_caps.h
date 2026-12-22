@@ -45,6 +45,10 @@ struct terminal_caps {
 	capability clipboard = capability::unknown;            // DA1 attribute 52 (OSC 52)
 	// The host draws 24-bit colour whatever COLORTERM says.
 	bool truecolor = false;
+	// The scheme the terminal last reported (DSR 997, while mode 2031 is on):
+	// 0 not reported, 1 dark, 2 light. Set by the loop as reports arrive, not
+	// by `absorb`, so the loop sees each change once.
+	std::uint8_t color_scheme = 0;
 
 	[[nodiscard]] std::string_view version_text() const noexcept {
 		return std::string_view{version, version_size};

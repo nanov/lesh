@@ -1202,6 +1202,16 @@ private:
 			       || !_loop->_options.manage_terminal || !_loop->_terminal.is_terminal();
 		}
 		void binding_suspended() noexcept override { _loop->_lua_requested = true; }
+		// `lesh.term` (#410): the probe's answer, live, and the loop's writer.
+		[[nodiscard]] const ui::terminal_caps* terminal_caps() const noexcept override {
+			return &_loop->_caps;
+		}
+		bool write_osc(std::uint32_t n, std::string_view text) override {
+			return _loop->write_osc(n, text);
+		}
+		void hook_subscribed(std::uint32_t event, std::size_t seq) noexcept override {
+			_loop->hook_subscribed(event, seq);
+		}
 
 	private:
 		event_loop* _loop;
@@ -1231,6 +1241,19 @@ private:
 	// what is left of the bound; and Ctrl-C, which the protocol delivers as a key
 	// where the driver used to make it a signal, made a signal again.
 	void note_terminal_reports(unsigned reports) noexcept;
+	// THE TERMINAL'S EVENTS (#410). `term_caps` is owed once when DA1 closes
+	// the probe, and to a handler subscribed after that (from its `seq` on);
+	// `color_scheme` on each DSR 997 that changed the scheme. Delivered at the
+	// end of a turn at the prompt, before its render, so what a handler
+	// changes is drawn by that render.
+	void hook_subscribed(std::uint32_t event, std::size_t seq) noexcept;
+	[[nodiscard]] bool terminal_events_owed() const noexcept {
+		return _term_caps_owed || _color_scheme_owed || _term_caps_late != kNoLateHandler;
+	}
+	void deliver_terminal_events();
+	// `lesh.term.osc` (#410): with the next frame at the prompt, at once
+	// otherwise.
+	bool write_osc(std::uint32_t n, std::string_view text);
 	void settle_keyboard_query();
 	void interrupt_from_keys(tl::vector<leshper::event>& events, std::size_t from) noexcept;
 	void drain_signal_topic(turn_result& result);
@@ -1678,6 +1701,13 @@ private:
 	ui::terminal_caps _caps;
 	int _command_status = 0;
 	tl::small_string _integration_owed;
+	// `lesh.term.osc`'s bytes, for the next frame's write (#410). Not cleared
+	// at a read entry, as `_integration_owed` is: they were asked for.
+	tl::small_string _osc_owed;
+	static constexpr std::size_t kNoLateHandler = static_cast<std::size_t>(-1);
+	bool _term_caps_owed = false;
+	bool _color_scheme_owed = false;
+	std::size_t _term_caps_late = kNoLateHandler;
 	tl::small_string _accept_bytes;
 	tl::small_string _hostname;
 	tl::small_string _aid;
