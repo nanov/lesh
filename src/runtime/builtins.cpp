@@ -19,6 +19,7 @@
 #include <charconv>
 #include <cerrno>
 #include <cstdlib>
+#include <fcntl.h>
 #include <poll.h>
 #include <cstdint>
 #include <csignal>
@@ -4751,6 +4752,13 @@ builtin_lookup find_builtin(const shell_state& state, std::string_view name) noe
 	return found;
 }
 
+bool extension_is_reader(const shell_state& state, std::string_view name) noexcept {
+	if (find_core(state, name) != nullptr)
+		return false;
+	const extension_builtin* const one = find_extension(state, name);
+	return one != nullptr && one->reader && one->abi_fn == nullptr;
+}
+
 builtin_kind classify_builtin(const shell_state& state, std::string_view name) noexcept {
 	// The CORE first, always: `set_extension_builtins` has already refused any
 	// name that could reach this line twice, so the order is a statement rather
@@ -4836,13 +4844,167 @@ void discard_unwritten_output() noexcept {
 // rebuilds the table and frees the row and its name. What the failure path
 // needs is copied first; the name it reports is `argv[0]`, the word the row was
 // found by, which the caller owns for the whole call.
+// FD 1, CAUGHT FOR A CAPTURE (#433 item 3). Inside a `$( )` the shell runs in
+// itself, a C builtin's fd 1 is the shell's - a terminal, say - and not where
+// the substitution's output goes. Around the call fd 1 is an UNLINKED
+// TEMPORARY FILE: not a pipe, which a builtin writing more than 64 KiB would
+// fill with nobody reading it, the reader being this thread. What the builtin
+// asks the kernel then agrees with the context - not a terminal, as in a fork -
+// and what it writes there, by write(2), printf or a child it runs, is
+// appended to the capture when it returns: after whatever it wrote through
+// `ctx->write`, which went to the capture at once. The saved fd 1 sits at 10
+// or above, close-on-exec.
+//
+// The limits, documented in abi.h: a builtin that keeps fd 1, or writes from
+// a thread of its own after returning, writes where fd 1 was.
+//
+// THE FILE IS KEPT for the next call, emptied: making one is a create and an
+// unlink in $TMPDIR, most of what the call would cost (a Lua command in a
+// `$( )`: 136 us made fresh each time, against 35 at the top level). It is
+// taken again only by the process that made it - a forked child would share
+// its offset and its bytes - when no call is using it, and only while the
+// descriptor is still that file, which a script's `exec 12>x` could replace.
+struct kept_fd1 {
+	int fd = -1;
+	pid_t owner = 0;
+	dev_t dev = 0;
+	ino_t ino = 0;
+	bool busy = false;
+};
+kept_fd1 g_kept_fd1;
+
+class fd1_capture {
+public:
+	// False, having reported, when no file could be made; fd 1 is untouched.
+	bool begin(shell_state& state) {
+		_file = take_kept();
+		if (_file < 0)
+			_file = make_file(state);
+		if (_file < 0)
+			return false;
+		_saved = ::fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 10);
+		// The shell's own stdio first: nothing it holds is the builtin's.
+		std::fflush(stdout);
+		if (_saved < 0 || ::dup2(_file, STDOUT_FILENO) < 0) {
+			report("fd 1: %s", std::strerror(errno));
+			end(nullptr);
+			return false;
+		}
+		return true;
+	}
+
+private:
+	int take_kept() noexcept {
+		kept_fd1& k = g_kept_fd1;
+		if (k.fd < 0 || k.busy)
+			return -1;
+		struct stat st{};
+		if (k.owner != ::getpid() || ::fstat(k.fd, &st) != 0 || st.st_dev != k.dev || st.st_ino != k.ino ||
+		    st.st_nlink != 0) {
+			k.fd = -1;  // not ours to close any more
+			return -1;
+		}
+		k.busy = true;
+		_kept = true;
+		return k.fd;
+	}
+
+	int make_file(shell_state& state) {
+		std::string_view dir;
+		if (!state.lookup("TMPDIR", dir) || dir.empty())
+			dir = "/tmp";
+		constexpr std::string_view kName = "/lesh-out.XXXXXX";
+		tl::string path;
+		path.reserve(dir.size() + kName.size() + 1);
+		path.append(dir);
+		path.append(kName);
+		const int made = ::mkstemp(path.data());
+		if (made < 0) {
+			report("%s: %s", path.c_str(), std::strerror(errno));
+			return false;
+		}
+		(void)::unlink(path.c_str());
+		const int file = ::fcntl(made, F_DUPFD_CLOEXEC, 10);
+		::close(made);
+		if (file < 0) {
+			report("fd 1: %s", std::strerror(errno));
+			return -1;
+		}
+		kept_fd1& k = g_kept_fd1;
+		struct stat st{};
+		if (k.fd < 0 && ::fstat(file, &st) == 0) {
+			k = {file, ::getpid(), st.st_dev, st.st_ino, true};
+			_kept = true;
+		}
+		return file;
+	}
+
+public:
+	// Puts fd 1 back and appends what landed in the file to `sink`.
+	void end(tl::string* sink) noexcept {
+		if (_saved >= 0) {
+			// What the builtin left in stdio is its own, and is fd 1's.
+			std::fflush(stdout);
+			(void)::dup2(_saved, STDOUT_FILENO);
+			::close(_saved);
+			_saved = -1;
+		}
+		if (_file < 0)
+			return;
+		if (sink != nullptr) {
+			char buffer[16384];
+			off_t at = 0;
+			for (;;) {
+				const ssize_t got = ::pread(_file, buffer, sizeof buffer, at);
+				if (got < 0 && errno == EINTR)
+					continue;
+				if (got <= 0)
+					break;
+				sink->append(std::string_view{buffer, static_cast<size_t>(got)});
+				at += got;
+			}
+		}
+		if (_kept && ::ftruncate(_file, 0) == 0) {
+			g_kept_fd1.busy = false;
+		} else {
+			if (_kept)
+				g_kept_fd1.fd = -1;
+			::close(_file);
+		}
+		_file = -1;
+		_kept = false;
+	}
+
+private:
+	int _file = -1;
+	int _saved = -1;
+	bool _kept = false;
+};
+
+// How many extension builtins are running, outermost first: a nested one (a
+// Lua command's `lesh.cmd('ls')`) keeps the outer's context to give back.
+uint32_t g_extension_depth = 0;
+
 [[nodiscard]] builtin_result run_extension(shell_state& state, const extension_builtin& one,
                                            char** argv) {
-	// Lua's state and a C module's are their own: a layer cannot take back
-	// what this call does to them (#331): the lazy fork's child runs it.
-	if (state.note_unscoped(shell_state::unscoped::extension))
-		return {0};
+	// IN THE LAYER, NOT A FORK (#433). Lua's state and a C module's are their
+	// own and live as long as the shell (#331 decision 2): a `$( )` run in
+	// this process runs the builtin there, its output going through the
+	// context's writer into the capture, and what it does to the SHELL goes
+	// through shell_state, which the layer puts back. The call cannot be
+	// forked out of - its frames are on this stack - so nothing it runs may
+	// fork lazily from a layer open at its start (raise_lazy_floor).
 	const int write_failure = one.write_failure;
+	// A nested call refreshes the struct its caller is holding: the caller's
+	// facts are kept, and given back when it returns. Only a nested call pays.
+	const bool nested = g_extension_depth != 0;
+	builtin_context outer_context;
+	const uint64_t refreshes = state.builtin_context_refreshes();
+	if (nested) [[unlikely]]
+		outer_context = state.builtin_context_for_call();
+	const builtin_context& ctx = state.builtin_context_for_call();
+	const uint32_t floor = state.raise_lazy_floor();
+	++g_extension_depth;
 	const bool trap_pending = g_pending[SIGPIPE] != 0;
 	// AN EXTENSION BUILTIN MAY RUN ANOTHER (#318): a `lesh.lazy` placeholder runs
 	// the function its module defined, and that function's `cat` is a builtin too.
@@ -4857,9 +5019,27 @@ void discard_unwritten_output() noexcept {
 	g_pipe_caught = 0;
 	g_pipe_owned = 1;
 
-	builtin_result out = one.abi_fn != nullptr
-		? builtin_result{one.abi_fn(abi_handle(state), argv, one.userdata)}
-		: one.fn(state, argv);
+	builtin_result out;
+	if (one.abi_fn != nullptr) {
+		// A C builtin may write fd 1 directly: inside a capture fd 1 is a file
+		// whose bytes join the capture after the call.
+		tl::string* const sink = ctx.capture;
+		fd1_capture caught;
+		const bool catching = sink != nullptr && caught.begin(state);
+		if (sink != nullptr && !catching) {
+			out = {1};
+		} else {
+			out = {one.abi_fn(&ctx, argv, one.userdata)};
+			if (catching)
+				caught.end(sink);
+		}
+	} else {
+		out = one.fn(state, ctx, argv);
+	}
+	--g_extension_depth;
+	state.restore_lazy_floor(floor);
+	if (nested && state.builtin_context_refreshes() != refreshes) [[unlikely]]
+		state.restore_builtin_context(outer_context);
 
 	bool broke = g_noted;
 	const char* words = g_noted_words;

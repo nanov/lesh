@@ -1010,14 +1010,30 @@ protected:
 // it carries the C function and its userdata instead, and the seam calls that.
 // Lua's builtins are such rows, all with the same trampoline, which tells them
 // apart by `argv[0]`.
+//
+// EVERY ONE IS HANDED THE BUILTIN CONTEXT (#433, builtin_context.h): what its
+// streams are and where its stdout goes - the capture's string inside a `$( )`
+// the shell runs in itself - so it asks the shell, not the kernel, and writes
+// where the shell's own builtins write. The shell prepares it; the call passes
+// a reference.
 struct extension_builtin {
 	std::string_view name;
-	builtin_result (*fn)(shell_state&, char**);
+	builtin_result (*fn)(shell_state&, const builtin_context&, char**);
 	void (*usage)(const args::sink& out) = nullptr;
 	int write_failure = 1;
 	lesh_builtin_fn abi_fn = nullptr;
 	void* userdata = nullptr;
+	// A READER (#433): it changes nothing in the shell - no variable, no
+	// directory, no Lua state - and only reads its operands and stdin and
+	// writes stdout. `cat`, `head`, `tail` and `ls`. Such a builtin may run in
+	// the shell as a pipeline's FIRST stage, streaming into the pipe while the
+	// later stages run (run_pipeline_without_fork): a fork would have scoped
+	// nothing it does. Never set for a row registered through the ABI.
+	bool reader = false;
 };
+
+// Whether `name` is a visible extension builtin whose row says `reader`.
+[[nodiscard]] bool extension_is_reader(const shell_state& state, std::string_view name) noexcept;
 
 // A LESHNICI BUILTIN'S OUTPUT FOUND ITS READER GONE (#233). Each one ends the
 // way the external it replaces ends, seen from the shell - status 141 and not a

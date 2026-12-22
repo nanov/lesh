@@ -5,6 +5,7 @@
 #include "lua/jobs.h"
 #include "lua/key_bindings.h"
 #include "lua/reload.h"
+#include "lua/stdlib.h"
 #include "runtime/abi.h"
 
 extern "C" {
@@ -456,11 +457,22 @@ void callbacks::push_argv(char** argv) {
 	_argv_lengths[depth] = n;
 }
 
-std::int32_t callbacks::on_builtin(lesh_shell*, char** argv, void* self_) {
+std::int32_t callbacks::on_builtin(const lesh_builtin_context* ctx, char** argv, void* self_) {
 	callbacks& self = *static_cast<callbacks*>(self_);
 	lua_State* const L = self._lane;
 	if (argv == nullptr || argv[0] == nullptr)
 		return 2;
+	// THE CALL'S CONTEXT (#433): what `lesh.in_subshell()` reads, and inside
+	// an in-process `$( )` where `print` and `io.write` go - the capture.
+	const lesh_builtin_context* const outer_context = self._context;
+	self._context = ctx;
+	const stdout_route route{ctx != nullptr && ctx->stdout_kind == LESH_STREAM_CAPTURE ? ctx
+	                                                                                    : nullptr};
+	struct context_back {
+		callbacks& self;
+		const lesh_builtin_context* outer;
+		~context_back() { self._context = outer; }
+	} const back{self, outer_context};
 	const int base = lua_gettop(L);
 	// THE ONE TRAMPOLINE, dispatching on the name it was called by.
 	lua_rawgeti(L, LUA_REGISTRYINDEX, self._builtins_ref);

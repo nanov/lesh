@@ -40,6 +40,7 @@
 struct lua_State;
 typedef struct lesh_shell lesh_shell;
 typedef struct lesh_hook_event lesh_hook_event;
+typedef struct lesh_builtin_context lesh_builtin_context;
 
 namespace lesh::lua {
 
@@ -121,6 +122,9 @@ public:
 	void deliver_since(std::size_t mark, const lesh_hook_event& event);
 	// Whether a Lua builtin of that name is registered.
 	[[nodiscard]] bool has_builtin(std::string_view name) const noexcept;
+	// The running Lua builtin's context (#433), or null outside one:
+	// `lesh.in_subshell()` reads it.
+	[[nodiscard]] const lesh_builtin_context* builtin_context() const noexcept { return _context; }
 
 	// `lesh.api.builtin_register(name, fn, file, line)`. `generation` names
 	// this registration for the handle (#316): a later one of the name moves it.
@@ -153,7 +157,7 @@ public:
 
 private:
 	static void on_event(lesh_shell* shell, const lesh_hook_event* event, void* record);
-	static std::int32_t on_builtin(lesh_shell* shell, char** argv, void* self);
+	static std::int32_t on_builtin(const lesh_builtin_context* ctx, char** argv, void* self);
 	static std::int32_t on_render(lesh_prompt_context* context, void* record);
 
 	void report(std::string_view message);
@@ -171,6 +175,8 @@ private:
 	int _argv_tables_ref = -2;
 	tl::vector<std::uint32_t> _argv_lengths;
 	std::uint32_t _builtin_depth = 0;
+	// The running Lua builtin's context (#433), null outside one.
+	const lesh_builtin_context* _context = nullptr;
 	lesh_shell* _shell;
 	jobs* _jobs = nullptr;
 	completion_providers* _providers = nullptr;

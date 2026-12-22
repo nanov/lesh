@@ -23,7 +23,8 @@
 
 namespace lesh::leshnici {
 
-[[nodiscard]] runtime::builtin_result builtin_z(runtime::shell_state& state, char** argv);
+[[nodiscard]] runtime::builtin_result builtin_z(runtime::shell_state& state, const runtime::builtin_context& ctx,
+                                                 char** argv);
 // `help z`.
 void usage_z(const args::sink& out);
 
@@ -34,7 +35,8 @@ void usage_z(const args::sink& out);
 // Ctrl-C answer 1 and leave the directory as it was. Without a store, or with
 // no terminal to draw on - a script, a `$( )`, a pipeline stage - it says so
 // and answers 1.
-[[nodiscard]] runtime::builtin_result builtin_zi(runtime::shell_state& state, char** argv);
+[[nodiscard]] runtime::builtin_result builtin_zi(runtime::shell_state& state, const runtime::builtin_context& ctx,
+                                                  char** argv);
 void usage_zi(const args::sink& out);
 
 } // namespace lesh::leshnici

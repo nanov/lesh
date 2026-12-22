@@ -182,12 +182,144 @@ int32_t lesh_hook_event_name(size_t index, char* out, size_t capacity, size_t* l
 
 /* --- builtins (#260) ------------------------------------------------------ */
 
+/* WHAT A BUILTIN IS RUN IN (#433): the facts about its streams, the terminal
+ * and the shell that it would otherwise ask the kernel and the shell for one
+ * by one - and, inside a `$( )` the shell runs in its own process, would get
+ * wrong from the kernel, because fd 1 is not where its output goes.
+ *
+ * PREPARED, NOT BUILT PER CALL. The shell keeps one, refreshes it only when
+ * something it describes changed (a redirection of fd 0, 1 or 2, a capture
+ * entered or left, one of the variables below written, an option, a resize),
+ * and hands every builtin a pointer to it.
+ *
+ * READ-ONLY AND ADVISORY. A plugin may still call isatty, ioctl or write
+ * itself: inside a capture the shell points fd 1 at an unlinked temporary file
+ * for the length of the call and appends what lands there after it, so what
+ * the kernel answers agrees with `stdout_kind` (not a terminal) and what is
+ * written to fd 1 directly reaches the capture - after whatever went through
+ * `write`. Nothing changes the shell through this struct; writes go through
+ * the verbs above.
+ *
+ * STRINGS ARE BORROWED VIEWS (pointer and length, not NUL-terminated), valid
+ * for the call - and only until the builtin itself writes the variable a view
+ * comes from (`cwd` is `$PWD`, `home` `$HOME`, `term` `$TERM`).
+ *
+ * GROWTH. `size` is `sizeof` the struct the shell filled and `version` its
+ * layout's number; new fields are only ever APPENDED, so a plugin built
+ * against a later header checks `size` before it reads a field past the end
+ * of an older one. The C ABI is not released yet (#433): until it is, a field
+ * may still move. */
+
+/* What a stream is. */
+#define LESH_STREAM_CLOSED 0u   /* not open */
+#define LESH_STREAM_TERMINAL 1u /* a terminal */
+#define LESH_STREAM_PIPE 2u     /* a pipe, a FIFO or a socket */
+#define LESH_STREAM_FILE 3u     /* a regular file, or /dev/null and other devices */
+#define LESH_STREAM_CAPTURE 4u  /* stdout only: a `$( )` the shell runs in itself */
+
+/* The emulation in force (`emulate`), lesh's preset by default. */
+#define LESH_EMULATION_ZSH 0u
+#define LESH_EMULATION_SH 1u
+#define LESH_EMULATION_KSH 2u
+#define LESH_EMULATION_CSH 3u
+#define LESH_EMULATION_BASH 4u
+#define LESH_EMULATION_LESH 5u
+
+/* How many colours the terminal takes, from TERM and COLORTERM. */
+#define LESH_COLOR_DEPTH_NONE 0u
+#define LESH_COLOR_DEPTH_16 1u
+#define LESH_COLOR_DEPTH_256 2u
+#define LESH_COLOR_DEPTH_TRUECOLOR 3u
+
+/* The terminal emulator, from the environment the shell was started in. */
+#define LESH_HOST_UNKNOWN 0u
+#define LESH_HOST_REX 1u
+#define LESH_HOST_GHOSTTY 2u
+#define LESH_HOST_KITTY 3u
+#define LESH_HOST_OTHER 4u
+
+/* The layout's number; see `size` and `version`. */
+#define LESH_BUILTIN_CONTEXT_VERSION 1u
+
+typedef struct lesh_builtin_context lesh_builtin_context;
+struct lesh_builtin_context {
+	uint32_t size;    /* sizeof the struct the shell filled */
+	uint32_t version; /* LESH_BUILTIN_CONTEXT_VERSION the shell was built with */
+
+	/* --- the streams ---------------------------------------------------- */
+	uint8_t stdin_kind;  /* LESH_STREAM_* */
+	uint8_t stdout_kind; /* LESH_STREAM_*; CAPTURE inside a `$( )` run in-process */
+	uint8_t stderr_kind; /* LESH_STREAM_* */
+	/* Colour on stdout: a terminal, NO_COLOR unset, TERM not `dumb` - or
+	 * CLICOLOR and CLICOLOR_FORCE both set, whatever stdout is. A builtin with a
+	 * `--color` option of its own still decides for itself. */
+	uint8_t color_allowed;
+	uint8_t color_depth; /* LESH_COLOR_DEPTH_*: what the terminal takes */
+	uint8_t utf8;        /* LC_ALL, else LC_CTYPE, else LANG names UTF-8 (or all unset) */
+	uint8_t host;        /* LESH_HOST_* */
+	uint8_t reserved0;
+	uint16_t columns; /* stdout's terminal; 0 when stdout is not a terminal */
+	uint16_t rows;
+
+	/* --- the shell -------------------------------------------------------- */
+	uint8_t interactive;     /* `$-` holds `i` (subshells keep it, as in zsh) */
+	uint8_t emulation;       /* LESH_EMULATION_* */
+	uint8_t in_layer;        /* a subshell run in this process (#331) */
+	uint8_t in_capture;      /* inside a `$( )` run in this process */
+	uint8_t owns_terminal;   /* this shell manages a terminal (foreground jobs) */
+	uint8_t has_line_editor; /* an interactive line editor is attached */
+	uint8_t privileged;      /* effective uid 0 */
+	uint8_t in_subshell;     /* any subshell: one in this process, or a forked child */
+	uint32_t layer_depth; /* how many such subshells are open */
+	int32_t pid;          /* the process the builtin runs in (not `$$`) */
+	int32_t ppid;
+	int32_t shlvl; /* `$SHLVL`, 0 when unset */
+
+	/* --- the place ------------------------------------------------------- */
+	const char* cwd; /* the logical working directory, `$PWD` */
+	size_t cwd_len;
+	const char* home; /* `$HOME`; NULL when unset */
+	size_t home_len;
+	const char* term; /* `$TERM`; NULL when unset */
+	size_t term_len;
+
+	/* --- calls back ------------------------------------------------------ */
+	/* Writes to `fd` 1 or 2 where the shell's standard output or error goes:
+	 * into the capture inside an in-process `$( )` (at once - what the
+	 * builtin writes to fd 1 directly follows when it returns), and otherwise
+	 * to the descriptor itself, after whatever stdio holds for it. 0, or -1
+	 * with errno (EPIPE when the reader is gone). */
+	int32_t (*write)(const lesh_builtin_context* ctx, int32_t fd, const char* data, size_t len);
+	/* A shell variable (the layer's current value), borrowed until the next
+	 * write of it. LESH_ERR_NOTFOUND when unset. */
+	int32_t (*getvar)(const lesh_builtin_context* ctx, const char* name, size_t name_len,
+	                  const char** value_out, size_t* value_len_out);
+	/* An option by any name `setopt` takes: 1 on, 0 off, LESH_ERR_NOTFOUND. */
+	int32_t (*option)(const lesh_builtin_context* ctx, const char* name, size_t name_len);
+	/* 1 when a keyboard interrupt (SIGINT) is pending: a long loop asks and
+	 * stops, returning 130. One load. */
+	int32_t (*interrupted)(const lesh_builtin_context* ctx);
+	/* The monotonic clock in milliseconds, and the virtual tick (#424), which
+	 * is that divided by 10. */
+	uint64_t (*now_ms)(const lesh_builtin_context* ctx);
+	uint64_t (*tick)(const lesh_builtin_context* ctx);
+	/* The PHYSICAL working directory (getcwd), copied out as the getters
+	 * above copy: computed when asked, never before. */
+	int32_t (*physical_cwd)(const lesh_builtin_context* ctx, char* out, size_t capacity,
+	                        size_t* length_out);
+	/* The columns `text` takes on a terminal, grapheme by grapheme (#235): the
+	 * width the line editor lays text out by. */
+	size_t (*text_width)(const lesh_builtin_context* ctx, const char* text, size_t len);
+	/* The shell, for the verbs above. */
+	lesh_shell* shell;
+};
+
 /* A builtin's body. `argv` is NULL-terminated and `argv[0]` is the name it was
- * called by, so one function may serve several names. It writes to file
- * descriptors 1 and 2 (or stdio's stdout and stderr, which the shell flushes
- * after it), so its output follows every redirection, pipeline and `$( )`.
- * The return value is the exit status. */
-typedef int32_t (*lesh_builtin_fn)(lesh_shell* shell, char** argv, void* userdata);
+ * called by, so one function may serve several names. It writes through
+ * `ctx->write`, or to file descriptors 1 and 2 (or stdio's stdout and stderr,
+ * which the shell flushes after it), so its output follows every redirection,
+ * pipeline and `$( )`. The return value is the exit status. */
+typedef int32_t (*lesh_builtin_fn)(const lesh_builtin_context* ctx, char** argv, void* userdata);
 
 /* Adds a builtin to the extension table `set -o leshnici` makes visible,
  * BESIDE the shipped ones: a name the shipped set already has is replaced, and

@@ -50,7 +50,9 @@ namespace lesh::leshnici::coreutils {
 // (`-p -F -i -s -k -q`). The order is `strcoll_l` on a `locale_t` the substrate
 // resolves from `LC_ALL`/`LC_COLLATE`/`LC_CTYPE`/`LANG` (#218), which is what
 // `/bin/ls` sorts by; the shell itself still never calls `setlocale`.
-[[nodiscard]] runtime::builtin_result builtin_ls(runtime::shell_state& state, char** argv);
+[[nodiscard]] runtime::builtin_result builtin_ls(runtime::shell_state& state,
+                                                   const runtime::builtin_context& ctx,
+                                                   char** argv);
 // `help ls`: `args::write_usage` over the table above, beside it in ls.cpp.
 void usage_ls(const args::sink& out);
 
@@ -77,7 +79,9 @@ extern template ls_flavor_probe probe_ls_g<g_flavor::bsd>(char** argv);
 // `cat [-AbeEnstTuv] [file...]`. coreutils' ten letters (#182); `-` is standard
 // input, and so is no operand. With none of them the bytes are copied whole,
 // which is the path a large file still takes.
-[[nodiscard]] runtime::builtin_result builtin_cat(runtime::shell_state& state, char** argv);
+[[nodiscard]] runtime::builtin_result builtin_cat(runtime::shell_state& state,
+                                                   const runtime::builtin_context& ctx,
+                                                   char** argv);
 // `help cat`: `args::write_usage` over the table above, beside it in cat.cpp.
 void usage_cat(const args::sink& out);
 
@@ -85,14 +89,18 @@ void usage_cat(const args::sink& out);
 // `-c`/`-n` says which unit the count is in; a `==> name <==` header before each
 // file when there is more than one operand, which is what POSIX specifies and
 // what `tail` below does too.
-[[nodiscard]] runtime::builtin_result builtin_head(runtime::shell_state& state, char** argv);
+[[nodiscard]] runtime::builtin_result builtin_head(runtime::shell_state& state,
+                                                   const runtime::builtin_context& ctx,
+                                                   char** argv);
 // `help head`: `args::write_usage` over the table above, beside it in head.cpp.
 void usage_head(const args::sink& out);
 
 // `tail [-c count] [-n count] [file...]`. The last ten lines by default; a count
 // spelled `+count` measures from the START instead - line or byte `count` to the
 // end of the input.
-[[nodiscard]] runtime::builtin_result builtin_tail(runtime::shell_state& state, char** argv);
+[[nodiscard]] runtime::builtin_result builtin_tail(runtime::shell_state& state,
+                                                   const runtime::builtin_context& ctx,
+                                                   char** argv);
 // `help tail`: `args::write_usage` over the table above, beside it in tail.cpp.
 void usage_tail(const args::sink& out);
 

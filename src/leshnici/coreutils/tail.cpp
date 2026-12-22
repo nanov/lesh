@@ -602,9 +602,12 @@ void record_open(followed& f, int fd, off_t size, const struct stat& st) noexcep
 // event mask - and a live pipe answers 0 to POLLRDBAND, full or not. A NAMED
 // FIFO answers nothing either way on macOS; there the next failed write is still
 // what ends the follow.
+//
+// ASKED OF THE BUILTIN CONTEXT (#433), not of fd 1: inside a `$( )` the shell
+// runs in itself the reader is the shell, which never goes, and fd 1 is not
+// the output at all.
 [[nodiscard]] bool output_is_monitored() noexcept {
-	struct stat out {};
-	return ::fstat(STDOUT_FILENO, &out) == 0 && S_ISFIFO(out.st_mode);
+	return g_output != nullptr && g_output->stdout_is_pipe();
 }
 
 [[nodiscard]] bool reader_gone() noexcept {
@@ -1062,7 +1065,7 @@ void recheck(followed& f, const follow_plan& plan) {
 	bool found_hyphen = false;
 	for (const followed& f : files)
 		found_hyphen = found_hyphen || names_stdin(f.name);
-	if (found_hyphen && ::isatty(STDIN_FILENO)) {
+	if (found_hyphen && g_output != nullptr && g_output->stdin_is_terminal()) {
 		struct stat in {};
 		const bool blocking_stdin = plan.pid == 0 && plan.mode == follow_mode::descriptor &&
 		                            files.size() == 1 && ::fstat(STDIN_FILENO, &in) == 0 &&
@@ -1164,7 +1167,9 @@ void recheck(followed& f, const follow_plan& plan) {
 // still the spellings fingers know. The header rule and the
 // keep-going-after-a-bad-operand rule are `head`'s, from the same helper, for the
 // same reason.
-runtime::builtin_result builtin_tail(runtime::shell_state& state, char** argv) {
+runtime::builtin_result builtin_tail(runtime::shell_state& state, const runtime::builtin_context& ctx,
+                                     char** argv) {
+	const output_scope output{ctx};
 	const auto parsed = args::parse(kTail, argv);
 	if (parsed.err)
 		return {runtime::report_option_error("tail", parsed.err)};

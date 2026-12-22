@@ -872,7 +872,7 @@ bool hooked_by_a_list(std::string_view name) {
 	       write_hooks::prompt_partner(name, partner) ||
 	       write_hooks::is_count_variable(name) || write_hooks::is_history_setting(name) ||
 	       write_hooks::is_editor_setting(name) || write_hooks::is_terminal_setting(name) ||
-	       write_hooks::is_ui_setting(name) ||
+	       write_hooks::is_ui_setting(name) || write_hooks::is_context_setting(name) ||
 	       write_hooks::special_tie(name, scalar, array) || name == "OPTIND" ||
 	       name == "PATH" || name == "FUNCNEST";
 }
@@ -887,12 +887,14 @@ TEST(WriteHooks, ThePrecheckAcceptsExactlyTheNamesTheHookListsHold) {
 	                                      "PS1", "PS2", "PS3", "PS4", "PROMPT", "PROMPT2",
 	                                      "PROMPT3", "PROMPT4", "RPS1", "RPS2", "RPROMPT", "RPROMPT2",
 	                                      "LESH_COLOR_KEYWORD", "LESH_COLOR_UI_FLOAT", "LESH_UI_CHROME",
-	                                      "LESH_POPUP_CHROME", "LESH_HISTORY_CHROME", "LESH_DIRS_CHROME"};
+	                                      "LESH_POPUP_CHROME", "LESH_HISTORY_CHROME", "LESH_DIRS_CHROME",
+	                                      "CLICOLOR", "CLICOLOR_FORCE", "LANG", "LC_ALL", "LC_CTYPE",
+	                                      "HOME", "PWD", "SHLVL"};
 	std::vector<std::string> candidates = hooked;
 	for (const std::string_view other :
-	     {"IFS", "HOME", "PWD", "OLDPWD", "PS0", "PS5", "LINENO", "RANDOM", "SECONDS",
-	      "HISTFILE", "CDPATH", "ENV", "MAIL", "OPTARG", "REPLY", "TERM", "LANG", "LC_ALL",
-	      "SHLVL", "_", "x", "i", "Path", "buffer", "Cursor", ""})
+	     {"IFS", "OLDPWD", "PS0", "PS5", "LINENO", "RANDOM", "SECONDS",
+	      "HISTFILE", "CDPATH", "ENV", "MAIL", "OPTARG", "REPLY", "TERM", "LC_COLLATE",
+	      "_", "x", "i", "Path", "buffer", "Cursor", ""})
 		candidates.emplace_back(other);
 	constexpr std::string_view kBytes = "ABCDEFGHIJKLMNOPQRSTUVWXYZ_abc0";
 	for (const std::string& name : hooked) {

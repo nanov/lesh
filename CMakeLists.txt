@@ -387,6 +387,7 @@ target_link_libraries(lesh_syntax PUBLIC lesh_substrate)
 # the substrate; never on legacy, never on the editor.
 add_library(lesh_runtime STATIC
 	src/runtime/abi.cpp
+	src/runtime/builtin_context.cpp
 	src/runtime/abi.h
 	src/runtime/arithmetic.cpp
 	src/runtime/arithmetic.h

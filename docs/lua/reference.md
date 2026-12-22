@@ -1383,9 +1383,20 @@ replaces the function. `argv[1]` is the builtin's name. The status is the
 number returned; `nil` or `true` is 0 and `false` is 1. An error is printed
 each time, with status 1. Output from `print` and `io.write` goes through the
 builtin's file descriptors and is flushed before it returns, so it works in
-redirections, pipelines and `$( )`. In a
-pipeline stage or `$( )` the builtin runs in a forked child, and what it changes
-in Lua does not reach the parent.
+redirections, pipelines and `$( )`.
+
+Inside `$( )` the builtin runs in the shell itself (#433), not in a forked
+child: `print`, `io.write` and `io.stdout:write` append to the substitution's
+output, and what the builtin does to the shell through `lesh.var`, `lesh.opt`,
+`lesh.cmd` and the other `lesh.*` calls is undone when the substitution ends,
+as a subshell's would be. What it changes in Lua itself (a global, a table, an
+upvalue) stays: the Lua state belongs to the shell, not to the subshell. In a
+pipeline stage the builtin still runs in a forked child, and nothing it
+changes in Lua reaches the parent. `lesh.in_subshell()` tells the two apart.
+
+| Name | Signature | Cost | Errors | Status |
+|---|---|---|---|---|
+| `in_subshell` | `lesh.in_subshell() -> boolean` | config; reads a field | none | available. True inside `( )`, `$( )` and a forked pipeline stage, whether the shell forked for it or not; false at the top level and in a hook. |
 
 ## `lesh.styles` — style values
 

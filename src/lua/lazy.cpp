@@ -496,7 +496,7 @@ std::int32_t lazy::on_key(lesh_editor* editor, const lesh_invocation* how, void*
 	return lesh_action_invoke(editor, target.c_str(), how);
 }
 
-std::int32_t lazy::on_command(lesh_shell*, char** argv, void* trigger) {
+std::int32_t lazy::on_command(const lesh_builtin_context*, char** argv, void* trigger) {
 	auto& c = *static_cast<command_trigger*>(trigger);
 	spec& s = *c.owner;
 	lazy& self = *s.self;

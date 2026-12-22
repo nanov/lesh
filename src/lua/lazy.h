@@ -47,6 +47,7 @@ typedef struct lesh_editor lesh_editor;
 typedef struct lesh_invocation lesh_invocation;
 typedef struct lesh_shell lesh_shell;
 typedef struct lesh_hook_event lesh_hook_event;
+typedef struct lesh_builtin_context lesh_builtin_context;
 
 namespace lesh::lua {
 
@@ -90,7 +91,7 @@ public:
 
 private:
 	static std::int32_t on_key(lesh_editor* editor, const lesh_invocation* how, void* trigger);
-	static std::int32_t on_command(lesh_shell* shell, char** argv, void* trigger);
+	static std::int32_t on_command(const lesh_builtin_context* ctx, char** argv, void* trigger);
 	static void on_event(lesh_shell* shell, const lesh_hook_event* event, void* trigger);
 
 	void load(spec& s);
