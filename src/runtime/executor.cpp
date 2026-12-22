@@ -2976,9 +2976,7 @@ int tree_walking_executor::run_command_list(const tree& t, node_index list,
 		// rather than running on to the next command in that body.
 		if (_state.opts().no_exec && !_state.interactive())
 			break;
-		const node_index item = t.child_of(self, i);
-		status = run_node(t, item);
-		note_element(t, item, status);
+		status = run_node(t, t.child_of(self, i));
 		if (may_start_process_subs && process_subs_since(process_subs_mark)) [[unlikely]]
 			finish_process_subs(process_subs_mark);
 		_pool.reset(mark);
@@ -3432,54 +3430,26 @@ int tree_walking_executor::run_node(const tree& t, node_index n) {
 	// asks - see shell_state::set_command_origin.
 	_state.set_command_origin(t, t.span_of(t[n]).offset);
 	switch (t[n].kind) {
-		case node_kind::simple_command: return run_simple_command(t, n);
+		case node_kind::simple_command: return noted(t, n, run_simple_command(t, n));
 		case node_kind::pipeline:       return run_pipeline(t, n);
 		case node_kind::negation:       return run_negation(t, n);
 		case node_kind::and_or:         return run_and_or(t, n);
 		case node_kind::compound_list: return run_compound_list(t, n);
-		case node_kind::if_clause:     return run_if(t, n);
-		case node_kind::while_loop:    return run_loop(t, n, /*until=*/false);
-		case node_kind::until_loop:    return run_loop(t, n, /*until=*/true);
-		case node_kind::for_loop:      return run_for(t, n);
-		case node_kind::arith_command: return run_arith_command(t, n);
-		case node_kind::for_arith:     return run_for_arith(t, n);
-		case node_kind::repeat_loop:   return run_repeat(t, n);
-		case node_kind::try_always:    return run_try_always(t, n);
-		case node_kind::case_clause:   return run_case(t, n);
-		case node_kind::conditional:   return run_conditional(t, n);
-		case node_kind::brace_group: {
-			// A brace group may carry redirections when it was produced by
-			// attach_trailing_redirects for `if ...; fi > file`. Applying them here
-			// covers both the written `{ ...; } > file` and the synthesised case.
-			//
-			// WITHOUT ONE THERE IS NOTHING TO FLUSH FOR (#324): the flushes keep
-			// bytes on the fd they were written for, and no fd changes here. Every
-			// command inside flushes what it wrote itself.
-			if (!has_redirections(t, n))
-				return run_node(t, t.child_of(t[n], 0));
-			// `done < <(cmd)` (#400): finished once the body is over.
-			const process_sub_scope process_subs{*this};
-			tl::arena_array<saved_fd> saved{_pool, 4};
-			flush_command_streams();
-			if (!apply_redirections(t, n, &saved)) {
-				restore_fds(saved);
-				// POSIX: a redirection error on a COMPOUND command does not exit a
-				// non-interactive shell, unlike one on a special builtin.
-				return redirection_error_status();
-			}
-			// run_node, not run_compound_list: a written brace group's child IS a
-			// compound_list, but a synthesised one wraps whatever construct carried
-			// the redirection. Calling run_compound_list directly iterated a for
-			// loop's WORDS as if they were commands.
-			const int status = run_node(t, t.child_of(t[n], 0));
-			flush_command_streams();
-			restore_fds(saved);
-			return status;
-		}
-		case node_kind::subshell:      return run_subshell(t, n);
-		case node_kind::function_definition: return run_function_definition(t, n);
+		case node_kind::if_clause: return noted(t, n, run_if(t, n));
+		case node_kind::while_loop: return noted(t, n, run_loop(t, n, /*until=*/false));
+		case node_kind::until_loop: return noted(t, n, run_loop(t, n, /*until=*/true));
+		case node_kind::for_loop: return noted(t, n, run_for(t, n));
+		case node_kind::arith_command: return noted(t, n, run_arith_command(t, n));
+		case node_kind::for_arith: return noted(t, n, run_for_arith(t, n));
+		case node_kind::repeat_loop: return noted(t, n, run_repeat(t, n));
+		case node_kind::try_always: return noted(t, n, run_try_always(t, n));
+		case node_kind::case_clause: return noted(t, n, run_case(t, n));
+		case node_kind::conditional: return noted(t, n, run_conditional(t, n));
+		case node_kind::brace_group: return noted(t, n, run_brace_group(t, n));
+		case node_kind::subshell: return noted(t, n, run_subshell(t, n));
+		case node_kind::function_definition: return noted(t, n, run_function_definition(t, n));
 		case node_kind::async_list:          return run_async(t, n);
-		case node_kind::timed_pipeline:      return run_timed(t, n);
+		case node_kind::timed_pipeline: return noted(t, n, run_timed(t, n));
 		case node_kind::coproc:              return run_coproc(t, n);
 		case node_kind::error:
 			report("syntax error near '%.*s'",
@@ -3488,6 +3458,36 @@ int tree_walking_executor::run_node(const tree& t, node_index n) {
 		default:
 			return 0;
 	}
+}
+
+int tree_walking_executor::run_brace_group(const tree& t, node_index n) {
+	// A brace group may carry redirections when it was produced by
+	// attach_trailing_redirects for `if ...; fi > file`. Applying them here
+	// covers both the written `{ ...; } > file` and the synthesised case.
+	//
+	// WITHOUT ONE THERE IS NOTHING TO FLUSH FOR (#324): the flushes keep
+	// bytes on the fd they were written for, and no fd changes here. Every
+	// command inside flushes what it wrote itself.
+	if ((t[n].flags & syntax::redirected) == 0)
+		return run_node(t, t.child_of(t[n], 0));
+	// `done < <(cmd)` (#400): finished once the body is over.
+	const process_sub_scope process_subs{*this};
+	tl::arena_array<saved_fd> saved{_pool, 4};
+	flush_command_streams();
+	if (!apply_redirections(t, n, &saved)) {
+		restore_fds(saved);
+		// POSIX: a redirection error on a COMPOUND command does not exit a
+		// non-interactive shell, unlike one on a special builtin.
+		return redirection_error_status();
+	}
+	// run_node, not run_compound_list: a written brace group's child IS a
+	// compound_list, but a synthesised one wraps whatever construct carried
+	// the redirection. Calling run_compound_list directly iterated a for
+	// loop's WORDS as if they were commands.
+	const int status = run_node(t, t.child_of(t[n], 0));
+	flush_command_streams();
+	restore_fds(saved);
+	return status;
 }
 
 // `! pipeline`. POSIX: status zero becomes one, anything non-zero becomes zero.
@@ -3546,7 +3546,6 @@ int tree_walking_executor::run_and_or(const tree& t, node_index n) {
 		const errexit_suppression quiet{*this};
 		status = run_node(t, leftmost);
 	}
-	note_element(t, leftmost, status);
 	for (size_t i = spine.size(); i-- > 0;) {
 		const node& self = t[spine[i]];
 		_state.set_last_status(status);
@@ -3583,7 +3582,6 @@ int tree_walking_executor::run_and_or(const tree& t, node_index n) {
 			const errexit_suppression quiet{*this};
 			status = run_node(t, t.child_of(self, 1));
 		}
-		note_element(t, t.child_of(self, 1), status);
 	}
 	return status;
 }
@@ -5135,7 +5133,14 @@ bool tree_walking_executor::try_run_function(const tree& t, tl::arena_array<char
 			named.fixed_line = traced_fixed_line(target);
 		const zsh_frame_guard frame{_state, named};
 		const argzero_guard zero{_state, argv[0]};
-		status = run_node(*target.tree, target.body);
+		// A `{ }` body without redirections is its list: what it would
+		// record in $pipestatus the call records over (#421).
+		const tree& body = *target.tree;
+		const node& outer = body[target.body];
+		status = outer.kind == node_kind::brace_group &&
+		                 (outer.flags & syntax::redirected) == 0 && outer.children_count != 0
+		             ? run_node(body, body.child_of(outer, 0))
+		             : run_node(body, target.body);
 	}
 	// Said where the caller is, as zsh says it.
 	if (local_loops && _hidden_loops > 0 &&
@@ -9969,117 +9974,6 @@ void tree_walking_executor::record_pipeline(const tree& t, node_index n, const i
 		}
 	}
 	_state.record_statuses({statuses, count});
-}
-
-[[gnu::noinline]] void tree_walking_executor::record_element(const tree& t, node_index n,
-                                                            int status) {
-	const bool bash = _state.statuses_style() == shell_state::status_style::bash;
-	const node& self = t[n];
-	switch (self.kind) {
-		case node_kind::simple_command:
-			if (bash || !zsh_simple_command(t, self))
-				_state.record_status(status);
-			return;
-		case node_kind::arith_command:
-		case node_kind::conditional:
-			if (bash)
-				_state.record_status(status);
-			return;
-		default:
-			note_compound_element(t, n, status);
-			return;
-	}
-}
-
-void tree_walking_executor::note_compound_element(const tree& t, node_index n, int status) {
-	const node& self = t[n];
-	switch (self.kind) {
-		// Each records itself, or nothing: a pipeline its stages, `!` the
-		// status under it, and a job in the background nothing at all.
-		case node_kind::pipeline:
-		case node_kind::negation:
-		case node_kind::and_or:
-		case node_kind::async_list:
-		case node_kind::coproc:
-			return;
-		default:
-			break;
-	}
-	if (_state.statuses_style() == shell_state::status_style::zsh) {
-		if (!zsh_simple(t, n))
-			_state.record_status(status);
-		return;
-	}
-	// bash: a `( )` is a job of one; `time` records what it timed, which a
-	// pipeline and `!` did already. Other compound commands record nothing
-	// of their own - what ran inside them did. A command with redirections
-	// after it is wrapped in a brace group (attach_trailing_redirects), and
-	// is the element still.
-	node_kind kind = self.kind;
-	if (kind == node_kind::brace_group && self.children_count != 0)
-		kind = t[t.child_of(self, 0)].kind;
-	if (kind == node_kind::subshell || kind == node_kind::arith_command ||
-	    kind == node_kind::conditional) {
-		_state.record_status(status);
-	} else if (self.kind == node_kind::timed_pipeline && self.children_count != 0) {
-		const node_kind timed = t[t.child_of(self, 0)].kind;
-		if (timed == node_kind::simple_command || timed == node_kind::subshell ||
-		    timed == node_kind::arith_command || timed == node_kind::conditional)
-			_state.record_status(status);
-	}
-}
-
-// zsh's parser (par_simple, par_cmd) marks a command complex when it has a
-// word or a redirection, assigns an array, is a subshell, `time`, `select`,
-// `!` or a pipeline, or holds such a command. What is left runs through
-// execsimple(), which never touches pipestats.
-bool tree_walking_executor::zsh_simple(const tree& t, node_index n) noexcept {
-	const node& self = t[n];
-	switch (self.kind) {
-		case node_kind::simple_command:
-			return zsh_simple_command(t, self);
-		case node_kind::arith_command:
-		case node_kind::conditional:
-			return true;
-		case node_kind::function_definition:
-			// `() { } args` runs the body now, with words.
-			return (self.aux & syntax::kFunctionAnonymous) == 0;
-		case node_kind::for_loop:
-			if ((self.aux & syntax::for_select) != 0)
-				return false;
-			return self.children_count == 0 ||
-			       zsh_simple(t, t.child_of(self, self.children_count - 1));
-		case node_kind::for_arith:
-			return self.children_count == 0 || zsh_simple(t, t.child_of(self, 0));
-		case node_kind::repeat_loop:
-			return self.children_count < 2 || zsh_simple(t, t.child_of(self, 1));
-		case node_kind::case_clause:
-			// The subject and the patterns are words, which make nothing complex.
-			for (uint32_t i = 1; i < self.children_count; ++i) {
-				const node& item = t[t.child_of(self, i)];
-				const uint32_t patterns = item.aux & syntax::kCasePatternMask;
-				if (item.children_count > patterns &&
-				    !zsh_simple(t, t.child_of(item, item.children_count - 1)))
-					return false;
-			}
-			return true;
-		case node_kind::brace_group:
-			if (has_redirections(t, n))
-				return false;
-			[[fallthrough]];
-		case node_kind::compound_list:
-		case node_kind::and_or:
-		case node_kind::if_clause:
-		case node_kind::while_loop:
-		case node_kind::until_loop:
-		case node_kind::try_always:
-			for (uint32_t i = 0; i < self.children_count; ++i)
-				if (!zsh_simple(t, t.child_of(self, i)))
-					return false;
-			return true;
-		default:
-			return false;
-	}
 }
 
 void tree_walking_executor::drain_capture(int fd, tl::arena_array<char>& out) {

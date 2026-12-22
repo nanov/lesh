@@ -339,7 +339,8 @@ public:
 	// place, with no allocation up to kInlineStatuses stages. The array a
 	// reader sees is not in the variable table: lookup_value answers it on a
 	// miss, as LINENO is answered, and turns the numbers into text only when
-	// they moved since the last read.
+	// they differ from the last read's. Which commands record is a bit on the
+	// node (syntax::node_flags); records_mask() is the preset's.
 	//
 	// zsh's `pipestatus` in the zsh, lesh, ksh and csh presets (it exists,
 	// empty, from the start), bash's `PIPESTATUS` in the bash preset (unset
@@ -351,6 +352,7 @@ public:
 	// next record.
 	enum class status_style : uint8_t { none, zsh, bash };
 	[[nodiscard]] status_style statuses_style() const noexcept { return _status_style; }
+	[[nodiscard]] uint8_t records_mask() const noexcept { return _records_mask; }
 	[[nodiscard]] static status_style statuses_style_of(emulation e) noexcept {
 		switch (e) {
 			case emulation::sh: return status_style::none;
@@ -358,21 +360,26 @@ public:
 			default: return status_style::zsh;
 		}
 	}
+	[[nodiscard]] static uint8_t records_mask_of(status_style style) noexcept {
+		switch (style) {
+			case status_style::zsh: return syntax::records_zsh;
+			case status_style::bash: return syntax::records_bash;
+			case status_style::none: break;
+		}
+		return 0;
+	}
 	static constexpr uint32_t kInlineStatuses = 8;
 	void record_status(int status) noexcept {
 		if (_status_shadowed) [[unlikely]]
 			drop_status_shadow();
 		_status_count = 1;
 		_status_inline[0] = status;
-		_status_present = true;
-		_status_stale = true;
 	}
 	void record_statuses(std::span<const int> statuses);
 	// What a `$( )` run in the shell and a bash trap put back when they end:
 	// neither changes the array its caller sees.
 	struct status_snapshot {
 		uint32_t count = 0;
-		bool present = false;
 		bool shadowed = false;
 		int first[kInlineStatuses]{};
 		lesh::tl::vector<int> more;
@@ -3148,15 +3155,19 @@ private:
 	// _status_style is statuses_style_of(_emulation.shell), which every
 	// command asks.
 	status_style _status_style = status_style::zsh;
+	uint8_t _records_mask = syntax::records_zsh;
 	// `_status_more` holds a pipeline longer than the inline array, and keeps
 	// its room for the next one.
 	uint32_t _status_count = 0;
 	int _status_inline[kInlineStatuses]{};
 	lesh::tl::vector<int> _status_more;
-	bool _status_present = false;  // bash's: unset until the first record
 	bool _status_gone = false;     // zsh's `unset pipestatus`, for good
 	bool _status_shadowed = false; // a write made an entry; the next record drops it
-	mutable bool _status_stale = true;
+	// bash's PIPESTATUS is unset while the count is 0: before the first
+	// record and after `unset`.
+	// The text the last read built, and the numbers it was built from.
+	mutable uint32_t _status_view_count = UINT32_MAX;
+	mutable lesh::tl::vector<int> _status_view_ints;
 	mutable lesh::tl::vector<char> _status_bytes;
 	mutable lesh::tl::vector<uint32_t> _status_ends;
 };

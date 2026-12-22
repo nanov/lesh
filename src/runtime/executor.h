@@ -619,64 +619,19 @@ private:
 	struct background_pipeline;
 	int wait_background_pipeline(const background_pipeline& job);
 	int run_negation(const syntax::tree& t, syntax::node_index n);
-	// $pipestatus (#421). Each command of a list, and each side of `&&` and
-	// `||`, records its status as a pipeline of one after it ran, by each
-	// shell's rule; a pipeline records its stages, and `!` what was under it.
-	// Elsewhere - a stage, the body of `!` or `time` - what records after the
-	// command wins, so only a list's commands are asked.
-	//
-	// zsh records what its parser does not mark simple: assignments alone,
-	// `(( ))`, `[[ ]]`, a function definition and the compound commands that
-	// hold only those run through execsimple(), which leaves pipestats alone.
-	// bash records every simple command, `(( ))`, `[[ ]]` and `( )`, and no
-	// other compound command.
-	//
-	// Inline for the shapes a loop body is made of - a simple command, `(( ))`
-	// and `[[ ]]` - and out of line for the rest.
-	void note_element(const syntax::tree& t, syntax::node_index n, int status) {
-		const shell_state::status_style style = _state.statuses_style();
-		if (style == shell_state::status_style::none)
-			return;
-		const syntax::node& self = t[n];
-		const bool bash = style == shell_state::status_style::bash;
-		switch (self.kind) {
-			case syntax::node_kind::simple_command:
-				// A word first is the common case, and complex in zsh.
-				if (bash || (self.children_count != 0 &&
-				             t[t.child_of(self, 0)].kind == syntax::node_kind::word)) {
-					_state.record_status(status);
-					return;
-				}
-				break;
-			case syntax::node_kind::arith_command:
-			case syntax::node_kind::conditional:
-				if (bash)
-					_state.record_status(status);
-				return;
-			default:
-				break;
-		}
-		record_element(t, n, status);
+	// $pipestatus (#421). A command records its status as a pipeline of one
+	// when the preset says it does - a bit the tree set as it was built
+	// (syntax::node_flags) - and a pipeline records its stages, `!` what was
+	// under it. Where the command was a stage, or under `!` or `time`, what
+	// records after it wins.
+	int noted(const syntax::tree& t, syntax::node_index n, int status) {
+		if ((t[n].flags & _state.records_mask()) != 0)
+			_state.record_status(status);
+		return status;
 	}
-	void record_element(const syntax::tree& t, syntax::node_index n, int status);
+	int run_brace_group(const syntax::tree& t, syntax::node_index n);
 	void note_negation(syntax::node_kind kind, int inner, int status);
 	int run_trap_action(int signo, bool function, const tl::string& command);
-	void note_compound_element(const syntax::tree& t, syntax::node_index n, int status);
-	// zsh's par_simple: a word, a redirection or an array assignment makes a
-	// simple command complex; the first child is a word in nearly all of them.
-	[[nodiscard]] static bool zsh_simple_command(const syntax::tree& t,
-	                                             const syntax::node& self) noexcept {
-		for (uint32_t i = 0; i < self.children_count; ++i) {
-			const syntax::node& child = t[t.child_of(self, i)];
-			if (child.kind == syntax::node_kind::assignment)
-				continue;
-			if (child.kind != syntax::node_kind::extended_assignment ||
-			    (child.aux & syntax::extended_list) != 0)
-				return false;
-		}
-		return true;
-	}
-	[[nodiscard]] static bool zsh_simple(const syntax::tree& t, syntax::node_index n) noexcept;
 	// A pipeline's statuses, one per stage. zsh leaves out a last stage the
 	// shell ran that was assignments alone.
 	void record_pipeline(const syntax::tree& t, syntax::node_index n, const int* statuses,

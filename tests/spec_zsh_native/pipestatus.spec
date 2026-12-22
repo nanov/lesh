@@ -137,3 +137,7 @@ true | false; unset pipestatus; echo ${+pipestatus}; true | (exit 2); echo ${+pi
 
 --- not exported
 true | (exit 3); env | grep -ci '^pipestatus='
+
+--- a function body, with and without redirections, and a group ending in an assignment
+f(){ true|(exit 3); }; f; echo $pipestatus; true|false; { false; x=1; }; echo $pipestatus
+g(){ true|(exit 4); } >/dev/null; g; echo $pipestatus; true|false; h(){ x=1; }; h; echo $pipestatus

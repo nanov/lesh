@@ -283,7 +283,7 @@ enum class word_role : uint32_t {
 	cond_regex = 7,
 };
 
-enum class parse_error : uint16_t {
+enum class parse_error : uint8_t {
 	none,
 	unexpected_operator,   // an operator where a word was required
 	// Something the grammar requires after a keyword or an operator, and the parse
@@ -376,6 +376,9 @@ enum class parse_error : uint16_t {
 struct node {
 	node_kind kind = node_kind::error;
 	parse_error error = parse_error::none;
+	// node_flags: what the tree knows about the node once its children are in,
+	// set by tree::add_node.
+	uint8_t flags = 0;
 	uint32_t first_token = 0;      // inclusive
 	uint32_t last_token = 0;       // inclusive
 	uint32_t children_start = 0;   // index into the tree's child array
@@ -390,6 +393,24 @@ struct node {
 };
 
 static_assert(sizeof(node) == 24, "nodes are the bulk of the tree; the size is a cache property");
+
+// Which commands record their status in $pipestatus as a pipeline of one
+// (#421), decided as the tree is built so the executor tests one bit.
+//
+// zsh's parser (par_simple, par_cmd) marks a command complex when it has a
+// word or a redirection, assigns an array, is a subshell, `time`, `select`, `!`
+// or a pipeline, or holds such a command; what is left runs through
+// execsimple(), which leaves pipestats alone. records_zsh is that "complex",
+// on every node, so a parent reads it off its children. bash records every
+// simple command, `(( ))`, `[[ ]]` and `( )` - and a brace group that only
+// carries the redirections written after one of those - and no other compound
+// command. A pipeline, `!` and `time` record for themselves.
+enum node_flags : uint8_t {
+	records_zsh = 1u << 0,
+	records_bash = 1u << 1,
+	// A brace group with redirections of its own, written or attached.
+	redirected = 1u << 2,
+};
 
 // A redirect's (or a here-document body's) descriptor when it is `{name}`:
 // the shell picks one and stores it in `name`, the node's first token.
@@ -701,7 +722,93 @@ public:
 		_top_level_node_end = static_cast<uint32_t>(_nodes.size());
 	}
 
-	node_index add_node(node n) noexcept { return _nodes.push(n); }
+	node_index add_node(node n) noexcept {
+		n.flags = status_flags(n);
+		return _nodes.push(n);
+	}
+
+	// node_flags for `n`, whose children are all in already (#421).
+	[[nodiscard]] uint8_t status_flags(const node& n) const noexcept {
+		const auto child = [&](uint32_t i) -> const node& {
+			return _nodes[_children[n.children_start + i]];
+		};
+		// zsh's "complex" for a node made of commands: any of them is.
+		const auto any_complex = [&](uint32_t from, uint32_t to) {
+			for (uint32_t i = from; i < to; ++i)
+				if ((child(i).flags & records_zsh) != 0)
+					return true;
+			return false;
+		};
+		switch (n.kind) {
+			case node_kind::simple_command: {
+				uint8_t flags = records_bash;
+				for (uint32_t i = 0; i < n.children_count; ++i) {
+					const node& c = child(i);
+					if (c.kind == node_kind::assignment)
+						continue;
+					if (c.kind != node_kind::extended_assignment || (c.aux & extended_list) != 0)
+						return flags | records_zsh;  // a word, a redirection, an array
+				}
+				return flags;
+			}
+			case node_kind::arith_command:
+			case node_kind::conditional:
+				return records_bash;
+			case node_kind::subshell:
+				return records_zsh | records_bash;
+			case node_kind::function_definition:
+				// `() { } args` runs the body now, with words.
+				return (n.aux & kFunctionAnonymous) != 0 ? records_zsh : 0;
+			case node_kind::for_loop:
+				if ((n.aux & for_select) != 0)
+					return records_zsh;
+				return n.children_count != 0 && any_complex(n.children_count - 1, n.children_count)
+				           ? records_zsh
+				           : 0;
+			case node_kind::for_arith:
+				return n.children_count != 0 && any_complex(0, 1) ? records_zsh : 0;
+			case node_kind::repeat_loop:
+				return n.children_count >= 2 && any_complex(1, 2) ? records_zsh : 0;
+			case node_kind::case_clause:
+				// The subject and the patterns are words, which make nothing complex.
+				for (uint32_t i = 1; i < n.children_count; ++i) {
+					const node& item = child(i);
+					const uint32_t patterns = item.aux & kCasePatternMask;
+					if (item.children_count > patterns &&
+					    (_nodes[_children[item.children_start + item.children_count - 1]].flags &
+					     records_zsh) != 0)
+						return records_zsh;
+				}
+				return 0;
+			case node_kind::brace_group: {
+				bool redirected = false;
+				for (uint32_t i = 0; i < n.children_count; ++i) {
+					const node_kind k = child(i).kind;
+					if (k == node_kind::redirect || k == node_kind::here_doc)
+						redirected = true;
+				}
+				if (!redirected)
+					return any_complex(0, n.children_count) ? records_zsh : 0;
+				const auto flags = static_cast<uint8_t>(records_zsh | syntax::redirected);
+				// attach_trailing_redirects wraps `(( )) > f` in one: still that command.
+				const node_kind wrapped = n.children_count != 0 ? child(0).kind : node_kind::error;
+				const bool command = wrapped == node_kind::arith_command ||
+				                     wrapped == node_kind::conditional ||
+				                     wrapped == node_kind::subshell;
+				return static_cast<uint8_t>(flags | (command ? records_bash : 0));
+			}
+			case node_kind::compound_list:
+			case node_kind::and_or:
+			case node_kind::if_clause:
+			case node_kind::while_loop:
+			case node_kind::until_loop:
+			case node_kind::try_always:
+				return any_complex(0, n.children_count) ? records_zsh : 0;
+			default:
+				// A word, a pipeline, `!`, `time`, a job: complex in zsh's eyes.
+				return records_zsh;
+		}
+	}
 
 	// Copies a completed run of children in and returns where it landed.
 	//

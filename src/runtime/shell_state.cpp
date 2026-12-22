@@ -2669,31 +2669,34 @@ void shell_state::unset_statuses(std::string_view name) {
 	if (statuses_style() == status_style::zsh)
 		_status_gone = true;
 	else
-		_status_present = false;
+		_status_count = 0;
 	_status_shadowed = false;
 }
 
 bool shell_state::statuses_named(std::string_view name) const {
 	switch (statuses_style()) {
 		case status_style::zsh: return !_status_gone && name == "pipestatus";
-		case status_style::bash: return _status_present && name == "PIPESTATUS";
+		case status_style::bash: return _status_count != 0 && name == "PIPESTATUS";
 		case status_style::none: break;
 	}
 	return false;
 }
 
 array_view shell_state::statuses_view() const {
-	if (_status_stale) {
+	const int* const statuses = status_data();
+	if (_status_view_count != _status_count ||
+	    !std::equal(statuses, statuses + _status_count, _status_view_ints.data())) {
 		_status_bytes.clear();
 		_status_ends.clear();
-		const int* const statuses = status_data();
+		_status_view_ints.clear();
+		_status_view_ints.append(statuses, _status_count);
+		_status_view_count = _status_count;
 		for (uint32_t i = 0; i < _status_count; ++i) {
 			char digits[12];
 			const auto [end, ec] = std::to_chars(digits, digits + sizeof digits, statuses[i]);
 			_status_bytes.append(digits, static_cast<size_t>(end - digits));
 			_status_ends.push_back(static_cast<uint32_t>(_status_bytes.size()));
 		}
-		_status_stale = false;
 	}
 	return {_status_bytes.data(), _status_ends.data(), _status_count};
 }
@@ -2712,14 +2715,11 @@ void shell_state::record_statuses(std::span<const int> statuses) {
 		_status_more.append(statuses.data(), count);
 	}
 	_status_count = count;
-	_status_present = true;
-	_status_stale = true;
 }
 
 shell_state::status_snapshot shell_state::save_statuses() const {
 	status_snapshot saved;
 	saved.count = _status_count;
-	saved.present = _status_present;
 	saved.shadowed = _status_shadowed;
 	if (_status_count <= kInlineStatuses)
 		std::copy_n(_status_inline, _status_count, saved.first);
@@ -2737,7 +2737,6 @@ void shell_state::restore_statuses(const status_snapshot& saved) {
 		record_statuses({saved.first, saved.count});
 	else
 		record_statuses({saved.more.data(), saved.count});
-	_status_present = saved.present;
 	_status_shadowed = saved.shadowed;
 }
 
@@ -4766,6 +4765,7 @@ void shell_state::install_emulation(emulation_mode mode) {
 	}
 	_emulation = mode;
 	_status_style = statuses_style_of(mode.shell);
+	_records_mask = records_mask_of(_status_style);
 }
 
 uint32_t shell_state::intern_sticky(sticky_emulation sticky) {
@@ -4796,6 +4796,7 @@ void shell_state::put_option_state(const option_state& saved) noexcept {
 	_recorded_options = saved.recorded;
 	_emulation = saved.mode;
 	_status_style = statuses_style_of(saved.mode.shell);
+	_records_mask = records_mask_of(_status_style);
 	refresh_recorded_mode();
 }
 

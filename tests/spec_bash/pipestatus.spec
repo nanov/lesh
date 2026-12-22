@@ -111,3 +111,7 @@ false | false; [[ a = b ]] >/dev/null; echo ${PIPESTATUS[@]}
 false | false; ((0)) 2>/dev/null; echo ${PIPESTATUS[@]}
 false | false; ( exit 4 ) >/dev/null; echo ${PIPESTATUS[@]}
 false | false; { true | (exit 2); } >/dev/null; echo ${PIPESTATUS[@]}
+
+--- a function body, with and without redirections, and a group ending in an assignment
+f(){ true|(exit 3); }; f; echo ${PIPESTATUS[@]}; true|false; { false; x=1; }; echo ${PIPESTATUS[@]}
+g(){ true|(exit 4); } >/dev/null; g; echo ${PIPESTATUS[@]}
