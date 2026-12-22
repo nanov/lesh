@@ -1,0 +1,33 @@
+# Never-fork regression net, bash preset: ported from ksh93u+m's tests/*.sh
+# (docs/research/ksh93-tests-for-never-fork.md, #427). These are asserted against
+# bash because dash has no `pipefail` (I23), because the diagnostics on stderr
+# differ by shell while stdout does not (G04, J01), or because lesh answers as
+# bash does (I08). Each case's comment gives its ID, the ksh file:line and the
+# phase of #331 it guards.
+
+
+# ---- I. Traps, signals, exit status, options ----
+
+# I23: ksh signal.sh:513-525; phase 1,9
+--- I23
+set -o pipefail 2>/dev/null
+foobar() { i=0; while [ $i -lt 10000 ]; do echo abcdefghijklmnopqrstuvwxyz; i=$((i+1)); done | head >/dev/null; }
+foobar; echo ok
+
+
+# ---- G. File descriptors and redirections ----
+
+# G04: ksh io.sh:1077-1084; phase 4
+--- G04
+# stdout only: the diagnostic text differs by shell
+exec 9>&1; exec 9>&-; v=$( { exec 9>&1; } ); { echo test >&9; } 2>/dev/null || echo failed
+
+
+# ---- J. Jobs and process identity ----
+
+# J01: ksh builtins.sh:478-488; phase 4,5
+--- J01
+# stdout only: the order of the stderr line differs by shell
+false & pid1=$!
+pid2=$(wait $pid1 2>/dev/null; echo "sub=$?" >&2; sleep 0 & echo $!) 2>/dev/null
+wait $pid1; echo "parent=$?"; wait $pid2 2>/dev/null; echo "subjob=$?"

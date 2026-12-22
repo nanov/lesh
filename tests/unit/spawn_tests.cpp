@@ -24,6 +24,7 @@
 #include <cstdlib>
 #include <fcntl.h>
 #include <fstream>
+#include <functional>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -1202,4 +1203,47 @@ f() { /bin/cat $1; }; f <(echo fn)
 TEST_F(ExecutorSpawnEquivalence, ASubstitutionsChildHoldsNoSiblingsFd) {
 	EXPECT_EQ(run("/bin/cat <(true) <(echo /dev/fd/<10->(N)) <(true); echo end\n").out,
 	          "\nend\n");
+}
+
+// ksh93u+m subshell.sh:1465-1498 (#427, cases H15 and H16 of
+// docs/research/ksh93-tests-for-never-fork.md). A `$( )` reads its pipe until
+// EVERY writer has closed it, not until its body returns: a background child
+// that closes or redirects its stdout lets the substitution end at once, and
+// one that keeps it holds the substitution for as long as it lives. When `$( )`
+// stops forking (#331) the capture is the shell's own read loop and has to get
+// both right. Timed in both lanes; the bounds are loose (the binary is ASan).
+namespace {
+
+double seconds_of(const std::function<outcome()>& run_once, outcome& result) {
+	const auto begin = std::chrono::steady_clock::now();
+	result = run_once();
+	return std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
+}
+
+} // namespace
+
+TEST_F(ExecutorSpawnEquivalence, ACaptureEndsWhenTheBackgroundWriterClosesOrRedirectsStdout) {
+	// Each background child sleeps 2 s with stderr off the pipe `run_in` reads,
+	// so the wait measured here is the capture's alone.
+	const std::string script =
+		": $( (exec >&-; sleep 2) 2>/dev/null & )\n"
+		": $( (exec >/dev/null; sleep 2) 2>/dev/null & )\n"
+		": $( /bin/sh -c 'exec >&-; sleep 2' 2>/dev/null & )\n"
+		"echo done\n";
+	for (const bool fork_lane : {true, false}) {
+		outcome result;
+		const double took = seconds_of([&] { return run_in(script, fork_lane, ""); }, result);
+		EXPECT_EQ(result.out, "done\n") << (fork_lane ? "fork" : "spawn");
+		EXPECT_LT(took, 1.5) << (fork_lane ? "fork" : "spawn") << " lane waited for a closed writer";
+	}
+}
+
+TEST_F(ExecutorSpawnEquivalence, ACaptureWaitsForABackgroundWriterThatKeepsStdout) {
+	const std::string script = ": $( (exec 3>&1; exec 1>&3; sleep 1) 2>/dev/null & )\necho done\n";
+	for (const bool fork_lane : {true, false}) {
+		outcome result;
+		const double took = seconds_of([&] { return run_in(script, fork_lane, ""); }, result);
+		EXPECT_EQ(result.out, "done\n") << (fork_lane ? "fork" : "spawn");
+		EXPECT_GE(took, 0.9) << (fork_lane ? "fork" : "spawn") << " lane stopped reading early";
+	}
 }
