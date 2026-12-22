@@ -1,0 +1,303 @@
+#pragma once
+
+// THE COMMAND SPEC (#407 phase 1, ADR-0026): what a command accepts, in one
+// compact form every completion source compiles into.
+//
+// A spec is a tree of NODES - the command, its subcommands, theirs - and each
+// node has OPTIONS (every spelling, a description, the value it takes) and
+// OPERANDS (a value per position, then one for the rest). A VALUE says where
+// its candidates come from: a fixed list of choices with descriptions, a set
+// of named SOURCES the completer knows how to list (files, signals, branches,
+// ...), and an id the spec's owner answers at Tab - the function escape hatch.
+//
+// FLAT AND INTERNED. Every table is one `tl::vector` of fixed-size rows that
+// name each other by index, and every string is a run of one text buffer,
+// written once however many rows name it. A node's options, children and
+// positionals are contiguous runs, its children sorted by name, so a lookup is
+// a binary search or a short scan and the walk at Tab allocates nothing.
+//
+// BUILT ONCE, READ MANY. A `builder` takes rows in any order and lays them out
+// in `finish()`; the spec it returns never changes. Who builds it decides when:
+// the hand-written core on its command's first Tab, a Lua table on its first
+// Tab too (#407: "compiled on first use, not at init.lua load").
+//
+// THE MODEL IS BELOW THE UI on purpose. `resolve` - which node, option or
+// operand the cursor is in - is also what a Lua builtin's help and validation
+// need (#422); the candidates themselves are the UI's (`ui/spec_completion.h`).
+
+#include "leshtl/heap.h"
+#include "leshtl/name_table.h"
+#include "leshtl/small_string.h"
+#include "leshtl/vector.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <initializer_list>
+#include <span>
+#include <string_view>
+
+namespace lesh::spec {
+
+using index = std::uint32_t;
+inline constexpr index kNone = 0xFFFFFFFFu;
+
+// A run of the spec's text.
+struct text {
+	std::uint32_t at = 0;
+	std::uint32_t length = 0;
+	[[nodiscard]] bool empty() const noexcept { return length == 0; }
+};
+
+// The named sources a value lists from, as bits: a value may union several
+// (`git checkout` takes a branch or a file). What each one lists is the
+// completer's business; the spec only names it.
+enum source : std::uint32_t {
+	file = 1u << 0,
+	directory = 1u << 1,
+	command = 1u << 2,
+	signal = 1u << 3,
+	job = 1u << 4,
+	variable = 1u << 5,
+	alias = 1u << 6,
+	function = 1u << 7,
+	shell_option = 1u << 8,
+	host = 1u << 9,
+	branch = 1u << 10,         // a local branch
+	remote_branch = 1u << 11,  // a remote-tracking branch
+	remote = 1u << 12,
+	widget = 1u << 13,
+	keymap = 1u << 14,
+};
+using sources = std::uint32_t;
+inline constexpr sources kAllSources = (1u << 15) - 1;
+
+// The name a source is spelled by (`"file"`, `"remote_branch"`), and back;
+// 0 for a name that is none.
+[[nodiscard]] std::string_view source_name(source one) noexcept;
+[[nodiscard]] sources source_named(std::string_view name) noexcept;
+
+struct choice {
+	text label;
+	text description;
+};
+
+// What an option's value or an operand is.
+struct value {
+	sources from = 0;
+	index first_choice = 0;
+	std::uint32_t choice_count = 0;
+	// The owner's escape hatch: an id it answers at Tab, or kNone.
+	std::uint32_t dynamic = kNone;
+	// What the help calls it (`FILE`), for #422.
+	text placeholder;
+};
+
+// Option flags.
+enum : std::uint8_t {
+	// Its value only ever joins the name (`--color[=WHEN]`, `-xVAL`): the next
+	// word is not its value.
+	option_value_optional = 1u << 0,
+	// Offered again after it was used.
+	option_repeatable = 1u << 1,
+	// Valid in every subcommand below the node that declares it.
+	option_persistent = 1u << 2,
+};
+
+struct option {
+	// Into `names`: every spelling, whole (`-v`, `--verbose`, `-name`).
+	index first_name = 0;
+	std::uint32_t name_count = 0;
+	text description;
+	index value = kNone;  // the value it takes, or kNone for a flag
+	// Into `exclusions`: the options it cannot be used with.
+	index first_exclusion = 0;
+	std::uint32_t exclusion_count = 0;
+	std::uint8_t flags = 0;
+
+	[[nodiscard]] bool takes_value() const noexcept { return value != kNone; }
+};
+
+// Node flags.
+enum : std::uint8_t {
+	// The options declared here are only what parsing needs (which ones take a
+	// value): an option word being completed is passed down a tier, to a
+	// source that knows them all.
+	node_options_incomplete = 1u << 0,
+};
+
+struct node {
+	text name;
+	text description;
+	index parent = kNone;
+	index first_option = 0;
+	std::uint32_t option_count = 0;
+	index first_child = 0;  // sorted by name
+	std::uint32_t child_count = 0;
+	index first_positional = 0;  // into `positionals`: a value per operand
+	std::uint32_t positional_count = 0;
+	// Every operand past the positionals. kNone: undeclared - the operand is
+	// passed down a tier, as a command with no spec is.
+	index rest = kNone;
+	std::uint8_t flags = 0;
+};
+
+class command_spec {
+public:
+	command_spec() = default;
+	LESH_TL_CLASS_HEAP
+
+	command_spec(const command_spec&) = delete;
+	command_spec& operator=(const command_spec&) = delete;
+
+	[[nodiscard]] std::string_view view(text t) const noexcept {
+		return std::string_view{_text.data() + t.at, t.length};
+	}
+
+	[[nodiscard]] const node& at(index n) const noexcept { return _nodes[n]; }
+	[[nodiscard]] const option& option_at(index o) const noexcept { return _options[o]; }
+	[[nodiscard]] const value& value_at(index v) const noexcept { return _values[v]; }
+	[[nodiscard]] std::span<const text> names(const option& o) const noexcept {
+		return {_names.data() + o.first_name, o.name_count};
+	}
+	[[nodiscard]] std::span<const choice> choices(const value& v) const noexcept {
+		return {_choices.data() + v.first_choice, v.choice_count};
+	}
+	[[nodiscard]] std::span<const index> exclusions(const option& o) const noexcept {
+		return {_exclusions.data() + o.first_exclusion, o.exclusion_count};
+	}
+	// The value of operand `n` (0-based) of node `at`, or kNone.
+	[[nodiscard]] index operand_value(index at, std::uint32_t n) const noexcept {
+		const node& one = _nodes[at];
+		return n < one.positional_count ? _positionals[one.first_positional + n] : one.rest;
+	}
+
+	// The child of `parent` named `name`, or kNone. A binary search.
+	[[nodiscard]] index find_child(index parent, std::string_view name) const noexcept;
+
+	// How `word` names an option valid at `at` (its own, then its ancestors'
+	// persistent ones): exactly, or with its value joined - `--name=value`
+	// (`joined` the offset of the value), `-xVALUE` for a two-byte name that
+	// takes one. kNone when it names none.
+	[[nodiscard]] index find_option(index at, std::string_view word, std::size_t& joined) const noexcept;
+
+	[[nodiscard]] std::size_t node_count() const noexcept { return _nodes.size(); }
+	[[nodiscard]] std::size_t option_count() const noexcept { return _options.size(); }
+	// What the spec holds, in bytes: the measure ADR-0026 quotes.
+	[[nodiscard]] std::size_t bytes() const noexcept;
+
+private:
+	friend class builder;
+
+	tl::small_string _text;
+	tl::vector<node> _nodes;
+	tl::vector<option> _options;
+	tl::vector<text> _names;
+	tl::vector<value> _values;
+	tl::vector<choice> _choices;
+	tl::vector<index> _positionals;
+	tl::vector<index> _exclusions;
+};
+
+// Builds a spec. Rows go in in any order; `finish` lays them out. Ids are the
+// builder's and mean nothing in the finished spec except `root`.
+class builder {
+public:
+	using node_id = index;
+	using option_id = index;
+	using value_id = index;
+	static constexpr node_id root = 0;
+
+	explicit builder(std::string_view command, std::string_view description = {});
+	~builder();
+	builder(const builder&) = delete;
+	builder& operator=(const builder&) = delete;
+
+	node_id subcommand(node_id parent, std::string_view name, std::string_view description = {});
+	void set_node_flags(node_id at, std::uint8_t flags);
+
+	// An option of `at`, spelled every way in `names`.
+	option_id option(node_id at, std::span<const std::string_view> names,
+	                 std::string_view description = {}, value_id takes = kNone,
+	                 std::uint8_t flags = 0);
+	option_id option(node_id at, std::initializer_list<std::string_view> names,
+	                 std::string_view description = {}, value_id takes = kNone,
+	                 std::uint8_t flags = 0) {
+		return option(at, std::span<const std::string_view>{names.begin(), names.size()},
+		              description, takes, flags);
+	}
+	// `a` and `b` exclude each other.
+	void exclusive(option_id a, option_id b);
+
+	value_id value(sources from = 0, std::string_view placeholder = {});
+	void choice(value_id to, std::string_view label, std::string_view description = {});
+	void dynamic(value_id to, std::uint32_t id);
+
+	// The next operand of `at` is `v`; every operand past them is `rest`'s.
+	void positional(node_id at, value_id v);
+	void rest(node_id at, value_id v);
+
+	// Lays the rows out. The builder is spent.
+	[[nodiscard]] tl::unique<command_spec> finish();
+
+private:
+	struct pending_node;
+	struct pending_option;
+	struct pending_value;
+
+	[[nodiscard]] text intern(std::string_view s);
+
+	tl::unique<command_spec> _spec;
+	tl::name_table<text> _interned;
+	tl::vector<tl::unique<pending_node>> _nodes;
+	tl::vector<tl::unique<pending_option>> _options;
+	tl::vector<tl::unique<pending_value>> _values;
+};
+
+// WHERE THE CURSOR IS, in a spec's terms: the deepest subcommand the words
+// before it named, and what the word being completed is there.
+struct position {
+	enum class kind : std::uint8_t {
+		option_name,   // a word that starts with `-`
+		option_value,  // the value of `option`
+		operand,       // operand number `operand` of `node`
+		unknown,       // `--nosuch=`: an option this spec does not know
+	};
+	kind what = kind::operand;
+	index node = 0;
+	index option = kNone;
+	// The bytes of the word before the value: 8 in `--color=al`, 2 in `-oFI`,
+	// 0 when the value is a word of its own.
+	std::size_t value_at = 0;
+	std::uint32_t operand = 0;
+	// The operand may still name a subcommand: it is the node's first.
+	bool subcommand = false;
+	// `--` was seen.
+	bool options_ended = false;
+
+	// The options already used, by index (the first 1024; past them nothing is
+	// remembered, and so nothing is hidden).
+	static constexpr std::size_t kTracked = 1024;
+	std::uint64_t used[kTracked / 64] = {};
+	[[nodiscard]] bool was_used(index o) const noexcept {
+		return o < kTracked && (used[o / 64] >> (o % 64) & 1u) != 0;
+	}
+	void mark(index o) noexcept {
+		if (o < kTracked)
+			used[o / 64] |= std::uint64_t{1} << (o % 64);
+	}
+};
+
+// Walks `words[1..current)` - the command name first, the word being
+// completed last, as a provider is given them - through `spec`.
+void resolve(const command_spec& spec, std::span<const std::string_view> words, std::size_t current,
+             position& out) noexcept;
+
+// What a spec's owner answers for it, through the registry (#407): `resolve`
+// the spec - building it on the first call, null when it cannot be built -
+// and `dynamic` a value's escape hatch, `call` the registry's request.
+struct owner_hooks {
+	const command_spec* (*resolve)(void* userdata) = nullptr;
+	bool (*dynamic)(void* call, void* userdata, std::uint32_t id) = nullptr;
+};
+
+} // namespace lesh::spec

@@ -19,6 +19,7 @@
 // ITS HANDLE is ADR-0024's: `:close()` unregisters it, `:alive()` answers
 // whether this registration is still the name's.
 
+#include "spec/command_spec.h"
 #include "leshtl/heap.h"
 #include "leshtl/small_string.h"
 #include "leshtl/vector.h"
@@ -52,6 +53,10 @@ struct complete_abi {
 	// 0 the files of the word's directory, 1 only its directories, 2 command
 	// names.
 	void (*want)(void* call, std::uint32_t what) = nullptr;
+	// Registers a SPEC for `name` (#407): `hooks` resolve it and answer its
+	// escape hatches, with `userdata`. Removed as `set` removes.
+	void (*set_spec)(void* registry, std::string_view name, const spec::owner_hooks* hooks,
+	                 void* userdata) = nullptr;
 };
 
 class completion_providers {
@@ -70,7 +75,8 @@ public:
 
 	// `lesh.api.complete_provider(name, fn, file, line)`: LESH_OK with
 	// `generation` naming this registration, or LESH_ERR_NOTFOUND with no
-	// registry to register in.
+	// registry to register in. A TABLE at `fn_index` is a spec (#407), kept
+	// as it is and compiled on the command's first Tab.
 	std::int32_t add(lua_State* L, std::string_view name, int fn_index, std::string_view file,
 	                 std::uint32_t line, std::uint32_t& generation);
 	// A handle's `close`: LESH_ERR_NOTFOUND unless `generation` is still the
@@ -85,6 +91,13 @@ public:
 
 private:
 	static bool on_complete(void* call, void* record);
+	static const spec::command_spec* on_resolve(void* record);
+	static bool on_dynamic(void* call, void* record, std::uint32_t id);
+	static const spec::owner_hooks kSpecHooks;
+	bool call_function(record& one, int fn_ref, void* call);
+	void report(record& one, const char* message);
+	void publish(record& one) const noexcept;
+	void forget_compiled(record& one) noexcept;
 	[[nodiscard]] record* find(std::string_view name) const noexcept;
 
 	lua_State* _L;

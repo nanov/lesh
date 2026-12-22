@@ -791,12 +791,17 @@ completion_context context_for(std::span<const std::string_view> words,
 // many stages the matcher needs.
 class completer_sink final : public provider_sink {
 public:
-	completer_sink(const shell_completer& owner, const token_under_cursor& found,
+	completer_sink(const shell_completer& owner, token_under_cursor& found,
 	               completion_result& into) noexcept
 		: _owner(owner), _found(found), _into(into) {}
 
+	// Whether a provider narrowed the word (#407): `found` then names the tail.
+	[[nodiscard]] bool narrowed() const noexcept { return _narrowed; }
+
 	bool ask(std::string_view buffer, std::size_t cursor) {
 		const shell_completer& o = _owner;
+		_buffer = buffer;
+		_cursor = cursor;
 		o._staged.clear();
 		o._staged_text.clear();
 		o._cdpath.clear();
@@ -876,6 +881,26 @@ public:
 		stage(label, kind, description, leshper::pager_origin::none, true);
 	}
 
+	void narrow(std::size_t bytes) override {
+		if (bytes == 0 || _narrowed)
+			return;
+		// The word as typed, from its start: its directory part, then the rest.
+		const std::size_t start = _found.from - _found.directory.size();
+		if (start + bytes > _cursor)
+			return;
+		const std::string_view raw = _buffer.substr(start, _cursor - start);
+		if (raw.substr(0, bytes).find_first_of("'\"\\$`") != std::string_view::npos)
+			return;
+		const std::string_view tail = raw.substr(bytes);
+		const std::size_t slash = tail.rfind('/');
+		_found.directory = slash == std::string_view::npos ? std::string_view{}
+		                                                   : tail.substr(0, slash + 1);
+		_found.from = start + bytes + (slash == std::string_view::npos ? 0 : slash + 1);
+		_directory.clear();
+		unquote_into(_found.directory, _directory);
+		_narrowed = true;
+	}
+
 	void files() override { _want_files = true; }
 	void directories() override { _want_directories = true; }
 	void commands() override { _want_commands = true; }
@@ -935,9 +960,12 @@ private:
 	}
 
 	const shell_completer& _owner;
-	const token_under_cursor& _found;
+	token_under_cursor& _found;
 	completion_result& _into;
 	tl::small_string _directory;
+	std::string_view _buffer;
+	std::size_t _cursor = 0;
+	bool _narrowed = false;
 	bool _want_files = false;
 	bool _want_directories = false;
 	bool _want_commands = false;
@@ -954,7 +982,7 @@ void shell_completer::complete(const completion_query& query, completion_result&
 	if (cursor > query.buffer.size())
 		cursor = query.buffer.size();
 
-	const token_under_cursor found = classify_token(query.buffer, cursor);
+	token_under_cursor found = classify_token(query.buffer, cursor);
 	into.replace_from = found.from;
 	into.replace_to = cursor;
 	if (found.source == completion_source::none)
@@ -992,6 +1020,14 @@ void shell_completer::complete(const completion_query& query, completion_result&
 	if (_providers != nullptr && found.source == completion_source::path && !found.redirect_target) {
 		sink.emplace(*this, found, into);
 		answered = sink->ask(query.buffer, cursor);
+		// `--color=al`: what is matched and replaced is `al` (#407).
+		if (answered && sink->narrowed()) {
+			into.replace_from = found.from;
+			typed.clear();
+			unquote_into(query.buffer.substr(found.from, cursor - found.from), typed);
+			pass.match.typed = typed;
+			pass.match.fold_case = folds_case(settings.match_case, typed);
+		}
 	}
 
 	// PREFIX FIRST, AND THE FALLBACKS ONLY WHEN IT FOUND NOTHING (#371): fish's

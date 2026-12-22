@@ -1,6 +1,7 @@
 #include "ui/completion_provider.h"
 
 #include "ui/fish_completion.h"
+#include "ui/spec_completion.h"
 
 namespace lesh::ui {
 
@@ -33,9 +34,22 @@ void provider_registry::set_core(std::string_view name, const completion_provide
 	_entries[name].core = provider;
 }
 
+bool provider_registry::user_slot::ask(const provider_request& request, provider_sink& sink) const {
+	if (fn != nullptr) {
+		provider_call call{&request, &sink};
+		return fn(&call, userdata);
+	}
+	if (spec == nullptr)
+		return false;
+	// A user spec is built on its first Tab; one that cannot be passes.
+	const spec::command_spec* const built = spec->resolve(userdata);
+	return built != nullptr && complete_from_spec(*built, request, sink, spec, userdata);
+}
+
 void provider_registry::set_user(std::string_view name, user_provider_fn fn, void* userdata) {
+	const user_slot slot{fn, nullptr, fn == nullptr ? nullptr : userdata};
 	if (name == "*") {
-		_fallback = user_slot{fn, userdata};
+		_fallback = slot;
 		return;
 	}
 	if (fn == nullptr) {
@@ -43,14 +57,27 @@ void provider_registry::set_user(std::string_view name, user_provider_fn fn, voi
 			found->user = user_slot{};
 		return;
 	}
-	_entries[name].user = user_slot{fn, userdata};
+	_entries[name].user = slot;
+}
+
+void provider_registry::set_user_spec(std::string_view name, const spec::owner_hooks* hooks,
+                                      void* userdata) {
+	if (hooks == nullptr) {
+		set_user(name, nullptr, nullptr);
+		return;
+	}
+	const user_slot slot{nullptr, hooks, userdata};
+	if (name == "*")
+		_fallback = slot;
+	else
+		_entries[name].user = slot;
 }
 
 bool provider_registry::has_user(std::string_view name) const noexcept {
 	if (name == "*")
-		return _fallback.fn != nullptr;
+		return _fallback.live();
 	const entry* found = _entries.find(name);
-	return found != nullptr && found->user.fn != nullptr;
+	return found != nullptr && found->user.live();
 }
 
 void provider_registry::set_fish(tl::unique<fish_completions> fish) noexcept {
@@ -65,10 +92,9 @@ void provider_registry::command_boundary() noexcept {
 bool provider_registry::dispatch(const provider_request& request, provider_sink& sink,
                                  provider_source& source) {
 	const std::string_view command = request.command();
-	provider_call call{&request, &sink};
 	// ONE LOOKUP for the two tiers this table holds.
 	if (const entry* found = _entries.find(command); found != nullptr) {
-		if (found->user.fn != nullptr && found->user.fn(&call, found->user.userdata)) {
+		if (found->user.live() && found->user.ask(request, sink)) {
 			source = provider_source::user;
 			return true;
 		}
@@ -86,7 +112,7 @@ bool provider_registry::dispatch(const provider_request& request, provider_sink&
 			return true;
 		}
 	}
-	if (_fallback.fn != nullptr && _fallback.fn(&call, _fallback.userdata)) {
+	if (_fallback.live() && _fallback.ask(request, sink)) {
 		source = provider_source::fallback;
 		return true;
 	}

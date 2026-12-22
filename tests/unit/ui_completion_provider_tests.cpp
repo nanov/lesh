@@ -20,6 +20,8 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -759,4 +761,37 @@ TEST(LuaCompleteProviderDetached, WithNoRegistryItAnswersNoLineEditor) {
 		local h, err = lesh.complete.provider("x", { args = { "y" } })
 		assert(h == nil and err == "no line editor", tostring(err))
 	)", "t")) << lua.last_error();
+}
+
+// ---------------------------------------------------------------------------
+// The warm Tab's cost, printed (#407). Disabled: a timing is not an assertion.
+// Run on the release binary with
+//   ./build/release/lesh_tests --gtest_also_run_disabled_tests \
+//       --gtest_filter='*CompletionLatency*'
+// ---------------------------------------------------------------------------
+
+TEST_F(LuaCompleteProvider, DISABLED_CompletionLatencyOfAWarmTab) {
+	ASSERT_TRUE(run(R"(
+		lesh.complete.provider("mytask", {
+			options = { ["--force"] = "overwrite", { "-v", "verbose" }, "--quiet" },
+			args = { "build", { "test", "run the tests" } },
+		})
+	)")) << lua.last_error();
+	f.shell.set("PWD", "/");
+	const char* const lines[] = {"kill -TE", "kill -s HU", "kill ", "git sw", "git push origin ma",
+	                             "git -C . sw", "mytask --", "mytask t", "ls al", "cd al"};
+	constexpr int kIterations = 20000;
+	for (const char* line : lines) {
+		completion_result result;
+		completion_query query{line, std::string_view{line}.size()};
+		for (int i = 0; i < 100; ++i)
+			f.completer.complete(query, result);
+		const auto start = std::chrono::steady_clock::now();
+		for (int i = 0; i < kIterations; ++i)
+			f.completer.complete(query, result);
+		const auto took = std::chrono::steady_clock::now() - start;
+		std::printf("%-22s %8.0f ns/Tab  (%zu candidates)\n", line,
+		            std::chrono::duration<double, std::nano>(took).count() / kIterations,
+		            result.candidates.size());
+	}
 }

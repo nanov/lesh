@@ -1,6 +1,8 @@
 #include "leshper/abi.h"
 #include "leshper/decode.h"
 #include "leshper/editor.h"
+#include "ui/completion.h"
+#include "ui/completion_provider.h"
 #include "ui/directory_cache.h"
 #include "ui/loop.h"
 #include "ui/reactor_call.h"
@@ -3778,6 +3780,29 @@ TEST_F(AllocationTest, AScriptOfManyCommandsStaysInTheArena) {
 	tl::metrics::allocations().reset();
 	EXPECT_EQ(executor.run_input(script, false), 0);
 	EXPECT_EQ(heap(), 0u) << "a long script's commands overflowed the arena";
+}
+
+// A WARM TAB ON A SPEC'D COMMAND (#407). `kill` and `git` answer from specs
+// built on their first Tab; after that the walk is the spec's flat tables and
+// the completer's own high-water storage. Pinned at zero real mallocs for the
+// option list, an option's value and a subcommand - and the first Tab is the
+// only one that builds.
+TEST_F(AllocationTest, AWarmTabOnASpecdCommandCostsNoHeap) {
+	ui::provider_registry providers;
+	ui::shell_completer completer{nullptr, ui::posix_directory_reader()};
+	completer.set_providers(&providers);
+	for (const char* line : {"kill -TE", "kill -s HU", "git sw", "git remote ad"}) {
+		ui::completion_result result;
+		const ui::completion_query query{line, std::string_view{line}.size()};
+		for (int i = 0; i < 4; ++i)
+			completer.complete(query, result);
+		ASSERT_FALSE(result.candidates.empty()) << line;
+		const size_t counted = mallocs_during([&] {
+			for (int i = 0; i < 100; ++i)
+				completer.complete(query, result);
+		});
+		EXPECT_EQ(counted, 0u) << line << ": a warm Tab on a spec'd command reached the heap";
+	}
 }
 
 #endif
