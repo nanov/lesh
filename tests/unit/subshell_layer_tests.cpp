@@ -26,6 +26,7 @@
 #include <cstdlib>
 #include <fcntl.h>
 #include <fstream>
+#include <iterator>
 #include <string>
 #include <string_view>
 #include <sys/wait.h>
@@ -50,6 +51,7 @@ protected:
 		tree_walking_executor ex{pool, state};
 		const auto parsed = parse(pool, source, &state);
 		last_status = ex.run(parsed);
+		forked = ex.forked_out_of_layer();
 		return ex.captured_in_layer();
 	}
 
@@ -59,6 +61,8 @@ protected:
 	}
 
 	int last_status = 0;
+	// How many of the last run's layered bodies forked partway (#331 phase 4).
+	uint64_t forked = 0;
 };
 
 } // namespace
@@ -117,45 +121,101 @@ TEST_F(SubshellLayerLane, StatusAndUnwindsStopAtTheBoundary) {
 	EXPECT_EQ(value_of("i"), "2");
 }
 
-TEST_F(SubshellLayerLane, WhatTheLayerCannotTakeKeepsItsLane) {
-	// An external, a function, `eval`, `.`, a pipeline, a job, a process
-	// substitution: the fork (or the spawn lanes, which count elsewhere).
-	EXPECT_EQ(layered("x=$(/bin/echo a; :)"), 0u);
-	EXPECT_EQ(value_of("x"), "a");
-	EXPECT_EQ(layered("f() { echo fn; }; x=$(f; :)"), 0u);
+TEST_F(SubshellLayerLane, FunctionsEvalAndDotRunInTheLayer) {
+	// #331 phase 4: what phase 3 sent to the fork, with nothing to fork for.
+	EXPECT_EQ(layered("f() { echo fn; }; x=$(f; :)"), 1u);
 	EXPECT_EQ(value_of("x"), "fn");
-	EXPECT_EQ(layered("x=$(echo b; eval echo c)"), 0u);
-	EXPECT_EQ(layered("x=$(. /dev/null; echo d)"), 0u);
-	EXPECT_EQ(layered("x=$(echo a | read y; echo e)"), 0u);
-	EXPECT_EQ(layered("x=$(: & echo f)"), 0u);
-	EXPECT_EQ(layered("x=$(echo <(:) >/dev/null; echo g)"), 0u);
-	// The caller's stdin, which a fork shared and a layer would read ahead of.
-	EXPECT_EQ(layered("x=$(read y </dev/null; echo h)"), 0u);
-	// A nested `$( )` that does not fit makes the outer one not fit.
-	EXPECT_EQ(layered("x=$(y=$(/bin/echo i); echo $y)"), 0u);
-	EXPECT_EQ(value_of("x"), "i");
-	// Backquotes, whose body the parse does not record as a tree.
-	EXPECT_EQ(layered("x=$(echo `echo j`)"), 0u);
+	EXPECT_EQ(layered("g() { local v=$1; r=$v; echo $r; }; x=$(g a)"), 1u);
+	EXPECT_EQ(value_of("x"), "a");
+	EXPECT_EQ(value_of("r"), "<unset>");
+	EXPECT_EQ(layered("a=1; x=$(echo b; eval 'echo $a; a=2')"), 1u);
+	EXPECT_EQ(value_of("x"), "b\n1");
+	EXPECT_EQ(value_of("a"), "1");
+	const std::string dot = scratch.file("small.sh");
+	std::ofstream{dot} << "echo small; v=1\n";
+	EXPECT_EQ(layered("x=$(. " + dot + "; echo $v)"), 1u);
+	EXPECT_EQ(value_of("x"), "small\n1");
+	EXPECT_EQ(value_of("v"), "<unset>");
+	EXPECT_EQ(layered("x=$(read y </dev/null; echo h)"), 1u);
+	EXPECT_EQ(layered("x=$(alias q=echo; echo h)"), 1u);
+	EXPECT_EQ(layered("x=$(exec 3>/dev/null; echo g)"), 1u);
+	EXPECT_EQ(layered("x=$(h() { echo def; }; h)"), 1u);
+	EXPECT_EQ(value_of("x"), "def");
+	EXPECT_FALSE(state.has_function("h"));
+	EXPECT_EQ(forked, 0u);
 }
 
-TEST_F(SubshellLayerLane, BuiltinsWithEffectsOutsideTheLayerKeepTheirLane) {
-	EXPECT_EQ(layered("x=$(trap 'echo t' USR1; echo a)"), 0u);   // a real signal
-	EXPECT_EQ(layered("x=$(trap; echo b)"), 0u);                  // lists on stdout
-	EXPECT_EQ(layered("x=$(set; echo c)"), 0u);                   // lists on stdout
-	EXPECT_EQ(layered("x=$(set -x; echo d) 2>/dev/null"), 0u);    // traces through PS4
-	EXPECT_EQ(layered("x=$(print -s hist; echo e)"), 0u);         // the history
-	EXPECT_EQ(layered("x=$(ulimit -n; echo f)"), 0u);             // rlimits
-	EXPECT_EQ(layered("x=$(exec 3>/dev/null; echo g)"), 0u);      // exec
-	EXPECT_EQ(layered("x=$(alias q=echo; echo h)"), 0u);          // aliases
-	EXPECT_EQ(layered("x=$(export -p; echo i)"), 0u);             // lists on stdout
+TEST_F(SubshellLayerLane, AProcessForksTheBodyWhereItIs) {
+	// The body starts in the layer and forks at the first thing it cannot
+	// run there; what it printed before comes first.
+	const auto forks = [&](std::string_view src) {
+		const std::string source{src};
+		tree_walking_executor ex{pool, state};
+		const auto parsed = parse(pool, source, &state);
+		last_status = ex.run(parsed);
+		EXPECT_EQ(ex.captured_in_layer(), 1u) << src;
+		return ex.forked_out_of_layer();
+	};
+	EXPECT_EQ(forks("f() { :; }; x=$(a=1; echo pre; f; /bin/echo ext; echo post)"), 1u);
+	EXPECT_EQ(value_of("x"), "pre\next\npost");
+	EXPECT_EQ(value_of("a"), "<unset>");
+	EXPECT_EQ(forks("x=$(echo a; echo b | cat; echo c)"), 1u);
+	EXPECT_EQ(value_of("x"), "a\nb\nc");
+	EXPECT_EQ(forks("x=$(echo <(:) >/dev/null; echo g)"), 1u);
+	EXPECT_EQ(value_of("x"), "g");
+	EXPECT_EQ(forks("x=$(echo a; exit 3; /bin/echo b)"), 0u);
+	EXPECT_EQ(last_status, 3);
+	EXPECT_EQ(forks("g() { echo in; /usr/bin/false; }; x=$(g; echo st=$?; exit 5)"), 1u);
+	EXPECT_EQ(value_of("x"), "in\nst=1");
+	EXPECT_EQ(last_status, 5);
+	// A `( )` inside forks out of its own layer; the `$( )` around it goes on.
+	EXPECT_EQ(forks("x=$(echo 1; (echo 2; /bin/echo 3; echo 4); echo 5)"), 1u);
+	EXPECT_EQ(value_of("x"), "1\n2\n3\n4\n5");
+	// A nested `$( )` that starts with a process takes the forked lane from
+	// inside the layer, which goes on.
+	EXPECT_EQ(forks("x=$(y=$(/bin/echo i; :); echo $y)"), 0u);
+	EXPECT_EQ(value_of("x"), "i");
+	// What the body redirected stays redirected in the child.
+	const std::string file = scratch.file("out");
+	EXPECT_EQ(forks("x=$({ echo in; /bin/echo ext; echo in2; } >" + file + "; echo out)"), 1u);
+	EXPECT_EQ(value_of("x"), "out");
+	std::ifstream in{file};
+	std::string all{std::istreambuf_iterator<char>{in}, {}};
+	EXPECT_EQ(all, "in\next\nin2\n");
+	// The EXIT trap the body set is the child's when it forked, inside it or not.
+	EXPECT_EQ(forks("x=$(trap 'echo T; /bin/echo X' EXIT; echo body)"), 1u);
+	EXPECT_EQ(value_of("x"), "body\nT\nX");
+}
+
+TEST_F(SubshellLayerLane, BuiltinsWithEffectsOutsideTheLayerForkTheBody) {
+	const auto forks = [&](std::string_view src) {
+		const std::string source{src};
+		tree_walking_executor ex{pool, state};
+		const auto parsed = parse(pool, source, &state);
+		last_status = ex.run(parsed);
+		return ex.forked_out_of_layer();
+	};
+	EXPECT_EQ(forks("x=$(trap 'echo t' USR1; echo a)"), 1u);   // a real signal
+	EXPECT_EQ(value_of("x"), "a");
+	EXPECT_EQ(forks("x=$(trap; echo b)"), 1u);                  // lists on stdout
+	EXPECT_EQ(forks("x=$(set; echo c)"), 1u);                   // lists on stdout
+	EXPECT_EQ(forks("x=$(set -x; echo d) 2>/dev/null"), 1u);    // traces through PS4
+	EXPECT_EQ(forks("x=$(ulimit -n; echo f)"), 1u);             // rlimits
+	EXPECT_EQ(forks("x=$(export -p; echo i)"), 1u);             // lists on stdout
 	// Questions about fd 1, which in a fork was the capture pipe.
-	EXPECT_EQ(layered("x=$([ -t 1 ] && echo tty || echo pipe)"), 0u);
+	EXPECT_EQ(forks("x=$([ -t 1 ] && echo tty || echo pipe)"), 1u);
 	EXPECT_EQ(value_of("x"), "pipe");
-	EXPECT_EQ(layered("x=$(echo k >/dev/stdout)"), 0u);
+	EXPECT_EQ(forks("x=$([[ -t 1 ]] && echo tty || echo pipe)"), 1u);
+	EXPECT_EQ(value_of("x"), "pipe");
+	EXPECT_EQ(forks("x=$(echo k >/dev/stdout)"), 1u);
 	EXPECT_EQ(value_of("x"), "k");
-	EXPECT_EQ(layered("x=$(echo l 2>&1)"), 0u);
-	// zsh's ways of running code out of a word.
-	EXPECT_EQ(layered("v='$(echo m)'; x=$(echo ${(e)v})"), 0u);
+	EXPECT_EQ(forks("x=$(echo l 2>&1)"), 1u);
+	EXPECT_EQ(value_of("x"), "l");
+	// Inside a function the same questions are asked as it runs.
+	EXPECT_EQ(forks("q() { echo m 2>&1; }; x=$(q)"), 1u);
+	EXPECT_EQ(value_of("x"), "m");
+	// zsh's way of running code out of a word runs it in the layer.
+	EXPECT_EQ(forks("v='$(echo m)'; x=$(echo ${(e)v})"), 0u);
 	EXPECT_EQ(value_of("x"), "m");
 }
 
@@ -381,4 +441,75 @@ TEST_F(SubshellLayerInterrupt, WithoutATrapTheScriptDies) {
 	const outcome got = both("echo ready\nx=$(while :; do :; done); echo after\n");
 	EXPECT_EQ(got.out, "ready\n");
 	EXPECT_EQ(got.status, 128 + SIGINT);
+}
+
+// --- #331 phase 4: functions, eval and dot in the layer, and the lazy fork ---
+
+TEST_F(SubshellLayerEquivalence, FunctionsEvalAndDot) {
+	std::ofstream{scratch.file("small.sh")} << "echo small \"$#\"; v=1; return 4\n";
+	EXPECT_EQ(run("f() { echo \"f $1-$2\"; g=1; }\n"
+	              "x=$(f a b); echo \"[$x] [${g-unset}]\"\n"
+	              "a=1; x=$(eval 'echo $a; a=2'); echo \"[$x] $a\"\n"
+	              "x=$(. ./small.sh; echo \"st=$? v=$v\"); echo \"[$x] [${v-unset}]\"\n"
+	              "x=$(h() { echo def; }; h); echo \"[$x]\"; h 2>/dev/null || echo no-h\n"
+	              "r() { return 3; }; x=$(r; echo \"r=$?\"); echo \"[$x]\"\n"
+	              "e() { exit 5; }; x=$(echo a; e; echo b); echo \"[$x] $?\"\n"
+	              "x=$(alias q='echo aliased'\nq); echo \"[$x]\"\n")
+	              .out,
+	          "[f a-b] [unset]\n[1] 1\n[small 0\nst=4 v=1] [unset]\n[def]\nno-h\n"
+	          "[r=3]\n[a] 5\n[aliased]\n");
+}
+
+TEST_F(SubshellLayerEquivalence, ALateForkKeepsOrderStateAndStatus) {
+	EXPECT_EQ(run("f() { :; }; T=$PWD\n"
+	              "x=$(a=1; echo pre; f; cd /; ls -d .; echo \"post $a $PWD\"); echo \"[$x] [${a-unset}]\"\n"
+	              "[ \"$PWD\" = \"$T\" ] && echo home\n"
+	              "x=$(echo a; /bin/sh -c 'exit 6'; echo \"b $?\"; exit 2); echo \"[$x] $?\"\n"
+	              "x=$(echo a; echo b | tr b B; echo c); echo \"[$x]\"\n"
+	              "x=$(echo 1; (echo 2; /bin/echo 3; echo 4); echo 5); echo \"[$x]\"\n"
+	              "x=$({ echo in; /bin/echo ext; } >file; echo out); echo \"[$x]\"; cat file\n"
+	              "x=$(trap 'echo T; /bin/echo X' EXIT; echo body); echo \"[$x]\"\n"
+	              "x=$(echo a; trap 'echo T' EXIT; /bin/echo e); echo \"[$x]\"\n"
+	              "g() { echo in; /usr/bin/false; }; x=$(set -e; g; echo no); echo \"[$x] $?\"\n"
+	              "x=$(echo a; exec /bin/echo b; echo c); echo \"[$x] $?\"\n"
+	              "x=$(echo a; echo e >&2; echo b 2>&1); echo \"[$x]\"\n"
+	              "x=$([ -t 1 ] && echo tty || echo pipe); echo $x\n"
+	              "x=$(echo a; y=$(echo i; /bin/echo j); echo \"$y\"); echo \"[$x]\"\n"
+	              "x=$(echo a; set -o | grep -c . >/dev/null; echo b); echo \"[$x]\"\n")
+	              .out,
+	          "[pre\n.\npost 1 /] [unset]\nhome\n[a\nb 6] 2\n[a\nB\nc]\n[1\n2\n3\n4\n5]\n"
+	          "[out]\nin\next\n[body\nT\nX]\n[a\ne\nT]\n[in] 1\n[a\nb] 0\ne\n[a\nb]\npipe\n"
+	          "[a\ni\nj]\n[a\nb]\n");
+}
+
+TEST_F(SubshellLayerEquivalence, AForkedBodyHoldsNoDescriptorOfTheShells) {
+	// #132 item 4: a body that started in the layer and forked for `ls` hands
+	// it 0, 1 and 2 and nothing the shell holds for itself - the layer's
+	// directory, the saved descriptors, the capture's own ends - exactly what
+	// a command the script runs directly sees.
+	const outcome got = run("f() { :; }\n"
+	                        "ls /dev/fd >direct\n"
+	                        "x=$(f; a=1; cd /; ls /dev/fd); echo \"$x\" >layered\n"
+	                        "x=$(f; { f; ls /dev/fd; } 2>/dev/null); echo \"$x\" >>layered\n"
+	                        "x=$(f; y=$(f; ls /dev/fd); echo \"$y\"); echo \"$x\" >>layered\n"
+	                        "cat direct direct direct | cmp -s - layered && echo same\n");
+	EXPECT_EQ(got.out, "same\n");
+}
+
+TEST_F(SubshellLayerInterrupt, ALazilyForkedBodyEndsAsAForkedOneDoes) {
+	const outcome got = both("trap 'echo caught' INT\nf() { :; }\necho ready\n"
+	                         "x=$(f; echo pre; sleep 10; echo no); echo \"after $? [$x]\"\n");
+	EXPECT_EQ(got.status, 0);
+}
+
+TEST_F(SubshellLayerEquivalence, ACaptureInsideTheLayerAndJobsAfterTheFork) {
+	// A `$( )` taking the #291 lanes inside the layer leaves the layer's sink
+	// as it found it; a job the forked child started keeps the pipe, and its
+	// output comes after what the body printed, as a forked `$( )` read it.
+	EXPECT_EQ(run("b() { p=$(printf Ok | tr O o); echo \"p=$p\"; }; x=$(b); echo \"[$x]\"\n"
+	              "x=$(echo \"<$( ( (sleep .05; echo after) & ); echo now)>\"); echo \"$x\"\n"
+	              "x=$(echo \"<$( exec 3>&1 2>/dev/null; for fd in 4 5 6 7 8 9;"
+	              " do /bin/sh -c 'echo hi' 2>&$fd || echo fail; done)>\"); echo $x\n")
+	              .out,
+	          "[p=ok]\n<now\nafter>\n<fail\nfail\nfail\nfail\nfail\nfail>\n");
 }

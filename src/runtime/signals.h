@@ -311,6 +311,10 @@ public:
 	// `$$`, and a handler the layer sets must not catch one - the parent's
 	// handler stays installed, and the signal waits, pending, for the parent.
 	void set_table_only(bool on) noexcept { _table_only = on; }
+	// A child forked inside a layer (#331 phase 4): the kernel's dispositions
+	// made what this table says, and the parent's pending signals dropped.
+	// `before` is the table the outermost layer saved, if one did.
+	void adopt_table_in_child(const saved_table* before);
 
 private:
 	// True when the interactive defaults are installed: see

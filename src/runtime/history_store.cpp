@@ -66,7 +66,7 @@ void encode_entry(std::string_view entry, tl::string& out) {
 bool history_store::append(std::string_view entry) {
 	encode_entry(entry, _scratch);
 
-	const int fd = ::open(_path.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0600);
+	const int fd = ::open(_path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
 	if (fd == -1)
 		return false;
 
@@ -87,7 +87,7 @@ bool history_store::append(std::string_view entry) {
 }
 
 void history_store::for_each_newest_first(tl::function_ref<void(std::string_view)> fn) const {
-	const int fd = ::open(_path.c_str(), O_RDONLY);
+	const int fd = ::open(_path.c_str(), O_RDONLY | O_CLOEXEC);
 	if (fd == -1)
 		return; // Missing (or unreadable) file: zero entries, not an error.
 

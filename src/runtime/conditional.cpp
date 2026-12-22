@@ -207,6 +207,15 @@ int tree_walking_executor::condition_unary(const tree& t, const node& self, expa
 		_cond_trace->push_back(' ');
 	}
 	const auto truth = [](bool b) { return b ? 0 : 1; };
+	// fd 1 was the capture pipe in a forked body; in a layered `$( )` it is
+	// the shell's own. A question about it is where the body forks (#331
+	// phase 4), and the child asks.
+	if (lazy_layer() && _state.captured_output() != nullptr &&
+	    ((op == cond_op::terminal && operand == "1") ||
+	     (op != cond_op::terminal && op != cond_op::nonempty && op != cond_op::empty &&
+	      op != cond_op::option && op != cond_op::variable && names_standard_output(operand))) &&
+	    fork_out_of_layer(shell_state::unscoped::output)) [[unlikely]]
+		return 0;
 
 	switch (op) {
 		case cond_op::nonempty: return truth(!operand.empty());

@@ -510,9 +510,16 @@ public:
 
 	// STATE THE LAYER CANNOT TAKE BACK. A path that changes something outside
 	// this object - Lua's own state, a C module's, the process's resource
-	// limits, a real signal's disposition - says so here before it acts, and
-	// the innermost layer remembers the first reason. Phase 4's lazy fork reads
-	// it as its trigger list; until then the action still runs, unscoped.
+	// limits, a real signal's disposition - says so here BEFORE it acts.
+	//
+	// THE LAZY FORK (#331 phase 4). Inside a layer a `$( )` opened, the shell
+	// forks right there (hook_runner::fork_out_of_layer): the child becomes
+	// the subshell the layer stood for and goes on to act, and the parent
+	// abandons the body. True comes back in that parent, and the caller must
+	// then do nothing - return at once, and leave the action undone. False
+	// everywhere else: no layer, the child, or a layer nobody can fork out of
+	// (run_in_layer's), where the innermost layer remembers the first reason
+	// and the action runs, unscoped.
 	enum class unscoped : uint8_t {
 		none,
 		extension,    // an extension builtin ran: Lua's state, or a C module's
@@ -522,11 +529,25 @@ public:
 		rlimit,       // `ulimit` set a limit, which may not be raised back
 		exec_command, // `exec cmd` replaces the process, not the layer
 		cwd,          // no descriptor on the working directory to come back to
+		process,      // a command, pipeline or job needs a process, and fd 1
+		output,       // a builtin or a redirection writes or asks about fd 1 itself
 	};
-	void note_unscoped(unscoped why) noexcept {
+	[[nodiscard]] bool note_unscoped(unscoped why) {
 		if (layer_depth() != 0) [[unlikely]]
-			mark_unscoped(why);
+			return leave_layer_for(why);
+		return false;
 	}
+	// note_unscoped's layer half, out of line.
+	[[gnu::cold, gnu::noinline]] bool leave_layer_for(unscoped why);
+	// THE CHILD OF A LAZY FORK, or any child forked inside a layer: the state
+	// it holds IS the subshell's now, so every layer's records are dropped
+	// without being put back, the held working-directory descriptors closed,
+	// and the kernel's signal dispositions made what the trap table says - a
+	// layer changed the table only. Nothing when no layer is open.
+	void forget_layers() noexcept;
+	// forget_layers, plus what enter_subshell does that a layer did not do
+	// already: cooperate with nobody, close the parent's private descriptors.
+	void become_layer_child() noexcept;
 	// The first reason the innermost layer was given, none when it was given
 	// none or there is no layer.
 	[[nodiscard]] unscoped layer_must_fork() const noexcept;
@@ -537,10 +558,12 @@ public:
 		if (layer_depth() != 0) [[unlikely]]
 			save_umask();
 	}
-	// `cd`, `pushd`, `popd`, before the chdir.
-	void note_cwd_change() {
+	// `cd`, `pushd`, `popd`, before the chdir. True as note_unscoped's is:
+	// the layer could not hold the directory and this is the abandoned parent.
+	[[nodiscard]] bool note_cwd_change() {
 		if (layer_depth() != 0) [[unlikely]]
-			save_cwd();
+			return save_cwd();
+		return false;
 	}
 	// `hash` with an operand or -r.
 	void note_command_hash_write() {
@@ -1419,8 +1442,9 @@ public:
 
 	// LOCAL_TRAPS: called by `trap` before it changes `signo`. Inside a
 	// function with localtraps on, the first change a call makes to a signal
-	// saves what it was, and the call's return puts it back.
-	void note_trap_change(int signo);
+	// saves what it was, and the call's return puts it back. True when a
+	// layer forked lazily for it and this is the parent (see note_unscoped).
+	[[nodiscard]] bool note_trap_change(int signo);
 
 	// --- aliases --------------------------------------------------------------
 	//
@@ -1627,7 +1651,8 @@ public:
 	// its removal all come through here, so LOCAL_TRAPS, the function a `trap`
 	// replaces and the call a zsh EXIT trap belongs to are decided in one place.
 	enum class trap_change : uint8_t { reset, ignore, command };
-	void change_trap(int signo, trap_change what, std::string_view command = {});
+	// True in the parent a lazy fork left (note_unscoped): nothing changed.
+	bool change_trap(int signo, trap_change what, std::string_view command = {});
 	// zsh's TRAPxxx: the condition a function of this name is the trap for, -1
 	// for a name that is not one: TRAPZERR, TRAPEXIT, TRAPINT and the rest.
 	[[nodiscard]] static int trap_function_condition(std::string_view name) noexcept;
@@ -2086,6 +2111,12 @@ public:
 		// Those jobs' process ids, appended (#308: what `kill`, `wait` and
 		// `fg` complete to). Asks the kernel as `live_jobs` does: reaps nothing.
 		virtual void background_pids(lesh::tl::vector<pid_t>& out) const { (void)out; }
+		// The lazy fork (#331 phase 4): see note_unscoped. True in the parent,
+		// which abandons the layer's body.
+		virtual bool fork_out_of_layer(unscoped why) {
+			(void)why;
+			return false;
+		}
 
 	protected:
 		~hook_runner() = default;
@@ -2898,7 +2929,7 @@ private:
 	void save_function(std::string_view name);
 	void save_alias(std::string_view name);
 	void save_umask();
-	void save_cwd();
+	bool save_cwd();
 	void save_command_hash();
 	void save_positional();
 	void save_directory_stack();

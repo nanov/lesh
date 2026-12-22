@@ -600,7 +600,8 @@ builtin_result cd_to(shell_state& state, char** argv, bool stack_move) {
 		// text says.
 		// chdir(2) itself, not std::filesystem::current_path, which is the
 		// same call behind an error_code and a libc++ import (#357).
-		state.note_cwd_change();
+		if (state.note_cwd_change())
+			return {0};
 		if (::chdir(curpath.c_str()) != 0)
 			return failed(operand, errno);
 		next_pwd = shell_state::physical_working_directory();
@@ -618,7 +619,8 @@ builtin_result cd_to(shell_state& state, char** argv, bool stack_move) {
 		// The CANONICAL path is what gets chdir'd, not the operand: under -L the two
 		// name different directories whenever a symlink and a `..` meet, and PWD has
 		// to describe the one the shell actually moved to.
-		state.note_cwd_change();
+		if (state.note_cwd_change())
+			return {0};
 		if (::chdir(next_pwd.c_str()) != 0)
 			return failed(operand, errno);
 	}
@@ -2177,8 +2179,9 @@ builtin_result builtin_trap(shell_state& state, char** argv) {
 		const emulation shell = state.current_emulation().shell;
 		if (shell == emulation::zsh || shell == emulation::lesh)
 			for (int signo = 0; signo < kTrapConditions; ++signo)
-				if (sigs.disposition_of(signo) != disposition::default_action)
-					state.change_trap(signo, shell_state::trap_change::reset);
+				if (sigs.disposition_of(signo) != disposition::default_action &&
+				    state.change_trap(signo, shell_state::trap_change::reset))
+					return {0};
 		return trap_condition_status(0);
 	}
 
@@ -2194,12 +2197,17 @@ builtin_result builtin_trap(shell_state& state, char** argv) {
 			sigs.set_err_spelling(std::string_view{argv[s]} == "ERR");
 		// zsh's LOCAL_TRAPS (#286), a TRAPxxx function this replaces and the
 		// call a zsh EXIT trap belongs to: shell_state's one door.
+		// A lazy fork's parent (#331 phase 4) changes nothing more: its child
+		// does it all.
+		bool left = false;
 		if (reset_only)
-			state.change_trap(signo, shell_state::trap_change::reset);
+			left = state.change_trap(signo, shell_state::trap_change::reset);
 		else if (action.empty())
-			state.change_trap(signo, shell_state::trap_change::ignore);
+			left = state.change_trap(signo, shell_state::trap_change::ignore);
 		else
-			state.change_trap(signo, shell_state::trap_change::command, action);
+			left = state.change_trap(signo, shell_state::trap_change::command, action);
+		if (left) [[unlikely]]
+			return {0};
 	}
 	return trap_condition_status(status);
 }
@@ -3682,7 +3690,8 @@ builtin_result leshper_lua_reload(shell_state& state, char** operands) {
 		return {2};
 	}
 	lua_console* const lua = state.lua();
-	state.note_unscoped(shell_state::unscoped::lua);
+	if (state.note_unscoped(shell_state::unscoped::lua))
+		return {0};
 	const int status = lua == nullptr ? -1 : lua->reload();
 	if (status < 0) {
 		report("leshper: lua reload: no config loaded in this shell");
@@ -4661,7 +4670,8 @@ void shell_state::merge_extension_builtins() {
 
 std::int32_t shell_state::add_extension_builtin(std::string_view name, lesh_builtin_fn fn,
                                                 void* userdata) {
-	note_unscoped(unscoped::extension);
+	if (note_unscoped(unscoped::extension))
+		return LESH_ERR_REFUSED;
 	if (find_core(name) != nullptr)
 		return LESH_ERR_REFUSED;
 	for (extension_builtin& mine : _registered_builtins)
@@ -4683,7 +4693,8 @@ std::int32_t shell_state::add_extension_builtin(std::string_view name, lesh_buil
 }
 
 bool shell_state::remove_extension_builtin(std::string_view name) {
-	note_unscoped(unscoped::extension);
+	if (note_unscoped(unscoped::extension))
+		return false;
 	for (std::size_t i = 0; i < _registered_builtins.size(); ++i) {
 		if (_registered_builtins[i].name != name)
 			continue;
@@ -4828,8 +4839,9 @@ void discard_unwritten_output() noexcept {
 [[nodiscard]] builtin_result run_extension(shell_state& state, const extension_builtin& one,
                                            char** argv) {
 	// Lua's state and a C module's are their own: a layer cannot take back
-	// what this call does to them (#331).
-	state.note_unscoped(shell_state::unscoped::extension);
+	// what this call does to them (#331): the lazy fork's child runs it.
+	if (state.note_unscoped(shell_state::unscoped::extension))
+		return {0};
 	const int write_failure = one.write_failure;
 	const bool trap_pending = g_pending[SIGPIPE] != 0;
 	// AN EXTENSION BUILTIN MAY RUN ANOTHER (#318): a `lesh.lazy` placeholder runs

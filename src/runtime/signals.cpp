@@ -734,6 +734,30 @@ void signal_state::reset_for_subshell() {
 	g_pipe_caught = 0;
 }
 
+void signal_state::adopt_table_in_child(const saved_table* before) {
+	// The kernel holds what it held when the outermost layer opened: the
+	// parent's table then (`before`, when a layer saved it), the interactive
+	// defaults, and nothing the layers changed, since they changed the table
+	// only. Each signal whose entry differs is put as the table now says:
+	// the handlers the layer reset go back to the default action as
+	// reset_for_subshell's do, and the body's own ignores and resets arrive.
+	// Signals the shell never set keep what they had, as a forked child's do.
+	drop_interactive_defaults();
+	if (before != nullptr && before->taken())
+		for (int i = 1; i < kMaxSignal; ++i)
+			if (before->_entries[i].how != _entries[i].how)
+				install(i);
+	// reset_for_subshell's SIGPIPE rule (#233).
+	if (_entries[SIGPIPE].how == disposition::default_action &&
+	    !_entries[SIGPIPE].inherited_ignore_stands)
+		install(SIGPIPE);
+	g_any_pending = 0;
+	for (int i = 0; i < kMaxSignal; ++i)
+		g_pending[i] = 0;
+	g_pipe_owned = 0;
+	g_pipe_caught = 0;
+}
+
 void signal_state::reset_handlers_in_table() noexcept {
 	// The same entries reset_for_subshell reverts - EXIT through the last
 	// signal, ZERR left alone - and nothing it does to the process.
