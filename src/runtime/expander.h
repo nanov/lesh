@@ -1232,6 +1232,26 @@ private:
 	[[gnu::noinline]] expansion_status expand_modifier_operator(
 		std::string_view name, bool found, std::string_view body, expand_context ctx,
 		tl::arena_array<std::string_view>& out, bool& nothing) noexcept;
+	// bash's case modification (#429): `${x^pat}` and `${x,pat}` the first
+	// character upper- or lower-cased when it matches, `${x~pat}` its case
+	// toggled, and doubled every character that matches. `spelling` is the
+	// operator, `argument` the pattern as written: none matches everything.
+	// Refused, as zsh and dash refuse it, outside the bash preset. On a scalar
+	// or `$@`/`$*`; case_elements on an Array's elements, each on its own
+	// before any join, which is bash's order.
+	[[gnu::noinline]] expansion_status expand_case_operator(
+		std::string_view name, bool found, std::string_view value, std::string_view spelling,
+		std::string_view argument, std::string_view body, expand_context ctx,
+		tl::arena_array<std::string_view>& out, bool& nothing) noexcept;
+	[[gnu::noinline]] expansion_status case_elements(const selection& sel, std::string_view spelling,
+	                                                 std::string_view argument, std::string_view body,
+	                                                 expand_context ctx,
+	                                                 tl::arena_array<std::string_view>& out,
+	                                                 bool& nothing) noexcept;
+	// One value with its case changed; `pattern` expanded, empty for every
+	// character. Pinned.
+	[[nodiscard]] std::string_view case_changed(std::string_view value, std::string_view spelling,
+	                                            std::string_view pattern) noexcept;
 	// zsh's unbraced `$x:h`, `$a[1]:t:u`, `$x:s/l/r/` (not under ksharrays):
 	// `end` is where the name's segment ends. Where lexing goes on, or 0 when no
 	// modifier follows and the bytes stay text.

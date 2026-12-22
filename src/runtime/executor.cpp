@@ -10011,6 +10011,49 @@ node_index lone_input_redirection(const tree& inner) noexcept {
 	return redirect;
 }
 
+// Whether a file test among `test`'s or `['s expanded operands asks about the
+// file fd 1 is (#432). In a `$( )` that runs in the shell, fd 1 is the shell's,
+// where the forked child had the capture pipe, so `[ -p "$f" ]` with f set to
+// /dev/stdout answered for the wrong file. The spelling cannot settle it - a
+// relative `stdout` with the cwd in /dev, `//dev/stdout`, `/dev/./fd/1`, a
+// symlink to any of them - so the operand is asked where it leads. On macOS
+// its realpath is under /dev/fd/ (a stat through fdesc keeps the inode of a
+// file but not its device, and gives a pipe an inode of its own); on Linux
+// /proc/self/fd/1 resolves to the file itself, or not at all for a pipe, and
+// a stat compared with fstat(1) answers. Only an operand a file operator
+// reads is asked. A file that is fd 1's under its own name matches too and
+// forks for nothing; the answer is the same either way.
+bool file_test_reaches_stdout(char* const* argv) noexcept {
+	const auto binary = [](std::string_view w) { return w == "-nt" || w == "-ot" || w == "-ef"; };
+	const auto file_operator = [&](std::string_view w) {
+		return binary(w) || (w.size() == 2 && w[0] == '-' &&
+		                     std::string_view{"abcdefgGhkLNOprsSuwx"}.find(w[1]) !=
+		                         std::string_view::npos);
+	};
+	struct stat out {};
+	bool have_out = false;
+	for (size_t i = 1; argv[i] != nullptr; ++i) {
+		// The operand after a file operator, or the left one of a binary one.
+		if (!file_operator(argv[i - 1]) && (argv[i + 1] == nullptr || !binary(argv[i + 1])))
+			continue;
+		if (!have_out) {
+			if (::fstat(STDOUT_FILENO, &out) != 0)
+				return false;
+			have_out = true;
+		}
+		char resolved[PATH_MAX];
+		if (::realpath(argv[i], resolved) != nullptr) {
+			const std::string_view r{resolved};
+			if (r.starts_with("/dev/fd/") || r.starts_with("/proc/"))
+				return true;
+		}
+		struct stat st {};
+		if (::stat(argv[i], &st) == 0 && st.st_dev == out.st_dev && st.st_ino == out.st_ino)
+			return true;
+	}
+	return false;
+}
+
 } // namespace
 
 // THE FILE, READ BY THE SHELL (#296). ksh reads `$(<file)` in the parent
@@ -10256,7 +10299,7 @@ bool tree_walking_executor::builtin_fits_capture(char* const* argv) const {
 		    operand.find("/proc/") != std::string_view::npos)
 			return false;
 	}
-	return true;
+	return !file_test_reaches_stdout(argv);
 }
 
 // THE SUBSHELL, SKIPPED ENTIRELY (#291). The builtin writes into a string this
@@ -11036,7 +11079,7 @@ bool tree_walking_executor::builtin_fits_layer(const builtin_lookup& builtin,
 		for (char* const* a = argv + 1; *a != nullptr; ++a)
 			if (std::string_view{*a} == "-t" || names_standard_output(*a))
 				return false;
-		return true;
+		return !file_test_reaches_stdout(argv);
 	}
 	if (name == "print") {
 		// -s, -S and -z write the history and the editor's buffer stack, -c

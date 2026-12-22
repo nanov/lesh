@@ -71,3 +71,6 @@ setopt rcexpandparam; arr=(a "" b); a=(1 2); print -l $arr .; print -l x$arr[2,3
 
 --- a search of a hash that finds nothing is no field in quotes
 typeset -A hash; hash=(X x Y y); f() { print $#; }; f "${(@)hash[(I)Z]}"; f x "${hash[(I)Z][@]}"; f "${(@)hash[(I)?]}"
+
+--- bash's case modification is a bad substitution here (#429)
+for f in '${x^^}' '${x,}' '${x~~}' '${x^[a]}'; do (x=ab; eval "echo $f"; echo no) 2>/dev/null; echo "st=$?"; done

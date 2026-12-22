@@ -652,8 +652,8 @@ b'
 === expect
 615c7162.
 706c61696e.
-5c7530303431.
-5c553030303030303431.
+41.
+41.
 615c0a62.
 
 # `\q` is `\q`, both bytes, as in bash; zsh would print `aqb`.
@@ -793,3 +793,6 @@ cat <<-'E'
 
 --- a dollar before = or ~ is text: zsh's switches are not POSIX (#351)
 v='a b'; set -- x; echo $=v $~v "$=v" $=1 $==v
+
+--- bash's case modification is a bad substitution here (#429)
+for f in '${x^^}' '${x,}' '${x~~}' '${x^[a]}'; do (x=ab; eval "echo $f"; echo no) 2>/dev/null; echo "st=$?"; done

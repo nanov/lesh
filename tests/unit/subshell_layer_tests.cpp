@@ -410,6 +410,21 @@ TEST_F(SubshellLayerLane, BuiltinsWithEffectsOutsideTheLayerForkTheBody) {
 	EXPECT_EQ(value_of("x"), "pipe");
 	EXPECT_EQ(forks("x=$(echo k >/dev/stdout)"), 1u);
 	EXPECT_EQ(value_of("x"), "k");
+	// #432: a file test of fd 1 however the operand reaches it - expanded,
+	// relative to a cwd in /dev, or spelled with extra slashes or dots.
+	for (const char* body :
+	     {"f=/dev/stdout; [ -p \"$f\" ]", "cd /dev; [ -p stdout ]", "cd /dev; test -e fd/1",
+	      "cd /; [ -p dev/stdout ]", "[ -p //dev/stdout ]", "[ -p /dev/./fd/1 ]",
+	      "cd /dev; [ stdout -ef /dev/null ]", "cd /dev; [ /dev/null -ot stdout ]"}) {
+		const std::string src = std::string{"x=$("} + body + "; echo $?)";
+		EXPECT_EQ(forks(src), 1u) << src;
+	}
+	// A file test of anything else, and a word no file operator reads, stay.
+	for (const char* body : {"cd /dev; [ -c null ]", "cd /dev; [ stdout = x ]",
+	                         "cd /dev; [ -n stdout ]", "[ -d / ]"}) {
+		const std::string src = std::string{"x=$("} + body + "; echo $?)";
+		EXPECT_EQ(forks(src), 0u) << src;
+	}
 	EXPECT_EQ(forks("x=$(echo l 2>&1)"), 1u);
 	EXPECT_EQ(value_of("x"), "l");
 	// Inside a function the same questions are asked as it runs.
@@ -705,6 +720,20 @@ TEST_F(SubshellLayerEquivalence, OutputRedirectionsInsideTheBody) {
 	              "x=$(echo hidden >/dev/null; echo shown); echo \"[$x]\"\n")
 	              .out,
 	          "err\n[out]\n[out]\ninner\nnested\nb\n[a\nc]\n[shown]\n");
+}
+
+// #432: with the shell's fd 1 a regular file, a file test of fd 1 tells the
+// capture pipe from it, however the operand names fd 1.
+TEST_F(SubshellLayerEquivalence, AFileTestOfStandardOutputAsksAboutTheCapture) {
+	EXPECT_EQ(run("T=$PWD; f=/dev/stdout; {\n"
+	              "x=$([ -p \"$f\" ] && echo pipe; :); echo \"1 [$x]\"\n"
+	              "x=$(cd /dev; [ -p stdout ] && echo pipe; :); echo \"2 [$x]\"\n"
+	              "x=$(cd /; [ -f dev/fd/1 ] && echo file; :); echo \"3 [$x]\"\n"
+	              "x=$([ -p //dev/stdout ] && echo pipe; :); echo \"4 [$x]\"\n"
+	              "x=$(cd /dev; test -p stdout); echo \"5 $?\"\n"
+	              "} >\"$T/o\"; cat \"$T/o\"\n")
+	              .out,
+	          "1 [pipe]\n2 [pipe]\n3 []\n4 [pipe]\n5 0\n");
 }
 
 TEST_F(SubshellLayerEquivalence, LargeOutputDoesNotBlock) {

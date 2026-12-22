@@ -203,3 +203,15 @@ x=$( (whence -v cd; print -u1 one) ); print "[$x]"
 (read -e v <<< echoed; print "[$v]")
 (read -E w <<< both; print "[$w]")
 (type cd; trap 'print t' USR1; trap) 2>&1
+
+# T05: a file test of fd 1 asks about the capture, however the operand names
+# it - expanded, relative, extra slashes (#432). fd 1 a file, so a pipe tells.
+--- T05
+T=$PWD; f=/dev/stdout
+{
+x=$([ -p "$f" ] && echo pipe; :); echo "1 [$x]"
+x=$(cd /dev; [ -p stdout ] && echo pipe; :); echo "2 [$x]"
+x=$(cd /; [ -f dev/fd/1 ] && echo file; :); echo "3 [$x]"
+x=$([ -p //dev/stdout ] && echo pipe; :); echo "4 [$x]"
+x=$(cd /dev; test -p stdout); echo "5 $?"
+} >"$T/o"; cat "$T/o"; rm -f "$T/o"

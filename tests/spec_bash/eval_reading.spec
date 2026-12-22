@@ -49,3 +49,15 @@ set -e
 eval 'false
 echo no'
 echo "not reached"
+
+--- $'\u' and $'\U' decode a code point, built by eval or written (#430)
+v=00e9
+eval "c=\$'\\u$v'"
+printf '%s\n' "$c"
+eval "c=\$'\\U0001F$v'"
+printf '%s\n' "$c" "$c" | od -An -tx1
+f() { eval "c=\$'\\u$1'"; printf '[%s]\n' "$c"; }
+f 263a
+f 41
+printf '[%s]\n' $'\u41' $'\U1F600' $'\U00110000' | od -An -tx1
+printf '[%s]\n' $'\u' $'\uZ' $'a\U' $'\u{41}'

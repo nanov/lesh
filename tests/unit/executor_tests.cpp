@@ -2798,6 +2798,25 @@ TEST_F(ExecutorTest, ASubstringThatCannotBeTakenIsFatal) {
 	state.install_emulation({emulation::sh, true});  // POSIX's status
 	EXPECT_EQ(run("x=abc; echo ${x^^}; exit 42"), 2);
 	EXPECT_EQ(run("set -u; echo ${unset:1}; exit 42"), 2);
+	state.install_emulation({emulation::bash, true});  // bash's case modification (#429)
+	EXPECT_EQ(run("x=abc; echo ${x^^} >/dev/null; exit 42"), 42);
+}
+
+// #429 end to end, under the bash preset: an Array's elements each on their
+// own before "${a[*]}" joins them, a hash's values, an element, `set -u`, and
+// a value that goes on to split and glob.
+TEST_F(ExecutorTest, CaseModificationRunsEndToEndUnderBash) {
+	state.install_emulation({emulation::bash, true});
+	EXPECT_EQ(capture("a=(xy zW); echo \"${a[*]^}\" / \"${a[@]^}\" / \"${a[1],,}\" / \"${a[@]:1}\""),
+	              "Xy ZW / Xy ZW / zw / zW\n");
+	EXPECT_EQ(capture("declare -A h=([k]=vv); echo \"${h[@]^^}\" \"${h[k]^}\"; b=(); echo \"[${b[@]^^}]\""),
+	          "VV Vv\n[]\n");
+	EXPECT_EQ(capture("set -- 'p q' r; printf '<%s>' ${@^} \"${@^}\" \"${*^}\"; echo"),
+	          "<P><q><R><P q><R><P q R>\n");
+	EXPECT_EQ(capture("w='a b'; printf '<%s>' ${w^^} \"${w^^}\"; x=AbC; y=${x^^};"
+	                  " case ABC in ${x^^}) echo \" $y\";; esac"),
+	          "<A><B><A B> ABC\n");
+	EXPECT_EQ(run("set -u; echo ${nope^^}; exit 42"), 2) << "an unset name under set -u";
 }
 
 // ${x/pat/rep} (#240), end to end: the positional parameters per element, the
