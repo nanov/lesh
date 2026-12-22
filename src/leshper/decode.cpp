@@ -832,19 +832,17 @@ void input_decoder::note_report(std::string_view rest, unsigned char intermediat
 		_replies.primary = true;
 		// The attributes, each below 64 a bit: `62;22;52` is a VT220 with ANSI
 		// colour and OSC 52.
+		// The digits are the one numeric parser's, as in `parse_parameters`.
+		const auto limit = static_cast<std::uint64_t>(policy_for(numeric_site::csi_parameter).high);
 		std::uint64_t attributes = 0;
-		unsigned value = 0;
-		for (std::size_t at = 3; at < rest.size(); ++at) {
-			const char c = rest[at];
-			if (c >= '0' && c <= '9') {
-				value = std::min(value * 10 + static_cast<unsigned>(c - '0'), 1000u);
-				continue;
-			}
-			if (value < 64)
-				attributes |= std::uint64_t{1} << value;
-			value = 0;
-			if (c != ';')
+		for (std::size_t at = 3; at < rest.size();) {
+			const digit_run run = scan_digits(rest.substr(at), 10, limit);
+			if (run.consumed != 0 && run.value < 64)
+				attributes |= std::uint64_t{1} << run.value;
+			at += run.consumed;
+			if (at >= rest.size() || rest[at] != ';')
 				break;
+			++at;
 		}
 		_replies.primary_attributes = attributes;
 		// Every other answer comes before the DA1 one, or not at all.
