@@ -193,6 +193,8 @@ public:
 	// reports and carries on, so the shell it carries on as must still be the one
 	// POSIX describes.
 	void restore_interactive_defaults();
+	// Whether they are in force in this process.
+	[[nodiscard]] bool interactive_defaults() const noexcept { return _interactive_defaults; }
 
 	// True when `signo` has arrived and the interactive default is all there is to
 	// answer it, so the executor must abandon the command it is running rather than

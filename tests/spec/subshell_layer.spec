@@ -889,3 +889,22 @@ tool 2>/dev/null || echo "none $?"
 --- R06
 x=$(:; seq 1 30000; echo end); echo ${#x}
 x=$(:; seq 1 30000 | tr 0 o; echo end); echo ${#x}
+
+# R07: phase 5 (a trap on a real signal keeps the fork: `kill $PPID` reaches a
+# subshell whose traps were reset; yash's sigint1-p.tst "cmdsub ... command")
+--- R07
+# stderr silenced: dash reports the signal, lesh does not
+exec 2>/dev/null
+trap 'echo trapped; trap - INT' INT
+x=$(/bin/sh -c 'kill -s INT $PPID'; echo not printed); s=$?; echo "[$x] $s"
+f() { :; }
+x=$(f; /bin/sh -c 'kill -s INT $PPID'; echo not printed); s=$?; echo "[$x] $s"
+trap 'echo trapped-term' TERM
+x=$(f; /bin/sh -c 'kill -s TERM $PPID' | cat; echo not printed); s=$?; echo "[$x] $s"
+
+# R08: phase 5, no trap: a spawned command's parent is the shell, so `kill
+# $PPID` with default dispositions ends the shell itself
+--- R08 [divergence: owner question on #331 phase 5 ($PPID in a layered body). dash, bash and zsh run the command under a subshell, so the kill ends the subshell, $? is 143 and `after 143` is printed; LESH_SPAWN=fork and LESH_SUBSHELL=fork do the same. -15: lesh dies of the SIGTERM]
+x=$(/bin/sh -c 'kill -s TERM $PPID'; echo not printed); echo "after $?"
+=== expect [status: -15]
+

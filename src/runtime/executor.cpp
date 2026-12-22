@@ -10063,7 +10063,8 @@ first_process starts_with_a_process(const shell_state& state, const tree& t) noe
 // and never-fork phase 1) refused it - for a word with an effect, which the
 // layer keeps, or for what the spawn lane cannot carry, where the layer forks
 // at once for about what the forked lane costs. Under LESH_SPAWN=fork the
-// layer would fork at once for either, so both keep phase 4's refusal.
+// layer would fork at once for either, so both keep phase 4's refusal. So
+// does a trap on a real signal, where spawn_in_layer refuses too.
 bool tree_walking_executor::body_fits_layer(const tree& t, std::string_view code) const {
 	(void)code;
 	if (t.root() == syntax::no_node || t.has_errors() || t.holds_no_command())
@@ -10076,7 +10077,7 @@ bool tree_walking_executor::body_fits_layer(const tree& t, std::string_view code
 		case first_process::none:
 			return true;
 		case first_process::command:
-			return _state.spawns_without_fork();
+			return _state.spawns_without_fork() && !_state.signal_handlers_installed();
 		case first_process::job:
 			return false;
 	}
@@ -10307,7 +10308,10 @@ drain_end read_while_running(int fd, pid_t pid, tl::string& sink) noexcept {
 //
 // Refused, and the body forks as in phase 4: LESH_SPAWN=fork, a process
 // substitution, zsh's command_not_found_handler and autocd (both shell code),
-// and redirections the spawn lane keeps on the fork (redirections_fit_spawn).
+// redirections the spawn lane keeps on the fork (redirections_fit_spawn), and
+// any trap on a real signal in force (shell_state::signal_handlers_installed):
+// the forked body's command had the subshell as its parent, whose traps were
+// reset, so `kill -s INT $PPID` killed the subshell and not this shell.
 int tree_walking_executor::spawn_in_layer(tl::arena_array<char*>& argv,
                                           const tl::arena_array<std::string_view>& assignments,
                                           tl::arena_blocks& blocks, const command_prefix& cmd,
@@ -10316,6 +10320,10 @@ int tree_walking_executor::spawn_in_layer(tl::arena_array<char*>& argv,
 		return kLaneRefused;
 	if (_state.lookup_function("command_not_found_handler") != nullptr ||
 	    _state.opts().on(zsh_opt::opt::autocd)) [[unlikely]]
+		return kLaneRefused;
+	// A trap on a real signal: a command that signals its parent (`kill -s INT
+	// $PPID`) must reach a subshell whose traps were reset, not this shell.
+	if (_state.signal_handlers_installed()) [[unlikely]]
 		return kLaneRefused;
 	if (has_redirections(t, n) && !redirections_fit_spawn(t, n))
 		return kLaneRefused;
@@ -10381,10 +10389,11 @@ int tree_walking_executor::spawn_in_layer(tl::arena_array<char*>& argv,
 // phase 1) with the layer's sink as the last stage's capture, its bytes
 // appended after what the body printed. Refused - and the body forks - for
 // whatever that lane refuses, and when a redirection around it took the sink
-// aside (fd 1 is then a file, the forked body's case, kept there).
+// aside (fd 1 is then a file, the forked body's case, kept there), or
+// under a trap on a real signal, as spawn_in_layer.
 int tree_walking_executor::pipeline_in_layer(const tree& t, node_index n) {
 	tl::string* const sink = _state.captured_output();
-	if (sink == nullptr)
+	if (sink == nullptr || _state.signal_handlers_installed())
 		return kLaneRefused;
 	tl::arena_array<char> out{_pool, 256};
 	const int status = run_pipeline_without_fork(t, n, &out);
