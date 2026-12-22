@@ -619,6 +619,23 @@ private:
 	struct background_pipeline;
 	int wait_background_pipeline(const background_pipeline& job);
 	int run_negation(const syntax::tree& t, syntax::node_index n);
+	// $pipestatus (#421). A command records its status as a pipeline of one
+	// when the preset says it does - a bit the tree set as it was built
+	// (syntax::node_flags) - and a pipeline records its stages, `!` what was
+	// under it. Where the command was a stage, or under `!` or `time`, what
+	// records after it wins.
+	int noted(const syntax::tree& t, syntax::node_index n, int status) {
+		if ((t[n].flags & _state.records_mask()) != 0)
+			_state.record_status(status);
+		return status;
+	}
+	int run_brace_group(const syntax::tree& t, syntax::node_index n);
+	void note_negation(syntax::node_kind kind, int inner, int status);
+	int run_trap_action(int signo, bool function, const tl::string& command);
+	// A pipeline's statuses, one per stage. zsh leaves out a last stage the
+	// shell ran that was assignments alone.
+	void record_pipeline(const syntax::tree& t, syntax::node_index n, const int* statuses,
+	                     uint32_t count, bool last_in_shell);
 	// zsh's and bash's `time` and `coproc` (job_keywords.cpp).
 	// Out of line under LTO too: run_node's frame is every command's.
 	[[gnu::noinline]] int run_timed(const syntax::tree& t, syntax::node_index n);
@@ -916,6 +933,9 @@ private:
 		bool lazy = false;
 		tl::string* sink = nullptr;
 		size_t suspended = 0;
+		// $pipestatus as the layer found it: the body's pipelines are the
+		// child's, and the parent sees only the subshell's own status (#421).
+		shell_state::status_snapshot statuses;
 	};
 	[[nodiscard]] bool enter_layer(layer_entry& entry, subshell_role role);
 	// The boundary: contains the unwinds, runs the layer's EXIT trap, puts the

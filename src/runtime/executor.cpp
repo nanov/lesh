@@ -2130,6 +2130,7 @@ bool tree_walking_executor::enter_layer(layer_entry& entry, subshell_role role) 
 	// puts the parent's back at the boundary.
 	entry.exit_trap_ran = std::exchange(_exit_trap_ran, false);
 	entry.suspended = _suspended_sinks.size();
+	entry.statuses = _state.save_statuses();
 	_layer_stack.push_back(&entry);
 	return true;
 }
@@ -2195,6 +2196,7 @@ int tree_walking_executor::leave_layer(const layer_entry& entry, int status) {
 		_disowned.push_back(_background[i]);
 	_background.resize(entry.background);
 	_background_pipelines.resize(entry.pipelines);
+	_state.restore_statuses(entry.statuses);
 	if (_state.leave_layer() == shell_state::layer_exit::cwd_lost) [[unlikely]] {
 		// ksh93u+m's rule (NEWS L3747): a shell that cannot get back to its
 		// directory must not go on running commands somewhere else.
@@ -2532,6 +2534,9 @@ bool tree_walking_executor::run_hook(shell_state::hook_function which,
                                      std::span<const std::string_view> args) {
 	const std::string_view name = shell_state::hook_name(which);
 	const int status_before = _state.last_status();
+	// A hook leaves $pipestatus as it found it, as zsh's doshfunc does with
+	// noreturnval: a prompt that shows it shows the command line's (#421).
+	const shell_state::status_hold statuses{_state};
 	if (_state.has_hook_function(which))
 		call_hook_function(name, args);
 	if (_state.has_hook_array(which)) {
@@ -3151,6 +3156,17 @@ int tree_walking_executor::run_command_list(const tree& t, node_index list,
 	_state.set_last_status(status);
 }
 
+// bash puts PIPESTATUS back after a trap; zsh only after a TRAPNAL function
+// (doshfunc's noreturnval), not after a trap string (#421). Out of the line
+// run_pending_traps runs per command, with the snapshot's frame.
+[[gnu::cold, gnu::noinline]] int tree_walking_executor::run_trap_action(int signo, bool function,
+                                                                       const tl::string& command) {
+	if (!function && _state.statuses_style() != shell_state::status_style::bash)
+		return run_source(command);
+	const shell_state::status_hold statuses{_state};
+	return function ? call_trap_function(signo) : run_source(command);
+}
+
 [[gnu::cold, gnu::noinline]] int tree_walking_executor::call_trap_function(int signo) {
 	const tl::string name = _state.trap_function_name(signo);
 	char digits[16];
@@ -3306,7 +3322,7 @@ void tree_walking_executor::run_pending_traps() {
 		const std::optional<int> outer = _state.trap_entry_status();
 		_state.set_trap_entry_status(saved);
 		_trap_running.set(static_cast<size_t>(signo));
-		const int in_trap = function ? call_trap_function(signo) : run_source(command);
+		const int in_trap = run_trap_action(signo, function, command);
 		_trap_running.reset(static_cast<size_t>(signo));
 		_state.set_trap_entry_status(outer);
 		// zsh: a TRAPxxx that returns non-zero is an interrupt.
@@ -3414,54 +3430,26 @@ int tree_walking_executor::run_node(const tree& t, node_index n) {
 	// asks - see shell_state::set_command_origin.
 	_state.set_command_origin(t, t.span_of(t[n]).offset);
 	switch (t[n].kind) {
-		case node_kind::simple_command: return run_simple_command(t, n);
+		case node_kind::simple_command: return noted(t, n, run_simple_command(t, n));
 		case node_kind::pipeline:       return run_pipeline(t, n);
 		case node_kind::negation:       return run_negation(t, n);
 		case node_kind::and_or:         return run_and_or(t, n);
 		case node_kind::compound_list: return run_compound_list(t, n);
-		case node_kind::if_clause:     return run_if(t, n);
-		case node_kind::while_loop:    return run_loop(t, n, /*until=*/false);
-		case node_kind::until_loop:    return run_loop(t, n, /*until=*/true);
-		case node_kind::for_loop:      return run_for(t, n);
-		case node_kind::arith_command: return run_arith_command(t, n);
-		case node_kind::for_arith:     return run_for_arith(t, n);
-		case node_kind::repeat_loop:   return run_repeat(t, n);
-		case node_kind::try_always:    return run_try_always(t, n);
-		case node_kind::case_clause:   return run_case(t, n);
-		case node_kind::conditional:   return run_conditional(t, n);
-		case node_kind::brace_group: {
-			// A brace group may carry redirections when it was produced by
-			// attach_trailing_redirects for `if ...; fi > file`. Applying them here
-			// covers both the written `{ ...; } > file` and the synthesised case.
-			//
-			// WITHOUT ONE THERE IS NOTHING TO FLUSH FOR (#324): the flushes keep
-			// bytes on the fd they were written for, and no fd changes here. Every
-			// command inside flushes what it wrote itself.
-			if (!has_redirections(t, n))
-				return run_node(t, t.child_of(t[n], 0));
-			// `done < <(cmd)` (#400): finished once the body is over.
-			const process_sub_scope process_subs{*this};
-			tl::arena_array<saved_fd> saved{_pool, 4};
-			flush_command_streams();
-			if (!apply_redirections(t, n, &saved)) {
-				restore_fds(saved);
-				// POSIX: a redirection error on a COMPOUND command does not exit a
-				// non-interactive shell, unlike one on a special builtin.
-				return redirection_error_status();
-			}
-			// run_node, not run_compound_list: a written brace group's child IS a
-			// compound_list, but a synthesised one wraps whatever construct carried
-			// the redirection. Calling run_compound_list directly iterated a for
-			// loop's WORDS as if they were commands.
-			const int status = run_node(t, t.child_of(t[n], 0));
-			flush_command_streams();
-			restore_fds(saved);
-			return status;
-		}
-		case node_kind::subshell:      return run_subshell(t, n);
-		case node_kind::function_definition: return run_function_definition(t, n);
+		case node_kind::if_clause: return noted(t, n, run_if(t, n));
+		case node_kind::while_loop: return noted(t, n, run_loop(t, n, /*until=*/false));
+		case node_kind::until_loop: return noted(t, n, run_loop(t, n, /*until=*/true));
+		case node_kind::for_loop: return noted(t, n, run_for(t, n));
+		case node_kind::arith_command: return noted(t, n, run_arith_command(t, n));
+		case node_kind::for_arith: return noted(t, n, run_for_arith(t, n));
+		case node_kind::repeat_loop: return noted(t, n, run_repeat(t, n));
+		case node_kind::try_always: return noted(t, n, run_try_always(t, n));
+		case node_kind::case_clause: return noted(t, n, run_case(t, n));
+		case node_kind::conditional: return noted(t, n, run_conditional(t, n));
+		case node_kind::brace_group: return noted(t, n, run_brace_group(t, n));
+		case node_kind::subshell: return noted(t, n, run_subshell(t, n));
+		case node_kind::function_definition: return noted(t, n, run_function_definition(t, n));
 		case node_kind::async_list:          return run_async(t, n);
-		case node_kind::timed_pipeline:      return run_timed(t, n);
+		case node_kind::timed_pipeline: return noted(t, n, run_timed(t, n));
 		case node_kind::coproc:              return run_coproc(t, n);
 		case node_kind::error:
 			report("syntax error near '%.*s'",
@@ -3470,6 +3458,36 @@ int tree_walking_executor::run_node(const tree& t, node_index n) {
 		default:
 			return 0;
 	}
+}
+
+int tree_walking_executor::run_brace_group(const tree& t, node_index n) {
+	// A brace group may carry redirections when it was produced by
+	// attach_trailing_redirects for `if ...; fi > file`. Applying them here
+	// covers both the written `{ ...; } > file` and the synthesised case.
+	//
+	// WITHOUT ONE THERE IS NOTHING TO FLUSH FOR (#324): the flushes keep
+	// bytes on the fd they were written for, and no fd changes here. Every
+	// command inside flushes what it wrote itself.
+	if ((t[n].flags & syntax::redirected) == 0)
+		return run_node(t, t.child_of(t[n], 0));
+	// `done < <(cmd)` (#400): finished once the body is over.
+	const process_sub_scope process_subs{*this};
+	tl::arena_array<saved_fd> saved{_pool, 4};
+	flush_command_streams();
+	if (!apply_redirections(t, n, &saved)) {
+		restore_fds(saved);
+		// POSIX: a redirection error on a COMPOUND command does not exit a
+		// non-interactive shell, unlike one on a special builtin.
+		return redirection_error_status();
+	}
+	// run_node, not run_compound_list: a written brace group's child IS a
+	// compound_list, but a synthesised one wraps whatever construct carried
+	// the redirection. Calling run_compound_list directly iterated a for
+	// loop's WORDS as if they were commands.
+	const int status = run_node(t, t.child_of(t[n], 0));
+	flush_command_streams();
+	restore_fds(saved);
+	return status;
 }
 
 // `! pipeline`. POSIX: status zero becomes one, anything non-zero becomes zero.
@@ -3485,7 +3503,27 @@ int tree_walking_executor::run_negation(const tree& t, node_index n) {
 		inner = run_node(t, t.child_of(t[n], 0));
 	}
 	_status_tested = true;  // POSIX exempts a `!` pipeline from `set -e`
-	return inner == 0 ? 1 : 0;
+	const int status = inner == 0 ? 1 : 0;
+	if (_state.statuses_style() != shell_state::status_style::none)
+		note_negation(t[t.child_of(t[n], 0)].kind, inner, status);
+	return status;
+}
+
+// $pipestatus (#421): a pipeline recorded its stages, un-negated, in both
+// shells. Of a lone command zsh records the status under the `!`, as it does
+// a pipeline's; so does bash of a simple command and a `( )`, but of `(( ))`
+// and `[[ ]]` the status after it, and of a compound command nothing (what
+// ran inside it recorded).
+[[gnu::noinline]] void tree_walking_executor::note_negation(node_kind kind, int inner,
+                                                            int status) {
+	if (_state.statuses_style() == shell_state::status_style::zsh) {
+		if (kind != node_kind::pipeline)
+			_state.record_status(inner);
+	} else if (kind == node_kind::arith_command || kind == node_kind::conditional) {
+		_state.record_status(status);
+	} else if (kind == node_kind::simple_command || kind == node_kind::subshell) {
+		_state.record_status(inner);
+	}
 }
 
 int tree_walking_executor::run_and_or(const tree& t, node_index n) {
@@ -5095,7 +5133,14 @@ bool tree_walking_executor::try_run_function(const tree& t, tl::arena_array<char
 			named.fixed_line = traced_fixed_line(target);
 		const zsh_frame_guard frame{_state, named};
 		const argzero_guard zero{_state, argv[0]};
-		status = run_node(*target.tree, target.body);
+		// A `{ }` body without redirections is its list: what it would
+		// record in $pipestatus the call records over (#421).
+		const tree& body = *target.tree;
+		const node& outer = body[target.body];
+		status = outer.kind == node_kind::brace_group &&
+		                 (outer.flags & syntax::redirected) == 0 && outer.children_count != 0
+		             ? run_node(body, body.child_of(outer, 0))
+		             : run_node(body, target.body);
 	}
 	// Said where the caller is, as zsh says it.
 	if (local_loops && _hidden_loops > 0 &&
@@ -9438,6 +9483,7 @@ int tree_walking_executor::run_pipeline_without_fork(const tree& t, node_index n
 			int wait_status = 0;
 			(void)reap(pids[i], WUNTRACED, &wait_status);
 			status = foreground_status(pids[i], wait_status);
+			statuses[i] = status;
 		}
 		if (status != 0)
 			rightmost_failure = status;
@@ -9453,6 +9499,8 @@ int tree_walking_executor::run_pipeline_without_fork(const tree& t, node_index n
 		if (ended_by != nullptr)
 			*ended_by = signo;
 	}
+	record_pipeline(t, n, statuses.data(), static_cast<uint32_t>(statuses.size()),
+	                shell_runs_last);
 	return _state.opts().pipefail ? rightmost_failure : last_status;
 }
 
@@ -9824,10 +9872,12 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool backgr
 	// the note asks about is by construction the member `$?` came from.
 	int last_wait = 0;
 	int rightmost_failure_wait = 0;
+	tl::arena_array<int> statuses{_pool, pids.size() + 1};
 	for (size_t i = 0; i < pids.size(); ++i) {
 		int wait_status = 0;
 		(void)reap(pids[i], WUNTRACED, &wait_status);
 		const int status = foreground_status(pids[i], wait_status);
+		statuses.push(status);
 		if (status != 0) {
 			rightmost_failure = status;
 			rightmost_failure_wait = wait_status;
@@ -9843,11 +9893,14 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool backgr
 	if (in_shell_status >= 0) {
 		last_status = in_shell_status;
 		last_wait = 0;
+		statuses.push(in_shell_status);
 		if (in_shell_status != 0) {
 			rightmost_failure = in_shell_status;
 			rightmost_failure_wait = 0;
 		}
 	}
+	record_pipeline(t, n, statuses.data(), static_cast<uint32_t>(statuses.size()),
+	                in_shell_status >= 0);
 	// The option is read AFTER the pipeline ran. Under sh every stage is its own
 	// process, so a stage that turns it on cannot change the status of the
 	// pipeline it belongs to - pipeline-p.tst's 'pipeline enabling pipefail does
@@ -9904,6 +9957,25 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool backgr
 // reaches the shell too, and the interactive host catches SIGINT without
 // SA_RESTART - a read that stopped on it would cut the output short of a child
 // that caught the interrupt and went on writing.
+// --- $pipestatus and $PIPESTATUS (#421) ----------------------------------------
+
+void tree_walking_executor::record_pipeline(const tree& t, node_index n, const int* statuses,
+                                            uint32_t count, bool last_in_shell) {
+	// zsh gives a last stage the shell ran a slot only when it was a builtin,
+	// a function or a compound command: `true | x=1` records one status.
+	if (last_in_shell && count > 1 && _state.statuses_style() == shell_state::status_style::zsh) {
+		const node& last = t[t.child_of(t[n], t[n].children_count - 1)];
+		if (last.kind == node_kind::simple_command) {
+			bool named = false;
+			for (uint32_t i = 0; i < last.children_count && !named; ++i)
+				named = t[t.child_of(last, i)].kind == node_kind::word;
+			if (!named)
+				--count;
+		}
+	}
+	_state.record_statuses({statuses, count});
+}
+
 void tree_walking_executor::drain_capture(int fd, tl::arena_array<char>& out) {
 	char buffer[4096];
 	for (;;) {
@@ -11114,6 +11186,9 @@ substitution_result tree_walking_executor::capture(std::string_view code,
 	// the shell that gets it right.
 	tl::buffer_pool inner_pool{BUFFER_POOL_SIZE};
 	const shell_state::alias_hold hold{_state};
+	// A body the shell runs itself - spawned, a builtin, a layer - must leave
+	// the caller's $pipestatus as a forked one does (#421).
+	const shell_state::status_hold statuses{_state};
 	const tree inner = syntax::parse(inner_pool, code, &_state);
 	// has_errors() and never incomplete(): the body arrived whole, so there is no
 	// more input to continue it with - the same reading run_parsed gives the top

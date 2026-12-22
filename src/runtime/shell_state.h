@@ -87,8 +87,8 @@ namespace write_hooks {
 [[nodiscard]] bool prompt_partner(std::string_view name, std::string_view& partner) noexcept;
 // The one test set_variable makes of every name: true for each name of
 // editor_console::variable_named, is_count_variable, is_history_setting,
-// is_editor_setting, is_terminal_setting, is_context_setting, special_tie, and OPTIND, PATH and
-// FUNCNEST - and for no other.
+// is_editor_setting, is_terminal_setting, is_context_setting, special_tie, and OPTIND, PATH,
+// FUNCNEST, pipestatus and PIPESTATUS (#421) - and for no other.
 [[nodiscard]] bool has_write_hook(std::string_view name) noexcept;
 } // namespace write_hooks
 
@@ -330,6 +330,73 @@ public:
 	// lookup_value without listing a hash (#365): its `elements` are left
 	// empty, since listing costs a pass over it the first time after a write.
 	[[nodiscard]] bool peek_value(std::string_view name, parameter_value& out) const;
+
+	// --- every stage's status: $pipestatus and $PIPESTATUS (#421) ---------------
+	//
+	// RECORDED AS NUMBERS, READ AS AN ARRAY. The executor records after a
+	// pipeline (one status per stage) and after whatever else the preset says
+	// is a pipeline of one; a record is a count and a few ints, written in
+	// place, with no allocation up to kInlineStatuses stages. The array a
+	// reader sees is not in the variable table: lookup_value answers it on a
+	// miss, as LINENO is answered, and turns the numbers into text only when
+	// they differ from the last read's. Which commands record is a bit on the
+	// node (syntax::node_flags); records_mask() is the preset's.
+	//
+	// zsh's `pipestatus` in the zsh, lesh, ksh and csh presets (it exists,
+	// empty, from the start), bash's `PIPESTATUS` in the bash preset (unset
+	// until the first record), and neither under sh: dash has none.
+	//
+	// A WRITE goes to a real entry, seeded from the record so `pipestatus[2]=7`
+	// keeps the other elements; the entry answers until the next record drops
+	// it. `unset` removes zsh's for good, as zsh does, and bash's until the
+	// next record.
+	enum class status_style : uint8_t { none, zsh, bash };
+	[[nodiscard]] status_style statuses_style() const noexcept { return _status_style; }
+	[[nodiscard]] uint8_t records_mask() const noexcept { return _records_mask; }
+	[[nodiscard]] static status_style statuses_style_of(emulation e) noexcept {
+		switch (e) {
+			case emulation::sh: return status_style::none;
+			case emulation::bash: return status_style::bash;
+			default: return status_style::zsh;
+		}
+	}
+	[[nodiscard]] static uint8_t records_mask_of(status_style style) noexcept {
+		switch (style) {
+			case status_style::zsh: return syntax::records_zsh;
+			case status_style::bash: return syntax::records_bash;
+			case status_style::none: break;
+		}
+		return 0;
+	}
+	static constexpr uint32_t kInlineStatuses = 8;
+	void record_status(int status) noexcept {
+		if (_status_shadowed) [[unlikely]]
+			drop_status_shadow();
+		_status_count = 1;
+		_status_inline[0] = status;
+	}
+	void record_statuses(std::span<const int> statuses);
+	// What a `$( )` run in the shell and a bash trap put back when they end:
+	// neither changes the array its caller sees.
+	struct status_snapshot {
+		uint32_t count = 0;
+		bool shadowed = false;
+		int first[kInlineStatuses]{};
+		lesh::tl::vector<int> more;
+	};
+	[[nodiscard]] status_snapshot save_statuses() const;
+	void restore_statuses(const status_snapshot& saved);
+	class status_hold : private unwind_canary::guard {
+	public:
+		explicit status_hold(shell_state& state) : _state(state), _saved(state.save_statuses()) {}
+		~status_hold() { _state.restore_statuses(_saved); }
+		status_hold(const status_hold&) = delete;
+		status_hold& operator=(const status_hold&) = delete;
+
+	private:
+		shell_state& _state;
+		status_snapshot _saved;
+	};
 
 	// --- associative arrays (#365) ----------------------------------------------
 	//
@@ -2660,6 +2727,32 @@ private:
 	// because writing them changes nothing an observer can see - the same offset
 	// gives the same digits - which is what keeps lookup() const.
 	mutable std::array<char, 12> _lineno_digits{};
+	// The record behind $pipestatus / $PIPESTATUS (#421); its members are last.
+	[[nodiscard]] const int* status_data() const noexcept {
+		return _status_count <= kInlineStatuses ? _status_inline : _status_more.data();
+	}
+	// The name the preset reads, or empty under sh.
+	[[nodiscard]] std::string_view statuses_name() const noexcept;
+	// `name` is the live array: the preset's name, not unset, not shadowed by
+	// an assigned entry. One length test for every other name.
+	[[nodiscard]] bool statuses_parameter(std::string_view name) const {
+		return name.size() == 10 && statuses_named(name);
+	}
+	// Cold and out of line, each behind a length test, so the hot readers
+	// and writers that ask (read_value, set_variable, ...) keep their frames.
+	[[gnu::cold, gnu::noinline]] bool statuses_named(std::string_view name) const;
+	[[gnu::cold, gnu::noinline]] array_view statuses_view() const;
+	// read_value's answer for `name`, false when it is not the live array.
+	[[gnu::cold, gnu::noinline]] bool answer_statuses(std::string_view name,
+	                                                  parameter_value& out) const;
+	// A scalar written to the name: 1 written, 0 refused, -1 not the name.
+	[[gnu::cold, gnu::noinline]] int assign_statuses_scalar(std::string_view name,
+	                                                        std::string_view value);
+	[[gnu::cold, gnu::noinline]] void unset_statuses(std::string_view name);
+	[[gnu::cold, gnu::noinline]] void drop_status_shadow();
+	// A write to the array's name: the entry it makes starts as the record.
+	// False when `name` is not the preset's.
+	[[gnu::cold, gnu::noinline]] bool seed_status_entry(std::string_view name);
 	int _pid = 0;
 	lesh::tl::string _own_path;
 	image_identity _own_identity;
@@ -3056,6 +3149,27 @@ private:
 	static void restamp(lesh::tl::name_table<uint32_t>& stamps, std::string_view name,
 	                    uint32_t prior) noexcept;
 	static void copy_array(const array_storage& from, array_storage& to);
+
+	// The record behind $pipestatus / $PIPESTATUS (#421); see record_status.
+	// Last, so no member before it moved: the hot ones keep their offsets.
+	// _status_style is statuses_style_of(_emulation.shell), which every
+	// command asks.
+	status_style _status_style = status_style::zsh;
+	uint8_t _records_mask = syntax::records_zsh;
+	// `_status_more` holds a pipeline longer than the inline array, and keeps
+	// its room for the next one.
+	uint32_t _status_count = 0;
+	int _status_inline[kInlineStatuses]{};
+	lesh::tl::vector<int> _status_more;
+	bool _status_gone = false;     // zsh's `unset pipestatus`, for good
+	bool _status_shadowed = false; // a write made an entry; the next record drops it
+	// bash's PIPESTATUS is unset while the count is 0: before the first
+	// record and after `unset`.
+	// The text the last read built, and the numbers it was built from.
+	mutable uint32_t _status_view_count = UINT32_MAX;
+	mutable lesh::tl::vector<int> _status_view_ints;
+	mutable lesh::tl::vector<char> _status_bytes;
+	mutable lesh::tl::vector<uint32_t> _status_ends;
 };
 
 } // namespace lesh::runtime

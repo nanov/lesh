@@ -13,6 +13,7 @@
 #include "syntax/parser.h"
 
 #include "interactive_signal_guard.h"
+#include "pipeline_status_script.h"
 #include "temp_path.h"
 
 #include <gtest/gtest.h>
@@ -1288,4 +1289,11 @@ TEST_F(ExecutorSpawnEquivalence, ACaptureWaitsForABackgroundWriterThatKeepsStdou
 		EXPECT_EQ(result.out, "done\n") << (fork_lane ? "fork" : "spawn");
 		EXPECT_GE(took, 0.9) << (fork_lane ? "fork" : "spawn") << " lane stopped reading early";
 	}
+}
+
+TEST_F(ExecutorSpawnEquivalence, EveryStagesStatus) {
+	// #421: $pipestatus and $PIPESTATUS, spawned and forked.
+	EXPECT_EQ(run(lesh::testing::kPipelineStatusScript).out, lesh::testing::kPipelineStatusZsh);
+	EXPECT_EQ(run(lesh::testing::kPipelineStatusScript, "", "--emulate bash").out,
+	          lesh::testing::kPipelineStatusBash);
 }

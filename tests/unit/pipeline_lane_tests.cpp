@@ -15,6 +15,7 @@
 #include "syntax/parser.h"
 
 #include "interactive_signal_guard.h"
+#include "pipeline_status_script.h"
 #include "temp_path.h"
 
 #include <gtest/gtest.h>
@@ -392,4 +393,12 @@ TEST_F(ExecutorPipelineEquivalence, ShellsWhereTheLaneStepsAside) {
 	run("f() { echo f; }; f | cat; /bin/echo a | f\n");
 	run("command_not_found_handler() { echo cnf \"$1\"; return 3; }\nnosuch_399 | cat; echo $?\n");
 	run("rm -f nc; set -C; /bin/echo a >nc | cat; /bin/echo b >nc | cat; echo $?\n");
+}
+
+TEST_F(ExecutorPipelineEquivalence, EveryStagesStatus) {
+	// #421: the spawn lane and the fork lane record the same $pipestatus, in
+	// the lesh, sh and bash presets (run asserts each pair equal).
+	EXPECT_EQ(run(lesh::testing::kPipelineStatusScript).out, lesh::testing::kPipelineStatusZsh);
+	EXPECT_EQ(run_in(lesh::testing::kPipelineStatusScript, false, "--emulate bash").out,
+	          lesh::testing::kPipelineStatusBash);
 }
