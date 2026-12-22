@@ -4792,13 +4792,25 @@ int tree_walking_executor::run_subshell(const tree& t, node_index n) {
 	// last command is claimed in turn, so `cmd` replaces that process. The traps
 	// reset as a fork's would - none of them is a handler, or this would not be
 	// reached - and the terminal and the group are already what this child has.
+	//
+	// AND THE SUBSHELL'S EXIT TRAP RUNS HERE, as the subshell's own exit, not
+	// when the process ends: by then the redirections around the `( )` - and
+	// any brace group's, `if`'s or `case`'s that hold it - are restored, so
+	// `(trap 'echo foo' EXIT) >/dev/null` at the end of `-c` printed `foo`
+	// (trap-p.tst:172, #420). Once run it does not run again at exit; the
+	// shell's own EXIT trap cannot be set, or this would not be reached.
 	if (may_replace_child(t, n)) {
 		_state.enter_subshell(subshell_role::foreground_job);
-		if (t[n].children_count == 0)
-			return 0;
-		claim_last_command(t, t.child_of(t[n], 0));
-		const int status = run_node(t, t.child_of(t[n], 0));
+		_exit_trap_ran = false;
+		int status = 0;
+		if (t[n].children_count > 0) {
+			claim_last_command(t, t.child_of(t[n], 0));
+			status = run_node(t, t.child_of(t[n], 0));
+		}
 		_status_tested = false;
+		int from_trap = 0;
+		if (run_exit_trap(from_trap))
+			status = from_trap;
 		return status;
 	}
 	// A separate execution environment whose changes do not escape. Forking gives
