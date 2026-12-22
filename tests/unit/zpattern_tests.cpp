@@ -400,6 +400,23 @@ TEST(ZPattern, CharactersNotBytes) {
 	EXPECT_FALSE(zmatch("(?)(#c4)", "\xc3\xa9t\xc3\xa9"));
 }
 
+// (#i) and (#l) fold by Unicode's simple case mapping (#397), as zsh's
+// towlower does, and a class answers by General_Category.
+TEST(ZPattern, CaseFoldingAndClassesBeyondAscii) {
+	EXPECT_TRUE(zmatch("(#i)\xc3\xa9t\xc3\xa9", "\xc3\x89T\xc3\x89"));     // é vs É
+	EXPECT_TRUE(zmatch("(#i)\xd0\x96", "\xd0\xb6"));                        // Ж vs ж
+	EXPECT_TRUE(zmatch("(#i)\xe1\xba\x9e", "\xc3\x9f"));                    // ẞ vs ß
+	EXPECT_TRUE(zmatch("(#i)i", "\xc4\xb0")) << "İ lowercases to i";
+	EXPECT_TRUE(zmatch("(#i)k", "\xe2\x84\xaa")) << "the Kelvin sign lowercases to k";
+	EXPECT_FALSE(zmatch("(#i)\xcf\x82", "\xce\xa3")) << "Σ lowercases to σ, not ς";
+	EXPECT_TRUE(zmatch("(#l)\xd0\xb6", "\xd0\x96")) << "(#l): a lowercase pattern takes both";
+	EXPECT_FALSE(zmatch("(#l)\xd0\x96", "\xd0\xb6")) << "(#l): an uppercase one only itself";
+	EXPECT_FALSE(zmatch("\xd0\xb6", "\xd0\x96"));
+	EXPECT_TRUE(zmatch("[[:upper:]][[:lower:]]##", "\xe1\xbc\x98\xce\xbd\xce\xbd"));  // Ἐνν
+	EXPECT_FALSE(zmatch("[[:alpha:]]##", "\xe6\xbc\xa2\xe2\x82\xac"));      // 漢€
+	EXPECT_TRUE(zmatch("(#i)a\xc3", "A\xc3")) << "a byte that starts no character folds to itself";
+}
+
 // No backtracking blowup: the visited set makes every one of these polynomial,
 // where a plain backtracker takes exponential time on the failing subject.
 TEST(ZPattern, PathologicalPatternsStayFast) {
