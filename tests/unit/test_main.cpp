@@ -2,6 +2,7 @@
 // on a standard input that is /dev/null and with SIGINT and SIGQUIT at their
 // defaults.
 
+#include "temp_path.h"
 #include "working_directory.h"
 #include "sound/engine.h"
 
@@ -42,6 +43,14 @@ int main(int argc, char** argv) {
 	// own. The real binary the pty tests exec keeps the platform's device, and
 	// no case there plays.
 	lesh::sound::testing::select(lesh::sound::testing::backend::null);
+	// NO TEST WRITES THE OWNER'S CACHE (#407 phase 4). The spec cache writes
+	// `${XDG_CACHE_HOME:-~/.cache}/lesh/specs/` on a command's first Tab, and
+	// a test that completes through the default registry - or a shell this
+	// process starts - would otherwise write the real one. Every cache under
+	// `$XDG_CACHE_HOME` (Lua's compiled chunks too) lands in a directory this
+	// run owns and removes. A test about the variable sets it itself.
+	const lesh::testing::temp_path cache;
+	::setenv("XDG_CACHE_HOME", cache.dir().c_str(), 1);
 	::testing::InitGoogleTest(&argc, argv);
 	// Appended, so it runs BEFORE the default printer at the end of a case: see
 	// the note on the class.

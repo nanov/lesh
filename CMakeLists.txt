@@ -292,10 +292,14 @@ set_source_files_properties(src/substrate/lazy_symbol.c PROPERTIES COMPILE_OPTIO
 # the walk that says where in it a command line's cursor is. BELOW lesh_lua and
 # lesh_ui on purpose: a Lua table compiles into it on the Lua side, the
 # completer reads it on the UI side, and a Lua builtin's help and validation
-# (#422) will read it too. Pure computation: no descriptor, no import.
+# (#422) will read it too. Pure computation: no descriptor, no import - the
+# image format (#407 phase 4) is bytes in, bytes out; the file it lives in is
+# lesh_ui's (src/ui/spec_cache).
 add_library(lesh_spec STATIC
 	src/spec/command_spec.cpp
-	src/spec/command_spec.h)
+	src/spec/command_spec.h
+	src/spec/spec_image.cpp
+	src/spec/spec_image.h)
 target_link_libraries(lesh_spec PUBLIC lesh_substrate)
 
 # sound: simple tones on the audio device (#416, ADR-0025) - the note and
@@ -758,6 +762,8 @@ add_library(lesh_ui STATIC
 	src/ui/completion_provider.h
 	src/ui/fish_completion.cpp
 	src/ui/fish_completion.h
+	src/ui/spec_cache.cpp
+	src/ui/spec_cache.h
 	src/ui/spec_completion.cpp
 	src/ui/spec_completion.h
 	src/ui/directory_cache.cpp
@@ -1048,6 +1054,7 @@ add_executable(lesh_tests
 	tests/unit/ui_completion_provider_tests.cpp
 	tests/unit/fish_reference.cpp
 	tests/unit/ui_fish_spec_tests.cpp
+	tests/unit/ui_spec_cache_tests.cpp
 	tests/unit/ui_completion_spec_tests.cpp
 	tests/unit/ui_directory_cache_tests.cpp
 	tests/unit/ui_directory_store_tests.cpp

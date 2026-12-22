@@ -1031,6 +1031,10 @@ session::session(runtime::shell_state& state, tl::buffer_pool& pool,
 	_loop.attach_shell(*this, &_host, &_executing, &_knowledge);
 	// What the session leaves for after the prompt (#356): `idle_step`.
 	_loop.set_idle_work(&session::idle_step, this);
+	// And the spec cache's writes (#407 phase 4): a source compiled on a Tab
+	// is written to the cache after the frame that answered it, not before.
+	_completion_providers.defer_cache_writes(
+		[](void* self) noexcept { static_cast<session*>(self)->_loop.owe_idle_work(); }, this);
 	// AND THE OTHER DIRECTION (#208): what the RUNTIME may ask of the host. One
 	// pointer, never null, reset to the static no-op in every forked child by
 	// `enter_subshell` - so a `( )`, a `$( )` and a non-exec pipeline stage each
@@ -1256,6 +1260,9 @@ bool session::idle_step(void* self) {
 		me.open_history();
 		return false;
 	}
+	// A spec cache entry a Tab compiled (#407 phase 4), one per step.
+	if (me._completion_providers.cache_write_step())
+		return false;
 	std::string_view path;
 	if (!me._knowledge.path(path)) {
 		me._directories.cancel_warm();
