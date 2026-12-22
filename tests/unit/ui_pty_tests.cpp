@@ -1,6 +1,7 @@
 #include "ui/history/store.h"
 #include "ui/tty.h"
 
+#include "interactive_signal_guard.h"
 #include "temp_path.h"
 
 #include <gtest/gtest.h>
@@ -2488,8 +2489,11 @@ TEST(UiPtyExecution, ControlCMidCommandAbandonsTheLineInBothModes) {
 // `cancel_line` replaying a signal the command had already acted on.
 TEST(UiPtyExecution, ControlCInAShellOwnCommandPaintsOneCaretCAndOnePromptInBothModes) {
 	for (const char* execution : kExecutionModes) {
+		// The third is a body in a layer whose `sleep` is spawned under #434's
+		// signal window: the terminal's SIGINT is an outsider's, re-delivered.
 		for (const char* line : {"while :; do :; done; echo $((1 + 1))-ran-anyway",
-		                         "x=$(sleep 5); echo $((1 + 1))-ran-anyway"}) {
+		                         "x=$(sleep 5); echo $((1 + 1))-ran-anyway",
+		                         "x=$(:; sleep 5); echo $((1 + 1))-ran-anyway"}) {
 			const scratch_home home{kRc};
 			shell_on_a_pty shell{home, "xterm-256color", execution};
 			ASSERT_TRUE(shell.alive()) << mode_name(execution);
@@ -2513,6 +2517,44 @@ TEST(UiPtyExecution, ControlCInAShellOwnCommandPaintsOneCaretCAndOnePromptInBoth
 			EXPECT_TRUE(shell.wait_for("status=130"))
 				<< mode_name(execution) << ": `" << line << "`; saw: " << shell.seen();
 		}
+	}
+}
+
+TEST(UiPtyExecution, ACommandInALayerSignallingTheShellIsTheSubshellsInBothModes) {
+	// #434: a command spawned from a layered `$( )` has the interactive shell
+	// as its parent. Its `kill $PPID` ends the body as it ended the subshell
+	// whose interactive defaults were dropped - and nothing else: no abandoned
+	// line, no exit. A TERM from anyone else is still ignored. INT, QUIT and
+	// TERM start at their defaults: an earlier suite may have left this
+	// process ignoring them, and an ignore the shell inherits stands (#37).
+	const lesh::testing::interactive_disposition_guard defaults;
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
+		std::size_t prompts = 1;
+		const auto run = [&](const std::string& line, const std::string& expect) {
+			shell.type(line + "\r");
+			++prompts;
+			EXPECT_TRUE(shell.wait_for(expect, 1, std::chrono::seconds{5}))
+				<< mode_name(execution) << ": `" << line << "`; saw: " << shell.seen();
+			EXPECT_TRUE(shell.wait_for(kPrompt, prompts))
+				<< mode_name(execution) << ": no prompt after `" << line << "`; saw: " << shell.seen();
+		};
+		// autocd is shell code that a spawn cannot run: off, so the layer spawns.
+		run("unsetopt autocd; echo off-$((1 + 1))", "off-2");
+		const std::pair<const char*, int> signals[] = {{"TERM", SIGTERM}, {"QUIT", SIGQUIT},
+		                                               {"INT", SIGINT}};
+		for (const auto& [name, signo] : signals)
+			run(std::string{"x=$(:; /bin/sh -c 'kill -s "} + name +
+			        " $PPID'; echo no); echo got-$?-$x-$((1 + 1))",
+			    "got-" + std::to_string(128 + signo) + "--2");
+		run("( sleep 0.3; kill -s TERM $$ ) >/dev/null 2>&1 & x=$(:; sleep 1; echo yes); "
+		    "echo out-$x-$((1 + 1))",
+		    "out-yes-2");
+		run("echo alive-$((2 + 3))", "alive-5");
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
 	}
 }
 

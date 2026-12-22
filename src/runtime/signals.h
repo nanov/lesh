@@ -4,7 +4,9 @@
 #include "leshtl/vector.h"
 
 #include <csignal>
+#include <cstdint>
 #include <string_view>
+#include <sys/types.h>
 
 namespace lesh::runtime {
 
@@ -88,6 +90,20 @@ public:
 	// Whether any real signal has a trap with an action: what lets `wait` return
 	// early for one (POSIX XCU 2.11).
 	[[nodiscard]] bool any_signal_handler() const;
+	// THE SIGNALS A SUBSHELL WOULD ANSWER DIFFERENTLY (#434), as bit `signo`:
+	// every real signal with a trap action, which a subshell resets to the
+	// default, and the interactive defaults this process holds (SIGINT caught,
+	// SIGQUIT and SIGTERM ignored), which a subshell drops - not where an ignore
+	// given on entry still stands, since a subshell keeps that one. An ignore
+	// is never here: a subshell keeps it too. Bit 0 (EXIT, never a signal) is
+	// kNeedsASubshell. 0 when there is nothing, which is the common case.
+	[[nodiscard]] uint64_t reset_by_subshell() const noexcept;
+	// What spawn_signal_window cannot act out: a trap on a job-control stop
+	// (TSTP, TTIN, TTOU), whose default action would STOP the subshell, and
+	// one on a signal numbered past the window's 64 bits (Linux's top
+	// real-time signal). Where one is set, the layer forks as before #434.
+	[[nodiscard]] bool needs_a_subshell() const noexcept;
+	static constexpr uint64_t kNeedsASubshell = 1;
 	// SA_RESTART on every signal with a handler, or off: `wait` takes it off so a
 	// trapped signal interrupts the waitpid it blocks in, and puts it back.
 	void set_restart(bool on);
@@ -368,6 +384,75 @@ extern volatile sig_atomic_t g_any_pending;
 // only where the shell's own records say the default action.
 extern volatile sig_atomic_t g_pipe_owned;
 extern volatile sig_atomic_t g_pipe_caught;
+
+// A COMMAND SPAWNED FROM A LAYER HAS THIS SHELL AS ITS PARENT (#434), where a
+// forked `$( )` gave it a subshell whose traps were reset and whose
+// interactive defaults were dropped. So `sh -c 'kill -s TERM $PPID'` signalled
+// the subshell, which died of it, and the shell never saw it. While such a
+// command runs, this window stands in for that subshell:
+//
+//   - every signal of `caught` (signal_state::reset_by_subshell: the trapped
+//     ones and the interactive defaults) is swapped to an SA_SIGINFO recorder
+//     that only writes the signal and its sender (si_pid, si_code) into a
+//     fixed ring - async-signal-safe, nothing else. A user trap and the
+//     interactive host's handler alike are taken aside; so are the SIG_IGN of
+//     SIGQUIT and SIGTERM that only the interactive defaults put there.
+//   - settle() - from the wait, when a signal interrupts it - and close(),
+//     which first puts every disposition back, decide outside signal context,
+//     per recorded signal: a sender that is one of `children`, a descendant
+//     of one (the parent chain, asked of the kernel then), or a process that
+//     no longer exists, is the command's - the subshell got it.
+//     A signal whose default action kills ends the body: close() returns it
+//     and the caller ends the layer with 128+signo, as phase 3's SIGINT
+//     containment does; a default-ignore one (CHLD, URG, WINCH, CONT, ...)
+//     does nothing. Neither runs the shell's trap. Every other sender - the
+//     terminal (si_pid 0), another process, a SIGCHLD the kernel sent for a
+//     child's exit - is re-delivered to this process with raise(), now that
+//     its own disposition is back: the trap runs at its usual point, the host
+//     hears its Ctrl-C, an interactive ignore ignores.
+//
+// The edges: a signal that lands before the swap, or after the restore, meets
+// the shell's own disposition, as any signal outside the window does. A
+// sender below the command that outlives it, still running when it is first
+// asked about after the command exited, is an orphan by then and reads as an
+// outsider - settle() asks while the command runs where the wait wakes for a
+// signal (spawn_in_layer's kqueue), close() only at the end (a pipeline's
+// wait). A signal the command sends to the process GROUP reaches the shell
+// once, as the command's, where the forked lane's shell got its own copy too.
+// A SIGQUIT the command sends is 131 with no core.
+//
+// One window at a time: one opened while another is open is inert, and the
+// outer one decides. Costs two sigaction calls per signal in `caught`, and
+// nothing at all when it is 0.
+class spawn_signal_window {
+public:
+	explicit spawn_signal_window(uint64_t caught) noexcept;
+	~spawn_signal_window();
+	spawn_signal_window(const spawn_signal_window&) = delete;
+	spawn_signal_window& operator=(const spawn_signal_window&) = delete;
+	[[nodiscard]] bool open() const noexcept { return _caught != 0; }
+	// Decides what has arrived so far, while the command may still run: the
+	// parent chain of a sender below it is intact only until it exits. The
+	// wait calls it when a signal interrupts it; close() calls it once more.
+	void settle(const pid_t* children, size_t count, const signal_state& table) noexcept;
+	// Restores, decides the rest, re-delivers the outsiders' signals. The
+	// signal that ends the body, or 0. `table` is the layer's: a signal it
+	// ignores spares the subshell.
+	[[nodiscard]] int close(const pid_t* children, size_t count, const signal_state& table) noexcept;
+
+private:
+	uint64_t _caught = 0;
+	// What settle() has decided: ring entries taken, the senders that were
+	// not the command's, and the first killing signal that was.
+	int _settled = 0;
+	uint64_t _outside = 0;
+	int _ends = 0;
+	struct sigaction _saved[64];
+};
+
+// The parent of `pid` as the kernel says now, -1 when there is no such
+// process. Exposed for the tests of spawn_signal_window.
+[[nodiscard]] pid_t parent_of(pid_t pid) noexcept;
 
 // Every flag above back to the value a fresh image starts with: no trap
 // pending, no SIGPIPE window open. For a forked child that becomes a new lesh

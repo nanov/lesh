@@ -556,22 +556,24 @@ public:
 	// The first reason the innermost layer was given, none when it was given
 	// none or there is no layer.
 	[[nodiscard]] unscoped layer_must_fork() const noexcept;
-	// WHETHER A SUBSHELL WOULD ANSWER A SIGNAL DIFFERENTLY FROM THIS PROCESS (#331
-	// phase 5), so that a command must not have this process as its parent
-	// when it could signal it (`kill -s TERM $PPID`). Two causes:
-	//   - a trap with an action on a real signal (HUP, INT, QUIT, TERM, USR1,
-	//     ...): a subshell resets it. Not EXIT, ZERR or DEBUG, which are
-	//     conditions, and not an ignore, which a subshell keeps. Inside a layer
-	//     the table has been reset while the kernel still holds the outermost
-	//     layer's handlers, so the answer is the one recorded when that layer
-	//     opened: O(1). Outside, a scan of the table.
-	//   - the interactive defaults (SIGINT caught, SIGQUIT and SIGTERM
-	//     ignored): a subshell drops them and dies of the signal
-	//     (sigquit5-p.tst and sigterm5-p.tst, cmdsub keep -> keep). A bit.
-	[[nodiscard]] bool signal_handlers_installed() const noexcept {
-		if (_signals.interactive_defaults())
-			return true;
-		return _layers.empty() ? _signals.any_signal_handler() : _layers.back().signal_handlers;
+	// THE SIGNALS A SUBSHELL WOULD ANSWER DIFFERENTLY FROM THIS PROCESS (#331
+	// phase 5, #434), as signal_state::reset_by_subshell gives them: a trap
+	// with an action on a real signal, and the interactive defaults. A command
+	// spawned from a layer has this process as its parent, so it could signal
+	// it (`kill -s TERM $PPID`) where a forked body's command signalled a
+	// subshell; spawn_in_layer and pipeline_in_layer hold these in a
+	// spawn_signal_window for its lifetime. Inside a layer the table has been
+	// reset while the kernel still holds the outermost layer's handlers, so
+	// the answer is the one recorded when that layer opened: O(1). Outside,
+	// a scan of the table.
+	[[nodiscard]] uint64_t signals_a_subshell_resets() const noexcept {
+		return _layers.empty() ? _signals.reset_by_subshell() : _layers.back().subshell_signals;
+	}
+	// What the window cannot act out (signal_state::needs_a_subshell): the
+	// command keeps the lazy fork's real subshell.
+	[[nodiscard]] bool signals_need_a_subshell() const noexcept {
+		return _layers.empty() ? _signals.needs_a_subshell()
+		                       : (_layers.back().subshell_signals & signal_state::kNeedsASubshell) != 0;
 	}
 
 	// The first-write hooks of the state that has no table of its own; the
@@ -2971,10 +2973,10 @@ private:
 		lesh::tl::string* captured_output = nullptr;
 		coprocess_fds coprocess;
 		unscoped must_fork = unscoped::none;
-		// Whether a trap with an action on a real signal is installed in the
-		// kernel: set when the outermost layer opened, carried inward (a layer's
-		// own traps are table-only, or fork). See signal_handlers_installed.
-		bool signal_handlers = false;
+		// The signals a subshell resets, as the kernel holds them: set when the
+		// outermost layer opened, carried inward (a layer's own traps on real
+		// signals fork). See signals_a_subshell_resets.
+		uint64_t subshell_signals = 0;
 		// The lazy ones: -1 or false until the first write in this layer.
 		int umask = -1;
 		int cwd_fd = -1;

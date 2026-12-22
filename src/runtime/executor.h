@@ -440,8 +440,12 @@ private:
 	// builtins run with no fork, at top level or as a whole `$( )` body
 	// (`capture`). kLaneRefused, having done nothing, when the fork path must run.
 	static constexpr int kLaneRefused = -1;
+	// `caught` (#434), from pipeline_in_layer: the signals a subshell resets,
+	// held in a spawn_signal_window while the stages run; `ended_by` is then
+	// set to a signal one of them sent that ends the layer's body, or 0.
 	int run_pipeline_without_fork(const syntax::tree& t, syntax::node_index n,
-	                              tl::arena_array<char>* capture);
+	                              tl::arena_array<char>* capture, uint64_t caught = 0,
+	                              int* ended_by = nullptr);
 	// The pipeline lane's streamed first stage (#433): a reader builtin run in
 	// the shell with fd 1 on `into`. Its status.
 	int run_streamed_stage(char** argv, int into);
@@ -1442,6 +1446,8 @@ private:
 	                   const syntax::tree& t, syntax::node_index n);
 	// A pipeline in a layered body, on the pipeline lane into the sink.
 	int pipeline_in_layer(const syntax::tree& t, syntax::node_index n);
+	// Ends the layered body as a subshell killed by `signo` ended (#434).
+	int end_layer_by_signal(int signo);
 	// A `( )` inside a layered `$( )`: one layer more, never a fork.
 	int run_subshell_in_layer(const syntax::tree& t, syntax::node_index n);
 

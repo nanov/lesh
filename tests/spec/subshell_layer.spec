@@ -890,8 +890,10 @@ tool 2>/dev/null || echo "none $?"
 x=$(:; seq 1 30000; echo end); echo ${#x}
 x=$(:; seq 1 30000 | tr 0 o; echo end); echo ${#x}
 
-# R07: phase 5 (a trap on a real signal keeps the fork: `kill $PPID` reaches a
-# subshell whose traps were reset; yash's sigint1-p.tst "cmdsub ... command")
+# R07: phase 5, #434 (a trap on a real signal: `kill $PPID` from a command in
+# `$( )` ends the body as the subshell whose traps were reset died, and the
+# trap does not run - spawned under a signal window, no fork since #434;
+# yash's sigint1-p.tst "cmdsub ... command")
 --- R07
 # stderr silenced: dash reports the signal, lesh does not
 exec 2>/dev/null
@@ -907,6 +909,23 @@ x=$(f; /bin/sh -c 'kill -s TERM $PPID' | cat; echo not printed); s=$?; echo "[$x
 --- R08 [divergence: owner question on #331 phase 5 ($PPID in a layered body). dash, bash and zsh run the command under a subshell, so the kill ends the subshell, $? is 143 and `after 143` is printed; LESH_SPAWN=fork and LESH_SUBSHELL=fork do the same. -15: lesh dies of the SIGTERM]
 x=$(/bin/sh -c 'kill -s TERM $PPID'; echo not printed); echo "after $?"
 === expect [status: -15]
+
+# R09: #434 (the signal window's senders: a grandchild, one that outlives
+# the command, a pipeline stage, a default-ignore signal, an ignored one,
+# and a nested `( )`, whose dying subshell is the innermost)
+--- R09
+exec 2>/dev/null
+trap 'echo trapped-usr1' USR1
+x=$(:; /bin/sh -c 'p=$PPID; /bin/sh -c "kill -s USR1 $p"; echo child'; echo not printed); s=$?; echo "[$x] $s"
+x=$(:; /bin/sh -c 'p=$PPID; (kill -s USR1 $p; sleep 1) & sleep 0.3'; echo not printed); s=$?; echo "[$x] $s"
+x=$(:; /bin/sh -c 'kill -s USR1 $PPID' | cat; echo not printed); s=$?; echo "[$x] $s"
+trap 'echo trapped-winch' WINCH
+x=$(:; /bin/sh -c 'kill -s WINCH $PPID'; echo printed); s=$?; echo "[$x] $s"
+trap '' HUP
+x=$(:; /bin/sh -c 'kill -s HUP $PPID'; echo printed); s=$?; echo "[$x] $s"
+trap 'echo trapped-term' TERM
+x=$( (/bin/sh -c 'kill -s TERM $PPID'; echo not printed); echo "inner $?"); s=$?; echo "[$x] $s"
+echo end
 
 
 # ---- L. leshnici's builtins in a `$( )` (#433) ----

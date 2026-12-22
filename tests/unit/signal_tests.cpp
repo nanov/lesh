@@ -4,7 +4,10 @@
 
 #include <gtest/gtest.h>
 
+#include <cerrno>
 #include <string>
+#include <sys/wait.h>
+#include <unistd.h>
 
 using namespace lesh::runtime;
 using lesh::testing::interactive_disposition_guard;
@@ -554,4 +557,224 @@ TEST(Signals, ASubshellTakesSigpipesDefaultBackFromAForeignIgnore) {
 	guard.ignore();
 	s.reset_for_subshell();
 	EXPECT_EQ(guard.installed(), caught);
+}
+
+// --- #434: spawn_signal_window ------------------------------------------------
+//
+// The window stands in for the subshell a forked `$( )` gave its command: a
+// signal the command (or something below it, or a sender that is gone) sends
+// this process is the subshell's - close() returns it when its default action
+// kills, and the process's own handler never sees it - while any other
+// sender's is re-delivered to that handler once the window closes. Each case
+// forks at most two short-lived processes.
+
+namespace {
+
+volatile sig_atomic_t g_counted[64];
+
+extern "C" void count_signal(int signo) {
+	if (signo > 0 && signo < 64)
+		g_counted[signo] = g_counted[signo] + 1;
+}
+
+// Installs count_signal on `signo` for the scope, as a trap's handler would be.
+class counted {
+public:
+	explicit counted(int signo) : _guard(signo), _signo(signo) {
+		g_counted[signo] = 0;
+		struct sigaction sa{};
+		sa.sa_handler = count_signal;
+		sigemptyset(&sa.sa_mask);
+		sa.sa_flags = SA_RESTART;
+		sigaction(signo, &sa, nullptr);
+	}
+	[[nodiscard]] int count() const { return g_counted[_signo]; }
+	[[nodiscard]] bool restored() const {
+		return _guard.installed() == reinterpret_cast<void*>(&count_signal);
+	}
+
+private:
+	saved_disposition _guard;
+	int _signo;
+};
+
+constexpr uint64_t bit(int signo) { return uint64_t{1} << signo; }
+
+void reap(pid_t pid) {
+	int status = 0;
+	while (::waitpid(pid, &status, 0) == -1 && errno == EINTR) {
+	}
+}
+
+// A child that sends `signo` to this process and exits.
+pid_t sender_of(int signo) {
+	const pid_t child = ::fork();
+	if (child == 0) {
+		::kill(::getppid(), signo);
+		::_exit(0);
+	}
+	return child;
+}
+
+} // namespace
+
+TEST(SignalWindow, ParentOfAsksTheKernel) {
+	EXPECT_EQ(parent_of(::getpid()), ::getppid());
+	EXPECT_EQ(parent_of(0), -1);
+	EXPECT_EQ(parent_of(99999999), -1);
+}
+
+TEST(SignalWindow, NothingCaughtIsNoWindow) {
+	const spawn_signal_window window{0};
+	EXPECT_FALSE(window.open());
+	const spawn_signal_window stop_only{signal_state::kNeedsASubshell};
+	EXPECT_FALSE(stop_only.open());
+}
+
+TEST(SignalWindow, AnOutsidersSignalReachesTheHandlerAfterTheWindow) {
+	const signal_state table;
+	const counted usr1{SIGUSR1};
+	spawn_signal_window window{bit(SIGUSR1)};
+	ASSERT_TRUE(window.open());
+	// This process is no command's: an outsider. Held until close().
+	::kill(::getpid(), SIGUSR1);
+	EXPECT_EQ(usr1.count(), 0);
+	EXPECT_EQ(window.close(nullptr, 0, table), 0);
+	EXPECT_EQ(usr1.count(), 1);
+	EXPECT_TRUE(usr1.restored());
+}
+
+TEST(SignalWindow, TheCommandsSignalEndsTheBodyAndNeverReachesTheHandler) {
+	const signal_state table;
+	const counted usr1{SIGUSR1};
+	spawn_signal_window window{bit(SIGUSR1)};
+	const pid_t child = sender_of(SIGUSR1);
+	reap(child);
+	EXPECT_EQ(window.close(&child, 1, table), SIGUSR1);
+	EXPECT_EQ(usr1.count(), 0);
+	EXPECT_TRUE(usr1.restored());
+}
+
+TEST(SignalWindow, AGoneSenderIsTheCommands) {
+	// Not listed as a child, and reaped before close(): no such process now.
+	const signal_state table;
+	const counted usr2{SIGUSR2};
+	spawn_signal_window window{bit(SIGUSR2)};
+	reap(sender_of(SIGUSR2));
+	EXPECT_EQ(window.close(nullptr, 0, table), SIGUSR2);
+	EXPECT_EQ(usr2.count(), 0);
+}
+
+TEST(SignalWindow, ADefaultIgnoreSignalDoesNothing) {
+	const signal_state table;
+	const counted winch{SIGWINCH};
+	spawn_signal_window window{bit(SIGWINCH)};
+	const pid_t child = sender_of(SIGWINCH);
+	reap(child);
+	EXPECT_EQ(window.close(&child, 1, table), 0);
+	EXPECT_EQ(winch.count(), 0);
+}
+
+TEST(SignalWindow, AChildsExitIsTheShellsSigchld) {
+	// The kernel's SIGCHLD for the command's exit stands for the one the
+	// subshell's own exit sent the shell: re-delivered.
+	const signal_state table;
+	const counted chld{SIGCHLD};
+	spawn_signal_window window{bit(SIGCHLD)};
+	const pid_t child = ::fork();
+	if (child == 0)
+		::_exit(0);
+	reap(child);
+	EXPECT_EQ(window.close(&child, 1, table), 0);
+	EXPECT_GE(chld.count(), 1);
+}
+
+TEST(SignalWindow, ASignalTheLayerIgnoresSparesTheSubshell) {
+	const saved_disposition keep{SIGHUP};
+	signal_state table;
+	table.set_ignore(SIGHUP);
+	const counted hup{SIGHUP};  // the kernel as the outer shell held it
+	spawn_signal_window window{bit(SIGHUP)};
+	const pid_t child = sender_of(SIGHUP);
+	reap(child);
+	EXPECT_EQ(window.close(&child, 1, table), 0);
+	EXPECT_EQ(hup.count(), 0);
+}
+
+TEST(SignalWindow, ADescendantIsKnownWhileItsParentLives) {
+	// THE EDGE, pinned both ways. A grandchild sends and outlives the command:
+	// settled while the command runs, its parent chain names the command; left
+	// to close(), after the command exited, it is an orphan - an outsider.
+	const signal_state table;
+	for (const bool settle_early : {true, false}) {
+		const counted usr1{SIGUSR1};
+		int ready[2];
+		ASSERT_EQ(::pipe(ready), 0);
+		spawn_signal_window window{bit(SIGUSR1)};
+		const pid_t shell = ::getpid();
+		const pid_t child = ::fork();
+		if (child == 0) {
+			if (::fork() == 0) {
+				::kill(shell, SIGUSR1);
+				(void)::write(ready[1], "g", 1);
+				::usleep(400000);
+				::_exit(0);
+			}
+			::usleep(200000);
+			::_exit(0);
+		}
+		::close(ready[1]);
+		char c = 0;
+		(void)::read(ready[0], &c, 1);  // the grandchild has sent
+		::close(ready[0]);
+		if (settle_early)
+			window.settle(&child, 1, table);
+		reap(child);
+		const int ends = window.close(&child, 1, table);
+		EXPECT_EQ(ends, settle_early ? SIGUSR1 : 0) << settle_early;
+		EXPECT_EQ(usr1.count(), settle_early ? 0 : 1) << settle_early;
+	}
+}
+
+TEST(SignalWindow, AnIgnoreIsSwappedForTheWindowAndPutBack) {
+	// The interactive default's SIG_IGN on SIGTERM: recorded in the window, an
+	// outsider's re-delivered into the ignore, which discards it.
+	const signal_state table;
+	const saved_disposition term{SIGTERM};
+	term.ignore();
+	spawn_signal_window window{bit(SIGTERM)};
+	EXPECT_NE(term.installed(), reinterpret_cast<void*>(SIG_IGN));
+	::kill(::getpid(), SIGTERM);
+	EXPECT_EQ(window.close(nullptr, 0, table), 0);
+	EXPECT_EQ(term.installed(), reinterpret_cast<void*>(SIG_IGN));
+}
+
+TEST(SignalWindow, OneWindowAtATime) {
+	const signal_state table;
+	const counted usr1{SIGUSR1};
+	spawn_signal_window outer{bit(SIGUSR1)};
+	{
+		const spawn_signal_window inner{bit(SIGUSR1)};
+		EXPECT_FALSE(inner.open());
+	}
+	EXPECT_TRUE(outer.open());
+	EXPECT_EQ(outer.close(nullptr, 0, table), 0);
+	EXPECT_TRUE(usr1.restored());
+}
+
+TEST(SignalWindow, WhatASubshellResets) {
+	const interactive_disposition_guard guard;
+	const saved_disposition usr1{SIGUSR1}, tstp{SIGTSTP}, hup{SIGHUP};
+	signal_state s;
+	EXPECT_EQ(s.reset_by_subshell(), 0u);
+	s.set_trap(SIGUSR1, "echo u");
+	s.set_ignore(SIGHUP);  // a subshell keeps an ignore
+	EXPECT_EQ(s.reset_by_subshell(), bit(SIGUSR1));
+	EXPECT_FALSE(s.needs_a_subshell());
+	s.set_interactive(true);
+	EXPECT_EQ(s.reset_by_subshell(), bit(SIGUSR1) | bit(SIGINT) | bit(SIGQUIT) | bit(SIGTERM));
+	s.set_trap(SIGTSTP, "echo z");
+	EXPECT_TRUE(s.needs_a_subshell());
+	EXPECT_NE(s.reset_by_subshell() & signal_state::kNeedsASubshell, 0u);
+	s.set_interactive(false);
 }

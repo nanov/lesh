@@ -4069,14 +4069,17 @@ bool shell_state::enter_layer(subshell_role role) {
 	if (_layers.size() >= kMaxLayerDepth)
 		return false;
 	note_context_change();
-	// Read before the reset below, and only when some trap has an action: the
-	// common case pays the any_handler scan it already paid.
+	// Read before the reset below, and only when some trap has an action or
+	// the interactive defaults hold: the common case pays the any_handler scan
+	// it already paid.
 	const bool handlers = _signals.any_handler();
-	const bool signal_handlers = _layers.empty()
-	                                 ? handlers && _signals.any_signal_handler()
-	                                 : _layers.back().signal_handlers;
+	uint64_t subshell_signals = 0;
+	if (!_layers.empty())
+		subshell_signals = _layers.back().subshell_signals;
+	else if (handlers || _signals.interactive_defaults())
+		subshell_signals = _signals.reset_by_subshell();
 	layer_frame& f = _layers.emplace_back();
-	f.signal_handlers = signal_handlers;
+	f.subshell_signals = subshell_signals;
 	f.undo_mark = static_cast<uint32_t>(_shadowed.size());
 	f.scope_depth = static_cast<uint32_t>(_scope_marks.size());
 	f.array_mark = static_cast<uint32_t>(_layer_arrays.size());
