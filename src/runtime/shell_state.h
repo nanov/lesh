@@ -490,7 +490,8 @@ public:
 	// descriptors `exec` saves and the boundary that contains an `exit` - is
 	// tree_walking_executor::run_in_layer.
 	//
-	// NOTHING CALLS THIS YET (phase 3 does). Depth is capped for the execution
+	// Phase 3 calls it for a `$( )` whose body needs no process
+	// (tree_walking_executor::capture_in_layer). Depth is capped for the execution
 	// fiber's 8 MB stack: a layer level is at least an `eval`'s frames (3.6 KB
 	// release, 28.8 KB debug for the heavy shape, see kMaxSourceDepth), so 64
 	// levels stay under 2 MB even under ASan, beside FUNCNEST's budget. Past
@@ -1859,6 +1860,12 @@ public:
 	// on a spawn (or fork) and a wait: the bisect switch for #420. Read once, in
 	// the constructor.
 	[[nodiscard]] bool last_in_place() const noexcept { return _last_in_place; }
+	// Whether a `$( )` whose body body_fits_layer accepts runs in a layer of
+	// this process (#331 phase 3). True unless the process was started with
+	// `LESH_SUBSHELL=fork`, the bisect switch for the layer, independent of
+	// LESH_SPAWN (owner decision 4). Read once, in the constructor.
+	void set_subshells_in_layer(bool v) noexcept { _subshells_in_layer = v; }
+	[[nodiscard]] bool subshells_in_layer() const noexcept { return _subshells_in_layer; }
 
 	// Where a builtin's standard output goes while a `$( )` runs it in this
 	// process (#291), or null for stdout. Read through output_sink by the
@@ -2572,6 +2579,7 @@ private:
 	// See spawns_without_fork.
 	bool _spawns_without_fork = true;
 	bool _last_in_place = true;
+	bool _subshells_in_layer = true;
 	// See captured_output.
 	lesh::tl::string* _captured_output = nullptr;
 	// Non-owning; see set_binding_console. Null in every non-interactive shell,

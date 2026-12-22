@@ -4537,6 +4537,59 @@ TEST(UiPtyExecution, ControlCInACommandSubstitutionFiresTheIntTrapAndTheLineGoes
 	}
 }
 
+TEST(UiPtyExecution, ControlCInALayeredCommandSubstitutionActsAsInAForkedOneInBothModes) {
+	// #331 phase 3: a body of shell code runs in a layer of the shell itself,
+	// so no child is there to die of the SIGINT. The layer ends the body as
+	// the child ended, and the shell does what it did after reaping one: with
+	// no trap the line is abandoned and `$?` is 130; with a trap the trap runs
+	// and the line goes on with 130. Each case twice, the second under
+	// LESH_SUBSHELL=fork, whose answer is the reference.
+	for (const char* execution : kExecutionModes) {
+		for (const bool fork_lane : {false, true}) {
+			const scratch_home home{kRc};
+			// Read once at startup, from the environment the child inherits.
+			if (fork_lane)
+				::setenv("LESH_SUBSHELL", "fork", 1);
+			else
+				::unsetenv("LESH_SUBSHELL");
+			shell_on_a_pty shell{home, "xterm-256color", execution};
+			::unsetenv("LESH_SUBSHELL");
+			ASSERT_TRUE(shell.alive()) << mode_name(execution);
+			ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
+			std::size_t prompts = 1;
+			const std::string lane = fork_lane ? " LESH_SUBSHELL=fork" : "";
+
+			shell.type("x=$(while :; do :; done); echo $((1 + 1))-ran-anyway\r");
+			std::this_thread::sleep_for(std::chrono::milliseconds{300});
+			shell.type("\x03");
+			++prompts;
+			EXPECT_TRUE(shell.wait_for(kPrompt, prompts, std::chrono::seconds{3}))
+				<< mode_name(execution) << lane << ": saw: " << shell.seen();
+			shell.drain_for(std::chrono::milliseconds{300});
+			EXPECT_EQ(shell.count_of(kPrompt), prompts)
+				<< mode_name(execution) << lane << ": saw: " << shell.seen();
+			EXPECT_EQ(shell.count_of("2-ran-anyway"), 0u)
+				<< mode_name(execution) << lane << ": saw: " << shell.seen();
+			shell.type("echo status=$?\r");
+			++prompts;
+			EXPECT_TRUE(shell.wait_for("status=130"))
+				<< mode_name(execution) << lane << ": saw: " << shell.seen();
+			ASSERT_TRUE(shell.wait_for(kPrompt, prompts)) << shell.seen();
+
+			shell.type("trap 'echo caught-$((1 + 1))' INT\r");
+			++prompts;
+			ASSERT_TRUE(shell.wait_for(kPrompt, prompts)) << shell.seen();
+			shell.type("x=$(while :; do :; done); echo after-st=$?-$((1 + 1))\r");
+			std::this_thread::sleep_for(std::chrono::milliseconds{300});
+			shell.type("\x03");
+			EXPECT_TRUE(shell.wait_for("caught-2", 1, std::chrono::seconds{3}))
+				<< mode_name(execution) << lane << ": saw: " << shell.seen();
+			EXPECT_TRUE(shell.wait_for("after-st=130-2", 1, std::chrono::seconds{3}))
+				<< mode_name(execution) << lane << ": saw: " << shell.seen();
+		}
+	}
+}
+
 TEST(UiPtyExecution, ControlCInACommandSubstitutionsRawModeTuiIsItsKeyInBothModes) {
 	// A TUI in raw mode reads Ctrl-C as a byte and no signal is sent: it exits on
 	// its own terms, and zsh and bash both carry the line on with its status.

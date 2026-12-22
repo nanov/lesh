@@ -231,6 +231,27 @@ branch, a brace group or `( )` whose redirections apply first); a pipeline,
 preset. Scripts and stdin are not claimed, like dash, bash and zsh. Read once
 at startup. `LastInPlaceEquivalence` runs every case both ways.
 
+**`LESH_SUBSHELL=fork` puts every `$( )` of shell code back on a fork** (#331
+phase 3). Unset, a `$( )` whose body needs no process runs in a layer of the
+shell itself (`capture_in_layer`): its output goes to a string through
+`output_sink`, and leaving the layer undoes what the body changed. A static scan
+(`layer_scan` in `executor.cpp` is the list) decides before anything runs:
+assignments, `local`/`typeset`, `if`/`case`/`for`/`while`/`until`/`repeat`,
+`{ }`, nested `( )` and `$( )`, `(( ))`, `[[ ]]`, `test`, `echo`/`printf`/
+`print`, `read` from a here-doc or here-string, `cd`, `pwd`, `shift`, `set`
+with arguments, `return`/`exit`/`break`, and `trap` on EXIT. Functions, `eval`,
+`.`, externals, pipelines, `&`, process substitution, backquotes, a trap on a
+real signal, xtrace, a ZERR trap, a question about fd 1 (`[ -t 1 ]`,
+`/dev/stdout`) and anything the scan does not know keep the lanes they had; the
+#291/#296 no-fork lanes are still tried first. A redirection of fd 1 inside the
+body sets the string aside until it is restored. A SIGINT ends the body as it
+ended the child, with status 130, and stays pending for the shell: with a trap
+the trap runs and the line goes on, without one a script dies and the prompt
+abandons the line. Read once at startup. `SubshellLayerEquivalence` runs every
+case in both lanes, and `SubshellLayerInterrupt` and
+`UiPtyExecution.ControlCInALayeredCommandSubstitution...` send the SIGINT in
+both.
+
 **`LESH_SCRIPT=exec` puts lesh's own scripts back on a re-exec of lesh** (#330).
 Unset, a script lesh would have exec'd itself for - one with no shebang (the
 ENOEXEC fallback, which re-ran `own_path`) or one whose shebang names this

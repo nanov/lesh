@@ -703,3 +703,68 @@ x=$(./s); echo $x; ( ./s ) | cat
 # N01: ksh subshell.sh:447-468; phase 4
 --- N01
 exec 5>/dev/null; echo "[$(eval ls -d . 2>&1 1>&5)]"
+
+
+# ---- P. #331 phase 3: a `$( )` of shell code runs in a layer, no fork ----
+#
+# The body's stdout reaches the capture through output_sink, and a redirection
+# of fd 1 inside it takes the sink aside for as long as it holds.
+
+# P01: phase 3
+--- P01
+{ x=$(echo err >&2; echo out); } 2>/dev/null; echo "[$x]"
+x=$(echo hi >/dev/stdout; echo there); echo "[$x]"
+x=$({ echo inner; } >f; echo out); echo "[$x]"; cat f
+x=$(echo hidden >/dev/null; echo shown); echo "[$x]"
+
+# P02: phase 3
+--- P02
+x=$(echo a; exit 3; echo b); echo "[$x] $?"
+x=$(set -e; false; echo no); echo "[$x] $?"
+for i in 1 2; do x=$(echo a; break; echo b); echo "[$x]"; done
+
+# P03: phase 3
+--- P03
+x=$( (echo n1; exit 2); echo "st=$?"; y=$(echo in; (echo deeper)); echo "$y" ); echo "$x"
+
+# P04: phase 3
+--- P04
+T=$PWD; a=1; set -- p q r
+x=$(a=2; cd /; set -- s t; shift; readonly ro=1; export EX=x; echo "$a $PWD $1 $#")
+echo "$x"; echo "$a $# $1 ${ro-unset} ${EX-unset}"; [ "$PWD" = "$T" ] && echo home
+
+# P05: phase 3
+--- P05
+x=$(trap 'echo T' EXIT; echo body); echo "$x"
+x=$(trap 'echo T; exit 7' EXIT; echo body); echo "$x" $?
+trap 'echo parent-exit' EXIT; x=$(echo body2); echo "$x"
+
+# P06: phase 3
+--- P06
+x=$(while read l; do echo "<$l>"; done <<EOF
+one
+two
+EOF
+); echo "$x"
+
+# P07: phase 3 (the shell writes no pipe of its own, so nothing blocks at 64 KiB)
+--- P07
+x=$(i=0; while [ $i -lt 20000 ]; do echo line$i; i=$((i+1)); done); echo ${#x}
+
+# P08: phase 3
+--- P08
+cd /; cd "$OLDPWD"; x=$(cd -); [ "$x" = / ] && echo dash-printed; [ "$PWD" != / ] && echo back
+
+# P09: phase 3 (refused: a question about fd 1 keeps the fork)
+--- P09
+x=$([ -t 1 ] && echo tty || echo pipe); echo $x
+x=$(test -p /dev/stdout && echo pipe || echo other); echo $x
+
+# P10: phase 3
+--- P10
+set -e; x=$(false); echo not-reached
+
+# P11: phase 3
+--- P11
+x=$(if [ -n "$HOME" ]; then echo a; else echo b; fi; for i in 1 2 3; do printf %s $i; done; echo $((2+3)))
+echo "$x [${i-unset}]"
