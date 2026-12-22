@@ -425,6 +425,30 @@ TEST_F(SubshellLayerLane, BuiltinsWithEffectsOutsideTheLayerForkTheBody) {
 		const std::string src = std::string{"x=$("} + body + "; echo $?)";
 		EXPECT_EQ(forks(src), 0u) << src;
 	}
+	// #440: a redirection that opens fd 1 by another name, decided on the
+	// expanded target - every operator, any fd, `exec`, a compound command.
+	for (const char* body :
+	     {"f=/dev/stdout; echo hi >\"$f\"", "cd /; echo hi >dev/stdout", "echo hi >//dev/stdout",
+	      "echo hi >/dev/./fd/1", "cd /dev; echo hi >stdout", "cd /dev/fd; echo hi >1",
+	      "f=/dev/fd/1; echo hi >>\"$f\"", "f=/dev/stdout; echo hi >|\"$f\"",
+	      "f=/dev/stdout; exec >\"$f\"; echo hi", "f=/dev/stdout; echo hi 3>\"$f\" >&3",
+	      "f=/dev/stdout; echo hi 2>\"$f\" >&2", "f=/dev/stdout; { echo hi; } >\"$f\"",
+	      "f=/dev/stdout; echo hi &>\"$f\""}) {
+		const std::string src = std::string{"x=$(y=1; "} + body + ")";
+		EXPECT_EQ(forks(src), 1u) << src;
+		EXPECT_EQ(value_of("x"), "hi") << src;
+	}
+	// Ordinary targets decide on their spelling and stay in the layer.
+	const std::string file = scratch.file("out");
+	const std::string ordinary[] = {"echo a >/dev/null", "echo a 2>/dev/null >/dev/stderr",
+	                                 "echo a >'" + file + "'",
+	                                 "f='" + file + "'; echo a >>\"$f\"",
+	                                 "cd '" + scratch.dir() + "'; echo a >out", "read v </dev/null"};
+	for (const std::string& body : ordinary) {
+		const std::string src = "x=$(" + body + "; echo b)";
+		EXPECT_EQ(forks(src), 0u) << src;
+		EXPECT_EQ(value_of("x"), "b") << src;
+	}
 	EXPECT_EQ(forks("x=$(echo l 2>&1)"), 1u);
 	EXPECT_EQ(value_of("x"), "l");
 	// Inside a function the same questions are asked as it runs.
@@ -734,6 +758,24 @@ TEST_F(SubshellLayerEquivalence, AFileTestOfStandardOutputAsksAboutTheCapture) {
 	              "} >\"$T/o\"; cat \"$T/o\"\n")
 	              .out,
 	          "1 [pipe]\n2 [pipe]\n3 []\n4 [pipe]\n5 0\n");
+}
+
+// #440: a redirection naming fd 1 by another path writes the capture in
+// every lane, however the expanded target spells it; in `( )` fd 1 is real.
+TEST_F(SubshellLayerEquivalence, ARedirectionToStandardOutputByAnotherNameIsCaptured) {
+	EXPECT_EQ(run("T=$PWD; f=/dev/stdout; g() { echo 7 >\"$f\"; }; {\n"
+	              "x=$(cd /; y=1; echo 1 >dev/stdout); echo \"[$x]\"\n"
+	              "x=$(y=1; echo 2 >\"$f\"); echo \"[$x]\"\n"
+	              "x=$(y=1; echo 3 >//dev/stdout; echo 3b >/dev/./fd/1); echo \"[$x]\"\n"
+	              "x=$(y=1; echo 4 >>\"$f\"; echo 4b >|\"$f\"); echo \"[$x]\"\n"
+	              "x=$(y=1; exec >\"$f\"; echo 5); echo \"[$x]\"\n"
+	              "x=$(y=1; echo 6 3>\"$f\" >&3); echo \"[$x]\"\n"
+	              "x=$(g); echo \"[$x]\"\n"
+	              "x=$(echo a >/dev/null; echo 8); echo \"[$x]\"\n"
+	              "(y=1; echo 9 >\"$f\")\n"
+	              "} >\"$T/o\"; cat \"$T/o\"\n")
+	              .out,
+	          "[1]\n[2]\n[3\n3b]\n[4\n4b]\n[5]\n[6]\n[7]\n[8]\n9\n");
 }
 
 TEST_F(SubshellLayerEquivalence, LargeOutputDoesNotBlock) {

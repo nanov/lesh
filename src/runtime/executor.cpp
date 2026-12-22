@@ -739,6 +739,23 @@ bool tree_walking_executor::apply_redirection(const tree& t, node_index n,
 	}
 	if (fields.empty())
 		fields.push(std::string_view{});
+	// A file target that opens fd 1 under another name reached the capture
+	// pipe from a forked body; in a layer it would reach the shell's own
+	// stdout (#440). Decided on the expanded word, before this redirection
+	// touches anything: the child goes on and opens it onto its pipe.
+	if (lazy_layer() && _state.captured_output() != nullptr && !process_sub) [[unlikely]] {
+		const bool dup = (op_token.kind == token_kind::great_and ||
+		                  op_token.kind == token_kind::less_and) &&
+		                 !(op_token.kind == token_kind::great_and && self.aux == 0xFFFFFFFFu &&
+		                   names_a_file(fields[0]));
+		if (!dup)
+			for (const std::string_view target : fields)
+				if (target_reaches_stdout(target)) {
+					if (fork_out_of_layer(shell_state::unscoped::output))
+						return false;
+					break;
+				}
+	}
 	// zsh's `>&p` and `<&p`: the coprocess's input and output.
 	if (fields[0] == "p" && (op_token.kind == token_kind::great_and ||
 	                         op_token.kind == token_kind::less_and)) [[unlikely]]
@@ -794,6 +811,114 @@ bool tree_walking_executor::apply_redirection(const tree& t, node_index n,
 			return false;
 	}
 	return true;
+}
+
+// FD 1 BY ANOTHER NAME (#440). In a layered `$( )` fd 1 is the shell's, where
+// a forked body had the capture pipe, so a target that opens fd 1 must fork
+// the body first. What differs between the lanes is the NAME /dev/fd/1 (or
+// /proc/.../fd/1): every other fd, and every file under its own name, is the
+// same file in both. So the question is whether the path passes through that
+// name, and neither realpath nor stat can answer it on macOS - realpath of
+// /dev/fd/1 with fd 1 a file is the file's own path, and fdesc's stat of a
+// pipe is an inode of its own. The walk resolves the directory with realpath
+// and follows the last component's symlinks itself, so /dev/stdout becomes
+// /dev/fd/1 and is caught before fdesc turns it into anything else.
+//
+// The spelling settles nearly every target first, and for free: an absolute
+// path that never mentions dev or proc, or a relative one that does not with
+// $PWD not mentioning them either, is left alone - `>/dev/null`, `>file` and
+// `>/tmp/out` cost a substring scan. A symlink elsewhere that leads to
+// /dev/stdout is the price: it writes to the shell's stdout, as before.
+bool tree_walking_executor::target_reaches_stdout(std::string_view target) const {
+	const auto mentions = [](std::string_view s) {
+		return s.find("dev") != std::string_view::npos || s.find("proc") != std::string_view::npos;
+	};
+	if (target.empty() || target == "/dev/null" || target.size() >= PATH_MAX)
+		return false;
+	if (!mentions(target)) {
+		if (target[0] == '/')
+			return false;
+		std::string_view pwd;
+		if (_state.lookup("PWD", pwd) && !pwd.empty() && !mentions(pwd))
+			return false;
+	}
+	// Directly in /dev or /dev/fd, read by its words with the empty and `.`
+	// ones dropped: only root makes a symlink there, so `/dev/stderr` and
+	// `//dev/./fd/2` are answered without a call (a walk costs ~10us on macOS).
+	if (target[0] == '/') {
+		std::string_view words[4];
+		size_t count = 0;
+		bool settled = true;
+		for (size_t at = 0; at < target.size() && settled;) {
+			const size_t end = std::min(target.find('/', at), target.size());
+			const std::string_view word = target.substr(at, end - at);
+			at = end + 1;
+			if (word.empty() || word == ".")
+				continue;
+			if (word == ".." || count == 3)
+				settled = false;
+			else
+				words[count++] = word;
+		}
+		if (settled && count >= 2 && words[0] == "dev") {
+			if (count == 2 && words[1] != "fd")
+				return words[1] == "stdout";
+			if (count == 3 && words[1] == "fd" && !words[2].empty() &&
+			    words[2].find_first_not_of("0123456789") == std::string_view::npos)
+				return words[2].find_first_not_of('0') != std::string_view::npos &&
+				       words[2].substr(words[2].find_first_not_of('0')) == "1";
+		}
+	}
+	char path[PATH_MAX];
+	std::memcpy(path, target.data(), target.size());
+	path[target.size()] = '\0';
+	for (int hops = 0; hops < 8; ++hops) {
+		char* const slash = std::strrchr(path, '/');
+		const char* const base = slash != nullptr ? slash + 1 : path;
+		if (*base == '\0' || std::strcmp(base, ".") == 0 || std::strcmp(base, "..") == 0)
+			return false;
+		char dir[PATH_MAX];
+		if (slash == nullptr) {
+			std::memcpy(dir, ".", 2);
+		} else if (slash == path) {
+			std::memcpy(dir, "/", 2);
+		} else {
+			std::memcpy(dir, path, static_cast<size_t>(slash - path));
+			dir[slash - path] = '\0';
+		}
+		char full[PATH_MAX];
+		if (::realpath(dir, full) == nullptr)
+			return false;
+		const size_t at = std::strlen(full);
+		const size_t base_size = std::strlen(base);
+		const size_t sep = full[at - 1] == '/' ? 0 : 1;
+		if (at + sep + base_size >= PATH_MAX)
+			return false;
+		const size_t dir_size = at + sep;
+		if (sep != 0)
+			full[at] = '/';
+		std::memcpy(full + dir_size, base, base_size + 1);
+		const std::string_view name{full};
+		if (name == "/dev/fd/1" || (name.starts_with("/proc/") && name.ends_with("/fd/1")))
+			return true;
+		struct stat st {};
+		if (::lstat(full, &st) != 0 || !S_ISLNK(st.st_mode))
+			return false;
+		char link[PATH_MAX];
+		const ssize_t n = ::readlink(full, link, sizeof(link) - 1);
+		if (n <= 0)
+			return false;
+		link[n] = '\0';
+		if (link[0] == '/') {
+			std::memcpy(path, link, static_cast<size_t>(n) + 1);
+		} else {
+			if (dir_size + static_cast<size_t>(n) >= PATH_MAX)
+				return false;
+			std::memcpy(path, full, dir_size);
+			std::memcpy(path + dir_size, link, static_cast<size_t>(n) + 1);
+		}
+	}
+	return false;
 }
 
 namespace {
