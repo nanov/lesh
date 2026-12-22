@@ -303,10 +303,14 @@ public:
 	// `reset_for_subshell`'s table half: a handler reverts to the default action,
 	// its text kept; an ignore stays.
 	void reset_handlers_in_table() noexcept;
-	// The table as `saved` holds it, `saved` emptied. A signal whose disposition
-	// moved while the layer ran is installed again, so the kernel holds what the
-	// table says - which for a signal the layer never touched it already did.
-	void restore(saved_table& saved);
+	// The table as `saved` holds it, `saved` emptied. The kernel was never
+	// told about the layer's table, so it already holds what this puts back.
+	void restore(saved_table& saved) noexcept;
+	// While a layer is open, `trap` records intent only (ksh93u+m's I19/I20):
+	// `trap '' SIG` there must not make the kernel discard a signal sent to
+	// `$$`, and a handler the layer sets must not catch one - the parent's
+	// handler stays installed, and the signal waits, pending, for the parent.
+	void set_table_only(bool on) noexcept { _table_only = on; }
 
 private:
 	// True when the interactive defaults are installed: see
@@ -322,6 +326,9 @@ private:
 	bool _interactive_defaults = false;
 	bool _err_spelling = false;
 	bool _restart_off = false;
+	// Inside a layer: a trap changes the table and never the kernel (see
+	// saved_table).
+	bool _table_only = false;
 };
 
 // Set by the installed handler, checked by the executor. Free functions with

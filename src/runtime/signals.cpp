@@ -555,7 +555,8 @@ void signal_state::set_trap(int signo, std::string_view command) {
 	_entries[signo].command.assign(command);
 	_entries[signo].function = false;
 	_entries[signo].level = 0;
-	install(signo);
+	if (!_table_only)
+		install(signo);
 }
 
 void signal_state::set_function_trap(int signo) {
@@ -565,7 +566,8 @@ void signal_state::set_function_trap(int signo) {
 	_entries[signo].command.clear();
 	_entries[signo].function = true;
 	_entries[signo].level = 0;
-	install(signo);
+	if (!_table_only)
+		install(signo);
 }
 
 bool signal_state::any_signal_handler() const {
@@ -577,6 +579,9 @@ bool signal_state::any_signal_handler() const {
 
 void signal_state::set_restart(bool on) {
 	_restart_off = !on;
+	// A layer's table is not the kernel's (set_table_only).
+	if (_table_only)
+		return;
 	for (int signo = 1; signo < kMaxSignal; ++signo)
 		if (_entries[signo].how == disposition::handler)
 			install(signo);
@@ -592,7 +597,8 @@ void signal_state::set_ignore(int signo) {
 	_entries[signo].command.clear();
 	_entries[signo].function = false;
 	_entries[signo].level = 0;
-	install(signo);
+	if (!_table_only)
+		install(signo);
 }
 
 void signal_state::reset(int signo) {
@@ -606,7 +612,8 @@ void signal_state::reset(int signo) {
 	_entries[signo].command.clear();
 	_entries[signo].function = false;
 	_entries[signo].level = 0;
-	install(signo);
+	if (!_table_only)
+		install(signo);
 }
 
 disposition signal_state::disposition_of(int signo) const {
@@ -735,30 +742,10 @@ void signal_state::reset_handlers_in_table() noexcept {
 			_entries[i].how = disposition::default_action;
 }
 
-void signal_state::restore(saved_table& saved) {
-	tl::vector<entry>& was = saved._entries;
-	for (int i = 1; i < kMaxSignal; ++i) {
-		const bool moved = _entries[i].how != was[i].how;
-		const bool stands = was[i].inherited_ignore_stands;
-		_entries[i] = std::move(was[i]);
-		if (!moved)
-			continue;
-		if (stands && _entries[i].how == disposition::default_action) {
-			// The ignore this process was given is what the kernel held before the
-			// layer; install() would put the default action there instead.
-			struct sigaction sa{};
-			sa.sa_handler = SIG_IGN;
-			sigemptyset(&sa.sa_mask);
-			(void)::sigaction(i, &sa, nullptr);
-			continue;
-		}
-		install(i);
-		_entries[i].inherited_ignore_stands = stands;
-	}
-	_entries[kExitTrap] = std::move(was[kExitTrap]);
-	for (int i = kMaxSignal; i < kTrapConditions; ++i)
-		_entries[i] = std::move(was[i]);
-	was.clear();
+void signal_state::restore(saved_table& saved) noexcept {
+	for (int i = 0; i < kTrapConditions; ++i)
+		_entries[i] = std::move(saved._entries[i]);
+	saved._entries.clear();
 }
 
 void signal_state::ignore_interrupts_for_async() {

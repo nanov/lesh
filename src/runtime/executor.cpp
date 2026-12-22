@@ -2065,8 +2065,10 @@ int tree_walking_executor::leave_layer(const layer_entry& entry, int status) {
 		_exit_called = false;
 		_aborting = false;
 		_no_match = false;
-		_flow = control_flow::normal;
-		_flow_level = 0;
+		if (_flow != control_flow::interrupted) {
+			_flow = control_flow::normal;
+			_flow_level = 0;
+		}
 	};
 	contain();
 	// The EXIT trap the BODY set: the table was reset at entry, so a handler
@@ -2883,6 +2885,13 @@ void tree_walking_executor::run_pending_traps() {
 		// command.
 		if (_state.signals().interrupts_command(signo)) {
 			interrupted_by = signo;
+			continue;
+		}
+		// A signal arriving inside a layer was sent to the PARENT - a child
+		// would have had its own pid - so the parent's trap takes it, after the
+		// boundary (#331; ksh93u+m's I19/I20). It stays pending until then.
+		if (_state.layer_depth() != 0) [[unlikely]] {
+			deferred.set(static_cast<size_t>(signo));
 			continue;
 		}
 		if (_state.signals().disposition_of(signo) != disposition::handler)
@@ -4318,9 +4327,11 @@ bool tree_walking_executor::search_path_for_dot(std::string_view name,
 [[gnu::noinline]] bool tree_walking_executor::run_autocd(const char* name, int& status) {
 	if (!_state.interactive())
 		return false;
-	if (std::strchr(name, '/') == nullptr &&
-	    _state.commands().remember(name, _state.search_path(), false) != nullptr)
-		return false;
+	if (std::strchr(name, '/') == nullptr) {
+		_state.note_command_hash_write();
+		if (_state.commands().remember(name, _state.search_path(), false) != nullptr)
+			return false;
+	}
 	struct stat info{};
 	if (::stat(name, &info) != 0 || !S_ISDIR(info.st_mode))
 		return false;
@@ -8225,8 +8236,12 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 			return status;
 	}
 	if (!cmd.standard_path && std::strchr(argv[0], '/') == nullptr &&
-	    !assigns_path(expanded))
+	    !assigns_path(expanded)) {
+		// A layer's lookups are its own: `(ls)` leaves the parent's table as
+		// it was (ksh93u+m's B12).
+		_state.note_command_hash_write();
 		(void)_state.commands().remember(argv[0], _state.search_path(), true);
+	}
 	// The last command of a `( )`, a `&`, a forked `$( )` or a compound pipeline
 	// stage REPLACES
 	// that child instead of forking from it (#306), in both spawn lanes: it is

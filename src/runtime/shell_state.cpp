@@ -4015,6 +4015,7 @@ bool shell_state::enter_layer(subshell_role role) {
 	f.captured_output = _captured_output;
 	f.coprocess = _coprocess;
 	_vars.set_layers(static_cast<uint32_t>(_layers.size()));
+	_signals.set_table_only(true);
 	// What enter_subshell does to the state, as table state: see the header.
 	// The trap table is copied only when the reset changes it.
 	if (_signals.any_handler()) {
@@ -4137,6 +4138,7 @@ shell_state::layer_exit shell_state::leave_layer() noexcept {
 	}
 	_layers.pop_back();
 	_vars.set_layers(static_cast<uint32_t>(_layers.size()));
+	_signals.set_table_only(!_layers.empty());
 	return result;
 }
 
@@ -4482,6 +4484,8 @@ void shell_state::restore_call(uint32_t level, bool restore_options) noexcept {
 				_taken_exit.definition = *def;
 			erase_trap_function(kExitTrap);
 		}
+		if (layer_depth() != 0) [[unlikely]]
+			save_traps();
 		_signals.reset(kExitTrap);
 		_exit_taken = true;
 	}
@@ -4528,6 +4532,8 @@ void shell_state::note_trap_change(int signo) {
 }
 
 void shell_state::put_saved_trap(saved_trap& t) {
+	if (layer_depth() != 0) [[unlikely]]
+		save_traps();
 	if (_signals.is_function_trap(t.signo))
 		erase_trap_function(t.signo);
 	if (t.function && t.definition.owner != nullptr) {

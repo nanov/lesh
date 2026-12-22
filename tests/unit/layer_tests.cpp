@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <csignal>
 #include <fcntl.h>
 #include <fstream>
 #include <iterator>
@@ -23,6 +24,7 @@
 #include <tuple>
 #include <vector>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 using namespace lesh::runtime;
@@ -381,6 +383,17 @@ TEST_F(LayerTest, TheWorkingDirectoryComesBack) {
 TEST_F(LayerTest, AJobStartedInsideIsNotTheParentsToWaitFor) {
 	EXPECT_EQ(ex.run_in_layer("/bin/sleep 0 & x=1"), 0);
 	EXPECT_EQ(run("wait"), 0);
+	// Reaped here, as the executor would at its next `&`: a zombie left in
+	// this process hangs a later test that ignores SIGCHLD and waits (the
+	// kernel's wait then blocks until every child is gone, and a zombie never
+	// goes).
+	for (int tries = 0; tries < 500; ++tries) {
+		const pid_t reaped = waitpid(-1, nullptr, WNOHANG);
+		if (reaped < 0)
+			break;
+		if (reaped == 0)
+			usleep(10 * 1000);
+	}
 }
 
 // --- what a layer cannot keep to itself -----------------------------------------
@@ -421,4 +434,171 @@ TEST_F(LayerTest, ALocalAtTheEnclosingCallsLevelEndsWithTheLayer) {
 	(void)state.leave_function_scope();
 	EXPECT_EQ(value("outer"), "<unset>");
 	EXPECT_EQ(value("g"), "global");
+}
+
+// --- ksh93u+m's cases that constrain the layer (docs/research/ksh93-tests-for-never-fork.md)
+
+// I19: a layer's `trap '' SIG` records intent; the kernel keeps the parent's
+// handler, so a signal sent to $$ from the body reaches the parent's trap.
+TEST_F(LayerTest, I19ALayersIgnoreDoesNotReachTheKernel) {
+	const std::string path = scratch.file("i19.txt");
+	std::string parent = "trap 'print -r SIGUSR1 >> ";
+	parent += path;
+	parent += "' USR1";
+	ASSERT_EQ(run(parent), 0);
+	ASSERT_TRUE(state.enter_layer());
+	ASSERT_EQ(run("trap '' USR1"), 0);
+	struct sigaction now{};
+	ASSERT_EQ(sigaction(SIGUSR1, nullptr, &now), 0);
+	EXPECT_NE(now.sa_handler, SIG_IGN) << "the layer's ignore was installed";
+	ASSERT_EQ(run("kill -USR1 $$; :; :"), 0);
+	EXPECT_EQ(state.leave_layer(), shell_state::layer_exit::restored);
+	ASSERT_EQ(run(":"), 0);
+	std::ifstream in{path};
+	EXPECT_EQ((std::string{std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}}),
+	          "SIGUSR1\n");
+	ASSERT_EQ(run("trap - USR1"), 0);
+}
+
+// I20: a layer's own handler does not catch a signal sent to $$; the
+// parent's does, after the boundary.
+TEST_F(LayerTest, I20TheParentsTrapTakesASignalSentFromTheLayer) {
+	const std::string path = scratch.file("i20.txt");
+	std::string parent = "trap 'print -r parent >> ";
+	parent += path;
+	parent += "' USR1";
+	ASSERT_EQ(run(parent), 0);
+	std::string body = "trap 'print -r wrong >> ";
+	body += path;
+	body += "' USR1; kill -USR1 $$; :; :";
+	EXPECT_EQ(ex.run_in_layer(body), 0);
+	ASSERT_EQ(run(":"), 0);
+	std::ifstream in{path};
+	EXPECT_EQ((std::string{std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}}),
+	          "parent\n");
+	ASSERT_EQ(run("trap - USR1"), 0);
+}
+
+// E05: the directory comes back by the descriptor, not the path: a parent
+// renamed and replaced inside a nested layer is still where the outer one is.
+TEST_F(LayerTest, E05TheWorkingDirectoryComesBackByDescriptor) {
+	const std::string top = scratch.file("e05");
+	std::string setup = "mkdir ";
+	setup += top;
+	setup += " && mkdir ";
+	setup += top;
+	setup += "/t1 && cd ";
+	setup += top;
+	ASSERT_EQ(run(setup), 0);
+	ASSERT_TRUE(state.enter_layer());
+	ASSERT_EQ(run("cd t1 && : > real_t1"), 0);
+	EXPECT_EQ(ex.run_in_layer("cd .. && /bin/mv t1 t2 && /bin/mkdir t1"), 0);
+	EXPECT_EQ(output_of("[ -f real_t1 ] && print -r found || print -r lost"), "found\n");
+	EXPECT_EQ(state.leave_layer(), shell_state::layer_exit::restored);
+}
+
+// E03/E04: a directory deleted and made again under the shell is still the
+// shell's after a layer's `cd`: the same inode, and $PWD unchanged.
+TEST_F(LayerTest, E03E04ARecreatedCwdIsKeptByInode) {
+	const std::string dir = scratch.file("rec");
+	std::string setup = "mkdir ";
+	setup += dir;
+	setup += " && cd ";
+	setup += dir;
+	ASSERT_EQ(run(setup), 0);
+	struct stat before{};
+	ASSERT_EQ(stat(".", &before), 0);
+	std::string recreate = "/bin/sh -c 'cd / && rmdir ";
+	recreate += dir;
+	recreate += " && mkdir ";
+	recreate += dir;
+	recreate += "'";
+	ASSERT_EQ(run(recreate), 0);
+	const std::string pwd = value("PWD");
+	EXPECT_EQ(ex.run_in_layer("cd /"), 0);
+	EXPECT_EQ(value("PWD"), pwd);
+	struct stat after{};
+	ASSERT_EQ(stat(".", &after), 0);
+	EXPECT_EQ(before.st_ino, after.st_ino) << "the layer came back to the new directory";
+}
+
+// A10/A11: the environment block is derived again after a restore.
+TEST_F(LayerTest, A10A11TheEnvironmentBlockIsRebuilt) {
+	ASSERT_EQ(run("export H=outer; child() { /bin/sh -c 'echo \"H=$H myvar=$myvar\"'; }"), 0);
+	const std::string path = scratch.file("a10.txt");
+	std::string body = "H=inner; export myvar=bla; child > ";
+	body += path;
+	EXPECT_EQ(ex.run_in_layer(body), 0);
+	std::ifstream in{path};
+	EXPECT_EQ((std::string{std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}}),
+	          "H=inner myvar=bla\n");
+	EXPECT_EQ(output_of("child"), "H=outer myvar=\n");
+}
+
+// C08: lesh's RANDOM follows zsh's (no reseed in a subshell): the parent's
+// sequence goes on as if the layer had never drawn from it.
+TEST_F(LayerTest, C08RandomIsTheParentsAfterwards) {
+	ASSERT_EQ(run("RANDOM=7"), 0);
+	const std::string path = scratch.file("c08.txt");
+	std::string body = "print -r $RANDOM > ";
+	body += path;
+	body += "; RANDOM=99; : $RANDOM";
+	EXPECT_EQ(ex.run_in_layer(body), 0);
+	std::ifstream in{path};
+	const std::string inside{std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}};
+	EXPECT_EQ(output_of("print -r $RANDOM"), inside);
+}
+
+// C11: getopts in a layer that resets OPTIND leaves the parent's at 1.
+TEST_F(LayerTest, C11OptindInALayerIsTheLayers) {
+	ASSERT_EQ(run("sub() { OPTIND=1; while getopts :abc o \"$@\"; do print -r OPTIND=$OPTIND; done; }"),
+	          0);
+	const std::string path = scratch.file("c11.txt");
+	std::string body = "sub -a >> ";
+	body += path;
+	EXPECT_EQ(ex.run_in_layer(body), 0);
+	EXPECT_EQ(ex.run_in_layer(body), 0);
+	std::ifstream in{path};
+	EXPECT_EQ((std::string{std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}}),
+	          "OPTIND=2\nOPTIND=2\n");
+	EXPECT_EQ(value("OPTIND"), "1");
+}
+
+// I24: options set in a layer stay there.
+TEST_F(LayerTest, I24OptionsSetInTheLayerStayThere) {
+	EXPECT_EQ(ex.run_in_layer("set -o pipefail; false | true"), 1);
+	EXPECT_EQ(run("false | true"), 0);
+	EXPECT_EQ(ex.run_in_layer("set -e"), 0);
+	EXPECT_EQ(run("false; true"), 0);
+	EXPECT_EQ(ex.run_in_layer("set -u"), 0);
+	EXPECT_EQ(output_of("print -r \"[$nosuch]\""), "[]\n");
+	EXPECT_EQ(ex.run_in_layer("set -f"), 0);
+	EXPECT_EQ(output_of("print -r /bi?"), "/bin\n");
+}
+
+// B12: the command hash is the layer's own - `hash`, a lookup, `hash -r`, a
+// PATH write and an unset PATH all leave the parent's table as it was.
+TEST_F(LayerTest, B12TheCommandHashIsIsolated) {
+	const auto count = [this] { return output_of("hash | /usr/bin/grep -c /ls"); };
+	ASSERT_EQ(run("hash -r"), 0);
+	(void)ex.run_in_layer("hash ls");
+	EXPECT_EQ(count(), "0\n");
+	ASSERT_EQ(run("hash -r"), 0);
+	(void)ex.run_in_layer("ls / >/dev/null");
+	EXPECT_EQ(count(), "0\n");
+	ASSERT_EQ(run("hash ls"), 0);
+	(void)ex.run_in_layer("hash -r");
+	EXPECT_EQ(count(), "1\n");
+	(void)ex.run_in_layer("PATH=$PATH");
+	(void)ex.run_in_layer("unset PATH");
+	EXPECT_EQ(count(), "1\n");
+}
+
+// F02: `ulimit` cannot be taken back - a lowered hard limit stays lowered -
+// so a layer that sets one says it must fork.
+TEST_F(LayerTest, F02UlimitIsAForkTrigger) {
+	ASSERT_TRUE(state.enter_layer());
+	ASSERT_EQ(run("ulimit -S -t $(ulimit -S -t)"), 0);
+	EXPECT_EQ(state.layer_must_fork(), shell_state::unscoped::rlimit);
+	(void)state.leave_layer();
 }
