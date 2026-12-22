@@ -1699,6 +1699,9 @@ private:
 	bool _prompted = false;
 	bool _command_ran = false;
 	ui::terminal_caps _caps;
+	// MODE 2027'S ANSWER (#410): false once the terminal said it never
+	// clusters (DECRPM 4), and every measurement takes per-codepoint widths.
+	bool _terminal_clusters = true;
 	int _command_status = 0;
 	tl::small_string _integration_owed;
 	// `lesh.term.osc`'s bytes, for the next frame's write (#410). Not cleared

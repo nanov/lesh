@@ -531,9 +531,15 @@ struct width_policy {
 	// Extended_Pictographic with Emoji_Presentation=Yes. 2 is every terminal
 	// since Unicode 9; 1 is what a Unicode 8-era terminal shows.
 	std::uint8_t emoji_presentation = 2;
-	// A ZWJ sequence is one image. True on a clustering terminal; false makes the
-	// width the sum of the joined pictographs, which is what the others show.
-	bool zwj_sequence_is_one_image = true;
+	// THE TERMINAL CLUSTERS (#410). True: a cluster is one glyph with one width,
+	// as a terminal draws it with mode 2027 on - the woman-ZWJ-boy, a flag, a
+	// skin-toned thumb are 2 each. False: every codepoint takes its own cells
+	// and the cluster is their sum, wcswidth's answer and what Ghostty draws
+	// with 2027 off (`width` in its src/build/uucode_config.zig: a combining
+	// mark, ZWJ and a variation selector 0, a regional indicator and a skin
+	// tone 2) - the woman-ZWJ-boy is 4, a flag 4. One byte read once per
+	// non-ASCII cluster, not a call through a table: the switch costs a branch.
+	bool clusters = true;
 
 	constexpr int resolve(width_class w) const {
 		switch (w) {
@@ -564,6 +570,51 @@ constexpr width_class codepoint_width_class(char32_t cp) {
 	}
 }
 
+namespace detail {
+
+// One codepoint's cells on a terminal that does not cluster: Ghostty's `width`
+// with mode 2027 off (src/build/uucode_config.zig over uucode's wcwidth).
+// Emoji_Presentation first, because the skin-tone modifiers are Extend to
+// UAX #29 and still two cells on their own; a regional indicator is the other
+// Emoji_Presentation codepoint that is not East Asian Wide, and two cells too.
+// Hangul V and T jamo join the syllable an L started, at no width of their own.
+constexpr int codepoint_columns(char32_t cp, const width_policy& policy) {
+	const properties p = lookup(cp);
+	switch (p.cluster_break) {
+		case gcb::control: case gcb::cr: case gcb::lf:
+			return 0;
+		default:
+			break;
+	}
+	if (p.emoji_presentation)
+		return policy.emoji_presentation;
+	switch (p.cluster_break) {
+		case gcb::extend: case gcb::zwj: case gcb::v: case gcb::t:
+			return 0;
+		default:
+			break;
+	}
+	switch (p.east_asian_width) {
+		case eaw::w: case eaw::f: return 2;
+		case eaw::a: return policy.ambiguous;
+		default: return 1;
+	}
+}
+
+// The non-clustering width of `cluster`'s first `end` bytes: the sum.
+[[gnu::noinline]] constexpr int codepoints_width(std::string_view cluster, std::size_t end,
+                                                 const width_policy& policy) {
+	int sum = 0;
+	for (std::size_t i = 0; i < end;) {
+		const decoded d = decode(cluster, i);
+		sum += codepoint_columns(d.cp, policy);
+		i += d.length;
+	}
+	return sum;
+}
+
+} // namespace detail
+
 // cluster_width without its printable-ASCII shortcut, correct for every input.
 // Out of line for the same reason as detail::next_boundary_general, and
 // compared with the shortcut by the same property test.
@@ -577,10 +628,18 @@ constexpr width_class codepoint_width_class(char32_t cp) {
 	constexpr char32_t VS15 = 0xFE0E;   // text presentation
 	constexpr char32_t VS16 = 0xFE0F;   // emoji presentation
 
+	const std::size_t end = next_boundary(cluster, 0);
+	if (!policy.clusters)
+		return detail::codepoints_width(cluster, end, policy);
+
+	// THE CLUSTERING TERMINAL, which is what Ghostty draws with mode 2027 on
+	// (src/unicode/grapheme.zig `graphemeWidthEffect`): the first codepoint's
+	// cells, widened to two by any later codepoint that is not zero-width in a
+	// cluster, by VS16 on an emoji base, narrowed by VS15 on one.
 	std::size_t i = 0;
 	char32_t base = 0;
 	bool have_base = false;
-	bool has_zwj = false, has_vs15 = false, has_vs16 = false;
+	bool has_zwj = false, has_vs15 = false, has_vs16 = false, has_modifier = false;
 	int pictographs = 0, regional_indicators = 0;
 	// Every codepoint's own columns, summed: what a cluster with no emoji rule
 	// below costs (#406). A conjunct (`U+0915 U+094D U+0937`) or a base with
@@ -588,13 +647,14 @@ constexpr width_class codepoint_width_class(char32_t cp) {
 	// what libghostty (Rex, Ghostty) draws, measured cell for cell.
 	int spacing = 0;
 
-	const std::size_t end = next_boundary(cluster, 0);
 	while (i < end) {
 		const decoded d = decode(cluster, i);
 		if (!have_base) { base = d.cp; have_base = true; }
 		const properties p = lookup(d.cp);
 		if (p.cluster_break == gcb::zwj) has_zwj = true;
 		if (p.cluster_break == gcb::regional_indicator) ++regional_indicators;
+		// A skin-tone modifier: Extend to UAX #29, Emoji_Presentation to UTS #51.
+		if (p.cluster_break == gcb::extend && p.emoji_presentation) has_modifier = true;
 		if (p.extended_pictographic) ++pictographs;
 		if (d.cp == VS15) has_vs15 = true;
 		if (d.cp == VS16) has_vs16 = true;
@@ -604,36 +664,33 @@ constexpr width_class codepoint_width_class(char32_t cp) {
 	if (!have_base)
 		return 0;
 
-	// A regional-indicator pair is one flag. A lone RI is a letter-shaped tile,
-	// which terminals render narrow.
-	if (regional_indicators >= 2)
-		return 2;
+	// A regional-indicator pair is one flag, and a lone one is two cells as
+	// well: uucode's wcwidth gives a regional indicator 2, which is the cell
+	// count Ghostty starts the cluster with.
+	if (regional_indicators >= 1)
+		return policy.emoji_presentation;
 
-	if (has_zwj && pictographs >= 2) {
-		if (policy.zwj_sequence_is_one_image)
-			return policy.emoji_presentation;
-		int sum = 0;                                  // a terminal that does not cluster
-		for (std::size_t j = 0; j < end;) {
-			const decoded d = decode(cluster, j);
-			if (lookup(d.cp).emoji_presentation)
-				sum += policy.emoji_presentation;
-			else
-				sum += policy.resolve(codepoint_width_class(d.cp));
-			j += d.length;
-		}
-		return sum;
-	}
+	if (has_zwj && pictographs >= 2)
+		return policy.emoji_presentation;
+
+	// A skin tone asks for the emoji form of whatever it follows (UTS #51
+	// section 2.4), so U+261D U+1F3FB is two cells though U+261D alone is one;
+	// Ghostty widens on it as it does on VS16 (src/unicode/props_uucode.zig).
+	if (has_modifier)
+		return policy.emoji_presentation;
 
 	// A variation selector is an explicit request, and it outranks the default
 	// presentation of the base, which is how U+2764 U+FE0F becomes a two-column
-	// heart. VS16 asks for an EMOJI presentation, so it widens only a base that
-	// has one - a pictograph, or a keycap base (`1`, `#`, `*`). On a letter it
-	// is ignored: `a` U+FE0F is one column, as libghostty draws it (#406).
-	if (has_vs15)
-		return 1;
+	// heart. Either selector acts only on a base that HAS both presentations - a
+	// pictograph, or a keycap base (`1`, `#`, `*`). Elsewhere it is ignored:
+	// `a` U+FE0F is one column, as libghostty draws it (#406), and U+4E00
+	// U+FE0E stays two.
 	const properties p = lookup(base);
-	if (has_vs16 && (p.extended_pictographic || (base >= U'0' && base <= U'9') || base == U'#'
-	                 || base == U'*'))
+	const bool presentable = p.extended_pictographic || (base >= U'0' && base <= U'9')
+	                         || base == U'#' || base == U'*';
+	if (has_vs15 && presentable)
+		return 1;
+	if (has_vs16 && presentable)
 		return policy.emoji_presentation;
 
 	if (p.extended_pictographic && p.emoji_presentation)
