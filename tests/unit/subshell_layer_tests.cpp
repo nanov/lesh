@@ -11,6 +11,8 @@
 
 #include "runtime/executor.h"
 
+#include "leshnici/leshnici.h"
+#include "runtime/abi.h"
 #include "runtime/shell_state.h"
 #include "syntax/parser.h"
 
@@ -314,6 +316,152 @@ TEST_F(SubshellLayerLane, BuiltinsWithEffectsOutsideTheLayerForkTheBody) {
 	EXPECT_EQ(value_of("x"), "m");
 }
 
+// #433: EXTENSION BUILTINS RUN IN THE LAYER. leshnici's ask the builtin
+// context what stdout is - the capture: one name per line, no colour - and
+// write into it; nothing forks for them.
+namespace {
+
+std::string forked_answer(shell_state& state, lesh::tl::buffer_pool& pool, std::string_view src,
+                          const char* name) {
+	state.set_subshells_in_layer(false);
+	const std::string source{src};
+	tree_walking_executor ex{pool, state};
+	const auto parsed = parse(pool, source, &state);
+	(void)ex.run(parsed);
+	state.set_subshells_in_layer(true);
+	std::string_view v;
+	return state.lookup(name, v) ? std::string{v} : std::string{"<unset>"};
+}
+
+// A C plugin's builtin (#433 item 3): one line through the context's writer,
+// one by write(2), one by stdio, and what isatty says of fd 1.
+int32_t abi_writer(const lesh_builtin_context* ctx, char** argv, void*) {
+	if (ctx->size < sizeof(lesh_builtin_context) || ctx->version != LESH_BUILTIN_CONTEXT_VERSION)
+		return 9;
+	if (argv[1] != nullptr && std::string_view{argv[1]} == "big") {
+		const std::string y(200000, 'y');
+		return ::write(STDOUT_FILENO, y.data(), y.size()) == static_cast<ssize_t>(y.size()) ? 0 : 7;
+	}
+	(void)ctx->write(ctx, 1, "ctx\n", 4);
+	if (::write(STDOUT_FILENO, "raw\n", 4) != 4)
+		return 8;
+	std::printf("stdio %s %d\n", argv[1] != nullptr ? argv[1] : "-", ::isatty(STDOUT_FILENO));
+	return ctx->stdout_kind == LESH_STREAM_CAPTURE ? 5 : 6;
+}
+
+} // namespace
+
+TEST_F(SubshellLayerLane, LeshniciBuiltinsRunInTheLayer) {
+	lesh::leshnici::install_builtins(state);
+	const std::string d = scratch.dir();
+	{
+		std::ofstream{scratch.file("b")} << "one\ntwo\nthree\n";
+		std::ofstream{scratch.file("a")} << "x\n";
+	}
+	const std::string pre = "set -o leshnici; cd '" + d + "'; ";
+	const auto both = [&](std::string_view body, std::string_view want, uint64_t layers) {
+		const std::string src = pre + std::string{body};
+		EXPECT_EQ(layered(src), layers) << body;
+		EXPECT_EQ(forked, 0u) << body;
+		EXPECT_EQ(value_of("x"), want) << body;
+		EXPECT_EQ(forked_answer(state, pool, src, "x"), want) << body << " (forked)";
+	};
+	both("x=$(ls)", "a\nb", 1);
+	both("x=$(ls -C; ls -x)", "a  b\na  b", 1);
+	both("x=$(CLICOLOR=1 ls)", "a\nb", 1);
+	both("x=$(head -1 b)", "one", 1);
+	both("x=$(tail -n 2 b; cat a)", "two\nthree\nx", 1);
+	both("x=$(head -2 - <b)", "one\ntwo", 1);
+	both("x=$(cat <<EOF\nh1\nh2\nEOF\n)", "h1\nh2", 1);
+	both("x=$(head -1 <<< 'here string')", "here string", 1);
+	both("x=$(cd /; ls -d .; pwd)", ".\n/", 1);
+	both("x=$(cat b >/dev/null; echo done)", "done", 1);
+	both("x=$(ls nosuch 2>/dev/null; echo st=$?)", "st=2", 1);
+	EXPECT_EQ(value_of("PWD"), d);
+}
+
+TEST_F(SubshellLayerLane, AReaderStreamsAsAPipelinesFirstStage) {
+	lesh::leshnici::install_builtins(state);
+	{
+		std::ofstream big{scratch.file("big")};
+		for (int i = 0; i < 30000; ++i)
+			big << "line " << i << "\n";
+	}
+	const std::string pre = "set -o leshnici; cd '" + scratch.dir() + "'; ";
+	const auto lanes = [&](std::string_view body) {
+		const std::string src = pre + std::string{body};
+		tree_walking_executor ex{pool, state};
+		const auto parsed = parse(pool, src, &state);
+		(void)ex.run(parsed);
+		EXPECT_EQ(ex.forked_out_of_layer(), 0u) << body;
+		return ex.pipelines_without_fork();
+	};
+	// The pipe is fed while wc reads it; the capture behind it is a file.
+	EXPECT_EQ(lanes("x=$(cat big | wc -l)"), 1u);
+	EXPECT_EQ(value_of("x").find("30000") != std::string::npos, true) << value_of("x");
+	EXPECT_EQ(lanes("x=$(cat big | /bin/cat | /usr/bin/tail -n 1)"), 1u);
+	EXPECT_EQ(value_of("x"), "line 29999");
+	// Far past a pipe's buffer, both ways.
+	EXPECT_EQ(lanes("x=$(cat big | /bin/cat)"), 1u);
+	EXPECT_EQ(value_of("x").size(), 318889u);
+	EXPECT_EQ(forked_answer(state, pool, pre + "x=$(cat big | /bin/cat)", "x").size(), 318889u);
+	// The reader leaving first: 141 under pipefail, as a forked cat's SIGPIPE.
+	EXPECT_EQ(lanes("set -o pipefail; x=$(cat big | /usr/bin/head -n 1); y=$?; set +o pipefail"), 1u);
+	EXPECT_EQ(value_of("x"), "line 0");
+	EXPECT_EQ(value_of("y"), "141");
+}
+
+TEST_F(SubshellLayerLane, AnAbiBuiltinRunsInTheLayerWithFdOneCaught) {
+	(void)layered("set -o leshnici");
+	ASSERT_EQ(lesh_builtin_register(abi_handle(state), "cw", 2, &abi_writer, nullptr), LESH_OK);
+	EXPECT_EQ(layered("x=$(cw a; echo st=$?)"), 1u);
+	EXPECT_EQ(forked, 0u);
+	// What went through the writer is in the capture at once; what went to fd
+	// 1 - the temporary file, not a terminal - follows when the call returns.
+	EXPECT_EQ(value_of("x"), "ctx\nraw\nstdio a 0\nst=5");
+	// Big output does not stop on a pipe nobody reads.
+	EXPECT_EQ(layered("x=$(cw big)"), 1u);
+	EXPECT_EQ(forked, 0u);
+	EXPECT_EQ(value_of("x").size(), 200000u);
+	EXPECT_EQ(last_status, 0);
+	// Outside a capture fd 1 is untouched.
+	const std::string out = scratch.file("plain");
+	(void)layered("cw b >'" + out + "'");
+	std::ifstream in{out};
+	const std::string text{std::istreambuf_iterator<char>{in}, {}};
+	EXPECT_EQ(text, "ctx\nraw\nstdio b 0\n");  // in the order written
+	EXPECT_EQ(last_status, 6);
+	EXPECT_EQ(lesh_builtin_unregister(abi_handle(state), "cw", 2), LESH_OK);
+}
+
+TEST_F(SubshellLayerLane, TheContextIsPreparedNotBuiltPerCall) {
+	lesh::leshnici::install_builtins(state);
+	(void)layered("set -o leshnici; cd '" + scratch.dir() + "'");
+	const builtin_context& first = state.builtin_context_for_call();
+	const uint64_t refreshes = state.builtin_context_refreshes();
+	(void)state.builtin_context_for_call();
+	EXPECT_EQ(state.builtin_context_refreshes(), refreshes);
+	EXPECT_EQ(first.size, sizeof(lesh_builtin_context));
+	EXPECT_EQ(first.version, LESH_BUILTIN_CONTEXT_VERSION);
+	EXPECT_EQ(first.cwd_view(), scratch.dir());
+	EXPECT_EQ(first.in_layer, 0);
+	// A write it reads moves it; one it does not, does not.
+	(void)layered("unrelated=1");
+	(void)state.builtin_context_for_call();
+	EXPECT_EQ(state.builtin_context_refreshes(), refreshes);
+	(void)layered("NO_COLOR=1; SHLVL=7");
+	EXPECT_EQ(state.builtin_context_for_call().shlvl, 7);
+	EXPECT_EQ(state.builtin_context_for_call().color_allowed, 0);
+	EXPECT_EQ(state.builtin_context_refreshes(), refreshes + 1);
+	// A capture is a stdout of its own kind.
+	lesh::tl::string sink;
+	state.set_captured_output(&sink);
+	EXPECT_EQ(state.builtin_context_for_call().stdout_kind, LESH_STREAM_CAPTURE);
+	EXPECT_EQ(state.builtin_context_for_call().capture, &sink);
+	state.set_captured_output(nullptr);
+	EXPECT_NE(state.builtin_context_for_call().stdout_kind, LESH_STREAM_CAPTURE);
+}
+
 TEST_F(SubshellLayerLane, TheSwitchTurnsTheLaneOff) {
 	state.set_subshells_in_layer(false);
 	EXPECT_EQ(layered("x=$(if true; then echo a; fi)"), 0u);
@@ -444,6 +592,35 @@ TEST_F(SubshellLayerEquivalence, HereDocumentsFeedRead) {
 	EXPECT_EQ(run("v=world\nx=$(while read l; do echo \"<$l>\"; done <<EOF\none\n$v\nEOF\n); echo \"$x\"\n")
 	              .out,
 	          "<one>\n<world>\n");
+}
+
+// #433: leshnici's builtins in a `$( )`, in every lane: the layer's, phase 4's
+// lazy fork (LESH_SPAWN=fork) and the plain fork (LESH_SUBSHELL=fork), byte
+// for byte.
+TEST_F(SubshellLayerEquivalence, LeshniciBuiltinsInASubstitution) {
+	EXPECT_EQ(run("set -o leshnici\n"
+	              "mkdir -p d; : >d/a; : >d/b; : >d/c\n"
+	              "printf 'one\\ntwo\\nthree\\n' >f\n"
+	              "x=$(ls d); echo \"[$x]\"\n"
+	              "x=$(ls -C d; ls -m d); echo \"[$x]\"\n"
+	              "x=$(CLICOLOR=1 ls -F d); echo \"[$x]\"\n"
+	              "x=$(head -1 f); echo \"[$x]\"\n"
+	              "x=$(tail -n 1 f; head -c 3 f); echo \"[$x]\"\n"
+	              "x=$(cat <<EOF\nh1\nh2\nEOF\n); echo \"[$x]\"\n"
+	              "x=$(head -n 1 - <f); echo \"[$x]\"\n"
+	              "x=$(cat f | wc -l | tr -d ' '); echo \"[$x]\"\n"
+	              "x=$(cat f | head -n 2 | tail -n 1); echo \"[$x]\"\n"
+	              "x=$(echo in | cat); echo \"[$x]\"\n"
+	              "x=$(cd d && ls -d . && pwd | sed 's|.*/||'); echo \"[$x]\"; pwd | sed 's|.*/||'\n"
+	              "x=$(ls nosuch 2>/dev/null; echo $?); echo \"[$x]\"\n"
+	              "x=$(cat nosuch 2>/dev/null; echo $?); echo \"[$x]\"\n"
+	              "i=0; while [ $i -lt 2000 ]; do echo line$i; i=$((i+1)); done >big\n"
+	              "x=$(cat big); echo ${#x}\n"
+	              "x=$(cat big | cat); echo ${#x}\n")
+	              .out,
+	          "[a\nb\nc]\n[a  b  c\na, b, c]\n[a\nb\nc]\n[one]\n[three\none]\n[h1\nh2]\n[one]\n[3]\n[two]\n[in]\n"
+	          "[.\nd]\n" + scratch.dir().substr(scratch.dir().rfind('/') + 1) + "\n"
+	          "[2]\n[1]\n16889\n16889\n");
 }
 
 TEST_F(SubshellLayerEquivalence, TrapsInsideAndOutside) {
