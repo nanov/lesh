@@ -300,6 +300,13 @@ int tree_walking_executor::run_coproc(const tree& t, node_index n) {
 	place_in_group(pid, pid);
 	::close(to_child[0]);
 	::close(from_child[1]);
+	// The previous coprocess's ends are the parent's when a layer started this
+	// one (#331): they come back at its boundary.
+	if (in_layer()) [[unlikely]] {
+		for (const int fd : {fds.read, fds.write})
+			if (fd >= 0)
+				(void)save_fd_for_layer(fd);
+	}
 	close_if_open(fds.read);
 	close_if_open(fds.write);
 	fds.read = move_high(from_child[0]);

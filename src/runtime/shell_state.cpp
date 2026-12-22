@@ -7,6 +7,7 @@
 #include "syntax/deparse.h"
 #include "syntax/parser.h"
 #include "substrate/grapheme.h"
+#include "substrate/high_fd.h"
 #include "substrate/numeric.h"
 #include "substrate/unicode_ctype.h"
 #include "leshtl/decimal.h"
@@ -35,6 +36,7 @@
 #include <tuple>
 #include <climits>
 #include <pwd.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -537,12 +539,15 @@ size_t shell_state::retired_alias_bodies() const noexcept {
 }
 
 void shell_state::clear_aliases() noexcept {
+	if (layer_depth() != 0) [[unlikely]]
+		_aliases.for_each([&](std::string_view name, alias_entry&) { save_alias(name); });
 	_aliases.for_each([&](std::string_view, alias_entry& entry) { release_alias_text(entry); });
 	_aliases.clear();
 	_global_aliases = 0;
 }
 
 void shell_state::set_alias(std::string_view name, std::string_view value) {
+	note_alias_write(name);
 	if (alias_entry* const found = _aliases.find(name))
 		assign_alias(*found, value);
 	else
@@ -551,6 +556,7 @@ void shell_state::set_alias(std::string_view name, std::string_view value) {
 
 void shell_state::set_alias(std::string_view name, std::string_view value, origin where,
                             size_t still_to_come) {
+	note_alias_write(name);
 	// A re-set rewrites the body it has when the new value fits and no parse was
 	// handed it: zero allocations (#276). A new name is built in its slot,
 	// name and value each copied once from the caller's bytes. `still_to_come`
@@ -645,6 +651,7 @@ bool shell_state::set_option(std::string_view name, bool enable, origin where) {
 }
 
 bool shell_state::unset_alias(std::string_view name) {
+	note_alias_write(name);
 	alias_entry* const found = _aliases.find(name);
 	if (found == nullptr)
 		return false;
@@ -655,6 +662,7 @@ bool shell_state::unset_alias(std::string_view name) {
 }
 
 void shell_state::set_alias_global(std::string_view name, bool global) noexcept {
+	note_alias_write(name);
 	alias_entry* const found = _aliases.find(name);
 	if (found == nullptr || found->global == global)
 		return;
@@ -717,6 +725,7 @@ bool shell_state::find_alias(std::string_view name, std::string_view& value) con
 
 void shell_state::define_function(std::string_view name, const syntax::tree& t,
                                   syntax::node_index body, uint32_t sticky) {
+	note_function_write(name);
 	_hook_functions |= hook_bit(name);
 	// zsh's TRAPxxx: the definition is the trap, saved first as `trap` saves -
 	// unless it is an autoload stub's loading, which changes no trap.
@@ -745,6 +754,7 @@ void shell_state::define_function(std::string_view name, const syntax::tree& t,
 }
 
 bool shell_state::set_function_flags(std::string_view name, uint16_t set, uint16_t clear) {
+	note_function_write(name);
 	function_definition* const found = _functions.find(name);
 	if (found == nullptr)
 		return false;
@@ -853,6 +863,10 @@ shell_state::lookup_function(std::string_view name) const {
 
 void shell_state::unset_function(std::string_view name) {
 	if (function_definition* found = _functions.find(name)) {
+		if (layer_depth() != 0) [[unlikely]] {
+			save_function(name);
+			found = _functions.find(name);
+		}
 		// A TRAPxxx going takes its trap with it, saved first as `trap` saves.
 		const int trap_signo = name.starts_with("TRAP") ? trap_function_condition(name) : -1;
 		const bool trap = trap_signo >= 0 && _signals.is_function_trap(trap_signo);
@@ -899,6 +913,7 @@ std::string_view shell_state::hook_name(hook_function which) noexcept {
 
 std::int32_t shell_state::add_hook(std::uint32_t event, lesh_hook_fn fn, void* userdata,
                                    std::uint64_t& id_out) {
+	note_unscoped(unscoped::hook);
 	if (event >= kHookEvents)
 		return LESH_ERR_NOTFOUND;
 	if (fn == nullptr)
@@ -910,6 +925,7 @@ std::int32_t shell_state::add_hook(std::uint32_t event, lesh_hook_fn fn, void* u
 }
 
 bool shell_state::remove_hook(std::uint64_t id) noexcept {
+	note_unscoped(unscoped::hook);
 	for (hook_row& row : _hooks) {
 		if (row.id != id || row.fn == nullptr)
 			continue;
@@ -937,6 +953,7 @@ void shell_state::compact_hooks() noexcept {
 void shell_state::run_hooks(const lesh_hook_event& event) {
 	if (!hooked(event.event))
 		return;
+	note_unscoped(unscoped::hook);
 	++_hook_depth;
 	// BY INDEX AND UP TO THE SIZE AT THE START: one added now runs from the next
 	// event, and a push that reallocates cannot invalidate a reference held here.
@@ -1408,6 +1425,7 @@ element_write shell_state::set_element_value(std::string_view name, int64_t inde
 
 void shell_state::set_numeric_format(std::string_view name, char kind, uint8_t precision,
                                      uint8_t base) {
+	_vars.touch(name);
 	attribute_extra& extra = _attribute_extras[name];
 	extra.numeric_kind = kind;
 	// zsh: `float -F f` after `float -E3 f` keeps the precision 3.
@@ -3488,6 +3506,8 @@ shell_state::tie_refusal shell_state::tie(std::string_view scalar, std::string_v
 		return special.scalar == scalar && special.array == array ? tie_refusal::none
 		                                                          : tie_refusal::special;
 	}
+	if (layer_depth() != 0) [[unlikely]]
+		save_ties();
 	variable* sv = _vars.find(scalar);
 	variable* av = _vars.find(array);
 	const bool scalar_tied = sv != nullptr && (sv->attrs & attr_tied) != 0;
@@ -3817,7 +3837,7 @@ bool shell_state::make_local_one(std::string_view name) {
 		return true;
 	}
 	for (size_t i = _scope_marks.back(); i < _shadowed.size(); ++i) {
-		if (name_of(_shadowed[i]) != name)
+		if (_shadowed[i].layer || name_of(_shadowed[i]) != name)
 			continue;
 		// Local to this call already. Unset since, it is set and empty again.
 		if (it != nullptr)
@@ -3860,50 +3880,118 @@ bool shell_state::leave_function_scope(bool restore_options) noexcept {
 	const bool restored = _restore_through >= level;
 	if (restored) [[unlikely]]
 		restore_call(level, restore_options);
-	const uint32_t mark = _scope_marks.back();
+	uint32_t mark = _scope_marks.back();
 	_scope_marks.pop_back();
+	// A layer open around this call saved globals the call wrote (#331): they
+	// go below its `local`s, and stay.
+	if (_vars.layers() != 0) [[unlikely]] {
+		for (size_t i = mark; i < _shadowed.size(); ++i) {
+			if (_shadowed[i].layer) {
+				set_aside_layer_records(mark);
+				break;
+			}
+		}
+		while (mark < _shadowed.size() && _shadowed[mark].layer)
+			++mark;
+	}
 	// The user-tied bindings this return put back (#367). One whose partner
 	// stayed visible through the call may have missed a write to it.
 	tl::vector<tl::small_string> retied;
 	while (_shadowed.size() > mark) {
 		shadowed& record = _shadowed.back();
-		// Read before the record is popped and its bytes are dropped; nothing
-		// below pushes onto the stack, so the view holds.
-		const std::string_view name = name_of(record);
-		bool environment_changed = false;
-		auto it = _vars.find(name);
-		if (it != nullptr) {
-			environment_changed = in_environment(*it);
-			if (it->array_slot != 0)
-				release_array(*it);
-			if (it->attrs != 0)
-				clear_attributes(*it, name);
-			if (!record.existed) {
-				erase_variable(it);
-				it = nullptr;
-			}
-		}
-		const tl::small_string* restored = nullptr;
-		if (record.existed) {
-			if (it == nullptr)
-				it = _vars.try_emplace(name).first;
-			*it = std::move(record.saved);
-			if (record.had_extra)
-				_attribute_extras.insert_or_assign(name, std::move(record.extra));
-			environment_changed = environment_changed || in_environment(*it);
-			if (it->assigned && it->array_slot == 0)
-				restored = &it->value;
-			if ((it->attrs & attr_tied) != 0) [[unlikely]]
-				retied.emplace_back(name);
-		}
-		std::string_view value;
-		if (restored != nullptr)
-			value = *restored;
-		run_rebinding_hooks(name, restored != nullptr ? &value : nullptr);
-		note_write(environment_changed);
+		put_back(record, retied);
 		_shadowed_names.resize(record.name_at);
 		_shadowed.pop_back();
 	}
+	if (!retied.empty()) [[unlikely]]
+		resync_retied(retied);
+	return restored;
+}
+
+// Inlined: a return pops one record per `local`, and this is that pop.
+[[gnu::always_inline]] inline void shell_state::put_back(shadowed& record,
+                                                        tl::vector<tl::small_string>& retied) noexcept {
+	// Read before the record is popped and its bytes are dropped; nothing
+	// below pushes onto the stack, so the view holds. The raw table: a record
+	// a layer saves is never written back through the funnel, and a call's
+	// `local` was saved by the layer when it was made.
+	const std::string_view name = name_of(record);
+	variable_table::table& vars = _vars.raw();
+	bool environment_changed = false;
+	auto it = vars.find(name);
+	if (it != nullptr) {
+		environment_changed = in_environment(*it);
+		if (it->array_slot != 0)
+			release_array(*it);
+		if (it->attrs != 0)
+			clear_attributes(*it, name);
+		if (!record.existed) {
+			_ifs_entry = nullptr;
+			vars.erase(it);
+			it = nullptr;
+		}
+	}
+	// A layer's copy restores an extra the binding had whatever its bits,
+	// since `typeset -F` sets the form before the attribute (#331).
+	if (record.layer) [[unlikely]] {
+		if (attribute_extra* const extra = _attribute_extras.find(name); extra != nullptr)
+			_attribute_extras.erase(extra);
+		restamp(_layer_stamps, name, record.prior_stamp);
+	}
+	const tl::small_string* restored = nullptr;
+	if (record.existed) {
+		if (it == nullptr)
+			it = vars.try_emplace(name).first;
+		const uint32_t copy = record.layer ? std::exchange(record.saved.array_slot, 0) : 0;
+		*it = std::move(record.saved);
+		if (copy != 0) [[unlikely]]
+			make_array(*it) = std::move(_layer_arrays[copy - 1]);
+		if (record.had_extra)
+			_attribute_extras.insert_or_assign(name, std::move(record.extra));
+		environment_changed = environment_changed || in_environment(*it);
+		if (it->assigned && it->array_slot == 0)
+			restored = &it->value;
+		if ((it->attrs & attr_tied) != 0) [[unlikely]]
+			retied.emplace_back(name);
+	}
+	std::string_view value;
+	if (restored != nullptr)
+		value = *restored;
+	run_rebinding_hooks(name, restored != nullptr ? &value : nullptr);
+	note_write(environment_changed);
+}
+
+void shell_state::set_aside_layer_records(uint32_t mark) {
+	// Layer records first, `local`s after, each in its order; the names are
+	// rebuilt to match. Cold: only a call's FIRST write of a global inside a
+	// layer leaves one here.
+	tl::vector<shadowed> layered;
+	tl::vector<shadowed> locals;
+	tl::vector<char> layered_names;
+	tl::vector<char> local_names;
+	const uint32_t names_at = _shadowed[mark].name_at;
+	for (size_t i = mark; i < _shadowed.size(); ++i) {
+		shadowed& record = _shadowed[i];
+		const std::string_view name = name_of(record);
+		tl::vector<char>& names = record.layer ? layered_names : local_names;
+		record.name_at = static_cast<uint32_t>(names.size());
+		names.append(name.data(), name.size());
+		(record.layer ? layered : locals).push_back(std::move(record));
+	}
+	_shadowed.resize(mark);
+	_shadowed_names.resize(names_at);
+	for (tl::vector<shadowed>* group : {&layered, &locals}) {
+		const tl::vector<char>& names = group == &layered ? layered_names : local_names;
+		const auto base = static_cast<uint32_t>(_shadowed_names.size());
+		_shadowed_names.append(names.data(), names.size());
+		for (shadowed& record : *group) {
+			record.name_at += base;
+			_shadowed.push_back(std::move(record));
+		}
+	}
+}
+
+void shell_state::resync_retied(const tl::vector<tl::small_string>& retied) noexcept {
 	for (const tl::small_string& name : retied) {
 		const auto it = _vars.find(name);
 		tie_view t;
@@ -3921,18 +4009,366 @@ bool shell_state::leave_function_scope(bool restore_options) noexcept {
 		else
 			sync_scalar_from_array(t, *partner);
 	}
-	return restored;
 }
 
 uint32_t shell_state::binding_level(std::string_view name) const noexcept {
 	for (size_t r = _shadowed.size(); r-- > 0;) {
-		if (name_of(_shadowed[r]) != name)
+		if (_shadowed[r].layer || name_of(_shadowed[r]) != name)
 			continue;
 		return static_cast<uint32_t>(
 			std::upper_bound(_scope_marks.begin(), _scope_marks.end(), static_cast<uint32_t>(r)) -
 			_scope_marks.begin());
 	}
 	return 0;
+}
+
+// --- the layer (#331 phase 2) -------------------------------------------------
+
+bool shell_state::enter_layer(subshell_role role) {
+	if (_layers.size() >= kMaxLayerDepth)
+		return false;
+	layer_frame& f = _layers.emplace_back();
+	f.undo_mark = static_cast<uint32_t>(_shadowed.size());
+	f.scope_depth = static_cast<uint32_t>(_scope_marks.size());
+	f.array_mark = static_cast<uint32_t>(_layer_arrays.size());
+	f.function_mark = static_cast<uint32_t>(_layer_functions.size());
+	f.alias_mark = static_cast<uint32_t>(_layer_aliases.size());
+	f.positional_depth = _positional.depth();
+	f.options = option_state_now();
+	f.sticky = _sticky;
+	f.getopts_offset = _getopts_offset;
+	f.optind_writes = _optind_writes;
+	f.optind_one = _optind_one;
+	f.trap_entry_status = _trap_entry_status;
+	f.tty_fd = _tty_fd;
+	f.in_subshell = _in_subshell;
+	f.forms_process_groups = _forms_process_groups;
+	f.captured_output = _captured_output;
+	f.coprocess = _coprocess;
+	_vars.set_layers(static_cast<uint32_t>(_layers.size()));
+	_signals.set_table_only(true);
+	// What enter_subshell does to the state, as table state: see the header.
+	// The trap table is copied only when the reset changes it.
+	if (_signals.any_handler()) {
+		save_traps();
+		_signals.reset_handlers_in_table();
+	}
+	_trap_entry_status.reset();
+	_in_subshell = true;
+	if (role == subshell_role::detached)
+		_tty_fd = -1;
+	return true;
+}
+
+shell_state::layer_exit shell_state::leave_layer() noexcept {
+	LESH_ASSERT(!_layers.empty());
+	layer_frame& f = _layers.back();
+	// Calls still open inside the layer end first, so their `local`s are put
+	// back before the layer's copies of what they hid. The executor returns
+	// through every call before it leaves a layer; this is the backstop.
+	LESH_ASSERT(_scope_marks.size() == f.scope_depth);
+	while (_scope_marks.size() > f.scope_depth)
+		(void)leave_function_scope();
+	while (_positional.depth() > f.positional_depth)
+		_positional.pop();
+	// Nothing below is a write the layer saves: its own restore least of all.
+	_vars.set_layers(0);
+
+	// Newest first, and not only the layer's copies: a `local` the body made
+	// at the level of a call the layer opened inside (`f() { (local x) }`)
+	// is the layer's too, and its record sits above the mark, after the copy
+	// the same declaration saved.
+	tl::vector<tl::small_string> retied;
+	while (_shadowed.size() > f.undo_mark) {
+		shadowed& record = _shadowed.back();
+		put_back(record, retied);
+		_shadowed_names.resize(record.name_at);
+		_shadowed.pop_back();
+	}
+	if (!retied.empty()) [[unlikely]]
+		resync_retied(retied);
+	_layer_arrays.resize(f.array_mark);
+	_ifs_entry = nullptr;
+
+	while (_layer_functions.size() > f.function_mark) {
+		saved_function& saved = _layer_functions.back();
+		const std::string_view name = saved.name.view();
+		function_definition* const now = _functions.find(name);
+		if (saved.existed) {
+			if (now != nullptr) {
+				drop_function(*now);
+				*now = std::move(saved.definition);
+			} else {
+				(void)_functions.try_emplace(name, std::move(saved.definition));
+			}
+			_hook_functions |= hook_bit(name);
+		} else if (now != nullptr) {
+			drop_function(*now);
+			_functions.erase(now);
+			_hook_functions &= static_cast<std::uint8_t>(~hook_bit(name));
+		}
+		restamp(_layer_function_stamps, name, saved.prior_stamp);
+		_layer_functions.pop_back();
+	}
+	_function_listing.fresh = false;
+
+	while (_layer_aliases.size() > f.alias_mark) {
+		saved_alias& saved = _layer_aliases.back();
+		const std::string_view name = saved.name.view();
+		if (saved.existed) {
+			set_alias(name, saved.text.view());
+			set_alias_global(name, saved.global);
+			_aliases.find(name)->where = saved.where;
+		} else {
+			(void)unset_alias(name);
+		}
+		restamp(_layer_alias_stamps, name, saved.prior_stamp);
+		_layer_aliases.pop_back();
+	}
+
+	if (f.ties_saved)
+		_ties = std::move(f.ties);
+	// After the variables: PATH's restore empties the table its hook runs on.
+	if (f.commands_saved)
+		_commands.restore(f.commands);
+	if (f.positional_saved) {
+		const std::string_view all = f.positional.view();
+		_positional.replace(f.positional_ends.size(), [&](size_t i) {
+			const uint32_t begin = i == 0 ? 0 : f.positional_ends[i - 1];
+			return all.substr(begin, f.positional_ends[i] - begin);
+		});
+	}
+	if (f.dir_stack_saved)
+		_dir_stack = std::move(f.dir_stack);
+	put_option_state(f.options);
+	_sticky = f.sticky;
+	if (f.traps.taken())
+		_signals.restore(f.traps);
+	// The variables' hooks moved these; the values at the mark are the truth.
+	_getopts_offset = f.getopts_offset;
+	_optind_writes = f.optind_writes;
+	_optind_one = f.optind_one;
+	_trap_entry_status = f.trap_entry_status;
+	_tty_fd = f.tty_fd;
+	_in_subshell = f.in_subshell;
+	_forms_process_groups = f.forms_process_groups;
+	_captured_output = f.captured_output;
+	// A coprocess started inside ends with the layer, as it would with a child.
+	if (_coprocess.read != f.coprocess.read && _coprocess.read >= 0)
+		::close(_coprocess.read);
+	if (_coprocess.write != f.coprocess.write && _coprocess.write >= 0)
+		::close(_coprocess.write);
+	_coprocess = f.coprocess;
+	if (f.umask >= 0)
+		(void)::umask(static_cast<mode_t>(f.umask));
+	layer_exit result = layer_exit::restored;
+	if (f.cwd_fd >= 0) {
+		if (::fchdir(f.cwd_fd) != 0)
+			result = layer_exit::cwd_lost;
+		::close(f.cwd_fd);
+	}
+	_layers.pop_back();
+	_vars.set_layers(static_cast<uint32_t>(_layers.size()));
+	_signals.set_table_only(!_layers.empty());
+	return result;
+}
+
+shell_state::unscoped shell_state::layer_must_fork() const noexcept {
+	return _layers.empty() ? unscoped::none : _layers.back().must_fork;
+}
+
+void shell_state::mark_unscoped(unscoped why) noexcept {
+	layer_frame& f = _layers.back();
+	if (f.must_fork == unscoped::none)
+		f.must_fork = why;
+}
+
+void shell_state::restamp(tl::name_table<uint32_t>& stamps, std::string_view name,
+                          uint32_t prior) noexcept {
+	uint32_t* const stamp = stamps.find(name);
+	if (stamp == nullptr)
+		return;
+	if (prior == 0)
+		stamps.erase(stamp);
+	else
+		*stamp = prior;
+}
+
+void shell_state::copy_array(const array_storage& from, array_storage& to) {
+	to.bytes = from.bytes;
+	to.ends = from.ends;
+	if (from.hash == nullptr)
+		return;
+	// Live entries in insertion order, which is the order a hash iterates.
+	to.hash = new hash_storage;
+	for (size_t i = 0; i < from.hash->map.slots(); ++i) {
+		const tl::insertion_map::entry& e = from.hash->map.at(i);
+		if (e.live)
+			to.hash->map.try_emplace(e.key.view()).first->assign(e.value.view());
+	}
+	to.hash->key_total = from.hash->key_total;
+	to.hash->value_total = from.hash->value_total;
+	to.hash->declared_only = from.hash->declared_only;
+}
+
+void shell_state::save_binding(std::string_view name) {
+	// A name viewed out of the undo list's own bytes would dangle when this
+	// pushes onto it; nothing passes one (put_back writes through the raw table).
+	LESH_ASSERT(name.data() < _shadowed_names.data() ||
+	            name.data() >= _shadowed_names.data() + _shadowed_names.size());
+	const auto depth = static_cast<uint32_t>(_layers.size());
+	uint32_t* const stamp = _layer_stamps.find(name);
+	if (stamp != nullptr && *stamp == depth)
+		return;
+	// PATH's restore empties the command hash, and a PATH written here rebinds
+	// it: the parent's table, `hash -p` entries and all, comes back whole.
+	if (name == "PATH" || name == "path") [[unlikely]]
+		save_command_hash();
+	shadowed record;
+	record.layer = true;
+	record.prior_stamp = stamp != nullptr ? *stamp : 0;
+	record.name_at = static_cast<uint32_t>(_shadowed_names.size());
+	record.name_size = static_cast<uint32_t>(name.size());
+	if (const variable* const v = std::as_const(_vars).find(name); v != nullptr) {
+		record.existed = true;
+		record.saved.value = v->value;
+		record.saved.exported = v->exported;
+		record.saved.readonly = v->readonly;
+		record.saved.assigned = v->assigned;
+		record.saved.attrs = v->attrs;
+		record.saved.where = v->where;
+		if (v->array_slot != 0) {
+			copy_array(storage_of(*v), _layer_arrays.emplace_back());
+			record.saved.array_slot = static_cast<uint32_t>(_layer_arrays.size());
+		}
+	}
+	if (const attribute_extra* const extra = _attribute_extras.find(name); extra != nullptr) {
+		record.extra = *extra;
+		record.had_extra = true;
+	}
+	_shadowed_names.append(name.data(), name.size());
+	_shadowed.push_back(std::move(record));
+	if (stamp != nullptr)
+		*stamp = depth;
+	else
+		(void)_layer_stamps.try_emplace(name, depth);
+}
+
+void shell_state::save_function(std::string_view name) {
+	const auto depth = static_cast<uint32_t>(_layers.size());
+	uint32_t* const stamp = _layer_function_stamps.find(name);
+	if (stamp != nullptr && *stamp == depth)
+		return;
+	saved_function& saved = _layer_functions.emplace_back();
+	saved.name.assign(name);
+	saved.prior_stamp = stamp != nullptr ? *stamp : 0;
+	if (const function_definition* const now = _functions.find(name); now != nullptr) {
+		saved.existed = true;
+		saved.definition = *now;
+	}
+	if (stamp != nullptr)
+		*stamp = depth;
+	else
+		(void)_layer_function_stamps.try_emplace(name, depth);
+}
+
+void shell_state::save_alias(std::string_view name) {
+	const auto depth = static_cast<uint32_t>(_layers.size());
+	uint32_t* const stamp = _layer_alias_stamps.find(name);
+	if (stamp != nullptr && *stamp == depth)
+		return;
+	saved_alias& saved = _layer_aliases.emplace_back();
+	saved.name.assign(name);
+	saved.prior_stamp = stamp != nullptr ? *stamp : 0;
+	if (const alias_entry* const now = _aliases.find(name); now != nullptr) {
+		saved.existed = true;
+		saved.global = now->global;
+		saved.where = now->where;
+		saved.text.assign(now->value());
+	}
+	if (stamp != nullptr)
+		*stamp = depth;
+	else
+		(void)_layer_alias_stamps.try_emplace(name, depth);
+}
+
+void shell_state::save_umask() {
+	layer_frame& f = _layers.back();
+	if (f.umask >= 0)
+		return;
+	const mode_t mask = ::umask(0);
+	(void)::umask(mask);
+	f.umask = static_cast<int>(mask);
+}
+
+void shell_state::save_cwd() {
+	// LAZILY, at the first `cd` and not on entry: ksh93u+m measured opening `.`
+	// for every subshell as the cost (NEWS L1341). One try per layer: a
+	// directory that cannot be opened is a fork trigger, not a retry.
+	layer_frame& f = _layers.back();
+	if (f.cwd_tried)
+		return;
+	f.cwd_tried = true;
+#ifdef O_SEARCH
+	constexpr int kFlags = O_SEARCH | O_DIRECTORY | O_CLOEXEC;
+#else
+	constexpr int kFlags = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
+#endif
+	int fd = ::open(".", kFlags);
+#ifdef O_SEARCH
+	if (fd < 0)
+		fd = ::open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+#endif
+	if (fd < 0) {
+		mark_unscoped(unscoped::cwd);
+		return;
+	}
+	// Above the descriptors shell code names, as every saved fd is.
+	f.cwd_fd = lesh::move_high(fd);
+}
+
+void shell_state::save_command_hash() {
+	layer_frame& f = _layers.back();
+	if (f.commands_saved)
+		return;
+	f.commands_saved = true;
+	_commands.save(f.commands);
+}
+
+void shell_state::save_positional() {
+	layer_frame& f = _layers.back();
+	// A call's frame is the call's: it is popped before the layer ends.
+	if (f.positional_saved || _positional.depth() != f.positional_depth)
+		return;
+	f.positional_saved = true;
+	for (size_t i = 0; i < _positional.size(); ++i) {
+		std::string_view arg;
+		(void)positional_at(i + 1, arg);
+		f.positional.append(arg);
+		f.positional_ends.push_back(static_cast<uint32_t>(f.positional.size()));
+	}
+}
+
+void shell_state::save_directory_stack() {
+	layer_frame& f = _layers.back();
+	if (f.dir_stack_saved)
+		return;
+	f.dir_stack_saved = true;
+	f.dir_stack = _dir_stack;
+}
+
+void shell_state::save_ties() {
+	layer_frame& f = _layers.back();
+	if (f.ties_saved)
+		return;
+	f.ties_saved = true;
+	f.ties = _ties;
+}
+
+void shell_state::save_traps() {
+	layer_frame& f = _layers.back();
+	if (!f.traps.taken())
+		_signals.save(f.traps);
 }
 
 // --- LOCAL_OPTIONS, LOCAL_TRAPS and emulation (#286) ------------------------
@@ -4079,6 +4515,8 @@ void shell_state::restore_call(uint32_t level, bool restore_options) noexcept {
 				_taken_exit.definition = *def;
 			erase_trap_function(kExitTrap);
 		}
+		if (layer_depth() != 0) [[unlikely]]
+			save_traps();
 		_signals.reset(kExitTrap);
 		_exit_taken = true;
 	}
@@ -4094,6 +4532,13 @@ void shell_state::restore_call(uint32_t level, bool restore_options) noexcept {
 // whenever POSIX_TRAPS is off - a native EXIT trap set in a function is that
 // call's, localtraps or not.
 void shell_state::note_trap_change(int signo) {
+	// A layer keeps the table it was entered with; a trap on a real signal is
+	// one it cannot keep to itself (#331): the disposition is the process's.
+	if (layer_depth() != 0) [[unlikely]] {
+		save_traps();
+		if (signo > 0 && signo < kMaxSignal)
+			mark_unscoped(unscoped::signal_trap);
+	}
 	const auto level = static_cast<uint32_t>(_scope_marks.size());
 	if (level == 0)
 		return;
@@ -4118,10 +4563,13 @@ void shell_state::note_trap_change(int signo) {
 }
 
 void shell_state::put_saved_trap(saved_trap& t) {
+	if (layer_depth() != 0) [[unlikely]]
+		save_traps();
 	if (_signals.is_function_trap(t.signo))
 		erase_trap_function(t.signo);
 	if (t.function && t.definition.owner != nullptr) {
 		const tl::string name = trap_function_name(t.signo);
+		note_function_write(name.view());
 		_function_listing.fresh = false;
 		const auto [entry, made] = _functions.try_emplace(name.view(), t.definition);
 		if (!made) {
@@ -4186,7 +4634,11 @@ tl::string shell_state::trap_function_name(int signo) const {
 
 void shell_state::erase_trap_function(int signo) noexcept {
 	const tl::string name = trap_function_name(signo);
-	if (function_definition* const found = _functions.find(name.view())) {
+	if (function_definition* found = _functions.find(name.view())) {
+		if (layer_depth() != 0) [[unlikely]] {
+			save_function(name.view());
+			found = _functions.find(name.view());
+		}
 		_function_listing.fresh = false;
 		drop_function(*found);
 		_functions.erase(found);

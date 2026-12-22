@@ -283,6 +283,36 @@ private:
 		// EXIT only: see exit_level.
 		uint32_t level = 0;
 	};
+
+public:
+	// A SUBSHELL IN THIS PROCESS (#331 phase 2, shell_state's layer) changes the
+	// trap TABLE and leaves the KERNEL alone: the process is still the parent,
+	// whose handlers must stay installed so a signal it traps waits, pending, for
+	// the command boundary after the layer. So the layer saves the table, resets
+	// it as `reset_for_subshell` would - minus every sigaction and minus dropping
+	// the pending flags, which are the process's - and puts it back.
+	class saved_table {
+	public:
+		[[nodiscard]] bool taken() const noexcept { return !_entries.empty(); }
+
+	private:
+		friend class signal_state;
+		lesh::tl::vector<entry> _entries;
+	};
+	void save(saved_table& out) const { out._entries = _entries; }
+	// `reset_for_subshell`'s table half: a handler reverts to the default action,
+	// its text kept; an ignore stays.
+	void reset_handlers_in_table() noexcept;
+	// The table as `saved` holds it, `saved` emptied. The kernel was never
+	// told about the layer's table, so it already holds what this puts back.
+	void restore(saved_table& saved) noexcept;
+	// While a layer is open, `trap` records intent only (ksh93u+m's I19/I20):
+	// `trap '' SIG` there must not make the kernel discard a signal sent to
+	// `$$`, and a handler the layer sets must not catch one - the parent's
+	// handler stays installed, and the signal waits, pending, for the parent.
+	void set_table_only(bool on) noexcept { _table_only = on; }
+
+private:
 	// True when the interactive defaults are installed: see
 	// drop_interactive_defaults for why this is not _interactive.
 	void set_interactive_defaults(bool on);
@@ -296,6 +326,9 @@ private:
 	bool _interactive_defaults = false;
 	bool _err_spelling = false;
 	bool _restart_off = false;
+	// Inside a layer: a trap changes the table and never the kernel (see
+	// saved_table).
+	bool _table_only = false;
 };
 
 // Set by the installed handler, checked by the executor. Free functions with

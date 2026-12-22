@@ -197,6 +197,24 @@ public:
 	// How many pipelines ran on the pipeline lane, with no fork (never-fork phase 1).
 	[[nodiscard]] uint64_t pipelines_without_fork() const noexcept { return _pipelines_without_fork; }
 
+	// --- the layer's executor half (#331 phase 2) -----------------------------
+	//
+	// `source` run as a subshell runs it, IN THIS PROCESS: inside a layer of
+	// the state (shell_state::enter_layer), with the boundary a forked child's
+	// `_exit` would be. Whatever unwind reaches it stops there - `exit`, errexit,
+	// `${x?}`, zsh's error abort, a `break`, `continue` or `return` with nothing
+	// inside to take it - and the status is the body's, as `( )` reports it. An
+	// EXIT trap the body set runs at the boundary. `exec`'s redirections last
+	// until the boundary, not for the life of the shell, and a job started
+	// inside is no longer the parent's to `wait` for.
+	//
+	// NO CONSTRUCT CALLS THIS YET: phase 3 puts `$( )` on it, and until then the
+	// unit tests are its callers. kLayerRefused, having run nothing, at the
+	// layer depth cap - where a caller forks instead.
+	static constexpr int kLayerRefused = -1;
+	[[nodiscard]] int run_in_layer(std::string_view source,
+	                               subshell_role role = subshell_role::detached);
+
 private:
 	// Where a spawned process sends its output and takes its input, and which
 	// process group it joins.
@@ -838,6 +856,25 @@ private:
 	void finish_orphan_writers() noexcept;
 	void fork_command_from_writers();
 	void restore_fds(tl::arena_array<saved_fd>& saved);
+	// restore_fds's body, for any list: in reverse, multio writers reaped last.
+	void restore_fd_entries(std::span<const saved_fd> saved);
+	// What the executor keeps per open layer (#331 phase 2); see run_in_layer.
+	struct layer_entry {
+		size_t fds = 0;          // _layer_fds's size at entry
+		size_t background = 0;   // _background's
+		size_t pipelines = 0;    // _background_pipelines's
+		uint64_t variable_fds = 0;
+		bool exit_trap_ran = false;
+		bool input_ended = false;
+	};
+	[[nodiscard]] bool enter_layer(layer_entry& entry, subshell_role role);
+	// The boundary: contains the unwinds, runs the layer's EXIT trap, puts the
+	// descriptors back, leaves the state's layer. The layer's status.
+	int leave_layer(const layer_entry& entry, int status);
+	// `fd` saved for the open layer's lifetime, as save_fd saves it for a
+	// command's: a copy at 10 or above, or "it was closed".
+	bool save_fd_for_layer(int fd);
+	[[nodiscard]] bool in_layer() const noexcept { return _state.layer_depth() != 0; }
 	// True when a builtin's output could not be written, having reported it and
 	// thrown away whatever stdio still holds.
 	[[nodiscard]] bool wants_null_command(const syntax::tree& t, syntax::node_index n) const noexcept;
@@ -1556,6 +1593,10 @@ private:
 	// The operands start_operand_process_subs expanded, for the child's
 	// apply_redirection; emptied once the command has started.
 	tl::vector<started_operand> _started_operands;
+	// The descriptors `exec` displaced inside the open layers, innermost last
+	// (#331 phase 2): put back at each layer's boundary, not at the command's.
+	// Last, so no member a command reads moves.
+	tl::vector<saved_fd> _layer_fds;
 };
 
 } // namespace lesh::runtime

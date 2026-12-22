@@ -829,6 +829,10 @@ bool tree_walking_executor::variable_fd_opened(const tree& t, const node& r, int
 	const int n = std::snprintf(digits, sizeof digits, "%d", fd);
 	if (fd >= 10 && fd < 74)
 		_variable_fds |= uint64_t{1} << (fd - 10);
+	// Opened inside a layer, it is closed at its boundary, as a child's would
+	// be at its exit (#331).
+	if (in_layer()) [[unlikely]]
+		_layer_fds.push_back({fd, saved_fd::closed});
 	if (!_state.assign_parameter(variable_fd_name(t, r), {digits, static_cast<size_t>(n)})) {
 		close(fd);
 		return false;
@@ -852,6 +856,9 @@ bool tree_walking_executor::close_variable_fd(const tree& t, const node& r) {
 	}
 	if (fd >= 10 && fd < 74)
 		_variable_fds &= ~(uint64_t{1} << (fd - 10));
+	// The parent's descriptor comes back at the layer's boundary (#331).
+	if (in_layer()) [[unlikely]]
+		(void)save_fd_for_layer(fd);
 	if (close(fd) == -1) {
 		const int error = errno;
 		if (_state.opts().on(zsh_opt::opt::zshdiagnostics)) {
@@ -1989,6 +1996,14 @@ int tree_walking_executor::drop_unwritable_output(const char* name, const tree& 
 }
 
 void tree_walking_executor::restore_fds(tl::arena_array<saved_fd>& saved) {
+	restore_fd_entries({saved.data(), saved.size()});
+	// Emptied because this is now the only thing that CLOSES fds: a second call on
+	// the same array would close descriptors that have since been handed out to
+	// something else.
+	saved.truncate(0);
+}
+
+void tree_walking_executor::restore_fd_entries(std::span<const saved_fd> saved) {
 	bool writers = false;
 	// In reverse, so nested saves of the same fd unwind correctly.
 	for (size_t i = saved.size(); i > 0; --i) {
@@ -2020,10 +2035,94 @@ void tree_walking_executor::restore_fds(tl::arena_array<saved_fd>& saved) {
 			}
 		}
 	}
-	// Emptied because this is now the only thing that CLOSES fds: a second call on
-	// the same array would close descriptors that have since been handed out to
-	// something else.
-	saved.truncate(0);
+}
+
+// --- the layer's executor half (#331 phase 2) --------------------------------
+
+int tree_walking_executor::run_in_layer(std::string_view source, subshell_role role) {
+	layer_entry entry;
+	if (!enter_layer(entry, role))
+		return kLayerRefused;
+	const int status = run_source(source);
+	return leave_layer(entry, status);
+}
+
+bool tree_walking_executor::enter_layer(layer_entry& entry, subshell_role role) {
+	if (!_state.enter_layer(role))
+		return false;
+	entry.fds = _layer_fds.size();
+	entry.background = _background.size();
+	entry.pipelines = _background_pipelines.size();
+	entry.variable_fds = _variable_fds;
+	entry.input_ended = _input_ended;
+	// A forked child clears it for its own EXIT trap; so does the layer, and
+	// puts the parent's back at the boundary.
+	entry.exit_trap_ran = std::exchange(_exit_trap_ran, false);
+	return true;
+}
+
+int tree_walking_executor::leave_layer(const layer_entry& entry, int status) {
+	// THE BOUNDARY A CHILD'S `_exit` WAS. Every unwind that reached it ends
+	// here: the child would have exited with it and the parent only seen the
+	// status. A line abandoned by an interrupt is not the layer's to stop.
+	const auto contain = [this] {
+		_exit_requested = false;
+		_exit_called = false;
+		_aborting = false;
+		_no_match = false;
+		if (_flow != control_flow::interrupted) {
+			_flow = control_flow::normal;
+			_flow_level = 0;
+		}
+	};
+	contain();
+	// The EXIT trap the BODY set: the table was reset at entry, so a handler
+	// on EXIT now is the layer's own.
+	int from_trap = 0;
+	if (run_exit_trap(from_trap))
+		status = from_trap;
+	contain();
+	_exit_trap_ran = entry.exit_trap_ran;
+	_input_ended = entry.input_ended;
+	// `exec`'s descriptors, newest first.
+	if (_layer_fds.size() > entry.fds) {
+		restore_fd_entries({_layer_fds.data() + entry.fds, _layer_fds.size() - entry.fds});
+		_layer_fds.resize(entry.fds);
+	}
+	_variable_fds = entry.variable_fds;
+	// A job started inside is the layer's, as it would be a child's: the
+	// parent's `wait` does not see it, and it is reaped as a disowned one is.
+	for (size_t i = entry.background; i < _background.size(); ++i)
+		_disowned.push_back(_background[i]);
+	_background.resize(entry.background);
+	_background_pipelines.resize(entry.pipelines);
+	if (_state.leave_layer() == shell_state::layer_exit::cwd_lost) [[unlikely]] {
+		// ksh93u+m's rule (NEWS L3747): a shell that cannot get back to its
+		// directory must not go on running commands somewhere else.
+		report("cannot return to the working directory: %s", std::strerror(errno));
+		std::fflush(nullptr);
+		_exit(1);
+	}
+	// A subshell is a command in its own right (see run_subshell), and its
+	// status is what a child's exit status could carry.
+	_status_tested = false;
+	_state.set_last_status(status & 0xFF);
+	return status & 0xFF;
+}
+
+bool tree_walking_executor::save_fd_for_layer(int fd) {
+	const int flags = fcntl(fd, F_GETFD);
+	if (flags == -1 && errno == EBADF) {
+		_layer_fds.push_back({fd, saved_fd::closed});
+		return true;
+	}
+	const int copy = flags == -1 ? -1 : fcntl(fd, F_DUPFD_CLOEXEC, 10);
+	if (copy == -1) {
+		report("%d: %s", fd, std::strerror(errno));
+		return false;
+	}
+	_layer_fds.push_back({fd, copy, (flags & FD_CLOEXEC) != 0});
+	return true;
 }
 
 int tree_walking_executor::run(const tree& t) {
@@ -2815,6 +2914,13 @@ void tree_walking_executor::run_pending_traps() {
 		// command.
 		if (_state.signals().interrupts_command(signo)) {
 			interrupted_by = signo;
+			continue;
+		}
+		// A signal arriving inside a layer was sent to the PARENT - a child
+		// would have had its own pid - so the parent's trap takes it, after the
+		// boundary (#331; ksh93u+m's I19/I20). It stays pending until then.
+		if (_state.layer_depth() != 0) [[unlikely]] {
+			deferred.set(static_cast<size_t>(signo));
 			continue;
 		}
 		if (_state.signals().disposition_of(signo) != disposition::handler)
@@ -4250,9 +4356,11 @@ bool tree_walking_executor::search_path_for_dot(std::string_view name,
 [[gnu::noinline]] bool tree_walking_executor::run_autocd(const char* name, int& status) {
 	if (!_state.interactive())
 		return false;
-	if (std::strchr(name, '/') == nullptr &&
-	    _state.commands().remember(name, _state.search_path(), false) != nullptr)
-		return false;
+	if (std::strchr(name, '/') == nullptr) {
+		_state.note_command_hash_write();
+		if (_state.commands().remember(name, _state.search_path(), false) != nullptr)
+			return false;
+	}
 	struct stat info{};
 	if (::stat(name, &info) != 0 || !S_ISDIR(info.st_mode))
 		return false;
@@ -7007,7 +7115,20 @@ void tree_walking_executor::trace_command(const tl::arena_array<std::string_view
 	// nullptr for `restore`: exec's redirections OUTLIVE the command, whether or
 	// not a command follows. That is the whole difference from every other
 	// builtin, all of which save and put their fds back.
-	if (!apply_redirections(t, n, nullptr)) {
+	//
+	// INSIDE A LAYER (#331) they outlive the command and no more than the
+	// layer: what they displaced is kept until its boundary, as ksh93 keeps
+	// its IOSUBSHELL saves, and the parent's descriptors come back there.
+	bool redirected = false;
+	if (in_layer()) [[unlikely]] {
+		tl::arena_array<saved_fd> displaced{_pool, 0};
+		redirected = apply_redirections(t, n, &displaced);
+		for (const saved_fd& entry : displaced)
+			_layer_fds.push_back(entry);
+	} else {
+		redirected = apply_redirections(t, n, nullptr);
+	}
+	if (!redirected) {
 		// POSIX: a redirection error on a SPECIAL builtin is fatal to a
 		// non-interactive shell. Verified against dash, which exits 2 for both
 		// `exec <missing` and `exec >&3` on a closed fd, and survives with status 2
@@ -7059,6 +7180,10 @@ void tree_walking_executor::trace_command(const tl::arena_array<std::string_view
 		restore_prefix(restore_vars);
 		return refused ? assignment_error() : 0;
 	}
+
+	// A command REPLACES THE PROCESS, and a layer is not one (#331): ksh93 runs
+	// it as a child and ends the subshell there, phase 4's business.
+	_state.note_unscoped(shell_state::unscoped::exec_command);
 
 	// Drop `exec` and any `--` by shifting the rest down; the arena owns the
 	// strings and the trailing nullptr moves with them.
@@ -8166,8 +8291,12 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 			return status;
 	}
 	if (!cmd.standard_path && std::strchr(argv[0], '/') == nullptr &&
-	    !assigns_path(expanded))
+	    !assigns_path(expanded)) {
+		// A layer's lookups are its own: `(ls)` leaves the parent's table as
+		// it was (ksh93u+m's B12).
+		_state.note_command_hash_write();
 		(void)_state.commands().remember(argv[0], _state.search_path(), true);
+	}
 	// The last command of a `( )`, a `&`, a forked `$( )` or a compound pipeline
 	// stage REPLACES
 	// that child instead of forking from it (#306), in both spawn lanes: it is

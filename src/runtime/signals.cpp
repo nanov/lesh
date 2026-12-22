@@ -555,7 +555,8 @@ void signal_state::set_trap(int signo, std::string_view command) {
 	_entries[signo].command.assign(command);
 	_entries[signo].function = false;
 	_entries[signo].level = 0;
-	install(signo);
+	if (!_table_only)
+		install(signo);
 }
 
 void signal_state::set_function_trap(int signo) {
@@ -565,7 +566,8 @@ void signal_state::set_function_trap(int signo) {
 	_entries[signo].command.clear();
 	_entries[signo].function = true;
 	_entries[signo].level = 0;
-	install(signo);
+	if (!_table_only)
+		install(signo);
 }
 
 bool signal_state::any_signal_handler() const {
@@ -577,6 +579,9 @@ bool signal_state::any_signal_handler() const {
 
 void signal_state::set_restart(bool on) {
 	_restart_off = !on;
+	// A layer's table is not the kernel's (set_table_only).
+	if (_table_only)
+		return;
 	for (int signo = 1; signo < kMaxSignal; ++signo)
 		if (_entries[signo].how == disposition::handler)
 			install(signo);
@@ -592,7 +597,8 @@ void signal_state::set_ignore(int signo) {
 	_entries[signo].command.clear();
 	_entries[signo].function = false;
 	_entries[signo].level = 0;
-	install(signo);
+	if (!_table_only)
+		install(signo);
 }
 
 void signal_state::reset(int signo) {
@@ -606,7 +612,8 @@ void signal_state::reset(int signo) {
 	_entries[signo].command.clear();
 	_entries[signo].function = false;
 	_entries[signo].level = 0;
-	install(signo);
+	if (!_table_only)
+		install(signo);
 }
 
 disposition signal_state::disposition_of(int signo) const {
@@ -725,6 +732,20 @@ void signal_state::reset_for_subshell() {
 		g_pending[i] = 0;
 	g_pipe_owned = 0;
 	g_pipe_caught = 0;
+}
+
+void signal_state::reset_handlers_in_table() noexcept {
+	// The same entries reset_for_subshell reverts - EXIT through the last
+	// signal, ZERR left alone - and nothing it does to the process.
+	for (int i = 0; i < kMaxSignal; ++i)
+		if (_entries[i].how == disposition::handler)
+			_entries[i].how = disposition::default_action;
+}
+
+void signal_state::restore(saved_table& saved) noexcept {
+	for (int i = 0; i < kTrapConditions; ++i)
+		_entries[i] = std::move(saved._entries[i]);
+	saved._entries.clear();
 }
 
 void signal_state::ignore_interrupts_for_async() {

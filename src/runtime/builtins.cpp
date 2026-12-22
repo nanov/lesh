@@ -600,6 +600,7 @@ builtin_result cd_to(shell_state& state, char** argv, bool stack_move) {
 		// text says.
 		// chdir(2) itself, not std::filesystem::current_path, which is the
 		// same call behind an error_code and a libc++ import (#357).
+		state.note_cwd_change();
 		if (::chdir(curpath.c_str()) != 0)
 			return failed(operand, errno);
 		next_pwd = shell_state::physical_working_directory();
@@ -617,6 +618,7 @@ builtin_result cd_to(shell_state& state, char** argv, bool stack_move) {
 		// The CANONICAL path is what gets chdir'd, not the operand: under -L the two
 		// name different directories whenever a symlink and a `..` meet, and PWD has
 		// to describe the one the shell actually moved to.
+		state.note_cwd_change();
 		if (::chdir(next_pwd.c_str()) != 0)
 			return failed(operand, errno);
 	}
@@ -3675,6 +3677,7 @@ builtin_result leshper_lua_reload(shell_state& state, char** operands) {
 		return {2};
 	}
 	lua_console* const lua = state.lua();
+	state.note_unscoped(shell_state::unscoped::lua);
 	const int status = lua == nullptr ? -1 : lua->reload();
 	if (status < 0) {
 		report("leshper: lua reload: no config loaded in this shell");
@@ -4653,6 +4656,7 @@ void shell_state::merge_extension_builtins() {
 
 std::int32_t shell_state::add_extension_builtin(std::string_view name, lesh_builtin_fn fn,
                                                 void* userdata) {
+	note_unscoped(unscoped::extension);
 	if (find_core(name) != nullptr)
 		return LESH_ERR_REFUSED;
 	for (extension_builtin& mine : _registered_builtins)
@@ -4674,6 +4678,7 @@ std::int32_t shell_state::add_extension_builtin(std::string_view name, lesh_buil
 }
 
 bool shell_state::remove_extension_builtin(std::string_view name) {
+	note_unscoped(unscoped::extension);
 	for (std::size_t i = 0; i < _registered_builtins.size(); ++i) {
 		if (_registered_builtins[i].name != name)
 			continue;
@@ -4817,6 +4822,9 @@ void discard_unwritten_output() noexcept {
 // found by, which the caller owns for the whole call.
 [[nodiscard]] builtin_result run_extension(shell_state& state, const extension_builtin& one,
                                            char** argv) {
+	// Lua's state and a C module's are their own: a layer cannot take back
+	// what this call does to them (#331).
+	state.note_unscoped(shell_state::unscoped::extension);
 	const int write_failure = one.write_failure;
 	const bool trap_pending = g_pending[SIGPIPE] != 0;
 	// AN EXTENSION BUILTIN MAY RUN ANOTHER (#318): a `lesh.lazy` placeholder runs
