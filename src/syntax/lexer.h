@@ -373,11 +373,13 @@ struct here_doc_extent {
 // A shared decoder that allocated would force a buffer on the comparison, and two
 // copies of the escape table would drift the moment one grew an escape.
 //
-// At most TWO bytes out, because the widest thing a step yields is an
-// UNRECOGNISED escape, which keeps both of its bytes: `\q` is `\q` as in bash,
-// where zsh would give `q`. That is also what an incomplete `\x` does.
+// At most SIX bytes out: `\u` and `\U` name a code point, written as UTF-8 the
+// way bash and zsh write it - RFC 2279's, up to six bytes and 31 bits, so
+// `\U7fffffff` has an encoding (#430). Every other step yields one or two, an
+// UNRECOGNISED escape keeping both of its bytes: `\q` is `\q` as in bash, where
+// zsh would give `q`. That is also what an incomplete `\x` does.
 struct ansi_c_step {
-	uint8_t bytes[2] = {0, 0};
+	uint8_t bytes[6] = {0, 0, 0, 0, 0, 0};
 	uint8_t count = 0;      // how many of `bytes` are output
 	uint8_t consumed = 0;   // source bytes the step used; never 0, so a loop ends
 	// The decoded byte is NUL, so the STRING ENDS HERE and `count` is 0. bash

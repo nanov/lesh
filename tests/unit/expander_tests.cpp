@@ -1413,16 +1413,33 @@ TEST_F(ExpanderTest, DollarSingleQuoteKeepsAnUnrecognisedEscape) {
 	// bash keeps the backslash, zsh drops it. Keeping it is the rule an
 	// incomplete `\x` already follows, so there is one rule and not two.
 	EXPECT_EQ(expand("echo $'a\\qb'"), (std::vector<std::string>{"echo", "a\\qb"}));
-	// `\u` and `\U` are the escapes actually left out. They name a CODE POINT
-	// rather than a byte, so implementing them means choosing an encoding, and
-	// every other escape here is a byte escape that needs no such choice.
-	// quote-p.tst does not ask for them and neither does POSIX Issue 8.
-	EXPECT_EQ(expand("echo $'\\u0041'"), (std::vector<std::string>{"echo", "\\u0041"}));
-	EXPECT_EQ(expand("echo $'\\U00000041'"),
-	          (std::vector<std::string>{"echo", "\\U00000041"}));
+	// `\u` and `\U` with no hex digit are not escapes either, as for `\x`.
+	EXPECT_EQ(expand("echo $'\\u' $'\\uZ' $'\\U'"),
+	          (std::vector<std::string>{"echo", "\\u", "\\uZ", "\\U"}));
 	// A backslash-newline is not a line continuation in here either: it is an
 	// unrecognised escape like any other and both bytes survive, as in bash.
 	EXPECT_EQ(expand("echo $'a\\\nb'"), (std::vector<std::string>{"echo", "a\\\nb"}));
+}
+
+// `\u` and `\U` (#430): a code point of up to four or eight hex digits, in
+// UTF-8, as bash 5.3 and zsh 5.9 write it - RFC 2279's encoder in both, so a
+// value past U+10FFFF has six bytes at most, and past 31 bits nothing. The
+// digits are split from the `\u` in these literals only so no tool reading
+// this file mistakes them for an escape of its own.
+TEST_F(ExpanderTest, DollarSingleQuoteDecodesACodePoint) {
+	using v = std::vector<std::string>;
+	EXPECT_EQ(expand("echo $'\\u" "00e9' $'\\U" "0001F600' $'\\u" "41'"),
+	          (v{"echo", "\xc3\xa9", "\xf0\x9f\x98\x80", "A"}));
+	EXPECT_EQ(expand("echo $'\\u" "263a1' $'a\\u" "00e9b' $'\\U" "000000411'"),
+	          (v{"echo", "\xe2\x98\xba" "1", "a\xc3\xa9" "b", "A1"}))
+		<< "at most four digits, or eight";
+	EXPECT_EQ(expand("echo $'\\U" "0010FFFF' $'\\U" "00110000' $'\\u" "d800'"),
+	          (v{"echo", "\xf4\x8f\xbf\xbf", "\xf4\x90\x80\x80", "\xed\xa0\x80"}));
+	EXPECT_EQ(expand("echo $'\\U" "7fffffff' $'a\\U" "ffffffffb'"),
+	          (v{"echo", "\xfd\xbf\xbf\xbf\xbf\xbf", "ab"}))
+		<< "six bytes at most; past 31 bits, nothing - bash's";
+	EXPECT_EQ(expand("echo $'a\\u" "0000b'"), (v{"echo", "a"})) << "a NUL truncates";
+	EXPECT_EQ(expand("echo $'\\u{41}'"), (v{"echo", "\\u{41}"})) << "no braced form";
 }
 
 TEST_F(ExpanderTest, DollarSingleQuoteIsAQuotingForm) {

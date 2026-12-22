@@ -652,8 +652,8 @@ b'
 === expect
 615c7162.
 706c61696e.
-5c7530303431.
-5c553030303030303431.
+41.
+41.
 615c0a62.
 
 # `\q` is `\q`, both bytes, as in bash; zsh would print `aqb`.

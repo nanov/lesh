@@ -482,6 +482,39 @@ ansi_c_step decode_ansi_c_escape(std::string_view body, size_t at) noexcept {
 		           static_cast<uint8_t>(1 + run.consumed));
 	}
 
+	// `\uHHHH` and `\UHHHHHHHH`: a CODE POINT of up to four or eight hex digits,
+	// in UTF-8 (#430) - what bash 5.3 and zsh 5.9 both write in a UTF-8 locale,
+	// and lesh reads every word as UTF-8. bash's and zsh's encoder is RFC 2279's,
+	// so a value past U+10FFFF, and a surrogate, still has one: up to six bytes
+	// and 31 bits. Past that bash writes nothing at all, and so does this. No
+	// digit is not an escape, as for `\x`, and the NUL of `\u0000` truncates as
+	// every other NUL does.
+	if (e == 'u' || e == 'U') {
+		const lesh::digit_run run =
+			lesh::scan_digits(body.substr(at + 2, e == 'u' ? 4 : 8), 16, UINT64_MAX);
+		if (run.consumed == 0)
+			return two('\\', e);
+		const auto used = static_cast<uint8_t>(2 + run.consumed);
+		uint64_t code = run.value;
+		if (code < 0x80)
+			return one(static_cast<uint8_t>(code), used);
+		step.consumed = used;
+		if (code > 0x7fffffff)
+			return step;
+		constexpr uint64_t kLimit[] = {0x800, 0x10000, 0x200000, 0x4000000};
+		constexpr uint8_t kLead[] = {0xc0, 0xe0, 0xf0, 0xf8, 0xfc};
+		uint8_t length = 2;
+		while (length - 2 < 4 && code >= kLimit[length - 2])
+			++length;
+		for (uint8_t i = length - 1; i > 0; --i) {
+			step.bytes[i] = static_cast<uint8_t>(0x80 | (code & 0x3f));
+			code >>= 6;
+		}
+		step.bytes[0] = static_cast<uint8_t>(kLead[length - 2] | code);
+		step.count = length;
+		return step;
+	}
+
 	// `\cX`: toupper(X) XOR 0x40, which is why `\cA` and `\ca` are both 001, `\c?`
 	// is 0177 and `\c@` is the NUL that truncates. zsh does NOT implement `\cX` at
 	// all - it prints a literal `cA` - so this follows bash and POSIX Issue 8
@@ -511,9 +544,7 @@ ansi_c_step decode_ansi_c_escape(std::string_view body, size_t at) noexcept {
 	}
 
 	// Anything else is not an escape and KEEPS ITS BACKSLASH, as in bash; zsh
-	// drops it. `\e`, `\u`, `\U` and `\E` reach here deliberately: they are bash
-	// extensions rather than POSIX Issue 8 escapes, and this implements the
-	// standard's set. A backslash-newline reaches here too - it is NOT a line
+	// drops it. A backslash-newline reaches here too - it is NOT a line
 	// continuation inside `$'...'`, so both bytes survive, which is again bash's
 	// answer and the one that falls out of having a single rule.
 	return two('\\', e);
