@@ -106,8 +106,10 @@ bool provider_registry::dispatch(const provider_request& request, provider_sink&
 		++_lookups;
 	}
 	if (_fish != nullptr) {
-		const fish_spec* spec = _fish->spec(command, request.knowledge);
-		if (spec != nullptr && complete_from_fish(*spec, request, sink)) {
+		// A FISH FILE THAT SAYS ANYTHING answers for its command, as #308's
+		// reader did: what the spec leaves undeclared is not passed on.
+		if (const spec::command_spec* spec = _fish->spec(command, request.knowledge); spec != nullptr) {
+			(void)complete_from_spec(*spec, request, sink);
 			source = provider_source::fish;
 			return true;
 		}

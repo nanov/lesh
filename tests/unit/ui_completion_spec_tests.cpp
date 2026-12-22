@@ -816,6 +816,52 @@ TEST_F(LuaCompleteSpec, DeepErrorsAreReportedOnceAtTheFirstTabWithTheirPath) {
 	          std::string::npos);
 }
 
+// #407 phase 3: a `commands` table of more than 16 entries compiles each
+// entry's subtree on the first Tab that descends into it - the rest of the
+// table is names and descriptions until then.
+TEST_F(LuaCompleteSpec, ALargeTableCompilesASubtreeOnItsFirstDescent) {
+	ASSERT_TRUE(run(R"(
+		local commands = {}
+		for s = 1, 20 do
+			commands["sub" .. s] = { desc = "sub " .. s, options = { { "--only-" .. s, "for sub " .. s } },
+			                         args = { "a" .. s } }
+		end
+		commands.sub7.options = { { "--bad", arg = "fiels" } }
+		commands.sub9.commands = {}
+		for t = 1, 20 do commands.sub9.commands["deep" .. t] = { options = { "--deep-" .. t } } end
+		commands.sub11.args = function(ctx)
+			seen = table.concat(ctx.path, "/")
+			return { "hatch" }
+		end
+		lesh.complete.provider("big", { options = { { "-v", persistent = true } }, commands = commands })
+	)")) << lua.last_error();
+	::testing::internal::CaptureStderr();
+	const completion_result subs = f.run("big sub1");
+	EXPECT_EQ(spec_fixture::texts(subs), (strings{"sub1", "sub10", "sub11", "sub12", "sub13", "sub14",
+	                                              "sub15", "sub16", "sub17", "sub18", "sub19"}));
+	EXPECT_EQ(spec_fixture::description_of(subs, "sub12"), "sub 12");
+	EXPECT_EQ(spec_fixture::texts(f.run("big sub3 -")), (strings{"--only-3", "-v"}));
+	EXPECT_EQ(spec_fixture::texts(f.run("big sub3 a")), (strings{"a3"}));
+	EXPECT_EQ(spec_fixture::texts(f.run("big -v sub4 --")), (strings{"--only-4"}));
+	// A deferred subtree's own subcommands are deferred in turn.
+	EXPECT_EQ(spec_fixture::texts(f.run("big sub9 deep2")), (strings{"deep2", "deep20"}));
+	EXPECT_EQ(spec_fixture::texts(f.run("big sub9 deep12 -")), (strings{"--deep-12", "-v"}));
+	// A function in a deferred subtree, and the path it is told.
+	EXPECT_EQ(spec_fixture::texts(f.run("big sub11 h")), (strings{"hatch"}));
+	ASSERT_TRUE(run("assert(seen == 'sub11', seen)")) << lua.last_error();
+	// What was built stays built.
+	EXPECT_EQ(spec_fixture::texts(f.run("big sub3 -")), (strings{"--only-3", "-v"}));
+	EXPECT_EQ(f.run("big sub3 -").source, provider_source::user);
+	EXPECT_TRUE(::testing::internal::GetCapturedStderr().empty())
+		<< "nothing about sub7 until a Tab descends into it";
+	// A mistake in a deferred subtree is reported at the descent, once.
+	::testing::internal::CaptureStderr();
+	EXPECT_EQ(f.run("big sub7 --bad ").source, provider_source::none);
+	const std::string said = ::testing::internal::GetCapturedStderr();
+	EXPECT_NE(said.find("commands.sub7.options[1].arg: 'fiels' is not a source"), std::string::npos)
+		<< said;
+}
+
 TEST_F(LuaCompleteSpec, TheRegistrationChecksTheTopLevelFields) {
 	EXPECT_FALSE(run("lesh.complete.provider('x', { command = {} })"));
 	EXPECT_NE(lua.last_error().find("unknown field 'command' (did you mean 'commands'?)"), std::string::npos)
@@ -913,6 +959,8 @@ TEST_F(LuaCompleteSpec, DISABLED_FirstTabCompileCost) {
 	)")) << lua.last_error();
 	constexpr int kRounds = 50;
 	double total = 0;
+	double descent = 0;
+	double names = 0;
 	for (int round = 0; round < kRounds; ++round) {
 		ASSERT_TRUE(run("lesh.complete.provider('big', big)")) << lua.last_error();
 		completion_result result;
@@ -920,8 +968,23 @@ TEST_F(LuaCompleteSpec, DISABLED_FirstTabCompileCost) {
 		const auto start = std::chrono::steady_clock::now();
 		f.completer.complete(query, result);
 		total += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
+		// A second subcommand's first descent (#407 phase 3).
+		const completion_query second{"big sub2 -", 10};
+		const auto again = std::chrono::steady_clock::now();
+		f.completer.complete(second, result);
+		descent += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - again).count();
+		// A first Tab that descends nowhere.
+		ASSERT_TRUE(run("lesh.complete.provider('big', big)")) << lua.last_error();
+		const completion_query top{"big su", 6};
+		const auto bare = std::chrono::steady_clock::now();
+		f.completer.complete(top, result);
+		names += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - bare).count();
 	}
-	std::printf("Lua 150x20 spec: %.0f us for the first Tab\n", total / kRounds);
+	std::printf("Lua 150x20 spec: %.0f us for the first Tab (`big sub1 -`)\n", total / kRounds);
+	std::printf("Lua 150x20 spec: %.0f us for a second subcommand's first descent (`big sub2 -`)\n",
+	            descent / kRounds);
+	std::printf("Lua 150x20 spec: %.0f us for a first Tab that descends nowhere (`big su`)\n",
+	            names / kRounds);
 
 	// The reference's example, a spec of ordinary size.
 	total = 0;

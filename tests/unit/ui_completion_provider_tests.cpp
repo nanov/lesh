@@ -14,6 +14,7 @@
 #include "ui/lua_complete_verbs.h"
 #include "ui/shell_knowledge.h"
 
+#include "fish_reference.h"
 #include "temp_path.h"
 #include "leshtl_print.h"
 

@@ -707,8 +707,12 @@ Unknown keys are errors at every level, so a misspelled field does not
 silently do nothing.
 
 **Cost.** Nothing is compiled when init.lua loads. The first Tab compiles the
-table in one walk: about 4 us for the example above, and about 370 us for a
-spec of 150 subcommands with 20 options each. Every later Tab reads the
+table in one walk, about 4 us for the example above. A `commands` table of
+more than 16 entries compiles each entry's subtree on the first Tab that
+descends into it, and is names and descriptions until then. A spec of 150
+subcommands with 20 options each costs about 46 us on its first Tab and
+about 30 us on each later first descent. A mistake inside such a subtree is
+reported at that descent. Every later Tab reads the
 compiled spec, allocates nothing, and calls no Lua unless the value under the
 cursor is a function. A warm Tab on the example costs about 200 to 270 ns.
 

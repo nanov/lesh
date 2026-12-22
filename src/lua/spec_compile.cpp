@@ -131,8 +131,9 @@ private:
 // where in the table it was and what was wrong, and unwinds with false.
 class compiler {
 public:
-	compiler(lua_State* L, spec::builder& b, tl::vector<int>& functions, tl::small_string& error)
-		: L(L), b(b), functions(functions), error(error) {}
+	compiler(lua_State* L, spec::builder& b, tl::vector<int>& functions, tl::small_string& error,
+	         std::span<const tl::small_string> expanded)
+		: L(L), b(b), functions(functions), error(error), _expanded(expanded) {}
 
 	bool node(int t, node_id at, int depth) {
 		if (depth > kDeepest)
@@ -430,10 +431,30 @@ private:
 		return true;
 	}
 
+	// Whether the subcommand at `_path` was descended into.
+	[[nodiscard]] bool expanded() const noexcept {
+		for (const tl::small_string& one : _expanded)
+			if (std::string_view{one} == std::string_view{_path})
+				return true;
+		return false;
+	}
+
 	bool commands(int map, node_id at, int depth) {
 		const std::size_t mark = enter(".commands");
 		if (lua_type(L, map) != LUA_TTABLE)
 			return fail("commands is a table of name = { ... }");
+		// MANY SUBCOMMANDS: each one's subtree waits for a Tab that descends
+		// into it.
+		std::size_t entries = 0;
+		lua_pushnil(L);
+		while (lua_next(L, map) != 0) {
+			lua_pop(L, 1);
+			if (++entries > kEagerCommands) {
+				lua_pop(L, 1);  // the key: the count stops here
+				break;
+			}
+		}
+		const bool lazy = entries > kEagerCommands;
 		lua_pushnil(L);
 		while (lua_next(L, map) != 0) {
 			const std::string_view name = string_at(L, -2);
@@ -451,10 +472,17 @@ private:
 			}
 			const node_id child = b.subcommand(at, name, string_at(L, -1));
 			lua_pop(L, 1);
-			if (!node(table, child, depth + 1)) {
+			const std::size_t path_mark = _path.size();
+			if (path_mark != 0)
+				_path.push_back('\x1f');
+			_path.append(name);
+			if (lazy && !expanded()) {
+				b.set_node_flags(child, spec::node_deferred);
+			} else if (!node(table, child, depth + 1)) {
 				lua_pop(L, 2);
 				return false;
 			}
+			_path.resize(path_mark);
 			lua_pop(L, 1);
 			leave(name_mark);
 		}
@@ -659,6 +687,10 @@ private:
 	tl::small_string& error;
 	// Where the walk is, as a path for the messages: `.commands.build.options[2]`.
 	tl::small_string _where;
+	// The subcommands from the command down to the node being compiled, by
+	// name, joined by `\x1f`; and those to compile whole.
+	tl::small_string _path;
+	std::span<const tl::small_string> _expanded;
 	tl::vector<scope> _scopes;
 	tl::vector<pending_exclusion> _exclusions;
 	tl::vector<std::pair<spec::sources, value_id>> _sources;
@@ -668,11 +700,12 @@ private:
 } // namespace
 
 tl::unique<spec::command_spec> compile_spec(lua_State* L, int index, std::string_view command,
-                                            tl::vector<int>& functions, tl::small_string& error) {
+                                            tl::vector<int>& functions, tl::small_string& error,
+                                            std::span<const tl::small_string> expanded) {
 	const int top = lua_gettop(L);
 	index = index < 0 ? top + index + 1 : index;
 	spec::builder b{command};
-	compiler walk{L, b, functions, error};
+	compiler walk{L, b, functions, error, expanded};
 	const bool ok = walk.node(index, spec::builder::root, 0);
 	lua_settop(L, top);
 	if (!ok)

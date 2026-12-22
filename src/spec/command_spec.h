@@ -122,6 +122,16 @@ enum : std::uint8_t {
 	// value): an option word being completed is passed down a tier, to a
 	// source that knows them all.
 	node_options_incomplete = 1u << 0,
+	// Never offered as a subcommand, though a word that names it descends into
+	// it: a fish file's `__fish_seen_subcommand_from start` makes `start` a
+	// node with options of its own, while the word itself is one of the
+	// parent's operands (#407 phase 3).
+	node_hidden = 1u << 1,
+	// Only its name and description are built: the rest - options, operands,
+	// children - is the owner's to build on the first descent into it
+	// (`owner_hooks::expand`). A large Lua table compiles one subtree at a time
+	// (#407 phase 3).
+	node_deferred = 1u << 2,
 };
 
 struct node {
@@ -227,6 +237,8 @@ public:
 
 	node_id subcommand(node_id parent, std::string_view name, std::string_view description = {});
 	void set_node_flags(node_id at, std::uint8_t flags);
+	// A node's description, given after the node was made.
+	void describe(node_id at, std::string_view description);
 
 	// An option of `at`, spelled every way in `names`.
 	option_id option(node_id at, std::span<const std::string_view> names,
@@ -330,6 +342,9 @@ struct position {
 	bool subcommand = false;
 	// `--` was seen.
 	bool options_ended = false;
+	// The words descended into a `node_deferred` node, and the walk stopped
+	// there: the owner builds it, and the walk is done again.
+	index deferred = kNone;
 
 	// The options already used, by index (the first 1024; past them nothing is
 	// remembered, and so nothing is hidden).
@@ -353,10 +368,13 @@ void resolve(const command_spec& spec, std::span<const std::string_view> words, 
 // the spec - building it on the first call, null when it cannot be built -
 // and `dynamic` a value's escape hatch, `call` the registry's request.
 // `at` is where the cursor was found: the hatch may ask which subcommand and
-// which option the value is for (#407 phase 2).
+// which option the value is for (#407 phase 2). `expand` builds the deferred
+// node `node` of `spec` and returns the spec that holds it - `spec` itself is
+// then gone - or null when it cannot be built (#407 phase 3).
 struct owner_hooks {
 	const command_spec* (*resolve)(void* userdata) = nullptr;
 	bool (*dynamic)(void* call, void* userdata, std::uint32_t id, const position& at) = nullptr;
+	const command_spec* (*expand)(void* userdata, const command_spec& spec, index node) = nullptr;
 };
 
 } // namespace lesh::spec
