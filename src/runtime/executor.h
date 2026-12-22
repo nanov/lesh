@@ -200,6 +200,9 @@ public:
 	[[nodiscard]] uint64_t captured_in_layer() const noexcept { return _captured_in_layer; }
 	// How many of those forked partway, out of their layer (#331 phase 4).
 	[[nodiscard]] uint64_t forked_out_of_layer() const noexcept { return _forked_out_of_layer; }
+	// How many external commands and pipelines a layered body spawned instead
+	// of forking out (#331 phase 5).
+	[[nodiscard]] uint64_t spawned_in_layer() const noexcept { return _spawned_in_layer; }
 
 	// --- the layer's executor half (#331 phase 2) -----------------------------
 	//
@@ -1420,6 +1423,15 @@ private:
 	                                    tl::arena_array<char>& out);
 	// The static scan that decides it, before anything runs: see the definition.
 	[[nodiscard]] bool body_fits_layer(const syntax::tree& t, std::string_view code) const;
+	// AN EXTERNAL COMMAND IN A LAYERED BODY, spawned with the capture on its fd
+	// 1 (#331 phase 5): its status, or kLaneRefused, having done nothing, when
+	// it must fork out of the layer instead.
+	int spawn_in_layer(tl::arena_array<char*>& argv,
+	                   const tl::arena_array<std::string_view>& assignments,
+	                   tl::arena_blocks& blocks, const command_prefix& cmd,
+	                   const syntax::tree& t, syntax::node_index n);
+	// A pipeline in a layered body, on the pipeline lane into the sink.
+	int pipeline_in_layer(const syntax::tree& t, syntax::node_index n);
 	// A `( )` inside a layered `$( )`: one layer more, never a fork.
 	int run_subshell_in_layer(const syntax::tree& t, syntax::node_index n);
 
@@ -1478,6 +1490,8 @@ private:
 	uint64_t _captured_in_layer = 0;
 	// See forked_out_of_layer.
 	uint64_t _forked_out_of_layer = 0;
+	// See spawned_in_layer.
+	uint64_t _spawned_in_layer = 0;
 	// How many layered `$( )` bodies are running, innermost last. While one
 	// is, nothing in the body may fork: body_fits_layer made sure of it.
 	uint32_t _capture_layers = 0;

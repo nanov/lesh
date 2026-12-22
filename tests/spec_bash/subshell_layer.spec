@@ -31,3 +31,12 @@ exec 9>&1; exec 9>&-; v=$( { exec 9>&1; } ); { echo test >&9; } 2>/dev/null || e
 false & pid1=$!
 pid2=$(wait $pid1 2>/dev/null; echo "sub=$?" >&2; sleep 0 & echo $!) 2>/dev/null
 wait $pid1; echo "parent=$?"; wait $pid2 2>/dev/null; echo "subjob=$?"
+
+
+# ---- R. #331 phase 5: externals and pipelines spawned from the layer ----
+
+# R01: phase 5 (pipefail, which dash has not, on a pipeline spawned from the layer)
+--- R01
+f() { :; }
+x=$(f; /usr/bin/false | /usr/bin/true; echo $?; set -o pipefail; /usr/bin/false | /usr/bin/true; echo $?); echo "[$x]"
+x=$(set -e -o pipefail; echo a; /usr/bin/false | cat; echo no); echo "[$x] $?"

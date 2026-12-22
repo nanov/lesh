@@ -765,7 +765,10 @@ TEST_F(ExecutorSpawnLane, ACaptureWithAHereDocumentOrAHereStringSpawns) {
 
 TEST_F(ExecutorSpawnLane, ACaptureTheSubshellCouldBeToldApartFromForks) {
 	// Two commands, a negation, a compound command, an async list. A pipeline
-	// is the pipeline lane's (never-fork phase 1).
+	// is the pipeline lane's (never-fork phase 1). What this lane refuses, the
+	// layer spawns from its own process since #331 phase 5 (its count is
+	// spawned_in_layer, SubshellLayerLane); off here, this is the #291 lane's.
+	state.set_subshells_in_layer(false);
 	EXPECT_EQ(spawned("x=$(/usr/bin/true; /usr/bin/true)"), 0u);
 	EXPECT_EQ(spawned("x=$(! /usr/bin/true)"), 0u);
 	EXPECT_EQ(spawned("x=$({ /usr/bin/true; })"), 0u);
@@ -904,11 +907,15 @@ EOF
 	          "same\nsame\nsame\nsame\nsame\nsame\nsame\nsame\nsame\n");
 }
 
-// What `( )` keeps forking for, a `$( )` keeps forking for: a trap set in the
-// body, work after the command, a function, a loop, a background job the body
-// waits for, and a command that is not on the last line.
+// What `( )` keeps forking for, a `$( )` keeps forking for under
+// LESH_SPAWN=fork: a trap set in the body, work after the command, a function,
+// a loop, a background job the body waits for, and a command that is not on
+// the last line. With the spawn lane on, the body runs in a layer and spawns
+// the command from the shell itself (#331 phase 5), so its parent is the
+// shell's pid - except where the layer still forks: a trap on a real signal
+// and a job. The two lanes differ here by design, so each is asserted alone.
 TEST_F(ExecutorSpawnEquivalence, AForkedCaptureKeepsItsExclusions) {
-	EXPECT_EQ(run(R"sh(same() { [ "$1" = "$2" ] && echo same || echo differs; }
+	const std::string script = R"sh(same() { [ "$1" = "$2" ] && echo same || echo differs; }
 same "$(trap ': ' EXIT; /bin/sh -c 'echo $PPID')" $$
 same "$(trap ': ' USR1; : ; /bin/sh -c 'echo $PPID')" $$
 same "$(: ; /bin/sh -c 'echo $PPID'; :)" $$
@@ -924,10 +931,12 @@ same "$(/bin/sh -c 'echo $PPID'
 :)" $$
 same "$(: ; eval "/bin/sh -c 'echo \$PPID'")" $$
 same "$(trap '' INT; : ; /bin/sh -c 'echo $PPID')" $$
-)sh")
-	              .out,
+)sh";
+	EXPECT_EQ(run_in(script, true, "").out,
 	          "differs\ndiffers\ndiffers\ndiffers\ndiffers\ndiffers\ndiffers\ndiffers\ndiffers\n"
 	          "differs\ndiffers\nsame\n");
+	EXPECT_EQ(run_in(script, false, "").out,
+	          "same\ndiffers\nsame\nsame\nsame\nsame\nsame\nsame\ndiffers\nsame\nsame\nsame\n");
 }
 
 TEST_F(ExecutorSpawnEquivalence, AReplacedCaptureKeepsItsStatusTrapsAndSignals) {

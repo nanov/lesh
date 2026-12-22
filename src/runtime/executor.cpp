@@ -32,6 +32,9 @@
 #include <sys/wait.h>
 #include <poll.h>
 #include <spawn.h>
+#if defined(__APPLE__)
+#include <sys/event.h>
+#endif
 
 namespace lesh::runtime {
 
@@ -8592,12 +8595,17 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 		return result.status;
 	}
 
-	// AN EXTERNAL COMMAND INSIDE A LAYERED `$( )` is where its body forks
-	// (#331 phase 4): the command needs a process, and its fd 1 must be the
-	// capture. The child goes on from here and, when this is the body's last
-	// command, becomes it.
-	if (lazy_layer() && fork_out_of_layer(shell_state::unscoped::process)) [[unlikely]]
-		return 0;
+	// AN EXTERNAL COMMAND INSIDE A LAYERED `$( )` is spawned from the layer
+	// with the capture on its fd 1, and the body goes on (#331 phase 5). What
+	// the spawn lane cannot carry is where the body forks (phase 4): the child
+	// goes on from here and, when this is the body's last command, becomes it.
+	if (lazy_layer()) [[unlikely]] {
+		if (const int status = spawn_in_layer(argv, assignments, blocks, cmd, t, n);
+		    status != kLaneRefused)
+			return status;
+		if (fork_out_of_layer(shell_state::unscoped::process))
+			return 0;
+	}
 	// The prefix values are expanded HERE, in the shell that read the command, and
 	// not in the child that will be replaced by it. POSIX 2.9.1 performs every
 	// expansion before the command runs, and the child had no command runner to
@@ -9261,12 +9269,18 @@ int tree_walking_executor::run_pipeline_without_fork(const tree& t, node_index n
 }
 
 int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool background) {
-	// Stages are processes, and the last one's fd 1 is the capture (#331
-	// phase 4): a layered body forks here. One unwrapped command is no
-	// pipeline.
-	if (t[n].children_count > 1 && lazy_layer() &&
-	    fork_out_of_layer(shell_state::unscoped::process)) [[unlikely]]
-		return 0;
+	// Stages are processes, and the last one's fd 1 is the capture: a layered
+	// body spawns them from the layer when the pipeline lane takes them (#331
+	// phase 5) and forks here when it does not (phase 4). One unwrapped
+	// command is no pipeline.
+	if (t[n].children_count > 1 && lazy_layer()) [[unlikely]] {
+		if (!background) {
+			if (const int status = pipeline_in_layer(t, n); status != kLaneRefused)
+				return status;
+		}
+		if (fork_out_of_layer(shell_state::unscoped::process))
+			return 0;
+	}
 	const node& self = t[n];
 	LESH_ASSERT(self.children_count >= 2);
 	// Externals and pure builtins only: no fork at all (never-fork phase 1).
@@ -9975,12 +9989,15 @@ bool tree_walking_executor::capture_by_spawn(tl::arena_array<char*>& argv,
 namespace {
 
 // THE FIRST COMMAND THE BODY RUNS, when the text says it is a process: an
-// external command named literally, a pipeline of several stages, or a job.
-// A layer would fork out at once there (#331 phase 4) and save nothing over
-// the forked lane, so such a body keeps that lane. Anything else - a
-// builtin, a function, a compound command, a word that is not literal -
-// starts in the layer and forks only if and where it must.
-bool starts_with_a_process(const shell_state& state, const tree& t) noexcept {
+// external command named literally or a pipeline of several stages (both
+// `command`), or a job (`job`). A layer would fork out at once at a job
+// (#331 phase 4) and save nothing over the forked lane, so such a body keeps
+// that lane; a command is spawned from the layer (phase 5) unless spawning is
+// off. Anything else - a builtin, a function, a compound command, a word that
+// is not literal - starts in the layer and forks only if and where it must.
+enum class first_process : uint8_t { none, command, job };
+
+first_process starts_with_a_process(const shell_state& state, const tree& t) noexcept {
 	node_index n = t.root();
 	while (n != syntax::no_node) {
 		const node& self = t[n];
@@ -9990,38 +10007,40 @@ bool starts_with_a_process(const shell_state& state, const tree& t) noexcept {
 			case node_kind::and_or:
 			case node_kind::negation:
 				if (self.children_count == 0)
-					return false;
+					return first_process::none;
 				n = t.child_of(self, 0);
 				continue;
 			case node_kind::pipeline:
 				if (self.children_count != 1)
-					return true;
+					return first_process::command;
 				n = t.child_of(self, 0);
 				continue;
 			case node_kind::async_list:
 			case node_kind::coproc:
-				return true;
+				return first_process::job;
 			case node_kind::simple_command: {
 				if ((self.aux & syntax::kSimpleNoglob) != 0)
-					return false;
+					return first_process::none;
 				for (uint32_t i = 0; i < self.children_count; ++i) {
 					const node& child = t[t.child_of(self, i)];
 					if (child.kind != node_kind::word)
 						continue;
 					if ((t.token_at(child.first_token).flags & syntax::flag_literal) == 0)
-						return false;
+						return first_process::none;
 					const std::string_view name = t.text_of(child);
 					return name.find_first_of("\"'\\") == std::string_view::npos &&
 					       !state.has_function(name) &&
-					       classify_builtin(state, name) == builtin_kind::none;
+					       classify_builtin(state, name) == builtin_kind::none
+					           ? first_process::command
+					           : first_process::none;
 				}
-				return false;
+				return first_process::none;
 			}
 			default:
-				return false;
+				return first_process::none;
 		}
 	}
-	return false;
+	return first_process::none;
 }
 
 } // namespace
@@ -10035,7 +10054,16 @@ bool starts_with_a_process(const shell_state& state, const tree& t) noexcept {
 // note_unscoped sites), and the first one that cannot run in the layer is where
 // the body forks. A nested `$( )` decides for itself, and may fork its own
 // child from inside this layer. So the text only has to parse, run something,
-// and not start with a process (starts_with_a_process).
+// and not start with a job (starts_with_a_process).
+//
+// A body that starts with an external command or a pipeline starts in the
+// layer too since phase 5, which spawns it from there (spawn_in_layer) and goes
+// on: `$(ls; echo done)`. A body that is nothing BUT one of those reaches
+// this only when the lanes in front of the layer (capture_without_fork, #291
+// and never-fork phase 1) refused it - for a word with an effect, which the
+// layer keeps, or for what the spawn lane cannot carry, where the layer forks
+// at once for about what the forked lane costs. Under LESH_SPAWN=fork the
+// layer would fork at once for either, so both keep phase 4's refusal.
 bool tree_walking_executor::body_fits_layer(const tree& t, std::string_view code) const {
 	(void)code;
 	if (t.root() == syntax::no_node || t.has_errors() || t.holds_no_command())
@@ -10044,7 +10072,15 @@ bool tree_walking_executor::body_fits_layer(const tree& t, std::string_view code
 	// as a command in a layer it would read nothing.
 	if (lone_input_redirection(t) != syntax::no_node)
 		return false;
-	return !starts_with_a_process(_state, t);
+	switch (starts_with_a_process(_state, t)) {
+		case first_process::none:
+			return true;
+		case first_process::command:
+			return _state.spawns_without_fork();
+		case first_process::job:
+			return false;
+	}
+	return false;
 }
 
 // THE SUBSHELL'S FORK, SKIPPED (#331 phase 3). The body runs here, in a layer
@@ -10120,6 +10156,243 @@ bool tree_walking_executor::capture_in_layer(const tree& inner, std::string_view
 		out.push(c);
 	++_substitutions;
 	return true;
+}
+
+namespace {
+
+// EINTR is not the end, as in drain_capture.
+void read_to_end(int fd, tl::string& sink) noexcept {
+	char buffer[4096];
+	for (;;) {
+		const ssize_t got = ::read(fd, buffer, sizeof(buffer));
+		if (got < 0 && errno == EINTR)
+			continue;
+		if (got <= 0)
+			return;
+		sink.append(std::string_view{buffer, static_cast<size_t>(got)});
+	}
+}
+
+// One read of a pipe poll said is ready: false at its end.
+bool read_once(int fd, tl::string& sink) noexcept {
+	char buffer[4096];
+	const ssize_t got = ::read(fd, buffer, sizeof(buffer));
+	if (got < 0)
+		return errno == EINTR || errno == EAGAIN;
+	if (got == 0)
+		return false;
+	sink.append(std::string_view{buffer, static_cast<size_t>(got)});
+	return true;
+}
+
+// How reading a spawned command's capture ended: at the pipe's end (`eof`),
+// or at the command's exit with the pipe ended too (`exited`) or still held
+// open by something it left running (`held`). The command is never reaped
+// here: in every case it is the caller's to reap, and after an exit the
+// reap does not block.
+enum class drain_end : uint8_t { eof, exited, held };
+
+// What the command wrote before it exited is in the pipe by then: taken now,
+// without waiting for anyone else's.
+drain_end after_exit(int fd, tl::string& sink) noexcept {
+	pollfd p{fd, POLLIN, 0};
+	for (;;) {
+		const int ready = ::poll(&p, 1, 0);
+		if (ready < 0 && errno == EINTR)
+			continue;
+		if (ready <= 0)
+			return drain_end::held;
+		if (!read_once(fd, sink))
+			return drain_end::exited;
+	}
+}
+
+// READS THE CAPTURE WHILE THE COMMAND RUNS, AND STOPS AT ITS EXIT (#331 phase
+// 5). The forked body waited for the command, not for its pipe: `$(sh -c
+// '(sleep 1; echo late) &'; echo now)` gave `now` first, its child's wait
+// returning while the job still held the pipe. A read to the end would wait
+// for the job, so the command's exit is watched beside the pipe - kqueue's
+// NOTE_EXIT on Darwin, where kqueue is already among the imports; elsewhere a
+// poll that looks at the child, without reaping it, at a backing-off
+// interval.
+drain_end read_while_running(int fd, pid_t pid, tl::string& sink) noexcept {
+#if defined(__APPLE__)
+	const int kq = ::kqueue();
+	if (kq >= 0) {
+		struct kevent64_s change{};
+		EV_SET64(&change, static_cast<uint64_t>(fd), EVFILT_READ, EV_ADD, 0, 0, 0, 0, 0);
+		bool watched = ::kevent64(kq, &change, 1, nullptr, 0, 0, nullptr) == 0;
+		EV_SET64(&change, static_cast<uint64_t>(pid), EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT,
+		         0, 0, 0, 0);
+		if (watched && ::kevent64(kq, &change, 1, nullptr, 0, 0, nullptr) != 0) {
+			// ESRCH: it has exited already.
+			const bool gone = errno == ESRCH;
+			::close(kq);
+			if (gone)
+				return after_exit(fd, sink);
+			read_to_end(fd, sink);
+			return drain_end::eof;
+		}
+		while (watched) {
+			struct kevent64_s events[2];
+			const int got = ::kevent64(kq, nullptr, 0, events, 2, 0, nullptr);
+			if (got < 0) {
+				if (errno == EINTR)
+					continue;
+				break;
+			}
+			bool exited = false;
+			for (int i = 0; i < got; ++i) {
+				if (events[i].filter == EVFILT_PROC) {
+					exited = true;
+				} else if (!read_once(fd, sink)) {
+					::close(kq);
+					return drain_end::eof;
+				}
+			}
+			if (exited) {
+				::close(kq);
+				return after_exit(fd, sink);
+			}
+		}
+		::close(kq);
+	}
+	read_to_end(fd, sink);
+	return drain_end::eof;
+#else
+	pollfd p{fd, POLLIN, 0};
+	int timeout = 1;
+	for (;;) {
+		const int ready = ::poll(&p, 1, timeout);
+		if (ready > 0) {
+			if (!read_once(fd, sink))
+				return drain_end::eof;
+			timeout = 1;
+			continue;
+		}
+		siginfo_t info{};
+		if (::waitid(P_PID, static_cast<id_t>(pid), &info, WEXITED | WNOHANG | WNOWAIT) == 0 &&
+		    info.si_pid == pid)
+			return after_exit(fd, sink);
+		timeout = timeout < 64 ? timeout * 2 : 64;
+	}
+#endif
+}
+
+} // namespace
+
+// AN EXTERNAL COMMAND FROM THE LAYER (#331 phase 5). Phase 4 forked the whole
+// body here so the command could have a process with the capture on its fd 1;
+// the command alone gets one now, spawned as the spawn lane spawns any command
+// (spawn_without_fork), and the body goes on in the layer with its status.
+//
+// What the forked body's command saw, it sees:
+//   - fd 1: the layer's sink becomes a pipe for the command's lifetime, read to
+//     its end into the same string before the body goes on, so what the body
+//     printed before the command comes first and what it prints after comes
+//     after - the order the forked body's one pipe kept. While the command's
+//     fds are set up the sink stands aside, because fd 1 IS the capture then:
+//     `2>&1` and `>/dev/stdout` name the pipe, as in the forked body. With no
+//     sink in force, a redirection around the command already put fd 1 where
+//     it goes.
+//   - the environment: the block is built from the table, which in a layer
+//     holds the layer's values (`a=1; export a; env`); its cache is keyed on
+//     the export generation, which leaving the layer moves again.
+//   - the directory: a `cd` in the layer is the process's own (fchdir'd back
+//     at the boundary), so the command starts where the body is.
+//   - signals and group: the spawn lane's attributes, in the shell's group, as
+//     a forked `$( )` stays (#237); the layer has no terminal to hand over.
+//   - the search: the lane's private cache keyed on PATH's value (#425), so a
+//     PATH the body changed searches its own value and `hash` lists nothing.
+//
+// Refused, and the body forks as in phase 4: LESH_SPAWN=fork, a process
+// substitution, zsh's command_not_found_handler and autocd (both shell code),
+// and redirections the spawn lane keeps on the fork (redirections_fit_spawn).
+int tree_walking_executor::spawn_in_layer(tl::arena_array<char*>& argv,
+                                          const tl::arena_array<std::string_view>& assignments,
+                                          tl::arena_blocks& blocks, const command_prefix& cmd,
+                                          const tree& t, node_index n) {
+	if (!_state.spawns_without_fork() || !_process_subs.empty() || t.has_process_subs())
+		return kLaneRefused;
+	if (_state.lookup_function("command_not_found_handler") != nullptr ||
+	    _state.opts().on(zsh_opt::opt::autocd)) [[unlikely]]
+		return kLaneRefused;
+	if (has_redirections(t, n) && !redirections_fit_spawn(t, n))
+		return kLaneRefused;
+	tl::arena_array<std::string_view> expanded{_pool, 4};
+	if (!expand_prefix(assignments, expanded, blocks))
+		return kExpansionError;
+	exec_plan plan = plan_exec(argv[0], &expanded, cmd.standard_path);
+	if (!cmd.standard_path && plan.remembered == nullptr && std::strchr(argv[0], '/') == nullptr &&
+	    !assigns_path(expanded))
+		plan.remembered = _state.lane_command(argv[0], plan.path);
+
+	tl::string* const sink = _state.captured_output();
+	int ends[2] = {-1, -1};
+	if (sink != nullptr) {
+		if (!pipe_cloexec(ends)) {
+			report("pipe: %s", std::strerror(errno));
+			return 1;
+		}
+		// At 10 or above, as the lazy fork's: a closed fd 1 must not be where
+		// the read end lands, and the command's own `3>&-` must not reach them.
+		for (int& fd : ends) {
+			const int high = ::fcntl(fd, F_DUPFD_CLOEXEC, 10);
+			if (high >= 0) {
+				::close(fd);
+				fd = high;
+			}
+		}
+	}
+	++_spawned_in_layer;
+	flush_command_streams();
+	std::fflush(nullptr);
+	_state.set_captured_output(nullptr);
+	const spawned child = spawn_without_fork(
+		argv, {.output_fd = sink != nullptr ? ends[1] : STDOUT_FILENO, .in_shells_group = true},
+		plan, t, n);
+	_state.set_captured_output(sink);
+	if (sink != nullptr) {
+		::close(ends[1]);
+		// Drained even when nothing ran: `nosuch 2>&1` put its diagnostic here.
+		if (child.pid > 0 && read_while_running(ends[0], child.pid, *sink) == drain_end::held) {
+			// The command is gone and something it started still holds the
+			// pipe: the rest is read when the `$( )` ends, as a forked body's
+			// jobs' output was, and the body goes on now, as the forked body
+			// did once its wait returned.
+			_pending_captures.push_back({ends[0], sink});
+		} else {
+			read_to_end(ends[0], *sink);
+			::close(ends[0]);
+		}
+	}
+	if (child.pid == -1)
+		return 1;
+	// 127, 126 or a redirection's 2 when nothing ran, reported already.
+	if (child.pid == 0)
+		return child.status;
+	// No WUNTRACED, for the reason capture_by_spawn gives.
+	int wait_status = 0;
+	(void)reap(child.pid, 0, &wait_status);
+	return status_from_wait(wait_status);
+}
+
+// A PIPELINE FROM THE LAYER (#331 phase 5): the pipeline lane (never-fork
+// phase 1) with the layer's sink as the last stage's capture, its bytes
+// appended after what the body printed. Refused - and the body forks - for
+// whatever that lane refuses, and when a redirection around it took the sink
+// aside (fd 1 is then a file, the forked body's case, kept there).
+int tree_walking_executor::pipeline_in_layer(const tree& t, node_index n) {
+	tl::string* const sink = _state.captured_output();
+	if (sink == nullptr)
+		return kLaneRefused;
+	tl::arena_array<char> out{_pool, 256};
+	const int status = run_pipeline_without_fork(t, n, &out);
+	if (status == kLaneRefused)
+		return status;
+	++_spawned_in_layer;
+	sink->append(std::string_view{out.data(), out.size()});
+	return status;
 }
 
 int tree_walking_executor::run_subshell_in_layer(const tree& t, node_index n) {

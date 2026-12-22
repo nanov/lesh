@@ -147,7 +147,9 @@ TEST_F(SubshellLayerLane, FunctionsEvalAndDotRunInTheLayer) {
 
 TEST_F(SubshellLayerLane, AProcessForksTheBodyWhereItIs) {
 	// The body starts in the layer and forks at the first thing it cannot
-	// run there; what it printed before comes first.
+	// run there; what it printed before comes first. With the spawn lane off,
+	// as LESH_SPAWN=fork leaves it, an external is such a thing (#331 phase 5).
+	state.set_spawns_without_fork(false);
 	const auto forks = [&](std::string_view src) {
 		const std::string source{src};
 		tree_walking_executor ex{pool, state};
@@ -185,6 +187,90 @@ TEST_F(SubshellLayerLane, AProcessForksTheBodyWhereItIs) {
 	// The EXIT trap the body set is the child's when it forked, inside it or not.
 	EXPECT_EQ(forks("x=$(trap 'echo T; /bin/echo X' EXIT; echo body)"), 1u);
 	EXPECT_EQ(value_of("x"), "body\nT\nX");
+}
+
+TEST_F(SubshellLayerLane, ExternalsAndPipelinesSpawnFromTheLayer) {
+	// #331 phase 5: the command gets a process of its own, spawned with the
+	// capture on its fd 1, and the body goes on in the layer.
+	const auto spawns = [&](std::string_view src) {
+		const std::string source{src};
+		tree_walking_executor ex{pool, state};
+		const auto parsed = parse(pool, source, &state);
+		last_status = ex.run(parsed);
+		EXPECT_GE(ex.captured_in_layer(), 1u) << src;
+		EXPECT_EQ(ex.forked_out_of_layer(), 0u) << src;
+		return ex.spawned_in_layer();
+	};
+	EXPECT_EQ(spawns("f() { :; }; x=$(a=1; echo pre; f; /bin/echo ext; echo post $a)"), 1u);
+	EXPECT_EQ(value_of("x"), "pre\next\npost 1");
+	EXPECT_EQ(value_of("a"), "<unset>");
+	// The layer's directory, and its environment.
+	const std::string before = shell_state::physical_working_directory().c_str();
+	EXPECT_EQ(spawns("x=$(cd / && /bin/pwd)"), 1u);
+	EXPECT_EQ(value_of("x"), "/");
+	EXPECT_EQ(std::string{shell_state::physical_working_directory().c_str()}, before);
+	EXPECT_EQ(spawns("x=$(b=1; export b; /usr/bin/env | /usr/bin/grep '^b=')"), 1u);
+	EXPECT_EQ(value_of("x"), "b=1");
+	EXPECT_EQ(value_of("b"), "<unset>");
+	// The block built inside the layer is not the shell's afterwards.
+	EXPECT_EQ(spawns("x=$(:; /usr/bin/env | /usr/bin/grep -c '^b=')"), 1u);
+	EXPECT_EQ(value_of("x"), "0");
+	// A body that starts with the external starts in the layer too.
+	EXPECT_EQ(spawns("x=$(/bin/echo first; echo second)"), 1u);
+	EXPECT_EQ(value_of("x"), "first\nsecond");
+	EXPECT_EQ(spawns("x=$(for f in a/x b/y; do basename $f; done)"), 2u);
+	EXPECT_EQ(value_of("x"), "x\ny");
+	EXPECT_EQ(spawns("x=$(echo a; echo b | tr b B; echo c)"), 1u);
+	EXPECT_EQ(value_of("x"), "a\nB\nc");
+	// Status, errexit, a command not found, and fd 1 as the capture.
+	EXPECT_EQ(spawns("x=$(/usr/bin/false; echo st=$?)"), 1u);
+	EXPECT_EQ(value_of("x"), "st=1");
+	EXPECT_EQ(spawns("x=$(set -e; /usr/bin/false; echo no)"), 1u);
+	EXPECT_EQ(value_of("x"), "");
+	EXPECT_EQ(last_status, 1);
+	EXPECT_EQ(spawns("x=$(nosuch_command_331 2>/dev/null; echo st=$?)"), 1u);
+	EXPECT_EQ(value_of("x"), "st=127");
+	EXPECT_EQ(spawns("x=$(:; /bin/sh -c 'echo e >&2' 2>&1; echo z)"), 1u);
+	EXPECT_EQ(value_of("x"), "e\nz");
+	// A redirection around it took the sink aside: fd 1 is the file.
+	const std::string file = scratch.file("spawned");
+	EXPECT_EQ(spawns("x=$(:; { /bin/echo in; } >" + file + "; /bin/echo out)"), 2u);
+	EXPECT_EQ(value_of("x"), "out");
+	std::ifstream in{file};
+	std::string line;
+	std::getline(in, line);
+	EXPECT_EQ(line, "in");
+}
+
+TEST_F(SubshellLayerLane, WhatTheSpawnLaneCannotCarryForks) {
+	const auto run_counting = [&](std::string_view src, uint64_t& spawned) {
+		const std::string source{src};
+		tree_walking_executor ex{pool, state};
+		const auto parsed = parse(pool, source, &state);
+		last_status = ex.run(parsed);
+		spawned = ex.spawned_in_layer();
+		return ex.forked_out_of_layer();
+	};
+	uint64_t spawned = 0;
+	// A redirection operand with an effect, and a process substitution.
+	const std::string file = scratch.file("assigned");
+	EXPECT_EQ(run_counting("x=$(:; /bin/echo a >${y=" + file + "}; echo b)", spawned), 1u);
+	EXPECT_EQ(spawned, 0u);
+	EXPECT_EQ(value_of("x"), "b");
+	EXPECT_EQ(value_of("y"), "<unset>");
+	EXPECT_EQ(run_counting("x=$(:; cat <(echo p))", spawned), 1u);
+	EXPECT_EQ(value_of("x"), "p");
+	// A job.
+	EXPECT_EQ(run_counting("x=$(:; /bin/echo j & wait)", spawned), 1u);
+	EXPECT_EQ(value_of("x"), "j");
+	// LESH_SPAWN=fork: phase 4's lazy fork, and a body that starts with an
+	// external keeps the forked lane.
+	state.set_spawns_without_fork(false);
+	EXPECT_EQ(run_counting("x=$(:; /bin/echo e; echo f)", spawned), 1u);
+	EXPECT_EQ(spawned, 0u);
+	EXPECT_EQ(value_of("x"), "e\nf");
+	EXPECT_EQ(layered("x=$(/bin/echo e; echo f)"), 0u);
+	EXPECT_EQ(value_of("x"), "e\nf");
 }
 
 TEST_F(SubshellLayerLane, BuiltinsWithEffectsOutsideTheLayerForkTheBody) {
@@ -249,11 +335,12 @@ protected:
 			(void)std::signal(signo, SIG_DFL);
 	}
 
-	outcome run_in(const std::string& script, bool fork_lane, const std::string& options) const {
+	// `lane`: the environment that picks it - LESH_SUBSHELL=fork (no layer),
+	// LESH_SPAWN=fork (the layer with phase 4's lazy fork), or nothing.
+	outcome run_in(const std::string& script, const char* lane, const std::string& options) const {
 		const std::string path = scratch.file("script.sh");
 		std::ofstream{path} << script;
-		const std::string command = "cd '" + scratch.dir() + "' && " +
-		                            (fork_lane ? "LESH_SUBSHELL=fork " : "") + "'" LESH_BINARY
+		const std::string command = "cd '" + scratch.dir() + "' && " + lane + "'" LESH_BINARY
 		                            "' " + options + " script.sh 2>&1 </dev/null";
 		outcome result;
 		std::FILE* pipe = ::popen(command.c_str(), "r");
@@ -273,10 +360,13 @@ protected:
 	outcome run(const std::string& script) const {
 		outcome mine;
 		for (const char* options : {"", "--emulate sh", "--emulate bash"}) {
-			const outcome forked = run_in(script, true, options);
-			const outcome layered = run_in(script, false, options);
+			const outcome forked = run_in(script, "LESH_SUBSHELL=fork ", options);
+			const outcome lazy = run_in(script, "LESH_SPAWN=fork ", options);
+			const outcome layered = run_in(script, "", options);
 			EXPECT_EQ(forked.out, layered.out) << "[" << options << "] " << script;
 			EXPECT_EQ(forked.status, layered.status) << "[" << options << "] " << script;
+			EXPECT_EQ(forked.out, lazy.out) << "[" << options << " spawn=fork] " << script;
+			EXPECT_EQ(forked.status, lazy.status) << "[" << options << " spawn=fork] " << script;
 			if (*options == '\0')
 				mine = layered;
 		}
@@ -512,4 +602,64 @@ TEST_F(SubshellLayerEquivalence, ACaptureInsideTheLayerAndJobsAfterTheFork) {
 	              " do /bin/sh -c 'echo hi' 2>&$fd || echo fail; done)>\"); echo $x\n")
 	              .out,
 	          "[p=ok]\n<now\nafter>\n<fail\nfail\nfail\nfail\nfail\nfail>\n");
+}
+
+// --- #331 phase 5: externals and pipelines spawned from the layer ----------
+
+TEST_F(SubshellLayerEquivalence, SpawnedCommandsSeeTheLayersEnvironmentAndDirectory) {
+	EXPECT_EQ(run("mkdir -p d; : >d/inside\n"
+	              "x=$(a=1; export a; /usr/bin/env | grep '^a='; echo $a); echo \"[$x] [${a-unset}]\"\n"
+	              "/usr/bin/env | grep -c '^a=' || :\n"
+	              "export E=outer; x=$(E=inner; /usr/bin/env | grep '^E='); echo \"[$x]\"\n"
+	              "/usr/bin/env | grep '^E='\n"
+	              "x=$(b=2 /usr/bin/env | grep '^b='; echo \"[${b-unset}]\"); echo \"$x\"\n"
+	              "T=$PWD; x=$(cd d && ls); echo \"[$x]\"\n"
+	              "x=$(cd d; ls; cd ..; ls -d d); echo \"[$x]\"\n"
+	              "[ \"$PWD\" = \"$T\" ] && echo home\n")
+	              .out,
+	          "[a=1\n1] [unset]\n0\n[E=inner]\nE=outer\nb=2\n[unset]\n[inside]\n[inside\nd]\n"
+	          "home\n");
+}
+
+TEST_F(SubshellLayerEquivalence, SpawnedCommandsKeepOrderStatusAndErrors) {
+	EXPECT_EQ(run("f() { :; }\n"
+	              "x=$(echo a; /bin/echo b; echo c; printf 'd\\n' | tr d D; echo e); echo \"[$x]\"\n"
+	              "x=$(/bin/echo first; echo second); echo \"[$x]\"\n"
+	              "x=$(for p in a/x b/y; do basename $p; done); echo \"[$x]\"\n"
+	              "x=$(f; /bin/sh -c 'echo out; echo err >&2' 2>&1; echo z); echo \"[$x]\"\n"
+	              "x=$(f; /bin/sh -c 'exit 7'; echo \"st=$?\"); echo \"[$x]\"\n"
+	              "x=$(f; /bin/sh -c 'kill -TERM $$'; echo \"st=$?\"); echo \"[$x]\"\n"
+	              "x=$(set -e; /bin/echo a; /usr/bin/false; echo no); echo \"[$x] $?\"\n"
+	              "{ x=$(f; nosuch_command_331; echo \"st=$?\"); } 2>/dev/null; echo \"[$x]\"\n"
+	              "x=$(f; /bin/sh -c '[ -t 1 ] && echo tty || echo pipe'); echo $x\n"
+	              "x=$(f; { /bin/echo in; } >file; /bin/echo out); echo \"[$x]\"; cat file\n"
+	              "x=$(f; seq 1 30000; echo end); echo ${#x}\n"
+	              "x=$(a=1; printf '%s\\n' x y | grep y; echo \"$a $?\"); echo \"[$x]\"\n")
+	              .out,
+	          "[a\nb\nc\nD\ne]\n[first\nsecond]\n[x\ny]\n[out\nerr\nz]\n[st=7]\n[st=143]\n"
+	          "[a] 1\n[st=127]\npipe\n[out]\nin\n168897\n[y\n1 0]\n");
+}
+
+TEST_F(SubshellLayerEquivalence, ThePathTheBodySetIsTheOneSearched) {
+	// The lane's private cache is keyed on PATH's value (#425): two bodies
+	// with two PATHs find two commands of one name, and the shell neither.
+	EXPECT_EQ(run("mkdir -p a b\n"
+	              "printf '#!/bin/sh\\necho in-a\\n' >a/tool; printf '#!/bin/sh\\necho in-b\\n' >b/tool\n"
+	              "chmod +x a/tool b/tool\n"
+	              "x=$(PATH=$PWD/a:$PATH; tool; echo $?); echo \"[$x]\"\n"
+	              "x=$(PATH=$PWD/b:$PATH; tool; echo $?); echo \"[$x]\"\n"
+	              "x=$(PATH=$PWD/a:$PATH; tool; PATH=$PWD/b; tool); echo \"[$x]\"\n"
+	              "x=$(PATH=/nonexistent; tool 2>/dev/null; echo $?); echo \"[$x]\"\n"
+	              "tool 2>/dev/null || echo \"none $?\"\n")
+	              .out,
+	          "[in-a\n0]\n[in-b\n0]\n[in-a\nin-b]\n[127]\nnone 127\n");
+}
+
+TEST_F(SubshellLayerInterrupt, ASpawnedCommandEndsTheBodyAsAForkedOneDoes) {
+	const outcome trapped = both("trap 'echo caught' INT\nf() { :; }\necho ready\n"
+	                             "x=$(f; sleep 10; echo no); echo \"after $? [$x]\"\n");
+	EXPECT_EQ(trapped.out, "ready\ncaught\nafter 130 []\n");
+	const outcome died = both("f() { :; }\necho ready\nx=$(f; sleep 10; echo no); echo after\n");
+	EXPECT_EQ(died.out, "ready\n");
+	EXPECT_EQ(died.status, 128 + SIGINT);
 }

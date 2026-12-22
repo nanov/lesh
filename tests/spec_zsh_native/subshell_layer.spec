@@ -151,3 +151,21 @@ x=$(print a; [[ -t 1 ]] && print tty || print pipe); echo "[$x]"
 --- Q03
 x=$(trap 'print T' EXIT; print body; /bin/echo ext); echo "[$x]"
 x=$(print 1; (print 2; /bin/echo 3); print 4); echo "[$x]"
+
+
+
+# ---- R. #331 phase 5: externals and pipelines spawned from the layer ----
+
+# R01: phase 5
+--- R01
+x=$(a=1; export a; env | grep '^a='; print $a); echo "[$x] [${a-u}]"
+x=$(local_dir=d; mkdir -p $local_dir; cd $local_dir && ls -a | grep -c .); echo "[$x]"; [[ -d d ]] && echo made
+x=$(typeset -a arr=(1 2); print -r -- $#arr; ls -d /; print "${(j:,:)arr}"); echo "[$x]"
+
+# R02: phase 5
+--- R02
+f() { : }
+x=$(f; ls -d /; print -n a; print b | tr b B; print c); echo "[$x]"
+x=$(setopt errexit; /usr/bin/false; print no); echo "[$x] $?"
+x=$(path=(/nonexistent); ls 2>/dev/null; print $?); echo "[$x]"
+x=$(for p in a/x b/y; do basename $p; done); echo "[$x]"
