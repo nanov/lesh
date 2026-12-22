@@ -927,6 +927,7 @@ add_executable(lesh_tests
 	tests/unit/array_tests.cpp
 	tests/unit/assoc_tests.cpp
 	tests/unit/typeset_tests.cpp
+	tests/unit/layer_tests.cpp
 	tests/unit/emulate_tests.cpp
 	tests/unit/hook_array_tests.cpp
 	tests/unit/parameter_flag_tests.cpp

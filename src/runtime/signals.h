@@ -283,6 +283,32 @@ private:
 		// EXIT only: see exit_level.
 		uint32_t level = 0;
 	};
+
+public:
+	// A SUBSHELL IN THIS PROCESS (#331 phase 2, shell_state's layer) changes the
+	// trap TABLE and leaves the KERNEL alone: the process is still the parent,
+	// whose handlers must stay installed so a signal it traps waits, pending, for
+	// the command boundary after the layer. So the layer saves the table, resets
+	// it as `reset_for_subshell` would - minus every sigaction and minus dropping
+	// the pending flags, which are the process's - and puts it back.
+	class saved_table {
+	public:
+		[[nodiscard]] bool taken() const noexcept { return !_entries.empty(); }
+
+	private:
+		friend class signal_state;
+		lesh::tl::vector<entry> _entries;
+	};
+	void save(saved_table& out) const { out._entries = _entries; }
+	// `reset_for_subshell`'s table half: a handler reverts to the default action,
+	// its text kept; an ignore stays.
+	void reset_handlers_in_table() noexcept;
+	// The table as `saved` holds it, `saved` emptied. A signal whose disposition
+	// moved while the layer ran is installed again, so the kernel holds what the
+	// table says - which for a signal the layer never touched it already did.
+	void restore(saved_table& saved);
+
+private:
 	// True when the interactive defaults are installed: see
 	// drop_interactive_defaults for why this is not _interactive.
 	void set_interactive_defaults(bool on);

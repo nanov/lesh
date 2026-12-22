@@ -187,7 +187,7 @@ namespace utility {
 // `umask -S 022` SETS AND IS SILENT, which is dash's and zsh's answer and
 // POSIX's (`-S` describes the output of the no-operand form). bash prints the
 // new mask symbolically as well.
-builtin_result umask(shell_state&, char** argv) {
+builtin_result umask(shell_state& state, char** argv) {
 	const auto parsed = args::parse(kUmask, argv);
 	if (parsed.err)
 		return {report_option_error("umask", parsed.err)};
@@ -214,6 +214,7 @@ builtin_result umask(shell_state&, char** argv) {
 			report("umask: %s: octal number out of range", operand);
 			return {1, control_flow::normal, 1, failure_kind::operational};
 		}
+		state.note_umask_change();
 		(void)::umask(static_cast<mode_t>(run.value));
 		return {0};
 	}
@@ -227,6 +228,7 @@ builtin_result umask(shell_state&, char** argv) {
 			report("umask: `%c': invalid symbolic mode character", bad);
 		return {1, control_flow::normal, 1, failure_kind::operational};
 	}
+	state.note_umask_change();
 	(void)::umask(~allowed & 0777);
 	return {0};
 }
@@ -347,7 +349,7 @@ namespace utility {
 //
 // SETTING WITH NEITHER -H NOR -S SETS BOTH, bash's and zsh's rule (dash sets
 // both too); reading with neither reads the soft limit.
-builtin_result ulimit(shell_state&, char** argv) {
+builtin_result ulimit(shell_state& state, char** argv) {
 	bool hard = false;
 	bool soft = false;
 	bool all = false;
@@ -433,6 +435,7 @@ builtin_result ulimit(shell_state&, char** argv) {
 			now.rlim_max = value;
 		if (set_soft)
 			now.rlim_cur = value;
+		state.note_unscoped(shell_state::unscoped::rlimit);
 		if (::setrlimit(row->resource, &now) != 0) {
 			report("ulimit: %s: cannot modify limit: %s", row->description,
 			       std::strerror(errno));
@@ -644,6 +647,9 @@ builtin_result hash(shell_state& state, char** argv) {
 	const bool assign = o.path.data() != nullptr;
 	char** names = parsed.rest;
 	const std::string_view path = state.search_path();
+	// A listing changes nothing, but `hash` with -r or a name does (#331).
+	if (o.reset || *names != nullptr)
+		state.note_command_hash_write();
 	command_hash& table = state.commands();
 
 	if (o.reset)

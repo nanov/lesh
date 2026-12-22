@@ -452,6 +452,101 @@ public:
 	// At level 0 there is no call to scope it to and nothing is hidden.
 	bool make_local(std::string_view name);
 
+	// --- the layer: a subshell in this process (#331 phase 2) --------------------
+	//
+	// WHAT A FORKED CHILD GIVES A `( )` FOR FREE, WITHOUT THE FORK: ksh93's
+	// virtual subshell, on lesh's own undo list. `enter_layer` pushes a mark;
+	// from then on the FIRST write of each piece of state in the layer saves a
+	// COPY of it, and `leave_layer` puts every copy back, newest first, so the
+	// state is what it was at the mark whatever the body did. A layer that
+	// writes nothing costs a mark and a few words copied, and no heap once the
+	// stacks are warm.
+	//
+	// VARIABLES go on #285's undo list itself, beside `local`'s records and
+	// told apart by a flag: a `local` MOVES the binding it hides, because the
+	// call gets a fresh one, while a layer COPIES, because the old value stays
+	// visible until something overwrites it. Every write reaches `_vars`
+	// through `variable_table`, whose non-const lookups save first when a layer
+	// is open - set, unset, element and key writes, attribute-only changes,
+	// export and readonly marks, `make_local` itself and the tie partners they
+	// rewrite - so no write path can forget. Whether a name is saved already is
+	// one lookup in `_layer_stamps`, not ksh's scan of the list.
+	//
+	// THE REST is saved the same lazy way, each on its first write: functions
+	// and aliases per name (`unset -f f` in a layer must not run the old `f`
+	// afterwards, and a redefinition must not leak out: att/ast#73), the
+	// positional parameters of the frame the layer opened in, the umask, the
+	// working directory (a descriptor held from the first `cd` and fchdir'd
+	// back, ksh's way), the directory stack, the command hash, the user ties
+	// and the trap table. Options are a few words and are copied on entry, as
+	// ksh does. Restoring re-runs every write hook (PATH, OPTIND, FUNCNEST, the
+	// history and editor settings), so no cache outlives the value it was
+	// derived from.
+	//
+	// The subshell's own changes are made as TABLE state at entry: the traps
+	// reset as a fork's would (`reset_handlers_in_table`: no sigaction, pending
+	// signals stay the process's), no trap entry status, `in_subshell()`, and
+	// no terminal for a detached role. The executor's half - the layer-lifetime
+	// descriptors `exec` saves and the boundary that contains an `exit` - is
+	// tree_walking_executor::run_in_layer.
+	//
+	// NOTHING CALLS THIS YET (phase 3 does). Depth is capped for the execution
+	// fiber's 8 MB stack: a layer level is at least an `eval`'s frames (3.6 KB
+	// release, 28.8 KB debug for the heavy shape, see kMaxSourceDepth), so 64
+	// levels stay under 2 MB even under ASan, beside FUNCNEST's budget. Past
+	// the cap `enter_layer` refuses and the caller forks, the accepted fallback.
+	static constexpr uint32_t kMaxLayerDepth = 64;
+	// False at the cap, having entered nothing.
+	[[nodiscard]] bool enter_layer(subshell_role role = subshell_role::detached);
+	enum class layer_exit : uint8_t {
+		restored,
+		// The working directory could not be put back: the caller must not let
+		// the shell go on in the wrong directory (ksh93u+m NEWS L3747).
+		cwd_lost,
+	};
+	[[nodiscard]] layer_exit leave_layer() noexcept;
+	[[nodiscard]] uint32_t layer_depth() const noexcept { return _vars.layers(); }
+
+	// STATE THE LAYER CANNOT TAKE BACK. A path that changes something outside
+	// this object - Lua's own state, a C module's, the process's resource
+	// limits, a real signal's disposition - says so here before it acts, and
+	// the innermost layer remembers the first reason. Phase 4's lazy fork reads
+	// it as its trigger list; until then the action still runs, unscoped.
+	enum class unscoped : uint8_t {
+		none,
+		extension,    // an extension builtin ran: Lua's state, or a C module's
+		lua,          // the Lua config was reloaded
+		hook,         // a C hook was added, removed or run
+		signal_trap,  // a trap set on a real signal: the PID and delivery must be real
+		rlimit,       // `ulimit` set a limit, which may not be raised back
+		exec_command, // `exec cmd` replaces the process, not the layer
+		cwd,          // no descriptor on the working directory to come back to
+	};
+	void note_unscoped(unscoped why) noexcept {
+		if (layer_depth() != 0) [[unlikely]]
+			mark_unscoped(why);
+	}
+	// The first reason the innermost layer was given, none when it was given
+	// none or there is no layer.
+	[[nodiscard]] unscoped layer_must_fork() const noexcept;
+
+	// The first-write hooks of the state that has no table of its own; the
+	// writers call them before they write. Each costs one test with no layer.
+	void note_umask_change() {
+		if (layer_depth() != 0) [[unlikely]]
+			save_umask();
+	}
+	// `cd`, `pushd`, `popd`, before the chdir.
+	void note_cwd_change() {
+		if (layer_depth() != 0) [[unlikely]]
+			save_cwd();
+	}
+	// `hash` with an operand or -r.
+	void note_command_hash_write() {
+		if (layer_depth() != 0) [[unlikely]]
+			save_command_hash();
+	}
+
 	// zsh's `typeset` attributes. Bits in a byte the variable had as padding,
 	// so a variable without one pays one byte test on a write and nothing on a
 	// read: a value is STORED as readers see it (case-converted, justified,
@@ -621,7 +716,16 @@ public:
 	// zsh's directory stack (#347): the entries BELOW the top, which is always
 	// the working directory itself, nearest first. `pushd`, `popd` and `dirs`
 	// are its only writers and readers; a cold path, so a vector of strings.
-	[[nodiscard]] lesh::tl::vector<lesh::tl::string>& directory_stack() noexcept { return _dir_stack; }
+	// The writable one is a write as far as a layer knows (#331): it saves the
+	// stack first.
+	[[nodiscard]] lesh::tl::vector<lesh::tl::string>& directory_stack() {
+		if (layer_depth() != 0) [[unlikely]]
+			save_directory_stack();
+		return _dir_stack;
+	}
+	[[nodiscard]] const lesh::tl::vector<lesh::tl::string>& directory_stack() const noexcept {
+		return _dir_stack;
+	}
 
 	// --- marking a name: export and readonly ----------------------------------
 	//
@@ -763,10 +867,12 @@ public:
 	//
 	// The argv forms take a NULL-terminated array, as a command's argv is.
 	void set_positional(char* const* argv) {
+		note_positional_write();
 		_positional.replace(argv_count(argv),
 		                    [argv](size_t i) { return std::string_view{argv[i]}; });
 	}
 	void set_positional(std::span<const std::string_view> args) {
+		note_positional_write();
 		_positional.replace(args.size(), [args](size_t i) { return args[i]; });
 	}
 	void push_positional(char* const* argv) {
@@ -783,6 +889,11 @@ public:
 	[[nodiscard]] size_t positional_depth() const noexcept { return _positional.depth(); }
 
 private:
+	// A layer saves the frame it opened in on the first write to it (#331).
+	void note_positional_write() {
+		if (layer_depth() != 0) [[unlikely]]
+			save_positional();
+	}
 	[[nodiscard]] static size_t argv_count(char* const* argv) noexcept {
 		size_t n = 0;
 		while (argv[n] != nullptr)
@@ -955,7 +1066,10 @@ public:
 
 	// POSIX: `shift n` discards the first n, and is an error if n exceeds $#.
 	// O(1): the frame's start moves and no byte does (#273, #350).
-	[[nodiscard]] bool shift_positional(size_t n) { return _positional.shift(n); }
+	[[nodiscard]] bool shift_positional(size_t n) {
+		note_positional_write();
+		return _positional.shift(n);
+	}
 
 	// The path to this shell's own executable, resolved once at startup.
 	//
@@ -2125,12 +2239,21 @@ private:
 	//
 	// The names are a byte stack beside the records (#350), pushed and popped
 	// with them, so a warm `local` of any length of name allocates nothing.
+	//
+	// A LAYER'S RECORDS (#331 phase 2) share the list, flagged `layer`: a COPY
+	// of the binding as it was before the layer's first write, where a
+	// `local`'s record holds the binding itself. A `local` scan and a call's
+	// return pass over them; leaving the layer puts them back.
 	struct shadowed {
 		uint32_t name_at = 0;     // where the name starts in _shadowed_names
 		uint32_t name_size = 0;
 		bool existed = false;     // false: the name had no binding to hide
 		bool had_extra = false;
-		variable saved;           // owns the hidden binding's Array slot, if any
+		bool layer = false;       // a layer's copy, not a `local`'s move
+		uint32_t prior_stamp = 0; // a layer's: what _layer_stamps held for the name
+		// A `local`'s owns the hidden binding's Array slot, if any. A layer's
+		// `array_slot` is instead one past its copy's index in _layer_arrays.
+		variable saved;
 		attribute_extra extra;
 	};
 	lesh::tl::vector<shadowed> _shadowed;
@@ -2139,6 +2262,13 @@ private:
 		return {_shadowed_names.data() + record.name_at, record.name_size};
 	}
 	lesh::tl::vector<uint32_t> _scope_marks;
+	// A record put back: by a call's return, or by a layer's leaving. Written
+	// through the raw table, since a restore is never a write a layer saves.
+	void put_back(shadowed& record, lesh::tl::vector<lesh::tl::small_string>& retied) noexcept;
+	// A call's return with layer records above its mark (#331): those move
+	// below the `local`s, to stay for the layer, and the `local`s are popped.
+	void set_aside_layer_records(uint32_t mark);
+	void resync_retied(const lesh::tl::vector<lesh::tl::small_string>& retied) noexcept;
 	lesh::tl::vector<declaration_operand> _declaration_operands;
 	// The hooks a write to `name` runs, for a binding that changed WITHOUT an
 	// assignment: `local` made it fresh, or a call's return put the caller's
@@ -2605,12 +2735,157 @@ private:
 	// instruction: in the middle of the class it cost the #322 loop 30-40
 	// instructions an iteration in address arithmetic. The table's own fields
 	// come before its inline storage, so they stay within reach.
-	lesh::tl::name_table<variable, 2> _vars;
+	//
+	// THE WRITE FUNNEL (#331 phase 2). The table behind one door whose
+	// non-const lookups - every one a write path takes - save the binding for
+	// the open layer first, so no writer can forget to. With no layer that is
+	// one test of a word ahead of the table's own fields; a const lookup, which
+	// is every read, pays nothing. A layer's restore goes around it (`raw`).
+	class variable_table {
+	public:
+		using table = lesh::tl::name_table<variable, 2>;
+		explicit variable_table(shell_state& owner) noexcept : _owner(owner) {}
+		variable_table(const variable_table&) = delete;
+		variable_table& operator=(const variable_table&) = delete;
+
+		[[nodiscard]] variable* find(std::string_view name) noexcept {
+			touch(name);
+			return _table.find(name);
+		}
+		[[nodiscard]] const variable* find(std::string_view name) const noexcept {
+			return _table.find(name);
+		}
+		template <typename... Args>
+		std::pair<variable*, bool> try_emplace(std::string_view name, Args&&... args) {
+			touch(name);
+			return _table.try_emplace(name, std::forward<Args>(args)...);
+		}
+		template <typename U>
+		variable& insert_or_assign(std::string_view name, U&& value) {
+			touch(name);
+			return _table.insert_or_assign(name, std::forward<U>(value));
+		}
+		// The lookup that handed `v` out already saved it.
+		void erase(variable* v) noexcept { _table.erase(v); }
+		// A write about to happen to `name` by a path that does not look it up
+		// first (`set_numeric_format`).
+		void touch(std::string_view name) {
+			if (_layers != 0) [[unlikely]]
+				_owner.save_binding(name);
+		}
+		[[nodiscard]] std::size_t size() const noexcept { return _table.size(); }
+		void reserve(std::size_t count) { _table.reserve(count); }
+		template <typename Visit>
+		void for_each(Visit&& visit) const {
+			_table.for_each(std::forward<Visit>(visit));
+		}
+		[[nodiscard]] table& raw() noexcept { return _table; }
+		[[nodiscard]] uint32_t layers() const noexcept { return _layers; }
+		// Zero while a layer's records are put back: a restore saves nothing.
+		void set_layers(uint32_t depth) noexcept { _layers = depth; }
+
+	private:
+		uint32_t _layers = 0;
+		shell_state& _owner;
+		table _table;
+	};
+	variable_table _vars{*this};
 
 	// AFTER the table, for the reason it is last: only a function's return
 	// with an EXIT trap of its own reads these. See take_function_exit_trap.
 	taken_exit_trap _taken_exit;
 	bool _exit_taken = false;
+
+	// --- the layer's own state (#331 phase 2), cold: only a layer reads it ------
+	//
+	// One frame per open layer. The lazily saved pieces are empty until their
+	// first write, so an empty layer's frame holds no heap; and the frames are
+	// reused from the vector's capacity, so a warm one allocates nothing.
+	struct layer_frame {
+		uint32_t undo_mark = 0;         // _shadowed's size at entry
+		uint32_t scope_depth = 0;       // _scope_marks's size at entry
+		uint32_t array_mark = 0;        // _layer_arrays's
+		uint32_t function_mark = 0;     // _layer_functions's
+		uint32_t alias_mark = 0;        // _layer_aliases's
+		size_t positional_depth = 0;    // the frame `set --` and `shift` write
+		option_state options;
+		uint32_t sticky = 0;
+		size_t getopts_offset = 0;
+		uint32_t optind_writes = 0;
+		uint32_t optind_one = 0;
+		std::optional<int> trap_entry_status;
+		int tty_fd = -1;
+		bool in_subshell = false;
+		bool forms_process_groups = false;
+		lesh::tl::string* captured_output = nullptr;
+		coprocess_fds coprocess;
+		unscoped must_fork = unscoped::none;
+		// The lazy ones: -1 or false until the first write in this layer.
+		int umask = -1;
+		int cwd_fd = -1;
+		bool cwd_tried = false;
+		bool positional_saved = false;
+		bool dir_stack_saved = false;
+		bool commands_saved = false;
+		bool ties_saved = false;
+		signal_state::saved_table traps;
+		lesh::tl::string positional;             // the arguments, back to back
+		lesh::tl::vector<uint32_t> positional_ends;
+		lesh::tl::vector<lesh::tl::string> dir_stack;
+		command_hash::saved commands;
+		lesh::tl::vector<tie_entry> ties;
+	};
+	lesh::tl::vector<layer_frame> _layers;
+	// THE ALREADY-SAVED TEST: a name maps to the depth of the innermost layer
+	// that saved it, and a record keeps what it mapped to before. A write saves
+	// only for the innermost layer: an outer one either saved the name before
+	// the inner one opened, or the name was unchanged between the two marks.
+	lesh::tl::name_table<uint32_t> _layer_stamps;
+	lesh::tl::name_table<uint32_t> _layer_function_stamps;
+	lesh::tl::name_table<uint32_t> _layer_alias_stamps;
+	// Array values the layer records copied, indexed from a record's slot.
+	lesh::tl::vector<array_storage> _layer_arrays;
+	struct saved_function {
+		lesh::tl::small_string name;
+		bool existed = false;
+		uint32_t prior_stamp = 0;
+		function_definition definition;
+	};
+	lesh::tl::vector<saved_function> _layer_functions;
+	struct saved_alias {
+		lesh::tl::small_string name;
+		bool existed = false;
+		bool global = false;
+		uint32_t prior_stamp = 0;
+		origin where{};
+		lesh::tl::string text;
+	};
+	lesh::tl::vector<saved_alias> _layer_aliases;
+
+	// The first-write saves, each for the innermost layer only.
+	void save_binding(std::string_view name);
+	void note_function_write(std::string_view name) {
+		if (layer_depth() != 0) [[unlikely]]
+			save_function(name);
+	}
+	void note_alias_write(std::string_view name) {
+		if (layer_depth() != 0) [[unlikely]]
+			save_alias(name);
+	}
+	void save_function(std::string_view name);
+	void save_alias(std::string_view name);
+	void save_umask();
+	void save_cwd();
+	void save_command_hash();
+	void save_positional();
+	void save_directory_stack();
+	void save_ties();
+	void save_traps();
+	void mark_unscoped(unscoped why) noexcept;
+	// A name's stamp put back as a record had it.
+	static void restamp(lesh::tl::name_table<uint32_t>& stamps, std::string_view name,
+	                    uint32_t prior) noexcept;
+	static void copy_array(const array_storage& from, array_storage& to);
 };
 
 } // namespace lesh::runtime

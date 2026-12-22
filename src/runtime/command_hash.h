@@ -41,6 +41,8 @@
 
 #include "leshtl/heap.h"
 #include "leshtl/name_table.h"
+#include "leshtl/string.h"
+#include "leshtl/vector.h"
 
 #include <climits>
 #include <cstdint>
@@ -156,6 +158,22 @@ public:
 	[[nodiscard]] bool empty(std::string_view path_value) const noexcept {
 		return _entries.empty() || path_value != _path.view();
 	}
+
+	// THE TABLE PUT ASIDE AND PUT BACK by a subshell that runs in this process
+	// (#331 phase 2): `hash -p`, `hash -d` and `hash -r` there, or a PATH it
+	// changed, must leave the parent's table as a forked child leaves it. Taken
+	// lazily, by the layer that first writes, so a layer that never does copies
+	// nothing. The entries keep their order and their hit counts.
+	struct saved {
+		tl::string path;
+		tl::string names;
+		tl::vector<std::uint32_t> name_ends;
+		tl::string paths;
+		tl::vector<std::uint32_t> path_ends;
+		tl::vector<std::uint32_t> hits;
+	};
+	void save(saved& out) const;
+	void restore(const saved& from);
 
 private:
 	// Empties the table when `path_value` is not the `$PATH` it was filled under.

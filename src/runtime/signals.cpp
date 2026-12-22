@@ -727,6 +727,40 @@ void signal_state::reset_for_subshell() {
 	g_pipe_caught = 0;
 }
 
+void signal_state::reset_handlers_in_table() noexcept {
+	// The same entries reset_for_subshell reverts - EXIT through the last
+	// signal, ZERR left alone - and nothing it does to the process.
+	for (int i = 0; i < kMaxSignal; ++i)
+		if (_entries[i].how == disposition::handler)
+			_entries[i].how = disposition::default_action;
+}
+
+void signal_state::restore(saved_table& saved) {
+	tl::vector<entry>& was = saved._entries;
+	for (int i = 1; i < kMaxSignal; ++i) {
+		const bool moved = _entries[i].how != was[i].how;
+		const bool stands = was[i].inherited_ignore_stands;
+		_entries[i] = std::move(was[i]);
+		if (!moved)
+			continue;
+		if (stands && _entries[i].how == disposition::default_action) {
+			// The ignore this process was given is what the kernel held before the
+			// layer; install() would put the default action there instead.
+			struct sigaction sa{};
+			sa.sa_handler = SIG_IGN;
+			sigemptyset(&sa.sa_mask);
+			(void)::sigaction(i, &sa, nullptr);
+			continue;
+		}
+		install(i);
+		_entries[i].inherited_ignore_stands = stands;
+	}
+	_entries[kExitTrap] = std::move(was[kExitTrap]);
+	for (int i = kMaxSignal; i < kTrapConditions; ++i)
+		_entries[i] = std::move(was[i]);
+	was.clear();
+}
+
 void signal_state::ignore_interrupts_for_async() {
 	set_ignore(SIGINT);
 	set_ignore(SIGQUIT);

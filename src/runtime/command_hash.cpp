@@ -62,4 +62,27 @@ bool command_hash::forget(std::string_view name, std::string_view path_value) {
 	return _entries.erase(name);
 }
 
+void command_hash::save(saved& out) const {
+	out.path.assign(_path.view());
+	_entries.for_each([&](std::string_view name, const entry& one) {
+		out.names.append(name);
+		out.name_ends.push_back(static_cast<std::uint32_t>(out.names.size()));
+		out.paths.append(one.path.view());
+		out.path_ends.push_back(static_cast<std::uint32_t>(out.paths.size()));
+		out.hits.push_back(one.hits);
+	});
+}
+
+void command_hash::restore(const saved& from) {
+	_entries.clear();
+	_path.assign(from.path.view());
+	for (std::size_t i = 0; i < from.hits.size(); ++i) {
+		const std::uint32_t nb = i == 0 ? 0 : from.name_ends[i - 1];
+		const std::uint32_t pb = i == 0 ? 0 : from.path_ends[i - 1];
+		entry& made = *_entries.try_emplace(from.names.view().substr(nb, from.name_ends[i] - nb)).first;
+		made.path.assign(from.paths.view().substr(pb, from.path_ends[i] - pb));
+		made.hits = from.hits[i];
+	}
+}
+
 } // namespace lesh::runtime

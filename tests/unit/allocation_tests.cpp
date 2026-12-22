@@ -402,6 +402,44 @@ TEST_F(AllocationTest, AWarmLocalOfAFreshNameAllocatesNothing) {
 	EXPECT_FALSE(state.lookup("loop_local", gone));
 }
 
+// #331 phase 2: the layer a `$( )` will run in costs nothing to open and
+// close, and a write of a short value inside one copies into warm stacks.
+TEST_F(AllocationTest, AWarmEmptyLayerAllocatesNothing) {
+	runtime::shell_state state;
+	(void)state.set("kept", "1");
+	const auto layer = [&state] {
+		ASSERT_TRUE(state.enter_layer());
+		(void)state.leave_layer();
+	};
+	layer();
+	const size_t counted = mallocs_during([&] {
+		for (int i = 0; i < 1000; ++i)
+			layer();
+	});
+	EXPECT_EQ(counted, 0u) << "entering and leaving an empty layer reached the heap";
+}
+
+TEST_F(AllocationTest, AWarmLayerWriteOfAShortValueAllocatesNothing) {
+	runtime::shell_state state;
+	(void)state.set("kept", "parent");
+	const auto layer = [&state] {
+		ASSERT_TRUE(state.enter_layer());
+		(void)state.set("kept", "child");
+		(void)state.set("fresh_in_layer", "1");
+		(void)state.leave_layer();
+	};
+	layer();
+	const size_t counted = mallocs_during([&] {
+		for (int i = 0; i < 1000; ++i)
+			layer();
+	});
+	EXPECT_EQ(counted, 0u) << "a warm layer's save-on-first-write reached the heap";
+	std::string_view v;
+	ASSERT_TRUE(state.lookup("kept", v));
+	EXPECT_EQ(v, "parent");
+	EXPECT_FALSE(state.lookup("fresh_in_layer", v));
+}
+
 TEST_F(AllocationTest, AWarmPrefixOverlayAllocatesNothing) {
 	runtime::shell_state state;
 	export_many(state, 64);
