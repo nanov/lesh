@@ -30,6 +30,7 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <poll.h>
 #include <spawn.h>
 
 namespace lesh::runtime {
@@ -630,11 +631,13 @@ bool tree_walking_executor::save_fd(int fd, tl::arena_array<saved_fd>* restore) 
 	// aside while the redirection holds, so `echo x >&2` and `{ ...; } >f`
 	// write where they say. Pushed BEFORE the fd's own entry, so the restore,
 	// which runs backwards, puts the fd back first and the sink after it.
+	bool stood_aside = false;
 	if (fd == STDOUT_FILENO && _capture_layers != 0) [[unlikely]] {
 		if (tl::string* const sink = _state.captured_output(); sink != nullptr) {
-			_suspended_sinks.push_back(sink);
+			_suspended_sinks.push_back({sink, -1});
 			_state.set_captured_output(nullptr);
 			restore->push({saved_fd::sink, 0});
+			stood_aside = true;
 		}
 	}
 	// EBADF is not a failure: it is the answer. The fd was CLOSED, so putting
@@ -650,6 +653,9 @@ bool tree_walking_executor::save_fd(int fd, tl::arena_array<saved_fd>* restore) 
 		report("%d: %s", fd, std::strerror(errno));
 		return false;
 	}
+	// The copy a lazy fork's child points at its pipe (become_layer_child).
+	if (stood_aside) [[unlikely]]
+		_suspended_sinks.back().copy = copy;
 	restore->push({fd, copy, (flags & FD_CLOEXEC) != 0});
 	return true;
 }
@@ -1354,6 +1360,12 @@ bool tree_walking_executor::apply_redirections(const tree& t, node_index command
 	}
 	if (first == self.children_count)
 		return true;
+	// A copy of fd 1, or a path to it, reached the capture pipe from a forked
+	// body; in a layer it would reach the shell's own stdout (#331 phase 4).
+	if (lazy_layer() && _state.captured_output() != nullptr &&
+	    redirections_reach_stdout(t, command) && fork_out_of_layer(shell_state::unscoped::output))
+		[[unlikely]]
+		return false;
 	redirect_walk walk{_pool, _state.opts().on(zsh_opt::opt::multios)};
 	// A pipeline stage's own pipes are targets of its own redirections.
 	if (walk.multios && command == _stage_command && &t == _stage_tree) [[unlikely]] {
@@ -1880,6 +1892,9 @@ bool tree_walking_executor::push_null_command(const tree& t, node_index n,
 // run_simple_command see it, and what lets a LATER assignment's substitution
 // still win over it, the way #50 already lets a later one win inside a stage.
 int tree_walking_executor::run_redirections_only(const tree& t, node_index n) {
+	// Its helper is a child of the shell (#331 phase 4).
+	if (lazy_layer() && fork_out_of_layer(shell_state::unscoped::process)) [[unlikely]]
+		return 0;
 	int result_pipe[2];
 	if (pipe(result_pipe) == -1) {
 		report("pipe: %s", std::strerror(errno));
@@ -2024,7 +2039,7 @@ void tree_walking_executor::restore_fd_entries(std::span<const saved_fd> saved) 
 			continue;
 		}
 		if (entry.original == saved_fd::sink) [[unlikely]] {
-			_state.set_captured_output(_suspended_sinks.back());
+			_state.set_captured_output(_suspended_sinks.back().sink);
 			_suspended_sinks.pop_back();
 			continue;
 		}
@@ -2077,6 +2092,8 @@ bool tree_walking_executor::enter_layer(layer_entry& entry, subshell_role role) 
 	// A forked child clears it for its own EXIT trap; so does the layer, and
 	// puts the parent's back at the boundary.
 	entry.exit_trap_ran = std::exchange(_exit_trap_ran, false);
+	entry.suspended = _suspended_sinks.size();
+	_layer_stack.push_back(&entry);
 	return true;
 }
 
@@ -2096,11 +2113,33 @@ int tree_walking_executor::leave_layer(const layer_entry& entry, int status) {
 	};
 	contain();
 	// The EXIT trap the BODY set: the table was reset at entry, so a handler
-	// on EXIT now is the layer's own.
+	// on EXIT now is the layer's own. A body a lazy fork abandoned has its
+	// trap run by the child.
 	int from_trap = 0;
-	if (run_exit_trap(from_trap))
+	if (!_layer_forked && run_exit_trap(from_trap))
 		status = from_trap;
 	contain();
+	// THE LAZY FORK'S CHILD ENDS HERE (#331 phase 4): this boundary is the
+	// `_exit` it stands for, with the status the layer would have had - its
+	// EXIT trap run just above, even when the fork happened inside it.
+	if (&entry == _layer_child) [[unlikely]] {
+		std::fflush(nullptr);
+		finish_orphan_writers();
+		// Tell the parent this is the end, so it does not wait on the pipe
+		// for jobs the body left running (fork_out_of_layer).
+		if (_layer_lifeline >= 0) {
+			const char leaving = 'x';
+			(void)::write(_layer_lifeline, &leaving, 1);
+		}
+		_exit(status & 0xFF);
+	}
+	// Its parent takes the child's status, whatever the abandoned body said.
+	if (_layer_forked) [[unlikely]] {
+		_layer_forked = false;
+		status = _layer_fork_status;
+	}
+	LESH_ASSERT(!_layer_stack.empty() && _layer_stack.back() == &entry);
+	_layer_stack.pop_back();
 	_exit_trap_ran = entry.exit_trap_ran;
 	_input_ended = entry.input_ended;
 	_expansion_error = entry.expansion_error;
@@ -2130,6 +2169,225 @@ int tree_walking_executor::leave_layer(const layer_entry& entry, int status) {
 	_status_tested = false;
 	_state.set_last_status(status & 0xFF);
 	return status & 0xFF;
+}
+
+// THE LAZY FORK (#331 phase 4; ksh93's sh_subfork, the idea and not the code).
+// The body met something the layer cannot undo or carry - an external command,
+// a pipeline, a job, `ulimit`, a trap on a real signal, a builtin that writes
+// fd 1 itself, an extension builtin, a directory it cannot hold - and the
+// shell forks right here, from whatever depth of calls, loops and `eval`s the
+// body is at.
+//
+// THE CHILD goes on from this point as the subshell the layer stood for: every
+// layer's records are dropped without being put back (the state it holds IS
+// the subshell's), the kernel's signals are made what the trap table says, and
+// what the layer's string was collecting now goes down a pipe on fd 1 - the
+// live sink, and every sink a redirection stood aside, whose saved copy of fd 1
+// becomes the pipe. It runs to the layer's boundary and `_exit`s there
+// (leave_layer). Fork from the execution fiber is what every fork site already
+// does: the child carries the calling stack and never returns to the
+// scheduler, which enter_subshell's noop cooperation already makes so.
+//
+// THE PARENT reads the child's output to the end, into the same string the
+// body was writing - so what the body printed before the fork comes first -
+// reaps it, and then abandons the body: `_exit_requested` carries it out of
+// every list, loop, function and `eval` up to the boundary, and
+// `_layer_forked` stops what would otherwise run on the way (an always block,
+// a function's EXIT trap, ZERR, the layer's own EXIT trap). The boundary then
+// leaves the layer as always, putting every piece of state back, and reports
+// the child's status.
+bool tree_walking_executor::fork_out_of_layer(shell_state::unscoped why) {
+	(void)why;
+	if (!lazy_layer())
+		return false;
+	layer_entry& entry = *_layer_stack.back();
+	// `ends` carries the output; `life` only says when the child is gone. Its
+	// write end is the child's alone: close-on-exec, and closed in every
+	// subshell the child forks (hold_parent_fd), so a background job the body
+	// started keeps `ends` open, as it kept a forked `$( )`'s pipe, but not
+	// `life`. Without it the parent would wait for that job before going on.
+	int ends[2] = {-1, -1};
+	int life[2] = {-1, -1};
+	const auto close_all = [&] {
+		for (int* fd : {&ends[0], &ends[1], &life[0], &life[1]})
+			if (*fd >= 0) {
+				::close(*fd);
+				*fd = -1;
+			}
+	};
+	if (entry.sink != nullptr && (::pipe(ends) == -1 || ::pipe(life) == -1)) {
+		report("pipe: %s", std::strerror(errno));
+		close_all();
+		_layer_fork_status = 1;
+		_layer_forked = _exit_requested = true;
+		return true;
+	}
+	// None of them is anything a command run later should inherit, and all sit
+	// at 10 or above, where a script's own `2>&6` cannot name them: the read
+	// end can outlive the fork in the parent, the lifeline lives in the child.
+	for (int* fd : {&ends[0], &ends[1], &life[0], &life[1]}) {
+		if (*fd < 0)
+			continue;
+		const int high = ::fcntl(*fd, F_DUPFD_CLOEXEC, 10);
+		if (high >= 0) {
+			::close(*fd);
+			*fd = high;
+		} else {
+			(void)::fcntl(*fd, F_SETFD, FD_CLOEXEC);
+		}
+	}
+	flush_command_streams();
+	std::fflush(nullptr);
+	const pid_t pid = ::fork();
+	if (pid == -1) {
+		report("fork: %s", std::strerror(errno));
+		close_all();
+		_layer_fork_status = 1;
+		_layer_forked = _exit_requested = true;
+		return true;
+	}
+	if (pid == 0) {
+		if (ends[0] >= 0) {
+			::close(ends[0]);
+			::close(life[0]);
+		}
+		become_layer_child(entry, ends[1]);
+		if (life[1] >= 0)
+			_state.hold_parent_fd(life[1]);
+		_layer_lifeline = life[1];
+		return false;
+	}
+	++_forked_out_of_layer;
+	int wait_status = 0;
+	if (ends[0] < 0) {
+		(void)reap(pid, 0, &wait_status);
+	} else {
+		::close(ends[1]);
+		::close(life[1]);
+		// Read until the output ends, or until the child is gone and only its
+		// jobs hold the pipe. `life` closes at the child's exit - or at its
+		// exec, when its last command replaced it, and then the output's end
+		// or the reap says when.
+		bool reaped = false;
+		char buffer[4096];
+		pollfd watched[2] = {{ends[0], POLLIN, 0}, {life[0], POLLIN, 0}};
+		for (;;) {
+			const int ready = ::poll(watched, watched[1].fd >= 0 ? 2 : 1, -1);
+			if (ready < 0 && errno != EINTR)
+				break;
+			if (ready <= 0)
+				continue;
+			// What the child wrote before it said it was leaving comes first.
+			if (watched[0].revents != 0) {
+				const ssize_t got = ::read(ends[0], buffer, sizeof(buffer));
+				if (got < 0 && errno == EINTR)
+					continue;
+				if (got <= 0)
+					break;
+				entry.sink->append(std::string_view{buffer, static_cast<size_t>(got)});
+				continue;
+			}
+			if (watched[1].fd >= 0 && watched[1].revents != 0) {
+				char said = 0;
+				const ssize_t got = ::read(life[0], &said, 1);
+				if (got < 0 && errno == EINTR)
+					continue;
+				::close(life[0]);
+				life[0] = -1;
+				watched[1].fd = -1;
+				// The child reached its boundary and is about to `_exit`: what
+				// still comes down the pipe is its jobs', read when the `$( )`
+				// ends. A lifeline closed with nothing said is an exec, or a
+				// death: the output's end says when.
+				if (got == 1) {
+					(void)reap(pid, 0, &wait_status);
+					reaped = true;
+					break;
+				}
+			}
+		}
+		if (life[0] >= 0)
+			::close(life[0]);
+		if (reaped)
+			_pending_captures.push_back({ends[0], entry.sink});
+		else
+			::close(ends[0]);
+		if (!reaped)
+			(void)reap(pid, 0, &wait_status);
+	}
+	_layer_fork_status = status_from_wait(wait_status);
+	_layer_forked = _exit_requested = true;
+	_state.set_last_status(_layer_fork_status);
+	return true;
+}
+
+void tree_walking_executor::become_layer_child(layer_entry& entry, int write_end) noexcept {
+	_state.become_layer_child();
+	// In the shell's own process group, as a forked `$( )` is (#237).
+	_state.set_forms_process_groups(false);
+	drop_unhanded_process_subs();
+	if (write_end >= 0) {
+		tl::string* const sink = entry.sink;
+		if (_state.captured_output() == sink) {
+			(void)::dup2(write_end, STDOUT_FILENO);
+			_state.set_captured_output(nullptr);
+		}
+		// A redirection the body is inside stood the sink aside; its restore
+		// puts its copy back on fd 1 and the sink after it. The copy becomes
+		// the pipe, and the sink "fd 1".
+		for (size_t i = entry.suspended; i < _suspended_sinks.size(); ++i) {
+			suspended_sink& aside = _suspended_sinks[i];
+			if (aside.sink != sink)
+				continue;
+			if (aside.copy >= 0) {
+				(void)::dup2(write_end, aside.copy);
+				(void)::fcntl(aside.copy, F_SETFD, FD_CLOEXEC);
+			}
+			aside.sink = nullptr;
+		}
+		if (write_end != STDOUT_FILENO)
+			::close(write_end);
+	}
+	forget_layers_in_child();
+	_layer_child = &entry;
+}
+
+void tree_walking_executor::drain_pending_captures(const tl::string* sink) noexcept {
+	size_t kept = 0;
+	for (const pending_capture& pending : _pending_captures) {
+		if (pending.sink != sink) {
+			_pending_captures[kept++] = pending;
+			continue;
+		}
+		char buffer[4096];
+		for (;;) {
+			const ssize_t got = ::read(pending.fd, buffer, sizeof(buffer));
+			if (got < 0 && errno == EINTR)
+				continue;
+			if (got <= 0)
+				break;
+			pending.sink->append(std::string_view{buffer, static_cast<size_t>(got)});
+		}
+		::close(pending.fd);
+	}
+	_pending_captures.resize(kept);
+}
+
+void tree_walking_executor::forget_layers_in_child() noexcept {
+	_state.forget_layers();
+	// The parent's reads of earlier children's pipes.
+	for (const pending_capture& pending : _pending_captures)
+		::close(pending.fd);
+	_pending_captures.clear();
+	_layer_lifeline = -1;
+	// `exec`'s saved descriptors are put back by nobody now.
+	for (const saved_fd& held : _layer_fds)
+		if (held.original >= 0 && held.saved >= 0)
+			::close(held.saved);
+	_layer_fds.clear();
+	_layer_stack.clear();
+	_capture_layers = 0;
+	_layer_forked = false;
 }
 
 bool tree_walking_executor::save_fd_for_layer(int fd) {
@@ -2768,6 +3026,9 @@ int tree_walking_executor::run_command_list(const tree& t, node_index list,
 }
 
 [[gnu::cold, gnu::noinline]] bool tree_walking_executor::command_failed(int status) {
+	// A body a lazy fork abandoned fails nothing: its child decides (#331).
+	if (_layer_forked) [[unlikely]]
+		return true;
 	// zsh's ZERR, bash's ERR: where errexit would look, whatever errexit says,
 	// and before it. Not from inside its own body.
 	uint8_t done = 0;
@@ -2856,8 +3117,9 @@ int tree_walking_executor::run_command_list(const tree& t, node_index list,
 	if (!_state.take_function_exit_trap(taken))
 		return;
 	// `exit` runs it on the way out of each call; errexit runs only the one of
-	// the call it fired in, as zsh's does.
-	if (_exit_requested && !_exit_called && _errexit_depth != _function_depth + 1) {
+	// the call it fired in, as zsh's does. A lazy fork's abandoned body runs
+	// none: its child does (#331 phase 4).
+	if (_layer_forked || (_exit_requested && !_exit_called && _errexit_depth != _function_depth + 1)) {
 		if (taken.function && taken.definition.last_reference())
 			_state.forget_source(taken.definition.tree->source());
 		return;
@@ -3629,6 +3891,9 @@ bool read_select_line(tl::string& line) {
 	if (self.children_count < 2)
 		return self.children_count == 0 ? 0 : run_node(t, t.child_of(self, 0));
 	const int status = run_node(t, t.child_of(self, 0));
+	// The always list of a body a lazy fork abandoned is its child's (#331).
+	if (_layer_forked) [[unlikely]]
+		return status;
 	const bool exiting = _exit_requested;
 	const bool aborting = _aborting;
 	const bool called_exit = _exit_called;
@@ -4883,6 +5148,9 @@ void stdin_from_dev_null() noexcept {
 // is zero regardless of what the command eventually does.
 int tree_walking_executor::run_async(const tree& t, node_index n) {
 	if (t[n].children_count == 0)
+		return 0;
+	// A job's output is the capture's and its pid the subshell's (#331 phase 4).
+	if (lazy_layer() && fork_out_of_layer(shell_state::unscoped::process)) [[unlikely]]
 		return 0;
 	// `a | b &` forks its stages from HERE (#307), as dash does: a subshell
 	// between the shell and the pipeline would be `$!`, and `kill $!` would
@@ -7152,6 +7420,14 @@ void tree_walking_executor::trace_command(const tl::arena_array<std::string_view
                                     bool demoted) {
 	const bool fatal = !demoted && !_state.interactive();
 
+	// `exec cmd` inside a layered `$( )` (#331 phase 4): the body forks
+	// before the redirections, and the child replaces itself. `exec` with
+	// redirections alone stays in the layer, which keeps them to its boundary.
+	if (lazy_layer() && argv[1] != nullptr &&
+	    !(std::string_view{argv[1]} == "--" && argv[2] == nullptr) &&
+	    fork_out_of_layer(shell_state::unscoped::exec_command)) [[unlikely]]
+		return 0;
+
 	// Flush BEFORE redirecting. A builtin writes through stdio, so bytes queued
 	// earlier still sit in the FILE* buffer and would otherwise land in the file
 	// `exec` has just opened - the same trap the builtin path documents.
@@ -7225,9 +7501,10 @@ void tree_walking_executor::trace_command(const tl::arena_array<std::string_view
 		return refused ? assignment_error() : 0;
 	}
 
-	// A command REPLACES THE PROCESS, and a layer is not one (#331): ksh93 runs
-	// it as a child and ends the subshell there, phase 4's business.
-	_state.note_unscoped(shell_state::unscoped::exec_command);
+	// A command REPLACES THE PROCESS, and a layer is not one (#331). A lazy
+	// layer forked above; run_in_layer's only records it.
+	if (_state.note_unscoped(shell_state::unscoped::exec_command))
+		return 0;
 
 	// Drop `exec` and any `--` by shifting the rest down; the arena owns the
 	// strings and the trailing nullptr moves with them.
@@ -7648,6 +7925,17 @@ bool tree_walking_executor::search_path_for(std::string_view name, bool standard
 	// compares of the name on every command that is none of them. The caller
 	// has already asked whether it is one at all.
 	const executor_builtin which = builtin.in_executor;
+	// Inside a layered `$( )` (#331 phase 4): `eval`, `.`, `functions` and
+	// `emulate` run in the layer and their commands are asked one by one;
+	// `exec` decides for itself; the rest - `wait` for the parent's jobs,
+	// `command -v` and `fc` writing fd 1 directly, `autoload` - fork here.
+	if (lazy_layer() && which != executor_builtin::exec && which != executor_builtin::eval &&
+	    which != executor_builtin::dot && which != executor_builtin::functions &&
+	    which != executor_builtin::emulate && fork_out_of_layer(shell_state::unscoped::output))
+		[[unlikely]] {
+		status = 0;
+		return true;
+	}
 
 	// `exec` replaces this process, so no table of functions could hold it. Until it
 	// landed it was classified with no handler anywhere, so try_run_builtin found
@@ -8178,6 +8466,11 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 	// child's directory and exit, achieving nothing. So dispatch happens before
 	// the fork, not after.
 	if (builtin.kind != builtin_kind::none) {
+		// Inside a layered `$( )`, one whose effects or output the layer cannot
+		// carry is where the body forks (#331 phase 4).
+		if (lazy_layer() && !builtin_fits_layer(builtin, argv.data()) &&
+		    fork_out_of_layer(shell_state::unscoped::output)) [[unlikely]]
+			return 0;
 		// A builtin runs in THIS process, so its redirections must be undone
 		// afterwards or they would leak into the shell's own fds. dash does the
 		// same save-and-restore; the alternative is forking, which would defeat
@@ -8299,6 +8592,12 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 		return result.status;
 	}
 
+	// AN EXTERNAL COMMAND INSIDE A LAYERED `$( )` is where its body forks
+	// (#331 phase 4): the command needs a process, and its fd 1 must be the
+	// capture. The child goes on from here and, when this is the body's last
+	// command, becomes it.
+	if (lazy_layer() && fork_out_of_layer(shell_state::unscoped::process)) [[unlikely]]
+		return 0;
 	// The prefix values are expanded HERE, in the shell that read the command, and
 	// not in the child that will be replaced by it. POSIX 2.9.1 performs every
 	// expansion before the command runs, and the child had no command runner to
@@ -8808,6 +9107,8 @@ int tree_walking_executor::run_pipeline_without_fork(const tree& t, node_index n
 		if (s.pure) {
 			const bool to_stdout = is_last && capture == nullptr;
 			_capture_text.clear();
+			// A layered `$( )` around this one has its own sink, put back after.
+			tl::string* const outer = _state.captured_output();
 			if (!to_stdout)
 				_state.set_captured_output(&_capture_text);
 			builtin_result result{};
@@ -8815,7 +9116,7 @@ int tree_walking_executor::run_pipeline_without_fork(const tree& t, node_index n
 				report("%s: not implemented", argv[0]);
 				result.status = 127;
 			}
-			_state.set_captured_output(nullptr);
+			_state.set_captured_output(outer);
 			if (to_stdout)
 				std::fflush(nullptr);
 			// The builtin never reads: what an earlier stage writes now meets a
@@ -8960,6 +9261,12 @@ int tree_walking_executor::run_pipeline_without_fork(const tree& t, node_index n
 }
 
 int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool background) {
+	// Stages are processes, and the last one's fd 1 is the capture (#331
+	// phase 4): a layered body forks here. One unwrapped command is no
+	// pipeline.
+	if (t[n].children_count > 1 && lazy_layer() &&
+	    fork_out_of_layer(shell_state::unscoped::process)) [[unlikely]]
+		return 0;
 	const node& self = t[n];
 	LESH_ASSERT(self.children_count >= 2);
 	// Externals and pure builtins only: no fork at all (never-fork phase 1).
@@ -9663,476 +9970,81 @@ bool tree_walking_executor::capture_by_spawn(tl::arena_array<char*>& argv,
 	return true;
 }
 
-// --- the layered `$( )` (#331 phase 3) ---------------------------------------
+// --- the layered `$( )` (#331 phases 3 and 4) -------------------------------
 
 namespace {
 
-// WHAT A `$( )` BODY MAY DO TO RUN IN A LAYER, decided from the tree before
-// anything runs. Phase 3 takes the bodies that never need a process: shell
-// constructs and a short list of builtins whose every effect the layer saves
-// and puts back (shell_state::enter_layer) and whose standard output goes
-// through output_sink. Anything else - an external, a function, `eval`, `.`,
-// `exec`, a pipeline, a job, a process substitution, a builtin that writes
-// stdout directly or touches state the layer cannot take back - keeps the
-// lane it had, so the layer never has to fork partway (phase 4's lazy fork):
-// nothing accepted here can mark it `unscoped`, and capture_in_layer asserts
-// that in debug.
-//
-// The test is on the TEXT the parse saw. What a word expands to at run time
-// cannot change which command runs: a command name must be a literal word, an
-// operand that could turn into an option of a builtin that has a dangerous
-// one (`print -s`, `set -x`) must be literal, and an fd a redirection copies
-// must be a literal number.
-class layer_scan {
-public:
-	layer_scan(const shell_state& state, const tree& t, std::string_view code) noexcept
-		: _state(state), _t(t), _code(code) {}
-
-	bool fits(node_index n, bool stdin_held) {
-		const node& self = _t[n];
+// THE FIRST COMMAND THE BODY RUNS, when the text says it is a process: an
+// external command named literally, a pipeline of several stages, or a job.
+// A layer would fork out at once there (#331 phase 4) and save nothing over
+// the forked lane, so such a body keeps that lane. Anything else - a
+// builtin, a function, a compound command, a word that is not literal -
+// starts in the layer and forks only if and where it must.
+bool starts_with_a_process(const shell_state& state, const tree& t) noexcept {
+	node_index n = t.root();
+	while (n != syntax::no_node) {
+		const node& self = t[n];
 		switch (self.kind) {
 			case node_kind::program:
 			case node_kind::compound_list:
 			case node_kind::and_or:
 			case node_kind::negation:
-			case node_kind::if_clause:
-			case node_kind::while_loop:
-			case node_kind::until_loop:
-			case node_kind::case_clause:
-			case node_kind::case_item:
-			case node_kind::for_arith:
-			case node_kind::repeat_loop:
-			case node_kind::conditional:
-			case node_kind::cond_not:
-			case node_kind::cond_and:
-			case node_kind::cond_or:
-				return children_fit(self, stdin_held);
-			case node_kind::cond_unary:
-			case node_kind::cond_binary:
-				// `[[ -t 1 ]]` and `[[ -p /dev/stdout ]]` ask about fd 1, which a
-				// forked body had as the pipe.
-				if (self.kind == node_kind::cond_unary &&
-				    static_cast<syntax::cond_op>(self.aux) == syntax::cond_op::terminal)
+				if (self.children_count == 0)
 					return false;
-				for (uint32_t i = 0; i < self.children_count; ++i)
-					if (names_a_device(_t.text_of(_t[_t.child_of(self, i)])))
-						return false;
-				return children_fit(self, stdin_held);
-			case node_kind::arith_command:
-				return true;
-			case node_kind::for_loop:
-				// `select` reads the shell's stdin and draws a menu.
-				return (self.aux & syntax::for_select) == 0 && children_fit(self, stdin_held);
+				n = t.child_of(self, 0);
+				continue;
 			case node_kind::pipeline:
-				// The parser leaves one command unwrapped; a stage beside another
-				// is a pipeline lane's, not this one's.
-				return self.children_count == 1 && children_fit(self, stdin_held);
-			case node_kind::subshell:
-				++_subshells;
-				return children_fit(self, stdin_held);
-			case node_kind::brace_group: {
-				// The only compound command that carries redirections: the parser
-				// wraps any other one that has them in a brace group.
-				uint64_t fds = 0;
-				bool held = stdin_held;
-				for (uint32_t i = 0; i < self.children_count; ++i) {
-					const node& child = _t[_t.child_of(self, i)];
-					if ((child.kind == node_kind::redirect || child.kind == node_kind::here_doc) &&
-					    !redirect_fits(child, fds, held))
-						return false;
-				}
-				for (uint32_t i = 0; i < self.children_count; ++i) {
-					const node_index child = _t.child_of(self, i);
-					const node_kind kind = _t[child].kind;
-					if (kind != node_kind::redirect && kind != node_kind::here_doc &&
-					    !fits(child, held))
-						return false;
-				}
-				return true;
-			}
-			case node_kind::word:
-				return word_fits(self);
-			case node_kind::simple_command:
-				return command_fits(self, stdin_held);
-			default:
-				// A function definition, `&`, `coproc`, `time`, an always block:
-				// phase 4 and later, or the jobs track.
-				return false;
-		}
-	}
-
-	[[nodiscard]] uint32_t depth() const noexcept { return _subshells + _action_depth; }
-	[[nodiscard]] bool uses_cd() const noexcept { return _uses_cd; }
-
-private:
-	static bool names_a_device(std::string_view text) noexcept {
-		return text.find("/dev/") != std::string_view::npos ||
-		       text.find("/proc/") != std::string_view::npos;
-	}
-
-	bool children_fit(const node& self, bool stdin_held) {
-		for (uint32_t i = 0; i < self.children_count; ++i)
-			if (!fits(_t.child_of(self, i), stdin_held))
-				return false;
-		return true;
-	}
-
-	// Every word the body expands. A command substitution inside it is checked
-	// by body_fits_layer against the parse's own record of the interiors; what
-	// that record cannot see is refused here: a word an alias body supplied
-	// (its bytes are not in the input) holding one, a process substitution,
-	// and zsh's `(e)` parameter flag, which runs the value as code.
-	bool word_fits(const node& w) const {
-		const token& first = _t.token_at(w.first_token);
-		if ((first.flags & syntax::flag_process_sub) != 0)
-			return false;
-		if ((first.flags & syntax::flag_literal) != 0)
-			return true;
-		const std::string_view text = _t.text_of(w);
-		for (size_t at = text.find("${("); at != std::string_view::npos; at = text.find("${(", at + 3)) {
-			const size_t close = text.find(')', at + 3);
-			if (text.substr(at + 3, close == std::string_view::npos ? close : close - at - 3)
-			        .find('e') != std::string_view::npos)
-				return false;
-		}
-		if (first.offset >= _code.size() &&
-		    (text.find("$(") != std::string_view::npos || text.find('`') != std::string_view::npos))
-			return false;
-		return true;
-	}
-
-	static constexpr uint32_t kDefaultFd = 0xFFFFFFFFu;
-
-	// A redirection the builtin's own save and restore can carry, with fd 1's
-	// sink standing aside for it (saved_fd::sink). Refused: `{name}>`, which
-	// keeps a descriptor; a copy FROM fd 1, which in a forked body was the
-	// capture pipe and here is the shell's stdout; a copy from an fd the text
-	// does not name; a second target for one fd, which multios would hand a
-	// forked writer; and a process substitution as the operand.
-	bool redirect_fits(const node& r, uint64_t& fds, bool& stdin_held) const {
-		uint32_t fd = 0;
-		token_kind op = token_kind::tless;
-		if (r.kind == node_kind::here_doc) {
-			fd = _t.here_doc_at(r.aux).fd;
-		} else {
-			for (uint32_t i = 0; i < r.children_count; ++i)
-				if (!word_fits(_t[_t.child_of(r, i)]))
-					return false;
-			// `> /dev/stdout` and `> /dev/fd/1` reached the capture pipe from a
-			// forked body; from here they would reach the shell's stdout.
-			const std::string_view target = _t.text_of_token(_t.token_at(r.last_token));
-			if (names_a_device(target) && target != "/dev/null")
-				return false;
-			op = syntax::redirect_operator(_t, r).kind;
-			if (op == token_kind::pipe_amp)
-				return false;
-			fd = r.aux == kDefaultFd ? static_cast<uint32_t>(default_fd_for(op)) : r.aux;
-		}
-		if (fd >= 64)
-			return false;
-		const uint64_t bit = uint64_t{1} << fd;
-		if ((fds & bit) != 0)
-			return false;
-		fds |= bit;
-		switch (op) {
-			case token_kind::tless:
-				if (fd == 0)
-					stdin_held = true;
-				return true;
-			case token_kind::less:
-			case token_kind::great:
-			case token_kind::dgreat:
-			case token_kind::clobber:
-			case token_kind::less_great:
-			case token_kind::amp_great:
-			case token_kind::amp_dgreat:
-			case token_kind::dgreat_clobber:
-			case token_kind::amp_clobber:
-			case token_kind::amp_dgreat_clobber:
-				return true;
-			case token_kind::great_and:
-			case token_kind::less_and: {
-				const token& word = _t.token_at(r.last_token);
-				if ((word.flags & syntax::flag_literal) == 0)
-					return false;
-				const std::string_view target = _t.text_of_token(word);
-				if (target == "-")
+				if (self.children_count != 1)
 					return true;
-				bool digits = !target.empty();
-				for (const char c : target)
-					digits = digits && c >= '0' && c <= '9';
-				if (digits)
-					return target != "1";
-				// zsh's `>& file`, both outputs to a file; `<& file` is nothing
-				// this list needs, and `>&p` is the coprocess.
-				return op == token_kind::great_and && target != "p" &&
-				       target.find_first_of("\"'\\") == std::string_view::npos;
+				n = t.child_of(self, 0);
+				continue;
+			case node_kind::async_list:
+			case node_kind::coproc:
+				return true;
+			case node_kind::simple_command: {
+				if ((self.aux & syntax::kSimpleNoglob) != 0)
+					return false;
+				for (uint32_t i = 0; i < self.children_count; ++i) {
+					const node& child = t[t.child_of(self, i)];
+					if (child.kind != node_kind::word)
+						continue;
+					if ((t.token_at(child.first_token).flags & syntax::flag_literal) == 0)
+						return false;
+					const std::string_view name = t.text_of(child);
+					return name.find_first_of("\"'\\") == std::string_view::npos &&
+					       !state.has_function(name) &&
+					       classify_builtin(state, name) == builtin_kind::none;
+				}
+				return false;
 			}
 			default:
 				return false;
 		}
 	}
-
-	// The first byte of an operand once expanded is known, and it is not `-`:
-	// an operand that cannot become an option.
-	static bool cannot_be_an_option(std::string_view word) noexcept {
-		if (word.empty())
-			return true;
-		const char c = word[0];
-		if (c == '"' || c == '\'')
-			return word.size() > 1 &&
-			       std::string_view{"-$`\\\"'"}.find(word[1]) == std::string_view::npos;
-		return std::string_view{"-$`\\~*?["}.find(c) == std::string_view::npos;
-	}
-
-	// A literal option word of letters from `allowed`.
-	static bool options_among(std::string_view word, std::string_view allowed) noexcept {
-		for (size_t i = 1; i < word.size(); ++i)
-			if (allowed.find(word[i]) == std::string_view::npos)
-				return false;
-		return word.size() > 1;
-	}
-
-	bool command_fits(const node& self, bool stdin_held) {
-		// `noglob cmd`: the command name is the word after.
-		if ((self.aux & syntax::kSimpleNoglob) != 0)
-			return false;
-		constexpr uint32_t kMaxOperands = 16;
-		std::string_view words[kMaxOperands + 1];
-		uint32_t literal_mask = 0;
-		uint32_t count = 0;
-		uint32_t overflow = 0;
-		uint64_t fds = 0;
-		bool redirected = false;
-		for (uint32_t i = 0; i < self.children_count; ++i) {
-			const node& child = _t[_t.child_of(self, i)];
-			switch (child.kind) {
-				case node_kind::word:
-					if (!word_fits(child))
-						return false;
-					if (count <= kMaxOperands) {
-						if ((_t.token_at(child.first_token).flags & syntax::flag_literal) != 0)
-							literal_mask |= 1u << count;
-						words[count++] = _t.text_of(child);
-					} else {
-						++overflow;
-					}
-					break;
-				case node_kind::assignment:
-					if (!word_fits(child))
-						return false;
-					break;
-				case node_kind::extended_assignment:
-					if (!word_fits(child) || !children_fit(child, stdin_held))
-						return false;
-					break;
-				case node_kind::redirect:
-				case node_kind::here_doc:
-					redirected = true;
-					if (!redirect_fits(child, fds, stdin_held))
-						return false;
-					break;
-				default:
-					return false;
-			}
-		}
-		// Assignments alone are the layer's to undo; redirections alone run in
-		// a subshell of their own (run_redirections_only).
-		if (count == 0)
-			return !redirected;
-		const std::string_view name = words[0];
-		if ((literal_mask & 1u) == 0 || name.find_first_of("\"'\\") != std::string_view::npos)
-			return false;
-		// A function of that name runs instead: phase 4. An alias was already
-		// substituted by the parse that made this tree.
-		if (_state.has_function(name) || classify_builtin(_state, name) == builtin_kind::none)
-			return false;
-		const std::string_view* const args = words + 1;
-		const size_t nargs = count - 1;
-		const auto literal = [&](size_t i) { return (literal_mask & (1u << (i + 1))) != 0; };
-		if (name == ":" || name == "true" || name == "false" || name == "echo" ||
-		    name == "printf" || name == "pwd" || name == "shift" || name == "return" ||
-		    name == "exit" || name == "break" || name == "continue" || name == "let" ||
-		    name == "unset" || name == "local" || name == "typeset" || name == "declare" ||
-		    name == "integer" || name == "float")
-			return true;
-		if (name == "cd") {
-			_uses_cd = true;
-			return true;
-		}
-		if (name == "test" || name == "[") {
-			// Questions about fd 1, which a forked body had as the pipe.
-			for (size_t i = 0; i < nargs; ++i)
-				if (args[i] == "-t" || names_a_device(args[i]))
-					return false;
-			return overflow == 0;
-		}
-		if (name == "print") {
-			// -s, -S and -z write the history and the editor's buffer stack, -c
-			// and -C ask fd 1 for its width, -p and -u take a descriptor.
-			for (size_t i = 0; i < nargs; ++i) {
-				if (args[i] == "--" || args[i] == "-")
-					return true;
-				if (args[i][0] != '-')
-					return cannot_be_an_option(args[i]);
-				if (!literal(i) || !options_among(args[i], "rlnNRoOimDa"))
-					return false;
-			}
-			return overflow == 0;
-		}
-		if (name == "read") {
-			// From a here-string or a here-document only: the caller's stdin is
-			// shared with the parent, and a terminal or a pipe can block.
-			if (!stdin_held)
-				return false;
-			for (size_t i = 0; i < nargs; ++i) {
-				if (args[i] == "--")
-					return true;
-				if (args[i][0] != '-')
-					return cannot_be_an_option(args[i]) || literal(i);
-				if (!literal(i) || !options_among(args[i], "rAa"))
-					return false;
-			}
-			return overflow == 0;
-		}
-		if (name == "set") {
-			// No operand lists every variable, `-o` alone every option, both on
-			// stdout directly. -x traces through PS4, -m starts job control.
-			if (nargs == 0)
-				return false;
-			for (size_t i = 0; i < nargs; ++i) {
-				const std::string_view a = args[i];
-				if (a == "--" || a == "-")
-					return true;
-				if (!literal(i))
-					return false;
-				if (a[0] != '-' && a[0] != '+')
-					return a.find_first_of("\"'\\*?[") == std::string_view::npos;
-				for (size_t k = 1; k < a.size(); ++k) {
-					if (a[k] == 'A')
-						return true;
-					if (a[k] == 'o') {
-						if (k + 1 != a.size() || i + 1 == nargs || !literal(i + 1))
-							return false;
-						const std::string_view o = args[++i];
-						if (o != "errexit" && o != "nounset" && o != "noglob" &&
-						    o != "pipefail" && o != "allexport" && o != "noclobber")
-							return false;
-						break;
-					}
-					if (std::string_view{"eufaCnv"}.find(a[k]) == std::string_view::npos)
-						return false;
-				}
-			}
-			return overflow == 0;
-		}
-		if (name == "export" || name == "readonly") {
-			// With no operand, or -p, both list on stdout directly.
-			if (nargs == 0)
-				return false;
-			for (size_t i = 0; i < nargs; ++i)
-				if (!cannot_be_an_option(args[i]))
-					return false;
-			return true;
-		}
-		if (name == "trap") {
-			// The EXIT trap only, which the layer runs at its own boundary: a
-			// real signal's trap is phase 4's (`unscoped::signal_trap`), and
-			// no operand lists the table on stdout directly. The action runs
-			// in the layer, so it must fit as a body does.
-			if (nargs < 2 || overflow != 0)
-				return false;
-			for (size_t i = 1; i < nargs; ++i)
-				if (!literal(i) || (args[i] != "EXIT" && args[i] != "0"))
-					return false;
-			std::string_view action = args[0];
-			if (action.size() >= 2 && (action.front() == '\'' || action.front() == '"') &&
-			    action.back() == action.front())
-				action = action.substr(1, action.size() - 2);
-			if (action == "-" || action.empty())
-				return true;
-			if (action.find_first_of("\"'\\$`") != std::string_view::npos)
-				return false;
-			return action_fits(action);
-		}
-		return false;
-	}
-
-	bool action_fits(std::string_view action);
-
-	const shell_state& _state;
-	const tree& _t;
-	std::string_view _code;
-	uint32_t _subshells = 0;
-	uint32_t _action_depth = 0;
-	bool _uses_cd = false;
-};
-
-// `$(` openers in the text, none of them `$((`. Any backquote refuses: its
-// body is text POSIX rewrites, which the parse does not record as an interior.
-bool count_substitutions(std::string_view code, uint32_t& count) noexcept {
-	count = 0;
-	for (size_t i = 0; i < code.size(); ++i) {
-		if (code[i] == '`')
-			return false;
-		if (code[i] == '$' && i + 1 < code.size() && code[i + 1] == '(' &&
-		    (i + 2 == code.size() || code[i + 2] != '('))
-			++count;
-	}
-	return true;
-}
-
-// The scan of a whole body: its own tree and every command substitution's
-// interior the parse recorded beside it (sub_parse). An interior is parsed
-// without aliases, so with any alias defined a body holding one is refused:
-// the inner `$( )` will be parsed again, with them, when it runs.
-bool tree_fits_layer(const shell_state& state, const tree& t, std::string_view code,
-                     uint32_t& depth, bool& uses_cd) {
-	if (t.root() == syntax::no_node || t.has_errors() || t.holds_no_command())
-		return false;
-	uint32_t openers = 0;
-	if (!count_substitutions(code, openers) || openers != t.sub_parse_count())
-		return false;
-	if (openers != 0 && state.has_aliases())
-		return false;
-	layer_scan scan{state, t, code};
-	if (!scan.fits(t.root(), false))
-		return false;
-	for (uint32_t i = 0; i < t.sub_parse_count(); ++i) {
-		const syntax::sub_parse& inner = t.sub_parse_at(i);
-		if (inner.root == syntax::no_node || !scan.fits(inner.root, false))
-			return false;
-	}
-	depth += 1 + scan.depth() + openers;
-	uses_cd = uses_cd || scan.uses_cd();
-	return true;
-}
-
-bool layer_scan::action_fits(std::string_view action) {
-	tl::buffer_pool pool{BUFFER_POOL_SIZE};
-	const tree parsed = syntax::parse(pool, action, &_state);
-	bool uses_cd = false;
-	if (!tree_fits_layer(_state, parsed, action, _action_depth, uses_cd))
-		return false;
-	_uses_cd = _uses_cd || uses_cd;
-	return true;
+	return false;
 }
 
 } // namespace
 
+// WHAT A `$( )` BODY NEEDS TO START IN A LAYER (#331 phase 4). Phase 3 decided
+// the whole body up front, from its text, and took only bodies that could never
+// need a process. With the lazy fork that question moved to run time, where it
+// is exact: every command the body reaches - in its own text, a function, an
+// `eval`, a dot script, a trap action - is asked as it runs (builtin_fits_layer,
+// the external and pipeline paths, the redirections, `[[ -t 1 ]]`, the
+// note_unscoped sites), and the first one that cannot run in the layer is where
+// the body forks. A nested `$( )` decides for itself, and may fork its own
+// child from inside this layer. So the text only has to parse, run something,
+// and not start with a process (starts_with_a_process).
 bool tree_walking_executor::body_fits_layer(const tree& t, std::string_view code) const {
-	uint32_t depth = 0;
-	bool uses_cd = false;
-	if (!tree_fits_layer(_state, t, code, depth, uses_cd))
+	(void)code;
+	if (t.root() == syntax::no_node || t.has_errors() || t.holds_no_command())
 		return false;
-	// `cd` runs zsh's chpwd hook functions, and a body that names the hook
-	// could add one.
-	if (uses_cd && (_state.has_hook(shell_state::hook_function::chpwd) ||
-	                code.find("chpwd") != std::string_view::npos))
+	// `$(<file)` is the file's contents (#296), which the forked lane reads;
+	// as a command in a layer it would read nothing.
+	if (lone_input_redirection(t) != syntax::no_node)
 		return false;
-	// Every `( )` and `$( )` inside is a layer of its own, and past the cap
-	// enter_layer refuses - which in here would be a fork.
-	return _state.layer_depth() + depth <= shell_state::kMaxLayerDepth;
+	return !starts_with_a_process(_state, t);
 }
 
 // THE SUBSHELL'S FORK, SKIPPED (#331 phase 3). The body runs here, in a layer
@@ -10149,6 +10061,10 @@ bool tree_walking_executor::body_fits_layer(const tree& t, std::string_view code
 // leaves the signal pending for the shell itself, so what the shell does next
 // - the INT trap, or abandoning the line at a prompt - is what it did when it
 // reaped a child killed by SIGINT.
+//
+// What the layer cannot carry forks the body there and then (#331 phase 4,
+// fork_out_of_layer): the child finishes it, and its output and status are the
+// substitution's, after whatever the body printed before the fork.
 bool tree_walking_executor::capture_in_layer(const tree& inner, std::string_view code,
                                              tl::arena_array<char>& out) {
 	if (!_state.subshells_in_layer())
@@ -10170,16 +10086,35 @@ bool tree_walking_executor::capture_in_layer(const tree& inner, std::string_view
 	text.clear();
 	// The layer's frame saved the sink in force; leave_layer puts it back.
 	_state.set_captured_output(&text);
+	entry.lazy = true;
+	entry.sink = &text;
 	++_capture_layers;
 	++_captured_in_layer;
+	// The body's last command may replace a lazy fork's child (#289's claim,
+	// as the forked lane makes it); the claim this shell had is put back.
+	const uint64_t claimed_tree = _last_tree;
+	const node_index claimed_node = _last_node;
+	const bool claimed_shells = _claim_is_shells;
 	int status = 0;
 	{
 		const origin_guard origin{_state};
-		status = run_parsed(inner, source_kind::nested);
+		// ONE COMPLETE COMMAND AT A TIME when there are several lines, as the
+		// forked lane reads them: an alias the body defines on one line is in
+		// effect on the next (capture's input-p.tst note). One line is one
+		// complete command, and its tree is already here.
+		if (code.find('\n') == std::string_view::npos) {
+			claim_last_command(inner, inner.root());
+			status = run_parsed(inner, source_kind::nested);
+		} else {
+			status = run_source(code, /*echo_as_read=*/false, {}, /*claim_last=*/true);
+		}
 	}
-	// Nothing body_fits_layer accepts can need the process it does not have.
-	LESH_ASSERT(_state.layer_must_fork() == shell_state::unscoped::none);
+	_last_tree = claimed_tree;
+	_last_node = claimed_node;
+	_claim_is_shells = claimed_shells;
 	(void)leave_layer(entry, status);
+	if (!_pending_captures.empty()) [[unlikely]]
+		drain_pending_captures(&text);
 	--_capture_layers;
 	for (const char c : text)
 		out.push(c);
@@ -10189,15 +10124,175 @@ bool tree_walking_executor::capture_in_layer(const tree& inner, std::string_view
 
 int tree_walking_executor::run_subshell_in_layer(const tree& t, node_index n) {
 	layer_entry entry;
-	// body_fits_layer counted this level against the cap.
-	const bool entered = enter_layer(entry, subshell_role::detached);
-	LESH_ASSERT(entered);
-	if (!entered) [[unlikely]]
-		return 1;
+	// Past the depth cap the `$( )` around it forks out of its layer, and the
+	// `( )` is then an ordinary one in that child (#331 phase 4).
+	if (!enter_layer(entry, subshell_role::detached)) [[unlikely]] {
+		if (fork_out_of_layer(shell_state::unscoped::process))
+			return 0;
+		return run_subshell(t, n);
+	}
+	// Its output is where the `( )` is: the capture's string, or the fd a
+	// redirection around it named.
+	entry.lazy = true;
+	entry.sink = _state.captured_output();
 	int status = 0;
-	if (t[n].children_count > 0)
+	if (t[n].children_count > 0) {
+		// The `( )` that would have replaced a forked child passes the claim
+		// to its own last command (#306), which then replaces the lazy fork's
+		// child. Nothing in the layer itself execs: an external forks first.
+		if (is_claimed(t, n))
+			claim_last_command(t, t.child_of(t[n], 0));
 		status = run_node(t, t.child_of(t[n], 0));
+	}
 	return leave_layer(entry, status);
+}
+
+// WHAT A BUILTIN MAY DO IN A LAYERED `$( )` (#331 phase 4), asked when the
+// body reaches it with its words expanded - in a function, an `eval` or a dot
+// script as much as in the body's own text. A builtin fits when every effect
+// it has is one the layer saves and puts back (shell_state::enter_layer) and
+// its standard output goes through output_sink into the capture. Anything
+// else is where the body forks: a listing written to fd 1 directly (`set`,
+// `export -p`, `trap`, `alias`, `hash`, `type`, `umask`), a question about fd
+// 1 (`test -t 1`), the history and the editor (`print -s`), the parent's jobs
+// (`jobs`, `kill`), resource limits, and every extension builtin, whose Lua
+// or C state no layer can take back.
+bool tree_walking_executor::builtin_fits_layer(const builtin_lookup& builtin,
+                                               char* const* argv) const {
+	if (builtin.extension)
+		return false;
+	const std::string_view name = argv[0];
+	const auto options_among = [](std::string_view word, std::string_view allowed) {
+		for (size_t i = 1; i < word.size(); ++i)
+			if (allowed.find(word[i]) == std::string_view::npos)
+				return false;
+		return word.size() > 1;
+	};
+	if (name == ":" || name == "true" || name == "false" || name == "echo" || name == "printf" ||
+	    name == "pwd" || name == "shift" || name == "return" || name == "exit" ||
+	    name == "break" || name == "continue" || name == "let" || name == "unset" ||
+	    name == "local" || name == "typeset" || name == "declare" || name == "integer" ||
+	    name == "float" || name == "cd" || name == "pushd" || name == "popd" || name == "dirs" ||
+	    name == "getopts" || name == "unfunction" || name == "setopt" || name == "unsetopt" ||
+	    name == "whence" || name == "which" || name == "unalias")
+		return true;
+	if (name == "test" || name == "[") {
+		for (char* const* a = argv + 1; *a != nullptr; ++a)
+			if (std::string_view{*a} == "-t" || names_standard_output(*a))
+				return false;
+		return true;
+	}
+	if (name == "print") {
+		// -s, -S and -z write the history and the editor's buffer stack, -c
+		// and -C ask fd 1 for its width, -p and -u take a descriptor.
+		for (char* const* a = argv + 1; *a != nullptr; ++a) {
+			const std::string_view arg{*a};
+			if (arg == "--" || arg == "-" || arg.empty() || arg[0] != '-')
+				return true;
+			if (!options_among(arg, "rlnNRoOimDa"))
+				return false;
+		}
+		return true;
+	}
+	if (name == "read") {
+		// From whatever its stdin is, the caller's included: a forked body
+		// shared that descriptor and read from it the same way. -e and -E
+		// echo onto fd 1, -p is a prompt or the coprocess, -q and -z the
+		// editor's.
+		for (char* const* a = argv + 1; *a != nullptr; ++a) {
+			const std::string_view arg{*a};
+			if (arg == "--" || arg.empty() || arg[0] != '-')
+				return true;
+			if (!options_among(arg, "rAasdtnNku"))
+				return false;
+		}
+		return true;
+	}
+	if (name == "set") {
+		// No operand lists every variable, `-o` alone every option, both on
+		// stdout directly. -x traces through PS4, -m starts job control.
+		if (argv[1] == nullptr)
+			return false;
+		for (char* const* a = argv + 1; *a != nullptr; ++a) {
+			const std::string_view arg{*a};
+			if (arg == "--" || arg == "-")
+				return true;
+			if (arg.empty() || (arg[0] != '-' && arg[0] != '+'))
+				return true;
+			for (size_t k = 1; k < arg.size(); ++k) {
+				if (arg[k] == 'A')
+					return true;
+				if (arg[k] == 'o') {
+					const std::string_view o = a[1] == nullptr ? std::string_view{} : a[1];
+					if (k + 1 != arg.size() ||
+					    (o != "errexit" && o != "nounset" && o != "noglob" && o != "pipefail" &&
+					     o != "allexport" && o != "noclobber"))
+						return false;
+					++a;
+					break;
+				}
+				if (std::string_view{"eufaCnv"}.find(arg[k]) == std::string_view::npos)
+					return false;
+			}
+		}
+		return true;
+	}
+	if (name == "export" || name == "readonly") {
+		// With no operand, or -p, both list on stdout directly.
+		if (argv[1] == nullptr)
+			return false;
+		for (char* const* a = argv + 1; *a != nullptr; ++a)
+			if (**a == '-')
+				return false;
+		return true;
+	}
+	// A trap on a real signal forks inside (note_trap_change); no operand,
+	// -p and -l list on stdout directly.
+	if (name == "trap")
+		return argv[1] != nullptr && argv[1][0] != '-';
+	if (name == "alias") {
+		// Definitions only: a name alone, or none, prints.
+		if (argv[1] == nullptr)
+			return false;
+		for (char* const* a = argv + 1; *a != nullptr; ++a)
+			if (**a == '-' || std::strchr(*a, '=') == nullptr)
+				return false;
+		return true;
+	}
+	if (name == "hash") {
+		if (argv[1] == nullptr)
+			return false;
+		for (char* const* a = argv + 1; *a != nullptr; ++a)
+			if (**a == '-' && std::string_view{*a} != "-r" && std::string_view{*a} != "-p")
+				return false;
+		return true;
+	}
+	if (name == "umask")
+		return argv[1] != nullptr && argv[1][0] != '-';
+	return false;
+}
+
+bool tree_walking_executor::redirections_reach_stdout(const tree& t, node_index command) const {
+	const node& self = t[command];
+	for (uint32_t i = 0; i < self.children_count; ++i) {
+		const node& r = t[t.child_of(self, i)];
+		if (r.kind != node_kind::redirect)
+			continue;
+		const token_kind op = syntax::redirect_operator(t, r).kind;
+		const token& word = t.token_at(r.last_token);
+		const std::string_view target = t.text_of_token(word);
+		if (op == token_kind::pipe_amp)
+			return true;
+		if (op == token_kind::great_and || op == token_kind::less_and) {
+			if ((word.flags & syntax::flag_literal) == 0 || target == "1" || target == "p")
+				return true;
+			if (target == "-" || target.find_first_not_of("0123456789") == std::string_view::npos)
+				continue;
+		}
+		if (names_standard_output(target))
+			return true;
+	}
+	return false;
 }
 
 substitution_result tree_walking_executor::capture(std::string_view code,
@@ -10250,12 +10345,19 @@ substitution_result tree_walking_executor::capture(std::string_view code,
 	// One simple command needs no subshell around it (#291), and a body of
 	// shell code and the builtins the layer can undo needs no process (#331
 	// phase 3).
-	if (capture_without_fork(inner, out) || capture_in_layer(inner, code, out))
+	bool done = false;
+	{
+		// Its pipeline or spawned command writes this capture's pipe, not the
+		// layer's string: a layer around it does not fork out from in there.
+		++_lazy_off;
+		done = capture_without_fork(inner, out);
+		--_lazy_off;
+	}
+	if (done || capture_in_layer(inner, code, out))
 		return interrupted_at_the_keyboard() ? substitution_result::interrupted
 		                                     : substitution_result::ok;
-	// Inside a layered `$( )` nothing forks: body_fits_layer accepted the
-	// outer body only when every one inside it fits too.
-	LESH_ASSERT(_capture_layers == 0);
+	// Inside a layered `$( )` this one forks on its own (#331 phase 4): its
+	// output is its own pipe, read here, so the layer around it stays.
 
 	int pipe_fds[2];
 	if (pipe(pipe_fds) == -1) {
@@ -10295,6 +10397,9 @@ substitution_result tree_walking_executor::capture(std::string_view code,
 		// A `>(...)` this command has not handed over yet must not wait on a
 		// writer that lives as long as this child does (#400).
 		drop_unhanded_process_subs();
+		// Forked from inside a layered body: the layers are the parent's.
+		if (in_layer()) [[unlikely]]
+			forget_layers_in_child();
 		// fd 1 is the pipe from here on, whatever sink was in force.
 		_state.set_captured_output(nullptr);
 		close(pipe_fds[0]);
@@ -10433,6 +10538,10 @@ substitution_result tree_walking_executor::start_process_sub(std::string_view wh
 		}
 	}
 	if (interrupted_at_the_keyboard())
+		return substitution_result::interrupted;
+	// Its child is a process, `>(...)`'s writing fd 1 (#331 phase 4). The
+	// parent of the lazy fork expands no further.
+	if (lazy_layer() && fork_out_of_layer(shell_state::unscoped::process)) [[unlikely]]
 		return substitution_result::interrupted;
 
 	// `=(...)`'s file, named after $TMPPREFIX as zsh's is, or `lesh` in

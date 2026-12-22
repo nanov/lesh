@@ -261,6 +261,9 @@ int tree_walking_executor::run_coproc(const tree& t, node_index n) {
 	const node& self = t[n];
 	if (self.children_count == 0)
 		return 2;
+	// A process of its own, and the subshell's (#331 phase 4).
+	if (lazy_layer() && fork_out_of_layer(shell_state::unscoped::process)) [[unlikely]]
+		return 0;
 	int to_child[2] = {-1, -1};
 	int from_child[2] = {-1, -1};
 	if (::pipe(to_child) == -1 || ::pipe(from_child) == -1) {

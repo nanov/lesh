@@ -129,3 +129,25 @@ x=$( (x=1; print in-$x); print out-${x-u} ); echo $x
 --- P04
 x=$(cd /; print -r -- $PWD; cd /tmp; dirs -c 2>/dev/null; print -r -- ${PWD:t}); echo $x; [[ $PWD != / ]] && echo back
 
+
+
+# ---- Q. #331 phase 4: functions, eval and dot in the layer; the lazy fork ----
+
+# Q01: phase 4
+--- Q01
+f() { local -a arr=(1 2); arr+=($1); print -r -- $#arr; g=1 }
+x=$(f a); echo "[$x] [${g-u}]"
+x=$(eval 'typeset -i n=2*3; print $n'); echo "[$x] [${n-u}]"
+x=$(h() { print def }; h); echo "[$x]"; (( $+functions[h] )) || echo no-h
+
+# Q02: phase 4
+--- Q02
+f() { : }
+x=$(a=1; print pre; f; ls -d /; print "post $a"); echo "[$x] [${a-u}]"
+x=$(print -n a; print b | tr b B; print c); echo "[$x]"
+x=$(print a; [[ -t 1 ]] && print tty || print pipe); echo "[$x]"
+
+# Q03: phase 4
+--- Q03
+x=$(trap 'print T' EXIT; print body; /bin/echo ext); echo "[$x]"
+x=$(print 1; (print 2; /bin/echo 3); print 4); echo "[$x]"

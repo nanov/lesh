@@ -803,8 +803,11 @@ TEST_F(ExecutorSpawnLane, ACaptureWithValueOperatorsTakesItsLane) {
 	EXPECT_EQ(value_of("v"), "<unset>");
 	EXPECT_EQ(spawned("x=$(/bin/echo ${v?} 2>/dev/null)"), 0u);
 	EXPECT_EQ(spawned("x=$(/bin/echo ${v:?} 2>/dev/null)"), 0u);
-	EXPECT_EQ(captured("x=$(echo ${v:-$(echo n)})"), 0u);
-	EXPECT_EQ(captured("x=$(echo ${v:-`echo n`})"), 0u);
+	// Running: the body is the layer's (#331 phase 4), and the `$( )` inside
+	// it is the one that takes this lane.
+	EXPECT_EQ(captured("x=$(echo ${v:-$(echo n)})"), 1u);
+	EXPECT_EQ(captured("x=$(echo ${v:-`echo n`})"), 1u);
+	EXPECT_EQ(value_of("x"), "n");
 	EXPECT_EQ(captured("x=$(echo ${v:-$((1))})"), 0u);
 	EXPECT_EQ(captured("set -u; x=$(echo ${v:-1}); set +u"), 0u);
 }

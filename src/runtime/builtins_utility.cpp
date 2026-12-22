@@ -435,7 +435,8 @@ builtin_result ulimit(shell_state& state, char** argv) {
 			now.rlim_max = value;
 		if (set_soft)
 			now.rlim_cur = value;
-		state.note_unscoped(shell_state::unscoped::rlimit);
+		if (state.note_unscoped(shell_state::unscoped::rlimit))
+			return {0};
 		if (::setrlimit(row->resource, &now) != 0) {
 			report("ulimit: %s: cannot modify limit: %s", row->description,
 			       std::strerror(errno));

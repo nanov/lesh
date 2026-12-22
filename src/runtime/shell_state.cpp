@@ -751,8 +751,8 @@ void shell_state::define_function(std::string_view name, const syntax::tree& t,
 		if (stub != nullptr && (stub->flags & function_undefined) != 0 &&
 		    _signals.is_function_trap(trap_signo))
 			trap_signo = -1;
-		else
-			note_trap_change(trap_signo);
+		else if (note_trap_change(trap_signo))
+			return;
 	}
 	function_definition fresh{syntax::owned_subtree::copy(t, body, lines_over(t.source()))};
 	fresh.sticky = static_cast<uint16_t>(sticky);
@@ -887,7 +887,8 @@ void shell_state::unset_function(std::string_view name) {
 		const int trap_signo = name.starts_with("TRAP") ? trap_function_condition(name) : -1;
 		const bool trap = trap_signo >= 0 && _signals.is_function_trap(trap_signo);
 		if (trap) [[unlikely]] {
-			note_trap_change(trap_signo);
+			if (note_trap_change(trap_signo))
+				return;
 			found = _functions.find(name);
 		}
 		_function_listing.fresh = false;
@@ -929,7 +930,8 @@ std::string_view shell_state::hook_name(hook_function which) noexcept {
 
 std::int32_t shell_state::add_hook(std::uint32_t event, lesh_hook_fn fn, void* userdata,
                                    std::uint64_t& id_out) {
-	note_unscoped(unscoped::hook);
+	if (note_unscoped(unscoped::hook))
+		return LESH_ERR_REFUSED;
 	if (event >= kHookEvents)
 		return LESH_ERR_NOTFOUND;
 	if (fn == nullptr)
@@ -941,7 +943,8 @@ std::int32_t shell_state::add_hook(std::uint32_t event, lesh_hook_fn fn, void* u
 }
 
 bool shell_state::remove_hook(std::uint64_t id) noexcept {
-	note_unscoped(unscoped::hook);
+	if (note_unscoped(unscoped::hook))
+		return false;
 	for (hook_row& row : _hooks) {
 		if (row.id != id || row.fn == nullptr)
 			continue;
@@ -969,7 +972,8 @@ void shell_state::compact_hooks() noexcept {
 void shell_state::run_hooks(const lesh_hook_event& event) {
 	if (!hooked(event.event))
 		return;
-	note_unscoped(unscoped::hook);
+	if (note_unscoped(unscoped::hook))
+		return;
 	++_hook_depth;
 	// BY INDEX AND UP TO THE SIZE AT THE START: one added now runs from the next
 	// event, and a push that reallocates cannot invalidate a reference held here.
@@ -4193,6 +4197,76 @@ shell_state::unscoped shell_state::layer_must_fork() const noexcept {
 	return _layers.empty() ? unscoped::none : _layers.back().must_fork;
 }
 
+bool shell_state::leave_layer_for(unscoped why) {
+	if (_hook_runner != nullptr && _hook_runner->fork_out_of_layer(why))
+		return true;
+	// The child of the fork has no layer left; a layer nobody can fork out of
+	// keeps the reason.
+	if (!_layers.empty())
+		mark_unscoped(why);
+	return false;
+}
+
+void shell_state::forget_layers() noexcept {
+	if (_layers.empty())
+		return;
+	// The layers' copies leave the undo list; the `local`s stay, in order, and
+	// each call's mark moves down past the copies that were below it.
+	if (!_shadowed.empty()) {
+		tl::vector<shadowed> kept;
+		tl::vector<char> names;
+		uint32_t count = 0;
+		size_t mark = 0;
+		for (size_t i = 0;; ++i) {
+			while (mark < _scope_marks.size() && _scope_marks[mark] <= i)
+				_scope_marks[mark++] = count;
+			if (i == _shadowed.size())
+				break;
+			shadowed& record = _shadowed[i];
+			if (record.layer) {
+				// Its Array copy is in _layer_arrays, dropped below.
+				record.saved.array_slot = 0;
+				continue;
+			}
+			const std::string_view name = name_of(record);
+			record.name_at = static_cast<uint32_t>(names.size());
+			names.append(name.data(), name.size());
+			kept.push_back(std::move(record));
+			++count;
+		}
+		_shadowed = std::move(kept);
+		_shadowed_names = std::move(names);
+	}
+	_layer_arrays.clear();
+	_layer_functions.clear();
+	_layer_aliases.clear();
+	_layer_stamps.clear();
+	_layer_function_stamps.clear();
+	_layer_alias_stamps.clear();
+	// The table the kernel still matches: the outermost one a layer saved. A
+	// layer saves on its first trap change, so no layer outside it changed one.
+	signal_state::saved_table before;
+	for (layer_frame& f : _layers) {
+		if (f.cwd_fd >= 0)
+			::close(f.cwd_fd);
+		if (!before.taken() && f.traps.taken())
+			before = std::move(f.traps);
+	}
+	_layers.clear();
+	_vars.set_layers(0);
+	_signals.set_table_only(false);
+	_signals.adopt_table_in_child(&before);
+}
+
+void shell_state::become_layer_child() noexcept {
+	forget_layers();
+	// enter_subshell's other facts; its trap reset the layer made already.
+	_cooperation = &noop_cooperation();
+	_in_subshell = true;
+	if (_parent_fd_count != 0)
+		close_parent_fds();
+}
+
 void shell_state::mark_unscoped(unscoped why) noexcept {
 	layer_frame& f = _layers.back();
 	if (f.must_fork == unscoped::none)
@@ -4317,13 +4391,13 @@ void shell_state::save_umask() {
 	f.umask = static_cast<int>(mask);
 }
 
-void shell_state::save_cwd() {
+bool shell_state::save_cwd() {
 	// LAZILY, at the first `cd` and not on entry: ksh93u+m measured opening `.`
 	// for every subshell as the cost (NEWS L1341). One try per layer: a
 	// directory that cannot be opened is a fork trigger, not a retry.
 	layer_frame& f = _layers.back();
 	if (f.cwd_tried)
-		return;
+		return false;
 	f.cwd_tried = true;
 #ifdef O_SEARCH
 	constexpr int kFlags = O_SEARCH | O_DIRECTORY | O_CLOEXEC;
@@ -4335,12 +4409,11 @@ void shell_state::save_cwd() {
 	if (fd < 0)
 		fd = ::open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
 #endif
-	if (fd < 0) {
-		mark_unscoped(unscoped::cwd);
-		return;
-	}
+	if (fd < 0)
+		return leave_layer_for(unscoped::cwd);
 	// Above the descriptors shell code names, as every saved fd is.
 	f.cwd_fd = lesh::move_high(fd);
+	return false;
 }
 
 void shell_state::save_command_hash() {
@@ -4547,24 +4620,26 @@ void shell_state::restore_call(uint32_t level, bool restore_options) noexcept {
 // zsh's dosavetrap rule: under LOCAL_TRAPS for any condition, and for EXIT
 // whenever POSIX_TRAPS is off - a native EXIT trap set in a function is that
 // call's, localtraps or not.
-void shell_state::note_trap_change(int signo) {
+bool shell_state::note_trap_change(int signo) {
 	// A layer keeps the table it was entered with; a trap on a real signal is
 	// one it cannot keep to itself (#331): the disposition is the process's.
+	// The lazy fork comes first: its child has no layer left to save into.
 	if (layer_depth() != 0) [[unlikely]] {
-		save_traps();
-		if (signo > 0 && signo < kMaxSignal)
-			mark_unscoped(unscoped::signal_trap);
+		if (signo > 0 && signo < kMaxSignal && leave_layer_for(unscoped::signal_trap))
+			return true;
+		if (layer_depth() != 0)
+			save_traps();
 	}
 	const auto level = static_cast<uint32_t>(_scope_marks.size());
 	if (level == 0)
-		return;
+		return false;
 	const bool saves = signo == kExitTrap ? !_options.on(zsh_opt::opt::posixtraps)
 	                                      : _options.on(zsh_opt::opt::localtraps);
 	if (!saves)
-		return;
+		return false;
 	for (size_t i = _saved_traps.size(); i-- > 0 && _saved_traps[i].level == level;)
 		if (_saved_traps[i].signo == signo)
-			return;
+			return false;
 	saved_trap t{level, signo, _signals.disposition_of(signo),
 	             tl::string{_signals.trap_command(signo)}, 0, false, {}};
 	if (signo == kExitTrap)
@@ -4576,6 +4651,7 @@ void shell_state::note_trap_change(int signo) {
 	}
 	_saved_traps.push_back(std::move(t));
 	_restore_through = std::max(_restore_through, level);
+	return false;
 }
 
 void shell_state::put_saved_trap(saved_trap& t) {
@@ -4610,23 +4686,25 @@ void shell_state::put_saved_trap(saved_trap& t) {
 		_signals.set_exit_level(t.exit_level);
 }
 
-void shell_state::change_trap(int signo, trap_change what, std::string_view command) {
-	note_trap_change(signo);
+bool shell_state::change_trap(int signo, trap_change what, std::string_view command) {
+	if (note_trap_change(signo))
+		return true;
 	if (_signals.is_function_trap(signo))
 		erase_trap_function(signo);
 	switch (what) {
 	case trap_change::reset:
 		_signals.reset(signo);
-		return;
+		return false;
 	case trap_change::ignore:
 		_signals.set_ignore(signo);
-		return;
+		return false;
 	case trap_change::command:
 		_signals.set_trap(signo, command);
 		break;
 	}
 	if (signo == kExitTrap && !_options.on(zsh_opt::opt::posixtraps))
 		_signals.set_exit_level(scope_level());
+	return false;
 }
 
 int shell_state::trap_function_condition(std::string_view name) noexcept {

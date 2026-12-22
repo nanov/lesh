@@ -768,3 +768,65 @@ set -e; x=$(false); echo not-reached
 --- P11
 x=$(if [ -n "$HOME" ]; then echo a; else echo b; fi; for i in 1 2 3; do printf %s $i; done; echo $((2+3)))
 echo "$x [${i-unset}]"
+
+
+# ---- Q. #331 phase 4: functions, eval and dot in the layer; the lazy fork ----
+#
+# A body starts in the layer and forks where it meets something the layer
+# cannot carry - an external, a pipeline, a job, a question about fd 1 - and
+# the child finishes it. What it printed before the fork comes first, and
+# nothing it set reaches the shell.
+
+# Q01: phase 4 (functions)
+--- Q01
+f() { echo "f $1-$2"; g=1; }
+x=$(f a b); echo "[$x] [${g-unset}]"
+r() { return 3; }; x=$(r; echo "r=$?"); echo "[$x]"
+e() { exit 5; }; x=$(echo a; e; echo b); echo "[$x] $?"
+x=$(h() { echo def; }; h); echo "[$x]"; command -v h >/dev/null || echo no-h
+
+# Q02: phase 4 (eval and dot)
+--- Q02
+a=1; x=$(eval 'echo $a; a=2'); echo "[$x] $a"
+echo 'echo small; v=1' >small.sh
+x=$(. ./small.sh; echo "v=$v"); echo "[$x] [${v-unset}]"
+x=$(eval 'f() { echo ev; }'; f); echo "[$x]"; command -v f >/dev/null || echo no-f
+
+# Q03: phase 4 (a late fork keeps the order, and the state stays the child's)
+--- Q03
+T=$PWD; f() { :; }
+x=$(a=1; echo pre; f; cd /; ls -d .; echo "post $a $PWD"); echo "[$x] [${a-unset}]"
+[ "$PWD" = "$T" ] && echo home
+x=$(echo a; /bin/sh -c 'exit 6'; echo "b $?"; exit 2); echo "[$x] $?"
+x=$(echo a; echo b | tr b B; echo c); echo "[$x]"
+
+# Q04: phase 4 (a `( )` and a nested `$( )` fork on their own)
+--- Q04
+x=$(echo 1; (echo 2; /bin/echo 3; echo 4); echo 5); echo "[$x]"
+x=$(echo a; y=$(echo i; /bin/echo j); echo "$y"); echo "[$x]"
+x=$({ echo in; /bin/echo ext; } >f; echo out); echo "[$x]"; cat f
+
+# Q05: phase 4 (the EXIT trap is the child's once the body forked)
+--- Q05
+x=$(trap 'echo T; /bin/echo X' EXIT; echo body); echo "[$x]"
+x=$(echo a; trap 'echo T' EXIT; /bin/echo e); echo "[$x]"
+x=$(trap 'echo T' EXIT; /bin/echo e; exit 4); echo "[$x] $?"
+
+# Q06: phase 4 (errexit in a function, and exec, in the forked child)
+--- Q06
+g() { echo in; /usr/bin/false; echo no; }; x=$(set -e; g; echo no); echo "[$x] $?"
+x=$(echo a; exec /bin/echo b; echo c); echo "[$x] $?"
+x=$(echo a; echo b 2>&1); echo "[$x]"
+
+# Q07: phase 4 (read from the substitution's stdin, in a function)
+--- Q07
+rd() { read -r l; echo "got $l"; }
+{ x=$(rd; /bin/echo after); echo "[$x]"; read -r m; echo "then $m"; } <<EOF
+hello
+world
+EOF
+
+# Q08: phase 4 (the fd the forked command sees is the capture)
+--- Q08
+f() { :; }; x=$(f; [ -t 1 ] && echo tty || echo pipe); echo $x
+x=$(f; test -p /dev/stdout && echo pipe || echo other); echo $x

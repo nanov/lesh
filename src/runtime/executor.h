@@ -198,6 +198,8 @@ public:
 	[[nodiscard]] uint64_t pipelines_without_fork() const noexcept { return _pipelines_without_fork; }
 	// How many `$( )` bodies ran in a layer of this process (#331 phase 3).
 	[[nodiscard]] uint64_t captured_in_layer() const noexcept { return _captured_in_layer; }
+	// How many of those forked partway, out of their layer (#331 phase 4).
+	[[nodiscard]] uint64_t forked_out_of_layer() const noexcept { return _forked_out_of_layer; }
 
 	// --- the layer's executor half (#331 phase 2) -----------------------------
 	//
@@ -877,6 +879,14 @@ private:
 		// and that command must not see it (#331 phase 3).
 		bool expansion_error = false;
 		bool saw_extended_assignment = false;
+		// THE LAZY FORK'S (#331 phase 4). Whether the body may fork out of
+		// this layer partway (a `$( )`'s and a `( )` inside one; not
+		// run_in_layer's), the string its standard output goes to - the
+		// capture's, or the one a `( )` inherited, null for a real fd - and
+		// the stood-aside sinks already there when it opened.
+		bool lazy = false;
+		tl::string* sink = nullptr;
+		size_t suspended = 0;
 	};
 	[[nodiscard]] bool enter_layer(layer_entry& entry, subshell_role role);
 	// The boundary: contains the unwinds, runs the layer's EXIT trap, puts the
@@ -886,6 +896,34 @@ private:
 	// command's: a copy at 10 or above, or "it was closed".
 	bool save_fd_for_layer(int fd);
 	[[nodiscard]] bool in_layer() const noexcept { return _state.layer_depth() != 0; }
+	// The innermost layer is one the body may fork out of (#331 phase 4).
+	[[nodiscard]] bool lazy_layer() const noexcept {
+		return !_layer_stack.empty() && _layer_stack.back()->lazy && _lazy_off == 0;
+	}
+	// What a lazily forked child's background writers still send down its
+	// pipe once the child is gone, appended where its output went when the
+	// `$( )` that owns `sink` ends - as a forked `$( )` reads to EOF.
+	void drain_pending_captures(const tl::string* sink) noexcept;
+	// THE LAZY FORK (#331 phase 4): see the definition. True in the parent,
+	// which abandons the body; false in the child, which goes on, and when
+	// no lazy layer is open.
+	bool fork_out_of_layer(shell_state::unscoped why) override;
+	// fork_out_of_layer's child half.
+	void become_layer_child(layer_entry& entry, int write_end) noexcept;
+	// A child forked inside a layer for a reason of its own (a `$( )` that
+	// does not fit one): every layer dropped, none put back.
+	void forget_layers_in_child() noexcept;
+	// Whether a builtin the body reaches can run in the layer: its effects
+	// are ones the layer saves and its output goes through the sink. Asked
+	// with the words expanded, so the answer is exact.
+	[[nodiscard]] bool builtin_fits_layer(const builtin_lookup& builtin, char* const* argv) const;
+	// A path that may be fd 1 itself: /dev/stdout, /dev/fd/N, /proc/...
+	[[nodiscard]] static bool names_standard_output(std::string_view path) noexcept {
+		return path == "/dev/stdout" || path.starts_with("/dev/fd/") || path.starts_with("/proc/");
+	}
+	// Whether a command's own redirections read or name fd 1, which in a
+	// forked body was the capture pipe.
+	[[nodiscard]] bool redirections_reach_stdout(const syntax::tree& t, syntax::node_index command) const;
 	// True when a builtin's output could not be written, having reported it and
 	// thrown away whatever stdio still holds.
 	[[nodiscard]] bool wants_null_command(const syntax::tree& t, syntax::node_index n) const noexcept;
@@ -1438,14 +1476,39 @@ private:
 	tl::string _capture_text;
 	// See captured_in_layer.
 	uint64_t _captured_in_layer = 0;
+	// See forked_out_of_layer.
+	uint64_t _forked_out_of_layer = 0;
 	// How many layered `$( )` bodies are running, innermost last. While one
 	// is, nothing in the body may fork: body_fits_layer made sure of it.
 	uint32_t _capture_layers = 0;
 	// The outermost layered `$( )`'s output, kept for its capacity; a nested
 	// one writes into a string of its own.
 	tl::string _layer_text;
-	// The sinks an fd 1 redirection stood aside, innermost last. See saved_fd::sink.
-	tl::vector<tl::string*> _suspended_sinks;
+	// The sinks an fd 1 redirection stood aside, innermost last, each with the
+	// copy of fd 1 its restore puts back. See saved_fd::sink.
+	struct suspended_sink {
+		tl::string* sink;
+		int copy;
+	};
+	tl::vector<suspended_sink> _suspended_sinks;
+	// The open layers' entries, innermost last (#331 phase 4).
+	tl::vector<layer_entry*> _layer_stack;
+	// In the PARENT of a lazy fork, from the fork until the layer's boundary:
+	// the body is being abandoned, and the boundary takes this status.
+	bool _layer_forked = false;
+	int _layer_fork_status = 0;
+	// In the CHILD of a lazy fork: the layer whose boundary is its `_exit`.
+	const layer_entry* _layer_child = nullptr;
+	// And the write end of its parent's lifeline, written once at that `_exit`.
+	int _layer_lifeline = -1;
+	// Non-zero while a `$( )` runs on the #291 lanes inside a layer: fd 1 is
+	// that capture's for the moment, not the layer's, so nothing forks out.
+	uint32_t _lazy_off = 0;
+	struct pending_capture {
+		int fd;
+		tl::string* sink;
+	};
+	tl::vector<pending_capture> _pending_captures;
 	// Set by `exit`, so the program loop stops rather than running the next command.
 	bool _exit_requested = false;
 	// Set with `_exit_requested` by abort_to_eval: the unwind is zsh's error
