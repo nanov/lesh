@@ -9020,7 +9020,8 @@ bool tree_walking_executor::stage_fits_lane(const tree& t, node_index stage, uin
 // that leaves early cannot make it 141. Over 64 KiB of output it is fed by a
 // forked writer instead, which is today's process and today's SIGPIPE.
 int tree_walking_executor::run_pipeline_without_fork(const tree& t, node_index n,
-                                                     tl::arena_array<char>* capture) {
+                                                     tl::arena_array<char>* capture,
+                                                     uint64_t caught, int* ended_by) {
 	if (!_state.spawns_without_fork() || !_process_subs.empty())
 		return kLaneRefused;
 	// A terminal to hand over, or groups to form, is phase 8's. A `$( )`'s
@@ -9114,8 +9115,14 @@ int tree_walking_executor::run_pipeline_without_fork(const tree& t, node_index n
 		for (uint32_t i = 1; i < count; ++i)
 			if (stages[i].pure)
 				return kLaneRefused;
+		// The reader runs in the shell while the window holds its signals: a
+		// Ctrl-C it should hear (#179) would wait for the window's end.
+		if (caught != 0)
+			return kLaneRefused;
 	}
 	++_pipelines_without_fork;
+	// Before the first stage starts, and closed once every stage is reaped.
+	spawn_signal_window window{caught};
 
 	// The capture's end. A pipe, drained while the stages run - except behind a
 	// streamed first stage, which is the shell writing: the shell cannot also
@@ -9338,6 +9345,11 @@ int tree_walking_executor::run_pipeline_without_fork(const tree& t, node_index n
 	if (streams_first && capture_pipe[1] >= 0) {
 		read_scratch_file(capture_pipe[1], *capture);
 		close_if_open(capture_pipe[1]);
+	}
+	if (window.open()) [[unlikely]] {
+		const int signo = window.close(pids.data(), pids.size(), _state.signals());
+		if (ended_by != nullptr)
+			*ended_by = signo;
 	}
 	return _state.opts().pipefail ? rightmost_failure : last_status;
 }
@@ -10213,7 +10225,7 @@ first_process starts_with_a_process(const shell_state& state, const tree& t) noe
 // layer keeps, or for what the spawn lane cannot carry, where the layer forks
 // at once for about what the forked lane costs. Under LESH_SPAWN=fork the
 // layer would fork at once for either, so both keep phase 4's refusal. So
-// does a trap on a real signal, where spawn_in_layer refuses too.
+// does a trap on a stop signal, where spawn_in_layer refuses too (#434).
 bool tree_walking_executor::body_fits_layer(const tree& t, std::string_view code) const {
 	(void)code;
 	if (t.root() == syntax::no_node || t.has_errors() || t.holds_no_command())
@@ -10226,7 +10238,7 @@ bool tree_walking_executor::body_fits_layer(const tree& t, std::string_view code
 		case first_process::none:
 			return true;
 		case first_process::command:
-			return _state.spawns_without_fork() && !_state.signal_handlers_installed();
+			return _state.spawns_without_fork() && !_state.signals_need_a_subshell();
 		case first_process::job:
 			return false;
 	}
@@ -10364,8 +10376,10 @@ drain_end after_exit(int fd, tl::string& sink) noexcept {
 // for the job, so the command's exit is watched beside the pipe - kqueue's
 // NOTE_EXIT on Darwin, where kqueue is already among the imports; elsewhere a
 // poll that looks at the child, without reaping it, at a backing-off
-// interval.
-drain_end read_while_running(int fd, pid_t pid, tl::string& sink) noexcept {
+// interval. A signal that interrupts the wait is settled by `window` there
+// and then, while the command it may have come from is still running (#434).
+drain_end read_while_running(int fd, pid_t pid, tl::string& sink, spawn_signal_window& window,
+                             const signal_state& table) noexcept {
 #if defined(__APPLE__)
 	const int kq = ::kqueue();
 	if (kq >= 0) {
@@ -10387,8 +10401,11 @@ drain_end read_while_running(int fd, pid_t pid, tl::string& sink) noexcept {
 			struct kevent64_s events[2];
 			const int got = ::kevent64(kq, nullptr, 0, events, 2, 0, nullptr);
 			if (got < 0) {
-				if (errno == EINTR)
+				if (errno == EINTR) {
+					// A signal: decided now, while its sender's parents are alive.
+					window.settle(&pid, 1, table);
 					continue;
+				}
 				break;
 			}
 			bool exited = false;
@@ -10414,6 +10431,8 @@ drain_end read_while_running(int fd, pid_t pid, tl::string& sink) noexcept {
 	int timeout = 1;
 	for (;;) {
 		const int ready = ::poll(&p, 1, timeout);
+		if (ready < 0 && errno == EINTR)
+			window.settle(&pid, 1, table);
 		if (ready > 0) {
 			if (!read_once(fd, sink))
 				return drain_end::eof;
@@ -10455,12 +10474,20 @@ drain_end read_while_running(int fd, pid_t pid, tl::string& sink) noexcept {
 //   - the search: the lane's private cache keyed on PATH's value (#425), so a
 //     PATH the body changed searches its own value and `hash` lists nothing.
 //
+//   - its parent: this shell, where the forked body's command had a subshell
+//     whose traps were reset and whose interactive defaults were dropped. So
+//     while it runs, the signals that subshell would have answered differently
+//     are held in a spawn_signal_window (#434): one the command, or something
+//     it started, sends this shell (`kill -s INT $PPID`) ends the body with
+//     128+signo when its default action kills, as the dying subshell did, or
+//     does nothing; the trap never runs for it. Any other sender gets this
+//     shell's own answer, as before.
+//
 // Refused, and the body forks as in phase 4: LESH_SPAWN=fork, a process
 // substitution, zsh's command_not_found_handler and autocd (both shell code),
 // redirections the spawn lane keeps on the fork (redirections_fit_spawn), and
-// any trap on a real signal in force (shell_state::signal_handlers_installed):
-// the forked body's command had the subshell as its parent, whose traps were
-// reset, so `kill -s INT $PPID` killed the subshell and not this shell.
+// a trap on a stop signal (shell_state::signals_need_a_subshell): the subshell
+// it would have stopped is one the window cannot stand in for.
 int tree_walking_executor::spawn_in_layer(tl::arena_array<char*>& argv,
                                           const tl::arena_array<std::string_view>& assignments,
                                           tl::arena_blocks& blocks, const command_prefix& cmd,
@@ -10470,9 +10497,8 @@ int tree_walking_executor::spawn_in_layer(tl::arena_array<char*>& argv,
 	if (_state.lookup_function("command_not_found_handler") != nullptr ||
 	    _state.opts().on(zsh_opt::opt::autocd)) [[unlikely]]
 		return kLaneRefused;
-	// A trap on a real signal: a command that signals its parent (`kill -s INT
-	// $PPID`) must reach a subshell whose traps were reset, not this shell.
-	if (_state.signal_handlers_installed()) [[unlikely]]
+	// A trap on a stop signal: `kill -s TSTP $PPID` must stop a real subshell.
+	if (_state.signals_need_a_subshell()) [[unlikely]]
 		return kLaneRefused;
 	if (has_redirections(t, n) && !redirections_fit_spawn(t, n))
 		return kLaneRefused;
@@ -10505,6 +10531,8 @@ int tree_walking_executor::spawn_in_layer(tl::arena_array<char*>& argv,
 	flush_command_streams();
 	std::fflush(nullptr);
 	_state.set_captured_output(nullptr);
+	// Open before the command exists, closed once it is reaped.
+	spawn_signal_window window{_state.signals_a_subshell_resets()};
 	const spawned child = spawn_without_fork(
 		argv, {.output_fd = sink != nullptr ? ends[1] : STDOUT_FILENO, .in_shells_group = true},
 		plan, t, n);
@@ -10512,7 +10540,8 @@ int tree_walking_executor::spawn_in_layer(tl::arena_array<char*>& argv,
 	if (sink != nullptr) {
 		::close(ends[1]);
 		// Drained even when nothing ran: `nosuch 2>&1` put its diagnostic here.
-		if (child.pid > 0 && read_while_running(ends[0], child.pid, *sink) == drain_end::held) {
+		if (child.pid > 0 &&
+		    read_while_running(ends[0], child.pid, *sink, window, _state.signals()) == drain_end::held) {
 			// The command is gone and something it started still holds the
 			// pipe: the rest is read when the `$( )` ends, as a forked body's
 			// jobs' output was, and the body goes on now, as the forked body
@@ -10523,15 +10552,21 @@ int tree_walking_executor::spawn_in_layer(tl::arena_array<char*>& argv,
 			::close(ends[0]);
 		}
 	}
-	if (child.pid == -1)
-		return 1;
-	// 127, 126 or a redirection's 2 when nothing ran, reported already.
-	if (child.pid == 0)
-		return child.status;
-	// No WUNTRACED, for the reason capture_by_spawn gives.
-	int wait_status = 0;
-	(void)reap(child.pid, 0, &wait_status);
-	return status_from_wait(wait_status);
+	// 1 when it could not start, and 127, 126 or a redirection's 2 when
+	// nothing ran, reported already.
+	int status = child.pid == -1 ? 1 : child.status;
+	if (child.pid > 0) {
+		// No WUNTRACED, for the reason capture_by_spawn gives.
+		int wait_status = 0;
+		(void)reap(child.pid, 0, &wait_status);
+		status = status_from_wait(wait_status);
+	}
+	if (window.open()) [[unlikely]] {
+		const pid_t children[1] = {child.pid};
+		if (const int signo = window.close(children, 1, _state.signals()); signo != 0)
+			return end_layer_by_signal(signo);
+	}
+	return status;
 }
 
 // A PIPELINE FROM THE LAYER (#331 phase 5): the pipeline lane (never-fork
@@ -10539,18 +10574,33 @@ int tree_walking_executor::spawn_in_layer(tl::arena_array<char*>& argv,
 // appended after what the body printed. Refused - and the body forks - for
 // whatever that lane refuses, and when a redirection around it took the sink
 // aside (fd 1 is then a file, the forked body's case, kept there), or
-// under a trap on a real signal, as spawn_in_layer.
+// under a trap on a stop signal, as spawn_in_layer. A signal a stage sends
+// this shell is answered as spawn_in_layer answers its command's (#434).
 int tree_walking_executor::pipeline_in_layer(const tree& t, node_index n) {
 	tl::string* const sink = _state.captured_output();
-	if (sink == nullptr || _state.signal_handlers_installed())
+	if (sink == nullptr || _state.signals_need_a_subshell())
 		return kLaneRefused;
 	tl::arena_array<char> out{_pool, 256};
-	const int status = run_pipeline_without_fork(t, n, &out);
+	int ended_by = 0;
+	const int status = run_pipeline_without_fork(t, n, &out, _state.signals_a_subshell_resets(),
+	                                             &ended_by);
 	if (status == kLaneRefused)
 		return status;
 	++_spawned_in_layer;
 	sink->append(std::string_view{out.data(), out.size()});
+	if (ended_by != 0) [[unlikely]]
+		return end_layer_by_signal(ended_by);
 	return status;
+}
+
+// A SIGNAL THAT KILLED THE MISSING SUBSHELL (#434): the body ends here with
+// 128+signo, through the boundary that stops an `exit` (leave_layer), as phase
+// 3's SIGINT containment ends it. Nothing is left pending: the shell itself
+// was never meant to get the signal.
+int tree_walking_executor::end_layer_by_signal(int signo) {
+	_exit_requested = true;
+	_state.set_last_status(128 + signo);
+	return 128 + signo;
 }
 
 int tree_walking_executor::run_subshell_in_layer(const tree& t, node_index n) {

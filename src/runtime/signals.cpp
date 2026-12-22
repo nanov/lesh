@@ -3,11 +3,18 @@
 #include "substrate/numeric.h"
 #include "leshtl/decimal.h"
 
+#include "substrate/lazy_symbol.h"
+
+#include <atomic>
 #include <cctype>
 #include <csignal>
+#include <fcntl.h>
 #include <pthread.h>
 #include <unistd.h>
 #include <cstdlib>
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
 
 // Each platform publishes its own signal names somewhere different, and neither
 // spelling is portable, so the probe is here rather than inline: glibc 2.32 added
@@ -577,6 +584,30 @@ bool signal_state::any_signal_handler() const {
 	return false;
 }
 
+uint64_t signal_state::reset_by_subshell() const noexcept {
+	uint64_t caught = 0;
+	for (int signo = 1; signo < kMaxSignal && signo < 64; ++signo) {
+		const entry& e = _entries[signo];
+		if (e.how == disposition::handler ||
+		    (e.how == disposition::default_action && interactive_default(signo) &&
+		     !e.inherited_ignore_stands))
+			caught |= uint64_t{1} << signo;
+	}
+	if (caught != 0 && needs_a_subshell())
+		caught |= kNeedsASubshell;
+	return caught;
+}
+
+bool signal_state::needs_a_subshell() const noexcept {
+	for (const int signo : {SIGTSTP, SIGTTIN, SIGTTOU})
+		if (_entries[signo].how == disposition::handler)
+			return true;
+	for (int signo = 64; signo < kMaxSignal; ++signo)
+		if (_entries[signo].how == disposition::handler)
+			return true;
+	return false;
+}
+
 void signal_state::set_restart(bool on) {
 	_restart_off = !on;
 	// A layer's table is not the kernel's (set_table_only).
@@ -775,6 +806,222 @@ void signal_state::restore(saved_table& saved) noexcept {
 void signal_state::ignore_interrupts_for_async() {
 	set_ignore(SIGINT);
 	set_ignore(SIGQUIT);
+}
+
+// --- spawn_signal_window (#434) ----------------------------------------------
+
+namespace {
+
+// What the recorder writes. Lock-free atomics, which a handler may touch; the
+// slot index is taken with one fetch_add, and every recorded signal is
+// blocked while the recorder runs (sa_mask), so on one thread nothing
+// interleaves. A delivery past the ring still marks `g_window_arrived`, and
+// close() then treats that signal as an outsider's: the trap runs, as it did
+// before the window existed.
+constexpr int kWindowRing = 16;
+struct window_record {
+	std::atomic<int> signo{0};
+	std::atomic<int> pid{0};
+	std::atomic<int> code{0};
+};
+window_record g_window_ring[kWindowRing];
+std::atomic<int> g_window_used{0};
+std::atomic<uint64_t> g_window_arrived{0};
+static_assert(std::atomic<int>::is_always_lock_free && std::atomic<uint64_t>::is_always_lock_free,
+              "the window's recorder needs lock-free atomics");
+// Main-thread only: whether a window is open (spawn_signal_window's nesting).
+bool g_window_active = false;
+
+extern "C" void record_in_window(int signo, siginfo_t* info, void*) {
+	if (signo <= 0 || signo >= 64)
+		return;
+	g_window_arrived.fetch_or(uint64_t{1} << signo, std::memory_order_relaxed);
+	const int at = g_window_used.fetch_add(1, std::memory_order_relaxed);
+	if (at >= kWindowRing)
+		return;
+	g_window_ring[at].pid.store(info != nullptr ? static_cast<int>(info->si_pid) : 0,
+	                            std::memory_order_relaxed);
+	g_window_ring[at].code.store(info != nullptr ? info->si_code : 0, std::memory_order_relaxed);
+	// Last, so a reader that sees the signal sees its sender too.
+	g_window_ring[at].signo.store(signo, std::memory_order_release);
+}
+
+// The default action of `signo` in the subshell: true when it ends the
+// process. The stop signals never get here (needs_a_subshell).
+bool default_kills(int signo) noexcept {
+	switch (signo) {
+		case SIGCHLD:
+		case SIGURG:
+		case SIGWINCH:
+		case SIGCONT:
+		case SIGTSTP:
+		case SIGTTIN:
+		case SIGTTOU:
+#ifdef SIGINFO
+		case SIGINFO:
+#endif
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__) || \
+    defined(__DragonFly__)
+		case SIGIO:  // the BSDs discard it; Linux's default action kills
+#endif
+			return false;
+		default:
+			return true;
+	}
+}
+
+bool among(pid_t pid, const pid_t* children, size_t count) noexcept {
+	for (size_t i = 0; i < count; ++i)
+		if (children[i] > 0 && children[i] == pid)
+			return true;
+	return false;
+}
+
+// The sender was the command's: one of `children`, below one of them, or gone.
+bool sent_by_command(pid_t sender, const pid_t* children, size_t count) noexcept {
+	if (sender <= 0)
+		return false;  // the kernel or the terminal
+	if (among(sender, children, count))
+		return true;
+	const pid_t self = ::getpid();
+	pid_t at = sender;
+	// Deep enough for any real chain, and an end to a loop the kernel's answers
+	// could form while processes come and go.
+	for (int depth = 0; depth < 64; ++depth) {
+		const pid_t up = parent_of(at);
+		if (up < 0)
+			return at == sender;  // the sender itself is gone: it was the command's
+		if (among(up, children, count))
+			return true;
+		if (up <= 1 || up == self)
+			return false;
+		at = up;
+	}
+	return false;
+}
+
+} // namespace
+
+pid_t parent_of(pid_t pid) noexcept {
+	if (pid <= 0)
+		return -1;
+#if defined(__APPLE__)
+	// sysctl is resolved on first use, not imported (dynamic_surface.py).
+	using fn_t = int (*)(int*, u_int, void*, size_t*, void*, size_t);
+	static const fn_t fn = reinterpret_cast<fn_t>(lesh_lazy_symbol("sysctl"));
+	if (fn == nullptr)
+		return -1;
+	int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, static_cast<int>(pid)};
+	struct kinfo_proc info{};
+	size_t size = sizeof info;
+	if (fn(mib, 4, &info, &size, nullptr, 0) != 0 || size == 0)
+		return -1;
+	return info.kp_eproc.e_ppid;
+#else
+	// /proc/<pid>/stat: "pid (comm) state ppid ...", comm may hold anything.
+	const tl::string name = tl::concat("/proc/", tl::decimal{pid}, "/stat");
+	const int fd = ::open(name.c_str(), O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return -1;
+	char buffer[512];
+	const ssize_t got = ::read(fd, buffer, sizeof buffer - 1);
+	::close(fd);
+	if (got <= 0)
+		return -1;
+	const std::string_view text{buffer, static_cast<size_t>(got)};
+	const size_t close_paren = text.rfind(')');
+	if (close_paren == std::string_view::npos || close_paren + 4 >= text.size())
+		return -1;
+	const digit_run ppid = scan_digits(text.substr(close_paren + 4), 10, INT32_MAX);
+	return ppid.consumed == 0 ? -1 : static_cast<pid_t>(ppid.value);
+#endif
+}
+
+spawn_signal_window::spawn_signal_window(uint64_t caught) noexcept {
+	caught &= ~signal_state::kNeedsASubshell;
+	if (caught == 0 || g_window_active)
+		return;
+	g_window_active = true;
+	_caught = caught;
+	for (window_record& r : g_window_ring)
+		r.signo.store(0, std::memory_order_relaxed);
+	g_window_used.store(0, std::memory_order_relaxed);
+	g_window_arrived.store(0, std::memory_order_relaxed);
+	struct sigaction recorder{};
+	recorder.sa_sigaction = record_in_window;
+	// SA_RESTART: the waits in the window go on, and read EINTR where they
+	// do not. Every caught signal blocked while one is recorded.
+	recorder.sa_flags = SA_SIGINFO | SA_RESTART;
+	sigemptyset(&recorder.sa_mask);
+	for (int signo = 1; signo < 64; ++signo)
+		if ((caught >> signo) & 1)
+			sigaddset(&recorder.sa_mask, signo);
+	for (int signo = 1; signo < 64; ++signo)
+		if ((caught >> signo) & 1)
+			(void)::sigaction(signo, &recorder, &_saved[signo]);
+}
+
+// Left without close() - a launch that failed: every signal that arrived is
+// re-delivered, as an outsider's would be.
+spawn_signal_window::~spawn_signal_window() {
+	if (_caught == 0)
+		return;
+	for (int signo = 1; signo < 64; ++signo)
+		if ((_caught >> signo) & 1)
+			(void)::sigaction(signo, &_saved[signo], nullptr);
+	_caught = 0;
+	g_window_active = false;
+	const uint64_t arrived = g_window_arrived.load(std::memory_order_relaxed);
+	for (int signo = 1; signo < 64; ++signo)
+		if ((arrived >> signo) & 1)
+			(void)::raise(signo);
+}
+
+int spawn_signal_window::close(const pid_t* children, size_t count,
+                               const signal_state& table) noexcept {
+	if (_caught == 0)
+		return 0;
+	for (int signo = 1; signo < 64; ++signo)
+		if ((_caught >> signo) & 1)
+			(void)::sigaction(signo, &_saved[signo], nullptr);
+	// Every recorder call on this thread is over: the dispositions are back.
+	settle(children, count, table);
+	_caught = 0;
+	g_window_active = false;
+	uint64_t outside = _outside;
+	// Past the ring, or a slot taken and never written: whatever arrived is
+	// treated as an outsider's, and the trap runs as it did before #434.
+	if (g_window_used.load(std::memory_order_relaxed) > _settled)
+		outside |= g_window_arrived.load(std::memory_order_relaxed);
+	for (int signo = 1; signo < 64; ++signo)
+		if ((outside >> signo) & 1)
+			(void)::raise(signo);
+	return _ends;
+}
+
+void spawn_signal_window::settle(const pid_t* children, size_t count,
+                                 const signal_state& table) noexcept {
+	if (_caught == 0)
+		return;
+	const int used = g_window_used.load(std::memory_order_acquire);
+	for (; _settled < used && _settled < kWindowRing; ++_settled) {
+		const window_record& r = g_window_ring[_settled];
+		// Written last by the recorder: 0 is a slot taken and not yet filled.
+		const int signo = r.signo.load(std::memory_order_acquire);
+		if (signo <= 0)
+			break;
+		const auto sender = static_cast<pid_t>(r.pid.load(std::memory_order_relaxed));
+		const int code = r.code.load(std::memory_order_relaxed);
+		// A SIGCHLD the kernel sent for a child's exit or stop is the one the
+		// shell got from the subshell's own exit: the shell's.
+		const bool state_change = signo == SIGCHLD && code != SI_USER && code != SI_QUEUE;
+		if (state_change || !sent_by_command(sender, children, count)) {
+			_outside |= uint64_t{1} << signo;
+			continue;
+		}
+		if (_ends == 0 && default_kills(signo) && table.disposition_of(signo) != disposition::ignore)
+			_ends = signo;
+	}
 }
 
 } // namespace lesh::runtime

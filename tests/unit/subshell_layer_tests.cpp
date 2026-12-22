@@ -265,13 +265,19 @@ TEST_F(SubshellLayerLane, WhatTheSpawnLaneCannotCarryForks) {
 	// A job.
 	EXPECT_EQ(run_counting("x=$(:; /bin/echo j & wait)", spawned), 1u);
 	EXPECT_EQ(value_of("x"), "j");
-	// A trap on a real signal: the command's parent must be a subshell.
-	EXPECT_EQ(run_counting("trap ': ' USR2; x=$(:; /bin/echo t; echo u | tr u U)", spawned), 1u);
+	// A trap on a real signal spawns, under a spawn_signal_window (#434).
+	EXPECT_EQ(run_counting("trap ': ' USR2; x=$(:; /bin/echo t; echo u | tr u U)", spawned), 0u);
+	EXPECT_EQ(spawned, 2u);
+	EXPECT_EQ(value_of("x"), "t\nU");
+	EXPECT_EQ(layered("x=$(/bin/echo s; echo v)"), 1u);   // starts with it: the layer too
+	EXPECT_EQ(value_of("x"), "s\nv");
+	// A trap on a job-control stop: the subshell it would stop must be real.
+	EXPECT_EQ(run_counting("trap ': ' TSTP; x=$(:; /bin/echo t; echo u | tr u U)", spawned), 1u);
 	EXPECT_EQ(spawned, 0u);
 	EXPECT_EQ(value_of("x"), "t\nU");
 	EXPECT_EQ(layered("x=$(/bin/echo s; echo v)"), 0u);   // starts with it: the forked lane
 	EXPECT_EQ(value_of("x"), "s\nv");
-	EXPECT_EQ(run_counting("trap - USR2; trap ': ' EXIT; x=$(:; /bin/echo e)", spawned), 0u);
+	EXPECT_EQ(run_counting("trap - TSTP USR2; trap ': ' EXIT; x=$(:; /bin/echo e)", spawned), 0u);
 	EXPECT_EQ(spawned, 1u);
 	EXPECT_EQ(run_counting("trap - EXIT", spawned), 0u);
 	// LESH_SPAWN=fork: phase 4's lazy fork, and a body that starts with an
@@ -282,6 +288,36 @@ TEST_F(SubshellLayerLane, WhatTheSpawnLaneCannotCarryForks) {
 	EXPECT_EQ(value_of("x"), "e\nf");
 	EXPECT_EQ(layered("x=$(/bin/echo e; echo f)"), 0u);
 	EXPECT_EQ(value_of("x"), "e\nf");
+}
+
+TEST_F(SubshellLayerLane, TheInteractiveDefaultsSpawnUnderTheWindow) {
+	// #434: the interactive defaults no longer keep the lazy fork; the window
+	// swaps QUIT and TERM off their SIG_IGN for the command and puts it back.
+	// A state of its own, made after the guard: the fixture's read whatever
+	// dispositions an earlier suite left as "inherited" (#37).
+	const lesh::testing::interactive_disposition_guard guard;
+	shell_state own;
+	own.set_interactive(true);
+	for (const int signo : {SIGQUIT, SIGTERM}) {
+		struct sigaction now{};
+		sigaction(signo, nullptr, &now);
+		ASSERT_EQ(now.sa_handler, SIG_IGN) << "before " << signo;
+	}
+	tree_walking_executor ex{pool, own};
+	const std::string source = "x=$(:; /bin/echo t; echo u | tr u U); y=$(/bin/echo s; echo v)";
+	const auto parsed = parse(pool, source, &own);
+	(void)ex.run(parsed);
+	EXPECT_EQ(ex.forked_out_of_layer(), 0u);
+	EXPECT_EQ(ex.spawned_in_layer(), 3u);
+	std::string_view v;
+	EXPECT_TRUE(own.lookup("x", v) && v == "t\nU");
+	EXPECT_TRUE(own.lookup("y", v) && v == "s\nv");
+	for (const int signo : {SIGQUIT, SIGTERM}) {
+		struct sigaction now{};
+		sigaction(signo, nullptr, &now);
+		EXPECT_EQ(now.sa_handler, SIG_IGN) << signo;
+	}
+	own.set_interactive(false);
 }
 
 TEST_F(SubshellLayerLane, BuiltinsWithEffectsOutsideTheLayerForkTheBody) {
@@ -841,10 +877,11 @@ TEST_F(SubshellLayerEquivalence, ThePathTheBodySetIsTheOneSearched) {
 	          "[in-a\n0]\n[in-b\n0]\n[in-a\nin-b]\n[127]\nnone 127\n");
 }
 
-TEST_F(SubshellLayerEquivalence, ATrapOnARealSignalKeepsTheFork) {
+TEST_F(SubshellLayerEquivalence, UnderATrapTheCommandsSignalIsTheSubshells) {
 	// yash's sigint1-p.tst "cmdsub, other, command -> keep": the command signals
-	// its parent, which must be a subshell whose traps were reset - so the
-	// subshell dies and the shell's trap never runs, in all three lanes.
+	// its parent, which was a subshell whose traps were reset - so the subshell
+	// died and the shell's trap never ran. Since #434 the layer spawns it under
+	// a spawn_signal_window and answers the same, in all three lanes.
 	EXPECT_EQ(run("exec 2>/dev/null\n"
 	              "trap 'echo trapped; trap - INT' INT\n"
 	              "x=$(/bin/sh -c 'kill -s INT $PPID'; echo not printed); s=$?; echo \"[$x] $s\"\n"
@@ -852,9 +889,87 @@ TEST_F(SubshellLayerEquivalence, ATrapOnARealSignalKeepsTheFork) {
 	              "x=$(f; /bin/sh -c 'kill -s INT $PPID'; echo not printed); s=$?; echo \"[$x] $s\"\n"
 	              "trap 'echo trapped-term' TERM\n"
 	              "x=$(f; /bin/sh -c 'kill -s TERM $PPID' | cat; echo not printed); s=$?;"
-	              " echo \"[$x] $s\"\n")
+	              " echo \"[$x] $s\"\n"
+	              "trap 'echo trapped-hup' HUP\n"
+	              "x=$(:; /bin/sh -c 'kill -s HUP $PPID'; echo not printed); s=$?; echo \"[$x] $s\"\n"
+	              "trap 'echo trapped-usr1' USR1\n"
+	              "x=$(:; /bin/sh -c 'kill -s USR1 $PPID; kill -s HUP $PPID'; echo not printed);"
+	              " s=$?; echo \"[$x] $s\"\n"
+	              "echo end\n")
 	              .out,
-	          "[] 130\n[] 130\n[] 143\n");
+	          "[] 130\n[] 130\n[] 143\n[] 129\n[] " + std::to_string(128 + SIGUSR1) + "\nend\n");
+}
+
+TEST_F(SubshellLayerEquivalence, ASenderBelowTheCommandOrGoneIsTheCommands) {
+	// A grandchild that has exited by the time the shell asks (the command
+	// waits for it), one that outlives the command (settled while the command
+	// runs, its parent chain intact), and a pipeline stage's.
+	EXPECT_EQ(run("exec 2>/dev/null\n"
+	              "trap 'echo trapped' USR1\n"
+	              "x=$(:; /bin/sh -c 'p=$PPID; /bin/sh -c \"kill -s USR1 $p\"; echo child';"
+	              " echo not printed); s=$?; echo \"[$x] $s\"\n"
+	              "x=$(:; /bin/sh -c 'p=$PPID; (kill -s USR1 $p; sleep 1) & sleep 0.3';"
+	              " echo not printed); s=$?; echo \"[$x] $s\"\n"
+	              "x=$(:; /bin/sh -c 'kill -s USR1 $PPID' | cat; echo not printed); s=$?;"
+	              " echo \"[$x] $s\"\n"
+	              "echo end\n")
+	              .out,
+	          "[child] " + std::to_string(128 + SIGUSR1) + "\n[] " + std::to_string(128 + SIGUSR1) +
+	              "\n[] " + std::to_string(128 + SIGUSR1) + "\nend\n");
+}
+
+TEST_F(SubshellLayerEquivalence, ADefaultIgnoreOrIgnoredSignalFromTheCommandDoesNothing) {
+	// The subshell's default action for WINCH and CHLD discards them, and it
+	// kept an ignore: the body goes on, and the trap does not run for them. A
+	// command's exit still gives the shell its SIGCHLD, as the subshell's did.
+	EXPECT_EQ(run("exec 2>/dev/null\n"
+	              "trap 'echo trapped-winch' WINCH\n"
+	              "x=$(:; /bin/sh -c 'kill -s WINCH $PPID'; echo printed); s=$?; echo \"[$x] $s\"\n"
+	              "trap 'echo trapped-chld' CHLD\n"
+	              "x=$(:; /bin/sh -c 'kill -s CHLD $PPID'; echo printed); s=$?; echo \"[$x] $s\"\n"
+	              "trap - CHLD\n"
+	              "trap '' HUP\n"
+	              "x=$(:; /bin/sh -c 'kill -s HUP $PPID'; echo printed); s=$?; echo \"[$x] $s\"\n")
+	              .out,
+	          "[printed] 0\ntrapped-chld\n[printed] 0\n[printed] 0\n");
+}
+
+TEST_F(SubshellLayerEquivalence, AnOutsidersSignalStillRunsTheTrap) {
+	// Sent to the shell by a job, not by the command in `$( )`: the shell's
+	// trap runs after the substitution, which goes on, in every lane - the
+	// pending ones in signal order.
+	EXPECT_EQ(run("me=$$\n"
+	              "trap 'echo trapped-usr1' USR1\n"
+	              "trap 'echo trapped-term' TERM\n"
+	              "( sleep 0.3; kill -s USR1 $me; kill -s TERM $me ) &\n"
+	              "x=$(:; sleep 1; echo printed); s=$?; echo \"[$x] $s\"\n"
+	              "wait\n")
+	              .out,
+	          "trapped-term\ntrapped-usr1\n[printed] 0\n");
+}
+
+TEST_F(SubshellLayerEquivalence, TheInteractiveDefaultsAreTheSubshells) {
+	// `-i` with no terminal: INT caught, QUIT and TERM ignored - and dropped by
+	// the subshell, which the command's `kill $PPID` killed (yash's sig*5-p
+	// "cmdsub keep -> keep"). An outsider's QUIT and TERM are still ignored.
+	const std::string home = "HOME='" + scratch.dir() + "' XDG_CONFIG_HOME='" + scratch.dir() + "' ";
+	const std::string script =
+		"unsetopt autocd 2>/dev/null\n"
+		"x=$(:; /bin/sh -c 'kill -s QUIT $PPID'; echo not printed); s=$?; echo \"quit [$x] $s\"\n"
+		"x=$(:; /bin/sh -c 'kill -s TERM $PPID'; echo not printed); s=$?; echo \"term [$x] $s\"\n"
+		"x=$(:; /bin/sh -c 'kill -s INT $PPID'; echo not printed); s=$?; echo \"int [$x] $s\"\n"
+		"x=$(:; /bin/sh -c 'kill -s TERM $PPID' | cat; echo no); s=$?; echo \"pipe [$x] $s\"\n"
+		"me=$$\n"
+		"( sleep 0.3; kill -s TERM $me; kill -s QUIT $me ) &\n"
+		"x=$(:; sleep 1; echo printed); s=$?; echo \"outside [$x] $s\"\n"
+		"wait\necho end\n";
+	const std::string expected = "quit [] 131\nterm [] 143\nint [] 130\npipe [] 143\n"
+	                             "outside [printed] 0\nend\n";
+	for (const char* lane : {"LESH_SUBSHELL=fork ", "LESH_SPAWN=fork ", ""}) {
+		const outcome got = run_in(script, (home + lane).c_str(), "-i");
+		EXPECT_EQ(got.out, expected) << lane;
+		EXPECT_EQ(got.status, 0) << lane;
+	}
 }
 
 TEST_F(SubshellLayerEquivalence, WithoutATrapAKilledParentIsTheShellInTheSpawnLane) {
