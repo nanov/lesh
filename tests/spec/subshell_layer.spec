@@ -830,3 +830,62 @@ EOF
 --- Q08
 f() { :; }; x=$(f; [ -t 1 ] && echo tty || echo pipe); echo $x
 x=$(f; test -p /dev/stdout && echo pipe || echo other); echo $x
+
+
+
+# ---- R. #331 phase 5: externals and pipelines spawned from the layer ----
+#
+# An external command or a pipeline of externals and pure builtins in a body
+# that runs in the layer is spawned from there, with the capture on its fd 1,
+# and the body goes on in the layer. It sees the layer's environment and
+# directory; its output lands between what the body printed around it.
+
+# R01: phase 5 (the layer's environment)
+--- R01
+x=$(a=1; export a; /usr/bin/env | grep '^a='; echo $a); echo "[$x] [${a-unset}]"
+/usr/bin/env | grep -c '^a=' || :
+export E=outer; x=$(E=inner; /usr/bin/env | grep '^E='); echo "[$x]"; /usr/bin/env | grep '^E='
+x=$(b=2 /usr/bin/env | grep '^b='; echo "[${b-unset}]"); echo "$x"
+
+# R02: phase 5 (the layer's directory)
+--- R02
+T=$PWD; mkdir d; : >d/inside
+x=$(cd d && ls); echo "[$x]"
+x=$(cd d; ls; cd ..; ls -d d); echo "[$x]"
+[ "$PWD" = "$T" ] && echo home
+
+# R03: phase 5 (order, stderr, and a body that starts with the external)
+--- R03
+f() { :; }
+x=$(echo a; /bin/echo b; echo c; printf 'd\n' | tr d D; echo e); echo "[$x]"
+x=$(/bin/echo first; echo second); echo "[$x]"
+x=$(for p in a/x b/y; do basename $p; done); echo "[$x]"
+x=$(f; /bin/sh -c 'echo out; echo err >&2' 2>&1; echo z); echo "[$x]"
+x=$(f; { /bin/echo in; } >file; /bin/echo out); echo "[$x]"; cat file
+x=$(f; /bin/sh -c '[ -t 1 ] && echo tty || echo pipe'); echo $x
+
+# R04: phase 5 (status, errexit, a command not found)
+--- R04
+f() { :; }
+x=$(f; /bin/sh -c 'exit 7'; echo "st=$?"); echo "[$x]"
+# stderr silenced: dash reports the signal, lesh does not
+{ x=$(f; /bin/sh -c 'kill -TERM $$'; echo "st=$?"); } 2>/dev/null; echo "[$x]"
+x=$(set -e; /bin/echo a; /usr/bin/false; echo no); echo "[$x] $?"
+x=$(a=1; printf '%s\n' x y | grep y; echo "$a $?"); echo "[$x]"
+{ x=$(f; nosuch_command_331; echo "st=$?"); } 2>/dev/null; echo "[$x]"
+
+# R05: phase 5 (a PATH the body sets is the one searched)
+--- R05
+mkdir a b
+printf '#!/bin/sh\necho in-a\n' >a/tool; printf '#!/bin/sh\necho in-b\n' >b/tool
+chmod +x a/tool b/tool
+x=$(PATH=$PWD/a:$PATH; tool; echo $?); echo "[$x]"
+x=$(PATH=$PWD/b:$PATH; tool; echo $?); echo "[$x]"
+x=$(PATH=$PWD/a:$PATH; tool; PATH=$PWD/b; tool); echo "[$x]"
+x=$(PATH=/nonexistent; tool 2>/dev/null; echo $?); echo "[$x]"
+tool 2>/dev/null || echo "none $?"
+
+# R06: phase 5 (output past a pipe's buffer)
+--- R06
+x=$(:; seq 1 30000; echo end); echo ${#x}
+x=$(:; seq 1 30000 | tr 0 o; echo end); echo ${#x}

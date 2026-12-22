@@ -186,7 +186,11 @@ TEST_F(ExecutorPipelineLane, AWholeCaptureBodyTakesIt) {
 	EXPECT_EQ(value_of("y"), "0");
 	EXPECT_EQ(laned("set -o pipefail; x=$(/usr/bin/false | /usr/bin/true); y=$?; set +o pipefail"), 1u);
 	EXPECT_EQ(value_of("y"), "1");
-	// Not the whole body.
+	// Not the whole body: the layer around it takes the lane from there
+	// (#331 phase 5), and without the layer the body forks.
+	EXPECT_EQ(laned("x=$(echo a | /usr/bin/tr a b; :)"), 1u);
+	EXPECT_EQ(value_of("x"), "b");
+	state.set_subshells_in_layer(false);
 	EXPECT_EQ(laned("x=$(echo a | /usr/bin/tr a b; :)"), 0u);
 	EXPECT_EQ(value_of("x"), "b");
 }
