@@ -169,6 +169,28 @@ TEST_F(AllocationTest, ExpansionNeverFallsBackToTheHeap) {
 	}
 }
 
+TEST_F(AllocationTest, CaseFlagsAndClassesBeyondAsciiNeverFallBackToTheHeap) {
+	// #397: (U) (L) (C), :u :l and [[:class:]] on text that is not ASCII read
+	// the substrate's tables and write into the arena, as the ASCII path does.
+	runtime::shell_state state;
+	std::ignore = state.set("VAR", "t\xc3\xa9n\xc3\xa9" "breux \xce\xa9\xce\xbc\xce\xad \xc4\xb0 \xe2\xb1\xa5");
+	for (const char* src : {"echo ${(U)VAR}", "echo ${(L)VAR}", "echo ${(C)VAR}", "echo ${VAR:u}",
+	                        "echo ${VAR:l}", "echo ${VAR//[[:alpha:]]/x}", "echo ${VAR#[[:upper:]]}"}) {
+		tl::buffer_pool fresh{BUFFER_POOL_SIZE};
+		const syntax::tree t = syntax::parse(fresh, src);
+		const syntax::node_index cmd = t.child_of(t[t.root()], 0);
+
+		tl::metrics::allocations().reset();
+		runtime::expander ex{fresh, state};
+		tl::arena_array<std::string_view> fields{fresh, 8};
+		for (uint32_t i = 0; i < t[cmd].children_count; ++i)
+			ex.expand_word(t, t.child_of(t[cmd], i), fields);
+
+		EXPECT_EQ(heap(), 0u) << "expanding \"" << src << "\" fell back to malloc";
+		EXPECT_GE(fields.size(), 2u) << src;
+	}
+}
+
 TEST_F(AllocationTest, LexingAllocatesNothingWhatsoever) {
 	// The lexer owns no memory at all - that is what makes it safe to run on every
 	// keystroke over a buffer the editor owns.

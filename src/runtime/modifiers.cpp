@@ -1,6 +1,7 @@
 #include "runtime/modifiers.h"
 
 #include "substrate/grapheme.h"
+#include "substrate/unicode_ctype.h"
 #include "syntax/lexer.h"
 
 #include <climits>
@@ -14,49 +15,6 @@ namespace {
 void put(tl::arena_array<char>& out, std::string_view bytes) noexcept {
 	if (!bytes.empty())
 		std::memcpy(out.extend(bytes.size()), bytes.data(), bytes.size());
-}
-
-// The case pair of `cp` in the scripts change_case knows, or `cp` itself.
-char32_t upper_of(char32_t cp) noexcept {
-	if (cp >= U'a' && cp <= U'z')
-		return cp - 32;
-	if (cp >= 0xE0 && cp <= 0xFE && cp != 0xF7)
-		return cp - 32;
-	if (cp == 0xFF)
-		return 0x178;
-	if ((cp >= 0x100 && cp <= 0x137) || (cp >= 0x14A && cp <= 0x177))
-		return cp & ~char32_t{1};
-	if ((cp >= 0x139 && cp <= 0x148) || (cp >= 0x179 && cp <= 0x17E))
-		return (cp & 1) != 0 ? cp : cp - 1;
-	if (cp == 0x3C2)
-		return 0x3A3;
-	if (cp >= 0x3B1 && cp <= 0x3C9)
-		return cp - 32;
-	if (cp >= 0x430 && cp <= 0x44F)
-		return cp - 32;
-	if (cp >= 0x450 && cp <= 0x45F)
-		return cp - 80;
-	return cp;
-}
-
-char32_t lower_of(char32_t cp) noexcept {
-	if (cp >= U'A' && cp <= U'Z')
-		return cp + 32;
-	if (cp >= 0xC0 && cp <= 0xDE && cp != 0xD7)
-		return cp + 32;
-	if (cp == 0x178)
-		return 0xFF;
-	if ((cp >= 0x100 && cp <= 0x137) || (cp >= 0x14A && cp <= 0x177))
-		return cp | 1;
-	if ((cp >= 0x139 && cp <= 0x148) || (cp >= 0x179 && cp <= 0x17E))
-		return (cp & 1) != 0 ? cp + 1 : cp;
-	if (cp >= 0x391 && cp <= 0x3A9 && cp != 0x3A2)
-		return cp + 32;
-	if (cp >= 0x410 && cp <= 0x42F)
-		return cp + 32;
-	if (cp >= 0x400 && cp <= 0x40F)
-		return cp + 80;
-	return cp;
 }
 
 // The bytes zsh's `:q` escapes wherever they stand; `=` and `~` only lead.
@@ -148,29 +106,8 @@ std::string_view extension(std::string_view path) noexcept {
 }
 
 void change_case(std::string_view text, bool upper, tl::arena_array<char>& out) noexcept {
-	for (size_t i = 0; i < text.size();) {
-		const auto byte = static_cast<unsigned char>(text[i]);
-		if (byte < 0x80) {
-			char c = text[i];
-			if (upper && c >= 'a' && c <= 'z')
-				c = static_cast<char>(c - 32);
-			else if (!upper && c >= 'A' && c <= 'Z')
-				c = static_cast<char>(c + 32);
-			out.push(c);
-			++i;
-			continue;
-		}
-		const grapheme::decoded d = grapheme::decode(text, i);
-		const char32_t mapped = d.valid ? (upper ? upper_of(d.cp) : lower_of(d.cp)) : d.cp;
-		// Every pair above is two bytes on both sides.
-		if (d.valid && mapped != d.cp && d.length == 2 && mapped >= 0x80 && mapped < 0x800) {
-			out.push(static_cast<char>(0xC0 | (mapped >> 6)));
-			out.push(static_cast<char>(0x80 | (mapped & 0x3F)));
-		} else {
-			put(out, text.substr(i, d.length));
-		}
-		i += d.length;
-	}
+	unicode::change_case(text, upper ? unicode::case_change::upper : unicode::case_change::lower,
+	                     [&](char c) { out.push(c); });
 }
 
 void quote(std::string_view text, tl::arena_array<char>& out) noexcept {

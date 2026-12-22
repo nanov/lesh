@@ -8,6 +8,7 @@
 #include "syntax/parser.h"
 #include "substrate/grapheme.h"
 #include "substrate/numeric.h"
+#include "substrate/unicode_ctype.h"
 #include "leshtl/decimal.h"
 #include "leshtl/nul_terminated.h"
 
@@ -3081,6 +3082,16 @@ void justify_right(tl::small_string& value, uint32_t width, bool zeros, bool num
 	value = std::move(padded);
 }
 
+// typeset -u / -l on a value that is not all ASCII (#397): Unicode's simple
+// case mapping, into a copy because a character can change length. Out of line
+// so derive_value's ASCII loop compiles as it did.
+[[gnu::cold, gnu::noinline]] void change_case_beyond_ascii(tl::small_string& out, bool upper) {
+	tl::small_string mapped;
+	unicode::change_case(out.view(), upper ? unicode::case_change::upper : unicode::case_change::lower,
+	                     [&](char m) { mapped.push_back(m); });
+	out.assign(mapped.view());
+}
+
 } // namespace
 
 bool shell_state::derive_value(uint8_t attrs, uint32_t width, std::string_view raw,
@@ -3140,14 +3151,18 @@ bool shell_state::derive_value(uint8_t attrs, uint32_t width, std::string_view r
 	}
 	if ((attrs & (attr_lower | attr_upper)) != 0) {
 		const bool upper = (attrs & attr_upper) != 0;
+		// Branch-free, so it vectorises with the ASCII check folded in (#397).
+		const unsigned char from = upper ? 'a' : 'A';
+		unsigned char seen = 0;
 		char* const bytes = out.data();
-		for (size_t i = 0; i < out.size(); ++i) {
-			char& c = bytes[i];
-			if (upper && c >= 'a' && c <= 'z')
-				c = static_cast<char>(c - 'a' + 'A');
-			else if (!upper && c >= 'A' && c <= 'Z')
-				c = static_cast<char>(c - 'A' + 'a');
+		const size_t size = out.size();
+		for (size_t i = 0; i < size; ++i) {
+			const auto c = static_cast<unsigned char>(bytes[i]);
+			seen |= c;
+			bytes[i] = static_cast<char>(c ^ (static_cast<unsigned char>(c - from) < 26 ? 0x20 : 0));
 		}
+		if ((seen & 0x80) != 0) [[unlikely]]
+			change_case_beyond_ascii(out, upper);
 	}
 	if (width != 0) {
 		if ((attrs & attr_left) != 0)

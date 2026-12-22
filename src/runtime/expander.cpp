@@ -11,6 +11,7 @@
 #include "substrate/assert.h"
 #include "substrate/char_utils.h"
 #include "substrate/grapheme.h"
+#include "substrate/unicode_ctype.h"
 
 #include "syntax/lexer.h"
 
@@ -3441,17 +3442,8 @@ constexpr char closing_delimiter(char open) noexcept {
 	}
 }
 
-bool is_word_alnum(unsigned char c) noexcept {
-	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-	       c >= 0x80;
-}
-
 char ascii_lower(char c) noexcept {
 	return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
-}
-
-char ascii_upper(char c) noexcept {
-	return c >= 'a' && c <= 'z' ? static_cast<char>(c - 'a' + 'A') : c;
 }
 
 bool is_digit(char c) noexcept {
@@ -5597,19 +5589,13 @@ operated:
 	};
 	// 12: case.
 	if (f.case_mode != 0) {
+		// Every character by Unicode's simple case mapping (#397), and for (C)
+		// a word starts after any character that is not [:alnum:].
+		const unicode::case_change mode = f.case_mode == 'L'   ? unicode::case_change::lower
+		                                  : f.case_mode == 'U' ? unicode::case_change::upper
+		                                                       : unicode::case_change::capitalize;
 		rewrite([&](std::string_view w, tl::arena_array<char>& b) {
-			bool in_word = false;
-			for (const char c : w) {
-				char o = c;
-				if (f.case_mode == 'L')
-					o = ascii_lower(c);
-				else if (f.case_mode == 'U')
-					o = ascii_upper(c);
-				else
-					o = in_word ? ascii_lower(c) : ascii_upper(c);
-				in_word = is_word_alnum(static_cast<unsigned char>(c));
-				b.push(o);
-			}
+			unicode::change_case(w, mode, [&](char c) { b.push(c); });
 		});
 	}
 	// 13: escapes, then prompt sequences (#370): `(%)` the escapes, `(%%)` a

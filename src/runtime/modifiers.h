@@ -30,8 +30,8 @@ namespace lesh::runtime::modifier {
 // `:e`: the last component's extension, empty when it has none (rembutext).
 [[nodiscard]] std::string_view extension(std::string_view path) noexcept;
 
-// `:u` and `:l`. ASCII, Latin-1, Greek and Cyrillic: lesh links no locale's
-// case tables, and every other character is copied as it is.
+// `:u` and `:l`: every character by Unicode's simple case mapping
+// (substrate/unicode_ctype.h), whatever the locale; `ß` stays `ß`.
 void change_case(std::string_view text, bool upper, tl::arena_array<char>& out) noexcept;
 // `:q`: quoted with backslashes so the shell reads it back as itself, and a
 // byte that is not printable as `$'\NNN'` (quotestring's QT_BACKSLASH).

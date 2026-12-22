@@ -583,15 +583,100 @@ TEST(PatternUtf8, RangesCompareCodePoints) {
 	EXPECT_FALSE(pattern_match("[a-z]", kEacute));
 }
 
-TEST(PatternUtf8, ClassesStayAsciiAndTakeOneCharacter) {
-	// POSIX classes keep their locale-free ASCII meaning (see in_class), so é is
-	// not [:alpha:] here - zsh and bash say it is; a divergence kept deliberately
-	// until lesh has Unicode categories. What #238 fixes is the WIDTH: whichever
-	// way the class answers, it answers for the whole character.
-	EXPECT_FALSE(pattern_match("[[:alpha:]]", kEacute));
-	EXPECT_TRUE(pattern_match("[![:alpha:]]", kEacute));
+TEST(PatternUtf8, ClassesAnswerForTheWholeCharacterByItsCategory) {
+	// #238 made a class take the whole character; #397 makes it answer by the
+	// character's General_Category, as zsh and bash do: é is [:alpha:].
+	EXPECT_TRUE(pattern_match("[[:alpha:]]", kEacute));
+	EXPECT_FALSE(pattern_match("[![:alpha:]]", kEacute));
 	EXPECT_TRUE(pattern_match("[[:alpha:]\xC3\xA9]", kEacute));
-	EXPECT_EQ(match_prefix("[![:alpha:]]", kMixed, false), 2u);
+	EXPECT_EQ(match_prefix("[[:alpha:]]", kMixed, false), 2u);
+	EXPECT_EQ(match_prefix("[![:alpha:]]", "\xE2\x82\xAC" "a", false), 3u);  // €
+	EXPECT_FALSE(pattern_match("[[:alpha:]]", "\xC3")) << "half of é is no letter";
+	EXPECT_TRUE(pattern_match("[![:alpha:]]", "\xC3"));
+	EXPECT_FALSE(pattern_match("[[:print:]]", "\xC3")) << "a byte that starts no character";
+	EXPECT_FALSE(pattern_match("[[:nosuch:]]", kEacute));
+}
+
+namespace {
+
+// Whether `[[:<name>:]]` holds `ch`, through the character matcher.
+bool holds(std::string_view name, std::string_view ch) {
+	std::string pattern = "[[:";
+	pattern.append(name);
+	pattern.append(":]]");
+	return pattern_match(pattern, ch);
+}
+
+} // namespace
+
+TEST(PatternUtf8, LettersOfEveryScriptAreAlphaAndCasedOnesUpperOrLower) {
+	for (const std::string_view upper : {"\xC3\x89", "\xCE\xA9", "\xD0\x96", "\xE1\xBC\x98",
+	                                     "\xEF\xBC\xA6"}) {  // É Ω Ж Ἐ Ｆ
+		EXPECT_TRUE(holds("alpha", upper)) << upper;
+		EXPECT_TRUE(holds("upper", upper)) << upper;
+		EXPECT_FALSE(holds("lower", upper)) << upper;
+		EXPECT_TRUE(holds("alnum", upper)) << upper;
+		EXPECT_FALSE(holds("xdigit", upper)) << upper << ": only 0-9 a-f A-F";
+	}
+	for (const std::string_view lower : {"\xC3\xA9", "\xC3\x9F", "\xCF\x89", "\xD0\xB6"}) {  // é ß ω ж
+		EXPECT_TRUE(holds("lower", lower)) << lower;
+		EXPECT_FALSE(holds("upper", lower)) << lower;
+	}
+	// Uncased letters - CJK, kana, Hebrew, Thai, a modifier letter - are alpha
+	// and neither case; so is a titlecase digraph, as in zsh.
+	for (const std::string_view uncased : {"\xE6\xBC\xA2", "\xE3\x83\x9B", "\xD7\x90",
+	                                       "\xE0\xB8\x81", "\xCA\xB0", "\xC7\x85"}) {
+		EXPECT_TRUE(holds("alpha", uncased)) << uncased;
+		EXPECT_FALSE(holds("upper", uncased)) << uncased;
+		EXPECT_FALSE(holds("lower", uncased)) << uncased;
+	}
+}
+
+TEST(PatternUtf8, MarksNumbersAndSymbolsAreNotLetters) {
+	// U+0301 COMBINING ACUTE on its own: graph, no letter.
+	EXPECT_FALSE(holds("alpha", "\xCC\x81"));
+	EXPECT_TRUE(holds("graph", "\xCC\x81"));
+	// ARABIC-INDIC THREE: alnum, not digit - ISO C's iswdigit is 0-9, and zsh agrees.
+	EXPECT_TRUE(holds("alnum", "\xD9\xA3"));
+	EXPECT_FALSE(holds("digit", "\xD9\xA3"));
+	EXPECT_FALSE(holds("xdigit", "\xD9\xA3"));
+	// ½ ² Ⅳ: numbers that are no Nd.
+	for (const std::string_view n : {"\xC2\xBD", "\xC2\xB2", "\xE2\x85\xA3"}) {
+		EXPECT_FALSE(holds("alnum", n)) << n;
+		EXPECT_TRUE(holds("graph", n)) << n;
+	}
+	// € × ©: symbols are print and not punct; « § EM DASH are punct.
+	for (const std::string_view sym : {"\xE2\x82\xAC", "\xC3\x97", "\xC2\xA9"}) {
+		EXPECT_FALSE(holds("punct", sym)) << sym;
+		EXPECT_TRUE(holds("print", sym)) << sym;
+	}
+	for (const std::string_view p : {"\xC2\xAB", "\xC2\xA7", "\xE2\x80\x94"})
+		EXPECT_TRUE(holds("punct", p)) << p;
+	// An emoji and a private-use character are graph.
+	EXPECT_TRUE(holds("graph", "\xF0\x9F\x98\x80"));
+	EXPECT_TRUE(holds("graph", "\xEE\x80\x80"));
+	// Unassigned U+0378 is in no class.
+	for (const std::string_view k : {"alpha", "print", "graph", "punct", "cntrl", "space"})
+		EXPECT_FALSE(holds(k, "\xCD\xB8")) << k;
+}
+
+TEST(PatternUtf8, SpacesAndControlsBeyondAscii) {
+	// NBSP, EM SPACE, IDEOGRAPHIC SPACE: space and print, not graph, not blank.
+	for (const std::string_view sp : {"\xC2\xA0", "\xE2\x80\x83", "\xE3\x80\x80"}) {
+		EXPECT_TRUE(holds("space", sp)) << sp;
+		EXPECT_FALSE(holds("blank", sp)) << sp;
+		EXPECT_TRUE(holds("print", sp)) << sp;
+		EXPECT_FALSE(holds("graph", sp)) << sp;
+	}
+	// LINE SEPARATOR: space, and not print (zsh).
+	EXPECT_TRUE(holds("space", "\xE2\x80\xA8"));
+	EXPECT_FALSE(holds("print", "\xE2\x80\xA8"));
+	// NEL (Cc), ZWSP and SOFT HYPHEN (Cf): cntrl, never space or print.
+	for (const std::string_view c : {"\xC2\x85", "\xE2\x80\x8B", "\xC2\xAD"}) {
+		EXPECT_TRUE(holds("cntrl", c)) << c;
+		EXPECT_FALSE(holds("space", c)) << c;
+		EXPECT_FALSE(holds("print", c)) << c;
+	}
 }
 
 TEST(PatternUtf8, CollatingSymbolsAndEscapesTakeAWholeCharacter) {

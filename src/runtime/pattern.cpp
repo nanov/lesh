@@ -5,6 +5,7 @@
 #include "substrate/numeric.h"
 
 #include "substrate/grapheme.h"
+#include "substrate/unicode_ctype.h"
 
 #include "leshtl/string.h"
 
@@ -41,24 +42,25 @@ namespace {
 // for names, and the character half follows it line for line. A grammar change
 // lands in both; the PatternUtf8 tests are written to catch one that does not.
 
-// One of POSIX's twelve character classes.
+// One of POSIX's twelve character classes, for an ASCII character.
 //
 // Spelled out rather than delegated to <ctype.h>, because those functions read
 // the process locale and this matcher must not: it is a pure function of two
 // strings, and the same pattern has to mean the same thing in `case`, in a glob
-// and in `${x#pat}` whichever locale the caller happens to be running under. The
-// C locale is the only one lesh has, so the two agree today - and this way they
-// still agree the day lesh grows a locale.
+// and in `${x#pat}` whichever locale the caller happens to be running under.
 //
-// ASCII ONLY, for every character (#238): `é` is in no class here, though zsh
-// and bash put it in [:alpha:]. That needs Unicode general categories, which the
-// substrate's tables do not carry; until they do, a class answers for the whole
-// character - `[![:alpha:]]` takes all of `é` - and answers "no".
+// The byte matcher calls this one directly - every byte it sees is ASCII - so
+// the pure-ASCII path reads no table and tests nothing it did not test before
+// #397. The character matcher calls in_class below, which answers a wider
+// character from the substrate's General_Category table: `é` is [:alpha:] and
+// [:lower:], `漢` [:alpha:], U+3000 [:space:]. unicode_ctype.h has the whole
+// mapping. Forced inline into both: measured, that is 1% fewer instructions on
+// a class-heavy match than the one shared out-of-line copy before #397.
 //
 // An unknown name matches NOTHING rather than being an error. POSIX leaves it
 // undefined; dash matches nothing, including the bytes the construct is spelled
 // with, so `[[:nosuch:]]` matches neither `a` nor `[` nor `:`.
-bool in_class(std::string_view name, char32_t c) {
+[[gnu::always_inline]] inline bool in_ascii_class(std::string_view name, char32_t c) {
 	const bool lower = c >= 'a' && c <= 'z';
 	const bool upper = c >= 'A' && c <= 'Z';
 	const bool digit = c >= '0' && c <= '9';
@@ -76,6 +78,22 @@ bool in_class(std::string_view name, char32_t c) {
 	if (name == "graph")  return c > 0x20 && c < 0x7f;
 	if (name == "punct")  return c > 0x20 && c < 0x7f && !(lower || upper || digit);
 	return false;
+}
+
+// The same for any character the character matcher reads. A byte that starts
+// no character comes here packed above the codespace (read_character) and is
+// in no class.
+[[gnu::noinline]] bool in_wide_class(std::string_view name, char32_t c) {
+	unicode::posix_class k{};
+	if (c > 0x10FFFF || !unicode::posix_class_named(name, k))
+		return false;
+	return unicode::in_class(k, c);
+}
+
+bool in_class(std::string_view name, char32_t c) {
+	if (c >= 0x80) [[unlikely]]
+		return in_wide_class(name, c);
+	return in_ascii_class(name, c);
 }
 
 // ===========================================================================
@@ -115,7 +133,7 @@ byte_element read_byte_element(std::string_view pattern, size_t& at, unsigned ch
 		const std::string_view name = pattern.substr(body, close - body);
 		if (delimiter == ':') {
 			e.is_class = true;
-			e.matched = in_class(name, c);
+			e.matched = in_ascii_class(name, c);
 		} else if (name.size() == 1) {
 			// A collating symbol and an equivalence class both name exactly one
 			// character in the C locale, and in the C locale a character is

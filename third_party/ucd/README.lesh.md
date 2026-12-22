@@ -12,8 +12,8 @@ Nothing here is modified: each file is the published one, byte for byte, and
 
 ## What is vendored, and why each one
 
-Five files, not the fifty the UCD ships. The generator reads four of them and
-the test suite reads the fifth.
+Six files, not the fifty the UCD ships. The generator reads all six, and the
+test suite reads two of them again at run time.
 
 | file | read by | for |
 |---|---|---|
@@ -22,6 +22,7 @@ the test suite reads the fifth.
 | `emoji-data.txt` | generator | `Extended_Pictographic` (GB11), `Emoji_Presentation` (width) |
 | `EastAsianWidth.txt` | generator | UAX #11 width classes |
 | `GraphemeBreakTest.txt` | generator **and** `tests/unit/grapheme_tests.cpp` | 766 conformance cases |
+| `UnicodeData.txt` | generator **and** `tests/unit/unicode_ctype_tests.cpp` | `General_Category` and the simple case mappings (#397) |
 
 `DerivedCoreProperties.txt` is 1.1 MB for the 506 lines that declare `InCB`, and
 it is vendored whole anyway. A trimmed copy would be a file Unicode never
@@ -33,9 +34,13 @@ inputs to save a megabyte.
 into a generated fixture. A generated fixture would go stale in lockstep with the
 table it is supposed to be checking.
 
-`UnicodeData.txt` is deliberately *not* here. Nothing lesh computes needs general
-category, decomposition or case mapping; adding it would be adopting utf8proc's
-scope without utf8proc.
+`UnicodeData.txt` (2.1 MB) arrived with #397. POSIX classes beyond ASCII
+(`[[:alpha:]]` on `é`) need `General_Category`, and zsh's `(U)`/`(L)` need the
+simple case mappings; libc's `isw*`/`tow*` would answer from the locale and add
+dyld imports. It is read for fields 2, 12 and 13 only - decomposition, numeric
+values and full case mapping (`SpecialCasing.txt`) stay out. The file stamps no
+version, so the generator holds it to `EastAsianWidth.txt`'s: the two must agree
+on exactly which codepoints are assigned.
 
 ## Re-vendoring
 

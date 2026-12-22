@@ -63,6 +63,9 @@ INPUTS = {
 	"DerivedCoreProperties.txt": (
 		"DerivedCoreProperties.txt",
 		"24c7fed1195c482faaefd5c1e7eb821c5ee1fb6de07ecdbaa64b56a99da22c08"),
+	"UnicodeData.txt": (
+		"UnicodeData.txt",
+		"2e1efc1dcb59c575eedf5ccae60f95229f706ee6d031835247d843c11d96470c"),
 }
 
 # Which UAX #29 rule reads which property, and which file that property comes
@@ -112,13 +115,29 @@ EMOJI_PROPERTIES = ("Emoji", "Emoji_Presentation", "Emoji_Modifier",
                     "Emoji_Modifier_Base", "Emoji_Component",
                     "Extended_Pictographic")
 
+# UAX #44 General_Category, the thirty values UnicodeData.txt field 2 may carry.
+# Cn first: it is the @missing default, so an unlisted codepoint reads as 0. A new
+# category is a new answer to "is this [[:alpha:]]", which is a decision about
+# src/substrate/unicode_ctype.h, not something to map onto Cn quietly.
+GC_VALUES = ("Cn", "Lu", "Ll", "Lt", "Lm", "Lo", "Mn", "Mc", "Me",
+             "Nd", "Nl", "No", "Pc", "Pd", "Ps", "Pe", "Pi", "Pf", "Po",
+             "Sm", "Sc", "Sk", "So", "Zs", "Zl", "Zp", "Cc", "Cf", "Cs", "Co")
+
 CODESPACE = 0x110000
 BLOCK_SHIFT = 7                    # 128-codepoint blocks; see the size table in
 BLOCK_SIZE = 1 << BLOCK_SHIFT      # the research note (33 KB, two dependent loads)
 
+# The ctype trie (#397) uses 256-codepoint blocks: 162 distinct blocks, so stage 1
+# stays one byte wide. 128-codepoint blocks need 261 and a two-byte stage 1
+# (50.8 KB against 45.8 KB); a three-stage trie would be 20.8 KB for a third
+# dependent load on every non-ASCII character a pattern class or a case flag reads.
+CTYPE_BLOCK_SHIFT = 8
+CTYPE_BLOCK_SIZE = 1 << CTYPE_BLOCK_SHIFT
+
 REPO = pathlib.Path(__file__).resolve().parent.parent
 UCD_DIR = REPO / "third_party" / "ucd"
 HEADER = REPO / "src" / "substrate" / "unicode_tables.h"
+CTYPE_HEADER = REPO / "src" / "substrate" / "unicode_ctype_tables.h"
 
 
 class Stale(Exception):
@@ -147,7 +166,13 @@ def read_input(name, enforce_checksum=True):
 
 
 def check_version_stamp(name, text):
-	"""Every UCD file names its own version. Refuse a mixed-version set."""
+	"""Every UCD file names its own version. Refuse a mixed-version set.
+
+	Except UnicodeData.txt, which is bare data with no header at all. Its pin is
+	its checksum, and check_assigned_agree() below holds it to the same version
+	as EastAsianWidth.txt codepoint by codepoint."""
+	if name == "UnicodeData.txt":
+		return
 	head = text[:2048]
 	# Data files stamp `# <Name>-17.0.0.txt`; emoji-data.txt stamps `# Version: 17.0`.
 	short = ".".join(UNICODE_VERSION.split(".")[:2])
@@ -286,6 +311,88 @@ def load_emoji(text):
 	return ext_pict, presentation
 
 
+def load_unicode_data(text):
+	"""General_Category and the simple case mappings (fields 2, 12 and 13).
+
+	Simple, not full: one codepoint to one codepoint, which is what towupper does
+	and so what zsh's (U) and bash's ${x^^} do - `ß` stays `ß`, it never becomes
+	`SS`. SpecialCasing.txt (the one-to-many and the context- and
+	language-dependent mappings: final sigma, Turkish dotless i) is not read."""
+	category = bytearray(CODESPACE)     # 0 == Cn
+	upper = {}
+	lower = {}
+	assigned = set()
+	index = {name: i for i, name in enumerate(GC_VALUES)}
+	seen = set()
+	first = None
+	for line in text.splitlines():
+		if not line:
+			continue
+		fields = line.split(";")
+		if len(fields) != 15:
+			raise Stale(f"UnicodeData.txt line without 15 fields: {line!r}")
+		cp = int(fields[0], 16)
+		value = fields[2]
+		if value not in index:
+			raise Stale(f"unknown General_Category value {value!r}.\n"
+			            f"  Decide which POSIX classes it belongs to in\n"
+			            f"  src/substrate/unicode_ctype.h before regenerating.")
+		seen.add(value)
+		if fields[1].endswith(", First>"):
+			first = (cp, value)
+			continue
+		if fields[1].endswith(", Last>"):
+			if first is None or first[1] != value:
+				raise Stale(f"unpaired range end in UnicodeData.txt: {line!r}")
+			for c in range(first[0], cp + 1):
+				category[c] = index[value]
+				assigned.add(c)
+			first = None
+			continue
+		category[cp] = index[value]
+		assigned.add(cp)
+		if fields[12]:
+			upper[cp] = int(fields[12], 16)
+		if fields[13]:
+			lower[cp] = int(fields[13], 16)
+	missing = set(GC_VALUES) - seen - {"Cn"}
+	if missing:
+		raise Stale(f"General_Category values {sorted(missing)} vanished from UnicodeData.txt.")
+	for source, target in list(upper.items()) + list(lower.items()):
+		if target not in assigned:
+			raise Stale(f"U+{source:04X} case-maps to unassigned U+{target:04X}.")
+	return category, upper, lower, assigned
+
+
+def check_assigned_agree(assigned, eaw_text):
+	"""UnicodeData.txt stamps no version, so hold it to EastAsianWidth.txt's.
+
+	Since Unicode 15.1 EastAsianWidth.txt lists every assigned codepoint
+	explicitly and marks the unassigned ranges it lists `<reserved-...>`. Two
+	files of one version therefore agree on exactly which codepoints exist; a
+	UnicodeData.txt from another version disagrees on every codepoint that
+	version added or that this one did."""
+	listed_assigned = set()
+	for line in eaw_text.splitlines():
+		body = line.split("#", 1)[0].strip()
+		if not body:
+			continue
+		match = RANGE_RE.match(body)
+		if not match:
+			continue
+		first = int(match.group(1), 16)
+		last = int(match.group(2), 16) if match.group(2) else first
+		if "<reserved" not in line:
+			listed_assigned.update(range(first, last + 1))
+	if listed_assigned != assigned:
+		only_ud = sorted(assigned - listed_assigned)[:3]
+		only_eaw = sorted(listed_assigned - assigned)[:3]
+		raise Stale("UnicodeData.txt and EastAsianWidth.txt disagree on which codepoints\n"
+		            "  are assigned - a mixed-version input set.\n"
+		            f"  only in UnicodeData.txt:    {[f'U+{c:04X}' for c in only_ud]}\n"
+		            f"  only in EastAsianWidth.txt: {[f'U+{c:04X}' for c in only_eaw]}")
+
+
 # --------------------------------------------------------------------------
 # Packing
 # --------------------------------------------------------------------------
@@ -318,13 +425,13 @@ def build_records(gcb, incb, eaw, ext_pict, presentation):
 	return records, table
 
 
-def build_trie(table):
-	"""Two-stage trie, 128-codepoint blocks. Two dependent loads, no search."""
+def build_trie(table, block_size=BLOCK_SIZE):
+	"""Two-stage trie over `block_size` blocks. Two dependent loads, no search."""
 	blocks = []
 	index = {}
 	stage1 = []
-	for base in range(0, CODESPACE, BLOCK_SIZE):
-		block = bytes(table[base:base + BLOCK_SIZE])
+	for base in range(0, CODESPACE, block_size):
+		block = bytes(table[base:base + block_size])
 		slot = index.get(block)
 		if slot is None:
 			slot = index[block] = len(blocks)
@@ -332,6 +439,27 @@ def build_trie(table):
 		stage1.append(slot)
 	stage2 = b"".join(blocks)
 	return stage1, stage2
+
+
+def build_ctype_records(category, upper, lower):
+	"""One record per distinct (category, upper delta, lower delta) triple.
+
+	A delta rather than a target, because whole alphabets share one: every
+	Cyrillic lowercase letter in U+0430..U+044F is the same record."""
+	records = []
+	index = {}
+	table = bytearray(CODESPACE)
+	for cp in range(CODESPACE):
+		value = (category[cp], upper.get(cp, cp) - cp, lower.get(cp, cp) - cp)
+		slot = index.get(value)
+		if slot is None:
+			slot = index[value] = len(records)
+			records.append(value)
+		table[cp] = slot
+	if len(records) > 256:
+		raise Stale(f"{len(records)} distinct ctype records: the per-codepoint "
+		            f"index no longer fits a byte. Widen the ctype stage 2.")
+	return records, table
 
 
 # --------------------------------------------------------------------------
@@ -570,6 +698,91 @@ constexpr std::uint16_t record(char32_t cp) {{
 """
 
 
+def ctype_size(records, stage1, stage2):
+	return len(stage1) + len(stage2) + len(records) * (1 + 4 + 4)
+
+
+def emit_ctype(records, stage1, stage2, upper_pairs, lower_pairs):
+	if max(stage1) >= 256:
+		raise Stale("ctype stage 1 no longer fits a byte. Change CTYPE_BLOCK_SHIFT.")
+	total = ctype_size(records, stage1, stage2)
+	enum_lines = "\n".join(f"\t{name.lower()} = {i}," for i, name in enumerate(GC_VALUES))
+	return f"""// GENERATED by tools/gen_unicode_tables.py from Unicode {UNICODE_VERSION}. Do not edit.
+//
+// Regenerate:  python3 tools/gen_unicode_tables.py
+// Verify:      python3 tools/gen_unicode_tables.py --check
+//
+// General_Category and the simple case mappings of UnicodeData.txt (#397): what
+// [[:alpha:]] and the other POSIX classes, zsh's (U) (L) (C) and :u :l, and
+// typeset -u / -l read for a character that is not ASCII. The answers are
+// src/substrate/unicode_ctype.h's; this file is only the data. libc's isw* and
+// tow* would answer from the locale and add dyld imports (#357).
+//
+// Simple mappings only: one codepoint to one, as towupper - so `ß` has no
+// uppercase here and `ǅ` lowercases to `ǆ`. SpecialCasing.txt is not read.
+// {upper_pairs} codepoints have an uppercase mapping, {lower_pairs} a lowercase one.
+//
+// Shape: a two-stage trie over {CTYPE_BLOCK_SIZE}-codepoint blocks, indexing {len(records)} distinct
+// (category, uppercase delta, lowercase delta) records. Separate from
+// unicode_tables.h, so the segmenter's trie and its record stay as they were.
+//
+//   stage 1   {len(stage1):>6} x 1 B = {len(stage1):>6} B
+//   stage 2   {len(stage2):>6} x 1 B = {len(stage2):>6} B
+//   records   {len(records):>6} x 9 B = {len(records) * 9:>6} B
+//   total                    {total:>6} B
+
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+namespace lesh::unicode {{
+
+// UAX #44 General_Category. `cn` (unassigned) is zero.
+enum class category : std::uint8_t {{
+{enum_lines}
+}};
+
+namespace ctype_tables {{
+
+inline constexpr unsigned BLOCK_SHIFT = {CTYPE_BLOCK_SHIFT};
+inline constexpr std::size_t CODESPACE = 0x{CODESPACE:X};
+
+inline constexpr std::uint8_t CATEGORY[{len(records)}] = {{
+{rows([r[0] for r in records], 24, lambda v: f"{v},")}
+}};
+
+inline constexpr std::int32_t UPPER_DELTA[{len(records)}] = {{
+{rows([r[1] for r in records], 12, lambda v: f"{v},")}
+}};
+
+inline constexpr std::int32_t LOWER_DELTA[{len(records)}] = {{
+{rows([r[2] for r in records], 12, lambda v: f"{v},")}
+}};
+
+inline constexpr std::uint8_t STAGE1[{len(stage1)}] = {{
+{rows(stage1, 24, lambda v: f"{v},")}
+}};
+
+inline constexpr std::uint8_t STAGE2[{len(stage2)}] = {{
+{rows(list(stage2), 24, lambda v: f"{v},")}
+}};
+
+// The record index of `cp`: two dependent loads. Past the codespace reads as
+// U+FFFD, as grapheme::tables::record does.
+constexpr std::uint8_t record(char32_t cp) {{
+	if (cp >= CODESPACE)
+		cp = 0xFFFD;
+	return STAGE2[(std::size_t(STAGE1[cp >> BLOCK_SHIFT]) << BLOCK_SHIFT)
+	              | (cp & ((1u << BLOCK_SHIFT) - 1))];
+}}
+
+}} // namespace ctype_tables
+
+}} // namespace lesh::unicode
+"""
+
+
 # --------------------------------------------------------------------------
 
 def fetch():
@@ -603,24 +816,37 @@ def generate(check_only, trust_checksums):
 		            f"  Update gb_breaks() and src/substrate/grapheme.h together, and\n"
 		            f"  add the new rule to RULE_INPUTS.")
 
+	category, upper, lower, assigned = load_unicode_data(texts["UnicodeData.txt"])
+	check_assigned_agree(assigned, texts["EastAsianWidth.txt"])
+
 	records, table = build_records(gcb, incb, eaw, ext_pict, presentation)
 	stage1, stage2 = build_trie(table)
 	text = emit(records, stage1, stage2, default_w, cases)
 
+	ctype_records, ctype_table = build_ctype_records(category, upper, lower)
+	ctype_stage1, ctype_stage2 = build_trie(ctype_table, CTYPE_BLOCK_SIZE)
+	ctype_text = emit_ctype(ctype_records, ctype_stage1, ctype_stage2, len(upper), len(lower))
+
+	outputs = ((HEADER, text), (CTYPE_HEADER, ctype_text))
 	if check_only:
-		if not HEADER.exists() or HEADER.read_text() != text:
-			raise Stale(f"{HEADER.relative_to(REPO)} is not what the generator emits.\n"
-			            f"  Fix: python3 tools/gen_unicode_tables.py")
-		print(f"{HEADER.relative_to(REPO)} is current "
+		for path, content in outputs:
+			if not path.exists() or path.read_text() != content:
+				raise Stale(f"{path.relative_to(REPO)} is not what the generator emits.\n"
+				            f"  Fix: python3 tools/gen_unicode_tables.py")
+		print(f"{HEADER.relative_to(REPO)} and {CTYPE_HEADER.relative_to(REPO)} are current "
 		      f"(Unicode {UNICODE_VERSION}, {cases} conformance cases pass).")
 		return
 
-	HEADER.write_text(text)
+	for path, content in outputs:
+		path.write_text(content)
 	size = len(stage1) * (1 if max(stage1) < 256 else 2) + len(stage2) + len(records) * 2
 	print(f"{HEADER.relative_to(REPO)}: Unicode {UNICODE_VERSION}, "
 	      f"{len(records)} distinct property tuples, "
 	      f"{len(stage1)} + {len(stage2)} trie entries, {size} B of tables, "
 	      f"{cases}/{cases} conformance cases pass.")
+	print(f"{CTYPE_HEADER.relative_to(REPO)}: {len(ctype_records)} distinct ctype records, "
+	      f"{len(ctype_stage1)} + {len(ctype_stage2)} trie entries, "
+	      f"{ctype_size(ctype_records, ctype_stage1, ctype_stage2)} B of tables.")
 
 
 def main():

@@ -277,6 +277,8 @@ add_library(lesh_substrate STATIC
 	src/substrate/log.cpp
 	src/substrate/log.h
 	src/substrate/measure.h
+	src/substrate/unicode_ctype.h
+	src/substrate/unicode_ctype_tables.h
 	src/substrate/unicode_tables.h
 	src/substrate/unwind_canary.h)
 target_link_libraries(lesh_substrate PUBLIC lesh_leshtl)
@@ -988,6 +990,7 @@ add_executable(lesh_tests
 	tests/unit/file_watch_tests.cpp
 	tests/unit/getopts_tests.cpp
 	tests/unit/grapheme_tests.cpp
+	tests/unit/unicode_ctype_tests.cpp
 	tests/unit/history_store_tests.cpp
 	tests/unit/ui_history_blob_tests.cpp
 	tests/unit/ui_history_log_tests.cpp
@@ -1141,7 +1144,8 @@ endforeach()
 add_library(lesh_header_self_containment OBJECT ${SELF_CONTAINMENT_SOURCES})
 target_link_libraries(lesh_header_self_containment PRIVATE lesh_leshnici)
 
-# The committed src/substrate/unicode_tables.h must be exactly what the
+# The committed src/substrate/unicode_tables.h (and, since #397,
+# unicode_ctype_tables.h) must be exactly what the
 # generator emits from the vendored UCD (#108). The 766 conformance cases prove
 # the rules agree with the table; only this proves the table agrees with Unicode.
 # A hand-edited or half-regenerated table is a wrong answer that still compiles.
