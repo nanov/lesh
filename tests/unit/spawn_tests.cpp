@@ -386,6 +386,11 @@ TEST_F(ExecutorSpawnEquivalence, BackgroundJobsIgnoreSigint) {
 	          "survived\n0\n130\n");
 }
 
+// A `( )` in a script is a layer since #331 phase 6, and a command it runs has
+// the shell as its parent (the $PPID divergence the owner accepted for phase
+// 5). The tests below pin #306's claim in a FORKED `( )`, so they ask for one.
+constexpr const char kForkedSubshell[] = "export LESH_SUBSHELL=fork;";
+
 // THE LAST COMMAND OF A CHILD BECOMES THE CHILD (#306). `cmd &` and `( cmd )`
 // forked a subshell that forked `cmd` again, so `$!` named the subshell and a
 // `kill $!` left the command running. Now the command replaces the child, as
@@ -404,9 +409,23 @@ true && /bin/sh -c 'echo $$ >p' & wait $!; same p $!
 { :; /bin/sh -c 'echo $PPID'; } | /bin/cat >p; same p $$
 ( /bin/sh -c 'echo $PPID >p' ) >/dev/null; same p $$
 ( /bin/sh -c 'echo $PPID >p'; : ); same p $$
-)sh")
+)sh", kForkedSubshell)
 	              .out,
 	          "same\nsame\nsame\nsame\nsame\nsame\nsame\nsame\nsame\nsame\nsame\ndiffers\n");
+}
+
+TEST_F(ExecutorSpawnEquivalence, InALayeredSubshellEveryCommandsParentIsTheShell) {
+	// What the shapes above that fork a second time answer with the layer,
+	// in the spawn lane: under LESH_SPAWN=fork the body forks out at the
+	// command and the subshell is its parent again.
+	EXPECT_EQ(run_in(R"sh(same() { [ -s "$1" ] && [ "$(cat "$1")" = "$2" ] && echo same || echo differs; }
+( /bin/sh -c 'echo $PPID >p'; : ); same p $$
+( trap 'echo exit-trap' EXIT; /bin/sh -c 'echo $PPID >p' ); same p $$
+( if /bin/sh -c 'echo $PPID >p'; then :; fi ); same p $$
+f() { /bin/sh -c 'echo $PPID >p'; }; ( f ); same p $$
+)sh", false, "")
+	              .out,
+	          "same\nexit-trap\nsame\nsame\nsame\n");
 }
 
 TEST_F(ExecutorSpawnEquivalence, KillingTheLastCommandReleasesItsPipe) {
@@ -440,7 +459,7 @@ TEST_F(ExecutorSpawnEquivalence, ATrapKeepsTheChildAShell) {
 ( trap 'echo usr1' USR1; /bin/sh -c 'kill -USR1 $PPID' ); echo $?
 ( trap '' INT; /bin/sh -c 'echo $PPID >p' ); [ "$(cat p)" = "$$" ] && echo same || echo differs
 ( ( trap 'echo inner' EXIT; /usr/bin/true ) ); echo $?
-)sh")
+)sh", kForkedSubshell)
 	              .out,
 	          "exit-trap\ndiffers\nexit-trap\n143\nusr1\n0\nsame\ninner\n0\n");
 }
@@ -494,7 +513,7 @@ f() { /bin/sh -c 'echo $PPID >p'; }; ( f ); same p $$
 ( if true; then /bin/sh -c 'exit 7'; fi ); echo $?
 ( case x in x) /bin/sh -c 'kill -TERM $$';; esac ); echo $?
 ( if false; then :; fi ); echo $?
-)sh")
+)sh", kForkedSubshell)
 	              .out,
 	          "same\nsame\nsame\nsame\nsame\nsame\nsame\nsame\n"
 	          "differs\ndiffers\ndiffers\ntrap\ndiffers\ndiffers\n7\n143\n0\n");
@@ -515,7 +534,7 @@ g() { /bin/sh -c 'echo $PPID >p'; }; f() { eval :; g; :; }
 ( f; f ); same p $$
 ( eval :; /bin/sh -c 'echo $PPID >p'; eval : ); same p $$
 ( . ./s; eval "$(cat s)"; f; /bin/sh -c 'echo $PPID >p' ); same p $$
-)sh")
+)sh", kForkedSubshell)
 	              .out,
 	          "differs\ndiffers\ndiffers\ndiffers\ndiffers\nsame\n");
 }

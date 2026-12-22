@@ -657,7 +657,10 @@ TEST_F(ExecutorTest, AForkThatFailsIsReportedAndFailsTheConstruct) {
 	}
 
 	// A subshell that cannot be created already failed at 1, but said nothing.
-	EXPECT_EQ(run_without_fork("( : )"), 1);
+	// Since #331 phase 6 a script's `( )` is a layer and needs no process;
+	// one that must fork where it stands (exec) is the case now.
+	EXPECT_EQ(run_without_fork("( : )"), 0) << diagnostic();
+	EXPECT_EQ(run_without_fork("( exec : )"), 1);
 	EXPECT_NE(diagnostic().find("fork"), std::string::npos) << diagnostic();
 
 	// A PIPELINE WHOSE STAGE CANNOT BE STARTED FAILS (#268), as in dash, bash and

@@ -169,3 +169,21 @@ x=$(f; ls -d /; print -n a; print b | tr b B; print c); echo "[$x]"
 x=$(setopt errexit; /usr/bin/false; print no); echo "[$x] $?"
 x=$(path=(/nonexistent); ls 2>/dev/null; print $?); echo "[$x]"
 x=$(for p in a/x b/y; do basename $p; done); echo "[$x]"
+
+
+# ---- S. #331 phase 6: a `( )` in a script runs in a layer ----
+
+# S01: phase 6 (arrays, options, cwd and the command that runs in it)
+--- S01
+mkdir -p d; : >d/inside
+arr=(1 2 3); (arr[2]=8; arr+=(9); cd d && ls; print $#arr $arr[2]); print $#arr $arr[2]
+(setopt shwordsplit; v='a b'; set -- $v; print $#); v='a b'; set -- $v; print $#
+(path=(/nonexistent); ls 2>/dev/null; print $?); ls -d / >/dev/null && print back
+
+# S02: phase 6 (exit, errexit, ZERR-free unwinds and the EXIT trap)
+--- S02
+(exit 3); print $?
+(setopt errexit; /usr/bin/false; print no); print $?
+e() { exit 5 }; (e; print no); print "fn $?"
+(trap 'print T' EXIT; print body; /bin/echo ext); print after
+(print a | tr a A; print b) | cat

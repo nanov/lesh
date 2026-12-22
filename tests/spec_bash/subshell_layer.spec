@@ -40,3 +40,11 @@ wait $pid1; echo "parent=$?"; wait $pid2 2>/dev/null; echo "subjob=$?"
 f() { :; }
 x=$(f; /usr/bin/false | /usr/bin/true; echo $?; set -o pipefail; /usr/bin/false | /usr/bin/true; echo $?); echo "[$x]"
 x=$(set -e -o pipefail; echo a; /usr/bin/false | cat; echo no); echo "[$x] $?"
+
+
+# ---- S. #331 phase 6: a `( )` in a script runs in a layer ----
+
+# S01: phase 6 (pipefail and arrays in a layered `( )`)
+--- S01
+a=(1 2 3); (a[1]=8; a+=(9); echo ${#a[@]} ${a[1]}; /usr/bin/false | /usr/bin/true; echo $?; set -o pipefail; /usr/bin/false | /usr/bin/true; echo $?); echo ${#a[@]} ${a[1]}
+(set -e -o pipefail; echo x; /usr/bin/false | cat; echo no); echo "st=$?"

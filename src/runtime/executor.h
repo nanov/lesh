@@ -203,6 +203,9 @@ public:
 	// How many external commands and pipelines a layered body spawned instead
 	// of forking out (#331 phase 5).
 	[[nodiscard]] uint64_t spawned_in_layer() const noexcept { return _spawned_in_layer; }
+	// How many `( )` ran in a layer of their own rather than a fork (#331
+	// phase 6); one inside a layered `$( )` or `( )` counts nowhere.
+	[[nodiscard]] uint64_t subshells_layered() const noexcept { return _subshells_layered; }
 
 	// --- the layer's executor half (#331 phase 2) -----------------------------
 	//
@@ -257,6 +260,11 @@ private:
 		// over a descriptor the shell keeps for itself handed it to every
 		// command run after the construct.
 		bool cloexec = false;
+		// A command's save made inside a layer: _layer_fds's size then, so the
+		// command's restore can drop what an `exec` inside it recorded for the
+		// same fd since (restore_fds). kNoLayer otherwise.
+		static constexpr uint32_t kNoLayer = UINT32_MAX;
+		uint32_t layer_mark = kNoLayer;
 	};
 
 	// MULTIOS (#353): one command's redirections as apply_redirections walks
@@ -510,6 +518,8 @@ private:
 	bool condition_operand(const syntax::tree& t, syntax::node_index word, expander& ex,
 	                       tl::arena_array<std::string_view>& scratch, std::string_view& out);
 	int run_subshell(const syntax::tree& t, syntax::node_index n);
+	// The `( )` as a forked child: run_subshell when nothing lets it skip the fork.
+	int run_subshell_forked(const syntax::tree& t, syntax::node_index n);
 	int run_async(const syntax::tree& t, syntax::node_index n);
 	// Marks the command `body` ends in as the last thing this forked child
 	// runs, so it may replace the child rather than fork from it (#306).
@@ -876,6 +886,9 @@ private:
 	void finish_orphan_writers() noexcept;
 	void fork_command_from_writers();
 	void restore_fds(tl::arena_array<saved_fd>& saved);
+	// What an `exec` inside the command whose saves `saved` holds recorded
+	// for the layer's boundary on the same fds, dropped (see restore_fds).
+	void drop_layer_fds_under(const tl::arena_array<saved_fd>& saved) noexcept;
 	// restore_fds's body, for any list: in reverse, multio writers reaped last.
 	void restore_fd_entries(std::span<const saved_fd> saved);
 	// What the executor keeps per open layer (#331 phase 2); see run_in_layer.
@@ -1463,8 +1476,14 @@ private:
 	int pipeline_in_layer(const syntax::tree& t, syntax::node_index n);
 	// Ends the layered body as a subshell killed by `signo` ended (#434).
 	int end_layer_by_signal(int signo);
-	// A `( )` inside a layered `$( )`: one layer more, never a fork.
+	// A `( )` inside a layered `$( )` or `( )`: one layer more, never a fork.
 	int run_subshell_in_layer(const syntax::tree& t, syntax::node_index n);
+	// A `( )` with no layer open (#331 phase 6): whether it may run in one,
+	// and running it there - kLayerRefused, having run nothing, at the cap.
+	[[nodiscard]] bool subshell_fits_layer() const noexcept;
+	int run_subshell_as_layer(const syntax::tree& t, syntax::node_index n);
+	// Both's body, its last command claimed for a lazy fork's child (#306).
+	int run_layered_subshell_body(const syntax::tree& t, syntax::node_index n);
 
 	// Adapts this executor to the expander's port. A member rather than a global,
 	// so nesting works: `$(a $(b) c)` needs the inner capture to reach the same
@@ -1523,10 +1542,16 @@ private:
 	uint64_t _forked_out_of_layer = 0;
 	// See spawned_in_layer.
 	uint64_t _spawned_in_layer = 0;
+	// See subshells_layered.
+	uint64_t _subshells_layered = 0;
 	// The layered body's last command was spawned where the forked body would
 	// have exec'd it (#438): a SIGINT the shell then has is its own, not one
 	// that killed a subshell. Cleared at every layer boundary.
 	bool _last_command_spawned = false;
+	// A SIGINT pending since a lazily forked child outlived it: sent to this
+	// shell, not the group's keyboard interrupt (fork_out_of_layer). Cleared
+	// when the shell takes it outside every layer.
+	bool _sigint_sent_to_shell = false;
 	// How many layered `$( )` bodies are running, innermost last. While one
 	// is, nothing in the body may fork: body_fits_layer made sure of it.
 	uint32_t _capture_layers = 0;
