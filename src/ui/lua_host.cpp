@@ -3,6 +3,7 @@
 // `lua_resume` that hands each binding its answer. See `event_loop::attach_lua`.
 
 #include "ui/loop.h"
+#include "ui/clipboard.h"
 
 #include "lua/callbacks.h"
 #include "lua/key_bindings.h"
@@ -106,12 +107,16 @@ void event_loop::hook_subscribed(std::uint32_t event, std::size_t seq) noexcept 
 	// prompt; written at once only while the editor owns the terminal.
 	if (event == LESH_HOOK_COLOR_SCHEME && _options.manage_terminal)
 		(void)_terminal.set_mode(terminal_mode::color_scheme_reports, true);
+	if (event == LESH_HOOK_FOCUS && _options.manage_terminal
+	    && _caps.focus_reporting != capability::no)
+		(void)_terminal.set_mode(terminal_mode::focus_reporting, true);
 }
 
 void event_loop::deliver_terminal_events() {
 	const bool answered = std::exchange(_term_caps_owed, false);
 	const std::size_t late = std::exchange(_term_caps_late, kNoLateHandler);
 	const bool scheme = std::exchange(_color_scheme_owed, false);
+	const bool focus = std::exchange(_focus_owed, false);
 	if (_shell == nullptr)
 		return;
 	if (answered) {
@@ -125,6 +130,8 @@ void event_loop::deliver_terminal_events() {
 	}
 	if (scheme && _caps.color_scheme != 0)
 		_shell->terminal_event(LESH_HOOK_COLOR_SCHEME, _caps.color_scheme);
+	if (focus && _focus != 0)
+		_shell->terminal_event(LESH_HOOK_FOCUS, _focus);
 	// What a handler changed - a theme, a setting - is drawn by this turn's
 	// render.
 	_needs_render = true;
@@ -150,6 +157,24 @@ bool event_loop::write_osc(std::uint32_t n, std::string_view text) {
 	}
 	// A COMMAND, A HOOK OR THE BOUNDARY has the screen: no frame to keep
 	// whole, so the bytes go now.
+	return write_all(_fds.output, now);
+}
+
+bool event_loop::write_clipboard(std::string_view text) {
+	if (_fds.output < 0 || _exiting || text.size() > kClipboardLimit || clipboard_refused(_caps))
+		return false;
+	// Where an osc goes (`write_osc`): with the next frame at the prompt, at
+	// once otherwise. Encoded straight into that one buffer.
+	const bool framed = _phase == phase::editing;
+	tl::small_string now;
+	tl::small_string& into = framed ? _osc_owed : now;
+	const std::size_t at = into.size();
+	into.resize(at + osc52_size(text.size()));
+	encode_osc52(text, into.data() + at);
+	if (framed) {
+		_needs_render = true;
+		return true;
+	}
 	return write_all(_fds.output, now);
 }
 

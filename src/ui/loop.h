@@ -1212,6 +1212,7 @@ private:
 		void hook_subscribed(std::uint32_t event, std::size_t seq) noexcept override {
 			_loop->hook_subscribed(event, seq);
 		}
+		bool write_clipboard(std::string_view text) override { return _loop->write_clipboard(text); }
 
 	private:
 		event_loop* _loop;
@@ -1243,17 +1244,27 @@ private:
 	void note_terminal_reports(unsigned reports) noexcept;
 	// THE TERMINAL'S EVENTS (#410). `term_caps` is owed once when DA1 closes
 	// the probe, and to a handler subscribed after that (from its `seq` on);
-	// `color_scheme` on each DSR 997 that changed the scheme. Delivered at the
+	// `color_scheme` on each DSR 997 that changed the scheme, `focus` on each
+	// CSI I / CSI O that changed the focus. Delivered at the
 	// end of a turn at the prompt, before its render, so what a handler
 	// changes is drawn by that render.
 	void hook_subscribed(std::uint32_t event, std::size_t seq) noexcept;
 	[[nodiscard]] bool terminal_events_owed() const noexcept {
-		return _term_caps_owed || _color_scheme_owed || _term_caps_late != kNoLateHandler;
+		return _term_caps_owed || _color_scheme_owed || _focus_owed
+		       || _term_caps_late != kNoLateHandler;
 	}
 	void deliver_terminal_events();
+	// The modes an event needs (2031 for `color_scheme`, 1004 for `focus`),
+	// wanted or not as the handlers stand: at the read entry and on the way
+	// back from every command, so the last handler gone turns its mode off.
+	void want_event_modes() noexcept;
 	// `lesh.term.osc` (#410): with the next frame at the prompt, at once
 	// otherwise.
 	bool write_osc(std::uint32_t n, std::string_view text);
+	// `lesh.term.clipboard` (#410): OSC 52 where `write_osc` puts an osc.
+	// False with no terminal, over `kClipboardLimit`, or when the terminal
+	// refuses (ui/clipboard.h).
+	bool write_clipboard(std::string_view text);
 	void settle_keyboard_query();
 	void interrupt_from_keys(tl::vector<leshper::event>& events, std::size_t from) noexcept;
 	void drain_signal_topic(turn_result& result);
@@ -1710,6 +1721,10 @@ private:
 	static constexpr std::size_t kNoLateHandler = static_cast<std::size_t>(-1);
 	bool _term_caps_owed = false;
 	bool _color_scheme_owed = false;
+	// FOCUS (#410): the last CSI I (1) or CSI O (2) while mode 1004 was on,
+	// 0 before the first; owed to `focus` on a change.
+	std::uint8_t _focus = 0;
+	bool _focus_owed = false;
 	std::size_t _term_caps_late = kNoLateHandler;
 	tl::small_string _accept_bytes;
 	tl::small_string _hostname;

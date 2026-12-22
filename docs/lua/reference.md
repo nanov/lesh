@@ -774,6 +774,7 @@ changes what is shown (#411):
 |---|---|---|---|---|
 | `caps` | `lesh.term.caps.FIELD -> string \| boolean` | none: no allocation per read | raises on a write, and on a name that is not a field | available |
 | `osc` | `lesh.term.osc(n, text) -> boolean` | one append to the next frame | raises when `n` is not an integer from 0 to 2^32-1, when `text` is not a string, or when `text` holds a C0 control, DEL, a C1 control (U+0080 to U+009F) or a byte that is not valid UTF-8 | available |
+| `clipboard` | `lesh.term.clipboard(text) -> boolean` | one append to the next frame, base64 in place | raises when `text` is not a string | available |
 
 `lesh.term.caps` is the answer to the probe described under "What lesh asks"
 above. It is not a table. It is a view of the line editor's own record, so a
@@ -810,7 +811,17 @@ the screen and it is written at once. It returns `true` when written or queued,
 and `false` when there is no terminal: in a script, `lesh -c` and `lesh
 --check` it does nothing.
 
-Two events go with it (see `lesh.on`). `term_caps` runs once, when DA1 closes
+`lesh.term.clipboard(text)` puts `text` on the system clipboard through the
+terminal: `ESC ] 52 ; c ; base64(text) ESC \`, written where `osc` writes. It
+works over ssh, as long as the terminal allows OSC 52. Any bytes are allowed;
+base64 carries them. It returns `false`, and writes nothing, when there is no
+terminal, when `text` is longer than 75,000 bytes (100,000 once encoded, about
+what xterm and tmux keep), or when the terminal's DA1 left out attribute 52 and
+it is not kitty, iTerm2, WezTerm, Ghostty or Rex, which take OSC 52 without
+saying so. Before the terminal answers it tries: a terminal that does not
+know OSC 52 ignores it. Reading the clipboard back is not supported.
+
+Three events go with it (see `lesh.on`). `term_caps` runs once, when DA1 closes
 the probe; a handler subscribed after that runs at the next turn of the prompt,
 alone. Its argument is `lesh.term.caps` itself. `color_scheme` runs when the
 terminal reports a switch between light and dark. While at least one
@@ -819,6 +830,12 @@ terminal reports a switch between light and dark. While at least one
 With no handler the mode is never written. A report of the scheme the
 terminal already reported is not a switch and runs nothing. The handler's
 `ev.scheme` is `"dark"` or `"light"`.
+`focus` runs when the terminal window gains or loses focus (`CSI I`, `CSI
+O`). It works like `color_scheme`: mode 1004 is on at each prompt only while a
+`focus` handler is subscribed and the terminal did not answer that it has no
+such mode, it is off while a command runs, and a report that repeats the last
+one runs nothing. `ev.focused` is `true` or `false`. A focus report is never
+typed into the line, whether or not lesh asked for it.
 
 ```lua
 lesh.on('term_caps', function(caps)
@@ -827,7 +844,11 @@ end)
 lesh.on('color_scheme', function(ev)
   lesh.var.LESH_COLOR_COMMAND = ev.scheme == 'light' and 'blue' or 'cyan'
 end)
+lesh.on('focus', function(ev)
+  if not ev.focused then lesh.term.osc(2, 'lesh (away)') end
+end)
 lesh.term.osc(9, 'build finished')   -- a notification, where the terminal shows them
+lesh.term.clipboard(lesh.var.PWD)    -- copy the directory
 ```
 
 ## `lesh.sound` — simple tones
@@ -1560,6 +1581,7 @@ file that raises.
 | `exit` | before the shell tears down | command | `{ status }` |
 | `term_caps` | once, when the terminal answers the probe; at the next prompt turn for a handler subscribed later | prompt | `lesh.term.caps` itself |
 | `color_scheme` | the terminal switched between light and dark (mode 2031, on only while a handler exists) | prompt | `{ scheme }`, `"dark"` or `"light"` |
+| `focus` | the terminal window gained or lost focus (mode 1004, on only while a handler exists) | prompt | `{ focused }`, a boolean |
 
 Each handler gets one event table, made when it subscribes and refreshed in
 place for every call, so keep a field's value rather than the table. Handlers

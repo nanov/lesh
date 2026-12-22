@@ -14,6 +14,10 @@
 // `lesh.term.osc(n, text)` hands `ESC ] n ; text ST` to the host, which writes
 // it with its own bytes (`binding_host::write_osc`). No host, no write: false.
 //
+// `lesh.term.clipboard(text)` hands `text` to the host for OSC 52
+// (`binding_host::write_clipboard`, ui/clipboard.h): any bytes, base64'd
+// there. No host, too long, or refused: false.
+//
 // A LAZY ROOT KEY, like `lesh.sound`: nothing here exists until `lesh.term`
 // is first touched, or a `term_caps` or `color_scheme` handler subscribes.
 

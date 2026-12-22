@@ -54,6 +54,9 @@ struct terminal_replies {
 	// light, 0 none yet. Not a probe answer - the terminal sends it unasked
 	// whenever its scheme changes while 2031 is set - but a fact about it.
 	std::uint8_t color_scheme = 0;
+	// The last focus report, `CSI I` (1, focused) or `CSI O` (2, not), sent
+	// unasked while mode 1004 is set; 0 none yet.
+	std::uint8_t focus = 0;
 	std::array<std::uint8_t, static_cast<std::size_t>(probed_mode::count)> modes = [] {
 		std::array<std::uint8_t, static_cast<std::size_t>(probed_mode::count)> all{};
 		all.fill(no_mode_reply);

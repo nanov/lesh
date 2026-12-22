@@ -2223,7 +2223,7 @@ public:
 	                                    std::uint64_t& id_out);
 	[[nodiscard]] bool remove_hook(std::uint64_t id) noexcept;
 	void run_hooks(const lesh_hook_event& event);
-	static constexpr std::uint32_t kHookEvents = 6;
+	static constexpr std::uint32_t kHookEvents = 7;
 
 	// THE ZSH HOOK FUNCTIONS (#260): whether `preexec`, `precmd`, `chpwd`,
 	// `periodic` or `zshexit` is defined, kept as a bit each by `define_function`

@@ -86,7 +86,8 @@ public:
 	virtual void terminal_probed(const terminal_caps& caps) { (void)caps; }
 
 	// THE TERMINAL'S EVENTS (#410): `LESH_HOOK_TERM_CAPS` once the probe has
-	// answered, `LESH_HOOK_COLOR_SCHEME` (status 1 dark, 2 light) on a DSR 997.
+	// answered, `LESH_HOOK_COLOR_SCHEME` (status 1 dark, 2 light) on a DSR 997,
+	// `LESH_HOOK_FOCUS` (status 1 focused, 2 not) on a CSI I / CSI O.
 	// `terminal_hooked` is the whole cost when nobody listens; `terminal_event`
 	// runs the subscribers, at the prompt, between two turns' keys. Both
 	// default to nobody, as every fake in the loop's tests has.

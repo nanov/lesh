@@ -74,6 +74,13 @@ public:
 	void hook_subscribed(std::uint32_t event, std::size_t seq) noexcept override {
 		subscribed.emplace_back(event, seq);
 	}
+	std::vector<std::string> copied;
+	bool write_clipboard(std::string_view text) override {
+		if (!has_terminal)
+			return false;
+		copied.emplace_back(text);
+		return true;
+	}
 };
 
 class lua_term : public ::testing::Test {
@@ -357,6 +364,76 @@ TEST_F(LuaTerm, AColorSchemeHandlerIsHandedDarkOrLightWithoutAllocating) {
 	lua_gc(L, LUA_GCRESTART, 0);
 	EXPECT_EQ(after - before, 0) << "bytes the dispatch allocated";
 	ASSERT_TRUE(run("assert(last == 'light', last)")) << lua.last_error();
+}
+
+// --- lesh.term.clipboard ------------------------------------------------------
+
+TEST_F(LuaTerm, ClipboardHandsTheHostAnyBytes) {
+	ASSERT_TRUE(run(R"(assert(lesh.term.clipboard('hello') == true))")) << lua.last_error();
+	// Base64 carries what osc refuses: controls, ESC, a bare 0x9C, NUL.
+	ASSERT_TRUE(run(R"(assert(lesh.term.clipboard('a\27\\b\n\156\0z') == true))"))
+		<< lua.last_error();
+	ASSERT_TRUE(run(R"(assert(lesh.term.clipboard('') == true))")) << lua.last_error();
+	ASSERT_EQ(host.copied.size(), 3u);
+	EXPECT_EQ(host.copied[0], "hello");
+	EXPECT_EQ(host.copied[1], (std::string{"a\x1b\\b\n\x9c", 6} + std::string{"\0z", 2}));
+	EXPECT_EQ(host.copied[2], "");
+}
+
+TEST_F(LuaTerm, ClipboardRefusesAnythingButAString) {
+	for (const char* bad : {"42", "nil", "{}", "true"})
+		EXPECT_NE(error_of(std::string{"lesh.term.clipboard("} + bad + ")")
+		              .find("text must be a string"),
+		          std::string::npos)
+			<< bad;
+	EXPECT_TRUE(host.copied.empty());
+}
+
+TEST_F(LuaTerm, ClipboardWithNoTerminalIsFalse) {
+	host.has_terminal = false;
+	ASSERT_TRUE(run("assert(lesh.term.clipboard('x') == false)")) << lua.last_error();
+	lua.attach_editor(&context_of(s).actions(), nullptr);
+	ASSERT_TRUE(run("assert(lesh.term.clipboard('x') == false)")) << lua.last_error();
+	EXPECT_TRUE(host.copied.empty());
+}
+
+// --- focus ----------------------------------------------------------------------
+
+TEST_F(LuaTerm, FocusIsNamedAndHookedLikeTheOthers) {
+	EXPECT_FALSE(shell.hooked(LESH_HOOK_FOCUS));
+	ASSERT_TRUE(run("h = lesh.on('focus', function() end)")) << lua.last_error();
+	EXPECT_TRUE(shell.hooked(LESH_HOOK_FOCUS));
+	ASSERT_EQ(host.subscribed.size(), 1u);
+	EXPECT_EQ(host.subscribed[0].first, LESH_HOOK_FOCUS);
+	ASSERT_TRUE(run("h:close()")) << lua.last_error();
+	EXPECT_FALSE(shell.hooked(LESH_HOOK_FOCUS));
+}
+
+TEST_F(LuaTerm, AFocusHandlerIsHandedABooleanWithoutAllocating) {
+	ASSERT_TRUE(run(R"(
+		seen = {}
+		h = lesh.on('focus', function(ev) seen[#seen + 1] = tostring(ev.focused) end)
+	)")) << lua.last_error();
+	fire(LESH_HOOK_FOCUS, 2);
+	fire(LESH_HOOK_FOCUS, 1);
+	ASSERT_TRUE(run("assert(table.concat(seen, ',') == 'false,true', table.concat(seen, ','))"))
+		<< lua.last_error();
+	ASSERT_TRUE(run(R"(
+		h:close()
+		lesh.on('focus', function(ev) last = ev.focused end)
+	)")) << lua.last_error();
+	fire(LESH_HOOK_FOCUS, 1);
+	lua_State* const L = lua.lua();
+	lua_gc(L, LUA_GCCOLLECT, 0);
+	lua_gc(L, LUA_GCSTOP, 0);
+	const auto bytes = [L] { return lua_gc(L, LUA_GCCOUNT, 0) * 1024 + lua_gc(L, LUA_GCCOUNTB, 0); };
+	const int before = bytes();
+	for (int i = 0; i < 1000; ++i)
+		fire(LESH_HOOK_FOCUS, 1 + i % 2);
+	const int after = bytes();
+	lua_gc(L, LUA_GCRESTART, 0);
+	EXPECT_EQ(after - before, 0) << "bytes the dispatch allocated";
+	ASSERT_TRUE(run("assert(last == false)")) << lua.last_error();
 }
 
 } // namespace
