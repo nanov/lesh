@@ -839,6 +839,18 @@ TEST_F(SubshellLayerEquivalence, FunctionsEvalAndDot) {
 	          "[r=3]\n[a] 5\n[aliased]\n");
 }
 
+TEST_F(SubshellLayerEquivalence, EvalParsesItsWholeStringInEitherLane) {
+	// #398: the lesh preset's eval parses its operand whole, inside a layer as in
+	// a forked child - while the body around it still reads line by line.
+	EXPECT_EQ(run("x=$(eval 'alias q=echo\nq in' 2>/dev/null; echo \"st=$?\"); echo \"[$x]\"\n"
+	              "x=$(eval 'echo a\nfi' 2>/dev/null; echo \"st=$?\"); echo \"[$x]\"\n"
+	              "(eval 'echo a\nfi' 2>/dev/null; echo \"st=$?\")\n"
+	              "x=$(alias p=echo\np body; eval 'alias o=echo\no no' 2>/dev/null; echo \"st=$?\"); "
+	              "echo \"[$x]\"\n")
+	              .out,
+	          "[st=127]\n[st=1]\nst=1\n[body\nst=127]\n");
+}
+
 TEST_F(SubshellLayerEquivalence, ALateForkKeepsOrderStateAndStatus) {
 	EXPECT_EQ(run("f() { :; }; T=$PWD\n"
 	              "x=$(a=1; echo pre; f; cd /; ls -d .; echo \"post $a $PWD\"); echo \"[$x] [${a-unset}]\"\n"

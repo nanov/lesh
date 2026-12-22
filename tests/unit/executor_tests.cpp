@@ -1300,6 +1300,74 @@ TEST_F(ExecutorTest, EvalWithNothingToRunReportsZero) {
 	EXPECT_EQ(run("eval 'exit 3'"), 3);
 }
 
+// --- how eval reads its operand (#398) ----------------------------------------
+
+TEST_F(ExecutorTest, ZshEvalParsesItsWholeStringBeforeRunningAny) {
+	// zsh parses an eval string whole: a syntax error anywhere means nothing of
+	// it runs, and an alias it defines is not in effect for the rest of it. The
+	// error is contained, status 1, and the caller carries on.
+	grammar_from_state = true;
+	for (const emulation e : {emulation::lesh, emulation::zsh}) {
+		state.install_emulation({e, true});
+		EXPECT_EQ(capture("eval 'echo a\necho b\nfi' 2>/dev/null; echo \"st=$?\""), "st=1\n");
+		EXPECT_EQ(capture("eval 'echo a; if' 2>/dev/null; echo \"st=$?\""), "st=1\n");
+		EXPECT_EQ(capture("eval 'echo a\necho \"b' 2>/dev/null; echo \"st=$?\""), "st=1\n");
+		EXPECT_EQ(capture("unalias -a; eval 'alias x=echo\nx hi' 2>/dev/null; echo \"st=$?\""),
+		          "st=127\n");
+		EXPECT_EQ(capture("unalias -a; eval 'alias x=echo\nf() { x in-f; }\nf' 2>/dev/null; "
+		                  "echo \"st=$?\""),
+		          "st=127\n");
+		// A nested eval is parsed when it runs, after the outer one defined the alias.
+		EXPECT_EQ(capture("unalias -a; eval 'alias x=echo\neval \"x nested\"\nx outer' 2>/dev/null; "
+		                  "echo \"st=$?\""),
+		          "nested\nst=127\n");
+		// What the whole parse must keep: line numbers, here-documents, exit, errexit.
+		EXPECT_EQ(capture("eval 'echo $LINENO\necho $LINENO'"), "1\n2\n");
+		EXPECT_EQ(capture("eval 'cat <<E\nhd\nE\necho x'"), "hd\nx\n");
+		EXPECT_EQ(run("eval 'exit 3; echo no\necho no'"), 3);
+		EXPECT_EQ(capture("(set -e; eval 'false\necho no'; echo no)"), "");
+		EXPECT_EQ(run("(exit 1); eval '\n# nothing\n'"), 0);
+	}
+}
+
+TEST_F(ExecutorTest, ZshEvalAtAPromptRunsNothingOfADefectiveString) {
+	// An interactive shell's run_parsed lets a defective tree through, so the
+	// whole parse refuses it itself: `eval 'echo b; if'` printed b, status 0.
+	grammar_from_state = true;
+	state.set_interactive(true);
+	EXPECT_EQ(capture("eval 'echo b; if' 2>/dev/null; echo \"st=$?\""), "st=1\n");
+	EXPECT_EQ(capture("eval 'echo a\nfi' 2>/dev/null; echo \"st=$?\""), "st=1\n");
+}
+
+TEST_F(ExecutorTest, ZshDotScriptsStillReadOneCommandAtATime) {
+	// zsh reads a dot script as input, not as one string: an alias on one line is
+	// in effect on the next, and the lines before a syntax error run.
+	grammar_from_state = true;
+	const std::string script = scratch.file("dot_alias.sh");
+	std::ofstream{script} << "alias y=echo\ny hi\n";
+	EXPECT_EQ(capture(". " + script), "hi\n");
+	std::ofstream{script} << "echo a\nfi\n";
+	EXPECT_EQ(capture(". " + script + " 2>/dev/null"), "a\n");
+}
+
+TEST_F(ExecutorTest, ShAndBashEvalReadOneCommandAtATime) {
+	// dash and bash read an eval operand as shell input: each complete command
+	// runs before the next is parsed, so the lines before a syntax error run and
+	// an alias defined on one line is in effect on the next.
+	for (const emulation e : {emulation::sh, emulation::bash}) {
+		state.install_emulation({e, true});
+		EXPECT_EQ(capture("eval 'echo a\necho b\nfi' 2>/dev/null"), "a\nb\n");
+		EXPECT_EQ(capture("eval 'echo a; if' 2>/dev/null"), "");
+		EXPECT_EQ(capture("unalias -a; eval 'alias x=echo\nx hi'"), "hi\n");
+		EXPECT_EQ(capture("unalias -a; eval 'alias x=echo\nf() { x in-f; }\nf'"), "in-f\n");
+		EXPECT_EQ(capture("unalias -a; eval 'alias x=echo; x hi' 2>/dev/null; echo \"st=$?\""),
+		          "st=127\n");
+		EXPECT_EQ(capture("eval 'echo $LINENO\necho $LINENO'"), "1\n2\n");
+		EXPECT_EQ(capture("eval 'cat <<E\nhd\nE\necho x'"), "hd\nx\n");
+		EXPECT_EQ(run("eval 'exit 3; echo no\necho no'"), 3);
+	}
+}
+
 TEST_F(ExecutorTest, DottingAFileWithNoCommandsReportsZero) {
 	// dot-p.tst's 'empty dot script': `(exit 1); . /dev/null` expects 0.
 	EXPECT_EQ(run("(exit 1); . /dev/null"), 0);

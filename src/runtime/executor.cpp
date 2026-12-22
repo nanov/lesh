@@ -4545,13 +4545,17 @@ int tree_walking_executor::run_autoload(char** argv) {
 // `. ./config` able to set variables the caller then reads.
 int tree_walking_executor::run_eval_builtin(std::string_view source) {
 	const zsh_frame_guard frame{_state, {"(eval)", 0}};
-	const int status = run_source(source);
+	// Whole in the zsh and lesh presets, as zsh reads it; one command at a time
+	// in sh and bash, as dash and bash do (#398, see run_source).
+	const emulation shell = _state.current_emulation().shell;
+	const int status = run_source(source, /*echo_as_read=*/false, {}, /*claim_last=*/false,
+	                              /*whole=*/shell == emulation::zsh || shell == emulation::lesh);
 	// zsh's error abort stops here: the eval returns 1 (abort_to_eval).
 	return contain_abort() ? 1 : status;
 }
 
 int tree_walking_executor::run_source(std::string_view source, bool echo_as_read,
-                                      std::string_view file, bool claim_last) {
+                                      std::string_view file, bool claim_last, bool whole) {
 	// BOUNDED, like function calls (#271 follow-up): `e='eval "$e"'; eval "$e"` and
 	// a file that sources itself recursed here until SIGSEGV. zsh stops both near
 	// 1,000 levels with these words, fails that one `eval` or `.` with status 1 and
@@ -4593,6 +4597,29 @@ int tree_walking_executor::run_source(std::string_view source, bool echo_as_read
 	// at the call site - so the two spellings of "nothing to run" disagreed, which
 	// is why the test is here and that special case is gone.
 	int status = 0;
+	// zsh's `eval` PARSES ITS WHOLE STRING before running any of it (#398): a
+	// syntax error anywhere means nothing runs - `eval 'echo a<newline>fi'`
+	// prints no `a` - and an alias the string defines is not in effect for the
+	// rest of the string, the order ztst's C04 'No alias expansion after
+	// function keyword' depends on. dash and bash read an eval operand one
+	// complete command at a time, which is the loop below. One tree is also
+	// one parse and one run_parsed instead of one per line.
+	if (whole) {
+		const shell_state::alias_hold hold{_state};
+		const tree parsed = syntax::parse(nested, source, &_state);
+		if (!parsed.has_errors() && parsed.holds_no_command())
+			return 0;
+		// run_parsed refuses a defective tree only in a non-interactive shell, so
+		// at a prompt `eval 'echo a; if'` printed a. zsh runs nothing there either.
+		if (parsed.has_errors() && _state.interactive()) [[unlikely]] {
+			report_syntax_error(_state, parsed);
+			status = _state.opts().on(zsh_opt::opt::errorabort) ? abort_to_eval() : 2;
+		} else {
+			status = run_parsed(parsed, source_kind::nested);
+		}
+		_state.forget_origin(parsed);
+		return status;
+	}
 	size_t at = 0;
 	while (at < source.size()) {
 		const size_t from = at;
