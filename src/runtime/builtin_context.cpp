@@ -4,7 +4,9 @@
 #include "runtime/shell_state.h"
 #include "runtime/signals.h"
 #include "substrate/grapheme.h"
+#include "substrate/numeric.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <csignal>
@@ -266,14 +268,14 @@ void shell_state::refresh_builtin_context() {
 	c.privileged = ::geteuid() == 0 ? 1 : 0;
 	c.pid = static_cast<int32_t>(::getpid());
 	c.ppid = static_cast<int32_t>(::getppid());
+	// Read as the prompt's `%L` reads it: not a number is 0.
 	std::string_view shlvl;
 	c.shlvl = 0;
-	if (var("SHLVL", shlvl))
-		for (const char d : shlvl) {
-			if (d < '0' || d > '9' || c.shlvl > 100000000)
-				break;
-			c.shlvl = c.shlvl * 10 + (d - '0');
-		}
+	if (var("SHLVL", shlvl)) {
+		const numeric_result parsed = parse_integer(shlvl, numeric_site::prompt_variable);
+		if (parsed.status == numeric_parse::ok)
+			c.shlvl = static_cast<int32_t>(std::clamp<int64_t>(parsed.value, INT32_MIN, INT32_MAX));
+	}
 
 	// The place.
 	view_into("PWD", c.cwd, c.cwd_len);
