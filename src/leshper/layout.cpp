@@ -827,31 +827,50 @@ void fill_picker_full(picker_scratch& scratch, const picker_state& picker) {
 	window.first = picker.first;
 	window.total = picker.total;
 	window.filter = picker.filter;
-	const panel_options& options = picker.options;
 	const std::size_t rows = std::min(picker.row_count, picker.rows.size());
 	if (picker.view == 0) {
+		// ONE CELL PER ITEM OF THE ROW TEMPLATE (#414): a literal's text, or a
+		// field's value with its prefix and postfix when it has one.
+		const row_template& row = scratch.row;
 		panel_column scale;
 		scale.scale = duration_scale;
 		scale.scaled = true;
 		for (std::size_t r = 0; r < rows; ++r) {
 			const picker_row& one = picker.rows[r];
 			window.add_row();
-			for (std::size_t c = 0; c < options.column_count && c < panel_field_count; ++c) {
+			for (std::size_t c = 0; c < row.count; ++c) {
+				const row_item& item = row.items[c];
+				if (item.literal()) {
+					(void)window.add_cell(row.text(item));
+					continue;
+				}
 				text.clear();
 				std::uint8_t role = no_role;
-				switch (options.columns[c]) {
+				// A field whose template names a role wears it, value or not.
+				const bool own = item.role == row_role_own || item.role == row_role_kind;
+				switch (static_cast<panel_field>(item.field)) {
 					case panel_field::command: {
-						(void)window.add_cell(one.text);
+						const std::string_view value = one.text;
+						const bool affixed = item.affixed() && !value.empty();
+						(void)window.add_cell(affixed ? row.prefix(item) : value);
+						const auto base = static_cast<std::uint32_t>(affixed ? item.prefix_length : 0);
+						if (affixed) {
+							window.append_to_cell(value);
+							window.append_to_cell(row.postfix(item));
+						}
+						if (!item.match)
+							continue;
 						const std::size_t last = std::min<std::size_t>(
 							static_cast<std::size_t>(one.first_span) + one.span_count, picker.spans.size());
 						for (std::size_t s = one.first_span; s < last; ++s)
-							window.add_span(picker.spans[s].start, picker.spans[s].end);
+							window.add_span(base + picker.spans[s].start, base + picker.spans[s].end);
 						continue;
 					}
 					case panel_field::duration:
 						if (one.duration_ms >= 0) {
 							format_duration(one.duration_ms, text);
-							role = static_cast<std::uint8_t>(scale_role(scale, one.duration_ms));
+							if (own)
+								role = static_cast<std::uint8_t>(scale_role(scale, one.duration_ms));
 						}
 						break;
 					case panel_field::age:
@@ -871,7 +890,13 @@ void fill_picker_full(picker_scratch& scratch, const picker_state& picker) {
 						text.assign(one.path);
 						break;
 				}
-				(void)window.add_cell(text, 0, role);
+				if (item.affixed() && !text.empty()) {
+					(void)window.add_cell(row.prefix(item), 0, role);
+					window.append_to_cell(text);
+					window.append_to_cell(row.postfix(item));
+				} else {
+					(void)window.add_cell(text, 0, role);
+				}
 			}
 		}
 		return;
@@ -1065,18 +1090,32 @@ const popup_settings& popup_look_of(const layout_input& in) noexcept {
 // What `measure_popup_shape` decided: the columns that show and their widths,
 // the popup's outer size, and how far left of the word's first cell its left
 // edge sits so the label lines up under the word.
+//
+// THE COLUMNS ARE THE ROW TEMPLATE'S ITEMS (#414): `program` is the look's
+// template, or its `columns` made into one, and `item[i]` is which of its items
+// shown column `i` is.
 struct popup_shape {
 	std::uint16_t rows = 0;      // the list rows wanted, before placement
 	std::uint16_t columns = 0;   // outer
 	int lead = 0;
 	std::uint8_t count = 0;
-	std::array<popup_field, popup_settings::most_columns> field{};
-	std::array<std::uint16_t, popup_settings::most_columns> width{};
-	std::array<std::uint8_t, popup_settings::most_columns> gap{};
-	std::array<bool, popup_settings::most_columns> narrowed{};
+	const row_template* program = nullptr;
+	std::array<std::uint8_t, row_template::most_items> item{};
+	std::array<std::uint16_t, row_template::most_items> width{};
+	std::array<std::uint8_t, row_template::most_items> gap{};
+	std::array<bool, row_template::most_items> narrowed{};
 	// The kind glyphs as drawn, and their widths, looked up once a paint.
 	std::array<std::string_view, item_kind_count> glyph{};
 	std::array<std::uint16_t, item_kind_count> glyph_width{};
+
+	[[nodiscard]] const row_item& of(std::size_t shown) const noexcept {
+		return program->items[item[shown]];
+	}
+	// A shown column's field, or `none` for a literal.
+	[[nodiscard]] bool is(std::size_t shown, popup_field field) const noexcept {
+		const row_item& one = of(shown);
+		return !one.literal() && static_cast<popup_field>(one.field) == field;
+	}
 };
 
 std::string_view popup_text(const popup_shape& shape, popup_field field, const pager_state& pager,
@@ -1113,22 +1152,27 @@ void prepare_popup(popup_scratch& scratch, const layout_input& in) {
 // width as it scrolls - then, past `max_width`, the descriptions give first
 // (`description`, `source`, `origin`, each dropped once it would be under
 // three cells) and the label last. A column no candidate fills is left out.
+//
+// A ROW TEMPLATE'S ITEMS ARE THE COLUMNS (#414). A field's width counts its
+// prefix and postfix on the rows it has a value; a literal is as wide as its
+// text and never left out or narrowed. A column left out takes the gap after
+// it along, unless it ended its group (a `columns` group), whose gap to the
+// next group stays.
 popup_shape measure_popup_shape(const pager_state& pager, const layout_input& in,
-                                const popup_settings& look, const panel_size& outer, int left) {
+                                const popup_settings& look, const row_template& program,
+                                const panel_size& outer, int left) {
 	popup_shape shape;
+	shape.program = &program;
 	const std::uint16_t budget = popup_row_budget(in.rows, look.max_height);
 	if (pager.candidates.empty() || budget == 0)
 		return shape;
 	shape.rows = static_cast<std::uint16_t>(std::min<std::size_t>(pager.candidates.size(), budget));
 
-	const std::size_t configured = std::min<std::size_t>(look.column_count, popup_settings::most_columns);
-	const kind_glyphs& kinds = in.kinds == nullptr ? default_kind_glyphs() : *in.kinds;
-	for (std::size_t c = 0; c < configured; ++c) {
-		if (look.columns[c].field != popup_field::kind)
-			continue;
+	const std::size_t configured = program.count;
+	if (program.shows(static_cast<std::uint8_t>(popup_field::kind))) {
+		const kind_glyphs& kinds = in.kinds == nullptr ? default_kind_glyphs() : *in.kinds;
 		for (std::size_t k = 0; k < item_kind_count; ++k)
 			shape.glyph[k] = kinds.glyph(static_cast<item_kind>(k)).pick(in.ascii);
-		break;
 	}
 
 	// A kind's glyph is measured the first time a candidate of that kind is.
@@ -1141,31 +1185,57 @@ popup_shape measure_popup_shape(const pager_state& pager, const layout_input& in
 				grapheme::string_width(shape.glyph[static_cast<std::size_t>(kind)], in.width));
 		return static_cast<int>(wide);
 	};
-	std::array<std::uint16_t, popup_settings::most_columns> natural{};
+	// A literal's width, and a field's prefix and postfix, measured once.
+	std::array<std::uint16_t, row_template::most_items> natural{};
+	std::array<std::uint16_t, row_template::most_items> affix{};
+	bool any_field = false;
+	for (std::size_t c = 0; c < configured; ++c) {
+		const row_item& item = program.items[c];
+		if (item.literal()) {
+			natural[c] = static_cast<std::uint16_t>(grapheme::string_width(program.text(item), in.width));
+			continue;
+		}
+		any_field = true;
+		if (item.affixed())
+			affix[c] = static_cast<std::uint16_t>(grapheme::string_width(program.prefix(item), in.width)
+			                                      + grapheme::string_width(program.postfix(item), in.width));
+	}
 	for (const pager_candidate& one : pager.candidates) {
-		for (std::size_t c = 0; c < configured; ++c) {
-			const popup_field field = look.columns[c].field;
-			const int wide = field == popup_field::kind
-			                     ? glyph_width(popup_kind(one))
-			                     : grapheme::string_width(popup_text(shape, field, pager, one), in.width);
+		for (std::size_t c = 0; any_field && c < configured; ++c) {
+			const row_item& item = program.items[c];
+			if (item.literal())
+				continue;
+			const auto field = static_cast<popup_field>(item.field);
+			int wide = field == popup_field::kind
+			               ? glyph_width(popup_kind(one))
+			               : grapheme::string_width(popup_text(shape, field, pager, one), in.width);
+			if (wide > 0)
+				wide += affix[c];
 			natural[c] = static_cast<std::uint16_t>(std::max<int>(natural[c], std::min(wide, 0xFFFF)));
 		}
 	}
-	// The columns that show, with the gap after each: a group's own between its
-	// columns, one between groups.
-	std::array<std::uint8_t, popup_settings::most_columns> group{};
+	// The gap a group ends on: what separates it from the next group.
+	std::array<std::uint8_t, row_template::most_items> end_gap{};
+	for (std::size_t c = 0; c < configured; ++c)
+		end_gap[program.items[c].group % row_template::most_items] = program.items[c].gap;
+	// The columns that show, with the gap after each: its own to the next column
+	// of its group, its group's last gap to another group.
+	std::array<std::uint8_t, row_template::most_items> group{};
+	std::array<std::uint8_t, row_template::most_items> boundary{};
 	for (std::size_t c = 0; c < configured; ++c) {
-		const popup_field field = look.columns[c].field;
-		if (natural[c] == 0 && field != popup_field::label)
+		const row_item& item = program.items[c];
+		const bool label = !item.literal() && static_cast<popup_field>(item.field) == popup_field::label;
+		if (natural[c] == 0 && !label && !item.literal())
 			continue;
-		shape.field[shape.count] = field;
-		shape.width[shape.count] = std::max<std::uint16_t>(natural[c], field == popup_field::label ? 1 : 0);
-		group[shape.count] = look.columns[c].group;
-		shape.gap[shape.count] = look.columns[c].gap;
+		shape.item[shape.count] = static_cast<std::uint8_t>(c);
+		shape.width[shape.count] = std::max<std::uint16_t>(natural[c], label ? 1 : 0);
+		group[shape.count] = item.group;
+		boundary[shape.count] = end_gap[item.group % row_template::most_items];
+		shape.gap[shape.count] = item.gap;
 		++shape.count;
 	}
 	const auto gap_after = [&](std::size_t i, std::size_t next) {
-		return group[i] == group[next] ? shape.gap[i] : std::uint8_t{1};
+		return group[i] == group[next] ? shape.gap[i] : boundary[i];
 	};
 	const auto total = [&]() {
 		int sum = 0;
@@ -1187,7 +1257,7 @@ popup_shape measure_popup_shape(const pager_state& pager, const layout_input& in
 	for (const popup_field giving : {popup_field::description, popup_field::source, popup_field::origin}) {
 		for (std::size_t i = 0; i < shape.count; ++i) {
 			const int excess = total() - room;
-			if (excess <= 0 || shape.field[i] != giving || shape.width[i] == 0)
+			if (excess <= 0 || !shape.is(i, giving) || shape.width[i] == 0)
 				continue;
 			if (shape.width[i] - excess >= 3) {
 				shape.width[i] = static_cast<std::uint16_t>(shape.width[i] - excess);
@@ -1199,7 +1269,7 @@ popup_shape measure_popup_shape(const pager_state& pager, const layout_input& in
 	}
 	for (std::size_t i = 0; i < shape.count; ++i) {
 		const int excess = total() - room;
-		if (excess > 0 && shape.field[i] == popup_field::label) {
+		if (excess > 0 && shape.is(i, popup_field::label)) {
 			shape.width[i] = static_cast<std::uint16_t>(std::max(1, shape.width[i] - excess));
 			shape.narrowed[i] = true;
 		}
@@ -1209,11 +1279,12 @@ popup_shape measure_popup_shape(const pager_state& pager, const layout_input& in
 	for (std::size_t i = 0; i < shape.count; ++i) {
 		if (shape.width[i] == 0)
 			continue;
-		shape.field[kept] = shape.field[i];
+		shape.item[kept] = shape.item[i];
 		shape.width[kept] = shape.width[i];
 		shape.narrowed[kept] = shape.narrowed[i];
 		shape.gap[kept] = shape.gap[i];
 		group[kept] = group[i];
+		boundary[kept] = boundary[i];
 		++kept;
 	}
 	shape.count = kept;
@@ -1225,7 +1296,7 @@ popup_shape measure_popup_shape(const pager_state& pager, const layout_input& in
 	shape.columns = static_cast<std::uint16_t>(std::min<int>(cap, chrome + total()));
 	// The label's first cell under the word's.
 	shape.lead = left;
-	for (std::size_t i = 0; i < shape.count && shape.field[i] != popup_field::label; ++i)
+	for (std::size_t i = 0; i < shape.count && !shape.is(i, popup_field::label); ++i)
 		shape.lead += shape.width[i] + shape.gap[i];
 	return shape;
 }
@@ -1269,22 +1340,32 @@ void fill_popup(popup_scratch& scratch, const popup_shape& shape, const pager_st
 	// A ONE-CELL KIND COLUMN FIRST, one cell from the label (the default
 	// look), is the list's own kind prefix: one write a row rather than a
 	// cell with its own clip.
-	const std::size_t from =
-		shape.count > 1 && shape.field[0] == popup_field::kind && shape.width[0] == 1 && shape.gap[0] == 1
-			? 1
-			: 0;
+	//
+	// Only the plain `{kind}`: an affix, a role or a style of its own makes it
+	// a column like any other.
+	const bool plain_kind = shape.count > 1 && shape.is(0, popup_field::kind) && !shape.of(0).affixed()
+	                        && !shape.of(0).styled && shape.of(0).role == row_role_own;
+	const std::size_t from = plain_kind && shape.width[0] == 1 && shape.gap[0] == 1 ? 1 : 0;
 	list.kinds = from == 1;
 	const std::uint16_t root = tree.add(list);
+	const row_template& program = *shape.program;
 	for (std::size_t i = from; i < shape.count; ++i) {
+		const row_item& item = shape.of(i);
 		panel_column column;
 		column.width.fixed.cells = shape.width[i];
 		column.gap = shape.gap[i];
 		column.ellipsis = shape.narrowed[i];
-		const popup_field field = shape.field[i];
-		const bool dim = field == popup_field::description || field == popup_field::source
-		                 || field == popup_field::origin;
-		column.align = dim ? panel_align::right : panel_align::left;
-		column.role = dim ? panel_role::detail : panel_role::panel;
+		column.styled = item.styled;
+		column.pen = item.pen;
+		// The quiet fields line up on the right, whatever they wear.
+		const auto field = static_cast<popup_field>(item.field);
+		const bool right = !item.literal()
+		                   && (field == popup_field::description || field == popup_field::source
+		                       || field == popup_field::origin);
+		column.align = right ? panel_align::right : panel_align::left;
+		column.role = item.role == row_role_own || item.role == row_role_kind
+		                  ? panel_role::panel
+		                  : static_cast<panel_role>(item.role);
 		(void)tree.add_column(root, column);
 	}
 
@@ -1298,17 +1379,31 @@ void fill_popup(popup_scratch& scratch, const popup_shape& shape, const pager_st
 		const panel_item_kind kind = popup_kind(one);
 		window.add_row(0, static_cast<std::uint8_t>(kind));
 		for (std::size_t c = from; c < shape.count; ++c) {
-			const popup_field field = shape.field[c];
-			const std::uint8_t role = field == popup_field::kind
-			                              ? static_cast<std::uint8_t>(kind_role(kind))
-			                              : no_role;
-			(void)window.add_cell(popup_text(shape, field, pager, one), 0, role);
-			if (field != popup_field::label)
+			const row_item& item = shape.of(c);
+			// The kind's own colour: the kind glyph's, or any item that asks for it.
+			const bool kind_pen = item.role == row_role_kind
+			                      || (item.role == row_role_own && !item.literal()
+			                          && static_cast<popup_field>(item.field) == popup_field::kind);
+			const std::uint8_t role = kind_pen ? static_cast<std::uint8_t>(kind_role(kind)) : no_role;
+			if (item.literal()) {
+				(void)window.add_cell(program.text(item), 0, role);
 				continue;
+			}
+			const auto field = static_cast<popup_field>(item.field);
+			const std::string_view value = popup_text(shape, field, pager, one);
+			const bool affixed = item.affixed() && !value.empty();
+			(void)window.add_cell(affixed ? program.prefix(item) : value, 0, role);
+			if (affixed) {
+				window.append_to_cell(value);
+				window.append_to_cell(program.postfix(item));
+			}
+			if (!item.match || field != popup_field::label)
+				continue;
+			const std::uint32_t base = affixed ? item.prefix_length : 0;
 			for (std::uint32_t s = 0; s < one.span_count; ++s) {
 				const std::size_t at = one.first_span + s;
 				if (at < pager.spans.size())
-					window.add_span(pager.spans[at].start, pager.spans[at].end);
+					window.add_span(base + pager.spans[at].start, base + pager.spans[at].end);
 			}
 		}
 	}
@@ -1471,6 +1566,7 @@ void lay_out(cluster_pool& pool, const layout_input& in, layout& made) {
 			if (!scratch.built || scratch.built_from != base || !(scratch.built_for == options)
 			    || !(std::string_view{scratch.definition.hints} == std::string_view{base->hints})) {
 				make_history_panel(scratch.definition, *base, options);
+				scratch.row = options.effective_row();
 				scratch.built = true;
 				scratch.built_from = base;
 				scratch.built_for = options;
@@ -1622,7 +1718,18 @@ void lay_out(cluster_pool& pool, const layout_input& in, layout& made) {
 		const std::string_view marker = theme.marker.pick(in.ascii);
 		const int marker_cells = marker.empty() ? 0 : grapheme::display_width(marker, in.width) + 1;
 		popup_outer.columns = static_cast<std::uint16_t>(popup_outer.columns + marker_cells);
-		popup = measure_popup_shape(*in.pager, in, look, popup_outer,
+		// The look's row template, or its columns made into one (#414).
+		const row_template* program = &look.row;
+		if (look.row.empty()) {
+			if (made.popup.derived.empty() || made.popup.derived_count != look.column_count
+			    || made.popup.derived_from != look.columns) {
+				made.popup.derived = row_from_columns(look);
+				made.popup.derived_from = look.columns;
+				made.popup.derived_count = look.column_count;
+			}
+			program = &made.popup.derived;
+		}
+		popup = measure_popup_shape(*in.pager, in, look, *program, popup_outer,
 		                            (theme.border != border_style::none ? 1 : 0) + theme.padding[3]
 		                                + marker_cells);
 		layout_input probe = in;

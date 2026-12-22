@@ -798,6 +798,32 @@ TEST_F(LuaComplete, ThePopupTableCrossesAsDottedSettingsAndReadsBack) {
 	EXPECT_EQ(look.column_count, 2u);
 }
 
+// #414: `row` is the popup's row template, a preset or a template string; it
+// reads back as written, and `columns` reads back as its fields.
+TEST_F(LuaComplete, ThePopupRowIsATemplateAndReadsBack) {
+	const popup_settings& look = context_of(s).actions().completion.popup;
+	ASSERT_TRUE(run("assert(lesh.complete.popup.row == '{kind} {label:match} {description:extra}')"))
+		<< lua.last_error();
+	ASSERT_TRUE(run("lesh.complete{ popup = { row = '{kind:kind} {label:match::‹:›} {source:cyan}' } }"))
+		<< lua.last_error();
+	EXPECT_EQ(look.row.count, 3u);
+	EXPECT_TRUE(run("local p = lesh.complete.popup\n"
+	                "assert(p.row == '{kind:kind} {label:match::‹:›} {source:cyan}', p.row)\n"
+	                "assert(p.columns[1][1] == 'kind' and p.columns[2][1] == 'label')"))
+		<< lua.last_error();
+	ASSERT_TRUE(run("lesh.complete{ popup = { row = 'short' } }")) << lua.last_error();
+	EXPECT_TRUE(run("assert(lesh.complete.popup.row == '{kind} {label:match}')")) << lua.last_error();
+	// `columns` takes the row back.
+	ASSERT_TRUE(run("lesh.complete.popup = { columns = { 'kind', 'label' } }")) << lua.last_error();
+	EXPECT_TRUE(look.row.empty());
+	// Both in one table: which one wins cannot depend on a table's order.
+	EXPECT_FALSE(run("lesh.complete{ popup = { row = 'short', columns = { 'label' } } }"));
+	EXPECT_NE(lua.last_error().find("give 'row' or 'columns', not both"), std::string::npos) << lua.last_error();
+	EXPECT_FALSE(run("lesh.complete{ popup = { row = '{label} {lable}' } }"));
+	EXPECT_NE(lua.last_error().find("lesh.complete: popup.row: expected a preset"), std::string::npos)
+		<< lua.last_error();
+}
+
 TEST_F(LuaComplete, ABadPopupFieldRaisesNamingItAndAppliesNothing) {
 	const std::pair<std::string_view, std::string_view> cases[] = {
 		{"lesh.complete{ popup = { max_heigth = 3 } }",
@@ -886,6 +912,31 @@ TEST_F(LuaPanels, TheTableFormSetsTheDefaultsAndEachActionsOwn) {
 	EXPECT_TRUE(run("assert(lesh.panels.get('history', 'history_up', 'height') == '30')\n"
 	                "assert(lesh.panels.get('history', 'history_search', 'columns') == 'age,command')\n"
 	                "assert(lesh.panels.get('history', '', 'height') == '20')"))
+		<< lua.last_error();
+}
+
+// #414: a panel's `row` is a template of its own fields, one option with
+// `columns`.
+TEST_F(LuaPanels, ARowTemplateIsAnOptionLikeTheColumns) {
+	ASSERT_TRUE(run("lesh.panels.history{ actions = {\n"
+	                "  history_up = { row = '{duration} {age:extra::(:)} {command:match}' },\n"
+	                "  history_search = { row = 'long' } } }\n"
+	                "lesh.panels.directories{ row = '{literal:extra::cd} {path:match}' }"))
+		<< lua.last_error();
+	EXPECT_TRUE(run("assert(lesh.panels.get('history', 'history_up', 'row')"
+	                " == '{duration} {age:extra::(:)} {command:match}')\n"
+	                "assert(lesh.panels.get('history', 'history_up', 'columns') == 'duration,age,command')\n"
+	                "assert(lesh.panels.get('history', 'history_search', 'row')"
+	                " == '{command:match} {duration} {exit:extra} {age:extra} {cwd:extra}')\n"
+	                "assert(lesh.panels.get('directories', '', 'row') == '{literal:extra::cd} {path:match}')"))
+		<< lua.last_error();
+	EXPECT_FALSE(run("lesh.panels.history{ actions = { history_up = { row = 'short', columns = { 'command' } } } }"));
+	EXPECT_NE(lua.last_error().find("lesh.panels.history: actions.history_up: give 'row' or 'columns', not both"),
+	          std::string::npos)
+		<< lua.last_error();
+	EXPECT_FALSE(run("lesh.panels.directories{ row = '{cwd}' }"));
+	EXPECT_NE(lua.last_error().find("lesh.panels.directories: row: not a value it takes: '{cwd}'"),
+	          std::string::npos)
 		<< lua.last_error();
 }
 

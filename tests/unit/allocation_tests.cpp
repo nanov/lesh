@@ -1909,6 +1909,27 @@ TEST_F(AllocationTest, AKeyInTheCompletionPopupAllocatesNothing) {
 			styled(named_key::up);
 	});
 	EXPECT_EQ(styled_count, 0u) << "a key in the configured popup reached the heap";
+
+	// #414: a ROW TEMPLATE - a literal column, a field's prefix and postfix
+	// around its value (the label's matched letters moved past the prefix), an
+	// inline style - fills the same reused cells: the affixes are appended into
+	// the capacity the cell already has.
+	ASSERT_EQ(set_completion_setting(set, "popup.row",
+	                                 "{kind:kind} │ {label:match::‹:›} {source:cyan.italic::(:)} "
+	                                 "{description:extra}"),
+	          setting_status::ok);
+	ASSERT_FALSE(set.popup.row.empty());
+	for (int i = 0; i < 14; ++i)
+		styled(named_key::down);
+	for (int i = 0; i < 14; ++i)
+		styled(named_key::up);
+	const size_t templated = mallocs_during([&] {
+		for (int i = 0; i < 14; ++i)
+			styled(named_key::down);
+		for (int i = 0; i < 14; ++i)
+			styled(named_key::up);
+	});
+	EXPECT_EQ(templated, 0u) << "a key in the templated popup reached the heap";
 }
 
 // ADR-0023 section 8, #381: a warm repaint with panels open allocates nothing,
@@ -2074,6 +2095,31 @@ TEST_F(AllocationTest, AWarmRepaintOfTheFullHistoryPanelAllocatesNothing) {
 			sweep();
 	});
 	EXPECT_EQ(counted, 0u) << "a warm repaint of the full history panel reached the heap";
+
+	// #414: A TEMPLATED ROW REFILLED EVERY KEY. A new answer (a keystroke in
+	// the query) refills the window; the row template's literal and affixed
+	// cells are assigned into the strings the last fill left.
+	ASSERT_NE(leshper::parse_panel_option(picker.options, "row",
+	                                      "{duration:::: run} {age:extra::(:)} · {command:match::$ } "
+	                                      "{exit:red} {cwd:extra}",
+	                                      nullptr),
+	          0u);
+	std::uint64_t answer = 100;
+	const auto refill = [&] {
+		for (std::size_t at = 0; at < 4; ++at) {
+			picker.view = 0;
+			picker.selected = at;
+			picker.answer = ++answer;
+			lay_out(pool, in, reused);
+		}
+	};
+	for (int i = 0; i < 3; ++i)
+		refill();
+	const size_t refilled = mallocs_during([&] {
+		for (int i = 0; i < 10; ++i)
+			refill();
+	});
+	EXPECT_EQ(refilled, 0u) << "refilling a templated history row reached the heap";
 }
 
 // §6.10's steady-state cost for the prompt composer (#157), as the number it is

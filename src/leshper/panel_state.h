@@ -11,8 +11,10 @@
 // spans are reused in place, so a refill reaches no heap once warm.
 //
 // HERE AND NOT IN panel.h because `state.h` holds these and is included by
-// nearly everything; nothing below names a surface, a pen or a theme.
+// nearly everything; nothing below names a surface or a theme (a row
+// template carries an inline style's pen, a value).
 
+#include "leshper/row_template.h"
 #include "leshper/text.h"
 #include "substrate/grapheme.h"
 #include "leshtl/small_string.h"
@@ -94,6 +96,13 @@ public:
 		row.group = group;
 		row.kind = kind;
 		row.header = header;
+	}
+
+	// More bytes on the last cell (a row template's affixes, #414), before any
+	// span is added to it: into the capacity the cell's string already has.
+	void append_to_cell(std::string_view bytes) {
+		if (_cell_count != 0)
+			_cells[_cell_count - 1].text.append(bytes);
 	}
 
 	// A cell on the last row; false (nothing added) before any row.
@@ -231,12 +240,17 @@ struct panel_options {
 	std::array<panel_field, panel_field_count> columns{panel_field::command, panel_field::command,
 	                                                  panel_field::command, panel_field::command,
 	                                                  panel_field::command};
+	// THE ROW TEMPLATE (#414): the row in the prompt's template language, the
+	// history panel's fields or the directories panel's. Empty is `columns` as
+	// a template (`row_from_columns`). One option with `columns`: the two are
+	// spellings of the row, so a layer that names either replaces both.
+	row_template row{};
+
+	// The row this set draws: `row`, or the columns as a template.
+	[[nodiscard]] constexpr row_template effective_row() const noexcept;
 
 	// Ctrl-R's look exactly: the plain list the panel core paints directly.
-	[[nodiscard]] bool plain() const noexcept {
-		return input_on_line && !reverse && !numbers && !hints && !tabs && !above
-		    && column_count == 1 && columns[0] == panel_field::command;
-	}
+	[[nodiscard]] bool plain() const noexcept;
 	// The rows the history panel's chrome takes: its header, the strip, the
 	// query row.
 	[[nodiscard]] std::uint16_t chrome_rows() const noexcept {
@@ -244,6 +258,8 @@ struct panel_options {
 	}
 	// Whether a column shows `field`.
 	[[nodiscard]] bool shows(panel_field field) const noexcept {
+		if (!row.empty())
+			return row.shows(static_cast<std::uint8_t>(field));
 		for (std::size_t i = 0; i < column_count && i < panel_field_count; ++i)
 			if (columns[i] == field)
 				return true;
@@ -252,6 +268,50 @@ struct panel_options {
 
 	friend bool operator==(const panel_options&, const panel_options&) noexcept = default;
 };
+
+// THE COLUMNS AS A ROW TEMPLATE (#414): `columns` is sugar for the template
+// that draws the same row - the command with its matched letters, the
+// duration on the theme's scale, the age, the exit status and the directory in
+// `extra`, one cell apart.
+[[nodiscard]] constexpr row_template row_from_columns(const panel_options& options) noexcept {
+	row_template made;
+	const std::size_t count = options.column_count < panel_field_count ? options.column_count : panel_field_count;
+	for (std::size_t c = 0; c < count; ++c) {
+		row_item one;
+		one.field = static_cast<std::uint8_t>(options.columns[c]);
+		one.group = static_cast<std::uint8_t>(c);
+		std::string_view spec;
+		if (options.columns[c] == panel_field::command) {
+			one.match = true;
+			spec = "match";
+		} else if (options.columns[c] != panel_field::duration) {
+			one.role = static_cast<std::uint8_t>(panel_role::detail);
+			spec = "extra";
+		}
+		(void)made.keep(spec, one.spec_at, one.spec_length);
+		one.gap = c + 1 < count ? 1 : 0;
+		made.items[made.count++] = one;
+	}
+	return made;
+}
+
+constexpr row_template panel_options::effective_row() const noexcept {
+	return row.empty() ? row_from_columns(*this) : row;
+}
+
+// Ctrl-R's row, `{command:match}`: the plain list's one column. The
+// directories panel's `{path:match}` is the same template.
+inline constexpr row_template plain_picker_row = [] {
+	row_template made;
+	(void)compile_row_template("{command:match}", row_fields::history, made);
+	return made;
+}();
+
+inline bool panel_options::plain() const noexcept {
+	return input_on_line && !reverse && !numbers && !hints && !tabs && !above
+	    && (row.empty() ? column_count == 1 && columns[0] == panel_field::command
+	                    : row == plain_picker_row);
+}
 
 // THE OPTION SET AS NAMES AND VALUES (ADR-0023 section 6), what
 // `lesh.panels.history{...}` writes and the ABI's `lesh_panel_option_*` take.
@@ -274,11 +334,14 @@ enum panel_option_bit : std::uint32_t {
 // `name = value` into `into`, answering the option's bit, or 0 when `name` is
 // no option (`*known` false) or `value` is not one it takes (`*known` true).
 // Pure: a check is a parse into a scratch set.
+// `fields` is whose fields a `row` template names (#414).
 std::uint32_t parse_panel_option(panel_options& into, std::string_view name,
-                                 std::string_view value, bool* known) noexcept;
+                                 std::string_view value, bool* known,
+                                 row_fields fields = row_fields::history) noexcept;
 // Option `name` of `from` as `parse_panel_option` spells it, into `out`
 // (cleared first); false for no such option.
-bool format_panel_option(const panel_options& from, std::string_view name, tl::small_string& out);
+bool format_panel_option(const panel_options& from, std::string_view name, tl::small_string& out,
+                         row_fields fields = row_fields::history);
 // The fields `bits` names, from `from` into `into`.
 void copy_panel_options(panel_options& into, const panel_options& from, std::uint32_t bits) noexcept;
 

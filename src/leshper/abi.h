@@ -783,6 +783,9 @@ int32_t lesh_complete(lesh_editor* editor, size_t* count_out);
  *   enter       moved | accept | line                    (moved)
  *   popup.columns        groups by `;`, columns by `,`, `:N` a group's gap
  *                        (kind;label,description)
+ *   popup.row            a preset (minimal, short, medium, long) or a row
+ *                        template (#414, `row_template.h`); a columns write
+ *                        empties it (the columns' own template)
  *   popup.max_width      a fraction in (0, 1] or cells 2..1000  (0.6)
  *   popup.max_height     1..100                          (10)
  *   popup.placement      below | above                   (below)
@@ -1190,6 +1193,7 @@ int32_t lesh_panel_selected(lesh_editor* editor, uint32_t column, char* out, siz
 /*   filter      global | session | directory                                 */
 /*   query       empty | line | prefix   what the query starts as             */
 /*   columns     duration,age,exit,cwd,command (any order, each once)         */
+/*   row         a preset or a row template (#414): one option with columns  */
 /*   reverse, numbers, hints, tabs   true | false                             */
 /* ------------------------------------------------------------------------- */
 

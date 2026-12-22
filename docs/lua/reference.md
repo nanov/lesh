@@ -385,6 +385,7 @@ configuration, as in blink.cmp and nvim-cmp:
 
 | Field | Values | Default | Effect |
 |---|---|---|---|
+| `row` | a preset name or a row template (below) | `"medium"` | What each row shows, written in the prompt's template language. `columns` is the older spelling of the same setting: writing one replaces the other, and a table that gives both raises. Reading it back gives the template; with columns set, it gives the template they draw. |
 | `columns` | a list of groups, each a list of column names with an optional `gap` | `{ {"kind"}, {"label", "description", gap = 1} }` | What each row shows, left to right. The names are `kind` (the theme's kind glyph), `label` (the name, matched letters highlighted), `description` (dim, right-aligned), `source` (`command`, `variable`, `directory` or `file`) and `origin` (`builtin`, `function` or `alias`). Each name at most once, and `label` must be there. Columns in a group are `gap` cells apart (0 to 8); groups are one cell apart. Every column lines up across rows. A column no candidate fills is left out. A bare string is a group of one: `{ "kind", "label" }`. |
 | `max_width` | a fraction in (0, 1], or cells from 2 to 1000 | `0.6` | The popup's width cap. It is as wide as its widest row up to the cap. Past the cap the `description` column narrows first, then `source`, then `origin`, each dropped when it would be under three cells, and the label last. A cut cell ends in `…`. |
 | `max_height` | 1 to 100 | `10` | The most rows the list shows; past it the list scrolls. |
@@ -404,6 +405,90 @@ print(lesh.complete.popup.max_height)   -- 8
 The table crosses as dotted settings (`popup.max_height`, `popup.doc.enabled`;
 `columns` as `kind;label,description`, groups split by `;`), so a bad field
 raises with its dotted name and nothing applies.
+
+### Row templates (#414)
+
+The completion popup, the history panel and the directories panel each draw
+their rows from a **row template**: `popup.row` for the popup, the `row` option
+for a panel. The language is the prompt's (`lesh.prompt`): literal text and
+placements `{name:style:type:prefix:postfix}`, with the same escapes (`\{`,
+`\}`, `\(`, `\)`, `\:`, `\\`, `\n`, `\t`). Lesh compiles a template once, when
+it is set; drawing a row reads the compiled form and allocates nothing.
+
+```lua
+lesh.complete{ popup = { row = "{kind} │ {label:match::‹:›} {source:cyan.italic::(:)}" } }
+lesh.panels.history{ actions = {
+  history_up = { row = "{duration} {age:extra::(:)} · {command:match} {exit:extra::exit }" },
+} }
+lesh.panels.directories{ row = "{literal:extra::cd} {path:match}" }
+```
+
+**Fields.** Each panel has its own. A field appears at most once, and a
+template needs at least one.
+
+| Panel | Fields |
+|---|---|
+| popup | `kind` (the theme's kind glyph), `label` (required), `description`, `source`, `origin` |
+| history | `command`, `duration`, `age`, `exit`, `cwd` (the names `columns` uses) |
+| directories | `path` |
+
+Each field is a column, aligned across rows. In the popup, `description`,
+`source` and `origin` are right-aligned, and a column no candidate fills is
+left out. In the history panel, `duration` (at most 7 cells), `age` (8) and
+`exit` (4) are right-aligned, `cwd` takes at most 30% of the width, and
+`command` takes the rest.
+
+**Spaces and literals.** Blanks between two placements are the gap between
+their columns: `{kind}  {label}` puts two cells between them, and `{kind}{label}`
+none. Any other text is a column of its own, the same on every row, as is
+`{literal:style::text}` (the text in the prefix slot) when it needs a style.
+
+**The style slot** names a role or gives an inline style:
+
+| Style | Meaning |
+|---|---|
+| `match` | the field's text with the matched letters highlighted (`label`, `command`, `path` only) |
+| `text`, `extra`, `kind` | the panel's text, detail and kind-glyph roles (`ui.menu`, `ui.menu.extra`, `ui.menu.kind` work too) |
+| a role suffix (`number`, `scale.3`, `kind.directory`), with or without `panel.`, `popup.`, `history.` or `dirs.` before it | that role of the panel the row is drawn in |
+| anything else | an inline style, as in `lesh.styles` (`cyan.italic`, `red.bold`) |
+
+With the slot empty, a field wears its own role: the popup's `kind` the
+candidate's kind role, the history's `duration` the theme's duration scale, a
+non-zero `exit` `scale.5`, everything else the panel's text. A named role
+replaces the scale. The selected row's `text` and `extra` still become
+`selection.text` and `selection.extra`, and an inline style is laid over
+whatever role the cell wears.
+
+**Prefix and postfix** are drawn only when the field has a value:
+`{origin:extra::(:)}` shows `(builtin)` on a builtin's row and nothing on a
+file's. The matched letters stay on the label's own letters.
+
+**Presets.** A value that is a preset's name is that preset's template:
+
+| Preset | popup | history | directories |
+|---|---|---|---|
+| `minimal` | `{label:match}` | `{command:match}` | `{path:match}` |
+| `short` | `{kind} {label:match}` | `{command:match}` | `{path:match}` |
+| `medium` | `{kind} {label:match} {description:extra}` | `{duration} {age:extra} {command:match}` | `{path:match}` |
+| `long` | `{kind} {label:match} {description:extra} {source:extra} {origin:extra}` | `{command:match} {duration} {exit:extra} {age:extra} {cwd:extra}` | `{path:match}` |
+
+The popup's default is `medium`. Ctrl-R's built-in look is history's `short`,
+and `history_up`'s is `medium`. Each preset draws exactly what the built-in
+look draws. In `long`, a command's origin can show twice, because its
+description is its origin until a source supplies one.
+
+**`columns` is sugar.** A `columns` value is compiled to the template it
+spells (`kind;label,description` is `medium`), so both draw through one
+renderer. On a panel, `row` and `columns` are one option: an action's set
+that names either replaces the panel default's.
+
+**Refused**, with the byte offset of the mistake: an unknown field or one
+given twice, a popup template without `label`, a bad style, a type slot
+(reserved for width rules), a group `( )`, more than 8 columns or 64 bytes of
+literal text. Not built yet: width, minimum, maximum and ellipsis in the type
+slot, a configurable truncation order, groups that hide with their fields,
+typed values (`lesh.complete.row(...)`), Lua components, the `LESH_POPUP_ROW`
+variable and templates for the menu below the line.
 
 **Opening it from any key.** The `complete_popup` action is `complete_word`
 opened as the popup, whatever `menu` says. Tab keeps the menu below, and the
