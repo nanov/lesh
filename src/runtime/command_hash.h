@@ -143,7 +143,13 @@ public:
 	bool forget(std::string_view name, std::string_view path_value);
 
 	// `hash -r`. Every entry's pathname is freed with it.
-	void clear() noexcept { _entries.clear(); }
+	void clear() noexcept {
+		_entries.clear();
+		++_generation;
+	}
+
+	// Counts `clear()`s: a second table kept beside this one empties itself when it moves.
+	[[nodiscard]] std::uint64_t generation() const noexcept { return _generation; }
 
 	// `visit(name, entry)` for every entry, in the order they were remembered:
 	// a listing sorts. Rebinds first, so a stale table visits nothing.
@@ -163,6 +169,7 @@ private:
 
 	owned_text _path;
 	tl::name_table<entry> _entries;
+	std::uint64_t _generation = 0;
 };
 
 } // namespace lesh::runtime

@@ -1819,6 +1819,13 @@ public:
 	// this object, which is what lets the child exec a remembered pathname.
 	[[nodiscard]] command_hash& commands() noexcept { return _commands; }
 	[[nodiscard]] const command_hash& commands() const noexcept { return _commands; }
+	// The spawn lanes' PRIVATE search cache (#425): where `$PATH` found `name`,
+	// kept apart from `commands()` so `hash` never lists what a pipeline stage or a
+	// `$( )` ran, as a forked child's copy never did. A visible-table hit is the
+	// caller's to use first. Emptied when the visible table is (`hash -r`, a PATH
+	// change) and keyed on the PATH it was filled under; an entry whose file has
+	// gone is dropped and searched afresh. Null when `name` is not on the path.
+	[[nodiscard]] const char* lane_command(std::string_view name, std::string_view path_value);
 	// `$PATH`, or the default the command search uses when it is unset.
 	[[nodiscard]] std::string_view search_path() const {
 		std::string_view value;
@@ -2454,6 +2461,8 @@ private:
 	// Non-owning; see set_lua_console.
 	lua_console* _lua_console = nullptr;
 	command_hash _commands;
+	command_hash _lane_commands;  // see lane_command
+	std::uint64_t _lane_generation = 0;
 	// Non-owning; see set_cooperation. NEVER NULL - the static no-op is what a
 	// shell nobody hosts cooperates with, so the runtime has no null check for it.
 	runtime::cooperation* _cooperation = &noop_cooperation();

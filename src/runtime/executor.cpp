@@ -8722,11 +8722,12 @@ int tree_walking_executor::run_pipeline_without_fork(const tree& t, node_index n
 		spawned child{.pid = 0, .status = 1};
 		if (expand_prefix(prefix, expanded, blocks)) {
 			std::fflush(nullptr);
-			// Remembered as a simple command remembers (#425): the search is
-			// paid once, in the shell, not on every run of the pipeline.
-			if (std::strchr(stage_argv[0], '/') == nullptr && !assigns_path(expanded))
-				(void)_state.commands().remember(stage_argv[0], _state.search_path(), true);
-			const exec_plan plan = plan_exec(stage_argv[0], &expanded, false);
+			// The search is paid once, in the shell, from the lane's private cache
+			// (#425), which `hash` never lists: the forked stage left the table alone.
+			exec_plan plan = plan_exec(stage_argv[0], &expanded, false);
+			if (plan.remembered == nullptr && std::strchr(stage_argv[0], '/') == nullptr &&
+			    !assigns_path(expanded))
+				plan.remembered = _state.lane_command(stage_argv[0], plan.path);
 			child = spawn_without_fork(stage_argv,
 			                           {.input_fd = input < 0 ? STDIN_FILENO : input,
 			                            .output_fd = output,
@@ -9458,11 +9459,13 @@ bool tree_walking_executor::capture_by_spawn(tl::arena_array<char*>& argv,
 	(void)fcntl(pipe_fds[0], F_SETFD, FD_CLOEXEC);
 	(void)fcntl(pipe_fds[1], F_SETFD, FD_CLOEXEC);
 	std::fflush(nullptr);
-	// Remembered in the command hash table as a simple command remembers (#425):
-	// the search is paid once, in the shell, not on every run of the `$( )`.
-	if (std::strchr(argv[0], '/') == nullptr && !assigns_path(expanded))
-		(void)_state.commands().remember(argv[0], _state.search_path(), true);
-	const exec_plan plan = plan_exec(argv[0], &expanded, false);
+	// The search is paid once, in the shell, from the lane's private cache (#425),
+	// which `hash` never lists: the subshell remembered into its own copy, and
+	// the parent's table must not list a name only a `$( )` ran.
+	exec_plan plan = plan_exec(argv[0], &expanded, false);
+	if (plan.remembered == nullptr && std::strchr(argv[0], '/') == nullptr &&
+	    !assigns_path(expanded))
+		plan.remembered = _state.lane_command(argv[0], plan.path);
 	const spawned child = spawn_without_fork(
 		argv, {.output_fd = pipe_fds[1], .in_shells_group = true}, plan, inner, command);
 	close(pipe_fds[1]);
