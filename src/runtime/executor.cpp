@@ -2138,6 +2138,7 @@ int tree_walking_executor::leave_layer(const layer_entry& entry, int status) {
 	// THE BOUNDARY A CHILD'S `_exit` WAS. Every unwind that reached it ends
 	// here: the child would have exited with it and the parent only seen the
 	// status. A line abandoned by an interrupt is not the layer's to stop.
+	_last_command_spawned = false;
 	const auto contain = [this] {
 		_exit_requested = false;
 		_exit_called = false;
@@ -3244,10 +3245,15 @@ void tree_walking_executor::run_pending_traps() {
 		// default abandons the line. Ahead of the test below, which reads the
 		// layer's trap table - reset, as a child's is - and would abandon the
 		// line where the shell's trap should have run.
+		// Not after the body's last command was spawned in the child's place
+		// (spawn_in_layer): the forked child had become that command, so the
+		// shell's copy is all there is, and the status is the command's.
 		if (signo == SIGINT && _state.layer_depth() != 0) [[unlikely]] {
 			deferred.set(static_cast<size_t>(signo));
-			_exit_requested = true;
-			_state.set_last_status(128 + SIGINT);
+			if (!_last_command_spawned) {
+				_exit_requested = true;
+				_state.set_last_status(128 + SIGINT);
+			}
 			continue;
 		}
 		if (_state.signals().interrupts_command(signo)) {
@@ -8641,6 +8647,17 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 		return result.status;
 	}
 
+	// zsh's autocd: at an interactive shell, a one-word command that names no
+	// command but a directory is `cd` to it. One bit test when it is off. Before
+	// the layer's spawn (#437): inside a layered `$( )` the `cd` is the layer's,
+	// which puts the directory back when the body ends, as the subshell's exit did.
+	if (_state.opts().on(zsh_opt::opt::autocd)) [[unlikely]] {
+		int status = 0;
+		if (!cmd.present && assignments.empty() && argv[1] == nullptr &&
+		    !has_redirections(t, n) && run_autocd(argv[0], status))
+			return status;
+	}
+
 	// AN EXTERNAL COMMAND INSIDE A LAYERED `$( )` is spawned from the layer
 	// with the capture on its fd 1, and the body goes on (#331 phase 5). What
 	// the spawn lane cannot carry is where the body forks (phase 4): the child
@@ -8679,14 +8696,6 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 	// run of the same name searches nothing. Not for `command -p`, whose search
 	// is the standard path's, and not when a prefix assigns PATH - that child
 	// searches a value the table was not filled under, and misses by itself.
-	// zsh's autocd: at an interactive shell, a one-word command that names no
-	// command but a directory is `cd` to it. One bit test when it is off.
-	if (_state.opts().on(zsh_opt::opt::autocd)) [[unlikely]] {
-		int status = 0;
-		if (!cmd.present && assignments.empty() && argv[1] == nullptr &&
-		    !has_redirections(t, n) && run_autocd(argv[0], status))
-			return status;
-	}
 	if (!cmd.standard_path && std::strchr(argv[0], '/') == nullptr &&
 	    !assigns_path(expanded)) {
 		// A layer's lookups are its own: `(ls)` leaves the parent's table as
@@ -9071,8 +9080,9 @@ int tree_walking_executor::run_pipeline_without_fork(const tree& t, node_index n
 	// stage's process; `set -n` runs nothing.
 	if (_state.opts().trace || (_state.opts().no_exec && !_state.interactive()))
 		return kLaneRefused;
-	if (_state.lookup_function("command_not_found_handler") != nullptr) [[unlikely]]
-		return kLaneRefused;
+	// zsh's command_not_found_handler runs only for a stage whose name the
+	// search does not find (#437), asked per stage below.
+	const bool handler = search_runs_shell_code(true);
 	const node& self = t[n];
 	const uint32_t count = self.children_count;
 	for (uint32_t i = 0; i < count; ++i)
@@ -9133,6 +9143,14 @@ int tree_walking_executor::run_pipeline_without_fork(const tree& t, node_index n
 			}
 			if (redirected && !redirections_fit_spawn(t, stage))
 				return kLaneRefused;
+			const char* found = nullptr;
+			if (handler) [[unlikely]] {
+				tl::arena_array<std::string_view> prefix{_pool, 1};
+				for (uint32_t a = assign_at; a < assign_end; ++a)
+					prefix.push(assigns[a]);
+				if (!search_finds(name, prefix, found))
+					return kLaneRefused;
+			}
 		}
 		stages.push({.argv_at = at, .assign_at = assign_at, .assign_end = assign_end, .pure = pure,
 		             .streamed = streamed});
@@ -10000,12 +10018,24 @@ bool tree_walking_executor::capture_without_fork(const tree& inner, tl::arena_ar
 	const node& self = inner[command];
 	// A PIPELINE of externals and pure builtins (never-fork phase 1): its last
 	// stage writes into `out`, and no subshell is made around it.
+	//
+	// Its stages' parent is this shell, where the forked body's were a subshell
+	// whose traps were reset (#438): a signal a stage sends `$PPID` is held in
+	// a spawn_signal_window, as pipeline_in_layer holds it (#434), and one that
+	// killed the subshell is the substitution's status, 128+signo, with what
+	// was captured kept. A trap on a stop signal keeps the subshell.
 	if (self.kind == node_kind::pipeline) {
+		if (_state.signals_need_a_subshell()) [[unlikely]]
+			return false;
 		const origin_guard origin{_state};
 		_state.set_command_origin(inner, inner.span_of(self).offset);
-		const int status = run_pipeline_without_fork(inner, command, &out);
+		int ended_by = 0;
+		int status = run_pipeline_without_fork(inner, command, &out,
+		                                       _state.signals_a_subshell_resets(), &ended_by);
 		if (status == kLaneRefused)
 			return false;
+		if (ended_by != 0) [[unlikely]]
+			status = 128 + ended_by;
 		_state.set_last_status(status);
 		++_substitutions;
 		return true;
@@ -10144,6 +10174,18 @@ bool tree_walking_executor::capture_by_spawn(tl::arena_array<char*>& argv,
                                              const tl::arena_array<std::string_view>& assignments,
                                              tl::arena_blocks& blocks, const tree& inner,
                                              node_index command, tl::arena_array<char>& out) {
+	// autocd and command_not_found_handler, for a name the search does not
+	// find or a pathname naming a directory, are the layer's to run (#437),
+	// which takes this body next. The words had no effects to repeat.
+	const char* found = nullptr;
+	if (search_runs_shell_code(false)) [[unlikely]] {
+		if (!search_finds(argv[0], assignments, found))
+			return false;
+		struct stat info{};
+		if (found == nullptr && _state.opts().on(zsh_opt::opt::autocd) && argv[1] == nullptr &&
+		    ::stat(argv[0], &info) == 0 && S_ISDIR(info.st_mode))
+			return false;
+	}
 	tl::arena_array<std::string_view> expanded{_pool, 4};
 	if (!expand_prefix(assignments, expanded, blocks))
 		return false;
@@ -10159,6 +10201,8 @@ bool tree_walking_executor::capture_by_spawn(tl::arena_array<char*>& argv,
 	// which `hash` never lists: the subshell remembered into its own copy, and
 	// the parent's table must not list a name only a `$( )` ran.
 	exec_plan plan = plan_exec(argv[0], &expanded, false);
+	if (plan.remembered == nullptr && found != nullptr)
+		plan.remembered = found;
 	if (plan.remembered == nullptr && std::strchr(argv[0], '/') == nullptr &&
 	    !assigns_path(expanded))
 		plan.remembered = _state.lane_command(argv[0], plan.path);
@@ -10489,6 +10533,42 @@ drain_end read_while_running(int fd, pid_t pid, tl::string& sink, spawn_signal_w
 
 } // namespace
 
+// SHELL CODE THE COMMAND SEARCH MAY RUN (#437): zsh's command_not_found_handler
+// and, for a simple command, autocd (`stages` leaves it out: lesh's forked
+// pipeline stage does not autocd). Either runs in the forked subshell, so a lane
+// that spawns from the shell asks search_finds first while one is in force.
+bool tree_walking_executor::search_runs_shell_code(bool stages) const {
+	return (!stages && _state.opts().on(zsh_opt::opt::autocd)) ||
+	       _state.lookup_function("command_not_found_handler") != nullptr;
+}
+
+// WHETHER THE SEARCH FINDS `name` (#437). Both pieces of shell code act only
+// when it does not: zsh runs `ls` from $PATH with a directory `ls` here, cds
+// only to a name it found no command for, and calls the handler only for a
+// name no search found. So a name found spawns. A pathname is found unless it
+// does not exist - the ENOENT the fork lane's child runs the handler for; any
+// other name when it is on the search path, from the visible table or the
+// lane's own (#425), and `found` is the file. A prefix that assigns PATH is
+// searched by the child under its own value: not found. Read from the words
+// before expansion: a name is literal, so `PATH=$x` shows.
+bool tree_walking_executor::search_finds(const char* name,
+                                         const tl::arena_array<std::string_view>& prefix,
+                                         const char*& found) {
+	found = nullptr;
+	if (std::strchr(name, '/') != nullptr) {
+		struct stat info{};
+		return ::stat(name, &info) == 0 || errno != ENOENT;
+	}
+	for (const std::string_view a : prefix)
+		if (a.starts_with("PATH=") || a.starts_with("PATH+="))
+			return false;
+	const std::string_view path = _state.search_path();
+	found = _state.commands().find(name, path);
+	if (found == nullptr)
+		found = _state.lane_command(name, path);
+	return found != nullptr;
+}
+
 // AN EXTERNAL COMMAND FROM THE LAYER (#331 phase 5). Phase 4 forked the whole
 // body here so the command could have a process with the capture on its fd 1;
 // the command alone gets one now, spawned as the spawn lane spawns any command
@@ -10522,29 +10602,42 @@ drain_end read_while_running(int fd, pid_t pid, tl::string& sink, spawn_signal_w
 //     does nothing; the trap never runs for it. Any other sender gets this
 //     shell's own answer, as before.
 //
+// zsh's autocd and command_not_found_handler run in the layer (#437): autocd's
+// `cd` before this is reached (run_simple_command), the handler here for a
+// name the search does not find (command_not_found_in_layer).
+//
 // Refused, and the body forks as in phase 4: LESH_SPAWN=fork, a process
-// substitution, zsh's command_not_found_handler and autocd (both shell code),
-// redirections the spawn lane keeps on the fork (redirections_fit_spawn), and
-// a trap on a stop signal (shell_state::signals_need_a_subshell): the subshell
-// it would have stopped is one the window cannot stand in for.
+// substitution, redirections the spawn lane keeps on the fork
+// (redirections_fit_spawn), and a trap on a stop signal
+// (shell_state::signals_need_a_subshell): the subshell it would have stopped
+// is one the window cannot stand in for.
 int tree_walking_executor::spawn_in_layer(tl::arena_array<char*>& argv,
                                           const tl::arena_array<std::string_view>& assignments,
                                           tl::arena_blocks& blocks, const command_prefix& cmd,
                                           const tree& t, node_index n) {
 	if (!_state.spawns_without_fork() || !_process_subs.empty() || t.has_process_subs())
 		return kLaneRefused;
-	if (_state.lookup_function("command_not_found_handler") != nullptr ||
-	    _state.opts().on(zsh_opt::opt::autocd)) [[unlikely]]
-		return kLaneRefused;
 	// A trap on a stop signal: `kill -s TSTP $PPID` must stop a real subshell.
 	if (_state.signals_need_a_subshell()) [[unlikely]]
 		return kLaneRefused;
 	if (has_redirections(t, n) && !redirections_fit_spawn(t, n))
 		return kLaneRefused;
+	// A name the search does not find, with zsh's handler defined (#437): the
+	// handler runs here, in a layer of its own (the forked command's child
+	// ran it, so what it changes ends with it), and may spawn or fork for what
+	// it runs. autocd had its turn before this (run_simple_command). Asked
+	// before the prefix is expanded, which the fork would expand again.
+	const char* found = nullptr;
+	if (const shell_state::function_definition* handler =
+	        _state.lookup_function("command_not_found_handler");
+	    handler != nullptr && !search_finds(argv[0], assignments, found)) [[unlikely]]
+		return command_not_found_in_layer(*handler, argv, assignments, cmd, t, n);
 	tl::arena_array<std::string_view> expanded{_pool, 4};
 	if (!expand_prefix(assignments, expanded, blocks))
 		return kExpansionError;
 	exec_plan plan = plan_exec(argv[0], &expanded, cmd.standard_path);
+	if (plan.remembered == nullptr && found != nullptr)
+		plan.remembered = found;
 	if (!cmd.standard_path && plan.remembered == nullptr && std::strchr(argv[0], '/') == nullptr &&
 	    !assigns_path(expanded))
 		plan.remembered = _state.lane_command(argv[0], plan.path);
@@ -10570,8 +10663,14 @@ int tree_walking_executor::spawn_in_layer(tl::arena_array<char*>& argv,
 	flush_command_streams();
 	std::fflush(nullptr);
 	_state.set_captured_output(nullptr);
-	// Open before the command exists, closed once it is reaped.
-	spawn_signal_window window{_state.signals_a_subshell_resets()};
+	// Open before the command exists, closed once it is reaped. Not for the
+	// body's last command, which the forked body exec'd in place (#306): the
+	// shell was that command's parent there too, and answered its signals as
+	// it answers them here - the trap runs, as in dash and zsh - and a SIGINT
+	// is not the keyboard's that killed a subshell (run_pending_traps).
+	const bool in_childs_place = may_replace_child(t, n);
+	_last_command_spawned = in_childs_place;
+	spawn_signal_window window{in_childs_place ? 0 : _state.signals_a_subshell_resets()};
 	const spawned child = spawn_without_fork(
 		argv, {.output_fd = sink != nullptr ? ends[1] : STDOUT_FILENO, .in_shells_group = true},
 		plan, t, n);
@@ -10606,6 +10705,36 @@ int tree_walking_executor::spawn_in_layer(tl::arena_array<char*>& argv,
 			return end_layer_by_signal(signo);
 	}
 	return status;
+}
+
+// ZSH'S command_not_found_handler, IN THE LAYER (#437). The fork lane runs it in
+// the command's child, after the exec found nothing, with the command's words
+// and the child's status; here it runs in a layer as a `( )` does in a layered
+// body (run_subshell_in_layer), so a variable it sets or an `exit` it calls ends
+// with it. What the child had around the call and the layer cannot lay over a
+// function - a prefix's environment, the command's redirections, `command -p`'s
+// search, a prefix PATH - and the layer's depth cap keep the fork.
+int tree_walking_executor::command_not_found_in_layer(
+	const shell_state::function_definition& handler, tl::arena_array<char*>& argv,
+	const tl::arena_array<std::string_view>& assignments, const command_prefix& cmd,
+	const tree& t, node_index n) {
+	if (!assignments.empty() || cmd.standard_path || has_redirections(t, n))
+		return kLaneRefused;
+	layer_entry entry;
+	if (!enter_layer(entry, subshell_role::detached))
+		return kLaneRefused;
+	entry.lazy = true;
+	entry.sink = _state.captured_output();
+	tl::arena_array<char*> words{_pool, argv.size() + 1};
+	char name[] = "command_not_found_handler";
+	words.push(name);
+	for (char* word : argv)
+		words.push(word);
+	if (words[words.size() - 1] != nullptr)
+		words.push(nullptr);
+	int status = 0;
+	(void)try_run_function(*handler.tree, words, status, &handler);
+	return leave_layer(entry, status);
 }
 
 // A PIPELINE FROM THE LAYER (#331 phase 5): the pipeline lane (never-fork

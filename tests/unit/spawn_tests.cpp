@@ -295,6 +295,17 @@ TEST_F(ExecutorSpawnEquivalence, KilledBySignal) {
 	          "143\n137\n");
 }
 
+TEST_F(ExecutorSpawnEquivalence, ASubstitutedPipelinesSignalIsTheSubshells) {
+	// #438: `$( )` of a pipeline on the pipeline lane has the shell as its
+	// stages' parent, where the forked one had a subshell whose trap was reset.
+	// A one-command body was exec'd in place there, so the shell's trap runs.
+	EXPECT_EQ(run("exec 2>/dev/null\ntrap 'echo trapped' INT\n"
+	              "x=$(/bin/sh -c 'echo a; kill -s INT $PPID; echo b' | cat); echo \"$? [$x]\"\n"
+	              "x=$(/bin/sh -c 'kill -s INT $PPID'); echo \"$? [$x]\"\n")
+	              .out,
+	          "130 [a\nb]\ntrapped\n0 []\n");
+}
+
 TEST_F(ExecutorSpawnEquivalence, ScriptWithoutShebangRunsAsShellScript) {
 	const std::string path = scratch.file("plain");
 	std::ofstream{path} << "echo plain \"$@\"\n";

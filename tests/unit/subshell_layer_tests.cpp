@@ -31,6 +31,7 @@
 #include <iterator>
 #include <string>
 #include <string_view>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
@@ -329,6 +330,60 @@ TEST_F(SubshellLayerLane, TheInteractiveDefaultsSpawnUnderTheWindow) {
 		sigaction(signo, nullptr, &now);
 		EXPECT_EQ(now.sa_handler, SIG_IGN) << signo;
 	}
+	own.set_interactive(false);
+}
+
+TEST_F(SubshellLayerLane, AutocdAndTheNotFoundHandlerRunInTheLayer) {
+	// #437: neither keeps the lazy fork any more. A name the search finds is
+	// spawned, a directory to an interactive autocd is the layer's `cd` (put
+	// back at the boundary), and zsh's handler runs in a layer of its own.
+	const lesh::testing::interactive_disposition_guard guard;
+	shell_state own;
+	own.set_interactive(true);
+	const std::string bin = scratch.file("bin");
+	ASSERT_EQ(::mkdir(bin.c_str(), 0755), 0);
+	ASSERT_EQ(::mkdir(scratch.file("somedir").c_str(), 0755), 0);
+	ASSERT_EQ(::mkdir(scratch.file("tool437").c_str(), 0755), 0);
+	{
+		std::ofstream{bin + "/tool437"} << "#!/bin/sh\necho tool\n";
+	}
+	ASSERT_EQ(::chmod((bin + "/tool437").c_str(), 0755), 0);
+	const auto run_counting = [&](const std::string& src, uint64_t& spawned) {
+		tree_walking_executor ex{pool, own};
+		const auto parsed = parse(pool, src, &own);
+		last_status = ex.run(parsed);
+		spawned = ex.spawned_in_layer();
+		EXPECT_GE(ex.captured_in_layer(), 1u) << src;
+		return ex.forked_out_of_layer();
+	};
+	const auto value = [&](std::string_view name) {
+		std::string_view v;
+		return own.lookup(name, v) ? std::string{v} : std::string{"<unset>"};
+	};
+	uint64_t spawned = 0;
+	EXPECT_EQ(run_counting("cd '" + scratch.dir() + "'; setopt autocd; PATH='" + bin + "':$PATH;"
+	                       " here=$PWD; x=$(somedir; pwd); y=$(:; somedir; pwd)",
+	                       spawned),
+	          0u);
+	EXPECT_EQ(value("x"), scratch.dir() + "/somedir");
+	EXPECT_EQ(value("y"), scratch.dir() + "/somedir");
+	EXPECT_EQ(value("PWD"), value("here"));
+	// A command on PATH wins over the directory of the same name.
+	EXPECT_EQ(run_counting("x=$(:; tool437; pwd)", spawned), 0u);
+	EXPECT_EQ(spawned, 1u);
+	EXPECT_EQ(value("x"), "tool\n" + scratch.dir());
+	// The handler, its words and status; what it sets ends with it.
+	EXPECT_EQ(run_counting("command_not_found_handler() { echo \"cnf $*\"; v=set; return 5; };"
+	                       " x=$(:; nosuch_437 a; echo \"st=$? v=${v-unset}\"); y=$(nosuch_437 b)",
+	                       spawned),
+	          0u);
+	EXPECT_EQ(value("x"), "cnf nosuch_437 a\nst=5 v=unset");
+	EXPECT_EQ(value("y"), "cnf nosuch_437 b");
+	EXPECT_EQ(value("v"), "<unset>");
+	// Found, the command runs with the handler defined, spawned.
+	EXPECT_EQ(run_counting("x=$(:; tool437; /bin/echo z)", spawned), 0u);
+	EXPECT_EQ(spawned, 2u);
+	EXPECT_EQ(value("x"), "tool\nz");
 	own.set_interactive(false);
 }
 
@@ -977,6 +1032,64 @@ TEST_F(SubshellLayerEquivalence, TheInteractiveDefaultsAreTheSubshells) {
 		"wait\necho end\n";
 	const std::string expected = "quit [] 131\nterm [] 143\nint [] 130\npipe [] 143\n"
 	                             "outside [printed] 0\nend\n";
+	for (const char* lane : {"LESH_SUBSHELL=fork ", "LESH_SPAWN=fork ", ""}) {
+		const outcome got = run_in(script, (home + lane).c_str(), "-i");
+		EXPECT_EQ(got.out, expected) << lane;
+		EXPECT_EQ(got.status, 0) << lane;
+	}
+}
+
+TEST_F(SubshellLayerEquivalence, TheBodysLastCommandSignalsTheShellAsAnExecdOneDid) {
+	// #438: the forked body exec'd its last command (#306), so that command's
+	// parent was the shell and the shell's trap ran for its `kill $PPID`, as in
+	// dash and zsh - no window for it. A pipeline's stages had the subshell as
+	// their parent, which died: 128+signo, no trap, in the #291 lane as well.
+	EXPECT_EQ(run("exec 2>/dev/null\n"
+	              "trap 'echo trapped' INT\n"
+	              "x=$(/bin/sh -c 'kill -s INT $PPID' | cat); s=$?; echo \"[$x] $s\"\n"
+	              "x=$(echo pre | /bin/sh -c 'cat; kill -s INT $PPID'); s=$?; echo \"[$x] $s\"\n"
+	              "x=$(/bin/sh -c 'kill -s INT $PPID'); s=$?; echo \"[$x] $s\"\n"
+	              "f() { :; }\n"
+	              "x=$(f; /bin/sh -c 'kill -s INT $PPID'); s=$?; echo \"[$x] $s\"\n"
+	              "trap 'echo trapped-usr1' USR1\n"
+	              "x=$(f; /bin/sh -c 'kill -s USR1 $PPID; echo out'); s=$?; echo \"[$x] $s\"\n"
+	              "x=$(f; true && /bin/sh -c 'kill -s USR1 $PPID'); s=$?; echo \"[$x] $s\"\n"
+	              "x=$(f; /bin/sh -c 'kill -s USR1 $PPID'; echo after); s=$?; echo \"[$x] $s\"\n"
+	              "echo end\n")
+	              .out,
+	          "[] 130\n[pre] 130\ntrapped\n[] 0\ntrapped\n[] 0\ntrapped-usr1\n[out] 0\n"
+	          "trapped-usr1\n[] 0\n[] " + std::to_string(128 + SIGUSR1) + "\nend\n");
+}
+
+TEST_F(SubshellLayerEquivalence, AutocdAndTheNotFoundHandlerAgreeAcrossLanes) {
+	// #437, interactive (autocd is), with zsh's order: a command found on
+	// PATH runs even with a directory of its name here; autocd only when the
+	// search finds nothing; the handler only for a name not found.
+	const std::string home = "HOME='" + scratch.dir() + "' XDG_CONFIG_HOME='" + scratch.dir() + "' ";
+	ASSERT_EQ(::mkdir(scratch.file("somedir").c_str(), 0755), 0);
+	ASSERT_EQ(::mkdir(scratch.file("bin").c_str(), 0755), 0);
+	ASSERT_EQ(::mkdir(scratch.file("tool437").c_str(), 0755), 0);
+	{
+		std::ofstream{scratch.file("bin/tool437")} << "#!/bin/sh\necho tool\n";
+	}
+	ASSERT_EQ(::chmod(scratch.file("bin/tool437").c_str(), 0755), 0);
+	const std::string script =
+		"setopt autocd\nPATH=$PWD/bin:$PATH\nhere=$PWD\n"
+		"x=$(somedir; pwd); echo \"1 ${x#$here}\"\n"
+		"x=$(:; somedir; pwd); echo \"2 ${x#$here}\"\n"
+		"x=$(:; ./somedir; pwd); echo \"3 ${x#$here}\"\n"
+		"x=$(tool437; pwd); [ \"$x\" = \"tool\n$here\" ] && echo '4 tool, here'\n"
+		"x=$(:; tool437); echo \"5 $x\"\n"
+		"[ \"$PWD\" = \"$here\" ] && echo same\n"
+		"command_not_found_handler() { echo \"cnf $*\"; v=set; return 5; }\n"
+		"x=$(nosuch_437 a); echo \"6 $? [$x] ${v-unset}\"\n"
+		"x=$(:; nosuch_437 b; echo st=$?); echo \"7 [$x]\"\n"
+		"x=$(nosuch_437 c | cat); echo \"8 [$x]\"\n"
+		"x=$(:; tool437 | cat; echo st=$?); echo \"9 [$x]\"\n"
+		"echo end\n";
+	const std::string expected = "1 /somedir\n2 /somedir\n3 /somedir\n4 tool, here\n5 tool\nsame\n"
+	                             "6 5 [cnf nosuch_437 a] unset\n7 [cnf nosuch_437 b\nst=5]\n"
+	                             "8 [cnf nosuch_437 c]\n9 [tool\nst=0]\nend\n";
 	for (const char* lane : {"LESH_SUBSHELL=fork ", "LESH_SPAWN=fork ", ""}) {
 		const outcome got = run_in(script, (home + lane).c_str(), "-i");
 		EXPECT_EQ(got.out, expected) << lane;

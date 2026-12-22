@@ -1457,6 +1457,21 @@ private:
 	                   const tl::arena_array<std::string_view>& assignments,
 	                   tl::arena_blocks& blocks, const command_prefix& cmd,
 	                   const syntax::tree& t, syntax::node_index n);
+	// autocd or a command_not_found_handler in force (#437); `stages` asks for
+	// a pipeline stage, which autocd never reaches.
+	[[nodiscard]] bool search_runs_shell_code(bool stages) const;
+	// Whether a spawn of `name` under `prefix` starts a found command (#437),
+	// with the file in `found` when the search path gave one.
+	[[nodiscard]] bool search_finds(const char* name,
+	                                const tl::arena_array<std::string_view>& prefix,
+	                                const char*& found);
+	// A name no search found, with zsh's handler defined, in a layered body:
+	// the handler's status, or kLaneRefused when it must fork (#437).
+	int command_not_found_in_layer(const shell_state::function_definition& handler,
+	                               tl::arena_array<char*>& argv,
+	                               const tl::arena_array<std::string_view>& assignments,
+	                               const command_prefix& cmd, const syntax::tree& t,
+	                               syntax::node_index n);
 	// A pipeline in a layered body, on the pipeline lane into the sink.
 	int pipeline_in_layer(const syntax::tree& t, syntax::node_index n);
 	// Ends the layered body as a subshell killed by `signo` ended (#434).
@@ -1529,6 +1544,10 @@ private:
 	uint64_t _spawned_in_layer = 0;
 	// See subshells_layered.
 	uint64_t _subshells_layered = 0;
+	// The layered body's last command was spawned where the forked body would
+	// have exec'd it (#438): a SIGINT the shell then has is its own, not one
+	// that killed a subshell. Cleared at every layer boundary.
+	bool _last_command_spawned = false;
 	// How many layered `$( )` bodies are running, innermost last. While one
 	// is, nothing in the body may fork: body_fits_layer made sure of it.
 	uint32_t _capture_layers = 0;
