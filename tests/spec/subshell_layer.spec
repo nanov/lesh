@@ -1104,3 +1104,39 @@ x=$(cd d && ls); echo "[$x]"
 x=$(ls d | wc -l | tr -d ' '); echo "[$x]"
 x=$(ls nosuch 2>/dev/null || echo failed); echo "[$x]"
 ls d >out; cat out
+
+
+# ---- T. #439: in a plain `( )` fd 1 is the shell's own ----
+# A builtin that writes fd 1 directly, or asks about it, runs in the layer;
+# inside a `$( )` - one in the `( )` too - it forks, and the output is the same.
+
+# T01: describing a name
+--- T01
+echo a; (type cd; command -v cd; command -V cd); echo b
+(command -v no_such_cmd_x || echo none)
+x=$( (type cd; command -v cd) ); echo "[$x]"
+(x=$(command -v cd); echo "[$x]")
+(type cd; exit 3); echo "st $?"
+
+# T02: listings
+--- T02
+myv=1; export MYX=2; alias ll='ls -l'
+(set) >f; grep -c '^myv=' f
+(set +o) >f; grep -c 'noglob' f
+(export -p) >f; grep -c MYX f
+(alias ll; alias q=r; alias q); alias q 2>/dev/null || echo no-q
+(umask 022; umask; umask -S); (ulimit -n) >f; [ -s f ] && echo limit
+(kill -l 9)
+
+# T03: the trap listing. No trap in the parent: lesh lists the parent's in a
+# subshell, as bash does and dash does not, forked or layered alike.
+--- T03
+(trap); (trap 'echo sub' EXIT; trap); echo after
+x=$( (trap 'echo s' EXIT; trap) ); echo "[$x]"
+
+# T04: questions about fd 1, and paths to it
+--- T04
+(test -t 1 && echo tty || echo notty)
+([ -t 1 ] && echo tty || echo notty) >f; cat f
+(echo k >/dev/stdout; echo l >/dev/fd/1)
+(echo before; type cd >&2) 2>&1

@@ -7998,9 +7998,13 @@ bool tree_walking_executor::search_path_for(std::string_view name, bool standard
 	// `emulate` run in the layer and their commands are asked one by one;
 	// `exec` decides for itself; the rest - `wait` for the parent's jobs,
 	// `command -v` and `fc` writing fd 1 directly, `autoload` - fork here.
+	// `command -v` misses nothing where no capture is open (#439): its fd 1
+	// is the forked child's.
 	if (lazy_layer() && which != executor_builtin::exec && which != executor_builtin::eval &&
 	    which != executor_builtin::dot && which != executor_builtin::functions &&
-	    which != executor_builtin::emulate && fork_out_of_layer(shell_state::unscoped::output))
+	    which != executor_builtin::emulate &&
+	    !(which == executor_builtin::command && _state.captured_output() == nullptr) &&
+	    fork_out_of_layer(shell_state::unscoped::output))
 		[[unlikely]] {
 		status = 0;
 		return true;
@@ -10880,6 +10884,20 @@ int tree_walking_executor::run_subshell_as_layer(const tree& t, node_index n) {
 // 1 (`test -t 1`), the history and the editor (`print -s`), the parent's jobs
 // (`jobs`, `kill`) and resource limits.
 //
+// IN A PLAIN `( )` THERE IS NO CAPTURE (#439): fd 1 is the shell's own, as
+// it was the forked child's, so what was refused only because its output or
+// its question would miss the capture runs in the layer - `type`, `help`,
+// the listings of `set`, `export`, `readonly`, `trap`, `alias`, `hash`,
+// `umask`, `ulimit` and `kill -l`, `test -t`, `print -c`/`-C`/`-u`, `read
+// -e`/`-E`. The rule follows the innermost layer: a `$( )` inside the `( )`
+// sets the sink again, and a redirection of fd 1 inside a `$( )` stands it
+// aside (save_fd), when fd 1 is real again. What is refused for another
+// reason stays refused in both: `print -s`/`-S`/`-z` (the history and the
+// editor, which no layer saves), `print -p`/`read -p` (the coprocess),
+// `read -q`/`-z`, `times` (the process's own times), `jobs`, `kill` and
+// `wait` (the parent's jobs), `set -o` of an option the layer does not
+// scope.
+//
 // EVERY EXTENSION BUILTIN FITS (#433): leshnici's, Lua's and a C plugin's.
 // They ask the builtin context what stdout is and write through it into the
 // capture - a C one's fd 1 is a temporary file around the call - and what
@@ -10890,6 +10908,8 @@ bool tree_walking_executor::builtin_fits_layer(const builtin_lookup& builtin,
 	if (builtin.extension)
 		return true;
 	const std::string_view name = argv[0];
+	// No sink: fd 1 is the one the forked child had (#439).
+	const bool real_stdout = _state.captured_output() == nullptr;
 	const auto options_among = [](std::string_view word, std::string_view allowed) {
 		for (size_t i = 1; i < word.size(); ++i)
 			if (allowed.find(word[i]) == std::string_view::npos)
@@ -10904,7 +10924,16 @@ bool tree_walking_executor::builtin_fits_layer(const builtin_lookup& builtin,
 	    name == "getopts" || name == "unfunction" || name == "setopt" || name == "unsetopt" ||
 	    name == "whence" || name == "which" || name == "unalias")
 		return true;
+	// Every form of these either lists on fd 1 or makes a change the layer
+	// saves: aliases (global or not), the command table, the mask, the
+	// variables' attributes. A limit set forks inside (note_unscoped).
+	if (real_stdout &&
+	    (name == "type" || name == "help" || name == "alias" || name == "hash" ||
+	     name == "umask" || name == "ulimit" || name == "export" || name == "readonly"))
+		return true;
 	if (name == "test" || name == "[") {
+		if (real_stdout)
+			return true;
 		for (char* const* a = argv + 1; *a != nullptr; ++a)
 			if (std::string_view{*a} == "-t" || names_standard_output(*a))
 				return false;
@@ -10917,7 +10946,7 @@ bool tree_walking_executor::builtin_fits_layer(const builtin_lookup& builtin,
 			const std::string_view arg{*a};
 			if (arg == "--" || arg == "-" || arg.empty() || arg[0] != '-')
 				return true;
-			if (!options_among(arg, "rlnNRoOimDa"))
+			if (!options_among(arg, real_stdout ? "rlnNRoOimDacCu" : "rlnNRoOimDa"))
 				return false;
 		}
 		return true;
@@ -10931,7 +10960,7 @@ bool tree_walking_executor::builtin_fits_layer(const builtin_lookup& builtin,
 			const std::string_view arg{*a};
 			if (arg == "--" || arg.empty() || arg[0] != '-')
 				return true;
-			if (!options_among(arg, "rAasdtnNku"))
+			if (!options_among(arg, real_stdout ? "rAasdtnNkueE" : "rAasdtnNku"))
 				return false;
 		}
 		return true;
@@ -10940,7 +10969,7 @@ bool tree_walking_executor::builtin_fits_layer(const builtin_lookup& builtin,
 		// No operand lists every variable, `-o` alone every option, both on
 		// stdout directly. -x traces through PS4, -m starts job control.
 		if (argv[1] == nullptr)
-			return false;
+			return real_stdout;
 		for (char* const* a = argv + 1; *a != nullptr; ++a) {
 			const std::string_view arg{*a};
 			if (arg == "--" || arg == "-")
@@ -10952,6 +10981,9 @@ bool tree_walking_executor::builtin_fits_layer(const builtin_lookup& builtin,
 					return true;
 				if (arg[k] == 'o') {
 					const std::string_view o = a[1] == nullptr ? std::string_view{} : a[1];
+					// `set -o` and `set +o` alone list the options.
+					if (real_stdout && k + 1 == arg.size() && a[1] == nullptr)
+						return true;
 					if (k + 1 != arg.size() ||
 					    (o != "errexit" && o != "nounset" && o != "noglob" && o != "pipefail" &&
 					     o != "allexport" && o != "noclobber"))
@@ -10976,8 +11008,13 @@ bool tree_walking_executor::builtin_fits_layer(const builtin_lookup& builtin,
 	}
 	// A trap on a real signal forks inside (note_trap_change); no operand,
 	// -p and -l list on stdout directly.
-	if (name == "trap")
-		return argv[1] != nullptr && argv[1][0] != '-';
+	if (name == "trap") {
+		if (argv[1] == nullptr || std::string_view{argv[1]} == "-p")
+			return real_stdout;
+		return argv[1][0] != '-';
+	}
+	if (name == "kill" && real_stdout)
+		return argv[1] != nullptr && std::string_view{argv[1]} == "-l";
 	if (name == "alias") {
 		// Definitions only: a name alone, or none, prints.
 		if (argv[1] == nullptr)

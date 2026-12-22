@@ -1218,6 +1218,65 @@ TEST_F(SubshellLayerLane, WhatKeepsTheForkOfTheParentheses) {
 	state.set_subshells_in_layer(true);
 }
 
+// #439: in a plain `( )` fd 1 is the shell's own, as it was the forked
+// child's, so a builtin refused in a `$( )` only because its output or its
+// question would miss the capture runs in the layer. Inside a `$( )` - one in
+// the `( )` included - it still forks: the rule follows the innermost layer.
+TEST_F(SubshellLayerLane, BuiltinsWritingARealStandardOutputStayInAPlainLayer) {
+	for (const char* body :
+	     {"type cd", "command -v cd", "command -V cd", "trap", "trap -p", "set", "set -o",
+	      "set +o", "export", "export -p", "readonly -p", "alias", "alias q=r; alias q",
+	      "alias -g g=h", "hash", "hash -l", "umask", "umask -S", "ulimit -n", "kill -l",
+	      "help", "test -t 1", "[ -t 1 ]", "[[ -t 1 ]]", "echo k >/dev/stdout",
+	      "echo l >/dev/fd/1", "print -c a b", "print -u 1 x",
+	      "read -e v <<< w", "read -E v <<< w", "whence -v cd"}) {
+		// Quiet: the listings run in this process. A redirection of fd 1
+		// puts no sink in place, so the builtin is asked what it is asked
+		// with the shell's own fd 1.
+		const std::string src = std::string{"({ "} + body + "; } >/dev/null 2>&1; a=1)";
+		EXPECT_EQ(layered_parentheses(src), 1u) << src;
+		EXPECT_EQ(forked, 0u) << src;
+	}
+	EXPECT_EQ(value_of("q"), "<unset>");
+	EXPECT_EQ(value_of("a"), "<unset>");
+}
+
+TEST_F(SubshellLayerLane, InsideACaptureTheyStillFork) {
+	for (const char* body : {"type cd", "command -v cd", "trap", "set", "set -o", "export -p",
+	                         "alias", "umask", "ulimit -n", "kill -l", "test -t 1",
+	                         "print -c a b", "read -e v <<< w"}) {
+		// A `$( )` of its own, and one inside a `( )`: the innermost layer is
+		// the capture in both.
+		// `; :` so the body is not one pure builtin, which runs in the shell
+		// with no layer at all (#291).
+		const std::string own = std::string{"x=$("} + body + "; :)";
+		(void)layered(own);
+		EXPECT_EQ(forked, 1u) << own;
+		const std::string nested = std::string{"(x=$("} + body + "; :); a=1)";
+		EXPECT_EQ(layered_parentheses(nested), 1u) << nested;
+		EXPECT_EQ(forked, 1u) << nested;
+	}
+	// A `( )` inside the `$( )` is the capture's too.
+	(void)layered("x=$( (type cd) )");
+	EXPECT_EQ(forked, 1u);
+	EXPECT_EQ(value_of("x"), "cd is a shell builtin");
+	// fd 1 sent elsewhere around a group inside the capture stands the sink
+	// aside before the builtin is asked: fd 1 is real again, nothing forks.
+	(void)layered("x=$({ type cd; } >/dev/null; echo y)");
+	EXPECT_EQ(forked, 0u);
+	EXPECT_EQ(value_of("x"), "y");
+}
+
+TEST_F(SubshellLayerLane, WhatIsRefusedForAnotherReasonStillForksAPlainLayer) {
+	// The history, the process's own times, an option the layer does not
+	// scope, the parent's jobs.
+	for (const char* body : {"print -s x", "times", "set -o monitor", "wait"}) {
+		const std::string src = std::string{"({ "} + body + "; } >/dev/null 2>&1; a=1)";
+		EXPECT_EQ(layered_parentheses(src), 1u) << src;
+		EXPECT_EQ(forked, 1u) << src;
+	}
+}
+
 TEST_F(SubshellLayerEquivalence, ParenthesesHandBackTheState) {
 	EXPECT_EQ(run("T=$PWD; a=1; set -- p q r\n"
 	              "(a=2; cd /; set -- s t; shift; readonly ro=1; export EX=x; echo \"$a $PWD $1 $#\")\n"
@@ -1233,6 +1292,39 @@ TEST_F(SubshellLayerEquivalence, ParenthesesHandBackTheState) {
 	              .out,
 	          "2 / t 1\n1 3 p unset unset\nhome\ndef\nno-g\n2\n2\n1\numask-back\n0\nfd3-closed\n"
 	          "file: x\nls 127\nls-back\n");
+}
+
+// #439: the listings and fd-1 questions a plain `( )` now answers in its
+// layer write what the forked child wrote, in order with what is around them.
+TEST_F(SubshellLayerEquivalence, ParenthesesListAndAskOnTheRealStandardOutput) {
+	const outcome got = run("myv=1; export MYX=2; alias ll='ls -l'\n"
+	                        "trap 'echo t' USR1; trap 'echo e' EXIT\n"
+	                        "echo a; (type cd; command -v cd; command -V cd); echo b\n"
+	                        "(command -v no_such_cmd_x || echo none)\n"
+	                        "(trap); (trap -p USR1); (trap 'echo sub' EXIT; trap)\n"
+	                        "(set) >f; grep '^myv=' f\n"
+	                        "(set +o) >f; grep -c . f >/dev/null && echo opts\n"
+	                        "(export -p) >f; grep -c MYX f\n"
+	                        "(alias; alias ll; alias q=r; alias q); alias q 2>/dev/null || echo no-q\n"
+	                        "(umask; umask -S); (ulimit -n) >f; [ -s f ] && echo limit\n"
+	                        "(kill -l 9)\n"
+	                        "(test -t 1 && echo tty || echo notty)\n"
+	                        "(echo k >/dev/stdout; echo l >/dev/fd/1)\n"
+	                        "(hash -r; hash)\n"
+	                        "x=$( (type cd; command -v cd) ); echo \"[$x]\"\n"
+	                        "(x=$(trap; command -v cd); echo \"[$x]\")\n"
+	                        "(echo before; type cd >&2) 2>&1\n"
+	                        "(type cd; exit 3); echo \"st $?\"\n");
+	EXPECT_NE(got.out.find("a\ncd is a shell builtin\ncd\n"), std::string::npos) << got.out;
+	EXPECT_NE(got.out.find("[cd is a shell builtin\ncd]\n"), std::string::npos) << got.out;
+	EXPECT_NE(got.out.find("notty\nk\nl\n"), std::string::npos) << got.out;
+	EXPECT_NE(got.out.find("st 3\n"), std::string::npos) << got.out;
+}
+
+TEST_F(SubshellLayerEquivalence, ParenthesesPrintReadAndWhence) {
+	(void)run("(whence -v cd; which cd) 2>&1\n"
+	          "(print -c a b c; print -C 2 a b c d; print -u1 one; print -u 2 two) 2>&1\n"
+	          "(read -e v <<< echoed; echo \"[$v]\"; read -E w <<< both; echo \"[$w]\") 2>&1\n");
 }
 
 TEST_F(SubshellLayerEquivalence, ParenthesesStatusExitAndTraps) {
