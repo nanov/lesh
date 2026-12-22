@@ -104,3 +104,28 @@ set -o ignorebraces; echo $(echo {a,b}) $( (echo {a,b}) ) `echo {a,b}`
 --- M05
 x="$(sed 's/^/Hello /' <(echo Fred | sort))"; echo $x
 for i in 1 2; do echo "$(cat <(echo n$i))"; done
+
+
+# ---- P. #331 phase 3: a `$( )` of shell code runs in a layer, no fork ----
+
+# P01: phase 3
+--- P01
+x=$(print -r -- a; [[ b == b ]] && print m; repeat 2 print -n r; echo); echo $x
+x=$(typeset -i n=3+4; local -a arr=(1 2); arr+=(3); echo $n $#arr); echo "$x [${n-u}] [${arr-u}]"
+x=$(set -A arr a b; echo $arr[2]); echo "$x [${arr-u}]"
+
+# P02: phase 3
+--- P02
+x=$(read -r a b <<< "1 2"; print -r -- "$b$a"); echo "[$x] [${a-u}]"
+{ x=$(print -n one; print two >&2; print three); } 2>/dev/null; echo "[$x]"
+x=$(for ((i = 0; i < 3; i++)); do print -n $i; done); echo "$x [${i-u}]"
+
+# P03: phase 3
+--- P03
+v='$(echo run)'; x=$(print -r -- ${(e)v}); echo "[$x]"
+x=$( (x=1; print in-$x); print out-${x-u} ); echo $x
+
+# P04: phase 3
+--- P04
+x=$(cd /; print -r -- $PWD; cd /tmp; dirs -c 2>/dev/null; print -r -- ${PWD:t}); echo $x; [[ $PWD != / ]] && echo back
+

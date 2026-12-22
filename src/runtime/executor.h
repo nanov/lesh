@@ -196,6 +196,8 @@ public:
 	[[nodiscard]] uint64_t captured_in_process() const noexcept { return _captured_in_process; }
 	// How many pipelines ran on the pipeline lane, with no fork (never-fork phase 1).
 	[[nodiscard]] uint64_t pipelines_without_fork() const noexcept { return _pipelines_without_fork; }
+	// How many `$( )` bodies ran in a layer of this process (#331 phase 3).
+	[[nodiscard]] uint64_t captured_in_layer() const noexcept { return _captured_in_layer; }
 
 	// --- the layer's executor half (#331 phase 2) -----------------------------
 	//
@@ -208,9 +210,9 @@ public:
 	// until the boundary, not for the life of the shell, and a job started
 	// inside is no longer the parent's to `wait` for.
 	//
-	// NO CONSTRUCT CALLS THIS YET: phase 3 puts `$( )` on it, and until then the
-	// unit tests are its callers. kLayerRefused, having run nothing, at the
-	// layer depth cap - where a caller forks instead.
+	// The unit tests' entry; `$( )` takes the same two halves, enter_layer and
+	// leave_layer, in capture_in_layer (#331 phase 3). kLayerRefused, having
+	// run nothing, at the layer depth cap - where a caller forks instead.
 	static constexpr int kLayerRefused = -1;
 	[[nodiscard]] int run_in_layer(std::string_view source,
 	                               subshell_role role = subshell_role::detached);
@@ -240,6 +242,9 @@ private:
 	struct saved_fd {
 		static constexpr int closed = -1;
 		static constexpr int writer = -2;
+		// fd 1 redirected inside a layered `$( )` (#331 phase 3): the capture's
+		// sink stood aside for the redirection, and comes back with the restore.
+		static constexpr int sink = -3;
 		int original;
 		int saved;
 		// The original held FD_CLOEXEC. dup2 clears the flag on the fd it
@@ -864,8 +869,14 @@ private:
 		size_t background = 0;   // _background's
 		size_t pipelines = 0;    // _background_pipelines's
 		uint64_t variable_fds = 0;
+		int errexit_depth = -1;
 		bool exit_trap_ran = false;
 		bool input_ended = false;
+		// What the body's commands set in the executor while the command the
+		// `$( )` is a word of is still being expanded: a child took it with it,
+		// and that command must not see it (#331 phase 3).
+		bool expansion_error = false;
+		bool saw_extended_assignment = false;
 	};
 	[[nodiscard]] bool enter_layer(layer_entry& entry, subshell_role role);
 	// The boundary: contains the unwinds, runs the layer's EXIT trap, puts the
@@ -1364,6 +1375,15 @@ private:
 	// child's half. Returns the substitution's status, having reported any error.
 	int read_capture_file(const syntax::tree& inner, syntax::node_index redirect,
 	                      tl::arena_array<char>* out);
+	// A `$( )` body run IN A LAYER of this process (#331 phase 3), its output
+	// through output_sink. True when it ran, `$?` and the count set; false,
+	// having done nothing, when body_fits_layer refused it and it forks.
+	[[nodiscard]] bool capture_in_layer(const syntax::tree& inner, std::string_view code,
+	                                    tl::arena_array<char>& out);
+	// The static scan that decides it, before anything runs: see the definition.
+	[[nodiscard]] bool body_fits_layer(const syntax::tree& t, std::string_view code) const;
+	// A `( )` inside a layered `$( )`: one layer more, never a fork.
+	int run_subshell_in_layer(const syntax::tree& t, syntax::node_index n);
 
 	// Adapts this executor to the expander's port. A member rather than a global,
 	// so nesting works: `$(a $(b) c)` needs the inner capture to reach the same
@@ -1416,6 +1436,16 @@ private:
 	uint32_t _stage_pipes = 0;
 	// The output of a builtin run by capture_in_process, kept for its capacity.
 	tl::string _capture_text;
+	// See captured_in_layer.
+	uint64_t _captured_in_layer = 0;
+	// How many layered `$( )` bodies are running, innermost last. While one
+	// is, nothing in the body may fork: body_fits_layer made sure of it.
+	uint32_t _capture_layers = 0;
+	// The outermost layered `$( )`'s output, kept for its capacity; a nested
+	// one writes into a string of its own.
+	tl::string _layer_text;
+	// The sinks an fd 1 redirection stood aside, innermost last. See saved_fd::sink.
+	tl::vector<tl::string*> _suspended_sinks;
 	// Set by `exit`, so the program loop stops rather than running the next command.
 	bool _exit_requested = false;
 	// Set with `_exit_requested` by abort_to_eval: the unwind is zsh's error

@@ -280,6 +280,8 @@ shell_state::shell_state() {
 		_scripts_in_place = false;
 	if (const char* lane = std::getenv("LESH_LAST"); lane != nullptr && std::string_view{lane} == "wait")
 		_last_in_place = false;
+	if (const char* lane = std::getenv("LESH_SUBSHELL"); lane != nullptr && std::string_view{lane} == "fork")
+		_subshells_in_layer = false;
 	// Seed from the process environment. Copying rather than borrowing is the
 	// ADR-0007 decision: these strings are owned here and released in the
 	// destructor, so the leak gate expects zero rather than "zero except envp".
