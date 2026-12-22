@@ -447,3 +447,27 @@ trap -- 'echo x' INT
 trap "echo a" INT; trap -p | grep -c "^trap -- - USR1$"
 === expect
 1
+
+# A SUBSHELL'S EXIT TRAP IS THE SUBSHELL'S EXIT (#420 regression, trap-p.tst:172).
+# The last `( )` of `-c` runs its body in the shell, and its EXIT trap ran when
+# the process ended - after the redirections around the `( )` were restored,
+# so the trap's output escaped them. A brace group's trap is the shell's and
+# runs at the shell's exit, outside the braces' redirections, in dash too.
+
+--- a claimed ( )'s EXIT trap runs inside its redirections
+"$TESTEE" -c '(trap "echo foo" EXIT) >/dev/null'; echo "st=$?"
+
+--- and its exit status is the trap's exit
+"$TESTEE" -c '(trap "echo foo; exit 5" EXIT) >/dev/null'; echo "st=$?"
+"$TESTEE" -c '(trap "echo foo" EXIT; exit 3) >/dev/null'; echo "st=$?"
+"$TESTEE" -c '(trap "echo \$?" EXIT; false) 2>/dev/null'; echo "st=$?"
+
+--- nested, in an if branch, a case item and after &&
+"$TESTEE" -c '( ( trap "echo foo" EXIT ) ) 2>&1 >/dev/null'; echo "st=$?"
+"$TESTEE" -c 'if true; then (trap "echo foo" EXIT); fi >/dev/null'; echo "st=$?"
+"$TESTEE" -c 'case x in x) (trap "echo foo" EXIT);; esac >/dev/null'; echo "st=$?"
+"$TESTEE" -c 'true && (trap "echo foo >&2" EXIT) 2>/dev/null'; echo "st=$?"
+
+--- a brace group's or an if's EXIT trap is the shell's, run outside them
+"$TESTEE" -c '{ trap "echo foo" EXIT; } >/dev/null'; echo "st=$?"
+"$TESTEE" -c 'if true; then trap "echo foo" EXIT; fi >/dev/null'; echo "st=$?"

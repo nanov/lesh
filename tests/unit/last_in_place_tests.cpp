@@ -198,3 +198,30 @@ TEST_F(LastInPlaceEquivalence, TheShellsOwnDescriptorsDoNotReachTheCommand) {
 	EXPECT_EQ(run("{ /bin/ls /dev/fd; } 2>/dev/null 3>/dev/null").out,
 	          run("/bin/ls /dev/fd 2>/dev/null 3>/dev/null").out);
 }
+
+// A CLAIMED `( )` RUNS ITS BODY IN THE SHELL, and its EXIT trap is still the
+// subshell's: it runs at the end of the body, inside the redirections around
+// the `( )`, and not when the process ends after they were restored
+// (trap-p.tst:172). A brace group's trap is the shell's, run outside them.
+TEST_F(LastInPlaceEquivalence, ASubshellsExitTrapRunsInsideItsRedirections) {
+	for (const char* preset : {"", "--emulate sh", "--emulate bash"}) {
+		const auto expect = [&](const char* text, const char* out, int status) {
+			const outcome r = run(text, preset);
+			EXPECT_EQ(r.out, out) << text << " [" << preset << "]";
+			EXPECT_EQ(r.status, status) << text << " [" << preset << "]";
+		};
+		expect("(trap \"echo foo\" EXIT) >/dev/null", "", 0);
+		expect("(trap \"echo foo; exit 5\" EXIT) >/dev/null", "", 5);
+		expect("(trap \"echo foo\" EXIT; exit 3) >/dev/null", "", 3);
+		expect("(trap \"echo foo\" EXIT; /bin/sh -c 'exit 4') >/dev/null", "", 4);
+		expect("(trap 'echo $?' EXIT; false) 2>/dev/null", "1\n", 1);
+		expect("( ( trap \"echo foo\" EXIT ) ) 2>&1 >/dev/null", "", 0);
+		expect("( ( trap \"echo foo\" EXIT ) >/dev/null )", "", 0);
+		expect("if true; then (trap \"echo foo\" EXIT); fi >/dev/null", "", 0);
+		expect("case x in x) (trap \"echo foo\" EXIT);; esac >/dev/null", "", 0);
+		expect("true && (trap \"echo foo\" EXIT) >/dev/null", "", 0);
+		expect("{ (trap \"echo foo\" EXIT) >/dev/null; } & wait", "", 0);
+		expect("{ trap \"echo foo\" EXIT; } >/dev/null", "foo\n", 0);
+		expect("if true; then trap \"echo foo\" EXIT; fi >/dev/null", "foo\n", 0);
+	}
+}
