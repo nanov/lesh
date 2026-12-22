@@ -1140,3 +1140,15 @@ x=$( (trap 'echo s' EXIT; trap) ); echo "[$x]"
 ([ -t 1 ] && echo tty || echo notty) >f; cat f
 (echo k >/dev/stdout; echo l >/dev/fd/1)
 (echo before; type cd >&2) 2>&1
+
+# T05: a file test of fd 1 asks about the capture, however the operand names
+# it - expanded, relative, extra slashes (#432). fd 1 a file, so a pipe tells.
+--- T05
+T=$PWD; f=/dev/stdout
+{
+x=$([ -p "$f" ] && echo pipe; :); echo "1 [$x]"
+x=$(cd /dev; [ -p stdout ] && echo pipe; :); echo "2 [$x]"
+x=$(cd /; [ -f dev/fd/1 ] && echo file; :); echo "3 [$x]"
+x=$([ -p //dev/stdout ] && echo pipe; :); echo "4 [$x]"
+x=$(cd /dev; test -p stdout); echo "5 $?"
+} >"$T/o"; cat "$T/o"; rm -f "$T/o"
