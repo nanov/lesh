@@ -17,6 +17,7 @@
 #include <new>
 
 #include <pthread.h>
+#include <signal.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -89,9 +90,19 @@ void give_up(const char* what, ma_result result) noexcept {
 	         ma_result_description(result));
 }
 
+// Test probe: a signal number the next callback reports on, and its answer.
+std::atomic<int> g_probe_signo{0};
+std::atomic<int> g_probe_blocked{-1};
+
 // THE AUDIO CALLBACK. CoreAudio's I/O thread. No lock, no allocation, no log.
 void data_callback(ma_device* device, void* out, const void*, ma_uint32 frames) {
 	engine& e = *static_cast<engine*>(device->pUserData);
+	if (const int probe = g_probe_signo.load(std::memory_order_relaxed); probe != 0) {
+		sigset_t now;
+		::pthread_sigmask(SIG_BLOCK, nullptr, &now);
+		g_probe_blocked.store(sigismember(&now, probe), std::memory_order_relaxed);
+		g_probe_signo.store(0, std::memory_order_relaxed);
+	}
 	command c;
 	while (e.queue.pop(c))
 		e.voices->apply(c);
@@ -136,6 +147,33 @@ void close_device(engine& e) noexcept {
 	e.sounding.store(0, std::memory_order_relaxed);
 	e.playing.store(0, std::memory_order_relaxed);
 }
+
+// ADR-0011: every thread lesh makes besides the main one blocks the signals the
+// shell catches, so a signal is always delivered to the main thread. miniaudio
+// and the idle helper start their threads inside the calls this guard wraps; a
+// thread inherits its creator's mask, so the creator blocks, creates, restores.
+// Everything but SIGKILL/SIGSTOP (unblockable) and the synchronous faults, which
+// are delivered to the faulting thread whatever the mask says.
+class thread_start_guard {
+public:
+	thread_start_guard() noexcept {
+		sigset_t all;
+		sigfillset(&all);
+		for (const int s : {SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGTRAP, SIGABRT})
+			sigdelset(&all, s);
+		_active = ::pthread_sigmask(SIG_BLOCK, &all, &_old) == 0;
+	}
+	~thread_start_guard() {
+		if (_active)
+			(void)::pthread_sigmask(SIG_SETMASK, &_old, nullptr);
+	}
+	thread_start_guard(const thread_start_guard&) = delete;
+	thread_start_guard& operator=(const thread_start_guard&) = delete;
+
+private:
+	sigset_t _old{};
+	bool _active = false;
+};
 
 // THE IDLE HELPER. Wakes four times a second while the device is open and
 // closes it once it has been silent for `g_idle_seconds` with nothing queued.
@@ -207,6 +245,7 @@ bool detect() noexcept {
 	engine* const e = tl::make<engine>();
 	g_owner = ::getpid();
 	const ma_context_config config = ma_context_config_init();
+	const thread_start_guard mask;
 	if (const ma_result r = ma_context_init(backends, count, &config, &e->context); r != MA_SUCCESS) {
 		tl::destroy(e);
 		give_up("no audio backend", r);
@@ -240,6 +279,7 @@ bool open_device(engine& e) noexcept {
 	config.noClip = MA_TRUE;                     // and clamps them
 	config.dataCallback = data_callback;
 	config.pUserData = &e;
+	const thread_start_guard mask;
 	if (const ma_result r = ma_device_init(&e.context, &config, &e.device); r != MA_SUCCESS) {
 		give_up("the output device did not open", r);
 		return false;
@@ -545,6 +585,16 @@ void select(backend b) noexcept {
 }
 
 void set_idle_seconds(double seconds) noexcept { g_idle_seconds = seconds; }
+
+int callback_blocks(int signo) noexcept {
+	g_probe_blocked.store(-1, std::memory_order_relaxed);
+	g_probe_signo.store(signo, std::memory_order_relaxed);
+	for (int i = 0; i < 500 && g_probe_blocked.load(std::memory_order_relaxed) < 0; ++i) {
+		timespec ts{0, 10'000'000};
+		::nanosleep(&ts, nullptr);
+	}
+	return g_probe_blocked.load(std::memory_order_relaxed);
+}
 
 } // namespace testing
 

@@ -132,6 +132,9 @@ enum class backend : uint8_t {
 };
 void select(backend b) noexcept;
 void set_idle_seconds(double seconds) noexcept;
+// Whether the audio callback's thread blocks `signo`: 1 or 0, or -1 when no
+// callback ran in five seconds (the device must be open).
+[[nodiscard]] int callback_blocks(int signo) noexcept;
 } // namespace testing
 
 } // namespace lesh::sound

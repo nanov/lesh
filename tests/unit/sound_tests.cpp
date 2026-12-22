@@ -23,15 +23,20 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <fstream>
 #include <initializer_list>
+#include <csignal>
 #include <memory>
 #include <sstream>
 #include <string>
 #include <thread>
 #include <utility>
+
+#include <pthread.h>
+#include <unistd.h>
 #include <vector>
 
 namespace sound = lesh::sound;
@@ -325,6 +330,51 @@ TEST_F(SoundEngine, TheFirstNoteOpensTheDeviceAndTheCallbackPlaysIt) {
 	EXPECT_TRUE(eventually([] { return sound::stats().sounding == 1; }));
 	EXPECT_TRUE(sound::stop());
 	EXPECT_TRUE(eventually([] { return sound::stats().sounding == 0; }));
+}
+
+namespace {
+std::atomic<int> g_usr2_main{0};
+std::atomic<int> g_usr2_other{0};
+pthread_t g_usr2_main_thread;
+void on_usr2(int) {
+	(pthread_equal(pthread_self(), g_usr2_main_thread) ? g_usr2_main : g_usr2_other)
+	    .fetch_add(1, std::memory_order_relaxed);
+}
+} // namespace
+
+// ADR-0011: the threads miniaudio and the idle helper start inherit a mask that
+// blocks the signals the shell catches. A process-directed signal goes to any
+// thread that does not block it, so with the device open (its callback thread
+// and the helper running) every one of them must land on this thread.
+TEST_F(SoundEngine, EveryThreadItStartsBlocksSignals) {
+	g_usr2_main_thread = pthread_self();
+	g_usr2_main = 0;
+	g_usr2_other = 0;
+	struct sigaction sa{};
+	sa.sa_handler = on_usr2;
+	sigemptyset(&sa.sa_mask);
+	struct sigaction old{};
+	ASSERT_EQ(::sigaction(SIGUSR2, &sa, &old), 0);
+	sigset_t before;
+	::pthread_sigmask(SIG_BLOCK, nullptr, &before);
+	ASSERT_TRUE(sound::note(440, 0.5, sound::wave::sine, 0.8f));
+	ASSERT_TRUE(sound::stats().open);
+	sigset_t after;
+	::pthread_sigmask(SIG_BLOCK, nullptr, &after);
+	EXPECT_EQ(sigismember(&before, SIGINT), sigismember(&after, SIGINT));  // restored
+	for (const int sig : {SIGINT, SIGCHLD, SIGWINCH, SIGTERM, SIGHUP, SIGUSR2})
+		EXPECT_EQ(sound::testing::callback_blocks(sig), 1) << "signal " << sig;
+	constexpr int kRaises = 200;
+	for (int i = 0; i < kRaises; ++i) {
+		::kill(::getpid(), SIGUSR2);
+		if (i % 20 == 0)
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	}
+	EXPECT_TRUE(eventually([] { return g_usr2_main.load() + g_usr2_other.load() >= 1; }));
+	::sigaction(SIGUSR2, &old, nullptr);
+	EXPECT_EQ(g_usr2_other.load(), 0);
+	EXPECT_GE(g_usr2_main.load(), 1);
+	EXPECT_TRUE(sound::stop());
 }
 
 TEST_F(SoundEngine, HeldNotesHaveHandles) {
