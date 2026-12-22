@@ -443,6 +443,11 @@ struct spawn_attempt {
 		return true;
 	}
 	bool operator()(const char* file, char** args) const {
+		// A candidate that does not exist is skipped by a cheap probe (#425): on
+		// macOS a failed posix_spawn builds and tears down a process (~15 us), and
+		// a long PATH pays it per directory. Any other outcome goes to the spawn.
+		if (::access(file, F_OK) != 0 && (errno == ENOENT || errno == ENOTDIR))
+			return false;
 		if (host != nullptr) {
 			fresh_invocation inv;
 			switch (classify_script(state, file, args, envp, inv, true)) {
@@ -8667,8 +8672,10 @@ int tree_walking_executor::run_pipeline_without_fork(const tree& t, node_index n
 		spawned child{.pid = 0, .status = 1};
 		if (expand_prefix(prefix, expanded, blocks)) {
 			std::fflush(nullptr);
-			// Not remembered in the hash table: the forked stage searched in a
-			// copy of the shell, as capture_by_spawn's subshell did.
+			// Remembered as a simple command remembers (#425): the search is
+			// paid once, in the shell, not on every run of the pipeline.
+			if (std::strchr(stage_argv[0], '/') == nullptr && !assigns_path(expanded))
+				(void)_state.commands().remember(stage_argv[0], _state.search_path(), true);
 			const exec_plan plan = plan_exec(stage_argv[0], &expanded, false);
 			child = spawn_without_fork(stage_argv,
 			                           {.input_fd = input < 0 ? STDIN_FILENO : input,
@@ -9401,9 +9408,10 @@ bool tree_walking_executor::capture_by_spawn(tl::arena_array<char*>& argv,
 	(void)fcntl(pipe_fds[0], F_SETFD, FD_CLOEXEC);
 	(void)fcntl(pipe_fds[1], F_SETFD, FD_CLOEXEC);
 	std::fflush(nullptr);
-	// NOT REMEMBERED in the command hash table: the subshell remembered into its
-	// own copy, and `hash` here must not list a name only a `$( )` ran. The plan
-	// still execs a pathname this shell had remembered, as that copy would have.
+	// Remembered in the command hash table as a simple command remembers (#425):
+	// the search is paid once, in the shell, not on every run of the `$( )`.
+	if (std::strchr(argv[0], '/') == nullptr && !assigns_path(expanded))
+		(void)_state.commands().remember(argv[0], _state.search_path(), true);
 	const exec_plan plan = plan_exec(argv[0], &expanded, false);
 	const spawned child = spawn_without_fork(
 		argv, {.output_fd = pipe_fds[1], .in_shells_group = true}, plan, inner, command);

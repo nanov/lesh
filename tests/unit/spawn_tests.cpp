@@ -820,9 +820,9 @@ TEST_F(ExecutorSpawnLane, ACaptureSubscriptIsALiteralOrForks) {
 	EXPECT_EQ(value_of("x"), "b c 3");
 }
 
-TEST_F(ExecutorSpawnLane, ACapturedCommandIsNotRememberedInTheHashTable) {
+TEST_F(ExecutorSpawnLane, ACapturedCommandIsRememberedInTheHashTable) {
 	EXPECT_EQ(spawned("hash -r; x=$(ls /)"), 1u);
-	EXPECT_TRUE(state.commands().empty(state.search_path()));
+	EXPECT_FALSE(state.commands().empty(state.search_path()));  // as a simple command does (#425)
 }
 
 TEST_F(ExecutorSpawnEquivalence, CaptureOfOneCommand) {
