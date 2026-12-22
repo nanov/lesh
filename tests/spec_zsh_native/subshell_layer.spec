@@ -187,3 +187,19 @@ arr=(1 2 3); (arr[2]=8; arr+=(9); cd d && ls; print $#arr $arr[2]); print $#arr 
 e() { exit 5 }; (e; print no); print "fn $?"
 (trap 'print T' EXIT; print body; /bin/echo ext); print after
 (print a | tr a A; print b) | cat
+
+
+# ---- T. #439: in a plain `( )` fd 1 is the shell's own ----
+
+# T01: whence, which and print's fd-1 forms in the layer
+--- T01
+(whence -v cd; which cd; whence -w cd)
+(print -u1 one; print -u 2 two) 2>&1
+(print -c a b c)
+x=$( (whence -v cd; print -u1 one) ); print "[$x]"
+
+# T02: read -e and -E echo on fd 1
+--- T02
+(read -e v <<< echoed; print "[$v]")
+(read -E w <<< both; print "[$w]")
+(type cd; trap 'print t' USR1; trap) 2>&1
