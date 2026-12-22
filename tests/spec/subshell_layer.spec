@@ -927,6 +927,22 @@ trap 'echo trapped-term' TERM
 x=$( (/bin/sh -c 'kill -s TERM $PPID'; echo not printed); echo "inner $?"); s=$?; echo "[$x] $s"
 echo end
 
+# R10: #438 (a pipeline's stages had the subshell as their parent, in the
+# #291 lane too: it died, no trap; the body's last command was exec'd in
+# place, so its parent was the shell and the trap runs)
+--- R10
+exec 2>/dev/null
+trap 'echo trapped' INT
+x=$(/bin/sh -c 'kill -s INT $PPID' | cat); s=$?; echo "[$x] $s"
+x=$(echo pre | /bin/sh -c 'cat; kill -s INT $PPID'); s=$?; echo "[$x] $s"
+x=$(/bin/sh -c 'kill -s INT $PPID'); s=$?; echo "[$x] $s"
+f() { :; }
+x=$(f; /bin/sh -c 'kill -s INT $PPID'); s=$?; echo "[$x] $s"
+trap 'echo trapped-usr1' USR1
+x=$(f; /bin/sh -c 'kill -s USR1 $PPID; echo out'); s=$?; echo "[$x] $s"
+x=$(f; true && /bin/sh -c 'kill -s USR1 $PPID'); s=$?; echo "[$x] $s"
+echo end
+
 
 # ---- L. leshnici's builtins in a `$( )` (#433) ----
 #
