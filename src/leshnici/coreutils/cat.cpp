@@ -326,7 +326,9 @@ struct cat_state {
 // becomes 1, but the ones after it are still concatenated - which is what
 // coreutils and every historical `cat` do, and the difference from stopping is
 // visible the moment a glob picks up a file someone else has just removed.
-runtime::builtin_result builtin_cat(runtime::shell_state&, char** argv) {
+runtime::builtin_result builtin_cat(runtime::shell_state&, const runtime::builtin_context& ctx,
+                                    char** argv) {
+	const output_scope output{ctx};
 	const auto parsed = args::parse(kCat, argv);
 	if (parsed.err)
 		return {runtime::report_option_error("cat", parsed.err)};

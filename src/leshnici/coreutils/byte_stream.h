@@ -18,7 +18,7 @@
 // this code's to take.
 //
 // WHY `std::fwrite` AND NOT `write(2)`. The shell's other builtins write through
-// stdio, the executor flushes around every builtin call, and
+// stdio (or, inside an in-process `$( )`, into its capture - output.h), the executor flushes around every builtin call, and
 // `drop_unwritable_output` reads `ferror(stdout)` afterwards to turn a failed
 // write into a non-zero status. A utility here that wrote to fd 1 directly would
 // be outside all three: its output could overtake an `echo` in the same command
@@ -29,6 +29,7 @@
 // Header-only for the reason `runtime/option_word.h` is: CMakeLists.txt lists
 // sources explicitly and there is nothing here that wants a translation unit.
 
+#include "leshnici/coreutils/output.h"
 #include "runtime/builtins.h"
 #include "runtime/diagnostic.h"
 #include "runtime/signals.h"
@@ -54,9 +55,10 @@ inline constexpr std::size_t kIoBufferSize = 64 * 1024;
 
 // The whole span, or a report to the caller that it did not go. `fwrite` is
 // all-or-nothing per element and these are byte elements, so a short return IS
-// the error; `ferror(stdout)` carries the reason on to the executor.
-[[nodiscard]] inline bool write_all(const char* data, std::size_t size) noexcept {
-	return size == 0 || std::fwrite(data, 1, size, stdout) == size;
+// the error; `ferror(stdout)` carries the reason on to the executor. Inside a
+// `$( )` the shell runs in itself it is the capture's string (output.h, #433).
+[[nodiscard]] inline bool write_all(const char* data, std::size_t size) {
+	return out_write(data, size);
 }
 
 // A SIGPIPE THAT NO WRITE OF OURS CAUSED (#233): `kill -PIPE` while a utility
@@ -154,7 +156,7 @@ inline void close_operand(int fd) noexcept {
 // `==> name <==`, POSIX's header for `head` and `tail` with more than one
 // operand, with the blank line that separates it from the block before.
 inline void print_file_header(const char* name, bool first) {
-	std::printf(first ? "==> %s <==\n" : "\n==> %s <==\n", name);
+	(void)out_printf(first ? "==> %s <==\n" : "\n==> %s <==\n", name);
 }
 
 } // namespace lesh::leshnici::coreutils

@@ -628,6 +628,10 @@ int default_fd_for(token_kind op) noexcept {
 // CLOEXEC because the saved copy is the shell's bookkeeping: an external command
 // run inside the construct - `{ ls; } 3>&2` - must not inherit it.
 bool tree_walking_executor::save_fd(int fd, tl::arena_array<saved_fd>* restore) {
+	// A standard stream is about to move, for this command or for good (`exec
+	// >f`): the builtin context reads it anew at the next call (#433).
+	if (fd <= STDERR_FILENO)
+		_state.note_context_change();
 	if (restore == nullptr)
 		return true;
 	// fd 1 inside a layered `$( )` (#331 phase 3): the capture's sink stands
@@ -2046,6 +2050,9 @@ void tree_walking_executor::restore_fd_entries(std::span<const saved_fd> saved) 
 			_suspended_sinks.pop_back();
 			continue;
 		}
+		// A standard stream moves back: the builtin context reads it anew (#433).
+		if (entry.original <= STDERR_FILENO)
+			_state.note_context_change();
 		if (entry.saved == saved_fd::closed) {
 			// Putting back "not open" means closing. Without this the fd a
 			// redirection opened survived the construct that opened it (#34).
@@ -2177,7 +2184,7 @@ int tree_walking_executor::leave_layer(const layer_entry& entry, int status) {
 // THE LAZY FORK (#331 phase 4; ksh93's sh_subfork, the idea and not the code).
 // The body met something the layer cannot undo or carry - an external command,
 // a pipeline, a job, `ulimit`, a trap on a real signal, a builtin that writes
-// fd 1 itself, an extension builtin, a directory it cannot hold - and the
+// fd 1 itself, a directory it cannot hold - and the
 // shell forks right here, from whatever depth of calls, loops and `eval`s the
 // body is at.
 //
@@ -8907,6 +8914,7 @@ int tree_walking_executor::run_last_stage_in_shell(const tree& t, node_index sta
 	// A shell started with fd 0 closed may have been handed the pipe there.
 	const bool pipe_on_stdin = input_fd == STDIN_FILENO;
 	const int saved = pipe_on_stdin ? -1 : fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 10);
+	_state.note_context_change();
 	if (!pipe_on_stdin) {
 		dup2(input_fd, STDIN_FILENO);
 		close(input_fd);
@@ -8923,6 +8931,7 @@ int tree_walking_executor::run_last_stage_in_shell(const tree& t, node_index sta
 	_stage_tree = outer_tree;
 	_stage_command = outer_command;
 	_stage_pipes = outer_pipes;
+	_state.note_context_change();
 	if (saved >= 0) {
 		dup2(saved, STDIN_FILENO);
 		close(saved);
@@ -9040,6 +9049,7 @@ int tree_walking_executor::run_pipeline_without_fork(const tree& t, node_index n
 		uint32_t assign_at;
 		uint32_t assign_end;
 		bool pure;
+		bool streamed = false;
 	};
 	tl::arena_blocks blocks{_pool};
 	tl::arena_array<char*> words{_pool, 16};
@@ -9062,11 +9072,19 @@ int tree_walking_executor::run_pipeline_without_fork(const tree& t, node_index n
 		if (_state.has_function(name))
 			return kLaneRefused;
 		bool pure = false;
+		bool streamed = false;
 		if (classify_builtin(_state, name) != builtin_kind::none) {
-			// The #291 list, with no prefix and no redirection.
-			if (redirected || assign_end != assign_at || !builtin_fits_capture(&words[at]))
-				return kLaneRefused;
-			pure = true;
+			// A READER at the front (#433): `cat f | wc -l`. No prefix and no
+			// redirection, as a pure stage.
+			if (i == 0 && count > 1 && !redirected && assign_end == assign_at &&
+			    extension_is_reader(_state, name)) {
+				streamed = true;
+			} else {
+				// The #291 list, with no prefix and no redirection.
+				if (redirected || assign_end != assign_at || !builtin_fits_capture(&words[at]))
+					return kLaneRefused;
+				pure = true;
+			}
 		} else {
 			for (uint32_t a = assign_at; a < assign_end; ++a) {
 				const size_t eq = assigns[a].find('=');
@@ -9076,19 +9094,44 @@ int tree_walking_executor::run_pipeline_without_fork(const tree& t, node_index n
 			if (redirected && !redirections_fit_spawn(t, stage))
 				return kLaneRefused;
 		}
-		stages.push({.argv_at = at, .assign_at = assign_at, .assign_end = assign_end, .pure = pure});
+		stages.push({.argv_at = at, .assign_at = assign_at, .assign_end = assign_end, .pure = pure,
+		             .streamed = streamed});
 	}
-	++_pipelines_without_fork;
 
 	// Under lastpipe (#399) the last stage is the shell's own in both lanes when
 	// #399 says so; it runs through #399's runner, here as there.
 	const bool shell_runs_last = capture == nullptr && _state.opts().on(zsh_opt::opt::lastpipe) &&
 	                             last_stage_in_shell(t, t.child_of(self, count - 1));
 
+	// A STREAMED FIRST STAGE (#433) runs in the shell AFTER every later stage
+	// has started, writing into the first pipe while they read it - so every
+	// later stage must be a process: a pure one would run (and be done) before
+	// a byte reached it, and a lastpipe stage would wait on the shell itself.
+	const bool streams_first = stages[0].streamed;
+	if (streams_first) {
+		if (shell_runs_last)
+			return kLaneRefused;
+		for (uint32_t i = 1; i < count; ++i)
+			if (stages[i].pure)
+				return kLaneRefused;
+	}
+	++_pipelines_without_fork;
+
+	// The capture's end. A pipe, drained while the stages run - except behind a
+	// streamed first stage, which is the shell writing: the shell cannot also
+	// be reading, so the last stage writes an unlinked file the shell reads
+	// once every stage is done. A pipe there would fill at 64 KiB and stop the
+	// stage that the shell's own writes are waiting on.
 	int capture_pipe[2] = {-1, -1};
-	if (capture != nullptr && !stages[count - 1].pure && !pipe_cloexec(capture_pipe)) {
-		report("pipe: %s", std::strerror(errno));
-		return 1;
+	if (capture != nullptr && !stages[count - 1].pure) {
+		if (streams_first) {
+			capture_pipe[1] = scratch_file();
+			if (capture_pipe[1] < 0)
+				return 1;
+		} else if (!pipe_cloexec(capture_pipe)) {
+			report("pipe: %s", std::strerror(errno));
+			return 1;
+		}
 	}
 
 	// Per stage: the pid to wait for, or 0 with the status already known.
@@ -9098,7 +9141,21 @@ int tree_walking_executor::run_pipeline_without_fork(const tree& t, node_index n
 	bool launch_failed = false;
 	constexpr size_t kPureStageCap = 64 * 1024;  // owner decision 1
 
-	for (uint32_t i = 0; i < count; ++i) {
+	// The streamed stage's pipe: its read end is the second stage's input,
+	// its write end the stage's fd 1 once the rest are running.
+	int stream_ends[2] = {-1, -1};
+	if (streams_first) {
+		if (!pipe_cloexec(stream_ends)) {
+			report("pipe: %s", std::strerror(errno));
+			close_if_open(capture_pipe[1]);
+			return 1;
+		}
+		input = stream_ends[0];
+		pids.push(0);
+		statuses.push(0);
+	}
+
+	for (uint32_t i = streams_first ? 1 : 0; i < count; ++i) {
 		const bool is_last = i + 1 == count;
 		const node_index stage = t.child_of(self, i);
 		const lane_stage& s = stages[i];
@@ -9227,7 +9284,19 @@ int tree_walking_executor::run_pipeline_without_fork(const tree& t, node_index n
 		statuses.push(child.pid > 0 ? 0 : child.status);
 	}
 	close_if_open(input);
-	close_if_open(capture_pipe[1]);
+	if (streams_first) {
+		// Every later stage is running: the reader runs here, its fd 1 the
+		// first pipe and its capture taken aside, so the builtin context says
+		// a pipe, as a forked stage saw (#433). Its stdin is the shell's.
+		if (!launch_failed)
+			statuses[0] = run_streamed_stage(words.data() + stages[0].argv_at, stream_ends[1]);
+		close_if_open(stream_ends[1]);
+	}
+	if (streams_first) {
+		// The file is read once every stage is done (below), not drained.
+	} else {
+		close_if_open(capture_pipe[1]);
+	}
 	if (capture_pipe[0] >= 0) {
 		// Drained even when nothing ran: `$(nosuch 2>&1 | cat)`'s cat is the one.
 		if (!launch_failed)
@@ -9236,6 +9305,7 @@ int tree_walking_executor::run_pipeline_without_fork(const tree& t, node_index n
 	}
 
 	if (launch_failed) {
+		close_if_open(capture_pipe[1]);
 		// run_pipeline's answer to #268: the stages started are ended and reaped.
 		for (size_t i = 0; i < pids.size(); ++i)
 			if (pids[i] > 0) {
@@ -9265,7 +9335,86 @@ int tree_walking_executor::run_pipeline_without_fork(const tree& t, node_index n
 		if (i + 1 == pids.size())
 			last_status = status;
 	}
+	if (streams_first && capture_pipe[1] >= 0) {
+		read_scratch_file(capture_pipe[1], *capture);
+		close_if_open(capture_pipe[1]);
+	}
 	return _state.opts().pipefail ? rightmost_failure : last_status;
+}
+
+// THE STREAMED FIRST STAGE (#433): a reader builtin run in the shell with its
+// fd 1 on the pipe `into`, after the stages that read it have started. The
+// capture a `$( )` around it set is taken aside - the stage writes the pipe -
+// and fd 1 comes back when it is done. Its status, as a forked stage's: 141
+// when the reader left first and SIGPIPE was not ignored (the extension
+// seam's guard, #233).
+int tree_walking_executor::run_streamed_stage(char** argv, int into) {
+	flush_command_streams();
+	std::fflush(nullptr);
+	const int saved = ::fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 10);
+	if (saved < 0 || ::dup2(into, STDOUT_FILENO) < 0) {
+		report("fd 1: %s", std::strerror(errno));
+		if (saved >= 0)
+			::close(saved);
+		return 1;
+	}
+	_state.note_context_change();
+	tl::string* const outer = _state.captured_output();
+	_state.set_captured_output(nullptr);
+	std::clearerr(stdout);
+	builtin_result result{};
+	if (!try_run_builtin(_state, argv, result, false)) {
+		report("%s: not implemented", argv[0]);
+		result.status = 127;
+	}
+	std::fflush(stdout);
+	std::clearerr(stdout);
+	(void)::dup2(saved, STDOUT_FILENO);
+	::close(saved);
+	_state.note_context_change();
+	_state.set_captured_output(outer);
+	return result.status;
+}
+
+// An unlinked file in $TMPDIR (or /tmp), open for reading and writing at 10 or
+// above, close-on-exec: a capture's end no pipe buffer limits. -1, reported,
+// when none could be made.
+int tree_walking_executor::scratch_file() {
+	std::string_view dir;
+	if (!_state.lookup("TMPDIR", dir) || dir.empty())
+		dir = "/tmp";
+	constexpr std::string_view kName = "/lesh-out.XXXXXX";
+	tl::arena_blocks blocks{_pool};
+	char* const path = blocks.take(dir.size() + kName.size() + 1, 1);
+	std::memcpy(path, dir.data(), dir.size());
+	std::memcpy(path + dir.size(), kName.data(), kName.size());
+	path[dir.size() + kName.size()] = '\0';
+	const int made = ::mkstemp(path);
+	if (made < 0) {
+		report("%s: %s", path, std::strerror(errno));
+		return -1;
+	}
+	(void)::unlink(path);
+	const int high = ::fcntl(made, F_DUPFD_CLOEXEC, 10);
+	::close(made);
+	if (high < 0)
+		report("%s", std::strerror(errno));
+	return high;
+}
+
+void tree_walking_executor::read_scratch_file(int fd, tl::arena_array<char>& out) {
+	char buffer[16384];
+	off_t at = 0;
+	for (;;) {
+		const ssize_t got = ::pread(fd, buffer, sizeof buffer, at);
+		if (got < 0 && errno == EINTR)
+			continue;
+		if (got <= 0)
+			break;
+		for (ssize_t k = 0; k < got; ++k)
+			out.push(buffer[k]);
+		at += got;
+	}
 }
 
 int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool background) {
@@ -10437,12 +10586,17 @@ int tree_walking_executor::run_subshell_in_layer(const tree& t, node_index n) {
 // else is where the body forks: a listing written to fd 1 directly (`set`,
 // `export -p`, `trap`, `alias`, `hash`, `type`, `umask`), a question about fd
 // 1 (`test -t 1`), the history and the editor (`print -s`), the parent's jobs
-// (`jobs`, `kill`), resource limits, and every extension builtin, whose Lua
-// or C state no layer can take back.
+// (`jobs`, `kill`) and resource limits.
+//
+// EVERY EXTENSION BUILTIN FITS (#433): leshnici's, Lua's and a C plugin's.
+// They ask the builtin context what stdout is and write through it into the
+// capture - a C one's fd 1 is a temporary file around the call - and what
+// they do to the shell goes through shell_state, which the layer saves. Lua's
+// own state and a plugin's are not the layer's to scope (#331 decision 2).
 bool tree_walking_executor::builtin_fits_layer(const builtin_lookup& builtin,
                                                char* const* argv) const {
 	if (builtin.extension)
-		return false;
+		return true;
 	const std::string_view name = argv[0];
 	const auto options_among = [](std::string_view word, std::string_view allowed) {
 		for (size_t i = 1; i < word.size(); ++i)

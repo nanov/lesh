@@ -3096,7 +3096,7 @@ TEST_F(AllocationTest, AWarmLuaBuiltinDispatchCostsLeshNoHeap) {
 	char a[] = "a";
 	char b[] = "b";
 	char* argv[] = {name, a, b, nullptr};
-	lesh_shell* const handle = runtime::abi_handle(e.shell);
+	const lesh_builtin_context* const handle = &e.shell.builtin_context_for_call();
 	for (int i = 0; i < 8; ++i)
 		ASSERT_EQ(row->abi_fn(handle, argv, row->userdata), 3);
 	const std::uint64_t lua_before = lua::key_bindings::lua_allocations();

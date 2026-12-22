@@ -1,6 +1,7 @@
 #include "leshnici/coreutils/builtins.h"
 
 #include "leshnici/coreutils/filevercmp.h"
+#include "leshnici/coreutils/output.h"
 #include "leshnici/coreutils/quoting.h"
 #include "leshtl/small_string.h"
 #include "leshtl/vector.h"
@@ -2015,10 +2016,10 @@ std::size_t lister::terminal_width(runtime::shell_state& state) const {
 		if (read >= 0)
 			width = static_cast<std::size_t>(read);
 	}
-	struct winsize ws {};
-	if (::isatty(STDOUT_FILENO) != 0 && ::ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 &&
-	    ws.ws_col > 0)
-		width = ws.ws_col;
+	// The terminal's own width, from the builtin context (#433): asked of the
+	// shell, which knows when fd 1 is not where this listing goes.
+	if (g_output != nullptr && g_output->stdout_is_terminal() && g_output->columns > 0)
+		width = g_output->columns;
 	return width;
 }
 
@@ -2301,7 +2302,10 @@ void lister::resolve_colors(runtime::shell_state& state, bool a_terminal) {
 
 // Everything the parse could not decide on its own.
 void lister::resolve(runtime::shell_state& state) {
-	const bool a_terminal = ::isatty(STDOUT_FILENO) != 0;
+	// A terminal as the builtin context says (#433): inside a `$( )` the shell
+	// runs in itself, the capture - one name per line and no colour, as a
+	// forked `ls` saw on its pipe.
+	const bool a_terminal = g_output != nullptr && g_output->stdout_is_terminal();
 
 	// THE `-1` RULE, undone. See `ls_opts::one_last`.
 	_shape = _opts.shape;
@@ -3011,7 +3015,7 @@ void lister::put_indicator(std::string_view s) {
 		prep_plain();
 	}
 	if (!s.empty())
-		std::fwrite(s.data(), 1, s.size(), stdout);
+		(void)out_write(s.data(), s.size());
 }
 
 // prep_non_filename_text: `ec` when the user defined one, else lc+rs+rc.
@@ -3058,9 +3062,9 @@ void lister::write_uri_escaped(std::string_view text, bool is_path) const {
 		                  (u >= '0' && u <= '9') || u == '~' || u == '-' || u == '.' ||
 		                  u == '_' || (is_path && c == '/');
 		if (safe)
-			std::fputc(c, stdout);
+			(void)out_put(c);
 		else
-			std::printf("%%%02x", u);
+			(void)out_printf("%%%02x", u);
 	}
 }
 
@@ -3069,9 +3073,9 @@ void lister::hyperlink_open(const fileinfo& f) {
 	write_uri_escaped(_hostname, /*is_path=*/false);
 	const std::string_view path = hyper_of(f);
 	if (path.empty() || path.front() != '/')
-		std::fputc('/', stdout);
+		(void)out_put('/');
 	write_uri_escaped(path, /*is_path=*/true);
-	std::fwrite("\033\\", 1, 2, stdout);
+	(void)out_write("\033\\", 2);
 }
 
 // THE NAME, DRESSED (#224): the core of ls.c's quote_name +
@@ -3097,16 +3101,16 @@ void lister::write_decorated(const fileinfo& f, bool symlink_target, std::string
 		hyper && _align_quotes && _some_quoted && quoted && text.size() >= 2;
 	if (hyper) {
 		if (skip_quotes)
-			std::fputc(text.front(), stdout);
+			(void)out_put(text.front());
 		hyperlink_open(f);
 	}
 	const std::string_view body =
 		skip_quotes ? text.substr(1, text.size() - 2) : text;
-	std::fwrite(body.data(), 1, body.size(), stdout);
+	(void)out_write(body.data(), body.size());
 	if (hyper) {
-		std::fwrite("\033]8;;\033\\", 1, 7, stdout);
+		(void)out_write("\033]8;;\033\\", 7);
 		if (skip_quotes)
-			std::fputc(text.back(), stdout);
+			(void)out_put(text.back());
 	}
 
 	if (coloring) {
@@ -3469,13 +3473,13 @@ void lister::print_name(const fileinfo& f, bool padded_frills, std::size_t start
 	number_buffer buffer;
 	if (_opts.inode) {
 		const std::string_view text = f.stat_ok ? unsigned_text(f.st.st_ino, buffer) : "?";
-		std::printf("%*.*s ", static_cast<int>(padded_frills ? _inode_width : 0),
+		(void)out_printf("%*.*s ", static_cast<int>(padded_frills ? _inode_width : 0),
 		            static_cast<int>(text.size()), text.data());
 	}
 	size_buffer sized;
 	if (_opts.blocks) {
 		const std::string_view text = f.stat_ok ? blocks_text(f, sized) : "?";
-		std::printf("%*.*s ", static_cast<int>(padded_frills ? _block_width : 0),
+		(void)out_printf("%*.*s ", static_cast<int>(padded_frills ? _block_width : 0),
 		            static_cast<int>(text.size()), text.data());
 	}
 	// The pad lands immediately before the name - AFTER the frills, and BEFORE
@@ -3484,7 +3488,7 @@ void lister::print_name(const fileinfo& f, bool padded_frills, std::size_t start
 	// fileinfo::quoted), and the space itself stays uncoloured.
 	std::size_t padded = 0;
 	if (_align_quotes && _some_quoted && !f.quoted) {
-		std::fputc(' ', stdout);
+		(void)out_put(' ');
 		padded = 1;
 	}
 	const std::string_view text = shown(name_of(f), _filename_force, _scratch);
@@ -3492,13 +3496,13 @@ void lister::print_name(const fileinfo& f, bool padded_frills, std::size_t start
 	// The indicator comes AFTER the colour ends: `sub/` is a blue `sub` and a
 	// plain `/`, measured - the mark is punctuation, not part of the name.
 	if (const char mark = type_indicator(_opts.marks, f.stat_ok, f.st.st_mode); mark != '\0')
-		std::fputc(mark, stdout);
+		(void)out_put(mark);
 }
 
 void lister::print_one_per_line() {
 	for (const fileinfo& f : _files) {
 		print_name(f, /*padded_frills=*/true, /*start_col=*/0);
-		std::fputc(_eol, stdout);
+		(void)out_put(_eol);
 	}
 }
 
@@ -3523,10 +3527,10 @@ void lister::print_one_per_line() {
 void lister::indent_to(std::size_t from, std::size_t to) const {
 	while (from < to) {
 		if (_tab_stop != 0 && to / _tab_stop > (from + 1) / _tab_stop) {
-			std::fputc('\t', stdout);
+			(void)out_put('\t');
 			from += _tab_stop - from % _tab_stop;
 		} else {
-			std::fputc(' ', stdout);
+			(void)out_put(' ');
 			++from;
 		}
 	}
@@ -3644,7 +3648,7 @@ void lister::print_many_per_line() {
 			indent_to(pos + width, pos + slot_width);
 			pos += slot_width;
 		}
-		std::fputc(_eol, stdout);
+		(void)out_put(_eol);
 	}
 }
 
@@ -3658,7 +3662,7 @@ void lister::print_horizontal() {
 		const std::size_t col = index % cols;
 		if (col == 0) {
 			if (index != 0)
-				std::fputc(_eol, stdout);
+				(void)out_put(_eol);
 			pos = 0;
 		} else {
 			const std::size_t previous = entry_width(_files[index - 1], /*padded_frills=*/true);
@@ -3668,7 +3672,7 @@ void lister::print_horizontal() {
 		}
 		print_name(_files[index], /*padded_frills=*/true, pos);
 	}
-	std::fputc(_eol, stdout);
+	(void)out_put(_eol);
 }
 
 // coreutils' `print_with_separator`, which is TWO formats rather than one.
@@ -3703,18 +3707,18 @@ void lister::print_with_separator(char separator) {
 				separator == ',' && index + 1 < entries ? std::size_t{1} : std::size_t{0};
 			if (_line_width == 0 || pos + width + 2 + trailing <= _line_width) {
 				pos += 2;
-				std::fputc(separator, stdout);
-				std::fputc(' ', stdout);
+				(void)out_put(separator);
+				(void)out_put(' ');
 			} else {
 				pos = 0;
-				std::fputc(separator, stdout);
-				std::fputc(_eol, stdout);
+				(void)out_put(separator);
+				(void)out_put(_eol);
 			}
 		}
 		print_name(f, padded, pos);
 		pos += width;
 	}
-	std::fputc(_eol, stdout);
+	(void)out_put(_eol);
 }
 
 // The long format, driven by `_order`.
@@ -3878,7 +3882,7 @@ void lister::print_long() {
 		for (std::size_t i = 0; i < _order_size; ++i) {
 			const std::size_t index = static_cast<std::size_t>(_order[i]);
 			if (i != 0) {
-				std::fputc(' ', stdout);
+				(void)out_put(' ');
 				++pos;
 			}
 			if (_order[i] == column::name) {
@@ -3899,20 +3903,20 @@ void lister::print_long() {
 			const bool pad_free = _order[i] == column::date;
 			if (kRightAligned[index])
 				for (std::size_t pad = width; pad < _widths[index]; ++pad) {
-					std::fputc(' ', stdout);
+					(void)out_put(' ');
 					++pos;
 				}
-			std::fwrite(text.data(), 1, text.size(), stdout);
+			(void)out_write(text.data(), text.size());
 			pos += text.size();
 			// The LAST column is never padded on the right; a listing whose lines
 			// end in invisible spaces is a listing a `diff` disagrees with.
 			if (!kRightAligned[index] && !pad_free && i + 1 != _order_size)
 				for (std::size_t pad = width; pad < _widths[index]; ++pad) {
-					std::fputc(' ', stdout);
+					(void)out_put(' ');
 					++pos;
 				}
 		}
-		std::fputc(_eol, stdout);
+		(void)out_put(_eol);
 		// The BSD sub-lines (#225), in printlong's own order: the attributes,
 		// then the ACL, each under the row they describe.
 		if (_opts.list_xattrs && _files[r].xattr_count != 0)
@@ -3936,14 +3940,14 @@ void lister::print_xattrs(const fileinfo& f) {
 	const char* const end = name + f.xattr_bytes;
 	for (std::size_t i = 0; i < f.xattr_count && name < end; ++i) {
 		const std::string_view text{name};
-		std::fputc('\t', stdout);
+		(void)out_put('\t');
 		if (_hide_control && has_control_bytes(text)) {
 			for (const char c : text)
-				std::fputc(is_control_byte(static_cast<unsigned char>(c)) ? '?' : c, stdout);
+				(void)out_put(is_control_byte(static_cast<unsigned char>(c)) ? '?' : c);
 		} else {
-			std::fwrite(text.data(), 1, text.size(), stdout);
+			(void)out_write(text.data(), text.size());
 		}
-		std::fputc('\t', stdout);
+		(void)out_put('\t');
 		const long long size = _xattr_sizes[f.xattr_sizes_at + i];
 		size_buffer sized;
 		number_buffer digits;
@@ -3952,10 +3956,10 @@ void lister::print_xattrs(const fileinfo& f) {
 			         : human_size(static_cast<std::uintmax_t>(size), 1, _sizes, sized);
 		for (std::size_t pad = rendered.size();
 		     pad < _widths[static_cast<std::size_t>(column::size)]; ++pad)
-			std::fputc(' ', stdout);
-		std::fwrite(rendered.data(), 1, rendered.size(), stdout);
-		std::fputc(' ', stdout);
-		std::fputc(_eol, stdout);
+			(void)out_put(' ');
+		(void)out_write(rendered.data(), rendered.size());
+		(void)out_put(' ');
+		(void)out_put(_eol);
 		name += text.size() + 1;
 	}
 }
@@ -3983,12 +3987,12 @@ void lister::print_acl(const fileinfo& f) const {
 			continue;
 		number_buffer digits;
 		const std::string_view number = unsigned_text(index++, digits);
-		std::fputc(' ', stdout);
-		std::fwrite(number.data(), 1, number.size(), stdout);
-		std::fputc(':', stdout);
-		std::fputc(' ', stdout);
-		std::fwrite(line.data(), 1, line.size(), stdout);
-		std::fputc(_eol, stdout);
+		(void)out_put(' ');
+		(void)out_write(number.data(), number.size());
+		(void)out_put(':');
+		(void)out_put(' ');
+		(void)out_write(line.data(), line.size());
+		(void)out_put(_eol);
 	}
 }
 
@@ -4007,14 +4011,14 @@ void lister::print_acl(const fileinfo& f) const {
 void lister::print_long_name(const fileinfo& f, std::size_t start_col) {
 	std::size_t padded = 0;
 	if (_align_quotes && _some_quoted && !f.quoted) {
-		std::fputc(' ', stdout);
+		(void)out_put(' ');
 		padded = 1;
 	}
 	const std::string_view text = shown(name_of(f), _filename_force, _scratch);
 	write_decorated(f, /*symlink_target=*/false, text, f.quoted, start_col, padded);
 	if (f.stat_ok && S_ISLNK(f.st.st_mode)) {
 		if (f.has_link) {
-			std::fwrite(" -> ", 1, 4, stdout);
+			(void)out_write(" -> ", 4);
 			// `_scratch` is free again: the name it held was written a line ago.
 			// The target takes the same style and force set the name does -
 			// `'link' -> 'a b'` - and ls.c hands the target print the FILE's own
@@ -4024,11 +4028,11 @@ void lister::print_long_name(const fileinfo& f, std::size_t start_col) {
 			                start_col + padded + text.size() + 4, /*padded=*/0);
 			if (const char mark = type_indicator(_opts.marks, f.link_mode_ok, f.link_mode);
 			    mark != '\0')
-				std::fputc(mark, stdout);
+				(void)out_put(mark);
 		}
 	} else if (const char mark = type_indicator(_opts.marks, f.stat_ok, f.st.st_mode);
 	           mark != '\0') {
-		std::fputc(mark, stdout);
+		(void)out_put(mark);
 	}
 }
 
@@ -4049,7 +4053,7 @@ void lister::print_block(bool is_directory_listing) {
 		// is why `ls -lh` says `total 129M` over rows whose sizes add to rather less.
 		size_buffer sized;
 		const std::string_view text = human_size(_total_blocks, kStatBlockSize, _blocks, sized);
-		std::printf("total %.*s%c", static_cast<int>(text.size()), text.data(), _eol);
+		(void)out_printf("total %.*s%c", static_cast<int>(text.size()), text.data(), _eol);
 	}
 	if (_files.empty())
 		return;
@@ -4198,7 +4202,7 @@ void lister::list_directory(const tl::small_string& path, bool command_line) {
 		// characters and `-b`'s space stay out, also measured: `ls -Rb 'h d'`
 		// writes `h d:` raw.
 		const std::string_view label = shown(path, /*force=*/":", _scratch);
-		std::printf(_wrote_a_block ? "\n%.*s:\n" : "%.*s:\n",
+		(void)out_printf(_wrote_a_block ? "\n%.*s:\n" : "%.*s:\n",
 		            static_cast<int>(label.size()), label.data());
 		_wrote_a_block = true;
 	}
@@ -4315,7 +4319,9 @@ int lister::run(char** operands) {
 // stat, 0 otherwise. The distinction matters to a script: a 2 means the script
 // named something that is not there, and a 1 means the filesystem moved
 // underneath a command that was right.
-runtime::builtin_result builtin_ls(runtime::shell_state& state, char** argv) {
+runtime::builtin_result builtin_ls(runtime::shell_state& state, const runtime::builtin_context& ctx,
+                                   char** argv) {
+	const output_scope output{ctx};
 	// `parse_into` RATHER THAN `parse`, because two of the rows write through a
 	// SINK and a sink has to point at something that already exists (#219).
 	// `--ignore` and `--hide` may each be given any number of times, so the

@@ -442,6 +442,12 @@ private:
 	static constexpr int kLaneRefused = -1;
 	int run_pipeline_without_fork(const syntax::tree& t, syntax::node_index n,
 	                              tl::arena_array<char>* capture);
+	// The pipeline lane's streamed first stage (#433): a reader builtin run in
+	// the shell with fd 1 on `into`. Its status.
+	int run_streamed_stage(char** argv, int into);
+	// An unlinked scratch file at 10 or above, close-on-exec; -1, reported.
+	[[nodiscard]] int scratch_file();
+	void read_scratch_file(int fd, tl::arena_array<char>& out);
 	[[nodiscard]] bool stage_fits_lane(const syntax::tree& t, syntax::node_index stage, uint32_t i,
 	                                   uint32_t count) const;
 	int run_and_or(const syntax::tree& t, syntax::node_index n);
@@ -901,7 +907,11 @@ private:
 	[[nodiscard]] bool in_layer() const noexcept { return _state.layer_depth() != 0; }
 	// The innermost layer is one the body may fork out of (#331 phase 4).
 	[[nodiscard]] bool lazy_layer() const noexcept {
-		return !_layer_stack.empty() && _layer_stack.back()->lazy && _lazy_off == 0;
+		// Not a layer an extension builtin's call is running inside (#433):
+		// its frames are on this stack, and a fork's parent would go on
+		// running them.
+		return !_layer_stack.empty() && _layer_stack.back()->lazy && _lazy_off == 0 &&
+		       _state.layer_above_lazy_floor();
 	}
 	// What a lazily forked child's background writers still send down its
 	// pipe once the child is gone, appended where its output went when the

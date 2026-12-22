@@ -908,3 +908,54 @@ x=$(f; /bin/sh -c 'kill -s TERM $PPID' | cat; echo not printed); s=$?; echo "[$x
 x=$(/bin/sh -c 'kill -s TERM $PPID'; echo not printed); echo "after $?"
 === expect [status: -15]
 
+
+# ---- L. leshnici's builtins in a `$( )` (#433) ----
+#
+# Under `set -o leshnici` cat, head, tail and ls are lesh's own builtins and run
+# in the layer, writing through the builtin context into the capture; dash runs
+# the system's utilities in a fork. `command` keeps dash's refusal of the option
+# from ending the script.
+
+# L01: here-documents, here-strings and redirected stdin read by a builtin in
+# the layer; phase 4 (#433)
+--- L01
+command set -o leshnici 2>/dev/null
+printf 'one\ntwo\nthree\n' >f
+x=$(cat <<EOF
+h1
+h2
+EOF
+); echo "[$x]"
+x=$(head -n 1 <<EOF
+first
+second
+EOF
+); echo "[$x]"
+x=$(head -n 2 f); echo "[$x]"
+x=$(tail -n 1 f); echo "[$x]"
+x=$(cat - <f; echo end); echo "[$x]"
+x=$(head -n 1 <f); echo "[$x]"
+
+# L02: a builtin in a pipeline inside `$( )`, first stage and later; phase 4,5
+# (#433)
+--- L02
+command set -o leshnici 2>/dev/null
+printf 'one\ntwo\nthree\n' >f
+x=$(cat f | wc -l | tr -d ' '); echo "[$x]"
+x=$(echo piped | cat); echo "[$x]"
+x=$(cat f | head -n 2 | tail -n 1); echo "[$x]"
+i=0; while [ $i -lt 3000 ]; do echo line$i; i=$((i+1)); done >big
+x=$(cat big | tr l L | tail -n 1); echo "[$x]"
+x=$(cat big); echo ${#x}
+
+# L03: ls inside `$( )` sees no terminal: one name per line, no colour, no
+# columns; the working directory a body changes comes back; phase 4 (#433)
+--- L03
+command set -o leshnici 2>/dev/null
+mkdir d; : >d/a; : >d/b; : >d/c
+x=$(ls d); echo "[$x]"
+x=$(CLICOLOR=1 ls d); echo "[$x]"
+x=$(cd d && ls); echo "[$x]"
+x=$(ls d | wc -l | tr -d ' '); echo "[$x]"
+x=$(ls nosuch 2>/dev/null || echo failed); echo "[$x]"
+ls d >out; cat out

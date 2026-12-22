@@ -2,6 +2,7 @@
 #include "lua/runtime.h"
 #include "lua/sound.h"
 #include "leshtl/small_string.h"
+#include "runtime/abi.h"
 
 extern "C" {
 #include "lauxlib.h"
@@ -378,12 +379,22 @@ int read_formats(lua_State* L, std::FILE* f, int first) {
 // load.
 bool g_stdout_pending = false;
 
+// See stdout_route: the context whose writer stdout goes through, or null.
+const lesh_builtin_context* g_stdout_route = nullptr;
+
+// `length` bytes of `s` to `f`, stdout through the route when there is one.
+bool put_bytes(std::FILE* f, const char* s, std::size_t length) {
+	if (f == stdout && g_stdout_route != nullptr) [[unlikely]]
+		return g_stdout_route->write(g_stdout_route, 1, s, length) == 0;
+	return std::fwrite(s, 1, length, f) == length;
+}
+
 bool write_values(lua_State* L, std::FILE* f, int first) {
 	bool ok = true;
 	for (int i = first, top = lua_gettop(L); i <= top; ++i) {
 		std::size_t length = 0;
 		const char* const s = luaL_checklstring(L, i, &length);
-		ok = ok && std::fwrite(s, 1, length, f) == length;
+		ok = ok && put_bytes(f, s, length);
 	}
 	if (f == stdout)
 		g_stdout_pending = true;
@@ -405,11 +416,11 @@ int base_print(lua_State* L) {
 		if (s == nullptr)
 			return luaL_error(L, "'tostring' must return a string to 'print'");
 		if (i > 1)
-			std::fwrite("\t", 1, 1, stdout);
-		std::fwrite(s, 1, length, stdout);
+			(void)put_bytes(stdout, "\t", 1);
+		(void)put_bytes(stdout, s, length);
 		lua_pop(L, 1);
 	}
-	std::fwrite("\n", 1, 1, stdout);
+	(void)put_bytes(stdout, "\n", 1);
 	g_stdout_pending = true;
 	return 0;
 }
@@ -714,6 +725,12 @@ void open_package(lua_State* L, runtime& self, const char* path) {
 }
 
 } // namespace
+
+stdout_route::stdout_route(const lesh_builtin_context* to) noexcept : _outer(g_stdout_route) {
+	g_stdout_route = to;
+}
+
+stdout_route::~stdout_route() { g_stdout_route = _outer; }
 
 void flush_lua_stdout() noexcept {
 	if (!g_stdout_pending)

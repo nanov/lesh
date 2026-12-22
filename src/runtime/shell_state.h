@@ -1,6 +1,7 @@
 #pragma once
 
 #include "runtime/abi.h"
+#include "runtime/builtin_context.h"
 #include "substrate/unwind_canary.h"
 #include "runtime/command_hash.h"
 #include "runtime/cooperation.h"
@@ -67,6 +68,10 @@ namespace write_hooks {
 // TERM, COLORTERM and NO_COLOR (#377): a write bumps the terminal settings'
 // generation.
 [[nodiscard]] bool is_terminal_setting(std::string_view name) noexcept;
+// What the builtin context reads besides those three (#433): CLICOLOR,
+// CLICOLOR_FORCE, LANG, LC_ALL, LC_CTYPE, HOME, PWD and SHLVL. A write bumps
+// the context's generation, so the next builtin call refreshes it.
+[[nodiscard]] bool is_context_setting(std::string_view name) noexcept;
 // The UI's styling (#381 follow-up): every LESH_COLOR_<ROLE> and the four
 // LESH_<SCOPE>_CHROME. A write bumps the UI settings' generation, so the line
 // editor reads them again only when one of them moved.
@@ -82,7 +87,7 @@ namespace write_hooks {
 [[nodiscard]] bool prompt_partner(std::string_view name, std::string_view& partner) noexcept;
 // The one test set_variable makes of every name: true for each name of
 // editor_console::variable_named, is_count_variable, is_history_setting,
-// is_editor_setting, is_terminal_setting, special_tie, and OPTIND, PATH and
+// is_editor_setting, is_terminal_setting, is_context_setting, special_tie, and OPTIND, PATH and
 // FUNCNEST - and for no other.
 [[nodiscard]] bool has_write_hook(std::string_view name) noexcept;
 } // namespace write_hooks
@@ -1714,6 +1719,7 @@ public:
 	void enter_subshell(subshell_role role = subshell_role::detached) {
 		_signals.reset_for_subshell();
 		_trap_entry_status.reset();
+		note_context_change();
 		// A THIRD fact about the same event (#159, scoped by #160): whether this
 		// subshell manages the terminal.
 		//
@@ -1830,6 +1836,7 @@ public:
 	// not the other would silently make an interactive shell untrappable.
 	void set_interactive(bool v) noexcept {
 		_interactive = v;
+		note_context_change();
 		_signals.set_interactive(v);
 	}
 
@@ -1849,7 +1856,10 @@ public:
 	// and `enter_subshell` clears it for every child but a foreground `( )`, which
 	// is what scopes the handoff to foreground jobs. See the note there for why
 	// that one child is the exception and why a pipeline stage is not.
-	void set_tty_fd(int fd) noexcept { _tty_fd = fd; }
+	void set_tty_fd(int fd) noexcept {
+		_tty_fd = fd;
+		note_context_change();
+	}
 	[[nodiscard]] int tty_fd() const noexcept { return _tty_fd; }
 
 	// The shell's ends of the last `coproc`'s pipes, -1 when none is running:
@@ -1913,8 +1923,64 @@ public:
 	// process (#291), or null for stdout. Read through output_sink by the
 	// builtins that may run that way; set and cleared by the executor around
 	// exactly one of them.
-	void set_captured_output(lesh::tl::string* into) noexcept { _captured_output = into; }
+	void set_captured_output(lesh::tl::string* into) noexcept {
+		if (into != _captured_output) {
+			_captured_output = into;
+			note_context_change();
+		}
+	}
 	[[nodiscard]] lesh::tl::string* captured_output() const noexcept { return _captured_output; }
+
+	// --- the builtin context (#433) ----------------------------------------------
+	//
+	// WHAT EVERY EXTENSION BUILTIN IS HANDED (builtin_context.h): the kinds of
+	// its three streams and where its stdout goes, the terminal's size and
+	// colour, the shell's own facts. PREPARED HERE AND REFRESHED ON CHANGE, never
+	// built per call: everything that can move what it says bumps one
+	// generation - a capture set or cleared (set_captured_output), an fd 0-2
+	// redirection or its restore (the executor), a layer entered or left, a
+	// fork's child, an option, an emulation, a write of TERM, COLORTERM,
+	// NO_COLOR, CLICOLOR, CLICOLOR_FORCE, LANG, LC_ALL, LC_CTYPE, HOME, PWD or
+	// SHLVL (write_hooks::is_context_setting) - and a call refreshes only when
+	// the generation, or the line editor's resize count, moved since the last
+	// one. A builtin call with nothing changed costs two compares.
+	[[nodiscard]] const builtin_context& builtin_context_for_call() {
+		if (_context_built != _context_generation ||
+		    (_resize_counter != nullptr && *_resize_counter != _context_resizes)) [[unlikely]]
+			refresh_builtin_context();
+		return _builtin_context;
+	}
+	// One more change for the next call to see.
+	void note_context_change() noexcept { ++_context_generation; }
+	// A nested builtin's caller gets its own facts back (run_extension); the
+	// next call refreshes them.
+	void restore_builtin_context(const builtin_context& outer) noexcept {
+		_builtin_context = outer;
+		_context_built = 0;
+	}
+	// How many refreshes there have been: a caller that must know whether a
+	// nested builtin rebuilt the struct under it compares two of these.
+	[[nodiscard]] uint64_t builtin_context_refreshes() const noexcept { return _context_refreshes; }
+	// The line editor's SIGWINCH counter (#128's), installed by the session: a
+	// resize moves it, and the next call reads the new size. Null in a shell
+	// with no editor, where the size is the one read at the last refresh.
+	void set_resize_counter(const volatile sig_atomic_t* counter) noexcept {
+		_resize_counter = counter;
+		note_context_change();
+	}
+	// The shell's side of an extension builtin call that cannot be forked out of
+	// (#433): while one runs, a layer open at its start must not fork lazily -
+	// the call's own frames are on this stack, and the parent of such a fork
+	// would go on running them. What it does then runs unscoped in that layer
+	// (mark_unscoped), as Lua's own state always does. Returns the floor before.
+	[[nodiscard]] uint32_t raise_lazy_floor() noexcept {
+		const uint32_t before = _lazy_floor;
+		_lazy_floor = layer_depth();
+		return before;
+	}
+	void restore_lazy_floor(uint32_t before) noexcept { _lazy_floor = before; }
+	// Whether the innermost layer is above the floor, so it may fork lazily.
+	[[nodiscard]] bool layer_above_lazy_floor() const noexcept { return layer_depth() > _lazy_floor; }
 
 	// The keymap registry `bind` reaches, or null when there is no line editor
 	// (#118, #134). NON-OWNING and per-shell: the interactive wiring site owns
@@ -1952,6 +2018,7 @@ public:
 	// class in runtime/builtins.h.
 	void set_editor_console(editor_console* console) noexcept {
 		_editor_console = console;
+		note_context_change();
 	}
 	[[nodiscard]] editor_console* editor() const noexcept { return _editor_console; }
 
@@ -2630,6 +2697,19 @@ private:
 	bool _subshells_in_layer = true;
 	// See captured_output.
 	lesh::tl::string* _captured_output = nullptr;
+	// See builtin_context_for_call.
+	void refresh_builtin_context();
+	builtin_context _builtin_context{};
+	uint64_t _context_generation = 1;
+	uint64_t _context_built = 0;
+	uint64_t _context_refreshes = 0;
+	const volatile sig_atomic_t* _resize_counter = nullptr;
+	sig_atomic_t _context_resizes = 0;
+	// The terminal emulator, read from the environment once (it is the
+	// process's, not a variable's).
+	uint8_t _context_host = 0xFF;
+	// See raise_lazy_floor.
+	uint32_t _lazy_floor = 0;
 	// Non-owning; see set_binding_console. Null in every non-interactive shell,
 	// which is what makes `bind` say "no line editor" rather than pretend.
 	binding_console* _binding_console = nullptr;

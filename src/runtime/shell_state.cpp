@@ -176,6 +176,18 @@ bool is_terminal_setting(std::string_view name) noexcept {
 	return name == "TERM" || name == "COLORTERM" || name == "NO_COLOR";
 }
 
+bool is_context_setting(std::string_view name) noexcept {
+	switch (name.size()) {
+		case 3: return name == "PWD";
+		case 4: return name == "HOME" || name == "LANG";
+		case 5: return name == "SHLVL";
+		case 6: return name == "LC_ALL";
+		case 8: return name == "CLICOLOR" || name == "LC_CTYPE";
+		case 14: return name == "CLICOLOR_FORCE";
+		default: return false;
+	}
+}
+
 bool is_ui_setting(std::string_view name) noexcept {
 	constexpr std::string_view color = "LESH_COLOR_";
 	if (name.size() > color.size() && name.substr(0, color.size()) == color)
@@ -246,14 +258,17 @@ bool prompt_partner(std::string_view name, std::string_view& partner) noexcept {
 // #322 loop 0.3% (#367).
 [[gnu::always_inline]] bool has_write_hook(std::string_view name) noexcept {
 	switch (name.size()) {
-		case 3:  return name[0] == 'P' && name[1] == 'S' && name[2] >= '1' && name[2] <= '4';
+		case 3:
+			return name[0] == 'P' &&
+			       ((name[1] == 'S' && name[2] >= '1' && name[2] <= '4') ||
+			        (name[1] == 'W' && name[2] == 'D'));
 		case 4:
 			return name == "PATH" || name == "path" || name == "TERM" || name == "RPS1" ||
-			       name == "RPS2";
-		case 5:  return name == "FPATH" || name == "fpath";
+			       name == "RPS2" || name == "HOME" || name == "LANG";
+		case 5:  return name == "FPATH" || name == "fpath" || name == "SHLVL";
 		case 6:
 			return name == "OPTIND" || name == "BUFFER" || name == "CURSOR" ||
-			       name == "CDPATH" || name == "cdpath" || name == "PROMPT";
+			       name == "CDPATH" || name == "cdpath" || name == "PROMPT" || name == "LC_ALL";
 		case 7:
 			return name == "LBUFFER" || name == "RBUFFER" || name == "MANPATH" ||
 			       name == "manpath" || name == "PROMPT2" || name == "PROMPT3" ||
@@ -261,10 +276,11 @@ bool prompt_partner(std::string_view name, std::string_view& partner) noexcept {
 		case 8:
 			return name == "FUNCNEST" || name == "SAVEHIST" || name == "HISTSIZE" ||
 			       name == "MAILPATH" || name == "mailpath" || name == "NO_COLOR" ||
-			       name == "RPROMPT2";
+			       name == "RPROMPT2" || name == "CLICOLOR" || name == "LC_CTYPE";
 		case 9:  return name == "WORDCHARS" || name == "COLORTERM";
 		case 11: return name == "MODULE_PATH" || name == "module_path";
 		case 12: return name == "LESH_HISTDIR" || is_ui_setting(name);
+		case 14: return name == "CLICOLOR_FORCE" || (name[0] == 'L' && is_ui_setting(name));
 		// Past twelve bytes only the UI's settings are hooked: one byte read
 		// first, so a long name that is not one pays nothing more.
 		default: return name.size() > 12 && name[0] == 'L' && is_ui_setting(name);
@@ -281,6 +297,7 @@ using write_hooks::is_editor_setting;
 using write_hooks::is_history_setting;
 using write_hooks::is_terminal_setting;
 using write_hooks::is_ui_setting;
+using write_hooks::is_context_setting;
 
 } // namespace
 
@@ -1901,12 +1918,16 @@ bool shell_state::refuse_history_value(std::string_view name, std::string_view v
 }
 
 void shell_state::note_editor_setting(std::string_view name) noexcept {
-	if (is_editor_setting(name))
+	if (is_editor_setting(name)) {
 		++_editor_settings_generation;
-	else if (is_terminal_setting(name))
+	} else if (is_terminal_setting(name)) {
 		++_terminal_settings_generation;
-	else if (is_ui_setting(name))
+		note_context_change();
+	} else if (is_ui_setting(name)) {
 		++_ui_settings_generation;
+	} else if (is_context_setting(name)) {
+		note_context_change();
+	}
 }
 
 void shell_state::note_history_setting(std::string_view name,
@@ -4047,6 +4068,7 @@ uint32_t shell_state::binding_level(std::string_view name) const noexcept {
 bool shell_state::enter_layer(subshell_role role) {
 	if (_layers.size() >= kMaxLayerDepth)
 		return false;
+	note_context_change();
 	// Read before the reset below, and only when some trap has an action: the
 	// common case pays the any_handler scan it already paid.
 	const bool handlers = _signals.any_handler();
@@ -4089,6 +4111,7 @@ bool shell_state::enter_layer(subshell_role role) {
 
 shell_state::layer_exit shell_state::leave_layer() noexcept {
 	LESH_ASSERT(!_layers.empty());
+	note_context_change();
 	layer_frame& f = _layers.back();
 	// Calls still open inside the layer end first, so their `local`s are put
 	// back before the layer's copies of what they hid. The executor returns
@@ -4217,6 +4240,7 @@ bool shell_state::leave_layer_for(unscoped why) {
 void shell_state::forget_layers() noexcept {
 	if (_layers.empty())
 		return;
+	note_context_change();
 	// The layers' copies leave the undo list; the `local`s stay, in order, and
 	// each call's mark moves down past the copies that were below it.
 	if (!_shadowed.empty()) {
@@ -4267,6 +4291,7 @@ void shell_state::forget_layers() noexcept {
 
 void shell_state::become_layer_child() noexcept {
 	forget_layers();
+	note_context_change();
 	// enter_subshell's other facts; its trap reset the layer made already.
 	_cooperation = &noop_cooperation();
 	_in_subshell = true;
@@ -4543,6 +4568,7 @@ void shell_state::set_zsh_option(size_t row, bool on) noexcept {
 // the preset is lesh's, not zsh's bash = sh.
 void shell_state::install_emulation(emulation_mode mode) {
 	note_option_write();
+	note_context_change();
 	static const auto banghist = static_cast<size_t>(zsh_opt::row("banghist"));
 	static const auto bashrematch = static_cast<size_t>(zsh_opt::row("bashrematch"));
 	for (size_t row = 0; row < zsh_opt::kRowCount; ++row) {

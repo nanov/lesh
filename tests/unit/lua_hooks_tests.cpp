@@ -280,6 +280,53 @@ TEST_F(LuaBuiltins, OutputGoesThroughTheBuiltinsDescriptors) {
 	EXPECT_EQ(var("C"), "hi file");
 }
 
+// #433: A LUA COMMAND IN `$( )` RUNS IN THE LAYER. `print`, `io.write` and
+// `io.stdout:write` go to the capture through the builtin context, what it
+// does to the SHELL the layer puts back, and its own Lua state stays (#331
+// decision 2). The same answer as the forked lane, which still exists.
+TEST_F(LuaBuiltins, InASubstitutionItRunsInTheLayerAndWritesTheCapture) {
+	ASSERT_TRUE(run("lesh.builtin('two', function(argv)\n"
+	                "  print('p', argv[2]); io.write('w\\n'); io.stdout:write('s\\n')\n"
+	                "  lesh.var.LEAK = 'x'; lesh.cmd('echo cmd; cd /')\n"
+	                "  bumps = (bumps or 0) + 1\n"
+	                "  return 3\n"
+	                "end)"))
+		<< lua.last_error();
+	(void)executor.run_input("set -o leshnici");
+	const std::string here = var("PWD");
+	const uint64_t layered = executor.captured_in_layer();
+	const uint64_t forked = executor.forked_out_of_layer();
+	EXPECT_EQ(executor.run_input("A=$(two a; echo st=$?)"), 0);
+	EXPECT_EQ(var("A"), "p\ta\nw\ns\ncmd\nst=3");
+	EXPECT_EQ(var("LEAK"), "<unset>");
+	EXPECT_EQ(var("PWD"), here);
+	EXPECT_EQ(executor.captured_in_layer(), layered + 1);
+	EXPECT_EQ(executor.forked_out_of_layer(), forked);
+	EXPECT_TRUE(run("assert(bumps == 1, tostring(bumps))")) << lua.last_error();
+	// The forked lane: the same capture, the same nothing left behind.
+	shell.set_subshells_in_layer(false);
+	EXPECT_EQ(executor.run_input("B=$(two b; echo st=$?)"), 0);
+	shell.set_subshells_in_layer(true);
+	EXPECT_EQ(var("B"), "p\tb\nw\ns\ncmd\nst=3");
+	EXPECT_EQ(var("LEAK"), "<unset>");
+	EXPECT_EQ(var("PWD"), here);
+}
+
+TEST_F(LuaBuiltins, InSubshellReadsTheContext) {
+	ASSERT_TRUE(run("lesh.builtin('where', function() print(lesh.in_subshell()) end)")) << lua.last_error();
+	(void)executor.run_input("set -o leshnici");
+	const std::string out = dir.file("where");
+	(void)executor.run_input("where >'" + out + "'; (where) >>'" + out + "'; W=$(where)");
+	std::FILE* f = std::fopen(out.c_str(), "r");
+	ASSERT_NE(f, nullptr);
+	char got[64] = {};
+	const size_t n = std::fread(got, 1, sizeof got - 1, f);
+	std::fclose(f);
+	EXPECT_EQ(std::string(got, n), "false\ntrue\n");
+	EXPECT_EQ(var("W"), "true");
+	EXPECT_TRUE(run("assert(lesh.in_subshell() == false)")) << lua.last_error();
+}
+
 TEST_F(LuaBuiltins, OffUnlessLeshniciIsOn) {
 	ASSERT_TRUE(run("lesh.builtin('greet', function() return 0 end)")) << lua.last_error();
 	(void)executor.run_input("set +o leshnici");

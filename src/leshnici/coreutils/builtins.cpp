@@ -30,12 +30,14 @@ namespace {
 // matter; when this list is long enough for that to be false it wants a sorted
 // table and a binary search, not a rearrangement.
 constexpr std::array<runtime::extension_builtin, 6> kExtensionBuiltins = {{
-	{"cat", &coreutils::builtin_cat, &coreutils::usage_cat},
-	{"head", &coreutils::builtin_head, &coreutils::usage_head},
+	// The four coreutils are READERS (#433): they change nothing in the shell,
+	// so one may stream as a pipeline's first stage without a fork.
+	{"cat", &coreutils::builtin_cat, &coreutils::usage_cat, 1, nullptr, nullptr, true},
+	{"head", &coreutils::builtin_head, &coreutils::usage_head, 1, nullptr, nullptr, true},
 	// 2: GNU ls's LS_FAILURE for a write that failed (#233), where the other
 	// three exit 1.
-	{"ls", &coreutils::builtin_ls, &coreutils::usage_ls, 2},
-	{"tail", &coreutils::builtin_tail, &coreutils::usage_tail},
+	{"ls", &coreutils::builtin_ls, &coreutils::usage_ls, 2, nullptr, nullptr, true},
+	{"tail", &coreutils::builtin_tail, &coreutils::usage_tail, 1, nullptr, nullptr, true},
 	// zoxide's jump (#251). Not a coreutils clone, but an interactive builtin
 	// with the same visibility rule, so the same table.
 	{"z", &builtin_z, &usage_z},

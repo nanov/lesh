@@ -53,7 +53,7 @@ void usage_z(const args::sink& out) {
 	args::write_usage(out, "z", kZ);
 }
 
-runtime::builtin_result builtin_z(runtime::shell_state& state, char** argv) {
+runtime::builtin_result builtin_z(runtime::shell_state& state, const runtime::builtin_context& ctx, char** argv) {
 	std::size_t count = 0;
 	while (argv[count + 1] != nullptr)
 		++count;
@@ -98,7 +98,7 @@ runtime::builtin_result builtin_z(runtime::shell_state& state, char** argv) {
 	if (list) {
 		tl::small_string out;
 		directories->list({words.data(), words.size()}, out);
-		std::fwrite(out.data(), 1, out.size(), stdout);
+		(void)ctx.out(out.data(), out.size());
 		return {0};
 	}
 
@@ -123,7 +123,7 @@ void usage_zi(const args::sink& out) {
 	args::write_usage(out, "zi", std::span<const args::option>{});
 }
 
-runtime::builtin_result builtin_zi(runtime::shell_state& state, char** argv) {
+runtime::builtin_result builtin_zi(runtime::shell_state& state, const runtime::builtin_context&, char** argv) {
 	// zoxide's `__zoxide_zi`: every operand is a word of the initial query
 	// (`zoxide query --interactive -- "$@"`); a leading `--` only separates.
 	char** at = argv + 1;

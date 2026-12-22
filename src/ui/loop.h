@@ -319,6 +319,9 @@ public:
 
 	// The SIGWINCH counter. READ THIS BEFORE THE ioctl, never after.
 	[[nodiscard]] unsigned resize_count() const noexcept;
+	// The counter itself, for the shell's builtin context (#433): it re-reads
+	// the terminal size when this has moved since it last looked.
+	[[nodiscard]] const volatile sig_atomic_t* resize_counter() const noexcept { return &_resizes; }
 
 	// Consumes the wakeup byte and moves the pending signal numbers into `out`.
 	// SIGWINCH is NOT among them - it is the counter, and a queue of resizes

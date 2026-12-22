@@ -80,6 +80,24 @@ int cmd(lua_State* L) {
 	return 1;
 }
 
+// --- lesh.in_subshell (#433) -------------------------------------------------
+//
+// `in_subshell() -> boolean`: whether the code runs in a subshell - a `$( )` or
+// `( )` the shell runs in itself, or a forked child. Read off the running Lua
+// command's builtin context, or, outside one, off the shell's prepared
+// context: one field either way. A Lua command can tell `x=$(mycmd)` from
+// `mycmd` without a fork to tell it, because there is none.
+
+int in_subshell(lua_State* L) {
+	runtime& self = owner(L);
+	const callbacks* const calls = self.shell_callbacks();
+	const lesh_builtin_context* ctx = calls != nullptr ? calls->builtin_context() : nullptr;
+	if (ctx == nullptr)
+		ctx = &self.shell().builtin_context_for_call();
+	lua_pushboolean(L, ctx->in_subshell != 0);
+	return 1;
+}
+
 // --- lesh.reload (#277) -----------------------------------------------------
 //
 // Not a `lesh.api` verb either, for `lesh.cmd`'s reason: it runs a file, which
@@ -140,6 +158,9 @@ int lesh_index(lua_State* L) {
 	} else if (key == "reload") {
 		lua_pushlightuserdata(L, &self);
 		lua_pushcclosure(L, reload, 1);
+	} else if (key == "in_subshell") {
+		lua_pushlightuserdata(L, &self);
+		lua_pushcclosure(L, in_subshell, 1);
 	} else if (key == "api" || key == "opt" || key == "var" || key == "env" || key == "alias"
 	           || key == "keys" || key == "actions" || key == "keymaps" || key == "keymap"
 	           || key == "action" || key == "theme" || key == "run" || key == "on"

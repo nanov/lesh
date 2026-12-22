@@ -424,7 +424,9 @@ struct elide_ring {
 //
 // A SHORT READ ON ONE OPERAND DOES NOT STOP THE REST, exactly as in `cat`: the
 // status becomes 1 and the next operand is still written.
-runtime::builtin_result builtin_head(runtime::shell_state&, char** argv) {
+runtime::builtin_result builtin_head(runtime::shell_state&, const runtime::builtin_context& ctx,
+                                     char** argv) {
+	const output_scope output{ctx};
 	const auto parsed = args::parse(kHead, argv);
 	if (parsed.err)
 		return {runtime::report_option_error("head", parsed.err)};

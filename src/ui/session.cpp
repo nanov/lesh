@@ -995,6 +995,8 @@ session::session(runtime::shell_state& state, tl::buffer_pool& pool,
 	// console - open only while a `bind -x` function runs, so every other read
 	// of them in this shell is unset and every other write is "not editing".
 	_state.set_editor_console(&_loop.editor_console());
+	// The builtin context's terminal size follows SIGWINCH (#433).
+	_state.set_resize_counter(_signals.resize_counter());
 
 	_loop.attach_registry(context.actions());
 	// THE SHELL, AND WHAT IT KNOWS, AND THE TRIPWIRE, in one call (#201). All
@@ -1080,6 +1082,7 @@ session::~session() {
 	_state.set_prompt_console(nullptr);
 	// And the editor's, before the loop that owns it goes.
 	_state.set_editor_console(nullptr);
+	_state.set_resize_counter(nullptr);
 	_state.set_directory_console(nullptr);
 	// The history's goes back to the one it stood in front of.
 	if (_history_console.has_value())

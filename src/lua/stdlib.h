@@ -16,6 +16,7 @@
 // `package.loaders` gives.
 
 struct lua_State;
+struct lesh_builtin_context;
 
 namespace lesh::lua {
 
@@ -31,5 +32,21 @@ void open_libraries(lua_State* L, runtime& self, const char* path);
 // once, not at the next command that happens to flush. Nothing written,
 // nothing done.
 void flush_lua_stdout() noexcept;
+
+// WHERE A LUA COMMAND'S STDOUT GOES (#433). While a Lua builtin runs inside a
+// `$( )` the shell runs in itself, `print`, `io.write` and `io.stdout:write`
+// write through the builtin context's writer - into the capture - and not to
+// fd 1, which is still the shell's. Set for the length of the call and put
+// back after it; null (the default) is stdio's stdout.
+class stdout_route {
+public:
+	explicit stdout_route(const lesh_builtin_context* to) noexcept;
+	~stdout_route();
+	stdout_route(const stdout_route&) = delete;
+	stdout_route& operator=(const stdout_route&) = delete;
+
+private:
+	const lesh_builtin_context* _outer;
+};
 
 } // namespace lesh::lua
