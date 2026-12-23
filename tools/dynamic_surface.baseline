@@ -1,5 +1,5 @@
 # Release lesh's dynamic surface (tools/dynamic_surface.py). Moves down only.
-# Raised once by hand, 207 -> 209 (#406): `socket` and `connect`, for the
-# popup's save-under reading the screen back from Rex over its Unix socket.
+# 209 -> 10 (#435): libSystem's functions are bound on first call. A new import
+# fails here until its name is in src/lazy_libsystem.c's list.
 dylib /usr/lib/libSystem.B.dylib
-imports libSystem 209
+imports libSystem 10

@@ -5,8 +5,6 @@
 
 #if defined(__APPLE__)
 
-#include "../substrate/lazy_symbol.h"
-
 #include <dlfcn.h>
 #include <math.h>
 #include <pthread.h>
@@ -49,24 +47,18 @@ static struct {
 #define LESH_SHIM_FIELD(ret, name, args) ret(*name) args;
 	LESH_SHIM_TABLE(LESH_SHIM_FIELD)
 #undef LESH_SHIM_FIELD
-	lesh_dlsym_fn dlsym;
 } table;
 
 /* 0 not tried, 1 filled, -1 failed for good. Written once, on the shell's
  * thread, before any thread of sound's exists. */
 static int state;
 
-/* dlsym is found by substrate/lazy_symbol.c. */
-
 int lesh_shim_load(void) {
 	if (state != 0)
 		return state > 0;
 	state = -1;
-	table.dlsym = lesh_find_dlsym();
-	if (table.dlsym == NULL)
-		return 0;
 #define LESH_SHIM_RESOLVE(ret, name, args)                                                         \
-	table.name = (ret(*) args)table.dlsym(RTLD_DEFAULT, #name);                                     \
+	table.name = (ret(*) args)dlsym(RTLD_DEFAULT, #name);                                     \
 	if (table.name == NULL)                                                                        \
 		return 0;
 	LESH_SHIM_TABLE(LESH_SHIM_RESOLVE)
@@ -77,7 +69,7 @@ int lesh_shim_load(void) {
 
 /* --- the wrappers ---------------------------------------------------------- */
 
-void* lesh_shim_dlsym(void* handle, const char* name) { return table.dlsym(handle, name); }
+void* lesh_shim_dlsym(void* handle, const char* name) { return dlsym(handle, name); }
 void* lesh_shim_dlopen(const char* path, int mode) { return table.dlopen(path, mode); }
 int lesh_shim_dlclose(void* handle) { return table.dlclose(handle); }
 int lesh_shim_pthread_create(pthread_t* t, const pthread_attr_t* a, void* (*f)(void*), void* arg) {

@@ -1082,3 +1082,41 @@ The Lua heap keeps the memory win of the startup profile: a reload peaks at
 bench runs 5.6% more than lj_alloc and 12% more than mimalloc, within the
 noise of its own timings. The shell side is the system build plus the hook's
 144 bytes.
+
+## Lazy libSystem (#435)
+
+dyld binds every function a binary names before `main` runs, called or not, at
+about 47k instructions each: libSystem re-exports some forty libraries, and
+dyld asks them in turn. The release lesh named 209 and `lesh -c true` calls
+about 25. Binding was 9.8 of its 21.1 M instructions; everything `main` does
+was 0.6 M.
+
+`src/lazy_libsystem.c` defines those functions inside the binary, as stubs. A
+stub jumps through a slot in zero-filled memory. An empty slot is filled with
+`dlsym(RTLD_NEXT, name)`, and the call goes on with its arguments and `errno` as
+they were. The linker prefers an object file's definition to a dylib's, so no
+caller changes, and LuaJIT and FlatBuffers are covered too. A filled stub is the
+linker's own stub plus one untaken branch. `dlsym` costs about 18k instructions,
+less than half of the bind, so functions every run calls are in the list too.
+
+- **What stays imported:** data (`environ`, the three `FILE*`s, the stack
+  guard, ...), `dlsym` and `__error`. `dlsym` replaces #416's walk through
+  libdyld's export trie. The whole shell depends on the lookup now, not only
+  sound, so it uses the public call.
+- **Signal handlers and forked children do not call `dlsym`.** What they call
+  is filled ahead of them: resolving `fork` also fills the child's way to its
+  exec, `sigaction` what `die_of_sigpipe` calls, and `tcgetattr` or `pipe` what
+  the prompt's handlers call. Filling in the parent also keeps each forked
+  child from repeating the lookup in its own copy.
+- **A name libSystem lacks** used to fail the launch and now fails the first
+  call, with a message. `LazyLibsystem.EveryNameIsInLibSystem` looks up the
+  whole list.
+- **Release on arm64 macOS only.** Debug keeps dyld's binding because the
+  sanitizers interpose it. The release `lesh_tests` carries the stubs, so that
+  run covers them.
+- **A new import** fails `tools/dynamic_surface.py` until its name is added to
+  the list.
+
+Rejected: linking libSystem's sub-libraries directly. It saves about as much,
+but the binary would name private dylibs, and a symbol Apple moves between them
+would stop lesh from launching.

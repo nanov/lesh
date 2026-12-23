@@ -954,6 +954,16 @@ endif()
 # left for libc++abi either. The release binary links only libSystem.
 target_link_options(lesh PRIVATE $<$<NOT:$<CONFIG:Debug>>:-nostdlib++;-Wno-unused-command-line-argument>)
 target_sources(lesh PRIVATE $<$<NOT:$<CONFIG:Debug>>:src/flatbuffers_operators.cpp>)
+# LIBSYSTEM BOUND ON FIRST CALL (#435, ADR-0019 "Lazy libSystem"): dyld binds
+# every import at launch, called or not, and that was half of `lesh -c true`.
+# Release only, as Debug's sanitizers interpose the binds. Never LTO: the file
+# is assembly that defines libc's names. lesh_tests carries it too, so the
+# release test run covers it.
+set_source_files_properties(src/lazy_libsystem.c PROPERTIES
+	COMPILE_OPTIONS "-fno-lto;-fno-builtin;-fno-stack-protector")
+if(APPLE)
+	target_sources(lesh PRIVATE $<$<CONFIG:Release>:src/lazy_libsystem.c>)
+endif()
 # `lesh --version` says which build this is.
 target_compile_definitions(lesh PRIVATE LESH_BUILD_TYPE="${CMAKE_BUILD_TYPE}")
 
@@ -1013,6 +1023,7 @@ add_executable(lesh_tests
 	tests/unit/leshnici_git_tests.cpp
 	tests/unit/leshnici_git_cache_tests.cpp
 	tests/unit/leshtl_tests.cpp
+	tests/unit/lazy_libsystem_tests.cpp
 	tests/unit/banner_tests.cpp
 	tests/unit/ui_prompt_tests.cpp
 	tests/unit/ui_prompt_zsh_tests.cpp
@@ -1093,6 +1104,10 @@ add_executable(lesh_tests
 # `gtest`, not `gtest_main`: tests/unit/test_main.cpp is gtest_main plus the
 # listener that fails a case which leaves the working directory moved (#257).
 target_link_libraries(lesh_tests PRIVATE lesh_leshnici gtest)
+if(APPLE)
+	target_sources(lesh_tests PRIVATE $<$<CONFIG:Release>:src/lazy_libsystem.c>)
+	target_compile_definitions(lesh_tests PRIVATE $<$<CONFIG:Release>:LESH_LAZY_TABLE>)
+endif()
 # The Lua headers, for LuaUnwind (#361): its cases are lua_CFunctions of their own.
 target_link_libraries(lesh_tests PRIVATE lesh_luajit)
 # The grapheme tests read the vendored UCD conformance file rather than a

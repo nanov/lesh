@@ -12,9 +12,7 @@
  * So on macOS every file of the sound target is compiled with this header
  * forced in first (`-include`), and these names become lesh_shim_* wrappers
  * (libc_shim.c). The threading, dlopen and stdio wrappers call through one
- * table of pointers, which `lesh_shim_load` fills with `dlsym` - itself found
- * without being imported, by reading libdyld's export trie from the image the
- * already-imported `_NSGetExecutablePath` lives in. The math wrappers are
+ * table of pointers, which `lesh_shim_load` fills with `dlsym`. The math wrappers are
  * computed from `pow` and `exp`, which lesh imports anyway.
  *
  * `lesh_shim_load` runs once, on the shell's thread, before anything else in

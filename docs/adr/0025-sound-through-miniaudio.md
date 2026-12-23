@@ -115,10 +115,9 @@ to wrappers (`libc_shim.c`):
 
 - Threads, dlopen and stdio go through one table that `detect()` fills, once,
   on the shell's thread, before anything touches miniaudio. It is filled with
-  `dlsym(RTLD_DEFAULT, ...)`; `dlsym` itself is found without importing it, by
-  reading the export trie of libdyld, the image `_NSGetExecutablePath` (which
-  lesh imports for its own path) lives in. If that fails, sound is
-  unavailable, as with no device.
+  `dlsym(RTLD_DEFAULT, ...)`. If that fails, sound is unavailable, as with no
+  device. (`dlsym` was first found by reading libdyld's export trie, so as not
+  to import it. Since #435 lesh imports it: ADR-0019, "Lazy libSystem".)
 - The math is computed from `pow` and `exp`, which lesh imports anyway, in
   wrappers kept out of line so that LTO cannot fold `pow(2, x)` back into
   `exp2` or `pow(10, x)` into `__exp10`.
