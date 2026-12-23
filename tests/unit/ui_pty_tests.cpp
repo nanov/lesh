@@ -4926,26 +4926,30 @@ TEST(UiPty, ColourVariablesWrittenInTheSessionTurnColourOffAndBackOn) {
 		ASSERT_TRUE(shell.wait_for(kPrompt, ++prompts)) << shell.seen();
 	};
 	// How many runnable pens one typed-and-run `echo` line put on the wire.
-	const auto pens_for = [&shell, &prompts](int n) -> std::size_t {
+	// `coloured` waits for the pen before the Enter: a line accepted before the
+	// highlighter has answered goes to the scrollback as it was painted.
+	const auto pens_for = [&shell, &prompts](int n, bool coloured) -> std::size_t {
 		const std::size_t before = shell.count_of(kRunnable);
 		const std::string typed = "echo $((" + std::to_string(n) + "))r";
 		shell.type(typed);
 		EXPECT_TRUE(shell.wait_for_uncoloured(typed)) << shell.seen();
+		if (coloured)
+			EXPECT_TRUE(shell.wait_for(kRunnable, before + 1)) << shell.seen();
 		shell.type("\r");
 		EXPECT_TRUE(shell.wait_for(std::to_string(n) + "r")) << shell.seen();
 		EXPECT_TRUE(shell.wait_for(kPrompt, ++prompts)) << shell.seen();
 		return shell.count_of(kRunnable) - before;
 	};
 
-	EXPECT_GT(pens_for(41), 0u) << "colour at startup" << shell.seen();
+	EXPECT_GT(pens_for(41, true), 0u) << "colour at startup" << shell.seen();
 	run("export NO_COLOR=1");
-	EXPECT_EQ(pens_for(42), 0u) << "NO_COLOR set: monochrome" << shell.seen();
+	EXPECT_EQ(pens_for(42, false), 0u) << "NO_COLOR set: monochrome" << shell.seen();
 	run("unset NO_COLOR");
-	EXPECT_GT(pens_for(43), 0u) << "NO_COLOR unset: colour again" << shell.seen();
+	EXPECT_GT(pens_for(43, true), 0u) << "NO_COLOR unset: colour again" << shell.seen();
 	run("TERM=dumb");
-	EXPECT_EQ(pens_for(44), 0u) << "a dumb terminal: monochrome" << shell.seen();
+	EXPECT_EQ(pens_for(44, false), 0u) << "a dumb terminal: monochrome" << shell.seen();
 	run("TERM=xterm-256color");
-	EXPECT_GT(pens_for(45), 0u) << "TERM back: colour again" << shell.seen();
+	EXPECT_GT(pens_for(45, true), 0u) << "TERM back: colour again" << shell.seen();
 }
 
 TEST(UiPty, ClearScreenClearsAndRepaintsThePromptAndTheLine) {
