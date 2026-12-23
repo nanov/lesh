@@ -86,6 +86,15 @@ inline constexpr std::uint64_t kDefaultBlockWarnMs = 100;
 // it completed.
 inline constexpr std::string_view kResumeAction = "lua_resume";
 
+// What `binding_host::write_clipboard` did (#410): written, or why not.
+// `lesh.term.clipboard` returns `false` and a word for each of the last three.
+enum class clipboard_outcome : std::uint8_t {
+	written,
+	no_terminal,   // a script, `lesh -c`, no tty, or the write failed
+	too_large,     // over `ui::kClipboardLimit`
+	not_supported, // the terminal said no (`ui::clipboard_refused`)
+};
+
 // What the host needs from the editor side it runs on.
 class binding_host {
 public:
@@ -116,11 +125,10 @@ public:
 		return false;
 	}
 	// `lesh.term.clipboard`: OSC 52 with `text` for the system clipboard,
-	// where `write_osc` would put it. False when nothing was written: no
-	// terminal, too long, or a terminal that refuses (ui/clipboard.h).
-	virtual bool write_clipboard(std::string_view text) {
+	// where `write_osc` would put it. Anything but `written` wrote nothing.
+	virtual clipboard_outcome write_clipboard(std::string_view text) {
 		(void)text;
-		return false;
+		return clipboard_outcome::no_terminal;
 	}
 	// A `lesh.on` subscription was made (`seq` is its place in the order), so
 	// the host can deliver what already happened (`term_caps`) or turn on what

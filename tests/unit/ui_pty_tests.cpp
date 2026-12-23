@@ -7993,7 +7993,9 @@ TEST(UiPty, TheClipboardIsOsc52FramedAtThePromptAndAtOnceFromACommand) {
 	home.write_config("init.lua",
 	                  "lesh.builtin('copy', function(argv)\n"
 	                  "  local text = argv[2] == 'big' and string.rep('x', 75001) or argv[2]\n"
-	                  "  return lesh.term.clipboard(text) and 0 or 1\n"
+	                  "  local ok, why = lesh.term.clipboard(text)\n"
+	                  "  if not ok then lesh.var.WHY = why end\n"
+	                  "  return ok and 0 or 1\n"
 	                  "end)\n"
 	                  "lesh.on('precmd', function() lesh.term.clipboard('from precmd') end)\n"
 	                  "lesh.on('focus', function() lesh.term.clipboard('at the prompt') end)\n");
@@ -8008,8 +8010,8 @@ TEST(UiPty, TheClipboardIsOsc52FramedAtThePromptAndAtOnceFromACommand) {
 	const std::size_t copied = wire.find("\x1b]52;c;aGVsbG8=\x1b\\");
 	ASSERT_NE(copied, std::string::npos) << wire;
 	EXPECT_LT(copied, wire.find("status=0")) << "written before the command went on: " << wire;
-	shell.type("copy big; echo status=$?\r");
-	ASSERT_TRUE(shell.wait_for("status=1")) << "over the cap: " << shell.seen();
+	shell.type("copy big; echo status=$? \"why=$WHY\"\r");
+	ASSERT_TRUE(shell.wait_for("status=1 why=too large")) << "over the cap: " << shell.seen();
 	EXPECT_EQ(shell.count_of("eHh4eHh4eHh4eHh4"), 0u) << "nothing of it written";
 	// From a handler at the prompt: with the frame its run asked for.
 	ASSERT_TRUE(shell.wait_for(kPrompt, 3)) << shell.seen();

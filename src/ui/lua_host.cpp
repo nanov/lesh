@@ -160,9 +160,14 @@ bool event_loop::write_osc(std::uint32_t n, std::string_view text) {
 	return write_all(_fds.output, now);
 }
 
-bool event_loop::write_clipboard(std::string_view text) {
-	if (_fds.output < 0 || _exiting || text.size() > kClipboardLimit || clipboard_refused(_caps))
-		return false;
+lua::clipboard_outcome event_loop::write_clipboard(std::string_view text) {
+	using outcome = lua::clipboard_outcome;
+	if (_fds.output < 0 || _exiting)
+		return outcome::no_terminal;
+	if (text.size() > kClipboardLimit)
+		return outcome::too_large;
+	if (clipboard_refused(_caps))
+		return outcome::not_supported;
 	// Where an osc goes (`write_osc`): with the next frame at the prompt, at
 	// once otherwise. Encoded straight into that one buffer.
 	const bool framed = _phase == phase::editing;
@@ -173,9 +178,9 @@ bool event_loop::write_clipboard(std::string_view text) {
 	encode_osc52(text, into.data() + at);
 	if (framed) {
 		_needs_render = true;
-		return true;
+		return outcome::written;
 	}
-	return write_all(_fds.output, now);
+	return write_all(_fds.output, now) ? outcome::written : outcome::no_terminal;
 }
 
 bool event_loop::interrupt_lua_runs() {

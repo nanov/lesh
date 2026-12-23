@@ -824,7 +824,7 @@ changes what is shown (#411):
 |---|---|---|---|---|
 | `caps` | `lesh.term.caps.FIELD -> string \| boolean` | none: no allocation per read | raises on a write, and on a name that is not a field | available |
 | `osc` | `lesh.term.osc(n, text) -> boolean` | one append to the next frame | raises when `n` is not an integer from 0 to 2^32-1, when `text` is not a string, or when `text` holds a C0 control, DEL, a C1 control (U+0080 to U+009F) or a byte that is not valid UTF-8 | available |
-| `clipboard` | `lesh.term.clipboard(text) -> boolean` | one append to the next frame, base64 in place | raises when `text` is not a string | available |
+| `clipboard` | `lesh.term.clipboard(text) -> true \| false, reason` | one append to the next frame, base64 in place; a refusal allocates nothing | raises when `text` is not a string | available |
 
 `lesh.term.caps` is the answer to the probe described under "What lesh asks"
 above. It is not a table. It is a view of the line editor's own record, so a
@@ -864,12 +864,17 @@ and `false` when there is no terminal: in a script, `lesh -c` and `lesh
 `lesh.term.clipboard(text)` puts `text` on the system clipboard through the
 terminal: `ESC ] 52 ; c ; base64(text) ESC \`, written where `osc` writes. It
 works over ssh, as long as the terminal allows OSC 52. Any bytes are allowed;
-base64 carries them. It returns `false`, and writes nothing, when there is no
-terminal, when `text` is longer than 75,000 bytes (100,000 once encoded, about
-what xterm and tmux keep), or when the terminal's DA1 left out attribute 52 and
-it is not kitty, iTerm2, WezTerm, Ghostty or Rex, which take OSC 52 without
-saying so. Before the terminal answers it tries: a terminal that does not
-know OSC 52 ignores it. Reading the clipboard back is not supported.
+base64 carries them. It returns `true` when the text was written or queued.
+Otherwise it writes nothing and returns `false` and the reason:
+
+| Reason | When |
+|---|---|
+| `"no terminal"` | a script, `lesh -c`, `lesh --check`, or the write to the terminal failed |
+| `"too large"` | `text` is longer than 75,000 bytes (100,000 once encoded, about what xterm and tmux keep) |
+| `"not supported"` | the terminal's DA1 left out attribute 52, and it is not kitty, iTerm2, WezTerm, Ghostty or Rex, which take OSC 52 without saying so |
+
+Before the terminal answers it tries: a terminal that does not know OSC 52
+ignores it. Reading the clipboard back is not supported.
 
 Three events go with it (see `lesh.on`). `term_caps` runs once, when DA1 closes
 the probe; a handler subscribed after that runs at the next turn of the prompt,
@@ -899,6 +904,8 @@ lesh.on('focus', function(ev)
 end)
 lesh.term.osc(9, 'build finished')   -- a notification, where the terminal shows them
 lesh.term.clipboard(lesh.var.PWD)    -- copy the directory
+local ok, why = lesh.term.clipboard(big)
+if not ok then print('not copied: ' .. why) end
 ```
 
 ## `lesh.sound` — simple tones

@@ -75,11 +75,15 @@ public:
 		subscribed.emplace_back(event, seq);
 	}
 	std::vector<std::string> copied;
-	bool write_clipboard(std::string_view text) override {
+	// What the loop would answer short of writing, when not `written`.
+	lesh::lua::clipboard_outcome refusal = lesh::lua::clipboard_outcome::written;
+	lesh::lua::clipboard_outcome write_clipboard(std::string_view text) override {
 		if (!has_terminal)
-			return false;
+			return lesh::lua::clipboard_outcome::no_terminal;
+		if (refusal != lesh::lua::clipboard_outcome::written)
+			return refusal;
 		copied.emplace_back(text);
-		return true;
+		return lesh::lua::clipboard_outcome::written;
 	}
 };
 
@@ -389,12 +393,49 @@ TEST_F(LuaTerm, ClipboardRefusesAnythingButAString) {
 	EXPECT_TRUE(host.copied.empty());
 }
 
-TEST_F(LuaTerm, ClipboardWithNoTerminalIsFalse) {
+TEST_F(LuaTerm, ClipboardWithNoTerminalIsFalseAndSaysSo) {
 	host.has_terminal = false;
-	ASSERT_TRUE(run("assert(lesh.term.clipboard('x') == false)")) << lua.last_error();
+	const char* const check = R"(
+		local ok, why = lesh.term.clipboard('x')
+		assert(ok == false and why == 'no terminal', tostring(why))
+	)";
+	ASSERT_TRUE(run(check)) << lua.last_error();
 	lua.attach_editor(&context_of(s).actions(), nullptr);
-	ASSERT_TRUE(run("assert(lesh.term.clipboard('x') == false)")) << lua.last_error();
+	ASSERT_TRUE(run(check)) << lua.last_error();
 	EXPECT_TRUE(host.copied.empty());
+}
+
+// The owner's decision on #410: a reason as the second value, one per refusal.
+TEST_F(LuaTerm, ClipboardRefusedSaysWhyAndWrittenSaysNothingMore) {
+	ASSERT_TRUE(run(R"(assert(select('#', lesh.term.clipboard('x')) == 1))")) << lua.last_error();
+	host.refusal = lesh::lua::clipboard_outcome::too_large;
+	ASSERT_TRUE(run(R"(
+		local ok, why = lesh.term.clipboard('x')
+		assert(ok == false and why == 'too large', tostring(why))
+	)")) << lua.last_error();
+	host.refusal = lesh::lua::clipboard_outcome::not_supported;
+	ASSERT_TRUE(run(R"(
+		local ok, why = lesh.term.clipboard('x')
+		assert(ok == false and why == 'not supported', tostring(why))
+	)")) << lua.last_error();
+	ASSERT_EQ(host.copied.size(), 1u);
+}
+
+TEST_F(LuaTerm, AClipboardRefusalAllocatesNothing) {
+	host.refusal = lesh::lua::clipboard_outcome::too_large;
+	ASSERT_TRUE(run(R"(
+		local copy = lesh.term.clipboard
+		copy('x')
+		collectgarbage('collect')
+		collectgarbage('stop')
+		local before = collectgarbage('count')
+		local last
+		for i = 1, 1000 do local _, why = copy('x'); last = why end
+		local grew = collectgarbage('count') - before
+		collectgarbage('restart')
+		assert(last == 'too large', tostring(last))
+		assert(grew == 0, 'grew by ' .. grew .. ' KB')
+	)")) << lua.last_error();
 }
 
 // --- focus ----------------------------------------------------------------------
