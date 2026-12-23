@@ -1265,6 +1265,47 @@ TEST_F(LuaTerminal, TheSignalSettingsDefaultAndWrite) {
 	lua.attach_terminal(nullptr);
 }
 
+TEST_F(LuaTerminal, NotifyIsSecondsTrueTenAndOffByDefault) {
+	EXPECT_EQ(lesh::lua::terminal_settings{}.notify_ms, 0u);
+	lesh::lua::terminal_settings settings;
+	lua.attach_terminal(&settings);
+	ASSERT_TRUE(run("assert(lesh.terminal.notify == false)\n"
+	                "lesh.terminal{ notify = 10 }\n"
+	                "assert(lesh.terminal.notify == 10)"))
+		<< lua.last_error();
+	EXPECT_EQ(settings.notify_ms, 10'000u);
+	ASSERT_TRUE(run("lesh.terminal.notify = 2.5")) << lua.last_error();
+	EXPECT_EQ(settings.notify_ms, 2'500u);
+	ASSERT_TRUE(run("lesh.terminal.notify = false")) << lua.last_error();
+	EXPECT_EQ(settings.notify_ms, 0u);
+	ASSERT_TRUE(run("lesh.terminal{ notify = true }\nassert(lesh.terminal.notify == 10)"))
+		<< lua.last_error();
+	EXPECT_EQ(settings.notify_ms, lesh::lua::kNotifyDefaultMs);
+	ASSERT_TRUE(run("lesh.terminal.notify = nil\nassert(lesh.terminal.notify == false)"))
+		<< lua.last_error();
+	ASSERT_TRUE(run("lesh.terminal.notify = 0")) << lua.last_error();
+	EXPECT_EQ(settings.notify_ms, 0u);
+
+	settings.notify_ms = 7'000;
+	EXPECT_FALSE(run("lesh.terminal{ notify = -1, cursor = true }"));
+	EXPECT_NE(lua.last_error().find(
+				  "lesh.terminal: notify: expected a number of seconds from 0 to 4294967, true or "
+				  "false, not -1"),
+	          std::string::npos)
+		<< lua.last_error();
+	EXPECT_FALSE(settings.cursor);
+	EXPECT_FALSE(run("lesh.terminal.notify = '10'"));
+	EXPECT_NE(lua.last_error().find("notify: expected a number of seconds"), std::string::npos)
+		<< lua.last_error();
+	EXPECT_FALSE(run("lesh.terminal.notify = 1/0"));
+	EXPECT_FALSE(run("lesh.terminal.notify = 0/0"));
+	EXPECT_EQ(settings.notify_ms, 7'000u);
+	EXPECT_FALSE(run("lesh.terminal{ notfy = 1 }"));
+	EXPECT_NE(lua.last_error().find("(did you mean 'notify'?)"), std::string::npos)
+		<< lua.last_error();
+	lua.attach_terminal(nullptr);
+}
+
 TEST_F(LuaTerminal, ABadNameOrValueRaisesAndAppliesNothing) {
 	lesh::lua::terminal_settings settings;
 	lua.attach_terminal(&settings);

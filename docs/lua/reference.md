@@ -770,9 +770,9 @@ cursor is a function. A warm Tab on the example costs about 200 to 270 ns.
 
 | Name | Signature | Cost | Errors | Status |
 |---|---|---|---|---|
-| table form | `lesh.terminal{ NAME = bool, ... }` | config, one crossing | raises for an unknown name (with did-you-mean) or a value that is not a boolean, naming the key; nothing applies unless every entry checks | available |
-| write | `lesh.terminal.NAME = bool` | config, one crossing | as the table form; assigning nil raises | available |
-| read | `lesh.terminal.NAME -> bool` | config | raises for an unknown name | available |
+| table form | `lesh.terminal{ NAME = bool, ... }` | config, one crossing | raises for an unknown name (with did-you-mean) or a value that is not a boolean (for `notify`: not a number of seconds from 0 to 4294967 or a boolean), naming the key; nothing applies unless every entry checks | available |
+| write | `lesh.terminal.NAME = bool` | config, one crossing | as the table form; assigning nil raises, except to `notify`, where nil is off | available |
+| read | `lesh.terminal.NAME -> bool` | config | raises for an unknown name; `notify` reads its seconds, or `false` when off | available |
 
 The sequences Ghostty's zsh integration writes, written by the line editor
 itself (#405). Ghostty, Rex and Nex (which embed libghostty), kitty and WezTerm
@@ -790,12 +790,23 @@ prompt.
 | `title` | `true` | OSC 2: at the prompt, the directory as zsh's `%(4~\|…/%3~\|%~)` writes it; while a command runs, its command line. |
 | `cursor` | `false` | DECSCUSR: a bar in emacs mode and vi insert mode, a block in vi command and visual mode, and the terminal's own shape (`CSI 0 q`) before a command runs and when the shell exits. Off by default because it overrides the cursor the terminal's own settings choose; a vi user turns it on. |
 | `steady` | `false` | With `cursor`, the steady shapes instead of the blinking ones. |
-| `status` | `true` | Rex only (`REX_SERVER` set): Rex's program status, OSC 7501 (`state=...:app=lesh[:msg=BASE64]`). `idle` at the prompt, `working` with the command line as `msg` while a command runs, and `error` with `msg` = the command line and ` (exit N)` before the prompt that follows a failed command. Exit status 130 (Ctrl-C) counts as idle. A blank line does not send `idle` again. When the user ends the shell (`exit`, Ctrl-D) lesh sends `state=clear`. A hangup sends nothing. Rex shows the state in its tab headers and session picker. |
+| `status` | `true` | Rex only (`REX_SERVER` set): Rex's program status, OSC 7501 (`state=...:id=lesh:app=lesh[:msg=BASE64]`). Every record names lesh's own id, so a program in the pane that reports to the root record keeps its own. `idle` at the prompt, `working` with the command line as `msg` while a command runs, and `error` with `msg` = the command line and ` (exit N)` before the prompt that follows a failed command. Exit status 130 (Ctrl-C) counts as idle. A blank line does not send `idle` again. When the user ends the shell (`exit`, Ctrl-D) lesh sends `state=clear:id=lesh`, which removes lesh's record and no other. A hangup sends nothing. Rex shows the state in its tab headers and session picker. |
 | `resume` | `true` | OSC 7577 program resume, only when `OSC7577_TOKEN` is set and well formed (22 to 64 of `A-Za-z0-9_-`): `pid`, `time`, `argv` (lesh's own absolute path) and `cwd`, signed with `mac` = SHA-256 of the report, `:` and the token. The token itself is never written. Sent at the first prompt and at every prompt after a command, so a restored pane starts lesh in the directory it was in. `clear=1` when the user ends the shell, nothing on a hangup. |
+| `notify` | `false` | A desktop notification at the prompt after a command that ran at least this many seconds: `lesh.terminal{ notify = 10 }`. `true` is 10 seconds; `false`, `0` or nil turn it off. Fractions work (`2.5`). The title is the command line, cleaned and cut to 256 bytes as `lesh.term.notify` does; the body is `finished in Ns`, or `failed (exit N) after Ns` for a non-zero status, in whole seconds. Never after a command that ended with 130 (Ctrl-C), never for a blank line. The time is the one the prompt's `duration` module shows. kitty gets OSC 99 with `o=unfocused` and decides for itself whether its window is focused. Ghostty, Rex, WezTerm (OSC 777) and iTerm2 (OSC 9) get theirs only when the terminal's last focus report before the command started said it was unfocused: while `notify` is on, focus reporting (mode 1004) is on while you edit on those terminals, and off while a command runs, as for a `focus` handler. Other terminals get nothing, and no mode 1004. |
 | `progress` | `false` | OSC 9;4, Ghostty and Rex only: `9;4;3` (busy) after Enter, `9;4;0` before the next prompt. Off by default because the terminal then draws a bar for every command. Other terminals get nothing, because to one that reads only iTerm2's OSC 9 the bytes would show as a notification. |
 
 Control bytes in a directory name, a command line or the host name are dropped
 before they are written, so text from outside cannot end a sequence early.
+
+What `notify` cannot see. A terminal reports focus changes only while mode
+1004 is on, and lesh turns it off before every command so the command gets the
+terminal as it expects it. A focus change during the command is therefore not
+seen: leave the window after starting a long command and Ghostty, Rex, WezTerm
+and iTerm2 get no notification; start it while away and come back before it
+ends, and they get one anyway. Until the terminal sends its first report lesh
+counts the window as focused, so a terminal that never answers mode 1004, or
+that says it has none, gets no notification. kitty has none of these limits,
+because it decides at the moment the notification arrives.
 
 Two more things happen on such a terminal with no setting, because neither
 changes what is shown (#411):

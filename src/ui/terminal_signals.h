@@ -5,12 +5,15 @@
 // The loop decides when and on which host (ui/loop_signals.cpp); this file
 // decides what, and appends to a buffer the loop was going to write anyway.
 //
-//   OSC 7501 ; state=S:app=lesh[:msg=B64] ST
+//   OSC 7501 ; state=S:id=lesh:app=lesh[:msg=B64] ST
 //       Rex's program status (superlogical.com/rex/docs/build/program-status,
 //       revision 0.4): `idle` at the prompt, `working` while a command runs
 //       with the command as `msg`, `error` when it failed; `state=clear` on
 //       the way out. `msg` is standard base64 of one line of UTF-8, at most
-//       2048 bytes decoded, with no control character.
+//       2048 bytes decoded, with no control character. Every record is
+//       lesh's own, `id=lesh`, and not the root record another program in
+//       the pane may report to; `state=clear:id=lesh` removes that one alone
+//       (and anything under `lesh/`), never every record on the terminal.
 //
 //   OSC 7577 ; pid=P:time=T:argv=B64[:cwd=B64]:mac=HEX ST
 //       Program resume (.../build/program-resume, revision 0.6): how to start
@@ -31,6 +34,9 @@
 //                                     kitty (sw.kovidgoyal.net/kitty/desktop-notifications)
 //       OSC 777 ; notify ; TITLE ; BODY ST   Ghostty, Rex, WezTerm (rxvt's form)
 //       OSC 9 ; TEXT ST                      iTerm2
+//   With `:o=unfocused` in kitty's metadata the terminal shows it only when
+//   its window is not focused - the form the automatic notification after a
+//   long command takes (`append_finished_notification`).
 //
 // Every sequence ends in ST (ESC \), as Rex's and kitty's specs write them.
 // Text that came from outside - a command line, a path, a plugin's message -
@@ -52,9 +58,9 @@ enum class program_state : std::uint8_t { none, idle, working, error };
 // The longest `msg` the spec takes, decoded.
 inline constexpr std::size_t kStatusMessageBytes = 2048;
 
-// `OSC 7501 ; state=S:app=lesh[:msg=...] ST`. `msg` is left out when empty.
+// `OSC 7501 ; state=S:id=lesh:app=lesh[:msg=...] ST`. `msg` is left out when empty.
 void append_program_status(tl::small_string& out, program_state state, std::string_view msg = {});
-// `OSC 7501 ; state=clear ST`: every record on the terminal gone.
+// `OSC 7501 ; state=clear:id=lesh ST`: lesh's record gone, and no other.
 void append_program_status_clear(tl::small_string& out);
 
 // --- OSC 7577 -----------------------------------------------------------------
@@ -91,9 +97,22 @@ void append_progress(tl::small_string& out, progress_state state, int percent = 
 enum class notify_form : std::uint8_t { none, osc9, osc99, osc777 };
 [[nodiscard]] notify_form notification_form(terminal_host host) noexcept;
 // The notification in `form`; nothing for `none`. An empty `body` is a
-// title alone.
+// title alone. `unfocused_only` adds kitty's `o=unfocused`; the other forms
+// have no such key, and the caller decides for them.
 void append_notification(tl::small_string& out, notify_form form, std::string_view title,
-                         std::string_view body);
+                         std::string_view body, bool unfocused_only = false);
+
+// THE NOTIFICATION AFTER A LONG COMMAND (#409, owner decision 1), or nothing:
+// for `line`, which ran `ms` and ended with `status`, when `threshold_ms` is
+// not 0, `ms` reached it and the status is not 130 (Ctrl-C: the user was
+// there). kitty decides the focus itself (`o=unfocused`); the other forms are
+// written only when `unfocused` - the last focus report the loop has. Title:
+// the line, cleaned and capped as any notification's. Body: `finished in Ns`
+// or `failed (exit N) after Ns`, whole seconds rounded down. Answers whether
+// anything was written.
+bool append_finished_notification(tl::small_string& out, notify_form form,
+                                  std::uint32_t threshold_ms, std::string_view line,
+                                  std::uint64_t ms, int status, bool unfocused);
 
 // --- shared -------------------------------------------------------------------
 

@@ -957,10 +957,12 @@ int api_complete_get(lua_State* L) {
 
 // --- The terminal integration (#405) ----------------------------------------
 //
-// `terminal_set(map)` -> nil, or the first bad key and why: "name" or "type"
-// (every setting is a boolean). `complete_set`'s three phases: check every
-// entry, remember the settings for a reload's rollback, apply, answer. With
-// no host attached it checks and applies nothing.
+// `terminal_set(map)` -> nil, or the first bad key and why: "name", "type"
+// (every setting is a boolean but `notify`, which also takes a number of
+// seconds) or "value" (`notify` negative, not a number or past
+// `kNotifyMostSeconds`). `complete_set`'s three phases: check every entry,
+// remember the settings for a reload's rollback, apply, answer. With no host
+// attached it checks and applies nothing.
 
 terminal_settings* terminal_of(lua_State* L) {
 	return static_cast<key_bindings*>(lua_touserdata(L, lua_upvalueindex(3)))->terminal();
@@ -980,10 +982,20 @@ int api_terminal_set(lua_State* L) {
 		} else {
 			size_t name_len = 0;
 			const char* const name = lua_tolstring(L, -2, &name_len);
-			if (terminal_setting(probe, std::string_view{name, name_len}) == nullptr)
+			const std::string_view key{name, name_len};
+			if (is_notify_setting(key)) {
+				if (lua_type(L, -1) == LUA_TNUMBER) {
+					const lua_Number n = lua_tonumber(L, -1);
+					if (!(n >= 0 && n <= kNotifyMostSeconds))
+						why = "value";
+				} else if (lua_type(L, -1) != LUA_TBOOLEAN) {
+					why = "type";
+				}
+			} else if (terminal_setting(probe, key) == nullptr) {
 				why = "name";
-			else if (lua_type(L, -1) != LUA_TBOOLEAN)
+			} else if (lua_type(L, -1) != LUA_TBOOLEAN) {
 				why = "type";
+			}
 		}
 		if (why != nullptr) {
 			lua_pop(L, 1);  // the value; the key stays
@@ -1001,8 +1013,14 @@ int api_terminal_set(lua_State* L) {
 		while (lua_next(L, 1) != 0) {
 			size_t name_len = 0;
 			const char* const name = lua_tolstring(L, -2, &name_len);
-			*terminal_setting(*settings, std::string_view{name, name_len}) =
-				lua_toboolean(L, -1) != 0;
+			const std::string_view key{name, name_len};
+			if (!is_notify_setting(key))
+				*terminal_setting(*settings, key) = lua_toboolean(L, -1) != 0;
+			else if (lua_type(L, -1) == LUA_TNUMBER)
+				settings->notify_ms =
+					static_cast<std::uint32_t>(lua_tonumber(L, -1) * 1000.0 + 0.5);
+			else
+				settings->notify_ms = lua_toboolean(L, -1) != 0 ? kNotifyDefaultMs : 0;
 			lua_pop(L, 1);
 		}
 	}
@@ -1013,12 +1031,21 @@ int api_terminal_set(lua_State* L) {
 }
 
 // `terminal_get(name)` -> the boolean, or nil and "name" for no such setting.
-// Without a host the defaults answer.
+// `notify` answers its seconds, or false when off. Without a host the
+// defaults answer.
 int api_terminal_get(lua_State* L) {
 	size_t name_len = 0;
 	const char* const name = luaL_checklstring(L, 1, &name_len);
 	terminal_settings defaults;
 	terminal_settings* const settings = terminal_of(L);
+	if (is_notify_setting(std::string_view{name, name_len})) {
+		const std::uint32_t ms = (settings != nullptr ? *settings : defaults).notify_ms;
+		if (ms == 0)
+			lua_pushboolean(L, 0);
+		else
+			lua_pushnumber(L, static_cast<lua_Number>(ms) / 1000.0);
+		return 1;
+	}
 	const bool* const value =
 		terminal_setting(settings != nullptr ? *settings : defaults, std::string_view{name, name_len});
 	if (value == nullptr) {

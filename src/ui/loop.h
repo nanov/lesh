@@ -1279,8 +1279,12 @@ private:
 	bool write_progress(std::uint8_t state, int percent);
 	// `bytes` with the next frame at the prompt, at once otherwise.
 	bool write_signal(std::string_view bytes);
+	// `lesh.terminal.notify` on for a host whose notification needs the
+	// focus known (every form but kitty's): 1004 while editing.
+	[[nodiscard]] bool notify_wants_focus() const noexcept;
 	// What a prompt owes after `begin_prompt_integration`'s marks: OSC 7501
-	// idle or error, the 9;4 bar cleared, OSC 7577 reported again.
+	// idle or error, the 9;4 bar cleared, OSC 7577 reported again, the
+	// notification after a long command.
 	void append_prompt_signals(tl::small_string& out, bool ran, int status);
 	// What an accepted line owes: OSC 7501 working, 9;4 busy.
 	void append_command_signals(tl::small_string& out);
@@ -1764,6 +1768,10 @@ private:
 	bool _progress_shown = false;
 	bool _resume_reported = false;
 	bool _hung_up = false;
+	// `notify` (#409): the focus as the accepted line started - unfocused when
+	// the last report before it was CSI O. 1004 is off while a command runs,
+	// so this is all the loop can know of where the user was.
+	bool _unfocused_at_start = false;
 	tl::small_string _accept_bytes;
 	tl::small_string _hostname;
 	tl::small_string _aid;

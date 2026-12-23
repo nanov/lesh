@@ -195,7 +195,7 @@ void append_program_status(tl::small_string& out, program_state state, std::stri
 		case program_state::working: out.append("working"); break;
 		default: out.append("error"); break;
 	}
-	out.append(":app=lesh");
+	out.append(":id=lesh:app=lesh");
 	if (!msg.empty()) {
 		tl::small_string line;
 		append_line(line, msg, kStatusMessageBytes);
@@ -208,7 +208,7 @@ void append_program_status(tl::small_string& out, program_state state, std::stri
 }
 
 void append_program_status_clear(tl::small_string& out) {
-	out.append("\x1b]7501;state=clear");
+	out.append("\x1b]7501;state=clear:id=lesh");
 	out.append(kST);
 }
 
@@ -286,7 +286,7 @@ notify_form notification_form(terminal_host host) noexcept {
 }
 
 void append_notification(tl::small_string& out, notify_form form, std::string_view title,
-                         std::string_view body) {
+                         std::string_view body, bool unfocused_only) {
 	tl::small_string head;
 	append_line(head, title, kTitleBytes);
 	tl::small_string rest;
@@ -307,13 +307,15 @@ void append_notification(tl::small_string& out, notify_form form, std::string_vi
 			return;
 		case notify_form::osc99:
 			if (b.empty()) {
-				out.append("\x1b]99;;");
+				out.append(unfocused_only ? std::string_view{"\x1b]99;o=unfocused;"}
+				                          : std::string_view{"\x1b]99;;"});
 				out.append(t);
 				out.append(kST);
 				return;
 			}
 			// The title not yet done (d=0), then the body that completes it.
-			out.append("\x1b]99;i=1:d=0;");
+			out.append(unfocused_only ? std::string_view{"\x1b]99;i=1:d=0:o=unfocused;"}
+			                          : std::string_view{"\x1b]99;i=1:d=0;"});
 			out.append(t);
 			out.append(kST);
 			out.append("\x1b]99;i=1:p=body;");
@@ -330,6 +332,29 @@ void append_notification(tl::small_string& out, notify_form form, std::string_vi
 			out.append(kST);
 			return;
 	}
+}
+
+bool append_finished_notification(tl::small_string& out, notify_form form,
+                                  std::uint32_t threshold_ms, std::string_view line,
+                                  std::uint64_t ms, int status, bool unfocused) {
+	if (threshold_ms == 0 || ms < threshold_ms || status == 130 || form == notify_form::none)
+		return false;
+	const bool kitty = form == notify_form::osc99;
+	if (!kitty && !unfocused)
+		return false;
+	tl::small_string body;
+	const tl::decimal seconds{static_cast<long long>(ms / 1000)};
+	if (status == 0) {
+		body.append("finished in ");
+	} else {
+		body.append("failed (exit ");
+		body.append(tl::decimal{status}.view());
+		body.append(") after ");
+	}
+	body.append(seconds.view());
+	body.push_back('s');
+	append_notification(out, form, line, std::string_view{body.data(), body.size()}, kitty);
+	return true;
 }
 
 } // namespace lesh::ui::terminal_signals
