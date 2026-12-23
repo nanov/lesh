@@ -1700,6 +1700,15 @@ TEST_F(SubshellLayerEquivalence, ASigintTheBodySendsToTheShellIsTheShells) {
 	          (outcome{"trapped 0\nst=0\n", 0}));
 }
 
+TEST_F(SubshellLayerEquivalence, ASigintSentRightBehindTheForkHasASender) {
+	// The child is often there before the shell runs again. Its SIGINT was then
+	// taken for a key and passed on to it, and the status was 130. Under enough
+	// load 5 of 100 went wrong, so many tries in one script.
+	std::string script = "trap 'n=$((n + 1))' INT\nk() (command kill -INT $$; exit 3)\nn=0 bad=0\n"
+	                     "for i in {1..300}; do k; [ $? = 3 ] || bad=$((bad + 1)); done\necho $n $bad\n";
+	EXPECT_EQ(run(script).out, "300 0\n");
+}
+
 TEST_F(SubshellLayerEquivalence, WithoutATrapAKilledParentIsTheShellInParentheses) {
 	// The divergence #331 phase 5 accepted (spec R08), now for `( )`: a
 	// command spawned from the layer has this shell as its parent, so `kill

@@ -14,8 +14,10 @@
 #include <sys/resource.h>
 #include <unistd.h>
 #include <cstdlib>
+#include <utility>
 #if defined(__APPLE__)
 #include <sys/event.h>
+#include <sys/mman.h>
 #include <sys/sysctl.h>
 #include <sys/wait.h>
 #endif
@@ -63,6 +65,8 @@ volatile sig_atomic_t g_relay_above = 0;
 // handlers: in any other they are a fork's leftovers.
 volatile sig_atomic_t g_relay_stops = 0;
 volatile sig_atomic_t g_handlers_of = 0;
+// fork_for_keys is letting go of what it held: Darwin says of none who sent it.
+volatile sig_atomic_t g_letting_go = 0;
 }  // namespace
 
 void forget_pending_signals() noexcept {
@@ -165,16 +169,28 @@ bool may_be_the_emulator(pid_t sender) noexcept {
 }
 #endif
 
+#if defined(__APPLE__)
+// Whether a key could have signalled this process: it has a terminal, whose
+// foreground group it is in - or was, when a job has just taken it.
+bool a_key_reaches_us() noexcept {
+	struct kinfo_proc own;  // not cleared: that is a call to memset
+	return process_of(::getpid(), own) && own.kp_eproc.e_tdev != NODEV &&
+	       (g_relay_holds != 0 || own.kp_eproc.e_tpgid == own.kp_eproc.e_pgid);
+}
+#endif
+
 bool from_the_keyboard(const siginfo_t* info) noexcept {
 	if (info == nullptr)
 		return false;
 	if (g_relay_holds != 0 && g_relay_above != 0 && info->si_pid == g_relay_above)
 		return true;
 #if defined(__APPLE__)
-	// A slot another signal emptied: a key's, as far as anybody can tell. One a
-	// child's exit wrote over is taken for a kill by that child.
-	if (info->si_pid == 0)
-		return true;
+	// A slot another signal emptied, or one held over a fork: a key's, as far
+	// as anybody can tell. One a child's exit wrote over is taken for a kill by
+	// that child.
+	if (info->si_pid == 0 ||
+	    (g_letting_go != 0 && !names_a_sender(info->si_pid, info->si_code)))
+		return a_key_reaches_us();
 	if (!names_a_sender(info->si_pid, info->si_code) || !may_be_the_emulator(info->si_pid))
 		return false;
 	// A job that has had the terminal for a while gets its keys itself.
@@ -1136,6 +1152,63 @@ void keyboard_relay::end() noexcept {
 	}
 }
 
+#if defined(__APPLE__)
+namespace {
+
+// WHAT THE CHILD SENDS MUST FIND THE PARENT LISTENING. A signal held gets no
+// sender, so a `kill -INT $$` that came before the parent had the processor
+// again read as a key, was passed on, and killed the child that sent it. The
+// child waits, on a count in shared memory: the parent is nearly always first.
+class let_go {
+public:
+	void prepare() noexcept {
+		if (g_handlers_of != ::getpid())
+			return;  // no handler of ours: nobody asks who sent it
+		if (_owner != g_handlers_of) {
+			// The page inherited is the parent's.
+			void* const page =
+				::mmap(nullptr, sizeof(count), PROT_READ | PROT_WRITE, MAP_ANON | MAP_SHARED, -1, 0);
+			if (page == MAP_FAILED)
+				return;
+			if (_count != nullptr)
+				(void)::munmap(_count, sizeof(count));
+			_count = static_cast<count*>(page);
+			_owner = g_handlers_of;
+			_forks = 0;
+		}
+		++_forks;
+		_on = true;
+	}
+	void tell() noexcept {
+		if (std::exchange(_on, false))
+			_count->store(_forks, std::memory_order_release);
+	}
+	void await(pid_t parent) noexcept {
+		if (!std::exchange(_on, false))
+			return;
+		// At least this fork's number: the parent may have forked again since.
+		for (int spins = 0;
+		     static_cast<int32_t>(_count->load(std::memory_order_acquire) - _forks) < 0; ++spins) {
+			if (spins < 1000)
+				continue;
+			if (::getppid() != parent)
+				return;
+			(void)::poll(nullptr, 0, 1);
+		}
+	}
+
+private:
+	using count = std::atomic<uint32_t>;
+	count* _count = nullptr;
+	uint32_t _forks = 0;
+	sig_atomic_t _owner = 0;
+	bool _on = false;
+};
+constinit let_go g_let_go;
+
+}  // namespace
+#endif
+
 pid_t fork_for_keys() noexcept {
 	sigset_t keys;
 	sigset_t was;
@@ -1143,6 +1216,11 @@ pid_t fork_for_keys() noexcept {
 	sigaddset(&keys, SIGINT);
 	sigaddset(&keys, SIGTSTP);
 	const bool held = ::sigprocmask(SIG_BLOCK, &keys, &was) == 0;
+#if defined(__APPLE__)
+	const pid_t self = ::getpid();
+	if (held)
+		g_let_go.prepare();
+#endif
 	const pid_t pid = ::fork();
 	if (!held)
 		return pid;
@@ -1167,7 +1245,18 @@ pid_t fork_for_keys() noexcept {
 		}
 	}
 	const int saved = errno;
+#if defined(__APPLE__)
+	if (pid != 0)
+		g_letting_go = 1;
 	(void)::sigprocmask(SIG_SETMASK, &was, nullptr);
+	g_letting_go = 0;
+	if (pid != 0)
+		g_let_go.tell();
+	else
+		g_let_go.await(self);
+#else
+	(void)::sigprocmask(SIG_SETMASK, &was, nullptr);
+#endif
 	errno = saved;
 	return pid;
 }

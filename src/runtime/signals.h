@@ -639,7 +639,9 @@ private:
 // its first instruction. Both signals wait in the child until their default is
 // in place there. Without that Darwin loses one now and then: a signal it has
 // picked for the shell's handler, in a child that is just setting the default,
-// is delivered to neither (one Ctrl-C in 100 in a C program of two calls).
+// is delivered to neither (one Ctrl-C in 100 in a C program of two calls). They
+// wait in the parent as well, and there a signal held loses its sender: the
+// child sends none before the parent listens again.
 [[nodiscard]] pid_t fork_for_keys() noexcept;
 
 // SIGTSTP ignored again around a posix_spawn while a relay catches it: exec
