@@ -302,8 +302,9 @@ size_t nested_expansion_end(std::string_view text, size_t at) noexcept {
 // A bare parenthesis does NOT hide a colon, which is zsh's rule and not bash's:
 // `${x:(1?2:3)}` is an error in zsh 5.9 and `cdef` in bash 5.3. The nested
 // expansion is the spelling both accept, `${x:$((1?2:3))}`. Nor does a bracket
-// hide a slash, in either shell: `${x/[/]/X}` is the pattern `[`.
-size_t unnested(std::string_view text, char separator) noexcept {
+// hide a slash, in either shell: `${x/[/]/X}` is the pattern `[`. A subscript's
+// comma it does hide (`parentheses`): `$a[1,f(1,4)]` is a range (#444).
+size_t unnested(std::string_view text, char separator, bool parentheses = false) noexcept {
 	size_t depth = 0;
 	for (size_t i = 0; i < text.size(); ++i) {
 		const char c = text[i];
@@ -317,7 +318,7 @@ size_t unnested(std::string_view text, char separator) noexcept {
 		           (text[i + 1] == '{' || text[i + 1] == '(')) {
 			++depth;
 			++i;
-		} else if (depth > 0 && (c == '{' || c == '(')) {
+		} else if ((depth > 0 && (c == '{' || c == '(')) || (parentheses && c == '(')) {
 			++depth;
 		} else if (depth > 0 && (c == '}' || c == ')')) {
 			--depth;
@@ -1699,7 +1700,7 @@ expansion_status expander::read_subscript_side(std::string_view text, subscript_
 				operand, f->exact ? search_text::string : search_text::pattern, false, f->pattern);
 		}
 	}
-	end = unnested(text, ',');
+	end = unnested(text, ',', true);
 	const expansion_status s = evaluate_arithmetic(text.substr(0, end), value);
 	if (end == std::string_view::npos)
 		end = text.size();
@@ -2229,7 +2230,7 @@ std::string_view expander::hash_key(std::string_view interior, bool double_quote
 
 expansion_status expander::evaluate_subscript(std::string_view interior, int64_t& first,
                                               int64_t& last, bool& range) noexcept {
-	const size_t comma = unnested(interior, ',');
+	const size_t comma = unnested(interior, ',', true);
 	range = comma != std::string_view::npos;
 	expansion_status s = evaluate_arithmetic(interior.substr(0, comma), first);
 	if (s == expansion_status::ok && range)
@@ -2870,8 +2871,10 @@ expansion_status expander::evaluate_arithmetic(std::string_view text, arithmetic
 		// assignment error rather than a malformed expression, and POSIX makes it
 		// fatal to a non-interactive shell. shell_state has already named the
 		// variable, the way dash does, so there is nothing to add here.
+		// So is a math function the shell is leaving from (#444), reported there.
 		if (r.assignment_refused) {
 			_fatal_error = true;
+			_zsh_error = _options.on(zsh_opt::opt::zshdiagnostics);
 			return expansion_status::expansion_error;
 		}
 		// EVERY other refusal is an expansion error too, and this is the line #39

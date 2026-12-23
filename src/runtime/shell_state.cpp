@@ -1785,6 +1785,8 @@ void shell_state::report_readonly(std::string_view who, std::string_view name) {
 	const char* const why = t_refusal != nullptr ? t_refusal : "is read only";
 	t_readonly_reported = t_refusal == nullptr;
 	t_refusal = nullptr;
+	if (*why == '\0')
+		return;
 	// zsh's words under zshdiagnostics (#285, #329): `(eval):3: read-only
 	// variable: r`, whichever builtin refused, and for a plain assignment too.
 	if (g_diagnostic_state != nullptr &&
@@ -3369,6 +3371,10 @@ bool shell_state::derive_value(uint8_t attrs, uint32_t width, std::string_view r
 			arithmetic_result r;
 			arithmetic_format format;
 			evaluate_into(raw, *this, arithmetic_mode(), r, &format);
+			if (!r.ok && r.assignment_refused) {
+				t_refusal = "";  // reported where it happened
+				return false;
+			}
 			if (!r.ok) {
 				t_refusal_text.assign(r.error != nullptr ? r.error : "bad math expression");
 				t_refusal = t_refusal_text.c_str();
@@ -3446,6 +3452,11 @@ bool shell_state::set_with_attributes(variable& v, std::string_view name, std::s
 		if (!derive_value(attr_integer, 0, value, number, true,
 		                  extra.numeric_kind != 0 ? 'g' : 0, 0))
 			return false;
+		// A math function the value called (#444) may have moved or unset the
+		// variable; the number then goes in as a write of its own.
+		if ((_recorded_mode & arith_calls) != 0 &&
+		    (_vars.find(name) != &v || _attribute_extras.find(name) != &extra)) [[unlikely]]
+			return set(name, number.view());
 		value = number;
 		if (extra.numeric_kind != 0) [[unlikely]] {
 			char text[400];
@@ -3903,6 +3914,19 @@ bool shell_state::assigned_text(std::string_view name, std::string_view& out) co
 bool shell_state::change_attributes(std::string_view name, uint8_t on, uint8_t off,
                                     uint32_t width) {
 	t_refusal = nullptr;
+	// `x='f()'; integer x` runs shell code (#444): before anything below holds
+	// on to the variable.
+	if ((_recorded_mode & arith_calls) != 0 && (on & attr_integer) != 0) [[unlikely]] {
+		std::string_view text;
+		const auto was = _vars.find(name);
+		if (was != nullptr && was->assigned && was->array_slot == 0 && !was->readonly &&
+		    lookup(name, text)) {
+			tl::small_string number;
+			if (!derive_value(attr_integer, 0, text, number, true, numeric_kind(name) != 0 ? 'g' : 0, 0) ||
+			    !set(name, number.view()))
+				return false;
+		}
+	}
 	const auto it = _vars.find(name);
 	if (it == nullptr)
 		return true;
@@ -4384,6 +4408,7 @@ shell_state::layer_exit shell_state::leave_layer() noexcept {
 	if (f.zsh_tables_saved) {
 		drop_zsh_tables(_zsh_tables);
 		_zsh_tables = std::exchange(f.zsh, nullptr);
+		refresh_recorded_mode();
 	}
 	// After the variables: PATH's restore empties the table its hook runs on.
 	if (f.commands_saved)

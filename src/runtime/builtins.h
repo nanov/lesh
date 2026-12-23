@@ -369,7 +369,8 @@ constexpr std::array<builtin_descriptor, 63> kBuiltinRegistry = {{
 	// shell's functions. (`/usr/bin/which` exists and is shadowed on purpose,
 	// as zsh shadows it.)
 	{"functions", builtin_kind::regular, builtin_home::executor, builtin_report::name,
-	 "functions [{+|-}tTuUkzm] [-x num] [name...] | functions -c old new"},
+	 "functions [{+|-}tTuUkzm] [-x num] [name...] | functions -c old new"
+	 " | functions {+|-}M[sm] [name [min [max [function]]]]"},
 	{"whence", builtin_kind::regular, builtin_home::table, builtin_report::name,
 	 "whence [-vcwfpamsS] [-x num] name..."},
 	{"which", builtin_kind::regular, builtin_home::table, builtin_report::name,
@@ -878,6 +879,9 @@ builtin_result typeset_functions(shell_state& state, char** argv);
 [[nodiscard]] bool hash_names_directories(const shell_state& state, char* const* argv) noexcept;
 builtin_result hash_directories(shell_state& state, char** argv);
 builtin_result builtin_unhash(shell_state& state, char** argv);
+// `functions -M` and `+M` (#444), math_functions.cpp: `string` is `-s`, `match`
+// `-m`. The status.
+int math_functions(shell_state& state, char** operands, bool remove, bool string, bool match);
 // zsh's `whence` and `which`.
 builtin_result builtin_whence(shell_state& state, char** argv);
 // `name () { ... }` for `name`'s definition, appended; nothing when there is

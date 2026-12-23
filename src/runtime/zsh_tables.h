@@ -3,12 +3,16 @@
 // ZSH'S NAMED DIRECTORIES (#444): `hash -d name=dir`, read as `~name` and
 // written back as `~name` by `%~`, `dirs`, `print -D` and `${(D)x}`.
 //
+// AND ITS USER MATH FUNCTIONS: `functions -M name`, called as `name(args)` in
+// arithmetic. The evaluator learns that there are any from one mode bit
+// (arith_calls), so an expression in a shell without one asks nothing.
+//
 // BEHIND ONE POINTER of shell_state's that stays null until the first entry is
-// made, so a shell that names no directory pays one null test where a `~name`
-// is read or a path is shortened, and nothing at startup.
+// made, so a shell that uses neither pays one null test where a `~name` is
+// read or a path is shortened, and nothing at startup.
 //
 // A LAYER SAVES THE WHOLE TABLE at its first write in it (shell_state's
-// layer_frame): the table is small and seldom written, so a copy is simpler
+// layer_frame): the tables are small and seldom written, so a copy is simpler
 // than a record per name and costs a `$( )` that writes none of it nothing.
 
 #include "leshtl/heap.h"
@@ -32,10 +36,28 @@ struct named_directory {
 	directory_source source = directory_source::given;
 };
 
+// `functions -M[s] name min max shell_function`. `max` -1 is no limit, and an
+// empty `shell_function` is the name itself. `string` hands the function the
+// text between the parentheses as its one argument.
+struct math_function {
+	tl::small_string name;
+	tl::small_string shell_function;
+	int min = 0;
+	int max = -1;
+	bool string = false;
+};
+
+// How a call ended: `left` when the shell is leaving from inside it - `exit`,
+// errexit, an interrupt - so the expression has no value and no report.
+enum class math_call_end : uint8_t { ok, no_shell_function, left };
+
 struct zsh_tables {
 	LESH_TL_CLASS_HEAP
 	// Sorted by name, which is also the order `hash -d` lists.
 	tl::vector<named_directory> directories;
+	// Newest first, zsh's order for the listing. A handful at most, so a
+	// lookup reads them all.
+	tl::vector<math_function> math;
 };
 
 // What a path is written under after a `~`: $HOME with no name, or a named

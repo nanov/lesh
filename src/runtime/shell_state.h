@@ -1480,7 +1480,8 @@ public:
 		static constexpr auto kCBases = static_cast<size_t>(zsh_opt::row("cbases"));
 		_recorded_mode = static_cast<uint8_t>(
 			(recorded_option_flipped(kForceFloat) ? arith_force_float : 0) |
-			(recorded_option_flipped(kCBases) ? arith_c_bases : 0));
+			(recorded_option_flipped(kCBases) ? arith_c_bases : 0) |
+			(_zsh_tables != nullptr && !_zsh_tables->math.empty() ? arith_calls : 0));
 	}
 
 	// --- emulation (#286) -------------------------------------------------------
@@ -1610,6 +1611,16 @@ public:
 	[[nodiscard]] bool lookup_global_alias(std::string_view name,
 	                                       std::string_view& value) const override;
 	[[nodiscard]] bool has_aliases() const noexcept { return !_aliases.empty(); }
+
+	// --- zsh's user math functions (#444, runtime/math_functions.cpp) -------------
+	[[nodiscard]] const math_function* find_math_function(
+		std::string_view name) const noexcept override;
+	[[nodiscard]] math_call_end call_math_function(const math_function& f,
+	                                               std::span<const tl::small_string> args) override;
+	void define_math_function(math_function f);
+	// The one named so, or with `pattern` every one it matches.
+	void remove_math_functions(std::string_view name, bool pattern);
+	[[nodiscard]] const zsh_tables* zsh_tables_or_null() const noexcept { return _zsh_tables; }
 
 	// --- zsh's named directories (#444, runtime/zsh_tables.h) --------------------
 	//
@@ -2309,6 +2320,13 @@ public:
 			(void)text;
 			(void)out;
 			return false;
+		}
+		// A user math function's shell function, run with `args` (#444).
+		virtual math_call_end run_math_function(const math_function& f,
+		                                        std::span<const lesh::tl::small_string> args) {
+			(void)f;
+			(void)args;
+			return math_call_end::no_shell_function;
 		}
 		// zsh's %j (#370): background jobs that have not exited.
 		[[nodiscard]] virtual std::size_t live_jobs() const { return 0; }

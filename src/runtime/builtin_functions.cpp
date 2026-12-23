@@ -106,7 +106,7 @@ void write_function_body(tl::string& out, const shell_state& state, std::string_
 }
 
 // `functions [{+|-}tTuUkzWm] [-x N] [name...]`, `functions -c old new`,
-// `functions -M` (math functions: listing only, which is empty).
+// `functions -M` (math functions, math_functions.cpp).
 //
 // `run(self, text)` runs shell text in this shell: `-u`/`-U` with names are
 // `autoload`, and `-c` loads an autoload stub before it copies it.
@@ -119,6 +119,7 @@ int run_functions(shell_state& state, char** argv, source_runner run, void* self
 	bool match = false;    // -m
 	bool copy = false;     // -c
 	bool math = false;     // -M
+	bool string = false;   // -s, with -M only
 	bool autoload_u = false, autoload_upper = false, autoload_z = false, autoload_k = false;
 	uint32_t indent_spaces = 0;
 	size_t i = 1;
@@ -163,6 +164,7 @@ int run_functions(shell_state& state, char** argv, source_runner run, void* self
 				case 'm': match = true; break;
 				case 'c': copy = true; break;
 				case 'M': math = true; break;
+				case 's': string = true; break;
 				case 'x': {
 					std::string_view count = word.substr(k + 1);
 					if (count.empty() && argv[i + 1] != nullptr)
@@ -185,6 +187,17 @@ int run_functions(shell_state& state, char** argv, source_runner run, void* self
 	char** operands = argv + i;
 	output_sink out{state.captured_output()};
 
+	if (string && !math) {
+		complain(state, who, "bad option: %.*s", std::string_view{"-s"});
+		return 1;
+	}
+	if (math && state.has_zsh_tables_preset()) {
+		if ((set | clear | want) != 0 || copy || autoload_z || autoload_k || indent_spaces != 0) {
+			complain(state, who, "%.*s", std::string_view{"invalid option(s)"});
+			return 1;
+		}
+		return math_functions(state, operands, plus, string, match);
+	}
 	if (math) {
 		if (*operands == nullptr)
 			return 0;

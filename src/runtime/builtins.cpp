@@ -4314,6 +4314,9 @@ builtin_result builtin_return(shell_state& state, char** argv) {
 			return {zsh_status_operand(state, argv[operand]), control_flow::return_from};
 		return {report_bad_number("return", argv[operand], parsed.status)};
 	}
+	// zsh evaluates the operand, so it is a math function's answer (#444).
+	if ((state.recorded_mode() & arith_calls) != 0) [[unlikely]]
+		note_math_value(parsed.value);
 	return {static_cast<int>(parsed.value), control_flow::return_from};
 }
 

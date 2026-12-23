@@ -1009,6 +1009,15 @@ absolute path counts as one without being listed. The sh and bash presets have
 none, and bash's `hash -d` forgets a command instead.
 _Avoid_: bookmark, directory alias.
 
+**Math function** _[curated]_:
+A name `functions -M` lets arithmetic call as `name(args)`; a shell function
+does the work (#444, `src/runtime/math_functions.cpp`). The arguments are
+evaluated and passed as text, and the answer is the last expression the function
+evaluated, not its status. Its body runs in the shell, inside the expansion that
+called it, so the no-fork lanes count the call as an effect.
+_Avoid_: builtin function, `sin()` and the like (lesh has none of zsh's
+`zsh/mathfunc`).
+
 **Command hash table** _[lesh]_:
 `runtime::command_hash` (`src/runtime/command_hash.h`, #254): where `$PATH` found
 each external command the shell ran, kept on `shell_state` in every shell mode.

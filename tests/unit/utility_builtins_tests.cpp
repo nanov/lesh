@@ -310,6 +310,14 @@ TEST_F(UtilityHash, TheShAndBashPresetsHaveNoNamedDirectories) {
 	}
 }
 
+// The same presets have no math functions, whatever zsh's named before.
+TEST_F(UtilityHash, TheShAndBashPresetsHaveNoMathFunctions) {
+	const outcome r = run("functions -M f; f() { ((4)); }; emulate bash; echo $((f(1))); echo no");
+	EXPECT_EQ(r.out, "");
+	EXPECT_NE(r.err.find("unexpected character"), std::string::npos) << r.err;
+	EXPECT_NE(run("emulate bash; functions -M f; echo $?").err.find("not supported"), std::string::npos);
+}
+
 // Interactive zsh names the parameter or the user a `~name` found, so a path
 // is shortened to it from then on; the entry follows the parameter.
 TEST(NamedDirectories, AnInteractiveShellRemembersWhatATildeFound) {
