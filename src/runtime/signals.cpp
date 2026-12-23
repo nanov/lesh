@@ -9,6 +9,7 @@
 #include <cctype>
 #include <csignal>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <unistd.h>
 #include <cstdlib>
@@ -875,7 +876,6 @@ struct window_record {
 	std::atomic<int> signo{0};
 	std::atomic<int> pid{0};
 	std::atomic<int> code{0};
-	std::atomic<int> status{0};
 };
 window_record g_window_ring[kWindowRing];
 std::atomic<int> g_window_used{0};
@@ -895,8 +895,6 @@ extern "C" void record_in_window(int signo, siginfo_t* info, void*) {
 	g_window_ring[at].pid.store(info != nullptr ? static_cast<int>(info->si_pid) : 0,
 	                            std::memory_order_relaxed);
 	g_window_ring[at].code.store(info != nullptr ? info->si_code : 0, std::memory_order_relaxed);
-	g_window_ring[at].status.store(info != nullptr ? info->si_status : 0,
-	                               std::memory_order_relaxed);
 	// Last, so a reader that sees the signal sees its sender too.
 	g_window_ring[at].signo.store(signo, std::memory_order_release);
 }
@@ -961,20 +959,14 @@ enum class sender_kind : uint8_t { command, outsider, unknown };
 sender_kind whose(const window_record& r, int signo, const pid_t* children, size_t count) noexcept {
 	const auto sender = static_cast<pid_t>(r.pid.load(std::memory_order_relaxed));
 	const int code = r.code.load(std::memory_order_relaxed);
-	// A SIGCHLD the kernel sent for a child's exit or stop is the one the
-	// shell got from the subshell's own exit: the shell's.
-	if (signo == SIGCHLD && code != SI_USER && code != SI_QUEUE)
+	// Always the shell's: the subshell's own exit sent it one, which the
+	// command's stands for, and one the command sent cannot be told from it.
+	if (signo == SIGCHLD)
 		return sender_kind::outsider;
 #if defined(__APPLE__)
-	// A child's death wrote the slot over, and that child died of this very
-	// signal: it went to a process group - the terminal's Ctrl-C, an
-	// outsider's killpg - and the shell's copy is the shell's (#442).
-	if ((code == CLD_KILLED || code == CLD_DUMPED) && r.status.load(std::memory_order_relaxed) == signo)
-		return sender_kind::outsider;
-	// The slot an earlier delivery of the same batch took, or a child's stop
-	// or continue wrote over: no sender either way.
-	if ((sender == 0 && code == 0) || code == CLD_STOPPED || code == CLD_CONTINUED ||
-	    code == CLD_TRAPPED)
+	// The slot an earlier delivery of the same batch took (#442), or one that
+	// a child's exit, stop or continue wrote over (#445): no sender.
+	if ((sender == 0 && code == 0) || (code >= CLD_EXITED && code <= CLD_CONTINUED))
 		return sender_kind::unknown;
 #endif
 	return sent_by_command(sender, children, count) ? sender_kind::command : sender_kind::outsider;
@@ -1077,8 +1069,8 @@ spawn_signal_window::~spawn_signal_window() {
 			(void)::raise(signo);
 }
 
-int spawn_signal_window::close(const pid_t* children, size_t count,
-                               const signal_state& table) noexcept {
+int spawn_signal_window::close(const pid_t* children, size_t count, const signal_state& table,
+                               uint64_t died_of) noexcept {
 	if (_caught == 0)
 		return 0;
 	for (int signo = 1; signo < 64; ++signo)
@@ -1086,6 +1078,14 @@ int spawn_signal_window::close(const pid_t* children, size_t count,
 			(void)::sigaction(signo, &_saved[signo], nullptr);
 	// Every recorder call on this thread is over: the dispositions are back.
 	settle(children, count, table);
+	// A signal that also killed the command went to the process group (#445):
+	// the subshell got its copy and the shell its own, whoever sent it.
+	const uint64_t group = died_of & g_window_arrived.load(std::memory_order_relaxed);
+	for (int signo = 1; group != 0 && signo < 64; ++signo)
+		if ((group >> signo) & 1) {
+			_outside |= uint64_t{1} << signo;
+			end_body(signo, table);
+		}
 	_caught = 0;
 	g_window_active = false;
 	int ends = _ends;
@@ -1147,11 +1147,36 @@ void spawn_signal_window::settle(const pid_t* children, size_t count,
 			_outside |= uint64_t{1} << signo;
 			continue;
 		}
-		if (default_kills(signo) && table.disposition_of(signo) != disposition::ignore) {
-			_command_kills |= uint64_t{1} << signo;
-			if (_ends == 0)
-				_ends = signo;
-		}
+		end_body(signo, table);
+	}
+}
+
+// The subshell got `signo`: what its default action, or an ignore it kept,
+// makes of that.
+void spawn_signal_window::end_body(int signo, const signal_state& table) noexcept {
+	if (!default_kills(signo) || table.disposition_of(signo) == disposition::ignore)
+		return;
+	_command_kills |= uint64_t{1} << signo;
+	if (_ends == 0)
+		_ends = signo;
+}
+
+void await_sigchld() noexcept {
+	const auto arrived = [] {
+		return g_pending[SIGCHLD] != 0 ||
+		       (g_window_active &&
+		        ((g_window_arrived.load(std::memory_order_relaxed) >> SIGCHLD) & 1) != 0);
+	};
+	// The signal interrupts the poll; one between the test and the poll costs
+	// the millisecond.
+	for (int tries = 0; tries < 50; ++tries) {
+		if (arrived())
+			return;
+		(void)::poll(nullptr, 0, 1);
+	}
+	if (!arrived()) {
+		g_pending[SIGCHLD] = 1;
+		g_any_pending = 1;
 	}
 }
 

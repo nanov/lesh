@@ -2499,6 +2499,7 @@ bool tree_walking_executor::fork_out_of_layer(shell_state::unscoped why) {
 		if (!reaped)
 			(void)reap(pid, 0, &wait_status);
 	}
+	await_reaped_sigchld();
 	_layer_fork_status = status_from_wait(wait_status);
 	// A keyboard SIGINT reaches the whole group, the child in it too, whose
 	// INT the trap reset made the default: one the shell has while the child
@@ -9868,11 +9869,15 @@ int tree_walking_executor::run_pipeline_without_fork(const tree& t, node_index n
 	// Composed as run_pipeline composes it, pipefail read after the run.
 	int last_status = 0;
 	int rightmost_failure = 0;
+	uint64_t died_of = 0;
+	bool reaped = false;
 	for (size_t i = 0; i < pids.size(); ++i) {
 		int status = statuses[i];
 		if (pids[i] > 0) {
 			int wait_status = 0;
 			(void)reap(pids[i], WUNTRACED, &wait_status);
+			died_of |= death_bit(wait_status);
+			reaped = true;
 			status = foreground_status(pids[i], wait_status);
 			statuses[i] = status;
 		}
@@ -9886,10 +9891,12 @@ int tree_walking_executor::run_pipeline_without_fork(const tree& t, node_index n
 		close_if_open(capture_pipe[1]);
 	}
 	if (window.open()) [[unlikely]] {
-		const int signo = window.close(pids.data(), pids.size(), _state.signals());
+		const int signo = window.close(pids.data(), pids.size(), _state.signals(), died_of);
 		if (ended_by != nullptr)
 			*ended_by = signo;
 	}
+	if (reaped && capture != nullptr)
+		await_reaped_sigchld();
 	record_pipeline(t, n, statuses.data(), static_cast<uint32_t>(statuses.size()),
 	                shell_runs_last);
 	return _state.opts().pipefail ? rightmost_failure : last_status;
@@ -10780,6 +10787,7 @@ bool tree_walking_executor::capture_by_spawn(tl::arena_array<char*>& argv,
 		// open, so the drain above never returned to see that stop in either lane.
 		int wait_status = 0;
 		(void)reap(child.pid, 0, &wait_status);
+		await_reaped_sigchld();
 		status = status_from_wait(wait_status);
 	}
 	_state.set_last_status(status);
@@ -11254,17 +11262,23 @@ int tree_walking_executor::spawn_in_layer(tl::arena_array<char*>& argv,
 	// 1 when it could not start, and 127, 126 or a redirection's 2 when
 	// nothing ran, reported already.
 	int status = child.pid == -1 ? 1 : child.status;
+	uint64_t died_of = 0;
 	if (child.pid > 0) {
 		// No WUNTRACED, for the reason capture_by_spawn gives.
 		int wait_status = 0;
 		(void)reap(child.pid, 0, &wait_status);
+		died_of = death_bit(wait_status);
 		status = status_from_wait(wait_status);
 	}
+	int ended_by = 0;
 	if (window.open()) [[unlikely]] {
 		const pid_t children[1] = {child.pid};
-		if (const int signo = window.close(children, 1, _state.signals()); signo != 0)
-			return end_layer_by_signal(signo);
+		ended_by = window.close(children, 1, _state.signals(), died_of);
 	}
+	if (child.pid > 0)
+		await_reaped_sigchld();
+	if (ended_by != 0) [[unlikely]]
+		return end_layer_by_signal(ended_by);
 	return status;
 }
 
@@ -11328,8 +11342,9 @@ int tree_walking_executor::pipeline_in_layer(const tree& t, node_index n) {
 
 // A SIGNAL THAT KILLED THE MISSING SUBSHELL (#434): the body ends here with
 // 128+signo, through the boundary that stops an `exit` (leave_layer), as phase
-// 3's SIGINT containment ends it. Nothing is left pending: the shell itself
-// was never meant to get the signal.
+// 3's SIGINT containment ends it. Nothing is left pending - the shell itself
+// was never meant to get the signal - unless it was the whole group's, whose
+// copy for the shell the window re-delivered (#445).
 int tree_walking_executor::end_layer_by_signal(int signo) {
 	_exit_requested = true;
 	_state.set_last_status(128 + signo);
@@ -11777,6 +11792,7 @@ substitution_result tree_walking_executor::capture(std::string_view code,
 	// above has already drained the pipe to EOF, so by here the child is on its
 	// way out regardless.
 	(void)reap(pid, 0, &wait_status);
+	await_reaped_sigchld();
 	_state.set_last_status(status_from_wait(wait_status));
 	++_substitutions;
 

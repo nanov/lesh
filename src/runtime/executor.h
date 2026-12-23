@@ -1271,6 +1271,12 @@ private:
 	pid_t reap(pid_t pid, int flags, int* status) noexcept {
 		return _state.cooperation().wait_child(pid, flags, status);
 	}
+	// After a capture's reap, under a CHLD trap: the child's SIGCHLD, before the
+	// next command boundary looks for it (#445). See await_sigchld.
+	void await_reaped_sigchld() const noexcept {
+		if (_state.traps_sigchld()) [[unlikely]]
+			await_sigchld();
+	}
 	// `wait`'s reap, which a trapped signal interrupts. See the definition.
 	pid_t reap_for_wait(pid_t pid, int* status, int& signo);
 

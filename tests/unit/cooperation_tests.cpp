@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <chrono>
 #include <csignal>
+#include <pthread.h>
 #include <sys/time.h>
 #include <cerrno>
 #include <cstddef>
@@ -27,6 +28,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 using namespace lesh::runtime;
@@ -77,6 +79,46 @@ public:
 	std::vector<int> fds_awaited;
 	std::size_t deadlines = 0;
 	std::vector<int> deadline_ms;
+};
+
+// THE REAP BEFORE THE SIGCHLD (#445), every time: held across the wait, the
+// signal is discarded by Darwin's waitpid as it reaps; elsewhere it is taken
+// off here. With `late`, one arrives after the wait has returned, which is what
+// a loaded machine gives.
+class reap_first_cooperation final : public cooperation {
+public:
+	explicit reap_first_cooperation(bool late) : _late(late) {}
+	~reap_first_cooperation() {
+		for (std::thread& t : _senders)
+			t.join();
+	}
+	void on_command_boundary() noexcept override {}
+	void await_readable(int) noexcept override {}
+	void await_deadline(int, std::span<const int>) noexcept override {}
+	pid_t wait_child(pid_t pid, int flags, int* status) noexcept override {
+		sigset_t chld, before, pending;
+		sigemptyset(&chld);
+		sigaddset(&chld, SIGCHLD);
+		::pthread_sigmask(SIG_BLOCK, &chld, &before);
+		g_pending[SIGCHLD] = 0;  // taken before the hold
+		const pid_t got = ::waitpid(pid, status, flags);
+		::sigpending(&pending);
+		if (int signo = 0; sigismember(&pending, SIGCHLD) == 1)
+			::sigwait(&chld, &signo);
+		if (_late)
+			// The sender has SIGCHLD held, as it was here: the shell's thread
+			// takes it.
+			_senders.emplace_back([] {
+				::usleep(2000);
+				::kill(::getpid(), SIGCHLD);
+			});
+		::pthread_sigmask(SIG_SETMASK, &before, nullptr);
+		return got;
+	}
+
+private:
+	bool _late;
+	std::vector<std::thread> _senders;
 };
 
 class CooperationTest : public ::testing::Test {
@@ -335,6 +377,32 @@ void ring(int) { g_alarm_rang = 1; }
 }
 
 } // namespace
+
+TEST_F(CooperationTest, AChldTrapRunsRightAfterACaptureReapedBeforeItsSignal) {
+	// #445 A: the trap is owed after the assignment, so the next command sees
+	// what it did - in every way a `$( )` reaps a child.
+	struct sigaction before{};
+	ASSERT_EQ(::sigaction(SIGCHLD, nullptr, &before), 0);
+	const auto value_of_m = [&] {
+		std::string_view text;
+		return state.lookup("m", text) ? std::string{text} : std::string{"<unset>"};
+	};
+	for (const bool late : {false, true}) {
+		reap_first_cooperation host_late{late};
+		state.set_cooperation(host_late);
+		for (const char* body : {"/bin/echo a", ":; /bin/echo a; :", "/bin/echo a | cat",
+		                         ":; /bin/echo a | cat; :", ":; ulimit -n 64; echo a"}) {
+			(void)run(std::string{"n=0; trap 'n=1' CHLD; x=$("} + body + "); m=$n; trap - CHLD");
+			EXPECT_EQ(value_of_m(), "1") << body << " late " << late;
+		}
+		state.set_subshells_in_layer(false);
+		(void)run("n=0; trap 'n=1' CHLD; x=$(:; echo a); m=$n; trap - CHLD");
+		EXPECT_EQ(value_of_m(), "1") << "forked, late " << late;
+		state.set_subshells_in_layer(true);
+	}
+	state.set_cooperation(noop_cooperation());
+	(void)::sigaction(SIGCHLD, &before, nullptr);
+}
 
 TEST_F(CooperationTest, TheNoOpDeadlineWaitsAsLongAsAsked) {
 	const double waited = milliseconds_of([] { noop_cooperation().await_deadline(50, {}); });

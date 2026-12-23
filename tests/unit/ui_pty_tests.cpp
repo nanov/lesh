@@ -2575,11 +2575,14 @@ TEST(UiPtyExecution, ACommandInALayerSignallingTheShellIsTheSubshellsInBothModes
 		};
 		// autocd is shell code that a spawn cannot run: off, so the layer spawns.
 		run("unsetopt autocd; echo off-$((1 + 1))", "off-2");
+		// The command waits until the shell took its signal: on Darwin an exit
+		// before that hides who sent it (#445).
 		const std::pair<const char*, int> signals[] = {{"TERM", SIGTERM}, {"QUIT", SIGQUIT},
 		                                               {"INT", SIGINT}};
 		for (const auto& [name, signo] : signals)
 			run(std::string{"x=$(:; /bin/sh -c 'kill -s "} + name +
-			        " $PPID'; echo no); echo got-$?-$x-$((1 + 1))",
+			        " $PPID; while case $(ps -o state= -p $PPID) in R*|U*) ;; *) false;; esac;"
+			        " do :; done'; echo no); echo got-$?-$x-$((1 + 1))",
 			    "got-" + std::to_string(128 + signo) + "--2");
 		run("( sleep 0.3; kill -s TERM $$ ) >/dev/null 2>&1 & x=$(:; sleep 1; echo yes); "
 		    "echo out-$x-$((1 + 1))",
