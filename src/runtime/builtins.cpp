@@ -710,6 +710,8 @@ builtin_result builtin_cd(shell_state& state, char** argv) {
 struct test_failure {
 	const char* message = nullptr;   // nullptr while nothing has failed
 	std::string_view token;          // the operand to name, when there is one
+	// Arguments left over after a whole expression: zsh's `too many arguments`.
+	bool leftover = false;
 };
 
 bool is_test_unary(std::string_view op) {
@@ -1041,7 +1043,7 @@ bool test_three(char** args, bool newer_than_missing, test_failure& fail) {
 	const bool value = parser.parse_expression();
 	fail = parser.fail;
 	if (!fail.message && !parser.done())
-		fail = {"unexpected operator", parser.peek()};
+		fail = {"unexpected operator", parser.peek(), true};
 	return value;
 }
 
@@ -1051,7 +1053,7 @@ bool test_three(char** args, bool newer_than_missing, test_failure& fail) {
 // this builtin exists to make: an unimplemented `test` returned 0, so
 // `test 1 = 2` was indistinguishable from success (#35).
 builtin_result run_test(std::string_view invoked_as, char** args, size_t count,
-                        bool newer_than_missing) {
+                        bool newer_than_missing, bool zsh_words) {
 	test_failure fail;
 	bool value = false;
 	switch (count) {
@@ -1071,7 +1073,7 @@ builtin_result run_test(std::string_view invoked_as, char** args, size_t count,
 				value = parser.parse_expression();
 				fail = parser.fail;
 				if (!fail.message && !parser.done())
-					fail = {"unexpected operator", parser.peek()};
+					fail = {"unexpected operator", parser.peek(), true};
 			}
 			break;
 		default: {
@@ -1081,13 +1083,16 @@ builtin_result run_test(std::string_view invoked_as, char** args, size_t count,
 			// Arguments left over are an error, not something to ignore: without this
 			// `test 1 = 1 junk` would report the truth of its first three operands.
 			if (!fail.message && !parser.done())
-				fail = {"unexpected operator", parser.peek()};
+				fail = {"unexpected operator", parser.peek(), true};
 			break;
 		}
 	}
 
 	if (fail.message != nullptr) {
-		if (fail.token.empty())
+		// zsh's words for operands left over, `(eval):[:1: too many arguments`.
+		if (zsh_words && fail.leftover)
+			report_zsh(invoked_as, "too many arguments");
+		else if (fail.token.empty())
 			report("%.*s: %s",
 			       static_cast<int>(invoked_as.size()), invoked_as.data(),
 			       fail.message);
@@ -1341,7 +1346,8 @@ builtin_result builtin_test(shell_state& state, char** argv) {
 		}
 		--count;
 	}
-	return run_test(name, argv + 1, count, state.opts().on(zsh_opt::opt::newerthanmissing));
+	return run_test(name, argv + 1, count, state.opts().on(zsh_opt::opt::newerthanmissing),
+	                state.opts().on(zsh_opt::opt::zshdiagnostics));
 }
 
 // --- special builtins --------------------------------------------------------
@@ -2347,7 +2353,7 @@ constexpr auto kKill = args::spec<kill_opts>(
 	args::option{'s', args::field<&kill_opts::signal>, args::value("SIGNAL")}
 		.help("the signal to send, by name or by number"));
 
-builtin_result builtin_kill(shell_state&, char** argv) {
+builtin_result builtin_kill(shell_state& state, char** argv) {
 	const char* signal_operand = nullptr;
 	bool list = false;
 	// POSIX XCU 1.4: `--` ends the options. `first_operand` cannot serve here - it
@@ -2405,13 +2411,35 @@ builtin_result builtin_kill(shell_state&, char** argv) {
 			return {kKillUsageError};
 		}
 	}
+	// zsh's words and zsh's status: one more for every pid that failed, and 1
+	// for a line with none, `(eval):kill:2: illegal pid: a`.
+	const bool zsh_words = state.opts().on(zsh_opt::opt::zshdiagnostics);
 	// The ticket's case, and the reason for all of the above: a signal with no pid.
-	if (argv[i] == nullptr)
+	if (argv[i] == nullptr) {
+		if (zsh_words) {
+			report_zsh("kill", "not enough arguments");
+			return {1};
+		}
 		return kill_usage();
+	}
 
 	int status = 0;
 	for (; argv[i] != nullptr; ++i) {
 		pid_t pid = 0;
+		if (zsh_words) {
+			if (!read_pid_operand(argv[i], pid)) {
+				report_zsh("kill", "illegal pid: %s", argv[i]);
+				++status;
+			} else if (::kill(pid, signo) != 0) {
+				const int error = errno;
+				tl::string what{"kill "};
+				what.append(argv[i]);
+				what.append(" failed");
+				report_zsh_reason("kill", what.view(), error);
+				++status;
+			}
+			continue;
+		}
 		if (!read_pid_operand(argv[i], pid)) {
 			report("kill: %s: not a process id", argv[i]);
 			status = kKillUsageError;
@@ -3026,6 +3054,12 @@ int getopts_step(shell_state& state, char** argv, bool& refused) {
 	const std::string_view letters = quiet ? optstring.substr(1) : optstring;
 
 	const getopts_arguments args{state, argv};
+	// zsh's `+x` options, which it takes even under POSIX_BUILTINS: the name
+	// gets `+x` rather than `x`. Not dash's or bash's, whose getopts stops at a
+	// `+` word as POSIX has it, so not under the sh or the bash preset.
+	const emulation shell = state.current_emulation().shell;
+	const bool plus_options = shell != emulation::sh && shell != emulation::bash;
+	const bool zsh_words = state.opts().on(zsh_opt::opt::zshdiagnostics);
 
 	// OPTIND is read back from the variable on every call. That is the point of
 	// keeping it there: a caller's `OPTIND=1` has to be obeyed, and a hidden
@@ -3075,7 +3109,8 @@ int getopts_step(shell_state& state, char** argv, bool& refused) {
 		                                                   : std::string_view{};
 		// A lone `-` is an operand, not an option: it is a word of length 1, which
 		// is why the size test comes before the letter is looked at.
-		const bool is_option = word.size() >= 2 && word[0] == '-';
+		const bool is_option =
+		    word.size() >= 2 && (word[0] == '-' || (plus_options && word[0] == '+'));
 		if (!is_option || word == "--") {
 			if (word == "--")
 				++index;  // POSIX: OPTIND points PAST the `--`
@@ -3089,6 +3124,10 @@ int getopts_step(shell_state& state, char** argv, bool& refused) {
 
 	const std::string_view word = args[index - 1];
 	const char option = word[offset];
+	// The option as the name and OPTARG get it: `x`, or `+x` from a `+` word.
+	const char signed_option[2] = {'+', option};
+	const std::string_view shown = word[0] == '+' ? std::string_view{signed_option, 2}
+	                                              : std::string_view{&option, 1};
 	++offset;
 	// The word is finished the moment its last letter is taken, and the index moves
 	// on then rather than at the start of the next call. Anything else would report
@@ -3104,10 +3143,13 @@ int getopts_step(shell_state& state, char** argv, bool& refused) {
 		write_optind(word_done ? index + 1 : index, word_done ? 0 : offset);
 		write(name, "?");
 		if (quiet) {
-			write("OPTARG", std::string_view{&option, 1});
+			write("OPTARG", shown);
 		} else {
 			erase("OPTARG");
-			report("getopts: illegal option -%c", option);
+			if (zsh_words)
+				report_zsh({}, "bad option: %c%c", word[0], option);
+			else
+				report("getopts: illegal option -%c", option);
 		}
 		// Zero, not one: POSIX gives status >0 to the END of the options, and an
 		// unknown option was still an option FOUND. `while getopts ...` has to keep
@@ -3129,12 +3171,15 @@ int getopts_step(shell_state& state, char** argv, bool& refused) {
 			write_optind(index + 1, 0);
 			if (quiet) {
 				write(name, ":");
-				write("OPTARG", std::string_view{&option, 1});
+				write("OPTARG", shown);
 			} else {
 				write(name, "?");
 				erase("OPTARG");
-				report("getopts: option requires an argument -%c",
-				       option);
+				if (zsh_words)
+					report_zsh({}, "argument expected after %c%c option", word[0], option);
+				else
+					report("getopts: option requires an argument -%c",
+					       option);
 			}
 			return 0;
 		}
@@ -3147,7 +3192,7 @@ int getopts_step(shell_state& state, char** argv, bool& refused) {
 		write_optind(word_done ? index + 1 : index, word_done ? 0 : offset);
 	}
 
-	write(name, std::string_view{&option, 1});
+	write(name, shown);
 	return 0;
 }
 
@@ -4010,7 +4055,103 @@ builtin_result builtin_unalias(shell_state& state, char** argv) {
 	return {status};
 }
 
+// zsh's `shift [-p] [n] [name...]` (B08shift), in the zsh and lesh presets:
+// `-p` takes from the end, each name is an Array shifted instead of the
+// positional parameters, and n is arithmetic. A name that is no Array is passed
+// over in silence. Every refusal is status 1 and the shell goes on, as zsh's
+// shift is no special builtin there.
+constexpr builtin_result kShiftRefused{1, control_flow::normal, 1, failure_kind::operational};
+
+[[gnu::cold]] builtin_result zsh_shift(shell_state& state, char** argv) {
+	bool pop = false;
+	size_t at = 1;
+	for (; argv[at] != nullptr && argv[at][0] == '-' && argv[at][1] != '\0'; ++at) {
+		const std::string_view word{argv[at]};
+		if (word == "--") {
+			++at;
+			break;
+		}
+		// `-1` is a count, and refused as one below.
+		if (word[1] >= '0' && word[1] <= '9')
+			break;
+		for (size_t k = 1; k < word.size(); ++k) {
+			if (word[k] != 'p') {
+				report_zsh("shift", "bad option: -%c", word[k]);
+				return kShiftRefused;
+			}
+		}
+		pop = true;
+	}
+	int64_t count = 1;
+	// A first operand naming an Array is a name, as zsh's getaparam decides.
+	if (argv[at] != nullptr && !(state.is_array(argv[at]) && !state.is_hash(argv[at]))) {
+		arithmetic_result r;
+		evaluate_into(argv[at], state,
+		              static_cast<uint8_t>(state.arithmetic_mode() | arith_blank_zero), r);
+		if (!r.ok) {
+			if (!r.assignment_refused)
+				report_zsh("shift", "%s", r.zsh_error != nullptr ? r.zsh_error : "bad math expression");
+			return kShiftRefused;
+		}
+		count = r.value;
+		++at;
+		if (count < 0) {
+			report_zsh("shift", "argument to shift must be non-negative");
+			return kShiftRefused;
+		}
+	}
+	const auto too_many = [] {
+		report_zsh("shift", "shift count must be <= $#");
+		return kShiftRefused;
+	};
+	if (argv[at] == nullptr) {
+		const size_t have = state.positional_count();
+		if (static_cast<uint64_t>(count) > have)
+			return too_many();
+		if (!pop) {
+			(void)state.shift_positional(static_cast<size_t>(count));
+			return {0};
+		}
+		tl::vector<std::string_view> kept;
+		kept.reserve(have - static_cast<size_t>(count));
+		for (size_t i = 1; i + static_cast<size_t>(count) <= have; ++i) {
+			std::string_view one;
+			(void)state.positional_at(i, one);
+			kept.push_back(one);
+		}
+		// The views point into the frame set_positional replaces: copied out first.
+		tl::vector<tl::string> held;
+		held.reserve(kept.size());
+		for (const std::string_view one : kept)
+			held.emplace_back(one);
+		for (size_t i = 0; i < held.size(); ++i)
+			kept[i] = held[i].view();
+		state.set_positional(std::span<const std::string_view>{kept.data(), kept.size()});
+		return {0};
+	}
+	int status = 0;
+	for (; argv[at] != nullptr; ++at) {
+		const std::string_view name{argv[at]};
+		if (!state.is_array(name) || state.is_hash(name))
+			continue;
+		const size_t have = state.array_length(name);
+		if (static_cast<uint64_t>(count) > have) {
+			status = 1;
+			(void)too_many();
+			continue;
+		}
+		if (count == 0)
+			continue;
+		const auto n = static_cast<int64_t>(have);
+		if (!(pop ? state.splice(name, n - count + 1, n, {}) : state.splice(name, 1, count, {})))
+			status = 1;
+	}
+	return {status, control_flow::normal, 1, failure_kind::operational};
+}
+
 builtin_result builtin_shift(shell_state& state, char** argv) {
+	if (zsh_reads_status_as_math(state))
+		return zsh_shift(state, argv);
 	// `shift` IS THE SIXTH UTILITY OF THE `first_operand` SHAPE and was reading
 	// argv[1] directly, which is two defects in one line. `shift notanumber` went
 	// through std::atoi as 0 and shifted NOTHING while reporting success; and
@@ -4070,7 +4211,10 @@ builtin_result builtin_shift(shell_state& state, char** argv) {
 // `break x` both reach atoi as something <= 0, and a NEGATIVE level would make
 // consume_loop_flow's `--_flow_level <= 0` true at the first loop and leave the
 // operand indistinguishable from 1.
-bool read_flow_level(std::string_view name, char* const* argv, int& level) {
+//
+// zsh's words under zshdiagnostics, `(eval):break:2: argument is not positive: 0`.
+bool read_flow_level(const shell_state& state, std::string_view name, char* const* argv,
+                     int& level) {
 	const size_t operand = first_operand(argv);
 	if (argv[operand] == nullptr)
 		return true;  // no operand: the default of one stands
@@ -4090,29 +4234,48 @@ bool read_flow_level(std::string_view name, char* const* argv, int& level) {
 	const int64_t value =
 		parsed.status == numeric_parse::not_a_number ? 0 : parsed.value;
 	if (value == 0) {
-		report("%.*s: %.*s: not a positive integer",
-		       static_cast<int>(name.size()), name.data(),
-		       static_cast<int>(text.size()), text.data());
+		// zsh names the number it read, which is 0 for anything not one.
+		if (state.opts().on(zsh_opt::opt::zshdiagnostics)) {
+			const bool negative =
+			    text.size() > 1 && text[0] == '-' && text[1] != '0' &&
+			    text.find_first_not_of("0123456789", 1) == std::string_view::npos;
+			const std::string_view shown = negative ? text : std::string_view{"0"};
+			report_zsh(name, "argument is not positive: %.*s", static_cast<int>(shown.size()),
+			           shown.data());
+		} else {
+			report("%.*s: %.*s: not a positive integer",
+			       static_cast<int>(name.size()), name.data(),
+			       static_cast<int>(text.size()), text.data());
+		}
 		return false;
 	}
 	level = static_cast<int>(value);
 	return true;
 }
 
-builtin_result builtin_break(shell_state&, char** argv) {
+// A level `break` or `continue` refused: 2, as for any other builtin's usage
+// error, and what dash answers. Both are SPECIAL, so try_run_builtin turns the
+// non-zero status into an exit for a non-interactive shell - which is what dash
+// does too. zsh makes it its error abort instead, status 1: the loop and the
+// rest of the `eval` are abandoned and the shell goes on. Not bash's, which
+// breaks the loop with status 1, so the bash preset keeps the floor's answer.
+builtin_result refused_flow_level(const shell_state& state) {
+	if (state.opts().on(zsh_opt::opt::zshdiagnostics) && state.opts().on(zsh_opt::opt::errorabort))
+		return {1, control_flow::exit_shell, 1, failure_kind::aborts};
+	return {2};
+}
+
+builtin_result builtin_break(shell_state& state, char** argv) {
 	int level = 1;
-	// 2, as for any other builtin's usage error, and what dash answers. `break` is
-	// SPECIAL, so try_run_builtin turns the non-zero status into an exit for a
-	// non-interactive shell - which is what dash does too.
-	if (!read_flow_level("break", argv, level))
-		return {2};
+	if (!read_flow_level(state, "break", argv, level))
+		return refused_flow_level(state);
 	return {0, control_flow::break_loop, level};
 }
 
-builtin_result builtin_continue(shell_state&, char** argv) {
+builtin_result builtin_continue(shell_state& state, char** argv) {
 	int level = 1;
-	if (!read_flow_level("continue", argv, level))
-		return {2};
+	if (!read_flow_level(state, "continue", argv, level))
+		return refused_flow_level(state);
 	return {0, control_flow::continue_loop, level};
 }
 

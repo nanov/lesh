@@ -550,7 +550,19 @@ void flush_command_streams() {
 //
 // POSIX: 127 when the command was not found, 126 when it was found but could
 // not be executed.
+//
+// zsh's words under zshdiagnostics: `command not found: x` for a name the
+// search did not find, and the lowered strerror before the name for anything
+// else, `no such file or directory: ./x` and `permission denied: ./x` among them.
 int report_exec_failure(const char* name, int failure) {
+	const shell_state* state = g_diagnostic_state;
+	if (state != nullptr && state->opts().on(zsh_opt::opt::zshdiagnostics)) {
+		if (failure == ENOENT && std::strchr(name, '/') == nullptr)
+			report_zsh({}, "command not found: %s", name);
+		else
+			report_zsh_errno({}, failure, name);
+		return failure == ENOENT ? 127 : 126;
+	}
 	report("%s: %s", name, failure == ENOENT ? "not found" : std::strerror(failure));
 	return failure == ENOENT ? 127 : 126;
 }

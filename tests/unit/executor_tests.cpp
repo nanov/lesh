@@ -1260,6 +1260,7 @@ TEST_F(ExecutorTest, AnUnwindBeforeAndKeepsTheStatusTheBuiltinReported) {
 // --- `break 0` is an error, not a no-op ---------------------------------------
 
 TEST_F(ExecutorTest, AZeroOperandToBreakIsAnError) {
+	state.install_emulation({emulation::sh, true});
 	// Zero levels is what consume_loop_flow reads as "already arrived", so the
 	// break vanished and the loop ran on into `echo reached`. break-p.tst's
 	// 'zero operand' wants a diagnostic and a non-zero status; dash exits 2.
@@ -1272,6 +1273,7 @@ TEST_F(ExecutorTest, AZeroOperandToBreakIsAnError) {
 }
 
 TEST_F(ExecutorTest, ANonNumericOrNegativeOperandToBreakIsAnError) {
+	state.install_emulation({emulation::sh, true});
 	// atoi answered 0 for `x` and -1 for `-1`, and a negative level would make
 	// `--_flow_level <= 0` true at the first loop - indistinguishable from 1.
 	EXPECT_EQ(run("for i in 1; do break x; done 2>/dev/null"), 2);
@@ -2033,6 +2035,9 @@ TEST_F(ExecutorTest, ABreakWithNoEnclosingLoopDoesNothing) {
 	EXPECT_EQ(capture("if :; then break; echo x; fi"), "x\n");
 	// The operand is still checked: `break 0` is an error whether or not there is
 	// a loop to break, which is the rule the previous fix in this area established.
+	// zsh's error abort is 1 (A07control); dash's error is 2.
+	EXPECT_EQ(run("break 0 2>/dev/null"), 1);
+	state.install_emulation({emulation::sh, true});
 	EXPECT_EQ(run("break 0 2>/dev/null"), 2);
 }
 
@@ -2398,6 +2403,7 @@ TEST_F(ExecutorTest, AnExitStatusIsTakenModulo256RatherThanRefused) {
 }
 
 TEST_F(ExecutorTest, ShiftRefusesAnOperandThatIsNotANumber) {
+	state.install_emulation({emulation::sh, true});
 	EXPECT_EQ(run("( set -- a b c; shift notanumber ) 2>/dev/null"), 2);
 	EXPECT_EQ(run("( set -- a b c; shift 99999999999999999999 ) 2>/dev/null"), 2);
 	// A shift count takes no sign, so `-1` is malformed rather than negative.
@@ -2409,6 +2415,7 @@ TEST_F(ExecutorTest, ShiftRefusesBothWaysWithTheSAMEStatus) {
 	// refused" two different ways - 2 for an operand that will not parse, 1 for a
 	// count past the end - and #63 had already routed both through the one numeric
 	// parser, so nothing was left to separate them. dash answers 2 for both.
+	state.install_emulation({emulation::sh, true});
 	EXPECT_EQ(run("( set -- a; shift 5 ) 2>/dev/null"), 2);
 	EXPECT_EQ(run("( shift abc ) 2>/dev/null"), 2);
 	// Still fatal to a non-interactive shell, which is the half that was already
@@ -2416,6 +2423,73 @@ TEST_F(ExecutorTest, ShiftRefusesBothWaysWithTheSAMEStatus) {
 	EXPECT_EQ(capture("set -- a; shift 5 2>/dev/null; echo notreached"), "");
 	// And a shift that FITS is untouched by any of this.
 	EXPECT_EQ(capture("set -- a b c; shift 2; echo \"[$#][$1]\""), "[1][c]\n");
+}
+
+// B08shift: zsh's shift takes `-p` from the end, shifts the Arrays it names, reads
+// its count as arithmetic, and a refusal is status 1 the shell goes on from.
+TEST_F(ExecutorTest, ZshShiftTakesFromTheEndAndShiftsArrays) {
+	grammar_from_state = true;
+	EXPECT_EQ(capture("set -- 1 2 3 4 5 6; shift -p 2; echo $*; shift 1+1; echo $*"),
+	          "1 2 3 4\n3 4\n");
+	EXPECT_EQ(capture("a=(1 2 3 4) b=(x y z); shift 2 a b; echo \"$a|$b\"; shift -p a; echo $a; "
+	                  "s=str; shift s; echo $? $s; e=(); shift e 2>/dev/null; echo $?"),
+	          "3 4|z\n3\n0 str\n1\n");
+	EXPECT_EQ(capture("set -- a; eval 'shift 3' 2>&1; echo $? $*; eval 'shift -1' 2>&1; "
+	                  "eval 'shift -x' 2>&1; echo after"),
+	          "(eval):shift:1: shift count must be <= $#\n1 a\n"
+	          "(eval):shift:1: argument to shift must be non-negative\n"
+	          "(eval):shift:1: bad option: -x\nafter\n");
+}
+
+// zsh's words where ztst asserts them (A02alias, C02cond, A07control, B11kill).
+TEST_F(ExecutorTest, ZshDiagnosticsWordTheCommonFailuresAsZshDoes) {
+	grammar_from_state = true;
+	EXPECT_EQ(capture("eval no_such_command_ztst 2>&1; echo $?; eval ./no/such 2>&1; echo $?"),
+	          "(eval):1: command not found: no_such_command_ztst\n127\n"
+	          "(eval):1: no such file or directory: ./no/such\n127\n");
+	EXPECT_EQ(capture("eval '[ -n a b ]' 2>&1; echo $?; eval 'test -n a -a -n b c' 2>&1; echo $?; "
+	                  "eval '[[ -fail x ]]' 2>&1; echo $?"),
+	          "(eval):[:1: too many arguments\n2\n(eval):test:1: too many arguments\n2\n"
+	          "(eval):1: unknown condition: -fail\n2\n");
+}
+
+TEST_F(ExecutorTest, ShKeepsDashsWordsForTest) {
+	state.install_emulation({emulation::sh, true});
+	EXPECT_EQ(capture("eval '[ -n a b ]' 2>&1; echo $?"), "lesh:1:1: [: b: unexpected operator\n2\n");
+}
+
+TEST_F(ExecutorTest, ZshKillCountsTheFailedPids) {
+	EXPECT_EQ(capture("eval '(kill a b)' 2>&1; echo $?; eval '(kill -INT)' 2>&1; echo $?"),
+	          "(eval):kill:1: illegal pid: a\n(eval):kill:1: illegal pid: b\n2\n"
+	          "(eval):kill:1: not enough arguments\n1\n");
+	state.install_emulation({emulation::sh, true});
+	EXPECT_EQ(capture("(kill a b) 2>/dev/null; echo $?"), "2\n");
+}
+
+TEST_F(ExecutorTest, ZshBreakWithALevelThatIsNotPositiveAbortsTheEval) {
+	grammar_from_state = true;
+	EXPECT_EQ(capture("eval 'for i in 1 2; do continue 0; echo no; done; echo no' 2>&1; echo $?; "
+	                  "eval 'for i in 1; do break -2; done' 2>&1; echo after"),
+	          "(eval):continue:1: argument is not positive: 0\n1\n"
+	          "(eval):break:1: argument is not positive: -2\nafter\n");
+	state.install_emulation({emulation::sh, true});
+	EXPECT_EQ(capture("(for i in 1; do break 0; done; echo not reached) 2>/dev/null; echo $?"),
+	          "2\n");
+}
+
+TEST_F(ExecutorTest, ZshVOfASubscriptIsIssetvar) {
+	grammar_from_state = true;
+	EXPECT_EQ(capture("s=abc; [[ -v s[2] ]]; echo $?; a=(1 2 3); [[ -v a[2] ]]; echo $?; "
+	                  "[[ -v a[(i)9] ]]; echo $?; [[ -v a[(i)3] ]]; echo $?; [[ -v a[1]x ]]; echo $?; "
+	                  "[[ -v a[1][1] ]]; echo $?; [[ -v a[4] ]]; echo $?"),
+	          "1\n0\n1\n0\n1\n1\n1\n");
+}
+
+// zsh's rcquotes (A03quoting, E01options): `''` inside single quotes is one quote.
+TEST_F(ExecutorTest, RcquotesMakesTwoQuotesInsideSingleQuotesOne) {
+	EXPECT_EQ(capture("setopt rcquotes; eval \"echo 'it''s' '''' a'b''c'd\"; unsetopt rcquotes; "
+	                  "eval \"echo 'it''s' ''''\""),
+	          "it's ' ab'cd\nits \n");
 }
 
 // #273: every `shift` moved every remaining parameter, so draining N of them one
@@ -2520,6 +2594,7 @@ TEST_F(ExecutorTest, GetoptsWalksAThousandPositionalOptions) {
 }
 
 TEST_F(ExecutorTest, ShiftSilentlyShiftedNothingForABadOperand) {
+	state.install_emulation({emulation::sh, true});
 	// The failure mode, asserted directly: atoi's 0 asked to shift ZERO parameters,
 	// which succeeds, so the script carried on with its arguments untouched and no
 	// way to know. This is the stub-that-succeeds shape #24's resolution warned

@@ -56,3 +56,10 @@ alias hello='echo aliased'; unsetopt aliases; alias hello; whence -w hello
 
 --- printexitvalue: a failing command read from standard input
 "$TESTEE" -f <<<$'setopt printexitvalue\nfalse\nf() { false; }\nf\ntrue' 2>&1; echo $?
+
+--- rcquotes: two quotes inside single quotes are one
+setopt rcquotes
+eval "print -r -- 'one''quoted''expression' '''' x'a''b'y"
+eval "x='it''s'; print -r -- \$x; case \"a'b\" in 'a''b') echo matched;; esac"
+unsetopt rcquotes
+eval "print -r -- 'another''quoted''expression' ''''"

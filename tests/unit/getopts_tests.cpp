@@ -304,3 +304,22 @@ TEST_F(GetoptsTest, InZshACallStartsItsOwnParseAndTheCallersComesBack) {
 	// A `local OPTIND` is gone before the caller's index comes back.
 	EXPECT_EQ(capture("OPTIND=4; f() { local OPTIND=9; }; f; echo $OPTIND"), "4\n");
 }
+
+TEST_F(GetoptsTest, InZshAPlusWordIsAnOptionAndTheWordsAreZshs) {
+	// B10getopts: `+a` sets the name to `+a`, an option's argument may follow a
+	// plus too, and the diagnostics are zsh's, positioned in the function.
+	EXPECT_EQ(capture("f() {\nlocal OPTIND OPTARG o\nwhile getopts abc: o 2>&1; do echo \"$o$OPTARG\"; done\n}; "
+	                  "f -a +b +cx; f +c; f -x"),
+	          "a\n+b\n+cx\n"
+	          "f:2: argument expected after +c option\n?\n"
+	          "f:2: bad option: -x\n?\n");
+	// Quiet mode hands the signed letter to OPTARG.
+	EXPECT_EQ(capture("OPTIND=1; while getopts :ab: o +x +b; do echo \"$o/$OPTARG\"; done"),
+	          "?/+x\n:/+b\n");
+}
+
+TEST_F(GetoptsTest, InShAPlusWordEndsTheOptions) {
+	state.install_emulation({emulation::sh, true});
+	EXPECT_EQ(capture("OPTIND=1; while getopts ab o -a +b; do echo \"$o\"; done; echo $OPTIND"),
+	          "a\n2\n");
+}

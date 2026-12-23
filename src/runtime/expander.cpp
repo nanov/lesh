@@ -6251,6 +6251,9 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 	lexer lx{text};
 	if (ctx.process_subs) [[unlikely]]
 		lx.allow_process_subs(true, true);
+	// Where the last single-quoted segment ended: under rcquotes a second one
+	// starting there means `''` inside the quotes, one quote.
+	size_t single_quote_end = std::string_view::npos;
 
 	for (;;) {
 		const token seg = lx.next(ctx.mode);
@@ -6337,6 +6340,10 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 			} break;
 
 			case token_kind::seg_single_quoted: {
+				// zsh's rcquotes: `'it''s'` is `it's`.
+				if (seg.offset == single_quote_end && _options.on(zsh_opt::opt::rcquotes)) [[unlikely]]
+					append_quoted("'", ctx);
+				single_quote_end = seg.offset + seg.length;
 				// Nothing inside single quotes is ever special, and the quotes
 				// themselves are removed. An empty '' still starts a field. In a
 				// pattern the quoting becomes escapes rather than nothing.
