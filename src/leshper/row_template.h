@@ -21,14 +21,23 @@
 //            prompt's style grammar (`cyan.bold`). `match` is the field in the
 //            row's text with the letters the query matched highlighted, which
 //            is what the label has always drawn.
-//   type     reserved for a field's width rules; refused when given.
+//   type     the column's WIDTH RULE (#431), blank-separated words:
+//            `N` or `N%` a fixed width, `min=N[%]`, `max=N[%]`, `fill` (take
+//            the room left), `ellipsis` or `cut` (how a narrowed value ends)
+//            and `shrink=N` (1-9: which column gives first when the row is
+//            too wide). A percentage is of the screen for the popup and of
+//            the panel's width for a panel. `parse_row_type`.
 //   prefix,  bytes drawn around the field, and only when the field has a value
 //   postfix  on that row: `{source:extra::(:)}` draws `(file)` or nothing.
 //
 // A FIELD IS A COLUMN, aligned across the visible rows. A run of spaces between
 // two placements is the gap between their columns; any other literal is a
-// column of its own, the same on every row. `( )` groups are refused for now: a
-// field's prefix and postfix already show only with it.
+// column of its own, the same on every row.
+//
+// GROUPS `( )` (#431) are the prompt's: a group shows on a row when a field
+// inside it has a value there, and its literals and affixes go blank with it.
+// The columns stay, so the rows still line up; a group shown on no row of the
+// popup takes its literal columns out with it. Groups nest; each holds a field.
 //
 // PRESETS (owner, 2026-12-21). `minimal`, `short`, `medium` and `long` name a
 // template each (`row_preset_spelling`), so a user can pick one by name and
@@ -42,6 +51,7 @@
 #include "leshper/style_grammar.h"
 #include "leshper/surface.h"
 #include "leshper/theme_roles.h"
+#include "substrate/numeric.h"
 
 #include <array>
 #include <cstddef>
@@ -79,10 +89,29 @@ inline constexpr std::string_view directories_row_fields[] = {
 
 // An item that is no field: its text is its prefix run.
 inline constexpr std::uint8_t row_literal = 0xFFu;
+// An item in no group, and a group at the top of the row.
+inline constexpr std::uint8_t row_no_group = 0xFFu;
 // The role a field wears when its style slot names none: the field's own.
 inline constexpr std::uint8_t row_role_own = 0xFFu;
 // The row's kind's role (`kind_role`), the kind glyph's colour.
 inline constexpr std::uint8_t row_role_kind = 0xFEu;
+
+// One end of a width rule: cells, or a fraction in thousandths (`panel_extent`'s
+// shape; this header does not see panel.h). Neither set is unset.
+struct row_extent {
+	std::uint16_t cells = 0;
+	std::uint16_t permille = 0;
+
+	[[nodiscard]] constexpr bool set() const noexcept { return cells != 0 || permille != 0; }
+	[[nodiscard]] constexpr std::uint16_t of(std::uint16_t total) const noexcept {
+		return cells != 0 ? cells
+		                  : static_cast<std::uint16_t>(static_cast<std::uint32_t>(total) * permille / 1000u);
+	}
+	friend constexpr bool operator==(const row_extent&, const row_extent&) noexcept = default;
+};
+
+// How a value narrower than its column ends: the panel's own way, `…`, or cut.
+enum class row_cut : std::uint8_t { own, ellipsis, cut };
 
 // One column of the row: a field or a literal, its role or pen, the bytes
 // around it and the blank cells after it.
@@ -107,8 +136,22 @@ struct row_item {
 	std::uint8_t postfix_at = 0;
 	std::uint8_t postfix_length = 0;
 	style pen{};
+	// THE TYPE SLOT (#431). `width` fixes the column, `min` and `max` bound
+	// it; `fill` takes the room left. `shrink` 0 is the panel's own order.
+	row_extent width{};
+	row_extent min{};
+	row_extent max{};
+	bool fill = false;
+	row_cut cut = row_cut::own;
+	std::uint8_t shrink = 0;
+	// The innermost group the item is in (#431), or `row_no_group`.
+	std::uint8_t within = row_no_group;
 
 	[[nodiscard]] constexpr bool literal() const noexcept { return field == row_literal; }
+	// Whether the type slot said anything.
+	[[nodiscard]] constexpr bool typed() const noexcept {
+		return width.set() || min.set() || max.set() || fill || cut != row_cut::own || shrink != 0;
+	}
 	[[nodiscard]] constexpr bool affixed() const noexcept {
 		return !literal() && (prefix_length != 0 || postfix_length != 0);
 	}
@@ -122,8 +165,13 @@ struct row_template {
 
 	std::array<row_item, most_items> items{};
 	std::array<char, most_bytes> arena{};
+	// Each group's enclosing group (`row_no_group` at the top), in the order
+	// the groups open; a group holds at least one field, so at most one per
+	// item.
+	std::array<std::uint8_t, most_items> outer{};
 	std::uint8_t count = 0;
 	std::uint8_t used = 0;
+	std::uint8_t groups = 0;
 
 	// No template: the owner's `columns` are the row (`row_from_columns`).
 	[[nodiscard]] constexpr bool empty() const noexcept { return count == 0; }
@@ -149,6 +197,28 @@ struct row_template {
 			if (items[i].field == field)
 				return true;
 		return false;
+	}
+
+	// THE GROUPS A ROW SHOWS (#431), one bit each: every group holding a field
+	// `has(field)` says has a value on this row, and the groups around it.
+	// Zero, and no call to `has`, for a template without groups.
+	template <class Has>
+	[[nodiscard]] constexpr std::uint8_t shown_groups(Has&& has) const noexcept {
+		std::uint8_t mask = 0;
+		if (groups == 0)
+			return mask;
+		for (std::size_t i = 0; i < count; ++i) {
+			const row_item& one = items[i];
+			if (one.literal() || one.within == row_no_group || !has(one.field))
+				continue;
+			for (std::uint8_t g = one.within; g != row_no_group && (mask & (1u << g)) == 0; g = outer[g])
+				mask = static_cast<std::uint8_t>(mask | (1u << g));
+		}
+		return mask;
+	}
+	// Whether `one` is blank on a row that shows `mask`.
+	[[nodiscard]] static constexpr bool hidden(const row_item& one, std::uint8_t mask) noexcept {
+		return one.within != row_no_group && (mask & (1u << one.within)) == 0;
 	}
 
 	// Appends `bytes` to the arena; false when they do not fit.
@@ -308,10 +378,12 @@ enum class row_error : std::uint8_t {
 	field_twice,
 	bad_style,
 	bad_escape,
-	takes_no_type,
+	bad_type,
 	literal_needs_text,
 	literal_takes_no_type,
-	no_groups,
+	unbalanced_group,
+	unclosed_group,
+	empty_group,
 	too_many_items,
 	too_long,
 	no_field,
@@ -376,6 +448,124 @@ constexpr void unescape(std::string_view raw, buffer& out) noexcept {
 
 } // namespace row_template_detail
 
+// ---------------------------------------------------------------------------
+// The type slot: a column's width rule (#431).
+// ---------------------------------------------------------------------------
+
+namespace row_template_detail {
+
+// `N` (cells, 1-999) or `N%` (1-100) into `out`; false for anything else.
+[[nodiscard]] constexpr bool parse_extent(std::string_view word, row_extent& out) noexcept {
+	const bool percent = !word.empty() && word.back() == '%';
+	if (percent)
+		word.remove_suffix(1);
+	// The template is a completion or panel setting: that site's digits.
+	const numeric_result parsed = parse_integer(word, numeric_site::completion_setting);
+	if (parsed.status != numeric_parse::ok || parsed.value < 1 || parsed.value > (percent ? 100 : 999))
+		return false;
+	const auto value = static_cast<unsigned>(parsed.value);
+	out = {};
+	if (percent)
+		out.permille = static_cast<std::uint16_t>(value * 10);
+	else
+		out.cells = static_cast<std::uint16_t>(value);
+	return true;
+}
+
+} // namespace row_template_detail
+
+// A type slot's words onto `into`. False with `error_at` the failing word's
+// offset in `type`. Each word at most once; `ellipsis` and `cut` exclude each
+// other, and a fixed width excludes `fill`, `min` and `max`.
+[[nodiscard]] constexpr bool parse_row_type(std::string_view type, row_item& into,
+                                            std::size_t& error_at) noexcept {
+	using namespace row_template_detail;
+	row_item made = into;
+	std::size_t i = 0;
+	while (i < type.size()) {
+		if (type[i] == ' ') {
+			++i;
+			continue;
+		}
+		std::size_t end = i;
+		while (end < type.size() && type[end] != ' ')
+			++end;
+		const std::string_view word = type.substr(i, end - i);
+		error_at = i;
+		const auto bounded = [&](std::string_view key, row_extent& slot) {
+			return word.size() > key.size() && word.substr(0, key.size()) == key && !slot.set()
+			    && parse_extent(word.substr(key.size()), slot);
+		};
+		bool ok = false;
+		if (word == "fill") {
+			ok = !made.fill;
+			made.fill = true;
+		} else if (word == "ellipsis" || word == "cut") {
+			ok = made.cut == row_cut::own;
+			made.cut = word == "cut" ? row_cut::cut : row_cut::ellipsis;
+		} else if (word.substr(0, 4) == "min=") {
+			ok = bounded("min=", made.min);
+		} else if (word.substr(0, 4) == "max=") {
+			ok = bounded("max=", made.max);
+		} else if (word.substr(0, 7) == "shrink=") {
+			ok = word.size() == 8 && word[7] >= '1' && word[7] <= '9' && made.shrink == 0;
+			made.shrink = static_cast<std::uint8_t>(ok ? word[7] - '0' : 0);
+		} else {
+			ok = !made.width.set() && parse_extent(word, made.width);
+		}
+		if (!ok)
+			return false;
+		i = end;
+	}
+	if (made.width.set() && (made.fill || made.min.set() || made.max.set())) {
+		error_at = 0;
+		return false;
+	}
+	into = made;
+	return true;
+}
+
+// `one`'s type slot as `parse_row_type` reads it, canonical: the width, min,
+// max, fill, the ending and shrink, in that order.
+template <class Out>
+constexpr void spell_row_type(const row_item& one, Out& out) {
+	bool first = true;
+	const auto word = [&](std::string_view text) {
+		if (!first)
+			out.put(" ");
+		first = false;
+		out.put(text);
+	};
+	const auto extent = [&](std::string_view key, const row_extent& e) {
+		if (!e.set())
+			return;
+		word(key);
+		unsigned value = e.cells != 0 ? e.cells : e.permille / 10u;
+		char digits[4] = {};
+		std::size_t n = 0;
+		do {
+			digits[n++] = static_cast<char>('0' + value % 10);
+			value /= 10;
+		} while (value != 0 && n < 3);
+		while (n > 0)
+			out.put(std::string_view{&digits[--n], 1});
+		if (e.cells == 0)
+			out.put("%");
+	};
+	extent("", one.width);
+	extent("min=", one.min);
+	extent("max=", one.max);
+	if (one.fill)
+		word("fill");
+	if (one.cut != row_cut::own)
+		word(one.cut == row_cut::cut ? "cut" : "ellipsis");
+	if (one.shrink != 0) {
+		word("shrink=");
+		const char digit = static_cast<char>('0' + one.shrink);
+		out.put(std::string_view{&digit, 1});
+	}
+}
+
 // Compiles `text` - a preset's name or a template - into `out`, which is
 // written only when the answer is ok.
 [[nodiscard]] constexpr row_check compile_row_template(std::string_view text, row_fields fields,
@@ -392,11 +582,17 @@ constexpr void unescape(std::string_view raw, buffer& out) noexcept {
 		answer.at = at;
 		return answer;
 	};
-	// A new item at the end, in a group of its own.
+	// The group being filled (#431), where each opened, and whether it holds
+	// a field yet.
+	std::uint8_t current = row_no_group;
+	std::array<std::size_t, row_template::most_items> opened_at{};
+	std::array<bool, row_template::most_items> holds_field{};
+	// A new item at the end, in a gap group of its own and the open group.
 	const auto add = [&](row_item& into) -> bool {
 		if (made.count == row_template::most_items)
 			return false;
 		into.group = made.count;
+		into.within = current;
 		made.items[made.count++] = into;
 		return true;
 	};
@@ -465,8 +661,26 @@ constexpr void unescape(std::string_view raw, buffer& out) noexcept {
 		}
 		if (i >= text.size())
 			break;
-		if (text[i] == '(' || text[i] == ')')
-			return fail(row_error::no_groups, i);
+		if (text[i] == '(') {
+			// A group per field at most, so `most_items` of them.
+			if (made.groups == row_template::most_items)
+				return fail(row_error::too_many_items, i);
+			const std::uint8_t id = made.groups++;
+			made.outer[id] = current;
+			opened_at[id] = i;
+			current = id;
+			++i;
+			continue;
+		}
+		if (text[i] == ')') {
+			if (current == row_no_group)
+				return fail(row_error::unbalanced_group, i);
+			if (!holds_field[current])
+				return fail(row_error::empty_group, opened_at[current]);
+			current = made.outer[current];
+			++i;
+			continue;
+		}
 
 		// --- a placement ---
 		const std::size_t open_at = i;
@@ -540,12 +754,15 @@ constexpr void unescape(std::string_view raw, buffer& out) noexcept {
 				++field;
 			if (field == names.size())
 				return fail(row_error::unknown_field, slot_at[0]);
-			if (!slot[2].empty())
-				return fail(row_error::takes_no_type, slot_at[2]);
+			std::size_t type_at = 0;
+			if (!parse_row_type(slot[2], one, type_at))
+				return fail(row_error::bad_type, slot_at[2] + type_at);
 			if (seen[field])
 				return fail(row_error::field_twice, slot_at[0]);
 			seen[field] = true;
 			any_field = true;
+			for (std::uint8_t g = current; g != row_no_group; g = made.outer[g])
+				holds_field[g] = true;
 			// The directories panel's `path` is the row's text.
 			one.field = static_cast<std::uint8_t>(field);
 			if (!made.keep(prefix.view(), one.prefix_at, one.prefix_length)
@@ -557,6 +774,8 @@ constexpr void unescape(std::string_view raw, buffer& out) noexcept {
 		if (!add(one))
 			return fail(row_error::too_many_items, open_at);
 	}
+	if (current != row_no_group)
+		return fail(row_error::unclosed_group, opened_at[current]);
 	if (!any_field)
 		return fail(row_error::no_field, 0);
 	// THE POPUP SHOWS ITS LABEL: it is what goes under the word being completed.
@@ -577,10 +796,13 @@ constexpr void unescape(std::string_view raw, buffer& out) noexcept {
 		case row_error::field_twice: return "a field is shown twice";
 		case row_error::bad_style: return "not a role or a style";
 		case row_error::bad_escape: return "not an escape";
-		case row_error::takes_no_type: return "a row field takes no type";
+		case row_error::bad_type:
+			return "not a width rule (N, N%, min=N, max=N, fill, ellipsis, cut, shrink=1-9)";
 		case row_error::literal_needs_text: return "a literal needs text";
 		case row_error::literal_takes_no_type: return "a literal takes no type";
-		case row_error::no_groups: return "a row template has no groups";
+		case row_error::unbalanced_group: return "a ')' closes no group";
+		case row_error::unclosed_group: return "a '(' is not closed";
+		case row_error::empty_group: return "a group shows no field";
 		case row_error::too_many_items: return "more than eight columns";
 		case row_error::too_long: return "more than 64 bytes of text";
 		case row_error::no_field: return "it shows no field";
@@ -612,9 +834,39 @@ constexpr void spell_row_template(const row_template& from, row_fields fields, O
 			}
 		}
 	};
+	// The groups open around the item being spelled, outermost first (#431).
+	// An item's groups open after the gap before it and close before the gap
+	// after it.
+	using chain = std::array<std::uint8_t, row_template::most_items>;
+	chain open{};
+	std::size_t depth = 0;
+	const auto chain_of = [&](std::uint8_t within, chain& links) {
+		std::size_t n = 0;
+		for (std::uint8_t g = within; g != row_no_group && n < links.size(); g = from.outer[g])
+			links[n++] = g;
+		for (std::size_t a = 0; a < n / 2; ++a) {
+			const std::uint8_t t = links[a];
+			links[a] = links[n - 1 - a];
+			links[n - 1 - a] = t;
+		}
+		return n;
+	};
+	const auto common = [&](const chain& links, std::size_t n) {
+		std::size_t k = 0;
+		while (k < depth && k < n && open[k] == links[k])
+			++k;
+		return k;
+	};
 	for (std::size_t i = 0; i < from.count; ++i) {
 		const row_item& one = from.items[i];
 		const std::string_view spec = from.spec(one);
+		chain mine{};
+		const std::size_t links = chain_of(one.within, mine);
+		for (std::size_t k = common(mine, links); k < links; ++k) {
+			out.put("(");
+			open[k] = mine[k];
+			depth = k + 1;
+		}
 		if (one.literal() && spec.empty()) {
 			escaped(from.text(one), "{()\\");
 		} else if (one.literal()) {
@@ -626,12 +878,16 @@ constexpr void spell_row_template(const row_template& from, row_fields fields, O
 		} else {
 			out.put("{");
 			out.put(one.field < names.size() ? names[one.field] : std::string_view{"?"});
-			if (!spec.empty() || one.affixed()) {
+			if (!spec.empty() || one.typed() || one.affixed()) {
 				out.put(":");
 				out.put(spec);
 			}
+			if (one.typed() || one.affixed()) {
+				out.put(":");
+				spell_row_type(one, out);
+			}
 			if (one.affixed()) {
-				out.put("::");
+				out.put(":");
 				escaped(from.prefix(one), "{}:\\");
 				if (one.postfix_length != 0) {
 					out.put(":");
@@ -640,6 +896,11 @@ constexpr void spell_row_template(const row_template& from, row_fields fields, O
 			}
 			out.put("}");
 		}
+		// What the next item is not in closes before the gap.
+		chain next{};
+		const std::size_t next_links = i + 1 < from.count ? chain_of(from.items[i + 1].within, next) : 0;
+		for (const std::size_t keep = common(next, next_links); depth > keep; --depth)
+			out.put(")");
 		for (std::size_t g = 0; g < one.gap; ++g)
 			out.put(" ");
 	}

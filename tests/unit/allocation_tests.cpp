@@ -1972,6 +1972,25 @@ TEST_F(AllocationTest, AKeyInTheCompletionPopupAllocatesNothing) {
 			styled(named_key::up);
 	});
 	EXPECT_EQ(templated, 0u) << "a key in the templated popup reached the heap";
+
+	// #431: a group per row, width rules, a shrink order and `fill`: the
+	// groups are a bit mask and the widths stack arrays, so no heap either.
+	ASSERT_EQ(set_completion_setting(set, "popup.row",
+	                                 "{kind} {label:match:max=30% shrink=2}( · {source:extra:min=4})"
+	                                 " {description:extra:fill shrink=1}"),
+	          setting_status::ok);
+	ASSERT_EQ(set.popup.row.groups, 1u);
+	for (int i = 0; i < 14; ++i)
+		styled(named_key::down);
+	for (int i = 0; i < 14; ++i)
+		styled(named_key::up);
+	const size_t grouped = mallocs_during([&] {
+		for (int i = 0; i < 14; ++i)
+			styled(named_key::down);
+		for (int i = 0; i < 14; ++i)
+			styled(named_key::up);
+	});
+	EXPECT_EQ(grouped, 0u) << "a key in the grouped, width-ruled popup reached the heap";
 }
 
 // ADR-0023 section 8, #381: a warm repaint with panels open allocates nothing,
@@ -2162,6 +2181,22 @@ TEST_F(AllocationTest, AWarmRepaintOfTheFullHistoryPanelAllocatesNothing) {
 			refill();
 	});
 	EXPECT_EQ(refilled, 0u) << "refilling a templated history row reached the heap";
+
+	// #431: groups that hide with their fields, width rules and a shrink
+	// order: a blank cell for a hidden item, a column rule and an order array
+	// on the stack - still no heap.
+	ASSERT_NE(leshper::parse_panel_option(picker.options, "row",
+	                                      "{command:match:min=10 shrink=1}( · {duration::max=6 ellipsis})"
+	                                      "( {exit:red}) {cwd:extra:fill}",
+	                                      nullptr),
+	          0u);
+	for (int i = 0; i < 3; ++i)
+		refill();
+	const size_t grouped = mallocs_during([&] {
+		for (int i = 0; i < 10; ++i)
+			refill();
+	});
+	EXPECT_EQ(grouped, 0u) << "refilling a grouped, width-ruled history row reached the heap";
 }
 
 // §6.10's steady-state cost for the prompt composer (#157), as the number it is

@@ -838,8 +838,24 @@ void fill_picker_full(picker_scratch& scratch, const picker_state& picker) {
 		for (std::size_t r = 0; r < rows; ++r) {
 			const picker_row& one = picker.rows[r];
 			window.add_row();
+			// The groups this row shows (#431): a field has a value when its
+			// cell would not be blank.
+			const std::uint8_t shown = row.shown_groups([&](std::uint8_t field) {
+				switch (static_cast<panel_field>(field)) {
+					case panel_field::command: return !one.text.empty();
+					case panel_field::duration: return one.duration_ms >= 0;
+					case panel_field::age: return one.time > 0 && picker.now > 0;
+					case panel_field::status: return one.has_status;
+					case panel_field::path: return !one.path.empty();
+				}
+				return false;
+			});
 			for (std::size_t c = 0; c < row.count; ++c) {
 				const row_item& item = row.items[c];
+				if (row_template::hidden(item, shown)) {
+					(void)window.add_cell({});
+					continue;
+				}
 				if (item.literal()) {
 					(void)window.add_cell(row.text(item));
 					continue;
@@ -1104,6 +1120,9 @@ struct popup_shape {
 	std::array<std::uint16_t, row_template::most_items> width{};
 	std::array<std::uint8_t, row_template::most_items> gap{};
 	std::array<bool, row_template::most_items> narrowed{};
+	// A row with the `origin` field shows it there, so its description does
+	// not fall back to it (#431: `long` showed a command's origin twice).
+	bool description_falls_back = true;
 	// The kind glyphs as drawn, and their widths, looked up once a paint.
 	std::array<std::string_view, item_kind_count> glyph{};
 	std::array<std::uint16_t, item_kind_count> glyph_width{};
@@ -1123,7 +1142,8 @@ std::string_view popup_text(const popup_shape& shape, popup_field field, const p
 	switch (field) {
 		case popup_field::kind: return shape.glyph[static_cast<std::size_t>(popup_kind(one))];
 		case popup_field::label: return one.text;
-		case popup_field::description: return popup_description(pager, one);
+		case popup_field::description:
+			return shape.description_falls_back ? popup_description(pager, one) : description_of(pager, one);
 		case popup_field::source: return popup_source(one);
 		case popup_field::origin: return popup_origin(one);
 	}
@@ -1163,6 +1183,7 @@ popup_shape measure_popup_shape(const pager_state& pager, const layout_input& in
                                 const panel_size& outer, int left) {
 	popup_shape shape;
 	shape.program = &program;
+	shape.description_falls_back = !program.shows(static_cast<std::uint8_t>(popup_field::origin));
 	const std::uint16_t budget = popup_row_budget(in.rows, look.max_height);
 	if (pager.candidates.empty() || budget == 0)
 		return shape;
@@ -1200,7 +1221,14 @@ popup_shape measure_popup_shape(const pager_state& pager, const layout_input& in
 			affix[c] = static_cast<std::uint16_t>(grapheme::string_width(program.prefix(item), in.width)
 			                                      + grapheme::string_width(program.postfix(item), in.width));
 	}
+	// The groups some row shows (#431): a group no row shows takes its
+	// literals out with it.
+	std::uint8_t ever = 0;
 	for (const pager_candidate& one : pager.candidates) {
+		if (program.groups != 0)
+			ever = static_cast<std::uint8_t>(ever | program.shown_groups([&](std::uint8_t field) {
+				return !popup_text(shape, static_cast<popup_field>(field), pager, one).empty();
+			}));
 		for (std::size_t c = 0; any_field && c < configured; ++c) {
 			const row_item& item = program.items[c];
 			if (item.literal())
@@ -1227,6 +1255,8 @@ popup_shape measure_popup_shape(const pager_state& pager, const layout_input& in
 		const bool label = !item.literal() && static_cast<popup_field>(item.field) == popup_field::label;
 		if (natural[c] == 0 && !label && !item.literal())
 			continue;
+		if (item.literal() && row_template::hidden(item, ever))
+			continue;
 		shape.item[shape.count] = static_cast<std::uint8_t>(c);
 		shape.width[shape.count] = std::max<std::uint16_t>(natural[c], label ? 1 : 0);
 		group[shape.count] = item.group;
@@ -1251,15 +1281,65 @@ popup_shape measure_popup_shape(const pager_state& pager, const layout_input& in
 		return sum;
 	};
 
+	// THE WIDTH RULES (#431): a fixed width replaces the natural one, `max`
+	// caps it and `min` raises it, min winning; a percentage is of the screen.
+	bool typed = false;
+	for (std::size_t i = 0; i < shape.count; ++i) {
+		const row_item& item = shape.of(i);
+		if (!item.typed())
+			continue;
+		typed = true;
+		const std::uint16_t natural_width = shape.width[i];
+		std::uint16_t w = natural_width;
+		if (item.width.set()) {
+			w = item.width.of(in.columns);
+		} else {
+			if (item.max.set())
+				w = std::min(w, item.max.of(in.columns));
+			if (item.min.set())
+				w = std::max(w, item.min.of(in.columns));
+		}
+		shape.width[i] = std::max<std::uint16_t>(w, 1);
+		shape.narrowed[i] = shape.width[i] < natural_width;
+	}
+
 	const int chrome = outer.columns;
 	const int cap = std::min<int>(look.width_cap(in.columns), std::max(1, in.columns - 1));
 	const int room = std::max(1, cap - chrome);
-	for (const popup_field giving : {popup_field::description, popup_field::source, popup_field::origin}) {
+	// THE TRUNCATION ORDER (#431): past the room, the columns give in their
+	// `shrink` order, a column without one at its field's - description 1,
+	// source 2, origin 3, label 4 - and ties left to right. A column dropped
+	// under three cells goes; the label and a column with a `min` narrow to
+	// it (the label to one cell) and stay. A fixed width, the kind and a
+	// literal never give.
+	const auto rank = [&](std::size_t i) -> std::uint8_t {
+		const row_item& item = shape.of(i);
+		if (item.literal() || item.width.set())
+			return 0;
+		if (item.shrink != 0)
+			return item.shrink;
+		switch (static_cast<popup_field>(item.field)) {
+			case popup_field::description: return 1;
+			case popup_field::source: return 2;
+			case popup_field::origin: return 3;
+			case popup_field::label: return 4;
+			case popup_field::kind: return 0;
+		}
+		return 0;
+	};
+	for (std::uint8_t giving = 1; giving <= 9 && total() > room; ++giving) {
 		for (std::size_t i = 0; i < shape.count; ++i) {
 			const int excess = total() - room;
-			if (excess <= 0 || !shape.is(i, giving) || shape.width[i] == 0)
+			if (excess <= 0 || shape.width[i] == 0 || rank(i) != giving)
 				continue;
-			if (shape.width[i] - excess >= 3) {
+			const row_item& item = shape.of(i);
+			const bool label = shape.is(i, popup_field::label);
+			if (label || item.min.set()) {
+				const int floor = std::max<int>(label ? 1 : 0, item.min.set() ? item.min.of(in.columns) : 0);
+				shape.width[i] = static_cast<std::uint16_t>(
+					std::max(floor, std::min<int>(shape.width[i], shape.width[i] - excess)));
+				shape.narrowed[i] = true;
+			} else if (shape.width[i] - excess >= 3) {
 				shape.width[i] = static_cast<std::uint16_t>(shape.width[i] - excess);
 				shape.narrowed[i] = true;
 			} else {
@@ -1267,13 +1347,32 @@ popup_shape measure_popup_shape(const pager_state& pager, const layout_input& in
 			}
 		}
 	}
-	for (std::size_t i = 0; i < shape.count; ++i) {
-		const int excess = total() - room;
-		if (excess > 0 && shape.is(i, popup_field::label)) {
-			shape.width[i] = static_cast<std::uint16_t>(std::max(1, shape.width[i] - excess));
-			shape.narrowed[i] = true;
+	// `fill` (#431): the room left goes to the fill columns, each up to its max.
+	if (typed) {
+		std::size_t fills = 0;
+		for (std::size_t i = 0; i < shape.count; ++i)
+			fills += shape.width[i] != 0 && shape.of(i).fill ? 1 : 0;
+		for (std::size_t pass = 0; fills != 0 && pass < 2 && total() < room; ++pass) {
+			const int left = room - total();
+			int share = left / static_cast<int>(fills);
+			int extra = left % static_cast<int>(fills);
+			for (std::size_t i = 0; i < shape.count; ++i) {
+				const row_item& item = shape.of(i);
+				if (shape.width[i] == 0 || !item.fill)
+					continue;
+				int grown = shape.width[i] + share + (extra > 0 ? 1 : 0);
+				if (extra > 0)
+					--extra;
+				if (item.max.set())
+					grown = std::min<int>(grown, std::max<int>(shape.width[i], item.max.of(in.columns)));
+				shape.width[i] = static_cast<std::uint16_t>(grown);
+			}
 		}
 	}
+	// `cut` ends a narrowed value without the `…`.
+	for (std::size_t i = 0; typed && i < shape.count; ++i)
+		if (shape.of(i).cut == row_cut::cut)
+			shape.narrowed[i] = false;
 	// The dropped columns go, so the gaps reach the ones that show.
 	std::uint8_t kept = 0;
 	for (std::size_t i = 0; i < shape.count; ++i) {
@@ -1344,7 +1443,8 @@ void fill_popup(popup_scratch& scratch, const popup_shape& shape, const pager_st
 	// Only the plain `{kind}`: an affix, a role or a style of its own makes it
 	// a column like any other.
 	const bool plain_kind = shape.count > 1 && shape.is(0, popup_field::kind) && !shape.of(0).affixed()
-	                        && !shape.of(0).styled && shape.of(0).role == row_role_own;
+	                        && !shape.of(0).styled && shape.of(0).role == row_role_own
+	                        && shape.of(0).within == row_no_group;
 	const std::size_t from = plain_kind && shape.width[0] == 1 && shape.gap[0] == 1 ? 1 : 0;
 	list.kinds = from == 1;
 	const std::uint16_t root = tree.add(list);
@@ -1378,8 +1478,16 @@ void fill_popup(popup_scratch& scratch, const popup_shape& shape, const pager_st
 		const pager_candidate& one = pager.candidates[i];
 		const panel_item_kind kind = popup_kind(one);
 		window.add_row(0, static_cast<std::uint8_t>(kind));
+		// The groups this row shows (#431); none asked for without groups.
+		const std::uint8_t shown = program.shown_groups([&](std::uint8_t field) {
+			return !popup_text(shape, static_cast<popup_field>(field), pager, one).empty();
+		});
 		for (std::size_t c = from; c < shape.count; ++c) {
 			const row_item& item = shape.of(c);
+			if (row_template::hidden(item, shown)) {
+				(void)window.add_cell({});
+				continue;
+			}
 			// The kind's own colour: the kind glyph's, or any item that asks for it.
 			const bool kind_pen = item.role == row_role_kind
 			                      || (item.role == row_role_own && !item.literal()

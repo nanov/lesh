@@ -463,6 +463,56 @@ whatever role the cell wears.
 `{origin:extra::(:)}` shows `(builtin)` on a builtin's row and nothing on a
 file's. The matched letters stay on the label's own letters.
 
+**The type slot is the column's width rule** (#431): words separated by
+blanks, each at most once.
+
+| Word | Meaning |
+|---|---|
+| `N`, `N%` | a fixed width: cells (1 to 999), or a percentage of the screen (the popup) or of the panel's width (a panel) |
+| `min=N`, `min=N%` | at least this wide; a minimum wins over a maximum |
+| `max=N`, `max=N%` | at most this wide |
+| `fill` | takes the room the other columns leave: the popup grows to its `max_width`, a panel column drops its built-in bounds |
+| `ellipsis`, `cut` | how a value too wide for its column ends: with `…`, or cut. The popup's default is `…`, a panel's is the cut. |
+| `shrink=N` | 1 to 9: when the row is too wide, columns give width in this order, lowest first |
+
+A fixed width excludes `min`, `max` and `fill`. Widths count the prefix and
+postfix. `{label:match:max=30%}`, `{cwd:extra:min=10 max=40% ellipsis}`,
+`{command:match:fill shrink=1}`.
+
+When the popup is wider than its room, columns give width in `shrink` order.
+A column without a `shrink` keeps its field's place: `description` 1,
+`source` 2, `origin` 3, `label` 4, ties left to right. A column that would be
+under three cells is left out; the label and a column with a `min` narrow to
+it (the label to one cell) and stay. A fixed width, the kind and a literal
+never give. In a panel the ranked columns give first, in order, then the rest
+from the last column back, as before.
+
+**Groups** `( )` work as in the prompt: a group shows on a row when a field
+inside it has a value there. On a row where it does not, its literals and
+affixes are blank, and the columns stay so the rows still line up. In the
+popup, a group shown on no row takes its literal columns out. Groups nest, and
+each must hold a field.
+
+```lua
+-- " · builtin" on a builtin's row, nothing on a file's
+lesh.complete{ popup = { row = "{kind} {label:match}( · {origin:extra})" } }
+-- the separator only on rows that have a duration
+lesh.panels.history{ row = "{command:match}( · {duration})" }
+```
+
+**Typed values.** `lesh.complete.row(...)` spells a template from parts and
+returns the string that `popup.row` and a panel's `row` take. A bare string is
+literal text, escaped for you, and its blanks are still gaps.
+`R.<field>(style, opts)` is a placement, with `opts = { type, prefix, postfix }`.
+`R.literal(text, style)` is styled text, and `R.group(...)` a group. A field
+name or width rule is checked when the template is set.
+
+```lua
+local R = lesh.complete.row
+lesh.complete{ popup = { row = R(R.kind(), " ", R.label("match", { type = "max=30" }),
+                                 R.group(" · ", R.origin("extra"))) } }
+```
+
 **Presets.** A value that is a preset's name is that preset's template:
 
 | Preset | popup | history | directories |
@@ -474,8 +524,9 @@ file's. The matched letters stay on the label's own letters.
 
 The popup's default is `medium`. Ctrl-R's built-in look is history's `short`,
 and `history_up`'s is `medium`. Each preset draws exactly what the built-in
-look draws. In `long`, a command's origin can show twice, because its
-description is its origin until a source supplies one.
+look draws. Until a source supplies one, a command's description is its
+origin, except in a row that shows `origin` itself (`long`), where the
+description is left empty so the origin does not show twice.
 
 **`columns` is sugar.** A `columns` value is compiled to the template it
 spells (`kind;label,description` is `medium`), so both draw through one
@@ -483,11 +534,10 @@ renderer. On a panel, `row` and `columns` are one option: an action's set
 that names either replaces the panel default's.
 
 **Refused**, with the byte offset of the mistake: an unknown field or one
-given twice, a popup template without `label`, a bad style, a type slot
-(reserved for width rules), a group `( )`, more than 8 columns or 64 bytes of
-literal text. Not built yet: width, minimum, maximum and ellipsis in the type
-slot, a configurable truncation order, groups that hide with their fields,
-typed values (`lesh.complete.row(...)`), Lua components, the `LESH_POPUP_ROW`
+given twice, a popup template without `label`, a bad style, a word the type
+slot does not take, a type slot on a literal, a `(` not closed or a `)` that
+closes nothing, a group without a field, more than 8 columns or groups, or 64
+bytes of literal text. Not built yet: Lua components, the `LESH_POPUP_ROW`
 variable and templates for the menu below the line.
 
 **Opening it from any key.** The `complete_popup` action is `complete_word`

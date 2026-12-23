@@ -824,6 +824,43 @@ TEST_F(LuaComplete, ThePopupRowIsATemplateAndReadsBack) {
 		<< lua.last_error();
 }
 
+// #431: `lesh.complete.row(...)` spells a template from typed parts - a string
+// is literal text, `R.<field>(style, opts)` a placement, `R.group(...)` a
+// group - and the result is the template string `row` takes.
+TEST_F(LuaComplete, TypedRowPartsSpellTheTemplate) {
+	const popup_settings& look = context_of(s).actions().completion.popup;
+	ASSERT_TRUE(run("local R = lesh.complete.row\n"
+	                "local t = R(R.kind(), ' ', R.label('match', { type = 'max=30 shrink=2', prefix = '‹' }),\n"
+	                "            R.group(' · ', R.origin('extra')), ' ', R.literal('(x)', 'red'),\n"
+	                "            R.field('source', nil, { postfix = ':' }))\n"
+	                "assert(t == '{kind} {label:match:max=30 shrink=2:‹}( · {origin:extra}) "
+	                "{literal:red::\\\\(x\\\\)}{source::::\\\\:}', t)\n"
+	                "lesh.complete{ popup = { row = t } }\n"
+	                "assert(lesh.complete.popup.row == '{kind} {label:match:max=30 shrink=2:‹} (· {origin:extra}) "
+	                "{literal:red::(x)}{source::::\\\\:}', lesh.complete.popup.row)"))
+		<< lua.last_error();
+	EXPECT_EQ(look.row.count, 6u);
+	EXPECT_EQ(look.row.groups, 1u);
+	// The same parts make a panel's row.
+	EXPECT_TRUE(run("local R = lesh.complete.row\n"
+	                "lesh.panels.history{ row = R(R.command('match'), R.group(' · ', R.duration())) }\n"
+	                "assert(lesh.panels.get('history', '', 'row') == '{command:match} (· {duration})')"))
+		<< lua.last_error();
+	// Mistakes: a part that is no part at the constructor, a bad field at the set.
+	EXPECT_FALSE(run("local R = lesh.complete.row; R(R.label(), 5)"));
+	EXPECT_NE(lua.last_error().find("lesh.complete.row: argument 2: expected a string or a row part, not number"),
+	          std::string::npos)
+		<< lua.last_error();
+	EXPECT_FALSE(run("local R = lesh.complete.row; R.label('a:b')"));
+	EXPECT_NE(lua.last_error().find("cannot be in it"), std::string::npos) << lua.last_error();
+	EXPECT_FALSE(run("local R = lesh.complete.row; R.label(nil, { width = 3 })"));
+	EXPECT_NE(lua.last_error().find("unknown key 'width'"), std::string::npos) << lua.last_error();
+	EXPECT_FALSE(run("lesh.complete.row.group()"));
+	EXPECT_FALSE(run("local R = lesh.complete.row; lesh.complete{ popup = { row = R(R.lable()) } }"));
+	EXPECT_NE(lua.last_error().find("lesh.complete: popup.row: expected a preset"), std::string::npos)
+		<< lua.last_error();
+}
+
 TEST_F(LuaComplete, ABadPopupFieldRaisesNamingItAndAppliesNothing) {
 	const std::pair<std::string_view, std::string_view> cases[] = {
 		{"lesh.complete{ popup = { max_heigth = 3 } }",

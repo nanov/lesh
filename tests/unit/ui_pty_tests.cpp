@@ -3626,6 +3626,29 @@ TEST(UiPtyCompletion, AnAnswerSplitAcrossReadsWithTypeaheadAroundItIsOneAnswer) 
 	EXPECT_EQ(shell.seen().find("4;1R"), std::string::npos) << "the answer was typed";
 }
 
+// #431: a row template built from typed parts, with a width rule and a group,
+// drawn by the real binary: the label cut to six cells with its `…`, the
+// source behind a `·` that shows with it.
+TEST(UiPtyCompletion, ATypedRowTemplateWithAWidthRuleAndAGroupDrawsThePopup) {
+	const scratch_home home{kRc};
+	home.write_config("init.lua",
+	                  "local R = lesh.complete.row\n"
+	                  "lesh.complete{ menu = 'popup', popup = { row = R(R.kind(), ' ',\n"
+	                  "  R.label('match', { type = 'max=6' }), R.group(' · ', R.source('extra'))) } }\n");
+	with_al_files(home);
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.wait_for(kPrompt));
+	shell.type("cd \"$HOME\"\r");
+	ASSERT_TRUE(shell.wait_for(kPrompt, 2));
+	ASSERT_TRUE(shell.wait_for(kPositionQuery, 2)) << "saw: " << shell.seen();
+	shell.type("\x1b[?5;1R");
+	shell.type("cat al\t");
+	EXPECT_TRUE(shell.wait_for_uncoloured("f album… · file")) << "saw: " << shell.uncoloured();
+	EXPECT_TRUE(shell.wait_for_uncoloured("f alpha… · file")) << "saw: " << shell.uncoloured();
+	shell.type("\x1b[B\r\r");
+	EXPECT_TRUE(shell.wait_for("content-of-alpha")) << "saw: " << shell.seen();
+}
+
 // The default placement (owner, 2026-12-21): below the word even at the
 // screen's bottom, the frame growing by the popup - no reserve above.
 TEST(UiPtyCompletion, AtTheScreensBottomThePopupStillOpensBelow) {

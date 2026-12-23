@@ -1935,6 +1935,117 @@ local function complete_provider(name, spec)
 end
 rawset(complete, "provider", complete_provider)
 
+-- --- lesh.complete.row (#431) -----------------------------------------------------
+--
+-- Typed values for a row template: `R(...)` spells the template string that
+-- `popup.row` and a panel's `row` take, from parts. A bare string is literal
+-- text (escaped, its blanks still gaps); `R.<field>(style, opts)` a placement,
+-- `opts = { type, prefix, postfix }`; `R.literal(text, style)` styled text;
+-- `R.group(...)` a group. The template is compiled when it is set, so a
+-- mistake in a field's name or a width rule raises there.
+
+local row_part_meta = {}
+
+local function row_escape(text)
+	return (text:gsub("[{}():\\]", "\\%0"):gsub("\n", "\\n"):gsub("\t", "\\t"))
+end
+
+local function row_slot(value, what, level)
+	if value == nil then
+		return ""
+	end
+	if type(value) ~= "string" then
+		error("lesh.complete.row: " .. what .. ": expected a string, not " .. type(value), level + 1)
+	end
+	if value:find("[:{}]") then
+		error("lesh.complete.row: " .. what .. ": a ':', '{' or '}' cannot be in it: '" .. value .. "'", level + 1)
+	end
+	return value
+end
+
+local function row_spell(level, ...)
+	local out = {}
+	for i = 1, select("#", ...) do
+		local part = select(i, ...)
+		if type(part) == "string" then
+			out[i] = row_escape(part)
+		elseif getmetatable(part) == row_part_meta then
+			out[i] = part.spelling
+		else
+			error("lesh.complete.row: argument " .. i .. ": expected a string or a row part, not "
+				.. type(part), level + 1)
+		end
+	end
+	return table.concat(out)
+end
+
+local function row_field(name, style, opts)
+	if type(name) ~= "string" or not name:match("^[%a_]+$") then
+		error("lesh.complete.row: not a field name: " .. tostring(name), 3)
+	end
+	if opts ~= nil and type(opts) ~= "table" then
+		error("lesh.complete.row: " .. name .. ": opts: expected a table, not " .. type(opts), 3)
+	end
+	opts = opts or {}
+	for key in next, opts do
+		if key ~= "type" and key ~= "prefix" and key ~= "postfix" then
+			error("lesh.complete.row: " .. name .. ": opts: unknown key '" .. tostring(key)
+				.. "' (type, prefix, postfix)", 3)
+		end
+	end
+	local prefix, postfix = opts.prefix, opts.postfix
+	for what, value in next, { prefix = prefix, postfix = postfix } do
+		if type(value) ~= "string" then
+			error("lesh.complete.row: " .. name .. ": " .. what .. ": expected a string, not " .. type(value), 3)
+		end
+	end
+	local slots = {
+		name,
+		row_slot(style, name .. ": style", 3),
+		row_slot(opts.type, name .. ": type", 3),
+		prefix and row_escape(prefix) or "",
+		postfix and row_escape(postfix) or "",
+	}
+	local last = #slots
+	while last > 1 and slots[last] == "" do
+		last = last - 1
+	end
+	return setmetatable({ spelling = "{" .. table.concat(slots, ":", 1, last) .. "}" }, row_part_meta)
+end
+
+local row = setmetatable({
+	field = function(name, style, opts)
+		return row_field(name, style, opts)
+	end,
+	literal = function(text, style)
+		if type(text) ~= "string" or text == "" then
+			error("lesh.complete.row.literal: expected a non-empty string, not " .. tostring(text), 2)
+		end
+		if style == nil then
+			return setmetatable({ spelling = row_escape(text) }, row_part_meta)
+		end
+		return setmetatable({
+			spelling = "{literal:" .. row_slot(style, "literal: style", 2) .. "::" .. row_escape(text) .. "}",
+		}, row_part_meta)
+	end,
+	group = function(...)
+		if select("#", ...) == 0 then
+			error("lesh.complete.row.group: expected at least one part", 2)
+		end
+		return setmetatable({ spelling = "(" .. row_spell(2, ...) .. ")" }, row_part_meta)
+	end,
+}, {
+	__index = function(_, name)
+		return function(style, opts)
+			return row_field(name, style, opts)
+		end
+	end,
+	__call = function(_, ...)
+		return row_spell(2, ...)
+	end,
+})
+rawset(complete, "row", row)
+
 -- --- lesh.lazy (#277) -----------------------------------------------------------------
 --
 -- A module `require`d on its first key, command or event (lazy.cpp). Config-only:
