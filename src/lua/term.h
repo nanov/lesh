@@ -18,6 +18,8 @@
 // (`binding_host::write_clipboard`, ui/clipboard.h): any bytes, base64'd
 // there. No host, too long, or refused: false.
 //
+// `lesh.term.notify` and `lesh.term.progress` (#409) are lua/term_signals.cpp.
+//
 // A LAZY ROOT KEY, like `lesh.sound`: nothing here exists until `lesh.term`
 // is first touched, or a `term_caps` or `color_scheme` handler subscribes.
 
@@ -35,6 +37,10 @@ void push_term(lua_State* L, key_bindings& bindings);
 // Pushes the caps view, building it (and pinning its strings) on the first
 // call. A `term_caps` handler's event is this view.
 void push_term_caps(lua_State* L, key_bindings& bindings);
+
+// Sets `notify` and `progress` (#409, lua/term_signals.cpp) on the table at
+// the top of the stack.
+void add_term_signals(lua_State* L, key_bindings& bindings);
 
 // Pushes `"dark"` (1) or `"light"` (2) - a `color_scheme` handler's
 // `scheme` - without allocating once the view exists.

@@ -14,6 +14,13 @@
 // default. `cursor` is off: a shape is a preference the terminal's own
 // configuration already states, and overriding it is only worth it to a vi
 // user, who turns it on.
+//
+// #409's signals. `status` (Rex's OSC 7501 program status) and `resume` (OSC
+// 7577 program resume) are on: each is written only where the terminal said
+// it reads it - `status` to Rex alone, `resume` only with a valid
+// `OSC7577_TOKEN` - so elsewhere they cost a flag test. `progress` (OSC 9;4,
+// a busy bar while a command runs) is off: it draws on the tab for every
+// command, `ls` included, which is a taste the user opts into.
 
 #include <cstdint>
 #include <string_view>
@@ -26,6 +33,9 @@ struct terminal_settings {
 	bool title = true;    // OSC 2: the directory at the prompt, the command while it runs
 	bool cursor = false;  // DECSCUSR: a bar to type, a block in vi command mode
 	bool steady = false;  // with `cursor`: the steady shapes rather than blinking ones
+	bool status = true;     // OSC 7501 (Rex): idle at the prompt, working, error
+	bool resume = true;     // OSC 7577: how a restored pane starts this lesh again
+	bool progress = false;  // OSC 9;4: busy while a command runs, cleared at the prompt
 
 	friend constexpr bool operator==(const terminal_settings&, const terminal_settings&) noexcept =
 		default;
@@ -44,6 +54,12 @@ struct terminal_settings {
 		return &settings.cursor;
 	if (name == "steady")
 		return &settings.steady;
+	if (name == "status")
+		return &settings.status;
+	if (name == "resume")
+		return &settings.resume;
+	if (name == "progress")
+		return &settings.progress;
 	return nullptr;
 }
 

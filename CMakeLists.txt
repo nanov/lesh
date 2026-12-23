@@ -725,6 +725,7 @@ add_library(lesh_lua STATIC
 	src/lua/stdlib.cpp
 	src/lua/stdlib.h
 	src/lua/term.cpp
+	src/lua/term_signals.cpp
 	src/lua/term.h
 	src/lua/timers.cpp
 	src/lua/timers.h)
@@ -838,6 +839,8 @@ add_library(lesh_ui STATIC
 	src/ui/terminal_caps.cpp
 	src/ui/terminal_caps.h
 	src/ui/terminal_integration.cpp
+	src/ui/terminal_signals.cpp
+	src/ui/loop_signals.cpp
 	src/ui/terminal_modes.h
 	src/ui/tty.cpp
 	src/ui/tty.h)
@@ -982,6 +985,7 @@ add_executable(lesh_tests
 	tests/unit/leshper_tests.cpp
 	tests/unit/leshper_paste_tests.cpp
 	tests/unit/terminal_integration_tests.cpp
+	tests/unit/terminal_signals_tests.cpp
 	tests/unit/ui_pty_tests.cpp
 	tests/unit/ui_session_tests.cpp
 	tests/unit/leshper_replay_tests.cpp
