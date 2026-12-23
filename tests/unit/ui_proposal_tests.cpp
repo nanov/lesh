@@ -210,12 +210,12 @@ TEST(UiProposal, ATimerDispatchSeesTheSameViewAKeystrokeDoes) {
 	// stores. The view is the state's now, so there is one - and this is the path
 	// that would have gone quietly wrong again if it were not.
 	looped driven;
+	ASSERT_TRUE(driven.show("git"));
+	// Once the offer is there: a timer started before it may expire before it.
 	std::uint64_t id = 0;
 	ASSERT_EQ(lesh_timer_start(&context_of(driven.loop.editor()).actions(), 5,
 	                           "probe_proposal", &id),
 	          LESH_OK);
-
-	ASSERT_TRUE(driven.show("git"));
 	ASSERT_TRUE(turn_until(driven.loop, [&] { return driven.seen.runs > 0; }));
 
 	EXPECT_EQ(driven.seen.status, LESH_OK);

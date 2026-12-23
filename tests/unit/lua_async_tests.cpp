@@ -127,14 +127,18 @@ TEST_F(LuaTimer, TheEventTableIsTheSameTableEveryCall) {
 }
 
 TEST_F(LuaTimer, MissedTicksCoalesceIntoOneCallWithTheirCount) {
+	const auto started = clock_type::now();
 	ASSERT_TRUE(run("calls, missed = 0, -1\n"
 	                "lesh.timer(10, function(ev) calls = calls + 1; missed = ev.missed end)"))
 		<< lua.last_error();
 	// Four intervals go by unfired - a command was running - and then one fire.
 	std::this_thread::sleep_for(std::chrono::milliseconds{45});
 	fire(0);
+	// At most the intervals there were: the sleep may be longer than it was asked.
+	const auto most = std::chrono::duration_cast<std::chrono::milliseconds>(
+		clock_type::now() - started).count() / 10;
 	EXPECT_TRUE(run("assert(calls == 1, calls)\n"
-	                "assert(missed >= 3 and missed <= 5, missed)"))
+	                "assert(missed >= 3 and missed <= " + std::to_string(most) + ", missed)"))
 		<< lua.last_error();
 }
 
