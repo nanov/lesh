@@ -1859,7 +1859,9 @@ int main(int argc, char** argv) {
 	// again - every lane parked, the batch applied, the frame painted. Lines of
 	// thirty-two characters, cleared with Ctrl-U between, so the line never grows
 	// past what a person types.
-	{
+	// And again with `lesh.complete.auto` on (#453): what an armed popup adds to a
+	// key. The pause itself is not in it, a run of keys never reaches one.
+	for (const bool automatic : {false, true}) {
 		struct table_knowledge final : public ui::shell_knowledge {
 			[[nodiscard]] ui::command_kind classify(std::string_view) const override {
 				return ui::command_kind::builtin;
@@ -1870,6 +1872,7 @@ int main(int argc, char** argv) {
 		ui::editor_host host{&knowledge};
 		driven_loop driver;
 		leshper::registry reg;
+		reg.completion.auto_open = automatic;
 		ui::owned_highlighter hl;
 		const ui::vector_history_source history = novel_history(500);
 		ui::owned_autosuggester sugg{&history};
@@ -1904,8 +1907,10 @@ int main(int argc, char** argv) {
 		const auto at = [&costs](double p) {
 			return costs[static_cast<std::size_t>(static_cast<double>(costs.size() - 1) * p)];
 		};
-		std::printf("\nkeystroke through the host, shipped reactor set (#270)\n");
-		std::printf("  %-44s p50 %.2f us  p95 %.2f us  (%zu keys)\n", "type to idle",
+		if (!automatic)
+			std::printf("\nkeystroke through the host, shipped reactor set (#270)\n");
+		std::printf("  %-44s p50 %.2f us  p95 %.2f us  (%zu keys)\n",
+		            automatic ? "type to idle, automatic popup" : "type to idle",
 		            at(0.5) / 1000.0, at(0.95) / 1000.0, costs.size());
 	}
 

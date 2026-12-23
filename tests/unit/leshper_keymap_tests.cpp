@@ -270,12 +270,13 @@ TEST(LeshperKeymapRegistry, TheDefaultsAreTheModesPlusTheirSubModes) {
 	// Every one of them is an ordinary keymap, which is the point: nothing in
 	// dispatch knows that five of these are pushed rather than swapped. The
 	// picker's (#251) and, since ADR-0023 step 4, the `history` panel's copy
-	// of it are two more.
+	// of it are two more. The popup that opens by itself (#453) has one that
+	// is not opaque, for while nobody has moved into it.
 	keymap_registry maps;
 	maps.install_defaults();
 	std::vector<std::string> names;
 	maps.names(names);
-	EXPECT_EQ(names, (std::vector<std::string>{"emacs", "history", "pager", "picker", "vi_command",
+	EXPECT_EQ(names, (std::vector<std::string>{"emacs", "history", "pager", "pager_auto", "picker", "vi_command",
 	                                           "vi_find_char", "vi_insert",
 	                                           "vi_operator_pending",
 	                                           "vi_replace_char", "vi_visual"}));

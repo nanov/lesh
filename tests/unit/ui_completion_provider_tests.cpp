@@ -151,10 +151,14 @@ struct fixture {
 		directories.file("", "notes.md");
 	}
 
-	completion_result run(std::string_view buffer, const completion_settings* settings = nullptr) {
+	// What a pause in the typing asks (#453).
+	completion_result pause(std::string_view buffer) { return run(buffer, nullptr, true); }
+	completion_result run(std::string_view buffer, const completion_settings* settings = nullptr,
+	                      bool automatic = false) {
 		completion_result result;
 		completion_query query{buffer, buffer.size()};
 		query.settings = settings;
+		query.automatic = automatic;
 		completer.complete(query, result);
 		return result;
 	}
@@ -636,6 +640,17 @@ TEST(UiCompleteProviderDescriptions, ATrioAnswerCarriesNone) {
 		EXPECT_EQ(one.description, 0u);
 }
 
+TEST(UiCompleteOnAPause, TextIsNotCompletedAndEverythingElseIs) {
+	fixture f;
+	EXPECT_EQ(fixture::texts(f.pause("ls al")), fixture::texts(f.run("ls al")));
+	EXPECT_FALSE(f.pause("ls al").candidates.empty());
+	for (const std::string_view line : {"ls \"al", "ls 'al", "ls \"$HO", "ls # al", "cat <<E\nls al"}) {
+		EXPECT_TRUE(f.pause(line).candidates.empty()) << line;
+	}
+	EXPECT_FALSE(f.run("ls \"al").candidates.empty()) << "Tab still does";
+	EXPECT_FALSE(f.pause("echo \"a\"; ls al").candidates.empty());
+}
+
 // ---------------------------------------------------------------------------
 // lesh.complete.provider
 // ---------------------------------------------------------------------------
@@ -738,6 +753,37 @@ TEST_F(LuaCompleteProvider, AProviderMayNotForkAndAnErrorPasses) {
 	::testing::internal::CaptureStderr();
 	(void)f.run("forky ");
 	EXPECT_TRUE(::testing::internal::GetCapturedStderr().empty());
+}
+
+TEST_F(LuaCompleteProvider, APauseStopsASlowFunctionAndLeavesItsWordsToTab) {
+	ASSERT_TRUE(run(R"(
+		spin, calls = true, 0
+		lesh.complete.provider("slow", function()
+			calls = calls + 1
+			local until_ = os.clock() + (spin and 0.2 or 0)
+			while os.clock() < until_ do end
+			return { "alone" }
+		end)
+		lesh.complete.provider("quick", function() return { "alone" } end)
+	)")) << lua.last_error();
+	EXPECT_EQ(fixture::texts(f.pause("quick al")), (std::vector<std::string>{"alone"}));
+
+	::testing::internal::CaptureStderr();
+	const auto started = std::chrono::steady_clock::now();
+	const completion_result stopped = f.pause("slow al");
+	const auto took = std::chrono::steady_clock::now() - started;
+	EXPECT_TRUE(::testing::internal::GetCapturedStderr().empty()) << "a budget is not an error";
+	EXPECT_TRUE(stopped.candidates.empty()) << "and not the files either";
+	EXPECT_LT(took, std::chrono::milliseconds{150});
+	EXPECT_TRUE(f.pause("slow al").candidates.empty());
+	ASSERT_TRUE(run("assert(calls == 1, calls)")) << "asked again on the next pause";
+
+	// Tab runs it to its end, and once it is quick the pause may ask again.
+	EXPECT_EQ(fixture::texts(f.run("slow al")), (std::vector<std::string>{"alone"}));
+	EXPECT_TRUE(f.pause("slow al").candidates.empty());
+	ASSERT_TRUE(run("spin = false"));
+	EXPECT_EQ(fixture::texts(f.run("slow al")), (std::vector<std::string>{"alone"}));
+	EXPECT_EQ(fixture::texts(f.pause("slow al")), (std::vector<std::string>{"alone"}));
 }
 
 TEST_F(LuaCompleteProvider, MistakesRaiseAtTheUsersLine) {

@@ -4,6 +4,7 @@
 #include "leshper/abi.h"
 #include "syntax/lexer.h"
 #include "syntax/token.h"
+#include "substrate/file_watch.h"
 #include "leshtl/small_string.h"
 #include "leshtl/vector.h"
 
@@ -548,6 +549,25 @@ bool name_matcher::positions(std::string_view name, tl::vector<leshper::panel_sp
 // C-6: the token under the cursor
 // ---------------------------------------------------------------------------
 
+namespace {
+
+// Whether `word` ends inside a quote it opened.
+bool ends_inside_quotes(std::string_view word) noexcept {
+	char open = 0;
+	for (std::size_t at = 0; at < word.size(); ++at) {
+		const char c = word[at];
+		if (c == '\\' && open != '\'')
+			++at;
+		else if (open == 0 && (c == '\'' || c == '"'))
+			open = c;
+		else if (c == open)
+			open = 0;
+	}
+	return open != 0;
+}
+
+} // namespace
+
 token_under_cursor classify_token(std::string_view buffer, std::size_t cursor) {
 	token_under_cursor found;
 	if (cursor > buffer.size())
@@ -560,6 +580,8 @@ token_under_cursor classify_token(std::string_view buffer, std::size_t cursor) {
 	bool at_command_start = true;
 	bool expecting_redirect_target = false;
 	bool covering_is_word = false;
+	bool here_doc = false;
+	bool here_doc_lines = false;
 	token target{};
 	bool target_at_command_start = true;
 	bool target_redirect = false;
@@ -586,6 +608,8 @@ token_under_cursor classify_token(std::string_view buffer, std::size_t cursor) {
 			break;
 		}
 
+		here_doc = here_doc || one.kind == token_kind::dless || one.kind == token_kind::dless_dash;
+		here_doc_lines = here_doc_lines || (here_doc && one.kind == token_kind::newline);
 		if (starts_a_command(one.kind)) {
 			at_command_start = true;
 			expecting_redirect_target = false;
@@ -617,6 +641,7 @@ token_under_cursor classify_token(std::string_view buffer, std::size_t cursor) {
 		return found;  // inside a comment or an operator: nothing to complete
 
 	const std::string_view typed = buffer.substr(target.offset, cursor - target.offset);
+	found.in_text = here_doc_lines || ends_inside_quotes(typed);
 
 	// `$name` and `${name`, and ONLY those two: the tail after the last `$` has
 	// to be a name for this to be a variable completion, which rules out `$(`,
@@ -811,7 +836,7 @@ public:
 		return true;
 	}
 
-	bool ask(std::string_view buffer, std::size_t cursor) {
+	bool ask(std::string_view buffer, std::size_t cursor, bool automatic) {
 		const shell_completer& o = _owner;
 		_buffer = buffer;
 		_cursor = cursor;
@@ -837,6 +862,7 @@ public:
 		request.prefix = o._words.back();
 		request.context = context_for(request.words, request.current);
 		request.knowledge = o._knowledge;
+		request.automatic = automatic;
 		provider_source source = provider_source::none;
 		if (!o._providers->dispatch(request, *this, source))
 			return false;
@@ -915,6 +941,7 @@ public:
 	}
 
 	void files() override { _want_files = true; }
+	void leave_to_key() override { _owner._left_to_key = true; }
 	void directories() override { _want_directories = true; }
 	void commands() override { _want_commands = true; }
 
@@ -998,8 +1025,9 @@ void shell_completer::complete(const completion_query& query, completion_result&
 	token_under_cursor found = classify_token(query.buffer, cursor);
 	into.replace_from = found.from;
 	into.replace_to = cursor;
-	if (found.source == completion_source::none)
+	if (found.source == completion_source::none || (query.automatic && found.in_text))
 		return;
+	_left_to_key = false;
 
 	// THE SETTINGS ARE A FIELD LOAD (#371): the registry's struct, borrowed
 	// through the query, or the defaults.
@@ -1022,6 +1050,7 @@ void shell_completer::complete(const completion_query& query, completion_result&
 	pass.match.typed = typed;
 	pass.match.fold_case = folds_case(settings.match_case, typed);
 	pass.groups = settings.groups;
+	pass.automatic = query.automatic;
 
 	// THE PROVIDER REGISTRY (#308): an argument - and only an argument - asks
 	// the command's providers first, ONCE, before any matching. What they put
@@ -1032,7 +1061,9 @@ void shell_completer::complete(const completion_query& query, completion_result&
 	bool answered = false;
 	if (_providers != nullptr && found.source == completion_source::path && !found.redirect_target) {
 		sink.emplace(*this, found, into);
-		answered = sink->ask(query.buffer, cursor);
+		answered = sink->ask(query.buffer, cursor, query.automatic);
+		if (_left_to_key)
+			return;
 		// `--color=al`: what is matched and replaced is `al` (#407).
 		if (answered && sink->narrowed()) {
 			into.replace_from = found.from;
@@ -1202,6 +1233,10 @@ void shell_completer::gather_paths(std::string_view directory, const gather_pass
 		joined.append(where);
 		where = std::move(joined);
 	}
+	// A NETWORK DIRECTORY IS A KEY'S TO READ (#453): nothing keeps its listing,
+	// so every pause would ask the server again.
+	if (pass.automatic && on_network_filesystem(where.empty() ? "." : where.c_str()))
+		return;
 	if (_cache != nullptr) {
 		gather_cached_paths(where, pass, out, dirs_only);
 		return;

@@ -1628,6 +1628,28 @@ int32_t lesh_pager_enter(lesh_editor* editor, uint32_t* enter_out);
 #define LESH_PAGER_MENU_POPUP 3u
 int32_t lesh_pager_menu(lesh_editor* editor, uint32_t* menu_out);
 
+/* THE POPUP THAT OPENS BY ITSELF (#453, `lesh.complete{ auto = true }`). It is
+ * the popup above filled by the same calls; these four are what differs while
+ * nobody has asked for it.
+ *
+ * `begin` says this call fills it: LESH_OK, and the `lesh_complete`,
+ * `lesh_pager_open` and `lesh_pager_show` after it are the automatic popup's -
+ * no row selected, the `pager_auto` keymap instead of `pager` and only once the
+ * host has drawn it, nothing shown when the only candidate is the word as typed. LESH_ERR_REFUSED when it
+ * may not open here: the setting is off, a picker, a focused panel, another
+ * menu or another sub-mode is up, or the mode is `vi_command`.
+ *
+ * `state` is LESH_OK while such a popup is on the screen and no key has moved
+ * into it,
+ * with `*stale_out` 1 when the word changed since it was filled. The first
+ * `lesh_pager_move` enters it, and `leave` goes back to waiting. `dismiss`
+ * closes it and keeps it closed until another word begins. Each is
+ * LESH_ERR_NOTFOUND when there is no such popup. */
+int32_t lesh_pager_auto_begin(lesh_editor* editor);
+int32_t lesh_pager_auto_state(lesh_editor* editor, int32_t* stale_out);
+int32_t lesh_pager_auto_leave(lesh_editor* editor);
+int32_t lesh_pager_auto_dismiss(lesh_editor* editor);
+
 /* RETIRED (#230, with F-29): the filter these two verbs fed no longer exists -
  * a printable typed over an open pager edits the BUFFER through the ordinary
  * `self_insert` floor and the completer re-runs over the grown token. The

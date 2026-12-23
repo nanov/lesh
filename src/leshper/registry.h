@@ -372,6 +372,10 @@ struct lesh_registry {
 	// `clear-screen` asked for a cleared terminal (#374): the host clears it,
 	// and this, when it carries out the turn's effects, and repaints.
 	bool clear_screen_pending = false;
+	// THE WORD ESCAPE CLOSED THE AUTOMATIC POPUP ON (#453), by where it starts;
+	// `no_word` when none. Read only while `completion.auto_open` is on.
+	static constexpr std::size_t no_word = static_cast<std::size_t>(-1);
+	std::size_t popup_dismissed = no_word;
 };
 
 // The editor, for the duration of one action call.
@@ -445,6 +449,10 @@ struct lesh_editor {
 	// past the call would be a second answer to "what is showing".
 	lesh::leshper::completion_candidates completion;
 	bool completion_ran = false;
+	// This call fills the automatic popup (#453, `lesh_pager_auto_begin`).
+	bool automatic = false;
+	// And the popup it fills again has its keys already, so it keeps them.
+	bool automatic_drawn = false;
 
 	// `lesh_history_move` staged a history entry or the draft this call (#253).
 	// The commit reads it to stamp `state::walk.landed` with the generation the

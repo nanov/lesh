@@ -282,7 +282,7 @@ local banner = setmetatable({
 -- the two name sets are disjoint.
 
 local complete_names = {
-	"case", "fuzzy", "menu", "colors", "groups", "dirs_first", "preselect", "enter", "popup",
+	"case", "fuzzy", "menu", "auto", "colors", "groups", "dirs_first", "preselect", "enter", "popup",
 	"popup.columns", "popup.row", "popup.max_width", "popup.max_height", "popup.placement",
 	"popup.scrollbar", "popup.doc", "popup.doc.enabled", "popup.doc.max_width", "popup.doc.max_height",
 }
@@ -291,6 +291,7 @@ local complete_values = {
 	menu = "'select', 'cycle', 'list', 'below' or 'popup'",
 	colors = "'ls' or 'none'",
 	fuzzy = "true or false",
+	auto = "true or false",
 	groups = "true or false",
 	dirs_first = "true or false",
 	preselect = "true or false",

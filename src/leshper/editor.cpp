@@ -545,10 +545,143 @@ void paste_into_picker(state& current, std::string_view pasted, effects& out) {
 
 } // namespace
 
+namespace {
+
+// A byte that ends a word: a blank or an operator's.
+constexpr bool ends_word(char c) noexcept {
+	switch (c) {
+		case ' ': case '\t': case '\n': case ';': case '|':
+		case '&': case '<': case '>': case '(': case ')':
+			return true;
+		default:
+			return false;
+	}
+}
+
+// A key that takes text away behind the cursor, by what it sends: Backspace in
+// its three spellings, and Ctrl-W.
+bool erases_backward(const key_event& key) noexcept {
+	if (key.named)
+		return key.key == named_key::backspace;
+	if (key.modifiers.ctrl)
+		return key.codepoint == 'h' || key.codepoint == 'w';
+	return key.codepoint == 0x7F || key.codepoint == 0x08 || key.codepoint == 0x17;
+}
+
+struct line_before {
+	generation gen;
+	position cursor;
+	std::size_t length;
+};
+
+// THE AUTOMATIC POPUP'S TURN (#453), after everything the event did. Two jobs:
+// a typed word arms the pause, and an open popup closes the moment the line is
+// no longer the word it was for.
+//
+// DECIDED FROM WHAT THE EVENT DID and not from which action ran, so a rebound
+// key, a paste, an accepted suggestion and a history recall need no list here:
+// typing is a self-inserting key after which the cursor moved over exactly the
+// bytes the line grew by.
+void follow_typing(state& current, const event& incoming, const line_before& before,
+                   effects& out) {
+	registry& reg = context_of(current).actions();
+	pager_state& pager = current.pager;
+	const bool on = reg.completion.auto_open;
+	const std::string_view text = current.buffer.text();
+	const std::size_t at = current.cursor.byte_offset();
+	const std::size_t was = before.cursor.byte_offset();
+	const bool edited = !(current.gen == before.gen);
+
+	const auto* const key = std::get_if<key_event>(&incoming);
+	const bool typed = edited && key != nullptr && is_self_inserting(*key) && at > was
+	                   && at - was <= 4 && text.size() == before.length + (at - was);
+	const bool erased = edited && key != nullptr && erases_backward(*key) && at < was
+	                    && text.size() + (was - at) == before.length;
+	const std::size_t start = typed || erased ? typed_word_start(text, at) : at;
+	const bool in_word = start < at && (at == text.size() || ends_word(text[at]));
+
+	const bool elsewhere = current.picker.active || current.panels.focused() != nullptr;
+	if (pager.automatic && pager.open) {
+		const std::string_view top = current.keymaps.layers.back();
+		bool keep = on && !elsewhere && !std::holds_alternative<signal_event>(incoming)
+		            && (top == keymap_registry::pager_auto || top == keymap_registry::pager
+		                || (current.keymaps.layers.size() == 1 && top != keymap_registry::vi_command))
+		            && (edited ? in_word && at > pager.replace_from.byte_offset() : at == was);
+		// Enter, Ctrl-C, a bound function: whatever writes below the line wants
+		// the popup's rows back first.
+		for (const effect& one : out)
+			keep = keep && !std::holds_alternative<line_accepted>(one)
+			       && !std::holds_alternative<line_cancelled>(one)
+			       && !std::holds_alternative<end_of_file>(one)
+			       && !std::holds_alternative<run_shell_function>(one);
+		if (!keep) {
+			close_automatic_popup(current);
+			out.push_back(render_request{});
+		} else if (edited) {
+			pager.stale = true;
+		}
+	}
+
+	if (!on || !in_word || elsewhere || current.keymaps.mode() == keymap_registry::vi_command)
+		return;
+	if (current.keymaps.layers.size() != 1
+	    && !(pager.automatic && current.keymaps.layers.size() == 2
+	         && current.keymaps.layers.back() == keymap_registry::pager_auto))
+		return;
+	// ESCAPE'S WORD (#453): closed until another word begins, even one begun at
+	// the same place.
+	if (typed && start == was)
+		reg.popup_dismissed = lesh_registry::no_word;
+	if (reg.popup_dismissed == start)
+		return;
+	reg.popup_dismissed = lesh_registry::no_word;
+	out.push_back(popup_pause{current.gen, current.cursor});
+}
+
+} // namespace
+
+std::size_t typed_word_start(std::string_view text, std::size_t at) noexcept {
+	while (at > 0) {
+		if (ends_word(text[at - 1])) {
+			std::size_t slashes = 0;
+			while (slashes + 1 < at && text[at - 2 - slashes] == '\\')
+				++slashes;
+			if (slashes % 2 == 0)
+				break;
+		}
+		--at;
+	}
+	return at;
+}
+
+bool automatic_popup_wants_its_keys(const state& current) noexcept {
+	return current.pager.automatic && current.pager.open && current.keymaps.layers.size() == 1;
+}
+
+void give_automatic_popup_its_keys(state& current) {
+	if (automatic_popup_wants_its_keys(current))
+		current.keymaps.push(keymap_registry::pager_auto);
+}
+
+void close_automatic_popup(state& current) {
+	if (!current.pager.automatic)
+		return;
+	// Wherever the layer is: a key may have pushed another above it.
+	tl::vector<tl::small_string>& layers = current.keymaps.layers;
+	for (std::size_t depth = layers.size(); depth-- > 1;) {
+		if (layers[depth] == keymap_registry::pager_auto || layers[depth] == keymap_registry::pager) {
+			layers.erase(layers.begin() + static_cast<std::ptrdiff_t>(depth));
+			break;
+		}
+	}
+	current.pager.clear();
+}
+
 effects step(state& current, const event& incoming,
              std::optional<std::chrono::steady_clock::time_point> now) {
 	log_event(incoming);   // #109's `event` category, and N-3's replay file
 	effects out;
+	const line_before before{current.gen, current.cursor, current.buffer.text().size()};
 
 	if (const auto* key = std::get_if<key_event>(&incoming)) {
 		handle_key(current, *key, now, out);
@@ -637,6 +770,9 @@ effects step(state& current, const event& incoming,
 	// function that injects text sees it take effect within the turn that
 	// injected it rather than on the next keystroke.
 	drain_pending(current, out);
+	// One branch when `lesh.complete.auto` is off (#453).
+	if (context_of(current).actions().completion.auto_open || current.pager.automatic)
+		follow_typing(current, incoming, before, out);
 	return out;
 }
 

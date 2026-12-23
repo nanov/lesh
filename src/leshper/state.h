@@ -555,6 +555,17 @@ struct pager_state {
 	// `complete_enter`, copied from the settings when the popup opens.
 	complete_enter enter = complete_enter::moved;
 
+	// THE POPUP OPENED BY ITSELF (#453). It holds no layer until the host has
+	// drawn it (`give_automatic_popup_its_keys`): a key typed before that was not
+	// typed at a popup, and is the line's whatever it is. Then it holds
+	// `pager_auto`, which lets every key but the ones that enter or close it
+	// through; entered, it holds `pager`, as a popup Tab opened does.
+	bool automatic = false;
+
+	// An automatic popup whose word has grown or shrunk since it was filled:
+	// the list is the last word's until the pause ends or a key moves into it.
+	bool stale = false;
+
 	// The candidates' match spans, each candidate a run of it (`first_span`,
 	// `span_count`). Empty unless the popup asked for them.
 	tl::vector<panel_span> spans;
@@ -594,6 +605,8 @@ struct pager_state {
 		unselected = false;
 		moved = false;
 		enter = complete_enter::moved;
+		automatic = false;
+		stale = false;
 		spans.clear();
 		descriptions.clear();
 		link_directory.clear();

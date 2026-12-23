@@ -74,6 +74,15 @@ enum class entry_kind : std::uintptr_t { file = 0, directory = 1 };
 
 } // namespace
 
+bool on_network_filesystem(const char* path) noexcept {
+#if defined(__linux__)
+	return remote(-1, path);
+#else
+	struct statfs fs {};
+	return ::statfs(path, &fs) == 0 && (fs.f_flags & MNT_LOCAL) == 0;
+#endif
+}
+
 file_watch::~file_watch() { close(); }
 
 file_watch::file_watch(file_watch&& other) noexcept

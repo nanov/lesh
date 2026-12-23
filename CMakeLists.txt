@@ -719,6 +719,7 @@ add_library(lesh_lua STATIC
 	src/lua/lazy.cpp
 	src/lua/lazy.h
 	src/lua/reactors.cpp
+	src/lua/runaway_guard.cpp
 	src/lua/reactors.h
 	src/lua/reload.cpp
 	src/lua/reload.h
@@ -1043,6 +1044,8 @@ add_executable(lesh_tests
 	tests/unit/leshper_panel_tests.cpp
 	tests/unit/leshper_theme_roles_tests.cpp
 	tests/unit/leshper_popup_tests.cpp
+	tests/unit/leshper_auto_popup_tests.cpp
+	tests/unit/ui_auto_popup_tests.cpp
 	tests/unit/leshper_hyperlink_tests.cpp
 	tests/unit/leshper_row_template_tests.cpp
 	tests/unit/leshnici_builtins_tests.cpp

@@ -52,6 +52,10 @@ inline lua::complete_abi make_complete_abi(provider_registry& registry) {
 		else if (what == 2)
 			sink.commands();
 	};
+	abi.automatic = [](void* c) -> bool {
+		return static_cast<provider_call*>(c)->request->automatic;
+	};
+	abi.leave_to_key = [](void* c) { static_cast<provider_call*>(c)->sink->leave_to_key(); };
 	abi.set_spec = [](void* r, std::string_view name, const spec::owner_hooks* hooks, void* userdata) {
 		static_cast<provider_registry*>(r)->set_user_spec(name, hooks, userdata);
 	};

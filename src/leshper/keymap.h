@@ -272,6 +272,10 @@ public:
 	// above are: registry.cpp's ABI doors push and pop it through THIS constant,
 	// so the map the pager opens and the map that closes it cannot drift.
 	static constexpr std::string_view pager = "pager";
+	// The completion popup's while it is open by itself and nobody has moved
+	// into it (#453). Not opaque: it binds the keys that enter or close the
+	// popup, and every other key is the line's.
+	static constexpr std::string_view pager_auto = "pager_auto";
 	// The picker's (#251): `zi`'s directory list, and any picker the host opens
 	// through `lesh_picker_open`. Opaque, so a key it does not bind never
 	// reaches the buffer it is searching on behalf of.

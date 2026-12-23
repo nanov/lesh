@@ -5,6 +5,7 @@
 #include "lua/key_bindings.h"
 #include "lua/protected.h"
 #include "lua/reload.h"
+#include "lua/runaway_guard.h"
 #include "lua/spec_compile.h"
 
 extern "C" {
@@ -12,6 +13,7 @@ extern "C" {
 #include "lua.h"
 }
 
+#include <chrono>
 #include <cstdio>
 
 namespace lesh::lua {
@@ -38,6 +40,8 @@ struct completion_providers::record {
 	std::uint32_t generation = 0;
 	bool live = false;
 	bool reported = false;
+	// Its last call took longer than a pause may (#453).
+	bool slow = false;
 	std::uint64_t errors = 0;
 	// A Lua builtin's spec (#422) rather than a provider: its `--help` usage
 	// line and its `builtin_spec_*` flags.
@@ -47,6 +51,14 @@ struct completion_providers::record {
 };
 
 namespace {
+
+// WHAT A COMPLETION FUNCTION MAY COST ON A PAUSE (#453). Its Lua cannot start a
+// program or wait for one (context.h), so all it can do is compute and read
+// files; the first is stopped at 10 ms of the thread's CPU, the guard's clock,
+// and the second is seen afterwards, past 50 ms on the wall. One that went over
+// is left to Tab, until a Tab finds it quick again.
+constexpr std::chrono::milliseconds kPauseBudget{10};
+constexpr std::chrono::milliseconds kPauseWall{50};
 
 // A kind name, as a provider's candidate spells it, to `lesh_pager_add`'s word.
 [[nodiscard]] std::uint32_t kind_of(std::string_view name) noexcept {
@@ -298,6 +310,7 @@ std::int32_t completion_providers::add(lua_State* L, std::string_view name, int 
 	found->line = line;
 	found->live = true;
 	found->reported = false;
+	found->slow = false;
 	generation = ++found->generation;
 	publish(*found);
 	return LESH_OK;
@@ -411,6 +424,11 @@ bool completion_providers::call_function(record& one, int fn_ref, void* call,
 	const complete_abi& abi = *self._abi;
 	lua_State* const L = self._lane;
 	const int base = lua_gettop(L);
+	const bool pause = abi.automatic != nullptr && abi.automatic(call);
+	if (pause && one.slow) {
+		abi.leave_to_key(call);
+		return true;
+	}
 
 	// The context table, refreshed in place: the words, then the rest.
 	lua_rawgeti(L, LUA_REGISTRYINDEX, fn_ref);
@@ -475,12 +493,22 @@ bool completion_providers::call_function(record& one, int fn_ref, void* call,
 	}
 
 	int rc = 0;
+	guarded_slice slice{kPauseBudget, "ran %d ms on a pause"};
+	const auto started = std::chrono::steady_clock::now();
 	{
 		const entered in{*self._tasks, entry::provider};
+		if (pause)
+			(void)guard_arm(L, slice);
 		rc = protected_call(L, 1, 1);
 	}
+	const bool stopped = pause && guard_disarm(L, slice);
+	one.slow = stopped || std::chrono::steady_clock::now() - started > kPauseWall;
 	bool answered = false;
-	if (rc != 0) {
+	if (stopped) {
+		// Not an error of the function's: a Tab lets it run to its end.
+		abi.leave_to_key(call);
+		answered = true;
+	} else if (rc != 0) {
 		self.report(one, lua_tostring(L, -1));
 	} else if (lua_type(L, -1) == LUA_TTABLE) {
 		answered = true;
