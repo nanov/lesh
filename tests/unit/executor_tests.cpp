@@ -2485,6 +2485,13 @@ TEST_F(ExecutorTest, ZshVOfASubscriptIsIssetvar) {
 	          "1\n0\n1\n0\n1\n1\n1\n");
 }
 
+// zsh's rcquotes (A03quoting, E01options): `''` inside single quotes is one quote.
+TEST_F(ExecutorTest, RcquotesMakesTwoQuotesInsideSingleQuotesOne) {
+	EXPECT_EQ(capture("setopt rcquotes; eval \"echo 'it''s' '''' a'b''c'd\"; unsetopt rcquotes; "
+	                  "eval \"echo 'it''s' ''''\""),
+	          "it's ' ab'cd\nits \n");
+}
+
 // #273: every `shift` moved every remaining parameter, so draining N of them one
 // at a time was O(N^2) - 80,000 took 2.07 s in release, bash 0.14 s. A shift
 // moves an offset now, and the vector is compacted only when more than half of
