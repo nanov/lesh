@@ -217,7 +217,7 @@ int run_interactive(lesh::runtime::shell_state& state, lesh::tl::buffer_pool& po
 	// is editor state and nothing else, and `run_interactive_shell` builds and
 	// owns the real store itself when the two history verbs are left null
 	// (#193, ADR-0010). The completer is #94's fourth provider and v1 has none.
-	const lesh::ui::shell_syntax_layer syntax;
+	const lesh::ui::shell_syntax_layer syntax{state};
 	const lesh::ui::shell_prompt_source prompt{state};
 
 	lesh::ui::provider_bundle providers;

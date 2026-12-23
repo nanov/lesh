@@ -327,6 +327,32 @@ TEST_F(LuaBuiltins, InSubshellReadsTheContext) {
 	EXPECT_TRUE(run("assert(lesh.in_subshell() == false)")) << lua.last_error();
 }
 
+// #446: `os.getenv` reads the table of the shell it runs in - the layer a `$( )`
+// opened, a forked child, a command's own assignment, a hook.
+TEST_F(LuaBuiltins, GetenvSeesTheEnvironmentOfWhereItRuns) {
+	ASSERT_TRUE(run("lesh.builtin('ge', function()\n"
+	                "  print(tostring(os.getenv('GE')), tostring(lesh.env.GE))\n"
+	                "end)\n"
+	                "lesh.on('preexec', function() lesh.var.seen = tostring(os.getenv('GE')) end)"))
+		<< lua.last_error();
+	(void)executor.run_input("set -o leshnici; export GE=out");
+	for (const bool layered : {true, false}) {
+		shell.set_subshells_in_layer(layered);
+		(void)executor.run_input("A=$(GE=in; ge) B=$(unset GE; ge) C=$(typeset +x GE; ge) D=$(ge)");
+		(void)executor.run_input("E=$( (GE=sub; ge) ) F=$(GE=one ge; ge)");
+		EXPECT_EQ(var("A"), "in\tin") << layered;
+		EXPECT_EQ(var("B"), "nil\tnil") << layered;
+		EXPECT_EQ(var("C"), "nil\tnil") << layered;
+		EXPECT_EQ(var("D"), "out\tout") << layered;
+		EXPECT_EQ(var("E"), "sub\tsub") << layered;
+		EXPECT_EQ(var("F"), "one\tone\nout\tout") << layered;
+	}
+	shell.set_subshells_in_layer(true);
+	(void)executor.run_input("GE=hook");
+	fire_preexec("x");
+	EXPECT_EQ(var("seen"), "hook");
+}
+
 TEST_F(LuaBuiltins, OffUnlessLeshniciIsOn) {
 	ASSERT_TRUE(run("lesh.builtin('greet', function() return 0 end)")) << lua.last_error();
 	(void)executor.run_input("set +o leshnici");

@@ -1622,6 +1622,8 @@ function os.date(format, time) end
 ---@return number
 function os.difftime(later, earlier) end
 
+---What `lesh.env[name]` answers: an exported variable of the shell, as it is
+---now, or nil.
 ---@param name string
 ---@return string?
 function os.getenv(name) end

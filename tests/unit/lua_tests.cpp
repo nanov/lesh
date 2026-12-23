@@ -277,7 +277,7 @@ TEST_F(LuaStdlib, OsTimeOfOsDateIsTheSameInstant) {
 }
 
 TEST_F(LuaStdlib, OsGetenvRemoveAndRename) {
-	::setenv("LESH_STDLIB_PROBE", "here", 1);
+	ASSERT_TRUE(state.set_exported("LESH_STDLIB_PROBE", "here"));
 	const std::string a = dir.file("a.txt"), b = dir.file("b.txt");
 	write(a, "x");
 	EXPECT_TRUE(run("assert(os.getenv('LESH_STDLIB_PROBE') == 'here')\n"
@@ -1054,6 +1054,83 @@ TEST_F(LuaConfig, TheApiLayerIsOneToOneWithNilAndAStatusName) {
 	EXPECT_TRUE(run("assert(lesh.api.alias_set({}) == 0)\nlesh.opt{}")) << lua.last_error();
 	EXPECT_FALSE(run("lesh.api.var_get(42)"));
 	EXPECT_EQ(lua.last_error(), "t:1: lesh.api.var_get: name must be a string, not number");
+}
+
+// --- variable reads (#446) --------------------------------------------------------
+
+TEST_F(LuaConfig, GetenvAnswersAsLeshEnvDoesFromTheShellsTable) {
+	::setenv("LESH_PROCESS_ONLY", "x", 1);
+	EXPECT_TRUE(run(
+		"local function both(want)\n"
+		"  assert(os.getenv('GE') == want, tostring(os.getenv('GE')))\n"
+		"  assert(lesh.env.GE == want, tostring(lesh.env.GE))\n"
+		"end\n"
+		"both(nil)\n"
+		"lesh.cmd('GE=1') both(nil) assert(lesh.var.GE == '1')\n"
+		"lesh.cmd('export GE') both('1')\n"
+		"lesh.cmd('GE=2') both('2')\n"
+		"lesh.cmd('typeset +x GE') both(nil) assert(lesh.var.GE == '2')\n"
+		"lesh.cmd('export GE=3') both('3')\n"
+		"lesh.cmd('unset GE') both(nil) assert(lesh.var.GE == nil)\n"
+		"lesh.env{ GE = 'lua' } both('lua')\n"
+		"lesh.env.GE = '' both('')\n"
+		"lesh.env.GE = false both(nil)\n"
+		// One value, as the C library's: `tostring(os.getenv(x))` must not raise.
+		"assert(select('#', os.getenv('GE')) == 1 and select('#', os.getenv('HOME')) == 1)\n"
+		"assert(os.getenv('LESH_PROCESS_ONLY') == nil)\n"))
+		<< lua.last_error();
+	::unsetenv("LESH_PROCESS_ONLY");
+	EXPECT_FALSE(run("os.getenv()"));
+	EXPECT_EQ(lua.last_error(), "t:1: bad argument #1 to 'getenv' (string expected, got no value)");
+}
+
+TEST_F(LuaConfig, AComputedOrLongOrArrayValueIsReadWhole) {
+	EXPECT_TRUE(run("lesh.cmd('export LINENO')\n"
+	                "lesh.cmd('f=(a b c)') assert(lesh.var.f == 'a b c' and lesh.env.f == nil)\n"
+	                "lesh.cmd('typeset -A h; h[k]=v') assert(lesh.var.h == 'v')\n"
+	                "lesh.cmd('path=(/a /b); export PATH')\n"
+	                "assert(lesh.var.PATH == '/a:/b' and os.getenv('PATH') == '/a:/b')\n"
+	                "assert(lesh.var.path == '/a /b')\n"
+	                "lesh.cmd('false | true') assert(lesh.var.pipestatus == '1 0')\n"
+	                "assert(lesh.var.options ~= nil)\n"
+	                "lesh.cmd('readonly bare') assert(lesh.var.bare == nil or lesh.var.bare == '')\n"
+	                "for _, n in ipairs{ 2047, 2048, 2049, 70000 } do\n"
+	                "  local long = string.rep('x', n)\n"
+	                "  lesh.env.LONG = long\n"
+	                "  assert(lesh.var.LONG == long and lesh.env.LONG == long)\n"
+	                "  assert(os.getenv('LONG') == long)\n"
+	                "end\n"))
+		<< lua.last_error();
+	EXPECT_FALSE(run("return lesh.var[42]"));
+	EXPECT_EQ(lua.last_error(), "t:1: lesh.var: variable name must be a string, not number");
+	EXPECT_FALSE(run("local x\nx = lesh.env[true]"));
+	EXPECT_EQ(lua.last_error(), "t:2: lesh.env: variable name must be a string, not boolean");
+}
+
+// `lua_pushlstring` steps the collector before it reads its argument, so a
+// finalizer can replace the value being pushed. This fails when the bytes go in
+// straight from the table.
+TEST_F(LuaConfig, AFinalizerMayWriteTheVariableBeingRead) {
+	EXPECT_TRUE(run("local n = 0\n"
+	                "local function arm()\n"
+	                "  getmetatable(newproxy(true)).__gc = function()\n"
+	                "    n = n + 1\n"
+	                "    lesh.env.FV = string.rep(string.char(97 + n % 26), 300 + n % 5000)\n"
+	                "    arm()\n"
+	                "  end\n"
+	                "end\n"
+	                "lesh.env.FV = 'first'\n"
+	                "for _ = 1, 50 do arm() end\n"
+	                "for i = 1, 60000 do\n"
+	                // Garbage whose own check comes before it is made, so the next
+	                // step is the read's.
+	                "  local garbage = { i, i, i, i }\n"
+	                "  local v = i % 3 == 0 and lesh.env.FV or i % 3 == 1 and lesh.var.FV\n"
+	                "    or os.getenv('FV')\n"
+	                "  assert(v == 'first' or v == v:sub(1, 1):rep(#v))\n"
+	                "end\n"
+	                "assert(n > 100, tostring(n))\n"))
+		<< lua.last_error();
 }
 
 TEST_F(LuaConfig, AScriptThatReplacedRequireAndDebugStillGetsTheApi) {

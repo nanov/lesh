@@ -34,14 +34,16 @@ using namespace lesh::ui;
 // ===========================================================================
 
 TEST(UiSessionSyntax, EnterRunsACompleteLine) {
-	const shell_syntax_layer syntax;
+	const lesh::runtime::shell_state state;
+	const shell_syntax_layer syntax{state};
 	EXPECT_TRUE(syntax.line_is_complete("echo hi"));
 	EXPECT_TRUE(syntax.line_is_complete(""));
 	EXPECT_TRUE(syntax.line_is_complete("for i in a b; do echo $i; done"));
 }
 
 TEST(UiSessionSyntax, EnterContinuesAnIncompleteOne) {
-	const shell_syntax_layer syntax;
+	const lesh::runtime::shell_state state;
+	const shell_syntax_layer syntax{state};
 	// C-2's incompleteness list, which is already load-bearing in parser_tests.
 	EXPECT_FALSE(syntax.line_is_complete("echo \"x"));
 	EXPECT_FALSE(syntax.line_is_complete("if true; then"));
@@ -54,8 +56,62 @@ TEST(UiSessionSyntax, AMalformedLineAcceptsRatherThanTrappingTheUser) {
 	// with nothing left to come is COMPLETE for F-35: the shell runs it and
 	// reports the error. Answering "incomplete" here would hold the user in a
 	// continuation prompt no keystroke could escape.
-	const shell_syntax_layer syntax;
+	const lesh::runtime::shell_state state;
+	const shell_syntax_layer syntax{state};
 	EXPECT_TRUE(syntax.line_is_complete("echo ;;"));
+}
+
+// #447: the check read POSIX's grammar whatever the preset, so a body the zsh
+// preset closes with a bare `}` was held at the continuation prompt.
+constexpr const char* kBareCloseBrace[] = {
+	"e() { exit 7 }; echo hi",
+	"{ echo a }",
+	"if [[ x ]] { echo a }",
+	"if [[ x ]] { echo a } else { echo b }",
+	"() { echo a }",
+	"e() { { echo a } }",
+	"function e { echo a }",
+	"{ echo a } always { echo b }",
+	"for x (a b) { echo $x }",
+	"while false; do { echo a } done",
+	"x=$(e() { exit 7 }; e)",
+	"echo $({ echo a })",
+};
+
+TEST(UiSessionSyntax, ABareCloseBraceEndsTheLineWhereTheParserSaysItDoes) {
+	const lesh::runtime::shell_state state;
+	const shell_syntax_layer syntax{state};
+	for (const char* line : kBareCloseBrace)
+		EXPECT_TRUE(syntax.line_is_complete(line)) << line;
+	for (const char* line : {"e() { exit 7", "{ echo a } always {", "if [[ x ]] {",
+	                         "for x (a b) {", "repeat 3 {", "foreach x (a b)", "echo $({ echo a }",
+	                         "{ { echo a }"})
+		EXPECT_FALSE(syntax.line_is_complete(line)) << line;
+}
+
+TEST(UiSessionSyntax, UnderShAndBashABareCloseBraceIsAnArgument) {
+	for (const lesh::runtime::emulation preset :
+	     {lesh::runtime::emulation::sh, lesh::runtime::emulation::bash}) {
+		lesh::runtime::shell_state state;
+		state.install_emulation({preset, true});
+		const shell_syntax_layer syntax{state};
+		for (const char* line : {"e() { exit 7 }; echo hi", "{ echo a }", "e() { { echo a } }"})
+			EXPECT_FALSE(syntax.line_is_complete(line)) << line;
+		for (const char* line : {"e() { exit 7; }; echo hi", "{ echo a; }", "x=$(e() { exit 7 }; e)"})
+			EXPECT_TRUE(syntax.line_is_complete(line)) << line;
+	}
+}
+
+TEST(UiSessionSyntax, TheOptionsAndAliasesOfTheMomentDecide) {
+	lesh::runtime::shell_state state;
+	const shell_syntax_layer syntax{state};
+	EXPECT_TRUE(syntax.line_is_complete("w"));
+	state.set_alias("w", "while true; do");
+	EXPECT_FALSE(syntax.line_is_complete("w"));
+	EXPECT_TRUE(syntax.line_is_complete("w break; done"));
+	EXPECT_TRUE(syntax.line_is_complete("{ echo a }"));
+	state.install_emulation({lesh::runtime::emulation::sh, true});
+	EXPECT_FALSE(syntax.line_is_complete("{ echo a }"));
 }
 
 TEST(UiSessionSyntax, VaredsLayerAcceptsEverything) {

@@ -201,6 +201,11 @@ functions lesh has no other use for, such as `popen`, `system`, `mktime` and
 | `package` | `loaded`, `preload`, `loaders`, `path` |
 | `require` | `package.preload`, then the config directory's `lua/` through the bytecode cache, in `package.loaders` order |
 
+**`os.getenv(NAME)` answers what `lesh.env.NAME` does** (#446): the shell's
+exported variables as they are now, so an `export` or an `unset` since startup
+is seen, and nil for a variable that is not exported. It is there for libraries
+that call it; in a config, write `lesh.env.NAME`.
+
 **Output reaches the terminal when Lua returns to the shell** (#316). What
 `print` and `io.write` put on `io.stdout` is buffered, and flushed when the Lua
 code the shell called returns: a hook, a Lua builtin, a key binding or other
@@ -1151,9 +1156,9 @@ example:
 
 ```lua
 local sound = require("lesh.sound")
-sound.soundfont(os.getenv("HOME") .. "/.config/lesh/sf/piano.sf2")
+sound.soundfont(lesh.env.HOME .. "/.config/lesh/sf/piano.sf2")
 lesh.keymap.set("emacs", "<M-m>", function()
-  sound.play(os.getenv("HOME") .. "/.config/lesh/songs/waltz.mid")
+  sound.play(lesh.env.HOME .. "/.config/lesh/songs/waltz.mid")
 end)
 ```
 
@@ -1295,7 +1300,7 @@ of files in its own format. A `HISTFILE` copied from a zshrc must not point lesh
 at a zsh history, so lesh ignores it and reads `LESH_HISTDIR`.
 
 ```lua
-lesh.var{ LESH_HISTDIR = os.getenv("HOME") .. "/.lesh/history", SAVEHIST = 50000 }
+lesh.var{ LESH_HISTDIR = lesh.env.HOME .. "/.lesh/history", SAVEHIST = 50000 }
 ```
 
 ## `lesh.keys` and `lesh.actions` — key codes and action ids

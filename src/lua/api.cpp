@@ -18,6 +18,7 @@
 #include "lua/lazy.h"
 #include "lua/protected.h"
 #include "lua/providers.h"
+#include "lua/push_value.h"
 #include "lua/run.h"
 #include "lua/timers.h"
 #include "lua/jobs.h"
@@ -472,8 +473,70 @@ int api_option_name(lua_State* L) {
 	return push_failure(L, rc);
 }
 
-int api_var_get(lua_State* L) { return get_text(L, "var_get", &lesh_var_get); }
-int api_env_get(lua_State* L) { return get_text(L, "env_get", &lesh_env_get); }
+// VARIABLE READS (#446) go to the shell's table and not through the copy-out
+// verbs: one lookup, then the bytes to Lua. What the verbs still answer is an
+// Array, joined, and a value too long for `push_short`.
+
+using reader = pushed (*)(lua_State*, std::string_view);
+
+pushed push_variable(lua_State* L, std::string_view name) {
+	lesh::runtime::parameter_value value;
+	if (!lesh::runtime::state_of(shell_of(L)).peek_value(name, value))
+		return pushed::absent;
+	return value.is_array ? pushed::no : push_short(L, value.scalar);
+}
+
+pushed push_exported(lua_State* L, std::string_view name) {
+	std::string_view value;
+	if (!lesh::runtime::state_of(shell_of(L)).lookup_exported(name, value))
+		return pushed::absent;
+	return push_short(L, value);
+}
+
+[[gnu::always_inline]]
+inline int read_verb(lua_State* L, const char* who, reader read, getter verb) {
+	std::size_t length = 0;
+	const char* const name = check_name(L, who, length);
+	switch (read(L, {name, length})) {
+		case pushed::yes: return 1;
+		case pushed::absent: return push_failure(L, LESH_ERR_NOTFOUND);
+		case pushed::no: break;
+	}
+	return get_text(L, who, verb);
+}
+
+int api_var_get(lua_State* L) { return read_verb(L, "var_get", push_variable, lesh_var_get); }
+int api_env_get(lua_State* L) { return read_verb(L, "env_get", push_exported, lesh_env_get); }
+
+// `lesh.var.NAME` and `lesh.env.NAME`: the tables' `__index`, called with the
+// table and the name. C functions and not Lua closures over the two verbs, which
+// add 12 ns to a read of 15 to 25, and 23 in a `lesh.jit` loop, where LuaJIT
+// goes on compiling around a C function and not around an interpreted one.
+// MEASURED (#446).
+[[gnu::always_inline]]
+inline int read_index(lua_State* L, const char* which, const char* who, reader read, getter verb) {
+	if (lua_type(L, 2) != LUA_TSTRING)
+		luaL_error(L, "%s: variable name must be a string, not %s", which, luaL_typename(L, 2));
+	std::size_t length = 0;
+	const char* const name = lua_tolstring(L, 2, &length);
+	switch (read(L, {name, length})) {
+		case pushed::yes: return 1;
+		case pushed::absent: lua_pushnil(L); return 1;
+		case pushed::no: break;
+	}
+	lua_remove(L, 1); // the name where the verb's binding wants it
+	(void)get_text(L, who, verb);
+	lua_settop(L, 2); // the value, or nil, and no status name
+	return 1;
+}
+
+int var_index(lua_State* L) {
+	return read_index(L, "lesh.var", "var_get", push_variable, lesh_var_get);
+}
+int env_index(lua_State* L) {
+	return read_index(L, "lesh.env", "env_get", push_exported, lesh_env_get);
+}
+
 int api_alias_get(lua_State* L) { return get_text(L, "alias_get", &lesh_alias_get); }
 int api_var_set(lua_State* L) { return text_batch(L, "var_set", kind::value, &lesh_var_set); }
 int api_env_set(lua_State* L) { return text_batch(L, "env_set", kind::value, &lesh_env_set); }
@@ -2735,7 +2798,12 @@ void push_api(lua_State* L, lesh_shell* shell, key_bindings& bindings, callbacks
 		lua_pushcclosure(L, verb.func, 7);
 		lua_setfield(L, api, verb.name);
 	}
-	lua_pop(L, 1);
+	for (const lua_CFunction index : {var_index, env_index}) {
+		lua_pushlightuserdata(L, shell);
+		lua_pushvalue(L, own);
+		lua_pushcclosure(L, index, 2);
+	}
+	lua_remove(L, own);
 }
 
 } // namespace lesh::lua

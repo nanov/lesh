@@ -19,8 +19,6 @@ namespace {
 
 uint64_t g_crossings = 0;
 
-shell_state& state_of(lesh_shell* shell) noexcept { return *reinterpret_cast<shell_state*>(shell); }
-
 std::string_view view(const char* data, size_t length) noexcept {
 	return length == 0 ? std::string_view{} : std::string_view{data, length};
 }
@@ -271,10 +269,8 @@ int32_t lesh_env_get(lesh_shell* shell, const char* name, size_t name_len, char*
 	++g_crossings;
 	if (malformed_get(shell, name, name_len, out, capacity))
 		return LESH_ERR_INVAL;
-	const std::string_view wanted = view(name, name_len);
 	std::string_view value;
-	shell_state& state = state_of(shell);
-	if (!state.lookup(wanted, value) || !state.is_exported(wanted))
+	if (!state_of(shell).lookup_exported(view(name, name_len), value))
 		return LESH_ERR_NOTFOUND;
 	return copy_out(value, out, capacity, length_out);
 }

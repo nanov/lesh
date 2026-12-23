@@ -2037,6 +2037,23 @@ bool shell_state::is_exported(std::string_view name) const {
 	return it != nullptr && it->exported;
 }
 
+bool shell_state::lookup_exported(std::string_view name, std::string_view& value) const {
+	const auto it = _vars.find(name);
+	if (it == nullptr || !it->exported)
+		return false;
+	if (it->assigned && it->array_slot == 0 && !answered_by_editor(name)) [[likely]] {
+		value = it->value;
+		return true;
+	}
+	// The editor's four names, an exported LINENO nobody assigned, an Array.
+	return lookup(name, value);
+}
+
+bool shell_state::answered_by_editor(std::string_view name) const noexcept {
+	editor_console::variable which{};
+	return _editor_console != nullptr && editor_console::variable_named(name, which);
+}
+
 // The one table of POSIX shell options.
 //
 // Ordered as POSIX lists them in `set`: the lettered options by letter, then the
@@ -2601,7 +2618,7 @@ template <bool Whole>
 		out.is_hash = false;
 		out.elements = {a.bytes.data(), a.ends.data(), static_cast<uint32_t>(a.ends.size())};
 	};
-	if (_editor_console == nullptr) {
+	if (!answered_by_editor(name)) {
 		const auto it = _vars.find(name);
 		if (it != nullptr && it->assigned) {
 			if (it->array_slot != 0) {
