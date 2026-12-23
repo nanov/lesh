@@ -2969,6 +2969,10 @@ int tree_walking_executor::run_input(std::string_view source, bool echo_when_ver
 		// the function or script it was in decides. Only THIS loop reads it.
 		if (_exit_requested || _input_ended)
 			break;
+		// A line with a syntax error is over (#459), also the lines a paste put
+		// below it. An interactive shell on a pipe reads on.
+		if (input == nullptr && parsed.has_errors()) [[unlikely]]
+			break;
 		// And the command may have read some of what it was handed: `read a` takes
 		// the next line, `cat` takes the rest of the file. Where it left the
 		// descriptor is where the shell reads on from - which is how a pipeline is
@@ -3094,8 +3098,18 @@ int tree_walking_executor::run_parsed(const tree& t, source_kind kind) {
 	// input has nothing left to continue, so an unterminated construct is a defect
 	// here even though an interactive reader would answer it with a prompt. See
 	// tree::incomplete() for why the two are separate questions.
-	if (!_state.interactive() && t.has_errors()) {
+	if (t.has_errors()) {
 		report_syntax_error(_state, t);
+		// AT A PROMPT the shell stays and nothing else differs (#459). It ran
+		// what the parser recovered: `echo x >` printed x with its redirection
+		// dropped, `cat <<` read the terminal. The status is a script's: 1
+		// as in zsh, 2 in the sh preset. An `eval` ends as below.
+		if (_state.interactive() &&
+		    (kind == source_kind::shell_input || !_state.opts().on(zsh_opt::opt::errorabort))) {
+			const int status = _state.opts().on(zsh_opt::opt::errorabort) ? 1 : 2;
+			_state.set_last_status(status);
+			return status;
+		}
 		// zsh: status 1, and an `eval` or a dot script that holds the error
 		// fails with the error abort's status instead of ending the shell.
 		if (_state.opts().on(zsh_opt::opt::errorabort)) [[unlikely]]
@@ -5070,14 +5084,7 @@ int tree_walking_executor::run_source(std::string_view source, bool echo_as_read
 		const tree parsed = syntax::parse(nested, source, &_state);
 		if (!parsed.has_errors() && parsed.holds_no_command())
 			return 0;
-		// run_parsed refuses a defective tree only in a non-interactive shell, so
-		// at a prompt `eval 'echo a; if'` printed a. zsh runs nothing there either.
-		if (parsed.has_errors() && _state.interactive()) [[unlikely]] {
-			report_syntax_error(_state, parsed);
-			status = _state.opts().on(zsh_opt::opt::errorabort) ? abort_to_eval() : 2;
-		} else {
-			status = run_parsed(parsed, source_kind::nested);
-		}
+		status = run_parsed(parsed, source_kind::nested);
 		_state.forget_origin(parsed);
 		return status;
 	}
@@ -5125,6 +5132,10 @@ int tree_walking_executor::run_source(std::string_view source, bool echo_as_read
 		// set a status. Re-reading here would have made `eval 'if'` exit with the
 		// status of the command before it.
 		if (_exit_requested || _flow != control_flow::normal)
+			return status;
+		// An interactive shell outlives the error, and the rest of the text is
+		// not read, as in bash.
+		if (parsed.has_errors()) [[unlikely]]
 			return status;
 	}
 	return status;
