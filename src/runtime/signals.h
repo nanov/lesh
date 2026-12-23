@@ -441,10 +441,12 @@ extern volatile sig_atomic_t g_pipe_caught;
 //
 //   - every signal of `caught` (signal_state::reset_by_subshell: the trapped
 //     ones and the interactive defaults) is swapped to an SA_SIGINFO recorder
-//     that only writes the signal and its sender (si_pid, si_code) into a
-//     fixed ring - async-signal-safe, nothing else. A user trap and the
+//     that only writes the signal and its sender (si_pid, si_code, si_status)
+//     into a fixed ring - async-signal-safe, nothing else. A user trap and the
 //     interactive host's handler alike are taken aside; so are the SIG_IGN of
-//     SIGQUIT and SIGTERM that only the interactive defaults put there.
+//     SIGQUIT and SIGTERM that only the interactive defaults put there. The
+//     recorder blocks nothing (SA_NODEFER, empty sa_mask): on Darwin a signal
+//     sent while it is held never gets its sender written (below).
 //   - settle() - from the wait, when a signal interrupts it - and close(),
 //     which first puts every disposition back, decide outside signal context,
 //     per recorded signal: a sender that is one of `children`, a descendant
@@ -466,12 +468,35 @@ extern volatile sig_atomic_t g_pipe_caught;
 // outsider - settle() asks while the command runs where the wait wakes for a
 // signal (spawn_in_layer's kqueue), close() only at the end (a pipeline's
 // wait). A signal the command sends to the process GROUP reaches the shell
-// once, as the command's, where the forked lane's shell got its own copy too.
-// A SIGQUIT the command sends is 131 with no core.
+// once, as the command's, where the forked lane's shell got its own copy too
+// - or, on Darwin, as an outsider's when the command died of it before the
+// shell took it (below). A SIGQUIT the command sends is 131 with no core.
+//
+// DARWIN'S siginfo IS ONE SLOT PER PROCESS (#442). XNU writes the sender into
+// the target's proc at send time - only when the signal is not held there -
+// and hands that slot to whichever caught signal is delivered next, clearing
+// it; a child's exit overwrites it with the child's pid and CLD_* code. So:
+//   - two signals pending together (the command sent both before the shell
+//     ran) are delivered lowest number first: the first gets the slot, the
+//     next si_pid 0. A si_pid 0 with si_code 0 is a sender UNKNOWN - so is a
+//     slot a child's stop or continue wrote (CLD_STOPPED, CLD_CONTINUED) -
+//     and it is the command's when anything else this window recorded was;
+//   - an outsider's group signal that killed the command before the shell
+//     took its own copy reads as the command's exit: a slot that says a child
+//     died of this very signal (CLD_KILLED or CLD_DUMPED, si_status == signo)
+//     is a group's signal - an outsider's, as it reads when the shell is first;
+//   - the order is not the ring's: the subshell died of the FIRST signal sent,
+//     so with two or more signals caught the window registers them on a
+//     kqueue (EVFILT_SIGNAL fires at send time, in send order) and close()
+//     ends the body with the first one sent that was the command's.
+// Linux queues one siginfo per pending signal, so the senders are right there;
+// the order stays the ring's, lowest number first for a batch.
 //
 // One window at a time: one opened while another is open is inert, and the
-// outer one decides. Costs two sigaction calls per signal in `caught`, and
-// nothing at all when it is 0.
+// outer one decides. Costs two sigaction calls per signal in `caught` - on
+// Darwin with two or more, also a kqueue, a kevent64 and a close, and one more
+// kevent64 when the command sent two killing signals - and nothing at all when
+// it is 0.
 class spawn_signal_window {
 public:
 	explicit spawn_signal_window(uint64_t caught) noexcept;
@@ -491,10 +516,16 @@ public:
 private:
 	uint64_t _caught = 0;
 	// What settle() has decided: ring entries taken, the senders that were
-	// not the command's, and the first killing signal that was.
+	// not the command's, whether any was, the command's killing signals, and
+	// the first of those in the ring's order (when the kqueue has no order).
 	int _settled = 0;
 	uint64_t _outside = 0;
+	bool _any_command = false;
+	uint64_t _command_kills = 0;
 	int _ends = 0;
+	// Darwin, two or more signals caught: EVFILT_SIGNAL for each, which says
+	// the order they were sent in. -1 otherwise.
+	int _order = -1;
 	struct sigaction _saved[64];
 };
 

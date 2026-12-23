@@ -736,6 +736,121 @@ TEST(SignalWindow, ADescendantIsKnownWhileItsParentLives) {
 	}
 }
 
+// #442: what Darwin's one siginfo slot per process reads like when the
+// kernel delivers late. The races put the shell behind the command; holding
+// the signals with sigprocmask puts it there every time, and the kernel's
+// reading is the one the race gave: the senders are what the slot says.
+namespace {
+
+// Holds `mask` for the scope - the shell that has not run yet.
+class held {
+public:
+	explicit held(std::initializer_list<int> signals) {
+		sigset_t mask;
+		sigemptyset(&mask);
+		for (const int signo : signals)
+			sigaddset(&mask, signo);
+		::sigprocmask(SIG_BLOCK, &mask, &_saved);
+	}
+	~held() { release(); }
+	void release() {
+		if (_held)
+			::sigprocmask(SIG_SETMASK, &_saved, nullptr);
+		_held = false;
+	}
+	held(const held&) = delete;
+	held& operator=(const held&) = delete;
+
+private:
+	sigset_t _saved;
+	bool _held = true;
+};
+
+} // namespace
+
+TEST(SignalWindow, TwoSignalsTakenTogetherAreTheCommandsAndTheFirstSentEnds) {
+	// `kill -s USR1 $PPID; kill -s HUP $PPID` with the shell behind: the
+	// lower one is delivered first and takes the sender, the other reads
+	// none. Both were the command's, and the subshell died of USR1.
+	const signal_state table;
+	const counted usr1{SIGUSR1};
+	const counted hup{SIGHUP};
+	spawn_signal_window window{bit(SIGUSR1) | bit(SIGHUP)};
+	held hold{SIGUSR1, SIGHUP};
+	const pid_t child = ::fork();
+	if (child == 0) {
+		::kill(::getppid(), SIGUSR1);
+		::kill(::getppid(), SIGHUP);
+		::_exit(0);
+	}
+	reap(child);
+	hold.release();
+	const int ends = window.close(&child, 1, table);
+#if defined(__APPLE__)
+	EXPECT_EQ(ends, SIGUSR1);
+#else
+	EXPECT_NE(ends, 0);  // the order is the ring's there
+#endif
+	EXPECT_EQ(usr1.count(), 0);
+	EXPECT_EQ(hup.count(), 0);
+}
+
+TEST(SignalWindow, AGroupSignalThatKilledTheCommandFirstIsAnOutsiders) {
+	// Ctrl-C, or a killpg, while the command runs: the command dies of it
+	// before the shell takes its own copy, whose sender then reads as the
+	// command's death. The shell's copy is the shell's: the trap runs.
+	const signal_state table;
+	const counted usr1{SIGUSR1};
+	spawn_signal_window window{bit(SIGUSR1)};
+	held hold{SIGUSR1};
+	int gate[2];
+	ASSERT_EQ(::pipe(gate), 0);
+	const pid_t child = ::fork();
+	if (child == 0) {
+		::signal(SIGUSR1, SIG_DFL);
+		sigset_t none;
+		sigemptyset(&none);
+		::sigprocmask(SIG_SETMASK, &none, nullptr);
+		::close(gate[1]);
+		char c = 0;
+		(void)::read(gate[0], &c, 1);
+		::_exit(0);
+	}
+	::close(gate[0]);
+	::kill(::getpid(), SIGUSR1);  // this process's copy, held
+	::kill(child, SIGUSR1);       // the command's, which kills it
+	reap(child);
+	::close(gate[1]);
+	hold.release();
+	EXPECT_EQ(window.close(&child, 1, table), 0);
+	EXPECT_EQ(usr1.count(), 1);
+}
+
+TEST(SignalWindow, ACommandStoppedAndContinuedIsNoSender) {
+	// The group stopped and continued around an outsider's signal: what the
+	// slot holds is the command's stop, which says nothing of who sent.
+	const signal_state table;
+	const counted usr1{SIGUSR1};
+	spawn_signal_window window{bit(SIGUSR1)};
+	held hold{SIGUSR1};
+	const pid_t child = ::fork();
+	if (child == 0) {
+		for (;;)
+			::pause();
+	}
+	int status = 0;
+	::kill(child, SIGSTOP);
+	(void)::waitpid(child, &status, WUNTRACED);
+	::kill(child, SIGCONT);
+	(void)::waitpid(child, &status, WCONTINUED);
+	::kill(::getpid(), SIGUSR1);  // held: no sender written
+	hold.release();
+	EXPECT_EQ(window.close(&child, 1, table), 0);
+	EXPECT_EQ(usr1.count(), 1);
+	::kill(child, SIGKILL);
+	reap(child);
+}
+
 TEST(SignalWindow, AnIgnoreIsSwappedForTheWindowAndPutBack) {
 	// The interactive default's SIG_IGN on SIGTERM: recorded in the window, an
 	// outsider's re-delivered into the ignore, which discards it.
