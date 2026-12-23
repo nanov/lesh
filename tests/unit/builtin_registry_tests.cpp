@@ -634,6 +634,7 @@ TEST_F(BuiltinRegistryTest, CommandRunsAndBypassesFunctionsInAPipelineStage) {
 // spelling live in a shell of their own.
 
 TEST_F(BuiltinRegistryTest, KillWithNoPidOperandIsAUsageError) {
+	state.install_emulation({emulation::sh, true});
 	// 2, which is what dash answers for every one of these and what this shell
 	// already answers for `break` and `continue`.
 	EXPECT_EQ(run("kill -s URG 2>/dev/null"), 2);
@@ -675,6 +676,7 @@ TEST_F(BuiltinRegistryTest, KillRefusesAnEmptySignalName) {
 }
 
 TEST_F(BuiltinRegistryTest, KillRefusesAnOperandThatIsNotAProcessId) {
+	state.install_emulation({emulation::sh, true});
 	EXPECT_EQ(run("kill -s URG notanumber 2>/dev/null"), 2);
 	EXPECT_EQ(run("kill -s URG 12abc 2>/dev/null"), 2);
 	EXPECT_EQ(run("kill -s URG '' 2>/dev/null"), 2);

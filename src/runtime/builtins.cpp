@@ -2353,7 +2353,7 @@ constexpr auto kKill = args::spec<kill_opts>(
 	args::option{'s', args::field<&kill_opts::signal>, args::value("SIGNAL")}
 		.help("the signal to send, by name or by number"));
 
-builtin_result builtin_kill(shell_state&, char** argv) {
+builtin_result builtin_kill(shell_state& state, char** argv) {
 	const char* signal_operand = nullptr;
 	bool list = false;
 	// POSIX XCU 1.4: `--` ends the options. `first_operand` cannot serve here - it
@@ -2411,13 +2411,35 @@ builtin_result builtin_kill(shell_state&, char** argv) {
 			return {kKillUsageError};
 		}
 	}
+	// zsh's words and zsh's status: one more for every pid that failed, and 1
+	// for a line with none, `(eval):kill:2: illegal pid: a`.
+	const bool zsh_words = state.opts().on(zsh_opt::opt::zshdiagnostics);
 	// The ticket's case, and the reason for all of the above: a signal with no pid.
-	if (argv[i] == nullptr)
+	if (argv[i] == nullptr) {
+		if (zsh_words) {
+			report_zsh("kill", "not enough arguments");
+			return {1};
+		}
 		return kill_usage();
+	}
 
 	int status = 0;
 	for (; argv[i] != nullptr; ++i) {
 		pid_t pid = 0;
+		if (zsh_words) {
+			if (!read_pid_operand(argv[i], pid)) {
+				report_zsh("kill", "illegal pid: %s", argv[i]);
+				++status;
+			} else if (::kill(pid, signo) != 0) {
+				const int error = errno;
+				tl::string what{"kill "};
+				what.append(argv[i]);
+				what.append(" failed");
+				report_zsh_reason("kill", what.view(), error);
+				++status;
+			}
+			continue;
+		}
 		if (!read_pid_operand(argv[i], pid)) {
 			report("kill: %s: not a process id", argv[i]);
 			status = kKillUsageError;

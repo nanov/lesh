@@ -67,3 +67,13 @@ echo not reached either' 2>&1; echo $?
 eval 'for i in 1 2; do break -1; done' 2>&1; echo $?
 eval 'for i in 1 2; do break nonsense; done' 2>&1; echo $?
 echo after
+
+# --- kill ---------------------------------------------------------------------------
+
+--- every pid that fails adds one to the status
+eval '(kill a b c)' 2>&1; echo $?
+eval '(kill -INT a "")' 2>&1; echo $?
+
+--- a signal with no pid is not enough arguments, status 1
+eval '(kill)' 2>&1; echo $?
+eval '(kill -INT)' 2>&1; echo $?

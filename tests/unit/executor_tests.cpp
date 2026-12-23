@@ -2440,6 +2440,14 @@ TEST_F(ExecutorTest, ShKeepsDashsWordsForTest) {
 	EXPECT_EQ(capture("eval '[ -n a b ]' 2>&1; echo $?"), "lesh:1:1: [: b: unexpected operator\n2\n");
 }
 
+TEST_F(ExecutorTest, ZshKillCountsTheFailedPids) {
+	EXPECT_EQ(capture("eval '(kill a b)' 2>&1; echo $?; eval '(kill -INT)' 2>&1; echo $?"),
+	          "(eval):kill:1: illegal pid: a\n(eval):kill:1: illegal pid: b\n2\n"
+	          "(eval):kill:1: not enough arguments\n1\n");
+	state.install_emulation({emulation::sh, true});
+	EXPECT_EQ(capture("(kill a b) 2>/dev/null; echo $?"), "2\n");
+}
+
 TEST_F(ExecutorTest, ZshBreakWithALevelThatIsNotPositiveAbortsTheEval) {
 	grammar_from_state = true;
 	EXPECT_EQ(capture("eval 'for i in 1 2; do continue 0; echo no; done; echo no' 2>&1; echo $?; "
