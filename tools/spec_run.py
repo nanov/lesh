@@ -74,6 +74,12 @@ the script arrived on fd 0 (#31, read-p.tst at 1/32). Two mechanisms close that:
     the harness, where it would be a guess. dash's option parsing turned out not
     to depend on argv[0]; the yash suite's symlink is for PATH resolution.
 
+A REFERENCE THAT RACES WITH ITSELF. A file with the line `# racy-reference: why`
+is one whose reference shell sometimes gives the wrong answer: zsh copies a multio
+in a process of its own and does not always wait for it. There a case that differs
+asks the REFERENCE again, up to RACY_TRIES times, and passes when one answer is
+lesh's. lesh is run once and never again: its answer has to be right the first time.
+
 Every case runs in its own process group and is killed by group on timeout. Of the
 shell test runners surveyed for issue #4, only FreeBSD's kyua did this; every other
 one used a plain timeout, which kills the direct child and orphans its grandchildren.
@@ -121,6 +127,11 @@ DIVERGENCE_RE = re.compile(r"^divergence:\s*(?P<reason>.*)$")
 #                 the same rule the differential comparison applies.
 EXPECT_RE = re.compile(r"^===\s+expect\s*(?P<tags>(?:\[[^\]]*\]\s*)*)$")
 STATUS_RE = re.compile(r"^status:\s*(?P<status>-?\d+)$")
+
+
+# See "A REFERENCE THAT RACES WITH ITSELF" above.
+RACY_RE = re.compile(r"^# racy-reference: \S", re.MULTILINE)
+RACY_TRIES = 10
 
 
 @dataclass
@@ -326,6 +337,15 @@ def diff(label: str, got: str, want: str) -> list[str]:
     return [f"      {label}: got {got!r}", f"      {' ' * len(label)}  want {want!r}"]
 
 
+def compare(got: Run, ref: Run) -> list[str]:
+    problems = ["      TIMED OUT (process group killed)"] if got.timed_out else []
+    problems += diff("stdout", got.stdout, ref.stdout)
+    problems += diff("status", str(got.status), str(ref.status))
+    # stderr text is implementation-specific; compare only whether it is empty.
+    problems += diff("stderr?", str(bool(got.stderr)), str(bool(ref.stderr)))
+    return problems
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--shell", default="./build/debug/lesh", help="shell under test")
@@ -360,6 +380,7 @@ def main() -> int:
 
     for path in files:
         print(f"\n{path}")
+        tries = RACY_TRIES if RACY_RE.search(path.read_text()) else 0
         for case in parse_spec(path):
             label = f"{case.name} [stdin]" if case.on_stdin else case.name
 
@@ -387,13 +408,15 @@ def main() -> int:
             got = run_shell(args.shell, shell_testee, case.code, args.timeout, case.on_stdin,
                             args.shell_arg)
 
-            problems = []
-            if got.timed_out:
-                problems.append("      TIMED OUT (process group killed)")
-            problems += diff("stdout", got.stdout, ref.stdout)
-            problems += diff("status", str(got.status), str(ref.status))
-            # stderr text is implementation-specific; compare only whether it is empty.
-            problems += diff("stderr?", str(bool(got.stderr)), str(bool(ref.stderr)))
+            problems = compare(got, ref)
+            asked = 0
+            while problems and not got.timed_out and asked < tries:
+                asked += 1
+                ref = run_shell(args.ref, ref_testee, case.code, args.timeout, case.on_stdin,
+                                args.ref_arg)
+                problems = compare(got, ref)
+            if asked and not problems:
+                label += f"  (the reference agreed when asked again, {asked}x)"
 
             expected_to_fail = case.xfail is not None
 

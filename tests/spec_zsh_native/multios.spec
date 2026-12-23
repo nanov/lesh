@@ -4,6 +4,9 @@
 # stage's pipe counts as one of them. The command's status is reported only
 # after the copy is done, so each case reads its files straight afterwards.
 #
+# racy-reference: zsh copies in a process of its own and does not always wait
+# for it, so on a busy machine its files can still be empty when they are read.
+#
 # Each case works in a fresh directory, so the names it prints are its own.
 # Not here: the sh and bash presets, where the last target wins - spec_dash and
 # spec_bash run those.

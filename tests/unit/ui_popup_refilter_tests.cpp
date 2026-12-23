@@ -21,6 +21,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <tuple>
 #include <utility>
 #include <variant>
@@ -170,7 +171,17 @@ protected:
 		std::string tab;
 		EXPECT_TRUE(parse_key_notation("<C-i>", tab));
 		context_of(s).keymaps().find(keymap_registry::emacs)->bind(tab, "complete_word");
+		// A relative word lists the current directory: an empty one, not whatever
+		// the runner was started in.
+		fs::create_directories(root() / "empty");
+		fs::current_path(root() / "empty");
 	}
+	~UiPopupRefilter() override {
+		std::error_code ignored;
+		fs::current_path(started_in, ignored);
+	}
+
+	const fs::path started_in = fs::current_path();
 
 	static void write(const fs::path& at) { std::ofstream{at} << "x"; }
 	[[nodiscard]] fs::path root() const { return fs::path{tree.dir()}; }

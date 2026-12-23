@@ -14,6 +14,7 @@
 #include "temp_path.h"
 #include "leshtl_print.h"
 
+#include <time.h>
 #include <gtest/gtest.h>
 
 #include <sys/stat.h>
@@ -485,16 +486,23 @@ TEST_F(LuaJob, ALargeLineBacklogIsDeliveredInBoundedTurns) {
 		jobs.service();
 	ASSERT_EQ(jobs.active(), 0u) << "seq never finished";
 	std::size_t turns = 0;
-	clock_type::duration slowest{};
-	const auto started = clock_type::now();
+	// The CPU time of this thread: what a turn costs, however long the machine
+	// takes to run it.
+	const auto cpu_now = [] {
+		timespec at{};
+		(void)::clock_gettime(CLOCK_THREAD_CPUTIME_ID, &at);
+		return std::chrono::seconds{at.tv_sec} + std::chrono::nanoseconds{at.tv_nsec};
+	};
+	std::chrono::nanoseconds slowest{};
+	const auto started = cpu_now();
 	while (jobs.owed() && turns < 1000000) {
-		const auto at = clock_type::now();
+		const auto at = cpu_now();
 		jobs.dispatch();
-		slowest = std::max(slowest, clock_type::now() - at);
+		slowest = std::max<std::chrono::nanoseconds>(slowest, cpu_now() - at);
 		++turns;
 	}
-	const auto took = clock_type::now() - started;
-	const auto ms = [](clock_type::duration d) {
+	const auto took = cpu_now() - started;
+	const auto ms = [](std::chrono::nanoseconds d) {
 		return std::chrono::duration<double, std::milli>(d).count();
 	};
 	std::printf("%d-line backlog: %zu turns, %.1f ms in all, slowest turn %.2f ms\n", kLines, turns,
