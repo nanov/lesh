@@ -7113,6 +7113,27 @@ TEST(UiPty, HighlightOffPaintsNothingAndOnPaintsAgain) {
 	EXPECT_TRUE(shell.wait_for(kRunnable)) << "highlight did not come back; saw: " << shell.seen();
 }
 
+TEST(UiPty, TheHighlighterFollowsThePresetTheLineWillRunUnder) {
+	// #452: `repeat` is a keyword to the lesh preset and a command name to sh's.
+	constexpr std::string_view keyword = "38;5;5m";
+	const scratch_home home{kRc};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt));
+	shell.type("repeat 3 echo x");
+	EXPECT_TRUE(shell.wait_for(keyword)) << "saw: " << shell.seen();
+	shell.type("\x03");
+	ASSERT_TRUE(shell.wait_for("^C"));
+
+	shell.type("emulate sh; echo now-$((1 + 1))\r");
+	ASSERT_TRUE(shell.wait_for("now-2")) << "saw: " << shell.seen();
+	const std::size_t keywords = shell.count_of(keyword);
+	const std::size_t unknown = shell.count_of(kUnknown);
+	shell.type("repeat 3 echo x");
+	EXPECT_TRUE(shell.wait_for(kUnknown, unknown + 1)) << "saw: " << shell.seen();
+	EXPECT_EQ(shell.count_of(keyword), keywords) << "saw: " << shell.seen();
+}
+
 TEST(UiPty, AutosuggestOffFromInitLuaShowsNoGhostAndOnShowsItAgain) {
 	const scratch_home home{std::string{kRc}};
 	home.write_config("init.lua", "lesh.opt.autosuggest = false\n");

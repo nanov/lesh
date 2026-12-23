@@ -43,7 +43,7 @@ public:
 	}
 	// The OPTIONS the grammar reads (#347), through the same port because this
 	// is the shell's only channel into a parse. Asked once per parse; a parse
-	// without a source (completion, the highlighter) reads neither.
+	// without a source (completion) reads neither.
 	enum grammar_option : uint16_t {
 		// zsh's rule that a sole unquoted `}` closes the brace group around it
 		// wherever it stands, so `{ echo x }` needs no `;`: neither ignorebraces

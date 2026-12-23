@@ -7,6 +7,7 @@
 #include "ui/reactors.h"
 #include "leshper/theme.h"
 #include "ui/shell_knowledge.h"
+#include "ui/shell_state_knowledge.h"
 
 #include "leshtl_print.h"
 
@@ -577,6 +578,61 @@ TEST(UiReactorTheme, EverySemanticNameTheBuiltinReactorsInternHasADefault) {
 	ASSERT_EQ(lesh_style_intern(&reg, "suggestion", &suggestion), LESH_OK);
 	table.sync(reg.styles);
 	EXPECT_TRUE(table.knows(suggestion));
+}
+
+// #452: the line is coloured by the grammar it will run under. The parser reads
+// its options from the source it is handed, and the highlighter's was a fixed
+// set that no preset has.
+TEST(UiHighlight, TheGrammarOfThePresetDecidesTheColours) {
+	struct sample {
+		const char* line;
+		const char* text;
+		const char* style;
+		bool zsh, bash, sh;
+	};
+	constexpr sample kSamples[] = {
+		// A `}` with no `;` before it closes the body in zsh and is a word elsewhere.
+		{"{ echo a } ", "}", "keyword", true, false, false},
+		{"e() { echo a }; echo b", "echo", "command.builtin", true, true, true},
+		{"{ :; } always { :; }", "always", "keyword", true, false, false},
+		{"{ :; } always { :; }", "}", "error.syntax", false, true, true},
+		{"for x (a b) { echo $x; }", "for x", "error.syntax", false, false, true},
+		{"repeat 3 echo x", "repeat 3", "error.syntax", false, true, false},
+		{"repeat 3 echo x", "repeat", "command.unknown", false, false, true},
+		{"cat <(ls)", "<(ls)", "expansion.command", true, true, false},
+		{"cat =(ls)", "=(ls)", "expansion.command", true, false, false},
+	};
+	using lesh::runtime::emulation;
+	for (const emulation preset : {emulation::lesh, emulation::bash, emulation::sh}) {
+		lesh::runtime::shell_state state;
+		state.install_emulation({preset, true});
+		const lesh::ui::shell_state_knowledge tables{state};
+		highlight_fixture fixture;
+		editor_host host{&tables};
+		fixture.reg.host = &host;
+		highlighter_set_grammar(fixture.self.get(), state.grammar_options());
+		for (const sample& one : kSamples) {
+			const bool expected = preset == emulation::lesh   ? one.zsh
+			                      : preset == emulation::bash ? one.bash
+			                                                  : one.sh;
+			std::string seen;
+			for (const auto& [bytes, name] : fixture.painted(one.line))
+				seen += "\n  `" + bytes + "` " + name;
+			EXPECT_EQ(fixture.has(one.line, one.text, one.style), expected)
+				<< "preset " << static_cast<int>(preset) << ": " << one.line << ": `" << one.text
+				<< "` as " << one.style << seen;
+		}
+	}
+	// And one option on its own, as `setopt` changes it.
+	lesh::runtime::shell_state state;
+	highlight_fixture fixture;
+	state.install_emulation({emulation::lesh, true});
+	EXPECT_TRUE(fixture.has("{ echo a } ", "}", "keyword")) << "the default is the lesh preset's";
+	highlighter_set_grammar(fixture.self.get(),
+	                        static_cast<std::uint16_t>(
+	                            state.grammar_options() &
+	                            ~lesh::syntax::alias_source::close_brace_ends_command));
+	EXPECT_FALSE(fixture.has("{ echo a } ", "}", "keyword"));
 }
 
 // A LUA BUILTIN'S ARGUMENTS (#422): the first word its spec refuses is painted

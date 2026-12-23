@@ -97,6 +97,19 @@ constexpr int kMaxSegmentDepth = 8;
 // the sweep's cost.
 constexpr std::uint32_t kPollEvery = 256;
 
+// The highlight parse's grammar: the shell's options (#452) and no alias, for
+// #95's reason below.
+class highlight_grammar final : public alias_source {
+public:
+	bool lookup_alias(std::string_view, std::string_view&) const override { return false; }
+	[[nodiscard]] std::uint16_t grammar_options() const noexcept override { return options; }
+
+	// The lesh preset's, for a highlighter with no session.
+	std::uint16_t options = close_brace_ends_command | groups_in_words | zsh_loop_forms |
+	                        short_loops | short_repeat | zsh_grammar | amp_redirects |
+	                        process_substitution | equals_substitution;
+};
+
 } // namespace
 
 namespace lesh::ui {
@@ -135,6 +148,9 @@ struct highlighter {
 	// Lua builtins' specs (#422): see highlighter_set_specs.
 	builtin_spec_lookup specs = nullptr;
 	void* specs_userdata = nullptr;
+
+	// See highlighter_set_grammar.
+	highlight_grammar grammar;
 };
 
 } // namespace lesh::ui
@@ -152,19 +168,6 @@ using lesh::ui::highlighter;
 // promoted type, so there is one owner everywhere. Still from the arena in the
 // ordinary case, which is what "zero heap on the compute path" means.
 using lesh::tl::arena_blocks;
-
-// The highlight parse's one grammar option (#400): process substitution, so
-// `cat <(ls)` and `diff =(a) =(b)` are words with a substitution in them and
-// not a `<` before a `(` painted as an error. Still no alias table, for #95's
-// reason below, and nothing else the shell's options would change.
-class highlight_grammar final : public alias_source {
-public:
-	bool lookup_alias(std::string_view, std::string_view&) const override { return false; }
-	[[nodiscard]] std::uint16_t grammar_options() const noexcept override {
-		return process_substitution | equals_substitution;
-	}
-};
-const highlight_grammar kHighlightGrammar{};
 
 // --- The painter ------------------------------------------------------------
 //
@@ -637,16 +640,19 @@ std::int32_t highlight(lesh_request* request, void* userdata) {
 	}
 
 	const std::string_view source{snapshot == nullptr ? "" : snapshot, length};
-	// THE HIGHLIGHT PARSE PASSES NO ALIAS TABLE - only a grammar (#400) - and
+	// THE HIGHLIGHT PARSE PASSES NO ALIAS - only the shell's grammar (#452) - and
 	// that is #95's whole finding: with a table, `alias e='echo '` puts the substituted
 	// tokens in a text region and the `e` the user typed is covered by no token
-	// at all. The painter paints what was typed.
+	// at all. The painter paints what was typed. (zsh-syntax-highlighting does walk
+	// an alias's words, to colour the alias itself and to know what follows it; the
+	// cost of not doing so is that `w; done` after `alias w='while x; do'` paints
+	// the `done` as an error.)
 	//
 	// THE REACTOR'S DEPTH LIMIT, because this runs on a reactor fiber's stack and
 	// not on the one the line will run on (parse_context). A line deeper than it
 	// is painted down to the limit and left plain below; the accepted line is
 	// parsed again with the execution limit.
-	const tree parsed = parse(self->pool, source, &kHighlightGrammar, parse_context::reactor);
+	const tree parsed = parse(self->pool, source, &self->grammar, parse_context::reactor);
 	char* assignments =
 		parsed.token_count() == 0 ? nullptr : blocks.take(parsed.token_count(), 1);
 	painter paint{request, parsed, *self, assignments};
@@ -695,6 +701,10 @@ void highlighter_destroy(highlighter* self) noexcept { tl::destroy(self); }
 void highlighter_set_specs(highlighter& self, builtin_spec_lookup lookup, void* userdata) noexcept {
 	self.specs = lookup;
 	self.specs_userdata = userdata;
+}
+
+void highlighter_set_grammar(highlighter& self, std::uint16_t options) noexcept {
+	self.grammar.options = options;
 }
 
 std::size_t register_reactors(lesh_registry& reg, highlighter& self) {

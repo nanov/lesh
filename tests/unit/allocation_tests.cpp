@@ -113,6 +113,30 @@ TEST_F(AllocationTest, ParsingNeverFallsBackToTheHeap) {
 	}
 }
 
+TEST_F(AllocationTest, TheHighlightParseUnderTheShellsGrammarNeverFallsBackToTheHeap) {
+	// #452: the highlighter parses every keystroke with the preset's options.
+	class options_only final : public syntax::alias_source {
+	public:
+		explicit options_only(uint16_t options) : _options(options) {}
+		bool lookup_alias(std::string_view, std::string_view&) const override { return false; }
+		[[nodiscard]] uint16_t grammar_options() const noexcept override { return _options; }
+
+	private:
+		uint16_t _options;
+	};
+	const runtime::shell_state state;
+	const options_only grammar{state.grammar_options()};
+	for (const char* src : {"echo hello world", "e() { exit 7 }; echo hi", "for x (a b) { echo $x }",
+	                        "repeat 3 echo x", "{ :; } always { :; }", "ls *(N) &>out",
+	                        "diff <(ls a) =(ls b)", "echo $(echo $(date))"}) {
+		tl::metrics::allocations().reset();
+		tl::buffer_pool fresh{BUFFER_POOL_SIZE};
+		const syntax::tree t = syntax::parse(fresh, src, &grammar, syntax::parse_context::reactor);
+		EXPECT_EQ(heap(), 0u) << "parsing \"" << src << "\" fell back to malloc";
+		EXPECT_FALSE(t.has_errors()) << src;
+	}
+}
+
 TEST_F(AllocationTest, ParseCostIsFlatInInputComplexity) {
 	// Four blocks - nodes, children, tokens, scratch - regardless of what is being
 	// parsed. If this grows, growth is no longer amortised and the arena is being
