@@ -1607,7 +1607,8 @@ void event_loop::drain_tty(leshper::input_instant now, turn_result& result) {
 			// EOF ON THE TERMINAL IS A HANGUP, NOT A KEY (fish `input.cpp`:
 			// `reader_sighup`). Ctrl-D at an empty prompt is a BINDING, decided
 			// by the keymap on a real U+0004; this is the descriptor closing.
-			hangup = true;
+			// Or nothing was there to read, which is no event at all.
+			hangup = input_ended();
 			break;
 		}
 		if (errno == EINTR)
@@ -1639,6 +1640,17 @@ void event_loop::after_tty_feed(std::size_t from) {
 		note_terminal_reports(reports);
 	if (_terminal.keyboard_pushed())
 		interrupt_from_keys(_events, from);
+}
+
+bool event_loop::input_ended() const noexcept {
+	// A RAW TERMINAL ANSWERS 0 FOR "NOTHING QUEUED" (VMIN 0, `enter_raw`), and a
+	// hangup says so in the poll. Anything else has the one meaning, the end.
+	if (!_terminal.raw() || !_terminal.is_terminal())
+		return true;
+	struct pollfd one{};
+	one.fd = _fds.input;
+	one.events = POLLIN;
+	return ::poll(&one, 1, 0) == 1 && (one.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0;
 }
 
 bool event_loop::read_tty_by_byte(leshper::input_instant now) {
@@ -1684,7 +1696,7 @@ bool event_loop::read_tty_by_byte(leshper::input_instant now) {
 			return false;
 		}
 		if (n == 0)
-			return true;   // a hangup, as on the bulk path
+			return input_ended();   // a hangup, as on the bulk path
 		if (errno == EINTR)
 			continue;
 		if (errno == EAGAIN || errno == EWOULDBLOCK)

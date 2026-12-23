@@ -2091,6 +2091,10 @@ public:
 	[[nodiscard]] bool ok() const { return _master >= 0 && _slave >= 0; }
 	[[nodiscard]] int slave() const { return _slave; }
 	[[nodiscard]] int master() const { return _master; }
+	void close_master() {
+		::close(_master);
+		_master = -1;
+	}
 
 private:
 	int _master = -1;
@@ -2167,6 +2171,32 @@ TEST(UiLoopTerminal, EnteringRawKeepsWhateverAChildLeftBehind) {
 	struct termios during{};
 	ASSERT_EQ(::tcgetattr(pty.slave(), &during), 0);
 	EXPECT_EQ(during.c_cc[VERASE], 0x08);
+}
+
+TEST(UiLoopTerminal, AReadOfTheRawTerminalNeverWaitsForAKey) {
+	// #443: a Ctrl-C throws the queued input away, so a poll that said "readable"
+	// promises no byte. The read after it must come back, and a turn that finds
+	// nothing must not take that for a hangup, which the closed master still is.
+	pty_pair pty;
+	ASSERT_TRUE(pty.ok());
+	event_loop loop{loop_fds{pty.slave(), pty.slave()}, loop_options{}};
+	ASSERT_TRUE(loop.tty().enter_raw());
+	struct termios during{};
+	ASSERT_EQ(::tcgetattr(pty.slave(), &during), 0);
+	ASSERT_EQ(during.c_cc[VMIN], 0);  // or the read below would wait for good
+
+	ASSERT_EQ(::write(pty.master(), "x", 1), 1);
+	struct pollfd one{pty.slave(), POLLIN, 0};
+	ASSERT_EQ(::poll(&one, 1, 5000), 1);
+	ASSERT_EQ(::tcflush(pty.slave(), TCIFLUSH), 0);
+	char key = 0;
+	EXPECT_EQ(::read(pty.slave(), &key, 1), 0);
+	(void)loop.turn(0);
+	EXPECT_FALSE(loop.exiting());
+
+	pty.close_master();
+	(void)loop.turn(1000);
+	EXPECT_TRUE(loop.exiting());
 }
 
 TEST(UiLoopTerminal, BracketedPasteIsTurnedOnWithRawAndOffWithCooked) {

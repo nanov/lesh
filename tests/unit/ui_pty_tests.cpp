@@ -2714,6 +2714,28 @@ TEST(UiPtyExecution, ControlCMidCommandAbandonsTheLineInBothModes) {
 // it interrupted, so the prompt after it has nothing left to cancel. The `^C`
 // on the wire is the terminal's echo of the key; a second one was the editor's
 // `cancel_line` replaying a signal the command had already acted on.
+TEST(UiPtyExecution, ControlCRightBehindEnterAlwaysBringsThePromptBackInBothModes) {
+	// The driver throws queued input away on a Ctrl-C. When that fell between the
+	// loop's poll and its read, the read waited for a key for good: no `^C`, no
+	// prompt, and more Ctrl-Cs did not end it (#443; about one try in ten).
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
+		for (int i = 0; i < 40; ++i) {
+			const std::size_t prompts = shell.count_of(kPrompt);
+			shell.type("while :; do :; done");
+			ASSERT_TRUE(shell.wait_for("done", shell.count_of("done") + 1));
+			// Two writes: the Enter wakes the poll, the Ctrl-C comes before the read.
+			shell.type("\r");
+			shell.type("\x03");
+			ASSERT_TRUE(shell.wait_for(kPrompt, prompts + 1))
+				<< mode_name(execution) << ": no prompt, try " << i << "; saw: " << shell.seen();
+		}
+	}
+}
+
 TEST(UiPtyExecution, ControlCInAShellOwnCommandPaintsOneCaretCAndOnePromptInBothModes) {
 	for (const char* execution : kExecutionModes) {
 		// The third is a body in a layer whose `sleep` is spawned under #434's
