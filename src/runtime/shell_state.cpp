@@ -4772,8 +4772,8 @@ void shell_state::set_zsh_option(size_t row, bool on) noexcept {
 void shell_state::install_emulation(emulation_mode mode) {
 	note_option_write();
 	note_context_change();
-	static const auto banghist = static_cast<size_t>(zsh_opt::row("banghist"));
-	static const auto bashrematch = static_cast<size_t>(zsh_opt::row("bashrematch"));
+	static constexpr auto banghist = static_cast<size_t>(zsh_opt::row("banghist"));
+	static constexpr auto bashrematch = static_cast<size_t>(zsh_opt::row("bashrematch"));
 	for (size_t row = 0; row < zsh_opt::kRowCount; ++row) {
 		const zsh_option& o = zsh_opt::at(row);
 		const bool bash_pair = mode.shell == emulation::bash && (row == banghist || row == bashrematch);
