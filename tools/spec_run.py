@@ -335,7 +335,9 @@ def main() -> int:
                          "(#283: `zsh -f` needs its options named)")
     ap.add_argument("--shell-arg", action="append", default=[],
                     help="an argument for the shell under test before -c; repeatable")
-    ap.add_argument("--timeout", type=float, default=5.0)
+    # A guard against a hang, not a measure: a case that needs 3 s of CPU on the
+    # sanitized binary (H03) took over a minute of wall time on a busy machine.
+    ap.add_argument("--timeout", type=float, default=120.0)
     ap.add_argument("--verbose", "-v", action="store_true", help="show diffs for expected failures too")
     ap.add_argument("paths", nargs="*", default=["tests/spec"])
     args = ap.parse_args()

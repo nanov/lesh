@@ -301,7 +301,10 @@ TEST_F(ExecutorSpawnEquivalence, ASubstitutedPipelinesSignalIsTheSubshells) {
 	// stages' parent, where the forked one had a subshell whose trap was reset.
 	// A one-command body was exec'd in place there, so the shell's trap runs.
 	EXPECT_EQ(run("exec 2>/dev/null\ntrap 'echo trapped' INT\n"
-	              "x=$(/bin/sh -c 'echo a; kill -s INT $PPID; echo b' | cat); echo \"$? [$x]\"\n"
+	              // Exits once the shell took the signal: asleep again, or dead (#445).
+	              "x=$(/bin/sh -c 'echo a; kill -s INT $PPID; echo b;"
+	              " while case $(ps -o state= -p $PPID) in R*|U*) ;; *) false;; esac; do :; done'"
+	              " | cat); echo \"$? [$x]\"\n"
 	              "x=$(/bin/sh -c 'kill -s INT $PPID'); echo \"$? [$x]\"\n")
 	              .out,
 	          "130 [a\nb]\ntrapped\n0 []\n");

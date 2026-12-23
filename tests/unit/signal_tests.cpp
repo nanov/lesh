@@ -600,20 +600,41 @@ private:
 
 constexpr uint64_t bit(int signo) { return uint64_t{1} << signo; }
 
-void reap(pid_t pid) {
+int reap(pid_t pid) {
 	int status = 0;
 	while (::waitpid(pid, &status, 0) == -1 && errno == EINTR) {
 	}
+	return status;
 }
 
-// A child that sends `signo` to this process and exits.
-pid_t sender_of(int signo) {
+// A child that sends `signals` to this process and exits once they were taken.
+// The byte is written after the last, so the read that returns it takes them on
+// its way out (or `then` does, for a held one), and the child's exit, which on
+// Darwin writes the sender over (#445), comes only when its gate closes.
+template<typename Then>
+pid_t sender_of(std::initializer_list<int> signals, Then then) {
+	int sent[2], gate[2];
+	if (::pipe(sent) != 0 || ::pipe(gate) != 0)
+		return -1;
 	const pid_t child = ::fork();
 	if (child == 0) {
-		::kill(::getppid(), signo);
+		::close(gate[1]);
+		for (const int signo : signals)
+			::kill(::getppid(), signo);
+		char c = 's';
+		(void)::write(sent[1], &c, 1);
+		(void)::read(gate[0], &c, 1);
 		::_exit(0);
 	}
+	char c = 0;
+	(void)::read(sent[0], &c, 1);
+	then();
+	for (const int fd : {sent[0], sent[1], gate[0], gate[1]})
+		::close(fd);
 	return child;
+}
+pid_t sender_of(int signo) {
+	return sender_of({signo}, [] {});
 }
 
 } // namespace
@@ -655,14 +676,16 @@ TEST(SignalWindow, TheCommandsSignalEndsTheBodyAndNeverReachesTheHandler) {
 	EXPECT_TRUE(usr1.restored());
 }
 
-TEST(SignalWindow, AGoneSenderIsTheCommands) {
-	// Not listed as a child, and reaped before close(): no such process now.
+TEST(SignalWindow, ASenderThatHasExitedByTheEndIsStillAnOutsider) {
+	// #450: `/bin/kill` from another terminal, gone when a pipeline ends. Who
+	// it was below was asked at the delivery: a child of this process that is
+	// none of the window's.
 	const signal_state table;
 	const counted usr2{SIGUSR2};
 	spawn_signal_window window{bit(SIGUSR2)};
 	reap(sender_of(SIGUSR2));
-	EXPECT_EQ(window.close(nullptr, 0, table), SIGUSR2);
-	EXPECT_EQ(usr2.count(), 0);
+	EXPECT_EQ(window.close(nullptr, 0, table), 0);
+	EXPECT_EQ(usr2.count(), 1);
 }
 
 TEST(SignalWindow, ADefaultIgnoreSignalDoesNothing) {
@@ -701,39 +724,37 @@ TEST(SignalWindow, ASignalTheLayerIgnoresSparesTheSubshell) {
 	EXPECT_EQ(hup.count(), 0);
 }
 
-TEST(SignalWindow, ADescendantIsKnownWhileItsParentLives) {
-	// THE EDGE, pinned both ways. A grandchild sends and outlives the command:
-	// settled while the command runs, its parent chain names the command; left
-	// to close(), after the command exited, it is an orphan - an outsider.
+TEST(SignalWindow, ADescendantIsTheCommandsThoughBothAreGoneAtTheEnd) {
+	// A grandchild sends, and by close() it and the command have exited: its
+	// parent chain named the command at the delivery (#450).
 	const signal_state table;
-	for (const bool settle_early : {true, false}) {
-		const counted usr1{SIGUSR1};
-		int ready[2];
-		ASSERT_EQ(::pipe(ready), 0);
-		spawn_signal_window window{bit(SIGUSR1)};
-		const pid_t shell = ::getpid();
-		const pid_t child = ::fork();
-		if (child == 0) {
-			if (::fork() == 0) {
-				::kill(shell, SIGUSR1);
-				(void)::write(ready[1], "g", 1);
-				::usleep(400000);
-				::_exit(0);
-			}
-			::usleep(200000);
+	const counted usr1{SIGUSR1};
+	int sent[2], gate[2];
+	ASSERT_EQ(::pipe(sent), 0);
+	ASSERT_EQ(::pipe(gate), 0);
+	spawn_signal_window window{bit(SIGUSR1)};
+	const pid_t shell = ::getpid();
+	const pid_t child = ::fork();
+	if (child == 0) {
+		::close(gate[1]);
+		const pid_t below = ::fork();
+		char c = 'g';
+		if (below == 0) {
+			::kill(shell, SIGUSR1);
+			(void)::write(sent[1], &c, 1);
+			(void)::read(gate[0], &c, 1);
 			::_exit(0);
 		}
-		::close(ready[1]);
-		char c = 0;
-		(void)::read(ready[0], &c, 1);  // the grandchild has sent
-		::close(ready[0]);
-		if (settle_early)
-			window.settle(&child, 1, table);
-		reap(child);
-		const int ends = window.close(&child, 1, table);
-		EXPECT_EQ(ends, settle_early ? SIGUSR1 : 0) << settle_early;
-		EXPECT_EQ(usr1.count(), settle_early ? 0 : 1) << settle_early;
+		reap(below);
+		::_exit(0);
 	}
+	char c = 0;
+	(void)::read(sent[0], &c, 1);  // taken on the way out of this read
+	for (const int fd : {sent[0], sent[1], gate[0], gate[1]})
+		::close(fd);
+	reap(child);
+	EXPECT_EQ(window.close(&child, 1, table), SIGUSR1);
+	EXPECT_EQ(usr1.count(), 0);
 }
 
 // #442: what Darwin's one siginfo slot per process reads like when the
@@ -776,15 +797,11 @@ TEST(SignalWindow, TwoSignalsTakenTogetherAreTheCommandsAndTheFirstSentEnds) {
 	const counted usr1{SIGUSR1};
 	const counted hup{SIGHUP};
 	spawn_signal_window window{bit(SIGUSR1) | bit(SIGHUP)};
-	held hold{SIGUSR1, SIGHUP};
-	const pid_t child = ::fork();
-	if (child == 0) {
-		::kill(::getppid(), SIGUSR1);
-		::kill(::getppid(), SIGHUP);
-		::_exit(0);
-	}
+	// Only USR1 is held, since a held send never writes the sender: the slot
+	// is then HUP's, as it is with both pending at once.
+	held hold{SIGUSR1};
+	const pid_t child = sender_of({SIGUSR1, SIGHUP}, [&] { hold.release(); });
 	reap(child);
-	hold.release();
 	const int ends = window.close(&child, 1, table);
 #if defined(__APPLE__)
 	EXPECT_EQ(ends, SIGUSR1);
@@ -795,10 +812,11 @@ TEST(SignalWindow, TwoSignalsTakenTogetherAreTheCommandsAndTheFirstSentEnds) {
 	EXPECT_EQ(hup.count(), 0);
 }
 
-TEST(SignalWindow, AGroupSignalThatKilledTheCommandFirstIsAnOutsiders) {
+TEST(SignalWindow, AGroupSignalThatKilledTheCommandEndsTheBodyAndIsTheShells) {
 	// Ctrl-C, or a killpg, while the command runs: the command dies of it
 	// before the shell takes its own copy, whose sender then reads as the
-	// command's death. The shell's copy is the shell's: the trap runs.
+	// command's death. The subshell died of its copy too; the shell's copy
+	// is the shell's: the trap runs.
 	const signal_state table;
 	const counted usr1{SIGUSR1};
 	spawn_signal_window window{bit(SIGUSR1)};
@@ -819,11 +837,87 @@ TEST(SignalWindow, AGroupSignalThatKilledTheCommandFirstIsAnOutsiders) {
 	::close(gate[0]);
 	::kill(::getpid(), SIGUSR1);  // this process's copy, held
 	::kill(child, SIGUSR1);       // the command's, which kills it
-	reap(child);
+	const uint64_t died_of = death_bit(reap(child));
 	::close(gate[1]);
 	hold.release();
-	EXPECT_EQ(window.close(&child, 1, table), 0);
+	EXPECT_EQ(window.close(&child, 1, table, died_of), SIGUSR1);
 	EXPECT_EQ(usr1.count(), 1);
+}
+
+TEST(SignalWindow, TheCommandsOwnGroupSignalIsTheBodysAndTheShells) {
+	// #445 B: a group signal the command sent and died of, `kill -s USR1 0`,
+	// where it reached the shell (on Darwin it often does not). Taken while
+	// the command lives, the sender is the command; taken after, the command's
+	// death. The answer is one: the body ends and the trap runs.
+	const signal_state table;
+	for (const bool late : {false, true}) {
+		const counted usr1{SIGUSR1};
+		spawn_signal_window window{bit(SIGUSR1)};
+		held hold{SIGUSR1};
+		if (!late)
+			hold.release();
+		const pid_t child = ::fork();
+		if (child == 0) {
+			::signal(SIGUSR1, SIG_DFL);
+			sigset_t none;
+			sigemptyset(&none);
+			::sigprocmask(SIG_SETMASK, &none, nullptr);
+			// The kernel's order: the others' copies, then the sender's own.
+			::kill(::getppid(), SIGUSR1);
+			::kill(::getpid(), SIGUSR1);
+			::_exit(0);
+		}
+		const uint64_t died_of = death_bit(reap(child));
+		hold.release();
+		EXPECT_EQ(window.close(&child, 1, table, died_of), SIGUSR1) << late;
+		EXPECT_EQ(usr1.count(), 1) << late;
+	}
+}
+
+TEST(SignalWindow, AnOutsidersSignalBeforeTheCommandsExitIsTheShells) {
+	// #445 C: sent, and before the shell takes it the command exits normally,
+	// writing the sender over. The trap is not lost.
+	const signal_state table;
+	const counted term{SIGTERM};
+	spawn_signal_window window{bit(SIGTERM)};
+	held hold{SIGTERM};
+	::kill(::getpid(), SIGTERM);
+	const pid_t child = ::fork();
+	if (child == 0)
+		::_exit(0);
+	reap(child);
+	hold.release();
+	EXPECT_EQ(window.close(&child, 1, table), 0);
+	EXPECT_EQ(term.count(), 1);
+}
+
+TEST(SignalWindow, AnOutsidersSignalBeforeAJobsExitIsTheShells) {
+	// #445 D: the same with a background job's exit, which is no child of the
+	// window's and, once reaped, no process at all.
+	const signal_state table;
+	const counted term{SIGTERM};
+	spawn_signal_window window{bit(SIGTERM)};
+	held hold{SIGTERM};
+	::kill(::getpid(), SIGTERM);
+	const pid_t job = ::fork();
+	if (job == 0)
+		::_exit(0);
+	reap(job);
+	hold.release();
+	EXPECT_EQ(window.close(nullptr, 0, table), 0);
+	EXPECT_EQ(term.count(), 1);
+}
+
+TEST(SignalWindow, ASigchldIsTheShellsWhoeverSentIt) {
+	// The command's exit owes the shell one in any case: one run of the trap.
+	const signal_state table;
+	const counted chld{SIGCHLD};
+	spawn_signal_window window{bit(SIGCHLD)};
+	const pid_t child = sender_of(SIGCHLD);
+	EXPECT_EQ(chld.count(), 0);
+	reap(child);
+	EXPECT_EQ(window.close(&child, 1, table), 0);
+	EXPECT_EQ(chld.count(), 1);
 }
 
 TEST(SignalWindow, ACommandStoppedAndContinuedIsNoSender) {

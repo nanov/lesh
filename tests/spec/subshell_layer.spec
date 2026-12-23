@@ -893,16 +893,19 @@ x=$(:; seq 1 30000 | tr 0 o; echo end); echo ${#x}
 # R07: phase 5, #434 (a trap on a real signal: `kill $PPID` from a command in
 # `$( )` ends the body as the subshell whose traps were reset died, and the
 # trap does not run - spawned under a signal window, no fork since #434;
-# yash's sigint1-p.tst "cmdsub ... command")
+# yash's sigint1-p.tst "cmdsub ... command"). `eval "$TAKEN"`, here and below:
+# the command waits until its parent took the signal - asleep again, or dead -
+# since an exit before that hides who sent it (#445, #450)
 --- R07
 # stderr silenced: dash reports the signal, lesh does not
 exec 2>/dev/null
+TAKEN='while case $(ps -o state= -p ${p-$PPID}) in R*|U*) ;; *) false;; esac; do :; done'; export TAKEN
 trap 'echo trapped; trap - INT' INT
-x=$(/bin/sh -c 'kill -s INT $PPID'; echo not printed); s=$?; echo "[$x] $s"
+x=$(/bin/sh -c 'kill -s INT $PPID; eval "$TAKEN"'; echo not printed); s=$?; echo "[$x] $s"
 f() { :; }
-x=$(f; /bin/sh -c 'kill -s INT $PPID'; echo not printed); s=$?; echo "[$x] $s"
+x=$(f; /bin/sh -c 'kill -s INT $PPID; eval "$TAKEN"'; echo not printed); s=$?; echo "[$x] $s"
 trap 'echo trapped-term' TERM
-x=$(f; /bin/sh -c 'kill -s TERM $PPID' | cat; echo not printed); s=$?; echo "[$x] $s"
+x=$(f; /bin/sh -c 'kill -s TERM $PPID; eval "$TAKEN"' | cat; echo not printed); s=$?; echo "[$x] $s"
 
 # R08: phase 5, no trap: a spawned command's parent is the shell, so `kill
 # $PPID` with default dispositions ends the shell itself
@@ -915,16 +918,17 @@ x=$(/bin/sh -c 'kill -s TERM $PPID'; echo not printed); echo "after $?"
 # and a nested `( )`, whose dying subshell is the innermost)
 --- R09
 exec 2>/dev/null
+TAKEN='while case $(ps -o state= -p ${p-$PPID}) in R*|U*) ;; *) false;; esac; do :; done'; export TAKEN
 trap 'echo trapped-usr1' USR1
-x=$(:; /bin/sh -c 'p=$PPID; /bin/sh -c "kill -s USR1 $p"; echo child'; echo not printed); s=$?; echo "[$x] $s"
+x=$(:; /bin/sh -c 'p=$PPID; export p; /bin/sh -c "kill -s USR1 $p; eval \"\$TAKEN\""; echo child'; echo not printed); s=$?; echo "[$x] $s"
 x=$(:; /bin/sh -c 'p=$PPID; (kill -s USR1 $p; sleep 1) & sleep 0.3'; echo not printed); s=$?; echo "[$x] $s"
-x=$(:; /bin/sh -c 'kill -s USR1 $PPID' | cat; echo not printed); s=$?; echo "[$x] $s"
+x=$(:; /bin/sh -c 'kill -s USR1 $PPID; eval "$TAKEN"' | cat; echo not printed); s=$?; echo "[$x] $s"
 trap 'echo trapped-winch' WINCH
-x=$(:; /bin/sh -c 'kill -s WINCH $PPID'; echo printed); s=$?; echo "[$x] $s"
+x=$(:; /bin/sh -c 'kill -s WINCH $PPID; eval "$TAKEN"'; echo printed); s=$?; echo "[$x] $s"
 trap '' HUP
-x=$(:; /bin/sh -c 'kill -s HUP $PPID'; echo printed); s=$?; echo "[$x] $s"
+x=$(:; /bin/sh -c 'kill -s HUP $PPID; eval "$TAKEN"'; echo printed); s=$?; echo "[$x] $s"
 trap 'echo trapped-term' TERM
-x=$( (/bin/sh -c 'kill -s TERM $PPID'; echo not printed); echo "inner $?"); s=$?; echo "[$x] $s"
+x=$( (/bin/sh -c 'kill -s TERM $PPID; eval "$TAKEN"'; echo not printed); echo "inner $?"); s=$?; echo "[$x] $s"
 echo end
 
 # R10: #438 (a pipeline's stages had the subshell as their parent, in the
@@ -932,15 +936,16 @@ echo end
 # place, so its parent was the shell and the trap runs)
 --- R10
 exec 2>/dev/null
+TAKEN='while case $(ps -o state= -p ${p-$PPID}) in R*|U*) ;; *) false;; esac; do :; done'; export TAKEN
 trap 'echo trapped' INT
-x=$(/bin/sh -c 'kill -s INT $PPID' | cat); s=$?; echo "[$x] $s"
-x=$(echo pre | /bin/sh -c 'cat; kill -s INT $PPID'); s=$?; echo "[$x] $s"
-x=$(/bin/sh -c 'kill -s INT $PPID'); s=$?; echo "[$x] $s"
+x=$(/bin/sh -c 'kill -s INT $PPID; eval "$TAKEN"' | cat); s=$?; echo "[$x] $s"
+x=$(echo pre | /bin/sh -c 'cat; kill -s INT $PPID; eval "$TAKEN"'); s=$?; echo "[$x] $s"
+x=$(/bin/sh -c 'kill -s INT $PPID; eval "$TAKEN"'); s=$?; echo "[$x] $s"
 f() { :; }
-x=$(f; /bin/sh -c 'kill -s INT $PPID'); s=$?; echo "[$x] $s"
+x=$(f; /bin/sh -c 'kill -s INT $PPID; eval "$TAKEN"'); s=$?; echo "[$x] $s"
 trap 'echo trapped-usr1' USR1
-x=$(f; /bin/sh -c 'kill -s USR1 $PPID; echo out'); s=$?; echo "[$x] $s"
-x=$(f; true && /bin/sh -c 'kill -s USR1 $PPID'); s=$?; echo "[$x] $s"
+x=$(f; /bin/sh -c 'kill -s USR1 $PPID; eval "$TAKEN"; echo out'); s=$?; echo "[$x] $s"
+x=$(f; true && /bin/sh -c 'kill -s USR1 $PPID; eval "$TAKEN"'); s=$?; echo "[$x] $s"
 echo end
 
 
@@ -1005,17 +1010,18 @@ echo "$a $# $1 ${ro-unset} ${EX-unset}"; command -v g >/dev/null || echo no-g
 # subshell the layer stands for; an outsider's signal runs the trap after it)
 --- S07
 exec 2>/dev/null
+TAKEN='while case $(ps -o state= -p ${p-$PPID}) in R*|U*) ;; *) false;; esac; do :; done'; export TAKEN
 trap 'echo trapped-int' INT
 trap 'echo trapped-term' TERM
-( /bin/sh -c 'kill -s INT $PPID'; echo not printed ); echo "int $?"
-( :; /bin/sh -c 'kill -s TERM $PPID' | cat; echo not printed ); echo "pipe $?"
-( ( /bin/sh -c 'kill -s TERM $PPID'; echo not printed ); echo "inner $?" ); echo "outer $?"
+( /bin/sh -c 'kill -s INT $PPID; eval "$TAKEN"'; echo not printed ); echo "int $?"
+( :; /bin/sh -c 'kill -s TERM $PPID; eval "$TAKEN"' | cat; echo not printed ); echo "pipe $?"
+( ( /bin/sh -c 'kill -s TERM $PPID; eval "$TAKEN"'; echo not printed ); echo "inner $?" ); echo "outer $?"
 me=$$
 ( sleep 0.2; kill -s TERM $me ) &
 ( :; sleep 0.6; echo printed ); echo "outsider $?"
 wait
 trap - INT TERM
-( trap 'echo sub-int' INT; /bin/sh -c 'kill -s INT $PPID'; echo after-kill ); echo "subtrap $?"
+( trap 'echo sub-int' INT; /bin/sh -c 'kill -s INT $PPID; eval "$TAKEN"'; echo after-kill ); echo "subtrap $?"
 
 # S08: phase 6, no trap: R08's divergence for `( )`
 --- S08 [divergence: #331 phase 5's accepted $PPID divergence, for `( )`. dash, bash and zsh run the command under a subshell, so the kill ends the subshell, $? is 143 and `after 143` is printed; LESH_SPAWN=fork and LESH_SUBSHELL=fork do the same. -15: lesh dies of the SIGTERM]

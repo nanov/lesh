@@ -646,6 +646,12 @@ public:
 	[[nodiscard]] uint64_t signals_a_subshell_resets() const noexcept {
 		return _layers.empty() ? _signals.reset_by_subshell() : _layers.back().subshell_signals;
 	}
+	// Whether this process runs a trap for SIGCHLD: the shell's, a layer's
+	// reset table aside.
+	[[nodiscard]] bool traps_sigchld() const noexcept {
+		return _layers.empty() ? _signals.disposition_of(SIGCHLD) == disposition::handler
+		                       : ((_layers.back().subshell_signals >> SIGCHLD) & 1) != 0;
+	}
 	// What the window cannot act out (signal_state::needs_a_subshell): the
 	// command keeps the lazy fork's real subshell.
 	[[nodiscard]] bool signals_need_a_subshell() const noexcept {

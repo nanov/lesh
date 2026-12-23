@@ -1223,7 +1223,7 @@ private:
 	// dispositions are its invoker's, and #37 says they stand.
 	//
 	// Static because it runs after a fork and must reach nothing but its argument:
-	// only `tcsetpgrp` and `getpgrp`, both async-signal-safe.
+	// only `tcsetpgrp`, `getpgrp`, `getppid` and `_exit`, all async-signal-safe.
 	//
 	// THE HANDOFF ONLY, since #160. It used to also reset SIGTTOU/SIGTTIN/SIGTSTP,
 	// and the two halves have different arities: the handoff is ONE PER PROCESS
@@ -1236,7 +1236,14 @@ private:
 	// Splitting them is also what lets a foreground `( )` call this: a subshell
 	// wants the terminal but must NOT drop its own SIGTTOU ignore, because it will
 	// hand the terminal to commands of its own and take it back afterwards.
-	static void take_terminal_in_child(int tty_fd) noexcept;
+	//
+	// `shell` is the process that forked this one. When it is no longer the
+	// parent it is dead, and the command with it (#454): exits instead. Public
+	// for that test.
+public:
+	static void take_terminal_in_child(int tty_fd, pid_t shell) noexcept;
+
+private:
 
 	// The other half of the old fused call (#158 decision 4): the dispositions this
 	// shell's editing loop imposed on itself, dropped before execve carries them
@@ -1273,6 +1280,12 @@ private:
 	// two of the seven are.
 	pid_t reap(pid_t pid, int flags, int* status) noexcept {
 		return _state.cooperation().wait_child(pid, flags, status);
+	}
+	// After a capture's reap, under a CHLD trap: the child's SIGCHLD, before the
+	// next command boundary looks for it (#445). See await_sigchld.
+	void await_reaped_sigchld() const noexcept {
+		if (_state.traps_sigchld()) [[unlikely]]
+			await_sigchld();
 	}
 	// `wait`'s reap, which a trapped signal interrupts. See the definition.
 	pid_t reap_for_wait(pid_t pid, int* status, int& signo);

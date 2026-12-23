@@ -665,6 +665,13 @@ protected:
 	void SetUp() override {
 		for (const int signo : {SIGINT, SIGQUIT, SIGTERM, SIGPIPE})
 			(void)std::signal(signo, SIG_DFL);
+		// For `eval "$TAKEN"` in a command that signalled its parent: waits
+		// until the parent ($p, for one further down) took it - asleep again,
+		// or dead. On Darwin a
+		// command that exits first writes its exit over the sender, and the
+		// signal then counts as the shell's own (#445).
+		::setenv("TAKEN",
+		         "while case $(ps -o state= -p ${p-$PPID}) in R*|U*) ;; *) false;; esac; do :; done", 1);
 	}
 
 	// `lane`: the environment that picks it - LESH_SUBSHELL=fork (no layer),
@@ -903,7 +910,8 @@ protected:
 	// the whole group, as the terminal sends it for Ctrl-C. The script prints
 	// `ready` from inside the body it wants interrupted (see kReady*), never
 	// before it: the signal is not timed, the body is known to be running.
-	outcome interrupted(const std::string& script, bool fork_lane, bool blocked) const {
+	outcome interrupted(const std::string& script, bool fork_lane, bool blocked,
+	                    int signo = SIGINT) const {
 		const std::string path = scratch.file("script.sh");
 		std::ofstream{path} << script;
 		int pipe_fds[2];
@@ -941,7 +949,7 @@ protected:
 			if (!sent && result.out.find("ready\n") != std::string::npos) {
 				if (blocked)
 					wait_until_asleep(pid);
-				interrupt_group(pid);
+				interrupt_group(pid, signo);
 				sent = true;
 			}
 			if (std::chrono::steady_clock::now() > deadline) {
@@ -957,14 +965,14 @@ protected:
 		return result;
 	}
 
-	// SIGINT to the whole group, the oldest process first. kill(-pgrp) signals
+	// `signo` to the whole group, the oldest process first. kill(-pgrp) signals
 	// the members one after another, newest first on Darwin, and a sender
 	// preempted between two of them (a loaded machine) let the shell - or the
 	// forked lane's subshell - see its command killed, finish the body and
 	// even exit before its own copy came (#442). A real Ctrl-C can do that as
 	// well; the test is about the shell, so each process here gets its copy
 	// before anything below it can die of one.
-	static void interrupt_group(pid_t pid) {
+	static void interrupt_group(pid_t pid, int signo) {
 #if defined(__APPLE__)
 		int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PGRP, pid};
 		size_t size = 0;
@@ -980,12 +988,12 @@ protected:
 				std::sort(procs.begin(), procs.end(),
 				          [&](const kinfo_proc& a, const kinfo_proc& b) { return started(a) < started(b); });
 				for (const kinfo_proc& p : procs)
-					::kill(p.kp_proc.p_pid, SIGINT);
+					::kill(p.kp_proc.p_pid, signo);
 				return;
 			}
 		}
 #endif
-		::kill(-pid, SIGINT);
+		::kill(-pid, signo);
 	}
 
 	// A child that prints `ready` runs on while the shell is still on its way
@@ -1008,9 +1016,9 @@ protected:
 		}
 	}
 
-	outcome both(const std::string& script, bool blocked = false) const {
-		const outcome forked = interrupted(script, true, blocked);
-		const outcome layered = interrupted(script, false, blocked);
+	outcome both(const std::string& script, bool blocked = false, int signo = SIGINT) const {
+		const outcome forked = interrupted(script, true, blocked, signo);
+		const outcome layered = interrupted(script, false, blocked, signo);
 		EXPECT_EQ(forked, layered) << script;
 		return layered;
 	}
@@ -1023,6 +1031,29 @@ TEST_F(SubshellLayerInterrupt, WithAnIntTrapTheTrapRunsAndTheScriptGoesOn) {
 	                         "x=$(" + std::string{kReadyLoop} + "); echo \"after $?\"\n");
 	EXPECT_EQ(got.out, "ready\ncaught\nafter 130\n");
 	EXPECT_EQ(got.status, 0);
+}
+
+TEST_F(SubshellLayerInterrupt, AnOutsidersGroupSignalEndsTheBodyAndRunsTheTrap) {
+	// #445: a supervisor's killpg(TERM). The subshell had a copy and died of
+	// it, the shell had its own: 143 and the trap, not the body going on.
+	const outcome got = both("trap 'echo caught' TERM\nf() { :; }\n"
+	                         "x=$(f; " + std::string{kReadyWait} + "; echo no);"
+	                         " echo \"after $? [$x]\"\n", true, SIGTERM);
+	EXPECT_EQ(got.out, "ready\ncaught\nafter 143 []\n");
+	EXPECT_EQ(got.status, 0);
+}
+
+TEST_F(SubshellLayerInterrupt, ControlCDuringAPipelineRunsTheTrap) {
+	// #450: the keyboard's SIGINT while a `$( )` waits on a pipeline, in the
+	// layer and as the whole `$( )`.
+	for (const char* pipeline : {"f; %; echo no", "%", "f; % | cat; echo no"}) {
+		std::string body = pipeline;
+		body.replace(body.find('%'), 1, std::string{kReadyWait} + " | cat");
+		const outcome got = both("trap 'echo caught' INT\nf() { :; }\n"
+		                         "x=$(" + body + "); echo \"after $? [$x]\"\n", true);
+		EXPECT_EQ(got.out, "ready\ncaught\nafter 130 []\n") << body;
+		EXPECT_EQ(got.status, 0) << body;
+	}
 }
 
 TEST_F(SubshellLayerInterrupt, NestedBodiesAllEnd) {
@@ -1181,16 +1212,16 @@ TEST_F(SubshellLayerEquivalence, UnderATrapTheCommandsSignalIsTheSubshells) {
 	// a spawn_signal_window and answers the same, in all three lanes.
 	EXPECT_EQ(run("exec 2>/dev/null\n"
 	              "trap 'echo trapped; trap - INT' INT\n"
-	              "x=$(/bin/sh -c 'kill -s INT $PPID'; echo not printed); s=$?; echo \"[$x] $s\"\n"
+	              "x=$(/bin/sh -c 'kill -s INT $PPID; eval \"$TAKEN\"'; echo not printed); s=$?; echo \"[$x] $s\"\n"
 	              "f() { :; }\n"
-	              "x=$(f; /bin/sh -c 'kill -s INT $PPID'; echo not printed); s=$?; echo \"[$x] $s\"\n"
+	              "x=$(f; /bin/sh -c 'kill -s INT $PPID; eval \"$TAKEN\"'; echo not printed); s=$?; echo \"[$x] $s\"\n"
 	              "trap 'echo trapped-term' TERM\n"
-	              "x=$(f; /bin/sh -c 'kill -s TERM $PPID' | cat; echo not printed); s=$?;"
+	              "x=$(f; /bin/sh -c 'kill -s TERM $PPID; eval \"$TAKEN\"' | cat; echo not printed); s=$?;"
 	              " echo \"[$x] $s\"\n"
 	              "trap 'echo trapped-hup' HUP\n"
-	              "x=$(:; /bin/sh -c 'kill -s HUP $PPID'; echo not printed); s=$?; echo \"[$x] $s\"\n"
+	              "x=$(:; /bin/sh -c 'kill -s HUP $PPID; eval \"$TAKEN\"'; echo not printed); s=$?; echo \"[$x] $s\"\n"
 	              "trap 'echo trapped-usr1' USR1\n"
-	              "x=$(:; /bin/sh -c 'kill -s USR1 $PPID; kill -s HUP $PPID'; echo not printed);"
+	              "x=$(:; /bin/sh -c 'kill -s USR1 $PPID; kill -s HUP $PPID; eval \"$TAKEN\"'; echo not printed);"
 	              " s=$?; echo \"[$x] $s\"\n"
 	              "echo end\n")
 	              .out,
@@ -1198,20 +1229,20 @@ TEST_F(SubshellLayerEquivalence, UnderATrapTheCommandsSignalIsTheSubshells) {
 }
 
 TEST_F(SubshellLayerEquivalence, ASenderBelowTheCommandOrGoneIsTheCommands) {
-	// A grandchild that has exited by the time the shell asks (the command
-	// waits for it), one that outlives the command (settled while the command
-	// runs, its parent chain intact), and a pipeline stage's. Fifos order the
+	// A grandchild that has exited by the time the command ends, one that
+	// outlives the command, and a pipeline stage's: asked at the delivery,
+	// each is below the command (#450). Fifos order the
 	// second: the command goes on only once its grandchild has signalled, and
 	// the grandchild lives until the script releases it, after the `$( )`.
 	EXPECT_EQ(run("exec 2>/dev/null\n"
 	              "rm -f sent release; mkfifo sent release\n"
 	              "trap 'echo trapped' USR1\n"
-	              "x=$(:; /bin/sh -c 'p=$PPID; /bin/sh -c \"kill -s USR1 $p\"; echo child';"
+	              "x=$(:; /bin/sh -c 'p=$PPID; export p; /bin/sh -c \"kill -s USR1 $p; eval \\\"\\$TAKEN\\\"\"; echo child';"
 	              " echo not printed); s=$?; echo \"[$x] $s\"\n"
 	              "x=$(:; /bin/sh -c 'p=$PPID; (exec >&-; kill -s USR1 $p; echo >sent;"
 	              " read r <release) & read r <sent; sleep 0.5';"
 	              " echo not printed); s=$?; echo \"[$x] $s\"; echo >release\n"
-	              "x=$(:; /bin/sh -c 'kill -s USR1 $PPID' | cat; echo not printed); s=$?;"
+	              "x=$(:; /bin/sh -c 'kill -s USR1 $PPID; eval \"$TAKEN\"' | cat; echo not printed); s=$?;"
 	              " echo \"[$x] $s\"\n"
 	              "echo end\n")
 	              .out,
@@ -1225,12 +1256,12 @@ TEST_F(SubshellLayerEquivalence, ADefaultIgnoreOrIgnoredSignalFromTheCommandDoes
 	// command's exit still gives the shell its SIGCHLD, as the subshell's did.
 	EXPECT_EQ(run("exec 2>/dev/null\n"
 	              "trap 'echo trapped-winch' WINCH\n"
-	              "x=$(:; /bin/sh -c 'kill -s WINCH $PPID'; echo printed); s=$?; echo \"[$x] $s\"\n"
+	              "x=$(:; /bin/sh -c 'kill -s WINCH $PPID; eval \"$TAKEN\"'; echo printed); s=$?; echo \"[$x] $s\"\n"
 	              "trap 'echo trapped-chld' CHLD\n"
 	              "x=$(:; /bin/sh -c 'kill -s CHLD $PPID'; echo printed); s=$?; echo \"[$x] $s\"\n"
 	              "trap - CHLD\n"
 	              "trap '' HUP\n"
-	              "x=$(:; /bin/sh -c 'kill -s HUP $PPID'; echo printed); s=$?; echo \"[$x] $s\"\n")
+	              "x=$(:; /bin/sh -c 'kill -s HUP $PPID; eval \"$TAKEN\"'; echo printed); s=$?; echo \"[$x] $s\"\n")
 	              .out,
 	          "[printed] 0\ntrapped-chld\n[printed] 0\n[printed] 0\n");
 }
@@ -1254,6 +1285,29 @@ TEST_F(SubshellLayerEquivalence, AnOutsidersSignalStillRunsTheTrap) {
 	          "trapped-term\ntrapped-usr1\n[printed] 0\n");
 }
 
+TEST_F(SubshellLayerEquivalence, AnOutsiderGoneBeforeTheCommandEndsStillRunsTheTrap) {
+	// #450: `/bin/kill` from elsewhere, exited and reaped before the command
+	// ends, in every wait that holds a window: a pipeline in a `$( )`, one that
+	// is the whole `$( )`, one in a `( )`, a command in a `( )`, and one whose
+	// output is closed while it runs on. The command says `up` when it is
+	// running, and ends once the job says its kill is over.
+	const std::string wait = "/bin/sh -c 'echo >up; read r <done'";
+	const std::string quiet = "/bin/sh -c 'exec >&-; echo >up; read r <done'";
+	for (const auto& [line, expected] : std::initializer_list<std::pair<std::string, const char*>>{
+		     {"x=$(:; " + wait + " | cat; echo printed); echo \"[$x] $?\"", "trapped\n[printed] 0\n"},
+		     {"x=$(" + wait + " | cat); echo \"[$x] $?\"", "trapped\n[] 0\n"},
+		     {"(" + wait + " | cat; echo printed); echo $?", "printed\ntrapped\n0\n"},
+		     {"(" + wait + "; echo printed); echo $?", "printed\ntrapped\n0\n"},
+		     {"x=$(:; " + quiet + "; echo printed); echo \"[$x] $?\"", "trapped\n[printed] 0\n"},
+		     {"x=$(:; " + wait + "; echo printed); echo \"[$x] $?\"", "trapped\n[printed] 0\n"}})
+		EXPECT_EQ(run("me=$$\nrm -f up done; mkfifo up done\ntrap 'echo trapped' TERM\n"
+		              "( read r <up; /bin/kill -s TERM $me; echo >done ) &\n" +
+		              line + "\n")
+		              .out,
+		          expected)
+			<< line;
+}
+
 TEST_F(SubshellLayerEquivalence, TheInteractiveDefaultsAreTheSubshells) {
 	// `-i` with no terminal: INT caught, QUIT and TERM ignored - and dropped by
 	// the subshell, which the command's `kill $PPID` killed (yash's sig*5-p
@@ -1261,10 +1315,10 @@ TEST_F(SubshellLayerEquivalence, TheInteractiveDefaultsAreTheSubshells) {
 	const std::string home = "HOME='" + scratch.dir() + "' XDG_CONFIG_HOME='" + scratch.dir() + "' ";
 	const std::string script =
 		"unsetopt autocd 2>/dev/null\n"
-		"x=$(:; /bin/sh -c 'kill -s QUIT $PPID'; echo not printed); s=$?; echo \"quit [$x] $s\"\n"
-		"x=$(:; /bin/sh -c 'kill -s TERM $PPID'; echo not printed); s=$?; echo \"term [$x] $s\"\n"
-		"x=$(:; /bin/sh -c 'kill -s INT $PPID'; echo not printed); s=$?; echo \"int [$x] $s\"\n"
-		"x=$(:; /bin/sh -c 'kill -s TERM $PPID' | cat; echo no); s=$?; echo \"pipe [$x] $s\"\n"
+		"x=$(:; /bin/sh -c 'kill -s QUIT $PPID; eval \"$TAKEN\"'; echo not printed); s=$?; echo \"quit [$x] $s\"\n"
+		"x=$(:; /bin/sh -c 'kill -s TERM $PPID; eval \"$TAKEN\"'; echo not printed); s=$?; echo \"term [$x] $s\"\n"
+		"x=$(:; /bin/sh -c 'kill -s INT $PPID; eval \"$TAKEN\"'; echo not printed); s=$?; echo \"int [$x] $s\"\n"
+		"x=$(:; /bin/sh -c 'kill -s TERM $PPID; eval \"$TAKEN\"' | cat; echo no); s=$?; echo \"pipe [$x] $s\"\n"
 		"me=$$\n"
 		"rm -f up done; mkfifo up done\n"
 		"( read r <up; kill -s TERM $me; kill -s QUIT $me; echo >done ) &\n"
@@ -1286,15 +1340,15 @@ TEST_F(SubshellLayerEquivalence, TheBodysLastCommandSignalsTheShellAsAnExecdOneD
 	// their parent, which died: 128+signo, no trap, in the #291 lane as well.
 	EXPECT_EQ(run("exec 2>/dev/null\n"
 	              "trap 'echo trapped' INT\n"
-	              "x=$(/bin/sh -c 'kill -s INT $PPID' | cat); s=$?; echo \"[$x] $s\"\n"
-	              "x=$(echo pre | /bin/sh -c 'cat; kill -s INT $PPID'); s=$?; echo \"[$x] $s\"\n"
-	              "x=$(/bin/sh -c 'kill -s INT $PPID'); s=$?; echo \"[$x] $s\"\n"
+	              "x=$(/bin/sh -c 'kill -s INT $PPID; eval \"$TAKEN\"' | cat); s=$?; echo \"[$x] $s\"\n"
+	              "x=$(echo pre | /bin/sh -c 'cat; kill -s INT $PPID; eval \"$TAKEN\"'); s=$?; echo \"[$x] $s\"\n"
+	              "x=$(/bin/sh -c 'kill -s INT $PPID; eval \"$TAKEN\"'); s=$?; echo \"[$x] $s\"\n"
 	              "f() { :; }\n"
-	              "x=$(f; /bin/sh -c 'kill -s INT $PPID'); s=$?; echo \"[$x] $s\"\n"
+	              "x=$(f; /bin/sh -c 'kill -s INT $PPID; eval \"$TAKEN\"'); s=$?; echo \"[$x] $s\"\n"
 	              "trap 'echo trapped-usr1' USR1\n"
-	              "x=$(f; /bin/sh -c 'kill -s USR1 $PPID; echo out'); s=$?; echo \"[$x] $s\"\n"
-	              "x=$(f; true && /bin/sh -c 'kill -s USR1 $PPID'); s=$?; echo \"[$x] $s\"\n"
-	              "x=$(f; /bin/sh -c 'kill -s USR1 $PPID'; echo after); s=$?; echo \"[$x] $s\"\n"
+	              "x=$(f; /bin/sh -c 'kill -s USR1 $PPID; eval \"$TAKEN\"; echo out'); s=$?; echo \"[$x] $s\"\n"
+	              "x=$(f; true && /bin/sh -c 'kill -s USR1 $PPID; eval \"$TAKEN\"'); s=$?; echo \"[$x] $s\"\n"
+	              "x=$(f; /bin/sh -c 'kill -s USR1 $PPID; eval \"$TAKEN\"'; echo after); s=$?; echo \"[$x] $s\"\n"
 	              "echo end\n")
 	              .out,
 	          "[] 130\n[pre] 130\ntrapped\n[] 0\ntrapped\n[] 0\ntrapped-usr1\n[out] 0\n"
@@ -1614,9 +1668,9 @@ TEST_F(SubshellLayerEquivalence, ParenthesesUnderATrap) {
 	EXPECT_EQ(run("exec 2>/dev/null\n"
 	              "trap 'echo trapped-int' INT\n"
 	              "trap 'echo trapped-term' TERM\n"
-	              "(/bin/sh -c 'kill -s INT $PPID'; echo not printed); echo \"int $?\"\n"
-	              "(:; /bin/sh -c 'kill -s TERM $PPID' | cat; echo not printed); echo \"pipe $?\"\n"
-	              "( (/bin/sh -c 'kill -s TERM $PPID'; echo not printed); echo \"inner $?\");"
+	              "(/bin/sh -c 'kill -s INT $PPID; eval \"$TAKEN\"'; echo not printed); echo \"int $?\"\n"
+	              "(:; /bin/sh -c 'kill -s TERM $PPID; eval \"$TAKEN\"' | cat; echo not printed); echo \"pipe $?\"\n"
+	              "( (/bin/sh -c 'kill -s TERM $PPID; eval \"$TAKEN\"'; echo not printed); echo \"inner $?\");"
 	              " echo \"outer $?\"\n"
 	              "me=$$\n"
 	              "rm -f up done; mkfifo up done\n"
@@ -1624,7 +1678,7 @@ TEST_F(SubshellLayerEquivalence, ParenthesesUnderATrap) {
 	              "(:; echo >up; cat done >/dev/null; echo printed); echo \"outsider $?\"\n"
 	              "wait\n"
 	              "trap - INT TERM\n"
-	              "(trap 'echo sub-int' INT; /bin/sh -c 'kill -s INT $PPID'; echo after-kill);"
+	              "(trap 'echo sub-int' INT; /bin/sh -c 'kill -s INT $PPID; eval \"$TAKEN\"'; echo after-kill);"
 	              " echo \"subtrap $?\"\n")
 	              .out,
 	          "int 130\npipe 143\ninner 143\nouter 0\nprinted\ntrapped-term\noutsider 0\n"

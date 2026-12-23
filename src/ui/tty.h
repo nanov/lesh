@@ -332,9 +332,21 @@ public:
 	// lets the loop tell whether a key slipped in ahead of a push (#396).
 	[[nodiscard]] int queued_input() const noexcept;
 
-	// `tcsetpgrp(fd, getpgrp())` through `set_foreground_pgrp`. The read-entry
-	// reclaim of fish #9181, unconditional by design.
+	// `tcsetpgrp(fd, getpgrp())` through `set_foreground_pgrp`, and `take_back`
+	// when another group has it. The read-entry reclaim of fish #9181.
 	tty_transfer reclaim() noexcept;
+
+	// THE TERMINAL TAKEN FROM A SHELL THAT HAD IT (#454). A process of this
+	// session can make itself the foreground group at any time - a command whose
+	// subshell a Ctrl-C has already killed, a background job - and the shell's
+	// next read is then EIO, since it ignores SIGTTIN. Takes it back as zsh's
+	// `getbyte` does. `ok` when the terminal is this group's afterwards.
+	//
+	// NOT FROM ITS OWNER: `not_ours` for a shell that never had the terminal
+	// (`lesh &` in an orphaned group), and one that a shell above put in the
+	// background (`kill -STOP`, then `bg`) stops until `fg`, as at startup.
+	// `failed` when there is no terminal any more: the caller's hangup.
+	tty_transfer take_back() noexcept;
 
 	[[nodiscard]] terminal_size size() const noexcept { return query_terminal_size(_fd); }
 
@@ -441,6 +453,8 @@ private:
 	void publish_restore() const noexcept;
 
 	int _fd = -1;
+	// This group has been the terminal's foreground group (`take_back`).
+	bool _held = false;
 	bool _raw = false;
 	bool _saved = false;
 	keyboard_protocol _keyboard = keyboard_protocol::unknown;

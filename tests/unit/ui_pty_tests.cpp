@@ -1,3 +1,4 @@
+#include "runtime/executor.h"
 #include "ui/history/store.h"
 #include "ui/clipboard.h"
 #include "ui/terminal_signals.h"
@@ -520,6 +521,15 @@ public:
 	}
 
 	[[nodiscard]] const std::string& seen() const noexcept { return _seen; }
+
+	// The terminal goes away: the master closes.
+	void hang_up() {
+		::close(_master);
+		_master = -1;
+	}
+
+	// The terminal's foreground group, as the master sees it.
+	[[nodiscard]] pid_t foreground() const noexcept { return ::tcgetpgrp(_master); }
 
 	// The slave's line discipline, which is what "the terminal was restored"
 	// means. A pty master and its slave share one termios, so the parent can ask
@@ -1188,6 +1198,179 @@ TEST(UiPty, AnIgnoredIntLeavesTheLineAloneAtThePrompt) {
 	shell.type("\r");
 	EXPECT_TRUE(shell.wait_for("survives", 2)) << "the ignored SIGINT cancelled the line anyway";
 	EXPECT_EQ(shell.count_of("^C"), 0u) << "an ignored SIGINT still printed a cancel indicator";
+}
+
+// Takes the terminal for its own group once somebody writes `go`, with the
+// modes cooked if asked, says so in `taken`, and - `stay` - lives until `end`.
+constexpr std::string_view kThief = R"(use POSIX;
+$SIG{TTOU} = "IGNORE";
+my ($cooked, $stay) = @ARGV;
+open(my $go, "<", "$ENV{HOME}/go"); <$go>;
+open(my $tty, "+<", "/dev/tty") or die;
+setpgid(0, 0);
+POSIX::tcsetpgrp(fileno($tty), getpgrp());
+if ($cooked) {
+	my $t = POSIX::Termios->new; $t->getattr(fileno($tty));
+	$t->setlflag($t->getlflag | POSIX::ICANON() | POSIX::ECHO());
+	$t->setattr(fileno($tty), POSIX::TCSANOW());
+}
+open(my $taken, ">", "$ENV{HOME}/taken"); print $taken "x\n"; close($taken);
+if ($stay) { open(my $end, "<", "$ENV{HOME}/end"); <$end>; }
+)";
+
+void steal_and_answer(const char* typeahead, bool cooked, bool stay, bool hang_up = false) {
+	const typeahead_scope reads{typeahead};
+	const scratch_home home{kRc};
+	std::ofstream{home.path() + "/thief.pl"} << kThief;
+	for (const char* fifo : {"/go", "/taken", "/end"})
+		ASSERT_EQ(::mkfifo((home.path() + fifo).c_str(), 0600), 0);
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt));
+	std::size_t prompts = 1;
+	if (hang_up) {
+		// Only the failing read may end it: the signal is ignored.
+		shell.type("trap '' HUP\r");
+		ASSERT_TRUE(shell.wait_for(kPrompt, ++prompts)) << shell.seen();
+	}
+	// From a subshell that is gone, as the orphan of a Ctrl-C is (#454).
+	shell.type(std::string{"(perl ~/thief.pl "} + (cooked ? "1 " : "0 ") + (stay ? "1" : "0")
+	           + " &)\r");
+	ASSERT_TRUE(shell.wait_for(kPrompt, ++prompts)) << shell.seen();
+	{
+		std::ofstream{home.path() + "/go"} << "x\n";
+		// UP TO THE LINE'S END, never to the fifo's: macOS can lose the end when the
+		// writer closes at once, and a stream reads until its buffer is full.
+		const int taken = ::open((home.path() + "/taken").c_str(), O_RDONLY | O_CLOEXEC);
+		ASSERT_GE(taken, 0);
+		char byte = 0;
+		while (byte != '\n' && (::read(taken, &byte, 1) == 1 || errno == EINTR)) {
+		}
+		::close(taken);
+		ASSERT_EQ(byte, '\n');
+	}
+	ASSERT_NE(shell.foreground(), shell.child());
+	if (hang_up) {
+		shell.hang_up();
+		EXPECT_TRUE(shell.reap().has_value());
+		return;
+	}
+
+	shell.type("echo ok-$((6*7))\r");
+	EXPECT_TRUE(shell.wait_for("ok-42")) << shell.seen();
+	// The prompt after the output: taking the terminal back drew one more.
+	const std::string seen = shell.seen();
+	const bool there = seen.find(kPrompt, seen.rfind("ok-42")) != std::string::npos;
+	EXPECT_TRUE(there || shell.wait_for(kPrompt, shell.count_of(kPrompt) + 1)) << shell.seen();
+	EXPECT_EQ(shell.foreground(), shell.child());
+	struct termios now {};
+	ASSERT_TRUE(shell.modes(now));
+	EXPECT_EQ(now.c_lflag & (ICANON | ECHO | IEXTEN), 0u) << "the editor's modes are back";
+	if (stay)
+		std::ofstream{home.path() + "/end"} << "x\n";
+	// And it still edits: a second line, typed and run.
+	shell.type("echo again-$((40+3))\r");
+	EXPECT_TRUE(shell.wait_for("again-43")) << shell.seen();
+}
+
+TEST(UiPty, ATerminalTakenAtThePromptIsTakenBack) {
+	// #454: the next read is EIO, which was read as a hangup and ended the shell.
+	for (const char* typeahead : {static_cast<const char*>(nullptr), "bytes"})
+		for (const bool cooked : {false, true})
+			for (const bool stay : {false, true}) {
+				SCOPED_TRACE((typeahead != nullptr ? "per byte" : "bulk")
+				             + std::string{cooked ? ", cooked" : ""} + (stay ? ", alive" : ""));
+				steal_and_answer(typeahead, cooked, stay);
+			}
+}
+
+TEST(UiPty, AHangupEndsAShellThatIgnoresTheSignal) {
+	// #454's other side: a terminal that is gone is not a stolen one. With
+	// SIGHUP ignored only the failing read can say so.
+	for (const char* typeahead : {static_cast<const char*>(nullptr), "bytes"}) {
+		const typeahead_scope reads{typeahead};
+		const scratch_home home{kRc};
+		shell_on_a_pty shell{home};
+		ASSERT_TRUE(shell.alive());
+		ASSERT_TRUE(shell.wait_for(kPrompt));
+		shell.type("trap '' HUP\r");
+		ASSERT_TRUE(shell.wait_for(kPrompt, 2));
+		shell.hang_up();
+		EXPECT_TRUE(shell.reap().has_value());
+		steal_and_answer(typeahead, false, true, /*hang_up=*/true);
+	}
+}
+
+TEST(UiPty, AShellPutInTheBackgroundLeavesTheTerminalToItsParent) {
+	// #454: stopped and continued with `bg`, it has lost the terminal to its
+	// owner, not to a thief. It stops, as at startup, and `fg` brings it back.
+	const scratch_home home{kRc};
+	shell_on_a_pty shell{home, "xterm-256color", nullptr, 120, 24, "/bin/sh"};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for("parent$ "));
+	shell.type("\"$LESH\"\r");
+	ASSERT_TRUE(shell.wait_for(kPrompt)) << shell.seen();
+	shell.type("echo $$ >~/pid; kill -STOP $$\r");
+	ASSERT_TRUE(shell.wait_for("parent$ ", 2)) << shell.seen();
+	pid_t lesh = 0;
+	std::ifstream{home.path() + "/pid"} >> lesh;
+	ASSERT_GT(lesh, 0);
+	shell.type("bg; echo bg-$((40+1))\r");
+	ASSERT_TRUE(shell.wait_for("bg-41")) << shell.seen();
+	for (int i = 4; i < 7; ++i) {
+		shell.type("echo mine-$((40+" + std::to_string(i) + "))\r");
+		EXPECT_TRUE(shell.wait_for("mine-4" + std::to_string(i))) << shell.seen();
+		EXPECT_NE(shell.foreground(), lesh);
+	}
+	shell.type("fg\r");
+	ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << shell.seen();
+	shell.type("echo back-$((40+8))\r");
+	EXPECT_TRUE(shell.wait_for("back-48")) << shell.seen();
+	EXPECT_EQ(shell.foreground(), lesh);
+}
+
+TEST(UiPty, ACommandWhoseSubshellIsDeadDoesNotTakeTheTerminal) {
+	// #454's cause, in the order a Ctrl-C can force: the subshell of `( a; b )`
+	// is dead and reaped before the child it forked for `a` reaches its handoff.
+	int master = -1, slave = -1;
+	ASSERT_EQ(::openpty(&master, &slave, nullptr, nullptr, nullptr), 0);
+	const pid_t shell = ::fork();
+	if (shell == 0) {
+		::login_tty(slave);
+		(void)::signal(SIGTTOU, SIG_IGN);
+		int born[2], go[2], over[2];
+		if (::pipe(born) != 0 || ::pipe(go) != 0 || ::pipe(over) != 0)
+			::_exit(2);
+		const pid_t subshell = ::fork();
+		if (subshell == 0) {
+			const pid_t me = ::getpid();
+			const pid_t child = ::fork();
+			if (child == 0) {
+				char c = 0;
+				(void)::setpgid(0, 0);
+				(void)::write(born[1], "x", 1);
+				(void)::read(go[0], &c, 1);
+				lesh::runtime::tree_walking_executor::take_terminal_in_child(STDIN_FILENO, me);
+				(void)::write(over[1], "started", 7);
+				::_exit(0);
+			}
+			::pause();
+			::_exit(3);
+		}
+		char text[8] = {};
+		(void)::read(born[0], text, 1);
+		(void)::kill(subshell, SIGINT);
+		(void)::waitpid(subshell, nullptr, 0);
+		::close(over[1]);
+		(void)::write(go[1], "x", 1);
+		const bool started = ::read(over[0], text, 7) != 0;  // EOF: it exited
+		::_exit(started ? 4 : ::tcgetpgrp(STDIN_FILENO) == ::getpgrp() ? 0 : 5);
+	}
+	::close(slave);
+	int status = 0;
+	ASSERT_EQ(::waitpid(shell, &status, 0), shell);
+	::close(master);
+	EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0) << status;
 }
 
 TEST(UiPty, ADefaultHangupKillsTheShell) {
@@ -2794,11 +2977,14 @@ TEST(UiPtyExecution, ACommandInALayerSignallingTheShellIsTheSubshellsInBothModes
 		};
 		// autocd is shell code that a spawn cannot run: off, so the layer spawns.
 		run("unsetopt autocd; echo off-$((1 + 1))", "off-2");
+		// The command waits until the shell took its signal: on Darwin an exit
+		// before that hides who sent it (#445).
 		const std::pair<const char*, int> signals[] = {{"TERM", SIGTERM}, {"QUIT", SIGQUIT},
 		                                               {"INT", SIGINT}};
 		for (const auto& [name, signo] : signals)
 			run(std::string{"x=$(:; /bin/sh -c 'kill -s "} + name +
-			        " $PPID'; echo no); echo got-$?-$x-$((1 + 1))",
+			        " $PPID; while case $(ps -o state= -p $PPID) in R*|U*) ;; *) false;; esac;"
+			        " do :; done'; echo no); echo got-$?-$x-$((1 + 1))",
 			    "got-" + std::to_string(128 + signo) + "--2");
 		run("( sleep 0.3; kill -s TERM $$ ) >/dev/null 2>&1 & x=$(:; sleep 1; echo yes); "
 		    "echo out-$x-$((1 + 1))",
@@ -5148,26 +5334,30 @@ TEST(UiPty, ColourVariablesWrittenInTheSessionTurnColourOffAndBackOn) {
 		ASSERT_TRUE(shell.wait_for(kPrompt, ++prompts)) << shell.seen();
 	};
 	// How many runnable pens one typed-and-run `echo` line put on the wire.
-	const auto pens_for = [&shell, &prompts](int n) -> std::size_t {
+	// `coloured` waits for the pen before the Enter: a line accepted before the
+	// highlighter has answered goes to the scrollback as it was painted.
+	const auto pens_for = [&shell, &prompts](int n, bool coloured) -> std::size_t {
 		const std::size_t before = shell.count_of(kRunnable);
 		const std::string typed = "echo $((" + std::to_string(n) + "))r";
 		shell.type(typed);
 		EXPECT_TRUE(shell.wait_for_uncoloured(typed)) << shell.seen();
+		if (coloured)
+			EXPECT_TRUE(shell.wait_for(kRunnable, before + 1)) << shell.seen();
 		shell.type("\r");
 		EXPECT_TRUE(shell.wait_for(std::to_string(n) + "r")) << shell.seen();
 		EXPECT_TRUE(shell.wait_for(kPrompt, ++prompts)) << shell.seen();
 		return shell.count_of(kRunnable) - before;
 	};
 
-	EXPECT_GT(pens_for(41), 0u) << "colour at startup" << shell.seen();
+	EXPECT_GT(pens_for(41, true), 0u) << "colour at startup" << shell.seen();
 	run("export NO_COLOR=1");
-	EXPECT_EQ(pens_for(42), 0u) << "NO_COLOR set: monochrome" << shell.seen();
+	EXPECT_EQ(pens_for(42, false), 0u) << "NO_COLOR set: monochrome" << shell.seen();
 	run("unset NO_COLOR");
-	EXPECT_GT(pens_for(43), 0u) << "NO_COLOR unset: colour again" << shell.seen();
+	EXPECT_GT(pens_for(43, true), 0u) << "NO_COLOR unset: colour again" << shell.seen();
 	run("TERM=dumb");
-	EXPECT_EQ(pens_for(44), 0u) << "a dumb terminal: monochrome" << shell.seen();
+	EXPECT_EQ(pens_for(44, false), 0u) << "a dumb terminal: monochrome" << shell.seen();
 	run("TERM=xterm-256color");
-	EXPECT_GT(pens_for(45), 0u) << "TERM back: colour again" << shell.seen();
+	EXPECT_GT(pens_for(45, true), 0u) << "TERM back: colour again" << shell.seen();
 }
 
 TEST(UiPty, ClearScreenClearsAndRepaintsThePromptAndTheLine) {

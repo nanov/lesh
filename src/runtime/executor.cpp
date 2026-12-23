@@ -2500,6 +2500,7 @@ bool tree_walking_executor::fork_out_of_layer(shell_state::unscoped why) {
 		if (!reaped)
 			(void)reap(pid, 0, &wait_status);
 	}
+	await_reaped_sigchld();
 	_layer_fork_status = status_from_wait(wait_status);
 	// A keyboard SIGINT reaches the whole group, the child in it too, whose
 	// INT the trap reset made the default: one the shell has while the child
@@ -5822,6 +5823,7 @@ int tree_walking_executor::run_subshell_forked(const tree& t, node_index n) {
 	// A separate execution environment whose changes do not escape. Forking gives
 	// that for free: the child mutates its own copy of shell state.
 	std::fflush(nullptr);
+	const pid_t shell = ::getpid();  // take_terminal_in_child
 	const pid_t pid = fork();
 	if (pid == -1) {
 		report("fork: %s", std::strerror(errno));
@@ -5856,7 +5858,7 @@ int tree_walking_executor::run_subshell_forked(const tree& t, node_index n) {
 		// report a stop nothing is ever going to continue. The reset now runs on the
 		// exec path in `become_command`, which a subshell never reaches, so the
 		// hazard is gone and the special case with it.
-		take_terminal_in_child(_state.tty_fd());
+		take_terminal_in_child(_state.tty_fd(), shell);
 		// The subshell gets its own EXIT trap, and the flag must be cleared for it:
 		// a subshell forked from INSIDE the parent's EXIT trap inherits a raised
 		// flag and would skip its own. `trap '(trap "echo x" EXIT)' EXIT` is exactly
@@ -6116,6 +6118,7 @@ tree_walking_executor::spawn_command(tl::arena_array<char*>& argv, const spawn_c
 	if (t != nullptr && spawn_lane_fits(ctx, *t, command))
 		return spawn_without_fork(argv, ctx, plan, *t, command);
 
+	const pid_t shell = ::getpid();  // take_terminal_in_child
 	const pid_t pid = fork();
 	if (pid == -1) {
 		report("fork: %s", std::strerror(errno));
@@ -6139,7 +6142,7 @@ tree_walking_executor::spawn_command(tl::arena_array<char*>& argv, const spawn_c
 			// take_terminal_in_child for why the handoff comes before the signal
 			// reset it also does.
 			if (ctx.foreground)
-				take_terminal_in_child(_state.tty_fd());
+				take_terminal_in_child(_state.tty_fd(), shell);
 
 			if (ctx.input_fd != STDIN_FILENO) {
 				dup2(ctx.input_fd, STDIN_FILENO);
@@ -6573,7 +6576,7 @@ tree_walking_executor::spawn_without_fork(tl::arena_array<char*>& argv, const sp
 	return result;
 }
 
-void tree_walking_executor::take_terminal_in_child(int tty_fd) noexcept {
+void tree_walking_executor::take_terminal_in_child(int tty_fd, pid_t shell) noexcept {
 	// No terminal, no handoff. See the header for why this gate rather than an
 	// `interactive()` test at each site.
 	if (tty_fd < 0)
@@ -6585,7 +6588,20 @@ void tree_walking_executor::take_terminal_in_child(int tty_fd) noexcept {
 	// answers are "we have it" and "we do not", the child is about to exec either
 	// way, and there is no place to report from - the shell's stderr is the very
 	// surface a message would corrupt.
+	//
+	// NOT FOR A SHELL THAT IS DEAD (#454). In `( a; b )` a Ctrl-C can kill the
+	// subshell while the child it forked for `a` is on its way here, in a group
+	// of its own that the signal missed. The shell above is at its prompt by
+	// then, and this would take the terminal from it for a job that was
+	// cancelled: so the command is not started. Asked again after the take, for
+	// a subshell that died in between; the prompt takes the terminal back
+	// (`terminal::take_back`).
+	const auto cancelled = [shell] { return getppid() != shell; };
+	if (cancelled())
+		_exit(128 + SIGINT);
 	(void)tcsetpgrp(tty_fd, getpgrp());
+	if (cancelled())
+		_exit(128 + SIGINT);
 }
 
 void tree_walking_executor::reset_job_control_signals(int tty_fd) noexcept {
@@ -9921,11 +9937,15 @@ int tree_walking_executor::run_pipeline_without_fork(const tree& t, node_index n
 	// Composed as run_pipeline composes it, pipefail read after the run.
 	int last_status = 0;
 	int rightmost_failure = 0;
+	uint64_t died_of = 0;
+	bool reaped = false;
 	for (size_t i = 0; i < pids.size(); ++i) {
 		int status = statuses[i];
 		if (pids[i] > 0) {
 			int wait_status = 0;
 			(void)reap(pids[i], WUNTRACED, &wait_status);
+			died_of |= death_bit(wait_status);
+			reaped = true;
 			status = foreground_status(pids[i], wait_status);
 			statuses[i] = status;
 		}
@@ -9939,10 +9959,12 @@ int tree_walking_executor::run_pipeline_without_fork(const tree& t, node_index n
 		close_if_open(capture_pipe[1]);
 	}
 	if (window.open()) [[unlikely]] {
-		const int signo = window.close(pids.data(), pids.size(), _state.signals());
+		const int signo = window.close(pids.data(), pids.size(), _state.signals(), died_of);
 		if (ended_by != nullptr)
 			*ended_by = signo;
 	}
+	if (reaped && capture != nullptr)
+		await_reaped_sigchld();
 	record_pipeline(t, n, statuses.data(), static_cast<uint32_t>(statuses.size()),
 	                shell_runs_last);
 	return _state.opts().pipefail ? rightmost_failure : last_status;
@@ -10099,6 +10121,7 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool backgr
 		// shell's own stdin: empty against /dev/null and a HANG on a terminal. See
 		// issue #50.
 		std::fflush(nullptr);
+		const pid_t shell = ::getpid();  // take_terminal_in_child
 		const pid_t pid = fork();
 		if (pid == 0) {
 			place_in_group(0, group);
@@ -10127,7 +10150,7 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool backgr
 			// SIGTTOU ignore stands. Reading the SAVED fd rather than fd 0 is what
 			// makes the position safe either way: fd 0 is about to become a pipe.
 			if (group == 0 && !background)
-				take_terminal_in_child(_state.tty_fd());
+				take_terminal_in_child(_state.tty_fd(), shell);
 			// A stage is a SUBSHELL ENVIRONMENT, and this is the one place per stage
 			// that is already inside it - after the fork, before anything in the
 			// stage is evaluated. So the traps reset here, exactly as they do for
@@ -10871,6 +10894,7 @@ bool tree_walking_executor::capture_by_spawn(tl::arena_array<char*>& argv,
 		// open, so the drain above never returned to see that stop in either lane.
 		int wait_status = 0;
 		(void)reap(child.pid, 0, &wait_status);
+		await_reaped_sigchld();
 		status = status_from_wait(wait_status);
 	}
 	_state.set_last_status(status);
@@ -11111,10 +11135,8 @@ drain_end after_exit(int fd, tl::string& sink) noexcept {
 // for the job, so the command's exit is watched beside the pipe - kqueue's
 // NOTE_EXIT on Darwin, where kqueue is already among the imports; elsewhere a
 // poll that looks at the child, without reaping it, at a backing-off
-// interval. A signal that interrupts the wait is settled by `window` there
-// and then, while the command it may have come from is still running (#434).
-drain_end read_while_running(int fd, pid_t pid, tl::string& sink, spawn_signal_window& window,
-                             const signal_state& table) noexcept {
+// interval.
+drain_end read_while_running(int fd, pid_t pid, tl::string& sink) noexcept {
 #if defined(__APPLE__)
 	const int kq = ::kqueue();
 	if (kq >= 0) {
@@ -11136,11 +11158,8 @@ drain_end read_while_running(int fd, pid_t pid, tl::string& sink, spawn_signal_w
 			struct kevent64_s events[2];
 			const int got = ::kevent64(kq, nullptr, 0, events, 2, 0, nullptr);
 			if (got < 0) {
-				if (errno == EINTR) {
-					// A signal: decided now, while its sender's parents are alive.
-					window.settle(&pid, 1, table);
+				if (errno == EINTR)
 					continue;
-				}
 				break;
 			}
 			bool exited = false;
@@ -11166,8 +11185,6 @@ drain_end read_while_running(int fd, pid_t pid, tl::string& sink, spawn_signal_w
 	int timeout = 1;
 	for (;;) {
 		const int ready = ::poll(&p, 1, timeout);
-		if (ready < 0 && errno == EINTR)
-			window.settle(&pid, 1, table);
 		if (ready > 0) {
 			if (!read_once(fd, sink))
 				return drain_end::eof;
@@ -11331,7 +11348,7 @@ int tree_walking_executor::spawn_in_layer(tl::arena_array<char*>& argv,
 		::close(ends[1]);
 		// Drained even when nothing ran: `nosuch 2>&1` put its diagnostic here.
 		if (child.pid > 0 &&
-		    read_while_running(ends[0], child.pid, *sink, window, _state.signals()) == drain_end::held) {
+		    read_while_running(ends[0], child.pid, *sink) == drain_end::held) {
 			// The command is gone and something it started still holds the
 			// pipe: the rest is read when the `$( )` ends, as a forked body's
 			// jobs' output was, and the body goes on now, as the forked body
@@ -11345,17 +11362,23 @@ int tree_walking_executor::spawn_in_layer(tl::arena_array<char*>& argv,
 	// 1 when it could not start, and 127, 126 or a redirection's 2 when
 	// nothing ran, reported already.
 	int status = child.pid == -1 ? 1 : child.status;
+	uint64_t died_of = 0;
 	if (child.pid > 0) {
 		// No WUNTRACED, for the reason capture_by_spawn gives.
 		int wait_status = 0;
 		(void)reap(child.pid, 0, &wait_status);
+		died_of = death_bit(wait_status);
 		status = status_from_wait(wait_status);
 	}
+	int ended_by = 0;
 	if (window.open()) [[unlikely]] {
 		const pid_t children[1] = {child.pid};
-		if (const int signo = window.close(children, 1, _state.signals()); signo != 0)
-			return end_layer_by_signal(signo);
+		ended_by = window.close(children, 1, _state.signals(), died_of);
 	}
+	if (child.pid > 0)
+		await_reaped_sigchld();
+	if (ended_by != 0) [[unlikely]]
+		return end_layer_by_signal(ended_by);
 	return status;
 }
 
@@ -11419,8 +11442,9 @@ int tree_walking_executor::pipeline_in_layer(const tree& t, node_index n) {
 
 // A SIGNAL THAT KILLED THE MISSING SUBSHELL (#434): the body ends here with
 // 128+signo, through the boundary that stops an `exit` (leave_layer), as phase
-// 3's SIGINT containment ends it. Nothing is left pending: the shell itself
-// was never meant to get the signal.
+// 3's SIGINT containment ends it. Nothing is left pending - the shell itself
+// was never meant to get the signal - unless it was the whole group's, whose
+// copy for the shell the window re-delivered (#445).
 int tree_walking_executor::end_layer_by_signal(int signo) {
 	_exit_requested = true;
 	_state.set_last_status(128 + signo);
@@ -11871,6 +11895,7 @@ substitution_result tree_walking_executor::capture(std::string_view code,
 	// above has already drained the pipe to EOF, so by here the child is on its
 	// way out regardless.
 	(void)reap(pid, 0, &wait_status);
+	await_reaped_sigchld();
 	_state.set_last_status(status_from_wait(wait_status));
 	++_substitutions;
 
