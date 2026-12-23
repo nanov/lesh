@@ -829,11 +829,20 @@ TEST_F(SubshellLayerEquivalence, TrapsInsideAndOutside) {
 
 namespace {
 
+// What a body prints, on stderr (the harness merges it with stdout), once it
+// is running. The loop never ends; the wait is an external command that
+// prints `ready` itself and then becomes the sleep, so the shell is in its
+// wait for a child when the SIGINT can arrive, as the old fixed delay hoped.
+constexpr const char* kReadyLoop = "echo ready >&2; while :; do :; done";
+constexpr const char* kReadyWait = "/bin/sh -c 'echo ready >&2; exec sleep 10'";
+
 class SubshellLayerInterrupt : public SubshellLayerEquivalence {
 protected:
 	// `script` in a process group of its own; once it prints `ready`, SIGINT to
-	// the whole group, as the terminal sends it for Ctrl-C.
-	outcome interrupted(const std::string& script, bool fork_lane) const {
+	// the whole group, as the terminal sends it for Ctrl-C. The script prints
+	// `ready` from inside the body it wants interrupted (see kReady*), never
+	// before it: the signal is not timed, the body is known to be running.
+	outcome interrupted(const std::string& script, bool fork_lane, bool blocked) const {
 		const std::string path = scratch.file("script.sh");
 		std::ofstream{path} << script;
 		int pipe_fds[2];
@@ -869,7 +878,8 @@ protected:
 				break;
 			result.out.append(chunk, static_cast<size_t>(got));
 			if (!sent && result.out.find("ready\n") != std::string::npos) {
-				std::this_thread::sleep_for(std::chrono::milliseconds{200});
+				if (blocked)
+					wait_until_asleep(pid);
 				::kill(-pid, SIGINT);
 				sent = true;
 			}
@@ -886,9 +896,29 @@ protected:
 		return result;
 	}
 
-	outcome both(const std::string& script) const {
-		const outcome forked = interrupted(script, true);
-		const outcome layered = interrupted(script, false);
+	// A child that prints `ready` runs on while the shell is still on its way
+	// to the wait for it (back from the spawn, recording the pid), and a SIGINT
+	// in that stretch is not the one the terminal sends a shell that is
+	// waiting. `blocked` holds the signal until the shell sleeps: it has
+	// nothing to do after the spawn but wait, so asleep is that wait.
+	static void wait_until_asleep(pid_t pid) {
+		const std::string command = "ps -o state= -p " + std::to_string(pid);
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+		while (std::chrono::steady_clock::now() < deadline) {
+			char state[16] = {};
+			if (std::FILE* ps = ::popen(command.c_str(), "r")) {
+				const bool got = std::fgets(state, sizeof state, ps) != nullptr;
+				::pclose(ps);
+				if (!got || state[0] == 'S')
+					return;
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds{2});
+		}
+	}
+
+	outcome both(const std::string& script, bool blocked = false) const {
+		const outcome forked = interrupted(script, true, blocked);
+		const outcome layered = interrupted(script, false, blocked);
 		EXPECT_EQ(forked, layered) << script;
 		return layered;
 	}
@@ -897,20 +927,21 @@ protected:
 } // namespace
 
 TEST_F(SubshellLayerInterrupt, WithAnIntTrapTheTrapRunsAndTheScriptGoesOn) {
-	const outcome got = both("trap 'echo caught' INT\necho ready\n"
-	                         "x=$(while :; do :; done); echo \"after $?\"\n");
+	const outcome got = both("trap 'echo caught' INT\n"
+	                         "x=$(" + std::string{kReadyLoop} + "); echo \"after $?\"\n");
 	EXPECT_EQ(got.out, "ready\ncaught\nafter 130\n");
 	EXPECT_EQ(got.status, 0);
 }
 
 TEST_F(SubshellLayerInterrupt, NestedBodiesAllEnd) {
-	const outcome got = both("trap 'echo caught' INT\necho ready\n"
-	                         "x=$(y=$(while :; do :; done); echo inner-after); echo \"after $? [$x]\"\n");
+	const outcome got = both("trap 'echo caught' INT\n"
+	                         "x=$(y=$(" + std::string{kReadyLoop} + "); echo inner-after);"
+	                         " echo \"after $? [$x]\"\n");
 	EXPECT_EQ(got.out, "ready\ncaught\nafter 130 []\n");
 }
 
 TEST_F(SubshellLayerInterrupt, WithoutATrapTheScriptDies) {
-	const outcome got = both("echo ready\nx=$(while :; do :; done); echo after\n");
+	const outcome got = both("x=$(" + std::string{kReadyLoop} + "); echo after\n");
 	EXPECT_EQ(got.out, "ready\n");
 	EXPECT_EQ(got.status, 128 + SIGINT);
 }
@@ -981,8 +1012,9 @@ TEST_F(SubshellLayerEquivalence, AForkedBodyHoldsNoDescriptorOfTheShells) {
 }
 
 TEST_F(SubshellLayerInterrupt, ALazilyForkedBodyEndsAsAForkedOneDoes) {
-	const outcome got = both("trap 'echo caught' INT\nf() { :; }\necho ready\n"
-	                         "x=$(f; echo pre; sleep 10; echo no); echo \"after $? [$x]\"\n");
+	const outcome got = both("trap 'echo caught' INT\nf() { :; }\n"
+	                         "x=$(f; echo pre; " + std::string{kReadyWait} + "; echo no);"
+	                         " echo \"after $? [$x]\"\n", true);
 	EXPECT_EQ(got.status, 0);
 }
 
@@ -991,7 +1023,8 @@ TEST_F(SubshellLayerEquivalence, ACaptureInsideTheLayerAndJobsAfterTheFork) {
 	// as it found it; a job the forked child started keeps the pipe, and its
 	// output comes after what the body printed, as a forked `$( )` read it.
 	EXPECT_EQ(run("b() { p=$(printf Ok | tr O o); echo \"p=$p\"; }; x=$(b); echo \"[$x]\"\n"
-	              "x=$(echo \"<$( ( (sleep .05; echo after) & ); echo now)>\"); echo \"$x\"\n"
+	              "rm -f gate; mkfifo gate\n"
+	              "x=$(echo \"<$( ( (read g <gate; echo after) & ); echo now; echo >gate)>\"); echo \"$x\"\n"
 	              "x=$(echo \"<$( exec 3>&1 2>/dev/null; for fd in 4 5 6 7 8 9;"
 	              " do /bin/sh -c 'echo hi' 2>&$fd || echo fail; done)>\"); echo $x\n")
 	              .out,
@@ -1075,13 +1108,17 @@ TEST_F(SubshellLayerEquivalence, UnderATrapTheCommandsSignalIsTheSubshells) {
 TEST_F(SubshellLayerEquivalence, ASenderBelowTheCommandOrGoneIsTheCommands) {
 	// A grandchild that has exited by the time the shell asks (the command
 	// waits for it), one that outlives the command (settled while the command
-	// runs, its parent chain intact), and a pipeline stage's.
+	// runs, its parent chain intact), and a pipeline stage's. Fifos order the
+	// second: the command goes on only once its grandchild has signalled, and
+	// the grandchild lives until the script releases it, after the `$( )`.
 	EXPECT_EQ(run("exec 2>/dev/null\n"
+	              "rm -f sent release; mkfifo sent release\n"
 	              "trap 'echo trapped' USR1\n"
 	              "x=$(:; /bin/sh -c 'p=$PPID; /bin/sh -c \"kill -s USR1 $p\"; echo child';"
 	              " echo not printed); s=$?; echo \"[$x] $s\"\n"
-	              "x=$(:; /bin/sh -c 'p=$PPID; (kill -s USR1 $p; sleep 1) & sleep 0.3';"
-	              " echo not printed); s=$?; echo \"[$x] $s\"\n"
+	              "x=$(:; /bin/sh -c 'p=$PPID; (exec >&-; kill -s USR1 $p; echo >sent;"
+	              " read r <release) & read r <sent; sleep 0.5';"
+	              " echo not printed); s=$?; echo \"[$x] $s\"; echo >release\n"
 	              "x=$(:; /bin/sh -c 'kill -s USR1 $PPID' | cat; echo not printed); s=$?;"
 	              " echo \"[$x] $s\"\n"
 	              "echo end\n")
@@ -1110,11 +1147,16 @@ TEST_F(SubshellLayerEquivalence, AnOutsidersSignalStillRunsTheTrap) {
 	// Sent to the shell by a job, not by the command in `$( )`: the shell's
 	// trap runs after the substitution, which goes on, in every lane - the
 	// pending ones in signal order.
+	// Two fifos order it: the job signals once the body is running, and the
+	// body (an external `cat`, as the `sleep` it was) ends once it has. A
+	// writer sends a line, never just opens and closes: on macOS a reader whose
+	// open returns after that close waits for ever.
 	EXPECT_EQ(run("me=$$\n"
+	              "rm -f up done; mkfifo up done\n"
 	              "trap 'echo trapped-usr1' USR1\n"
 	              "trap 'echo trapped-term' TERM\n"
-	              "( sleep 0.3; kill -s USR1 $me; kill -s TERM $me ) &\n"
-	              "x=$(:; sleep 1; echo printed); s=$?; echo \"[$x] $s\"\n"
+	              "( read r <up; kill -s USR1 $me; kill -s TERM $me; echo >done ) &\n"
+	              "x=$(:; echo >up; cat done >/dev/null; echo printed); s=$?; echo \"[$x] $s\"\n"
 	              "wait\n")
 	              .out,
 	          "trapped-term\ntrapped-usr1\n[printed] 0\n");
@@ -1132,8 +1174,9 @@ TEST_F(SubshellLayerEquivalence, TheInteractiveDefaultsAreTheSubshells) {
 		"x=$(:; /bin/sh -c 'kill -s INT $PPID'; echo not printed); s=$?; echo \"int [$x] $s\"\n"
 		"x=$(:; /bin/sh -c 'kill -s TERM $PPID' | cat; echo no); s=$?; echo \"pipe [$x] $s\"\n"
 		"me=$$\n"
-		"( sleep 0.3; kill -s TERM $me; kill -s QUIT $me ) &\n"
-		"x=$(:; sleep 1; echo printed); s=$?; echo \"outside [$x] $s\"\n"
+		"rm -f up done; mkfifo up done\n"
+		"( read r <up; kill -s TERM $me; kill -s QUIT $me; echo >done ) &\n"
+		"x=$(:; echo >up; cat done >/dev/null; echo printed); s=$?; echo \"outside [$x] $s\"\n"
 		"wait\necho end\n";
 	const std::string expected = "quit [] 131\nterm [] 143\nint [] 130\npipe [] 143\n"
 	                             "outside [printed] 0\nend\n";
@@ -1220,10 +1263,11 @@ TEST_F(SubshellLayerEquivalence, WithoutATrapAKilledParentIsTheShellInTheSpawnLa
 }
 
 TEST_F(SubshellLayerInterrupt, ASpawnedCommandEndsTheBodyAsAForkedOneDoes) {
-	const outcome trapped = both("trap 'echo caught' INT\nf() { :; }\necho ready\n"
-	                             "x=$(f; sleep 10; echo no); echo \"after $? [$x]\"\n");
+	const outcome trapped = both("trap 'echo caught' INT\nf() { :; }\n"
+	                             "x=$(f; " + std::string{kReadyWait} + "; echo no);"
+	                             " echo \"after $? [$x]\"\n", true);
 	EXPECT_EQ(trapped.out, "ready\ncaught\nafter 130 []\n");
-	const outcome died = both("f() { :; }\necho ready\nx=$(f; sleep 10; echo no); echo after\n");
+	const outcome died = both("f() { :; }\nx=$(f; " + std::string{kReadyWait} + "; echo no); echo after\n", true);
 	EXPECT_EQ(died.out, "ready\n");
 	EXPECT_EQ(died.status, 128 + SIGINT);
 }
@@ -1483,8 +1527,9 @@ TEST_F(SubshellLayerEquivalence, ParenthesesUnderATrap) {
 	              "( (/bin/sh -c 'kill -s TERM $PPID'; echo not printed); echo \"inner $?\");"
 	              " echo \"outer $?\"\n"
 	              "me=$$\n"
-	              "(sleep 0.2; kill -s TERM $me) &\n"
-	              "(:; sleep 0.6; echo printed); echo \"outsider $?\"\n"
+	              "rm -f up done; mkfifo up done\n"
+	              "(read r <up; kill -s TERM $me; echo >done) &\n"
+	              "(:; echo >up; cat done >/dev/null; echo printed); echo \"outsider $?\"\n"
 	              "wait\n"
 	              "trap - INT TERM\n"
 	              "(trap 'echo sub-int' INT; /bin/sh -c 'kill -s INT $PPID'; echo after-kill);"
@@ -1524,14 +1569,14 @@ TEST_F(SubshellLayerEquivalence, WithoutATrapAKilledParentIsTheShellInParenthese
 }
 
 TEST_F(SubshellLayerInterrupt, ParenthesesEndAsAForkedOneDoes) {
-	const outcome looping = both("trap 'echo caught' INT\necho ready\n"
-	                             "(while :; do :; done); echo \"after $?\"\n");
+	const outcome looping = both("trap 'echo caught' INT\n"
+	                             "(" + std::string{kReadyLoop} + "); echo \"after $?\"\n");
 	EXPECT_EQ(looping.out, "ready\ncaught\nafter 130\n");
 	EXPECT_EQ(looping.status, 0);
-	const outcome waiting = both("trap 'echo caught' INT\necho ready\n"
-	                             "(:; sleep 10; echo no); echo \"after $?\"\n");
+	const outcome waiting = both("trap 'echo caught' INT\n"
+	                             "(:; " + std::string{kReadyWait} + "; echo no); echo \"after $?\"\n", true);
 	EXPECT_EQ(waiting.out, "ready\ncaught\nafter 130\n");
-	const outcome died = both("echo ready\n(:; sleep 10; echo no); echo after\n");
+	const outcome died = both("(:; " + std::string{kReadyWait} + "; echo no); echo after\n", true);
 	EXPECT_EQ(died.out, "ready\n");
 	EXPECT_EQ(died.status, 128 + SIGINT);
 }
