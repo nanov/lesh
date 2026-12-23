@@ -2099,6 +2099,11 @@ bool is_unsigned_integer(std::string_view text) {
 	return {status, control_flow::normal, 1, failure_kind::operational};
 }
 
+// The sh preset is dash's, which has no DEBUG trap (#428).
+[[nodiscard]] bool no_debug_trap(const shell_state& state) noexcept {
+	return state.current_emulation().shell == emulation::sh;
+}
+
 // `trap`'s one option. The OPERAND grammar after it - a lone `-` for reset, a
 // numeric first operand making every operand a condition - is untouched and stays
 // below; only the option scan moved into the table.
@@ -2138,13 +2143,14 @@ builtin_result builtin_trap(shell_state& state, char** argv) {
 	if (argv[i] == nullptr || include_default) {
 		if (argv[i] == nullptr) {
 			for (int signo = 0; signo < kTrapConditions; ++signo)
-				print_trap(state, signo, include_default);
+				if (signo != kDebugTrap || !no_debug_trap(state))
+					print_trap(state, signo, include_default);
 			return trap_condition_status(0);
 		}
 		int status = 0;
 		for (; argv[i] != nullptr; ++i) {
 			const int signo = signal_state::trap_condition_number(argv[i]);
-			if (signo < 0) {
+			if (signo < 0 || (signo == kDebugTrap && no_debug_trap(state))) {
 				report("trap: %s: bad signal", argv[i]);
 				status = 1;
 				continue;
@@ -2189,7 +2195,8 @@ builtin_result builtin_trap(shell_state& state, char** argv) {
 	int status = 0;
 	for (size_t s = first_signal; argv[s] != nullptr; ++s) {
 		const int signo = signal_state::trap_condition_number(argv[s]);
-		if (signo < 0) {
+		// dash has no DEBUG trap (#428): under sh it names no condition.
+		if (signo < 0 || (signo == kDebugTrap && no_debug_trap(state))) {
 			report("trap: %s: bad signal", argv[s]);
 			status = 1;
 			continue;

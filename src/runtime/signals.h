@@ -51,11 +51,13 @@ inline constexpr int kMaxSignal = 65;
 // table holds every condition; no handler is ever installed for it, and no
 // delivery can name it, so g_pending stays sized by the real signals.
 //
-// NOT DEBUG, YET: its check sits before every command, and it waits for a way
-// to cost the command path nothing. Until then `trap ... DEBUG` is refused as
-// it was, rather than accepted and never run.
 inline constexpr int kZerrTrap = kMaxSignal;
-inline constexpr int kTrapConditions = kMaxSignal + 1;
+// zsh's and bash's DEBUG (#428), the next number, as zsh's SIGDEBUG follows
+// SIGZERR: TRAPDEBUG's `$1` is zsh's number. Its check sits before every
+// command, so what the command path reads is one byte, signal_state's
+// debug_trap(), and nothing else.
+inline constexpr int kDebugTrap = kMaxSignal + 1;
+inline constexpr int kTrapConditions = kMaxSignal + 2;
 
 enum class disposition {
 	default_action,  // whatever the signal normally does
@@ -87,6 +89,40 @@ public:
 	// Whether ZERR was last set under bash's spelling, `ERR`, which is the name
 	// `trap` lists it under then.
 	void set_err_spelling(bool err) noexcept { _err_spelling = err; }
+
+	// THE DEBUG TRAP'S BYTE (#428): 0 unless DEBUG has an action, and then
+	// which shell's reading of it the executor takes. zsh runs it before each
+	// command of a list - every list, a function's and a subshell's too;
+	// bash before each simple command, `for` iteration, `case`, `[[ ]]` and
+	// `(( ))`, and in no function body, `.` script or subshell. The command
+	// path tests this byte and nothing more, so an unset DEBUG costs one
+	// predictable branch.
+	static constexpr uint8_t kDebugList = 1;  // zsh's
+	static constexpr uint8_t kDebugNode = 2;  // bash's
+	[[nodiscard]] uint8_t debug_trap() const noexcept { return _debug; }
+	// The preset's reading, set with the emulation: bash's, or zsh's.
+	void set_debug_style(bool bash) noexcept {
+		_debug_bash = bash;
+		sync_debug();
+	}
+	// bash's function call and `.` (#428): the DEBUG trap is taken aside for
+	// the body and put back after it, unless the body set one of its own.
+	struct hidden_debug {
+		disposition how = disposition::default_action;
+		lesh::tl::string command;
+		bool function = false;
+	};
+	void hide_debug(hidden_debug& out) noexcept;
+	void unhide_debug(hidden_debug& in) noexcept;
+	// zsh's DEBUG after each command (unsetopt DEBUG_BEFORE_CMD) runs after
+	// the very command that set it, which the list loop, testing the byte
+	// before a command, cannot see. Setting DEBUG raises the pending summary
+	// so the loop's per-command check of it looks once, and this says why.
+	[[nodiscard]] bool take_debug_set() noexcept {
+		const bool was = _debug_set;
+		_debug_set = false;
+		return was;
+	}
 	// Whether any real signal has a trap with an action: what lets `wait` return
 	// early for one (POSIX XCU 2.11).
 	[[nodiscard]] bool any_signal_handler() const;
@@ -269,7 +305,7 @@ public:
 	// rather than from a list typed by hand - see signals.cpp, which is where the
 	// bug was that made SIGURG unreachable.
 	[[nodiscard]] static std::string_view signal_name(int signo);
-	// `trap`'s conditions: every signal_number name, and ZERR and ERR.
+	// `trap`'s conditions: every signal_number name, ZERR and ERR, and DEBUG.
 	[[nodiscard]] static int trap_condition_number(std::string_view name);
 	// The name `trap` lists `signo` under.
 	[[nodiscard]] std::string_view trap_condition_name(int signo) const;
@@ -351,6 +387,18 @@ private:
 	// Inside a layer: a trap changes the table and never the kernel (see
 	// saved_table).
 	bool _table_only = false;
+	// reset_for_subshell's and reset_handlers_in_table's DEBUG: bash's reverts.
+	void reset_debug_for_subshell() noexcept;
+	// debug_trap()'s byte, kept from the DEBUG entry and the preset.
+	uint8_t _debug = 0;
+	bool _debug_bash = false;
+	bool _debug_set = false;
+	void note_debug_set() noexcept;
+	void sync_debug() noexcept {
+		_debug = _entries[kDebugTrap].how != disposition::handler ? 0
+		         : _debug_bash                                    ? kDebugNode
+		                                                          : kDebugList;
+	}
 };
 
 // Set by the installed handler, checked by the executor. Free functions with

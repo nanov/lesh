@@ -146,13 +146,13 @@ int tree_walking_executor::run_timed(const tree& t, node_index n) {
 	}
 	if (!bash && _state.current_emulation().shell != emulation::sh &&
 	    runs_in_shell(_state, t, t.child_of(self, 0)))
-		return run_node(t, t.child_of(self, 0));
+		return run_operand(t, t.child_of(self, 0));
 	rusage self_before{};
 	rusage children_before{};
 	::getrusage(RUSAGE_SELF, &self_before);
 	::getrusage(RUSAGE_CHILDREN, &children_before);
 	const timespec started = now();
-	const int status = self.children_count == 0 ? 0 : run_node(t, t.child_of(self, 0));
+	const int status = self.children_count == 0 ? 0 : run_operand(t, t.child_of(self, 0));
 	const timespec finished = now();
 	rusage self_after{};
 	rusage children_after{};

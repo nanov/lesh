@@ -764,6 +764,9 @@ void shell_state::define_function(std::string_view name, const syntax::tree& t,
 	// zsh's TRAPxxx: the definition is the trap, saved first as `trap` saves -
 	// unless it is an autoload stub's loading, which changes no trap.
 	int trap_signo = name.starts_with("TRAP") ? trap_function_condition(name) : -1;
+	// dash has no DEBUG trap, so under sh TRAPDEBUG is a function and no more.
+	if (trap_signo == kDebugTrap && _emulation.shell == emulation::sh) [[unlikely]]
+		trap_signo = -1;
 	if (trap_signo >= 0) [[unlikely]] {
 		const function_definition* stub = _functions.find(name);
 		if (stub != nullptr && (stub->flags & function_undefined) != 0 &&
@@ -1063,7 +1066,9 @@ bool shell_state::lookup(std::string_view name, std::string_view& value) const {
 	// Not in the map also means NOT EXPORTED, which is what dash does: `env` in a
 	// dash script lists no LINENO.
 	if (name == "LINENO") {
-		const uint32_t line = where().line;
+		const uint32_t line = _lineno_pin != 0 && _lineno_pin_level == scope_level()
+		                          ? _lineno_pin
+		                          : where().line;
 		// Zero means no command is running - startup, or the shell's own command
 		// line. POSIX leaves LINENO unspecified outside a script or function, and
 		// reporting ABSENT there is what lets `${LINENO-x}` say so.
@@ -4678,6 +4683,18 @@ void shell_state::save_traps() {
 		_signals.save(f.traps);
 }
 
+void shell_state::hide_debug_trap(signal_state::hidden_debug& out) {
+	if (layer_depth() != 0) [[unlikely]]
+		save_traps();
+	_signals.hide_debug(out);
+}
+
+void shell_state::unhide_debug_trap(signal_state::hidden_debug& in) {
+	if (layer_depth() != 0) [[unlikely]]
+		save_traps();
+	_signals.unhide_debug(in);
+}
+
 // --- LOCAL_OPTIONS, LOCAL_TRAPS and emulation (#286) ------------------------
 
 namespace {
@@ -4766,6 +4783,7 @@ void shell_state::install_emulation(emulation_mode mode) {
 	_emulation = mode;
 	_status_style = statuses_style_of(mode.shell);
 	_records_mask = records_mask_of(_status_style);
+	_signals.set_debug_style(mode.shell == emulation::bash);
 }
 
 uint32_t shell_state::intern_sticky(sticky_emulation sticky) {
@@ -4797,6 +4815,7 @@ void shell_state::put_option_state(const option_state& saved) noexcept {
 	_emulation = saved.mode;
 	_status_style = statuses_style_of(saved.mode.shell);
 	_records_mask = records_mask_of(_status_style);
+	_signals.set_debug_style(saved.mode.shell == emulation::bash);
 	refresh_recorded_mode();
 }
 

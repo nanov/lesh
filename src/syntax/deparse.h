@@ -42,4 +42,8 @@ void deparse_function(tl::string& out, std::string_view name, const tree& t, nod
 // line.
 void deparse_body(tl::string& out, const tree& t, node_index body, uint32_t indent);
 
+// One command of a list - an and-or list, `&` and all - as zsh's
+// getpermtext prints a sublist: the DEBUG trap's `$ZSH_DEBUG_CMD` (#428).
+void deparse_command(tl::string& out, const tree& t, node_index command);
+
 } // namespace lesh::syntax

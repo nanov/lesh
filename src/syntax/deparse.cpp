@@ -183,6 +183,12 @@ public:
 		}
 	}
 
+	// One command of a list as it stands, braces and all.
+	void command_only(node_index n) {
+		item(n, true);
+		flush_here_docs();
+	}
+
 private:
 	struct pending_here_doc {
 		uint32_t body;      // the here_doc record
@@ -855,6 +861,12 @@ void deparse_function(tl::string& out, std::string_view name, const tree& t, nod
                       const deparse_options& options) {
 	printer p{out, t, options};
 	p.function(name, body);
+}
+
+void deparse_command(tl::string& out, const tree& t, node_index command) {
+	const deparse_options options{};
+	printer p{out, t, options};
+	p.command_only(command);
 }
 
 void deparse_body(tl::string& out, const tree& t, node_index body, uint32_t indent) {

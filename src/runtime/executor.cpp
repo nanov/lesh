@@ -15,6 +15,7 @@
 #include "substrate/assert.h"
 #include "substrate/char_utils.h"
 #include "substrate/fork_guard.h"
+#include "syntax/deparse.h"
 #include "syntax/parser.h"
 
 #include <cerrno>
@@ -3101,7 +3102,12 @@ int tree_walking_executor::run_command_list(const tree& t, node_index list,
 		// rather than running on to the next command in that body.
 		if (_state.opts().no_exec && !_state.interactive())
 			break;
-		status = run_node(t, t.child_of(self, i));
+		// THE DEBUG TRAP (#428): one byte, and the rest out of line. The one
+		// test a command of a list pays; a command elsewhere is run_operand's.
+		if (_state.signals().debug_trap() != 0) [[unlikely]]
+			status = run_list_item_debugged(t, t.child_of(self, i));
+		else
+			status = run_node(t, t.child_of(self, i));
 		if (may_start_process_subs && process_subs_since(process_subs_mark)) [[unlikely]]
 			finish_process_subs(process_subs_mark);
 		_pool.reset(mark);
@@ -3281,6 +3287,206 @@ int tree_walking_executor::run_command_list(const tree& t, node_index list,
 	_state.set_last_status(status);
 }
 
+// THE DEBUG TRAP (#428). Two readings, one runner.
+//
+// zsh (exec.c, execlist): before each command of a list - zsh's sublist, an
+// and-or list here - of every list the shell runs: a function's body, a
+// subshell's, a `$( )`'s, an `eval`'s. Not inside any trap. `$ZSH_DEBUG_CMD`
+// is the command as `functions` would print it, for the trap only. ERR_EXIT
+// is off while it runs; a trap that turns it on skips the command, and it is
+// off again after. Under `unsetopt DEBUG_BEFORE_CMD` it runs AFTER each
+// command instead, with that command's `$?`, and skips nothing.
+//
+// bash (execute_cmd.c): before each simple command, `for` iteration, `case`,
+// `select`, `[[ ]]`, `(( ))` and `for (( ))` clause - not a function body, a
+// `.` script or a subshell (they take it aside; `set -T` is not here), and not
+// inside itself. `$BASH_COMMAND` is the command.
+//
+// Both: `$?` is the command's before and after; `return` in it returns from
+// the function the command is in, and the command does not run; `exit` exits.
+[[gnu::cold, gnu::noinline]] bool tree_walking_executor::run_debug_trap(std::string_view text,
+                                                                       bool before) {
+	const bool bash = (_state.signals().debug_trap() & signal_state::kDebugNode) != 0;
+	if (_debug_running || (!bash && _state.trap_entry_status().has_value()))
+		return false;
+	const bool function = _state.signals().is_function_trap(kDebugTrap);
+	const tl::string command{_state.signals().trap_command(kDebugTrap)};
+	const int saved = _state.last_status();
+	const char* const name = bash ? "BASH_COMMAND" : "ZSH_DEBUG_CMD";
+	// bash's stays the command a trap interrupted while that trap runs.
+	if (bash ? !_state.trap_entry_status().has_value() : before)
+		(void)_state.set(name, text);
+	const bool errexit = _state.opts().exit_on_error;
+	if (!bash && errexit)
+		_state.mutable_opts().exit_on_error = false;
+	const std::optional<int> outer = _state.trap_entry_status();
+	_state.set_trap_entry_status(saved);
+	_debug_running = true;
+	_state.pin_lineno(_state.where().line);
+	const int in_trap = run_trap_action(kDebugTrap, function, command);
+	_state.pin_lineno(0);
+	_debug_running = false;
+	_state.set_trap_entry_status(outer);
+	bool skip = false;
+	if (!bash) {
+		if (before)
+			(void)_state.unset(name);
+		skip = before && _state.opts().exit_on_error;
+		if (_state.opts().exit_on_error != errexit)
+			_state.mutable_opts().exit_on_error = errexit;
+	}
+	if (_exit_requested || _flow != control_flow::normal)
+		return true;
+	// A TRAPDEBUG that returns non-zero is an interrupt, with its status.
+	if (function && in_trap != 0) {
+		_state.set_last_status(in_trap);
+		if (_state.interactive())
+			abandon_line(in_trap);
+		else
+			_exit_requested = true;
+		return true;
+	}
+	_state.set_last_status(saved);
+	return skip;
+}
+
+[[gnu::cold, gnu::noinline]] int tree_walking_executor::run_list_item_debugged(const tree& t,
+                                                                              node_index n) {
+	static constexpr auto kBeforeCmd = static_cast<size_t>(zsh_opt::row("debugbeforecmd"));
+	if ((_state.signals().debug_trap() & signal_state::kDebugNode) != 0)
+		return run_operand_debugged(t, n);
+	// Not inside a trap, this one's or any other.
+	if (_debug_running || _state.trap_entry_status().has_value())
+		return run_node(t, n);
+	if (_state.zsh_option_on(kBeforeCmd)) {
+		// The trap reads the command's line, as zsh's does.
+		_state.set_command_origin(t, t.span_of(t[n]).offset);
+		tl::string text;
+		syntax::deparse_command(text, t, n);
+		if (run_debug_trap(text.view(), /*before=*/true))
+			return _state.last_status();
+		return run_node(t, n);
+	}
+	const int status = run_node(t, n);
+	// Run here for a command that set it again, not again by run_pending_traps.
+	(void)_state.signals().take_debug_set();
+	// The command may have taken the trap away, or ended the list.
+	if ((_state.signals().debug_trap() & signal_state::kDebugList) == 0 || _exit_requested ||
+	    _flow != control_flow::normal)
+		return status;
+	_state.set_last_status(status);
+	if (run_debug_trap({}, /*before=*/false))
+		return _state.last_status();
+	return status;
+}
+
+[[gnu::cold, gnu::noinline]] void tree_walking_executor::debug_after_set() {
+	static constexpr auto kBeforeCmd = static_cast<size_t>(zsh_opt::row("debugbeforecmd"));
+	if ((_state.signals().debug_trap() & signal_state::kDebugList) == 0 ||
+	    _state.zsh_option_on(kBeforeCmd) || _debug_running ||
+	    _state.trap_entry_status().has_value() || _exit_requested ||
+	    _flow != control_flow::normal)
+		return;
+	(void)run_debug_trap({}, /*before=*/false);
+}
+
+namespace {
+
+// bash's `$BASH_COMMAND`: the command on one line, as bash prints it - the
+// head of a compound one, no trailing blank but `case`'s.
+void bash_command_text(tl::string& out, const tree& t, node_index n) {
+	syntax::deparse_command(out, t, n);
+	if (const size_t eol = out.view().find('\n'); eol != std::string_view::npos)
+		out.resize(eol);
+	while (!out.empty() && (out.back() == ' ' || out.back() == '\t'))
+		out.pop_back();
+	if (t[n].kind == node_kind::case_clause)
+		out.push_back(' ');
+}
+
+} // namespace
+
+[[gnu::cold, gnu::noinline]] bool tree_walking_executor::debug_before_node(const tree& t,
+                                                                          node_index n) {
+	if (_debug_quiet != 0 || _debug_running)
+		return false;
+	const node& self = t[n];
+	switch (self.kind) {
+		case node_kind::simple_command:
+		case node_kind::case_clause:
+		case node_kind::conditional:
+		case node_kind::arith_command:
+			break;
+		// A `for` runs it per iteration (run_for), and `select` once here.
+		case node_kind::for_loop:
+			if ((self.aux & syntax::for_select) == 0)
+				return false;
+			break;
+		default:
+			return false;
+	}
+	tl::string text;
+	bash_command_text(text, t, n);
+	return run_debug_trap(text.view(), /*before=*/true);
+}
+
+[[gnu::cold, gnu::noinline]] void tree_walking_executor::hide_debug_trap() {
+	_hidden_debug.emplace_back();
+	_state.hide_debug_trap(_hidden_debug.back());
+}
+
+[[gnu::cold, gnu::noinline]] void tree_walking_executor::unhide_debug_trap() {
+	_state.unhide_debug_trap(_hidden_debug.back());
+	_hidden_debug.pop_back();
+}
+
+[[gnu::cold, gnu::noinline]] int tree_walking_executor::run_operand_debugged(const tree& t,
+                                                                            node_index n) {
+	// Where run_node will say the shell is, so the trap reads the line.
+	_state.set_command_origin(t, t.span_of(t[n]).offset);
+	if (debug_before_node(t, n))
+		return _state.last_status();
+	return run_node(t, n);
+}
+
+[[gnu::cold, gnu::noinline]] bool tree_walking_executor::debug_before_text(std::string_view text) {
+	return _debug_quiet == 0 && !_debug_running && run_debug_trap(text, /*before=*/true);
+}
+
+[[gnu::cold, gnu::noinline]] bool tree_walking_executor::debug_before_iteration(const tree& t,
+                                                                               node_index n) {
+	if (_debug_quiet != 0 || _debug_running)
+		return false;
+	tl::string text;
+	bash_command_text(text, t, n);
+	return run_debug_trap(text.view(), /*before=*/true);
+}
+
+[[gnu::cold, gnu::noinline]] bool tree_walking_executor::debug_before_fork(const tree& t,
+                                                                          node_index n) {
+	const node& self = t[n];
+	if (self.kind != node_kind::pipeline)
+		return debug_before_node(t, n);
+	for (uint32_t i = 0; i < self.children_count; ++i) {
+		const node_index stage = t.child_of(self, i);
+		_state.set_command_origin(t, t.span_of(t[stage]).offset);
+		if (debug_before_node(t, stage))
+			return true;
+	}
+	return false;
+}
+
+[[gnu::cold, gnu::noinline]] int tree_walking_executor::run_pipeline_debugged(const tree& t,
+                                                                             node_index n,
+                                                                             bool background) {
+	if (debug_before_fork(t, n))
+		return _state.last_status();
+	++_debug_quiet;
+	const int status = run_pipeline(t, n, background);
+	--_debug_quiet;
+	return status;
+}
+
 // bash puts PIPESTATUS back after a trap; zsh only after a TRAPNAL function
 // (doshfunc's noreturnval), not after a trap string (#421). Out of the line
 // run_pending_traps runs per command, with the snapshot's frame.
@@ -3376,6 +3582,9 @@ int tree_walking_executor::run_command_list(const tree& t, node_index list,
 void tree_walking_executor::run_pending_traps() {
 	if (!_state.signals().any_pending())
 		return;  // the common case, kept cheap
+	// zsh's DEBUG after the command that set it (#428): see take_debug_set.
+	if (_state.signals().take_debug_set()) [[unlikely]]
+		debug_after_set();
 
 	int signo = 0;
 	int interrupted_by = 0;
@@ -3625,7 +3834,7 @@ int tree_walking_executor::run_negation(const tree& t, node_index n) {
 	int inner = 0;
 	{
 		const errexit_suppression quiet{*this};
-		inner = run_node(t, t.child_of(t[n], 0));
+		inner = run_operand(t, t.child_of(t[n], 0));
 	}
 	_status_tested = true;  // POSIX exempts a `!` pipeline from `set -e`
 	const int status = inner == 0 ? 1 : 0;
@@ -3669,7 +3878,7 @@ int tree_walking_executor::run_and_or(const tree& t, node_index n) {
 	int status = 0;
 	{
 		const errexit_suppression quiet{*this};
-		status = run_node(t, leftmost);
+		status = run_operand(t, leftmost);
 	}
 	for (size_t i = spine.size(); i-- > 0;) {
 		const node& self = t[spine[i]];
@@ -3702,10 +3911,10 @@ int tree_walking_executor::run_and_or(const tree& t, node_index n) {
 		// The right operand of every operator but the outermost is a left operand
 		// of the one above it.
 		if (i == 0) {
-			status = run_node(t, t.child_of(self, 1));
+			status = run_operand(t, t.child_of(self, 1));
 		} else {
 			const errexit_suppression quiet{*this};
-			status = run_node(t, t.child_of(self, 1));
+			status = run_operand(t, t.child_of(self, 1));
 		}
 	}
 	return status;
@@ -3926,6 +4135,11 @@ int tree_walking_executor::run_for(const tree& t, node_index n) {
 	const loop_scope inside{*this};
 	int status = 0;
 	for (const auto& item : items) {
+		// bash's DEBUG trap, before each iteration (#428).
+		if ((_state.signals().debug_trap() & signal_state::kDebugNode) != 0) [[unlikely]] {
+			if (debug_before_iteration(t, n))
+				return _state.last_status();
+		}
 		// A readonly loop variable stops the loop: dash exits the shell over
 		// `readonly i; for i in 1 2; do echo $i; done`, because assigning the
 		// variable is how the loop advances and POSIX makes the failure fatal.
@@ -4227,12 +4441,25 @@ int tree_walking_executor::run_for_arith(const tree& t, node_index n) {
 	const std::string_view test = interior.substr(first_semi + 1, second_semi - first_semi - 1);
 	const std::string_view step = interior.substr(second_semi + 1);
 
+	// bash's DEBUG trap before each clause, as `((clause))` (#428).
+	const auto traced = [this](std::string_view clause) {
+		if ((_state.signals().debug_trap() & signal_state::kDebugNode) == 0) [[likely]]
+			return false;
+		tl::string text{"(("};
+		text.append(clause);
+		text.append("))");
+		return debug_before_text(text.view());
+	};
 	// Any clause may expand to nothing in zsh: `for (( $(true); ; ))`.
+	if (traced(init))
+		return _state.last_status();
 	if (arith_clause(init, 0, /*blank_is_zero=*/true) == 2)
 		return 2;
 	const loop_scope inside{*this};
 	int status = 0;
 	for (uint64_t iteration = 0; iteration < kMaxLoopIterations; ++iteration) {
+		if (traced(test))
+			return _state.last_status();
 		const int cond = arith_clause(test, 0, /*blank_is_zero=*/true);
 		if (cond == 2)
 			return 2;
@@ -4247,6 +4474,8 @@ int tree_walking_executor::run_for_arith(const tree& t, node_index n) {
 			if (!consume_loop_flow(should_break) || should_break || _flow != control_flow::normal)
 				return status;
 		}
+		if (traced(step))
+			return _state.last_status();
 		if (arith_clause(step, 0, /*blank_is_zero=*/true) == 2)
 			return 2;
 	}
@@ -4974,7 +5203,14 @@ bool tree_walking_executor::search_path_for_dot(std::string_view name,
 				views.push_back(*a);
 			_state.push_positional(std::span<const std::string_view>{views.data(), views.size()});
 		}
+		// bash's DEBUG trap stays outside the script, as outside a function.
+		const bool debug_hidden =
+			(_state.signals().debug_trap() & signal_state::kDebugNode) != 0;
+		if (debug_hidden) [[unlikely]]
+			hide_debug_trap();
 		status = run_source(source, /*echo_as_read=*/true, path);
+		if (debug_hidden) [[unlikely]]
+			unhide_debug_trap();
 		if (own_args) [[unlikely]]
 			_state.pop_positional();
 	}
@@ -5250,6 +5486,10 @@ bool tree_walking_executor::try_run_function(const tree& t, tl::arena_array<char
 	const bool caller_local = _local_trace;
 	if (((target.sticky | target.flags) != 0) | caller_local) [[unlikely]]
 		enter_flagged_function(target, argv[0], caller_sticky, sticky, caller_trace);
+	// bash's DEBUG trap stays outside the body (#428).
+	const bool debug_hidden = (_state.signals().debug_trap() & signal_state::kDebugNode) != 0;
+	if (debug_hidden) [[unlikely]]
+		hide_debug_trap();
 	{
 		// zsh names the function and counts lines from its definition - except
 		// for a body that is not `{ }`, which reports its caller's line.
@@ -5267,6 +5507,8 @@ bool tree_walking_executor::try_run_function(const tree& t, tl::arena_array<char
 		             ? run_node(body, body.child_of(outer, 0))
 		             : run_node(body, target.body);
 	}
+	if (debug_hidden) [[unlikely]]
+		unhide_debug_trap();
 	// Said where the caller is, as zsh says it.
 	if (local_loops && _hidden_loops > 0 &&
 	    (_flow == control_flow::break_loop || _flow == control_flow::continue_loop)) [[unlikely]] {
@@ -5413,6 +5655,12 @@ int tree_walking_executor::run_async(const tree& t, node_index n) {
 	if (!_disowned.empty()) [[unlikely]]
 		reap_disowned();
 	const bool disown = t[n].aux != 0;  // kAsyncDisown
+	// bash's DEBUG trap for `cmd &` runs here, in the parent (#428).
+	if ((_state.signals().debug_trap() & signal_state::kDebugNode) != 0 &&
+	    t[t.child_of(t[n], 0)].kind != node_kind::pipeline) [[unlikely]] {
+		if (debug_before_fork(t, t.child_of(t[n], 0)))
+			return _state.last_status();
+	}
 	if (t[t.child_of(t[n], 0)].kind == node_kind::pipeline) {
 		const int status = run_pipeline(t, t.child_of(t[n], 0), /*background=*/true);
 		if (disown) [[unlikely]]
@@ -9705,6 +9953,10 @@ void tree_walking_executor::read_scratch_file(int fd, tl::arena_array<char>& out
 }
 
 int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool background) {
+	// bash's DEBUG trap runs in the parent for each stage (#428).
+	if ((_state.signals().debug_trap() & signal_state::kDebugNode) != 0 && _debug_quiet == 0)
+		[[unlikely]]
+		return run_pipeline_debugged(t, n, background);
 	// Stages are processes, and the last one's fd 1 is the capture: a layered
 	// body spawns them from the layer when the pipeline lane takes them (#331
 	// phase 5) and forks here when it does not (phase 4). One unwrapped
@@ -10293,6 +10545,10 @@ bool tree_walking_executor::capture_without_fork(const tree& inner, tl::arena_ar
 		++_substitutions;
 		return true;
 	}
+	// zsh's DEBUG trap runs before the body's command in the subshell (#428),
+	// where `$(<file)` above runs no command.
+	if ((_state.signals().debug_trap() & signal_state::kDebugList) != 0) [[unlikely]]
+		return false;
 	// ONE SIMPLE COMMAND and nothing else: a program of one child, which the
 	// parser leaves unwrapped when it is neither a pipeline nor an and-or list.
 	// `! cmd`, `cmd &`, a compound command and a second command all fork.
@@ -10635,8 +10891,10 @@ bool tree_walking_executor::capture_in_layer(const tree& inner, std::string_view
                                              tl::arena_array<char>& out) {
 	if (!_state.subshells_in_layer())
 		return false;
-	// zsh's ZERR trap runs in a subshell, and its action could run anything.
-	if (_state.signals().disposition_of(kZerrTrap) == disposition::handler) [[unlikely]]
+	// zsh's ZERR and DEBUG traps run in a subshell, and their actions could
+	// run anything.
+	if (_state.signals().disposition_of(kZerrTrap) == disposition::handler ||
+	    (_state.signals().debug_trap() & signal_state::kDebugList) != 0) [[unlikely]]
 		return false;
 	// `set -x` traces through PS4, which may expand anything; `set -n` runs
 	// nothing, and the child said so with status 0.
@@ -11120,7 +11378,8 @@ bool tree_walking_executor::subshell_fits_layer() const noexcept {
 	// Nothing collects fd 1 here, as nothing did for the fork.
 	if (_state.captured_output() != nullptr)
 		return false;
-	return _state.signals().disposition_of(kZerrTrap) != disposition::handler;
+	return _state.signals().disposition_of(kZerrTrap) != disposition::handler &&
+	       (_state.signals().debug_trap() & signal_state::kDebugList) == 0;
 }
 
 // THE `( )`'S FORK, SKIPPED (#331 phase 6). The body runs in a layer of this

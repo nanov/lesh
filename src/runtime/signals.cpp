@@ -423,12 +423,16 @@ std::string_view signal_state::signal_name(int signo) {
 int signal_state::trap_condition_number(std::string_view name) {
 	if (name == "ZERR" || name == "ERR")
 		return kZerrTrap;
+	if (name == "DEBUG")
+		return kDebugTrap;
 	return signal_number(name);
 }
 
 std::string_view signal_state::trap_condition_name(int signo) const {
 	if (signo == kZerrTrap)
 		return _err_spelling ? "ERR" : "ZERR";
+	if (signo == kDebugTrap)
+		return "DEBUG";
 	return signal_name(signo);
 }
 
@@ -564,6 +568,9 @@ void signal_state::set_trap(int signo, std::string_view command) {
 	_entries[signo].level = 0;
 	if (!_table_only)
 		install(signo);
+	sync_debug();
+	if (signo == kDebugTrap)
+		note_debug_set();
 }
 
 void signal_state::set_function_trap(int signo) {
@@ -575,6 +582,9 @@ void signal_state::set_function_trap(int signo) {
 	_entries[signo].level = 0;
 	if (!_table_only)
 		install(signo);
+	sync_debug();
+	if (signo == kDebugTrap)
+		note_debug_set();
 }
 
 bool signal_state::any_signal_handler() const {
@@ -630,6 +640,7 @@ void signal_state::set_ignore(int signo) {
 	_entries[signo].level = 0;
 	if (!_table_only)
 		install(signo);
+	sync_debug();
 }
 
 void signal_state::reset(int signo) {
@@ -645,6 +656,7 @@ void signal_state::reset(int signo) {
 	_entries[signo].level = 0;
 	if (!_table_only)
 		install(signo);
+	sync_debug();
 }
 
 disposition signal_state::disposition_of(int signo) const {
@@ -748,6 +760,7 @@ void signal_state::reset_for_subshell() {
 			install(i);  // the text stays; only the action reverts
 		}
 	}
+	reset_debug_for_subshell();
 	// SIGPIPE'S DEFAULT IS PUT BACK EXPLICITLY (#233), handler or not: a child of
 	// the interactive host forks holding the host's own SIG_IGN, which the trap
 	// table never saw, and a builtin running there must still die of a dead pipe
@@ -791,16 +804,54 @@ void signal_state::adopt_table_in_child(const saved_table* before) {
 
 void signal_state::reset_handlers_in_table() noexcept {
 	// The same entries reset_for_subshell reverts - EXIT through the last
-	// signal, ZERR left alone - and nothing it does to the process.
+	// signal, ZERR left alone, DEBUG by the preset - and nothing it does to
+	// the process.
 	for (int i = 0; i < kMaxSignal; ++i)
 		if (_entries[i].how == disposition::handler)
 			_entries[i].how = disposition::default_action;
+	reset_debug_for_subshell();
+}
+
+void signal_state::note_debug_set() noexcept {
+	_debug_set = true;
+	g_any_pending = 1;
+}
+
+void signal_state::reset_debug_for_subshell() noexcept {
+	// zsh keeps DEBUG in a subshell, as it keeps ZERR; bash does not without
+	// `set -T`, and lists it there all the same, as a reset handler's text.
+	if (_debug_bash && _entries[kDebugTrap].how == disposition::handler)
+		_entries[kDebugTrap].how = disposition::default_action;
+	sync_debug();
+}
+
+void signal_state::hide_debug(hidden_debug& out) noexcept {
+	entry& e = _entries[kDebugTrap];
+	out.how = e.how;
+	out.command = std::move(e.command);
+	out.function = e.function;
+	e.how = disposition::default_action;
+	e.command.clear();
+	e.function = false;
+	sync_debug();
+}
+
+void signal_state::unhide_debug(hidden_debug& in) noexcept {
+	entry& e = _entries[kDebugTrap];
+	// A DEBUG trap the body set, or ignored, is the one that stays.
+	if (e.how == disposition::default_action) {
+		e.how = in.how;
+		e.command = std::move(in.command);
+		e.function = in.function;
+	}
+	sync_debug();
 }
 
 void signal_state::restore(saved_table& saved) noexcept {
 	for (int i = 0; i < kTrapConditions; ++i)
 		_entries[i] = std::move(saved._entries[i]);
 	saved._entries.clear();
+	sync_debug();
 }
 
 void signal_state::ignore_interrupts_for_async() {
