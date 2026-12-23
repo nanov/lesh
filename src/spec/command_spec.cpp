@@ -252,7 +252,15 @@ builder::option_id builder::option(node_id at, std::span<const std::string_view>
 
 void builder::exclusive(option_id a, option_id b) {
 	if (a != b)
-		_exclusions.push_back(pending_pair{a, b});
+		_exclusions.push_back(pending_link{a, b, pending_link::kind::both_ways});
+}
+
+void builder::excluded_by(option_id a, option_id b) {
+	_exclusions.push_back(pending_link{a, b, pending_link::kind::excluded_by});
+}
+
+void builder::needs(option_id a, option_id b) {
+	_exclusions.push_back(pending_link{a, b, pending_link::kind::needs});
 }
 
 bool builder::spelled(option_id o, std::string_view name) const noexcept {
@@ -354,15 +362,21 @@ tl::unique<command_spec> builder::finish() {
 	for (std::size_t o = 0; o < option_total; ++o)
 		option_laid[o] = fill[laid[_options[o].node]]++;
 
-	// Their exclusions, both ways, each option's run without repeats.
+	// Their exclusions - both ways, or one - and their requirements, each
+	// option's run without repeats: room for every link at both ends, the
+	// exclusions filled from the front and the requirements kept apart.
+	using link = pending_link::kind;
 	tl::vector<index> exclusion_first(option_total + 1, 0);
-	for (const pending_pair& pair : _exclusions) {
+	for (const pending_link& pair : _exclusions) {
 		++exclusion_first[option_laid[pair.a]];
-		++exclusion_first[option_laid[pair.b]];
+		if (pair.what == link::both_ways)
+			++exclusion_first[option_laid[pair.b]];
 	}
 	runs_from_counts(exclusion_first);
 	tl::vector<std::uint32_t> exclusion_count(option_total, 0);
-	tl::vector<index> excluded(_exclusions.size() * 2, 0);
+	tl::vector<std::uint32_t> requirement_count(option_total, 0);
+	tl::vector<index> excluded(exclusion_first[option_total], 0);
+	tl::vector<index> required(exclusion_first[option_total], 0);
 	const auto exclude = [&](index from, index other) {
 		index* const run = excluded.data() + exclusion_first[from];
 		for (std::uint32_t i = 0; i < exclusion_count[from]; ++i)
@@ -370,9 +384,27 @@ tl::unique<command_spec> builder::finish() {
 				return;
 		run[exclusion_count[from]++] = other;
 	};
-	for (const pending_pair& pair : _exclusions) {
-		exclude(option_laid[pair.a], option_laid[pair.b]);
-		exclude(option_laid[pair.b], option_laid[pair.a]);
+	const auto require = [&](index from, index other) {
+		index* const run = required.data() + exclusion_first[from];
+		for (std::uint32_t i = 0; i < requirement_count[from]; ++i)
+			if (run[i] == other)
+				return;
+		if (requirement_count[from] < 0xFFu)
+			run[requirement_count[from]++] = other;
+	};
+	for (const pending_link& pair : _exclusions) {
+		switch (pair.what) {
+			case link::both_ways:
+				exclude(option_laid[pair.a], option_laid[pair.b]);
+				exclude(option_laid[pair.b], option_laid[pair.a]);
+				break;
+			case link::excluded_by:
+				exclude(option_laid[pair.a], option_laid[pair.b]);
+				break;
+			case link::needs:
+				require(option_laid[pair.a], option_laid[pair.b]);
+				break;
+		}
 	}
 
 	out._options.resize(option_total);
@@ -386,14 +418,16 @@ tl::unique<command_spec> builder::finish() {
 		made.flags = from.flags;
 	}
 	std::size_t exclusion_total = 0;
-	for (const std::uint32_t n : exclusion_count)
-		exclusion_total += n;
+	for (std::size_t o = 0; o < option_total; ++o)
+		exclusion_total += exclusion_count[o] + requirement_count[o];
 	out._exclusions.reserve(exclusion_total);
 	for (std::size_t o = 0; o < option_total; ++o) {
 		spec::option& made = out._options[o];
 		made.first_exclusion = static_cast<index>(out._exclusions.size());
 		made.exclusion_count = exclusion_count[o];
+		made.requirement_count = static_cast<std::uint8_t>(requirement_count[o]);
 		out._exclusions.append(excluded.data() + exclusion_first[o], exclusion_count[o]);
+		out._exclusions.append(required.data() + exclusion_first[o], requirement_count[o]);
 	}
 	// The spellings stay where they were given: a run per option already.
 	out._names = std::move(_names);

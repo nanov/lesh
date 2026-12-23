@@ -101,7 +101,8 @@ struct layout {
 		const option& one = r.options[o];
 		if (!run_ok(one.first_name, one.name_count, command_spec::kNames) || !text_ok(one.description)
 		    || !index_ok(one.value, command_spec::kValues, true)
-		    || !run_ok(one.first_exclusion, one.exclusion_count, command_spec::kExclusions))
+		    || !run_ok(one.first_exclusion, one.exclusion_count + one.requirement_count,
+		               command_spec::kExclusions))
 			return false;
 	}
 	for (std::uint32_t i = 0; i < r.counts[command_spec::kNames]; ++i)

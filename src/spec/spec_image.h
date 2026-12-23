@@ -40,8 +40,9 @@
 
 namespace lesh::spec {
 
-// Bumped whenever the rows or the header change meaning.
-inline constexpr std::uint32_t kFormatVersion = 1;
+// Bumped whenever the rows or the header change meaning. 2: an option's
+// `requirement_count` (#407 phase 5).
+inline constexpr std::uint32_t kFormatVersion = 2;
 
 // `spec` as an image, keyed by `key`, carrying `extra`; appended to `out`.
 void write_image(const command_spec& spec, std::string_view key, std::span<const std::byte> extra,

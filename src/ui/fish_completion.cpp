@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <span>
 #include <string_view>
+#include <type_traits>
 
 namespace lesh::ui {
 namespace {
@@ -53,14 +54,23 @@ void tokenize(std::string_view source, tl::small_string& arena, tl::vector<std::
 		in_word = true;
 		word_at = static_cast<std::uint32_t>(arena.size());
 	};
-	const auto end_command = [&] {
+	// Where the command being read began, for a caller that wants its text.
+	std::size_t command_at = 0;
+	const auto end_command_at = [&](std::size_t end) {
 		end_word();
-		if (!bounds.empty())
-			each_command();
+		if (!bounds.empty()) {
+			if constexpr (std::is_invocable_v<EachCommand, std::size_t, std::size_t>)
+				each_command(command_at, end);
+			else
+				each_command();
+		}
 		arena.clear();
 		bounds.clear();
+		command_at = end + 1;
 	};
-	for (std::size_t i = 0; i < source.size(); ++i) {
+	std::size_t i = 0;
+	const auto end_command = [&] { end_command_at(i); };
+	for (; i < source.size(); ++i) {
 		const char c = source[i];
 		const bool more = i + 1 < source.size();
 		if (q == quoting::single) {
@@ -137,7 +147,7 @@ void tokenize(std::string_view source, tl::small_string& arena, tl::vector<std::
 				break;
 		}
 	}
-	end_command();
+	end_command_at(source.size());
 }
 
 // The flags of `complete` that take a value, short and long.
@@ -271,6 +281,47 @@ void read_invocation(std::span<const std::string_view> words, invocation& out) {
 	return word.find_first_of("($") != std::string_view::npos;
 }
 
+// fish's helpers an `-a` list calls, and the named sources that list the same
+// things without running anything (#407 phase 5). `first`: the first operand
+// only - `(__fish_complete_subcommand)` is the command a wrapper runs, and
+// the words after it are that command's.
+//
+// NOT HERE, for want of a source that needs nothing new: users, groups and
+// pids (`__fish_complete_users`, `_groups`, `_pids`, `__fish_print_users`:
+// listing them takes imports lesh does not link), tags
+// (`__fish_git_tags`: no source lists them), remote branches without their
+// remote (`__fish_git_unique_remote_branches`), `user@host`, interfaces, and
+// every helper a file defines for itself.
+struct fish_helper_row {
+	std::string_view name;
+	spec::sources from = 0;
+	bool first = false;
+};
+constexpr fish_helper_row kFishHelpers[] = {
+	{"__fish_complete_directories", spec::directory},
+	{"__fish_complete_path", spec::file},
+	{"__fish_complete_suffix", spec::file},
+	{"__fish_complete_command", spec::command},
+	{"__fish_complete_subcommand", spec::command, true},
+	{"__fish_print_hostnames", spec::host},
+	{"__fish_complete_signals", spec::signal},
+	{"__fish_git_branches", spec::branch | spec::remote_branch},
+	{"__fish_git_local_branches", spec::branch},
+	{"__fish_git_remote_branches", spec::remote_branch},
+	{"__fish_git_remotes", spec::remote},
+};
+
+[[nodiscard]] bool is_blank(char c) noexcept { return c == ' ' || c == '\t' || c == '\n'; }
+
+[[nodiscard]] bool is_name_byte(char c) noexcept {
+	return c == '_' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
+[[nodiscard]] bool block_opener(std::string_view head) noexcept {
+	return head == "function" || head == "for" || head == "while" || head == "if" || head == "switch"
+	       || head == "begin";
+}
+
 // ---------------------------------------------------------------------------
 // A file into the spec
 // ---------------------------------------------------------------------------
@@ -279,70 +330,314 @@ using node_id = spec::builder::node_id;
 
 class fish_compiler {
 public:
-	fish_compiler(std::string_view command, bool extended, fish_coverage& coverage)
-		: _command(command), _conditions(extended), _coverage(coverage), _b(command) {
+	fish_compiler(std::string_view command, std::string_view source, fish_features features,
+	              fish_coverage& coverage)
+		: _command(command), _source(source), _features(features),
+		  _conditions((features & fish_conditions) != 0),
+		  _coverage(&coverage), _b(command) {
 		_nodes.push_back(node{});
 	}
 
 	// One command of the file, its words unquoted: a `complete` is read, a
-	// `set` of literal words at the top level remembered, a block counted.
+	// `set` of literal words at the top level remembered, a block counted. A
+	// top-level `for` over literal words is kept whole and read at its `end`,
+	// once per word; a top-level function's body is kept as it is read, for a
+	// condition that calls it.
 	void statement(std::span<const std::string_view> words) {
+		if (_looping) {
+			capture(words);
+			return;
+		}
 		const std::string_view head = words[0];
-		if (head == "function" || head == "for" || head == "while" || head == "if" || head == "switch"
-		    || head == "begin") {
+		if (_depth == 0 && head == "for" && (_features & fish_loops) != 0 && _conditions
+		    && loop_header(words)) {
+			_looping = true;
+			_loop_depth = 0;
+			return;
+		}
+		if (_function_open && _depth == 1 && head != "end")
+			keep_function_statement(words);
+		if (block_opener(head)) {
+			if (_depth == 0 && head == "function"
+			    && (_features & (fish_functions | fish_option_presence)) != 0 && _conditions)
+				open_function(words);
 			++_depth;
 			return;
 		}
 		if (head == "end") {
 			if (_depth != 0)
 				--_depth;
+			if (_depth == 0 && _function_open)
+				close_function();
 			return;
 		}
 		if (head == "set") {
-			if (_depth == 0 && _conditions)
+			// A loop's own body is the top level once per word.
+			if ((_depth == 0 || (_depth == 1 && _expanding)) && _conditions)
 				set(words);
 			return;
 		}
 		if (head != "complete")
 			return;
-		++_coverage.lines;
+		++_coverage->lines;
+		if (_expanding)
+			++_coverage->looped;
 		line(words);
+	}
+
+	// A `for` the file never closed: its body read as it was before - the
+	// statements of a block that never ends.
+	void flush() {
+		if (!_looping)
+			return;
+		_looping = false;
+		_depth = 1;
+		for (std::size_t i = 0; i + 1 < _loop_body.size(); i += 2)
+			reread(std::string_view{_source.data() + _loop_body[i], _loop_body[i + 1]});
+	}
+
+	// Where the statement being read is in the file, for a loop that keeps it.
+	void at_source(std::size_t begin, std::size_t end) noexcept {
+		_statement_begin = static_cast<std::uint32_t>(begin);
+		_statement_end = static_cast<std::uint32_t>(end);
+	}
+
+	// --- loops --------------------------------------------------------------
+
+	// `for NAME in WORDS`: true when every word is literal or a remembered
+	// `$NAME` of literal words, and there is at least one; the words kept.
+	bool loop_header(std::span<const std::string_view> words) {
+		if (words.size() < 4 || words[2] != "in" || words[1].empty())
+			return false;
+		for (const char c : words[1])
+			if (!is_name_byte(c))
+				return false;
+		_loop_values.clear();
+		for (std::size_t i = 3; i < words.size(); ++i) {
+			const int spliced = each_value(words[i], [&](spec::text value) {
+				// Split at its spaces, as a variable's value is everywhere here.
+				const std::string_view text = view(value);
+				std::uint32_t at = 0;
+				while (at < value.length) {
+					const std::size_t space = text.find(' ', at);
+					const auto end = static_cast<std::uint32_t>(
+						space == std::string_view::npos ? text.size() : space);
+					if (end > at)
+						_loop_values.push_back(spec::text{value.at + at, end - at});
+					at = end + 1;
+				}
+				return false;
+			});
+			if (spliced < 0)
+				return false;
+			if (spliced == 0)
+				_loop_values.push_back(keep(words[i]));
+		}
+		if (_loop_values.empty() || _loop_values.size() > kMostLoopWords)
+			return false;
+		_loop_variable = keep(words[1]);
+		_loop_body.clear();
+		return true;
+	}
+
+	// A statement of the loop's body: where it is in the file. The body is
+	// read again from there, once per word.
+	void capture(std::span<const std::string_view> words) {
+		const std::string_view head = words[0];
+		if (head == "end") {
+			if (_loop_depth == 0) {
+				expand_loop();
+				return;
+			}
+			--_loop_depth;
+		} else if (block_opener(head)) {
+			++_loop_depth;
+		}
+		_loop_body.push_back(_statement_begin);
+		_loop_body.push_back(_statement_end - _statement_begin);
+	}
+
+	// The body once per word, `$NAME` written in. The first time counts in
+	// the coverage, the others in a scratch one: a line of the file is one
+	// line however many words it is read for.
+	void expand_loop() {
+		_looping = false;
+		fish_coverage* const real = _coverage;
+		fish_coverage scratch;
+		_expanding = true;
+		// Copies: the body keeps text of its own, which may move `_strings`.
+		_loop_name.assign(view(_loop_variable));
+		for (std::size_t k = 0; k < _loop_values.size(); ++k) {
+			_coverage = k == 0 ? real : &scratch;
+			_memo_valid = false;
+			_loop_word.assign(view(_loop_values[k]));
+			_depth = 1;
+			for (std::size_t i = 0; i + 1 < _loop_body.size(); i += 2) {
+				substitute(std::string_view{_source.data() + _loop_body[i], _loop_body[i + 1]});
+				reread(_substituted);
+			}
+			_depth = 0;
+		}
+		_expanding = false;
+		_coverage = real;
+		_memo_valid = false;
+	}
+
+	// `text` - one statement of the file - with every `$NAME` of the loop
+	// that fish would expand written as the word: outside single quotes, not
+	// escaped, not `$NAME[...]` nor a longer name. Into `_substituted`.
+	void substitute(std::string_view text) {
+		_substituted.clear();
+		const std::string_view name = _loop_name;
+		char quote = 0;
+		for (std::size_t c = 0; c < text.size(); ++c) {
+			const char one = text[c];
+			// A pair as it is: `\$` is no expansion, and `\'` ends no quote.
+			if (one == '\\' && c + 1 < text.size()) {
+				_substituted.push_back(one);
+				_substituted.push_back(text[++c]);
+				continue;
+			}
+			if (quote == 0 && (one == '\'' || one == '"'))
+				quote = one;
+			else if (quote != 0 && one == quote)
+				quote = 0;
+			const std::size_t after = c + 1 + name.size();
+			if (one == '$' && quote != '\'' && text.substr(c + 1, name.size()) == name
+			    && (after >= text.size() || (!is_name_byte(text[after]) && text[after] != '['))) {
+				// The word as one word, whatever it holds.
+				for (const char w : std::string_view{_loop_word}) {
+					if ((quote == '"' && (w == '"' || w == '\\' || w == '$'))
+					    || (quote == 0 && !is_name_byte(w) && w != '-' && w != '.' && w != '/'
+					        && w != ':' && w != ',' && w != '+' && w != '=' && w != '@'))
+						_substituted.push_back('\\');
+					_substituted.push_back(w);
+				}
+				c = after - 1;
+				continue;
+			}
+			_substituted.push_back(one);
+		}
+	}
+
+	// One statement's text, tokenized again and read at the current depth.
+	void reread(std::string_view text) {
+		_loop_arena.clear();
+		_loop_bounds.clear();
+		tokenize(text, _loop_arena, _loop_bounds, true, [&] {
+			_loop_words.clear();
+			for (std::size_t i = 0; i + 1 < _loop_bounds.size(); i += 2)
+				_loop_words.push_back(
+					std::string_view{_loop_arena.data() + _loop_bounds[i], _loop_bounds[i + 1]});
+			if (!_loop_words.empty())
+				statement(std::span<const std::string_view>{_loop_words.data(), _loop_words.size()});
+		});
+	}
+
+	// --- statements kept: a function's ----------------------------------------
+
+	// Copies `words`, as the tokenizer's arena is reused; returns its index.
+	std::uint32_t keep_statement(std::span<const std::string_view> words) {
+		const auto id = static_cast<std::uint32_t>(_statements.size());
+		_statements.push_back(statement_run{static_cast<std::uint32_t>(_captured_words.size()),
+		                                    static_cast<std::uint32_t>(words.size())});
+		for (const std::string_view w : words) {
+			_captured_words.push_back(spec::text{static_cast<std::uint32_t>(_captured_text.size()),
+			                                     static_cast<std::uint32_t>(w.size())});
+			_captured_text.append(w);
+		}
+		return id;
+	}
+
+	// Statement `i` as views, built in `into`.
+	std::span<const std::string_view> captured(std::uint32_t i, tl::vector<std::string_view>& into) const {
+		into.clear();
+		const statement_run run = _statements[i];
+		for (std::uint32_t w = run.first; w < run.first + run.count; ++w)
+			into.push_back(std::string_view{_captured_text.data() + _captured_words[w].at,
+			                                _captured_words[w].length});
+		return {into.data(), into.size()};
+	}
+
+	// --- functions ------------------------------------------------------------
+
+	void open_function(std::span<const std::string_view> words) {
+		_function_open = false;
+		if (words.size() < 2 || words[1].empty() || words[1][0] == '-' || needs_fish(words[1]))
+			return;
+		_function_open = true;
+		_function_name.assign(words[1]);
+		_function = function_body{static_cast<std::uint32_t>(_statements.size()), 0, true};
+	}
+
+	// A statement directly in the body. One that opens a block, or more than
+	// a few, and the body is no condition to inline: it is still a function
+	// of the file (a `_contains_opt`'s may be anything).
+	void keep_function_statement(std::span<const std::string_view> words) {
+		if (!_function.inlinable)
+			return;
+		if (block_opener(words[0]) || _function.count == kMostInlined) {
+			_function.inlinable = false;
+			return;
+		}
+		(void)keep_statement(words);
+		++_function.count;
+	}
+
+	void close_function() {
+		_function_open = false;
+		if (_function.count == 0)
+			_function.inlinable = false;
+		_functions.insert_or_assign(std::string_view{_function_name}, _function);
+		_memo_valid = false;  // a condition that called it may mean something now
 	}
 
 	// One `complete` invocation, its words unquoted.
 	void line(std::span<const std::string_view> words) {
 		_line.clear();
 		_items.clear();
+		_sources = 0;
+		_first_sources = 0;
+		_helped = false;
+		_inlined = false;
 		read_invocation(words, _line);
 		if (_line.erase || _line.path) {
-			++_coverage.other;
+			++_coverage->other;
 			return;
 		}
 		bool ours = false;
 		for (const std::string_view one : _line.commands)
 			ours = ours || one == _command || names_command(one);
 		if (!ours) {
-			++_coverage.other;
+			++_coverage->other;
 			return;
 		}
 		// WHERE THE LINE HOLDS: the nodes its condition names, or the command.
 		_targets.clear();
 		_before = false;
+		bool presence = false;
 		if (_line.conditions.empty()) {
 			_targets.push_back(spec::builder::root);
 		} else if (!_conditions || !same_condition()) {
-			++_coverage.condition;
+			++_coverage->condition;
 			return;
+		} else {
+			presence = !_presence.empty();
 		}
 		const bool is_option =
 			!_line.short_name.empty() || !_line.long_name.empty() || !_line.old_name.empty();
+		// An operand that depends on an option: the model has none.
+		if (presence && !is_option) {
+			++_coverage->condition;
+			return;
+		}
 		const bool no_files = _line.no_files || _line.exclusive;
 		bool whole = true;
 		if (is_option) {
-			whole = option(no_files);
+			whole = option(no_files, presence);
 		} else {
 			if (_line.has_arguments && !arguments(_line.arguments, _line.description)) {
-				++_coverage.expansion;
+				++_coverage->expansion;
 				return;
 			}
 			for (const node_id at : _targets) {
@@ -350,24 +645,41 @@ public:
 					for (const item& one : _items)
 						declare(at, view(one.label), view(one.description));
 					_nodes[at].before_no_files = _nodes[at].before_no_files || no_files;
+					_nodes[at].before_sources |= _sources | _first_sources;
 				} else {
 					for (const item& one : _items)
 						_operands.push_back(operand{at, one});
-					_nodes[at].no_files = _nodes[at].no_files || no_files;
+					node& here = _nodes[at];
+					// A line that names only the command a wrapper runs: its
+					// `-f` is that word's, and the wrapped command's words
+					// after it are what they were.
+					if (_first_sources != 0 && _sources == 0 && _items.empty())
+						here.first_no_files = here.first_no_files || no_files;
+					else
+						here.no_files = here.no_files || no_files;
+					here.sources |= _sources;
+					here.first_sources |= _first_sources;
 				}
 			}
 		}
 		if (!whole) {
-			++_coverage.partial;
+			++_coverage->partial;
 			return;
 		}
-		++_coverage.mapped;
+		++_coverage->mapped;
 		if (!_line.conditions.empty())
-			++_coverage.with_condition;
+			++_coverage->with_condition;
+		if (_helped)
+			++_coverage->helpers;
+		if (presence)
+			++_coverage->presence;
+		if (_inlined)
+			++_coverage->inlined;
 	}
 
 	tl::unique<spec::command_spec> finish() {
-		_coverage.nodes = static_cast<std::uint32_t>(_nodes.size() - 1);
+		flush();
+		_coverage->nodes = static_cast<std::uint32_t>(_nodes.size() - 1);
 		bool usable = _options != 0 || !_operands.empty();
 		for (std::size_t n = 1; n < _nodes.size() && !usable; ++n)
 			usable = _nodes[n].declared;
@@ -390,22 +702,34 @@ public:
 		for (node_id n = 0; n < _nodes.size(); ++n) {
 			const node& here = _nodes[n];
 			bool no_files = false;
-			for (node_id m = n; m != spec::kNone; m = _nodes[m].parent)
+			// A helper's sources hold below, as the line's words do.
+			spec::sources helped = 0;
+			for (node_id m = n; m != spec::kNone; m = _nodes[m].parent) {
 				no_files = no_files || _nodes[m].no_files;
+				helped |= _nodes[m].sources;
+			}
 			const auto fill_value = [&](spec::index v) {
 				for (node_id m = n; m != spec::kNone; m = _nodes[m].parent)
 					for (std::uint32_t i = first[m]; i < first[m + 1]; ++i)
 						_b.choice(v, view(sorted[i].label), view(sorted[i].description));
 			};
-			const spec::index rest = _b.value(no_files ? 0 : spec::file);
+			const spec::sources rest_from = (no_files ? 0 : spec::file) | helped;
+			const spec::index rest = _b.value(rest_from);
 			fill_value(rest);
 			_b.rest(n, rest);
 			// Where a subcommand may be named, the operands are offered beside
-			// the subcommands - without files when the line naming them said so.
-			if (here.children != 0 || here.before_no_files) {
+			// the subcommands - without files when the line naming them said so;
+			// and the first operand is what a line said of it alone.
+			const spec::sources first_extra = here.before_sources | here.first_sources;
+			const bool first_no_files = here.before_no_files || here.first_no_files;
+			if (here.children != 0 || first_no_files || first_extra != 0) {
 				spec::index at_first = rest;
-				if (here.before_no_files && !no_files) {
-					at_first = _b.value(0);
+				spec::sources first_from = rest_from;
+				if (first_no_files)
+					first_from &= ~spec::sources{spec::file};
+				first_from |= first_extra;
+				if (first_from != rest_from) {
+					at_first = _b.value(first_from);
 					fill_value(at_first);
 				}
 				_b.positional(n, at_first);
@@ -413,6 +737,7 @@ public:
 			if (n != spec::builder::root && !here.declared)
 				_b.set_node_flags(n, spec::node_hidden);
 		}
+		constrain();
 		return _b.finish();
 	}
 
@@ -431,6 +756,12 @@ private:
 		bool declared = false;
 		bool no_files = false;
 		bool before_no_files = false;
+		// Named sources: of every operand here and below, of the place a
+		// subcommand is named, of the first operand.
+		spec::sources sources = 0;
+		spec::sources before_sources = 0;
+		spec::sources first_sources = 0;
+		bool first_no_files = false;
 	};
 	struct level {
 		std::uint32_t first = 0;
@@ -479,6 +810,13 @@ private:
 		_items.clear();
 		_arena.clear();
 		_bounds.clear();
+		if ((_features & fish_helpers) != 0 && _conditions && list.find('(') != std::string_view::npos) {
+			if (!helpers(list)) {
+				forget_helpers();
+				return false;
+			}
+			list = _unhelped;
+		}
 		bool kept = true;
 		// One "command": no `;` or newline splits an `-a` list.
 		tokenize(list, _arena, _bounds, false, [&] {
@@ -518,19 +856,115 @@ private:
 					(void)add(keep(word));
 			}
 		});
-		if (!kept)
+		if (!kept) {
 			_items.clear();
+			forget_helpers();
+		}
 		return kept;
 	}
 
+	void forget_helpers() noexcept {
+		_sources = 0;
+		_first_sources = 0;
+		_helped = false;
+	}
+
+	// Takes the command substitutions out of an `-a` list into `_unhelped`,
+	// each a whole word calling one of `kFishHelpers`, its sources into
+	// `_sources` (or `_first_sources`). False when one calls anything else,
+	// or is part of a longer word: the list needs fish.
+	bool helpers(std::string_view list) {
+		_unhelped.clear();
+		char quote = 0;
+		for (std::size_t i = 0; i < list.size(); ++i) {
+			const char c = list[i];
+			if (c == '\\' && i + 1 < list.size()) {
+				_unhelped.push_back(c);
+				_unhelped.push_back(list[++i]);
+				continue;
+			}
+			if (quote != 0) {
+				if (c == quote)
+					quote = 0;
+				_unhelped.push_back(c);
+				continue;
+			}
+			if (c == '\'' || c == '"') {
+				quote = c;
+				_unhelped.push_back(c);
+				continue;
+			}
+			// A comment, which the list's tokenizer skips: no substitution.
+			if (c == '#' && (i == 0 || is_blank(list[i - 1]))) {
+				while (i < list.size() && list[i] != '\n')
+					_unhelped.push_back(list[i++]);
+				if (i < list.size())
+					_unhelped.push_back(list[i]);
+				continue;
+			}
+			if (c != '(') {
+				_unhelped.push_back(c);
+				continue;
+			}
+			if (i != 0 && !is_blank(list[i - 1]))
+				return false;
+			// Its `)`, past any nested one and anything quoted.
+			std::size_t close = i + 1;
+			int depth = 1;
+			char inner_quote = 0;
+			for (; close < list.size(); ++close) {
+				const char d = list[close];
+				if (d == '\\') {
+					++close;
+				} else if (inner_quote != 0) {
+					if (d == inner_quote)
+						inner_quote = 0;
+				} else if (d == '\'' || d == '"') {
+					inner_quote = d;
+				} else if (d == '(') {
+					++depth;
+				} else if (d == ')' && --depth == 0) {
+					break;
+				}
+			}
+			if (close >= list.size() || (close + 1 < list.size() && !is_blank(list[close + 1])))
+				return false;
+			std::string_view inner = list.substr(i + 1, close - i - 1);
+			while (!inner.empty() && is_blank(inner.front()))
+				inner.remove_prefix(1);
+			std::size_t end = 0;
+			while (end < inner.size() && !is_blank(inner[end]) && inner[end] != ';')
+				++end;
+			const std::string_view head = inner.substr(0, end);
+			const fish_helper_row* row = nullptr;
+			for (const fish_helper_row& one : kFishHelpers)
+				if (one.name == head)
+					row = &one;
+			if (row == nullptr)
+				return false;
+			// Only the helper itself: `(__fish_complete_path | grep x)` is fish's.
+			if (inner.substr(end).find_first_of(";|&") != std::string_view::npos)
+				return false;
+			(row->first ? _first_sources : _sources) |= row->from;
+			_helped = true;
+			_unhelped.push_back(' ');
+			i = close;
+		}
+		return true;
+	}
+
 	// An option line, at every target. False when its `-a` needs fish: the
-	// option is kept, without the values, as #308 phase 1 kept it.
-	bool option(bool no_files) {
+	// option is kept, without the values, as #308 phase 1 kept it. `presence`:
+	// the condition named options, which the option is constrained by.
+	bool option(bool no_files, bool presence) {
 		_items.clear();
 		const bool listed = !_line.has_arguments || arguments(_line.arguments, {});
 		spec::index takes = spec::kNone;
 		if (_line.require || _line.exclusive) {
-			takes = _b.value(_items.empty() && !no_files ? spec::file : 0);
+			// A helper's sources are the list, as its words are: no files
+			// besides them.
+			const spec::sources helped = _sources | _first_sources;
+			takes = _b.value((_items.empty() && helped == 0 && !no_files ? spec::file : 0) | helped);
 			for (const item& one : _items)
 				_b.choice(takes, view(one.label), view(one.description));
 		}
@@ -552,11 +986,132 @@ private:
 		// subcommand holds below it.
 		const std::uint8_t flags =
 			spec::option_repeatable | (_before ? 0 : spec::option_persistent);
-		for (const node_id at : _targets)
-			_b.option(at, std::span<const std::string_view>{names, count}, _line.description, takes,
-			          flags);
+		for (const node_id at : _targets) {
+			const spec::builder::option_id made = _b.option(
+				at, std::span<const std::string_view>{names, count}, _line.description, takes, flags);
+			_option_nodes.push_back(at);
+			if (presence)
+				constrain_later(made, at);
+		}
 		++_options;
 		return listed;
+	}
+
+	// --- option presence ----------------------------------------------------
+
+	// The condition's named options, kept for `constrain` - which runs once
+	// every option of the file is declared, as a condition may name one
+	// declared further down.
+	void constrain_later(spec::builder::option_id made, node_id at) {
+		constraint one{made, at, static_cast<std::uint32_t>(_constraint_names.size()), 0};
+		for (const presence_name& named : _presence) {
+			_constraint_names.push_back(
+				presence_name{keep(std::string_view{_presence_text.data() + named.spelled.at,
+				                                    named.spelled.length}),
+				              named.required});
+			++one.count;
+		}
+		_constraints.push_back(one);
+	}
+
+	// The option spelled `name` valid at `at`: its own, or the nearest
+	// ancestor's. Remembered: a file names the same few options line after
+	// line (bat's twelve, on thirty-six lines).
+	[[nodiscard]] spec::index option_named(node_id at, std::string_view name) {
+		_key.clear();
+		_key.append(std::string_view{reinterpret_cast<const char*>(&at), sizeof at});
+		_key.append(name);
+		const auto [found, made] = _named.try_emplace(_key, spec::kNone);
+		if (!made)
+			return *found;
+		spec::index named = spec::kNone;
+		for (node_id n = at; n != spec::kNone && named == spec::kNone; n = _nodes[n].parent)
+			for (spec::index o = 0; o < _option_nodes.size() && named == spec::kNone; ++o)
+				if (_option_nodes[o] == n && _b.spelled(o, name))
+					named = o;
+		*found = named;
+		return named;
+	}
+
+	// Every option-presence condition as the spec's exclusions and
+	// requirements. A requirement no option of the file meets is one nothing
+	// can meet: the option is never offered - it stays declared, so a word
+	// that names it is still read as it.
+	void constrain() {
+		for (const constraint& one : _constraints) {
+			bool wanted = false;
+			bool met = false;
+			for (std::uint32_t i = one.first; i < one.first + one.count; ++i) {
+				const presence_name& named = _constraint_names[i];
+				const spec::index other = option_named(one.at, view(named.spelled));
+				if (named.required) {
+					wanted = true;
+					if (other != spec::kNone) {
+						_b.needs(one.option, other);
+						met = true;
+					}
+				} else if (other != spec::kNone) {
+					_b.excluded_by(one.option, other);
+				}
+			}
+			if (wanted && !met) {
+				_b.needs(one.option, one.option);
+				_b.set_option_flags(one.option, _b.option_flags(one.option)
+				                                    & static_cast<std::uint8_t>(~spec::option_repeatable));
+			}
+		}
+	}
+
+	// `__fish_contains_opt [-s X] NAME...`, `__fish_seen_argument -s X -l NAME
+	// -o NAME` (`fish_form`), or a file's own `__<x>_contains_opt LONG
+	// [SHORT]`: the options it names, into `_presence`. False for a form it
+	// cannot read.
+	bool presence(std::span<const std::string_view> args, bool negated, bool fish_form,
+	              bool bare_is_long) {
+		// Two plain ones are both required: one run of requirements says "any".
+		if (!negated) {
+			for (const presence_name& one : _presence)
+				if (one.required)
+					return false;
+		}
+		const auto add = [&](std::string_view dashes, std::string_view name) {
+			if (name.empty() || needs_fish(name) || name.find('=') != std::string_view::npos
+			    || name.find_first_of(" \t") != std::string_view::npos)
+				return false;
+			const spec::text spelled{static_cast<std::uint32_t>(_presence_text.size()),
+			                         static_cast<std::uint32_t>(dashes.size() + name.size())};
+			_presence_text.append(dashes);
+			_presence_text.append(name);
+			_presence.push_back(presence_name{spelled, !negated});
+			return true;
+		};
+		if (args.empty())
+			return false;
+		if (!fish_form) {
+			if (args.size() > 2 || !add("--", args[0]))
+				return false;
+			return args.size() < 2 || add("-", args[1]);
+		}
+		for (std::size_t i = 0; i < args.size(); ++i) {
+			const std::string_view one = args[i];
+			const bool next = i + 1 < args.size();
+			if ((one == "-s" || one == "--short") && next) {
+				if (args[i + 1].size() != 1 || !add("-", args[++i]))
+					return false;
+			} else if ((one == "-l" || one == "--long") && next) {
+				if (!add("--", args[++i]))
+					return false;
+			} else if ((one == "-o" || one == "--old") && next) {
+				if (!add("-", args[++i]))
+					return false;
+			} else if (bare_is_long && !one.empty() && one[0] != '-') {
+				if (!add("--", one))
+					return false;
+			} else {
+				return false;
+			}
+		}
+		return true;
 	}
 
 	// --- variables ----------------------------------------------------------
@@ -640,14 +1195,17 @@ private:
 			_key.append(one);
 			_key.push_back('\0');
 		}
+		// A hit keeps `_presence` too: only `condition` changes it.
 		if (_memo_valid && std::string_view{_key} == std::string_view{_memo_key}) {
 			_targets.assign(_memo_targets.begin(), _memo_targets.end());
 			_before = _memo_before;
+			_inlined = _memo_inlined;
 			return _memo_ok;
 		}
 		_memo_key.assign(std::string_view{_key});
 		_memo_ok = condition();
 		_memo_before = _before;
+		_memo_inlined = _inlined;
 		_memo_targets.assign(_targets.begin(), _targets.end());
 		_memo_valid = true;
 		return _memo_ok;
@@ -659,6 +1217,9 @@ private:
 		_levels.clear();
 		_level_names.clear();
 		_level_text.clear();
+		_presence.clear();
+		_presence_text.clear();
+		_inlined = false;
 		for (const std::string_view one : _line.conditions) {
 			bool ok = true;
 			_arena.clear();
@@ -706,10 +1267,9 @@ private:
 		return true;
 	}
 
-	bool term(std::span<const std::string_view> words) {
-		bool negated = false;
+	bool term(std::span<const std::string_view> words, bool negated = false) {
 		if (!words.empty() && words[0] == "not") {
-			negated = true;
+			negated = !negated;
 			words = words.subspan(1);
 		}
 		if (words.empty())
@@ -766,6 +1326,42 @@ private:
 				return false;
 			return add_level(args);
 		}
+		// AN OPTION ALREADY GIVEN, OR NOT: the line's option is constrained.
+		if ((_features & fish_option_presence) != 0) {
+			if (name == "__fish_contains_opt")
+				return presence(args, negated, true, true);
+			if (name == "__fish_seen_argument")
+				return presence(args, negated, true, false);
+			if (ends_with(name, "_contains_opt") && _functions.find(name) != nullptr)
+				return presence(args, negated, false, false);
+		}
+		// A FUNCTION OF THE FILE'S OWN, called with nothing: its body, read
+		// as this condition's - `not` of it only when that is one term.
+		if ((_features & fish_functions) != 0 && args.empty() && _inlining < kDeepestInline) {
+			const function_body* body = _functions.find(name);
+			if (body == nullptr || !body->inlinable)
+				return false;
+			++_inlining;
+			bool ok = true;
+			if (negated) {
+				ok = body->count == 1;
+				if (ok) {
+					const std::span<const std::string_view> one = captured(body->first, _inline_words[_inlining - 1]);
+					for (const std::string_view word : one)
+						ok = ok && word != "&&" && word != "and" && word != "or" && word != "||";
+					ok = ok && term(one, true);
+				}
+			} else {
+				// Each statement as a condition's command; the views are into
+				// one buffer per nesting level, so an inner call does not
+				// overwrite the statement an outer one is reading.
+				for (std::uint32_t i = 0; i < body->count && ok; ++i)
+					ok = command(captured(body->first + i, _inline_words[_inlining - 1]));
+			}
+			--_inlining;
+			_inlined = _inlined || ok;
+			return ok;
+		}
 		return false;
 	}
 
@@ -788,14 +1384,77 @@ private:
 		std::uint32_t count = 0;
 		bool literal = true;
 	};
+	struct statement_run {
+		std::uint32_t first = 0;  // into `_captured_words`
+		std::uint32_t count = 0;
+	};
+	struct function_body {
+		std::uint32_t first = 0;  // into `_statements`
+		std::uint32_t count = 0;
+		bool inlinable = true;
+	};
+	// An option a condition names: `spelled` whole (`--long`, `-s`), into
+	// `_presence_text` while the condition is read, into `_strings` once kept.
+	struct presence_name {
+		spec::text spelled;
+		bool required = false;  // a plain condition; `not` of it excludes
+	};
+	struct constraint {
+		spec::builder::option_id option = 0;
+		node_id at = 0;
+		std::uint32_t first = 0;  // into `_constraint_names`
+		std::uint32_t count = 0;
+	};
 
 	static constexpr std::size_t kMostTargets = 256;
 	static constexpr std::size_t kDeepest = 8;
+	static constexpr std::size_t kMostLoopWords = 256;
+	static constexpr std::uint32_t kMostInlined = 4;
+	static constexpr std::uint32_t kDeepestInline = 4;
 
 	std::string_view _command;
+	std::string_view _source;
+	fish_features _features;
 	bool _conditions;
-	fish_coverage& _coverage;
+	fish_coverage* _coverage;
 	spec::builder _b;
+
+	// Phase 5: helpers, loops, functions, option presence.
+	spec::sources _sources = 0;        // the `-a` list's helpers, every operand
+	spec::sources _first_sources = 0;  // ... the first operand only
+	bool _helped = false;
+	tl::small_string _unhelped;
+	bool _looping = false;    // a loop's body is being kept
+	bool _expanding = false;  // ... and is being read, once per word
+	std::uint32_t _loop_depth = 0;
+	spec::text _loop_variable;
+	tl::vector<spec::text> _loop_values;
+	tl::small_string _loop_name;
+	tl::small_string _loop_word;
+	std::uint32_t _statement_begin = 0;
+	std::uint32_t _statement_end = 0;
+	tl::vector<std::uint32_t> _loop_body;  // (at, length) of each statement in `_source`
+	tl::small_string _substituted;
+	tl::small_string _loop_arena;
+	tl::vector<std::uint32_t> _loop_bounds;
+	tl::vector<std::string_view> _loop_words;
+	tl::small_string _captured_text;
+	tl::vector<spec::text> _captured_words;
+	tl::vector<statement_run> _statements;
+	tl::vector<std::string_view> _inline_words[kDeepestInline];
+	bool _function_open = false;
+	tl::small_string _function_name;
+	function_body _function;
+	tl::name_table<function_body> _functions;
+	std::uint32_t _inlining = 0;
+	bool _inlined = false;
+	bool _memo_inlined = false;
+	tl::vector<presence_name> _presence;
+	tl::small_string _presence_text;
+	tl::vector<presence_name> _constraint_names;
+	tl::vector<constraint> _constraints;
+	tl::vector<node_id> _option_nodes;  // every option's node, by builder id
+	tl::name_table<spec::index> _named;  // `option_named`'s answers
 
 	invocation _line;
 	tl::vector<node_id> _targets;
@@ -834,20 +1493,23 @@ private:
 
 tl::unique<spec::command_spec> compile_fish_completions(std::string_view command,
                                                         std::string_view source,
-                                                        fish_coverage* coverage, bool extended) {
+                                                        fish_coverage* coverage,
+                                                        fish_features features) {
 	fish_coverage counted;
 	fish_coverage& into = coverage != nullptr ? *coverage : counted;
 	into = fish_coverage{};
-	fish_compiler compiler{command, extended, into};
+	fish_compiler compiler{command, source, features, into};
 	tl::small_string arena;
 	tl::vector<std::uint32_t> bounds;
 	tl::vector<std::string_view> words;
-	tokenize(source, arena, bounds, true, [&] {
+	tokenize(source, arena, bounds, true, [&](std::size_t begin, std::size_t end) {
 		words.clear();
 		for (std::size_t i = 0; i + 1 < bounds.size(); i += 2)
 			words.push_back(std::string_view{arena.data() + bounds[i], bounds[i + 1]});
-		if (!words.empty())
-			compiler.statement(std::span<const std::string_view>{words.data(), words.size()});
+		if (words.empty())
+			return;
+		compiler.at_source(begin, end);
+		compiler.statement(std::span<const std::string_view>{words.data(), words.size()});
 	});
 	return compiler.finish();
 }

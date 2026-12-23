@@ -179,6 +179,36 @@ TEST(UiCompleteSpecModel, TheBuilderLaysOutExactlyWhatItWasGiven) {
 	EXPECT_EQ(s->value_at(s->operand_value(1, 0)).from, spec::file);
 }
 
+// #407 phase 5: an exclusion one way, and requirements, in the same run as an
+// option's two-way exclusions.
+TEST(UiCompleteSpecModel, OneWayExclusionsAndRequirementsShareTheExclusionRun) {
+	builder b{"tool"};
+	const spec::index binary = b.option(builder::root, {"--binary"});
+	const spec::index no_binary = b.option(builder::root, {"--no-binary"});
+	const spec::index text = b.option(builder::root, {"--text"});
+	const spec::index quiet = b.option(builder::root, {"-q"});
+	b.needs(no_binary, binary);
+	b.needs(no_binary, text);
+	b.needs(no_binary, binary);
+	b.excluded_by(text, binary);
+	b.exclusive(no_binary, quiet);
+	const auto s = b.finish();
+	std::size_t joined = 0;
+	const spec::index laid_binary = s->find_option(0, "--binary", joined);
+	const spec::index laid_text = s->find_option(0, "--text", joined);
+	const spec::option& nb = s->option_at(s->find_option(0, "--no-binary", joined));
+	ASSERT_EQ(nb.exclusion_count, 1u);
+	EXPECT_EQ(s->exclusions(nb)[0], s->find_option(0, "-q", joined));
+	ASSERT_EQ(nb.requirement_count, 2u) << "a requirement given twice is one";
+	EXPECT_EQ(s->requirements(nb)[0], laid_binary);
+	EXPECT_EQ(s->requirements(nb)[1], laid_text);
+	// One way: `--binary` excludes nothing.
+	ASSERT_EQ(s->option_at(laid_text).exclusion_count, 1u);
+	EXPECT_EQ(s->exclusions(s->option_at(laid_text))[0], laid_binary);
+	EXPECT_EQ(s->option_at(laid_binary).exclusion_count, 0u);
+	EXPECT_EQ(s->option_at(laid_binary).requirement_count, 0u);
+}
+
 TEST(UiCompleteSpecModel, SourcesAreNamedBothWays) {
 	EXPECT_EQ(spec::source_named("remote_branch"), spec::remote_branch);
 	EXPECT_EQ(spec::source_name(spec::shell_option), "shell_option");

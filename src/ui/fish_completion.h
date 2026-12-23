@@ -37,10 +37,32 @@
 // no line declares is a HIDDEN node: a word naming it descends, nothing offers
 // it.
 //
+// AND, SINCE #407 PHASE 5, the commonest of fish's own idioms, each read
+// without running anything:
+//
+//   HELPERS. An `-a` list's `(__fish_complete_directories)`, `(__fish_
+//   complete_path)`, `(__fish_complete_suffix X)`, `(__fish_complete_
+//   command)`, `(__fish_print_hostnames)`, `(__fish_git_branches)` and their
+//   kin are the spec's named sources (`kFishHelpers` in the .cpp is the
+//   list); `(__fish_complete_subcommand)` is a command at the first operand.
+//   The suffix is not kept: the model filters no files, so every file is
+//   offered. Any other substitution still needs fish.
+//   LOOPS. `for x in WORDS ... end` at the top level, its words literal or a
+//   literal `$NAME`, is its body once per word with `$x` written in.
+//   FUNCTIONS. A file's own function is inlined where a condition calls it
+//   with no arguments, when its body is conditions this reader maps (bat's
+//   `__bat_no_excl_args`); `not` of one only when its body is one term.
+//   OPTION PRESENCE. `__fish_contains_opt [-s X] NAME...`, `__fish_seen_
+//   argument -s X -l NAME -o NAME` and a file's own `__<x>_contains_opt LONG
+//   [SHORT]` (rg's) on an OPTION line: `not` of it hides the option once one
+//   of those was used, a plain one offers the option only once one was - the
+//   spec's exclusions and requirements. On an operand line it still needs
+//   fish: the model has no operand that depends on an option.
+//
 // WHAT IS NOT, kept as #308 phase 1 kept it - the line dropped and counted: a
-// condition outside that list, an `-a` holding a command substitution or any
-// other variable (an option line keeps its option, without the values), a
-// line for another command. `fish_coverage` counts each.
+// condition outside that list, an `-a` holding any other command substitution
+// or variable (an option line keeps its option, without the values), a line
+// for another command. `fish_coverage` counts each.
 //
 // LAZY AND CACHED. The directories are probed for `<command>.fish` once per
 // command per session - a hit is compiled once, a miss is remembered - and a
@@ -74,7 +96,21 @@ namespace lesh::ui {
 // What `compile_fish_completions` makes of a file. BUMP IT whenever the same
 // file would compile to a different spec: it is part of every cached entry's
 // key, so the entries the old compiler wrote are recompiled.
-inline constexpr std::uint32_t kFishCompilerVersion = 1;
+inline constexpr std::uint32_t kFishCompilerVersion = 2;
+
+// What the compiler understands beyond phase 1's plain lines, as bits: each
+// can be turned off, so a test can prove a later one changed nothing an
+// earlier one made (#407 phase 5's equivalence cases).
+enum fish_feature : std::uint32_t {
+	fish_conditions = 1u << 0,       // `-n` mapped onto subcommands, `set NAME words` (phase 3)
+	fish_helpers = 1u << 1,          // `-a '(__fish_complete_directories)'` and kin
+	fish_loops = 1u << 2,            // top-level `for x in words`
+	fish_functions = 1u << 3,        // a file's own condition functions inlined
+	fish_option_presence = 1u << 4,  // `__fish_contains_opt` and kin on an option line
+};
+using fish_features = std::uint32_t;
+inline constexpr fish_features kFishPhase3 = fish_conditions;
+inline constexpr fish_features kFishEverything = (1u << 5) - 1;
 
 // What became of a file's `complete` lines.
 struct fish_coverage {
@@ -86,15 +122,23 @@ struct fish_coverage {
 	std::uint32_t expansion = 0;      // dropped: an operand list that needs fish
 	std::uint32_t other = 0;          // for another command, `-e`, `-p`
 	std::uint32_t nodes = 0;          // subcommand nodes made, hidden ones included
+	// What phase 5 read: lines of `mapped` by what made them mappable (a line
+	// may count in more than one), and the lines read in an expanded `for` -
+	// once each, however many words the loop is read for, mapped or not.
+	std::uint32_t helpers = 0;   // mapped: an `-a` helper mapped to a source
+	std::uint32_t presence = 0;  // mapped: an option-presence condition
+	std::uint32_t inlined = 0;   // mapped: a file's own function inlined into the condition
+	std::uint32_t looped = 0;    // read inside an expanded `for`
 };
 
 // Compiles `source` - a whole `.fish` file - keeping the lines for `command`.
-// Null when nothing usable was read: the provider then passes. With
-// `extended` false every line with a `-n` or a `$NAME` is dropped, as #308
-// phase 1 did (for the equivalence tests).
+// Null when nothing usable was read: the provider then passes. `features`
+// says what is understood: with none every line with a `-n` or a `$NAME` is
+// dropped, as #308 phase 1 did, and `kFishPhase3` is what phase 3 read (both
+// for the equivalence tests).
 [[nodiscard]] tl::unique<spec::command_spec> compile_fish_completions(
 	std::string_view command, std::string_view source, fish_coverage* coverage = nullptr,
-	bool extended = true);
+	fish_features features = kFishEverything);
 
 class fish_completions {
 public:

@@ -108,13 +108,17 @@ struct option {
 	std::uint32_t name_count = 0;
 	text description;
 	index value = kNone;  // the value it takes, or kNone for a flag
-	// Into `exclusions`: the options it cannot be used with.
+	// Into `exclusions`: the options it cannot be used with, then - the next
+	// `requirement_count` entries of the same run - the options one of which
+	// must have been used before it is offered (#407 phase 5: fish's
+	// `__fish_contains_opt` as a condition).
 	index first_exclusion = 0;
 	std::uint32_t exclusion_count = 0;
 	std::uint8_t flags = 0;
+	std::uint8_t requirement_count = 0;
 	// The padding, named so it is zero: a row is written to the spec cache
 	// byte for byte (#407 phase 4), and no byte of it is left undefined.
-	std::uint8_t spare[3] = {};
+	std::uint8_t spare[2] = {};
 
 	[[nodiscard]] bool takes_value() const noexcept { return value != kNone; }
 };
@@ -178,6 +182,9 @@ public:
 	}
 	[[nodiscard]] std::span<const index> exclusions(const option& o) const noexcept {
 		return {_rows.exclusions + o.first_exclusion, o.exclusion_count};
+	}
+	[[nodiscard]] std::span<const index> requirements(const option& o) const noexcept {
+		return {_rows.exclusions + o.first_exclusion + o.exclusion_count, o.requirement_count};
 	}
 	// The value of operand `n` (0-based) of node `at`, or kNone.
 	[[nodiscard]] index operand_value(index at, std::uint32_t n) const noexcept {
@@ -304,10 +311,16 @@ public:
 	}
 	// `a` and `b` exclude each other.
 	void exclusive(option_id a, option_id b);
+	// `a` is not offered once `b` was used; `b` is not affected. `a` may be `b`.
+	void excluded_by(option_id a, option_id b);
+	// `a` is offered only once `b` - or another of its requirements - was
+	// used. At most 255 per option; past them the rest are dropped.
+	void needs(option_id a, option_id b);
 	// Whether `o` is spelled `name`; and its flags. For a source that names
 	// options by spelling (a Lua table's `excludes`).
 	[[nodiscard]] bool spelled(option_id o, std::string_view name) const noexcept;
 	[[nodiscard]] std::uint8_t option_flags(option_id o) const noexcept { return _options[o].flags; }
+	void set_option_flags(option_id o, std::uint8_t flags) noexcept { _options[o].flags = flags; }
 	[[nodiscard]] std::size_t option_count() const noexcept { return _options.size(); }
 
 	value_id value(sources from = 0, std::string_view placeholder = {});
@@ -346,6 +359,13 @@ private:
 		index a = 0;
 		index b = 0;
 	};
+	// Between two options: what `exclusive`, `excluded_by` and `needs` say.
+	struct pending_link {
+		enum class kind : std::uint8_t { both_ways, excluded_by, needs };
+		index a = 0;
+		index b = 0;
+		kind what = kind::both_ways;
+	};
 
 	[[nodiscard]] text intern(std::string_view s);
 	[[nodiscard]] text intern_hashed(std::string_view s);
@@ -370,7 +390,7 @@ private:
 	tl::vector<text> _names;
 	tl::vector<spec::value> _values;
 	tl::vector<pending_choice> _choices;
-	tl::vector<pending_pair> _exclusions;
+	tl::vector<pending_link> _exclusions;
 	tl::vector<pending_pair> _positionals;
 };
 
