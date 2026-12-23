@@ -281,6 +281,10 @@ struct completion_candidates {
 	// NOTFOUND.
 	const char* descriptions = nullptr;
 	std::size_t descriptions_size = 0;
+	// THE LINKS' DIRECTORY (#410): the absolute directory the path candidates
+	// are names in, for the popup's OSC 8 links. Null for none.
+	const char* link_directory = nullptr;
+	std::size_t link_directory_size = 0;
 };
 
 // The HOST's answer to `want_history` (#253).

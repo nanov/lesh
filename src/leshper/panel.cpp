@@ -1588,6 +1588,25 @@ struct painter {
 		clips.pop();
 	}
 
+	// A cell's link (OSC 8, #410): the columns of a `width`-wide column at
+	// `at` that `text` takes as `align` places it, under the clip.
+	void link_cell(std::uint16_t line, std::uint16_t at, std::uint16_t width, std::string_view text,
+	               panel_align align, std::string_view uri) {
+		const int taken = std::min<int>(width, width_of(text, this->width()));
+		int begin = at;
+		if (align == panel_align::right)
+			begin = at + width - taken;
+		else if (align == panel_align::center)
+			begin = at + (width - taken) / 2;
+		const rect& clip = clips.top();
+		if (line < clip.row || line >= clip.bottom())
+			return;
+		const int from = std::max<int>(begin, clip.column);
+		const int to = std::min<int>(begin + taken, clip.right());
+		if (to > from)
+			into.add_link(line, static_cast<std::uint16_t>(from), static_cast<std::uint16_t>(to), uri);
+	}
+
 	// THE LIST: rows of columns, or the pager's grid.
 	void list(const panel_node& node, const rect& area) {
 		const panel_window* window = paint.window;
@@ -1733,6 +1752,9 @@ struct painter {
 					cell_text(line, at, widths[c], one->text, window->spans_of(*one), one->span_count,
 					          align, pen, node.one_line ? &newline : nullptr,
 					          columns != nullptr && columns[c].ellipsis);
+					// ITS LINK (#410) over the cells its text took, inside the clip.
+					if (one->link_size != 0)
+						link_cell(line, at, widths[c], one->text, align, window->link_of(*one));
 				}
 				at = clamp_u16(at + widths[c] + (columns == nullptr ? 1 : columns[c].gap));
 			}
@@ -2308,6 +2330,18 @@ void composite(surface& into, const surface& from, const rect& at, const rect& c
 				after.width = 1;
 			}
 		}
+	}
+	// THE LINKS (#410) go where their cells went, cut to the same target.
+	for (std::size_t i = 0; i < from.link_count(); ++i) {
+		const cell_link& one = from.link(i);
+		const int row = at.row + one.row;
+		if (row < target.row || row >= target.bottom())
+			continue;
+		const int begin = std::max<int>(at.column + one.begin, target.column);
+		const int end = std::min<int>(at.column + one.end, target.right());
+		if (end > begin)
+			into.add_link(static_cast<std::uint16_t>(row), static_cast<std::uint16_t>(begin),
+			              static_cast<std::uint16_t>(end), from.link_uri(one));
 	}
 }
 

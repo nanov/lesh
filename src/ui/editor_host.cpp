@@ -149,6 +149,8 @@ bool editor_host::carry_out(const leshper::want_completion& what,
 	                                  : _answer.spans.empty() ? &none : _answer.spans.data();
 	answer.descriptions = _answer.descriptions.empty() ? nullptr : _answer.descriptions.data();
 	answer.descriptions_size = _answer.descriptions.size();
+	answer.link_directory = _answer.link_directory.empty() ? nullptr : _answer.link_directory.data();
+	answer.link_directory_size = _answer.link_directory.size();
 	return true;
 }
 

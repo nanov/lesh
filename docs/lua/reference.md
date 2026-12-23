@@ -794,9 +794,51 @@ prompt.
 | `resume` | `true` | OSC 7577 program resume, only when `OSC7577_TOKEN` is set and well formed (22 to 64 of `A-Za-z0-9_-`): `pid`, `time`, `argv` (lesh's own absolute path) and `cwd`, signed with `mac` = SHA-256 of the report, `:` and the token. The token itself is never written. Sent at the first prompt and at every prompt after a command, so a restored pane starts lesh in the directory it was in. `clear=1` when the user ends the shell, nothing on a hangup. |
 | `notify` | `false` | A desktop notification at the prompt after a command that ran at least this many seconds: `lesh.terminal{ notify = 10 }`. `true` is 10 seconds; `false`, `0` or nil turn it off. Fractions work (`2.5`). The title is the command line, cleaned and cut to 256 bytes as `lesh.term.notify` does; the body is `finished in Ns`, or `failed (exit N) after Ns` for a non-zero status, in whole seconds. Never after a command that ended with 130 (Ctrl-C), never for a blank line. The time is the one the prompt's `duration` module shows. kitty gets OSC 99 with `o=unfocused` and decides for itself whether its window is focused. Ghostty, Rex, WezTerm (OSC 777) and iTerm2 (OSC 9) get theirs only when the terminal's last focus report before the command started said it was unfocused: while `notify` is on, focus reporting (mode 1004) is on while you edit on those terminals, and off while a command runs, as for a `focus` handler. Other terminals get nothing, and no mode 1004. |
 | `progress` | `false` | OSC 9;4, Ghostty and Rex only: `9;4;3` (busy) after Enter, `9;4;0` before the next prompt. Off by default because the terminal then draws a bar for every command. Other terminals get nothing, because to one that reads only iTerm2's OSC 9 the bytes would show as a notification. |
+| `protocols` | `true` | The terminal protocol layer (#410): the capability probe, synchronized output, mode 2027, focus reports, OSC 52 and the popup's OSC 8 links. See below. |
 
 Control bytes in a directory name, a command line or the host name are dropped
 before they are written, so text from outside cannot end a sequence early.
+
+`protocols` (default `true`) switches the terminal protocol layer (#410) on
+and off. It is separate from the settings above, which keep working either
+way. With it off, lesh does not use any of these:
+
+- the capability probe's own questions: XTVERSION, DA2 and the DECRQM queries
+  for modes 2026, 2027, 2031, 1004 and 1006. The startup write still asks
+  for the terminal's colours and asks the kitty keyboard question, with its
+  DA1, as lesh did before the probe. `lesh.term.caps` keeps the
+  environment's answer, so `term_caps` never fires.
+- synchronized output (2026). Frames are not bracketed.
+- grapheme clusters (2027). Mode 2027 is never set, and the editor measures
+  clusters as it did before the probe.
+- focus reports (1004). A `focus` handler gets no events. `notify` still
+  works on kitty, which decides for itself whether the window has focus;
+  terminals that need a focus report get no notification.
+- mode 2031, as far as the theme is concerned: a theme made from the
+  terminal's colours no longer follows a light/dark switch. A
+  `color_scheme` handler you register still turns 2031 on.
+- the clipboard (OSC 52). `lesh.term.clipboard` and the copy actions return
+  `false, "turned off"`.
+- hyperlinks (OSC 8) in the completion popup.
+
+Turning it off at the prompt takes effect from the next prompt. A mode that
+was on when you turned it off is still reset before every command and on
+exit. Restoring modes is not a setting. `lesh.term.osc` is the raw escape
+hatch and is not covered.
+
+**Hyperlinks (OSC 8).** In the completion popup, every candidate that is a
+file, directory, symlink or executable in the directory being completed is a
+link to `file://HOST/absolute/path`. HOST is `gethostname`, and every byte of
+the host and the path outside RFC 3986's path set is percent-encoded. The link
+covers the name's cells and nothing else. It takes no columns, so the popup is
+laid out exactly as it is without links. Links are written only by an
+interactive shell to a terminal, only with `protocols` on, and only on Ghostty,
+Rex, kitty, iTerm2 and WezTerm, which open them on a click. No other terminal
+gets them, and neither do a pipe or a file. These candidates get no link:
+commands found on `$PATH`, names the completer had to quote (a space, a quote,
+a backslash), candidates from more than one directory (CDPATH), and paths a
+completion provider listed itself. `ls --hyperlink[=WHEN]` is coreutils'
+option and does not depend on this setting.
 
 What `notify` cannot see. A terminal reports focus changes only while mode
 1004 is on, and lesh turns it off before every command so the command gets the
@@ -888,6 +930,7 @@ Otherwise it writes nothing and returns `false` and the reason:
 | `"no terminal"` | a script, `lesh -c`, `lesh --check`, or the write to the terminal failed |
 | `"too large"` | `text` is longer than 75,000 bytes (100,000 once encoded, about what xterm and tmux keep) |
 | `"not supported"` | the terminal's DA1 left out attribute 52, and it is not kitty, iTerm2, WezTerm, Ghostty or Rex, which take OSC 52 without saying so |
+| `"turned off"` | `lesh.terminal{ protocols = false }` |
 
 Before the terminal answers it tries: a terminal that does not know OSC 52
 ignores it. Reading the clipboard back is not supported.

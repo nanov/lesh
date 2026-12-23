@@ -49,6 +49,10 @@ struct panel_cell {
 	std::uint32_t style_id = 0;
 	std::uint32_t first_span = 0;
 	std::uint32_t span_count = 0;
+	// A HYPERLINK (OSC 8, #410) over the cell's text: bytes [link_at,
+	// link_at + link_size) of the window's link text, an encoded URI. 0 is none.
+	std::uint32_t link_at = 0;
+	std::uint32_t link_size = 0;
 	std::uint8_t role = no_role;
 };
 
@@ -85,6 +89,7 @@ public:
 		_row_count = 0;
 		_cell_count = 0;
 		_spans.clear();
+		_link_text.clear();
 	}
 
 	void add_row(std::uint8_t group = 0, std::uint8_t kind = 0, bool header = false) {
@@ -117,6 +122,8 @@ public:
 		cell.role = role;
 		cell.first_span = static_cast<std::uint32_t>(_spans.size());
 		cell.span_count = 0;
+		cell.link_at = 0;
+		cell.link_size = 0;
 		++_rows[_row_count - 1].cell_count;
 		return true;
 	}
@@ -157,6 +164,22 @@ public:
 		++cell.span_count;
 	}
 
+	// The last cell links to the URI `append_uri` writes (OSC 8, #410): it
+	// appends the encoded bytes to `out`, which is the window's link text.
+	template <typename Append>
+	void link_cell(Append&& append_uri) {
+		if (_cell_count == 0)
+			return;
+		panel_cell& cell = _cells[_cell_count - 1];
+		const std::size_t at = _link_text.size();
+		append_uri(_link_text);
+		cell.link_at = static_cast<std::uint32_t>(at);
+		cell.link_size = static_cast<std::uint32_t>(_link_text.size() - at);
+	}
+	[[nodiscard]] std::string_view link_of(const panel_cell& cell) const noexcept {
+		return std::string_view{_link_text}.substr(cell.link_at, cell.link_size);
+	}
+
 	// Between two ASCII bytes there is always a cluster boundary but CR LF's
 	// (UAX #29 GB3): the common case, answered without the segmenter.
 	[[nodiscard]] static bool ascii_boundary(std::string_view text, std::size_t at) noexcept {
@@ -183,6 +206,7 @@ private:
 	tl::vector<panel_cell> _cells;
 	std::size_t _cell_count = 0;
 	tl::vector<panel_span> _spans;
+	tl::small_string _link_text;
 };
 
 // AN OPEN'S OPTION SET (ADR-0023 section 6): what one action opening a panel

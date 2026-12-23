@@ -28,6 +28,16 @@
 // notification for every long build is a taste too. Lua writes seconds:
 // `notify = 10`, `true` for `kNotifyDefaultMs`, `false` or 0 for off.
 
+// `protocols` (#410, owner 2026-12-21) is THE OFF SWITCH for the terminal
+// protocol layer, on by default: off, the capability probe asks only what the
+// shell asked before it (the kitty keyboard query, the colours, DA1), and
+// synchronized output (2026), grapheme clusters (2027), focus reports (1004),
+// SGR mouse (1006), the clipboard (OSC 52) and hyperlinks (OSC 8) are never
+// written. It switches what is turned ON; whatever is on is still restored
+// before a command, on suspend and on exit - restoring is not a knob. The
+// other settings here keep their own say: `marks`, `cwd`, `title` and #409's
+// signals are #405's integration, not the protocol layer.
+
 #include <cstdint>
 #include <string_view>
 
@@ -43,6 +53,7 @@ struct terminal_settings {
 	bool resume = true;     // OSC 7577: how a restored pane starts this lesh again
 	bool progress = false;  // OSC 9;4: busy while a command runs, cleared at the prompt
 	std::uint32_t notify_ms = 0;  // a notification after a command this long; 0 off
+	bool protocols = true;  // #410's layer: probe, 2026, 2027, 1004, 1006, OSC 52, OSC 8
 
 	friend constexpr bool operator==(const terminal_settings&, const terminal_settings&) noexcept =
 		default;
@@ -78,6 +89,8 @@ inline constexpr double kNotifyMostSeconds = 4'294'967.0;
 		return &settings.resume;
 	if (name == "progress")
 		return &settings.progress;
+	if (name == "protocols")
+		return &settings.protocols;
 	return nullptr;
 }
 

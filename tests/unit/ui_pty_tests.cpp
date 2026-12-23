@@ -371,8 +371,12 @@ public:
 				       && !(_seen[at] >= '@' && _seen[at] <= '~'))
 					++at;
 			} else if (kind == ']') {
+				// To BEL or to ST (`ESC \`, OSC 8's and #409's terminator).
 				at += 2;
-				while (at < _seen.size() && _seen[at] != '\a')
+				while (at < _seen.size() && _seen[at] != '\a'
+				       && !(_seen[at] == '\x1b' && at + 1 < _seen.size() && _seen[at + 1] == '\\'))
+					++at;
+				if (at < _seen.size() && _seen[at] == '\x1b')
 					++at;
 			} else {
 				++at;
@@ -8621,4 +8625,148 @@ TEST(UiPtySignals, ATerminalThatReportsSchemesKeepsTheThemeInStep) {
 	EXPECT_EQ(shell.count_of("\x1b]11;?"), queries + 1) << shell.seen();
 	EXPECT_EQ(shell.seen().find("997"), std::string::npos) << "a report was echoed: " << shell.seen();
 	EXPECT_EQ(shell.count_of("rgb:ffff"), 0u) << "an answer was echoed: " << shell.seen();
+}
+
+// --- OSC 8 hyperlinks and the protocol layer's off switch (#410) -------------
+
+namespace {
+
+constexpr std::string_view kReadEntry = "\x1b[?2004h";
+
+// `cd $HOME`, then the popup over `cat al`, from the `entries`-th prompt.
+// False when no popup came.
+[[nodiscard]] bool open_a_path_popup(shell_on_a_pty& shell, std::size_t entries) {
+	if (!shell.wait_for(kPrompt) || !shell.wait_for(kReadEntry, entries))
+		return false;
+	shell.type("cd \"$HOME\"\r");
+	if (!shell.wait_for(kReadEntry, entries + 1))
+		return false;
+	shell.type("cat al\t");
+	// The names alone: a linked label has its link between the kind and it.
+	return shell.wait_for_uncoloured("album.txt") && shell.wait_for_uncoloured("alpha.txt");
+}
+
+// Enter over the untouched popup runs `cat al` (`enter = "moved"`).
+[[nodiscard]] bool run_past_the_popup(shell_on_a_pty& shell, std::size_t entries) {
+	shell.type("\r");
+	return shell.wait_for("No such file") && shell.wait_for(kReadEntry, entries);
+}
+
+void two_files(const scratch_home& home) {
+	std::ofstream{home.path() + "/album.txt"} << "a\n";
+	std::ofstream{home.path() + "/alpha.txt"} << "b\n";
+}
+
+} // namespace
+
+TEST(UiPtyCompletion, ThePopupLinksItsPathsOnATerminalThatReadsLinks) {
+	const scratch_home home{kRc};
+	home.write_config("init.lua", "lesh.complete{ menu = 'popup' }\n");
+	two_files(home);
+	const terminal_env_scope env{{{"TERM_PROGRAM", "ghostty"}}};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(open_a_path_popup(shell, 1)) << shell.seen();
+	const std::string open = "\x1b]8;;file://" + url_path(this_host()) + url_path(home.path());
+	ASSERT_TRUE(shell.wait_for(open + "/alpha.txt\x1b\\")) << shell.seen();
+	const std::string wire = shell.seen();
+	const std::size_t album = wire.find(open + "/album.txt\x1b\\");
+	ASSERT_NE(album, std::string::npos) << wire;
+	// The label inside it, closed before anything else is drawn: the link's
+	// cells and no more.
+	const std::size_t close = wire.find("\x1b]8;;\x1b\\", album + 1);
+	ASSERT_NE(close, std::string::npos) << wire;
+	const std::string inside = wire.substr(album, close - album);
+	EXPECT_EQ(std::count(inside.begin(), inside.end(), ' '), 0) << ::testing::PrintToString(inside);
+	EXPECT_NE(inside.find("bum.txt"), std::string::npos) << ::testing::PrintToString(inside);
+	// Every one opened is closed.
+	EXPECT_EQ(shell.count_of("\x1b]8;;file://"), shell.count_of("\x1b]8;;\x1b\\")) << wire;
+	// The popup gone, nothing is linked any more: the line is not.
+	ASSERT_TRUE(run_past_the_popup(shell, 3)) << shell.seen();
+	const std::size_t links = shell.count_of("\x1b]8;;file://");
+	shell.type("echo done$((1 + 1))\r");
+	ASSERT_TRUE(shell.wait_for("done2")) << shell.seen();
+	ASSERT_TRUE(shell.wait_for(kReadEntry, 4)) << shell.seen();
+	EXPECT_EQ(shell.count_of("\x1b]8;;file://"), links) << shell.seen();
+}
+
+TEST(UiPtyCompletion, NoLinkOnAnUnknownTerminalOrWithTheProtocolsOff) {
+	struct one_case {
+		const char* program;
+		const char* init;
+	};
+	for (const one_case c : {one_case{"vt100-ish", "lesh.complete{ menu = 'popup' }\n"},
+	                         one_case{"ghostty", "lesh.complete{ menu = 'popup' }\n"
+	                                             "lesh.terminal{ protocols = false }\n"}}) {
+		const scratch_home home{kRc};
+		home.write_config("init.lua", c.init);
+		two_files(home);
+		const terminal_env_scope env{{{"TERM_PROGRAM", c.program}}};
+		shell_on_a_pty shell{home};
+		ASSERT_TRUE(shell.alive());
+		ASSERT_TRUE(open_a_path_popup(shell, 1)) << c.program << ": " << shell.seen();
+		ASSERT_TRUE(run_past_the_popup(shell, 3)) << c.program << ": " << shell.seen();
+		EXPECT_EQ(shell.count_of("\x1b]8;"), 0u) << c.program << ": " << shell.seen();
+	}
+}
+
+namespace {
+
+// What the layer writes and nothing else does: the probe's own questions,
+// the modes it sets and the two OSCs.
+constexpr std::string_view kLayerBytes[] = {
+	"\x1b[>0q", "\x1b[>c", "$p", "\x1b[?2026h", "\x1b[?2027h", "\x1b[?1004h", "\x1b[?1006h",
+	"\x1b[?2031h", "\x1b]52;", "\x1b]8;",
+};
+
+} // namespace
+
+TEST(UiPty, TheProtocolsSwitchOffWritesNoneOfTheLayersBytes) {
+	for (const bool on : {true, false}) {
+		const scratch_home home{kRc};
+		two_files(home);
+		home.write_config("init.lua",
+		                  std::string{on ? "" : "lesh.terminal{ protocols = false }\n"}
+		                      + "lesh.complete{ menu = 'popup' }\n"
+		                        "lesh.builtin('copy', function(argv)\n"
+		                        "  local ok, why = lesh.term.clipboard(argv[2])\n"
+		                        "  if not ok then lesh.var.WHY = why end\n"
+		                        "  return ok and 0 or 1\n"
+		                        "end)\n"
+		                      + std::string{kFocusInit});
+		const terminal_env_scope env{{{"TERM_PROGRAM", "ghostty"}}};
+		shell_on_a_pty shell{home};
+		ASSERT_TRUE(shell.alive());
+		ASSERT_TRUE(shell.wait_for(kKittyQuery) && shell.wait_for(kPrompt)) << shell.seen();
+		// Ghostty's whole answer, 2027 settable: what it volunteers is not
+		// believed with the layer off.
+		shell.type(answers_with_2027('2'));
+		ASSERT_TRUE(shell.wait_for(kKittyPush)) << on << ": " << shell.seen();
+		if (on)
+			ASSERT_TRUE(shell.wait_for("\x1b[?2027h")) << shell.seen();
+		shell.type("copy hi; echo status=$? \"why=$WHY\"\r");
+		ASSERT_TRUE(shell.wait_for(on ? "status=0 why=" : "status=1 why=turned off"))
+			<< on << ": " << shell.seen();
+		ASSERT_TRUE(open_a_path_popup(shell, 2)) << on << ": " << shell.seen();
+		ASSERT_TRUE(run_past_the_popup(shell, 4)) << on << ": " << shell.seen();
+		shell.type("exit\r");
+		ASSERT_TRUE(shell.reap().has_value()) << shell.seen();
+		const std::string& wire = shell.seen();
+		if (on) {
+			// Not a vacuous pass: the same session with the layer on writes them.
+			for (const std::string_view bytes :
+			     {std::string_view{"\x1b[>0q"}, std::string_view{"\x1b[?2026h"},
+			      std::string_view{"\x1b[?2027h"}, std::string_view{"\x1b[?1004h"},
+			      std::string_view{"\x1b]52;"}, std::string_view{"\x1b]8;"}})
+				EXPECT_NE(wire.find(bytes), std::string::npos) << ::testing::PrintToString(bytes);
+			continue;
+		}
+		for (const std::string_view bytes : kLayerBytes)
+			EXPECT_EQ(wire.find(bytes), std::string::npos)
+				<< ::testing::PrintToString(bytes) << " in " << ::testing::PrintToString(wire);
+		// What a shell before the layer wrote is still there: the kitty
+		// question and push, bracketed paste.
+		EXPECT_EQ(shell.count_of(kKittyQuery), 1u) << wire;
+		EXPECT_NE(wire.find(kReadEntry), std::string::npos) << wire;
+	}
 }

@@ -563,6 +563,11 @@ struct pager_state {
 	// (`pager_candidate::description`).
 	tl::small_string descriptions;
 
+	// THE LINKS' DIRECTORY (OSC 8, #410): the absolute directory the path
+	// candidates are names in, set from the completion that filled the pager;
+	// empty for no links.
+	tl::small_string link_directory;
+
 	// How the selection behaves, copied from the completion settings when a
 	// COMPLETION fills the pager; every other client gets `select`.
 	complete_menu menu = complete_menu::select;
@@ -591,6 +596,7 @@ struct pager_state {
 		enter = complete_enter::moved;
 		spans.clear();
 		descriptions.clear();
+		link_directory.clear();
 		menu = complete_menu::select;
 		forced_menu = 0;
 		replace_from = position{};

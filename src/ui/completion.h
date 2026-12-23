@@ -126,6 +126,13 @@ struct completion_result {
 	// Which tier answered (#308); `none` for the trio.
 	provider_source source = provider_source::none;
 
+	// THE LINKS' DIRECTORY (OSC 8, #410): the absolute directory every path
+	// candidate (a file, directory, symlink or executable kind with no origin)
+	// is a name in, for the popup's links. Empty - no links - when the answer
+	// is not the popup's, when the names came from more than one directory
+	// (CDPATH, a provider's own paths) or when it cannot be known.
+	tl::small_string link_directory;
+
 	void clear() noexcept {
 		replace_from = 0;
 		replace_to = 0;
@@ -134,6 +141,7 @@ struct completion_result {
 		has_spans = false;
 		descriptions.clear();
 		source = provider_source::none;
+		link_directory.clear();
 	}
 };
 
@@ -299,6 +307,9 @@ private:
 	void gather_paths(std::string_view directory, const gather_pass& pass,
 	                  tl::vector<candidate>& out, bool dirs_only = false,
 	                  std::string_view base = {}) const;
+	// `directory`, as the word spells it, made absolute for the popup's links
+	// (#410); `into` left empty when it cannot be (`~user/`, no `$PWD`).
+	void link_directory_of(std::string_view directory, tl::small_string& into) const;
 
 	void gather_cached_commands(const gather_pass& pass, tl::vector<candidate>& out) const;
 	void gather_cached_paths(std::string_view where, const gather_pass& pass,

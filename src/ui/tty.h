@@ -379,6 +379,9 @@ public:
 	// Asks for the probe at the next `enter_raw`. True the first time, on a
 	// terminal - which is to say, when that `enter_raw` will write it.
 	bool request_keyboard_query() noexcept;
+	// Whether that write asks the protocol layer's questions (#410): XTVERSION,
+	// DA2 and the DECRQMs. Off, `kKeyboardProbe` alone. Read when it is written.
+	void set_capability_probe(bool on) noexcept { _capability_probe = on; }
 	// The decoder saw the `CSI ? flags u` answer.
 	void keyboard_flags_reported() noexcept;
 	// The decoder saw the DA1 answer: the query is settled either way.
@@ -442,6 +445,7 @@ private:
 	bool _saved = false;
 	keyboard_protocol _keyboard = keyboard_protocol::unknown;
 	bool _keyboard_query_wanted = false;
+	bool _capability_probe = true;
 	bool _keyboard_queried = false;
 	bool _keyboard_settled = false;
 	bool _palette_wanted = false;
@@ -534,6 +538,11 @@ inline constexpr std::string_view kKeyboardProtocolPop =
 inline constexpr std::string_view kStartupProbe =
 	"\x1b[>0q\x1b[>c\x1b[?2027$p\x1b[?2031$p\x1b[?1004$p\x1b[?1006$p"
 	"\x1b[?2026$p\x1b[?u\x1b[c";
+// THE PROBE WITH THE PROTOCOL LAYER OFF (`lesh.terminal{ protocols = false }`,
+// #410): what the shell asked before the layer existed - the kitty keyboard
+// query and its DA1 sentinel, the probe's own tail.
+inline constexpr std::string_view kKeyboardProbe = "\x1b[?u\x1b[c";
+static_assert(kStartupProbe.ends_with(kKeyboardProbe));
 // THE TERMINAL'S COLOURS (#381 follow-up, owner 2026-12-21): its foreground
 // (OSC 10) and background (OSC 11), asked ONCE A SESSION, in the same write as
 // the keyboard query and ahead of it, so both answers come before its DA1

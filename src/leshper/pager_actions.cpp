@@ -209,6 +209,7 @@ int32_t relist_completions(lesh_editor* editor) {
 	status = lesh_pager_open(editor, from, to);
 	if (status != LESH_OK)
 		return status;
+	(void)lesh_pager_link_completion(editor);
 	bool spans = true;
 	bool described = true;
 	char candidate[kCandidateBytes];

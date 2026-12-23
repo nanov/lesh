@@ -2,6 +2,7 @@
 
 #include "substrate/grapheme.h"
 #include "leshtl/name_table.h"
+#include "leshtl/small_string.h"
 #include "leshtl/vector.h"
 
 #include <algorithm>
@@ -247,6 +248,21 @@ static_assert(std::has_unique_object_representations_v<cell>);
 // The cell every surface starts and clears to: a blank, unstyled, one column.
 inline constexpr cell blank_cell{};
 
+// A HYPERLINK OVER CELLS (OSC 8, #410): columns [begin, end) of `row` open
+// the URI that is bytes [at, at + size) of the surface's link text.
+//
+// BESIDE THE CELLS, NOT IN THEM. A cell is sixteen bytes with no padding and
+// no room left (#97), and a link is the rare thing a row has: a popup's few
+// path candidates. So a surface with none - every surface but a linked
+// popup's, and every one while links are off - pays an empty vector's test.
+struct cell_link {
+	std::uint16_t row = 0;
+	std::uint16_t begin = 0;
+	std::uint16_t end = 0;
+	std::uint32_t at = 0;
+	std::uint32_t size = 0;
+};
+
 // ---------------------------------------------------------------------------
 // The surface
 // ---------------------------------------------------------------------------
@@ -362,11 +378,29 @@ public:
 	                    std::string_view text, const style& pen,
 	                    const grapheme::width_policy& policy = grapheme::default_width_policy);
 
+	// THE LINKS (#410): `uri` over columns [begin, end) of `row`, already
+	// encoded. Clipped to the grid; an empty span adds nothing. Forgotten by
+	// `clear` and `resize` with the cells they lay over.
+	void add_link(std::uint16_t row, std::uint16_t begin, std::uint16_t end, std::string_view uri);
+	[[nodiscard]] bool has_links() const noexcept { return !_links.empty(); }
+	[[nodiscard]] std::size_t link_count() const noexcept { return _links.size(); }
+	[[nodiscard]] const cell_link& link(std::size_t at) const noexcept { return _links[at]; }
+	[[nodiscard]] std::string_view link_uri(const cell_link& one) const noexcept {
+		return std::string_view{_link_text}.substr(one.at, one.size);
+	}
+	// The same span with the same URI in both: links are part of the picture.
+	[[nodiscard]] static bool same_link(const surface& a, const cell_link& x, const surface& b,
+	                                    const cell_link& y) noexcept {
+		return x.row == y.row && x.begin == y.begin && x.end == y.end
+		    && a.link_uri(x) == b.link_uri(y);
+	}
+
 	friend bool operator==(const surface& a, const surface& b) noexcept {
 		// The grids only: the storage past them is blank spare (#401).
 		return a._columns == b._columns && a._rows == b._rows && a._cursor == b._cursor
 		    && (a.cell_count() == 0
-		        || std::equal(a._cells.begin(), a._cells.begin() + a.cell_count(), b._cells.begin()));
+		        || std::equal(a._cells.begin(), a._cells.begin() + a.cell_count(), b._cells.begin()))
+		    && same_links(a, b);
 	}
 
 private:
@@ -389,6 +423,15 @@ private:
 	// Blanks every touched cell under the current geometry and forgets the spans.
 	void scrub() noexcept;
 
+	[[nodiscard]] static bool same_links(const surface& a, const surface& b) noexcept {
+		if (a._links.size() != b._links.size())
+			return false;
+		for (std::size_t i = 0; i < a._links.size(); ++i)
+			if (!same_link(a, a._links[i], b, b._links[i]))
+				return false;
+		return true;
+	}
+
 	std::uint16_t _columns = 0;
 	std::uint16_t _rows = 0;
 	cursor_placement _cursor;
@@ -405,6 +448,9 @@ private:
 	// One span per row (#401), sized with `_hard_rows`. Every cell of `_cells`
 	// outside these spans is `blank_cell`, including the spare past the grid.
 	tl::vector<touched_span> _touched;
+	// The links (#410) and their URIs' bytes, both empty on nearly every frame.
+	tl::vector<cell_link> _links;
+	tl::small_string _link_text;
 };
 
 } // namespace lesh::leshper

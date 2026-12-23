@@ -415,7 +415,7 @@ bool terminal::enter_raw() noexcept {
 			put(kPaletteQuery);
 			_palette_queried = true;
 		}
-		put(kStartupProbe);
+		put(_capability_probe ? kStartupProbe : kKeyboardProbe);
 		++_query_writes;
 	} else if (_palette_wanted && !_palette_queried) {
 		_palette_queried = true;

@@ -87,12 +87,13 @@ inline constexpr std::uint64_t kDefaultBlockWarnMs = 100;
 inline constexpr std::string_view kResumeAction = "lua_resume";
 
 // What `binding_host::write_clipboard` did (#410): written, or why not.
-// `lesh.term.clipboard` returns `false` and a word for each of the last three.
+// `lesh.term.clipboard` returns `false` and a word for each of the last four.
 enum class clipboard_outcome : std::uint8_t {
 	written,
 	no_terminal,   // a script, `lesh -c`, no tty, or the write failed
 	too_large,     // over `ui::kClipboardLimit`
 	not_supported, // the terminal said no (`ui::clipboard_refused`)
+	turned_off,    // `lesh.terminal{ protocols = false }` (#410)
 };
 
 // What the host needs from the editor side it runs on.

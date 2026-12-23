@@ -156,7 +156,7 @@ void event_loop::append_goodbye_signals(tl::small_string& out) {
 
 bool event_loop::theme_follows_scheme() const noexcept {
 	return _registry != nullptr && _theme.reads_terminal()
-	       && _caps.color_scheme_reports == capability::yes;
+	       && _caps.color_scheme_reports == capability::yes && _options.terminal.protocols;
 }
 
 void event_loop::scheme_switched() noexcept {

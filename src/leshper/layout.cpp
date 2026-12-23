@@ -4,6 +4,7 @@
 #include "leshper/pager.h"
 #include "leshper/sgr.h"
 #include "substrate/assert.h"
+#include "substrate/hyperlink.h"
 #include "substrate/measure.h"
 #include "leshtl/vector.h"
 
@@ -1418,8 +1419,29 @@ std::size_t popup_first(const pager_state& pager, std::size_t rows) noexcept {
 // Fills `scratch` for a popup `rows` list rows tall: one list node with the
 // shape's columns, a scrollbar in place of the right padding when the list is
 // longer than the window, and only the visible rows in the window.
+// Whether `one` is a name in the pager's link directory (#410): a path kind
+// from no other table, spelled as it is on disk - a name the completer had to
+// quote is shown quoted and left unlinked.
+bool linkable(const pager_candidate& one) noexcept {
+	switch (one.kind) {
+		case pager_kind::directory:
+		case pager_kind::executable:
+		case pager_kind::symlink:
+		case pager_kind::file:
+			break;
+		default:
+			return false;
+	}
+	if (one.origin != static_cast<std::uint8_t>(pager_origin::none))
+		return false;
+	const std::string_view text{one.text};
+	return !text.empty() && text.find_first_of("\\'\"") == std::string_view::npos;
+}
+
 void fill_popup(popup_scratch& scratch, const popup_shape& shape, const pager_state& pager,
-                const popup_settings& look, std::uint16_t rows) {
+                const popup_settings& look, std::uint16_t rows, std::string_view link_host,
+                bool links) {
+	links = links && !pager.link_directory.empty();
 	const std::size_t first = popup_first(pager, rows);
 	// THE SCROLLBAR TAKES A CELL OF THE RIGHT PADDING, inside the border, so
 	// the popup is as wide with it as without; with no right padding there is
@@ -1505,6 +1527,12 @@ void fill_popup(popup_scratch& scratch, const popup_shape& shape, const pager_st
 				window.append_to_cell(value);
 				window.append_to_cell(program.postfix(item));
 			}
+			// THE LABEL LINKS TO ITS FILE (OSC 8, #410).
+			if (links && field == popup_field::label && linkable(one))
+				window.link_cell([&](tl::small_string& out) {
+					hyperlink::append_file_uri(out, link_host, std::string_view{pager.link_directory},
+					                           std::string_view{one.text});
+				});
 			if (!item.match || field != popup_field::label)
 				continue;
 			const std::uint32_t base = affixed ? item.prefix_length : 0;
@@ -1975,7 +2003,8 @@ void lay_out(cluster_pool& pool, const layout_input& in, layout& made) {
 		made.popup_over = popup_at.over;
 		made.popup_slot = popup_slot;
 		fill_popup(made.popup, popup, *in.pager, look,
-		           static_cast<std::uint16_t>(popup_at.at.rows - popup_outer.rows));
+		           static_cast<std::uint16_t>(popup_at.at.rows - popup_outer.rows), in.link_host,
+		           in.links);
 		panel_paint paint;
 		paint.definition = &made.popup.definition;
 		paint.slot = &made.popup.slot;

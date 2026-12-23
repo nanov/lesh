@@ -347,6 +347,13 @@ struct layout_input {
 	// The A mark's `aid` (the shell's pid in decimal), borrowed into
 	// `layout::prompt_marks`. Empty writes none.
 	std::string_view mark_aid{};
+
+	// OSC 8 HYPERLINKS (#410): the completion popup links its path
+	// candidates to `file://HOST/...` when `links` is set - only by a host
+	// writing to a terminal known to read them, with the protocol layer on.
+	// `link_host` is borrowed (`gethostname`'s answer).
+	bool links = false;
+	std::string_view link_host{};
 };
 
 // The state's own half of the input, so the loop does not restate it and cannot

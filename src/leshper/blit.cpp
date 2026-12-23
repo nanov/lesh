@@ -1,6 +1,7 @@
 #include "leshper/blit.h"
 
 #include "substrate/assert.h"
+#include "substrate/hyperlink.h"
 #include "leshtl/small_string.h"
 
 #include <algorithm>
@@ -21,6 +22,82 @@ void append_uint(tl::small_string& out, unsigned value) {
 	while (written > 0)
 		out.push_back(digits[--written]);
 }
+
+// THE LINKS OF ONE ROW (OSC 8, #410), in the surface's order: which link a
+// written cell opens. A row of a linked popup holds one; the fixed array is
+// far more than a row can show, and a link past it is drawn as text.
+struct row_links {
+	static constexpr std::size_t most = 32;
+	std::uint16_t index[most];
+	std::uint8_t count = 0;
+
+	row_links() noexcept = default;
+	row_links(const surface& from, std::uint16_t row) noexcept {
+		for (std::size_t i = 0; i < from.link_count() && count < most; ++i)
+			if (from.link(i).row == row)
+				index[count++] = static_cast<std::uint16_t>(i);
+	}
+
+	// The link over `column`, or -1.
+	[[nodiscard]] int at(const surface& from, std::uint16_t column) const noexcept {
+		for (std::uint8_t i = 0; i < count; ++i) {
+			const cell_link& one = from.link(index[i]);
+			if (column >= one.begin && column < one.end)
+				return index[i];
+		}
+		return -1;
+	}
+};
+
+// Whether `row`'s links differ between the two pictures, and the columns
+// either set covers, [low, high): the cells a diff must rewrite so each one
+// carries the link it is meant to.
+bool row_links_differ(const surface& previous, const surface& desired, std::uint16_t row,
+                      int& low, int& high) noexcept {
+	const row_links was{previous, row};
+	const row_links now{desired, row};
+	bool differ = was.count != now.count;
+	for (std::uint8_t i = 0; !differ && i < now.count; ++i)
+		differ = !surface::same_link(previous, previous.link(was.index[i]), desired,
+		                             desired.link(now.index[i]));
+	if (!differ)
+		return false;
+	low = 0x10000;
+	high = 0;
+	for (std::uint8_t i = 0; i < was.count; ++i) {
+		low = std::min<int>(low, previous.link(was.index[i]).begin);
+		high = std::max<int>(high, previous.link(was.index[i]).end);
+	}
+	for (std::uint8_t i = 0; i < now.count; ++i) {
+		low = std::min<int>(low, desired.link(now.index[i]).begin);
+		high = std::max<int>(high, desired.link(now.index[i]).end);
+	}
+	return high > low;
+}
+
+// The link state while one row's cells are written: `open` is the link the
+// terminal holds, and `before` switches it for the cell about to be written.
+struct link_pen {
+	const surface& from;
+	tl::small_string& out;
+	int open = -1;
+
+	void before(const row_links& links, std::uint16_t column) {
+		const int want = links.at(from, column);
+		if (want == open)
+			return;
+		if (open >= 0)
+			hyperlink::append_close(out);
+		if (want >= 0)
+			hyperlink::append_open(out, from.link_uri(from.link(static_cast<std::size_t>(want))));
+		open = want;
+	}
+	void close() {
+		if (open >= 0)
+			hyperlink::append_close(out);
+		open = -1;
+	}
+};
 
 // The terminal, as the blitter believes it to be while a single update is
 // being built: where the cursor is, and what SGR state is in force.
@@ -646,6 +723,10 @@ void blitter::emit(const surface* previous, const cursor_placement* from,
 		}
 	};
 
+	// THE LINKS (#410): one test per frame when neither picture has any.
+	const bool linked = desired.has_links() || (!repaint && previous->has_links());
+	link_pen link{desired, out};
+
 	const std::uint16_t columns = desired.columns();
 	for (std::uint16_t row = 0; row < desired.rows() && columns > 0; ++row) {
 		// DOES THE ROW BELOW CONTINUE THIS ONE THROUGH THE WRAP (#189)? Then
@@ -681,9 +762,17 @@ void blitter::emit(const surface* previous, const cursor_placement* from,
 			// A row that did not change - every row of a warm repaint - is one
 			// compare of its bytes (#301). `cell` has unique object
 			// representations, so equal bytes are equal cells.
-			if (std::memcmp(&previous->at(row, 0), &desired.at(row, 0),
-			                sizeof(cell) * columns)
-			    == 0)
+			//
+			// A ROW WHOSE LINKS CHANGED (#410) is rewritten over every column
+			// either picture links, cells equal or not: a terminal keeps a
+			// link per cell, and only writing the cell again replaces it.
+			int link_low = 0;
+			int link_high = 0;
+			const bool links_changed =
+				linked && row_links_differ(*previous, desired, row, link_low, link_high);
+			if (!links_changed
+			    && std::memcmp(&previous->at(row, 0), &desired.at(row, 0), sizeof(cell) * columns)
+			           == 0)
 				continue;
 			for (std::uint16_t column = 0; column < columns; ++column) {
 				if (previous->at(row, column) == desired.at(row, column))
@@ -691,6 +780,10 @@ void blitter::emit(const surface* previous, const cursor_placement* from,
 				if (first < 0)
 					first = column;
 				last = column;
+			}
+			if (links_changed) {
+				first = first < 0 ? link_low : std::min(first, link_low);
+				last = std::max(last, link_high - 1);
 			}
 			if (first < 0)
 				continue;  // this row is already right
@@ -746,6 +839,7 @@ void blitter::emit(const surface* previous, const cursor_placement* from,
 		} else {
 			terminal.move_to(row, static_cast<std::uint16_t>(first));
 		}
+		const row_links links = desired.has_links() ? row_links{desired, row} : row_links{};
 		for (int column = first; column < run_end; ++column) {
 			const cell& one = desired.at(row, static_cast<std::uint16_t>(column));
 			if (one.glyph.is_continuation())
@@ -753,8 +847,13 @@ void blitter::emit(const surface* previous, const cursor_placement* from,
 			terminal.move_to(row, static_cast<std::uint16_t>(column));
 			if (mark_count != 0)
 				marks_before(row, static_cast<std::uint16_t>(column));
+			if (links.count != 0)
+				link.before(links, static_cast<std::uint16_t>(column));
 			terminal.put(one);
 		}
+		// No link is left open past the row's cells: not over the erase, not
+		// over a move.
+		link.close();
 		if (clear_tail)
 			terminal.clear_to_end_of_line();
 		// A mark past the row's last written cell - the B after a prompt
@@ -797,11 +896,17 @@ void blitter::paint_at(const surface& from, std::uint16_t top, std::uint16_t lef
 		out.push_back(';');
 		append_uint(out, static_cast<unsigned>(left + 1));
 		out.push_back('H');
+		const row_links links = from.has_links() ? row_links{from, row} : row_links{};
+		link_pen link{from, out};
 		for (std::uint16_t column = 0; column < from.columns(); ++column) {
 			const cell& one = from.at(row, column);
-			if (!one.glyph.is_continuation())
-				terminal.put(one);
+			if (one.glyph.is_continuation())
+				continue;
+			if (links.count != 0)
+				link.before(links, column);
+			terminal.put(one);
 		}
+		link.close();
 	}
 	terminal.reset_pen();
 }

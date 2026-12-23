@@ -114,7 +114,24 @@ void surface::clear() {
 	_hard_rows.assign(_hard_rows.size(), true);
 }
 
+void surface::add_link(std::uint16_t row, std::uint16_t begin, std::uint16_t end,
+                       std::string_view uri) {
+	if (row >= _rows || uri.empty())
+		return;
+	if (end > _columns)
+		end = _columns;
+	if (begin >= end)
+		return;
+	const auto at = static_cast<std::uint32_t>(_link_text.size());
+	_link_text.append(uri);
+	_links.push_back(cell_link{row, begin, end, at, static_cast<std::uint32_t>(uri.size())});
+}
+
 void surface::scrub() noexcept {
+	if (!_links.empty()) {
+		_links.clear();
+		_link_text.clear();
+	}
 	const std::size_t rows = _touched.size();
 	for (std::size_t row = 0; row < rows; ++row) {
 		touched_span& span = _touched[row];

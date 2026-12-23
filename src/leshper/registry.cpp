@@ -2842,6 +2842,16 @@ int32_t lesh_pager_describe(lesh_editor* editor, const char* bytes, size_t lengt
 	return LESH_OK;
 }
 
+int32_t lesh_pager_link_completion(lesh_editor* editor) {
+	LESH_EDITOR_HANDLE(editor);
+	const lesh::leshper::completion_candidates& answer = editor->completion;
+	pager_state& pager = editor->target->pager;
+	pager.link_directory.clear();
+	if (editor->completion_ran && answer.link_directory != nullptr)
+		pager.link_directory.assign(std::string_view{answer.link_directory, answer.link_directory_size});
+	return LESH_OK;
+}
+
 int32_t lesh_pager_force_menu(lesh_editor* editor, uint32_t menu) {
 	LESH_EDITOR_HANDLE(editor);
 	if (menu > LESH_PAGER_MENU_POPUP)

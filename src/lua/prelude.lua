@@ -499,7 +499,7 @@ local complete = setmetatable({}, {
 local terminal
 do
 local terminal_names = {
-	"marks", "cwd", "title", "cursor", "steady", "status", "resume", "progress", "notify",
+	"marks", "cwd", "title", "cursor", "steady", "status", "resume", "progress", "notify", "protocols",
 }
 
 local function terminal_error(key, why, value, level)

@@ -539,6 +539,7 @@ int32_t offer_completion(lesh_editor* editor, uint32_t* outcome, bool list_only 
 	status = lesh_pager_open(editor, from, to);
 	if (status != LESH_OK)
 		return status;
+	(void)lesh_pager_link_completion(editor);
 
 	bool spans = true;
 	bool described = true;
