@@ -820,6 +820,51 @@ TEST(UiPty, AnIncompleteLineGetsTheContinuationPromptRatherThanRunning) {
 	EXPECT_TRUE(shell.wait_for("one\r\ntwo")) << "saw: " << shell.seen();
 }
 
+TEST(UiPty, AHereDocumentIsAskedForAndIsOneHistoryEntry) {
+	// #451: Enter after `cat <<E` ran the line without its here-document. zsh,
+	// bash and dash all show PS2 until the delimiter.
+	const scratch_home home{"PS1='lesh-test>'\nPS2='more>'\n"};
+	{
+		shell_on_a_pty shell{home};
+		ASSERT_TRUE(shell.alive());
+		ASSERT_TRUE(shell.wait_for(kPrompt));
+
+		shell.type("cat <<E\r");
+		ASSERT_TRUE(shell.wait_for("more>")) << "no continuation; saw: " << shell.seen();
+		shell.type("n=$((20 + 2))\rE\r");
+		EXPECT_TRUE(shell.wait_for("n=22")) << "saw: " << shell.seen();
+		shell.type("echo after-$((1 + 1))\r");
+		ASSERT_TRUE(shell.wait_for("after-2")) << "saw: " << shell.seen();
+
+		// Ctrl-C at the continuation prompt abandons the whole of it.
+		const std::size_t continued = shell.count_of("more>");
+		shell.type("cat <<Q\r");
+		ASSERT_TRUE(shell.wait_for("more>", continued + 1)) << "saw: " << shell.seen();
+		shell.type("\x03");
+		ASSERT_TRUE(shell.wait_for("^C")) << "saw: " << shell.seen();
+		shell.type("echo status=$?\r");
+		EXPECT_TRUE(shell.wait_for("status=130")) << "saw: " << shell.seen();
+
+		// A complete one pasted in one go is one line: Enter runs it.
+		shell.type("\x1b[200~cat <<P\nm=$((30 + 3))\nP\x1b[201~\r");
+		EXPECT_TRUE(shell.wait_for("m=33")) << "saw: " << shell.seen();
+		shell.type("exit\r");
+		ASSERT_TRUE(shell.reap().has_value());
+	}
+	lesh::ui::history::store storage;
+	(void)storage.open(home.history_dir());
+	std::vector<std::string> entries;
+	storage.for_each_merged_newest_first([&](const lesh::ui::history::merged_entry& one) {
+		entries.emplace_back(reinterpret_cast<const char*>(one.what.cmd.data()),
+		                     one.what.cmd.size());
+		return true;
+	});
+	const std::vector<std::string> expected{"exit", "cat <<P\nm=$((30 + 3))\nP",
+	                                        "echo status=$?", "echo after-$((1 + 1))",
+	                                        "cat <<E\nn=$((20 + 2))\nE"};
+	EXPECT_EQ(entries, expected);
+}
+
 TEST(UiPty, AnAcceptedLineIsRecordedInTheHistory) {
 	const scratch_home home{kRc};
 	{
