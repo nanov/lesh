@@ -512,10 +512,12 @@ struct pty {
 	int master = -1;
 	int slave = -1;
 	pty() {
-		if (::openpty(&master, &slave, nullptr, nullptr, nullptr) != 0)
+		if (::openpty(&master, &slave, nullptr, nullptr, nullptr) != 0) {
 			master = slave = -1;
-		else
-			::fcntl(master, F_SETFL, O_NONBLOCK);
+			return;
+		}
+		::fcntl(master, F_SETFL, O_NONBLOCK);
+		::fcntl(master, F_SETFD, FD_CLOEXEC); // no child keeps the pty open (#443)
 	}
 	~pty() {
 		(void)drain();

@@ -2059,6 +2059,7 @@ public:
 			return;
 		}
 		::fcntl(_master, F_SETFL, O_NONBLOCK);
+		::fcntl(_master, F_SETFD, FD_CLOEXEC); // no child keeps the pty open (#443)
 	}
 	~pty_pair() {
 		// Drain the master before closing the slave. Closing a terminal
