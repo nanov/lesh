@@ -1,5 +1,6 @@
 #include "lua/providers.h"
 
+#include "leshtl/clock.h"
 #include "leshper/abi.h"
 #include "lua/context.h"
 #include "lua/key_bindings.h"
@@ -494,7 +495,7 @@ bool completion_providers::call_function(record& one, int fn_ref, void* call,
 
 	int rc = 0;
 	guarded_slice slice{kPauseBudget, "ran %d ms on a pause"};
-	const auto started = std::chrono::steady_clock::now();
+	const auto started = tl::steady_clock::now();
 	{
 		const entered in{*self._tasks, entry::provider};
 		if (pause)
@@ -502,7 +503,7 @@ bool completion_providers::call_function(record& one, int fn_ref, void* call,
 		rc = protected_call(L, 1, 1);
 	}
 	const bool stopped = pause && guard_disarm(L, slice);
-	one.slow = stopped || std::chrono::steady_clock::now() - started > kPauseWall;
+	one.slow = stopped || tl::steady_clock::now() - started > kPauseWall;
 	bool answered = false;
 	if (stopped) {
 		// Not an error of the function's: a Tab lets it run to its end.
