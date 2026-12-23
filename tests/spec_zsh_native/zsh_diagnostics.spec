@@ -23,3 +23,35 @@ eval 'test -n foo -a -z "" scramble' 2>&1; echo $?
 
 --- an unknown condition in [[ ]] keeps its status 2
 eval '[[ -fail badly ]]' 2>&1; echo $?
+
+# --- getopts -----------------------------------------------------------------------
+
+--- a missing argument and an unknown option
+f() {
+  local OPTIND opt
+  while getopts abc: opt 2>&1; do echo "opt=$opt"; done
+}
+f -c; f -x
+
+--- an option may start with a plus
+f() {
+  local OPTIND OPTARG opt
+  while getopts abc: opt 2>&1; do echo "opt=$opt arg=$OPTARG"; done
+}
+f -a -b +a; f +cx; f +c; f +x
+
+--- quiet mode hands the signed option to OPTARG
+f() {
+  local OPTIND OPTARG opt
+  while getopts :ab: opt; do echo "$opt/$OPTARG"; done
+}
+f +x -y +b
+
+--- posixbuiltins still takes a plus word
+setopt posixbuiltins
+f() {
+  local OPTIND opt
+  while getopts ab opt; do echo "opt=$opt"; done
+  echo "OPTIND=$OPTIND"
+}
+f -a +b

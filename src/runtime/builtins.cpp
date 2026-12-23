@@ -3032,6 +3032,12 @@ int getopts_step(shell_state& state, char** argv, bool& refused) {
 	const std::string_view letters = quiet ? optstring.substr(1) : optstring;
 
 	const getopts_arguments args{state, argv};
+	// zsh's `+x` options, which it takes even under POSIX_BUILTINS: the name
+	// gets `+x` rather than `x`. Not dash's or bash's, whose getopts stops at a
+	// `+` word as POSIX has it, so not under the sh or the bash preset.
+	const emulation shell = state.current_emulation().shell;
+	const bool plus_options = shell != emulation::sh && shell != emulation::bash;
+	const bool zsh_words = state.opts().on(zsh_opt::opt::zshdiagnostics);
 
 	// OPTIND is read back from the variable on every call. That is the point of
 	// keeping it there: a caller's `OPTIND=1` has to be obeyed, and a hidden
@@ -3081,7 +3087,8 @@ int getopts_step(shell_state& state, char** argv, bool& refused) {
 		                                                   : std::string_view{};
 		// A lone `-` is an operand, not an option: it is a word of length 1, which
 		// is why the size test comes before the letter is looked at.
-		const bool is_option = word.size() >= 2 && word[0] == '-';
+		const bool is_option =
+		    word.size() >= 2 && (word[0] == '-' || (plus_options && word[0] == '+'));
 		if (!is_option || word == "--") {
 			if (word == "--")
 				++index;  // POSIX: OPTIND points PAST the `--`
@@ -3095,6 +3102,10 @@ int getopts_step(shell_state& state, char** argv, bool& refused) {
 
 	const std::string_view word = args[index - 1];
 	const char option = word[offset];
+	// The option as the name and OPTARG get it: `x`, or `+x` from a `+` word.
+	const char signed_option[2] = {'+', option};
+	const std::string_view shown = word[0] == '+' ? std::string_view{signed_option, 2}
+	                                              : std::string_view{&option, 1};
 	++offset;
 	// The word is finished the moment its last letter is taken, and the index moves
 	// on then rather than at the start of the next call. Anything else would report
@@ -3110,10 +3121,13 @@ int getopts_step(shell_state& state, char** argv, bool& refused) {
 		write_optind(word_done ? index + 1 : index, word_done ? 0 : offset);
 		write(name, "?");
 		if (quiet) {
-			write("OPTARG", std::string_view{&option, 1});
+			write("OPTARG", shown);
 		} else {
 			erase("OPTARG");
-			report("getopts: illegal option -%c", option);
+			if (zsh_words)
+				report_zsh({}, "bad option: %c%c", word[0], option);
+			else
+				report("getopts: illegal option -%c", option);
 		}
 		// Zero, not one: POSIX gives status >0 to the END of the options, and an
 		// unknown option was still an option FOUND. `while getopts ...` has to keep
@@ -3135,12 +3149,15 @@ int getopts_step(shell_state& state, char** argv, bool& refused) {
 			write_optind(index + 1, 0);
 			if (quiet) {
 				write(name, ":");
-				write("OPTARG", std::string_view{&option, 1});
+				write("OPTARG", shown);
 			} else {
 				write(name, "?");
 				erase("OPTARG");
-				report("getopts: option requires an argument -%c",
-				       option);
+				if (zsh_words)
+					report_zsh({}, "argument expected after %c%c option", word[0], option);
+				else
+					report("getopts: option requires an argument -%c",
+					       option);
 			}
 			return 0;
 		}
@@ -3153,7 +3170,7 @@ int getopts_step(shell_state& state, char** argv, bool& refused) {
 		write_optind(word_done ? index + 1 : index, word_done ? 0 : offset);
 	}
 
-	write(name, std::string_view{&option, 1});
+	write(name, shown);
 	return 0;
 }
 
