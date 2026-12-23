@@ -232,10 +232,17 @@ TEST_F(LeshniciGitCache, LeavingTheRepositoryAndEnteringAnother) {
 
 	// Not a repository is an answer too, and it is cached and watched like one:
 	// `git init` where the shell stands is heard.
+	// The directories above are watched too, up to the shared temporary one, and
+	// whatever another process makes there is a walk owed: so one read in between
+	// two of its changes is what is asked for.
 	EXPECT_FALSE(read(cache, nowhere).found);
-	const std::size_t walked = cache.resolves();
-	EXPECT_FALSE(read(cache, nowhere).found);
-	EXPECT_EQ(cache.resolves(), walked);
+	bool from_memory = false;
+	for (int i = 0; i < 1000 && !from_memory; ++i) {
+		const std::size_t walked = cache.resolves();
+		EXPECT_FALSE(read(cache, nowhere).found);
+		from_memory = cache.resolves() == walked;
+	}
+	EXPECT_TRUE(from_memory);
 	ASSERT_EQ(git(nowhere, "init -q"), 0);
 	EXPECT_TRUE(read(cache, nowhere).found);
 }
