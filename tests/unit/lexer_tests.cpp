@@ -1,4 +1,5 @@
 #include "syntax/lexer.h"
+#include "cpu_clock.h"
 
 #include <gtest/gtest.h>
 
@@ -835,9 +836,9 @@ TEST(Lexer, AKeywordScanInsideACommandSubstitutionIsLinear) {
 	std::string word = "$(echo ";
 	word.append(400000, 'e');
 	word += "; case x in x) echo;; esac)";
-	const auto start = std::chrono::steady_clock::now();
+	const auto start = lesh::testing::thread_cpu_clock::now();
 	const auto words = lex_all("x=" + word);
-	const auto took = std::chrono::steady_clock::now() - start;
+	const auto took = lesh::testing::thread_cpu_clock::now() - start;
 	ASSERT_EQ(words.size(), 1u);
 	EXPECT_EQ(words[0].text, "x=" + word);
 	EXPECT_LT(took, std::chrono::seconds(2)) << "quadratic again";

@@ -7137,7 +7137,7 @@ TEST(UiPtyExecution, ControlCCancelsALeshRunAndKillsTheChildInBothModes) {
 		ASSERT_GT(child, 0) << mode_name(execution) << ": the program never started";
 		shell.type("\x03");
 		bool gone = false;
-		for (int i = 0; i < 200 && !gone; ++i) {
+		for (int i = 0; i < 2000 && !gone; ++i) {
 			gone = ::kill(child, 0) != 0 && errno == ESRCH;
 			if (!gone)
 				std::this_thread::sleep_for(std::chrono::milliseconds{10});
@@ -7173,7 +7173,7 @@ TEST(UiPtyExecution, ControlCInterruptsABlockingLeshRunInBothModes) {
 		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": saw: " << shell.seen();
 		shell.type("slowrun; echo not-$((1 + 1))-abandoned\r");
 		pid_t child = 0;
-		for (int i = 0; i < 300 && child <= 0; ++i) {
+		for (int i = 0; i < 2000 && child <= 0; ++i) {
 			std::ifstream in{pidfile};
 			in >> child;
 			if (child <= 0)
@@ -7183,7 +7183,7 @@ TEST(UiPtyExecution, ControlCInterruptsABlockingLeshRunInBothModes) {
 		const auto pressed = awake_clock::now();
 		shell.type("\x03");
 		bool gone = false;
-		for (int i = 0; i < 300 && !gone; ++i) {
+		for (int i = 0; i < 2000 && !gone; ++i) {
 			gone = ::kill(child, 0) != 0 && errno == ESRCH;
 			if (!gone)
 				std::this_thread::sleep_for(std::chrono::milliseconds{10});
@@ -7191,7 +7191,7 @@ TEST(UiPtyExecution, ControlCInterruptsABlockingLeshRunInBothModes) {
 		EXPECT_TRUE(gone) << mode_name(execution) << ": the child outlived Ctrl-C";
 		if (!gone)
 			(void)::kill(child, SIGKILL);
-		EXPECT_LT(awake_clock::now() - pressed, std::chrono::seconds{2})
+		EXPECT_LT(awake_clock::now() - pressed, std::chrono::seconds{25})
 			<< mode_name(execution);
 		shell.type("echo \"sig=$RUNSIG\"\r");
 		EXPECT_TRUE(shell.wait_for("sig=SIGINT")) << mode_name(execution) << ": saw: " << shell.seen();

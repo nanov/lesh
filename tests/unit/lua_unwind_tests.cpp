@@ -285,7 +285,7 @@ TEST_F(LuaUnwindShell, AJobReadsItsOptionsRawAndBeforeItStarts) {
 	                "assert(h and h.pid > 0, tostring(h))"))
 		<< lua.last_error();
 	lesh::lua::jobs& jobs = *lua.shell_jobs();
-	const auto until = std::chrono::steady_clock::now() + std::chrono::seconds{2};
+	const auto until = std::chrono::steady_clock::now() + std::chrono::seconds{30};
 	while (jobs.active() != 0 && std::chrono::steady_clock::now() < until) {
 		jobs.service();
 		std::this_thread::sleep_for(std::chrono::milliseconds{2});

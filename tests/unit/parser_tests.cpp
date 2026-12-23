@@ -4,6 +4,7 @@
 
 #include "fiber/scheduler.h"
 #include "fiber/stack.h"
+#include "cpu_clock.h"
 
 #include <gtest/gtest.h>
 
@@ -1854,9 +1855,9 @@ TEST_F(ParserTest, AnAliasHeavyCompoundCommandParsesInLinearTime) {
 	for (int i = 0; i < 80000; ++i)
 		src += "a x\n";
 	src += "}\n";
-	const auto start = std::chrono::steady_clock::now();
+	const auto start = lesh::testing::thread_cpu_clock::now();
 	const tree t = parse(pool, src, &aliases);
-	const auto took = std::chrono::steady_clock::now() - start;
+	const auto took = lesh::testing::thread_cpu_clock::now() - start;
 	EXPECT_FALSE(t.has_errors());
 	EXPECT_EQ(t.region_count(), 80000u);
 	EXPECT_EQ(first_command_name(t), "true") << "the alias was substituted";

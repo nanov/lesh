@@ -1,6 +1,7 @@
 #include "runtime/zpattern.h"
 
 #include "runtime/pattern.h"
+#include "cpu_clock.h"
 
 #include <gtest/gtest.h>
 
@@ -421,12 +422,12 @@ TEST(ZPattern, CaseFoldingAndClassesBeyondAscii) {
 // where a plain backtracker takes exponential time on the failing subject.
 TEST(ZPattern, PathologicalPatternsStayFast) {
 	const std::string subject = std::string(40, 'a') + "b";
-	const auto start = std::chrono::steady_clock::now();
+	const auto start = lesh::testing::thread_cpu_clock::now();
 	EXPECT_FALSE(zmatch("(a#)#c", subject));
 	EXPECT_FALSE(zmatch("((a|aa)#)#c", subject));
 	EXPECT_FALSE(zmatch("(^b)#c", subject));
 	EXPECT_FALSE(zmatch("(*~*b*)#c", subject));
 	EXPECT_FALSE(zmatch("*a*a*a*a*a*a*a*a*c", subject));
-	const auto elapsed = std::chrono::steady_clock::now() - start;
+	const auto elapsed = lesh::testing::thread_cpu_clock::now() - start;
 	EXPECT_LT(std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count(), 2000);
 }

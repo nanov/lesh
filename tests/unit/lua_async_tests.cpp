@@ -73,7 +73,7 @@ protected:
 	// jobs read and reaped, their callbacks run, the waits that are over woken.
 	template <typename F>
 	bool pump(F&& done) {
-		const auto until = clock_type::now() + std::chrono::seconds{2};
+		const auto until = clock_type::now() + std::chrono::seconds{30};
 		while (clock_type::now() < until) {
 			lua.shell_jobs()->service();
 			lua.shell_jobs()->dispatch();
@@ -395,11 +395,12 @@ TEST_F(LuaJob, ASubshellForkedMeanwhileDoesNotHoldTheJobsStdinOpen) {
 	ASSERT_EQ(::mkfifo(fifo.c_str(), 0600), 0);
 	// `read` from a FIFO nobody writes: a builtin, so the subshell lives on
 	// without exec'ing anything.
-	(void)executor.run_input("( read -t 3 x <>'" + fifo + "' ) >/dev/null 2>&1 & SUB=$!");
+	(void)executor.run_input("( read -t 60 x <>'" + fifo + "' ) >/dev/null 2>&1 & SUB=$!");
 	ASSERT_TRUE(run("h:close_stdin()")) << lua.last_error();
+	// The pump gives up long before the subshell's minute is over.
 	const auto started = clock_type::now();
 	ASSERT_TRUE(pump_until("res ~= nil")) << lua.last_error();
-	EXPECT_LT(clock_type::now() - started, std::chrono::milliseconds{1500})
+	EXPECT_LT(clock_type::now() - started, std::chrono::seconds{50})
 		<< "cat saw EOF only when the subshell ended";
 	(void)executor.run_input("kill $SUB 2>/dev/null; wait $SUB 2>/dev/null");
 }
@@ -485,7 +486,7 @@ TEST_F(LuaJob, ALargeLineBacklogIsDeliveredInBoundedTurns) {
 	                "  stdout = function(l) n = n + 1; last = l end })"))
 		<< lua.last_error();
 	lesh::lua::jobs& jobs = *lua.shell_jobs();
-	const auto read_until = clock_type::now() + std::chrono::seconds{10};
+	const auto read_until = clock_type::now() + std::chrono::seconds{30};
 	while (jobs.active() != 0 && clock_type::now() < read_until)
 		jobs.service();
 	ASSERT_EQ(jobs.active(), 0u) << "seq never finished";

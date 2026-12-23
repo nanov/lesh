@@ -19,6 +19,7 @@
 
 #include "temp_path.h"
 #include "leshtl_print.h"
+#include "cpu_clock.h"
 
 #include <gtest/gtest.h>
 
@@ -186,10 +187,10 @@ TEST(UiHistorySqlite, ADamagedFileIsAnErrorOrFewerRowsNeverACrash) {
 		damaged[at] = static_cast<char>(random());
 		write_bytes(temp.file("d.db"), damaged);
 		lesh::tl::small_string error;
-		const auto started = std::chrono::steady_clock::now();
+		const auto started = lesh::testing::thread_cpu_clock::now();
 		const std::vector<read_row> rows = read_all(temp.file("d.db"), error);
 		EXPECT_LE(rows.size(), 302u);
-		EXPECT_LT(std::chrono::steady_clock::now() - started, std::chrono::seconds{1})
+		EXPECT_LT(lesh::testing::thread_cpu_clock::now() - started, std::chrono::seconds{1})
 			<< "damage at byte " << at;
 	}
 }
@@ -345,9 +346,9 @@ std::string wal_over(const std::string& db, std::uint32_t number, std::uint32_t 
 // a 4 KiB file needs.
 std::string hostile(const std::string& path, std::size_t& rows) {
 	lesh::tl::small_string error;
-	const auto started = std::chrono::steady_clock::now();
+	const auto started = lesh::testing::thread_cpu_clock::now();
 	rows = read_all(path, error).size();
-	EXPECT_LT(std::chrono::steady_clock::now() - started, std::chrono::seconds{1});
+	EXPECT_LT(lesh::testing::thread_cpu_clock::now() - started, std::chrono::seconds{1});
 	return error;
 }
 

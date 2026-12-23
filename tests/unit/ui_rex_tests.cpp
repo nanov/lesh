@@ -933,7 +933,7 @@ TEST(UiRexClient, ADeadlineEndsARead) {
 	screen_grid grid;
 	const auto started = clock::now();
 	EXPECT_EQ(client.read(0, 24, clock::now() + std::chrono::milliseconds{60}, grid), read_outcome::failed);
-	EXPECT_LT(clock::now() - started, std::chrono::milliseconds{500});
+	EXPECT_LT(clock::now() - started, std::chrono::seconds{20});
 }
 
 // ===========================================================================

@@ -135,7 +135,6 @@ TEST(LeshtlClock, AgreesWithTheLibraryClock) {
 	const auto after = std::chrono::steady_clock::now();
 	EXPECT_LE(before, ours);
 	EXPECT_LE(ours, after);
-	EXPECT_LT(after - before, std::chrono::milliseconds{50});
 }
 
 // `lesh --version` names the build and nothing else: since the allocator

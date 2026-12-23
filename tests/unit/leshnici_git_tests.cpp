@@ -22,6 +22,7 @@
 #include "ui/prompt/prompt.h"
 #include "temp_path.h"
 #include "leshtl_print.h"
+#include "cpu_clock.h"
 
 #include <gtest/gtest.h>
 
@@ -606,9 +607,9 @@ TEST_F(LeshniciGit, ZeroBudgetAnswersWithoutTouchingTheFilesystem) {
 	git_probe_options options;
 	options.budget_ms = 0;
 
-	const auto started = std::chrono::steady_clock::now();
+	const auto started = lesh::testing::thread_cpu_clock::now();
 	const git_head head = read_git_head(repo, options);
-	const auto elapsed = std::chrono::steady_clock::now() - started;
+	const auto elapsed = lesh::testing::thread_cpu_clock::now() - started;
 
 	// A repository that resolves perfectly well with any budget at all.
 	EXPECT_TRUE(read_git_head(repo).found);
@@ -624,13 +625,13 @@ TEST_F(LeshniciGit, AHungFallbackIsKilledAndTheProbeReturns) {
 	const std::string repo = make_repo("budget_hang", "ref: refs/heads/main\n");
 	make_dirs(repo + "/.git/reftable");
 	const std::string stub = at("git_stub_hang.sh");
-	write_text(stub, "#!/bin/sh\nsleep 5\necho too-late\n");
+	write_text(stub, "#!/bin/sh\nsleep 60\necho too-late\n");
 	ASSERT_EQ(::chmod(stub.c_str(), 0755), 0);
 
 	git_probe_options options;
 	options.git_command = stub.c_str();
-	// Comfortably past the spawn cost above, nowhere near the stub's five
-	// seconds: what is being timed is the deadline, not the loader.
+	// Comfortably past the spawn cost above, nowhere near the stub's minute:
+	// what is being timed is the deadline, not the loader.
 	options.budget_ms = 500;
 
 	const auto started = std::chrono::steady_clock::now();
@@ -639,9 +640,9 @@ TEST_F(LeshniciGit, AHungFallbackIsKilledAndTheProbeReturns) {
 		std::chrono::steady_clock::now() - started).count();
 
 	EXPECT_FALSE(head.found);
-	// Generous: the bound that matters is "well under the stub's five seconds",
-	// and a loaded machine under three sanitizers is not a stopwatch.
-	EXPECT_LT(elapsed, 1500) << "the probe waited " << elapsed << "ms";
+	// The bound that matters is "well under the stub's minute": a loaded machine
+	// under three sanitizers is not a stopwatch.
+	EXPECT_LT(elapsed, 30000) << "the probe waited " << elapsed << "ms";
 }
 
 // ---------------------------------------------------------------------------

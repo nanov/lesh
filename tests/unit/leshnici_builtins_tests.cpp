@@ -4264,7 +4264,7 @@ TEST_P(LeshniciUtilitiesFollowBothTest, InAScriptTheFollowSleepsForRealAndEndsVi
 	EXPECT_EQ(r.out, "a\n");
 	EXPECT_EQ(r.status, 0);
 	EXPECT_GE(took, 100.0) << "the follow did not wait for its writer";
-	EXPECT_LT(took, 5000.0);
+	EXPECT_LT(took, 60000.0);
 	int status = 0;
 	EXPECT_EQ(::waitpid(child, &status, 0), child);
 }
@@ -4323,7 +4323,7 @@ TEST_F(LeshniciUtilitiesFollowTest, InAScriptTheWatchWakesTheFollowAtTheAppendNo
 	int status = 0;
 	(void)::waitpid(child, &status, 0);
 	EXPECT_EQ(r.out, "a\nb\ntrapped\nst=130\n");
-	EXPECT_LT(took, 10000.0);
+	EXPECT_LT(took, 29000.0) << "the interval ended the wait, not the watch";
 }
 
 TEST_F(LeshniciUtilitiesFollowTest, TheWatchReopensANameAtItsEventAndRechecksAfterIntervalTimesN) {

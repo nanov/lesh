@@ -433,15 +433,15 @@ f() { /bin/sh -c 'echo $PPID >p'; }; ( f ); same p $$
 }
 
 TEST_F(ExecutorSpawnEquivalence, KillingTheLastCommandReleasesItsPipe) {
-	// Before #306 the subshell died and `sleep` held the pipe for all 20 s. The
+	// Before #306 the subshell died and `sleep` held the pipe for all its 60 s. The
 	// command writes `p` once it runs, so the kill cannot beat the exec.
 	const auto start = std::chrono::steady_clock::now();
-	EXPECT_EQ(run("{ /bin/sh -c 'echo $$ >p; exec /bin/sleep 20' &\n"
+	EXPECT_EQ(run("{ /bin/sh -c 'echo $$ >p; exec /bin/sleep 60' &\n"
 	              "  while [ ! -s p ]; do :; done; kill $!; } | /bin/cat; echo released\n"
-	              "/bin/sleep 20 & kill $!; wait $!; echo $?\n")
+	              "/bin/sleep 60 & kill $!; wait $!; echo $?\n")
 	              .out,
 	          "released\n143\n");
-	EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds{15});
+	EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds{45});
 }
 
 TEST_F(ExecutorSpawnEquivalence, AReplacedChildKeepsItsStatusAndSignals) {

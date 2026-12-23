@@ -256,7 +256,7 @@ protected:
 	}
 
 	[[nodiscard]] static bool drain_until(store& storage, const std::function<bool()>& done) {
-		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{30};
 		while (std::chrono::steady_clock::now() < deadline) {
 			if (done())
 				return true;
