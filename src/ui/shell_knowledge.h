@@ -49,6 +49,10 @@
 #include <cstdlib>
 #include <string_view>
 
+namespace lesh::syntax {
+class alias_source;
+}
+
 namespace lesh::ui {
 
 // What a command name IS, in the shell's own resolution order.
@@ -241,6 +245,11 @@ public:
 		(void)out;
 		return false;
 	}
+
+	// THE ALIAS TABLE, as the parser reads it (#456): what a command stands for is
+	// worked out by the parser over this, so completion follows the rules the line
+	// will run by. Valid until a command runs. Null is no shell, and no alias.
+	[[nodiscard]] virtual const syntax::alias_source* aliases() const { return nullptr; }
 
 	// THE SHELL'S OWN EXECUTABLE, absolute (#409): what OSC 7577 tells a
 	// terminal to start again. Empty when unknown, and nothing is reported.

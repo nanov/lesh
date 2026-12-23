@@ -41,6 +41,14 @@ namespace fs = std::filesystem;
 
 class tables final : public shell_knowledge {
 public:
+	struct alias_table final : lesh::syntax::alias_source {
+		bool lookup_alias(std::string_view name, std::string_view& value) const override {
+			value = name == "g" ? "git" : name == "gc" ? "sudo git checkout" : name == "p" ? "echo hi;" : "";
+			return !value.empty();
+		}
+	};
+	alias_table named;
+	[[nodiscard]] const lesh::syntax::alias_source* aliases() const override { return &named; }
 	std::map<int, std::vector<std::string>> names;
 	std::map<std::string, std::string> variables;
 
@@ -303,6 +311,12 @@ TEST_F(UiPopupRefilter, AfterEveryKeyTheListIsWhatAFreshQueryShows) {
 		{"git checkout ", {"main", "mas", "make", "feature", "zz"}},
 		{"unset ", {"HOME", "home_", "PA", "zz"}},
 		{"sudo git ", {"commit", "cm"}},
+		{"g ", {"checkout", "chk"}},
+		{"gc ", {"main", "make"}},
+		{"p ", {"alacr", "gtk"}},
+		{"if ", {"alacr", "gtk"}},
+		{"echo $(git ", {"checkout"}},
+		{"case x in ", {"FOO"}},
 		{"", {"FOO"}},
 	};
 	std::size_t keys = 0;

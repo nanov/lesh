@@ -55,6 +55,31 @@ std::string fixtures() { return (repository_root() / "tests" / "fixtures" / "fis
 // `variable` answers.
 class fake_shell final : public shell_knowledge {
 public:
+	// Aliases, regular and `alias -g`. A null table is a shell without one.
+	struct alias_table final : lesh::syntax::alias_source {
+		bool lookup_alias(std::string_view name, std::string_view& value) const override {
+			return find(regular, name, value);
+		}
+		bool lookup_global_alias(std::string_view name, std::string_view& value) const override {
+			return find(global, name, value);
+		}
+		[[nodiscard]] bool has_global_aliases() const noexcept override { return !global.empty(); }
+		std::map<std::string, std::string> regular;
+		std::map<std::string, std::string> global;
+
+	private:
+		static bool find(const std::map<std::string, std::string>& in, std::string_view name,
+		                 std::string_view& value) {
+			const auto found = in.find(std::string{name});
+			if (found == in.end())
+				return false;
+			value = found->second;
+			return true;
+		}
+	};
+	alias_table named;
+	[[nodiscard]] const lesh::syntax::alias_source* aliases() const override { return &named; }
+
 	void define(name_domain which, std::vector<std::pair<std::string, std::string>> rows) {
 		_tables.insert_or_assign(static_cast<int>(which), std::move(rows));
 	}
@@ -570,6 +595,83 @@ TEST(UiCompleteProviderPriority, ACommandWithNoProviderGetsThePathsItAlwaysGot) 
 }
 
 // ---------------------------------------------------------------------------
+// A command that is an alias (#456)
+// ---------------------------------------------------------------------------
+
+// What each line offers is what the line it stands for offers, for Tab and for
+// the popup that opens on its own; the span replaced is the one that was typed.
+TEST(UiCompleteAlias, OffersWhatTheLineItStandsForWould) {
+	fixture f;
+	f.shell.named.regular = {
+		{"g", "git"}, {"gg", "g"}, {"gc", "git checkout"}, {"kill", "kill -9"}, {"l", "ls -G"},
+		{"both", "cd / && git"}, {"loop", "while true; do"}, {"plus", "sudo "}, {"k", "kill"},
+		{"tool", "mytool"}, {"quoted", "'git'"}, {"env1", "A=1 git"}, {"c", "cd"}, {"to", "ls >"},
+	};
+	const std::pair<const char*, const char*> kSame[] = {
+		{"g checko", "git checko"},
+		{"gg checko", "git checko"},
+		{"g remote re", "git remote re"},
+		{"both checko", "git checko"},
+		{"A=1 g checko", "A=1 git checko"},
+		{"plus g checko", "sudo git checko"},
+		{"loop g checko", "while true; do git checko"},
+		{"quoted checko", "git checko"},
+		{"env1 checko", "git checko"},
+		{"echo $(g checko", "echo $(git checko"},
+		{"if g checko", "if git checko"},
+		{"k -S", "kill -S"},
+		{"kill -S", "command kill -9 -S"},
+		{"tool st", "mytool st"},
+		{"c al", "cd al"},
+		{"l al", "ls al"},
+		{"to al", "ls > al"},
+	};
+	for (const auto& [typed, meant] : kSame) {
+		const completion_result want = f.run(meant);
+		ASSERT_FALSE(want.candidates.empty()) << meant;
+		for (const bool pause : {false, true}) {
+			const completion_result got = f.run(typed, nullptr, pause);
+			EXPECT_EQ(fixture::texts(got), fixture::texts(want)) << typed;
+			EXPECT_EQ(got.replace_to, std::string_view{typed}.size());
+			EXPECT_EQ(got.replace_to - got.replace_from, want.replace_to - want.replace_from) << typed;
+		}
+	}
+	// A word that is not the alias: quoted, or an argument.
+	EXPECT_EQ(f.run("\\g checko").source, provider_source::none);
+	EXPECT_EQ(f.run("sudo g checko").candidates.size(), 0u);
+}
+
+TEST(UiCompleteAlias, OneThatEndsInASeparatorLeavesACommandToType) {
+	fixture f{{}};
+	f.shell.named.regular = {{"p", "echo hi;"}, {"q", "ls |"}};
+	f.shell.define(name_domain::builtin, {{"alpaca", ""}, {"echo", ""}});
+	EXPECT_EQ(fixture::texts(f.run("p al")), (std::vector<std::string>{"alpaca"}));
+	EXPECT_EQ(fixture::texts(f.run("q al")), (std::vector<std::string>{"alpaca"}));
+	EXPECT_EQ(fixture::texts(f.run("p x al")), (std::vector<std::string>{"alpha", "alpha.txt"}));
+}
+
+TEST(UiCompleteAlias, AGlobalOneCountsAnywhere) {
+	fixture f;
+	f.shell.named.global = {{"G", "| git"}};
+	EXPECT_EQ(fixture::texts(f.run("echo G checko")), fixture::texts(f.run("git checko")));
+	EXPECT_EQ(fixture::texts(f.run("git checko")), (std::vector<std::string>{"checkout"}));
+}
+
+TEST(UiCompleteAlias, AProviderRegisteredForItsOwnNameWins) {
+	fixture f;
+	f.shell.named.regular = {{"g", "git"}};
+	f.providers.set_user("g",
+	                     [](void* call, void*) {
+		                     static_cast<provider_call*>(call)->sink->add("own");
+		                     return true;
+	                     },
+	                     nullptr);
+	EXPECT_EQ(fixture::texts(f.run("g o")), (std::vector<std::string>{"own"}));
+	f.providers.set_user("g", nullptr, nullptr);
+	EXPECT_EQ(fixture::texts(f.run("g checko")), (std::vector<std::string>{"checkout"}));
+}
+
+// ---------------------------------------------------------------------------
 // Descriptions reach the pager and the popup's rows
 // ---------------------------------------------------------------------------
 
@@ -714,6 +816,15 @@ TEST_F(LuaCompleteProvider, ATableIsTheDeclarativeForm) {
 	EXPECT_EQ(fixture::texts(f.run("mytask -v")), (std::vector<std::string>{"-v"}));
 	EXPECT_EQ(fixture::description_of(f.run("mytask t"), "test"), "run the tests");
 	EXPECT_EQ(fixture::texts(f.run("mydirs al")), (std::vector<std::string>{"alpha"}));
+}
+
+TEST_F(LuaCompleteProvider, AnAliasAsksTheProviderOfWhatItStandsFor) {
+	f.shell.named.regular = {{"d", "deploy --to prod"}};
+	ASSERT_TRUE(run(R"(lesh.complete.provider("deploy", function(ctx)
+		return { table.concat(ctx.words, "+") }
+	end))")) << lua.last_error();
+	EXPECT_EQ(fixture::texts(f.run("d ")), (std::vector<std::string>{"deploy+--to+prod+"}));
+	EXPECT_EQ(fixture::texts(f.run("d ")), fixture::texts(f.run("deploy --to prod ")));
 }
 
 TEST_F(LuaCompleteProvider, NilPassesAndTheHandleClosesIt) {

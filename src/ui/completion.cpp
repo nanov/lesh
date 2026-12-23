@@ -709,6 +709,25 @@ public:
 		line_context::words_before(at.tree, at.facts, *words);
 		if (words->size() == 0)
 			return false;
+		// AS IF THE ALIAS'S VALUE HAD BEEN TYPED (#456): `gc --am` asks what `git
+		// commit --am` would. Not where somebody registered a provider under the
+		// alias's own name, which is an answer to `gc` and to nothing else.
+		if (const syntax::alias_source* aliases =
+		        o._knowledge == nullptr ? nullptr : o._knowledge->aliases()) {
+			cursor_role role{};
+			if (lines.stands_for(at, *aliases, role, o._meant_words)
+			    && !o._providers->has_user((*words)[0])) {
+				if (role == cursor_role::command_name && _found.directory.empty()) {
+					// The alias ended in `;` or `|`: this word is the next command.
+					_want_commands = true;
+					_into.source = provider_source::core;
+					return true;
+				}
+				if (role != cursor_role::argument || o._meant_words.size() == 0)
+					return false;
+				words = &o._meant_words;
+			}
+		}
 		// THE TREE IS NOT READ PAST THIS POINT: a provider may be Lua, and Lua may
 		// ask for a completion of its own.
 		words->push(buffer.substr(at.facts.word.offset, cursor - at.facts.word.offset));
