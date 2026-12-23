@@ -993,6 +993,18 @@ void keymap_registry::install_defaults() {
 	bind_notation(*pager_map, "<C-h>", "pager_backspace");
 	bind_notation(*pager_map, "<BSKey>", "pager_backspace");
 
+	// --- pager_auto: the popup that opened by itself (#453) -------------------
+	//
+	// NOT OPAQUE, which is the whole difference. The user is typing a line and
+	// has asked for nothing, so Enter, Up, Right and every printable must mean
+	// what they mean with no popup on the screen. These four enter it or close
+	// it; entering swaps this layer for `pager` above.
+	keymap* auto_map = create(pager_auto);
+	bind_notation(*auto_map, "<Tab>", "pager_next");
+	bind_notation(*auto_map, "<S-Tab>", "pager_previous");
+	bind_notation(*auto_map, "<Down>", "pager_next_row");
+	bind_notation(*auto_map, "<Esc>", "popup_dismiss");
+
 	// --- picker: Ctrl-R's list (#251) -----------------------------------------
 	//
 	// THE PAGER'S SHAPE: opaque, with a default action that types. What it types

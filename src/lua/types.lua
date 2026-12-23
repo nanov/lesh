@@ -532,6 +532,7 @@ function lesh.lazy(spec) end
 ---@field case? "sensitive"|"insensitive"|"smart" How typed letters match names.
 ---@field fuzzy? boolean Fall back to names that contain the letters.
 ---@field menu? "select"|"below"|"cycle"|"list"|"popup" What an ambiguous Tab opens.
+---@field auto? boolean Open the popup by itself while a word is typed.
 ---@field colors? "ls"|"none"
 ---@field groups? boolean A header above each kind.
 ---@field dirs_first? boolean

@@ -678,6 +678,7 @@ TEST_F(LuaComplete, TheDefaultsAreFishsAndReadBack) {
 	                "assert(lesh.complete.fuzzy == true)\n"
 	                "assert(lesh.complete.menu == 'select')\n"
 	                "assert(lesh.complete.colors == 'ls')\n"
+	                "assert(lesh.complete.auto == false)\n"
 	                "assert(lesh.complete.groups == false)\n"
 	                "assert(lesh.complete.dirs_first == false)"))
 		<< lua.last_error();

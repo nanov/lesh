@@ -157,7 +157,7 @@ TEST(UiBind, ListsTheKeymapsItHas) {
 	const bind_run ran = run_bind({"bind", "-l"});
 	EXPECT_EQ(ran.status, 0);
 	EXPECT_EQ(ran.output,
-	          "emacs\nhistory\npager\npicker\nvi_command\nvi_find_char\nvi_insert\n"
+	          "emacs\nhistory\npager\npager_auto\npicker\nvi_command\nvi_find_char\nvi_insert\n"
 	          "vi_operator_pending\nvi_replace_char\nvi_visual\n");
 }
 

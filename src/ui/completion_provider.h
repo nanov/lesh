@@ -90,6 +90,8 @@ struct provider_request {
 	completion_context context = completion_context::argument;
 	// The shell's tables, or null with no shell attached.
 	const shell_knowledge* knowledge = nullptr;
+	// A pause in the typing asked (#453), and no key.
+	bool automatic = false;
 
 	[[nodiscard]] std::string_view word(std::size_t at) const noexcept {
 		return at < words.size() ? words[at] : std::string_view{};
@@ -150,6 +152,9 @@ public:
 	// word's directory, only its directories, the subdirectories of `base`
 	// (CDPATH) offered as names relative to it, and the command names.
 	virtual void files() = 0;
+	// This word is a key's to complete (#453): an automatic popup shows nothing
+	// for it, not even what another source has.
+	virtual void leave_to_key() = 0;
 	virtual void directories() = 0;
 	virtual void directories_in(std::string_view base) = 0;
 	virtual void commands() = 0;

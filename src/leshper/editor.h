@@ -68,6 +68,23 @@ void end_picker(state& current);
 // changing nothing, when the stack is empty or the buffer is not.
 bool restore_pushed_line(state& current);
 
+// THE POPUP THAT OPENS BY ITSELF (#453). Both are `step`'s and the pager doors',
+// and the host closes one when the setting went off between two keys.
+//
+// Where the word that ends at `at` begins: back to a blank or an operator byte
+// no backslash escapes. A byte scan and not a lex - it runs per typed key, and
+// the completer lexes the line before anything is shown.
+[[nodiscard]] std::size_t typed_word_start(std::string_view text, std::size_t at) noexcept;
+
+// The host's word that an automatic popup is on the screen and that every key
+// typed before it was has been read: from here Tab, Down and Escape are its.
+// `wants_its_keys` is whether one is still waiting for that.
+[[nodiscard]] bool automatic_popup_wants_its_keys(const state& current) noexcept;
+void give_automatic_popup_its_keys(state& current);
+
+// Drops an automatic popup and the layer it holds. Nothing otherwise.
+void close_automatic_popup(state& current);
+
 // One turn of the state machine (A-2).
 //
 // The whole editor is this function: an event goes in, the state is advanced in

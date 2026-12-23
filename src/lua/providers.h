@@ -54,6 +54,10 @@ struct complete_abi {
 	// 0 the files of the word's directory, 1 only its directories, 2 command
 	// names.
 	void (*want)(void* call, std::uint32_t what) = nullptr;
+	// Whether a pause in the typing asked, and no key (#453), and the answer
+	// that leaves this word to Tab: the automatic popup does not open on it.
+	bool (*automatic)(void* call) = nullptr;
+	void (*leave_to_key)(void* call) = nullptr;
 	// Registers a SPEC for `name` (#407): `hooks` resolve it and answer its
 	// escape hatches, with `userdata`. Removed as `set` removes.
 	void (*set_spec)(void* registry, std::string_view name, const spec::owner_hooks* hooks,

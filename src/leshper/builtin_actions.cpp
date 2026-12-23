@@ -593,7 +593,26 @@ int32_t just_entered_a_directory(lesh_editor* editor, int32_t* answer) {
 	return LESH_OK;
 }
 
+// A POPUP THAT OPENED BY ITSELF IS THE ONE THE KEY MEANS (#453): a completion key
+// enters it instead of asking again. True when it did; false when there is none,
+// or when the word it was for has moved on and nothing matches any more.
+bool enter_automatic_popup(lesh_editor* editor, const char* move, int32_t* status) {
+	int32_t stale = 0;
+	if (lesh_pager_auto_state(editor, &stale) != LESH_OK)
+		return false;
+	lesh_invocation none{};
+	if (stale != 0) {
+		(void)lesh_action_invoke(editor, "popup_open_automatically", &none);
+		if (lesh_pager_auto_state(editor, nullptr) != LESH_OK)
+			return false;
+	}
+	*status = lesh_action_invoke(editor, move, &none);
+	return true;
+}
+
 int32_t complete_word(lesh_editor* editor, const lesh_invocation*, void*) {
+	if (int32_t entered = LESH_OK; enter_automatic_popup(editor, "pager_next", &entered))
+		return entered;
 	uint32_t outcome = LESH_PAGER_NOTHING;
 	int32_t status = offer_completion(editor, &outcome);
 	if (status != LESH_OK)
@@ -623,6 +642,8 @@ int32_t complete_word(lesh_editor* editor, const lesh_invocation*, void*) {
 // on any key - `lesh.keymap.set("viins", "C-k", "complete_popup")` - while Tab
 // keeps the menu below. A Tab under `menu = "popup"` is the same popup.
 int32_t complete_popup(lesh_editor* editor, const lesh_invocation* how, void* data) {
+	if (int32_t entered = LESH_OK; enter_automatic_popup(editor, "pager_next", &entered))
+		return entered;
 	int32_t status = lesh_pager_force_menu(editor, LESH_PAGER_MENU_POPUP);
 	if (status != LESH_OK)
 		return status;
@@ -1182,6 +1203,8 @@ int32_t execute_autosuggestion(lesh_editor* editor, const lesh_invocation* how, 
 // `reverse-menu-complete`: with the menu open, the previous entry; without one,
 // a completion that opens the menu on its LAST entry, zsh's Shift-Tab.
 int32_t reverse_menu_complete(lesh_editor* editor, const lesh_invocation*, void*) {
+	if (int32_t entered = LESH_OK; enter_automatic_popup(editor, "pager_previous", &entered))
+		return entered;
 	int32_t open = 0;
 	if (lesh_pager_status(editor, &open, nullptr, nullptr) == LESH_OK && open != 0) {
 		const int32_t moved = lesh_pager_move(editor, -1, LESH_PAGER_BY_CANDIDATE);
