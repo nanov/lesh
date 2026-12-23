@@ -1,7 +1,9 @@
 #include "runtime/arithmetic.h"
 #include "substrate/unwind_canary.h"
 
+#include "leshtl/decimal.h"
 #include "leshtl/small_string.h"
+#include "leshtl/vector.h"
 #include "substrate/char_utils.h"
 #include "substrate/grapheme.h"
 #include "substrate/numeric.h"
@@ -364,6 +366,13 @@ struct assignment_token {
 thread_local char t_zsh_words[192];
 // The unset name a nested evaluation reported, outliving the text it read.
 thread_local char t_nested_unset[64];
+// The last answer an evaluation gave while math functions exist: see
+// note_math_value.
+thread_local arith_value t_last_value;
+// Evaluations open while math functions exist, one inside another through the
+// shell functions they call. zsh's MAX_MLEVEL, and what stops `f() { (( f() )) }`.
+thread_local int t_open_evaluations = 0;
+constexpr int kMaxEvaluations = 256;
 
 // One pass over the text: each operator is classified by switching on its first
 // byte, and the binary operators are parsed by PRECEDENCE CLIMBING - one loop
@@ -458,6 +467,14 @@ public:
 			}
 		}
 		if (_failed) [[unlikely]] {
+			// zsh's `name(args)` stops this pass at the `(`. The wide one
+			// reads it, and finds any other failure again.
+			if constexpr (!Wide) {
+				if (zsh()) {
+					undo();
+					return false;
+				}
+			}
 			failure(r);
 			return true;
 		}
@@ -887,6 +904,12 @@ private:
 		const char* const start = _p;
 		const char* const stop = name_end(start + 1);
 		const std::string_view name{start, static_cast<size_t>(stop - start)};
+		if constexpr (Wide) {
+			if (stop != _end && *stop == '(' && zsh()) [[unlikely]] {
+				_p = stop;
+				return conditional_tail(climb(call(name), 1));
+			}
+		}
 		if (stop - start == 3 && zsh()) [[unlikely]] {
 			// Inf and NaN are constants, so never assigned to: `NaN = 1` is
 			// zsh's "lvalue required", which the trailing `=` reports.
@@ -1191,6 +1214,10 @@ private:
 			const char* const stop = name_end(_p + 1);
 			const std::string_view name{_p, static_cast<size_t>(stop - _p)};
 			_p = stop;
+			if constexpr (Wide) {
+				if (stop != _end && *stop == '(' && zsh()) [[unlikely]]
+					return call(name);
+			}
 			if (name.size() == 3 && zsh()) [[unlikely]] {
 				V constant;
 				if (named_constant(name, constant))
@@ -1262,6 +1289,105 @@ private:
 		}
 		operand_failure();
 		return {};
+	}
+
+	// zsh's `name(args)` (#444), `_p` on the `(`: a function `functions -M`
+	// named. The arguments are expressions, evaluated here and handed over as
+	// text; `-s` hands over the text itself. A name nothing defines is an error
+	// only where the call would have been made.
+	[[gnu::cold, gnu::noinline]] V call(std::string_view name) noexcept {
+		const char* const open = _p;
+		int parentheses = 0;
+		for (; _p != _end; ++_p) {
+			if (*_p == '(')
+				++parentheses;
+			else if (*_p == ')' && --parentheses == 0)
+				break;
+		}
+		if (_p == _end) {
+			fail_words("expected ')'", "bad math expression: ')' expected");
+			return {};
+		}
+		const std::string_view inside{open + 1, static_cast<size_t>(_p - open - 1)};
+		++_p;
+		const std::string_view whole{name.data(), static_cast<size_t>(_p - name.data())};
+		if (!_live || _failed)
+			return {};
+		const math_function* const found = _vars.find_math_function(name);
+		if (found == nullptr) {
+			fail_call("unknown function", name);
+			return {};
+		}
+		// A copy: an argument may itself call a function that redefines it.
+		const math_function f = *found;
+		tl::vector<tl::small_string> args;
+		if (f.string) {
+			args.emplace_back(inside);
+		} else {
+			evaluator each{inside, _vars, _mode, _depth, _recursion};
+			each.arguments(args);
+			if (!each._unset_name.empty() && _unset_name.empty())
+				_unset_name = each._unset_name;
+			if (each._failed) {
+				_refused = _refused || each._refused;
+				fail_words(each._error, each._zsh_error);
+				return {};
+			}
+		}
+		const auto count = static_cast<int>(args.size());
+		if (count < f.min || (f.max >= 0 && count > f.max)) {
+			fail_call("wrong number of arguments", whole);
+			return {};
+		}
+		switch (_vars.call_math_function(f, args)) {
+			case math_call_end::ok: break;
+			case math_call_end::left:
+				_refused = true;
+				fail("the shell is leaving");
+				return {};
+			case math_call_end::no_shell_function:
+				fail_call("no such function",
+				          f.shell_function.empty() ? name : f.shell_function.view());
+				return {};
+		}
+		const V value = t_last_value;
+		// What a call answers is a value, not a variable.
+		skip_blanks();
+		const char c = peek();
+		if (classify_assignment(_p, _end).length != 0 || ((c == '+' || c == '-') && peek(1) == c))
+			fail_call("not an identifier", whole);
+		return value;
+	}
+
+	// The whole text as call()'s arguments, as `$(( ))` would print each one.
+	void arguments(tl::vector<tl::small_string>& out) noexcept {
+		skip_blanks();
+		while (_p != _end) {
+			const V value = parse_assignment();
+			if (_failed)
+				return;
+			t_last_value = value;
+			if (value.is_float) {
+				char text[64];
+				out.emplace_back(std::string_view{text, format_float(value.d, 0, 0, text, sizeof text)});
+			} else {
+				out.emplace_back(tl::decimal{value.i});
+			}
+			if (!take(','))
+				break;
+			skip_blanks();
+		}
+		if (_p != _end)
+			trailing_failure();
+	}
+
+	// zsh's `unknown function: f` and its like.
+	void fail_call(const char* why, std::string_view what) noexcept {
+		if (_failed)
+			return;
+		std::snprintf(t_zsh_words, sizeof t_zsh_words, "%s: %.*s", why,
+		              static_cast<int>(what.size()), what.data());
+		fail_words(t_zsh_words, t_zsh_words);
 	}
 
 	// `name[index]` as an operand, `_p` on the `[`.
@@ -1708,12 +1834,50 @@ namespace {
                                   arithmetic_format* format) noexcept {
 	return evaluator<false>{expression, vars, mode}.run(out, format);
 }
+
+// While math functions exist: the same two passes, on a copy of the text when a
+// function may run - the text can be a variable's own value, and the function
+// may assign to it - with the answer recorded for the function this evaluation
+// may itself be in.
+[[gnu::cold, gnu::noinline]] void evaluate_with_calls(std::string_view expression,
+                                                      arithmetic_variables& vars, uint8_t mode,
+                                                      arithmetic_result& out,
+                                                      arithmetic_format* format) noexcept {
+	if (t_open_evaluations >= kMaxEvaluations) {
+		std::snprintf(t_zsh_words, sizeof t_zsh_words, "math recursion limit exceeded: %.*s",
+		              static_cast<int>(std::min<size_t>(expression.size(), 100)), expression.data());
+		out.ok = false;
+		out.error = out.zsh_error = t_zsh_words;
+		return;
+	}
+	arithmetic_format own;
+	arithmetic_format* const form = format != nullptr ? format : &own;
+	++t_open_evaluations;
+	if ((mode & arith_force_float) != 0 || !run_narrow(expression, vars, mode, out, form)) {
+		const tl::small_string text{expression};
+		(void)run_wide(text.view(), vars, mode, out, form);
+		if (!out.unset_name.empty()) {
+			const size_t n = std::min(out.unset_name.size(), sizeof t_nested_unset);
+			std::memmove(t_nested_unset, out.unset_name.data(), n);
+			out.unset_name = std::string_view{t_nested_unset, n};
+		}
+	}
+	--t_open_evaluations;
+	if (out.ok)
+		t_last_value = out.formatted && form->is_float ? arith_value::real(form->real)
+		                                               : arith_value{out.value};
+}
 } // namespace
+
+void note_math_value(int64_t value) noexcept { t_last_value = arith_value{value}; }
 
 void evaluate_into(std::string_view expression, arithmetic_variables& vars, uint8_t mode,
                    arithmetic_result& out, arithmetic_format* format) noexcept {
-	if ((mode & arith_force_float) != 0) [[unlikely]] {
-		(void)run_wide(expression, vars, mode, out, format);
+	if ((mode & (arith_force_float | arith_calls)) != 0) [[unlikely]] {
+		if ((mode & arith_calls) != 0)
+			evaluate_with_calls(expression, vars, mode, out, format);
+		else
+			(void)run_wide(expression, vars, mode, out, format);
 		return;
 	}
 	if (!run_narrow(expression, vars, mode, out, format)) [[unlikely]]

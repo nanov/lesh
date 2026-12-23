@@ -302,8 +302,9 @@ size_t nested_expansion_end(std::string_view text, size_t at) noexcept {
 // A bare parenthesis does NOT hide a colon, which is zsh's rule and not bash's:
 // `${x:(1?2:3)}` is an error in zsh 5.9 and `cdef` in bash 5.3. The nested
 // expansion is the spelling both accept, `${x:$((1?2:3))}`. Nor does a bracket
-// hide a slash, in either shell: `${x/[/]/X}` is the pattern `[`.
-size_t unnested(std::string_view text, char separator) noexcept {
+// hide a slash, in either shell: `${x/[/]/X}` is the pattern `[`. A subscript's
+// comma it does hide (`parentheses`): `$a[1,f(1,4)]` is a range (#444).
+size_t unnested(std::string_view text, char separator, bool parentheses = false) noexcept {
 	size_t depth = 0;
 	for (size_t i = 0; i < text.size(); ++i) {
 		const char c = text[i];
@@ -317,7 +318,7 @@ size_t unnested(std::string_view text, char separator) noexcept {
 		           (text[i + 1] == '{' || text[i + 1] == '(')) {
 			++depth;
 			++i;
-		} else if (depth > 0 && (c == '{' || c == '(')) {
+		} else if ((depth > 0 && (c == '{' || c == '(')) || (parentheses && c == '(')) {
 			++depth;
 		} else if (depth > 0 && (c == '}' || c == ')')) {
 			--depth;
@@ -734,6 +735,8 @@ void expander::append_split(std::string_view bytes,
 void expander::append_unquoted(std::string_view value, expand_context ctx, bool split,
                                tl::arena_array<std::string_view>& out) noexcept {
 	if (_options.on(zsh_opt::opt::globsubst)) {
+		if (!value.empty() && value[0] == '~' && _current->empty()) [[unlikely]]
+			value = append_value_tilde(value, ctx);
 		if (has_pattern_characters(value))
 			_field_globbable = true;
 		if (split)
@@ -746,6 +749,22 @@ void expander::append_unquoted(std::string_view value, expand_context ctx, bool 
 		append_split<true>(value, out);
 	else if (!value.empty())
 		append_quoted(value, ctx);
+}
+
+// zsh's globsubst reads a tilde at the start of a word in a value too, as
+// `${~x}` (#444): x='~a/b' is a/b under the directory a names. Not in the
+// POSIX and bash presets, whose globsubst is only pathname expansion. The value
+// after the prefix comes back, or all of it when the prefix names nothing.
+[[gnu::cold, gnu::noinline]] std::string_view
+expander::append_value_tilde(std::string_view value, expand_context ctx) noexcept {
+	if (!modifiers_on())
+		return value;
+	const size_t end = std::min(value.find('/'), value.size());
+	std::string_view home = _params.home_directory();
+	if (end > 1 && !_params.home_directory_of(value.substr(1, end - 1), home))
+		return value;
+	append_quoted(home, ctx);
+	return value.substr(end);
 }
 
 // Bytes a pattern matcher must read as DATA. Escaping rather than removing the
@@ -807,6 +826,9 @@ void expander::append_value(std::string_view bytes, expand_context ctx) noexcept
 	// ordinary word's, so the day quoted bytes started escaping into a pattern
 	// form beside the field (#210) an unquoted value would have escaped into it
 	// too - and `x='*'; echo $x` would have stopped globbing.
+	if (!bytes.empty() && bytes[0] == '~' && _current->empty() &&
+	    _options.on(zsh_opt::opt::globsubst)) [[unlikely]]
+		bytes = append_value_tilde(bytes, ctx);
 	append(bytes);
 }
 
@@ -1678,7 +1700,7 @@ expansion_status expander::read_subscript_side(std::string_view text, subscript_
 				operand, f->exact ? search_text::string : search_text::pattern, false, f->pattern);
 		}
 	}
-	end = unnested(text, ',');
+	end = unnested(text, ',', true);
 	const expansion_status s = evaluate_arithmetic(text.substr(0, end), value);
 	if (end == std::string_view::npos)
 		end = text.size();
@@ -2208,7 +2230,7 @@ std::string_view expander::hash_key(std::string_view interior, bool double_quote
 
 expansion_status expander::evaluate_subscript(std::string_view interior, int64_t& first,
                                               int64_t& last, bool& range) noexcept {
-	const size_t comma = unnested(interior, ',');
+	const size_t comma = unnested(interior, ',', true);
 	range = comma != std::string_view::npos;
 	expansion_status s = evaluate_arithmetic(interior.substr(0, comma), first);
 	if (s == expansion_status::ok && range)
@@ -2849,8 +2871,10 @@ expansion_status expander::evaluate_arithmetic(std::string_view text, arithmetic
 		// assignment error rather than a malformed expression, and POSIX makes it
 		// fatal to a non-interactive shell. shell_state has already named the
 		// variable, the way dash does, so there is nothing to add here.
+		// So is a math function the shell is leaving from (#444), reported there.
 		if (r.assignment_refused) {
 			_fatal_error = true;
+			_zsh_error = _options.on(zsh_opt::opt::zshdiagnostics);
 			return expansion_status::expansion_error;
 		}
 		// EVERY other refusal is an expansion error too, and this is the line #39
@@ -5688,10 +5712,11 @@ operated:
 	if (f.directories) {
 		const std::string_view home = _params.home_directory();
 		rewrite([&](std::string_view w, tl::arena_array<char>& b) {
-			if (!home.empty() && home != "/" && w.starts_with(home) &&
-			    (w.size() == home.size() || w[home.size()] == '/')) {
+			const directory_base base = _params.directory_base_of(w, home);
+			if (under_directory(w, base.path)) {
 				b.push('~');
-				w.remove_prefix(home.size());
+				copy_bytes(b.extend(base.name.size()), base.name.data(), base.name.size());
+				w.remove_prefix(base.path.size());
 			}
 			copy_bytes(b.extend(w.size()), w.data(), w.size());
 		});
@@ -7620,6 +7645,9 @@ bool expander::expand_bare_variable(std::string_view text, bool one_value,
 		const bool split = _options.on(zsh_opt::opt::shwordsplit);
 		const bool glob = _glob_enabled && _options.on(zsh_opt::opt::globsubst);
 		if (split || glob) {
+			// zsh's `$x` holding `~name` (append_value_tilde).
+			if (glob && !v.scalar.empty() && v.scalar[0] == '~')
+				return false;
 			const std::string_view ifs = split ? _params.ifs() : std::string_view{};
 			for (const char c : v.scalar)
 				if ((glob && (c == '*' || c == '?' || c == '[')) || is_ifs(c, ifs))

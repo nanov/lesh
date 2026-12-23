@@ -2288,6 +2288,7 @@ int tree_walking_executor::leave_layer(const layer_entry& entry, int status) {
 		_exit_requested = false;
 		_exit_called = false;
 		_aborting = false;
+		_exit_from_math = -1;
 		_no_match = false;
 		if (_flow != control_flow::interrupted) {
 			_flow = control_flow::normal;
@@ -2714,6 +2715,52 @@ bool tree_walking_executor::run_hook(shell_state::hook_function which,
 		return true;
 	_state.set_last_status(status_before);
 	return false;
+}
+
+// A user math function's call (#444): the shell function with the arguments the
+// evaluator made, in this process, under the expansion that asked for it. Its
+// status is nobody's, and what its commands leave in the executor and in `$?`
+// and $pipestatus is put back, as a hook's is: the command being expanded has
+// its own.
+[[gnu::cold, gnu::noinline]] math_call_end tree_walking_executor::run_math_function(
+	const math_function& f, std::span<const tl::small_string> args) {
+	const shell_state::function_definition* const found =
+		_state.lookup_function(f.shell_function.empty() ? f.name.view() : f.shell_function.view());
+	if (found == nullptr)
+		return math_call_end::no_shell_function;
+	const shell_state::function_definition target = *found;
+	// The call copies its positional parameters, so nothing writes to these.
+	tl::arena_array<char*> argv{_pool, args.size() + 2};
+	argv.push(const_cast<char*>(f.name.c_str()));
+	for (const tl::small_string& arg : args)
+		argv.push(const_cast<char*>(arg.c_str()));
+	argv.push(nullptr);
+
+	const int status_before = _state.last_status();
+	const shell_state::status_hold statuses{_state};
+	const shell_state::command_origin caller = _state.command_origin_now();
+	const auto tested = _status_tested;
+	const auto substitutions = _substitutions;
+	const bool expansion_error = _expansion_error;
+	const bool no_match = _no_match;
+	const bool saw_extended = _saw_extended_assignment;
+	int status = 0;
+	(void)try_run_function(*target.tree, argv, status, &target);
+	_status_tested = tested;
+	_substitutions = substitutions;
+	_expansion_error = expansion_error;
+	_no_match = no_match;
+	_saw_extended_assignment = saw_extended;
+	if (target.last_reference())
+		_state.forget_source(target.tree->source());
+	_state.restore_command_origin(caller);
+	if (_exit_requested || _flow == control_flow::interrupted) {
+		if (_exit_requested && !_aborting)
+			_exit_from_math = _state.last_status();
+		return math_call_end::left;
+	}
+	_state.set_last_status(status_before);
+	return math_call_end::ok;
 }
 
 int tree_walking_executor::call_hook_function(std::string_view name,
@@ -3147,6 +3194,8 @@ int tree_walking_executor::run_command_list(const tree& t, node_index list,
 		// The status is re-read rather than kept: when a TRAP BODY exited, the
 		// status the shell leaves with is the body's and not this command's.
 		if (_exit_requested) {
+			if (_exit_from_math >= 0)
+				_state.set_last_status(_exit_from_math);
 			status = _state.last_status();
 			break;
 		}
@@ -7758,6 +7807,9 @@ bool tree_walking_executor::expand_prefix(const tl::arena_array<std::string_view
 // flag plus `_aborting`, which run_eval_builtin, run_dot_script and run_input
 // read to stop it (contain_abort). The success path pays nothing.
 [[gnu::cold]] int tree_walking_executor::abort_to_eval() {
+	// Already on the way out from inside a math function: no abort, an exit.
+	if (_exit_from_math >= 0 && _exit_requested)
+		return _exit_from_math;
 	_exit_requested = true;
 	_aborting = true;
 	_state.set_last_status(1);
@@ -9100,6 +9152,7 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 			} else {
 				_exit_requested = true;
 				_exit_called = true;
+				_exit_from_math = -1;
 			}
 		} else if ((result.flow == control_flow::break_loop ||
 		            result.flow == control_flow::continue_loop) &&
@@ -10674,6 +10727,44 @@ bool tree_walking_executor::capture_without_fork(const tree& inner, tl::arena_ar
 	return capture_by_spawn(argv, assignments, blocks, inner, command, out);
 }
 
+namespace {
+
+// Whether printf's operands may be evaluated here and change nothing. A
+// numeric conversion evaluates its operand in zsh's reading, so `printf %d
+// 'y=5'` assigns and `printf %d 'f()'` calls a math function (#444), and a
+// name whose value is not a number is an expression of its own. Any operand of
+// a numeric format is asked, whichever conversion takes it.
+bool printf_evaluates_nothing(const shell_state& state, char* const* argv) {
+	if (!state.opts().on(zsh_opt::opt::zsharithmetic) || argv[1] == nullptr)
+		return true;
+	bool numeric = false;
+	for (const char* p = argv[1]; *p != '\0' && !numeric; ++p) {
+		if (*p != '%')
+			continue;
+		p += 1 + std::strspn(p + 1, "-+ #0123456789.'");
+		if (*p == '\0')
+			break;
+		numeric = std::strchr("sbqn%", *p) == nullptr;
+	}
+	for (size_t i = 2; numeric && argv[i] != nullptr; ++i) {
+		const std::string_view operand{argv[i]};
+		if (operand.find_first_not_of("0123456789.+-") == std::string_view::npos &&
+		    operand.find("++") == std::string_view::npos &&
+		    operand.find("--") == std::string_view::npos)
+			continue;
+		std::string_view value;
+		for (const char c : operand)
+			if (!string_utils::is_valid_var_name_non_first_char(static_cast<unsigned char>(c)))
+				return false;
+		if (state.lookup(operand, value) &&
+		    value.find_first_not_of("0123456789.") != std::string_view::npos)
+			return false;
+	}
+	return true;
+}
+
+} // namespace
+
 // The builtins a `$( )` may run in the shell itself (#291): each reads the
 // shell's state and changes none of it, and writes its output through
 // output_sink. What the subshell would have seen differently is refused per
@@ -10686,7 +10777,7 @@ bool tree_walking_executor::builtin_fits_capture(char* const* argv) const {
 	    name == "false" || name == ":")
 		return true;
 	if (name == "printf")
-		return argv[1] == nullptr || argv[1][0] != '-';
+		return argv[1] == nullptr || (argv[1][0] != '-' && printf_evaluates_nothing(_state, argv));
 	if (name != "test" && name != "[")
 		return false;
 	std::string_view pwd;
@@ -11466,7 +11557,8 @@ bool tree_walking_executor::builtin_fits_layer(const builtin_lookup& builtin,
 	    name == "local" || name == "typeset" || name == "declare" || name == "integer" ||
 	    name == "float" || name == "cd" || name == "pushd" || name == "popd" || name == "dirs" ||
 	    name == "getopts" || name == "unfunction" || name == "setopt" || name == "unsetopt" ||
-	    name == "whence" || name == "which" || name == "unalias")
+	    name == "whence" || name == "which" || name == "unalias" ||
+	    name == "unhash")
 		return true;
 	// Every form of these either lists on fd 1 or makes a change the layer
 	// saves: aliases (global or not), the command table, the mask, the
@@ -11569,6 +11661,8 @@ bool tree_walking_executor::builtin_fits_layer(const builtin_lookup& builtin,
 		return true;
 	}
 	if (name == "hash") {
+		if (hash_names_directories(_state, argv))
+			return true;
 		if (argv[1] == nullptr)
 			return false;
 		for (char* const* a = argv + 1; *a != nullptr; ++a)

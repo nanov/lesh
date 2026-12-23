@@ -1,8 +1,11 @@
 #pragma once
 
 #include "leshtl/heap.h"
+#include "leshtl/small_string.h"
+#include "runtime/zsh_tables.h"
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string_view>
 
 namespace lesh::runtime {
@@ -41,6 +44,10 @@ enum arithmetic_mode : uint8_t {
 	// `$(( ))` and `(( ))` with nothing in them are zero under arith_zsh, as in
 	// zsh; a subscript or any other operand that is blank stays an error.
 	arith_blank_zero = 1u << 5,
+	// `functions -M` has named a math function (#444), so `name(args)` may run
+	// shell code: evaluate_into keeps the text it reads and records each answer
+	// for the function's own. Without the bit every call is an unknown one.
+	arith_calls = 1u << 6,
 };
 
 // ONE ARITHMETIC VALUE: an integer or, under zsh's reading, a double. Sixteen
@@ -174,8 +181,20 @@ public:
 	}
 	// One write_integer undone.
 	virtual void restore_integer(const arith_undo& undo) { (void)undo; }
+	// zsh's `name(args)` (#444). The entry is good until shell code runs.
+	[[nodiscard]] virtual const math_function* find_math_function(
+		std::string_view name) const noexcept {
+		(void)name;
+		return nullptr;
+	}
+	[[nodiscard]] virtual math_call_end call_math_function(const math_function& f,
+	                                                       std::span<const tl::small_string> args) {
+		(void)f;
+		(void)args;
+		return math_call_end::no_shell_function;
+	}
 	// The mode bits that come from zsh options lesh RECORDS rather than reads
-	// from its option word - forcefloat and cbases - kept current by the table
+	// from its option word - forcefloat and cbases - and arith_calls, kept current by the table
 	// that owns them, so a reader takes them with one load and no call.
 	[[nodiscard]] uint8_t recorded_mode() const noexcept { return _recorded_mode; }
 
@@ -188,7 +207,7 @@ struct arithmetic_result {
 	int64_t value = 0;
 	bool ok = true;
 	// True when the expression tried to ASSIGN to a variable that refused the
-	// write. Separate from `error` because the caller acts on it differently: a
+	// write, or called a math function the shell is leaving from. Separate from `error` because the caller acts on it differently: a
 	// malformed expression is a bad expansion, while a refused assignment is a
 	// variable assignment error POSIX makes fatal to a non-interactive shell.
 	bool assignment_refused = false;
@@ -250,6 +269,11 @@ struct arithmetic_format {
 // one such an answer is its integer part.
 void evaluate_into(std::string_view expression, arithmetic_variables& vars, uint8_t mode,
                    arithmetic_result& out, arithmetic_format* format = nullptr) noexcept;
+
+// What a math function answers (#444): the last expression evaluated, `return`'s
+// operand among them - which `return N` tells here, having no expression to
+// evaluate. Kept only while the mode has arith_calls.
+void note_math_value(int64_t value) noexcept;
 
 // What `$(( ))` substitutes for a result that is floating point or asked for
 // an output base; an integer with neither is the caller's to_chars.

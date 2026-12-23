@@ -431,10 +431,13 @@ int print_slow(shell_state& state, const print_opts& o, char** args, output_sink
 				word = expanded.view();
 			}
 			starts.push_back(text.size());
-			if (!home.empty() && home != "/" && word.starts_with(home) &&
-			    (word.size() == home.size() || word[home.size()] == '/')) {
-				text.push_back('~');
-				word.remove_prefix(home.size());
+			if (o.directories) {
+				const directory_base base = state.directory_base_of(word, home);
+				if (under_directory(word, base.path)) {
+					text.push_back('~');
+					text.append(base.name);
+					word.remove_prefix(base.path.size());
+				}
 			}
 			text.append(word);
 			text.push_back('\0');

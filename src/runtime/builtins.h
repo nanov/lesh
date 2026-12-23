@@ -216,7 +216,7 @@ struct builtin_descriptor {
 // `getopts` is regular and not special: POSIX 2.14 lists it nowhere in the
 // special set, so its failure must not exit a non-interactive shell - `getopts`
 // with too few operands has to report and carry on, the way dash does.
-constexpr std::array<builtin_descriptor, 62> kBuiltinRegistry = {{
+constexpr std::array<builtin_descriptor, 63> kBuiltinRegistry = {{
 	// POSIX XCU 2.14, the special builtins. The list is closed and the membership
 	// matters: a failure in one of these exits a non-interactive shell, and
 	// assignments preceding one persist.
@@ -296,7 +296,7 @@ constexpr std::array<builtin_descriptor, 62> kBuiltinRegistry = {{
 	// file mode creation mask, its resource limits - and a wrapper in a child
 	// does nothing, which is the defect #274 was opened for.
 	{"hash", builtin_kind::regular, builtin_home::table, builtin_report::name,
-	 "hash [-lr] [-p pathname] [-dt] [name...]"},
+	 "hash [-lr] [-p pathname] [-dt] [name...] | hash -d[Lmrv] [name[=dir]...]"},
 	{"help", builtin_kind::regular, builtin_home::table, builtin_report::name,
 	 "help [name...]"},
 	{"getopts", builtin_kind::regular, builtin_home::table, builtin_report::name,
@@ -342,6 +342,10 @@ constexpr std::array<builtin_descriptor, 62> kBuiltinRegistry = {{
 	// an error, as zsh reports it.
 	{"unfunction", builtin_kind::regular, builtin_home::table, builtin_report::name,
 	 "unfunction name..."},
+	// zsh's `unhash` (#444): out of the command hash, the named directories, the
+	// functions or the aliases.
+	{"unhash", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "unhash [-adfm] name..."},
 	// zsh's and bash's `builtin name args`: the executor strips it when `name`
 	// is a builtin, so the handler is reached only to refuse a name that is not.
 	{"builtin", builtin_kind::regular, builtin_home::table, builtin_report::name,
@@ -365,7 +369,8 @@ constexpr std::array<builtin_descriptor, 62> kBuiltinRegistry = {{
 	// shell's functions. (`/usr/bin/which` exists and is shadowed on purpose,
 	// as zsh shadows it.)
 	{"functions", builtin_kind::regular, builtin_home::executor, builtin_report::name,
-	 "functions [{+|-}tTuUkzm] [-x num] [name...] | functions -c old new"},
+	 "functions [{+|-}tTuUkzm] [-x num] [name...] | functions -c old new"
+	 " | functions {+|-}M[sm] [name [min [max [function]]]]"},
 	{"whence", builtin_kind::regular, builtin_home::table, builtin_report::name,
 	 "whence [-vcwfpamsS] [-x num] name..."},
 	{"which", builtin_kind::regular, builtin_home::table, builtin_report::name,
@@ -868,6 +873,15 @@ using source_runner = int (*)(void* self, std::string_view source);
 // `typeset -f`/`+f`, `declare -f`/`-F`: builtin_typeset hands an option list
 // with an `f` or `F` in it here.
 builtin_result typeset_functions(shell_state& state, char** argv);
+// zsh's named directories (#444), named_directories.cpp. `hash` with a `-d`
+// among its options is hash_directories in a preset that has them; bash's
+// `hash -d name` forgets a command.
+[[nodiscard]] bool hash_names_directories(const shell_state& state, char* const* argv) noexcept;
+builtin_result hash_directories(shell_state& state, char** argv);
+builtin_result builtin_unhash(shell_state& state, char** argv);
+// `functions -M` and `+M` (#444), math_functions.cpp: `string` is `-s`, `match`
+// `-m`. The status.
+int math_functions(shell_state& state, char** operands, bool remove, bool string, bool match);
 // zsh's `whence` and `which`.
 builtin_result builtin_whence(shell_state& state, char** argv);
 // `name () { ... }` for `name`'s definition, appended; nothing when there is
