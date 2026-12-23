@@ -734,6 +734,8 @@ void expander::append_split(std::string_view bytes,
 void expander::append_unquoted(std::string_view value, expand_context ctx, bool split,
                                tl::arena_array<std::string_view>& out) noexcept {
 	if (_options.on(zsh_opt::opt::globsubst)) {
+		if (!value.empty() && value[0] == '~' && _current->empty()) [[unlikely]]
+			value = append_value_tilde(value, ctx);
 		if (has_pattern_characters(value))
 			_field_globbable = true;
 		if (split)
@@ -746,6 +748,22 @@ void expander::append_unquoted(std::string_view value, expand_context ctx, bool 
 		append_split<true>(value, out);
 	else if (!value.empty())
 		append_quoted(value, ctx);
+}
+
+// zsh's globsubst reads a tilde at the start of a word in a value too, as
+// `${~x}` (#444): x='~a/b' is a/b under the directory a names. Not in the
+// POSIX and bash presets, whose globsubst is only pathname expansion. The value
+// after the prefix comes back, or all of it when the prefix names nothing.
+[[gnu::cold, gnu::noinline]] std::string_view
+expander::append_value_tilde(std::string_view value, expand_context ctx) noexcept {
+	if (!modifiers_on())
+		return value;
+	const size_t end = std::min(value.find('/'), value.size());
+	std::string_view home = _params.home_directory();
+	if (end > 1 && !_params.home_directory_of(value.substr(1, end - 1), home))
+		return value;
+	append_quoted(home, ctx);
+	return value.substr(end);
 }
 
 // Bytes a pattern matcher must read as DATA. Escaping rather than removing the
@@ -807,6 +825,9 @@ void expander::append_value(std::string_view bytes, expand_context ctx) noexcept
 	// ordinary word's, so the day quoted bytes started escaping into a pattern
 	// form beside the field (#210) an unquoted value would have escaped into it
 	// too - and `x='*'; echo $x` would have stopped globbing.
+	if (!bytes.empty() && bytes[0] == '~' && _current->empty() &&
+	    _options.on(zsh_opt::opt::globsubst)) [[unlikely]]
+		bytes = append_value_tilde(bytes, ctx);
 	append(bytes);
 }
 
@@ -5688,10 +5709,11 @@ operated:
 	if (f.directories) {
 		const std::string_view home = _params.home_directory();
 		rewrite([&](std::string_view w, tl::arena_array<char>& b) {
-			if (!home.empty() && home != "/" && w.starts_with(home) &&
-			    (w.size() == home.size() || w[home.size()] == '/')) {
+			const directory_base base = _params.directory_base_of(w, home);
+			if (under_directory(w, base.path)) {
 				b.push('~');
-				w.remove_prefix(home.size());
+				copy_bytes(b.extend(base.name.size()), base.name.data(), base.name.size());
+				w.remove_prefix(base.path.size());
 			}
 			copy_bytes(b.extend(w.size()), w.data(), w.size());
 		});
@@ -7620,6 +7642,9 @@ bool expander::expand_bare_variable(std::string_view text, bool one_value,
 		const bool split = _options.on(zsh_opt::opt::shwordsplit);
 		const bool glob = _glob_enabled && _options.on(zsh_opt::opt::globsubst);
 		if (split || glob) {
+			// zsh's `$x` holding `~name` (append_value_tilde).
+			if (glob && !v.scalar.empty() && v.scalar[0] == '~')
+				return false;
 			const std::string_view ifs = split ? _params.ifs() : std::string_view{};
 			for (const char c : v.scalar)
 				if ((glob && (c == '*' || c == '?' || c == '[')) || is_ifs(c, ifs))

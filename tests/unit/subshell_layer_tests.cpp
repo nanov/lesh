@@ -730,6 +730,19 @@ TEST_F(SubshellLayerEquivalence, StateComesBack) {
 	          "2 / t 1\n1 3 p unset unset\nhome\n");
 }
 
+// #444: named directories, also where the outer shell had none, where a nested
+// body changes them again, and where the body forks half way.
+TEST_F(SubshellLayerEquivalence, NamedDirectoriesComeBack) {
+	EXPECT_EQ(run("x=$(hash -d a=/x; echo ~a); echo \"$x [$(hash -d)]\"\n"
+	              "hash -d a=/1\n"
+	              "x=$(hash -d a=/2 b=/3; y=$(unhash -d a; hash -d); echo \"$y\" ~a ~b); echo \"$x\"\n"
+	              "x=$(hash -rd; hash -d c=/c; /bin/echo ~c; hash -d); echo \"$x\"\n"
+	              "x=$(hash -d a=/4; exit 3); echo $? ~a\n"
+	              "hash -d; (unhash -d a; hash -d); hash -d\n")
+	              .out,
+	          "/x []\nb=/3 /2 /3\n/c\nc=/c\n3 /1\na=/1\na=/1\n");
+}
+
 TEST_F(SubshellLayerEquivalence, StatusExitAndErrexit) {
 	EXPECT_EQ(run("x=$(echo a; exit 3; echo b); echo \"[$x] $?\"\n"
 	              "x=$(exit 300); echo $?\n"

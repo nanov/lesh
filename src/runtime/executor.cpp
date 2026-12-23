@@ -11466,7 +11466,8 @@ bool tree_walking_executor::builtin_fits_layer(const builtin_lookup& builtin,
 	    name == "local" || name == "typeset" || name == "declare" || name == "integer" ||
 	    name == "float" || name == "cd" || name == "pushd" || name == "popd" || name == "dirs" ||
 	    name == "getopts" || name == "unfunction" || name == "setopt" || name == "unsetopt" ||
-	    name == "whence" || name == "which" || name == "unalias")
+	    name == "whence" || name == "which" || name == "unalias" ||
+	    name == "unhash")
 		return true;
 	// Every form of these either lists on fd 1 or makes a change the layer
 	// saves: aliases (global or not), the command table, the mask, the
@@ -11569,6 +11570,8 @@ bool tree_walking_executor::builtin_fits_layer(const builtin_lookup& builtin,
 		return true;
 	}
 	if (name == "hash") {
+		if (hash_names_directories(_state, argv))
+			return true;
 		if (argv[1] == nullptr)
 			return false;
 		for (char* const* a = argv + 1; *a != nullptr; ++a)

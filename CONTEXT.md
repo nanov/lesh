@@ -1001,6 +1001,14 @@ one's kinds stale.
 _Avoid_: "rehash" as a user-facing step - nothing here needs one; a cached
 listing of a directory no watch covers.
 
+**Named directory** _[curated]_:
+What `hash -d name=path` gives a name (#444, `src/runtime/zsh_tables.h`): `~name`
+in a word is the path, and `%~`, `dirs` and `print -D` write the path as `~name`.
+It is looked up before a user of the same name; a scalar parameter holding an
+absolute path counts as one without being listed. The sh and bash presets have
+none, and bash's `hash -d` forgets a command instead.
+_Avoid_: bookmark, directory alias.
+
 **Command hash table** _[lesh]_:
 `runtime::command_hash` (`src/runtime/command_hash.h`, #254): where `$PATH` found
 each external command the shell ran, kept on `shell_state` in every shell mode.

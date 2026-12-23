@@ -13,6 +13,8 @@
 #include "runtime/command_hash.h"
 #include "temp_path.h"
 
+#include "runtime/shell_state.h"
+
 #include <gtest/gtest.h>
 
 #include <cstdio>
@@ -291,10 +293,42 @@ TEST_F(UtilityHash, BuiltinsFunctionsAndPathsAreNotRememberedAndNotErrors) {
 	EXPECT_EQ(r.out, "0\nhash: hash table empty\n");
 }
 
+// bash's `-d`; in the lesh and zsh presets it is a named directory (#444).
 TEST_F(UtilityHash, DashRAndDashDForget) {
-	const outcome r = run("cat </dev/null; sed q </dev/null; hash -d cat; hash -t cat; echo $?; "
+	const outcome r = run("emulate bash; cat </dev/null; sed q </dev/null; hash -d cat; hash -t cat; echo $?; "
 	                      "hash -r; hash; hash -d sed; echo $?");
 	EXPECT_EQ(r.out, "1\nhash: hash table empty\n1\n");
+}
+
+// #444: neither dash nor bash has them, and a name given before the `emulate`
+// is not read after it.
+TEST_F(UtilityHash, TheShAndBashPresetsHaveNoNamedDirectories) {
+	for (const char* shell : {"sh", "bash"}) {
+		const outcome r = run("hash -d a=/x; emulate " + std::string{shell} +
+		                      "; foo=/tmp; echo ~a ~foo; unhash -d a; echo $?");
+		EXPECT_EQ(r.out, "~a ~foo\n127\n") << shell;
+	}
+}
+
+// Interactive zsh names the parameter or the user a `~name` found, so a path
+// is shortened to it from then on; the entry follows the parameter.
+TEST(NamedDirectories, AnInteractiveShellRemembersWhatATildeFound) {
+	lesh::runtime::shell_state state;
+	(void)state.set("proj", "/usr/lib");
+	std::string_view path;
+	ASSERT_TRUE(state.home_directory_of("proj", path));
+	EXPECT_EQ(path, "/usr/lib");
+	EXPECT_TRUE(state.named_directories().empty());
+	state.set_interactive(true);
+	ASSERT_TRUE(state.home_directory_of("proj", path));
+	EXPECT_EQ(state.directory_base_of("/usr/lib/x", "/home").name, "proj");
+	(void)state.set("proj", "/opt/local/");
+	EXPECT_EQ(state.directory_base_of("/usr/lib/x", "/home").name, "");
+	EXPECT_EQ(state.directory_base_of("/opt/local/x", "/home").path, "/opt/local");
+	(void)state.unset("proj");
+	EXPECT_TRUE(state.named_directories().empty());
+	ASSERT_TRUE(state.home_directory_of("root", path));
+	EXPECT_EQ(state.named_directories().size(), 1u);
 }
 
 TEST_F(UtilityHash, DashPAssignsAPathThatTheSearchThenUses) {

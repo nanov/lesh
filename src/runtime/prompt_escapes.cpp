@@ -4,6 +4,7 @@
 #include "runtime/expander.h"
 #include "runtime/shell_state.h"
 #include "runtime/zsh_options.h"
+#include "runtime/zsh_tables.h"
 #include "substrate/grapheme.h"
 #include "substrate/measure.h"
 #include "substrate/numeric.h"
@@ -11,6 +12,7 @@
 #include <pwd.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstring>
 #include <ctime>
 
@@ -20,28 +22,21 @@ namespace {
 
 // --- Paths -------------------------------------------------------------------
 
-// Whether `home` is a prefix of `pwd` at a component boundary, zsh's finddir
-// for the one directory lesh names: `$HOME`. A `$HOME` of `/` or with a
-// trailing slash names nothing, as in zsh.
-[[nodiscard]] bool under_home(std::string_view pwd, std::string_view home) noexcept {
-	if (home.size() < 2 || home.back() == '/' || home.front() != '/')
-		return false;
-	return pwd.substr(0, home.size()) == home
-	    && (pwd.size() == home.size() || pwd[home.size()] == '/');
-}
-
 // zsh's promptpath: the path, `~`-contracted when asked, then `npath` trailing
 // components (or, negative, leading ones). Zero is the whole of it. Ported
 // line for line, so `%2/` of `/usr` is `usr` here too.
-void put_path(std::string_view pwd, std::string_view home, int npath, bool tilde,
-              tl::string& out) {
+void put_path(const prompt_facts& facts, int npath, bool tilde, tl::string& out) {
+	const std::string_view pwd = facts.pwd;
+	const std::string_view name = facts.home_name;
 	char contracted[4096];
 	std::string_view path = pwd;
-	if (tilde && under_home(pwd, home) && pwd.size() - home.size() + 1 <= sizeof(contracted)) {
+	if (tilde && under_directory(pwd, facts.home) &&
+	    pwd.size() - facts.home.size() + name.size() + 1 <= sizeof(contracted)) {
 		contracted[0] = '~';
-		const std::string_view rest = pwd.substr(home.size());
-		std::memcpy(contracted + 1, rest.data(), rest.size());
-		path = std::string_view{contracted, rest.size() + 1};
+		char* const end = std::copy(name.begin(), name.end(), contracted + 1);
+		const std::string_view rest = pwd.substr(facts.home.size());
+		std::memcpy(end, rest.data(), rest.size());
+		path = std::string_view{contracted, name.size() + rest.size() + 1};
 	}
 	if (npath == 0 || path.empty()) {
 		out.append(path);
@@ -73,7 +68,7 @@ void put_path(std::string_view pwd, std::string_view home, int npath, bool tilde
 [[nodiscard]] int path_elements(std::string_view pwd, std::string_view home, bool tilde) noexcept {
 	int n = 0;
 	std::string_view rest = pwd;
-	if (tilde && under_home(pwd, home)) {
+	if (tilde && under_directory(pwd, home)) {
 		++n;
 		rest = pwd.substr(home.size());
 	}
@@ -311,12 +306,12 @@ private:
 			return true;   // a trailing `%`: nothing, as in zsh
 		const char e = _text[_at++];
 		switch (e) {
-			case '~': if (print) put_path(_facts.pwd, _facts.home, arg, true, out); return true;
+			case '~': if (print) put_path(_facts, arg, true, out); return true;
 			case '/':
-			case 'd': if (print) put_path(_facts.pwd, _facts.home, arg, false, out); return true;
+			case 'd': if (print) put_path(_facts, arg, false, out); return true;
 			case 'c':
-			case '.': if (print) put_path(_facts.pwd, _facts.home, arg != 0 ? arg : 1, true, out); return true;
-			case 'C': if (print) put_path(_facts.pwd, _facts.home, arg != 0 ? arg : 1, false, out); return true;
+			case '.': if (print) put_path(_facts, arg != 0 ? arg : 1, true, out); return true;
+			case 'C': if (print) put_path(_facts, arg != 0 ? arg : 1, false, out); return true;
 			case 'n': if (print) out.append(user()); return true;
 			case 'm':
 			case 'M': if (print) put_host(e == 'M' ? 0 : have_arg ? arg : 1, out); return true;
@@ -662,7 +657,10 @@ void expand_prompt(const shell_state& state, std::string_view text, prompt_expan
 	prompt_facts facts;
 	std::string_view value;
 	facts.pwd = state.lookup("PWD", value) ? value : std::string_view{};
-	facts.home = state.lookup("HOME", value) ? value : std::string_view{};
+	const directory_base base =
+		state.directory_base_of(facts.pwd, state.lookup("HOME", value) ? value : std::string_view{});
+	facts.home = base.path;
+	facts.home_name = base.name;
 	if (state.lookup("USERNAME", value))
 		facts.user = value;
 	// zsh's `scriptname` and its `lineno`: a function's name with its lines

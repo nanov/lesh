@@ -448,6 +448,9 @@ shell_state::shell_state() {
 }
 
 shell_state::~shell_state() {
+	for (layer_frame& f : _layers)
+		drop_zsh_tables(f.zsh);
+	drop_zsh_tables(_zsh_tables);
 	sweep_retired_aliases();
 	_aliases.for_each([&](std::string_view, alias_entry& entry) { free_alias_text(entry.text); });
 	for (void* chunk = _alias_slabs; chunk != nullptr;) {
@@ -1100,11 +1103,20 @@ std::string_view shell_state::home_directory() const {
 bool shell_state::home_directory_of(std::string_view user, std::string_view& out) const {
 	if (user.empty())
 		return false;
+	// zsh looks at its named directories and the parameters first (#444).
+	const bool zsh = has_zsh_tables_preset();
+	if (zsh && named_directory_of(user, out))
+		return true;
+	const auto remember = [&] {
+		if (zsh && _interactive)
+			remember_directory(user, out, directory_source::user);
+		return true;
+	};
 	if (const tl::string* const cached = _user_homes.find(user)) {
 		if (cached->empty())
 			return false;
 		out = *cached;
-		return true;
+		return remember();
 	}
 	// getpwnam wants a NUL-terminated name, and a string_view is not one.
 	const tl::nul_terminated name{user};
@@ -1114,7 +1126,7 @@ bool shell_state::home_directory_of(std::string_view user, std::string_view& out
 	if (home.empty())
 		return false;
 	out = home;
-	return true;
+	return remember();
 }
 
 std::string_view shell_state::ifs() const {
@@ -4369,6 +4381,10 @@ shell_state::layer_exit shell_state::leave_layer() noexcept {
 
 	if (f.ties_saved)
 		_ties = std::move(f.ties);
+	if (f.zsh_tables_saved) {
+		drop_zsh_tables(_zsh_tables);
+		_zsh_tables = std::exchange(f.zsh, nullptr);
+	}
 	// After the variables: PATH's restore empties the table its hook runs on.
 	if (f.commands_saved)
 		_commands.restore(f.commands);
@@ -4469,6 +4485,7 @@ void shell_state::forget_layers() noexcept {
 	// layer saves on its first trap change, so no layer outside it changed one.
 	signal_state::saved_table before;
 	for (layer_frame& f : _layers) {
+		drop_zsh_tables(f.zsh);
 		if (f.cwd_fd >= 0)
 			::close(f.cwd_fd);
 		if (!before.taken() && f.traps.taken())

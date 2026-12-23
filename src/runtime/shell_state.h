@@ -9,6 +9,7 @@
 #include "runtime/script_host.h"
 #include "runtime/signals.h"
 #include "runtime/zsh_options.h"
+#include "runtime/zsh_tables.h"
 #include "syntax/owned_subtree.h"
 #include "syntax/parser.h"
 #include "syntax/source_map.h"
@@ -158,6 +159,12 @@ public:
 
 	[[nodiscard]] bool lookup(std::string_view name, std::string_view& value) const override;
 	[[nodiscard]] std::string_view home_directory() const override;
+	[[nodiscard]] directory_base directory_base_of(std::string_view path,
+	                                               std::string_view home) const override {
+		if (_zsh_tables == nullptr) [[likely]]
+			return {home, {}};
+		return named_base_of(path, home);
+	}
 	[[nodiscard]] bool home_directory_of(std::string_view user,
 	                                     std::string_view& out) const override;
 	[[nodiscard]] std::string_view ifs() const override;
@@ -1604,6 +1611,24 @@ public:
 	                                       std::string_view& value) const override;
 	[[nodiscard]] bool has_aliases() const noexcept { return !_aliases.empty(); }
 
+	// --- zsh's named directories (#444, runtime/zsh_tables.h) --------------------
+	//
+	// The sh and bash presets have none: `~name` there is a user and nothing
+	// else, whatever a zsh preset named before the `emulate`.
+	[[nodiscard]] bool has_zsh_tables_preset() const noexcept {
+		return _emulation.shell != emulation::sh && _emulation.shell != emulation::bash;
+	}
+	// `hash -d name=path`, `unhash -d name` (false when there was none) and
+	// `hash -rd`.
+	void name_directory(std::string_view name, std::string_view path);
+	bool unname_directory(std::string_view name);
+	void clear_named_directories();
+	// What `~name` is before any user: a named directory, or a scalar parameter
+	// holding an absolute path. Good until the next write to either.
+	[[nodiscard]] bool named_directory_of(std::string_view name, std::string_view& path) const;
+	// All of them, sorted by name.
+	[[nodiscard]] const lesh::tl::vector<named_directory>& named_directories() const;
+
 	// Every alias, sorted by name, for the listing form of `alias`. Sorted for the
 	// same reason variables() is: the map is unordered, POSIX leaves the order
 	// unspecified, and a stable order is what makes the listing diffable - which is
@@ -2709,6 +2734,16 @@ private:
 	// by the body it holds, so a call runs from its own reference to the body
 	// (tree_walking_executor::try_run_function).
 	mutable lesh::tl::name_table<lesh::tl::string> _user_homes;
+	// Null until something is named; see zsh_tables.h. Owned.
+	zsh_tables* _zsh_tables = nullptr;
+	// The table, made if need be and saved for the open layer: every write's door.
+	zsh_tables& writable_zsh_tables();
+	static void drop_zsh_tables(zsh_tables*& tables) noexcept;
+	[[nodiscard]] bool absolute_parameter(std::string_view name, std::string_view& path) const;
+	// Interactive zsh's: a `~name` that found a parameter or a user names it.
+	void remember_directory(std::string_view name, std::string_view path,
+	                        directory_source source) const;
+	[[nodiscard]] directory_base named_base_of(std::string_view path, std::string_view home) const;
 	lesh::tl::name_table<alias_entry> _aliases;
 	// Interned origin file names (#276); an origin's `file` is an index + 1.
 	lesh::tl::vector<lesh::tl::small_string> _origin_files;
@@ -3107,6 +3142,8 @@ private:
 		bool dir_stack_saved = false;
 		bool commands_saved = false;
 		bool ties_saved = false;
+		bool zsh_tables_saved = false;
+		zsh_tables* zsh = nullptr;               // owned: a copy, or null for none
 		signal_state::saved_table traps;
 		lesh::tl::string positional;             // the arguments, back to back
 		lesh::tl::vector<uint32_t> positional_ends;

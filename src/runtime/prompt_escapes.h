@@ -45,6 +45,7 @@ class shell_state;
 struct prompt_facts {
 	std::string_view pwd;      // %~ %/ %d %c %. %C, and the path conditions
 	std::string_view home;     // the `~` contraction; empty is none
+	std::string_view home_name; // the name after its `~`: a named directory's (#444)
 	std::string_view user;     // %n
 	std::string_view host;     // %m %M
 	std::string_view tty;      // %l %y: ttyname(0); empty but non-null is "no tty"
