@@ -10741,7 +10741,7 @@ bool tree_walking_executor::capture_without_fork(const tree& inner, tl::arena_ar
 	// whose traps were reset (#438): a signal a stage sends `$PPID` is held in
 	// a spawn_signal_window, as pipeline_in_layer holds it (#434), and one that
 	// killed the subshell is the substitution's status, 128+signo, with what
-	// was captured kept. A trap on a stop signal keeps the subshell.
+	// was captured kept. A trap keeps the subshell (#463).
 	if (self.kind == node_kind::pipeline) {
 		if (_state.signals_need_a_subshell()) [[unlikely]]
 			return false;
@@ -11066,7 +11066,7 @@ first_process starts_with_a_process(const shell_state& state, const tree& t) noe
 // layer keeps, or for what the spawn lane cannot carry, where the layer forks
 // at once for about what the forked lane costs. Under LESH_SPAWN=fork the
 // layer would fork at once for either, so both keep phase 4's refusal. So
-// does a trap on a stop signal, where spawn_in_layer refuses too (#434).
+// does a trap on a signal, where spawn_in_layer refuses too (#463).
 bool tree_walking_executor::body_fits_layer(const tree& t, std::string_view code) const {
 	(void)code;
 	if (t.root() == syntax::no_node || t.has_errors() || t.holds_no_command())
@@ -11351,8 +11351,7 @@ bool tree_walking_executor::search_finds(const char* name,
 //     while it runs, the signals that subshell would have answered differently
 //     are held in a spawn_signal_window (#434): one the command, or something
 //     it started, sends this shell (`kill -s INT $PPID`) ends the body with
-//     128+signo when its default action kills, as the dying subshell did, or
-//     does nothing; the trap never runs for it. Any other sender gets this
+//     128+signo, as the dying subshell did. Any other sender gets this
 //     shell's own answer, as before.
 //
 // zsh's autocd and command_not_found_handler run in the layer (#437): autocd's
@@ -11361,17 +11360,21 @@ bool tree_walking_executor::search_finds(const char* name,
 //
 // Refused, and the body forks as in phase 4: LESH_SPAWN=fork, a process
 // substitution, redirections the spawn lane keeps on the fork
-// (redirections_fit_spawn), and a trap on a stop signal
-// (shell_state::signals_need_a_subshell): the subshell it would have stopped
-// is one the window cannot stand in for.
+// (redirections_fit_spawn), and a trap on a signal
+// (shell_state::signals_need_a_subshell, #463), except for the last command.
 int tree_walking_executor::spawn_in_layer(tl::arena_array<char*>& argv,
                                           const tl::arena_array<std::string_view>& assignments,
                                           tl::arena_blocks& blocks, const command_prefix& cmd,
                                           const tree& t, node_index n) {
 	if (!_state.spawns_without_fork() || !_process_subs.empty() || t.has_process_subs())
 		return kLaneRefused;
-	// A trap on a stop signal: `kill -s TSTP $PPID` must stop a real subshell.
-	if (_state.signals_need_a_subshell()) [[unlikely]]
+	// The body's last command, which the forked body exec'd in place (#306): the
+	// shell was that command's parent there too, and answered its signals as
+	// it answers them here - the trap runs, as in dash and zsh - and a SIGINT
+	// is not the keyboard's that killed a subshell (run_pending_traps).
+	const bool in_childs_place = may_replace_child(t, n);
+	// Any other under a trap: `kill -s TERM $PPID` must find a real subshell.
+	if (!in_childs_place && _state.signals_need_a_subshell()) [[unlikely]]
 		return kLaneRefused;
 	if (has_redirections(t, n) && !redirections_fit_spawn(t, n))
 		return kLaneRefused;
@@ -11416,12 +11419,7 @@ int tree_walking_executor::spawn_in_layer(tl::arena_array<char*>& argv,
 	flush_command_streams();
 	std::fflush(nullptr);
 	_state.set_captured_output(nullptr);
-	// Open before the command exists, closed once it is reaped. Not for the
-	// body's last command, which the forked body exec'd in place (#306): the
-	// shell was that command's parent there too, and answered its signals as
-	// it answers them here - the trap runs, as in dash and zsh - and a SIGINT
-	// is not the keyboard's that killed a subshell (run_pending_traps).
-	const bool in_childs_place = may_replace_child(t, n);
+	// Open before the command exists, closed once it is reaped.
 	_last_command_spawned = in_childs_place;
 	spawn_signal_window window{in_childs_place ? 0 : _state.signals_a_subshell_resets()};
 	const spawned child = spawn_without_fork(
@@ -11502,7 +11500,7 @@ int tree_walking_executor::command_not_found_in_layer(
 // appended after what the body printed. Refused - and the body forks - for
 // whatever that lane refuses, and when a redirection around it took the sink
 // aside (fd 1 is then a file, the forked body's case, kept there), or
-// under a trap on a stop signal, as spawn_in_layer. A signal a stage sends
+// under a trap, as spawn_in_layer. A signal a stage sends
 // this shell is answered as spawn_in_layer answers its command's (#434).
 //
 // With no `$( )` open at all - a layered `( )` (#331 phase 6) - there is no

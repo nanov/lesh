@@ -11,6 +11,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sys/resource.h>
 #include <unistd.h>
 #include <cstdlib>
 #if defined(__APPLE__)
@@ -779,13 +780,7 @@ uint64_t signal_state::reset_by_subshell() const noexcept {
 }
 
 bool signal_state::needs_a_subshell() const noexcept {
-	for (const int signo : {SIGTSTP, SIGTTIN, SIGTTOU})
-		if (_entries[signo].how == disposition::handler)
-			return true;
-	for (int signo = 64; signo < kMaxSignal; ++signo)
-		if (_entries[signo].how == disposition::handler)
-			return true;
-	return false;
+	return any_signal_handler();
 }
 
 void signal_state::set_restart(bool on) {
@@ -1323,7 +1318,7 @@ bool among(pid_t pid, const pid_t* children, size_t count) noexcept {
 }
 
 // Whose a recorded signal is.
-enum class sender_kind : uint8_t { command, outsider, unknown };
+enum class sender_kind : uint8_t { command, outsider, gone, unknown };
 
 sender_kind whose(const window_record& r, int signo, const pid_t* children, size_t count) noexcept {
 	const auto sender = static_cast<pid_t>(r.pid.load(std::memory_order_relaxed));
@@ -1336,10 +1331,15 @@ sender_kind whose(const window_record& r, int signo, const pid_t* children, size
 	const int below = r.below.load(std::memory_order_relaxed);
 	if (among(sender, children, count) || among(below, children, count))
 		return sender_kind::command;
-	return below == kSenderGone ? sender_kind::unknown : sender_kind::outsider;
+	return below == kSenderGone ? sender_kind::gone : sender_kind::outsider;
 }
 
 } // namespace
+
+long signals_children_heard() noexcept {
+	struct rusage all {};
+	return ::getrusage(RUSAGE_CHILDREN, &all) == 0 ? all.ru_nsignals : 0;
+}
 
 // Called from the recorder: async-signal-safe, and no libSystem function that
 // lazy_libsystem.c has not filled by then.
@@ -1384,6 +1384,8 @@ spawn_signal_window::spawn_signal_window(uint64_t caught) noexcept {
 		return;
 	g_window_active = true;
 	_caught = caught;
+	if ((caught >> SIGINT) & 1)
+		_heard = signals_children_heard();
 	g_window_self = ::getpid();
 #if defined(__APPLE__)
 	(void)find_sysctl();
@@ -1472,10 +1474,20 @@ int spawn_signal_window::close(const pid_t* children, size_t count, const signal
 	uint64_t outside = 0;
 	for (int i = 0; i < recorded; ++i) {
 		const int signo = g_window_ring[i].signo.load(std::memory_order_relaxed);
-		if (kinds[i] == sender_kind::outsider || (kinds[i] == sender_kind::unknown && !any_command))
-			outside |= uint64_t{1} << signo;
-		else
+		const bool nobody = !any_command &&
+		                    (kinds[i] == sender_kind::unknown || kinds[i] == sender_kind::gone);
+		if (kinds[i] != sender_kind::outsider)
 			end_body(signo, table);
+		// Nobody can say whose it was: both get it (#463). A SIGINT is the one
+		// the shell acts on. Where a child's exit wrote the sender over, a
+		// command that heard none was not in the group a terminal signals, and
+		// it was the command's own.
+		const bool written_over =
+			kinds[i] == sender_kind::unknown &&
+			g_window_ring[i].pid.load(std::memory_order_relaxed) != 0;
+		if (kinds[i] == sender_kind::outsider ||
+		    (nobody && (signo != SIGINT || !written_over || signals_children_heard() != _heard)))
+			outside |= uint64_t{1} << signo;
 	}
 	// A signal that also killed the command went to the process group (#445):
 	// the subshell got its copy and the shell its own, whoever sent it.

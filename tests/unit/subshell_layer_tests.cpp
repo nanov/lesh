@@ -285,14 +285,17 @@ TEST_F(SubshellLayerLane, WhatTheSpawnLaneCannotCarryForks) {
 	// A job.
 	EXPECT_EQ(run_counting("x=$(:; /bin/echo j & wait)", spawned), 1u);
 	EXPECT_EQ(value_of("x"), "j");
-	// A trap on a real signal spawns, under a spawn_signal_window (#434).
-	EXPECT_EQ(run_counting("trap ': ' USR2; x=$(:; /bin/echo t; echo u | tr u U)", spawned), 0u);
-	EXPECT_EQ(spawned, 2u);
+	// A trap on a signal: who sent it decides whether it runs, and only a real
+	// subshell always knows (#463).
+	EXPECT_EQ(run_counting("trap ': ' USR2; x=$(:; /bin/echo t; echo u | tr u U)", spawned), 1u);
+	EXPECT_EQ(spawned, 0u);
 	EXPECT_EQ(value_of("x"), "t\nU");
-	EXPECT_EQ(layered("x=$(/bin/echo s; echo v)"), 1u);   // starts with it: the layer too
+	EXPECT_EQ(layered("x=$(/bin/echo s; echo v)"), 0u);   // starts with it: the forked lane
 	EXPECT_EQ(value_of("x"), "s\nv");
-	// A trap on a job-control stop: the subshell it would stop must be real.
-	EXPECT_EQ(run_counting("trap ': ' TSTP; x=$(:; /bin/echo t; echo u | tr u U)", spawned), 1u);
+	// Not for the last command, whose parent was the shell in every lane.
+	EXPECT_EQ(run_counting("x=$(:; /bin/echo t)", spawned), 0u);
+	EXPECT_EQ(spawned, 1u);
+	EXPECT_EQ(run_counting("trap - USR2; trap ': ' TSTP; x=$(:; /bin/echo t; echo u | tr u U)", spawned), 1u);
 	EXPECT_EQ(spawned, 0u);
 	EXPECT_EQ(value_of("x"), "t\nU");
 	EXPECT_EQ(layered("x=$(/bin/echo s; echo v)"), 0u);   // starts with it: the forked lane
