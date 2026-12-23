@@ -1365,6 +1365,11 @@ private:
 	// nothing and reports 130 - lesh matches it byte for byte). That is the whole
 	// reason the conformance corpus cannot see any of this.
 	void note_interrupt_after_handoff(int wait_status);
+	// Whether a foreground job of this shell gets the terminal, in a group of
+	// its own: the jobs a keyboard_relay is for.
+	[[nodiscard]] bool hands_over_terminal() const noexcept {
+		return _state.tty_fd() >= 0 && _state.forms_process_groups();
+	}
 
 	// EVERYTHING AN EXEC READS FROM THE SHELL, decided before the fork (#288):
 	// the envp with the assignment prefix laid over it, the search path, and the

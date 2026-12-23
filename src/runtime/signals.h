@@ -461,7 +461,8 @@ extern volatile sig_atomic_t g_pipe_caught;
 //     and the caller ends the layer with 128+signo, as phase 3's SIGINT
 //     containment does; a default-ignore one (CHLD, URG, WINCH, CONT, ...)
 //     does nothing. Neither runs the shell's trap. Every other sender - the
-//     terminal (si_pid 0), another process - is re-delivered to this process
+//     terminal (si_pid 0 on Linux, its emulator on Darwin), another process -
+//     is re-delivered to this process
 //     with raise(), now that its own disposition is back: the trap runs at its
 //     usual point, the host hears its Ctrl-C, an interactive ignore ignores.
 //   - a signal that also KILLED the command (close()'s `died_of`, from the
@@ -572,6 +573,111 @@ void await_sigchld() noexcept;
 // process. Async-signal-safe once a window has been opened. Exposed for the
 // tests of spawn_signal_window.
 [[nodiscard]] pid_t parent_of(pid_t pid) noexcept;
+
+// --- a key the job did not get (#458) ------------------------------------------
+//
+// A foreground job owns the terminal from the moment its first process has
+// made its group and taken it. A Ctrl-C or Ctrl-Z typed after the Enter and
+// before that goes to the shell's group, which the job has left or not joined:
+// the shell heard the Ctrl-C and the command ran to its end, and a Ctrl-Z was
+// gone. So the shell passes it on, from the handler, once.
+//
+// ONLY THE KEYBOARD'S: a `kill -INT <shell>` stays the shell's. Linux says
+// which it is (SI_KERNEL). Darwin does not: a key's signal is sent in the name
+// of whoever wrote it to the terminal's other side - the emulator, tmux, sshd -
+// with the si_code a kill has. (Nobody's name is a key's too: the slot was
+// emptied by another signal, see spawn_signal_window.) So there the sender is asked about, in the
+// handler: a process that is gone, or that has this terminal, is no emulator;
+// one above this shell, or with no terminal of its own, is. That leaves a
+// daemon's `kill -INT` and one from the program that started the shell, and
+// for those the time decides: later than kHandoffBound into the job, the key
+// can only have come while the terminal was still the shell's.
+//
+// NEVER TWICE: the terminal signals its foreground group, so while the shell
+// is in it the job is not. A child between its fork and its own group is in
+// both, and is still this program: the handler finds itself in another process
+// than the one that installed it, takes the default action, and no command
+// starts to hear it again.
+//
+// A SUBSHELL RELAYS TOO. In `( a; b )` the key can come while `a` is on its way
+// to its own group. The subshell died of it then, at its default SIGINT, and
+// `a` ran on with nobody above it. So it catches the signal while `a` runs; the
+// key may also come from the shell above, passing on its own.
+//
+// WHAT IS PASSED ON IS THE JOB'S AND NOT THE SHELL'S. It is not left pending:
+// how the job ended says what the line does, as after any Ctrl-C
+// (note_interrupt_after_handoff), and a command that catches it and exits
+// lets the line go on.
+class keyboard_relay {
+public:
+	keyboard_relay() noexcept = default;
+	~keyboard_relay() { end(); }
+	keyboard_relay(const keyboard_relay&) = delete;
+	keyboard_relay& operator=(const keyboard_relay&) = delete;
+	// Before the job's first fork: what arrives from here on is held. `tty` is
+	// the shell's terminal. SIGTSTP, which the shell ignores, is caught for as
+	// long as the relay lives, and no child inherits that: fork_for_keys,
+	// reset_job_control_signals and relay_ends_in_child put it back in a forked
+	// one, stop_ignored_for_spawn around a posix_spawn.
+	void begin(const signal_state& signals, int tty) noexcept;
+	// Every process of the job is in `group`: what was held goes there now, and
+	// what arrives later as it arrives.
+	void to(pid_t group) noexcept;
+	// The job was waited for. One held for a job that never started is the
+	// shell's own.
+	void end() noexcept;
+
+	static constexpr int kHandoffBound = 1;  // seconds
+
+private:
+	bool _on = false;
+	bool _stops = false;
+	bool _dies = false;  // a subshell's SIGINT, caught for the relay's life
+	struct sigaction _stop_was{};
+};
+
+// fork() for a child that a Ctrl-C or a Ctrl-Z must be able to end or stop from
+// its first instruction. Both signals wait in the child until their default is
+// in place there. Without that Darwin loses one now and then: a signal it has
+// picked for the shell's handler, in a child that is just setting the default,
+// is delivered to neither (one Ctrl-C in 100 in a C program of two calls).
+[[nodiscard]] pid_t fork_for_keys() noexcept;
+
+// SIGTSTP ignored again around a posix_spawn while a relay catches it: exec
+// turns a caught signal into the default, and a command that is no part of the
+// foreground job - one a callback starts while the shell waits - would then be
+// stopped by a Ctrl-Z that every shell has it ignore. One test when none does.
+class stop_ignored_for_spawn {
+public:
+	stop_ignored_for_spawn() noexcept;
+	~stop_ignored_for_spawn();
+	stop_ignored_for_spawn(const stop_ignored_for_spawn&) = delete;
+	stop_ignored_for_spawn& operator=(const stop_ignored_for_spawn&) = delete;
+
+private:
+	bool _on = false;
+	struct sigaction _was;
+};
+
+// In a forked child that goes on as a shell: the parent's relay is not its own,
+// and SIGTSTP is ignored again. False where the child has defaulted it for the
+// command it becomes.
+void relay_ends_in_child(bool ignore_stops = true) noexcept;
+
+// The same for a command in the SHELL'S OWN GROUP, a `$( )`'s: it shares the
+// terminal's signals from its first instant, so only one that arrived before it
+// existed was missed. Called once, when it has just been started (0 is a
+// stage that is no process). The shell keeps its own copy, as it would have both.
+void pass_missed_interrupt(const pid_t* children, size_t count) noexcept;
+
+// From a SIGINT handler, before anything else is done with the signal: true
+// when it was the job's, and is with it.
+[[nodiscard]] bool relay_interrupt(const siginfo_t* info) noexcept;
+// Ctrl-C read as a key (the kitty protocol), about to be raised by the shell.
+void note_interrupt_key() noexcept;
+// The plain recorder behind a disposition this file installed with a siginfo,
+// for the host's chain; null for any other.
+[[nodiscard]] void (*recorder_behind(const struct sigaction& current) noexcept)(int);
 
 // Every flag above back to the value a fresh image starts with: no trap
 // pending, no SIGPIPE window open. For a forked child that becomes a new lesh

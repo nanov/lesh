@@ -2423,7 +2423,7 @@ bool tree_walking_executor::fork_out_of_layer(shell_state::unscoped why) {
 	}
 	flush_command_streams();
 	std::fflush(nullptr);
-	const pid_t pid = ::fork();
+	const pid_t pid = fork_for_keys();
 	if (pid == -1) {
 		report("fork: %s", std::strerror(errno));
 		close_all();
@@ -2443,6 +2443,7 @@ bool tree_walking_executor::fork_out_of_layer(shell_state::unscoped why) {
 		return false;
 	}
 	++_forked_out_of_layer;
+	pass_missed_interrupt(&pid, 1);
 	int wait_status = 0;
 	if (ends[0] < 0) {
 		(void)reap(pid, 0, &wait_status);
@@ -5823,8 +5824,11 @@ int tree_walking_executor::run_subshell_forked(const tree& t, node_index n) {
 	// A separate execution environment whose changes do not escape. Forking gives
 	// that for free: the child mutates its own copy of shell state.
 	std::fflush(nullptr);
+	keyboard_relay relay;
+	if (hands_over_terminal())
+		relay.begin(_state.signals(), _state.tty_fd());
 	const pid_t shell = ::getpid();  // take_terminal_in_child
-	const pid_t pid = fork();
+	const pid_t pid = fork_for_keys();
 	if (pid == -1) {
 		report("fork: %s", std::strerror(errno));
 		return 1;
@@ -5876,6 +5880,8 @@ int tree_walking_executor::run_subshell_forked(const tree& t, node_index n) {
 		_exit(status);
 	}
 	place_in_group(pid, pid);
+	relay.to(pid);
+	pass_missed_interrupt(&pid, 1);
 	int wait_status = 0;
 	// A `( )` IS A FOREGROUND JOB, so it reaps like one (#158 decision 5, which
 	// names "the foreground subshell waits" beside the simple command and the
@@ -5884,6 +5890,7 @@ int tree_walking_executor::run_subshell_forked(const tree& t, node_index n) {
 	// which Ctrl-Z can now reach, because #160 gave this fork the terminal the way
 	// #159 gave it to a simple command.
 	(void)reap(pid, WUNTRACED, &wait_status);
+	relay.end();
 	// The same two debts the simple-command and pipeline waits pay, in the same
 	// order (#158 decisions 2 and 3, #160). `(nvim .); read x` needs the first for
 	// the reason `nvim .; read x` does, and the second is what keeps `(sleep 5);
@@ -6119,7 +6126,7 @@ tree_walking_executor::spawn_command(tl::arena_array<char*>& argv, const spawn_c
 		return spawn_without_fork(argv, ctx, plan, *t, command);
 
 	const pid_t shell = ::getpid();  // take_terminal_in_child
-	const pid_t pid = fork();
+	const pid_t pid = fork_for_keys();
 	if (pid == -1) {
 		report("fork: %s", std::strerror(errno));
 		return {};
@@ -6556,8 +6563,12 @@ tree_walking_executor::spawn_without_fork(tl::arena_array<char*>& argv, const sp
 	                    .mask = mask,
 	                    .set_group = (flags & POSIX_SPAWN_SETPGROUP) != 0,
 	                    .group = ctx.group};
-	const int failure = search_and_run_as(start, argv.data(), plan.path, _state.own_path(),
-	                                      plan.remembered, _argv0_override);
+	int failure = 0;
+	{
+		const stop_ignored_for_spawn stops;
+		failure = search_and_run_as(start, argv.data(), plan.path, _state.own_path(),
+		                            plan.remembered, _argv0_override);
+	}
 	::posix_spawnattr_destroy(&attr);
 
 	// Reported with the redirections still in place, as the child reported it:
@@ -6629,6 +6640,7 @@ void tree_walking_executor::reset_job_control_signals(int tty_fd) noexcept {
 	dfl.sa_flags = 0;
 	for (const int signo : {SIGTTOU, SIGTTIN, SIGTSTP})
 		(void)sigaction(signo, &dfl, nullptr);
+	relay_ends_in_child(/*ignore_stops=*/false);
 }
 
 void tree_walking_executor::reclaim_terminal() noexcept {
@@ -9264,8 +9276,15 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 		become_command(argv, plan_exec(argv[0], &expanded, cmd.standard_path), &expanded, &t, n,
 		               cmd.standard_path);
 	}
+	keyboard_relay relay;
+	if (hands_over_terminal())
+		relay.begin(_state.signals(), _state.tty_fd());
 	const spawned child = spawn(argv, {.foreground = true}, &expanded, &t, n,
 	                            cmd.standard_path);
+	if (child.pid > 0) {
+		relay.to(child.pid);
+		pass_missed_interrupt(&child.pid, 1);  // no relay: a script's command
+	}
 	if (child.pid == -1)
 		return 1;
 	// The spawn lane's command that never ran: not found, not executable, or a
@@ -9283,6 +9302,7 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 	// report a stop, so the shell blocked here forever on a process that was never
 	// going to exit. This is the one wait in the file that Ctrl-Z can reach.
 	(void)reap(pid, WUNTRACED, &wait_status);
+	relay.end();
 	// IMMEDIATELY, not at end of line (#158 decision 2). `nvim .; read x` is the
 	// case: the loop's reclaim in resume_after_execution runs once the whole line
 	// is done, and by then `read` has already met EIO on a terminal it was not the
@@ -9898,6 +9918,7 @@ int tree_walking_executor::run_pipeline_without_fork(const tree& t, node_index n
 		statuses.push(child.pid > 0 ? 0 : child.status);
 	}
 	close_if_open(input);
+	pass_missed_interrupt(pids.data(), pids.size());
 	if (streams_first) {
 		// Every later stage is running: the reader runs here, its fd 1 the
 		// first pipe and its capture taken aside, so the builtin context says
@@ -10045,6 +10066,46 @@ void tree_walking_executor::read_scratch_file(int fd, tl::arena_array<char>& out
 	}
 }
 
+namespace {
+
+// THE STAGES OF A FOREGROUND PIPELINE START TOGETHER (#458): none takes the
+// terminal before all are in the job's group. A Ctrl-C while the later ones
+// were still to be forked killed the first alone, `cat` then read its end of
+// file, answered 0, and the line went on. Until then the key is the shell's,
+// and keyboard_relay passes it to all of them.
+//
+// A pipe nobody writes to: a stage reads until the shell closes the other end.
+// No descriptor to be had means no waiting.
+class start_line {
+public:
+	void open() noexcept {
+		if (::pipe(_ends) != 0)
+			_ends[0] = _ends[1] = -1;
+	}
+	~start_line() { go(); }
+	// In the shell: all are here, or there will be no more.
+	void go() noexcept {
+		for (int& end : _ends)
+			if (end >= 0)
+				::close(std::exchange(end, -1));
+	}
+	// In a stage. The last one is there when all are, and goes on at once.
+	void await(bool last) noexcept {
+		if (_ends[1] < 0)
+			return;
+		::close(std::exchange(_ends[1], -1));
+		char none = 0;
+		while (!last && ::read(_ends[0], &none, 1) < 0 && errno == EINTR) {
+		}
+		::close(std::exchange(_ends[0], -1));
+	}
+
+private:
+	int _ends[2] = {-1, -1};
+};
+
+} // namespace
+
 int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool background) {
 	// bash's DEBUG trap runs in the parent for each stage (#428).
 	if ((_state.signals().debug_trap() & signal_state::kDebugNode) != 0 && _debug_quiet == 0)
@@ -10096,6 +10157,12 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool backgr
 	const bool lastpipe =
 		!background && _state.tty_fd() < 0 && _state.opts().on(zsh_opt::opt::lastpipe);
 	int in_shell_status = -1;  // the last stage's, when the shell ran it
+	keyboard_relay relay;
+	if (!background && hands_over_terminal())
+		relay.begin(_state.signals(), _state.tty_fd());
+	start_line line;
+	if (!background && hands_over_terminal())
+		line.open();
 
 	for (uint32_t i = 0; i < self.children_count; ++i) {
 		const bool is_last = (i + 1 == self.children_count);
@@ -10122,25 +10189,22 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool backgr
 		// issue #50.
 		std::fflush(nullptr);
 		const pid_t shell = ::getpid();  // take_terminal_in_child
-		const pid_t pid = fork();
+		const pid_t pid = fork_for_keys();
 		if (pid == 0) {
 			place_in_group(0, group);
-			// ONE HANDOFF FOR THE WHOLE PIPELINE (#160, #158 decision 3): a pipeline
-			// is ONE foreground job, so the terminal goes to its process group and
-			// the later stages inherit it by joining that group. `group == 0` is
-			// exactly "I am the leader" - the parent sets `group` to the first
-			// child's pid below. Since #268 a failed fork ends the launch, so it is
-			// the first stage; the test stays the group because that is what the
-			// handoff is about. `ls | less` pages because of this line.
+			// EVERY STAGE TAKES THE TERMINAL FOR THE JOB (#160, #158 decision 3,
+			// #458): a pipeline is ONE foreground job in one group, and it is that
+			// group the terminal goes to, whoever says so. It was the leader alone,
+			// and a later stage that got the processor first read a terminal that
+			// was still the shell's. `ls | less` pages because of this line.
 			//
 			// THE HANDOFF IS PER GROUP; THE SIGNAL RESET IS PER PROCESS, and the two
-			// are separate functions for exactly that reason. This line is the whole
-			// of what the leader owes on behalf of the job. Every stage that execs -
-			// leader or not - drops SIGTTOU/SIGTTIN/SIGTSTP for ITSELF in
-			// `become_command`, on the exec path, which is what keeps `less` at the
-			// far end of a pipeline suspendable. Guarding the reset with this same
-			// `group == 0` was the review defect: stages 2..N exec'd with all three
-			// still ignored, which is the #158 defect surviving one stage over.
+			// are separate functions for exactly that reason. Every stage that execs
+			// drops SIGTTOU/SIGTTIN/SIGTSTP for ITSELF in `become_command`, on the
+			// exec path, which is what keeps `less` at the far end of a pipeline
+			// suspendable. With both on the leader alone, stages 2..N exec'd with
+			// all three still ignored, which is the #158 defect surviving one stage
+			// over.
 			//
 			// Ordering, #158 decision 1's and both still held: after the `setpgid`
 			// above, because the child hands the terminal to the group it is IN, and
@@ -10149,7 +10213,8 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool backgr
 			// `tcsetpgrp` from a background group is legal only while the inherited
 			// SIGTTOU ignore stands. Reading the SAVED fd rather than fd 0 is what
 			// makes the position safe either way: fd 0 is about to become a pipe.
-			if (group == 0 && !background)
+			line.await(is_last);
+			if (!background)
 				take_terminal_in_child(_state.tty_fd(), shell);
 			// A stage is a SUBSHELL ENVIRONMENT, and this is the one place per stage
 			// that is already inside it - after the fork, before anything in the
@@ -10272,6 +10337,7 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool backgr
 	// pipeline - see run_wait. `pipefail` is read now, at launch, which is when
 	// bash reads it for a background job.
 	if (launch_failed) {
+		line.go();
 		// bash's terminate_current_pipeline: TERM, then CONT for a stage that
 		// was stopped before it could act on it.
 		for (size_t i = 0; i < pids.size(); ++i) {
@@ -10299,6 +10365,11 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool backgr
 		std::ignore = _state.set("!", tl::decimal(pids[pids.size() - 1]));
 		return 0;
 	}
+
+	// Only now, so that a key reaches every stage and not the first alone.
+	relay.to(group);
+	pass_missed_interrupt(pids.data(), pids.size());
+	line.go();
 
 	// Every member must be waited on or it becomes a zombie. POSIX defines the
 	// pipeline's status as its LAST command's - unless `set -o pipefail`, which
@@ -10389,6 +10460,7 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool backgr
 	// second, `sleep 5 | cat; echo after` prints `after` after a Ctrl-C, which
 	// dash, zsh and bash all refuse to do and which lesh refused to do before the
 	// pipeline had a handoff to be excluded by.
+	relay.end();
 	reclaim_terminal();
 	// WHICH MEMBER'S DEATH COUNTS: the one whose status became the PIPELINE's.
 	// Under the default rule that is the last member, and under `pipefail` the
@@ -10882,6 +10954,7 @@ bool tree_walking_executor::capture_by_spawn(tl::arena_array<char*>& argv,
 	const spawned child = spawn_without_fork(
 		argv, {.output_fd = pipe_fds[1], .in_shells_group = true}, plan, inner, command);
 	close(pipe_fds[1]);
+	pass_missed_interrupt(&child.pid, 1);
 	// Drained even when nothing ran: `$(nosuch 2>&1)` put its diagnostic here.
 	drain_capture(pipe_fds[0], out);
 	close(pipe_fds[0]);
@@ -11344,6 +11417,7 @@ int tree_walking_executor::spawn_in_layer(tl::arena_array<char*>& argv,
 		argv, {.output_fd = sink != nullptr ? ends[1] : STDOUT_FILENO, .in_shells_group = true},
 		plan, t, n);
 	_state.set_captured_output(sink);
+	pass_missed_interrupt(&child.pid, 1);
 	if (sink != nullptr) {
 		::close(ends[1]);
 		// Drained even when nothing ran: `nosuch 2>&1` put its diagnostic here.
@@ -11796,7 +11870,7 @@ substitution_result tree_walking_executor::capture(std::string_view code,
 	}
 
 	std::fflush(nullptr);
-	const pid_t pid = fork();
+	const pid_t pid = fork_for_keys();
 	if (pid == -1) {
 		report("fork: %s", std::strerror(errno));
 		close(pipe_fds[0]);
@@ -11883,6 +11957,7 @@ substitution_result tree_walking_executor::capture(std::string_view code,
 	}
 
 	close(pipe_fds[1]);
+	pass_missed_interrupt(&pid, 1);
 	drain_capture(pipe_fds[0], out);
 	close(pipe_fds[0]);
 
@@ -12009,7 +12084,7 @@ substitution_result tree_walking_executor::start_process_sub(std::string_view wh
 	const int shell_end = kind == '=' ? -1 : kind == '>' ? ends[1] : ends[0];
 
 	std::fflush(nullptr);
-	const pid_t pid = fork();
+	const pid_t pid = fork_for_keys();
 	if (pid == -1) {
 		report("fork: %s", std::strerror(errno));
 		::close(child_end);

@@ -299,8 +299,9 @@ public:
 	//
 	// A previous handler installed with SA_SIGINFO is NOT chained: this entry
 	// point has only a signal number, and inventing a `siginfo_t` to pass it
-	// would be worse than saying so. Nothing lesh installs uses SA_SIGINFO, and
-	// the sanitizers' handlers are for signals this hub never takes.
+	// would be worse than saying so. The runtime's own SIGINT handler has a
+	// plain recorder behind it, and that is chained (#458); the sanitizers'
+	// handlers are for signals this hub never takes.
 	void deliver(int signo) noexcept;
 
 	// WHETHER THIS HUB CURRENTLY HOLDS `signo` - ASKED OF THE KERNEL, not read off
