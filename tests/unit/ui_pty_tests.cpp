@@ -1239,9 +1239,15 @@ void steal_and_answer(const char* typeahead, bool cooked, bool stay, bool hang_u
 	ASSERT_TRUE(shell.wait_for(kPrompt, ++prompts)) << shell.seen();
 	{
 		std::ofstream{home.path() + "/go"} << "x\n";
-		std::string line;
-		std::ifstream taken{home.path() + "/taken"};
-		ASSERT_TRUE(std::getline(taken, line));
+		// UP TO THE LINE'S END, never to the fifo's: macOS can lose the end when the
+		// writer closes at once, and a stream reads until its buffer is full.
+		const int taken = ::open((home.path() + "/taken").c_str(), O_RDONLY | O_CLOEXEC);
+		ASSERT_GE(taken, 0);
+		char byte = 0;
+		while (byte != '\n' && (::read(taken, &byte, 1) == 1 || errno == EINTR)) {
+		}
+		::close(taken);
+		ASSERT_EQ(byte, '\n');
 	}
 	ASSERT_NE(shell.foreground(), shell.child());
 	if (hang_up) {
