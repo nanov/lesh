@@ -1645,6 +1645,8 @@ int32_t lesh_pager_menu(lesh_editor* editor, uint32_t* menu_out);
  * `lesh_pager_move` enters it, and `leave` goes back to waiting. `dismiss`
  * closes it and keeps it closed until another word begins. Each is
  * LESH_ERR_NOTFOUND when there is no such popup. */
+/* The most match spans one candidate carries into the pager. */
+#define LESH_COMPLETION_MOST_SPANS 32u
 int32_t lesh_pager_auto_begin(lesh_editor* editor);
 int32_t lesh_pager_auto_state(lesh_editor* editor, int32_t* stale_out);
 int32_t lesh_pager_auto_leave(lesh_editor* editor);

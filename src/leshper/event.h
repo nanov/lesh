@@ -285,6 +285,32 @@ struct completion_candidates {
 	// are names in, for the popup's OSC 8 links. Null for none.
 	const char* link_directory = nullptr;
 	std::size_t link_directory_size = 0;
+	// WHICH ANSWER THIS IS (#457), never 0 from a host that can filter it again
+	// (`want_refilter`).
+	std::uint64_t serial = 0;
+};
+
+// One row of an answer that still matches (#457): its index in that answer, and
+// where it matches now.
+struct refiltered_row {
+	std::uint32_t row = 0;
+	std::uint32_t first_span = 0;
+	std::uint16_t span_count = 0;
+};
+
+// The HOST's answer to `want_refilter` (#457). BORROWED, valid until the next
+// question.
+struct refiltered_candidates {
+	enum class verdict : std::uint8_t {
+		later,    // ask the sources, after the pause
+		at_once,  // `want_completion` with `held` set answers from memory, now
+		rows,     // `rows` is the whole list
+	};
+	verdict what = verdict::later;
+	const refiltered_row* rows = nullptr;
+	std::size_t count = 0;
+	const panel_span* spans = nullptr;
+	std::size_t span_count = 0;
 };
 
 // The HOST's answer to `want_history` (#253).

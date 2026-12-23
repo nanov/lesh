@@ -526,4 +526,40 @@ std::uint16_t picker_list_rows(std::uint16_t rows, const panel_options& options)
 	return static_cast<std::uint16_t>(std::clamp(list, 1, static_cast<int>(height)));
 }
 
+bool offers_nothing(const pager_state& pager, std::string_view text) noexcept {
+	if (pager.candidates.size() != 1)
+		return pager.candidates.empty();
+	const std::size_t begin = std::min(pager.replace_from.byte_offset(), text.size());
+	const std::size_t end = std::clamp(pager.replace_to.byte_offset(), begin, text.size());
+	return pager.candidates.front().text == text.substr(begin, end - begin);
+}
+
+void refilter_pager(pager_state& pager, const refiltered_candidates& answer, position replace_to) {
+	if (pager.held.empty()) {
+		pager.held.swap(pager.candidates);
+	} else {
+		for (std::size_t at = 0; at < pager.candidates.size(); ++at)
+			pager.held[pager.rows[at]] = std::move(pager.candidates[at]);
+		pager.candidates.clear();
+	}
+	pager.rows.clear();
+	pager.candidates.reserve(pager.held.size());
+	for (std::size_t at = 0; at < answer.count; ++at) {
+		const refiltered_row& row = answer.rows[at];
+		pager.candidates.push_back(std::move(pager.held[row.row]));
+		pager.candidates.back().first_span = row.first_span;
+		pager.candidates.back().span_count = row.span_count;
+		pager.rows.push_back(row.row);
+	}
+	pager.spans.clear();
+	pager.spans.append(answer.spans, answer.span_count);
+	pager.replace_to = replace_to;
+	pager.selected = 0;
+	pager.scroll_row = 0;
+	pager.unselected = true;
+	pager.moved = false;
+	pager.stale = false;
+	pager.stays = true;
+}
+
 } // namespace lesh::leshper

@@ -62,6 +62,7 @@ public:
 	}
 	void narrow(std::size_t bytes) override { _calls.push_back("narrow " + std::to_string(bytes)); }
 	void leave_to_key() override {}
+	void answer_depends_on_word() override {}
 	void files() override { _calls.push_back("files"); }
 	void directories() override { _calls.push_back("directories"); }
 	void directories_in(std::string_view base) override {
@@ -89,6 +90,7 @@ public:
 	void add_replacement(std::string_view, pager_kind, std::string_view) override {}
 	void narrow(std::size_t) override {}
 	void leave_to_key() override {}
+	void answer_depends_on_word() override {}
 	void files() override {}
 	void directories() override {}
 	void directories_in(std::string_view) override {}

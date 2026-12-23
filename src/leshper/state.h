@@ -562,9 +562,23 @@ struct pager_state {
 	// through; entered, it holds `pager`, as a popup Tab opened does.
 	bool automatic = false;
 
-	// An automatic popup whose word has grown or shrunk since it was filled:
-	// the list is the last word's until the pause ends or a key moves into it.
+	// An automatic popup whose word has moved on from its list, where the list
+	// could not follow at once (#457): it is the last word's until the pause ends
+	// or a key moves into it.
 	bool stale = false;
+
+	// THE LIST AS IT WAS GATHERED (#457), while `candidates` holds the part of it
+	// that matches the word as it is now: `held` in the order it was offered,
+	// with a hole where a candidate is in `candidates`, and `rows[i]` the hole
+	// `candidates[i]` came from. So a letter and a Backspace each move rows
+	// between the two and copy no text. Both empty until the first of them.
+	tl::vector<pager_candidate> held;
+	tl::vector<std::uint32_t> rows;
+	// The host's name for that answer; 0 for a list it cannot filter.
+	std::uint64_t answer = 0;
+	// This list took the place of one on the screen for the same word: the popup
+	// stays on the side of the line it is on.
+	bool stays = false;
 
 	// The candidates' match spans, each candidate a run of it (`first_span`,
 	// `span_count`). Empty unless the popup asked for them.
@@ -607,6 +621,10 @@ struct pager_state {
 		enter = complete_enter::moved;
 		automatic = false;
 		stale = false;
+		held.clear();
+		rows.clear();
+		answer = 0;
+		stays = false;
 		spans.clear();
 		descriptions.clear();
 		link_directory.clear();

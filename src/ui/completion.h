@@ -58,6 +58,7 @@
 #include "ui/completion_provider.h"
 #include "ui/shell_knowledge.h"
 #include "leshtl/heap.h"
+#include "leshper/event.h"
 #include "leshper/state.h"
 #include "leshtl/small_string.h"
 #include "leshtl/vector.h"
@@ -68,6 +69,7 @@
 
 namespace lesh::ui {
 
+class completer_sink;
 class directory_cache;
 
 // ---------------------------------------------------------------------------
@@ -159,6 +161,22 @@ struct completion_query {
 	// quotes, in a here-document's lines, or for a directory on a network
 	// filesystem; a slow Lua function is not called.
 	bool automatic = false;
+	// A key in the open popup asked, after `refilter` said `at_once` (#457): the
+	// providers are not asked again, what they said for this word stands.
+	bool held = false;
+};
+
+// THE HELD ANSWER, FOR THE WORD AS IT IS NOW (#457): what `completer::refilter`
+// says about the last answer it gave a pause.
+struct completion_refilter {
+	enum class verdict : std::uint8_t {
+		later,    // the sources must be asked, and that may cost: after the pause
+		at_once,  // a query with `held` set answers from memory
+		rows,     // `rows` is the whole answer; none is "nothing matches"
+	};
+	// The held candidates that match, in their order, each with its spans.
+	tl::vector<leshper::refiltered_row> rows;
+	tl::vector<leshper::panel_span> spans;
 };
 
 // ---------------------------------------------------------------------------
@@ -257,6 +275,43 @@ public:
 	// `into` is CLEARED first; a caller may reuse one across Tabs and keep its
 	// capacity.
 	virtual void complete(const completion_query& query, completion_result& into) const = 0;
+
+	// THE KEY PATH OF THE OPEN POPUP (#457). `held` is what the last `complete`
+	// filled, for a query with `automatic` set; `query` is the word with a
+	// letter more or less. No allocation, no directory read and no Lua.
+	virtual completion_refilter::verdict refilter(const completion_query& query,
+	                                              const completion_result& held,
+	                                              completion_refilter& into) const {
+		(void)query;
+		(void)held;
+		(void)into;
+		return completion_refilter::verdict::later;
+	}
+};
+
+// Which of the trio a token belongs to.
+enum class completion_source : std::uint8_t {
+	none = 0,      // nothing here can be completed
+	command = 1,   // a word in command position
+	variable = 2,  // the tail after a `$` or `${`
+	path = 3,      // everything else
+};
+
+// What the lexer found under the cursor.
+struct token_under_cursor {
+	completion_source source = completion_source::none;
+	// The component being completed: [from, cursor). For a path this excludes
+	// the directory prefix; for a variable it excludes the `$`.
+	std::size_t from = 0;
+	// The directory part of a path token, AS TYPED - `~/`, `../`, `/usr/`, or
+	// empty. Empty for the other two sources.
+	std::string_view directory;
+	// A path that is a REDIRECTION's target (#308): files, whatever the
+	// command, so the provider registry is not asked.
+	bool redirect_target = false;
+	// The cursor is inside quotes the word opened, or on a line after a `<<`
+	// (#453): text, which nobody wants completed unasked.
+	bool in_text = false;
 };
 
 // The v1 trio.
@@ -283,6 +338,9 @@ public:
 		: _knowledge(knowledge), _directories(&posix_directory_reader()), _cache(&cache) {}
 
 	void complete(const completion_query& query, completion_result& into) const override;
+	completion_refilter::verdict refilter(const completion_query& query,
+	                                      const completion_result& held,
+	                                      completion_refilter& into) const override;
 
 	// THE PROVIDER REGISTRY (#308), borrowed; null - every completer a test or
 	// the bench builds without one - is the v1 trio exactly, at exactly its
@@ -312,6 +370,10 @@ private:
 	void gather_paths(std::string_view directory, const gather_pass& pass,
 	                  tl::vector<candidate>& out, bool dirs_only = false,
 	                  std::string_view base = {}) const;
+	// The directory `gather_paths` reads for these two, unquoted and with `~`
+	// expanded. False when there is none to read.
+	[[nodiscard]] bool directory_to_read(std::string_view directory, std::string_view base,
+	                                     tl::small_string& into) const;
 	// `directory`, as the word spells it, made absolute for the popup's links
 	// (#410); `into` left empty when it cannot be (`~user/`, no `$PWD`).
 	void link_directory_of(std::string_view directory, tl::small_string& into) const;
@@ -347,36 +409,52 @@ private:
 	mutable bool _left_to_key = false;  // a provider's answer to a pause (#453)
 	mutable tl::small_string _cdpath;
 	mutable tl::vector<std::uint32_t> _cdpath_bounds;
+
+	// WHAT THE LAST PAUSE WAS ANSWERED FOR (#457), beside the providers' rows
+	// above, which stay as they were staged: enough to say which of the answer's
+	// rows a longer word keeps, and to answer a shorter one with the providers
+	// left alone. Dead (`live` false) after any other query.
+	struct held_answer {
+		bool live = false;
+		tl::small_string before;  // the line up to the word
+		tl::small_string word;    // the word as typed, its directory included
+		tl::small_string typed;   // what the names were matched against
+		std::size_t replace_from = 0;
+		match_stage stage = match_stage::prefix;
+		completion_source source{};
+		bool redirect_target = false;
+		// The settings the answer was made under.
+		leshper::complete_case match_case{};
+		bool fuzzy = false;
+		bool groups = false;
+		bool dirs_first = false;
+		// The providers' part.
+		bool answered = false;
+		bool depends_on_word = false;
+		bool want_files = false;
+		bool want_directories = false;
+		bool want_commands = false;
+		std::size_t narrowed_by = 0;
+		provider_source tier = provider_source::none;
+	};
+	// Fills `_held` from the answer just given to a pause.
+	void hold(const completion_query& query, const token_under_cursor& word,
+	          const name_matcher& match, bool answered, const completer_sink* sink,
+	          std::size_t replace_from) const;
+	// Whether the held answer still speaks for `query`'s word, by everything but
+	// the letters: the rest of the line, the settings, and the providers.
+	[[nodiscard]] bool speaks_for(const completion_query& query,
+	                              const token_under_cursor& found) const;
+	// Whether every directory a `held` query lists is in the cache.
+	[[nodiscard]] bool listings_held(const token_under_cursor& found) const;
+	mutable held_answer _held;
+	mutable tl::small_string _typed;     // `refilter`'s scratch, at its capacity
+	mutable tl::small_string _unquoted;
 };
 
 // ---------------------------------------------------------------------------
 // The pieces, exposed so the rules can be tested one at a time
 // ---------------------------------------------------------------------------
-
-// Which of the trio a token belongs to.
-enum class completion_source : std::uint8_t {
-	none = 0,      // nothing here can be completed
-	command = 1,   // a word in command position
-	variable = 2,  // the tail after a `$` or `${`
-	path = 3,      // everything else
-};
-
-// What the lexer found under the cursor.
-struct token_under_cursor {
-	completion_source source = completion_source::none;
-	// The component being completed: [from, cursor). For a path this excludes
-	// the directory prefix; for a variable it excludes the `$`.
-	std::size_t from = 0;
-	// The directory part of a path token, AS TYPED - `~/`, `../`, `/usr/`, or
-	// empty. Empty for the other two sources.
-	std::string_view directory;
-	// A path that is a REDIRECTION's target (#308): files, whatever the
-	// command, so the provider registry is not asked.
-	bool redirect_target = false;
-	// The cursor is inside quotes the word opened, or on a line after a `<<`
-	// (#453): text, which nobody wants completed unasked.
-	bool in_text = false;
-};
 
 // C-6, and nothing above it: classify the token under `cursor` (#139, §6.9).
 //

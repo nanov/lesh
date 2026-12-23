@@ -498,7 +498,7 @@ fallthrough to_vi_word_end{"accept_autosuggestion_word", "vi_word_end"};
 // and not once per candidate. pager_actions.cpp has the same eight lines for
 // its re-list: each file sees abi.h and nothing else.
 bool copy_completion_spans(lesh_editor* editor, size_t index) {
-	constexpr size_t kMostSpans = 32;
+	constexpr size_t kMostSpans = LESH_COMPLETION_MOST_SPANS;
 	uint32_t pairs[2 * kMostSpans];
 	size_t count = 0;
 	if (lesh_completion_spans(editor, index, pairs, kMostSpans, &count) != LESH_OK)

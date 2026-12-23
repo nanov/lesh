@@ -1046,6 +1046,7 @@ add_executable(lesh_tests
 	tests/unit/leshper_popup_tests.cpp
 	tests/unit/leshper_auto_popup_tests.cpp
 	tests/unit/ui_auto_popup_tests.cpp
+	tests/unit/ui_popup_refilter_tests.cpp
 	tests/unit/leshper_hyperlink_tests.cpp
 	tests/unit/leshper_row_template_tests.cpp
 	tests/unit/leshnici_builtins_tests.cpp

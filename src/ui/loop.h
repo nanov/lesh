@@ -571,10 +571,11 @@ enum class fiber_group : std::uint8_t {
 // both require.
 struct reactor_lane;
 
-// How long typing rests before the automatic popup is asked for (#453). 75 ms
-// sits between two keys of a fast typist (60-80 ms) and what reads as a wait
-// (100 ms): a run of keys asks the completer once, when it stops.
-inline constexpr std::chrono::milliseconds popup_pause_length{75};
+// How long typing rests before the automatic popup is asked for (#453): its
+// first opening, and an open list the key itself could not filter (#457). 50 ms
+// is under two keys of a fast typist (60-80 ms), so a run of keys may open it
+// between two of them; what that costs is one query, off the key's own turn.
+inline constexpr std::chrono::milliseconds popup_pause_length{50};
 
 // What one turn did. A value rather than a log line, so a test can assert on it.
 struct turn_result {

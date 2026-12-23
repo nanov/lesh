@@ -518,6 +518,39 @@ TEST(UiRexPlacement, OverTheSavedRowsWhenBelowCannotHoldIt) {
 	EXPECT_TRUE(place_popup(12, 30, 0, 10, 1, 23, 24, 80, popup_side::above, 18).over);
 }
 
+// #457: a list a letter made shorter or longer stays on the side it is on.
+TEST(UiRexPlacement, APopupThatStandsStaysOnItsSide) {
+	using leshper::place_popup;
+	using leshper::popup_side;
+	using leshper::popup_stands;
+	const auto at = [](popup_side side, std::uint16_t height, std::uint16_t top, std::uint16_t saved,
+	                   popup_stands stands) {
+		return place_popup(height, 30, 0, 10, 1, top, 24, 80, side, saved, 0, stands);
+	};
+	const auto stands_at = [&](popup_side side, std::uint16_t height, std::uint16_t saved, popup_stands now) {
+		return static_cast<int>(at(side, height, 18, saved, now).stands());
+	};
+	const auto is = [](popup_stands where) { return static_cast<int>(where); };
+	// `above`: five rows are free under the word.
+	EXPECT_EQ(stands_at(popup_side::above, 10, 0, popup_stands::nowhere), is(popup_stands::above));
+	EXPECT_EQ(stands_at(popup_side::above, 3, 0, popup_stands::nowhere), is(popup_stands::below));
+	EXPECT_EQ(stands_at(popup_side::above, 3, 0, popup_stands::above), is(popup_stands::above));
+	EXPECT_EQ(stands_at(popup_side::above, 10, 0, popup_stands::below), is(popup_stands::below));
+	for (const popup_side side : {popup_side::below, popup_side::above}) {
+		// Below, and now taller than the rows there: below, its list scrolls.
+		EXPECT_EQ(stands_at(side, 10, 18, popup_stands::nowhere), is(popup_stands::over));
+		EXPECT_EQ(stands_at(side, 10, 18, popup_stands::below), is(popup_stands::below));
+		EXPECT_EQ(at(side, 10, 18, 18, popup_stands::below).at.rows, 5);
+		EXPECT_EQ(at(side, 10, 18, 18, popup_stands::below).reserve, 0);
+		// Over the output, and now short enough for below: over.
+		EXPECT_EQ(stands_at(side, 3, 18, popup_stands::over), is(popup_stands::over));
+		// No room left where it stood: the rule for a new one.
+		EXPECT_EQ(at(side, 10, 23, 0, popup_stands::below), at(side, 10, 23, 0, popup_stands::nowhere));
+		EXPECT_EQ(at(side, 10, 2, 0, popup_stands::above), at(side, 10, 2, 0, popup_stands::nowhere));
+		EXPECT_EQ(at(side, 10, 2, 0, popup_stands::over), at(side, 10, 2, 0, popup_stands::nowhere));
+	}
+}
+
 TEST(UiRexPlacement, NeverOnTheLastColumn) {
 	const auto right = leshper::place_popup(5, 30, 0, 70, 1, 23, 24, 80, leshper::popup_side::below, 10);
 	ASSERT_TRUE(right.over);

@@ -193,6 +193,9 @@ public:
 	// when it cannot be read, and valid until the next call into the cache.
 	[[nodiscard]] std::size_t sync_path(std::string_view path);
 	[[nodiscard]] const directory_listing* path_listing(std::size_t index);
+	// Whether every element of `path` answers without a directory read, right
+	// now (#457): each one loaded and its watch quiet, or known absent.
+	[[nodiscard]] bool path_held(std::string_view path);
 
 	// THE WARM, IN STEPS (#356). The cold read - ~1.8 ms over a 27-element PATH,
 	// against ~0.3 us warm - used to run at the command boundary, before the
@@ -226,6 +229,9 @@ public:
 	// `directory`'s listing (empty is the working directory), null when it cannot
 	// be read. Valid until the next call into the cache.
 	[[nodiscard]] const directory_listing* listing(std::string_view directory);
+	// Whether `listing(directory)` answers without a directory read, right now
+	// (#457).
+	[[nodiscard]] bool listing_held(std::string_view directory);
 
 	// --- What a test and the measurement read ------------------------------
 

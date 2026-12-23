@@ -17,6 +17,7 @@ void offer_value(const spec::command_spec& spec, spec::index v, const provider_r
 	if (one.from != 0)
 		offer_sources(one.from, request, sink);
 	if (one.dynamic != spec::kNone && hooks != nullptr && hooks->dynamic != nullptr) {
+		sink.answer_depends_on_word();
 		provider_call call{&request, &sink};
 		(void)hooks->dynamic(&call, userdata, one.dynamic, at);
 	}

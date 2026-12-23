@@ -555,7 +555,7 @@ lesh.keymap.set("viins", "ctrl+k", "complete_popup")
 
 With `menu = "popup"`, Tab opens the same popup.
 
-**Opening it as you type.** `lesh.complete{ auto = true }` opens the popup 75 ms
+**Opening it as you type.** `lesh.complete{ auto = true }` opens the popup 50 ms
 after the last key, when the cursor is at the end of a word. It is the popup
 `complete_popup` opens, with the same rows, `popup` settings and sources.
 
@@ -581,8 +581,27 @@ Once you have moved into it, the keys are those of a popup Tab opened. Typing
 gives them back to the line. A key typed before the popup was on the screen
 always goes to the line. The keys above are in the `pager_auto` keymap.
 
-The popup closes when nothing matches, or when the only match is the word as
-typed. It does not open on an empty line, inside quotes, in a comment, in a
+While the popup is open, each letter and each Backspace updates the list at
+once. The new list appears together with the typed character. The popup stays on
+its side of the line, and it does not get narrower while the word grows.
+
+Some keys change what is asked for, not only the word. Then the old rows stay
+until the new list arrives, 50 ms after the last key:
+
+- `/`, `=`, `:`, `@`, a quote, a backslash or another special character
+- a letter in an option with one dash, such as `-l`
+- any key, when a Lua function was asked for this word
+- a Backspace that needs a directory lesh has not read, or one that has changed
+
+A file created while the popup is open appears when lesh asks again.
+
+With the popup closed, Backspace leaves it closed, and the next letter opens it.
+There are two exceptions. Backspace brings the list back right after you accepted
+a candidate, and after the last letter closed the list because nothing else
+matched.
+
+The popup closes at once when nothing matches, or when the only match is the word
+as typed. It does not open on an empty line, inside quotes, in a comment, in a
 here-document, in vi command mode, after a paste, or while a history search or
 another panel is open.
 

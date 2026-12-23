@@ -2879,6 +2879,8 @@ void event_loop::render() {
 	in.reserve_rows = _line_reserve;
 	in.frame_top = _frame_top;
 	in.save_under_rows = _save_under ? _save_under->rows_above() : 0;
+	if (popup && _state.pager.stays && _have_previous)
+		in.popup_stood = _previous.popup_stood;
 	if (_registry != nullptr) {
 		in.popup_look = &_registry->completion.popup;
 		in.kinds = &_registry->kinds;

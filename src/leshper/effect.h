@@ -191,12 +191,27 @@ struct want_completion {
 	// Nobody pressed a key for this (#453): the completer answers only what a
 	// pause in the typing may ask for.
 	bool automatic = false;
+	// A key in the open popup did, after `want_refilter` said `at_once` (#457):
+	// what the providers said for this word stands.
+	bool held = false;
 
 	friend bool operator==(const want_completion& a, const want_completion& b) noexcept {
 		return a.computed_against == b.computed_against && a.buffer == b.buffer
 		       && a.length == b.length && a.cursor == b.cursor && a.settings == b.settings
-		       && a.popup == b.popup && a.automatic == b.automatic;
+		       && a.popup == b.popup && a.automatic == b.automatic && a.held == b.held;
 	}
+};
+
+// Ask the HOST which rows of an answer the word still matches (#457): the open
+// automatic popup's question on every letter and Backspace, inside the key's
+// turn. The buffer is the TARGET's, borrowed for the call. `serial` names the
+// answer the list came from; a host that has given another since says `later`.
+struct want_refilter {
+	const char* buffer = nullptr;
+	std::size_t length = 0;
+	std::size_t cursor = 0;
+	const completion_settings* settings = nullptr;
+	std::uint64_t serial = 0;
 };
 
 // Ask the HOST for one entry of a history walk (#253; #168's skeleton named the

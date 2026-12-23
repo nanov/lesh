@@ -9279,6 +9279,35 @@ TEST(UiPtyAutoPopup, TheKeyFromTheDocsTurnsItOnAndOff) {
 	EXPECT_TRUE(t.line("cat alb")) << t.dump();
 }
 
+// #457: the popup stands still while the word is typed - the same column and the
+// same width with the longest row gone - and Backspace over a closed one opens
+// nothing.
+TEST(UiPtyAutoPopup, ItStandsStillWhileItsListFollowsTheWord) {
+	auto_popup_shell t{auto_popup_shell::kAuto};
+	t.run("echo x > alongest-of-the-names.txt; clear");
+	t.shell.type("cat al");
+	const auto row_and_edges = [&] {
+		const replayed_screen s = t.screen();
+		for (std::uint16_t at = 0; at < 24; ++at)
+			if (const std::size_t left = s.row(at).find("f alpha.txt"); left != std::string::npos)
+				return std::pair{left, s.row(at).size()};
+		return std::pair{std::string::npos, std::size_t{0}};
+	};
+	ASSERT_TRUE(t.until([](const replayed_screen& s) {
+		return s.row_holding("f alongest") >= 0 && s.row_holding("f alpha.txt") >= 0;
+	})) << t.dump();
+	const auto opened = row_and_edges();
+	t.shell.type("p");
+	ASSERT_TRUE(t.until([](const replayed_screen& s) { return s.row_holding("f alongest") < 0; })) << t.dump();
+	EXPECT_EQ(row_and_edges(), opened) << t.dump();
+	EXPECT_TRUE(t.popup(1)) << t.dump();
+	t.shell.type("\x1b");
+	ASSERT_TRUE(t.popup(0)) << t.dump();
+	t.shell.type("\x7f");
+	EXPECT_TRUE(t.line("cat al")) << t.dump();
+	EXPECT_TRUE(t.never_a_popup()) << t.dump();
+}
+
 TEST(UiPtyAutoPopup, AtTheBottomThePromptMovesUpOnceAndNeverBack) {
 	auto_popup_shell t{auto_popup_shell::kAuto, nullptr, 80, 10};
 	t.run("clear; for i in 1 2 3 4 5 6 7 8 9 10 11 12; do echo row$i; done");

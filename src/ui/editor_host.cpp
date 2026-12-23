@@ -136,7 +136,16 @@ bool editor_host::carry_out(const leshper::want_completion& what,
 	query.settings = what.settings;
 	query.popup = what.popup;
 	query.automatic = what.automatic;
+	query.held = what.held;
 	_completion->complete(query, _answer);
+	answer.serial = ++_answer_serial;
+	if (what.automatic) {
+		// ROOM FOR THE KEYS THAT FILTER IT (#457), taken here so they take none:
+		// every row, and the spans a longer word gives them - one each, but for
+		// a subsequence's, which has at most one a letter.
+		_refiltered.rows.reserve(_answer.candidates.size());
+		_refiltered.spans.reserve(_answer.candidates.size() + 2 * _answer.spans.size());
+	}
 
 	answer.computed_against = what.computed_against;
 	answer.items = _answer.candidates.empty() ? nullptr : _answer.candidates.data();
@@ -153,6 +162,32 @@ bool editor_host::carry_out(const leshper::want_completion& what,
 	answer.link_directory = _answer.link_directory.empty() ? nullptr : _answer.link_directory.data();
 	answer.link_directory_size = _answer.link_directory.size();
 	return true;
+}
+
+leshper::refiltered_candidates editor_host::carry_out(const leshper::want_refilter& what) {
+	using leshper::refiltered_candidates;
+	refiltered_candidates answer;
+	if (_completion == nullptr || what.serial != _answer_serial || what.buffer == nullptr)
+		return answer;
+	completion_query query;
+	query.buffer = std::string_view{what.buffer, what.length};
+	query.cursor = what.cursor;
+	query.settings = what.settings;
+	query.popup = true;
+	query.automatic = true;
+	switch (_completion->refilter(query, _answer, _refiltered)) {
+		case completion_refilter::verdict::later: return answer;
+		case completion_refilter::verdict::at_once:
+			answer.what = refiltered_candidates::verdict::at_once;
+			return answer;
+		case completion_refilter::verdict::rows: break;
+	}
+	answer.what = refiltered_candidates::verdict::rows;
+	answer.rows = _refiltered.rows.data();
+	answer.count = _refiltered.rows.size();
+	answer.spans = _refiltered.spans.data();
+	answer.span_count = _refiltered.spans.size();
+	return answer;
 }
 
 bool editor_host::carry_out(const leshper::want_history& what, leshper::history_entry& answer) {

@@ -49,6 +49,7 @@
 #include "ui/reactors.h"
 #include "ui/shell_side.h"
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -1284,6 +1285,137 @@ void bench_reload(const std::string& config) {
 	});
 }
 
+// A KEY IN THE OPEN AUTOMATIC POPUP (#457): a letter and a Backspace, over a
+// directory that holds that many names, and over as many commands on `$PATH`.
+// "step" is the editor alone - the filtering - and "to idle" the key through the
+// loop, the frame written. "past" is a Backspace past the word the list was
+// gathered for, answered from the directory cache.
+void bench_popup() {
+	std::printf("\nA key in the open popup (#457)\n");
+	struct one_path final : public ui::shell_knowledge {
+		std::string value;
+		[[nodiscard]] ui::command_kind classify(std::string_view) const override {
+			return ui::command_kind::unknown;
+		}
+		[[nodiscard]] bool path(std::string_view& out) const override {
+			out = value;
+			return true;
+		}
+		// About what a shell has.
+		void enumerate(ui::name_domain which, tl::vector<tl::small_string>& into) const override {
+			if (which == ui::name_domain::builtin)
+				for (int i = 0; i < 90; ++i)
+					into.emplace_back("builtin" + std::to_string(i));
+			if (which == ui::name_domain::function)
+				for (int i = 0; i < 100; ++i)
+					into.emplace_back("function" + std::to_string(i));
+		}
+	};
+	for (const std::size_t count : {std::size_t{10}, std::size_t{500}, std::size_t{5000}}) {
+		char scratch[] = "/tmp/lesh_bench_popup.XXXXXX";
+		if (::mkdtemp(scratch) == nullptr)
+			return;
+		const std::string where{scratch};
+		for (std::size_t i = 0; i < count; ++i) {
+			// `na...`, half of them `nam...`.
+			const std::string name =
+				where + (i % 2 == 0 ? "/name-" : "/nasty-") + std::to_string(i) + ".txt";
+			const int fd = ::open(name.c_str(), O_CREAT | O_WRONLY, 0755);
+			if (fd >= 0)
+				::close(fd);
+		}
+		for (const bool commands : {false, true}) {
+			one_path knowledge;
+			knowledge.value = where;
+			ui::directory_cache cache;
+			ui::shell_completer completer{&knowledge, cache};
+			ui::provider_registry providers;
+			completer.set_providers(&providers);
+			ui::editor_host host{&knowledge, &completer, &cache};
+			driven_loop driver;
+			ui::event_loop loop{driver.fds(), driver.options};
+			leshper::registry& actions = leshper::context_of(loop.editor()).actions();
+			actions.host = &host;
+			actions.completion.auto_open = true;
+			loop.attach_registry(actions);
+			loop.enter_read();
+			loop.editor().columns = 100;
+			loop.editor().rows = 40;
+			const auto to_idle = [&](std::string_view keys) {
+				driver.type(keys);
+				do {
+					benchmark_sink += loop.turn(0).events;
+				} while (loop.scheduler().runnable());
+			};
+			to_idle(commands ? std::string{"n"} : "cat " + where + "/n");
+			while (!loop.editor().pager.showing())
+				benchmark_sink += loop.turn(5).events;
+			loop.turn(0);
+			const auto key = [&](char32_t which) {
+				benchmark_sink += leshper::step(loop.editor(), leshper::key_event::of(which)).size();
+			};
+			const std::string what = std::to_string(count) + (commands ? " commands" : " files");
+			// One op is a letter and its Backspace; the row is one key.
+			const std::size_t rounds = count > 1000 ? 200 : 2000;
+			const auto row = [&](const char* name, double pair) {
+				if (!loop.editor().pager.showing() || loop.editor().pager.stale)
+					std::printf("  THE LIST DID NOT FOLLOW\n");
+				std::printf("  %-14s %-34s %9.2f us a key\n", what.c_str(), name, pair / 2000.0);
+			};
+			// The best of ten: other work on the machine only ever adds.
+			const auto best = [](std::size_t times, auto&& body) {
+				double least = time_ns(times / 10, body);
+				for (int i = 0; i < 9; ++i)
+					least = std::min(least, time_ns(times / 10, body));
+				return least;
+			};
+			row("step, a letter and back", best(rounds, [&] { key(U'a'); key(0x7F); }));
+			key(U'a');
+			row("step, to half of it and back", best(rounds, [&] { key(U'm'); key(0x7F); }));
+			key(0x7F);
+			row("to idle, a letter and back", best(rounds, [&] { to_idle("a"); to_idle("\x7f"); }));
+			// Gathered for `na`, so `n` is past it.
+			to_idle("\x15");
+			to_idle(commands ? std::string{"na"} : "cat " + where + "/na");
+			while (!loop.editor().pager.showing())
+				benchmark_sink += loop.turn(5).events;
+			std::vector<double> costs;
+			for (int i = 0; i < 5; ++i) {
+				const auto started = steady_clock::now();
+				key(0x7F);
+				costs.push_back(static_cast<double>(
+					duration_cast<nanoseconds>(steady_clock::now() - started).count()));
+				if (loop.editor().pager.stale)
+					std::printf("  IT WAITED FOR THE PAUSE\n");
+				// Gathered for `na` again.
+				to_idle("\x15");
+				to_idle(commands ? std::string{"na"} : "cat " + where + "/na");
+				while (!loop.editor().pager.showing())
+					benchmark_sink += loop.turn(5).events;
+			}
+			std::sort(costs.begin(), costs.end());
+			std::printf("  %-14s %-34s %9.2f us\n", what.c_str(), "step, Backspace past the gathering",
+			            costs.front() / 1000.0);
+			// And what the pause asks: the whole query.
+			ui::completion_result answer;
+			const std::string text = commands ? std::string{"n"} : "cat " + where + "/n";
+			ui::completion_query query{text, text.size()};
+			query.popup = query.automatic = true;
+			std::printf("  %-14s %-34s %9.2f us\n", what.c_str(), "a fresh query",
+			            best(rounds, [&] {
+				            completer.complete(query, answer);
+				            benchmark_sink += answer.candidates.size();
+			            }) / 1000.0);
+		}
+		if (DIR* dir = ::opendir(where.c_str()); dir != nullptr) {
+			while (const dirent* one = ::readdir(dir))
+				(void)::unlinkat(::dirfd(dir), one->d_name, 0);
+			::closedir(dir);
+		}
+		::rmdir(where.c_str());
+	}
+}
+
 int main(int argc, char** argv) {
 	// `lesh_bench reload [dir]` times a config reload (#277).
 	if (argc > 1 && std::string_view{argv[1]} == "reload") {
@@ -1330,6 +1462,11 @@ int main(int argc, char** argv) {
 	// `lesh_bench completion` runs the completion rows alone (#371).
 	if (argc > 1 && std::string_view{argv[1]} == "completion") {
 		bench_complete();
+		return 0;
+	}
+	// `lesh_bench popup` runs a key in the open automatic popup alone (#457).
+	if (argc > 1 && std::string_view{argv[1]} == "popup") {
+		bench_popup();
 		return 0;
 	}
 	// `lesh_bench editor` runs the editor's own rows alone (#350 stage 6b).
