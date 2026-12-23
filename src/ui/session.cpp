@@ -653,6 +653,14 @@ private:
 	static std::int32_t cancel_line(lesh_editor* editor, const lesh_invocation* how, void* self);
 	static std::int32_t end_of_file(lesh_editor* editor, const lesh_invocation* how, void* self);
 
+	// `copy_to_clipboard`: the active region, else the whole buffer, to the
+	// system clipboard (OSC 52). `copy_kill_to_clipboard`: the last kill.
+	// Here and not in builtin_actions.cpp because the writer is the loop's.
+	static std::int32_t copy_to_clipboard(lesh_editor* editor, const lesh_invocation* how,
+	                                      void* self);
+	static std::int32_t copy_kill_to_clipboard(lesh_editor* editor, const lesh_invocation* how,
+	                                           void* self);
+
 	// The prompt's own wake, dispatched by the loop's timer topic (#129's
 	// `lesh_timer_start`, §6.10's tick). A fourth action for the same reason the
 	// three above are here: it needs the session.
@@ -1152,6 +1160,11 @@ void session::register_line_actions() {
 		[](lesh_editor* editor, const lesh_invocation*, void*) -> std::int32_t {
 			return lesh_run_shell_function(editor, kEditCommandLine.data());
 		},
+		// #410's opt-in copies, bound to nothing: OSC 52 through the loop's
+		// `write_clipboard`, framed, gated and capped as `lesh.term.clipboard`
+		// is. Kill and yank never reach the system clipboard by themselves.
+		&session::copy_to_clipboard,
+		&session::copy_kill_to_clipboard,
 	};
 	static_assert(std::size(bodies) == std::size(session_action_names),
 	              "one body per name in session_action_names");
@@ -1931,6 +1944,48 @@ std::int32_t session::accept_line(lesh_editor* editor, const lesh_invocation*, v
 		return lesh_buffer_replace(editor, cursor, cursor, "\n", 1);
 	}
 	return lesh_accept_line(editor);
+}
+
+std::int32_t session::copy_to_clipboard(lesh_editor* editor, const lesh_invocation*,
+                                        void* self) {
+	session& me = *static_cast<session*>(self);
+	std::size_t from = 0;
+	std::size_t to = 0;
+	std::int32_t active = 0;
+	if (lesh_selection_get(editor, &from, &to, &active) != LESH_OK)
+		return LESH_ERR_INVAL;
+	if (active == 0) {
+		from = 0;
+		to = SIZE_MAX;   // the read clamps: the whole buffer
+	} else {
+		// vi's visual region includes the cluster under the cursor, as its own
+		// verbs make it (vi.cpp's `visual_finish`); the selection does not.
+		const auto& layers = me._loop.editor().keymaps.layers;
+		if (!layers.empty() && layers.back().view() == "vi_visual")
+			(void)lesh_position_move(editor, to, LESH_MOTION_NEXT_CLUSTER, &to);
+	}
+	std::size_t length = 0;
+	(void)lesh_buffer_read(editor, from, to, nullptr, 0, &length);
+	me._accept_scratch.resize(length);
+	if (lesh_buffer_read(editor, from, to, me._accept_scratch.data(), length, &length) != LESH_OK)
+		return LESH_ERR_INVAL;
+	(void)me._loop.write_clipboard(me._accept_scratch.view());
+	return LESH_OK;
+}
+
+std::int32_t session::copy_kill_to_clipboard(lesh_editor* editor, const lesh_invocation*,
+                                             void* self) {
+	session& me = *static_cast<session*>(self);
+	std::size_t length = 0;
+	// Nothing killed yet: nothing to copy, and not an error.
+	if (lesh_kill_get(editor, nullptr, nullptr, 0, &length, nullptr) == LESH_ERR_NOTFOUND)
+		return LESH_OK;
+	me._accept_scratch.resize(length);
+	if (lesh_kill_get(editor, nullptr, me._accept_scratch.data(), length, &length, nullptr)
+	    != LESH_OK)
+		return LESH_ERR_INVAL;
+	(void)me._loop.write_clipboard(me._accept_scratch.view());
+	return LESH_OK;
 }
 
 std::int32_t session::cancel_line(lesh_editor* editor, const lesh_invocation*, void* self) {

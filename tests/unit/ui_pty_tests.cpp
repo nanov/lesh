@@ -8019,6 +8019,48 @@ TEST(UiPty, TheClipboardIsOsc52FramedAtThePromptAndAtOnceFromACommand) {
 	ASSERT_TRUE(shell.wait_for("\x1b]52;c;YXQgdGhlIHByb21wdA==\x1b\\")) << shell.seen();
 }
 
+// #410's opt-in actions: bound by the rc, they copy the buffer and the last
+// kill. The kill itself copies nothing.
+TEST(UiPty, CopyToClipboardCopiesTheBufferAndCopyKillTheLastKill) {
+	const scratch_home home{std::string{kRc}
+	                        + "bind '<C-t>' copy_to_clipboard\n"
+	                          "bind '<C-o>' copy_kill_to_clipboard\n"};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt)) << shell.seen();
+	shell.type("\x0f");   // nothing killed yet: nothing written
+	shell.type("echo hi");
+	ASSERT_TRUE(shell.wait_for_uncoloured("echo hi")) << shell.seen();
+	EXPECT_EQ(shell.count_of("\x1b]52;"), 0u) << shell.seen();
+	shell.type("\x14");
+	// base64('echo hi')
+	ASSERT_TRUE(shell.wait_for("\x1b]52;c;ZWNobyBoaQ==\x1b\\")) << shell.seen();
+	// Ctrl-A, Ctrl-K: killed, and not copied.
+	shell.type("\x01\x0bxyzzy");
+	ASSERT_TRUE(shell.wait_for("xyzzy")) << shell.seen();
+	EXPECT_EQ(shell.count_of("\x1b]52;"), 1u) << "a kill copied: " << shell.seen();
+	shell.type("\x0f");
+	ASSERT_TRUE(shell.wait_for("\x1b]52;c;ZWNobyBoaQ==\x1b\\", 2)) << shell.seen();
+	EXPECT_EQ(shell.count_of("\x1b]52;"), 2u) << shell.seen();
+}
+
+TEST(UiPty, CopyToClipboardInViVisualCopiesTheRegionInclusively) {
+	const scratch_home home{std::string{kRc} + "set -o vi\n"
+	                        + "bind -m vi_command '<C-t>' copy_to_clipboard\n"};
+	home.write_config("init.lua", "lesh.terminal{ cursor = true }\n");
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt)) << shell.seen();
+	shell.type("echo hello");
+	ASSERT_TRUE(shell.wait_for_uncoloured("echo hello")) << shell.seen();
+	shell.type("\x1b");
+	ASSERT_TRUE(shell.wait_for("\x1b[1 q")) << shell.seen();
+	// `0v e`: `echo` selected, its last letter under the cursor.
+	shell.type("0ve\x14");
+	// base64('echo')
+	ASSERT_TRUE(shell.wait_for("\x1b]52;c;ZWNobw==\x1b\\")) << shell.seen();
+}
+
 TEST(UiPty, ATerminalWithNo1004IsNotAskedAgain) {
 	const scratch_home home{kRc};
 	home.write_config("init.lua", kFocusInit);

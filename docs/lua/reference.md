@@ -876,6 +876,24 @@ Otherwise it writes nothing and returns `false` and the reason:
 Before the terminal answers it tries: a terminal that does not know OSC 52
 ignores it. Reading the clipboard back is not supported.
 
+Two line-editor actions copy through the same path, with the same cap and the
+same gate. No key is bound to either; bind one with `bind`, `bindkey` or
+`lesh.keymap.set`:
+
+| Action | Copies |
+|---|---|
+| `copy_to_clipboard` | the active selection (vi visual mode's region includes the character under the cursor), else the whole line |
+| `copy_kill_to_clipboard` | the text the last kill or vi yank took; nothing when nothing was killed yet |
+
+Killing and yanking never touch the system clipboard on their own. A copy that
+is refused writes nothing and says nothing.
+
+```sh
+bind '<C-t>' copy_to_clipboard                   # emacs
+bind -m vi_command '<C-t>' copy_to_clipboard     # vi, visual mode too
+bindkey '^O' copy_kill_to_clipboard
+```
+
 Three events go with it (see `lesh.on`). `term_caps` runs once, when DA1 closes
 the probe; a handler subscribed after that runs at the next turn of the prompt,
 alone. Its argument is `lesh.term.caps` itself. `color_scheme` runs when the
