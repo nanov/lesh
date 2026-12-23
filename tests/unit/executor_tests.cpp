@@ -1260,6 +1260,7 @@ TEST_F(ExecutorTest, AnUnwindBeforeAndKeepsTheStatusTheBuiltinReported) {
 // --- `break 0` is an error, not a no-op ---------------------------------------
 
 TEST_F(ExecutorTest, AZeroOperandToBreakIsAnError) {
+	state.install_emulation({emulation::sh, true});
 	// Zero levels is what consume_loop_flow reads as "already arrived", so the
 	// break vanished and the loop ran on into `echo reached`. break-p.tst's
 	// 'zero operand' wants a diagnostic and a non-zero status; dash exits 2.
@@ -1272,6 +1273,7 @@ TEST_F(ExecutorTest, AZeroOperandToBreakIsAnError) {
 }
 
 TEST_F(ExecutorTest, ANonNumericOrNegativeOperandToBreakIsAnError) {
+	state.install_emulation({emulation::sh, true});
 	// atoi answered 0 for `x` and -1 for `-1`, and a negative level would make
 	// `--_flow_level <= 0` true at the first loop - indistinguishable from 1.
 	EXPECT_EQ(run("for i in 1; do break x; done 2>/dev/null"), 2);
@@ -2033,6 +2035,9 @@ TEST_F(ExecutorTest, ABreakWithNoEnclosingLoopDoesNothing) {
 	EXPECT_EQ(capture("if :; then break; echo x; fi"), "x\n");
 	// The operand is still checked: `break 0` is an error whether or not there is
 	// a loop to break, which is the rule the previous fix in this area established.
+	// zsh's error abort is 1 (A07control); dash's error is 2.
+	EXPECT_EQ(run("break 0 2>/dev/null"), 1);
+	state.install_emulation({emulation::sh, true});
 	EXPECT_EQ(run("break 0 2>/dev/null"), 2);
 }
 
@@ -2433,6 +2438,17 @@ TEST_F(ExecutorTest, ZshDiagnosticsWordTheCommonFailuresAsZshDoes) {
 TEST_F(ExecutorTest, ShKeepsDashsWordsForTest) {
 	state.install_emulation({emulation::sh, true});
 	EXPECT_EQ(capture("eval '[ -n a b ]' 2>&1; echo $?"), "lesh:1:1: [: b: unexpected operator\n2\n");
+}
+
+TEST_F(ExecutorTest, ZshBreakWithALevelThatIsNotPositiveAbortsTheEval) {
+	grammar_from_state = true;
+	EXPECT_EQ(capture("eval 'for i in 1 2; do continue 0; echo no; done; echo no' 2>&1; echo $?; "
+	                  "eval 'for i in 1; do break -2; done' 2>&1; echo after"),
+	          "(eval):continue:1: argument is not positive: 0\n1\n"
+	          "(eval):break:1: argument is not positive: -2\nafter\n");
+	state.install_emulation({emulation::sh, true});
+	EXPECT_EQ(capture("(for i in 1; do break 0; done; echo not reached) 2>/dev/null; echo $?"),
+	          "2\n");
 }
 
 // #273: every `shift` moved every remaining parameter, so draining N of them one

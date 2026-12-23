@@ -55,3 +55,15 @@ f() {
   echo "OPTIND=$OPTIND"
 }
 f -a +b
+
+# --- break and continue ----------------------------------------------------------
+
+--- a level that is not positive aborts the eval, status 1
+eval 'for i in 1 2; do
+  continue 0
+  echo not reached
+done
+echo not reached either' 2>&1; echo $?
+eval 'for i in 1 2; do break -1; done' 2>&1; echo $?
+eval 'for i in 1 2; do break nonsense; done' 2>&1; echo $?
+echo after

@@ -4093,7 +4093,10 @@ builtin_result builtin_shift(shell_state& state, char** argv) {
 // `break x` both reach atoi as something <= 0, and a NEGATIVE level would make
 // consume_loop_flow's `--_flow_level <= 0` true at the first loop and leave the
 // operand indistinguishable from 1.
-bool read_flow_level(std::string_view name, char* const* argv, int& level) {
+//
+// zsh's words under zshdiagnostics, `(eval):break:2: argument is not positive: 0`.
+bool read_flow_level(const shell_state& state, std::string_view name, char* const* argv,
+                     int& level) {
 	const size_t operand = first_operand(argv);
 	if (argv[operand] == nullptr)
 		return true;  // no operand: the default of one stands
@@ -4113,29 +4116,48 @@ bool read_flow_level(std::string_view name, char* const* argv, int& level) {
 	const int64_t value =
 		parsed.status == numeric_parse::not_a_number ? 0 : parsed.value;
 	if (value == 0) {
-		report("%.*s: %.*s: not a positive integer",
-		       static_cast<int>(name.size()), name.data(),
-		       static_cast<int>(text.size()), text.data());
+		// zsh names the number it read, which is 0 for anything not one.
+		if (state.opts().on(zsh_opt::opt::zshdiagnostics)) {
+			const bool negative =
+			    text.size() > 1 && text[0] == '-' && text[1] != '0' &&
+			    text.find_first_not_of("0123456789", 1) == std::string_view::npos;
+			const std::string_view shown = negative ? text : std::string_view{"0"};
+			report_zsh(name, "argument is not positive: %.*s", static_cast<int>(shown.size()),
+			           shown.data());
+		} else {
+			report("%.*s: %.*s: not a positive integer",
+			       static_cast<int>(name.size()), name.data(),
+			       static_cast<int>(text.size()), text.data());
+		}
 		return false;
 	}
 	level = static_cast<int>(value);
 	return true;
 }
 
-builtin_result builtin_break(shell_state&, char** argv) {
+// A level `break` or `continue` refused: 2, as for any other builtin's usage
+// error, and what dash answers. Both are SPECIAL, so try_run_builtin turns the
+// non-zero status into an exit for a non-interactive shell - which is what dash
+// does too. zsh makes it its error abort instead, status 1: the loop and the
+// rest of the `eval` are abandoned and the shell goes on. Not bash's, which
+// breaks the loop with status 1, so the bash preset keeps the floor's answer.
+builtin_result refused_flow_level(const shell_state& state) {
+	if (state.opts().on(zsh_opt::opt::zshdiagnostics) && state.opts().on(zsh_opt::opt::errorabort))
+		return {1, control_flow::exit_shell, 1, failure_kind::aborts};
+	return {2};
+}
+
+builtin_result builtin_break(shell_state& state, char** argv) {
 	int level = 1;
-	// 2, as for any other builtin's usage error, and what dash answers. `break` is
-	// SPECIAL, so try_run_builtin turns the non-zero status into an exit for a
-	// non-interactive shell - which is what dash does too.
-	if (!read_flow_level("break", argv, level))
-		return {2};
+	if (!read_flow_level(state, "break", argv, level))
+		return refused_flow_level(state);
 	return {0, control_flow::break_loop, level};
 }
 
-builtin_result builtin_continue(shell_state&, char** argv) {
+builtin_result builtin_continue(shell_state& state, char** argv) {
 	int level = 1;
-	if (!read_flow_level("continue", argv, level))
-		return {2};
+	if (!read_flow_level(state, "continue", argv, level))
+		return refused_flow_level(state);
 	return {0, control_flow::continue_loop, level};
 }
 
