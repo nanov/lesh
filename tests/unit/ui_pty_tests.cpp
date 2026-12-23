@@ -1,4 +1,6 @@
 #include "ui/history/store.h"
+#include "ui/clipboard.h"
+#include "ui/terminal_signals.h"
 #include "ui/tty.h"
 
 #include "interactive_signal_guard.h"
@@ -79,6 +81,22 @@ struct typeahead_scope {
 	~typeahead_scope() { g_typeahead = nullptr; }
 	typeahead_scope(const typeahead_scope&) = delete;
 	typeahead_scope& operator=(const typeahead_scope&) = delete;
+};
+
+// THE TERMINAL'S IDENTITY for the next shell a test starts (#409): pairs of
+// name and value set in the child after everything else, set through
+// `terminal_env_scope`. Rex's `REX_SERVER` and the resume token are unset
+// in every child unless a test sets them: a developer running the suite
+// inside Rex must not turn on OSC 7501 in every case.
+std::vector<std::pair<std::string, std::string>> g_terminal_env;
+
+struct terminal_env_scope {
+	explicit terminal_env_scope(std::vector<std::pair<std::string, std::string>> env) {
+		g_terminal_env = std::move(env);
+	}
+	~terminal_env_scope() { g_terminal_env.clear(); }
+	terminal_env_scope(const terminal_env_scope&) = delete;
+	terminal_env_scope& operator=(const terminal_env_scope&) = delete;
 };
 
 // The prompt the rc file sets, distinctive enough that nothing else in this file
@@ -201,6 +219,15 @@ public:
 			// does. #157's prompt test computes its expectation with `getcwd`; this
 			// is what makes the shell answer the same question the same way.
 			::unsetenv("PWD");
+			::unsetenv("REX_SERVER");
+			::unsetenv("OSC7577_TOKEN");
+			// A test that names the terminal names all of it.
+			if (!g_terminal_env.empty()) {
+				::unsetenv("TERM_PROGRAM");
+				::unsetenv("KITTY_WINDOW_ID");
+			}
+			for (const auto& [name, value] : g_terminal_env)
+				::setenv(name.c_str(), value.c_str(), 1);
 			// SIGPIPE AT THE DEFAULT, as a terminal emulator starts a shell. An
 			// ignore inherited from whatever ran this binary (a Python runner, a
 			// CI wrapper) would be the shell's ignore-on-entry, which #37 says its
@@ -6190,8 +6217,10 @@ namespace {
 constexpr std::string_view kGhosttyAnswers =
 	"\x1bP>|ghostty 1.2.0\x1b\\\x1b[>1;10;0c\x1b[?2027;1$y\x1b[?2031;2$y\x1b[?1004;2$y"
 	"\x1b[?1006;2$y\x1b[?2026;2$y\x1b[?0u\x1b[?62;22;52c";
-constexpr std::string_view kRestore = "\x1b[<u\x1b[?2026l\x1b[?2004l";
-constexpr std::string_view kModesBack = "\x1b[>5u\x1b[?2004h";
+// Ghostty answers 2031 with 2 and the default theme is made from the
+// terminal's colours, so the stack owns the scheme reports too (#409).
+constexpr std::string_view kRestore = "\x1b[<u\x1b[?2031l\x1b[?2026l\x1b[?2004l";
+constexpr std::string_view kModesBack = "\x1b[>5u\x1b[?2031h\x1b[?2004h";
 
 [[nodiscard]] bool reach_a_probed_prompt(shell_on_a_pty& shell) {
 	if (!shell.wait_for("\x1b[?u\x1b[c") || !shell.wait_for(kPrompt))
@@ -6233,7 +6262,7 @@ TEST(UiPtyExecution, ACommandGetsTheOriginalModesAndThePromptGetsThemBackInBothM
 		EXPECT_TRUE(no_mode_set(wire, handed, output)) << mode_name(execution) << ": " << wire;
 		const std::size_t back = wire.find(kModesBack, output);
 		ASSERT_NE(back, std::string::npos) << mode_name(execution) << ": " << wire;
-		EXPECT_EQ(wire.find("\x1b[?2004h", output), back + kKittyPush.size())
+		EXPECT_EQ(wire.find("\x1b[?2004h", output), back + kModesBack.size() - 8)
 			<< mode_name(execution) << ": the modes came back in more than one piece";
 		EXPECT_EQ(shell.count_of("\x1b[>0q"), 1u) << mode_name(execution) << ": probed twice";
 
@@ -8098,4 +8127,385 @@ TEST(UiPty, TheLastFocusHandlerGoneTurns1004OffAtTheNextPrompt) {
 	ASSERT_TRUE(shell.wait_for("z2")) << shell.seen();
 	ASSERT_TRUE(shell.wait_for(kPrompt, 4)) << shell.seen();
 	EXPECT_EQ(shell.count_of("\x1b[?1004h"), 2u) << "never again: " << shell.seen();
+}
+
+// --- #409: Rex's program status, program resume, progress, notifications ------
+//
+// The test is the terminal, as above: the host is named by the environment
+// (`REX_SERVER` to an absent socket, so nothing ever connects; TERM_PROGRAM
+// otherwise) and every byte asserted is read off the pty's master. Nothing
+// here reaches a real Rex.
+
+namespace {
+
+[[nodiscard]] std::string base64_of(std::string_view in) {
+	std::string out((in.size() + 2) / 3 * 4, '\0');
+	lesh::ui::encode_base64(in, out.data());
+	return out;
+}
+
+[[nodiscard]] std::string decode_base64(std::string_view in) {
+	constexpr std::string_view alphabet =
+		"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+	std::string out;
+	unsigned value = 0;
+	int bits = 0;
+	for (const char c : in) {
+		const std::size_t at = alphabet.find(c);
+		if (at == std::string_view::npos)
+			break;
+		value = value << 6 | static_cast<unsigned>(at);
+		bits += 6;
+		if (bits >= 8) {
+			bits -= 8;
+			out.push_back(static_cast<char>(value >> bits & 0xFF));
+		}
+	}
+	return out;
+}
+
+[[nodiscard]] std::string status_of(std::string_view state, std::string_view msg = {}) {
+	std::string out = "\x1b]7501;state=" + std::string{state} + ":app=lesh";
+	if (!msg.empty())
+		out += ":msg=" + base64_of(msg);
+	return out + "\x1b\\";
+}
+
+constexpr std::string_view kResumeToken = "tok_EN-0123456789abcdefXYZ";
+
+// Every OSC 7577 body on the wire, in order, each with its mac checked
+// against the token: a body whose mac is wrong comes back as "BAD MAC".
+[[nodiscard]] std::vector<std::string> resume_reports(std::string_view wire) {
+	std::vector<std::string> bodies;
+	constexpr std::string_view start = "\x1b]7577;";
+	for (std::size_t at = wire.find(start); at != std::string_view::npos;
+	     at = wire.find(start, at + 1)) {
+		const std::size_t from = at + start.size();
+		const std::size_t end = wire.find("\x1b\\", from);
+		if (end == std::string_view::npos)
+			break;
+		const std::string_view report = wire.substr(from, end - from);
+		const std::size_t mac = report.rfind(":mac=");
+		if (mac == std::string_view::npos) {
+			bodies.emplace_back("NO MAC");
+			continue;
+		}
+		const std::string_view body = report.substr(0, mac);
+		char hex[64];
+		lesh::ui::terminal_signals::sha256_hex(body, ":", kResumeToken, hex);
+		bodies.emplace_back(report.substr(mac + 5) == std::string_view{hex, 64} ? std::string{body}
+		                                                                          : "BAD MAC");
+	}
+	return bodies;
+}
+
+// The value of `key` in a 7577 body, or empty.
+[[nodiscard]] std::string resume_field(std::string_view body, std::string_view key) {
+	const std::string needle = std::string{key} + "=";
+	std::size_t at = 0;
+	while (at < body.size()) {
+		const std::size_t end = std::min(body.find(':', at), body.size());
+		const std::string_view pair = body.substr(at, end - at);
+		if (pair.starts_with(needle))
+			return std::string{pair.substr(needle.size())};
+		at = end + 1;
+	}
+	return {};
+}
+
+[[nodiscard]] std::string absent_rex(const scratch_home& home) {
+	return "unix://" + home.path() + "/absent.sock";
+}
+
+} // namespace
+
+TEST(UiPtySignals, RexHearsIdleWorkingAndErrorAndClearOnExit) {
+	const scratch_home home{kRc};
+	const terminal_env_scope env{{{"REX_SERVER", absent_rex(home)}}};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt)) << shell.seen();
+	ASSERT_TRUE(shell.wait_for(status_of("idle"))) << shell.seen();
+
+	// Working, with the command, in the accept's write before the output; idle
+	// again before the next prompt.
+	const std::size_t before = shell.seen().size();
+	shell.type("echo ran$((1 + 1))\r");
+	ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << shell.seen();
+	EXPECT_NE(in_order(shell.seen(),
+	                   {"\r\n", status_of("working", "echo ran$((1 + 1))"), "ran2", status_of("idle"),
+	                    kPrompt},
+	                   before),
+	          std::string::npos)
+		<< shell.seen();
+
+	// A failure is error, with the status; Ctrl-C's 130 is not.
+	shell.type("(exit 3)\r");
+	ASSERT_TRUE(shell.wait_for(status_of("error", "(exit 3) (exit 3)"))) << shell.seen();
+	ASSERT_TRUE(shell.wait_for(kPrompt, 3)) << shell.seen();
+	shell.type("(exit 130)\r");
+	ASSERT_TRUE(shell.wait_for(kPrompt, 4)) << shell.seen();
+	EXPECT_EQ(shell.count_of(":msg=" + base64_of("(exit 130) (exit 130)")), 0u) << shell.seen();
+	EXPECT_EQ(shell.count_of(status_of("idle")), 3u) << shell.seen();
+
+	// A blank line runs nothing and repeats no idle.
+	shell.type("\r");
+	ASSERT_TRUE(shell.wait_for(kPrompt, 5)) << shell.seen();
+	EXPECT_EQ(shell.count_of(status_of("idle")), 3u) << shell.seen();
+
+	shell.type("exit\r");
+	EXPECT_TRUE(shell.wait_for("\x1b]7501;state=clear\x1b\\")) << shell.seen();
+}
+
+TEST(UiPtySignals, NoProgramStatusOffRexOrWhenTurnedOff) {
+	{
+		const scratch_home home{kRc};
+		const terminal_env_scope env{{{"TERM_PROGRAM", "ghostty"}}};
+		shell_on_a_pty shell{home};
+		ASSERT_TRUE(shell.alive());
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << shell.seen();
+		shell.type("false\r");
+		ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << shell.seen();
+		shell.type("exit\r");
+		(void)shell.wait_for("never", 1, std::chrono::milliseconds{300});
+		EXPECT_EQ(shell.count_of("7501"), 0u) << shell.seen();
+	}
+	{
+		const scratch_home home{kRc};
+		home.write_config("init.lua", "lesh.terminal{ status = false }\n");
+		const terminal_env_scope env{{{"REX_SERVER", absent_rex(home)}}};
+		shell_on_a_pty shell{home};
+		ASSERT_TRUE(shell.alive());
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << shell.seen();
+		shell.type("false\r");
+		ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << shell.seen();
+		EXPECT_EQ(shell.count_of("7501"), 0u) << shell.seen();
+	}
+}
+
+TEST(UiPtySignals, NothingForDashCEvenInARexPaneWithAToken) {
+	const scratch_home home{kRc};
+	int out[2];
+	ASSERT_EQ(::pipe(out), 0);
+	const pid_t child = ::fork();
+	if (child == 0) {
+		::dup2(out[1], 1);
+		::dup2(out[1], 2);
+		::close(out[0]);
+		const int null = ::open("/dev/null", O_RDONLY);
+		::dup2(null, 0);
+		::setenv("HOME", home.path().c_str(), 1);
+		::setenv("REX_SERVER", absent_rex(home).c_str(), 1);
+		::setenv("TERM_PROGRAM", "ghostty", 1);
+		::setenv("OSC7577_TOKEN", std::string{kResumeToken}.c_str(), 1);
+		::execl(LESH_BINARY, "lesh", "-c", "echo ok; false; echo done", static_cast<char*>(nullptr));
+		::_exit(121);
+	}
+	::close(out[1]);
+	std::string got;
+	char chunk[256];
+	for (ssize_t n; (n = ::read(out[0], chunk, sizeof chunk)) > 0;)
+		got.append(chunk, static_cast<std::size_t>(n));
+	::close(out[0]);
+	int status = 0;
+	::waitpid(child, &status, 0);
+	EXPECT_EQ(got, "ok\ndone\n");
+}
+
+TEST(UiPtySignals, ResumeIsReportedSignedAtEachPromptAndClearedOnExit) {
+	const scratch_home home{kRc};
+	const terminal_env_scope env{
+		{{"TERM_PROGRAM", "ghostty"}, {"OSC7577_TOKEN", std::string{kResumeToken}}}};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt)) << shell.seen();
+	ASSERT_TRUE(shell.wait_for("\x1b]7577;")) << shell.seen();
+	std::vector<std::string> reports = resume_reports(shell.seen());
+	ASSERT_EQ(reports.size(), 1u) << shell.seen();
+	const std::string& first = reports[0];
+	EXPECT_EQ(resume_field(first, "pid"), std::to_string(shell.child())) << first;
+	EXPECT_FALSE(resume_field(first, "time").empty()) << first;
+	const std::string program = decode_base64(resume_field(first, "argv"));
+	EXPECT_TRUE(program.starts_with("/") && program.ends_with("/lesh")) << program;
+	EXPECT_TRUE(decode_base64(resume_field(first, "cwd")).starts_with("/")) << first;
+	// The token itself never reaches the wire.
+	EXPECT_EQ(shell.count_of(kResumeToken), 0u);
+
+	// After a command, again - with the directory it left.
+	shell.type("cd /\r");
+	ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << shell.seen();
+	ASSERT_TRUE(shell.wait_for("\x1b]7577;", 2)) << shell.seen();
+	reports = resume_reports(shell.seen());
+	ASSERT_EQ(reports.size(), 2u) << shell.seen();
+	EXPECT_EQ(resume_field(reports[1], "cwd"), "Lw==") << reports[1];
+
+	// A blank line is no return from a command.
+	shell.type("\r");
+	ASSERT_TRUE(shell.wait_for(kPrompt, 3)) << shell.seen();
+	EXPECT_EQ(shell.count_of("\x1b]7577;"), 2u) << shell.seen();
+
+	shell.type("exit\r");
+	ASSERT_TRUE(shell.wait_for(":clear=1:mac=")) << shell.seen();
+	(void)shell.wait_for("never", 1, std::chrono::milliseconds{200});
+	reports = resume_reports(shell.seen());
+	ASSERT_EQ(reports.size(), 3u) << shell.seen();
+	EXPECT_EQ(resume_field(reports[2], "clear"), "1") << reports[2];
+	EXPECT_EQ(resume_field(reports[2], "argv"), "") << reports[2];
+}
+
+TEST(UiPtySignals, NoResumeWithoutAValidToken) {
+	for (const char* token : {static_cast<const char*>(nullptr), "short"}) {
+		const scratch_home home{kRc};
+		std::vector<std::pair<std::string, std::string>> vars{{"TERM_PROGRAM", "ghostty"}};
+		if (token != nullptr)
+			vars.emplace_back("OSC7577_TOKEN", token);
+		const terminal_env_scope env{std::move(vars)};
+		shell_on_a_pty shell{home};
+		ASSERT_TRUE(shell.alive());
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << shell.seen();
+		shell.type("echo x$((1 + 1))\r");
+		ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << shell.seen();
+		EXPECT_EQ(shell.count_of("7577"), 0u) << shell.seen();
+	}
+}
+
+TEST(UiPtySignals, ProgressIsBusyWhileACommandRunsWhenTurnedOn) {
+	const scratch_home home{kRc};
+	home.write_config("init.lua", "lesh.terminal{ progress = true }\n");
+	const terminal_env_scope env{{{"TERM_PROGRAM", "ghostty"}}};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt)) << shell.seen();
+	EXPECT_EQ(shell.count_of("\x1b]9;4;"), 0u) << "nothing at the first prompt: " << shell.seen();
+	const std::size_t before = shell.seen().size();
+	shell.type("echo ran$((1 + 1))\r");
+	ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << shell.seen();
+	EXPECT_NE(in_order(shell.seen(), {"\x1b]9;4;3\x1b\\", "ran2", "\x1b]9;4;0\x1b\\", kPrompt}, before),
+	          std::string::npos)
+		<< shell.seen();
+	// A blank line: no bar.
+	shell.type("\r");
+	ASSERT_TRUE(shell.wait_for(kPrompt, 3)) << shell.seen();
+	EXPECT_EQ(shell.count_of("\x1b]9;4;"), 2u) << shell.seen();
+}
+
+TEST(UiPtySignals, NoProgressByDefaultOrOnAHostThatMightReadItAsText) {
+	{
+		const scratch_home home{kRc};
+		const terminal_env_scope env{{{"TERM_PROGRAM", "ghostty"}}};
+		shell_on_a_pty shell{home};
+		ASSERT_TRUE(shell.alive());
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << shell.seen();
+		shell.type("echo x$((1 + 1))\r");
+		ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << shell.seen();
+		EXPECT_EQ(shell.count_of("\x1b]9;"), 0u) << shell.seen();
+	}
+	{
+		const scratch_home home{kRc};
+		home.write_config("init.lua", "lesh.terminal{ progress = true }\n");
+		const terminal_env_scope env{{{"TERM_PROGRAM", "iTerm.app"}}};
+		shell_on_a_pty shell{home};
+		ASSERT_TRUE(shell.alive());
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << shell.seen();
+		shell.type("echo x$((1 + 1))\r");
+		ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << shell.seen();
+		EXPECT_EQ(shell.count_of("\x1b]9;"), 0u) << shell.seen();
+	}
+}
+
+namespace {
+
+constexpr std::string_view kSignalsInit =
+	"lesh.builtin('note', function(argv)\n"
+	"  return lesh.term.notify(argv[2], argv[3]) and 0 or 1\n"
+	"end)\n"
+	"lesh.builtin('bar', function(argv)\n"
+	"  local v = argv[2]\n"
+	"  if v == 'on' then v = true elseif v == 'off' then v = nil\n"
+	"  elseif tonumber(v) then v = tonumber(v) end\n"
+	"  return lesh.term.progress(v, tonumber(argv[3])) and 0 or 1\n"
+	"end)\n";
+
+} // namespace
+
+TEST(UiPtySignals, NotifyTakesEachHostsFormAndIsRefusedElsewhere) {
+	struct host_case {
+		const char* term_program;
+		std::string_view expected;
+	};
+	const host_case cases[] = {
+		{"ghostty", "\x1b]777;notify;build;done here\x1b\\"},
+		{"WezTerm", "\x1b]777;notify;build;done here\x1b\\"},
+		{"iTerm.app", "\x1b]9;build: done here\x1b\\"},
+		{"kitty", "\x1b]99;i=1:d=0;build\x1b\\\x1b]99;i=1:p=body;done here\x1b\\"},
+	};
+	for (const host_case& one : cases) {
+		const scratch_home home{kRc};
+		home.write_config("init.lua", kSignalsInit);
+		// kitty names itself by KITTY_WINDOW_ID, not TERM_PROGRAM.
+		const bool kitty = std::string_view{one.term_program} == "kitty";
+		const terminal_env_scope env{{{"TERM_PROGRAM", kitty ? "" : one.term_program},
+		                              {"KITTY_WINDOW_ID", kitty ? "1" : ""}}};
+		shell_on_a_pty shell{home};
+		ASSERT_TRUE(shell.alive()) << one.term_program;
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << one.term_program << ": " << shell.seen();
+		shell.type("note build 'done here'; echo status=$?\r");
+		ASSERT_TRUE(shell.wait_for("status=0")) << one.term_program << ": " << shell.seen();
+		const std::size_t at = shell.seen().find(one.expected);
+		ASSERT_NE(at, std::string::npos) << one.term_program << ": " << shell.seen();
+		EXPECT_LT(at, shell.seen().find("status=0")) << one.term_program;
+	}
+	const scratch_home home{kRc};
+	home.write_config("init.lua", kSignalsInit);
+	const terminal_env_scope env{{{"TERM_PROGRAM", "Apple_Terminal"}, {"KITTY_WINDOW_ID", ""}}};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt)) << shell.seen();
+	shell.type("note build done; echo status=$?\r");
+	ASSERT_TRUE(shell.wait_for("status=1")) << shell.seen();
+	EXPECT_EQ(shell.count_of("notify;"), 0u) << shell.seen();
+}
+
+TEST(UiPtySignals, LuaProgressWritesNineFourOnGhosttyAndRaisesOnNonsense) {
+	const scratch_home home{kRc};
+	home.write_config("init.lua", kSignalsInit);
+	const terminal_env_scope env{{{"TERM_PROGRAM", "ghostty"}}};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt)) << shell.seen();
+	shell.type("bar 42; bar on; bar error 7; bar paused; bar off; echo status=$?\r");
+	ASSERT_TRUE(shell.wait_for("status=0")) << shell.seen();
+	EXPECT_NE(in_order(shell.seen(), {"\x1b]9;4;1;42\x1b\\", "\x1b]9;4;3\x1b\\", "\x1b]9;4;2;7\x1b\\",
+	                                  "\x1b]9;4;4\x1b\\", "\x1b]9;4;0\x1b\\", "status=0"}),
+	          std::string::npos)
+		<< shell.seen();
+	shell.type("bar 101; echo status=$?\r");
+	ASSERT_TRUE(shell.wait_for("status=1")) << shell.seen();
+	EXPECT_NE(shell.seen().find("percent must be 0..100"), std::string::npos) << shell.seen();
+}
+
+TEST(UiPtySignals, ATerminalThatReportsSchemesKeepsTheThemeInStep) {
+	const scratch_home home{kRc};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for("\x1b[?u\x1b[c")) << shell.seen();
+	ASSERT_TRUE(shell.wait_for(kPrompt)) << shell.seen();
+	EXPECT_EQ(shell.count_of("\x1b[?2031h"), 0u) << "unknown until it answers: " << shell.seen();
+	// The terminal says it has mode 2031 (reset, settable), then DA1.
+	shell.type("\x1b[?2031;2$y\x1b[?62;22c");
+	ASSERT_TRUE(shell.wait_for("\x1b[?2031h"))
+		<< "no handler, but the theme reads the terminal: " << shell.seen();
+	const std::size_t queries = shell.count_of("\x1b]11;?");
+	shell.type("\x1b[?997;2n");
+	ASSERT_TRUE(shell.wait_for("\x1b]11;?", queries + 1)) << "asked again: " << shell.seen();
+	// Answered: a light background, then the DA1 that closes the window. A
+	// switch to the same scheme asks nothing.
+	shell.type("\x1b]11;rgb:ffff/ffff/ffff\a\x1b[?62;22c");
+	shell.type("\x1b[?997;2n");
+	shell.type("echo x$((1 + 1))\r");
+	ASSERT_TRUE(shell.wait_for("x2")) << shell.seen();
+	ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << shell.seen();
+	EXPECT_EQ(shell.count_of("\x1b]11;?"), queries + 1) << shell.seen();
+	EXPECT_EQ(shell.seen().find("997"), std::string::npos) << "a report was echoed: " << shell.seen();
+	EXPECT_EQ(shell.count_of("rgb:ffff"), 0u) << "an answer was echoed: " << shell.seen();
 }

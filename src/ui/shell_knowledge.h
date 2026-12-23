@@ -242,6 +242,10 @@ public:
 		return false;
 	}
 
+	// THE SHELL'S OWN EXECUTABLE, absolute (#409): what OSC 7577 tells a
+	// terminal to start again. Empty when unknown, and nothing is reported.
+	[[nodiscard]] virtual std::string_view own_path() const { return {}; }
+
 	// WHETHER A UI SETTING MAY HAVE MOVED (#381 follow-up): the shell's count
 	// of writes to `LESH_COLOR_*` and `LESH_<SCOPE>_CHROME`, into `out`. The
 	// loop reads those variables again only when it moved. False - the default,

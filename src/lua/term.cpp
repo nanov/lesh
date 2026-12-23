@@ -343,7 +343,7 @@ void push_term(lua_State* L, key_bindings& bindings) {
 	if (lua_istable(L, -1))
 		return;
 	lua_pop(L, 1);
-	lua_createtable(L, 0, 3);
+	lua_createtable(L, 0, 5);
 	push_term_caps(L, bindings);
 	raw_set_field(L, -2, "caps");
 	lua_pushlightuserdata(L, &bindings);
@@ -355,6 +355,7 @@ void push_term(lua_State* L, key_bindings& bindings) {
 	lua_pushliteral(L, "not supported");
 	lua_pushcclosure(L, term_clipboard, 4);
 	raw_set_field(L, -2, "clipboard");
+	add_term_signals(L, bindings);
 	lua_pushvalue(L, -1);
 	lua_setfield(L, LUA_REGISTRYINDEX, kTermKey);
 }

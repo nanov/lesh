@@ -1219,6 +1219,12 @@ private:
 		lua::clipboard_outcome write_clipboard(std::string_view text) override {
 			return _loop->write_clipboard(text);
 		}
+		bool write_notification(std::string_view title, std::string_view body) override {
+			return _loop->write_notification(title, body);
+		}
+		bool write_progress(std::uint8_t state, int percent) override {
+			return _loop->write_progress(state, percent);
+		}
 
 	private:
 		event_loop* _loop;
@@ -1267,6 +1273,25 @@ private:
 	// `lesh.term.osc` (#410): with the next frame at the prompt, at once
 	// otherwise.
 	bool write_osc(std::uint32_t n, std::string_view text);
+	// THE OTHER SIGNALS (#409, ui/loop_signals.cpp). `lesh.term.notify` and
+	// `lesh.term.progress`, where `write_osc` puts an osc, gated by the host.
+	bool write_notification(std::string_view title, std::string_view body);
+	bool write_progress(std::uint8_t state, int percent);
+	// `bytes` with the next frame at the prompt, at once otherwise.
+	bool write_signal(std::string_view bytes);
+	// What a prompt owes after `begin_prompt_integration`'s marks: OSC 7501
+	// idle or error, the 9;4 bar cleared, OSC 7577 reported again.
+	void append_prompt_signals(tl::small_string& out, bool ran, int status);
+	// What an accepted line owes: OSC 7501 working, 9;4 busy.
+	void append_command_signals(tl::small_string& out);
+	// On the way out of a session the user ended (not a hangup): the status
+	// record and the resume record cleared.
+	void append_goodbye_signals(tl::small_string& out);
+	// The theme follows a light/dark switch (#409): mode 2031 while the theme
+	// derives from the terminal's colours, and the colours asked again on a
+	// switch.
+	[[nodiscard]] bool theme_follows_scheme() const noexcept;
+	void scheme_switched() noexcept;
 	void settle_keyboard_query();
 	void interrupt_from_keys(tl::vector<leshper::event>& events, std::size_t from) noexcept;
 	void drain_signal_topic(turn_result& result);
@@ -1728,6 +1753,17 @@ private:
 	std::uint8_t _focus = 0;
 	bool _focus_owed = false;
 	std::size_t _term_caps_late = kNoLateHandler;
+	// #409's state. `_line_ran`: the accepted line was not blank (the marks'
+	// `_command_ran` is that AND marks on). `_status_sent`: the OSC 7501
+	// state last written (`program_state`), so a blank line repeats no idle.
+	// `_progress_shown`: a 9;4 bar is up. `_resume_reported`: an OSC 7577
+	// record is ours to clear. `_hung_up`: the terminal went away, and nothing
+	// is cleared - a restored pane is what the records are for.
+	bool _line_ran = false;
+	std::uint8_t _status_sent = 0;
+	bool _progress_shown = false;
+	bool _resume_reported = false;
+	bool _hung_up = false;
 	tl::small_string _accept_bytes;
 	tl::small_string _hostname;
 	tl::small_string _aid;

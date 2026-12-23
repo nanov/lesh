@@ -389,6 +389,11 @@ public:
 	// it rides the startup write; after it, the next `enter_raw` writes it with
 	// a DA1 of its own. True when that write is now owed.
 	bool request_palette_query() noexcept;
+	// THE COLOURS AGAIN (#409), on a light/dark switch: OSC 10 and 11, the
+	// palette when it was asked before, and a DA1 to close the window -
+	// written now, in one write, while the editor holds the terminal raw.
+	// False when nothing was written.
+	bool requery_colors() noexcept;
 	// The startup batch and every later palette write, counted: the tests'
 	// proof that the query is one write a session.
 	[[nodiscard]] unsigned query_writes() const noexcept { return _query_writes; }

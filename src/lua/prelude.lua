@@ -494,7 +494,7 @@ local complete = setmetatable({}, {
 
 local terminal
 do
-local terminal_names = { "marks", "cwd", "title", "cursor", "steady" }
+local terminal_names = { "marks", "cwd", "title", "cursor", "steady", "status", "resume", "progress" }
 
 local function terminal_error(key, why, value, level)
 	local name = tostring(key)

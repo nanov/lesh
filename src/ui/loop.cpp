@@ -983,8 +983,11 @@ void event_loop::end_job_control() {
 void event_loop::want_event_modes() noexcept {
 	// MODE 2031 (#410) only while a `color_scheme` handler listens: one flag
 	// test otherwise, and nothing written.
+	// And while the theme is made from the terminal's colours, on a terminal
+	// that said it reports a switch (#409): the switch asks them again.
 	(void)_terminal.set_mode(terminal_mode::color_scheme_reports,
-	                         _shell != nullptr && _shell->terminal_hooked(LESH_HOOK_COLOR_SCHEME));
+	                         (_shell != nullptr && _shell->terminal_hooked(LESH_HOOK_COLOR_SCHEME))
+	                             || theme_follows_scheme());
 	// MODE 1004 likewise, for a `focus` handler, unless the terminal said it
 	// has no such mode.
 	(void)_terminal.set_mode(terminal_mode::focus_reporting,
@@ -1064,6 +1067,8 @@ void event_loop::begin_prompt_integration() {
 	_prompted = true;
 	if (want.cwd)
 		append_cwd(_integration_owed);
+	// #409's: Rex's status, the progress bar down, the resume record.
+	append_prompt_signals(_integration_owed, std::exchange(_line_ran, false), _command_status);
 	if (want.title && _shell_knowledge != nullptr) {
 		std::string_view pwd;
 		std::string_view home;
@@ -1542,6 +1547,7 @@ void event_loop::drain_tty(leshper::input_instant now, turn_result& result) {
 		if (hangup) {
 			_events.push_back(leshper::signal_event{SIGHUP});
 			_exiting = true;
+			_hung_up = true;
 		}
 		return;
 	}
@@ -1595,6 +1601,7 @@ void event_loop::drain_tty(leshper::input_instant now, turn_result& result) {
 	if (hangup) {
 		_events.push_back(leshper::signal_event{SIGHUP});
 		_exiting = true;
+		_hung_up = true;
 	}
 }
 
@@ -1728,6 +1735,9 @@ void event_loop::note_terminal_reports(unsigned reports) noexcept {
 		// `term_caps` (#410), once: the batch has just closed.
 		if (_caps.answered && !answered)
 			_term_caps_owed = true;
+		// Mode 2031 for the theme (#409), now the terminal said it has it.
+		if (theme_follows_scheme())
+			(void)_terminal.set_mode(terminal_mode::color_scheme_reports, true);
 	}
 	// A LIGHT/DARK SWITCH (#410), DSR 997: owed to `color_scheme` when it
 	// changed what the terminal said before.
@@ -1736,6 +1746,7 @@ void event_loop::note_terminal_reports(unsigned reports) noexcept {
 		if (scheme != _caps.color_scheme) {
 			_caps.color_scheme = scheme;
 			_color_scheme_owed = true;
+			scheme_switched();
 		}
 	}
 	// FOCUS IN OR OUT (#410), CSI I / CSI O: owed to `focus` when it changed
@@ -3390,6 +3401,10 @@ std::optional<std::int32_t> event_loop::accept_current_line() {
 		}
 		if (!blank && _options.terminal.title)
 			terminal_integration::append_title(_accept_bytes, _accepted);
+		// #409's: Rex's status says working, the progress bar goes up.
+		_line_ran = !blank;
+		if (!blank)
+			append_command_signals(_accept_bytes);
 		if (_terminal.modes().cursor_shape() != 0) {
 			terminal_integration::append_cursor_shape(_accept_bytes, 0);
 			_terminal.cursor_shape_written(0);
@@ -4335,6 +4350,14 @@ void event_loop::run() {
 	while (!_exiting && !_stopping)
 		turn();
 	leave_read();
+	// THE USER ENDED THE SHELL (#409): its status and resume records go
+	// with it. A hangup keeps them - they are what a restored pane reads.
+	if (_integrate && !_hung_up && _fds.output >= 0) {
+		tl::small_string goodbye;
+		append_goodbye_signals(goodbye);
+		if (!goodbye.empty())
+			write_all(_fds.output, goodbye);
+	}
 }
 
 void event_loop::request_stop() noexcept {

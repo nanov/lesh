@@ -99,6 +99,7 @@ public:
 		return _state->lookup(name, out);
 	}
 
+	[[nodiscard]] std::string_view own_path() const override { return _state->own_path(); }
 	[[nodiscard]] bool ui_settings_generation(std::uint64_t& out) const override {
 		out = _state->ui_settings_generation();
 		return true;

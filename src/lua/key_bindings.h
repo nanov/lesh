@@ -130,6 +130,22 @@ public:
 		(void)text;
 		return clipboard_outcome::no_terminal;
 	}
+	// `lesh.term.notify` (#409): a desktop notification in the host's form
+	// (OSC 99, 777 or 9), where `write_osc` would put it. False with no
+	// terminal or one with no known form.
+	virtual bool write_notification(std::string_view title, std::string_view body) {
+		(void)title;
+		(void)body;
+		return false;
+	}
+	// `lesh.term.progress` (#409): OSC 9;4 with `state` (0 remove, 1 value,
+	// 2 error, 3 busy, 4 paused) and `percent` (-1 for none). False with no
+	// terminal or one not known to read 9;4.
+	virtual bool write_progress(std::uint8_t state, int percent) {
+		(void)state;
+		(void)percent;
+		return false;
+	}
 	// A `lesh.on` subscription was made (`seq` is its place in the order), so
 	// the host can deliver what already happened (`term_caps`) or turn on what
 	// the event needs (mode 2031 for `color_scheme`).

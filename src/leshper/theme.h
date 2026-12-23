@@ -397,6 +397,11 @@ public:
 	// A derived colour reads a palette slot (0-15), whose RGB only the
 	// terminal's OSC 4 answer gives: the loop asks for the palette then.
 	[[nodiscard]] bool wants_palette() const noexcept { return _wants_palette; }
+	// Some pen is made from the terminal's colours (a derived colour, or an
+	// adaptive one): a light/dark switch changes what it resolves to (#409).
+	[[nodiscard]] bool reads_terminal() const noexcept {
+		return !_derived.empty() || _has_adaptive;
+	}
 
 	// A BATCH holds the resolution until it ends, so the loop's pass over the
 	// variables resolves once however many rows it binds.

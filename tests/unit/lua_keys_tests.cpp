@@ -1247,6 +1247,24 @@ TEST_F(LuaTerminal, TheTableAndSingleFormsWriteTheHostsSettings) {
 	lua.attach_terminal(nullptr);
 }
 
+TEST_F(LuaTerminal, TheSignalSettingsDefaultAndWrite) {
+	lesh::lua::terminal_settings settings;
+	lua.attach_terminal(&settings);
+	ASSERT_TRUE(run("assert(lesh.terminal.status and lesh.terminal.resume)\n"
+	                "assert(lesh.terminal.progress == false)\n"
+	                "lesh.terminal{ status = false, progress = true }\n"
+	                "lesh.terminal.resume = false\n"
+	                "assert(lesh.term.notify('t') == false, 'no host: nothing written')\n"
+	                "assert(lesh.term.progress(50) == false)\n"
+	                "assert(not pcall(lesh.term.progress, 'later'))\n"
+	                "assert(not pcall(lesh.term.notify, 1))"))
+		<< lua.last_error();
+	EXPECT_FALSE(settings.status);
+	EXPECT_FALSE(settings.resume);
+	EXPECT_TRUE(settings.progress);
+	lua.attach_terminal(nullptr);
+}
+
 TEST_F(LuaTerminal, ABadNameOrValueRaisesAndAppliesNothing) {
 	lesh::lua::terminal_settings settings;
 	lua.attach_terminal(&settings);
