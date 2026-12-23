@@ -40,16 +40,16 @@ TEST(TerminalSignals, Sha256MatchesFips180Vectors) {
 TEST(TerminalSignals, ProgramStatusIsRexsKeyValueFormWithABase64Message) {
 	small_string out;
 	signals::append_program_status(out, signals::program_state::idle);
-	EXPECT_EQ(str(out), "\x1b]7501;state=idle:app=lesh\x1b\\");
+	EXPECT_EQ(str(out), "\x1b]7501;state=idle:id=lesh:app=lesh\x1b\\");
 	out.clear();
 	signals::append_program_status(out, signals::program_state::working, "echo hi");
-	EXPECT_EQ(str(out), "\x1b]7501;state=working:app=lesh:msg=ZWNobyBoaQ==\x1b\\");
+	EXPECT_EQ(str(out), "\x1b]7501;state=working:id=lesh:app=lesh:msg=ZWNobyBoaQ==\x1b\\");
 	out.clear();
 	signals::append_program_status(out, signals::program_state::error, "make test (exit 2)");
-	EXPECT_EQ(str(out), "\x1b]7501;state=error:app=lesh:msg=bWFrZSB0ZXN0IChleGl0IDIp\x1b\\");
+	EXPECT_EQ(str(out), "\x1b]7501;state=error:id=lesh:app=lesh:msg=bWFrZSB0ZXN0IChleGl0IDIp\x1b\\");
 	out.clear();
 	signals::append_program_status_clear(out);
-	EXPECT_EQ(str(out), "\x1b]7501;state=clear\x1b\\");
+	EXPECT_EQ(str(out), "\x1b]7501;state=clear:id=lesh\x1b\\");
 }
 
 TEST(TerminalSignals, AMessageIsOneCleanLineOfAtMost2048Bytes) {
@@ -69,7 +69,7 @@ TEST(TerminalSignals, AMessageIsOneCleanLineOfAtMost2048Bytes) {
 	// A message with nothing left is no `msg` at all.
 	out.clear();
 	signals::append_program_status(out, signals::program_state::working, "\x1b\x07");
-	EXPECT_EQ(str(out), "\x1b]7501;state=working:app=lesh\x1b\\");
+	EXPECT_EQ(str(out), "\x1b]7501;state=working:id=lesh:app=lesh\x1b\\");
 }
 
 TEST(TerminalSignals, ResumeTokenShape) {

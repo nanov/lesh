@@ -195,7 +195,7 @@ void append_program_status(tl::small_string& out, program_state state, std::stri
 		case program_state::working: out.append("working"); break;
 		default: out.append("error"); break;
 	}
-	out.append(":app=lesh");
+	out.append(":id=lesh:app=lesh");
 	if (!msg.empty()) {
 		tl::small_string line;
 		append_line(line, msg, kStatusMessageBytes);
@@ -208,7 +208,7 @@ void append_program_status(tl::small_string& out, program_state state, std::stri
 }
 
 void append_program_status_clear(tl::small_string& out) {
-	out.append("\x1b]7501;state=clear");
+	out.append("\x1b]7501;state=clear:id=lesh");
 	out.append(kST);
 }
 

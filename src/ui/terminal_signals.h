@@ -5,12 +5,15 @@
 // The loop decides when and on which host (ui/loop_signals.cpp); this file
 // decides what, and appends to a buffer the loop was going to write anyway.
 //
-//   OSC 7501 ; state=S:app=lesh[:msg=B64] ST
+//   OSC 7501 ; state=S:id=lesh:app=lesh[:msg=B64] ST
 //       Rex's program status (superlogical.com/rex/docs/build/program-status,
 //       revision 0.4): `idle` at the prompt, `working` while a command runs
 //       with the command as `msg`, `error` when it failed; `state=clear` on
 //       the way out. `msg` is standard base64 of one line of UTF-8, at most
-//       2048 bytes decoded, with no control character.
+//       2048 bytes decoded, with no control character. Every record is
+//       lesh's own, `id=lesh`, and not the root record another program in
+//       the pane may report to; `state=clear:id=lesh` removes that one alone
+//       (and anything under `lesh/`), never every record on the terminal.
 //
 //   OSC 7577 ; pid=P:time=T:argv=B64[:cwd=B64]:mac=HEX ST
 //       Program resume (.../build/program-resume, revision 0.6): how to start
@@ -52,9 +55,9 @@ enum class program_state : std::uint8_t { none, idle, working, error };
 // The longest `msg` the spec takes, decoded.
 inline constexpr std::size_t kStatusMessageBytes = 2048;
 
-// `OSC 7501 ; state=S:app=lesh[:msg=...] ST`. `msg` is left out when empty.
+// `OSC 7501 ; state=S:id=lesh:app=lesh[:msg=...] ST`. `msg` is left out when empty.
 void append_program_status(tl::small_string& out, program_state state, std::string_view msg = {});
-// `OSC 7501 ; state=clear ST`: every record on the terminal gone.
+// `OSC 7501 ; state=clear:id=lesh ST`: lesh's record gone, and no other.
 void append_program_status_clear(tl::small_string& out);
 
 // --- OSC 7577 -----------------------------------------------------------------

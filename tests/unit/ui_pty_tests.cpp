@@ -8165,7 +8165,7 @@ namespace {
 }
 
 [[nodiscard]] std::string status_of(std::string_view state, std::string_view msg = {}) {
-	std::string out = "\x1b]7501;state=" + std::string{state} + ":app=lesh";
+	std::string out = "\x1b]7501;state=" + std::string{state} + ":id=lesh:app=lesh";
 	if (!msg.empty())
 		out += ":msg=" + base64_of(msg);
 	return out + "\x1b\\";
@@ -8254,7 +8254,15 @@ TEST(UiPtySignals, RexHearsIdleWorkingAndErrorAndClearOnExit) {
 	EXPECT_EQ(shell.count_of(status_of("idle")), 3u) << shell.seen();
 
 	shell.type("exit\r");
-	EXPECT_TRUE(shell.wait_for("\x1b]7501;state=clear\x1b\\")) << shell.seen();
+	EXPECT_TRUE(shell.wait_for("\x1b]7501;state=clear:id=lesh\x1b\\")) << shell.seen();
+	// Every record is lesh's own, the clear included: never the root record,
+	// never every record on the terminal.
+	const std::size_t records = shell.count_of("\x1b]7501;");
+	EXPECT_GE(records, 6u) << shell.seen();
+	EXPECT_EQ(shell.count_of(":id=lesh:app=lesh") + shell.count_of("state=clear:id=lesh\x1b\\"),
+	          records)
+		<< shell.seen();
+	EXPECT_EQ(shell.count_of("\x1b]7501;state=clear\x1b\\"), 0u) << shell.seen();
 }
 
 TEST(UiPtySignals, NoProgramStatusOffRexOrWhenTurnedOff) {
