@@ -27,12 +27,15 @@
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <system_error>
 #include <termios.h>
 #include <thread>
+#include <time.h>
 #include <unistd.h>
 #include <vector>
 
 #if defined(__APPLE__)
+#include <libproc.h>
 #include <util.h>
 #else
 #include <pty.h>
@@ -100,6 +103,41 @@ struct terminal_env_scope {
 	terminal_env_scope& operator=(const terminal_env_scope&) = delete;
 };
 
+// TIME THE MACHINE WAS AWAKE. macOS's steady_clock goes on while it sleeps, so a
+// closed lid ran every budget out at once (#443); Linux's does not.
+struct awake_clock {
+	using duration = std::chrono::nanoseconds;
+	using rep = duration::rep;
+	using period = duration::period;
+	using time_point = std::chrono::time_point<awake_clock>;
+	[[nodiscard]] static time_point now() noexcept {
+		struct timespec at{};
+#if defined(__APPLE__)
+		::clock_gettime(CLOCK_UPTIME_RAW, &at);
+#else
+		::clock_gettime(CLOCK_MONOTONIC, &at);
+#endif
+		return time_point{std::chrono::seconds{at.tv_sec} + std::chrono::nanoseconds{at.tv_nsec}};
+	}
+};
+
+// Every process of the session `leader` began, dead ones not yet reaped aside.
+[[nodiscard]] std::vector<pid_t> session_members(pid_t leader) {
+	std::vector<pid_t> all;
+#if defined(__APPLE__)
+	all.resize(static_cast<std::size_t>(std::max(::proc_listallpids(nullptr, 0), 0)) + 256);
+	const int count = ::proc_listallpids(all.data(), static_cast<int>(all.size() * sizeof(pid_t)));
+	all.resize(static_cast<std::size_t>(std::max(count, 0)));
+#else
+	std::error_code ignored;
+	for (const auto& entry : std::filesystem::directory_iterator{"/proc", ignored})
+		if (const int pid = std::atoi(entry.path().filename().c_str()); pid > 0)
+			all.push_back(pid);
+#endif
+	std::erase_if(all, [&](pid_t pid) { return pid <= 0 || ::getsid(pid) != leader; });
+	return all;
+}
+
 // WHEN THE TEST THAT IS RUNNING IS OVER, WHATEVER IT WAITS FOR (#443). Every
 // wait has a budget, but a test with many of them, each running out, still
 // took minutes. Past this no wait waits: the harness fails the test with the
@@ -108,7 +146,7 @@ class test_deadline {
 public:
 	static constexpr std::chrono::seconds limit{180};
 
-	[[nodiscard]] static std::chrono::steady_clock::time_point at() {
+	[[nodiscard]] static awake_clock::time_point at() {
 		const testing::TestInfo* const running =
 			testing::UnitTest::GetInstance()->current_test_info();
 		const testing::TimeInMillis started =
@@ -116,20 +154,20 @@ public:
 		if (running != g_running || started != g_started) {
 			g_running = running;
 			g_started = started;
-			g_at = std::chrono::steady_clock::now() + limit;
+			g_at = awake_clock::now() + limit;
 		}
 		return g_at;
 	}
 	// For the test of the deadline itself: this test's is now.
 	static void expire_now() {
 		(void)at();
-		g_at = std::chrono::steady_clock::now();
+		g_at = awake_clock::now();
 	}
 
 private:
 	static inline const testing::TestInfo* g_running = nullptr;
 	static inline testing::TimeInMillis g_started = -1;
-	static inline std::chrono::steady_clock::time_point g_at;
+	static inline awake_clock::time_point g_at;
 };
 
 // THE COMMAND SAYS WHEN IT IS RUNNING (#443). A test that types a control key
@@ -299,37 +337,42 @@ public:
 			::execl(LESH_BINARY, "lesh", static_cast<char*>(nullptr));
 			::_exit(121);
 		}
+		_session = _child;
 		::close(_slave);
 		_slave = -1;
 		::fcntl(_master, F_SETFL, O_NONBLOCK);
 	}
 
 	~shell_on_a_pty() {
+		// NOTHING THE SHELL STARTED OUTLIVES IT (#443). A job a test stopped keeps
+		// its state when the shell is killed, and ignores everything but SIGKILL
+		// and SIGCONT: left alone it is there until the machine restarts.
+		kill_session();
 		// THE MASTER CLOSES BEFORE THE WAIT (#197). A child that dies with output
 		// still queued on its slave side blocks, inside exit, in the slave's close
 		// until that output drains - and only this end could drain it. Waiting
 		// first was a deadlock SIGKILL cannot break (the child is already dying):
 		// observed as a child in state `E` for twenty minutes under
 		// `waitpid`, which then exited 200 ms after the master closed.
-		if (_child > 0)
-			// Whatever the test did or did not do, this process does not outlive
-			// it. SIGKILL because by here we no longer care how it dies.
-			::kill(_child, SIGKILL);
 		if (_master >= 0)
 			::close(_master);
-		if (_child > 0) {
-			// WITH A LIMIT (#443): a child the kernel cannot finish off used to
-			// hold the whole run here.
-			const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds{20};
-			int ignored = 0;
-			while (::waitpid(_child, &ignored, WNOHANG) == 0) {
-				if (std::chrono::steady_clock::now() >= limit) {
-					ADD_FAILURE() << "pid " << _child
-					              << " is still exiting 20 s after its SIGKILL; saw: " << _seen;
-					break;
-				}
-				std::this_thread::sleep_for(std::chrono::milliseconds{1});
+		// WITH A LIMIT: a process the kernel cannot finish off used to hold the
+		// whole run here. The shell is reaped last, so its pid, which names the
+		// session, is nobody else's meanwhile.
+		const auto limit = awake_clock::now() + std::chrono::seconds{20};
+		std::size_t left = 0;
+		while (_session > 0 && (left = kill_session()) != 0 && awake_clock::now() < limit)
+			std::this_thread::sleep_for(std::chrono::milliseconds{1});
+		EXPECT_EQ(left, 0u) << "processes of session " << _session
+		                    << " are still there 20 s after their SIGKILL; saw: " << _seen;
+		int ignored = 0;
+		while (_child > 0 && ::waitpid(_child, &ignored, WNOHANG) == 0) {
+			if (awake_clock::now() >= limit) {
+				ADD_FAILURE() << "pid " << _child
+				              << " is still exiting 20 s after its SIGKILL; saw: " << _seen;
+				break;
 			}
+			std::this_thread::sleep_for(std::chrono::milliseconds{1});
 		}
 	}
 
@@ -453,8 +496,8 @@ public:
 	// it outstayed the budget.
 	[[nodiscard]] std::optional<int> reap(
 		std::chrono::milliseconds budget = std::chrono::seconds{10}) {
-		const auto deadline = std::chrono::steady_clock::now() + budget;
-		while (std::chrono::steady_clock::now() < deadline && !past_the_tests_deadline()) {
+		const auto deadline = awake_clock::now() + budget;
+		while (awake_clock::now() < deadline && !past_the_tests_deadline()) {
 			int status = 0;
 			const pid_t done = ::waitpid(_child, &status, WNOHANG);
 			// Keep draining, or a child writing into a full pty buffer never
@@ -490,8 +533,8 @@ private:
 	// time, or the slave side is gone. Answers `done`.
 	template <typename Done>
 	bool read_until(Done done, std::chrono::milliseconds budget) {
-		const auto deadline = std::chrono::steady_clock::now() + budget;
-		while (!done() && std::chrono::steady_clock::now() < deadline
+		const auto deadline = awake_clock::now() + budget;
+		while (!done() && awake_clock::now() < deadline
 		       && !past_the_tests_deadline()) {
 			char chunk[512];
 			const ssize_t n = ::read(_master, chunk, sizeof(chunk));
@@ -510,7 +553,7 @@ private:
 
 	// Fails the test the first time it is so. See `test_deadline`.
 	[[nodiscard]] bool past_the_tests_deadline() {
-		if (std::chrono::steady_clock::now() < test_deadline::at())
+		if (awake_clock::now() < test_deadline::at())
 			return false;
 		if (!_reported_deadline)
 			ADD_FAILURE() << "the test ran past its deadline of " << test_deadline::limit.count()
@@ -519,10 +562,24 @@ private:
 		return true;
 	}
 
+	// SIGKILL to every process of the shell's session, and how many there were
+	// besides the shell, which is the caller's to reap.
+	std::size_t kill_session() const {
+		if (_session <= 0)
+			return 0;
+		std::size_t others = 0;
+		for (const pid_t pid : session_members(_session)) {
+			::kill(pid, SIGKILL);
+			others += pid != _child ? 1 : 0;
+		}
+		return others;
+	}
+
 	bool _reported_deadline = false;
 	int _master = -1;
 	int _slave = -1;
 	pid_t _child = -1;
+	pid_t _session = -1;  // the shell's pid, kept once it is reaped
 	std::string _seen;
 };
 
@@ -1181,11 +1238,38 @@ TEST(UiPty, ATestPastItsDeadlineFailsWithWhatWasSeen) {
 	ASSERT_TRUE(shell.alive());
 	ASSERT_TRUE(shell.wait_for(kPrompt));
 	test_deadline::expire_now();
-	const auto started = std::chrono::steady_clock::now();
+	const auto started = awake_clock::now();
 	EXPECT_NONFATAL_FAILURE((void)shell.wait_for("never"), kPrompt.data());
 	EXPECT_FALSE(shell.wait_for("never"));
 	EXPECT_FALSE(shell.reap().has_value());
-	EXPECT_LT(std::chrono::steady_clock::now() - started, std::chrono::seconds{5});
+	EXPECT_LT(awake_clock::now() - started, std::chrono::seconds{5});
+}
+
+TEST(UiPty, TheHarnessLeavesNoProcessOfTheShellsSessionBehind) {
+	// #443: hundreds of stopped `sleep`s were left by repeats of the Ctrl-Z cases.
+	// Once with the shell killed, once after it exited on its own.
+	for (const bool exits : {false, true}) {
+		pid_t session = 0;
+		{
+			const scratch_home home{kRc};
+			shell_on_a_pty shell{home};
+			ASSERT_TRUE(shell.alive());
+			session = shell.child();
+			ASSERT_TRUE(shell.wait_for(kPrompt));
+			shell.type(announced("sleep 30") + " &\r");
+			ASSERT_TRUE(shell.wait_until_up()) << "saw: " << shell.seen();
+			shell.type(announced_to_stop("sleep 30") + "\r");
+			ASSERT_TRUE(shell.wait_until_up(2)) << "saw: " << shell.seen();
+			shell.type("\x1a");
+			ASSERT_TRUE(shell.wait_for("stopped: pid ")) << "saw: " << shell.seen();
+			EXPECT_GE(session_members(session).size(), 3u);
+			if (exits) {
+				shell.type("exit\r");
+				ASSERT_TRUE(shell.reap().has_value()) << "saw: " << shell.seen();
+			}
+		}
+		EXPECT_TRUE(session_members(session).empty()) << (exits ? "exited" : "killed");
+	}
 }
 
 TEST(UiPty, ControlCDuringAForegroundCommandStillYields130AndFiresTheTrap) {
@@ -4253,11 +4337,11 @@ template <typename Predicate>
                                   std::uint16_t rows, Predicate settled,
                                   std::chrono::milliseconds budget =
                                       std::chrono::seconds{10}) {
-	const auto deadline = std::chrono::steady_clock::now() + budget;
+	const auto deadline = awake_clock::now() + budget;
 	while (true) {
 		if (settled(replayed_screen{shell.seen(), columns, rows}))
 			return true;
-		if (std::chrono::steady_clock::now() >= deadline)
+		if (awake_clock::now() >= deadline)
 			return false;
 		shell.drain_for(std::chrono::milliseconds{25});
 	}
@@ -6683,7 +6767,7 @@ TEST(UiPtyExecution, LeshRunInABindingDoesNotBlockTypingInBothModes) {
 		const scratch_home home{kRc};
 		home.write_config("init.lua",
 		                  "lesh.keymap.set('emacs', 'ctrl+g', function(buf)\n"
-		                  "  local r = lesh.run{ 'sh', '-c', 'sleep 0.3; echo hi' }\n"
+		                  "  local r = lesh.run{ 'sh', '-c', 'until [ -e ~/go ]; do sleep 0.02; done; echo hi' }\n"
 		                  "  buf:insert(' ran-' .. r.stdout:sub(1, -2))\n"
 		                  "end)\n");
 		shell_on_a_pty shell{home, "xterm-256color", execution};
@@ -6691,14 +6775,13 @@ TEST(UiPtyExecution, LeshRunInABindingDoesNotBlockTypingInBothModes) {
 		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": saw: " << shell.seen();
 		shell.type("echo a");
 		ASSERT_TRUE(shell.wait_for_uncoloured("echo a")) << mode_name(execution);
-		const auto pressed = std::chrono::steady_clock::now();
 		shell.type("\x07");
 		shell.type("bc");
 		// THE KEYS TYPED DURING THE RUN ARE ON SCREEN BEFORE IT ENDS. Raw
 		// bytes: the repaint moves the cursor over the coloured command word.
 		ASSERT_TRUE(shell.wait_for("bc")) << mode_name(execution) << ": saw: " << shell.seen();
-		EXPECT_LT(std::chrono::steady_clock::now() - pressed, std::chrono::milliseconds{250})
-			<< mode_name(execution) << ": typing waited for the program";
+		EXPECT_EQ(shell.count_of("ran-hi"), 0u) << mode_name(execution);
+		std::ofstream{home.path() + "/go"}.put('\n');
 		// And the result is applied afterwards, at the cursor the typing left.
 		ASSERT_TRUE(shell.wait_for("ran-hi")) << mode_name(execution) << ": saw: " << shell.seen();
 		shell.type("\r");
@@ -6838,7 +6921,7 @@ TEST(UiPtyExecution, ControlCInterruptsABlockingLeshRunInBothModes) {
 				std::this_thread::sleep_for(std::chrono::milliseconds{10});
 		}
 		ASSERT_GT(child, 0) << mode_name(execution) << ": the program never started";
-		const auto pressed = std::chrono::steady_clock::now();
+		const auto pressed = awake_clock::now();
 		shell.type("\x03");
 		bool gone = false;
 		for (int i = 0; i < 300 && !gone; ++i) {
@@ -6849,7 +6932,7 @@ TEST(UiPtyExecution, ControlCInterruptsABlockingLeshRunInBothModes) {
 		EXPECT_TRUE(gone) << mode_name(execution) << ": the child outlived Ctrl-C";
 		if (!gone)
 			(void)::kill(child, SIGKILL);
-		EXPECT_LT(std::chrono::steady_clock::now() - pressed, std::chrono::seconds{2})
+		EXPECT_LT(awake_clock::now() - pressed, std::chrono::seconds{2})
 			<< mode_name(execution);
 		shell.type("echo \"sig=$RUNSIG\"\r");
 		EXPECT_TRUE(shell.wait_for("sig=SIGINT")) << mode_name(execution) << ": saw: " << shell.seen();
