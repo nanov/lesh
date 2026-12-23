@@ -786,7 +786,7 @@ void event_loop::wake_save_under() {
 
 void event_loop::consider_save_under() {
 	if (!_save_under || !_have_previous || _phase != phase::editing || _picking
-	    || _registry == nullptr || _registry->completion.menu != leshper::complete_menu::popup)
+	    || _registry == nullptr || !_registry->completion.expects_popup())
 		return;
 	_save_under->note_frame(_frame_top, _previous.screen.cursor().row, _state.columns, _state.rows);
 	// The tallest popup with its border: a frame with fewer rows under it than
@@ -1065,7 +1065,7 @@ void event_loop::enter_read() {
 	_frame_top = leshper::no_frame_top;
 	_position_asked = false;
 	_ask_position = _options.manage_terminal && _registry != nullptr
-	                && _registry->completion.menu == leshper::complete_menu::popup;
+	                && _registry->completion.expects_popup();
 	_position_tried = _ask_position;
 	refresh_size_from_terminal();
 	// THE TERMINAL INTEGRATION (#405): a terminal this loop manages, and one
@@ -1208,6 +1208,10 @@ int event_loop::poll_timeout_ms() const noexcept {
 	// for all of them, and none at all - not a comparison more - when no reactor
 	// asked. A `lesh_reactor_wake` not yet taken is work for this turn.
 	if (_phase == phase::editing && !_picking) {
+		// Half a key puts the popup off until the decoder's own deadline, above.
+		if (_popup_due.has_value() && !_decoder.deadline().has_value()
+		    && (!soonest.has_value() || *_popup_due < *soonest))
+			soonest = _popup_due;
 		if (_registry != nullptr && _registry->reactor_wakes != _reactor_wakes_seen)
 			return 0;
 		if (_reactor_wake_next != 0) {
@@ -1462,8 +1466,11 @@ turn_result event_loop::turn(int timeout_ms) {
 		fire_timers(now, result);
 	// AND THE REACTORS' RERUNS (#424), at the prompt only. A send here wakes the
 	// fiber, and the trailing slice below runs it: the frame lands in this turn.
-	if (_phase == phase::editing && !_picking)
+	if (_phase == phase::editing && !_picking) {
 		fire_reactor_wakes(now);
+		if (_popup_due.has_value())
+			fire_popup_pause(now, result);
+	}
 	// LAST, AND IT PRODUCES NO EVENT. Everything above turns a descriptor into
 	// something the editor sees; the watch turns one into a fact about a file the
 	// editor has never heard of. Last because it is the least urgent thing in a
@@ -1554,10 +1561,22 @@ turn_result event_loop::turn(int timeout_ms) {
 	// THE TERMINAL'S EVENTS (#410), at the prompt and before its render.
 	if (terminal_events_owed() && _phase == phase::editing && !_picking && !_exiting)
 		deliver_terminal_events();
+	// `lesh.complete.auto` TURNED OFF WITH ITS POPUP OPEN (#453), by a callback
+	// no key ran: a key's own turn has already closed it.
+	if (_state.pager.automatic && _registry != nullptr && !_registry->completion.auto_open) {
+		leshper::close_automatic_popup(_state);
+		_needs_render = true;
+	}
 	if (_needs_render && !_exiting && (_phase != phase::executing || _picking)) {
 		render();
 		result.rendered = true;
 	}
+	// THE POPUP IS ON THE SCREEN, AND EVERY KEY TYPED BEFORE IT WAS IS READ
+	// (#453): the keys after this are typed at it. One still waiting is the
+	// line's, and the next turn asks again.
+	if (leshper::automatic_popup_wants_its_keys(_state) && _have_previous && !_exiting
+	    && !keys_waiting())
+		leshper::give_automatic_popup_its_keys(_state);
 	result.exiting = _exiting;
 	return result;
 }
@@ -1998,6 +2017,33 @@ void event_loop::fire_timers(leshper::input_instant now, turn_result& result) {
 	}
 }
 
+bool event_loop::keys_waiting() const noexcept {
+	if (_decoder.deadline().has_value())
+		return true;   // half a key
+	struct pollfd one{_fds.input, POLLIN, 0};
+	return _fds.input >= 0 && ::poll(&one, 1, 0) > 0;
+}
+
+void event_loop::fire_popup_pause(clock::time_point now, turn_result& result) {
+	if (*_popup_due > now)
+		return;
+	// THE KEYS FIRST. One read in this turn, or not read yet, was typed before
+	// the popup opened: it may end the word, or the line, and the popup would
+	// open on what is left. The deadline stands, and the next turn asks again
+	// about the line those keys made.
+	if (!_events.empty() || keys_waiting())
+		return;
+	_popup_due.reset();
+	// The line went on without a word typed - an accept, a cursor move, a
+	// recall: nothing is owed for what it was.
+	if (_registry == nullptr || !(_popup_for.computed_against == _state.gen)
+	    || !(_popup_for.cursor == _state.cursor))
+		return;
+	++result.topics_drained;
+	_events.push_back(leshper::timer_fired{
+		0, leshper::intern_timer_action(*_registry, "popup_open_automatically")});
+}
+
 bool event_loop::take_batch(leshper::reactor_batch& answer) {
 	// THE DROP RULE lives in `apply_batch` (N-4, ADR-0008), which is the one
 	// applier both this and the harness path go through (#144). A batch computed
@@ -2209,6 +2255,7 @@ void event_loop::carry_out(const leshper::effects& produced) {
 				// `finish_cancelled_line` is how they are asked for - the loop still
 				// does not own exit statuses, it owns the handoff.
 				retire_overlay();
+				retire_popup();
 				retire_reserve();
 				if (_options.manage_terminal || _fds.output >= 0)
 					write_all(_fds.output, "^C\r\n");
@@ -2266,6 +2313,11 @@ void event_loop::carry_out(const leshper::effects& produced) {
 				              due_after(clock::now(), arm.interval_ms)});
 				break;
 			}
+
+			case effect_index<leshper::popup_pause>:
+				_popup_for = *std::get_if<leshper::popup_pause>(&one);
+				_popup_due = clock::now() + popup_pause_length;
+				break;
 
 			case effect_index<leshper::disarm_timer>: {
 				const std::uint64_t id = std::get_if<leshper::disarm_timer>(&one)->id;
@@ -3416,6 +3468,16 @@ void event_loop::retire_overlay() {
 	render();
 }
 
+void event_loop::retire_popup() {
+	// THE POPUP'S ROWS BACK BEFORE ANYTHING IS WRITTEN UNDER THE LINE (#453).
+	// The key that ended the line closed it in the editor's state, in this same
+	// turn, and the screen still shows it.
+	if (!_have_previous || _fds.output < 0 || _previous.popup_rect.rows == 0
+	    || _state.pager.showing())
+		return;
+	render();
+}
+
 void event_loop::retire_right_prompt() {
 	// TRANSIENT_RPROMPT (#370): the accepted line's frame without the right
 	// prompt. Off - zsh's default - the right prompt stays in the scrollback.
@@ -3448,6 +3510,7 @@ std::optional<std::int32_t> event_loop::accept_current_line() {
 	if (!_have_previous && _fds.output >= 0)
 		render();
 	retire_overlay();
+	retire_popup();
 	retire_right_prompt();
 	retire_reserve();
 	// The output under a popup back before the newline (#406).
@@ -3771,7 +3834,7 @@ void event_loop::start_line_mode() {
 	_frame_top = leshper::no_frame_top;
 	_position_asked = false;
 	_ask_position = _options.manage_terminal && _registry != nullptr
-	                && _registry->completion.menu == leshper::complete_menu::popup;
+	                && _registry->completion.expects_popup();
 	_position_tried = _ask_position;
 	if (!_options.line_mode.empty() && _state.keymaps.mode() != _options.line_mode)
 		_state.keymaps.set_mode(_options.line_mode);

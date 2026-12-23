@@ -135,6 +135,7 @@ bool editor_host::carry_out(const leshper::want_completion& what,
 	query.cursor = what.cursor;
 	query.settings = what.settings;
 	query.popup = what.popup;
+	query.automatic = what.automatic;
 	_completion->complete(query, _answer);
 
 	answer.computed_against = what.computed_against;

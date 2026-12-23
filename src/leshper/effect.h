@@ -188,11 +188,14 @@ struct want_completion {
 	// an action (`complete_popup`) asked for it. The completer records match
 	// spans for it and for nothing else.
 	bool popup = false;
+	// Nobody pressed a key for this (#453): the completer answers only what a
+	// pause in the typing may ask for.
+	bool automatic = false;
 
 	friend bool operator==(const want_completion& a, const want_completion& b) noexcept {
 		return a.computed_against == b.computed_against && a.buffer == b.buffer
 		       && a.length == b.length && a.cursor == b.cursor && a.settings == b.settings
-		       && a.popup == b.popup;
+		       && a.popup == b.popup && a.automatic == b.automatic;
 	}
 };
 
@@ -330,6 +333,20 @@ struct run_shell_function {
 // of a key that is about to hand the terminal to a shell function and, usually,
 // fork a process. A copy of a function's name is noise beside that, and a
 // handle would need a table the host and the editor both read.
+// A word was typed with `lesh.complete.auto` on (#453): the host waits out the
+// pause and then runs `popup_open_automatically`, unless the buffer or the
+// cursor has moved on from these two. One wait at a time - the next of these
+// replaces it - so a run of keys costs one deadline, moved.
+struct popup_pause {
+	generation computed_against;
+	position cursor;
+
+	friend bool operator==(const popup_pause& a, const popup_pause& b) noexcept {
+		return a.computed_against == b.computed_against && a.cursor == b.cursor;
+	}
+};
+
+static_assert(std::is_trivially_copyable_v<popup_pause>);
 static_assert(std::is_trivially_copyable_v<render_request>);
 static_assert(std::is_trivially_copyable_v<worker_request>);
 static_assert(std::is_trivially_copyable_v<line_accepted>);
@@ -350,7 +367,7 @@ static_assert(std::is_trivially_copyable_v<want_panel>);
 // and a callback would have to be intercepted to be observed.
 using effect = std::variant<render_request, worker_request, spawn_request, line_accepted,
                             line_cancelled, end_of_file, recursive_edit_request, arm_timer,
-                            disarm_timer, run_shell_function>;
+                            disarm_timer, run_shell_function, popup_pause>;
 
 // EIGHT INLINE, THEN THE HEAP (the reorg cleanup). This was a `std::vector`, and
 // since `step` returns it by value that was one malloc and one free per

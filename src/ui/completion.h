@@ -155,6 +155,10 @@ struct completion_query {
 	// The answer is for the completion popup (#381), which draws the matched
 	// letters: the settings' `menu`, or an action that asked for the popup.
 	bool popup = false;
+	// A pause in the typing asked, and no key (#453). Nothing is answered inside
+	// quotes, in a here-document's lines, or for a directory on a network
+	// filesystem; a slow Lua function is not called.
+	bool automatic = false;
 };
 
 // ---------------------------------------------------------------------------
@@ -292,6 +296,7 @@ private:
 	struct gather_pass {
 		name_matcher match;
 		bool groups = false;
+		bool automatic = false;  // `completion_query::automatic`
 	};
 
 	// One domain, one call into the shell's tables, filtered by `pass`.
@@ -339,6 +344,7 @@ private:
 	mutable tl::vector<std::string_view> _words;
 	mutable tl::small_string _staged_text;
 	mutable tl::vector<staged_candidate> _staged;
+	mutable bool _left_to_key = false;  // a provider's answer to a pause (#453)
 	mutable tl::small_string _cdpath;
 	mutable tl::vector<std::uint32_t> _cdpath_bounds;
 };
@@ -367,6 +373,9 @@ struct token_under_cursor {
 	// A path that is a REDIRECTION's target (#308): files, whatever the
 	// command, so the provider registry is not asked.
 	bool redirect_target = false;
+	// The cursor is inside quotes the word opened, or on a line after a `<<`
+	// (#453): text, which nobody wants completed unasked.
+	bool in_text = false;
 };
 
 // C-6, and nothing above it: classify the token under `cursor` (#139, §6.9).

@@ -1281,6 +1281,47 @@ TEST_F(AllocationTest, ACompletionRoundTripCostsLeshperNoHeap) {
 	EXPECT_EQ(counted, 0u) << "a completion round trip reached the heap on leshper's side";
 }
 
+TEST_F(AllocationTest, TypingWithTheAutomaticPopupOnOrOffCostsNoHeap) {
+	// #453. On, a typed word also raises `popup_pause`, a plain effect, and an
+	// open popup is only marked stale: the completer runs on the pause and not on
+	// the key. Off, one branch.
+	using namespace lesh::leshper;
+	log::shutdown();
+	for (const bool on : {false, true}) {
+		state s;
+		registry& reg = context_of(s).actions();
+		settled_host host;
+		reg.host = &host;
+		reg.completion.auto_open = on;
+		const std::string line = "git log --oneline --graph --decorate --all | head -40";
+		std::size_t pauses = 0;
+		const auto type_line = [&](std::string_view text) {
+			for (const char c : text)
+				for (const effect& one : step(s, key_event::of(static_cast<char32_t>(c))))
+					pauses += std::holds_alternative<popup_pause>(one) ? 1 : 0;
+		};
+		const auto accept = [&] {
+			apply_edit(s, position{}, s.buffer.end_position(), "");
+			s.undo.reset();
+		};
+		for (int i = 0; i < 4; ++i) {
+			type_line(line);
+			accept();
+		}
+		pauses = 0;
+		EXPECT_EQ(mallocs_during([&] { type_line(line); }), 0u) << on;
+		EXPECT_EQ(pauses > 0, on);
+		accept();
+		if (!on)
+			continue;
+		type_line("git lo");
+		(void)step(s, timer_fired{0, intern_timer_action(reg, "popup_open_automatically")});
+		ASSERT_TRUE(s.pager.showing());
+		EXPECT_EQ(mallocs_during([&] { type_line("g--oneline"); }), 0u) << "over an open popup";
+		EXPECT_TRUE(s.pager.showing());
+	}
+}
+
 TEST_F(AllocationTest, AWarmLoopRepaintAllocatesNothing) {
 	// #293. The loop double-buffers its layout: it lays out into the frame
 	// before last, diffs against the last, and swaps - so a repaint of a frame

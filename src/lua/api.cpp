@@ -903,14 +903,14 @@ bool setting_value(lua_State* L, int index, const char*& bytes, size_t& length) 
 // storage (the longest value is a `popup.row` spelling). `popup.row` comes
 // after `popup.columns`, which empties it, so a restore puts a template back.
 struct completion_snapshot {
-	static constexpr size_t kSettings = 17;
+	static constexpr size_t kSettings = 18;
 	static constexpr size_t kLongest = 512;
 	char values[kSettings][kLongest] = {};
 	size_t lengths[kSettings] = {};
 };
 
 constexpr const char* kCompletionSettingNames[completion_snapshot::kSettings] = {
-	"case", "fuzzy", "menu", "colors", "groups", "dirs_first", "preselect", "enter",
+	"case", "fuzzy", "menu", "auto", "colors", "groups", "dirs_first", "preselect", "enter",
 	"popup.columns", "popup.row", "popup.max_width", "popup.max_height", "popup.placement",
 	"popup.scrollbar",
 	"popup.doc.enabled", "popup.doc.max_width", "popup.doc.max_height",

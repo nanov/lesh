@@ -530,7 +530,9 @@ meaning what they mean on the line unless its layer binds them (the overlay's
   `lesh.complete{ auto = true }` (owner). Its provider runs on the reactor's
   fiber (async, superseded by the next keystroke under the generation rule).
   The float shows the previous answer until the new one lands, and the
-  keystroke never waits for it.
+  keystroke never waits for it. *Completion's popup was built differently
+  (#453): a pause of the loop and the one completion query, no reactor. See
+  "Built: as you type" under B6.*
 
 **Quick pick**: `panel_pick` with a count. Alt-1..9 is bound only in the
 panel's layer, so it shadows emacs's `digit-argument` only while that panel is
@@ -741,8 +743,7 @@ section left open:
   the selection by the `enter` setting (B6). Esc and Ctrl-E abort and leave
   the line as it was; Ctrl-Y takes the highlighted row (Tab never accepts). Typing re-lists, and
   a re-list forgets the move and follows `preselect`. "Esc closes
-  until the next word" needs nothing more without `auto`, which is not
-  built.
+  until the next word" is `auto`'s (#453).
 - **The selection band** covers the list area. The popup's one-cell
   padding keeps the panel pen.
 - **Placement** (B3 as the owner settled it with B15). The layout takes
@@ -820,9 +821,7 @@ owner settled after living with step 3:
   the settings or the action asked. A popup opened this way asks the
   terminal for the frame's row at its first paint, once per prompt, since
   the prompt did not ask. With `menu = "popup"`, Tab is the same popup.
-  As-you-type (`auto`, B6) is not built. The seam is `pager_self_insert`'s
-  re-list: `auto` would run `complete_popup`'s list-only half after a
-  printable is inserted at the prompt with no pager open.
+  As-you-type (`auto`, B6) is built by #453; see B6.
 - **The layout is configuration**, blink.cmp's shape:
   `lesh.complete{ popup = { columns = { {"kind"}, {"label", "description",
   gap = 1} } } }`. Columns are `kind`, `label`, `description`, `source` and
@@ -1282,7 +1281,8 @@ B5. **Doc box on by default?** *Recommend:* off by default, `doc = true` to
 B6. **Popup as-you-type details.** *Recommend:*
     - `auto = false` by default (owner: Tab);
     - with `auto = true`, open after 2 typed characters of a word, with no
-      timer (the async lane is the debounce);
+      timer (the async lane is the debounce). *Built with a pause instead,
+      see below;*
     - two options (owner, 2026-12-21). `preselect` (default true) says
       whether the first row is highlighted on open; false is cmp's
       `select = false`: Down or Tab highlights the first entry, Up the last,
@@ -1295,6 +1295,25 @@ B6. **Popup as-you-type details.** *Recommend:*
       when it opened (the popup writes nothing while moving); Ctrl-Y takes
       the highlighted row; an inserted candidate is undone in one step;
     - Tab accepts or cycles, and Esc closes until the next word.
+    **Built: as you type (#453).** The popup is the one Tab opens, with a flag
+    (`pager_state::automatic`). `step()` ends by looking at what the event did:
+    a key that typed or erased and left the cursor at the end of a word raises
+    `popup_pause`, and everything else closes an automatic popup. The loop keeps
+    one deadline for it (`popup_pause_length`, 75 ms) in its own poll timeout.
+    - *A pause and not the async lane.* The completer runs on the loop, so a
+      timer keeps it off every key of a run. The minimum is one character,
+      since the pause is what limits the work.
+    - *Order, not speed, decides what a key means.* The deadline does not fire
+      while keys are unread. The popup gets its keymap (`pager_auto`) only after
+      it was painted with no key waiting. So a key typed before the popup was
+      visible is the line's, however slow the machine or the provider is.
+    - *Sources.* `completion_query::automatic` leaves out what may block: a
+      network directory, and a Lua function past its budget (10 ms of CPU,
+      50 ms in all). Such an answer is Tab's.
+    - *Scrolling.* At the bottom of the screen the popup scrolls once for its
+      three-row floor. The frame never moves back down, so opening and closing
+      again moves nothing.
+
 B7. **Where the history query lives.** On the edit line (today's Ctrl-R) or in
     the panel (atuin). *Recommend:* an action option; `history_up` defaults to
     in the panel, `history_search` to the edit line.

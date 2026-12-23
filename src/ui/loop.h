@@ -571,6 +571,11 @@ enum class fiber_group : std::uint8_t {
 // both require.
 struct reactor_lane;
 
+// How long typing rests before the automatic popup is asked for (#453). 75 ms
+// sits between two keys of a fast typist (60-80 ms) and what reads as a wait
+// (100 ms): a run of keys asks the completer once, when it stops.
+inline constexpr std::chrono::milliseconds popup_pause_length{75};
+
 // What one turn did. A value rather than a log line, so a test can assert on it.
 struct turn_result {
 	std::size_t events = 0;         // events fed to editor.step
@@ -1842,6 +1847,15 @@ private:
 		clock::time_point due{};
 	};
 	tl::vector<timer_due> _timers;
+
+	// THE AUTOMATIC POPUP'S PAUSE (#453): one deadline, moved by each typed key,
+	// and what the line was when it was set. Never armed while
+	// `lesh.complete.auto` is off.
+	std::optional<clock::time_point> _popup_due;
+	leshper::popup_pause _popup_for;
+	void fire_popup_pause(clock::time_point now, turn_result& result);
+	void retire_popup();
+	[[nodiscard]] bool keys_waiting() const noexcept;
 
 	// The `watch` topic (#195; a list since #247). A slot whose `fd` is -1 is
 	// free, and all of them free means the topic does not exist this session -

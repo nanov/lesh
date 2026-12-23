@@ -47,6 +47,15 @@ int32_t give_the_key_back(lesh_editor* editor, const lesh_invocation* how) {
 }
 
 int32_t move_by(lesh_editor* editor, const lesh_invocation* how, int64_t by, uint32_t axis) {
+	// INTO AN AUTOMATIC POPUP WHOSE WORD HAS MOVED ON (#453): the list is the
+	// last word's, so it is filled again first. Nothing left to walk is the key
+	// pressed with no popup, and it goes back to the line.
+	int32_t stale = 0;
+	if (lesh_pager_auto_state(editor, &stale) == LESH_OK && stale != 0) {
+		(void)lesh_action_invoke(editor, "popup_open_automatically", how);
+		if (lesh_pager_auto_state(editor, nullptr) != LESH_OK)
+			return give_the_key_back(editor, how);
+	}
 	const int32_t status = lesh_pager_move(editor, by, axis);
 	// A move with no pager is not an error: a key bound in the pager's map can
 	// only arrive while it is pushed, and a user who bound one elsewhere gets
@@ -125,6 +134,9 @@ int32_t pager_confirm(lesh_editor* editor, const lesh_invocation*, void*) {
 }
 
 int32_t pager_close(lesh_editor* editor, const lesh_invocation*, void*) {
+	// One that opened by itself stays closed for this word (#453).
+	if (lesh_pager_auto_dismiss(editor) == LESH_OK)
+		return LESH_OK;
 	return lesh_pager_close(editor);
 }
 
@@ -255,8 +267,11 @@ int32_t pager_self_insert(lesh_editor* editor, const lesh_invocation* how, void*
 	const unsigned char first = static_cast<unsigned char>(how->keys[0]);
 	if (how->keys_length == 1 && (first < 0x20 || first == 0x7F))
 		return LESH_OK;
+	// An automatic popup filters on the pause, entered or not (#453), and a
+	// typed character is the line's again: nothing stays selected.
+	const bool waits = lesh_pager_auto_leave(editor) == LESH_OK;
 	const int32_t status = lesh_action_invoke(editor, "self_insert", how);
-	if (status != LESH_OK)
+	if (status != LESH_OK || waits)
 		return status;
 	return relist_completions(editor);
 }
@@ -266,11 +281,37 @@ int32_t pager_self_insert(lesh_editor* editor, const lesh_invocation* how, void*
 // shorter token earns. At the start of the line the delete is its usual
 // no-op and the re-run simply re-lists; the close-when-empty rule above is
 // what retires the old "backspace on an empty filter closes" special case.
+// THE PAUSE IS OVER (#453): the host runs this when typing has rested on a word.
+// The re-list's own calls, marked as nobody's request.
+int32_t popup_open_automatically(lesh_editor* editor, const lesh_invocation*, void*) {
+	if (lesh_pager_auto_begin(editor) != LESH_OK)
+		return LESH_OK;
+	return relist_completions(editor);
+}
+
+// Escape over a popup nobody moved into. In vi's insert mode the key also does
+// what it does there: the popup came unasked, and leaving insert mode must not
+// take a second Escape because of it.
+int32_t popup_dismiss(lesh_editor* editor, const lesh_invocation*, void*) {
+	if (lesh_pager_auto_dismiss(editor) != LESH_OK)
+		return LESH_OK;
+	static constexpr char insert[] = "vi_insert";
+	char mode[sizeof insert];
+	size_t length = 0;
+	if (lesh_mode_get(editor, mode, sizeof mode, &length) != LESH_OK || length != sizeof insert - 1)
+		return LESH_OK;
+	for (size_t i = 0; i < length; ++i)
+		if (mode[i] != insert[i])
+			return LESH_OK;
+	return lesh_push_input(editor, "\x1b", 1);
+}
+
 int32_t pager_backspace(lesh_editor* editor, const lesh_invocation* how, void*) {
 	lesh_invocation none{};
+	const bool waits = lesh_pager_auto_leave(editor) == LESH_OK;
 	const int32_t status =
 		lesh_action_invoke(editor, "delete_backward_char", how != nullptr ? how : &none);
-	if (status != LESH_OK)
+	if (status != LESH_OK || waits)
 		return status;
 	return relist_completions(editor);
 }
@@ -490,6 +531,8 @@ constexpr builtin builtins[] = {
 	{"pager_confirm", pager_confirm},
 	{"pager_self_insert", pager_self_insert},
 	{"pager_backspace", pager_backspace},
+	{"popup_open_automatically", popup_open_automatically},
+	{"popup_dismiss", popup_dismiss},
 	{"pager_show_completions", pager_show_completions},
 	{"pager_show_history_matches", pager_show_history_matches},
 	{"pager_show_suggestions", pager_show_suggestions},

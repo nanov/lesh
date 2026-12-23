@@ -139,6 +139,9 @@ struct completion_settings {
 	// none do, names that contain its letters in order (fish's fallback order).
 	bool fuzzy = true;
 	complete_menu menu = complete_menu::select;
+	// THE POPUP OPENS BY ITSELF while a word is typed (#453), whatever `menu`
+	// says Tab opens. Off costs `step` one branch.
+	bool auto_open = false;
 	complete_colors colors = complete_colors::ls;
 	// The popup opens with its first row highlighted (nvim-cmp `select`).
 	bool preselect = true;
@@ -150,6 +153,11 @@ struct completion_settings {
 	bool dirs_first = false;
 	// The popup's columns, size, placement and documentation window.
 	popup_settings popup{};
+
+	// Whether a line may show the popup without a key asking for it by name.
+	[[nodiscard]] constexpr bool expects_popup() const noexcept {
+		return menu == complete_menu::popup || auto_open;
+	}
 
 	friend bool operator==(const completion_settings&, const completion_settings&) noexcept = default;
 };
@@ -165,7 +173,7 @@ enum class setting_status : std::uint8_t {
 // popup's are dotted: `lesh.complete{ popup = { doc = { enabled = true } } }`
 // reaches the door as `popup.doc.enabled = true`.
 inline constexpr std::string_view completion_setting_names[] = {
-	"case", "fuzzy", "menu", "colors", "groups", "dirs_first", "preselect", "enter",
+	"case", "fuzzy", "menu", "auto", "colors", "groups", "dirs_first", "preselect", "enter",
 	"popup.columns", "popup.row", "popup.max_width", "popup.max_height", "popup.placement", "popup.scrollbar",
 	"popup.doc.enabled", "popup.doc.max_width", "popup.doc.max_height",
 };
@@ -392,6 +400,8 @@ constexpr void spell_popup_columns(const popup_settings& from, setting_scratch& 
 			return setting_status::bad_value;
 		return setting_status::ok;
 	}
+	if (name == "auto")
+		return boolean(into.auto_open);
 	if (name == "fuzzy")
 		return boolean(into.fuzzy);
 	if (name == "groups")
@@ -495,6 +505,8 @@ constexpr void spell_popup_columns(const popup_settings& from, setting_scratch& 
 	}
 	if (name == "colors")
 		return from.colors == complete_colors::ls ? "ls" : "none";
+	if (name == "auto")
+		return boolean(from.auto_open);
 	if (name == "fuzzy")
 		return boolean(from.fuzzy);
 	if (name == "groups")

@@ -8953,3 +8953,275 @@ TEST(UiPty, TheProtocolsSwitchOffWritesNoneOfTheLayersBytes) {
 		EXPECT_NE(wire.find(kReadEntry), std::string::npos) << wire;
 	}
 }
+
+// ---------------------------------------------------------------------------
+// #453: the completion popup that opens by itself. Each wait is for a fact on
+// the model screen, except the ones for NOTHING happening, which are given
+// several times the pause.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+constexpr std::chrono::milliseconds kNoPopupWait{400};
+
+// A shell with `lesh.complete{ auto = true }`, in a home with `album.txt` and
+// `alpha.txt`, and the screen it is on. Answers the frame's row when asked, as
+// a terminal does.
+class auto_popup_shell {
+public:
+	explicit auto_popup_shell(std::string_view init, const char* execution = nullptr,
+	                          std::uint16_t columns = 80, std::uint16_t rows = 24)
+		: home{kRc}, shell{(home.write_config("init.lua", init), with_al_files(home), home),
+		                   "xterm-256color", execution, columns, rows},
+		  _columns(columns), _rows(rows) {
+		EXPECT_TRUE(until([](const replayed_screen& s) { return s.row_holding(kPrompt) >= 0; }));
+		run("cd \"$HOME\"; clear");
+	}
+
+	[[nodiscard]] replayed_screen screen() const {
+		// `clear` homes and erases, which the model does not read: what is on the
+		// screen is what came after it.
+		std::string_view wire = shell.seen();
+		if (const std::size_t at = wire.rfind("\x1b[2J"); at != std::string_view::npos)
+			wire.remove_prefix(at + 4);
+		return replayed_screen{wire, _columns, _rows};
+	}
+	template <typename Holds>
+	[[nodiscard]] bool until(Holds holds, std::chrono::milliseconds budget = std::chrono::seconds{10}) {
+		const auto deadline = std::chrono::steady_clock::now() + budget;
+		for (;;) {
+			shell.drain_for(std::chrono::milliseconds{10});
+			const replayed_screen now = screen();
+			if (const std::size_t asked = shell.count_of(kPositionQuery); asked > _answered) {
+				_answered = asked;
+				shell.type("\x1b[?" + std::to_string(now.cursor_row() + 1) + ";1R");
+			}
+			if (holds(now))
+				return true;
+			if (std::chrono::steady_clock::now() >= deadline)
+				return false;
+		}
+	}
+	// The popup's rows: a kind letter before each name.
+	[[nodiscard]] static int popup_rows(const replayed_screen& s, std::uint16_t rows) {
+		int found = 0;
+		for (std::uint16_t at = 0; at < rows; ++at)
+			for (const std::string_view name : {"f album.txt", "f alpha.txt"})
+				found += s.row(at).find(name) != std::string::npos ? 1 : 0;
+		return found;
+	}
+	[[nodiscard]] bool popup(int with) {
+		return until([&](const replayed_screen& s) { return popup_rows(s, _rows) == with; });
+	}
+	[[nodiscard]] bool never_a_popup() {
+		return !until([&](const replayed_screen& s) { return popup_rows(s, _rows) != 0; }, kNoPopupWait);
+	}
+	[[nodiscard]] bool line(std::string_view text) {
+		const std::string whole = std::string{kPrompt} + std::string{text};
+		return until([&](const replayed_screen& s) { return s.row(s.cursor_row()) == whole; });
+	}
+	// One more read entry than before: the command is over and the prompt is up.
+	void run(std::string_view text) {
+		const std::size_t entries = shell.count_of(kEntry);
+		shell.type(std::string{text} + "\r");
+		EXPECT_TRUE(until([&](const replayed_screen&) { return shell.count_of(kEntry) > entries; }))
+			<< text << ": " << screen().dump();
+	}
+	[[nodiscard]] std::string dump() const { return screen().dump(); }
+
+	static constexpr std::string_view kEntry = "\x1b[?2004h";
+	static constexpr const char* kAuto = "lesh.complete{ auto = true }\n";
+	scratch_home home;
+	shell_on_a_pty shell;
+
+private:
+	std::uint16_t _columns;
+	std::uint16_t _rows;
+	std::size_t _answered = 0;
+};
+
+} // namespace
+
+TEST(UiPtyAutoPopup, ItOpensWhileTypingAndEnterRunsTheLineAsTyped) {
+	for (const char* execution : kExecutionModes) {
+		auto_popup_shell t{auto_popup_shell::kAuto, execution};
+		t.shell.type("cat al");
+		ASSERT_TRUE(t.popup(2)) << mode_name(execution) << ": " << t.dump();
+		t.run("");
+		EXPECT_TRUE(t.shell.wait_for("al: No such file")) << mode_name(execution) << ": " << t.dump();
+		EXPECT_EQ(t.shell.seen().find("content-of"), std::string::npos) << mode_name(execution);
+		// The rows it covered went back before the command wrote there.
+		EXPECT_TRUE(t.popup(0)) << mode_name(execution) << ": " << t.dump();
+	}
+}
+
+TEST(UiPtyAutoPopup, WithEveryMenuTabMovesIntoTheOneThatIsOpen) {
+	for (const std::string_view menu : {"select", "below", "cycle", "list", "popup"}) {
+		auto_popup_shell t{"lesh.complete{ auto = true, menu = '" + std::string{menu} + "' }\n"};
+		t.shell.type("cat al");
+		ASSERT_TRUE(t.popup(2)) << menu << ": " << t.dump();
+		t.shell.type("\t\t");
+		// Nothing else opened: the popup's two rows are all there is of either name.
+		EXPECT_FALSE(t.until([](const replayed_screen& s) {
+			int names = 0;
+			for (std::uint16_t at = 0; at < 24; ++at)
+				names += s.row(at).find("al") != std::string::npos ? 1 : 0;
+			return names != 3;   // the line and the two rows
+		}, kNoPopupWait)) << menu << ": " << t.dump();
+		t.shell.type("\r");
+		EXPECT_TRUE(t.line("cat alpha.txt")) << menu << ": " << t.dump();
+		t.run("");
+		EXPECT_TRUE(t.shell.wait_for("content-of-alpha")) << menu << ": " << t.dump();
+	}
+}
+
+TEST(UiPtyAutoPopup, UpIsHistoryUntilThePopupIsEntered) {
+	auto_popup_shell t{auto_popup_shell::kAuto};
+	t.run("cat album.txt");
+	t.run("clear");
+	t.shell.type("cat al");
+	ASSERT_TRUE(t.popup(2)) << t.dump();
+	t.shell.type("\x1b[A");
+	EXPECT_TRUE(t.line("cat album.txt")) << t.dump();
+	EXPECT_TRUE(t.popup(0)) << t.dump();
+	t.shell.type("\x05\x15");
+	t.shell.type("cat al");
+	ASSERT_TRUE(t.popup(2)) << t.dump();
+	t.shell.type("\x1b[B\x1b[A\r");   // in, around to the last row, take it
+	EXPECT_TRUE(t.line("cat alpha.txt")) << t.dump();
+}
+
+TEST(UiPtyAutoPopup, EscapeClosesItUntilTheNextWord) {
+	auto_popup_shell t{auto_popup_shell::kAuto};
+	t.shell.type("cat al");
+	ASSERT_TRUE(t.popup(2)) << t.dump();
+	t.shell.type("\x1b");
+	ASSERT_TRUE(t.popup(0)) << t.dump();
+	t.shell.type("p");
+	EXPECT_TRUE(t.never_a_popup()) << t.dump();
+	t.shell.type(" al");
+	EXPECT_TRUE(t.popup(2)) << t.dump();
+}
+
+TEST(UiPtyAutoPopup, ALineTypedFastRunsWithNoPopupInTheWay) {
+	auto_popup_shell t{auto_popup_shell::kAuto};
+	t.run("cat alpha.txt");
+	EXPECT_TRUE(t.shell.wait_for("content-of-alpha")) << t.dump();
+	EXPECT_EQ(t.shell.uncoloured().find("f alpha.txt"), std::string::npos) << t.dump();
+}
+
+TEST(UiPtyAutoPopup, ASlowLuaProviderHoldsNoKeyBackAndTabStillAsksIt) {
+	auto_popup_shell t{R"(
+lesh.complete{ auto = true }
+lesh.complete.provider('echo', function()
+	local stop = os.clock() + 0.3
+	while os.clock() < stop do end
+	return { 'album.txt', 'alpha.txt' }
+end)
+)"};
+	t.shell.type("echo al");
+	EXPECT_TRUE(t.never_a_popup()) << t.dump();
+	t.shell.type("p");
+	EXPECT_TRUE(t.line("echo alp")) << t.dump();
+	t.shell.type("\t");
+	EXPECT_TRUE(t.line("echo alpha.txt")) << t.dump();
+}
+
+// THE ORDER, FORCED (owner, 2026-12-23): the provider holds the shell on a fifo,
+// so the keys are typed after the popup was asked for and before it is drawn,
+// however loaded the machine is. They are the line's.
+TEST(UiPtyAutoPopup, KeysTypedWhileAProviderIsHeldAreTheLines) {
+	for (const std::string_view keys : {"\r", "\x1b[B\r"}) {
+		auto_popup_shell t{R"(
+lesh.complete{ auto = true }
+lesh.complete.provider('echo', function()
+	local out = io.open(os.getenv('HOME') .. '/asked', 'w')
+	out:close()
+	local gate = io.open(os.getenv('HOME') .. '/gate')
+	gate:read('*a')
+	gate:close()
+	return { 'album.txt', 'alpha.txt' }
+end)
+)"};
+		const std::string gate = t.home.path() + "/gate";
+		ASSERT_EQ(::mkfifo(gate.c_str(), 0600), 0);
+		t.shell.type("echo al");
+		ASSERT_TRUE(t.until([&](const replayed_screen&) {
+			return ::access((t.home.path() + "/asked").c_str(), F_OK) == 0;
+		})) << t.dump();
+		t.shell.type(keys);
+		const int fd = ::open(gate.c_str(), O_WRONLY);   // waits for the reader
+		ASSERT_GE(fd, 0);
+		::close(fd);
+		EXPECT_TRUE(t.until([](const replayed_screen& s) { return s.row_holding("al") == 0 && s.row(1) == "al"; }))
+			<< t.dump();
+		EXPECT_EQ(t.shell.uncoloured().find("echo album"), std::string::npos) << t.dump();
+	}
+}
+
+TEST(UiPtyAutoPopup, APasteOpensNothing) {
+	auto_popup_shell t{auto_popup_shell::kAuto};
+	t.shell.type("\x1b[200~cat al\x1b[201~");
+	EXPECT_TRUE(t.line("cat al")) << t.dump();
+	EXPECT_TRUE(t.never_a_popup()) << t.dump();
+	t.shell.type("b");
+	EXPECT_TRUE(t.popup(1)) << t.dump();
+}
+
+TEST(UiPtyAutoPopup, AResizeKeepsOnePopupAndOnePrompt) {
+	auto_popup_shell t{auto_popup_shell::kAuto};
+	t.shell.type("cat al");
+	ASSERT_TRUE(t.popup(2)) << t.dump();
+	const std::size_t erases = t.shell.count_of("\x1b[J");
+	t.shell.resize(60);
+	ASSERT_TRUE(t.until([&](const replayed_screen&) { return t.shell.count_of("\x1b[J") > erases; }))
+		<< t.dump();
+	EXPECT_TRUE(t.popup(2)) << t.dump();
+	int prompts = 0;
+	for (std::uint16_t at = 0; at < 24; ++at)
+		prompts += t.screen().row(at).find(kPrompt) != std::string::npos ? 1 : 0;
+	EXPECT_EQ(prompts, 1) << t.dump();
+	t.shell.type("\t\r");
+	EXPECT_TRUE(t.line("cat album.txt")) << t.dump();
+}
+
+TEST(UiPtyAutoPopup, TheKeyFromTheDocsTurnsItOnAndOff) {
+	auto_popup_shell t{
+		"lesh.keymap.set(\"emacs\", \"alt+p\", function()\n"
+		"  lesh.complete.auto = not lesh.complete.auto\n"
+		"end)\n"};
+	t.shell.type("cat a");
+	EXPECT_TRUE(t.never_a_popup()) << t.dump();
+	EXPECT_EQ(t.shell.count_of(kPositionQuery), 0u) << "off, and the terminal was asked";
+	t.shell.type("\x1bp");
+	t.shell.type("l");
+	ASSERT_TRUE(t.popup(2)) << t.dump();
+	t.shell.type("\x1bp");
+	EXPECT_TRUE(t.popup(0)) << t.dump();
+	t.shell.type("b");
+	EXPECT_TRUE(t.never_a_popup()) << t.dump();
+	EXPECT_TRUE(t.line("cat alb")) << t.dump();
+}
+
+TEST(UiPtyAutoPopup, AtTheBottomThePromptMovesUpOnceAndNeverBack) {
+	auto_popup_shell t{auto_popup_shell::kAuto, nullptr, 80, 10};
+	t.run("clear; for i in 1 2 3 4 5 6 7 8 9 10 11 12; do echo row$i; done");
+	const auto prompt_row = [&] { return static_cast<int>(t.screen().cursor_row()); };
+	ASSERT_EQ(prompt_row(), 9) << t.dump();
+	t.shell.type("cat al");
+	ASSERT_TRUE(t.popup(2)) << t.dump();
+	const int settled = prompt_row();
+	EXPECT_LT(settled, 9);
+	for (int round = 0; round < 3; ++round) {
+		t.shell.type("p");
+		ASSERT_TRUE(t.popup(1)) << t.dump();
+		EXPECT_EQ(prompt_row(), settled) << t.dump();
+		t.shell.type("q");
+		ASSERT_TRUE(t.popup(0)) << t.dump();
+		EXPECT_EQ(prompt_row(), settled) << t.dump();
+		t.shell.type("\x7f\x7f");
+		ASSERT_TRUE(t.popup(2)) << t.dump();
+		EXPECT_EQ(prompt_row(), settled) << t.dump();
+	}
+	EXPECT_GE(t.screen().row_holding("row12"), 0) << t.dump();
+}

@@ -719,6 +719,7 @@ add_library(lesh_lua STATIC
 	src/lua/lazy.cpp
 	src/lua/lazy.h
 	src/lua/reactors.cpp
+	src/lua/runaway_guard.cpp
 	src/lua/reactors.h
 	src/lua/reload.cpp
 	src/lua/reload.h
@@ -1043,6 +1044,8 @@ add_executable(lesh_tests
 	tests/unit/leshper_panel_tests.cpp
 	tests/unit/leshper_theme_roles_tests.cpp
 	tests/unit/leshper_popup_tests.cpp
+	tests/unit/leshper_auto_popup_tests.cpp
+	tests/unit/ui_auto_popup_tests.cpp
 	tests/unit/leshper_hyperlink_tests.cpp
 	tests/unit/leshper_row_template_tests.cpp
 	tests/unit/leshnici_builtins_tests.cpp
@@ -1237,7 +1240,8 @@ foreach(header ${LESH_PUBLIC_HEADERS})
 	list(APPEND SELF_CONTAINMENT_SOURCES ${generated})
 endforeach()
 add_library(lesh_header_self_containment OBJECT ${SELF_CONTAINMENT_SOURCES})
-target_link_libraries(lesh_header_self_containment PRIVATE lesh_leshnici)
+# lesh_luajit: src/lua/push_value.h needs lua.h, which lesh_lua keeps private.
+target_link_libraries(lesh_header_self_containment PRIVATE lesh_leshnici lesh_luajit)
 
 # The committed src/substrate/unicode_tables.h (and, since #397,
 # unicode_ctype_tables.h) must be exactly what the
