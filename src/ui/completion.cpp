@@ -797,6 +797,19 @@ public:
 
 	// Whether a provider narrowed the word (#407): `found` then names the tail.
 	[[nodiscard]] bool narrowed() const noexcept { return _narrowed; }
+	// Whether every path the answer offers is a name in the word's directory
+	// (#410): files or directories asked for, no CDPATH base, and no path the
+	// provider staged itself.
+	[[nodiscard]] bool paths_from_word_directory() const noexcept {
+		if (!_want_files && !_want_directories)
+			return false;
+		if (_owner._cdpath_bounds.size() >= 2)
+			return false;
+		for (const shell_completer::staged_candidate& row : _owner._staged)
+			if (row.kind != leshper::pager_kind::plain && row.kind != leshper::pager_kind::word)
+				return false;
+		return true;
+	}
 
 	bool ask(std::string_view buffer, std::size_t cursor) {
 		const shell_completer& o = _owner;
@@ -1069,6 +1082,11 @@ void shell_completer::complete(const completion_query& query, completion_result&
 	// escaped spelling, and is then drawn with no highlight.
 	if (settings.menu != leshper::complete_menu::popup && !query.popup)
 		return;
+	// THE LINKS' DIRECTORY (#410), for the popup alone: absolute, so a link
+	// opens the file wherever the terminal's idea of the directory is.
+	if (found.source == completion_source::path
+	    && (answered ? sink->paths_from_word_directory() : true))
+		link_directory_of(found.directory, into.link_directory);
 	into.has_spans = true;
 	for (candidate& one : into.candidates) {
 		one.first_span = static_cast<std::uint32_t>(into.spans.size());
@@ -1144,6 +1162,27 @@ void shell_completer::gather_commands(const gather_pass& pass, tl::vector<candid
 			add_candidate(one.name, leshper::pager_kind::executable, out, group,
 			              leshper::pager_origin::command);
 		}
+	}
+}
+
+void shell_completer::link_directory_of(std::string_view directory, tl::small_string& into) const {
+	tl::small_string unquoted;
+	unquote_into(directory, unquoted);
+	tl::small_string where = expand_tilde_for_listing(_knowledge, unquoted);
+	if (where.empty() && !unquoted.empty())
+		return;
+	if (!where.empty() && where.front() == '/') {
+		into = std::move(where);
+		return;
+	}
+	std::string_view pwd;
+	if (_knowledge == nullptr || !_knowledge->variable("PWD", pwd) || pwd.empty() || pwd.front() != '/')
+		return;
+	into.assign(pwd);
+	if (!where.empty()) {
+		if (into.back() != '/')
+			into.push_back('/');
+		into.append(where);
 	}
 }
 

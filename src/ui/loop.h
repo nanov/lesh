@@ -1282,6 +1282,9 @@ private:
 	// `lesh.terminal.notify` on for a host whose notification needs the
 	// focus known (every form but kitty's): 1004 while editing.
 	[[nodiscard]] bool notify_wants_focus() const noexcept;
+	// The protocol layer's switch (#410) applied to the probe, 2026 and 2027;
+	// `repaint` redraws a frame on screen whose width model it changed.
+	void apply_protocols(bool repaint) noexcept;
 	// What a prompt owes after `begin_prompt_integration`'s marks: OSC 7501
 	// idle or error, the 9;4 bar cleared, OSC 7577 reported again, the
 	// notification after a long command.

@@ -166,6 +166,8 @@ lua::clipboard_outcome event_loop::write_clipboard(std::string_view text) {
 		return outcome::no_terminal;
 	if (text.size() > kClipboardLimit)
 		return outcome::too_large;
+	if (!_options.terminal.protocols)
+		return outcome::turned_off;
 	if (clipboard_refused(_caps))
 		return outcome::not_supported;
 	// Where an osc goes (`write_osc`): with the next frame at the prompt, at

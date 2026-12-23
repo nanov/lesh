@@ -1590,6 +1590,11 @@ int32_t lesh_pager_show(lesh_editor* editor);
  * bytes are kept, cut before a character. LESH_ERR_NOTFOUND with no candidate added. */
 int32_t lesh_pager_describe(lesh_editor* editor, const char* bytes, size_t length);
 
+/* The pager's candidates are the last completion's (#410): its paths take
+ * that answer's directory for the popup's OSC 8 links. Called after
+ * `lesh_pager_open`; LESH_OK with nothing taken when the answer has none. */
+int32_t lesh_pager_link_completion(lesh_editor* editor);
+
 /* THE MENU THIS COMPLETION OPENS AS (#381), whatever `lesh.complete{ menu }`
  * says: a LESH_PAGER_MENU_* value, set before `lesh_complete` so the completer
  * records what that menu draws. Kept across the re-lists typing makes, and

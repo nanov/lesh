@@ -1265,6 +1265,25 @@ TEST_F(LuaTerminal, TheSignalSettingsDefaultAndWrite) {
 	lua.attach_terminal(nullptr);
 }
 
+// #410's off switch: on by default, a boolean like the others.
+TEST_F(LuaTerminal, TheProtocolsSwitchIsOnByDefaultAndABoolean) {
+	EXPECT_TRUE(lesh::lua::terminal_settings{}.protocols);
+	lesh::lua::terminal_settings settings;
+	lua.attach_terminal(&settings);
+	ASSERT_TRUE(run("assert(lesh.terminal.protocols == true)\n"
+	                "lesh.terminal{ protocols = false }\n"
+	                "assert(lesh.terminal.protocols == false)"))
+		<< lua.last_error();
+	EXPECT_FALSE(settings.protocols);
+	EXPECT_TRUE(settings.marks) << "the integration's own settings are not the layer's";
+	EXPECT_FALSE(run("lesh.terminal{ protocols = 'off' }"));
+	EXPECT_FALSE(run("lesh.terminal{ protocol = false }"));
+	EXPECT_NE(lua.last_error().find("protocols"), std::string::npos) << "did you mean: " << lua.last_error();
+	ASSERT_TRUE(run("lesh.terminal.protocols = true")) << lua.last_error();
+	EXPECT_TRUE(settings.protocols);
+	lua.attach_terminal(nullptr);
+}
+
 TEST_F(LuaTerminal, NotifyIsSecondsTrueTenAndOffByDefault) {
 	EXPECT_EQ(lesh::lua::terminal_settings{}.notify_ms, 0u);
 	lesh::lua::terminal_settings settings;

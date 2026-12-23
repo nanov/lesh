@@ -1,4 +1,6 @@
 #include "ui/loop.h"
+
+#include "substrate/hyperlink.h"
 #include "ui/terminal_integration.h"
 #include "runtime/abi.h"
 #include "leshtl/clock.h"
@@ -994,7 +996,30 @@ void event_loop::want_event_modes() noexcept {
 	(void)_terminal.set_mode(terminal_mode::focus_reporting,
 	                         ((_shell != nullptr && _shell->terminal_hooked(LESH_HOOK_FOCUS))
 	                          || notify_wants_focus())
-	                             && _caps.focus_reporting != capability::no);
+	                             && _caps.focus_reporting != capability::no
+	                             && _options.terminal.protocols);
+}
+
+void event_loop::apply_protocols(bool repaint) noexcept {
+	// THE OFF SWITCH (#410), `lesh.terminal{ protocols = false }`: read at
+	// every read entry and after every batch of replies, so turning it off at
+	// the prompt takes 2026 and 2027 back from the next frame on. Off, the
+	// probe asks only the kitty question, nothing is synchronized, mode 2027
+	// is never set and the widths are the cluster ones lesh used before it
+	// asked (`grapheme_mode{}`). 1004 is `want_event_modes`'s, OSC 52
+	// `write_clipboard`'s and OSC 8 the layout's (`layout_input::links`).
+	const bool on = _options.terminal.protocols;
+	_terminal.set_capability_probe(on);
+	_terminal.synchronized_output_reported(on && _decoder.synchronized_output());
+	const ui::grapheme_mode graphemes =
+		on ? ui::grapheme_mode_for(_decoder.replies().mode(leshper::probed_mode::grapheme_clusters))
+		   : ui::grapheme_mode{};
+	(void)_terminal.set_mode(terminal_mode::grapheme_clusters, graphemes.set);
+	if (graphemes.clusters != _terminal_clusters) {
+		_terminal_clusters = graphemes.clusters;
+		if (repaint)
+			repaint_in_place();
+	}
 }
 
 void event_loop::enter_read() {
@@ -1017,6 +1042,7 @@ void event_loop::enter_read() {
 				(void)_terminal.request_palette_query();
 		}
 		want_event_modes();
+		apply_protocols(false);
 		const unsigned queried = _terminal.query_writes();
 		const bool asking = _terminal.request_keyboard_query();
 		_terminal.enter_raw();
@@ -1708,7 +1734,8 @@ void event_loop::note_terminal_reports(unsigned reports) noexcept {
 	if ((reports & leshper::terminal_report::colors) != 0)
 		note_terminal_colors();
 	if ((reports & leshper::terminal_report::synchronized_output) != 0)
-		_terminal.synchronized_output_reported(_decoder.synchronized_output());
+		_terminal.synchronized_output_reported(_decoder.synchronized_output()
+		                                       && _options.terminal.protocols);
 	// THE PROBE'S ANSWER (#410), folded in as it arrives - only what the
 	// terminal was asked: a report bit is never raised by typing into a pipe
 	// the loop asked nothing of.
@@ -1716,7 +1743,11 @@ void event_loop::note_terminal_reports(unsigned reports) noexcept {
 	                                   | leshper::terminal_report::primary_attributes
 	                                   | leshper::terminal_report::synchronized_output
 	                                   | leshper::terminal_report::probe;
-	if ((reports & kProbeReports) != 0 && _terminal.query_writes() != 0) {
+	// With the protocol layer off (#410) nothing past the kitty answer is
+	// believed: the caps stay the environment's, and no mode follows from a
+	// reply the probe did not ask for.
+	if ((reports & kProbeReports) != 0 && _terminal.query_writes() != 0
+	    && _options.terminal.protocols) {
 		const terminal_host host = _caps.host;
 		const bool truecolor = _caps.truecolor;
 		const bool answered = _caps.answered;
@@ -2698,6 +2729,12 @@ void event_loop::render() {
 	const bool marking = _integrate && _options.terminal.marks;
 	in.semantic_marks = marking;
 	in.mark_aid = std::string_view{_aid.data(), _aid.size()};
+	// OSC 8 HYPERLINKS (#410) on the popup's paths: a terminal this loop
+	// integrates with, the protocol layer on, and a host known to read them.
+	in.links = _integrate && _options.terminal.protocols && hyperlink::host_reads_hyperlinks(_caps.host)
+	           && !_state.pager.link_directory.empty();
+	if (in.links)
+		in.link_host = hostname();
 	in.width = _options.width;
 	in.width.clusters = in.width.clusters && _terminal_clusters;
 	in.prompt_pen = _options.prompt_pen;

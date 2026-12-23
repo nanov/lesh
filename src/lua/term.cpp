@@ -256,7 +256,7 @@ int term_osc(lua_State* L) {
 }
 
 // lesh.term.clipboard(text) -> true | false, reason. Upvalue 1 is the key
-// bindings, 2 to 4 the reasons, made once with the closure so that a refusal
+// bindings, 2 to 5 the reasons, made once with the closure so that a refusal
 // allocates nothing. Any bytes: base64 carries them. The host encodes, caps
 // and gates.
 int term_clipboard(lua_State* L) {
@@ -277,6 +277,7 @@ int term_clipboard(lua_State* L) {
 	lua_pushboolean(L, 0);
 	lua_pushvalue(L, lua_upvalueindex(outcome == clipboard_outcome::too_large       ? 3
 	                                  : outcome == clipboard_outcome::not_supported ? 4
+	                                  : outcome == clipboard_outcome::turned_off    ? 5
 	                                                                                : 2));
 	return 2;
 }
@@ -353,7 +354,8 @@ void push_term(lua_State* L, key_bindings& bindings) {
 	lua_pushliteral(L, "no terminal");
 	lua_pushliteral(L, "too large");
 	lua_pushliteral(L, "not supported");
-	lua_pushcclosure(L, term_clipboard, 4);
+	lua_pushliteral(L, "turned off");
+	lua_pushcclosure(L, term_clipboard, 5);
 	raw_set_field(L, -2, "clipboard");
 	add_term_signals(L, bindings);
 	lua_pushvalue(L, -1);
