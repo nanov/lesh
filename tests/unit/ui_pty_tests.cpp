@@ -1252,7 +1252,10 @@ void steal_and_answer(const char* typeahead, bool cooked, bool stay, bool hang_u
 
 	shell.type("echo ok-$((6*7))\r");
 	EXPECT_TRUE(shell.wait_for("ok-42")) << shell.seen();
-	EXPECT_TRUE(shell.wait_for(kPrompt, 3)) << shell.seen();
+	// The prompt after the output: taking the terminal back drew one more.
+	const std::string seen = shell.seen();
+	const bool there = seen.find(kPrompt, seen.rfind("ok-42")) != std::string::npos;
+	EXPECT_TRUE(there || shell.wait_for(kPrompt, shell.count_of(kPrompt) + 1)) << shell.seen();
 	EXPECT_EQ(shell.foreground(), shell.child());
 	struct termios now {};
 	ASSERT_TRUE(shell.modes(now));
