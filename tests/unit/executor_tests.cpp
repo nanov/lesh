@@ -2453,6 +2453,17 @@ TEST_F(ExecutorTest, ZshDiagnosticsWordTheCommonFailuresAsZshDoes) {
 	          "(eval):1: unknown condition: -fail\n2\n");
 }
 
+// zsh's words, then #61's alias chain when aliases brought the name in (owner,
+// 2026-12-23). zsh itself has no chain; without an alias the line is zsh's.
+TEST_F(ExecutorTest, ZshCommandNotFoundAppendsTheAliasChain) {
+	grammar_from_state = true;
+	EXPECT_EQ(capture("alias a=b b=no_such_command_ztst c=no_such_command_ztst\n"
+	                  "eval a 2>&1; echo $?; eval c 2>&1; eval no_such_command_ztst 2>&1"),
+	          "(eval):1: command not found: no_such_command_ztst (via alias a → b)\n127\n"
+	          "(eval):1: command not found: no_such_command_ztst (via alias c)\n"
+	          "(eval):1: command not found: no_such_command_ztst\n");
+}
+
 TEST_F(ExecutorTest, ShKeepsDashsWordsForTest) {
 	state.install_emulation({emulation::sh, true});
 	EXPECT_EQ(capture("eval '[ -n a b ]' 2>&1; echo $?"), "lesh:1:1: [: b: unexpected operator\n2\n");

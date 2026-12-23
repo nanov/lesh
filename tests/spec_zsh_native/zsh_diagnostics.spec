@@ -9,6 +9,12 @@
 --- a name the search did not find is command not found, status 127
 eval 'no_such_command_ztst' 2>&1; echo $?
 
+--- in a script, with aliases defined but none used, the line is zsh's alone
+d=$(mktemp -d); cd "$d"
+printf 'alias a=echo\na one\nno_such_command_ztst\n' >n.sh
+"$TESTEE" -f n.sh 2>&1; echo $?
+cd /; rm -r "$d"
+
 --- a path that does not exist names the reason
 eval './no/such/file' 2>&1; echo $?
 
