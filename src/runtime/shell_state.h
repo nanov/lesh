@@ -967,6 +967,14 @@ public:
 	[[nodiscard]] std::optional<int> trap_entry_status() const noexcept {
 		return _trap_entry_status;
 	}
+	// zsh's and bash's DEBUG trap reads the line of the command it runs
+	// before, not one of its own text (#428): non-zero, `$LINENO` is this.
+	// Not in a function the trap calls, which reads its own lines.
+	void pin_lineno(uint32_t line) noexcept {
+		_lineno_pin = line;
+		_lineno_pin_level = scope_level();
+	}
+	[[nodiscard]] uint32_t lineno_pin() const noexcept { return _lineno_pin; }
 
 	// $0 is the shell or script name; $1.. are the positional parameters. Held
 	// separately from variables because they are not variables: they have no
@@ -1744,6 +1752,10 @@ public:
 	enum class trap_change : uint8_t { reset, ignore, command };
 	// True in the parent a lazy fork left (note_unscoped): nothing changed.
 	bool change_trap(int signo, trap_change what, std::string_view command = {});
+	// bash's DEBUG trap around a function call or a `.` script (#428):
+	// signal_state's hide and unhide, saved first inside a layer.
+	void hide_debug_trap(signal_state::hidden_debug& out);
+	void unhide_debug_trap(signal_state::hidden_debug& in);
 	// zsh's TRAPxxx: the condition a function of this name is the trap for, -1
 	// for a name that is not one: TRAPZERR, TRAPEXIT, TRAPINT and the rest.
 	[[nodiscard]] static int trap_function_condition(std::string_view name) noexcept;
@@ -3174,6 +3186,9 @@ private:
 	mutable lesh::tl::vector<int> _status_view_ints;
 	mutable lesh::tl::vector<char> _status_bytes;
 	mutable lesh::tl::vector<uint32_t> _status_ends;
+	// The DEBUG trap's `$LINENO` (#428); see pin_lineno. Last, as above.
+	uint32_t _lineno_pin = 0;
+	uint32_t _lineno_pin_level = 0;
 };
 
 } // namespace lesh::runtime

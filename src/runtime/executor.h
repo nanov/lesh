@@ -374,6 +374,28 @@ private:
 	void run_zerr_trap(int status);
 	// ZERR for a `return` with a failing status, as the unwind leaves a list.
 	void zerr_on_return(int status);
+	// THE DEBUG TRAP (#428), all out of line behind signal_state's byte.
+	// zsh's: one command of a list, with the trap before it (DEBUG_BEFORE_CMD)
+	// or after it; its status.
+	int run_list_item_debugged(const syntax::tree& t, syntax::node_index n);
+	// zsh's after-mode trap for the command that set DEBUG.
+	void debug_after_set();
+	// bash's, before `n` when it is a command bash runs it for: true when the
+	// command must not run, its status left in `$?`.
+	[[nodiscard]] bool debug_before_node(const syntax::tree& t, syntax::node_index n);
+	// bash's, for a text of its own: a `for` iteration, a `for (( ))` clause.
+	[[nodiscard]] bool debug_before_text(std::string_view text);
+	[[nodiscard]] bool debug_before_iteration(const syntax::tree& t, syntax::node_index n);
+	// bash's function call and `.`: the trap aside for the body, then back.
+	void hide_debug_trap();
+	void unhide_debug_trap();
+	// bash's before a fork: the trap runs in the parent for each simple
+	// command a pipeline or a `&` starts, as bash's does; true to skip.
+	[[nodiscard]] bool debug_before_fork(const syntax::tree& t, syntax::node_index n);
+	int run_pipeline_debugged(const syntax::tree& t, syntax::node_index n, bool background);
+	// The trap itself, `text` the command it is before (or after); true when
+	// the command must not run.
+	[[nodiscard]] bool run_debug_trap(std::string_view text, bool before);
 	// zsh's TRAPxxx for `signo`, called by name with the condition's number;
 	// its status.
 	int call_trap_function(int signo);
@@ -436,6 +458,15 @@ private:
 	                     source_kind kind, int status);
 	void echo_if_verbose(std::string_view unit, bool enabled);
 	int run_node(const syntax::tree& t, syntax::node_index n);
+	// A command no list loop runs - an operand of `&&` or `||`, under `!` or
+	// `time` - with bash's DEBUG trap before it (#428), which the list loop
+	// gives a command of a list.
+	int run_operand(const syntax::tree& t, syntax::node_index n) {
+		if ((_state.signals().debug_trap() & signal_state::kDebugNode) != 0) [[unlikely]]
+			return run_operand_debugged(t, n);
+		return run_node(t, n);
+	}
+	int run_operand_debugged(const syntax::tree& t, syntax::node_index n);
 	int run_simple_command(const syntax::tree& t, syntax::node_index n);
 	// `background` is `a | b &` (#307): the stages are forked from this shell as
 	// a background job and not waited for. See run_async.
@@ -1777,6 +1808,13 @@ private:
 	// The ZERR trap's body is running, and does not run again for its own
 	// failures (_trap_running's, for the one condition that is not a signal).
 	bool _zerr_running = false;
+	// The DEBUG trap's body is running (#428): it never runs for its own
+	// commands. And bash's pipeline or `&` that ran it in the parent for the
+	// commands it starts, which do not run it again.
+	bool _debug_running = false;
+	uint32_t _debug_quiet = 0;
+	// bash's DEBUG traps the calls running now took aside, innermost last.
+	tl::vector<signal_state::hidden_debug> _hidden_debug;
 	// The process substitutions the commands being run have started (#400),
 	// innermost last. Last, so no member a command reads moves.
 	tl::vector<process_sub> _process_subs;
