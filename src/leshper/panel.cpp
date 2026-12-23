@@ -141,7 +141,7 @@ std::uint16_t resolve_axis(const panel_axis& axis, std::uint16_t total, std::uin
 
 void distribute(const panel_axis* sizes, const std::uint16_t* natural, const bool* flex,
                 std::size_t count, std::uint16_t total, std::uint16_t room,
-                std::uint16_t* out) noexcept {
+                std::uint16_t* out, const std::uint8_t* order) noexcept {
 	count = std::min(count, most_children);
 	std::array<bool, most_children> frozen{};
 	for (std::size_t i = 0; i < count; ++i) {
@@ -192,9 +192,12 @@ void distribute(const panel_axis* sizes, const std::uint16_t* natural, const boo
 	int sum = 0;
 	for (std::size_t i = 0; i < count; ++i)
 		sum += out[i];
-	for (std::size_t i = count; i > 0 && sum > room; --i) {
-		const int take = std::min<int>(out[i - 1], sum - room);
-		out[i - 1] = static_cast<std::uint16_t>(out[i - 1] - take);
+	for (std::size_t k = 0; k < count && sum > room; ++k) {
+		const std::size_t i = order != nullptr ? order[k] : count - 1 - k;
+		if (i >= count)
+			continue;
+		const int take = std::min<int>(out[i], sum - room);
+		out[i] = static_cast<std::uint16_t>(out[i] - take);
 		sum -= take;
 	}
 }
@@ -881,6 +884,25 @@ void make_history_panel(panel_definition& def, const panel_definition& base,
 				if (named) {
 					column.role = static_cast<panel_role>(item.role);
 					column.scaled = false;
+				}
+				// THE TYPE SLOT (#431) over the field's own rule: a fixed width
+				// replaces it, `fill` drops its bounds and takes the room left,
+				// and a `min` or `max` given replaces that bound. Widths count
+				// the prefix and postfix.
+				if (item.typed()) {
+					const auto extent = [](const row_extent& e) { return panel_extent{e.cells, e.permille}; };
+					if (item.width.set())
+						column.width = panel_axis{extent(item.width), {}, {}};
+					if (item.fill) {
+						column.width = {};
+						column.fill = true;
+					}
+					if (item.min.set())
+						column.width.min = extent(item.min);
+					if (item.max.set())
+						column.width.max = extent(item.max);
+					column.ellipsis = item.cut == row_cut::ellipsis;
+					column.shrink = item.shrink;
 				}
 				(void)tree.add_column(at, column);
 			}
@@ -1601,8 +1623,9 @@ struct painter {
 		for (std::size_t c = 0; c < count; ++c) {
 			if (columns != nullptr) {
 				sizes[c] = columns[c].width;
-				flex[c] = !columns[c].width.fixed.set() && !columns[c].width.min.set()
-				          && !columns[c].width.max.set();
+				flex[c] = columns[c].fill
+				          || (!columns[c].width.fixed.set() && !columns[c].width.min.set()
+				              && !columns[c].width.max.set());
 			} else {
 				flex[c] = true;
 			}
@@ -1628,8 +1651,24 @@ struct painter {
 		int gutters = 0;
 		for (std::size_t c = 0; c + 1 < count; ++c)
 			gutters += columns == nullptr ? 1 : columns[c].gap;
+		// A row template's `shrink` ranks (#431) give first, in rank order;
+		// the rest give last column first, as without them.
+		std::array<std::uint8_t, most_children> order{};
+		bool ranked = false;
+		for (std::size_t c = 0; columns != nullptr && c < count; ++c)
+			ranked = ranked || columns[c].shrink != 0;
+		if (ranked) {
+			std::size_t n = 0;
+			for (std::uint8_t rank = 1; rank <= 9; ++rank)
+				for (std::size_t c = 0; c < count; ++c)
+					if (columns[c].shrink == rank)
+						order[n++] = static_cast<std::uint8_t>(c);
+			for (std::size_t c = count; c > 0; --c)
+				if (columns[c - 1].shrink == 0)
+					order[n++] = static_cast<std::uint8_t>(c - 1);
+		}
 		distribute(sizes.data(), natural.data(), flex.data(), count, body.columns,
-		           clamp_u16(content - gutters), widths.data());
+		           clamp_u16(content - gutters), widths.data(), ranked ? order.data() : nullptr);
 
 		const std::size_t selected = paint.slot == nullptr ? static_cast<std::size_t>(-1)
 		                                                   : paint.slot->selected;

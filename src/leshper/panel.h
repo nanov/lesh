@@ -146,10 +146,11 @@ struct panel_axis {
 // answers go to `out`. MULTI-PASS: fixed and natural children first, then the
 // rest split evenly among the flex ones, a share clamped by its own min/max is
 // frozen and the remainder re-split, until nothing moves. Min wins over max; a
-// total past `room` is taken back from the last children first.
+// total past `room` is taken back from the last children first, or in
+// `order` (child indices, the first given first) when there is one.
 void distribute(const panel_axis* sizes, const std::uint16_t* natural, const bool* flex,
                 std::size_t count, std::uint16_t total, std::uint16_t room,
-                std::uint16_t* out) noexcept;
+                std::uint16_t* out, const std::uint8_t* order = nullptr) noexcept;
 
 // ===========================================================================
 // The theme: pen roles and chrome.
@@ -368,6 +369,11 @@ struct panel_column {
 	// A row template's inline style (#414), drawn over the cell's role pen.
 	bool styled = false;
 	style pen{};
+	// A row template's `fill` (#431): flex whatever its min and max say.
+	bool fill = false;
+	// A row template's `shrink` (#431): past the room, columns give in this
+	// order (1 first), the rest last column first. 0 is no rank.
+	std::uint8_t shrink = 0;
 };
 
 // One node: a kind, its options, its parent and a child range. Children are

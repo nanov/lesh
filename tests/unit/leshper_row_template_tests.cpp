@@ -332,7 +332,9 @@ TEST(LeshperRowTemplateGolden, ThePopupsDefaultLooks) {
 		s.pager.selected = 1;
 		const popup_settings all =
 			settings_with({{"popup.columns", "kind;label,description;source,origin:2"}, {"popup.max_width", "1"}});
-		EXPECT_EQ(popup_print(s, &all), 4296039258851641859u) << "every column, regrouped\n" << g_last;
+		// #431 moved this one on purpose: a row that shows `origin` no longer
+		// repeats it as the description (was 4296039258851641859).
+		EXPECT_EQ(popup_print(s, &all), 16741690392987570088u) << "every column, regrouped\n" << g_last;
 	}
 	{
 		const state s = mixed_state();
@@ -519,8 +521,9 @@ TEST(LeshperRowTemplateLanguage, AMistakeIsRefusedWithWhereItIs) {
 	EXPECT_EQ(refused("{kind} {lable}").at, 8u);
 	EXPECT_EQ(refused("{label:blod}").error, row_error::bad_style);
 	EXPECT_EQ(refused("{label:red.blod}").at, 11u) << "the failing style item";
-	EXPECT_EQ(refused("{label::short}").error, row_error::takes_no_type);
-	EXPECT_EQ(refused("({label})").error, row_error::no_groups);
+	EXPECT_EQ(refused("{label::short}").error, row_error::bad_type);
+	EXPECT_EQ(refused("{label::short}").at, 8u);
+	EXPECT_EQ(refused("({label}").error, row_error::unclosed_group);
 	EXPECT_EQ(refused("{label} {label}").error, row_error::field_twice);
 	EXPECT_EQ(refused("words only").error, row_error::no_field);
 	EXPECT_EQ(refused("{kind} {description}").error, row_error::needs_label);
@@ -619,7 +622,12 @@ TEST(LeshperRowTemplatePopup, MinimalShortAndLong) {
 		popup_rows(s, settings_with({{"popup.row", "long"}, {"popup.max_width", "1"}}), c);
 	const std::string& builtin = longer[2];
 	EXPECT_NE(builtin.find("command"), std::string::npos) << g_last;
-	EXPECT_NE(builtin.find("builtin"), builtin.rfind("builtin")) << "the description and the origin\n" << g_last;
+	std::size_t times = 0;
+	for (std::size_t at = builtin.find("builtin"); at != std::string::npos; at = builtin.find("builtin", at + 1))
+		++times;
+	EXPECT_EQ(times, 2u) << "#431: the label `gbuiltin` and the origin, not the origin again as the "
+	                        "description\n"
+	                     << g_last;
 	EXPECT_NE(longer[6].find("directory"), std::string::npos) << g_last;
 	EXPECT_EQ(longer[6].find("builtin"), std::string::npos) << g_last;
 }
@@ -825,4 +833,243 @@ TEST(LeshperRowTemplateDirectories, PathIsTheRowsTextAndItsPresetIsThePlainList)
 	EXPECT_EQ(set_option(s, LESH_PANEL_DIRECTORIES, "", "row", "{cwd}"), LESH_ERR_INVAL);
 	EXPECT_EQ(set_option(s, LESH_PANEL_DIRECTORIES, "", "row", "medium"), LESH_OK);
 	EXPECT_EQ(option(s, LESH_PANEL_DIRECTORIES, "", "row"), "{path:match}");
+}
+
+// ===========================================================================
+// Part 2 (#431): width rules in the type slot, the truncation order, groups.
+// ===========================================================================
+
+TEST(LeshperRowTemplateLanguage, TheTypeSlotIsAWidthRule) {
+	const row_template row =
+		compiled("{kind::3} {label:match:min=4 max=40% shrink=2} {description:extra:fill cut} {source::ellipsis}");
+	ASSERT_EQ(row.count, 4u);
+	EXPECT_EQ(row.items[0].width.cells, 3u);
+	EXPECT_EQ(row.items[1].min.cells, 4u);
+	EXPECT_EQ(row.items[1].max.permille, 400u);
+	EXPECT_EQ(row.items[1].shrink, 2u);
+	EXPECT_TRUE(row.items[2].fill);
+	EXPECT_EQ(row.items[2].cut, row_cut::cut);
+	EXPECT_EQ(row.items[3].cut, row_cut::ellipsis);
+	EXPECT_EQ(compiled("{label::25%}").items[0].width.permille, 250u);
+	EXPECT_FALSE(compiled("{label}").items[0].typed());
+	// Spelled canonically: width, min, max, fill, the ending, shrink.
+	EXPECT_EQ(spell(compiled("{label:match:shrink=3   max=9 min=2}")), "{label:match:min=2 max=9 shrink=3}");
+	EXPECT_EQ(spell(compiled("{label:::<}")), "{label:::<}");
+	EXPECT_EQ(spell(compiled("{label::cut:<:>}")), "{label::cut:<:>}");
+	for (const std::string_view text : {
+	         "{kind::3} {label:match:min=4 max=40% shrink=2} {description:extra:fill cut}",
+	         "{label::100%:‹:›}",
+	     }) {
+		const row_template once = compiled(text);
+		EXPECT_EQ(compiled(spell(once)), once) << text << " -> " << spell(once);
+		EXPECT_EQ(spell(once), text) << "canonical already";
+	}
+	// Refused, at the failing word.
+	EXPECT_EQ(refused("{label::12 fill}").error, row_error::bad_type) << "a fixed width does not fill";
+	EXPECT_EQ(refused("{label::max=3 wide}").at, 14u);
+	EXPECT_EQ(refused("{label::shrink=0}").error, row_error::bad_type);
+	EXPECT_EQ(refused("{label::shrink=10}").error, row_error::bad_type);
+	EXPECT_EQ(refused("{label::101%}").error, row_error::bad_type);
+	EXPECT_EQ(refused("{label::0}").error, row_error::bad_type);
+	EXPECT_EQ(refused("{label::1000}").error, row_error::bad_type);
+	EXPECT_EQ(refused("{label::min=3 min=4}").error, row_error::bad_type);
+	EXPECT_EQ(refused("{label::cut ellipsis}").error, row_error::bad_type);
+	EXPECT_EQ(refused("{label::max=}").error, row_error::bad_type);
+	EXPECT_EQ(refused("{literal:red:5:x}").error, row_error::literal_takes_no_type);
+}
+
+TEST(LeshperRowTemplateLanguage, GroupsNestHoldAFieldAndSpellBack) {
+	const row_template row = compiled("{kind} {label:match}( · {description:extra}( [{source}]))");
+	ASSERT_EQ(row.count, 7u);
+	EXPECT_EQ(row.groups, 2u);
+	EXPECT_EQ(row.items[1].gap, 1u) << "the blank before the group is the label's gap";
+	EXPECT_EQ(row.items[0].within, row_no_group);
+	EXPECT_EQ(row.items[1].within, row_no_group);
+	EXPECT_EQ(row.items[2].within, 0u);   // ·
+	EXPECT_EQ(row.items[3].within, 0u);   // description
+	EXPECT_EQ(row.items[4].within, 1u);   // [
+	EXPECT_EQ(row.items[5].within, 1u);   // source
+	EXPECT_EQ(row.outer[0], row_no_group);
+	EXPECT_EQ(row.outer[1], 0u);
+	// Which groups a row shows: a field with a value shows its groups and the
+	// ones around them.
+	const auto has = [](std::initializer_list<popup_field> valued) {
+		return [valued](std::uint8_t field) {
+			for (const popup_field one : valued)
+				if (static_cast<std::uint8_t>(one) == field)
+					return true;
+			return false;
+		};
+	};
+	EXPECT_EQ(row.shown_groups(has({popup_field::label})), 0u);
+	EXPECT_EQ(row.shown_groups(has({popup_field::description})), 1u);
+	EXPECT_EQ(row.shown_groups(has({popup_field::source})), 3u) << "the inner group shows the outer one";
+	EXPECT_TRUE(row_template::hidden(row.items[4], 1u));
+	EXPECT_FALSE(row_template::hidden(row.items[1], 0u));
+	for (const std::string_view text : {
+	         "{kind} {label:match}( · {description:extra}( [{source}]))",
+	         "({kind}) {label}",
+	         "{label}({source})({origin})",
+	         "{label} (\\( {source} \\))",
+	     }) {
+		const row_template once = compiled(text);
+		EXPECT_EQ(compiled(spell(once)), once) << text << " -> " << spell(once);
+	}
+	EXPECT_EQ(spell(compiled("{label}( · {description:extra})")), "{label} (· {description:extra})")
+		<< "canonical: a group opens after the gap before it";
+	EXPECT_EQ(refused("{label})").error, row_error::unbalanced_group);
+	EXPECT_EQ(refused("{label} ( · )").error, row_error::empty_group);
+	EXPECT_EQ(refused("{label} ( · )").at, 8u);
+	EXPECT_EQ(refused("{label} (({source}) x").error, row_error::unclosed_group);
+	EXPECT_EQ(refused("{label} (({source}) x").at, 8u);
+}
+
+TEST(LeshperRowTemplatePopup, AGroupGoesBlankOnARowWhereItsFieldsAreEmpty) {
+	const state s = mixed_state();
+	popup_picture p;
+	const std::vector<std::string> rows =
+		popup_rows(s, settings_with({{"popup.row", "{kind} {label:match}( · {origin:extra})"}}), p);
+	EXPECT_EQ(rows[1], "     c gawk") << "no origin: no `·` either\n" << g_last;
+	// The origin right-aligned, as ever; the `·` a column of its own.
+	EXPECT_EQ(rows[2], "     c gbuiltin  ·  builtin") << g_last;
+	EXPECT_EQ(rows[3], "     c gfunc     · function") << g_last;
+	EXPECT_EQ(rows[6], "     d gdir") << g_last;
+	// Shown on no row, the group takes its literal column out: files only.
+	const std::vector<offered> files{
+		{"gfile.txt", pager_kind::file, pager_origin::none, {{0, 1}}},
+		{"glob.c", pager_kind::file, pager_origin::none, {{0, 1}}},
+	};
+	const state plain = popup_state("echo g", 5, files);
+	popup_picture with;
+	const std::vector<std::string> grouped =
+		popup_rows(plain, settings_with({{"popup.row", "{kind} {label:match}( · {origin:extra})"}}), with);
+	popup_picture without;
+	const std::vector<std::string> bare = popup_rows(plain, settings_with({{"popup.row", "short"}}), without);
+	EXPECT_EQ(grouped, bare) << g_last;
+}
+
+TEST(LeshperRowTemplatePopup, WidthRulesFixCapRaiseAndFill) {
+	const state s = mixed_state();
+	// `max`: the label is cut at four cells, with `…` by default.
+	popup_picture a;
+	const std::vector<std::string> capped =
+		popup_rows(s, settings_with({{"popup.row", "{kind} {label:match:max=4} {origin:extra}"}}), a);
+	EXPECT_EQ(capped[2], "     c gbu…  builtin") << g_last;
+	EXPECT_EQ(capped[1], "     c gawk") << g_last;
+	// `cut` ends it without one.
+	popup_picture b;
+	const std::vector<std::string> cut =
+		popup_rows(s, settings_with({{"popup.row", "{kind} {label:match:max=4 cut} {origin:extra}"}}), b);
+	EXPECT_EQ(cut[2], "     c gbui  builtin") << g_last;
+	// A fixed width pads a short column too; `min` raises one.
+	popup_picture c;
+	const std::vector<std::string> fixed =
+		popup_rows(s, settings_with({{"popup.row", "{kind} {label:match:12} {origin:extra:min=10}"}}), c);
+	EXPECT_EQ(fixed[2], "     c gbuiltin        builtin") << g_last;
+	// `fill`: the popup reaches its cap, and the fill column takes the room.
+	popup_picture d;
+	const std::vector<std::string> filled =
+		popup_rows(s, settings_with({{"popup.row", "{kind} {label:match:fill} {origin:extra}"},
+		                             {"popup.max_width", "40"}}),
+		           d);
+	popup_picture e;
+	const std::vector<std::string> natural =
+		popup_rows(s, settings_with({{"popup.row", "{kind} {label:match} {origin:extra}"},
+		                             {"popup.max_width", "40"}}),
+		           e);
+	EXPECT_GT(filled[2].size(), natural[2].size()) << g_last;
+	EXPECT_TRUE(ends(filled[2], " builtin")) << g_last;
+}
+
+TEST(LeshperRowTemplatePopup, TheTruncationOrderIsTheShrinkRanks) {
+	// 30 columns: the description has to give, and by default it does.
+	const state s = mixed_state(30);
+	popup_picture a;
+	const std::vector<std::string> by_default =
+		popup_rows(s, settings_with({{"popup.row", "{kind} {label:match} {description:extra}"}}), a);
+	EXPECT_NE(by_default[4].find("git "), std::string::npos) << g_last;
+	EXPECT_NE(by_default[4].find("…"), std::string::npos) << "the description is narrowed\n" << g_last;
+	// The label first: it narrows to one cell before the description gives.
+	popup_picture b;
+	const std::vector<std::string> label_first =
+		popup_rows(s, settings_with({{"popup.row", "{kind} {label:match:shrink=1} {description:extra}"}}), b);
+	EXPECT_EQ(label_first[4], "     c g the stupid …") << g_last;
+	EXPECT_EQ(by_default[4].find("the stupid"), std::string::npos) << "the label kept, the description gave";
+	// `min` holds a column: the label keeps five cells and the description,
+	// ranked after it, is what gives.
+	popup_picture c;
+	const std::vector<std::string> held = popup_rows(
+		s, settings_with({{"popup.row", "{kind} {label:match:shrink=1 min=5} {description:extra:shrink=2}"}}), c);
+	EXPECT_NE(held[2].find("gbui…"), std::string::npos) << g_last;
+}
+
+TEST(LeshperRowTemplatePopup, WideCharactersNarrowByCellsNotBytes) {
+	const std::vector<offered> list{
+		{"日本語のファイル", pager_kind::file, pager_origin::none, {{0, 3}}},
+		{"🎉party", pager_kind::file, pager_origin::none, {}},
+		{"ascii", pager_kind::file, pager_origin::none, {}},
+	};
+	const state s = popup_state("echo ", 5, list);
+	popup_picture p;
+	const std::vector<std::string> rows =
+		popup_rows(s, settings_with({{"popup.row", "{kind} {label:match:max=6} {source:extra}"}}), p);
+	// Six cells: two wide letters, a blank and `…` (a third letter would be
+	// seven); the emoji, three letters and `…`.
+	EXPECT_NE(rows[1].find("日本 … file"), std::string::npos) << "the `…` takes the column's last cell\n" << g_last;
+	EXPECT_NE(rows[2].find("🎉par… file"), std::string::npos) << g_last;
+	EXPECT_NE(rows[3].find("ascii  file"), std::string::npos) << g_last;
+	// Every row's source starts on the same cell.
+	const surface& screen = p.made.screen;
+	std::vector<int> at;
+	for (std::uint16_t row = 1; row <= 3; ++row)
+		for (std::uint16_t column = 0; column + 1 < screen.columns(); ++column)
+			if (p.pool.cluster_of(screen.at(row, column).glyph) == "f"
+			    && p.pool.cluster_of(screen.at(row, column + 1).glyph) == "i") {
+				at.push_back(column);
+				break;
+			}
+	ASSERT_EQ(at.size(), 3u) << g_last;
+	EXPECT_EQ(at[0], at[1]) << g_last;
+	EXPECT_EQ(at[1], at[2]) << g_last;
+}
+
+TEST(LeshperRowTemplateHistory, GroupsWidthRulesAndShrinkInThePanel) {
+	{
+		facts_host door{five()};
+		state s = attached(door);
+		ASSERT_EQ(set_option(s, LESH_PANEL_HISTORY, "history_up", "row", "{command:match}( · {duration})"),
+		          LESH_OK);
+		run(s, "history_up");
+		const std::vector<std::string> rows = history_lines(s);
+		EXPECT_NE(rows[14].find("git push"), std::string::npos) << g_last;
+		EXPECT_NE(rows[14].find(" · "), std::string::npos) << g_last;
+		EXPECT_NE(rows[10].find("git status"), std::string::npos) << g_last;
+		EXPECT_EQ(rows[10].find("·"), std::string::npos) << "an unknown duration hides its group\n" << g_last;
+		EXPECT_EQ(option(s, LESH_PANEL_HISTORY, "history_up", "row"), "{command:match} (· {duration})");
+	}
+	{
+		// A fixed width with `…`.
+		facts_host door{five()};
+		state s = attached(door);
+		ASSERT_EQ(set_option(s, LESH_PANEL_HISTORY, "history_up", "row", "{command:match:6 ellipsis} {exit:extra}"),
+		          LESH_OK);
+		run(s, "history_up");
+		const std::vector<std::string> rows = history_lines(s);
+		EXPECT_TRUE(starts(rows[11], "  4 cargo… ")) << g_last;
+		EXPECT_TRUE(starts(rows[13], "  2 make … ")) << g_last;
+	}
+	// Which column gives: the last by default, a ranked one first.
+	const auto widths = [](std::string_view row_text) {
+		facts_host door{{{"0123456789abcdefghij", 300, 2'400, 0, "/0123456789/abcdefghij"}}};
+		state s = attached(door, 36);
+		EXPECT_EQ(set_option(s, LESH_PANEL_HISTORY, "history_up", "row", row_text), LESH_OK);
+		run(s, "history_up");
+		const std::vector<std::string> rows = history_lines(s);
+		return rows[14];
+	};
+	const std::string last_gives = widths("{cwd:extra:min=22} {command:match:min=22}");
+	EXPECT_NE(last_gives.find("/0123456789/abcdefghij"), std::string::npos) << last_gives;
+	const std::string cwd_gives = widths("{cwd:extra:min=22 shrink=1} {command:match:min=22}");
+	EXPECT_NE(cwd_gives.find("0123456789abcdefghij"), std::string::npos) << cwd_gives;
+	EXPECT_EQ(cwd_gives.find("/0123456789/abcdefghij"), std::string::npos) << cwd_gives;
 }
