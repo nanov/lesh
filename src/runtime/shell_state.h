@@ -1400,7 +1400,7 @@ public:
 		// it on every word. Starts at the lesh preset, which is zsh's; `emulate`
 		// and the command line move it. `set -o zsh` is no longer an option
 		// but `emulate zsh` (ADR-0018).
-		uint64_t flags = zsh_opt::preset_flags(emulation::lesh);
+		uint64_t flags = zsh_opt::kLeshPresetFlags;
 		[[nodiscard]] bool on(zsh_opt::opt o) const noexcept {
 			return (flags & zsh_opt::flag(o)) != 0;
 		}

@@ -8,6 +8,9 @@ weak-def count, and compares them with tools/dynamic_surface.baseline.
 Fails (exit 1) when a dylib appears, a library's import count goes up, or any
 weak-def import shows up. `--update` rewrites the baseline, and only when
 nothing got worse. The baseline moves down, never up. Skips on non-macOS.
+
+A libSystem function lesh starts to call belongs in the list of
+src/lazy_libsystem.c, which binds it on first call instead of at launch (#435).
 """
 import argparse
 import re
@@ -99,7 +102,8 @@ def main():
 		if was is None:
 			problems.append(f"imports from unbaselined library {lib}: {n}")
 		elif n > was:
-			problems.append(f"imports from {lib} went up: {was} -> {n}")
+			problems.append(f"imports from {lib} went up: {was} -> {n} "
+				"(add the function to src/lazy_libsystem.c)")
 	if weak:
 		problems.append(f"{weak} weak-def import(s)")
 

@@ -8,6 +8,7 @@
 #include "syntax/parser.h"
 #include "substrate/grapheme.h"
 #include "substrate/high_fd.h"
+#include "substrate/environ.h"
 #include "substrate/lazy_symbol.h"
 #include "substrate/numeric.h"
 #include "substrate/unicode_ctype.h"
@@ -47,8 +48,6 @@
 #include <cerrno>
 #include <sys/auxv.h>
 #endif
-
-extern char** environ;
 
 namespace lesh::runtime {
 
@@ -321,10 +320,11 @@ shell_state::shell_state() {
 	// The index is sized once, for the environment and the dozen names seeded
 	// below, so the import rehashes nothing (#350).
 	size_t inherited_count = 0;
-	for (char** e = environ; e != nullptr && *e != nullptr; ++e)
+	char** const inherited_environ = process_environ();
+	for (char** e = inherited_environ; e != nullptr && *e != nullptr; ++e)
 		++inherited_count;
 	_vars.reserve(inherited_count + 16);
-	for (char** e = environ; e != nullptr && *e != nullptr; ++e) {
+	for (char** e = inherited_environ; e != nullptr && *e != nullptr; ++e) {
 		const std::string_view entry{*e};
 		const size_t eq = entry.find('=');
 		if (eq == std::string_view::npos)
@@ -4772,8 +4772,8 @@ void shell_state::set_zsh_option(size_t row, bool on) noexcept {
 void shell_state::install_emulation(emulation_mode mode) {
 	note_option_write();
 	note_context_change();
-	static const auto banghist = static_cast<size_t>(zsh_opt::row("banghist"));
-	static const auto bashrematch = static_cast<size_t>(zsh_opt::row("bashrematch"));
+	static constexpr auto banghist = static_cast<size_t>(zsh_opt::row("banghist"));
+	static constexpr auto bashrematch = static_cast<size_t>(zsh_opt::row("bashrematch"));
 	for (size_t row = 0; row < zsh_opt::kRowCount; ++row) {
 		const zsh_option& o = zsh_opt::at(row);
 		const bool bash_pair = mode.shell == emulation::bash && (row == banghist || row == bashrematch);

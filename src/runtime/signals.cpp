@@ -117,8 +117,18 @@ tl::string library_signal_name(int signo) {
 		return tl::string{std::string_view{abbrev}};
 #elif LESH_LIBRARY_SIGNAL_NAMES == 2
 	// The BSDs, macOS among them, publish sys_signame[] - lowercase, unprefixed.
+	// Looked up on macOS, not named: a table is data, which dyld would bind at
+	// every launch (#435).
+#if defined(__APPLE__)
+	static const auto* const names =
+		static_cast<const char* const*>(lesh_lazy_symbol("sys_signame"));
+	if (names == nullptr)
+		return {};
+#else
+	const char* const* const names = sys_signame;
+#endif
 	if (signo > 0 && signo < kMaxSignal)
-		if (const char* lower = sys_signame[signo]) {
+		if (const char* lower = names[signo]) {
 			tl::string name{std::string_view{lower}};
 			for (size_t i = 0; i < name.size(); ++i)
 				name.data()[i] = static_cast<char>(std::toupper(static_cast<unsigned char>(name[i])));
