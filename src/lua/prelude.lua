@@ -8,14 +8,14 @@
 -- warnings for unknown names, provenance. It reaches C only through `api`.
 --
 -- Loaded once per state, the first time a script touches one of the five.
--- `...` is the `lesh.api` table and `debug.getinfo` as the state was created
--- with it.
+-- `...` is the `lesh.api` table, `lesh.var`'s and `lesh.env`'s `__index` in C
+-- (#446), and `debug.getinfo` as the state was created with it.
 --
 -- The checks below run in Lua even though `api` checks types too: here an
 -- error can name the user's own line, which a C function called from this
 -- file cannot.
 
-local api, getinfo = ...
+local api, var_index, env_index, getinfo = ...
 
 local type, next, error, tostring, setmetatable = type, next, error, tostring, setmetatable
 local find, byte, sort, min = string.find, string.byte, table.sort, math.min
@@ -566,7 +566,7 @@ end
 -- so a bad value raises before the crossing, with the shell's own wording.
 local counts = { SAVEHIST = true, HISTSIZE = true }
 
-local function variables(which, get, set)
+local function variables(which, index, set)
 	local function check(name, value)
 		if type(name) ~= "string" or not is_name(name) then
 			error(which .. ": " .. tostring(name) .. ": bad variable name", 3)
@@ -591,12 +591,7 @@ local function variables(which, get, set)
 		error(which .. ": " .. name .. ": " .. why, 3)
 	end
 	return setmetatable({}, {
-		__index = function(_, name)
-			if type(name) ~= "string" then
-				error(which .. ": variable name must be a string, not " .. type(name), 2)
-			end
-			return (get(name))
-		end,
+		__index = index,
 		__newindex = function(_, name, value)
 			if value == nil then
 				value = false
@@ -626,8 +621,8 @@ local function variables(which, get, set)
 	})
 end
 
-local var = variables("lesh.var", api.var_get, api.var_set)
-local env = variables("lesh.env", api.env_get, api.env_set)
+local var = variables("lesh.var", var_index, api.var_set)
+local env = variables("lesh.env", env_index, api.env_set)
 
 -- --- lesh.alias ------------------------------------------------------------------
 

@@ -71,20 +71,20 @@ bool shell_syntax_layer::line_is_complete(std::string_view line) const {
 	// reactor's arena is #90's and is not this. Nothing here outlives the call -
 	// the answer is one bool - so the whole parse is bump-allocated and forgotten.
 	//
-	// NO ALIASES, deliberately. `parse` takes an `alias_source` and this passes
-	// none: an alias could turn an incomplete line into a complete one, and
-	// substituting one from HERE would be a read of `shell_state` from inside an
-	// editor callback - legal today, since there is one thread and the loop is
-	// provably not inside `execute` (ADR-0011), but a read whose answer would
-	// change under the user's own alias table mid-line. The cost is that Enter on `l` where
-	// `alias l='while true; do'` accepts rather than continuing - a line the
-	// executor will then report as incomplete, which is what a shell that
-	// misjudged does anyway.
+	// THE SHELL'S OWN GRAMMAR (#447), because the shell parses this line next and
+	// the two answers have to be one. The options say whether `}` closes a body
+	// without a `;` before it, whether `repeat` opens a loop and what `foreach`
+	// is; with no source at all the parser reads POSIX's grammar, so the zsh
+	// preset's `e() { exit 7 }` was held at the continuation prompt. The aliases
+	// are in it for the same reason: after `alias w='while true; do'` a line `w`
+	// is an open loop, to zsh too. A read of `shell_state` from an editor
+	// callback is legal: one thread, and the loop is not inside `execute`
+	// (ADR-0011).
 	static thread_local tl::buffer_pool scratch{BUFFER_POOL_SIZE};
 	static thread_local char* const base = scratch.at();
 	scratch.reset(base);
 
-	const syntax::tree parsed = syntax::parse(scratch, line, nullptr);
+	const syntax::tree parsed = syntax::parse(scratch, line, _grammar);
 	// C-2's tristate, and only its first branch is asked here: `incomplete()`
 	// wins over a defect while more input could still arrive, because the
 	// continuation prompt is the right answer to an unterminated quote and a

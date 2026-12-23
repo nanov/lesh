@@ -384,6 +384,10 @@ class shell_state;
 	return reinterpret_cast<lesh_shell*>(&state);
 }
 
+[[nodiscard]] inline shell_state& state_of(lesh_shell* shell) noexcept {
+	return *reinterpret_cast<shell_state*>(shell);
+}
+
 // Every call into one of the verbs above, process-wide: the crossing counter
 // ADR-0013's "one crossing per table" is asserted with.
 [[nodiscard]] uint64_t abi_crossings() noexcept;

@@ -54,6 +54,10 @@ namespace lesh::tl {
 class buffer_pool;
 }
 
+namespace lesh::syntax {
+class alias_source;
+}
+
 namespace lesh::runtime {
 class history_store;
 class shell_state;
@@ -108,10 +112,17 @@ public:
 	[[nodiscard]] virtual bool line_is_complete(std::string_view line) const = 0;
 };
 
-// The real one: C-6's parser, asked whether it wants more input.
+// The real one: C-6's parser, asked whether it wants more input. `grammar` is
+// the source the shell's own parse of the accepted line reads its options and
+// aliases from (#447), which for a session is its shell_state; it outlives this.
 class shell_syntax_layer final : public syntax_layer {
 public:
+	explicit shell_syntax_layer(const syntax::alias_source& grammar) noexcept
+		: _grammar(&grammar) {}
 	[[nodiscard]] bool line_is_complete(std::string_view line) const override;
+
+private:
+	const syntax::alias_source* _grammar;
 };
 
 // F-17's, and the reason `syntax_layer` is a type at all: `vared` edits a

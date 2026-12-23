@@ -140,7 +140,7 @@ void push_prelude(lua_State* L, runtime& self) {
 	push_api(L, lesh::runtime::abi_handle(self.shell()), *self.bindings(), *self.shell_callbacks(),
 	         *self.shell_timers(), *self.shell_jobs(), *self.lazy_modules());
 	lua_getfield(L, LUA_REGISTRYINDEX, "lesh.getinfo");
-	lua_call(L, 2, 1);
+	lua_call(L, 4, 1);
 	lua_pushvalue(L, -1);
 	lua_setfield(L, LUA_REGISTRYINDEX, "lesh.prelude");
 	// Loaded in the middle of a reload: its tables are the reload's too.
