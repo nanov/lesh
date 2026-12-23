@@ -184,6 +184,51 @@ int tree_walking_executor::condition_integer(std::string_view text, int64_t& out
 	return 0;
 }
 
+// `-v NAME[SUBSCRIPT]` as zsh's issetvar answers it where `${NAME[...]+1}`
+// would not: anything after the subscript, a second one included, is false
+// rather than an error; a scalar's characters are never "set"; and an Array
+// index found by `(i)` or `(I)` is set only when it is within the Array. -1 when
+// `${NAME[...]+1}` answers as zsh does.
+[[gnu::cold]] int tree_walking_executor::condition_subscript_set(std::string_view operand,
+                                                                 expander& ex) {
+	const size_t open = operand.find('[');
+	size_t depth = 0;
+	size_t close = std::string_view::npos;
+	for (size_t i = open; i < operand.size(); ++i) {
+		if (operand[i] == '[') {
+			++depth;
+		} else if (operand[i] == ']' && --depth == 0) {
+			close = i;
+			break;
+		}
+	}
+	if (close != operand.size() - 1)
+		return 1;
+	const std::string_view name = operand.substr(0, open);
+	if (std::string_view scalar; _state.lookup(name, scalar) && !_state.is_array(name))
+		return 1;
+	const std::string_view subscript = operand.substr(open + 1, close - open - 1);
+	if (!subscript.starts_with('(') || !_state.is_array(name) || _state.is_hash(name))
+		return -1;
+	const size_t flags_end = subscript.find(')');
+	if (flags_end == std::string_view::npos)
+		return -1;
+	const std::string_view flags = subscript.substr(1, flags_end - 1);
+	if (flags.find_first_of("iI") == std::string_view::npos)
+		return -1;
+	tl::string text;
+	text.append("${").append(operand).append("}");
+	const std::string_view index = ex.expand_value(text, value_context::assignment);
+	if (expansion_failed(ex))
+		return kExpansionError;
+	// `(I)`'s 0 for nothing found reads as the first element, as in zsh.
+	const numeric_result n = parse_integer(index, numeric_site::arithmetic_literal);
+	return n.status == numeric_parse::ok &&
+	               static_cast<uint64_t>(n.value == 0 ? 1 : n.value) <= _state.array_length(name)
+	           ? 0
+	           : 1;
+}
+
 int tree_walking_executor::condition_unary(const tree& t, const node& self, expander& ex,
                                            tl::arena_array<std::string_view>& scratch) {
 	const auto op = static_cast<cond_op>(self.aux);
@@ -234,6 +279,10 @@ int tree_walking_executor::condition_unary(const tree& t, const node& self, expa
 			}
 			return 1;
 		case cond_op::variable: {
+			// zsh's issetvar where it is stricter than `${NAME+1}` (C02cond).
+			if (!_state.opts().on(zsh_opt::opt::basharrays) && operand.find('[') != std::string_view::npos)
+				if (const int answer = condition_subscript_set(operand, ex); answer >= 0)
+					return answer;
 			// `${NAME+1}`, which knows Arrays, elements and the special parameters.
 			tl::string text;
 			text.reserve(operand.size() + 5);

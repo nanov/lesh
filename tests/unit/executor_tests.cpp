@@ -2477,6 +2477,14 @@ TEST_F(ExecutorTest, ZshBreakWithALevelThatIsNotPositiveAbortsTheEval) {
 	          "2\n");
 }
 
+TEST_F(ExecutorTest, ZshVOfASubscriptIsIssetvar) {
+	grammar_from_state = true;
+	EXPECT_EQ(capture("s=abc; [[ -v s[2] ]]; echo $?; a=(1 2 3); [[ -v a[2] ]]; echo $?; "
+	                  "[[ -v a[(i)9] ]]; echo $?; [[ -v a[(i)3] ]]; echo $?; [[ -v a[1]x ]]; echo $?; "
+	                  "[[ -v a[1][1] ]]; echo $?; [[ -v a[4] ]]; echo $?"),
+	          "1\n0\n1\n0\n1\n1\n1\n");
+}
+
 // #273: every `shift` moved every remaining parameter, so draining N of them one
 // at a time was O(N^2) - 80,000 took 2.07 s in release, bash 0.14 s. A shift
 // moves an offset now, and the vector is compacted only when more than half of

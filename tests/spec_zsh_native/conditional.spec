@@ -136,3 +136,14 @@ echo '[[' ']]'
 
 --- errexit sees a false conditional
 set -e; [[ a == b ]] || echo tested; [[ a == b ]]; echo not reached
+
+--- -v of a subscript is zsh's issetvar
+str=string; [[ -v str[3] ]]; echo $?
+arr=(1 2 3 4) empty=()
+for c in 'arr[1,4]' 'arr[-4]' 'arr[(i)3]' 'arr[(i)x]' 'arr[(I)x]' 'arr[0]' 'arr[5]' 'arr[-5]' 'arr[2][1]' 'arr[3]extra' 'empty[1]'; do
+  [[ -v $c ]]; echo "$c $?"
+done
+typeset -A assoc=(key val num 4)
+for c in 'assoc[key]' 'assoc[(i)*]' 'assoc[(I)*]' 'assoc[x]' 'assoc[key][1]'; do
+  [[ -v $c ]]; echo "$c $?"
+done
