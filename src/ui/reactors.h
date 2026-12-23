@@ -21,6 +21,7 @@
 // The registration call sites are `session.cpp`'s, unchanged.
 
 #include <cstddef>
+#include <cstdint>
 #include <string_view>
 
 namespace lesh::spec {
@@ -66,6 +67,12 @@ std::size_t register_reactors(::lesh_registry& reg, highlighter& self);
 // nothing is checked.
 using builtin_spec_lookup = const spec::command_spec* (*)(void* userdata, std::string_view name);
 void highlighter_set_specs(highlighter& self, builtin_spec_lookup lookup, void* userdata) noexcept;
+
+// THE GRAMMAR THE LINE WILL RUN UNDER (#452): `syntax::alias_source`'s option
+// bits, by value. The session hands them over at every command boundary, where
+// the shell's options change, so a compute reads no shell state for them and a
+// keystroke pays nothing. Unset: the lesh preset's.
+void highlighter_set_grammar(highlighter& self, std::uint16_t options) noexcept;
 
 // The owner ADR-0007 asks for, so no caller has to remember the pair above.
 class owned_highlighter {

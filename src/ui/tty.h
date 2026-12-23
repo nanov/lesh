@@ -286,7 +286,7 @@ public:
 	[[nodiscard]] bool is_terminal() const noexcept;
 
 	// Saves the modes as they are and installs the shell's: `~ICANON ~ECHO
-	// ~IEXTEN`, VMIN 1, VTIME 0, ISIG kept.
+	// ~IEXTEN`, VMIN 0, VTIME 0, ISIG kept.
 	//
 	// THE MODES A CHILD LEFT ARE KEPT (fish's `term_copy_modes`). What is read
 	// here is whatever the last foreground command left behind, so a `stty -a`

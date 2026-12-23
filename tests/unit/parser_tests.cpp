@@ -169,7 +169,7 @@ TEST_F(ParserTest, IncompleteWithoutADefectIsNotAnError) {
 	// dash runs both of these and exits zero, so neither may become a syntax
 	// error. They are what stops the fix for #47 from being "incomplete implies
 	// error" - and an unterminated here-document is the case #21 depends on.
-	for (const std::string_view src : {"echo a\\", "cat <<EOF\nbody"}) {
+	for (const std::string_view src : {"echo a\\", "cat <<EOF\nbody", "cat <<EOF"}) {
 		const tree t = parse_it(src);
 		EXPECT_TRUE(t.incomplete()) << src;
 		EXPECT_FALSE(t.has_errors()) << "more input would complete it; it is not malformed: " << src;

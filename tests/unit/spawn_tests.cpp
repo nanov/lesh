@@ -1269,18 +1269,19 @@ double seconds_of(const std::function<outcome()>& run_once, outcome& result) {
 } // namespace
 
 TEST_F(ExecutorSpawnEquivalence, ACaptureEndsWhenTheBackgroundWriterClosesOrRedirectsStdout) {
-	// Each background child sleeps 2 s with stderr off the pipe `run_in` reads,
-	// so the wait measured here is the capture's alone.
+	// Each background child sleeps 30 s with stderr off the pipe `run_in` reads,
+	// so the wait measured here is the capture's alone. The limit is far from
+	// both: a busy machine needed 2 s where nothing waited (#443).
 	const std::string script =
-		": $( (exec >&-; sleep 2) 2>/dev/null & )\n"
-		": $( (exec >/dev/null; sleep 2) 2>/dev/null & )\n"
-		": $( /bin/sh -c 'exec >&-; sleep 2' 2>/dev/null & )\n"
+		": $( (exec >&-; sleep 30) 2>/dev/null & )\n"
+		": $( (exec >/dev/null; sleep 30) 2>/dev/null & )\n"
+		": $( /bin/sh -c 'exec >&-; sleep 30' 2>/dev/null & )\n"
 		"echo done\n";
 	for (const bool fork_lane : {true, false}) {
 		outcome result;
 		const double took = seconds_of([&] { return run_in(script, fork_lane, ""); }, result);
 		EXPECT_EQ(result.out, "done\n") << (fork_lane ? "fork" : "spawn");
-		EXPECT_LT(took, 1.5) << (fork_lane ? "fork" : "spawn") << " lane waited for a closed writer";
+		EXPECT_LT(took, 20) << (fork_lane ? "fork" : "spawn") << " lane waited for a closed writer";
 	}
 }
 

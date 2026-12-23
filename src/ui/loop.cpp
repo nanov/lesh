@@ -1627,7 +1627,10 @@ void event_loop::drain_tty(leshper::input_instant now, turn_result& result) {
 			// EOF ON THE TERMINAL IS A HANGUP, NOT A KEY (fish `input.cpp`:
 			// `reader_sighup`). Ctrl-D at an empty prompt is a BINDING, decided
 			// by the keymap on a real U+0004; this is the descriptor closing.
-			hangup = true;
+			// Or nothing was there to read, which is no event at all.
+			hangup = input_ended();
+			if (!hangup)
+				_tty_recoveries = 0;
 			break;
 		}
 		if (errno == EINTR)
@@ -1667,6 +1670,7 @@ void event_loop::after_tty_feed(std::size_t from) {
 bool event_loop::tty_read_recovered(int error) {
 	// A poll and a write need no such care: from a background group, with
 	// SIGTTOU ignored, both work as before. Only the read says EIO.
+	// And a read of 0 is another question, `input_ended`'s.
 	if (error != EIO || !_options.manage_terminal)
 		return false;
 	// BOUNDED. A terminal that fails while it is ours has hung up; one more read
@@ -1688,6 +1692,17 @@ bool event_loop::tty_read_recovered(int error) {
 	_have_previous = false;
 	_needs_render = true;
 	return true;
+}
+
+bool event_loop::input_ended() const noexcept {
+	// A RAW TERMINAL ANSWERS 0 FOR "NOTHING QUEUED" (VMIN 0, `enter_raw`), and a
+	// hangup says so in the poll. Anything else has the one meaning, the end.
+	if (!_terminal.raw() || !_terminal.is_terminal())
+		return true;
+	struct pollfd one{};
+	one.fd = _fds.input;
+	one.events = POLLIN;
+	return ::poll(&one, 1, 0) == 1 && (one.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0;
 }
 
 bool event_loop::read_tty_by_byte(leshper::input_instant now) {
@@ -1733,8 +1748,12 @@ bool event_loop::read_tty_by_byte(leshper::input_instant now) {
 				continue;
 			return false;
 		}
-		if (n == 0)
-			return true;   // a hangup, as on the bulk path
+		if (n == 0) {
+			if (input_ended())
+				return true;   // a hangup, as on the bulk path
+			_tty_recoveries = 0;
+			return false;
+		}
 		if (errno == EINTR)
 			continue;
 		if (errno == EAGAIN || errno == EWOULDBLOCK)

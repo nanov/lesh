@@ -1250,6 +1250,8 @@ private:
 	// as a hangup (#454). EIO with another group in the foreground is a stolen
 	// terminal: taken back, the modes asserted and the frame owed again.
 	[[nodiscard]] bool tty_read_recovered(int error);
+	// A read of the terminal returned 0: is that its end, or only no key?
+	[[nodiscard]] bool input_ended() const noexcept;
 	void after_tty_feed(std::size_t from);
 	// #264's push-back, before `leave_raw`: what the accept left, gathered and
 	// put back on the input queue while the terminal is still raw, so a key

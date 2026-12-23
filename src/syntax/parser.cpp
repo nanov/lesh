@@ -271,10 +271,16 @@ public:
 		return std::move(_tree);
 	}
 
-	void parse_program() noexcept { _tree.set_root(parse_body(false)); }
+	void parse_program() noexcept {
+		_tree.set_root(parse_body(false));
+		settle_here_docs();
+	}
 
 	// One complete command, so the caller can run it before the next is read.
-	void parse_complete_command() noexcept { _tree.set_root(parse_body(true)); }
+	void parse_complete_command() noexcept {
+		_tree.set_root(parse_body(true));
+		settle_here_docs();
+	}
 
 	// Parses the interior of every command substitution the parse above found, and
 	// the interiors those turn up in their turn. See sub_parse in ast.h.
@@ -2749,6 +2755,15 @@ private:
 		return _tree.add_node(n);
 	}
 
+	// A here-document with no terminator makes the input INCOMPLETE, whether its
+	// body ran out or never started (`cat <<E` with no newline yet, #451). A line
+	// that is malformed besides is not: zsh and dash refuse `cat <<E ;;` at once,
+	// because no body would help it. Hence after the parse, when both are known.
+	void settle_here_docs() noexcept {
+		if ((_open_here_doc || !_pending_here_docs.empty()) && !_tree.has_errors())
+			_tree.set_incomplete(true);
+	}
+
 	// A here-document whose delimiter has been seen but whose body has not been
 	// collected yet. POSIX puts the body after the NEXT newline, not after the
 	// operator, so `cat <<A <<B` collects both bodies in order once the line ends.
@@ -2802,9 +2817,10 @@ private:
 			at = extent.resume;
 
 			if (!extent.terminated) {
-				// An unterminated here-doc is INCOMPLETE, not malformed: an
-				// interactive shell answers it with a continuation prompt.
-				mark_incomplete();
+				// INCOMPLETE, not malformed, and settle_here_docs says so once the
+				// parse is over. An interior's is the expander's (mark_incomplete).
+				if (!_in_sub_parse)
+					_open_here_doc = true;
 			}
 
 			syntax::here_doc_body body{};
@@ -3248,6 +3264,8 @@ private:
 	tree _tree;
 	tl::arena_array<node_index> _scratch;
 	tl::vector<pending_here_doc> _pending_here_docs;
+	// A body was collected without its terminator. See settle_here_docs.
+	bool _open_here_doc = false;
 	tl::vector<alias_frame> _alias_stack;
 	const alias_source* _aliases = nullptr;
 	// The table had a global alias when this parse began (#347): only then is
