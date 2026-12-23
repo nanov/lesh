@@ -710,6 +710,8 @@ builtin_result builtin_cd(shell_state& state, char** argv) {
 struct test_failure {
 	const char* message = nullptr;   // nullptr while nothing has failed
 	std::string_view token;          // the operand to name, when there is one
+	// Arguments left over after a whole expression: zsh's `too many arguments`.
+	bool leftover = false;
 };
 
 bool is_test_unary(std::string_view op) {
@@ -1041,7 +1043,7 @@ bool test_three(char** args, bool newer_than_missing, test_failure& fail) {
 	const bool value = parser.parse_expression();
 	fail = parser.fail;
 	if (!fail.message && !parser.done())
-		fail = {"unexpected operator", parser.peek()};
+		fail = {"unexpected operator", parser.peek(), true};
 	return value;
 }
 
@@ -1051,7 +1053,7 @@ bool test_three(char** args, bool newer_than_missing, test_failure& fail) {
 // this builtin exists to make: an unimplemented `test` returned 0, so
 // `test 1 = 2` was indistinguishable from success (#35).
 builtin_result run_test(std::string_view invoked_as, char** args, size_t count,
-                        bool newer_than_missing) {
+                        bool newer_than_missing, bool zsh_words) {
 	test_failure fail;
 	bool value = false;
 	switch (count) {
@@ -1071,7 +1073,7 @@ builtin_result run_test(std::string_view invoked_as, char** args, size_t count,
 				value = parser.parse_expression();
 				fail = parser.fail;
 				if (!fail.message && !parser.done())
-					fail = {"unexpected operator", parser.peek()};
+					fail = {"unexpected operator", parser.peek(), true};
 			}
 			break;
 		default: {
@@ -1081,13 +1083,16 @@ builtin_result run_test(std::string_view invoked_as, char** args, size_t count,
 			// Arguments left over are an error, not something to ignore: without this
 			// `test 1 = 1 junk` would report the truth of its first three operands.
 			if (!fail.message && !parser.done())
-				fail = {"unexpected operator", parser.peek()};
+				fail = {"unexpected operator", parser.peek(), true};
 			break;
 		}
 	}
 
 	if (fail.message != nullptr) {
-		if (fail.token.empty())
+		// zsh's words for operands left over, `(eval):[:1: too many arguments`.
+		if (zsh_words && fail.leftover)
+			report_zsh(invoked_as, "too many arguments");
+		else if (fail.token.empty())
 			report("%.*s: %s",
 			       static_cast<int>(invoked_as.size()), invoked_as.data(),
 			       fail.message);
@@ -1341,7 +1346,8 @@ builtin_result builtin_test(shell_state& state, char** argv) {
 		}
 		--count;
 	}
-	return run_test(name, argv + 1, count, state.opts().on(zsh_opt::opt::newerthanmissing));
+	return run_test(name, argv + 1, count, state.opts().on(zsh_opt::opt::newerthanmissing),
+	                state.opts().on(zsh_opt::opt::zshdiagnostics));
 }
 
 // --- special builtins --------------------------------------------------------

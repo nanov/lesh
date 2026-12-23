@@ -1924,12 +1924,12 @@ two
 
 --- a command not found from a script names the file, line and column [divergence: dash prints `n.sh: 3: nosuchcmd: not found`, zsh `n.sh:3: command not found: nosuchcmd`, bash `n.sh: line 3: ...`; none reports a column]
 printf 'echo one\necho two\nnosuchcmd\n' >n.sh
-"$TESTEE" n.sh 2>&1 >/dev/null
+"$TESTEE" --emulate sh n.sh 2>&1 >/dev/null
 === expect [status: 127]
 n.sh:3:1: nosuchcmd: not found
 
 --- a command not found under -c names $0 [divergence: dash prints `MYNAME: 1: nosuchcmd: not found` and zsh its own name rather than $0; neither reports a column]
-"$TESTEE" -c 'nosuchcmd' MYNAME 2>&1 >/dev/null
+"$TESTEE" --emulate sh -c 'nosuchcmd' MYNAME 2>&1 >/dev/null
 === expect [status: 127]
 MYNAME:1:1: nosuchcmd: not found
 
@@ -1941,7 +1941,7 @@ printf 'echo one\nnosuchcmd\n' | ./sh 2>&1 >/dev/null
 
 --- the column counts from one along the line [divergence: no shell reports a column at all]
 printf ': ; nosuchcmd\n' >n.sh
-"$TESTEE" n.sh 2>&1 >/dev/null
+"$TESTEE" --emulate sh n.sh 2>&1 >/dev/null
 === expect [status: 127]
 n.sh:1:5: nosuchcmd: not found
 
@@ -1954,19 +1954,19 @@ n.sh:1:5: nosuchcmd: not found
 
 --- the column counts characters rather than bytes [divergence: no shell reports a column at all]
 printf ': \303\251; nosuchcmd\n' >n.sh
-"$TESTEE" n.sh 2>&1 >/dev/null
+"$TESTEE" --emulate sh n.sh 2>&1 >/dev/null
 === expect [status: 127]
 n.sh:1:6: nosuchcmd: not found
 
 --- a command not found through an alias is reported at the word that was typed [divergence: dash and zsh report the invocation line and the expanded name as lesh does, but neither names the alias; bash does not substitute aliases in a script at all]
 printf 'alias a=nosuchcmd\na\n' >n.sh
-"$TESTEE" n.sh 2>&1 >/dev/null
+"$TESTEE" --emulate sh n.sh 2>&1 >/dev/null
 === expect [status: 127]
 n.sh:2:1: nosuchcmd: not found (via alias a)
 
 --- a nested alias reports the whole chain, outermost first [divergence: dash and zsh report `nosuchcmd` at the invocation line and name neither alias; bash reports `a`, because it does not substitute aliases in a script]
 printf 'alias a=b\nalias b=nosuchcmd\na\n' >n.sh
-"$TESTEE" n.sh 2>&1 >/dev/null
+"$TESTEE" --emulate sh n.sh 2>&1 >/dev/null
 === expect [status: 127]
 n.sh:3:1: nosuchcmd: not found (via alias a → b)
 
@@ -2002,7 +2002,7 @@ n.sh:3:1: NOPE: parameter not set
 --- a diagnostic inside a dot script names the dot script [divergence: dash prints `n.sh: 2: /path/dot.sh: nosuchcmd: not found`, naming both; lesh names the file the line belongs to, as bash and zsh do]
 printf 'echo inner\nnosuchcmd\n' >dot.sh
 printf 'echo one\n. ./dot.sh\n' >n.sh
-"$TESTEE" n.sh 2>&1 >/dev/null
+"$TESTEE" --emulate sh n.sh 2>&1 >/dev/null
 === expect [status: 127]
 ./dot.sh:2:1: nosuchcmd: not found
 

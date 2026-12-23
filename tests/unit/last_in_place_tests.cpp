@@ -172,7 +172,7 @@ TEST_F(LastInPlaceEquivalence, StatusAndDiagnostics) {
 	EXPECT_EQ(run("/bin/sh -c 'kill -KILL $$'").status, 137);
 	const outcome missing = run("no_such_command_420");
 	EXPECT_EQ(missing.status, 127);
-	EXPECT_NE(missing.out.find("no_such_command_420: not found"), std::string::npos);
+	EXPECT_NE(missing.out.find("command not found: no_such_command_420"), std::string::npos);
 	EXPECT_EQ(run("./").status, 126);
 	EXPECT_EQ(run("/bin/echo hi >/no/such/dir/f").status, 1);
 	EXPECT_EQ(run("set -u; /bin/echo $nope_420").status, 1);

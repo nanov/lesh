@@ -329,7 +329,7 @@ TEST_F(Conditional, NewerThanMissingDecidesAMissingOperand) {
 TEST_F(Conditional, AnUnknownConditionIsStatusTwo) {
 	EXPECT_EQ(capture("[[ -f ]]; echo $?"), "2\n");
 	EXPECT_EQ(capture("[[ -q x ]]; echo $?"), "2\n");
-	EXPECT_EQ(capture("[[ -q x ]]", "2"), "lesh:1:3: unknown condition: -q\n");
+	EXPECT_EQ(capture("[[ -q x ]]", "2"), "lesh:1: unknown condition: -q\n");
 }
 
 TEST_F(Conditional, OptionTestsReadLeshsTableAndZshs) {

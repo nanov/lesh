@@ -189,7 +189,10 @@ int tree_walking_executor::condition_unary(const tree& t, const node& self, expa
 	const auto op = static_cast<cond_op>(self.aux);
 	if (op == cond_op::unknown || self.children_count == 0) {
 		const std::string_view name = t.text_of_token(t.token_at(self.first_token));
-		report("unknown condition: %.*s", static_cast<int>(name.size()), name.data());
+		if (_state.opts().on(zsh_opt::opt::zshdiagnostics))
+			report_zsh({}, "unknown condition: %.*s", static_cast<int>(name.size()), name.data());
+		else
+			report("unknown condition: %.*s", static_cast<int>(name.size()), name.data());
 		return 2;
 	}
 	std::string_view operand;

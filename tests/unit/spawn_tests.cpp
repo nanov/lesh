@@ -319,9 +319,9 @@ TEST_F(ExecutorSpawnEquivalence, NotFoundNotExecutableAndADirectory) {
 	std::ofstream{scratch.file("noexec")} << "x\n";
 	::mkdir(scratch.file("adir").c_str(), 0755);
 	EXPECT_EQ(run("no_such_command_290; echo $?\n./noexec; echo $?\n./adir; echo $?\n").out,
-	          "script.sh:1:1: no_such_command_290: not found\n127\n"
-	          "script.sh:2:1: ./noexec: Permission denied\n126\n"
-	          "script.sh:3:1: ./adir: Permission denied\n126\n");
+	          "script.sh:1: command not found: no_such_command_290\n127\n"
+	          "script.sh:2: permission denied: ./noexec\n126\n"
+	          "script.sh:3: permission denied: ./adir\n126\n");
 }
 
 TEST_F(ExecutorSpawnEquivalence, Redirections) {
@@ -693,7 +693,7 @@ TEST_F(ExecutorSpawnEquivalence, CommandSubstitution) {
 	EXPECT_EQ(run("echo \"[$(/bin/echo sub)]\"\nx=$(/bin/sh -c 'exit 3'); echo $?\n"
 	              "echo \"[$(no_such_command_290 2>&1)]\"\n")
 	              .out,
-	          "[sub]\n3\n[script.sh:1:1: no_such_command_290: not found]\n");
+	          "[sub]\n3\n[script.sh:1: command not found: no_such_command_290]\n");
 }
 
 TEST_F(ExecutorSpawnEquivalence, Pipelines) {
@@ -873,7 +873,7 @@ TEST_F(ExecutorSpawnEquivalence, CaptureOfOneCommand) {
 	              "x=$(/bin/echo f >f); echo \"[$x] $(/bin/cat f)\"\n"
 	              "readonly R=1; x=$(R=2 /bin/echo r); echo \"[$x] $?\"\n")
 	              .out,
-	          "[a] 0\nscript.sh:1:1: no_such_command_291: not found\n[] 127\n143\nhi\n[]\n"
+	          "[a] 0\nscript.sh:1: command not found: no_such_command_291\n[] 127\n143\nhi\n[]\n"
 	          "script.sh:1: no such file or directory: /no/such\n[] 1\n[a]\n[] f\n"
 	          "script.sh:1: read-only variable: R\n[] 1\n");  // the lesh preset: zsh's (#329)
 }
@@ -987,7 +987,7 @@ x=$(: ; /bin/sh -c 'echo $$ >p' & wait $!; echo $!); [ "$x" = "$(cat p)" ] && ec
 y=1; x=$(y=2; /bin/sh -c 'exit 3'); echo "$y $?"
 )sh")
 	              .out,
-	          "[a] 7\n143\n137\nscript.sh:1:5: no_such_command_289: not found\n127\n"
+	          "[a] 7\n143\n137\nscript.sh:1: command not found: no_such_command_289\n127\n"
 	          "script.sh:1: no such file or directory: /no/such/dir/f\n1\n1\n[body\nT]\n"
 	          "[] 143\n[s] 0\n[] 141\n[in]\n4\nbang\n1 3\n");
 }

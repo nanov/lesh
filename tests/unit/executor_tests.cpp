@@ -2418,6 +2418,23 @@ TEST_F(ExecutorTest, ShiftRefusesBothWaysWithTheSAMEStatus) {
 	EXPECT_EQ(capture("set -- a b c; shift 2; echo \"[$#][$1]\""), "[1][c]\n");
 }
 
+// zsh's words where ztst asserts them (A02alias, C02cond, A07control, B11kill).
+TEST_F(ExecutorTest, ZshDiagnosticsWordTheCommonFailuresAsZshDoes) {
+	grammar_from_state = true;
+	EXPECT_EQ(capture("eval no_such_command_ztst 2>&1; echo $?; eval ./no/such 2>&1; echo $?"),
+	          "(eval):1: command not found: no_such_command_ztst\n127\n"
+	          "(eval):1: no such file or directory: ./no/such\n127\n");
+	EXPECT_EQ(capture("eval '[ -n a b ]' 2>&1; echo $?; eval 'test -n a -a -n b c' 2>&1; echo $?; "
+	                  "eval '[[ -fail x ]]' 2>&1; echo $?"),
+	          "(eval):[:1: too many arguments\n2\n(eval):test:1: too many arguments\n2\n"
+	          "(eval):1: unknown condition: -fail\n2\n");
+}
+
+TEST_F(ExecutorTest, ShKeepsDashsWordsForTest) {
+	state.install_emulation({emulation::sh, true});
+	EXPECT_EQ(capture("eval '[ -n a b ]' 2>&1; echo $?"), "lesh:1:1: [: b: unexpected operator\n2\n");
+}
+
 // #273: every `shift` moved every remaining parameter, so draining N of them one
 // at a time was O(N^2) - 80,000 took 2.07 s in release, bash 0.14 s. A shift
 // moves an offset now, and the vector is compacted only when more than half of
