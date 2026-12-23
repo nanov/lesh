@@ -1,5 +1,6 @@
 #include "ui/tty.h"
 
+#include "runtime/signals.h"
 #include "substrate/numeric.h"
 
 #include <cerrno>
@@ -542,7 +543,34 @@ tty_transfer terminal::reclaim() noexcept {
 	// fish #9181, and it is unconditional on purpose: "a command we ran when job
 	// control was disabled nevertheless stole the tty from us ... So just
 	// unconditionally reclaim the tty."
-	return set_foreground_pgrp(_fd, getpgrp());
+	const tty_transfer took = set_foreground_pgrp(_fd, getpgrp());
+	if (took == tty_transfer::ok)
+		_held = true;
+	return took == tty_transfer::not_ours ? take_back() : took;
+}
+
+tty_transfer terminal::take_back() noexcept {
+	const pid_t owner = tcgetpgrp(_fd);
+	const pid_t self = getpgrp();
+	if (owner < 0)
+		return tty_transfer::failed;
+	if (owner == self)
+		return tty_transfer::ok;
+	if (!_held)
+		return tty_transfer::not_ours;
+	// THE SHELL ABOVE HAS IT, or a job of its: this one was put in the
+	// background. A thief is below this shell, or an orphan of a subshell.
+	const pid_t above = getppid();
+	if (above > 1 && owner != 0
+	    && (owner == getpgid(above) || runtime::parent_of(owner) == above)) {
+		const bool ours = wait_for_foreground(_fd);
+		ignore_background_write_signals();
+		return ours ? tty_transfer::ok : tty_transfer::not_ours;
+	}
+	while (tcsetpgrp(_fd, self) != 0)
+		if (errno != EINTR)
+			return tty_transfer::failed;
+	return tty_transfer::ok;
 }
 
 void terminal::arm_exit_restore() const noexcept {

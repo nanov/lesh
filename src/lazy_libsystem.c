@@ -43,7 +43,7 @@
 	X(fcntl) X(feof) X(ferror) X(fflush) X(fgets) X(flock) X(fmod) X(fnmatch) X(fopen) X(fork) \
 	X(fprintf) X(fpurge) X(fputc) X(fputs) X(fread) X(free) X(freelocale) X(frexp) X(fstat) \
 	X(fstatfs) X(fsync) X(ftruncate) X(fwrite) X(getcwd) X(getegid) X(getentropy) X(getenv) \
-	X(geteuid) X(getgid) X(getgrgid) X(gethostname) X(getpgrp) X(getpid) X(getppid) X(getpwnam) \
+	X(geteuid) X(getgid) X(getgrgid) X(gethostname) X(getpgid) X(getpgrp) X(getpid) X(getppid) X(getpwnam) \
 	X(getpwuid) X(getrlimit) X(getrusage) X(getuid) X(getxattr) X(ioctl) X(isatty) X(kevent64) \
 	X(kill) X(kqueue) X(ldexp) X(listxattr) X(localtime_r) X(log) X(log10) X(log2) X(lseek) \
 	X(lstat) X(malloc) X(mbstowcs_l) X(memchr) X(memcmp) X(memcpy) X(memmove) X(memset) \
@@ -132,6 +132,7 @@ SLOT(fcntl);
 SLOT(fork);
 SLOT(getpgrp);
 SLOT(getpid);
+SLOT(getppid);
 SLOT(kill);
 SLOT(open);
 SLOT(pipe);
@@ -161,8 +162,8 @@ static const struct row for_handlers[] = {ROW(getpgrp), ROW(getpid),    ROW(rais
  * fill them again in its own copy. */
 static const struct row for_child[] = {
 	ROW(_exit),  ROW(chdir),     ROW(close),       ROW(dup2),      ROW(execve), ROW(fcntl),
-	ROW(getpid), ROW(kill),      ROW(open),        ROW(setpgid),   ROW(sigaction),
-	ROW(sigprocmask), ROW(tcsetpgrp), ROW(write),   {0}};
+	ROW(getpid), ROW(getppid),   ROW(kill),        ROW(open),      ROW(setpgid),
+	ROW(sigaction), ROW(sigprocmask), ROW(tcsetpgrp), ROW(write), {0}};
 
 static const struct {
 	void** first;

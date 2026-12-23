@@ -79,8 +79,8 @@ TEST(LazyLibsystem, TheFirstCallKeepsEveryArgumentAndErrno) {
 // What a forked child calls before its exec is filled in the parent.
 TEST(LazyLibsystem, ForkFillsWhatTheChildCalls) {
 	constexpr const char* kChild[] = {"_exit",     "chdir",       "close",     "dup2", "execve",
-	                                  "fcntl",     "getpid",      "kill",      "open", "setpgid",
-	                                  "sigaction", "sigprocmask", "tcsetpgrp", "write"};
+	                                  "fcntl",     "getpid",      "getppid",   "kill", "open",
+	                                  "setpgid",   "sigaction", "sigprocmask", "tcsetpgrp", "write"};
 	for (const char* name : kChild)
 		empty(name);
 	empty("fork");

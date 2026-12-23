@@ -951,9 +951,9 @@ void event_loop::take_terminal() {
 		return;
 	// SIGTTOU first, always, and before anything that could stop us.
 	ignore_background_write_signals();
-	// UNCONDITIONALLY (fish #9181): "a command we ran when job control was
-	// disabled nevertheless stole the tty from us ... So just unconditionally
-	// reclaim the tty."
+	// EVERY TIME (fish #9181): "a command we ran when job control was disabled
+	// nevertheless stole the tty from us ... So just unconditionally reclaim the
+	// tty." Except from the shell above this one: see `take_back` (#454).
 	const tty_transfer took = _terminal.reclaim();
 	if (took == tty_transfer::not_ours || took == tty_transfer::failed)
 		LESH_LOG(log::level::warn, log::category::loop,
@@ -1585,6 +1585,7 @@ void event_loop::drain_tty(leshper::input_instant now, turn_result& result) {
 		char chunk[4096];
 		const ssize_t n = ::read(_fds.input, chunk, sizeof(chunk));
 		if (n > 0) {
+			_tty_recoveries = 0;
 			_read_buffer.append(chunk, static_cast<std::size_t>(n));
 			if (_read_buffer.size() >= _options.readahead_limit)
 				break;
@@ -1614,6 +1615,9 @@ void event_loop::drain_tty(leshper::input_instant now, turn_result& result) {
 			continue;
 		if (errno == EAGAIN || errno == EWOULDBLOCK)
 			break;
+		// Back to the poll, which wakes at once for what is queued.
+		if (tty_read_recovered(errno))
+			break;
 		LESH_LOG(log::level::error, log::category::loop, "tty read failed: %s",
 		         std::strerror(errno));
 		hangup = true;
@@ -1639,6 +1643,32 @@ void event_loop::after_tty_feed(std::size_t from) {
 		note_terminal_reports(reports);
 	if (_terminal.keyboard_pushed())
 		interrupt_from_keys(_events, from);
+}
+
+bool event_loop::tty_read_recovered(int error) {
+	// A poll and a write need no such care: from a background group, with
+	// SIGTTOU ignored, both work as before. Only the read says EIO.
+	if (error != EIO || !_options.manage_terminal)
+		return false;
+	// BOUNDED. A terminal that fails while it is ours has hung up; one more read
+	// is allowed, for a thief that gave it back between the read and the question.
+	constexpr int kMostRecoveries = 8;
+	const bool ours = owns_terminal(_fds.input);
+	_tty_recoveries += ours ? kMostRecoveries / 2 : 1;
+	if (_tty_recoveries >= kMostRecoveries)
+		return false;
+	if (ours)
+		return true;
+	if (_terminal.take_back() != tty_transfer::ok)
+		return false;
+	LESH_LOG(log::level::info, log::category::loop, "the terminal was taken; took it back");
+	// Whoever had it may have changed the modes, the size and the screen.
+	if (!_terminal.enter_raw())
+		return false;
+	refresh_size_from_terminal();
+	_have_previous = false;
+	_needs_render = true;
+	return true;
 }
 
 bool event_loop::read_tty_by_byte(leshper::input_instant now) {
@@ -1667,6 +1697,7 @@ bool event_loop::read_tty_by_byte(leshper::input_instant now) {
 		char chunk[4096];
 		const ssize_t n = ::read(_fds.input, chunk, chunked ? sizeof(chunk) : 1);
 		if (n > 0) {
+			_tty_recoveries = 0;
 			total += static_cast<std::size_t>(n);
 			_decoder.feed(std::string_view{chunk, static_cast<std::size_t>(n)}, now, _events);
 			// THE STOP. A CR or LF may be the accept, and whatever follows it
@@ -1688,6 +1719,8 @@ bool event_loop::read_tty_by_byte(leshper::input_instant now) {
 		if (errno == EINTR)
 			continue;
 		if (errno == EAGAIN || errno == EWOULDBLOCK)
+			return false;
+		if (tty_read_recovered(errno))
 			return false;
 		LESH_LOG(log::level::error, log::category::loop, "tty read failed: %s",
 		         std::strerror(errno));
@@ -1849,7 +1882,7 @@ void event_loop::settle_keyboard_query() {
 			return;
 		char chunk[256];
 		const ssize_t n = ::read(_fds.input, chunk, sizeof(chunk));
-		if (n < 0 && errno == EINTR)
+		if (n < 0 && (errno == EINTR || tty_read_recovered(errno)))
 			continue;
 		if (n <= 0)
 			return;
@@ -3604,7 +3637,7 @@ void event_loop::read_queued_keys(leshper::input_instant now) {
 			break;
 		char chunk[4096];
 		const ssize_t n = ::read(_fds.input, chunk, sizeof(chunk));
-		if (n < 0 && errno == EINTR)
+		if (n < 0 && (errno == EINTR || tty_read_recovered(errno)))
 			continue;
 		if (n <= 0)
 			break;
@@ -3702,7 +3735,7 @@ void event_loop::push_keys_to_command() {
 		while (queued.size() < static_cast<std::size_t>(count)) {
 			char chunk[4096];
 			const ssize_t n = ::read(_fds.input, chunk, sizeof(chunk));
-			if (n < 0 && errno == EINTR)
+			if (n < 0 && (errno == EINTR || tty_read_recovered(errno)))
 				continue;
 			if (n <= 0)
 				break;

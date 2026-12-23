@@ -5823,6 +5823,7 @@ int tree_walking_executor::run_subshell_forked(const tree& t, node_index n) {
 	// A separate execution environment whose changes do not escape. Forking gives
 	// that for free: the child mutates its own copy of shell state.
 	std::fflush(nullptr);
+	const pid_t shell = ::getpid();  // take_terminal_in_child
 	const pid_t pid = fork();
 	if (pid == -1) {
 		report("fork: %s", std::strerror(errno));
@@ -5857,7 +5858,7 @@ int tree_walking_executor::run_subshell_forked(const tree& t, node_index n) {
 		// report a stop nothing is ever going to continue. The reset now runs on the
 		// exec path in `become_command`, which a subshell never reaches, so the
 		// hazard is gone and the special case with it.
-		take_terminal_in_child(_state.tty_fd());
+		take_terminal_in_child(_state.tty_fd(), shell);
 		// The subshell gets its own EXIT trap, and the flag must be cleared for it:
 		// a subshell forked from INSIDE the parent's EXIT trap inherits a raised
 		// flag and would skip its own. `trap '(trap "echo x" EXIT)' EXIT` is exactly
@@ -6117,6 +6118,7 @@ tree_walking_executor::spawn_command(tl::arena_array<char*>& argv, const spawn_c
 	if (t != nullptr && spawn_lane_fits(ctx, *t, command))
 		return spawn_without_fork(argv, ctx, plan, *t, command);
 
+	const pid_t shell = ::getpid();  // take_terminal_in_child
 	const pid_t pid = fork();
 	if (pid == -1) {
 		report("fork: %s", std::strerror(errno));
@@ -6140,7 +6142,7 @@ tree_walking_executor::spawn_command(tl::arena_array<char*>& argv, const spawn_c
 			// take_terminal_in_child for why the handoff comes before the signal
 			// reset it also does.
 			if (ctx.foreground)
-				take_terminal_in_child(_state.tty_fd());
+				take_terminal_in_child(_state.tty_fd(), shell);
 
 			if (ctx.input_fd != STDIN_FILENO) {
 				dup2(ctx.input_fd, STDIN_FILENO);
@@ -6574,7 +6576,7 @@ tree_walking_executor::spawn_without_fork(tl::arena_array<char*>& argv, const sp
 	return result;
 }
 
-void tree_walking_executor::take_terminal_in_child(int tty_fd) noexcept {
+void tree_walking_executor::take_terminal_in_child(int tty_fd, pid_t shell) noexcept {
 	// No terminal, no handoff. See the header for why this gate rather than an
 	// `interactive()` test at each site.
 	if (tty_fd < 0)
@@ -6586,7 +6588,20 @@ void tree_walking_executor::take_terminal_in_child(int tty_fd) noexcept {
 	// answers are "we have it" and "we do not", the child is about to exec either
 	// way, and there is no place to report from - the shell's stderr is the very
 	// surface a message would corrupt.
+	//
+	// NOT FOR A SHELL THAT IS DEAD (#454). In `( a; b )` a Ctrl-C can kill the
+	// subshell while the child it forked for `a` is on its way here, in a group
+	// of its own that the signal missed. The shell above is at its prompt by
+	// then, and this would take the terminal from it for a job that was
+	// cancelled: so the command is not started. Asked again after the take, for
+	// a subshell that died in between; the prompt takes the terminal back
+	// (`terminal::take_back`).
+	const auto cancelled = [shell] { return getppid() != shell; };
+	if (cancelled())
+		_exit(128 + SIGINT);
 	(void)tcsetpgrp(tty_fd, getpgrp());
+	if (cancelled())
+		_exit(128 + SIGINT);
 }
 
 void tree_walking_executor::reset_job_control_signals(int tty_fd) noexcept {
@@ -10106,6 +10121,7 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool backgr
 		// shell's own stdin: empty against /dev/null and a HANG on a terminal. See
 		// issue #50.
 		std::fflush(nullptr);
+		const pid_t shell = ::getpid();  // take_terminal_in_child
 		const pid_t pid = fork();
 		if (pid == 0) {
 			place_in_group(0, group);
@@ -10134,7 +10150,7 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool backgr
 			// SIGTTOU ignore stands. Reading the SAVED fd rather than fd 0 is what
 			// makes the position safe either way: fd 0 is about to become a pipe.
 			if (group == 0 && !background)
-				take_terminal_in_child(_state.tty_fd());
+				take_terminal_in_child(_state.tty_fd(), shell);
 			// A stage is a SUBSHELL ENVIRONMENT, and this is the one place per stage
 			// that is already inside it - after the fork, before anything in the
 			// stage is evaluated. So the traps reset here, exactly as they do for

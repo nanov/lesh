@@ -1241,6 +1241,10 @@ private:
 	// the drain ends after a CR or LF, so what follows an accept stays in the
 	// kernel for the command.
 	[[nodiscard]] bool read_tty_by_byte(leshper::input_instant now);
+	// A tty read failed with `error`: whether to read again rather than treat it
+	// as a hangup (#454). EIO with another group in the foreground is a stolen
+	// terminal: taken back, the modes asserted and the frame owed again.
+	[[nodiscard]] bool tty_read_recovered(int error);
 	void after_tty_feed(std::size_t from);
 	// #264's push-back, before `leave_raw`: what the accept left, gathered and
 	// put back on the input queue while the terminal is still raw, so a key
@@ -1895,6 +1899,8 @@ private:
 	// `loop_options::per_byte_reads`, a kernel that refuses TIOCSTI at startup
 	// (`input_push_back_permitted`), or one that refused a push since.
 	bool _per_byte_reads = false;
+	// `tty_read_recovered`'s bound: recoveries since the last read that worked.
+	int _tty_recoveries = 0;
 	// A registry drain in progress; a nested turn leaves the queue to it.
 	bool _carrying_registry = false;
 	std::size_t _applied = 0;
