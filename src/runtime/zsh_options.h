@@ -348,6 +348,9 @@ static_assert(std::all_of(kOptNames.begin(), kOptNames.end(),
 			out |= uint64_t{1} << i;
 	return out;
 }
+// What `options{}` starts with. A constant, because each of preset_flags'
+// lookups is a string search and three `options` are made at every start (#435).
+inline constexpr uint64_t kLeshPresetFlags = preset_flags(emulation::lesh);
 
 // The pattern dialect (zpattern.h's bits) these options read patterns in:
 // extendedglob is 1, kshglob 2. Zero in every preset's defaults.
@@ -367,7 +370,7 @@ inline constexpr uint64_t kZshGlobOff = flag(opt::shglob);
 // The word as a value a reader keeps beside it - the expander snapshots it
 // once per construction. Explicit, so a `bool` cannot pass for one.
 struct option_flags {
-	uint64_t bits = preset_flags(emulation::lesh);
+	uint64_t bits = kLeshPresetFlags;
 	constexpr option_flags() noexcept = default;
 	explicit constexpr option_flags(uint64_t b) noexcept : bits(b) {}
 	[[nodiscard]] constexpr bool on(opt o) const noexcept { return (bits & flag(o)) != 0; }

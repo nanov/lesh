@@ -21,6 +21,8 @@ extern "C" {
 #include "luajit.h"
 }
 
+#include <algorithm>
+#include <iterator>
 #include <string_view>
 
 #ifndef LESH_VERSION
@@ -162,13 +164,7 @@ int lesh_index(lua_State* L) {
 	} else if (key == "in_subshell") {
 		lua_pushlightuserdata(L, &self);
 		lua_pushcclosure(L, in_subshell, 1);
-	} else if (key == "api" || key == "opt" || key == "var" || key == "env" || key == "alias"
-	           || key == "keys" || key == "actions" || key == "keymaps" || key == "keymap"
-	           || key == "action" || key == "theme" || key == "run" || key == "on"
-	           || key == "builtin" || key == "prompt" || key == "styles" || key == "timer"
-	           || key == "sleep" || key == "async" || key == "job" || key == "reactor" || key == "jit"
-	           || key == "now" || key == "complete" || key == "banner" || key == "panels" || key == "terminal"
-	           || key == "hooks" || key == "lazy" || key == "color" || key == "ui") {
+	} else if (std::ranges::find(kPreludeNames, key) != std::end(kPreludeNames)) {
 		push_prelude(L, self);
 		lua_pushvalue(L, 2);
 		lua_rawget(L, -2);

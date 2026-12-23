@@ -2,22 +2,13 @@
 
 lesh embeds LuaJIT 2.1. An interactive shell runs your `init.lua` before your
 shell rc, and the `lesh` table in it reaches the shell's options, variables,
-environment and, as the planned tickets land, its aliases, keymaps, hooks and
-prompt.
+environment, aliases, keymaps, hooks and prompt.
 
 This page covers where files go, what runs when, how errors are reported and
 what each kind of call costs. Every function, with its signature and status, is
 in [reference.md](reference.md). The decisions behind both pages are in
 [ADR-0013](../adr/0013-lua-api-guide.md), and the runtime itself in
 [ADR-0012](../adr/0012-init-lua-and-the-luajit-runtime.md).
-
-**Status.** Today `lesh.cmd`, `lesh.var`, `lesh.env`, `lesh.opt`,
-`lesh.alias`, their table forms, `lesh.api`'s shell-state and keymap
-functions, `lesh.version`, and since #259 `lesh.keys`, `lesh.actions`,
-`lesh.keymaps`, `lesh.keymap`, `lesh.action`, the buffer view, `lesh.theme` and
-`lesh.run`, and since #260 `lesh.on`, `lesh.builtin`, `lesh.styles` and
-`lesh.prompt` exist. Everything else on these pages is planned, and the reference
-names the ticket for each.
 
 ## Where files live
 
@@ -207,12 +198,10 @@ uses Lua's 1-based indices and tables, and its shape is versioned by
 
 ## A worked init.lua
 
-The blocks marked #261 and later do not work yet. The others run today.
-
 ```lua
 -- ~/.config/lesh/init.lua
 
--- Works today ------------------------------------------------------------
+-- options and variables ---------------------------------------------------
 lesh.opt.noclobber = true
 lesh.opt.pipefail = true
 lesh.env.EDITOR = "nvim"            -- export EDITOR=nvim
@@ -236,10 +225,12 @@ lesh.action{
   desc = "Insert today's date at the cursor",
   run = function(buf) buf:insert(os.date("%Y-%m-%d")) end,
 }
-lesh.keymap.set("emacs", {
-  ["<C-x>d"] = "insert_date",
-  ["<M-g>"] = function(buf) buf:set("git status") end,
-})
+lesh.keymap{
+  emacs = {
+    ["ctrl+x d"] = "insert_date",
+    ["alt+g"] = function(buf) buf:set("git status") end,
+  },
+}
 lesh.theme.set("command.unknown", "red.bold")
 
 -- #260: hooks, builtins and the prompt ------------------------------------
@@ -337,3 +328,49 @@ timers are not doubled.
 Every binding, action, hook and timer remembers the file and line that created
 it (#276 records it). `lesh.keymap.list()`, `lesh.action.list()` and
 `lesh.hooks.list()` return it with each entry.
+
+## Editor support
+
+lesh ships type definitions for [lua-language-server](https://luals.github.io),
+so an editor can complete the API, show its docs and flag mistakes:
+
+```
+$ leshper lua types --luarc
+/home/you/.local/share/lesh/types/lesh.lua: written
+/home/you/.local/share/lesh/types/sound.lua: written
+/home/you/.config/lesh/.luarc.json: written
+```
+
+The definitions go to `$XDG_DATA_HOME/lesh/types/`, `~/.local/share/lesh/types/`
+by default. Run `leshper lua types` again after an upgrade. It rewrites a file
+only when its content changed.
+
+`--luarc` also writes a `.luarc.json` beside init.lua, which tells the server
+where the definitions are. If you have one already, lesh leaves it as it is and
+prints what it needs:
+
+```json
+{
+  "runtime.version": "LuaJIT",
+  "runtime.builtin": { "io": "disable", "os": "disable" },
+  "workspace.library": ["~/.local/share/lesh/types"],
+  "diagnostics.globals": ["lesh"]
+}
+```
+
+`runtime.builtin` turns off the server's own `io` and `os`. lesh has its own,
+without the calls that would block the shell, and with the server's in place
+`os.execute` would look fine.
+
+**Neovim.** With `lua_ls` set up (from nvim-lspconfig, or
+`vim.lsp.enable("lua_ls")`), open init.lua. `.luarc.json` makes the config
+directory the project root, so the settings apply there and not to your other
+Lua projects.
+
+**VS Code.** Install the Lua extension (`sumneko.lua`) and open the config
+directory as a folder: `code ~/.config/lesh`. A single file opened on its own
+does not read `.luarc.json`.
+
+The server does not check a value assigned through a global's path, so
+`lesh.opt.noclobber = "yes"` passes. `lesh.opt{ noclobber = "yes" }` is flagged.
+`leshper lua check` catches both.

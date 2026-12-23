@@ -641,6 +641,8 @@ namespace utility {
 // error, as bash. `hash -l` writes `hash -p ...`, not bash's `builtin hash
 // -p ...`: lesh has no `builtin`.
 builtin_result hash(shell_state& state, char** argv) {
+	if (hash_names_directories(state, argv))
+		return hash_directories(state, argv);
 	auto parsed = args::parse(kHash, argv);
 	if (parsed.err)
 		return {report_option_error("hash", parsed.err)};

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "runtime/zsh_tables.h"
 #include "runtime/arithmetic.h"
 #include "leshtl/heap.h"
 #include "runtime/pattern.h"
@@ -149,6 +150,13 @@ public:
 	// (word, shell state), and so a test can name a user that exists nowhere.
 	[[nodiscard]] virtual bool home_directory_of(std::string_view user,
 	                                             std::string_view& out) const = 0;
+	// What `path` is shortened to under a `~`, given $HOME: $HOME itself, or one
+	// of zsh's named directories (#444) when it saves more.
+	[[nodiscard]] virtual directory_base directory_base_of(std::string_view path,
+	                                                       std::string_view home) const {
+		(void)path;
+		return {home, {}};
+	}
 	// Field separators. POSIX defaults to space, tab, newline when IFS is unset.
 	[[nodiscard]] virtual std::string_view ifs() const = 0;
 
@@ -599,6 +607,8 @@ private:
 	// empty value is no content, so a word that is only `$empty` is no field.
 	void append_unquoted(std::string_view value, expand_context ctx, bool split,
 	                     tl::arena_array<std::string_view>& out) noexcept;
+	[[nodiscard]] std::string_view append_value_tilde(std::string_view value,
+	                                                  expand_context ctx) noexcept;
 	void push_byte(char c) noexcept;
 	// The same context, marked as the interior of a `${...}`.
 	[[nodiscard]] static expand_context brace_ctx(expand_context ctx) noexcept;

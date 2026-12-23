@@ -165,6 +165,10 @@ public:
 		size.ws_row = rows;
 		if (::openpty(&_master, &_slave, nullptr, nullptr, &size) != 0)
 			return;
+		// NO CHILD HOLDS THE MASTER, or the close in the destructor frees nobody
+		// (#443): a command killed with output queued waits, dying, for its slave
+		// to drain, and its own inherited copy of the master kept the pty open.
+		::fcntl(_master, F_SETFD, FD_CLOEXEC);
 		const std::string home_path = home.path();
 		_child = ::fork();
 		if (_child == 0) {

@@ -311,7 +311,7 @@ TEST_F(BuiltinRegistryTest, HelpForASpeclessBuiltinWritesItsRegistrySynopsis) {
 	EXPECT_EQ(capture("help command"),
 	          "usage: command [-p] [-v|-V] command_name [argument...]\n");
 	EXPECT_EQ(capture("help help"), "usage: help [name...]\n");
-	EXPECT_EQ(capture("help leshper"), "usage: leshper accept-line|reset-prompt|import atuin|zoxide [path]|lua check [file]|lua reload\n");
+	EXPECT_EQ(capture("help leshper"), "usage: leshper accept-line|reset-prompt|import atuin|zoxide [path]|lua check [file]|lua reload|lua types [--luarc]\n");
 }
 
 // --- `leshper` with no line editor (#186 step 2) ------------------------------

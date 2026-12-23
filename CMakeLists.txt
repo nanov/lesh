@@ -271,6 +271,7 @@ add_library(lesh_substrate STATIC
 	src/substrate/collate.h
 	src/substrate/file_palette.cpp
 	src/substrate/file_palette.h
+	src/substrate/environ.h
 	src/substrate/file_watch.cpp
 	src/substrate/file_watch.h
 	src/substrate/fork_guard.h
@@ -414,6 +415,8 @@ add_library(lesh_runtime STATIC
 	src/runtime/builtin_printf.cpp
 	src/runtime/builtin_sound.cpp
 	src/runtime/builtin_functions.cpp
+	src/runtime/math_functions.cpp
+	src/runtime/named_directories.cpp
 	src/runtime/builtin_typeset.cpp
 	src/runtime/builtins.cpp
 	src/runtime/builtins.h
@@ -682,6 +685,16 @@ add_custom_command(
 	DEPENDS lesh_embed_bytecode "${PROJECT_SOURCE_DIR}/src/lua/prelude.lua"
 	COMMENT "Compiling the Lua prelude to bytecode"
 	VERBATIM)
+# `src/lua/types.lua` (#287), what `leshper lua types` writes, embedded as text:
+# const pages nothing reads until that command runs.
+add_custom_command(
+	OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated/lua/types.cpp"
+	COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/generated/lua"
+	COMMAND lesh_embed_bytecode --types "${PROJECT_SOURCE_DIR}/src/lua/types.lua"
+		"${CMAKE_CURRENT_BINARY_DIR}/generated/lua/types.cpp"
+	DEPENDS lesh_embed_bytecode "${PROJECT_SOURCE_DIR}/src/lua/types.lua"
+	COMMENT "Embedding the Lua API's types"
+	VERBATIM)
 add_library(lesh_lua STATIC
 	src/lua/api.cpp
 	src/lua/api.h
@@ -716,6 +729,9 @@ add_library(lesh_lua STATIC
 	src/lua/protected.cpp
 	src/lua/protected.h
 	"${CMAKE_CURRENT_BINARY_DIR}/generated/lua/prelude.cpp"
+	src/lua/types.h
+	src/lua/types.lua
+	"${CMAKE_CURRENT_BINARY_DIR}/generated/lua/types.cpp"
 	src/lua/run.cpp
 	src/lua/run.h
 	src/lua/sound.cpp
@@ -801,6 +817,8 @@ add_library(lesh_ui STATIC
 	src/ui/loop.cpp
 	src/ui/lua_check.cpp
 	src/ui/lua_check.h
+	src/ui/lua_types.cpp
+	src/ui/lua_types.h
 	src/ui/lua_complete_verbs.h
 	src/ui/lua_host.cpp
 	src/ui/loop.h
@@ -942,6 +960,13 @@ if(APPLE)
 		"LINKER:-exported_symbols_list,${CMAKE_CURRENT_SOURCE_DIR}/src/lesh.exports")
 	set_property(TARGET lesh APPEND PROPERTY LINK_DEPENDS
 		"${CMAKE_CURRENT_SOURCE_DIR}/src/lesh.exports")
+	# THE FUNCTIONS A SCRIPT RUNS, SIDE BY SIDE (#435): a page of code first
+	# touched is a page fault, and by source file they are spread over sixty
+	# pages. tools/order_file.py writes the list; a stale name is ignored.
+	target_link_options(lesh PRIVATE
+		"$<$<CONFIG:Release>:LINKER:-order_file,${CMAKE_CURRENT_SOURCE_DIR}/src/lesh.order>")
+	set_property(TARGET lesh APPEND PROPERTY LINK_DEPENDS
+		"${CMAKE_CURRENT_SOURCE_DIR}/src/lesh.order")
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 	target_link_options(lesh PRIVATE "LINKER:--exclude-libs,ALL")
 endif()
@@ -954,6 +979,16 @@ endif()
 # left for libc++abi either. The release binary links only libSystem.
 target_link_options(lesh PRIVATE $<$<NOT:$<CONFIG:Debug>>:-nostdlib++;-Wno-unused-command-line-argument>)
 target_sources(lesh PRIVATE $<$<NOT:$<CONFIG:Debug>>:src/flatbuffers_operators.cpp>)
+# LIBSYSTEM BOUND ON FIRST CALL (#435, ADR-0019 "Lazy libSystem"): dyld binds
+# every import at launch, called or not, and that was half of `lesh -c true`.
+# Release only, as Debug's sanitizers interpose the binds. Never LTO: the file
+# is assembly that defines libc's names. lesh_tests carries it too, so the
+# release test run covers it.
+set_source_files_properties(src/lazy_libsystem.c PROPERTIES
+	COMPILE_OPTIONS "-fno-lto;-fno-builtin;-fno-stack-protector")
+if(APPLE)
+	target_sources(lesh PRIVATE $<$<CONFIG:Release>:src/lazy_libsystem.c>)
+endif()
 # `lesh --version` says which build this is.
 target_compile_definitions(lesh PRIVATE LESH_BUILD_TYPE="${CMAKE_BUILD_TYPE}")
 
@@ -996,6 +1031,7 @@ add_executable(lesh_tests
 	tests/unit/lua_term_tests.cpp
 	tests/unit/lua_keys_tests.cpp
 	tests/unit/lua_lazy_tests.cpp
+	tests/unit/lua_types_tests.cpp
 	tests/unit/lua_safety_tests.cpp
 	tests/unit/lua_reload_tests.cpp
 	tests/unit/lua_async_tests.cpp
@@ -1013,6 +1049,7 @@ add_executable(lesh_tests
 	tests/unit/leshnici_git_tests.cpp
 	tests/unit/leshnici_git_cache_tests.cpp
 	tests/unit/leshtl_tests.cpp
+	tests/unit/lazy_libsystem_tests.cpp
 	tests/unit/banner_tests.cpp
 	tests/unit/ui_prompt_tests.cpp
 	tests/unit/ui_prompt_zsh_tests.cpp
@@ -1093,6 +1130,10 @@ add_executable(lesh_tests
 # `gtest`, not `gtest_main`: tests/unit/test_main.cpp is gtest_main plus the
 # listener that fails a case which leaves the working directory moved (#257).
 target_link_libraries(lesh_tests PRIVATE lesh_leshnici gtest)
+if(APPLE)
+	target_sources(lesh_tests PRIVATE $<$<CONFIG:Release>:src/lazy_libsystem.c>)
+	target_compile_definitions(lesh_tests PRIVATE $<$<CONFIG:Release>:LESH_LAZY_TABLE>)
+endif()
 # The Lua headers, for LuaUnwind (#361): its cases are lua_CFunctions of their own.
 target_link_libraries(lesh_tests PRIVATE lesh_luajit)
 # The grapheme tests read the vendored UCD conformance file rather than a
@@ -1112,6 +1153,10 @@ target_compile_definitions(lesh_tests PRIVATE
 # them with the sqlite3 CLI and committed, so the tests need no sqlite3.
 target_compile_definitions(lesh_tests PRIVATE
 	LESH_FIXTURE_DIR="${PROJECT_SOURCE_DIR}/tests/fixtures")
+# `LuaTypes` reads the C bindings' argument counts from their source (#287): a
+# lua_CFunction does not say how many it takes.
+target_compile_definitions(lesh_tests PRIVATE
+	LESH_LUA_SOURCE_DIR="${PROJECT_SOURCE_DIR}/src/lua")
 # The variable table's index against ankerl::unordered_dense (#350 stage 2).
 # ankerl is a test-time comparator under tests/third_party/, SYSTEM so its
 # warnings are not ours; nothing in src/ sees it. Release numbers only.

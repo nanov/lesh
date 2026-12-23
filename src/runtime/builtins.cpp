@@ -348,8 +348,8 @@ bool search_cdpath(const shell_state& state, std::string_view operand,
 }
 
 // zsh's cdablevars: `cd name/rest`, when `name/rest` is no directory here,
-// is `cd $name/rest` - a variable whose value is an absolute path, which is
-// what zsh's getnameddir accepts. True when it rewrote `curpath`.
+// is `cd $name/rest` - a named directory (#444), or a variable whose value is
+// an absolute path, which is what zsh's getnameddir accepts. True when it rewrote `curpath`.
 [[gnu::noinline]] bool cdable_variable(const shell_state& state, std::string_view operand,
                                        tl::string& curpath) {
 	struct stat info{};
@@ -358,7 +358,7 @@ bool search_cdpath(const shell_state& state, std::string_view operand,
 	const size_t slash = operand.find('/');
 	const std::string_view name = operand.substr(0, slash);
 	std::string_view value;
-	if (!is_name(name) || !state.lookup(name, value) || value.empty() || value[0] != '/')
+	if (!state.named_directory_of(name, value))
 		return false;
 	tl::string rewritten{value};
 	if (slash != std::string_view::npos)
@@ -1152,12 +1152,14 @@ builtin_result moved_directory(shell_state& state) {
 
 // One stack entry as `dirs` writes it: under $HOME as `~/...` unless `full`.
 void put_directory(output_sink& out, std::string_view dir, const shell_state& state, bool full) {
-	const std::string_view home = state.home_directory();
-	if (!full && home.size() > 1 && dir.starts_with(home) &&
-	    (dir.size() == home.size() || dir[home.size()] == '/')) {
-		out.put('~');
-		out.put(dir.substr(home.size()));
-		return;
+	if (!full) {
+		const directory_base base = state.directory_base_of(dir, state.home_directory());
+		if (under_directory(dir, base.path)) {
+			out.put('~');
+			out.put(base.name);
+			out.put(dir.substr(base.path.size()));
+			return;
+		}
 	}
 	out.put(dir);
 }
@@ -1819,7 +1821,8 @@ constexpr auto kSet = args::spec<set_scan>(
 // no byte needs it, single quotes otherwise - where dash quotes every value.
 void print_variables(const shell_state& state) {
 	const auto plain = [](unsigned char c) {
-		return std::isalnum(c) || c == '_' || c == '/' || c == '.' || c == ',' ||
+		return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+		       c == '_' || c == '/' || c == '.' || c == ',' ||
 		       c == ':' || c == '@' || c == '%' || c == '+' || c == '-' || c == '=';
 	};
 	for (const auto& row : state.variables()) {
@@ -3753,16 +3756,46 @@ builtin_result leshper_lua_reload(shell_state& state, char** operands) {
 	return {status};
 }
 
+// `leshper lua types [--luarc]` (#287): installs the definitions an editor's Lua
+// language server reads. In a script too, as a check runs in one.
+builtin_result leshper_lua_types(shell_state& state, char** operands) {
+	bool luarc = false;
+	for (char** at = operands + 1; *at != nullptr; ++at) {
+		if (std::string_view{*at} != "--luarc") {
+			report("leshper: lua types: %s: %s", *at,
+			       (*at)[0] == '-' ? "no such option" : "too many operands");
+			return {2};
+		}
+		luarc = true;
+	}
+	lua_console* const lua = state.lua();
+	if (lua == nullptr) {
+		report("leshper: lua types: no Lua in this shell");
+		return operational_failure();
+	}
+	tl::small_string out;
+	tl::small_string error;
+	const int status = lua->types(luarc, out, error);
+	std::fwrite(out.data(), 1, out.size(), stdout);
+	if (status != 0) {
+		report("leshper: lua types: %s", error.c_str());
+		return operational_failure();
+	}
+	return {0};
+}
+
 // `leshper lua check [FILE]` (#277). Not an editor verb either: a check builds
 // its own scratch world and applies nothing, so it runs in a script too. The
 // report goes to standard output; the status is the check's.
 builtin_result leshper_lua(shell_state& state, char** operands) {
 	if (operands[0] == nullptr) {
-		report("leshper: lua: missing verb (check or reload)");
+		report("leshper: lua: missing verb (check, reload or types)");
 		return {2};
 	}
 	if (std::string_view{operands[0]} == "reload")
 		return leshper_lua_reload(state, operands);
+	if (std::string_view{operands[0]} == "types")
+		return leshper_lua_types(state, operands);
 	if (std::string_view{operands[0]} != "check") {
 		report("leshper: lua: %s: no such verb", operands[0]);
 		return {2};
@@ -4312,6 +4345,9 @@ builtin_result builtin_return(shell_state& state, char** argv) {
 			return {zsh_status_operand(state, argv[operand]), control_flow::return_from};
 		return {report_bad_number("return", argv[operand], parsed.status)};
 	}
+	// zsh evaluates the operand, so it is a math function's answer (#444).
+	if ((state.recorded_mode() & arith_calls) != 0) [[unlikely]]
+		note_math_value(parsed.value);
 	return {static_cast<int>(parsed.value), control_flow::return_from};
 }
 
@@ -4352,7 +4388,8 @@ constexpr entry kBuiltins[] = {
 	{"readonly", builtin_readonly, kDeclaration.view()},
 	{"test", builtin_test}, {"[", builtin_test},
 	{"help", builtin_help},
-	{"hash", utility::hash}, {"type", utility::type},
+	{"hash", utility::hash}, {"unhash", builtin_unhash},
+	{"type", utility::type},
 	{"ulimit", utility::ulimit}, {"umask", utility::umask},
 	{"print", builtin_print}, {"printf", builtin_printf},
 	{"typeset", builtin_typeset}, {"declare", builtin_typeset},
@@ -4599,12 +4636,15 @@ static_assert(index_finds_every_name(), "the name index lost a kBuiltinRegistry 
 // stays in every preset; bash has it.
 constexpr const builtin_descriptor* kUnfunction = find_core("unfunction");
 static_assert(kUnfunction != nullptr);
+// zsh's `unhash` (#444) likewise: neither dash nor bash has it.
+constexpr const builtin_descriptor* kUnhash = find_core("unhash");
+static_assert(kUnhash != nullptr);
 
-// find_core as `state`'s preset sees the table. One compare on a found row.
+// find_core as `state`'s preset sees the table. Two compares on a found row.
 [[nodiscard]] const builtin_descriptor* find_core(const shell_state& state,
                                                   std::string_view name) noexcept {
 	const builtin_descriptor* core = find_core(name);
-	if (core == kUnfunction) [[unlikely]] {
+	if (core == kUnfunction || core == kUnhash) [[unlikely]] {
 		const emulation shell = state.current_emulation().shell;
 		if (shell == emulation::sh || shell == emulation::bash)
 			return nullptr;

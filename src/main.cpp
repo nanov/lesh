@@ -43,6 +43,7 @@ x .d88"               z`    ^%    .uef^"
 #include "runtime/script_host.h"
 #include "runtime/shell_state.h"
 #include "sound/engine.h"
+#include "substrate/environ.h"
 #include "substrate/fork_guard.h"
 #include "substrate/log.h"
 #include "substrate/unwind_canary.h"
@@ -51,8 +52,6 @@ x .d88"               z`    ^%    .uef^"
 #include "ui/history/import.h"
 #include "ui/lua_check.h"
 #include "ui/session.h"
-
-extern char** environ;
 
 namespace {
 
@@ -373,7 +372,7 @@ bool fresh_accepts(char** argv) {
 	lesh::forget_forked_child();
 	lesh::unwind_canary::reset_to_fresh_image();
 	lesh::runtime::reset_process_for_fresh_image();
-	environ = envp;
+	lesh::process_environ() = envp;
 	const int status = start_shell(count_of(argv), argv, own_path);
 	std::fflush(nullptr);
 	_exit(status);

@@ -4,12 +4,7 @@
 extern "C" {
 #endif
 
-typedef void* (*lesh_dlsym_fn)(void*, const char*);
-
-/* dlsym itself, found by walking libSystem's export trie; NULL on failure. */
-lesh_dlsym_fn lesh_find_dlsym(void);
-
-/* dlsym(RTLD_DEFAULT, name) through the cached finder; NULL if unavailable. */
+/* dlsym(RTLD_DEFAULT, name); NULL if there is none. */
 void* lesh_lazy_symbol(const char* name);
 
 #ifdef __cplusplus

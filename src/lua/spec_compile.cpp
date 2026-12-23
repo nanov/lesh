@@ -6,6 +6,7 @@ extern "C" {
 }
 
 #include <cstdint>
+#include <iterator>
 #include <utility>
 
 namespace lesh::lua {
@@ -722,6 +723,10 @@ tl::unique<spec::command_spec> compile_spec(lua_State* L, int index, std::string
 	if (!ok)
 		return nullptr;
 	return b.finish();
+}
+
+std::string_view source_name(std::size_t index) noexcept {
+	return index < std::size(kSourceWords) ? kSourceWords[index].name : std::string_view{};
 }
 
 } // namespace lesh::lua

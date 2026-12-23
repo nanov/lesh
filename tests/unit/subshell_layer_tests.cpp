@@ -736,6 +736,56 @@ TEST_F(SubshellLayerEquivalence, StateComesBack) {
 	          "2 / t 1\n1 3 p unset unset\nhome\n");
 }
 
+// #444: named directories, also where the outer shell had none, where a nested
+// body changes them again, and where the body forks half way.
+TEST_F(SubshellLayerEquivalence, NamedDirectoriesComeBack) {
+	EXPECT_EQ(run("x=$(hash -d a=/x; echo ~a); echo \"$x [$(hash -d)]\"\n"
+	              "hash -d a=/1\n"
+	              "x=$(hash -d a=/2 b=/3; y=$(unhash -d a; hash -d); echo \"$y\" ~a ~b); echo \"$x\"\n"
+	              "x=$(hash -rd; hash -d c=/c; /bin/echo ~c; hash -d); echo \"$x\"\n"
+	              "x=$(hash -d a=/4; exit 3); echo $? ~a\n"
+	              "hash -d; (unhash -d a; hash -d); hash -d\n")
+	              .out,
+	          "/x []\nb=/3 /2 /3\n/c\nc=/c\n3 /1\na=/1\na=/1\n");
+}
+
+// #444: math functions, and a call of one is an effect every lane contains:
+// the no-fork lanes for a pure builtin, a here-string and an external included.
+TEST_F(SubshellLayerEquivalence, MathFunctionsAndTheirEffectsStayInside) {
+	EXPECT_EQ(run("functions -M f; f() { ((y++)); }; y=1\n"
+	              "x=$(echo $((f()))); echo $x $y\n"
+	              "x=$(printf %d 'f()'); echo $x $y\n"
+	              "x=$(printf %d 'y=9'); echo $x $y\n"
+	              "x=$(/bin/echo $((f()))); echo $x $y\n"
+	              "x=$(cat <<<$((f()))); echo $x $y\n"
+	              "x=$(echo $((f())); /bin/echo $((f()))); echo $x $y\n"
+	              "a=(p q r); x=$(echo ${a[f()]} ${a:$((f()))}); echo $x $y\n"
+	              "x=$(functions -M g; functions +M f; functions -M; echo $((f())) ) 2>&1; echo $x\n"
+	              "functions -M; x=$(functions +M f); echo $((f())) $y\n"
+	              "functions +M f; x=$(functions -M f; echo $((f()))); echo $x $y; functions -M\n")
+	              .out,
+	          "1 1\n1 1\n9 1\n1 1\n1 1\n1\n2 1\np r 1\nscript.sh:1: unknown function: f\n"
+	          "functions -M g\nfunctions -M f\n1 2\n2 2\n");
+}
+
+TEST_F(SubshellLayerEquivalence, AnExitInsideAMathFunctionIsTheBodys) {
+	EXPECT_EQ(run("functions -M f; f() { exit 4; }\n"
+	              "x=$(echo a; echo $((f())); echo b); echo \"$x $?\"\n"
+	              "x=$(eval 'echo $((f()))'; echo b); echo \"$x $?\"\n"
+	              "x=$(exit 5); echo $?; (exit 6); echo $?\n"
+	              "(echo $((f())); echo no); echo $?\n")
+	              .out,
+	          "a 4\n 4\n5\n6\n4\n");
+}
+
+#if !defined(__has_feature) || !__has_feature(address_sanitizer)
+// Not under ASan, whose frames make 256 nested calls more than a stack holds.
+TEST_F(SubshellLayerEquivalence, AMathFunctionThatCallsItselfStops) {
+	EXPECT_EQ(run("functions -M f; f() { (( f() )); }; echo $((f())); echo $?\n").out,
+	          "f: math recursion limit exceeded:  f() \n0\n0\n");
+}
+#endif
+
 TEST_F(SubshellLayerEquivalence, StatusExitAndErrexit) {
 	EXPECT_EQ(run("x=$(echo a; exit 3; echo b); echo \"[$x] $?\"\n"
 	              "x=$(exit 300); echo $?\n"

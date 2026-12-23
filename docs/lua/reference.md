@@ -32,14 +32,13 @@ digits and underscores.
 [#261]: https://github.com/nanov/lesh/issues/261
 [#262]: https://github.com/nanov/lesh/issues/262
 [#277]: https://github.com/nanov/lesh/issues/277
-[#308]: https://github.com/nanov/lesh/issues/308
 
 ## `lesh` (root)
 
 | Name | Signature | Cost | Errors | Status |
 |---|---|---|---|---|
 | `lesh.cmd` | `lesh.cmd(source) -> status` | command | raises on a non-string `source`, and inside a prompt module. A failing command is not an error: its status is returned and set as `$?`. Counts against the 500-deep nesting limit `eval` and `.` share. | available |
-| `lesh.version` | `{ lesh = string, luajit = string, api = integer }` | config | none | available (`api = 2` since #276, `3` since #259, `4` since #260, `5` since #261, `6` since #262, `7` and `8` since #277) |
+| `lesh.version` | `{ lesh = string, luajit = string, api = integer }` | config | none | available (`api = 2` since #276, `3` since #259, `4` since #260, `5` since #261, `6` since #262, `7` and `8` since #277, `9` since #316) |
 | `lesh.run` | `lesh.run(argv[, opts]) -> result` or `nil, err` | config waits; from a key binding it suspends the binding and the line stays live | raises for a non-list `argv`, an empty one, a non-string element, or an option of the wrong type; an unknown option warns with did-you-mean. `nil, err` only when the program could not start. A non-zero exit is a result with `ok = false`. | available |
 | `lesh.lazy` | `lesh.lazy{ module = name, keys = {...}, commands = {...}, events = {...} }` | config; each trigger costs what one binding, builtin or hook of its kind costs until it fires | raises on a bad spec (no trigger, a bad key, an unknown event with did-you-mean, a core builtin's name as a command), or when called after config time; an unknown field warns | available |
 | `lesh.reload` | `lesh.reload() -> true` or `nil, err` | config | `nil, err` (`"init.lua:12: msg"`) when the file raised or is missing; every table is then as it was before the reload. Raises while a config is loading, in a prompt module and in a reactor. | available |
@@ -1321,7 +1320,7 @@ computed. The decoder delivers no `super` and no `f13` and up, so a key with
 ```lua
 local K, A = lesh.keys, lesh.actions
 lesh.keymap.set("emacs", K(K.ctrl, K.g), A.kill_line)
-lesh.keymap.set("emacs", A.edit_in_editor, K(K.ctrl, K.x), K(K.ctrl, K.e))
+lesh.keymap.set("emacs", A.edit_command_line, K(K.ctrl, K.x), K(K.ctrl, K.e))
 ```
 
 - `K(...)` ORs its arguments, so modifier order does not matter and repeating a
@@ -1404,7 +1403,7 @@ suspends; using it later raises.
 | `byte` | `buf:byte(i) -> integer` or `nil` | key, no allocation | as above | available |
 | `has_prefix` | `buf:has_prefix(s) -> boolean` | key, no allocation | as above | available |
 | `text` | `buf:text() -> string` | key, **copies the whole buffer** into a Lua string | as above | available |
-| `sub` | `buf:sub(i, j) -> string` | key, **copies bytes `i..j`** | as above | available |
+| `sub` | `buf:sub(i[, j]) -> string` | key, **copies bytes `i..j`**, to the end without `j` | as above | available |
 | `insert` | `buf:insert(s)` at the cursor | key, staged | raises for a non-string | available |
 | `replace` | `buf:replace(i, j, s)` | key, staged | as above | available |
 | `set` | `buf:set(s)` | key, staged | as above | available |
@@ -2010,7 +2009,7 @@ shell code, pass `{ "sh", "-c", code }` and accept what that means.
 |---|---|---|---|---|
 | `reactor` | `lesh.reactor{ name, events = { "buffer_changed", ... }, run = function(req)[, priority = n] } -> handle` or `nil, err` | config to register; `run` is key, on the reactor's own fiber | raises for a bad name, an unknown or empty event list, a non-function `run`, or a `priority` that is not an integer; an unknown field warns; `nil, "no line editor"` without one | available; `priority` since #424 |
 | `now` | `lesh.now() -> ms`, the monotonic clock in milliseconds | none; allocates nothing, usable in a reactor | none | available (#424) |
-| `complete.provider` | `lesh.complete.provider(name, fn(req))` | config to register; `fn` is key | raises for a bad name | [#308]: the C door it opens for Lua is not designed yet. The completion settings share the table; see [`lesh.complete`](#leshcomplete--completion-settings) |
+| `complete.provider` | `lesh.complete.provider(name, fn(ctx) or spec) -> handle` or `nil, err` | config to register; `fn` runs at Tab | raises for a bad name | available; see [Providers](#providers) |
 
 The events are `buffer_changed`, `cursor_moved` and `selection_changed`.
 A reactor that asked to run again (`req:again`, `handle:wake()`) also gets
@@ -2131,7 +2130,7 @@ loops.
 | `keymap_bind` | `lesh.api.keymap_bind({ map, action, n, key1, ..., keyn, ... }, file, line) -> failed[, failures]`, action 0 unbinds | config, one crossing | raises for a malformed list before the crossing; per entry `"inval"` (a key that cannot be bound) or `"notfound"` | available |
 | `action_register` | `lesh.api.action_register(name, fn, file, line, label) -> id` | config | raises for a bad name | available |
 | `style_check` | `lesh.api.style_check({ [slot] = style, ... }) -> nil` or the first bad slot | config | raises for a non-table | available |
-| `keyboard_protocol` | `lesh.api.keyboard_protocol() -> "kitty"` or `"legacy"` | config | none | available |
+| `keyboard_protocol` | `lesh.api.keyboard_protocol() -> "kitty"`, `"legacy"` or `"unknown"` | config | none | available |
 | `run` | `lesh.api.run(argv, opts)`, what `lesh.run` calls after checking | as `lesh.run` | none of its own | available |
 | `timer_start`, `timer_stop` | `lesh.api.timer_start(ms, fn, file, line) -> id` or `nil, err`; `lesh.api.timer_stop(id)` | as `lesh.timer` | none of their own | available |
 | `sleep`, `async`, `jit` | `lesh.sleep`, `lesh.async` and `lesh.jit` themselves | as those | as those | available |
@@ -2139,13 +2138,12 @@ loops.
 | `keymap_list` | `lesh.api.keymap_list(map_id) -> { { key, action, file, line }, ... }` or `nil, "notfound"` | config | raises for a non-number | available |
 | `action_origin` | `lesh.api.action_origin(name) -> file, line`, nothing for an action Lua did not register | config | raises for a non-string | available |
 | `hook_list` | `lesh.api.hook_list()`, what `lesh.hooks.list` returns | config | none | available |
-| `builtin_register`, `reactor_register` | `lesh.api.builtin_register(name, fn, file, line, spec, usage, flags) -> generation` or `nil, "refused"` (`spec` a table or nil, `flags` 1 for `help = false`); `lesh.api.reactor_register(...) -> generation` or `nil, err` | config | as `lesh.builtin`, `lesh.reactor` | available |
+| `builtin_register`, `reactor_register` | `lesh.api.builtin_register(name, fn, file, line, spec, usage, flags) -> generation` or `nil, "refused"` (`spec` a table or nil, `flags` 1 for `help = false`); `lesh.api.reactor_register(name, mask, fn, file, line, style_parts, priority) -> generation` or `nil, err`, `mask` a bitwise or of `LESH_EVENT_*` | config | as `lesh.builtin`, `lesh.reactor` | available |
 | `reactor_wake`, `now` | `lesh.api.reactor_wake(name, generation) -> true` or `nil, "notfound"`, what a reactor handle's `:wake` calls; `lesh.api.now`, which is `lesh.now` | config | `reactor_wake` raises for a wrong argument type | available (#424) |
-| `handle_close`, `handle_alive` | `lesh.api.handle_close(kind, key, generation) -> true` or `nil, "notfound"`; `lesh.api.handle_alive(kind, key, generation) -> boolean`. `kind` is 1 a hook, 2 a timer (`key` the id, no generation), 3 a builtin, 4 a reactor (`key` the name). What every handle's `:close` and `:alive` call. | config | `handle_close` raises for an unknown kind or a wrong key type; `handle_alive` never raises | available |
+| `handle_close`, `handle_alive` | `lesh.api.handle_close(kind, key, generation) -> true` or `nil, "notfound"`; `lesh.api.handle_alive(kind, key, generation) -> boolean`. `kind` is 1 a hook, 2 a timer (`key` the id, no generation), 3 a builtin, 4 a reactor, 5 a completion provider (`key` the name). What every handle's `:close` and `:alive` call. | config | `handle_close` raises for an unknown kind or a wrong key type; `handle_alive` never raises | available |
 | `builtin_spec` | `lesh.api.builtin_spec(name, spec, usage, flags, file, line)`: the spec of a command a `lesh.lazy` line declared (#422); `flags` 1 for `help = false`, 2 for a lazy line's | config | raises for a bad name or a non-table spec | available |
 | `lazy_register` | `lesh.api.lazy_register(module, flat_keys, commands, event_ids, file, line) -> nil` or the refused command name, what `lesh.lazy` calls after checking | config | raises for a non-table list | available |
 | `config_time` | `lesh.api.config_time() -> boolean`, whether a config is loading | config | none | available |
-| `reactor_register` | `lesh.api.reactor_register(name, mask, fn, file, line) -> true` or `nil, err`, `mask` a bitwise or of `LESH_EVENT_*` | config | none of its own | available |
 
 Offsets are 0-based bytes, as in the ABI. Out-parameters become return values:
 `lesh.api.buffer_length(editor)` returns the length. A batch verb's per-entry
@@ -2165,6 +2163,7 @@ into the entry that keeps it. Interpreted, as every chunk lesh loads is, this me
 |---|---|---|---|---|
 | `leshper lua check` | `leshper lua check [file]` | runs once | Prints counts and warnings, applies nothing, runs no `lesh.cmd`. Exit 0 when clean, 1 with warnings, 2 on an error. | available |
 | `leshper lua reload` | `leshper lua reload` | runs once | `lesh.reload()` from the shell. Prints nothing on success; warnings and the error go to stderr as at startup. Exit 0 reloaded, 1 reloaded with warnings, 2 not reloaded: the file raised (nothing it wrote stays), there is no init.lua, a config is loading, or the shell has no session config (a script, `lesh -c`). | available |
+| `leshper lua types` | `leshper lua types [--luarc]` | runs once | Writes the API's definitions for lua-language-server and prints a line per file. `--luarc` also writes `.luarc.json` beside init.lua unless there is one. Exit 0 when the files are in place, 1 when one could not be written. See [Editor support](README.md#editor-support). | available |
 
 `leshper lua check` runs init.lua (or `file`) for real, against a scratch shell,
 editor and prompt engine built the way a new interactive shell builds them, and

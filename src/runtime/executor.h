@@ -607,6 +607,9 @@ private:
 	// `_functions` Array names, in order, with `args`. `$?` is left as it was.
 	bool run_hook(shell_state::hook_function which,
 	              std::span<const std::string_view> args) override;
+	// `name(args)` in arithmetic (#444).
+	math_call_end run_math_function(const math_function& f,
+	                                std::span<const tl::small_string> args) override;
 	// PROMPT_SUBST and %j (#370), for `runtime/prompt_escapes.cpp`.
 	bool substitute_prompt(std::string_view text, lesh::tl::string& out) override;
 	[[nodiscard]] std::size_t live_jobs() const override;
@@ -1655,6 +1658,11 @@ private:
 	// Set with `_exit_requested` by the `exit` builtin itself, so an always
 	// block can tell an exit from an error (run_try_always).
 	bool _exit_called = false;
+	// The status an `exit` or errexit inside a math function (#444) leaves
+	// with, or -1. The command whose word made the call fails after it, and
+	// that failure must not replace the status nor become an abort an `eval`
+	// contains. Read only where `_exit_requested` is already set.
+	int _exit_from_math = -1;
 	// The argv[0] the external command this simple command runs is exec'd
 	// under, or null for its own: zsh's `-` precommand modifier. Set by
 	// take_command_prefix, which every simple command passes through.

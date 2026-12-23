@@ -1,0 +1,432 @@
+// zsh's named directories (#444): the table, `hash -d` and `unhash`. What reads
+// the table is where a tilde is expanded or a path shortened; see
+// shell_state::home_directory_of and directory_base_of.
+
+#include "runtime/builtins.h"
+#include "runtime/command_hash.h"
+#include "runtime/diagnostic.h"
+#include "runtime/output_sink.h"
+#include "runtime/pattern.h"
+#include "runtime/shell_state.h"
+#include "runtime/zsh_tables.h"
+#include "substrate/char_utils.h"
+
+#include <algorithm>
+#include <cstdarg>
+#include <cstdio>
+#include <string_view>
+
+namespace lesh::runtime {
+
+// --- the table ----------------------------------------------------------------
+
+namespace {
+
+named_directory* position_of(zsh_tables& tables, std::string_view name) noexcept {
+	return std::lower_bound(tables.directories.begin(), tables.directories.end(), name,
+	                        [](const named_directory& d, std::string_view n) { return d.name.view() < n; });
+}
+
+named_directory* find_in(zsh_tables* tables, std::string_view name) noexcept {
+	if (tables == nullptr)
+		return nullptr;
+	named_directory* const at = position_of(*tables, name);
+	return at != tables->directories.end() && at->name.view() == name ? at : nullptr;
+}
+
+void put_in(zsh_tables& tables, std::string_view name, std::string_view path,
+            directory_source source) {
+	named_directory* const at = position_of(tables, name);
+	if (at != tables.directories.end() && at->name.view() == name) {
+		at->path.assign(path);
+		at->source = source;
+		return;
+	}
+	(void)tables.directories.insert(at, named_directory{name, path, source});
+}
+
+bool is_parameter_name(std::string_view text) noexcept {
+	if (text.empty() || !string_utils::is_valid_var_name_first_char(static_cast<unsigned char>(text[0])))
+		return false;
+	for (const char c : text)
+		if (!string_utils::is_valid_var_name_non_first_char(static_cast<unsigned char>(c)))
+			return false;
+	return true;
+}
+
+// zsh keeps a parameter's or a user's directory without its final slashes.
+std::string_view without_final_slashes(std::string_view path) noexcept {
+	size_t end = path.size();
+	while (end > 0 && path[end - 1] == '/')
+		--end;
+	return end == 0 ? path : path.substr(0, end);
+}
+
+} // namespace
+
+zsh_tables& shell_state::writable_zsh_tables() {
+	if (layer_depth() != 0) [[unlikely]] {
+		layer_frame& f = _layers.back();
+		if (!f.zsh_tables_saved) {
+			f.zsh = _zsh_tables == nullptr ? nullptr : new zsh_tables(*_zsh_tables);
+			f.zsh_tables_saved = true;
+		}
+	}
+	if (_zsh_tables == nullptr)
+		_zsh_tables = new zsh_tables;
+	return *_zsh_tables;
+}
+
+void shell_state::drop_zsh_tables(zsh_tables*& tables) noexcept {
+	delete tables;
+	tables = nullptr;
+}
+
+void shell_state::name_directory(std::string_view name, std::string_view path) {
+	put_in(writable_zsh_tables(), name, path, directory_source::given);
+}
+
+bool shell_state::unname_directory(std::string_view name) {
+	if (find_in(_zsh_tables, name) == nullptr)
+		return false;
+	zsh_tables& tables = writable_zsh_tables();
+	tables.directories.erase(find_in(&tables, name));
+	return true;
+}
+
+void shell_state::clear_named_directories() {
+	if (_zsh_tables != nullptr && !_zsh_tables->directories.empty())
+		writable_zsh_tables().directories.clear();
+}
+
+// zsh's test for a parameter that names a directory: a scalar whose value
+// begins with a slash.
+bool shell_state::absolute_parameter(std::string_view name, std::string_view& path) const {
+	parameter_value v;
+	if (!is_parameter_name(name) || !lookup_value(name, v) || v.is_array || v.scalar.empty() ||
+	    v.scalar[0] != '/')
+		return false;
+	path = v.scalar;
+	return true;
+}
+
+bool shell_state::named_directory_of(std::string_view name, std::string_view& path) const {
+	if (const named_directory* const d = find_in(_zsh_tables, name);
+	    d != nullptr && d->source == directory_source::given) {
+		path = d->path.view();
+		return true;
+	}
+	if (!absolute_parameter(name, path))
+		return false;
+	if (_interactive)
+		remember_directory(name, path, directory_source::parameter);
+	return true;
+}
+
+// A cache behind a const question: what the shell says of itself is the same.
+void shell_state::remember_directory(std::string_view name, std::string_view path,
+                                     directory_source source) const {
+	const named_directory* const d = find_in(_zsh_tables, name);
+	// A user's entry never replaces another (zsh's ND_USERNAME).
+	if (d != nullptr && (d->source == source || source == directory_source::user))
+		return;
+	put_in(const_cast<shell_state*>(this)->writable_zsh_tables(), name,
+	       without_final_slashes(path), source);
+}
+
+const tl::vector<named_directory>& shell_state::named_directories() const {
+	static const tl::vector<named_directory> kNone;
+	if (_zsh_tables == nullptr)
+		return kNone;
+	auto& all = _zsh_tables->directories;
+	if (std::none_of(all.begin(), all.end(), [](const named_directory& d) {
+		    return d.source == directory_source::parameter;
+	    }))
+		return all;
+	// A parameter's entry is what the parameter says now, and goes with it.
+	(void)const_cast<shell_state*>(this)->writable_zsh_tables();
+	for (named_directory* at = all.begin(); at != all.end();) {
+		std::string_view now;
+		if (at->source != directory_source::parameter) {
+			++at;
+		} else if (absolute_parameter(at->name.view(), now)) {
+			at->path.assign(without_final_slashes(now));
+			++at;
+		} else {
+			at = all.erase(at);
+		}
+	}
+	return all;
+}
+
+// zsh's finddir: of the directories `path` is under, the one whose name saves
+// the most characters. $HOME is the one with an empty name, and wins a tie.
+directory_base shell_state::named_base_of(std::string_view path, std::string_view home) const {
+	directory_base best{home, {}};
+	if (!has_zsh_tables_preset())
+		return best;
+	size_t saved = under_directory(path, home) ? home.size() : 0;
+	for (const named_directory& d : named_directories()) {
+		const std::string_view name = d.name.view();
+		const std::string_view dir = d.path.view();
+		if (dir.size() <= name.size() + saved || !under_directory(path, dir))
+			continue;
+		// zsh never writes ~PWD or ~OLDPWD.
+		if (d.source == directory_source::parameter && (name == "PWD" || name == "OLDPWD"))
+			continue;
+		saved = dir.size() - name.size();
+		best = {dir, name};
+	}
+	return best;
+}
+
+// --- hash -d and unhash ---------------------------------------------------------
+
+namespace {
+
+__attribute__((format(printf, 3, 4)))
+void complain(const shell_state& state, std::string_view who, const char* fmt, ...) {
+	std::va_list args;
+	va_start(args, fmt);
+	if (state.opts().on(zsh_opt::opt::zshdiagnostics))
+		write_zsh_prefix(stderr, who);
+	else {
+		write_diagnostic_prefix(stderr);
+		std::fprintf(stderr, "%.*s: ", static_cast<int>(who.size()), who.data());
+	}
+	std::vfprintf(stderr, fmt, args);
+	va_end(args);
+	std::fputc('\n', stderr);
+}
+
+constexpr builtin_result operational(int status) {
+	return {status, control_flow::normal, 1, failure_kind::operational};
+}
+
+// `name=dir`, or with `reusable` (-L) the `hash -d` line that makes it.
+void put_named(output_sink& out, const named_directory& d, bool reusable) {
+	if (reusable) {
+		out.put("hash -d ");
+		if (!d.name.empty() && d.name.view()[0] == '-')
+			out.put("-- ");
+	}
+	put_zsh_quoted(out, d.name.view());
+	out.put('=');
+	put_zsh_quoted(out, d.path.view());
+	out.put('\n');
+}
+
+// zsh's IUSER: what a user name may hold.
+bool is_user_name(std::string_view name) noexcept {
+	for (const char c : name) {
+		const auto b = static_cast<unsigned char>(c);
+		if (!(b >= 0x80 || (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') ||
+		      (b >= 'a' && b <= 'z') || b == '_' || b == '-' || b == '.'))
+			return false;
+	}
+	return true;
+}
+
+// zsh's `hash` is one of its magic-equals builtins: `hash -d src=~/src` has its
+// tilde expanded as an assignment's is, and lesh passes the operand as written.
+// Done here rather than where words are expanded, which would cost every
+// command, so a QUOTED tilde at the start is expanded too, unlike zsh's.
+tl::small_string expand_directory(const shell_state& state, std::string_view path) {
+	if (path.empty() || path[0] != '~')
+		return path;
+	const size_t end = std::min(path.find('/'), path.size());
+	std::string_view home = state.home_directory();
+	if (end > 1 && !state.home_directory_of(path.substr(1, end - 1), home))
+		return path;
+	tl::small_string out{home};
+	out.append(path.substr(end));
+	return out;
+}
+
+} // namespace
+
+bool hash_names_directories(const shell_state& state, char* const* argv) noexcept {
+	if (!state.has_zsh_tables_preset())
+		return false;
+	for (size_t i = 1; argv[i] != nullptr; ++i) {
+		const std::string_view word{argv[i]};
+		if (word.size() < 2 || word[0] != '-' || word == "--")
+			return false;
+		if (word.find('d') != std::string_view::npos)
+			return true;
+		// The word after it is `-p`'s pathname.
+		if (word.find('p') != std::string_view::npos)
+			return false;
+	}
+	return false;
+}
+
+builtin_result hash_directories(shell_state& state, char** argv) {
+	constexpr std::string_view who{"hash"};
+	bool reset = false, fill = false, reusable = false, match = false, verbose = false;
+	size_t i = 1;
+	for (; argv[i] != nullptr && argv[i][0] == '-' && argv[i][1] != '\0'; ++i) {
+		const std::string_view word{argv[i]};
+		if (word == "--") {
+			++i;
+			break;
+		}
+		for (const char c : word.substr(1)) {
+			switch (c) {
+				case 'd': break;
+				case 'r': reset = true; break;
+				case 'f': fill = true; break;
+				case 'L': reusable = true; break;
+				case 'm': match = true; break;
+				case 'v': verbose = true; break;
+				default:
+					complain(state, who, "bad option: -%c", c);
+					return operational(1);
+			}
+		}
+	}
+	char** const names = argv + i;
+	if (reset || fill) {
+		if (*names != nullptr) {
+			complain(state, who, "too many arguments");
+			return operational(1);
+		}
+		// `-f` names every user the password database lists, in zsh's
+		// interactive shell only; here a user is remembered when `~user` is read.
+		if (reset)
+			state.clear_named_directories();
+		return {0};
+	}
+	output_sink out{state.captured_output()};
+	if (*names == nullptr) {
+		for (const named_directory& d : state.named_directories())
+			put_named(out, d, reusable);
+		return {0};
+	}
+	int status = 0;
+	for (char** at = names; *at != nullptr; ++at) {
+		const std::string_view word{*at};
+		if (match) {
+			for (const named_directory& d : state.named_directories())
+				if (pattern_match(word, d.name.view()))
+					put_named(out, d, reusable);
+			continue;
+		}
+		const size_t equals = word.find('=');
+		const std::string_view name = word.substr(0, equals);
+		if (equals != std::string_view::npos) {
+			if (name.empty()) {
+				complain(state, who, "bad assignment");
+				return operational(1);
+			}
+			if (!is_user_name(name)) {
+				complain(state, who, "invalid character in directory name: %.*s",
+				         static_cast<int>(name.size()), name.data());
+				status = 1;
+				continue;
+			}
+			const tl::small_string path = expand_directory(state, word.substr(equals + 1));
+			state.name_directory(name, path.view());
+			if (verbose)
+				put_named(out, {name, path}, false);
+			continue;
+		}
+		const auto& all = state.named_directories();
+		const auto found = std::find_if(all.begin(), all.end(), [&](const named_directory& d) {
+			return d.name.view() == name;
+		});
+		if (found == all.end()) {
+			complain(state, who, "no such directory name: %s", *at);
+			status = 1;
+		} else if (verbose) {
+			put_named(out, *found, false);
+		}
+	}
+	return operational(status);
+}
+
+// zsh's `unhash [-adfm] name...`: takes entries out of the command hash, or
+// with -d the named directories, -f the functions, -a the aliases. With -m each
+// operand is a pattern, and it is an error when none matches anything.
+builtin_result builtin_unhash(shell_state& state, char** argv) {
+	constexpr std::string_view who{"unhash"};
+	char table = 'c';
+	bool match = false;
+	size_t i = 1;
+	for (; argv[i] != nullptr && argv[i][0] == '-' && argv[i][1] != '\0'; ++i) {
+		const std::string_view word{argv[i]};
+		if (word == "--") {
+			++i;
+			break;
+		}
+		for (const char c : word.substr(1)) {
+			switch (c) {
+				case 'a':
+				case 'd':
+				case 'f': table = c; break;
+				case 'm': match = true; break;
+				default:
+					complain(state, who, "bad option: -%c", c);
+					return operational(1);
+			}
+		}
+	}
+	if (argv[i] == nullptr) {
+		complain(state, who, "not enough arguments");
+		return operational(1);
+	}
+	const std::string_view path = state.search_path();
+	if (table == 'c')
+		state.note_command_hash_write();
+	const auto remove = [&](std::string_view name) {
+		switch (table) {
+			case 'a': return state.unset_alias(name);
+			case 'd': return state.unname_directory(name);
+			case 'f':
+				if (!state.has_function(name))
+					return false;
+				state.unset_function(name);
+				return true;
+			default: return state.commands().forget(name, path);
+		}
+	};
+	if (!match) {
+		int status = 0;
+		for (; argv[i] != nullptr; ++i) {
+			if (!remove(argv[i])) {
+				complain(state, who, "no such hash table element: %s", argv[i]);
+				status = 1;
+			}
+		}
+		return operational(status);
+	}
+	// The names first: removing one moves the table a walk would be over.
+	tl::vector<tl::small_string> names;
+	switch (table) {
+		case 'a':
+			for (const auto& row : state.aliases())
+				names.emplace_back(row.name);
+			break;
+		case 'd':
+			for (const named_directory& d : state.named_directories())
+				names.push_back(d.name);
+			break;
+		case 'f':
+			for (const std::string_view name : state.function_names())
+				names.emplace_back(name);
+			break;
+		default:
+			state.commands().for_each(path, [&](std::string_view name, const command_hash::entry&) {
+				names.emplace_back(name);
+			});
+			break;
+	}
+	bool any = false;
+	for (; argv[i] != nullptr; ++i)
+		for (const tl::small_string& name : names)
+			if (pattern_match(argv[i], name.view()))
+				any = remove(name.view()) || any;
+	return operational(any ? 0 : 1);
+}
+
+} // namespace lesh::runtime
