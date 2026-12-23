@@ -1078,7 +1078,7 @@ namespace {
 
 bool shell_completer::speaks_for(const completion_query& query,
                                  const token_under_cursor& found) const {
-	if (!_held.live || _held.depends_on_word || !query.automatic || found.in_text)
+	if (!_held.live || _held.depends_on_word || !query.follows || found.in_text)
 		return false;
 	const leshper::completion_settings& settings =
 		query.settings != nullptr ? *query.settings : kDefaultSettings;
@@ -1291,7 +1291,7 @@ void shell_completer::complete(const completion_query& query, completion_result&
 		(void)pass.match.positions(one.text, into.spans);
 		one.span_count = static_cast<std::uint16_t>(into.spans.size() - one.first_span);
 	}
-	if (query.automatic)
+	if (query.follows)
 		hold(query, word, pass.match, answered, sink ? &*sink : nullptr, into.replace_from);
 }
 

@@ -1330,6 +1330,11 @@ B6. **Popup as-you-type details.** *Recommend:*
     - *Backspace.* It opens a closed popup only right after an accept, or after
       the last letter left nothing to show. Whether the popup had been painted
       does not matter, so a loaded machine behaves the same.
+    - *Tab.* A Tab that inserts the common part opens this same popup on what is
+      left, with nothing selected (`lesh_pager_auto_ask`). It lives with `auto`
+      off too. Its keymap is there at once and does not wait for the paint,
+      because the user asked for this popup. So a second Tab moves in, however
+      fast it follows.
     - *Placement.* The popup keeps its side while it has room there. Its width
       counts the rows a letter took out.
 

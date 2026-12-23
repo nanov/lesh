@@ -561,6 +561,12 @@ struct pager_state {
 	// `pager_auto`, which lets every key but the ones that enter or close it
 	// through; entered, it holds `pager`, as a popup Tab opened does.
 	bool automatic = false;
+	// It is a KEY'S all the same (#457): Tab put in what the names have in common
+	// and opened it. So it lives with `auto` off, holds `pager_auto` from the
+	// start, and is asked about again as Tab asks.
+	bool by_key = false;
+	// Opened by this very event, whose edit is not the word moving on.
+	bool opening = false;
 
 	// An automatic popup whose word has moved on from its list, where the list
 	// could not follow at once (#457): it is the last word's until the pause ends
@@ -620,6 +626,8 @@ struct pager_state {
 		moved = false;
 		enter = complete_enter::moved;
 		automatic = false;
+		by_key = false;
+		opening = false;
 		stale = false;
 		held.clear();
 		rows.clear();

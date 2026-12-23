@@ -354,6 +354,128 @@ TEST_F(LeshperAutoPopup, AnAnswerHeldInMemoryIsAskedForInTheKeysTurn) {
 	EXPECT_EQ(s.keymaps.layers.size(), 1u);
 }
 
+// --- One Tab fills in and opens (#457) ---------------------------------------
+
+TEST_F(LeshperAutoPopup, OneTabFillsInTheCommonPartAndOpensOnNoRow) {
+	names.names = {"lesh", "leshper", "leshnici", "other"};
+	for (const bool automatic : {true, false}) {
+		for (const complete_menu menu : {complete_menu::select, complete_menu::cycle, complete_menu::list,
+		                                 complete_menu::popup}) {
+			for (const bool on_a_key : {false, true}) {
+				settings().auto_open = automatic;
+				settings().menu = menu;
+				press(U'\x05');
+				press(U'\x15');
+				type("cat le");
+				pause.reset();
+				press(on_a_key ? U'\x0b' : kTab);
+				ASSERT_EQ(line(), "cat lesh");
+				if (!automatic && !on_a_key && menu != complete_menu::popup) {
+					EXPECT_EQ(shown(), "closed") << "zsh's two steps";
+					EXPECT_EQ(s.keymaps.layers.size(), 1u);
+					continue;
+				}
+				EXPECT_EQ(shown(), "lesh leshper leshnici");
+				EXPECT_EQ(s.pager.menu, complete_menu::popup);
+				EXPECT_TRUE(s.pager.unselected);
+				EXPECT_EQ(s.pager.replace_to, s.cursor);
+				EXPECT_FALSE(pause.has_value());
+				// Its keys at once, painted or not: Tab was typed to have it.
+				EXPECT_EQ(top(), keymap_registry::pager_auto);
+				// Enter is the line's.
+				press(kEnter);
+				EXPECT_TRUE(accepted);
+				EXPECT_EQ(line(), "cat lesh");
+				EXPECT_EQ(shown(), "closed");
+				EXPECT_EQ(s.keymaps.layers.size(), 1u);
+				press(U'\x05');
+				press(U'\x15');
+				type("cat le");
+				press(on_a_key ? U'\x0b' : kTab);
+				// The second one moves in, and the third on.
+				press(kTab);
+				EXPECT_EQ(top(), keymap_registry::pager);
+				EXPECT_FALSE(s.pager.unselected);
+				EXPECT_EQ(s.pager.selected, 0u);
+				press(kTab);
+				EXPECT_EQ(s.pager.selected, 1u);
+				press(kEnter);
+				EXPECT_FALSE(accepted);
+				EXPECT_EQ(line(), "cat leshper ");
+				EXPECT_EQ(s.keymaps.layers.size(), 1u);
+			}
+		}
+	}
+}
+
+TEST_F(LeshperAutoPopup, ThePopupTabOpenedFollowsTheWordWithAutoOffToo) {
+	names.names = {"lesh", "leshper", "leshnici"};
+	settings().auto_open = false;
+	settings().menu = complete_menu::popup;
+	for (const bool follows : {true, false}) {
+		names.follows = follows;
+		press(U'\x05');
+		press(U'\x15');
+		type("cat le");
+		press(kTab);
+		ASSERT_EQ(shown(), "lesh leshper leshnici");
+		press(U'p');
+		EXPECT_EQ(pause.has_value(), !follows);
+		if (!follows) {
+			ASSERT_TRUE(rest());
+			EXPECT_FALSE(names.automatic) << "it is asked about as Tab asks";
+		}
+		EXPECT_EQ(shown(), "leshper");
+		EXPECT_EQ(top(), keymap_registry::pager_auto);
+		// Closed, it is over: with `auto` off nothing opens by itself.
+		press(U' ');
+		EXPECT_EQ(shown(), "closed");
+		EXPECT_EQ(s.keymaps.layers.size(), 1u);
+		press(U'l');
+		press(kBackspace);
+		EXPECT_FALSE(pause.has_value());
+	}
+}
+
+TEST_F(LeshperAutoPopup, EscapeDoesNotHoldATabBack) {
+	names.follows = true;
+	names.names = {"lesh", "leshper", "leshnici"};
+	type("cat les");
+	ASSERT_TRUE(rest());
+	press(kEsc);
+	press(kBackspace);
+	ASSERT_EQ(shown(), "closed");
+	press(kTab);
+	EXPECT_EQ(line(), "cat lesh");
+	EXPECT_EQ(shown(), "lesh leshper leshnici");
+	press(U'n');
+	EXPECT_EQ(shown(), "leshnici");
+	// And Escape closes this one for the word as well.
+	press(kEsc);
+	EXPECT_EQ(shown(), "closed");
+	press(U'i');
+	EXPECT_FALSE(pause.has_value());
+}
+
+// The two cases side by side: with nothing to fill in the popup opens as it
+// always has, on its first row unless `preselect` is off.
+TEST_F(LeshperAutoPopup, WithNothingToFillInOrOneNameLeftTabIsAsItWas) {
+	settings().auto_open = false;
+	settings().menu = complete_menu::popup;
+	type("cat al");
+	press(kTab);
+	EXPECT_EQ(line(), "cat al");
+	EXPECT_EQ(shown(), "alpha album");
+	EXPECT_FALSE(s.pager.unselected);
+	EXPECT_EQ(top(), keymap_registry::pager);
+	press(kEsc);
+	press(U'p');
+	press(kTab);
+	EXPECT_EQ(line(), "cat alpha ");
+	EXPECT_EQ(shown(), "closed");
+	EXPECT_EQ(s.keymaps.layers.size(), 1u);
+}
+
 // --- Backspace over a closed popup (#457) ------------------------------------
 
 TEST_F(LeshperAutoPopup, BackspaceLeavesAClosedPopupClosedAndALetterOpensIt) {

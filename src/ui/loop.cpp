@@ -1563,7 +1563,8 @@ turn_result event_loop::turn(int timeout_ms) {
 		deliver_terminal_events();
 	// `lesh.complete.auto` TURNED OFF WITH ITS POPUP OPEN (#453), by a callback
 	// no key ran: a key's own turn has already closed it.
-	if (_state.pager.automatic && _registry != nullptr && !_registry->completion.auto_open) {
+	if (_state.pager.automatic && !_state.pager.by_key && _registry != nullptr
+	    && !_registry->completion.auto_open) {
 		leshper::close_automatic_popup(_state);
 		_needs_render = true;
 	}

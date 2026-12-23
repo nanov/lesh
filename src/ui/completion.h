@@ -164,6 +164,8 @@ struct completion_query {
 	// A key in the open popup asked, after `refilter` said `at_once` (#457): the
 	// providers are not asked again, what they said for this word stands.
 	bool held = false;
+	// The popup will filter the answer: keep what it was gathered for.
+	bool follows = false;
 };
 
 // THE HELD ANSWER, FOR THE WORD AS IT IS NOW (#457): what `completer::refilter`

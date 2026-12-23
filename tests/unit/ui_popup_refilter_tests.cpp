@@ -18,8 +18,10 @@
 #include <map>
 #include <optional>
 #include <ostream>
+#include <set>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -141,7 +143,7 @@ protected:
 		fs::create_directories(root() / "projects/alto");
 		for (const char* name : {"album.txt", "alpha.txt", "Alphabet", "ALPHA-2", "beta.cc", "my file.txt",
 		                         "my$file", "x-al.log", ".alias", ".alrc", "a'quote", "caf\xc3\xa9.md",
-		                         "a_long_name_past_the_inline_bytes_of_a_small_string.txt", "zeta", "azb", "Alpine-2"})
+		                         "a_long_name_past_the_inline_bytes_of_a_small_string.txt", "zeta", "azb", "Alpine-2", "beta-1", "beta-2"})
 			write(root() / "files" / name);
 		write(root() / "files/Alpine/almond");
 		for (const char* name : {"alacritty", "alc", "gitk", "git-lfs", "gimp", "Alter", "legit"}) {
@@ -164,6 +166,10 @@ protected:
 		registry& reg = context_of(s).actions();
 		reg.host = &host;
 		reg.completion.auto_open = true;
+		// The session's binding, which a bare editor does not have.
+		std::string tab;
+		EXPECT_TRUE(parse_key_notation("<C-i>", tab));
+		context_of(s).keymaps().find(keymap_registry::emacs)->bind(tab, "complete_word");
 	}
 
 	static void write(const fs::path& at) { std::ofstream{at} << "x"; }
@@ -290,6 +296,7 @@ TEST_F(UiPopupRefilter, AfterEveryKeyTheListIsWhatAFreshQueryShows) {
 	};
 	std::size_t keys = 0;
 	std::size_t kept = 0;
+	std::set<std::string> opened_at;
 	for (const complete_case match_case : {complete_case::smart, complete_case::sensitive,
 	                                       complete_case::insensitive}) {
 		for (const int bits : {0, 1, 3, 5}) {
@@ -304,6 +311,7 @@ TEST_F(UiPopupRefilter, AfterEveryKeyTheListIsWhatAFreshQueryShows) {
 							continue;
 						if (!open_at(at.head, std::string_view{word}.substr(0, opened)))
 							continue;
+						opened_at.insert(at.head + "|" + at.words.front());
 						ASSERT_EQ(shown(), fresh()) << "opened at: " << line();
 						const auto follows = [&] {
 							++keys;
@@ -345,6 +353,9 @@ TEST_F(UiPopupRefilter, AfterEveryKeyTheListIsWhatAFreshQueryShows) {
 			}
 		}
 	}
+	for (const place& at : places)
+		if (at.words.front() != "FOO")
+			EXPECT_TRUE(opened_at.contains(at.head + "|" + at.words.front())) << "never opened: " << at.head;
 	EXPECT_GT(kept, 10000u);
 	EXPECT_GT(static_cast<double>(kept), 0.95 * static_cast<double>(keys)) << keys;
 }
@@ -437,6 +448,7 @@ TEST_F(UiPopupRefilter, AnotherAnswerInBetweenIsNotFilteredByMistake) {
 	what.buffer = text.data();
 	what.length = what.cursor = text.size();
 	what.automatic = true;
+	what.follows = true;
 	what.popup = true;
 	ASSERT_TRUE(host.carry_out(what, other));
 	type("p");
@@ -460,6 +472,50 @@ TEST_F(UiPopupRefilter, AQuoteOpenedInTheWordClosesNothingAtOnceAndEverythingOnT
 	EXPECT_TRUE(s.pager.stale);
 	(void)rest();
 	EXPECT_FALSE(s.pager.open);
+}
+
+// The popup one Tab opens on what it filled in follows the keys as well, in
+// quotes too, where no popup opens by itself (#457).
+TEST_F(UiPopupRefilter, ThePopupTabOpenedFollowsTheKeysToo) {
+	// Tab may read a directory, which `press` forbids a key.
+	const auto tab = [&] {
+		pause.reset();
+		take(step(s, key_event::of(U'\t')));
+	};
+	for (const bool automatic : {true, false}) {
+		settings().auto_open = automatic;
+		settings().menu = automatic ? complete_menu::select : complete_menu::popup;
+		for (const auto& [typed, filled, then] :
+		     {std::tuple{"git checkout f", "git checkout feature/", "m"},
+		      std::tuple{"cat bet", "cat beta", ".c"}}) {
+			const std::string head = std::string_view{typed}.starts_with("cat") ? "cat " + files() : "";
+			clear_line();
+			type(head.empty() ? typed : head + "bet");
+			tab();
+			ASSERT_EQ(line(), head.empty() ? filled : head + "beta") << ::testing::PrintToString(shown().rows);
+			ASSERT_TRUE(s.pager.showing()) << line() << automatic;
+			EXPECT_TRUE(s.pager.unselected);
+			ASSERT_EQ(shown(), fresh()) << line();
+			type(then);
+			EXPECT_FALSE(s.pager.stale) << line();
+			EXPECT_EQ(shown(), fresh()) << line();
+			backspace();
+			EXPECT_FALSE(s.pager.stale) << line();
+			EXPECT_EQ(shown(), fresh()) << line();
+		}
+		// In quotes nothing opens by itself, but Tab was asked.
+		clear_line();
+		type("cat \"" + files() + "bet");
+		tab();
+		ASSERT_EQ(line(), "cat \"" + files() + "beta");
+		ASSERT_TRUE(s.pager.showing());
+		const std::size_t all = shown().rows.size();
+		type("-");
+		EXPECT_TRUE(s.pager.stale);
+		ASSERT_TRUE(rest());
+		ASSERT_TRUE(s.pager.showing()) << "the pause asked as an automatic popup";
+		EXPECT_LT(shown().rows.size(), all);
+	}
 }
 
 TEST_F(UiPopupRefilter, TabAfterFilteringTakesTheRowOnTheScreen) {

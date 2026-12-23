@@ -1400,7 +1400,7 @@ void bench_popup() {
 			ui::completion_result answer;
 			const std::string text = commands ? std::string{"n"} : "cat " + where + "/n";
 			ui::completion_query query{text, text.size()};
-			query.popup = query.automatic = true;
+			query.popup = query.automatic = query.follows = true;
 			std::printf("  %-14s %-34s %9.2f us\n", what.c_str(), "a fresh query",
 			            best(rounds, [&] {
 				            completer.complete(query, answer);

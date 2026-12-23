@@ -639,11 +639,15 @@ void follow_typing(state& current, const event& incoming, const line_before& bef
 	else if ((edited || at != was) && (!(typed || erased) || start != reg.popup_returns))
 		reg.popup_returns = lesh_registry::no_word;
 
+	// Tab's own turn: its edit is the common part, and the list is for what it made.
+	if (std::exchange(pager.opening, false))
+		return;
+
 	const bool elsewhere = current.picker.active || current.panels.focused() != nullptr;
 	const bool was_open = pager.automatic && pager.open;
 	if (pager.automatic && pager.open) {
 		const std::string_view top = current.keymaps.layers.back();
-		bool keep = on && !elsewhere && !std::holds_alternative<signal_event>(incoming)
+		bool keep = (on || pager.by_key) && !elsewhere && !std::holds_alternative<signal_event>(incoming)
 		            && (top == keymap_registry::pager_auto || top == keymap_registry::pager
 		                || (current.keymaps.layers.size() == 1 && top != keymap_registry::vi_command))
 		            && (edited ? in_word : at == was);
@@ -664,7 +668,7 @@ void follow_typing(state& current, const event& incoming, const line_before& bef
 		}
 	}
 
-	if (!on || !in_word || elsewhere || current.keymaps.mode() == keymap_registry::vi_command)
+	if (!(on || pager.by_key) || !in_word || elsewhere || current.keymaps.mode() == keymap_registry::vi_command)
 		return;
 	if (current.keymaps.layers.size() != 1
 	    && !(pager.automatic && current.keymaps.layers.size() == 2

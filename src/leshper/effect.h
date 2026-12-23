@@ -194,11 +194,15 @@ struct want_completion {
 	// A key in the open popup did, after `want_refilter` said `at_once` (#457):
 	// what the providers said for this word stands.
 	bool held = false;
+	// The popup will filter the answer (#457): every automatic question, and the
+	// one of a Tab that opens the popup nobody has moved into.
+	bool follows = false;
 
 	friend bool operator==(const want_completion& a, const want_completion& b) noexcept {
 		return a.computed_against == b.computed_against && a.buffer == b.buffer
 		       && a.length == b.length && a.cursor == b.cursor && a.settings == b.settings
-		       && a.popup == b.popup && a.automatic == b.automatic && a.held == b.held;
+		       && a.popup == b.popup && a.automatic == b.automatic && a.held == b.held
+		       && a.follows == b.follows;
 	}
 };
 

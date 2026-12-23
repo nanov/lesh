@@ -136,10 +136,11 @@ bool editor_host::carry_out(const leshper::want_completion& what,
 	query.settings = what.settings;
 	query.popup = what.popup;
 	query.automatic = what.automatic;
+	query.follows = what.follows;
 	query.held = what.held;
 	_completion->complete(query, _answer);
 	answer.serial = ++_answer_serial;
-	if (what.automatic) {
+	if (what.follows) {
 		// ROOM FOR THE KEYS THAT FILTER IT (#457), taken here so they take none:
 		// every row, and the spans a longer word gives them - one each, but for
 		// a subsequence's, which has at most one a letter.
@@ -175,6 +176,7 @@ leshper::refiltered_candidates editor_host::carry_out(const leshper::want_refilt
 	query.settings = what.settings;
 	query.popup = true;
 	query.automatic = true;
+	query.follows = true;
 	switch (_completion->refilter(query, _answer, _refiltered)) {
 		case completion_refilter::verdict::later: return answer;
 		case completion_refilter::verdict::at_once:

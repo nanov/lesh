@@ -1648,6 +1648,12 @@ int32_t lesh_pager_menu(lesh_editor* editor, uint32_t* menu_out);
 /* The most match spans one candidate carries into the pager. */
 #define LESH_COMPLETION_MOST_SPANS 32u
 int32_t lesh_pager_auto_begin(lesh_editor* editor);
+/* `ask` is `begin` for a completion key (#457): Tab has put in what the names
+ * have in common, and the calls after this one open the popup on the rest, in
+ * the state above. It lives until it closes whatever `auto` says, and what a
+ * completion key may ask is asked. LESH_ERR_REFUSED when a completion key does
+ * not open the popup here: `auto` is off and `menu` is another one. */
+int32_t lesh_pager_auto_ask(lesh_editor* editor);
 int32_t lesh_pager_auto_state(lesh_editor* editor, int32_t* stale_out);
 int32_t lesh_pager_auto_leave(lesh_editor* editor);
 int32_t lesh_pager_auto_dismiss(lesh_editor* editor);
