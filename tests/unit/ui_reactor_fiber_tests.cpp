@@ -839,21 +839,33 @@ TEST(UiReactorFiber, TheLaterRegistrationsOverlayWinsWhicheverFiberFinishesFirst
 	EXPECT_EQ(shown_on(d.loop), "late:q");
 }
 
-TEST(UiReactorFiber, TheLeshLogoShowsOverTheRealLoopAndOneMoreKeyTakesItAway) {
-	// The sample producer, registered the way the session registers it, on its
-	// own fiber: the whole buffer `lesh` shows its box, and the next keystroke
+// A box while the whole buffer is exactly `lesh`; on any other line, nothing.
+std::int32_t box_on_lesh(lesh_request* request, void*) {
+	char bytes[4];
+	std::size_t length = 0;
+	std::size_t got = 0;
+	if (lesh_request_buffer_length(request, &length) != LESH_OK || length != sizeof bytes
+	    || lesh_request_buffer(request, bytes, sizeof bytes, &got) != LESH_OK
+	    || std::string_view{bytes, got} != "lesh")
+		return LESH_OK;
+	return lesh_emit_overlay(request, 0, "sample-box", 10, LESH_STYLE_NONE);
+}
+
+TEST(UiReactorFiber, ABoxShowsOverTheRealLoopAndOneMoreKeyTakesItAway) {
+	// A producer on its own fiber: the whole buffer `lesh` shows its box, and the next keystroke
 	// takes it off the screen on that keystroke's own paint - before the
 	// reactor has even answered - because the box is bound to the generation.
 	driven d;
-	ASSERT_EQ(register_lesh_logo(d.reg), 1u);
+	ASSERT_EQ(lesh_reactor_register(&d.reg, "box_on_lesh", LESH_EVENT_BUFFER_CHANGED,
+	                                &box_on_lesh, nullptr), LESH_OK);
 	d.start();
 
 	d.tty.type("lesh");
-	ASSERT_TRUE(d.turn_until([&] { return shown_on(d.loop) == lesh_logo_text(); }))
-		<< "the logo never showed; buffer=" << buffer_of(d.loop);
+	ASSERT_TRUE(d.turn_until([&] { return shown_on(d.loop) == "sample-box"; }))
+		<< "the box never showed; buffer=" << buffer_of(d.loop);
 	d.loop.turn(0);
 	const std::string wire = d.tty.painted();
-	EXPECT_NE(wire.find("|_|\\___||___/_| |_|"), std::string::npos) << wire;
+	EXPECT_NE(wire.find("sample-box"), std::string::npos) << wire;
 
 	d.tty.type("x");
 	ASSERT_TRUE(d.turn_until([&] { return buffer_of(d.loop) == "leshx"; }));

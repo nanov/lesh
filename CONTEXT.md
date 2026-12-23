@@ -707,8 +707,8 @@ computed for, so any edit or cursor move its reactor does not answer hides it.
 Esc (`dismiss_overlay`, `lesh_overlay_dismiss`) hides it until the buffer
 changes. It never takes a key: Enter and Tab do what they would without it,
 and the host takes it off the screen before an accepted line runs. The
-`overlay` theme slot is its default pen; `lesh_logo` (`src/ui/reactors.cpp`)
-is the sample producer.
+`overlay` theme slot is its default pen. lesh ships no producer of its own; a
+Lua reactor shows one with `req:overlay`.
 _Avoid_: popup, tooltip, a second pager - the pager takes input, the overlay
 never does.
 

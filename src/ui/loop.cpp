@@ -1995,8 +1995,8 @@ bool event_loop::take_batch(leshper::reactor_batch& answer) {
 	// held them, so the shell painted a suggestion no action could read.
 	++_applied;
 	// NOTHING TO SHOW IS NO REPAINT (#270). A reactor with nothing to say about
-	// this line, whose layer was already empty, changed no cell - the logo's
-	// answer on every line but one. Its batch still counts as applied.
+	// this line, whose layer was already empty, changed no cell - most
+	// reactors' answer on most lines. Its batch still counts as applied.
 	if (!changed)
 		return false;
 	_needs_render = true;

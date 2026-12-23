@@ -966,11 +966,8 @@ session::session(runtime::shell_state& state, tl::buffer_pool& pool,
 	// constructor's; what is added here is everything that needs a shell.
 	// The highlighter and the autosuggester, unless `set +o highlight` or `set +o
 	// autosuggest` came first (#262). Registered here rather than at the first
-	// boundary so the order - and the logo's rank above them - is the one it was.
+	// boundary so the order is the one it was: below everything a binding registers.
 	apply_editor_settings();
-	// #270's sample overlay producer, registered LAST of the built-ins: a binding
-	// registered after it outranks its box (`lesh_emit_overlay`).
-	register_lesh_logo(context.actions());
 	register_line_actions();
 	bind_line_keys();
 	// THE HOST, LENT TO THE REGISTRY (#135, #139, re-seated by #168 Phase B).

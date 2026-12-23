@@ -59,8 +59,8 @@ bool decorations::apply(std::string_view reactor, tl::vector<decoration_span>& s
 	std::swap(held->overlay, overlay);
 	held->priority = priority;
 	// AN EMPTY LAYER STAYING EMPTY IS NO SWEEP. Every reactor answers every
-	// event it is subscribed to, and most answers about most lines are "nothing"
-	// - the logo's is, on every line but one. Re-normalizing the same spans for
+	// event it is subscribed to, and most answers about most lines are
+	// "nothing". Re-normalizing the same spans for
 	// each of those would put a full sweep per reactor on every keystroke.
 	if (painted_before || painted_now)
 		rebuild();

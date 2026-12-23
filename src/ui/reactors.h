@@ -130,17 +130,4 @@ private:
 	autosuggester* _self;
 };
 
-// ---------------------------------------------------------------------------
-// `lesh_logo` (#270): the sample overlay producer.
-// ---------------------------------------------------------------------------
-
-// Registers `lesh_logo` through the ABI and by no other route: when the whole
-// buffer is exactly `lesh`, an overlay box with an ASCII logo and the version
-// line. The reference example for `lesh_emit_overlay` (abi.h). It has no
-// state, so there is nothing to own. Answers how many were registered.
-std::size_t register_lesh_logo(::lesh_registry& reg);
-
-// The box's text, for a test that compares against it.
-[[nodiscard]] std::string_view lesh_logo_text() noexcept;
-
 } // namespace lesh::ui

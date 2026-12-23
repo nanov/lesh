@@ -3932,7 +3932,7 @@ int32_t overlay_saying(lesh_request* request, void* userdata) {
 	return lesh_emit_overlay(request, 0, text, std::strlen(text), LESH_STYLE_NONE);
 }
 
-// The same, only while the whole buffer is `lesh` - the shape of `lesh_logo`.
+// The same, only while the whole buffer is `lesh`.
 int32_t overlay_on_lesh(lesh_request* request, void* userdata) {
 	if (token_buffer(request) != "lesh")
 		return LESH_OK;

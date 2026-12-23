@@ -12,7 +12,7 @@ diagram is stale.
 The interactive process and what runs where. One OS thread hosts
 `event_loop::turn()`, which is the only code that resumes a fiber. The
 `fiber::scheduler` gives slices to three kinds of fiber: the emitters
-(highlighter, autosuggester, `lesh_logo`), the idle fiber, and the execution
+(highlighter, autosuggester), the idle fiber, and the execution
 fiber that runs every accepted line. The waiter table is how a parked
 `wait_child` gets its answer. Below the process are the kernel pieces the loop
 polls (terminal, signal self-pipe) and the ways a child starts. The side panel

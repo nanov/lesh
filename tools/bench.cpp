@@ -1849,11 +1849,11 @@ int main(int argc, char** argv) {
 	}
 
 	// ONE KEYSTROKE THROUGH THE HOST WITH THE SHIPPED REACTOR SET (#270). The
-	// highlighter, the autosuggester and `lesh_logo`, each on its own fiber, the
+	// highlighter and the autosuggester, each on its own fiber, the
 	// way a session registers them - so what a built-in reactor adds to every
 	// keystroke is in this number and not beside it. The knowledge answers every
 	// name from a table, so no `$PATH` walk is in it either: what is left is the
-	// editor, the three computes, three applies and one repaint.
+	// editor, the two computes, two applies and one repaint.
 	//
 	// A keystroke is timed from the byte being written to the loop being idle
 	// again - every lane parked, the batch applied, the frame painted. Lines of
@@ -1878,7 +1878,6 @@ int main(int argc, char** argv) {
 		loop.attach_registry(reg);
 		std::ignore = ui::register_reactors(reg, hl.get());
 		std::ignore = ui::register_autosuggester(reg, sugg.get());
-		std::ignore = ui::register_lesh_logo(reg);
 		loop.attach_shell(shell, &host);
 		loop.enter_read();
 

@@ -1787,8 +1787,30 @@ TEST_F(AllocationTest, PaintingDecorationsAddsNothingToWhatALayoutAlreadyCosts) 
 	EXPECT_EQ(cost(decorated), 0u) << "painting the decorations reached the heap";
 }
 
+// A sample overlay producer written against the ABI alone (#270): a multi-row
+// ASCII box while the whole buffer is exactly `lesh`, nothing on any other line.
+constexpr std::string_view kSampleBox =
+	" _           _\n"
+	"| | ___  ___| |__\n"
+	"| |/ _ \\/ __| '_ \\\n"
+	"| |  __/\\__ \\ | | |\n"
+	"|_|\\___||___/_| |_|\n"
+	"a sample box";
+
+int32_t sample_overlay(lesh_request* request, void*) {
+	char bytes[4];
+	std::size_t length = 0;
+	std::size_t got = 0;
+	if (lesh_request_buffer_length(request, &length) != LESH_OK || length != sizeof bytes
+	    || lesh_request_buffer(request, bytes, sizeof bytes, &got) != LESH_OK
+	    || std::string_view{bytes, got} != "lesh")
+		return LESH_OK;
+	return lesh_emit_overlay(request, 0, kSampleBox.data(), kSampleBox.size(),
+	                         LESH_STYLE_NONE);
+}
+
 TEST_F(AllocationTest, AWarmOverlayRoundCostsNoHeap) {
-	// #270's keystroke, end to end on the editor's side: the real `lesh_logo`
+	// #270's keystroke, end to end on the editor's side: the sample overlay
 	// reactor computes its box into the loop's retained batch, the one applier
 	// swaps it into the layer, and the visible overlay is asked for. The emit
 	// ASSIGNS into a string that already has the capacity - the layer's old one,
@@ -1797,8 +1819,9 @@ TEST_F(AllocationTest, AWarmOverlayRoundCostsNoHeap) {
 	log::shutdown();
 
 	registry reg;
-	ASSERT_EQ(ui::register_lesh_logo(reg), 1u);
-	const auto entry = reg.reactors.find(std::string_view{"lesh_logo"});
+	ASSERT_EQ(lesh_reactor_register(&reg, "sample_overlay", LESH_EVENT_BUFFER_CHANGED,
+	                                sample_overlay, nullptr), LESH_OK);
+	const auto entry = reg.reactors.find(std::string_view{"sample_overlay"});
 	ASSERT_NE(entry, nullptr);
 
 	state s;
@@ -1809,7 +1832,7 @@ TEST_F(AllocationTest, AWarmOverlayRoundCostsNoHeap) {
 	const std::atomic<bool> superseded{false};
 	const auto round = [&] {
 		ui::take_snapshot(snapshot, s, LESH_EVENT_BUFFER_CHANGED);
-		ui::run_reactor_here("lesh_logo", entry->fn, entry->userdata, snapshot,
+		ui::run_reactor_here("sample_overlay", entry->fn, entry->userdata, snapshot,
 		                     superseded, batch);
 		batch.priority = entry->priority;
 		(void)apply_batch(s, batch);
@@ -1817,7 +1840,7 @@ TEST_F(AllocationTest, AWarmOverlayRoundCostsNoHeap) {
 	};
 
 	for (int i = 0; i < 4; ++i)
-		ASSERT_TRUE(round()) << "the logo is not on screen; nothing is measured";
+		ASSERT_TRUE(round()) << "the box is not on screen; nothing is measured";
 
 	const size_t counted = mallocs_during([&] {
 		for (int i = 0; i < 100; ++i)
@@ -1829,7 +1852,7 @@ TEST_F(AllocationTest, AWarmOverlayRoundCostsNoHeap) {
 TEST_F(AllocationTest, PaintingAnOverlayAddsNothingToWhatALayoutAlreadyCosts) {
 	// The box's half of the repaint pin. Measuring, clipping and painting a
 	// multi-row box walks string views over the borrowed text and interns its
-	// glyphs into the pool once; so the same picture with the logo's box on it
+	// glyphs into the pool once; so the same picture with the sample box on it
 	// costs what the bare one costs into a reused layout (#293), which is
 	// nothing. A count would mean the box grew a container per repaint.
 	leshper::cluster_pool pool;
@@ -1841,7 +1864,7 @@ TEST_F(AllocationTest, PaintingAnOverlayAddsNothingToWhatALayoutAlreadyCosts) {
 	plain.buffer = "lesh";
 	plain.cursor = leshper::position::from_byte_offset(4);
 	leshper::layout_input boxed = plain;
-	boxed.overlay.text = ui::lesh_logo_text();
+	boxed.overlay.text = kSampleBox;
 
 	leshper::layout reused;
 	for (int i = 0; i < 4; ++i) {

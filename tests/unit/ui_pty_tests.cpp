@@ -4206,10 +4206,18 @@ TEST(UiPtyCompletion, AMenuOpeningOnTheScreensLastRowScrollsInsteadOfClimbing) {
 		<< replayed_screen{shell.seen(), 40, 6}.dump();
 }
 
-// The lesh logo's bottom row and its box's top-left corner (#270): the two
-// needles a replayed screen is asked about. The logo row has no run of two
-// spaces, so the blitter never skips across it with a cursor move.
-constexpr std::string_view kLogoRow = "|_|\\___||___/_| |_|";
+// An init.lua reactor that opens a six-row box while the whole line is `lesh`
+// (#270). lesh draws no overlay of its own, so the tests bring one.
+constexpr std::string_view kBoxLua =
+	"lesh.reactor{ name = 'sample_box', events = { 'buffer_changed', 'cursor_moved' },\n"
+	"  run = function(req)\n"
+	"    if req:text() ~= 'lesh' then return end\n"
+	"    req:overlay(1, 'one\\ntwo\\nthree\\nfour\\nlast-box-row\\nsix')\n"
+	"  end }\n";
+
+// The needle a replayed screen is asked about, on the box's fifth row. No run
+// of two spaces, so the blitter never skips across it with a cursor move.
+constexpr std::string_view kBoxRow = "last-box-row";
 
 TEST(UiPty, TheOverlayOpeningOnTheScreensLastRowScrollsAndTheInputLineSurvives) {
 	// THE OWNER'S #232 COMPLAINT, pinned at #231's geometry and with #270's
@@ -4219,6 +4227,7 @@ TEST(UiPty, TheOverlayOpeningOnTheScreensLastRowScrollsAndTheInputLineSurvives) 
 	// deliberate scroll of the whole box height, frame and cursor together -
 	// so the input line rides up and the box opens under it.
 	const scratch_home home{kRc};
+	home.write_config("init.lua", kBoxLua);
 	shell_on_a_pty shell{home, "xterm-256color", nullptr, 40, 10};
 	ASSERT_TRUE(shell.alive());
 	ASSERT_TRUE(shell.wait_for(kPrompt)) << "no prompt; saw: " << shell.seen();
@@ -4233,13 +4242,13 @@ TEST(UiPty, TheOverlayOpeningOnTheScreensLastRowScrollsAndTheInputLineSurvives) 
 	})) << "the prompt never reached the last row; screen: "
 	    << replayed_screen{shell.seen(), 40, 10}.dump();
 
-	// The logo is six rows of text, so its box is eight: the paint scrolls
+	// The text is six rows, so its box is eight: the paint scrolls
 	// exactly eight - everything up together.
 	shell.type("lesh");
 	const auto box_below_the_line = [](const replayed_screen& screen) {
 		return screen.row_holding("lesh-test>lesh") == 1
 		    && screen.row_holding("╭") == 2
-		    && screen.row_holding(kLogoRow) == 7
+		    && screen.row_holding(kBoxRow) == 7
 		    && screen.row_holding("╰") == 9
 		    && screen.cursor_row() == 1 && screen.cursor_column() == 14;
 	};
@@ -4255,7 +4264,7 @@ TEST(UiPty, TheOverlayOpeningOnTheScreensLastRowScrollsAndTheInputLineSurvives) 
 	shell.type("x");
 	const auto box_gone_in_place = [](const replayed_screen& screen) {
 		return screen.row(1).find("lesh-test>leshx") != std::string::npos
-		    && screen.row_holding(kLogoRow) == -1 && screen.row_holding("╭") == -1
+		    && screen.row_holding(kBoxRow) == -1 && screen.row_holding("╭") == -1
 		    && screen.cursor_row() == 1 && screen.cursor_column() == 15;
 	};
 	EXPECT_TRUE(screen_reaches(shell, 40, 10, box_gone_in_place))
@@ -4263,66 +4272,67 @@ TEST(UiPty, TheOverlayOpeningOnTheScreensLastRowScrollsAndTheInputLineSurvives) 
 		<< replayed_screen{shell.seen(), 40, 10}.dump();
 }
 
-// THE SAMPLE PRODUCER ON THE REAL BINARY, IN BOTH EXECUTION MODES (#270). The
+// AN OVERLAY ON THE REAL BINARY, IN BOTH EXECUTION MODES (#270). The
 // rc defines `lesh` as a function so Enter over the box has something to run
 // whose output says it ran.
-constexpr std::string_view kLogoRc =
+constexpr std::string_view kBoxRc =
 	"PS1='lesh-test>'\nlesh() { echo ran-$((1 + 1)); }\n";
 
-TEST(UiPtyExecution, TheLeshLogoShowsLeavesIsDismissedAndNeverEatsEnterInBothModes) {
+TEST(UiPtyExecution, AnOverlayShowsLeavesIsDismissedAndNeverEatsEnterInBothModes) {
 	constexpr const char* kModes[] = {nullptr, "inline"};
 	for (const char* execution : kModes) {
 		const char* const mode = execution == nullptr ? "on_a_fiber" : execution;
-		const scratch_home home{kLogoRc};
+		const scratch_home home{kBoxRc};
+		home.write_config("init.lua", kBoxLua);
 		shell_on_a_pty shell{home, "xterm-256color", execution, 80, 24};
 		ASSERT_TRUE(shell.alive()) << mode;
 		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode << "; saw: " << shell.seen();
 
-		const auto logo_is = [&](bool shown, std::string_view line) {
+		const auto box_is = [&](bool shown, std::string_view line) {
 			return screen_reaches(shell, 80, 24, [&](const replayed_screen& screen) {
 				const int typed = screen.row_holding(std::string{"lesh-test>"}.append(line));
 				if (typed < 0 || screen.row(static_cast<std::uint16_t>(typed))
 				                     != std::string{"lesh-test>"}.append(line))
 					return false;
-				return (screen.row_holding(kLogoRow) >= 0) == shown;
+				return (screen.row_holding(kBoxRow) >= 0) == shown;
 			});
 		};
 
-		// Typing `lesh` shows the logo.
+		// Typing `lesh` shows the box.
 		shell.type("lesh");
-		EXPECT_TRUE(logo_is(true, "lesh"))
-			<< mode << ": the logo never showed; screen: "
+		EXPECT_TRUE(box_is(true, "lesh"))
+			<< mode << ": the box never showed; screen: "
 			<< replayed_screen{shell.seen(), 80, 24}.dump();
 
 		// One more character clears it.
 		shell.type("x");
-		EXPECT_TRUE(logo_is(false, "leshx"))
-			<< mode << ": the logo outlived the word; screen: "
+		EXPECT_TRUE(box_is(false, "leshx"))
+			<< mode << ": the box outlived the word; screen: "
 			<< replayed_screen{shell.seen(), 80, 24}.dump();
 
 		// Backspace is a new generation of `lesh`, and the box is back.
 		shell.type("\x7f");
-		EXPECT_TRUE(logo_is(true, "lesh"))
-			<< mode << ": the logo did not come back; screen: "
+		EXPECT_TRUE(box_is(true, "lesh"))
+			<< mode << ": the box did not come back; screen: "
 			<< replayed_screen{shell.seen(), 80, 24}.dump();
 
 		// Escape dismisses it and leaves the line alone.
 		shell.type("\x1b");
-		EXPECT_TRUE(logo_is(false, "lesh"))
-			<< mode << ": Escape did not dismiss the logo; screen: "
+		EXPECT_TRUE(box_is(false, "lesh"))
+			<< mode << ": Escape did not dismiss the box; screen: "
 			<< replayed_screen{shell.seen(), 80, 24}.dump();
 
 		// Back again, and Enter over the box still runs the line.
 		shell.type("x\x7f");
-		EXPECT_TRUE(logo_is(true, "lesh"))
-			<< mode << ": the logo did not come back; screen: "
+		EXPECT_TRUE(box_is(true, "lesh"))
+			<< mode << ": the box did not come back; screen: "
 			<< replayed_screen{shell.seen(), 80, 24}.dump();
 		shell.type("\r");
 		EXPECT_TRUE(shell.wait_for("ran-2"))
 			<< mode << ": Enter over the box did not run the line; saw: " << shell.seen();
 		EXPECT_TRUE(shell.wait_for(kPrompt, 2)) << mode << "; saw: " << shell.seen();
 		EXPECT_TRUE(screen_reaches(shell, 80, 24, [](const replayed_screen& screen) {
-			return screen.row_holding("ran-2") >= 0 && screen.row_holding(kLogoRow) == -1;
+			return screen.row_holding("ran-2") >= 0 && screen.row_holding(kBoxRow) == -1;
 		})) << mode << ": the box outlived its line; screen: "
 		    << replayed_screen{shell.seen(), 80, 24}.dump();
 	}
