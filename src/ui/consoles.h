@@ -36,7 +36,7 @@ namespace lesh::ui {
 // `accept_line` binds a real action there too.
 inline constexpr const char* session_action_names[] = {
 	"accept_line", "cancel_line", "end_of_file", "prompt_tick", "directory_picker",
-	"edit_command_line",
+	"edit_command_line", "copy_to_clipboard", "copy_kill_to_clipboard",
 };
 
 // `bind`, from the other side of the link boundary.

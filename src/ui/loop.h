@@ -1184,6 +1184,10 @@ public:
 	// `lua` is the session's runtime; null (the default) is no Lua at all.
 	void attach_lua(lua::runtime* lua) noexcept { _lua = lua; }
 	[[nodiscard]] lua::binding_host& lua_host() noexcept { return _lua_host; }
+	// OSC 52 (#410) where `write_osc` puts an osc, for `lesh.term.clipboard`.
+	// Nothing is written with no terminal, over `kClipboardLimit`, or when the
+	// terminal refuses (ui/clipboard.h).
+	lua::clipboard_outcome write_clipboard(std::string_view text);
 
 private:
 	using clock = tl::steady_clock;
@@ -1212,7 +1216,9 @@ private:
 		void hook_subscribed(std::uint32_t event, std::size_t seq) noexcept override {
 			_loop->hook_subscribed(event, seq);
 		}
-		bool write_clipboard(std::string_view text) override { return _loop->write_clipboard(text); }
+		lua::clipboard_outcome write_clipboard(std::string_view text) override {
+			return _loop->write_clipboard(text);
+		}
 		bool write_notification(std::string_view title, std::string_view body) override {
 			return _loop->write_notification(title, body);
 		}
@@ -1267,10 +1273,6 @@ private:
 	// `lesh.term.osc` (#410): with the next frame at the prompt, at once
 	// otherwise.
 	bool write_osc(std::uint32_t n, std::string_view text);
-	// `lesh.term.clipboard` (#410): OSC 52 where `write_osc` puts an osc.
-	// False with no terminal, over `kClipboardLimit`, or when the terminal
-	// refuses (ui/clipboard.h).
-	bool write_clipboard(std::string_view text);
 	// THE OTHER SIGNALS (#409, ui/loop_signals.cpp). `lesh.term.notify` and
 	// `lesh.term.progress`, where `write_osc` puts an osc, gated by the host.
 	bool write_notification(std::string_view title, std::string_view body);

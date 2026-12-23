@@ -827,7 +827,7 @@ changes what is shown (#411):
 |---|---|---|---|---|
 | `caps` | `lesh.term.caps.FIELD -> string \| boolean` | none: no allocation per read | raises on a write, and on a name that is not a field | available |
 | `osc` | `lesh.term.osc(n, text) -> boolean` | one append to the next frame | raises when `n` is not an integer from 0 to 2^32-1, when `text` is not a string, or when `text` holds a C0 control, DEL, a C1 control (U+0080 to U+009F) or a byte that is not valid UTF-8 | available |
-| `clipboard` | `lesh.term.clipboard(text) -> boolean` | one append to the next frame, base64 in place | raises when `text` is not a string | available |
+| `clipboard` | `lesh.term.clipboard(text) -> true \| false, reason` | one append to the next frame, base64 in place; a refusal allocates nothing | raises when `text` is not a string | available |
 | `notify` | `lesh.term.notify(title [, body]) -> boolean` | one append to the next frame | raises when `title` or a given `body` is not a string | available |
 | `progress` | `lesh.term.progress(value [, percent]) -> boolean` | one append to the next frame | raises for a percent outside 0..100 or a `value` of another kind | available |
 
@@ -869,12 +869,35 @@ and `false` when there is no terminal: in a script, `lesh -c` and `lesh
 `lesh.term.clipboard(text)` puts `text` on the system clipboard through the
 terminal: `ESC ] 52 ; c ; base64(text) ESC \`, written where `osc` writes. It
 works over ssh, as long as the terminal allows OSC 52. Any bytes are allowed;
-base64 carries them. It returns `false`, and writes nothing, when there is no
-terminal, when `text` is longer than 75,000 bytes (100,000 once encoded, about
-what xterm and tmux keep), or when the terminal's DA1 left out attribute 52 and
-it is not kitty, iTerm2, WezTerm, Ghostty or Rex, which take OSC 52 without
-saying so. Before the terminal answers it tries: a terminal that does not
-know OSC 52 ignores it. Reading the clipboard back is not supported.
+base64 carries them. It returns `true` when the text was written or queued.
+Otherwise it writes nothing and returns `false` and the reason:
+
+| Reason | When |
+|---|---|
+| `"no terminal"` | a script, `lesh -c`, `lesh --check`, or the write to the terminal failed |
+| `"too large"` | `text` is longer than 75,000 bytes (100,000 once encoded, about what xterm and tmux keep) |
+| `"not supported"` | the terminal's DA1 left out attribute 52, and it is not kitty, iTerm2, WezTerm, Ghostty or Rex, which take OSC 52 without saying so |
+
+Before the terminal answers it tries: a terminal that does not know OSC 52
+ignores it. Reading the clipboard back is not supported.
+
+Two line-editor actions copy through the same path, with the same cap and the
+same gate. No key is bound to either; bind one with `bind`, `bindkey` or
+`lesh.keymap.set`:
+
+| Action | Copies |
+|---|---|
+| `copy_to_clipboard` | the active selection (vi visual mode's region includes the character under the cursor), else the whole line |
+| `copy_kill_to_clipboard` | the text the last kill or vi yank took; nothing when nothing was killed yet |
+
+Killing and yanking never touch the system clipboard on their own. A copy that
+is refused writes nothing and says nothing.
+
+```sh
+bind '<C-t>' copy_to_clipboard                   # emacs
+bind -m vi_command '<C-t>' copy_to_clipboard     # vi, visual mode too
+bindkey '^O' copy_kill_to_clipboard
+```
 
 `lesh.term.notify(title, body)` shows a desktop notification, in the form the
 host reads: OSC 99 to kitty (`i=1:d=0` with the title, then `i=1:p=body`),
@@ -925,6 +948,8 @@ lesh.on('focus', function(ev)
 end)
 lesh.term.notify('build', 'finished') -- a notification, in the host's form
 lesh.term.clipboard(lesh.var.PWD)    -- copy the directory
+local ok, why = lesh.term.clipboard(big)
+if not ok then print('not copied: ' .. why) end
 ```
 
 ## `lesh.sound` — simple tones

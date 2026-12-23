@@ -16,7 +16,8 @@
 //
 // `lesh.term.clipboard(text)` hands `text` to the host for OSC 52
 // (`binding_host::write_clipboard`, ui/clipboard.h): any bytes, base64'd
-// there. No host, too long, or refused: false.
+// there. Not written: `false` and why - `"no terminal"`, `"too large"` or
+// `"not supported"`, strings made with the function and pushed, not made.
 //
 // `lesh.term.notify` and `lesh.term.progress` (#409) are lua/term_signals.cpp.
 //

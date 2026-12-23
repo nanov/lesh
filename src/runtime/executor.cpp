@@ -554,12 +554,18 @@ void flush_command_streams() {
 // zsh's words under zshdiagnostics: `command not found: x` for a name the
 // search did not find, and the lowered strerror before the name for anything
 // else, `no such file or directory: ./x` and `permission denied: ./x` among them.
+// A command not found that came through aliases gets #61's chain after zsh's
+// words (owner, 2026-12-23): `command not found: x (via alias a → b)`. zsh has
+// no chain, so without an alias the line is zsh's to the byte.
 int report_exec_failure(const char* name, int failure) {
 	const shell_state* state = g_diagnostic_state;
 	if (state != nullptr && state->opts().on(zsh_opt::opt::zshdiagnostics)) {
-		if (failure == ENOENT && std::strchr(name, '/') == nullptr)
-			report_zsh({}, "command not found: %s", name);
-		else
+		if (failure == ENOENT && std::strchr(name, '/') == nullptr) {
+			write_zsh_prefix(stderr, {});
+			std::fprintf(stderr, "command not found: %s", name);
+			write_alias_chain(stderr);
+			std::fputc('\n', stderr);
+		} else
 			report_zsh_errno({}, failure, name);
 		return failure == ENOENT ? 127 : 126;
 	}

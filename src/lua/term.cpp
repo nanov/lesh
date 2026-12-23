@@ -255,8 +255,10 @@ int term_osc(lua_State* L) {
 	return 1;
 }
 
-// lesh.term.clipboard(text) -> boolean. Upvalue 1 is the key bindings. Any
-// bytes: base64 carries them. The host encodes, caps and gates.
+// lesh.term.clipboard(text) -> true | false, reason. Upvalue 1 is the key
+// bindings, 2 to 4 the reasons, made once with the closure so that a refusal
+// allocates nothing. Any bytes: base64 carries them. The host encodes, caps
+// and gates.
 int term_clipboard(lua_State* L) {
 	auto& bindings = *static_cast<key_bindings*>(lua_touserdata(L, lua_upvalueindex(1)));
 	if (lua_type(L, 1) != LUA_TSTRING)
@@ -265,9 +267,18 @@ int term_clipboard(lua_State* L) {
 	std::size_t length = 0;
 	const char* const text = lua_tolstring(L, 1, &length);
 	binding_host* const host = bindings.host();
-	const bool written = host != nullptr && host->write_clipboard(std::string_view{text, length});
-	lua_pushboolean(L, written ? 1 : 0);
-	return 1;
+	const clipboard_outcome outcome = host != nullptr
+	                                      ? host->write_clipboard(std::string_view{text, length})
+	                                      : clipboard_outcome::no_terminal;
+	if (outcome == clipboard_outcome::written) {
+		lua_pushboolean(L, 1);
+		return 1;
+	}
+	lua_pushboolean(L, 0);
+	lua_pushvalue(L, lua_upvalueindex(outcome == clipboard_outcome::too_large       ? 3
+	                                  : outcome == clipboard_outcome::not_supported ? 4
+	                                                                                : 2));
+	return 2;
 }
 
 void push_string(lua_State* L, std::string_view s) { lua_pushlstring(L, s.data(), s.size()); }
@@ -339,7 +350,10 @@ void push_term(lua_State* L, key_bindings& bindings) {
 	lua_pushcclosure(L, term_osc, 1);
 	raw_set_field(L, -2, "osc");
 	lua_pushlightuserdata(L, &bindings);
-	lua_pushcclosure(L, term_clipboard, 1);
+	lua_pushliteral(L, "no terminal");
+	lua_pushliteral(L, "too large");
+	lua_pushliteral(L, "not supported");
+	lua_pushcclosure(L, term_clipboard, 4);
 	raw_set_field(L, -2, "clipboard");
 	add_term_signals(L, bindings);
 	lua_pushvalue(L, -1);
