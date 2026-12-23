@@ -23,6 +23,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <chrono>
 #include <csignal>
 #include <cstdio>
@@ -36,6 +37,11 @@
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
+#include <utility>
+#include <vector>
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
 
 using namespace lesh::runtime;
 using namespace lesh::syntax;
@@ -646,6 +652,11 @@ struct outcome {
 	bool operator==(const outcome&) const = default;
 };
 
+// So a failed comparison shows the text and the status, not the bytes.
+[[maybe_unused]] void PrintTo(const outcome& o, std::ostream* os) {
+	*os << ::testing::PrintToString(o.out) << " status " << o.status;
+}
+
 class SubshellLayerEquivalence : public ::testing::Test {
 protected:
 	lesh::testing::temp_path scratch;
@@ -880,7 +891,7 @@ protected:
 			if (!sent && result.out.find("ready\n") != std::string::npos) {
 				if (blocked)
 					wait_until_asleep(pid);
-				::kill(-pid, SIGINT);
+				interrupt_group(pid);
 				sent = true;
 			}
 			if (std::chrono::steady_clock::now() > deadline) {
@@ -894,6 +905,37 @@ protected:
 		}
 		result.status = WIFEXITED(raw) ? WEXITSTATUS(raw) : 128 + WTERMSIG(raw);
 		return result;
+	}
+
+	// SIGINT to the whole group, the oldest process first. kill(-pgrp) signals
+	// the members one after another, newest first on Darwin, and a sender
+	// preempted between two of them (a loaded machine) let the shell - or the
+	// forked lane's subshell - see its command killed, finish the body and
+	// even exit before its own copy came (#442). A real Ctrl-C can do that as
+	// well; the test is about the shell, so each process here gets its copy
+	// before anything below it can die of one.
+	static void interrupt_group(pid_t pid) {
+#if defined(__APPLE__)
+		int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PGRP, pid};
+		size_t size = 0;
+		if (::sysctl(mib, 4, nullptr, &size, nullptr, 0) == 0) {
+			std::vector<kinfo_proc> procs(size / sizeof(kinfo_proc) + 8);
+			size = procs.size() * sizeof(kinfo_proc);
+			if (::sysctl(mib, 4, procs.data(), &size, nullptr, 0) == 0) {
+				procs.resize(size / sizeof(kinfo_proc));
+				const auto started = [](const kinfo_proc& p) {
+					const timeval& t = p.kp_proc.p_starttime;
+					return std::pair{std::pair{t.tv_sec, t.tv_usec}, p.kp_proc.p_pid};
+				};
+				std::sort(procs.begin(), procs.end(),
+				          [&](const kinfo_proc& a, const kinfo_proc& b) { return started(a) < started(b); });
+				for (const kinfo_proc& p : procs)
+					::kill(p.kp_proc.p_pid, SIGINT);
+				return;
+			}
+		}
+#endif
+		::kill(-pid, SIGINT);
 	}
 
 	// A child that prints `ready` runs on while the shell is still on its way
