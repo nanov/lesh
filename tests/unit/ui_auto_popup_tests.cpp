@@ -115,7 +115,7 @@ TEST(UiAutoPopup, ARunOfKeysMovesOneDeadlineAndAsksOnceWhenItStops) {
 		const int left = t.loop.poll_timeout_ms();
 		if (c != ' ') {
 			EXPECT_GE(left, 0);
-			EXPECT_LE(left, static_cast<int>(lesh::ui::popup_pause_length.count()) + 1);
+			EXPECT_LE(left, static_cast<int>(lesh::ui::popup_open_pause.count()) + 1);
 		}
 	}
 	ASSERT_TRUE(t.turn_until([&] { return t.pager().showing(); }));
@@ -123,6 +123,23 @@ TEST(UiAutoPopup, ARunOfKeysMovesOneDeadlineAndAsksOnceWhenItStops) {
 	EXPECT_NE(t.tty.painted().find("album"), std::string::npos) << "open and not painted";
 	// The pause was one shot: nothing polls behind an open popup.
 	EXPECT_EQ(t.loop.poll_timeout_ms(), -1);
+}
+
+// #457: an open list the host could not filter is asked about again after the
+// short pause, not after the one before the first opening. The deadline is the
+// loop's own, so it is read and not timed.
+TEST(UiAutoPopup, AnOpenListIsAskedAboutAgainSoonerThanItOpened) {
+	static_assert(lesh::ui::popup_refresh_pause < lesh::ui::popup_open_pause);
+	typed_at t;
+	t.tty.type("cat al");
+	ASSERT_TRUE(t.turn_until([&] { return t.pager().showing(); }));
+	t.tty.type("p");
+	t.loop.turn(50);
+	ASSERT_TRUE(t.pager().stale) << "this host cannot filter";
+	EXPECT_GE(t.loop.poll_timeout_ms(), 0);
+	EXPECT_LE(t.loop.poll_timeout_ms(), static_cast<int>(lesh::ui::popup_refresh_pause.count()) + 1);
+	ASSERT_TRUE(t.turn_until([&] { return !t.pager().stale; }));
+	EXPECT_EQ(t.names.asked.back(), "cat alp");
 }
 
 TEST(UiAutoPopup, ALineThatMovedOnIsNotAskedAbout) {
@@ -166,7 +183,7 @@ TEST(UiAutoPopup, APauseThatEndsWithKeysUnreadAsksAboutTheLineTheyMake) {
 	t.tty.type("cat al");
 	t.loop.turn(50);
 	// The deadline passes with the loop not turning, and Enter arrives.
-	std::this_thread::sleep_for(lesh::ui::popup_pause_length * 2);
+	std::this_thread::sleep_for(lesh::ui::popup_open_pause * 2);
 	t.tty.type("\r");
 	ASSERT_TRUE(t.turn_until([&] { return t.loop.poll_timeout_ms() == -1; }));
 	EXPECT_TRUE(t.loop.editor().buffer.empty());

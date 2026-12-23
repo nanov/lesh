@@ -2296,7 +2296,8 @@ void event_loop::carry_out(const leshper::effects& produced) {
 
 			case effect_index<leshper::popup_pause>:
 				_popup_for = *std::get_if<leshper::popup_pause>(&one);
-				_popup_due = clock::now() + popup_pause_length;
+				_popup_due = clock::now()
+				             + (_popup_for.refresh ? popup_refresh_pause : popup_open_pause);
 				break;
 
 			case effect_index<leshper::disarm_timer>: {

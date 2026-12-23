@@ -356,12 +356,17 @@ struct run_shell_function {
 // pause and then runs `popup_open_automatically`, unless the buffer or the
 // cursor has moved on from these two. One wait at a time - the next of these
 // replaces it - so a run of keys costs one deadline, moved.
+//
+// `refresh`: the popup is open and its list is an earlier word's (#457). That
+// wait is shorter than the first opening's.
 struct popup_pause {
 	generation computed_against;
 	position cursor;
+	bool refresh = false;
 
 	friend bool operator==(const popup_pause& a, const popup_pause& b) noexcept {
-		return a.computed_against == b.computed_against && a.cursor == b.cursor;
+		return a.computed_against == b.computed_against && a.cursor == b.cursor
+		       && a.refresh == b.refresh;
 	}
 };
 

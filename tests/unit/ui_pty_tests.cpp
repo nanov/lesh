@@ -9038,7 +9038,7 @@ TEST(UiPty, TheProtocolsSwitchOffWritesNoneOfTheLayersBytes) {
 
 namespace {
 
-constexpr std::chrono::milliseconds kNoPopupWait{400};
+constexpr std::chrono::milliseconds kNoPopupWait{600};
 
 // A shell with `lesh.complete{ auto = true }`, in a home with `album.txt` and
 // `alpha.txt`, and the screen it is on. Answers the frame's row when asked, as

@@ -566,7 +566,7 @@ Tab inserts, and the second opens.
 When there is nothing to insert, Tab opens the menu as `menu`, `preselect` and
 `enter` say. When only one name is left, Tab inserts it and opens nothing.
 
-**Opening it as you type.** `lesh.complete{ auto = true }` opens the popup 50 ms
+**Opening it as you type.** `lesh.complete{ auto = true }` opens the popup 100 ms
 after the last key, when the cursor is at the end of a word. It is the popup
 `complete_popup` opens, with the same rows, `popup` settings and sources.
 

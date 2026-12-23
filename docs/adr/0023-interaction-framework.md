@@ -1299,7 +1299,7 @@ B6. **Popup as-you-type details.** *Recommend:*
     (`pager_state::automatic`). `step()` ends by looking at what the event did:
     a key that typed or erased and left the cursor at the end of a word raises
     `popup_pause`, and everything else closes an automatic popup. The loop keeps
-    one deadline for it (`popup_pause_length`, 50 ms since #457) in its own poll timeout.
+    one deadline for it (`popup_open_pause`, 100 ms since #457) in its own poll timeout.
     - *A pause and not the async lane.* The completer runs on the loop, so a
       timer keeps it off every key of a run. The minimum is one character,
       since the pause is what limits the work.
@@ -1324,7 +1324,8 @@ B6. **Popup as-you-type details.** *Recommend:*
       over. The completer runs again in the same turn, but only if every
       directory it needs is in the cache. This is about 0.3 ms for 5,000 rows.
     - *Later.* The key changed the question, or a user function answers for this
-      word. The rows stay and the pause asks again.
+      word. The rows stay and lesh asks again 50 ms later
+      (`popup_refresh_pause`).
     - *One result.* The filtered list is the list a fresh query gives.
       `UiPopupRefilter` checks this after every key.
     - *Backspace.* It opens a closed popup only right after an accept, or after

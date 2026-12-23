@@ -685,7 +685,7 @@ void follow_typing(state& current, const event& incoming, const line_before& bef
 	if (reg.popup_dismissed == start)
 		return;
 	reg.popup_dismissed = lesh_registry::no_word;
-	out.push_back(popup_pause{current.gen, current.cursor});
+	out.push_back(popup_pause{current.gen, current.cursor, pager.automatic && pager.open});
 }
 
 } // namespace
