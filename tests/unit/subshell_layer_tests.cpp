@@ -1148,13 +1148,15 @@ TEST_F(SubshellLayerEquivalence, AnOutsidersSignalStillRunsTheTrap) {
 	// trap runs after the substitution, which goes on, in every lane - the
 	// pending ones in signal order.
 	// Two fifos order it: the job signals once the body is running, and the
-	// body (an external `cat`, as the `sleep` it was) ends once it has.
+	// body (an external `cat`, as the `sleep` it was) ends once it has. A
+	// writer sends a line, never just opens and closes: on macOS a reader whose
+	// open returns after that close waits for ever.
 	EXPECT_EQ(run("me=$$\n"
 	              "rm -f up done; mkfifo up done\n"
 	              "trap 'echo trapped-usr1' USR1\n"
 	              "trap 'echo trapped-term' TERM\n"
 	              "( read r <up; kill -s USR1 $me; kill -s TERM $me; echo >done ) &\n"
-	              "x=$(:; : >up; cat done >/dev/null; echo printed); s=$?; echo \"[$x] $s\"\n"
+	              "x=$(:; echo >up; cat done >/dev/null; echo printed); s=$?; echo \"[$x] $s\"\n"
 	              "wait\n")
 	              .out,
 	          "trapped-term\ntrapped-usr1\n[printed] 0\n");
@@ -1174,7 +1176,7 @@ TEST_F(SubshellLayerEquivalence, TheInteractiveDefaultsAreTheSubshells) {
 		"me=$$\n"
 		"rm -f up done; mkfifo up done\n"
 		"( read r <up; kill -s TERM $me; kill -s QUIT $me; echo >done ) &\n"
-		"x=$(:; : >up; cat done >/dev/null; echo printed); s=$?; echo \"outside [$x] $s\"\n"
+		"x=$(:; echo >up; cat done >/dev/null; echo printed); s=$?; echo \"outside [$x] $s\"\n"
 		"wait\necho end\n";
 	const std::string expected = "quit [] 131\nterm [] 143\nint [] 130\npipe [] 143\n"
 	                             "outside [printed] 0\nend\n";
@@ -1527,7 +1529,7 @@ TEST_F(SubshellLayerEquivalence, ParenthesesUnderATrap) {
 	              "me=$$\n"
 	              "rm -f up done; mkfifo up done\n"
 	              "(read r <up; kill -s TERM $me; echo >done) &\n"
-	              "(:; : >up; cat done >/dev/null; echo printed); echo \"outsider $?\"\n"
+	              "(:; echo >up; cat done >/dev/null; echo printed); echo \"outsider $?\"\n"
 	              "wait\n"
 	              "trap - INT TERM\n"
 	              "(trap 'echo sub-int' INT; /bin/sh -c 'kill -s INT $PPID'; echo after-kill);"
