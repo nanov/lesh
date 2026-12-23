@@ -497,6 +497,23 @@ bool terminal::request_palette_query() noexcept {
 	return true;
 }
 
+bool terminal::requery_colors() noexcept {
+	if (!is_terminal() || !_raw || !_keyboard_queried)
+		return false;
+	char batch[kColorQuery.size() + kPaletteQuery.size() + kPrimaryAttributesQuery.size()];
+	std::size_t used = 0;
+	const auto put = [&](std::string_view part) {
+		std::memcpy(batch + used, part.data(), part.size());
+		used += part.size();
+	};
+	put(kColorQuery);
+	if (_palette_queried)
+		put(kPaletteQuery);
+	put(kPrimaryAttributesQuery);
+	++_query_writes;
+	return write_all(_fd, std::string_view{batch, used});
+}
+
 void terminal::keyboard_flags_reported() noexcept {
 	_keyboard = keyboard_protocol::kitty;
 	// The answer usually lands while the first prompt is up: the stack pushes

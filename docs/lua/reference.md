@@ -790,6 +790,9 @@ prompt.
 | `title` | `true` | OSC 2: at the prompt, the directory as zsh's `%(4~\|…/%3~\|%~)` writes it; while a command runs, its command line. |
 | `cursor` | `false` | DECSCUSR: a bar in emacs mode and vi insert mode, a block in vi command and visual mode, and the terminal's own shape (`CSI 0 q`) before a command runs and when the shell exits. Off by default because it overrides the cursor the terminal's own settings choose; a vi user turns it on. |
 | `steady` | `false` | With `cursor`, the steady shapes instead of the blinking ones. |
+| `status` | `true` | Rex only (`REX_SERVER` set): Rex's program status, OSC 7501 (`state=...:app=lesh[:msg=BASE64]`). `idle` at the prompt, `working` with the command line as `msg` while a command runs, and `error` with `msg` = the command line and ` (exit N)` before the prompt that follows a failed command. Exit status 130 (Ctrl-C) counts as idle. A blank line does not send `idle` again. When the user ends the shell (`exit`, Ctrl-D) lesh sends `state=clear`. A hangup sends nothing. Rex shows the state in its tab headers and session picker. |
+| `resume` | `true` | OSC 7577 program resume, only when `OSC7577_TOKEN` is set and well formed (22 to 64 of `A-Za-z0-9_-`): `pid`, `time`, `argv` (lesh's own absolute path) and `cwd`, signed with `mac` = SHA-256 of the report, `:` and the token. The token itself is never written. Sent at the first prompt and at every prompt after a command, so a restored pane starts lesh in the directory it was in. `clear=1` when the user ends the shell, nothing on a hangup. |
+| `progress` | `false` | OSC 9;4, Ghostty and Rex only: `9;4;3` (busy) after Enter, `9;4;0` before the next prompt. Off by default because the terminal then draws a bar for every command. Other terminals get nothing, because to one that reads only iTerm2's OSC 9 the bytes would show as a notification. |
 
 Control bytes in a directory name, a command line or the host name are dropped
 before they are written, so text from outside cannot end a sequence early.
@@ -825,6 +828,8 @@ changes what is shown (#411):
 | `caps` | `lesh.term.caps.FIELD -> string \| boolean` | none: no allocation per read | raises on a write, and on a name that is not a field | available |
 | `osc` | `lesh.term.osc(n, text) -> boolean` | one append to the next frame | raises when `n` is not an integer from 0 to 2^32-1, when `text` is not a string, or when `text` holds a C0 control, DEL, a C1 control (U+0080 to U+009F) or a byte that is not valid UTF-8 | available |
 | `clipboard` | `lesh.term.clipboard(text) -> boolean` | one append to the next frame, base64 in place | raises when `text` is not a string | available |
+| `notify` | `lesh.term.notify(title [, body]) -> boolean` | one append to the next frame | raises when `title` or a given `body` is not a string | available |
+| `progress` | `lesh.term.progress(value [, percent]) -> boolean` | one append to the next frame | raises for a percent outside 0..100 or a `value` of another kind | available |
 
 `lesh.term.caps` is the answer to the probe described under "What lesh asks"
 above. It is not a table. It is a view of the line editor's own record, so a
@@ -871,13 +876,34 @@ it is not kitty, iTerm2, WezTerm, Ghostty or Rex, which take OSC 52 without
 saying so. Before the terminal answers it tries: a terminal that does not
 know OSC 52 ignores it. Reading the clipboard back is not supported.
 
+`lesh.term.notify(title, body)` shows a desktop notification, in the form the
+host reads: OSC 99 to kitty (`i=1:d=0` with the title, then `i=1:p=body`),
+OSC 777 `notify;TITLE;BODY` to Ghostty, Rex and WezTerm, and OSC 9
+`TITLE: BODY` to iTerm2. It is written where `osc` writes. Control characters
+are dropped and a newline or tab becomes a space, so any text is safe; a `;` in
+an OSC 777 title becomes a `,`. The title is kept to 256 bytes and the body to
+1024. It returns `false`, and writes nothing, with no terminal or on any other
+host. lesh sends no notification of its own.
+
+`lesh.term.progress(value, percent)` writes OSC 9;4 (ConEmu's progress, which
+Ghostty and Windows Terminal read) to Ghostty and Rex, where `osc` writes:
+a number 0..100 is that much done (`9;4;1;N`), `true` is busy with no amount
+(`9;4;3`), `false` or nil removes the bar (`9;4;0`), and `'error'` or
+`'paused'` take an optional percent (`9;4;2[;N]`, `9;4;4[;N]`). It returns
+`false` on any other host. The `progress` setting above clears only the bar it
+put up itself.
+
 Three events go with it (see `lesh.on`). `term_caps` runs once, when DA1 closes
 the probe; a handler subscribed after that runs at the next turn of the prompt,
 alone. Its argument is `lesh.term.caps` itself. `color_scheme` runs when the
 terminal reports a switch between light and dark. While at least one
 `color_scheme` handler is subscribed, lesh turns on mode 2031 at each prompt
 (`CSI ? 2031 h`) and turns it off before every command, with the other modes.
-With no handler the mode is never written. A report of the scheme the
+With no handler the mode is written only for the theme: when some colour
+is derived from the terminal's own colours and the terminal answered DECRQM
+2031 with support, lesh turns the mode on as well. On a switch it then asks for
+OSC 10 and 11 again (and the palette, if it asked for it before), and redraws
+the prompt in the re-derived colours. A report of the scheme the
 terminal already reported is not a switch and runs nothing. The handler's
 `ev.scheme` is `"dark"` or `"light"`.
 `focus` runs when the terminal window gains or loses focus (`CSI I`, `CSI
@@ -897,7 +923,7 @@ end)
 lesh.on('focus', function(ev)
   if not ev.focused then lesh.term.osc(2, 'lesh (away)') end
 end)
-lesh.term.osc(9, 'build finished')   -- a notification, where the terminal shows them
+lesh.term.notify('build', 'finished') -- a notification, in the host's form
 lesh.term.clipboard(lesh.var.PWD)    -- copy the directory
 ```
 
