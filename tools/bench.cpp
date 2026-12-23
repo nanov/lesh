@@ -1986,11 +1986,11 @@ int main(int argc, char** argv) {
 	}
 
 	// ONE KEYSTROKE THROUGH THE HOST WITH THE SHIPPED REACTOR SET (#270). The
-	// highlighter and the autosuggester, each on its own fiber, the
+	// highlighter, which parses the line (#455), and the autosuggester, each on its own fiber, the
 	// way a session registers them - so what a built-in reactor adds to every
 	// keystroke is in this number and not beside it. The knowledge answers every
 	// name from a table, so no `$PATH` walk is in it either: what is left is the
-	// editor, the two computes, two applies and one repaint.
+	// editor, the computes, their applies and one repaint.
 	//
 	// A keystroke is timed from the byte being written to the loop being idle
 	// again - every lane parked, the batch applied, the frame painted. Lines of
@@ -2010,7 +2010,8 @@ int main(int argc, char** argv) {
 		driven_loop driver;
 		leshper::registry reg;
 		reg.completion.auto_open = automatic;
-		ui::owned_highlighter hl;
+		ui::line_context lines;
+		ui::owned_highlighter hl{&lines};
 		const ui::vector_history_source history = novel_history(500);
 		ui::owned_autosuggester sugg{&history};
 		idle_shell shell;

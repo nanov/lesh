@@ -9,7 +9,8 @@ architecture review, the tick statement and the later notes — and implemented 
 #198, #199, #200, #201 and #202. Amended by #206 (the yield's price), #208
 (phase 2a: execution as a fiber), #209 (phase 2b: `read` awaits its
 descriptor), #242 (an input wait ends at an abandoning Ctrl-C) and #217 (the
-timed wait takes descriptors). The library evidence is the research note,
+timed wait takes descriptors) and #455 (readers of the line share its parse).
+The library evidence is the research note,
 [2026-08-26 stackful fibers: Tarantool and minicoro](../superpowers/research/2026-08-26-stackful-fibers-tarantool-minicoro.md).
 
 ## Context
@@ -447,6 +448,21 @@ composite waiter, which arrives with phase 2's second customer.
 into a suspended stack is exactly the mid-parse reactor case, and copying is
 worse than owning; and libc syscall hooking — process-global state in a forking,
 exec'ing, job-controlling shell.
+
+**The line has one parse, and its readers share it** (#455). ADR-0008 gives a
+reactor a snapshot of the buffer and ADR-0009 made whoever wanted the line's
+grammar work it out from that copy, because the reader could be on another
+thread. On one thread the copy buys nothing for the readers inside `lesh::ui`:
+`line_context` parses the line once per edit, for whoever asks first, and the
+highlighter and completion walk that tree. A native reader with no reactor of its
+own subscribes and is called from one that exists only while there is a
+subscriber.
+What is left to guard against is a fiber that yields in the middle of the tree
+and is resumed after the line moved on. It keeps a handle, asks for the tree
+again after each yield and is told "stale"; and a text an action is still staging
+is parsed beside the line's, in a second arena, never over it. The token ABI
+keeps its snapshot: a reactor written against it still sees text and nothing
+else.
 
 **Asio was considered and declined.** Asio has no stackful coroutines of its own,
 so "Asio instead of minicoro" means Asio plus C++20 stackless coroutines, and

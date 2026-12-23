@@ -379,7 +379,8 @@ autosuggester reactors (`ui/reactors.h`), the history searcher (`ui/history_sear
 and the two-tier history store itself (`ui/history/`, ADR-0010 — #113's
 `runtime::history_store` and its `history_store_source` adapter stay in the tree
 as the historical implementation and are wired to nothing), the completion sources
-and the token-finding lex behind Tab (`ui/completion.h`), the **directory cache**
+(`ui/completion.h`), the **line context** they and the highlighter read
+(`ui/line_context.h`, #455), the **directory cache**
 both of them and the highlighter read directories through (`ui/directory_cache.h`,
 #249), the shell's own tables
 (`ui/shell_knowledge.h`, `shell_state_knowledge` over shell state), and the one
@@ -451,6 +452,14 @@ an error node, which is a defect that has no other shape: a word whose quote was
 never closed is still a word, so the defect travels on the word and the kind is left
 alone. "Does this tree hold a defect" is the question an executor asks before running
 it, and asking it of the kind alone is how an unterminated quote came to execute.
+
+**Line context** _[lesh]_:
+The one parse of the line being typed, shared by everybody who reads the line
+while it is typed (#455): the text as typed, the shell's grammar options, no alias
+substituted. A reader holds it by a handle and is told "stale" once the line has
+moved on. What the command stands for through its aliases is asked of it
+separately.
+_Avoid_: "context" alone, which is the editing context or a completion context.
 
 **Incomplete** _[lesh]_:
 Said of input the lexer ran out of mid-construct, so more of it would help.

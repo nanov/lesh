@@ -15,13 +15,11 @@
 //   whatever `provider_bundle::completion` names otherwise. `carry_out` runs
 //   it and hands back a VIEW of the answer.
 //
-// WHO CALLS WHAT, ON WHICH THREAD. `classify_command` is asked from a WORKER:
-// it is `lesh_request_command_kind`'s answer and the highlighter is the caller,
-// which is the whole reason F-22 put highlighting off the keystroke path. It
-// touches no member of this object that is not const, and the tables underneath
-// are safe to read by ADR-0009 - the shell owns them and nothing executes while
-// the editor turns. `carry_out` is asked from the LOOP, inside an action, and it
-// is the one that writes `_answer`.
+// WHO CALLS WHAT. `classify_command` is `lesh_request_command_kind`'s answer and
+// its caller is the highlighter's FIBER, off the keystroke path (F-22);
+// `carry_out` is called inside an action, in the key's own turn, and is the one
+// that writes `_answer`. All on one thread (ADR-0011), so both read the shell's
+// tables directly: nothing executes while the editor turns.
 //
 // THE ANSWER'S LIFETIME, stated once and relied on by `completion_candidates`:
 // `_answer` is a member, reused across Tabs so its capacity survives, and the

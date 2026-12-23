@@ -205,12 +205,14 @@ bool contains(const std::vector<std::string>& list, std::string_view one) {
 namespace {
 
 std::vector<std::string> words_of(std::string_view buffer) {
-	lesh::tl::small_string arena;
-	lesh::tl::vector<std::uint32_t> bounds;
-	command_words(buffer, buffer.size(), arena, bounds);
+	line_context lines;
+	const line_context::place at = lines.at(buffer, buffer.size());
+	word_list words;
+	line_context::words_before(at.tree, at.facts, words);
+	words.push(buffer.substr(at.facts.word.offset));
 	std::vector<std::string> out;
-	for (std::size_t i = 0; i + 1 < bounds.size(); i += 2)
-		out.emplace_back(arena.data() + bounds[i], bounds[i + 1]);
+	for (std::size_t i = 0; i < words.size(); ++i)
+		out.emplace_back(words[i]);
 	return out;
 }
 
@@ -757,11 +759,12 @@ TEST_F(LuaCompleteProvider, AProviderMayNotForkAndAnErrorPasses) {
 
 TEST_F(LuaCompleteProvider, APauseStopsASlowFunctionAndLeavesItsWordsToTab) {
 	ASSERT_TRUE(run(R"(
-		spin, calls = true, 0
+		spin, calls, finished = true, 0, 0
 		lesh.complete.provider("slow", function()
 			calls = calls + 1
 			local until_ = os.clock() + (spin and 0.2 or 0)
 			while os.clock() < until_ do end
+			finished = finished + 1
 			return { "alone" }
 		end)
 		lesh.complete.provider("quick", function() return { "alone" } end)
@@ -769,12 +772,10 @@ TEST_F(LuaCompleteProvider, APauseStopsASlowFunctionAndLeavesItsWordsToTab) {
 	EXPECT_EQ(fixture::texts(f.pause("quick al")), (std::vector<std::string>{"alone"}));
 
 	::testing::internal::CaptureStderr();
-	const auto started = std::chrono::steady_clock::now();
 	const completion_result stopped = f.pause("slow al");
-	const auto took = std::chrono::steady_clock::now() - started;
 	EXPECT_TRUE(::testing::internal::GetCapturedStderr().empty()) << "a budget is not an error";
 	EXPECT_TRUE(stopped.candidates.empty()) << "and not the files either";
-	EXPECT_LT(took, std::chrono::milliseconds{150});
+	ASSERT_TRUE(run("assert(finished == 0, finished)")) << "it ran to its end";
 	EXPECT_TRUE(f.pause("slow al").candidates.empty());
 	ASSERT_TRUE(run("assert(calls == 1, calls)")) << "asked again on the next pause";
 

@@ -39,9 +39,10 @@ typedef struct lesh_registry lesh_registry;
 namespace lesh::ui {
 
 class history_source;
+class line_context;
 
-// The highlighter's registration-time context: its per-request arena and the
-// style ids it interned (#124). OPAQUE - defined in reactors.cpp, which like
+// The highlighter's registration-time context: the parse it reads (#455), a
+// per-request arena and the style ids it interned (#124). OPAQUE - defined in reactors.cpp, which like
 // `leshper/builtin_actions.cpp` includes `abi.h` and no other leshper header, so
 // a built-in reactor that wanted a shortcut would not compile.
 //
@@ -52,7 +53,9 @@ class history_source;
 // which is exactly the language-neutral shape #93 asked for.
 struct highlighter;
 
-[[nodiscard]] highlighter* highlighter_create();
+// `lines` is BORROWED: the line's one parse, shared with completion and whoever
+// else reads it. Null, and the highlighter keeps one for itself.
+[[nodiscard]] highlighter* highlighter_create(line_context* lines = nullptr);
 void highlighter_destroy(highlighter* self) noexcept;
 
 // Registers the built-in reactors (F-20/F-22) through the ABI and by no other
@@ -69,15 +72,14 @@ using builtin_spec_lookup = const spec::command_spec* (*)(void* userdata, std::s
 void highlighter_set_specs(highlighter& self, builtin_spec_lookup lookup, void* userdata) noexcept;
 
 // THE GRAMMAR THE LINE WILL RUN UNDER (#452): `syntax::alias_source`'s option
-// bits, by value. The session hands them over at every command boundary, where
-// the shell's options change, so a compute reads no shell state for them and a
-// keystroke pays nothing. Unset: the lesh preset's.
+// bits, by value, for the parse the highlighter reads - `line_context::
+// set_grammar` by another name. Unset: the lesh preset's.
 void highlighter_set_grammar(highlighter& self, std::uint16_t options) noexcept;
 
 // The owner ADR-0007 asks for, so no caller has to remember the pair above.
 class owned_highlighter {
 public:
-	owned_highlighter() : _self(highlighter_create()) {}
+	explicit owned_highlighter(line_context* lines = nullptr) : _self(highlighter_create(lines)) {}
 	~owned_highlighter() { highlighter_destroy(_self); }
 
 	owned_highlighter(const owned_highlighter&) = delete;

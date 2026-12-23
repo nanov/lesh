@@ -3,9 +3,9 @@
 // THE v1 COMPLETER (#139, #137, spec §6.9): three sources, synchronously, inside
 // the loop's own dispatch.
 //
-// WHAT TAB DOES, in one paragraph. The token under the cursor is found with
-// C-6's LEXER - a lex, never a parse: the parser would want a whole grammatical
-// line and the line under a cursor is half typed by definition. The token is
+// WHAT TAB DOES, in one paragraph. The line's one parse (`line_context`, #455)
+// says what the cursor stands on: the word, its command, and what the grammar
+// makes of it, half typed as the line is. The word is
 // then classified into one of three sources: a word in command position
 // completes to command names, a token whose tail is `$name` completes to
 // variable names, and everything else completes to paths. The two name lists
@@ -56,6 +56,7 @@
 // directories Tab lists, kept until a file watch says their entries changed.
 
 #include "ui/completion_provider.h"
+#include "ui/line_context.h"
 #include "ui/shell_knowledge.h"
 #include "leshtl/heap.h"
 #include "leshper/event.h"
@@ -299,7 +300,7 @@ enum class completion_source : std::uint8_t {
 	path = 3,      // everything else
 };
 
-// What the lexer found under the cursor.
+// What stands under the cursor, for the completer.
 struct token_under_cursor {
 	completion_source source = completion_source::none;
 	// The component being completed: [from, cursor). For a path this excludes
@@ -311,7 +312,7 @@ struct token_under_cursor {
 	// A path that is a REDIRECTION's target (#308): files, whatever the
 	// command, so the provider registry is not asked.
 	bool redirect_target = false;
-	// The cursor is inside quotes the word opened, or on a line after a `<<`
+	// The cursor is inside quotes the word opened, or in a here-document's body
 	// (#453): text, which nobody wants completed unasked.
 	bool in_text = false;
 };
@@ -348,6 +349,10 @@ public:
 	// the bench builds without one - is the v1 trio exactly, at exactly its
 	// cost. With one, an argument's command is looked up once per Tab.
 	void set_providers(provider_registry* providers) noexcept { _providers = providers; }
+
+	// THE LINE'S ONE PARSE (#455), borrowed. Null, and the completer keeps one of
+	// its own from the first question on.
+	void set_lines(line_context* lines) noexcept { _lines = lines; }
 
 private:
 	friend class completer_sink;
@@ -388,6 +393,9 @@ private:
 	const directory_reader* _directories;
 	directory_cache* _cache = nullptr;
 	provider_registry* _providers = nullptr;
+	line_context* _lines = nullptr;
+	mutable tl::unique<line_context> _own_lines;
+	[[nodiscard]] line_context& lines() const;
 
 	// THE PROVIDERS' SCRATCH (#308), kept across Tabs at its high-water mark:
 	// the words of the command (an arena and its bounds), and what a provider
@@ -403,8 +411,8 @@ private:
 		std::uint8_t origin = 0;
 		bool replacement = false;
 	};
-	mutable tl::small_string _word_arena;
-	mutable tl::vector<std::uint32_t> _word_bounds;
+	mutable word_list _typed_words;
+	mutable word_list _meant_words;  // with the aliases in place (#456)
 	mutable tl::vector<std::string_view> _words;
 	mutable tl::small_string _staged_text;
 	mutable tl::vector<staged_candidate> _staged;
@@ -444,9 +452,9 @@ private:
 	          const name_matcher& match, bool answered, const completer_sink* sink,
 	          std::size_t replace_from) const;
 	// Whether the held answer still speaks for `query`'s word, by everything but
-	// the letters: the rest of the line, the settings, and the providers.
-	[[nodiscard]] bool speaks_for(const completion_query& query,
-	                              const token_under_cursor& found) const;
+	// the letters: the rest of the line, the settings, and the providers. `found`
+	// is what stands under the cursor then.
+	[[nodiscard]] bool speaks_for(const completion_query& query, token_under_cursor& found) const;
 	// Whether every directory a `held` query lists is in the cache.
 	[[nodiscard]] bool listings_held(const token_under_cursor& found) const;
 	mutable held_answer _held;
@@ -458,25 +466,11 @@ private:
 // The pieces, exposed so the rules can be tested one at a time
 // ---------------------------------------------------------------------------
 
-// C-6, and nothing above it: classify the token under `cursor` (#139, §6.9).
-//
-// A LEX AND NOT A PARSE. Command position is decided from the token stream -
-// a word is a command name when the last significant token before it opened a
-// command (`|`, `&&`, `||`, `;`, `;;`, `;&`, `&`, `(`, `)`, a newline, or the
-// start of input), with leading assignments and redirection targets skipped, the
-// same way `word_role::command_name` falls out of the grammar. Doing it with the
-// parser instead would mean asking a half-typed line for a tree, and the answer
-// on `if [ -f x ]; then gre` is that there is no tree yet.
-[[nodiscard]] token_under_cursor classify_token(std::string_view buffer, std::size_t cursor);
-
-// THE WORDS OF THE COMMAND UNDER THE CURSOR (#308), for the provider registry:
-// the simple command's words up to the cursor, unquoted into `arena` and
-// recorded as (offset, length) pairs in `bounds`, the last pair the word being
-// typed (empty when a fresh word begins). Leading assignments, redirections
-// and their targets, and the reserved words that open a command (`if`,
-// `then`, `do`...) are not words. The same lex as `classify_token`.
-void command_words(std::string_view buffer, std::size_t cursor, tl::small_string& arena,
-                   tl::vector<std::uint32_t>& bounds);
+// What the completer makes of the place the cursor stands at (#139, §6.9):
+// which source, which part of the word is replaced, which directory it names.
+// `at` is `line_context`'s, for this buffer and this cursor.
+[[nodiscard]] token_under_cursor classify_token(std::string_view buffer, std::size_t cursor,
+                                                const syntax::cursor_facts& at);
 
 // The context a provider is told (#308), from the words alone.
 [[nodiscard]] completion_context context_for(std::span<const std::string_view> words,

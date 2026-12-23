@@ -6,6 +6,7 @@
 #include "ui/directory_cache.h"
 #include "ui/fish_completion.h"
 #include "ui/lua_complete_verbs.h"
+#include "ui/line_context.h"
 #include "ui/loop.h"
 #include "ui/reactor_call.h"
 #include "ui/reactors.h"
@@ -297,6 +298,43 @@ TEST_F(AllocationTest, TheMallocCounterCountsAMallocWhenThereIsOne) {
 	});
 	EXPECT_EQ(observed, 4096u);
 	EXPECT_GT(counted, 0u);
+}
+
+TEST_F(AllocationTest, FollowingTheLineAKeyAtATimeNeverReachesTheHeap) {
+	// #455: the line's one parse, and where the cursor stands in it.
+	const std::string line = "if true; then g log --oneline $(echo a | cat) \"$HOME\" >out; fi";
+	class one_alias final : public syntax::alias_source {
+	public:
+		bool lookup_alias(std::string_view name, std::string_view& value) const override {
+			value = "git --no-pager";
+			return name == "g";
+		}
+	};
+	const one_alias aliases;
+	ui::line_context lines;
+	ui::word_list words;
+	syntax::cursor_role role{};
+	const auto type_it = [&] {
+		for (std::size_t i = 0; i <= line.size(); ++i) {
+			const std::string_view typed = std::string_view{line}.substr(0, i);
+			(void)lines.follow(typed, i);
+			const ui::line_context::place at = lines.at(typed, i);
+			ui::line_context::words_before(at.tree, at.facts, words);
+		}
+	};
+	type_it();
+	type_it();
+	EXPECT_EQ(mallocs_during(type_it), 0u);
+	EXPECT_EQ(lines.parses(), 3 * (line.size() + 1));
+	// What an alias stands for is asked when a provider is, not on every key: the
+	// parser's list of the aliases it is inside of is the one block it takes.
+	const std::string_view typed = std::string_view{line}.substr(0, 20);
+	(void)lines.stands_for(lines.at(typed, 20), aliases, role, words);
+	EXPECT_LE(mallocs_during([&] { (void)lines.stands_for(lines.at(typed, 20), aliases, role, words); }),
+	          1u);
+	const std::string_view plain = "git log --oneline";
+	EXPECT_EQ(mallocs_during([&] { (void)lines.stands_for(lines.at(plain, 17), aliases, role, words); }),
+	          0u);
 }
 
 TEST_F(AllocationTest, LoggingOffAllocatesNothingAndEvaluatesNothing) {

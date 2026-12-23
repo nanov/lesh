@@ -27,7 +27,9 @@
 // So the highlighter calls `parse()` itself. C-1 to C-6 froze as leshper's
 // public API when #104 landed, and this is the client that unfreezes nothing -
 // and since Phase B it is the client from OUTSIDE the editor, which is why
-// `lesh_leshper` no longer links `lesh_syntax` at all.
+// `lesh_leshper` no longer links `lesh_syntax` at all. The parse is not the
+// highlighter's own since #455: `line_context` holds the line's one tree, and
+// this reads it.
 //
 // WHY THIS IS A REACTOR AND NOT A KEYSTROKE'S WORK (F-22): classifying a command
 // name touches the filesystem - a PATH sweep with a stat per candidate - and that
@@ -38,13 +40,14 @@
 // a cold `$PATH` costs turns rather than a frozen terminal.
 //
 // THE ARENA. #90 settled "arena per unit of work, reset per request", and the
-// request token hands out none - the helper pool that was to own them never
-// landed and #202 deleted its ticket's remains - so the highlighter carries its
-// own in the registration-time context pointer and rewinds it to a mark at the
-// top of every compute. Nothing points into it once compute returns - emit copies
-// at the call site - which is the lifetime rule #90 made the whole design rest
-// on, and it is what makes the arena survivable across a yield: the fiber that
-// owns the arena is the fiber that is suspended in it.
+// request token hands out none, so the highlighter carries its own in the
+// registration-time context pointer and rewinds it to a mark at the top of every
+// compute. It holds the copy of the line and one byte a token; nothing points
+// into it once compute returns - emit copies at the call site.
+//
+// THE TREE IS `line_context`'s, AND A YIELD IS WHERE IT CAN GO. Every
+// `superseded` poll below asks for it again with the handle and gives up on
+// "stale", before anything of the old tree is read.
 
 #include "ui/reactors.h"
 #include "leshtl/heap.h"
@@ -60,6 +63,7 @@
 // reimplementing prefix search here, which is the C-5 bug class with a different
 // noun.
 #include "ui/history_search.h"
+#include "ui/line_context.h"
 
 #include "leshtl/arena.h"
 #include "leshtl/arena_blocks.h"
@@ -79,12 +83,9 @@ namespace {
 using lesh::tl::buffer_pool;
 using namespace lesh::syntax;
 
-// Sized for the ~120 KB a 4 KiB parse costs (#95's measurement) with room for a
-// line an order of magnitude longer. A paste past it does not fail: the arena
-// falls back to malloc per block and arena_array releases those blocks itself,
-// so the cost of a huge line is heap traffic, which the allocation gate sees,
-// rather than a wrong answer.
-constexpr std::size_t kHighlightArenaBytes = 512u * 1024u;
+// The line and a byte a token. A paste past it falls back to malloc per block,
+// which the allocation gate sees, rather than failing.
+constexpr std::size_t kHighlightArenaBytes = 64u * 1024u;
 
 // How far the segment painter follows quoting inside quoting. A double-quoted
 // run holds expansions, and an expansion's interior is its own sub-parse handled
@@ -96,19 +97,6 @@ constexpr int kMaxSegmentDepth = 8;
 // of two so the test is a mask, and a whole command's worth so the poll is not
 // the sweep's cost.
 constexpr std::uint32_t kPollEvery = 256;
-
-// The highlight parse's grammar: the shell's options (#452) and no alias, for
-// #95's reason below.
-class highlight_grammar final : public alias_source {
-public:
-	bool lookup_alias(std::string_view, std::string_view&) const override { return false; }
-	[[nodiscard]] std::uint16_t grammar_options() const noexcept override { return options; }
-
-	// The lesh preset's, for a highlighter with no session.
-	std::uint16_t options = close_brace_ends_command | groups_in_words | zsh_loop_forms |
-	                        short_loops | short_repeat | zsh_grammar | amp_redirects |
-	                        process_substitution | equals_substitution;
-};
 
 } // namespace
 
@@ -149,8 +137,9 @@ struct highlighter {
 	builtin_spec_lookup specs = nullptr;
 	void* specs_userdata = nullptr;
 
-	// See highlighter_set_grammar.
-	highlight_grammar grammar;
+	// The line's parse, and the one kept here when nobody lent any.
+	lesh::ui::line_context* lines = nullptr;
+	lesh::tl::unique<lesh::ui::line_context> own_lines;
 };
 
 } // namespace lesh::ui
@@ -158,6 +147,7 @@ struct highlighter {
 namespace {
 
 using lesh::ui::highlighter;
+using lesh::ui::line_context;
 
 // The block owner here used to be this file's own `arena_block` - a run of
 // arena bytes that knows whether it came from the arena's MALLOC FALLBACK and
@@ -199,10 +189,10 @@ class painter {
 public:
 	// `is_assignment` is one byte per token, from the arena, or nullptr when
 	// there are no tokens. See mark_assignments.
-	painter(lesh_request* request, const tree& parsed, const highlighter& styles,
-	        char* is_assignment) noexcept
-		: _request(request), _tree(&parsed), _source(parsed.source()), _styles(&styles),
-		  _is_assignment(is_assignment) {}
+	painter(lesh_request* request, line_context::handle line, const tree& parsed,
+	        const highlighter& styles, char* is_assignment) noexcept
+		: _request(request), _line(line), _tree(&parsed), _source(parsed.source()),
+		  _styles(&styles), _is_assignment(is_assignment) {}
 
 	std::int32_t run() noexcept {
 		mark_assignments();
@@ -219,6 +209,7 @@ public:
 
 private:
 	lesh_request* _request;
+	line_context::handle _line;
 	const tree* _tree;
 	std::string_view _source;
 	const highlighter* _styles;
@@ -255,9 +246,15 @@ private:
 	// checking would be safe - the loop drops a stale batch either way - it would
 	// just spend slices on a line the user has already typed past, and hold the
 	// thread while it did.
+	//
+	// AND WHERE THE TREE IS ASKED FOR AGAIN. The line cannot move on without this
+	// request being superseded, so the second test finds nothing the first did
+	// not; it is what makes a mistake there a missing colour and not a read of an
+	// arena somebody rewound.
 	[[nodiscard]] bool superseded() const noexcept {
 		std::int32_t out = 0;
-		return lesh_request_superseded(_request, &out) == LESH_OK && out != 0;
+		return (lesh_request_superseded(_request, &out) == LESH_OK && out != 0)
+		       || _styles->lines->get(_line) != _tree;
 	}
 
 	void emit(std::uint32_t from, std::uint32_t to, std::uint32_t style) const noexcept {
@@ -624,8 +621,8 @@ std::int32_t highlight(lesh_request* request, void* userdata) {
 	// pointer - the WASM insurance ADR-0006 bought - so the copy is the contract
 	// and not an inefficiency, and the arena is where it belongs.
 	//
-	// Declared before the tree so that it OUTLIVES it: the tree's spans and its
-	// source() view point in here.
+	// THE SHARED TREE LIVES IN AN ARENA OF ITS OWN, over a copy of its own; this one
+	// only says which line it is that is asked for.
 	arena_blocks blocks{self->pool};
 	char* snapshot = nullptr;
 	if (length != 0) {
@@ -640,22 +637,21 @@ std::int32_t highlight(lesh_request* request, void* userdata) {
 	}
 
 	const std::string_view source{snapshot == nullptr ? "" : snapshot, length};
-	// THE HIGHLIGHT PARSE PASSES NO ALIAS - only the shell's grammar (#452) - and
-	// that is #95's whole finding: with a table, `alias e='echo '` puts the substituted
-	// tokens in a text region and the `e` the user typed is covered by no token
-	// at all. The painter paints what was typed. (zsh-syntax-highlighting does walk
-	// an alias's words, to colour the alias itself and to know what follows it; the
-	// cost of not doing so is that `w; done` after `alias w='while x; do'` paints
-	// the `done` as an error.)
+	// THE LINE'S ONE PARSE (#455): made here, unless a Tab or another reader came
+	// first. AS TYPED, no alias substituted: the painter paints what is in the
+	// buffer. (zsh-syntax-highlighting does walk an alias's
+	// words, to know what follows it; the cost of not doing so is that `w; done`
+	// after `alias w='while x; do'` paints the `done` as an error.)
 	//
-	// THE REACTOR'S DEPTH LIMIT, because this runs on a reactor fiber's stack and
-	// not on the one the line will run on (parse_context). A line deeper than it
-	// is painted down to the limit and left plain below; the accepted line is
-	// parsed again with the execution limit.
-	const tree parsed = parse(self->pool, source, &self->grammar, parse_context::reactor);
+	// Parsed with the reactor's depth limit: a line deeper than it is painted down
+	// to the limit and left plain below.
+	std::uint64_t generation = 0;
+	(void)lesh_request_generation(request, &generation);
+	const line_context::handle line = self->lines->follow(source, generation);
+	const tree& parsed = *self->lines->get(line);
 	char* assignments =
 		parsed.token_count() == 0 ? nullptr : blocks.take(parsed.token_count(), 1);
-	painter paint{request, parsed, *self, assignments};
+	painter paint{request, line, parsed, *self, assignments};
 	return paint.run();
 }
 
@@ -694,7 +690,15 @@ constexpr style_slot kStyles[] = {
 // header but abi.h. Declared in reactors.h; see the note at the top.
 namespace lesh::ui {
 
-highlighter* highlighter_create() { return tl::make<highlighter>(); }
+highlighter* highlighter_create(line_context* lines) {
+	highlighter* self = tl::make<highlighter>();
+	if (lines == nullptr) {
+		self->own_lines = tl::make_unique<line_context>();
+		lines = self->own_lines.get();
+	}
+	self->lines = lines;
+	return self;
+}
 
 void highlighter_destroy(highlighter* self) noexcept { tl::destroy(self); }
 
@@ -704,7 +708,7 @@ void highlighter_set_specs(highlighter& self, builtin_spec_lookup lookup, void* 
 }
 
 void highlighter_set_grammar(highlighter& self, std::uint16_t options) noexcept {
-	self.grammar.options = options;
+	self.lines->set_grammar(options);
 }
 
 std::size_t register_reactors(lesh_registry& reg, highlighter& self) {
