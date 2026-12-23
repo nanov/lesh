@@ -6,6 +6,7 @@
 #include "interactive_signal_guard.h"
 #include "temp_path.h"
 
+#include <gtest/gtest-spi.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -98,6 +99,57 @@ struct terminal_env_scope {
 	terminal_env_scope(const terminal_env_scope&) = delete;
 	terminal_env_scope& operator=(const terminal_env_scope&) = delete;
 };
+
+// WHEN THE TEST THAT IS RUNNING IS OVER, WHATEVER IT WAITS FOR (#443). Every
+// wait has a budget, but a test with many of them, each running out, still
+// took minutes. Past this no wait waits: the harness fails the test with the
+// bytes seen so far, and what is left of it runs through at once.
+class test_deadline {
+public:
+	static constexpr std::chrono::seconds limit{180};
+
+	[[nodiscard]] static std::chrono::steady_clock::time_point at() {
+		const testing::TestInfo* const running =
+			testing::UnitTest::GetInstance()->current_test_info();
+		const testing::TimeInMillis started =
+			running == nullptr ? 0 : running->result()->start_timestamp();
+		if (running != g_running || started != g_started) {
+			g_running = running;
+			g_started = started;
+			g_at = std::chrono::steady_clock::now() + limit;
+		}
+		return g_at;
+	}
+	// For the test of the deadline itself: this test's is now.
+	static void expire_now() {
+		(void)at();
+		g_at = std::chrono::steady_clock::now();
+	}
+
+private:
+	static inline const testing::TestInfo* g_running = nullptr;
+	static inline testing::TimeInMillis g_started = -1;
+	static inline std::chrono::steady_clock::time_point g_at;
+};
+
+// THE COMMAND SAYS WHEN IT IS RUNNING (#443). A test that types a control key
+// at a running command used to give it 300 ms to start, and under load the key
+// arrived first. `announced("sleep 5")` prints `up-2` from the job itself, on
+// stderr, so a pipe or a `$( )` around it changes nothing; `kSayUp` in front of
+// a builtin or a loop does the same for the shell itself. The mark is computed,
+// so the echo of the typed line is not one. See `wait_until_up`.
+constexpr std::string_view kSayUp = "echo up-$((1 + 1)) >&2; ";
+
+[[nodiscard]] std::string announced(std::string_view command) {
+	return "/bin/sh -c '" + std::string{kSayUp} + "exec " + std::string{command} + "'";
+}
+
+// The same for a command a test STOPS, whose `sh` stays: macOS now and then loses
+// a SIGTSTP that lands while the process is in exec - measured, 4 in 60 under
+// lesh and 2 in 40 under bash - and the time right after the mark is that time.
+[[nodiscard]] std::string announced_to_stop(std::string_view command) {
+	return "/bin/sh -c '" + std::string{kSayUp} + std::string{command} + "; :'";
+}
 
 // The prompt the rc file sets, distinctive enough that nothing else in this file
 // could produce it by accident - and with NO trailing space, because the blitter
@@ -266,8 +318,18 @@ public:
 		if (_master >= 0)
 			::close(_master);
 		if (_child > 0) {
+			// WITH A LIMIT (#443): a child the kernel cannot finish off used to
+			// hold the whole run here.
+			const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds{20};
 			int ignored = 0;
-			::waitpid(_child, &ignored, 0);
+			while (::waitpid(_child, &ignored, WNOHANG) == 0) {
+				if (std::chrono::steady_clock::now() >= limit) {
+					ADD_FAILURE() << "pid " << _child
+					              << " is still exiting 20 s after its SIGKILL; saw: " << _seen;
+					break;
+				}
+				std::this_thread::sleep_for(std::chrono::milliseconds{1});
+			}
 		}
 	}
 
@@ -305,22 +367,11 @@ public:
 	// first, or every wait after the first would answer instantly.
 	[[nodiscard]] bool wait_for(std::string_view needle, std::size_t times = 1,
 	                            std::chrono::milliseconds budget = std::chrono::seconds{10}) {
-		const auto deadline = std::chrono::steady_clock::now() + budget;
-		while (count_of(needle) < times && std::chrono::steady_clock::now() < deadline) {
-			char chunk[512];
-			const ssize_t n = ::read(_master, chunk, sizeof(chunk));
-			if (n > 0) {
-				_seen.append(chunk, static_cast<std::size_t>(n));
-				continue;
-			}
-			if (n == 0)
-				break;  // the slave side is gone
-			if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
-				break;
-			std::this_thread::sleep_for(std::chrono::milliseconds{5});
-		}
-		return count_of(needle) >= times;
+		return read_until([&] { return count_of(needle) >= times; }, budget);
 	}
+
+	// `times` commands spelled with `announced` or `kSayUp` are running.
+	[[nodiscard]] bool wait_until_up(std::size_t times = 1) { return wait_for("up-2", times); }
 
 	// The same wait, ON THE TEXT WITH THE ESCAPE SEQUENCES TAKEN OUT (#201).
 	//
@@ -335,22 +386,7 @@ public:
 	[[nodiscard]] bool wait_for_uncoloured(std::string_view needle, std::size_t times = 1,
 	                                       std::chrono::milliseconds budget =
 	                                           std::chrono::seconds{10}) {
-		const auto deadline = std::chrono::steady_clock::now() + budget;
-		while (count_of_uncoloured(needle) < times
-		       && std::chrono::steady_clock::now() < deadline) {
-			char chunk[512];
-			const ssize_t n = ::read(_master, chunk, sizeof(chunk));
-			if (n > 0) {
-				_seen.append(chunk, static_cast<std::size_t>(n));
-				continue;
-			}
-			if (n == 0)
-				break;  // the slave side is gone
-			if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
-				break;
-			std::this_thread::sleep_for(std::chrono::milliseconds{5});
-		}
-		return count_of_uncoloured(needle) >= times;
+		return read_until([&] { return count_of_uncoloured(needle) >= times; }, budget);
 	}
 
 	// `_seen` with the escape sequences dropped: ESC[ ... final, ESC] ... BEL,
@@ -393,20 +429,7 @@ public:
 	// the caller is about to REPLAY the wire on a model screen and wants the
 	// bytes, not a match in them - it polls its own predicate between drains.
 	void drain_for(std::chrono::milliseconds budget) {
-		const auto deadline = std::chrono::steady_clock::now() + budget;
-		while (std::chrono::steady_clock::now() < deadline) {
-			char chunk[512];
-			const ssize_t n = ::read(_master, chunk, sizeof(chunk));
-			if (n > 0) {
-				_seen.append(chunk, static_cast<std::size_t>(n));
-				continue;
-			}
-			if (n == 0)
-				break;  // the slave side is gone
-			if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
-				break;
-			std::this_thread::sleep_for(std::chrono::milliseconds{5});
-		}
+		(void)read_until([] { return false; }, budget);
 	}
 
 	[[nodiscard]] std::size_t count_of_uncoloured(std::string_view needle) const {
@@ -431,7 +454,7 @@ public:
 	[[nodiscard]] std::optional<int> reap(
 		std::chrono::milliseconds budget = std::chrono::seconds{10}) {
 		const auto deadline = std::chrono::steady_clock::now() + budget;
-		while (std::chrono::steady_clock::now() < deadline) {
+		while (std::chrono::steady_clock::now() < deadline && !past_the_tests_deadline()) {
 			int status = 0;
 			const pid_t done = ::waitpid(_child, &status, WNOHANG);
 			// Keep draining, or a child writing into a full pty buffer never
@@ -463,6 +486,40 @@ public:
 	}
 
 private:
+	// The one read loop: until `done`, the end of the budget or of the test's
+	// time, or the slave side is gone. Answers `done`.
+	template <typename Done>
+	bool read_until(Done done, std::chrono::milliseconds budget) {
+		const auto deadline = std::chrono::steady_clock::now() + budget;
+		while (!done() && std::chrono::steady_clock::now() < deadline
+		       && !past_the_tests_deadline()) {
+			char chunk[512];
+			const ssize_t n = ::read(_master, chunk, sizeof(chunk));
+			if (n > 0) {
+				_seen.append(chunk, static_cast<std::size_t>(n));
+				continue;
+			}
+			if (n == 0)
+				break;  // the slave side is gone
+			if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+				break;
+			std::this_thread::sleep_for(std::chrono::milliseconds{5});
+		}
+		return done();
+	}
+
+	// Fails the test the first time it is so. See `test_deadline`.
+	[[nodiscard]] bool past_the_tests_deadline() {
+		if (std::chrono::steady_clock::now() < test_deadline::at())
+			return false;
+		if (!_reported_deadline)
+			ADD_FAILURE() << "the test ran past its deadline of " << test_deadline::limit.count()
+			              << " s; saw: " << _seen;
+		_reported_deadline = true;
+		return true;
+	}
+
+	bool _reported_deadline = false;
 	int _master = -1;
 	int _slave = -1;
 	pid_t _child = -1;
@@ -1117,6 +1174,20 @@ TEST(UiPty, AChildTrapFiresAfterACommand) {
 	EXPECT_TRUE(shell.wait_for("caught-chld")) << "the CHLD trap never fired; saw: " << shell.seen();
 }
 
+TEST(UiPty, ATestPastItsDeadlineFailsWithWhatWasSeen) {
+	// #443: the harness gives up for the whole test, not for one wait.
+	const scratch_home home{kRc};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt));
+	test_deadline::expire_now();
+	const auto started = std::chrono::steady_clock::now();
+	EXPECT_NONFATAL_FAILURE((void)shell.wait_for("never"), kPrompt.data());
+	EXPECT_FALSE(shell.wait_for("never"));
+	EXPECT_FALSE(shell.reap().has_value());
+	EXPECT_LT(std::chrono::steady_clock::now() - started, std::chrono::seconds{5});
+}
+
 TEST(UiPty, ControlCDuringAForegroundCommandStillYields130AndFiresTheTrap) {
 	// #142's second amendment: delivery is pinned to the shell thread now - the
 	// loop thread and every helper block the caught set at spawn - so a Ctrl-C
@@ -1136,9 +1207,8 @@ TEST(UiPty, ControlCDuringAForegroundCommandStillYields130AndFiresTheTrap) {
 	shell.type("trap 'echo caught-int' INT\r");
 	ASSERT_TRUE(shell.wait_for(kPrompt, 2));
 
-	shell.type("sleep 5\r");
-	// Long enough that the command is certainly running and the editor parked.
-	std::this_thread::sleep_for(std::chrono::milliseconds{300});
+	shell.type(announced("sleep 5") + "\r");
+	ASSERT_TRUE(shell.wait_until_up()) << "saw: " << shell.seen();
 	shell.type("\x03");
 
 	EXPECT_TRUE(shell.wait_for("caught-int")) << "the INT trap did not fire; saw: " << shell.seen();
@@ -1169,11 +1239,11 @@ TEST(UiPty, ControlCDuringAForegroundCommandAbandonsTheRestOfTheLine) {
 	ASSERT_TRUE(shell.alive());
 	ASSERT_TRUE(shell.wait_for(kPrompt));
 
-	shell.type("sleep 5; echo $((1 + 1))-ran-anyway\r");
-	// Long enough that `sleep` is certainly the foreground job and the editor
-	// parked, which is what makes this the during-a-command path and not the
-	// at-the-prompt one the cancel-line tests cover.
-	std::this_thread::sleep_for(std::chrono::milliseconds{300});
+	shell.type(announced("sleep 5") + "; echo $((1 + 1))-ran-anyway\r");
+	// The command is the foreground job and the editor parked, which is what makes
+	// this the during-a-command path and not the at-the-prompt one the cancel-line
+	// tests cover.
+	ASSERT_TRUE(shell.wait_until_up()) << "saw: " << shell.seen();
 	shell.type("\x03");
 
 	// A second prompt is the line being over, however it ended. Waiting on it
@@ -1211,10 +1281,8 @@ TEST(UiPty, ControlZStopsTheForegroundCommandAndReturnsThePrompt) {
 	ASSERT_TRUE(shell.alive());
 	ASSERT_TRUE(shell.wait_for(kPrompt));
 
-	shell.type("sleep 30\r");
-	// Long enough that `sleep` is certainly the foreground job and the editor
-	// parked - the same wait the two Ctrl-C tests above take, for the same reason.
-	std::this_thread::sleep_for(std::chrono::milliseconds{300});
+	shell.type(announced_to_stop("sleep 30") + "\r");
+	ASSERT_TRUE(shell.wait_until_up()) << "saw: " << shell.seen();
 	shell.type("\x1a");
 
 	ASSERT_TRUE(shell.wait_for("stopped: pid "))
@@ -1400,10 +1468,8 @@ TEST(UiPty, ControlZStopsEveryStageOfAForegroundPipeline) {
 	ASSERT_TRUE(shell.alive());
 	ASSERT_TRUE(shell.wait_for(kPrompt));
 
-	shell.type("sleep 30 | sleep 30\r");
-	// Long enough that both stages are certainly running and the editor parked - the
-	// same wait every during-a-command test in this file takes.
-	std::this_thread::sleep_for(std::chrono::milliseconds{300});
+	shell.type(announced_to_stop("sleep 30") + " | " + announced_to_stop("sleep 30") + "\r");
+	ASSERT_TRUE(shell.wait_until_up(2)) << "saw: " << shell.seen();
 	shell.type("\x1a");
 
 	// `times = 2`: the harness counts occurrences rather than searching, so this
@@ -1474,10 +1540,9 @@ TEST(UiPty, ControlCDuringAForegroundPipelineYields130AndAbandonsTheLine) {
 	ASSERT_TRUE(shell.alive());
 	ASSERT_TRUE(shell.wait_for(kPrompt));
 
-	shell.type("sleep 5 | cat; echo $((1 + 1))-pipe-ran-anyway\r");
-	// Long enough that the pipeline is certainly the foreground job and the editor
-	// parked - the same wait the simple-command Ctrl-C tests above take.
-	std::this_thread::sleep_for(std::chrono::milliseconds{300});
+	shell.type(announced("sleep 5") + " | " + announced("cat") +
+	           "; echo $((1 + 1))-pipe-ran-anyway\r");
+	ASSERT_TRUE(shell.wait_until_up(2)) << "saw: " << shell.seen();
 	shell.type("\x03");
 
 	// A second prompt is the line being over, however it ended, and waiting on it
@@ -1508,8 +1573,8 @@ TEST(UiPty, ControlCDuringAForegroundPipelineFiresTheIntTrap) {
 	shell.type("trap 'echo caught-int' INT\r");
 	ASSERT_TRUE(shell.wait_for(kPrompt, 2));
 
-	shell.type("sleep 5 | cat\r");
-	std::this_thread::sleep_for(std::chrono::milliseconds{300});
+	shell.type(announced("sleep 5") + " | " + announced("cat") + "\r");
+	ASSERT_TRUE(shell.wait_until_up(2)) << "saw: " << shell.seen();
 	shell.type("\x03");
 
 	EXPECT_TRUE(shell.wait_for("caught-int"))
@@ -1538,8 +1603,8 @@ TEST(UiPty, ControlCDuringAForegroundSubshellYields130AndAbandonsTheLine) {
 	ASSERT_TRUE(shell.alive());
 	ASSERT_TRUE(shell.wait_for(kPrompt));
 
-	shell.type("(sleep 5); echo $((1 + 1))-sub-ran-anyway\r");
-	std::this_thread::sleep_for(std::chrono::milliseconds{300});
+	shell.type("(" + announced("sleep 5") + "); echo $((1 + 1))-sub-ran-anyway\r");
+	ASSERT_TRUE(shell.wait_until_up()) << "saw: " << shell.seen();
 	shell.type("\x03");
 
 	ASSERT_TRUE(shell.wait_for(kPrompt, 2))
@@ -2544,10 +2609,8 @@ TEST(UiPtyExecution, ControlCMidCommandAbandonsTheLineInBothModes) {
 		ASSERT_TRUE(shell.alive()) << mode_name(execution);
 		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
 
-		shell.type("sleep 5; echo $((1 + 1))-ran-anyway\r");
-		// Long enough that `sleep` is certainly the foreground job and the editor
-		// has parked - the same wait the older Ctrl-C cases take.
-		std::this_thread::sleep_for(std::chrono::milliseconds{300});
+		shell.type(announced("sleep 5") + "; echo $((1 + 1))-ran-anyway\r");
+		ASSERT_TRUE(shell.wait_until_up()) << mode_name(execution) << ": saw: " << shell.seen();
 		shell.type("\x03");
 
 		ASSERT_TRUE(shell.wait_for(kPrompt, 2))
@@ -2571,18 +2634,19 @@ TEST(UiPtyExecution, ControlCInAShellOwnCommandPaintsOneCaretCAndOnePromptInBoth
 	for (const char* execution : kExecutionModes) {
 		// The third is a body in a layer whose `sleep` is spawned under #434's
 		// signal window: the terminal's SIGINT is an outsider's, re-delivered.
-		for (const char* line : {"while :; do :; done; echo $((1 + 1))-ran-anyway",
-		                         "x=$(sleep 5); echo $((1 + 1))-ran-anyway",
-		                         "x=$(:; sleep 5); echo $((1 + 1))-ran-anyway"}) {
+		for (const std::string& line :
+		     {std::string{kSayUp} + "while :; do :; done; echo $((1 + 1))-ran-anyway",
+		      "x=$(" + announced("sleep 30") + "); echo $((1 + 1))-ran-anyway",
+		      "x=$(:; " + announced("sleep 30") + "); echo $((1 + 1))-ran-anyway"}) {
 			const scratch_home home{kRc};
 			shell_on_a_pty shell{home, "xterm-256color", execution};
 			ASSERT_TRUE(shell.alive()) << mode_name(execution);
 			ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
 
-			shell.type(std::string{line} + "\r");
-			std::this_thread::sleep_for(std::chrono::milliseconds{300});
+			shell.type(line + "\r");
+			ASSERT_TRUE(shell.wait_until_up()) << mode_name(execution) << ": saw: " << shell.seen();
 			shell.type("\x03");
-			ASSERT_TRUE(shell.wait_for(kPrompt, 2, std::chrono::seconds{3}))
+			ASSERT_TRUE(shell.wait_for(kPrompt, 2))
 				<< mode_name(execution) << ": `" << line << "`: no prompt; saw: " << shell.seen();
 			// Long enough for a replayed signal to have painted its second frame.
 			shell.drain_for(std::chrono::milliseconds{500});
@@ -2649,10 +2713,11 @@ TEST(UiPtyExecution, ControlCInABusyLoopFiresTheIntTrapOnceAndNoCancelFollowsInB
 
 		shell.type("trap 'echo caught-$((1 + 1)); stop=1' INT\r");
 		ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << mode_name(execution);
-		shell.type("stop=; while [ -z \"$stop\" ]; do :; done; echo loop-$((1 + 1))\r");
-		std::this_thread::sleep_for(std::chrono::milliseconds{300});
+		shell.type("stop=; " + std::string{kSayUp} +
+		           "while [ -z \"$stop\" ]; do :; done; echo loop-$((1 + 1))\r");
+		ASSERT_TRUE(shell.wait_until_up()) << mode_name(execution) << ": saw: " << shell.seen();
 		shell.type("\x03");
-		ASSERT_TRUE(shell.wait_for("loop-2", 1, std::chrono::seconds{3}))
+		ASSERT_TRUE(shell.wait_for("loop-2"))
 			<< mode_name(execution) << ": saw: " << shell.seen();
 		ASSERT_TRUE(shell.wait_for(kPrompt, 3)) << mode_name(execution);
 		shell.drain_for(std::chrono::milliseconds{500});
@@ -2681,8 +2746,8 @@ TEST(UiPtyExecution, ControlZStopsTheForegroundCommandInBothModes) {
 		ASSERT_TRUE(shell.alive()) << mode_name(execution);
 		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
 
-		shell.type("sleep 30\r");
-		std::this_thread::sleep_for(std::chrono::milliseconds{300});
+		shell.type(announced_to_stop("sleep 30") + "\r");
+		ASSERT_TRUE(shell.wait_until_up()) << mode_name(execution) << ": saw: " << shell.seen();
 		shell.type("\x1a");
 
 		ASSERT_TRUE(shell.wait_for("stopped: pid "))
@@ -2926,11 +2991,11 @@ TEST(UiPtyExecution, ReadTakesATypedLineInBothModes) {
 		ASSERT_TRUE(shell.alive()) << mode_name(execution);
 		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
 
-		shell.type("read x\r");
+		shell.type(std::string{kSayUp} + "read x\r");
 		// THE PROMPT DOES NOT COME BACK HERE, and that is the point: `read` is
 		// still running, on a parked fiber in one mode and on a blocked thread in
 		// the other. The line is typed into the COMMAND, not into the editor.
-		std::this_thread::sleep_for(std::chrono::milliseconds{300});
+		ASSERT_TRUE(shell.wait_until_up()) << mode_name(execution) << ": saw: " << shell.seen();
 		shell.type("hello world\r");
 
 		shell.type("echo got=[$x]-$((1 + 1))\r");
@@ -2951,8 +3016,8 @@ TEST(UiPtyExecution, AWhileReadLoopTakesThreeLinesInBothModes) {
 		ASSERT_TRUE(shell.alive()) << mode_name(execution);
 		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
 
-		shell.type("while read l; do echo \"[$l]\"; done\r");
-		std::this_thread::sleep_for(std::chrono::milliseconds{300});
+		shell.type(std::string{kSayUp} + "while read l; do echo \"[$l]\"; done\r");
+		ASSERT_TRUE(shell.wait_until_up()) << mode_name(execution) << ": saw: " << shell.seen();
 		for (const char* line : {"one", "two", "three"}) {
 			shell.type(std::string{line} + "\r");
 			EXPECT_TRUE(shell.wait_for(std::string{"["} + line + "]"))
@@ -2980,18 +3045,21 @@ TEST(UiPtyExecution, ControlCDuringAReadAbandonsTheLineAndAssignsNothingInBothMo
 	// Three shapes, because the interrupt has to travel out of each: the builtin
 	// at the top level, inside a function, and as a `while` condition.
 	for (const char* execution : kExecutionModes) {
-		for (const char* line : {"x=old; read x; echo after-$((1 + 1))",
-		                         "x=old; f() { read x; echo in-f-$((1 + 1)); }; f; echo after-$((1 + 1))",
-		                         "x=old; while read x; do :; done; echo after-$((1 + 1))"}) {
+		// The mark comes after `x=old`: an interrupt before it abandons that too.
+		const std::string start = "x=old; " + std::string{kSayUp};
+		for (const std::string& line :
+		     {start + "read x; echo after-$((1 + 1))",
+		      "f() { read x; echo in-f-$((1 + 1)); }; " + start + "f; echo after-$((1 + 1))",
+		      start + "while read x; do :; done; echo after-$((1 + 1))"}) {
 			const scratch_home home{kRc};
 			shell_on_a_pty shell{home, "xterm-256color", execution};
 			ASSERT_TRUE(shell.alive()) << mode_name(execution);
 			ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
 
-			shell.type(std::string{line} + "\r");
-			std::this_thread::sleep_for(std::chrono::milliseconds{300});
+			shell.type(line + "\r");
+			ASSERT_TRUE(shell.wait_until_up()) << mode_name(execution) << ": saw: " << shell.seen();
 			shell.type("\x03");
-			EXPECT_TRUE(shell.wait_for(kPrompt, 2, std::chrono::seconds{3}))
+			EXPECT_TRUE(shell.wait_for(kPrompt, 2))
 				<< mode_name(execution) << ": `" << line << "`: Ctrl-C did not end the read; saw: "
 				<< shell.seen();
 			shell.drain_for(std::chrono::milliseconds{300});
@@ -3021,12 +3089,14 @@ TEST(UiPtyExecution, ControlCDuringAReadWithAnIntTrapRunsItOnceAndTheReadGoesOnI
 
 		shell.type("trap 'echo caught-$((1 + 1))' INT\r");
 		ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << mode_name(execution);
-		shell.type("read x; echo got=[$x]-$((1 + 1))\r");
-		std::this_thread::sleep_for(std::chrono::milliseconds{300});
+		shell.type(std::string{kSayUp} + "read x; echo got=[$x]-$((1 + 1))\r");
+		ASSERT_TRUE(shell.wait_until_up()) << mode_name(execution) << ": saw: " << shell.seen();
 		shell.type("\x03");
-		std::this_thread::sleep_for(std::chrono::milliseconds{300});
+		// The terminal echoes the key once it has raised the signal and dropped
+		// what was queued, so what is typed after this is the read's.
+		ASSERT_TRUE(shell.wait_for("^C")) << mode_name(execution) << ": saw: " << shell.seen();
 		shell.type("typed\r");
-		EXPECT_TRUE(shell.wait_for("got=[typed]-2", 1, std::chrono::seconds{3}))
+		EXPECT_TRUE(shell.wait_for("got=[typed]-2"))
 			<< mode_name(execution) << ": saw: " << shell.seen();
 		ASSERT_TRUE(shell.wait_for(kPrompt, 3)) << mode_name(execution);
 		shell.drain_for(std::chrono::milliseconds{300});
@@ -3296,13 +3366,13 @@ TEST(UiPtyExecution, AShellThatIsNotAGroupLeaderLeadsOneAndGivesTheTerminalBackI
 		ASSERT_TRUE(shell.alive()) << mode_name(execution);
 		ASSERT_TRUE(shell.wait_for("parent$ ")) << mode_name(execution);
 
-		shell.type("sh -c '\"$LESH\"; read y; echo parent-read=$y-$((2 + 1))'\r");
+		shell.type("sh -c '\"$LESH\"; echo back-$((2 + 1)); read y; echo parent-read=$y-$((2 + 1))'\r");
 		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": " << shell.seen();
 		shell.type("[ \"$(ps -o pgid= -p $$ | tr -d ' ')\" = \"$$\" ] && echo leads-$((1 + 1))\r");
 		EXPECT_TRUE(shell.wait_for("leads-2"))
 			<< mode_name(execution) << ": lesh is not its group's leader; saw: " << shell.seen();
 		shell.type("exit\r");
-		std::this_thread::sleep_for(std::chrono::milliseconds{300});
+		ASSERT_TRUE(shell.wait_for("back-3")) << mode_name(execution) << ": " << shell.seen();
 		shell.type("typed\r");
 		EXPECT_TRUE(shell.wait_for("parent-read=typed-3"))
 			<< mode_name(execution) << ": the terminal did not go back; saw: " << shell.seen();
@@ -3312,12 +3382,12 @@ TEST(UiPtyExecution, AShellThatIsNotAGroupLeaderLeadsOneAndGivesTheTerminalBackI
 TEST(UiPtyExecution, AnRcReadTakesALineFromTheTerminalInBothModes) {
 	// zsh and bash both let a startup file `read` from the terminal: the shell
 	// owns it before the file is read. The line is typed before the first prompt.
-	const std::string rc = std::string{kRc} + "read rcline; echo \"rc-read=[$rcline]\"\n";
+	const std::string rc = std::string{kRc} + "echo rc-up; read rcline; echo \"rc-read=[$rcline]\"\n";
 	for (const char* execution : kExecutionModes) {
 		const scratch_home home{rc};
 		shell_on_a_pty shell{home, "xterm-256color", execution};
 		ASSERT_TRUE(shell.alive()) << mode_name(execution);
-		std::this_thread::sleep_for(std::chrono::milliseconds{300});
+		ASSERT_TRUE(shell.wait_for("rc-up")) << mode_name(execution) << ": saw: " << shell.seen();
 		shell.type("from-tty\r");
 		EXPECT_TRUE(shell.wait_for("rc-read=[from-tty]"))
 			<< mode_name(execution) << ": saw: " << shell.seen();
@@ -4406,7 +4476,7 @@ TEST(UiPtyExecution, AnOverlayShowsLeavesIsDismissedAndNeverEatsEnterInBothModes
 
 namespace {
 
-constexpr std::string_view kBindRc =
+const std::string kBindRc =
 	"PS1='lesh-test>'\n"
 	"pick() {\n"
 	"  printf 'tui-%s\\n' drawn >&2\n"
@@ -4415,8 +4485,8 @@ constexpr std::string_view kBindRc =
 	"  LBUFFER=$out\n"
 	"}\n"
 	"show() { printf 'saw-[%s]-[%s]-%s\\n' \"$LBUFFER\" \"$RBUFFER\" \"$CURSOR\" >&2; }\n"
-	"slow() { sleep 5; LBUFFER='echo never'; }\n"
-	"slowsub() { out=$(sleep 5); echo \"went-on-$((1 + 1))\" >&2; LBUFFER='echo never'; }\n"
+	"slow() { " + announced("sleep 30") + "; LBUFFER='echo never'; }\n"
+	"slowsub() { out=$(" + announced("sleep 30") + "); echo \"went-on-$((1 + 1))\" >&2; LBUFFER='echo never'; }\n"
 	"bind -x '<C-t>' pick\n"
 	"bind -x '<C-]>' show\n"
 	"bind -x '<C-g>' slow\n"
@@ -4490,12 +4560,10 @@ TEST(UiPtyExecution, ControlCInsideABoundFunctionLeavesTheShellAliveInBothModes)
 
 		shell.type("kept");
 		ASSERT_TRUE(shell.wait_for_uncoloured("kept")) << mode_name(execution);
-		shell.type("\x07");   // Ctrl-G: `slow`, a `sleep 5` in the foreground
-		// The wait the other mid-command interrupts take, so `sleep` is certainly
-		// the terminal's foreground job.
-		std::this_thread::sleep_for(std::chrono::milliseconds{300});
+		shell.type("\x07");   // Ctrl-G: `slow`, a `sleep 30` in the foreground
+		ASSERT_TRUE(shell.wait_until_up()) << mode_name(execution) << ": saw: " << shell.seen();
 		shell.type("\x03");
-		ASSERT_TRUE(shell.wait_for(kPrompt, 2, std::chrono::seconds{4}))
+		ASSERT_TRUE(shell.wait_for(kPrompt, 2))
 			<< mode_name(execution) << ": no prompt after Ctrl-C in a bound function; saw: "
 			<< shell.seen();
 		EXPECT_EQ(shell.count_of_uncoloured("echo never"), 0u)
@@ -4522,11 +4590,11 @@ TEST(UiPtyExecution, ControlCInABoundFunctionsCommandSubstitutionAbandonsTheFunc
 		ASSERT_TRUE(shell.alive()) << mode_name(execution);
 		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
 
-		shell.type("\x0e");   // Ctrl-N: `slowsub`, a `$(sleep 5)`
-		std::this_thread::sleep_for(std::chrono::milliseconds{300});
+		shell.type("\x0e");   // Ctrl-N: `slowsub`, a `$(sleep 30)`
+		ASSERT_TRUE(shell.wait_until_up()) << mode_name(execution) << ": saw: " << shell.seen();
 		shell.type("\x03");
-		// WELL INSIDE THE FIVE SECONDS: the child died rather than being waited out.
-		ASSERT_TRUE(shell.wait_for(kPrompt, 2, std::chrono::seconds{3}))
+		// WELL INSIDE THE THIRTY SECONDS: the child died rather than being waited out.
+		ASSERT_TRUE(shell.wait_for(kPrompt, 2))
 			<< mode_name(execution) << ": no prompt soon after Ctrl-C in a bound function; saw: "
 			<< shell.seen();
 		std::this_thread::sleep_for(std::chrono::milliseconds{300});
@@ -4582,8 +4650,8 @@ TEST(UiPtyExecution, ACommandSubstitutionReadsATypedLineAtThePromptInBothModes) 
 		ASSERT_TRUE(shell.alive()) << mode_name(execution);
 		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
 
-		shell.type("x=$(head -1); echo \"got-[$x]-$((1 + 1))\"\r");
-		std::this_thread::sleep_for(std::chrono::milliseconds{300});
+		shell.type("x=$(" + announced("head -1") + "); echo \"got-[$x]-$((1 + 1))\"\r");
+		ASSERT_TRUE(shell.wait_until_up()) << mode_name(execution) << ": saw: " << shell.seen();
 		shell.type("typed-line\r");
 		EXPECT_TRUE(shell.wait_for("got-[typed-line]-2"))
 			<< mode_name(execution) << ": saw: " << shell.seen();
@@ -4636,11 +4704,13 @@ TEST(UiPtyExecution, ControlCInACommandSubstitutionAbandonsTheLineInBothModes) {
 
 		const auto interrupt = [&](const std::string& line) {
 			shell.type(line + "\r");
-			std::this_thread::sleep_for(std::chrono::milliseconds{300});
+			// One command per prompt so far, so this one's is the `prompts`th.
+			EXPECT_TRUE(shell.wait_until_up(prompts))
+				<< mode_name(execution) << ": `" << line << "`; saw: " << shell.seen();
 			shell.type("\x03");
 			++prompts;
-			// Well inside the five seconds: the child died rather than being waited out.
-			EXPECT_TRUE(shell.wait_for(kPrompt, prompts, std::chrono::seconds{3}))
+			// Well inside the thirty seconds: the child died rather than being waited out.
+			EXPECT_TRUE(shell.wait_for(kPrompt, prompts))
 				<< mode_name(execution) << ": no prompt soon after Ctrl-C in `" << line
 				<< "`; saw: " << shell.seen();
 			// And no second prompt: the SIGINT the shell also received was the
@@ -4650,11 +4720,12 @@ TEST(UiPtyExecution, ControlCInACommandSubstitutionAbandonsTheLineInBothModes) {
 				<< mode_name(execution) << ": `" << line << "`; saw: " << shell.seen();
 		};
 
-		interrupt("x=$(sleep 5); echo $((1 + 1))-ran-anyway");
+		const std::string sleeping = announced("sleep 30");
+		interrupt("x=$(" + sleeping + "); echo $((1 + 1))-ran-anyway");
 		// The forked fallback, whose `sleep` replaces the child (#289).
-		interrupt("x=$(:; sleep 5); echo $((1 + 1))-ran-anyway");
-		interrupt("echo \"[$(sleep 5)]-$((1 + 1))\" \"$(echo second-$((1 + 1)) >&2)\"");
-		interrupt("f() { x=$(sleep 5); echo in-f-$((1 + 1)); }; f; echo next-$((1 + 1))");
+		interrupt("x=$(:; " + sleeping + "); echo $((1 + 1))-ran-anyway");
+		interrupt("echo \"[$(" + sleeping + ")]-$((1 + 1))\" \"$(echo second-$((1 + 1)) >&2)\"");
+		interrupt("f() { x=$(" + sleeping + "); echo in-f-$((1 + 1)); }; f; echo next-$((1 + 1))");
 		EXPECT_EQ(shell.count_of("2-ran-anyway"), 0u)
 			<< mode_name(execution) << ": saw: " << shell.seen();
 		EXPECT_EQ(shell.count_of("]-2"), 0u)
@@ -4682,12 +4753,11 @@ TEST(UiPtyExecution, ControlCInACommandSubstitutionFiresTheIntTrapAndTheLineGoes
 
 		shell.type("trap 'echo caught-$((1 + 1))' INT\r");
 		ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << mode_name(execution);
-		shell.type("x=$(sleep 5); echo after-st=$?-$((1 + 1))\r");
-		std::this_thread::sleep_for(std::chrono::milliseconds{300});
+		shell.type("x=$(" + announced("sleep 30") + "); echo after-st=$?-$((1 + 1))\r");
+		ASSERT_TRUE(shell.wait_until_up()) << mode_name(execution) << ": saw: " << shell.seen();
 		shell.type("\x03");
-		EXPECT_TRUE(shell.wait_for("caught-2", 1, std::chrono::seconds{3}))
-			<< mode_name(execution) << ": saw: " << shell.seen();
-		EXPECT_TRUE(shell.wait_for("after-st=130-2", 1, std::chrono::seconds{3}))
+		EXPECT_TRUE(shell.wait_for("caught-2")) << mode_name(execution) << ": saw: " << shell.seen();
+		EXPECT_TRUE(shell.wait_for("after-st=130-2"))
 			<< mode_name(execution) << ": saw: " << shell.seen();
 	}
 }
@@ -4714,11 +4784,14 @@ TEST(UiPtyExecution, ControlCInALayeredCommandSubstitutionActsAsInAForkedOneInBo
 			std::size_t prompts = 1;
 			const std::string lane = fork_lane ? " LESH_SUBSHELL=fork" : "";
 
-			shell.type("x=$(while :; do :; done); echo $((1 + 1))-ran-anyway\r");
-			std::this_thread::sleep_for(std::chrono::milliseconds{300});
+			// The mark is printed inside the layer: writing to fd 2 does not fork it.
+			const std::string busy = "x=$(" + std::string{kSayUp} + "while :; do :; done); ";
+			shell.type(busy + "echo $((1 + 1))-ran-anyway\r");
+			ASSERT_TRUE(shell.wait_until_up())
+				<< mode_name(execution) << lane << ": saw: " << shell.seen();
 			shell.type("\x03");
 			++prompts;
-			EXPECT_TRUE(shell.wait_for(kPrompt, prompts, std::chrono::seconds{3}))
+			EXPECT_TRUE(shell.wait_for(kPrompt, prompts))
 				<< mode_name(execution) << lane << ": saw: " << shell.seen();
 			shell.drain_for(std::chrono::milliseconds{300});
 			EXPECT_EQ(shell.count_of(kPrompt), prompts)
@@ -4734,12 +4807,13 @@ TEST(UiPtyExecution, ControlCInALayeredCommandSubstitutionActsAsInAForkedOneInBo
 			shell.type("trap 'echo caught-$((1 + 1))' INT\r");
 			++prompts;
 			ASSERT_TRUE(shell.wait_for(kPrompt, prompts)) << shell.seen();
-			shell.type("x=$(while :; do :; done); echo after-st=$?-$((1 + 1))\r");
-			std::this_thread::sleep_for(std::chrono::milliseconds{300});
-			shell.type("\x03");
-			EXPECT_TRUE(shell.wait_for("caught-2", 1, std::chrono::seconds{3}))
+			shell.type(busy + "echo after-st=$?-$((1 + 1))\r");
+			ASSERT_TRUE(shell.wait_until_up(2))
 				<< mode_name(execution) << lane << ": saw: " << shell.seen();
-			EXPECT_TRUE(shell.wait_for("after-st=130-2", 1, std::chrono::seconds{3}))
+			shell.type("\x03");
+			EXPECT_TRUE(shell.wait_for("caught-2"))
+				<< mode_name(execution) << lane << ": saw: " << shell.seen();
+			EXPECT_TRUE(shell.wait_for("after-st=130-2"))
 				<< mode_name(execution) << lane << ": saw: " << shell.seen();
 		}
 	}
@@ -4785,17 +4859,17 @@ TEST(UiPtyExecution, ControlZInACommandSubstitutionStopsNothingInBothModes) {
 		ASSERT_TRUE(shell.alive()) << mode_name(execution);
 		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
 
-		shell.type("x=$(sleep 1 | cat); echo after-st=$?-$((1 + 1))\r");
-		std::this_thread::sleep_for(std::chrono::milliseconds{300});
+		shell.type("x=$(" + announced("sleep 1") + " | cat); echo after-st=$?-$((1 + 1))\r");
+		ASSERT_TRUE(shell.wait_until_up()) << mode_name(execution) << ": saw: " << shell.seen();
 		shell.type("\x1a");   // Ctrl-Z
-		EXPECT_TRUE(shell.wait_for("after-st=0-2", 1, std::chrono::seconds{4}))
+		EXPECT_TRUE(shell.wait_for("after-st=0-2"))
 			<< mode_name(execution) << ": saw: " << shell.seen();
 		EXPECT_TRUE(shell.wait_for(kPrompt, 2)) << mode_name(execution);
 		// And the forked fallback, whose `sleep` replaces the child (#289).
-		shell.type("x=$(:; sleep 1); echo after-fb=$?-$((1 + 1))\r");
-		std::this_thread::sleep_for(std::chrono::milliseconds{300});
+		shell.type("x=$(:; " + announced("sleep 1") + "); echo after-fb=$?-$((1 + 1))\r");
+		ASSERT_TRUE(shell.wait_until_up(2)) << mode_name(execution) << ": saw: " << shell.seen();
 		shell.type("\x1a");   // Ctrl-Z
-		EXPECT_TRUE(shell.wait_for("after-fb=0-2", 1, std::chrono::seconds{4}))
+		EXPECT_TRUE(shell.wait_for("after-fb=0-2"))
 			<< mode_name(execution) << ": saw: " << shell.seen();
 		EXPECT_TRUE(shell.wait_for(kPrompt, 3)) << mode_name(execution);
 		EXPECT_EQ(shell.count_of("stopped"), 0u)
@@ -4811,10 +4885,10 @@ TEST(UiPtyExecution, ACommandSubstitutionInTheRcFileReadsTheTerminalInBothModes)
 	// prompt with the shell in the terminal's foreground group.
 	for (const char* execution : kExecutionModes) {
 		const scratch_home home{"PS1='lesh-test>'\n"
-		                        "x=$(head -1); echo \"rc-got-[$x]-$((1 + 1))\"\n"};
+		                        "echo rc-up; x=$(head -1); echo \"rc-got-[$x]-$((1 + 1))\"\n"};
 		shell_on_a_pty shell{home, "xterm-256color", execution};
 		ASSERT_TRUE(shell.alive()) << mode_name(execution);
-		std::this_thread::sleep_for(std::chrono::milliseconds{300});
+		ASSERT_TRUE(shell.wait_for("rc-up")) << mode_name(execution) << ": saw: " << shell.seen();
 		shell.type("from-rc\r");
 		EXPECT_TRUE(shell.wait_for("rc-got-[from-rc]-2"))
 			<< mode_name(execution) << ": saw: " << shell.seen();
@@ -6344,9 +6418,9 @@ TEST(UiPty, AStoppedCommandHandsThePromptItsModesBack) {
 	shell_on_a_pty shell{home};
 	ASSERT_TRUE(shell.alive());
 	ASSERT_TRUE(reach_a_probed_prompt(shell)) << shell.seen();
-	shell.type("sleep 30\r");
+	shell.type(announced_to_stop("sleep 30") + "\r");
 	ASSERT_TRUE(shell.wait_for(kRestore)) << shell.seen();
-	std::this_thread::sleep_for(std::chrono::milliseconds{300});
+	ASSERT_TRUE(shell.wait_until_up()) << shell.seen();
 	const std::size_t before_stop = shell.seen().size();
 	shell.type("\x1a");
 	ASSERT_TRUE(shell.wait_for("stopped: pid ")) << shell.seen();
@@ -6481,10 +6555,10 @@ void expect_typeahead_reaches_the_command(const char* execution) {
 	ASSERT_TRUE(shell.wait_for(kPrompt));
 	shell.type(kLegacyAnswer);
 
-	shell.type("cat -n\rhello\r");
-	// macOS's cat writes at end of input, so the Ctrl-D comes first - after a
-	// pause, so that it is typed to cat rather than ahead with the rest.
-	std::this_thread::sleep_for(std::chrono::milliseconds{300});
+	shell.type(std::string{kSayUp} + "cat -n\rhello\r");
+	// macOS's cat writes at end of input, so the Ctrl-D comes first - once the
+	// line is running, so that it is typed to cat rather than ahead with the rest.
+	ASSERT_TRUE(shell.wait_until_up()) << shell.seen();
 	shell.type("\x04");
 	EXPECT_TRUE(shell.wait_for("1\thello")) << "cat never read it; saw: " << shell.seen();
 	ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << shell.seen();
@@ -6529,8 +6603,8 @@ TEST(UiPtyExecution, KittyTypeAheadReachesTheCommandAsLegacyBytesInBothModes) {
 		ASSERT_TRUE(shell.alive());
 		ASSERT_TRUE(reach_a_kitty_prompt(shell)) << shell.seen();
 
-		shell.type("cat -n\r\x1b[97;5ux\x1b[13u");
-		std::this_thread::sleep_for(std::chrono::milliseconds{300});
+		shell.type(std::string{kSayUp} + "cat -n\r\x1b[97;5ux\x1b[13u");
+		ASSERT_TRUE(shell.wait_until_up()) << shell.seen();
 		shell.type("\x04");
 		EXPECT_TRUE(shell.wait_for("1\t\x01x")) << "saw: " << shell.seen();
 		ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << shell.seen();
