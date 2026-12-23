@@ -988,10 +988,12 @@ void event_loop::want_event_modes() noexcept {
 	(void)_terminal.set_mode(terminal_mode::color_scheme_reports,
 	                         (_shell != nullptr && _shell->terminal_hooked(LESH_HOOK_COLOR_SCHEME))
 	                             || theme_follows_scheme());
-	// MODE 1004 likewise, for a `focus` handler, unless the terminal said it
-	// has no such mode.
+	// MODE 1004 likewise, for a `focus` handler or for `notify` on a host
+	// that does not decide the focus itself (#409), unless the terminal said
+	// it has no such mode.
 	(void)_terminal.set_mode(terminal_mode::focus_reporting,
-	                         _shell != nullptr && _shell->terminal_hooked(LESH_HOOK_FOCUS)
+	                         ((_shell != nullptr && _shell->terminal_hooked(LESH_HOOK_FOCUS))
+	                          || notify_wants_focus())
 	                             && _caps.focus_reporting != capability::no);
 }
 

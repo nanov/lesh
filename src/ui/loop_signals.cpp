@@ -91,6 +91,12 @@ void event_loop::append_prompt_signals(tl::small_string& out, bool ran, int stat
 			_status_sent = static_cast<std::uint8_t>(program_state::idle);
 		}
 	}
+	// THE NOTIFICATION AFTER A LONG COMMAND (#409): one test when off.
+	if (want.notify_ms != 0 && ran && _shell != nullptr)
+		(void)terminal_signals::append_finished_notification(
+			out, terminal_signals::notification_form(_caps.host), want.notify_ms,
+			std::string_view{_accepted.data(), _accepted.size()}, _shell->last_duration_ms(),
+			status, _unfocused_at_start);
 	// OSC 7577 at the first prompt and whenever the terminal comes back from
 	// a command - which may have changed the directory, or been a child that
 	// reported a record of its own on the token it was passed.
@@ -108,8 +114,17 @@ void event_loop::append_prompt_signals(tl::small_string& out, bool ran, int stat
 	}
 }
 
+bool event_loop::notify_wants_focus() const noexcept {
+	if (_options.terminal.notify_ms == 0 || !_options.manage_terminal)
+		return false;
+	const terminal_signals::notify_form form = terminal_signals::notification_form(_caps.host);
+	return form == terminal_signals::notify_form::osc777 || form == terminal_signals::notify_form::osc9;
+}
+
 void event_loop::append_command_signals(tl::small_string& out) {
 	const lua::terminal_settings& want = _options.terminal;
+	// Where the user was as the command started: the last focus report.
+	_unfocused_at_start = _focus == 2;
 	if (want.status && _caps.host == terminal_host::rex) {
 		terminal_signals::append_program_status(out, program_state::working,
 		                                        std::string_view{_accepted.data(), _accepted.size()});

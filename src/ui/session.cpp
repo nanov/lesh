@@ -570,6 +570,7 @@ public:
 	[[nodiscard]] bool terminal_hooked(std::uint32_t event) const override {
 		return _state.hooked(event);
 	}
+	[[nodiscard]] std::uint64_t last_duration_ms() const override { return _last_duration_ms; }
 	void terminal_event(std::uint32_t event, std::int32_t status) override {
 		if (!_state.hooked(event))
 			return;

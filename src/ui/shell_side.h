@@ -99,6 +99,13 @@ public:
 		(void)event;
 		(void)status;
 	}
+
+	// HOW LONG THE LAST `execute` RAN (#409's notification after a long
+	// command), in milliseconds: the time the session already measures for the
+	// prompt's `duration` module and the history, read back - no clock of the
+	// loop's own. 0 for a line that ran nothing. Read only while
+	// `lesh.terminal.notify` is on; the default is the fakes' nothing.
+	[[nodiscard]] virtual std::uint64_t last_duration_ms() const { return 0; }
 };
 
 } // namespace lesh::ui

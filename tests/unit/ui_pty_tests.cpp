@@ -8474,6 +8474,111 @@ TEST(UiPtySignals, NotifyTakesEachHostsFormAndIsRefusedElsewhere) {
 	EXPECT_EQ(shell.count_of("notify;"), 0u) << shell.seen();
 }
 
+// #409 decision 1: `lesh.terminal{ notify = N }`. The test is the terminal: it
+// types the focus reports and reads the notification off the master. A
+// one-second threshold and `sleep 1.1` keep each case short.
+
+namespace {
+
+// Lets the loop take a typed report before the next keys arrive.
+void settle(shell_on_a_pty& shell) {
+	(void)shell.wait_for("never", 1, std::chrono::milliseconds{200});
+}
+
+} // namespace
+
+TEST(UiPtySignals, NotifyIsOffByDefaultNo1004AndNoBytes) {
+	const scratch_home home{kRc};
+	const terminal_env_scope env{{{"TERM_PROGRAM", "ghostty"}}};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt)) << shell.seen();
+	shell.type("\x1b[O");
+	settle(shell);
+	shell.type("sleep 1.1; echo x$((1 + 1))\r");
+	ASSERT_TRUE(shell.wait_for("x2", 1, std::chrono::seconds{10})) << shell.seen();
+	ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << shell.seen();
+	EXPECT_EQ(shell.count_of("\x1b[?1004h"), 0u) << shell.seen();
+	EXPECT_EQ(shell.count_of("\x1b]777;"), 0u) << shell.seen();
+}
+
+TEST(UiPtySignals, NotifyOnGhosttyWatchesTheFocusAndNotifiesOnlyWhenAway) {
+	const scratch_home home{kRc};
+	home.write_config("init.lua", "lesh.terminal{ notify = 1 }\n");
+	const terminal_env_scope env{{{"TERM_PROGRAM", "ghostty"}}};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt)) << shell.seen();
+	ASSERT_TRUE(shell.wait_for("\x1b[?1004h")) << "1004 while editing: " << shell.seen();
+
+	// Away as it started: notified, before the next prompt.
+	shell.type("\x1b[O");
+	settle(shell);
+	std::size_t before = shell.seen().size();
+	shell.type("sleep 1.1\r");
+	const std::string done = "\x1b]777;notify;sleep 1.1;finished in 1s\x1b\\";
+	ASSERT_TRUE(shell.wait_for(done, 1, std::chrono::seconds{10})) << shell.seen();
+	ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << shell.seen();
+	EXPECT_NE(in_order(shell.seen(), {"\x1b[?1004l", done, kPrompt}, before), std::string::npos)
+		<< "1004 off for the command, the notification with the prompt: " << shell.seen();
+	ASSERT_TRUE(shell.wait_for("\x1b[?1004h", 2)) << shell.seen();
+
+	// A failure, still away. (A `;` in the title is a comma in this form.)
+	shell.type("(sleep 1.1; exit 3)\r");
+	ASSERT_TRUE(shell.wait_for("\x1b]777;notify;(sleep 1.1, exit 3);failed (exit 3) after 1s\x1b\\",
+	                           1, std::chrono::seconds{10}))
+		<< shell.seen();
+	ASSERT_TRUE(shell.wait_for(kPrompt, 3)) << shell.seen();
+
+	// Under the threshold, and a Ctrl-C's 130: nothing.
+	shell.type("true\r");
+	ASSERT_TRUE(shell.wait_for(kPrompt, 4)) << shell.seen();
+	shell.type("(sleep 1.1; exit 130)\r");
+	ASSERT_TRUE(shell.wait_for(kPrompt, 5, std::chrono::seconds{10})) << shell.seen();
+	EXPECT_EQ(shell.count_of("\x1b]777;"), 2u) << shell.seen();
+
+	// Back: nothing.
+	shell.type("\x1b[I");
+	settle(shell);
+	before = shell.seen().size();
+	shell.type("sleep 1.1\r");
+	ASSERT_TRUE(shell.wait_for(kPrompt, 6, std::chrono::seconds{10})) << shell.seen();
+	EXPECT_EQ(shell.count_of("\x1b]777;"), 2u) << shell.seen();
+}
+
+TEST(UiPtySignals, NotifyOnKittyLetsTheTerminalDecideAndAsksNoFocus) {
+	const scratch_home home{kRc};
+	home.write_config("init.lua", "lesh.terminal{ notify = 1 }\n");
+	const terminal_env_scope env{{{"TERM_PROGRAM", ""}, {"KITTY_WINDOW_ID", "1"}}};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt)) << shell.seen();
+	shell.type("sleep 1.1\r");
+	ASSERT_TRUE(shell.wait_for("\x1b]99;i=1:d=0:o=unfocused;sleep 1.1\x1b\\"
+	                           "\x1b]99;i=1:p=body;finished in 1s\x1b\\",
+	                           1, std::chrono::seconds{10}))
+		<< shell.seen();
+	ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << shell.seen();
+	EXPECT_EQ(shell.count_of("\x1b[?1004h"), 0u) << shell.seen();
+}
+
+TEST(UiPtySignals, NotifyOnAHostWithNoNotificationAsksNoFocus) {
+	const scratch_home home{kRc};
+	home.write_config("init.lua", "lesh.terminal{ notify = 1 }\n");
+	const terminal_env_scope env{{{"TERM_PROGRAM", "Apple_Terminal"}, {"KITTY_WINDOW_ID", ""}}};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt)) << shell.seen();
+	shell.type("\x1b[O");
+	settle(shell);
+	shell.type("sleep 1.1\r");
+	ASSERT_TRUE(shell.wait_for(kPrompt, 2, std::chrono::seconds{10})) << shell.seen();
+	EXPECT_EQ(shell.count_of("\x1b[?1004h"), 0u) << shell.seen();
+	EXPECT_EQ(shell.count_of("notify;"), 0u) << shell.seen();
+	EXPECT_EQ(shell.count_of("\x1b]9;"), 0u) << shell.seen();
+	EXPECT_EQ(shell.count_of("\x1b]99;"), 0u) << shell.seen();
+}
+
 TEST(UiPtySignals, LuaProgressWritesNineFourOnGhosttyAndRaisesOnNonsense) {
 	const scratch_home home{kRc};
 	home.write_config("init.lua", kSignalsInit);

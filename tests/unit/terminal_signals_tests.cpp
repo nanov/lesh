@@ -157,3 +157,58 @@ TEST(TerminalSignals, NotificationsTakeTheirHostsForm) {
 	signals::append_notification(out, signals::notify_form::osc9, "a\x1b\\b", "c\a");
 	EXPECT_EQ(str(out), "\x1b]9;a\\b: c\x1b\\");
 }
+
+// #409 decision 1: the notification after a long command.
+
+namespace {
+
+std::string finished(signals::notify_form form, std::uint32_t threshold, std::uint64_t ms,
+                     int status, bool unfocused, std::string_view line = "make -j8") {
+	small_string out;
+	const bool wrote =
+		signals::append_finished_notification(out, form, threshold, line, ms, status, unfocused);
+	EXPECT_EQ(wrote, !out.empty());
+	return str(out);
+}
+
+} // namespace
+
+TEST(TerminalSignals, AFinishedCommandTakesEachHostsFormWhenUnfocused) {
+	using signals::notify_form;
+	EXPECT_EQ(finished(notify_form::osc777, 10'000, 12'345, 0, true),
+	          "\x1b]777;notify;make -j8;finished in 12s\x1b\\");
+	EXPECT_EQ(finished(notify_form::osc9, 10'000, 12'345, 0, true),
+	          "\x1b]9;make -j8: finished in 12s\x1b\\");
+	// kitty decides the focus itself: o=unfocused, whatever the loop knows.
+	const std::string kitty = "\x1b]99;i=1:d=0:o=unfocused;make -j8\x1b\\"
+	                          "\x1b]99;i=1:p=body;finished in 12s\x1b\\";
+	EXPECT_EQ(finished(notify_form::osc99, 10'000, 12'345, 0, true), kitty);
+	EXPECT_EQ(finished(notify_form::osc99, 10'000, 12'345, 0, false), kitty);
+	// A failure says so.
+	EXPECT_EQ(finished(notify_form::osc777, 10'000, 61'999, 2, true),
+	          "\x1b]777;notify;make -j8;failed (exit 2) after 61s\x1b\\");
+	// The command line is cleaned and capped as any notification's title.
+	EXPECT_EQ(finished(notify_form::osc777, 1'000, 1'000, 0, true, "a;b\nc\x1b"),
+	          "\x1b]777;notify;a,b c;finished in 1s\x1b\\");
+	const std::string capped =
+		finished(notify_form::osc9, 1'000, 1'000, 0, true, std::string(900, 'x'));
+	EXPECT_EQ(capped, "\x1b]9;" + std::string(256, 'x') + ": finished in 1s\x1b\\");
+}
+
+TEST(TerminalSignals, AFinishedCommandNotifiesFromTheThresholdOnAndNeverFor130) {
+	using signals::notify_form;
+	EXPECT_EQ(finished(notify_form::osc777, 10'000, 9'999, 0, true), "");
+	EXPECT_EQ(finished(notify_form::osc777, 10'000, 10'000, 0, true),
+	          "\x1b]777;notify;make -j8;finished in 10s\x1b\\");
+	EXPECT_EQ(finished(notify_form::osc99, 10'000, 9'999, 0, true), "");
+	// Off is 0, whatever the command took.
+	EXPECT_EQ(finished(notify_form::osc777, 0, 3'600'000, 0, true), "");
+	// Ctrl-C: the user was there.
+	EXPECT_EQ(finished(notify_form::osc777, 10'000, 20'000, 130, true), "");
+	EXPECT_EQ(finished(notify_form::osc99, 10'000, 20'000, 130, true), "");
+	// Focused (or never reported): nothing but kitty's.
+	EXPECT_EQ(finished(notify_form::osc777, 10'000, 20'000, 0, false), "");
+	EXPECT_EQ(finished(notify_form::osc9, 10'000, 20'000, 1, false), "");
+	// A host with no notification gets none.
+	EXPECT_EQ(finished(notify_form::none, 10'000, 20'000, 0, true), "");
+}

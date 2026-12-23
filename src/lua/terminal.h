@@ -21,6 +21,12 @@
 // `OSC7577_TOKEN` - so elsewhere they cost a flag test. `progress` (OSC 9;4,
 // a busy bar while a command runs) is off: it draws on the tab for every
 // command, `ls` included, which is a taste the user opts into.
+//
+// `notify` (#409, owner decision 1) is the one setting that is not a boolean:
+// a desktop notification at the prompt after a command that ran at least
+// this long. Kept in milliseconds; 0 is off, and off is the default - a
+// notification for every long build is a taste too. Lua writes seconds:
+// `notify = 10`, `true` for `kNotifyDefaultMs`, `false` or 0 for off.
 
 #include <cstdint>
 #include <string_view>
@@ -36,12 +42,24 @@ struct terminal_settings {
 	bool status = true;     // OSC 7501 (Rex): idle at the prompt, working, error
 	bool resume = true;     // OSC 7577: how a restored pane starts this lesh again
 	bool progress = false;  // OSC 9;4: busy while a command runs, cleared at the prompt
+	std::uint32_t notify_ms = 0;  // a notification after a command this long; 0 off
 
 	friend constexpr bool operator==(const terminal_settings&, const terminal_settings&) noexcept =
 		default;
 };
 
-// The field a setting's name names, or null for no such setting.
+// `notify = true`: ten seconds.
+inline constexpr std::uint32_t kNotifyDefaultMs = 10'000;
+// The longest threshold `notify` takes, in seconds: what fits in `notify_ms`.
+inline constexpr double kNotifyMostSeconds = 4'294'967.0;
+
+// Whether `name` is `notify`, the one setting that is not a boolean.
+[[nodiscard]] constexpr bool is_notify_setting(std::string_view name) noexcept {
+	return name == "notify";
+}
+
+// The boolean field a setting's name names, or null for no such boolean
+// setting (`notify` included: see `is_notify_setting`).
 [[nodiscard]] inline bool* terminal_setting(terminal_settings& settings,
                                             std::string_view name) noexcept {
 	if (name == "marks")

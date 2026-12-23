@@ -34,6 +34,9 @@
 //                                     kitty (sw.kovidgoyal.net/kitty/desktop-notifications)
 //       OSC 777 ; notify ; TITLE ; BODY ST   Ghostty, Rex, WezTerm (rxvt's form)
 //       OSC 9 ; TEXT ST                      iTerm2
+//   With `:o=unfocused` in kitty's metadata the terminal shows it only when
+//   its window is not focused - the form the automatic notification after a
+//   long command takes (`append_finished_notification`).
 //
 // Every sequence ends in ST (ESC \), as Rex's and kitty's specs write them.
 // Text that came from outside - a command line, a path, a plugin's message -
@@ -94,9 +97,22 @@ void append_progress(tl::small_string& out, progress_state state, int percent = 
 enum class notify_form : std::uint8_t { none, osc9, osc99, osc777 };
 [[nodiscard]] notify_form notification_form(terminal_host host) noexcept;
 // The notification in `form`; nothing for `none`. An empty `body` is a
-// title alone.
+// title alone. `unfocused_only` adds kitty's `o=unfocused`; the other forms
+// have no such key, and the caller decides for them.
 void append_notification(tl::small_string& out, notify_form form, std::string_view title,
-                         std::string_view body);
+                         std::string_view body, bool unfocused_only = false);
+
+// THE NOTIFICATION AFTER A LONG COMMAND (#409, owner decision 1), or nothing:
+// for `line`, which ran `ms` and ended with `status`, when `threshold_ms` is
+// not 0, `ms` reached it and the status is not 130 (Ctrl-C: the user was
+// there). kitty decides the focus itself (`o=unfocused`); the other forms are
+// written only when `unfocused` - the last focus report the loop has. Title:
+// the line, cleaned and capped as any notification's. Body: `finished in Ns`
+// or `failed (exit N) after Ns`, whole seconds rounded down. Answers whether
+// anything was written.
+bool append_finished_notification(tl::small_string& out, notify_form form,
+                                  std::uint32_t threshold_ms, std::string_view line,
+                                  std::uint64_t ms, int status, bool unfocused);
 
 // --- shared -------------------------------------------------------------------
 

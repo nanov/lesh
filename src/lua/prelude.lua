@@ -471,6 +471,9 @@ local complete = setmetatable({}, {
 		return value
 	end,
 	__newindex = function(_, name, value)
+		if value == nil and name == "notify" then
+			value = false
+		end
 		if value == nil then
 			local _, unknown = api.complete_get(type(name) == "string" and name or "")
 			complete_error(name, name == "popup" and "type" or unknown or "type", nil, 2)
@@ -490,11 +493,14 @@ local complete = setmetatable({}, {
 -- The terminal integration (#405), `lesh.complete`'s shape: `lesh.terminal{
 -- title = false, cursor = true }` merges the given fields over what is set,
 -- `lesh.terminal.cursor = true` and `lesh.terminal.cursor` write and read one.
--- Every setting is a boolean; the host reads them at every prompt.
+-- Every setting is a boolean but `notify`, which is a number of seconds
+-- (`true` ten, `false`, 0 or nil off); the host reads them at every prompt.
 
 local terminal
 do
-local terminal_names = { "marks", "cwd", "title", "cursor", "steady", "status", "resume", "progress" }
+local terminal_names = {
+	"marks", "cwd", "title", "cursor", "steady", "status", "resume", "progress", "notify",
+}
 
 local function terminal_error(key, why, value, level)
 	local name = tostring(key)
@@ -511,8 +517,13 @@ local function terminal_error(key, why, value, level)
 		error("lesh.terminal: unknown setting '" .. name .. "'"
 			.. (best and (" (did you mean '" .. best .. "'?)") or ""), level + 1)
 	end
-	error("lesh.terminal: " .. name .. ": expected true or false, not "
-		.. (type(value) == "string" and ("'" .. value .. "'") or type(value)), level + 1)
+	local shown = type(value) == "string" and ("'" .. value .. "'")
+		or type(value) == "number" and tostring(value) or type(value)
+	if key == "notify" then
+		error("lesh.terminal: notify: expected a number of seconds from 0 to 4294967, true or false, not "
+			.. shown, level + 1)
+	end
+	error("lesh.terminal: " .. name .. ": expected true or false, not " .. shown, level + 1)
 end
 
 local function terminal_apply(map, level)
@@ -531,6 +542,9 @@ terminal = setmetatable({}, {
 		return value
 	end,
 	__newindex = function(_, name, value)
+		if value == nil and name == "notify" then
+			value = false
+		end
 		if value == nil then
 			local _, unknown = api.terminal_get(type(name) == "string" and name or "")
 			terminal_error(name, unknown or "type", nil, 2)
@@ -641,6 +655,9 @@ local alias = setmetatable({}, {
 		return (api.alias_get(name))
 	end,
 	__newindex = function(_, name, value)
+		if value == nil and name == "notify" then
+			value = false
+		end
 		if value == nil then
 			value = false
 		end
