@@ -57,6 +57,8 @@ const pid_t g_main_pid = ::getpid();
 // runs at all runs after the write and before the clear.
 signal_hub* g_installed_hub = nullptr;
 
+void interrupt_handler(int signo, siginfo_t* info, void* context);
+
 void fish_style_handler(int signo) {
 	const int saved = errno;
 
@@ -77,6 +79,16 @@ void fish_style_handler(int signo) {
 		g_installed_hub->deliver(signo);
 
 	errno = saved;
+}
+
+// SIGINT'S, WITH ITS SENDER (#458): the keyboard's belongs to the job that is
+// starting, and is passed on instead of becoming an event here.
+void interrupt_handler(int signo, siginfo_t* info, void*) {
+	const int saved = errno;
+	const bool the_jobs = ::getpid() == g_main_pid && runtime::relay_interrupt(info);
+	errno = saved;
+	if (!the_jobs)
+		fish_style_handler(signo);
 }
 
 // --- The theme's variable names (#216) -------------------------------------
@@ -126,7 +138,8 @@ enum class disposition_kind : std::uint8_t { ours, defaulted, ignored, foreign }
 // disposition, and `deliver` declines to chain to it for want of a `siginfo_t`.
 disposition_kind kind_of(const struct sigaction& current) noexcept {
 	if ((current.sa_flags & SA_SIGINFO) != 0)
-		return disposition_kind::foreign;
+		return current.sa_sigaction == &interrupt_handler ? disposition_kind::ours
+		                                                  : disposition_kind::foreign;
 	if (current.sa_handler == &fish_style_handler)
 		return disposition_kind::ours;
 	if (current.sa_handler == SIG_DFL)
@@ -144,11 +157,12 @@ disposition_kind kind_of(const struct sigaction& current) noexcept {
 // number, and inventing a `siginfo_t` to pass would be worse than declining -
 // and `sa_handler` is the wrong member of the union to read for one anyway. It
 // is still TAKEN like any other foreign handler; it is simply chained to by
-// nobody. Nothing lesh installs uses SA_SIGINFO, and the sanitizers' handlers
-// are for signals this hub never touches.
+// nobody. The runtime's own for SIGINT is the exception: it says which plain
+// recorder stands behind it (#458). The sanitizers' handlers are for signals
+// this hub never touches.
 void (*chain_target_of(const struct sigaction& current) noexcept)(int) {
 	if ((current.sa_flags & SA_SIGINFO) != 0)
-		return nullptr;
+		return runtime::recorder_behind(current);
 	if (current.sa_handler == SIG_DFL || current.sa_handler == SIG_IGN)
 		return nullptr;
 	return current.sa_handler;
@@ -446,7 +460,7 @@ bool signal_hub::catches(int signo) const noexcept {
 	struct sigaction now{};
 	if (signo < 0 || signo >= kMaxTrackedSignal || ::sigaction(signo, nullptr, &now) != 0)
 		return false;
-	return (now.sa_flags & SA_SIGINFO) == 0 && now.sa_handler == &fish_style_handler;
+	return kind_of(now) == disposition_kind::ours;
 }
 
 void signal_hub::poke() noexcept {
@@ -550,7 +564,12 @@ bool signal_hub::take_dispositions() noexcept {
 				break;
 		}
 		struct sigaction action{};
-		action.sa_handler = &fish_style_handler;
+		if (signo == SIGINT) {
+			action.sa_sigaction = &interrupt_handler;
+			flags |= SA_SIGINFO;
+		} else {
+			action.sa_handler = &fish_style_handler;
+		}
 		sigemptyset(&action.sa_mask);
 		action.sa_flags = flags;
 		if (::sigaction(signo, &action, nullptr) != 0)
@@ -1892,6 +1911,7 @@ void event_loop::interrupt_from_keys(tl::vector<leshper::event>& events,
 	if (first == events.end())
 		return;
 	events.erase(std::remove_if(first, events.end(), interrupt), events.end());
+	runtime::note_interrupt_key();
 	(void)::raise(SIGINT);
 }
 

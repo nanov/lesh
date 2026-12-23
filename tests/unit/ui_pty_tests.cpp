@@ -1284,6 +1284,53 @@ TEST(UiPty, ATerminalTakenAtThePromptIsTakenBack) {
 			}
 }
 
+TEST(UiPty, ALineWithASyntaxErrorReportsItAndRunsNothing) {
+	// #459: `echo x >` printed x and `cat <<` read the terminal.
+	const scratch_home home{kRc};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt));
+	std::size_t round = 0;
+	for (const char* line : {"echo ran-$((1+1)) >", "echo ran-$((1+1)); cat <<", "echo ran-$((1+1)) )",
+	                         "echo ran-$((1+1)) && || echo b", "echo ran-$((1+1)) ;; echo b",
+	                         "echo ran-$((1+1)); done"}) {
+		SCOPED_TRACE(line);
+		++round;
+		shell.type(std::string{line} + "\r");
+		ASSERT_TRUE(shell.wait_for("parse error near", round)) << shell.seen();
+		shell.type("echo \"st=$?/$((" + std::to_string(round) + "+10))\"\r");
+		ASSERT_TRUE(shell.wait_for("st=1/" + std::to_string(round + 10))) << shell.seen();
+	}
+	EXPECT_EQ(shell.count_of("ran-2"), 0u) << shell.seen();
+	// One that more input can complete still asks for it.
+	shell.type("if true\r");
+	shell.type("then echo done-$((1+1)); fi\r");
+	EXPECT_TRUE(shell.wait_for("done-2")) << shell.seen();
+}
+
+TEST(UiPty, ACtrlCRightBehindTheCommandsStartEndsIt) {
+	// #458: between the Enter and the job's own group having the terminal the
+	// Ctrl-C reached the shell alone, and the command ran on. One round in four
+	// met that window, so twenty rounds miss it about once in three hundred.
+	const scratch_home home{kRc};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt));
+	std::size_t starts = shell.count_of("\x1b]133;C");
+	for (const char* command : {"sleep 60; echo no-$((1+1))", "(sleep 60; sleep 60); echo no-$((1+1))",
+	                            "x=$(sleep 60); echo no-$((1+1))", "x=$(:; sleep 60); echo no-$((1+1))",
+	                            "sleep 60 | cat; echo no-$((1+1))"})
+		for (int round = 0; round < 20; ++round) {
+			SCOPED_TRACE(std::string{command} + " round " + std::to_string(round));
+			const std::size_t prompts = shell.count_of(kPrompt);
+			shell.type(std::string{command} + "\r");
+			ASSERT_TRUE(shell.wait_for("\x1b]133;C", ++starts)) << shell.seen();
+			shell.type("\x03");
+			ASSERT_TRUE(shell.wait_for(kPrompt, prompts + 1)) << shell.seen();
+		}
+	EXPECT_EQ(shell.count_of("no-2"), 0u) << "the rest of the line ran";
+}
+
 TEST(UiPty, AHangupEndsAShellThatIgnoresTheSignal) {
 	// #454's other side: a terminal that is gone is not a stolen one. With
 	// SIGHUP ignored only the failing read can say so.

@@ -1333,12 +1333,37 @@ TEST_F(ExecutorTest, ZshEvalParsesItsWholeStringBeforeRunningAny) {
 }
 
 TEST_F(ExecutorTest, ZshEvalAtAPromptRunsNothingOfADefectiveString) {
-	// An interactive shell's run_parsed lets a defective tree through, so the
-	// whole parse refuses it itself: `eval 'echo b; if'` printed b, status 0.
+	// `eval 'echo b; if'` printed b, status 0.
 	grammar_from_state = true;
 	state.set_interactive(true);
 	EXPECT_EQ(capture("eval 'echo b; if' 2>/dev/null; echo \"st=$?\""), "st=1\n");
 	EXPECT_EQ(capture("eval 'echo a\nfi' 2>/dev/null; echo \"st=$?\""), "st=1\n");
+}
+
+TEST_F(ExecutorTest, AnInteractiveShellRunsNothingOfADefectiveLine) {
+	// #459. What the parser recovered was run: `echo x >` printed x.
+	const lesh::testing::interactive_disposition_guard dispositions;
+	grammar_from_state = true;
+	for (const emulation e : {emulation::lesh, emulation::zsh, emulation::sh, emulation::bash}) {
+		state.install_emulation({e, true});
+		state.set_interactive(true);
+		const int refused = e == emulation::sh ? 2 : 1;  // as a script's
+		for (const char* line : {"ran=1; echo x >", "ran=1; cat <<", "ran=1; foo )", "ran=1 && || ran=1",
+		                         "ran=1 ;; ran=1", "ran=1; done", "ran=1; echo x > >", "ran=1; fi",
+		                         "ran=1; echo a >&", "fi\nran=1"}) {
+			SCOPED_TRACE(line);
+			run("ran=0; true");
+			tree_walking_executor ex{pool, state};
+			::testing::internal::CaptureStderr();
+			const int status = ex.run_input(std::string_view{line});
+			const std::string said = ::testing::internal::GetCapturedStderr();
+			EXPECT_EQ(status, refused);
+			EXPECT_EQ(state.last_status(), refused);
+			EXPECT_NE(said.find("error"), std::string::npos) << said;
+			EXPECT_FALSE(ex.exit_requested());
+			EXPECT_EQ(capture("echo $ran"), "0\n");
+		}
+	}
 }
 
 TEST_F(ExecutorTest, ZshDotScriptsStillReadOneCommandAtATime) {

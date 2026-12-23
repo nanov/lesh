@@ -7,6 +7,11 @@
 #include <cerrno>
 #include <string>
 #include <sys/wait.h>
+#if defined(__APPLE__)
+#include <util.h>
+#else
+#include <pty.h>
+#endif
 #include <unistd.h>
 
 using namespace lesh::runtime;
@@ -986,4 +991,244 @@ TEST(SignalWindow, WhatASubshellResets) {
 	EXPECT_TRUE(s.needs_a_subshell());
 	EXPECT_NE(s.reset_by_subshell() & signal_state::kNeedsASubshell, 0u);
 	s.set_interactive(false);
+}
+
+// --- keyboard_relay (#458) ----------------------------------------------------
+
+namespace {
+
+// A shell with a terminal, played by a forked child of the test on a pty, and
+// the test at the pty's other side, which is what types. `body` runs in the
+// child and says what it saw on `say`; it reads `go` for the test's steps.
+struct relay_stage {
+	int terminal = -1;  // the pty's master
+	int say = -1;
+	int go = -1;
+	pid_t shell = -1;
+
+	template <typename Body>
+	explicit relay_stage(Body body) {
+		int said[2];
+		int step[2];
+		if (::pipe(said) != 0 || ::pipe(step) != 0)
+			return;
+		shell = ::forkpty(&terminal, nullptr, nullptr, nullptr);
+		if (shell == 0) {
+			::signal(SIGINT, SIG_DFL);
+			::signal(SIGTSTP, SIG_IGN);
+			::signal(SIGTTOU, SIG_IGN);
+			::close(said[0]);
+			::close(step[1]);
+			body(said[1], step[0]);
+			::_exit(0);
+		}
+		::close(said[1]);
+		::close(step[0]);
+		say = said[0];
+		go = step[1];
+	}
+	~relay_stage() {
+		::kill(shell, SIGKILL);
+		::close(terminal);
+		::close(say);
+		::close(go);
+		int ignored = 0;
+		(void)::waitpid(shell, &ignored, 0);
+	}
+	[[nodiscard]] char heard() const {
+		char c = '?';
+		while (::read(say, &c, 1) < 0 && errno == EINTR) {
+		}
+		return c;
+	}
+	void type(char key) const { EXPECT_EQ(::write(terminal, &key, 1), 1); }
+	void step() const { EXPECT_EQ(::write(go, "x", 1), 1); }
+};
+
+void tell(int fd, char c) { (void)!::write(fd, &c, 1); }
+void await_step(int fd) {
+	char c = 0;
+	while (::read(fd, &c, 1) < 0 && errno == EINTR) {
+	}
+}
+
+int g_job_says = -1;
+extern "C" void job_heard(int signo) { tell(g_job_says, signo == SIGINT ? 'i' : signo == SIGTSTP ? 'z' : 'e'); }
+
+// A job in a group of its own that says every signal it hears.
+// It ends with the shell, however that ends: nobody else has the pipe's other end.
+pid_t start_job(int say) {
+	int alive[2];
+	if (::pipe(alive) != 0)
+		return -1;
+	const pid_t pid = ::fork();
+	if (pid == 0) {
+		::close(alive[1]);
+		::setpgid(0, 0);
+		g_job_says = say;
+		for (const int signo : {SIGINT, SIGTSTP, SIGUSR1})
+			::signal(signo, job_heard);
+		tell(say, 'r');
+		await_step(alive[0]);
+		::_exit(0);
+	}
+	::close(alive[0]);
+	::setpgid(pid, pid);
+	return pid;
+}
+
+}  // namespace
+
+TEST(KeyboardRelay, AKeyTypedBeforeTheJobExistsReachesItOnce) {
+	for (const char key : {'\x03', '\x1a'}) {
+		SCOPED_TRACE(static_cast<int>(key));
+		const relay_stage stage{[](int say, int go) {
+			signal_state signals;
+			signals.set_trap(SIGINT, "x");
+			keyboard_relay relay;
+			relay.begin(signals, STDIN_FILENO);
+			tell(say, 'b');
+			await_step(go);  // the key was typed; its signal is held
+			const pid_t job = start_job(say);
+			await_step(go);
+			relay.to(job);
+			await_step(go);
+			// USR1 behind it: had the key come twice, it would be before this.
+			::kill(job, SIGUSR1);
+			await_step(go);
+			relay.end();
+			tell(say, signals.pending(SIGINT) ? 'P' : 'n');
+			::kill(job, SIGKILL);
+		}};
+		ASSERT_EQ(stage.heard(), 'b');
+		stage.type(key);
+		// The driver answers with ^C or ^Z once it has sent the signal.
+		char echo[2];
+		ASSERT_EQ(::read(stage.terminal, echo, 2), 2);
+		stage.step();
+		ASSERT_EQ(stage.heard(), 'r');
+		stage.step();
+		EXPECT_EQ(stage.heard(), key == '\x03' ? 'i' : 'z');
+		stage.step();
+		EXPECT_EQ(stage.heard(), 'e');
+		stage.step();
+		EXPECT_EQ(stage.heard(), 'n') << "the job's Ctrl-C was left for the shell as well";
+	}
+}
+
+TEST(KeyboardRelay, AKeyTypedWhileTheShellStillHasTheTerminalIsPassedOn) {
+	const relay_stage stage{[](int say, int go) {
+		signal_state signals;
+		signals.set_trap(SIGINT, "x");
+		keyboard_relay relay;
+		relay.begin(signals, STDIN_FILENO);
+		const pid_t job = start_job(say);
+		relay.to(job);
+		await_step(go);
+		::kill(job, SIGUSR1);
+		await_step(go);
+		relay.end();
+		tell(say, signals.pending(SIGINT) ? 'P' : 'n');
+		::kill(job, SIGKILL);
+	}};
+	ASSERT_EQ(stage.heard(), 'r');
+	stage.type('\x03');
+	EXPECT_EQ(stage.heard(), 'i');
+	stage.step();
+	EXPECT_EQ(stage.heard(), 'e');
+	stage.step();
+	EXPECT_EQ(stage.heard(), 'n');
+}
+
+TEST(KeyboardRelay, AKillFromAProcessOnTheTerminalStaysTheShells) {
+	const relay_stage stage{[](int say, int go) {
+		signal_state signals;
+		signals.set_trap(SIGINT, "x");
+		keyboard_relay relay;
+		relay.begin(signals, STDIN_FILENO);
+		const pid_t job = start_job(say);
+		relay.to(job);
+		await_step(go);
+		const pid_t shell = ::getpid();
+		const pid_t killer = ::fork();
+		if (killer == 0) {
+			::kill(shell, SIGINT);
+			::_exit(0);
+		}
+		int status = 0;
+		while (::waitpid(killer, &status, 0) < 0 && errno == EINTR) {
+		}
+		::kill(job, SIGUSR1);
+		await_step(go);
+		tell(say, signals.pending(SIGINT) ? 'P' : 'n');
+		::kill(job, SIGKILL);
+	}};
+	ASSERT_EQ(stage.heard(), 'r');
+	stage.step();
+	EXPECT_EQ(stage.heard(), 'e') << "the job got the shell's signal";
+	stage.step();
+	EXPECT_EQ(stage.heard(), 'P');
+}
+
+TEST(KeyboardRelay, AKeyForAJobThatNeverStartedIsTheShells) {
+	const relay_stage stage{[](int say, int go) {
+		signal_state signals;
+		signals.set_trap(SIGINT, "x");
+		{
+			keyboard_relay relay;
+			relay.begin(signals, STDIN_FILENO);
+			tell(say, 'b');
+			await_step(go);
+		}
+		tell(say, signals.pending(SIGINT) ? 'P' : 'n');
+		struct sigaction now {};
+		::sigaction(SIGTSTP, nullptr, &now);
+		tell(say, now.sa_handler == SIG_IGN ? 'g' : 'n');
+	}};
+	ASSERT_EQ(stage.heard(), 'b');
+	stage.type('\x03');
+	char echo[2];
+	ASSERT_EQ(::read(stage.terminal, echo, 2), 2);
+	stage.step();
+	EXPECT_EQ(stage.heard(), 'P');
+	EXPECT_EQ(stage.heard(), 'g') << "SIGTSTP is ignored again";
+}
+
+TEST(KeyboardRelay, ASubshellPassesAKeyOnAndDiesOfAnyOther) {
+	// `( a; b )`: the key came while `a` was between its fork and its group, the
+	// subshell died of it and `a` ran on.
+	const relay_stage stage{[](int say, int go) {
+		relay_ends_in_child();  // what a subshell's start does
+		signal_state signals;
+		{
+			keyboard_relay relay;
+			relay.begin(signals, STDIN_FILENO);
+			const pid_t job = start_job(say);
+			relay.to(job);
+			await_step(go);
+			// The shell above passes one on in its own name; here it is the test,
+			// which is this process's parent.
+			await_step(go);
+			relay.end();
+			::kill(job, SIGKILL);
+		}
+		struct sigaction now {};
+		::sigaction(SIGINT, nullptr, &now);
+		tell(say, now.sa_handler == SIG_DFL ? 'd' : 'n');
+		keyboard_relay relay;
+		relay.begin(signals, STDIN_FILENO);
+		::raise(SIGINT);
+		tell(say, 's');  // survived
+	}};
+	ASSERT_EQ(stage.heard(), 'r');
+	stage.type('\x03');
+	EXPECT_EQ(stage.heard(), 'i');
+	stage.step();
+	ASSERT_EQ(::kill(stage.shell, SIGINT), 0);
+	EXPECT_EQ(stage.heard(), 'i');
+	stage.step();
+	EXPECT_EQ(stage.heard(), 'd');
+	int status = 0;
+	ASSERT_EQ(::waitpid(stage.shell, &status, 0), stage.shell);
+	EXPECT_TRUE(WIFSIGNALED(status) && WTERMSIG(status) == SIGINT) << status;
 }

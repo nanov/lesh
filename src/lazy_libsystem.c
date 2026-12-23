@@ -152,8 +152,10 @@ struct row {
 	void** slot;
 };
 
-/* sigaction: SIGPIPE's handler, `die_of_sigpipe` (runtime/signals.cpp). */
-static const struct row for_sigpipe[] = {ROW(_exit), ROW(pthread_sigmask), ROW(raise), {0}};
+/* sigaction: SIGPIPE's handler, `die_of_sigpipe`, and SIGINT's,
+ * `record_interrupt`, whose kill waits for a fork (runtime/signals.cpp). */
+static const struct row for_sigpipe[] = {ROW(__error), ROW(_exit), ROW(getpid),
+                                         ROW(pthread_sigmask), ROW(raise), {0}};
 /* tcgetattr and pipe: the prompt's handlers, `fish_style_handler` (ui/loop.cpp)
  * and `fatal_restore_handler` (ui/tty.cpp), installed after both. */
 static const struct row for_handlers[] = {ROW(getpgrp), ROW(getpid),    ROW(raise), ROW(sigaction),

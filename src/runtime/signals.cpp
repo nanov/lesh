@@ -44,7 +44,33 @@ volatile sig_atomic_t g_any_pending = 0;
 volatile sig_atomic_t g_pipe_owned = 0;
 volatile sig_atomic_t g_pipe_caught = 0;
 
+namespace {
+// #458. Which of the keyboard's signals arrived and are nobody's yet, by
+// signal; whether they are being held for a job about to start; and where to
+// send them once it has: its group, negative, as kill(2) names one.
+volatile sig_atomic_t g_key_interrupt = 0;
+volatile sig_atomic_t g_key_stop = 0;
+volatile sig_atomic_t g_relay_holds = 0;
+volatile sig_atomic_t g_relay_to = 0;
+// The terminal, and the second (CLOCK_MONOTONIC) the job began.
+volatile sig_atomic_t g_relay_tty = -1;
+volatile sig_atomic_t g_relay_since = 0;
+// In a subshell, the shell that forked it: a key that shell passes on is one
+// here too. 0 in the shell itself.
+volatile sig_atomic_t g_relay_above = 0;
+// Whether SIGTSTP is caught for the relay, and the process that installed the
+// handlers: in any other they are a fork's leftovers.
+volatile sig_atomic_t g_relay_stops = 0;
+volatile sig_atomic_t g_handlers_of = 0;
+}  // namespace
+
 void forget_pending_signals() noexcept {
+	g_relay_above = 0;
+	g_key_interrupt = 0;
+	g_key_stop = 0;
+	g_relay_holds = 0;
+	g_relay_to = 0;
+	g_relay_stops = 0;
 	for (int signo = 0; signo < kMaxSignal; ++signo)
 		g_pending[signo] = 0;
 	g_any_pending = 0;
@@ -83,6 +109,126 @@ extern "C" void record_signal(int signo) {
 		g_pending[signo] = 1;
 		g_any_pending = 1;
 	}
+}
+
+// Whether the siginfo names a sender. Darwin's may not: the slot an earlier
+// delivery of the same batch took (#442), or one that a child's exit, stop or
+// continue wrote over (#445).
+bool names_a_sender(pid_t sender, int code) noexcept {
+#if defined(__APPLE__)
+	return !(sender == 0 && code == 0) && !(code >= CLD_EXITED && code <= CLD_CONTINUED);
+#else
+	(void)sender;
+	(void)code;
+	return true;
+#endif
+}
+
+#if defined(__APPLE__)
+using sysctl_fn = int (*)(int*, u_int, void*, size_t*, void*, size_t);
+// Not a stub of lazy_libsystem.c: a handler's functions are filled there at the
+// first sigaction, which every run makes, and only a handler that asks who sent
+// a signal needs this one. Filled before such a handler is installed.
+sysctl_fn g_sysctl = nullptr;
+sysctl_fn find_sysctl() noexcept {
+	if (g_sysctl == nullptr)
+		g_sysctl = reinterpret_cast<sysctl_fn>(lesh_lazy_symbol("sysctl"));
+	return g_sysctl;
+}
+
+bool process_of(pid_t pid, struct kinfo_proc& info) noexcept {
+	const sysctl_fn fn = find_sysctl();
+	int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, static_cast<int>(pid)};
+	size_t size = sizeof info;
+	return fn != nullptr && pid > 0 && fn(mib, 4, &info, &size, nullptr, 0) == 0 && size != 0;
+}
+
+// Whether `sender` can be what writes this terminal's keys. See keyboard_relay.
+bool may_be_the_emulator(pid_t sender) noexcept {
+	const pid_t self = ::getpid();
+	struct kinfo_proc its;  // not cleared: that is a call to memset
+	struct kinfo_proc own;
+	if (sender == self || !process_of(sender, its) || !process_of(self, own))
+		return false;
+	if (its.kp_eproc.e_tdev == own.kp_eproc.e_tdev)
+		return false;
+	if (its.kp_eproc.e_tdev == NODEV)
+		return true;
+	pid_t at = own.kp_eproc.e_ppid;
+	for (int depth = 0; at > 1 && depth < 64; ++depth) {
+		if (at == sender)
+			return true;
+		at = parent_of(at);
+	}
+	return false;
+}
+#endif
+
+bool from_the_keyboard(const siginfo_t* info) noexcept {
+	if (info == nullptr)
+		return false;
+	if (g_relay_holds != 0 && g_relay_above != 0 && info->si_pid == g_relay_above)
+		return true;
+#if defined(__APPLE__)
+	// A slot another signal emptied: a key's, as far as anybody can tell. One a
+	// child's exit wrote over is taken for a kill by that child.
+	if (info->si_pid == 0)
+		return true;
+	if (!names_a_sender(info->si_pid, info->si_code) || !may_be_the_emulator(info->si_pid))
+		return false;
+	// A job that has had the terminal for a while gets its keys itself.
+	const int tty = static_cast<int>(g_relay_tty);
+	struct timespec now {};
+	return g_relay_to == 0 || ::clock_gettime(CLOCK_MONOTONIC, &now) != 0 ||
+	       now.tv_sec - g_relay_since <= keyboard_relay::kHandoffBound ||
+	       ::tcgetpgrp(tty) == ::getpgrp();
+#else
+	return info->si_code == SI_KERNEL;
+#endif
+}
+
+// A CHILD THAT HAS NOT STARTED ITS COMMAND still has the shell's handler, and a
+// signal recorded there would be forgotten at the exec: it gets what the
+// command would have got. True when that is what this is.
+bool default_in_fork(int signo) noexcept {
+	if (::getpid() == g_handlers_of)
+		return false;
+	struct sigaction dfl {};
+	dfl.sa_handler = SIG_DFL;
+	sigemptyset(&dfl.sa_mask);
+	(void)::sigaction(signo, &dfl, nullptr);
+	(void)::raise(signo);  // held until the handler returns
+	return true;
+}
+
+extern "C" void record_interrupt(int signo, siginfo_t* info, void*) {
+	const int saved = errno;
+	if (!default_in_fork(signo) && !relay_interrupt(info))
+		record_signal(signo);
+	errno = saved;
+}
+
+// A subshell's, whose SIGINT is at its default, while its keyboard_relay lives:
+// the key is the job's, and any other is still its end.
+extern "C" void relay_or_die(int signo, siginfo_t* info, void*) {
+	const int saved = errno;
+	if (!default_in_fork(signo) && !relay_interrupt(info)) {
+		g_handlers_of = 0;
+		(void)default_in_fork(signo);
+	}
+	errno = saved;
+}
+
+// Caught only while a keyboard_relay lives; the shell itself never stops.
+extern "C" void relay_stop(int signo, siginfo_t* info, void*) {
+	const int saved = errno;
+	if (!default_in_fork(signo) && from_the_keyboard(info)) {
+		if (g_relay_to != 0)
+			(void)::kill(static_cast<pid_t>(g_relay_to), signo);
+		else
+			g_key_stop = 1;
+	}
+	errno = saved;
 }
 
 // SIGPIPE's DEFAULT ACTION, kept answerable (#233): see g_pipe_owned. Outside a
@@ -476,13 +622,24 @@ void signal_state::install(int signo) {
 			sa.sa_handler = signo == SIGPIPE ? catch_broken_pipe : SIG_DFL;
 			break;
 		case disposition::ignore:         sa.sa_handler = SIG_IGN; break;
-		case disposition::handler:        sa.sa_handler = record_signal; break;
+		case disposition::handler:
+			g_handlers_of = ::getpid();
+			if (signo == SIGINT) {
+#if defined(__APPLE__)
+				(void)find_sysctl();
+#endif
+				sa.sa_sigaction = record_interrupt;
+			} else
+				sa.sa_handler = record_signal;
+			break;
 	}
 	sigemptyset(&sa.sa_mask);
 	// SA_RESTART so a signal with a handler does not turn every blocking read
 	// into EINTR that callers would have to retry by hand - except while `wait`
 	// blocks, which a trapped signal must interrupt (set_restart).
 	sa.sa_flags = _restart_off && effective == disposition::handler ? 0 : SA_RESTART;
+	if (signo == SIGINT && effective == disposition::handler)
+		sa.sa_flags |= SA_SIGINFO;  // whose it is: see keyboard_relay
 	sigaction(signo, &sa, nullptr);
 }
 
@@ -709,6 +866,8 @@ void signal_state::note_pending(int signo) {
 void signal_state::discard_pending(int signo) {
 	if (signo > 0 && signo < kMaxSignal)
 		g_pending[signo] = 0;
+	if (signo == SIGINT)
+		g_key_interrupt = 0;
 }
 
 bool signal_state::take_pending(int& signo) {
@@ -730,6 +889,8 @@ bool signal_state::take_pending(int& signo) {
 			break;
 		}
 		g_pending[i] = 0;
+		if (i == SIGINT)
+			g_key_interrupt = 0;  // the shell's own from here on
 		found = i;
 	}
 	if (found == 0)
@@ -773,6 +934,7 @@ void signal_state::reset_for_subshell() {
 			install(i);  // the text stays; only the action reverts
 		}
 	}
+	relay_ends_in_child();
 	reset_debug_for_subshell();
 	// SIGPIPE'S DEFAULT IS PUT BACK EXPLICITLY (#233), handler or not: a child of
 	// the interactive host forks holding the host's own SIG_IGN, which the trap
@@ -804,6 +966,7 @@ void signal_state::adopt_table_in_child(const saved_table* before) {
 		for (int i = 1; i < kMaxSignal; ++i)
 			if (before->_entries[i].how != _entries[i].how)
 				install(i);
+	relay_ends_in_child();
 	// reset_for_subshell's SIGPIPE rule (#233).
 	if (_entries[SIGPIPE].how == disposition::default_action &&
 	    !_entries[SIGPIPE].inherited_ignore_stands)
@@ -872,6 +1035,188 @@ void signal_state::ignore_interrupts_for_async() {
 	set_ignore(SIGQUIT);
 }
 
+// --- keyboard_relay (#458) ----------------------------------------------------
+
+bool relay_interrupt(const siginfo_t* info) noexcept {
+	if (!from_the_keyboard(info))
+		return false;
+	if (g_relay_to != 0)
+		return ::kill(static_cast<pid_t>(g_relay_to), SIGINT) == 0;
+	g_key_interrupt = 1;
+	return g_relay_holds != 0;
+}
+
+void note_interrupt_key() noexcept { g_key_interrupt = 1; }
+
+void (*recorder_behind(const struct sigaction& current) noexcept)(int) {
+	return (current.sa_flags & SA_SIGINFO) != 0 && current.sa_sigaction == record_interrupt
+	           ? record_signal
+	           : nullptr;
+}
+
+void keyboard_relay::begin(const signal_state& signals, int tty) noexcept {
+	if (_on || g_relay_holds != 0)
+		return;
+	_on = true;
+	g_handlers_of = ::getpid();
+	g_key_stop = 0;
+#if defined(__APPLE__)
+	// The editor's SIGINT handler asks for the sender too, and it installs no
+	// handler here.
+	(void)find_sysctl();
+	struct timespec now {};
+	(void)::clock_gettime(CLOCK_MONOTONIC, &now);
+	g_relay_since = static_cast<sig_atomic_t>(now.tv_sec);
+#endif
+	g_relay_tty = tty;
+	g_relay_holds = 1;
+	struct sigaction now_int {};
+	if (g_relay_above != 0 && ::sigaction(SIGINT, nullptr, &now_int) == 0 &&
+	    (now_int.sa_flags & SA_SIGINFO) == 0 && now_int.sa_handler == SIG_DFL) {
+		struct sigaction pass {};
+		pass.sa_sigaction = relay_or_die;
+		sigemptyset(&pass.sa_mask);
+		pass.sa_flags = SA_SIGINFO | SA_RESTART;
+		_dies = ::sigaction(SIGINT, &pass, nullptr) == 0;
+	}
+	// One that came since the last command boundary is the job's as well.
+	if (g_key_interrupt != 0)
+		g_pending[SIGINT] = 0;
+	// A user's trap or ignore of SIGTSTP is not the shell's ignore.
+	if (signals.disposition_of(SIGTSTP) == disposition::default_action) {
+		struct sigaction stop {};
+		stop.sa_sigaction = relay_stop;
+		sigemptyset(&stop.sa_mask);
+		stop.sa_flags = SA_SIGINFO | SA_RESTART;
+		g_relay_stops = 1;
+		_stops = ::sigaction(SIGTSTP, &stop, &_stop_was) == 0;
+	}
+}
+
+void keyboard_relay::to(pid_t group) noexcept {
+	if (!_on || group <= 0)
+		return;
+	// In this order: a signal between the two is sent by its handler, one before
+	// them is found held, and neither is both.
+	g_relay_to = -group;
+	if (g_key_interrupt != 0) {
+		g_key_interrupt = 0;
+		(void)::kill(-group, SIGINT);
+	}
+	if (g_key_stop != 0) {
+		g_key_stop = 0;
+		(void)::kill(-group, SIGTSTP);
+	}
+}
+
+void keyboard_relay::end() noexcept {
+	if (!_on)
+		return;
+	_on = false;
+	g_relay_to = 0;
+	g_relay_holds = 0;
+	if (_stops)
+		(void)::sigaction(SIGTSTP, &_stop_was, nullptr);
+	g_relay_stops = 0;
+	if (_dies) {
+		_dies = false;
+		// Held across the change, as in fork_for_keys.
+		sigset_t just_int;
+		sigset_t was;
+		sigemptyset(&just_int);
+		sigaddset(&just_int, SIGINT);
+		(void)::sigprocmask(SIG_BLOCK, &just_int, &was);
+		struct sigaction dfl {};
+		dfl.sa_handler = SIG_DFL;
+		sigemptyset(&dfl.sa_mask);
+		(void)::sigaction(SIGINT, &dfl, nullptr);
+		if (g_key_interrupt != 0)
+			(void)::raise(SIGINT);
+		(void)::sigprocmask(SIG_SETMASK, &was, nullptr);
+		return;
+	}
+	if (g_key_interrupt != 0) {
+		g_pending[SIGINT] = 1;
+		g_any_pending = 1;
+	}
+}
+
+pid_t fork_for_keys() noexcept {
+	sigset_t keys;
+	sigset_t was;
+	sigemptyset(&keys);
+	sigaddset(&keys, SIGINT);
+	sigaddset(&keys, SIGTSTP);
+	const bool held = ::sigprocmask(SIG_BLOCK, &keys, &was) == 0;
+	const pid_t pid = ::fork();
+	if (!held)
+		return pid;
+	if (pid == 0) {
+		struct sigaction now {};
+		struct sigaction dfl {};
+		dfl.sa_handler = SIG_DFL;
+		sigemptyset(&dfl.sa_mask);
+		// An ignore is the command's to inherit.
+		if (::sigaction(SIGINT, nullptr, &now) == 0 &&
+		    ((now.sa_flags & SA_SIGINFO) != 0 || now.sa_handler != SIG_IGN))
+			(void)::sigaction(SIGINT, &dfl, nullptr);
+		// A key that came before this child: it is held for the whole job, but a
+		// pipeline's first stage may be dead of it and its group gone, and then
+		// nothing sent to that group finds the later ones.
+		if (g_key_interrupt != 0)
+			(void)::raise(SIGINT);
+		if (g_relay_stops != 0) {
+			(void)::sigaction(SIGTSTP, &dfl, nullptr);
+			if (g_key_stop != 0)
+				(void)::raise(SIGTSTP);
+		}
+	}
+	const int saved = errno;
+	(void)::sigprocmask(SIG_SETMASK, &was, nullptr);
+	errno = saved;
+	return pid;
+}
+
+stop_ignored_for_spawn::stop_ignored_for_spawn() noexcept {
+	if (g_relay_stops == 0) [[likely]]
+		return;
+	struct sigaction ignore {};
+	ignore.sa_handler = SIG_IGN;
+	sigemptyset(&ignore.sa_mask);
+	_on = ::sigaction(SIGTSTP, &ignore, &_was) == 0;
+}
+
+stop_ignored_for_spawn::~stop_ignored_for_spawn() {
+	if (_on)
+		(void)::sigaction(SIGTSTP, &_was, nullptr);
+}
+
+void relay_ends_in_child(bool ignore_stops) noexcept {
+	g_relay_to = 0;
+	g_relay_holds = 0;
+	g_key_interrupt = 0;
+	g_key_stop = 0;
+	g_relay_above = ignore_stops ? ::getppid() : 0;
+	if (g_relay_stops == 0)
+		return;
+	g_relay_stops = 0;
+	if (!ignore_stops)
+		return;
+	struct sigaction ignore {};
+	ignore.sa_handler = SIG_IGN;
+	sigemptyset(&ignore.sa_mask);
+	(void)::sigaction(SIGTSTP, &ignore, nullptr);
+}
+
+void pass_missed_interrupt(const pid_t* children, size_t count) noexcept {
+	if (g_key_interrupt == 0) [[likely]]
+		return;
+	g_key_interrupt = 0;
+	for (size_t i = 0; i < count; ++i)
+		if (children[i] > 0)
+			(void)::kill(children[i], SIGINT);
+}
+
 // --- spawn_signal_window (#434) ----------------------------------------------
 
 namespace {
@@ -922,24 +1267,13 @@ int child_above(pid_t sender) noexcept {
 	return kSenderElsewhere;
 }
 
-// Whether the siginfo names a sender. Darwin's may not: the slot an earlier
-// delivery of the same batch took (#442), or one that a child's exit, stop or
-// continue wrote over (#445).
-bool names_a_sender(pid_t sender, int code) noexcept {
-#if defined(__APPLE__)
-	return !(sender == 0 && code == 0) && !(code >= CLD_EXITED && code <= CLD_CONTINUED);
-#else
-	(void)sender;
-	(void)code;
-	return true;
-#endif
-}
-
 extern "C" void record_in_window(int signo, siginfo_t* info, void*) {
 	if (signo <= 0 || signo >= 64)
 		return;
 	const int saved_errno = errno;
 	g_window_arrived.fetch_or(uint64_t{1} << signo, std::memory_order_relaxed);
+	if (signo == SIGINT && from_the_keyboard(info))
+		g_key_interrupt = 1;  // pass_missed_interrupt
 	const int at = g_window_used.fetch_add(1, std::memory_order_relaxed);
 	if (at < kWindowRing) {
 		window_record& r = g_window_ring[at];
@@ -1007,38 +1341,14 @@ sender_kind whose(const window_record& r, int signo, const pid_t* children, size
 
 } // namespace
 
-#if defined(__APPLE__)
-namespace {
-
-// Not a stub of lazy_libsystem.c: a handler's functions are filled there at the
-// first sigaction, which every run makes, and only a window needs this one. The
-// window fills it before its handler is installed.
-using sysctl_fn = int (*)(int*, u_int, void*, size_t*, void*, size_t);
-sysctl_fn g_sysctl = nullptr;
-sysctl_fn find_sysctl() noexcept {
-	if (g_sysctl == nullptr)
-		g_sysctl = reinterpret_cast<sysctl_fn>(lesh_lazy_symbol("sysctl"));
-	return g_sysctl;
-}
-
-} // namespace
-#endif
-
 // Called from the recorder: async-signal-safe, and no libSystem function that
 // lazy_libsystem.c has not filled by then.
 pid_t parent_of(pid_t pid) noexcept {
 	if (pid <= 0)
 		return -1;
 #if defined(__APPLE__)
-	const sysctl_fn fn = find_sysctl();
-	if (fn == nullptr)
-		return -1;
-	int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, static_cast<int>(pid)};
 	struct kinfo_proc info;  // not cleared: that is a call to memset
-	size_t size = sizeof info;
-	if (fn(mib, 4, &info, &size, nullptr, 0) != 0 || size == 0)
-		return -1;
-	return info.kp_eproc.e_ppid;
+	return process_of(pid, info) ? info.kp_eproc.e_ppid : -1;
 #else
 	// /proc/<pid>/stat: "pid (comm) state ppid ...", comm may hold anything.
 	char name[32] = "/proc/";
@@ -1140,6 +1450,9 @@ int spawn_signal_window::close(const pid_t* children, size_t count, const signal
 		if ((_caught >> signo) & 1)
 			(void)::sigaction(signo, &_saved[signo], nullptr);
 	// Every recorder call on this thread is over: the dispositions are back.
+	// And a key's SIGINT has reached the command, or is pending below: the next
+	// command must not be sent it.
+	g_key_interrupt = 0;
 	const int used = g_window_used.load(std::memory_order_acquire);
 	// Two passes: who sent each, then the unknown ones are the command's when
 	// anything in this window was (#442).
