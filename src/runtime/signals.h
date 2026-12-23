@@ -442,17 +442,21 @@ extern volatile sig_atomic_t g_pipe_caught;
 //
 //   - every signal of `caught` (signal_state::reset_by_subshell: the trapped
 //     ones and the interactive defaults) is swapped to an SA_SIGINFO recorder
-//     that only writes the signal and its sender (si_pid, si_code) into a
-//     fixed ring - async-signal-safe, nothing else. A user trap and the
-//     interactive host's handler alike are taken aside; so are the SIG_IGN of
-//     SIGQUIT and SIGTERM that only the interactive defaults put there. The
-//     recorder blocks nothing (SA_NODEFER, empty sa_mask): on Darwin a signal
-//     sent while it is held never gets its sender written (below).
-//   - settle() - from the wait, when a signal interrupts it - and close(),
-//     which first puts every disposition back, decide outside signal context,
-//     per recorded signal: a sender that is one of `children`, a descendant
-//     of one (the parent chain, asked of the kernel then), or a process that
-//     no longer exists, is the command's - the subshell got it.
+//     that writes the signal, its sender (si_pid, si_code) and which child of
+//     this shell the sender is below into a fixed ring - async-signal-safe,
+//     nothing else. A user trap and the interactive host's handler alike are
+//     taken aside; so are the SIG_IGN of SIGQUIT and SIGTERM that only the
+//     interactive defaults put there. The recorder blocks nothing (SA_NODEFER,
+//     empty sa_mask): on Darwin a signal sent while it is held never gets its
+//     sender written (below).
+//   - WHO SENT IT is asked at the delivery, in the handler (#450): the parent
+//     chain, of the kernel. No wait has to wake for it, so it is the same for
+//     a command, a pipeline and one that closed its output, and it is the
+//     earliest the shell can ask - `/bin/kill` from another terminal has
+//     exited long before a pipeline ends.
+//   - close(), which first puts every disposition back, decides outside signal
+//     context, per recorded signal: a sender that is one of `children`, or was
+//     below one of them, is the command's - the subshell got it.
 //     A signal whose default action kills ends the body: close() returns it
 //     and the caller ends the layer with 128+signo, as phase 3's SIGINT
 //     containment does; a default-ignore one (CHLD, URG, WINCH, CONT, ...)
@@ -475,14 +479,11 @@ extern volatile sig_atomic_t g_pipe_caught;
 //
 // The edges: a signal that lands before the swap, or after the restore, meets
 // the shell's own disposition, as any signal outside the window does. A
-// sender below the command that outlives it, still running when it is first
-// asked about after the command exited, is an orphan by then and reads as an
-// outsider - settle() asks while the command runs where the wait wakes for a
-// signal (spawn_in_layer's kqueue), close() only at the end (a pipeline's
-// wait). A killpg is not one step: the kernel signals the members one after
-// another, and one that dies of its copy can be reaped, and the body finished,
-// before the shell's copy is sent. That copy then meets the shell's own
-// disposition, as in every other shell. Darwin goes newest first, so a command
+// sender that has exited before the handler asks is UNKNOWN (below) - unless
+// it is one of `children` itself, whose pid is enough. A killpg is not one
+// step: the kernel signals the members one after another, and one that dies of
+// its copy can be reaped, and the body finished, before the shell's copy is
+// sent. That copy then meets the shell's own disposition, as in every other shell. Darwin goes newest first, so a command
 // whose `kill -s TERM 0` kills it is usually dead before the subshell or the
 // shell is signalled: in a plain C program the parent got its copy in 8 tries
 // of 100, and the forked lane varies the same way. A SIGQUIT the command sends
@@ -500,17 +501,19 @@ extern volatile sig_atomic_t g_pipe_caught;
 //     it (#445). `kill $PPID` and exit, and an outsider's kill just before the
 //     command exits, leave the same slot, the same kqueue events and the same
 //     wait status: there is nothing to tell them apart by.
-//     In both the sender is UNKNOWN, and there is ONE RULE for it: the command's when anything
-//     else this window recorded was, else the shell's. A trap that runs where
-//     a subshell would have died is a smaller harm than a TERM or a Ctrl-C the
-//     shell never acts on, and it takes a shell that gets no CPU between the
+//     In both the sender is UNKNOWN, as is one that has exited (#450), and
+//     there is ONE RULE for it: the command's when anything else this window
+//     recorded was, else the shell's. A trap that runs where a subshell would
+//     have died is a smaller harm than a TERM or a Ctrl-C the shell never acts
+//     on, and it takes a shell that gets no CPU between the
 //     command's kill and its exit: none in 1500 on a quiet machine, 2% with
 //     more busy processes than cores;
 //   - the order is not the ring's: the subshell died of the FIRST signal sent,
 //     so with two or more signals caught the window registers them on a
 //     kqueue (EVFILT_SIGNAL fires at send time, in send order) and close()
 //     ends the body with the first one sent that was the command's.
-// Linux queues one siginfo per pending signal, so the senders are right there;
+// Linux queues one siginfo per pending signal, so only a sender that has
+// exited is unknown there;
 // the order stays the ring's, lowest number first for a batch.
 //
 // One window at a time: one opened while another is open is inert, and the
@@ -525,13 +528,9 @@ public:
 	spawn_signal_window(const spawn_signal_window&) = delete;
 	spawn_signal_window& operator=(const spawn_signal_window&) = delete;
 	[[nodiscard]] bool open() const noexcept { return _caught != 0; }
-	// Decides what has arrived so far, while the command may still run: the
-	// parent chain of a sender below it is intact only until it exits. The
-	// wait calls it when a signal interrupts it; close() calls it once more.
-	void settle(const pid_t* children, size_t count, const signal_state& table) noexcept;
-	// Restores, decides the rest, re-delivers the outsiders' signals. The
-	// signal that ends the body, or 0. `table` is the layer's: a signal it
-	// ignores spares the subshell. `died_of` is the signals that killed the
+	// Restores, decides, re-delivers the outsiders' signals. The signal that
+	// ends the body, or 0. `table` is the layer's: a signal it ignores spares
+	// the subshell. `died_of` is the signals that killed the
 	// children, as death_bit() gives them from each wait.
 	[[nodiscard]] int close(const pid_t* children, size_t count, const signal_state& table,
 	                        uint64_t died_of = 0) noexcept;
@@ -540,12 +539,8 @@ private:
 	void end_body(int signo, const signal_state& table) noexcept;
 
 	uint64_t _caught = 0;
-	// What settle() has decided: ring entries taken, the senders that were
-	// not the command's, whether any was, the command's killing signals, and
-	// the first of those in the ring's order (when the kqueue has no order).
-	int _settled = 0;
-	uint64_t _outside = 0;
-	bool _any_command = false;
+	// The command's killing signals, and the first of them in the ring's order
+	// (when the kqueue has no order).
 	uint64_t _command_kills = 0;
 	int _ends = 0;
 	// Darwin, two or more signals caught: EVFILT_SIGNAL for each, which says
@@ -574,7 +569,8 @@ private:
 void await_sigchld() noexcept;
 
 // The parent of `pid` as the kernel says now, -1 when there is no such
-// process. Exposed for the tests of spawn_signal_window.
+// process. Async-signal-safe once a window has been opened. Exposed for the
+// tests of spawn_signal_window.
 [[nodiscard]] pid_t parent_of(pid_t pid) noexcept;
 
 // Every flag above back to the value a fresh image starts with: no trap

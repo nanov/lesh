@@ -676,14 +676,16 @@ TEST(SignalWindow, TheCommandsSignalEndsTheBodyAndNeverReachesTheHandler) {
 	EXPECT_TRUE(usr1.restored());
 }
 
-TEST(SignalWindow, AGoneSenderIsTheCommands) {
-	// Not listed as a child, and reaped before close(): no such process now.
+TEST(SignalWindow, ASenderThatHasExitedByTheEndIsStillAnOutsider) {
+	// #450: `/bin/kill` from another terminal, gone when a pipeline ends. Who
+	// it was below was asked at the delivery: a child of this process that is
+	// none of the window's.
 	const signal_state table;
 	const counted usr2{SIGUSR2};
 	spawn_signal_window window{bit(SIGUSR2)};
 	reap(sender_of(SIGUSR2));
-	EXPECT_EQ(window.close(nullptr, 0, table), SIGUSR2);
-	EXPECT_EQ(usr2.count(), 0);
+	EXPECT_EQ(window.close(nullptr, 0, table), 0);
+	EXPECT_EQ(usr2.count(), 1);
 }
 
 TEST(SignalWindow, ADefaultIgnoreSignalDoesNothing) {
@@ -722,39 +724,37 @@ TEST(SignalWindow, ASignalTheLayerIgnoresSparesTheSubshell) {
 	EXPECT_EQ(hup.count(), 0);
 }
 
-TEST(SignalWindow, ADescendantIsKnownWhileItsParentLives) {
-	// THE EDGE, pinned both ways. A grandchild sends and outlives the command:
-	// settled while the command runs, its parent chain names the command; left
-	// to close(), after the command exited, it is an orphan - an outsider.
+TEST(SignalWindow, ADescendantIsTheCommandsThoughBothAreGoneAtTheEnd) {
+	// A grandchild sends, and by close() it and the command have exited: its
+	// parent chain named the command at the delivery (#450).
 	const signal_state table;
-	for (const bool settle_early : {true, false}) {
-		const counted usr1{SIGUSR1};
-		int ready[2];
-		ASSERT_EQ(::pipe(ready), 0);
-		spawn_signal_window window{bit(SIGUSR1)};
-		const pid_t shell = ::getpid();
-		const pid_t child = ::fork();
-		if (child == 0) {
-			if (::fork() == 0) {
-				::kill(shell, SIGUSR1);
-				(void)::write(ready[1], "g", 1);
-				::usleep(400000);
-				::_exit(0);
-			}
-			::usleep(200000);
+	const counted usr1{SIGUSR1};
+	int sent[2], gate[2];
+	ASSERT_EQ(::pipe(sent), 0);
+	ASSERT_EQ(::pipe(gate), 0);
+	spawn_signal_window window{bit(SIGUSR1)};
+	const pid_t shell = ::getpid();
+	const pid_t child = ::fork();
+	if (child == 0) {
+		::close(gate[1]);
+		const pid_t below = ::fork();
+		char c = 'g';
+		if (below == 0) {
+			::kill(shell, SIGUSR1);
+			(void)::write(sent[1], &c, 1);
+			(void)::read(gate[0], &c, 1);
 			::_exit(0);
 		}
-		::close(ready[1]);
-		char c = 0;
-		(void)::read(ready[0], &c, 1);  // the grandchild has sent
-		::close(ready[0]);
-		if (settle_early)
-			window.settle(&child, 1, table);
-		reap(child);
-		const int ends = window.close(&child, 1, table);
-		EXPECT_EQ(ends, settle_early ? SIGUSR1 : 0) << settle_early;
-		EXPECT_EQ(usr1.count(), settle_early ? 0 : 1) << settle_early;
+		reap(below);
+		::_exit(0);
 	}
+	char c = 0;
+	(void)::read(sent[0], &c, 1);  // taken on the way out of this read
+	for (const int fd : {sent[0], sent[1], gate[0], gate[1]})
+		::close(fd);
+	reap(child);
+	EXPECT_EQ(window.close(&child, 1, table), SIGUSR1);
+	EXPECT_EQ(usr1.count(), 0);
 }
 
 // #442: what Darwin's one siginfo slot per process reads like when the

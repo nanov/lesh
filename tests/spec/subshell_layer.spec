@@ -895,11 +895,11 @@ x=$(:; seq 1 30000 | tr 0 o; echo end); echo ${#x}
 # trap does not run - spawned under a signal window, no fork since #434;
 # yash's sigint1-p.tst "cmdsub ... command"). `eval "$TAKEN"`, here and below:
 # the command waits until its parent took the signal - asleep again, or dead -
-# since on Darwin an exit before that hides who sent it (#445)
+# since an exit before that hides who sent it (#445, #450)
 --- R07
 # stderr silenced: dash reports the signal, lesh does not
 exec 2>/dev/null
-TAKEN='while case $(ps -o state= -p $PPID) in R*|U*) ;; *) false;; esac; do :; done'; export TAKEN
+TAKEN='while case $(ps -o state= -p ${p-$PPID}) in R*|U*) ;; *) false;; esac; do :; done'; export TAKEN
 trap 'echo trapped; trap - INT' INT
 x=$(/bin/sh -c 'kill -s INT $PPID; eval "$TAKEN"'; echo not printed); s=$?; echo "[$x] $s"
 f() { :; }
@@ -918,9 +918,9 @@ x=$(/bin/sh -c 'kill -s TERM $PPID'; echo not printed); echo "after $?"
 # and a nested `( )`, whose dying subshell is the innermost)
 --- R09
 exec 2>/dev/null
-TAKEN='while case $(ps -o state= -p $PPID) in R*|U*) ;; *) false;; esac; do :; done'; export TAKEN
+TAKEN='while case $(ps -o state= -p ${p-$PPID}) in R*|U*) ;; *) false;; esac; do :; done'; export TAKEN
 trap 'echo trapped-usr1' USR1
-x=$(:; /bin/sh -c 'p=$PPID; /bin/sh -c "kill -s USR1 $p"; eval "$TAKEN"; echo child'; echo not printed); s=$?; echo "[$x] $s"
+x=$(:; /bin/sh -c 'p=$PPID; export p; /bin/sh -c "kill -s USR1 $p; eval \"\$TAKEN\""; echo child'; echo not printed); s=$?; echo "[$x] $s"
 x=$(:; /bin/sh -c 'p=$PPID; (kill -s USR1 $p; sleep 1) & sleep 0.3'; echo not printed); s=$?; echo "[$x] $s"
 x=$(:; /bin/sh -c 'kill -s USR1 $PPID; eval "$TAKEN"' | cat; echo not printed); s=$?; echo "[$x] $s"
 trap 'echo trapped-winch' WINCH
@@ -936,7 +936,7 @@ echo end
 # place, so its parent was the shell and the trap runs)
 --- R10
 exec 2>/dev/null
-TAKEN='while case $(ps -o state= -p $PPID) in R*|U*) ;; *) false;; esac; do :; done'; export TAKEN
+TAKEN='while case $(ps -o state= -p ${p-$PPID}) in R*|U*) ;; *) false;; esac; do :; done'; export TAKEN
 trap 'echo trapped' INT
 x=$(/bin/sh -c 'kill -s INT $PPID; eval "$TAKEN"' | cat); s=$?; echo "[$x] $s"
 x=$(echo pre | /bin/sh -c 'cat; kill -s INT $PPID; eval "$TAKEN"'); s=$?; echo "[$x] $s"
@@ -1010,7 +1010,7 @@ echo "$a $# $1 ${ro-unset} ${EX-unset}"; command -v g >/dev/null || echo no-g
 # subshell the layer stands for; an outsider's signal runs the trap after it)
 --- S07
 exec 2>/dev/null
-TAKEN='while case $(ps -o state= -p $PPID) in R*|U*) ;; *) false;; esac; do :; done'; export TAKEN
+TAKEN='while case $(ps -o state= -p ${p-$PPID}) in R*|U*) ;; *) false;; esac; do :; done'; export TAKEN
 trap 'echo trapped-int' INT
 trap 'echo trapped-term' TERM
 ( /bin/sh -c 'kill -s INT $PPID; eval "$TAKEN"'; echo not printed ); echo "int $?"

@@ -11119,10 +11119,8 @@ drain_end after_exit(int fd, tl::string& sink) noexcept {
 // for the job, so the command's exit is watched beside the pipe - kqueue's
 // NOTE_EXIT on Darwin, where kqueue is already among the imports; elsewhere a
 // poll that looks at the child, without reaping it, at a backing-off
-// interval. A signal that interrupts the wait is settled by `window` there
-// and then, while the command it may have come from is still running (#434).
-drain_end read_while_running(int fd, pid_t pid, tl::string& sink, spawn_signal_window& window,
-                             const signal_state& table) noexcept {
+// interval.
+drain_end read_while_running(int fd, pid_t pid, tl::string& sink) noexcept {
 #if defined(__APPLE__)
 	const int kq = ::kqueue();
 	if (kq >= 0) {
@@ -11144,11 +11142,8 @@ drain_end read_while_running(int fd, pid_t pid, tl::string& sink, spawn_signal_w
 			struct kevent64_s events[2];
 			const int got = ::kevent64(kq, nullptr, 0, events, 2, 0, nullptr);
 			if (got < 0) {
-				if (errno == EINTR) {
-					// A signal: decided now, while its sender's parents are alive.
-					window.settle(&pid, 1, table);
+				if (errno == EINTR)
 					continue;
-				}
 				break;
 			}
 			bool exited = false;
@@ -11174,8 +11169,6 @@ drain_end read_while_running(int fd, pid_t pid, tl::string& sink, spawn_signal_w
 	int timeout = 1;
 	for (;;) {
 		const int ready = ::poll(&p, 1, timeout);
-		if (ready < 0 && errno == EINTR)
-			window.settle(&pid, 1, table);
 		if (ready > 0) {
 			if (!read_once(fd, sink))
 				return drain_end::eof;
@@ -11339,7 +11332,7 @@ int tree_walking_executor::spawn_in_layer(tl::arena_array<char*>& argv,
 		::close(ends[1]);
 		// Drained even when nothing ran: `nosuch 2>&1` put its diagnostic here.
 		if (child.pid > 0 &&
-		    read_while_running(ends[0], child.pid, *sink, window, _state.signals()) == drain_end::held) {
+		    read_while_running(ends[0], child.pid, *sink) == drain_end::held) {
 			// The command is gone and something it started still holds the
 			// pipe: the rest is read when the `$( )` ends, as a forked body's
 			// jobs' output was, and the body goes on now, as the forked body

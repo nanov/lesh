@@ -666,11 +666,12 @@ protected:
 		for (const int signo : {SIGINT, SIGQUIT, SIGTERM, SIGPIPE})
 			(void)std::signal(signo, SIG_DFL);
 		// For `eval "$TAKEN"` in a command that signalled its parent: waits
-		// until the parent took it - asleep again, or dead. On Darwin a
+		// until the parent ($p, for one further down) took it - asleep again,
+		// or dead. On Darwin a
 		// command that exits first writes its exit over the sender, and the
 		// signal then counts as the shell's own (#445).
 		::setenv("TAKEN",
-		         "while case $(ps -o state= -p $PPID) in R*|U*) ;; *) false;; esac; do :; done", 1);
+		         "while case $(ps -o state= -p ${p-$PPID}) in R*|U*) ;; *) false;; esac; do :; done", 1);
 	}
 
 	// `lane`: the environment that picks it - LESH_SUBSHELL=fork (no layer),
@@ -1042,6 +1043,19 @@ TEST_F(SubshellLayerInterrupt, AnOutsidersGroupSignalEndsTheBodyAndRunsTheTrap) 
 	EXPECT_EQ(got.status, 0);
 }
 
+TEST_F(SubshellLayerInterrupt, ControlCDuringAPipelineRunsTheTrap) {
+	// #450: the keyboard's SIGINT while a `$( )` waits on a pipeline, in the
+	// layer and as the whole `$( )`.
+	for (const char* pipeline : {"f; %; echo no", "%", "f; % | cat; echo no"}) {
+		std::string body = pipeline;
+		body.replace(body.find('%'), 1, std::string{kReadyWait} + " | cat");
+		const outcome got = both("trap 'echo caught' INT\nf() { :; }\n"
+		                         "x=$(" + body + "); echo \"after $? [$x]\"\n", true);
+		EXPECT_EQ(got.out, "ready\ncaught\nafter 130 []\n") << body;
+		EXPECT_EQ(got.status, 0) << body;
+	}
+}
+
 TEST_F(SubshellLayerInterrupt, NestedBodiesAllEnd) {
 	const outcome got = both("trap 'echo caught' INT\n"
 	                         "x=$(y=$(" + std::string{kReadyLoop} + "); echo inner-after);"
@@ -1215,15 +1229,15 @@ TEST_F(SubshellLayerEquivalence, UnderATrapTheCommandsSignalIsTheSubshells) {
 }
 
 TEST_F(SubshellLayerEquivalence, ASenderBelowTheCommandOrGoneIsTheCommands) {
-	// A grandchild that has exited by the time the shell asks (the command
-	// waits for it), one that outlives the command (settled while the command
-	// runs, its parent chain intact), and a pipeline stage's. Fifos order the
+	// A grandchild that has exited by the time the command ends, one that
+	// outlives the command, and a pipeline stage's: asked at the delivery,
+	// each is below the command (#450). Fifos order the
 	// second: the command goes on only once its grandchild has signalled, and
 	// the grandchild lives until the script releases it, after the `$( )`.
 	EXPECT_EQ(run("exec 2>/dev/null\n"
 	              "rm -f sent release; mkfifo sent release\n"
 	              "trap 'echo trapped' USR1\n"
-	              "x=$(:; /bin/sh -c 'p=$PPID; /bin/sh -c \"kill -s USR1 $p\"; eval \"$TAKEN\"; echo child';"
+	              "x=$(:; /bin/sh -c 'p=$PPID; export p; /bin/sh -c \"kill -s USR1 $p; eval \\\"\\$TAKEN\\\"\"; echo child';"
 	              " echo not printed); s=$?; echo \"[$x] $s\"\n"
 	              "x=$(:; /bin/sh -c 'p=$PPID; (exec >&-; kill -s USR1 $p; echo >sent;"
 	              " read r <release) & read r <sent; sleep 0.5';"
@@ -1269,6 +1283,29 @@ TEST_F(SubshellLayerEquivalence, AnOutsidersSignalStillRunsTheTrap) {
 	              "wait\n")
 	              .out,
 	          "trapped-term\ntrapped-usr1\n[printed] 0\n");
+}
+
+TEST_F(SubshellLayerEquivalence, AnOutsiderGoneBeforeTheCommandEndsStillRunsTheTrap) {
+	// #450: `/bin/kill` from elsewhere, exited and reaped before the command
+	// ends, in every wait that holds a window: a pipeline in a `$( )`, one that
+	// is the whole `$( )`, one in a `( )`, a command in a `( )`, and one whose
+	// output is closed while it runs on. The command says `up` when it is
+	// running, and ends once the job says its kill is over.
+	const std::string wait = "/bin/sh -c 'echo >up; read r <done'";
+	const std::string quiet = "/bin/sh -c 'exec >&-; echo >up; read r <done'";
+	for (const auto& [line, expected] : std::initializer_list<std::pair<std::string, const char*>>{
+		     {"x=$(:; " + wait + " | cat; echo printed); echo \"[$x] $?\"", "trapped\n[printed] 0\n"},
+		     {"x=$(" + wait + " | cat); echo \"[$x] $?\"", "trapped\n[] 0\n"},
+		     {"(" + wait + " | cat; echo printed); echo $?", "printed\ntrapped\n0\n"},
+		     {"(" + wait + "; echo printed); echo $?", "printed\ntrapped\n0\n"},
+		     {"x=$(:; " + quiet + "; echo printed); echo \"[$x] $?\"", "trapped\n[printed] 0\n"},
+		     {"x=$(:; " + wait + "; echo printed); echo \"[$x] $?\"", "trapped\n[printed] 0\n"}})
+		EXPECT_EQ(run("me=$$\nrm -f up done; mkfifo up done\ntrap 'echo trapped' TERM\n"
+		              "( read r <up; /bin/kill -s TERM $me; echo >done ) &\n" +
+		              line + "\n")
+		              .out,
+		          expected)
+			<< line;
 }
 
 TEST_F(SubshellLayerEquivalence, TheInteractiveDefaultsAreTheSubshells) {
