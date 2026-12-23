@@ -283,6 +283,9 @@ public:
 	}
 	[[nodiscard]] bool unset(std::string_view name);
 	[[nodiscard]] bool is_exported(std::string_view name) const;
+	// `lookup` for an exported variable, false for any other (#446): one table
+	// lookup answers both questions, hit or miss.
+	[[nodiscard]] bool lookup_exported(std::string_view name, std::string_view& value) const;
 
 	// --- arrays (#283) ----------------------------------------------------------
 	//
@@ -2651,6 +2654,8 @@ private:
 	// One key written; the totals checked first.
 	[[nodiscard]] static bool put_key(hash_storage& h, std::string_view key, std::string_view value,
 	                                  bool append);
+	// Whether the line editor, and not the table, answers for `name`.
+	[[nodiscard]] bool answered_by_editor(std::string_view name) const noexcept;
 	// lookup_value's body; `Whole` lists a hash. A template so lookup_value
 	// is one function again, as it was before hashes.
 	template <bool Whole>

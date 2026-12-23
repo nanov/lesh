@@ -1,8 +1,10 @@
 #include "lua/stdlib.h"
+#include "lua/push_value.h"
 #include "lua/runtime.h"
 #include "lua/sound.h"
 #include "leshtl/small_string.h"
 #include "runtime/abi.h"
+#include "runtime/shell_state.h"
 
 extern "C" {
 #include "lauxlib.h"
@@ -70,10 +72,38 @@ void set_functions(lua_State* L, const luaL_Reg* fns) {
 
 // --- os ---------------------------------------------------------------------
 
+// THE SHELL'S ENVIRONMENT AND NOT THE PROCESS'S (#446): what `lesh.env.NAME`
+// answers, so an `export` or an `unset` since startup is seen. The shell never
+// writes its exports back to `environ`, which stays as lesh was started. A Lua
+// state always has a shell, `leshper lua check`'s scratch one included, so there
+// is no case left for `::getenv`. Upvalue 1 is that shell.
 int os_getenv(lua_State* L) {
-	const char* const name = luaL_checkstring(L, 1);
-	lua_pushstring(L, std::getenv(name)); // NULL pushes nil
-	return 1;
+	size_t length = 0;
+	const char* const name = luaL_checklstring(L, 1, &length);
+	const auto& shell = *static_cast<const lesh::runtime::shell_state*>(
+		lua_touserdata(L, lua_upvalueindex(1)));
+	std::string_view value;
+	if (!shell.lookup_exported({name, length}, value)) {
+		lua_pushnil(L);
+		return 1;
+	}
+	if (push_short(L, value) == pushed::yes)
+		return 1;
+	// Long: through a block of Lua's, whose allocation may run a finalizer that
+	// writes the variable, so the value is looked up again once there is room.
+	for (;;) {
+		const size_t room = value.size();
+		void* const bytes = lua_newuserdata(L, room);
+		if (!shell.lookup_exported({name, length}, value)) {
+			lua_pushnil(L);
+			return 1;
+		}
+		if (value.size() <= room) {
+			std::memcpy(bytes, value.data(), value.size());
+			lua_pushlstring(L, static_cast<const char*>(bytes), value.size());
+			return 1;
+		}
+	}
 }
 
 // Processor time, as `clock()` measures it, without importing `clock`.
@@ -251,13 +281,16 @@ int os_rename(lua_State* L) {
 	return luaL_fileresult(L, std::rename(from, to) == 0, from);
 }
 
-void open_os(lua_State* L) {
+void open_os(lua_State* L, runtime& self) {
 	static constexpr luaL_Reg kOs[] = {
-		{"clock", os_clock},   {"date", os_date},     {"difftime", os_difftime}, {"getenv", os_getenv},
+		{"clock", os_clock},   {"date", os_date},     {"difftime", os_difftime},
 		{"remove", os_remove}, {"rename", os_rename}, {"time", os_time},         {nullptr, nullptr},
 	};
 	lua_createtable(L, 0, 9);
 	set_functions(L, kOs);
+	lua_pushlightuserdata(L, &self.shell());
+	lua_pushcclosure(L, os_getenv, 1);
+	lua_setfield(L, -2, "getenv");
 	set_blocked(L, "execute", "os.execute is not available in lesh; use lesh.run{...}");
 	set_blocked(L, "exit", "os.exit is not available in lesh; use lesh.cmd('exit')");
 	lua_setglobal(L, "os");
@@ -760,7 +793,7 @@ void open_libraries(lua_State* L, runtime& self, const char* path) {
 	open_package(L, self, path);
 	preload_sound(L, self);
 	open_io(L);
-	open_os(L);
+	open_os(L, self);
 	// `package.loaded.io` and `.os`, as their luaL_register would have it.
 	luaL_findtable(L, LUA_REGISTRYINDEX, "_LOADED", 16);
 	lua_getglobal(L, "io");

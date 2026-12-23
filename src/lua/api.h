@@ -29,6 +29,8 @@ struct run_outcome;
 // The timers, `lesh.sleep` and `lesh.async` (#261) act through `shell_timers`
 // and `bindings`' tasks.
 // `lesh.lazy` (#277) through `lazy_modules`.
+// Above the table it pushes `lesh.var`'s and `lesh.env`'s `__index` (#446),
+// which are the prelude's and not verbs: three values in all.
 void push_api(lua_State* L, lesh_shell* shell, key_bindings& bindings, callbacks& shell_callbacks,
               timers& shell_timers, jobs& shell_jobs, lazy& lazy_modules);
 
