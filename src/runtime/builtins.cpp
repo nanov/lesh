@@ -4055,7 +4055,103 @@ builtin_result builtin_unalias(shell_state& state, char** argv) {
 	return {status};
 }
 
+// zsh's `shift [-p] [n] [name...]` (B08shift), in the zsh and lesh presets:
+// `-p` takes from the end, each name is an Array shifted instead of the
+// positional parameters, and n is arithmetic. A name that is no Array is passed
+// over in silence. Every refusal is status 1 and the shell goes on, as zsh's
+// shift is no special builtin there.
+constexpr builtin_result kShiftRefused{1, control_flow::normal, 1, failure_kind::operational};
+
+[[gnu::cold]] builtin_result zsh_shift(shell_state& state, char** argv) {
+	bool pop = false;
+	size_t at = 1;
+	for (; argv[at] != nullptr && argv[at][0] == '-' && argv[at][1] != '\0'; ++at) {
+		const std::string_view word{argv[at]};
+		if (word == "--") {
+			++at;
+			break;
+		}
+		// `-1` is a count, and refused as one below.
+		if (word[1] >= '0' && word[1] <= '9')
+			break;
+		for (size_t k = 1; k < word.size(); ++k) {
+			if (word[k] != 'p') {
+				report_zsh("shift", "bad option: -%c", word[k]);
+				return kShiftRefused;
+			}
+		}
+		pop = true;
+	}
+	int64_t count = 1;
+	// A first operand naming an Array is a name, as zsh's getaparam decides.
+	if (argv[at] != nullptr && !(state.is_array(argv[at]) && !state.is_hash(argv[at]))) {
+		arithmetic_result r;
+		evaluate_into(argv[at], state,
+		              static_cast<uint8_t>(state.arithmetic_mode() | arith_blank_zero), r);
+		if (!r.ok) {
+			if (!r.assignment_refused)
+				report_zsh("shift", "%s", r.zsh_error != nullptr ? r.zsh_error : "bad math expression");
+			return kShiftRefused;
+		}
+		count = r.value;
+		++at;
+		if (count < 0) {
+			report_zsh("shift", "argument to shift must be non-negative");
+			return kShiftRefused;
+		}
+	}
+	const auto too_many = [] {
+		report_zsh("shift", "shift count must be <= $#");
+		return kShiftRefused;
+	};
+	if (argv[at] == nullptr) {
+		const size_t have = state.positional_count();
+		if (static_cast<uint64_t>(count) > have)
+			return too_many();
+		if (!pop) {
+			(void)state.shift_positional(static_cast<size_t>(count));
+			return {0};
+		}
+		tl::vector<std::string_view> kept;
+		kept.reserve(have - static_cast<size_t>(count));
+		for (size_t i = 1; i + static_cast<size_t>(count) <= have; ++i) {
+			std::string_view one;
+			(void)state.positional_at(i, one);
+			kept.push_back(one);
+		}
+		// The views point into the frame set_positional replaces: copied out first.
+		tl::vector<tl::string> held;
+		held.reserve(kept.size());
+		for (const std::string_view one : kept)
+			held.emplace_back(one);
+		for (size_t i = 0; i < held.size(); ++i)
+			kept[i] = held[i].view();
+		state.set_positional(std::span<const std::string_view>{kept.data(), kept.size()});
+		return {0};
+	}
+	int status = 0;
+	for (; argv[at] != nullptr; ++at) {
+		const std::string_view name{argv[at]};
+		if (!state.is_array(name) || state.is_hash(name))
+			continue;
+		const size_t have = state.array_length(name);
+		if (static_cast<uint64_t>(count) > have) {
+			status = 1;
+			(void)too_many();
+			continue;
+		}
+		if (count == 0)
+			continue;
+		const auto n = static_cast<int64_t>(have);
+		if (!(pop ? state.splice(name, n - count + 1, n, {}) : state.splice(name, 1, count, {})))
+			status = 1;
+	}
+	return {status, control_flow::normal, 1, failure_kind::operational};
+}
+
 builtin_result builtin_shift(shell_state& state, char** argv) {
+	if (zsh_reads_status_as_math(state))
+		return zsh_shift(state, argv);
 	// `shift` IS THE SIXTH UTILITY OF THE `first_operand` SHAPE and was reading
 	// argv[1] directly, which is two defects in one line. `shift notanumber` went
 	// through std::atoi as 0 and shifted NOTHING while reporting success; and

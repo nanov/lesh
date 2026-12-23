@@ -2403,6 +2403,7 @@ TEST_F(ExecutorTest, AnExitStatusIsTakenModulo256RatherThanRefused) {
 }
 
 TEST_F(ExecutorTest, ShiftRefusesAnOperandThatIsNotANumber) {
+	state.install_emulation({emulation::sh, true});
 	EXPECT_EQ(run("( set -- a b c; shift notanumber ) 2>/dev/null"), 2);
 	EXPECT_EQ(run("( set -- a b c; shift 99999999999999999999 ) 2>/dev/null"), 2);
 	// A shift count takes no sign, so `-1` is malformed rather than negative.
@@ -2414,6 +2415,7 @@ TEST_F(ExecutorTest, ShiftRefusesBothWaysWithTheSAMEStatus) {
 	// refused" two different ways - 2 for an operand that will not parse, 1 for a
 	// count past the end - and #63 had already routed both through the one numeric
 	// parser, so nothing was left to separate them. dash answers 2 for both.
+	state.install_emulation({emulation::sh, true});
 	EXPECT_EQ(run("( set -- a; shift 5 ) 2>/dev/null"), 2);
 	EXPECT_EQ(run("( shift abc ) 2>/dev/null"), 2);
 	// Still fatal to a non-interactive shell, which is the half that was already
@@ -2421,6 +2423,22 @@ TEST_F(ExecutorTest, ShiftRefusesBothWaysWithTheSAMEStatus) {
 	EXPECT_EQ(capture("set -- a; shift 5 2>/dev/null; echo notreached"), "");
 	// And a shift that FITS is untouched by any of this.
 	EXPECT_EQ(capture("set -- a b c; shift 2; echo \"[$#][$1]\""), "[1][c]\n");
+}
+
+// B08shift: zsh's shift takes `-p` from the end, shifts the Arrays it names, reads
+// its count as arithmetic, and a refusal is status 1 the shell goes on from.
+TEST_F(ExecutorTest, ZshShiftTakesFromTheEndAndShiftsArrays) {
+	grammar_from_state = true;
+	EXPECT_EQ(capture("set -- 1 2 3 4 5 6; shift -p 2; echo $*; shift 1+1; echo $*"),
+	          "1 2 3 4\n3 4\n");
+	EXPECT_EQ(capture("a=(1 2 3 4) b=(x y z); shift 2 a b; echo \"$a|$b\"; shift -p a; echo $a; "
+	                  "s=str; shift s; echo $? $s; e=(); shift e 2>/dev/null; echo $?"),
+	          "3 4|z\n3\n0 str\n1\n");
+	EXPECT_EQ(capture("set -- a; eval 'shift 3' 2>&1; echo $? $*; eval 'shift -1' 2>&1; "
+	                  "eval 'shift -x' 2>&1; echo after"),
+	          "(eval):shift:1: shift count must be <= $#\n1 a\n"
+	          "(eval):shift:1: argument to shift must be non-negative\n"
+	          "(eval):shift:1: bad option: -x\nafter\n");
 }
 
 // zsh's words where ztst asserts them (A02alias, C02cond, A07control, B11kill).
@@ -2561,6 +2579,7 @@ TEST_F(ExecutorTest, GetoptsWalksAThousandPositionalOptions) {
 }
 
 TEST_F(ExecutorTest, ShiftSilentlyShiftedNothingForABadOperand) {
+	state.install_emulation({emulation::sh, true});
 	// The failure mode, asserted directly: atoi's 0 asked to shift ZERO parameters,
 	// which succeeds, so the script carried on with its arguments untouched and no
 	// way to know. This is the stub-that-succeeds shape #24's resolution warned

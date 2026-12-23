@@ -1658,7 +1658,7 @@ echo before; shift abc 2>/dev/null; echo notreached
 set -- a; echo before; shift 5 2>/dev/null; echo notreached
 
 --- and the two ways of refusing a shift report the SAME status
-set -- a; ("$TESTEE" -c 'set -- a; shift 5') 2>/dev/null; echo "past=$?"; ("$TESTEE" -c 'shift abc') 2>/dev/null; echo "bad=$?"
+set -- a; ("$TESTEE" --emulate sh -c 'set -- a; shift 5') 2>/dev/null; echo "past=$?"; ("$TESTEE" --emulate sh -c 'shift abc') 2>/dev/null; echo "bad=$?"
 
 --- an operand that is not a NAME still ends the shell in `export`
 echo before; export 1bad=x 2>/dev/null; echo notreached
