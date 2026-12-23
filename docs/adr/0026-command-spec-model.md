@@ -332,6 +332,89 @@ and read back by later sessions instead of parsing the file again.
   or eviction exists. A temp file left by a crash between `mkstemp` and
   `rename` stays until someone deletes it.
 
+## Fish's own idioms (phase 5)
+
+Phase 3 dropped every line that needed fish to evaluate something. Four of
+the commonest such idioms are now read without running anything
+(`fish_feature` in `ui/fish_completion.h`; each can be switched off, which
+is how the tests compare against phase 3):
+
+- **Helpers in `-a`.** A substitution that is a whole word and calls one of
+  fish's own listing helpers becomes the spec's named source:
+  `__fish_complete_directories` (directory), `__fish_complete_path` and
+  `__fish_complete_suffix` (file; the model filters no files, so the suffix
+  is dropped), `__fish_complete_command` (command), `__fish_print_hostnames`
+  (host), `__fish_complete_signals` (signal), `__fish_git_branches` (branch
+  and remote branch), `__fish_git_local_branches`, `__fish_git_remote_branches`
+  and `__fish_git_remotes`. `__fish_complete_subcommand` is a command at the
+  first operand only, and a `-f` on its line applies to that operand alone,
+  so the wrapped command's words still get files. Users, groups and pids are
+  not mapped, because listing them needs imports lesh does not link (phase 1).
+  Tags, remote branches without the remote, `user@host` and interfaces are
+  not mapped either, because no source lists them.
+- **Loops.** A top-level `for x in WORDS`, its words literal or a `$NAME` of
+  literal words, is its body read once per word. The body's text is kept as
+  offsets into the file, and each word is written in where fish would expand
+  `$x`: unquoted or in double quotes, not in single quotes, not escaped, and
+  not as part of a longer name. A `set` in the body counts for that pass.
+- **The file's own condition functions** (bat's `__bat_no_excl_args`) are
+  inlined where a condition calls one with no arguments, when the body is at
+  most four statements of mapped conditions. `not` of one is inlined only
+  when its body is a single term.
+- **Option presence.** `__fish_contains_opt [-s X] NAME`, `__fish_seen_
+  argument -s X -l NAME -o NAME` and a file's own `__<x>_contains_opt LONG
+  [SHORT]` (rg's), on an option line, become constraints on the option.
+  `not` of one is a one-way exclusion (`builder::excluded_by`). A plain one
+  is a requirement (`builder::needs`): the option is offered only once one of
+  the named options was used. That is the model change: an option row's
+  `requirement_count` (a spare byte before) counts entries after its
+  exclusions in the same run, and `kFormatVersion` went to 2. A requirement
+  that names no option of the file can never be met, so the option stays
+  declared for parsing but is never offered. On an operand line the
+  condition still needs fish, because the model has no operand that depends
+  on an option.
+
+`kFishCompilerVersion` went to 2, so every cached entry is compiled again
+once.
+
+**Equivalence.** `UiCompleteFishSpec.PhaseFiveOnlyWidensWhatPhaseThreeMade*`
+compiles each file twice, with phase 3's features and with everything, and
+compares the specs row by row. A file where no phase-5 reading fired must
+compile to the same rows. Elsewhere every phase-3 row must still be there,
+unchanged or widened in one of these ways: more choices, more sources, the
+default file given up by a newly mapped line's `-f`, or a hidden node
+declared. The one row allowed to disappear is an option a loop's `$x`
+spelled literally, such as `--$x-all`. Over the 46-file corpus and over
+fish 4.9's 1,070 embedded files, every row passes. The #308 equivalence
+(features off) is unchanged.
+
+Coverage (release, 2026-12-23, `lesh_completion_bench fish`):
+
+| corpus | lines | phase 3 mapped | phase 5 mapped | helper / loop / presence / inlined |
+|---|---|---|---|---|
+| phase 3's 46 files | 10,770 | 9,717 (90%) | 10,335 (96%) | 297 / 258 read / 82 / 36 |
+| fish 4.9's 1,070 files | 35,175 | 26,884 (78%) | 28,050 (81%) | 317 / 1,009 read / 114 / 0 |
+
+Per command: npm 228 to 469 of 484 (its `for c in ...` loops), uv 3,685 to
+3,936 (`__fish_complete_directories`), rg 104 to 148 (`__rg_contains_opt`),
+bat 17 to 54 (`__bat_no_excl_args`), git 1,502 to 1,521, hg 40 to 529.
+
+**Cost.** Measured under load (load average about 14), alternated with
+main's binary, minimum of three runs. A file none of this touches compiles
+as before: git 861 to 869 us, tmux 164 to 165, tar 32 to 34, uv 2,537 to
+2,658 (the binary's phase 3 mode alone measured 2,609). A file it touches
+pays for what it now reads: npm 187 to 782 us and hg 521 to 2,037 us,
+because each loop body is read once per word, so the spec is several times
+larger (npm's image is 20 KB, now 74 KB); bat 33 to 54 us and rg 62 to 79 us
+for the inlined functions and option lookups. That is paid once per changed
+file. A cached first Tab reads the image: npm 21 to 32 us, rg 18 to 25 us,
+git 40 to 39 us. Warm Tabs are unchanged where the candidates are (rg 6.4 us,
+tar 7.9 us, git 1.0 us). npm's `npm install --` goes from 0 candidates in
+161 ns to 22 in 1.6 us. The walk itself pays for requirements in `still_open`:
+rg's 108 options take 366 ns, up from 284. Warm Tabs stay at zero mallocs
+(`AllocationTest.AWarmTabOnAFishFileCostsNoHeap` and `...OnACachedFishSpec...`
+now include the phase 5 fixtures).
+
 ## Lua builtins (#422)
 
 A Lua builtin declares its arguments in the same table (`lesh.builtin{ name,

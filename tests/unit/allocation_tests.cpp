@@ -3957,9 +3957,12 @@ TEST_F(AllocationTest, AWarmTabOnAFishFileCostsNoHeap) {
 	providers.set_fish(tl::make_unique<ui::fish_completions>(std::move(directories)));
 	ui::shell_completer completer{nullptr, ui::posix_directory_reader()};
 	completer.set_providers(&providers);
+	// And #407 phase 5's: a helper's subtree, a loop's words, an option's
+	// requirement and exclusion.
 	for (const char* line : {"subtool b", "subtool -", "subtool build --j", "subtool build --jobs ",
 	                         "subtool build --jobs=", "subtool remote add --n", "mytool start --n",
-	                         "mytool st"}) {
+	                         "mytool st", "helped run --e", "looped get --",
+	                         "looped get --beta ", "pres --binary --", "pres -e --", "pres -h --"}) {
 		ui::completion_result result;
 		const ui::completion_query query{line, std::string_view{line}.size()};
 		for (int i = 0; i < 4; ++i)
@@ -3991,7 +3994,9 @@ TEST_F(AllocationTest, AWarmTabOnACachedFishSpecCostsNoHeap) {
 		providers.set_fish(std::move(fish));
 		ui::shell_completer completer{nullptr, ui::posix_directory_reader()};
 		completer.set_providers(&providers);
-		for (const char* line : {"subtool b", "subtool build --jobs=", "subtool remote add --n"}) {
+		// `pres`: an option's requirement and exclusion, read from the image.
+		for (const char* line : {"subtool b", "subtool build --jobs=", "subtool remote add --n",
+		                         "pres --binary --", "pres -e --"}) {
 			ui::completion_result result;
 			const ui::completion_query query{line, std::string_view{line}.size()};
 			for (int i = 0; i < 4; ++i)
@@ -4003,8 +4008,8 @@ TEST_F(AllocationTest, AWarmTabOnACachedFishSpecCostsNoHeap) {
 			});
 			EXPECT_EQ(counted, 0u) << line << ": a warm Tab on a cached fish spec reached the heap";
 		}
-		EXPECT_EQ(reads.parses(), session == 0 ? 1u : 0u);
-		EXPECT_EQ(reads.cache().stats().hits, session == 0 ? 0u : 1u);
+		EXPECT_EQ(reads.parses(), session == 0 ? 2u : 0u);
+		EXPECT_EQ(reads.cache().stats().hits, session == 0 ? 0u : 2u);
 	}
 }
 

@@ -22,8 +22,8 @@ void offer_value(const spec::command_spec& spec, spec::index v, const provider_r
 	}
 }
 
-// Whether `o` may still be offered: unused, or repeatable, and excluded by
-// nothing used.
+// Whether `o` may still be offered: unused, or repeatable, excluded by
+// nothing used, and - when it has requirements - one of them used.
 [[nodiscard]] bool still_open(const spec::command_spec& spec, spec::index o,
                               const spec::position& at) noexcept {
 	const spec::option& one = spec.option_at(o);
@@ -32,7 +32,12 @@ void offer_value(const spec::command_spec& spec, spec::index v, const provider_r
 	for (const spec::index other : spec.exclusions(one))
 		if (at.was_used(other))
 			return false;
-	return true;
+	if (one.requirement_count == 0)
+		return true;
+	for (const spec::index other : spec.requirements(one))
+		if (at.was_used(other))
+			return true;
+	return false;
 }
 
 bool offer_options(const spec::command_spec& spec, const spec::position& at, provider_sink& sink) {

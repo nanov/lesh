@@ -212,9 +212,12 @@ int fish(const char* directory) {
 	std::size_t usable = 0;
 	lesh::ui::fish_coverage total;
 	std::size_t total_before = 0;
+	std::size_t total_phase3 = 0;
 	double total_ns = 0;
-	std::printf("%-14s %7s %9s %6s %6s %5s %7s %5s %5s %5s %5s %6s %5s\n", "command", "bytes", "compile",
-	            "lines", "mapped", "(-n)", "partial", "cond", "expn", "other", "nodes", "%mapd", "#308");
+	double total_phase3_ns = 0;
+	std::printf("%-14s %7s %9s %9s %6s %6s %5s %7s %5s %5s %5s %5s %6s %5s %5s %5s %5s %5s %5s\n", "command",
+	            "bytes", "compile", "ph3 comp", "lines", "mapped", "(-n)", "partial", "cond", "expn", "other", "nodes",
+	            "%mapd", "#308", "ph3", "help", "loop", "pres", "inl");
 	for (const std::string& one_directory : directories) {
 		std::error_code ec;
 		std::vector<std::filesystem::path> paths;
@@ -233,8 +236,14 @@ int fish(const char* directory) {
 				yields = lesh::ui::compile_fish_completions(command, source, &coverage) != nullptr;
 			});
 			lesh::ui::fish_coverage before;
-			(void)lesh::ui::compile_fish_completions(command, source, &before, false);
+			(void)lesh::ui::compile_fish_completions(command, source, &before, 0);
 			total_before += before.mapped;
+			lesh::ui::fish_coverage phase3;
+			const double phase3_ns = ns_per(n, [&] {
+				(void)lesh::ui::compile_fish_completions(command, source, &phase3, lesh::ui::kFishPhase3);
+			});
+			total_phase3_ns += phase3_ns;
+			total_phase3 += phase3.mapped;
 			++files;
 			total_ns += ns;
 			usable += yields ? 1 : 0;
@@ -245,22 +254,31 @@ int fish(const char* directory) {
 			total.condition += coverage.condition;
 			total.expansion += coverage.expansion;
 			total.other += coverage.other;
+			total.helpers += coverage.helpers;
+			total.looped += coverage.looped;
+			total.presence += coverage.presence;
+			total.inlined += coverage.inlined;
 			const unsigned ours = coverage.lines - coverage.other;
-			std::printf("%-14s %7zu %7.1fus %6u %6u %5u %7u %5u %5u %5u %5u %5.0f%% %5u%s\n", command.c_str(),
-			            source.size(), ns / 1000.0, coverage.lines, coverage.mapped,
+			std::printf("%-14s %7zu %7.1fus %7.1fus %6u %6u %5u %7u %5u %5u %5u %5u %5.0f%% %5u %5u %5u %5u %5u %5u%s\n",
+			            command.c_str(), source.size(), ns / 1000.0, phase3_ns / 1000.0, coverage.lines, coverage.mapped,
 			            coverage.with_condition, coverage.partial, coverage.condition,
 			            coverage.expansion, coverage.other, coverage.nodes,
-			            ours == 0 ? 0.0 : 100.0 * coverage.mapped / ours, before.mapped,
+			            ours == 0 ? 0.0 : 100.0 * coverage.mapped / ours, before.mapped, phase3.mapped,
+			            coverage.helpers, coverage.looped, coverage.presence, coverage.inlined,
 			            yields ? "" : "  (nothing)");
 		}
 	}
 	const unsigned ours = total.lines - total.other;
 	std::printf("%zu files, %zu yield a spec; %u lines: %u mapped (%u through a condition), %u partial, "
-	            "%u condition, %u expansion, %u other; %.0f%% of their own mapped (#308: %zu lines); mean compile %.1f us\n",
+	            "%u condition, %u expansion, %u other; %.0f%% of their own mapped (#308: %zu lines, phase 3: %zu); "
+	            "phase 5: %u through a helper, %u in a loop, %u option presence, %u inlined; mean compile %.1f us "
+	            "(phase 3's features alone: %.1f us)\n",
 	            files, usable, total.lines, total.mapped, total.with_condition, total.partial,
 	            total.condition, total.expansion, total.other,
-	            ours == 0 ? 0.0 : 100.0 * total.mapped / ours, total_before,
-	            files == 0 ? 0.0 : total_ns / static_cast<double>(files) / 1000.0);
+	            ours == 0 ? 0.0 : 100.0 * total.mapped / ours, total_before, total_phase3, total.helpers,
+	            total.looped, total.presence, total.inlined,
+	            files == 0 ? 0.0 : total_ns / static_cast<double>(files) / 1000.0,
+	            files == 0 ? 0.0 : total_phase3_ns / static_cast<double>(files) / 1000.0);
 	return 0;
 }
 
