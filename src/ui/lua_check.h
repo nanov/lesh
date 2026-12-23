@@ -45,6 +45,7 @@ public:
 		: _live(live), _where(std::move(where)), _install(install) {}
 
 	int check(std::string_view file, tl::small_string& out) override;
+	int types(bool luarc, tl::small_string& out, tl::small_string& error) override;
 
 private:
 	const runtime::shell_state& _live;
@@ -63,6 +64,7 @@ public:
 
 	int check(std::string_view file, tl::small_string& out) override;
 	int reload() override;
+	int types(bool luarc, tl::small_string& out, tl::small_string& error) override;
 
 private:
 	runtime::shell_state& _state;

@@ -19,11 +19,25 @@
 // A programmer mistake (a wrong type, a bad name, a readonly variable) raises
 // a Lua error, which the runtime's protected call reports.
 
+#include <string_view>
+
 struct lua_State;
 
 namespace lesh::lua {
 
 class runtime;
+
+// The names of the `lesh` table, which is lazy and so cannot be walked: those
+// built in C, and those the prelude defines. The types' drift test reads both
+// (#287).
+inline constexpr std::string_view kNativeNames[] = {
+	"cmd", "reload", "in_subshell", "term", "sound", "version",
+};
+inline constexpr std::string_view kPreludeNames[] = {
+	"api", "opt", "var", "env", "alias", "keys", "actions", "keymaps", "keymap", "action", "theme",
+	"run", "on", "builtin", "prompt", "styles", "timer", "sleep", "async", "job", "reactor", "jit",
+	"now", "complete", "banner", "panels", "terminal", "hooks", "lazy", "color", "ui",
+};
 
 // Installs the `lesh` global on a fresh state. `owner` must outlive the state.
 void install_lesh_global(lua_State* L, runtime& owner);

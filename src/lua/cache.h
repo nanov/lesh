@@ -70,4 +70,13 @@ struct counters {
 [[nodiscard]] int load_module(lua_State* L, std::string_view module_root, std::string_view name,
                               std::string_view cache_dir, tl::small_string& resolved);
 
+// The whole of a regular file. False when it cannot be read.
+[[nodiscard]] bool read_file(const tl::small_string& path, tl::small_string& out);
+
+// Writes `head` then `body` to `path` through a temp file beside it and a
+// `rename`, making the directories it needs. False, `errno` set and no temp
+// file left, when any step failed.
+[[nodiscard]] bool replace_file(const tl::small_string& path, std::string_view head,
+                                std::string_view body);
+
 } // namespace lesh::lua::cache

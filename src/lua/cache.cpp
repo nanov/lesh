@@ -172,35 +172,10 @@ bool dump_top(lua_State* L, tl::small_string& out) {
 	return s != nullptr;
 }
 
-// temp + rename, in the entry's own directory so the rename never crosses a
-// filesystem. Every failure is silent and leaves no temp file behind.
+// Every failure is silent: the entry is rebuilt on the next load.
 void write_entry(const tl::small_string& entry, const tl::small_string& header, const tl::small_string& bytecode) {
-	const size_t slash = entry.rfind('/');
-	if (slash == tl::small_string::npos || !make_directories(entry.substr(0, slash)))
-		return;
-	tl::small_string temp = entry + ".XXXXXX";
-	const int fd = ::mkstemp(temp.data());
-	if (fd < 0)
-		return;
-	bool ok = true;
-	for (const tl::small_string* part : {&header, &bytecode}) {
-		size_t done = 0;
-		while (ok && done < part->size()) {
-			const ssize_t n = ::write(fd, part->data() + done, part->size() - done);
-			if (n > 0)
-				done += static_cast<size_t>(n);
-			else if (n < 0 && errno == EINTR)
-				continue;
-			else
-				ok = false;
-		}
-	}
-	ok = (::close(fd) == 0) && ok;
-	if (ok && ::rename(temp.c_str(), entry.c_str()) == 0) {
+	if (replace_file(entry, header, bytecode))
 		++stats().writes;
-		return;
-	}
-	(void)::unlink(temp.c_str());
 }
 
 // Tries an entry already read into memory. True with the chunk pushed on a
@@ -247,6 +222,47 @@ int parse_and_store(lua_State* L, const tl::small_string& source, std::string_vi
 }
 
 } // namespace
+
+bool read_file(const tl::small_string& path, tl::small_string& out) {
+	return read_file(path, out, nullptr);
+}
+
+// temp + rename, in the file's own directory so the rename never crosses a
+// filesystem.
+bool replace_file(const tl::small_string& path, std::string_view head, std::string_view body) {
+	const size_t slash = path.rfind('/');
+	if (slash == tl::small_string::npos || !make_directories(path.substr(0, slash)))
+		return false;
+	tl::small_string temp = path + ".XXXXXX";
+	const int fd = ::mkstemp(temp.data());
+	if (fd < 0)
+		return false;
+	bool ok = true;
+	for (const std::string_view part : {head, body}) {
+		size_t done = 0;
+		while (ok && done < part.size()) {
+			const ssize_t n = ::write(fd, part.data() + done, part.size() - done);
+			if (n > 0)
+				done += static_cast<size_t>(n);
+			else if (n < 0 && errno == EINTR)
+				continue;
+			else
+				ok = false;
+		}
+	}
+	int error = ok ? 0 : errno;
+	if (::close(fd) != 0 && ok) {
+		ok = false;
+		error = errno;
+	}
+	if (ok && ::rename(temp.c_str(), path.c_str()) == 0)
+		return true;
+	if (ok)
+		error = errno;
+	(void)::unlink(temp.c_str());
+	errno = error;
+	return false;
+}
 
 counters& stats() noexcept {
 	static counters c;

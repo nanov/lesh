@@ -56,4 +56,8 @@ inline constexpr std::size_t kEagerCommands = 16;
 	lua_State* L, int index, std::string_view command, tl::vector<int>& functions,
 	tl::small_string& error, std::span<const tl::small_string> expanded = {});
 
+// The `index`th name a value's source is spelled by, or empty past the last: for
+// the types file (#287).
+[[nodiscard]] std::string_view source_name(std::size_t index) noexcept;
+
 } // namespace lesh::lua

@@ -3756,16 +3756,46 @@ builtin_result leshper_lua_reload(shell_state& state, char** operands) {
 	return {status};
 }
 
+// `leshper lua types [--luarc]` (#287): installs the definitions an editor's Lua
+// language server reads. In a script too, as a check runs in one.
+builtin_result leshper_lua_types(shell_state& state, char** operands) {
+	bool luarc = false;
+	for (char** at = operands + 1; *at != nullptr; ++at) {
+		if (std::string_view{*at} != "--luarc") {
+			report("leshper: lua types: %s: %s", *at,
+			       (*at)[0] == '-' ? "no such option" : "too many operands");
+			return {2};
+		}
+		luarc = true;
+	}
+	lua_console* const lua = state.lua();
+	if (lua == nullptr) {
+		report("leshper: lua types: no Lua in this shell");
+		return operational_failure();
+	}
+	tl::small_string out;
+	tl::small_string error;
+	const int status = lua->types(luarc, out, error);
+	std::fwrite(out.data(), 1, out.size(), stdout);
+	if (status != 0) {
+		report("leshper: lua types: %s", error.c_str());
+		return operational_failure();
+	}
+	return {0};
+}
+
 // `leshper lua check [FILE]` (#277). Not an editor verb either: a check builds
 // its own scratch world and applies nothing, so it runs in a script too. The
 // report goes to standard output; the status is the check's.
 builtin_result leshper_lua(shell_state& state, char** operands) {
 	if (operands[0] == nullptr) {
-		report("leshper: lua: missing verb (check or reload)");
+		report("leshper: lua: missing verb (check, reload or types)");
 		return {2};
 	}
 	if (std::string_view{operands[0]} == "reload")
 		return leshper_lua_reload(state, operands);
+	if (std::string_view{operands[0]} == "types")
+		return leshper_lua_types(state, operands);
 	if (std::string_view{operands[0]} != "check") {
 		report("leshper: lua: %s: no such verb", operands[0]);
 		return {2};
