@@ -943,6 +943,13 @@ if(APPLE)
 		"LINKER:-exported_symbols_list,${CMAKE_CURRENT_SOURCE_DIR}/src/lesh.exports")
 	set_property(TARGET lesh APPEND PROPERTY LINK_DEPENDS
 		"${CMAKE_CURRENT_SOURCE_DIR}/src/lesh.exports")
+	# THE FUNCTIONS A SCRIPT RUNS, SIDE BY SIDE (#435): a page of code first
+	# touched is a page fault, and by source file they are spread over sixty
+	# pages. tools/order_file.py writes the list; a stale name is ignored.
+	target_link_options(lesh PRIVATE
+		"$<$<CONFIG:Release>:LINKER:-order_file,${CMAKE_CURRENT_SOURCE_DIR}/src/lesh.order>")
+	set_property(TARGET lesh APPEND PROPERTY LINK_DEPENDS
+		"${CMAKE_CURRENT_SOURCE_DIR}/src/lesh.order")
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 	target_link_options(lesh PRIVATE "LINKER:--exclude-libs,ALL")
 endif()

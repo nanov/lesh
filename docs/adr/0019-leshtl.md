@@ -1122,3 +1122,24 @@ less than half of the bind, so functions every run calls are in the list too.
 Rejected: linking libSystem's sub-libraries directly. It saves about as much,
 but the binary would name private dylibs, and a symbol Apple moves between them
 would stop lesh from launching.
+
+### Function order
+
+`src/lesh.order` lists the 375 functions that a few ordinary scripts reach, and
+the release link lays them side by side. A page of code first touched is a page
+fault of about 6k instructions, and by source file a ten-line script touched 59
+pages of code. `tools/order_file.py` rewrites the list from the release binary.
+The linker ignores a name that is gone, so a stale list costs page faults and
+nothing else.
+
+### Measured
+
+Release, one directory, instructions and maximum RSS, min and median of 300. The
+floor is an empty C program.
+
+| | base 262d654 | lazy functions | and data | and order |
+|---|---:|---:|---:|---:|
+| libSystem imports | 209 | 10 | 6 | 6 |
+| `lesh -c true`, instructions (floor 9.86 M) | 21.09 M | 11.87 M | 11.76 M | 11.59 M |
+| a ten-line script, instructions | 21.96 M | 12.90 M | 12.79 M | 12.56 M |
+| `lesh -c true`, max RSS | 2.50 MB | 2.55 MB | 2.56 MB | 2.11 MB |
