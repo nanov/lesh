@@ -9228,7 +9228,7 @@ TEST(UiPty, TheProtocolsSwitchOffWritesNoneOfTheLayersBytes) {
 
 namespace {
 
-constexpr std::chrono::milliseconds kNoPopupWait{400};
+constexpr std::chrono::milliseconds kNoPopupWait{600};
 
 // A shell with `lesh.complete{ auto = true }`, in a home with `album.txt` and
 // `alpha.txt`, and the screen it is on. Answers the frame's row when asked, as
@@ -9467,6 +9467,83 @@ TEST(UiPtyAutoPopup, TheKeyFromTheDocsTurnsItOnAndOff) {
 	t.shell.type("b");
 	EXPECT_TRUE(t.never_a_popup()) << t.dump();
 	EXPECT_TRUE(t.line("cat alb")) << t.dump();
+}
+
+// #457: one Tab fills in what the names have in common and opens the popup on
+// them, on no row. The keys after it come as fast as they like.
+TEST(UiPtyAutoPopup, OneTabFillsInAndOpensThePopup) {
+	const auto names_up = [](const replayed_screen& s) {
+		return s.row_holding("f leshper.txt") >= 0 && s.row_holding("f leshnici.txt") >= 0;
+	};
+	for (const char* init : {"lesh.complete{ auto = true }\n", "lesh.complete{ menu = 'popup' }\n"}) {
+		auto_popup_shell t{init};
+		t.run("echo in-leshper > leshper.txt; echo in-leshnici > leshnici.txt; clear");
+		t.shell.type("cat le\t");
+		ASSERT_TRUE(t.line("cat lesh")) << init << t.dump();
+		ASSERT_TRUE(t.until(names_up)) << init << t.dump();
+		t.run("");   // Enter runs the line as it is
+		EXPECT_TRUE(t.shell.wait_for("lesh: No such file")) << init << t.dump();
+		EXPECT_FALSE(names_up(t.screen())) << init << t.dump();
+		// Closed for the word by Escape, and Tab all the same. Another command, so
+		// that no suggestion draws the letters Backspace takes.
+		t.run("clear");
+		t.shell.type("wc lesh");
+		if (std::string_view{init}.find("auto") != std::string_view::npos) {
+			ASSERT_TRUE(t.until(names_up)) << init << t.dump();
+			t.shell.type("\x1b");
+			ASSERT_TRUE(t.until([&](const replayed_screen& s) { return !names_up(s); })) << t.dump();
+		}
+		t.shell.type("\x7f");
+		ASSERT_TRUE(t.line("wc les")) << init << t.dump();
+		t.shell.type("\t");
+		ASSERT_TRUE(t.until(names_up)) << init << t.dump();
+		ASSERT_TRUE(t.line("wc lesh")) << init << t.dump();
+		t.shell.type("\t\r");
+		EXPECT_TRUE(t.line("wc leshnici.txt")) << init << t.dump();
+		t.shell.type("\x05\x15");
+		// All in one write: the same, however the machine slices it.
+		t.shell.type("wc le\t\t\t\r");
+		EXPECT_TRUE(t.line("wc leshper.txt")) << init << t.dump();
+	}
+	// zsh's two steps, where the popup is not what Tab opens.
+	auto_popup_shell t{""};
+	t.run("echo > leshper.txt; echo > leshnici.txt; clear");
+	t.shell.type("cat le\t");
+	ASSERT_TRUE(t.line("cat lesh")) << t.dump();
+	EXPECT_FALSE(t.until([](const replayed_screen& s) { return s.row_holding("leshper") >= 0; },
+	                     kNoPopupWait)) << t.dump();
+	t.shell.type("\t");
+	EXPECT_TRUE(t.until([](const replayed_screen& s) { return s.row_holding("leshper.txt") >= 0; }))
+		<< t.dump();
+}
+
+// #457: the popup stands still while the word is typed - the same column and the
+// same width with the longest row gone - and Backspace over a closed one opens
+// nothing.
+TEST(UiPtyAutoPopup, ItStandsStillWhileItsListFollowsTheWord) {
+	auto_popup_shell t{auto_popup_shell::kAuto};
+	t.run("echo x > alongest-of-the-names.txt; clear");
+	t.shell.type("cat al");
+	const auto row_and_edges = [&] {
+		const replayed_screen s = t.screen();
+		for (std::uint16_t at = 0; at < 24; ++at)
+			if (const std::size_t left = s.row(at).find("f alpha.txt"); left != std::string::npos)
+				return std::pair{left, s.row(at).size()};
+		return std::pair{std::string::npos, std::size_t{0}};
+	};
+	ASSERT_TRUE(t.until([](const replayed_screen& s) {
+		return s.row_holding("f alongest") >= 0 && s.row_holding("f alpha.txt") >= 0;
+	})) << t.dump();
+	const auto opened = row_and_edges();
+	t.shell.type("p");
+	ASSERT_TRUE(t.until([](const replayed_screen& s) { return s.row_holding("f alongest") < 0; })) << t.dump();
+	EXPECT_EQ(row_and_edges(), opened) << t.dump();
+	EXPECT_TRUE(t.popup(1)) << t.dump();
+	t.shell.type("\x1b");
+	ASSERT_TRUE(t.popup(0)) << t.dump();
+	t.shell.type("\x7f");
+	EXPECT_TRUE(t.line("cat al")) << t.dump();
+	EXPECT_TRUE(t.never_a_popup()) << t.dump();
 }
 
 TEST(UiPtyAutoPopup, AtTheBottomThePromptMovesUpOnceAndNeverBack) {

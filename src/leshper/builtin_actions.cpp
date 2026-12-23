@@ -498,7 +498,7 @@ fallthrough to_vi_word_end{"accept_autosuggestion_word", "vi_word_end"};
 // and not once per candidate. pager_actions.cpp has the same eight lines for
 // its re-list: each file sees abi.h and nothing else.
 bool copy_completion_spans(lesh_editor* editor, size_t index) {
-	constexpr size_t kMostSpans = 32;
+	constexpr size_t kMostSpans = LESH_COMPLETION_MOST_SPANS;
 	uint32_t pairs[2 * kMostSpans];
 	size_t count = 0;
 	if (lesh_completion_spans(editor, index, pairs, kMostSpans, &count) != LESH_OK)
@@ -521,7 +521,9 @@ bool copy_completion_description(lesh_editor* editor, size_t index) {
 	return true;
 }
 
-int32_t offer_completion(lesh_editor* editor, uint32_t* outcome, bool list_only = false) {
+// `*offered` is how many candidates went in.
+int32_t offer_completion(lesh_editor* editor, uint32_t* outcome, bool list_only = false,
+                         size_t* offered = nullptr) {
 	size_t count = 0;
 	int32_t status = lesh_complete(editor, &count);
 	// No completer wired up. Not an error to report: Tab in a leshper with no
@@ -558,6 +560,8 @@ int32_t offer_completion(lesh_editor* editor, uint32_t* outcome, bool list_only 
 			continue;
 		if (lesh_pager_add(editor, text, length, kind) != LESH_OK)
 			continue;
+		if (offered != nullptr)
+			++*offered;
 		if (spans)
 			spans = copy_completion_spans(editor, index);
 		if (described)
@@ -610,12 +614,32 @@ bool enter_automatic_popup(lesh_editor* editor, const char* move, int32_t* statu
 	return true;
 }
 
-int32_t complete_word(lesh_editor* editor, const lesh_invocation*, void*) {
+// ONE TAB, BOTH STEPS (#457): what the names have in common went in, and where
+// the menu is the popup it opens on them at once, on no row. True when it did.
+bool open_popup_on_the_rest(lesh_editor* editor, bool as_popup, uint32_t outcome, size_t offered,
+                            int32_t* status) {
+	if (outcome != LESH_PAGER_INSERTED || offered < 2)
+		return false;
+	if (as_popup)
+		(void)lesh_pager_force_menu(editor, LESH_PAGER_MENU_POPUP);
+	if (lesh_pager_auto_ask(editor) != LESH_OK)
+		return false;
+	*status = offer_completion(editor, &outcome, true);
+	return true;
+}
+
+// `as_popup`: `complete_popup` asked, whatever `menu` says.
+int32_t complete_as(lesh_editor* editor, bool as_popup) {
 	if (int32_t entered = LESH_OK; enter_automatic_popup(editor, "pager_next", &entered))
 		return entered;
 	uint32_t outcome = LESH_PAGER_NOTHING;
-	int32_t status = offer_completion(editor, &outcome);
-	if (status != LESH_OK)
+	size_t offered = 0;
+	if (as_popup)
+		if (const int32_t forced = lesh_pager_force_menu(editor, LESH_PAGER_MENU_POPUP);
+		    forced != LESH_OK)
+			return forced;
+	int32_t status = offer_completion(editor, &outcome, false, &offered);
+	if (status != LESH_OK || open_popup_on_the_rest(editor, as_popup, outcome, offered, &status))
 		return status;
 
 	// SPEC 6.9: "directories complete with `/` and stay open". Staying open is
@@ -634,20 +658,25 @@ int32_t complete_word(lesh_editor* editor, const lesh_invocation*, void*) {
 	status = just_entered_a_directory(editor, &entered);
 	if (status != LESH_OK || entered == 0)
 		return status;
-	return offer_completion(editor, &outcome);
+	if (as_popup)
+		(void)lesh_pager_force_menu(editor, LESH_PAGER_MENU_POPUP);
+	offered = 0;
+	status = offer_completion(editor, &outcome, false, &offered);
+	if (status == LESH_OK)
+		(void)open_popup_on_the_rest(editor, as_popup, outcome, offered, &status);
+	return status;
+}
+
+int32_t complete_word(lesh_editor* editor, const lesh_invocation*, void*) {
+	return complete_as(editor, false);
 }
 
 // THE POPUP'S TRIGGER (#381, owner 2026-12-21): `complete_word`, opened as the
 // completion popup whatever `lesh.complete{ menu }` says, so the popup can live
 // on any key - `lesh.keymap.set("viins", "C-k", "complete_popup")` - while Tab
 // keeps the menu below. A Tab under `menu = "popup"` is the same popup.
-int32_t complete_popup(lesh_editor* editor, const lesh_invocation* how, void* data) {
-	if (int32_t entered = LESH_OK; enter_automatic_popup(editor, "pager_next", &entered))
-		return entered;
-	int32_t status = lesh_pager_force_menu(editor, LESH_PAGER_MENU_POPUP);
-	if (status != LESH_OK)
-		return status;
-	status = complete_word(editor, how, data);
+int32_t complete_popup(lesh_editor* editor, const lesh_invocation*, void*) {
+	const int32_t status = complete_as(editor, true);
 	// Nothing opened: the request goes with the pager it was for.
 	int32_t open = 0;
 	if (lesh_pager_status(editor, &open, nullptr, nullptr) == LESH_OK && open == 0)

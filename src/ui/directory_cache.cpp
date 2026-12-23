@@ -359,6 +359,14 @@ const directory_listing* directory_cache::path_listing(std::size_t index) {
 	return nullptr;
 }
 
+bool directory_cache::path_held(std::string_view path) {
+	(void)sync_path(path);
+	return std::all_of(_path.begin(), _path.end(), [this](const auto& one) {
+		return (one->state == element_state::watched && one->listing._loaded)
+		       || (one->state == element_state::absent && one->absent_epoch == _epoch);
+	});
+}
+
 bool directory_cache::warm_step(std::string_view path) {
 	if (!_warm_owed)
 		return true;
@@ -471,6 +479,15 @@ void directory_cache::check_working_directory() noexcept {
 	_cwd_known = known;
 	_cwd_device = here.st_dev;
 	_cwd_inode = here.st_ino;
+}
+
+bool directory_cache::listing_held(std::string_view directory) {
+	drain_listings();
+	if (!is_absolute(directory))
+		check_working_directory();
+	return std::any_of(_listings.begin(), _listings.end(), [directory](const auto& one) {
+		return one->directory == directory && one->listing._loaded;
+	});
 }
 
 const directory_listing* directory_cache::listing(std::string_view directory) {

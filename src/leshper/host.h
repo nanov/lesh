@@ -87,6 +87,14 @@ public:
 	[[nodiscard]] virtual bool carry_out(const want_completion& what,
 	                                     completion_candidates& answer) = 0;
 
+	// The rows of the last automatic answer that the word still matches (#457).
+	// ON THE KEY PATH: no allocation, no directory read, no Lua. The default is
+	// `later`: a host that cannot filter is asked again after the pause.
+	[[nodiscard]] virtual refiltered_candidates carry_out(const want_refilter& what) {
+		(void)what;
+		return {};
+	}
+
 	// The `what.index`-th entry (1 = newest) of the history walk this host is
 	// holding (#253), or false when the walk has no such entry - past the
 	// oldest, or no history at all. `what.fresh` starts a new walk: the host

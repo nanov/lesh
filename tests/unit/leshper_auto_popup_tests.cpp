@@ -32,12 +32,14 @@ public:
 	[[nodiscard]] bool carry_out(const want_completion& what, completion_candidates& answer) override {
 		++asked;
 		automatic = what.automatic;
+		held = what.held;
 		popup = what.popup;
 		const std::string_view text{what.buffer, what.length};
 		std::size_t from = what.cursor;
 		while (from > 0 && text[from - 1] != ' ')
 			--from;
 		const std::string_view typed = text.substr(from, what.cursor - from);
+		gathered = typed.size();
 		found.clear();
 		for (const std::string& name : names)
 			if (std::string_view{name}.starts_with(typed))
@@ -47,9 +49,39 @@ public:
 		answer.count = found.size();
 		answer.replace_from = from;
 		answer.replace_to = what.cursor;
+		answer.serial = follows ? ++serial : 0;
 		return true;
 	}
+	// The rows of the last answer the word still starts, as `editor_host`
+	// answers; the matching itself is `ui_popup_refilter_tests.cpp`'s.
+	[[nodiscard]] refiltered_candidates carry_out(const want_refilter& what) override {
+		refiltered_candidates answer;
+		++refiltered;
+		const std::string_view text{what.buffer, what.length};
+		const std::size_t from = text.rfind(' ', what.cursor - 1) + 1;
+		const std::string_view typed = text.substr(from, what.cursor - from);
+		if (what.serial != serial || typed.size() < gathered) {
+			answer.what = at_once ? refiltered_candidates::verdict::at_once
+			                      : refiltered_candidates::verdict::later;
+			return answer;
+		}
+		rows.clear();
+		for (std::uint32_t i = 0; i < found.size(); ++i)
+			if (std::string_view{found[i].text}.starts_with(typed))
+				rows.push_back(refiltered_row{i, 0, 0});
+		answer.what = refiltered_candidates::verdict::rows;
+		answer.rows = rows.data();
+		answer.count = rows.size();
+		return answer;
+	}
 
+	bool follows = false;
+	bool at_once = false;
+	bool held = false;
+	std::uint64_t serial = 0;
+	std::size_t gathered = 0;
+	int refiltered = 0;
+	std::vector<refiltered_row> rows;
 	std::vector<std::string> names;
 	std::vector<pager_candidate> found;
 	int asked = 0;
@@ -257,6 +289,297 @@ TEST_F(LeshperAutoPopup, EscapeClosesItForThisWordOnly) {
 	EXPECT_EQ(shown(), "beta");
 }
 
+// --- The open list follows the key (#457) ------------------------------------
+
+TEST_F(LeshperAutoPopup, AnOpenListIsFilteredInTheKeysOwnTurn) {
+	names.follows = true;
+	names.names = {"alpha", "album", "alpine", "beta"};
+	type("cat al");
+	ASSERT_TRUE(rest());
+	const int asked = names.asked;
+	const char32_t keys[] = {U'p', U'i', kBackspace, kBackspace, U'b', kBackspace, U'p'};
+	const char* const lists[] = {"alpha alpine", "alpine", "alpha alpine", "alpha album alpine",
+	                             "album", "alpha album alpine", "alpha alpine"};
+	for (std::size_t i = 0; i < std::size(keys); ++i) {
+		press(keys[i]);
+		EXPECT_EQ(shown(), lists[i]) << i;
+		EXPECT_FALSE(pause.has_value()) << "nothing is owed: " << i;
+		EXPECT_TRUE(s.pager.unselected);
+		EXPECT_EQ(s.pager.replace_to, s.cursor);
+	}
+	EXPECT_EQ(names.asked, asked);
+	// What is on the screen is what the keys act on.
+	press(named_key::down);
+	press(named_key::down);
+	press(kEnter);
+	EXPECT_EQ(line(), "cat alpine ");
+}
+
+TEST_F(LeshperAutoPopup, ItClosesInTheTurnOfTheLetterThatLeavesNothing) {
+	names.follows = true;
+	type("cat al");
+	ASSERT_TRUE(rest());
+	press(U'x');
+	EXPECT_EQ(shown(), "closed");
+	EXPECT_EQ(s.keymaps.layers.size(), 1u);
+	press(kBackspace);
+	EXPECT_EQ(shown(), "closed") << "it comes back after the pause";
+	ASSERT_TRUE(rest());
+	EXPECT_EQ(shown(), "alpha album");
+	type("bu");
+	EXPECT_EQ(shown(), "album");
+	press(U'm');
+	EXPECT_EQ(shown(), "closed") << "the word itself";
+	press(kBackspace);
+	ASSERT_TRUE(rest());
+	EXPECT_EQ(shown(), "album");
+}
+
+TEST_F(LeshperAutoPopup, AnAnswerHeldInMemoryIsAskedForInTheKeysTurn) {
+	names.follows = true;
+	names.at_once = true;
+	type("cat alp");
+	ASSERT_TRUE(rest());
+	EXPECT_FALSE(names.held);
+	EXPECT_EQ(shown(), "alpha");
+	press(kBackspace);
+	EXPECT_TRUE(names.held);
+	EXPECT_EQ(shown(), "alpha album");
+	EXPECT_FALSE(pause.has_value());
+	EXPECT_EQ(top(), keymap_registry::pager_auto) << "it lost its keys";
+	names.names = {"beta"};
+	names.serial = 99;
+	press(U'p');
+	EXPECT_EQ(shown(), "closed");
+	EXPECT_EQ(s.keymaps.layers.size(), 1u);
+}
+
+// --- One Tab fills in and opens (#457) ---------------------------------------
+
+TEST_F(LeshperAutoPopup, OneTabFillsInTheCommonPartAndOpensOnNoRow) {
+	names.names = {"lesh", "leshper", "leshnici", "other"};
+	for (const bool automatic : {true, false}) {
+		for (const complete_menu menu : {complete_menu::select, complete_menu::cycle, complete_menu::list,
+		                                 complete_menu::popup}) {
+			for (const bool on_a_key : {false, true}) {
+				settings().auto_open = automatic;
+				settings().menu = menu;
+				press(U'\x05');
+				press(U'\x15');
+				type("cat le");
+				pause.reset();
+				press(on_a_key ? U'\x0b' : kTab);
+				ASSERT_EQ(line(), "cat lesh");
+				if (!automatic && !on_a_key && menu != complete_menu::popup) {
+					EXPECT_EQ(shown(), "closed") << "zsh's two steps";
+					EXPECT_EQ(s.keymaps.layers.size(), 1u);
+					continue;
+				}
+				EXPECT_EQ(shown(), "lesh leshper leshnici");
+				EXPECT_EQ(s.pager.menu, complete_menu::popup);
+				EXPECT_TRUE(s.pager.unselected);
+				EXPECT_EQ(s.pager.replace_to, s.cursor);
+				EXPECT_FALSE(pause.has_value());
+				// Its keys at once, painted or not: Tab was typed to have it.
+				EXPECT_EQ(top(), keymap_registry::pager_auto);
+				// Enter is the line's.
+				press(kEnter);
+				EXPECT_TRUE(accepted);
+				EXPECT_EQ(line(), "cat lesh");
+				EXPECT_EQ(shown(), "closed");
+				EXPECT_EQ(s.keymaps.layers.size(), 1u);
+				press(U'\x05');
+				press(U'\x15');
+				type("cat le");
+				press(on_a_key ? U'\x0b' : kTab);
+				// The second one moves in, and the third on.
+				press(kTab);
+				EXPECT_EQ(top(), keymap_registry::pager);
+				EXPECT_FALSE(s.pager.unselected);
+				EXPECT_EQ(s.pager.selected, 0u);
+				press(kTab);
+				EXPECT_EQ(s.pager.selected, 1u);
+				press(kEnter);
+				EXPECT_FALSE(accepted);
+				EXPECT_EQ(line(), "cat leshper ");
+				EXPECT_EQ(s.keymaps.layers.size(), 1u);
+			}
+		}
+	}
+}
+
+TEST_F(LeshperAutoPopup, ThePopupTabOpenedFollowsTheWordWithAutoOffToo) {
+	names.names = {"lesh", "leshper", "leshnici"};
+	settings().auto_open = false;
+	settings().menu = complete_menu::popup;
+	for (const bool follows : {true, false}) {
+		names.follows = follows;
+		press(U'\x05');
+		press(U'\x15');
+		type("cat le");
+		press(kTab);
+		ASSERT_EQ(shown(), "lesh leshper leshnici");
+		press(U'p');
+		EXPECT_EQ(pause.has_value(), !follows);
+		if (!follows) {
+			ASSERT_TRUE(rest());
+			EXPECT_FALSE(names.automatic) << "it is asked about as Tab asks";
+		}
+		EXPECT_EQ(shown(), "leshper");
+		EXPECT_EQ(top(), keymap_registry::pager_auto);
+		// Closed, it is over: with `auto` off nothing opens by itself.
+		press(U' ');
+		EXPECT_EQ(shown(), "closed");
+		EXPECT_EQ(s.keymaps.layers.size(), 1u);
+		press(U'l');
+		press(kBackspace);
+		EXPECT_FALSE(pause.has_value());
+	}
+}
+
+TEST_F(LeshperAutoPopup, EscapeDoesNotHoldATabBack) {
+	names.follows = true;
+	names.names = {"lesh", "leshper", "leshnici"};
+	type("cat les");
+	ASSERT_TRUE(rest());
+	press(kEsc);
+	press(kBackspace);
+	ASSERT_EQ(shown(), "closed");
+	press(kTab);
+	EXPECT_EQ(line(), "cat lesh");
+	EXPECT_EQ(shown(), "lesh leshper leshnici");
+	press(U'n');
+	EXPECT_EQ(shown(), "leshnici");
+	// And Escape closes this one for the word as well.
+	press(kEsc);
+	EXPECT_EQ(shown(), "closed");
+	press(U'i');
+	EXPECT_FALSE(pause.has_value());
+}
+
+// The two cases side by side: with nothing to fill in the popup opens as it
+// always has, on its first row unless `preselect` is off.
+TEST_F(LeshperAutoPopup, WithNothingToFillInOrOneNameLeftTabIsAsItWas) {
+	settings().auto_open = false;
+	settings().menu = complete_menu::popup;
+	type("cat al");
+	press(kTab);
+	EXPECT_EQ(line(), "cat al");
+	EXPECT_EQ(shown(), "alpha album");
+	EXPECT_FALSE(s.pager.unselected);
+	EXPECT_EQ(top(), keymap_registry::pager);
+	press(kEsc);
+	press(U'p');
+	press(kTab);
+	EXPECT_EQ(line(), "cat alpha ");
+	EXPECT_EQ(shown(), "closed");
+	EXPECT_EQ(s.keymaps.layers.size(), 1u);
+}
+
+// --- Backspace over a closed popup (#457) ------------------------------------
+
+TEST_F(LeshperAutoPopup, BackspaceLeavesAClosedPopupClosedAndALetterOpensIt) {
+	type("cat al");
+	pause.reset();   // the pause never came: the popup was never up
+	press(kBackspace);
+	EXPECT_FALSE(pause.has_value());
+	press(U'l');
+	ASSERT_TRUE(rest());
+	EXPECT_EQ(shown(), "alpha album");
+	// Closed by anything but the last letter, it stays closed too.
+	press(U' ');
+	press(kBackspace);
+	EXPECT_FALSE(pause.has_value()) << "a space ended the word";
+	press(U'p');
+	ASSERT_TRUE(rest());
+	press(named_key::left);
+	press(named_key::right);
+	press(kBackspace);
+	EXPECT_FALSE(pause.has_value()) << "a cursor move closed it";
+}
+
+TEST_F(LeshperAutoPopup, BackspaceAfterALetterThatMatchedNothingBringsItBack) {
+	for (const bool follows : {false, true}) {
+		names.follows = follows;
+		type("cat al");
+		ASSERT_TRUE(rest());
+		type("xyz");
+		(void)rest();
+		ASSERT_EQ(shown(), "closed");
+		pause.reset();
+		// Every one of them, however fast they come: the list is owed until it is up.
+		press(kBackspace);
+		press(kBackspace);
+		press(kBackspace);
+		ASSERT_TRUE(rest());
+		EXPECT_EQ(shown(), "alpha album");
+		// Not once the cursor has been elsewhere.
+		type("x");
+		(void)rest();
+		press(named_key::left);
+		press(named_key::right);
+		press(kBackspace);
+		EXPECT_FALSE(pause.has_value());
+		press(U'');
+		press(U'');
+	}
+}
+
+// Whether the list had been painted between two keys is the machine's business
+// and decides nothing: `alx` typed at once ends as `al`, then `x` does.
+TEST_F(LeshperAutoPopup, AWordThatNeverMatchedIsBroughtBackTheSame) {
+	type("cat alx");
+	ASSERT_TRUE(rest());
+	EXPECT_EQ(shown(), "closed");
+	press(kBackspace);
+	ASSERT_TRUE(rest());
+	EXPECT_EQ(shown(), "alpha album");
+}
+
+TEST_F(LeshperAutoPopup, BackspaceRightAfterAnAcceptBringsTheListBack) {
+	const auto accept = [&] {
+		press(U'');
+		press(U'');
+		type("cat al");
+		ASSERT_TRUE(rest());
+		press(kTab);
+		press(kEnter);
+		ASSERT_EQ(line(), "cat alpha ");
+		EXPECT_FALSE(pause.has_value());
+	};
+	accept();
+	press(kBackspace);
+	EXPECT_TRUE(pause.has_value());
+	press(kBackspace);
+	ASSERT_TRUE(rest());
+	EXPECT_EQ(line(), "cat alph");
+	EXPECT_EQ(shown(), "alpha");
+	// Not right after: another word was begun, or the cursor moved.
+	accept();
+	press(U'b');
+	press(kBackspace);
+	pause.reset();   // the `b`'s
+	press(kBackspace);
+	ASSERT_EQ(line(), "cat alpha");
+	EXPECT_FALSE(pause.has_value());
+	accept();
+	press(named_key::left);
+	press(named_key::right);
+	press(kBackspace);
+	EXPECT_FALSE(pause.has_value());
+	// The one match a Tab put in by itself was accepted as well.
+	press(U'');
+	type("cat be");
+	pause.reset();
+	press(kTab);
+	ASSERT_EQ(line(), "cat beta ");
+	press(kBackspace);
+	press(kBackspace);
+	ASSERT_TRUE(rest());
+	EXPECT_EQ(shown(), "beta");
+}
+
+// A host that cannot filter: the list waits for the pause.
 TEST_F(LeshperAutoPopup, TypingKeepsTheListUntilThePauseAndThenFiltersInPlace) {
 	type("cat a");
 	ASSERT_TRUE(rest());
@@ -444,8 +767,10 @@ TEST_F(LeshperAutoPopup, TurningItOffWithAKeyClosesItInThatKeysTurn) {
 	EXPECT_FALSE(pause.has_value());
 	take(step(s, alt_p));
 	press(kBackspace);
+	EXPECT_FALSE(pause.has_value());
+	press(U'p');
 	ASSERT_TRUE(rest());
-	EXPECT_EQ(shown(), "alpha album");
+	EXPECT_EQ(shown(), "alpha");
 }
 
 TEST(LeshperAutoPopupWord, AWordStartsAfterABlankOrAnOperatorNoBackslashEscapes) {

@@ -376,6 +376,14 @@ struct lesh_registry {
 	// `no_word` when none. Read only while `completion.auto_open` is on.
 	static constexpr std::size_t no_word = static_cast<std::size_t>(-1);
 	std::size_t popup_dismissed = no_word;
+	// THE WORD A BACKSPACE MAY BRING THE LIST BACK ON (#457), by where it starts:
+	// the one a candidate was just accepted for, or one with nothing to offer. A
+	// Backspace in any other word leaves a closed popup closed.
+	std::size_t popup_returns = no_word;
+	// `lesh_pager_accept` ran in this event, for a word that starts there.
+	std::size_t popup_accepted = no_word;
+	// The automatic query being made is a key's, from what is held (#457).
+	bool popup_from_held = false;
 };
 
 // The editor, for the duration of one action call.
@@ -451,6 +459,8 @@ struct lesh_editor {
 	bool completion_ran = false;
 	// This call fills the automatic popup (#453, `lesh_pager_auto_begin`).
 	bool automatic = false;
+	// And it is a key's (#457, `lesh_pager_auto_ask`).
+	bool by_key = false;
 
 	// `lesh_history_move` staged a history entry or the draft this call (#253).
 	// The commit reads it to stamp `state::walk.landed` with the generation the

@@ -1225,7 +1225,7 @@ popup_shape measure_popup_shape(const pager_state& pager, const layout_input& in
 	// The groups some row shows (#431): a group no row shows takes its
 	// literals out with it.
 	std::uint8_t ever = 0;
-	for (const pager_candidate& one : pager.candidates) {
+	const auto measure = [&](const pager_candidate& one) {
 		if (program.groups != 0)
 			ever = static_cast<std::uint8_t>(ever | program.shown_groups([&](std::uint8_t field) {
 				return !popup_text(shape, static_cast<popup_field>(field), pager, one).empty();
@@ -1242,7 +1242,14 @@ popup_shape measure_popup_shape(const pager_state& pager, const layout_input& in
 				wide += affix[c];
 			natural[c] = static_cast<std::uint16_t>(std::max<int>(natural[c], std::min(wide, 0xFFFF)));
 		}
-	}
+	};
+	for (const pager_candidate& one : pager.candidates)
+		measure(one);
+	// AND THE ROWS A TYPED LETTER TOOK OUT (#457), so the popup keeps its width
+	// while the word is typed. A hole is a row the loop above measured.
+	for (const pager_candidate& one : pager.held)
+		if (!one.text.empty())
+			measure(one);
 	// The gap a group ends on: what separates it from the next group.
 	std::array<std::uint8_t, row_template::most_items> end_gap{};
 	for (std::size_t c = 0; c < configured; ++c)
@@ -1652,6 +1659,7 @@ void lay_out(cluster_pool& pool, const layout_input& in, layout& made) {
 	made.reserve_rows = 0;
 	made.popup_rect = rect{};
 	made.popup_over = false;
+	made.popup_stood = popup_stands::nowhere;
 	made.popup_slot = 0;
 	made.doc_rect = rect{};
 	made.prompt_marks.clear();
@@ -1884,7 +1892,7 @@ void lay_out(cluster_pool& pool, const layout_input& in, layout& made) {
 			                   static_cast<int>(word.cursor_column) - popup.lead,
 			                   static_cast<std::uint16_t>(above + shown + below), frame_top,
 			                   in.rows, in.columns, look.placement,
-			                   in.save_under_rows, popup_outer.rows);
+			                   in.save_under_rows, popup_outer.rows, in.popup_stood);
 		};
 		popup_at = place();
 		const int more = std::min<int>(popup_at.reserve, reserve_room());
@@ -2001,6 +2009,7 @@ void lay_out(cluster_pool& pool, const layout_input& in, layout& made) {
 		made.panel_rects[popup_slot] = popup_at.at;
 		made.popup_rect = popup_at.at;
 		made.popup_over = popup_at.over;
+		made.popup_stood = popup_at.stands();
 		made.popup_slot = popup_slot;
 		fill_popup(made.popup, popup, *in.pager, look,
 		           static_cast<std::uint16_t>(popup_at.at.rows - popup_outer.rows), in.link_host,

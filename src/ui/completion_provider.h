@@ -155,6 +155,12 @@ public:
 	// This word is a key's to complete (#453): an automatic popup shows nothing
 	// for it, not even what another source has.
 	virtual void leave_to_key() = 0;
+	// This answer may be another one for another letter of the same word (#457):
+	// a function of the user's was asked. The open popup then asks again after
+	// the pause instead of filtering what it holds. A native provider and a
+	// spec answer alike for every spelling `same_answer_for` (completion.cpp)
+	// accepts, and need not say so.
+	virtual void answer_depends_on_word() = 0;
 	virtual void directories() = 0;
 	virtual void directories_in(std::string_view base) = 0;
 	virtual void commands() = 0;

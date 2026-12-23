@@ -561,10 +561,30 @@ struct pager_state {
 	// `pager_auto`, which lets every key but the ones that enter or close it
 	// through; entered, it holds `pager`, as a popup Tab opened does.
 	bool automatic = false;
+	// It is a KEY'S all the same (#457): Tab put in what the names have in common
+	// and opened it. So it lives with `auto` off, holds `pager_auto` from the
+	// start, and is asked about again as Tab asks.
+	bool by_key = false;
+	// Opened by this very event, whose edit is not the word moving on.
+	bool opening = false;
 
-	// An automatic popup whose word has grown or shrunk since it was filled:
-	// the list is the last word's until the pause ends or a key moves into it.
+	// An automatic popup whose word has moved on from its list, where the list
+	// could not follow at once (#457): it is the last word's until the pause ends
+	// or a key moves into it.
 	bool stale = false;
+
+	// THE LIST AS IT WAS GATHERED (#457), while `candidates` holds the part of it
+	// that matches the word as it is now: `held` in the order it was offered,
+	// with a hole where a candidate is in `candidates`, and `rows[i]` the hole
+	// `candidates[i]` came from. So a letter and a Backspace each move rows
+	// between the two and copy no text. Both empty until the first of them.
+	tl::vector<pager_candidate> held;
+	tl::vector<std::uint32_t> rows;
+	// The host's name for that answer; 0 for a list it cannot filter.
+	std::uint64_t answer = 0;
+	// This list took the place of one on the screen for the same word: the popup
+	// stays on the side of the line it is on.
+	bool stays = false;
 
 	// The candidates' match spans, each candidate a run of it (`first_span`,
 	// `span_count`). Empty unless the popup asked for them.
@@ -606,7 +626,13 @@ struct pager_state {
 		moved = false;
 		enter = complete_enter::moved;
 		automatic = false;
+		by_key = false;
+		opening = false;
 		stale = false;
+		held.clear();
+		rows.clear();
+		answer = 0;
+		stays = false;
 		spans.clear();
 		descriptions.clear();
 		link_directory.clear();

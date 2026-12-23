@@ -1,6 +1,7 @@
 #include "leshper/editor.h"
 
 #include "leshper/keymap.h"
+#include "leshper/pager.h"
 #include "leshper/registry.h"
 #include "leshper/text.h"
 #include "leshper/undo.h"
@@ -568,6 +569,37 @@ bool erases_backward(const key_event& key) noexcept {
 	return key.codepoint == 0x7F || key.codepoint == 0x08 || key.codepoint == 0x17;
 }
 
+// THE OPEN POPUP FOLLOWS THE KEY (#457), in the key's own turn: the rows it was
+// gathered with, less the ones the word no longer matches, or a fresh answer
+// where the host has it in memory. Otherwise the list stays as it is, `stale`,
+// and the pause asks.
+void refilter_popup(state& current, effects& out) {
+	registry& reg = context_of(current).actions();
+	pager_state& pager = current.pager;
+	pager.stale = true;
+	if (pager.answer == 0 || reg.host == nullptr)
+		return;
+	const std::string_view text = current.buffer.text();
+	const refiltered_candidates answer = reg.host->carry_out(want_refilter{
+		text.data(), text.size(), current.cursor.byte_offset(), &reg.completion, pager.answer});
+	switch (answer.what) {
+		case refiltered_candidates::verdict::later:
+			return;
+		case refiltered_candidates::verdict::at_once:
+			reg.popup_from_held = true;
+			invoke_action(current, "popup_open_automatically", {}, out);
+			reg.popup_from_held = false;
+			return;
+		case refiltered_candidates::verdict::rows:
+			break;
+	}
+	refilter_pager(pager, answer, current.cursor);
+	if (offers_nothing(pager, text)) {
+		reg.popup_returns = typed_word_start(text, current.cursor.byte_offset());
+		close_automatic_popup(current);
+	}
+}
+
 struct line_before {
 	generation gen;
 	position cursor;
@@ -600,13 +632,25 @@ void follow_typing(state& current, const event& incoming, const line_before& bef
 	const std::size_t start = typed || erased ? typed_word_start(text, at) : at;
 	const bool in_word = start < at && (at == text.size() || ends_word(text[at]));
 
+	// WHERE A BACKSPACE MAY BRING THE LIST BACK (#457), for as long as the keys
+	// stay in that word.
+	if (reg.popup_accepted != lesh_registry::no_word)
+		reg.popup_returns = std::exchange(reg.popup_accepted, lesh_registry::no_word);
+	else if ((edited || at != was) && (!(typed || erased) || start != reg.popup_returns))
+		reg.popup_returns = lesh_registry::no_word;
+
+	// Tab's own turn: its edit is the common part, and the list is for what it made.
+	if (std::exchange(pager.opening, false))
+		return;
+
 	const bool elsewhere = current.picker.active || current.panels.focused() != nullptr;
+	const bool was_open = pager.automatic && pager.open;
 	if (pager.automatic && pager.open) {
 		const std::string_view top = current.keymaps.layers.back();
-		bool keep = on && !elsewhere && !std::holds_alternative<signal_event>(incoming)
+		bool keep = (on || pager.by_key) && !elsewhere && !std::holds_alternative<signal_event>(incoming)
 		            && (top == keymap_registry::pager_auto || top == keymap_registry::pager
 		                || (current.keymaps.layers.size() == 1 && top != keymap_registry::vi_command))
-		            && (edited ? in_word && at > pager.replace_from.byte_offset() : at == was);
+		            && (edited ? in_word : at == was);
 		// Enter, Ctrl-C, a bound function: whatever writes below the line wants
 		// the popup's rows back first.
 		for (const effect& one : out)
@@ -618,15 +662,21 @@ void follow_typing(state& current, const event& incoming, const line_before& bef
 			close_automatic_popup(current);
 			out.push_back(render_request{});
 		} else if (edited) {
-			pager.stale = true;
+			refilter_popup(current, out);
+			if (!pager.stale)
+				return;   // it followed, or closed: nothing to wait for
 		}
 	}
 
-	if (!on || !in_word || elsewhere || current.keymaps.mode() == keymap_registry::vi_command)
+	if (!(on || pager.by_key) || !in_word || elsewhere || current.keymaps.mode() == keymap_registry::vi_command)
 		return;
 	if (current.keymaps.layers.size() != 1
 	    && !(pager.automatic && current.keymaps.layers.size() == 2
 	         && current.keymaps.layers.back() == keymap_registry::pager_auto))
+		return;
+	// BACKSPACE OPENS NOTHING (#457): what is closed stays closed, but for the
+	// word above.
+	if (erased && !was_open && reg.popup_returns != start)
 		return;
 	// ESCAPE'S WORD (#453): closed until another word begins, even one begun at
 	// the same place.
@@ -635,7 +685,7 @@ void follow_typing(state& current, const event& incoming, const line_before& bef
 	if (reg.popup_dismissed == start)
 		return;
 	reg.popup_dismissed = lesh_registry::no_word;
-	out.push_back(popup_pause{current.gen, current.cursor});
+	out.push_back(popup_pause{current.gen, current.cursor, pager.automatic && pager.open});
 }
 
 } // namespace

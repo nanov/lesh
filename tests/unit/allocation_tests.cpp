@@ -1307,8 +1307,8 @@ TEST_F(AllocationTest, ACompletionRoundTripCostsLeshperNoHeap) {
 
 TEST_F(AllocationTest, TypingWithTheAutomaticPopupOnOrOffCostsNoHeap) {
 	// #453. On, a typed word also raises `popup_pause`, a plain effect, and an
-	// open popup is only marked stale: the completer runs on the pause and not on
-	// the key. Off, one branch.
+	// open popup whose host cannot filter it is marked stale: the completer runs
+	// on the pause and not on the key. Off, one branch.
 	using namespace lesh::leshper;
 	log::shutdown();
 	for (const bool on : {false, true}) {
@@ -1343,6 +1343,69 @@ TEST_F(AllocationTest, TypingWithTheAutomaticPopupOnOrOffCostsNoHeap) {
 		ASSERT_TRUE(s.pager.showing());
 		EXPECT_EQ(mallocs_during([&] { type_line("g--oneline"); }), 0u) << "over an open popup";
 		EXPECT_TRUE(s.pager.showing());
+	}
+}
+
+// #457: a letter and a Backspace in the open automatic popup filter the list in
+// the key's turn - the real host and completer over a real directory, and the
+// frame laid out and drawn after it.
+TEST_F(AllocationTest, AKeyThatFiltersTheAutomaticPopupCostsNoHeap) {
+	using namespace lesh::leshper;
+	log::shutdown();
+	const lesh::testing::temp_path scratch;
+	for (int i = 0; i < 300; ++i)
+		std::ofstream{scratch.file((i % 2 == 0 ? "name-" : "nasty-a-name-longer-than-it-has-inline-")
+		                           + std::to_string(i))} << "x";
+	for (const bool fuzzy : {false, true}) {
+		lesh::ui::directory_cache cache;
+		lesh::ui::shell_completer completer{nullptr, cache};
+		lesh::ui::editor_host host{nullptr, &completer, &cache};
+		state s;
+		s.columns = 80;
+		s.rows = 24;
+		registry& reg = context_of(s).actions();
+		reg.host = &host;
+		reg.completion.auto_open = true;
+		reg.completion.fuzzy = fuzzy;
+		apply_edit(s, position{}, position{}, "cat " + scratch.dir() + "/");
+		s.cursor = s.buffer.end_position();
+		// Fuzzy from its first letters on: `a` starts no name, and `e` is in all.
+		const std::string_view opened = fuzzy ? "ame" : "n";
+		const std::string_view typed = fuzzy ? "-1" : "ame-1";
+		for (const char c : opened)
+			(void)step(s, key_event::of(static_cast<char32_t>(c)));
+		(void)step(s, timer_fired{0, intern_timer_action(reg, "popup_open_automatically")});
+		ASSERT_TRUE(s.pager.showing()) << fuzzy;
+		give_automatic_popup_its_keys(s);
+		cluster_pool pool;
+		layout reused;
+		bool followed = true;
+		const auto key = [&](char32_t which) {
+			(void)step(s, key_event::of(which));
+			followed = followed && s.pager.showing() && !s.pager.stale;
+			layout_input in = input_for(s, "$ ");
+			lay_out(pool, in, reused);
+		};
+		const auto there_and_back = [&] {
+			for (const char c : typed)
+				key(static_cast<char32_t>(c));
+			for (std::size_t i = 0; i < typed.size(); ++i)
+				key(0x7F);
+		};
+		const std::size_t before = s.pager.candidates.size();
+		// Ten rounds of undo records too: each key adds one, whatever the popup does.
+		for (int i = 0; i < 10; ++i)
+			there_and_back();
+		s.undo.reset();
+		ASSERT_NE(reused.popup_rect.rows, 0u);
+		const std::size_t reads = cache.reads();
+		EXPECT_EQ(mallocs_during([&] {
+			for (int i = 0; i < 10; ++i)
+				there_and_back();
+		}), 0u) << fuzzy;
+		EXPECT_TRUE(followed) << fuzzy;
+		EXPECT_EQ(cache.reads(), reads);
+		EXPECT_EQ(s.pager.candidates.size(), before);
 	}
 }
 

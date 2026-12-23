@@ -1563,7 +1563,8 @@ turn_result event_loop::turn(int timeout_ms) {
 		deliver_terminal_events();
 	// `lesh.complete.auto` TURNED OFF WITH ITS POPUP OPEN (#453), by a callback
 	// no key ran: a key's own turn has already closed it.
-	if (_state.pager.automatic && _registry != nullptr && !_registry->completion.auto_open) {
+	if (_state.pager.automatic && !_state.pager.by_key && _registry != nullptr
+	    && !_registry->completion.auto_open) {
 		leshper::close_automatic_popup(_state);
 		_needs_render = true;
 	}
@@ -2335,7 +2336,8 @@ void event_loop::carry_out(const leshper::effects& produced) {
 
 			case effect_index<leshper::popup_pause>:
 				_popup_for = *std::get_if<leshper::popup_pause>(&one);
-				_popup_due = clock::now() + popup_pause_length;
+				_popup_due = clock::now()
+				             + (_popup_for.refresh ? popup_refresh_pause : popup_open_pause);
 				break;
 
 			case effect_index<leshper::disarm_timer>: {
@@ -2919,6 +2921,8 @@ void event_loop::render() {
 	in.reserve_rows = _line_reserve;
 	in.frame_top = _frame_top;
 	in.save_under_rows = _save_under ? _save_under->rows_above() : 0;
+	if (popup && _state.pager.stays && _have_previous)
+		in.popup_stood = _previous.popup_stood;
 	if (_registry != nullptr) {
 		in.popup_look = &_registry->completion.popup;
 		in.kinds = &_registry->kinds;

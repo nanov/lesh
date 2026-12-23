@@ -721,7 +721,12 @@ void render_panel(surface& into, cluster_pool& pool, const panel_paint& paint,
 //
 // `popup_min_rows` counts LIST rows: a framed popup's floor is that plus its
 // `chrome_rows` (the border's two), so a border never eats the list.
+//
+// `stands` (#457) is where the popup is on the screen when this one takes its
+// place, a letter later: a list that got shorter or longer stays on that side
+// while it has the room, whatever the rules above would now choose.
 inline constexpr std::uint16_t popup_min_rows = 3;
+enum class popup_stands : std::uint8_t { nowhere, below, above, over };
 inline constexpr std::uint16_t no_frame_top = 0xFFFFu;
 struct popup_placement {
 	bool shown = false;
@@ -730,6 +735,11 @@ struct popup_placement {
 	rect at{};                  // frame coordinates, AFTER the reserve is added
 	std::uint16_t grow = 0;     // rows past `frame_rows` below
 	std::uint16_t reserve = 0;  // rows to add above the edit line
+	[[nodiscard]] constexpr popup_stands stands() const noexcept {
+		return !shown ? popup_stands::nowhere
+		       : over ? popup_stands::over
+		       : above ? popup_stands::above : popup_stands::below;
+	}
 	friend constexpr bool operator==(const popup_placement&, const popup_placement&) noexcept = default;
 };
 [[nodiscard]] popup_placement place_popup(std::uint16_t height, std::uint16_t width,
@@ -739,7 +749,8 @@ struct popup_placement {
                                           std::uint16_t terminal_columns,
                                           popup_side side = popup_side::below,
                                           std::uint16_t over_rows = 0,
-                                          std::uint16_t chrome_rows = 0) noexcept;
+                                          std::uint16_t chrome_rows = 0,
+                                          popup_stands stands = popup_stands::nowhere) noexcept;
 
 void composite(surface& into, const surface& from, const rect& at, const rect& clip,
                bool repair_edges) noexcept;

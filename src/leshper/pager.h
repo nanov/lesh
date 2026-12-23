@@ -33,6 +33,7 @@
 // decision 3). The keymap, which is data in keymap.cpp like every other keymap,
 // and the actions, which are in pager_actions.cpp against abi.h alone.
 
+#include "leshper/event.h"
 #include "leshper/state.h"
 #include "leshper/surface.h"
 #include "substrate/file_palette.h"
@@ -327,5 +328,14 @@ struct pager_decision {
 // them, and never fewer than one. Ctrl-R's set answers `picker_visible_rows`.
 [[nodiscard]] std::uint16_t picker_list_rows(std::uint16_t rows,
                                              const panel_options& options) noexcept;
+
+// Whether an automatic popup would have nothing to say (#453): no candidates, or
+// only the word as it stands in `text`.
+[[nodiscard]] bool offers_nothing(const pager_state& pager, std::string_view text) noexcept;
+
+// Makes `answer.rows` the list (#457), out of the one it was gathered as. Moves
+// rows; copies no text, and takes no memory once `held` and `rows` have room for
+// the whole list. Nothing stays selected.
+void refilter_pager(pager_state& pager, const refiltered_candidates& answer, position replace_to);
 
 } // namespace lesh::leshper

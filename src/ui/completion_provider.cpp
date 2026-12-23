@@ -36,6 +36,7 @@ void provider_registry::set_core(std::string_view name, const completion_provide
 
 bool provider_registry::user_slot::ask(const provider_request& request, provider_sink& sink) const {
 	if (fn != nullptr) {
+		sink.answer_depends_on_word();
 		provider_call call{&request, &sink};
 		return fn(&call, userdata);
 	}

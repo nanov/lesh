@@ -1299,7 +1299,7 @@ B6. **Popup as-you-type details.** *Recommend:*
     (`pager_state::automatic`). `step()` ends by looking at what the event did:
     a key that typed or erased and left the cursor at the end of a word raises
     `popup_pause`, and everything else closes an automatic popup. The loop keeps
-    one deadline for it (`popup_pause_length`, 75 ms) in its own poll timeout.
+    one deadline for it (`popup_open_pause`, 100 ms since #457) in its own poll timeout.
     - *A pause and not the async lane.* The completer runs on the loop, so a
       timer keeps it off every key of a run. The minimum is one character,
       since the pause is what limits the work.
@@ -1313,6 +1313,31 @@ B6. **Popup as-you-type details.** *Recommend:*
     - *Scrolling.* At the bottom of the screen the popup scrolls once for its
       three-row floor. The frame never moves back down, so opening and closing
       again moves nothing.
+    **Built: the open list follows each key (#457).** `follow_typing` asks the
+    completer (`completer::refilter`) in the key's own turn. The completer keeps
+    the word its rows were gathered for, and gives one of three answers.
+    - *Rows.* The word is that word or a longer one, and nothing else changed.
+      The held rows are filtered with the same matcher, and no text is copied.
+      Nothing is allocated, no directory is read and no Lua runs. This is about
+      6 us a key for 500 rows and 60 to 90 us for 5,000.
+    - *At once.* The word got shorter than that, or fuzzy matching has to take
+      over. The completer runs again in the same turn, but only if every
+      directory it needs is in the cache. This is about 0.3 ms for 5,000 rows.
+    - *Later.* The key changed the question, or a user function answers for this
+      word. The rows stay and lesh asks again 50 ms later
+      (`popup_refresh_pause`).
+    - *One result.* The filtered list is the list a fresh query gives.
+      `UiPopupRefilter` checks this after every key.
+    - *Backspace.* It opens a closed popup only right after an accept, or after
+      the last letter left nothing to show. Whether the popup had been painted
+      does not matter, so a loaded machine behaves the same.
+    - *Tab.* A Tab that inserts the common part opens this same popup on what is
+      left, with nothing selected (`lesh_pager_auto_ask`). It lives with `auto`
+      off too. Its keymap is there at once and does not wait for the paint,
+      because the user asked for this popup. So a second Tab moves in, however
+      fast it follows.
+    - *Placement.* The popup keeps its side while it has room there. Its width
+      counts the rows a letter took out.
 
 B7. **Where the history query lives.** On the edit line (today's Ctrl-R) or in
     the panel (atuin). *Recommend:* an action option; `history_up` defaults to

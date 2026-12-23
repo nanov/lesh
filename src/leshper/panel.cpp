@@ -1099,19 +1099,21 @@ popup_placement place_popup(std::uint16_t height, std::uint16_t width, std::uint
                             int left, std::uint16_t frame_rows, std::uint16_t frame_top,
                             std::uint16_t terminal_rows, std::uint16_t terminal_columns,
                             popup_side side, std::uint16_t over_rows,
-                            std::uint16_t chrome_rows) noexcept {
+                            std::uint16_t chrome_rows, popup_stands stands) noexcept {
 	popup_placement out;
 	if (height == 0 || width == 0 || terminal_rows == 0 || terminal_columns == 0)
 		return out;
+	const bool row_known = frame_top != no_frame_top && frame_top < terminal_rows;
+	const int room_below = static_cast<int>(terminal_rows) - frame_top - (anchor_row + 1);
+	const bool stays_below = stands == popup_stands::below && row_known
+	                         && room_below >= std::min<int>(height, popup_min_rows + chrome_rows);
 	// OVER THE OUTPUT (#406), either side's first choice after "below, whole":
 	// the host saved the rows directly above the frame and can put them back,
 	// so a popup the rows under the word cannot hold opens over them instead
 	// of scrolling or shrinking. Never onto the last column - a glyph there is
 	// what sets a row's soft-wrap flag, and the restore must not disturb it.
-	if (over_rows != 0 && frame_top != no_frame_top && frame_top < terminal_rows
-	    && terminal_columns >= 2) {
-		const int free_below = static_cast<int>(terminal_rows) - frame_top - (anchor_row + 1);
-		if (free_below < height && over_rows >= height && frame_top >= height) {
+	if (over_rows != 0 && row_known && terminal_columns >= 2 && !stays_below) {
+		if ((room_below < height || stands == popup_stands::over) && over_rows >= height && frame_top >= height) {
 			const auto wide = static_cast<std::uint16_t>(
 				std::min<int>(width, static_cast<int>(terminal_columns) - 1));
 			int at = left;
@@ -1186,6 +1188,10 @@ popup_placement place_popup(std::uint16_t height, std::uint16_t width, std::uint
 			const int reserve = std::max(0, rows - static_cast<int>(anchor_row));
 			return put_above(static_cast<std::uint16_t>(rows), static_cast<std::uint16_t>(reserve));
 		};
+		if (stays_below)
+			return put_below(std::min<int>(height, free_below));
+		if (stands == popup_stands::above && free_above >= height)
+			return above_with(height);
 		if (free_below >= height)
 			return put_below(height);
 		if (free_above >= height)

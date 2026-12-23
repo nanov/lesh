@@ -641,19 +641,41 @@ bool waits_to_be_entered(const lesh::leshper::state& target) noexcept {
 	       && target.keymaps.layers.back() == lesh::leshper::keymap_registry::pager_auto;
 }
 
+// The word this automatic list was for had nothing to offer (#457): a Backspace
+// may bring the list back.
+void note_nothing_to_offer(lesh_editor* editor) noexcept {
+	editor->registry->popup_returns =
+		lesh::leshper::typed_word_start(editor->staged, editor->staged_cursor);
+}
+
+// A candidate is about to go in (#457): the next Backspace may bring its word's
+// list back, which is how a wrong pick is corrected.
+void note_accepted(lesh_editor* editor) noexcept {
+	if (editor->registry == nullptr || !editor->registry->completion.auto_open)
+		return;
+	const std::string_view text{editor->staged};
+	editor->registry->popup_accepted = lesh::leshper::typed_word_start(
+		text, clamp_into(text, editor->target->pager.replace_from.byte_offset()));
+}
+
 // `lesh_pager_show` for the automatic popup (#453): a popup whatever `menu`
 // says, on no row whatever `preselect` says, and nothing at all when the one
 // name left is the word as typed.
 int32_t show_automatically(lesh_editor* editor) {
 	pager_state& pager = editor->target->pager;
-	if (pager.candidates.size() == 1) {
-		const std::string_view text{editor->staged};
-		const std::size_t begin = clamp_into(text, pager.replace_from.byte_offset());
-		const std::size_t end = clamp_into(text, pager.replace_to.byte_offset());
-		if (pager.candidates.front().text == text.substr(begin, end - begin)) {
-			close_pager(editor);
-			return LESH_OK;
-		}
+	if (lesh::leshper::offers_nothing(pager, editor->staged)) {
+		note_nothing_to_offer(editor);
+		close_pager(editor);
+		return LESH_OK;
+	}
+	// The keys that filter it move rows and take no memory (#457). A list that is
+	// not row for row the host's answer is not one it can filter.
+	if (pager.candidates.size() != editor->completion.count)
+		pager.answer = 0;
+	if (pager.answer != 0) {
+		pager.held.reserve(pager.candidates.size());
+		pager.rows.reserve(pager.candidates.size());
+		pager.spans.reserve(pager.candidates.size() + 2 * pager.spans.size());
 	}
 	pager.open = true;
 	pager.selected = 0;
@@ -663,6 +685,11 @@ int32_t show_automatically(lesh_editor* editor) {
 	pager.moved = false;
 	pager.enter = enter_for(editor);
 	intern_panel_roles(editor->registry, lesh::leshper::ui_component::popup);
+	// A key opened it, so the next key is typed at it, painted or not (#457).
+	if (pager.by_key) {
+		pager.opening = !pager.stays;
+		lesh::leshper::give_automatic_popup_its_keys(*editor->target);
+	}
 	return LESH_OK;
 }
 
@@ -2319,7 +2346,9 @@ int32_t lesh_complete(lesh_editor* editor, size_t* count_out) {
 	asked.length = editor->staged.size();
 	asked.cursor = editor->staged_cursor;
 	asked.settings = &editor->registry->completion;
-	asked.automatic = editor->automatic;
+	asked.automatic = editor->automatic && !editor->by_key;
+	asked.follows = editor->automatic;
+	asked.held = editor->automatic && editor->registry->popup_from_held;
 	asked.popup = editor->automatic ? true
 	              : editor->target != nullptr && editor->target->pager.forced_menu != 0
 	                  ? editor->target->pager.forced_menu - 1
@@ -2824,12 +2853,16 @@ int32_t lesh_pager_open(lesh_editor* editor, size_t from, size_t to) {
 	const std::uint8_t forced = editor->target->pager.forced_menu;
 	// An automatic popup already on the screen keeps its keys while it is filled
 	// again (#453); `show` drops them if nothing is left to show.
+	const bool stays = editor->automatic && editor->target->pager.automatic
+	                   && editor->target->pager.showing();
 	if (editor->automatic && waits_to_be_entered(*editor->target))
 		editor->target->pager.clear();
 	else
 		close_pager(editor);
+	editor->target->pager.stays = stays;
 	editor->target->pager.forced_menu = forced;
 	editor->target->pager.automatic = editor->automatic;
+	editor->target->pager.by_key = editor->automatic && editor->by_key;
 
 	const std::string_view text{editor->staged};
 	std::size_t begin = clamp_into(text, from);
@@ -2889,6 +2922,7 @@ int32_t lesh_pager_link_completion(lesh_editor* editor) {
 	const lesh::leshper::completion_candidates& answer = editor->completion;
 	pager_state& pager = editor->target->pager;
 	pager.link_directory.clear();
+	pager.answer = editor->completion_ran ? answer.serial : 0;
 	if (editor->completion_ran && answer.link_directory != nullptr)
 		pager.link_directory.assign(std::string_view{answer.link_directory, answer.link_directory_size});
 	return LESH_OK;
@@ -2984,6 +3018,8 @@ int32_t lesh_pager_commit(lesh_editor* editor, uint32_t* outcome_out) {
 			// F-30: the pager never opens. The insertion is staged, so the
 			// common prefix and the accepted candidate reach the buffer down the
 			// identical path.
+			if (pager.candidates.size() == 1)
+				note_accepted(editor);
 			stage_insertion(editor, decided.text);
 			close_pager(editor);
 			outcome = LESH_PAGER_INSERTED;
@@ -3021,6 +3057,7 @@ int32_t lesh_pager_accept(lesh_editor* editor) {
 		return LESH_ERR_NOTFOUND;
 	lesh::tl::small_string with;
 	lesh::leshper::pager_insertion(*one, with);
+	note_accepted(editor);
 	stage_insertion(editor, with);
 	close_pager(editor);
 	return LESH_OK;
@@ -3126,6 +3163,8 @@ int32_t lesh_pager_show(lesh_editor* editor) {
 	// be an invisible pager whose opaque keymap still swallowed every key -
 	// the same invisible-state shape #230 retired the filter for.
 	if (pager.candidates.empty()) {
+		if (editor->automatic)
+			note_nothing_to_offer(editor);
 		close_pager(editor);
 		return LESH_OK;
 	}
@@ -3162,7 +3201,8 @@ int32_t lesh_pager_auto_begin(lesh_editor* editor) {
 	LESH_EDITOR_HANDLE(editor);
 	const lesh::leshper::state& target = *editor->target;
 	const pager_state& pager = target.pager;
-	if (editor->registry == nullptr || !editor->registry->completion.auto_open
+	const bool by_key = pager.by_key && waits_to_be_entered(target);
+	if (editor->registry == nullptr || (!editor->registry->completion.auto_open && !by_key)
 	    || target.picker.active || target.panels.focused() != nullptr
 	    || target.keymaps.mode() == lesh::leshper::keymap_registry::vi_command)
 		return LESH_ERR_REFUSED;
@@ -3172,6 +3212,22 @@ int32_t lesh_pager_auto_begin(lesh_editor* editor) {
 	    && (target.keymaps.layers.size() != 1 || (pager.open && !pager.automatic)))
 		return LESH_ERR_REFUSED;
 	editor->automatic = true;
+	editor->by_key = by_key;
+	return LESH_OK;
+}
+
+int32_t lesh_pager_auto_ask(lesh_editor* editor) {
+	LESH_EDITOR_HANDLE(editor);
+	const lesh::leshper::state& target = *editor->target;
+	if (editor->registry == nullptr || target.picker.active || target.panels.focused() != nullptr
+	    || target.keymaps.layers.size() != 1
+	    || (!editor->registry->completion.auto_open
+	        && menu_for(editor) != lesh::leshper::complete_menu::popup))
+		return LESH_ERR_REFUSED;
+	// Escape's "closed for this word" was about a popup nobody asked for.
+	editor->registry->popup_dismissed = lesh_registry::no_word;
+	editor->automatic = true;
+	editor->by_key = true;
 	return LESH_OK;
 }
 
@@ -4069,6 +4125,7 @@ action_result loop_harness::invoke(state& target, std::string_view name,
 	_handle.completion = lesh::leshper::completion_candidates{};
 	_handle.completion_ran = false;
 	_handle.automatic = false;
+	_handle.by_key = false;
 	_handle.history_landed = false;
 	_handle.outcome = static_cast<std::uint8_t>(loop_outcome::none);
 	_handle.exit_status = 0;

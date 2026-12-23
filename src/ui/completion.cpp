@@ -870,6 +870,28 @@ public:
 		return true;
 	}
 
+	// THE ANSWER `ask` GOT LAST TIME (#457), for the same word a letter longer
+	// or shorter: the rows are still staged, and this puts back the rest.
+	void recall(std::string_view buffer, std::size_t cursor) {
+		const shell_completer::held_answer& held = _owner._held;
+		_buffer = buffer;
+		_cursor = cursor;
+		_want_files = held.want_files;
+		_want_directories = held.want_directories;
+		_want_commands = held.want_commands;
+		narrow(held.narrowed_by);
+		_into.source = held.tier;
+	}
+	// And what `recall` needs of this one.
+	void remember(shell_completer::held_answer& held) const noexcept {
+		held.depends_on_word = _depends_on_word;
+		held.want_files = _want_files;
+		held.want_directories = _want_directories;
+		held.want_commands = _want_commands;
+		held.narrowed_by = _narrowed_by;
+		held.tier = _into.source;
+	}
+
 	void emit(const shell_completer::gather_pass& pass) {
 		const shell_completer& o = _owner;
 		for (const shell_completer::staged_candidate& row : o._staged) {
@@ -917,6 +939,7 @@ public:
 
 	void add_replacement(std::string_view label, leshper::pager_kind kind,
 	                     std::string_view description) override {
+		_depends_on_word = true;  // offered whatever was typed: not ours to filter
 		stage(label, kind, description, leshper::pager_origin::none, true);
 	}
 
@@ -938,10 +961,12 @@ public:
 		_directory.clear();
 		unquote_into(_found.directory, _directory);
 		_narrowed = true;
+		_narrowed_by = bytes;
 	}
 
 	void files() override { _want_files = true; }
 	void leave_to_key() override { _owner._left_to_key = true; }
+	void answer_depends_on_word() override { _depends_on_word = true; }
 	void directories() override { _want_directories = true; }
 	void commands() override { _want_commands = true; }
 
@@ -1006,6 +1031,8 @@ private:
 	std::string_view _buffer;
 	std::size_t _cursor = 0;
 	bool _narrowed = false;
+	bool _depends_on_word = false;
+	std::size_t _narrowed_by = 0;
 	bool _want_files = false;
 	bool _want_directories = false;
 	bool _want_commands = false;
@@ -1016,6 +1043,141 @@ private:
 // The completer
 // ---------------------------------------------------------------------------
 
+namespace {
+
+// WHAT A PROVIDER'S ANSWER TURNS ON, WITHIN ONE WORD (#457). Every native
+// provider and every spec looks at the word's first byte, at a `-` that begins
+// an option, and at the bytes that split a word: `/`, `=`, `:`, `@`. Two
+// spellings that differ in none of these get the same rows from it, before the
+// matching. Quotes and backslashes are out as well, so that adding a byte to the
+// word is adding it to the name.
+//
+// A SINGLE DASH IS OUT: `-C` is an option's name and `-Cs` is its value.
+[[nodiscard]] bool same_answer_for(std::string_view a, std::string_view b) noexcept {
+	if (a.empty() || b.empty())
+		return false;
+	std::size_t same = 0;
+	const std::size_t shorter = std::min(a.size(), b.size());
+	while (same < shorter && a[same] == b[same])
+		++same;
+	if (same == 0)
+		return false;
+	const std::string_view longer = a.size() > b.size() ? a : b;
+	const auto plain = [](std::string_view tail) {
+		return tail.find_first_of("/=:@") == std::string_view::npos && !needs_quoting(tail);
+	};
+	if (!plain(a.substr(same)) || !plain(b.substr(same)))
+		return false;
+	if (longer.front() == '-' && a != b && (same < 2 || longer[1] != '-'))
+		return false;
+	return longer.substr(0, same).find_first_of("'\"$`") == std::string_view::npos
+	       && longer[same - 1] != '\\';
+}
+
+} // namespace
+
+bool shell_completer::speaks_for(const completion_query& query,
+                                 const token_under_cursor& found) const {
+	if (!_held.live || _held.depends_on_word || !query.follows || found.in_text)
+		return false;
+	const leshper::completion_settings& settings =
+		query.settings != nullptr ? *query.settings : kDefaultSettings;
+	if (settings.match_case != _held.match_case || settings.fuzzy != _held.fuzzy
+	    || settings.groups != _held.groups || settings.dirs_first != _held.dirs_first)
+		return false;
+	const std::size_t start = found.from - found.directory.size();
+	return found.source == _held.source && found.redirect_target == _held.redirect_target
+	       && query.buffer.substr(0, start) == std::string_view{_held.before}
+	       && query.cursor >= _held.replace_from
+	       && same_answer_for(query.buffer.substr(start, query.cursor - start), _held.word);
+}
+
+bool shell_completer::listings_held(const token_under_cursor& found) const {
+	if (_cache == nullptr)
+		return false;
+	const auto path_held = [this] {
+		std::string_view path;
+		return _knowledge == nullptr || !_knowledge->path(path) || _cache->path_held(path);
+	};
+	if (found.source == completion_source::command)
+		return path_held();
+	if (found.source != completion_source::path)
+		return true;
+	if (_held.want_commands && !path_held())
+		return false;
+	if (_held.answered && !_held.want_files && !_held.want_directories && _cdpath_bounds.empty())
+		return true;
+	// `narrow` moved the directory past an option's name; it is not worth
+	// working out here.
+	if (_held.narrowed_by != 0)
+		return false;
+	const auto held = [&](std::string_view base) {
+		tl::small_string where;
+		return !directory_to_read(found.directory, base, where) || _cache->listing_held(where);
+	};
+	if ((!_held.answered || _held.want_files || _held.want_directories) && !held({}))
+		return false;
+	for (std::size_t i = 0; i + 1 < _cdpath_bounds.size(); i += 2)
+		if (!held(std::string_view{_cdpath.data() + _cdpath_bounds[i], _cdpath_bounds[i + 1]}))
+			return false;
+	return true;
+}
+
+completion_refilter::verdict shell_completer::refilter(const completion_query& query,
+                                                       const completion_result& held,
+                                                       completion_refilter& into) const {
+	using verdict = completion_refilter::verdict;
+	into.rows.clear();
+	into.spans.clear();
+	const token_under_cursor found = classify_token(query.buffer, query.cursor);
+	if (!speaks_for(query, found))
+		return verdict::later;
+	_typed.clear();
+	unquote_into(query.buffer.substr(_held.replace_from, query.cursor - _held.replace_from), _typed);
+
+	// A LONGER WORD KEEPS SOME OF THE ROWS, AND THEY ARE THE WHOLE ANSWER: a
+	// name that matches it matches what the rows were gathered for. That holds
+	// in each stage - a prefix, a substring and a subsequence of the longer word
+	// are ones of the shorter too - and for case, which only gets stricter as
+	// letters are added. So a stage that was empty stays empty, and the rows
+	// gathered under `stage` are filtered under it. The one name a longer word
+	// adds is a dotfile's, when the dot is the first letter.
+	const std::string_view typed{_typed};
+	const std::string_view gathered{_held.typed};
+	const bool covered = typed.substr(0, gathered.size()) == gathered
+	                     && !(gathered.empty() && !typed.empty() && typed.front() == '.');
+	if (covered) {
+		name_matcher match{typed, folds_case(_held.match_case, typed), _held.stage};
+		for (std::size_t at = 0; at < held.candidates.size(); ++at) {
+			const candidate& one = held.candidates[at];
+			// A quoted name is matched as the name it stands for.
+			std::string_view name{one.text};
+			if (name.find('\\') != std::string_view::npos) {
+				_unquoted.clear();
+				unquote_into(name, _unquoted);
+				name = _unquoted;
+			}
+			if (!match(name))
+				continue;
+			leshper::refiltered_row row;
+			row.row = static_cast<std::uint32_t>(at);
+			row.first_span = static_cast<std::uint32_t>(into.spans.size());
+			(void)match.positions(one.text, into.spans);
+			if (into.spans.size() - row.first_span > LESH_COMPLETION_MOST_SPANS)
+				into.spans.resize(row.first_span + LESH_COMPLETION_MOST_SPANS);
+			row.span_count = static_cast<std::uint16_t>(into.spans.size() - row.first_span);
+			into.rows.push_back(row);
+		}
+		// Nothing left, and no looser stage to fall back to.
+		if (!into.rows.empty() || !_held.fuzzy || typed.empty()
+		    || _held.stage == match_stage::subsequence)
+			return verdict::rows;
+	}
+	// FEWER LETTERS THAN IT WAS GATHERED FOR, or the fuzzy fallback: rows that
+	// were never gathered. The sources' own copies have them.
+	return listings_held(found) ? verdict::at_once : verdict::later;
+}
+
 void shell_completer::complete(const completion_query& query, completion_result& into) const {
 	into.clear();
 	std::size_t cursor = query.cursor;
@@ -1025,8 +1187,11 @@ void shell_completer::complete(const completion_query& query, completion_result&
 	token_under_cursor found = classify_token(query.buffer, cursor);
 	into.replace_from = found.from;
 	into.replace_to = cursor;
+	const bool recalled = query.held && speaks_for(query, found);
+	_held.live = false;
 	if (found.source == completion_source::none || (query.automatic && found.in_text))
 		return;
+	const token_under_cursor word = found;  // before a provider narrows it
 	_left_to_key = false;
 
 	// THE SETTINGS ARE A FIELD LOAD (#371): the registry's struct, borrowed
@@ -1061,7 +1226,9 @@ void shell_completer::complete(const completion_query& query, completion_result&
 	bool answered = false;
 	if (_providers != nullptr && found.source == completion_source::path && !found.redirect_target) {
 		sink.emplace(*this, found, into);
-		answered = sink->ask(query.buffer, cursor, query.automatic);
+		if (recalled)
+			sink->recall(query.buffer, cursor);
+		answered = recalled ? _held.answered : sink->ask(query.buffer, cursor, query.automatic);
 		if (_left_to_key)
 			return;
 		// `--color=al`: what is matched and replaced is `al` (#407).
@@ -1124,6 +1291,42 @@ void shell_completer::complete(const completion_query& query, completion_result&
 		(void)pass.match.positions(one.text, into.spans);
 		one.span_count = static_cast<std::uint16_t>(into.spans.size() - one.first_span);
 	}
+	if (query.follows)
+		hold(query, word, pass.match, answered, sink ? &*sink : nullptr, into.replace_from);
+}
+
+void shell_completer::hold(const completion_query& query, const token_under_cursor& word,
+                           const name_matcher& match, bool answered, const completer_sink* sink,
+                           std::size_t replace_from) const {
+	const leshper::completion_settings& settings =
+		query.settings != nullptr ? *query.settings : kDefaultSettings;
+	const std::size_t start = word.from - word.directory.size();
+	held_answer& held = _held;
+	held.before.assign(query.buffer.substr(0, start));
+	held.word.assign(query.buffer.substr(start, query.cursor - start));
+	held.typed.assign(match.typed);
+	held.stage = match.stage;
+	held.source = word.source;
+	held.redirect_target = word.redirect_target;
+	held.match_case = settings.match_case;
+	held.fuzzy = settings.fuzzy;
+	held.groups = settings.groups;
+	held.dirs_first = settings.dirs_first;
+	held.answered = answered;
+	held.depends_on_word = false;
+	held.want_files = held.want_directories = held.want_commands = false;
+	held.narrowed_by = 0;
+	held.tier = provider_source::none;
+	if (sink != nullptr)
+		sink->remember(held);
+	else
+		_cdpath_bounds.clear();
+	held.replace_from = replace_from;
+	held.live = true;
+	// The scratch a key fills, at the most a word is likely to need.
+	constexpr std::size_t kTypicalWord = 256;
+	_typed.reserve(kTypicalWord);
+	_unquoted.reserve(kTypicalWord);
 }
 
 void shell_completer::gather_names(name_domain which, leshper::pager_kind kind,
@@ -1217,25 +1420,34 @@ void shell_completer::link_directory_of(std::string_view directory, tl::small_st
 	}
 }
 
-void shell_completer::gather_paths(std::string_view directory, const gather_pass& pass,
-                                   tl::vector<candidate>& out, bool dirs_only,
-                                   std::string_view base) const {
-	tl::small_string unquoted_directory;
-	unquote_into(directory, unquoted_directory);
-	tl::small_string where = expand_tilde_for_listing(_knowledge, unquoted_directory);
-	if (where.empty() && !unquoted_directory.empty())
-		return;  // `~user/`, or a `$HOME` that is not set: nothing to walk
+bool shell_completer::directory_to_read(std::string_view directory, std::string_view base,
+                                        tl::small_string& into) const {
+	tl::small_string unquoted;
+	unquote_into(directory, unquoted);
+	into = expand_tilde_for_listing(_knowledge, unquoted);
+	if (into.empty() && !unquoted.empty())
+		return false;  // `~user/`, or a `$HOME` that is not set: nothing to walk
 	// CDPATH's base (#308): a relative directory read from under it.
-	if (!base.empty() && (where.empty() || where.front() != '/')) {
+	if (!base.empty() && (into.empty() || into.front() != '/')) {
 		tl::small_string joined{base};
 		if (joined.back() != '/')
 			joined.push_back('/');
-		joined.append(where);
-		where = std::move(joined);
+		joined.append(into);
+		into = std::move(joined);
 	}
+	return true;
+}
+
+void shell_completer::gather_paths(std::string_view directory, const gather_pass& pass,
+                                   tl::vector<candidate>& out, bool dirs_only,
+                                   std::string_view base) const {
+	tl::small_string where;
+	if (!directory_to_read(directory, base, where))
+		return;
 	// A NETWORK DIRECTORY IS A KEY'S TO READ (#453): nothing keeps its listing,
-	// so every pause would ask the server again.
-	if (pass.automatic && on_network_filesystem(where.empty() ? "." : where.c_str()))
+	// so every pause would ask the server again. One the cache holds is not one.
+	if (pass.automatic && !(_cache != nullptr && _cache->listing_held(where))
+	    && on_network_filesystem(where.empty() ? "." : where.c_str()))
 		return;
 	if (_cache != nullptr) {
 		gather_cached_paths(where, pass, out, dirs_only);

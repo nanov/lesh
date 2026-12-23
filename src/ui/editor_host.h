@@ -84,6 +84,8 @@ public:
 	// step is amortised O(1) whatever the history's size, Down re-reads an entry
 	// it already has, and a sibling's append mid-walk is in the NEXT walk's
 	// snapshot, never this one's (the owner's stable walk).
+	[[nodiscard]] leshper::refiltered_candidates carry_out(const leshper::want_refilter& what) override;
+
 	[[nodiscard]] bool carry_out(const leshper::want_history& what,
 	                             leshper::history_entry& answer) override;
 
@@ -129,6 +131,8 @@ private:
 	// The address-stable storage the event above points into. Mutable in spirit
 	// and in fact: `carry_out` is the only writer and it runs inside a turn.
 	completion_result _answer;
+	std::uint64_t _answer_serial = 0;
+	completion_refilter _refiltered;  // `want_refilter`'s storage (#457)
 
 	const history_source* _history = nullptr;
 	// The held walk and what it has yielded so far, index 0 = newest. The views
