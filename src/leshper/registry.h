@@ -451,8 +451,6 @@ struct lesh_editor {
 	bool completion_ran = false;
 	// This call fills the automatic popup (#453, `lesh_pager_auto_begin`).
 	bool automatic = false;
-	// And the popup it fills again has its keys already, so it keeps them.
-	bool automatic_drawn = false;
 
 	// `lesh_history_move` staged a history entry or the draft this call (#253).
 	// The commit reads it to stamp `state::walk.landed` with the generation the

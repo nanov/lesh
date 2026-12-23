@@ -663,8 +663,6 @@ int32_t show_automatically(lesh_editor* editor) {
 	pager.moved = false;
 	pager.enter = enter_for(editor);
 	intern_panel_roles(editor->registry, lesh::leshper::ui_component::popup);
-	if (editor->automatic_drawn)
-		lesh::leshper::give_automatic_popup_its_keys(*editor->target);
 	return LESH_OK;
 }
 
@@ -2824,7 +2822,12 @@ int32_t lesh_pager_open(lesh_editor* editor, size_t from, size_t to) {
 	// A menu an action asked for (`complete_popup`) outlives the re-list a
 	// typed key makes, and is set before the first open by the action itself.
 	const std::uint8_t forced = editor->target->pager.forced_menu;
-	close_pager(editor);
+	// An automatic popup already on the screen keeps its keys while it is filled
+	// again (#453); `show` drops them if nothing is left to show.
+	if (editor->automatic && waits_to_be_entered(*editor->target))
+		editor->target->pager.clear();
+	else
+		close_pager(editor);
 	editor->target->pager.forced_menu = forced;
 	editor->target->pager.automatic = editor->automatic;
 
@@ -3165,11 +3168,10 @@ int32_t lesh_pager_auto_begin(lesh_editor* editor) {
 		return LESH_ERR_REFUSED;
 	// Over nothing, or over itself with nobody in it. A menu a key opened, a
 	// popup being walked and any other sub-mode are the user's.
-	const bool drawn = waits_to_be_entered(target);
-	if (!drawn && (target.keymaps.layers.size() != 1 || (pager.open && !pager.automatic)))
+	if (!waits_to_be_entered(target)
+	    && (target.keymaps.layers.size() != 1 || (pager.open && !pager.automatic)))
 		return LESH_ERR_REFUSED;
 	editor->automatic = true;
-	editor->automatic_drawn = drawn;
 	return LESH_OK;
 }
 
