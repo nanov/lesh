@@ -1237,7 +1237,8 @@ foreach(header ${LESH_PUBLIC_HEADERS})
 	list(APPEND SELF_CONTAINMENT_SOURCES ${generated})
 endforeach()
 add_library(lesh_header_self_containment OBJECT ${SELF_CONTAINMENT_SOURCES})
-target_link_libraries(lesh_header_self_containment PRIVATE lesh_leshnici)
+# lesh_luajit: src/lua/push_value.h needs lua.h, which lesh_lua keeps private.
+target_link_libraries(lesh_header_self_containment PRIVATE lesh_leshnici lesh_luajit)
 
 # The committed src/substrate/unicode_tables.h (and, since #397,
 # unicode_ctype_tables.h) must be exactly what the
