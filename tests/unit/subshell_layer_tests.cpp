@@ -842,7 +842,7 @@ protected:
 	// the whole group, as the terminal sends it for Ctrl-C. The script prints
 	// `ready` from inside the body it wants interrupted (see kReady*), never
 	// before it: the signal is not timed, the body is known to be running.
-	outcome interrupted(const std::string& script, bool fork_lane) const {
+	outcome interrupted(const std::string& script, bool fork_lane, bool blocked) const {
 		const std::string path = scratch.file("script.sh");
 		std::ofstream{path} << script;
 		int pipe_fds[2];
@@ -878,6 +878,8 @@ protected:
 				break;
 			result.out.append(chunk, static_cast<size_t>(got));
 			if (!sent && result.out.find("ready\n") != std::string::npos) {
+				if (blocked)
+					wait_until_asleep(pid);
 				::kill(-pid, SIGINT);
 				sent = true;
 			}
@@ -894,9 +896,29 @@ protected:
 		return result;
 	}
 
-	outcome both(const std::string& script) const {
-		const outcome forked = interrupted(script, true);
-		const outcome layered = interrupted(script, false);
+	// A child that prints `ready` runs on while the shell is still on its way
+	// to the wait for it (back from the spawn, recording the pid), and a SIGINT
+	// in that stretch is not the one the terminal sends a shell that is
+	// waiting. `blocked` holds the signal until the shell sleeps: it has
+	// nothing to do after the spawn but wait, so asleep is that wait.
+	static void wait_until_asleep(pid_t pid) {
+		const std::string command = "ps -o state= -p " + std::to_string(pid);
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+		while (std::chrono::steady_clock::now() < deadline) {
+			char state[16] = {};
+			if (std::FILE* ps = ::popen(command.c_str(), "r")) {
+				const bool got = std::fgets(state, sizeof state, ps) != nullptr;
+				::pclose(ps);
+				if (!got || state[0] == 'S')
+					return;
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds{2});
+		}
+	}
+
+	outcome both(const std::string& script, bool blocked = false) const {
+		const outcome forked = interrupted(script, true, blocked);
+		const outcome layered = interrupted(script, false, blocked);
 		EXPECT_EQ(forked, layered) << script;
 		return layered;
 	}
@@ -992,7 +1014,7 @@ TEST_F(SubshellLayerEquivalence, AForkedBodyHoldsNoDescriptorOfTheShells) {
 TEST_F(SubshellLayerInterrupt, ALazilyForkedBodyEndsAsAForkedOneDoes) {
 	const outcome got = both("trap 'echo caught' INT\nf() { :; }\n"
 	                         "x=$(f; echo pre; " + std::string{kReadyWait} + "; echo no);"
-	                         " echo \"after $? [$x]\"\n");
+	                         " echo \"after $? [$x]\"\n", true);
 	EXPECT_EQ(got.status, 0);
 }
 
@@ -1241,9 +1263,9 @@ TEST_F(SubshellLayerEquivalence, WithoutATrapAKilledParentIsTheShellInTheSpawnLa
 TEST_F(SubshellLayerInterrupt, ASpawnedCommandEndsTheBodyAsAForkedOneDoes) {
 	const outcome trapped = both("trap 'echo caught' INT\nf() { :; }\n"
 	                             "x=$(f; " + std::string{kReadyWait} + "; echo no);"
-	                             " echo \"after $? [$x]\"\n");
+	                             " echo \"after $? [$x]\"\n", true);
 	EXPECT_EQ(trapped.out, "ready\ncaught\nafter 130 []\n");
-	const outcome died = both("f() { :; }\nx=$(f; " + std::string{kReadyWait} + "; echo no); echo after\n");
+	const outcome died = both("f() { :; }\nx=$(f; " + std::string{kReadyWait} + "; echo no); echo after\n", true);
 	EXPECT_EQ(died.out, "ready\n");
 	EXPECT_EQ(died.status, 128 + SIGINT);
 }
@@ -1550,9 +1572,9 @@ TEST_F(SubshellLayerInterrupt, ParenthesesEndAsAForkedOneDoes) {
 	EXPECT_EQ(looping.out, "ready\ncaught\nafter 130\n");
 	EXPECT_EQ(looping.status, 0);
 	const outcome waiting = both("trap 'echo caught' INT\n"
-	                             "(:; " + std::string{kReadyWait} + "; echo no); echo \"after $?\"\n");
+	                             "(:; " + std::string{kReadyWait} + "; echo no); echo \"after $?\"\n", true);
 	EXPECT_EQ(waiting.out, "ready\ncaught\nafter 130\n");
-	const outcome died = both("(:; " + std::string{kReadyWait} + "; echo no); echo after\n");
+	const outcome died = both("(:; " + std::string{kReadyWait} + "; echo no); echo after\n", true);
 	EXPECT_EQ(died.out, "ready\n");
 	EXPECT_EQ(died.status, 128 + SIGINT);
 }
