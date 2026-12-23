@@ -70,6 +70,10 @@ TEST(LazyLibsystem, TheFirstCallKeepsEveryArgumentAndErrno) {
 	// And the error the call itself sets is the call's.
 	EXPECT_EQ(::lseek(-1, 0, SEEK_CUR), -1);
 	EXPECT_EQ(errno, EBADF);
+
+	// `errno` is a call too, and filling its slot must not ask for it.
+	empty("__error");
+	EXPECT_EQ(errno, EBADF);
 }
 
 // What a forked child calls before its exec is filled in the parent.

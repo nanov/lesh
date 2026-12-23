@@ -14,8 +14,7 @@
  * what the bind did, so a function every run calls belongs here too.
  *
  * A NEW IMPORT (tools/dynamic_surface.py fails on it) gets a line here. What
- * must NOT be here: data (`environ`, `__stdoutp`), and what filling a slot
- * itself needs, `dlsym` and `__error`.
+ * must NOT be here: data (`__stdoutp`), and `dlsym`.
  *
  * TWO PLACES MUST NOT CALL dlsym, a signal handler and a child between fork and
  * exec, so what they call is filled ahead of them: see `prepared`.
@@ -32,7 +31,7 @@
 #include <unistd.h>
 
 #define LESH_LAZY_FUNCTIONS(X) \
-	X(_NSGetExecutablePath) \
+	X(_NSGetExecutablePath) X(__error) \
 	X(__clear_cache) X(__cxa_atexit) X(__darwin_check_fd_set_overflow) X(__deregister_frame) \
 	X(__maskrune) X(__memcpy_chk) X(__register_frame) X(__stack_chk_fail) X(__toupper) \
 	X(__udivti3) X(_exit) X(_NSGetEnviron) X(_tlv_atexit) X(_Unwind_DeleteException) \
@@ -123,6 +122,7 @@ __asm__(".text\n"
 
 #define SLOT(name) extern void* slot_##name __asm__("_lesh_slot_" #name)
 #define ROW(name) {#name, &slot_##name}
+SLOT(__error);
 SLOT(_exit);
 SLOT(chdir);
 SLOT(close);
@@ -194,6 +194,9 @@ static void* fill(const char* name, void** slot) {
 }
 
 __attribute__((used)) void* lesh_lazy_fill(const char* name, void** slot) {
+	/* errno below is a call to __error, so its own slot comes first. */
+	if (slot == &slot___error)
+		return fill(name, slot);
 	const int saved = errno;
 	for (size_t i = 0; i < sizeof prepared / sizeof prepared[0]; ++i)
 		if (prepared[i].first == slot)

@@ -1099,8 +1099,10 @@ caller changes, and LuaJIT and FlatBuffers are covered too. A filled stub is the
 linker's own stub plus one untaken branch. `dlsym` costs about 18k instructions,
 less than half of the bind, so functions every run calls are in the list too.
 
-- **What stays imported:** data (`environ`, the three `FILE*`s, the stack
-  guard, ...), `dlsym` and `__error`. `dlsym` replaces #416's walk through
+- **What stays imported:** `dlsym` and data: the three `FILE*`s, the stack guard
+  and `_tlv_bootstrap`. `environ`, `sys_signame` and the ctype table were data
+  too, and lesh reaches them through functions now
+  (`src/substrate/environ.h`). `dlsym` replaces #416's walk through
   libdyld's export trie. The whole shell depends on the lookup now, not only
   sound, so it uses the public call.
 - **Signal handlers and forked children do not call `dlsym`.** What they call

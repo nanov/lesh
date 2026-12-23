@@ -2,6 +2,7 @@
 #include "leshtl/clock.h"
 #include "leshtl/small_string.h"
 #include "leshtl/vector.h"
+#include "substrate/environ.h"
 #include "substrate/fork_guard.h"
 #include "substrate/high_fd.h"
 
@@ -23,15 +24,6 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
-
-#ifdef __APPLE__
-#include <crt_externs.h>
-#else
-// At file scope, and outside the namespace: a block-scope `extern` inside a
-// namespaced function would name `lesh::leshnici::environ`, which does
-// not exist and would not link.
-extern "C" char** environ;
-#endif
 
 namespace lesh::leshnici::prompt {
 
@@ -541,14 +533,6 @@ layout_outcome resolve_head(std::string_view directory, const budget& deadline, 
 // The fallback: git itself, on a leash
 // ---------------------------------------------------------------------------
 
-char** current_environ() noexcept {
-#ifdef __APPLE__
-	return *::_NSGetEnviron();
-#else
-	return ::environ;
-#endif
-}
-
 void set_cloexec(int fd) noexcept {
 	const int flags = ::fcntl(fd, F_GETFD);
 	if (flags >= 0)
@@ -632,8 +616,8 @@ bool run_command(const char* command, char* const argv[], const budget& deadline
 	// stub is relying on.
 	const bool has_slash = std::strchr(command, '/') != nullptr;
 	const int rc = has_slash
-		? ::posix_spawn(&pid, command, &actions, &attr, argv, current_environ())
-		: ::posix_spawnp(&pid, command, &actions, &attr, argv, current_environ());
+		? ::posix_spawn(&pid, command, &actions, &attr, argv, process_environ())
+		: ::posix_spawnp(&pid, command, &actions, &attr, argv, process_environ());
 
 	::posix_spawn_file_actions_destroy(&actions);
 	::posix_spawnattr_destroy(&attr);

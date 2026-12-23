@@ -271,6 +271,7 @@ add_library(lesh_substrate STATIC
 	src/substrate/collate.h
 	src/substrate/file_palette.cpp
 	src/substrate/file_palette.h
+	src/substrate/environ.h
 	src/substrate/file_watch.cpp
 	src/substrate/file_watch.h
 	src/substrate/fork_guard.h
