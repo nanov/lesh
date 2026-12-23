@@ -388,7 +388,12 @@ bool terminal::enter_raw() noexcept {
 	// back wholesale, so the bit rides the save/restore every other bit rides;
 	// a parallel path for one flag would be a second place to get it wrong.
 	shell.c_lflag &= static_cast<tcflag_t>(~(ICANON | ECHO | IEXTEN));
-	shell.c_cc[VMIN] = 1;
+	// NO READ OF THE EDITOR'S EVER BLOCKS: VMIN 0. A Ctrl-C makes the driver
+	// throw the queued input away, and one typed right behind an Enter did so
+	// between the loop's poll, which had said "readable", and its read. That read
+	// then waited for a key with the SIGINT undelivered: no `^C`, no prompt, and
+	// a second Ctrl-C only restarted it (#443). The loop polls before it reads.
+	shell.c_cc[VMIN] = 0;
 	shell.c_cc[VTIME] = 0;
 
 	if (!apply(shell))

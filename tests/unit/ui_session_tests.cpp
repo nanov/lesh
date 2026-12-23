@@ -114,6 +114,41 @@ TEST(UiSessionSyntax, TheOptionsAndAliasesOfTheMomentDecide) {
 	EXPECT_FALSE(syntax.line_is_complete("{ echo a }"));
 }
 
+// #451: a here-document with no terminator yet is asked for, as zsh, bash and
+// dash ask for it - with or without a first line of its body.
+TEST(UiSessionSyntax, AHereDocumentContinuesUntilItsDelimiter) {
+	for (const lesh::runtime::emulation preset :
+	     {lesh::runtime::emulation::zsh, lesh::runtime::emulation::sh,
+	      lesh::runtime::emulation::bash}) {
+		lesh::runtime::shell_state state;
+		state.install_emulation({preset, true});
+		const shell_syntax_layer syntax{state};
+		for (const char* line :
+		     {"cat <<E", "cat <<E\nhi", "cat <<E\nhi\n", "cat <<E | wc", "cat <<E # E",
+		      "cat <<E; echo x", "cat <<-E\n\thi", "cat <<'E F'", "cat <<\"E\"\nE F",
+		      "cat <<E\nhi\nE ", "cat <<E\nhi\n\tE", "cat <<E\na\\\nE", "cat <<A <<B\na\nA",
+		      "cat <<A <<B\na\nA\nb", "(cat <<E)", "f() { cat <<E; }", "f() { cat <<E\nhi\nE",
+		      "for i in a; do cat <<E; done\n$i", "x=$(cat <<E", "x=$(cat <<E\nhi",
+		      "x=$(cat <<E\nhi\nE", "x=$(cat <<E\nhi)\n"})
+			EXPECT_FALSE(syntax.line_is_complete(line)) << line;
+		for (const char* line :
+		     {"cat <<E\nhi\nE", "cat <<E\nhi\nE\n", "cat <<E | wc\nhi\nE", "cat <<-E\n\thi\n\tE",
+		      "cat <<'E F'\n$x\nE F", "cat <<A <<B\na\nA\nb\nB", "f() { cat <<E; }\nhi\nE",
+		      "f() { cat <<E\nhi\nE\n}", "x=$(cat <<E\nhi\nE\n)", "cat <<\"\"\nhi\n",
+		      "cat <<<E", "echo $((1<<2))", "echo '<<E'", "echo a # <<E",
+		      // An interior's own here-document is the expander's to report.
+		      "x=$(cat <<E)", "x=`cat <<E`",
+		      // Malformed besides: no body helps, so it runs and says so.
+		      "cat <<E ;;", "cat <<E )", "cat <<E ;;\nhi", "cat <<"})
+			EXPECT_TRUE(syntax.line_is_complete(line)) << line;
+	}
+	lesh::runtime::shell_state state;
+	state.set_alias("h", "cat <<E");
+	const shell_syntax_layer syntax{state};
+	EXPECT_FALSE(syntax.line_is_complete("h"));
+	EXPECT_TRUE(syntax.line_is_complete("h\nhi\nE"));
+}
+
 TEST(UiSessionSyntax, VaredsLayerAcceptsEverything) {
 	// F-17: `vared` edits a variable, where a newline is a newline. F-35
 	// degenerates rather than being special-cased away, which is #94's own

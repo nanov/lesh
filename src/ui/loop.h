@@ -1246,6 +1246,8 @@ private:
 	// the drain ends after a CR or LF, so what follows an accept stays in the
 	// kernel for the command.
 	[[nodiscard]] bool read_tty_by_byte(leshper::input_instant now);
+	// A read of the terminal returned 0: is that its end, or only no key?
+	[[nodiscard]] bool input_ended() const noexcept;
 	void after_tty_feed(std::size_t from);
 	// #264's push-back, before `leave_raw`: what the accept left, gathered and
 	// put back on the input queue while the terminal is still raw, so a key

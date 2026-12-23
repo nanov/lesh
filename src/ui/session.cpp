@@ -1376,6 +1376,8 @@ void session::apply_editor_settings() {
 	const runtime::shell_state::options& want = _state.opts();
 	_ignore_eof = want.ignore_eof;
 	leshper::editing_context& context = context_of(_loop.editor());
+	// The options the accepted line is parsed with (#452), whatever changed them.
+	highlighter_set_grammar(_highlighter.get(), _state.grammar_options());
 	if (want.highlight != _highlighting) {
 		_highlighting = want.highlight;
 		if (_highlighting)
