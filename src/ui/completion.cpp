@@ -2,8 +2,8 @@
 
 #include "ui/directory_cache.h"
 #include "leshper/abi.h"
+#include "syntax/cursor.h"
 #include "syntax/lexer.h"
-#include "syntax/token.h"
 #include "substrate/file_watch.h"
 #include "leshtl/small_string.h"
 #include "leshtl/vector.h"
@@ -35,9 +35,7 @@
 namespace lesh::ui {
 namespace {
 
-using syntax::lexer;
-using syntax::token;
-using syntax::token_kind;
+using syntax::cursor_role;
 
 // --- Quoting ---------------------------------------------------------------
 
@@ -57,44 +55,6 @@ constexpr std::string_view kAlwaysSpecial = " \t\n\v\f\r\"'\\$`&|;<>()*?[]{}!";
 // thing rather than as arithmetic on two offsets.
 [[nodiscard]] std::string_view query_after(std::string_view text, std::size_t at) noexcept {
 	return at >= text.size() ? std::string_view{} : text.substr(at);
-}
-
-[[nodiscard]] bool starts_a_command(token_kind kind) noexcept {
-	switch (kind) {
-		case token_kind::newline:
-		case token_kind::pipe:
-		case token_kind::and_if:
-		case token_kind::or_if:
-		case token_kind::semi:
-		case token_kind::dsemi:
-		case token_kind::semi_and:
-		case token_kind::amp:
-		case token_kind::lparen:
-		case token_kind::rparen:
-			return true;
-		default:
-			return false;
-	}
-}
-
-[[nodiscard]] bool is_redirection(token_kind kind) noexcept {
-	return kind >= token_kind::less && kind <= token_kind::clobber;
-}
-
-// `NAME=` at the head of a word, POSIX 2.10.2's assignment rule.
-//
-// The one thing standing between `FOO=bar gr<Tab>` and completing `gr` as an
-// argument: an assignment does not end command position, it precedes it.
-[[nodiscard]] bool is_assignment(std::string_view text) noexcept {
-	if (text.empty() || (text[0] >= '0' && text[0] <= '9'))
-		return false;
-	for (std::size_t at = 0; at < text.size(); ++at) {
-		if (text[at] == '=')
-			return at != 0;
-		if (!is_name_byte(text[at]))
-			return false;
-	}
-	return false;
 }
 
 // --- The directory walk ----------------------------------------------------
@@ -546,7 +506,7 @@ bool name_matcher::positions(std::string_view name, tl::vector<leshper::panel_sp
 }
 
 // ---------------------------------------------------------------------------
-// C-6: the token under the cursor
+// The token under the cursor
 // ---------------------------------------------------------------------------
 
 namespace {
@@ -568,80 +528,34 @@ bool ends_inside_quotes(std::string_view word) noexcept {
 
 } // namespace
 
-token_under_cursor classify_token(std::string_view buffer, std::size_t cursor) {
+token_under_cursor classify_token(std::string_view buffer, std::size_t cursor,
+                                  const syntax::cursor_facts& at) {
 	token_under_cursor found;
-	if (cursor > buffer.size())
-		cursor = buffer.size();
+	cursor = std::min(cursor, buffer.size());
 	found.from = cursor;
-
-	// The lexical stand-in for `word_role::command_name`. See the declaration:
-	// this is a lex, so command position is "the last significant token opened a
-	// command", with assignments and redirection targets stepped over.
-	bool at_command_start = true;
-	bool expecting_redirect_target = false;
-	bool covering_is_word = false;
-	bool here_doc = false;
-	bool here_doc_lines = false;
-	token target{};
-	bool target_at_command_start = true;
-	bool target_redirect = false;
-
-	lexer scan{buffer};
-	for (;;) {
-		const token one = scan.next();
-		if (one.kind == token_kind::end)
-			break;
-		if (one.offset > cursor)
-			break;
-
-		// A word (or a comment) that ENDS at the cursor is still what is being
-		// typed. An OPERATOR that ends at the cursor is not: `echo |<Tab>` is a
-		// fresh command position, not a completion of `|`.
-		const bool inside = cursor >= one.offset && cursor < one.end_offset();
-		const bool ends_here = one.end_offset() == cursor;
-		const bool is_word = one.kind == token_kind::word;
-		if (inside || (ends_here && (is_word || one.kind == token_kind::comment))) {
-			target = one;
-			target_at_command_start = at_command_start && !expecting_redirect_target;
-			target_redirect = expecting_redirect_target;
-			covering_is_word = is_word;
-			break;
-		}
-
-		here_doc = here_doc || one.kind == token_kind::dless || one.kind == token_kind::dless_dash;
-		here_doc_lines = here_doc_lines || (here_doc && one.kind == token_kind::newline);
-		if (starts_a_command(one.kind)) {
-			at_command_start = true;
-			expecting_redirect_target = false;
-		} else if (is_redirection(one.kind) || syntax::is_io_prefix(one.kind)) {
-			expecting_redirect_target = is_redirection(one.kind);
-		} else if (is_word) {
-			if (expecting_redirect_target)
-				expecting_redirect_target = false;
-			else if (!(at_command_start && is_assignment(buffer.substr(one.offset, one.length))))
-				at_command_start = false;
-		}
-
-		if (one.end_offset() >= cursor)
-			break;
-	}
-
-	// Nothing covers the cursor: a fresh word is beginning here. That is a
-	// command position after `|`, `;` or nothing at all, and an argument
-	// otherwise - `ls <Tab>` completes paths, `<Tab>` on an empty line completes
-	// commands.
-	if (target.kind == token_kind::end) {
-		found.source = (at_command_start && !expecting_redirect_target)
-			? completion_source::command
-			: completion_source::path;
-		found.redirect_target = expecting_redirect_target;
-		return found;
-	}
-	if (!covering_is_word)
+	if (at.role == cursor_role::none)
 		return found;  // inside a comment or an operator: nothing to complete
 
-	const std::string_view typed = buffer.substr(target.offset, cursor - target.offset);
-	found.in_text = here_doc_lines || ends_inside_quotes(typed);
+	// WHERE A COMMAND'S NAME WOULD STAND. A reserved word is one until its last
+	// letter: `do` on its way to `docker`. Only `in` and `]]` never are.
+	bool names_command = at.role == cursor_role::command_name;
+	if (at.role == cursor_role::keyword) {
+		const std::string_view word = buffer.substr(at.word.offset, at.word.length);
+		names_command = word != "in" && word != "]]";
+	}
+	const bool redirect = at.role == cursor_role::redirect_target;
+	const bool here_doc = at.role == cursor_role::here_doc;
+
+	// Nothing covers the cursor: a fresh word is beginning here. `ls <Tab>`
+	// completes paths, `<Tab>` on an empty line and `ls | <Tab>` commands.
+	if (at.token == syntax::no_token && !here_doc) {
+		found.source = names_command ? completion_source::command : completion_source::path;
+		found.redirect_target = redirect;
+		return found;
+	}
+
+	const std::string_view typed = buffer.substr(at.word.offset, cursor - at.word.offset);
+	found.in_text = here_doc || ends_inside_quotes(typed);
 
 	// `$name` and `${name`, and ONLY those two: the tail after the last `$` has
 	// to be a name for this to be a variable completion, which rules out `$(`,
@@ -664,7 +578,7 @@ token_under_cursor classify_token(std::string_view buffer, std::size_t cursor) {
 		const std::string_view name = typed.substr(name_at);
 		if (std::all_of(name.begin(), name.end(), is_name_byte)) {
 			found.source = completion_source::variable;
-			found.from = target.offset + name_at;
+			found.from = at.word.offset + name_at;
 			return found;
 		}
 		// A `$` that is not a plain parameter. NO CANDIDATES, and that is the
@@ -677,24 +591,26 @@ token_under_cursor classify_token(std::string_view buffer, std::size_t cursor) {
 	// completing what `FOO` will be set to, and POSIX 2.6.1 even makes a tilde
 	// after the `=` eligible for expansion - so the component starts after the
 	// `=` and the rest of this function treats it as any other path.
-	std::size_t component = target.offset;
-	if (target_at_command_start && is_assignment(typed)) {
-		component = target.offset + typed.find('=') + 1;
-		target_at_command_start = false;
+	std::size_t component = at.word.offset;
+	if (at.role == cursor_role::assignment) {
+		const std::size_t equals = typed.find('=');
+		names_command = equals == std::string_view::npos;
+		if (!names_command)
+			component += equals + 1;
 	}
-	const std::string_view value = query_after(typed, component - target.offset);
+	const std::string_view value = query_after(typed, component - at.word.offset);
 
 	// POSIX 2.9.1.1: a command name containing a slash is a pathname and is
 	// looked up in no table. So is a word that is not in command position.
 	const std::size_t slash = value.rfind('/');
-	if (target_at_command_start && slash == std::string_view::npos) {
+	if (names_command && slash == std::string_view::npos) {
 		found.source = completion_source::command;
 		found.from = component;
 		return found;
 	}
 
 	found.source = completion_source::path;
-	found.redirect_target = target_redirect;
+	found.redirect_target = redirect;
 	if (slash == std::string_view::npos) {
 		found.from = component;
 	} else {
@@ -719,15 +635,6 @@ const directory_reader& posix_directory_reader() noexcept {
 
 namespace {
 
-// The reserved words that OPEN a command: `then ls -<Tab>` completes `ls`'s
-// options, not `then`'s. A lex cannot tell a reserved word from an argument
-// spelled the same, so only at command start - where the grammar makes them
-// reserved - are they stepped over.
-[[nodiscard]] bool opens_a_command(std::string_view word) noexcept {
-	return word == "if" || word == "then" || word == "else" || word == "elif" || word == "do"
-	       || word == "while" || word == "until" || word == "!" || word == "{";
-}
-
 // A description as the popup can hold it: clipped to 200 bytes, never inside
 // a UTF-8 sequence.
 [[nodiscard]] std::string_view clip_description(std::string_view text) noexcept {
@@ -741,58 +648,6 @@ namespace {
 }
 
 } // namespace
-
-void command_words(std::string_view buffer, std::size_t cursor, tl::small_string& arena,
-                   tl::vector<std::uint32_t>& bounds) {
-	arena.clear();
-	bounds.clear();
-	if (cursor > buffer.size())
-		cursor = buffer.size();
-	const auto push = [&](std::string_view raw) {
-		const auto at = static_cast<std::uint32_t>(arena.size());
-		unquote_into(raw, arena);
-		bounds.push_back(at);
-		bounds.push_back(static_cast<std::uint32_t>(arena.size()) - at);
-	};
-
-	bool at_command_start = true;
-	bool expecting_redirect_target = false;
-	lexer scan{buffer};
-	for (;;) {
-		const token one = scan.next();
-		if (one.kind == token_kind::end || one.offset > cursor)
-			break;
-		const bool is_word = one.kind == token_kind::word;
-		const bool inside = cursor >= one.offset && cursor < one.end_offset();
-		if (is_word && (inside || one.end_offset() == cursor)) {
-			push(buffer.substr(one.offset, cursor - one.offset));
-			return;
-		}
-		if (inside)
-			return;  // an operator or a comment: nothing here is a word
-		if (starts_a_command(one.kind)) {
-			arena.clear();
-			bounds.clear();
-			at_command_start = true;
-			expecting_redirect_target = false;
-		} else if (is_redirection(one.kind) || syntax::is_io_prefix(one.kind)) {
-			expecting_redirect_target = is_redirection(one.kind);
-		} else if (is_word) {
-			const std::string_view text = buffer.substr(one.offset, one.length);
-			if (expecting_redirect_target) {
-				expecting_redirect_target = false;
-			} else if (at_command_start && (is_assignment(text) || opens_a_command(text))) {
-				// before the command: not one of its words
-			} else {
-				at_command_start = false;
-				push(text);
-			}
-		}
-		if (one.end_offset() >= cursor)
-			break;
-	}
-	push(std::string_view{});  // a fresh word begins at the cursor
-}
 
 completion_context context_for(std::span<const std::string_view> words,
                                std::size_t current) noexcept {
@@ -836,7 +691,8 @@ public:
 		return true;
 	}
 
-	bool ask(std::string_view buffer, std::size_t cursor, bool automatic) {
+	bool ask(std::string_view buffer, std::size_t cursor, bool automatic,
+	         line_context& lines, const line_context::place& at) {
 		const shell_completer& o = _owner;
 		_buffer = buffer;
 		_cursor = cursor;
@@ -844,15 +700,40 @@ public:
 		o._staged_text.clear();
 		o._cdpath.clear();
 		o._cdpath_bounds.clear();
-		command_words(buffer, cursor, o._word_arena, o._word_bounds);
-		o._words.clear();
-		for (std::size_t i = 0; i + 1 < o._word_bounds.size(); i += 2)
-			o._words.push_back(std::string_view{o._word_arena.data() + o._word_bounds[i],
-			                                    o._word_bounds[i + 1]});
-		// A word with nothing before it is a command name: `./scr<Tab>` is a
-		// path in command position, and no provider owns it.
-		if (o._words.size() < 2)
+		// A word with no command before it is a command's name - `./scr<Tab>` is a
+		// path in command position - or a word of `for` or `case`, and no provider
+		// owns either.
+		if (at.facts.command == syntax::no_node)
 			return false;
+		word_list* words = &o._typed_words;
+		line_context::words_before(at.tree, at.facts, *words);
+		if (words->size() == 0)
+			return false;
+		// AS IF THE ALIAS'S VALUE HAD BEEN TYPED (#456): `gc --am` asks what `git
+		// commit --am` would. Not where somebody registered a provider under the
+		// alias's own name, which is an answer to `gc` and to nothing else.
+		if (const syntax::alias_source* aliases =
+		        o._knowledge == nullptr ? nullptr : o._knowledge->aliases()) {
+			cursor_role role{};
+			if (lines.stands_for(at, *aliases, role, o._meant_words)
+			    && !o._providers->has_user((*words)[0])) {
+				if (role == cursor_role::command_name && _found.directory.empty()) {
+					// The alias ended in `;` or `|`: this word is the next command.
+					_want_commands = true;
+					_into.source = provider_source::core;
+					return true;
+				}
+				if (role != cursor_role::argument || o._meant_words.size() == 0)
+					return false;
+				words = &o._meant_words;
+			}
+		}
+		// THE TREE IS NOT READ PAST THIS POINT: a provider may be Lua, and Lua may
+		// ask for a completion of its own.
+		words->push(buffer.substr(at.facts.word.offset, cursor - at.facts.word.offset));
+		o._words.clear();
+		for (std::size_t i = 0; i < words->size(); ++i)
+			o._words.push_back((*words)[i]);
 		_directory.clear();
 		unquote_into(_found.directory, _directory);
 
@@ -1076,20 +957,42 @@ namespace {
 
 } // namespace
 
-bool shell_completer::speaks_for(const completion_query& query,
-                                 const token_under_cursor& found) const {
-	if (!_held.live || _held.depends_on_word || !query.follows || found.in_text)
+bool shell_completer::speaks_for(const completion_query& query, token_under_cursor& found) const {
+	if (!_held.live || _held.depends_on_word || !query.follows)
 		return false;
 	const leshper::completion_settings& settings =
 		query.settings != nullptr ? *query.settings : kDefaultSettings;
 	if (settings.match_case != _held.match_case || settings.fuzzy != _held.fuzzy
 	    || settings.groups != _held.groups || settings.dirs_first != _held.dirs_first)
 		return false;
-	const std::size_t start = found.from - found.directory.size();
-	return found.source == _held.source && found.redirect_target == _held.redirect_target
-	       && query.buffer.substr(0, start) == std::string_view{_held.before}
-	       && query.cursor >= _held.replace_from
-	       && same_answer_for(query.buffer.substr(start, query.cursor - start), _held.word);
+	const std::size_t start = _held.before.size();
+	if (query.cursor < _held.replace_from || query.cursor > query.buffer.size()
+	    || query.buffer.substr(0, start) != std::string_view{_held.before})
+		return false;
+	const std::string_view word = query.buffer.substr(start, query.cursor - start);
+	if (!same_answer_for(word, _held.word))
+		return false;
+	// NEITHER PARSED NOR LEXED: the line up to the word is the one the answer was
+	// made for, and the letters that differ are plain ones, so the word is what it
+	// was - the same source, the same directory. The parse of the new line is the
+	// reactors' and comes after this key.
+	found.source = _held.source;
+	found.redirect_target = _held.redirect_target;
+	found.from = start;
+	if (const std::size_t slash = word.rfind('/');
+	    _held.source == completion_source::path && slash != std::string_view::npos) {
+		found.directory = word.substr(0, slash + 1);
+		found.from += slash + 1;
+	}
+	return true;
+}
+
+line_context& shell_completer::lines() const {
+	if (_lines != nullptr)
+		return *_lines;
+	if (_own_lines == nullptr)
+		_own_lines = tl::make_unique<line_context>();
+	return *_own_lines;
 }
 
 bool shell_completer::listings_held(const token_under_cursor& found) const {
@@ -1129,7 +1032,7 @@ completion_refilter::verdict shell_completer::refilter(const completion_query& q
 	using verdict = completion_refilter::verdict;
 	into.rows.clear();
 	into.spans.clear();
-	const token_under_cursor found = classify_token(query.buffer, query.cursor);
+	token_under_cursor found;
 	if (!speaks_for(query, found))
 		return verdict::later;
 	_typed.clear();
@@ -1184,10 +1087,15 @@ void shell_completer::complete(const completion_query& query, completion_result&
 	if (cursor > query.buffer.size())
 		cursor = query.buffer.size();
 
-	token_under_cursor found = classify_token(query.buffer, cursor);
+	token_under_cursor found;
+	const bool recalled = query.held && speaks_for(query, found);
+	std::optional<line_context::place> at;
+	if (!recalled) {
+		at.emplace(lines().at(query.buffer, cursor));
+		found = classify_token(query.buffer, cursor, at->facts);
+	}
 	into.replace_from = found.from;
 	into.replace_to = cursor;
-	const bool recalled = query.held && speaks_for(query, found);
 	_held.live = false;
 	if (found.source == completion_source::none || (query.automatic && found.in_text))
 		return;
@@ -1228,7 +1136,8 @@ void shell_completer::complete(const completion_query& query, completion_result&
 		sink.emplace(*this, found, into);
 		if (recalled)
 			sink->recall(query.buffer, cursor);
-		answered = recalled ? _held.answered : sink->ask(query.buffer, cursor, query.automatic);
+		answered = recalled ? _held.answered
+		                    : sink->ask(query.buffer, cursor, query.automatic, lines(), *at);
 		if (_left_to_key)
 			return;
 		// `--color=al`: what is matched and replaced is `al` (#407).
@@ -1298,6 +1207,9 @@ void shell_completer::complete(const completion_query& query, completion_result&
 void shell_completer::hold(const completion_query& query, const token_under_cursor& word,
                            const name_matcher& match, bool answered, const completer_sink* sink,
                            std::size_t replace_from) const {
+	// Text is asked about by a key each time.
+	if (word.in_text)
+		return;
 	const leshper::completion_settings& settings =
 		query.settings != nullptr ? *query.settings : kDefaultSettings;
 	const std::size_t start = word.from - word.directory.size();

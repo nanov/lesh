@@ -703,6 +703,10 @@ private:
 	// through it, so it is declared before both. `refresh_prompt` - the end of
 	// every command this session runs - is its command boundary.
 	directory_cache _directories;
+	// THE LINE'S ONE PARSE (#455), read by the completer, the highlighter and
+	// whoever subscribes. Declared before all of them and before the loop, whose
+	// registry holds its reactor.
+	line_context _lines;
 	// --- The completer, and the one door the editor has ----------------------
 
 	// THE SAME ADAPTER THE HIGHLIGHTER'S TOKENS READ THROUGH (#139, direct since
@@ -733,7 +737,7 @@ private:
 	// borrows are the two lines above it.
 	editor_host _host;
 
-	owned_highlighter _highlighter;
+	owned_highlighter _highlighter{&_lines};
 	owned_autosuggester _autosuggester;
 	// THERE IS NO WORKER POOL (#202). The four helper threads, their arenas, their
 	// latest-wins slots and the completion queue that carried their answers back
@@ -978,6 +982,9 @@ session::session(runtime::shell_state& state, tl::buffer_pool& pool,
 	context.actions().host = &_host;
 	// THE PROVIDER REGISTRY (#308): an argument's Tab asks it first.
 	_completer.set_providers(&_completion_providers);
+	_completer.set_lines(&_lines);
+	// Its reactor is there once somebody subscribes (#455); nobody does yet.
+	_lines.attach(&context.actions());
 	_completion_providers.set_editor_registry(&context.actions());
 	_complete_abi = make_complete_abi(_completion_providers);
 	// The highlighter checks a Lua builtin's arguments against its spec (#422).
@@ -1377,7 +1384,7 @@ void session::apply_editor_settings() {
 	_ignore_eof = want.ignore_eof;
 	leshper::editing_context& context = context_of(_loop.editor());
 	// The options the accepted line is parsed with (#452), whatever changed them.
-	highlighter_set_grammar(_highlighter.get(), _state.grammar_options());
+	_lines.set_grammar(_state.grammar_options());
 	if (want.highlight != _highlighting) {
 		_highlighting = want.highlight;
 		if (_highlighting)

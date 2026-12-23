@@ -36,8 +36,9 @@ using namespace lesh::ui;
 //
 // FOUR LAYERS, each tested against the one below rather than a mock of it:
 //
-//   `classify_token` - C-6's lexer, asked what is under the cursor. A pure
-//   function of (buffer, cursor), so a case is one line and there are many.
+//   `classify_token` - what the completer makes of the place the cursor stands
+//   at, which `line_context` says. A function of (buffer, cursor), so a case is
+//   one line and there are many.
 //
 //   `shell_completer` - the trio, over a FAKE `shell_knowledge` (what a shell
 //   would answer) and a FAKE `directory_reader` (what a filesystem would). Since
@@ -201,6 +202,11 @@ struct action_fixture {
 	}
 };
 
+token_under_cursor token_at(std::string_view buffer, std::size_t cursor) {
+	static line_context lines;
+	return classify_token(buffer, cursor, lines.at(buffer, cursor).facts);
+}
+
 std::filesystem::path repository_root() {
 	std::filesystem::path here{__FILE__};
 	return here.parent_path().parent_path().parent_path();   // tests/unit/<this>
@@ -209,112 +215,112 @@ std::filesystem::path repository_root() {
 } // namespace
 
 // ---------------------------------------------------------------------------
-// C-6: the token under the cursor
+// The token under the cursor
 // ---------------------------------------------------------------------------
 
 TEST(UiCompleteToken, AnEmptyLineIsCommandPosition) {
-	const token_under_cursor found = classify_token("", 0);
+	const token_under_cursor found = token_at("", 0);
 	EXPECT_EQ(found.source, completion_source::command);
 	EXPECT_EQ(found.from, 0u);
 }
 
 TEST(UiCompleteToken, TheFirstWordIsACommandName) {
-	const token_under_cursor found = classify_token("gre", 3);
+	const token_under_cursor found = token_at("gre", 3);
 	EXPECT_EQ(found.source, completion_source::command);
 	EXPECT_EQ(found.from, 0u);
 }
 
 TEST(UiCompleteToken, TheSecondWordIsAPath) {
-	const token_under_cursor found = classify_token("grep fo", 7);
+	const token_under_cursor found = token_at("grep fo", 7);
 	EXPECT_EQ(found.source, completion_source::path);
 	EXPECT_EQ(found.from, 5u);
 	EXPECT_EQ(found.directory, "");
 }
 
 TEST(UiCompleteToken, AFreshWordAfterABlankIsStillAnArgument) {
-	const token_under_cursor found = classify_token("grep ", 5);
+	const token_under_cursor found = token_at("grep ", 5);
 	EXPECT_EQ(found.source, completion_source::path);
 	EXPECT_EQ(found.from, 5u);
 }
 
 TEST(UiCompleteToken, EveryCommandOpenerRestoresCommandPosition) {
 	for (const std::string_view line : {"ls |", "ls ||", "ls &&", "ls;", "ls &", "ls\n",
-	                                    "(ls;", "ls;;"}) {
-		const token_under_cursor found = classify_token(line, line.size());
+	                                    "(ls;", "ls;;", "cat $(", "cat \"$("}) {
+		const token_under_cursor found = token_at(line, line.size());
 		EXPECT_EQ(found.source, completion_source::command) << line;
 		EXPECT_EQ(found.from, line.size()) << line;
 	}
 }
 
 TEST(UiCompleteToken, AWordRightAfterAPipeIsACommandName) {
-	const token_under_cursor found = classify_token("ls | gre", 8);
+	const token_under_cursor found = token_at("ls | gre", 8);
 	EXPECT_EQ(found.source, completion_source::command);
 	EXPECT_EQ(found.from, 5u);
 }
 
 // POSIX 2.10.2: an assignment PRECEDES command position, it does not end it.
 TEST(UiCompleteToken, AnAssignmentDoesNotEndCommandPosition) {
-	const token_under_cursor found = classify_token("FOO=bar gre", 11);
+	const token_under_cursor found = token_at("FOO=bar gre", 11);
 	EXPECT_EQ(found.source, completion_source::command);
 	EXPECT_EQ(found.from, 8u);
 }
 
 TEST(UiCompleteToken, AWordThatIsAnAssignmentIsNotItselfACommandName) {
 	// The cursor is inside `FOO=ba`, which is not a name to look up in a table.
-	const token_under_cursor found = classify_token("FOO=ba", 6);
+	const token_under_cursor found = token_at("FOO=ba", 6);
 	EXPECT_EQ(found.source, completion_source::path);
 }
 
 TEST(UiCompleteToken, ARedirectionTargetIsAPathAndDoesNotEndCommandPosition) {
-	const token_under_cursor target = classify_token("> ou", 4);
+	const token_under_cursor target = token_at("> ou", 4);
 	EXPECT_EQ(target.source, completion_source::path);
 	// The command name after the redirection is still a command name.
-	const token_under_cursor after = classify_token("> out gre", 9);
+	const token_under_cursor after = token_at("> out gre", 9);
 	EXPECT_EQ(after.source, completion_source::command);
 }
 
 // POSIX 2.9.1.1: a command name containing a slash is a pathname.
 TEST(UiCompleteToken, ACommandNameWithASlashIsAPath) {
-	const token_under_cursor found = classify_token("./bi", 4);
+	const token_under_cursor found = token_at("./bi", 4);
 	EXPECT_EQ(found.source, completion_source::path);
 	EXPECT_EQ(found.directory, "./");
 	EXPECT_EQ(found.from, 2u);
 }
 
 TEST(UiCompleteToken, TheDirectoryPartStopsAtTheLastSlash) {
-	const token_under_cursor found = classify_token("cat /usr/loc", 12);
+	const token_under_cursor found = token_at("cat /usr/loc", 12);
 	EXPECT_EQ(found.source, completion_source::path);
 	EXPECT_EQ(found.directory, "/usr/");
 	EXPECT_EQ(found.from, 9u);
 }
 
 TEST(UiCompleteToken, ATildeIsKeptOutOfTheReplacedRange) {
-	const token_under_cursor found = classify_token("cat ~/Doc", 9);
+	const token_under_cursor found = token_at("cat ~/Doc", 9);
 	EXPECT_EQ(found.source, completion_source::path);
 	EXPECT_EQ(found.directory, "~/");
 	EXPECT_EQ(found.from, 6u);
 }
 
 TEST(UiCompleteToken, ADollarTailIsAVariable) {
-	const token_under_cursor found = classify_token("echo $HO", 8);
+	const token_under_cursor found = token_at("echo $HO", 8);
 	EXPECT_EQ(found.source, completion_source::variable);
 	EXPECT_EQ(found.from, 6u);   // past the `$`, so the `$` stays in the buffer
 }
 
 TEST(UiCompleteToken, ABracedDollarTailIsAVariable) {
-	const token_under_cursor found = classify_token("echo ${HO", 9);
+	const token_under_cursor found = token_at("echo ${HO", 9);
 	EXPECT_EQ(found.source, completion_source::variable);
 	EXPECT_EQ(found.from, 7u);
 }
 
 TEST(UiCompleteToken, ABareDollarOffersEveryVariable) {
-	const token_under_cursor found = classify_token("echo $", 6);
+	const token_under_cursor found = token_at("echo $", 6);
 	EXPECT_EQ(found.source, completion_source::variable);
 	EXPECT_EQ(found.from, 6u);
 }
 
 TEST(UiCompleteToken, ADollarInsideAWordStillCompletesTheVariable) {
-	const token_under_cursor found = classify_token("echo abc$HO", 11);
+	const token_under_cursor found = token_at("echo abc$HO", 11);
 	EXPECT_EQ(found.source, completion_source::variable);
 	EXPECT_EQ(found.from, 9u);
 }
@@ -323,31 +329,42 @@ TEST(UiCompleteToken, ADollarInsideAWordStillCompletesTheVariable) {
 // parameter cannot be completed, because completing it would mean knowing what
 // it expands to.
 TEST(UiCompleteToken, APrefixWithAnExpansionThatIsNotANameCompletesNothing) {
-	for (const std::string_view line : {"cat $(ec", "cat ${#fo", "cat $?x"}) {
-		const token_under_cursor found = classify_token(line, line.size());
+	for (const std::string_view line : {"cat ${#fo", "cat $?x"}) {
+		const token_under_cursor found = token_at(line, line.size());
 		EXPECT_EQ(found.source, completion_source::none) << line;
 	}
 }
 
+// The inside of a `$( )` is a line of its own.
+TEST(UiCompleteToken, ACommandSubstitutionIsCompletedInside) {
+	const token_under_cursor name = token_at("cat $(ec", 8);
+	EXPECT_EQ(name.source, completion_source::command);
+	EXPECT_EQ(name.from, 6u);
+	const token_under_cursor argument = token_at("cat \"$(echo fo", 14);
+	EXPECT_EQ(argument.source, completion_source::path);
+	EXPECT_EQ(argument.from, 12u);
+	EXPECT_FALSE(argument.in_text);
+}
+
 TEST(UiCompleteToken, InsideACommentThereIsNothingToComplete) {
-	const token_under_cursor found = classify_token("ls # not a com", 14);
+	const token_under_cursor found = token_at("ls # not a com", 14);
 	EXPECT_EQ(found.source, completion_source::none);
 }
 
 TEST(UiCompleteToken, AnOperatorUnderTheCursorCompletesNothing) {
 	// The cursor is INSIDE the `&&`, between its two bytes.
-	const token_under_cursor found = classify_token("ls && grep", 4);
+	const token_under_cursor found = token_at("ls && grep", 4);
 	EXPECT_EQ(found.source, completion_source::none);
 }
 
 TEST(UiCompleteToken, ACursorInsideAWordCompletesWhatIsBehindIt) {
-	const token_under_cursor found = classify_token("grep foobar", 8);
+	const token_under_cursor found = token_at("grep foobar", 8);
 	EXPECT_EQ(found.source, completion_source::path);
 	EXPECT_EQ(found.from, 5u);
 }
 
 TEST(UiCompleteToken, ACursorPastTheEndIsClamped) {
-	const token_under_cursor found = classify_token("gre", 99);
+	const token_under_cursor found = token_at("gre", 99);
 	EXPECT_EQ(found.source, completion_source::command);
 	EXPECT_EQ(found.from, 0u);
 }

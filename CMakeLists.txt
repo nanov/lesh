@@ -391,6 +391,8 @@ endif()
 # link them, so reaching for them will not compile.
 add_library(lesh_syntax STATIC
 	src/syntax/ast.h
+	src/syntax/cursor.cpp
+	src/syntax/cursor.h
 	src/syntax/deparse.cpp
 	src/syntax/deparse.h
 	src/syntax/lexer.cpp
@@ -815,6 +817,8 @@ add_library(lesh_ui STATIC
 	src/ui/history/log.h
 	src/ui/history/vacuum.cpp
 	src/ui/history/vacuum.h
+	src/ui/line_context.cpp
+	src/ui/line_context.h
 	src/ui/loop.cpp
 	src/ui/lua_check.cpp
 	src/ui/lua_check.h
@@ -1017,6 +1021,7 @@ add_executable(lesh_tests
 	tests/unit/lexer_tests.cpp
 	tests/unit/leshper_selection_tests.cpp
 	tests/unit/ui_highlight_tests.cpp
+	tests/unit/ui_line_context_tests.cpp
 	tests/unit/ui_autosuggest_tests.cpp
 	tests/unit/leshper_tests.cpp
 	tests/unit/leshper_paste_tests.cpp
@@ -1117,6 +1122,7 @@ add_executable(lesh_tests
 	tests/unit/zpattern_tests.cpp
 	tests/unit/deparse_tests.cpp
 	tests/unit/parser_tests.cpp
+	tests/unit/syntax_cursor_tests.cpp
 	tests/unit/prompt_builtin_tests.cpp
 	tests/unit/print_builtin_tests.cpp
 	tests/unit/printf_builtin_tests.cpp

@@ -99,6 +99,11 @@ public:
 		return _state->lookup(name, out);
 	}
 
+	[[nodiscard]] const syntax::alias_source* aliases() const override {
+		assert_readable();
+		return _state;
+	}
+
 	[[nodiscard]] std::string_view own_path() const override { return _state->own_path(); }
 	[[nodiscard]] bool ui_settings_generation(std::uint64_t& out) const override {
 		out = _state->ui_settings_generation();
