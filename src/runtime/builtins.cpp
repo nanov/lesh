@@ -2791,7 +2791,8 @@ enum class byte_read { byte, end, interrupted };
 byte_read read_byte(shell_state& state, int fd, char& c) {
 	cooperation& host = state.cooperation();
 	const auto interrupted = [&state] {
-		return state.signals().pending(SIGINT) && state.signals().interrupts_command(SIGINT);
+		return hung_up() ||
+		       (state.signals().pending(SIGINT) && state.signals().interrupts_command(SIGINT));
 	};
 	for (;;) {
 		if (interrupted())
@@ -3192,7 +3193,7 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 		pollfd ready{fd, POLLIN, 0};
 		const int ms = seconds > 2e6 ? 2000000000 : static_cast<int>(seconds * 1000.0);
 		int got = 0;
-		while ((got = ::poll(&ready, 1, ms)) == -1 && errno == EINTR) {
+		while ((got = ::poll(&ready, 1, ms)) == -1 && errno == EINTR && !hung_up()) {
 		}
 		if (got <= 0)
 			return {1};
@@ -5096,6 +5097,7 @@ constexpr executor_builtin executor_builtin_named(std::string_view name) noexcep
 	if (name == "eval") return executor_builtin::eval;
 	if (name == "." || name == "source") return executor_builtin::dot;
 	if (name == "wait") return executor_builtin::wait;
+	if (name == "disown") return executor_builtin::disown;
 	if (name == "fc") return executor_builtin::fc;
 	if (name == "emulate") return executor_builtin::emulate;
 	if (name == "autoload") return executor_builtin::autoload;

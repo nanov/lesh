@@ -240,6 +240,8 @@ constexpr std::string_view kEditCommandLine = "\x01lesh edit-command-line";
 // Ctrl-D on an empty line under `set -o ignoreeof`: zsh's notice, printed
 // from the shell side as a bound function's output is, so the line redraws.
 constexpr std::string_view kIgnoredEof = "\x01lesh ignored-eof";
+// And with background jobs: whether it leaves is the shell's to say (#460).
+constexpr std::string_view kLeaveWithJobs = "\x01lesh leave-with-jobs";
 
 [[nodiscard]] std::uint64_t unix_seconds() noexcept {
 	return static_cast<std::uint64_t>(std::time(nullptr));
@@ -838,6 +840,13 @@ private:
 	bool _suggesting = false;
 	bool _vi = false;
 	bool _ignore_eof = false;
+	// Leaving with background jobs (#460). `_has_jobs` is for Ctrl-D, which is
+	// answered inside the loop's dispatch and asks the shell nothing.
+	bool _has_jobs = false;
+	bool _warned_of_jobs = false;
+	bool stays_for_jobs();
+	bool leaves();
+	bool leave_jobs();
 
 };
 
@@ -1380,6 +1389,7 @@ void session::refresh_prompt() {
 }
 
 void session::apply_editor_settings() {
+	_has_jobs = _executor.has_jobs();
 	const runtime::shell_state::options& want = _state.opts();
 	_ignore_eof = want.ignore_eof;
 	leshper::editing_context& context = context_of(_loop.editor());
@@ -1657,6 +1667,55 @@ void session::reconcile_prompt_timer() {
 		_prompt_timer_interval = desired;
 }
 
+// zsh's CHECK_JOBS and CHECK_RUNNING_JOBS: the first `exit` or Ctrl-D with jobs
+// left says so and the shell stays, the second leaves. A command in between
+// starts over (`execute`). bash and dash have neither, and in their presets
+// both options are off.
+bool session::stays_for_jobs() {
+	const auto on = [this](std::string_view name) {
+		return _state.zsh_option_on(static_cast<std::size_t>(runtime::zsh_opt::row(name)));
+	};
+	if (_warned_of_jobs || !on("checkjobs") || !on("checkrunningjobs") ||
+	    _executor.live_jobs() == 0)
+		return false;
+	runtime::report_zsh("", "you have running jobs.");
+	_warned_of_jobs = true;
+	return true;
+}
+
+// Whether what just ran ends the session. An `exit` that only warned is taken
+// back here, and with it the rest of its line.
+bool session::leaves() {
+	if (runtime::hung_up())
+		return true;
+	if (!_executor.exit_requested())
+		return false;
+	if (!_executor.exit_called() || !stays_for_jobs())
+		return true;
+	_executor.take_back_exit();
+	return false;
+}
+
+// SIGHUP to the jobs the session leaves behind (#460): zsh's HUP, and bash's
+// when the shell was hung up itself. dash sends none. False when the shell is
+// to die of its own SIGHUP, as bash and dash do; zsh exits.
+bool session::leave_jobs() {
+	const bool hangup = runtime::hung_up();
+	runtime::hangup_taken();
+	const runtime::emulation shell = _state.current_emulation().shell;
+	const bool option =
+		_state.zsh_option_on(static_cast<std::size_t>(runtime::zsh_opt::row("hup")));
+	if (option || (hangup && shell == runtime::emulation::bash)) {
+		const std::size_t told = _executor.hang_up_jobs();
+		if (told != 0 && option)
+			runtime::report_zsh("", "warning: %zu jobs SIGHUPed", told);
+	}
+	if (!hangup)
+		return true;
+	_state.set_last_status(1);
+	return shell != runtime::emulation::bash && shell != runtime::emulation::sh;
+}
+
 std::int32_t session::execute(std::string_view line) {
 	// A CANCEL ARRIVES AS AN EMPTY LINE (see event_loop::finish_cancelled_line):
 	// nothing to run, at a command boundary. `$?` = 130 and the INT trap are what
@@ -1725,6 +1784,7 @@ std::int32_t session::execute(std::string_view line) {
 		}
 
 		const auto began = tl::steady_clock::now();
+		_executor.begin_line();
 		const int status = _executor.run_input(line);
 		const auto elapsed = tl::steady_clock::now() - began;
 
@@ -1747,13 +1807,15 @@ std::int32_t session::execute(std::string_view line) {
 	// THE HOOKS (#260), on the command lane - here, inside `execute` - where
 	// waiting is allowed: `chpwd` if the line moved, then `precmd`, so a prompt
 	// variable either sets is in the render below. zsh's order.
-	if (!_executor.exit_requested()) {
+	const bool warned = _warned_of_jobs;
+	if (!leaves()) {
+		if (warned && !line.empty() && _executor.ran_command())
+			_warned_of_jobs = false;
 		note_working_directory();
 		before_prompt(_state.last_status(), _last_duration_ms);
-	}
-
-	if (_executor.exit_requested())
+	} else {
 		_loop.request_stop();
+	}
 
 	refresh_prompt();
 	// THE DISPOSITIONS, RE-ASSERTED HERE AND NOT IN THE LOOP (#142). The line that
@@ -1803,6 +1865,10 @@ std::int32_t session::run_function(std::string_view name) {
 	} else if (name == kIgnoredEof) {
 		runtime::report("use 'exit' to exit.");
 		status = 0;
+	} else if (name == kLeaveWithJobs) {
+		if (!stays_for_jobs())
+			_loop.request_stop();
+		status = 0;
 	} else if (!_state.has_function(name) && name != kDirectoryPickerCommand) {
 		// ONLY A FUNCTION, and checked HERE rather than at `bind -x` time: bash
 		// and zsh both take a name nothing defines yet - an rc file binds before
@@ -1821,15 +1887,15 @@ std::int32_t session::run_function(std::string_view name) {
 				call += c;
 		}
 		call += '\'';
+		_executor.begin_line();
 		status = _executor.run_input(call);
 	}
-	_state.set_last_status(status_before);
-
 	// The rest is `execute`'s way out, for `execute`'s reasons: an `exit` in the
 	// function ends the session, a `cd` in it (zoxide's widget) moves the prompt,
 	// and a `trap` in it re-takes a disposition.
-	if (_executor.exit_requested())
+	if (leaves())
 		_loop.request_stop();
+	_state.set_last_status(status_before);
 	refresh_prompt();
 	_signals.reassert();
 	return status;
@@ -2021,6 +2087,8 @@ std::int32_t session::end_of_file(lesh_editor* editor, const lesh_invocation*, v
 	// `set -o ignoreeof` (zsh, bash): the key says how to leave and stays.
 	if (me._ignore_eof)
 		return lesh_run_shell_function(editor, kIgnoredEof.data());
+	if (me._has_jobs)
+		return lesh_run_shell_function(editor, kLeaveWithJobs.data());
 	return lesh_exit(editor, 0);
 }
 
@@ -2129,6 +2197,7 @@ int session::run(std::string_view rc_path, const lua::locations* lua) {
 	// JOB CONTROL IS ON FROM HERE, so a child forms a process group of its own
 	// (#304): the runtime's default is a script's, where it never does.
 	_state.set_forms_process_groups(true);
+	_state.signals().set_catches_hangup();
 	_loop.start_job_control();
 	// INIT.LUA, THEN THE RC (#258, ADR-0012): both run when both exist, Lua
 	// first, so a `.leshrc` that is being migrated keeps the last word. Same
@@ -2190,7 +2259,8 @@ int session::run(std::string_view rc_path, const lua::locations* lua) {
 	// on this object as it goes, and returns with the terminal already restored -
 	// `event_loop::run` leaves the read before it returns, which is the path
 	// every exit takes.
-	_loop.run();
+	if (!runtime::hung_up())
+		_loop.run();
 
 	// HISTORY, ON THE WAY OUT (ADR-0010 §Vacuum: "`save()` on interactive exit
 	// flushes unwritten items to the log and does not vacuum"). After the read,
@@ -2203,6 +2273,8 @@ int session::run(std::string_view rc_path, const lua::locations* lua) {
 	// wants to complain would read.
 	if (_providers.recorder != nullptr)
 		(void)_providers.recorder->save();
+
+	const bool exits = leave_jobs();
 
 	// `exit` (#260): the subscribers, once, with the status the shell is about
 	// to leave with, before the EXIT trap and before anything is torn down. The
@@ -2217,11 +2289,21 @@ int session::run(std::string_view rc_path, const lua::locations* lua) {
 	}
 
 	// The EXIT trap, deferred all session, runs exactly once and here.
-	const int status = _executor.finish(_state.last_status());
+	// dash dies of a hang-up without it.
+	const int status = !exits && _state.current_emulation().shell == runtime::emulation::sh
+		? 128 + SIGHUP
+		: _executor.finish(_state.last_status());
 	// And the terminal back to the group that had it before us (#243), after
 	// the trap - whose commands are still this session's foreground jobs.
 	_loop.end_job_control();
 	_state.set_forms_process_groups(false);
+	if (!exits) {
+		std::fflush(nullptr);
+		struct sigaction dies {};
+		dies.sa_handler = SIG_DFL;
+		(void)::sigaction(SIGHUP, &dies, nullptr);
+		(void)::raise(SIGHUP);
+	}
 	return status;
 }
 

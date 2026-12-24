@@ -227,6 +227,80 @@ void tree_walking_executor::disown_last_job(pid_t pid, bool pipeline) {
 	_background_pipelines.pop_back();
 }
 
+bool tree_walking_executor::disown_job_of(pid_t pid) {
+	for (auto job = _background_pipelines.begin(); job != _background_pipelines.end(); ++job) {
+		if (std::ranges::find(job->pids, pid) == job->pids.end())
+			continue;
+		for (const pid_t stage : job->pids) {
+			tl::erase(_background, stage);
+			_disowned.push_back(stage);
+		}
+		_background_pipelines.erase(job);
+		return true;
+	}
+	if (tl::erase(_background, pid) == 0)
+		return false;
+	_disowned.push_back(pid);
+	return true;
+}
+
+// lesh numbers no jobs, so a job is named by a pid, as `wait` and bash's
+// `disown` name one, or not at all: the last one started that still runs.
+int tree_walking_executor::run_disown(char* const* argv) {
+	const size_t first = first_operand(argv);
+	// A subshell has no jobs. In a layer the table is still the shell's.
+	const bool none = _state.layer_depth() != 0;
+	if (argv[first] == nullptr) {
+		for (size_t i = none ? 0 : _background.size(); i > 0; --i)
+			if (still_running(_background[i - 1])) {
+				(void)disown_job_of(_background[i - 1]);
+				return 0;
+			}
+		report_zsh("disown", "no current job");
+		return 1;
+	}
+	int status = 0;
+	for (size_t i = first; argv[i] != nullptr; ++i) {
+		const numeric_result pid = parse_integer(argv[i], numeric_site::wait_pid_operand);
+		if (!none && pid.status == numeric_parse::ok && disown_job_of(static_cast<pid_t>(pid.value)))
+			continue;
+		report_zsh("disown", "job not found: %s", argv[i]);
+		status = _state.like_zsh() ? 127 : 1;
+	}
+	return status;
+}
+
+std::size_t tree_walking_executor::hang_up_jobs() noexcept {
+	std::size_t told = 0;
+	const auto tell = [&told](pid_t leader) {
+		told += ::kill(-leader, SIGHUP) == 0 || ::kill(leader, SIGHUP) == 0 ? 1 : 0;
+	};
+	for (const background_pipeline& job : _background_pipelines)
+		if (std::ranges::any_of(job.pids, still_running))
+			tell(job.pids.front());
+	for (const pid_t pid : _background)
+		if (still_running(pid) &&
+		    std::ranges::none_of(_background_pipelines, [pid](const background_pipeline& job) {
+			    return std::ranges::find(job.pids, pid) != job.pids.end();
+		    }))
+			tell(pid);
+	return told;
+}
+
+pid_t tree_walking_executor::abandon_child(pid_t got, pid_t pid, int* status) noexcept {
+	// `wait`'s: a job, told with the others or not at all (no_hup).
+	if (std::ranges::find(_background, pid) != _background.end() || pid <= 0)
+		return got;
+	siginfo_t info{};
+	if (::waitid(P_PID, static_cast<id_t>(pid), &info, WEXITED | WNOHANG | WNOWAIT) != 0)
+		return got;  // no child
+	if (::kill(-pid, SIGHUP) != 0)
+		(void)::kill(pid, SIGHUP);
+	if (status != nullptr)
+		*status = SIGHUP;
+	return pid;
+}
+
 void tree_walking_executor::reap_disowned() noexcept {
 	tl::erase_if(_disowned, [this](pid_t pid) {
 		int ignored = 0;

@@ -285,14 +285,17 @@ TEST_F(SubshellLayerLane, WhatTheSpawnLaneCannotCarryForks) {
 	// A job.
 	EXPECT_EQ(run_counting("x=$(:; /bin/echo j & wait)", spawned), 1u);
 	EXPECT_EQ(value_of("x"), "j");
-	// A trap on a real signal spawns, under a spawn_signal_window (#434).
-	EXPECT_EQ(run_counting("trap ': ' USR2; x=$(:; /bin/echo t; echo u | tr u U)", spawned), 0u);
-	EXPECT_EQ(spawned, 2u);
+	// A trap on a signal: who sent it decides whether it runs, and only a real
+	// subshell always knows (#463).
+	EXPECT_EQ(run_counting("trap ': ' USR2; x=$(:; /bin/echo t; echo u | tr u U)", spawned), 1u);
+	EXPECT_EQ(spawned, 0u);
 	EXPECT_EQ(value_of("x"), "t\nU");
-	EXPECT_EQ(layered("x=$(/bin/echo s; echo v)"), 1u);   // starts with it: the layer too
+	EXPECT_EQ(layered("x=$(/bin/echo s; echo v)"), 0u);   // starts with it: the forked lane
 	EXPECT_EQ(value_of("x"), "s\nv");
-	// A trap on a job-control stop: the subshell it would stop must be real.
-	EXPECT_EQ(run_counting("trap ': ' TSTP; x=$(:; /bin/echo t; echo u | tr u U)", spawned), 1u);
+	// Not for the last command, whose parent was the shell in every lane.
+	EXPECT_EQ(run_counting("x=$(:; /bin/echo t)", spawned), 0u);
+	EXPECT_EQ(spawned, 1u);
+	EXPECT_EQ(run_counting("trap - USR2; trap ': ' TSTP; x=$(:; /bin/echo t; echo u | tr u U)", spawned), 1u);
 	EXPECT_EQ(spawned, 0u);
 	EXPECT_EQ(value_of("x"), "t\nU");
 	EXPECT_EQ(layered("x=$(/bin/echo s; echo v)"), 0u);   // starts with it: the forked lane
@@ -1699,6 +1702,15 @@ TEST_F(SubshellLayerEquivalence, ASigintTheBodySendsToTheShellIsTheShells) {
 	              "trap '(exit 2); exit' INT\n"
 	              "(exit 1); k -INT $$; echo not reached\n"),
 	          (outcome{"trapped 0\nst=0\n", 0}));
+}
+
+TEST_F(SubshellLayerEquivalence, ASigintSentRightBehindTheForkHasASender) {
+	// The child is often there before the shell runs again. Its SIGINT was then
+	// taken for a key and passed on to it, and the status was 130. Under enough
+	// load 5 of 100 went wrong, so many tries in one script.
+	std::string script = "trap 'n=$((n + 1))' INT\nk() (command kill -INT $$; exit 3)\nn=0 bad=0\n"
+	                     "for i in {1..300}; do k; [ $? = 3 ] || bad=$((bad + 1)); done\necho $n $bad\n";
+	EXPECT_EQ(run(script).out, "300 0\n");
 }
 
 TEST_F(SubshellLayerEquivalence, WithoutATrapAKilledParentIsTheShellInParentheses) {
