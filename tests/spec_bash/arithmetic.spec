@@ -20,3 +20,7 @@ s=abcdef; x=2
 for ((i=0; i<${#s}; i++)); do printf '%s,' "${s:i:1}"; done; echo
 echo ${s:x} ${s:x+1:x} ${s:(x)} ${s:x>1?1:0:2} "${s:${#s}-2:1}" ${s:x:} ${s:h}
 a=(1 2 3 4); echo ${a[@]:x} ${a[@]:1:x} ${s:a[0]:a[1]}; set -- p q r; echo ${@:x}
+
+--- arithmetic: a constant past the range wraps
+echo $((9223372036854775808)) $((18446744073709551616)) $((0xffffffffffffffff)) $((99999999999999999999))
+a=9223372036854775808; echo $((a)) $((a + 1)) $((-9223372036854775808)); declare -i i=18446744073709551617; echo $i

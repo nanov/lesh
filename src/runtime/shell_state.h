@@ -527,6 +527,8 @@ public:
 		bool was_hash = false;  // `bytes` and `ends` hold key, value, key, value...
 		bool exported = false;
 		bool unexport = false;  // the command exported it, and it was not
+		bool readonly = false;
+		uint8_t attrs = 0;
 		lesh::tl::small_string value;
 		lesh::tl::vector<char> bytes;
 		lesh::tl::vector<uint32_t> ends;
@@ -578,12 +580,20 @@ public:
 	// one again. begin/end enclose the command, and the bindings of a function's
 	// prefix become its locals: `scope_takes_prefix` moves the running call's
 	// mark below them.
-	[[nodiscard]] uint32_t begin_prefix() noexcept { return ++_prefix_level; }
+	// `declares`: the command is a builtin that may keep them (keep_temporary).
+	void begin_prefix(bool declares = false) noexcept {
+		++_prefix_level;
+		_declaring_prefix = declares ? _prefix_level : 0;
+	}
 	// `keep_locals`: a binding the command made a local stays one, as
 	// `v=x local v` leaves it.
 	void end_prefix(bool keep_locals = false) noexcept;
 	// False when refused: a readonly name, or a value the name does not take.
 	[[nodiscard]] bool make_temporary(std::string_view name, std::string_view value);
+	// `v=x export v`, and readonly and declare with -x or -r: the binding the
+	// command's own prefix made is the one it hid, from here on. Says nothing
+	// of a binding any other prefix made.
+	void keep_temporary(std::string_view name);
 	void scope_takes_prefix() noexcept;
 	[[nodiscard]] bool is_temporary(std::string_view name) const noexcept;
 	// bash's `unset`: a name's innermost binding goes when a caller made it or
@@ -1743,6 +1753,12 @@ public:
 	// What bash settles once at its start: a login shell (`-l`), and `-c`.
 	void set_login_shell(bool on) noexcept { _login_shell = on; }
 	[[nodiscard]] bool login_shell() const noexcept { return _login_shell; }
+	// Whether `code`, or a function it may call, reads bash's $BASHPID: then
+	// what the shell would run without a process of its own needs one.
+	[[nodiscard]] bool reads_own_pid(std::string_view code) const noexcept {
+		return _emulation.shell == emulation::bash &&
+		       (_function_reads_pid || code.find("BASHPID") != std::string_view::npos);
+	}
 	void set_runs_command_string(bool on) noexcept { _runs_command_string = on; }
 	[[nodiscard]] bool runs_command_string() const noexcept { return _runs_command_string; }
 	// Its start as bash's: the option lists the environment brought are taken
@@ -2765,6 +2781,7 @@ private:
 	}
 	lesh::tl::vector<uint32_t> _scope_marks;
 	uint32_t _prefix_level = 0;  // how many prefixes with bindings are open
+	uint32_t _declaring_prefix = 0;  // the level of a declaration builtin's, or 0
 	// The innermost record of `name`, or SIZE_MAX. A record whose binding was
 	// taken away keeps its place on the list, without a name.
 	[[nodiscard]] size_t innermost(std::string_view name) const noexcept;
@@ -3051,6 +3068,7 @@ private:
 	mutable lesh::tl::string _command_text;
 	uint32_t _dot_depth = 0;
 	const call_frame* _calls = nullptr;
+	bool _function_reads_pid = false;  // a function's text names $BASHPID
 	uint8_t _call_lists_gone = 0;  // a bit per call_list the script unset
 	mutable lesh::tl::vector<char> _call_bytes[3];
 	mutable lesh::tl::vector<uint32_t> _call_ends[3];

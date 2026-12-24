@@ -150,3 +150,7 @@ f() { echo orig; }; functions[f_orig]=$functions[f]; f() { echo wrapped; f_orig;
 
 --- an autoload's text
 autoload lazy; print -r -- "[$functions[lazy]]"
+
+--- functions: an assignment before a declaration is taken back whole
+v=0; v=1 readonly v; v=2; echo $v; x=0; x=5 export x; typeset -p x; u=1 readonly u; echo ${u-none}
+z=0; z=1 typeset -i z; typeset -p z; f() { local l=0; l=1 readonly l; l=4; echo $l; }; f

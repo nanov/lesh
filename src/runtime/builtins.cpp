@@ -1721,6 +1721,7 @@ builtin_result run_declaration(shell_state& state, char** argv, bool make_readon
 		const std::string_view name = arg.substr(0, eq);
 		if (!is_name(name))
 			return refuse_name(state, keyword, name);
+		state.keep_temporary(name);
 		if (eq != std::string_view::npos) {
 			const bool ok = make_readonly ? state.set(name, arg.substr(eq + 1))
 			                              : state.set_exported(name, arg.substr(eq + 1));

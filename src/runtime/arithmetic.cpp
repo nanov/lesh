@@ -64,7 +64,8 @@ namespace {
 //     strtoimax, which clamps and sets ERANGE. It is right on the merits too: an
 //     unrepresentable CONSTANT is not an operation that overflowed. It is visible
 //     in `$((-9223372036854775808))`, which has no negative literal in it and so
-//     is a saturated INT64_MAX negated - dash says -9223372036854775807.
+//     is a saturated INT64_MAX negated - dash says -9223372036854775807. The bash
+//     preset wraps it, as bash does (#469).
 //
 // NOTHING HERE FAILS THE EXPRESSION, which is a decision and not an omission. A
 // diagnostic would be a FOURTH effect site to gate on `_live` (#56), and the gate
@@ -1507,6 +1508,8 @@ private:
 			const digit_run run = scan_digits(rest(), 10, literal_limit());
 			const char* const after = _p + run.consumed;
 			if (after == _end || !kContinuesConstant[static_cast<unsigned char>(*after)]) [[likely]] {
+				if (run.overflowed && bash()) [[unlikely]]
+					return constant(wrapped(run.consumed, 10));
 				_p = after;
 				return constant(run.value);
 			}
@@ -1575,10 +1578,21 @@ private:
 	}
 	uint64_t bash_digits(uint64_t base) noexcept {
 		const bash_digit_run found = scan_digits_bash(rest(), base, literal_limit());
-		_p += found.run.consumed;
 		if (found.bad)
 			fail("value too great for base");
+		if (found.run.overflowed) [[unlikely]]
+			return wrapped(found.run.consumed, base);
+		_p += found.run.consumed;
 		return found.run.value;
+	}
+	// bash multiplies and adds past the range and keeps what is left, so
+	// 9223372036854775808 is the smallest number and 2^64 is 0.
+	[[gnu::cold, gnu::noinline]] uint64_t wrapped(size_t digits, uint64_t base) noexcept {
+		uint64_t value = 0;
+		for (; digits > 0; --digits, ++_p)
+			value = value * base +
+			        scan_digits_bash(std::string_view{_p, 1}, base, literal_limit()).run.value;
+		return value;
 	}
 
 	// `base#digits`, `_p` at the `#`.

@@ -31,3 +31,18 @@ IFS=: f; f() { local PATH=/nope; u PATH; ls / >/dev/null && echo ok; }; f
 --- scopes: an assignment before `local` and `declare`
 f() { v=1 local v; echo "$v"; v=2 local v=3; echo "$v"; v=4 declare v; echo "$v"; v=5 unset v; echo "$v"; }
 v=g; f; echo "$v"; v=1 declare v; echo "$v"
+
+--- scopes: what export, readonly and declare -x keep of an assignment before them
+v=1 export v; declare -p v; w=0; w=1 export w=2; declare -p w; v=2 export v; echo $v
+x=1 readonly x; declare -p x; y=1 declare -x y; declare -p y; declare -i d=5; d=6 export d; declare -p d
+f() { local e=0; e=1 export e; declare -p e; }; f; echo ${e-none}
+g() { export q; }; q=1 g; echo ${q-none}; r=1 eval 'readonly r'; echo ${r-none}
+
+--- scopes: names bash does not let go of
+(unset PPID) 2>/dev/null; echo $?; (UID=5; echo no) 2>/dev/null; echo $?
+f() { local FUNCNAME; echo $? $FUNCNAME; }; f 2>/dev/null; f() { local FUNCNAME=x; echo $? $FUNCNAME; }; f 2>/dev/null
+
+--- scopes: $BASHPID is the process that reads it, functions included
+[ $BASHPID = $$ ] && echo same; f() { echo $BASHPID; }
+for p in "$(echo $BASHPID)" "$(f)" "$(eval 'echo $BASHPID')"; do [ "$p" != $$ ] && echo other; done
+echo $BASHPID | { read p; [ "$p" != $$ ] && echo other; }; BASHPID=3; [ $BASHPID = $$ ]; echo $?

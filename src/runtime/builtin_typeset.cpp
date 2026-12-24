@@ -465,7 +465,9 @@ described describe(const shell_state& state, const shell_state::variable_row& ro
 	d.numeric_kind = state.numeric_kind(row.name);
 	d.base = state.numeric_base(row.name);
 	d.level = state.binding_level(row.name);
-	if (!state.assigned_text(row.name, d.value)) {
+	// bash's -u and -l change what is stored, zsh's what is shown.
+	if ((state.current_emulation().shell == emulation::bash && d.numeric_kind == 0) ||
+	    !state.assigned_text(row.name, d.value)) {
 		d.value = row.value;
 	} else if (d.numeric_kind != 0) [[unlikely]] {
 		// A float lists the value in its form, not every digit it keeps.
@@ -1376,6 +1378,17 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 			shell_state::report_readonly(who, name);
 			status = 1;
 			continue;
+		}
+
+		if (in_bash) [[unlikely]] {
+			if (make_local && state.call_list_named(name) != shell_state::call_list::none) {
+				complain(state, who, "%.*s: variable may not be assigned value",
+				         static_cast<int>(name.size()), name.data());
+				status = 1;
+				continue;
+			}
+			if (!make_local && (o.export_on || o.readonly_on))
+				state.keep_temporary(name);
 		}
 
 		if (o.reference || o.unreference) [[unlikely]] {

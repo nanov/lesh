@@ -128,7 +128,7 @@ enum class token_error : uint8_t {
 	unterminated_command_sub,
 	unterminated_arithmetic,
 	unterminated_parameter_expansion,
-	unterminated_group,  // bash's `@(` and its kin under extglob
+	unterminated_group,  // bash's `@(` and its kin under extglob, and a list's `[key`
 	unexpected_byte,
 	// Quoting and expansions nested deeper than the lexer's scan follows. Not
 	// incomplete: closing more of them cannot help (#272).

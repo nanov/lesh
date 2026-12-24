@@ -274,7 +274,8 @@ bool prompt_partner(std::string_view name, std::string_view& partner) noexcept {
 		case 7:
 			return name == "LBUFFER" || name == "RBUFFER" || name == "MANPATH" ||
 			       name == "manpath" || name == "PROMPT2" || name == "PROMPT3" ||
-			       name == "PROMPT4" || name == "RPROMPT" || name == "SECONDS";
+			       name == "PROMPT4" || name == "RPROMPT" || name == "SECONDS" ||
+			       name == "BASHPID";
 		case 8:
 			return name == "FUNCNEST" || name == "SAVEHIST" || name == "HISTSIZE" ||
 			       name == "MAILPATH" || name == "mailpath" || name == "NO_COLOR" ||
@@ -816,6 +817,8 @@ void shell_state::define_function(std::string_view name, const syntax::tree& t,
 		else if (note_trap_change(trap_signo))
 			return;
 	}
+	if (_emulation.shell == emulation::bash && !_function_reads_pid) [[unlikely]]
+		_function_reads_pid = t.text_of(t[body]).find("BASHPID") != std::string_view::npos;
 	function_definition fresh{syntax::owned_subtree::copy(t, body, lines_over(t.source()))};
 	fresh.sticky = static_cast<uint16_t>(sticky);
 	// For `whence -v`. The shell's own text keeps one name for good, so only its
@@ -1088,7 +1091,7 @@ namespace {
 enum class computed : uint8_t {
 	none, random, seconds, ostype, host, machtype, vendor, cputype, username, logname, status,
 	argc, oldpwd, epochseconds, epochrealtime, home, shellopts, bashopts,
-	shell, bash_command
+	shell, bash_command, bash_path, bash_pid
 };
 
 struct computed_row { std::string_view name; computed what; uint8_t shells; };
@@ -1105,6 +1108,7 @@ constexpr computed_row kComputedRows[] = {
 	{"EPOCHREALTIME", computed::epochrealtime, kBashHas},
 	{"SHELLOPTS", computed::shellopts, kBashHas}, {"BASHOPTS", computed::bashopts, kBashHas},
 	{"SHELL", computed::shell, kBashHas}, {"BASH_COMMAND", computed::bash_command, kBashHas},
+	{"BASH", computed::bash_path, kBashHas}, {"BASHPID", computed::bash_pid, kBashHas},
 };
 constexpr name_filter kComputedNames = [] {
 	name_filter names;
@@ -1281,6 +1285,10 @@ bool shell_state::lookup_computed(std::string_view name, std::string_view& value
 			running_command(_command_text);
 			value = _command_text.view();
 			return true;
+		case computed::bash_path: value = _own_path.view(); return true;
+		case computed::bash_pid:
+			length = std::snprintf(text, room, "%d", static_cast<int>(::getpid()));
+			break;
 		case computed::shell: {
 			const passwd* const user = ::getpwuid(::getuid());
 			if (user == nullptr || user->pw_shell == nullptr)
@@ -1316,6 +1324,13 @@ bool shell_state::lookup_computed(std::string_view name, std::string_view& value
 }
 
 void shell_state::start_as_bash(bool prompts_on_pipe) {
+	// $BASH is a full path, and stays right after a `cd`.
+	if (!_own_path.empty() && _own_path[0] != '/')
+		if (tl::string own = physical_working_directory(); !own.empty()) {
+			own += '/';
+			own += _own_path.view().substr(_own_path.view().starts_with("./") ? 2 : 0);
+			_own_path = std::move(own);
+		}
 	for (const bool set_names : {true, false}) {
 		const std::string_view name = set_names ? "SHELLOPTS" : "BASHOPTS";
 		const variable* const inherited = _vars.find(name);
@@ -1327,6 +1342,11 @@ void shell_state::start_as_bash(bool prompts_on_pipe) {
 		note_write(true);
 		take_bash_option_list(*this, set_names, list);
 	}
+	for (const std::string_view name : {"PPID", "UID", "EUID"})
+		if (variable* const v = _vars.find(name); v != nullptr) {
+			(void)change_attributes(name, attr_integer, 0, 0);
+			v->readonly = true;
+		}
 	for (const char* const name : {"PS1", "PS2"}) {
 		const char* const inherited = std::getenv(name);
 		if (inherited != nullptr && _interactive)
@@ -1348,6 +1368,9 @@ bool shell_state::is_bash_option_list(std::string_view name) const noexcept {
 // the name is an ordinary variable.
 bool shell_state::assign_computed(std::string_view name, std::string_view value) {
 	const computed what = computed_named(name, current_emulation().shell);
+	// bash takes a write to $BASHPID and drops it.
+	if (what == computed::bash_pid && !((_computed.unset >> static_cast<unsigned>(what)) & 1u))
+		return true;
 	if ((what != computed::random && what != computed::seconds) ||
 	    (_computed.unset >> static_cast<unsigned>(what) & 1u) != 0 || _vars.find(name) != nullptr)
 		return false;
@@ -1598,9 +1621,12 @@ arith_value shell_state::number_of(std::string_view text, std::string_view& expr
 	// numeric_result::value is zero for the first and the clamped bound for the
 	// second, so neither needs a branch here.
 	const numeric_result r = parse_integer(text, numeric_site::variable_as_number);
-	if (r.status == numeric_parse::not_a_number) [[unlikely]] {
-		expression = text;
-		return {};
+	if (r.status != numeric_parse::ok) [[unlikely]] {
+		// bash's reading wraps, and the evaluator has it.
+		if (r.status == numeric_parse::not_a_number || _options.on(zsh_opt::opt::basharrays)) {
+			expression = text;
+			return {};
+		}
 	}
 	// Without octalzeroes a value's leading 0 is decimal too, as a literal's is
 	// (#339): x=010 is ten. Only a value that read as octal is read again.
@@ -1675,9 +1701,11 @@ int64_t shell_state::read_integer(std::string_view name, bool& is_set, bool& pla
 	}
 	// number_of's reading, inline: nearly every value is a plain integer.
 	const numeric_result r = parse_integer(text, numeric_site::variable_as_number);
-	if (r.status == numeric_parse::not_a_number) [[unlikely]] {
-		plain = false;
-		return 0;
+	if (r.status != numeric_parse::ok) [[unlikely]] {
+		if (r.status == numeric_parse::not_a_number || _options.on(zsh_opt::opt::basharrays)) {
+			plain = false;
+			return 0;
+		}
 	}
 	if (!text.empty() && !(text[0] >= '1' && text[0] <= '9')) [[unlikely]] {
 		if (_options.on(zsh_opt::opt::basharrays) && bad_octal(text)) {
@@ -1985,7 +2013,7 @@ bool shell_state::set_variable(std::string_view name, std::string_view value, co
 	// write a script makes - skips the editor's names, OPTIND, PATH, FUNCNEST
 	// and the history settings in a switch on its length.
 	const bool hooked = has_write_hook(name);
-	if (hooked && (name == "RANDOM" || name == "SECONDS") && assign_computed(name, value))
+	if (hooked && (name == "RANDOM" || name == "SECONDS" || name == "BASHPID") && assign_computed(name, value))
 		return true;
 	if (hooked && is_bash_option_list(name)) [[unlikely]]
 		return false;
@@ -3349,6 +3377,11 @@ shell_state::saved_value shell_state::save_value(std::string_view name) const {
 	saved_value saved;
 	saved.name.assign(name);
 	const auto it = _vars.find(name);
+	if (it != nullptr) {
+		saved.exported = it->exported;
+		saved.readonly = it->readonly;
+		saved.attrs = it->attrs;
+	}
 	if (it != nullptr && it->assigned && holds_hash(*it)) [[unlikely]] {
 		saved.was_set = true;
 		saved.was_array = true;
@@ -3377,11 +3410,20 @@ shell_state::saved_value shell_state::save_value(std::string_view name) const {
 	saved.was_set = lookup(name, previous);
 	if (saved.was_set)
 		saved.value.assign(previous);
-	saved.exported = it != nullptr && it->exported;
 	return saved;
 }
 
 void shell_state::restore_value(saved_value&& saved) {
+	// zsh puts the whole parameter back: `v=1 readonly v` and `v=1 export v`
+	// leave v as it was. In the others what the command made of it stays.
+	if (like_zsh() && !saved.readonly) [[unlikely]]
+		if (const auto it = _vars.find(saved.name); it != nullptr) {
+			it->readonly = false;
+			if (!saved.exported)
+				unmark_exported(saved.name);
+			if (const auto added = static_cast<uint8_t>(it->attrs & ~saved.attrs & (attr_integer | attr_upper | attr_lower)); added != 0)
+				(void)change_attributes(saved.name, 0, added, 0);
+		}
 	if (!saved.was_set) {
 		std::ignore = unset(saved.name);
 		return;
@@ -4838,6 +4880,20 @@ void shell_state::end_prefix(bool keep_locals) noexcept {
 		if (!_scope_marks.empty() && r <= _scope_marks.back())
 			break;
 	}
+}
+
+void shell_state::keep_temporary(std::string_view name) {
+	if (_declaring_prefix == 0 || _declaring_prefix != _prefix_level)
+		return;
+	const size_t r = innermost(name);
+	std::string_view now;
+	if (r == SIZE_MAX || !_shadowed[r].temporary || _shadowed[r].prefix != _prefix_level ||
+	    !lookup(name, now))
+		return;
+	const tl::small_string value{now};
+	take_away(r);
+	if (set(name, value.view()))
+		mark_exported(name);
 }
 
 void shell_state::scope_takes_prefix() noexcept {

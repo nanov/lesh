@@ -7698,9 +7698,10 @@ bool tree_walking_executor::apply_prefix(const tl::arena_array<std::string_view>
 }
 
 // The builtins before which bash's prefix is a binding of its own: those that
-// take a binding away or make one.
+// take a binding away, make one or keep it.
 [[gnu::cold]] static bool binds_prefix(std::string_view name) noexcept {
-	return name == "unset" || name == "local" || name == "declare" || name == "typeset";
+	return name == "unset" || name == "local" || name == "declare" || name == "typeset" ||
+	       name == "export" || name == "readonly";
 }
 
 bool tree_walking_executor::bind_prefix(const tl::arena_array<std::string_view>& assignments) {
@@ -9352,7 +9353,7 @@ bool tree_walking_executor::search_path_for(std::string_view name, bool standard
 	                   (which == executor_builtin::eval || which == executor_builtin::dot) &&
 	                   _state.current_emulation().shell == emulation::bash;
 	if (bound) [[unlikely]] {
-		(void)_state.begin_prefix();
+		_state.begin_prefix();
 		refused = !ok || !bind_prefix(assignments);
 	} else if (ok) {
 		refused = !apply_prefix(assignments, persists);
@@ -9935,7 +9936,7 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 		const bool bound = ok && !assignments.empty() &&
 		                   _state.current_emulation().shell == emulation::bash;
 		if (bound) {
-			(void)_state.begin_prefix();
+			_state.begin_prefix();
 			refused = !bind_prefix(assignments);
 			_function_has_prefix = !refused;
 		} else if (ok && !assignments.empty()) {
@@ -10036,7 +10037,7 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 			bound = !persists && _state.current_emulation().shell == emulation::bash &&
 			        binds_prefix(argv[0]);
 			if (bound) [[unlikely]] {
-				(void)_state.begin_prefix();
+				_state.begin_prefix(/*declares=*/true);
 				refused = !bind_prefix(assignments);
 			} else {
 				refused = !apply_prefix(assignments, persists);
@@ -10375,7 +10376,7 @@ int tree_walking_executor::run_pipeline_stage(const tree& t, node_index stage) {
 		// execution environment" true in the parent.
 		if (function != nullptr && !assignments.empty() &&
 		    _state.current_emulation().shell == emulation::bash) {
-			(void)_state.begin_prefix();
+			_state.begin_prefix();
 			if (!bind_prefix(assignments))
 				return assignment_error();
 			_function_has_prefix = true;
@@ -10606,6 +10607,8 @@ int tree_walking_executor::run_pipeline_without_fork(const tree& t, node_index n
 	// search does not find (#437), asked per stage below.
 	const bool handler = search_runs_shell_code(true);
 	const node& self = t[n];
+	if (_state.reads_own_pid(t.text_of(self))) [[unlikely]]
+		return kLaneRefused;
 	const uint32_t count = self.children_count;
 	for (uint32_t i = 0; i < count; ++i)
 		if (!stage_fits_lane(t, t.child_of(self, i), i, count))
@@ -12828,14 +12831,15 @@ substitution_result tree_walking_executor::capture(std::string_view code,
 	// shell code and the builtins the layer can undo needs no process (#331
 	// phase 3).
 	bool done = false;
-	{
+	const bool own_process = _state.reads_own_pid(code);
+	if (!own_process) {
 		// Its pipeline or spawned command writes this capture's pipe, not the
 		// layer's string: a layer around it does not fork out from in there.
 		++_lazy_off;
 		done = capture_without_fork(inner, out);
 		--_lazy_off;
 	}
-	if (done || capture_in_layer(inner, code, out))
+	if (done || (!own_process && capture_in_layer(inner, code, out)))
 		return interrupted_at_the_keyboard() ? substitution_result::interrupted
 		                                     : substitution_result::ok;
 	// Inside a layered `$( )` this one forks on its own (#331 phase 4): its

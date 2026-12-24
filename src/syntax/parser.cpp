@@ -251,6 +251,9 @@ public:
 		_amp_redirects = (grammar & alias_source::amp_redirects) != 0;
 		_posix_declarations = (grammar & alias_source::posix_declarations_take_lists) != 0;
 		_brace_words = _close_braces && _zsh_grammar;
+		// Of the presets that take `export a=(1)`, bash is the one without
+		// zsh's grammar.
+		_bash_grammar = _posix_declarations && !_zsh_grammar;
 		_lexer.allow_word_groups(_word_groups);
 		_ksh_groups = (grammar & alias_source::ksh_groups_in_words) != 0;
 		_lexer.allow_ksh_groups(_ksh_groups);
@@ -1458,6 +1461,64 @@ private:
 		if (_lexer.incomplete())
 			mark_incomplete();
 		return true;
+	}
+
+	// bash reads `h[a b]=x` and, in a list, `([a b]=x)` as one word: a `[`
+	// after the name of an assignment, or at the start of an element, takes
+	// all that comes before its `]`, blanks and newlines too. The lexer cut the
+	// word at the first of them; it is put together again here. As
+	// relex_current: only the last token drawn, and only from the input. A
+	// command's word is left alone when no `=` follows the `]`; an element with
+	// no `]` at all is unterminated.
+	[[gnu::noinline]] void widen_subscript(bool element) noexcept {
+		const std::string_view text = text_of_token(_index);
+		size_t open = 0;
+		if (!element) {
+			if (text.empty() || !lesh::string_utils::is_valid_var_name_first_char(
+			                        static_cast<unsigned char>(text[0])))
+				return;
+			for (open = 1; open < text.size() && lesh::string_utils::is_valid_var_name_non_first_char(
+			                                         static_cast<unsigned char>(text[open]));)
+				++open;
+			if (open == text.size() || text[open] != '[') [[likely]]
+				return;
+		}
+		if (subscript_end(text, static_cast<uint32_t>(open), false) != open)
+			return;
+		token t = peek();
+		if (!_alias_stack.empty() || _index + 1 != _tree.token_count() ||
+		    t.offset >= _lexer.source().size())
+			return;
+		const std::string_view source = _lexer.source();
+		const auto from = static_cast<uint32_t>(t.offset + open);
+		const uint32_t close = subscript_end(source, from, false);
+		if (close == from) {
+			if (element) {
+				t.error = token_error::unterminated_group;
+				_tree.set_token(_index, t);
+				mark_incomplete();
+			}
+			return;
+		}
+		uint32_t end = close;
+		uint8_t flags = 0;
+		const std::string_view rest = source.substr(close);
+		const bool assigns = rest.starts_with('=') || rest.starts_with("+=");
+		if (!assigns && !element)
+			return;
+		_lexer.seek(close);
+		if (assigns || (!rest.empty() && std::string_view{" \t\n();&|<>#"}.find(rest[0]) ==
+		                                     std::string_view::npos)) {
+			const token tail = _lexer.next(lex_mode::command);
+			end = tail.end_offset();
+			flags = tail.flags;
+			t.error = tail.error;
+			if (_lexer.incomplete())
+				mark_incomplete();
+		}
+		t.length = end - t.offset;
+		t.flags = static_cast<uint8_t>((t.flags | flags) & ~(flag_literal | flag_open_bracket));
+		_tree.set_token(_index, t);
 	}
 
 	node_index parse_brace_group() noexcept {
@@ -2722,6 +2783,8 @@ private:
 			}
 
 			if (t.kind == token_kind::word) {
+				if (_bash_grammar && !seen_command_name) [[unlikely]]
+					widen_subscript(/*element=*/false);
 				// POSIX substitutes an alias for the COMMAND WORD, which is the first
 				// word that is not an assignment: `alias s=sh; a=A s -c ...` runs sh, and
 				// `alias e=echo; >/dev/null e x` runs echo. The word that opened the
@@ -3318,8 +3381,11 @@ private:
 				continue;
 			}
 			if (k == token_kind::word) {
-				if (text_of_token(_index).starts_with('[')) [[unlikely]]
+				if (text_of_token(_index).starts_with('[')) [[unlikely]] {
 					bracket = extended_bracket;
+					if (_bash_grammar)
+						widen_subscript(/*element=*/true);
+				}
 				_scratch.push(word_node(advance(), node_kind::word));
 				continue;
 			}
@@ -3381,6 +3447,7 @@ private:
 	bool _zsh_grammar = false;
 	bool _amp_redirects = false;
 	bool _posix_declarations = false;
+	bool _bash_grammar = false;
 	bool _process_subs = false;  // `<(...)` and `>(...)` (#400)
 	bool _equals_subs = false;   // zsh's `=(...)`
 	// zsh's `{` and `}` inside words: _close_braces in its grammar. See
