@@ -8336,14 +8336,16 @@ std::string_view expander::expand_to_value(std::string_view text,
 [[gnu::cold, gnu::noinline]] void expander::settle_arguments_operator(
 	std::string_view name, param_op& op, bool& colon, expand_context ctx) noexcept {
 	const bool bash = _options.on(zsh_opt::opt::basharrays);
-	if (bash && _params.positional_count() == 0) {
+	if (_params.positional_count() == 0) {
+		if (!bash)
+			return;  // set and empty: `"${@-x}"` is one empty field
 		if (op == param_op::use_alternate)
 			op = param_op::none;
 		colon = true;
 		return;
 	}
 	// A colon operator takes `$@` for unset only without arguments in zsh.
-	if (!bash && _options.on(zsh_opt::opt::zshdiagnostics) && _params.positional_count() != 0 &&
+	if (!bash && _options.on(zsh_opt::opt::zshdiagnostics) &&
 	    (name == "@" || !ctx.double_quoted))
 		colon = false;
 	std::string_view value;

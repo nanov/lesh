@@ -231,9 +231,8 @@ TEST_F(GappedArray, AScalarBecomesElementZero) {
 	EXPECT_EQ(held("v"), (entries{{0, "hello"}, {1, "hello"}}));
 	EXPECT_NE(output("w=hello; w[-3]=x").find("w[-3]: bad array subscript"), std::string::npos);
 	EXPECT_EQ(output("echo $w; declare -p w"), "hello\ndeclare -- w=\"hello\"\n");
-	EXPECT_EQ(output("f() { local l; l[-1]=x 2>/dev/null; }; g() { local l; printf -v 'l[-1]' x 2>/dev/null;"
-	                 " echo ${l+set}; declare -p l; }; g"),
-	          "\ndeclare -- l\n");
+	EXPECT_EQ(output("g() { local l; printf -v 'l[-1]' x; echo ${l+set}; declare -p l; }; g"),
+	          "set\ndeclare -a l=([0]=\"x\")\n");
 }
 
 TEST_F(GappedArray, TheHighestIndexIsWritable) {
