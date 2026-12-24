@@ -143,6 +143,9 @@ public:
 	static void words_before(const syntax::tree& t, const syntax::cursor_facts& at,
 	                         word_list& into);
 
+	// All the words of `command`, by the same rule (#461).
+	static void words_of(const syntax::tree& t, const syntax::node& command, word_list& into);
+
 	// THE SAME QUESTION WITH THE ALIASES SUBSTITUTED (#456), by the parser and so
 	// by the shell's own rules: chains, an alias that names itself, one that ends
 	// in a blank, a global one, one with several commands in it. What is parsed is

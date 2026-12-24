@@ -292,48 +292,56 @@ constexpr wrapper_row kWrappers[] = {
 	{"timeout", "sk", false},
 };
 
+[[nodiscard]] const wrapper_row* wrapper_named(std::string_view command) noexcept {
+	for (const wrapper_row& one : kWrappers)
+		if (one.name == command)
+			return &one;
+	return nullptr;
+}
+
+// The command inside `words`, which `row`'s begins; 0 for none among them.
+// `value` is whether the word after them is an option's.
+std::size_t inner_command(const wrapper_row& row, std::span<const std::string_view> words,
+                          bool& value) noexcept {
+	value = false;
+	// `timeout 5 cmd`: its first operand is the duration.
+	bool duration = row.name == "timeout";
+	for (std::size_t i = 1; i < words.size(); ++i) {
+		const std::string_view w = words[i];
+		if (value) {
+			value = false;
+			continue;
+		}
+		if (w == "--")
+			return i + 1;
+		if (is_option(w)) {
+			// `-u root`: the value is the next word unless it was joined.
+			if (w.size() == 2 && w[1] != '-'
+			    && row.value_options.find(w[1]) != std::string_view::npos)
+				value = true;
+			continue;
+		}
+		if (row.assignments && w.find('=') != std::string_view::npos)
+			continue;
+		if (duration) {
+			duration = false;
+			continue;
+		}
+		return i;
+	}
+	return 0;
+}
+
 class wrapper_provider final : public completion_provider {
 public:
 	bool complete(const provider_request& request, provider_sink& sink) const override {
-		const std::string_view command = request.command();
-		const wrapper_row* row = nullptr;
-		for (const wrapper_row& one : kWrappers)
-			if (one.name == command)
-				row = &one;
+		const wrapper_row* const row = wrapper_named(request.command());
 		if (row == nullptr)
 			return false;
-		std::size_t inner = 0;
-		bool skip_value = false;
-		// `timeout 5 cmd`: its first operand is the duration.
-		bool duration = command == "timeout";
-		for (std::size_t i = 1; i < request.current; ++i) {
-			const std::string_view w = request.words[i];
-			if (skip_value) {
-				skip_value = false;
-				continue;
-			}
-			if (w == "--") {
-				inner = i + 1;
-				break;
-			}
-			if (is_option(w)) {
-				// `-u root`: the value is the next word unless it was joined.
-				if (w.size() == 2 && w[1] != '-'
-				    && row->value_options.find(w[1]) != std::string_view::npos)
-					skip_value = true;
-				continue;
-			}
-			if (row->assignments && w.find('=') != std::string_view::npos)
-				continue;
-			if (duration) {
-				duration = false;
-				continue;
-			}
-			inner = i;
-			break;
-		}
-		if (inner == 0 || inner > request.current) {
-			if (skip_value || is_option(request.prefix))
+		bool value = false;
+		const std::size_t inner = inner_command(*row, request.words.first(request.current), value);
+		if (inner == 0) {
+			if (value || is_option(request.prefix))
 				return false;
 			sink.commands();
 			return true;
@@ -873,6 +881,13 @@ void offer_sources(spec::sources from, const provider_request& request, provider
 		for (const tl::small_string& one : names)
 			sink.add(one, pager_kind::word, "remote", pager_origin::branch);
 	}
+}
+
+std::size_t wrapped_command(std::span<const std::string_view> words) noexcept {
+	const wrapper_row* const row = words.empty() ? nullptr : wrapper_named(words[0]);
+	bool value = false;
+	const std::size_t inner = row == nullptr ? 0 : inner_command(*row, words, value);
+	return inner < words.size() ? inner : 0;
 }
 
 void register_core_providers(provider_registry& into) {

@@ -469,6 +469,12 @@ public:
 	std::uint64_t own_since(std::uint64_t from,
 	                        tl::function_ref<void(const history_cursor::item&)> fn) const override;
 
+	// The runs `mark` does not cover (#461): this session's rows, repeats of one
+	// command among them; the log's frames since; and, when the log was read anew
+	// - a vacuum has moved what it held into the mapping - whatever of the others'
+	// is newer than the newest one covered.
+	[[nodiscard]] tl::unique<history_cursor> open_uses(uses_mark& mark) const override;
+
 	// --- What the session and #194 ask -------------------------------------
 
 	// Low 64 bits of this session's uuidv7 (ADR-0010 §Tier 1). It exists for the
@@ -586,6 +592,7 @@ private:
 	struct walker;
 	class pinned_view;
 	class held_cursor;
+	class uses_cursor;
 	class seen_commands;
 
 	// Freezes the current state into a new view and makes it the current one.

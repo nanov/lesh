@@ -9,6 +9,7 @@
 //   lesh_completion_bench list <dir> <prefix> <n> uncached|cached
 //   lesh_completion_bench line <line> <n> uncached|cached   with the registry (#308)
 //   lesh_completion_bench fish [dir]                         every fish file found, or in dir
+//   lesh_completion_bench usage <lines>                      a history that long, counted (#461)
 //   lesh_completion_bench fishcache <cache> <dir> [cmd...]   first Tab with the spec cache (#407)
 //
 // The three single-case forms run one case `n` times and nothing else, so
@@ -22,6 +23,7 @@
 #include "ui/editor_host.h"
 #include "ui/shell_knowledge.h"
 #include "ui/spec_cache.h"
+#include "ui/usage.h"
 #include "spec/spec_image.h"
 
 #include <algorithm>
@@ -38,6 +40,9 @@
 #include <vector>
 
 #include <fcntl.h>
+#ifdef __APPLE__
+#include <malloc/malloc.h>
+#endif
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -484,6 +489,111 @@ int fish_cache(const char* cache_dir, const char* directory, int argc, char** ar
 
 } // namespace
 
+std::size_t heap_in_use() {
+#ifdef __APPLE__
+	return ::mstats().bytes_used;
+#else
+	return 0;
+#endif
+}
+
+// A made-up history of `count` different lines over 60 directories, counted the
+// way the session does it: the first slice, then the steps. Then what an opening
+// and its ranking add to a Tab.
+int usage(std::size_t count) {
+	struct made_up final : lesh::ui::history_source {
+		std::vector<std::string> lines;
+		std::vector<std::string> places;
+		void for_each_newest_first(lesh::tl::function_ref<bool(std::string_view)>) const override {}
+		struct cursor final : lesh::ui::history_cursor {
+			const made_up* over = nullptr;
+			std::size_t at = 0;
+			bool next(std::string_view&) override { return false; }
+			bool next_item(item& entry) override {
+				if (at == over->lines.size())
+					return false;
+				entry = {over->lines[at], over->places[at * 7 % over->places.size()], false,
+				         1'700'000'000 + at * 60, 0, -1};
+				++at;
+				return true;
+			}
+		};
+		lesh::tl::unique<lesh::ui::history_cursor> open_cursor() const override {
+			lesh::tl::unique<cursor> made = lesh::tl::make_unique<cursor>();
+			made->over = this;
+			return made;
+		}
+	} history;
+	for (int i = 0; i < 60; ++i)
+		history.places.push_back("/Users/somebody/projects/thing" + std::to_string(i));
+	static constexpr const char* kShapes[] = {
+		"git commit -m 'the change number %zu'", "git checkout feature-%zu",
+		"vim src/module/file%zu.cpp", "cd ../thing%zu && ls -la",
+		"docker compose -f ops/%zu.yml up -d", "grep -rn needle%zu src | head -20 | sort -u",
+		"FOO=%zu sudo systemctl restart nginx", "for f in *.%zu; do echo $(basename $f) >> out; done",
+		"./tool%zu --verbose --output=x", "curl -sS https://example.com/%zu | jq .data",
+	};
+	for (std::size_t i = 0; i < count; ++i) {
+		char line[160];
+		std::snprintf(line, sizeof line, kShapes[i % std::size(kShapes)], i);
+		history.lines.emplace_back(line);
+	}
+
+	lesh::ui::completion_usage usage;
+	usage.attach(&history, nullptr);
+	const std::size_t before = heap_in_use();
+	std::int64_t start = now_ns();
+	usage.begin("", false, history.places[0], nullptr);
+	const std::int64_t first = now_ns() - start;
+	std::int64_t total = first;
+	std::vector<std::int64_t> steps;
+	while (usage.working()) {
+		start = now_ns();
+		usage.step(nullptr);
+		steps.push_back(now_ns() - start);
+		total += steps.back();
+	}
+	std::sort(steps.begin(), steps.end());
+	const auto size = usage.size();
+	std::printf("%zu lines: %.1f ms in all, the first slice %.2f ms, a step %.0f us (longest %.0f)\n",
+	            count, total / 1e6, first / 1e6, steps.empty() ? 0.0 : steps[steps.size() / 2] / 1e3,
+	            steps.empty() ? 0.0 : steps.back() / 1e3);
+	std::printf("  %zu names and first words, %zu tallies, %.1f MiB of heap\n", size.subjects,
+	            size.tallies, static_cast<double>(heap_in_use() - before) / (1024.0 * 1024.0));
+
+	// A letter in the open list, and a Backspace past what it was gathered for.
+	for (const bool ranked : {false, true}) {
+		runner r{true, true};
+		if (ranked)
+			r.completer->set_usage(&usage);
+		lesh::ui::completion_refilter rows;
+		completion_result answer;
+		completion_query query{"g", 1};
+		query.popup = query.automatic = query.follows = true;
+		r.completer->complete(query, answer);
+		completion_query longer = query;
+		longer.buffer = "gi";
+		longer.cursor = 2;
+		const double letter =
+			ns_per(20000, [&] { (void)r.completer->refilter(longer, answer, rows); });
+		query.held = query.open = true;
+		const double wider = ns_per(2000, [&] { r.completer->complete(query, answer); });
+		std::printf("  a key in the open list, %s: a letter %.2f us, a Backspace %.1f us\n",
+		            ranked ? "ranked" : "plain", letter / 1e3, wider / 1e3);
+	}
+	for (const char* line : {"g", "git c", "git "}) {
+		runner r{true, true};
+		r.complete(line);
+		const double plain = ns_per(2000, [&] { r.complete(line); });
+		r.completer->set_usage(&usage);
+		// Each of these is a new opening: what a key in an open list never pays.
+		const double ranked = ns_per(2000, [&] { r.complete(line); });
+		std::printf("  Tab after '%s': %.1f us, ranked %.1f us (%zu candidates)\n", line, plain / 1e3,
+		            ranked / 1e3, r.result.candidates.size());
+	}
+	return 0;
+}
+
 int main(int argc, char** argv) {
 	if (argc == 1)
 		return all();
@@ -521,6 +631,8 @@ int main(int argc, char** argv) {
 		report("Tab with the registry", cached, ns, r, n);
 		return 0;
 	}
+	if (mode == "usage" && argc == 3)
+		return usage(std::strtoull(argv[2], nullptr, 10));
 	if (mode == "fish")
 		return fish(argc > 2 ? argv[2] : nullptr);
 	if (mode == "fishcache" && argc >= 4)

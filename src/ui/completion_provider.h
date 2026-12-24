@@ -169,6 +169,15 @@ public:
 	// asks git's provider. Files when nothing answers.
 	virtual void delegate(const provider_request& request, std::size_t from) = 0;
 
+	// `command`'s `node` may take a subcommand where the word stands (#461), which
+	// is where the ones used most are listed first. For a spec to say.
+	virtual void subcommands_of(std::string_view command, const spec::command_spec& spec,
+	                            spec::index node) {
+		(void)command;
+		(void)spec;
+		(void)node;
+	}
+
 	// The editor's registry, for the widget and keymap names; null without one.
 	[[nodiscard]] virtual lesh_registry* editor_registry() const noexcept = 0;
 
@@ -270,6 +279,11 @@ private:
 	lesh_registry* _editor = nullptr;
 	std::size_t _lookups = 0;
 };
+
+// Where the command begins that `words` run through another (`sudo -u root git
+// ...`), as an index into them; 0 when `words[0]` is no such command or names
+// none yet.
+[[nodiscard]] std::size_t wrapped_command(std::span<const std::string_view> words) noexcept;
 
 // The shipped core (completion_core.cpp): registers every hand-written
 // provider into `into`.

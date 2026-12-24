@@ -183,6 +183,24 @@ public:
 		(void)fn;
 		return from;
 	}
+
+	// WHAT COUNTING THE USES ASKS (#461): every run there is a record of, repeats
+	// too, in any order, except the ones `mark` covers already; `mark` then covers
+	// these as well. Null when there is nothing new. A line that starts with a
+	// space is not one: it was never to be remembered.
+	struct uses_mark {
+		bool begun = false;
+		std::uint64_t own = 0;     // this session's runs below it
+		std::uint64_t log = 0;     // which log the others' were read from
+		std::uint64_t logged = 0;  // and how many of its entries
+		std::uint64_t when = 0;    // the newest of the others', for the next log
+	};
+	// THE DEFAULT reads the history once and nothing after it.
+	[[nodiscard]] virtual tl::unique<history_cursor> open_uses(uses_mark& mark) const {
+		if (std::exchange(mark.begun, true))
+			return nullptr;
+		return open_cursor();
+	}
 };
 
 // A history that is a vector, which is what a test has and what F-17 wants.

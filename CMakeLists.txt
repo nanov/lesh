@@ -796,6 +796,8 @@ add_library(lesh_ui STATIC
 	src/ui/consoles.h
 	src/ui/editor_host.cpp
 	src/ui/editor_host.h
+	src/ui/usage.cpp
+	src/ui/usage.h
 	src/ui/history_picker.cpp
 	src/ui/history_picker.h
 	src/ui/history_search.cpp
@@ -1052,6 +1054,7 @@ add_executable(lesh_tests
 	tests/unit/leshper_auto_popup_tests.cpp
 	tests/unit/ui_auto_popup_tests.cpp
 	tests/unit/ui_popup_refilter_tests.cpp
+	tests/unit/ui_usage_tests.cpp
 	tests/unit/leshper_hyperlink_tests.cpp
 	tests/unit/leshper_row_template_tests.cpp
 	tests/unit/leshnici_builtins_tests.cpp

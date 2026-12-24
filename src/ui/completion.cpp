@@ -1,6 +1,7 @@
 #include "ui/completion.h"
 
 #include "ui/directory_cache.h"
+#include "ui/usage.h"
 #include "leshper/abi.h"
 #include "syntax/cursor.h"
 #include "syntax/lexer.h"
@@ -760,6 +761,7 @@ public:
 		_want_files = held.want_files;
 		_want_directories = held.want_directories;
 		_want_commands = held.want_commands;
+		_subcommands = held.subcommands;
 		narrow(held.narrowed_by);
 		_into.source = held.tier;
 	}
@@ -769,8 +771,28 @@ public:
 		held.want_files = _want_files;
 		held.want_directories = _want_directories;
 		held.want_commands = _want_commands;
+		held.subcommands = _subcommands;
 		held.narrowed_by = _narrowed_by;
 		held.tier = _into.source;
+	}
+
+	// What the answer is ranked by (#461). A function of the user's has an order
+	// of its own, or none; either way its rows stay where they are.
+	[[nodiscard]] completion_usage::by ranked_by() const noexcept {
+		if (_depends_on_word)
+			return completion_usage::by::nothing;
+		if (_want_directories && !_want_files)
+			return completion_usage::by::directories;
+		return _want_commands ? completion_usage::by::commands
+		       : _subcommands ? completion_usage::by::subcommands
+		                      : completion_usage::by::nothing;
+	}
+	void subcommands_of(std::string_view command, const spec::command_spec& spec,
+	                    spec::index node) override {
+		if (_owner._usage == nullptr)
+			return;
+		_subcommands = true;
+		_owner._usage->subcommands_of(command, spec, node);
 	}
 
 	void emit(const shell_completer::gather_pass& pass) {
@@ -917,6 +939,7 @@ private:
 	bool _want_files = false;
 	bool _want_directories = false;
 	bool _want_commands = false;
+	bool _subcommands = false;
 	std::uint8_t _depth = 0;
 };
 
@@ -1132,6 +1155,13 @@ void shell_completer::complete(const completion_query& query, completion_result&
 	// pay nothing: not the sink, not the word split.
 	std::optional<completer_sink> sink;
 	bool answered = false;
+	if (_usage != nullptr) {
+		std::string_view here;
+		if (_knowledge != nullptr)
+			(void)_knowledge->variable("PWD", here);
+		_usage->begin(query.buffer.substr(0, word.from - word.directory.size()), query.open, here,
+		              _knowledge != nullptr ? _knowledge->aliases() : nullptr);
+	}
 	if (_providers != nullptr && found.source == completion_source::path && !found.redirect_target) {
 		sink.emplace(*this, found, into);
 		if (recalled)
@@ -1181,6 +1211,8 @@ void shell_completer::complete(const completion_query& query, completion_result&
 	}
 
 	tidy(into.candidates, settings);
+	if (_usage != nullptr)
+		rank_by_use(found, answered ? &*sink : nullptr, settings.groups, into.candidates);
 
 	// WHERE EACH NAME MATCHED (#381), for the popup alone: the stage that found
 	// the set, run once more per candidate after the sort, so the spans index
@@ -1202,6 +1234,33 @@ void shell_completer::complete(const completion_query& query, completion_result&
 	}
 	if (query.follows)
 		hold(query, word, pass.match, answered, sink ? &*sink : nullptr, into.replace_from);
+}
+
+// THE ROWS USED MOST GO TO THE TOP (#461), a few of them. One pass found them
+// all, so a name that merely contains what was typed never passes one that
+// starts with it.
+void shell_completer::rank_by_use(const token_under_cursor& found, const completer_sink* sink,
+                                  bool groups, tl::vector<candidate>& candidates) const {
+	using by = completion_usage::by;
+	const by what = found.source == completion_source::command ? by::commands
+	                : sink != nullptr                          ? sink->ranked_by()
+	                                                           : by::nothing;
+	if (what == by::directories) {
+		tl::small_string where;
+		_usage->clear_directories();
+		link_directory_of(found.directory, where);
+		_usage->directories_in(where);
+		for (std::size_t i = 0; i + 1 < _cdpath_bounds.size(); i += 2) {
+			const std::string_view base{_cdpath.data() + _cdpath_bounds[i], _cdpath_bounds[i + 1]};
+			tl::small_string from;
+			if (!directory_to_read(found.directory, base, from))
+				continue;
+			// A relative one is the current directory's.
+			link_directory_of(from, where);
+			_usage->directories_in(where);
+		}
+	}
+	_usage->rank(what, candidates, groups);
 }
 
 void shell_completer::hold(const completion_query& query, const token_under_cursor& word,
@@ -1226,7 +1285,7 @@ void shell_completer::hold(const completion_query& query, const token_under_curs
 	held.dirs_first = settings.dirs_first;
 	held.answered = answered;
 	held.depends_on_word = false;
-	held.want_files = held.want_directories = held.want_commands = false;
+	held.want_files = held.want_directories = held.want_commands = held.subcommands = false;
 	held.narrowed_by = 0;
 	held.tier = provider_source::none;
 	if (sink != nullptr)

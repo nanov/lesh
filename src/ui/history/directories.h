@@ -175,6 +175,13 @@ public:
 	void query(const directory_query& question,
 	           tl::function_ref<bool(std::string_view path, double score)> fn);
 
+	// Every directory in the table as it is now, in no order (#461).
+	void for_each(tl::function_ref<void(std::string_view path, double rank,
+	                                    std::uint64_t last_accessed)> fn) const {
+		for (const entry_t& one : _entries)
+			fn(one.path, one.rank, one.last_accessed);
+	}
+
 	// `z`'s question: the best match other than `exclude` (the current
 	// directory), copied into `out`.
 	jump_outcome best(const directory_query& question, std::string_view exclude,

@@ -1473,6 +1473,81 @@ std::uint64_t store::own_since(std::uint64_t from,
 	return end < from ? from : end;
 }
 
+class store::uses_cursor final : public history_cursor {
+public:
+	uses_cursor(const store& owner, const uses_mark& from, const uses_mark& to, bool same_log)
+		: _owner(owner), _taken(owner, owner._view), _row(from.own), _row_end(to.own),
+		  _logged(same_log ? from.logged : 0), _all(!from.begun), _same_log(same_log),
+		  _newer_than(from.when) {}
+
+	bool next(std::string_view& entry) override {
+		item one;
+		if (!next_item(one))
+			return false;
+		entry = one.text;
+		return true;
+	}
+
+	bool next_item(item& entry) override {
+		const view& over = _taken.get();
+		while (_row < _row_end) {
+			const own_row& one = _owner._rows[_row++];
+			if (one.mode == persist_mode::ephemeral || one.born > over.generation)
+				continue;
+			entry = {one.cmd, one.cwd, true, one.when, one.exit_code, one.duration_ms};
+			return true;
+		}
+		while (_logged < over.logged_end) {
+			const log_tier::row& one = over.logged->rows[_logged++];
+			if (!_same_log && !_all && one.when <= _newer_than)
+				continue;
+			entry = {one.cmd, one.cwd, false, one.when, one.exit_code, one.duration_ms};
+			return true;
+		}
+		if (_same_log || over.blob == nullptr)
+			return false;
+		const record_range records = over.blob->blob.records();
+		while (_record < records.size()) {
+			const record one = records[_record++];
+			if (!_all && one.when <= _newer_than)
+				return false;  // newest first: the rest are covered
+			if (one.session_id == _owner._session_id)
+				continue;  // a row of ours, counted above
+			entry = {as_text(one.cmd), as_text(one.cwd), false, one.when, one.exit_code, one.duration_ms};
+			return true;
+		}
+		return false;
+	}
+
+private:
+	const store& _owner;
+	pinned_view _taken;
+	std::uint64_t _row;
+	std::uint64_t _row_end;
+	std::uint64_t _logged;
+	std::size_t _record = 0;
+	bool _all;
+	bool _same_log;
+	std::uint64_t _newer_than;
+};
+
+tl::unique<history_cursor> store::open_uses(uses_mark& mark) const {
+	const uses_mark from = mark;
+	const bool same_log = from.begun && from.log == _log_rereads;
+	mark.begun = true;
+	mark.own = std::max(from.own, revision_now().own);
+	mark.log = _log_rereads;
+	mark.logged = _view.logged_end;
+	for (std::size_t i = same_log ? from.logged : 0; i < _view.logged_end; ++i)
+		mark.when = std::max(mark.when, _view.logged->rows[i].when);
+	if (!same_log && _view.blob != nullptr)
+		if (const record_range records = _view.blob->blob.records(); records.size() != 0)
+			mark.when = std::max(mark.when, records[0].when);
+	if (same_log && mark.own == from.own && mark.logged == from.logged)
+		return nullptr;
+	return tl::make_unique<uses_cursor>(*this, from, mark, same_log);
+}
+
 // ---------------------------------------------------------------------------
 // The clock, for tests only (#196)
 // ---------------------------------------------------------------------------

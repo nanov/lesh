@@ -138,6 +138,7 @@ bool editor_host::carry_out(const leshper::want_completion& what,
 	query.automatic = what.automatic;
 	query.follows = what.follows;
 	query.held = what.held;
+	query.open = what.open;
 	_completion->complete(query, _answer);
 	answer.serial = ++_answer_serial;
 	if (what.follows) {

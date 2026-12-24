@@ -385,6 +385,17 @@ load: no Lua runs and no variable is looked up while completing.
 | `popup` | a table, below | | The popup's look. A call changes only the fields it names. |
 | `enter` | `"moved"`, `"accept"`, `"line"` | `"moved"` | Only for `menu = "popup"`. What Enter does. `moved` inserts the highlighted row only after you moved the highlight, and otherwise runs the line. `accept` inserts the highlighted row if there is one, and otherwise runs the line. `line` always closes the popup and runs the line as typed. |
 
+**What you use most comes first** (#461). Up to five candidates you have used
+move to the top, and the others keep their order. `cd pr` starts with the
+directories you visit most, and a visit to `projects/lesh` counts for `projects`
+too. `gi` starts with the commands you run most, `git c` with the subcommands of
+`git`. Recent use counts more, and so does use in the current directory. An alias
+counts for its own name and for the command it stands for. A command that was not
+found does not count. With `groups` on, a row moves to the top of its own group.
+The rows of a Lua function stay in place, and an open list keeps its order while
+you type. In a new shell with more than about 4000 history entries, the first
+command list still has the plain order: lesh counts the rest after it is drawn.
+
 **The popup** (`lesh.complete{ popup = { ... } }`, #381). Its layout is
 configuration, as in blink.cmp and nvim-cmp:
 

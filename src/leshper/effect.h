@@ -197,12 +197,15 @@ struct want_completion {
 	// The popup will filter the answer (#457): every automatic question, and the
 	// one of a Tab that opens the popup nobody has moved into.
 	bool follows = false;
+	// A list of completions is on the screen (#461): an answer for the same word
+	// keeps the order the last one had.
+	bool open = false;
 
 	friend bool operator==(const want_completion& a, const want_completion& b) noexcept {
 		return a.computed_against == b.computed_against && a.buffer == b.buffer
 		       && a.length == b.length && a.cursor == b.cursor && a.settings == b.settings
 		       && a.popup == b.popup && a.automatic == b.automatic && a.held == b.held
-		       && a.follows == b.follows;
+		       && a.follows == b.follows && a.open == b.open;
 	}
 };
 

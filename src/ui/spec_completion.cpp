@@ -98,6 +98,8 @@ bool complete_from_spec(const spec::command_spec& whole, const provider_request&
 	}
 	const spec::node& here = spec.at(at.node);
 	if (at.subcommand)
+		sink.subcommands_of(request.command(), spec, at.node);
+	if (at.subcommand)
 		for (spec::index c = here.first_child; c < here.first_child + here.child_count; ++c)
 			if ((spec.at(c).flags & spec::node_hidden) == 0)
 				sink.add(spec.view(spec.at(c).name), pager_kind::word, spec.view(spec.at(c).description));

@@ -2349,6 +2349,7 @@ int32_t lesh_complete(lesh_editor* editor, size_t* count_out) {
 	asked.automatic = editor->automatic && !editor->by_key;
 	asked.follows = editor->automatic;
 	asked.held = editor->automatic && editor->registry->popup_from_held;
+	asked.open = editor->target != nullptr && editor->target->pager.open;
 	asked.popup = editor->automatic ? true
 	              : editor->target != nullptr && editor->target->pager.forced_menu != 0
 	                  ? editor->target->pager.forced_menu - 1

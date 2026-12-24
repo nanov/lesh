@@ -147,6 +147,11 @@ void line_context::words_before(const tree& t, const cursor_facts& at, word_list
 	              [&](std::string_view word) { into.push(word); });
 }
 
+void line_context::words_of(const tree& t, const node& command, word_list& into) {
+	into.clear();
+	for_each_word(t, command, syntax::no_token, [&](std::string_view word) { into.push(word); });
+}
+
 std::string_view line_context::typed_command(const tree& t, const cursor_facts& at) noexcept {
 	if (at.command == syntax::no_node)
 		return {};

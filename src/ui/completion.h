@@ -71,6 +71,7 @@
 namespace lesh::ui {
 
 class completer_sink;
+class completion_usage;
 class directory_cache;
 
 // ---------------------------------------------------------------------------
@@ -167,6 +168,8 @@ struct completion_query {
 	bool held = false;
 	// The popup will filter the answer: keep what it was gathered for.
 	bool follows = false;
+	// The list of the answer before is still on the screen (#461).
+	bool open = false;
 };
 
 // THE HELD ANSWER, FOR THE WORD AS IT IS NOW (#457): what `completer::refilter`
@@ -354,6 +357,9 @@ public:
 	// its own from the first question on.
 	void set_lines(line_context* lines) noexcept { _lines = lines; }
 
+	// WHAT IS USED MOST (#461), borrowed; null, and nothing is moved.
+	void set_usage(completion_usage* usage) noexcept { _usage = usage; }
+
 private:
 	friend class completer_sink;
 	// What one pass over the sources asks: the name test, and whether the
@@ -394,6 +400,7 @@ private:
 	directory_cache* _cache = nullptr;
 	provider_registry* _providers = nullptr;
 	line_context* _lines = nullptr;
+	completion_usage* _usage = nullptr;
 	mutable tl::unique<line_context> _own_lines;
 	[[nodiscard]] line_context& lines() const;
 
@@ -444,6 +451,7 @@ private:
 		bool want_files = false;
 		bool want_directories = false;
 		bool want_commands = false;
+		bool subcommands = false;
 		std::size_t narrowed_by = 0;
 		provider_source tier = provider_source::none;
 	};
@@ -451,6 +459,8 @@ private:
 	void hold(const completion_query& query, const token_under_cursor& word,
 	          const name_matcher& match, bool answered, const completer_sink* sink,
 	          std::size_t replace_from) const;
+	void rank_by_use(const token_under_cursor& found, const completer_sink* sink, bool groups,
+	                 tl::vector<candidate>& candidates) const;
 	// Whether the held answer still speaks for `query`'s word, by everything but
 	// the letters: the rest of the line, the settings, and the providers. `found`
 	// is what stands under the cursor then.

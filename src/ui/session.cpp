@@ -25,6 +25,7 @@
 #include "ui/reactors.h"
 #include "ui/shell_side.h"
 #include "ui/shell_state_knowledge.h"
+#include "ui/usage.h"
 #include "ui/tty.h"
 #include "runtime/builtins.h"
 #include "runtime/diagnostic.h"
@@ -723,6 +724,9 @@ private:
 	// and `_executing` above is what says so out loud if that ever stops being
 	// true.
 	shell_completer _completer;
+	// What is used most, for the order it lists things in (#461). Empty until the
+	// first completion.
+	completion_usage _usage;
 
 	// THE ONE DOOR THE EDITOR HAS (#168 Phase B, `leshper/host.h`).
 	//
@@ -992,6 +996,10 @@ session::session(runtime::shell_state& state, tl::buffer_pool& pool,
 	// THE PROVIDER REGISTRY (#308): an argument's Tab asks it first.
 	_completer.set_providers(&_completion_providers);
 	_completer.set_lines(&_lines);
+	_completer.set_usage(&_usage);
+	_usage.attach(providers.history, providers.directories);
+	_usage.on_work([](void* self) noexcept { static_cast<session*>(self)->_loop.owe_idle_work(); },
+	               this);
 	// Its reactor is there once somebody subscribes (#455); nobody does yet.
 	_lines.attach(&context.actions());
 	_completion_providers.set_editor_registry(&context.actions());
@@ -1292,6 +1300,11 @@ bool session::idle_step(void* self) {
 	// The history first, and alone in its step: see `apply_history_settings`.
 	if (me._history_open_owed) {
 		me.open_history();
+		return false;
+	}
+	// The history a completion wants counted (#461).
+	if (me._usage.working()) {
+		me._usage.step(me._knowledge.aliases());
 		return false;
 	}
 	// A spec cache entry a Tab compiled (#407 phase 4), one per step.
