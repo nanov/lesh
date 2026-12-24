@@ -131,3 +131,16 @@ declare -A A=([k e]=v [x]=2 ["a ]b" c]="1 2"); for k in "k e" x "a ]b c"; do ech
 A+=([q r]=s); A[t  u]=w; echo "${A[q r]}|${A[t  u]}"; declare A[m n]=o 2>/dev/null; echo "$? ${A[m n]}"
 i=1; b[i + 1]=x; b[ 2 ]+=y; echo "${b[2]}"; c=(a [ d ] [e f]g); echo "${#c[@]}" "${c[3]}"
 echo a[1 2]=3 | cat; eval 'd=([a b)' 2>/dev/null || echo refused
+
+--- -i, -u and -l act on every element written, not on those there (#469)
+declare -ia a=(1+1 2); a[0]+=5; a+=(2*4); a+=1; read -ra b <<< "1+1"; declare -p a; b=(1+1 2+2); declare -i b; b[0]=3+3; declare -p b; declare +i b; b[1]=1+1; declare -p b
+declare -ua u=(ab); u[1]=cd; u[1]+=x; declare -p u; declare -l u; u+=(QQ); declare -p u; declare -Ai h=([x]=1+1); h[x]+=1; h[x]+=2*2; declare -p h
+s=1+1; declare -i s; echo $s; s+=3; echo $s; declare +i s; s+=1; echo $s; declare -i n=5; n[1]=1+1; declare -p n
+
+--- a quoted list in a declaration (#469)
+b=B; declare -a 'a=(5 "x y" $(echo $b) [7]=z)'; declare -p a; declare a='(7 8)'; declare -p a; v='(p q)'; declare -a c=$v; declare -p c; declare -a c+='(r)'; declare -p c
+declare 's=(5 6)'; declare -p s; declare -a t='(a); (b)'; declare -p t; declare -A 'h=([k]="v w")'; declare -p h; declare -ra 'r=(1)'; declare -p r; declare -a '1x=(1)' 2>/dev/null; echo $?
+
+--- names declared without a value (#469)
+f() { local b c; b[-1]=x; declare -p b; local -a l; declare -p l; unset 'c[3]' 2>/dev/null; echo $?; l+=(1); declare -p l; }; f
+declare -a d; declare -p d; [[ -v d ]] || echo "unset ${d-none}"; unset 'd[3]'; echo $?; declare -a d; d=v; declare -p d; (set -u; declare -a e; echo ${#e[@]}) 2>/dev/null; echo $?

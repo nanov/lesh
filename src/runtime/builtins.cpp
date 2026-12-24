@@ -1894,7 +1894,8 @@ static builtin_result builtin_unfunction(shell_state& state, char** argv) {
                                             std::string_view subscript) {
 	const bool array = state.is_array(name);
 	std::string_view scalar;
-	if (!array && !state.lookup(name, scalar))
+	if (!array && !state.lookup(name, scalar) && !state.has_entry(name) &&
+	    !state.is_local(name))
 		return 0;
 	bool ok = true;
 	if (array && (subscript == "@" || subscript == "*")) {

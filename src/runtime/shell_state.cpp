@@ -137,6 +137,9 @@ tl::string resolve_own_path() {
 thread_local const char* t_refusal = nullptr;
 // element_target's refusal of a scalar, compared by address.
 constexpr const char* kScalarRefusal = "subscript assignment to a scalar is not supported";
+// array_target's refusal of an Array whose elements have attributes (#469),
+// compared by address: write_derived makes the write again.
+constexpr const char* kDeriveFirst = "attributes";
 // An odd list for a hash, which zsh words without the name.
 constexpr const char* kOddPairs = "bad set of key/value pairs for associative array";
 // A refusal that names the value (#262), worded into storage that outlives the
@@ -2676,6 +2679,30 @@ void shell_state::release_array(variable& v) noexcept {
 	v.array_slot = 0;
 }
 
+template <typename Write>
+[[gnu::noinline, gnu::cold]] bool shell_state::write_derived(std::string_view name,
+                                                             std::span<const std::string_view> list,
+                                                             Write write) {
+	const bool pairs = is_hash(name);
+	const uint8_t attrs = attributes(name);
+	// Copied first: the arithmetic can write to the Array the list views.
+	tl::vector<tl::small_string> values;
+	for (const std::string_view e : list)
+		values.emplace_back(e);
+	for (size_t i = pairs ? 1 : 0; i < values.size(); i += pairs ? 2 : 1) {
+		const tl::small_string raw{values[i].view()};
+		if (!derive_value(attrs, 0, raw, values[i], true, 0, 0, 10))
+			return false;
+	}
+	tl::vector<std::string_view> derived;
+	for (const tl::small_string& v : values)
+		derived.push_back(v.view());
+	const bool was = std::exchange(_writes_derived, true);
+	const bool ok = write(std::span<const std::string_view>{derived.data(), derived.size()});
+	_writes_derived = was;
+	return ok;
+}
+
 shell_state::variable* shell_state::array_target(std::string_view name, bool& created) {
 	t_refusal = nullptr;
 	created = false;
@@ -2733,7 +2760,12 @@ shell_state::variable* shell_state::array_target(std::string_view name, bool& cr
 		// An Array carries -U and no value attribute (#285): zsh's `typeset
 		// -R10 a=(x y)` justifies nothing.
 		if ((it->attrs & kValueAttributes) != 0) [[unlikely]] {
-			const uint8_t keep = it->attrs & (attr_unique | attr_tied);
+			const bool bash = _options.on(zsh_opt::opt::basharrays);
+			if (bash && !_writes_derived) {
+				t_refusal = kDeriveFirst;
+				return nullptr;
+			}
+			const uint8_t keep = bash ? it->attrs : it->attrs & (attr_unique | attr_tied);
 			clear_attributes(*it, name);
 			it->attrs = keep;
 		}
@@ -2812,7 +2844,9 @@ bool shell_state::set_array(std::string_view name, std::span<const std::string_v
 	bool created = false;
 	variable* v = array_target(name, created);
 	if (v == nullptr)
-		return false;
+		return t_refusal == kDeriveFirst && write_derived(name, elements, [&](auto list) {
+			return set_array(name, list);
+		});
 	if (holds_hash(*v)) [[unlikely]]
 		return fill_hash(*v, elements, false);
 	if (fill_array(*v, elements, false)) {
@@ -2830,7 +2864,9 @@ bool shell_state::append_array(std::string_view name, std::span<const std::strin
 	bool created = false;
 	variable* v = array_target(name, created);
 	if (v == nullptr)
-		return false;
+		return t_refusal == kDeriveFirst && write_derived(name, elements, [&](auto list) {
+			return append_array(name, list);
+		});
 	if (holds_hash(*v)) [[unlikely]]
 		return fill_hash(*v, elements, true);
 	if (fill_array(*v, elements, true)) {
@@ -2847,7 +2883,7 @@ bool shell_state::append_array(std::string_view name, std::span<const std::strin
 }
 
 shell_state::variable* shell_state::element_target(std::string_view name, bool& created,
-                                                   bool& made) {
+                                                   element_home& made) {
 	variable* v = array_target(name, created);
 	if (v == nullptr)
 		return nullptr;
@@ -2860,10 +2896,11 @@ shell_state::variable* shell_state::element_target(std::string_view name, bool& 
 		t_refusal = "attempt to set slice of associative array";
 		return nullptr;
 	}
-	if (v->array_slot == 0) {
-		(void)make_array(*v);
+	if (!v->assigned) {
+		made = v->array_slot == 0 ? element_home::now_array : element_home::now_assigned;
+		if (v->array_slot == 0)
+			(void)make_array(*v);
 		v->assigned = true;
-		made = true;
 	}
 	return v;
 }
@@ -3132,13 +3169,25 @@ bool shell_state::splice(std::string_view name, int64_t first, int64_t last,
 		last = zsh_opt::range_side(last);
 	}
 	bool created = false;
-	bool made = false;
+	element_home made = element_home::was_there;
 	variable* v = element_target(name, created, made);
 	if (v == nullptr) {
+		if (t_refusal == kDeriveFirst)
+			return write_derived(name, with,
+			                     [&](auto list) { return splice(name, first, last, list); });
 		if (t_refusal == kScalarRefusal && with.size() == 1 && _options.on(zsh_opt::opt::basharrays))
 			return splice_by_index(name, nullptr, first, with[0]);
 		return write_scalar_characters(name, first, last, with, false);
 	}
+	const auto undo = [&] {
+		if (made == element_home::was_there)
+			return;
+		if (made == element_home::now_array)
+			release_array(*v);
+		v->assigned = false;
+		if (created)
+			erase_variable(_vars.find(name));
+	};
 	array_storage& a = storage_of(*v);
 	const size_t count = a.ends.size();
 	// Two tests for the gaps (#349): one for an Array that has them, and one,
@@ -3146,13 +3195,12 @@ bool shell_state::splice(std::string_view name, int64_t first, int64_t last,
 	if (a.extra != nullptr || static_cast<uint64_t>(first) > count + 1) [[unlikely]] {
 		if (first == last && with.size() == 1 &&
 		    (a.extra != nullptr || _options.on(zsh_opt::opt::basharrays))) {
+			// bash: a declared name with no value counts back from one element.
+			if (first == -1 && made == element_home::now_array && (!created || is_local(name)))
+				first = 1;
 			const bool ok = splice_by_index(name, v, first, with[0]);
-			if (!ok && made) {
-				release_array(*v);
-				v->assigned = false;
-				if (created)
-					erase_variable(_vars.find(name));
-			}
+			if (!ok)
+				undo();
 			return ok;
 		}
 		if (a.extra != nullptr) {
@@ -3169,12 +3217,8 @@ bool shell_state::splice(std::string_view name, int64_t first, int64_t last,
 		const size_t upto = to < static_cast<int64_t>(from) ? from - 1 : static_cast<size_t>(to);
 		ok = replace_elements(a, from - 1, upto, with);
 	}
-	if (!ok && made) {
-		release_array(*v);
-		v->assigned = false;
-		if (created)
-			erase_variable(_vars.find(name));
-	}
+	if (!ok)
+		undo();
 	if (ok && (v->attrs & attr_unique) != 0) [[unlikely]] {
 		// The new elements, with the empty ones that fill a gap before them.
 		const size_t at = std::min(from - 1, count);
@@ -3208,7 +3252,13 @@ bool shell_state::append_element(std::string_view name, int64_t index, std::stri
 	} else if (set && zsh_opt::index_named(index, 1) == 0) {
 		joined.assign(now.scalar);  // bash's `s[0]+=v` (#349)
 	}
-	joined.append(value);
+	if ((attributes(name) & attr_integer) != 0 && !joined.empty()) [[unlikely]] {
+		joined.append("+(");
+		joined.append(value);
+		joined.push_back(')');
+	} else {
+		joined.append(value);
+	}
 	return set_element(name, index, joined);
 }
 
@@ -3733,7 +3783,9 @@ void shell_state::restore_value(saved_value&& saved) {
 		return;
 	}
 	bool created = false;
+	const bool was = std::exchange(_writes_derived, true);  // the elements as they were
 	variable* v = array_target(saved.name, created);
+	_writes_derived = was;
 	if (v == nullptr)
 		return;
 	array_storage& a = make_array(*v);
@@ -3809,7 +3861,9 @@ bool shell_state::make_hash(std::string_view name, bool declared) {
 		return false;
 	}
 	bool created = false;
+	const bool was = std::exchange(_writes_derived, true);
 	variable* v = array_target(name, created);
+	_writes_derived = was;
 	if (v == nullptr)
 		return false;
 	array_storage& a = make_array(*v);
@@ -3918,6 +3972,23 @@ bool shell_state::set_key(std::string_view name, std::string_view key, std::stri
 	if (key.empty() && _options.on(zsh_opt::opt::basharrays)) [[unlikely]] {
 		t_refusal = "bad array subscript";
 		return false;
+	}
+	if ((v->attrs & kValueAttributes) != 0 && !_writes_derived) [[unlikely]] {
+		tl::string text;
+		if (const tl::small_string* const was = storage_of(*v).hash()->map.find(key);
+		    append && was != nullptr && (v->attrs & attr_integer) != 0) {
+			text.append(was->view());
+			text.append("+(");
+			text.append(value);
+			text.push_back(')');
+			append = false;
+		} else {
+			text.append(value);
+		}
+		const tl::string at{key};
+		const std::string_view pair[] = {at, text};
+		return write_derived(name, pair,
+		                     [&](auto list) { return set_key(name, list[0], list[1], append); });
 	}
 	hash_storage& h = *storage_of(*v).hash();
 	// The key and value may view an entry of this hash (`h[$h[a]]=$h[b]`),
@@ -4549,7 +4620,7 @@ shell_state::write_slow(variable& v, std::string_view name, std::string_view val
 			v.where = *where;
 		return write_tied(v, name, value, t) ? write_outcome::written : write_outcome::refused;
 	}
-	if ((v.attrs & kValueAttributes) == 0)
+	if ((v.attrs & kValueAttributes) == 0 || v.array_slot != 0)
 		return write_outcome::plain;
 	if (where != nullptr)
 		v.where = *where;
@@ -4901,9 +4972,15 @@ bool shell_state::change_attributes(std::string_view name, uint8_t on, uint8_t o
 	if (v.readonly && (on != 0 || off != 0))
 		return false;
 	if (v.array_slot != 0) {
-		// An Array takes -U and nothing else.
+		// An Array takes -U and nothing else; bash's takes -i, -l and -u for the
+		// elements written from here on.
 		const uint8_t was = v.attrs;
-		v.attrs = static_cast<uint8_t>((v.attrs | (on & attr_unique)) & ~(off & attr_unique));
+		const auto taken = static_cast<uint8_t>(
+			_options.on(zsh_opt::opt::basharrays) ? attr_integer | attr_lower | attr_upper
+			                                      : attr_unique);
+		if ((on & taken & (attr_lower | attr_upper)) != 0)
+			v.attrs &= static_cast<uint8_t>(~(attr_lower | attr_upper));
+		v.attrs = static_cast<uint8_t>((v.attrs | (on & taken)) & ~(off & taken));
 		if ((v.attrs & attr_unique) != 0 && (was & attr_unique) == 0 && !holds_hash(v)) {
 			make_unique(v);
 			after_array_write(name, v);
@@ -4924,6 +5001,19 @@ bool shell_state::change_attributes(std::string_view name, uint8_t on, uint8_t o
 			if (!write_tied(v, name, held.view(), t))
 				return false;
 		}
+	}
+	// bash changes no value here: -i, -l and -u act on the writes that follow.
+	if (_options.on(zsh_opt::opt::basharrays)) [[unlikely]] {
+		uint8_t was = v.attrs;
+		if ((on & (attr_lower | attr_upper)) != 0)
+			was &= static_cast<uint8_t>(~(attr_lower | attr_upper));
+		const auto now = static_cast<uint8_t>((was | on) & ~off);
+		if (((v.attrs | now) & kValueAttributes) != 0)
+			_attribute_extras[name].raw = v.value;
+		if ((now & kValueAttributes) == 0)
+			clear_attributes(v, name);
+		v.attrs = now;
+		return true;
 	}
 	// A tied scalar whose value the change rewrote rewrites its array (#367).
 	const auto follow = [&] {
@@ -4985,11 +5075,12 @@ bool shell_state::change_attributes(std::string_view name, uint8_t on, uint8_t o
 bool shell_state::append_scalar(std::string_view name, std::string_view value) {
 	if (_editor_console == nullptr) {
 		const auto it = _vars.find(name);
-		if (it != nullptr && it->assigned && it->array_slot == 0 &&
-		    (it->attrs & kValueAttributes) != 0) [[unlikely]] {
+		if (it != nullptr && it->assigned && (it->attrs & kValueAttributes) != 0) [[unlikely]] {
 			name = read_name(name);
 			const auto extra = _attribute_extras.find(name);
-			const std::string_view was = extra != nullptr ? extra->raw.view() : it->value.view();
+			std::string_view was = extra != nullptr ? extra->raw.view() : it->value.view();
+			if (it->array_slot != 0 && !lookup(name, was))
+				was = (it->attrs & attr_integer) != 0 ? "0" : "";
 			tl::string joined;
 			// zsh: `+=` on an integer adds.
 			if ((it->attrs & attr_integer) != 0) {

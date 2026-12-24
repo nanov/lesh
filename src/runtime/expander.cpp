@@ -2518,6 +2518,8 @@ expander::array_step expander::expand_array_parameter(
 				step.handled = true;
 				return step;
 			}
+			if (whole)
+				step.name = name;  // refused by its name under `set -u`
 		}
 		step.found = sel.found;
 		step.value = sel.scalar;

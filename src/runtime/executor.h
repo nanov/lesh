@@ -651,6 +651,8 @@ private:
 	// PROMPT_SUBST and %j (#370), for `runtime/prompt_escapes.cpp`.
 	bool substitute_prompt(std::string_view text, lesh::tl::string& out) override;
 	bool expand_subscript(std::string_view text, lesh::tl::string& out) override;
+	shell_state::list_text assign_list_text(std::string_view name, std::string_view text,
+	                                        bool append) override;
 	void background_pids(tl::vector<pid_t>& out) const override;
 	// One hook function by name, through `eval`'s door with every word quoted.
 	int call_hook_function(std::string_view name, std::span<const std::string_view> args);

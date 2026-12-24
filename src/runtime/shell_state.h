@@ -2564,6 +2564,7 @@ public:
 	// the command is over with what it has, status 1. `leaves`: it is over with
 	// nothing done, and its status is `last_status()`.
 	enum class trap_in_wait : std::uint8_t { goes_on, ends, leaves };
+	enum class list_text : uint8_t { assigned, failed, no_list };
 	class hook_runner {
 	public:
 		// True when the shell is leaving from inside a hook: `exit`, or errexit.
@@ -2606,10 +2607,23 @@ public:
 			(void)out;
 			return false;
 		}
+		// `name=TEXT`, with `+=` for `append`, where TEXT is a list in
+		// parentheses (#469).
+		virtual list_text assign_list_text(std::string_view name, std::string_view text,
+		                                   bool append) {
+			(void)name;
+			(void)text;
+			(void)append;
+			return list_text::no_list;
+		}
 
 	protected:
 		~hook_runner() = default;
 	};
+	list_text assign_list_text(std::string_view name, std::string_view text, bool append) const {
+		return _hook_runner != nullptr ? _hook_runner->assign_list_text(name, text, append)
+		                               : list_text::no_list;
+	}
 	// The two prompt questions, through the runner when there is one.
 	bool substitute_prompt(std::string_view text, lesh::tl::string& out) const {
 		return _hook_runner != nullptr && _hook_runner->substitute_prompt(text, out);
@@ -3018,7 +3032,16 @@ private:
 	// The entry an element write lands in, an Array whatever it was: null, with
 	// the refusal worded, for a readonly name or a scalar.
 	// `made` says that the variable holds an Array only since this call.
-	[[nodiscard]] variable* element_target(std::string_view name, bool& created, bool& made);
+	enum class element_home : uint8_t { was_there, now_assigned, now_array };
+	[[nodiscard]] variable* element_target(std::string_view name, bool& created,
+	                                       element_home& made);
+	// bash's -i, -l and -u on an Array (#469) act on every element written.
+	// array_target refuses such an Array with kDeriveFirst, so the writers pay
+	// nothing for it; the write comes back here and is made again with the
+	// derived values. For a hash the values of `list` are its odd entries.
+	template <typename Write>
+	bool write_derived(std::string_view name, std::span<const std::string_view> list, Write write);
+	bool _writes_derived = false;
 	// A write to a scalar's characters, zsh's `x[2]=Z` (see splice).
 	[[nodiscard]] bool splice_scalar(std::string_view name, std::string_view value, int64_t first,
 	                                 int64_t last, std::string_view with, bool append);

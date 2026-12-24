@@ -2904,6 +2904,33 @@ bool tree_walking_executor::expand_subscript(std::string_view text, lesh::tl::st
 	return true;
 }
 
+// Parsed as the assignment it stands for; `(a); (b)` is a syntax error, as in bash.
+shell_state::list_text tree_walking_executor::assign_list_text(std::string_view name,
+                                                               std::string_view text, bool append) {
+	using list_text = shell_state::list_text;
+	tl::string source{name};
+	source.append(append ? "+=" : "=");
+	source.append(text);
+	tl::buffer_pool nested{BUFFER_POOL_SIZE};
+	const source_forgetter forget{_state, source.view()};
+	const origin_guard origin{_state};
+	const tree parsed = syntax::parse(nested, source, nullptr);
+	node_index at = parsed.root();
+	while (!parsed.has_errors() && parsed[at].kind != node_kind::simple_command &&
+	       parsed[at].children_count == 1)
+		at = parsed.child_of(parsed[at], 0);
+	if (parsed.has_errors() || parsed[at].kind != node_kind::simple_command ||
+	    parsed[at].children_count != 1 ||
+	    parsed[parsed.child_of(parsed[at], 0)].kind != node_kind::extended_assignment) {
+		report("syntax error in the list %.*s", static_cast<int>(text.size()), text.data());
+		return list_text::failed;
+	}
+	tl::arena_blocks blocks{_pool};
+	tl::arena_array<std::string_view> traced{_pool, 1};
+	const bool ok = apply_extended_assignment(parsed, parsed.child_of(parsed[at], 0), blocks, traced);
+	return ok && !_expansion_error ? list_text::assigned : list_text::failed;
+}
+
 bool still_running(pid_t pid) noexcept {
 	// WNOWAIT, so asking reaps nothing: `wait` still gets the status.
 	siginfo_t info{};

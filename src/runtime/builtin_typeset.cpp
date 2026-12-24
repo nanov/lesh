@@ -1457,8 +1457,9 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 			else if (state.like_zsh())
 				return refuse_name(state, who, name);
 			else
-				complain(state, who, "%.*s: bad variable name", static_cast<int>(arg.size()),
-				         arg.data());
+				complain(state, who,
+				         in_bash ? "`%.*s': not a valid identifier" : "%.*s: bad variable name",
+				         static_cast<int>(arg.size()), arg.data());
 			status = 1;
 			continue;
 		}
@@ -1583,6 +1584,7 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 
 		const bool list = op != nullptr && op->list;
 		const bool bash = state.opts().on(zsh_opt::opt::basharrays);
+		bool unassigned = false;  // bash's `declare -a a`, which has no value
 		// -A (#365): zsh makes whatever the name held an empty hash; bash
 		// keeps a scalar's value as key 0 and refuses an indexed Array.
 		if (o.assoc && !state.is_hash(name)) {
@@ -1618,9 +1620,11 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 		}
 		if (o.array && !state.is_array(name)) {
 			std::string_view previous;
-			const bool had = !created && state.lookup(name, previous) && !previous.empty();
+			const bool there = !created && state.lookup(name, previous);
+			const bool had = there && !previous.empty();
 			const tl::string kept{previous};
 			const std::string_view one[] = {kept};
+			unassigned = bash && !there && !has_value;
 			if (!state.set_array(name, std::span<const std::string_view>(one, had ? 1 : 0))) {
 				shell_state::report_readonly(who, name);
 				status = 1;
@@ -1654,6 +1658,19 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 		if (has_value) {
 			bool ok = false;
 			const bool hash = state.is_hash(name);
+			// bash's `declare -a 'x=(5 6)'`: the text is read as a list.
+			if (const std::string_view text = op != nullptr && !list ? op->values[0].view() : value;
+			    bash && !list && text.starts_with('(') && text.ends_with(')') &&
+			    state.is_array(name)) [[unlikely]] {
+				const auto read = state.assign_list_text(name, text, append);
+				if (read == shell_state::list_text::failed)
+					return kAborts;
+				if (read == shell_state::list_text::assigned) {
+					if (o.readonly_on)
+						state.mark_readonly(name);
+					continue;
+				}
+			}
 			if (op != nullptr && op->mixed && hash) {
 				// zsh names no builtin here: `(eval):1: bad [key]=value ...`.
 				if (state.opts().on(zsh_opt::opt::zshdiagnostics))
@@ -1766,7 +1783,7 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 				status = 1;
 				continue;
 			}
-		} else if (bash && created && !o.array && !o.assoc) {
+		} else if (unassigned || (bash && created && !o.array && !o.assoc)) {
 			state.leave_unassigned(name);
 		}
 		if (o.readonly_on)
