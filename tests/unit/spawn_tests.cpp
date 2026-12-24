@@ -13,6 +13,7 @@
 #include "syntax/parser.h"
 
 #include "interactive_signal_guard.h"
+#include "signal_before_the_wait.h"
 #include "pipeline_status_script.h"
 #include "temp_path.h"
 
@@ -78,6 +79,50 @@ int lowest_free_fd() {
 }
 
 } // namespace
+
+#ifndef NDEBUG
+// A CAUGHT SIGNAL JUST BEFORE A WAIT OF THE SHELL'S OWN (#472): raised after the
+// last look at the flags. Nothing else would end the first of these.
+TEST_F(ExecutorSpawnLane, ASignalJustBeforeAWaitOfTheShellEndsIt) {
+	const lesh::testing::interactive_disposition_guard guard;  // TERM ends a sleep
+	const lesh::testing::saved_disposition saved{SIGHUP};
+	saved.default_action();
+	shell_state fresh;
+	const std::string out = scratch.file("out");
+	const std::string fifo = scratch.file("fifo");
+	ASSERT_EQ(::mkfifo(fifo.c_str(), 0600), 0);
+	const auto run = [&](emulation shell, const std::string& src) {
+		fresh.install_emulation({shell, true});
+		const lesh::testing::signal_before_the_wait sent{SIGHUP, fifo};
+		tree_walking_executor ex{pool, fresh};
+		(void)ex.run_input("{ trap 'echo T' HUP; " + src + "; } >" + out + " 2>&1; trap - HUP");
+		EXPECT_TRUE(sent.raised()) << src;
+		std::ifstream in{out};
+		std::string text{std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}};
+		// Where it happened is not what is asked here.
+		if (const size_t at = text.find("lesh:"); at != std::string::npos)
+			text.erase(at, text.find(fifo) - at);
+		return text;
+	};
+	EXPECT_EQ(run(emulation::zsh, "sleep 100 & wait $!; echo st=$?; kill $!; wait"), "T\nst=129\n");
+	int held[2];
+	ASSERT_EQ(::pipe(held), 0);
+	(void)::fcntl(held[1], F_SETFD, FD_CLOEXEC);
+	EXPECT_EQ(run(emulation::zsh, "/bin/cat <&" + std::to_string(held[0]) +
+	                                  " | sleep 100 & wait $!; echo st=$?; kill $!"),
+	          "T\nst=129\n");
+	::close(held[0]);
+	::close(held[1]);
+	// A redirection that waits for a fifo's writer, as each shell has it.
+	EXPECT_EQ(run(emulation::zsh, "{ echo in; } <" + fifo + "; echo st=$?"), "T\nst=1\n");
+	EXPECT_EQ(run(emulation::bash, "{ echo in; } <" + fifo + "; echo st=$?"), "T\nin\nst=0\n");
+	EXPECT_EQ(run(emulation::sh, "{ echo in; } <" + fifo + "; echo st=$?"),
+	          fifo + ": Interrupted system call\nT\nst=2\n");
+	EXPECT_EQ(run(emulation::zsh, "/bin/cat <" + fifo + "; echo st=$?"), "T\nst=129\n");
+	// Any other file is opened all the same.
+	EXPECT_EQ(run(emulation::zsh, "echo x >" + scratch.file("plain") + "; echo st=$?"), "T\nst=0\n");
+}
+#endif
 
 TEST_F(ExecutorSpawnLane, PlainExternalSpawns) {
 	EXPECT_EQ(spawned("/usr/bin/true"), 1u);

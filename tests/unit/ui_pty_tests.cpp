@@ -3439,6 +3439,42 @@ TEST(UiPtyExecution, TailFollowOnAWatchWritesTheLineLongBeforeTheIntervalInBothM
 	}
 }
 
+// Ctrl-C ENDS `wait` AND `select` (#472), as it does in bash and dash, and for
+// `wait $!` in zsh: 130, with no trap. With one, `wait` answers 130 and the trap
+// runs. On the fiber the wait was parked on the child alone, and select's read
+// began again.
+TEST(UiPtyExecution, ControlCEndsWaitAndSelectInBothModes) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
+		std::size_t prompts = 1;
+		const auto interrupted = [&](const std::string& line, const char* running,
+		                             const std::string& answer) {
+			shell.type(line + "\r");
+			ASSERT_TRUE(shell.wait_for(running))
+				<< mode_name(execution) << ": " << line << "; saw: " << shell.seen();
+			// Again if it came before the wait: that ends the line, or runs the trap.
+			shell.type("\x03");
+			ASSERT_TRUE(shell.wait_for(kPrompt, ++prompts))
+				<< mode_name(execution) << ": Ctrl-C did not end " << line << "; saw: "
+				<< shell.seen();
+			shell.type("echo \"" + answer.substr(0, answer.find('=')) + "=$?.\"\r");
+			EXPECT_TRUE(shell.wait_for(answer))
+				<< mode_name(execution) << ": " << line << "; saw: " << shell.seen();
+			ASSERT_TRUE(shell.wait_for(kPrompt, ++prompts)) << mode_name(execution);
+		};
+		interrupted("sleep 300 & echo go-$((1 + 1)); wait $!", "go-2", "w=130.");
+		interrupted("select x in aa bb; do :; done", "?# ", "s=130.");
+		shell.type("trap 'echo tr$((1 + 1))ap' INT\r");
+		ASSERT_TRUE(shell.wait_for(kPrompt, ++prompts)) << mode_name(execution);
+		interrupted("echo go-$((1 + 2)); wait", "go-3", "t=130.");
+		EXPECT_TRUE(shell.wait_for("tr2ap")) << mode_name(execution) << "; saw: " << shell.seen();
+		shell.type("kill $!; exit\r");
+	}
+}
+
 // THE HOST'S SIGPIPE IGNORE IS ITS OWN. The editing loop ignores SIGPIPE for
 // itself (ui/loop.cpp), and SIG_IGN is the one disposition that survives
 // execve: every command an interactive lesh ran inherited it, where zsh and bash

@@ -3908,6 +3908,45 @@ TEST(UiLoopExecution, ACaughtSignalEndsADeadlineWaitEarlyInBothModes) {
 	}
 }
 
+// A TRAP'S SIGNAL IS NO BYTE IN THE HUB'S PIPE, and one that lands between the
+// loop's last look and its poll leaves no EINTR either (#472). The descriptor the
+// wait has is what it takes away, and both hosts poll that.
+TEST(UiLoopExecution, ASignalBeforeAWaitEndsItInBothModes) {
+	for (const execution_mode how : {execution_mode::on_a_fiber, execution_mode::inline_}) {
+		const lesh::testing::saved_disposition saved{SIGUSR1};
+		saved.default_action();
+		int ends[2] = {-1, -1};
+		ASSERT_EQ(::pipe(ends), 0);
+		fake_tty tty;
+		sleeping_shell shell;
+		event_loop loop{tty.fds(), pipe_options_with(how)};
+		loop.attach_shell(shell);
+		shell.loop = &loop;
+		shell.ms = -1;
+		shell.wake = {ends[0], -1};
+		loop.enter_read();
+
+		lesh::runtime::signal_state signals;
+		signals.set_trap(SIGUSR1, ":");
+		{
+			const lesh::runtime::interruptible_wait wait{ends[0]};
+			(void)::raise(SIGUSR1);
+			(void)loop.accept_current_line();  // or for ever
+			EXPECT_TRUE(wait.cut());
+		}
+		signals.reset(SIGUSR1);
+		int signo = 0;
+		EXPECT_TRUE(signals.take_pending(signo));
+		// The pipe is back.
+		char c = 0;
+		ASSERT_EQ(::write(ends[1], "x", 1), 1);
+		EXPECT_EQ(::read(ends[0], &c, 1), 1);
+		loop.leave_read();
+		::close(ends[0]);
+		::close(ends[1]);
+	}
+}
+
 // #217: THE TIMED WAIT THAT A DESCRIPTOR ENDS. `tail -f` on a watch parks on the
 // watch's descriptor with no deadline at all, so these are the three ways such a
 // wait has to end - the descriptor speaking, the output's reader going, and

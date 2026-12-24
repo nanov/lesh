@@ -13,6 +13,7 @@
 #include "substrate/char_utils.h"
 #include "substrate/grapheme.h"
 #include "substrate/numeric.h"
+#include "leshtl/clock.h"
 #include "leshtl/decimal.h"
 #include "leshtl/nul_terminated.h"
 
@@ -2803,30 +2804,38 @@ builtin_result builtin_kill(shell_state& state, char** argv) {
 // read; after the wait, which an interactive host on a fiber ends early for this
 // interrupt and for nothing else, so the await still answers nothing; and after
 // an EINTR, because an interactive host's SIGINT handler carries no SA_RESTART
-// and inline the read itself is what the signal ends. With an INT trap, or in a
-// shell that is not interactive, the interrupt does not end the command, and
-// the read goes on as before.
-enum class byte_read { byte, end, interrupted };
+// and inline the read itself is what the signal ends - also one that lands before
+// the read has begun (#472, read_unless). With an INT trap, or in a shell that is
+// not interactive, the interrupt does not end the command, and the read goes on
+// as before.
+//
+// In a `$( )` or `( )` the shell runs in itself it always ends it: the forked
+// body would have died of it.
+bool read_interrupted(const shell_state& state) {
+	const signal_state& signals = state.signals();
+	return hung_up() || (signals.pending(SIGINT) && signals.interrupts_command(SIGINT)) ||
+	       (signals.fresh(SIGINT) && state.layer_depth() != 0);
+}
+} // namespace
 
 byte_read read_byte(shell_state& state, int fd, char& c) {
 	cooperation& host = state.cooperation();
-	const auto interrupted = [&state] {
-		return hung_up() ||
-		       (state.signals().pending(SIGINT) && state.signals().interrupts_command(SIGINT));
-	};
+	const auto interrupted = [&state] { return read_interrupted(state); };
 	for (;;) {
 		if (interrupted())
 			return byte_read::interrupted;
 		host.await_readable(fd);
 		if (interrupted())
 			return byte_read::interrupted;
-		const ssize_t n = ::read(fd, &c, 1);
+		const ssize_t n = read_unless(fd, &c, 1, interrupted);
 		if (n == 1)
 			return byte_read::byte;
 		if (n == 0 || errno != EINTR)
 			return byte_read::end;
 	}
 }
+
+namespace {
 
 // One line of input, as `read` needs it: the delimiter removed, backslashes
 // resolved, and a parallel flag per character saying whether it came from an
@@ -3168,6 +3177,25 @@ size_t strip_character_count(char** argv, tl::small_string& kept, char*& word, b
 	return 0;
 }
 
+// `read -t`: whether `fd` has something to say in time. False too for an
+// interrupt that ends the read, as read_byte has it.
+bool readable_within(shell_state& state, int fd, double seconds) {
+	using namespace std::chrono;
+	const auto due = tl::steady_clock::now() +
+	                 milliseconds{seconds > 2e6 ? 2000000000 : static_cast<int>(seconds * 1000.0)};
+	for (;;) {
+		interruptible_wait wait{fd};
+		if (read_interrupted(state))
+			return false;
+		const auto left = ceil<milliseconds>(due - tl::steady_clock::now()).count();
+		pollfd ready{fd, POLLIN, 0};
+		before_blocking();
+		const int got = ::poll(&ready, 1, left > 0 ? static_cast<int>(left) : 0);
+		if (!wait.cut() && (got >= 0 || errno != EINTR))
+			return got > 0;
+	}
+}
+
 // One character from `fd`, whole: a lead byte's continuation bytes are read
 // with it. Empty at the end of input.
 void read_one_character(shell_state& state, int fd, tl::string& out) {
@@ -3262,12 +3290,7 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 			       static_cast<int>(parsed.opts.timeout.size()), parsed.opts.timeout.data());
 			return {1};
 		}
-		pollfd ready{fd, POLLIN, 0};
-		const int ms = seconds > 2e6 ? 2000000000 : static_cast<int>(seconds * 1000.0);
-		int got = 0;
-		while ((got = ::poll(&ready, 1, ms)) == -1 && errno == EINTR && !hung_up()) {
-		}
-		if (got <= 0)
+		if (!readable_within(state, fd, seconds))
 			return {1};
 	}
 	// zsh's and ksh's `name?prompt`: the prompt goes to a terminal's reader.

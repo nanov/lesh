@@ -18,6 +18,7 @@
 #include "ui/prompt/abi.h"
 #include "ui/prompt/prompt.h"
 
+#include "interactive_signal_guard.h"
 #include "temp_path.h"
 #include "leshtl_print.h"
 
@@ -400,6 +401,16 @@ TEST_F(UiLuaCheck, TheLiveEditorsActionsAndKeymapsAreInTheScratchWorld) {
 	EXPECT_EQ(check(), 0) << out;
 	live.set_binding_console(nullptr);
 	EXPECT_EQ(check(), 1) << out;
+}
+
+// The scratch shell is interactive, and the signals are the live one's.
+TEST_F(UiLuaCheck, TheProcessKeepsItsSignals) {
+	const lesh::testing::interactive_disposition_guard guard;
+	init("lesh.alias{ zz = 'echo z' }");
+	EXPECT_EQ(check(), 0) << out;
+	EXPECT_EQ(guard.interrupt().installed(), reinterpret_cast<void*>(SIG_DFL));
+	EXPECT_EQ(guard.quit().installed(), reinterpret_cast<void*>(SIG_DFL));
+	EXPECT_EQ(guard.terminate().installed(), reinterpret_cast<void*>(SIG_DFL));
 }
 
 TEST_F(UiLuaCheck, TheBuiltinReachesTheConsole) {

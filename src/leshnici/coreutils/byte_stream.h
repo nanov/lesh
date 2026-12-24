@@ -35,6 +35,7 @@
 #include "runtime/signals.h"
 
 #include <cerrno>
+#include <climits>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
@@ -84,15 +85,18 @@ inline void answer_stray_sigpipe() noexcept {
 // end of the input: the session is leaving (#460). So is a signal that ended the
 // utility (#470, `runtime::utility_ended`): the external would be dead, so
 // nothing is said, `open_operand` opens no more and `out_write` writes no more.
+// One that lands before the read has begun ends it too (#472, `read_unless`).
 [[nodiscard]] inline ssize_t read_some(int fd, char* into, std::size_t size) noexcept {
-	while (!runtime::hung_up() && !runtime::utility_ended()) {
-		const ssize_t got = ::read(fd, into, size);
+	const auto over = [] { return runtime::hung_up() || runtime::utility_ended(); };
+	for (;;) {
+		const ssize_t got = runtime::read_unless(fd, into, size, over);
+		const int error = errno;
 		answer_stray_sigpipe();
-		if (got < 0 && errno == EINTR)
-			continue;
-		return got;
+		if (got >= 0 || error != EINTR)
+			return got;
+		if (over())
+			return 0;
 	}
-	return 0;
 }
 
 // A WRITE TO STANDARD OUTPUT THAT FAILED. EPIPE is the reader gone, and is the
@@ -134,6 +138,23 @@ inline void answer_stray_sigpipe() noexcept {
 	}
 }
 
+// `open(2)` to read. A fifo's open waits for its writer, and a signal that ends
+// the utility ends that wait: -1, with `utility_ended` to say why. The name is
+// copied, because the handler writes to what it interrupts (open_unless).
+[[nodiscard]] inline int open_input(const char* name) noexcept {
+	constexpr int kFlags = O_RDONLY | O_CLOEXEC;
+	const std::size_t size = std::strlen(name) + 1;
+	char path[PATH_MAX];
+	if (runtime::g_caught == 0 || size > sizeof path) [[likely]]
+		return ::open(name, kFlags);
+	std::memcpy(path, name, size);
+	for (;;) {
+		const int fd = runtime::open_unless(path, kFlags, 0, &runtime::utility_ended);
+		if (fd >= 0 || errno != EINTR || runtime::utility_ended())
+			return fd;
+	}
+}
+
 // WHAT AN OPERAND OPENS. POSIX gives `cat`, `head` and `tail` the same two
 // rules - no operand means standard input, and a lone `-` means it too - so the
 // three of them read one function rather than three copies of one `if`.
@@ -141,15 +162,11 @@ inline void answer_stray_sigpipe() noexcept {
 // Returns -1 having REPORTED, in the shell's own diagnostic voice: an open that
 // fails is the one failure these utilities have that is not a usage error, so
 // the wording is `head: nosuchfile: No such file or directory` and the status
-// the caller answers is 1 rather than 2. A fifo's open waits for its writer, and
-// a signal that ends the utility ends that wait, with nothing reported.
+// the caller answers is 1 rather than 2.
 [[nodiscard]] inline int open_operand(std::string_view utility, const char* name) {
 	if (name == nullptr || std::string_view{name} == "-")
 		return STDIN_FILENO;
-	int fd = -1;
-	while (!runtime::utility_ended() && (fd = ::open(name, O_RDONLY | O_CLOEXEC)) < 0 &&
-	       errno == EINTR) {
-	}
+	const int fd = open_input(name);
 	if (fd < 0 && !runtime::utility_ended())
 		runtime::report("%.*s: %s: %s", static_cast<int>(utility.size()), utility.data(),
 		                name, std::strerror(errno));

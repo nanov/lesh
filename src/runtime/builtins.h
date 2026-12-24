@@ -103,6 +103,10 @@ struct builtin_result {
 	failure_kind failure = failure_kind::usage;
 };
 
+// One byte of input for `read` and `select`, and never more. See the definition.
+enum class byte_read { byte, end, interrupted };
+[[nodiscard]] byte_read read_byte(shell_state& state, int fd, char& c);
+
 // zsh's words and status for a call with the wrong number of operands: 1, and
 // never the end of a script. `low` and `high` bound the operands from
 // `operands`; false when they fit, or when the shell is not like zsh.

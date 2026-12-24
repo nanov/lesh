@@ -11,6 +11,8 @@
 #include "runtime/shell_state.h"
 #include "runtime/signals.h"
 #include "syntax/parser.h"
+#include "interactive_signal_guard.h"
+#include "signal_before_the_wait.h"
 
 #include "temp_path.h"
 #include "working_directory.h"
@@ -46,6 +48,7 @@
 #include <sys/xattr.h>
 #include <termios.h>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 #if defined(__APPLE__)
@@ -3976,13 +3979,20 @@ protected:
 	// coreutils' hidden `---disable-inotify`. See LeshniciUtilitiesFollowBothTest.
 	bool polling = false;
 
+	// Nothing is caught when a case starts. An earlier suite's guard puts a
+	// disposition back behind the shell's back, and its bit stays in g_caught -
+	// for which a polling follow has a descriptor to wait on (#472).
+	uint64_t caught_before = 0;
+
 	void SetUp() override {
 		LeshniciUtilitiesTest::SetUp();
+		caught_before = std::exchange(g_caught, 0);
 		host.state = &state;
 		state.set_cooperation(host);
 	}
 
 	void TearDown() override {
+		g_caught = caught_before;
 		state.set_cooperation(noop_cooperation());
 		int signo = 0;
 		while (state.signals().take_pending(signo)) {
@@ -4326,6 +4336,49 @@ TEST_F(LeshniciUtilitiesFollowTest, InAScriptTheWatchWakesTheFollowAtTheAppendNo
 	EXPECT_EQ(r.out, "a\nb\ntrapped\nst=130\n");
 	EXPECT_LT(took, 29000.0) << "the interval ended the wait, not the watch";
 }
+
+#ifndef NDEBUG
+// ONE THAT LANDS JUST BEFORE THE WAIT (#472), after the last look at the
+// flags and before the system call: raised exactly there.
+TEST_F(LeshniciUtilitiesFollowTest, ASignalJustBeforeAWaitEndsIt) {
+	const lesh::testing::interactive_disposition_guard guard;  // TERM's among them
+	const lesh::testing::saved_disposition saved_usr1{SIGUSR1};
+	saved_usr1.default_action();
+	shell_state fresh;  // it reads the process's dispositions
+	ASSERT_TRUE(fresh.set_extension_builtins(state.extension_builtins()));
+	fresh.mutable_opts().leshnici = true;
+	ASSERT_EQ(::mkfifo(data_file("fifo").c_str(), 0600), 0);
+	write_file("log", "");
+	const std::string fifo = data_file("fifo");
+	int input[2];
+	ASSERT_EQ(::pipe(input), 0);
+	const std::string in = " <&" + std::to_string(input[0]);
+	const std::string out = scratch.file("out");
+	const auto run_in = [&](const std::string& src) {
+		tree_walking_executor ex{pool, fresh};
+		(void)ex.run_input("{ " + src + "; } >" + out + " 2>&1; trap - TERM USR1");
+		return slurp(out);
+	};
+	for (const std::string& command :
+	     {"cat" + in, "head -n1" + in, "tail -n1" + in, "grep x" + in, "cat " + fifo + " " + fifo,
+	      "grep x " + fifo, "tail -f -s 60 " + data_file("log"), std::string{"tail -f -s 60 /dev/null"},
+	      "x=$(cat" + in + ")"}) {
+		const lesh::testing::signal_before_the_wait sent{SIGTERM};
+		EXPECT_EQ(run_in("trap 't=1' TERM; t=; " + command + "; echo st=$? $t"), "st=143 1\n") << command;
+		EXPECT_TRUE(sent.raised()) << command;
+	}
+	// A signal that ends nothing takes nothing away: the read begins again, on the
+	// input it had.
+	ASSERT_EQ(::write(input[1], "one\n", 4), 4);
+	{
+		const lesh::testing::signal_before_the_wait sent{SIGUSR1};
+		EXPECT_EQ(run_in("trap 't=2' USR1; head -n1" + in + "; echo st=$? $t"), "one\nst=0 2\n");
+		EXPECT_TRUE(sent.raised());
+	}
+	::close(input[0]);
+	::close(input[1]);
+}
+#endif
 
 // A CAUGHT SIGNAL ENDS A UTILITY THAT WAITS (#470), as it ends the external: 128
 // and the signal, the trap run, the script going on. The signal is sent again

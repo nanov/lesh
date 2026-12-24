@@ -36,6 +36,8 @@
 #include <spawn.h>
 #if defined(__APPLE__)
 #include <sys/event.h>
+#elif defined(__linux__)
+#include <sys/syscall.h>
 #endif
 
 namespace lesh::runtime {
@@ -1168,6 +1170,83 @@ bool tree_walking_executor::close_variable_fd(const tree& t, const node& r) {
 	return true;
 }
 
+namespace {
+// open_target's answer for an open that a signal ended with nothing to report.
+constexpr int kOpenGivenUp = -2;
+
+bool is_fifo(const char* path) noexcept {
+	struct stat st{};
+	return ::stat(path, &st) == 0 && S_ISFIFO(st.st_mode);
+}
+} // namespace
+
+// The signal, new since the last command boundary, that ends the wait for a
+// fifo's other end, or 0. SIGCHLD ends none. In a layered `$( )` a SIGINT is the
+// body's end and any other is the shell's, which waits for the body. Where the
+// shell opens in the place of a command, only what would have ended the command.
+int tree_walking_executor::open_ends_for() const {
+	const signal_state& signals = _state.signals();
+	if (!signals.any_pending()) [[likely]]
+		return 0;
+	const bool layered = _state.layer_depth() != 0;
+	for (int s = 1; s < kMaxSignal; ++s) {
+		if (s == SIGCHLD || !signals.fresh(s))
+			continue;
+		if (s == SIGHUP && hung_up())
+			return s;
+		if (_opens_for != opener::shell ? ends_a_utility(s)
+		    : layered ? s == SIGINT
+		              : signals.interrupts_command(s) ||
+		                    signals.disposition_of(s) == disposition::handler)
+			return s;
+	}
+	return 0;
+}
+
+// `open(2)` for a redirection. Only a fifo's waits, for its other end, and a
+// caught signal ends that wait (#472) as each shell has it, measured:
+//
+//   zsh    says nothing, the command does not run, status 1;
+//   bash   runs the trap and waits again;
+//   dash   reports EINTR, status 2.
+//
+// A keyboard interrupt with no trap abandons the line in all three. A command
+// that runs in a process of its own opens there and dies of the signal, so where
+// the shell opens in its place the status is 128 + the signal; not in dash,
+// which opens in the shell.
+//
+// Any other signal, a child's exit above all, and any other file: open again.
+int tree_walking_executor::open_target(char* path, int flags) {
+	const emulation shell = _state.current_emulation().shell;
+	for (;;) {
+		int signo = 0;
+		const int fd = open_unless(path, flags, 0666, [&] {
+			signo = open_ends_for();
+			return signo != 0 && is_fifo(path);
+		});
+		if (fd >= 0 || errno != EINTR) [[likely]]
+			return fd;
+		signo = open_ends_for();
+		if (signo == 0 || !is_fifo(path))
+			continue;
+		const bool layered = _state.layer_depth() != 0;
+		if (shell == emulation::sh && !layered && !hung_up() && _opens_for != opener::subshell) {
+			errno = EINTR;
+			return -1;
+		}
+		if (_opens_for != opener::shell) {
+			_open_ended_by = signo;
+			return kOpenGivenUp;
+		}
+		if (shell != emulation::bash || layered || hung_up() ||
+		    _state.signals().interrupts_command(signo))
+			return kOpenGivenUp;
+		run_pending_traps();
+		if (_exit_requested || _flow != control_flow::normal)
+			return kOpenGivenUp;
+	}
+}
+
 // Opens one redirection target onto `fd`. Returns false on failure, having
 // reported why.
 bool tree_walking_executor::open_onto(token_kind op, int fd, std::string_view target) {
@@ -1182,7 +1261,7 @@ bool tree_walking_executor::open_onto(token_kind op, int fd, std::string_view ta
 	int opened = -1;
 	switch (op) {
 		case token_kind::less:
-			opened = open(path, O_RDONLY);
+			opened = open_target(path, O_RDONLY);
 			break;
 		case token_kind::great:
 			// `set -C`: `>` refuses to truncate a file that already exists. O_EXCL is
@@ -1192,15 +1271,15 @@ bool tree_walking_executor::open_onto(token_kind op, int fd, std::string_view ta
 			// has to keep working, and redir-p.tst checks exactly that - so EEXIST is
 			// retried without O_EXCL once stat says the path is not a regular file.
 			if (_state.opts().no_clobber) {
-				opened = open(path, O_WRONLY | O_CREAT | O_EXCL, 0666);
+				opened = open_target(path, O_WRONLY | O_CREAT | O_EXCL);
 				if (opened == -1 && errno == EEXIST) {
 					struct stat st{};
 					if (stat(path, &st) == 0 && !S_ISREG(st.st_mode))
-						opened = open(path, O_WRONLY);
+						opened = open_target(path, O_WRONLY);
 					// zsh's clobberempty: an empty regular file may be overwritten.
 					else if (st.st_size == 0 && S_ISREG(st.st_mode) &&
 					         _state.opts().on(zsh_opt::opt::clobberempty)) [[unlikely]]
-						opened = open(path, O_WRONLY | O_TRUNC);
+						opened = open_target(path, O_WRONLY | O_TRUNC);
 					else
 						errno = EEXIST;
 				}
@@ -1209,24 +1288,23 @@ bool tree_walking_executor::open_onto(token_kind op, int fd, std::string_view ta
 			[[fallthrough]];
 		case token_kind::clobber:
 			// `>|` overrides noclobber, which is the whole reason the operator exists.
-			opened = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+			opened = open_target(path, O_WRONLY | O_CREAT | O_TRUNC);
 			break;
 		case token_kind::dgreat:
 			// zsh's noclobber covers `>>` too: it appends to a file that exists
 			// and creates none, unless appendcreate - which sh and ksh have on.
-			opened = open(path,
+			opened = open_target(path,
 			              _state.opts().no_clobber && !_state.opts().on(zsh_opt::opt::appendcreate)
 			                  ? O_WRONLY | O_APPEND
-			                  : O_WRONLY | O_CREAT | O_APPEND,
-			              0666);
+			                  : O_WRONLY | O_CREAT | O_APPEND);
 			break;
 		case token_kind::dgreat_clobber:
 			// zsh's `>>|` and `>>!`: append, creating the file whatever
 			// noclobber and appendcreate say.
-			opened = open(path, O_WRONLY | O_CREAT | O_APPEND, 0666);
+			opened = open_target(path, O_WRONLY | O_CREAT | O_APPEND);
 			break;
 		case token_kind::less_great:
-			opened = open(path, O_RDWR | O_CREAT, 0666);
+			opened = open_target(path, O_RDWR | O_CREAT);
 			break;
 		case token_kind::great_and:
 		case token_kind::less_and: {
@@ -1294,6 +1372,8 @@ bool tree_walking_executor::open_onto(token_kind op, int fd, std::string_view ta
 			return true;
 	}
 
+	if (opened == kOpenGivenUp)
+		return false;
 	if (opened == -1) {
 		if (_state.opts().on(zsh_opt::opt::zshdiagnostics))
 			report_zsh_errno({}, errno, target);
@@ -2556,11 +2636,16 @@ bool tree_walking_executor::fork_out_of_layer(shell_state::unscoped why) {
 		char buffer[4096];
 		pollfd watched[2] = {{ends[0], POLLIN, 0}, {life[0], POLLIN, 0}};
 		for (;;) {
-			const int ready = ::poll(watched, watched[1].fd >= 0 ? 2 : 1, -1);
-			if (ready < 0 && (errno != EINTR || hung_up()))
-				break;
-			if (ready <= 0)
-				continue;
+			{
+				interruptible_wait wait{ends[0]};
+				if (hung_up())
+					break;
+				const int ready = ::poll(watched, watched[1].fd >= 0 ? 2 : 1, -1);
+				if (ready < 0 && errno != EINTR)
+					break;
+				if (ready <= 0 || wait.cut())
+					continue;
+			}
 			// What the child wrote before it said it was leaving comes first.
 			if (watched[0].revents != 0) {
 				const ssize_t got = ::read(ends[0], buffer, sizeof(buffer));
@@ -2654,7 +2739,7 @@ void tree_walking_executor::drain_pending_captures(const tl::string* sink) noexc
 		}
 		char buffer[4096];
 		for (;;) {
-			const ssize_t got = ::read(pending.fd, buffer, sizeof(buffer));
+			const ssize_t got = read_unless(pending.fd, buffer, sizeof(buffer), &hung_up);
 			if (got < 0 && errno == EINTR && !hung_up())
 				continue;
 			if (got <= 0)
@@ -3905,6 +3990,9 @@ void tree_walking_executor::run_pending_traps() {
 		const std::optional<int> outer = _state.trap_entry_status();
 		_state.set_trap_entry_status(saved);
 		_trap_running.set(static_cast<size_t>(signo));
+		// A shell already on its way out - dash's `: <fifo` that a signal ended -
+		// runs the whole body, and leaves with the status it had.
+		const bool leaving = std::exchange(_exit_requested, false);
 		const int in_trap = run_trap_action(signo, function, command);
 		_trap_running.reset(static_cast<size_t>(signo));
 		_state.set_trap_entry_status(outer);
@@ -3922,15 +4010,17 @@ void tree_walking_executor::run_pending_traps() {
 		// what makes `trap '(exit 2)' EXIT; (exit 1); exit` still exit 1.
 		if (_exit_requested)
 			_state.set_last_status(in_trap);
-		else
+		else {
 			_state.set_last_status(saved);
+			_exit_requested = leaving;
+		}
 	}
 	// Put back AFTER the loop: noted inside it, take_pending would hand the same
 	// signal straight back and this would spin.
 	if (deferred.any())
 		for (int s = 1; s < kMaxSignal; ++s)
 			if (deferred.test(static_cast<size_t>(s)))
-				_state.signals().note_pending(s);
+				_state.signals().defer_pending(s);
 	if (interrupted_by == 0)
 		return;
 
@@ -4491,22 +4581,20 @@ void write_select_menu(const tl::arena_array<std::string_view>& items, size_t co
 	std::fwrite(out.data(), 1, out.size(), stderr);
 }
 
-// One line of standard input, without its newline; false at end of input with
+// One line of standard input, without its newline; `end` at end of input with
 // nothing read. A byte at a time, so nothing past the line is taken from a
-// pipe the body reads next.
-bool read_select_line(tl::string& line) {
+// pipe the body reads next, and a keyboard interrupt ends it as it ends `read`.
+byte_read read_select_line(shell_state& state, tl::string& line) {
 	line.clear();
 	bool any = false;
 	for (;;) {
 		char c = 0;
-		const ssize_t got = ::read(STDIN_FILENO, &c, 1);
-		if (got == -1 && errno == EINTR && !hung_up())
-			continue;
-		if (got <= 0)
-			return any;
+		const byte_read got = read_byte(state, STDIN_FILENO, c);
+		if (got != byte_read::byte)
+			return got == byte_read::end && any ? byte_read::byte : got;
 		any = true;
 		if (c == '\n')
-			return true;
+			return byte_read::byte;
 		line += c;
 	}
 }
@@ -4536,9 +4624,9 @@ bool read_select_line(tl::string& line) {
 			std::string_view prompt = "?# ";
 			(void)_state.lookup("PS3", prompt);
 			std::fwrite(prompt.data(), 1, prompt.size(), stderr);
-			if (!read_select_line(line)) {
+			if (const byte_read got = read_select_line(_state, line); got != byte_read::byte) {
 				std::fputc('\n', stderr);
-				return status;
+				return got == byte_read::end ? status : 128 + (hung_up() ? SIGHUP : SIGINT);
 			}
 			if (!line.empty())
 				break;
@@ -6739,7 +6827,12 @@ tree_walking_executor::spawn_without_fork(tl::arena_array<char*>& argv, const sp
 			return {.pid = 0, .status = 1};
 		}
 	}
-	if (!apply_redirections(t, command, &saved)) {
+	const bool in_subshell = ctx.input_fd != STDIN_FILENO || ctx.output_fd != STDOUT_FILENO;
+	const opener outer =
+		std::exchange(_opens_for, in_subshell ? opener::subshell : opener::command);
+	const bool redirected = apply_redirections(t, command, &saved);
+	_opens_for = outer;
+	if (!redirected) {
 		restore_fds(saved);
 		return {.pid = 0, .status = redirection_error_status()};
 	}
@@ -9043,9 +9136,12 @@ int tree_walking_executor::run_wait(char* const* argv) {
 			                                          return std::ranges::find(p.pids, target) != p.pids.end();
 		                                          });
 		    job != _background_pipelines.end()) {
-			status = wait_background_pipeline(*job);
+			int signo = 0;
+			status = wait_background_pipeline(*job, signo);
 			if (hung_up()) [[unlikely]]
 				return 128 + SIGHUP;
+			if (signo != 0)
+				return status;
 			_background_pipelines.erase(job);
 			continue;
 		}
@@ -9084,43 +9180,94 @@ int tree_walking_executor::run_wait(char* const* argv) {
 	return status;
 }
 
+namespace {
+
+// A descriptor that poll finds readable once `pid` has exited, or -1.
+int exit_descriptor(pid_t pid) noexcept {
+#if defined(__APPLE__)
+	const int kq = ::kqueue();
+	struct kevent64_s change{};
+	EV_SET64(&change, static_cast<uint64_t>(pid), EVFILT_PROC, EV_ADD, NOTE_EXIT, 0, 0, 0, 0);
+	if (kq >= 0 && ::kevent64(kq, &change, 1, nullptr, 0, 0, nullptr) != 0) {
+		::close(kq);
+		return -1;
+	}
+	return kq;
+#elif defined(__linux__) && defined(SYS_pidfd_open)
+	return static_cast<int>(::syscall(SYS_pidfd_open, pid, 0));
+#else
+	(void)pid;
+	return -1;
+#endif
+}
+
+} // namespace
+
 // POSIX XCU 2.11: a signal with a trap that arrives while `wait` blocks makes
-// it return at once, with a status above 128, and the trap runs after it. The
-// handlers lose SA_RESTART for the wait so the waitpid sees the EINTR. 0 with
-// `signo` set when that is what ended it; the child is not reaped then.
-// SIGCHLD is not one: a CHLD trap fires for the very exit being waited for,
-// and bash, zsh and dash all report that child's status.
-[[gnu::noinline]] pid_t tree_walking_executor::reap_for_wait(pid_t pid, int* status, int& signo) {
+// it return at once, with a status above 128, and the trap runs after it. So
+// does Ctrl-C at a prompt, with no trap. That signal, or 0 once the child has
+// exited - or was never one - and the reap does not block. SIGCHLD is not one: a
+// CHLD trap fires for the very exit being waited for, and bash, zsh and dash all
+// report that child's status.
+//
+// NOT IN waitpid (#472). A signal that lands just before it is lost to it, and
+// an interactive host parks the wait and hears of a child only. What is waited
+// for is a descriptor, which a signal takes away (interruptible_wait) and a host
+// can poll. Where there is none to be had, waitpid it is, the handlers without
+// SA_RESTART.
+[[gnu::noinline]] int tree_walking_executor::await_exit(pid_t pid) {
 	signal_state& sigs = _state.signals();
-	if (!sigs.any_signal_handler())
-		return reap(pid, 0, status);
-	const auto trapped_arrival = [&sigs]() {
+	if (pid <= 0 || (!sigs.any_signal_handler() && !sigs.interrupts_command(SIGINT)))
+		return 0;
+	const auto arrival = [&sigs]() {
 		if (sigs.any_pending())
 			for (int s = 1; s < kMaxSignal; ++s)
-				if (s != SIGCHLD && sigs.pending(s) && sigs.disposition_of(s) == disposition::handler)
+				if (s != SIGCHLD && sigs.pending(s) &&
+				    (sigs.disposition_of(s) == disposition::handler || sigs.interrupts_command(s)))
 					return s;
 		return 0;
 	};
-	sigs.set_restart(false);
-	pid_t got = 0;
-	for (;;) {
-		if ((signo = trapped_arrival()) != 0) {
-			got = 0;
-			break;
+	if (const int signo = arrival(); signo != 0 || !still_running(pid))
+		return signo;
+	const int fd = exit_descriptor(pid);
+	int signo = 0;
+	if (fd < 0) [[unlikely]] {
+		sigs.set_restart(false);
+		siginfo_t info{};
+		while ((signo = arrival()) == 0 && !hung_up() &&
+		       ::waitid(P_PID, static_cast<id_t>(pid), &info, WEXITED | WNOWAIT) == -1 &&
+		       errno == EINTR) {
 		}
-		got = reap(pid, 0, status);
-		if (got == -1 && errno == EINTR && !hung_up())
-			continue;
-		break;
+		sigs.set_restart(true);
+		return signo;
 	}
-	sigs.set_restart(true);
-	return got;
+	while (still_running(pid)) {
+		const interruptible_wait wait{fd};
+		if ((signo = arrival()) != 0 || hung_up())
+			break;
+		before_blocking();
+		const int watched[] = {fd};
+		_state.cooperation().await_deadline(-1, watched);
+	}
+	::close(fd);
+	return signo;
+}
+
+// `wait`'s reap: 0 with `signo` set when a signal ended it, and the child is not
+// reaped then.
+[[gnu::noinline]] pid_t tree_walking_executor::reap_for_wait(pid_t pid, int* status, int& signo) {
+	signo = await_exit(pid);
+	return signo != 0 ? 0 : reap(pid, 0, status);
 }
 
 // `wait` on any stage of `a | b &` waits for EVERY stage (#307), as dash waits
 // for the job, so none is left a zombie. The status is composed as a foreground
 // pipeline's is: the last stage's, or under `pipefail` the rightmost failure.
-int tree_walking_executor::wait_background_pipeline(const background_pipeline& job) {
+int tree_walking_executor::wait_background_pipeline(const background_pipeline& job, int& signo) {
+	// None is reaped before all are over, so an interrupted wait can be made again.
+	for (const pid_t pid : job.pids)
+		if ((signo = await_exit(pid)) != 0)
+			return 128 + signo;
 	int last_status = 127;
 	int rightmost_failure = 0;
 	for (size_t i = 0; i < job.pids.size(); ++i) {
@@ -9415,7 +9562,10 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 			// failure and not one inherited from something earlier.
 			std::clearerr(stdout);
 		}
+		const opener outer =
+			std::exchange(_opens_for, builtin.extension ? opener::command : opener::shell);
 		const bool ok = apply_redirections(t, n, &saved);
+		_opens_for = outer;
 		builtin_result result{};
 		// POSIX: assignments preceding a SPECIAL builtin persist afterwards; before a
 		// regular one they apply only for its duration. Not cosmetic - it is why
@@ -10860,7 +11010,7 @@ void tree_walking_executor::record_pipeline(const tree& t, node_index n, const i
 void tree_walking_executor::drain_capture(int fd, tl::arena_array<char>& out) {
 	char buffer[4096];
 	while (!hung_up()) {
-		const ssize_t got = read(fd, buffer, sizeof(buffer));
+		const ssize_t got = read_unless(fd, buffer, sizeof(buffer), &hung_up);
 		if (got < 0 && errno == EINTR)
 			continue;
 		if (got <= 0)
@@ -11498,7 +11648,7 @@ namespace {
 void read_to_end(int fd, tl::string& sink) noexcept {
 	char buffer[4096];
 	while (!hung_up()) {
-		const ssize_t got = ::read(fd, buffer, sizeof(buffer));
+		const ssize_t got = read_unless(fd, buffer, sizeof(buffer), &hung_up);
 		if (got < 0 && errno == EINTR)
 			continue;
 		if (got <= 0)
@@ -11569,12 +11719,16 @@ drain_end read_while_running(int fd, pid_t pid, tl::string& sink) noexcept {
 		}
 		while (watched) {
 			struct kevent64_s events[2];
+			interruptible_wait wait{kq};
+			if (hung_up())
+				break;
 			const int got = ::kevent64(kq, nullptr, 0, events, 2, 0, nullptr);
 			if (got < 0) {
-				if (errno == EINTR && !hung_up())
+				if (errno == EINTR || wait.cut())
 					continue;
 				break;
 			}
+			wait.finish();
 			bool exited = false;
 			for (int i = 0; i < got; ++i) {
 				if (events[i].filter == EVFILT_PROC) {

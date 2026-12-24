@@ -874,6 +874,28 @@ void recheck(followed& f, const follow_plan& plan) {
 	return false;
 }
 
+// A descriptor that never has anything to say.
+class silent_pipe {
+public:
+	silent_pipe() = default;
+	~silent_pipe() {
+		for (const int end : _ends)
+			if (end >= 0)
+				::close(end);
+	}
+	silent_pipe(const silent_pipe&) = delete;
+	silent_pipe& operator=(const silent_pipe&) = delete;
+	[[nodiscard]] int fd() noexcept {
+		if (_ends[0] < 0 && ::pipe(_ends) == 0)
+			for (const int end : _ends)
+				(void)::fcntl(end, F_SETFD, FD_CLOEXEC);
+		return _ends[0];
+	}
+
+private:
+	int _ends[2] = {-1, -1};
+};
+
 // The loop. `status` is what the initial pass earned, and is the answer when the
 // writer is gone (`--pid`); coreutils' "no files remaining" is a failure of its
 // own, and an interrupt is 130.
@@ -883,6 +905,7 @@ void recheck(followed& f, const follow_plan& plan) {
 	bool writer_dead = false;
 	const bool monitor_output = output_is_monitored();
 	follow_watch watching;
+	silent_pipe quiet;
 	const bool by_name = plan.mode == follow_mode::name;
 	for (;;) {
 		// THE INTERRUPT IS ASKED AT THE TOP, not only after a wait: a file that
@@ -1018,8 +1041,16 @@ void recheck(followed& f, const follow_plan& plan) {
 			if (plan.pid == 0)
 				ms = by_name ? recheck_ms(plan) : -1;
 		}
+		// AND A SIGNAL THAT ENDS THE UTILITY, wherever it lands (#472): it takes
+		// the watch away. Polling, there is a pipe that nobody writes to for it.
+		if (count == 0 && runtime::g_caught != 0)
+			wake[count++] = quiet.fd();
 		if (monitor_output)
 			wake[count++] = STDOUT_FILENO;
+		const runtime::interruptible_wait wait{wake[0]};
+		if (runtime::utility_ended())
+			continue;
+		runtime::before_blocking();
 		state.cooperation().await_deadline(ms, std::span<const int>{wake.data(), count});
 	}
 }
