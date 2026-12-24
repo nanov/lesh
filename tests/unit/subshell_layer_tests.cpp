@@ -808,6 +808,17 @@ TEST_F(SubshellLayerEquivalence, StylesComeBack) {
 	          "in 1\nin 1 in 9\nin 1\nin 1\ntrap 1\n1\n");
 }
 
+// #347: `zparseopts -D` in a body changes the body's arguments only.
+TEST_F(SubshellLayerEquivalence, ZparseoptsInABody) {
+	EXPECT_EQ(run("p() { local -a o; local -A A; zparseopts -D -a o -A A -- q v+: -long:; echo \"o:$o A:$A[-v]$A[--long] $#:$*\"; }\n"
+	              "p -q -v1 -v 2 --long 3 rest; echo \"$(p -v1 a b)\"; x=$(set -- -q z; zparseopts -D q=q; echo \"$q $*\"; p \"$@\" -q); echo \"$x [$q] $#\"\n"
+	              "set -- -q top; echo $(zparseopts -D q=q; echo $q $*) $*; zparseopts -D q=q; echo $q $*; p -q x | cat; cat <(p -q y)\n"
+	              "trap 'p -v t u' USR1; kill -USR1 $$; w() { zparseopts -D -E - q=q; echo $(echo $*; zformat -f r '%5x|' x:$1; echo \"$r\") $r; }; w a -q b\n")
+	              .out,
+	          "o:-q -v 1 -v 2 --long 3 A:123 1:rest\no:-v 1 A:1 2:a b\n-q z\no: A: 2:z -q [] 0\n"
+	          "-q top -q top\n-q top\no:-q A: 1:x\no:-q A: 1:y\no:-v t A:t 1:u\na b a |\n");
+}
+
 // #444: math functions, and a call of one is an effect every lane contains:
 // the no-fork lanes for a pure builtin, a here-string and an external included.
 TEST_F(SubshellLayerEquivalence, MathFunctionsAndTheirEffectsStayInside) {

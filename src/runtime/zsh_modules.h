@@ -43,7 +43,8 @@ inline constexpr module_feature kParameter[] = {
 };
 inline constexpr module_feature kLimits[] = {{'b', "ulimit"}};
 inline constexpr module_feature kZle[] = {{'b', "bindkey"}, {'b', "zle"}};
-inline constexpr module_feature kUtilities[] = {{'b', "zstyle"}};
+inline constexpr module_feature kUtilities[] = {
+	{'b', "zformat"}, {'b', "zparseopts"}, {'b', "zstyle"}};
 } // namespace module_features
 
 // Sorted by name, the order `zmodload` lists.

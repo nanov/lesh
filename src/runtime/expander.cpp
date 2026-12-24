@@ -3873,8 +3873,8 @@ bool expander::expand_is_set(std::string_view spec) noexcept {
 	return true;
 }
 
-// `${(P)n}` at the start of `rest`, where it names a hash: the hash's
-// name with what follows, else `rest` as it is.
+// `${(P)n}` at the start of `rest`, where it names a hash, or an array with a
+// subscript after it: that name with what follows, else `rest` as it is.
 std::string_view expander::through_nested_hash(std::string_view rest) noexcept {
 	const size_t close = rest.find('}');
 	if (close == std::string_view::npos)
@@ -3882,14 +3882,15 @@ std::string_view expander::through_nested_hash(std::string_view rest) noexcept {
 	std::string_view name = rest.substr(2, close - 2);
 	name.remove_prefix(3);
 	const std::string_view after = rest.substr(close + 1);
-	if (!is_assignable_name(name) ||
+	if (name.empty() || parameter_name_length(name) != name.size() ||
 	    (!after.empty() && (lesh::string_utils::is_valid_var_name_non_first_char(
 	                           static_cast<unsigned char>(after[0])))))
 		return rest;
 	if (!indirect_target(name, name) || !is_assignable_name(name))
 		return rest;
 	parameter_value v;
-	if (!_params.lookup_value(name, v) || !v.is_hash())
+	if (!_params.lookup_value(name, v) ||
+	    !(v.is_hash() || (v.is_array && after.starts_with('['))))
 		return rest;
 	char* const text = _blocks.take(name.size() + after.size() + 1, 1);
 	copy_bytes(text, name.data(), name.size());

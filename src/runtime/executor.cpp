@@ -12915,7 +12915,8 @@ bool tree_walking_executor::builtin_fits_layer(const builtin_lookup& builtin,
 	    name == "float" || name == "cd" || name == "pushd" || name == "popd" || name == "dirs" ||
 	    name == "getopts" || name == "unfunction" || name == "setopt" || name == "unsetopt" ||
 	    name == "shopt" || name == "whence" || name == "which" || name == "where" || name == "unalias" ||
-	    name == "unhash" || name == "zmodload" || name == "zstyle")
+	    name == "unhash" || name == "zmodload" || name == "zstyle" ||
+	    name == "zparseopts" || name == "zformat")
 		return true;
 	// Every form of these either lists on fd 1 or makes a change the layer
 	// saves: aliases (global or not), the command table, the mask, the

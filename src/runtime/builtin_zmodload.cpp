@@ -83,6 +83,8 @@ builtin_result give_scalar(shell_state& state, std::string_view name, std::strin
 	constexpr builtin_result kAborts{1, control_flow::exit_shell, 1, failure_kind::aborts};
 	const std::size_t bracket = name.find('[');
 	if (bracket == std::string_view::npos || !name.ends_with(']')) {
+		if (!name.empty() && name.find_first_not_of("0123456789") == std::string_view::npos)
+			return {state.assign_positional(name, value, false) ? status : 1};
 		if (!named_well(name))
 			return kAborts;
 		return state.set(name, value) ? builtin_result{status} : refused(name);
