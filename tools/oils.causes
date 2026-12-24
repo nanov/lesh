@@ -1018,7 +1018,6 @@ bugs:323	zsh	subscripts
 bugs:438	zsh	dollar-bracket
 builtin-bracket:144	zsh	test-edges
 builtin-dirs:44	zsh	usage-status
-builtin-kill:287	zsh	jobspec
 builtin-kill:333	zsh	jobspec
 builtin-misc:4	zsh	history
 builtin-printf:557	zsh	printf-range

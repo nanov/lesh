@@ -1621,7 +1621,7 @@ TEST(UiPty, DisownNamesTheLastJobOrAPid) {
 	shell.type("disown; echo none-$?\r");
 	EXPECT_TRUE(shell.wait_for("no current job") && shell.wait_for("none-1")) << shell.seen();
 	shell.type("disown 1; echo other-$?\r");
-	EXPECT_TRUE(shell.wait_for("job not found: 1") && shell.wait_for("other-1")) << shell.seen();
+	EXPECT_TRUE(shell.wait_for("job not found: 1") && shell.wait_for("other-127")) << shell.seen();
 	// A subshell has no jobs of its own, and the shell keeps its.
 	shell.type("sleep 60 & (disown); echo sub-$?; disown $!; echo mine-$?\r");
 	EXPECT_TRUE(shell.wait_for("sub-1") && shell.wait_for("mine-0")) << shell.seen();
