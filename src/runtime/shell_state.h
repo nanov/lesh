@@ -1914,6 +1914,11 @@ public:
 	// notes.txt`. In the alias table, under names no alias can have, so a layer
 	// undoes them and a tree may view them as it does the others.
 	void set_suffix_alias(std::string_view suffix, std::string_view value);
+	// `typeset -fu name`: a function that loads itself when it is called.
+	void define_autoload_stub(std::string_view name, bool no_aliases) {
+		set_function_text(name, no_aliases ? "builtin autoload -XU" : "builtin autoload -X", false);
+		set_function_flags(name, function_undefined, 0);
+	}
 	// --- zsh's `disable` and `enable` (#347, builtin_disable.cpp) ---------------
 	// The table is the option's letter, 'b' for builtins.
 	bool set_disabled(char table, std::string_view name, bool off);

@@ -312,6 +312,7 @@ builtin_result typeset_functions(shell_state& state, char** argv) {
 	bool declare_lines = false;  // bash's `declare -F`
 	bool match = false;
 	uint16_t set = 0, clear = 0;
+	char autoload = '\0';  // `typeset -fu name`
 	size_t i = 1;
 	for (; argv[i] != nullptr; ++i) {
 		const std::string_view word{argv[i]};
@@ -331,12 +332,20 @@ builtin_result typeset_functions(shell_state& state, char** argv) {
 					if (minus) set |= shell_state::function_traced;
 					else clear |= shell_state::function_traced;
 					break;
+				case 'u':
+				case 'U': autoload = word[k]; break;
 				default: break;
 			}
 		}
 	}
 	char** operands = argv + i;
 	output_sink out{state.captured_output()};
+	if (autoload != '\0' && *operands != nullptr && state.like_zsh()) {
+		for (char** at = operands; *at != nullptr; ++at)
+			if (!state.has_function(*at))
+				state.define_autoload_stub(*at, autoload == 'U');
+		return {0};
+	}
 	if ((set | clear) != 0 && *operands != nullptr) {
 		int status = 0;
 		for (char** at = operands; *at != nullptr; ++at)

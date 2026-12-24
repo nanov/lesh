@@ -5392,7 +5392,8 @@ namespace {
 
 } // namespace
 
-int tree_walking_executor::load_function(std::string_view name, const tl::string& file) {
+int tree_walking_executor::load_function(std::string_view name, const tl::string& file,
+                                         bool ksh_style) {
 	tl::string text;
 	{
 		const int fd = ::open(file.c_str(), O_RDONLY | O_CLOEXEC);
@@ -5413,7 +5414,7 @@ int tree_walking_executor::load_function(std::string_view name, const tl::string
 		tl::buffer_pool pool{BUFFER_POOL_SIZE};
 		const shell_state::alias_hold hold{_state};
 		const tree t = syntax::parse(pool, text, &_state);
-		if (defines_only(t, name))
+		if (ksh_style || defines_only(t, name))
 			return run_source(text, false, file);
 	}
 	tl::string wrapped;
@@ -5488,8 +5489,13 @@ std::string_view tree_walking_executor::stub_directory(std::string_view name) co
 
 // zsh's words for a function no file defines, with zsh's prefix when its
 // diagnostics are on.
-[[gnu::cold]] void tree_walking_executor::report_not_found(std::string_view name) const {
-	if (_state.opts().on(zsh_opt::opt::zshdiagnostics))
+[[gnu::cold]] void tree_walking_executor::report_not_found(std::string_view name,
+                                                           std::string_view from) const {
+	if (!from.empty() && _state.opts().on(zsh_opt::opt::zshdiagnostics))
+		std::fprintf(stderr, "%.*s:1: %.*s: function definition file not found\n",
+		             static_cast<int>(from.size()), from.data(), static_cast<int>(name.size()),
+		             name.data());
+	else if (_state.opts().on(zsh_opt::opt::zshdiagnostics))
 		report_zsh({}, "%.*s: function definition file not found", static_cast<int>(name.size()),
 		           name.data());
 	else
@@ -5532,9 +5538,15 @@ int tree_walking_executor::run_autoload(char** argv) {
 	// `autoload -X [dir]` inside a function: load that function's definition
 	// over it and run it with the arguments the call was given.
 	if (load_self) {
-		// The function running is the zsh frame's name, which every call sets.
-		const std::string_view running = _state.zsh_frame_now().name;
-		if (_function_depth == 0 || running.empty() || _state.lookup_function(running) == nullptr) {
+		// The function running is the zsh frame's name, which every call sets,
+		// under the frames of an `eval` or two.
+		const shell_state::zsh_frame* frame = &_state.zsh_frame_now();
+		while (frame->what == shell_state::zsh_frame::kind::eval && frame->outer != nullptr)
+			frame = frame->outer;
+		const std::string_view running = frame->name;
+		const shell_state::function_definition* const self =
+			_function_depth == 0 || running.empty() ? nullptr : _state.lookup_function(running);
+		if (self == nullptr) {
 			report("autoload: -X: not in a function");
 			return 1;
 		}
@@ -5542,15 +5554,31 @@ int tree_walking_executor::run_autoload(char** argv) {
 		const std::string_view dir = argv[i] != nullptr ? std::string_view{argv[i]} : std::string_view{};
 		const tl::string file = find_function_file(name, dir, fpath_too || dir.empty());
 		if (file.empty()) {
-			report_not_found(name);
+			// A stub's line is the function's, and a hand-written one's an eval's.
+			report_not_found(name, (self->flags & shell_state::function_undefined) != 0
+			                           ? name.view() : std::string_view{"(eval)"});
 			return 1;
 		}
-		const int loaded = load_function(name, file);
+		// ksh's way, `autoload -k` or kshautoload without -z: the file is run,
+		// and defines the function.
+		static constexpr auto kKshAutoload = static_cast<size_t>(zsh_opt::row("kshautoload"));
+		const bool ksh_style =
+			letters.view().find('k') != std::string_view::npos ||
+			(letters.view().find('z') == std::string_view::npos && _state.zsh_option_on(kKshAutoload));
+		const int loaded = load_function(name, file, ksh_style);
 		if (loaded != 0)
 			return loaded;
+		if (ksh_style) {
+			const auto* const now = _state.lookup_function(name);
+			if (now == nullptr || (now->flags & shell_state::function_undefined) != 0) {
+				report_zsh({}, "%s: function not defined by file", name.c_str());
+				return 1;
+			}
+		}
+		// What the body defines on this first run came from the file too.
 		tl::string call{name};
 		call.append(" \"$@\"");
-		return run_source(call);
+		return run_source(call, false, file);
 	}
 
 	int status = 0;
