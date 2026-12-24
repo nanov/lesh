@@ -546,7 +546,7 @@ public:
 	// `$builtins`, `$parameters` (a name's type, as `(t)` says it) and
 	// `$nameddirs`. One key is looked up, never found in a listing of all.
 	enum class zsh_hash : uint8_t {
-		functions, options, commands, aliases, galiases, saliases, builtins, parameters, nameddirs, none
+		functions, options, commands, aliases, galiases, saliases, builtins, parameters, nameddirs, modules, none
 	};
 	// One test of length and first letter on every variable read; the names and
 	// the emulation are asked out of line.
@@ -1937,6 +1937,16 @@ public:
 	void remove_math_functions(std::string_view name, bool pattern);
 	[[nodiscard]] const zsh_tables* zsh_tables_or_null() const noexcept { return _zsh_tables; }
 
+	// --- zsh's modules (#347, runtime/builtin_zmodload.cpp) ------------------------
+	[[nodiscard]] const module_state& modules() const noexcept;
+	[[nodiscard]] bool module_loaded(std::size_t m) const noexcept;
+	[[nodiscard]] std::uint64_t module_on(std::size_t m) const noexcept;  // its features' bits
+	// Whether a module's feature works now; true for a name no module has.
+	[[nodiscard, gnu::cold]] bool module_has(char kind, std::string_view name) const noexcept;
+	// The tables above, for a write: made at the first one, saved by a layer.
+	zsh_tables& writable_zsh_tables();
+	void note_modules_changed() noexcept { refresh_recorded_mode(); }
+
 	// --- zsh's named directories (#444, runtime/zsh_tables.h) --------------------
 	//
 	// The sh and bash presets have none: `~name` there is a user and nothing
@@ -3233,7 +3243,6 @@ private:
 	// Null until something is named; see zsh_tables.h. Owned.
 	zsh_tables* _zsh_tables = nullptr;
 	// The table, made if need be and saved for the open layer: every write's door.
-	zsh_tables& writable_zsh_tables();
 	static void drop_zsh_tables(zsh_tables*& tables) noexcept;
 	[[nodiscard]] bool absolute_parameter(std::string_view name, std::string_view& path) const;
 	// Interactive zsh's: a `~name` that found a parameter or a user names it.

@@ -182,6 +182,7 @@ constexpr struct { std::string_view name; zsh_hash what; } kHashes[] = {
 	{"commands", zsh_hash::commands}, {"aliases", zsh_hash::aliases},
 	{"galiases", zsh_hash::galiases}, {"saliases", zsh_hash::saliases}, {"builtins", zsh_hash::builtins},
 	{"parameters", zsh_hash::parameters}, {"nameddirs", zsh_hash::nameddirs},
+	{"modules", zsh_hash::modules},
 };
 
 // The longest `(t)` text: every attribute at once.
@@ -246,6 +247,13 @@ bool shell_state::lookup_table_key(zsh_hash which, std::string_view key,
 					out = row.path.view();
 					return true;
 				}
+			return false;
+		case zsh_hash::modules:
+			if (const std::size_t m = find_zsh_module(key);
+			    m != kNoZshModule && (module_loaded(m) || modules().autoloads[m] != 0)) {
+				out = module_loaded(m) ? "loaded" : "autoloaded";
+				return true;
+			}
 			return false;
 		case zsh_hash::functions:
 		case zsh_hash::options:
@@ -381,6 +389,11 @@ const shell_state::function_listing& shell_state::computed_listing(std::string_v
 		case zsh_hash::nameddirs:
 			for (const named_directory& row : named_directories())
 				add(row.name.view(), row.path.view());
+			break;
+		case zsh_hash::modules:
+			for (const zsh_module& row : kZshModules)
+				if (std::string_view how; lookup_table_key(which, row.name, how))
+					add(row.name, how);
 			break;
 		default: break;
 	}

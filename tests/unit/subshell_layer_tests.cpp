@@ -776,6 +776,21 @@ TEST_F(SubshellLayerEquivalence, NamedDirectoriesComeBack) {
 	          "/x []\nb=/3 /2 /3\n/c\nc=/c\n3 /1\na=/1\na=/1\n");
 }
 
+// #347: zsh's modules, and the parameters and autoloads that go with them.
+TEST_F(SubshellLayerEquivalence, ModulesComeBack) {
+	EXPECT_EQ(run("x=$(zmodload zsh/rlimits; zmodload -ab zsh/zpty zpty; zmodload; zmodload -ab | grep zpty)\n"
+	              "echo \"$x\"; zmodload; zmodload -ab | grep zpty; echo ${modules[zsh/rlimits]}\n"
+	              "zmodload zsh/rlimits; x=$(zmodload -u zsh/rlimits; echo $(zmodload zsh/rlimits; zmodload) $(zmodload))\n"
+	              "echo \"$x\"; zmodload\n"
+	              "f() { zmodload -u zsh/rlimits }; (f; zmodload); f; zmodload\n")
+	              .out,
+	          "zsh/main\nzsh/parameter\nzsh/rlimits\nzpty (zsh/zpty)\n"
+	          "zsh/main\nzsh/parameter\nautoloaded\n"
+	          "zsh/main zsh/parameter zsh/rlimits zsh/main zsh/parameter\n"
+	          "zsh/main\nzsh/parameter\nzsh/rlimits\n"
+	          "zsh/main\nzsh/parameter\nzsh/main\nzsh/parameter\n");
+}
+
 // #444: math functions, and a call of one is an effect every lane contains:
 // the no-fork lanes for a pure builtin, a here-string and an external included.
 TEST_F(SubshellLayerEquivalence, MathFunctionsAndTheirEffectsStayInside) {

@@ -18,6 +18,7 @@
 #include "leshtl/heap.h"
 #include "leshtl/small_string.h"
 #include "leshtl/vector.h"
+#include "runtime/zsh_modules.h"
 
 #include <cstdint>
 #include <string_view>
@@ -58,6 +59,9 @@ struct zsh_tables {
 	// Newest first, zsh's order for the listing. A handful at most, so a
 	// lookup reads them all.
 	tl::vector<math_function> math;
+	// `zmodload`'s (#347): what is on, and the autoloads of what lesh has not.
+	module_state modules;
+	tl::vector<module_autoload> autoloads;
 };
 
 // What a path is written under after a `~`: $HOME with no name, or a named

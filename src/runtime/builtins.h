@@ -247,7 +247,7 @@ struct builtin_descriptor {
 // `getopts` is regular and not special: POSIX 2.14 lists it nowhere in the
 // special set, so its failure must not exit a non-interactive shell - `getopts`
 // with too few operands has to report and carry on, the way dash does.
-inline constexpr std::array<builtin_descriptor, 72> kBuiltinTable = {{
+inline constexpr std::array<builtin_descriptor, 73> kBuiltinTable = {{
 	// POSIX XCU 2.14, the special builtins. The list is closed and the membership
 	// matters: a failure in one of these exits a non-interactive shell, and
 	// assignments preceding one persist.
@@ -447,6 +447,8 @@ inline constexpr std::array<builtin_descriptor, 72> kBuiltinTable = {{
 	 "unhash [-adfm] name..."},
 	{"disable", builtin_kind::regular, builtin_home::table, builtin_report::name,
 	 "disable [-afrsm] [name...]"},
+	{"zmodload", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "zmodload [-abcdefFilLmpsu] [-P array] [module [name...]]"},
 	// zsh's, and bash's with its own letters (-a -n -p -s).
 	{"enable", builtin_kind::regular, builtin_home::table, builtin_report::name,
 	 "enable [-afnmprs] [name...]"},
@@ -464,7 +466,7 @@ inline constexpr std::array<builtin_descriptor, 72> kBuiltinTable = {{
 }};
 // The rows only some presets have: zsh's alone, then `enable`, zsh's and
 // bash's, then bash's alone.
-inline constexpr size_t kZshBuiltins = 3;
+inline constexpr size_t kZshBuiltins = 4;
 inline constexpr size_t kBashBuiltins = 5;
 // The table without bash's own rows: what `help`, the completer and a shell in
 // any other preset see.
@@ -968,6 +970,8 @@ builtin_result builtin_unhash(shell_state& state, char** argv);
 // `functions -M` and `+M` (#444), math_functions.cpp: `string` is `-s`, `match`
 // `-m`. The status.
 int math_functions(shell_state& state, char** operands, bool remove, bool string, bool match);
+// zsh's modules (#347), over runtime/zsh_modules.h.
+builtin_result builtin_zmodload(shell_state& state, char** argv);
 // zsh's `whence`, `which` and `where`, and its `type`.
 builtin_result builtin_whence(shell_state& state, char** argv);
 // `alias` and `unalias` in the zsh and lesh presets (builtin_alias.cpp).

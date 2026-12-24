@@ -99,6 +99,15 @@ defined under. Calling the function installs it and puts every option back on
 return, unless the caller is already in the same sticky emulation (ADR-0016).
 _Avoid_: function emulation, per-function options.
 
+**zsh module** _[curated]_:
+A named set of features - builtins, parameters, math functions - that
+`zmodload` turns on and off (#347), in the presets with zsh's grammar. lesh
+loads no file for it: the features are compiled in, and
+`src/runtime/zsh_modules.h` lists the modules that exist. Every other module
+fails to load with status 1, so `zmodload zsh/x && ...` sees the truth. The
+features zsh autoloads work without a `zmodload` here too.
+_Avoid_: "plugin" for it, and "loaded" for a module lesh does not have.
+
 **State option** _[curated]_:
 A zsh option that states a fact about the shell: `interactive`, `shinstdin`,
 `singlecommand`, `zle`, `monitor`. `setopt` refuses to change it, `can't change

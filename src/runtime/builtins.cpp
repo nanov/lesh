@@ -6011,7 +6011,7 @@ constexpr entry kBuiltins[] = {
 	{"test", builtin_test}, {"[", builtin_test},
 	{"help", builtin_help},
 	{"hash", utility::hash}, {"unhash", builtin_unhash},
-	{"disable", builtin_disable},
+	{"disable", builtin_disable}, {"zmodload", builtin_zmodload},
 	{"type", utility::type},
 	{"ulimit", utility::ulimit}, {"umask", utility::umask},
 	{"print", builtin_print}, {"printf", builtin_printf},

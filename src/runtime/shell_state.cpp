@@ -2110,7 +2110,7 @@ size_t shell_state::describe_parameter(std::string_view name, char* out,
 	    zsh_array_named(name) != zsh_array::none)
 		put("special");
 	else if (v.is_hash() && computed_hash(name))
-		put(name == "builtins" || name == "parameters" ? "readonly-hide-hideval-special"
+		put(name == "builtins" || name == "parameters" || name == "modules" ? "readonly-hide-hideval-special"
 		                                               : "hide-hideval-special");
 	return n;
 }
