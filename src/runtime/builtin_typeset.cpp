@@ -223,6 +223,8 @@ char** parse_options(const shell_state& state, std::string_view who, char** argv
 	if (state.current_emulation().shell == emulation::bash) {
 		if (who == "export" || who == "readonly")
 			letters = "aAfnp";
+		else if (who == "declare" || who == "typeset" || who == "local")
+			letters = "aAfFgiIlnprtux";
 	} else if (who == "export") {
 		letters = "aEFhHiLlpRrTtUuZ";
 	}
@@ -1044,7 +1046,12 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 	const std::string_view who{argv[0]};
 	// `-f` and `+f` are about functions, not variables, and so is bash's
 	// `declare -F` - which in zsh is a floating-point attribute.
-	const bool bash_f = who == "declare" && state.current_emulation().shell == emulation::bash;
+	const bool in_bash = state.current_emulation().shell == emulation::bash;
+	const bool bash_f = in_bash && (who == "declare" || who == "typeset");
+	if (in_bash && who == "local" && state.scope_level() == 0) [[unlikely]] {
+		report("local: can only be used in a function");
+		return {1};
+	}
 	for (size_t i = 1; argv[i] != nullptr && (argv[i][0] == '-' || argv[i][0] == '+') &&
 	                   argv[i][1] != '\0' && std::strcmp(argv[i], "--") != 0;
 	     ++i)
@@ -1284,6 +1291,13 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 			else
 				complain(state, who, "%.*s: bad variable name", static_cast<int>(arg.size()),
 				         arg.data());
+			status = 1;
+			continue;
+		}
+
+		// bash makes no local over a readonly of the global scope.
+		if (make_local && in_bash && !state.is_local(name) && state.is_readonly(name)) [[unlikely]] {
+			shell_state::report_readonly(who, name);
 			status = 1;
 			continue;
 		}

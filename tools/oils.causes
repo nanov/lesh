@@ -75,14 +75,7 @@ cause	quoting	-	$"...", $'\c?' and quotes inside ${ }
 alias:112	bash	listings
 alias:130	bash	listings
 append:134	bash	append-declare
-arg-parse:13	bash	too-many
-arg-parse:28	bash	loop-control
-arith:354	bash	arith-status
-arith:585	bash	arith-status
-arith-context:53	bash	slices
-arith-context:65	bash	slices
 arith-context:115	bash	sparse
-arith-dynamic:26	bash	arith-status
 array:78	bash	sparse
 array:84	bash	sparse
 array:121	bash	sparse
@@ -91,7 +84,6 @@ array:179	bash	sparse
 array:275	bash	temp-env
 array:287	bash	temp-env
 array:347	bash	sparse
-array:353	bash	slices
 array:427	bash	sparse
 array:479	bash	bash-home
 array:495	bash	sparse
@@ -100,7 +92,6 @@ array:554	bash	sparse
 array:567	bash	sparse
 array:581	bash	sparse
 array:612	bash	array-subscript-words
-array:758	bash	sparse
 array:846	bash	sparse
 array:868	bash	sparse
 array:906	bash	sparse
@@ -172,9 +163,6 @@ assign-extended:847	bash	listings
 assign-extended:859	bash	listings
 assign-extended:946	bash	listings
 background:48	bash	wait-n
-background:55	bash	jobspec
-background:60	bash	jobspec
-background:64	bash	jobspec
 background:261	bash	wait-n
 background:319	bash	jobspec
 ble-features:3	bash	unset-dynamic
@@ -182,7 +170,6 @@ ble-features:47	bash	unset-dynamic
 ble-features:95	bash	unset-dynamic
 ble-features:128	bash	unset-dynamic
 ble-features:240	bash	unset-dynamic
-ble-idioms:70	bash	sparse
 ble-idioms:175	bash	sparse
 ble-idioms:394	bash	array-subscript-words
 ble-idioms:425	bash	array-subscript-words
@@ -216,8 +203,6 @@ builtin-bind:100	bash	bind
 builtin-bind:121	bash	bind
 builtin-bind:141	bash	bind
 builtin-bracket:32	bash	test-edges
-builtin-bracket:709	bash	test-edges
-builtin-cd:63	bash	usage-status
 builtin-completion:4	bash	completion
 builtin-completion:24	bash	completion
 builtin-completion:53	bash	completion
@@ -269,9 +254,6 @@ builtin-dirs:44	bash	help
 builtin-dirs:132	bash	help
 builtin-dirs:253	bash	help
 builtin-echo:243	bash	echo-escapes
-builtin-eval-source:17	bash	misc
-builtin-eval-source:170	bash	usage-status
-builtin-eval-source:343	bash	misc
 builtin-fc:5	bash	history
 builtin-fc:27	bash	history
 builtin-fc:49	bash	history
@@ -306,11 +288,8 @@ builtin-kill:128	bash	kill-forms
 builtin-kill:173	bash	kill-forms
 builtin-kill:214	bash	kill-forms
 builtin-kill:224	bash	kill-forms
-builtin-kill:236	bash	kill-forms
 builtin-kill:251	bash	jobspec
-builtin-kill:345	bash	kill-forms
 builtin-meta:146	bash	shopt
-builtin-meta:236	bash	usage-status
 builtin-meta:361	bash	help
 builtin-meta-assign:239	bash	help
 builtin-meta-assign:268	bash	help
@@ -342,16 +321,12 @@ dbracket:297	bash	syntax-status
 dbracket:347	bash	bash-home
 dbracket:364	bash	bash-home
 dbracket:390	bash	bash-home
-dbracket:459	bash	arith-status
-dparen:130	bash	assoc-arith
-exit-status:46	bash	exit-range
 for-expr:96	bash	grammar
 func-parsing:18	bash	grammar
 func-parsing:66	bash	grammar
 func-parsing:71	bash	grammar
 glob:69	bash	bash-home
 history-expand:3	bash	history
-if_:42	bash	loop-control
 interactive:327	bash	history
 interactive:348	bash	history
 interactive:358	bash	history
@@ -369,7 +344,6 @@ introspect:271	bash	stack
 known-differences:23	bash	grammar
 let:15	bash	grammar
 loop:52	bash	bash-home
-loop:162	bash	loop-control
 loop:564	bash	help
 nameref:556	bash	nameref
 nix-idioms:119	bash	append-declare
@@ -395,8 +369,6 @@ sh-options:432	bash	listings
 sh-options:453	bash	listings
 sh-usage:171	bash	locale
 sh-usage:222	bash	locale
-strict-options:96	bash	loop-control
-strict-options:102	bash	loop-control
 strict-options:187	bash	loop-control
 temp-binding:84	bash	unset-dynamic
 tilde:3	bash	bash-home
@@ -412,7 +384,6 @@ toysh:93	bash	bash-home
 toysh-posix:69	bash	misc
 toysh-posix:167	bash	empty-fields
 toysh-posix:202	bash	empty-fields
-type-compat:92	bash	arith-status
 type-compat:107	bash	sparse
 type-compat:122	bash	sparse
 var-op-bash:458	bash	at-ops
@@ -421,7 +392,6 @@ var-op-patsub:104	bash	var-ops
 var-op-patsub:127	bash	var-ops
 var-op-patsub:358	bash	var-ops
 var-op-patsub:373	bash	var-ops
-var-op-slice:385	bash	slices
 var-op-test:396	bash	var-ops
 var-op-test:674	bash	var-ops
 var-ref:168	bash	indirect

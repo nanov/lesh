@@ -94,6 +94,11 @@ enum class failure_kind {
 	// try_run_builtin sets it with `control_flow::exit_shell`, and the executor
 	// unwinds to the nearest `eval`, dot script or subshell rather than exiting.
 	aborts,
+	// bash's builtin handed too many operands (#469), with
+	// `control_flow::exit_shell`: back to the top, out of every function, loop,
+	// `eval` and dot script, where a script reads on with status 2. A subshell
+	// and `bash -c` end.
+	discards,
 };
 
 struct builtin_result {

@@ -769,6 +769,7 @@ private:
 		_expansion_error = true;
 		if (ex.zsh_error()) [[unlikely]] {
 			zsh_expansion_failed(ex.zsh_exit());
+			_arithmetic_abort = ex.arithmetic_error();
 			return true;
 		}
 		if (!_state.interactive())
@@ -815,6 +816,8 @@ private:
 	// `_exit_requested`, the unwind every construct already stops for, and
 	// `_aborting` says that this one is to be contained. Returns 1.
 	int abort_to_eval();
+	// bash's too many operands (failure_kind::discards).
+	int discard_to_top();
 	// zsh's nomatch (#338), already reported: zsh's error abort under
 	// errorabort, as for a refused readonly write, and otherwise the fatal
 	// expansion error POSIX makes of any other. `_no_match` makes the command's
@@ -827,7 +830,7 @@ private:
 			_exit_requested = true;
 			// bash's status for it in `bash -c` is 127, and 1 in a script.
 			if (_state.current_emulation().shell == emulation::bash && !_state.in_subshell() &&
-			    _state.is_command_string())
+			    _state.is_command_string() && !_state.opts().exit_on_error)
 				_exit_from_math = 127;
 			_state.set_last_status(1);
 			return;
@@ -881,7 +884,8 @@ private:
 	}
 	// bash's reading of the same abort (#469): it takes the rest of the LINE,
 	// and the script, the `eval` or the `.` it is on goes on with its next one.
-	// In a subshell, and under `set -e`, the shell ends.
+	// In a subshell the shell ends, and under `set -e` too unless the failure
+	// was arithmetic's.
 	// bash runs a `$( )` without the shell's `set -e` unless shopt's
 	// inherit_errexit is on (#469).
 	void clear_inherited_errexit() noexcept {
@@ -891,7 +895,7 @@ private:
 	}
 	[[nodiscard]] bool abandons_line() const noexcept {
 		return _state.current_emulation().shell == emulation::bash && !_state.in_subshell() &&
-		       !_state.opts().exit_on_error;
+		       (!_state.opts().exit_on_error || _arithmetic_abort);
 	}
 	// Where an `eval`, a dot script or a prompt line contains that abort:
 	// true when one reached it, having cleared it.
@@ -1793,6 +1797,8 @@ private:
 	tl::vector<pending_capture> _pending_captures;
 	// Set by `exit`, so the program loop stops rather than running the next command.
 	bool _exit_requested = false;
+	// The last abort came from arithmetic (abandons_line).
+	bool _arithmetic_abort = false;
 	// Set with `_exit_requested` by abort_to_eval: the unwind is zsh's error
 	// abort, which an `eval` or a dot script stops, not an `exit`.
 	bool _aborting = false;

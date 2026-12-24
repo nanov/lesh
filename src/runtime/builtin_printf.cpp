@@ -908,7 +908,7 @@ printf_status run_printf(shell_state& state, std::string_view who, bool zsh, con
 			break;
 	}
 	if (result == pass::failed)
-		return {zsh ? 1 : kUsage, true};
+		return {zsh || state.current_emulation().shell == emulation::bash ? 1 : kUsage, true};
 	return {e.status, false};
 }
 

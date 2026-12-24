@@ -495,14 +495,16 @@ builtin_result cd_to(shell_state& state, char** argv, bool stack_move) {
 		return {report_option_error("cd", parsed.err)};
 	// zsh words a failed cd as it words every failed call, and answers 1.
 	const bool zsh_words = state.opts().on(zsh_opt::opt::zshdiagnostics);
-	const auto failed = [zsh_words](std::string_view subject, int error) -> builtin_result {
+	// 2 in sh, dash's; 1 in bash.
+	const int failure = state.current_emulation().shell == emulation::bash ? 1 : 2;
+	const auto failed = [zsh_words, failure](std::string_view subject, int error) -> builtin_result {
 		if (zsh_words) {
 			report_zsh_errno("cd", error, subject);
 			return {1};
 		}
 		report("cd: %.*s: %s", static_cast<int>(subject.size()), subject.data(),
 		       std::strerror(error));
-		return {2};
+		return {failure};
 	};
 	cd_mode mode = resolved(parsed.opts.mode, state);
 	const bool require_pwd = parsed.opts.require_pwd;
@@ -567,7 +569,7 @@ builtin_result cd_to(shell_state& state, char** argv, bool stack_move) {
 			if (like_zsh)
 				return {0};
 			report("cd: HOME not set");
-			return {2};
+			return {failure};
 		}
 		operand.assign(home);
 		curpath = operand;
@@ -577,7 +579,7 @@ builtin_result cd_to(shell_state& state, char** argv, bool stack_move) {
 			if (like_zsh)
 				return {0};
 			report("cd: OLDPWD not set");
-			return {2};
+			return {failure};
 		}
 		operand.assign(previous);
 		curpath = operand;
@@ -593,7 +595,7 @@ builtin_result cd_to(shell_state& state, char** argv, bool stack_move) {
 			if (like_zsh)
 				return {0};
 			report("cd: : %s", std::strerror(ENOENT));
-			return {2};
+			return {failure};
 		}
 		curpath = operand;
 		if (operand[0] != '/') {
@@ -746,6 +748,17 @@ builtin_result cd_to(shell_state& state, char** argv, bool stack_move) {
 	}
 	return {status};
 }
+
+// bash's `NAME: too many arguments`, for a builtin of at most one operand.
+[[nodiscard]] bool bash_refuses_count(const shell_state& state, const char* who,
+                                      char* const* operands) {
+	if (operands[0] == nullptr || operands[1] == nullptr ||
+	    state.current_emulation().shell != emulation::bash)
+		return false;
+	report("%s: too many arguments", who);
+	return true;
+}
+constexpr builtin_result kBashDiscards{1, control_flow::exit_shell, 1, failure_kind::discards};
 
 builtin_result builtin_cd(shell_state& state, char** argv) {
 	return cd_to(state, argv, false);
@@ -1544,6 +1557,8 @@ builtin_result builtin_exit(shell_state& state, char** argv) {
 		        control_flow::exit_shell};
 	if (zsh_refuses_count(state, "exit", argv + operand, 0, 1))
 		return kZshRefused;
+	if (bash_refuses_count(state, "exit", argv + operand)) [[unlikely]]
+		return kBashDiscards;
 
 	// THE WORST OF THE FOUR `std::atoi` SITES, because a script's exit status is
 	// what its caller branches on: atoi answered 0 for `notanumber`, so
@@ -2945,7 +2960,10 @@ builtin_result builtin_kill(shell_state& state, char** argv) {
 
 	if (list) {
 		// dash reads only the first operand and ignores the rest.
-		return argv[i] != nullptr ? kill_list_one(argv[i]) : kill_list_all();
+		if (argv[i] == nullptr)
+			return kill_list_all();
+		const builtin_result one = kill_list_one(argv[i]);
+		return {one.status != 0 && state.current_emulation().shell == emulation::bash ? 1 : one.status};
 	}
 
 	int signo = SIGTERM;
@@ -2962,7 +2980,7 @@ builtin_result builtin_kill(shell_state& state, char** argv) {
 			// this message with nothing in it to say WHICH signal the shell had never
 			// heard of.
 			report("kill: %s: bad signal", signal_operand);
-			return {kKillUsageError};
+			return {state.current_emulation().shell == emulation::bash ? 1 : kKillUsageError};
 		}
 	}
 	// The ticket's case, and the reason for all of the above: a signal with no pid.
@@ -4379,7 +4397,7 @@ int getopts_step(shell_state& state, char** argv, bool& refused) {
 		}
 		report("getopts: %.*s: bad variable name",
 		       static_cast<int>(name.size()), name.data());
-		return 2;
+		return state.current_emulation().shell == emulation::bash ? 1 : 2;
 	}
 
 	// A leading colon in optstring hands the diagnostics to the CALLER: nothing is
@@ -5599,6 +5617,8 @@ builtin_result builtin_shift(shell_state& state, char** argv) {
 	const size_t operand = first_operand(argv);
 	size_t count = 1;
 	if (argv[operand] != nullptr) {
+		if (bash_refuses_count(state, "shift", argv + operand)) [[unlikely]]
+			return kBashDiscards;
 		// A shift count is a POSITIVE decimal integer, so the `shift_count` row takes
 		// no sign: `shift -1` is a malformed operand rather than a negative count,
 		// which is dash's reading and bash's and zsh's alike. Refused rather than
@@ -5607,8 +5627,14 @@ builtin_result builtin_shift(shell_state& state, char** argv) {
 		// already say better.
 		const numeric_result parsed =
 			parse_integer(argv[operand], numeric_site::shift_count);
-		if (parsed.status != numeric_parse::ok)
+		if (parsed.status != numeric_parse::ok) {
+			if (argv[operand][0] == '-' && state.current_emulation().shell == emulation::bash &&
+			    is_unsigned_integer(argv[operand] + 1)) {
+				report("shift: %s: shift count out of range", argv[operand]);
+				return {1};
+			}
 			return {report_bad_number("shift", argv[operand], parsed.status)};
+		}
 		count = static_cast<size_t>(parsed.value);
 	}
 	if (!state.shift_positional(count)) {
@@ -5701,11 +5727,16 @@ bool read_flow_level(const shell_state& state, std::string_view name, char* cons
 // error, and what dash answers. Both are SPECIAL, so try_run_builtin turns the
 // non-zero status into an exit for a non-interactive shell - which is what dash
 // does too. zsh makes it its error abort instead, status 1: the loop and the
-// rest of the `eval` are abandoned and the shell goes on. Not bash's, which
-// breaks the loop with status 1, so the bash preset keeps the floor's answer.
-builtin_result refused_flow_level(const shell_state& state) {
+// rest of the `eval` are abandoned and the shell goes on.
+builtin_result refused_flow_level(const shell_state& state, const char* operand) {
 	if (state.opts().on(zsh_opt::opt::zshdiagnostics) && state.opts().on(zsh_opt::opt::errorabort))
 		return {1, control_flow::exit_shell, 1, failure_kind::aborts};
+	// bash: out of every loop with 1 for a number, and for anything else out of
+	// the shell with 2.
+	if (state.current_emulation().shell == emulation::bash)
+		return is_unsigned_integer(operand[0] == '-' ? operand + 1 : operand)
+		           ? builtin_result{1, control_flow::break_loop, INT_MAX}
+		           : builtin_result{2, control_flow::exit_shell};
 	return {2};
 }
 
@@ -5713,8 +5744,11 @@ builtin_result builtin_break(shell_state& state, char** argv) {
 	int level = 1;
 	if (argv[1] != nullptr && zsh_refuses_count(state, "break", argv + first_operand(argv), 0, 1))
 		return kZshRefused;
+	if (argv[1] != nullptr && bash_refuses_count(state, "break", argv + first_operand(argv)))
+		[[unlikely]]
+		return kBashDiscards;
 	if (!read_flow_level(state, "break", argv, level))
-		return refused_flow_level(state);
+		return refused_flow_level(state, argv[first_operand(argv)]);
 	return {0, control_flow::break_loop, level};
 }
 
@@ -5722,8 +5756,11 @@ builtin_result builtin_continue(shell_state& state, char** argv) {
 	int level = 1;
 	if (argv[1] != nullptr && zsh_refuses_count(state, "continue", argv + first_operand(argv), 0, 1))
 		return kZshRefused;
+	if (argv[1] != nullptr && bash_refuses_count(state, "continue", argv + first_operand(argv)))
+		[[unlikely]]
+		return kBashDiscards;
 	if (!read_flow_level(state, "continue", argv, level))
-		return refused_flow_level(state);
+		return refused_flow_level(state, argv[first_operand(argv)]);
 	return {0, control_flow::continue_loop, level};
 }
 
@@ -5753,6 +5790,9 @@ builtin_result builtin_return(shell_state& state, char** argv) {
 		        control_flow::return_from};
 	if (zsh_refuses_count(state, "return", argv + operand, 0, 1))
 		return kZshRefused;
+	const bool bash = state.current_emulation().shell == emulation::bash;
+	if (bash && bash_refuses_count(state, "return", argv + operand)) [[unlikely]]
+		return kBashDiscards;
 
 	// `return 99999999999999999999` REPORTED -1 through std::atoi, which is not a
 	// status any shell can produce and not a number atoi is defined on. Refused
@@ -5760,19 +5800,19 @@ builtin_result builtin_return(shell_state& state, char** argv) {
 	//
 	// A status that FITS is passed through unchanged, negative or over 255 alike:
 	// `return 300` is 300 and `return -1` is -1 here, which is what dash and zsh
-	// both answer. That is the modulo-256 question and not this one - bash and ksh
-	// mask both, dash and zsh mask neither, and masking only the negative half
-	// would agree with nobody.
+	// both answer; bash masks both to a byte, and so does its preset (#469).
 	const numeric_result parsed = parse_integer(argv[operand], numeric_site::return_status);
 	if (parsed.status != numeric_parse::ok) {
 		if (zsh_reads_status_as_math(state))
 			return {zsh_status_operand(state, argv[operand]), control_flow::return_from};
-		return {report_bad_number("return", argv[operand], parsed.status)};
+		// bash returns all the same.
+		return {report_bad_number("return", argv[operand], parsed.status),
+		        bash ? control_flow::return_from : control_flow::normal};
 	}
 	// zsh evaluates the operand, so it is a math function's answer (#444).
 	if ((state.recorded_mode() & arith_calls) != 0) [[unlikely]]
 		note_math_value(parsed.value);
-	return {static_cast<int>(parsed.value), control_flow::return_from};
+	return {static_cast<int>(bash ? parsed.value & 0xff : parsed.value), control_flow::return_from};
 }
 
 // The handler table. Names, kinds and the executor's share of the work all live

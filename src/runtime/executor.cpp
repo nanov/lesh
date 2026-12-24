@@ -612,6 +612,10 @@ int report_exec_failure(const char* name, int failure) {
 			report_zsh_errno({}, failure, name);
 		return failure == ENOENT ? 127 : 126;
 	}
+	// bash looks for a command with an empty name and finds none.
+	if (name[0] == '\0' && state != nullptr &&
+	    state->current_emulation().shell == emulation::bash)
+		failure = ENOENT;
 	report("%s: %s", name, failure == ENOENT ? "not found" : std::strerror(failure));
 	return failure == ENOENT ? 127 : 126;
 }
@@ -3426,6 +3430,12 @@ int tree_walking_executor::run_parsed(const tree& t, source_kind kind) {
 		report_syntax_error(_state, t);
 		// Contained as zsh contains it, with bash's status: 2 (#469).
 		const bool bash = _state.current_emulation().shell == emulation::bash;
+		// What an `eval`, a dot script or a `$( )` reads fails alone in bash, and
+		// the command that ran it goes on.
+		if (bash && kind == source_kind::nested) {
+			_state.set_last_status(2);
+			return 2;
+		}
 		// AT A PROMPT the shell stays and nothing else differs (#459). It ran
 		// what the parser recovered: `echo x >` printed x with its redirection
 		// dropped, `cat <<` read the terminal. The status is a script's: 1
@@ -4709,6 +4719,8 @@ int tree_walking_executor::run_for(const tree& t, node_index n) {
 				return 1;
 		} else if (!_state.set(var, item)) {
 			shell_state::report_readonly({}, var);
+			if (_state.current_emulation().shell == emulation::bash)
+				return 1;  // and the line goes on
 			return assignment_error();
 		}
 		status = run_node(t, t.child_of(self, word_count));
@@ -4880,6 +4892,8 @@ byte_read read_select_line(shell_state& state, tl::string& line) {
 				: std::string_view{};
 		if (!_state.set(var, item)) {
 			shell_state::report_readonly({}, var);
+			if (_state.current_emulation().shell == emulation::bash)
+				return 1;  // and the line goes on
 			return assignment_error();
 		}
 		status = run_node(t, t.child_of(self, self.children_count - 1));
@@ -5794,6 +5808,13 @@ bool tree_walking_executor::search_path_for_dot(std::string_view name,
 		status = kDotNotFound;
 		return false;
 	}
+	if (struct stat st; _state.current_emulation().shell == emulation::bash &&
+	                    ::fstat(::fileno(f), &st) == 0 && S_ISDIR(st.st_mode)) [[unlikely]] {
+		std::fclose(f);
+		report(".: %.*s: is a directory", static_cast<int>(operand.size()), operand.data());
+		status = 1;
+		return true;
+	}
 	tl::string source;
 	char buffer[4096];
 	size_t got;
@@ -5843,9 +5864,13 @@ bool tree_walking_executor::search_path_for_dot(std::string_view name,
 			_state.pop_positional();
 	}
 	// zsh's error abort stops at a dot script too, which returns 126: zsh's
-	// `.` answers 128 minus SOURCE_ERROR (abort_to_eval).
-	if (contain_abort())
+	// `.` answers 128 minus SOURCE_ERROR (abort_to_eval). bash's subshell ends.
+	if (_state.current_emulation().shell == emulation::bash) {
+		if (abandons_line() && contain_abort())
+			status = 1;
+	} else if (contain_abort()) {
 		status = 126;
+	}
 	// A dot script is a RETURN BOUNDARY. POSIX XCU `return`: it returns from the
 	// function OR the dot script that invoked it, whichever is innermost - so the
 	// unwind stops at this one call and whatever invoked it carries on. dash and
@@ -8452,8 +8477,10 @@ bool tree_walking_executor::expand_prefix(const tl::arena_array<std::string_view
 	// zsh's error abort takes every refused write, not only a readonly one:
 	// `eval 'a[0]=x'` is status 1 and the script goes on.
 	(void)shell_state::take_readonly_report();
-	if (_state.opts().on(zsh_opt::opt::errorabort))
+	if (_state.opts().on(zsh_opt::opt::errorabort)) {
+		_arithmetic_abort = false;
 		return abort_to_eval();
+	}
 	if (!_state.interactive())
 		_exit_requested = true;
 	return kExpansionError;
@@ -8474,6 +8501,15 @@ bool tree_walking_executor::expand_prefix(const tl::arena_array<std::string_view
 	_aborting = true;
 	_state.set_last_status(1);
 	return 1;
+}
+
+[[gnu::cold]] int tree_walking_executor::discard_to_top() {
+	if (_state.in_subshell() || _state.is_command_string()) {
+		_exit_requested = true;
+		return _state.is_command_string() ? 1 : 2;
+	}
+	abandon_line(2);
+	return 2;
 }
 
 // One `set -x` trace line.
@@ -8722,6 +8758,8 @@ void tree_walking_executor::trace_command(const tl::arena_array<std::string_view
 	exec_options opts;
 	if (_state.current_emulation().shell != emulation::sh) [[unlikely]] {
 		if (!read_exec_options(argv, first, opts)) {
+			if (_state.current_emulation().shell == emulation::bash)
+				return 2;
 			if (fatal)
 				_exit_requested = true;
 			return 1;
@@ -9152,6 +9190,11 @@ bool tree_walking_executor::search_path_for(std::string_view name, bool standard
 		// the question -V asks, not a diagnostic about failing to answer. dash
 		// prefixes its real diagnostics with `dash: <line>:` and prints this one
 		// bare. POSIX leaves the format unspecified either way.
+		if (_state.current_emulation().shell == emulation::bash) {
+			if (verbose)
+				report("command: %.*s: not found", width, name.data());
+			return 1;
+		}
 		if (verbose)
 			std::printf("%.*s: not found\n", width, name.data());
 		// 127, dash's answer, not 1: the question was what would run, and nothing
@@ -9282,7 +9325,14 @@ bool tree_walking_executor::search_path_for(std::string_view name, bool standard
 				joined += ' ';
 			joined += argv[i];
 		}
-		status = run_eval_builtin(joined);
+		if (const char* const first = argv[first_operand(argv.data())];
+		    first != nullptr && first[0] == '-' && first[1] != '\0' && first[1] != '-' &&
+		    _state.current_emulation().shell == emulation::bash) [[unlikely]] {
+			report("eval: -%c: invalid option", first[1]);
+			status = 2;
+		} else {
+			status = run_eval_builtin(joined);
+		}
 	} else if (which == executor_builtin::dot) {
 		const size_t operand = first_operand(argv.data());
 		if (zsh_refuses_count(_state, argv[0], argv.data() + operand, 1, SIZE_MAX)) {
@@ -9290,7 +9340,7 @@ bool tree_walking_executor::search_path_for(std::string_view name, bool standard
 		} else if (argv[operand] == nullptr) {
 			report(".: filename argument required");
 			status = kDotNotFound;
-			if (!cmd.present && !_state.interactive())
+			if (!cmd.present && !_state.interactive() && special_builtins_fatal())
 				_exit_requested = true;
 		} else if (!run_dot_script(argv[operand], status, argv.data() + operand + 1,
 		                           argv[0][0] == 's')) {
@@ -9424,6 +9474,13 @@ int tree_walking_executor::run_wait(char* const* argv) {
 				report_zsh("wait", argv[i][0] == '%' ? "%s: no such job" : "job not found: %s", argv[i]);
 				return 127;
 			}
+			if (_state.current_emulation().shell == emulation::bash) {
+				report(argv[i][0] == '%' ? "wait: %s: no such job"
+				                         : "wait: `%s': not a pid or valid job spec",
+				       argv[i]);
+				status = argv[i][0] == '%' ? 127 : 1;
+				continue;
+			}
 			status = report_bad_number("wait", argv[i], parsed.status);
 			continue;
 		}
@@ -9470,6 +9527,8 @@ int tree_walking_executor::run_wait(char* const* argv) {
 			status = 127;
 			if (_state.like_zsh())
 				report_zsh("wait", "pid %d is not a child of this shell", static_cast<int>(target));
+			else if (_state.current_emulation().shell == emulation::bash)
+				report("wait: pid %d is not a child of this shell", static_cast<int>(target));
 		}
 		tl::erase(_background, target);
 		tl::erase(_disowned, target);
@@ -9946,6 +10005,8 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 		if (result.flow == control_flow::exit_shell) {
 			if (result.failure == failure_kind::aborts) {
 				result.status = abort_to_eval();
+			} else if (result.failure == failure_kind::discards) {
+				result.status = discard_to_top();
 			} else {
 				_exit_requested = true;
 				_exit_called = true;
@@ -9971,7 +10032,11 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 			// nothing either, and a diagnostic here would be lesh inventing an error
 			// the floor does not have.
 			//
-			// A shell like zsh took zsh's answer above.
+			// A shell like zsh took zsh's answer above, and bash says it.
+			if (_state.current_emulation().shell == emulation::bash) {
+				report("%s: only meaningful in a `for', `while', or `until' loop", argv[0]);
+				return 0;
+			}
 		} else {
 			// break, continue and return unwind through the enclosing construct.
 			_flow = result.flow;
