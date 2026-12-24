@@ -3006,7 +3006,8 @@ private:
 	                              bool append);
 	// The entry an element write lands in, an Array whatever it was: null, with
 	// the refusal worded, for a readonly name or a scalar.
-	[[nodiscard]] variable* element_target(std::string_view name, bool& created);
+	// `made` says that the variable holds an Array only since this call.
+	[[nodiscard]] variable* element_target(std::string_view name, bool& created, bool& made);
 	// A write to a scalar's characters, zsh's `x[2]=Z` (see splice).
 	[[nodiscard]] bool splice_scalar(std::string_view name, std::string_view value, int64_t first,
 	                                 int64_t last, std::string_view with, bool append);

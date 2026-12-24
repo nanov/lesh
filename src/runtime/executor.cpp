@@ -8392,7 +8392,8 @@ bool tree_walking_executor::apply_element_assignment(const tree& t, node_index n
 	// Flags (#368, #394) find their positions in what the name holds now,
 	// past ksharrays already - so does arithmetic read with them, which a
 	// parenthesis anywhere routes there; plain arithmetic is shifted below.
-	const bool flagged = subscript.find('(') != std::string_view::npos;
+	const bool flagged = subscript.find('(') != std::string_view::npos &&
+	                     !_state.opts().on(zsh_opt::opt::basharrays);
 	const expansion_status where =
 		flagged ? ex.flagged_write_subscript(name, subscript, first, last, range)
 		        : ex.evaluate_subscript(subscript, first, last, range);

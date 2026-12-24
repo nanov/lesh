@@ -832,12 +832,15 @@ bool test_variable(const shell_state& state, std::string_view text) {
 	if (!r.ok)
 		return false;
 	const bool ksh = state.opts().on(zsh_opt::opt::ksharrays);
-	if (!array)
-		return !t_test_zsh && r.value == 0 && state.lookup(name, ignored);
-	const int64_t at = state.element_index(name, zsh_opt::subscript_index(r.value, ksh));
+	const bool scalar = !array && !t_test_zsh && state.lookup(name, ignored);
+	if (!array && !scalar)
+		return false;
+	const int64_t subscript_at = zsh_opt::subscript_index(r.value, ksh);
+	const int64_t at = scalar ? zsh_opt::index_named(subscript_at, 0)
+	                          : state.element_index(name, subscript_at);
 	if (at < 0 && state.opts().on(zsh_opt::opt::basharrays))
 		report("%.*s: bad array subscript", static_cast<int>(name.size()), name.data());
-	return state.has_element(name, at);
+	return scalar ? at == 0 : state.has_element(name, at);
 }
 
 bool is_test_unary(std::string_view op) {
@@ -1885,7 +1888,8 @@ static builtin_result builtin_unfunction(shell_state& state, char** argv) {
 }
 
 // bash's `unset 'name[subscript]'` (#349): the element goes and leaves a gap,
-// `[@]` and `[*]` take them all, and a scalar is its own element 0.
+// `[@]` and `[*]` take them all, and a scalar is its own element 0. The status,
+// or -1 for a subscript that is no arithmetic.
 [[gnu::cold]] static int bash_unset_element(shell_state& state, std::string_view name,
                                             std::string_view subscript) {
 	const bool array = state.is_array(name);
@@ -1900,9 +1904,9 @@ static builtin_result builtin_unfunction(shell_state& state, char** argv) {
 			subscript == "@" || subscript == "*" ? arithmetic_result{.value = 1, .ok = true}
 			                                     : evaluate(subscript, state);
 		if (!r.ok) {
-			report("unset: %.*s: %s", static_cast<int>(subscript.size()), subscript.data(),
+			report("%.*s: %s", static_cast<int>(subscript.size()), subscript.data(),
 			       r.error != nullptr ? r.error : "bad array subscript");
-			return 1;
+			return -1;
 		}
 		if (!array && r.value != 0) {
 			report("unset: %.*s: not an array variable", static_cast<int>(name.size()), name.data());
@@ -2013,7 +2017,10 @@ builtin_result builtin_unset(shell_state& state, char** argv) {
 			if (operand.back() == ']' && is_name(name) &&
 			    state.opts().on(zsh_opt::opt::basharrays)) {
 				const std::string_view sub = operand.substr(open + 1, operand.size() - open - 2);
-				status = std::max(status, bash_unset_element(state, name, sub));
+				const int one = bash_unset_element(state, name, sub);
+				if (one < 0)  // no number: the rest of the line goes, as bash has it
+					return {1, control_flow::exit_shell, 1, failure_kind::aborts};
+				status = std::max(status, one);
 				continue;
 			}
 			if (operand.back() == ']' && is_name(name) && state.is_array(name)) {

@@ -711,6 +711,14 @@ TEST_F(LuaReload, ARolledBackArrayComesBackAsAnArray) {
 	EXPECT_FALSE(exported("arr"));
 }
 
+TEST_F(LuaReload, ARolledBackArrayKeepsItsGaps) {
+	ASSERT_EQ(executor.run_input("emulate bash; arr=([2]=a [5]=b); emulate lesh"), 0);
+	start("lesh.var.N = '1'");
+	EXPECT_EQ(reload("assert(lesh.var.arr == 'a b')\nlesh.var.arr = 'scalar'\nerror('no')"), 2);
+	EXPECT_EQ(shell.array_length("arr"), 2u);
+	EXPECT_EQ(executor.run_input("[ \"${arr[3]}${arr[6]}\" = ab ]"), 0);
+}
+
 TEST_F(LuaReload, ARolledBackReactorKeepsItsPriority) {
 	start("lesh.reactor{ name = 'mine', events = { 'buffer_changed' }, run = function() end }\n"
 	      "lesh.reactor{ name = 'other', events = { 'buffer_changed' }, run = function() end }\n");

@@ -1768,7 +1768,9 @@ expansion_status expander::read_subscript_side(std::string_view text, subscript_
 				operand, f->exact ? search_text::string : search_text::pattern, false, f->pattern);
 		}
 	}
-	end = unnested(text, ',', true);
+	// bash's comma is arithmetic's: `${a[1,3]}` is `${a[3]}` (#349).
+	end = ksh && _options.on(zsh_opt::opt::basharrays) ? std::string_view::npos
+	                                                   : unnested(text, ',', true);
 	const expansion_status s = evaluate_arithmetic(text.substr(0, end), value);
 	if (end == std::string_view::npos)
 		end = text.size();
@@ -1923,7 +1925,7 @@ expansion_status expander::select_subscripts(std::string_view name, std::string_
 	const auto read_side = [&](std::string_view text, uint8_t& slot, int64_t& value,
 	                           size_t& end) -> expansion_status {
 		slot = kPlain;
-		if (text.empty() || text[0] != '(') [[likely]]
+		if (text.empty() || text[0] != '(' || _options.on(zsh_opt::opt::basharrays)) [[likely]]
 			return read_subscript_side(text, nullptr, value, end);
 		if (flagged == kMaxFlagged) {
 			report("%.*s: too many subscripts", static_cast<int>(name.size()), name.data());
@@ -1984,6 +1986,22 @@ expansion_status expander::select_subscripts(std::string_view name, std::string_
 		v = *given;
 	else if (!_params.lookup_value(name, v))
 		return expansion_status::ok;
+	if (!v.is_array && _options.on(zsh_opt::opt::basharrays) && given == nullptr) [[unlikely]] {
+		// bash's scalar is an Array of one (#349): element 0 is all of it, no
+		// other is set, and nothing counts back from its end.
+		for (size_t k = 0; k < count; ++k) {
+			if (groups[k].kind != group_kind::index)
+				continue;
+			const int64_t at = zsh_opt::index_named(groups[k].a, 0);
+			if (at < 0)
+				report("%.*s: bad array subscript", static_cast<int>(name.size()), name.data());
+			if (at != 0)
+				return expansion_status::ok;
+		}
+		out.found = true;
+		out.scalar = v.scalar;
+		return expansion_status::ok;
+	}
 	array_indices gapped;
 	if (v.shape != array_shape::dense) [[unlikely]] {
 		if (v.is_hash())
@@ -2337,7 +2355,8 @@ std::string_view expander::hash_key(std::string_view interior, bool double_quote
 
 expansion_status expander::evaluate_subscript(std::string_view interior, int64_t& first,
                                               int64_t& last, bool& range) noexcept {
-	const size_t comma = unnested(interior, ',', true);
+	const size_t comma = _options.on(zsh_opt::opt::basharrays) ? std::string_view::npos
+	                                                          : unnested(interior, ',', true);
 	range = comma != std::string_view::npos;
 	expansion_status s = evaluate_arithmetic(interior.substr(0, comma), first);
 	if (s == expansion_status::ok && range)
@@ -2454,6 +2473,18 @@ expander::array_step expander::expand_array_parameter(
 			_saw_empty_at = true;
 			step.handled = step.no_content = true;
 			return step;
+		}
+		if (op == param_op::length && subscripts.data() == name.data() + name.size() &&
+		    _options.on(zsh_opt::opt::basharrays)) [[unlikely]] {
+			// bash: `${#s[@]}` is 1 for a scalar, and an element an Array does
+			// not have has length 0 under `set -u` too.
+			const bool whole = subscripts == "[@]" || subscripts == "[*]";
+			parameter_value v;
+			if (whole ? sel.found : !sel.found && _params.lookup_value(name, v) && v.is_array) {
+				append(whole ? "1" : "0");
+				step.handled = true;
+				return step;
+			}
 		}
 		step.found = sel.found;
 		step.value = sel.scalar;

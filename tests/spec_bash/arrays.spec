@@ -1,12 +1,9 @@
 # Indexed arrays in lesh's bash preset (#345) against bash 5.3. The preset
 # turns on ksharrays, which is bash's array model: subscripts count from 0 and
-# a name without one is its first element, `$a` = `${a[0]}`. Only what bash
-# and zsh's `-o ksharrays` agree on is here; where they differ lesh follows
-# zsh, the option's owner (tests/spec_zsh_native/ksharrays.spec). The two
-# differ on `unset 'a[i]'` (bash drops the element, zsh blanks it), a scalar's
-# subscript (bash: the scalar is element 0; zsh: a character), a write past
-# the end (bash leaves a hole, zsh fills it), and `${a[i,j]}`, which bash
-# reads as arithmetic, the comma operator. ADR-0018 D6.
+# a name without one is its first element, `$a` = `${a[0]}`. What bash and
+# zsh's `-o ksharrays` agree on is here; where they differ - gaps, a scalar's
+# subscript, `${a[i,j]}` - the preset follows bash (sparse.spec, #349) and the
+# option zsh (tests/spec_zsh_native/ksharrays.spec). ADR-0018 D6.
 
 --- BASH_REMATCH counts from 0: the match, then each group (#346's case)
 [[ ab =~ (a)b ]]; echo "${BASH_REMATCH[1]}"; echo "${BASH_REMATCH[0]}|$BASH_REMATCH"

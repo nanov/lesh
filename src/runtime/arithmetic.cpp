@@ -1,4 +1,5 @@
 #include "runtime/arithmetic.h"
+#include "runtime/diagnostic.h"
 #include "substrate/unwind_canary.h"
 
 #include "leshtl/decimal.h"
@@ -1089,6 +1090,12 @@ private:
 					fail("readonly variable");
 					return;
 				case element_write::bad_subscript:
+					if (bash()) {
+						// bash says so and goes on with the value.
+						report("%.*s[%lld]: bad array subscript", static_cast<int>(lv.name.size()),
+						       lv.name.data(), static_cast<long long>(lv.index));
+						return;
+					}
 					std::snprintf(t_zsh_words, sizeof t_zsh_words,
 					              "%.*s: assignment to invalid subscript range",
 					              static_cast<int>(lv.name.size()), lv.name.data());

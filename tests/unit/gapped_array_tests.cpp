@@ -9,6 +9,8 @@
 #include <climits>
 #include <cstdio>
 #include <fstream>
+#include <map>
+#include <random>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -229,6 +231,9 @@ TEST_F(GappedArray, AScalarBecomesElementZero) {
 	EXPECT_EQ(held("v"), (entries{{0, "hello"}, {1, "hello"}}));
 	EXPECT_NE(output("w=hello; w[-3]=x").find("w[-3]: bad array subscript"), std::string::npos);
 	EXPECT_EQ(output("echo $w; declare -p w"), "hello\ndeclare -- w=\"hello\"\n");
+	EXPECT_EQ(output("f() { local l; l[-1]=x 2>/dev/null; }; g() { local l; printf -v 'l[-1]' x 2>/dev/null;"
+	                 " echo ${l+set}; declare -p l; }; g"),
+	          "\ndeclare -- l\n");
 }
 
 TEST_F(GappedArray, TheHighestIndexIsWritable) {
@@ -250,7 +255,7 @@ TEST_F(GappedArray, ARefusedWriteChangesNothing) {
 	EXPECT_NE(output("unset 'a[-7]'").find(": bad array subscript"), std::string::npos);
 	EXPECT_NE(output("a[1]=(p q)").find("a[1]: cannot assign list to array member"),
 	          std::string::npos);
-	EXPECT_NE(run("(( a[-7] = 1 ))"), 0);
+	EXPECT_NE(output("(( a[-7] = 1 )); echo $?").find("a[-7]: bad array subscript\n0"), std::string::npos);
 	EXPECT_EQ(held("a"), before);
 	EXPECT_NE(run("readonly a; a[3]=z"), 0);
 	EXPECT_NE(run("unset 'a[2]'"), 0);
@@ -383,4 +388,100 @@ TEST_F(GappedArray, BuiltinsThatWriteElements) {
 	EXPECT_EQ(held("q"), (entries{{1073741824, "w"}}));
 	EXPECT_EQ(run("read -a m <<< 'a b'; set +A p"), 0);
 	EXPECT_EQ(held("m"), (entries{{0, "a"}, {1, "b"}}));
+}
+
+// --- the scalar and the comma ---------------------------------------------------
+
+TEST_F(GappedArray, AScalarIsItsOwnElementZero) {
+	EXPECT_EQ(output("s=hello; echo \"[${s[0]}] [${s[1]}] [${s[1]-un}] ${#s[0]} ${#s[1]} ${#s[@]} ${!s[@]}\";"
+	                 " echo ${s[0]:1:2} ${s[0]/l/L} ${s[0]^^} $((n[0])); n=5; echo $((n[0]+1)) $((n[1]))"),
+	          "[hello] [] [un] 5 0 1 0\nel heLlo HELLO 0\n6 0\n");
+	EXPECT_EQ(output("s=hello; for i in 0 1 @; do [[ -v s[$i] ]]; echo -n $?; done; r='s[0]'; echo ${!r};"
+	                 " declare -n q='s[0]'; echo $q"),
+	          "010hello\nhello\n");
+	const std::string wrong = output("s=hello; echo \"[${s[-1]}]\" $((s[-1]))");
+	EXPECT_NE(wrong.find("s: bad array subscript"), std::string::npos) << wrong;
+	EXPECT_NE(wrong.find("[] 0\n"), std::string::npos) << wrong;
+	EXPECT_NE(output("(set -u; s=x; echo ${s[1]}; echo on)").find("s[1]: unbound variable"),
+	          std::string::npos);
+	EXPECT_EQ(output("(set -u; a=(1); echo ${#a[3]} $((a[3])); echo on)"), "0 0\non\n");
+}
+
+TEST_F(GappedArray, TheCommaIsArithmetics) {
+	EXPECT_EQ(output("a=(a b c d e); i=1; echo ${a[1,3]} ${a[0,1,2]} ${#a[1,3]} ${a[i++,i]} ${a[(i)]}"
+	                 " ${a[1,3]:0:1} ${a[i=0,i+=2]} ${a[a[9],1]}"),
+	          "d c 1 c c d c b\n");
+	EXPECT_EQ(run("a=(a b c d e); a[1,3]=X; a[4,0]+=Y; (( a[0,2] = 7 )); unset 'a[0,1]'; read 'a[9,5]' <<< r"), 0);
+	EXPECT_EQ(held("a"), (entries{{0, "aY"}, {2, "7"}, {3, "X"}, {4, "e"}, {5, "r"}}));
+	EXPECT_EQ(output("[[ -v a[0,1] ]]; echo $?; [[ -v a[1,0] ]]; echo $?; echo $(( a[4,2] + 1 ));"
+	                 " declare -n r='a[1,3]'; echo $r; declare -A h; h[1,2]=k; echo ${h[1,2]} ${!h[@]}"),
+	          "1\n0\n8\nX\nk 1,2\n");
+	EXPECT_EQ(output("emulate zsh; b=(a b c d); s=hello; echo $b[2,3] $s[2,3] ${s[-1]}"), "b c el o\n");
+}
+
+// Random writes to an array, a map kept beside it.
+TEST_F(GappedArray, RandomWritesAgreeWithAMap) {
+	std::minstd_rand random{349};
+	const auto pick = [&](int n) { return static_cast<int>(random() % static_cast<unsigned>(n)); };
+	std::map<int64_t, std::string> model;
+	const auto next = [&] { return model.empty() ? int64_t{0} : model.rbegin()->first + 1; };
+	for (int step = 0; step < 4000; ++step) {
+		const std::string value(static_cast<size_t>(pick(12)), static_cast<char>('a' + pick(26)));
+		int64_t index = pick(40) == 0 ? (int64_t{1} << 33) + pick(5) : pick(14);
+		if (pick(3) == 0)
+			index -= next();
+		const int64_t at = index < 0 ? next() + index : index;
+		const std::string subscript = "a[" + std::to_string(index) + "]";
+		switch (pick(12)) {
+			case 0: case 1: case 2: case 3:
+				if (at >= 0) {
+					ASSERT_EQ(run(subscript + "='" + value + "'"), 0);
+					model[at] = value;
+				}
+				break;
+			case 4:  // and the refused ones
+				(void)run("printf -v '" + subscript + "' %s '" + value + "' 2>/dev/null");
+				if (at >= 0)
+					model[at] = value;
+				break;
+			case 5:
+				if (at >= 0) {
+					ASSERT_EQ(run(subscript + "+='" + value + "'"), 0);
+					model[at] += value;
+				}
+				break;
+			case 6: case 7: case 8:
+				(void)run("unset '" + subscript + "' 2>/dev/null");
+				model.erase(at);
+				break;
+			case 9: {
+				const int keyed = pick(12);
+				ASSERT_EQ(run("a+=(p '" + value + "' [" + std::to_string(keyed) + "]=k)"), 0) << step;
+				const int64_t end = next();
+				model[end] = "p";
+				model[end + 1] = value;
+				model[keyed] = "k";
+				break;
+			}
+			case 10:
+				if (pick(8) == 0) {
+					ASSERT_EQ(run("a=(\"${a[@]}\")"), 0);
+					std::map<int64_t, std::string> packed;
+					for (auto& [ignored, text] : model)
+						packed.emplace(static_cast<int64_t>(packed.size()), std::move(text));
+					model = std::move(packed);
+				}
+				break;
+			default:
+				if (at < 0)
+					break;
+				ASSERT_EQ(run("x=$(" + subscript + "=layer; unset 'a[1]'; a+=(z))"), 0);
+				break;
+		}
+		if (const entries now = held("a"); now.size() == 1 && now[0].first == -1)
+			ASSERT_TRUE(model.empty()) << step;
+		else {
+			ASSERT_EQ(now, entries(model.begin(), model.end())) << step;
+		}
+	}
 }

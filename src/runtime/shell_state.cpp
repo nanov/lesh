@@ -1819,8 +1819,13 @@ arith_value shell_state::read_element(std::string_view name, int64_t index, bool
                                                               std::string_view& expression) const {
 	const int64_t count = v.elements.count;
 	if (!v.is_array) {
-		if (_options.on(zsh_opt::opt::ksharrays))
-			return i == 1 ? number_of(v.scalar, expression) : arith_value{};
+		if (_options.on(zsh_opt::opt::ksharrays)) {
+			if (i == 1)
+				return number_of(v.scalar, expression);
+			if (i < 0 && _options.on(zsh_opt::opt::basharrays))
+				report("%.*s: bad array subscript", static_cast<int>(name.size()), name.data());
+			return {};
+		}
 		// A scalar's character, as in `$s[2]`.
 		const auto size = static_cast<int64_t>(v.scalar.size());
 		const int64_t at = i < 0 ? size + 1 + i : i;
@@ -2809,7 +2814,8 @@ bool shell_state::append_array(std::string_view name, std::span<const std::strin
 	return false;
 }
 
-shell_state::variable* shell_state::element_target(std::string_view name, bool& created) {
+shell_state::variable* shell_state::element_target(std::string_view name, bool& created,
+                                                   bool& made) {
 	variable* v = array_target(name, created);
 	if (v == nullptr)
 		return nullptr;
@@ -2825,6 +2831,7 @@ shell_state::variable* shell_state::element_target(std::string_view name, bool& 
 	if (v->array_slot == 0) {
 		(void)make_array(*v);
 		v->assigned = true;
+		made = true;
 	}
 	return v;
 }
@@ -3093,7 +3100,8 @@ bool shell_state::splice(std::string_view name, int64_t first, int64_t last,
 		last = zsh_opt::range_side(last);
 	}
 	bool created = false;
-	variable* v = element_target(name, created);
+	bool made = false;
+	variable* v = element_target(name, created, made);
 	if (v == nullptr) {
 		if (t_refusal == kScalarRefusal && with.size() == 1 && _options.on(zsh_opt::opt::basharrays))
 			return splice_by_index(name, nullptr, first, with[0]);
@@ -3107,9 +3115,11 @@ bool shell_state::splice(std::string_view name, int64_t first, int64_t last,
 		if (first == last && with.size() == 1 &&
 		    (a.extra != nullptr || _options.on(zsh_opt::opt::basharrays))) {
 			const bool ok = splice_by_index(name, v, first, with[0]);
-			if (!ok && created) {
+			if (!ok && made) {
 				release_array(*v);
-				erase_variable(_vars.find(name));
+				v->assigned = false;
+				if (created)
+					erase_variable(_vars.find(name));
 			}
 			return ok;
 		}
@@ -3127,9 +3137,11 @@ bool shell_state::splice(std::string_view name, int64_t first, int64_t last,
 		const size_t upto = to < static_cast<int64_t>(from) ? from - 1 : static_cast<size_t>(to);
 		ok = replace_elements(a, from - 1, upto, with);
 	}
-	if (!ok && created) {
+	if (!ok && made) {
 		release_array(*v);
-		erase_variable(_vars.find(name));
+		v->assigned = false;
+		if (created)
+			erase_variable(_vars.find(name));
 	}
 	if (ok && (v->attrs & attr_unique) != 0) [[unlikely]] {
 		// The new elements, with the empty ones that fill a gap before them.
