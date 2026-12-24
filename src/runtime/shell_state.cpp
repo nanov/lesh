@@ -1086,7 +1086,7 @@ namespace {
 enum class computed : uint8_t {
 	none, random, seconds, ostype, host, machtype, vendor, cputype, username, logname, status,
 	argc, oldpwd, epochseconds, epochrealtime, home, shellopts, bashopts,
-	shell, bash_command
+	shell, bash_command, eval_context, subshell
 };
 
 struct computed_row { std::string_view name; computed what; uint8_t shells; };
@@ -1102,6 +1102,8 @@ constexpr computed_row kComputedRows[] = {
 	{"HOME", computed::home, kZshHas}, {"EPOCHSECONDS", computed::epochseconds, kBashHas},
 	{"EPOCHREALTIME", computed::epochrealtime, kBashHas},
 	{"SHELLOPTS", computed::shellopts, kBashHas}, {"BASHOPTS", computed::bashopts, kBashHas},
+	{"ZSH_EVAL_CONTEXT", computed::eval_context, kZshHas},
+	{"ZSH_SUBSHELL", computed::subshell, kZshHas},
 	{"SHELL", computed::shell, kBashHas}, {"BASH_COMMAND", computed::bash_command, kBashHas},
 };
 constexpr name_filter kComputedNames = [] {
@@ -1291,6 +1293,20 @@ bool shell_state::lookup_computed(std::string_view name, std::string_view& value
 			length = std::snprintf(text, room, "%zu", positional_count());
 			break;
 		case computed::oldpwd: return lookup("PWD", value);
+		case computed::subshell:
+			length = std::snprintf(text, room, "%u", _computed.subshell);
+			break;
+		case computed::eval_context: {
+			const array_view all = zsh_array_view(zsh_array::eval_context);
+			_table_value.clear();
+			for (uint32_t i = 0; i < all.count; ++i) {
+				if (i != 0)
+					_table_value.push_back(':');
+				_table_value.append(all[i]);
+			}
+			value = _table_value.view();
+			return true;
+		}
 		case computed::shellopts:
 		case computed::bashopts:
 			_joined_elements.clear();
@@ -1913,6 +1929,11 @@ size_t shell_state::describe_parameter(std::string_view name, char* out,
 			if (n < capacity)
 				out[n++] = c;
 	};
+	if (const zsh_array which = zsh_array_named(name);
+	    which != zsh_array::none && which > zsh_array::dirstack) {
+		put("array-readonly-hide-hideval-special");
+		return n;
+	}
 	const uint8_t attrs = attributes(name);
 	std::string_view scalar;
 	std::string_view array;
@@ -5115,6 +5136,7 @@ bool shell_state::enter_layer(subshell_role role) {
 		_signals.reset_handlers_in_table();
 	}
 	_trap_entry_status.reset();
+	deepen_subshell();
 	_in_subshell = true;
 	if (role == subshell_role::detached)
 		_tty_fd = -1;

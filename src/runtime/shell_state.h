@@ -1089,7 +1089,7 @@ public:
 		if (_lineno_pin.line != 0 && _lineno_pin.level == scope_level())
 			return _lineno_pin.line - 1;
 		const uint32_t line = where().line;
-		return like_zsh() ? _zsh_frame.relative(line) : line;
+		return like_zsh() ? _zsh_frame->relative(line) : line;
 	}
 
 	// $0 is the shell or script name; $1.. are the positional parameters. Held
@@ -1255,10 +1255,13 @@ public:
 	[[nodiscard]] array_view call_stack(call_list which) const;
 
 	// ZSH'S ARRAYS OVER THE SHELL'S OWN TABLES (#347, zsh_parameters.cpp):
-	// `$argv` is the positional parameters, `$dirstack` the directory stack.
+	// `$argv` is the positional parameters, `$dirstack` the directory stack,
+	// `$funcstack` and its three traces the zsh_frames below.
 	// None in the sh and bash presets, nor while a variable has the name. Asked
 	// after a name was not found, or was found to need more than a store.
-	enum class zsh_array : uint8_t { argv, dirstack, none };
+	enum class zsh_array : uint8_t {
+		argv, dirstack, funcstack, functrace, funcfiletrace, funcsourcetrace, eval_context, none
+	};
 	[[nodiscard]] zsh_array zsh_array_named(std::string_view name) const {
 		return kZshArrayNames.may_have(name) && _vars.find(name) == nullptr ? find_zsh_array(name)
 		                                                                    : zsh_array::none;
@@ -1284,7 +1287,17 @@ public:
 	// zsh counts a function's lines from its definition. Only a diagnostic
 	// worded as zsh's reads it (write_zsh_prefix); the executor sets it around
 	// a call, an `eval` and a dot script and puts the caller's back.
+	//
+	// The frames are linked, each in its guard's own C++ frame, and `$funcstack`,
+	// `$functrace` and `$ZSH_EVAL_CONTEXT` are worked out from the chain when one
+	// is asked (#347): that is what `outer`, `what`, `function` and `caller` are
+	// for. A trap's or a substitution's frame has the name and line of the one
+	// around it.
+	struct function_definition;
 	struct zsh_frame {
+		enum class kind : uint8_t {
+			none, startup, function, file, eval, trap, command_subst, in_subst, out_subst, equal_subst
+		};
 		std::string_view name; // empty: origin_file()
 		uint32_t line_base = 0;
 		// One more than the line a function whose body is not `{ }` reports:
@@ -1292,18 +1305,34 @@ public:
 		// (E02xtrace's `+f:4> g`). Zero for every other frame, and set only
 		// when the call is traced (#395).
 		uint32_t fixed_line = 0;
+		kind what = kind::none;
+		const function_definition* function = nullptr;
+		std::string_view file;  // a dot script's path
+		const command_origin* caller = nullptr;  // where it was called
+		const zsh_frame* outer = nullptr;
 		// The line zsh's `%i` says for `line`, a line of the source.
 		[[nodiscard]] uint32_t relative(uint32_t line) const noexcept {
 			return fixed_line != 0 ? fixed_line - 1 : line > line_base ? line - line_base : 0;
 		}
 	};
-	[[nodiscard]] zsh_frame zsh_frame_now() const noexcept { return _zsh_frame; }
+	[[nodiscard]] const zsh_frame& zsh_frame_now() const noexcept { return *_zsh_frame; }
 
 	// Whether this shell reads its commands from standard input: neither `-c`
 	// nor a script operand. zsh's SHIN_STDIN, which `setopt` lists from here.
 	[[nodiscard]] bool reads_commands_from_stdin() const noexcept { return _reads_stdin; }
 	void set_reads_commands_from_stdin(bool v) noexcept { _reads_stdin = v; }
-	void set_zsh_frame(zsh_frame frame) noexcept { _zsh_frame = frame; }
+	void set_zsh_frame(const zsh_frame* frame) noexcept { _zsh_frame = frame; }
+	void set_reads_startup_file(bool reading) noexcept {
+		_base_frame.what = reading ? zsh_frame::kind::startup : zsh_frame::kind::none;
+	}
+
+	// `$ZSH_SUBSHELL`, put back with the layer.
+	void deepen_subshell() noexcept { ++_computed.subshell; }
+	// The child about to run a `( )` in its own place counted it already.
+	void fork_is_the_subshell() noexcept { --_computed.subshell; }
+	// `$SHLVL` one up as the shell starts and one down when it becomes a
+	// command, as zsh counts.
+	void step_shell_level(int by);
 	[[nodiscard]] std::string_view origin_file() const noexcept {
 		return _origin_file.empty() ? std::string_view{_script_name} : _origin_file;
 	}
@@ -2033,6 +2062,7 @@ public:
 	void enter_subshell(subshell_role role = subshell_role::detached) {
 		_signals.reset_for_subshell();
 		_trap_entry_status.reset();
+		deepen_subshell();
 		note_context_change();
 		// A THIRD fact about the same event (#159, scoped by #160): whether this
 		// subshell manages the terminal.
@@ -2921,6 +2951,9 @@ private:
 		name_filter names;
 		names.add("argv");
 		names.add("dirstack");
+		for (const std::string_view name :
+		     {"funcstack", "functrace", "funcfiletrace", "funcsourcetrace", "zsh_eval_context"})
+			names.add(name);
 		return names;
 	}();
 	[[nodiscard]] zsh_array find_zsh_array(std::string_view name) const;
@@ -3074,6 +3107,7 @@ private:
 		int64_t started = 0;       // $SECONDS is 0 here, in nanoseconds
 		int8_t seconds_digits = -1;  // the decimals after `typeset -F SECONDS`
 		uint32_t unset = 0;        // the ones `unset` made ordinary names
+		uint32_t subshell = 0;     // $ZSH_SUBSHELL
 	};
 	mutable computed_parameters _computed;
 	const lesh::tl::string* _command_pin = nullptr;
@@ -3298,7 +3332,8 @@ private:
 
 	// Last, so the hot members above keep their offsets. See zsh_frame and
 	// recorded_option_flipped.
-	zsh_frame _zsh_frame;
+	zsh_frame _base_frame;
+	const zsh_frame* _zsh_frame = &_base_frame;
 	bool _reads_stdin = false;
 	std::array<uint64_t, kRecordedOptionWords> _recorded_options{};
 
@@ -3580,6 +3615,8 @@ private:
 	zsh_array _seeded_array = zsh_array::none;
 	// One listing per hash that is not functions or options, and the value the
 	// last key lookup made.
+	struct traced_place { std::string_view name; uint32_t line; };
+	[[nodiscard]] traced_place place_of(const zsh_frame& frame, zsh_array which) const;
 	struct table_listings;
 	mutable table_listings* _table_listings = nullptr;
 	mutable lesh::tl::string _table_value;

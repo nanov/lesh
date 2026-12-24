@@ -119,17 +119,32 @@ private:
 // it ends.
 class zsh_frame_guard : private unwind_canary::guard {
 public:
-	zsh_frame_guard(shell_state& state, shell_state::zsh_frame frame) noexcept
-		: _state(state), _saved(state.zsh_frame_now()) {
-		state.set_zsh_frame(frame);
+	using frame = shell_state::zsh_frame;
+	// A call, an `eval` or a dot script: `caller` outlives the guard.
+	zsh_frame_guard(shell_state& state, frame::kind what, std::string_view name,
+	                const shell_state::command_origin& caller) noexcept
+		: _state(state) {
+		_frame.name = name;
+		_frame.what = what;
+		_frame.caller = &caller;
+		_frame.outer = &state.zsh_frame_now();
+		state.set_zsh_frame(&_frame);
 	}
-	~zsh_frame_guard() { _state.set_zsh_frame(_saved); }
+	// A trap or a substitution, which a diagnostic does not name.
+	zsh_frame_guard(shell_state& state, frame::kind what) noexcept
+		: _state(state), _frame(state.zsh_frame_now()) {
+		_frame.what = what;
+		_frame.outer = &state.zsh_frame_now();
+		state.set_zsh_frame(&_frame);
+	}
+	~zsh_frame_guard() { _state.set_zsh_frame(_frame.outer); }
+	[[nodiscard]] frame& now() noexcept { return _frame; }
 	zsh_frame_guard(const zsh_frame_guard&) = delete;
 	zsh_frame_guard& operator=(const zsh_frame_guard&) = delete;
 
 private:
 	shell_state& _state;
-	shell_state::zsh_frame _saved;
+	frame _frame;
 };
 
 // One record on bash's call stack (#469); nothing in the other presets.
@@ -3202,7 +3217,9 @@ void tree_walking_executor::run_startup_file(std::string_view path) {
 	const tl::string here = path.find('/') == std::string_view::npos ? tl::concat("./", path)
 	                                                                  : tl::string{path};
 	int status = 0;
+	_state.set_reads_startup_file(true);
 	(void)run_dot_script(here, status, nullptr);
+	_state.set_reads_startup_file(false);
 	_state.set_last_status(status);
 }
 
@@ -4014,6 +4031,7 @@ int tree_walking_executor::run_command_list(const tree& t, node_index list,
                                                                        const tl::string& command) {
 	if (!function && _state.statuses_style() != shell_state::status_style::bash) {
 		const lineno_pin_guard line{_state, _state.like_zsh()};
+		const zsh_frame_guard frame{_state, shell_state::zsh_frame::kind::trap};
 		return run_source(command);
 	}
 	const shell_state::status_hold statuses{_state};
@@ -4062,6 +4080,7 @@ int tree_walking_executor::run_command_list(const tree& t, node_index list,
 		}
 	} else {
 		const lineno_pin_guard line{_state, _state.like_zsh()};
+		const zsh_frame_guard frame{_state, shell_state::zsh_frame::kind::trap};
 		in_trap = run_source(taken.command);
 	}
 	_state.set_trap_entry_status(outer);
@@ -5565,7 +5584,8 @@ int tree_walking_executor::run_autoload(char** argv) {
 // both must see the shell's own state rather than a copy - which is what makes
 // `. ./config` able to set variables the caller then reads.
 int tree_walking_executor::run_eval_builtin(std::string_view source) {
-	const zsh_frame_guard frame{_state, {"(eval)", 0}};
+	const shell_state::command_origin caller = _state.command_origin_now();
+	const zsh_frame_guard frame{_state, shell_state::zsh_frame::kind::eval, "(eval)", caller};
 	const lineno_pin_guard line{_state, false};
 	// Whole in the zsh and lesh presets, as zsh reads it; one command at a time
 	// in sh and bash, as dash and bash do (#398, see run_source).
@@ -5850,7 +5870,9 @@ bool tree_walking_executor::search_path_for_dot(std::string_view name,
 	// caller's position back puts its file back with it - see origin_guard.
 	{
 		// zsh names the file too, even from inside a function.
-		const zsh_frame_guard frame{_state, {}};
+		const shell_state::command_origin caller = _state.command_origin_now();
+		zsh_frame_guard frame{_state, shell_state::zsh_frame::kind::file, {}, caller};
+		frame.now().file = path;
 		const argzero_guard zero{_state, operand};
 		const call_frame_guard call{_state, nullptr, path, _state.command_origin_now()};
 		// `. file a b`: zsh and bash give the script its own positional
@@ -6193,10 +6215,11 @@ bool tree_walking_executor::try_run_function(const tree& t, tl::arena_array<char
 	{
 		// zsh names the function and counts lines from its definition - except
 		// for a body that is not `{ }`, which reports its caller's line.
-		shell_state::zsh_frame named{argv[0], target.tree->first_line()};
-		if (_state.opts().trace) [[unlikely]]
-			named.fixed_line = traced_fixed_line(target);
-		const zsh_frame_guard frame{_state, named};
+		const uint32_t fixed_line = _state.opts().trace ? traced_fixed_line(target) : 0;
+		zsh_frame_guard frame{_state, shell_state::zsh_frame::kind::function, argv[0], caller};
+		frame.now().line_base = target.tree->first_line();
+		frame.now().fixed_line = fixed_line;
+		frame.now().function = &target;
 		const argzero_guard zero{_state, argv[0]};
 		const call_frame_guard call{_state, &target, argv[0], caller};
 		// A `{ }` body without redirections is its list: what it would
@@ -6265,6 +6288,15 @@ bool tree_walking_executor::try_run_function(const tree& t, tl::arena_array<char
 	// where the call is a command that failed too.
 	_status_tested = zsh_loops ? _status_tested & kZerrDone : 0;
 	return true;
+}
+
+// `( x ) &` and `( x ) | y`: one subshell for the two forks they ask for.
+static bool is_plain_subshell(const tree& t, node_index n) noexcept {
+	while (t[n].children_count == 1 &&
+	       (t[n].kind == node_kind::compound_list || t[n].kind == node_kind::and_or ||
+	        t[n].kind == node_kind::pipeline))
+		n = t.child_of(t[n], 0);
+	return t[n].kind == node_kind::subshell;
 }
 
 // THE LAST COMMAND A FORKED CHILD RUNS MAY BECOME THE CHILD (#306). `cmd &` and
@@ -6396,6 +6428,8 @@ int tree_walking_executor::run_async(const tree& t, node_index n) {
 		stdin_from_dev_null();
 		_exit_trap_ran = false;
 		claim_last_command(t, t.child_of(t[n], 0));
+		if (is_plain_subshell(t, t.child_of(t[n], 0)))
+			_state.fork_is_the_subshell();
 		int status = run_node(t, t.child_of(t[n], 0));
 		int from_trap = 0;
 		if (run_exit_trap(from_trap))
@@ -6906,7 +6940,9 @@ bool expands_without_effects(std::string_view text, bool nounset) noexcept {
 		} else {
 			return false;
 		}
-		if (name == "LINENO" || name == "RANDOM" || !literal_subscripts(text, i))
+		// $ZSH_SUBSHELL and $ZSH_EVAL_CONTEXT are the subshell's own.
+		if (name == "LINENO" || name == "RANDOM" || name.starts_with("ZSH_") ||
+		    name == "zsh_eval_context" || !literal_subscripts(text, i))
 			return false;
 		if (!braced)
 			continue;
@@ -8885,6 +8921,9 @@ void tree_walking_executor::trace_command(const tl::arena_array<std::string_view
 	struct sigaction pipe_was{};
 	const bool pipe_dropped = default_pipe_for_command(_state.signals(), pipe_was);
 	char* empty_environment[] = {nullptr};
+	const bool leaves = _state.like_zsh() && !_state.in_subshell();
+	if (leaves)
+		_state.step_shell_level(-1);
 	char* const argv0 = renamed_argv0(argv[0], opts);
 	const int failure = search_and_exec(argv.data(),
 	                                   opts.clear_environment ? empty_environment
@@ -8893,6 +8932,8 @@ void tree_walking_executor::trace_command(const tl::arena_array<std::string_view
 	// The exec did not happen, and an interactive shell reports and carries on - so
 	// the dispositions dropped for an image that never arrived have to come back.
 	_state.signals().restore_interactive_defaults();
+	if (leaves)
+		_state.step_shell_level(1);
 	if (pipe_dropped)
 		(void)::sigaction(SIGPIPE, &pipe_was, nullptr);
 
@@ -10197,6 +10238,8 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 	// become_command, here, as the forked child applied them.
 	// Not with a process substitution pending (#400): see may_replace_child.
 	if (may_replace_child(t, n)) {
+		if (!_state.in_subshell() && _state.like_zsh())
+			_state.step_shell_level(-1);
 		std::fflush(nullptr);
 		become_command(argv, plan_exec(argv[0], &expanded, cmd.standard_path), &expanded, &t, n,
 		               cmd.standard_path);
@@ -11243,6 +11286,8 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool backgr
 			// simple stage does (#306): `( cmd ) | x` and `{ a; cmd; } | x`.
 			if (t[stage].kind != node_kind::simple_command)
 				claim_last_command(t, stage);
+			if (is_plain_subshell(t, stage))
+				_state.fork_is_the_subshell();
 			int status = t[stage].kind == node_kind::simple_command
 			                 ? run_pipeline_stage(t, stage)
 			                 : run_node(t, stage);
@@ -12835,6 +12880,7 @@ substitution_result tree_walking_executor::capture(std::string_view code,
 		done = capture_without_fork(inner, out);
 		--_lazy_off;
 	}
+	const zsh_frame_guard frame{_state, shell_state::zsh_frame::kind::command_subst};
 	if (done || capture_in_layer(inner, code, out))
 		return interrupted_at_the_keyboard() ? substitution_result::interrupted
 		                                     : substitution_result::ok;
@@ -13084,6 +13130,10 @@ substitution_result tree_walking_executor::start_process_sub(std::string_view wh
 		::close(child_end);
 		_state.enter_subshell();
 		_exit_trap_ran = false;
+		using context = shell_state::zsh_frame::kind;
+		const zsh_frame_guard frame{_state, kind == '=' ? context::equal_subst
+			                                : kind == '<' ? context::out_subst
+			                                              : context::in_subst};
 		int status = run_source(code, /*echo_as_read=*/false, {}, /*claim_last=*/true);
 		int from_trap = 0;
 		if (run_exit_trap(from_trap))

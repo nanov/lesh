@@ -4,6 +4,8 @@
 // from the table itself; a write to an Array goes through an ordinary entry that
 // lives for that one write, a write to a key is a write to the table.
 
+#include "leshtl/decimal.h"
+#include "leshtl/inline_vector.h"
 #include "leshtl/insertion_map.h"
 #include "runtime/builtins.h"
 #include "runtime/command_hash.h"
@@ -25,7 +27,26 @@ using zsh_array = shell_state::zsh_array;
 constexpr struct { std::string_view name; zsh_array what; } kArrays[] = {
 	{"argv", zsh_array::argv},
 	{"dirstack", zsh_array::dirstack},
+	{"funcstack", zsh_array::funcstack},
+	{"functrace", zsh_array::functrace},
+	{"funcfiletrace", zsh_array::funcfiletrace},
+	{"funcsourcetrace", zsh_array::funcsourcetrace},
+	{"zsh_eval_context", zsh_array::eval_context},
 };
+
+using zsh_frame = shell_state::zsh_frame;
+
+// The words of $ZSH_EVAL_CONTEXT, by zsh_frame::kind from `function` on.
+constexpr std::string_view kContexts[] = {
+	"shfunc", "file", "eval", "trap", "cmdsubst", "insubst", "outsubst", "equalsubst",
+};
+
+// The next frame `$funcstack` shows, `f` itself or one around it.
+const zsh_frame* shown_frame(const zsh_frame* f) noexcept {
+	while (f != nullptr && (f->what < zsh_frame::kind::function || f->what > zsh_frame::kind::eval))
+		f = f->outer;
+	return f;
+}
 
 } // namespace
 
@@ -34,6 +55,33 @@ shell_state::zsh_array shell_state::find_zsh_array(std::string_view name) const 
 		if (row.name == name)
 			return like_zsh() ? row.what : zsh_array::none;
 	return zsh_array::none;
+}
+
+// One element of `$functrace` (who called `f`, and its own line there),
+// `$funcfiletrace` (the same as a line of a file) or `$funcsourcetrace` (where
+// `f`'s own text starts), as zsh's modules/parameter.c works them out.
+shell_state::traced_place shell_state::place_of(const zsh_frame& f, zsh_array which) const {
+	using kind = zsh_frame::kind;
+	if (which == zsh_array::funcsourcetrace) {
+		if (f.what == kind::file)
+			return {f.file, 0};
+		if (f.what == kind::function) {
+			const std::string_view file = function_file(*f.function);
+			return {file.empty() ? _script_name.view() : file, f.line_base};
+		}
+		const zsh_frame* const p = shown_frame(f.outer);
+		return {p == nullptr ? _script_name.view() : place_of(*p, which).name,
+		        place_of(f, zsh_array::funcfiletrace).line};
+	}
+	const zsh_frame* const p = shown_frame(f.outer);
+	const uint32_t line = f.caller == nullptr ? 0 : line_of(*f.caller);
+	if (p == nullptr)
+		return {_script_name.view(), line};
+	const uint32_t own = p->relative(line);
+	if (which == zsh_array::functrace || p->what == kind::file)
+		return {p->name.empty() ? p->file : p->name, own};
+	const traced_place start = place_of(*p, zsh_array::funcsourcetrace);
+	return {start.name, start.line + own - (p->what == kind::eval ? 1 : 0)};
 }
 
 array_view shell_state::zsh_array_view(zsh_array which) const {
@@ -53,6 +101,32 @@ array_view shell_state::zsh_array_view(zsh_array which) const {
 		case zsh_array::dirstack:
 			for (const tl::string& dir : _dir_stack)
 				add(dir);
+			break;
+		case zsh_array::eval_context: {
+			tl::inline_vector<std::string_view, 16> words;
+			const zsh_frame* f = _zsh_frame;
+			for (; f->outer != nullptr; f = f->outer)
+				words.push_back(kContexts[static_cast<size_t>(f->what) -
+				                          static_cast<size_t>(zsh_frame::kind::function)]);
+			if (f->what != zsh_frame::kind::startup)
+				words.push_back(is_command_string() ? "cmdarg" : "toplevel");
+			for (size_t i = words.size(); i-- > 0;)
+				add(words[i]);
+			break;
+		}
+		case zsh_array::funcstack:
+			for (const zsh_frame* f = shown_frame(_zsh_frame); f != nullptr; f = shown_frame(f->outer))
+				add(f->name.empty() ? f->file : f->name);
+			break;
+		case zsh_array::functrace:
+		case zsh_array::funcfiletrace:
+		case zsh_array::funcsourcetrace:
+			for (const zsh_frame* f = shown_frame(_zsh_frame); f != nullptr; f = shown_frame(f->outer)) {
+				const traced_place at = place_of(*f, which);
+				l.bytes.append(at.name.data(), at.name.size());
+				l.bytes.push_back(':');
+				add(tl::decimal{at.line});
+			}
 			break;
 		case zsh_array::none: break;
 	}
@@ -299,6 +373,19 @@ const shell_state::function_listing& shell_state::computed_listing(std::string_v
 		default: break;
 	}
 	return l;
+}
+
+void shell_state::step_shell_level(int by) {
+	variable* const v = _vars.find("SHLVL");
+	long level = 0;
+	if (v != nullptr && v->assigned && v->array_slot == 0)
+		level = std::strtol(v->value.c_str(), nullptr, 10);
+	const tl::decimal text{level + by};
+	if (v == nullptr)
+		_vars.insert_or_assign("SHLVL", variable{text, true});
+	else
+		v->value.assign(text);
+	++_export_gen;
 }
 
 void shell_state::drop_table_listings() noexcept { delete _table_listings; }

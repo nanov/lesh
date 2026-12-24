@@ -24,7 +24,7 @@ private:
 	static constexpr std::uint32_t bit(char c) noexcept {
 		return std::uint32_t{1} << (static_cast<unsigned char>(c) & 31u);
 	}
-	std::array<std::uint32_t, 16> _letters{};
+	std::array<std::uint32_t, 20> _letters{};
 };
 
 // The hashes zsh/parameter computes from the shell's tables
