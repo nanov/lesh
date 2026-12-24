@@ -3743,6 +3743,30 @@ bool expander::expand_is_set(std::string_view spec) noexcept {
 	return true;
 }
 
+// `${(P)n}` at the start of `rest`, where it names a hash: the hash's
+// name with what follows, else `rest` as it is.
+std::string_view expander::through_nested_hash(std::string_view rest) noexcept {
+	const size_t close = rest.find('}');
+	if (close == std::string_view::npos)
+		return rest;
+	std::string_view name = rest.substr(2, close - 2);
+	name.remove_prefix(3);
+	const std::string_view after = rest.substr(close + 1);
+	if (!is_assignable_name(name) ||
+	    (!after.empty() && (lesh::string_utils::is_valid_var_name_non_first_char(
+	                           static_cast<unsigned char>(after[0])))))
+		return rest;
+	if (!indirect_target(name, name) || !is_assignable_name(name))
+		return rest;
+	parameter_value v;
+	if (!_params.lookup_value(name, v) || !v.is_hash)
+		return rest;
+	char* const text = _blocks.take(name.size() + after.size() + 1, 1);
+	copy_bytes(text, name.data(), name.size());
+	copy_bytes(text + name.size(), after.data(), after.size());
+	return {text, name.size() + after.size()};
+}
+
 // The name `name`'s value names, for `${(P)name}` (#368): a variable, a
 // variable with subscripts, or a positional or special parameter. Anything
 // else - an empty value, `a b`, a subscript that would run code - is false,
@@ -5395,6 +5419,10 @@ bool expander::expand_with_flags(const flag_spec& f, std::string_view rest, expa
 	std::string_view assign_subscripts;  // the name's, for `${h[k]::=w}`
 	bool nested = false;
 
+	// `${${(P)n}[key]}` and `${(kv)${(P)n}}` are of the hash itself.
+	if (rest.starts_with("${(P)")) [[unlikely]]
+		rest = through_nested_hash(rest);
+
 	// 1, 3, 4: the value, with its subscripts and `(P)`.
 	if (!rest.empty() && (rest[0] == '"' || rest[0] == '`' ||
 	                      (rest[0] == '$' && rest.size() > 1 &&
@@ -6851,6 +6879,29 @@ size_t expander::expand_unbraced_switch(std::string_view text, size_t at, expand
 			status = expansion_status::expansion_error;
 		return e;
 	}
+	if (text[at] == '[') {
+		// zsh's older `$[...]`: `$((...))`.
+		const size_t close = syntax::subscript_end(text, static_cast<uint32_t>(at), false);
+		if (close == at)
+			return 0;
+		int64_t value = 0;
+		std::string_view shown;
+		const expansion_status evaluated =
+			evaluate_arithmetic_segment(text.substr(at + 1, close - at - 2), value, shown);
+		if (evaluated != expansion_status::ok) {
+			status = evaluated;
+			return close;
+		}
+		char digits[24];
+		if (shown.data() == nullptr)
+			shown = {digits, static_cast<size_t>(
+								 std::to_chars(digits, digits + sizeof digits, value).ptr - digits)};
+		if (ctx.split && _options.on(zsh_opt::opt::shwordsplit))
+			append_unquoted(shown, ctx, true, out);
+		else
+			append_value(shown, ctx);
+		return close;
+	}
 	if (text[at] == '^') {
 		// `$^name`: the text from here on, as `${^name}` writes it.
 		const size_t name = at + (at + 1 < text.size() && text[at + 1] == '^' ? 2 : 1);
@@ -7046,11 +7097,11 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 				// print `$=x` as dash and bash do.
 				if (body.size() == 1 && body[0] == '$' && seg.offset + 1 < text.size() &&
 				    (text[seg.offset + 1] == '=' || text[seg.offset + 1] == '~' ||
-				     text[seg.offset + 1] == '+' || text[seg.offset + 1] == '^')) [[unlikely]] {
+				     text[seg.offset + 1] == '+' || text[seg.offset + 1] == '^' || text[seg.offset + 1] == '[')) [[unlikely]] {
 					const size_t e = expand_unbraced_switch(text, seg.offset + 1, ctx, out, status);
 					if (e != 0) {
 						lx.seek(static_cast<uint32_t>(e));
-						segment_is_content = text[seg.offset + 1] == '+';
+						segment_is_content = text[seg.offset + 1] == '+' || text[seg.offset + 1] == '[';
 						break;
 					}
 				}

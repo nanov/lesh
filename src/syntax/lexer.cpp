@@ -1300,6 +1300,16 @@ token lexer::lex_word(lex_mode mode) noexcept {
 			continue;
 		}
 
+		// zsh's `$[...]`, blanks and operators included.
+		if (c == '$' && _word_groups && char_at(_position + 1) == '[') [[unlikely]] {
+			if (const uint32_t end = subscript_end(_source, _position + 1, false);
+			    end != _position + 1) {
+				literal = false;
+				_position = end;
+				continue;
+			}
+		}
+
 		if (c == '`') {
 			literal = false;
 			const uint32_t tick_at = _position;

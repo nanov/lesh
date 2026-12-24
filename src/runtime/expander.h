@@ -1019,6 +1019,8 @@ private:
 	// Where an unbraced `$=x` or `$~x` ends in `text`, its subscript or the
 	// name `$=#x` counts included; `at` is the first switch. Zero when what
 	// follows the switches is not a parameter, and the bytes stay text.
+	[[nodiscard, gnu::noinline, gnu::cold]] std::string_view through_nested_hash(
+		std::string_view rest) noexcept;
 	[[nodiscard]] size_t modifiers_end(std::string_view text, size_t at) const noexcept;
 	[[nodiscard]] size_t switched_unbraced_end(std::string_view text, size_t at,
 	                                           bool double_quoted) const noexcept;
