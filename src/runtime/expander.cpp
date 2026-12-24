@@ -3702,7 +3702,7 @@ std::string_view expander::substitute_captured(std::string_view value,
 		pat.find('\\') != std::string_view::npos ? _blocks.take(pat.size(), 1) : nullptr;
 	const search_pattern search = prepare_search(
 		pat, scratch,
-		static_cast<uint8_t>(_options.pattern_dialect() |
+		static_cast<uint8_t>(dialect_of(pat) |
 		                     (_options.on(zsh_opt::opt::shglob) ? 0 : pattern_groups)));
 	// A pattern recording (#b) or (#m) expands its replacement per match.
 	const bool captured = search.extended && !is_plain_text(replacement) && [&] {
@@ -4483,7 +4483,7 @@ size_t expander::trim_match_dialect(std::string_view pattern, std::string_view t
 
 bool expander::span_match(std::string_view pattern, std::string_view text, size_t s, size_t e,
                           bool publish) noexcept {
-	const uint8_t dialect = _options.pattern_dialect();
+	const uint8_t dialect = dialect_of(pattern);
 	if (dialect == 0 || !needs_extended(pattern, dialect))
 		return pattern_match(pattern, text.substr(s, e - s));
 	const extended_pattern* x = extended_cached(pattern, dialect);
@@ -5938,7 +5938,7 @@ bool expander::expand_with_flags(const flag_spec& f, std::string_view rest, expa
 					word.pattern = false;
 					// A pattern recording (#b) or (#m) expands the replacement
 					// once per match instead.
-					const uint8_t dialect = _options.pattern_dialect();
+					const uint8_t dialect = dialect_of(pat);
 					const bool captured = dialect != 0 && !is_plain_text(p.replacement) &&
 					                      needs_extended(pat, dialect) && [&] {
 						const extended_pattern* x = extended_cached(pat, dialect);

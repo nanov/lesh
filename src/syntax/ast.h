@@ -54,7 +54,9 @@ enum class node_kind : uint16_t {
 	// for_loop_flags: an `in` clause was written, zsh's several names follow
 	// the first (`for k v in ...`), the loop is a `select`.
 	for_loop,
-	case_clause,     // children: [subject, case_item, case_item, ...]
+	// children: [subject, case_item, case_item, ...]. `aux` says whether a
+	// pattern may have zsh's numeric range, `<N-M>`: kCaseHasRange below.
+	case_clause,
 	// children: [pattern, pattern, ..., body]. `aux` packs the pattern count in
 	// its low bits and, in the top bit, whether the item was closed by `;&`
 	// rather than `;;` or `esac` - the same shape for_loop uses for its name
@@ -141,6 +143,11 @@ enum for_loop_flags : uint32_t {
 	for_select = 1u << 29,         // `select name in ...`
 	for_name_mask = (1u << 29) - 1,
 };
+
+// A case_clause's aux: a pattern may have a `<N-M>` in its own text or through
+// `$~x`; or only through an expansion's value, which globsubst reads as one.
+inline constexpr uint32_t kCaseHasRange = 1;
+inline constexpr uint32_t kCaseMayExpandToRange = 2;
 
 // The top bits of a case_item's `aux`; the pattern count is below them.
 inline constexpr uint32_t kCaseFallsThrough = 1u << 31;  // `;&`

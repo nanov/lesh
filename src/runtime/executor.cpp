@@ -5261,7 +5261,11 @@ int tree_walking_executor::run_case(const tree& t, node_index n) {
 	const bool last = is_claimed(t, n);
 	// Under extendedglob or kshglob the items are tested by the matcher's
 	// dialect: a second copy of the loop, so the plain one is unchanged.
-	if ((_state.opts().flags & zsh_opt::kPatternOptions) != zsh_opt::kPatternOff) [[unlikely]]
+	// So are those that may have a numeric range, which the parser noted: in
+	// their own text, or under globsubst in an expansion's value.
+	if ((_state.opts().flags & zsh_opt::kPatternOptions) != zsh_opt::kPatternOff ||
+	    (self.aux != 0 && (self.aux == syntax::kCaseHasRange ||
+	                       _state.opts().on(zsh_opt::opt::globsubst)))) [[unlikely]]
 		return run_case_dialect(t, self, ex, text, last);
 	return run_case_items<false>(t, self, ex, text, last);
 }
@@ -5285,7 +5289,9 @@ inline int tree_walking_executor::run_case_items(const tree& t, const node& self
 		bool matched = false;
 		if constexpr (Dialect)
 			matched = case_item_matches(t, item, pattern_count, ex, text,
-			                            zsh_opt::pattern_dialect(_state.opts().flags));
+			                            static_cast<uint8_t>(
+				                            zsh_opt::pattern_dialect(_state.opts().flags) |
+				                            (_state.opts().on(zsh_opt::opt::shglob) ? 0 : pattern_numeric)));
 		else for (uint32_t p = 0; p < pattern_count; ++p) {
 			tl::arena_array<std::string_view> pattern{_pool, 2};
 			ex.expand_word(t, t.child_of(item, p), pattern);

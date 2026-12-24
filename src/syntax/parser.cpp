@@ -1198,10 +1198,15 @@ private:
 			record_missing(defect, parse_error::missing_terminator);
 		if (peek().kind == token_kind::semi)
 			advance();
-		++_foreach_depth;
-		_scratch.push(do_body(defect));
-		require(reserved::kw_end, defect);
-		--_foreach_depth;
+		skip_newlines();
+		if (peek_reserved() == reserved::kw_do || peek_reserved() == reserved::kw_lbrace) {
+			zsh_body(defect, false);
+		} else {
+			++_foreach_depth;
+			_scratch.push(do_body(defect));
+			require(reserved::kw_end, defect);
+			--_foreach_depth;
+		}
 		return finish_for(first, mark, defect, name_token, true);
 	}
 
@@ -1212,7 +1217,7 @@ private:
 		parse_error defect = parse_error::none;
 
 		// The subject is REQUIRED: `case; echo x` ran `echo x` at status 0 (#272).
-		if (peek().kind == token_kind::word)
+		if (peek().kind == token_kind::word || opens_group_word())
 			_scratch.push(word_node(advance(), node_kind::word, word_role::case_subject));
 		else
 			record_missing(defect, parse_error::missing_operand);
@@ -1222,12 +1227,13 @@ private:
 		// that reach it and would have become a syntax error here.
 		//
 		// And ONLY a linebreak: `case a in ; a) ...` is a syntax error in dash, and
-		// skipping every separator here accepted it (#272).
-		skip_newlines();
+		// skipping every separator here accepted it (#272). zsh takes both.
+		skip_case_separators();
 		// Without its `in` there are no items to read: what follows is not a
 		// pattern list, and reading it as one named the wrong defect first.
 		// zsh's `case word { ... }` takes braces for `in` and `esac`.
 		reserved closer = reserved::kw_esac;
+		uint32_t ranges = 0;
 		bool has_in = false;
 		if (_zsh_grammar && peek().length == 1 && peek_reserved() == reserved::kw_lbrace) [[unlikely]] {
 			accept_keyword();
@@ -1236,7 +1242,7 @@ private:
 		} else {
 			has_in = require(reserved::kw_in, defect);
 		}
-		skip_newlines();
+		skip_case_separators();
 
 		while (has_in && peek().kind != token_kind::end && peek_reserved() != closer) {
 			const uint32_t item_first = _index;
@@ -1244,6 +1250,10 @@ private:
 			parse_error item_defect = parse_error::none;
 			const uint32_t patterns = _word_groups ? zsh_case_patterns(item_defect)
 			                                       : case_patterns(item_defect);
+			if (_word_groups)
+				for (uint32_t p = item_mark; ranges != kCaseHasRange && p < _scratch.size(); ++p)
+					if (const uint32_t r = range_in(_tree[_scratch[p]].first_token); r != 0)
+						ranges = r;
 
 			// NOT require_list: a case item's `compound_list` is the one POSIX makes
 			// optional, so `case a in b) ;; esac` and `case a in esac` are both valid
@@ -1288,11 +1298,34 @@ private:
 
 		node n;
 		n.kind = node_kind::case_clause;
+		n.aux = ranges;
 		n.error = defect;
 		n.first_token = first;
 		n.last_token = _index > first ? _index - 1 : first;
 		commit_children(n, mark);
 		return _tree.add_node(n);
+	}
+
+	// Whether a case pattern may have a numeric range: case_clause's aux.
+	[[nodiscard]] uint32_t range_in(uint32_t at) const noexcept {
+		if ((_tree.token_at(at).flags & flag_literal) != 0)
+			return 0;
+		uint32_t found = 0;
+		for (const char c : text_of_token(at)) {
+			if (c == '<' || c == '~')
+				return kCaseHasRange;
+			if (c == '$' || c == '`')
+				found = kCaseMayExpandToRange;
+		}
+		return found;
+	}
+
+	void skip_case_separators() noexcept {
+		skip_newlines();
+		while (_zsh_grammar && peek().kind == token_kind::semi) [[unlikely]] {
+			advance();
+			skip_newlines();
+		}
 	}
 
 	// A case item's patterns and the `)` after them, POSIX's way: an optional
@@ -2069,6 +2102,11 @@ private:
 		if (_zsh_grammar && peek_reserved() == reserved::kw_lbrace) [[unlikely]] {
 			_scratch.truncate(mark);
 			return parse_anonymous_function(first, 0, traced);
+		}
+		// `function () { body } args` is one too.
+		if (_zsh_grammar && peek().kind == token_kind::lparen && at_anonymous_function()) [[unlikely]] {
+			_scratch.truncate(mark);
+			return parse_anonymous_function(first, 2, traced);
 		}
 		if (peek().kind == token_kind::word && peek_reserved() == reserved::none)
 			name_token = advance();

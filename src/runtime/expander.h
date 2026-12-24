@@ -4,6 +4,7 @@
 #include "runtime/arithmetic.h"
 #include "leshtl/heap.h"
 #include "runtime/pattern.h"
+#include "runtime/zpattern.h"
 #include "runtime/zsh_options.h"
 
 #include "leshtl/arena.h"
@@ -1241,17 +1242,29 @@ private:
 	// Inline, with the dialect's work out of line and cold: a call site in a
 	// hot expansion keeps the plain matcher's cost and frame.
 	[[nodiscard]] bool pmatch(std::string_view pattern, std::string_view text) noexcept {
-		const uint8_t dialect = _options.pattern_dialect();
+		const uint8_t dialect = dialect_of(pattern);
 		if (dialect != 0) [[unlikely]]
 			return pmatch_dialect(pattern, text, dialect);
 		return pattern_match(pattern, text);
 	}
 	[[nodiscard]] size_t trim_match(std::string_view pattern, std::string_view text, bool prefix,
 	                                bool longest) noexcept {
-		const uint8_t dialect = _options.pattern_dialect();
+		const uint8_t dialect = dialect_of(pattern);
 		if (dialect != 0) [[unlikely]]
 			return trim_match_dialect(pattern, text, prefix, longest, dialect);
 		return prefix ? match_prefix(pattern, text, longest) : match_suffix(pattern, text, longest);
+	}
+	// How the options read `pattern`, zsh's `<N-M>` counted only where the
+	// pattern has a `<`: without one the plain matcher keeps the match.
+	[[nodiscard]] uint8_t dialect_of(std::string_view pattern) const noexcept {
+		uint8_t dialect = _options.pattern_dialect();
+		for (const char c : pattern)
+			if (c == '<') [[unlikely]] {
+				if (!_options.on(zsh_opt::opt::shglob))
+					dialect |= pattern_numeric;
+				break;
+			}
+		return dialect;
 	}
 	// The pattern_syntax classes an unquoted literal globs on: POSIX's three,
 	// zsh's `(` and `<` outside shglob - `(` under bash's extglob too - and

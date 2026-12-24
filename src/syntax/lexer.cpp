@@ -1330,7 +1330,8 @@ token lexer::lex_word(lex_mode mode) noexcept {
 		// zsh's `<N-M>` inside an operand's word (#347): `[[ $n == <-> ]]`. The
 		// lexer only keeps it whole; matching it is the pattern engine's. In a
 		// command's word too, after its first byte, where zsh globs it: `n<->`.
-		if (c == '<' && (mode == lex_mode::conditional_operand || regex ||
+		if (c == '<' && (mode == lex_mode::conditional_operand ||
+		                 mode == lex_mode::case_pattern || regex ||
 		                 (mode == lex_mode::command && _word_groups != word_groups::off && _position > start))) {
 			if (const uint32_t end = scan_numeric_range(_position); end != 0) {
 				literal = false;

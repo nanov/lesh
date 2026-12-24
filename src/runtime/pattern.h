@@ -69,10 +69,10 @@ struct prepared_pattern {
 // zsh's numeric range `<N-M>` (#347): a run of digits whose value lies in
 // [N, M], either bound optional, so `<->` is any number. NOT part of
 // pattern_match: POSIX has no such syntax and zsh's own sh emulation turns it
-// off (shglob), so a caller that wants it asks for it - today `[[ == ]]` and
-// `[[ != ]]` outside shglob. `numeric_range_in` finds the first unescaped one
-// outside a bracket expression, so a caller can skip this matcher when the
-// pattern has none.
+// off (shglob), so a caller that wants it asks for it: outside shglob `[[ == ]]`,
+// `case`, the expansions' patterns and globs. `numeric_range_in` finds the
+// first unescaped one outside a bracket expression, so a caller can skip this
+// matcher when the pattern has none.
 [[nodiscard]] bool numeric_range_in(std::string_view pattern) noexcept;
 [[nodiscard]] bool pattern_match_numeric(std::string_view pattern, std::string_view text) noexcept;
 

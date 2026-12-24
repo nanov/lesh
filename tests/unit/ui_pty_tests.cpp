@@ -846,6 +846,8 @@ TEST(UiPty, ModulesAndStylesFromTheRcWorkOnATypedLine) {
 	EXPECT_TRUE(shell.wait_for("g-none f-1-x 7 1 sw")) << "saw: " << shell.seen();
 	shell.type("zstat -A z +size /dev/null; private q=1; print z-$z-$q-$sysparams[pid]-$$-\r");
 	EXPECT_TRUE(shell.wait_for("z-0-1-")) << "saw: " << shell.seen();
+	shell.type("function () { case $1; in <->) print num-$1-$(case x in <->) ;; *) print no; esac) ;; esac } 5\r");
+	EXPECT_TRUE(shell.wait_for("num-5-no")) << "saw: " << shell.seen();
 	EXPECT_TRUE(shell.alive());
 }
 

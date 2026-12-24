@@ -833,6 +833,16 @@ TEST_F(SubshellLayerEquivalence, NumbersAndFilesFromModules) {
 	          "3.\n1970-01 4\n1970-01 4 02\n1970-01 4\n1970-01 4\n1970-01 4\n3 [] 3\n0 1\n1 1\n");
 }
 
+// #347: the grammar plugins are written in - `function ()`, a numeric range in
+// a case, separators around `in` - in a layer, a fork, `<( )` and a trap.
+TEST_F(SubshellLayerEquivalence, PluginGrammarInABody) {
+	EXPECT_EQ(run("f() { function () { case $1; in <1-3>) echo low;; <->) echo num;; *) echo no;; esac } $1; }\n"
+	              "f 2; echo $(f 77) $(f x; (f 3)); f 9 | cat; cat <(f 1); trap 'f 4' USR1; kill -USR1 $$\n"
+	              "x=$(function () { echo ${1//<->/N}; } a12b; foreach i (1 2); do f $i$i; done); echo $x\n")
+	              .out,
+	          "low\nnum no low\nnum\nlow\nnum\naNb\nnum\nnum\n");
+}
+
 // `private`: each call changes places with its caller's bindings, and a body
 // that runs while one is there has a process of its own.
 TEST_F(SubshellLayerEquivalence, PrivatesInABody) {
