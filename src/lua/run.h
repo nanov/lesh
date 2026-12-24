@@ -56,6 +56,9 @@ struct run_spec {
 	bool stdin_open = false;
 	bool capture_stdout = true;
 	bool capture_stderr = true;
+	// A process group of its own whatever the shell does with SIGINT, so that the
+	// timeout reaches everything the program started.
+	bool own_group = false;
 	// Seconds; zero or less is no timeout.
 	double timeout = 0;
 	std::size_t max_bytes = kDefaultMaxBytes;
@@ -73,6 +76,7 @@ struct run_spec {
 		stdin_data.reset();
 		stdin_open = false;
 		capture_stdout = capture_stderr = true;
+		own_group = false;
 		timeout = 0;
 		max_bytes = kDefaultMaxBytes;
 		tty = false;

@@ -17,6 +17,7 @@
 #include "ui/consoles.h"
 #include "ui/directory_cache.h"
 #include "ui/editor_host.h"
+#include "ui/git_completion.h"
 #include "ui/history/directories.h"
 #include "ui/history/store.h"
 #include "ui/loop.h"
@@ -1068,10 +1069,16 @@ session::session(runtime::shell_state& state, tl::buffer_pool& pool,
 	_loop.attach_shell(*this, &_host, &_executing, &_knowledge);
 	// What the session leaves for after the prompt (#356): `idle_step`.
 	_loop.set_idle_work(&session::idle_step, this);
-	// And the spec cache's writes (#407 phase 4): a source compiled on a Tab
-	// is written to the cache after the frame that answered it, not before.
-	_completion_providers.defer_cache_writes(
+	// And what a completion leaves for later: the spec cache's writes (#407
+	// phase 4), after the frame that answered the Tab, and the questions to git.
+	_completion_providers.on_work(
 		[](void* self) noexcept { static_cast<session*>(self)->_loop.owe_idle_work(); }, this);
+	_completion_providers.git().set_runner(
+		[](void* self, const lua::run_spec& spec, git_completion::done_fn done, void* userdata) {
+			session& me = *static_cast<session*>(self);
+			return me._loop.run_aside(spec, me._state, done, userdata);
+		},
+		this);
 	// AND THE OTHER DIRECTION (#208): what the RUNTIME may ask of the host. One
 	// pointer, never null, reset to the static no-op in every forked child by
 	// `enter_subshell` - so a `( )`, a `$( )` and a non-exec pipeline stage each
@@ -1307,8 +1314,8 @@ bool session::idle_step(void* self) {
 		me._usage.step(me._knowledge.aliases());
 		return false;
 	}
-	// A spec cache entry a Tab compiled (#407 phase 4), one per step.
-	if (me._completion_providers.cache_write_step())
+	// A spec cache entry to write, or a question to git (#464), one per step.
+	if (me._completion_providers.idle_step())
 		return false;
 	std::string_view path;
 	if (!me._knowledge.path(path)) {

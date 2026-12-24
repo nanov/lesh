@@ -1053,6 +1053,16 @@ public:
 	}
 	void owe_idle_work() noexcept { _idle_owed = true; }
 	[[nodiscard]] bool idle_work_owed() const noexcept { return _idle_owed; }
+	// --- A program run aside (#464) -----------------------------------------
+	//
+	// ONE AT A TIME, for the shell's own questions to other programs: the turns
+	// go on, the poll set has its pipe, and `done` is called from a turn once it
+	// is over - reaped, or killed with its group when `spec.timeout` ran out.
+	// `done` may run the next one. False when one is running or this one did not
+	// start. What still runs when the loop goes is killed, and `done` not called.
+	using aside_done_fn = void (*)(void* userdata, const lua::run_outcome& outcome);
+	bool run_aside(const lua::run_spec& spec, runtime::shell_state& shell, aside_done_fn done,
+	               void* userdata);
 	// --- The popup's save-under (#406) ------------------------------------
 	//
 	// INTERNAL. The constructor installs one by itself when `rex::detect_rex`
@@ -1817,6 +1827,10 @@ private:
 		reactor_lane* lane = nullptr;
 	};
 	tl::vector<reactor_dispatch> _dispatch_table;
+	lua::child_run _aside;
+	lua::run_outcome _aside_outcome;
+	aside_done_fn _aside_done = nullptr;
+	void* _aside_userdata = nullptr;
 	const leshper::registry* _dispatch_built_from = nullptr;
 	std::uint64_t _dispatch_generation = 0;
 	tl::small_string _dispatch_host_stamped_reactor;
@@ -1829,7 +1843,7 @@ private:
 	// stderr and the stdin pipe.
 	std::array<struct pollfd, static_cast<std::size_t>(topic::count_) + (kMaxWatches - 1) +
 	                              kMaxAwaits * runtime::cooperation::kMaxWakeDescriptors
-	                              + lua::jobs::kMaxJobs * 3>
+	                              + lua::jobs::kMaxJobs * 3 + 1>
 		_poll{};
 
 	// One armed timer, WHOLE (#168), and the host owns it: an `arm_timer` effect

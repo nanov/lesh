@@ -52,6 +52,7 @@ constexpr source_word kSourceWords[] = {
 	{"remote", spec::remote},
 	{"widget", spec::widget},
 	{"keymap", spec::keymap},
+	{"tag", spec::tag},
 };
 
 [[nodiscard]] std::string_view string_at(lua_State* L, int index) {
@@ -519,7 +520,7 @@ private:
 			what.append(name);
 			what.append("' is not a source (file, dir, command, signal, job, variable, alias, "
 			            "function, shell_option, host, branch, local_branch, remote_branch, "
-			            "remote, widget, keymap)");
+			            "remote, tag, widget, keymap)");
 			return fail(what);
 		}
 		into |= from;

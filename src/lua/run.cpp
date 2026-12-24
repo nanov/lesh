@@ -238,7 +238,7 @@ bool child_run::start(const run_spec& spec, ::lesh::runtime::shell_state& shell,
 	// Ctrl-C killed it and left a child in a group of its own running as an
 	// orphan. There the child stays in this process's group, which is the
 	// group the Ctrl-C reaches - as #304 keeps a script's commands in its group.
-	_own_group = !spec.tty && shell.signals().catches(SIGINT);
+	_own_group = spec.own_group || (!spec.tty && shell.signals().catches(SIGINT));
 	if (_own_group) {
 		::posix_spawnattr_setpgroup(&attr, 0);
 		flags |= POSIX_SPAWN_SETPGROUP;

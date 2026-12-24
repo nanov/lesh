@@ -10,6 +10,7 @@
 //   lesh_completion_bench line <line> <n> uncached|cached   with the registry (#308)
 //   lesh_completion_bench fish [dir]                         every fish file found, or in dir
 //   lesh_completion_bench usage <lines>                      a history that long, counted (#461)
+//   lesh_completion_bench git                              git's options (#464); $HOME's cache
 //   lesh_completion_bench fishcache <cache> <dir> [cmd...]   first Tab with the spec cache (#407)
 //
 // The three single-case forms run one case `n` times and nothing else, so
@@ -594,6 +595,36 @@ int usage(std::size_t count) {
 	return 0;
 }
 
+// #464: git's options. The first Tab builds the subcommand - with git's answer
+// when `$XDG_CACHE_HOME` or `$HOME` has it cached - and the rest walk it.
+int git_options() {
+	for (const char* line : {"git ", "git commit --", "git commit --am", "git log --", "git diff --",
+	                         "git stash push --", "git switch "}) {
+		double first = 0;
+		constexpr int kSessions = 50;
+		for (int i = 0; i < kSessions; ++i) {
+			runner fresh{true, true};
+			first += ns_per(1, [&] { fresh.complete(line); });
+		}
+		runner r{true, true};
+		r.complete(line);
+		const double warm = ns_per(5000, [&] { r.complete(line); });
+		lesh::ui::completion_refilter rows;
+		completion_result answer;
+		completion_query query{line, std::strlen(line)};
+		query.popup = query.automatic = query.follows = true;
+		r.completer->complete(query, answer);
+		const std::string longer = std::string{line} + "s";
+		completion_query next = query;
+		next.buffer = longer;
+		next.cursor = longer.size();
+		const double letter = ns_per(20000, [&] { (void)r.completer->refilter(next, answer, rows); });
+		std::printf("%-20s first %6.1f us  again %5.1f us  a letter in the open list %5.2f us  (%zu)\n",
+		            line, first / kSessions / 1e3, warm / 1e3, letter / 1e3, answer.candidates.size());
+	}
+	return 0;
+}
+
 int main(int argc, char** argv) {
 	if (argc == 1)
 		return all();
@@ -633,6 +664,8 @@ int main(int argc, char** argv) {
 	}
 	if (mode == "usage" && argc == 3)
 		return usage(std::strtoull(argv[2], nullptr, 10));
+	if (mode == "git")
+		return git_options();
 	if (mode == "fish")
 		return fish(argc > 2 ? argv[2] : nullptr);
 	if (mode == "fishcache" && argc >= 4)

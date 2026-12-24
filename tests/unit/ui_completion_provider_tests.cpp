@@ -434,7 +434,7 @@ TEST(UiCompleteProviders, GitOffersSubcommandsBranchesAndRemotes) {
 	const completion_result subcommands = f.run("git ch");
 	EXPECT_EQ(fixture::texts(subcommands), (std::vector<std::string>{"checkout", "cherry-pick"}));
 	EXPECT_EQ(fixture::description_of(subcommands, "cherry-pick"),
-	          "apply the changes of existing commits");
+	          "apply commits from elsewhere");
 	const completion_result branches = f.run("git switch ");
 	EXPECT_EQ(fixture::texts(branches),
 	          (std::vector<std::string>{"feature/x", "main", "old", "origin/main"}));
@@ -444,6 +444,8 @@ TEST(UiCompleteProviders, GitOffersSubcommandsBranchesAndRemotes) {
 	EXPECT_EQ(fixture::texts(f.run("git switch feature/")), (std::vector<std::string>{"x"}));
 	EXPECT_EQ(fixture::texts(f.run("git push ")), (std::vector<std::string>{"fork", "origin"}));
 	EXPECT_EQ(fixture::texts(f.run("git push origin ma")), (std::vector<std::string>{"main"}));
+	EXPECT_EQ(fixture::texts(f.run("git push origin v")), (std::vector<std::string>{"v1"})) << "a tag";
+	EXPECT_EQ(fixture::texts(f.run("git merge v")), (std::vector<std::string>{"v1"}));
 	EXPECT_EQ(fixture::texts(f.run("git -C . sw")), (std::vector<std::string>{"switch"}));
 	// Outside a repository: the subcommands still, and no branches.
 	f.shell.set("PWD", "/");

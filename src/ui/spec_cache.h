@@ -53,6 +53,9 @@ struct source_stamp {
 // `path`'s stamp; false when it is not a regular file.
 [[nodiscard]] bool stamp_file(const char* path, source_stamp& out) noexcept;
 
+// Makes every directory down to `dir`, 0700, where missing.
+bool make_directories(tl::small_string& dir);
+
 class spec_cache {
 public:
 	// No directory: every load misses, every store does nothing.

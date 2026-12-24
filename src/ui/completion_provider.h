@@ -50,6 +50,7 @@ typedef struct lesh_registry lesh_registry;
 namespace lesh::ui {
 
 class fish_completions;
+class git_completion;
 class provider_sink;
 
 // Where in the command the word being completed sits (#308). Command
@@ -161,6 +162,10 @@ public:
 	// spec answer alike for every spelling `same_answer_for` (completion.cpp)
 	// accepts, and need not say so.
 	virtual void answer_depends_on_word() = 0;
+	// This answer is one thing for a word that begins with `head` and another for
+	// one that does not (#464); the open popup asks again when that changes. One
+	// `head` per answer, a literal.
+	virtual void answer_changes_at(std::string_view head) { (void)head; }
 	virtual void directories() = 0;
 	virtual void directories_in(std::string_view base) = 0;
 	virtual void commands() = 0;
@@ -231,6 +236,8 @@ public:
 	// Fish's files (fish_completion.h). Owned; replaceable for tests.
 	void set_fish(tl::unique<fish_completions> fish) noexcept;
 	[[nodiscard]] fish_completions* fish() noexcept { return _fish.get(); }
+	// Git's own (git_completion.h), which may want a program run.
+	[[nodiscard]] git_completion& git() noexcept { return *_git; }
 
 	// The editor's registry, for widget and keymap names. Borrowed.
 	void set_editor_registry(lesh_registry* registry) noexcept { _editor = registry; }
@@ -240,13 +247,13 @@ public:
 	// change forgets every spec read so far.
 	void command_boundary() noexcept;
 
-	// The spec cache's writes (#407 phase 4), owed rather than made on the
-	// Tab that compiled a source: `owe` is called when one is owed, and
-	// `cache_write_step` makes one, false when none was owed. The session pays
-	// them as idle work, after the frame.
+	// What a completion leaves for later: the spec cache's writes (#407 phase 4)
+	// and the questions to git (#464). `owe` is called when there is any, and
+	// `idle_step` does one, false when there was none. The session calls it as
+	// idle work, after the frame.
 	using owe_fn = void (*)(void* userdata) noexcept;
-	void defer_cache_writes(owe_fn owe, void* userdata) noexcept;
-	bool cache_write_step();
+	void on_work(owe_fn owe, void* userdata) noexcept;
+	bool idle_step();
 
 	// Asks the tiers for `request`, in order. True when one answered, and
 	// `source` says which.
@@ -274,6 +281,7 @@ private:
 	tl::name_table<entry> _entries;
 	user_slot _fallback;
 	tl::unique<fish_completions> _fish;
+	tl::unique<git_completion> _git;
 	owe_fn _owe = nullptr;
 	void* _owe_userdata = nullptr;
 	lesh_registry* _editor = nullptr;

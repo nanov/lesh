@@ -329,13 +329,13 @@ TEST_F(UiCompleteSpecCache, ADeferredStoreIsOwedUntilItsStep) {
 	int owed = 0;
 	{
 		session s{sources.dir(), cache};
-		s.providers.defer_cache_writes([](void* count) noexcept { ++*static_cast<int*>(count); }, &owed);
+		s.providers.on_work([](void* count) noexcept { ++*static_cast<int*>(count); }, &owed);
 		EXPECT_EQ(s.all(), expected);
 		EXPECT_EQ(owed, 1);
 		EXPECT_FALSE(std::filesystem::exists(entry())) << "written on the Tab";
 		EXPECT_TRUE(s.fish->stores_owed());
-		EXPECT_TRUE(s.providers.cache_write_step());
-		EXPECT_FALSE(s.providers.cache_write_step()) << "nothing more was owed";
+		EXPECT_TRUE(s.providers.idle_step());
+		EXPECT_FALSE(s.providers.idle_step()) << "nothing more was owed";
 		EXPECT_TRUE(std::filesystem::is_regular_file(entry()));
 	}
 	session next{sources.dir(), cache};
@@ -345,11 +345,11 @@ TEST_F(UiCompleteSpecCache, ADeferredStoreIsOwedUntilItsStep) {
 	{
 		session s{sources.dir(), cache};
 		std::filesystem::remove(entry());
-		s.providers.defer_cache_writes([](void*) noexcept {}, nullptr);
+		s.providers.on_work([](void*) noexcept {}, nullptr);
 		(void)s.all();
 		ASSERT_TRUE(s.fish->stores_owed());
 		s.providers.set_fish(nullptr);
-		EXPECT_FALSE(s.providers.cache_write_step());
+		EXPECT_FALSE(s.providers.idle_step());
 		EXPECT_FALSE(std::filesystem::exists(entry()));
 	}
 }

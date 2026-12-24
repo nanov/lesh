@@ -516,9 +516,6 @@ TEST(UiCompleteSpec, TheCoreSpecsAreBuiltOnTheirFirstTabOnly) {
 	EXPECT_NE(std::find(options.begin(), options.end(), "-l"), options.end());
 	EXPECT_NE(std::find(options.begin(), options.end(), "-n"), options.end());
 	EXPECT_NE(std::find(options.begin(), options.end(), "-KILL"), options.end());
-	// git's options are its own to list - and fish's: passed down.
-	EXPECT_EQ(f.run("git -").source, provider_source::none);
-	EXPECT_EQ(f.run("git commit --am").source, provider_source::none);
 	EXPECT_EQ(spec_fixture::texts(f.run("git remote re")), (strings{"remove", "rename"}));
 	EXPECT_EQ(spec_fixture::texts(f.run("git --git-dir=al")), (strings{"alpha"}));
 }

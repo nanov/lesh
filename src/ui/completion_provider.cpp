@@ -1,6 +1,7 @@
 #include "ui/completion_provider.h"
 
 #include "ui/fish_completion.h"
+#include "ui/git_completion.h"
 #include "ui/spec_completion.h"
 
 namespace lesh::ui {
@@ -24,8 +25,11 @@ std::string_view provider_request::command() const noexcept {
 	return name;
 }
 
-provider_registry::provider_registry() noexcept : _fish(tl::make_unique<fish_completions>()) {
+provider_registry::provider_registry() noexcept
+	: _fish(tl::make_unique<fish_completions>()), _git(tl::make_unique<git_completion>()) {
 	register_core_providers(*this);
+	_git->set_fish(_fish.get());
+	set_core("git", _git.get());
 }
 
 provider_registry::~provider_registry() = default;
@@ -102,22 +106,25 @@ void provider_registry::set_fish(tl::unique<fish_completions> fish) noexcept {
 	_fish = std::move(fish);
 	if (_fish != nullptr && _owe != nullptr)
 		_fish->defer_stores(_owe, _owe_userdata);
+	_git->set_fish(_fish.get());
 }
 
-void provider_registry::defer_cache_writes(owe_fn owe, void* userdata) noexcept {
+void provider_registry::on_work(owe_fn owe, void* userdata) noexcept {
 	_owe = owe;
 	_owe_userdata = userdata;
 	if (_fish != nullptr)
 		_fish->defer_stores(owe, userdata);
+	_git->on_work(owe, userdata);
 }
 
-bool provider_registry::cache_write_step() {
-	return _fish != nullptr && _fish->store_step();
+bool provider_registry::idle_step() {
+	return (_fish != nullptr && _fish->store_step()) || _git->step();
 }
 
 void provider_registry::command_boundary() noexcept {
 	if (_fish != nullptr)
 		_fish->command_boundary();
+	_git->command_boundary();
 }
 
 bool provider_registry::dispatch(const provider_request& request, provider_sink& sink,

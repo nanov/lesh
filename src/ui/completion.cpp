@@ -761,6 +761,7 @@ public:
 		_want_files = held.want_files;
 		_want_directories = held.want_directories;
 		_want_commands = held.want_commands;
+		_changes_at = held.changes_at;
 		_subcommands = held.subcommands;
 		narrow(held.narrowed_by);
 		_into.source = held.tier;
@@ -768,6 +769,7 @@ public:
 	// And what `recall` needs of this one.
 	void remember(shell_completer::held_answer& held) const noexcept {
 		held.depends_on_word = _depends_on_word;
+		held.changes_at = _changes_at;
 		held.want_files = _want_files;
 		held.want_directories = _want_directories;
 		held.want_commands = _want_commands;
@@ -870,6 +872,7 @@ public:
 	void files() override { _want_files = true; }
 	void leave_to_key() override { _owner._left_to_key = true; }
 	void answer_depends_on_word() override { _depends_on_word = true; }
+	void answer_changes_at(std::string_view head) override { _changes_at = head; }
 	void directories() override { _want_directories = true; }
 	void commands() override { _want_commands = true; }
 
@@ -935,6 +938,7 @@ private:
 	std::size_t _cursor = 0;
 	bool _narrowed = false;
 	bool _depends_on_word = false;
+	std::string_view _changes_at;
 	std::size_t _narrowed_by = 0;
 	bool _want_files = false;
 	bool _want_directories = false;
@@ -994,6 +998,11 @@ bool shell_completer::speaks_for(const completion_query& query, token_under_curs
 		return false;
 	const std::string_view word = query.buffer.substr(start, query.cursor - start);
 	if (!same_answer_for(word, _held.word))
+		return false;
+	if (const std::string_view head = _held.changes_at;
+	    !head.empty()
+	    && (word.substr(0, head.size()) == head)
+	           != (std::string_view{_held.word}.substr(0, head.size()) == head))
 		return false;
 	// NEITHER PARSED NOR LEXED: the line up to the word is the one the answer was
 	// made for, and the letters that differ are plain ones, so the word is what it
@@ -1285,6 +1294,7 @@ void shell_completer::hold(const completion_query& query, const token_under_curs
 	held.dirs_first = settings.dirs_first;
 	held.answered = answered;
 	held.depends_on_word = false;
+	held.changes_at = {};
 	held.want_files = held.want_directories = held.want_commands = held.subcommands = false;
 	held.narrowed_by = 0;
 	held.tier = provider_source::none;

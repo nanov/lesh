@@ -4141,6 +4141,41 @@ TEST(UiPtyCompletion, CdTabOffersOnlyDirectories) {
 		<< "a file was offered; saw: " << shell.seen();
 }
 
+// #464: `git commit --am<Tab>` through an alias, and an option that only git
+// itself knows: the first Tab has it asked, aside, and a later one offers it.
+// The git is a script that prints its arguments.
+TEST(UiPtyCompletion, GitsOptionsFromLeshAndFromGitItself) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		std::filesystem::create_directory(home.path() + "/bin");
+		const std::string git = home.path() + "/bin/git";
+		std::ofstream{git} << "#!/bin/sh\ncase \"$*\" in\n"
+							  "*--list-cmds=parseopt) echo commit;;\n"
+							  "*commit*--git-completion-helper-all) echo '--amend --zebra-crossing'\n"
+							  "  : >\"${0%/bin/git}/asked\";;\n"
+							  "*) echo \"ran<$*>\";;\nesac\n";
+		std::filesystem::permissions(git, std::filesystem::perms::owner_all);
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive());
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << "no prompt; saw: " << shell.seen();
+		shell.type("PATH=\"$HOME/bin:/usr/bin:/bin\"; alias gc='git commit'\r");
+		ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << "saw: " << shell.seen();
+
+		shell.type("gc --am\t");
+		ASSERT_TRUE(shell.wait_for("end")) << "nothing written; saw: " << shell.seen();
+		for (int i = 0; i < 1000 && !std::filesystem::exists(home.path() + "/asked"); ++i)
+			::usleep(10'000);
+		ASSERT_TRUE(std::filesystem::exists(home.path() + "/asked")) << "git was never asked";
+		shell.type("\r");
+		ASSERT_TRUE(shell.wait_for("ran<commit --amend>")) << "saw: " << shell.seen();
+		ASSERT_TRUE(shell.wait_for(kPrompt, 3)) << "saw: " << shell.seen();
+		shell.type("gc --ze\t");
+		ASSERT_TRUE(shell.wait_for("bra-crossing")) << "saw: " << shell.seen();
+		shell.type("\r");
+		EXPECT_TRUE(shell.wait_for("ran<commit --zebra-crossing>")) << "saw: " << shell.seen();
+	}
+}
+
 // #371: the completion settings on the real binary. `lesh.complete{}` in
 // init.lua, then smart case (lowercase `do` finds `Documents.txt` and
 // `Downloads.txt`, and the first Tab writes their agreement in THEIR case) and

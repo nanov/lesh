@@ -1897,7 +1897,7 @@ local provider_field_names = sorted_keys(provider_fields)
 local provider_sources = {}
 for word in string.gmatch("file files dir dirs directory directories command commands signal "
 	.. "job variable alias function shell_option host branch local_branch remote_branch remote "
-	.. "widget keymap", "%S+") do
+	.. "tag widget keymap", "%S+") do
 	provider_sources[word] = true
 end
 local provider_source_names = sorted_keys(provider_sources)

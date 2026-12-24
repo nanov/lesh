@@ -66,9 +66,10 @@ enum source : std::uint32_t {
 	remote = 1u << 12,
 	widget = 1u << 13,
 	keymap = 1u << 14,
+	tag = 1u << 15,
 };
 using sources = std::uint32_t;
-inline constexpr sources kAllSources = (1u << 15) - 1;
+inline constexpr sources kAllSources = (1u << 16) - 1;
 
 // The name a source is spelled by (`"file"`, `"remote_branch"`), and back;
 // 0 for a name that is none.
@@ -100,6 +101,11 @@ enum : std::uint8_t {
 	option_repeatable = 1u << 1,
 	// Valid in every subcommand below the node that declares it.
 	option_persistent = 1u << 2,
+	// Its long spellings are offered with the `=` its value follows (#464).
+	option_joins_value = 1u << 3,
+	// The `--no-` form of another option: offered once `--no` was typed, so that
+	// a list of options is not twice as long as what there is to say (#464).
+	option_no_form = 1u << 4,
 };
 
 struct option {
@@ -409,7 +415,7 @@ struct position {
 	// The bytes of the word before the value: 8 in `--color=al`, 2 in `-oFI`,
 	// 0 when the value is a word of its own.
 	std::size_t value_at = 0;
-	std::uint32_t operand = 0;
+	std::uint32_t operand = 0;  // or the operands before an option
 	// The operand may still name a subcommand: it is the node's first.
 	bool subcommand = false;
 	// `--` was seen.

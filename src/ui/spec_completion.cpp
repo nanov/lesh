@@ -41,11 +41,14 @@ void offer_value(const spec::command_spec& spec, spec::index v, const provider_r
 	return false;
 }
 
-bool offer_options(const spec::command_spec& spec, const spec::position& at, provider_sink& sink) {
+bool offer_options(const spec::command_spec& spec, const spec::position& at,
+                   std::string_view prefix, provider_sink& sink) {
 	// Options declared only to parse by: someone else lists them.
 	if ((spec.at(at.node).flags & spec::node_options_incomplete) != 0)
 		return false;
 	bool any = false;
+	const bool no_forms = prefix.substr(0, 4) == "--no";
+	bool held_back = false;
 	for (spec::index n = at.node; n != spec::kNone; n = spec.at(n).parent) {
 		const spec::node& one = spec.at(n);
 		for (spec::index o = one.first_option; o < one.first_option + one.option_count; ++o) {
@@ -55,11 +58,29 @@ bool offer_options(const spec::command_spec& spec, const spec::position& at, pro
 			any = true;
 			if (!still_open(spec, o, at))
 				continue;
+			if ((option.flags & spec::option_no_form) != 0) {
+				held_back = true;
+				if (!no_forms)
+					continue;
+			}
 			const std::string_view description = spec.view(option.description);
-			for (const spec::text& name : spec.names(option))
-				sink.add(spec.view(name), pager_kind::word, description, pager_origin::option);
+			for (const spec::text& name : spec.names(option)) {
+				const std::string_view spelled = spec.view(name);
+				char joined[64];
+				if ((option.flags & spec::option_joins_value) != 0 && spelled.substr(0, 2) == "--"
+				    && spelled.size() < sizeof joined) {
+					spelled.copy(joined, spelled.size());
+					joined[spelled.size()] = '=';
+					sink.add(std::string_view{joined, spelled.size() + 1}, pager_kind::plain, description,
+					         pager_origin::option);
+				} else {
+					sink.add(spelled, pager_kind::word, description, pager_origin::option);
+				}
+			}
 		}
 	}
+	if (held_back)
+		sink.answer_changes_at("--no");
 	return any;
 }
 
@@ -86,7 +107,7 @@ bool complete_from_spec(const spec::command_spec& whole, const provider_request&
 		case spec::position::kind::unknown:
 			return false;
 		case spec::position::kind::option_name:
-			return offer_options(spec, at, sink);
+			return offer_options(spec, at, request.prefix, sink);
 		case spec::position::kind::option_value: {
 			if (at.value_at != 0)
 				sink.narrow(at.value_at);

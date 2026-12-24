@@ -1241,6 +1241,9 @@ int event_loop::poll_timeout_ms() const noexcept {
 	if (const lua::jobs* const jobs = lua_jobs(); jobs != nullptr && jobs->active() != 0)
 		if (const auto due = jobs->deadline(); due.has_value() && (!soonest || *due < *soonest))
 			soonest = due;
+	if (_aside.active())
+		if (const auto due = _aside.deadline(); due.has_value() && (!soonest || *due < *soonest))
+			soonest = due;
 	for (std::size_t i = 0; i < _await_count; ++i) {
 		const clock::time_point due = _awaits[i]->due;
 		if (due != clock::time_point::max() && (!soonest.has_value() || due < *soonest))
@@ -1373,6 +1376,8 @@ turn_result event_loop::turn(int timeout_ms) {
 			if (each.child.stdin_pending())
 				_poll[static_cast<std::size_t>(poll_on(each.child.in_fd()))].events = POLLOUT;
 		}
+	if (_aside.active() && _aside.out_fd() >= 0)
+		(void)poll_on(_aside.out_fd());
 	// AND A POLL THAT HAS ALREADY FAILED KEEPS ONLY THE SIGNAL TOPIC (#211 §4.1).
 	// One of the descriptors in the set has gone and the kernel does not say which;
 	// the self-pipe is this process's own, and the SIGCHLD byte on it is the one
@@ -1468,6 +1473,11 @@ turn_result event_loop::turn(int timeout_ms) {
 	lua::jobs* const jobs = lua_jobs();
 	if (jobs != nullptr && jobs->active() != 0)
 		jobs->service();
+	if (_aside.active() && _aside.service(_aside_outcome)) {
+		_aside_done(_aside_userdata, _aside_outcome);
+		// What it left to do need not wait for a frame.
+		start_idle_work();
+	}
 	if (_phase == phase::editing && !_picking) {
 		if (jobs != nullptr && jobs->owed()) {
 			jobs->dispatch();
@@ -2629,6 +2639,15 @@ void event_loop::idle_body(fiber::scheduler& on, void* userdata) {
 		}
 		on.park();
 	}
+}
+
+bool event_loop::run_aside(const lua::run_spec& spec, runtime::shell_state& shell,
+                           aside_done_fn done, void* userdata) {
+	if (_aside.active() || !_aside.start(spec, shell, _aside_outcome))
+		return false;
+	_aside_done = done;
+	_aside_userdata = userdata;
+	return true;
 }
 
 void event_loop::start_idle_work() {

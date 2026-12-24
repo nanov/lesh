@@ -23,6 +23,7 @@ constexpr source_row kSources[] = {
 	{alias, "alias"},       {function, "function"},     {shell_option, "shell_option"},
 	{host, "host"},         {branch, "branch"},         {remote_branch, "remote_branch"},
 	{remote, "remote"},     {widget, "widget"},         {keymap, "keymap"},
+	{tag, "tag"},
 };
 
 [[nodiscard]] bool starts_with(std::string_view text, std::string_view head) noexcept {
@@ -582,6 +583,7 @@ void resolve(const command_spec& spec, std::span<const std::string_view> words, 
 		++operands;
 	}
 
+	out.operand = operands;
 	const std::string_view prefix = current < words.size() ? words[current] : std::string_view{};
 	if (pending != kNone) {
 		out.what = position::kind::option_value;
@@ -618,7 +620,6 @@ void resolve(const command_spec& spec, std::span<const std::string_view> words, 
 		return;
 	}
 	out.what = position::kind::operand;
-	out.operand = operands;
 	out.subcommand = operands == 0 && spec.at(out.node).child_count != 0;
 }
 

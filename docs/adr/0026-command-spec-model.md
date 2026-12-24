@@ -62,8 +62,7 @@ in a provider sink. Named sources are listed by the core
 
 **What a spec does not say passes down a tier.** This covers an undeclared
 operand, an option word at a node with no options or with options declared only
-for parsing (`node_options_incomplete`, which is how `git` leaves its option
-lists to fish), and an unknown `--opt=`. A spec can describe part of a command
+for parsing (`node_options_incomplete`), and an unknown `--opt=`. A spec can describe part of a command
 and let the next source answer the rest.
 
 **`--opt=value` narrows the word.** `provider_sink::narrow(n)` tells the
@@ -438,6 +437,47 @@ and holds 1,136 bytes. Registering 100 spec'd builtins takes 2.1 ms against
 0.36 ms for 100 plain ones, including the chunk's parse, and keeps 235 KB of
 spec tables on the Lua heap. 100 lazy commands with specs take 0.83 ms
 against 0.22 ms bare, and keep 89 KB.
+
+## Git's options (#464)
+
+Without fish's file, `git commit --am<Tab>` had nothing to offer. Three sources
+now fill git's spec, one subcommand at a time.
+
+- `src/ui/git_options.cpp` is a text of 27 KB with the options, their values and
+  a short description each, for 22 subcommands and git itself. The descriptions
+  are lesh's own: git's documentation is GPL. The text is read the first time a
+  subcommand is completed.
+- Git itself. `git <cmd> --git-completion-helper-all` prints the options that
+  the installed git takes, hidden ones included. Where it has answered, a
+  described option it did not name is not offered, and one that lesh has no
+  words for is offered bare. `log` and `show` name only some of their options,
+  so for those the answer adds and does not remove. The same goes for a git
+  too old for the `-all` form.
+- `git.fish`, when there is one, describes what lesh has no words for and adds the
+  options that lesh lacks, except long ones that git's answer has ruled out.
+
+The question to git runs aside in the loop's idle time (`event_loop::run_aside`),
+never on the key, so the first list may come without the answer. Only names from
+`git --list-cmds=parseopt` are asked, because a builtin outside that list ignores
+the flag and does its work: `fast-import` wrote files when tried. This also keeps
+`git-foo` scripts and git aliases from being run. The child gets an empty
+repository of its own in the cache directory, no configuration, no optional locks,
+stdin from `/dev/null` and five seconds, after which its group is killed. The
+answers are stored beside the other specs as `git-commit.helper`, keyed by the git
+binary's inode, size and mtime. On macOS `/usr/bin/git` is a stub that can open an
+installer, so the git behind `xcode-select` is asked instead.
+
+`--no-` forms are held back until `--no` is typed. An option that needs a value is
+offered with its `=`.
+
+Measured in release on 2026-12-24: the first Tab in a session builds a subcommand
+in 0.3 to 0.4 ms. After that a Tab takes 1 us for `git commit --am`, 3 us for
+`git commit --` and 8 us for the 122 options of `git log --`. A letter typed into
+the open list takes under 1 us. The binary grew by 55 KB, 27 KB of it the text.
+
+Not done: changed files for `add` and `restore` (files are listed instead, since
+the changed ones need a `git status` per completion), and aliases from git's own
+configuration.
 
 ## Consequences
 

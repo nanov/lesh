@@ -15,7 +15,8 @@ namespace {
 
 void free_image(const void* image, std::size_t) noexcept { tl::free(const_cast<void*>(image)); }
 
-// Every directory down to `dir`, made 0700 where missing.
+} // namespace
+
 bool make_directories(tl::small_string& dir) {
 	struct stat st{};
 	if (::stat(dir.c_str(), &st) == 0)
@@ -28,6 +29,8 @@ bool make_directories(tl::small_string& dir) {
 	}
 	return ::mkdir(dir.c_str(), 0700) == 0 || errno == EEXIST;
 }
+
+namespace {
 
 bool write_all(int fd, const std::byte* data, std::size_t size) {
 	std::size_t done = 0;

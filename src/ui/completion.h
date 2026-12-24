@@ -448,6 +448,7 @@ private:
 		// The providers' part.
 		bool answered = false;
 		bool depends_on_word = false;
+		std::string_view changes_at;  // `answer_changes_at`'s literal
 		bool want_files = false;
 		bool want_directories = false;
 		bool want_commands = false;

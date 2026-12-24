@@ -796,7 +796,7 @@ three targets, and `mytool build all ` offers files. `mytool build -` offers
 The sources are `file` (`files`), `dir` (`dirs`, `directory`,
 `directories`), `command` (`commands`), `signal`, `job`, `variable`, `alias`,
 `function`, `shell_option`, `host`, `branch` (local and remote-tracking),
-`local_branch`, `remote_branch`, `remote`, `widget` and `keymap`. A word list
+`local_branch`, `remote_branch`, `remote`, `tag`, `widget` and `keymap`. A word list
 spelled as a map cannot use the keys `type`, `choices` or `placeholder`,
 because a table with one of them is read as the last form. Use the list form
 `{ "type", "..." }` for such a word.

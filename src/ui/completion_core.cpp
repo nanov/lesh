@@ -546,60 +546,7 @@ public:
 	}
 };
 
-// --- git -------------------------------------------------------------------------
-
-struct git_subcommand {
-	std::string_view name;
-	std::string_view summary;
-};
-
-constexpr git_subcommand kGitSubcommands[] = {
-	{"add", "add file contents to the index"},
-	{"am", "apply patches from a mailbox"},
-	{"bisect", "find the commit that introduced a bug"},
-	{"blame", "show who last changed each line"},
-	{"branch", "list, create or delete branches"},
-	{"checkout", "switch branches or restore files"},
-	{"cherry-pick", "apply the changes of existing commits"},
-	{"clean", "remove untracked files"},
-	{"clone", "clone a repository into a new directory"},
-	{"commit", "record changes to the repository"},
-	{"config", "get and set options"},
-	{"describe", "name a commit by its nearest tag"},
-	{"diff", "show changes between commits and the tree"},
-	{"fetch", "download objects and refs from a remote"},
-	{"grep", "print lines matching a pattern"},
-	{"init", "create an empty repository"},
-	{"log", "show commit logs"},
-	{"merge", "join two or more histories"},
-	{"mv", "move or rename a file"},
-	{"pull", "fetch and integrate a remote branch"},
-	{"push", "update remote refs"},
-	{"rebase", "reapply commits on top of another base"},
-	{"reflog", "manage reflog information"},
-	{"remote", "manage tracked repositories"},
-	{"reset", "reset HEAD to a state"},
-	{"restore", "restore working tree files"},
-	{"revert", "revert existing commits"},
-	{"rm", "remove files from the tree and the index"},
-	{"show", "show objects"},
-	{"stash", "stash away changes"},
-	{"status", "show the working tree status"},
-	{"submodule", "manage submodules"},
-	{"switch", "switch branches"},
-	{"tag", "create, list or delete tags"},
-	{"worktree", "manage multiple working trees"},
-};
-
-constexpr git_subcommand kGitRemoteSubcommands[] = {
-	{"add", "add a remote"},
-	{"remove", "remove a remote"},
-	{"rename", "rename a remote"},
-	{"set-url", "change a remote's URL"},
-	{"show", "show a remote"},
-	{"prune", "delete stale remote-tracking branches"},
-	{"get-url", "print a remote's URL"},
-};
+// --- a repository's refs and remotes -------------------------------------------------------------------------
 
 // The repository the logical working directory is in: its git directory and
 // the common directory its refs live in (a worktree's differs).
@@ -761,55 +708,6 @@ void read_remotes(const git_repository& repository, tl::vector<tl::small_string>
 	}
 }
 
-// A SPEC (#407). Git's own options are declared only so `-C dir` is parsed
-// past - the rest of them, and every subcommand's, are fish's to list.
-tl::unique<spec::command_spec> build_git() {
-	constexpr spec::builder::node_id root = spec::builder::root;
-	spec::builder b{"git", "the stupid content tracker"};
-	b.set_node_flags(root, spec::node_options_incomplete);
-	const spec::index directory = b.value(spec::directory, "DIR");
-	const spec::index nothing = b.value(0, "VALUE");
-	const spec::index files = b.value(spec::file, "PATH");
-	const spec::index branches = b.value(spec::branch | spec::remote_branch, "BRANCH");
-	const spec::index local = b.value(spec::branch, "BRANCH");
-	const spec::index refs_or_files = b.value(spec::branch | spec::remote_branch | spec::file, "REF");
-	const spec::index remote = b.value(spec::remote, "REMOTE");
-	b.option(root, {"-C"}, "run as if started in DIR", directory);
-	b.option(root, {"-c"}, "set a configuration variable", nothing);
-	b.option(root, {"--git-dir"}, "the repository", directory);
-	b.option(root, {"--work-tree"}, "the working tree", directory);
-	// A subcommand not listed here: its paths.
-	b.rest(root, files);
-
-	const auto is = [](std::string_view name, std::initializer_list<std::string_view> among) {
-		for (const std::string_view one : among)
-			if (one == name)
-				return true;
-		return false;
-	};
-	for (const git_subcommand& one : kGitSubcommands) {
-		const spec::builder::node_id sub = b.subcommand(root, one.name, one.summary);
-		if (is(one.name, {"switch", "merge", "rebase", "cherry-pick"})) {
-			b.rest(sub, branches);
-		} else if (one.name == "branch") {
-			b.rest(sub, local);
-		} else if (is(one.name, {"checkout", "diff", "log", "reset", "show", "revert"})) {
-			b.rest(sub, refs_or_files);
-		} else if (is(one.name, {"push", "pull", "fetch"})) {
-			b.positional(sub, remote);
-			b.rest(sub, local);
-		} else if (one.name == "remote") {
-			b.rest(sub, remote);
-			for (const git_subcommand& verb : kGitRemoteSubcommands)
-				b.rest(b.subcommand(sub, verb.name, verb.summary),
-				       verb.name == "add" ? nothing : remote);
-		} else {
-			b.rest(sub, files);
-		}
-	}
-	return b.finish();
-}
-
 // --- the registrations ------------------------------------------------------------
 
 const directories_provider kDirectories;
@@ -824,7 +722,6 @@ const widgets_provider kWidgets;
 const wrapper_provider kWrapper;
 const command_names_provider kCommandNames;
 const hosts_provider kHosts;
-const spec_provider kGit{&build_git};
 
 } // namespace
 
@@ -856,7 +753,8 @@ void offer_sources(spec::sources from, const provider_request& request, provider
 	if ((from & spec::keymap) != 0)
 		offer_registry_names(sink, true);
 
-	constexpr spec::sources kRepository = spec::branch | spec::remote_branch | spec::remote;
+	constexpr spec::sources kRepository =
+		spec::branch | spec::remote_branch | spec::remote | spec::tag;
 	if ((from & kRepository) == 0)
 		return;
 	git_repository repository;
@@ -874,6 +772,12 @@ void offer_sources(spec::sources from, const provider_request& request, provider
 		for (const tl::small_string& one : names)
 			if (!starts_with(one, "HEAD") && one.find("/HEAD") == std::string_view::npos)
 				sink.add(one, pager_kind::word, "remote branch", pager_origin::branch);
+	}
+	if ((from & spec::tag) != 0) {
+		names.clear();
+		read_refs(repository, "tags", names);
+		for (const tl::small_string& one : names)
+			sink.add(one, pager_kind::word, "tag", pager_origin::branch);
 	}
 	if ((from & spec::remote) != 0) {
 		names.clear();
@@ -914,7 +818,6 @@ void register_core_providers(provider_registry& into) {
 		into.set_core(name, &kCommandNames);
 	for (const std::string_view name : {"ssh", "scp", "sftp", "rsync", "mosh"})
 		into.set_core(name, &kHosts);
-	into.set_core("git", &kGit);
 }
 
 } // namespace lesh::ui
