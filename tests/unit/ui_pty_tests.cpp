@@ -1446,6 +1446,8 @@ TEST(UiPty, ADefaultHangupEndsTheShell) {
 
 // A background job that says what ended it: SIGHUP, or the test's SIGUSR1 once
 // the shell is gone. SIGHUP is the lower number, so one sent before that wins.
+// Short sleeps and no `wait`: macOS's /bin/sh loses the signal, 4 times in 600,
+// when the same hang-up kills the child it waits for.
 class told_job {
 public:
 	explicit told_job(const scratch_home& home) : _said{home.path() + "/said"} {}
@@ -1453,8 +1455,9 @@ public:
 	// `around` is what stands before it, `end` what ends its command.
 	[[nodiscard]] std::string start(std::string_view around = "", std::string_view end = "&") const {
 		return std::string{around} + "/bin/sh -c 'trap \"echo hup >" + _said +
-		       "; kill \\$p; exit\" HUP; trap \"echo kept >" + _said +
-		       "; kill \\$p; exit\" USR1; sleep 60 & p=$!; echo up-$((1 + 1)) >/dev/tty; wait' >/dev/null 2>&1 " +
+		       "; exit\" HUP; trap \"echo kept >" + _said +
+		       "; exit\" USR1; echo up-$((1 + 1)) >/dev/tty; i=0; " +
+		       "while [ $i -lt 1200 ]; do sleep 0.05; i=$((i + 1)); done' >/dev/null 2>&1 " +
 		       std::string{end} + " echo job-$!-\r";
 	}
 	// "hup" or "kept". The shell has been reaped.
