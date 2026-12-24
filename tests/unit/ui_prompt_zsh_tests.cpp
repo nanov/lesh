@@ -112,8 +112,9 @@ TEST(UiPromptZsh, TheClock) {
 	EXPECT_EQ(f.render("%T|%*|%t|%@"), "9:05|9:05:03| 9:05AM| 9:05AM");
 	EXPECT_EQ(f.render("%w|%W|%D"), "Sat 7|03/07/26|26-03-07");
 	EXPECT_EQ(f.render("%D{%Y-%m-%d %H:%M:%S}"), "2026-03-07 09:05:03");
+	// `%6.` rounds, as zsh does (#347).
 	EXPECT_EQ(f.render("%D{%f|%K|%L|%-H|%-m|%.|%3.|%6.|%N|%%}"),
-	          "7|9|9|9|3|123|123|123456|123456789|%");
+	          "7|9|9|9|3|123|123|123457|123456789|%");
 	EXPECT_EQ(f.render("%D{}"), "");
 }
 
