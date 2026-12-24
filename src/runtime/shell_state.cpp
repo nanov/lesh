@@ -1131,7 +1131,7 @@ namespace {
 
 enum class computed : uint8_t {
 	none, random, seconds, ostype, host, machtype, vendor, cputype, username, logname, status,
-	argc, oldpwd, epochseconds, epochrealtime
+	argc, oldpwd, epochseconds, epochrealtime, home
 };
 
 // Which one `name` is under `shell`: dash has none of them.
@@ -1146,7 +1146,7 @@ computed computed_named(std::string_view name, emulation shell) noexcept {
 		{"HOSTTYPE", computed::cputype, bash}, {"USERNAME", computed::username, zsh},
 		{"LOGNAME", computed::logname, zsh}, {"status", computed::status, zsh},
 		{"ARGC", computed::argc, zsh}, {"OLDPWD", computed::oldpwd, zsh},
-		{"EPOCHSECONDS", computed::epochseconds, bash},
+		{"HOME", computed::home, zsh}, {"EPOCHSECONDS", computed::epochseconds, bash},
 		{"EPOCHREALTIME", computed::epochrealtime, bash},
 	};
 	const uint8_t mine = shell == emulation::sh ? 0 : shell == emulation::bash ? bash : zsh;
@@ -1228,6 +1228,14 @@ bool shell_state::lookup_computed(std::string_view name, std::string_view& value
 			if (user == nullptr || user->pw_name == nullptr)
 				return false;
 			length = std::snprintf(text, room, "%s", user->pw_name);
+			break;
+		}
+		case computed::home: {
+			// Only where the environment has none.
+			const passwd* const user = ::getpwuid(::geteuid());
+			if (user == nullptr || user->pw_dir == nullptr)
+				return false;
+			length = std::snprintf(text, room, "%s", user->pw_dir);
 			break;
 		}
 		case computed::status: length = std::snprintf(text, room, "%d", last_status()); break;
@@ -2078,7 +2086,7 @@ bool shell_state::unset(std::string_view name) {
 		unset_statuses(name);
 	if (const computed what = computed_named(name, current_emulation().shell); what != computed::none)
 		[[unlikely]]
-		_computed.unset |= static_cast<uint16_t>(1u << static_cast<unsigned>(what));
+		_computed.unset |= 1u << static_cast<unsigned>(what);
 	// POSIX: unsetting a readonly variable is an error. Checked before the OPTIND
 	// hook, so a refused `unset OPTIND` does not restart getopts as a side effect
 	// of failing.

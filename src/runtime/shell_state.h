@@ -2847,7 +2847,7 @@ private:
 		uint32_t random = 0;       // the generator, 0 until it is first asked
 		int64_t started = 0;       // $SECONDS is 0 here, in nanoseconds
 		int8_t seconds_digits = -1;  // the decimals after `typeset -F SECONDS`
-		uint16_t unset = 0;        // the ones `unset` made ordinary names
+		uint32_t unset = 0;        // the ones `unset` made ordinary names
 	};
 	mutable computed_parameters _computed;
 	mutable std::array<char, 128> _computed_text{};

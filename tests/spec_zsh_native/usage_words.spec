@@ -57,3 +57,15 @@ typeset -F 2 SECONDS; [[ $SECONDS == 1<->.<-> ]] && echo decimals
 typeset -A h=(k v); a=(x y); s=1; K=k
 for w in s nosuch 'h[$K]' 'h[z]' 'a[2]' 'a[3]' '1'; do test -v $w; echo -n "$? "; done; echo
 [ -z -a -a ]; echo $?; [ a -a ]; echo $?; [ -t word ]; echo $?; [ '' -eq 0 ]; echo $?
+
+--- a hash, a character and a whole array in arithmetic
+typeset -A h=(k 4); (( h[k]++, h[0] = 7 )); echo $h[k] $h[0] $(( h[k] + h[no] )); s=42; echo $(( s[1] )); a=(9); echo $(( a + 1 ))
+
+--- braces beside a name, a tilde and a padded range
+a=A; echo {$a,b}_{c,d} $a{_x,b} {01..003}; HOME=/h; echo ~{/src,}
+
+--- N>&file, a null command in a pipeline and read into a position
+{ echo a; echo b >&2; } 3>&f.$$ | cat; cat f.$$; <f.$$ | tr b c; set -- 1; read 2 <f.$$; echo "$# $2"; rm f.$$
+
+--- $! before any job
+echo "[$!]"; wait $! 2>/dev/null; echo $?
