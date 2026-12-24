@@ -198,6 +198,13 @@ public:
 	[[nodiscard]] bool read_text(std::string_view name, std::string_view& text) const override {
 		return lookup(name, text);
 	}
+	[[nodiscard]] bool is_keyed(std::string_view name) const noexcept override {
+		return is_hash(name);
+	}
+	[[nodiscard]] arith_value read_keyed(std::string_view name, std::string_view key,
+	                                     std::string_view& expression) const override;
+	[[nodiscard]] element_write set_keyed(std::string_view name, std::string_view key,
+	                                      arith_value& value) override;
 	[[nodiscard]] arith_value read_element(std::string_view name, int64_t index, bool& is_set,
 	                                       std::string_view& expression) const override;
 	[[nodiscard]] element_write set_element_value(std::string_view name, int64_t index,
@@ -1022,6 +1029,8 @@ public:
 	// reader that runs code before it is done with the views copies them.
 	//
 	// The argv forms take a NULL-terminated array, as a command's argv is.
+	// `N=value` (zsh): false when `name` is not a number a parameter can have.
+	[[nodiscard]] bool assign_positional(std::string_view name, std::string_view value, bool append);
 	void set_positional(char* const* argv) {
 		note_positional_write();
 		_positional.replace(argv_count(argv),
@@ -2842,6 +2851,8 @@ private:
 	};
 	mutable computed_parameters _computed;
 	mutable std::array<char, 128> _computed_text{};
+	// A whole array read in arithmetic, joined.
+	mutable tl::string _joined_elements;
 	[[gnu::cold, gnu::noinline]] bool lookup_computed(std::string_view name,
 	                                                  std::string_view& value) const;
 	[[gnu::cold, gnu::noinline]] bool assign_computed(std::string_view name, std::string_view value);

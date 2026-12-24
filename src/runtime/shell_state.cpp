@@ -364,6 +364,10 @@ shell_state::shell_state() {
 	// a string and ignored, since there is no assignment here to refuse.
 	if (std::string_view inherited; lookup("SAVEHIST", inherited))
 		note_history_setting("SAVEHIST", &inherited);
+	// With no PATH in the environment the shell has one of its own, not
+	// exported, as dash, bash and zsh do.
+	if (_vars.find("PATH") == nullptr) [[unlikely]]
+		_vars.insert_or_assign("PATH", variable{"/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", false});
 	// The lesh preset's ties (#367): an inherited PATH is `$path` too. main
 	// takes them away again for the sh, ksh and bash presets.
 	tie_specials();
@@ -1116,6 +1120,10 @@ bool shell_state::lookup(std::string_view name, std::string_view& value) const {
 		                         static_cast<size_t>(end - _lineno_digits.data())};
 		return true;
 	}
+	if (name == "!" && like_zsh()) {
+		value = "0";  // zsh's, before any job
+		return true;
+	}
 	return name.size() >= 4 && name.size() <= 13 && lookup_computed(name, value);
 }
 
@@ -1420,13 +1428,34 @@ arith_value shell_state::read_value(std::string_view name, bool& is_set,
 	std::string_view text;
 	is_set = lookup(name, text);
 	if (!is_set) [[unlikely]] {
-		// Under ksharrays an Array reads as its first element here too (#345).
+		// Under ksharrays an Array reads as its first element here too (#345),
+		// an associative one as its key 0. In zsh's reading it is its elements,
+		// joined: a number when there is one of them.
 		parameter_value v;
-		if (!_options.on(zsh_opt::opt::ksharrays) || !lookup_value(name, v) || !v.is_array ||
-		    v.elements.count == 0)
+		if (!lookup_value(name, v) || !v.is_array)
 			return {};  // unset is zero, not an error
-		text = v.elements[0];
 		is_set = true;
+		if (_options.on(zsh_opt::opt::ksharrays)) {
+			if (is_hash(name)) {
+				if (!lookup_key(name, "0", text))
+					return {};
+			} else if (v.elements.count == 0) {
+				is_set = false;
+				return {};
+			} else {
+				text = v.elements[0];
+			}
+		} else {
+			_joined_elements.clear();
+			for (uint32_t i = 0; i < v.elements.count; ++i) {
+				if (i != 0)
+					_joined_elements.push_back(' ');
+				_joined_elements.append(v.elements[i]);
+			}
+			text = _joined_elements;
+			if (text.empty())
+				return {};
+		}
 	}
 	return number_of(text, expression);
 }
@@ -1624,13 +1653,38 @@ arith_value shell_state::read_element(std::string_view name, int64_t index, bool
 	if (!is_set)
 		return {};
 	const int64_t i = zsh_opt::subscript_index(index, _options.on(zsh_opt::opt::ksharrays));
-	if (!v.is_array)
-		return i == 1 ? number_of(v.scalar, expression) : arith_value{};
+	if (!v.is_array) {
+		if (_options.on(zsh_opt::opt::ksharrays))
+			return i == 1 ? number_of(v.scalar, expression) : arith_value{};
+		// A scalar's character, as in `$s[2]`.
+		const auto size = static_cast<int64_t>(v.scalar.size());
+		const int64_t at = i < 0 ? size + 1 + i : i;
+		return at < 1 || at > size ? arith_value{}
+		                           : number_of(v.scalar.substr(static_cast<size_t>(at - 1), 1), expression);
+	}
 	const int64_t count = v.elements.count;
 	const int64_t at = i < 0 ? count + 1 + i : i;
 	if (at < 1 || at > count)
 		return {};
 	return number_of(v.elements[static_cast<uint32_t>(at - 1)], expression);
+}
+
+arith_value shell_state::read_keyed(std::string_view name, std::string_view key,
+                                    std::string_view& expression) const {
+	std::string_view text;
+	return lookup_key(name, key, text) ? number_of(text, expression) : arith_value{};
+}
+
+element_write shell_state::set_keyed(std::string_view name, std::string_view key,
+                                     arith_value& value) {
+	if (is_readonly(name)) {
+		report_readonly({}, name);
+		return element_write::refused;
+	}
+	char text[kArithmeticTextMax];
+	return set_key(name, key, shown_value(value, text, sizeof text), false)
+	           ? element_write::ok
+	           : element_write::bad_subscript;
 }
 
 element_write shell_state::set_element_value(std::string_view name, int64_t index,
@@ -2816,8 +2870,10 @@ template <bool Whole>
 			}
 			if (name.size() == 10)
 				return answer_statuses(name, out);
-			if (name.size() < 4 || name.size() > 13 || !lookup_computed(name, out.scalar)) [[likely]]
-				return false;
+			if (name.size() == 1 && name[0] == '!' && like_zsh())
+				out.scalar = "0";  // zsh's, before any job
+			else if (name.size() < 4 || name.size() > 13 || !lookup_computed(name, out.scalar))
+				[[likely]] return false;
 			out.is_array = false;
 			out.is_hash = false;
 			return true;
@@ -4892,6 +4948,34 @@ void shell_state::save_command_hash() {
 		return;
 	f.commands_saved = true;
 	_commands.save(f.commands);
+}
+
+[[gnu::cold]] bool shell_state::assign_positional(std::string_view name,
+                                                  std::string_view value, bool append) {
+	const numeric_result parsed = parse_integer(name, numeric_site::positional_parameter_index);
+	if (parsed.status != numeric_parse::ok || parsed.value < 1 || parsed.value > 1000000)
+		return false;
+	const auto index = static_cast<size_t>(parsed.value);
+	const size_t count = positional_count();
+	tl::vector<tl::string> held;
+	held.reserve(index > count ? index : count);
+	for (size_t i = 1; i <= count; ++i) {
+		std::string_view arg;
+		(void)positional_at(i, arg);
+		held.emplace_back(arg);
+	}
+	while (held.size() < index)
+		held.emplace_back();
+	if (append)
+		held[index - 1].append(value);
+	else
+		held[index - 1] = tl::string{value};
+	tl::vector<std::string_view> views;
+	views.reserve(held.size());
+	for (const tl::string& s : held)
+		views.push_back(s.view());
+	set_positional(std::span<const std::string_view>{views.data(), views.size()});
+	return true;
 }
 
 void shell_state::save_positional() {

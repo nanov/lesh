@@ -69,10 +69,10 @@ builtin_result builtin_echo(shell_state& state, char** argv) {
 	// bsdecho OFF - the lesh and zsh presets - is zsh's echo (#341): -n, -e
 	// and -E, and `echo 'a\nb'` prints two lines. See zsh_echo.
 	//
-	// bsdecho ON - the sh and bash presets - is this one. POSIX leaves -n
+	// bsdecho ON - the sh preset - is this one. POSIX leaves -n
 	// implementation-defined and XSI specifies backslash escapes; this echo
 	// honours -n and interprets NO escapes: `echo 'a\nb'` prints `a\nb`, as
-	// bash and ksh93 do. It keeps dash's grammar, `-e` and `-` are operands,
+	// bash and ksh93 do without -e. It keeps dash's grammar, `-e` and `-` are operands,
 	// where zsh's echo under bsdecho still takes -e and -E: the sh preset
 	// stays as the spec_dash corpus has it.
 	//
@@ -92,10 +92,10 @@ builtin_result builtin_echo(shell_state& state, char** argv) {
 	// for the same reason - `echo --` prints `--`, as it does in dash.
 	if (!state.opts().on(zsh_opt::opt::bsdecho))
 		return zsh_echo(state, argv);
-	// `setopt bsdecho` outside the sh and bash presets is zsh's: its echo,
+	// `setopt bsdecho` outside the sh preset is zsh's: its echo,
 	// with escapes only after -e.
-	if (const emulation shell = state.current_emulation().shell;
-	    shell != emulation::sh && shell != emulation::bash) [[unlikely]]
+	// bash's is the same: `-n`, `-e` and `-E`.
+	if (state.current_emulation().shell != emulation::sh) [[unlikely]]
 		return zsh_echo(state, argv, true);
 	size_t first = 1;
 	bool newline = true;
@@ -1018,7 +1018,7 @@ bool test_two(char** args, test_failure& fail) {
 		return test_unary(op, args[1], fail);
 	// `x -a` and `x -o`: nothing after it, which is false.
 	const std::string_view last{args[1]};
-	if (last == "-a" || last == "-o")
+	if ((last == "-a" || last == "-o") && (t_test_zsh || op == "-a" || op == "-o"))
 		return last == "-o" && !op.empty();
 	if (op == "(" && last == ")")
 		return false;
@@ -1119,7 +1119,9 @@ struct test_parser {
 		// trailing `-n` would read past the end of the arguments.
 		// zsh reads one before an `-a` or an `-o` that more follows as a string.
 		const std::string_view next = at + 2 < count ? std::string_view{args[at + 1]} : std::string_view{};
-		if (is_test_unary(peek()) && at + 1 < count &&
+		// One before a binary operator that more follows is that one's operand:
+		// `1 -eq 1 -a -z != x`.
+		if (is_test_unary(peek()) && at + 1 < count && !is_test_binary(next) &&
 		    !(t_test_zsh && (next == "-a" || next == "-o"))) {
 			const std::string_view op = peek();
 			at += 2;
@@ -2149,9 +2151,12 @@ builtin_result builtin_set(shell_state& state, char** argv) {
 	// A lone `-` is not an operand: bash and dash end the options there and turn
 	// -x and -v off, POSIX's obsolescent spelling of `set +xv --` (#273 B-13).
 	// Alone it keeps the positional parameters, as `set --` does not.
+	// zsh ends the options and leaves the two on.
 	if (!separator && argv[i] != nullptr && argv[i][0] == '-' && argv[i][1] == '\0') {
-		state.mutable_opts().trace = false;
-		state.mutable_opts().verbose = false;
+		if (!state.like_zsh()) {
+			state.mutable_opts().trace = false;
+			state.mutable_opts().verbose = false;
+		}
 		++i;
 	}
 	if (argv[i] != nullptr || separator)
@@ -3356,8 +3361,12 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 		echo_value(value);
 		if (assign_none && like_zsh) [[unlikely]]
 			continue;
-		if (!is_name(name))
+		if (!is_name(name)) {
+			// zsh's `read 2`: a positional parameter.
+			if (like_zsh && state.assign_positional(name, value, false))
+				continue;
 			return refuse_name(state, "read", name);
+		}
 		// Fewer fields than variables: the surplus variables are assigned the empty
 		// string rather than left alone.
 		if (!assign(name, value))

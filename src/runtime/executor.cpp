@@ -643,6 +643,16 @@ token_kind both_as(token_kind op) noexcept {
 	}
 }
 
+// bash's `M-` after `>&` or `<&`: a descriptor to move.
+bool moves_descriptor(std::string_view target) noexcept {
+	if (target.size() < 2 || target.back() != '-')
+		return false;
+	for (const char c : target.substr(0, target.size() - 1))
+		if (c < '0' || c > '9')
+			return false;
+	return true;
+}
+
 // A redirection's default fd when none was written: `>` means 1, `<` means 0.
 int default_fd_for(token_kind op) noexcept {
 	switch (op) {
@@ -801,14 +811,31 @@ bool tree_walking_executor::apply_redirection(const tree& t, node_index n,
 		if (!coprocess_target(op_token.kind == token_kind::great_and, fields[0]))
 			return false;
 
+	// zsh's and bash's `>&file` also spelled with the 1 it stands for, and zsh's
+	// with any descriptor: `N>&file` is `N>file 2>&N`.
+	const emulation shell = _state.current_emulation().shell;
+	const bool both = op_token.kind == token_kind::great_and && self.aux != syntax::kVariableFd &&
+	                  (self.aux == 0xFFFFFFFFu ||
+	                   (shell != emulation::sh &&
+	                    (self.aux == STDOUT_FILENO || shell != emulation::bash))) &&
+	                  names_a_file(fields[0]) &&
+	                  (shell != emulation::bash || !moves_descriptor(fields[0]));
 	// `&>file`, `&>>file`, and zsh's and bash's `>&file` naming no descriptor:
 	// standard output to the file, and standard error with it.
 	if (op_token.kind == token_kind::amp_great || op_token.kind == token_kind::amp_dgreat ||
 	    op_token.kind == token_kind::amp_clobber ||
 	    op_token.kind == token_kind::amp_dgreat_clobber ||
-	    (op_token.kind == token_kind::great_and && self.aux == 0xFFFFFFFFu &&
-	     names_a_file(fields[0]))) [[unlikely]]
-		return redirect_both(both_as(op_token.kind), fields[0], restore, walk);
+	    both) [[unlikely]] {
+		if (fields.size() > 1 && shell == emulation::bash) {
+			report("%.*s: ambiguous redirect", static_cast<int>(target_text.size()),
+			       target_text.data());
+			return false;
+		}
+		return redirect_both(both_as(op_token.kind),
+		                     both && self.aux != 0xFFFFFFFFu ? static_cast<int>(self.aux)
+		                                                     : STDOUT_FILENO,
+		                     fields[0], restore, walk);
+	}
 
 	if (self.aux == syntax::kVariableFd) [[unlikely]] {
 		if ((op_token.kind == token_kind::great_and || op_token.kind == token_kind::less_and) &&
@@ -825,6 +852,23 @@ bool tree_walking_executor::apply_redirection(const tree& t, node_index n,
 	                                       : static_cast<int>(self.aux);
 	if (fd > walk.highest)
 		walk.highest = fd;
+	// bash's `N>&M-`: a copy of M, and M closed.
+	if ((op_token.kind == token_kind::great_and || op_token.kind == token_kind::less_and) &&
+	    shell == emulation::bash && moves_descriptor(fields[0])) [[unlikely]] {
+		const std::string_view source = fields[0].substr(0, fields[0].size() - 1);
+		const numeric_result from = parse_integer(source, numeric_site::redirection_target_fd);
+		if (!save_once(fd, restore, walk) || !open_onto(op_token.kind, fd, source))
+			return false;
+		const int moved = static_cast<int>(from.value);
+		if (moved == fd)
+			return true;
+		if (moved > walk.highest)
+			walk.highest = moved;
+		if (!save_once(moved, restore, walk))
+			return false;
+		close(moved);
+		return true;
+	}
 
 	// Saved BEFORE anything is opened, because open(2) hands back the LOWEST free
 	// descriptor - which is `fd` itself whenever `fd` is closed. Saving afterwards
@@ -1109,17 +1153,19 @@ bool tree_walking_executor::close_variable_fd(const tree& t, const node& r) {
 	return false;
 }
 
-// Standard output onto `target` as `op` opens it, and standard error a copy.
-[[gnu::noinline]] bool tree_walking_executor::redirect_both(token_kind op, std::string_view target,
+// `fd`, standard output most often, onto `target` as `op` opens it, and
+// standard error a copy.
+[[gnu::noinline]] bool tree_walking_executor::redirect_both(token_kind op, int fd, std::string_view target,
                                           tl::arena_array<saved_fd>* restore,
                                           redirect_walk& walk) {
-	if (!save_once(STDOUT_FILENO, restore, walk) || !save_once(STDERR_FILENO, restore, walk))
+	if (!save_once(fd, restore, walk) ||
+	    (fd != STDERR_FILENO && !save_once(STDERR_FILENO, restore, walk)))
 		return false;
-	if (walk.highest < STDERR_FILENO)
-		walk.highest = STDERR_FILENO;
-	if (!open_onto(op, STDOUT_FILENO, target))
+	if (walk.highest < std::max(fd, STDERR_FILENO))
+		walk.highest = std::max(fd, STDERR_FILENO);
+	if (!open_onto(op, fd, target))
 		return false;
-	if (dup2(STDOUT_FILENO, STDERR_FILENO) == -1) {
+	if (fd != STDERR_FILENO && dup2(fd, STDERR_FILENO) == -1) {
 		report("%d: %s", STDERR_FILENO, std::strerror(errno));
 		return false;
 	}
@@ -3966,8 +4012,8 @@ int tree_walking_executor::run_node(const tree& t, node_index n) {
 		case node_kind::for_arith: return noted(t, n, run_for_arith(t, n));
 		case node_kind::repeat_loop: return noted(t, n, run_repeat(t, n));
 		case node_kind::try_always: return noted(t, n, run_try_always(t, n));
-		case node_kind::case_clause: return noted(t, n, run_case(t, n));
-		case node_kind::conditional: return noted(t, n, run_conditional(t, n));
+		case node_kind::case_clause: return noted(t, n, construct_status(run_case(t, n)));
+		case node_kind::conditional: return noted(t, n, construct_status(run_conditional(t, n)));
 		case node_kind::brace_group: return noted(t, n, run_brace_group(t, n));
 		case node_kind::subshell: return noted(t, n, run_subshell(t, n));
 		case node_kind::function_definition: return noted(t, n, run_function_definition(t, n));
@@ -4770,11 +4816,18 @@ inline int tree_walking_executor::run_case_items(const tree& t, const node& self
 			// subject and pattern that both expand to empty via command
 			// substitution - behind an executor bug rather than the redirection
 			// triage first blamed it on.
+			// A pattern that could not be expanded stops the construct, as the
+			// subject does.
+			if (expansion_failed(ex)) [[unlikely]]
+				return kExpansionError;
 			if (pattern_match(pattern[0], text, /*period_is_special=*/false)) {
 				matched = true;
 				break;
 			}
 		}
+		if constexpr (Dialect)
+			if (expansion_failed(ex)) [[unlikely]]
+				return kExpansionError;
 		if (!matched)
 			continue;
 
@@ -7144,37 +7197,9 @@ std::string_view tree_walking_executor::expand_assignment(std::string_view text,
 //
 // Handed the name and the value apart (#326): joining them to `NAME=value` only
 // to find the `=` again was a copy and a scan per assignment.
-[[gnu::cold]] bool tree_walking_executor::assign_positional(std::string_view name,
-                                                            std::string_view value, bool append) {
-	const numeric_result parsed = parse_integer(name, numeric_site::positional_parameter_index);
-	if (parsed.status != numeric_parse::ok || parsed.value < 1 || parsed.value > 1000000)
-		return false;
-	const auto index = static_cast<size_t>(parsed.value);
-	const size_t count = _state.positional_count();
-	tl::vector<tl::string> held;
-	held.reserve(index > count ? index : count);
-	for (size_t i = 1; i <= count; ++i) {
-		std::string_view arg;
-		(void)_state.positional_at(i, arg);
-		held.emplace_back(arg);
-	}
-	while (held.size() < index)
-		held.emplace_back();
-	if (append)
-		held[index - 1].append(value);
-	else
-		held[index - 1] = tl::string{value};
-	tl::vector<std::string_view> views;
-	views.reserve(held.size());
-	for (const tl::string& s : held)
-		views.push_back(s.view());
-	_state.set_positional(std::span<const std::string_view>{views.data(), views.size()});
-	return true;
-}
-
 bool tree_walking_executor::apply_assignment_parts(const assignment_parts& parts) {
 	if (is_positional_name(parts.name)) [[unlikely]]
-		return assign_positional(parts.name, parts.value, false);
+		return _state.assign_positional(parts.name, parts.value, false);
 	if (!parts.valid || _state.set(parts.name, parts.value))
 		return true;
 	shell_state::report_readonly({}, parts.name);
@@ -7201,7 +7226,7 @@ bool tree_walking_executor::apply_prefix(const tl::arena_array<std::string_view>
 			_prefix_saves.push_back(_state.save_value(a.substr(0, eq)));
 		// Applied one at a time, in order, because `a=1 b=$a cmd` must see a's new
 		// value - dash does the same.
-		if (!apply_assignment(a))
+		if (!apply_assignment(a) || _expansion_error)
 			return false;
 		if (exports) {
 			const std::string_view name = a.substr(0, eq);
@@ -7633,7 +7658,7 @@ bool tree_walking_executor::apply_extended_assignment(const tree& t, node_index 
 		return true;
 	bool ok = false;
 	if (is_positional_name(name)) [[unlikely]] {
-		ok = assign_positional(name, value, true);
+		ok = _state.assign_positional(name, value, true);
 	} else if (_state.is_hash(name) && !_state.opts().on(zsh_opt::opt::ksharrays)) [[unlikely]] {
 		// zsh's `h+=str` makes h the scalar `str`, as `h=str` does.
 		ok = _state.set(name, value);
@@ -8714,7 +8739,7 @@ bool tree_walking_executor::search_path_for(std::string_view name, bool standard
 		const tl::string as_given{name};
 		if (access(as_given.c_str(), X_OK) == 0)
 			found = absolute_pathname(_state, name);
-	} else {
+	} else if (!name.empty()) {
 		(void)search_path_for(name, opts.standard_path, found);
 	}
 	if (found.empty()) {
@@ -9013,7 +9038,8 @@ int tree_walking_executor::run_wait(char* const* argv) {
 		int wait_status = 0;
 		int signo = 0;
 		// No WUNTRACED, for the reason given at the no-operand form above.
-		const pid_t reaped = reap_for_wait(target, &wait_status, signo);
+		// 0 is zsh's `$!` before any job, and waitpid's word for any child.
+		const pid_t reaped = target == 0 ? -1 : reap_for_wait(target, &wait_status, signo);
 		if (reaped == 0 && signo != 0)
 			return 128 + signo;  // still a child, still waitable
 		if (reaped > 0) {
@@ -9021,8 +9047,10 @@ int tree_walking_executor::run_wait(char* const* argv) {
 		} else {
 			// POSIX DEFINES the answer for a pid that is not a child: status 127.
 			// No diagnostic, because this is a specified result rather than a
-			// failure - dash is silent here too.
+			// failure - dash is silent here too. zsh says it.
 			status = 127;
+			if (_state.like_zsh())
+				report_zsh("wait", "pid %d is not a child of this shell", static_cast<int>(target));
 		}
 		tl::erase(_background, target);
 		tl::erase(_disowned, target);
@@ -9611,7 +9639,7 @@ int tree_walking_executor::run_pipeline_stage(const tree& t, node_index stage) {
 	const stage_redirections redirections_of_the_stage{*this, displaced};
 	_expansion_error = false;
 	_no_match = false;
-	const bool has_command = build_argv(t, stage, argv, blocks, &assignments);
+	bool has_command = build_argv(t, stage, argv, blocks, &assignments);
 	// A fatal expansion error - `${x?}`, or `set -u` on an unset parameter - stops
 	// the shell it happens in, and that shell is THIS one: the stage's subshell.
 	// Expanding in the parent made `echo a | echo ${x?bad}` exit the whole shell,
@@ -9625,6 +9653,14 @@ int tree_walking_executor::run_pipeline_stage(const tree& t, node_index stage) {
 		// subshell - which this process already is, so they are applied directly
 		// rather than through run_redirections_only, which forks one of its own.
 		// The stage used to be skipped entirely, so `echo a | >out` created no file.
+		// zsh's `<file | cmd` runs $READNULLCMD, as it does outside a pipeline.
+		if (has_redirections(t, stage) && wants_null_command(t, stage)) [[unlikely]] {
+			if (!push_null_command(t, stage, argv, blocks))
+				return 1;
+			has_command = true;
+		}
+	}
+	if (!has_command) {
 		if (has_redirections(t, stage) && !apply_redirections(t, stage, undo))
 			return redirection_error_status();
 		tl::arena_array<std::string_view> traced{_pool, 4};
@@ -12479,6 +12515,8 @@ bool tree_walking_executor::case_item_matches(const tree& t, const node& item, u
 	for (uint32_t p = 0; p < count; ++p) {
 		tl::arena_array<std::string_view> pattern{_pool, 2};
 		ex.expand_word(t, t.child_of(item, p), pattern);
+		if (expansion_failed(ex)) [[unlikely]]
+			return false;
 		pattern_captures caps;
 		if (!pattern_match_dialect(pattern[0], text, false, dialect, &caps))
 			continue;

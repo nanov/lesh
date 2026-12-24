@@ -596,6 +596,19 @@ private:
 	// metacharacter among them is escaped in the pattern form, as a quoted one is.
 	template <bool Literal = false>
 	void append_split(std::string_view bytes, tl::arena_array<std::string_view>& out) noexcept;
+	// The end of a value append_split split. zsh, unlike POSIX, owes an empty
+	// field after a separator that ends the value: `a:` split at `:` is two.
+	void end_split() noexcept {
+		if (_run == split_run::delimited && modifiers_on()) {
+			_run = split_run::none;
+			_run_closed_a_field = false;
+			_field_started = true;
+		}
+	}
+	// Between two elements of an unquoted Array or `$@` that shwordsplit
+	// splits. zsh joins them with IFS's first character and splits that, so an
+	// empty element is a field unless that character is white space.
+	void next_split_element(tl::arena_array<std::string_view>& out) noexcept;
 	// The interior of one `$((...))`, evaluated: `value`, and in `shown` the text
 	// of an answer zsh prints its own way - a float, `[#16]` - which stays
 	// valid until the next call. `shown` is untouched for a plain integer.
@@ -605,8 +618,9 @@ private:
 	// The value of an unquoted expansion in a field list (#336, #337): split on
 	// IFS when `split`, a pattern under globsubst and data without it. Unsplit, an
 	// empty value is no content, so a word that is only `$empty` is no field.
+	// `ends` false: more of the same value follows, and the caller ends the split.
 	void append_unquoted(std::string_view value, expand_context ctx, bool split,
-	                     tl::arena_array<std::string_view>& out) noexcept;
+	                     tl::arena_array<std::string_view>& out, bool ends = true) noexcept;
 	[[nodiscard]] std::string_view append_value_tilde(std::string_view value,
 	                                                  expand_context ctx) noexcept;
 	void push_byte(char c) noexcept;

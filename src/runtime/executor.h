@@ -574,7 +574,7 @@ private:
 	}
 	int run_function_definition(const syntax::tree& t, syntax::node_index n);
 	[[nodiscard]] bool names_a_file(std::string_view target) const noexcept;
-	bool redirect_both(syntax::token_kind op, std::string_view target,
+	bool redirect_both(syntax::token_kind op, int fd, std::string_view target,
 	                   tl::arena_array<saved_fd>* restore, redirect_walk& walk);
 	// The last of zsh's several function names starting at token `first`.
 	[[nodiscard]] static uint32_t last_function_name(const syntax::tree& t, uint32_t first) noexcept;
@@ -720,6 +720,14 @@ private:
 	// Forced inline: it is asked after every expansion, and one call more
 	// left the inliner putting it out of line, which cost every assignment
 	// (#365).
+	// What a construct ended with, a failed expansion in it 1 where zsh's error
+	// abort is on.
+	[[nodiscard]] int construct_status(int status) const noexcept {
+		return status == 2 && _expansion_error &&
+		               _state.opts().on(zsh_opt::opt::errorabort)
+		           ? 1
+		           : status;
+	}
 	[[gnu::always_inline]] bool expansion_failed(const expander& ex) noexcept {
 		if (!ex.fatal_error())
 			return false;
@@ -1093,8 +1101,6 @@ private:
 	[[nodiscard]] static bool is_positional_name(std::string_view name) noexcept {
 		return !name.empty() && static_cast<unsigned char>(name[0] - '1') < 9;
 	}
-	[[nodiscard]] bool assign_positional(std::string_view name, std::string_view value,
-	                                     bool append);
 	[[nodiscard]] std::string_view traced_list(std::string_view head,
 	                                           std::span<const std::string_view> values,
 	                                           tl::arena_blocks& blocks, bool list = true);

@@ -1141,6 +1141,23 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 
 		bool created = false;
 		if (make_local) {
+			// dash's `local x` keeps the outer value, and bash's leaves x unset.
+			const emulation shell = state.current_emulation().shell;
+			if (!has_value && op == nullptr && !o.changes() &&
+			    (shell == emulation::sh || shell == emulation::bash)) [[unlikely]] {
+				tl::small_string outer;
+				std::string_view now;
+				const bool set = shell == emulation::sh && state.lookup(name, now);
+				if (set)
+					outer.assign(now);
+				if (!state.is_array(name) && state.make_local(name)) {
+					if (set)
+						(void)state.set(name, outer.view());
+					else
+						(void)state.unset(name);
+					continue;
+				}
+			}
 			created = state.make_local(name);
 		} else if (state.attributes(name) == 0 && !state.is_array(name)) {
 			std::string_view ignored;

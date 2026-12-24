@@ -292,7 +292,7 @@ TEST_F(LayerTest, TheCommandHashIsThePathsAfterwards) {
 TEST_F(LayerTest, GetoptsCarriesOnWhereTheParentLeftIt) {
 	ASSERT_EQ(run("set -- -a -b -c; getopts abc o; print -r $o >/dev/null"), 0);
 	(void)ex.run_in_layer("getopts abc o; getopts abc o; OPTIND=1");
-	EXPECT_EQ(output_of("getopts abc o; print -r $o $OPTIND"), "b 3\n");
+	EXPECT_EQ(output_of("getopts abc o; print -r $o $OPTIND"), "b 2\n");
 }
 
 TEST_F(LayerTest, FuncnestComesBack) {
@@ -555,13 +555,13 @@ TEST_F(LayerTest, C11OptindInALayerIsTheLayers) {
 	ASSERT_EQ(run("sub() { OPTIND=1; while getopts :abc o \"$@\"; do print -r OPTIND=$OPTIND; done; }"),
 	          0);
 	const std::string path = scratch.file("c11.txt");
-	std::string body = "sub -a >> ";
+	std::string body = "sub -a -b >> ";
 	body += path;
 	EXPECT_EQ(ex.run_in_layer(body), 0);
 	EXPECT_EQ(ex.run_in_layer(body), 0);
 	std::ifstream in{path};
 	EXPECT_EQ((std::string{std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}}),
-	          "OPTIND=2\nOPTIND=2\n");
+	          "OPTIND=1\nOPTIND=2\nOPTIND=1\nOPTIND=2\n");
 	EXPECT_EQ(value("OPTIND"), "1");
 }
 

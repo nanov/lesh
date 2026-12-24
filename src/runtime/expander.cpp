@@ -727,28 +727,42 @@ void expander::append_split(std::string_view bytes,
 	}
 }
 
+void expander::next_split_element(tl::arena_array<std::string_view>& out) noexcept {
+	const std::string_view ifs = _params.ifs();
+	if (!ifs.empty() && modifiers_on())
+		append_split(ifs.substr(0, 1), out);
+	else
+		finish_field(out);
+}
+
 // What zsh does with an unquoted expansion's value (#336, #337), as two
 // options: shwordsplit splits it - a command substitution always splits, so
 // its caller passes `split` - and globsubst makes its bytes a pattern. Without
 // globsubst a metacharacter in it is DATA to a glob the rest of the word may
 // still be: `q='*'; echo f$q*` matches names that begin `f*`.
 void expander::append_unquoted(std::string_view value, expand_context ctx, bool split,
-                               tl::arena_array<std::string_view>& out) noexcept {
+                               tl::arena_array<std::string_view>& out, bool ends) noexcept {
 	if (_options.on(zsh_opt::opt::globsubst)) {
 		if (!value.empty() && value[0] == '~' && _current->empty()) [[unlikely]]
 			value = append_value_tilde(value, ctx);
 		if (has_pattern_characters(value))
 			_field_globbable = true;
-		if (split)
+		if (split) {
 			append_split(value, out);
-		else if (!value.empty())
+			if (ends)
+				end_split();
+		} else if (!value.empty()) {
 			append(value);
+		}
 		return;
 	}
-	if (split)
+	if (split) {
 		append_split<true>(value, out);
-	else if (!value.empty())
+		if (ends)
+			end_split();
+	} else if (!value.empty()) {
 		append_quoted(value, ctx);
+	}
 }
 
 // zsh's globsubst reads a tilde at the start of a word in a value too, as
@@ -1233,11 +1247,12 @@ bool expander::emit_elements(array_view elements, uint32_t first, uint32_t last,
 	for (uint32_t i = first; i < last; ++i) {
 		const std::string_view e = elements[i];
 		if (i > first)
-			finish_field(out);
+			next_split_element(out);
 		if (glob_subst && has_pattern_characters(e))
 			_field_globbable = true;
 		append_split(e, out);
 	}
+	end_split();
 	return true;
 }
 
@@ -2425,7 +2440,9 @@ expander::array_step expander::expand_array_parameter(
 	// `${f:-d}`, `("" "")` is not. Absent goes on as an unset scalar would.
 	if (colon) {
 		const std::string_view sep = _params.ifs();
-		bool absent = true;
+		// zsh's `[@]` and `$@` are absent only with no element at all.
+		bool absent = !((sel.as_fields || !ctx.double_quoted) && !_options.on(zsh_opt::opt::basharrays) &&
+		                _options.on(zsh_opt::opt::zshdiagnostics)) || sel.first >= sel.last;
 		for (uint32_t i = sel.first; i < sel.last && absent; ++i)
 			absent = sel.elements[i].empty() && (i == sel.first || sep.empty());
 		if (absent) {
@@ -3071,7 +3088,7 @@ void expander::each_argument(expand_context ctx, tl::arena_array<std::string_vie
 	const auto into_field = [this, ctx](std::string_view piece) { append_value(piece, ctx); };
 	const bool split = _options.on(zsh_opt::opt::shwordsplit);
 	const auto into_split = [&](std::string_view piece) {
-		append_unquoted(piece, ctx, split, out);
+		append_unquoted(piece, ctx, split, out, false);
 	};
 	const std::string_view sep = _params.ifs();
 	const char joiner = sep.empty() ? '\0' : sep[0];
@@ -3088,11 +3105,17 @@ void expander::each_argument(expand_context ctx, tl::arena_array<std::string_vie
 				append_value(std::string_view(&joiner, 1), ctx);
 			each(arg, into_field);
 		} else {
-			if (i > 1)
-				finish_field(out);
+			if (i > 1) {
+				if (split)
+					next_split_element(out);
+				else
+					finish_field(out);
+			}
 			each(arg, into_split);
 		}
 	}
+	if (ctx.split && !(ctx.double_quoted && ctx.fields))
+		end_split();
 	if (!ctx.split && !(ctx.double_quoted && ctx.fields))
 		_field_started = true;
 }
@@ -3292,8 +3315,9 @@ std::string_view expander::substitute_captured(std::string_view value,
 	if (ctx.split) {
 		const bool split = _options.on(zsh_opt::opt::shwordsplit);
 		substitute(value, search, kind, with, [&](std::string_view piece) {
-			append_unquoted(piece, ctx, split, out);
+			append_unquoted(piece, ctx, split, out, false);
 		});
+		end_split();
 	} else {
 		substitute(value, search, kind, with,
 		           [&](std::string_view piece) { append_value(piece, ctx); });
@@ -6629,10 +6653,15 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 							std::string_view arg;
 							if (!argument(i, arg))
 								continue;
-							if (i > first)
-								finish_field(out);
-							append_unquoted(arg, ctx, split, out);
+							if (i > first) {
+								if (split)
+									next_split_element(out);
+								else
+									finish_field(out);
+							}
+							append_unquoted(arg, ctx, split, out, false);
 						}
+						end_split();
 					}
 					break;
 				}
@@ -6710,7 +6739,11 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 				// The colon variants treat an EMPTY value as unset. Without the
 				// colon only a genuinely unset parameter qualifies - a real
 				// difference that `${x:-d}` versus `${x-d}` turns on.
-				const bool absent = !found || (p.colon && value.empty());
+				const bool absent = !found || (p.colon && value.empty() &&
+				                               !((p.name == "@" || (p.name == "*" && !ctx.double_quoted)) &&
+				                                 _params.positional_count() != 0 &&
+				                                 _options.on(zsh_opt::opt::zshdiagnostics) &&
+				                                 !_options.on(zsh_opt::opt::basharrays)));
 
 				switch (p.op) {
 					// The argument of `-` and `+` is expanded IN PLACE, in the context
@@ -7164,7 +7197,7 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 				// become two fields. Under shwordsplit only: zsh leaves `$((101))`
 				// whole with IFS=0 (#336).
 				if (ctx.split && _options.on(zsh_opt::opt::shwordsplit))
-					append_split(shown, out);
+					append_unquoted(shown, ctx, true, out);
 				else
 					append_value(shown, ctx);
 			} break;
@@ -7829,6 +7862,36 @@ expansion_status expander::brace_word(std::string_view prefix, std::string_view 
 		_fatal_error = true;
 		return expansion_status::expansion_error;
 	}
+	// zsh ends a `$name` where the group began or the alternative ended: it is
+	// `${a}_x` for `{$a,b}_x` and `$a{_x,b}`, where bash reads `$a_x`.
+	const auto open_name = [this](std::string_view before, std::string_view after) -> size_t {
+		if (after.empty() || !(lesh::string_utils::is_valid_var_name_non_first_char(static_cast<unsigned char>(after[0])) ||
+		                       after[0] == '[' || after[0] == ':') ||
+		    _options.on(zsh_opt::opt::basharrays))
+			return std::string_view::npos;
+		size_t at = before.size();
+		while (at > 0 && lesh::string_utils::is_valid_var_name_non_first_char(static_cast<unsigned char>(before[at - 1])))
+			--at;
+		if (at == 0 || at == before.size() || before[at - 1] != '$')
+			return std::string_view::npos;
+		size_t escapes = 0;
+		while (escapes + 1 < at && before[at - 2 - escapes] == '\\')
+			++escapes;
+		return escapes % 2 == 0 ? at : std::string_view::npos;
+	};
+	const auto wrapped = [this](std::string_view before, size_t at) {
+		char* const block = _blocks.take(before.size() + 2, 1);
+		copy_bytes(block, before.data(), at);
+		block[at] = '{';
+		copy_bytes(block + at + 1, before.data() + at, before.size() - at);
+		block[before.size() + 1] = '}';
+		return std::string_view{block, before.size() + 2};
+	};
+	if (const size_t at = open_name(prefix, middle.empty() ? suffix : middle);
+	    at != std::string_view::npos) [[unlikely]]
+		prefix = wrapped(prefix, at);
+	if (const size_t at = open_name(middle, suffix); at != std::string_view::npos) [[unlikely]]
+		middle = wrapped(middle, at);
 	const size_t n = prefix.size() + middle.size() + suffix.size();
 	if (n == 0) {
 		// `{a,}`'s empty alternative is an empty word, as in zsh - not no word.
@@ -7861,7 +7924,8 @@ expansion_status expander::expand_braces(std::string_view text, expand_context c
 			const token seg = lx.next(lex_mode::word_interior);
 			if (seg.kind == token_kind::end)
 				break;
-			if (seg.kind != token_kind::seg_literal)
+			// A tilde runs to the slash, over a brace: `~{/src,root}`.
+			if (seg.kind != token_kind::seg_literal && seg.kind != token_kind::seg_tilde)
 				continue;
 			const uint32_t end = seg.offset + seg.length;
 			for (uint32_t i = seg.offset; i < end; ++i) {
@@ -8024,7 +8088,10 @@ expansion_status expander::expand_braces(std::string_view text, expand_context c
 			return expansion_status::expansion_error;
 		}
 		const int width = static_cast<int>(
-			letters ? 0 : std::max(brace_padding(a_text), brace_padding(b_text)));
+			letters                      ? 0
+			: _options.on(zsh_opt::opt::basharrays) || brace_padding(a_text) == 0
+				? std::max(brace_padding(a_text), brace_padding(b_text))
+				: brace_padding(a_text));  // zsh: the first one's, `{01..003}`
 		const int64_t direction = a <= b ? 1 : -1;
 		for (uint64_t i = 0; i < count; ++i) {
 			// A negative step walks the same values backwards: `{1..3..-1}` is

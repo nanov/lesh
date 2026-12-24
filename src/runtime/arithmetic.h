@@ -160,6 +160,26 @@ public:
 		(void)value;
 		return element_write::bad_subscript;
 	}
+	// An associative array, whose subscript is a key: the text between the
+	// brackets, not a number. Asked only at a `[`.
+	[[nodiscard]] virtual bool is_keyed(std::string_view name) const noexcept {
+		(void)name;
+		return false;
+	}
+	[[nodiscard]] virtual arith_value read_keyed(std::string_view name, std::string_view key,
+	                                             std::string_view& expression) const {
+		(void)name;
+		(void)key;
+		(void)expression;
+		return {};
+	}
+	[[nodiscard]] virtual element_write set_keyed(std::string_view name, std::string_view key,
+	                                              arith_value& value) {
+		(void)name;
+		(void)key;
+		(void)value;
+		return element_write::bad_subscript;
+	}
 	// THE INTEGER PASS'S READ AND WRITE. read_integer is read_value for a
 	// value that is an integer; `plain` false says it is not - a float, or text
 	// zsh's reading evaluates - and the pass gives way to the full one.

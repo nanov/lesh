@@ -271,7 +271,7 @@ TEST_F(ExecutorArray, AnArrayAssignmentCannotPrefixACommand) {
 	// Status 1: under errorabort a refused write is zsh's error abort (#394).
 	EXPECT_EQ(run("f=(a b) true 2>/dev/null"), 1);
 	EXPECT_FALSE(state.is_array("f"));
-	EXPECT_EQ(run("f+=x true 2>/dev/null"), 1);
+	EXPECT_EQ(run("f+=x true 2>/dev/null"), 0) << "a scalar can (#467)";
 }
 
 TEST_F(ExecutorArray, AScalarPrefixPutsAnArrayBack) {
@@ -836,7 +836,7 @@ TEST_F(ExecutorArray, UnsetBlanksAnElement) {
 	ASSERT_EQ(run("f=(a b c); i=1; unset 'f[2]' \"f[$i]\" 'f[9]'"), 0);
 	EXPECT_EQ(elements_of(state, "f"), (strings{"", "", "c"}));
 	state.set_interactive(true);
-	EXPECT_EQ(run("unset 'x[1]' 2>/dev/null"), 2) << "not an array: still not a name";
+	EXPECT_EQ(run("unset 'x[1]' 2>/dev/null"), 0) << "nothing there, as in zsh";
 }
 
 TEST_F(ExecutorArray, ARefusedElementWriteIsAnAssignmentError) {

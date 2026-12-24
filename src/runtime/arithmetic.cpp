@@ -573,6 +573,7 @@ private:
 		std::string_view name;
 		int64_t index = 0;
 		bool indexed = false;
+		std::string_view key{};  // an associative array's; no data otherwise
 	};
 
 	[[nodiscard]] bool zsh() const noexcept { return (_mode & arith_zsh) != 0; }
@@ -674,7 +675,10 @@ private:
 			return {};
 		bool is_set = true;
 		std::string_view expression;
-		const arith_value value = _vars.read_element(lv.name, lv.index, is_set, expression);
+		const arith_value value =
+			lv.key.data() != nullptr
+				? _vars.read_keyed(lv.name, lv.key, expression)
+				: _vars.read_element(lv.name, lv.index, is_set, expression);
 		// The name, not the element: `a[9]` of a short a is 0 under nounset.
 		if (!is_set && _unset_name.empty()) [[unlikely]]
 			_unset_name = lv.name;
@@ -698,7 +702,7 @@ private:
 	                                             std::string_view expression) noexcept {
 		if (!zsh())
 			return {};
-		static constexpr int kMaxRecursion = 64;
+		static constexpr int kMaxRecursion = 256;  // zsh's
 		if (_recursion >= kMaxRecursion) {
 			std::snprintf(t_zsh_words, sizeof t_zsh_words, "math recursion limit exceeded: %.*s",
 			              static_cast<int>(name.size()), name.data());
@@ -884,6 +888,24 @@ private:
 	// evaluated here, once, whatever the name is then used for: `a[++x]++`
 	// steps x once.
 	bool subscript(lvalue& lv) noexcept {
+		if (_vars.is_keyed(lv.name)) {
+			const char* const start = _p;
+			int depth = 1;
+			for (; _p != _end; ++_p) {
+				if (*_p == '[')
+					++depth;
+				else if (*_p == ']' && --depth == 0)
+					break;
+			}
+			lv.key = {start, static_cast<size_t>(_p - start)};
+			lv.indexed = true;
+			if (_p != _end) {
+				++_p;
+				return !_failed;
+			}
+			fail_words("expected ']'", "bad math expression: ']' expected");
+			return false;
+		}
 		lv.index = parse_comma().as_integer();
 		lv.indexed = true;
 		if (!take(']')) {
@@ -1033,7 +1055,9 @@ private:
 			need_wide();
 			return;
 		} else {
-			switch (_vars.set_element_value(lv.name, lv.index, value)) {
+			switch (lv.key.data() != nullptr
+			            ? _vars.set_keyed(lv.name, lv.key, value)
+			            : _vars.set_element_value(lv.name, lv.index, value)) {
 				case element_write::ok: return;
 				case element_write::refused:
 					_refused = true;
