@@ -572,7 +572,7 @@ TEST_F(ExecutorSpawnEquivalence, ABackgroundPipelineReadsDevNullAndLeavesNoZombi
 	              "/usr/bin/true | /usr/bin/true & /usr/bin/true | /usr/bin/true & wait; echo $?\n"
 	              "/bin/ps -A -o ppid=,stat= | /usr/bin/awk -v me=$$ '$1 == me && $2 ~ /Z/' | "
 	              "/usr/bin/wc -l | /usr/bin/tr -d ' '\n"
-	              "wait $!; echo $?\n")
+	              "wait $! 2>/dev/null; echo $?\n")
 	              .out,
 	          "[\npiped\n0\n0\n127\n");
 }
@@ -696,7 +696,7 @@ TEST_F(ExecutorSpawnEquivalence, CommandSubstitution) {
 	EXPECT_EQ(run("echo \"[$(/bin/echo sub)]\"\nx=$(/bin/sh -c 'exit 3'); echo $?\n"
 	              "echo \"[$(no_such_command_290 2>&1)]\"\n")
 	              .out,
-	          "[sub]\n3\n[script.sh:1: command not found: no_such_command_290]\n");
+	          "[sub]\n3\n[script.sh:3: command not found: no_such_command_290]\n");
 }
 
 TEST_F(ExecutorSpawnEquivalence, Pipelines) {
@@ -876,9 +876,9 @@ TEST_F(ExecutorSpawnEquivalence, CaptureOfOneCommand) {
 	              "x=$(/bin/echo f >f); echo \"[$x] $(/bin/cat f)\"\n"
 	              "readonly R=1; x=$(R=2 /bin/echo r); echo \"[$x] $?\"\n")
 	              .out,
-	          "[a] 0\nscript.sh:1: command not found: no_such_command_291\n[] 127\n143\nhi\n[]\n"
-	          "script.sh:1: no such file or directory: /no/such\n[] 1\n[a]\n[] f\n"
-	          "script.sh:1: read-only variable: R\n[] 1\n");  // the lesh preset: zsh's (#329)
+	          "[a] 0\nscript.sh:2: command not found: no_such_command_291\n[] 127\n143\nhi\n[]\n"
+	          "script.sh:5: no such file or directory: /no/such\n[] 1\n[a]\n[] f\n"
+	          "script.sh:8: read-only variable: R\n[] 1\n");  // the lesh preset: zsh's (#329)
 }
 
 TEST_F(ExecutorSpawnEquivalence, CaptureLargerThanThePipeAndClosedEarly) {
@@ -990,8 +990,8 @@ x=$(: ; /bin/sh -c 'echo $$ >p' & wait $!; echo $!); [ "$x" = "$(cat p)" ] && ec
 y=1; x=$(y=2; /bin/sh -c 'exit 3'); echo "$y $?"
 )sh")
 	              .out,
-	          "[a] 7\n143\n137\nscript.sh:1: command not found: no_such_command_289\n127\n"
-	          "script.sh:1: no such file or directory: /no/such/dir/f\n1\n1\n[body\nT]\n"
+	          "[a] 7\n143\n137\nscript.sh:4: command not found: no_such_command_289\n127\n"
+	          "script.sh:5: no such file or directory: /no/such/dir/f\n1\n1\n[body\nT]\n"
 	          "[] 143\n[s] 0\n[] 141\n[in]\n4\nbang\n1 3\n");
 }
 
@@ -1060,12 +1060,12 @@ y=w; x=$(echo "h $y" $#); echo "[$x]"
 )")
 	              .out,
 	          "[a b] 0\n[a-1\nb-2] 0\n"
-	          "script.sh:1: bad math expression: operator expected at `x'\n[0] 1\n"
-	          "script.sh:printf:1: %z: invalid directive\n[] 1\n[a]\n[a\tb é]\n"
-	          "script.sh:1:1: print: -s: option not supported\n[] 2\n"
-	          "script.sh:1:1: pwd: Illegal option -Z\n[] 2\nd\nd\n"
-	          "script.sh:1:1: test: 1: unexpected operator\n2\n"
-	          "script.sh:1:1: [: missing ]\n2\n1\n[h w 0]\n");
+	          "script.sh:3: bad math expression: operator expected at `x'\n[0] 1\n"
+	          "script.sh:printf:4: %z: invalid directive\n[] 1\n[a]\n[a\tb é]\n"
+	          "script.sh:7:1: print: -s: option not supported\n[] 2\n"
+	          "script.sh:pwd:8: bad option: -Z\n[] 1\nd\nd\n"
+	          "script.sh:11:1: test: 1: unexpected operator\n2\n"
+	          "script.sh:12:1: [: missing ]\n2\n1\n[h w 0]\n");
 }
 
 // --- #303: expansions that cannot assign, fail or run anything ---
@@ -1201,8 +1201,8 @@ echo "$(<f)$(<nn)"
 )X")
 	              .out,
 	          "[a\nb] 0\n[no newline] 0\n300000\n"
-	          "script.sh:1: no such file or directory: nosuch\n[] 1\n"
-	          "script.sh:1:1: adir: Is a directory\n[] 1\n"
+	          "script.sh:4: no such file or directory: nosuch\n[] 1\n"
+	          "script.sh:5:1: adir: Is a directory\n[] 1\n"
 	          "[a\nb] 0\n[no newline] []\n[a] [no newline]\na\nbno newline\n");
 }
 

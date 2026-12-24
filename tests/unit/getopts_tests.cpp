@@ -96,6 +96,7 @@ TEST_F(GetoptsTest, GetoptsIsARegularBuiltin) {
 }
 
 TEST_F(GetoptsTest, UsageErrorsAreLoudRatherThanSilentSuccess) {
+	state.install_emulation({emulation::sh, true});  // POSIX's answer
 	// The whole point of the item: an unimplementable or malformed call reports.
 	// `getopts` with one operand cannot do anything useful, and returning 0 there
 	// is how eleven assertions passed against a shell that had no getopts at all.
@@ -123,6 +124,7 @@ TEST_F(GetoptsTest, OneOptionPerCallIncludingGroupedLetters) {
 }
 
 TEST_F(GetoptsTest, OptindNamesTheArgumentStillBeingParsed) {
+	state.install_emulation({emulation::sh, true});  // POSIX's answer
 	// The divergence from dash, asserted so it cannot drift silently. POSIX defines
 	// OPTIND as the index of the next argument to be PROCESSED, and a word with
 	// letters left in it is still that argument - so OPTIND stays 1 through `-abc`
@@ -169,6 +171,7 @@ TEST_F(GetoptsTest, AnOptionArgumentIsTakenAdjoinedOrSeparate) {
 }
 
 TEST_F(GetoptsTest, OptargIsUnsetWhenTheOptionTakesNoArgument) {
+	state.install_emulation({emulation::sh, true});  // POSIX's answer
 	// POSIX requires UNSET, which is what lets `${OPTARG-unset}` tell an
 	// argument-less option from one whose argument was the empty string. dash and
 	// zsh leave the previous OPTARG as an empty string and both fail
@@ -181,6 +184,7 @@ TEST_F(GetoptsTest, OptargIsUnsetWhenTheOptionTakesNoArgument) {
 }
 
 TEST_F(GetoptsTest, AnUnknownOptionIsQuestionMarkAndStatusZero) {
+	state.install_emulation({emulation::sh, true});  // POSIX's answer
 	// Status ZERO: POSIX gives >0 to the END of the options, and an unknown option
 	// was still an option found. Returning 1 here would break the `while getopts`
 	// idiom - the loop would stop before the script's own `?)` case could report.
@@ -198,6 +202,7 @@ TEST_F(GetoptsTest, ALeadingColonHandsTheDiagnosticToTheCaller) {
 }
 
 TEST_F(GetoptsTest, AMissingOptionArgumentIsColonOrQuestionMark) {
+	state.install_emulation({emulation::sh, true});  // POSIX's answer
 	EXPECT_EQ(capture("getopts :a: v -a; echo \"[$v][$OPTARG]\""), "[:][a]\n");
 	EXPECT_EQ(capture_stderr("OPTIND=1; getopts :a: v -a"), "");
 	EXPECT_EQ(capture("OPTIND=1; getopts a: v -a 2>/dev/null; echo \"[$v]\""), "[?]\n");
@@ -214,6 +219,7 @@ TEST_F(GetoptsTest, TheColonInAnOptstringIsAMarkerAndNeverAnOptionLetter) {
 }
 
 TEST_F(GetoptsTest, DoubleHyphenEndsTheOptionsAndOptindPointsPastIt) {
+	state.install_emulation({emulation::sh, true});  // POSIX's answer
 	EXPECT_EQ(capture("getopts ab x -a -- -b; echo \"[$x]\"; "
 	                  "getopts ab x -a -- -b || echo \"[$OPTIND]\""),
 	          "[a]\n[3]\n");
@@ -229,6 +235,7 @@ TEST_F(GetoptsTest, ALoneHyphenIsAnOperandRatherThanAnOption) {
 }
 
 TEST_F(GetoptsTest, TheEndOfTheOptionsIsStatusOneWithQuestionMarkAndUnsetOptarg) {
+	state.install_emulation({emulation::sh, true});  // POSIX's answer
 	EXPECT_EQ(run("getopts a x -a; getopts a x -a"), 1);
 	EXPECT_EQ(value_of("x"), "?");
 	EXPECT_EQ(value_of("OPTARG"), "<unset>");
@@ -250,6 +257,7 @@ TEST_F(GetoptsTest, OptionLettersMayBeAnyAlphanumeric) {
 }
 
 TEST_F(GetoptsTest, AnOptindPastTheLastArgumentIsTheEndOfTheOptions) {
+	state.install_emulation({emulation::sh, true});  // POSIX's answer
 	// Decision 2, and POSIX calls it unspecified: the shells disagree, so this
 	// picks the answer that cannot lose arguments. bash clamps to $#+1 and reports
 	// the end; dash silently restarts the whole parse from word 1, which re-runs

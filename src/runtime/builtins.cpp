@@ -923,12 +923,15 @@ bool test_unary(std::string_view op, const char* operand, test_failure& fail) {
 		return info.st_uid == geteuid();
 	if (op == "-G")
 		return info.st_gid == getegid();
-	if (op == "-N")
+	if (op == "-N") {
 #if defined(__APPLE__)
-		return info.st_mtimespec.tv_sec >= info.st_atimespec.tv_sec;
+		const timespec &read = info.st_atimespec, &written = info.st_mtimespec;
 #else
-		return info.st_mtim.tv_sec >= info.st_atim.tv_sec;
+		const timespec &read = info.st_atim, &written = info.st_mtim;
 #endif
+		return read.tv_sec < written.tv_sec ||
+		       (read.tv_sec == written.tv_sec && read.tv_nsec <= written.tv_nsec);
+	}
 	fail = {"unexpected operator", op};
 	return false;
 }
@@ -3439,6 +3442,8 @@ private:
 // XBD 8.1 lets the builtin fail rather than ignore the readonlyness. dash fails,
 // and getopts-p.tst's 'readonly OPTIND' and 'readonly OPTARG' each require a
 // diagnostic and a non-zero status from one of the two builtins involved.
+constexpr int kGetoptsAborts = -1;  // a name zsh's error abort refused
+
 int getopts_step(shell_state& state, char** argv, bool& refused) {
 	const auto write = [&state, &refused](std::string_view name, std::string_view value) {
 		if (!state.set(name, value)) {
@@ -3467,8 +3472,22 @@ int getopts_step(shell_state& state, char** argv, bool& refused) {
 	}
 	const std::string_view name{argv[2]};
 	if (!is_name(name)) {
-		if (state.like_zsh())
-			return 1;
+		if (state.like_zsh()) {
+			// zsh minds the name when it has an option to put there.
+			const getopts_arguments args{state, argv};
+			size_t at = 1;
+			if (std::string_view text; state.lookup("OPTIND", text))
+				if (const numeric_result n = parse_integer(text, numeric_site::optind);
+				    n.status != numeric_parse::not_a_number && n.value > 0)
+					at = static_cast<size_t>(n.value);
+			if (at > args.size())
+				return 1;
+			const std::string_view word = args[at - 1];
+			if (word.size() < 2 || (word[0] != '-' && word[0] != '+') || word == "--")
+				return 1;
+			report_zsh({}, "not an identifier: %.*s", static_cast<int>(name.size()), name.data());
+			return kGetoptsAborts;
+		}
 		report("getopts: %.*s: bad variable name",
 		       static_cast<int>(name.size()), name.data());
 		return 2;
@@ -3690,6 +3709,8 @@ int getopts_step(shell_state& state, char** argv, bool& refused) {
 builtin_result builtin_getopts(shell_state& state, char** argv) {
 	bool refused = false;
 	const int status = getopts_step(state, argv, refused);
+	if (status == kGetoptsAborts) [[unlikely]]
+		return {1, control_flow::exit_shell, 1, failure_kind::aborts};
 	// A refused write is getopts' OWN failure: reporting an option it could not
 	// record would leave `while getopts ...` looping on a variable that never
 	// changes.

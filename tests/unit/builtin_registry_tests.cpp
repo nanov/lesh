@@ -721,6 +721,7 @@ TEST_F(BuiltinRegistryTest, KillStillAcceptsEveryFormPOSIXDefines) {
 	EXPECT_EQ(capture("kill -l 9"), "KILL\n");
 	EXPECT_EQ(capture("kill -l 137"), "KILL\n");
 	EXPECT_EQ(capture("kill -l -- 1"), "HUP\n");
+	state.install_emulation({emulation::sh, true});  // zsh names them
 	EXPECT_EQ(run("kill -l 0 2>/dev/null"), 2);
 	EXPECT_EQ(run("kill -l 128 2>/dev/null"), 2);
 }
@@ -737,6 +738,7 @@ TEST_F(BuiltinRegistryTest, KillRefusesEXITBecauseItIsATrapConditionAndNotASigna
 	// the same operand twice: `kill -s 0 $$` must work and `kill -s EXIT $$` must
 	// not. It reported success having sent nothing - the same category error
 	// `kill -l` refuses at the other end, and dash refuses this one too.
+	state.install_emulation({emulation::sh, true});  // POSIX's status
 	EXPECT_EQ(run("kill -s EXIT $$ 2>/dev/null"), 2);
 	EXPECT_EQ(run("kill -EXIT $$ 2>/dev/null"), 2);
 	EXPECT_EQ(run("kill -s 0 $$"), 0);
@@ -883,7 +885,7 @@ bool hooked_by_a_list(std::string_view name) {
 	       write_hooks::is_editor_setting(name) || write_hooks::is_terminal_setting(name) ||
 	       write_hooks::is_ui_setting(name) || write_hooks::is_context_setting(name) ||
 	       write_hooks::special_tie(name, scalar, array) || name == "OPTIND" ||
-	       name == "PATH" || name == "FUNCNEST" || name == "pipestatus" ||
+	       name == "RANDOM" || name == "SECONDS" || name == "PATH" || name == "FUNCNEST" || name == "pipestatus" ||
 	       name == "PIPESTATUS";
 }
 

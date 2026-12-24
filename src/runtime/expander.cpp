@@ -6439,8 +6439,12 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 						const syntax::ansi_c_step step = syntax::decode_ansi_c_escape(inner, i);
 						if (step.truncates)
 							break;  // a NUL ends the string, as in bash
-						// zsh drops the backslash of an escape it does not know.
-						const bool unknown = step.count == 2 && step.bytes[0] == '\\' && modifiers_on();
+						// zsh drops the backslash of an escape it does not know. `\x`,
+						// `\u` and `\U` without a digit are a NUL there, which no value
+						// holds here: they stay as written.
+						const bool unknown = step.count == 2 && step.bytes[0] == '\\' &&
+						                     step.bytes[1] != 'x' && step.bytes[1] != 'u' &&
+						                     step.bytes[1] != 'U' && modifiers_on();
 						for (uint8_t k = unknown ? 1 : 0; k < step.count; ++k) {
 							const char decoded = static_cast<char>(step.bytes[k]);
 							append_quoted(std::string_view(&decoded, 1), ctx);

@@ -532,7 +532,8 @@ builtin_result type(shell_state& state, char** argv) {
 	if (state.like_zsh()) {
 		bool bash_form = false;
 		for (char** at = argv + 1; *at != nullptr && (*at)[0] == '-' && (*at)[1] != '-'; ++at)
-			bash_form |= std::strpbrk(*at, "tP") != nullptr;
+			for (const char* letter = *at; *letter != '\0'; ++letter)
+				bash_form |= *letter == 't' || *letter == 'P';
 		if (!bash_form)
 			return builtin_whence(state, argv);
 	}
@@ -697,7 +698,8 @@ builtin_result hash(shell_state& state, char** argv) {
 		std::sort(rows.begin(), rows.end(),
 		          [](const row& a, const row& b) { return a.name < b.name; });
 		if (rows.empty()) {
-			std::printf("hash: hash table empty\n");
+			if (!state.like_zsh())
+				std::printf("hash: hash table empty\n");
 			return {0};
 		}
 		if (!o.reusable)

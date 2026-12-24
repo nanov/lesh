@@ -4952,9 +4952,9 @@ int tree_walking_executor::load_function(std::string_view name, const tl::string
 	tl::string wrapped;
 	wrapped.reserve(text.size() + name.size() + 8);
 	wrapped.append(name);
-	// The file's first line on the line the header is, so a line number inside
-	// the body counts the file's lines.
-	wrapped.append("() { ");
+	// A line number inside the body counts the file's lines. zsh's presets count
+	// from the line after the header, the others count the header's line as 1.
+	wrapped.append(_state.like_zsh() ? "() {\n" : "() { ");
 	wrapped.append(text);
 	wrapped.append("\n}");
 	return run_source(wrapped, false, file);

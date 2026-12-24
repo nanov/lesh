@@ -702,7 +702,8 @@ private:
 	                                             std::string_view expression) noexcept {
 		if (!zsh())
 			return {};
-		static constexpr int kMaxRecursion = 256;  // zsh's
+		// zsh's is 256. Half of it leaves a fiber's 512 KB stack room to spare.
+		static constexpr int kMaxRecursion = 128;
 		if (_recursion >= kMaxRecursion) {
 			std::snprintf(t_zsh_words, sizeof t_zsh_words, "math recursion limit exceeded: %.*s",
 			              static_cast<int>(name.size()), name.data());
