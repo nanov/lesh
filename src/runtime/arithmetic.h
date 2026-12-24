@@ -3,12 +3,21 @@
 #include "leshtl/heap.h"
 #include "leshtl/small_string.h"
 #include "runtime/zsh_tables.h"
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <span>
 #include <string_view>
 
 namespace lesh::runtime {
+
+// How many associative arrays exist in the process (#365): a hash's storage
+// counts itself in and out. A subscript asks it before anything else, a load
+// and a branch, and asks its source whether the name is a hash only when it
+// is not zero - so a script with no hash pays no call. A process with
+// several shells shares it, which costs a shell with none a call, never a
+// wrong answer.
+inline std::atomic<uint32_t> g_hashes_alive{0};
 
 // Arithmetic expansion: $(( )). See issue #30.
 //
@@ -161,7 +170,8 @@ public:
 		return element_write::bad_subscript;
 	}
 	// An associative array, whose subscript is a key: the text between the
-	// brackets, not a number. Asked only at a `[`.
+	// brackets, not a number. Asked only at a `[`, and only while a hash exists
+	// (`g_hashes_alive`, #365).
 	[[nodiscard]] virtual bool is_keyed(std::string_view name) const noexcept {
 		(void)name;
 		return false;

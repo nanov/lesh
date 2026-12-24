@@ -1105,7 +1105,11 @@ private:
 	// behind posixbuiltins and bash behind its posix mode.
 	[[nodiscard]] bool prefix_persists(bool special, const command_prefix& cmd) const noexcept;
 	// Puts back what apply_prefix displaced since `mark`, and pops it.
-	void restore_prefix(size_t mark);
+	void restore_prefix(size_t mark) {
+		if (_prefix_saves.size() != mark) [[unlikely]]
+			restore_saved_prefix(mark);
+	}
+	void restore_saved_prefix(size_t mark);
 	// One extended assignment (#283) - `f=(...)`, `f+=(...)`, `f+=x` - expanded
 	// and applied, its trace text pushed to `traced`. False when it was refused,
 	// having reported why; an expansion error sets _expansion_error instead.

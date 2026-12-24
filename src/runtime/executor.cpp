@@ -4,6 +4,7 @@
 #include "substrate/numeric.h"
 
 #include "runtime/diagnostic.h"
+#include "runtime/name_filter.h"
 #include "runtime/builtins.h"
 #include "runtime/pattern.h"
 #include "runtime/prompt_escapes.h"
@@ -3020,6 +3021,14 @@ bool names_last_argument(std::string_view source) noexcept {
 	return false;
 }
 
+constexpr name_filter kSpecialBuiltinNames = [] {
+	name_filter names;
+	for (const builtin_descriptor& b : kBuiltinRegistry)
+		if (b.kind == builtin_kind::special)
+			names.add(b.name);
+	return names;
+}();
+
 } // namespace
 
 void tree_walking_executor::keep_last_argument(std::string_view source) {
@@ -5589,8 +5598,8 @@ int tree_walking_executor::run_function_definition(const tree& t, node_index n) 
 		// Under `emulate X -c`, or inside a function that runs under one, the
 		// definition takes that sticky emulation with it (#286).
 		_state.define_function(name, t, t.child_of(self, 0), _state.current_sticky());
-		if (!special_builtins_fatal() && classify_builtin(_state, name) == builtin_kind::special)
-			[[unlikely]]
+		if (kSpecialBuiltinNames.may_have(name) && !special_builtins_fatal() &&
+		    classify_builtin(_state, name) == builtin_kind::special) [[unlikely]]
 			_special_shadowed = true;
 		if ((self.aux & syntax::kFunctionTraced) != 0) [[unlikely]]
 			(void)_state.set_function_flags(name, shell_state::function_traced_local, 0);
@@ -5699,10 +5708,11 @@ bool tree_walking_executor::try_run_function(const tree& t, tl::arena_array<char
 	// caller's frame below it is neither moved nor copied.
 	_state.push_positional(argv.data() + 1);
 	// `$_` is the call's last word again once the body is over.
-	const size_t last_argument = _prefix_saves.size();
-	const bool keeps_last_argument = _keeps_last_argument;
-	if (keeps_last_argument) [[unlikely]]
+	size_t last_argument = SIZE_MAX;
+	if (_keeps_last_argument) [[unlikely]] {
+		last_argument = _prefix_saves.size();
 		_prefix_saves.push_back(_state.save_value("_"));
+	}
 
 	++_function_depth;
 	// A function call is a BOUNDARY for `break` and `continue`: the loops the
@@ -5808,7 +5818,7 @@ bool tree_walking_executor::try_run_function(const tree& t, tl::arena_array<char
 		_flow = control_flow::normal;
 
 	_state.pop_positional();
-	if (keeps_last_argument) [[unlikely]]
+	if (last_argument != SIZE_MAX) [[unlikely]]
 		restore_prefix(last_argument);
 	// The call replaced or unset the function it was running, so the body goes
 	// when `target` does. Where the shell says it is was left inside that body;
@@ -7256,7 +7266,7 @@ bool tree_walking_executor::prefix_persists(bool special, const command_prefix& 
 	       _state.current_emulation().shell != emulation::bash;
 }
 
-void tree_walking_executor::restore_prefix(size_t mark) {
+void tree_walking_executor::restore_saved_prefix(size_t mark) {
 	// A name the command itself made readonly cannot be put back, and POSIX says a
 	// readonly variable stays readonly - so the refusal is the correct outcome here
 	// rather than an error to report twice.
@@ -9218,9 +9228,9 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 	// anything runs, as a readonly prefix is below.
 	if (const int refused = refuse_extended_prefix(t, n); refused != 0)
 		return refused;
+	const command_prefix cmd = take_command_prefix(argv);
 	if (_keeps_last_argument) [[unlikely]]
 		note_last_argument(argv);
-	const command_prefix cmd = take_command_prefix(argv);
 	// A readonly name in an assignment PREFIX is a variable assignment error, and
 	// POSIX makes it fatal BEFORE the command runs: `readonly a=1; a=2 echo prefix`
 	// prints nothing at all in dash. Asked here, ahead of every dispatch path,
@@ -9313,8 +9323,9 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 	// `cat fifo & echo foo >fifo` hung outright - a deadlock built out of a lookup.
 	const shell_state::function_definition* function =
 		!cmd.present && (builtin.kind != builtin_kind::special ||
-		                 (_special_shadowed && !takes_assignments(argv[0]))) ? _state.lookup_function(argv[0])
-		                                                     : nullptr;
+		                 (_special_shadowed && !takes_assignments(argv[0])))
+			? _state.lookup_function(argv[0])
+			: nullptr;
 	if (function != nullptr) {
 		tl::arena_array<saved_fd> saved{_pool, 4};
 		int status = 0;
@@ -9337,7 +9348,7 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 		// The pre-check above makes this unreachable; leaving the path correct is
 		// cheaper than relying on that.
 		bool refused = false;
-		if (ok)
+		if (ok && !assignments.empty())
 			refused = !apply_prefix(assignments, /*persist=*/false, /*exports=*/true);
 		// The lookup above is still good when nothing ran between it and here: a
 		// redirection or a prefix can run a `$( )` that redefines the function
@@ -9410,7 +9421,6 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 		// assignment follows the demotion: `a=a; a=b command :; echo $a` prints `a`
 		// in dash and printed `b` here, which is command-p.tst's 'assignment on
 		// special built-in is temporary'.
-		const bool persist = prefix_persists(builtin.kind == builtin_kind::special, cmd);
 		// POSIX 2.9.1 performs the assignments AFTER the redirections and BEFORE the
 		// command, so the builtin can READ them. They used to be applied after the
 		// call, and only in the persisting case, under a note saying no builtin read a
@@ -9422,8 +9432,9 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 		// flag rather than an early return. The readonly pre-check above makes it
 		// unreachable; leaving the path correct is cheaper than relying on that.
 		bool refused = false;
-		if (ok)
-			refused = !apply_prefix(assignments, persist);
+		if (ok && !assignments.empty())
+			refused = !apply_prefix(
+				assignments, prefix_persists(builtin.kind == builtin_kind::special, cmd));
 		if (ok && !refused) {
 			if (!run_builtin(_state, builtin, argv.data(), result, cmd.present)) {
 				// A CLASSIFIED name with no implementation. The registry guard in
@@ -9458,7 +9469,8 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 				                    : result.status;
 		}
 		// zsh: a `break` with no loop around it is its error abort.
-		if ((result.flow == control_flow::break_loop || result.flow == control_flow::continue_loop) &&
+		if (result.flow != control_flow::normal &&
+		    (result.flow == control_flow::break_loop || result.flow == control_flow::continue_loop) &&
 		    _loop_depth == 0 && _hidden_loops == 0 && _state.like_zsh()) [[unlikely]] {
 			report_zsh(argv[0], "not in while, until, select, or repeat loop");
 			result = {1, control_flow::exit_shell, 1, failure_kind::aborts};
@@ -9468,6 +9480,8 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 		if (refused)
 			result.status = assignment_error();
 
+		if (result.flow == control_flow::normal) [[likely]]
+			return result.status;
 		if (result.flow == control_flow::exit_shell) {
 			if (result.failure == failure_kind::aborts) {
 				result.status = abort_to_eval();
@@ -9497,7 +9511,7 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 			// the floor does not have.
 			//
 			// A shell like zsh took zsh's answer above.
-		} else if (result.flow != control_flow::normal) {
+		} else {
 			// break, continue and return unwind through the enclosing construct.
 			_flow = result.flow;
 			_flow_level = result.level;

@@ -889,7 +889,8 @@ private:
 	// evaluated here, once, whatever the name is then used for: `a[++x]++`
 	// steps x once.
 	bool subscript(lvalue& lv) noexcept {
-		if (_vars.is_keyed(lv.name)) {
+		if (g_hashes_alive.load(std::memory_order_relaxed) != 0 && _vars.is_keyed(lv.name))
+			[[unlikely]] {
 			const char* const start = _p;
 			int depth = 1;
 			for (; _p != _end; ++_p) {

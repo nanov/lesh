@@ -2850,9 +2850,13 @@ private:
 		uint32_t unset = 0;        // the ones `unset` made ordinary names
 	};
 	mutable computed_parameters _computed;
+	[[nodiscard]] arith_value read_array_value(std::string_view name, bool& is_set,
+	                                           std::string_view& expression) const;
+	uint32_t _own_file = 0;  // what define_function calls the shell's own text
 	mutable std::array<char, 128> _computed_text{};
 	// A whole array read in arithmetic, joined.
 	mutable tl::string _joined_elements;
+	[[gnu::noinline]] bool lookup_missing(std::string_view name, std::string_view& value) const;
 	[[gnu::cold, gnu::noinline]] bool lookup_computed(std::string_view name,
 	                                                  std::string_view& value) const;
 	[[gnu::cold, gnu::noinline]] bool assign_computed(std::string_view name, std::string_view value);

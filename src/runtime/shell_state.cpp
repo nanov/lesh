@@ -2,6 +2,7 @@
 #include "runtime/builtins.h"
 
 #include "runtime/diagnostic.h"
+#include "runtime/name_filter.h"
 #include "runtime/prompt_escapes.h"
 #include "sound/engine.h"
 #include "syntax/deparse.h"
@@ -813,10 +814,18 @@ void shell_state::define_function(std::string_view name, const syntax::tree& t,
 	}
 	function_definition fresh{syntax::owned_subtree::copy(t, body, lines_over(t.source()))};
 	fresh.sticky = static_cast<uint16_t>(sticky);
-	// For `whence -v`; the name is interned, so a file's second function costs
-	// one comparison. A line typed at a prompt or read from stdin has no file.
-	if (like_zsh() && (!_origin_file.empty() || !(_interactive || _reads_stdin)))
-		fresh.owner->set_file(make_origin(zsh_origin_file(), 0).file);
+	// For `whence -v`. The shell's own text keeps one name for good, so only its
+	// first function interns it. A line typed at a prompt or read from stdin has
+	// no file.
+	if (!_origin_file.empty()) {
+		if (like_zsh())
+			fresh.owner->set_file(make_origin(_origin_file, 0).file);
+	} else if (_own_file != 0) {
+		fresh.owner->set_file(_own_file);
+	} else if (like_zsh() && !(_interactive || _reads_stdin)) {
+		_own_file = make_origin(zsh_origin_file(), 0).file;
+		fresh.owner->set_file(_own_file);
+	}
 	_function_listing.fresh = false;
 	const auto [entry, made] = _functions.try_emplace(name, std::move(fresh));
 	if (!made) {
@@ -1070,6 +1079,44 @@ bool shell_state::positional_at(size_t index, std::string_view& out) const {
 	return true;
 }
 
+namespace {
+
+enum class computed : uint8_t {
+	none, random, seconds, ostype, host, machtype, vendor, cputype, username, logname, status,
+	argc, oldpwd, epochseconds, epochrealtime, home
+};
+
+struct computed_row { std::string_view name; computed what; uint8_t shells; };
+constexpr uint8_t kZshHas = 1, kBashHas = 2;
+constexpr computed_row kComputedRows[] = {
+	{"RANDOM", computed::random, kZshHas | kBashHas}, {"SECONDS", computed::seconds, kZshHas | kBashHas},
+	{"OSTYPE", computed::ostype, kZshHas | kBashHas}, {"HOST", computed::host, kZshHas},
+	{"HOSTNAME", computed::host, kBashHas}, {"MACHTYPE", computed::machtype, kZshHas},
+	{"VENDOR", computed::vendor, kZshHas}, {"CPUTYPE", computed::cputype, kZshHas},
+	{"HOSTTYPE", computed::cputype, kBashHas}, {"USERNAME", computed::username, kZshHas},
+	{"LOGNAME", computed::logname, kZshHas}, {"status", computed::status, kZshHas},
+	{"ARGC", computed::argc, kZshHas}, {"OLDPWD", computed::oldpwd, kZshHas},
+	{"HOME", computed::home, kZshHas}, {"EPOCHSECONDS", computed::epochseconds, kBashHas},
+	{"EPOCHREALTIME", computed::epochrealtime, kBashHas},
+};
+constexpr name_filter kComputedNames = [] {
+	name_filter names;
+	for (const computed_row& r : kComputedRows)
+		names.add(r.name);
+	return names;
+}();
+
+// Which one `name` is under `shell`: dash has none of them.
+[[gnu::cold, gnu::noinline]] computed computed_named(std::string_view name, emulation shell) noexcept {
+	const uint8_t mine = shell == emulation::sh ? 0 : shell == emulation::bash ? kBashHas : kZshHas;
+	for (const computed_row& r : kComputedRows)
+		if (r.name == name)
+			return (r.shells & mine) != 0 ? r.what : computed::none;
+	return computed::none;
+}
+
+} // namespace
+
 bool shell_state::lookup(std::string_view name, std::string_view& value) const {
 	// THE LINE BEING EDITED, FIRST (#186), and only where there is a line editor.
 	// Before the table, because the console's answer is the whole answer: while a
@@ -1093,6 +1140,12 @@ bool shell_state::lookup(std::string_view name, std::string_view& value) const {
 		value = it->value;
 		return true;
 	}
+	return lookup_missing(name, value);
+}
+
+// lookup() for a name with no value of its own. Out of line, so that a hit has a
+// small frame to set up.
+bool shell_state::lookup_missing(std::string_view name, std::string_view& value) const {
 	// `LINENO` LAST, so an explicit assignment wins (#76). POSIX says the shell
 	// sets it, not that the shell owns it, and dash agrees: `LINENO=99; echo
 	// $LINENO` prints 99. Answering it before the map would make the variable
@@ -1120,43 +1173,14 @@ bool shell_state::lookup(std::string_view name, std::string_view& value) const {
 		                         static_cast<size_t>(end - _lineno_digits.data())};
 		return true;
 	}
-	if (name == "!" && like_zsh()) {
+	if (name.size() == 1) {
+		if (name[0] != '!' || !like_zsh())
+			return false;
 		value = "0";  // zsh's, before any job
 		return true;
 	}
-	return name.size() >= 4 && name.size() <= 13 && lookup_computed(name, value);
+	return kComputedNames.may_have(name) && lookup_computed(name, value);
 }
-
-namespace {
-
-enum class computed : uint8_t {
-	none, random, seconds, ostype, host, machtype, vendor, cputype, username, logname, status,
-	argc, oldpwd, epochseconds, epochrealtime, home
-};
-
-// Which one `name` is under `shell`: dash has none of them.
-computed computed_named(std::string_view name, emulation shell) noexcept {
-	struct row { std::string_view name; computed what; uint8_t shells; };
-	constexpr uint8_t zsh = 1, bash = 2;
-	static constexpr row rows[] = {
-		{"RANDOM", computed::random, zsh | bash}, {"SECONDS", computed::seconds, zsh | bash},
-		{"OSTYPE", computed::ostype, zsh | bash}, {"HOST", computed::host, zsh},
-		{"HOSTNAME", computed::host, bash}, {"MACHTYPE", computed::machtype, zsh},
-		{"VENDOR", computed::vendor, zsh}, {"CPUTYPE", computed::cputype, zsh},
-		{"HOSTTYPE", computed::cputype, bash}, {"USERNAME", computed::username, zsh},
-		{"LOGNAME", computed::logname, zsh}, {"status", computed::status, zsh},
-		{"ARGC", computed::argc, zsh}, {"OLDPWD", computed::oldpwd, zsh},
-		{"HOME", computed::home, zsh}, {"EPOCHSECONDS", computed::epochseconds, bash},
-		{"EPOCHREALTIME", computed::epochrealtime, bash},
-	};
-	const uint8_t mine = shell == emulation::sh ? 0 : shell == emulation::bash ? bash : zsh;
-	for (const row& r : rows)
-		if (r.name == name)
-			return (r.shells & mine) != 0 ? r.what : computed::none;
-	return computed::none;
-}
-
-} // namespace
 
 bool shell_state::lookup_computed(std::string_view name, std::string_view& value) const {
 	const computed what = computed_named(name, current_emulation().shell);
@@ -1436,7 +1460,15 @@ arith_value shell_state::read_value(std::string_view name, bool& is_set,
                                     std::string_view& expression) const {
 	std::string_view text;
 	is_set = lookup(name, text);
-	if (!is_set) [[unlikely]] {
+	return is_set ? number_of(text, expression) : read_array_value(name, is_set, expression);
+}
+
+// read_value for a name that is no scalar: an Array, or unset.
+arith_value shell_state::read_array_value(std::string_view name, bool& is_set,
+                                          std::string_view& expression) const {
+	std::string_view text;
+	is_set = false;
+	{
 		// Under ksharrays an Array reads as its first element here too (#345),
 		// an associative one as its key 0. In zsh's reading it is its elements,
 		// joined: a number when there is one of them.
@@ -1560,7 +1592,7 @@ int64_t shell_state::read_integer(std::string_view name, bool& is_set, bool& pla
 	is_set = lookup(name, text);
 	if (!is_set) [[unlikely]] {
 		std::string_view expression;
-		const arith_value v = read_value(name, is_set, expression);
+		const arith_value v = read_array_value(name, is_set, expression);
 		plain = !v.is_float && expression.empty();
 		return v.is_float ? 0 : v.i;
 	}
@@ -2085,9 +2117,10 @@ tl::vector<shell_state::variable_row> shell_state::variables() const {
 bool shell_state::unset(std::string_view name) {
 	if (name.size() == 10) [[unlikely]]
 		unset_statuses(name);
-	if (const computed what = computed_named(name, current_emulation().shell); what != computed::none)
-		[[unlikely]]
-		_computed.unset |= 1u << static_cast<unsigned>(what);
+	if (kComputedNames.may_have(name)) [[unlikely]]
+		if (const computed what = computed_named(name, current_emulation().shell);
+		    what != computed::none)
+			_computed.unset |= 1u << static_cast<unsigned>(what);
 	// POSIX: unsetting a readonly variable is an error. Checked before the OPTIND
 	// hook, so a refused `unset OPTIND` does not restart getopts as a side effect
 	// of failing.
@@ -2881,8 +2914,8 @@ template <bool Whole>
 				return answer_statuses(name, out);
 			if (name.size() == 1 && name[0] == '!' && like_zsh())
 				out.scalar = "0";  // zsh's, before any job
-			else if (name.size() < 4 || name.size() > 13 || !lookup_computed(name, out.scalar))
-				[[likely]] return false;
+			else if (!kComputedNames.may_have(name) || !lookup_computed(name, out.scalar)) [[likely]]
+				return false;
 			out.is_array = false;
 			out.is_hash = false;
 			return true;

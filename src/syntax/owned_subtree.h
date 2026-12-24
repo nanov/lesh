@@ -74,8 +74,8 @@ public:
 
 	// Where it was defined, an index the shell gives meaning to (shell_state's
 	// interned file names); 0 for nowhere.
-	[[nodiscard]] uint32_t file() const noexcept { return _file; }
-	void set_file(uint32_t file) noexcept { _file = file; }
+	[[nodiscard]] uint32_t file() const noexcept { return _tree.file(); }
+	void set_file(uint32_t file) noexcept { _tree.set_file(file); }
 
 	void retain() noexcept { ++_refs; }
 	// Deletes this object when the last reference goes.
@@ -96,7 +96,6 @@ private:
 	syntax::tree _tree;
 	node_index _root = no_node;
 	uint32_t _refs = 1;
-	uint32_t _file = 0;
 
 	static inline std::atomic<size_t> _live{0};
 };

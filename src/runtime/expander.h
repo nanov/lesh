@@ -84,14 +84,6 @@ struct parameter_value {
 // What the expander needs from shell state, as a port - so it does not depend on
 // the state's representation, which #12 has not designed yet, and so tests can
 // supply a fake.
-// How many associative arrays exist in the process (#365): a hash's storage
-// counts itself in and out. A subscript asks it before anything else, a load
-// and a branch, and asks its source whether the name is a hash only when it
-// is not zero - so a script with no hash pays no call. A process with
-// several shells shares it, which costs a shell with none a call, never a
-// wrong answer.
-inline std::atomic<uint32_t> g_hashes_alive{0};
-
 class parameter_source {
 public:
 	virtual ~parameter_source() = default;

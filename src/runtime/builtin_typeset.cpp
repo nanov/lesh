@@ -892,6 +892,32 @@ int declare_tie(shell_state& state, std::string_view who, char** argv, char** fi
 	return status;
 }
 
+// dash's `local x` keeps the outer value, and bash's leaves x unset. False when
+// x is an Array or cannot be local.
+[[gnu::cold, gnu::noinline]] bool bare_local(shell_state& state, std::string_view name) {
+	tl::small_string outer;
+	std::string_view now;
+	const bool set =
+		state.current_emulation().shell == emulation::sh && state.lookup(name, now);
+	if (set)
+		outer.assign(now);
+	if (state.is_array(name) || !state.make_local(name))
+		return false;
+	if (set)
+		(void)state.set(name, outer.view());
+	else
+		(void)state.unset(name);
+	return true;
+}
+
+[[gnu::cold, gnu::noinline]] bool live_seconds(shell_state& state, const typeset_opts& o,
+                                              std::string_view name) {
+	if (name != "SECONDS" || !state.is_computed(name))
+		return false;
+	state.set_seconds_digits(o.numeric_kind != 0 ? (o.precision != 0 ? o.precision : 10) : -1);
+	return true;
+}
+
 } // namespace
 
 builtin_result builtin_typeset(shell_state& state, char** argv) {
@@ -1015,6 +1041,10 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 
 	// THE DECLARATIONS, one operand at a time and in order.
 	const bool make_local = !o.global && state.scope_level() > 0;
+	// sh and bash have their own answer to a bare `local x`.
+	const emulation shell = state.current_emulation().shell;
+	const bool bare_differs =
+		(shell == emulation::sh || shell == emulation::bash) && make_local && !o.changes();
 	for (char** p = first; *p != nullptr; ++p) {
 		const auto index = static_cast<size_t>(p - argv);
 		const shell_state::declaration_operand* op = operand_for(index);
@@ -1132,8 +1162,7 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 		}
 
 		// `typeset -F SECONDS`: the live one, with decimals.
-		if (o.numeric && name == "SECONDS" && state.is_computed(name)) [[unlikely]] {
-			state.set_seconds_digits(o.numeric_kind != 0 ? (o.precision != 0 ? o.precision : 10) : -1);
+		if (o.numeric && live_seconds(state, o, name)) [[unlikely]] {
 			if (has_value)
 				std::ignore = state.set(name, op != nullptr ? op->values[0].view() : value);
 			continue;
@@ -1141,23 +1170,8 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 
 		bool created = false;
 		if (make_local) {
-			// dash's `local x` keeps the outer value, and bash's leaves x unset.
-			const emulation shell = state.current_emulation().shell;
-			if (!has_value && op == nullptr && !o.changes() &&
-			    (shell == emulation::sh || shell == emulation::bash)) [[unlikely]] {
-				tl::small_string outer;
-				std::string_view now;
-				const bool set = shell == emulation::sh && state.lookup(name, now);
-				if (set)
-					outer.assign(now);
-				if (!state.is_array(name) && state.make_local(name)) {
-					if (set)
-						(void)state.set(name, outer.view());
-					else
-						(void)state.unset(name);
-					continue;
-				}
-			}
+			if (bare_differs && !has_value && bare_local(state, name)) [[unlikely]]
+				continue;
 			created = state.make_local(name);
 		} else if (state.attributes(name) == 0 && !state.is_array(name)) {
 			std::string_view ignored;

@@ -845,12 +845,16 @@ public:
 		return _first_line;
 	}
 	void set_first_line(uint32_t line) noexcept { _first_line = line; }
+	// Where the text came from, an index the shell gives meaning to; 0 for
+	// nowhere.
+	[[nodiscard]] uint32_t file() const noexcept { return _file; }
+	void set_file(uint32_t file) noexcept { _file = file; }
 	// A `$( )` body starts on the line of the command it is in: two stores
 	// here, and the line is worked out the first time something asks. `outer`
 	// must outlive this tree or that question.
 	void set_outer(const tree* outer, uint32_t offset) noexcept {
 		_outer = outer;
-		_outer_offset = offset;
+		_first_line = outer == nullptr ? 1 : offset;
 	}
 
 	[[nodiscard]] size_t region_count() const noexcept { return _regions.size(); }
@@ -1104,9 +1108,8 @@ private:
 	uint32_t _region_end = 0;
 	void resolve_outer() const noexcept;
 
+	// With an `_outer`, the offset in it until somebody asks for the line.
 	mutable uint32_t _first_line = 1;
-	uint32_t _outer_offset = 0;
-	mutable const tree* _outer = nullptr;
 	node_index _root = no_node;
 	// Where the nodes the executor is answerable for end. All of them until
 	// seal_top_level() says otherwise, so a tree nobody sealed - a hand-built one,
@@ -1114,9 +1117,11 @@ private:
 	// did before #104.
 	uint32_t _top_level_node_end = 0xFFFFFFFFu;
 	uint64_t _serial;
+	mutable const tree* _outer = nullptr;
 	bool _incomplete = false;
 	bool _too_deep = false;
 	bool _process_subs = false;
+	uint32_t _file = 0;
 };
 
 // A redirect node's OPERATOR token: its first, or the one after an IO_NUMBER.

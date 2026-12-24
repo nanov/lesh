@@ -2702,7 +2702,7 @@ private:
 
 			// zsh keeps the word after redirections and assignments in command
 			// position: `>f for ...` is the loop redirected, and `A=b for` nothing.
-			if (_zsh_grammar && !seen_command_name && _scratch.size() > mark) [[unlikely]] {
+			if (!seen_command_name && _scratch.size() > mark && _zsh_grammar) [[unlikely]] {
 				bool assigned = false;
 				for (uint32_t i = mark; i < _scratch.size(); ++i)
 					assigned |= _tree[_scratch[i]].kind != node_kind::redirect &&

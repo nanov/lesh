@@ -829,17 +829,17 @@ bool is_test_unary(std::string_view op) {
 	// POSIX's unary primaries, plus `-G`, `-O` and `-k`, which dash also accepts.
 	// `-N` is deliberately absent: dash rejects it, and accepting it here would
 	// make `test -N f` differ from the reference for no standard's sake.
-	static constexpr std::string_view ops[] = {
-		"-b", "-c", "-d", "-e", "-f", "-g", "-h", "-k", "-L", "-n",
-		"-O", "-G", "-p", "-r", "-S", "-s", "-t", "-u", "-w", "-x", "-z",
-	};
 	if (op.size() != 2 || op[0] != '-')
 		return false;
-	for (const auto& candidate : ops)
-		if (candidate == op)
+	switch (op[1]) {
+		case 'b': case 'c': case 'd': case 'e': case 'f': case 'g': case 'h':
+		case 'k': case 'L': case 'n': case 'O': case 'G': case 'p': case 'r':
+		case 'S': case 's': case 't': case 'u': case 'w': case 'x': case 'z':
 			return true;
-	// zsh's and bash's: a variable, and a file modified since it was read.
-	return t_test_shell != nullptr && (op[1] == 'v' || op[1] == 'N');
+		// zsh's and bash's: a variable, and a file modified since it was read.
+		case 'v': case 'N': return t_test_shell != nullptr;
+		default: return false;
+	}
 }
 
 bool is_test_binary(std::string_view op) {
@@ -847,16 +847,14 @@ bool is_test_binary(std::string_view op) {
 	// reaches the builtin with them would otherwise get "unexpected operator" where
 	// the reference answers.
 	// zsh and bash read `==` as `=`.
-	if (op == "==")
-		return t_test_shell != nullptr;
-	static constexpr std::string_view ops[] = {
-		"=", "!=", "<", ">", "-eq", "-ne", "-lt", "-le", "-gt", "-ge",
-		"-nt", "-ot", "-ef",
-	};
-	for (const auto& candidate : ops)
-		if (candidate == op)
-			return true;
-	return false;
+	switch (op.size()) {
+		case 1: return op[0] == '=' || op[0] == '<' || op[0] == '>';
+		case 2: return op[1] == '=' && (op[0] == '!' || (op[0] == '=' && t_test_shell != nullptr));
+		case 3:
+			return op == "-eq" || op == "-ne" || op == "-lt" || op == "-le" || op == "-gt" ||
+			       op == "-ge" || op == "-nt" || op == "-ot" || op == "-ef";
+		default: return false;
+	}
 }
 
 // dash's `getn`: optional sign, decimal digits, blanks either side, and nothing
@@ -963,14 +961,13 @@ bool test_binary(const char* left, std::string_view op, const char* right,
                  bool newer_than_missing, test_failure& fail) {
 	const std::string_view a{left};
 	const std::string_view b{right};
-	if (op == "=" || op == "==")
-		return a == b;
-	if (op == "!=")
-		return a != b;
-	if (op == "<")
-		return a < b;
-	if (op == ">")
-		return a > b;
+	if (op.size() < 3) {
+		if (op == "=" || op == "==")
+			return a == b;
+		if (op == "!=")
+			return a != b;
+		return op == "<" ? a < b : a > b;
+	}
 	if (op == "-nt" || op == "-ot" || op == "-ef") {
 		struct stat first {};
 		struct stat second {};
@@ -3136,8 +3133,9 @@ private:
 };
 
 // zsh's `-kN`: the count is attached digits the option table cannot read, so
-// it is taken off the word first. 0 when no option word holds a `k`.
-size_t strip_character_count(char** argv, tl::small_string& kept, char*& word) {
+// it is taken off the word first. 0 when no option word holds a `k`. `timeout`:
+// some word may hold a `-t`.
+size_t strip_character_count(char** argv, tl::small_string& kept, char*& word, bool& timeout) {
 	for (size_t i = 1; argv[i] != nullptr && argv[i][0] == '-' && argv[i][1] != '\0'; ++i) {
 		const std::string_view w = argv[i];
 		if (w == "--")
@@ -3147,6 +3145,7 @@ size_t strip_character_count(char** argv, tl::small_string& kept, char*& word) {
 		size_t k = 1;
 		while (k < w.size() && w[k] != 'k' && w[k] != 'd' && w[k] != 'u' && w[k] != 't')
 			++k;
+		timeout |= k != w.size() && (w[k] == 't' || w[k] == 'k');
 		if (k == w.size() || w[k] != 'k') {
 			if (k + 1 == w.size() && argv[i + 1] != nullptr)
 				++i;
@@ -3193,9 +3192,11 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 	// `read first rest` work.
 	tl::small_string stripped;
 	char* stripped_word = nullptr;
-	const size_t character_count = strip_character_count(argv, stripped, stripped_word);
+	bool timeout_word = false;
+	const size_t character_count =
+		strip_character_count(argv, stripped, stripped_word, timeout_word);
 	const bool like_zsh = state.like_zsh();
-	char* const timeout_letter = like_zsh ? bare_read_timeout(argv) : nullptr;
+	char* const timeout_letter = like_zsh && timeout_word ? bare_read_timeout(argv) : nullptr;
 	const auto parsed = args::parse(kRead, argv);
 	if (timeout_letter != nullptr) [[unlikely]]
 		*timeout_letter = 't';
@@ -3271,8 +3272,10 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 	}
 	// zsh's and ksh's `name?prompt`: the prompt goes to a terminal's reader.
 	std::string_view first_name = argv[first] != nullptr ? argv[first] : "";
-	if (const size_t mark = like_zsh ? first_name.find('?') : std::string_view::npos;
-	    mark != std::string_view::npos) [[unlikely]] {
+	size_t mark = like_zsh ? 0 : first_name.size();
+	while (mark < first_name.size() && first_name[mark] != '?')
+		++mark;
+	if (mark != first_name.size()) [[unlikely]] {
 		if (::isatty(fd) != 0) {
 			std::fflush(stdout);
 			(void)::write(STDERR_FILENO, first_name.data() + mark + 1, first_name.size() - mark - 1);
