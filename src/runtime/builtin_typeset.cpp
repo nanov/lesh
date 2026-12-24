@@ -28,6 +28,7 @@
 #include "runtime/builtins.h"
 
 #include "runtime/diagnostic.h"
+#include "runtime/modifiers.h"
 #include "runtime/output_sink.h"
 #include "runtime/pattern.h"
 #include "runtime/shell_state.h"
@@ -511,8 +512,12 @@ void put_value(output_sink& out, const described& d, int style) {
 }
 
 // bash's double quotes for a `declare -p` value: `"`, `$`, a backquote and a
-// backslash escaped.
+// backslash escaped; or `$'...'` when a byte does not print.
 void put_bash_quoted(output_sink& out, std::string_view text) {
+	if (tl::string quoted; modifier::append_ansi_c_quoted(text, quoted)) {
+		out.put(quoted.view());
+		return;
+	}
 	out.put('"');
 	for (const char c : text) {
 		if (c == '"' || c == '$' || c == '`' || c == '\\')
@@ -537,9 +542,8 @@ void put_bash_key(output_sink& out, std::string_view key) {
 		put_bash_quoted(out, key);
 }
 
-// `declare -p` under basharrays (#365): bash's form, `declare -Ar h=([k]="v" )`.
-void put_bash_declaration(output_sink& out, const described& d) {
-	out.put("declare -");
+// The letters of a declaration in bash's order; false for none.
+bool put_bash_letters(output_sink& out, const described& d) {
 	bool any = false;
 	const auto letter = [&](char c) {
 		out.put(c);
@@ -559,7 +563,13 @@ void put_bash_declaration(output_sink& out, const described& d) {
 		letter('l');
 	if ((d.attrs & attr::attr_upper) != 0)
 		letter('u');
-	if (!any)
+	return any;
+}
+
+// `declare -p` under basharrays (#365): bash's form, `declare -Ar h=([k]="v" )`.
+void put_bash_declaration(output_sink& out, const described& d) {
+	out.put("declare -");
+	if (!put_bash_letters(out, d))
 		out.put('-');
 	out.put(' ');
 	out.put(d.name);
@@ -1021,7 +1031,8 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 			const std::string_view arg{*p};
 			const std::string_view name = arg.substr(0, arg.find('='));
 			const shell_state::variable_row* row = find_row(rows, name);
-			if (row != nullptr && (row->assigned || row->readonly || row->exported)) {
+			if (row != nullptr && (row->assigned || row->readonly || row->exported ||
+			                       state.current_emulation().shell == emulation::bash)) {
 				put_declaration(out, state, describe(state, *row), o.print_style);
 				continue;
 			}
@@ -1349,6 +1360,8 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 				status = 1;
 				continue;
 			}
+		} else if (bash && created && !o.array && !o.assoc) {
+			state.leave_unassigned(name);
 		}
 		if (o.readonly_on)
 			state.mark_readonly(name);
@@ -1935,5 +1948,26 @@ builtin_result builtin_unsetopt(shell_state& state, char** argv) {
 }
 
 void put_zsh_quoted(output_sink& out, std::string_view text) { put_quoted(out, text); }
+
+// What bash's `${x@a}` and `${a[@]@A}` read (#469); see parameter_source.
+bool shell_state::attribute_letters(std::string_view name, tl::string& out) const {
+	const auto rows = variables();
+	const variable_row* const row = find_row(rows, name);
+	if (row == nullptr)
+		return false;
+	output_sink sink{&out};
+	put_bash_letters(sink, describe(*this, *row));
+	return true;
+}
+
+void shell_state::declaration_of(std::string_view name, tl::string& out) const {
+	const auto rows = variables();
+	const variable_row* const row = find_row(rows, name);
+	if (row == nullptr)
+		return;
+	output_sink sink{&out};
+	put_bash_declaration(sink, describe(*this, *row));
+	out.pop_back();  // its newline
+}
 
 } // namespace lesh::runtime

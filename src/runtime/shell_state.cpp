@@ -2891,6 +2891,22 @@ size_t shell_state::array_length(std::string_view name) const {
 	return a.hash != nullptr ? a.hash->map.size() : a.ends.size();
 }
 
+void shell_state::names_starting(std::string_view prefix, tl::string& names) const {
+	tl::vector<std::string_view> found;
+	for (const variable_row& row : variables())
+		if (row.assigned && row.name.starts_with(prefix))
+			found.push_back(row.name);
+	for (const computed_row& r : kComputedRows)
+		if (std::string_view ignored; r.name.starts_with(prefix) && _vars.find(r.name) == nullptr &&
+		                              lookup_computed(r.name, ignored))
+			found.push_back(r.name);
+	std::sort(found.begin(), found.end());
+	for (const std::string_view name : found) {
+		names.append(name);
+		names.push_back(' ');
+	}
+}
+
 bool shell_state::expand_prompt(std::string_view text, bool full, lesh::tl::string& out) const {
 	runtime::expand_prompt(*this, text, full ? prompt_expansion::full : prompt_expansion::escapes,
 	                       out);

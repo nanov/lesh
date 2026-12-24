@@ -628,6 +628,145 @@ constexpr int kPromptPercent = zsh_opt::row("promptpercent");
 constexpr int kPromptBang = zsh_opt::row("promptbang");
 static_assert(kPromptSubst >= 0 && kPromptPercent >= 0 && kPromptBang >= 0);
 
+// bash's prompt escapes (#469), of a PS1 and of `${x@P}`. Decoded first; what
+// is left is expanded as if in double quotes when promptvars is on, so bytes
+// a directory's name brings are escaped against that. `\!` and `\#` are both
+// the history's number: lesh counts no commands apart from it.
+void decode_bash_prompt(const shell_state& state, std::string_view text, bool expands,
+                        tl::string& out) {
+	const auto literal = [&](std::string_view value) {
+		for (const char c : value) {
+			if (expands && (c == '$' || c == '`' || c == '\\' || c == '"'))
+				out.push_back('\\');
+			out.push_back(c);
+		}
+	};
+	const auto time = [&](std::string_view format) {
+		timespec now{};
+		::clock_gettime(CLOCK_REALTIME, &now);
+		const std::time_t seconds = now.tv_sec;
+		std::tm tm{};
+		::localtime_r(&seconds, &tm);
+		put_time(format, tm, now.tv_nsec, out);
+	};
+	const auto directory = [&](bool last_only) {
+		std::string_view pwd;
+		std::string_view home;
+		if (!state.lookup("PWD", pwd))
+			return;
+		(void)state.lookup("HOME", home);
+		const bool under = home.size() > 1 && under_directory(pwd, home);
+		if (last_only) {
+			if (under && pwd.size() == home.size())
+				out.push_back('~');
+			else
+				literal(pwd.size() > 1 ? pwd.substr(pwd.rfind('/') + 1) : pwd);
+			return;
+		}
+		if (under) {
+			out.push_back('~');
+			pwd.remove_prefix(home.size());
+		}
+		// PROMPT_DIRTRIM: that many components kept, after `...`.
+		std::int64_t keep = number_of(state, "PROMPT_DIRTRIM");
+		if (keep > 0) {
+			std::size_t at = pwd.size();
+			while (at > 0 && keep > 0)
+				if (pwd[--at] == '/')
+					--keep;
+			if (at > 0) {
+				out.append(under ? "/..." : "...");
+				pwd.remove_prefix(at);
+			}
+		}
+		literal(pwd);
+	};
+	const auto number = [&](std::uint64_t n) {
+		char digits[24];
+		std::snprintf(digits, sizeof digits, "%llu", static_cast<unsigned long long>(n));
+		out.append(digits);
+	};
+	for (std::size_t i = 0; i < text.size(); ++i) {
+		if (text[i] != '\\' || i + 1 >= text.size()) {
+			out.push_back(text[i]);
+			continue;
+		}
+		const char c = text[++i];
+		switch (c) {
+			case 'a': out.push_back('\a'); break;
+			case 'e': out.push_back('\x1b'); break;
+			case 'n': out.push_back('\n'); break;
+			case 'r': out.push_back('\r'); break;
+			case '\\': out.push_back('\\'); break;
+			case '[':
+			case ']': break;  // the editor finds the escape sequences itself
+			case '$':
+				if (::geteuid() == 0) {
+					out.push_back('#');
+					break;
+				}
+				if (expands)
+					out.push_back('\\');
+				out.push_back('$');
+				break;
+			case 'u':
+				if (const passwd* const user = ::getpwuid(::getuid());
+				    user != nullptr && user->pw_name != nullptr)
+					literal(user->pw_name);
+				break;
+			case 'h':
+			case 'H': {
+				char host[256] = "";
+				(void)::gethostname(host, sizeof host - 1);
+				const std::string_view name{host};
+				literal(c == 'h' ? name.substr(0, name.find('.')) : name);
+				break;
+			}
+			case 'l': {
+				const char* const tty = ::ttyname(0);
+				const std::string_view name = tty != nullptr ? tty : "tty";
+				out.append(name.substr(name.rfind('/') + 1));
+				break;
+			}
+			case 's': out.append("bash"); break;  // the shell the preset is
+			case 'v': out.append("5.3"); break;
+			case 'V': out.append("5.3.0"); break;
+			case 'w':
+			case 'W': directory(c == 'W'); break;
+			case 'j': number(state.live_jobs()); break;
+			case '!':
+			case '#': number(state.history_event()); break;
+			case 'd': time("%a %b %d"); break;
+			case 't': time("%H:%M:%S"); break;
+			case 'T': time("%I:%M:%S"); break;
+			case '@': time("%I:%M %p"); break;
+			case 'A': time("%H:%M"); break;
+			case 'D': {
+				const std::size_t end = text.find('}', i);
+				if (i + 1 >= text.size() || text[i + 1] != '{') {
+					out.append("\\D");
+					break;
+				}
+				const std::string_view format =
+					text.substr(i + 2, end == std::string_view::npos ? end : end - i - 2);
+				time(format.empty() ? "%H:%M:%S" : format);
+				i = end == std::string_view::npos ? text.size() : end;
+				break;
+			}
+			default: {
+				if (const digit_run octal = scan_digits(text.substr(i, 3), 8, 0777); octal.consumed == 3) {
+					if (const char byte = static_cast<char>(octal.value & 0xFF); byte != '\0')
+						out.push_back(byte);
+					i += 2;
+					break;
+				}
+				out.push_back('\\');
+				out.push_back(c);
+			}
+		}
+	}
+}
+
 } // namespace
 
 void render_prompt(std::string_view text, const prompt_facts& facts, prompt_flags flags,
@@ -639,6 +778,17 @@ void expand_prompt(const shell_state& state, std::string_view text, prompt_expan
                    tl::string& out) {
 	prompt_flags flags;
 	tl::string substituted;
+	if (how == prompt_expansion::full && state.current_emulation().shell == emulation::bash) {
+		const bool expands = state.zsh_option_on(static_cast<std::size_t>(kPromptSubst));
+		tl::string decoded;
+		decode_bash_prompt(state, text, expands, decoded);
+		if (expands && decoded.view().find_first_of("$`\\") != std::string_view::npos &&
+		    state.substitute_prompt(decoded.view(), substituted))
+			out.append(substituted.view());
+		else
+			out.append(decoded.view());
+		return;
+	}
 	if (how == prompt_expansion::full) {
 		flags.percent = state.zsh_option_on(static_cast<std::size_t>(kPromptPercent));
 		flags.bang = state.zsh_option_on(static_cast<std::size_t>(kPromptBang));

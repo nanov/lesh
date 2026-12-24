@@ -342,6 +342,14 @@ public:
 	// The element count, or zero for a name that is not an Array.
 	[[nodiscard]] size_t array_length(std::string_view name) const;
 	[[nodiscard]] bool lookup_value(std::string_view name, parameter_value& out) const override;
+	// bash's `declare -i x` (#469): the name has its attributes and no value.
+	void leave_unassigned(std::string_view name) {
+		if (const auto it = _vars.find(name); it != nullptr)
+			it->assigned = false;
+	}
+	[[nodiscard]] bool attribute_letters(std::string_view name, tl::string& out) const override;
+	void declaration_of(std::string_view name, tl::string& out) const override;
+	void names_starting(std::string_view prefix, tl::string& names) const override;
 	// `(%)` and `(%%)` (#370), through runtime/prompt_escapes.h.
 	[[nodiscard]] bool expand_prompt(std::string_view text, bool full,
 	                                 lesh::tl::string& out) const override;

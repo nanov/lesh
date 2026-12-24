@@ -256,8 +256,8 @@ pass	bash-specific	array:169	Retrieve index that is a command sub
 pass	zsh-specific	array:169	Retrieve index that is a command sub
 pass	bash-specific	array:174	Retrieve array indices with ${!a}
 FAIL	bash-specific	array:179	Retrieve sparse array indices with ${!a}
-FAIL	bash-specific	array:187	${!a[1]} is named ref in bash
-FAIL	bash-specific	array:196	${!a} on array
+pass	bash-specific	array:187	${!a[1]} is named ref in bash
+pass	bash-specific	array:196	${!a} on array
 pass	bash-specific	array:209	All elements unquoted
 pass	zsh-specific	array:209	All elements unquoted
 pass	zsh-specific	array:214	All elements quoted
@@ -372,7 +372,7 @@ pass	bash-specific	array-assoc:403	readonly associative array can't be modified
 pass	bash-specific	array-assoc:413	associative array and brace expansion
 pass	zsh-specific	array-assoc:413	associative array and brace expansion
 FAIL	bash-specific	array-assoc:484	nameref and assoc array
-FAIL	bash-specific	array-assoc:518	${!ref} and assoc array
+pass	bash-specific	array-assoc:518	${!ref} and assoc array
 FAIL	bash-specific	array-assoc:540	printf -v and assoc array
 FAIL	zsh-specific	array-assoc:540	printf -v and assoc array
 FAIL	bash-specific	array-assoc:592	Implicit increment of keys
@@ -467,7 +467,7 @@ FAIL	bash-specific	array-sparse:950	${a[@]-unset}, ${a[@]:-empty}, etc.
 pass	zsh-specific	array-sparse:950	${a[@]-unset}, ${a[@]:-empty}, etc.
 pass	bash-specific	array-sparse:972	${a-}
 pass	zsh-specific	array-sparse:972	${a-}
-FAIL	bash-specific	array-sparse:988	${!a[0]}
+pass	bash-specific	array-sparse:988	${!a[0]}
 FAIL	bash-specific	array-sparse:1004	${!a[@]}
 FAIL	bash-specific	array-sparse:1020	"${a[*]}"
 pass	zsh-specific	array-sparse:1020	"${a[*]}"
@@ -631,7 +631,7 @@ pass	zsh-specific	ble-features:240	[bash_unset] localvar-inherit from tempenv
 pass	zsh-specific	ble-features:322	[compat_array] ${arr} is ${arr[0]}
 pass	zsh-specific	ble-features:335	[compat_array] scalar write to arrays
 pass	bash-specific	ble-features:356	[compat_array] scalar write to associative arrays
-FAIL	bash-specific	ble-features:376	[compat_array] ${alpha@a}
+pass	bash-specific	ble-features:376	[compat_array] ${alpha@a}
 pass	zsh-specific	ble-idioms:4	recursive arith: one level
 pass	zsh-specific	ble-idioms:12	recursive arith: two levels
 pass	zsh-specific	ble-idioms:20	recursive arith: short circuit &&, ||
@@ -642,7 +642,7 @@ pass	zsh-specific	ble-idioms:80	recursive arith: recursion
 pass	zsh-specific	ble-idioms:89	recursive arith: array elements
 pass	common	ble-idioms:98	dynamic arith varname: assign
 pass	common	ble-idioms:113	dynamic arith varname: read
-FAIL	bash-specific	ble-idioms:151	is-array with ${var@a}
+pass	bash-specific	ble-idioms:151	is-array with ${var@a}
 FAIL	bash-specific	ble-idioms:175	Sparse array with big index
 pass	zsh-specific	ble-idioms:175	Sparse array with big index
 pass	bash-specific	ble-idioms:209	shift unshift reverse
@@ -1247,7 +1247,7 @@ FAIL	bash-specific	builtin-printf:38	printf -v %q
 FAIL	bash-specific	builtin-printf:60	printf -v a[1]
 pass	sh-specific	builtin-printf:76	printf -v syntax error
 pass	zsh-specific	builtin-printf:84	dynamic declare instead of %s
-FAIL	bash-specific	builtin-printf:95	dynamic declare instead of %q
+pass	bash-specific	builtin-printf:95	dynamic declare instead of %q
 FAIL	bash-specific	builtin-printf:115	printf -v dynamic scope
 pass	common	builtin-printf:156	printf with too few arguments
 pass	common	builtin-printf:162	printf with too many arguments
@@ -2305,9 +2305,9 @@ FAIL	bash-specific	nameref:604	@ in nameref isn't supported, unlike in ${!ref}
 FAIL	bash-specific	nameref:621	Unquoted assoc reference on RHS
 FAIL	bash-specific	nix-idioms:3	var ref to array 'preHooks[@]'
 FAIL	bash-specific	nix-idioms:56	Similar to above with set -u
-FAIL	bash-specific	nix-idioms:103	${!ref} to undefined string var is fatal, INCONSISTENT with array
+pass	bash-specific	nix-idioms:103	${!ref} to undefined string var is fatal, INCONSISTENT with array
 FAIL	bash-specific	nix-idioms:119	export with dynamic var name +=
-FAIL	bash-specific	nix-idioms:156	let idiom can be written in POSIX shell - eval ": \$(( ))"
+pass	bash-specific	nix-idioms:156	let idiom can be written in POSIX shell - eval ": \$(( ))"
 pass	bash-specific	nocasematch-match:6	[[ equality matching
 pass	bash-specific	nocasematch-match:19	[[ regex matching
 pass	bash-specific	nocasematch-match:32	[ matching
@@ -2443,37 +2443,37 @@ pass	zsh-specific	process-sub:58	$(<file) idiom with process sub
 pass	zsh-specific	process-sub:187	process sub in background &
 FAIL	bash-specific	prompt:4	sh -i
 pass	sh-specific	prompt:4	sh -i
-FAIL	bash-specific	prompt:15	\[\] are non-printing
-FAIL	bash-specific	prompt:22	literal escapes
-FAIL	bash-specific	prompt:27	special case for $
-FAIL	bash-specific	prompt:48	PS1 evaluation order
-FAIL	bash-specific	prompt:57	PS1 evaluation order 2
-FAIL	bash-specific	prompt:69	\1004
-FAIL	bash-specific	prompt:76	\001 octal literals are supported
-FAIL	bash-specific	prompt:83	\555 is beyond max octal byte of \377 and wrapped to m
-FAIL	bash-specific	prompt:90	\x55 hex literals not supported
-FAIL	bash-specific	prompt:97	Single backslash
-FAIL	bash-specific	prompt:104	Escaped backslash
-FAIL	bash-specific	prompt:111	\0001 octal literals are not supported
-FAIL	bash-specific	prompt:118	\u0001 unicode literals not supported
-FAIL	bash-specific	prompt:127	constant string
-FAIL	bash-specific	prompt:134	hostname
-FAIL	bash-specific	prompt:150	username
-FAIL	bash-specific	prompt:159	current working dir
-FAIL	bash-specific	prompt:167	\W is basename of working dir
-FAIL	bash-specific	prompt:175	\t for 24h time (HH:MM:SS)
-FAIL	bash-specific	prompt:184	\T for 12h time (HH:MM:SS)
-FAIL	bash-specific	prompt:193	\@ for 12h time (HH:MM AM/PM)
-FAIL	bash-specific	prompt:202	\A for 24h time (HH:MM)
-FAIL	bash-specific	prompt:210	\d for date
-FAIL	bash-specific	prompt:219	\D{%H:%M} for strftime
-FAIL	bash-specific	prompt:233	\D{} for locale specific strftime
-FAIL	bash-specific	prompt:245	\s for shell, \v for major.minor version, and \V for full version
+pass	bash-specific	prompt:15	\[\] are non-printing
+pass	bash-specific	prompt:22	literal escapes
+pass	bash-specific	prompt:27	special case for $
+pass	bash-specific	prompt:48	PS1 evaluation order
+pass	bash-specific	prompt:57	PS1 evaluation order 2
+pass	bash-specific	prompt:69	\1004
+pass	bash-specific	prompt:76	\001 octal literals are supported
+pass	bash-specific	prompt:83	\555 is beyond max octal byte of \377 and wrapped to m
+pass	bash-specific	prompt:90	\x55 hex literals not supported
+pass	bash-specific	prompt:97	Single backslash
+pass	bash-specific	prompt:104	Escaped backslash
+pass	bash-specific	prompt:111	\0001 octal literals are not supported
+pass	bash-specific	prompt:118	\u0001 unicode literals not supported
+pass	bash-specific	prompt:127	constant string
+pass	bash-specific	prompt:134	hostname
+pass	bash-specific	prompt:150	username
+pass	bash-specific	prompt:159	current working dir
+pass	bash-specific	prompt:167	\W is basename of working dir
+pass	bash-specific	prompt:175	\t for 24h time (HH:MM:SS)
+pass	bash-specific	prompt:184	\T for 12h time (HH:MM:SS)
+pass	bash-specific	prompt:193	\@ for 12h time (HH:MM AM/PM)
+pass	bash-specific	prompt:202	\A for 24h time (HH:MM)
+pass	bash-specific	prompt:210	\d for date
+pass	bash-specific	prompt:219	\D{%H:%M} for strftime
+pass	bash-specific	prompt:233	\D{} for locale specific strftime
+pass	bash-specific	prompt:245	\s for shell, \v for major.minor version, and \V for full version
 FAIL	bash-specific	prompt:265	\j for number of jobs
-FAIL	bash-specific	prompt:285	\l for TTY device basename
+pass	bash-specific	prompt:285	\l for TTY device basename
 FAIL	bash-specific	prompt:301	\! for history number
 FAIL	bash-specific	prompt:315	\# for command number
-FAIL	bash-specific	prompt:325	@P with array
+pass	bash-specific	prompt:325	@P with array
 FAIL	bash-specific	prompt:341	default PS1
 pass	common	quote:4	Unquoted words
 pass	common	quote:8	Single-quoted
@@ -2675,7 +2675,7 @@ pass	zsh-specific	serialize:111	printf %q invalid unicode
 FAIL	bash-specific	serialize:159	set
 FAIL	sh-specific	serialize:159	set
 FAIL	bash-specific	serialize:174	declare
-FAIL	bash-specific	serialize:193	${var@Q}
+pass	bash-specific	serialize:193	${var@Q}
 pass	zsh-specific	serialize:213	xtrace
 pass	common	sh-func:4	Locals don't leak
 pass	common	sh-func:12	Globals leak
@@ -2882,7 +2882,7 @@ pass	zsh-specific	tilde:123	tilde expansion an assignment keyword
 FAIL	bash-specific	tilde:137	x=${undef-~:~}
 pass	sh-specific	tilde:137	x=${undef-~:~}
 pass	common	tilde:172	temp assignment x=~ env
-FAIL	bash-specific	toysh:6	@Q
+pass	bash-specific	toysh:6	@Q
 pass	bash-specific	toysh:24	extglob $IFS 1
 pass	bash-specific	toysh:48	extglob $IFS 2
 pass	bash-specific	toysh:59	char class / extglob
@@ -2960,25 +2960,25 @@ pass	bash-specific	var-op-bash:30	Case folding - Unicode characters
 pass	bash-specific	var-op-bash:118	Case folding that depends on locale (not enabled, requires Turkish locale)
 pass	bash-specific	var-op-bash:141	Lower Case with constant string (VERY WEIRD)
 pass	bash-specific	var-op-bash:150	Lower Case glob
-FAIL	bash-specific	var-op-bash:163	${x@u} U L - upper / lower case (bash 5.1 feature)
-FAIL	bash-specific	var-op-bash:182	${x@Q}
-FAIL	bash-specific	var-op-bash:190	${array@Q} and ${array[@]@Q}
-FAIL	bash-specific	var-op-bash:206	${!prefix@} ${!prefix*} yields sorted array of var names
-FAIL	bash-specific	var-op-bash:237	${!prefix@} matches var name (regression)
-FAIL	bash-specific	var-op-bash:247	${var@a} for attributes
-FAIL	bash-specific	var-op-bash:264	${var@a} error conditions
-FAIL	bash-specific	var-op-bash:270	undef and @P @Q @a
-FAIL	bash-specific	var-op-bash:287	argv array and @P @Q @a
-FAIL	bash-specific	var-op-bash:303	assoc array and @P @Q @a
-FAIL	bash-specific	var-op-bash:324	${!var[@]@X}
+pass	bash-specific	var-op-bash:163	${x@u} U L - upper / lower case (bash 5.1 feature)
+pass	bash-specific	var-op-bash:182	${x@Q}
+pass	bash-specific	var-op-bash:190	${array@Q} and ${array[@]@Q}
+pass	bash-specific	var-op-bash:206	${!prefix@} ${!prefix*} yields sorted array of var names
+pass	bash-specific	var-op-bash:237	${!prefix@} matches var name (regression)
+pass	bash-specific	var-op-bash:247	${var@a} for attributes
+pass	bash-specific	var-op-bash:264	${var@a} error conditions
+pass	bash-specific	var-op-bash:270	undef and @P @Q @a
+pass	bash-specific	var-op-bash:287	argv array and @P @Q @a
+pass	bash-specific	var-op-bash:303	assoc array and @P @Q @a
+pass	bash-specific	var-op-bash:324	${!var[@]@X}
 pass	bash-specific	var-op-bash:341	${#var@X} is a parse error
-FAIL	bash-specific	var-op-bash:381	undef vs. empty string in var ops
+pass	bash-specific	var-op-bash:381	undef vs. empty string in var ops
 pass	bash-specific	var-op-bash:410	-o nounset with var ops
-FAIL	bash-specific	var-op-bash:424	${a[0]@a} and ${a@a}
-FAIL	bash-specific	var-op-bash:436	${!r@a} with r='a[0]' (attribute for indirect expansion of an array element)
+pass	bash-specific	var-op-bash:424	${a[0]@a} and ${a@a}
+pass	bash-specific	var-op-bash:436	${!r@a} with r='a[0]' (attribute for indirect expansion of an array element)
 FAIL	bash-specific	var-op-bash:458	Array expansion with nullary var op @Q
 FAIL	bash-specific	var-op-bash:488	Array expansion with nullary var op @P
-FAIL	bash-specific	var-op-bash:518	Array expansion with nullary var op @a
+pass	bash-specific	var-op-bash:518	Array expansion with nullary var op @a
 pass	common	var-op-len:7	String length
 pass	zsh-specific	var-op-len:12	Unicode string length (UTF-8)
 pass	zsh-specific	var-op-len:19	Unicode string length (spec/testdata/utf8-chars.txt)
@@ -3100,7 +3100,7 @@ pass	zsh-specific	var-op-test:133	"${array[@]} with set -u (bash is outlier)
 pass	zsh-specific	var-op-test:165	"${undefined[@]+foo}" and "${undefined[@]:+foo}", with set -u
 FAIL	bash-specific	var-op-test:181	"${a[@]+foo}" and "${a[@]:+foo}" - operators are equivalent on arrays?
 pass	zsh-specific	var-op-test:181	"${a[@]+foo}" and "${a[@]:+foo}" - operators are equivalent on arrays?
-FAIL	bash-specific	var-op-test:263	Nix idiom ${!hooksSlice+"${!hooksSlice}"} - was workaround for obsolete bash 4.3 bug
+pass	bash-specific	var-op-test:263	Nix idiom ${!hooksSlice+"${!hooksSlice}"} - was workaround for obsolete bash 4.3 bug
 pass	common	var-op-test:304	${v-foo} and ${v:-foo} when set -u
 FAIL	bash-specific	var-op-test:319	array and - and +
 FAIL	bash-specific	var-op-test:396	$@ (empty) and - and +
@@ -3128,35 +3128,35 @@ pass	bash-specific	var-op-test:629	op-test for ${a} and ${a[0]}
 pass	zsh-specific	var-op-test:629	op-test for ${a} and ${a[0]}
 FAIL	bash-specific	var-op-test:674	op-test for ${a[@]} and ${a[*]}
 pass	zsh-specific	var-op-test:674	op-test for ${a[@]} and ${a[*]}
-FAIL	bash-specific	var-op-test:734	op-test for ${!array} with array="a" and array="a[0]"
+pass	bash-specific	var-op-test:734	op-test for ${!array} with array="a" and array="a[0]"
 pass	zsh-specific	var-op-test:813	op-test for unquoted ${a[*]:-empty} with IFS=
-FAIL	bash-specific	var-ref:11	var ref ${!a}
-FAIL	bash-specific	var-ref:17	${!ref-default}
+pass	bash-specific	var-ref:11	var ref ${!a}
+pass	bash-specific	var-ref:17	${!ref-default}
 pass	bash-specific	var-ref:33	${!undef:-}
 pass	bash-specific	var-ref:98	${!a[@]-'default'} is legal but fails with more than one element
-FAIL	bash-specific	var-ref:129	var ref to $@ with @
-FAIL	bash-specific	var-ref:137	var ref to $1 and $2 with 1 and 2
-FAIL	bash-specific	var-ref:149	var ref: 1, @, *
-FAIL	bash-specific	var-ref:161	var ref to special var BASH_SOURCE
+pass	bash-specific	var-ref:129	var ref to $@ with @
+pass	bash-specific	var-ref:137	var ref to $1 and $2 with 1 and 2
+pass	bash-specific	var-ref:149	var ref: 1, @, *
+pass	bash-specific	var-ref:161	var ref to special var BASH_SOURCE
 FAIL	bash-specific	var-ref:168	var ref to $? with '?'
-FAIL	bash-specific	var-ref:181	Var ref, then assignment with ${ := }
-FAIL	bash-specific	var-ref:191	Var ref, then error with ${ ? }
+pass	bash-specific	var-ref:181	Var ref, then assignment with ${ := }
+pass	bash-specific	var-ref:191	Var ref, then error with ${ ? }
 FAIL	bash-specific	var-ref:200	Indirect expansion, THEN suffix operators
-FAIL	bash-specific	var-ref:262	var ref OF array var -- silent a[0] decay
-FAIL	bash-specific	var-ref:275	array ref
-FAIL	bash-specific	var-ref:298	var ref TO array var
-FAIL	bash-specific	var-ref:314	var ref TO array var, with subscripts
-FAIL	bash-specific	var-ref:333	var ref TO assoc array a[key]
+pass	bash-specific	var-ref:262	var ref OF array var -- silent a[0] decay
+pass	bash-specific	var-ref:275	array ref
+pass	bash-specific	var-ref:298	var ref TO array var
+pass	bash-specific	var-ref:314	var ref TO array var, with subscripts
+pass	bash-specific	var-ref:333	var ref TO assoc array a[key]
 pass	bash-specific	var-ref:409	Bizarre tilde expansion in array index
 pass	bash-specific	var-ref:423	Indirect expansion TO fancy expansion features bash disallows
 pass	bash-specific	var-ref:458	Bad var ref
 pass	bash-specific	var-ref:467	Bad var ref 2
-FAIL	bash-specific	var-ref:475	${!OPTIND} (used by bash completion
-FAIL	bash-specific	var-ref:491	var ref doesn't need cycle detection
-FAIL	bash-specific	var-ref:536	${!array_ref:-set} and ${!array_ref:=assign}
-FAIL	bash-specific	var-ref:566	Array indirect expansion with suffix operators
-FAIL	bash-specific	var-ref:637	Array indirect expansion with replacements
-FAIL	bash-specific	var-ref:692	Array indirect expansion with @? conversion
+pass	bash-specific	var-ref:475	${!OPTIND} (used by bash completion
+pass	bash-specific	var-ref:491	var ref doesn't need cycle detection
+pass	bash-specific	var-ref:536	${!array_ref:-set} and ${!array_ref:=assign}
+pass	bash-specific	var-ref:566	Array indirect expansion with suffix operators
+pass	bash-specific	var-ref:637	Array indirect expansion with replacements
+pass	bash-specific	var-ref:692	Array indirect expansion with @? conversion
 pass	bash-specific	var-sub:8	Bad var sub
 pass	sh-specific	var-sub:8	Bad var sub
 pass	common	var-sub:14	Braced block inside ${}
@@ -3367,7 +3367,7 @@ FAIL	bash-specific	word-split:765	IFS=x and '' and $@ (#3)
 FAIL	sh-specific	word-split:765	IFS=x and '' and $@ (#3)
 pass	zsh-specific	word-split:765	IFS=x and '' and $@ (#3)
 pass	sh-specific	word-split:813	""$A"" - empty string on both sides - derived from spec/toysh-posix #15
-FAIL	bash-specific	word-split:866	Regression: "${!v*}"x should not be split
+pass	bash-specific	word-split:866	Regression: "${!v*}"x should not be split
 FAIL	sh-specific	word-split:881	Regression: ${!v} should be split
 pass	zsh-specific	word-split:881	Regression: ${!v} should be split
 pass	sh-specific	word-split:892	Regression: "${v:-AxBxC}"x should not be split

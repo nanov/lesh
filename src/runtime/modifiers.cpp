@@ -291,4 +291,59 @@ bool substitute(std::string_view value, std::string_view left, std::string_view 
 	return true;
 }
 
+namespace {
+
+// The bytes of the character at `i` that prints, 0 for a byte that does not: a
+// control, or part of no UTF-8 character.
+size_t printed_at(std::string_view text, size_t i) noexcept {
+	const auto lead = static_cast<unsigned char>(text[i]);
+	if (lead < 0x80)
+		return lead >= 0x20 && lead != 0x7f ? 1 : 0;
+	const size_t want = lead >= 0xF0 && lead < 0xF5 ? 4 : lead >= 0xE0 && lead < 0xF0 ? 3
+	                    : lead >= 0xC2 && lead < 0xE0 ? 2 : 0;
+	if (want == 0 || i + want > text.size())
+		return 0;
+	for (size_t k = 1; k < want; ++k)
+		if ((static_cast<unsigned char>(text[i + k]) & 0xC0) != 0x80)
+			return 0;
+	return lead == 0xC2 && static_cast<unsigned char>(text[i + 1]) < 0xA0 ? 0 : want;
+}
+
+} // namespace
+
+bool append_ansi_c_quoted(std::string_view text, tl::string& out) {
+	size_t at = 0;
+	while (at < text.size()) {
+		const size_t length = printed_at(text, at);
+		if (length == 0)
+			break;
+		at += length;
+	}
+	if (at == text.size())
+		return false;
+	out += "$'";
+	for (size_t i = 0; i < text.size();) {
+		if (const size_t length = printed_at(text, i); length != 0) {
+			if (text[i] == '\'' || text[i] == '\\')
+				out += '\\';
+			out += text.substr(i, length);
+			i += length;
+			continue;
+		}
+		const auto byte = static_cast<unsigned char>(text[i++]);
+		out += '\\';
+		if (byte >= 7 && byte <= 13) {
+			out += "abtnvfr"[byte - 7];
+		} else if (byte == 27) {
+			out += 'E';
+		} else {
+			out += static_cast<char>('0' + (byte >> 6));
+			out += static_cast<char>('0' + ((byte >> 3) & 7));
+			out += static_cast<char>('0' + (byte & 7));
+		}
+	}
+	out += '\'';
+	return true;
+}
+
 } // namespace lesh::runtime::modifier

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "leshtl/arena_array.h"
+#include "leshtl/string.h"
 
 #include <cstdint>
 #include <string_view>
@@ -36,6 +37,9 @@ void change_case(std::string_view text, bool upper, tl::arena_array<char>& out) 
 // `:q`: quoted with backslashes so the shell reads it back as itself, and a
 // byte that is not printable as `$'\NNN'` (quotestring's QT_BACKSLASH).
 void quote(std::string_view text, tl::arena_array<char>& out) noexcept;
+// bash's `$'...'` for a value that holds a byte that does not print, for `@Q`
+// and `declare -p` (#469). False, and `out` untouched, when every byte prints.
+[[nodiscard]] bool append_ansi_c_quoted(std::string_view text, tl::string& out);
 // `:Q`: one level of quoting removed - backslashes, '...', "..." and $'...'.
 void unquote(std::string_view text, tl::arena_array<char>& out) noexcept;
 // `:a`: `path` made absolute against `pwd`, and `.` and `..` resolved without

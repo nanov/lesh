@@ -3,6 +3,7 @@
 #include "substrate/numeric.h"
 
 #include "runtime/diagnostic.h"
+#include "runtime/modifiers.h"
 #include "runtime/arithmetic.h"
 #include "runtime/glob.h"
 #include "runtime/pattern.h"
@@ -545,7 +546,12 @@ parsed_parameter parse_parameter(std::string_view body) noexcept {
 		case '=': out.op = param_op::assign_default; break;
 		case '?': out.op = param_op::error_if_unset; break;
 		case '+': out.op = param_op::use_alternate; break;
-		case '#': out.op = doubled ? param_op::trim_prefix_long : param_op::trim_prefix_short; break;
+		case '#':
+			if (body.size() == 2 && body[0] == '!') [[unlikely]] {
+				out.op = param_op::invalid;  // bash's last argument; see expand_unnamed
+				return out;
+			}
+			out.op = doubled ? param_op::trim_prefix_long : param_op::trim_prefix_short; break;
 		case '%': out.op = doubled ? param_op::trim_suffix_long : param_op::trim_suffix_short; break;
 		case '^': case ',': case '~':
 			// bash's case modification (#429), `argument` the pattern each
@@ -2357,6 +2363,15 @@ expander::array_step expander::expand_array_parameter(
 		step.name = std::string_view(name.data(), name.size() + subscripts.size());
 
 	if (!sel.is_array) {
+		if (!sel.found && ctx.double_quoted && ctx.fields && subscripts == "[@]" &&
+		    _options.on(zsh_opt::opt::basharrays) &&
+		    op != param_op::length && op != param_op::use_default &&
+		    op != param_op::assign_default && op != param_op::error_if_unset) [[unlikely]] {
+			// bash's `"${a[@]}"` with no `a` is no field, as with an empty one.
+			_saw_empty_at = true;
+			step.handled = step.no_content = true;
+			return step;
+		}
 		step.found = sel.found;
 		step.value = sel.scalar;
 		// An element without shwordsplit, substituted unquoted: one field, or
@@ -2436,6 +2451,13 @@ expander::array_step expander::expand_array_parameter(
 			_fatal_error = true;
 		}
 		step.no_content = nothing;
+		return step;
+	}
+	// bash: an Array with no element is unset to `-`, `+`, `=` and `?` (#469).
+	if (!colon && sel.first >= sel.last && _options.on(zsh_opt::opt::basharrays)) {
+		step.handled = step.no_content = op == param_op::use_alternate && sel.as_fields &&
+		                                 ctx.double_quoted && ctx.fields;
+		_saw_empty_at = _saw_empty_at || step.no_content;
 		return step;
 	}
 	// What the colon forms make of an Array: absent when its elements join to
@@ -3476,6 +3498,15 @@ bool expander::expand_unnamed(std::string_view pbody, expand_context ctx,
 		if (switched != expansion_status::ok)
 			status = switched;
 		no_content = true;
+		return true;
+	}
+	if (_options.on(zsh_opt::opt::basharrays)) {
+		if (pbody.size() > 1 && pbody[0] == '!')
+			return expand_indirect(pbody.substr(1), ctx, out, status, no_content);
+		if (expand_transformed(pbody, ctx, out, status, no_content))
+			return true;
+	} else if (pbody == "!#") {
+		status = expand_rebuilt({}, "!", {}, ctx, out);  // `$!` with nothing trimmed
 		return true;
 	}
 	// bash's `${!a[@]}` and `${!a[*]}` (#348), under ksharrays - ksh's array
@@ -6188,6 +6219,322 @@ std::string_view expander::case_changed(std::string_view value, std::string_view
 		views[i] = case_changed(copy[i], spelling, pat);
 	nothing = !emit_elements(pack_views(views, n), 0, n, sel.as_fields, ctx, out);
 	return expansion_status::ok;
+}
+
+namespace {
+
+// bash 5.3's `@Q`: single quotes, or `$'...'` when a byte does not print.
+void quote_as_bash(std::string_view w, tl::arena_array<char>& out) {
+	tl::string built;
+	if (!modifier::append_ansi_c_quoted(w, built)) {
+		quote_single(w, out);
+		return;
+	}
+	copy_bytes(out.extend(built.size()), built.data(), built.size());
+}
+
+} // namespace
+
+// One value through bash's `@` operator, for the letters that read a value.
+std::string_view expander::transformed(char letter, std::string_view value) noexcept {
+	switch (letter) {
+		case 'U': return case_changed(value, "^^", {});
+		case 'u': return case_changed(value, "^", {});
+		case 'L': return case_changed(value, ",,", {});
+		case 'P': {
+			tl::string expanded;
+			if (!_params.expand_prompt(value, true, expanded))
+				return value;
+			return pin(expanded.view());
+		}
+		case 'E': {
+			tl::arena_array<char> built{_pool, value.size() + 8};
+			for (size_t i = 0; i < value.size();) {
+				const syntax::ansi_c_step step = syntax::decode_ansi_c_escape(value, i);
+				if (step.truncates)
+					break;
+				for (uint8_t k = 0; k < step.count; ++k)
+					built.push(static_cast<char>(step.bytes[k]));
+				i += step.consumed;
+			}
+			return pin(std::string_view{built.data(), built.size()});
+		}
+		default: {
+			tl::arena_array<char> built{_pool, value.size() + 8};
+			quote_as_bash(value, built);
+			return pin(std::string_view{built.data(), built.size()});
+		}
+	}
+}
+
+// bash's `${name@Q}` and its other letters (#469), on a parameter, an element
+// or a whole Array:
+//   Q quotes, E decodes `$'...'` escapes, P expands as a prompt, U u L change
+//   case, a gives the attribute letters, A the declaration, K and k an Array's
+//   indices with its elements - one word with the elements quoted, or a word
+//   for each.
+bool expander::expand_transformed(std::string_view pbody, expand_context ctx,
+                                  tl::arena_array<std::string_view>& out, expansion_status& status,
+                                  bool& no_content) noexcept {
+	const size_t n = pbody.empty() ? 0 : parameter_name_length(pbody);
+	if (n == 0)
+		return false;
+	const std::string_view name = pbody.substr(0, n);
+	size_t at = n;
+	if (at < pbody.size() && pbody[at] == '[') {
+		at = subscript_run(pbody, at, false);
+		if (at == std::string_view::npos || !is_assignable_name(name))
+			return false;
+	}
+	if (at + 2 != pbody.size() || pbody[at] != '@')
+		return false;
+	const char letter = pbody[at + 1];
+	if (std::string_view{"QEPAaKkUuL"}.find(letter) == std::string_view::npos) {
+		_zsh_exit = true;  // and an unknown one ends the script
+		return false;
+	}
+	const std::string_view subscripts = pbody.substr(n, at - n);
+	const bool arguments = name == "@" || name == "*";
+	const bool variable = is_assignable_name(name);
+
+	word_list words{_pool, 8};
+	bool whole = arguments;
+	bool as_fields = name == "@";
+	bool found = true;
+	const parameter_value* listed = nullptr;
+	parameter_value v;
+	if (arguments) {
+		for (size_t i = 1; i <= _params.positional_count(); ++i)
+			if (std::string_view arg; _params.positional_at(i, arg))
+				words.push(pin(arg));
+	} else if (subscripts == "[@]" || subscripts == "[*]") {
+		whole = true;
+		as_fields = subscripts == "[@]";
+		found = _params.lookup_value(name, v);
+		if (found && v.is_array) {
+			listed = &v;
+			for (uint32_t i = 0; i < v.elements.count; ++i)
+				words.push(v.elements[i]);
+		} else if (found) {
+			words.push(v.scalar);
+		}
+	} else {
+		selection sel;
+		if (variable && (!subscripts.empty() ||
+		                 (_params.lookup_value(name, v) && v.is_array))) {
+			const expansion_status selected =
+				select_subscripts(name, subscripts.empty() ? "[0]" : subscripts, false, sel);
+			if (selected != expansion_status::ok) {
+				status = selected;
+				return true;
+			}
+			found = sel.found;
+			words.push(sel.scalar);
+		} else {
+			std::string_view value;
+			bool is_array = false;
+			found = lookup_parameter(name, value, is_array);
+			words.push(value);
+		}
+	}
+
+	tl::string text;
+	if (letter == 'a' || letter == 'A') {
+		const bool declared = variable && _params.attribute_letters(name, text);
+		if (!found && !declared && !whole && report_unset(name)) {
+			status = expansion_status::parameter_unset;
+			return true;
+		}
+		if (letter == 'a') {
+			if (!whole || words.size() == 0) {
+				words.truncate(0);
+				if (!whole || declared)
+					words.push(pin(text.view()));
+			} else {
+				const std::string_view letters = pin(text.view());
+				for (std::string_view& w : words)
+					w = letters;
+			}
+		} else if (whole) {
+			text.clear();
+			if (arguments && words.size() != 0) {
+				text.append("set --");
+				for (const std::string_view w : words) {
+					text.push_back(' ');
+					text.append(transformed('Q', w));
+				}
+			} else if (declared) {
+				_params.declaration_of(name, text);
+			}
+			const bool any = !text.empty();
+			words.truncate(0);
+			if (any)
+				words.push(pin(text.view()));
+		} else {
+			const std::string_view letters = pin(text.view());
+			text.clear();
+			if (declared && (found || !letters.empty())) {
+				if (!letters.empty()) {
+					text.append("declare -");
+					text.append(letters);
+					text.push_back(' ');
+				}
+				text.append(name);
+				if (found) {
+					text.push_back('=');
+					text.append(transformed('Q', words[0]));
+				}
+			}
+			words[0] = pin(text.view());
+		}
+	} else {
+		if (!found && !whole) {
+			if (report_unset(name)) {
+				status = expansion_status::parameter_unset;
+				return true;
+			}
+			words[0] = {};
+		} else if (listed != nullptr && (letter == 'K' || letter == 'k')) {
+			const bool hash = listed->is_hash;
+			const array_view keys = hash ? keys_of(name, *listed) : array_view{};
+			word_list pairs{_pool, words.size() * 2 + 1};
+			for (uint32_t i = 0; i < words.size(); ++i) {
+				char digits[12];
+				const int written = std::snprintf(digits, sizeof digits, "%u", i);
+				pairs.push(hash ? keys[i] : pin({digits, static_cast<size_t>(written)}));
+				pairs.push(words[i]);
+			}
+			words.truncate(0);
+			if (letter == 'k') {
+				for (const std::string_view w : pairs)
+					words.push(w);
+			} else if (pairs.size() != 0) {
+				// `0 "a" 1 "b c"`, and a hash's ends in a space.
+				for (size_t i = 0; i < pairs.size(); i += 2) {
+					if (i != 0 && !hash)
+						text.push_back(' ');
+					text.append(pairs[i]);
+					text.append(" \"");
+					for (const char c : pairs[i + 1]) {
+						if (c == '"' || c == '$' || c == '`' || c == '\\')
+							text.push_back('\\');
+						text.push_back(c);
+					}
+					text.push_back('"');
+					if (hash)
+						text.push_back(' ');
+				}
+				words.push(pin(text.view()));
+			}
+		} else {
+			for (std::string_view& w : words)
+				w = transformed(letter, w);
+		}
+	}
+
+	if (whole) {
+		no_content = !emit_elements(pack_views(words.data(), words.size()), 0,
+		                            static_cast<uint32_t>(words.size()), as_fields, ctx, out);
+	} else if (ctx.split) {
+		append_unquoted(words[0], ctx, _options.on(zsh_opt::opt::shwordsplit), out);
+	} else {
+		append_value(words[0], ctx);
+	}
+	return true;
+}
+
+// bash's indirect forms (#469), `spec` what follows the `!`:
+//   `${!prefix*}` and `${!prefix@}`   the names that start so
+//   `${!a[@]}` and `${!a[*]}`         an Array's indices or a hash's keys
+//   `${!x...}`                        the parameter x's value names, with
+//                                     whatever operator follows
+bool expander::expand_indirect(std::string_view spec, expand_context ctx,
+                               tl::arena_array<std::string_view>& out, expansion_status& status,
+                               bool& no_content) noexcept {
+	const char last = spec.back();
+	if (spec.size() > 1 && (last == '*' || last == '@') &&
+	    is_assignable_name(spec.substr(0, spec.size() - 1))) {
+		tl::string names;
+		_params.names_starting(spec.substr(0, spec.size() - 1), names);
+		word_list words{_pool, 8};
+		for (std::string_view rest = names.view(); !rest.empty();) {
+			const size_t end = rest.find(' ');
+			words.push(pin(rest.substr(0, end)));
+			rest.remove_prefix(end + 1);
+		}
+		no_content = !emit_elements(pack_views(words.data(), words.size()), 0,
+		                            static_cast<uint32_t>(words.size()), last == '@', ctx, out);
+		return true;
+	}
+	if (expand_indices(spec, ctx, out, no_content))
+		return true;
+	const size_t n = parameter_name_length(spec);
+	if (n == 0)
+		return false;
+	const std::string_view name = spec.substr(0, n);
+	size_t at = n;
+	if (at < spec.size() && spec[at] == '[') {
+		at = subscript_run(spec, at, false);
+		if (at == std::string_view::npos || !is_assignable_name(name))
+			return false;
+	}
+	const std::string_view rest = spec.substr(at);
+	if (is_assignable_name(name)) {
+		parameter_value v;
+		if (tl::string letters; !_params.lookup_value(name, v) &&
+		                        !_params.attribute_letters(name, letters)) {
+			fail("%.*s: invalid indirect expansion", static_cast<int>(at), spec.data());
+			status = expansion_status::expansion_error;
+			return true;
+		}
+	}
+	// The name is what the parameter expands to, read before the rest is.
+	const bool outer_empty_at = _saw_empty_at;
+	const bool outer_other = _saw_other_content;
+	const bool unset_was_error = _unset_is_error;
+	_unset_is_error = false;
+	tl::arena_array<char> source{_pool, at + 3};
+	source.push('$');
+	source.push('{');
+	copy_bytes(source.extend(at), spec.data(), at);
+	source.push('}');
+	const std::string_view target = pin(expand_value({source.data(), source.size()},
+	                                                 value_context::assignment));
+	_unset_is_error = unset_was_error;
+	_saw_empty_at = outer_empty_at;
+	_saw_other_content = outer_other;
+	if (_fatal_error) {
+		status = expansion_status::expansion_error;
+		return true;
+	}
+	if (target.empty()) {
+		// Set to nothing is an error below; an unset argument or element, or a
+		// name only declared, names nothing and gives nothing.
+		parameter_value v;
+		std::string_view value;
+		bool is_array = false;
+		const bool absent = at != n ? true
+		                    : is_assignable_name(name)
+		                        ? !_params.lookup_value(name, v) || v.is_array
+		                        : !lookup_parameter(name, value, is_array);
+		if (absent) {
+			if (!rest.empty() && (rest[0] == '-' || rest.starts_with(":-")))
+				status = expand_text(rest.substr(rest[0] == ':' ? 2 : 1), brace_ctx(ctx), out);
+			return true;
+		}
+	}
+	const size_t named = target.empty() ? 0 : parameter_name_length(target);
+	if (named == 0 ||
+	    (named < target.size() &&
+	     (!is_assignable_name(target.substr(0, named)) ||
+	      subscript_run(target, named, false) != target.size()))) {
+		fail("%.*s: invalid variable name", static_cast<int>(target.size()), target.data());
+		status = expansion_status::expansion_error;
+		return true;
+	}
+	status = expand_rebuilt({}, target, rest, ctx, out);
+	no_content = _saw_empty_at;  // `"${!r}"` with r='a[@]' and no element: no field
+	return true;
 }
 
 // `${!a[@]}` and `${!a[*]}` (#348): an Array's indices, 0-based as ksharrays

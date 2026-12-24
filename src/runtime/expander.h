@@ -187,6 +187,24 @@ public:
 		(void)capacity;
 		return 0;
 	}
+	// bash's `${x@a}` (#469): the letters `declare -p` shows for `name`, `Ar`
+	// or `i`, appended to `out`. False when nothing declared the name.
+	[[nodiscard]] virtual bool attribute_letters(std::string_view name, tl::string& out) const {
+		(void)name;
+		(void)out;
+		return false;
+	}
+	// `${a[@]@A}`: the whole `declare -a a=(...)`, as `declare -p` prints it.
+	virtual void declaration_of(std::string_view name, tl::string& out) const {
+		(void)name;
+		(void)out;
+	}
+	// `${!prefix*}`: every set parameter whose name starts with `prefix`,
+	// sorted, appended to `names` with a space after each.
+	virtual void names_starting(std::string_view prefix, tl::string& names) const {
+		(void)prefix;
+		(void)names;
+	}
 	// A scalar's value as assigned, before `typeset -u`, `-l` and the like
 	// made it what `$name` reads: what `${(P)name}` names. False when the
 	// port keeps no such value, and the caller reads `$name`.
@@ -1003,6 +1021,15 @@ private:
 	                                                 bool& no_content) noexcept;
 	// bash's `${!a[@]}` and `${!a[*]}` (#348); `spec` is the body after `!`.
 	// False when it is not that shape.
+	// bash's own (#469): `${!name}` and `${!prefix*}`, `spec` past the `!`; and
+	// `${name@Q}` with its other letters. False is a bad substitution.
+	[[nodiscard, gnu::noinline, gnu::cold]] bool expand_indirect(
+		std::string_view spec, expand_context ctx, tl::arena_array<std::string_view>& out,
+		expansion_status& status, bool& no_content) noexcept;
+	[[nodiscard, gnu::noinline, gnu::cold]] bool expand_transformed(
+		std::string_view pbody, expand_context ctx, tl::arena_array<std::string_view>& out,
+		expansion_status& status, bool& no_content) noexcept;
+	[[nodiscard]] std::string_view transformed(char letter, std::string_view value) noexcept;
 	[[nodiscard, gnu::noinline]] bool expand_indices(std::string_view spec, expand_context ctx,
 	                                                 tl::arena_array<std::string_view>& out,
 	                                                 bool& no_content) noexcept;
