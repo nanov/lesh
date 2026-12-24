@@ -617,42 +617,21 @@ private:
 // `\x1b[?2004l` after everything else and a terminal draws nothing for it and
 // moves no cursor for it. fish and zsh both leave column 0 here; a shell that
 // does not is what zsh's inverse `%` marker is reporting.
-// The pid out of `stopped: pid N (job control not implemented)`, or -1 (#161).
-//
-// PARSED OFF THE WIRE ON PURPOSE. The shell keeps no job table, so that number is
-// the entire interface the user is given for a stopped process - reading it back
-// the way a reader would is what makes the report a contract rather than a
-// decoration. Digits only, and it refuses a marker with no digits behind it, so a
-// message that ever loses its pid fails here rather than turning into `kill 0`.
-[[nodiscard]] pid_t pid_in_stopped_report(std::string_view wire) {
-	constexpr std::string_view marker = "stopped: pid ";
-	const std::size_t at = wire.find(marker);
-	if (at == std::string_view::npos)
-		return -1;
-	std::size_t i = at + marker.size();
-	const std::size_t first_digit = i;
-	pid_t pid = 0;
-	for (; i < wire.size() && wire[i] >= '0' && wire[i] <= '9'; ++i)
-		pid = pid * 10 + (wire[i] - '0');
-	return i == first_digit ? -1 : pid;
-}
+// What a foreground command stopped by Ctrl-Z is reported as (#275).
+constexpr std::string_view kStopReport = "lesh: suspended";
 
-// EVERY pid the wire reported stopped, in order (#160). A pipeline is one job and
-// Ctrl-Z stops its whole process group, so the report is one line PER MEMBER -
-// `pid_in_stopped_report` above answers about the first and would be satisfied by
-// a shell that only ever stopped one.
-[[nodiscard]] std::vector<pid_t> pids_in_stopped_reports(std::string_view wire) {
-	constexpr std::string_view marker = "stopped: pid ";
+// Every pid `jobs -l` listed as suspended, in order, read off the wire: one
+// line per process of a pipeline.
+[[nodiscard]] std::vector<pid_t> suspended_pids(std::string_view wire) {
+	constexpr std::string_view marker = " suspended";
 	std::vector<pid_t> pids;
 	for (std::size_t at = wire.find(marker); at != std::string_view::npos;
 	     at = wire.find(marker, at + marker.size())) {
-		std::size_t i = at + marker.size();
-		const std::size_t first_digit = i;
-		pid_t pid = 0;
-		for (; i < wire.size() && wire[i] >= '0' && wire[i] <= '9'; ++i)
-			pid = pid * 10 + (wire[i] - '0');
-		if (i != first_digit)
-			pids.push_back(pid);
+		std::size_t first = at;
+		while (first > 0 && wire[first - 1] >= '0' && wire[first - 1] <= '9')
+			--first;
+		if (first != at)
+			pids.push_back(static_cast<pid_t>(std::stoi(std::string{wire.substr(first, at - first)})));
 	}
 	return pids;
 }
@@ -1763,7 +1742,7 @@ TEST(UiPty, TheHarnessLeavesNoProcessOfTheShellsSessionBehind) {
 			shell.type(announced_to_stop("sleep 30") + "\r");
 			ASSERT_TRUE(shell.wait_until_up(2)) << "saw: " << shell.seen();
 			shell.type("\x1a");
-			ASSERT_TRUE(shell.wait_for("stopped: pid ")) << "saw: " << shell.seen();
+			ASSERT_TRUE(shell.wait_for(kStopReport)) << "saw: " << shell.seen();
 			EXPECT_GE(session_members(session).size(), 3u);
 			if (exits) {
 				// The job is told of first (#460).
@@ -1874,7 +1853,7 @@ TEST(UiPty, ControlZStopsTheForegroundCommandAndReturnsThePrompt) {
 	ASSERT_TRUE(shell.wait_until_up()) << "saw: " << shell.seen();
 	shell.type("\x1a");
 
-	ASSERT_TRUE(shell.wait_for("stopped: pid "))
+	ASSERT_TRUE(shell.wait_for(kStopReport))
 		<< "no stopped report - the shell is still waiting on a stopped child; saw: " << shell.seen();
 	ASSERT_TRUE(shell.wait_for(kPrompt, 2))
 		<< "no prompt after the stop; saw: " << shell.seen();
@@ -1886,12 +1865,12 @@ TEST(UiPty, ControlZStopsTheForegroundCommandAndReturnsThePrompt) {
 	EXPECT_TRUE(shell.wait_for("status=" + std::to_string(128 + SIGTSTP)))
 		<< "$? is not 128+SIGTSTP after the stop; saw: " << shell.seen();
 
-	// THE PID IN THE REPORT IS THE ONLY HANDLE THE USER IS GIVEN - there is no job
-	// table and no `fg`, which is what the parenthesis in the message says - so
-	// reading it back off the wire is the test standing exactly where the user
-	// stands. `kill -CONT` of it is the documented way out, and it can only work if
-	// the process is still alive and stopped rather than reaped or killed.
-	const pid_t stopped = pid_in_stopped_report(shell.seen());
+	// The process is there and stopped, neither reaped nor killed.
+	shell.type("jobs -l; echo listed-$((1 + 1))\r");
+	ASSERT_TRUE(shell.wait_for("listed-2")) << shell.seen();
+	const std::vector<pid_t> listed = suspended_pids(shell.seen());
+	ASSERT_EQ(listed.size(), 1u) << shell.seen();
+	const pid_t stopped = listed[0];
 	ASSERT_GT(stopped, 0) << "no pid in the stopped report; saw: " << shell.seen();
 	EXPECT_EQ(::kill(stopped, 0), 0)
 		<< "the reported process is gone, so it was never stopped; saw: " << shell.seen();
@@ -1903,8 +1882,7 @@ TEST(UiPty, ControlZStopsTheForegroundCommandAndReturnsThePrompt) {
 
 	// Cleanup, and the reason the command above is `sleep 30`: continued, it would
 	// outlive this test by half a minute. Through the shell first, so the prompt is
-	// asserted usable a second time, and then directly - the shell keeps no job
-	// table, so nothing else is going to.
+	// asserted usable a second time, and then directly.
 	shell.type("kill -KILL " + std::to_string(stopped) + "\r");
 	EXPECT_TRUE(shell.wait_for(kPrompt, 5)) << "saw: " << shell.seen();
 	::kill(stopped, SIGKILL);
@@ -2045,9 +2023,7 @@ TEST(UiPty, ControlZStopsEveryStageOfAForegroundPipeline) {
 	// `wait_for`: the second stage never stops, so the second report never comes and
 	// no prompt does either.
 	//
-	// TWO REPORTS IS THE ASSERTION, not one. A shell that stopped only the leader
-	// would satisfy `pid_in_stopped_report` and the #161 test next door, which is
-	// exactly how this survived review of the first cut.
+	// TWO SUSPENDED PROCESSES IS THE ASSERTION, not one.
 	//
 	// `sleep 30` twice, for #161's reason: the assertions below run against
 	// processes that must still be there, and a short command could exit on its own
@@ -2061,9 +2037,8 @@ TEST(UiPty, ControlZStopsEveryStageOfAForegroundPipeline) {
 	ASSERT_TRUE(shell.wait_until_up(2)) << "saw: " << shell.seen();
 	shell.type("\x1a");
 
-	// `times = 2`: the harness counts occurrences rather than searching, so this
-	// waits for a SECOND report instead of being satisfied by the first.
-	ASSERT_TRUE(shell.wait_for("stopped: pid ", 2))
+	// One job and one report, once every stage has stopped.
+	ASSERT_TRUE(shell.wait_for(kStopReport))
 		<< "only one stage of the pipeline stopped - the others exec'd with the shell's "
 		   "ignored SIGTSTP and the shell is still waiting on them; saw: " << shell.seen();
 	ASSERT_TRUE(shell.wait_for(kPrompt, 2))
@@ -2076,10 +2051,10 @@ TEST(UiPty, ControlZStopsEveryStageOfAForegroundPipeline) {
 	EXPECT_TRUE(shell.wait_for("status=" + std::to_string(128 + SIGTSTP)))
 		<< "$? is not 128+SIGTSTP after the pipeline stopped; saw: " << shell.seen();
 
-	// BOTH PIDS ARE REAL AND BOTH ARE STOPPED. The pids are the only handles the
-	// user is given - no job table, which is what the report's parenthesis says - so
-	// reading them back off the wire is the test standing where the user stands.
-	const std::vector<pid_t> stopped = pids_in_stopped_reports(shell.seen());
+	// Both processes are there and both are stopped.
+	shell.type("jobs -l; echo listed-$((1 + 1))\r");
+	ASSERT_TRUE(shell.wait_for("listed-2")) << shell.seen();
+	const std::vector<pid_t> stopped = suspended_pids(shell.seen());
 	ASSERT_GE(stopped.size(), 2u)
 		<< "fewer than two pids in the stopped reports; saw: " << shell.seen();
 	EXPECT_NE(stopped[0], stopped[1]) << "the same pid was reported twice";
@@ -2093,8 +2068,7 @@ TEST(UiPty, ControlZStopsEveryStageOfAForegroundPipeline) {
 	// Cleanup, and the reason the commands are `sleep 30`: continued, they would
 	// outlive this test by half a minute. `kill -CONT` first, so the prompt is
 	// asserted usable afterwards and the documented way out is exercised on a
-	// pipeline as well as on a simple command; then SIGKILL, because the shell keeps
-	// no job table and nothing else is going to.
+	// pipeline as well as on a simple command; then SIGKILL.
 	//
 	// ONE LINE, one `wait_for`, exactly as the simple-command case next door does
 	// it - `kill` takes every pid at once. Typing a second line before the prompt
@@ -3390,7 +3364,7 @@ TEST(UiPtyExecution, ControlZStopsTheForegroundCommandInBothModes) {
 		ASSERT_TRUE(shell.wait_until_up()) << mode_name(execution) << ": saw: " << shell.seen();
 		shell.type("\x1a");
 
-		ASSERT_TRUE(shell.wait_for("stopped: pid "))
+		ASSERT_TRUE(shell.wait_for(kStopReport))
 			<< mode_name(execution)
 			<< ": no stopped report - the shell is still waiting on a stopped child; saw: "
 			<< shell.seen();
@@ -3407,11 +3381,244 @@ TEST(UiPtyExecution, ControlZStopsTheForegroundCommandInBothModes) {
 		EXPECT_TRUE(shell.wait_for("alive-2"))
 			<< mode_name(execution) << ": saw: " << shell.seen();
 
-		const pid_t stopped = pid_in_stopped_report(shell.seen());
+		shell.type("jobs -l; echo listed-$((1 + 1))\r");
+		ASSERT_TRUE(shell.wait_for("listed-2")) << shell.seen();
+		const std::vector<pid_t> listed = suspended_pids(shell.seen());
+		ASSERT_EQ(listed.size(), 1u) << shell.seen();
+		const pid_t stopped = listed[0];
 		ASSERT_GT(stopped, 0) << mode_name(execution) << ": saw: " << shell.seen();
 		::kill(stopped, SIGCONT);
 		::kill(stopped, SIGKILL);
 	}
+}
+
+// --- job control (#275) --------------------------------------------------------
+//
+// Every wait below is on something the shell or the job says. What a job does
+// between two keys it does because a line came to it, never because time passed.
+
+// A shell at its prompt, one per execution mode.
+class UiPtyJobs : public ::testing::TestWithParam<const char*> {
+protected:
+	scratch_home home{kRc};
+	std::optional<shell_on_a_pty> shell;
+	std::size_t prompts = 1;
+
+	void SetUp() override { start(); }
+	void start(const char* preset = "") {
+		shell.emplace(home, "xterm-256color", GetParam());
+		ASSERT_TRUE(shell->alive());
+		ASSERT_TRUE(shell->wait_for(kPrompt)) << shell->seen();
+		prompts = 1;
+		if (*preset != '\0')
+			ASSERT_TRUE(run(std::string{"emulate "} + preset + "; PS1='lesh-test>'"));
+	}
+	// A line, and the prompt after it.
+	[[nodiscard]] bool run(const std::string& line) {
+		shell->type(line + "\r");
+		return prompt();
+	}
+	[[nodiscard]] bool prompt() {
+		// A notice draws the prompt once more, so what is counted is a mark.
+		++prompts;
+		const std::string mark = std::to_string(1000 + prompts);
+		shell->type("echo m-$((" + mark + " + 5000))\r");
+		return shell->wait_for("m-" + std::to_string(6000 + prompts) + "\r\n");
+	}
+	// Runs `line`, whose command says `up-2`, and stops it with Ctrl-Z.
+	[[nodiscard]] bool stop(const std::string& line) {
+		const std::size_t up = shell->count_of("up-2") + 1;
+		const std::size_t reports = shell->count_of("suspended") + 1;
+		shell->type(line + "\r");
+		if (!shell->wait_until_up(up))
+			return false;
+		shell->type("\x1a");
+		return shell->wait_for("suspended", reports) && prompt();
+	}
+	[[nodiscard]] std::string seen() const { return shell->seen(); }
+};
+
+INSTANTIATE_TEST_SUITE_P(Execution, UiPtyJobs, ::testing::Values(nullptr, "inline"),
+                         [](const auto& mode) { return mode.param == nullptr ? "Fiber" : "Inline"; });
+
+// A command that stays until a line comes to it, and says what came.
+constexpr std::string_view kReader = "/bin/sh -c 'echo up-$((1 + 1)); read x; echo got-$x-; read y; echo end-$y-'";
+
+TEST_P(UiPtyJobs, AStoppedCommandIsAJobThatFgAndBgContinue) {
+	ASSERT_TRUE(stop(std::string{kReader})) << seen();
+	ASSERT_TRUE(run("jobs | sed s/^/row/")) << seen();
+	EXPECT_TRUE(shell->wait_for("row[1]  + suspended  /bin/sh -c 'echo up-$((1 + 1)); read x")) << seen();
+	shell->type("fg\r");
+	ASSERT_TRUE(shell->wait_for("[1]  + continued  /bin/sh")) << seen();
+	shell->type("one\r");
+	ASSERT_TRUE(shell->wait_for("got-one-")) << seen();
+	shell->type("\x1a");
+	ASSERT_TRUE(shell->wait_for("lesh: suspended", 2) && prompt()) << seen();
+	// In the background it reads the terminal, which stops it again and says so.
+	shell->type("bg\r");
+	ASSERT_TRUE(shell->wait_for("[1]  + continued", 2)) << seen();
+	ASSERT_TRUE(shell->wait_for("[1]  + suspended (tty input)")) << seen();
+	ASSERT_TRUE(prompt()) << seen();
+	shell->type("%1\r");
+	ASSERT_TRUE(shell->wait_for("[1]  + continued", 3)) << seen();
+	shell->type("two\r");
+	ASSERT_TRUE(shell->wait_for("end-two-")) << seen();
+	ASSERT_TRUE(run("jobs | grep -c . | sed s/^/left/")) << seen();
+	EXPECT_TRUE(shell->wait_for("left0")) << seen();
+	EXPECT_EQ(shell->count_of("up-2"), 1u) << seen();
+}
+
+TEST_P(UiPtyJobs, AStoppedMiddleStageReturnsThePrompt) {
+	// ADR-0011's hang: the stage that stopped stood behind one that never would.
+	shell->type("/bin/sleep 1000 | /bin/sh -c 'echo up-$((1 + 1)) >&2; kill -STOP $$; echo woke-$((1 + 1))' | cat\r");
+	ASSERT_TRUE(shell->wait_until_up()) << seen();
+	shell->type("\x1a");
+	ASSERT_TRUE(shell->wait_for("suspended") && run("echo st-$?")) << seen();
+	EXPECT_TRUE(shell->wait_for("st-146")) << seen();
+	ASSERT_TRUE(run("jobs -l | grep -c suspended | sed s/^/stages/")) << seen();
+	EXPECT_TRUE(shell->wait_for("stages3")) << seen();
+	shell->type("fg\r");
+	ASSERT_TRUE(shell->wait_for("woke-2")) << seen();
+	shell->type("\x03");
+	ASSERT_TRUE(run("jobs | grep -c . | sed s/^/left/")) << seen();
+	EXPECT_TRUE(shell->wait_for("left0")) << seen();
+}
+
+TEST_P(UiPtyJobs, ABackgroundReaderStopsUntilItHasTheTerminal) {
+	shell->type(std::string{kReader} + " &\r");
+	ASSERT_TRUE(shell->wait_for("[1]  + suspended (tty input)")) << seen();
+	ASSERT_TRUE(prompt()) << seen();
+	shell->type("fg %1\r");
+	ASSERT_TRUE(shell->wait_for("[1]  + continued")) << seen();
+	shell->type("one\rtwo\r");
+	ASSERT_TRUE(shell->wait_for("got-one-") && shell->wait_for("end-two-")) << seen();
+	EXPECT_TRUE(prompt()) << seen();
+}
+
+TEST_P(UiPtyJobs, ARawModeProgramGetsItsModesBack) {
+	// What vim does: raw modes, stopped with them in force, and `fg`.
+	shell->type("/bin/sh -c 'stty raw -echo; kill -STOP $$; stty -a | tr \" ;\" \"\\n\\n\" | "
+	            "grep -x -e -icanon -e -echo | tr -d \"\\n\"; stty sane; echo back-$((1 + 1))'\r");
+	ASSERT_TRUE(shell->wait_for("lesh: suspended (signal)")) << seen();
+	// The next command has the terminal every command has.
+	ASSERT_TRUE(run("stty -a | tr ' ;' '\\n\\n' | grep -x -e icanon -e echo | tr -d '\\n'")) << seen();
+	EXPECT_TRUE(shell->wait_for("icanonecho") || shell->wait_for("echoicanon")) << seen();
+	shell->type("fg\r");
+	ASSERT_TRUE(shell->wait_for("back-2")) << seen();
+	EXPECT_GE(shell->count_of("-icanon-echo") + shell->count_of("-echo-icanon"), 1u) << seen();
+	EXPECT_TRUE(prompt()) << seen();
+}
+
+TEST_P(UiPtyJobs, ControlCAfterFgEndsTheJobAndNotTheShell) {
+	ASSERT_TRUE(stop(announced_to_stop("sleep 1000"))) << seen();
+	shell->type("fg\r");
+	ASSERT_TRUE(shell->wait_for("[1]  + continued")) << seen();
+	shell->type("\x03");
+	ASSERT_TRUE(run("echo st-$?")) << seen();
+	EXPECT_TRUE(shell->wait_for("st-130")) << seen();
+	ASSERT_TRUE(run("jobs | grep -c . | sed s/^/left/")) << seen();
+	EXPECT_TRUE(shell->wait_for("left0")) << seen();
+}
+
+TEST_P(UiPtyJobs, TheCurrentAndThePreviousOfTwoStoppedJobs) {
+	ASSERT_TRUE(stop("/bin/sh -c 'echo up-$((1 + 1)); read x; echo first-$x-'")) << seen();
+	ASSERT_TRUE(stop("/bin/sh -c 'echo up-$((1 + 1)); read x; echo second-$x-'")) << seen();
+	ASSERT_TRUE(run("jobs %- | sed s/^/row/; jobs %+ | sed s/^/row/")) << seen();
+	EXPECT_TRUE(shell->wait_for("row[1]  - suspended") && shell->wait_for("row[2]  + suspended")) << seen();
+	shell->type("fg %-\r");
+	ASSERT_TRUE(shell->wait_for("] ", 1)) << seen();
+	shell->type("a\r");
+	ASSERT_TRUE(shell->wait_for("first-a-")) << seen();
+	shell->type("fg\r");
+	shell->type("b\r");
+	ASSERT_TRUE(shell->wait_for("second-b-")) << seen();
+	EXPECT_TRUE(prompt()) << seen();
+}
+
+TEST_P(UiPtyJobs, LeavingWithAStoppedJobSaysSoOnce) {
+	ASSERT_TRUE(stop(announced_to_stop("sleep 1000"))) << seen();
+	shell->type("exit\r");
+	ASSERT_TRUE(shell->wait_for("you have suspended jobs.")) << seen();
+	shell->type("exit\r");
+	const std::optional<int> status = shell->reap();
+	ASSERT_TRUE(status.has_value()) << seen();
+	EXPECT_EQ(seen().find("SIGHUPed"), std::string::npos) << seen();
+}
+
+TEST_P(UiPtyJobs, JobsRightBeforeExitIsWarningEnough) {
+	// zsh's rule and bash's: the jobs were on the screen a line ago.
+	ASSERT_TRUE(stop(announced_to_stop("sleep 1000"))) << seen();
+	shell->type("jobs\r");
+	ASSERT_TRUE(shell->wait_for("[1]  + suspended")) << seen();
+	shell->type("exit\r");
+	ASSERT_TRUE(shell->reap().has_value()) << seen();
+	EXPECT_EQ(seen().find("you have"), std::string::npos) << seen();
+}
+
+TEST_P(UiPtyJobs, AJobEndingWhileALineIsTypedLeavesTheLineIntact) {
+	// The job ends when the test opens its gate, with half a line on the screen.
+	const std::string gate = home.path() + "/gate";
+	ASSERT_EQ(::mkfifo(gate.c_str(), 0600), 0);
+	ASSERT_TRUE(run("PS1='j%j-lesh-test>'")) << seen();
+	shell->type("read x <" + gate + " &\r");
+	ASSERT_TRUE(shell->wait_for("j1-lesh-test>")) << seen();
+	const std::size_t none = shell->count_of("j0-lesh-test>");
+	shell->type("echo typed-$((1 +");
+	ASSERT_TRUE(shell->wait_for_uncoloured("typed-$((1 +")) << seen();
+	const std::size_t drawn = shell->count_of_uncoloured("typed-$((1 +");
+	std::ofstream{gate} << "go\n";
+	ASSERT_TRUE(shell->wait_for("[1]  + done       read x")) << seen();
+	// The prompt with its new count and the line are drawn again below it.
+	EXPECT_TRUE(shell->wait_for("j0-lesh-test>", none + 1)) << seen();
+	EXPECT_TRUE(shell->wait_for_uncoloured("typed-$((1 +", drawn + 1)) << seen();
+	shell->type(" 1))-once\r");
+	EXPECT_TRUE(shell->wait_for("typed-2-once")) << seen();
+}
+
+TEST_P(UiPtyJobs, WhatFollowsAStopInsideAFunctionWaitsForFg) {
+	// zsh's superjob: the rest of the function belongs to the job, the rest of
+	// the line is dropped.
+	ASSERT_TRUE(run("f() { /bin/sh -c 'echo up-$((1 + 1)); read x; echo got-$x-'; echo after-$((1 + 1)); }")) << seen();
+	ASSERT_TRUE(stop("f; echo dropped-$((1 + 1))")) << seen();
+	EXPECT_EQ(shell->count_of("after-2"), 0u) << seen();
+	shell->type("fg\r");
+	ASSERT_TRUE(shell->wait_for("[1]  + continued  f")) << seen();
+	shell->type("one\r");
+	ASSERT_TRUE(shell->wait_for("got-one-") && shell->wait_for("after-2")) << seen();
+	EXPECT_TRUE(prompt()) << seen();
+	EXPECT_EQ(shell->count_of("dropped-2"), 0u) << seen();
+	// Killed instead of continued, nothing of it runs.
+	ASSERT_TRUE(stop("f")) << seen();
+	ASSERT_TRUE(run("kill -9 %1; wait %1; jobs | grep -c . | sed s/^/left/")) << seen();
+	EXPECT_TRUE(shell->wait_for("left0")) << seen();
+	EXPECT_EQ(shell->count_of("after-2"), 1u) << seen();
+}
+
+TEST_P(UiPtyJobs, ASubshellIsOneJob) {
+	ASSERT_TRUE(stop("(/bin/sh -c 'echo up-$((1 + 1)); read x; echo got-$x-'; echo after-$((1 + 1)))")) << seen();
+	EXPECT_EQ(shell->count_of("after-2"), 0u) << seen();
+	shell->type("fg\r");
+	ASSERT_TRUE(shell->wait_for("[1]  + continued  ( /bin/sh")) << seen();
+	shell->type("one\r");
+	ASSERT_TRUE(shell->wait_for("got-one-") && shell->wait_for("after-2")) << seen();
+	EXPECT_TRUE(prompt()) << seen();
+}
+
+TEST_P(UiPtyJobs, TheBashAndShPresetsSayItTheirWay) {
+	ASSERT_TRUE(run("emulate bash; PS1='lesh-test>'")) << seen();
+	shell->type(announced_to_stop("sleep 1000") + "\r");
+	ASSERT_TRUE(shell->wait_until_up()) << seen();
+	shell->type("\x1a");
+	ASSERT_TRUE(shell->wait_for("[1]+  Stopped                    /bin/sh -c")) << seen();
+	shell->type("exit\r");
+	ASSERT_TRUE(shell->wait_for("There are stopped jobs.")) << seen();
+	ASSERT_TRUE(run("emulate sh; PS1='lesh-test>'")) << seen();
+	ASSERT_TRUE(run("jobs")) << seen();
+	EXPECT_TRUE(shell->wait_for("[1] + Suspended: 18              /bin/sh -c")) << seen();
+	shell->type("exit\r");
+	ASSERT_TRUE(shell->wait_for("You have stopped jobs.")) << seen();
+	shell->type("kill -9 %1\r");
+	EXPECT_TRUE(shell->wait_for("[1] + Killed: 9 ")) << seen();
 }
 
 // `tail -f` ON THE REAL BINARY, IN BOTH MODES (#179).
@@ -3838,7 +4045,7 @@ TEST(UiPtyExecution, ReadFromAPipeAndFromAFileAreUnchangedInBothModes) {
 // ===========================================================================
 //
 // `~/.leshrc` is sourced before the first read, and every external command in
-// it used to be reported `stopped: pid N (job control not implemented)` and
+// it used to be reported as stopped and
 // never run: the child moves into its own group and takes the terminal with
 // `tcsetpgrp` from what is, for that instant, a background group - legal only
 // while SIGTTOU is ignored, and nothing ignored it until the editor's first
@@ -7238,12 +7445,16 @@ TEST(UiPty, AStoppedCommandHandsThePromptItsModesBack) {
 	ASSERT_TRUE(shell.wait_until_up()) << shell.seen();
 	const std::size_t before_stop = shell.seen().size();
 	shell.type("\x1a");
-	ASSERT_TRUE(shell.wait_for("stopped: pid ")) << shell.seen();
+	ASSERT_TRUE(shell.wait_for(kStopReport)) << shell.seen();
 	ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << shell.seen();
 	ASSERT_TRUE(shell.wait_for(kModesBack)) << shell.seen();
 	const std::string wire = shell.seen();
 	EXPECT_NE(wire.find(kModesBack, before_stop), std::string::npos) << wire;
-	const pid_t stopped = pid_in_stopped_report(wire);
+	shell.type("jobs -l; echo listed-$((1 + 1))\r");
+	ASSERT_TRUE(shell.wait_for("listed-2")) << shell.seen();
+	const std::vector<pid_t> listed = suspended_pids(shell.seen());
+	ASSERT_EQ(listed.size(), 1u) << shell.seen();
+	const pid_t stopped = listed[0];
 	ASSERT_GT(stopped, 0) << wire;
 	::kill(stopped, SIGKILL);
 	shell.type("echo after$((1 + 1))\r");

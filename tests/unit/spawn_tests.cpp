@@ -681,7 +681,7 @@ set -o pipefail; /bin/sh -c 'exit 3' | /usr/bin/true & set +o pipefail; wait $!;
 
 TEST_F(ExecutorSpawnEquivalence, ABackgroundPipelineReadsDevNullAndLeavesNoZombie) {
 	// Only the FIRST stage reads /dev/null; the rest read the pipe. `wait` with
-	// no operand reaps every stage, and `wait $!` after it finds no child.
+	// no operand reaps every stage, and `wait $!` after it still has the status (#275).
 	EXPECT_EQ(run("echo data >in; exec <in\n"
 	              "/bin/cat | /bin/cat & wait; echo [\n"
 	              "echo piped | /bin/cat & wait\n"
@@ -690,7 +690,7 @@ TEST_F(ExecutorSpawnEquivalence, ABackgroundPipelineReadsDevNullAndLeavesNoZombi
 	              "/usr/bin/wc -l | /usr/bin/tr -d ' '\n"
 	              "wait $! 2>/dev/null; echo $?\n")
 	              .out,
-	          "[\npiped\n0\n0\n127\n");
+	          "[\npiped\n0\n0\n0\n");
 }
 
 // A SHELL WITHOUT JOB CONTROL CREATES NO PROCESS GROUPS (#304). Every child a
