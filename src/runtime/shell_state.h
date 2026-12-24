@@ -681,6 +681,7 @@ public:
 	// True when the return had something to put back - options or traps - so
 	// the caller asks take_function_exit_trap only then.
 	bool leave_function_scope(bool restore_options = false) noexcept;
+	void localize_set_options();
 	// How many function calls deep the shell is, zsh's `locallevel`.
 	[[nodiscard]] uint32_t scope_level() const noexcept {
 		return static_cast<uint32_t>(_scope_marks.size());
@@ -1323,12 +1324,14 @@ public:
 
 	// bash's $FUNCNAME, $BASH_SOURCE, $BASH_LINENO and `caller` (#469): the
 	// functions and dot scripts among the call_frames below, worked out when one
-	// of the four asks.
-	enum class call_list : uint8_t { function, source, line, none };
+	// of the four asks. The others are bash's arrays made when asked for.
+	enum class call_list : uint8_t { function, source, line, groups, directories, version, none };
 	// Which of the three arrays `name` is: none outside the bash preset and
-	// after the script unset it.
+	// after the script unset it. $GROUPS and $DIRSTACK are arrays made when
+	// asked for just so.
 	[[nodiscard]] call_list call_list_named(std::string_view name) const {
-		return (name.size() == 8 || name.size() == 11) && (name[0] == 'F' || name[0] == 'B')
+		return !name.empty() && name[0] >= 'B' && name[0] <= 'G' &&
+		               (name.size() == 8 || name.size() == 11 || name.size() == 6 || name.size() == 13)
 		           ? find_call_list(name)
 		           : call_list::none;
 	}
@@ -1415,9 +1418,15 @@ public:
 		_base_frame.what = reading ? call_frame::kind::startup : call_frame::kind::none;
 	}
 
-	// `$ZSH_SUBSHELL` is the forks counted here and the open layers. The child
-	// about to run a `( )` in its own place counted it already.
+	// `$ZSH_SUBSHELL` and bash's `$BASH_SUBSHELL` are the forks counted here and
+	// the open layers. The child about to run a `( )` in its own place counted it
+	// already. And bash expands a stage's words before it counts the stage:
+	// `echo $BASH_SUBSHELL | cat` is 0, where zsh has 1.
 	void fork_is_the_subshell() noexcept { --_subshell_forks; }
+	void count_stage() noexcept { ++_subshell_forks; }
+	[[nodiscard]] int64_t open_subshells() const noexcept {
+		return int64_t{_subshell_forks} + static_cast<int64_t>(_layers.size());
+	}
 	// `$SHLVL` one up as the shell starts and one down when it becomes a
 	// command, as zsh counts.
 	void step_shell_level(int by);
@@ -1909,6 +1918,9 @@ public:
 	// The value alone; whether it may change is the builtin's question.
 	void set_shopt(size_t row, bool on) noexcept;
 	[[nodiscard]] bash_glob bash_glob_settings() const override;
+	[[nodiscard]] bool tilde_in_arguments() const override {
+		return current_emulation().shell == emulation::bash && (_options.shopts & shopt::kPosix) == 0;
+	}
 	[[nodiscard]] bool ampersand_is_match() const override {
 		return (_options.shopts & shopt::kPlainReplacement) == 0;
 	}
@@ -2703,6 +2715,7 @@ public:
 	// the command is over with what it has, status 1. `leaves`: it is over with
 	// nothing done, and its status is `last_status()`.
 	enum class trap_in_wait : std::uint8_t { goes_on, ends, leaves };
+	enum class list_text : uint8_t { assigned, failed, no_list };
 	class hook_runner {
 	public:
 		// True when the shell is leaving from inside a hook: `exit`, or errexit.
@@ -2751,10 +2764,23 @@ public:
 			(void)out;
 			return false;
 		}
+		// `name=TEXT`, with `+=` for `append`, where TEXT is a list in
+		// parentheses (#469).
+		virtual list_text assign_list_text(std::string_view name, std::string_view text,
+		                                   bool append) {
+			(void)name;
+			(void)text;
+			(void)append;
+			return list_text::no_list;
+		}
 
 	protected:
 		~hook_runner() = default;
 	};
+	list_text assign_list_text(std::string_view name, std::string_view text, bool append) const {
+		return _hook_runner != nullptr ? _hook_runner->assign_list_text(name, text, append)
+		                               : list_text::no_list;
+	}
 	// The two prompt questions, through the runner when there is one.
 	bool substitute_prompt(std::string_view text, lesh::tl::string& out) const {
 		return _hook_runner != nullptr && _hook_runner->substitute_prompt(text, out);
@@ -3204,7 +3230,16 @@ private:
 	// The entry an element write lands in, an Array whatever it was: null, with
 	// the refusal worded, for a readonly name or a scalar.
 	// `made` says that the variable holds an Array only since this call.
-	[[nodiscard]] variable* element_target(std::string_view name, bool& created, bool& made);
+	enum class element_home : uint8_t { was_there, now_assigned, now_array };
+	[[nodiscard]] variable* element_target(std::string_view name, bool& created,
+	                                       element_home& made);
+	// bash's -i, -l and -u on an Array (#469) act on every element written.
+	// array_target refuses such an Array with kDeriveFirst, so the writers pay
+	// nothing for it; the write comes back here and is made again with the
+	// derived values. For a hash the values of `list` are its odd entries.
+	template <typename Write>
+	bool write_derived(std::string_view name, std::span<const std::string_view> list, Write write);
+	bool _writes_derived = false;
 	// A write to a scalar's characters, zsh's `x[2]=Z` (see splice).
 	[[nodiscard]] bool splice_scalar(std::string_view name, std::string_view value, int64_t first,
 	                                 int64_t last, std::string_view with, bool append);
@@ -3354,6 +3389,7 @@ private:
 		int64_t started = 0;       // $SECONDS is 0 here, in nanoseconds
 		int8_t seconds_digits = -1;  // the decimals after `typeset -F SECONDS`
 		uint32_t unset = 0;        // the ones `unset` made ordinary names
+		int64_t subshells = 0;     // what a script's BASH_SUBSHELL=n adds to the count
 	};
 	mutable computed_parameters _computed;
 	const lesh::tl::string* _command_pin = nullptr;
@@ -3367,8 +3403,6 @@ private:
 		return code.find(_pid_in_table ? "sysparams" : "BASHPID") != std::string_view::npos;
 	}
 	uint8_t _call_lists_gone = 0;  // a bit per call_list the script unset
-	mutable lesh::tl::vector<char> _call_bytes[3];
-	mutable lesh::tl::vector<uint32_t> _call_ends[3];
 	[[nodiscard]] call_list find_call_list(std::string_view name) const;
 	[[nodiscard]] bool answer_zsh_array(std::string_view name, parameter_value& out) const;
 	[[nodiscard]] bool answer_calls(std::string_view name, parameter_value& out) const;
@@ -3861,6 +3895,15 @@ private:
 	mutable lesh::tl::vector<uint32_t> _status_ends;
 	// The DEBUG trap's `$LINENO` (#428); see pin_lineno. Last, as above.
 	lineno_pin _lineno_pin;
+	// The text a read of a call_list built.
+	mutable lesh::tl::vector<char> _call_bytes[6];
+	mutable lesh::tl::vector<uint32_t> _call_ends[6];
+	// bash's `local -`: the `set` options a call gives back when it returns.
+	struct local_options {
+		uint32_t level;
+		uint32_t on;
+	};
+	lesh::tl::vector<local_options> _local_options;
 	// zsh_parameters.cpp: the text of each array's last read, and the one a
 	// write has made an entry for.
 	struct array_listing {

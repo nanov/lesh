@@ -39,7 +39,7 @@ print `print $ZSH_SUBSHELL $ZSH_EVAL_CONTEXT $zsh_eval_context` $(ls $ZSH_SUBSHE
 echo $ZSH_SUBSHELL; (echo $ZSH_SUBSHELL; (echo $ZSH_SUBSHELL; echo $(echo $ZSH_SUBSHELL)))
 echo $(echo $ZSH_SUBSHELL); echo $(ls / >/dev/null; echo $ZSH_SUBSHELL); echo a | echo $ZSH_SUBSHELL
 echo $ZSH_SUBSHELL | cat; { echo $ZSH_SUBSHELL; } & wait; (/bin/echo x; echo $ZSH_SUBSHELL)
-(print $ZSH_SUBSHELL) & wait; (print $ZSH_SUBSHELL)|cat; ((print $ZSH_SUBSHELL) | cat; ( (print $ZSH_SUBSHELL) ) )
+(print $ZSH_SUBSHELL) & wait; (print $ZSH_SUBSHELL)|cat; (print $ZSH_SUBSHELL) 2>/dev/null | cat; ((print $ZSH_SUBSHELL) | cat; ( (print $ZSH_SUBSHELL) ) )
 echo $ZSH_SUBSHELL
 
 --- $SHLVL is one more than the caller's, and one less for exec

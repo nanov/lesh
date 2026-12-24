@@ -46,3 +46,17 @@ f() { local FUNCNAME; echo $? $FUNCNAME; }; f 2>/dev/null; f() { local FUNCNAME=
 [ $BASHPID = $$ ] && echo same; f() { echo $BASHPID; }
 for p in "$(echo $BASHPID)" "$(f)" "$(eval 'echo $BASHPID')"; do [ "$p" != $$ ] && echo other; done
 (f; echo $BASHPID) | uniq | grep -c .; ([ $BASHPID != $$ ] && echo other); echo $BASHPID | { read p; [ "$p" != $$ ] && echo other; }; BASHPID=3; [ $BASHPID = $$ ]; echo $?
+
+--- scopes: local - gives the set options back, and shopt's not
+f() { local -; set -fu; shopt -s nullglob; echo $-; g; echo $-; }; g() { local - x=1; set +f; echo "$- $x"; }
+echo $-; f; echo $-; shopt nullglob; h() { set -f; local -; set +f; }; h; echo $-
+
+--- scopes: $BASH_SUBSHELL, $BASH_ARGV0, $SRANDOM, $GROUPS and $DIRSTACK
+f() { echo $BASH_SUBSHELL; }; f; x=$(f); echo $x; (f; (f)); (f) | cat; f | cat; : | { f; }; (f) & wait; echo $(echo $BASH_SUBSHELL $(f)); cat <(f); BASH_SUBSHELL=7; (f); f
+BASH_SUBSHELL=0; echo $BASH_SUBSHELL | cat; eval 'echo $BASH_SUBSHELL' | cat; echo $(echo $BASH_SUBSHELL) | cat; echo $BASH_SUBSHELL | cat & wait; (f) 2>&1 | cat; (echo $BASH_SUBSHELL | cat)
+BASH_ARGV0=me; echo "$0 $BASH_ARGV0"; [[ $SRANDOM == $SRANDOM ]]; echo $?; [[ $GROUPS == $(id -g) ]]; echo $?; GROUPS=3; echo $?
+cd /; pushd /tmp >/dev/null; echo ${#DIRSTACK[@]} "${DIRSTACK[@]}"
+
+--- conditional: ;;& goes on testing
+f() { case $1 in a*) echo a ;;& *b) echo b ;;& z) echo z;; *c*) echo c ;& q) echo q ;;& *) echo d; esac; }
+f ab; f acb; f z; f x; case x in x) false ;;& y) ;; esac; echo $?; eval "$(declare -f f)"; f acb

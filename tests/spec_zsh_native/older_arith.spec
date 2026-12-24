@@ -12,3 +12,6 @@ i=5; a=(x y z); print $a[$[1+1]] ${a[$[1+2]]}; print $[i++] $i; print $[ [#16] 2
 --- a hash reached by name keeps its keys
 f() { local -A h=(a 1 b 2); local n=h; print ${(Pkv)n}; print ${${(P)n}[a]}; print ${#${(P)n}}; }; f
 typeset -A h; h=(a 1 b 2); n=h; print "${(@kv)${(P)n}}" ${(k)${(P)n}} ${(v)${(P)n}}; print ${${h}[a]} ${${(P)n}[(r)2]}; print ${${(P)n}[zz]}x
+
+--- an unclosed bracket fails its substitution alone, and "${@-x}" without arguments is no field
+print $(echo [a) x; print $(echo [a; echo b) y; n() { print $# }; n "${@-u}"; n "${@:-u}"; n a"${@-u}"b; n "${*-u}"

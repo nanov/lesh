@@ -916,6 +916,9 @@ namespace utility {
 builtin_result umask(shell_state& state, char** argv);
 builtin_result ulimit(shell_state& state, char** argv);
 builtin_result type(shell_state& state, char** argv);
+// `command -V name...` in bash: `type`'s answers, with `who` in front of a
+// complaint; 1 when none of the names was found.
+int describe_names(shell_state& state, const char* who, char* const* names);
 builtin_result hash(shell_state& state, char** argv);
 } // namespace utility
 
@@ -969,6 +972,9 @@ void list_bash_options(const shell_state& state, output_sink& out, bool reusable
 [[nodiscard]] std::string_view bash_option_name(char letter) noexcept;
 // `$-` in the bash preset.
 void join_bash_flags(const shell_state& state, lesh::tl::string& out);
+// Which of them are on, a bit each, and that put back: `local -`.
+[[nodiscard]] uint32_t bash_set_options(const shell_state& state) noexcept;
+void restore_bash_set_options(shell_state& state, uint32_t on);
 // $SHELLOPTS or $BASHOPTS as the environment brought it: each name turned on.
 void take_bash_option_list(shell_state& state, bool set_names, std::string_view list);
 // One shopt option (a row of shopt::kTable), and the listing of all.

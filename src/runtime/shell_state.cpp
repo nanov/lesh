@@ -42,6 +42,7 @@
 #include <pwd.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/random.h>
 #include <sys/utsname.h>
 #include <unistd.h>
 
@@ -136,6 +137,9 @@ tl::string resolve_own_path() {
 thread_local const char* t_refusal = nullptr;
 // element_target's refusal of a scalar, compared by address.
 constexpr const char* kScalarRefusal = "subscript assignment to a scalar is not supported";
+// array_target's refusal of an Array whose elements have attributes (#469),
+// compared by address: write_derived makes the write again.
+constexpr const char* kDeriveFirst = "attributes";
 // An odd list for a hash, which zsh words without the name.
 constexpr const char* kOddPairs = "bad set of key/value pairs for associative array";
 // A refusal that names the value (#262), worded into storage that outlives the
@@ -270,22 +274,27 @@ bool prompt_partner(std::string_view name, std::string_view& partner) noexcept {
 		case 5:  return name == "FPATH" || name == "fpath" || name == "SHLVL";
 		case 6:
 			return name == "OPTIND" || name == "BUFFER" || name == "CURSOR" ||
-			       name == "CDPATH" || name == "cdpath" || name == "PROMPT" || name == "LC_ALL" || name == "RANDOM";
+			       name == "CDPATH" || name == "cdpath" || name == "PROMPT" || name == "LC_ALL" || name == "RANDOM" ||
+			       name == "GROUPS";
 		case 7:
 			return name == "LBUFFER" || name == "RBUFFER" || name == "MANPATH" ||
 			       name == "manpath" || name == "PROMPT2" || name == "PROMPT3" ||
 			       name == "PROMPT4" || name == "RPROMPT" || name == "SECONDS" ||
-			       name == "BASHPID";
+			       name == "BASHPID" || name == "SRANDOM";
 		case 8:
 			return name == "FUNCNEST" || name == "SAVEHIST" || name == "HISTSIZE" ||
 			       name == "MAILPATH" || name == "mailpath" || name == "NO_COLOR" ||
 			       name == "RPROMPT2" || name == "CLICOLOR" || name == "LC_CTYPE" ||
-			       name == "BASHOPTS" || name == "FUNCNAME" || name == "dirstack";
+			       name == "BASHOPTS" || name == "FUNCNAME" || name == "DIRSTACK" ||
+			       name == "dirstack";
 		case 9:  return name == "WORDCHARS" || name == "COLORTERM" || name == "SHELLOPTS";
-		case 10: return name == "pipestatus" || name == "PIPESTATUS" || name == "GLOBIGNORE";
+		case 10: return name == "pipestatus" || name == "PIPESTATUS" || name == "GLOBIGNORE" ||
+			       name == "BASH_ARGV0";
 		case 11:
 			return name == "MODULE_PATH" || name == "module_path" || name == "BASH_SOURCE" ||
 			       name == "BASH_LINENO";
+		case 13: return name == "BASH_SUBSHELL" || name == "BASH_VERSINFO" ||
+			        (name[0] == 'L' && is_ui_setting(name));
 		case 12: return name == "LESH_HISTDIR" || is_ui_setting(name);
 		case 14: return name == "CLICOLOR_FORCE" || (name[0] == 'L' && is_ui_setting(name));
 		// Past twelve bytes only the UI's settings are hooked: one byte read
@@ -1200,11 +1209,17 @@ namespace {
 enum class computed : uint8_t {
 	none, random, seconds, ostype, host, machtype, vendor, cputype, username, logname, status,
 	argc, oldpwd, epochseconds, epochrealtime, home, shellopts, bashopts,
-	shell, bash_command, eval_context, subshell, bash_path, bash_pid
+	shell, bash_command, eval_context, subshell, bash_path, bash_pid, bash_argv0, srandom,
+	bash_version, bash_machtype
 };
 
 struct computed_row { std::string_view name; computed what; uint8_t shells; };
 constexpr uint8_t kZshHas = 1, kBashHas = 2;
+
+// $BASH_VERSINFO in the bash preset, but for the machine at its end: the
+// release whose features scripts may ask for by number, and `lesh` where bash
+// has `release`. $BASH_VERSION is the same as one text.
+constexpr std::string_view kBashVersion[] = {"5", "2", "0", "1", "lesh"};
 constexpr computed_row kComputedRows[] = {
 	{"RANDOM", computed::random, kZshHas | kBashHas}, {"SECONDS", computed::seconds, kZshHas | kBashHas},
 	{"OSTYPE", computed::ostype, kZshHas | kBashHas}, {"HOST", computed::host, kZshHas},
@@ -1220,6 +1235,9 @@ constexpr computed_row kComputedRows[] = {
 	{"ZSH_SUBSHELL", computed::subshell, kZshHas},
 	{"SHELL", computed::shell, kBashHas}, {"BASH_COMMAND", computed::bash_command, kBashHas},
 	{"BASH", computed::bash_path, kBashHas}, {"BASHPID", computed::bash_pid, kBashHas},
+	{"BASH_SUBSHELL", computed::subshell, kBashHas}, {"BASH_ARGV0", computed::bash_argv0, kBashHas},
+	{"SRANDOM", computed::srandom, kBashHas}, {"BASH_VERSION", computed::bash_version, kBashHas},
+	{"MACHTYPE", computed::bash_machtype, kBashHas},
 };
 constexpr name_filter kComputedNames = [] {
 	name_filter names;
@@ -1228,12 +1246,20 @@ constexpr name_filter kComputedNames = [] {
 	return names;
 }();
 
+// The ones a write reaches.
+constexpr name_filter kAssignedComputed = [] {
+	name_filter names;
+	for (const std::string_view name : {"RANDOM", "SECONDS", "BASHPID", "BASH_SUBSHELL", "BASH_ARGV0", "SRANDOM"})
+		names.add(name);
+	return names;
+}();
+
 // Which one `name` is under `shell`: dash has none of them.
 [[gnu::cold, gnu::noinline]] computed computed_named(std::string_view name, emulation shell) noexcept {
 	const uint8_t mine = shell == emulation::sh ? 0 : shell == emulation::bash ? kBashHas : kZshHas;
 	for (const computed_row& r : kComputedRows)
-		if (r.name == name)
-			return (r.shells & mine) != 0 ? r.what : computed::none;
+		if (r.name == name && (r.shells & mine) != 0)
+			return r.what;
 	return computed::none;
 }
 
@@ -1343,6 +1369,24 @@ bool shell_state::lookup_computed(std::string_view name, std::string_view& value
 			                             static_cast<double>(passed) / 1e9);
 			break;
 		}
+		case computed::bash_version:
+			length = std::snprintf(text, room, "%s.%s.%s(%s)-%s", kBashVersion[0].data(),
+			                       kBashVersion[1].data(), kBashVersion[2].data(),
+			                       kBashVersion[3].data(), kBashVersion[4].data());
+			break;
+		case computed::bash_machtype: {
+			std::string_view os;
+			utsname system{};
+			if (::uname(&system) != 0 || !lookup_computed("OSTYPE", os))
+				return false;
+			const tl::small_string kind{os};
+#if defined(__linux__)
+			length = std::snprintf(text, room, "%s-pc-%s", system.machine, kind.c_str());
+#else
+			length = std::snprintf(text, room, "%s-apple-%s", system.machine, kind.c_str());
+#endif
+			break;
+		}
 		case computed::ostype:
 		case computed::machtype:
 		case computed::cputype: {
@@ -1404,6 +1448,14 @@ bool shell_state::lookup_computed(std::string_view name, std::string_view& value
 		case computed::bash_pid:
 			length = std::snprintf(text, room, "%d", static_cast<int>(::getpid()));
 			break;
+		case computed::bash_argv0: value = script_name_value(); return true;
+		case computed::srandom: {
+			uint32_t number = 0;
+			if (::getentropy(&number, sizeof number) != 0)
+				return false;
+			length = std::snprintf(text, room, "%u", number);
+			break;
+		}
 		case computed::shell: {
 			const passwd* const user = ::getpwuid(::getuid());
 			if (user == nullptr || user->pw_shell == nullptr)
@@ -1417,7 +1469,8 @@ bool shell_state::lookup_computed(std::string_view name, std::string_view& value
 			break;
 		case computed::oldpwd: return lookup("PWD", value);
 		case computed::subshell:
-			length = std::snprintf(text, room, "%u", _subshell_forks + static_cast<uint32_t>(_layers.size()));
+			length = std::snprintf(text, room, "%lld",
+			                       static_cast<long long>(_computed.subshells + open_subshells()));
 			break;
 		case computed::eval_context: {
 			const array_view all = zsh_array_view(zsh_array::eval_context);
@@ -1503,15 +1556,22 @@ bool shell_state::is_bash_option_list(std::string_view name) const noexcept {
 // the name is an ordinary variable.
 bool shell_state::assign_computed(std::string_view name, std::string_view value) {
 	const computed what = computed_named(name, current_emulation().shell);
-	// bash takes a write to $BASHPID and drops it.
-	if (what == computed::bash_pid && !((_computed.unset >> static_cast<unsigned>(what)) & 1u))
-		return true;
-	if ((what != computed::random && what != computed::seconds) ||
-	    (_computed.unset >> static_cast<unsigned>(what) & 1u) != 0 || _vars.find(name) != nullptr)
+	if ((_computed.unset >> static_cast<unsigned>(what) & 1u) != 0 || _vars.find(name) != nullptr)
 		return false;
+	switch (what) {
+		case computed::bash_pid:
+		case computed::srandom: return true;  // bash takes the write and drops it
+		case computed::bash_argv0: set_script_name(value); return true;
+		case computed::random:
+		case computed::seconds:
+		case computed::subshell: break;
+		default: return false;
+	}
 	const tl::small_string text{value};
 	const double number = std::strtod(text.c_str(), nullptr);
-	if (what == computed::random)
+	if (what == computed::subshell)
+		_computed.subshells = static_cast<int64_t>(number) - open_subshells();
+	else if (what == computed::random)
 		_computed.random = (static_cast<uint32_t>(static_cast<int64_t>(number)) * 2654435761u) | 1u;
 	else
 		_computed.started = monotonic_nanoseconds() - static_cast<int64_t>(number * 1e9);
@@ -2225,13 +2285,13 @@ bool shell_state::set_variable(std::string_view name, std::string_view value, co
 	// write a script makes - skips the editor's names, OPTIND, PATH, FUNCNEST
 	// and the history settings in a switch on its length.
 	const bool hooked = has_write_hook(name);
-	if (hooked && (name == "RANDOM" || name == "SECONDS" || name == "BASHPID") && assign_computed(name, value))
+	if (hooked && kAssignedComputed.may_have(name) && assign_computed(name, value))
 		return true;
 	if (hooked && is_bash_option_list(name)) [[unlikely]]
 		return false;
 	// bash takes a write to $FUNCNAME and its like, and drops it.
 	if (hooked && call_list_named(name) != call_list::none) [[unlikely]]
-		return true;
+		return call_list_named(name) != call_list::version;
 	// The line being edited (#186): a write is the console's to collect, and
 	// outside a bound function it is refused - which every caller reports
 	// through `report_readonly`, worded by the console's reason.
@@ -2488,7 +2548,9 @@ bool shell_state::unset(std::string_view name) {
 		unset_statuses(name);
 	if (zsh_array_named(name) != zsh_array::none) [[unlikely]]
 		return set_array(name, {});
-	if (const call_list calls = call_list_named(name); calls != call_list::none) [[unlikely]]
+	if (const call_list calls = call_list_named(name); calls == call_list::version) [[unlikely]]
+		return false;
+	else if (calls != call_list::none) [[unlikely]]
 		_call_lists_gone |= static_cast<uint8_t>(1u << static_cast<unsigned>(calls));
 	if (kComputedNames.may_have(name) && is_bash_option_list(name)) [[unlikely]]
 		return false;
@@ -2862,6 +2924,30 @@ void shell_state::release_array(variable& v) noexcept {
 	v.array_slot = 0;
 }
 
+template <typename Write>
+[[gnu::noinline, gnu::cold]] bool shell_state::write_derived(std::string_view name,
+                                                             std::span<const std::string_view> list,
+                                                             Write write) {
+	const bool pairs = is_hash(name);
+	const uint8_t attrs = attributes(name);
+	// Copied first: the arithmetic can write to the Array the list views.
+	tl::vector<tl::small_string> values;
+	for (const std::string_view e : list)
+		values.emplace_back(e);
+	for (size_t i = pairs ? 1 : 0; i < values.size(); i += pairs ? 2 : 1) {
+		const tl::small_string raw{values[i].view()};
+		if (!derive_value(attrs, 0, raw, values[i], true, 0, 0, 10))
+			return false;
+	}
+	tl::vector<std::string_view> derived;
+	for (const tl::small_string& v : values)
+		derived.push_back(v.view());
+	const bool was = std::exchange(_writes_derived, true);
+	const bool ok = write(std::span<const std::string_view>{derived.data(), derived.size()});
+	_writes_derived = was;
+	return ok;
+}
+
 shell_state::variable* shell_state::array_target(std::string_view name, bool& created) {
 	t_refusal = nullptr;
 	created = false;
@@ -2906,6 +2992,8 @@ shell_state::variable* shell_state::array_target(std::string_view name, bool& cr
 	}
 	// The hooks every write runs, after the readonly test as set_variable's are.
 	if (hooked) [[unlikely]] {
+		if (name.size() == 13 && call_list_named(name) == call_list::version)
+			return nullptr;
 		if (name == "OPTIND")
 			_getopts_offset = 0, ++_optind_writes;
 		if (name == "PATH")
@@ -2928,7 +3016,12 @@ shell_state::variable* shell_state::array_target(std::string_view name, bool& cr
 		// An Array carries -U and no value attribute (#285): zsh's `typeset
 		// -R10 a=(x y)` justifies nothing.
 		if ((it->attrs & kValueAttributes) != 0) [[unlikely]] {
-			const uint8_t keep = it->attrs & (attr_unique | attr_tied);
+			const bool bash = _options.on(zsh_opt::opt::basharrays);
+			if (bash && !_writes_derived) {
+				t_refusal = kDeriveFirst;
+				return nullptr;
+			}
+			const uint8_t keep = bash ? it->attrs : it->attrs & (attr_unique | attr_tied);
 			clear_attributes(*it, name);
 			it->attrs = keep;
 		}
@@ -3009,7 +3102,9 @@ bool shell_state::set_array(std::string_view name, std::span<const std::string_v
 	bool created = false;
 	variable* v = array_target(name, created);
 	if (v == nullptr)
-		return false;
+		return t_refusal == kDeriveFirst && write_derived(name, elements, [&](auto list) {
+			return set_array(name, list);
+		});
 	if (holds_hash(*v)) [[unlikely]]
 		return fill_hash(*v, elements, false);
 	if (fill_array(*v, elements, false)) {
@@ -3029,7 +3124,9 @@ bool shell_state::append_array(std::string_view name, std::span<const std::strin
 	bool created = false;
 	variable* v = array_target(name, created);
 	if (v == nullptr)
-		return false;
+		return t_refusal == kDeriveFirst && write_derived(name, elements, [&](auto list) {
+			return append_array(name, list);
+		});
 	if (holds_hash(*v)) [[unlikely]]
 		return fill_hash(*v, elements, true);
 	if (fill_array(*v, elements, true)) {
@@ -3048,7 +3145,7 @@ bool shell_state::append_array(std::string_view name, std::span<const std::strin
 }
 
 shell_state::variable* shell_state::element_target(std::string_view name, bool& created,
-                                                   bool& made) {
+                                                   element_home& made) {
 	variable* v = array_target(name, created);
 	if (v == nullptr)
 		return nullptr;
@@ -3061,10 +3158,11 @@ shell_state::variable* shell_state::element_target(std::string_view name, bool& 
 		t_refusal = "attempt to set slice of associative array";
 		return nullptr;
 	}
-	if (v->array_slot == 0) {
-		(void)make_array(*v);
+	if (!v->assigned) {
+		made = v->array_slot == 0 ? element_home::now_array : element_home::now_assigned;
+		if (v->array_slot == 0)
+			(void)make_array(*v);
 		v->assigned = true;
-		made = true;
 	}
 	return v;
 }
@@ -3333,13 +3431,25 @@ bool shell_state::splice(std::string_view name, int64_t first, int64_t last,
 		last = zsh_opt::range_side(last);
 	}
 	bool created = false;
-	bool made = false;
+	element_home made = element_home::was_there;
 	variable* v = element_target(name, created, made);
 	if (v == nullptr) {
+		if (t_refusal == kDeriveFirst)
+			return write_derived(name, with,
+			                     [&](auto list) { return splice(name, first, last, list); });
 		if (t_refusal == kScalarRefusal && with.size() == 1 && _options.on(zsh_opt::opt::basharrays))
 			return splice_by_index(name, nullptr, first, with[0]);
 		return write_scalar_characters(name, first, last, with, false);
 	}
+	const auto undo = [&] {
+		if (made == element_home::was_there)
+			return;
+		if (made == element_home::now_array)
+			release_array(*v);
+		v->assigned = false;
+		if (created)
+			erase_variable(_vars.find(name));
+	};
 	array_storage& a = storage_of(*v);
 	const size_t count = a.ends.size();
 	// Two tests for the gaps (#349): one for an Array that has them, and one,
@@ -3347,13 +3457,12 @@ bool shell_state::splice(std::string_view name, int64_t first, int64_t last,
 	if (a.extra != nullptr || static_cast<uint64_t>(first) > count + 1) [[unlikely]] {
 		if (first == last && with.size() == 1 &&
 		    (a.extra != nullptr || _options.on(zsh_opt::opt::basharrays))) {
+			// bash: a declared name with no value counts back from one element.
+			if (first == -1 && made == element_home::now_array && (!created || is_local(name)))
+				first = 1;
 			const bool ok = splice_by_index(name, v, first, with[0]);
-			if (!ok && made) {
-				release_array(*v);
-				v->assigned = false;
-				if (created)
-					erase_variable(_vars.find(name));
-			}
+			if (!ok)
+				undo();
 			return ok;
 		}
 		if (a.extra != nullptr) {
@@ -3370,12 +3479,8 @@ bool shell_state::splice(std::string_view name, int64_t first, int64_t last,
 		const size_t upto = to < static_cast<int64_t>(from) ? from - 1 : static_cast<size_t>(to);
 		ok = replace_elements(a, from - 1, upto, with);
 	}
-	if (!ok && made) {
-		release_array(*v);
-		v->assigned = false;
-		if (created)
-			erase_variable(_vars.find(name));
-	}
+	if (!ok)
+		undo();
 	if (ok && (v->attrs & attr_unique) != 0) [[unlikely]] {
 		// The new elements, with the empty ones that fill a gap before them.
 		const size_t at = std::min(from - 1, count);
@@ -3409,7 +3514,13 @@ bool shell_state::append_element(std::string_view name, int64_t index, std::stri
 	} else if (set && zsh_opt::index_named(index, 1) == 0) {
 		joined.assign(now.scalar);  // bash's `s[0]+=v` (#349)
 	}
-	joined.append(value);
+	if ((attributes(name) & attr_integer) != 0 && !joined.empty()) [[unlikely]] {
+		joined.append("+(");
+		joined.append(value);
+		joined.push_back(')');
+	} else {
+		joined.append(value);
+	}
 	return set_element(name, index, joined);
 }
 
@@ -3580,8 +3691,8 @@ template <bool Whole>
 				                static_cast<uint32_t>(l.value_ends.size())};
 				return true;
 			}
-			if (name.size() == 10)
-				return answer_statuses(name, out);
+			if (name.size() == 10 && answer_statuses(name, out))
+				return true;
 			if (call_list_named(name) != call_list::none) [[unlikely]]
 				return answer_calls(name, out);
 			if (kZshArrayNames.may_have(name) && answer_zsh_array(name, out)) [[unlikely]]
@@ -3622,6 +3733,9 @@ shell_state::call_list shell_state::find_call_list(std::string_view name) const 
 	const call_list which = name == "FUNCNAME"      ? call_list::function
 	                        : name == "BASH_SOURCE" ? call_list::source
 	                        : name == "BASH_LINENO" ? call_list::line
+	                        : name == "GROUPS"      ? call_list::groups
+	                        : name == "DIRSTACK"    ? call_list::directories
+	                        : name == "BASH_VERSINFO" ? call_list::version
 	                                                : call_list::none;
 	return current_emulation().shell == emulation::bash &&
 	               (_call_lists_gone >> static_cast<unsigned>(which) & 1u) == 0
@@ -3650,6 +3764,35 @@ array_view shell_state::call_stack(call_list which) const {
 		bytes.append(text.data(), text.size());
 		ends.push_back(static_cast<uint32_t>(bytes.size()));
 	};
+	const auto all = [&](size_t count) {
+		return array_view{bytes.data(), ends.data(), static_cast<uint32_t>(count)};
+	};
+	if (which == call_list::groups) {
+		tl::vector<gid_t> groups;
+		groups.resize(static_cast<size_t>(std::max(::getgroups(0, nullptr), 0)));
+		const int count = ::getgroups(static_cast<int>(groups.size()), groups.data());
+		// The process's own group leads, once.
+		const gid_t own = ::getgid();
+		add(tl::decimal{own}.view());
+		for (int i = 0; i < count; ++i)
+			if (groups[static_cast<size_t>(i)] != own)
+				add(tl::decimal{groups[static_cast<size_t>(i)]}.view());
+		return all(ends.size());
+	}
+	if (which == call_list::directories) {
+		add(logical_working_directory());
+		for (const tl::string& dir : directory_stack())
+			add(dir);
+		return all(ends.size());
+	}
+	if (which == call_list::version) {
+		for (const std::string_view part : kBashVersion)
+			add(part);
+		std::string_view machine;
+		(void)lookup_computed("MACHTYPE", machine);
+		add(machine);
+		return all(ends.size());
+	}
 	bool in_function = false;
 	for (const call_frame* f = _call_frame; f != nullptr; f = f->outer) {
 		if (f->what != call_frame::kind::function && f->what != call_frame::kind::file)
@@ -3937,7 +4080,14 @@ void shell_state::restore_value(saved_value&& saved) {
 		return;
 	}
 	bool created = false;
-	variable* v = array_target(saved.name, created);
+	variable* v = nullptr;
+	if (_options.on(zsh_opt::opt::basharrays)) [[unlikely]] {
+		const bool was = std::exchange(_writes_derived, true);  // the elements as they were
+		v = array_target(saved.name, created);
+		_writes_derived = was;
+	} else {
+		v = array_target(saved.name, created);
+	}
 	if (v == nullptr)
 		return;
 	array_storage& a = make_array(*v);
@@ -4013,7 +4163,9 @@ bool shell_state::make_hash(std::string_view name, bool declared) {
 		return false;
 	}
 	bool created = false;
+	const bool was = std::exchange(_writes_derived, true);
 	variable* v = array_target(name, created);
+	_writes_derived = was;
 	if (v == nullptr)
 		return false;
 	array_storage& a = make_array(*v);
@@ -4126,6 +4278,23 @@ bool shell_state::set_key(std::string_view name, std::string_view key, std::stri
 	if (key.empty() && _options.on(zsh_opt::opt::basharrays)) [[unlikely]] {
 		t_refusal = "bad array subscript";
 		return false;
+	}
+	if ((v->attrs & kValueAttributes) != 0 && !_writes_derived) [[unlikely]] {
+		tl::string text;
+		if (const tl::small_string* const was = storage_of(*v).hash()->map.find(key);
+		    append && was != nullptr && (v->attrs & attr_integer) != 0) {
+			text.append(was->view());
+			text.append("+(");
+			text.append(value);
+			text.push_back(')');
+			append = false;
+		} else {
+			text.append(value);
+		}
+		const tl::string at{key};
+		const std::string_view pair[] = {at, text};
+		return write_derived(name, pair,
+		                     [&](auto list) { return set_key(name, list[0], list[1], append); });
 	}
 	hash_storage& h = *storage_of(*v).hash();
 	// The key and value may view an entry of this hash (`h[$h[a]]=$h[b]`),
@@ -4772,7 +4941,7 @@ shell_state::write_slow(variable& v, std::string_view name, std::string_view val
 			v.where = *where;
 		return write_tied(v, name, value, t) ? write_outcome::written : write_outcome::refused;
 	}
-	if ((v.attrs & kValueAttributes) == 0)
+	if ((v.attrs & kValueAttributes) == 0 || v.array_slot != 0)
 		return write_outcome::plain;
 	if (where != nullptr)
 		v.where = *where;
@@ -5143,9 +5312,15 @@ bool shell_state::change_attributes(std::string_view name, uint8_t on, uint8_t o
 	if (v.readonly && (on != 0 || off != 0))
 		return false;
 	if (v.array_slot != 0) {
-		// An Array takes -U and nothing else.
+		// An Array takes -U and nothing else; bash's takes -i, -l and -u for the
+		// elements written from here on.
 		const uint8_t was = v.attrs;
-		v.attrs = static_cast<uint8_t>((v.attrs | (on & attr_unique)) & ~(off & attr_unique));
+		const auto taken = static_cast<uint8_t>(
+			_options.on(zsh_opt::opt::basharrays) ? attr_integer | attr_lower | attr_upper
+			                                      : attr_unique);
+		if ((on & taken & (attr_lower | attr_upper)) != 0)
+			v.attrs &= static_cast<uint8_t>(~(attr_lower | attr_upper));
+		v.attrs = static_cast<uint8_t>((v.attrs | (on & taken)) & ~(off & taken));
 		if ((v.attrs & attr_unique) != 0 && (was & attr_unique) == 0 && !holds_hash(v)) {
 			make_unique(v);
 			after_array_write(name, v);
@@ -5166,6 +5341,19 @@ bool shell_state::change_attributes(std::string_view name, uint8_t on, uint8_t o
 			if (!write_tied(v, name, held.view(), t))
 				return false;
 		}
+	}
+	// bash changes no value here: -i, -l and -u act on the writes that follow.
+	if (_options.on(zsh_opt::opt::basharrays)) [[unlikely]] {
+		uint8_t was = v.attrs;
+		if ((on & (attr_lower | attr_upper)) != 0)
+			was &= static_cast<uint8_t>(~(attr_lower | attr_upper));
+		const auto now = static_cast<uint8_t>((was | on) & ~off);
+		if (((v.attrs | now) & kValueAttributes) != 0)
+			_attribute_extras[name].raw = v.value;
+		if ((now & kValueAttributes) == 0)
+			clear_attributes(v, name);
+		v.attrs = now;
+		return true;
 	}
 	// A tied scalar whose value the change rewrote rewrites its array (#367).
 	const auto follow = [&] {
@@ -5227,11 +5415,12 @@ bool shell_state::change_attributes(std::string_view name, uint8_t on, uint8_t o
 bool shell_state::append_scalar(std::string_view name, std::string_view value) {
 	if (_editor_console == nullptr) {
 		const auto it = _vars.find(name);
-		if (it != nullptr && it->assigned && it->array_slot == 0 &&
-		    (it->attrs & kValueAttributes) != 0) [[unlikely]] {
+		if (it != nullptr && it->assigned && (it->attrs & kValueAttributes) != 0) [[unlikely]] {
 			name = read_name(name);
 			const auto extra = _attribute_extras.find(name);
-			const std::string_view was = extra != nullptr ? extra->raw.view() : it->value.view();
+			std::string_view was = extra != nullptr ? extra->raw.view() : it->value.view();
+			if (it->array_slot != 0 && !lookup(name, was))
+				was = (it->attrs & attr_integer) != 0 ? "0" : "";
 			tl::string joined;
 			// zsh: `+=` on an integer adds.
 			if ((it->attrs & attr_integer) != 0) {
@@ -6480,11 +6669,23 @@ void shell_state::put_option_state(const option_state& saved) noexcept {
 	refresh_recorded_mode();
 }
 
+void shell_state::localize_set_options() {
+	const auto level = static_cast<uint32_t>(_scope_marks.size());
+	if (!_local_options.empty() && _local_options.back().level == level)
+		return;
+	_local_options.push_back({level, bash_set_options(*this)});
+	_restore_through = std::max(_restore_through, level);
+}
+
 // Leaving call `level`. zsh's doshfunc: the options come back when the call
 // returns with LOCAL_OPTIONS on (the value at the return is the one that
 // counts) or when it ran under a sticky emulation it installed; the traps it
 // saved under LOCAL_TRAPS come back either way.
 void shell_state::restore_call(uint32_t level, bool restore_options) noexcept {
+	if (!_local_options.empty() && _local_options.back().level == level) [[unlikely]] {
+		restore_bash_set_options(*this, _local_options.back().on);
+		_local_options.pop_back();
+	}
 	if (_options_saved_through == level) {
 		option_snapshot& top = _option_snapshots.back();
 		if (restore_options || _options.on(zsh_opt::opt::localoptions))
@@ -6517,7 +6718,8 @@ void shell_state::restore_call(uint32_t level, bool restore_options) noexcept {
 		_saved_traps.pop_back();
 	}
 	const uint32_t traps = _saved_traps.empty() ? 0 : _saved_traps.back().level;
-	_restore_through = std::max(_options_saved_through, traps);
+	_restore_through = std::max({_options_saved_through, traps,
+	                             _local_options.empty() ? 0 : _local_options.back().level});
 }
 
 // zsh's dosavetrap rule: under LOCAL_TRAPS for any condition, and for EXIT

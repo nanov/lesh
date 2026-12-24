@@ -86,6 +86,15 @@ bool is_ifs_whitespace(char c, std::string_view ifs) noexcept {
 	return (c == ' ' || c == '\t' || c == '\n') && is_ifs(c, ifs);
 }
 
+// The length of the character `text` starts with, a byte of which is in `ifs`:
+// zero when the character itself is not, or when `text` starts inside one.
+size_t ifs_character(std::string_view text, std::string_view ifs) noexcept {
+	const auto lead = static_cast<unsigned char>(text[0]);
+	const size_t length = lead < 0xc0 ? 0 : lead < 0xe0 ? 2 : lead < 0xf0 ? 3 : lead < 0xf8 ? 4 : 1;
+	return ifs.find(text.substr(0, length)) != std::string_view::npos ? std::min(length, text.size())
+	                                                                 : 0;
+}
+
 // True for an unterminated construct whose DELIMITERS this file strips off the
 // segment before working on what is left. An unterminated one means the bytes it
 // would strip are not there, and the arithmetic case then re-expands the segment
@@ -424,6 +433,28 @@ void parse_substring(std::string_view rest, parsed_parameter& out) noexcept {
 	out.length = out.has_length ? rest.substr(colon + 1) : std::string_view{};
 }
 
+// bash's `${name/...}` (#469): no anchor after the doubled slash, whose pattern
+// is never empty - `${x////c}` replaces each `/` by `c` - and no `#%`.
+[[gnu::noinline]] void parse_bash_replacement(std::string_view body,
+                                              parsed_parameter& out) noexcept {
+	const char* const before =
+		out.subscripts.empty() ? out.name.data() + out.name.size()
+		                       : out.subscripts.data() + out.subscripts.size();
+	std::string_view rest = body.substr(static_cast<size_t>(before - body.data()) + 1);
+	const char kind = rest.empty() ? '\0' : rest[0];
+	out.kind = kind == '/'   ? replace_kind::all
+	           : kind == '#' ? replace_kind::prefix
+	           : kind == '%' ? replace_kind::suffix
+	                         : replace_kind::first;
+	if (out.kind != replace_kind::first)
+		rest.remove_prefix(1);
+	const size_t from = kind == '/' && rest.starts_with('/') ? 1 : 0;
+	const size_t slash = unnested(rest.substr(from), '/');
+	out.argument = rest.substr(0, slash == std::string_view::npos ? slash : from + slash);
+	out.replacement =
+		slash == std::string_view::npos ? std::string_view{} : rest.substr(from + slash + 1);
+}
+
 // `${name/` has been read: pattern substitution (#240). `rest` is what follows
 // that slash, or for zsh's `${name:/pat/rep}` what follows `:/`.
 //
@@ -735,13 +766,24 @@ template <bool Literal>
 void expander::append_split(std::string_view bytes,
                             tl::arena_array<std::string_view>& out) noexcept {
 	const std::string_view ifs = _params.ifs();
-	for (const char c : bytes) {
+	for (size_t i = 0; i < bytes.size(); ++i) {
+		const char c = bytes[i];
 		if (!is_ifs(c, ifs)) {
 			if constexpr (Literal)
 				if (_pattern != nullptr && is_pattern_syntax(c))
 					escape_in_pattern();
 			push_byte(c);
 			continue;
+		}
+		// zsh and bash split at characters, dash at bytes.
+		if (static_cast<unsigned char>(c) >= 0x80 &&
+		    (modifiers_on() || _options.on(zsh_opt::opt::basharrays))) [[unlikely]] {
+			const size_t length = ifs_character(bytes.substr(i), ifs);
+			if (length == 0) {
+				push_byte(c);
+				continue;
+			}
+			i += length - 1;
 		}
 		const bool white = is_ifs_whitespace(c, ifs);
 		if (_run == split_run::none) {
@@ -775,7 +817,9 @@ void expander::append_split(std::string_view bytes,
 
 void expander::next_split_element(tl::arena_array<std::string_view>& out) noexcept {
 	const std::string_view ifs = _params.ifs();
-	if (!ifs.empty() && modifiers_on())
+	// bash joins by a first character that is no white space, and splits that.
+	if (!ifs.empty() && (modifiers_on() || (!is_ifs_whitespace(ifs[0], ifs) &&
+	                                        _options.on(zsh_opt::opt::basharrays))))
 		append_split(ifs.substr(0, 1), out);
 	else
 		finish_field(out);
@@ -1253,9 +1297,8 @@ bool expander::emit_elements(array_view elements, uint32_t first, uint32_t last,
 	}
 	if (!ctx.split) {
 		// One value: "$f", x=$f, x="$f[@]" - joined by IFS's first character, as
-		// "$*" is, so `IFS=:; echo "$f"` prints `a:b`.
-		const std::string_view sep = _params.ifs();
-		const char joiner = sep.empty() ? '\0' : sep[0];
+		// "$*" is, so `IFS=:; echo "$f"` prints `a:b`. bash's `[@]` by a space.
+		const char joiner = value_joiner(as_fields);
 		for (uint32_t i = first; i < last; ++i) {
 			if (i > first && joiner != '\0')
 				append_value(std::string_view(&joiner, 1), ctx);
@@ -2485,6 +2528,14 @@ expander::array_step expander::expand_array_parameter(
 		if (_options.on(zsh_opt::opt::ksharrays))
 			subscripts = "[0]";
 	}
+	if (_options.on(zsh_opt::opt::basharrays) &&
+	    syntax::subscript_end(subscripts, 0, subscripts_quoted) != subscripts.size()) [[unlikely]] {
+		bad_substitution(body);  // `${a[0][0]}` has one subscript too many
+		_fatal_error = true;
+		step.status = expansion_status::expansion_error;
+		step.handled = true;
+		return step;
+	}
 	selection sel;
 	const expansion_status selected = select_subscripts(name, subscripts, subscripts_quoted, sel);
 	if (selected != expansion_status::ok) {
@@ -2519,6 +2570,8 @@ expander::array_step expander::expand_array_parameter(
 				step.handled = true;
 				return step;
 			}
+			if (whole)
+				step.name = name;  // refused by its name under `set -u`
 		}
 		step.found = sel.found;
 		step.value = sel.scalar;
@@ -2576,7 +2629,8 @@ expander::array_step expander::expand_array_parameter(
 			return step;
 		}
 		step.no_content =
-			!emit_elements(sel.elements, sel.first + first, sel.first + last, sel.as_fields, ctx, out);
+			!emit_elements(sel.elements, sel.first + first, sel.first + last,
+		                   sel.as_fields && (ctx.fields || !ctx.double_quoted), ctx, out);
 		return step;
 	}
 	if (op == param_op::filter) {
@@ -2628,11 +2682,13 @@ expander::array_step expander::expand_array_parameter(
 	// `${f:-d}`, `("" "")` is not. Absent goes on as an unset scalar would.
 	if (colon) {
 		const std::string_view sep = _params.ifs();
+		// bash joins `[@]` by a space here, whatever IFS is.
+		const bool spaced = sel.as_fields && _options.on(zsh_opt::opt::basharrays);
 		// zsh's `[@]` and `$@` are absent only with no element at all.
 		bool absent = !((sel.as_fields || !ctx.double_quoted) && !_options.on(zsh_opt::opt::basharrays) &&
 		                _options.on(zsh_opt::opt::zshdiagnostics)) || sel.first >= sel.last;
 		for (uint32_t i = sel.first; i < sel.last && absent; ++i)
-			absent = sel.elements[i].empty() && (i == sel.first || sep.empty());
+			absent = sel.elements[i].empty() && (i == sel.first || (sep.empty() && !spaced));
 		if (absent) {
 			step.handled = false;
 			return step;
@@ -3430,10 +3486,19 @@ bool expander::slice_elements(uint32_t n, const substring_bounds& b, uint32_t& f
 bool expander::slice_arguments(const substring_bounds& b, size_t& first,
                                size_t& last) noexcept {
 	const auto count = static_cast<int64_t>(_params.positional_count());
-	const int64_t base = b.offset == 0 ? 0 : 1;
-	const int64_t size = b.offset == 0 ? count + 1 : count;
+	// bash counts back from the end over `$0` too, and takes nothing from
+	// before it.
+	const bool from_end = b.offset < 0 && _options.on(zsh_opt::opt::basharrays);
+	if (from_end && count + 1 + b.offset < 0) {
+		first = last = 1;
+		return true;
+	}
+	const int64_t base = b.offset == 0 || from_end ? 0 : 1;
+	const int64_t size = base == 0 ? count + 1 : count;
 	int64_t start = 0;
-	if (b.offset > 0)
+	if (from_end)
+		start = count + 1 + b.offset;
+	else if (b.offset > 0)
 		start = b.offset - 1;
 	else if (b.offset < 0)
 		start = count + b.offset < 0 ? 0 : count + b.offset;
@@ -3463,8 +3528,15 @@ bool expander::slice_arguments(const substring_bounds& b, size_t& first,
 // where there is one value to make (`x=${@...}`, `x="${@...}"`), and split
 // unquoted, and glob-eligible unquoted as any value is (#213, #245). "${@...}"
 // with no parameters is no field at all, as "$@" is.
+char expander::value_joiner(bool at) const noexcept {
+	if (at && _options.on(zsh_opt::opt::basharrays))
+		return ' ';
+	const std::string_view ifs = _params.ifs();
+	return ifs.empty() ? '\0' : ifs[0];
+}
+
 template <class Each>
-void expander::each_argument(expand_context ctx, tl::arena_array<std::string_view>& out,
+void expander::each_argument(char joiner, expand_context ctx, tl::arena_array<std::string_view>& out,
                              bool& nothing, Each&& each) noexcept {
 	const size_t count = _params.positional_count();
 	if (ctx.double_quoted && ctx.fields && count == 0) {
@@ -3479,8 +3551,6 @@ void expander::each_argument(expand_context ctx, tl::arena_array<std::string_vie
 	const auto into_split = [&](std::string_view piece) {
 		append_unquoted(piece, ctx, split, out, false);
 	};
-	const std::string_view sep = _params.ifs();
-	const char joiner = sep.empty() ? '\0' : sep[0];
 	for (size_t i = 1; i <= count; ++i) {
 		std::string_view arg;
 		if (!_params.positional_at(i, arg))
@@ -3640,8 +3710,11 @@ std::string_view expander::substitute_captured(std::string_view value,
 // as ${x#pat}'s is, and shared by every parameter; what it expands is not content
 // of the word, so "${@#$u}" with no parameters is still zero fields.
 [[gnu::noinline]] expansion_status expander::expand_trim_arguments(
-	bool prefix, bool longest, std::string_view pattern, expand_context ctx,
+	char name, param_op op, std::string_view pattern, expand_context ctx,
 	tl::arena_array<std::string_view>& out, bool& nothing) noexcept {
+	const bool prefix = op == param_op::trim_prefix_short || op == param_op::trim_prefix_long;
+	const bool longest = op == param_op::trim_prefix_long || op == param_op::trim_suffix_long;
+	ctx.fields = ctx.fields && !(name == '*' && ctx.double_quoted);
 	const bool outer_empty_at = _saw_empty_at;
 	const bool outer_other = _saw_other_content;
 	const std::string_view pat = expand_to_value(
@@ -3653,7 +3726,7 @@ std::string_view expander::substitute_captured(std::string_view value,
 		                        .mode = lex_mode::word_interior});
 	_saw_empty_at = outer_empty_at;
 	_saw_other_content = outer_other;
-	each_argument(ctx, out, nothing, [&](std::string_view arg, const auto& into) {
+	each_argument(value_joiner(name == '@' && !ctx.double_quoted), ctx, out, nothing, [&](std::string_view arg, const auto& into) {
 		const size_t n = trim_match(pat, arg, prefix, longest);
 		if (n != no_match && n > 0)
 			arg = prefix ? arg.substr(n) : arg.substr(0, arg.size() - n);
@@ -3696,6 +3769,10 @@ std::string_view expander::substitute_captured(std::string_view value,
 		                                          .pattern = true,
 		                                          .literal_values = !_options.on(zsh_opt::opt::globsubst),
 		                                          .mode = lex_mode::word_interior});
+	// bash's empty pattern matches only where it is anchored.
+	if (pat.empty() && (kind == replace_kind::all || kind == replace_kind::first) &&
+	    _options.on(zsh_opt::opt::basharrays)) [[unlikely]]
+		replacement = {};
 	expand_context word = brace_ctx(ctx);
 	word.pattern = false;
 	char* const scratch =
@@ -3730,7 +3807,7 @@ std::string_view expander::substitute_captured(std::string_view value,
 		ctx.fields = false;
 	if (captured || ampersand) [[unlikely]] {
 		if (each) {
-			each_argument(ctx, out, nothing, [&](std::string_view arg, const auto& into) {
+			each_argument(value_joiner(name == "@" && !ctx.double_quoted), ctx, out, nothing, [&](std::string_view arg, const auto& into) {
 				into(substitute_captured(arg, search, kind, with, word, ampersand));
 			});
 			return expansion_status::ok;
@@ -3750,7 +3827,7 @@ std::string_view expander::substitute_captured(std::string_view value,
 	}
 
 	if (each) {
-		each_argument(ctx, out, nothing, [&](std::string_view arg, const auto& into) {
+		each_argument(value_joiner(name == "@" && !ctx.double_quoted), ctx, out, nothing, [&](std::string_view arg, const auto& into) {
 			substitute(arg, search, kind, with, into);
 		});
 		return expansion_status::ok;
@@ -3796,6 +3873,10 @@ bool expander::expand_unnamed(std::string_view pbody, expand_context ctx,
 		return true;
 	}
 	if (_options.on(zsh_opt::opt::basharrays)) {
+		// `${!!x}` and `${!#x}`: one prefix is all bash reads.
+		if (pbody.size() > 2 && pbody[0] == '!' && (pbody[1] == '!' || pbody[1] == '#') &&
+		    lesh::string_utils::is_valid_var_name_first_char(static_cast<unsigned char>(pbody[2])))
+			return false;
 		if (pbody.size() > 1 && pbody[0] == '!')
 			return expand_indirect(pbody.substr(1), ctx, out, status, no_content);
 		if (expand_transformed(pbody, ctx, out, status, no_content))
@@ -6521,7 +6602,7 @@ std::string_view expander::case_changed(std::string_view value, std::string_view
 			_field_started = true;
 			return expansion_status::ok;
 		}
-		each_argument(ctx, out, nothing, [&](std::string_view arg, const auto& into) {
+		each_argument(value_joiner(name == "@" && !ctx.double_quoted), ctx, out, nothing, [&](std::string_view arg, const auto& into) {
 			into(case_changed(arg, spelling, pat));
 		});
 		return expansion_status::ok;
@@ -7004,8 +7085,13 @@ expansion_status expander::expand_switched(std::string_view spec, bool braced,
 size_t expander::expand_unbraced_switch(std::string_view text, size_t at, expand_context ctx,
                                         tl::arena_array<std::string_view>& out,
                                         expansion_status& status) noexcept {
+	if (text[at] == '[')
+		return square_arithmetic(text, at, ctx, out, status);
+	// bash's `$"..."`, for translation, is the double quotes alone.
+	if (text[at] == '"')
+		return _options.on(zsh_opt::opt::basharrays) && ctx.mode != lex_mode::here_doc_body ? at : 0;
 	if (_options.on(zsh_opt::opt::posixidentifiers) ||
-	    std::string_view{"=~+^["}.find(text[at]) == std::string_view::npos)
+	    std::string_view{"=~+^"}.find(text[at]) == std::string_view::npos)
 		return 0;
 	if (text[at] == '+') {
 		// zsh's unbraced `$+name` and `$+name[sub]`: `${+name...}`.
@@ -7017,29 +7103,6 @@ size_t expander::expand_unbraced_switch(std::string_view text, size_t at, expand
 		if (_fatal_error)
 			status = expansion_status::expansion_error;
 		return e;
-	}
-	if (text[at] == '[') {
-		// zsh's older `$[...]`: `$((...))`.
-		const size_t close = syntax::subscript_end(text, static_cast<uint32_t>(at), false);
-		if (close == at)
-			return 0;
-		int64_t value = 0;
-		std::string_view shown;
-		const expansion_status evaluated =
-			evaluate_arithmetic_segment(text.substr(at + 1, close - at - 2), value, shown);
-		if (evaluated != expansion_status::ok) {
-			status = evaluated;
-			return close;
-		}
-		char digits[24];
-		if (shown.data() == nullptr)
-			shown = {digits, static_cast<size_t>(
-								 std::to_chars(digits, digits + sizeof digits, value).ptr - digits)};
-		if (ctx.split && _options.on(zsh_opt::opt::shwordsplit))
-			append_unquoted(shown, ctx, true, out);
-		else
-			append_value(shown, ctx);
-		return close;
 	}
 	if (text[at] == '^') {
 		// `$^name`: the text from here on, as `${^name}` writes it.
@@ -7488,9 +7551,14 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 					}
 				}
 				parsed_parameter p = parse_parameter(pbody);
-				if ((p.op == param_op::modify || p.op == param_op::substring) &&
-				    _options.on(zsh_opt::opt::basharrays)) [[unlikely]]
-					parse_bash_slice(pbody, p);
+				if ((p.op == param_op::modify || p.op == param_op::substring ||
+				     p.op == param_op::replace) &&
+				    _options.on(zsh_opt::opt::basharrays)) [[unlikely]] {
+					if (p.op == param_op::replace)
+						parse_bash_replacement(pbody, p);
+					else
+						parse_bash_slice(pbody, p);
+				}
 
 				if (p.op == param_op::invalid) [[unlikely]] {
 					const refused_step step =
@@ -7524,6 +7592,10 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 				//
 				// `${@:2:3}` is the same, over a run of the arguments rather than all
 				// of them - and only there can the run include `$0`, at index zero.
+				if ((p.op == param_op::use_default || p.op == param_op::assign_default ||
+				     p.op == param_op::error_if_unset || p.op == param_op::use_alternate) &&
+				    (p.name == "@" || p.name == "*")) [[unlikely]]
+					settle_arguments_operator(p.name, p.op, p.colon, ctx);
 				if ((p.op == param_op::none ||
 				     (p.op == param_op::substring && p.replacement.empty())) &&
 				    (p.name == "@" || p.name == "*")) {
@@ -7580,8 +7652,7 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 						// joins - the field list `"$@"` would make has nowhere to go, and
 						// keeping only the last field is what the old flag did (`x=$@`
 						// assigned `c`).
-						const std::string_view sep = _params.ifs();
-						const char joiner = sep.empty() ? '\0' : sep[0];
+						const char joiner = arguments_joiner(p.name, p.op, ctx);
 						for (size_t i = first; i < last; ++i) {
 							std::string_view arg;
 							if (!argument(i, arg))
@@ -7691,11 +7762,7 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 				// The colon variants treat an EMPTY value as unset. Without the
 				// colon only a genuinely unset parameter qualifies - a real
 				// difference that `${x:-d}` versus `${x-d}` turns on.
-				const bool absent = !found || (p.colon && value.empty() &&
-				                               !((p.name == "@" || (p.name == "*" && !ctx.double_quoted)) &&
-				                                 _params.positional_count() != 0 &&
-				                                 _options.on(zsh_opt::opt::zshdiagnostics) &&
-				                                 !_options.on(zsh_opt::opt::basharrays)));
+				const bool absent = !found || (p.colon && value.empty());
 
 				switch (p.op) {
 					// The argument of `-` and `+` is expanded IN PLACE, in the context
@@ -7825,14 +7892,8 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 						const bool joins = p.name == "*" && ctx.double_quoted;
 						if (p.name == "@" || (p.name == "*" && (!joins || _options.on(zsh_opt::opt::basharrays)))) {
 							bool nothing = false;
-							expand_context each = ctx;
-							each.fields = ctx.fields && !joins;
-							const expansion_status trimmed = expand_trim_arguments(
-								p.op == param_op::trim_prefix_short ||
-									p.op == param_op::trim_prefix_long,
-								p.op == param_op::trim_prefix_long ||
-									p.op == param_op::trim_suffix_long,
-								p.argument, each, out, nothing);
+							const expansion_status trimmed =
+								expand_trim_arguments(p.name[0], p.op, p.argument, ctx, out, nothing);
 							if (trimmed != expansion_status::ok)
 								status = trimmed;
 							if (nothing)
@@ -8491,6 +8552,87 @@ std::string_view expander::expand_to_value(std::string_view text,
 	return {block, n};
 }
 
+// Where the value of `name=value`, `name+=value` or `name[i]=value` starts when
+// it has a `~` bash expands; zero for any other word.
+// `${@:-x}` with arguments is `$@`, and `"${@:-x}"` a field each: the operator
+// goes. In bash no argument at all is unset to one.
+[[gnu::cold, gnu::noinline]] void expander::settle_arguments_operator(
+	std::string_view name, param_op& op, bool& colon, expand_context ctx) noexcept {
+	const bool bash = _options.on(zsh_opt::opt::basharrays);
+	if (_params.positional_count() == 0) {
+		if (!bash) {
+			// Set, and empty: `"${@-x}"` is no field in zsh and one in dash.
+			if (modifiers_on() && !colon && op != param_op::use_alternate)
+				op = param_op::none;
+			return;
+		}
+		if (op == param_op::use_alternate)
+			op = param_op::none;
+		colon = true;
+		return;
+	}
+	// A colon operator takes `$@` for unset only without arguments in zsh.
+	if (!bash && _options.on(zsh_opt::opt::zshdiagnostics) &&
+	    (name == "@" || !ctx.double_quoted))
+		colon = false;
+	std::string_view value;
+	bool is_array = false;
+	if (op != param_op::use_alternate && lookup_parameter(name, value, is_array) &&
+	    !(colon && value.empty()))
+		op = param_op::none;
+}
+
+[[gnu::noinline]] char expander::arguments_joiner(std::string_view name, param_op op,
+                                                  expand_context ctx) const noexcept {
+	return value_joiner(name == "@" && (op == param_op::none || !ctx.double_quoted));
+}
+
+// zsh's and bash's `$[...]`, the old spelling of `$((...))`, at `at`: the place
+// after it, or 0 where it is text - unclosed, or in the sh preset.
+[[gnu::cold, gnu::noinline]] size_t expander::square_arithmetic(
+	std::string_view text, size_t at, expand_context ctx, tl::arena_array<std::string_view>& out,
+	expansion_status& status) noexcept {
+	const size_t end = syntax::subscript_end(text, static_cast<uint32_t>(at), ctx.double_quoted);
+	if (end == at || (!modifiers_on() && !_options.on(zsh_opt::opt::basharrays)))
+		return 0;
+	int64_t value = 0;
+	std::string_view shown;
+	const expansion_status evaluated = evaluate_arithmetic_segment(
+		without_continuations(text.substr(at + 1, end - at - 2)), value, shown);
+	if (evaluated != expansion_status::ok) {
+		status = evaluated;
+		return end;
+	}
+	const tl::decimal digits{value};
+	if (shown.data() == nullptr)
+		shown = pin(digits.view());
+	if (ctx.split)
+		append_unquoted(shown, ctx, _options.on(zsh_opt::opt::shwordsplit), out);
+	else
+		append_value(shown, ctx);
+	return end;
+}
+
+[[gnu::cold, gnu::noinline]] size_t expander::argument_value(std::string_view text) const noexcept {
+	size_t at = 0;
+	while (at < text.size() &&
+	       lesh::string_utils::is_valid_var_name_non_first_char(static_cast<unsigned char>(text[at])))
+		++at;
+	if (at == 0 || !is_assignable_name(text.substr(0, at)))
+		return 0;
+	if (at < text.size() && text[at] == '[')
+		at = syntax::subscript_end(text, static_cast<uint32_t>(at), false);
+	if (at < text.size() && text[at] == '+')
+		++at;
+	if (at >= text.size() || text[at] != '=')
+		return 0;
+	const std::string_view value = text.substr(at + 1);
+	return (value.starts_with('~') || value.find(":~") != std::string_view::npos) &&
+	               _params.tilde_in_arguments()
+	           ? at + 1
+	           : 0;
+}
+
 expansion_status expander::expand_word(const syntax::tree& t, syntax::node_index word,
                                        tl::arena_array<std::string_view>& out) noexcept {
 	const syntax::node& n = t[word];
@@ -8616,6 +8758,8 @@ expansion_status expander::expand_word(const syntax::tree& t, syntax::node_index
 		_brace_words = 0;
 		return expand_braces(text, ctx, out, 0);
 	}
+	if (!one_value && _options.on(zsh_opt::opt::basharrays) && !_list_words) [[unlikely]]
+		_value_at = static_cast<uint32_t>(argument_value(text));
 	return expand_one(text, ctx, one_value, out);
 }
 
@@ -8731,9 +8875,17 @@ expansion_status expander::expand_one(std::string_view text, expand_context ctx,
 	const size_t before_fields = out.size();
 	_field_globbable = false;
 	static_assert(zsh_opt::kMagicEqualNote == uint64_t{1} << 63);  // the sign bit
-	const expansion_status status = static_cast<int64_t>(_options.bits) >= 0 || one_value
-	                                    ? expand_text(text, ctx, out)
-	                                    : expand_magic_equal(text, ctx, out);
+	expansion_status status = expansion_status::ok;
+	if (_value_at != 0) [[unlikely]] {
+		const size_t at = std::exchange(_value_at, 0);
+		status = expand_text(text.substr(0, at), ctx, out);
+		ctx.mode = lex_mode::assignment_interior;
+		text = text.substr(at);
+	}
+	if (status == expansion_status::ok)
+		status = static_cast<int64_t>(_options.bits) >= 0 || one_value
+		             ? expand_text(text, ctx, out)
+		             : expand_magic_equal(text, ctx, out);
 	finish_field(out, /*even_if_empty=*/one_value);
 
 	// `build_pattern` rather than `_glob_enabled` alone, which is the same test:
@@ -8910,6 +9062,8 @@ expansion_status expander::brace_word(std::string_view prefix, std::string_view 
 		middle = wrapped(middle, at);
 	const size_t n = prefix.size() + middle.size() + suffix.size();
 	if (n == 0) {
+		if (_options.on(zsh_opt::opt::basharrays))
+			return expansion_status::ok;  // bash: an unquoted empty word is none
 		// `{a,}`'s empty alternative is an empty word, as in zsh - not no word.
 		// A NUL-terminated one, as every field is (see terminate_fields).
 		out.push(std::string_view{"", 0});
@@ -9071,18 +9225,23 @@ expansion_status expander::expand_braces(std::string_view text, expand_context c
 		                               .fields = false,
 		                               .double_quoted = false,
 		                               .mode = lex_mode::word_interior};
-		const std::string_view a_text =
-			expand_to_value(text.substr(open_at + 1, first_dots - open_at - 1), value_ctx);
-		const std::string_view b_text =
-			expand_to_value(text.substr(first_dots + 2, second_dots - first_dots - 2), value_ctx);
+		// bash reads the range as written, before any `$n` in it, takes no step
+		// from a zero one and ignores a step's sign.
+		const bool bash = _options.on(zsh_opt::opt::basharrays);
+		const auto side = [&](uint32_t from, uint32_t to) {
+			const std::string_view written = text.substr(from, to - from);
+			return bash ? written : expand_to_value(written, value_ctx);
+		};
+		const std::string_view a_text = side(open_at + 1, first_dots);
+		const std::string_view b_text = side(first_dots + 2, second_dots);
 		int64_t step = 1;
 		size_t step_padding = 0;
-		const bool in_bash = _options.on(zsh_opt::opt::basharrays);
 		if (dot_count == 2) {
-			const std::string_view c_text =
-				expand_to_value(text.substr(second_dots + 2, close_at - second_dots - 2), value_ctx);
-			if (!brace_integer(c_text, step) || step == 0)
+			const std::string_view c_text = side(second_dots + 2, close_at);
+			if (!brace_integer(c_text, step) || (step == 0 && !bash))
 				continue;
+			if (bash)
+				step = step == 0 ? 1 : step == INT64_MIN ? INT64_MAX : std::abs(step);
 			step_padding = brace_padding(c_text);
 		}
 		if (_fatal_error)
@@ -9090,13 +9249,12 @@ expansion_status expander::expand_braces(std::string_view text, expand_context c
 
 		int64_t a = 0;
 		int64_t b = 0;
-		bool letters = in_bash && dot_count == 1 && single_letter(a_text) &&
-		               single_letter(b_text) && ((a_text[0] >= 'a') == (b_text[0] >= 'a'));
+		bool letters = bash && single_letter(a_text) && single_letter(b_text);
 		if (letters) {
 			a = a_text[0];
 			b = b_text[0];
 		} else if (!brace_integer(a_text, a) || !brace_integer(b_text, b)) {
-			if (in_bash || dot_count != 1)
+			if (bash || dot_count != 1)
 				continue;
 			a = single_character(a_text);
 			b = single_character(b_text);
@@ -9116,7 +9274,7 @@ expansion_status expander::expand_braces(std::string_view text, expand_context c
 		}
 		const int width = static_cast<int>(
 			letters                      ? 0
-			: in_bash                    ? std::max(brace_padding(a_text), brace_padding(b_text))
+			: bash                       ? std::max(brace_padding(a_text), brace_padding(b_text))
 			// zsh: the first of the three that has one, `{01..003}`.
 			: brace_padding(a_text) != 0 ? brace_padding(a_text)
 			: brace_padding(b_text) != 0 ? brace_padding(b_text)

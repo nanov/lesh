@@ -515,10 +515,10 @@ ansi_c_step decode_ansi_c_escape(std::string_view body, size_t at) noexcept {
 		return step;
 	}
 
-	// `\cX`: toupper(X) XOR 0x40, which is why `\cA` and `\ca` are both 001, `\c?`
-	// is 0177 and `\c@` is the NUL that truncates. zsh does NOT implement `\cX` at
-	// all - it prints a literal `cA` - so this follows bash and POSIX Issue 8
-	// against zsh rather than with it. A `\c` at the very end is not an escape.
+	// `\cX`: the low five bits of X, as in bash, which is why `\cA` and `\ca`
+	// are both 001; `\c?` is 0177 and `\c@` is the NUL that truncates. zsh does
+	// NOT implement `\cX` at all - it prints a literal `cA` - so this follows bash
+	// and POSIX Issue 8 against zsh rather than with it. A `\c` at the very end is not an escape.
 	if (e == 'c') {
 		if (at + 2 >= body.size())
 			return two('\\', 'c');
@@ -538,9 +538,7 @@ ansi_c_step decode_ansi_c_escape(std::string_view body, size_t at) noexcept {
 			x = '\\';
 			used = 4;
 		}
-		if (x >= 'a' && x <= 'z')
-			x = static_cast<uint8_t>(x - ('a' - 'A'));
-		return one(static_cast<uint8_t>(x ^ 0x40), used);
+		return one(x == '?' ? uint8_t{0x7f} : static_cast<uint8_t>(x & 0x1f), used);
 	}
 
 	// Anything else is not an escape and KEEPS ITS BACKSLASH, as in bash; zsh
@@ -1096,6 +1094,17 @@ bool lexer::opens_ksh_group(uint32_t word_start) const noexcept {
 	return (_position - 1 - escapes) % 2 == 0;
 }
 
+[[gnu::cold, gnu::noinline]] bool lexer::skip_square_arithmetic() noexcept {
+	const uint32_t open = _position + 1;
+	if (!_process_subs || char_at(open) != '[')
+		return false;
+	const uint32_t end = subscript_end(_source, open, false);
+	if (end == open)
+		return false;
+	_position = end;
+	return true;
+}
+
 token lexer::lex_word(lex_mode mode) noexcept {
 	const uint32_t start = _position;
 	bool literal = true;
@@ -1281,31 +1290,28 @@ token lexer::lex_word(lex_mode mode) noexcept {
 			continue;
 		}
 
-		if (c == '$' && char_at(past_continuations(_position + 1)) == '(') {
-			literal = false;
-			const uint32_t opened_at = _position;
-			// The whole construct at once, so a paren inside quotes or inside a
-			// comment closes nothing: `echo $(echo ')')` reported an unterminated
-			// quoted string, because counting parens alone ended the substitution
-			// inside the quotes and left the closing one to open a new word. The
-			// segment scan asks the same function, so the two agree (#272 B-12).
-			const paren_extent e = scan_dollar_paren(opened_at);
-			_position = e.end;
-			if (!e.closed) {
-				_incomplete = true;
-				return finish(e.arithmetic ? token_error::unterminated_arithmetic
-				                           : token_error::unterminated_command_sub,
-				              opened_at);
-			}
-			continue;
-		}
-
-		// zsh's `$[...]`, blanks and operators included.
-		if (c == '$' && _word_groups != word_groups::off && char_at(_position + 1) == '[') [[unlikely]] {
-			if (const uint32_t end = subscript_end(_source, _position + 1, false);
-			    end != _position + 1) {
+		if (c == '$') {
+			const char dollar_next = char_at(past_continuations(_position + 1));
+			if (dollar_next == '(') {
 				literal = false;
-				_position = end;
+				const uint32_t opened_at = _position;
+				// The whole construct at once, so a paren inside quotes or inside a
+				// comment closes nothing: `echo $(echo ')')` reported an unterminated
+				// quoted string, because counting parens alone ended the substitution
+				// inside the quotes and left the closing one to open a new word. The
+				// segment scan asks the same function, so the two agree (#272 B-12).
+				const paren_extent e = scan_dollar_paren(opened_at);
+				_position = e.end;
+				if (!e.closed) {
+					_incomplete = true;
+					return finish(e.arithmetic ? token_error::unterminated_arithmetic
+					                           : token_error::unterminated_command_sub,
+					              opened_at);
+				}
+				continue;
+			}
+			if (dollar_next == '[' && skip_square_arithmetic()) [[unlikely]] {
+				literal = false;
 				continue;
 			}
 		}
@@ -1772,7 +1778,8 @@ uint32_t lexer::end_before_process_sub(uint32_t start, uint32_t end) const noexc
 	return end;
 }
 
-uint32_t subscript_end(std::string_view text, uint32_t open, bool inside_double_quotes) noexcept {
+[[gnu::noinline]] uint32_t subscript_end(std::string_view text, uint32_t open,
+                                         bool inside_double_quotes) noexcept {
 	if (open >= text.size() || text[open] != '[')
 		return open;
 	const lexer scan{text};

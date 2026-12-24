@@ -1267,7 +1267,8 @@ private:
 			// Read before the terminator is consumed, so the node records which one
 			// closed IT rather than whatever follows.
 			const bool falls_through = peek().kind == token_kind::semi_and;
-			const bool tests_on = peek().kind == token_kind::semi_pipe;
+			// bash's `;;&` is zsh's `;|`; the lexer reads `;;` and `&`.
+			bool tests_on = peek().kind == token_kind::semi_pipe;
 			if (tests_on && !_zsh_grammar)
 				record_missing(item_defect, parse_error::missing_terminator);
 
@@ -1276,6 +1277,14 @@ private:
 			item.error = item_defect;
 			item.first_token = item_first;
 			item.last_token = _index > item_first ? _index - 1 : item_first;
+			if (_bash_grammar && peek().kind == token_kind::dsemi) [[unlikely]] {
+				const uint32_t end = peek().offset + peek().length;
+				advance();
+				if (peek().kind == token_kind::amp && peek().offset == end) {
+					tests_on = true;
+					advance();
+				}
+			}
 			// The high bit says `;&` (POSIX.1-2024) closed this item rather than
 			// `;;` or `esac` directly - the same packing for_loop uses for its name
 			// token and `in` flag. run_case reads it to decide whether to keep
@@ -1782,6 +1791,19 @@ private:
 		                       text1[0] == '-';
 		const uint32_t left = advance_as(lex_mode::conditional);
 
+		// bash decides on the first word: a unary operator takes whatever word is
+		// next, `[[ -f == ]]`, and needs one; any other `-X` is text.
+		if (_bash_grammar && dash_word) [[unlikely]] {
+			const cond_op unary = unary_op_of(text1);
+			if (unary != cond_op::unknown || text1 == "-R") {
+				if (!at_cond_word())
+					return cond_missing();
+				_scratch.push(word_node(advance_as(lex_mode::conditional), node_kind::word,
+				                        word_role::cond_operand));
+				return cond_node(node_kind::cond_unary, first, unary, mark);
+			}
+		}
+
 		// `word op word`: the operator decides how the next word is lexed.
 		const cond_op binary = binary_op_at(_index);
 		if (binary != cond_op::unknown) {
@@ -1798,7 +1820,7 @@ private:
 			_scratch.push(word_node(advance_as(lex_mode::conditional), node_kind::word, role));
 			return cond_node(node_kind::cond_binary, first, binary, mark);
 		}
-		if (dash_word) {
+		if (dash_word && !_bash_grammar) {
 			// `-X word`. A `-X` zsh has no test for still parses, and fails when it
 			// runs; so does a two-byte one with nothing after it (`[[ -f ]]`).
 			if (at_cond_word()) {

@@ -254,7 +254,8 @@ int compare_bytes(std::string_view a, std::string_view b, bool fold) noexcept {
 // three ways: an unknown escape KEEPS its backslash (`\q` is `\q`), octal is
 // `\0` and up to three more digits (`\0101` is `A`, `\101` is itself), and
 // `\M`, `\C` and `\E` are unknown. printf's zsh `%b` reads echo's set, but `\E`
-// is ESC there, lesh's reading since #299.
+// is ESC there, lesh's reading since #299, and in bash's echo, where `\x` and
+// `\u` without a digit are unknown.
 bool put_decoded(output_sink& sink, const char* text, escape_set set) {
 	const bool echo = set != escape_set::print;
 	// zsh's getkeystring: `meta` is 2 when `\C` came first, so the high bit is
@@ -290,7 +291,9 @@ bool put_decoded(output_sink& sink, const char* text, escape_set set) {
 		if (echo) {
 			const char e = *text;
 			if (e == 'M' || e == 'C' || (e == 'E' && set == escape_set::echo) ||
-			    (e >= '1' && e <= '7')) {
+			    (e >= '1' && e <= '7') ||
+			    (set == escape_set::bash_echo && (e == 'x' || e == 'u' || e == 'U') &&
+			     escape::hex_digit(text[1]) < 0)) {
 				put('\\');   // unknown to echo: the byte after prints as text
 				continue;
 			}
@@ -567,7 +570,9 @@ builtin_result zsh_echo(shell_state& state, char** argv, bool bsd) {
 			out.put(' ');
 		if (!decode)
 			out.put(*a);
-		else if (!put_decoded(out, *a, escape_set::echo))
+		else if (!put_decoded(out, *a, state.current_emulation().shell == emulation::bash
+		                                   ? escape_set::bash_echo
+		                                   : escape_set::echo))
 			return {0};   // `\c`: nothing more, not even the newline
 	}
 	if (newline)

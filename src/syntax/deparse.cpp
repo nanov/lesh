@@ -728,8 +728,9 @@ private:
 				list(child(it, it.children_count - 1));
 			--_indent;
 			_out.append((it.aux & kCaseFallsThrough) != 0 ? " ;&"
-			            : (it.aux & kCaseTestsOn) != 0    ? " ;|"
-			                                              : " ;;");
+			            : (it.aux & kCaseTestsOn) == 0    ? " ;;"
+			            : _t.token_at(it.last_token + 1).kind == token_kind::dsemi ? " ;;&"
+			                                                                       : " ;|");
 		}
 		--_indent;
 		newline();

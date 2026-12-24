@@ -303,6 +303,9 @@ private:
 	bool skip_blanks() noexcept;  // returns whether anything was skipped
 	[[gnu::always_inline]] inline token lex_operator() noexcept;
 	[[gnu::always_inline]] inline token lex_word(lex_mode mode) noexcept;
+	// Steps over `$[1 + 2]`, one word where process substitution is one: in dash
+	// the blank ends it.
+	bool skip_square_arithmetic() noexcept;
 	// Inlined into its two callers: next(), where every word pays for it, and the
 	// cold lex_segment_with_process_subs (#400).
 	[[gnu::always_inline]] token lex_word_segment(lex_mode mode) noexcept;

@@ -497,53 +497,13 @@ void say_file(const type_opts& o, std::string_view name, const char* path, bool 
 		std::printf("%.*s is %s\n", static_cast<int>(name.size()), name.data(), path);
 }
 
-} // namespace
-
-namespace utility {
-
-// `type [-afptP] name...`, bash's.
-//
-// THE ORDER is the command search's: alias, keyword, function, builtin, file -
-// the order `command -V` (executor.cpp) reports in too. Without `-a` the first
-// answer is the only one.
-//
-// THE WORDING IS BASH'S, and it differs from `command -V`'s (dash's) on
-// purpose: `type` is bash's utility and its `-t`/`-p` forms are bash's, so a
-// script parsing `type foo` output expects `is aliased to` and `is a shell
-// builtin` for `export` too. Two places are not bash's:
-//
-//   - A FUNCTION IS `f is a function` and, in the bash preset, its text after
-//     it as in bash, in the one format every preset prints a function in.
-//   - Nothing is written for `-t` or `-p` on a name that is not found, as bash;
-//     the plain form reports it on standard error, as bash, and the status is 1
-//     for that name - bash's, where dash answers 127.
-//
-// KEEPING STATS TO A MINIMUM: a name that is an alias, keyword, function or
-// builtin touches no file at all unless `-a` or `-P` asks for files too; a
-// hashed name is answered from the table; only an unhashed file searches, and
-// it stops at the first match unless `-a`.
-//
-// UNDER ZSH `type` IS `whence -v`, wording and all, and a name that is not
-// found is an answer on standard output. bash's -t and -P, which zsh has not,
-// keep bash's form there.
-builtin_result type(shell_state& state, char** argv) {
-	if (state.like_zsh()) {
-		bool bash_form = false;
-		for (char** at = argv + 1; *at != nullptr && (*at)[0] == '-' && (*at)[1] != '-'; ++at)
-			for (const char* letter = *at; *letter != '\0'; ++letter)
-				bash_form |= *letter == 't' || *letter == 'P';
-		if (!bash_form)
-			return builtin_whence(state, argv);
-	}
-	const auto parsed = args::parse(kType, argv);
-	if (parsed.err)
-		return {report_option_error("type", parsed.err)};
-	const type_opts& o = parsed.opts;
+// Writes what each name is, and answers how many are nothing. See `type`.
+size_t describe(shell_state& state, const type_opts& o, const char* who, char* const* names) {
 	// bash finds no alias where it expands none: in a script.
 	const bool bash = state.current_emulation().shell == emulation::bash;
 	const bool aliases = !bash || state.opts().on(zsh_opt::opt::aliases);
-	int status = 0;
-	for (char** at = parsed.rest; *at != nullptr; ++at) {
+	size_t missing = 0;
+	for (char* const* at = names; *at != nullptr; ++at) {
 		const std::string_view name{*at};
 		bool found = false;
 		if (!o.force_path) {
@@ -599,11 +559,64 @@ builtin_result type(shell_state& state, char** argv) {
 		}
 		if (!found) {
 			if (!o.kind && !o.path && !o.force_path)
-				report_after_output("type: %.*s: not found", static_cast<int>(name.size()), name.data());
-			status = 1;
+				report_after_output("%s: %.*s: not found", who, static_cast<int>(name.size()),
+				                    name.data());
+			++missing;
 		}
 	}
-	return {status, control_flow::normal, 1, failure_kind::operational};
+	return missing;
+}
+
+} // namespace
+
+namespace utility {
+
+// `type [-afptP] name...`, bash's.
+//
+// THE ORDER is the command search's: alias, keyword, function, builtin, file -
+// the order `command -V` (executor.cpp) reports in too. Without `-a` the first
+// answer is the only one.
+//
+// THE WORDING IS BASH'S, and it differs from `command -V`'s (dash's) on
+// purpose: `type` is bash's utility and its `-t`/`-p` forms are bash's, so a
+// script parsing `type foo` output expects `is aliased to` and `is a shell
+// builtin` for `export` too. Two places are not bash's:
+//
+//   - A FUNCTION IS `f is a function` and, in the bash preset, its text after
+//     it as in bash, in the one format every preset prints a function in.
+//   - Nothing is written for `-t` or `-p` on a name that is not found, as bash;
+//     the plain form reports it on standard error, as bash, and the status is 1
+//     for that name - bash's, where dash answers 127.
+//
+// KEEPING STATS TO A MINIMUM: a name that is an alias, keyword, function or
+// builtin touches no file at all unless `-a` or `-P` asks for files too; a
+// hashed name is answered from the table; only an unhashed file searches, and
+// it stops at the first match unless `-a`.
+//
+// UNDER ZSH `type` IS `whence -v`, wording and all, and a name that is not
+// found is an answer on standard output. bash's -t and -P, which zsh has not,
+// keep bash's form there.
+builtin_result type(shell_state& state, char** argv) {
+	if (state.like_zsh()) {
+		bool bash_form = false;
+		for (char** at = argv + 1; *at != nullptr && (*at)[0] == '-' && (*at)[1] != '-'; ++at)
+			for (const char* letter = *at; *letter != '\0'; ++letter)
+				bash_form |= *letter == 't' || *letter == 'P';
+		if (!bash_form)
+			return builtin_whence(state, argv);
+	}
+	const auto parsed = args::parse(kType, argv);
+	if (parsed.err)
+		return {report_option_error("type", parsed.err)};
+	return {describe(state, parsed.opts, "type", parsed.rest) == 0 ? 0 : 1, control_flow::normal, 1,
+	        failure_kind::operational};
+}
+
+int describe_names(shell_state& state, const char* who, char* const* names) {
+	size_t count = 0;
+	while (names[count] != nullptr)
+		++count;
+	return describe(state, {}, who, names) == count ? 1 : 0;
 }
 
 } // namespace utility

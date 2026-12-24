@@ -3,16 +3,13 @@
 cause	nul	ztst B02typeset:288, B04read:87, D04parameter:1162, A03quoting:57	a NUL byte in a string is dropped, or ends it
 cause	lineno	-	$LINENO in a function or in a for (( )) header
 cause	underscore	ztst D04parameter:1910	$_ is not set to the last word of the previous command
-cause	test-v	-	test -v and [ -v ] are missing ([[ -v ]] works)
 cause	read-options	-	read: options -n, -N, -s, -a, -p
 cause	read-split	-	read: backslash and IFS details, bad arguments
 cause	getopts	#319, ztst B10getopts:100	getopts: the name at the end, OPTIND inside a cluster, OPTARG
 cause	usage-status	-	a builtin used wrongly: status 2 (or 127) where the real shell gives 1
 cause	too-many	-	a builtin accepts extra arguments the real shell refuses, or the reverse
 cause	describe	-	command -v/-V, type, which: wording, several names, status
-cause	dollar-bracket	-	$[ ] arithmetic is not known
 cause	jobspec	#275, ztst A05execution:346	wait, kill and jobs do not know %n, %+, %- and -p
-cause	loop-control	-	break or continue outside a loop is not reported
 cause	fatal-status	-	status after a fatal expansion or arithmetic error
 cause	kill-forms	-	kill -n, -L, -l 0, SIG names, ranges
 cause	special-builtins	-	special builtins cannot be redefined as functions, and an assignment before one stays
@@ -44,69 +41,36 @@ cause	subshell-traps	-	trap in $( ) and ( )
 cause	messages	not a gap	only dash prints a line on stderr (killed job, no tty)
 cause	exit-range	-	exit and return with a number below 0 or above 255
 cause	shopt	-	shopt, and what it turns on (extglob, globstar, expand_aliases, lastpipe, ...)
-cause	extglob	-	@( ) ?( ) +( ) *( ) !( ) patterns without shopt
 cause	completion	-	compgen, complete, compopt
 cause	at-ops	-	${x@Q} ${x@P} ${x@a} ${x@u} and the like
-cause	indirect	-	${!name} and ${!prefix*}
 cause	nameref	-	declare -n, local -n, typeset -n
 cause	history	-	the history builtin, set -o history, ! expansion, fc in a script
-cause	mapfile	-	mapfile and readarray
-cause	array-subscript-words	-	a[1 + 2]=x, with spaces in the subscript
-cause	append-declare	-	declare, local, export with name+=value
-cause	slices	-	${s:expr} with a name or an operator in it
-cause	trap-bash	-	trap: -l, SIG names in lists, RETURN, errtrace, what a function or subshell inherits
-cause	stack	-	FUNCNAME, BASH_SOURCE, BASH_LINENO, caller
-cause	shellopts	-	SHELLOPTS and BASHOPTS
-cause	globignore	-	GLOBIGNORE
 cause	bind	-	bind -p, -s, -v, -q, -X, -r
-cause	wait-n	-	wait -n
-cause	readonly-abort	-	an error on a readonly name or a bad name ends the script; bash goes on
 cause	syntax-status	-	a syntax error in a script or in [[ ]] gives 1; bash gives 2
-cause	arith-status	-	an arithmetic or substitution error gives 2; bash gives 1
-cause	set-posix	-	set -o posix
 cause	help	-	help, enable, builtin with a declaration, dirs, pushd details
-cause	export-n	-	export -n
-cause	unset-dynamic	-	unset of a name that is local in a caller
 cause	bash-home	not a gap	this bash 5.3 keeps the HOME it was started with for ~; lesh gives the recorded answer
 cause	bash-warnings	not a gap	only bash prints a warning
 cause	quoting	-	$"...", $'\c?' and quotes inside ${ }
+cause	function-text	deliberate	declare -f and type print a function in lesh's one layout
+cause	funsub	-	${ cmd; }, new in bash 5.3
+cause	unsafe-arith	deliberate	a $( ) inside a variable's value is not run when arithmetic reads the variable
 # case, pair, cause
-arith-context:115	bash	dollar-bracket
-array:275	bash	temp-env
-array:287	bash	temp-env
-array:427	bash	subscripts
 array:479	bash	bash-home
-array-assign:64	bash	array-subscript-words
-array-assign:122	bash	array-subscript-words
-array-assign:328	bash	array-subscript-words
-array-assoc:772	bash	at-ops
-array-compat:16	bash	empty-fields
+array-assign:64	bash	bash-home
+array-assign:122	bash	unsafe-arith
+array-assoc:772	bash	assoc-order
 array-literal:3	bash	bash-home
-array-sparse:745	bash	var-ops
 array-sparse:1037	bash	completion
 assign-extended:69	bash	shopt
 assign-extended:95	bash	shopt
-assign-extended:132	bash	nameref
-assign-extended:351	bash	listings
-assign-extended:791	bash	temp-env
-assign-extended:859	bash	listings
-background:48	bash	wait-n
-background:261	bash	wait-n
+assign-extended:132	bash	function-text
+assign-extended:351	bash	assoc-order
 background:319	bash	jobspec
 ble-idioms:549	bash	assoc-order
-blog2:30	bash	test-edges
-blog2:36	bash	test-edges
-blog2:47	bash	test-edges
-bool-parse:156	bash	test-edges
-brace-expansion:107	bash	braces
 brace-expansion:147	bash	bash-home
 brace-expansion:157	bash	bash-home
-brace-expansion:199	bash	braces
+brace-expansion:199	bash	bash-home
 brace-expansion:236	bash	bash-home
-brace-expansion:299	bash	braces
-brace-expansion:327	bash	braces
-brace-expansion:349	bash	braces
-brace-expansion:387	bash	braces
 bugs:105	bash	echo-escapes
 builtin-bash:5	bash	help
 builtin-bind:8	bash	bind
@@ -118,7 +82,6 @@ builtin-bind:83	bash	bind
 builtin-bind:100	bash	bind
 builtin-bind:121	bash	bind
 builtin-bind:141	bash	bind
-builtin-bracket:32	bash	test-edges
 builtin-completion:4	bash	completion
 builtin-completion:24	bash	completion
 builtin-completion:53	bash	completion
@@ -169,7 +132,6 @@ builtin-dirs:26	bash	help
 builtin-dirs:44	bash	help
 builtin-dirs:132	bash	help
 builtin-dirs:253	bash	help
-builtin-echo:243	bash	echo-escapes
 builtin-fc:5	bash	history
 builtin-fc:27	bash	history
 builtin-fc:49	bash	history
@@ -181,7 +143,6 @@ builtin-fc:169	bash	history
 builtin-fc:189	bash	history
 builtin-fc:209	bash	history
 builtin-fc:229	bash	history
-builtin-getopts:74	bash	getopts
 builtin-history:6	bash	history
 builtin-history:38	bash	history
 builtin-history:57	bash	history
@@ -198,40 +159,20 @@ builtin-history:289	bash	history
 builtin-history:302	bash	history
 builtin-history:348	bash	history
 builtin-kill:37	bash	kill-forms
-builtin-kill:77	bash	kill-forms
-builtin-kill:102	bash	kill-forms
-builtin-kill:128	bash	kill-forms
-builtin-kill:173	bash	kill-forms
-builtin-kill:214	bash	kill-forms
-builtin-kill:224	bash	kill-forms
 builtin-kill:251	bash	jobspec
-builtin-meta:146	bash	shopt
+builtin-meta:146	bash	function-text
 builtin-meta:361	bash	help
 builtin-meta-assign:239	bash	help
 builtin-meta-assign:268	bash	help
 builtin-misc:4	bash	history
-builtin-misc:46	bash	at-ops
-builtin-misc:93	bash	at-ops
-builtin-printf:38	bash	printf-range
-builtin-printf:115	bash	printf-range
-builtin-printf:396	bash	misc
-builtin-printf:966	bash	printf-range
-builtin-printf:985	bash	printf-range
-builtin-printf:1007	bash	printf-range
-builtin-printf:1028	bash	printf-range
 builtin-printf:1054	bash	printf-range
 builtin-process:335	bash	misc
-builtin-type-bash:179	bash	listings
-builtin-vars:487	bash	subscripts
-builtin-vars:540	bash	subscripts
-case_:25	bash	grammar
+builtin-type-bash:179	bash	function-text
 command-sub:266	bash	syntax-status
-command-sub-ksh:86	bash	grammar
-dbracket:297	bash	syntax-status
+command-sub-ksh:86	bash	funsub
 dbracket:347	bash	bash-home
 dbracket:364	bash	bash-home
 dbracket:390	bash	bash-home
-for-expr:96	bash	grammar
 func-parsing:18	bash	grammar
 func-parsing:66	bash	grammar
 func-parsing:71	bash	grammar
@@ -246,7 +187,6 @@ let:15	bash	grammar
 loop:52	bash	bash-home
 loop:564	bash	help
 nameref:556	bash	nameref
-nix-idioms:119	bash	append-declare
 nul-bytes:116	bash	nul
 nul-bytes:230	bash	bash-warnings
 nul-bytes:371	bash	bash-warnings
@@ -254,16 +194,8 @@ nul-bytes:423	bash	bash-warnings
 prompt:265	bash	jobspec
 prompt:301	bash	history
 prompt:315	bash	at-ops
-quote:222	bash	quoting
-quote:240	bash	quoting
-redirect:491	bash	fd-move
-redirect-multi:103	bash	fd-move
-redirect-multi:289	bash	fd-move
 regex:116	bash	regex
-regex:550	bash	regex
-serialize:12	bash	printf-range
-serialize:111	bash	printf-range
-sh-options:453	bash	listings
+sh-options:453	bash	assoc-order
 sh-usage:171	bash	locale
 sh-usage:222	bash	locale
 tilde:3	bash	bash-home
@@ -277,30 +209,20 @@ tilde:123	bash	bash-home
 tilde:137	bash	bash-home
 toysh:93	bash	bash-home
 toysh-posix:69	bash	misc
-toysh-posix:167	bash	empty-fields
 toysh-posix:202	bash	empty-fields
-type-compat:107	bash	misc
-type-compat:122	bash	misc
-var-op-bash:458	bash	at-ops
-var-op-bash:488	bash	at-ops
-var-op-patsub:104	bash	var-ops
-var-op-patsub:127	bash	var-ops
-var-op-patsub:358	bash	var-ops
-var-op-patsub:373	bash	var-ops
-var-op-test:396	bash	var-ops
-var-op-test:674	bash	var-ops
+type-compat:122	bash	assoc-order
+var-op-bash:458	bash	assoc-order
+var-op-bash:488	bash	assoc-order
 var-ref:200	bash	at-ops
 var-sub:37	bash	fd-move
 vars-special:96	bash	history
 vars-special:576	bash	underscore
 word-eval:18	bash	bash-home
 word-split:18	bash	bash-home
-word-split:283	bash	empty-fields
 word-split:519	bash	empty-fields
 word-split:668	bash	empty-fields
 word-split:712	bash	empty-fields
 word-split:765	bash	empty-fields
-xtrace:49	bash	nul
 zsh-assoc:21	bash	assoc-order
 arith:234	sh	fatal-status
 arith:1021	sh	fatal-status
@@ -492,7 +414,6 @@ vars-special:506	zsh	lineno
 vars-special:590	zsh	underscore
 vars-special:662	zsh	underscore
 vars-special:715	zsh	underscore
-word-split:519	zsh	empty-fields
 word-split:712	zsh	empty-fields
 xtrace:49	zsh	nul
 zsh-assoc:21	zsh	assoc-order

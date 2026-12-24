@@ -105,7 +105,7 @@ public:
 void note_shell_started() noexcept;
 
 // One word of a `set -x` line, quoted as zsh's and bash's xtrace quote it.
-void put_trace_word(tl::string& out, std::string_view word);
+void put_trace_word(tl::string& out, std::string_view word, emulation shell);
 
 // Whether this child has not ended. Reaps nothing.
 [[nodiscard]] bool still_running(pid_t pid) noexcept;
@@ -654,6 +654,8 @@ private:
 	bool substitute_prompt(std::string_view text, lesh::tl::string& out) override;
 	bool expand_subscript(std::string_view text, lesh::tl::string& out) override;
 	bool run_in_builtin(std::string_view code) override;
+	shell_state::list_text assign_list_text(std::string_view name, std::string_view text,
+	                                        bool append) override;
 	void background_pids(tl::vector<pid_t>& out) const override;
 	// One hook function by name, through `eval`'s door with every word quoted.
 	int call_hook_function(std::string_view name, std::span<const std::string_view> args);
@@ -692,6 +694,11 @@ private:
 		const builtin_lookup& builtin, int& status);
 	// `wait`, which needs the executor's record of background jobs.
 	int run_wait(char* const* argv);
+	int run_wait_with_options(char* const* argv);
+	int wait_for_any(std::span<const pid_t> of, pid_t& ended);
+	// One job by a process of it: its status, 127 for none of ours.
+	int wait_for_job(pid_t pid, int& signo);
+	void remember_status(pid_t pid, int status);
 	struct background_pipeline;
 	int wait_background_pipeline(const background_pipeline& job, int& signo);
 	int run_negation(const syntax::tree& t, syntax::node_index n);
@@ -732,7 +739,8 @@ private:
 	// `{name}>&-`. The descriptor outlives the command, as in both shells.
 	[[gnu::noinline]] int variable_fd(const syntax::tree& t, const syntax::node& r);
 	bool variable_fd_opened(const syntax::tree& t, const syntax::node& r, int fd);
-	[[gnu::noinline]] bool close_variable_fd(const syntax::tree& t, const syntax::node& r);
+	[[gnu::noinline]] bool close_variable_fd(const syntax::tree& t, const syntax::node& r,
+	                                          tl::arena_array<saved_fd>* restore, redirect_walk& walk);
 
 	// Builds an expander wired to this executor AND to this shell's options.
 	//
@@ -863,9 +871,9 @@ private:
 	// says so, and in bash wherever a pattern is written in it (#469).
 	[[nodiscard]] bool may_glob_target(std::string_view text) const noexcept {
 		return may_fail_to_match(text) ||
-		       (_state.opts().on(zsh_opt::opt::basharrays) &&
-		        text.find_first_of("*?[(") != std::string_view::npos && may_glob(text));
+		       (_state.opts().on(zsh_opt::opt::basharrays) && bash_target_may_split(text));
 	}
+	[[nodiscard]] bool bash_target_may_split(std::string_view text) const;
 	[[nodiscard]] bool may_glob(std::string_view text) const noexcept;
 	// zsh's cshnullglob (#338): a command, `for` list or array whose patterns
 	// all matched nothing fails as nomatch does, worded `no match`.
@@ -1231,6 +1239,8 @@ private:
 	                                            expander& ex, tl::arena_blocks& blocks,
 	                                            tl::arena_array<std::string_view>& traced);
 	[[nodiscard]] int refuse_extended_prefix(const syntax::tree& t, syntax::node_index n);
+	[[nodiscard]] std::string_view bash_prefix(const syntax::tree& t, syntax::node_index n,
+	                                           tl::arena_blocks& blocks);
 	[[nodiscard]] std::string_view appended_prefix(const syntax::tree& t, syntax::node_index n,
 	                                               tl::arena_blocks& blocks);
 	// `h[key]=v` and `h[key]+=v` on a hash (#365); apply_element_assignment's
@@ -1560,7 +1570,7 @@ private:
 	// Runs one SIMPLE-COMMAND pipeline stage, in the process forked for it and
 	// after its pipe is on its fds. Returns the status to _exit with, or never
 	// returns because the stage became an external command.
-	int run_pipeline_stage(const syntax::tree& t, syntax::node_index stage);
+	int run_pipeline_stage(const syntax::tree& t, syntax::node_index stage, bool background);
 
 	// Parses and runs `code` with stdout captured. Used by command substitution.
 	//
@@ -2054,6 +2064,23 @@ private:
 	// taken and given back each time was 6% of `$(:)`, and more whenever malloc
 	// had no other block of that size.
 	tl::unique<tl::buffer_pool> _body_pool;
+	// Descriptors 10-73 that are the shell's own copies of redirected ones.
+	uint64_t _saved_copies = 0;
+	void note_copy(int copy) noexcept {
+		if (copy < 74) [[likely]]
+			_saved_copies |= uint64_t{1} << (copy - 10);
+	}
+	void close_copy(int copy) noexcept {
+		if (copy < 74) [[likely]]
+			_saved_copies &= ~(uint64_t{1} << (copy - 10));
+		::close(copy);
+	}
+	// bash answers a second `wait` for a job it already reaped: the last ones.
+	struct waited_job {
+		pid_t pid;
+		int status;
+	};
+	tl::vector<waited_job> _waited;
 };
 
 } // namespace lesh::runtime

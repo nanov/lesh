@@ -1206,6 +1206,24 @@ void list_bash_variables(const shell_state& state, output_sink& out) {
 	}
 }
 
+// An operand that is no name: bash's `local -` keeps the `set` options and is
+// true, the rest is reported.
+[[gnu::cold, gnu::noinline]] static bool takes_or_refuses_word(
+	shell_state& state, std::string_view who, std::string_view name, std::string_view arg) {
+	const bool in_bash = state.current_emulation().shell == emulation::bash;
+	if (in_bash && who == "local" && arg == "-") {
+		state.localize_set_options();
+		return true;
+	}
+	const char* format = in_bash ? "`%.*s': not a valid identifier" : "%.*s: bad variable name";
+	// zsh's `{X}` is a redirection's fd variable, which a declaration cannot hold.
+	if (name.size() > 2 && name.front() == '{' && name.back() == '}' &&
+	    is_name(name.substr(1, name.size() - 2)))
+		format = "not valid in this context: %.*s";
+	complain(state, who, format, static_cast<int>(arg.size()), arg.data());
+	return false;
+}
+
 builtin_result builtin_typeset(shell_state& state, char** argv) {
 	const std::string_view who{argv[0]};
 	// `-f` and `+f` are about functions, not variables, and so is bash's
@@ -1397,7 +1415,9 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 				parameter_value calls;
 				const bool any = state.lookup_value(name, calls);
 				put_bash_declaration(out, describe(state, {.name = name, .assigned = any,
-				                                           .is_array = true, .elements = calls.elements}));
+				                                           .readonly = name == "BASH_VERSINFO",
+				                                           .is_array = true,
+				                                           .elements = calls.elements}));
 				continue;
 			}
 			// bash declares what nothing has assigned too: $SECONDS, $SHELLOPTS.
@@ -1407,7 +1427,10 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 					.name = name, .value = value, .assigned = true,
 					.exported = row != nullptr && row->exported,
 					.readonly = state.is_bash_option_list(name)};
-				put_declaration(out, state, describe(state, computed), o.print_style);
+				described d = describe(state, computed);
+				if (name == "RANDOM" || name == "SECONDS" || name == "SRANDOM" || name == "BASHPID")
+					d.attrs |= attr::attr_integer;
+				put_declaration(out, state, d, o.print_style);
 				continue;
 			}
 			if (row != nullptr && (state.display_flags(name) & shell_state::is_private) != 0) [[unlikely]]
@@ -1523,7 +1546,9 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 				}
 				if (state.is_hash(base) || numeric) {
 					const bool ok = state.is_hash(base)
-						? state.set_key(base, sub, value, false)
+						? state.set_key(base,
+						                in_bash ? state.subscript_text(sub).view() : sub, value,
+						                false)
 						: state.set_element(
 							  base,
 							  zsh_opt::subscript_index(index,
@@ -1538,17 +1563,12 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 			}
 		}
 		if (!is_name(name)) {
-			// zsh's `{X}` is a redirection's fd variable, which a declaration
-			// cannot hold.
-			if (name.size() > 2 && name.front() == '{' && name.back() == '}' &&
-			    is_name(name.substr(1, name.size() - 2)))
-				complain(state, who, "not valid in this context: %.*s",
-				         static_cast<int>(arg.size()), arg.data());
-			else if (state.like_zsh())
+			if (state.like_zsh() && !(name.size() > 2 && name.front() == '{' &&
+			                          name.back() == '}' &&
+			                          is_name(name.substr(1, name.size() - 2))))
 				return refuse_name(state, who, name);
-			else
-				complain(state, who, "%.*s: bad variable name", static_cast<int>(arg.size()),
-				         arg.data());
+			if (takes_or_refuses_word(state, who, name, arg))
+				continue;
 			status = 1;
 			continue;
 		}
@@ -1697,6 +1717,7 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 
 		const bool list = op != nullptr && op->list;
 		const bool bash = state.opts().on(zsh_opt::opt::basharrays);
+		bool unassigned = false;  // bash's `declare -a a`, which has no value
 		// -A (#365): zsh makes whatever the name held an empty hash; bash
 		// keeps a scalar's value as key 0 and refuses an indexed Array.
 		if (o.assoc && !state.is_hash(name)) {
@@ -1732,9 +1753,11 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 		}
 		if (o.array && !state.is_array(name)) {
 			std::string_view previous;
-			const bool had = !created && state.lookup(name, previous) && !previous.empty();
+			const bool there = !created && state.lookup(name, previous);
+			const bool had = there && !previous.empty();
 			const tl::string kept{previous};
 			const std::string_view one[] = {kept};
+			unassigned = bash && !there && !has_value;
 			if (!state.set_array(name, std::span<const std::string_view>(one, had ? 1 : 0))) {
 				shell_state::report_readonly(who, name);
 				status = 1;
@@ -1770,6 +1793,20 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 		if (has_value) {
 			bool ok = false;
 			const bool hash = state.is_hash(name);
+			// bash's `declare -a 'x=(5 6)'`: the text is read as a list.
+			if (bash && !list && state.is_array(name)) [[unlikely]] {
+				const std::string_view text = op != nullptr ? op->values[0].view() : value;
+				const auto read = text.starts_with('(') && text.ends_with(')')
+					? state.assign_list_text(name, text, append)
+					: shell_state::list_text::no_list;
+				if (read == shell_state::list_text::failed)
+					return kAborts;
+				if (read == shell_state::list_text::assigned) {
+					if (o.readonly_on)
+						state.mark_readonly(name);
+					continue;
+				}
+			}
 			if (op != nullptr && op->mixed && hash) {
 				// zsh names no builtin here: `(eval):1: bad [key]=value ...`.
 				if (state.opts().on(zsh_opt::opt::zshdiagnostics))
@@ -1882,7 +1919,7 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 				status = 1;
 				continue;
 			}
-		} else if (bash && created && !o.array && !o.assoc) {
+		} else if (unassigned || (bash && created && !o.array && !o.assoc)) {
 			state.leave_unassigned(name);
 		}
 		if (o.readonly_on)

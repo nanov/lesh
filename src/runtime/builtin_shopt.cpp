@@ -142,6 +142,21 @@ void join_bash_flags(const shell_state& state, lesh::tl::string& out) {
 		out.push_back('s');
 }
 
+uint32_t bash_set_options(const shell_state& state) noexcept {
+	static_assert(kSetNames.size() <= 32);
+	uint32_t on = 0;
+	for (size_t i = 0; i < kSetNames.size(); ++i)
+		on |= set_name_on(state, kSetNames[i]) ? 1u << i : 0u;
+	return on;
+}
+
+void restore_bash_set_options(shell_state& state, uint32_t on) {
+	const uint32_t changed = on ^ bash_set_options(state);
+	for (size_t i = 0; i < kSetNames.size(); ++i)
+		if ((changed >> i & 1u) != 0)
+			(void)set_bash_option(state, kSetNames[i].name, (on >> i & 1u) != 0);
+}
+
 void take_bash_option_list(shell_state& state, bool set_names, std::string_view list) {
 	while (!list.empty()) {
 		const size_t colon = list.find(':');

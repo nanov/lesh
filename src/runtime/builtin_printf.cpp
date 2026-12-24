@@ -51,6 +51,10 @@
 //   - The options are zsh's: only `-v NAME` and `--`; any other word is the
 //     format, so `printf -x` prints `-x`.
 //
+// THE BASH PRESET is dash's reading and what bash adds: `%q`, `%Q`, `%n` and
+// `%(format)T`, any C length modifier read and ignored, `\x`, `\u` and `\U`,
+// `'c` for a character, and bash's words for an operand that is no number.
+//
 // WHERE LESH IS NEITHER, deliberately, each with a case in tests/spec_zsh:
 //
 //   - `\e` and `\E` are ESC, in the format and in %b. dash prints them as they
@@ -64,6 +68,7 @@
 #include "runtime/arithmetic.h"
 #include "runtime/diagnostic.h"
 #include "runtime/escape.h"
+#include "runtime/modifiers.h"
 #include "runtime/output_sink.h"
 #include "runtime/print_engine.h"
 #include "runtime/shell_state.h"
@@ -72,12 +77,14 @@
 #include "substrate/grapheme.h"
 #include "substrate/numeric.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <string_view>
 
 namespace lesh::runtime {
@@ -114,6 +121,7 @@ struct engine {
 	shell_state& state;
 	std::string_view who;
 	bool zsh;
+	bool bash;
 	char** first;          // this pass's first argument: where `N$` counts from
 	char** next;           // the sequential cursor
 	char** end;
@@ -150,7 +158,10 @@ void warn(const engine& e, bool named, const char* fmt, ...) {
 // dash's `check_conversion`. `rest` is where the number stopped; a number that
 // read completely but did not fit is the C library's ERANGE, worded by it.
 void check_conversion(engine& e, const char* text, const char* rest, bool out_of_range) {
-	if (*rest != '\0') {
+	if (e.bash && (*rest != '\0' || rest == text)) {
+		warn(e, true, "%s: invalid number", text);
+		e.status = 1;
+	} else if (*rest != '\0') {
 		if (rest == text)
 			warn(e, true, "%s: expected numeric value", text);
 		else
@@ -168,7 +179,7 @@ bool quoted_character(const char* text) noexcept { return *text == '\'' || *text
 // character, and the first byte of anything else.
 uint32_t character_code(const engine& e, const char* text) noexcept {
 	const auto lead = static_cast<unsigned char>(text[0]);
-	if (!e.zsh || lead < 0xc2 || lead > 0xf4)
+	if ((!e.zsh && !e.bash) || lead < 0xc2 || lead > 0xf4)
 		return lead;
 	const int length = lead < 0xe0 ? 2 : lead < 0xf0 ? 3 : 4;
 	uint32_t code = lead & (0x7f >> length);
@@ -278,12 +289,25 @@ double double_of(engine& e, const char* text) {
 
 using escape::is_octal;
 
+// `\xHH`, `\uHHHH` or `\UHHHHHHHH`, `text` just past the letter.
+void put_hex(sink& out, char letter, const char*& text) {
+	if (letter == 'x') {
+		out.put(static_cast<char>(escape::read_hex(text, 2)));
+		return;
+	}
+	char bytes[6];
+	const int length = escape::encode_utf8(escape::read_hex(text, letter == 'u' ? 4 : 8), bytes);
+	out.put(std::string_view{bytes, static_cast<size_t>(length)});
+}
+
 // %b's argument, its escapes expanded into `out`: dash's `conv_escape_str`.
 // True when it met `\c`, which ends the whole command's output.
 //
 // `\0NNN` takes its `0` as a prefix, so `\0101` is `A`; a `\NNN` without one is
 // still octal, which is dash's reading (zsh prints `\101` as it stands).
-bool expand_b(const char* text, tl::string& out) {
+//
+// bash adds `\xHH`, `\u` and `\U`, and an escaped quote is the quote.
+bool expand_b(const char* text, tl::string& out, bool bash) {
 	for (;;) {
 		const char ch = *text++;
 		if (ch == '\0')
@@ -297,6 +321,15 @@ bool expand_b(const char* text, tl::string& out) {
 			return true;
 		if (c == '0' && is_octal(*text))
 			++text;
+		if (bash && (c == '\'' || c == '"' || c == '?')) {
+			out.push_back(c);
+			continue;
+		}
+		if (bash && (c == 'x' || c == 'u' || c == 'U') && escape::hex_digit(*text) >= 0) {
+			output_sink into{&out};
+			put_hex(into, c, text);
+			continue;
+		}
 		int value = 0;
 		// A trailing backslash: `c` was the terminator and `text` is past it, so
 		// stepping back lands on the NUL and escape::read answers a backslash.
@@ -597,6 +630,77 @@ const char* put_simple(engine& e, const char* f, sink& out) {
 	return nullptr;
 }
 
+// A conversion this reading does not have.
+pass refuse(const engine& e, const spec_buffer& spec, const char* start, const char* end) {
+	if (e.zsh)
+		warn(e, true, "%.*s: invalid directive", static_cast<int>(end - start), start);
+	else if (e.bash)
+		warn(e, true, "`%c': invalid format character", end[-1]);
+	else
+		warn(e, true, "%s: invalid directive", spec.c_str());
+	return pass::failed;
+}
+
+// bash's `%q`: a backslash before what the shell reads, `$'...'` around a word
+// with a byte that does not print, and `''` for an empty one; under `#` single
+// quotes instead.
+void quote_for_bash(std::string_view word, bool single, tl::string& out) {
+	if (modifier::append_ansi_c_quoted(word, out))
+		return;
+	if (word.empty() || single) {
+		out.push_back('\'');
+		for (const char c : word)
+			if (c == '\'')
+				out.append("'\\''");
+			else
+				out.push_back(c);
+		out.push_back('\'');
+		return;
+	}
+	for (size_t i = 0; i < word.size(); ++i) {
+		const char c = word[i];
+		if (std::strchr(" '\"\\|&;()<>!{}*[]?^$`,", c) != nullptr || (c == '#' && i == 0) ||
+		    (c == '~' && (i == 0 || word[i - 1] == '=' || word[i - 1] == ':')))
+			out.push_back('\\');
+		out.push_back(c);
+	}
+}
+
+// bash's `%(format)T`: strftime's text for a time in seconds, -1 and 
+// argument the time now, -2 the shell's start. An exported $TZ counts.
+void put_time(engine& e, std::string_view format, const char* text, tl::string& out) {
+	std::time_t when = std::time(nullptr);
+	if (text != nullptr) {
+		if (const intmax_t asked = signed_of(e, text); asked == -2) {
+			std::string_view passed;
+			(void)e.state.computed_value("SECONDS", passed);
+			when -= static_cast<std::time_t>(scan_digits(passed, 10, INT32_MAX).value);
+		} else if (asked != -1) {
+			when = static_cast<std::time_t>(asked);
+		}
+	}
+	if (std::string_view zone; e.state.is_exported("TZ") && e.state.lookup("TZ", zone))
+		(void)::setenv("TZ", tl::small_string{zone}.c_str(), 1);
+	else
+		(void)::unsetenv("TZ");
+	::tzset();
+	tm parts{};
+	if (::localtime_r(&when, &parts) == nullptr)
+		return;
+	// A last byte tells an empty answer from a buffer too small.
+	const tl::small_string wanted{format.empty() ? std::string_view{"%X"} : format};
+	tl::string marked{wanted.view()};
+	marked.push_back('.');
+	for (size_t room = 128; room <= 65536; room *= 4) {
+		out.resize(room);
+		if (const size_t length = std::strftime(out.data(), room, marked.c_str(), &parts); length != 0) {
+			out.resize(length - 1);
+			return;
+		}
+	}
+	out.clear();
+}
+
 // ONE PASS OVER THE FORMAT, consuming arguments as its conversions ask.
 pass run_format(engine& e, const char* format, sink& out) {
 	spec_buffer spec;
@@ -614,20 +718,24 @@ pass run_format(engine& e, const char* format, sink& out) {
 					case 'c':
 						return pass::stopped;
 					case 'x':
-						++f;
-						out.put(static_cast<char>(escape::read_hex(f, 2)));
-						continue;
 					case 'u':
 					case 'U': {
-						const int most = *f == 'u' ? 4 : 8;
-						++f;
-						char bytes[6];
-						const int length = escape::encode_utf8(escape::read_hex(f, most), bytes);
-						out.put(std::string_view{bytes, static_cast<size_t>(length)});
+						const char letter = *f++;
+						put_hex(out, letter, f);
 						continue;
 					}
 					default:
 						break;
+				}
+			} else if (e.bash) {
+				if (*f == '\'' || *f == '"' || *f == '?') {
+					out.put(*f++);
+					continue;
+				}
+				if ((*f == 'x' || *f == 'u' || *f == 'U') && escape::hex_digit(f[1]) >= 0) {
+					const char letter = *f++;
+					put_hex(out, letter, f);
+					continue;
 				}
 			}
 			int value = 0;
@@ -678,7 +786,7 @@ pass run_format(engine& e, const char* format, sink& out) {
 			}
 		}
 		spec.assign('%');
-		const size_t flags = std::strspn(f, e.zsh ? "#-+ 0'" : "#-+ 0");
+		const size_t flags = std::strspn(f, e.zsh || e.bash ? "#-+ 0'" : "#-+ 0");
 		spec.append(std::string_view{f, flags});
 		f += flags;
 		int stars[2] = {0, 0};
@@ -717,10 +825,14 @@ pass run_format(engine& e, const char* format, sink& out) {
 		}
 		if (e.zsh && (*f == 'l' || *f == 'L' || *f == 'h'))
 			++f;
+		else if (e.bash)
+			f += std::strspn(f, "hlLjtz");
 		const char conversion = *f;
 		if (conversion == '\0') {
 			if (e.zsh)
 				warn(e, true, "%s: invalid directive", start);
+			else if (e.bash)
+				warn(e, true, "`%s': missing format character", start);
 			else
 				warn(e, true, "missing format character");
 			return pass::failed;
@@ -756,7 +868,7 @@ pass run_format(engine& e, const char* format, sink& out) {
 					output_sink into{&s.bytes};
 					stop = !put_decoded(into, text != nullptr ? text : "", escape_set::printf_b);
 				} else {
-					stop = expand_b(text != nullptr ? text : "", s.bytes);
+					stop = expand_b(text != nullptr ? text : "", s.bytes, e.bash);
 				}
 				formatted = put_b(out, spec, stars, count, s.bytes);
 				if (formatted && stop)
@@ -798,7 +910,56 @@ pass run_format(engine& e, const char* format, sink& out) {
 			case 'G':
 				formatted = out.format(spec.c_str(), stars, count, double_of(e, argument()));
 				break;
+			case '(': {
+				if (!e.bash)
+					return refuse(e, spec, start, f);
+				// The format up to the `)` that closes it, then `T`.
+				const char* const time_format = f;
+				for (int open = 1; *f != '\0'; ++f) {
+					open += *f == '(' ? 1 : *f == ')' ? -1 : 0;
+					if (open == 0)
+						break;
+				}
+				if (*f != ')' || f[1] != 'T') {
+					warn(e, true, "`%s': invalid time format specification", start);
+					return pass::failed;
+				}
+				scratch& s = buffers();
+				s.bytes.clear();
+				put_time(e, std::string_view{time_format, static_cast<size_t>(f - time_format)},
+				         argument(), s.bytes);
+				f += 2;
+				spec.data()[spec.size() - 1] = 's';
+				formatted = out.format(spec.c_str(), stars, count, s.bytes.c_str());
+				break;
+			}
+			case 'Q':
+				if (!e.bash)
+					return refuse(e, spec, start, f);
+				[[fallthrough]];
 			case 'q':
+				if (e.bash) {
+					// `%Q` cuts the argument to the precision and quotes that,
+					// `%q` cuts what quoting made.
+					const char* const text = argument();
+					std::string_view bytes{text != nullptr ? text : ""};
+					if (const char* const dot = std::strchr(spec.data(), '.');
+					    conversion == 'Q' && dot != nullptr) {
+						const size_t most = dot[1] == '*'
+						                        ? static_cast<size_t>(std::max(stars[count - 1], 0))
+						                        : scan_digits(dot + 1, 10, UINT32_MAX).value;
+						if (dot[1] != '*' || stars[count - 1] >= 0)
+							bytes = bytes.substr(0, most);
+						count -= dot[1] == '*' ? 1 : 0;
+						spec.resize(static_cast<size_t>(dot - spec.data()) + 1);
+					}
+					scratch& s = buffers();
+					s.bytes.clear();
+					quote_for_bash(bytes, std::strchr(spec.data(), '#') != nullptr, s.bytes);
+					spec.data()[spec.size() - 1] = 's';
+					formatted = out.format(spec.c_str(), stars, count, s.bytes.c_str());
+					break;
+				}
 				if (e.zsh) {
 					scratch& s = buffers();
 					s.bytes.clear();
@@ -813,7 +974,7 @@ pass run_format(engine& e, const char* format, sink& out) {
 				warn(e, true, "%s: invalid directive", spec.c_str());
 				return pass::failed;
 			case 'n':
-				if (e.zsh) {
+				if (e.zsh || e.bash) {
 					const char* name = argument();
 					if (name == nullptr)
 						break;
@@ -832,11 +993,7 @@ pass run_format(engine& e, const char* format, sink& out) {
 				warn(e, true, "%s: invalid directive", spec.c_str());
 				return pass::failed;
 			default:
-				if (e.zsh)
-					warn(e, true, "%.*s: invalid directive", static_cast<int>(f - start), start);
-				else
-					warn(e, true, "%s: invalid directive", spec.c_str());
-				return pass::failed;
+				return refuse(e, spec, start, f);
 		}
 		if (!formatted) {
 			warn(e, true, "%s: %s", spec.c_str(), std::strerror(errno));
@@ -881,8 +1038,9 @@ printf_status run_printf(shell_state& state, std::string_view who, bool zsh, con
 	char** end = args;
 	while (*end != nullptr)
 		++end;
-	engine e{state, who, zsh, args, args, end};
-	const bool counting = zsh && may_count(format);
+	const bool bash = !zsh && state.current_emulation().shell == emulation::bash;
+	engine e{state, who, zsh, bash, args, args, end};
+	const bool counting = (zsh || bash) && may_count(format);
 	tl::string& pass_text = buffers().pass;
 	pass result = pass::done;
 	// THE FORMAT IS REUSED while arguments remain - but only if a pass took one,
@@ -946,7 +1104,7 @@ builtin_result builtin_printf(shell_state& state, char** argv) {
 	if (zsh) {
 		// zsh's printf knows `-v NAME` and `--`, each a word of its own; any other
 		// word - `-`, `-x`, `-vx` - is the format.
-		const engine words{state, "printf", true, nullptr, nullptr, nullptr};
+		const engine words{state, "printf", true, false, nullptr, nullptr, nullptr};
 		rest = argv + 1;
 		while (*rest != nullptr && std::strcmp(*rest, "-v") == 0) {
 			if (rest[1] == nullptr) {
