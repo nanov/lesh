@@ -94,6 +94,11 @@ enum class failure_kind {
 	// try_run_builtin sets it with `control_flow::exit_shell`, and the executor
 	// unwinds to the nearest `eval`, dot script or subshell rather than exiting.
 	aborts,
+	// bash's builtin handed too many operands (#469), with
+	// `control_flow::exit_shell`: back to the top, out of every function, loop,
+	// `eval` and dot script, where a script reads on with status 2. A subshell
+	// and `bash -c` end.
+	discards,
 };
 
 struct builtin_result {
@@ -242,7 +247,7 @@ struct builtin_descriptor {
 // `getopts` is regular and not special: POSIX 2.14 lists it nowhere in the
 // special set, so its failure must not exit a non-interactive shell - `getopts`
 // with too few operands has to report and carry on, the way dash does.
-constexpr std::array<builtin_descriptor, 68> kBuiltinTable = {{
+constexpr std::array<builtin_descriptor, 69> kBuiltinTable = {{
 	// POSIX XCU 2.14, the special builtins. The list is closed and the membership
 	// matters: a failure in one of these exits a non-interactive shell, and
 	// assignments preceding one persist.
@@ -449,9 +454,10 @@ constexpr std::array<builtin_descriptor, 68> kBuiltinTable = {{
 	{"readarray", builtin_kind::regular, builtin_home::executor, builtin_report::name,
 	 "readarray [-d delim] [-n count] [-O origin] [-s count] [-t] [-u fd] [-C callback] "
 	 "[-c quantum] [array]", builtin_output::silent},
+	{"caller", builtin_kind::regular, builtin_home::table, builtin_report::name, "caller [expr]"},
 }};
 // The rows only bash has, the last ones, and the two before them zsh's.
-inline constexpr size_t kBashBuiltins = 3;
+inline constexpr size_t kBashBuiltins = 4;
 inline constexpr size_t kZshBuiltins = 2;
 // The table without bash's own rows: what `help`, the completer and a shell in
 // any other preset see.
@@ -888,6 +894,10 @@ builtin_result zsh_echo(shell_state& state, char** argv, bool bsd = false);
 // `typeset`, `declare`, `local`, `integer`, `setopt` and `unsetopt` (#285),
 // defined in builtin_typeset.cpp.
 builtin_result builtin_typeset(shell_state& state, char** argv);
+// bash's `set` and `declare` with nothing after them (#469): every variable as
+// `name=value`, then every function.
+class output_sink;
+void list_bash_variables(const shell_state& state, output_sink& out);
 builtin_result builtin_setopt(shell_state& state, char** argv);
 // bash's `shopt` (#469), builtin_shopt.cpp.
 builtin_result builtin_shopt(shell_state& state, char** argv);
@@ -909,6 +919,17 @@ class output_sink;
 // The names that are on, joined by colons: $SHELLOPTS, or $BASHOPTS.
 void join_bash_options(const shell_state& state, bool set_names, lesh::tl::string& out);
 void list_bash_options(const shell_state& state, output_sink& out, bool reusable);
+[[nodiscard]] bool is_bash_option_name(std::string_view name) noexcept;
+[[nodiscard]] bool is_bash_option_on(const shell_state& state, std::string_view name);
+// The `set -o` name of an option letter, empty for one bash does not have.
+[[nodiscard]] std::string_view bash_option_name(char letter) noexcept;
+// `$-` in the bash preset.
+void join_bash_flags(const shell_state& state, lesh::tl::string& out);
+// $SHELLOPTS or $BASHOPTS as the environment brought it: each name turned on.
+void take_bash_option_list(shell_state& state, bool set_names, std::string_view list);
+// One shopt option (a row of shopt::kTable), and the listing of all.
+[[nodiscard]] option_change change_shopt(shell_state& state, size_t row, bool on);
+void list_shopt(const shell_state& state, output_sink& out, bool reusable);
 // The option row (zsh_opt::at) a word names as `setopt` and `emulate -o` read
 // it - zsh's spelling rules, an alias resolved, a `no` turning it around in
 // `enable` - or -1. The command line's `-o NAME` falls back to it (#329).

@@ -12,10 +12,10 @@ pass	sh-specific	alias:76	alias not defined
 pass	zsh-specific	alias:76	alias not defined
 pass	common	alias:87	unalias not defined
 pass	common	alias:95	unalias -a
-FAIL	bash-specific	alias:112	List aliases by providing names
+pass	bash-specific	alias:112	List aliases by providing names
 pass	sh-specific	alias:112	List aliases by providing names
 pass	zsh-specific	alias:112	List aliases by providing names
-FAIL	bash-specific	alias:130	alias without args lists all aliases
+pass	bash-specific	alias:130	alias without args lists all aliases
 pass	sh-specific	alias:130	alias without args lists all aliases
 pass	zsh-specific	alias:130	alias without args lists all aliases
 pass	zsh-specific	alias:150	unalias without args is a usage error
@@ -111,9 +111,9 @@ pass	bash-specific	append:234	local +=
 pass	bash-specific	append:253	assign builtin appending array: declare d+=(d e)
 pass	bash-specific	append:301	Type mismatching of lhs+=rhs should not cause a crash
 pass	common	arg-parse:8	true extra
-FAIL	bash-specific	arg-parse:13	shift 1 extra
+pass	bash-specific	arg-parse:13	shift 1 extra
 pass	zsh-specific	arg-parse:13	shift 1 extra
-FAIL	bash-specific	arg-parse:28	continue 1 extra, break, etc.
+pass	bash-specific	arg-parse:28	continue 1 extra, break, etc.
 pass	zsh-specific	arg-parse:28	continue 1 extra, break, etc.
 pass	bash-specific	arith:17	Side Effect in Array Indexing
 pass	zsh-specific	arith:17	Side Effect in Array Indexing
@@ -147,7 +147,7 @@ pass	zsh-specific	arith:333	No floating point
 pass	bash-specific	arith:339	Array indexing in arith
 pass	zsh-specific	arith:339	Array indexing in arith
 pass	zsh-specific	arith:348	Constants in base 36
-FAIL	bash-specific	arith:354	Constants in bases 2 to 64
+pass	bash-specific	arith:354	Constants in bases 2 to 64
 pass	zsh-specific	arith:363	Multiple digit constants with base N
 pass	zsh-specific	arith:369	Dynamic base constants
 pass	sh-specific	arith:376	Octal constant
@@ -169,7 +169,7 @@ pass	zsh-specific	arith:551	Exponentiation with **
 pass	zsh-specific	arith:565	Exponentiation operator has buggy precedence
 pass	bash-specific	arith:575	Negative exponent
 pass	zsh-specific	arith:575	Negative exponent
-FAIL	bash-specific	arith:585	Comment not allowed in the middle of multiline arithmetic
+pass	bash-specific	arith:585	Comment not allowed in the middle of multiline arithmetic
 pass	sh-specific	arith:585	Comment not allowed in the middle of multiline arithmetic
 pass	zsh-specific	arith:585	Comment not allowed in the middle of multiline arithmetic
 pass	bash-specific	arith:608	Add integer to indexed array (a[0] decay)
@@ -210,9 +210,9 @@ pass	bash-specific	arith-context:38	Array index on LHS of assignment
 pass	zsh-specific	arith-context:38	Array index on LHS of assignment
 pass	bash-specific	arith-context:46	Array index on LHS with indices
 pass	zsh-specific	arith-context:46	Array index on LHS with indices
-FAIL	bash-specific	arith-context:53	Slicing of string with expressions
+pass	bash-specific	arith-context:53	Slicing of string with expressions
 pass	zsh-specific	arith-context:53	Slicing of string with expressions
-FAIL	bash-specific	arith-context:65	Ambiguous colon in slice
+pass	bash-specific	arith-context:65	Ambiguous colon in slice
 pass	zsh-specific	arith-context:65	Ambiguous colon in slice
 pass	zsh-specific	arith-context:78	Triple parens should be disambiguated
 pass	zsh-specific	arith-context:87	Quadruple parens should be disambiguated
@@ -228,7 +228,7 @@ pass	zsh-specific	arith-context:162	Empty expression in ${a[@]: : }
 pass	bash-specific	arith-context:205	Empty expression a[]
 pass	zsh-specific	arith-context:205	Empty expression a[]
 pass	bash-specific	arith-dynamic:6	Double quotes
-FAIL	bash-specific	arith-dynamic:26	Single quotes
+pass	bash-specific	arith-dynamic:26	Single quotes
 pass	bash-specific	arith-dynamic:51	Substitutions
 pass	zsh-specific	arith-dynamic:75	Variable references
 pass	zsh-specific	array:4	nounset / set -u with empty array (bug in bash 4.3, fixed in 4.4)
@@ -274,7 +274,7 @@ pass	bash-specific	array:310	Set element with array ref
 pass	zsh-specific	array:329	Slice of array with [@]
 pass	zsh-specific	array:337	Negative slice begin
 FAIL	bash-specific	array:347	Negative slice length
-FAIL	bash-specific	array:353	Slice with arithmetic
+pass	bash-specific	array:353	Slice with arithmetic
 pass	zsh-specific	array:361	Number of elements
 pass	bash-specific	array:366	Length of an element
 pass	zsh-specific	array:366	Length of an element
@@ -314,7 +314,7 @@ pass	bash-specific	array:672	Is element set?  test -v a[i]
 pass	zsh-specific	array:672	Is element set?  test -v a[i]
 pass	zsh-specific	array:700	[[ -v a[i] ]]
 pass	zsh-specific	array:721	test -v a[i] with arith expressions
-FAIL	bash-specific	array:758	More arith expressions in [[ -v array[expr]] ]]
+pass	bash-specific	array:758	More arith expressions in [[ -v array[expr]] ]]
 pass	zsh-specific	array:758	More arith expressions in [[ -v array[expr]] ]]
 pass	bash-specific	array:823	Regression: Assigning with out-of-range negative index
 FAIL	bash-specific	array:846	Regression: Negative index in [[ -v a[index] ]]
@@ -401,10 +401,10 @@ pass	zsh-specific	array-compat:60	Assign to array index without initialization
 FAIL	bash-specific	array-compat:66	a[40] grows array
 pass	zsh-specific	array-compat:66	a[40] grows array
 pass	zsh-specific	array-compat:74	array decays to string when comparing with [[ a = b ]]
-FAIL	bash-specific	array-compat:94	Apply vectorized operations on ${a[*]}
+pass	bash-specific	array-compat:94	Apply vectorized operations on ${a[*]}
 pass	zsh-specific	array-compat:94	Apply vectorized operations on ${a[*]}
 FAIL	bash-specific	array-compat:105	value.BashArray internal representation - Indexed
-FAIL	bash-specific	array-compat:158	value.BashArray internal representation - Assoc (ordering is a problem)
+pass	bash-specific	array-compat:158	value.BashArray internal representation - Assoc (ordering is a problem)
 FAIL	bash-specific	array-literal:3	Tilde expansions in RHS of [k]=v (BashArray)
 pass	zsh-specific	array-literal:3	Tilde expansions in RHS of [k]=v (BashArray)
 pass	zsh-specific	array-literal:13	Tilde expansions in RHS of [k]=v (BashAssoc)
@@ -508,14 +508,14 @@ pass	zsh-specific	assign:240	'declare -A' and then dict assignment
 pass	common	assign:252	declare in an if statement
 pass	common	assign:268	Modify a temporary binding
 pass	common	assign:281	Reveal existence of "temp frame" (All shells disagree here!!!)
-FAIL	bash-specific	assign:338	Test above without 'local' (which is not POSIX)
+pass	bash-specific	assign:338	Test above without 'local' (which is not POSIX)
 pass	sh-specific	assign:338	Test above without 'local' (which is not POSIX)
 pass	common	assign:373	Using ${x-default} after unsetting local shadowing a global
 pass	common	assign:397	Using ${x-default} after unsetting a temp binding shadowing a global
 pass	zsh-specific	assign:427	static assignment doesn't split
 pass	bash-specific	assign:442	aliased assignment doesn't split
 pass	zsh-specific	assign:442	aliased assignment doesn't split
-FAIL	bash-specific	assign:458	assignment using dynamic keyword (splits in most shells, not in zsh/osh)
+pass	bash-specific	assign:458	assignment using dynamic keyword (splits in most shells, not in zsh/osh)
 pass	sh-specific	assign:458	assignment using dynamic keyword (splits in most shells, not in zsh/osh)
 pass	sh-specific	assign:476	assignment using dynamic var names doesn't split
 pass	zsh-specific	assign:476	assignment using dynamic var names doesn't split
@@ -569,7 +569,7 @@ FAIL	zsh-specific	assign-extended:438	declare -paA
 pass	zsh-specific	assign-extended:518	declare -pg
 pass	zsh-specific	assign-extended:536	declare -pg var
 pass	bash-specific	assign-extended:554	ble.sh: eval -- "$(declare -p var arr)"
-FAIL	bash-specific	assign-extended:580	declare -p and value.Undef
+pass	bash-specific	assign-extended:580	declare -p and value.Undef
 pass	zsh-specific	assign-extended:580	declare -p and value.Undef
 FAIL	bash-specific	assign-extended:601	eval -- "$(declare -p arr)" (restore arrays w/ unset elements)
 pass	zsh-specific	assign-extended:601	eval -- "$(declare -p arr)" (restore arrays w/ unset elements)
@@ -583,23 +583,23 @@ pass	zsh-specific	assign-extended:779	typeset -x makes it exported
 pass	bash-specific	assign-extended:786	Multiple assignments / array assignments on a line
 FAIL	bash-specific	assign-extended:791	Env bindings shouldn't contain array assignments
 pass	zsh-specific	assign-extended:818	declare -g (bash-specific; bash-completion uses it)
-FAIL	bash-specific	assign-extended:847	myvar=typeset (another form of dynamic assignment)
+pass	bash-specific	assign-extended:847	myvar=typeset (another form of dynamic assignment)
 pass	zsh-specific	assign-extended:847	myvar=typeset (another form of dynamic assignment)
 FAIL	bash-specific	assign-extended:859	dynamic array parsing is not allowed
 pass	zsh-specific	assign-extended:878	dynamic flag in array in assign builtin
 pass	zsh-specific	assign-extended:902	typeset +x
 pass	bash-specific	assign-extended:912	typeset +r removes read-only attribute (TODO: documented in bash to do nothing)
 pass	zsh-specific	assign-extended:912	typeset +r removes read-only attribute (TODO: documented in bash to do nothing)
-FAIL	bash-specific	assign-extended:946	function name with /
+pass	bash-specific	assign-extended:946	function name with /
 pass	bash-specific	assign-extended:960	invalid var name
 pass	bash-specific	assign-extended:964	unset and shell funcs
 pass	common	background:15	wait with nothing to wait for
 FAIL	bash-specific	background:48	wait -n with nothing to wait for
-FAIL	bash-specific	background:55	wait with jobspec syntax %nonexistent
+pass	bash-specific	background:55	wait with jobspec syntax %nonexistent
 pass	sh-specific	background:55	wait with jobspec syntax %nonexistent
-FAIL	bash-specific	background:60	wait with invalid PID
+pass	bash-specific	background:60	wait with invalid PID
 pass	sh-specific	background:60	wait with invalid PID
-FAIL	bash-specific	background:64	wait with invalid arg
+pass	bash-specific	background:64	wait with invalid arg
 pass	sh-specific	background:64	wait with invalid arg
 pass	common	background:71	wait for N parallel jobs
 pass	common	background:113	Builtin in background
@@ -616,16 +616,16 @@ pass	zsh-specific	background:319	jobs prints one line per job
 FAIL	sh-specific	background:333	jobs -p prints one line per job
 FAIL	zsh-specific	background:333	jobs -p prints one line per job
 pass	common	background:348	No stderr spew when shell is not interactive
-FAIL	bash-specific	ble-features:3	[bash_unset] local-unset / dynamic-unset for localvar
+pass	bash-specific	ble-features:3	[bash_unset] local-unset / dynamic-unset for localvar
 pass	sh-specific	ble-features:3	[bash_unset] local-unset / dynamic-unset for localvar
-FAIL	bash-specific	ble-features:47	[bash_unset] local-unset / dynamic-unset for localvar (mutated from tempenv)
+pass	bash-specific	ble-features:47	[bash_unset] local-unset / dynamic-unset for localvar (mutated from tempenv)
 pass	sh-specific	ble-features:47	[bash_unset] local-unset / dynamic-unset for localvar (mutated from tempenv)
-FAIL	bash-specific	ble-features:95	[bash_unset] local-unset / dynamic-unset for tempenv
+pass	bash-specific	ble-features:95	[bash_unset] local-unset / dynamic-unset for tempenv
 pass	sh-specific	ble-features:95	[bash_unset] local-unset / dynamic-unset for tempenv
-FAIL	bash-specific	ble-features:128	[bash_unset] function call with tempenv vs tempenv-eval
+pass	bash-specific	ble-features:128	[bash_unset] function call with tempenv vs tempenv-eval
 pass	sh-specific	ble-features:128	[bash_unset] function call with tempenv vs tempenv-eval
 pass	zsh-specific	ble-features:128	[bash_unset] function call with tempenv vs tempenv-eval
-FAIL	bash-specific	ble-features:240	[bash_unset] localvar-inherit from tempenv
+pass	bash-specific	ble-features:240	[bash_unset] localvar-inherit from tempenv
 pass	sh-specific	ble-features:240	[bash_unset] localvar-inherit from tempenv
 pass	zsh-specific	ble-features:240	[bash_unset] localvar-inherit from tempenv
 pass	zsh-specific	ble-features:322	[compat_array] ${arr} is ${arr[0]}
@@ -636,7 +636,7 @@ pass	zsh-specific	ble-idioms:4	recursive arith: one level
 pass	zsh-specific	ble-idioms:12	recursive arith: two levels
 pass	zsh-specific	ble-idioms:20	recursive arith: short circuit &&, ||
 pass	zsh-specific	ble-idioms:50	recursive arith: short circuit ?:
-FAIL	bash-specific	ble-idioms:70	recursive arith: side effects
+pass	bash-specific	ble-idioms:70	recursive arith: side effects
 FAIL	zsh-specific	ble-idioms:70	recursive arith: side effects
 pass	zsh-specific	ble-idioms:80	recursive arith: recursion
 pass	zsh-specific	ble-idioms:89	recursive arith: array elements
@@ -664,13 +664,13 @@ pass	bash-specific	ble-idioms:533	Issue #1069 [59] N-I: arr=s should set RHS to 
 FAIL	bash-specific	ble-idioms:549	Issue #1069 [59] - Assigning Str to BashArray/BashAssoc should not remove BashArray/BashAssoc
 pass	sh-specific	ble-unset:7	[bash_unset] nested context by tempenv-eval
 pass	zsh-specific	ble-unset:7	[bash_unset] nested context by tempenv-eval
-FAIL	bash-specific	ble-unset:37	[bash_unset] local-unset / dynamic-unset for localvar on nested-context
+pass	bash-specific	ble-unset:37	[bash_unset] local-unset / dynamic-unset for localvar on nested-context
 pass	sh-specific	ble-unset:37	[bash_unset] local-unset / dynamic-unset for localvar on nested-context
-FAIL	bash-specific	ble-unset:73	[bash_unset] dynamic-unset for nested localvars
+pass	bash-specific	ble-unset:73	[bash_unset] dynamic-unset for nested localvars
 pass	sh-specific	ble-unset:73	[bash_unset] dynamic-unset for nested localvars
-FAIL	bash-specific	ble-unset:134	[bash_unset] dynamic-unset for nested tempenvs
+pass	bash-specific	ble-unset:134	[bash_unset] dynamic-unset for nested tempenvs
 pass	sh-specific	ble-unset:134	[bash_unset] dynamic-unset for nested tempenvs
-FAIL	bash-specific	ble-unset:190	[bash_unset] local-unset for nested tempenvs
+pass	bash-specific	ble-unset:190	[bash_unset] local-unset for nested tempenvs
 pass	sh-specific	ble-unset:190	[bash_unset] local-unset for nested tempenvs
 pass	bash-specific	blog-other1:10	Blog Post Example
 FAIL	sh-specific	blog-other1:10	Blog Post Example
@@ -920,7 +920,7 @@ pass	common	builtin-bracket:407	test -p named pipe
 pass	common	builtin-bracket:420	-G and -O for effective user ID and group ID
 pass	common	builtin-bracket:441	-u for setuid, -g too
 pass	zsh-specific	builtin-bracket:467	-v to test variable (bash)
-FAIL	bash-specific	builtin-bracket:506	test -o for options
+pass	bash-specific	builtin-bracket:506	test -o for options
 pass	common	builtin-bracket:529	-nt -ot
 pass	common	builtin-bracket:534	-ef
 pass	common	builtin-bracket:554	Overflow error
@@ -931,7 +931,7 @@ pass	common	builtin-bracket:586	bug from pnut: negative number $((-1))
 pass	common	builtin-bracket:623	negative octal numbers, etc.
 pass	zsh-specific	builtin-bracket:648	More negative numbers
 pass	sh-specific	builtin-bracket:665	No octal, hex, base N conversion - leading 0 is a regular decimal
-FAIL	bash-specific	builtin-bracket:709	Looks like octal, but digit is too big
+pass	bash-specific	builtin-bracket:709	Looks like octal, but digit is too big
 FAIL	sh-specific	builtin-bracket:709	Looks like octal, but digit is too big
 pass	common	builtin-bracket:753	no recursive arith [ 1+2 -eq 3 ]
 pass	common	builtin-cd:5	cd and $PWD
@@ -939,7 +939,7 @@ pass	zsh-specific	builtin-cd:10	cd BAD/..
 pass	bash-specific	builtin-cd:54	cd with 2 or more args is allowed (strict_arg_parse disabled)
 FAIL	sh-specific	builtin-cd:54	cd with 2 or more args is allowed (strict_arg_parse disabled)
 pass	zsh-specific	builtin-cd:54	cd with 2 or more args is allowed (strict_arg_parse disabled)
-FAIL	bash-specific	builtin-cd:63	cd - without OLDPWD
+pass	bash-specific	builtin-cd:63	cd - without OLDPWD
 pass	zsh-specific	builtin-cd:63	cd - without OLDPWD
 pass	sh-specific	builtin-cd:81	$OLDPWD
 pass	zsh-specific	builtin-cd:81	$OLDPWD
@@ -1064,7 +1064,7 @@ pass	sh-specific	builtin-echo:304	echo to redirected directory is an error
 pass	zsh-specific	builtin-echo:304	echo to redirected directory is an error
 pass	common	builtin-eval-source:4	Eval
 pass	zsh-specific	builtin-eval-source:9	eval accepts/ignores --
-FAIL	bash-specific	builtin-eval-source:17	eval usage
+pass	bash-specific	builtin-eval-source:17	eval usage
 pass	sh-specific	builtin-eval-source:17	eval usage
 pass	zsh-specific	builtin-eval-source:17	eval usage
 pass	common	builtin-eval-source:39	eval string with 'break continue return error'
@@ -1074,7 +1074,7 @@ pass	common	builtin-eval-source:148	Source
 pass	zsh-specific	builtin-eval-source:155	source accepts/ignores --
 pass	bash-specific	builtin-eval-source:164	Source nonexistent
 FAIL	sh-specific	builtin-eval-source:164	Source nonexistent
-FAIL	bash-specific	builtin-eval-source:170	Source with no arguments
+pass	bash-specific	builtin-eval-source:170	Source with no arguments
 pass	zsh-specific	builtin-eval-source:170	Source with no arguments
 pass	zsh-specific	builtin-eval-source:177	Source with arguments
 pass	zsh-specific	builtin-eval-source:186	Source from a function, mutating argv and defining a local var
@@ -1091,7 +1091,7 @@ pass	bash-specific	builtin-eval-source:291	source works for files in current dir
 pass	common	builtin-eval-source:311	source looks in PATH for files
 pass	common	builtin-eval-source:321	source finds files in PATH before current dir
 pass	common	builtin-eval-source:334	source works for files in subdirectory
-FAIL	bash-specific	builtin-eval-source:343	source doesn't crash when targeting a directory
+pass	bash-specific	builtin-eval-source:343	source doesn't crash when targeting a directory
 pass	sh-specific	builtin-eval-source:343	source doesn't crash when targeting a directory
 pass	common	builtin-eval-source:351	sourcing along PATH should ignore directories
 FAIL	bash-specific	builtin-fc:5	fc -l lists history commands
@@ -1159,7 +1159,7 @@ FAIL	bash-specific	builtin-history:75	history -n reads *new* commands from the h
 FAIL	bash-specific	builtin-history:97	history -c clears in-memory history
 FAIL	bash-specific	builtin-history:114	history -d to delete 1 item
 FAIL	bash-specific	builtin-history:130	history -d to delete history from end
-FAIL	bash-specific	builtin-history:184	HISTFILE is defined initially
+pass	bash-specific	builtin-history:184	HISTFILE is defined initially
 FAIL	bash-specific	builtin-history:197	HISTFILE must point to a file
 FAIL	bash-specific	builtin-history:215	HISTFILE set to array
 FAIL	bash-specific	builtin-history:237	HISTFILE unset
@@ -1192,11 +1192,11 @@ FAIL	bash-specific	builtin-kill:214	kill -l 0 returns EXIT
 pass	zsh-specific	builtin-kill:214	kill -l 0 returns EXIT
 FAIL	bash-specific	builtin-kill:224	kill -l 0 INT lists both signals
 pass	zsh-specific	builtin-kill:224	kill -l 0 INT lists both signals
-FAIL	bash-specific	builtin-kill:236	kill -9999 is an invalid signal
+pass	bash-specific	builtin-kill:236	kill -9999 is an invalid signal
 FAIL	bash-specific	builtin-kill:251	kill -15 %% kills current job
 pass	common	builtin-kill:319	kill multiple pids at once
 FAIL	zsh-specific	builtin-kill:333	kill pid and job at once
-FAIL	bash-specific	builtin-kill:345	Numeric signal out of range - OSH may send it anyway
+pass	bash-specific	builtin-kill:345	Numeric signal out of range - OSH may send it anyway
 pass	sh-specific	builtin-kill:345	Numeric signal out of range - OSH may send it anyway
 FAIL	sh-specific	builtin-meta:3	command -v
 pass	zsh-specific	builtin-meta:3	command -v
@@ -1207,7 +1207,7 @@ pass	zsh-specific	builtin-meta:116	command -v doesn't find executable dir
 FAIL	bash-specific	builtin-meta:146	command -V
 FAIL	sh-specific	builtin-meta:146	command -V
 pass	zsh-specific	builtin-meta:146	command -V
-FAIL	bash-specific	builtin-meta:236	command -V nonexistent
+pass	bash-specific	builtin-meta:236	command -V nonexistent
 pass	zsh-specific	builtin-meta:236	command -V nonexistent
 pass	common	builtin-meta:257	command skips function lookup
 pass	common	builtin-meta:277	command command seq 3
@@ -1457,7 +1457,7 @@ pass	common	builtin-set:395	variables set before set -a are not exported
 pass	common	builtin-set:405	set -a exports local variables
 pass	zsh-specific	builtin-set:417	set -a exports declare variables
 pass	common	builtin-special:4	true is not special; prefix assignments don't persist, it can be redefined
-FAIL	bash-specific	builtin-special:30	Prefix assignments persist after special builtins, like : (set -o posix)
+pass	bash-specific	builtin-special:30	Prefix assignments persist after special builtins, like : (set -o posix)
 pass	sh-specific	builtin-special:30	Prefix assignments persist after special builtins, like : (set -o posix)
 pass	zsh-specific	builtin-special:30	Prefix assignments persist after special builtins, like : (set -o posix)
 pass	sh-specific	builtin-special:52	Prefix assignments persist after readonly, but NOT exported (set -o posix)
@@ -1479,17 +1479,17 @@ FAIL	sh-specific	builtin-trap:75	trap foo gives non-zero error
 pass	zsh-specific	builtin-trap:75	trap foo gives non-zero error
 pass	zsh-specific	builtin-trap:86	SIGINT and INT are aliases
 pass	common	builtin-trap:100	trap without args prints traps
-FAIL	bash-specific	builtin-trap:114	print trap handler with multiple lines
+pass	bash-specific	builtin-trap:114	print trap handler with multiple lines
 pass	sh-specific	builtin-trap:114	print trap handler with multiple lines
 FAIL	zsh-specific	builtin-trap:114	print trap handler with multiple lines
-FAIL	bash-specific	builtin-trap:134	trap -p is like trap: it prints the handlers and full signal names
+pass	bash-specific	builtin-trap:134	trap -p is like trap: it prints the handlers and full signal names
 FAIL	zsh-specific	builtin-trap:134	trap -p is like trap: it prints the handlers and full signal names
-FAIL	bash-specific	builtin-trap:152	Register the same handler for multiple signals
+pass	bash-specific	builtin-trap:152	Register the same handler for multiple signals
 pass	sh-specific	builtin-trap:152	Register the same handler for multiple signals
 FAIL	sh-specific	builtin-trap:168	Remove multiple handlers with trap -
-FAIL	bash-specific	builtin-trap:186	trap EXIT clears the EXIT trap
+pass	bash-specific	builtin-trap:186	trap EXIT clears the EXIT trap
 pass	sh-specific	builtin-trap:186	trap EXIT clears the EXIT trap
-FAIL	bash-specific	builtin-trap:222	trap 0 is equivalent to trap EXIT
+pass	bash-specific	builtin-trap:222	trap 0 is equivalent to trap EXIT
 pass	sh-specific	builtin-trap:222	trap 0 is equivalent to trap EXIT
 pass	zsh-specific	builtin-trap:242	trap 1 is equivalent to SIGHUP; HUP is equivalent to SIGHUP
 pass	common	builtin-trap:265	trap 0 2 resets EXIT AND SIGINT
@@ -1515,18 +1515,18 @@ pass	sh-specific	builtin-trap:529	trap INT, sleep, SIGINT: non-interactively
 FAIL	zsh-specific	builtin-trap:529	trap INT, sleep, SIGINT: non-interactively
 pass	common	builtin-trap:553	trap EXIT, sleep, SIGINT: non-interactively
 pass	sh-specific	builtin-trap:562	Remove trap with an unsigned integer
-FAIL	bash-specific	builtin-trap:606	trap '' sets handler to empty string (SIG_IGN)
+pass	bash-specific	builtin-trap:606	trap '' sets handler to empty string (SIG_IGN)
 pass	sh-specific	builtin-trap:606	trap '' sets handler to empty string (SIG_IGN)
-FAIL	bash-specific	builtin-trap:623	trap '' with multiple signals
+pass	bash-specific	builtin-trap:623	trap '' with multiple signals
 pass	sh-specific	builtin-trap:623	trap '' with multiple signals
 pass	common	builtin-trap:641	trap with command.NoOp - check internal invariant
-FAIL	bash-specific	builtin-trap-bash:15	trap -l
+pass	bash-specific	builtin-trap-bash:15	trap -l
 pass	bash-specific	builtin-trap-bash:20	trap -p
 FAIL	zsh-specific	builtin-trap-bash:20	trap -p
 FAIL	zsh-specific	builtin-trap-bash:38	trap -p in child is BUGGY in bash
 pass	zsh-specific	builtin-trap-bash:62	trap DEBUG ignores $?
 pass	bash-specific	builtin-trap-bash:89	but trap DEBUG respects errexit
-FAIL	bash-specific	builtin-trap-bash:110	trap DEBUG with 'return'
+pass	bash-specific	builtin-trap-bash:110	trap DEBUG with 'return'
 pass	zsh-specific	builtin-trap-bash:146	trap DEBUG with 'exit'
 pass	bash-specific	builtin-trap-bash:166	trap DEBUG with non-compound commands
 pass	zsh-specific	builtin-trap-bash:166	trap DEBUG with non-compound commands
@@ -1543,20 +1543,20 @@ pass	zsh-specific	builtin-trap-bash:310	trap DEBUG and pipeline (lastpipe differ
 pass	bash-specific	builtin-trap-bash:362	trap DEBUG function call
 pass	zsh-specific	builtin-trap-bash:362	trap DEBUG function call
 pass	zsh-specific	builtin-trap-bash:396	trap DEBUG case
-FAIL	bash-specific	builtin-trap-bash:423	trap DEBUG for each
+pass	bash-specific	builtin-trap-bash:423	trap DEBUG for each
 pass	zsh-specific	builtin-trap-bash:423	trap DEBUG for each
-FAIL	bash-specific	builtin-trap-bash:462	trap DEBUG for expr
+pass	bash-specific	builtin-trap-bash:462	trap DEBUG for expr
 pass	zsh-specific	builtin-trap-bash:462	trap DEBUG for expr
 pass	bash-specific	builtin-trap-bash:497	trap DEBUG if while
 pass	zsh-specific	builtin-trap-bash:497	trap DEBUG if while
-FAIL	bash-specific	builtin-trap-bash:519	trap RETURN
-FAIL	bash-specific	builtin-trap-bash:552	Compare trap DEBUG vs. trap ERR
+pass	bash-specific	builtin-trap-bash:519	trap RETURN
+pass	bash-specific	builtin-trap-bash:552	Compare trap DEBUG vs. trap ERR
 pass	zsh-specific	builtin-trap-bash:552	Compare trap DEBUG vs. trap ERR
 pass	bash-specific	builtin-trap-bash:594	Combine DEBUG trap and USR1 trap
 pass	zsh-specific	builtin-trap-bash:594	Combine DEBUG trap and USR1 trap
 pass	bash-specific	builtin-trap-bash:616	Combine ERR trap and USR1 trap
 pass	zsh-specific	builtin-trap-bash:616	Combine ERR trap and USR1 trap
-FAIL	bash-specific	builtin-trap-bash:635	Combine DEBUG trap and ERR trap
+pass	bash-specific	builtin-trap-bash:635	Combine DEBUG trap and ERR trap
 pass	zsh-specific	builtin-trap-bash:635	Combine DEBUG trap and ERR trap
 pass	zsh-specific	builtin-trap-err:15	trap can use original $LINENO
 pass	zsh-specific	builtin-trap-err:29	trap ERR and set -o errexit
@@ -1565,19 +1565,19 @@ pass	zsh-specific	builtin-trap-err:72	trap ERR and if statement
 pass	zsh-specific	builtin-trap-err:85	trap ERR and || conditional
 pass	zsh-specific	builtin-trap-err:101	trap ERR and pipeline
 pass	zsh-specific	builtin-trap-err:127	trap ERR pipelines without simple commands
-FAIL	bash-specific	builtin-trap-err:174	Pipeline group quirk
+pass	bash-specific	builtin-trap-err:174	Pipeline group quirk
 pass	zsh-specific	builtin-trap-err:174	Pipeline group quirk
 pass	zsh-specific	builtin-trap-err:188	trap ERR does not run in errexit situations
-FAIL	bash-specific	builtin-trap-err:223	trap ERR doesn't run in subprograms - subshell, command sub, async
+pass	bash-specific	builtin-trap-err:223	trap ERR doesn't run in subprograms - subshell, command sub, async
 pass	zsh-specific	builtin-trap-err:223	trap ERR doesn't run in subprograms - subshell, command sub, async
-FAIL	bash-specific	builtin-trap-err:245	set -o errtrace: trap ERR runs in subprograms
-FAIL	bash-specific	builtin-trap-err:275	trap ERR doesn't run with &
+pass	bash-specific	builtin-trap-err:245	set -o errtrace: trap ERR runs in subprograms
+pass	bash-specific	builtin-trap-err:275	trap ERR doesn't run with &
 pass	zsh-specific	builtin-trap-err:275	trap ERR doesn't run with &
-FAIL	bash-specific	builtin-trap-err:288	set -o errtrace: trap ERR with &
-FAIL	bash-specific	builtin-trap-err:312	trap ERR not active in shell functions in (bash behavior)
+pass	bash-specific	builtin-trap-err:288	set -o errtrace: trap ERR with &
+pass	bash-specific	builtin-trap-err:312	trap ERR not active in shell functions in (bash behavior)
 pass	zsh-specific	builtin-trap-err:312	trap ERR not active in shell functions in (bash behavior)
-FAIL	bash-specific	builtin-trap-err:330	set -o errtrace - trap ERR runs in shell functions
-FAIL	bash-specific	builtin-trap-err:370	set -o errtrace - trap ERR runs in shell functions (LINENO)
+pass	bash-specific	builtin-trap-err:330	set -o errtrace - trap ERR runs in shell functions
+pass	bash-specific	builtin-trap-err:370	set -o errtrace - trap ERR runs in shell functions (LINENO)
 pass	zsh-specific	builtin-trap-err:410	trap ERR with "atoms": assignment (( [[
 pass	zsh-specific	builtin-trap-err:436	trap ERR with for,  case, { }
 pass	zsh-specific	builtin-trap-err:523	trap ERR
@@ -1683,7 +1683,7 @@ pass	sh-specific	builtin-vars:294	Unset readonly variable
 pass	zsh-specific	builtin-vars:294	Unset readonly variable
 pass	bash-specific	builtin-vars:306	Unset a function without -f
 pass	common	builtin-vars:321	Unset has dynamic scope
-FAIL	bash-specific	builtin-vars:334	Unset and scope (bug #653)
+pass	bash-specific	builtin-vars:334	Unset and scope (bug #653)
 pass	sh-specific	builtin-vars:334	Unset and scope (bug #653)
 pass	common	builtin-vars:378	unset of local reveals variable in higher scope
 pass	bash-specific	builtin-vars:400	Unset invalid variable name
@@ -1835,7 +1835,7 @@ pass	zsh-specific	dbracket:390	tilde expansion with =~ (confusing)
 pass	zsh-specific	dbracket:419	[[ ]] with redirect
 pass	zsh-specific	dbracket:430	special chars
 pass	bash-specific	dbracket:441	\(\) in pattern (regression)
-FAIL	bash-specific	dbracket:459	negative numbers - zero, decimal, octal, hex, base N
+pass	bash-specific	dbracket:459	negative numbers - zero, decimal, octal, hex, base N
 pass	bash-specific	divergence:10	xz package: dirprefix="${line##*([}"
 FAIL	sh-specific	divergence:10	xz package: dirprefix="${line##*([}"
 pass	sh-specific	divergence:38	!( as negation and subshell versus extended glob - #2463
@@ -1851,7 +1851,7 @@ pass	zsh-specific	dparen:28	(( )) with arrays
 pass	zsh-specific	dparen:35	(( )) with error
 pass	bash-specific	dparen:68	bash: K in (( A[K] = V )) is a constant string
 pass	zsh-specific	dparen:89	BUG: (( V = A[K] )) doesn't retrieve the right value
-FAIL	bash-specific	dparen:130	literal strings inside (( ))
+pass	bash-specific	dparen:130	literal strings inside (( ))
 FAIL	sh-specific	dparen:148	(( )) with redirect
 pass	zsh-specific	dparen:148	(( )) with redirect
 pass	bash-specific	dparen:159	Assigning whole raray (( b = a ))
@@ -1917,9 +1917,9 @@ pass	bash-specific	errexit-osh:697	OLD: command sub in conditional, with inherit
 pass	common	errexit-osh:716	OLD: command sub in redirect in conditional
 pass	bash-specific	exit-status:10	Truncating 'exit' status
 FAIL	sh-specific	exit-status:10	Truncating 'exit' status
-FAIL	bash-specific	exit-status:46	Truncating 'return' status
+pass	bash-specific	exit-status:46	Truncating 'return' status
 FAIL	sh-specific	exit-status:46	Truncating 'return' status
-FAIL	bash-specific	exit-status:83	subshell OverflowError https://github.com/oilshell/oil/issues/996
+pass	bash-specific	exit-status:83	subshell OverflowError https://github.com/oilshell/oil/issues/996
 FAIL	sh-specific	exit-status:83	subshell OverflowError https://github.com/oilshell/oil/issues/996
 pass	zsh-specific	exit-status:83	subshell OverflowError https://github.com/oilshell/oil/issues/996
 FAIL	sh-specific	exit-status:189	func subshell OverflowError https://github.com/oilshell/oil/issues/996
@@ -2188,50 +2188,50 @@ FAIL	sh-specific	if_:17	elif
 pass	zsh-specific	if_:17	elif
 FAIL	sh-specific	if_:27	Long style
 pass	zsh-specific	if_:27	Long style
-FAIL	bash-specific	if_:42	if break corner case
+pass	bash-specific	if_:42	if break corner case
 pass	sh-specific	if_:42	if break corner case
 pass	zsh-specific	if_:42	if break corner case
-FAIL	bash-specific	interactive:4	'exit' in oshrc (regression)
-FAIL	bash-specific	interactive:16	fatal errors continue
-FAIL	bash-specific	interactive:28	interactive shell loads rcfile (when combined with -c)
-FAIL	bash-specific	interactive:40	--rcfile with parse error - shell is executed anyway
-FAIL	bash-specific	interactive:138	interactive shell runs PROMPT_COMMAND after each command
+pass	bash-specific	interactive:4	'exit' in oshrc (regression)
+pass	bash-specific	interactive:16	fatal errors continue
+pass	bash-specific	interactive:28	interactive shell loads rcfile (when combined with -c)
+pass	bash-specific	interactive:40	--rcfile with parse error - shell is executed anyway
+pass	bash-specific	interactive:138	interactive shell runs PROMPT_COMMAND after each command
 pass	sh-specific	interactive:138	interactive shell runs PROMPT_COMMAND after each command
-FAIL	bash-specific	interactive:164	parse error in PROMPT_COMMAND
+pass	bash-specific	interactive:164	parse error in PROMPT_COMMAND
 pass	sh-specific	interactive:164	parse error in PROMPT_COMMAND
-FAIL	bash-specific	interactive:186	runtime error in PROMPT_COMMAND
+pass	bash-specific	interactive:186	runtime error in PROMPT_COMMAND
 pass	sh-specific	interactive:186	runtime error in PROMPT_COMMAND
-FAIL	bash-specific	interactive:208	Error message with bad oshrc file (currently ignored)
+pass	bash-specific	interactive:208	Error message with bad oshrc file (currently ignored)
 pass	sh-specific	interactive:225	PROMPT_COMMAND can see $?, like bash
-FAIL	bash-specific	interactive:254	PROMPT_COMMAND that writes to BASH_REMATCH
+pass	bash-specific	interactive:254	PROMPT_COMMAND that writes to BASH_REMATCH
 pass	sh-specific	interactive:254	PROMPT_COMMAND that writes to BASH_REMATCH
 FAIL	bash-specific	interactive:327	HISTFILE is written in interactive shell
 FAIL	bash-specific	interactive:348	HISTFILE default value
 FAIL	bash-specific	interactive:358	HISTFILE=my-history loads history from that file, and writes back to it
 FAIL	bash-specific	interactive:382	HISTFILE=my-history with history -a
 FAIL	sh-specific	interactive-parse:7	parse if
-FAIL	bash-specific	introspect:28	${FUNCNAME[@]} array
+pass	bash-specific	introspect:28	${FUNCNAME[@]} array
 pass	zsh-specific	introspect:28	${FUNCNAME[@]} array
 pass	zsh-specific	introspect:44	FUNCNAME with source (scalar or array)
-FAIL	bash-specific	introspect:110	BASH_SOURCE and BASH_LINENO scalar or array (e.g. for virtualenv)
+pass	bash-specific	introspect:110	BASH_SOURCE and BASH_LINENO scalar or array (e.g. for virtualenv)
 pass	zsh-specific	introspect:110	BASH_SOURCE and BASH_LINENO scalar or array (e.g. for virtualenv)
-FAIL	bash-specific	introspect:145	${FUNCNAME} with prefix/suffix operators
+pass	bash-specific	introspect:145	${FUNCNAME} with prefix/suffix operators
 pass	zsh-specific	introspect:145	${FUNCNAME} with prefix/suffix operators
-FAIL	bash-specific	introspect:159	operators on FUNCNAME
+pass	bash-specific	introspect:159	operators on FUNCNAME
 pass	zsh-specific	introspect:159	operators on FUNCNAME
 pass	bash-specific	introspect:175	${FUNCNAME} and "set -u" (OSH regression)
-FAIL	bash-specific	introspect:181	$((BASH_LINENO)) (scalar form in arith)
+pass	bash-specific	introspect:181	$((BASH_LINENO)) (scalar form in arith)
 pass	sh-specific	introspect:181	$((BASH_LINENO)) (scalar form in arith)
-FAIL	bash-specific	introspect:188	${BASH_SOURCE[@]} with source and function name
+pass	bash-specific	introspect:188	${BASH_SOURCE[@]} with source and function name
 pass	zsh-specific	introspect:188	${BASH_SOURCE[@]} with source and function name
 pass	bash-specific	introspect:200	${BASH_SOURCE[@]} with line numbers
-FAIL	bash-specific	introspect:216	${BASH_LINENO[@]} is a stack of line numbers for function calls
+pass	bash-specific	introspect:216	${BASH_LINENO[@]} is a stack of line numbers for function calls
 pass	zsh-specific	introspect:216	${BASH_LINENO[@]} is a stack of line numbers for function calls
-FAIL	bash-specific	introspect:235	Locations with temp frame
+pass	bash-specific	introspect:235	Locations with temp frame
 pass	zsh-specific	introspect:235	Locations with temp frame
-FAIL	bash-specific	introspect:249	Locations when sourcing
+pass	bash-specific	introspect:249	Locations when sourcing
 pass	zsh-specific	introspect:249	Locations when sourcing
-FAIL	bash-specific	introspect:271	Sourcing inside function grows the debug stack
+pass	bash-specific	introspect:271	Sourcing inside function grows the debug stack
 pass	zsh-specific	introspect:271	Sourcing inside function grows the debug stack
 FAIL	sh-specific	known-differences:11	`set` output format - ifupdown-ng
 pass	zsh-specific	known-differences:11	`set` output format - ifupdown-ng
@@ -2255,7 +2255,7 @@ pass	common	loop:123	while in while condition
 pass	common	loop:135	while in pipe
 pass	common	loop:145	while in pipe with subshell
 pass	common	loop:154	until loop
-FAIL	bash-specific	loop:162	continue at top level
+pass	bash-specific	loop:162	continue at top level
 pass	sh-specific	loop:162	continue at top level
 pass	zsh-specific	loop:162	continue at top level
 pass	sh-specific	loop:179	continue in subshell
@@ -2441,7 +2441,7 @@ pass	zsh-specific	process-sub:32	Non-linear pipeline with >()
 pass	bash-specific	process-sub:58	$(<file) idiom with process sub
 pass	zsh-specific	process-sub:58	$(<file) idiom with process sub
 pass	zsh-specific	process-sub:187	process sub in background &
-FAIL	bash-specific	prompt:4	sh -i
+pass	bash-specific	prompt:4	sh -i
 pass	sh-specific	prompt:4	sh -i
 pass	bash-specific	prompt:15	\[\] are non-printing
 pass	bash-specific	prompt:22	literal escapes
@@ -2474,7 +2474,7 @@ pass	bash-specific	prompt:285	\l for TTY device basename
 FAIL	bash-specific	prompt:301	\! for history number
 FAIL	bash-specific	prompt:315	\# for command number
 pass	bash-specific	prompt:325	@P with array
-FAIL	bash-specific	prompt:341	default PS1
+pass	bash-specific	prompt:341	default PS1
 pass	common	quote:4	Unquoted words
 pass	common	quote:8	Single-quoted
 pass	common	quote:12	Two single-quoted parts
@@ -2672,9 +2672,9 @@ pass	zsh-specific	serialize:76	printf %q unprintable
 pass	zsh-specific	serialize:94	printf %q unicode
 FAIL	bash-specific	serialize:111	printf %q invalid unicode
 pass	zsh-specific	serialize:111	printf %q invalid unicode
-FAIL	bash-specific	serialize:159	set
+pass	bash-specific	serialize:159	set
 FAIL	sh-specific	serialize:159	set
-FAIL	bash-specific	serialize:174	declare
+pass	bash-specific	serialize:174	declare
 pass	bash-specific	serialize:193	${var@Q}
 pass	zsh-specific	serialize:213	xtrace
 pass	common	sh-func:4	Locals don't leak
@@ -2691,20 +2691,20 @@ pass	common	sh-func:124	return $empty
 pass	common	sh-func:138	Subshell function
 pass	bash-specific	sh-func:158	Scope of global variable when sourced in function (Shell Functions aren't Closures)
 pass	sh-specific	sh-func:158	Scope of global variable when sourced in function (Shell Functions aren't Closures)
-FAIL	bash-specific	sh-options:7	$- with -c
+pass	bash-specific	sh-options:7	$- with -c
 pass	sh-specific	sh-options:7	$- with -c
 FAIL	zsh-specific	sh-options:7	$- with -c
-FAIL	bash-specific	sh-options:15	$- with pipefail
+pass	bash-specific	sh-options:15	$- with pipefail
 FAIL	zsh-specific	sh-options:15	$- with pipefail
 pass	zsh-specific	sh-options:25	$- and more options
 FAIL	sh-specific	sh-options:41	$- with interactive shell
 pass	zsh-specific	sh-options:41	$- with interactive shell
 pass	common	sh-options:48	pass short options like sh -e
 pass	common	sh-options:53	pass long options like sh -o errexit
-FAIL	bash-specific	sh-options:58	pass shopt options like sh -O nullglob
+pass	bash-specific	sh-options:58	pass shopt options like sh -O nullglob
 pass	common	sh-options:69	set -o vi/emacs
 pass	bash-specific	sh-options:79	vi and emacs are mutually exclusive
-FAIL	bash-specific	sh-options:109	interactive shell starts with emacs mode on
+pass	bash-specific	sh-options:109	interactive shell starts with emacs mode on
 pass	bash-specific	sh-options:139	nounset
 pass	sh-specific	sh-options:139	nounset
 pass	bash-specific	sh-options:148	-u is nounset
@@ -2725,7 +2725,7 @@ pass	bash-specific	sh-options:336	noclobber on &> >
 pass	bash-specific	sh-options:366	noclobber on &>> >>
 FAIL	sh-specific	sh-options:399	set without args lists variables
 pass	zsh-specific	sh-options:399	set without args lists variables
-FAIL	bash-specific	sh-options:432	set without args and array variables
+pass	bash-specific	sh-options:432	set without args and array variables
 FAIL	zsh-specific	sh-options:432	set without args and array variables
 FAIL	bash-specific	sh-options:453	set without args and assoc array variables (not in OSH)
 FAIL	zsh-specific	sh-options:453	set without args and assoc array variables (not in OSH)
@@ -2746,10 +2746,10 @@ pass	bash-specific	sh-options-bash:24	SHELLOPTS is readonly
 pass	zsh-specific	sh-options-bash:24	SHELLOPTS is readonly
 pass	bash-specific	sh-options-bash:34	SHELLOPTS and BASHOPTS are non-empty
 pass	bash-specific	sh-options-bash:58	SHELLOPTS reflects flags like sh -x
-FAIL	bash-specific	sh-options-bash:66	export SHELLOPTS does cross-process tracing
+pass	bash-specific	sh-options-bash:66	export SHELLOPTS does cross-process tracing
 pass	sh-specific	sh-options-bash:66	export SHELLOPTS does cross-process tracing
 pass	zsh-specific	sh-options-bash:66	export SHELLOPTS does cross-process tracing
-FAIL	bash-specific	sh-options-bash:83	export SHELLOPTS does cross-process tracing with bash
+pass	bash-specific	sh-options-bash:83	export SHELLOPTS does cross-process tracing with bash
 pass	sh-specific	sh-options-bash:83	export SHELLOPTS does cross-process tracing with bash
 pass	zsh-specific	sh-options-bash:83	export SHELLOPTS does cross-process tracing with bash
 pass	common	sh-options-bash:102	OSH calling bash with SHELLOPTS does not change braceexpand
@@ -2839,15 +2839,15 @@ pass	common	smoke:103	subshell
 pass	common	smoke:111	for loop
 pass	common	smoke:123	vars
 pass	common	strict-options:37	Sourcing a script that returns at the top level
-FAIL	bash-specific	strict-options:49	top level control flow
+pass	bash-specific	strict-options:49	top level control flow
 pass	sh-specific	strict-options:49	top level control flow
-FAIL	bash-specific	strict-options:65	errexit and top-level control flow
+pass	bash-specific	strict-options:65	errexit and top-level control flow
 pass	sh-specific	strict-options:65	errexit and top-level control flow
-FAIL	bash-specific	strict-options:88	return at top level is an error
+pass	bash-specific	strict-options:88	return at top level is an error
 pass	sh-specific	strict-options:88	return at top level is an error
-FAIL	bash-specific	strict-options:96	continue at top level is NOT an error
+pass	bash-specific	strict-options:96	continue at top level is NOT an error
 pass	sh-specific	strict-options:96	continue at top level is NOT an error
-FAIL	bash-specific	strict-options:102	break at top level is NOT an error
+pass	bash-specific	strict-options:102	break at top level is NOT an error
 pass	sh-specific	strict-options:102	break at top level is NOT an error
 pass	common	strict-options:107	empty argv WITHOUT strict_argv
 FAIL	bash-specific	strict-options:187	automatically creating arrays WITHOUT strict_array
@@ -2857,7 +2857,7 @@ pass	common	subshell:9	Subshell with redirects
 pass	common	temp-binding:7	More eval 'local v='
 pass	sh-specific	temp-binding:40	Temp bindings with local
 pass	zsh-specific	temp-binding:40	Temp bindings with local
-FAIL	bash-specific	temp-binding:84	Temp bindings with unset
+pass	bash-specific	temp-binding:84	Temp bindings with unset
 pass	zsh-specific	temp-binding:84	Temp bindings with unset
 pass	common	temp-binding:156	FOO=bar $unset - temp binding, then empty argv from unquoted unset var (#2411)
 FAIL	bash-specific	tilde:3	~ expansion in assignment
@@ -2936,7 +2936,7 @@ pass	common	toysh-posix:388	Pipeline - http://landley.net/notes-2019.html#16-12-
 pass	bash-specific	type-compat:42	declare -i with +=
 pass	bash-specific	type-compat:69	declare -i with arithmetic inside strings (Nix, issue 864)
 pass	zsh-specific	type-compat:69	declare -i with arithmetic inside strings (Nix, issue 864)
-FAIL	bash-specific	type-compat:92	append in arith context
+pass	bash-specific	type-compat:92	append in arith context
 FAIL	bash-specific	type-compat:107	declare array vs. string: mixing -a +a and () ''
 FAIL	bash-specific	type-compat:122	declare array vs. associative array
 pass	zsh-specific	type-compat:139	declare -l -u
@@ -3046,7 +3046,7 @@ pass	bash-specific	var-op-slice:246	${@:offset:length} and ${*:offset:length}
 pass	zsh-specific	var-op-slice:301	${@:0:1}
 pass	zsh-specific	var-op-slice:312	Permutations of implicit begin and length
 pass	zsh-specific	var-op-slice:361	${array[@]:} vs ${array[@]: }  - bash and zsh inconsistent
-FAIL	bash-specific	var-op-slice:385	${array[@]::} has implicit length of zero - for ble.sh
+pass	bash-specific	var-op-slice:385	${array[@]::} has implicit length of zero - for ble.sh
 pass	zsh-specific	var-op-slice:385	${array[@]::} has implicit length of zero - for ble.sh
 pass	common	var-op-strip:3	Remove const suffix
 pass	common	var-op-strip:8	Remove const prefix
@@ -3138,7 +3138,7 @@ pass	bash-specific	var-ref:129	var ref to $@ with @
 pass	bash-specific	var-ref:137	var ref to $1 and $2 with 1 and 2
 pass	bash-specific	var-ref:149	var ref: 1, @, *
 pass	bash-specific	var-ref:161	var ref to special var BASH_SOURCE
-FAIL	bash-specific	var-ref:168	var ref to $? with '?'
+pass	bash-specific	var-ref:168	var ref to $? with '?'
 pass	bash-specific	var-ref:181	Var ref, then assignment with ${ := }
 pass	bash-specific	var-ref:191	Var ref, then error with ${ ? }
 FAIL	bash-specific	var-ref:200	Indirect expansion, THEN suffix operators
@@ -3217,13 +3217,13 @@ pass	sh-specific	var-sub-quote:289	Right Brace as argument (similar to #702)
 pass	common	var-sub-quote:314	Var substitution with newlines (#2492)
 pass	bash-specific	var-sub-quote:344	Var substitution with \n in value
 pass	zsh-specific	var-sub-quote:344	Var substitution with \n in value
-FAIL	bash-specific	vars-bash:4	$SHELL is set to what is in /etc/passwd
+pass	bash-specific	vars-bash:4	$SHELL is set to what is in /etc/passwd
 pass	common	vars-special:17	$PWD is set
 pass	common	vars-special:25	$PWD is not only set, but exported
 pass	common	vars-special:31	$PATH is set if unset at startup
 FAIL	sh-specific	vars-special:73	$HOME is NOT set
 FAIL	bash-specific	vars-special:96	Vars set interactively only: $HISTFILE
-FAIL	bash-specific	vars-special:110	Some vars are set, even without startup file, or env: PATH, PWD
+pass	bash-specific	vars-special:110	Some vars are set, even without startup file, or env: PATH, PWD
 FAIL	zsh-specific	vars-special:110	Some vars are set, even without startup file, or env: PATH, PWD
 FAIL	zsh-specific	vars-special:180	UID EUID PPID can't be changed
 pass	sh-specific	vars-special:209	HOSTNAME OSTYPE can be changed

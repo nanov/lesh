@@ -57,6 +57,10 @@ enum arithmetic_mode : uint8_t {
 	// shell code: evaluate_into keeps the text it reads and records each answer
 	// for the function's own. Without the bit every call is an unknown one.
 	arith_calls = 1u << 6,
+	// BASH'S ARITHMETIC (#469): a variable's text is read as an expression, as
+	// under arith_zsh but without floats; bases run to 64; and a digit past a
+	// constant's base, `08` or `16#g`, is an error.
+	arith_bash = 1u << 7,
 };
 
 // ONE ARITHMETIC VALUE: an integer or, under zsh's reading, a double. Sixteen

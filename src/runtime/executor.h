@@ -169,6 +169,13 @@ public:
 	// test's: a test's executor runs in the test process.
 	void set_last_in_place(bool on) noexcept { _input_is_the_shell = on; }
 
+	// A STARTUP FILE (#469): `.` on `path`, saying nothing when it is not
+	// there. The caller asks exit_requested() before it goes on.
+	void run_startup_file(std::string_view path);
+	// bash's interactive shell on input that is not a terminal: before each
+	// command `run_input` reads, $PROMPT_COMMAND runs and $PS1 goes to stderr.
+	void set_prompts_on_pipe(bool on) noexcept { _prompts_on_pipe = on; }
+
 	// `eval SOURCE` without the word: in this environment, one command at a
 	// time, under the same 500-deep bound as `eval` and `.`. Lua's `lesh.cmd`
 	// (#258) is the caller - a foreign entry that re-enters the shell is a
@@ -393,7 +400,7 @@ private:
 	[[nodiscard]] bool zsh_command_failed(int status);
 	// A command of a list failed: zsh's ZERR trap, then errexit, printexitvalue
 	// and errreturn, all out of line. True to end the list, with `$?`.
-	[[nodiscard]] bool command_failed(int status);
+	[[nodiscard]] bool command_failed(const syntax::tree& t, syntax::node_index n, int status);
 	// Runs the ZERR trap for a command that failed with `status`.
 	void run_zerr_trap(int status);
 	// ZERR for a `return` with a failing status, as the unwind leaves a list.
@@ -410,9 +417,14 @@ private:
 	// bash's, for a text of its own: a `for` iteration, a `for (( ))` clause.
 	[[nodiscard]] bool debug_before_text(std::string_view text);
 	[[nodiscard]] bool debug_before_iteration(const syntax::tree& t, syntax::node_index n);
-	// bash's function call and `.`: the trap aside for the body, then back.
-	void hide_debug_trap();
-	void unhide_debug_trap();
+	// bash's function call and `.`: of the traps `set` (signal_state's
+	// call_traps bits), those the body does not keep are put aside, then back.
+	// kDebugInBody in the answer says it keeps DEBUG.
+	static constexpr uint8_t kDebugInBody = 0x80;
+	[[nodiscard]] uint8_t hide_call_traps(uint8_t set, uint8_t kept);
+	void unhide_call_traps(uint8_t hidden);
+	void run_return_trap(int& status);
+	[[nodiscard]] bool debug_before_body(const syntax::tree& t, syntax::node_index body);
 	// bash's before a fork: the trap runs in the parent for each simple
 	// command a pipeline or a `&` starts, as bash's does; true to skip.
 	[[nodiscard]] bool debug_before_fork(const syntax::tree& t, syntax::node_index n);
@@ -757,6 +769,7 @@ private:
 		_expansion_error = true;
 		if (ex.zsh_error()) [[unlikely]] {
 			zsh_expansion_failed(ex.zsh_exit());
+			_arithmetic_abort = ex.arithmetic_error();
 			return true;
 		}
 		if (!_state.interactive())
@@ -803,6 +816,8 @@ private:
 	// `_exit_requested`, the unwind every construct already stops for, and
 	// `_aborting` says that this one is to be contained. Returns 1.
 	int abort_to_eval();
+	// bash's too many operands (failure_kind::discards).
+	int discard_to_top();
 	// zsh's nomatch (#338), already reported: zsh's error abort under
 	// errorabort, as for a refused readonly write, and otherwise the fatal
 	// expansion error POSIX makes of any other. `_no_match` makes the command's
@@ -815,7 +830,7 @@ private:
 			_exit_requested = true;
 			// bash's status for it in `bash -c` is 127, and 1 in a script.
 			if (_state.current_emulation().shell == emulation::bash && !_state.in_subshell() &&
-			    _state.is_command_string())
+			    _state.is_command_string() && !_state.opts().exit_on_error)
 				_exit_from_math = 127;
 			_state.set_last_status(1);
 			return;
@@ -869,7 +884,8 @@ private:
 	}
 	// bash's reading of the same abort (#469): it takes the rest of the LINE,
 	// and the script, the `eval` or the `.` it is on goes on with its next one.
-	// In a subshell, and under `set -e`, the shell ends.
+	// In a subshell the shell ends, and under `set -e` too unless the failure
+	// was arithmetic's.
 	// bash runs a `$( )` without the shell's `set -e` unless shopt's
 	// inherit_errexit is on (#469).
 	void clear_inherited_errexit() noexcept {
@@ -879,7 +895,16 @@ private:
 	}
 	[[nodiscard]] bool abandons_line() const noexcept {
 		return _state.current_emulation().shell == emulation::bash && !_state.in_subshell() &&
-		       !_state.opts().exit_on_error;
+		       (!_state.opts().exit_on_error || _arithmetic_abort) && !bash_posix();
+	}
+	// bash's `set -o posix`, in which POSIX's list of errors ends a script.
+	[[nodiscard]] bool bash_posix() const noexcept {
+		return (_state.opts().shopts & shopt::kPosix) != 0;
+	}
+	[[nodiscard]] int posix_error(int status) noexcept {
+		if (bash_posix() && !_state.interactive())
+			_exit_requested = true;
+		return status;
 	}
 	// Where an `eval`, a dot script or a prompt line contains that abort:
 	// true when one reached it, having cleared it.
@@ -1137,6 +1162,11 @@ private:
 	// environment, in every shell.
 	[[nodiscard]] bool apply_prefix(const tl::arena_array<std::string_view>& assignments,
 	                                bool persist, bool exports = false);
+	// bash's, before a function, `eval`, `.` and `unset` (#469): each assignment
+	// makes a binding (shell_state::make_temporary), which end_prefix drops.
+	// The caller has called begin_prefix.
+	[[nodiscard]] bool bind_prefix(const tl::arena_array<std::string_view>& assignments);
+	bool _function_has_prefix = false;  // the call about to start takes them
 	// Whether a special builtin's prefix outlives it: POSIX's rule, which zsh has
 	// behind posixbuiltins and bash behind its posix mode.
 	[[nodiscard]] bool prefix_persists(bool special, const command_prefix& cmd) const noexcept;
@@ -1781,6 +1811,8 @@ private:
 	tl::vector<pending_capture> _pending_captures;
 	// Set by `exit`, so the program loop stops rather than running the next command.
 	bool _exit_requested = false;
+	// The last abort came from arithmetic (abandons_line).
+	bool _arithmetic_abort = false;
 	// Set with `_exit_requested` by abort_to_eval: the unwind is zsh's error
 	// abort, which an `eval` or a dot script stops, not an `exit`.
 	bool _aborting = false;
@@ -1865,6 +1897,8 @@ private:
 	bool _claim_is_shells = false;
 	// Set by main for `-c`: see set_last_in_place.
 	bool _input_is_the_shell = false;
+	bool _prompts_on_pipe = false;
+	void prompt_on_pipe();
 	// Set by break, continue and return; consumed by the enclosing loop or
 	// function. _flow_level implements `break 2`.
 	control_flow _flow = control_flow::normal;
@@ -1970,7 +2004,10 @@ private:
 	bool _debug_running = false;
 	uint32_t _debug_quiet = 0;
 	// bash's DEBUG traps the calls running now took aside, innermost last.
-	tl::vector<signal_state::hidden_debug> _hidden_debug;
+	tl::vector<signal_state::hidden_trap> _hidden_traps;
+	bool _return_running = false;
+	// bash's $BASH_COMMAND in the EXIT trap: the shell's last command.
+	tl::string _exit_command;
 	// The process substitutions the commands being run have started (#400),
 	// innermost last. Last, so no member a command reads moves.
 	tl::vector<process_sub> _process_subs;

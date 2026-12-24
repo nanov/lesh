@@ -100,7 +100,11 @@ inline constexpr std::array kTable = {
 	descriptor{"varredir_close", kind::fixed, false},
 	descriptor{"xpg_echo", kind::option, false, "bsdecho", true},
 };
-static_assert(kTable.size() <= 64);
+// Three bits past the rows: bash's `set -o` names that no option of zsh's says.
+inline constexpr uint64_t kErrTrace = uint64_t{1} << 63;
+inline constexpr uint64_t kFuncTrace = uint64_t{1} << 62;
+inline constexpr uint64_t kPosix = uint64_t{1} << 61;
+static_assert(kTable.size() <= 61);
 static_assert(std::is_sorted(kTable.begin(), kTable.end(),
                              [](const descriptor& a, const descriptor& b) { return a.name < b.name; }));
 static_assert(std::all_of(kTable.begin(), kTable.end(), [](const descriptor& d) {

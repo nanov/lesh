@@ -1,22 +1,22 @@
-# Arithmetic under the bash preset: zsh's reading - floating point,
-# `#c`, `[#16]` and `^^` - is the zsharithmetic
-# option, off here, so bash's integer arithmetic is unchanged. Diagnostics go
-# to /dev/null: the wording is lesh's, and only the refusal is compared.
+# bash's reading of a variable in arithmetic, and of a slice (#469).
 
---- integers, bases and the C operators
-echo $((7 / 2)) $((2 ** 10)) $((16#ff)) $((2#101)) $((0x1f)) $((010)) $((1, 2))
-echo $((5 % 3)) $((1 << 4)) $((-7 / 2)) $((3 > 2 && 1)) $((x = 4, x * 2))
+--- arithmetic: a variable's text is an expression
+x=1+2; echo $((x*2)); x=y y=z z=7; echo $((x+1)); ((x+=1)); echo $x
+x='i++'; i=3; echo $((x+x)) $i; x='a=5'; echo $((x)) $a
+x=' 5 '; echo $((x)); x=; echo $((x)); x=0x1F; echo $((x)); x=-010; echo $((x)); x=64#Z_; echo $((x))
+a=(1+1 2 3); echo $((a)) $((a[a])); x='a[a[0]]'; echo $((x))
+declare -A m=(["a b"]=4); x="m['a b']"; echo $((x+1))
+x=2+3; [[ x -eq 5 ]]; echo $?; declare -i n=x*2; echo $n
 
---- a float constant is an error
-(echo $((1.5))) 2>/dev/null || echo refused
+--- arithmetic: text that is none, only where it is read
+x='1/0'; echo $((0 && x)) $((1 || x)); echo $((x)); echo no
+x=x; echo $((x)); echo no
+x=08; echo $((x)); echo no
+x=1.5; echo $((x)); echo no
+set -u; x=nosuch; echo $((x)); echo no
 
---- zsh-only operators are refused
-(echo $((1 ^^ 0))) 2>/dev/null || echo refused
-(echo $(( [#16] 255 ))) 2>/dev/null || echo refused
-
---- let and (( ))
-let 'a = 2 * 3' 'b = a + 1'; echo $? $a $b; let 0; echo $?
-(( 0 )); echo $?; (( 5 )); echo $?
-
---- division by zero
-(echo $((1 / 0))) 2>/dev/null || echo refused
+--- arithmetic: a slice's offset and length are expressions, a letter first or not
+s=abcdef; x=2
+for ((i=0; i<${#s}; i++)); do printf '%s,' "${s:i:1}"; done; echo
+echo ${s:x} ${s:x+1:x} ${s:(x)} ${s:x>1?1:0:2} "${s:${#s}-2:1}" ${s:x:} ${s:h}
+a=(1 2 3 4); echo ${a[@]:x} ${a[@]:1:x} ${s:a[0]:a[1]}; set -- p q r; echo ${@:x}

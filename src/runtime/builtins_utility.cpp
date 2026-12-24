@@ -512,10 +512,8 @@ namespace utility {
 // script parsing `type foo` output expects `is aliased to` and `is a shell
 // builtin` for `export` too. Two places are not bash's:
 //
-//   - A FUNCTION IS `f is a function` AND NOTHING MORE. bash goes on to print
-//     the body; lesh keeps a function as a tree and has no printer for one, so
-//     it says bash's first line. zsh (`is a shell function`) and dash agree
-//     with stopping there.
+//   - A FUNCTION IS `f is a function` and, in the bash preset, its text after
+//     it as in bash, in the one format every preset prints a function in.
 //   - Nothing is written for `-t` or `-p` on a name that is not found, as bash;
 //     the plain form reports it on standard error, as bash, and the status is 1
 //     for that name - bash's, where dash answers 127.
@@ -541,12 +539,15 @@ builtin_result type(shell_state& state, char** argv) {
 	if (parsed.err)
 		return {report_option_error("type", parsed.err)};
 	const type_opts& o = parsed.opts;
+	// bash finds no alias where it expands none: in a script.
+	const bool bash = state.current_emulation().shell == emulation::bash;
+	const bool aliases = !bash || state.opts().on(zsh_opt::opt::aliases);
 	int status = 0;
 	for (char** at = parsed.rest; *at != nullptr; ++at) {
 		const std::string_view name{*at};
 		bool found = false;
 		if (!o.force_path) {
-			if (std::string_view value; state.find_alias(name, value)) {
+			if (std::string_view value; aliases && state.find_alias(name, value)) {
 				found = true;
 				if (!o.path && !o.kind)
 					std::printf("%.*s is aliased to `%.*s'\n", static_cast<int>(name.size()),
@@ -561,6 +562,11 @@ builtin_result type(shell_state& state, char** argv) {
 			if ((!found || o.all) && !o.no_functions && state.has_function(name)) {
 				found = true;
 				say(o, name, "function", "is a function");
+				if (!o.path && !o.kind && bash) {
+					tl::string text;
+					write_function_text(text, state, name);
+					std::fwrite(text.data(), 1, text.size(), stdout);
+				}
 			}
 			if ((!found || o.all) && classify_builtin(state, name) != builtin_kind::none) {
 				found = true;

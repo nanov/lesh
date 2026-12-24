@@ -136,6 +136,9 @@ enum class subshell_role {
 	foreground_job,
 };
 
+// bash's one-line text of a command, for $BASH_COMMAND.
+void bash_command_text(lesh::tl::string& out, const syntax::tree& t, syntax::node_index n);
+
 // Where a binding came from (#276); see shell_state::make_origin. At namespace
 // scope so its member initializers are usable inside shell_state's definition.
 struct binding_origin {
@@ -214,6 +217,7 @@ public:
 		return static_cast<uint8_t>(
 			(_options.on(zsh_opt::opt::octalzeroes) ? arith_octal_zeroes : 0) |
 			(_options.on(zsh_opt::opt::cprecedences) ? arith_c_precedences : 0) |
+			(_options.on(zsh_opt::opt::basharrays) ? arith_bash : 0) |
 			(_options.on(zsh_opt::opt::zsharithmetic) ? arith_zsh | _recorded_mode : 0));
 	}
 	bool set(std::string_view name, int64_t value) override;
@@ -535,6 +539,10 @@ public:
 		std::string_view ignored;
 		return _vars.find(name) == nullptr && lookup_computed(name, ignored);
 	}
+	// What it answers while nothing has assigned it.
+	[[nodiscard]] bool computed_value(std::string_view name, std::string_view& value) const {
+		return lookup_computed(name, value);
+	}
 	[[nodiscard]] saved_value save_value(std::string_view name) const;
 	// Puts it back. A refusal - the command made the name readonly - is the
 	// correct outcome and nobody is told: a readonly variable stays readonly.
@@ -563,6 +571,28 @@ public:
 	// stored on the variable: it is where on the undo list the name was hidden,
 	// which only the declaration builtins and their listings ever ask.
 	void enter_function_scope() { _scope_marks.push_back(static_cast<uint32_t>(_shadowed.size())); }
+
+	// bash's TEMPORARY BINDINGS (#469): `v=x f`, `v=x eval ...`. Each is a
+	// binding of its own on the undo list, as a `local`'s is, exported and with
+	// no attributes of the one it hides; `unset v` takes it away and shows that
+	// one again. begin/end enclose the command, and the bindings of a function's
+	// prefix become its locals: `scope_takes_prefix` moves the running call's
+	// mark below them.
+	[[nodiscard]] uint32_t begin_prefix() noexcept { return ++_prefix_level; }
+	// `keep_locals`: a binding the command made a local stays one, as
+	// `v=x local v` leaves it.
+	void end_prefix(bool keep_locals = false) noexcept;
+	// False when refused: a readonly name, or a value the name does not take.
+	[[nodiscard]] bool make_temporary(std::string_view name, std::string_view value);
+	void scope_takes_prefix() noexcept;
+	[[nodiscard]] bool is_temporary(std::string_view name) const noexcept;
+	// bash's `unset`: a name's innermost binding goes when a caller made it or
+	// it is temporary, and what it hid is back. A local of the running call
+	// stays local, unset. False for a readonly name.
+	bool unset_binding(std::string_view name);
+	// Whether `name`'s innermost binding was made outside the open layer, so
+	// that taking it away is no write the layer saves.
+	[[nodiscard]] bool bound_outside_layer(std::string_view name) const noexcept;
 	// Also where zsh's LOCAL_OPTIONS and LOCAL_TRAPS take effect (#286): a call
 	// that changed an option and returns with localoptions on gets the options
 	// it was entered with back, and a trap it set under localtraps is put back.
@@ -578,6 +608,8 @@ public:
 	// The level that made `name`'s current binding: the call whose `local` hid
 	// the one before it, or 0 for a global.
 	[[nodiscard]] uint32_t binding_level(std::string_view name) const noexcept;
+	// The names local to the running call, sorted: those unset since too.
+	[[nodiscard]] lesh::tl::vector<std::string_view> local_names() const;
 	// A NEW BINDING for `name` in the running call, the old one hidden. Set and
 	// empty, unexported, without attributes - what zsh's `local x` makes, even
 	// over a readonly global. When `name` is already local to this call, the
@@ -782,6 +814,7 @@ public:
 	[[nodiscard]] bool is_local(std::string_view name) const noexcept {
 		return binding_level(name) != 0;
 	}
+
 
 	// --- tied parameters (#367) -------------------------------------------------
 	//
@@ -1197,6 +1230,25 @@ public:
 		_origin_file = saved.file;
 	}
 
+	// bash's CALL STACK (#469): $FUNCNAME, $BASH_SOURCE, $BASH_LINENO and
+	// `caller`. One record per function call and dot script, in the caller's own
+	// C++ frame and linked, pushed in the bash preset alone. It holds where the
+	// call was made and what was called; names, files and lines are worked out
+	// when one of the four asks.
+	struct call_frame;
+	[[nodiscard]] const call_frame* calls() const noexcept { return _calls; }
+	void set_calls(const call_frame* top) noexcept { _calls = top; }
+	enum class call_list : uint8_t { function, source, line, none };
+	// Which of the three arrays `name` is: none outside the bash preset and
+	// after the script unset it.
+	[[nodiscard]] call_list call_list_named(std::string_view name) const {
+		return (name.size() == 8 || name.size() == 11) && (name[0] == 'F' || name[0] == 'B')
+		           ? find_call_list(name)
+		           : call_list::none;
+	}
+	// The array's elements, innermost first. A view until the next call.
+	[[nodiscard]] array_view call_stack(call_list which) const;
+
 	// WHICH FILE A DIAGNOSTIC NAMES while a DOT SCRIPT is running.
 	//
 	// `$0` everywhere else, per #61 - but a dot script's lines are not `$0`'s
@@ -1250,6 +1302,13 @@ public:
 		           : origin_file();
 	}
 
+	// The line of a place command_origin_now() gave earlier.
+	[[nodiscard]] uint32_t line_of(const command_origin& at) const noexcept {
+		if (at.tree == nullptr)
+			return 0;
+		return lines_over(at.tree->source()).at(at.tree->invocation_of(at.offset).offset).line +
+		       at.tree->first_line() - 1;
+	}
 	// Where the running command sits in the text the user typed, as 1-based line
 	// and column. An offset inside an ALIAS BODY has no such place, so it resolves
 	// to the invocation site and the aliases crossed come back in `site`.
@@ -1666,6 +1725,30 @@ public:
 	}
 	// --- bash's shopt (#469, runtime/shopt.h) -------------------------------------
 	[[nodiscard]] bool is_bash_option_list(std::string_view name) const noexcept;
+	// `set -E` and `set -T`: a bit past the table's rows.
+	void set_shopt_bit(uint64_t bit, bool on) noexcept;
+	// Which traps those two let a function and a subshell keep, told to the
+	// trap table: after every write that may have changed them.
+	void note_trace_options() noexcept;
+	// $BASH_COMMAND: the command that runs, or in a trap the one it came
+	// after, which the trap pins as it does $LINENO. The text is made when
+	// something reads it, so a command pays nothing for it.
+	void running_command(lesh::tl::string& out) const;
+	[[nodiscard]] const lesh::tl::string* exchange_command_pin(const lesh::tl::string* text) noexcept {
+		return std::exchange(_command_pin, text);
+	}
+	[[nodiscard]] int& status_before_return() noexcept { return _status_before_return; }
+	// bash's dot scripts running now, where `return` has something to end.
+	[[nodiscard]] uint32_t& dot_depth() noexcept { return _dot_depth; }
+	// What bash settles once at its start: a login shell (`-l`), and `-c`.
+	void set_login_shell(bool on) noexcept { _login_shell = on; }
+	[[nodiscard]] bool login_shell() const noexcept { return _login_shell; }
+	void set_runs_command_string(bool on) noexcept { _runs_command_string = on; }
+	[[nodiscard]] bool runs_command_string() const noexcept { return _runs_command_string; }
+	// Its start as bash's: the option lists the environment brought are taken
+	// over and stay exported, and the prompts are the environment's, or in a
+	// script none at all.
+	[[gnu::cold]] void start_as_bash(bool prompts_on_pipe);
 	[[nodiscard]] bool shopt_on(size_t row) const noexcept;
 	// The value alone; whether it may change is the builtin's question.
 	void set_shopt(size_t row, bool on) noexcept;
@@ -1889,8 +1972,8 @@ public:
 	bool change_trap(int signo, trap_change what, std::string_view command = {});
 	// bash's DEBUG trap around a function call or a `.` script (#428):
 	// signal_state's hide and unhide, saved first inside a layer.
-	void hide_debug_trap(signal_state::hidden_debug& out);
-	void unhide_debug_trap(signal_state::hidden_debug& in);
+	void hide_trap(int condition, signal_state::hidden_trap& out);
+	void unhide_trap(int condition, signal_state::hidden_trap& in);
 	// zsh's TRAPxxx: the condition a function of this name is the trap for, -1
 	// for a name that is not one: TRAPZERR, TRAPEXIT, TRAPINT and the rest.
 	[[nodiscard]] static int trap_function_condition(std::string_view name) noexcept;
@@ -2667,6 +2750,8 @@ private:
 		bool existed = false;     // false: the name had no binding to hide
 		bool had_extra = false;
 		bool layer = false;       // a layer's copy, not a `local`'s move
+		bool temporary = false;   // a prefix's (#469), until a `local` takes it over
+		uint32_t prefix = 0;      // the level of the prefix that made it, or 0
 		uint32_t prior_stamp = 0; // a layer's: what _layer_stamps held for the name
 		// A `local`'s owns the hidden binding's Array slot, if any. A layer's
 		// `array_slot` is instead one past its copy's index in _layer_arrays.
@@ -2679,6 +2764,12 @@ private:
 		return {_shadowed_names.data() + record.name_at, record.name_size};
 	}
 	lesh::tl::vector<uint32_t> _scope_marks;
+	uint32_t _prefix_level = 0;  // how many prefixes with bindings are open
+	// The innermost record of `name`, or SIZE_MAX. A record whose binding was
+	// taken away keeps its place on the list, without a name.
+	[[nodiscard]] size_t innermost(std::string_view name) const noexcept;
+	void hide_binding(std::string_view name, variable* it);
+	void take_away(size_t record) noexcept;
 	// A record put back: by a call's return, or by a layer's leaving. Written
 	// through the raw table, since a restore is never a write a layer saves.
 	void put_back(shadowed& record, lesh::tl::vector<lesh::tl::small_string>& retied) noexcept;
@@ -2956,6 +3047,22 @@ private:
 		uint32_t unset = 0;        // the ones `unset` made ordinary names
 	};
 	mutable computed_parameters _computed;
+	const lesh::tl::string* _command_pin = nullptr;
+	mutable lesh::tl::string _command_text;
+	uint32_t _dot_depth = 0;
+	const call_frame* _calls = nullptr;
+	uint8_t _call_lists_gone = 0;  // a bit per call_list the script unset
+	mutable lesh::tl::vector<char> _call_bytes[3];
+	mutable lesh::tl::vector<uint32_t> _call_ends[3];
+	[[nodiscard]] call_list find_call_list(std::string_view name) const;
+	[[nodiscard]] bool answer_calls(std::string_view name, parameter_value& out) const;
+	[[nodiscard]] uint32_t line_of_call(const call_frame& frame) const noexcept;
+	int _status_before_return = 0;
+	bool _login_shell = false;
+	bool _runs_command_string = false;
+	// $SHELLOPTS or $BASHOPTS is exported: a child's environment is built anew
+	// each time, as any option may have changed.
+	bool _exports_option_lists = false;
 	[[nodiscard]] arith_value read_array_value(std::string_view name, bool& is_set,
 	                                           std::string_view& expression) const;
 	uint32_t _own_file = 0;  // what define_function calls the shell's own text
@@ -3434,6 +3541,14 @@ private:
 	mutable lesh::tl::vector<uint32_t> _status_ends;
 	// The DEBUG trap's `$LINENO` (#428); see pin_lineno. Last, as above.
 	lineno_pin _lineno_pin;
+};
+
+struct shell_state::call_frame {
+	const call_frame* outer;
+	const function_definition* function;  // null for a dot script
+	std::string_view name;                          // the function's, or the script's path
+	command_origin caller;
+	lineno_pin pin;
 };
 
 } // namespace lesh::runtime

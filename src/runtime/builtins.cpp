@@ -495,14 +495,16 @@ builtin_result cd_to(shell_state& state, char** argv, bool stack_move) {
 		return {report_option_error("cd", parsed.err)};
 	// zsh words a failed cd as it words every failed call, and answers 1.
 	const bool zsh_words = state.opts().on(zsh_opt::opt::zshdiagnostics);
-	const auto failed = [zsh_words](std::string_view subject, int error) -> builtin_result {
+	// 2 in sh, dash's; 1 in bash.
+	const int failure = state.current_emulation().shell == emulation::bash ? 1 : 2;
+	const auto failed = [zsh_words, failure](std::string_view subject, int error) -> builtin_result {
 		if (zsh_words) {
 			report_zsh_errno("cd", error, subject);
 			return {1};
 		}
 		report("cd: %.*s: %s", static_cast<int>(subject.size()), subject.data(),
 		       std::strerror(error));
-		return {2};
+		return {failure};
 	};
 	cd_mode mode = resolved(parsed.opts.mode, state);
 	const bool require_pwd = parsed.opts.require_pwd;
@@ -567,7 +569,7 @@ builtin_result cd_to(shell_state& state, char** argv, bool stack_move) {
 			if (like_zsh)
 				return {0};
 			report("cd: HOME not set");
-			return {2};
+			return {failure};
 		}
 		operand.assign(home);
 		curpath = operand;
@@ -577,7 +579,7 @@ builtin_result cd_to(shell_state& state, char** argv, bool stack_move) {
 			if (like_zsh)
 				return {0};
 			report("cd: OLDPWD not set");
-			return {2};
+			return {failure};
 		}
 		operand.assign(previous);
 		curpath = operand;
@@ -593,7 +595,7 @@ builtin_result cd_to(shell_state& state, char** argv, bool stack_move) {
 			if (like_zsh)
 				return {0};
 			report("cd: : %s", std::strerror(ENOENT));
-			return {2};
+			return {failure};
 		}
 		curpath = operand;
 		if (operand[0] != '/') {
@@ -747,6 +749,17 @@ builtin_result cd_to(shell_state& state, char** argv, bool stack_move) {
 	return {status};
 }
 
+// bash's `NAME: too many arguments`, for a builtin of at most one operand.
+[[nodiscard]] bool bash_refuses_count(const shell_state& state, const char* who,
+                                      char* const* operands) {
+	if (operands[0] == nullptr || operands[1] == nullptr ||
+	    state.current_emulation().shell != emulation::bash)
+		return false;
+	report("%s: too many arguments", who);
+	return true;
+}
+constexpr builtin_result kBashDiscards{1, control_flow::exit_shell, 1, failure_kind::discards};
+
 builtin_result builtin_cd(shell_state& state, char** argv) {
 	return cd_to(state, argv, false);
 }
@@ -839,6 +852,8 @@ bool is_test_unary(std::string_view op) {
 			return true;
 		// zsh's and bash's: a variable, and a file modified since it was read.
 		case 'v': case 'N': return t_test_shell != nullptr;
+		// bash's `test -o NAME`: an option that is on.
+		case 'o': return t_test_shell != nullptr && !t_test_zsh;
 		default: return false;
 	}
 }
@@ -906,6 +921,8 @@ bool test_unary(std::string_view op, const char* operand, test_failure& fail) {
 	}
 	if (op == "-v")
 		return test_variable(*t_test_shell, text);
+	if (op == "-o")
+		return is_bash_option_on(*t_test_shell, text);
 	// -h and -L ask about the LINK, so they must not follow it; everything else
 	// follows, which is why there are two stat calls rather than one.
 	struct stat info {};
@@ -1540,6 +1557,8 @@ builtin_result builtin_exit(shell_state& state, char** argv) {
 		        control_flow::exit_shell};
 	if (zsh_refuses_count(state, "exit", argv + operand, 0, 1))
 		return kZshRefused;
+	if (bash_refuses_count(state, "exit", argv + operand)) [[unlikely]]
+		return kBashDiscards;
 
 	// THE WORST OF THE FOUR `std::atoi` SITES, because a script's exit status is
 	// what its caller branches on: atoi answered 0 for `notanumber`, so
@@ -1683,6 +1702,13 @@ builtin_result run_declaration(shell_state& state, char** argv, bool make_readon
 	// `-p` PRINTS and ignores any operands, which is dash's behaviour: `readonly -p
 	// x` there neither lists x nor makes it readonly.
 	if (print_only || argv[i] == nullptr) {
+		if (state.current_emulation().shell == emulation::bash) {
+			char list[] = "declare", letters[] = "-px";
+			if (make_readonly)
+				letters[2] = 'r';
+			char* listing[] = {list, letters, nullptr};
+			return builtin_typeset(state, listing);
+		}
 		for (const auto& row : state.variables())
 			if (make_readonly ? row.readonly : row.exported)
 				print_declaration(keyword, row);
@@ -1972,14 +1998,19 @@ builtin_result builtin_unset(shell_state& state, char** argv) {
 			state.unset_function(argv[i]);
 			continue;
 		}
-		if (!state.unset(argv[i])) {
+		if (state.current_emulation().shell == emulation::bash ? !state.unset_binding(argv[i])
+		                                                       : !state.unset(argv[i])) {
 			shell_state::report_readonly("unset", argv[i]);
 			status = 2;
 		}
 	}
-	// zsh: status 1, which try_run_builtin turns into the error abort.
-	if (status != 0 && state.opts().on(zsh_opt::opt::errorabort))
+	// zsh: status 1, which try_run_builtin turns into the error abort. In
+	// bash's posix mode it ends a script, as POSIX has it.
+	if (status != 0 && state.opts().on(zsh_opt::opt::errorabort)) {
+		if ((state.opts().shopts & shopt::kPosix) != 0)
+			return {1};
 		return {1, control_flow::normal, 1, failure_kind::operational};
+	}
 	return {status};
 }
 
@@ -2078,6 +2109,42 @@ constexpr auto kSet = args::spec<set_scan>(
 		.plus_sigil()
 		.help("set the option NAME names; with no NAME, list the options"));
 
+// bash's `caller [n]` (#469): where the running function or dot script was
+// called, `LINE FILE`, or of the nth call out `LINE NAME FILE`. Status 1 where
+// there is no such call.
+builtin_result builtin_caller(shell_state& state, char** argv) {
+	char** at = argv + 1;
+	if (*at != nullptr && std::strcmp(*at, "--") == 0)
+		++at;
+	size_t n = 0;
+	const bool given = *at != nullptr;
+	if (given) {
+		const std::string_view word{*at};
+		const lesh::digit_run digits = lesh::scan_digits(word, 10, INT32_MAX);
+		if (word.empty() || digits.consumed != word.size()) {
+			report("caller: %s: %s", *at, word[0] == '-' ? "invalid option" : "invalid number");
+			return {2};
+		}
+		n = static_cast<size_t>(digits.value);
+	}
+	using list = shell_state::call_list;
+	const array_view lines = state.call_stack(list::line);
+	const array_view files = state.call_stack(list::source);
+	const array_view names = state.call_stack(list::function);
+	if (given ? n + 1 >= names.count : lines.count == 0)
+		return {1};
+	output_sink out{state.captured_output()};
+	out.put(lines[static_cast<uint32_t>(n)]);
+	out.put(' ');
+	if (given) {
+		out.put(names[static_cast<uint32_t>(n + 1)]);
+		out.put(' ');
+	}
+	out.put(n + 1 < files.count ? files[static_cast<uint32_t>(n + 1)] : std::string_view{"NULL"});
+	out.put('\n');
+	return {0};
+}
+
 // Bare `set`: every assigned variable, sorted, one `NAME=VALUE` a line in a form
 // the shell reads back (#273 B-13). The quoting is bash's and zsh's - bare when
 // no byte needs it, single quotes otherwise - where dash quotes every value.
@@ -2136,8 +2203,51 @@ builtin_result set_array_operand(shell_state& state, char** argv) {
 	return {0};
 }
 
+// Whether an option word holds one of the letters only bash has (#469), which
+// kSet does not name: `set -E`, `set -Eeuo pipefail`.
+bool has_bash_letter(const char* word) {
+	return word != nullptr && (word[0] == '-' || word[0] == '+') &&
+	       word[1] != '-' && std::strpbrk(word + 1, "BEHPTkpt") != nullptr;
+}
+
+// Such a word, in the bash preset: the words it took, or 0 with the error
+// reported.
+[[gnu::cold]] size_t apply_bash_word(shell_state& state, char** word) {
+	size_t taken = 1;
+	const bool on = (*word)[0] == '-';
+	for (const char* letter = *word + 1; *letter != '\0'; ++letter) {
+		std::string_view name = bash_option_name(*letter);
+		if (*letter == 'o') {
+			if (word[taken] == nullptr) {
+				output_sink out{state.captured_output()};
+				list_bash_options(state, out, !on);
+				continue;
+			}
+			name = word[taken++];
+		}
+		switch (name.empty() ? option_change::unknown : set_bash_option(state, name, on)) {
+			case option_change::applied: break;
+			case option_change::refused:
+				report("set: %.*s: not supported", static_cast<int>(name.size()), name.data());
+				return 0;
+			case option_change::unknown:
+				if (*letter == 'o')
+					report("set: %.*s: invalid option name", static_cast<int>(name.size()), name.data());
+				else
+					report("set: -%c: invalid option", *letter);
+				return 0;
+		}
+	}
+	return taken;
+}
+
 builtin_result builtin_set(shell_state& state, char** argv) {
 	if (argv[1] == nullptr) {
+		if (state.current_emulation().shell == emulation::bash) {
+			output_sink out{state.captured_output()};
+			list_bash_variables(state, out);
+			return {0};
+		}
 		print_variables(state);
 		return {0};
 	}
@@ -2164,6 +2274,14 @@ builtin_result builtin_set(shell_state& state, char** argv) {
 	bool separator = false;
 	for (;;) {
 		scan.name = {};
+		if (has_bash_letter(cur[1]) && state.current_emulation().shell == emulation::bash) [[unlikely]] {
+			const size_t taken = apply_bash_word(state, cur + 1);
+			if (taken == 0)
+				return {2};
+			static_cast<shell_state::options&>(scan) = state.opts();
+			cur += taken;
+			continue;
+		}
 		const option_word step = next_option_word(kSet, cur, scan);
 		state.mutable_opts() = scan;
 		if (step.err) {
@@ -2345,7 +2463,10 @@ void print_trap(const shell_state& state, int signo, bool include_default) {
 			break;
 		}
 	}
-	std::printf(" %.*s\n", static_cast<int>(name.size()), name.data());
+	// bash lists a signal with its SIG.
+	const bool prefix = signo != kExitTrap && signo < kMaxSignal &&
+	                    state.current_emulation().shell == emulation::bash;
+	std::printf(" %s%.*s\n", prefix ? "SIG" : "", static_cast<int>(name.size()), name.data());
 }
 
 // True for an unsigned decimal integer. POSIX: when `trap`'s first operand is one,
@@ -2385,9 +2506,86 @@ bool is_unsigned_integer(std::string_view text) {
 	return {status, control_flow::normal, 1, failure_kind::operational};
 }
 
-// The sh preset is dash's, which has no DEBUG trap (#428).
-[[nodiscard]] bool no_debug_trap(const shell_state& state) noexcept {
-	return state.current_emulation().shell == emulation::sh;
+// The condition a word names in this preset, or -1. The sh preset is dash's,
+// which has no DEBUG trap (#428). bash has RETURN and not ZERR, and reads a
+// name in either case.
+[[nodiscard]] int condition_named(const shell_state& state, const char* word) {
+	const emulation shell = state.current_emulation().shell;
+	if (shell != emulation::bash) {
+		const int signo = signal_state::trap_condition_number(word);
+		return signo == kDebugTrap && shell == emulation::sh ? -1 : signo;
+	}
+	tl::string name;
+	for (const char* c = word; *c != '\0'; ++c)
+		name.push_back(*c >= 'a' && *c <= 'z' ? static_cast<char>(*c - 'a' + 'A') : *c);
+	if (name.view() == "RETURN")
+		return kReturnTrap;
+	return name.view() == "ZERR" ? -1 : signal_state::trap_condition_number(name.view());
+}
+
+constexpr int kUsage = 2;
+
+// bash's `trap -l`: five to a line.
+void list_signals() {
+	int column = 0;
+	for (int i = 1; i < kMaxSignal; ++i) {
+		const std::string_view name = signal_state::signal_name(i);
+		if (name.empty())
+			continue;
+		++column;
+		std::printf("%2d) SIG%.*s%c", i, static_cast<int>(name.size()), name.data(),
+		            column % 5 == 0 ? '\n' : '\t');
+	}
+	if (column % 5 != 0)
+		std::fputc('\n', stdout);
+}
+
+[[gnu::cold]] builtin_result trap_usage() {
+	std::fputs("trap: usage: trap [-Plp] [[action] signal_spec ...]\n", stderr);
+	return {kUsage, control_flow::normal, 1, failure_kind::operational};
+}
+
+// What bash's `trap` asks before it sets anything: -l, -p, -P and no operand.
+// -p prints only a trap there is, and -P its action alone.
+[[gnu::cold]] builtin_result print_bash_traps(const shell_state& state, char** operands, bool list,
+                                              bool print, bool actions) {
+	constexpr auto answer = [](int status) {
+		return builtin_result{status, control_flow::normal, 1, failure_kind::operational};
+	};
+	if (list) {
+		list_signals();
+		return answer(0);
+	}
+	if (print && actions) {
+		report("trap: cannot specify both -p and -P");
+		return answer(kUsage);
+	}
+	if (*operands == nullptr) {
+		if (actions) {
+			report("trap: -P requires at least one signal name");
+			return answer(kUsage);
+		}
+		for (int signo = 0; signo < kMaxSignal; ++signo)
+			print_trap(state, signo, false);
+		for (const int signo : {kDebugTrap, kZerrTrap, kReturnTrap})
+			print_trap(state, signo, false);
+		return answer(0);
+	}
+	int status = 0;
+	for (; *operands != nullptr; ++operands) {
+		const int signo = condition_named(state, *operands);
+		if (signo < 0) {
+			report("trap: %s: bad signal", *operands);
+			status = 1;
+		} else if (!actions) {
+			print_trap(state, signo, false);
+		} else if (const std::string_view command = state.signals().trap_command(signo);
+		           !command.empty() || state.signals().disposition_of(signo) == disposition::ignore) {
+			std::fwrite(command.data(), 1, command.size(), stdout);
+			std::fputc('\n', stdout);
+		}
+	}
+	return answer(status);
 }
 
 // `trap`'s one option. The OPERAND grammar after it - a lone `-` for reset, a
@@ -2395,11 +2593,18 @@ bool is_unsigned_integer(std::string_view text) {
 // below; only the option scan moved into the table.
 struct trap_opts {
 	bool print_defaults = false;  // -p
+	bool list = false;            // -l, bash's
+	bool actions = false;         // -P, bash's
 };
 
 constexpr auto kTrap = args::spec<trap_opts>(
 	args::option{'p', args::field<&trap_opts::print_defaults>}
 		.help("include conditions left at their default disposition"));
+
+constexpr auto kBashTrap = args::spec<trap_opts>(
+	args::option{'l', args::field<&trap_opts::list>}.help("list the signals with their numbers"),
+	args::option{'p', args::field<&trap_opts::print_defaults>}.help("print the traps that are set"),
+	args::option{'P', args::field<&trap_opts::actions>}.help("print a trap's action alone"));
 
 builtin_result builtin_trap(shell_state& state, char** argv) {
 	signal_state& sigs = state.signals();
@@ -2417,11 +2622,16 @@ builtin_result builtin_trap(shell_state& state, char** argv) {
 	// A BARE HYPHEN is `trap`'s reset ACTION and not an option, and every
 	// `trap - SIG` in both test suites depends on it - the parser knows a one-
 	// character word is an operand, so this no longer needs its own guard.
-	const auto parsed = args::parse(kTrap, argv);
+	const bool bash = state.current_emulation().shell == emulation::bash;
+	const auto parsed = bash ? args::parse(kBashTrap, argv) : args::parse(kTrap, argv);
 	if (parsed.err)
 		return {report_option_error("trap", parsed.err)};
 	const bool include_default = parsed.opts.print_defaults;
 	size_t i = static_cast<size_t>(parsed.rest - argv);
+
+	if (bash && (argv[i] == nullptr || include_default || parsed.opts.list || parsed.opts.actions))
+		return print_bash_traps(state, argv + i, parsed.opts.list, include_default,
+		                        parsed.opts.actions);
 
 	// `trap`, `trap -p` and `trap -p SIG...` all PRINT rather than set. Only the
 	// presence of an action operand makes this a setting call, and after `-p` there
@@ -2429,14 +2639,15 @@ builtin_result builtin_trap(shell_state& state, char** argv) {
 	if (argv[i] == nullptr || include_default) {
 		if (argv[i] == nullptr) {
 			for (int signo = 0; signo < kTrapConditions; ++signo)
-				if (signo != kDebugTrap || !no_debug_trap(state))
+				if (signo != kReturnTrap &&
+				    (signo != kDebugTrap || state.current_emulation().shell != emulation::sh))
 					print_trap(state, signo, include_default);
 			return trap_condition_status(0);
 		}
 		int status = 0;
 		for (; argv[i] != nullptr; ++i) {
-			const int signo = signal_state::trap_condition_number(argv[i]);
-			if (signo < 0 || (signo == kDebugTrap && no_debug_trap(state))) {
+			const int signo = condition_named(state, argv[i]);
+			if (signo < 0) {
 				report("trap: %s: bad signal", argv[i]);
 				status = 1;
 				continue;
@@ -2459,7 +2670,10 @@ builtin_result builtin_trap(shell_state& state, char** argv) {
 		// The POSIX rule: a numeric first operand makes every operand a condition.
 		reset_only = true;
 		first_signal = i;
-	} else if (signal_state::trap_condition_number(action) >= 0 && argv[i + 1] == nullptr) {
+	} else if (bash ? argv[i + 1] == nullptr
+	                : signal_state::trap_condition_number(action) >= 0 && argv[i + 1] == nullptr) {
+		if (bash && condition_named(state, argv[i]) < 0)
+			return trap_usage();
 		// `trap INT` with nothing after it. POSIX specifies only the numeric form,
 		// so this stays conditional on there being no further operands - otherwise
 		// `trap INT USR1` would stop meaning "run the command INT on USR1".
@@ -2469,6 +2683,8 @@ builtin_result builtin_trap(shell_state& state, char** argv) {
 
 	// zsh's `trap -` with no condition: every trap back to its default.
 	if (reset_only && argv[first_signal] == nullptr) {
+		if (bash)
+			return trap_usage();
 		const emulation shell = state.current_emulation().shell;
 		if (shell == emulation::zsh || shell == emulation::lesh)
 			for (int signo = 0; signo < kTrapConditions; ++signo)
@@ -2480,15 +2696,14 @@ builtin_result builtin_trap(shell_state& state, char** argv) {
 
 	int status = 0;
 	for (size_t s = first_signal; argv[s] != nullptr; ++s) {
-		const int signo = signal_state::trap_condition_number(argv[s]);
-		// dash has no DEBUG trap (#428): under sh it names no condition.
-		if (signo < 0 || (signo == kDebugTrap && no_debug_trap(state))) {
+		const int signo = condition_named(state, argv[s]);
+		if (signo < 0) {
 			report("trap: %s: bad signal", argv[s]);
 			status = 1;
 			continue;
 		}
 		if (signo == kZerrTrap)
-			sigs.set_err_spelling(std::string_view{argv[s]} == "ERR");
+			sigs.set_err_spelling(bash || std::string_view{argv[s]} == "ERR");
 		// zsh's LOCAL_TRAPS (#286), a TRAPxxx function this replaces and the
 		// call a zsh EXIT trap belongs to: shell_state's one door.
 		// A lazy fork's parent (#331 phase 4) changes nothing more: its child
@@ -2798,7 +3013,10 @@ builtin_result builtin_kill(shell_state& state, char** argv) {
 
 	if (list) {
 		// dash reads only the first operand and ignores the rest.
-		return argv[i] != nullptr ? kill_list_one(argv[i]) : kill_list_all();
+		if (argv[i] == nullptr)
+			return kill_list_all();
+		const builtin_result one = kill_list_one(argv[i]);
+		return {one.status != 0 && state.current_emulation().shell == emulation::bash ? 1 : one.status};
 	}
 
 	int signo = SIGTERM;
@@ -2815,7 +3033,7 @@ builtin_result builtin_kill(shell_state& state, char** argv) {
 			// this message with nothing in it to say WHICH signal the shell had never
 			// heard of.
 			report("kill: %s: bad signal", signal_operand);
-			return {kKillUsageError};
+			return {state.current_emulation().shell == emulation::bash ? 1 : kKillUsageError};
 		}
 	}
 	// The ticket's case, and the reason for all of the above: a signal with no pid.
@@ -4232,7 +4450,7 @@ int getopts_step(shell_state& state, char** argv, bool& refused) {
 		}
 		report("getopts: %.*s: bad variable name",
 		       static_cast<int>(name.size()), name.data());
-		return 2;
+		return state.current_emulation().shell == emulation::bash ? 1 : 2;
 	}
 
 	// A leading colon in optstring hands the diagnostics to the CALLER: nothing is
@@ -4570,17 +4788,27 @@ builtin_result builtin_alias(shell_state& state, char** argv) {
 			break;
 		which = w.back() == 'g' ? kind::global : kind::regular;
 	}
-	if (first == 1)
-		first = first_operand(argv);
+	const bool bash = state.current_emulation().shell == emulation::bash;
+	bool list = false;
+	if (first == 1) {
+		// bash's `alias -p` lists before it reads its operands.
+		if (bash && argv[1] != nullptr && std::strcmp(argv[1], "-p") == 0) {
+			list = true;
+			first = 2;
+		} else {
+			first = first_operand(argv);
+		}
+	}
 
 	// No operands: every alias, sorted. It printed NOTHING before - a listing that
 	// produces no output fails every case that inspects one, and it made `unalias -a`
 	// look correct while doing nothing (#40).
-	if (argv[first] == nullptr) {
+	if (list || argv[first] == nullptr) {
 		for (const auto& row : state.aliases())
 			if (which == kind::any || state.alias_is_global(row.name) == (which == kind::global))
 				print_alias(state, row.name, row.value);
-		return {0};
+		if (argv[first] == nullptr)
+			return {0};
 	}
 	int status = 0;
 	for (size_t i = first; argv[i] != nullptr; ++i) {
@@ -5446,6 +5674,8 @@ builtin_result builtin_shift(shell_state& state, char** argv) {
 	const size_t operand = first_operand(argv);
 	size_t count = 1;
 	if (argv[operand] != nullptr) {
+		if (bash_refuses_count(state, "shift", argv + operand)) [[unlikely]]
+			return kBashDiscards;
 		// A shift count is a POSITIVE decimal integer, so the `shift_count` row takes
 		// no sign: `shift -1` is a malformed operand rather than a negative count,
 		// which is dash's reading and bash's and zsh's alike. Refused rather than
@@ -5454,8 +5684,14 @@ builtin_result builtin_shift(shell_state& state, char** argv) {
 		// already say better.
 		const numeric_result parsed =
 			parse_integer(argv[operand], numeric_site::shift_count);
-		if (parsed.status != numeric_parse::ok)
+		if (parsed.status != numeric_parse::ok) {
+			if (argv[operand][0] == '-' && state.current_emulation().shell == emulation::bash &&
+			    is_unsigned_integer(argv[operand] + 1)) {
+				report("shift: %s: shift count out of range", argv[operand]);
+				return {1, control_flow::normal, 1, failure_kind::operational};
+			}
 			return {report_bad_number("shift", argv[operand], parsed.status)};
+		}
 		count = static_cast<size_t>(parsed.value);
 	}
 	if (!state.shift_positional(count)) {
@@ -5464,7 +5700,7 @@ builtin_result builtin_shift(shell_state& state, char** argv) {
 			if ((state.opts().shopts & shopt::kShiftVerbose) != 0)
 				report("shift: %s: shift count out of range",
 				       argv[operand] != nullptr ? argv[operand] : "1");
-			return {1};
+			return {1, control_flow::normal, 1, failure_kind::operational};
 		}
 		report("shift: can't shift that many");
 		// TWO, the same as the operand that would not parse above it (#73).
@@ -5548,11 +5784,16 @@ bool read_flow_level(const shell_state& state, std::string_view name, char* cons
 // error, and what dash answers. Both are SPECIAL, so try_run_builtin turns the
 // non-zero status into an exit for a non-interactive shell - which is what dash
 // does too. zsh makes it its error abort instead, status 1: the loop and the
-// rest of the `eval` are abandoned and the shell goes on. Not bash's, which
-// breaks the loop with status 1, so the bash preset keeps the floor's answer.
-builtin_result refused_flow_level(const shell_state& state) {
+// rest of the `eval` are abandoned and the shell goes on.
+builtin_result refused_flow_level(const shell_state& state, const char* operand) {
 	if (state.opts().on(zsh_opt::opt::zshdiagnostics) && state.opts().on(zsh_opt::opt::errorabort))
 		return {1, control_flow::exit_shell, 1, failure_kind::aborts};
+	// bash: out of every loop with 1 for a number, and for anything else out of
+	// the shell with 2.
+	if (state.current_emulation().shell == emulation::bash)
+		return is_unsigned_integer(operand[0] == '-' ? operand + 1 : operand)
+		           ? builtin_result{1, control_flow::break_loop, INT_MAX}
+		           : builtin_result{2, control_flow::exit_shell};
 	return {2};
 }
 
@@ -5560,8 +5801,11 @@ builtin_result builtin_break(shell_state& state, char** argv) {
 	int level = 1;
 	if (argv[1] != nullptr && zsh_refuses_count(state, "break", argv + first_operand(argv), 0, 1))
 		return kZshRefused;
+	if (argv[1] != nullptr && bash_refuses_count(state, "break", argv + first_operand(argv)))
+		[[unlikely]]
+		return kBashDiscards;
 	if (!read_flow_level(state, "break", argv, level))
-		return refused_flow_level(state);
+		return refused_flow_level(state, argv[first_operand(argv)]);
 	return {0, control_flow::break_loop, level};
 }
 
@@ -5569,12 +5813,22 @@ builtin_result builtin_continue(shell_state& state, char** argv) {
 	int level = 1;
 	if (argv[1] != nullptr && zsh_refuses_count(state, "continue", argv + first_operand(argv), 0, 1))
 		return kZshRefused;
+	if (argv[1] != nullptr && bash_refuses_count(state, "continue", argv + first_operand(argv)))
+		[[unlikely]]
+		return kBashDiscards;
 	if (!read_flow_level(state, "continue", argv, level))
-		return refused_flow_level(state);
+		return refused_flow_level(state, argv[first_operand(argv)]);
 	return {0, control_flow::continue_loop, level};
 }
 
 builtin_result builtin_return(shell_state& state, char** argv) {
+	// bash's has to have something to return from.
+	if (state.current_emulation().shell == emulation::bash && state.scope_level() == 0 &&
+	    state.dot_depth() == 0) [[unlikely]] {
+		report("return: can only `return' from a function or sourced script");
+		return {2, control_flow::normal, 1, failure_kind::operational};
+	}
+	state.status_before_return() = state.last_status();
 	const size_t operand = first_operand(argv);
 	// The same rule `exit` follows, and for the same reason: POSIX gives both the
 	// status of the last command executed, and inside a TRAP ACTION "the last
@@ -5593,6 +5847,9 @@ builtin_result builtin_return(shell_state& state, char** argv) {
 		        control_flow::return_from};
 	if (zsh_refuses_count(state, "return", argv + operand, 0, 1))
 		return kZshRefused;
+	const bool bash = state.current_emulation().shell == emulation::bash;
+	if (bash && bash_refuses_count(state, "return", argv + operand)) [[unlikely]]
+		return kBashDiscards;
 
 	// `return 99999999999999999999` REPORTED -1 through std::atoi, which is not a
 	// status any shell can produce and not a number atoi is defined on. Refused
@@ -5600,19 +5857,19 @@ builtin_result builtin_return(shell_state& state, char** argv) {
 	//
 	// A status that FITS is passed through unchanged, negative or over 255 alike:
 	// `return 300` is 300 and `return -1` is -1 here, which is what dash and zsh
-	// both answer. That is the modulo-256 question and not this one - bash and ksh
-	// mask both, dash and zsh mask neither, and masking only the negative half
-	// would agree with nobody.
+	// both answer; bash masks both to a byte, and so does its preset (#469).
 	const numeric_result parsed = parse_integer(argv[operand], numeric_site::return_status);
 	if (parsed.status != numeric_parse::ok) {
 		if (zsh_reads_status_as_math(state))
 			return {zsh_status_operand(state, argv[operand]), control_flow::return_from};
-		return {report_bad_number("return", argv[operand], parsed.status)};
+		// bash returns all the same.
+		return {report_bad_number("return", argv[operand], parsed.status),
+		        bash ? control_flow::return_from : control_flow::normal};
 	}
 	// zsh evaluates the operand, so it is a math function's answer (#444).
 	if ((state.recorded_mode() & arith_calls) != 0) [[unlikely]]
 		note_math_value(parsed.value);
-	return {static_cast<int>(parsed.value), control_flow::return_from};
+	return {static_cast<int>(bash ? parsed.value & 0xff : parsed.value), control_flow::return_from};
 }
 
 // The handler table. Names, kinds and the executor's share of the work all live
@@ -5660,6 +5917,7 @@ constexpr entry kBuiltins[] = {
 	{"local", builtin_typeset}, {"integer", builtin_typeset},
 	{"float", builtin_typeset}, {"let", builtin_let},
 	{"shopt", builtin_shopt},
+	{"caller", builtin_caller},
 	{"setopt", builtin_setopt}, {"unsetopt", builtin_unsetopt},
 	{"whence", builtin_whence}, {"which", builtin_whence},
 	{"where", builtin_whence},
@@ -6084,8 +6342,11 @@ int report_bad_number(std::string_view builtin, std::string_view operand,
 }
 
 void print_alias(const shell_state& state, std::string_view name, std::string_view value) {
-	std::printf("%.*s=", static_cast<int>(name.size()), name.data());
 	const emulation shell = state.current_emulation().shell;
+	std::printf("%s%.*s=", 
+	            shell == emulation::bash && (state.opts().shopts & shopt::kPosix) == 0 ? "alias " : "",
+	             static_cast<int>(name.size()),
+	            name.data());
 	if (shell == emulation::zsh || shell == emulation::lesh) {
 		output_sink out;
 		put_zsh_quoted(out, value);
@@ -6663,13 +6924,14 @@ bool run_builtin(shell_state& state, const builtin_lookup& found, char** argv,
 		// In bash the builtin fails and the line goes on.
 		if (out.status != 0 && shell_state::take_readonly_report() &&
 		    state.opts().on(zsh_opt::opt::errorabort)) {
-			if (state.current_emulation().shell == emulation::bash) {
-				out.status = 1;
+			if (state.current_emulation().shell != emulation::bash) {
+				out.flow = control_flow::exit_shell;
+				out.failure = failure_kind::aborts;
 				return true;
 			}
-			out.flow = control_flow::exit_shell;
-			out.failure = failure_kind::aborts;
-			return true;
+			out.status = 1;
+			if ((state.opts().shopts & shopt::kPosix) == 0)
+				return true;
 		}
 
 		// POSIX 2.8.1: a failing SPECIAL builtin exits a non-interactive shell. The

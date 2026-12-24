@@ -739,6 +739,8 @@ std::string_view signal_state::trap_condition_name(int signo) const {
 		return _err_spelling ? "ERR" : "ZERR";
 	if (signo == kDebugTrap)
 		return "DEBUG";
+	if (signo == kReturnTrap)
+		return "RETURN";
 	return signal_name(signo);
 }
 
@@ -1193,13 +1195,15 @@ void signal_state::note_debug_set() noexcept {
 void signal_state::reset_debug_for_subshell() noexcept {
 	// zsh keeps DEBUG in a subshell, as it keeps ZERR; bash does not without
 	// `set -T`, and lists it there all the same, as a reset handler's text.
-	if (_debug_bash && _entries[kDebugTrap].how == disposition::handler)
-		_entries[kDebugTrap].how = disposition::default_action;
+	// ERR and RETURN are the same there, ERR's option being `set -E`.
+	for (const uint8_t bit : {kCallDebug, kCallErr, kCallReturn})
+		if ((_call_traps & ~_inherited & bit) != 0)
+			_entries[call_trap_condition(bit)].how = disposition::default_action;
 	sync_debug();
 }
 
-void signal_state::hide_debug(hidden_debug& out) noexcept {
-	entry& e = _entries[kDebugTrap];
+void signal_state::hide_trap(int condition, hidden_trap& out) noexcept {
+	entry& e = _entries[condition];
 	out.how = e.how;
 	out.command = std::move(e.command);
 	out.function = e.function;
@@ -1209,9 +1213,9 @@ void signal_state::hide_debug(hidden_debug& out) noexcept {
 	sync_debug();
 }
 
-void signal_state::unhide_debug(hidden_debug& in) noexcept {
-	entry& e = _entries[kDebugTrap];
-	// A DEBUG trap the body set, or ignored, is the one that stays.
+void signal_state::unhide_trap(int condition, hidden_trap& in) noexcept {
+	entry& e = _entries[condition];
+	// A trap the body set, or ignored, is the one that stays.
 	if (e.how == disposition::default_action) {
 		e.how = in.how;
 		e.command = std::move(in.command);

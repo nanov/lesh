@@ -1,7 +1,10 @@
 #include "runtime/invocation.h"
 
 #include "runtime/builtins.h"
+#include "runtime/diagnostic.h"
 #include "runtime/option_word.h"
+#include "runtime/output_sink.h"
+#include "runtime/shopt.h"
 
 #include <string_view>
 
@@ -66,7 +69,162 @@ constexpr auto kInvocation = args::spec<invocation_scan>(
 		.plus_sigil()
 		.help("set the option NAME names"));
 
+// bash's long options, which come before every letter.
+enum class long_option : uint8_t {
+	help, login, no_editing, no_profile, no_rc, rc_file, verbose, posix, lacking
+};
+struct long_row {
+	std::string_view name;
+	long_option what;
+};
+constexpr std::array<long_row, 15> kBashLong = {{
+	{"help", long_option::help}, {"login", long_option::login},
+	{"noediting", long_option::no_editing}, {"noprofile", long_option::no_profile},
+	{"norc", long_option::no_rc}, {"rcfile", long_option::rc_file},
+	{"init-file", long_option::rc_file}, {"verbose", long_option::verbose},
+	{"posix", long_option::posix}, {"debug", long_option::lacking},
+	{"debugger", long_option::lacking}, {"dump-strings", long_option::lacking},
+	{"dump-po-strings", long_option::lacking}, {"pretty-print", long_option::lacking},
+	{"restricted", long_option::lacking},
+}};
+
+// The options of a bash command line, from argv[at] on: the index of the first
+// operand. bash's own rules, which are not the table's: a cluster may hold
+// several `o` and `O`, each taking the next unread word, and `-o` with nothing
+// after it lists.
+int parse_bash_options(int at, int argc, char** argv, invocation& inv, bool& command_string) {
+	const auto fail = [&](const char* why, const char* operand) {
+		inv.error = why;
+		inv.error_operand = operand;
+		return argc;
+	};
+	for (; at < argc && argv[at][0] == '-' && argv[at][1] == '-' && argv[at][2] != '\0'; ++at) {
+		const std::string_view word{argv[at] + 2};
+		const long_row* found = nullptr;
+		for (const long_row& row : kBashLong)
+			if (row.name == word)
+				found = &row;
+		if (word == "emulate") {
+			inv.error_status = 1;
+			return fail("--emulate: must precede other options", nullptr);
+		}
+		if (found == nullptr)
+			return fail("invalid option", argv[at]);
+		switch (found->what) {
+			case long_option::help: inv.help = true; break;
+			case long_option::login: inv.login = true; break;
+			case long_option::no_editing: break;  // no readline to turn off
+			case long_option::no_profile: inv.no_profile = true; break;
+			case long_option::no_rc: inv.no_rc = true; break;
+			case long_option::rc_file:
+				if (++at >= argc)
+					return fail("option requires an argument", argv[at - 1]);
+				inv.rc_file = argv[at];
+				break;
+			case long_option::verbose: inv.bash_options.push_back({"verbose", false, true}); break;
+			case long_option::posix: inv.bash_options.push_back({"posix", false, true}); break;
+			case long_option::lacking: return fail("option not supported", argv[at]);
+		}
+	}
+	while (at < argc && (argv[at][0] == '-' || argv[at][0] == '+')) {
+		const char* const word = argv[at];
+		const bool on = word[0] == '-';
+		int next = at + 1;
+		if (on && (word[1] == '\0' || (word[1] == '-' && word[2] == '\0')))
+			return next;
+		for (const char* letter = word + 1; *letter != '\0'; ++letter) {
+			switch (*letter) {
+				case 'c': command_string = true; break;
+				case 'i': inv.interactive = on; break;
+				case 'l': inv.login = true; break;
+				case 's': inv.read_stdin = true; break;
+				case 'o':
+					if (next >= argc) {
+						inv.list = on ? invocation::listing::options : invocation::listing::reusable_options;
+						break;
+					}
+					{
+						const std::string_view name{argv[next++]};
+						bool enable = on;
+						if (name == "vi" || name == "emacs")
+							inv.editing_mode_named = true;
+						if (name == "leshnici")
+							inv.leshnici = on;
+						if (name == "zsh")
+							inv.zsh = on;
+						else if (!is_bash_option_name(name) &&
+						         !shell_state::apply_option_name(inv.options, name, on) &&
+						         option_row_named(name, enable) < 0)
+							return fail("invalid option name", argv[next - 1]);
+						else
+							inv.bash_options.push_back({name, false, on});
+					}
+					break;
+				case 'O':
+					if (next >= argc) {
+						inv.list = on ? invocation::listing::shopt : invocation::listing::reusable_shopt;
+						break;
+					}
+					if (shopt::row(argv[next]) < 0)
+						return fail("invalid shell option name", argv[next]);
+					inv.bash_options.push_back({argv[next++], true, on});
+					break;
+				case 'D':
+				case 'r': return fail("option not supported", word);
+				default: {
+					const std::string_view name = bash_option_name(*letter);
+					if (name.empty())
+						return fail("invalid option", word);
+					inv.bash_options.push_back({name, false, on});
+				}
+			}
+		}
+		at = next;
+	}
+	return at;
+}
+
 } // namespace
+
+emulation started_as(const char* argv0) noexcept {
+	if (argv0 == nullptr)
+		return emulation::lesh;
+	std::string_view name{argv0};
+	if (const size_t slash = name.rfind('/'); slash != std::string_view::npos)
+		name.remove_prefix(slash + 1);
+	if (name.starts_with('-'))
+		name.remove_prefix(1);
+	return zsh_opt::emulation_named(name);
+}
+
+bool apply_bash_options(shell_state& state, const invocation& inv) {
+	for (const invocation::named_option& one : inv.bash_options) {
+		option_change change;
+		if (one.shopt) {
+			change = change_shopt(state, static_cast<size_t>(shopt::row(one.name)), one.on);
+		} else {
+			change = set_bash_option(state, one.name, one.on);
+			// lesh's own names, and zsh's: neither is one bash has.
+			if (change == option_change::unknown)
+				change = change_option_word(state, one.name, one.on);
+		}
+		if (change != option_change::applied) {
+			report("%.*s: not supported", static_cast<int>(one.name.size()), one.name.data());
+			return false;
+		}
+	}
+	return true;
+}
+
+void list_for_invocation(const shell_state& state, invocation::listing what) {
+	output_sink out{nullptr};
+	const bool reusable = what == invocation::listing::reusable_options ||
+	                      what == invocation::listing::reusable_shopt;
+	if (what == invocation::listing::shopt || what == invocation::listing::reusable_shopt)
+		list_shopt(state, out, reusable);
+	else
+		list_bash_options(state, out, reusable);
+}
 
 invocation parse_invocation(int argc, char** argv) {
 	invocation inv;
@@ -124,7 +282,15 @@ invocation parse_invocation(int argc, char** argv) {
 		inv.emulate = zsh_opt::emulation_named(argv[2]);
 		cur += 2;
 	}
-	for (;;) {
+	int i = static_cast<int>(cur + 1 - argv);
+	const bool bash =
+		(inv.emulate ? *inv.emulate : started_as(argc > 0 ? argv[0] : nullptr)) == emulation::bash;
+	if (bash) {
+		inv.login = argc > 0 && argv[0][0] == '-';
+		i = parse_bash_options(i, argc, argv, inv, scan.command_string);
+	}
+	// Under every other preset, the table.
+	for (; !bash;) {
 		const option_word step = next_option_word(kInvocation, cur, scan);
 		(void)next_option_word(kInvocation, cur, probe);
 		if (step.err && cur[1] != nullptr && std::string_view{cur[1]} == "--emulate") {
@@ -192,16 +358,20 @@ invocation parse_invocation(int argc, char** argv) {
 		}
 	}
 
-	inv.options = scan;
-	for (size_t i = 0; i < table.size(); ++i)
-		if (scan.*table[i].field == probe.*table[i].field)
-			inv.options_named |= uint32_t{1} << i;
-	inv.read_stdin = scan.read_stdin;
-	// Written by either sigil, or by neither - see the two seeds above.
-	if (scan.interactive == probe.interactive)
-		inv.interactive = scan.interactive;
+	if (!bash) {
+		inv.options = scan;
+		for (size_t i = 0; i < table.size(); ++i)
+			if (scan.*table[i].field == probe.*table[i].field)
+				inv.options_named |= uint32_t{1} << i;
+		inv.read_stdin = scan.read_stdin;
+		// Written by either sigil, or by neither - see the two seeds above.
+		if (scan.interactive == probe.interactive)
+			inv.interactive = scan.interactive;
+		i = static_cast<int>(cur + 1 - argv);
+	}
 
-	int i = static_cast<int>(cur + 1 - argv);
+	if (inv.error != nullptr)
+		return inv;
 
 	// Operand handling, and the part of POSIX's invocation grammar lesh had wrong:
 	// with -c the first operand is the command string and the SECOND is $0

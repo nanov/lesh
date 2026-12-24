@@ -378,7 +378,13 @@ public:
 	// an assignment operand. Only the words BEFORE the utility's name can change
 	// the answer: once a declaration utility has been named nothing takes it back,
 	// so `export B A=$a` still assigns `x y` as dash does.
-	void note_expanded_word(std::string_view field) noexcept;
+	// In bash (`literal`) the name counts only `written` out, unquoted and first:
+	// `$m x=$w`, `\export x=$w` and `command export x=$w` split.
+	void note_expanded_word(std::string_view field, std::string_view written = {},
+	                        bool literal = false) noexcept;
+	// Whether the name has not been seen yet: past it a word changes nothing,
+	// and the caller need not call.
+	[[nodiscard]] bool searching() const noexcept { return _state == state::searching; }
 
 private:
 	enum class state : uint8_t {
@@ -481,6 +487,8 @@ public:
 		return _zsh_error || (_fatal_error && _options.on(zsh_opt::opt::basharrays));
 	}
 	[[nodiscard]] bool zsh_exit() const noexcept { return _zsh_exit; }
+	// The failure was arithmetic's, which bash's `set -e` does not end a script for.
+	[[nodiscard]] bool arithmetic_error() const noexcept { return _arithmetic_error; }
 
 	// build_argv's mode (#326): every field expand_word hands out is then a
 	// NUL-terminated copy in this expander's blocks - a literal word included,
@@ -725,6 +733,7 @@ private:
 	// The zsh error was `${x?}`'s, which exits a script rather than abort to
 	// the nearest `eval`.
 	bool _zsh_exit = false;
+	bool _arithmetic_error = false;
 	// Patterns walked and patterns that matched, for cshnullglob.
 	uint32_t _patterns = 0;
 	uint32_t _patterns_matched = 0;

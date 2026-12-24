@@ -279,10 +279,12 @@ bool prompt_partner(std::string_view name, std::string_view& partner) noexcept {
 			return name == "FUNCNEST" || name == "SAVEHIST" || name == "HISTSIZE" ||
 			       name == "MAILPATH" || name == "mailpath" || name == "NO_COLOR" ||
 			       name == "RPROMPT2" || name == "CLICOLOR" || name == "LC_CTYPE" ||
-			       name == "BASHOPTS";
+			       name == "BASHOPTS" || name == "FUNCNAME";
 		case 9:  return name == "WORDCHARS" || name == "COLORTERM" || name == "SHELLOPTS";
 		case 10: return name == "pipestatus" || name == "PIPESTATUS" || name == "GLOBIGNORE";
-		case 11: return name == "MODULE_PATH" || name == "module_path";
+		case 11:
+			return name == "MODULE_PATH" || name == "module_path" || name == "BASH_SOURCE" ||
+			       name == "BASH_LINENO";
 		case 12: return name == "LESH_HISTDIR" || is_ui_setting(name);
 		case 14: return name == "CLICOLOR_FORCE" || (name[0] == 'L' && is_ui_setting(name));
 		// Past twelve bytes only the UI's settings are hooked: one byte read
@@ -820,7 +822,7 @@ void shell_state::define_function(std::string_view name, const syntax::tree& t,
 	// first function interns it. A line typed at a prompt or read from stdin has
 	// no file.
 	if (!_origin_file.empty()) {
-		if (like_zsh())
+		if (like_zsh() || _emulation.shell == emulation::bash)
 			fresh.owner->set_file(make_origin(_origin_file, 0).file);
 	} else if (_own_file != 0) {
 		fresh.owner->set_file(_own_file);
@@ -1085,7 +1087,8 @@ namespace {
 
 enum class computed : uint8_t {
 	none, random, seconds, ostype, host, machtype, vendor, cputype, username, logname, status,
-	argc, oldpwd, epochseconds, epochrealtime, home, shellopts, bashopts
+	argc, oldpwd, epochseconds, epochrealtime, home, shellopts, bashopts,
+	shell, bash_command
 };
 
 struct computed_row { std::string_view name; computed what; uint8_t shells; };
@@ -1101,6 +1104,7 @@ constexpr computed_row kComputedRows[] = {
 	{"HOME", computed::home, kZshHas}, {"EPOCHSECONDS", computed::epochseconds, kBashHas},
 	{"EPOCHREALTIME", computed::epochrealtime, kBashHas},
 	{"SHELLOPTS", computed::shellopts, kBashHas}, {"BASHOPTS", computed::bashopts, kBashHas},
+	{"SHELL", computed::shell, kBashHas}, {"BASH_COMMAND", computed::bash_command, kBashHas},
 };
 constexpr name_filter kComputedNames = [] {
 	name_filter names;
@@ -1268,6 +1272,22 @@ bool shell_state::lookup_computed(std::string_view name, std::string_view& value
 			length = std::snprintf(text, room, "%s", user->pw_dir);
 			break;
 		}
+		case computed::bash_command:
+			if (_command_pin != nullptr) {
+				value = _command_pin->view();
+				return true;
+			}
+			_command_text.clear();
+			running_command(_command_text);
+			value = _command_text.view();
+			return true;
+		case computed::shell: {
+			const passwd* const user = ::getpwuid(::getuid());
+			if (user == nullptr || user->pw_shell == nullptr)
+				return false;
+			length = std::snprintf(text, room, "%s", user->pw_shell);
+			break;
+		}
 		case computed::status: length = std::snprintf(text, room, "%d", last_status()); break;
 		case computed::argc:
 			length = std::snprintf(text, room, "%zu", positional_count());
@@ -1293,6 +1313,29 @@ bool shell_state::lookup_computed(std::string_view name, std::string_view& value
 		return false;
 	value = std::string_view{text, std::min(static_cast<size_t>(length), room - 1)};
 	return true;
+}
+
+void shell_state::start_as_bash(bool prompts_on_pipe) {
+	for (const bool set_names : {true, false}) {
+		const std::string_view name = set_names ? "SHELLOPTS" : "BASHOPTS";
+		const variable* const inherited = _vars.find(name);
+		if (inherited == nullptr)
+			continue;
+		const tl::string list{inherited->value.view()};
+		_vars.insert_or_assign(name, variable{std::string_view{}, true, false, false});
+		_exports_option_lists = true;
+		note_write(true);
+		take_bash_option_list(*this, set_names, list);
+	}
+	for (const char* const name : {"PS1", "PS2"}) {
+		const char* const inherited = std::getenv(name);
+		if (inherited != nullptr && _interactive)
+			(void)set_exported(name, inherited);
+		else if (!_interactive && name[2] == '1')
+			(void)unset(name);
+		else if (prompts_on_pipe && name[2] == '1')
+			(void)set(name, "\\s-\\v\\$ ");
+	}
 }
 
 // $SHELLOPTS and $BASHOPTS, which only bash has and nobody may write (#469).
@@ -1471,6 +1514,17 @@ bool reads_as_octal(std::string_view text) noexcept {
 		++at;
 	return at + 1 < text.size() && text[at] == '0' && text[at + 1] >= '0' && text[at + 1] <= '7';
 }
+
+// `08` and its like: a leading 0 with a digit no octal number has.
+bool bad_octal(std::string_view text) noexcept {
+	size_t i = text.find_first_not_of(" \t\n");
+	if (i == std::string_view::npos)
+		return false;
+	if (text[i] == '-' || text[i] == '+')
+		++i;
+	return i + 1 < text.size() && text[i] == '0' && text[i + 1] >= '0' && text[i + 1] <= '9' &&
+	       text.find_first_of("89", i) != std::string_view::npos;
+}
 } // namespace
 
 arith_value shell_state::read_value(std::string_view name, bool& is_set,
@@ -1551,6 +1605,12 @@ arith_value shell_state::number_of(std::string_view text, std::string_view& expr
 	// Without octalzeroes a value's leading 0 is decimal too, as a literal's is
 	// (#339): x=010 is ten. Only a value that read as octal is read again.
 	// The first byte decides most values: a digit 1-9 is never octal.
+	// bash refuses a leading 0 with an 8 or a 9 after it, which the evaluator says.
+	if (!text.empty() && !(text[0] >= '1' && text[0] <= '9') && _options.on(zsh_opt::opt::basharrays) &&
+	    bad_octal(text)) [[unlikely]] {
+		expression = text;
+		return {};
+	}
 	if (!text.empty() && !(text[0] >= '1' && text[0] <= '9') && r.status == numeric_parse::ok &&
 	    !_options.on(zsh_opt::opt::octalzeroes) && reads_as_octal(text)) [[unlikely]]
 		return arith_value{parse_integer(text, numeric_site::test_operand).value};
@@ -1619,9 +1679,15 @@ int64_t shell_state::read_integer(std::string_view name, bool& is_set, bool& pla
 		plain = false;
 		return 0;
 	}
-	if (!text.empty() && !(text[0] >= '1' && text[0] <= '9') && r.status == numeric_parse::ok &&
-	    !_options.on(zsh_opt::opt::octalzeroes) && reads_as_octal(text)) [[unlikely]]
-		return parse_integer(text, numeric_site::test_operand).value;
+	if (!text.empty() && !(text[0] >= '1' && text[0] <= '9')) [[unlikely]] {
+		if (_options.on(zsh_opt::opt::basharrays) && bad_octal(text)) {
+			plain = false;
+			return 0;
+		}
+		if (r.status == numeric_parse::ok && !_options.on(zsh_opt::opt::octalzeroes) &&
+		    reads_as_octal(text))
+			return parse_integer(text, numeric_site::test_operand).value;
+	}
 	return r.value;
 }
 
@@ -1923,6 +1989,9 @@ bool shell_state::set_variable(std::string_view name, std::string_view value, co
 		return true;
 	if (hooked && is_bash_option_list(name)) [[unlikely]]
 		return false;
+	// bash takes a write to $FUNCNAME and its like, and drops it.
+	if (hooked && call_list_named(name) != call_list::none) [[unlikely]]
+		return true;
 	// The line being edited (#186): a write is the console's to collect, and
 	// outside a bound function it is refused - which every caller reports
 	// through `report_readonly`, worded by the console's reason.
@@ -2017,6 +2086,8 @@ bool shell_state::set_exported(std::string_view name, std::string_view value) {
 }
 
 void shell_state::mark_exported(std::string_view name) {
+	if (is_bash_option_list(name)) [[unlikely]]
+		_exports_option_lists = true;
 	const auto it = _vars.find(name);
 	if (it != nullptr) {
 		if (it->exported)
@@ -2151,6 +2222,8 @@ bool shell_state::unset(std::string_view name) {
 	name = read_name(name);
 	if (name.size() == 10) [[unlikely]]
 		unset_statuses(name);
+	if (const call_list calls = call_list_named(name); calls != call_list::none) [[unlikely]]
+		_call_lists_gone |= static_cast<uint8_t>(1u << static_cast<unsigned>(calls));
 	if (kComputedNames.may_have(name) && is_bash_option_list(name)) [[unlikely]]
 		return false;
 	if (kComputedNames.may_have(name)) [[unlikely]]
@@ -2462,6 +2535,10 @@ bool shell_state::apply_option_name(options& o, std::string_view name, bool enab
 // among the flags `$-` reports and dash prints it, so it is appended here.
 std::string_view shell_state::option_flags() const {
 	_option_flags.clear();
+	if (current_emulation().shell == emulation::bash) {
+		join_bash_flags(*this, _option_flags);
+		return _option_flags;
+	}
 	for (const auto& row : option_table())
 		if (row.letter != '\0' && _options.*row.field)
 			_option_flags.push_back(row.letter);
@@ -2918,7 +2995,8 @@ bool shell_state::clear_element(std::string_view name, int64_t index) {
 bool shell_state::is_array(std::string_view name) const {
 	name = read_name(name);
 	const auto it = _vars.find(name);
-	if ((it == nullptr || !it->assigned) && statuses_parameter(name)) [[unlikely]]
+	if ((it == nullptr || !it->assigned) &&
+	    (statuses_parameter(name) || call_list_named(name) != call_list::none)) [[unlikely]]
 		return true;
 	return it != nullptr && it->array_slot != 0;
 }
@@ -2928,6 +3006,8 @@ size_t shell_state::array_length(std::string_view name) const {
 	const auto it = _vars.find(name);
 	if ((it == nullptr || !it->assigned) && statuses_parameter(name)) [[unlikely]]
 		return _status_count;
+	if (it == nullptr && call_list_named(name) != call_list::none) [[unlikely]]
+		return call_stack(call_list_named(name)).count;
 	if (it == nullptr || it->array_slot == 0)
 		return 0;
 	const array_storage& a = storage_of(*it);
@@ -3003,6 +3083,8 @@ template <bool Whole>
 			}
 			if (name.size() == 10)
 				return answer_statuses(name, out);
+			if (call_list_named(name) != call_list::none) [[unlikely]]
+				return answer_calls(name, out);
 			if (name.size() == 1 && name[0] == '!' && like_zsh())
 				out.scalar = "0";  // zsh's, before any job
 			else if (!kComputedNames.may_have(name) || !lookup_computed(name, out.scalar)) [[likely]]
@@ -3030,6 +3112,76 @@ template <bool Whole>
 	if (it == nullptr || !it->assigned || it->array_slot == 0)
 		return false;
 	array(*it);
+	return true;
+}
+
+// --- $FUNCNAME, $BASH_SOURCE and $BASH_LINENO (#469) -----------------------------
+
+shell_state::call_list shell_state::find_call_list(std::string_view name) const {
+	const call_list which = name == "FUNCNAME"      ? call_list::function
+	                        : name == "BASH_SOURCE" ? call_list::source
+	                        : name == "BASH_LINENO" ? call_list::line
+	                                                : call_list::none;
+	return current_emulation().shell == emulation::bash &&
+	               (_call_lists_gone >> static_cast<unsigned>(which) & 1u) == 0
+	           ? which
+	           : call_list::none;
+}
+
+uint32_t shell_state::line_of_call(const call_frame& frame) const noexcept {
+	// A call from a trap is on the line the trap ran at.
+	if (frame.pin.line != 0) {
+		uint32_t level = 0;
+		for (const call_frame* f = frame.outer; f != nullptr; f = f->outer)
+			level += f->function != nullptr ? 1 : 0;
+		if (frame.pin.level == level)
+			return frame.pin.line - 1;
+	}
+	return line_of(frame.caller);
+}
+
+array_view shell_state::call_stack(call_list which) const {
+	tl::vector<char>& bytes = _call_bytes[static_cast<size_t>(which)];
+	tl::vector<uint32_t>& ends = _call_ends[static_cast<size_t>(which)];
+	bytes.clear();
+	ends.clear();
+	const auto add = [&](std::string_view text) {
+		bytes.append(text.data(), text.size());
+		ends.push_back(static_cast<uint32_t>(bytes.size()));
+	};
+	bool in_function = false;
+	for (const call_frame* f = _calls; f != nullptr; f = f->outer) {
+		in_function = in_function || f->function != nullptr;
+		if (which == call_list::function) {
+			add(f->function != nullptr ? f->name : "source");
+		} else if (which == call_list::line) {
+			char digits[12];
+			add({digits, static_cast<size_t>(
+							 std::to_chars(digits, digits + sizeof digits, line_of_call(*f)).ptr -
+							 digits)});
+		} else {
+			const std::string_view file =
+				f->function != nullptr ? function_file(*f->function) : f->name;
+			add(file.empty() ? _script_name.view() : file);
+		}
+	}
+	// A script has one more frame, itself; `-c` and standard input have none.
+	if (!is_command_string() && !reads_commands_from_stdin())
+		add(which == call_list::function ? "main"
+		    : which == call_list::line   ? "0"
+		                                 : _script_name.view());
+	// $FUNCNAME is there only while a function runs.
+	const auto count = which == call_list::function && !in_function ? size_t{0} : ends.size();
+	return {bytes.data(), ends.data(), static_cast<uint32_t>(count)};
+}
+
+bool shell_state::answer_calls(std::string_view name, parameter_value& out) const {
+	const array_view all = call_stack(call_list_named(name));
+	if (all.count == 0)
+		return false;
+	out.is_array = true;
+	out.is_hash = false;
+	out.elements = all;
 	return true;
 }
 
@@ -3431,6 +3583,10 @@ bool shell_state::set_key(std::string_view name, std::string_view key, std::stri
 	variable* const v = hash_target(name);
 	if (v == nullptr)
 		return false;
+	if (key.empty() && _options.on(zsh_opt::opt::basharrays)) [[unlikely]] {
+		t_refusal = "bad array subscript";
+		return false;
+	}
 	hash_storage& h = *storage_of(*v).hash;
 	// The key and value may view an entry of this hash (`h[$h[a]]=$h[b]`),
 	// which an insert can move, so a write that inserts copies them first. A
@@ -3527,8 +3683,23 @@ bool shell_state::lookup_key(std::string_view name, std::string_view key,
 }
 
 char** shell_state::environment_block() {
-	if (_env_built == _export_gen)
+	if (_env_built == _export_gen && !_exports_option_lists)
 		return _env_pointers.data();
+	// Their values are asked for here: nothing holds them (start_as_bash).
+	std::array<tl::string, 2> option_lists;
+	if (_exports_option_lists) [[unlikely]]
+		for (const bool set_names : {true, false}) {
+			const std::string_view name = set_names ? "SHELLOPTS" : "BASHOPTS";
+			const variable* const v = _vars.find(name);
+			if (v == nullptr || !v->exported || !is_bash_option_list(name))
+				continue;
+			tl::string& entry = option_lists[set_names ? 0 : 1];
+			entry.assign(name);
+			entry.push_back('=');
+			tl::string names;
+			join_bash_options(*this, set_names, names);
+			entry.append(names.view());
+		}
 	// Sized first, so the bytes are placed once and no pointer is taken into a
 	// buffer that could still move.
 	//
@@ -3548,6 +3719,8 @@ char** shell_state::environment_block() {
 		bytes += name.size() + 1 + var.value.size() + 1;
 		++count;
 	});
+	for (const tl::string& entry : option_lists)
+		bytes += entry.empty() ? 0 : (++count, entry.size() + 1);
 	_env_bytes.resize(bytes);
 	_env_pointers.clear();
 	_env_pointers.reserve(count + 1);
@@ -3564,6 +3737,14 @@ char** shell_state::environment_block() {
 		at += var.value.size();
 		*at++ = '\0';
 	});
+	for (const tl::string& entry : option_lists) {
+		if (entry.empty())
+			continue;
+		_env_pointers.push_back(at);
+		std::memcpy(at, entry.data(), entry.size());
+		at += entry.size();
+		*at++ = '\0';
+	}
 	_env_pointers.push_back(nullptr);
 	_env_built = _export_gen;
 	++_env_rebuilds;
@@ -4552,23 +4733,35 @@ bool shell_state::make_local_one(std::string_view name) {
 		fresh();
 		return true;
 	}
-	for (size_t i = _scope_marks.back(); i < _shadowed.size(); ++i) {
+	// Newest first: a prefix hides a local of the same call (#469).
+	for (size_t i = _shadowed.size(); i-- > _scope_marks.back();) {
 		if (_shadowed[i].layer || name_of(_shadowed[i]) != name)
 			continue;
+		_shadowed[i].temporary = false;
 		// Local to this call already. Unset since, it is set and empty again.
 		if (it != nullptr)
 			return false;
 		fresh();
 		return true;
 	}
+	hide_binding(name, it);
+	return true;
+}
+
+// The binding `it` of `name`, or none, goes on the undo list and an empty one
+// takes its place.
+void shell_state::hide_binding(std::string_view name, variable* it) {
 	shadowed record;
 	record.name_at = static_cast<uint32_t>(_shadowed_names.size());
 	record.name_size = static_cast<uint32_t>(name.size());
 	_shadowed_names.append(name.data(), name.size());
+	const std::string_view empty;
 	if (it == nullptr) {
 		_shadowed.push_back(std::move(record));
-		fresh();
-		return true;
+		_vars.try_emplace(name, std::string_view{}, false);
+		note_write(false);
+		run_rebinding_hooks(name, &empty);
+		return;
 	}
 	record.existed = true;
 	const bool was_in_environment = in_environment(*it);
@@ -4586,8 +4779,95 @@ bool shell_state::make_local_one(std::string_view name) {
 	*it = variable{std::string_view{}, false};
 	_shadowed.push_back(std::move(record));
 	note_write(was_in_environment);
-	const std::string_view empty;
 	run_rebinding_hooks(name, &empty);
+}
+
+size_t shell_state::innermost(std::string_view name) const noexcept {
+	for (size_t r = _shadowed.size(); r-- > 0;)
+		if (!_shadowed[r].layer && name_of(_shadowed[r]) == name)
+			return r;
+	return SIZE_MAX;
+}
+
+bool shell_state::make_temporary(std::string_view name, std::string_view value) {
+	variable* const it = _vars.find_own(name);
+	if (it != nullptr && it->readonly)
+		return false;
+	// `v=1 v=2 f` is one binding.
+	bool mine = false;
+	for (size_t r = _shadowed.size();
+	     r-- > 0 && (_shadowed[r].layer || _shadowed[r].prefix == _prefix_level) && !mine;)
+		mine = !_shadowed[r].layer && name_of(_shadowed[r]) == name;
+	if (!mine) {
+		hide_binding(name, it);
+		_shadowed.back().temporary = true;
+		_shadowed.back().prefix = _prefix_level;
+	}
+	const bool ok = set(name, value);
+	mark_exported(name);
+	return ok;
+}
+
+void shell_state::take_away(size_t record) noexcept {
+	tl::vector<tl::small_string> retied;
+	put_back(_shadowed[record], retied);
+	_shadowed[record].name_size = 0;
+	_shadowed[record].existed = false;
+	if (!retied.empty()) [[unlikely]]
+		resync_retied(retied);
+}
+
+void shell_state::end_prefix(bool keep_locals) noexcept {
+	const uint32_t level = _prefix_level--;
+	for (size_t r = _shadowed.size(); r-- > 0;) {
+		if (keep_locals && _shadowed[r].prefix == level && !_shadowed[r].temporary &&
+		    !_scope_marks.empty()) {
+			_shadowed[r].prefix = 0;
+			continue;
+		}
+		const shadowed& record = _shadowed[r];
+		if (record.prefix == level && record.name_size != 0)
+			take_away(r);
+		// Off the list when nothing above it needs its place.
+		if (_shadowed[r].prefix == level && r + 1 == _shadowed.size()) {
+			_shadowed_names.resize(_shadowed[r].name_at);
+			_shadowed.pop_back();
+		} else if (_shadowed[r].prefix != 0 && _shadowed[r].prefix < level) {
+			break;
+		}
+		if (!_scope_marks.empty() && r <= _scope_marks.back())
+			break;
+	}
+}
+
+void shell_state::scope_takes_prefix() noexcept {
+	uint32_t& mark = _scope_marks.back();
+	while (mark > 0 && _shadowed[mark - 1].prefix == _prefix_level)
+		--mark;
+}
+
+bool shell_state::is_temporary(std::string_view name) const noexcept {
+	if (_prefix_level == 0)
+		return false;
+	const size_t r = innermost(name);
+	// Though a `local` of its call took it over.
+	return r != SIZE_MAX && _shadowed[r].prefix != 0;
+}
+
+bool shell_state::bound_outside_layer(std::string_view name) const noexcept {
+	if (_layers.empty())
+		return false;
+	const size_t r = innermost(name);
+	return r != SIZE_MAX && r < _layers.back().undo_mark;
+}
+
+bool shell_state::unset_binding(std::string_view name) {
+	const size_t r = _shadowed.empty() ? SIZE_MAX : innermost(name);
+	if (r == SIZE_MAX || (!_shadowed[r].temporary && r >= _scope_marks.back()))
+		return unset(name);
+	if (is_readonly(name))
+		return false;
+	take_away(r);
 	return true;
 }
 
@@ -4615,7 +4895,8 @@ bool shell_state::leave_function_scope(bool restore_options) noexcept {
 	tl::vector<tl::small_string> retied;
 	while (_shadowed.size() > mark) {
 		shadowed& record = _shadowed.back();
-		put_back(record, retied);
+		if (record.name_size != 0) [[likely]]
+			put_back(record, retied);
 		_shadowed_names.resize(record.name_at);
 		_shadowed.pop_back();
 	}
@@ -4729,6 +5010,16 @@ void shell_state::resync_retied(const tl::vector<tl::small_string>& retied) noex
 	}
 }
 
+tl::vector<std::string_view> shell_state::local_names() const {
+	tl::vector<std::string_view> names;
+	for (size_t i = _scope_marks.empty() ? _shadowed.size() : _scope_marks.back();
+	     i < _shadowed.size(); ++i)
+		if (!_shadowed[i].layer && !_shadowed[i].temporary && _shadowed[i].name_size != 0)
+			names.push_back(name_of(_shadowed[i]));
+	std::sort(names.begin(), names.end());
+	return names;
+}
+
 uint32_t shell_state::binding_level(std::string_view name) const noexcept {
 	for (size_t r = _shadowed.size(); r-- > 0;) {
 		if (_shadowed[r].layer || name_of(_shadowed[r]) != name)
@@ -4812,7 +5103,8 @@ shell_state::layer_exit shell_state::leave_layer() noexcept {
 	tl::vector<tl::small_string> retied;
 	while (_shadowed.size() > f.undo_mark) {
 		shadowed& record = _shadowed.back();
-		put_back(record, retied);
+		if (record.name_size != 0) [[likely]]
+			put_back(record, retied);
 		_shadowed_names.resize(record.name_at);
 		_shadowed.pop_back();
 	}
@@ -5208,16 +5500,16 @@ void shell_state::save_traps() {
 		_signals.save(f.traps);
 }
 
-void shell_state::hide_debug_trap(signal_state::hidden_debug& out) {
+void shell_state::hide_trap(int condition, signal_state::hidden_trap& out) {
 	if (layer_depth() != 0) [[unlikely]]
 		save_traps();
-	_signals.hide_debug(out);
+	_signals.hide_trap(condition, out);
 }
 
-void shell_state::unhide_debug_trap(signal_state::hidden_debug& in) {
+void shell_state::unhide_trap(int condition, signal_state::hidden_trap& in) {
 	if (layer_depth() != 0) [[unlikely]]
 		save_traps();
-	_signals.unhide_debug(in);
+	_signals.unhide_trap(condition, in);
 }
 
 // --- LOCAL_OPTIONS, LOCAL_TRAPS and emulation (#286) ------------------------
@@ -5316,6 +5608,7 @@ void shell_state::install_emulation(emulation_mode mode) {
 	_status_style = statuses_style_of(mode.shell);
 	_records_mask = records_mask_of(_status_style);
 	_signals.set_debug_style(mode.shell == emulation::bash);
+	note_trace_options();
 	if (mode.shell == emulation::bash) {
 		std::string_view ignore;
 		if (lookup("GLOBIGNORE", ignore) && !ignore.empty())
@@ -5368,6 +5661,72 @@ void shell_state::set_shopt(size_t row, bool on) noexcept {
 	note_bash_glob(bash_glob_settings().ignore);
 }
 
+// bash's `$BASH_COMMAND`: the command on one line, as bash prints it - the
+// head of a compound one, no trailing blank but `case`'s.
+void bash_command_text(tl::string& out, const syntax::tree& t, syntax::node_index n) {
+	syntax::deparse_command(out, t, n);
+	if (t[n].kind == syntax::node_kind::subshell) {
+		// `( a; b )`, where the listing has a line for each.
+		tl::string line;
+		std::string_view rest = out.view();
+		while (!rest.empty()) {
+			const size_t eol = rest.find('\n');
+			std::string_view one = rest.substr(0, eol);
+			rest.remove_prefix(eol == std::string_view::npos ? rest.size() : eol + 1);
+			while (!one.empty() && (one.front() == ' ' || one.front() == '\t'))
+				one.remove_prefix(1);
+			if (!line.empty())
+				line.append(line.view() == "(" || one == ")" ? " " : "; ");
+			line.append(one);
+		}
+		out = std::move(line);
+		return;
+	}
+	if (const size_t eol = out.view().find('\n'); eol != std::string_view::npos)
+		out.resize(eol);
+	while (!out.empty() && (out.back() == ' ' || out.back() == '\t'))
+		out.pop_back();
+	if (t[n].kind == syntax::node_kind::case_clause)
+		out.push_back(' ');
+}
+
+void shell_state::set_shopt_bit(uint64_t bit, bool on) noexcept {
+	note_option_write();
+	_options.shopts = on ? _options.shopts | bit : _options.shopts & ~bit;
+	note_trace_options();
+}
+
+void shell_state::note_trace_options() noexcept {
+	uint8_t kept = 0;
+	if ((_options.shopts & shopt::kErrTrace) != 0)
+		kept |= signal_state::kCallErr;
+	if ((_options.shopts & shopt::kFuncTrace) != 0)
+		kept |= signal_state::kCallDebug | signal_state::kCallReturn;
+	_signals.set_inherited_call_traps(kept);
+}
+
+void shell_state::running_command(tl::string& out) const {
+	if (_origin == nullptr)
+		return;
+	const syntax::tree& t = *_origin;
+	for (size_t i = 0; i < t.node_count(); ++i) {
+		const auto n = static_cast<syntax::node_index>(i);
+		switch (t[n].kind) {
+			case syntax::node_kind::simple_command:
+			case syntax::node_kind::case_clause:
+			case syntax::node_kind::conditional:
+			case syntax::node_kind::arith_command:
+			case syntax::node_kind::subshell:
+				if (t.span_of(t[n]).offset == _origin_offset) {
+					bash_command_text(out, t, n);
+					return;
+				}
+				break;
+			default: break;
+		}
+	}
+}
+
 uint32_t shell_state::intern_sticky(sticky_emulation sticky) {
 	for (size_t i = 0; i < _stickies.size(); ++i)
 		if (_stickies[i] == sticky)
@@ -5398,6 +5757,7 @@ void shell_state::put_option_state(const option_state& saved) noexcept {
 	_status_style = statuses_style_of(saved.mode.shell);
 	_records_mask = records_mask_of(_status_style);
 	_signals.set_debug_style(saved.mode.shell == emulation::bash);
+	note_trace_options();
 	refresh_recorded_mode();
 }
 

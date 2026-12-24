@@ -75,6 +75,25 @@ struct invocation {
 	// interactive shell starts in emacs, as bash and zsh do.
 	bool editing_mode_named = false;
 	shell_state::options options{};
+	// THE BASH PRESET'S OWN COMMAND LINE (#469), read as bash reads it when the
+	// name the shell was started as, or `--emulate`, says bash; empty and false
+	// under every other preset. Its `set -o` options by name and its shopt
+	// options (`-O NAME`), in the order given, applied by apply_bash_options
+	// once the preset is installed.
+	struct named_option {
+		std::string_view name;
+		bool shopt;
+		bool on;
+	};
+	lesh::tl::vector<named_option> bash_options;
+	// `-o`, `+o`, `-O` or `+O` with no name after it: list and exit.
+	enum class listing : uint8_t { none, options, reusable_options, shopt, reusable_shopt };
+	listing list = listing::none;
+	bool help = false;                  // --help
+	bool login = false;                 // -l, --login
+	bool no_profile = false;            // --noprofile
+	bool no_rc = false;                 // --norc
+	const char* rc_file = nullptr;      // --rcfile FILE, --init-file FILE
 	// Non-null when the invocation cannot be honoured. The caller reports it and
 	// exits; a shell that cannot parse its own command line must not guess.
 	const char* error = nullptr;
@@ -86,6 +105,17 @@ struct invocation {
 };
 
 [[nodiscard]] invocation parse_invocation(int argc, char** argv);
+
+// zsh's reading of the name it was started as: the basename, a login
+// shell's `-` dropped, then read as `emulate` reads a name (#329, D3):
+// `sh`, `dash`, `bash`, `ksh`, `csh` and `zsh` each select their preset,
+// and `lesh` - or anything unknown - the lesh preset.
+[[nodiscard]] emulation started_as(const char* argv0) noexcept;
+
+// `bash_options` and `list` on a state whose preset is installed. False with
+// the error reported when one of them cannot be honoured.
+[[nodiscard]] bool apply_bash_options(shell_state& state, const invocation& inv);
+void list_for_invocation(const shell_state& state, invocation::listing what);
 
 // THE INTERACTIVE DEFAULTS (#415): what an interactive shell in the lesh
 // preset turns on before init.lua and the rc run, which may turn any of them

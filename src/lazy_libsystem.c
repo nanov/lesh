@@ -40,7 +40,7 @@
 	X(acl_to_text) X(acos) X(arc4random_buf) X(asin) X(atan) X(atan2) X(atexit) X(bzero) \
 	X(calloc) X(chdir) X(clearerr) X(clock_gettime) X(close) X(closedir) X(confstr) X(connect) \
 	X(cos) X(cosh) X(dirfd) X(dup2) X(execve) X(exit) X(exp) X(fchmod) X(fchown) X(fclose) \
-	X(fcntl) X(feof) X(ferror) X(fflush) X(fgets) X(flock) X(fmod) X(fnmatch) X(fopen) X(fork) \
+	X(fcntl) X(feof) X(ferror) X(fflush) X(fgets) X(fileno) X(flock) X(fmod) X(fnmatch) X(fopen) X(fork) \
 	X(fprintf) X(fpurge) X(fputc) X(fputs) X(fread) X(free) X(freelocale) X(frexp) X(fstat) \
 	X(fstatfs) X(fsync) X(ftruncate) X(fwrite) X(getcwd) X(getegid) X(getentropy) X(getenv) X(getfsstat) \
 	X(geteuid) X(getgid) X(getgrgid) X(gethostname) X(getpgid) X(getpgrp) X(getpid) X(getppid) X(getpwnam) \
@@ -57,7 +57,7 @@
 	X(readlink) X(realloc) X(realpath$DARWIN_EXTSN) X(regcomp) X(regwcomp) X(regerror) X(regexec) X(regfree) \
 	X(rename) X(select) X(setpgid) X(setrlimit) X(sigaction) X(sigprocmask) X(sin) X(sinh) \
 	X(snprintf) X(socket) X(sscanf) X(stat) X(statfs) X(strchr) X(strcmp) X(strcoll_l) X(strcpy) \
-	X(strcspn) X(strerror) X(strftime) X(strlen) X(strncmp) X(strncpy) X(strrchr) X(strspn) \
+	X(strcspn) X(strerror) X(strftime) X(strlen) X(strncmp) X(strncpy) X(strpbrk) X(strrchr) X(strspn) \
 	X(strtod) X(strtoull) X(sysconf) X(tan) X(tanh) X(tcgetattr) X(tcgetpgrp) X(tcsetattr) \
 	X(tcsetpgrp) X(time) X(ttyname) X(umask) X(uname) X(unlink) X(uselocale) X(vfprintf) X(vsnprintf) \
 	X(waitid) X(waitpid) X(wcscoll_l) X(wmemchr) X(write) X(writev)
