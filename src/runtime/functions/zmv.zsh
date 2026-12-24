@@ -100,39 +100,41 @@ local find=${pattern//(#b)\(((\*)##\/)\)/$match[1]}
 local fit=${pattern//(#b)(\((\*)##\/\)|(\*)##\/)/(*\/|)}
 fit=${fit%\(\#q[^\)]#\)}
 [[ -o bareglobqual ]] && fit=${fit%\([^\)\|\~]#\)}
-local -a files=(${~find}) from to errors
-local f new
-local -A taken
-for f in $files; do
+local -a pairs complaints words
+local -A source
+local f new why
+# First every name is worked out and looked at, so that nothing is renamed when
+# one of them is wrong.
+for f in ${~find}; do
 	[[ $f == (#b)${~fit} ]] || continue
-	set -- "$match[@]"
-	new=${(e)replacement}
+	() { new=${(e)replacement} } "$match[@]"
+	[[ $new == $f ]] && continue
+	why=
 	if [[ -z $new ]]; then
-		errors+=("\`$f' expanded to an empty string")
-	elif [[ $new == $f ]]; then
-		continue
-	elif [[ -n $taken[$new] && ! -d $new ]]; then
-		errors+=("$f and $taken[$new] both map to $new")
-	elif [[ -z $force && -f $new && ! $f -ef $new ]]; then
-		errors+=("file exists: $new")
+		why="\`$f' expanded to an empty string"
+	elif (( $+source[$new] )) && [[ ! -d $new ]]; then
+		why="$f and $source[$new] both map to $new"
+	elif [[ -f $new && -z $force ]] && ! [[ $f -ef $new ]]; then
+		why="file exists: $new"
 	fi
-	taken[$new]=$f
-	from+=($f) to+=($new)
+	[[ -z $why ]] || complaints+=($why)
+	[[ -z $new ]] || source[$new]=$f
+	pairs+=("$f" "$new")
 done
-if (( $#errors )); then
-	print -rlu2 -- "$0: error(s) in substitution:" $errors
+if (( $#complaints )); then
+	print -rlu2 -- "$0: error(s) in substitution:" $complaints
 	return 1
 fi
-local -i i failed=0
-local -a words
-for (( i = 1; i <= $#from; ++i )); do
-	words=($run $more $sure $from[i] $to[i])
-	[[ -n $dry$verbose$ask ]] && print -r -- ${(q-)words}
+local -i failed=0
+for f new in "$pairs[@]"; do
+	words=($run $more $sure $f $new)
+	[[ -z $dry$verbose$ask ]] || print -r -- ${(q-)words}
 	[[ -z $dry ]] || continue
-	if [[ -n $ask ]]; then
-		read -q 'letter?Execute? ' || { print; continue }
+	if [[ -n $ask ]] && ! read -q 'letter?Execute? '; then
 		print
+		continue
 	fi
+	[[ -z $ask ]] || print
 	$words || failed=1
 done
 return failed
