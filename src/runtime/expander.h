@@ -1264,7 +1264,11 @@ private:
 	// Inline, with the dialect's work out of line and cold: a call site in a
 	// hot expansion keeps the plain matcher's cost and frame.
 	[[nodiscard]] bool pmatch(std::string_view pattern, std::string_view text) noexcept {
-		const uint8_t dialect = dialect_of(pattern);
+		return pmatch(pattern, text, dialect_of(pattern));
+	}
+	// The same for a loop over many texts, with the pattern's dialect_of.
+	[[nodiscard]] bool pmatch(std::string_view pattern, std::string_view text,
+	                          uint8_t dialect) noexcept {
 		if (dialect != 0) [[unlikely]]
 			return pmatch_dialect(pattern, text, dialect);
 		return pattern_match(pattern, text);
@@ -1280,6 +1284,8 @@ private:
 	// pattern has a `<`: without one the plain matcher keeps the match.
 	[[nodiscard]] uint8_t dialect_of(std::string_view pattern) const noexcept {
 		uint8_t dialect = _options.pattern_dialect();
+		if (pattern.size() < 3)  // `<->` is the shortest
+			return dialect;
 		for (const char c : pattern)
 			if (c == '<') [[unlikely]] {
 				if (!_options.on(zsh_opt::opt::shglob))

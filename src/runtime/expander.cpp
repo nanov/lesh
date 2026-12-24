@@ -2771,6 +2771,7 @@ bool expander::filter_elements(const selection& sel, std::string_view argument,
 		_field_started = true;
 		return true;
 	}
+	const uint8_t dialect = dialect_of(pat);
 	// The kept ones compacted in place: each moves down or stays.
 	uint32_t kept = 0;
 	uint32_t begin = 0;
@@ -2779,7 +2780,7 @@ bool expander::filter_elements(const selection& sel, std::string_view argument,
 		const uint32_t end = ends[i];
 		const std::string_view e{bytes + begin, end - begin};
 		begin = end;
-		if (pmatch(pat, e))
+		if (pmatch(pat, e, dialect))
 			continue;
 		if (!e.empty())
 			std::memmove(bytes + write, e.data(), e.size());
@@ -5992,6 +5993,7 @@ bool expander::expand_with_flags(const flag_spec& f, std::string_view rest, expa
 				case param_op::trim_suffix_long:
 				case param_op::filter: {
 					const std::string_view pat = filter_pattern(p.argument);
+					const uint8_t dialect = p.op == param_op::filter ? dialect_of(pat) : 0;
 					const bool prefix = p.op == param_op::trim_prefix_short ||
 					                    p.op == param_op::trim_prefix_long;
 					const bool longest = p.op == param_op::trim_prefix_long ||
@@ -6001,7 +6003,7 @@ bool expander::expand_with_flags(const flag_spec& f, std::string_view rest, expa
 						const std::string_view w = words[i];
 						if (p.op == param_op::filter) {
 							// `(M)` keeps what matches instead.
-							if (pmatch(pat, w) == f.match)
+							if (pmatch(pat, w, dialect) == f.match)
 								words[kept++] = w;
 							continue;
 						}
