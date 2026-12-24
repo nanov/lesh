@@ -3168,6 +3168,20 @@ bool shell_state::append_element(std::string_view name, int64_t index, std::stri
 	return set_element(name, index, joined);
 }
 
+bool shell_state::put_listed(std::string_view name, const int64_t* written, std::string_view value,
+                             bool append, uint64_t& next) {
+	const int64_t at = written != nullptr
+	                       ? element_index(name, zsh_opt::subscript_index(*written, true))
+	                   : next <= INT64_MAX ? static_cast<int64_t>(next) : -1;
+	if (at < 0) {
+		t_refusal = "bad array subscript";
+		return false;
+	}
+	next = static_cast<uint64_t>(at) + 1;
+	const int64_t subscript = zsh_opt::subscript_index(at, true);
+	return append ? append_element(name, subscript, value) : set_element(name, subscript, value);
+}
+
 bool shell_state::clear_element(std::string_view name, int64_t index) {
 	const auto it = _vars.find(name);
 	if (it == nullptr || it->array_slot == 0 || holds_hash(*it))

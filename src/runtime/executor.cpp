@@ -7898,6 +7898,12 @@ bool tree_walking_executor::apply_keyed_list(const tree& t, const node& list,
 		return true;
 	}
 
+	if (_state.opts().on(zsh_opt::opt::basharrays))
+		return apply_indexed_list(t, list, name, append, ex, blocks, elements);
+	if (append && !_state.close_gaps(name)) {
+		shell_state::report_readonly({}, name);  // too large to fill its gaps (#349)
+		return false;
+	}
 	// The Array as it stands, copied: the write below replaces what views of
 	// it would point at.
 	const auto own = [&](std::string_view v) {
@@ -7984,6 +7990,63 @@ bool tree_walking_executor::apply_keyed_list(const tree& t, const node& list,
 	return true;
 }
 
+// bash's `(a [3]=c d)` (#349): every value is expanded, the Array emptied unless
+// the list is appended, and then each subscript is evaluated and its element
+// written, in order - so `[1]=${b[0]}` reads the old Array and a subscript the
+// new one. A subscript before the start ends it there, with what was written.
+bool tree_walking_executor::apply_indexed_list(const tree& t, const node& list,
+                                               std::string_view name, bool append, expander& ex,
+                                               tl::arena_blocks& blocks,
+                                               tl::arena_array<std::string_view>& elements) {
+	tl::arena_array<std::string_view> texts{_pool, 8};  // the element, or empty for a plain word
+	for (uint32_t i = 0; i < list.children_count; ++i) {
+		const node_index child = t.child_of(list, i);
+		const std::string_view text = t.text_of(t[child]);
+		const uint32_t close = keyed_or_appending(text);
+		if (close == 0)
+			(void)ex.expand_word(t, child, elements);
+		else
+			elements.push(ex.expand_value(text.substr(close + (text[close] == '+' ? 2 : 1)),
+			                              keyed_value_context(_state)));
+		while (texts.size() < elements.size())
+			texts.push(close == 0 ? std::string_view{} : text);
+	}
+	check_csh_null_glob(ex);
+	if (expansion_failed(ex))
+		return true;
+	// Copied: a value may be a view of the Array emptied here.
+	for (std::string_view& v : elements) {
+		if (v.empty())
+			continue;
+		char* const at = blocks.take(v.size(), 1);
+		std::memcpy(at, v.data(), v.size());
+		v = {at, v.size()};
+	}
+	if (!(append ? _state.append_array(name, {}) : _state.set_array(name, {}))) {
+		shell_state::report_readonly({}, name);
+		return false;
+	}
+	uint64_t next = static_cast<uint64_t>(_state.element_index(name, -1)) + 1;
+	for (uint32_t i = 0; i < elements.size(); ++i) {
+		const std::string_view text = texts[i];
+		const uint32_t close = text.empty() ? 0 : keyed_or_appending(text);
+		int64_t written = 0;
+		int64_t last = 0;
+		bool range = false;
+		if (close != 0 && ex.evaluate_subscript(text.substr(1, close - 2), written, last, range) !=
+		                      expansion_status::ok) {
+			(void)expansion_failed(ex);
+			return true;
+		}
+		if (_state.put_listed(name, close == 0 ? nullptr : &written, elements[i],
+		                      close != 0 && text[close] == '+', next))
+			continue;
+		shell_state::report_readonly({}, close == 0 ? name : text);
+		return false;
+	}
+	return true;
+}
+
 // An array operand of `typeset` and its kin (#285), expanded as the same
 // assignment before a command would be - the list's words as arguments, a
 // subscript evaluated, a value as an assignment's - into a record the builtin
@@ -8021,11 +8084,15 @@ bool tree_walking_executor::expand_declaration_operand(
 		// `([k]=v ...)` is a hash's pairs (#365), whatever the builtin then
 		// makes of the name; a list mixing both shapes is read as words.
 		bool mixed = false;
+		const bool bash = _state.opts().on(zsh_opt::opt::basharrays);
 		{
 			uint32_t keyed = 0;
-			for (uint32_t i = 0; i < self.children_count; ++i)
-				keyed += keyed_element(t.text_of(t[t.child_of(self, i)])) != 0 ? 1 : 0;
-			mixed = keyed != 0 && keyed != self.children_count;
+			for (uint32_t i = 0; i < self.children_count; ++i) {
+				const std::string_view text = t.text_of(t[t.child_of(self, i)]);
+				keyed += keyed_element(text) != 0 ? 1 : 0;
+				mixed = mixed || (bash && keyed_element(text) == 0 && keyed_or_appending(text) != 0);
+			}
+			mixed = mixed || (keyed != 0 && keyed != self.children_count);
 		}
 		if (!mixed && expand_keyed_list(t, self, ex, elements) == 1)
 			operand.keyed = true;
@@ -8036,12 +8103,14 @@ bool tree_walking_executor::expand_declaration_operand(
 			for (uint32_t i = 0; i < self.children_count; ++i) {
 				const node_index child = t.child_of(self, i);
 				const std::string_view text = t.text_of(t[child]);
-				const uint32_t close = keyed_element(text);
+				const uint32_t close = bash ? keyed_or_appending(text) : keyed_element(text);
 				if (close != 0) {
+					const bool plus = text[close] == '+';
 					elements.push(ex.expand_value(text.substr(1, close - 2),
 					                              value_context::redirection_operand));
-					elements.push(ex.expand_value(text.substr(close + 1), keyed_value_context(_state)));
-					operand.plain.push_back(0);
+					elements.push(ex.expand_value(text.substr(close + (plus ? 2 : 1)),
+					                              keyed_value_context(_state)));
+					operand.plain.push_back(plus ? 2 : 0);
 					continue;
 				}
 				words.truncate(0);

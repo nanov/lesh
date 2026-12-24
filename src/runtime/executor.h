@@ -1184,6 +1184,10 @@ private:
 	[[nodiscard]] bool refuse_element_append(std::string_view name, bool list);
 	[[nodiscard]] int glob_assignment(std::string_view text, tl::arena_blocks& blocks,
 	                                  tl::arena_array<std::string_view>& traced);
+	[[nodiscard]] bool apply_indexed_list(const syntax::tree& t, const syntax::node& list,
+	                                      std::string_view name, bool append, expander& ex,
+	                                      lesh::tl::arena_blocks& blocks,
+	                                      lesh::tl::arena_array<std::string_view>& elements);
 	[[nodiscard]] bool insert_elements(std::string_view name, int64_t at,
 	                                   std::span<const std::string_view> with);
 	[[nodiscard]] bool apply_whole_assignment(const syntax::tree& t, syntax::node_index n,

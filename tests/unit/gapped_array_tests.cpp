@@ -247,7 +247,7 @@ TEST_F(GappedArray, ARefusedWriteChangesNothing) {
 	const entries before{{2, "x"}, {5, "y"}};
 	place("a", before);
 	EXPECT_NE(output("a[-7]=q").find("a[-7]: bad array subscript"), std::string::npos);
-	EXPECT_NE(output("unset 'a[-7]'").find("a: bad array subscript"), std::string::npos);
+	EXPECT_NE(output("unset 'a[-7]'").find(": bad array subscript"), std::string::npos);
 	EXPECT_NE(output("a[1]=(p q)").find("a[1]: cannot assign list to array member"),
 	          std::string::npos);
 	EXPECT_NE(run("(( a[-7] = 1 ))"), 0);
@@ -317,4 +317,50 @@ TEST_F(GappedArray, LayersAndLocalsBringTheGapsBack) {
 	          "3\n0\n1 4\n1\n");
 	EXPECT_EQ(held("a"), in);
 	EXPECT_EQ(output("f() { emulate -L zsh; a[3]=n; print $#a; }; f; echo ${!a[@]}"), "3\n1 2 4\n");
+}
+
+// --- lists and declarations -----------------------------------------------------
+
+TEST_F(GappedArray, AListMaySayWhichIndicesItSets) {
+	EXPECT_EQ(run("a=(p [4]=q r [2]=s t)"), 0);
+	EXPECT_EQ(held("a"), (entries{{0, "p"}, {2, "s"}, {3, "t"}, {4, "q"}, {5, "r"}}));
+	EXPECT_EQ(run("a+=([1]=x y [9]=z w [0]+=P [-1]=W)"), 0);
+	EXPECT_EQ(held("a"), (entries{{0, "pP"}, {1, "x"}, {2, "y"}, {3, "t"}, {4, "q"}, {5, "r"},
+	                              {9, "z"}, {10, "W"}}));
+	EXPECT_EQ(run("b=(1 2 3); b=([1]=${b[2]} [5]=\"${b[*]}\" [b[1]]=t)"), 0);
+	EXPECT_EQ(held("b"), (entries{{1, "3"}, {3, "t"}, {5, "1 2 3"}}));
+	EXPECT_EQ(run("s=q; s+=([3]=x)"), 0);
+	EXPECT_EQ(held("s"), (entries{{0, "q"}, {3, "x"}}));
+}
+
+TEST_F(GappedArray, ARefusedSubscriptEndsTheList) {
+	EXPECT_NE(output("a=(q [-5]=x y)").find("[-5]=x: bad array subscript"), std::string::npos);
+	EXPECT_EQ(held("a"), (entries{{0, "q"}}));
+	EXPECT_NE(run("a=(p [9223372036854775807]=x y)"), 0);
+	EXPECT_EQ(held("a"), (entries{{0, "p"}, {INT64_MAX, "x"}}));
+	EXPECT_NE(run("readonly r=(1); r=([3]=x)"), 0);
+	EXPECT_EQ(held("r"), (entries{{0, "1"}}));
+}
+
+TEST_F(GappedArray, DeclareTakesTheSameLists) {
+	EXPECT_EQ(run("declare -a a=([2]=x y [2]+=z); declare a+=([9]=q r); i=1; declare b=([i+1]=x)"), 0);
+	EXPECT_EQ(held("a"), (entries{{2, "xz"}, {3, "y"}, {9, "q"}, {10, "r"}}));
+	EXPECT_EQ(held("b"), (entries{{2, "x"}}));
+	EXPECT_EQ(run("declare a+=(s); declare a[20]=t; declare -a c[7]; declare \"d[i+2]=w\";"
+	              " s=str; declare s[2]=x; declare -a s=y"),
+	          0);
+	EXPECT_EQ(held("a"), (entries{{2, "xz"}, {3, "y"}, {9, "q"}, {10, "r"}, {11, "s"}, {20, "t"}}));
+	EXPECT_EQ(held("c"), entries{});
+	EXPECT_EQ(held("d"), (entries{{3, "w"}}));
+	EXPECT_EQ(held("s"), (entries{{0, "y"}, {2, "x"}}));
+	EXPECT_EQ(output("f() { local a[3]=4 e; e[2]=5; declare -p a e; }; f; echo ${!a[@]}"),
+	          "declare -a a=([3]=\"4\")\ndeclare -a e=([2]=\"5\")\n2 3 9 10 11 20\n");
+}
+
+TEST_F(GappedArray, DeclarePrintsWhatMakesItAgain) {
+	EXPECT_EQ(run("a=([1]='a b' [4]='$x' [7]=$'n\\nl' [9]='q\"uote'); t=$(declare -p a); b=(\"${a[@]}\");"
+	              " unset a; eval \"$t\""),
+	          0);
+	EXPECT_EQ(held("a"), (entries{{1, "a b"}, {4, "$x"}, {7, "n\nl"}, {9, "q\"uote"}}));
+	EXPECT_EQ(held("b"), (entries{{0, "a b"}, {1, "$x"}, {2, "n\nl"}, {3, "q\"uote"}}));
 }

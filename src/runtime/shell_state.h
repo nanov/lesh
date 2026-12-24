@@ -345,10 +345,19 @@ public:
 	// `f[i]+=v`: text appended to the element, which is empty when absent.
 	[[nodiscard]] bool append_element(std::string_view name, int64_t index,
 	                                  std::string_view value);
+	// One element of bash's list (#349): `[written]=v`, or a word for the index
+	// after the last one set when `written` is null. `next` is that index.
+	[[nodiscard]] bool put_listed(std::string_view name, const int64_t* written,
+	                              std::string_view value, bool append, uint64_t& next);
 	// `f[a,b]=(...)`, `f[i]=(...)` and `f[a,b]=v`: elements a..b replaced by
 	// `with`. `a > b` inserts before `a`, so `f[2]=()` deletes the second.
 	[[nodiscard]] bool splice(std::string_view name, int64_t first, int64_t last,
 	                          std::span<const std::string_view> with);
+	// The gaps of an Array filled with empty elements, for a writer that knows
+	// none. False when that would be too large, and nothing has changed.
+	[[nodiscard]] bool close_gaps(std::string_view name) {
+		return lookup_indices(name).count == 0 || splice(name, 2, 1, {});
+	}
 	// `unset 'f[i]'`: the element becomes empty and the count stays, as in zsh.
 	// An index outside the Array is no write at all, and succeeds.
 	[[nodiscard]] bool clear_element(std::string_view name, int64_t index);
@@ -921,7 +930,8 @@ public:
 		lesh::tl::string key;
 		// A list mixing `[i]=v` with plain words, `(a [3]=c d)`: `values` are
 		// pairs as for `keyed`, and `plain` says which pairs are a plain word
-		// (an empty key, the word as the value). Only an Array takes it.
+		// (an empty key, the word as the value: 1) and which bash's `[i]+=v`
+		// (2). Only an Array takes it.
 		bool mixed = false;
 		lesh::tl::vector<uint8_t> plain;
 	};
