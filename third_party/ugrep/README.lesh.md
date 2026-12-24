@@ -19,6 +19,7 @@ the notice.
 
 Changed in the port: the buffer is two pointers, a letter of the needle may
 stand for both of its cases, and the pair table is 2 KiB, filled from lesh's NFA.
+Looking for one needle per branch (`ERROR|WARN`) is `regex::next_of_set`, lesh's.
 
 These four only say where a match could be. Whether a line matches is decided by
 `grep/regex.cpp`: the parser, the NFA and the lazy DFA there are lesh's, and so

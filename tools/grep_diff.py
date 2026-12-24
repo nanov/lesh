@@ -124,6 +124,10 @@ def fixed_cases():
     for pattern in ("a{0,2}\\>|[xy]*", "b\\b|a*"):
         for f in ("-Ec", "-En", "-Ev"):
             both.append(case(f"printf 'a\\n\\nb-\\n' | grep {f} '{pattern}'", answered=False))
+    # A needle for each branch.
+    for f in ("-En", "-Ec", "-Ev", "-Eo", "-Ein", "-Em3"):
+        for pattern in ("foo|line", "foo|bar|abd", "line 7|needle", "zz|needle"):
+            both.append(case(f"grep {f} '{pattern}' t big noeol fuzz", answered=False))
     # Where standard input is left for the next reader.
     for f in ("-m1", "-m2", "-m1 -A1", "-m1 -c", "-m1 -v", "-m9999", "-q", "-l", "-L", "-c", ""):
         for name, pattern in (("t", "foo"), ("big", "line"), ("big", "needle"), ("noeol", "abd"), ("t", "zz")):

@@ -90,7 +90,8 @@ TEST(LeshniciGrepRegex, TheFilterDropsNoLine) {
 	}
 	// The first four lost lines to the cut in ugrep's DFA.
 	std::vector<std::string> patterns{"a?(c|c.){2,}.e", ".{1,3}(a*[^ae]d)c", "c.[ae][^bd]b+.{1,3}",
-	                                  "[^ac]b|a{2}.ad", "[a-e]+d$", "bead", "b.*e.*c"};
+	                                  "[^ac]b|a{2}.ad", "[a-e]+d$", "bead", "b.*e.*c",
+	                                  "bea|dd", "bea|dab|cced"};
 	while (patterns.size() < 600)
 		patterns.push_back(make.choice(0));
 	unsigned answered = 0;

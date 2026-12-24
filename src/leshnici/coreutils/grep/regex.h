@@ -248,12 +248,23 @@ private:
 	[[nodiscard]] detail::automaton::before context_at(const line& in, const char* at,
 	                                                   bool split) const noexcept;
 	void build_filter();
+	[[nodiscard]] const char* next_of_set(const char* p, const char* end);
 
 	detail::program _program;
 	detail::automaton _line, _anchored;
 	regex_options _options;
 	needle _needle;
 	pair_filter _pairs;
+	// `ERROR|WARN`: one needle for each branch, any of which a match contains,
+	// and where each stands next in the text of the last call: null is not
+	// known, `_set_end` is nowhere. Kept while `find` goes on where it stopped,
+	// so a rare one is not looked for again after every line with a common one.
+	static constexpr std::size_t kMaxSet = 3;
+	std::array<needle, kMaxSet> _set;
+	std::array<const char*, kMaxSet> _set_at{};
+	const char* _set_end = nullptr;
+	const char* _resume = nullptr;
+	std::size_t _set_size = 0;
 	std::array<std::uint64_t, 4> _can_start{};  // the first bytes a match may have
 	bool _exact = false;     // the needle is the whole pattern
 	bool _all = false;

@@ -1192,6 +1192,8 @@ bool regex::compile(std::span<const std::string_view> patterns, const regex_opti
 	_line_ready = _anchored_ready = _exact = _all = _empty = _digits = false;
 	_plain = _fixed = true;
 	_needle.clear();
+	_set_size = 0;
+	_resume = nullptr;
 	_pairs.reset();
 
 	tl::vector<node> nodes;
@@ -1275,6 +1277,23 @@ bool regex::compile(std::span<const std::string_view> patterns, const regex_opti
 		want.walk(root);
 		want.flush();
 		_needle = want.best;
+		if (_needle.size() == 0) {
+			std::uint32_t top = root;
+			while (nodes[top].what == kind::sequence && nodes[nodes[top].child].next == kNone)
+				top = nodes[top].child;
+			if (nodes[top].what == kind::choice) {
+				for (std::uint32_t one = nodes[top].child; one != kNone; one = nodes[one].next) {
+					required branch{nodes, _program, {}, {}};
+					branch.walk(one);
+					branch.flush();
+					if (_set_size == kMaxSet || branch.best.size() < 2) {
+						_set_size = 0;
+						break;
+					}
+					_set[_set_size++] = branch.best;
+				}
+			}
+		}
 		_exact = want.whole && _needle.size() != 0 && _needle.size() < needle::kMax - 4 &&
 		         !options.whole_line && !options.whole_word;
 	}
@@ -1348,7 +1367,7 @@ void regex::build_filter() {
 		for (unsigned i = 0; i < 4; ++i)
 			_can_start[i] |= bytes[i];
 	}
-	if (_needle.size() != 0)
+	if (_needle.size() != 0 || _set_size != 0)
 		return;
 
 	// A pair table that lets most of the text through is no filter, and what it
@@ -1404,7 +1423,25 @@ std::size_t regex::bytes_held() const noexcept {
 	return sizeof *this + _line.bytes_held() + _anchored.bytes_held();
 }
 
+const char* regex::next_of_set(const char* p, const char* end) {
+	const char* first = end;
+	for (std::size_t i = 0; i < _set_size; ++i) {
+		if (_set_at[i] == nullptr || _set_at[i] < p) {
+			const char* const at = _set[i].find(p, end);
+			_set_at[i] = at != nullptr ? at : end;
+		}
+		first = std::min(first, _set_at[i]);
+	}
+	return first == end ? nullptr : first;
+}
+
 bool regex::find(const char* p, const char* end, line& out) {
+	if (_set_size != 0) {
+		if (p != _resume || end != _set_end)
+			_set_at.fill(nullptr);
+		_set_end = end;
+		_resume = nullptr;
+	}
 	const auto at_line_of = [&](const char* begin, const char* hit) {
 		while (hit != begin && hit[-1] != '\n')
 			--hit;
@@ -1430,16 +1467,20 @@ bool regex::find(const char* p, const char* end, line& out) {
 	// A filter that stops at every other line costs more than it saves: what it
 	// finds is counted, and one that finds too much is left.
 	const bool by_needle = _needle.size() != 0;
+	const bool by_set = _set_size != 0;
 	unsigned stops = 0;
 	const char* const from = p;
-	while (by_needle || _pairs.usable()) {
-		const char* const hit = by_needle ? _needle.find(p, end) : _pairs.find(p, end);
+	while (by_needle || by_set || _pairs.usable()) {
+		const char* const hit = by_needle ? _needle.find(p, end)
+		                        : by_set  ? next_of_set(p, end)
+		                                  : _pairs.find(p, end);
 		if (hit == nullptr)
 			return false;
 		const char* const begin = at_line_of(p, hit);
 		const char* const close = end_of(hit);
 		if (_exact || test(begin, close + 1) != nullptr) {
 			out = {begin, close};
+			_resume = close + 1;
 			return true;
 		}
 		p = close + 1;
