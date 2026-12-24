@@ -3092,15 +3092,10 @@ bool shell_state::replace_elements(array_storage& a, size_t first, size_t last,
 namespace {
 
 // A 1-based write index, negatives counted back from `count`. False, worded,
-// for one that lands at 0 or before the start. zsh (`clamps`) writes a negative
-// one before the start at the start, where it replaces nothing.
-bool write_position(int64_t index, size_t count, bool clamps, size_t& out) noexcept {
+// for one that lands at 0 or before the start.
+bool write_position(int64_t index, size_t count, size_t& out) noexcept {
 	const int64_t resolved = index < 0 ? static_cast<int64_t>(count) + 1 + index : index;
 	if (static_cast<uint64_t>(resolved) - 1 >= shell_state::kMaxArrayElements) [[unlikely]] {
-		if (clamps && resolved < 1 && index < 0 && index != zsh_opt::kHighestIndex) {
-			out = 1;
-			return true;
-		}
 		t_refusal = resolved < 1 && index != zsh_opt::kHighestIndex
 		                ? "assignment to invalid subscript range"
 		                : "array too large";
@@ -3301,7 +3296,7 @@ bool shell_state::splice(std::string_view name, int64_t first, int64_t last,
 		}
 	}
 	size_t from = 0;
-	bool ok = write_position(first, count, like_zsh(), from);
+	bool ok = write_position(first, count, from);
 	if (ok) {
 		const int64_t to = last < 0 ? static_cast<int64_t>(count) + 1 + last : last;
 		// `a > b` is an insertion before `a`: nothing replaced.

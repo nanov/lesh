@@ -404,6 +404,7 @@ array-assign:267	zsh	subscripts
 array-assoc:159	zsh	assoc-order
 array-assoc:336	zsh	assoc-order
 array-assoc:540	zsh	printf-v
+array-sparse:187	zsh	subscripts
 array-sparse:208	zsh	subscripts
 array-sparse:791	zsh	subscripts
 assign:596	zsh	misc
