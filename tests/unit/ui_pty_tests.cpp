@@ -195,6 +195,8 @@ constexpr std::string_view kSayUp = "echo up-$((1 + 1)) >&2; ";
 // erases to end of line rather than emitting one, so a trailing space never
 // reaches the wire.
 constexpr std::string_view kPrompt = "lesh-test>";
+// The suggestion's default colour (`theme.h`): palette slot 8.
+constexpr std::string_view kSuggestion = "38;5;8";
 
 // A `$HOME` of its own, with an rc file in it.
 class scratch_home {
@@ -239,8 +241,11 @@ public:
 	// process group that is not orphaned, which is the only kind the terminal
 	// driver will stop.
 	explicit shell_on_a_pty(const scratch_home& home, const char* term = "xterm-256color",
-	                        const char* execution = nullptr, unsigned short columns = 120,
+	                        const char* execution = nullptr, unsigned short columns = 500,
 	                        unsigned short rows = 24, const char* parent = nullptr) {
+		// WIDE BY DEFAULT (#462): a line that grows onto a second row repaints the
+		// prompt, and tests count prompts to know that a command is over.
+		//
 		// A SIZE, EXPLICITLY. `openpty` with no winsize leaves the pty at 0x0 and
 		// the shell falls back to tty.h's 80x24 - which was fine while every
 		// expectation here was a ten-byte `lesh-test>`, and is not fine now that
@@ -800,8 +805,8 @@ TEST(UiPty, APromptAppearsAndACommandRuns) {
 	ASSERT_TRUE(shell.wait_for(kPrompt)) << "no prompt; saw: " << shell.seen();
 
 	// `\r` is Enter, which is what a terminal sends: U+000D.
-	shell.type("echo switched-on\r");
-	EXPECT_TRUE(shell.wait_for("switched-on")) << "saw: " << shell.seen();
+	shell.type("echo switched-$((1 + 1))\r");
+	EXPECT_TRUE(shell.wait_for("switched-2")) << "saw: " << shell.seen();
 	// And the prompt comes back, which is what makes it a session and not a
 	// one-shot.
 	EXPECT_TRUE(shell.wait_for(kPrompt, 2)) << "saw: " << shell.seen();
@@ -865,8 +870,8 @@ TEST(UiPty, AShellThatSetsNoPS1PaintsTheNativePrompt) {
 		<< "the POSIX stub was painted; saw: " << shell.seen();
 
 	// A prompt and not a banner: a command runs and it comes back.
-	shell.type("echo native-on\r");
-	EXPECT_TRUE(shell.wait_for("native-on")) << "saw: " << shell.seen();
+	shell.type("echo native-$((1 + 1))\r");
+	EXPECT_TRUE(shell.wait_for("native-2")) << "saw: " << shell.seen();
 	EXPECT_TRUE(shell.wait_for(expected, 2)) << "saw: " << shell.seen();
 }
 
@@ -911,8 +916,8 @@ TEST(UiPty, AZshPromptAndRightPromptFromTheRcArePainted) {
 	EXPECT_TRUE(shell.wait_for_uncoloured("<0>", 2)) << "saw: " << shell.seen();
 	// PROMPT is a variable like any other: setting it at the prompt is the
 	// next prompt.
-	shell.type("PROMPT='again%% '\r");
-	EXPECT_TRUE(shell.wait_for_uncoloured("again%")) << "saw: " << shell.seen();
+	shell.type("PROMPT=\"again$((1 + 1))%% \"\r");
+	EXPECT_TRUE(shell.wait_for_uncoloured("again2%")) << "saw: " << shell.seen();
 }
 
 TEST(UiPty, AnExplicitLeshPromptOutranksAZshPrompt) {
@@ -1055,7 +1060,7 @@ TEST(UiPty, ALeadingSpaceKeepsACommandOutOfTheHistoryFile) {
 		ASSERT_TRUE(shell.wait_for(kPrompt, 2));
 		shell.type("echo ordinary\r");
 		ASSERT_TRUE(shell.wait_for("ordinary"));
-		ASSERT_TRUE(shell.wait_for(kPrompt, 2));
+		ASSERT_TRUE(shell.wait_for(kPrompt, 3));
 		shell.type("\x04");
 		EXPECT_TRUE(shell.reap().has_value()) << "Ctrl-D did not end the session";
 	}
@@ -1168,10 +1173,10 @@ TEST(UiPty, TheIntTrapFiresAtThePromptTheZshWay) {
 	ASSERT_TRUE(shell.alive());
 	ASSERT_TRUE(shell.wait_for(kPrompt));
 
-	shell.type("trap 'echo caught-int' INT\r");
+	shell.type("trap 'echo caught-$((1 + 1))' INT\r");
 	ASSERT_TRUE(shell.wait_for(kPrompt, 2));
 	shell.type("\x03");
-	EXPECT_TRUE(shell.wait_for("caught-int")) << "saw: " << shell.seen();
+	EXPECT_TRUE(shell.wait_for("caught-2")) << "saw: " << shell.seen();
 }
 
 TEST(UiPty, AnIgnoredIntLeavesTheLineAloneAtThePrompt) {
@@ -1187,16 +1192,15 @@ TEST(UiPty, AnIgnoredIntLeavesTheLineAloneAtThePrompt) {
 	shell.type("trap '' INT\r");
 	ASSERT_TRUE(shell.wait_for(kPrompt, 2));
 
-	shell.type("echo survives");
+	shell.type("echo survives-$((1 + 1))");
 	ASSERT_TRUE(shell.wait_for("survives"));
 	shell.type("\x03");
 
 	// Nothing to wait FOR when the assertion is that nothing happens, so the
-	// proof is positive: the line is still there and still runs. Enter after the
-	// Ctrl-C echoes the command and its output, which a cancelled line could not
-	// produce.
+	// proof is positive: the line is still there and still runs, which a
+	// cancelled line could not.
 	shell.type("\r");
-	EXPECT_TRUE(shell.wait_for("survives", 2)) << "the ignored SIGINT cancelled the line anyway";
+	EXPECT_TRUE(shell.wait_for("survives-2")) << "the ignored SIGINT cancelled the line anyway";
 	EXPECT_EQ(shell.count_of("^C"), 0u) << "an ignored SIGINT still printed a cancel indicator";
 }
 
@@ -1642,11 +1646,11 @@ TEST(UiPty, AChildTrapFiresAfterACommand) {
 	ASSERT_TRUE(shell.alive());
 	ASSERT_TRUE(shell.wait_for(kPrompt));
 
-	shell.type("trap 'echo caught-chld' CHLD\r");
+	shell.type("trap 'echo caught-$((1 + 1))' CHLD\r");
 	ASSERT_TRUE(shell.wait_for(kPrompt, 2));
 
 	shell.type("/bin/echo ran\r");
-	EXPECT_TRUE(shell.wait_for("caught-chld")) << "the CHLD trap never fired; saw: " << shell.seen();
+	EXPECT_TRUE(shell.wait_for("caught-2")) << "the CHLD trap never fired; saw: " << shell.seen();
 }
 
 TEST(UiPty, ATestPastItsDeadlineFailsWithWhatWasSeen) {
@@ -1709,14 +1713,14 @@ TEST(UiPty, ControlCDuringAForegroundCommandStillYields130AndFiresTheTrap) {
 	ASSERT_TRUE(shell.alive());
 	ASSERT_TRUE(shell.wait_for(kPrompt));
 
-	shell.type("trap 'echo caught-int' INT\r");
+	shell.type("trap 'echo caught-$((1 + 1))' INT\r");
 	ASSERT_TRUE(shell.wait_for(kPrompt, 2));
 
 	shell.type(announced("sleep 5") + "\r");
 	ASSERT_TRUE(shell.wait_until_up()) << "saw: " << shell.seen();
 	shell.type("\x03");
 
-	EXPECT_TRUE(shell.wait_for("caught-int")) << "the INT trap did not fire; saw: " << shell.seen();
+	EXPECT_TRUE(shell.wait_for("caught-2")) << "the INT trap did not fire; saw: " << shell.seen();
 	shell.type("echo status=$?\r");
 	EXPECT_TRUE(shell.wait_for("status=130")) << "saw: " << shell.seen();
 }
@@ -2075,14 +2079,14 @@ TEST(UiPty, ControlCDuringAForegroundPipelineFiresTheIntTrap) {
 	ASSERT_TRUE(shell.alive());
 	ASSERT_TRUE(shell.wait_for(kPrompt));
 
-	shell.type("trap 'echo caught-int' INT\r");
+	shell.type("trap 'echo caught-$((1 + 1))' INT\r");
 	ASSERT_TRUE(shell.wait_for(kPrompt, 2));
 
 	shell.type(announced("sleep 5") + " | " + announced("cat") + "\r");
 	ASSERT_TRUE(shell.wait_until_up(2)) << "saw: " << shell.seen();
 	shell.type("\x03");
 
-	EXPECT_TRUE(shell.wait_for("caught-int"))
+	EXPECT_TRUE(shell.wait_for("caught-2"))
 		<< "the INT trap did not fire for a foreground pipeline; saw: " << shell.seen();
 }
 
@@ -2354,11 +2358,8 @@ TEST(UiPty, ABoundKeyAcceptsTheSuggestionTheLoopApplied) {
 
 	// A prefix of the remembered line, then the bound key, then Enter.
 	shell.type("echo $((6*");
-	// THE ECHO OF WHAT WAS TYPED, UNCOLOURED (#201). The second occurrence: the
-	// line above stays on the screen too (#462). Uncoloured because the
-	// highlighter's spans are in the first paint of a word now, which puts an SGR
-	// run between `echo` and `$((6*`. See `wait_for_uncoloured`.
-	ASSERT_TRUE(shell.wait_for_uncoloured("echo $((6*", 2)) << "saw: " << shell.seen();
+	// Not before the suggestion shows (#462): the key takes what is there.
+	ASSERT_TRUE(shell.wait_for(kSuggestion)) << "saw: " << shell.seen();
 	shell.type("\x07\r");
 
 	EXPECT_TRUE(shell.wait_for("42", 2)) << "the accept never reached the buffer; saw: "
@@ -2425,12 +2426,8 @@ TEST(UiPty, AControlVByteReachesTheShellNowThatIEXTENIsOff) {
 	ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << "saw: " << shell.seen();
 
 	shell.type("echo $((6*");
-	// THE ECHO OF WHAT WAS TYPED, UNCOLOURED (#201). Still the first occurrence -
-	// the run above typed its whole line and its Enter in one go, so that line was
-	// accepted inside the same turn and never painted - and uncoloured because the
-	// highlighter's spans are in the first paint of a word now, which puts an SGR
-	// run between `echo` and `$((6*`. See `wait_for_uncoloured`.
-	ASSERT_TRUE(shell.wait_for_uncoloured("echo $((6*")) << "saw: " << shell.seen();
+	// Not before the suggestion shows (#462): the key takes what is there.
+	ASSERT_TRUE(shell.wait_for(kSuggestion)) << "saw: " << shell.seen();
 	shell.type("\x16\r");
 
 	EXPECT_TRUE(shell.wait_for("42", 2))
@@ -2457,15 +2454,8 @@ TEST(UiPty, TheDefaultRightArrowAcceptsTheSuggestionAndTheLineRuns) {
 	ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << "saw: " << shell.seen();
 
 	shell.type("echo $((6*");
-	// THE ECHO OF WHAT WAS TYPED, UNCOLOURED (#201). Still the first occurrence -
-	// the run above typed its whole line and its Enter in one go, so that line was
-	// accepted inside the same turn and never painted - and uncoloured because the
-	// highlighter's spans are in the first paint of a word now, which puts an SGR
-	// run between `echo` and `$((6*`. See `wait_for_uncoloured`.
-	ASSERT_TRUE(shell.wait_for_uncoloured("echo $((6*")) << "saw: " << shell.seen();
-	// The suggestion is computed on a worker, so the ghost text lands a moment
-	// after the echo of what was typed. Long enough that it certainly has.
-	std::this_thread::sleep_for(std::chrono::milliseconds{300});
+	// Not before the suggestion shows (#462): the key takes what is there.
+	ASSERT_TRUE(shell.wait_for(kSuggestion)) << "saw: " << shell.seen();
 	shell.type("\x1b[C\r");
 
 	EXPECT_TRUE(shell.wait_for("42", 2))
@@ -2745,7 +2735,7 @@ TEST(UiPty, GrowingAfterShrinkingLeavesOneCopyOfThePrompt) {
 	// frame's top row stayed behind because the terminal had never joined it to
 	// the row below it.
 	scratch_home home{kRc};
-	shell_on_a_pty shell{home};
+	shell_on_a_pty shell{home, "xterm-256color", nullptr, 120};
 	ASSERT_TRUE(shell.alive());
 	ASSERT_TRUE(shell.wait_for(kPrompt));
 
@@ -2778,7 +2768,7 @@ TEST(UiPty, ADragOfTenSizesLeavesOneCopyOfThePrompt) {
 	// the write-through and the walk-up being asked to agree fourteen times in a
 	// row rather than once.
 	scratch_home home{kRc};
-	shell_on_a_pty shell{home};
+	shell_on_a_pty shell{home, "xterm-256color", nullptr, 120};
 	ASSERT_TRUE(shell.alive());
 	ASSERT_TRUE(shell.wait_for(kPrompt));
 
@@ -2818,7 +2808,7 @@ TEST(UiPty, ResizingTwiceMidLineLeavesOneCopyOfThePromptAndNotThree) {
 	// was showing, and nothing erased the old rows. Two resizes made three
 	// copies, which is what the screenshots on the ticket show.
 	scratch_home home{kRc};
-	shell_on_a_pty shell{home};
+	shell_on_a_pty shell{home, "xterm-256color", nullptr, 120};
 	ASSERT_TRUE(shell.alive());
 	ASSERT_TRUE(shell.wait_for(kPrompt));
 
@@ -3363,9 +3353,7 @@ TEST(UiPtyExecution, TailFollowWritesWhatIsAppendedAndControlCEndsItWith130InBot
 			std::ofstream out{log};
 			out << "first-line\n";
 		}
-		// WIDE, so the line stays on one row: growing by a row repaints the prompt, and
-		// the prompts are counted here (#462).
-		shell_on_a_pty shell{home, "xterm-256color", execution, 400};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
 		ASSERT_TRUE(shell.alive()) << mode_name(execution);
 		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
 
@@ -5362,9 +5350,7 @@ TEST(UiPtyExecution, ControlCInACommandSubstitutionAbandonsTheLineInBothModes) {
 	// bash and in lesh's existing rule for an interrupted line (zsh says 2).
 	for (const char* execution : kExecutionModes) {
 		const scratch_home home{kRc};
-		// WIDE, so the line stays on one row: growing by a row repaints the prompt, and
-		// the prompts are counted here (#462).
-		shell_on_a_pty shell{home, "xterm-256color", execution, 400};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
 		ASSERT_TRUE(shell.alive()) << mode_name(execution);
 		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
 		std::size_t prompts = 1;
@@ -5709,8 +5695,8 @@ TEST(UiPty, ColourVariablesWrittenInTheSessionTurnColourOffAndBackOn) {
 		ASSERT_TRUE(shell.wait_for(kPrompt, ++prompts)) << shell.seen();
 	};
 	// How many runnable pens one typed-and-run `echo` line put on the wire.
-	// `coloured` waits for the pen before the Enter: a line accepted before the
-	// highlighter has answered goes to the scrollback as it was painted.
+	// `coloured` waits for the pen before the Enter, so what is counted is the
+	// line's own painting and not only the frame at Enter (#462).
 	const auto pens_for = [&shell, &prompts](int n, bool coloured) -> std::size_t {
 		const std::size_t before = shell.count_of(kRunnable);
 		const std::string typed = "echo $((" + std::to_string(n) + "))r";
@@ -6019,11 +6005,9 @@ TEST(UiPtyExecution, ASiblingsCommandIsSuggestedOnlyWhenThisSessionHasNoMatchInB
 		ASSERT_TRUE(b.wait_for(kPrompt, 3)) << mode_name(execution);
 		std::this_thread::sleep_for(std::chrono::milliseconds{100});
 
+		const std::size_t ghosts = a.count_of(kSuggestion);
 		a.type("echo rank-");
-		// The first paint of this prefix: the line above was typed with its Enter
-		// in one write and accepted in the same turn, so it was never painted.
-		ASSERT_TRUE(a.wait_for_uncoloured("echo rank-")) << mode_name(execution);
-		std::this_thread::sleep_for(std::chrono::milliseconds{300});
+		ASSERT_TRUE(a.wait_for(kSuggestion, ghosts + 1)) << mode_name(execution);
 		a.type("\x1b[C\r");
 		EXPECT_TRUE(a.wait_for("rank-4a", 2))
 			<< mode_name(execution) << ": A's own command was not the suggestion; saw: "
@@ -6089,16 +6073,18 @@ TEST(UiPty, UpWithTextRecallsAPrefixMatchFirstAndThenASubstringMatch) {
 	ASSERT_TRUE(shell.wait_for("beta-4"));
 	ASSERT_TRUE(shell.wait_for(kPrompt, 3));
 
+	std::size_t shown = shell.count_of_uncoloured("echo al");
 	shell.type("echo al");
-	ASSERT_TRUE(shell.wait_for_uncoloured("echo al"));
+	ASSERT_TRUE(shell.wait_for_uncoloured("echo al", shown + 1));
 	shell.type("\x1b[A\r");
 	EXPECT_TRUE(shell.wait_for("alpha-2", 2)) << shell.seen();
 	ASSERT_TRUE(shell.wait_for(kPrompt, 4)) << shell.seen();
 	EXPECT_EQ(shell.count_of("beta-4"), 1u) << shell.seen();
 
 	// Nothing begins with `beta`; one line contains it.
+	shown = shell.count_of_uncoloured("beta");
 	shell.type("beta");
-	ASSERT_TRUE(shell.wait_for_uncoloured("beta", 2));
+	ASSERT_TRUE(shell.wait_for_uncoloured("beta", shown + 1));
 	shell.type("\x1b[A\r");
 	EXPECT_TRUE(shell.wait_for("beta-4", 2)) << shell.seen();
 	ASSERT_TRUE(shell.wait_for(kPrompt, 5)) << shell.seen();
@@ -6125,8 +6111,9 @@ TEST(UiPty, UpWithTextRecallsAMatchRunInThisDirectoryBeforeANewerOneRunElsewhere
 	shell.type("cd \"$HOME/d1\"\r");
 	ASSERT_TRUE(shell.wait_for(kPrompt, 6));
 
+	const std::size_t shown = shell.count_of_uncoloured("echo mark");
 	shell.type("echo mark");
-	ASSERT_TRUE(shell.wait_for_uncoloured("echo mark"));
+	ASSERT_TRUE(shell.wait_for_uncoloured("echo mark", shown + 1));
 	shell.type("\x1b[A\r");
 	EXPECT_TRUE(shell.wait_for("mark-here-2", 2)) << shell.seen();
 	ASSERT_TRUE(shell.wait_for(kPrompt, 7)) << shell.seen();
@@ -6315,8 +6302,9 @@ TEST(UiPtyExecution, UpBoundToHistoryUpFromInitLuaOpensTheFullPanelInBothModes) 
 		ASSERT_TRUE(shell.wait_for("second-4")) << mode_name(execution);
 		ASSERT_TRUE(shell.wait_for(kPrompt, 3)) << mode_name(execution);
 
+		const std::size_t shown = shell.count_of_uncoloured("ech");
 		shell.type("ech");
-		ASSERT_TRUE(shell.wait_for_uncoloured("ech")) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for_uncoloured("ech", shown + 1)) << mode_name(execution);
 		shell.type("\x1b[A");
 		EXPECT_TRUE(shell.wait_for("Search | Inspect"))
 			<< mode_name(execution) << ": no history panel; saw: " << shell.seen();
@@ -7793,9 +7781,6 @@ TEST(UiPtyExecution, ATypedLuaPromptIsThePromptInBothModes) {
 // `set -o vi`, `emacs`, `autosuggest` and `highlight` are rows of the option
 // table; the session brings the editor in line at every command boundary. These
 // drive both doors on a real terminal: the rc's `set` and init.lua's `lesh.opt`.
-
-// The suggestion's default colour (`theme.h`): palette slot 8.
-constexpr std::string_view kSuggestion = "38;5;8";
 
 TEST(UiPty, SetOViSwitchesTheKeymapAndSetOEmacsSwitchesItBack) {
 	const scratch_home home{std::string{kRc} + "set -o vi\n"};
