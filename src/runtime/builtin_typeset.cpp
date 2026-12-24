@@ -1264,6 +1264,14 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 				put_declaration(out, state, describe(state, *row), o.print_style);
 				continue;
 			}
+			if (parameter_value live; state.zsh_array_named(name) != shell_state::zsh_array::none &&
+			                          state.lookup_value(name, live)) {
+				put_declaration(out, state,
+				                describe(state, {.name = name, .assigned = true, .is_array = true,
+				                                 .elements = live.elements}),
+				                o.print_style);
+				continue;
+			}
 			// An unset local is still declared, and lists as nothing.
 			if (state.is_local(name)) {
 				if (bash_shell)

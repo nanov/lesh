@@ -493,4 +493,77 @@ std::string_view expander::modify_one(const modifier_step& step, std::string_vie
 	return chain_end;
 }
 
+// `@[2]` is `argv[2]`, and `1[2]`, whose value is a scalar, `${1}[2]`.
+std::string_view expander::subscripted_special(std::string_view body, bool& fields) noexcept {
+	fields = false;
+	if (_options.on(zsh_opt::opt::ksharrays))
+		return body;
+	size_t n = 0;
+	while (n < body.size() && body[n] >= '0' && body[n] <= '9')
+		++n;
+	const bool list = n == 0 && !body.empty() && (body[0] == '@' || body[0] == '*');
+	n += list ? 1 : 0;
+	if (n == 0 || n >= body.size() || body[n] != '[')
+		return body;
+	fields = body[0] == '@';
+	const std::string_view head = list ? "argv" : "${";
+	const std::string_view name = list ? std::string_view{} : body.substr(0, n);
+	const std::string_view close = list ? std::string_view{} : "}";
+	const std::string_view rest = body.substr(n);
+	tl::string made{head};
+	made.append(name);
+	made.append(close);
+	made.append(rest);
+	char* const kept = _blocks.take(made.size(), 1);
+	copy_bytes(kept, made.data(), made.size());
+	return {kept, made.size()};
+}
+
+bool expander::expand_special_subscript(std::string_view body, expand_context ctx,
+                                        tl::arena_array<std::string_view>& out,
+                                        expansion_status& status) noexcept {
+	const bool length = body.size() > 1 && body[0] == '#';
+	const std::string_view asked = body.substr(length ? 1 : 0);
+	bool fields = false;
+	const std::string_view made = subscripted_special(asked, fields);
+	if (made.data() == asked.data())
+		return false;
+	tl::string text{length ? "${#" : fields && ctx.double_quoted ? "${(@)" : "${"};
+	text.append(made);
+	text.push_back('}');
+	char* const kept = _blocks.take(text.size(), 1);
+	copy_bytes(kept, text.data(), text.size());
+	const expansion_status s = expand_text({kept, text.size()}, ctx, out);
+	if (s != expansion_status::ok)
+		status = s;
+	return true;
+}
+
+size_t expander::expand_unbraced_special(std::string_view text, size_t end,
+                                         std::string_view name, expand_context ctx,
+                                         tl::arena_array<std::string_view>& out,
+                                         expansion_status& status) noexcept {
+	const uint32_t close =
+		syntax::subscript_end(text, static_cast<uint32_t>(end), ctx.double_quoted);
+	if (close <= end)
+		return 0;
+	tl::string body{name};
+	body.append(text.substr(end, close - end));
+	char* const kept = _blocks.take(body.size(), 1);
+	copy_bytes(kept, body.data(), body.size());
+	return expand_special_subscript({kept, body.size()}, ctx, out, status) ? close : 0;
+}
+
+expansion_status expander::expand_arguments_as(std::string_view head, std::string_view rest,
+                                               expand_context ctx,
+                                               tl::arena_array<std::string_view>& out,
+                                               std::string_view tail) noexcept {
+	const size_t n = head.size() + rest.size() + tail.size();
+	char* const text = _blocks.take(n, 1);
+	copy_bytes(text, head.data(), head.size());
+	copy_bytes(text + head.size(), rest.data(), rest.size());
+	copy_bytes(text + head.size() + rest.size(), tail.data(), tail.size());
+	return expand_text({text, n}, ctx, out);
+}
+
 } // namespace lesh::runtime

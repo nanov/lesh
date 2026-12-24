@@ -6,6 +6,7 @@
 #include "runtime/command_hash.h"
 #include "runtime/cooperation.h"
 #include "runtime/expander.h"
+#include "runtime/name_filter.h"
 #include "runtime/script_host.h"
 #include "runtime/shopt.h"
 #include "runtime/signals.h"
@@ -1248,6 +1249,16 @@ public:
 	}
 	// The array's elements, innermost first. A view until the next call.
 	[[nodiscard]] array_view call_stack(call_list which) const;
+
+	// ZSH'S ARRAYS OVER THE SHELL'S OWN TABLES (#347, zsh_parameters.cpp):
+	// `$argv` is the positional parameters, `$dirstack` the directory stack.
+	// None in the sh and bash presets, nor while a variable has the name. Asked
+	// after a name was not found, or was found to need more than a store.
+	enum class zsh_array : uint8_t { argv, dirstack, none };
+	[[nodiscard]] zsh_array zsh_array_named(std::string_view name) const {
+		return kZshArrayNames.may_have(name) && _vars.find(name) == nullptr ? find_zsh_array(name)
+		                                                                    : zsh_array::none;
+	}
 
 	// WHICH FILE A DIAGNOSTIC NAMES while a DOT SCRIPT is running.
 	//
@@ -2898,6 +2909,16 @@ private:
 	[[nodiscard]] bool read_value(std::string_view name, parameter_value& out) const;
 	// Gives `v` an empty Array of its own, or empties the one it has.
 	array_storage& make_array(variable& v);
+	static constexpr name_filter kZshArrayNames = [] {
+		name_filter names;
+		names.add("argv");
+		names.add("dirstack");
+		return names;
+	}();
+	[[nodiscard]] zsh_array find_zsh_array(std::string_view name) const;
+	[[nodiscard]] array_view zsh_array_view(zsh_array which) const;
+	[[gnu::cold]] variable* seed_zsh_array(std::string_view name);
+	[[gnu::cold]] void take_zsh_array(std::string_view name);
 	// Makes `v` a scalar again, its slot back on the free list.
 	void release_array(variable& v) noexcept;
 	// The entry an array write lands in: refused (null) when readonly, created
@@ -3541,6 +3562,14 @@ private:
 	mutable lesh::tl::vector<uint32_t> _status_ends;
 	// The DEBUG trap's `$LINENO` (#428); see pin_lineno. Last, as above.
 	lineno_pin _lineno_pin;
+	// zsh_parameters.cpp: the text of each array's last read, and the one a
+	// write has made an entry for.
+	struct array_listing {
+		lesh::tl::vector<char> bytes;
+		lesh::tl::vector<uint32_t> ends;
+	};
+	mutable array_listing _zsh_array_listings[static_cast<size_t>(zsh_array::none)];
+	zsh_array _seeded_array = zsh_array::none;
 };
 
 struct shell_state::call_frame {

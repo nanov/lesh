@@ -1352,6 +1352,26 @@ private:
 	// zsh's unbraced `$x:h`, `$a[1]:t:u`, `$x:s/l/r/` (not under ksharrays):
 	// `end` is where the name's segment ends. Where lexing goes on, or 0 when no
 	// modifier follows and the bytes stay text.
+	// zsh's subscripts on a positional parameter: `$@[2]`, `${1[1,3]}`,
+	// `${#1[2]}`. `body` is what braces hold, or would. False when it is none
+	// of these, or the shell's arrays are ksh's.
+	[[gnu::cold, gnu::noinline]] bool expand_special_subscript(
+		std::string_view body, expand_context ctx, tl::arena_array<std::string_view>& out,
+		expansion_status& status) noexcept;
+	// The same for an unbraced one, whose subscript is at `text[end]`: where the
+	// word goes on, or 0.
+	[[gnu::cold, gnu::noinline]] size_t expand_unbraced_special(
+		std::string_view text, size_t end, std::string_view name, expand_context ctx,
+		tl::arena_array<std::string_view>& out, expansion_status& status) noexcept;
+	// The positional parameters under their other name: `head`, `rest` and
+	// `tail` put together and expanded.
+	[[gnu::cold, gnu::noinline]] expansion_status expand_arguments_as(
+		std::string_view head, std::string_view rest, expand_context ctx,
+		tl::arena_array<std::string_view>& out, std::string_view tail = {}) noexcept;
+	// The same body with the parameter in a form that takes a subscript, for
+	// one that comes after flags; `body` itself when it has none.
+	[[gnu::cold, gnu::noinline]] std::string_view subscripted_special(std::string_view body,
+	                                                                  bool& fields) noexcept;
 	[[gnu::noinline]] size_t expand_unbraced_modified(std::string_view text, size_t end,
 	                                                  std::string_view name, expand_context ctx,
 	                                                  tl::arena_array<std::string_view>& out,

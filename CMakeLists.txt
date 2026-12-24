@@ -444,6 +444,7 @@ add_library(lesh_runtime STATIC
 	src/runtime/job_report.cpp
 	src/runtime/job_report.h
 	src/runtime/pattern.cpp
+	src/runtime/zsh_parameters.cpp
 	src/runtime/zpattern.cpp
 	src/runtime/prompt_escapes.cpp
 	src/runtime/prompt_escapes.h

@@ -1191,7 +1191,7 @@ private:
 	// zsh's `2=x` and `3+=y`: a positional parameter by its number (#395). Only
 	// zsh's grammar reads such a word as an assignment.
 	[[nodiscard]] static bool is_positional_name(std::string_view name) noexcept {
-		return !name.empty() && static_cast<unsigned char>(name[0] - '1') < 9;
+		return !name.empty() && static_cast<unsigned char>(name[0] - '0') < 10;
 	}
 	[[nodiscard]] std::string_view traced_list(std::string_view head,
 	                                           std::span<const std::string_view> values,

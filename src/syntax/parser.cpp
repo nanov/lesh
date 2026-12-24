@@ -98,14 +98,15 @@ assignment_head classify_head(std::string_view text) noexcept {
 	return head;
 }
 
-// zsh's `2=x` and `3+=y`, which set a positional parameter: digits, then `=`
-// or `+=`. No list and no subscript.
+// zsh's `2=x` and `3+=y`, which set a positional parameter, and `0=x`, the
+// first line of most plugins: digits, then `=` or `+=`. No list and no
+// subscript.
 assignment_head classify_positional(std::string_view text) noexcept {
 	assignment_head head;
-	if (text.empty() || text[0] < '1' || text[0] > '9')
+	if (text.empty() || text[0] < '0' || text[0] > '9')
 		return head;
 	size_t i = 1;
-	while (i < text.size() && text[i] >= '0' && text[i] <= '9')
+	while (text[0] != '0' && i < text.size() && text[i] >= '0' && text[i] <= '9')
 		++i;
 	if (i < text.size() && text[i] == '+') {
 		head.flags |= extended_append;

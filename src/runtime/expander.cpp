@@ -2453,6 +2453,13 @@ expander::array_step expander::expand_array_parameter(
 		// says, in zsh and bash alike; the bounds follow slice_characters.
 		uint32_t first = 0;
 		uint32_t last = 0;
+		// zsh counts `$argv`'s from `$0`, as it does `$@`'s.
+		if (name == "argv" && (subscripts.empty() || subscripts == "[@]") &&
+		    body.starts_with("${argv") && !_options.on(zsh_opt::opt::ksharrays)) [[unlikely]] {
+			step.status = expand_arguments_as(sel.as_fields || !ctx.double_quoted ? "${@" : "${*",
+			                                  body.substr(6 + subscripts.size()), ctx, out);
+			return step;
+		}
 		if (!slice_elements(sel.last - sel.first, bounds, first, last)) {
 			step.status = expansion_status::expansion_error;
 			return step;
@@ -2534,13 +2541,20 @@ expander::array_step expander::expand_array_parameter(
 // The pattern of `${x:#pat}` (#368), expanded as a trim's is: quoting makes a
 // byte data, and a parameter's value is data too unless globsubst says not.
 std::string_view expander::filter_pattern(std::string_view argument) noexcept {
-	return expand_to_value(argument,
-	                       expand_context{.split = false,
-	                                      .fields = false,
-	                                      .double_quoted = false,
-	                                      .pattern = true,
-	                                      .literal_values = !_options.on(zsh_opt::opt::globsubst),
-	                                      .mode = lex_mode::word_interior});
+	// Not content of the word: "${(@)a:#*}" is no field.
+	const bool outer_empty_at = _saw_empty_at;
+	const bool outer_other = _saw_other_content;
+	const std::string_view pattern =
+		expand_to_value(argument,
+	                    expand_context{.split = false,
+	                                   .fields = false,
+	                                   .double_quoted = false,
+	                                   .pattern = true,
+	                                   .literal_values = !_options.on(zsh_opt::opt::globsubst),
+	                                   .mode = lex_mode::word_interior});
+	_saw_empty_at = outer_empty_at;
+	_saw_other_content = outer_other;
+	return pattern;
 }
 
 // `${s:#pat}` on a scalar: nothing when the whole value matches, the value
@@ -5285,6 +5299,11 @@ bool expander::expand_with_flags(const flag_spec& f, std::string_view rest, expa
 		}
 	}
 	rest.remove_prefix(at);
+	if (!rest.empty() && (rest[0] == '@' || rest[0] == '*' || (rest[0] >= '0' && rest[0] <= '9')))
+		[[unlikely]] {
+		bool fields = false;
+		rest = subscripted_special(rest, fields);
+	}
 
 	// `(k)` and `(v)` choose a hash's half (#365); on anything else they
 	// change nothing, as in zsh.
@@ -7137,6 +7156,10 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 							status = s;
 						break;
 					}
+					if (expand_special_subscript(pbody, ctx, out, status)) {
+						segment_is_content = _saw_other_content;
+						break;
+					}
 					// A body the parse refuses may be one of the forms that do not
 					// open with a name - `${=x}`, `${~x}` (#351), `${!a[@]}` (#348) -
 					// asked out of line, so they cost the common path nothing.
@@ -7187,6 +7210,17 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 					    body.size() == 2) [[unlikely]] {
 						const size_t e = expand_unbraced_modified(text, end, p.name, ctx, out, status);
 						if (e != 0) {
+							lx.seek(static_cast<uint32_t>(e));
+							break;
+						}
+					}
+					// zsh's unbraced `$@[2]` (#347).
+					if (const size_t end = seg.offset + seg.length;
+					    end < text.size() && text[end] == '[' && body.size() == 2) [[unlikely]] {
+						if (const size_t e =
+						        expand_unbraced_special(text, end, p.name, ctx, out, status);
+						    e != 0) {
+							segment_is_content = _saw_other_content;
 							lx.seek(static_cast<uint32_t>(e));
 							break;
 						}
@@ -7592,6 +7626,16 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 					}
 
 					case param_op::filter:
+						if ((p.name == "@" || p.name == "*") &&
+						    !_options.on(zsh_opt::opt::ksharrays)) [[unlikely]] {
+							const expansion_status s =
+								expand_arguments_as(p.name == "@" ? "${argv[@]:#" : "${argv[*]:#",
+							                        p.argument, ctx, out, "}");
+							if (s != expansion_status::ok)
+								status = s;
+							segment_is_content = _saw_other_content;
+							break;
+						}
 						if (!found) {
 							if (report_unset(p.name))
 								status = expansion_status::parameter_unset;
