@@ -84,6 +84,8 @@ public:
 		posix_declarations_take_lists = 1u << 10,
 		// zsh's `disable -r`: reserved_word_disabled has an answer.
 		words_disabled = 1u << 11,
+		// `alias -s` was used: lookup_suffix_alias may have an answer.
+		suffix_aliases = 1u << 12,
 	};
 	[[nodiscard]] virtual bool reserved_word_disabled(std::string_view) const noexcept {
 		return false;

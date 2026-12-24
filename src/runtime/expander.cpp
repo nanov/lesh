@@ -7281,13 +7281,8 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 
 				if (p.op == param_op::invalid) [[unlikely]] {
 					// `"${(@)^a}"` is a field each too.
-					if (const size_t close = ctx.double_quoted && ctx.fields && pbody[0] == '('
-					                             ? pbody.find(")^") : std::string_view::npos;
-					    close != std::string_view::npos && pbody.substr(close + 2, 1) != "^" &&
-					    pbody.substr(0, close).find('@') != std::string_view::npos) {
-						tl::string spec{pbody.substr(0, close + 1)};
-						spec.append(pbody.substr(close + 2));
-						expand_rc(text, seg.offset + seg.length, spec.view(), ctx, out, status);
+					if (ctx.double_quoted && ctx.fields && pbody[0] == '(' &&
+					    expand_flagged_rc(text, seg.offset + seg.length, pbody, ctx, out, status)) {
 						lx.seek(static_cast<uint32_t>(text.size()));
 						_saw_empty_at = true;
 						_saw_other_content = false;  // each field is finished
@@ -8129,6 +8124,20 @@ std::string_view expander::expand_value(std::string_view text,
 	return expand_to_value(text, ctx);
 }
 
+// `"${(@)^a}"`, where `pbody` is one.
+bool expander::expand_flagged_rc(std::string_view text, size_t end, std::string_view pbody,
+                                 expand_context ctx, tl::arena_array<std::string_view>& out,
+                                 expansion_status& status) noexcept {
+	const size_t close = pbody.find(")^");
+	if (close == std::string_view::npos || pbody.substr(close + 2, 1) == "^" ||
+	    pbody.substr(0, close).find('@') == std::string_view::npos)
+		return false;
+	tl::string spec{pbody.substr(0, close + 1)};
+	spec.append(pbody.substr(close + 2));
+	expand_rc(text, end, spec.view(), ctx, out, status);
+	return true;
+}
+
 // magicequalsubst: the value of an argument `anything=value` has an
 // assignment's tildes, at its start and after a colon.
 expansion_status expander::expand_magic_equal(std::string_view text, expand_context ctx,
@@ -8574,10 +8583,10 @@ expansion_status expander::expand_one(std::string_view text, expand_context ctx,
 	// expand_text, where quoting context is still being tracked.
 	const size_t before_fields = out.size();
 	_field_globbable = false;
-	const bool magic = (_options.bits & zsh_opt::kMagicEqualNote) != 0 && !one_value &&
-	                   !_options.on(zsh_opt::opt::basharrays);
-	const expansion_status status =
-		magic ? expand_magic_equal(text, ctx, out) : expand_text(text, ctx, out);
+	const bool magic = (_options.bits & zsh_opt::kMagicEqualNote) != 0;
+	const expansion_status status = magic && !one_value && !_options.on(zsh_opt::opt::basharrays)
+	                                    ? expand_magic_equal(text, ctx, out)
+	                                    : expand_text(text, ctx, out);
 	finish_field(out, /*even_if_empty=*/one_value);
 
 	// `build_pattern` rather than `_glob_enabled` alone, which is the same test:

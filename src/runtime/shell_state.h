@@ -1863,6 +1863,8 @@ public:
 			g |= equals_substitution;
 		if (_disabled != nullptr && has_disabled_words()) [[unlikely]]
 			g |= words_disabled;
+		if (_suffix_aliases) [[unlikely]]
+			g |= suffix_aliases;
 		return g;
 	}
 	[[nodiscard]] bool lookup_global_alias(std::string_view name,

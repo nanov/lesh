@@ -1021,6 +1021,9 @@ private:
 	// follows the switches is not a parameter, and the bytes stay text.
 	[[nodiscard, gnu::noinline, gnu::cold]] std::string_view through_nested_hash(
 		std::string_view rest) noexcept;
+	[[nodiscard, gnu::noinline, gnu::cold]] bool expand_flagged_rc(
+		std::string_view text, size_t end, std::string_view pbody, expand_context ctx,
+		tl::arena_array<std::string_view>& out, expansion_status& status) noexcept;
 	[[nodiscard, gnu::noinline, gnu::cold]] expansion_status expand_magic_equal(
 		std::string_view text, expand_context ctx,
 		tl::arena_array<std::string_view>& out) noexcept;

@@ -164,6 +164,7 @@ public:
 	// knows a word belongs: `ls (a|b)*`. A zero-length token when it opens no
 	// group.
 	[[nodiscard]] token group_word() noexcept;
+	[[nodiscard]] uint32_t group_end(uint32_t at) noexcept;
 	[[nodiscard]] constexpr std::string_view source() const noexcept { return _source; }
 
 	// The bytes a token spans. Borrowed from the source, never copied.
@@ -299,8 +300,8 @@ private:
 	// Blanks and line continuations only. Comments are TOKENS now (#103), so
 	// they are lexed, not skipped.
 	bool skip_blanks() noexcept;  // returns whether anything was skipped
-	token lex_operator() noexcept;
-	token lex_word(lex_mode mode) noexcept;
+	[[gnu::always_inline]] inline token lex_operator() noexcept;
+	[[gnu::always_inline]] inline token lex_word(lex_mode mode) noexcept;
 	// Inlined into its two callers: next(), where every word pays for it, and the
 	// cold lex_segment_with_process_subs (#400).
 	[[gnu::always_inline]] token lex_word_segment(lex_mode mode) noexcept;

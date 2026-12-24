@@ -1046,9 +1046,11 @@ TEST(GlobZsh, RecursiveStepNamesEveryDirectoryBelow) {
 }
 
 TEST(GlobZsh, QualifiersParseAndReject) {
+	lesh::tl::buffer_pool pool{1024 * 32};
+	lesh::tl::arena_blocks blocks{pool};
 	glob_qualifiers q;
 	char bad = 0;
-	EXPECT_TRUE(parse_glob_qualifiers("^/,@NDoLOn[2,-1]Lk+3m-1:t:r", q, bad));
+	EXPECT_EQ(nullptr, parse_glob_qualifiers(blocks, "^/,@NDoLOn[2,-1]Lk+3m-1:t:r", q, bad));
 	EXPECT_EQ(q.count, 4);
 	EXPECT_EQ(q.groups, 2);
 	EXPECT_TRUE(q.tests[0].negate);
@@ -1063,10 +1065,10 @@ TEST(GlobZsh, QualifiersParseAndReject) {
 	EXPECT_EQ(q.tests[2].cmp, 1);
 	EXPECT_EQ(q.modifiers, "t:r");
 	glob_qualifiers r;
-	EXPECT_FALSE(parse_glob_qualifiers("Q", r, bad));
+	EXPECT_NE(nullptr, parse_glob_qualifiers(blocks, "Q", r, bad));
 	EXPECT_EQ(bad, 'Q');
 	glob_qualifiers s;
-	EXPECT_FALSE(parse_glob_qualifiers("L", s, bad));
+	EXPECT_NE(nullptr, parse_glob_qualifiers(blocks, "L", s, bad));
 }
 
 TEST(GlobZsh, FindsTheTrailingGroup) {
@@ -1096,12 +1098,12 @@ TEST(GlobZsh, QualifiersFilterSortAndExclusionIsOverThePath) {
 	const std::string star = scratch.file("*");
 	glob_qualifiers files;
 	char bad = 0;
-	ASSERT_TRUE(parse_glob_qualifiers(".oL", files, bad));
+	ASSERT_EQ(nullptr, parse_glob_qualifiers(blocks, ".oL", files, bad));
 	lesh::tl::arena_array<std::string_view> out{pool, 8};
 	EXPECT_TRUE(expand_pathnames(blocks, star, star, out, false, 0, pattern_groups, &files));
 	EXPECT_EQ(strip(base, out), (std::vector<std::string>{"b.o", "a.c"}));
 	glob_qualifiers dirs;
-	ASSERT_TRUE(parse_glob_qualifiers("/", dirs, bad));
+	ASSERT_EQ(nullptr, parse_glob_qualifiers(blocks, "/", dirs, bad));
 	lesh::tl::arena_array<std::string_view> only{pool, 8};
 	EXPECT_TRUE(expand_pathnames(blocks, star, star, only, false, 0, pattern_groups, &dirs));
 	EXPECT_EQ(strip(base, only), (std::vector<std::string>{"d"}));

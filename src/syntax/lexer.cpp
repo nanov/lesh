@@ -1390,22 +1390,12 @@ token lexer::lex_word(lex_mode mode) noexcept {
 		// zsh's group inside a word (#347); see allow_word_groups.
 		if (c == '(' && _word_groups && mode == lex_mode::command &&
 		    (_position > start ? _source[_position - 1] != '=' : _leading_group)) [[unlikely]] {
-			// All of it is the word's, quotes, blanks and expansions too:
-			// `*(e:'[[ -s $REPLY ]]':)`. Not `f()` and `f ( )`, a definition.
-			uint32_t inside = _position + 1;
-			while (inside < _source.size() && (_source[inside] == ' ' || _source[inside] == '\t'))
-				++inside;
-			if (inside < _source.size() && _source[inside] != ')') {
-				const uint32_t opened_at = _position;
-				bool closed = false;
-				const uint32_t end = skip_quoted_or_expansion(opened_at, false, &closed, false,
-				                                              nullptr, /*bare_paren=*/true);
+			const uint32_t opened_at = _position;
+			if (const uint32_t end = group_end(opened_at); end != opened_at) {
 				literal = false;
 				_position = end;
-				if (!closed) {
-					_incomplete = true;
+				if (_incomplete)
 					return finish(token_error::unterminated_group, opened_at);
-				}
 				continue;
 			}
 		}
@@ -1811,11 +1801,25 @@ uint32_t subscript_end(std::string_view text, uint32_t open, bool inside_double_
 	return open;
 }
 
+// Past the group that opens at `at`, or `at` for `f()` and `f ( )`, a
+// definition's. Quotes, blanks and expansions are the word's too:
+// `*(e:'[[ -s $REPLY ]]':)`.
+[[gnu::noinline, gnu::cold]] uint32_t lexer::group_end(uint32_t at) noexcept {
+	uint32_t inside = at + 1;
+	while (inside < _source.size() && (_source[inside] == ' ' || _source[inside] == '\t'))
+		++inside;
+	if (inside >= _source.size() || _source[inside] == ')')
+		return at;
+	bool closed = false;
+	const uint32_t end =
+		skip_quoted_or_expansion(at, false, &closed, false, nullptr, /*bare_paren=*/true);
+	_incomplete = !closed;
+	return end;
+}
+
 token lexer::group_word() noexcept {
-	_incomplete = false;
-	_too_deep = false;
 	_leading_group = true;
-	const token t = lex_word(lex_mode::command);
+	const token t = next(lex_mode::command);
 	_leading_group = false;
 	return t;
 }
@@ -1953,7 +1957,8 @@ token lexer::next(lex_mode mode) noexcept {
 	// `((...))` in command mode (#347): the arithmetic command, when the parens
 	// close as one. Unclosed, it is two `(` operators as before, so a line still
 	// being typed is the incomplete subshell it always was.
-	if (mode == lex_mode::command && c == '(' && char_at(past_continuations(_position + 1)) == '(') {
+	if (mode == lex_mode::command && c == '(' && char_at(past_continuations(_position + 1)) == '(' &&
+	    !_leading_group) {
 		if (const uint32_t end = scan_arith_command(_position); end != 0) {
 			token t;
 			t.kind = token_kind::arith_command;
@@ -1982,7 +1987,7 @@ token lexer::next(lex_mode mode) noexcept {
 	// `<(` and `>(` begin a WORD where the lexer was told (#400).
 	const bool process_sub = operator_here && (c == '<' || c == '>') && _process_subs &&
 	                         mode == lex_mode::command && peek(1) == '(';
-	token t = operator_here && !process_sub ? lex_operator() : lex_word(mode);
+	token t = operator_here && !process_sub && !_leading_group ? lex_operator() : lex_word(mode);
 	if (skipped)
 		t.flags |= flag_preceded_by_blank;
 	return t;

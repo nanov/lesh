@@ -255,6 +255,7 @@ public:
 			_words_disabled = true;
 			_first_gated = reserved{};
 		}
+		_suffix_aliases = (grammar & alias_source::suffix_aliases) != 0;
 		_brace_words = _close_braces && _zsh_grammar;
 		_lexer.allow_word_groups(_word_groups);
 		_ksh_groups = (grammar & alias_source::ksh_groups_in_words) != 0;
@@ -999,7 +1000,7 @@ private:
 			// keyword that follows is read by require(kw_do) below, after the
 			// separator loop, exactly as the grammar's `sequential_sep do_group`
 			// spells it.
-			while (peek().kind == token_kind::word || group_word())
+			while (peek().kind == token_kind::word || opens_group_word())
 				_scratch.push(word_node(advance(), node_kind::word));
 		}
 		// `sequential_sep: ';' linebreak | newline_list` - at most one `;`, and never
@@ -1077,7 +1078,7 @@ private:
 		advance();  // `(`
 		for (;;) {
 			skip_newlines();
-			if (peek().kind != token_kind::word && !group_word())
+			if (peek().kind != token_kind::word && !opens_group_word())
 				break;
 			_scratch.push(word_node(advance(), node_kind::word));
 		}
@@ -1471,7 +1472,11 @@ private:
 
 	// `ls (a|b)*`: whether the `(` here, where a word belongs, opens a pattern's
 	// group in zsh's grammar. The token becomes that word.
-	[[gnu::noinline]] bool group_word() noexcept {
+	[[nodiscard]] bool opens_group_word() noexcept {
+		const token_kind k = peek().kind;
+		return (k == token_kind::lparen || k == token_kind::arith_command) && group_word();
+	}
+	[[gnu::noinline, gnu::cold]] bool group_word() noexcept {
 		const token old = peek();
 		if (!_word_groups || (old.kind != token_kind::lparen && old.kind != token_kind::arith_command) ||
 		    _index + 1 != _tree.token_count())
@@ -2059,7 +2064,7 @@ private:
 		skip_newlines();
 		_scratch.push(parse_command_or_compound());
 		// Any word is an argument but one that closes the construct around.
-		bool argument = peek().kind == token_kind::word || group_word();
+		bool argument = peek().kind == token_kind::word || opens_group_word();
 		if (argument) {
 			switch (peek_reserved()) {
 				case reserved::kw_then: case reserved::kw_elif: case reserved::kw_else:
@@ -2862,7 +2867,7 @@ private:
 					return defined;
 			}
 			if ((t.kind == token_kind::lparen || t.kind == token_kind::arith_command) &&
-			    (seen_command_name || (_scratch.size() == mark && !required)) && group_word())
+			    (seen_command_name || (_scratch.size() == mark && !required)) && opens_group_word())
 				continue;
 			// An operator where a word belongs. Emit an error node for it and keep
 			// going: the point of recovery is that the rest of the line still parses.
@@ -3042,7 +3047,7 @@ private:
 
 			std::string_view value;
 			if (!_aliases->lookup_alias(name, value) &&
-			    (!command_word || !_aliases->lookup_suffix_alias(name, value)))
+			    (!command_word || !_suffix_aliases || !_aliases->lookup_suffix_alias(name, value)))
 				return;
 
 			// Cycle guard: `alias a=b; alias b=a` must terminate. POSIX says an
@@ -3359,7 +3364,7 @@ private:
 				advance();
 				continue;
 			}
-			if (k == token_kind::word || group_word()) {
+			if (k == token_kind::word || opens_group_word()) {
 				if (text_of_token(_index).starts_with('[')) [[unlikely]]
 					bracket = extended_bracket;
 				_scratch.push(word_node(advance(), node_kind::word));
@@ -3428,6 +3433,7 @@ private:
 	// Where peek_reserved has to ask: at `none` while a word is disabled.
 	reserved _first_gated = reserved::kw_end;
 	bool _words_disabled = false;
+	bool _suffix_aliases = false;
 	// zsh's `{` and `}` inside words: _close_braces in its grammar. See
 	// split_opening_brace.
 	bool _brace_words = false;

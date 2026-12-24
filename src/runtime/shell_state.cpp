@@ -2209,7 +2209,7 @@ void shell_state::warn_created(std::string_view name, creation as) const {
 	if (name == "!" || name == "OPTARG" || name == "MATCH" || name == "MBEGIN" || name == "MEND")
 		return;
 	for (const shadowed& s : _shadowed)
-		if (name_of(s) == name)
+		if (!s.layer && name_of(s) == name)
 			return;
 	const zsh_frame* f = _zsh_frame;
 	while (f != nullptr && f->what != zsh_frame::kind::function)
