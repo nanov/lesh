@@ -55,7 +55,7 @@ TEST(ShellStateArray, AnArrayIsUnsetToEveryScalarReader) {
 	std::string_view value;
 	EXPECT_FALSE(state.lookup("f", value));
 	EXPECT_FALSE(state.defined("f"));
-	EXPECT_EQ(state.get("f"), 0);
+	EXPECT_EQ(state.get("f"), 7) << "arithmetic reads the elements, joined";
 }
 
 TEST(ShellStateArray, AppendGrowsAnArrayAndPromotesAScalar) {
@@ -271,7 +271,7 @@ TEST_F(ExecutorArray, AnArrayAssignmentCannotPrefixACommand) {
 	// Status 1: under errorabort a refused write is zsh's error abort (#394).
 	EXPECT_EQ(run("f=(a b) true 2>/dev/null"), 1);
 	EXPECT_FALSE(state.is_array("f"));
-	EXPECT_EQ(run("f+=x true 2>/dev/null"), 1);
+	EXPECT_EQ(run("f+=x true 2>/dev/null"), 0) << "a scalar can (#467)";
 }
 
 TEST_F(ExecutorArray, AScalarPrefixPutsAnArrayBack) {
@@ -446,11 +446,13 @@ TEST_F(ExpanderArray, AnEmptyArrayIsNoFieldUnquotedAndOneQuoted) {
 	EXPECT_EQ(expand("echo $f \"$f\"", false), (strings{"echo", ""}));
 }
 
+// Unquoted, an Array is absent only with no element; quoted, when its elements
+// join to nothing. zsh's answers.
 TEST_F(ExpanderArray, TheColonTestIsAbsentWhenTheJoinIsEmpty) {
 	set("e", {""});
 	set("two", {"", ""});
-	EXPECT_EQ(expand("echo ${e:-x} ${e:+y}", false), (strings{"echo", "x"}));
-	EXPECT_EQ(expand("echo \"${two:-x}\"", false), (strings{"echo", " "}));
+	EXPECT_EQ(expand("echo ${e:-x} ${e:+y}", false), (strings{"echo", "y"}));
+	EXPECT_EQ(expand("echo \"${e:-x}\" \"${two:-x}\"", false), (strings{"echo", "x", " "}));
 }
 
 TEST_F(ExpanderArray, AnElementIndexIsOneBasedAndOutsideIsUnset) {
@@ -836,7 +838,7 @@ TEST_F(ExecutorArray, UnsetBlanksAnElement) {
 	ASSERT_EQ(run("f=(a b c); i=1; unset 'f[2]' \"f[$i]\" 'f[9]'"), 0);
 	EXPECT_EQ(elements_of(state, "f"), (strings{"", "", "c"}));
 	state.set_interactive(true);
-	EXPECT_EQ(run("unset 'x[1]' 2>/dev/null"), 2) << "not an array: still not a name";
+	EXPECT_EQ(run("unset 'x[1]' 2>/dev/null"), 0) << "nothing there, as in zsh";
 }
 
 TEST_F(ExecutorArray, ARefusedElementWriteIsAnAssignmentError) {

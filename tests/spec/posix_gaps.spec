@@ -2164,3 +2164,7 @@ PATH=./nowhere; pwd > /dev/null; echo "st=$?"
 # fpath and cdpath are ordinary names and a write to one leaves PATH alone.
 --- path, fpath and cdpath are plain variables
 PATH=/usr/bin:/bin; path=/x; fpath=/f; cdpath=/c; echo "$PATH $path $fpath $cdpath"; unset path; echo "$PATH"
+
+--- echo reads dash's escapes and takes -n alone
+{ echo -n 'a\tb'; echo -e '|\0101\101\0777\08\e\x41\q\\n\' -; echo 'p\nq\c' r; } | od -c
+x=$(echo 's\0101t\nu\cv' w; echo ' -n' -n); echo "$x"

@@ -481,3 +481,13 @@ END
 --- but a backslash-newline inside single quotes is two literal bytes
 printf '[%s]\n' "${x-'a\
 b'}"
+
+--- local with no value keeps the outer one
+x=1; f() { local x; echo "[$x]"; x=2; local z; echo "${z-unset}"; }; f; echo "$x"
+
+--- a failed expansion before a builtin or in a case pattern ends the shell
+(a=${b?bad} echo hello; echo no) 2>/dev/null; echo $?
+(case foo in $((1/0))) echo hi;; esac; echo no) 2>/dev/null; echo $?
+
+--- command -v of an empty name finds nothing
+command -v ''; echo $?

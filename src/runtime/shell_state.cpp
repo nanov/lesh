@@ -2,6 +2,7 @@
 #include "runtime/builtins.h"
 
 #include "runtime/diagnostic.h"
+#include "runtime/name_filter.h"
 #include "runtime/prompt_escapes.h"
 #include "sound/engine.h"
 #include "syntax/deparse.h"
@@ -40,6 +41,7 @@
 #include <pwd.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/utsname.h>
 #include <unistd.h>
 
 #if defined(__APPLE__)
@@ -267,11 +269,11 @@ bool prompt_partner(std::string_view name, std::string_view& partner) noexcept {
 		case 5:  return name == "FPATH" || name == "fpath" || name == "SHLVL";
 		case 6:
 			return name == "OPTIND" || name == "BUFFER" || name == "CURSOR" ||
-			       name == "CDPATH" || name == "cdpath" || name == "PROMPT" || name == "LC_ALL";
+			       name == "CDPATH" || name == "cdpath" || name == "PROMPT" || name == "LC_ALL" || name == "RANDOM";
 		case 7:
 			return name == "LBUFFER" || name == "RBUFFER" || name == "MANPATH" ||
 			       name == "manpath" || name == "PROMPT2" || name == "PROMPT3" ||
-			       name == "PROMPT4" || name == "RPROMPT";
+			       name == "PROMPT4" || name == "RPROMPT" || name == "SECONDS";
 		case 8:
 			return name == "FUNCNEST" || name == "SAVEHIST" || name == "HISTSIZE" ||
 			       name == "MAILPATH" || name == "mailpath" || name == "NO_COLOR" ||
@@ -299,10 +301,34 @@ using write_hooks::is_terminal_setting;
 using write_hooks::is_ui_setting;
 using write_hooks::is_context_setting;
 
+// $SECONDS' clock. The counter itself on arm64, because every shell reads it once
+// at startup and clock_gettime there is a symbol to resolve first.
+int64_t monotonic_nanoseconds() noexcept {
+#if defined(__aarch64__)
+	uint64_t ticks = 0;
+	uint64_t frequency = 1;
+	asm volatile("mrs %0, cntvct_el0" : "=r"(ticks));
+	asm volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
+	return static_cast<int64_t>(ticks / frequency * 1'000'000'000 +
+	                            ticks % frequency * 1'000'000'000 / frequency);
+#else
+	timespec now{};
+	::clock_gettime(CLOCK_MONOTONIC, &now);
+	return static_cast<int64_t>(now.tv_sec) * 1'000'000'000 + now.tv_nsec;
+#endif
+}
+
+int64_t nanoseconds(clockid_t clock) noexcept {
+	timespec now{};
+	::clock_gettime(clock, &now);
+	return static_cast<int64_t>(now.tv_sec) * 1'000'000'000 + now.tv_nsec;
+}
+
 } // namespace
 
 shell_state::shell_state() {
 	_pid = static_cast<int>(getpid());
+	_computed.started = monotonic_nanoseconds();
 	_own_path = resolve_own_path();
 	_own_identity = identity_of(_own_path);
 	if (const char* lane = std::getenv("LESH_SPAWN"); lane != nullptr && std::string_view{lane} == "fork")
@@ -339,6 +365,10 @@ shell_state::shell_state() {
 	// a string and ignored, since there is no assignment here to refuse.
 	if (std::string_view inherited; lookup("SAVEHIST", inherited))
 		note_history_setting("SAVEHIST", &inherited);
+	// With no PATH in the environment the shell has one of its own, not
+	// exported, as dash, bash and zsh do.
+	if (_vars.find("PATH") == nullptr) [[unlikely]]
+		_vars.insert_or_assign("PATH", variable{"/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", false});
 	// The lesh preset's ties (#367): an inherited PATH is `$path` too. main
 	// takes them away again for the sh, ksh and bash presets.
 	tie_specials();
@@ -622,6 +652,10 @@ shell_state::origin shell_state::make_origin(std::string_view file, uint32_t lin
 	return {static_cast<uint32_t>(_origin_files.size()), line};
 }
 
+std::string_view shell_state::function_file(const function_definition& def) const noexcept {
+	return def.owner == nullptr ? std::string_view{} : origin_file(origin{def.owner->file(), 0});
+}
+
 std::string_view shell_state::origin_file(origin where) const noexcept {
 	if (where.file == 0 || where.file > _origin_files.size())
 		return {};
@@ -780,6 +814,18 @@ void shell_state::define_function(std::string_view name, const syntax::tree& t,
 	}
 	function_definition fresh{syntax::owned_subtree::copy(t, body, lines_over(t.source()))};
 	fresh.sticky = static_cast<uint16_t>(sticky);
+	// For `whence -v`. The shell's own text keeps one name for good, so only its
+	// first function interns it. A line typed at a prompt or read from stdin has
+	// no file.
+	if (!_origin_file.empty()) {
+		if (like_zsh())
+			fresh.owner->set_file(make_origin(_origin_file, 0).file);
+	} else if (_own_file != 0) {
+		fresh.owner->set_file(_own_file);
+	} else if (like_zsh() && !(_interactive || _reads_stdin)) {
+		_own_file = make_origin(zsh_origin_file(), 0).file;
+		fresh.owner->set_file(_own_file);
+	}
 	_function_listing.fresh = false;
 	const auto [entry, made] = _functions.try_emplace(name, std::move(fresh));
 	if (!made) {
@@ -1033,6 +1079,44 @@ bool shell_state::positional_at(size_t index, std::string_view& out) const {
 	return true;
 }
 
+namespace {
+
+enum class computed : uint8_t {
+	none, random, seconds, ostype, host, machtype, vendor, cputype, username, logname, status,
+	argc, oldpwd, epochseconds, epochrealtime, home
+};
+
+struct computed_row { std::string_view name; computed what; uint8_t shells; };
+constexpr uint8_t kZshHas = 1, kBashHas = 2;
+constexpr computed_row kComputedRows[] = {
+	{"RANDOM", computed::random, kZshHas | kBashHas}, {"SECONDS", computed::seconds, kZshHas | kBashHas},
+	{"OSTYPE", computed::ostype, kZshHas | kBashHas}, {"HOST", computed::host, kZshHas},
+	{"HOSTNAME", computed::host, kBashHas}, {"MACHTYPE", computed::machtype, kZshHas},
+	{"VENDOR", computed::vendor, kZshHas}, {"CPUTYPE", computed::cputype, kZshHas},
+	{"HOSTTYPE", computed::cputype, kBashHas}, {"USERNAME", computed::username, kZshHas},
+	{"LOGNAME", computed::logname, kZshHas}, {"status", computed::status, kZshHas},
+	{"ARGC", computed::argc, kZshHas}, {"OLDPWD", computed::oldpwd, kZshHas},
+	{"HOME", computed::home, kZshHas}, {"EPOCHSECONDS", computed::epochseconds, kBashHas},
+	{"EPOCHREALTIME", computed::epochrealtime, kBashHas},
+};
+constexpr name_filter kComputedNames = [] {
+	name_filter names;
+	for (const computed_row& r : kComputedRows)
+		names.add(r.name);
+	return names;
+}();
+
+// Which one `name` is under `shell`: dash has none of them.
+[[gnu::cold, gnu::noinline]] computed computed_named(std::string_view name, emulation shell) noexcept {
+	const uint8_t mine = shell == emulation::sh ? 0 : shell == emulation::bash ? kBashHas : kZshHas;
+	for (const computed_row& r : kComputedRows)
+		if (r.name == name)
+			return (r.shells & mine) != 0 ? r.what : computed::none;
+	return computed::none;
+}
+
+} // namespace
+
 bool shell_state::lookup(std::string_view name, std::string_view& value) const {
 	// THE LINE BEING EDITED, FIRST (#186), and only where there is a line editor.
 	// Before the table, because the console's answer is the whole answer: while a
@@ -1056,6 +1140,12 @@ bool shell_state::lookup(std::string_view name, std::string_view& value) const {
 		value = it->value;
 		return true;
 	}
+	return lookup_missing(name, value);
+}
+
+// lookup() for a name with no value of its own. Out of line, so that a hit has a
+// small frame to set up.
+bool shell_state::lookup_missing(std::string_view name, std::string_view& value) const {
 	// `LINENO` LAST, so an explicit assignment wins (#76). POSIX says the shell
 	// sets it, not that the shell owns it, and dash agrees: `LINENO=99; echo
 	// $LINENO` prints 99. Answering it before the map would make the variable
@@ -1069,24 +1159,145 @@ bool shell_state::lookup(std::string_view name, std::string_view& value) const {
 	// Not in the map also means NOT EXPORTED, which is what dash does: `env` in a
 	// dash script lists no LINENO.
 	if (name == "LINENO") {
-		const uint32_t line = _lineno_pin != 0 && _lineno_pin_level == scope_level()
-		                          ? _lineno_pin
-		                          : where().line;
 		// Zero means no command is running - startup, or the shell's own command
 		// line. POSIX leaves LINENO unspecified outside a script or function, and
 		// reporting ABSENT there is what lets `${LINENO-x}` say so.
-		if (line == 0)
+		if (_origin == nullptr && _lineno_pin.line == 0)
 			return false;
 		const auto [end, ec] = std::to_chars(_lineno_digits.data(),
 		                                     _lineno_digits.data() + _lineno_digits.size(),
-		                                     line);
+		                                     lineno());
 		if (ec != std::errc{})
 			return false;
 		value = std::string_view{_lineno_digits.data(),
 		                         static_cast<size_t>(end - _lineno_digits.data())};
 		return true;
 	}
-	return false;
+	if (name.size() == 1) {
+		if (name[0] != '!' || !like_zsh())
+			return false;
+		value = "0";  // zsh's, before any job
+		return true;
+	}
+	return kComputedNames.may_have(name) && lookup_computed(name, value);
+}
+
+bool shell_state::lookup_computed(std::string_view name, std::string_view& value) const {
+	const computed what = computed_named(name, current_emulation().shell);
+	if (what == computed::none || (_computed.unset >> static_cast<unsigned>(what) & 1u) != 0)
+		return false;
+	char* const text = _computed_text.data();
+	const size_t room = _computed_text.size();
+	int length = -1;
+	switch (what) {
+		case computed::none: return false;
+		case computed::random: {
+			// xorshift, never 0. Seeded by the shell's start and `$$` when nobody
+			// assigned a seed, and not by the asking process: every `$( )` of a
+			// shell that has not asked starts from the same number, as in zsh.
+			uint32_t x = _computed.random;
+			if (x == 0)
+				x = (static_cast<uint32_t>(_computed.started) ^
+				     (static_cast<uint32_t>(_pid) * 2654435761u)) | 1u;
+			x ^= x << 13;
+			x ^= x >> 17;
+			x ^= x << 5;
+			_computed.random = x;
+			length = std::snprintf(text, room, "%u", (x >> 8) & 0x7FFFu);
+			break;
+		}
+		case computed::seconds: {
+			const int64_t passed = monotonic_nanoseconds() - _computed.started;
+			length = _computed.seconds_digits < 0
+			             ? std::snprintf(text, room, "%lld",
+			                             static_cast<long long>(passed / 1'000'000'000))
+			             : std::snprintf(text, room, "%.*f", _computed.seconds_digits,
+			                             static_cast<double>(passed) / 1e9);
+			break;
+		}
+		case computed::ostype:
+		case computed::machtype:
+		case computed::cputype: {
+			utsname system{};
+			if (::uname(&system) != 0)
+				return false;
+			if (what != computed::ostype) {
+				length = std::snprintf(text, room, "%s", system.machine);
+				break;
+			}
+#if defined(__linux__)
+			length = std::snprintf(text, room, "linux-gnu");
+#else
+			length = std::snprintf(text, room, "%s%s", system.sysname, system.release);
+			for (char* c = text; *c != '\0'; ++c)
+				if (*c >= 'A' && *c <= 'Z')
+					*c = static_cast<char>(*c - 'A' + 'a');
+#endif
+			break;
+		}
+		case computed::vendor:
+#if defined(__APPLE__)
+			value = "apple";
+#else
+			value = "unknown";
+#endif
+			return true;
+		case computed::host:
+			if (::gethostname(text, room - 1) != 0)
+				return false;
+			length = static_cast<int>(std::strlen(text));
+			break;
+		case computed::username:
+		case computed::logname: {
+			const passwd* const user = ::getpwuid(::geteuid());
+			if (user == nullptr || user->pw_name == nullptr)
+				return false;
+			length = std::snprintf(text, room, "%s", user->pw_name);
+			break;
+		}
+		case computed::home: {
+			// Only where the environment has none.
+			const passwd* const user = ::getpwuid(::geteuid());
+			if (user == nullptr || user->pw_dir == nullptr)
+				return false;
+			length = std::snprintf(text, room, "%s", user->pw_dir);
+			break;
+		}
+		case computed::status: length = std::snprintf(text, room, "%d", last_status()); break;
+		case computed::argc:
+			length = std::snprintf(text, room, "%zu", positional_count());
+			break;
+		case computed::oldpwd: return lookup("PWD", value);
+		case computed::epochseconds:
+			length = std::snprintf(text, room, "%lld",
+			                       static_cast<long long>(nanoseconds(CLOCK_REALTIME) / 1'000'000'000));
+			break;
+		case computed::epochrealtime: {
+			const long long us = nanoseconds(CLOCK_REALTIME) / 1000;
+			length = std::snprintf(text, room, "%lld.%06lld", us / 1'000'000, us % 1'000'000);
+			break;
+		}
+	}
+	if (length < 0)
+		return false;
+	value = std::string_view{text, std::min(static_cast<size_t>(length), room - 1)};
+	return true;
+}
+
+// A write to $RANDOM seeds it, one to $SECONDS says what it is now. False when
+// the name is an ordinary variable.
+bool shell_state::assign_computed(std::string_view name, std::string_view value) {
+	const computed what = computed_named(name, current_emulation().shell);
+	if ((what != computed::random && what != computed::seconds) ||
+	    (_computed.unset >> static_cast<unsigned>(what) & 1u) != 0 || _vars.find(name) != nullptr)
+		return false;
+	const tl::small_string text{value};
+	const double number = std::strtod(text.c_str(), nullptr);
+	if (what == computed::random)
+		_computed.random = (static_cast<uint32_t>(static_cast<int64_t>(number)) * 2654435761u) | 1u;
+	else
+		_computed.started = monotonic_nanoseconds() - static_cast<int64_t>(number * 1e9);
+	return true;
 }
 
 std::string_view shell_state::home_directory() const {
@@ -1249,14 +1460,43 @@ arith_value shell_state::read_value(std::string_view name, bool& is_set,
                                     std::string_view& expression) const {
 	std::string_view text;
 	is_set = lookup(name, text);
-	if (!is_set) [[unlikely]] {
-		// Under ksharrays an Array reads as its first element here too (#345).
+	return is_set ? number_of(text, expression) : read_array_value(name, is_set, expression);
+}
+
+// read_value for a name that is no scalar: an Array, or unset.
+arith_value shell_state::read_array_value(std::string_view name, bool& is_set,
+                                          std::string_view& expression) const {
+	std::string_view text;
+	is_set = false;
+	{
+		// Under ksharrays an Array reads as its first element here too (#345),
+		// an associative one as its key 0. In zsh's reading it is its elements,
+		// joined: a number when there is one of them.
 		parameter_value v;
-		if (!_options.on(zsh_opt::opt::ksharrays) || !lookup_value(name, v) || !v.is_array ||
-		    v.elements.count == 0)
+		if (!lookup_value(name, v) || !v.is_array)
 			return {};  // unset is zero, not an error
-		text = v.elements[0];
 		is_set = true;
+		if (_options.on(zsh_opt::opt::ksharrays)) {
+			if (is_hash(name)) {
+				if (!lookup_key(name, "0", text))
+					return {};
+			} else if (v.elements.count == 0) {
+				is_set = false;
+				return {};
+			} else {
+				text = v.elements[0];
+			}
+		} else {
+			_joined_elements.clear();
+			for (uint32_t i = 0; i < v.elements.count; ++i) {
+				if (i != 0)
+					_joined_elements.push_back(' ');
+				_joined_elements.append(v.elements[i]);
+			}
+			text = _joined_elements;
+			if (text.empty())
+				return {};
+		}
 	}
 	return number_of(text, expression);
 }
@@ -1352,7 +1592,7 @@ int64_t shell_state::read_integer(std::string_view name, bool& is_set, bool& pla
 	is_set = lookup(name, text);
 	if (!is_set) [[unlikely]] {
 		std::string_view expression;
-		const arith_value v = read_value(name, is_set, expression);
+		const arith_value v = read_array_value(name, is_set, expression);
 		plain = !v.is_float && expression.empty();
 		return v.is_float ? 0 : v.i;
 	}
@@ -1454,13 +1694,38 @@ arith_value shell_state::read_element(std::string_view name, int64_t index, bool
 	if (!is_set)
 		return {};
 	const int64_t i = zsh_opt::subscript_index(index, _options.on(zsh_opt::opt::ksharrays));
-	if (!v.is_array)
-		return i == 1 ? number_of(v.scalar, expression) : arith_value{};
+	if (!v.is_array) {
+		if (_options.on(zsh_opt::opt::ksharrays))
+			return i == 1 ? number_of(v.scalar, expression) : arith_value{};
+		// A scalar's character, as in `$s[2]`.
+		const auto size = static_cast<int64_t>(v.scalar.size());
+		const int64_t at = i < 0 ? size + 1 + i : i;
+		return at < 1 || at > size ? arith_value{}
+		                           : number_of(v.scalar.substr(static_cast<size_t>(at - 1), 1), expression);
+	}
 	const int64_t count = v.elements.count;
 	const int64_t at = i < 0 ? count + 1 + i : i;
 	if (at < 1 || at > count)
 		return {};
 	return number_of(v.elements[static_cast<uint32_t>(at - 1)], expression);
+}
+
+arith_value shell_state::read_keyed(std::string_view name, std::string_view key,
+                                    std::string_view& expression) const {
+	std::string_view text;
+	return lookup_key(name, key, text) ? number_of(text, expression) : arith_value{};
+}
+
+element_write shell_state::set_keyed(std::string_view name, std::string_view key,
+                                     arith_value& value) {
+	if (is_readonly(name)) {
+		report_readonly({}, name);
+		return element_write::refused;
+	}
+	char text[kArithmeticTextMax];
+	return set_key(name, key, shown_value(value, text, sizeof text), false)
+	           ? element_write::ok
+	           : element_write::bad_subscript;
 }
 
 element_write shell_state::set_element_value(std::string_view name, int64_t index,
@@ -1633,6 +1898,8 @@ bool shell_state::set_variable(std::string_view name, std::string_view value, co
 	// write a script makes - skips the editor's names, OPTIND, PATH, FUNCNEST
 	// and the history settings in a switch on its length.
 	const bool hooked = has_write_hook(name);
+	if (hooked && (name == "RANDOM" || name == "SECONDS") && assign_computed(name, value))
+		return true;
 	// The line being edited (#186): a write is the console's to collect, and
 	// outside a bound function it is refused - which every caller reports
 	// through `report_readonly`, worded by the console's reason.
@@ -1850,6 +2117,10 @@ tl::vector<shell_state::variable_row> shell_state::variables() const {
 bool shell_state::unset(std::string_view name) {
 	if (name.size() == 10) [[unlikely]]
 		unset_statuses(name);
+	if (kComputedNames.may_have(name)) [[unlikely]]
+		if (const computed what = computed_named(name, current_emulation().shell);
+		    what != computed::none)
+			_computed.unset |= 1u << static_cast<unsigned>(what);
 	// POSIX: unsetting a readonly variable is an error. Checked before the OPTIND
 	// hook, so a refused `unset OPTIND` does not restart getopts as a side effect
 	// of failing.
@@ -2639,7 +2910,15 @@ template <bool Whole>
 				                static_cast<uint32_t>(l.value_ends.size())};
 				return true;
 			}
-			return name.size() == 10 && answer_statuses(name, out);
+			if (name.size() == 10)
+				return answer_statuses(name, out);
+			if (name.size() == 1 && name[0] == '!' && like_zsh())
+				out.scalar = "0";  // zsh's, before any job
+			else if (!kComputedNames.may_have(name) || !lookup_computed(name, out.scalar)) [[likely]]
+				return false;
+			out.is_array = false;
+			out.is_hash = false;
+			return true;
 		}
 	}
 	out.is_array = false;
@@ -2854,6 +3133,7 @@ shell_state::saved_value shell_state::save_value(std::string_view name) const {
 	saved.was_set = lookup(name, previous);
 	if (saved.was_set)
 		saved.value.assign(previous);
+	saved.exported = it != nullptr && it->exported;
 	return saved;
 }
 
@@ -2864,6 +3144,10 @@ void shell_state::restore_value(saved_value&& saved) {
 	}
 	if (!saved.was_array) {
 		std::ignore = set(saved.name, saved.value);
+		if (saved.unexport)
+			unmark_exported(saved.name);
+		else if (saved.exported)
+			mark_exported(saved.name);
 		return;
 	}
 	if (saved.was_hash) [[unlikely]] {
@@ -4331,6 +4615,7 @@ bool shell_state::enter_layer(subshell_role role) {
 	f.sticky = _sticky;
 	f.getopts_offset = _getopts_offset;
 	f.optind_writes = _optind_writes;
+	f.computed = _computed;
 	f.optind_one = _optind_one;
 	f.trap_entry_status = _trap_entry_status;
 	f.tty_fd = _tty_fd;
@@ -4446,6 +4731,7 @@ shell_state::layer_exit shell_state::leave_layer() noexcept {
 	// The variables' hooks moved these; the values at the mark are the truth.
 	_getopts_offset = f.getopts_offset;
 	_optind_writes = f.optind_writes;
+	_computed = f.computed;
 	_optind_one = f.optind_one;
 	_trap_entry_status = f.trap_entry_status;
 	_tty_fd = f.tty_fd;
@@ -4704,6 +4990,34 @@ void shell_state::save_command_hash() {
 		return;
 	f.commands_saved = true;
 	_commands.save(f.commands);
+}
+
+[[gnu::cold]] bool shell_state::assign_positional(std::string_view name,
+                                                  std::string_view value, bool append) {
+	const numeric_result parsed = parse_integer(name, numeric_site::positional_parameter_index);
+	if (parsed.status != numeric_parse::ok || parsed.value < 1 || parsed.value > 1000000)
+		return false;
+	const auto index = static_cast<size_t>(parsed.value);
+	const size_t count = positional_count();
+	tl::vector<tl::string> held;
+	held.reserve(index > count ? index : count);
+	for (size_t i = 1; i <= count; ++i) {
+		std::string_view arg;
+		(void)positional_at(i, arg);
+		held.emplace_back(arg);
+	}
+	while (held.size() < index)
+		held.emplace_back();
+	if (append)
+		held[index - 1].append(value);
+	else
+		held[index - 1] = tl::string{value};
+	tl::vector<std::string_view> views;
+	views.reserve(held.size());
+	for (const tl::string& s : held)
+		views.push_back(s.view());
+	set_positional(std::span<const std::string_view>{views.data(), views.size()});
+	return true;
 }
 
 void shell_state::save_positional() {

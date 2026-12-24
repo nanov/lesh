@@ -195,20 +195,14 @@ x=$(print -n 'a\tb'); printf '[%s]\n' "$x"
 --- print redirected
 print -l a b >/dev/null; { print x >&2; } 2>&1 | od -An -c
 
---- an unknown option [divergence: lesh refuses every option with status 2; zsh says `bad option` with status 1]
+--- an unknown option
 print -Q a; echo "st=$?"
-=== expect [stderr]
-st=2
 
---- an unknown option after a known one [divergence: lesh refuses every option with status 2; zsh says `bad option` with status 1]
+--- an unknown option after a known one
 print -lZ a; echo "st=$?"
-=== expect [stderr]
-st=2
 
---- a digit inside a cluster [divergence: lesh refuses every option with status 2; zsh says `bad option: -1` with status 1]
+--- a digit inside a cluster
 print -n1 a; echo "st=$?"
-=== expect [stderr]
-st=2
 
 --- -P expands prompt sequences (#370)
 print -P '%%'; echo "st=$?"

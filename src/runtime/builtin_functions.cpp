@@ -17,9 +17,13 @@
 #include "leshtl/string.h"
 #include "leshtl/vector.h"
 
+#include <climits>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string_view>
+
+#include <unistd.h>
 
 namespace lesh::runtime {
 
@@ -376,17 +380,16 @@ builtin_result typeset_functions(shell_state& state, char** argv) {
 	return {status, control_flow::normal, 1, failure_kind::operational};
 }
 
-// zsh's `whence [-vcwfpamsSx N] name...` and `which` (`whence -c`): what each
-// name runs as, in the command search's order - alias, reserved word,
-// function, builtin, file - the first answer only unless `-a`.
+// zsh's `whence [-vcwfpamsSx N] name...`, `which` (`whence -c`), `where`
+// (`whence -ca`), `type` (`whence -v`) and `command -v`: what each name runs
+// as, in the command search's order - alias, reserved word, function, builtin,
+// file - the first answer only unless `-a`.
 builtin_result builtin_whence(shell_state& state, char** argv) {
 	const std::string_view who{argv[0]};
-	char mode = who == "which" ? 'c' : '\0';  // v, c or w; '\0' plain
-	bool bodies = false;  // -f
-	bool path_only = false;  // -p
-	bool all = false;
+	whence_options o;
+	o.mode = who == "which" || who == "where" ? 'c' : who == "type" ? 'v' : '\0';
+	o.all = who == "where";
 	bool match = false;
-	uint32_t indent_spaces = 0;
 	size_t i = 1;
 	for (; argv[i] != nullptr; ++i) {
 		const std::string_view word{argv[i]};
@@ -398,17 +401,17 @@ builtin_result builtin_whence(shell_state& state, char** argv) {
 			break;
 		for (size_t k = 1; k < word.size(); ++k) {
 			switch (const char c = word[k]) {
-				case 'v': case 'c': case 'w': mode = c; break;
-				case 'f': bodies = true; break;
-				case 'p': path_only = true; break;
-				case 'a': all = true; break;
+				case 'v': case 'c': case 'w': o.mode = c; break;
+				case 'f': o.bodies = true; break;
+				case 'p': o.path_only = true; break;
+				case 'a': o.all = true; break;
 				case 'm': match = true; break;
-				case 's': case 'S': break;
+				case 's': case 'S': o.links = c; break;
 				case 'x': {
 					std::string_view count = word.substr(k + 1);
 					if (count.empty() && argv[i + 1] != nullptr)
 						count = argv[++i];
-					if (!parse_count(count, indent_spaces)) {
+					if (!parse_count(count, o.indent_spaces)) {
 						complain(state, who, "-x: %.*s: invalid indent", count);
 						return {1};
 					}
@@ -423,6 +426,62 @@ builtin_result builtin_whence(shell_state& state, char** argv) {
 			}
 		}
 	}
+	if (!match)
+		return whence_names(state, o, argv + i);
+	int status = 0;
+	for (char** at = argv + i; *at != nullptr; ++at) {
+		bool any = false;
+		for (const std::string_view name : state.function_names())
+			if (pattern_match(*at, name)) {
+				any = true;
+				tl::string one{name};
+				char* const names[] = {one.data(), nullptr};
+				(void)whence_names(state, o, names);
+			}
+		if (!any)
+			status = 1;
+	}
+	return {status, control_flow::normal, 1, failure_kind::operational};
+}
+
+namespace {
+
+// zsh's `-s` and `-S`: ` -> ` and the file behind the links, or every link on
+// the way to it. An absolute path only, as zsh's.
+void put_links(output_sink& out, const char* path, char links) {
+	if (path[0] != '/')
+		return;
+	char now[PATH_MAX];
+	if (links == 's') {
+		if (::realpath(path, now) != nullptr) {
+			out.put(" -> ");
+			out.put(now);
+		}
+		return;
+	}
+	tl::string at{path};
+	// A bound, not a cycle check: the file was found, so its links end.
+	for (int step = 0; step < 64; ++step) {
+		const ssize_t n = ::readlink(at.c_str(), now, sizeof now);
+		if (n <= 0)
+			return;
+		const std::string_view target{now, static_cast<size_t>(n)};
+		if (target[0] == '/')
+			at.clear();
+		else
+			at.resize(at.view().rfind('/') + 1);
+		at.append(target);
+		out.put(" -> ");
+		out.put(at.view());
+	}
+}
+
+} // namespace
+
+builtin_result whence_names(shell_state& state, const whence_options& o, char* const* names) {
+	if (names[0] == nullptr)
+		return {1, control_flow::normal, 1, failure_kind::operational};
+	const char mode = o.mode;
 	output_sink out{state.captured_output()};
 	const auto line = [&](std::string_view name, std::string_view middle, std::string_view rest) {
 		out.put(name);
@@ -433,34 +492,53 @@ builtin_result builtin_whence(shell_state& state, char** argv) {
 	// One name: every answer it has (or the first), status 0 when any.
 	const auto answer = [&](std::string_view name) -> bool {
 		bool found = false;
-		if (!path_only) {
+		if (!o.path_only) {
 			if (std::string_view value; state.find_alias(name, value)) {
 				found = true;
-				if (mode == 'v') line(name, " is an alias for ", value);
-				else if (mode == 'c') line(name, ": aliased to ", value);
-				else if (mode == 'w') line(name, ": alias", {});
-				else line(value, {}, {});
+				const bool global = state.alias_is_global(name);
+				if (mode == 'v')
+					line(name, global ? " is a global alias for " : " is an alias for ", value);
+				else if (mode == 'c')
+					line(name, global ? ": globally aliased to " : ": aliased to ", value);
+				else if (mode == 'w')
+					line(name, global ? ": global alias" : ": alias", {});
+				else if (mode == 'd') {
+					// A line that defines it again, for `command -v`.
+					out.put(global ? "alias -g " : "alias ");
+					put_zsh_quoted(out, name);
+					out.put('=');
+					put_zsh_quoted(out, value);
+					out.put('\n');
+				} else
+					line(value, {}, {});
 			}
-			if ((!found || all) && syntax::is_reserved_word(name)) {
+			if ((!found || o.all) && syntax::is_reserved_word(name)) {
 				found = true;
 				if (mode == 'v') line(name, " is a reserved word", {});
 				else if (mode == 'c') line(name, ": shell reserved word", {});
 				else if (mode == 'w') line(name, ": reserved", {});
 				else line(name, {}, {});
 			}
-			if (!found || all) {
+			if (!found || o.all) {
 				if (const shell_state::function_definition* def = state.lookup_function(name)) {
 					found = true;
-					if (mode == 'v')
-						line(name, (def->flags & shell_state::function_undefined) != 0
-						               ? " is an autoload shell function"
-						               : " is a shell function", {});
-					else if (mode == 'w') line(name, ": function", {});
-					else if (mode == 'c' || bodies) put_definition(out, name, *def, indent_spaces);
-					else line(name, {}, {});
+					if (mode == 'w')
+						line(name, ": function", {});
+					else if (mode == 'c' || o.bodies)
+						put_definition(out, name, *def, o.indent_spaces);
+					else if (mode == 'v') {
+						if ((def->flags & shell_state::function_undefined) != 0) {
+							line(name, " is an autoload shell function", {});
+						} else {
+							const std::string_view file = state.function_file(*def);
+							line(name, file.empty() ? " is a shell function"
+							                        : " is a shell function from ", file);
+						}
+					} else
+						line(name, {}, {});
 				}
 			}
-			if ((!found || all) && classify_builtin(state, name) != builtin_kind::none) {
+			if ((!found || o.all) && classify_builtin(state, name) != builtin_kind::none) {
 				found = true;
 				if (mode == 'v') line(name, " is a shell builtin", {});
 				else if (mode == 'c') line(name, ": shell built-in command", {});
@@ -468,22 +546,33 @@ builtin_result builtin_whence(shell_state& state, char** argv) {
 				else line(name, {}, {});
 			}
 		}
-		if (!found || all || path_only) {
+		if ((!found || o.all) && !name.empty()) {
 			const auto say = [&](const char* path) {
 				found = true;
-				if (mode == 'v') line(name, " is ", path);
-				else if (mode == 'w') line(name, ": command", {});
-				else line(path, {}, {});
+				if (mode == 'w') {
+					line(name, ": command", {});
+					return;
+				}
+				if (mode == 'v') {
+					out.put(name);
+					out.put(" is ");
+					put_zsh_quoted(out, path);
+				} else {
+					out.put(path);
+				}
+				if (o.links != '\0')
+					put_links(out, path, o.links);
+				out.put('\n');
 			};
 			if (name.find('/') != std::string_view::npos) {
 				const tl::nul_terminated given{name};
 				if (is_executable_file(given.c_str()))
 					say(given.c_str());
 			} else {
-				const std::string_view path = state.search_path();
+				const std::string_view path = o.path.data() != nullptr ? o.path : state.search_path();
 				for_each_on_path(name, path, [&](const char* hit) {
 					say(hit);
-					return all;
+					return o.all;
 				});
 			}
 		}
@@ -494,21 +583,9 @@ builtin_result builtin_whence(shell_state& state, char** argv) {
 		return found;
 	};
 	int status = 0;
-	for (char** at = argv + i; *at != nullptr; ++at) {
-		if (match) {
-			bool any = false;
-			for (const std::string_view name : state.function_names())
-				if (pattern_match(*at, name)) {
-					any = true;
-					answer(name);
-				}
-			if (!any)
-				status = 1;
-			continue;
-		}
+	for (char* const* at = names; *at != nullptr; ++at)
 		if (!answer(*at))
 			status = 1;
-	}
 	return {status, control_flow::normal, 1, failure_kind::operational};
 }
 

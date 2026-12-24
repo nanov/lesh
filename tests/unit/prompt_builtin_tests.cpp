@@ -328,8 +328,8 @@ TEST(PromptBuiltin, TheUsageErrorsAndTheStatusTheyShare) {
 	// An option that does not exist is a usage error and not an operand, which is
 	// what `lesh::args` gives every builtin in the tree for free (#155/#148).
 	const prompt_run unknown = run_prompt({"prompt", "-Z"});
-	EXPECT_EQ(unknown.status, 2);
-	EXPECT_NE(unknown.output.find("Illegal option -Z"), std::string::npos);
+	EXPECT_EQ(unknown.status, 1);  // zsh's, the lesh preset's
+	EXPECT_NE(unknown.output.find("bad option: -Z"), std::string::npos);
 
 	// NOT ONE OF THEM REACHED THE CONSOLE. The command line is read before the
 	// console is asked for, so a malformed one is malformed in every shell rather

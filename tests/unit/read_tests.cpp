@@ -148,6 +148,7 @@ TEST_F(ReadTest, SplitsOnIfsWithTheLastVariableTakingTheRemainder) {
 }
 
 TEST_F(ReadTest, ADelimiterThatRunsToTheEndOfTheLineYieldsNoEmptyField) {
+	state.install_emulation({emulation::sh, true});  // POSIX's answer
 	// read-p.tst's "exact number of fields with non-whitespace IFS". Three fields
 	// and three variables, so the third takes its own field - NOT the remainder of
 	// the line with the trailing ` -` still on it. The distinction is the whole
@@ -177,6 +178,7 @@ TEST_F(ReadTest, ADelimiterThatRunsToTheEndOfTheLineYieldsNoEmptyField) {
 }
 
 TEST_F(ReadTest, ABackslashPreventsFieldSplittingUnlessRawModeIsAsked) {
+	state.install_emulation({emulation::sh, true});  // POSIX's answer
 	// Why the resolved line carries a flag per character. Resolving the escapes and
 	// splitting the result afterwards would split `A\ A` into two fields, because by
 	// then the space is indistinguishable from one the input supplied.
@@ -241,6 +243,7 @@ TEST_F(ReadTest, DelimiterOptionReplacesTheNewline) {
 }
 
 TEST_F(ReadTest, AnUnknownOptionIsAnErrorRatherThanAVariableName) {
+	state.install_emulation({emulation::sh, true});  // POSIX's answer
 	feed("A\n");
 	EXPECT_EQ(run("read -Z a 2>/dev/null"), 2);
 	EXPECT_EQ(value_of("a"), "<unset>") << "nothing ran, so nothing was assigned";
@@ -248,6 +251,7 @@ TEST_F(ReadTest, AnUnknownOptionIsAnErrorRatherThanAVariableName) {
 }
 
 TEST_F(ReadTest, ANameTheShellCouldNeverAssignIsRefused) {
+	state.install_emulation({emulation::sh, true});  // POSIX's answer
 	// dash reads the LINE first and fails on the operand afterwards, assigning the
 	// names ahead of the bad one: `printf 'A\nB\n' | { read 1bad; read x; }` leaves
 	// x as B, so the check cannot move ahead of the read.
@@ -263,7 +267,7 @@ TEST_F(ReadTest, WithNoOperandsTheLineGoesToREPLY) {
 	// is common, and the alternative is refusing a line the shell has already read.
 	feed("hello  there \n");
 	EXPECT_EQ(run("read"), 0);
-	EXPECT_EQ(value_of("REPLY"), "hello  there ") << "unsplit and unstripped";
+	EXPECT_EQ(value_of("REPLY"), "hello  there") << "unsplit; zsh strips the ends";
 }
 
 TEST_F(ReadTest, AReadonlyTargetFailsWithoutAssigning) {
@@ -296,6 +300,7 @@ TEST_F(ReadTest, AnAssignmentPrefixIsVisibleToTheBuiltinAndDoesNotOutliveIt) {
 
 	// A SPECIAL builtin's prefix persists, which is the distinction the branch is
 	// there to make.
+	state.install_emulation({emulation::sh, true});
 	EXPECT_EQ(run("keep=1 export other"), 0);
 	EXPECT_EQ(value_of("keep"), "1");
 }

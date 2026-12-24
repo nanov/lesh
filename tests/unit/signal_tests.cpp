@@ -5,8 +5,10 @@
 #include <gtest/gtest.h>
 
 #include <cerrno>
+#include <cstring>
 #include <string>
 #include <sys/wait.h>
+#include <termios.h>
 #if defined(__APPLE__)
 #include <util.h>
 #else
@@ -1261,4 +1263,49 @@ TEST(KeyboardRelay, ASubshellPassesAKeyOnAndDiesOfAnyOther) {
 	int status = 0;
 	ASSERT_EQ(::waitpid(stage.shell, &status, 0), stage.shell);
 	EXPECT_TRUE(WIFSIGNALED(status) && WTERMSIG(status) == SIGINT) << status;
+}
+
+// --- `read -s` (#466) ----------------------------------------------------------
+
+// A signal at its default action ends a script inside `read -s`: the terminal
+// must echo again. The terminal outlives the script, as a login shell's does.
+TEST(ReadSilent, ASignalThatEndsTheShellPutsTheEchoBack) {
+	for (const char* const script : {"read -s x", "v=$(read -s x)"})
+		for (const int signo : {SIGINT, SIGTERM, SIGHUP}) {
+			SCOPED_TRACE(std::string{script} + " " + strsignal(signo));
+			const relay_stage stage{[script](int say, int go) {
+				const pid_t pid = ::fork();
+				if (pid == 0) {
+					// An earlier test's interactive shell may have left one ignored.
+					for (const int one : {SIGINT, SIGTERM, SIGHUP})
+						::signal(one, SIG_DFL);
+					::execl(LESH_BINARY, "lesh", "-c", script, static_cast<char*>(nullptr));
+					::_exit(121);
+				}
+				for (const int one : {SIGINT, SIGHUP})
+					::signal(one, SIG_IGN);
+				(void)!::write(say, &pid, sizeof pid);
+				int status = 0;
+				::waitpid(pid, &status, 0);
+				tell(say, WIFSIGNALED(status) ? static_cast<char>(WTERMSIG(status)) : 'x');
+				await_step(go);
+			}};
+			pid_t pid = 0;
+			ASSERT_EQ(::read(stage.say, &pid, sizeof pid), static_cast<ssize_t>(sizeof pid));
+			const auto echoes = [&] {
+				struct termios now {};
+				return ::tcgetattr(stage.terminal, &now) == 0 && (now.c_lflag & ECHO) != 0;
+			};
+			int polls = 0;
+			for (; echoes() && polls < 6000; ++polls)
+				::usleep(10000);
+			ASSERT_LT(polls, 6000) << "read -s never turned the echo off";
+			if (signo == SIGINT)
+				stage.type('\x03');
+			else
+				ASSERT_EQ(::kill(pid, signo), 0);
+			EXPECT_EQ(stage.heard(), static_cast<char>(signo));
+			EXPECT_TRUE(echoes());
+			stage.step();
+		}
 }

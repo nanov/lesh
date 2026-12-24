@@ -30,3 +30,6 @@ fpath=(/nonexistent); autoload nope; nope 2>/dev/null; echo $?
 --- the loaded body sees the caller's arguments and returns its status
 d=$(mktemp -d); print 'echo $#; return 3' >$d/r; fpath=($d); autoload r; r a b c; echo $?
 rm -r $d
+
+--- $LINENO in a loaded function counts the file's lines
+mkdir d.$$; print -l 'echo a $LINENO' '' 'echo b $LINENO' > d.$$/lf; fpath=($PWD/d.$$); autoload lf; lf; rm -r d.$$

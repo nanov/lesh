@@ -192,6 +192,8 @@ builtin_result umask(shell_state& state, char** argv) {
 	if (parsed.err)
 		return {report_option_error("umask", parsed.err)};
 	const char* operand = *parsed.rest;
+	if (zsh_refuses_count(state, "umask", parsed.rest, 0, 1)) [[unlikely]]
+		return kZshRefused;
 	if (operand == nullptr) {
 		const mode_t mask = current_mask();
 		if (parsed.opts.reusable)
@@ -209,7 +211,7 @@ builtin_result umask(shell_state& state, char** argv) {
 	if (!text.empty() && text[0] >= '0' && text[0] <= '9') {
 		const digit_run run = scan_digits(
 			text, 8, numeric_limit(policy_for(numeric_site::umask_octal), false));
-		if (run.consumed != text.size() || run.overflowed) {
+		if (run.consumed != text.size() || (run.overflowed && !state.like_zsh())) {
 			// bash's wording and status; dash says `Illegal number` and answers 2.
 			report("umask: %s: octal number out of range", operand);
 			return {1, control_flow::normal, 1, failure_kind::operational};
@@ -522,7 +524,19 @@ namespace utility {
 // builtin touches no file at all unless `-a` or `-P` asks for files too; a
 // hashed name is answered from the table; only an unhashed file searches, and
 // it stops at the first match unless `-a`.
+//
+// UNDER ZSH `type` IS `whence -v`, wording and all, and a name that is not
+// found is an answer on standard output. bash's -t and -P, which zsh has not,
+// keep bash's form there.
 builtin_result type(shell_state& state, char** argv) {
+	if (state.like_zsh()) {
+		bool bash_form = false;
+		for (char** at = argv + 1; *at != nullptr && (*at)[0] == '-' && (*at)[1] != '-'; ++at)
+			for (const char* letter = *at; *letter != '\0'; ++letter)
+				bash_form |= *letter == 't' || *letter == 'P';
+		if (!bash_form)
+			return builtin_whence(state, argv);
+	}
 	const auto parsed = args::parse(kType, argv);
 	if (parsed.err)
 		return {report_option_error("type", parsed.err)};
@@ -655,6 +669,8 @@ builtin_result hash(shell_state& state, char** argv) {
 		state.note_command_hash_write();
 	command_hash& table = state.commands();
 
+	if (o.reset && *names != nullptr && zsh_refuses_count(state, "hash", names, 0, 0))
+		return kZshRefused;
 	if (o.reset)
 		table.clear();
 
@@ -682,7 +698,8 @@ builtin_result hash(shell_state& state, char** argv) {
 		std::sort(rows.begin(), rows.end(),
 		          [](const row& a, const row& b) { return a.name < b.name; });
 		if (rows.empty()) {
-			std::printf("hash: hash table empty\n");
+			if (!state.like_zsh())
+				std::printf("hash: hash table empty\n");
 			return {0};
 		}
 		if (!o.reusable)

@@ -469,6 +469,7 @@ TEST_F(ExecutorTest, ExecInAPipelineStageReplacesOnlyThatStage) {
 // LeshniciUtilities cases, and these pin the seam itself.
 
 TEST_F(ExecutorTest, APrefixAssignmentReachesABuiltinInAPipelineStage) {
+	state.install_emulation({emulation::sh, true});  // POSIX's answer
 	// `cd` is a core REGULAR builtin whose OUTPUT depends on a variable read at
 	// run time: resolving through a non-empty CDPATH entry prints the directory
 	// it landed in, which is what makes the prefix observable from inside the
@@ -1157,6 +1158,7 @@ TEST_F(ExecutorTest, ACommandSubstitutionInAPrefixReachesTheCommand) {
 }
 
 TEST_F(ExecutorTest, APrefixOnEvalAndDotIsVisibleAndPersists) {
+	state.install_emulation({emulation::sh, true});  // POSIX's answer
 	// try_run_executor_builtin was handed the assignments and passed them on to
 	// `exec` alone, so neither `eval` nor `.` could see its own prefix.
 	EXPECT_EQ(capture("x=1 eval 'echo \"in=[$x]\"'"), "in=[1]\n");
@@ -1874,6 +1876,7 @@ TEST_F(ExecutorTest, ARedefinitionReplacesTheBody) {
 }
 
 TEST_F(ExecutorTest, UnsetMinusFRemovesTheFunctionFromShellState) {
+	state.install_emulation({emulation::sh, true});  // POSIX's answer
 	EXPECT_EQ(run("f() { echo hi; }"), 0);
 	ASSERT_TRUE(state.has_function("f"));
 	EXPECT_EQ(run("unset -f f"), 0);
@@ -1955,6 +1958,7 @@ TEST_F(ExecutorTest, AnAliasInABodyIsTheOneInForceWhenItWasDefined) {
 }
 
 TEST_F(ExecutorTest, LinenoInsideAFunctionCountsTheLinesItWasWrittenOn) {
+	state.install_emulation({emulation::sh, true});  // POSIX's answer
 	EXPECT_EQ(run("\n\nf() {\n  echo $LINENO\n}\n"), 0);
 	EXPECT_EQ(run("x=$(printf %s padding)"), 0);
 	EXPECT_EQ(capture("f"), "4\n");
@@ -1988,7 +1992,7 @@ TEST_F(ExecutorTest, AFunctionThatReplacesItselfFinishesTheOldBody) {
 	EXPECT_EQ(capture("f() { f() { echo second; }; x=$(printf %s padding); echo first; }; f; f"),
 	          "first\nsecond\n");
 	EXPECT_EQ(capture("g() { unset -f g; x=$(printf %s padding); echo gone $LINENO; }; g; echo $LINENO"),
-	          "gone 1\n1\n");
+	          "gone 0\n1\n");  // zsh counts from the definition
 	EXPECT_EQ(run("unset -f f"), 0);
 	EXPECT_EQ(lesh::syntax::owned_subtree::live(), before);
 }
@@ -2014,6 +2018,7 @@ TEST_F(ExecutorTest, CommandsThatDefineNothingRetainNothing) {
 }
 
 TEST_F(ExecutorTest, UnsetRejectsAnUnknownOptionInsteadOfSelectingTheFunctionTable) {
+	state.install_emulation({emulation::sh, true});  // POSIX's answer
 	// #150, and the reason #148 exists. `unset` used to read its command line TWICE
 	// by two different rules: `unset_selects_functions` asked whether the word
 	// CONTAINED an `f` - a substring search that had never heard of `-q` - and the
@@ -2049,6 +2054,7 @@ TEST_F(ExecutorTest, UnsetsTwoLettersAreOneFieldSoTheLastOneWins) {
 // --- break and continue outside a loop ---------------------------------------
 
 TEST_F(ExecutorTest, ABreakWithNoEnclosingLoopDoesNothing) {
+	state.install_emulation({emulation::sh, true});  // POSIX's answer
 	// POSIX leaves it unspecified and dash makes it a silent no-op. lesh unwound,
 	// which was invisible at the top level - `break; echo x` printed x either way -
 	// and visible one construct in: `{ break; echo x; }` printed NOTHING, because
@@ -2061,6 +2067,7 @@ TEST_F(ExecutorTest, ABreakWithNoEnclosingLoopDoesNothing) {
 	// The operand is still checked: `break 0` is an error whether or not there is
 	// a loop to break, which is the rule the previous fix in this area established.
 	// zsh's error abort is 1 (A07control); dash's error is 2.
+	state.install_emulation({emulation::lesh, true});
 	EXPECT_EQ(run("break 0 2>/dev/null"), 1);
 	state.install_emulation({emulation::sh, true});
 	EXPECT_EQ(run("break 0 2>/dev/null"), 2);
@@ -2108,6 +2115,7 @@ TEST_F(ExecutorTest, BreakStopsAtTheOutermostLoopRatherThanEscapingIt) {
 }
 
 TEST_F(ExecutorTest, DotAndEvalAreTransparentToBreak) {
+	state.install_emulation({emulation::sh, true});  // POSIX's answer
 	// dash keeps the count across both: a break in a dot script breaks the
 	// CALLER's loop, and so does one inside an eval (break-p.tst's 'breaking out
 	// of eval'). Only a function call is a boundary.
@@ -2675,6 +2683,7 @@ TEST_F(ExecutorTest, AReturnStatusThatFitsIsPassedThroughUnchanged) {
 }
 
 TEST_F(ExecutorTest, WaitRefusesAPidOperandThatIsNotANumber) {
+	state.install_emulation({emulation::sh, true});  // POSIX's answer
 	// waitpid(0, ...) is ANY CHILD IN THE PROCESS GROUP, so this was never a
 	// missing diagnostic - it was the wrong system call, made with an argument the
 	// script did not write. #45 found the identical shape in `kill` and fixed only

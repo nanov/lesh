@@ -768,7 +768,7 @@ TEST_F(SubshellLayerEquivalence, MathFunctionsAndTheirEffectsStayInside) {
 	              "functions -M; x=$(functions +M f); echo $((f())) $y\n"
 	              "functions +M f; x=$(functions -M f; echo $((f()))); echo $x $y; functions -M\n")
 	              .out,
-	          "1 1\n1 1\n9 1\n1 1\n1 1\n1\n2 1\np r 1\nscript.sh:1: unknown function: f\n"
+	          "1 1\n1 1\n9 1\n1 1\n1 1\n1\n2 1\np r 1\nscript.sh:9: unknown function: f\n"
 	          "functions -M g\nfunctions -M f\n1 2\n2 2\n");
 }
 
@@ -1540,7 +1540,7 @@ TEST_F(SubshellLayerLane, BuiltinsWritingARealStandardOutputStayInAPlainLayer) {
 }
 
 TEST_F(SubshellLayerLane, InsideACaptureTheyStillFork) {
-	for (const char* body : {"type cd", "command -v cd", "trap", "set", "set -o", "export -p",
+	for (const char* body : {"trap", "set", "set -o", "export -p",
 	                         "alias", "umask", "ulimit -n", "kill -l", "test -t 1",
 	                         "print -c a b", "read -e v <<< w"}) {
 		// A `$( )` of its own, and one inside a `( )`: the innermost layer is
@@ -1555,8 +1555,12 @@ TEST_F(SubshellLayerLane, InsideACaptureTheyStillFork) {
 		EXPECT_EQ(forked, 1u) << nested;
 	}
 	// A `( )` inside the `$( )` is the capture's too.
-	(void)layered("x=$( (type cd) )");
+	(void)layered("x=$( (umask 022; umask) )");
 	EXPECT_EQ(forked, 1u);
+	EXPECT_EQ(value_of("x"), "0022");
+	// type and command -v write through the sink.
+	(void)layered("x=$( (type cd) )");
+	EXPECT_EQ(forked, 0u);
 	EXPECT_EQ(value_of("x"), "cd is a shell builtin");
 	// fd 1 sent elsewhere around a group inside the capture stands the sink
 	// aside before the builtin is asked: fd 1 is real again, nothing forks.

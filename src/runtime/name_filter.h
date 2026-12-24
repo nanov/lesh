@@ -1,0 +1,30 @@
+// A filter in front of a small set of names: most names asked about are in none
+// of them, and a length and a first letter say so in one load and one test.
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <string_view>
+
+namespace lesh::runtime {
+
+class name_filter {
+public:
+	constexpr void add(std::string_view name) noexcept {
+		_letters[name.size()] |= bit(name[0]);
+	}
+	// False: `name` is none of them. True: it may be one.
+	[[nodiscard]] constexpr bool may_have(std::string_view name) const noexcept {
+		const std::uint32_t letters = name.size() < _letters.size() ? _letters[name.size()] : 0;
+		return letters != 0 && (letters & bit(name[0])) != 0;
+	}
+
+private:
+	static constexpr std::uint32_t bit(char c) noexcept {
+		return std::uint32_t{1} << (static_cast<unsigned char>(c) & 31u);
+	}
+	std::array<std::uint32_t, 16> _letters{};
+};
+
+} // namespace lesh::runtime
