@@ -135,7 +135,8 @@ public:
 	// handler's `sig_atomic_t` and the trap table, neither of which a running
 	// command can be half-way through writing on this one thread.
 	[[nodiscard]] bool interrupt_abandons_command() const override {
-		return _state->signals().pending(SIGINT) && _state->signals().interrupts_command(SIGINT);
+		return runtime::hung_up() ||
+		       (_state->signals().pending(SIGINT) && _state->signals().interrupts_command(SIGINT));
 	}
 
 	// The enumeration read (#139, spec 6.9). Copies, because the answer is about

@@ -107,8 +107,28 @@ void note_shell_started() noexcept;
 // One word of a `set -x` line, quoted as zsh's and bash's xtrace quote it.
 void put_trace_word(tl::string& out, std::string_view word);
 
+// Whether this child has not ended. Reaps nothing.
+[[nodiscard]] bool still_running(pid_t pid) noexcept;
+
 class tree_walking_executor final : public executor, private shell_state::hook_runner {
 public:
+	// THE WAY OUT OF A SESSION WITH JOBS (#460), for the session to decide on.
+	[[nodiscard]] bool has_jobs() const noexcept { return !_background.empty(); }
+	// Whether it was the `exit` builtin that asked, rather than errexit.
+	[[nodiscard]] bool exit_called() const noexcept { return _exit_called; }
+	// Whether a command ran since begin_line: an empty line and a line with a
+	// syntax error leave the warning standing.
+	void begin_line() noexcept { _ran_command = _exit_called = false; }
+	[[nodiscard]] bool ran_command() const noexcept { return _ran_command; }
+	// The shell warned instead of leaving.
+	void take_back_exit() noexcept {
+		_exit_requested = _exit_called = false;
+		_state.set_last_status(0);
+	}
+	// SIGHUP to every job that still runs; how many got it.
+	std::size_t hang_up_jobs() noexcept;
+	[[nodiscard]] std::size_t live_jobs() const override;
+
 	// Installs itself as the state's hook runner (#368) for as long as it
 	// lives, and puts back the one it displaced.
 	tree_walking_executor(tl::buffer_pool& pool, shell_state& state) noexcept
@@ -616,7 +636,6 @@ private:
 	                                std::span<const tl::small_string> args) override;
 	// PROMPT_SUBST and %j (#370), for `runtime/prompt_escapes.cpp`.
 	bool substitute_prompt(std::string_view text, lesh::tl::string& out) override;
-	[[nodiscard]] std::size_t live_jobs() const override;
 	void background_pids(tl::vector<pid_t>& out) const override;
 	// One hook function by name, through `eval`'s door with every word quoted.
 	int call_hook_function(std::string_view name, std::span<const std::string_view> args);
@@ -682,6 +701,9 @@ private:
 	[[gnu::noinline]] int run_coproc(const syntax::tree& t, syntax::node_index n);
 	// zsh's `&|` and `&!`: the job just started is nobody's to wait for.
 	void disown_last_job(pid_t pid, bool pipeline);
+	// The builtin: the last job, or the one a pid names (#460).
+	[[gnu::noinline]] int run_disown(char* const* argv);
+	bool disown_job_of(pid_t pid);
 	void reap_disowned() noexcept;
 	// The `2>&1` a `|&` gives the command before it.
 	bool join_stderr_to_pipe(tl::arena_array<saved_fd>* restore, redirect_walk& walk);
@@ -1283,12 +1305,28 @@ private:
 	// site's - `WUNTRACED` is a property of a wait that Ctrl-Z can reach, and only
 	// two of the seven are.
 	pid_t reap(pid_t pid, int flags, int* status) noexcept {
-		return _state.cooperation().wait_child(pid, flags, status);
+		for (;;) {
+			// A hang-up that came before the wait interrupts nothing.
+			const bool leaving = hung_up() && (flags & WNOHANG) == 0;
+			const pid_t got =
+				_state.cooperation().wait_child(pid, leaving ? flags | WNOHANG : flags, status);
+			if (got > 0 || (got == 0 && !leaving)) [[likely]]
+				return got;
+			if (hung_up()) {
+				errno = got == 0 ? EINTR : errno;
+				return abandon_child(-1, pid, status);
+			}
+			if (errno != EINTR || !signal_window_open())
+				return got;
+		}
 	}
+	// The wait a hang-up ended (#460): the child is told, and is not waited for.
+	pid_t abandon_child(pid_t got, pid_t pid, int* status) noexcept;
 	// After a capture's reap, under a CHLD trap: the child's SIGCHLD, before the
 	// next command boundary looks for it (#445). See await_sigchld.
 	void await_reaped_sigchld() const noexcept {
-		if (_state.traps_sigchld()) [[unlikely]]
+		// Not for one a hang-up left running (abandon_child).
+		if (_state.traps_sigchld() && !hung_up()) [[unlikely]]
 			await_sigchld();
 	}
 	// `wait`'s reap, which a trapped signal interrupts. See the definition.
@@ -1695,6 +1733,7 @@ private:
 	// Set with `_exit_requested` by the `exit` builtin itself, so an always
 	// block can tell an exit from an error (run_try_always).
 	bool _exit_called = false;
+	bool _ran_command = false;
 	// The status an `exit` or errexit inside a math function (#444) leaves
 	// with, or -1. The command whose word made the call fails after it, and
 	// that failure must not replace the status nor become an abort an `eval`

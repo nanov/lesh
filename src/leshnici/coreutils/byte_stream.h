@@ -80,15 +80,17 @@ inline void answer_stray_sigpipe() noexcept {
 // bytes from whatever runs next.
 //
 // Every read is where a stray SIGPIPE is answered, so a utility streaming a slow
-// pipe for hours still dies of `kill -PIPE` at its next block.
+// pipe for hours still dies of `kill -PIPE` at its next block. A hang-up is the
+// end of the input: the session is leaving (#460).
 [[nodiscard]] inline ssize_t read_some(int fd, char* into, std::size_t size) noexcept {
-	for (;;) {
+	while (!runtime::hung_up()) {
 		const ssize_t got = ::read(fd, into, size);
 		answer_stray_sigpipe();
 		if (got < 0 && errno == EINTR)
 			continue;
 		return got;
 	}
+	return 0;
 }
 
 // A WRITE TO STANDARD OUTPUT THAT FAILED. EPIPE is the reader gone, and is the

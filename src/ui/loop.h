@@ -195,19 +195,13 @@ public:
 	// EACH ONE ONLY WHERE THE KERNEL SAYS IT IS OURS TO TAKE - see `reassert`,
 	// whose rules `install` is the first application of, not a special case.
 	//
-	// SIGHUP IS NOT IN THAT LIST AND THAT IS THE DECISION (#142). The editor's
-	// hangup is the TTY's, not the signal's: `drain_tty` turns a POLLHUP on the
-	// input fd into `signal_event{SIGHUP}` plus `_exiting`, which is the path
-	// that actually fires when a terminal goes away. A real SIGHUP is left to
-	// the shell's own disposition, so `trap 'cmd' HUP` fires at the next command
-	// boundary exactly as it always did, `trap - HUP` kills the shell as POSIX
-	// says, and `nohup`'s SIG_IGN is respected by construction rather than by a
-	// conditional. THE RESIDUAL, written down rather than discovered later:
-	// death by a SIG_DFL SIGHUP skips the termios restore, because nothing of
-	// ours runs on that path. On a real hangup the terminal is already gone and
-	// restoring it means nothing; if it is ever wanted for a synthetic
-	// `kill -HUP`, `install_fatal_restore_handlers` (tty.h) is where it goes,
-	// alongside the other default-fatal signals it already covers.
+	// SIGHUP ONLY WHERE THE SHELL RECORDS IT (#460), chained like the others.
+	// The session has the runtime record one it neither traps nor ignores
+	// (signal_state::set_catches_hangup); the hub adds the wake, and the loop
+	// leaves. A user's `trap 'cmd' HUP` is not taken and fires at the next
+	// command boundary, and `nohup`'s SIG_IGN stands. A terminal that goes away
+	// is also the TTY's to say: `drain_tty` turns its end into
+	// `signal_event{SIGHUP}` plus `_exiting`.
 	//
 	// Answers false if any `sigaction` failed. `uninstall()` puts back exactly
 	// what was saved, which is what lets a test install and restore without

@@ -879,9 +879,10 @@ TEST(SignalWindow, TheCommandsOwnGroupSignalIsTheBodysAndTheShells) {
 	}
 }
 
-TEST(SignalWindow, AnOutsidersSignalBeforeTheCommandsExitIsTheShells) {
-	// #445 C: sent, and before the shell takes it the command exits normally,
-	// writing the sender over. The trap is not lost.
+TEST(SignalWindow, ASignalTheCommandsExitWroteOverIsBoths) {
+	// #445 C, #463: sent, and before the shell takes it the command exits
+	// normally, writing the sender over. The shell's is not lost, and the body
+	// ends, as it must if the command sent it.
 	const signal_state table;
 	const counted term{SIGTERM};
 	spawn_signal_window window{bit(SIGTERM)};
@@ -892,11 +893,41 @@ TEST(SignalWindow, AnOutsidersSignalBeforeTheCommandsExitIsTheShells) {
 		::_exit(0);
 	reap(child);
 	hold.release();
-	EXPECT_EQ(window.close(&child, 1, table), 0);
+	EXPECT_EQ(window.close(&child, 1, table), SIGTERM);
 	EXPECT_EQ(term.count(), 1);
 }
 
-TEST(SignalWindow, AnOutsidersSignalBeforeAJobsExitIsTheShells) {
+TEST(SignalWindow, AnInterruptWrittenOverIsTheShellsWhenTheCommandHeardOne) {
+	// The terminal signals the command too; `kill -s INT $PPID` does not, and
+	// the line goes on after it.
+	const signal_state table;
+	for (const bool heard : {false, true}) {
+		SCOPED_TRACE(heard);
+		const counted interrupt{SIGINT};
+		spawn_signal_window window{bit(SIGINT)};
+		held hold{SIGINT};
+		const pid_t shell = ::getpid();
+		const pid_t child = ::fork();
+		if (child == 0) {
+			::signal(SIGINT, [](int) {});
+			sigset_t none;
+			sigemptyset(&none);
+			::sigprocmask(SIG_SETMASK, &none, nullptr);
+			if (heard)
+				::kill(::getpid(), SIGINT);
+			::kill(shell, SIGINT);
+			::_exit(0);
+		}
+		reap(child);
+		hold.release();
+		EXPECT_EQ(window.close(&child, 1, table), SIGINT);
+#if defined(__APPLE__)
+		EXPECT_EQ(interrupt.count(), heard ? 1 : 0);
+#endif
+	}
+}
+
+TEST(SignalWindow, ASignalAJobsExitWroteOverIsBoths) {
 	// #445 D: the same with a background job's exit, which is no child of the
 	// window's and, once reaped, no process at all.
 	const signal_state table;
@@ -909,7 +940,7 @@ TEST(SignalWindow, AnOutsidersSignalBeforeAJobsExitIsTheShells) {
 		::_exit(0);
 	reap(job);
 	hold.release();
-	EXPECT_EQ(window.close(nullptr, 0, table), 0);
+	EXPECT_EQ(window.close(nullptr, 0, table), SIGTERM);
 	EXPECT_EQ(term.count(), 1);
 }
 
@@ -944,7 +975,7 @@ TEST(SignalWindow, ACommandStoppedAndContinuedIsNoSender) {
 	(void)::waitpid(child, &status, WCONTINUED);
 	::kill(::getpid(), SIGUSR1);  // held: no sender written
 	hold.release();
-	EXPECT_EQ(window.close(&child, 1, table), 0);
+	EXPECT_EQ(window.close(&child, 1, table), SIGUSR1);
 	EXPECT_EQ(usr1.count(), 1);
 	::kill(child, SIGKILL);
 	reap(child);
@@ -983,13 +1014,12 @@ TEST(SignalWindow, WhatASubshellResets) {
 	EXPECT_EQ(s.reset_by_subshell(), 0u);
 	s.set_trap(SIGUSR1, "echo u");
 	s.set_ignore(SIGHUP);  // a subshell keeps an ignore
-	EXPECT_EQ(s.reset_by_subshell(), bit(SIGUSR1));
-	EXPECT_FALSE(s.needs_a_subshell());
-	s.set_interactive(true);
-	EXPECT_EQ(s.reset_by_subshell(), bit(SIGUSR1) | bit(SIGINT) | bit(SIGQUIT) | bit(SIGTERM));
-	s.set_trap(SIGTSTP, "echo z");
+	EXPECT_EQ(s.reset_by_subshell(), bit(SIGUSR1) | signal_state::kNeedsASubshell);
 	EXPECT_TRUE(s.needs_a_subshell());
-	EXPECT_NE(s.reset_by_subshell() & signal_state::kNeedsASubshell, 0u);
+	s.reset(SIGUSR1);
+	s.set_interactive(true);
+	EXPECT_EQ(s.reset_by_subshell(), bit(SIGINT) | bit(SIGQUIT) | bit(SIGTERM));
+	EXPECT_FALSE(s.needs_a_subshell());
 	s.set_interactive(false);
 }
 

@@ -584,12 +584,10 @@ TEST(UiLoopSignals, TheLoopNeverWritesADisposition) {
 	hub.uninstall();
 }
 
-TEST(UiLoopSignals, SighupIsNeverTakenAtAll) {
-	// #142 removed SIGHUP from the hub entirely, and this test is the guard on
-	// that decision rather than on the old `nohup` conditional. The editor's
-	// hangup is the tty's POLLHUP, which `drain_tty` synthesizes; a real SIGHUP
-	// is the shell's own business, so `trap - HUP` is fatal as POSIX says and
-	// `nohup`'s ignore is respected by construction. BOTH entry states are
+TEST(UiLoopSignals, SighupIsTakenOnlyWhereTheShellRecordsIt) {
+	// #142: a hub that took a default SIGHUP swallowed a `kill -HUP`, and
+	// `nohup`'s ignore is not the hub's to replace. Only the disposition of a
+	// session that is to leave in order (#460) is taken, for the wake. BOTH entry states are
 	// checked, because the old conditional got the ignore right and the default
 	// wrong - and the default is the one that swallowed a `kill -HUP`.
 	{

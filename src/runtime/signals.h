@@ -135,10 +135,10 @@ public:
 	// is never here: a subshell keeps it too. Bit 0 (EXIT, never a signal) is
 	// kNeedsASubshell. 0 when there is nothing, which is the common case.
 	[[nodiscard]] uint64_t reset_by_subshell() const noexcept;
-	// What spawn_signal_window cannot act out: a trap on a job-control stop
-	// (TSTP, TTIN, TTOU), whose default action would STOP the subshell, and
-	// one on a signal numbered past the window's 64 bits (Linux's top
-	// real-time signal). Where one is set, the layer forks as before #434.
+	// What spawn_signal_window cannot act out: any trap on a signal (#463).
+	// Whether it runs or the subshell dies hangs on who sent the signal, and
+	// the kernel does not always say. Where one is set, a command that a real
+	// subshell would be the parent of gets one.
 	[[nodiscard]] bool needs_a_subshell() const noexcept;
 	static constexpr uint64_t kNeedsASubshell = 1;
 	// SA_RESTART on every signal with a handler, or off: `wait` takes it off so a
@@ -203,6 +203,11 @@ public:
 	// It applies at subshell entry, so a `trap` inside the async list still wins -
 	// which is the order the conformance suite checks.
 	void ignore_interrupts_for_async();
+
+	// SIGHUP ends the shell in order (#460): the session asks for it, and the
+	// signal is recorded instead of killing - see hung_up. A trap or an ignore
+	// of the user's wins, as over the other interactive defaults.
+	void set_catches_hangup();
 
 	// POSIX XCU 2.11, the other half: a signal that was ALREADY IGNORED when a
 	// NON-INTERACTIVE shell was invoked cannot be trapped or reset, for the whole
@@ -383,6 +388,7 @@ private:
 	lesh::tl::vector<entry> _entries;
 	bool _interactive = false;
 	bool _interactive_defaults = false;
+	bool _catches_hangup = false;
 	bool _err_spelling = false;
 	bool _restart_off = false;
 	// Inside a layer: a trap changes the table and never the kernel (see
@@ -438,15 +444,16 @@ extern volatile sig_atomic_t g_pipe_caught;
 // forked `$( )` gave it a subshell whose traps were reset and whose
 // interactive defaults were dropped. So `sh -c 'kill -s TERM $PPID'` signalled
 // the subshell, which died of it, and the shell never saw it. While such a
-// command runs, this window stands in for that subshell:
+// command runs, this window stands in for that subshell - for the interactive
+// defaults only, the SIGINT, SIGQUIT and SIGTERM of a shell with no trap. A
+// shell with a trap on any signal forks the subshell (#463,
+// signal_state::needs_a_subshell):
 //
-//   - every signal of `caught` (signal_state::reset_by_subshell: the trapped
-//     ones and the interactive defaults) is swapped to an SA_SIGINFO recorder
+//   - every signal of `caught` is swapped to an SA_SIGINFO recorder
 //     that writes the signal, its sender (si_pid, si_code) and which child of
 //     this shell the sender is below into a fixed ring - async-signal-safe,
-//     nothing else. A user trap and the interactive host's handler alike are
-//     taken aside; so are the SIG_IGN of SIGQUIT and SIGTERM that only the
-//     interactive defaults put there. The recorder blocks nothing (SA_NODEFER,
+//     nothing else. The interactive host's handler is taken aside, and so is
+//     the SIG_IGN of SIGQUIT and SIGTERM. The recorder blocks nothing (SA_NODEFER,
 //     empty sa_mask): on Darwin a signal sent while it is held never gets its
 //     sender written (below).
 //   - WHO SENT IT is asked at the delivery, in the handler (#450): the parent
@@ -474,9 +481,6 @@ extern volatile sig_atomic_t g_pipe_caught;
 //     than it should. A command that ignores or catches the signal it sends
 //     the group reads as one that sent it to $PPID, and the trap does not run
 //     where the forked lane's does: the kernel records the two alike.
-//   - SIGCHLD is always the shell's. The command's exit sends one, which
-//     stands for the one the subshell's own exit sent, so the trap is owed
-//     whether or not the command also sent one.
 //
 // The edges: a signal that lands before the swap, or after the restore, meets
 // the shell's own disposition, as any signal outside the window does. A
@@ -502,13 +506,13 @@ extern volatile sig_atomic_t g_pipe_caught;
 //     it (#445). `kill $PPID` and exit, and an outsider's kill just before the
 //     command exits, leave the same slot, the same kqueue events and the same
 //     wait status: there is nothing to tell them apart by.
-//     In both the sender is UNKNOWN, as is one that has exited (#450), and
-//     there is ONE RULE for it: the command's when anything else this window
-//     recorded was, else the shell's. A trap that runs where a subshell would
-//     have died is a smaller harm than a TERM or a Ctrl-C the shell never acts
-//     on, and it takes a shell that gets no CPU between the
-//     command's kill and its exit: none in 1500 on a quiet machine, 2% with
-//     more busy processes than cores;
+//     In both the sender is UNKNOWN, as is one that has exited (#450). It
+//     takes a shell that gets no CPU between the command's kill and its exit:
+//     none in 1500 on a quiet machine, 10% on a busy one. The rule: the
+//     command's when anything else this window recorded was, else BOTH get it
+//     (#463). The body ends, and the shell ignores its copy of a QUIT or a
+//     TERM. A SIGINT that a child's exit wrote over is re-delivered only when
+//     the command heard a signal too (getrusage), as the terminal's would be.
 //   - the order is not the ring's: the subshell died of the FIRST signal sent,
 //     so with two or more signals caught the window registers them on a
 //     kqueue (EVFILT_SIGNAL fires at send time, in send order) and close()
@@ -544,6 +548,7 @@ private:
 	// (when the kqueue has no order).
 	uint64_t _command_kills = 0;
 	int _ends = 0;
+	long _heard = 0;  // signals_children_heard() before the command
 	// Darwin, two or more signals caught: EVFILT_SIGNAL for each, which says
 	// the order they were sent in. -1 otherwise.
 	int _order = -1;
@@ -640,7 +645,9 @@ private:
 // its first instruction. Both signals wait in the child until their default is
 // in place there. Without that Darwin loses one now and then: a signal it has
 // picked for the shell's handler, in a child that is just setting the default,
-// is delivered to neither (one Ctrl-C in 100 in a C program of two calls).
+// is delivered to neither (one Ctrl-C in 100 in a C program of two calls). They
+// wait in the parent as well, and there a signal held loses its sender: the
+// child sends none before the parent listens again.
 [[nodiscard]] pid_t fork_for_keys() noexcept;
 
 // SIGTSTP ignored again around a posix_spawn while a relay catches it: exec
@@ -678,6 +685,23 @@ void note_interrupt_key() noexcept;
 // The plain recorder behind a disposition this file installed with a siginfo,
 // for the host's chain; null for any other.
 [[nodiscard]] void (*recorder_behind(const struct sigaction& current) noexcept)(int);
+
+// --- the terminal closed (#460) -------------------------------------------------
+//
+// A SIGHUP to an interactive session that neither traps nor ignores it. The
+// shell leaves from its next command boundary, or from its prompt, and no wait
+// holds it back: a foreground command is sent the signal and not waited for
+// (tree_walking_executor::reap), as in zsh. The jobs that are left get theirs
+// on the way out (session::leave_jobs).
+[[nodiscard]] bool hung_up() noexcept;
+// Whether a spawn_signal_window is open: a SIGHUP the command sent this shell
+// ends a blocking wait with EINTR, and is not the shell's.
+[[nodiscard]] bool signal_window_open() noexcept;
+// The shell is leaving for it: waits are waits again, for the EXIT trap, and
+// a second SIGHUP - closing a terminal can send two - changes nothing.
+void hangup_taken() noexcept;
+// Whether this is the disposition set_catches_hangup installs.
+[[nodiscard]] bool records_hangup(const struct sigaction& current) noexcept;
 
 // Every flag above back to the value a fresh image starts with: no trap
 // pending, no SIGPIPE window open. For a forked child that becomes a new lesh
