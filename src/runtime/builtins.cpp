@@ -3064,27 +3064,75 @@ char* bare_read_timeout(char** argv) {
 	return nullptr;
 }
 
-// `read -s`: the terminal's echo off while it lives.
+// What a signal that ends the shell in a `read -s` puts back first.
+struct quiet_terminal {
+	int fd;
+	termios before;
+};
+quiet_terminal g_quiet_terminal{};
+
+// tcgetpgrp, or a script in the background would stop at the tcsetattr. All of
+// these are the lazy slots' `for_handlers`, or echo_off has called them.
+extern "C" void restore_echo_and_die(int signo) {
+	const int fd = g_quiet_terminal.fd;
+	if (::tcgetpgrp(fd) == ::getpgrp())
+		(void)::tcsetattr(fd, TCSANOW, &g_quiet_terminal.before);
+	struct sigaction dfl {};
+	dfl.sa_handler = SIG_DFL;
+	sigemptyset(&dfl.sa_mask);
+	(void)::sigaction(signo, &dfl, nullptr);
+	(void)::raise(signo);  // held until the handler returns
+}
+
+// `read -s`: the terminal's echo off while it lives, and on again when a signal
+// at its default action ends the shell in it, as in bash. zsh leaves it off.
 class echo_off : private unwind_canary::guard {
 public:
 	echo_off(int fd, bool wanted) noexcept : _fd(fd) {
 		if (!wanted || ::tcgetattr(fd, &_before) != 0)
 			return;
+		g_quiet_terminal = {fd, _before};
+		struct sigaction restore {};
+		restore.sa_handler = restore_echo_and_die;
+		sigemptyset(&restore.sa_mask);
+		for (const int signo : kEnding)
+			if (at_default(signo))
+				(void)::sigaction(signo, &restore, nullptr);
 		termios quiet = _before;
 		quiet.c_lflag &= ~static_cast<tcflag_t>(ECHO);
 		_changed = ::tcsetattr(fd, TCSADRAIN, &quiet) == 0;
+		_armed = true;
 	}
 	~echo_off() {
 		if (_changed)
 			(void)::tcsetattr(_fd, TCSADRAIN, &_before);
+		if (!_armed)
+			return;
+		struct sigaction dfl {};
+		dfl.sa_handler = SIG_DFL;
+		sigemptyset(&dfl.sa_mask);
+		// A trap that ran meanwhile may have set its own.
+		for (const int signo : kEnding)
+			if (handler_of(signo) == restore_echo_and_die)
+				(void)::sigaction(signo, &dfl, nullptr);
 	}
 	echo_off(const echo_off&) = delete;
 	echo_off& operator=(const echo_off&) = delete;
 
 private:
+	static constexpr int kEnding[] = {SIGINT, SIGTERM, SIGHUP, SIGQUIT};
+	static void (*handler_of(int signo) noexcept)(int) {
+		struct sigaction now {};
+		if (::sigaction(signo, nullptr, &now) != 0 || (now.sa_flags & SA_SIGINFO) != 0)
+			return SIG_IGN;
+		return now.sa_handler;
+	}
+	static bool at_default(int signo) noexcept { return handler_of(signo) == SIG_DFL; }
+
 	int _fd;
-	termios _before{};
+	termios _before;  // only when _changed
 	bool _changed = false;
+	bool _armed = false;
 };
 
 // zsh's `-kN`: the count is attached digits the option table cannot read, so
