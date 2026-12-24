@@ -143,11 +143,11 @@ d=$(mktemp -d); ln -s "$TESTEE" "$d/sh"; "$d/sh" -c 'emulate; s=abc; echo $s[1]'
 for m in ksh sh zsh; do "$TESTEE" --emulate $m -c 'emulate; s=abc; echo $s[1]'; done
 "$TESTEE" -f --emulate sh 2>/dev/null; echo $?; "$TESTEE" --emulate 2>/dev/null; echo $?
 
---- plain emulate bash sets bashrematch and banghist [divergence: zsh's bash is sh and neither is OPT_EMULATE; lesh's bash preset is its own (#346)]
+--- plain emulate bash sets bashrematch, and banghist only at a prompt [divergence: zsh's bash is sh and neither is OPT_EMULATE; lesh's bash preset is its own (#346)]
 emulate -R sh; emulate bash; [[ ab =~ (a)b ]]; echo "${BASH_REMATCH[@]}"; [[ -o banghist ]]; echo $?
 emulate -R sh; emulate bash -c '[[ -o banghist ]]; echo $?; [[ ab =~ (a)b ]]; echo "${BASH_REMATCH[@]}"'
 === expect
 ab a
-0
-0
+1
+1
 ab a

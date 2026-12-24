@@ -145,7 +145,8 @@ lesh preset; a unit test asserting POSIX's answer installs sh.
   fills the gap, `${a[i,j]}` is a range. `${a[@]:i:n}` and `${!a[@]}` are
   still refused in every preset, so `BASH_REMATCH[1]` is bash's but an
   array slice is not.
-- **Any switch into the bash preset sets `banghist` and `bashrematch`**, plain
+- **Any switch into the bash preset sets `bashrematch`, and `banghist` at a
+  prompt**, plain
   `emulate bash` and `emulate bash -c` included (#346). In zsh neither is
   OPT_EMULATE, so only `emulate -R`, `--emulate` and argv[0] set them, but
   lesh's bash preset is its own. The rule is one-way: leaving bash for another
