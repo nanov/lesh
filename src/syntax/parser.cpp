@@ -2197,9 +2197,11 @@ private:
 	//
 	// And from fill(), for the word a TRAILING BLANK in a definition made eligible,
 	// wherever that word sits. See the call there.
-	void substitute_word() noexcept {
+	//
+	// Only a word in command position may end in a suffix alias.
+	void substitute_word(bool command_word = true) noexcept {
 		if (_aliases != nullptr)
-			try_substitute_alias();
+			try_substitute_alias(command_word);
 	}
 
 	// `required` is false only where the grammar lets a command be absent - see
@@ -2324,7 +2326,7 @@ private:
 					_alias_stack.back().lex.seek(resume - frame.base);
 				}
 				if (eligible)
-					substitute_word();
+					substitute_word(/*command_word=*/false);
 				else if (_global_aliases)
 					substitute_global();
 				return;
@@ -2384,7 +2386,7 @@ private:
 		// a call in each of them - `alias c='case a in ' p='(a)'` closes a case
 		// clause with `c p`.
 		if (eligible)
-			substitute_word();
+			substitute_word(/*command_word=*/false);
 		else if (_global_aliases)
 			substitute_global();
 	}
@@ -2976,7 +2978,7 @@ private:
 	// for a word a trailing blank made eligible too: `alias forx='for x ' do=';'`
 	// leaves `forx do echo $x; done` looping over the positional parameters, which
 	// is the case alias-p.tst calls an inapplicable substitution.
-	void try_substitute_alias() noexcept {
+	void try_substitute_alias(bool command_word) noexcept {
 		for (int guard = 0; guard < kMaxAliasDepth; ++guard) {
 			if (peek().kind != token_kind::word || peek().is_error())
 				return;
@@ -3001,7 +3003,8 @@ private:
 				name = text_of_token(_index);
 
 			std::string_view value;
-			if (!_aliases->lookup_alias(name, value))
+			if (!_aliases->lookup_alias(name, value) &&
+			    (!command_word || !_aliases->lookup_suffix_alias(name, value)))
 				return;
 
 			// Cycle guard: `alias a=b; alias b=a` must terminate. POSIX says an

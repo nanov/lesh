@@ -177,7 +177,7 @@ using zsh_hash = shell_state::zsh_hash;
 constexpr struct { std::string_view name; zsh_hash what; } kHashes[] = {
 	{"functions", zsh_hash::functions}, {"options", zsh_hash::options},
 	{"commands", zsh_hash::commands}, {"aliases", zsh_hash::aliases},
-	{"galiases", zsh_hash::galiases}, {"builtins", zsh_hash::builtins},
+	{"galiases", zsh_hash::galiases}, {"saliases", zsh_hash::saliases}, {"builtins", zsh_hash::builtins},
 	{"parameters", zsh_hash::parameters}, {"nameddirs", zsh_hash::nameddirs},
 };
 
@@ -224,6 +224,7 @@ bool shell_state::lookup_table_key(zsh_hash which, std::string_view key,
 		case zsh_hash::aliases:
 		case zsh_hash::galiases:
 			return alias_is_global(key) == (which == zsh_hash::galiases) && find_alias(key, out);
+		case zsh_hash::saliases: return find_suffix_alias(key, out);
 		case zsh_hash::builtins:
 			if (classify_builtin(key) == builtin_kind::none)
 				return false;
@@ -268,6 +269,9 @@ bool shell_state::set_table_key(zsh_hash which, std::string_view key, std::strin
 			set_alias(key, value);
 			set_alias_global(key, which == zsh_hash::galiases);
 			return true;
+		case zsh_hash::saliases:
+			set_suffix_alias(key, value);
+			return true;
 		case zsh_hash::nameddirs:
 			name_directory(key, value);
 			return true;
@@ -287,6 +291,7 @@ void shell_state::unset_table_key(zsh_hash which, std::string_view key) {
 			if (alias_is_global(key) == (which == zsh_hash::galiases))
 				(void)unset_alias(key);
 			return;
+		case zsh_hash::saliases: (void)unset_suffix_alias(key); return;
 		case zsh_hash::nameddirs: (void)unname_directory(key); return;
 		default: return;
 	}
@@ -354,6 +359,10 @@ const shell_state::function_listing& shell_state::computed_listing(std::string_v
 			for (const alias_row& row : aliases())
 				if (alias_is_global(row.name) == (which == zsh_hash::galiases))
 					add(row.name, row.value);
+			break;
+		case zsh_hash::saliases:
+			for (const alias_row& row : aliases(alias_kind::suffix))
+				add(row.name, row.value);
 			break;
 		case zsh_hash::builtins:
 			for (const builtin_descriptor& row : kBuiltinRegistry)

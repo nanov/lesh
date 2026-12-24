@@ -514,6 +514,17 @@ builtin_result whence_names(shell_state& state, const whence_options& o, char* c
 				} else
 					line(value, {}, {});
 			}
+			if (std::string_view suffix, value; state.suffix_alias_of(name, suffix, value)) [[unlikely]] {
+				found = true;
+				if (mode == 'v')
+					line(suffix, " is a suffix alias for ", value);
+				else if (mode == 'c')
+					line(suffix, ": suffix aliased to ", value);
+				else if (mode == 'w')
+					line(suffix, ": suffix alias", {});
+				else
+					line(value, {}, {});
+			}
 			if ((!found || o.all) && syntax::is_reserved_word(name)) {
 				found = true;
 				if (mode == 'v') line(name, " is a reserved word", {});

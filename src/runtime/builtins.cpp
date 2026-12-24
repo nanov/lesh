@@ -4767,6 +4767,8 @@ builtin_result builtin_times(shell_state& state, char** argv) {
 // to define the same alias the listing would.
 
 builtin_result builtin_alias(shell_state& state, char** argv) {
+	if (state.like_zsh())
+		return zsh_alias(state, argv);
 	// `--` as the FIRST argument is discarded. POSIX XCU 1.4 requires it of a utility
 	// with no options that takes operands - "Standard utilities that do not accept
 	// options, but that do accept operands, shall recognize '--' as a first argument
@@ -5542,6 +5544,8 @@ constexpr auto kUnalias = args::spec<unalias_opts>(
 	args::option{'a', args::field<&unalias_opts::all>}.help("remove every alias"));
 
 builtin_result builtin_unalias(shell_state& state, char** argv) {
+	if (state.like_zsh())
+		return zsh_unalias(state, argv);
 	// `-a` removes every alias. It used to be looked up as the NAME `-a`, which
 	// removed nothing and reported nothing - and the case that asserts it passed
 	// anyway, because `alias` printed nothing to compare against. Two silent

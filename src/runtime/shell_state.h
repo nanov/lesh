@@ -498,7 +498,7 @@ public:
 	// `$builtins`, `$parameters` (a name's type, as `(t)` says it) and
 	// `$nameddirs`. One key is looked up, never found in a listing of all.
 	enum class zsh_hash : uint8_t {
-		functions, options, commands, aliases, galiases, builtins, parameters, nameddirs, none
+		functions, options, commands, aliases, galiases, saliases, builtins, parameters, nameddirs, none
 	};
 	// One test of length and first letter on every variable read; the names and
 	// the emulation are asked out of line.
@@ -1882,7 +1882,21 @@ public:
 		std::string_view name;
 		std::string_view value;
 	};
-	[[nodiscard]] lesh::tl::vector<alias_row> aliases() const;
+	enum class alias_kind : uint8_t { command, suffix };
+	[[nodiscard]] lesh::tl::vector<alias_row> aliases(alias_kind kind = alias_kind::command) const;
+
+	// zsh's `alias -s txt=less` (#347): `notes.txt` as a command is `less
+	// notes.txt`. In the alias table, under names no alias can have, so a layer
+	// undoes them and a tree may view them as it does the others.
+	void set_suffix_alias(std::string_view suffix, std::string_view value);
+	bool unset_suffix_alias(std::string_view suffix);
+	void clear_suffix_aliases();
+	[[nodiscard]] bool find_suffix_alias(std::string_view suffix, std::string_view& value) const;
+	// The suffix alias `word` ends in, and what the command becomes.
+	[[nodiscard]] bool suffix_alias_of(std::string_view word, std::string_view& suffix,
+	                                   std::string_view& value) const;
+	[[nodiscard]] bool lookup_suffix_alias(std::string_view word,
+	                                       std::string_view& text) const override;
 
 	// A PARSED TREE VIEWS THE ALIAS BODIES IT SUBSTITUTED (#359). Aliases are
 	// substituted when a command is READ, so a tree runs the bodies as they were
@@ -3080,6 +3094,7 @@ private:
 	                        directory_source source) const;
 	[[nodiscard]] directory_base named_base_of(std::string_view path, std::string_view home) const;
 	lesh::tl::name_table<alias_entry> _aliases;
+	bool _suffix_aliases = false;  // `alias -s` was used, ever
 	// Interned origin file names (#276); an origin's `file` is an index + 1.
 	lesh::tl::vector<lesh::tl::small_string> _origin_files;
 	lesh::tl::vector<lesh::tl::string> _dir_stack;

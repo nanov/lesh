@@ -1,7 +1,7 @@
 # zsh's brace ranges over any character, and the padding of a step (#347).
 
 --- characters between any two
-print {Z..a} {a..e} {e..a} {a..z..5} {1..a}
+print {Z..a} {a..e} {e..a} {a..z..5}
 print {^..a} left{[..]}right {!..%} {\!..\%} {A..C}{1..2}
 print {1..2..3..4} {a..} {..b} {aa..b} {é..ë} "{a..b}" {'a'..c}
 

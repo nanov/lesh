@@ -613,9 +613,74 @@ size_t shell_state::retired_alias_bodies() const noexcept {
 void shell_state::clear_aliases() noexcept {
 	if (layer_depth() != 0) [[unlikely]]
 		_aliases.for_each([&](std::string_view name, alias_entry&) { save_alias(name); });
+	if (_suffix_aliases) [[unlikely]] {
+		for (const alias_row& row : aliases())
+			(void)unset_alias(row.name);
+		return;
+	}
 	_aliases.for_each([&](std::string_view, alias_entry& entry) { release_alias_text(entry); });
 	_aliases.clear();
 	_global_aliases = 0;
+}
+
+namespace {
+
+constexpr char kSuffixMark = '\x01';
+
+tl::small_string suffix_key(std::string_view suffix) {
+	tl::small_string key;
+	key.push_back(kSuffixMark);
+	key.append(suffix);
+	return key;
+}
+
+} // namespace
+
+void shell_state::set_suffix_alias(std::string_view suffix, std::string_view value) {
+	_suffix_aliases = true;
+	set_alias(suffix_key(suffix).view(), value);
+}
+
+bool shell_state::unset_suffix_alias(std::string_view suffix) {
+	return _suffix_aliases && unset_alias(suffix_key(suffix).view());
+}
+
+void shell_state::clear_suffix_aliases() {
+	if (_suffix_aliases)
+		for (const alias_row& row : aliases(alias_kind::suffix))
+			(void)unset_suffix_alias(row.name);
+}
+
+bool shell_state::find_suffix_alias(std::string_view suffix, std::string_view& value) const {
+	return _suffix_aliases && find_alias(suffix_key(suffix).view(), value);
+}
+
+bool shell_state::suffix_alias_of(std::string_view word, std::string_view& suffix,
+                                  std::string_view& value) const {
+	const size_t dot = word.rfind('.');
+	if (!_suffix_aliases || dot == std::string_view::npos || dot == 0)
+		return false;
+	suffix = word.substr(dot + 1);
+	return find_suffix_alias(suffix, value);
+}
+
+bool shell_state::lookup_suffix_alias(std::string_view word, std::string_view& text) const {
+	std::string_view suffix;
+	std::string_view value;
+	if (!_suffix_aliases || !_options.on(zsh_opt::opt::aliases) ||
+	    !suffix_alias_of(word, suffix, value))
+		return false;
+	// The command it becomes has no entry to live in; the parser's hold on the
+	// retired texts keeps it while a tree views it.
+	tl::string whole{value};
+	whole.push_back(' ');
+	whole.append(word);
+	auto& self = const_cast<shell_state&>(*this);
+	alias_text* const made = self.make_alias_text(whole.view());
+	made->next = self._retired_aliases;
+	self._retired_aliases = made;
+	text = made->view();
+	return true;
 }
 
 void shell_state::set_alias(std::string_view name, std::string_view value) {
@@ -765,10 +830,18 @@ bool shell_state::lookup_global_alias(std::string_view name, std::string_view& v
 	return true;
 }
 
-tl::vector<shell_state::alias_row> shell_state::aliases() const {
+tl::vector<shell_state::alias_row> shell_state::aliases(alias_kind kind) const {
 	tl::vector<alias_row> rows;
 	rows.reserve(_aliases.size());
 	_aliases.for_each([&](std::string_view name, const alias_entry& entry) {
+		if (_suffix_aliases) [[unlikely]] {
+			if (name.starts_with(kSuffixMark) != (kind == alias_kind::suffix))
+				return;
+			if (kind == alias_kind::suffix)
+				name.remove_prefix(1);
+		} else if (kind == alias_kind::suffix) {
+			return;
+		}
 		rows.push_back({name, entry.value()});
 		entry.lent = true;
 	});

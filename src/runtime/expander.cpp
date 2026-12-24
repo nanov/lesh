@@ -8755,7 +8755,9 @@ expansion_status expander::expand_braces(std::string_view text, expand_context c
 				continue;
 			a = single_character(a_text);
 			b = single_character(b_text);
-			if (a < 0 || b < 0)
+			// `{1..a}` stays text, as in bash.
+			const auto digit = [](int64_t c) { return c >= '0' && c <= '9'; };
+			if (a < 0 || b < 0 || digit(a) != digit(b))
 				continue;
 			letters = true;
 		}

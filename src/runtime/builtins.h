@@ -963,6 +963,9 @@ builtin_result builtin_unhash(shell_state& state, char** argv);
 int math_functions(shell_state& state, char** operands, bool remove, bool string, bool match);
 // zsh's `whence`, `which` and `where`, and its `type`.
 builtin_result builtin_whence(shell_state& state, char** argv);
+// `alias` and `unalias` in the zsh and lesh presets (builtin_alias.cpp).
+builtin_result zsh_alias(shell_state& state, char** argv);
+builtin_result zsh_unalias(shell_state& state, char** argv);
 struct whence_options {
 	char mode = '\0';        // v, c, w; d for `command -v`; '\0' plain
 	char links = '\0';       // s or S
