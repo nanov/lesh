@@ -37,6 +37,12 @@ table Record {
 	// record written before the field existed reads as unknown and costs no
 	// byte; a writer that never measured leaves it out the same way.
 	duration_ms: int64 = -1;
+	// Appended by #473: how often this command line has been run, for the order
+	// of the completions. A vacuum folds repeats into one record and adds them
+	// up here. ONE is the default, so a record from before the field is one run
+	// and a command run once costs no byte. An older lesh reads the file as it
+	// is, and its vacuum writes every record back as one run.
+	runs: uint32 = 1;
 }
 
 table HistoryFile { records: [Record]; }

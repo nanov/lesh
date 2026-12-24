@@ -17,6 +17,12 @@
 // times a factor for how long ago the last one was. A use in the current
 // directory counts as `k_here`.
 //
+// HOW OFTEN IS IN THE HISTORY FILE (#473): it keeps a line once, with the number
+// of its runs. When all but the last of them were it does not say, so the whole
+// number counts in the last one's directory, and HALVES WITH EVERY MONTH since:
+// a hundred runs last year are less than one of today, and a hundred last week
+// are a hundred.
+//
 // WHEN. Nothing before the first completion. That one reads up to
 // `k_inline_entries` lines on the spot (2 ms), which is all of a small history;
 // the rest of a large one is read as idle work, a step at a time, and until it is
@@ -54,6 +60,8 @@ public:
 	// What a use in the current directory counts for: a command of this project
 	// goes before one used up to four times as often elsewhere, and no further.
 	static constexpr std::uint32_t k_here = 4;
+	// What a line's uses halve with, in seconds: thirty days.
+	static constexpr std::uint64_t k_half_life = 30ull * 24 * 60 * 60;
 	// Lines read inside the first completion, and per idle step.
 	static constexpr std::size_t k_inline_entries = 4096;
 	static constexpr std::size_t k_step_entries = 256;
@@ -126,11 +134,11 @@ private:
 	struct tally {
 		std::uint32_t subject = 0;
 		std::uint32_t place = 0;
-		std::uint32_t count = 0;
+		float count = 0;  // the uses, halved by age
 		std::uint32_t last = 0;
 	};
 	struct used {
-		std::uint32_t weight = 0;
+		float weight = 0;
 		std::uint32_t last = 0;
 	};
 
@@ -166,6 +174,11 @@ private:
 	tl::vector<std::uint32_t> _in_line;  // the subjects it has counted
 	std::uint32_t _line_place = 0;
 	std::uint32_t _line_when = 0;
+	float _line_uses = 0;
+	// The clock at the first count, which every line's age is measured from: a
+	// use of next month is worth two of now, so that what is counted in a session
+	// open that long compares.
+	std::uint64_t _since = 0;
 
 	// The opening.
 	bool _begun = false;

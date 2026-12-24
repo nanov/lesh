@@ -116,13 +116,17 @@ bool import_atuin(store& target, std::string_view atuin_db, import_report& repor
 		return false;
 
 	// What lesh holds now: each command line once, at its newest known time.
-	tl::name_table<std::uint64_t> held;
+	struct known {
+		std::uint64_t when = 0;
+		std::uint32_t runs = 0;
+	};
+	tl::name_table<known> held;
 	target.for_each_merged_newest_first([&held](const merged_entry& one) {
 		const std::string_view cmd{reinterpret_cast<const char*>(one.what.cmd.data()),
 		                           one.what.cmd.size()};
-		auto [at, fresh] = held.try_emplace(cmd, one.what.when);
-		if (!fresh && *at < one.what.when)
-			*at = one.what.when;
+		auto [at, fresh] = held.try_emplace(cmd, known{one.what.when, one.what.runs});
+		if (!fresh && at->when < one.what.when)
+			at->when = one.what.when;
 		return true;
 	});
 
@@ -135,6 +139,11 @@ bool import_atuin(store& target, std::string_view atuin_db, import_report& repor
 	std::sort(rows.begin(), rows.end(), [](const row& a, const row& b) {
 		return a.when != b.when ? a.when > b.when : a.order < b.order;
 	});
+	// THE SKIPPED ROWS ARE THE COUNT (#473): how often atuin saw it run, but for
+	// the times it was not found.
+	tl::name_table<std::uint32_t> runs;
+	for (const row& one : rows)
+		runs[one.cmd] += one.exit_code == 127 ? 0 : 1;
 	tl::name_table<bool> taken;
 	tl::vector<record> records;
 	for (const row& one : rows) {
@@ -142,7 +151,11 @@ bool import_atuin(store& target, std::string_view atuin_db, import_report& repor
 			++report.skipped;
 			continue;
 		}
-		if (const std::uint64_t* found = held.find(one.cmd); found != nullptr && *found >= one.when) {
+		const std::uint32_t times = *runs.find(one.cmd);
+		// A run lesh already has is offered again only for a larger count, which
+		// the vacuum takes and leaves lesh's record as it is.
+		if (const known* found = held.find(one.cmd);
+		    found != nullptr && found->when >= one.when && found->runs >= times) {
 			++report.skipped;
 			continue;
 		}
@@ -151,6 +164,7 @@ bool import_atuin(store& target, std::string_view atuin_db, import_report& repor
 			.when = one.when,
 			.cwd = as_bytes(one.cwd),
 			.exit_code = one.exit_code,
+			.runs = times,
 			.session_id = one.session_id,
 		});
 	}
