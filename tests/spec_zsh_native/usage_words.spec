@@ -29,7 +29,7 @@ print -r 'a:b:' | { IFS=: read x y; p $x $y; }
 print -r 'a:b:' | { IFS=: read -A q; print $#q; }
 print -r 'a b c' | { read 'x?prompt ' y; p $x $y; }
 print -r 'a\b c' | { IFS='\ ' read x y; p $x $y; }
-print -r 'a b' | { read -t x; p $x; }
+read -t x <<< 'a b'; p $x
 
 --- unset of an array element leaves an empty one
 a=(x y z); unset 'a[2]'; echo $#a "<$a[2]>"
@@ -48,6 +48,7 @@ while getopts abc: o; do echo "$o $OPTIND [$OPTARG]"; done
 echo "$? $o $OPTIND [$OPTARG]"; shift $((OPTIND-1)); echo $1
 
 --- $RANDOM, $SECONDS and $OSTYPE answer without being set
+a=$(echo $RANDOM); b=$(echo $RANDOM); [[ $a == $b && $a == <-> ]] && echo unseeded
 RANDOM=7; a=$(echo $RANDOM); b=$RANDOM; [[ $a == $b && $b != $RANDOM && $b == <-> ]] && echo random
 SECONDS=100; (SECONDS=1); f() { local SECONDS=5; echo $SECONDS; }; f; echo $((SECONDS < 160))
 typeset -F 2 SECONDS; [[ $SECONDS == 1<->.<-> ]] && echo decimals

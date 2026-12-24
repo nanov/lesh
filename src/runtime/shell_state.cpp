@@ -1168,12 +1168,13 @@ bool shell_state::lookup_computed(std::string_view name, std::string_view& value
 	switch (what) {
 		case computed::none: return false;
 		case computed::random: {
-			// xorshift, never 0; seeded by the clock and the process when nobody
-			// assigned a seed.
+			// xorshift, never 0. Seeded by the shell's start and `$$` when nobody
+			// assigned a seed, and not by the asking process: every `$( )` of a
+			// shell that has not asked starts from the same number, as in zsh.
 			uint32_t x = _computed.random;
 			if (x == 0)
-				x = (static_cast<uint32_t>(nanoseconds(CLOCK_REALTIME)) ^
-				     (static_cast<uint32_t>(::getpid()) * 2654435761u)) | 1u;
+				x = (static_cast<uint32_t>(_computed.started) ^
+				     (static_cast<uint32_t>(_pid) * 2654435761u)) | 1u;
 			x ^= x << 13;
 			x ^= x >> 17;
 			x ^= x << 5;
