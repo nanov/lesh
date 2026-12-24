@@ -137,6 +137,10 @@ struct completion_result {
 	// (CDPATH, a provider's own paths) or when it cannot be known.
 	tl::small_string link_directory;
 
+	// A source is still being asked, and there are no candidates until it has
+	// answered (#475). Only for a query that `may_wait`.
+	bool waiting = false;
+
 	void clear() noexcept {
 		replace_from = 0;
 		replace_to = 0;
@@ -146,6 +150,7 @@ struct completion_result {
 		descriptions.clear();
 		source = provider_source::none;
 		link_directory.clear();
+		waiting = false;
 	}
 };
 
@@ -170,6 +175,8 @@ struct completion_query {
 	bool follows = false;
 	// The list of the answer before is still on the screen (#461).
 	bool open = false;
+	// What a source that is not done yet may do (#475).
+	source_patience waits = source_patience::none;
 };
 
 // THE HELD ANSWER, FOR THE WORD AS IT IS NOW (#457): what `completer::refilter`
@@ -282,6 +289,13 @@ public:
 	// capacity.
 	virtual void complete(const completion_query& query, completion_result& into) const = 0;
 
+	// A blank was typed in front of `cursor` (#475): the start of a word whose
+	// candidates may take a program to find, which can begin now. No waiting here.
+	virtual void word_begins(std::string_view line, std::size_t cursor) const {
+		(void)line;
+		(void)cursor;
+	}
+
 	// THE KEY PATH OF THE OPEN POPUP (#457). `held` is what the last `complete`
 	// filled, for a query with `automatic` set; `query` is the word with a
 	// letter more or less. No allocation, no directory read and no Lua.
@@ -344,6 +358,7 @@ public:
 		: _knowledge(knowledge), _directories(&posix_directory_reader()), _cache(&cache) {}
 
 	void complete(const completion_query& query, completion_result& into) const override;
+	void word_begins(std::string_view line, std::size_t cursor) const override;
 	completion_refilter::verdict refilter(const completion_query& query,
 	                                      const completion_result& held,
 	                                      completion_refilter& into) const override;
@@ -418,6 +433,12 @@ private:
 		std::uint8_t origin = 0;
 		bool replacement = false;
 	};
+	// The words of the command `at` belongs to with its aliases in place, `word`
+	// last, into `_words`. `command`: `word` names one, after an alias that ends
+	// in `;` or `|`.
+	enum class meant : std::uint8_t { nothing, argument, command };
+	[[nodiscard]] meant words_meant(line_context& lines, const line_context::place& at,
+	                                std::string_view word) const;
 	mutable word_list _typed_words;
 	mutable word_list _meant_words;  // with the aliases in place (#456)
 	mutable tl::vector<std::string_view> _words;
@@ -452,6 +473,8 @@ private:
 		bool want_files = false;
 		bool want_directories = false;
 		bool want_commands = false;
+		bool files_if_nothing = false;
+		std::string_view first;  // `put_first`'s literal
 		bool subcommands = false;
 		std::size_t narrowed_by = 0;
 		provider_source tier = provider_source::none;

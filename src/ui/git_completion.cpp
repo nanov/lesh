@@ -6,6 +6,8 @@
 #include "ui/git_options.h"
 #include "ui/spec_cache.h"
 #include "ui/spec_completion.h"
+#include "substrate/file_watch.h"
+#include "leshtl/inline_vector.h"
 #include "leshtl/name_table.h"
 #include "leshtl/small_string.h"
 #include "leshtl/vector.h"
@@ -13,6 +15,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <fcntl.h>
+#include <initializer_list>
 #include <iterator>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -427,6 +430,8 @@ struct git_completion::state {
 	tl::small_string asked;     // the question git is working on; empty for none
 	bool plainly = false;       // it is put the way an old git understands
 	bool outdated = false;      // another git was found meanwhile
+	git_changes changed;
+	bool asking_changes = false;
 
 	// The git `$PATH` finds.
 	bool located = false;
@@ -451,8 +456,16 @@ git_completion::git_completion() noexcept = default;
 git_completion::~git_completion() = default;
 
 void git_completion::command_boundary() noexcept {
-	if (_state != nullptr)
-		_state->located = false;
+	if (_state == nullptr)
+		return;
+	_state->located = false;
+	_state->changed.command_boundary();
+}
+
+void git_completion::set_clock(git_changes::clock_fn now) {
+	if (_state == nullptr)
+		_state = tl::make_unique<state>();
+	_state->changed.set_clock(now);
 }
 
 [[gnu::cold]] void git_completion::state::locate(const shell_knowledge* knowledge) {
@@ -606,11 +619,295 @@ void git_completion::state::write(spec::builder& b, spec::index at, std::string_
 	}
 }
 
-bool git_completion::complete(const provider_request& request, provider_sink& sink) const {
+git_completion::state& git_completion::state_for(const provider_request& request) const {
 	if (_state == nullptr)
 		const_cast<git_completion*>(this)->_state = tl::make_unique<state>();
+	_state->locate(request.knowledge);
+	return *_state;
+}
+
+// ---------------------------------------------------------------------------
+// The files that changed (#475)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+constexpr std::string_view kDot = ".";
+// More words than this on the line and the files are the ordinary ones.
+constexpr std::size_t kMostWords = 256;
+
+// The directory git is to work in, from the options in front of the subcommand.
+// False when they name another repository, or a directory only the shell can work
+// out. `at` is left at the subcommand.
+[[nodiscard]] bool read_place(const provider_request& request, git_changes::place& where,
+                              tl::small_string& home,
+                              tl::inline_vector<std::string_view, 4>& inside, std::size_t& at) {
+	if (request.knowledge != nullptr)
+		(void)request.knowledge->variable("PWD", where.directory);
+	for (at = 1; at < request.current; ++at) {
+		const std::string_view word = request.words[at];
+		if (word.empty() || word.front() != '-')
+			break;
+		if (starts_with(word, "--git-dir") || starts_with(word, "--work-tree") || word == "--bare")
+			return false;
+		if (word == "-c" || word == "--config-env" || word == "--namespace") {
+			++at;
+			continue;
+		}
+		if (word != "-C")
+			continue;
+		std::string_view value = request.word(++at);
+		if (at >= request.current || value.find_first_of("$`*?[") != std::string_view::npos)
+			return false;
+		if (value.substr(0, 1) == "~") {
+			std::string_view of;
+			if (!home.empty() || (value.size() > 1 && value[1] != '/') || request.knowledge == nullptr
+			    || !request.knowledge->variable("HOME", of))
+				return false;
+			home.assign(of).append(value.substr(1));
+			value = home;
+		}
+		inside.push_back(value);
+	}
+	where.inside = {inside.data(), inside.size()};
+	return at < request.current;
+}
+
+// `./a/` as git_changes names it: `a`.
+[[nodiscard]] std::string_view plain_path(std::string_view path) noexcept {
+	while (starts_with(path, "./"))
+		path.remove_prefix(2);
+	while (path.size() > 1 && path.back() == '/')
+		path.remove_suffix(1);
+	return path.empty() ? kDot : path;
+}
+
+// Whether `named`, on the line already, takes `path` with it.
+[[nodiscard]] bool covers(std::string_view named, std::string_view path) noexcept {
+	named = plain_path(named);
+	const auto climbs = [](std::string_view& from) {
+		std::size_t count = 0;
+		for (; from == ".." || starts_with(from, "../"); ++count)
+			from.remove_prefix(from.size() == 2 ? 2 : 3);
+		return count;
+	};
+	if (named == path)
+		return true;
+	std::string_view below = named == kDot ? std::string_view{} : named;
+	const std::size_t up = climbs(below);
+	if (below.empty())
+		return climbs(path) <= up;
+	return path.size() > named.size() && starts_with(path, named) && path[named.size()] == '/';
+}
+
+[[nodiscard]] std::string_view what_happened(char letter, bool submodule) noexcept {
+	switch (letter) {
+		case 'A': case '?': return "new";
+		case 'D': return "deleted";
+		case 'T': return "type changed";
+		case 'U': return "conflict";
+		default: return submodule ? "new commits" : "modified";
+	}
+}
+
+} // namespace
+
+// WHAT EACH SUBCOMMAND TAKES, checked against git 2.56. One that would fail on a
+// file, or destroy it (`restore` empties one added with `-N`), is not offered it.
+git_completion::changes git_completion::offer_changes(const provider_request& request,
+                                                      const spec::position& at,
+                                                      provider_sink& sink) const {
 	state& s = *_state;
-	s.locate(request.knowledge);
+	const spec::command_spec& spec = *s.spec;
+	const tl::small_string command = path_of(spec, at.node);
+	if (_run == nullptr || s.program.empty() || request.current > kMostWords)
+		return changes::not_here;
+	const auto used = [&](std::string_view name) {
+		std::size_t joined = 0;
+		const spec::index found = spec.find_option(at.node, name, joined);
+		return found != spec::kNone && at.was_used(found);
+	};
+	const auto any = [&](std::initializer_list<std::string_view> names) {
+		return std::any_of(names.begin(), names.end(), used);
+	};
+
+	bool tree = false;       // changed since it was staged
+	bool index = false;      // staged
+	bool fresh = false;      // files git does not know
+	bool conflicts = false;
+	bool gone = true;        // deleted ones too
+	bool overwrites = false; // puts the file back
+	bool dot = false;
+	bool refs = false;       // a commit may stand here as well
+	bool all_files = false;
+	if (command == "add") {
+		if (any({"--force", "--refresh", "--renormalize", "--chmod"}))
+			return changes::not_here;
+		tree = conflicts = dot = true;
+		fresh = !any({"--update", "--patch"});
+	} else if (command == "restore") {
+		index = used("--staged");
+		tree = !index || used("--worktree");
+		conflicts = !tree || any({"--ours", "--theirs", "--merge", "--conflict"});
+		overwrites = dot = true;
+	} else if (command == "checkout" && at.options_ended) {
+		tree = overwrites = true;
+		conflicts = any({"--ours", "--theirs", "--merge", "--conflict"});
+	} else if (command == "diff") {
+		if (any({"--no-index", "--merge-base"}))
+			return changes::not_here;
+		index = any({"--cached", "--staged"});
+		tree = !index;
+		conflicts = true;
+		// Without a `--` git takes the name of a file that is gone for a commit's.
+		gone = at.options_ended;
+		refs = !at.options_ended;
+	} else if (command == "stash push") {
+		if (used("--all"))
+			return changes::not_here;
+		index = true;
+		tree = !used("--staged");
+		fresh = used("--include-untracked");
+		overwrites = true;
+	} else if (command == "commit") {
+		tree = index = true;
+	} else if (command == "rm") {
+		all_files = true;  // and those the listing cannot have
+	} else {
+		return changes::not_here;
+	}
+	if (any({"--source", "--pathspec-from-file"}))
+		return changes::not_here;
+
+	git_changes::place where;
+	tl::small_string home;
+	tl::inline_vector<std::string_view, 4> inside;
+	std::size_t subcommand_at = 0;
+	if (!read_place(request, where, home, inside, subcommand_at))
+		return changes::not_here;
+	// A SERVER'S FILES ARE A KEY'S TO READ (#453).
+	if (request.automatic && on_network_filesystem(tl::small_string{where.directory}.c_str()))
+		return changes::not_here;
+
+	// What the line names already, and whether one of them is a commit: then it is
+	// no longer the changes since the last one that are asked about.
+	tl::vector<std::string_view> named;
+	std::size_t before_dashes = 0;
+	for (std::size_t i = subcommand_at + 1; i < request.current; ++i) {
+		spec::position there;
+		spec::resolve(spec, request.words, i, there);
+		if (there.node != at.node || there.what != spec::position::kind::operand)
+			continue;
+		if (there.operand == 0 && spec.find_child(at.node, request.words[i]) != spec::kNone)
+			continue;
+		named.push_back(request.words[i]);
+		if (!there.options_ended)
+			before_dashes = named.size();
+	}
+	if (command == "checkout" && before_dashes != 0)
+		return changes::not_here;
+
+	const git_changes::verdict said = s.changed.ask(where, request.waits, request.open);
+	if (s.changed.owed() && _owe != nullptr)
+		_owe(_owe_userdata);
+	if (said == git_changes::verdict::files)
+		return changes::not_here;
+	if (said == git_changes::verdict::waiting) {
+		sink.wait();
+		return changes::offered;
+	}
+
+	if (command == "diff")
+		for (std::size_t i = 0; i < before_dashes; ++i)
+			if (std::none_of(s.changed.changes().begin(), s.changed.changes().end(),
+			                 [&](const git_changes::change& one) {
+				                 return covers(named[i], s.changed.path(one));
+			                 }))
+				return changes::not_here;
+
+	bool here = false;
+	tl::small_string label;
+	const bool from_dot = starts_with(request.prefix, "./");
+	for (const git_changes::change& one : s.changed.changes()) {
+		char letter = '.';
+		if (one.tree == '?')
+			letter = fresh ? '?' : '.';
+		else if (one.tree == 'U')
+			letter = conflicts ? 'U' : '.';
+		else if (all_files)
+			letter = one.tree == 'D' ? 'D' : '.';
+		else if (tree && one.tree != '.')
+			letter = one.tree;
+		else if (index)
+			letter = one.index;
+		if (letter == '.' || (letter == 'D' && !gone))
+			continue;
+		if (overwrites && (one.submodule || one.tree == 'A'))
+			continue;
+		// `git rm` has taken it from the index, where stash looks for names.
+		if (command == "stash push" && one.index == 'D')
+			continue;
+		const std::string_view path = s.changed.path(one);
+		if (std::any_of(named.begin(), named.end(),
+		                [&](std::string_view word) { return covers(word, path); }))
+			continue;
+		if (path.empty() || path == ".." || (path.size() > 2 && path.substr(path.size() - 3) == "/..")) {
+			// The current directory is new, or in one that is: so is all in it.
+			here = true;
+			sink.files();
+			continue;
+		}
+		const bool above = starts_with(path, "../");
+		here |= !above;
+		label.clear();
+		if (!above && (from_dot || path.front() == ':' || (path.front() == '-' && !at.options_ended)))
+			label.append("./");
+		label.append(path);
+		sink.add(label, one.kind, what_happened(letter, one.submodule));
+	}
+	if (dot && here) {
+		sink.add(kDot, leshper::pager_kind::word,
+		         command == "restore" && !tree ? "everything staged here" : "everything changed here");
+		sink.put_first(kDot);
+	}
+	if (refs)
+		offer_sources(spec::branch | spec::remote_branch | spec::tag, request, sink);
+	if (all_files)
+		sink.files();
+	// Letters that begin nothing that changed: the user means another file.
+	else if (!request.prefix.empty())
+		sink.files_if_nothing();
+	return changes::offered;
+}
+
+void git_completion::word_begins(const provider_request& request) {
+	git_changes::place where;
+	tl::small_string home;
+	tl::inline_vector<std::string_view, 4> inside;
+	std::size_t at = 0;
+	if (_run == nullptr || !read_place(request, where, home, inside, at))
+		return;
+	const std::string_view command = request.words[at];
+	const std::string_view last = request.words[request.current - 1];
+	// `commit ` and `diff ` are mostly followed by Enter or by an option; behind a
+	// `--` stands a file.
+	const bool files = command == "add" || command == "restore";
+	const bool perhaps = command == "checkout" || command == "diff" || command == "commit"
+	                     || command == "stash" || command == "rm";
+	if (last == "--" ? !files && !perhaps : !files || last.substr(0, 1) == "-")
+		return;
+	if (on_network_filesystem(tl::small_string{where.directory}.c_str()))
+		return;
+	state& s = state_for(request);
+	if (s.program.empty())
+		return;
+	s.changed.ask_ahead(where);
+	if (s.changed.owed() && _owe != nullptr)
+		_owe(_owe_userdata);
+}
+
+bool git_completion::complete(const provider_request& request, provider_sink& sink) const {
+	state& s = state_for(request);
 	const spec::command_spec* const fish =
 		_fish == nullptr ? nullptr : _fish->spec("git", request.knowledge);
 
@@ -658,6 +955,9 @@ bool git_completion::complete(const provider_request& request, provider_sink& si
 		if (v.choice_count == 0 && (v.from == 0 || v.placeholder.empty()))
 			return false;
 	}
+	if (at.what == spec::position::kind::operand && !at.subcommand
+	    && offer_changes(request, at, sink) == changes::offered)
+		return true;
 	if (!complete_from_spec(*s.spec, request, sink))
 		return false;
 	if (at.what == spec::position::kind::option_name && fish != nullptr) {
@@ -752,7 +1052,18 @@ bool git_completion::state::may_ask(std::string_view path) const {
 	});
 	if (saved)
 		return true;
-	if (!s.asked.empty() || s.queue.empty())
+	if (!s.asked.empty() || s.asking_changes)
+		return false;
+	// Somebody may be waiting for this one.
+	if (s.changed.owed()) {
+		lua::run_spec run;
+		s.changed.put(s.program, run);
+		s.asking_changes = !s.program.empty() && _run(_runner, run, &git_completion::changes_answered, this);
+		if (!s.asking_changes)
+			take_changes(nullptr);
+		return true;
+	}
+	if (s.queue.empty())
 		return false;
 	const tl::small_string path = std::move(s.queue.front());
 	s.queue.erase(s.queue.begin());
@@ -762,6 +1073,19 @@ bool git_completion::state::may_ask(std::string_view path) const {
 	if (s.may_ask(path) && s.put(path, *this))
 		s.asked = path;
 	return true;
+}
+
+void git_completion::changes_answered(void* self, const lua::run_outcome& outcome) {
+	static_cast<git_completion*>(self)->take_changes(&outcome);
+}
+
+void git_completion::take_changes(const lua::run_outcome* outcome) {
+	_state->asking_changes = false;
+	const bool settled = _state->changed.answered(outcome);
+	if (_owe != nullptr)
+		_owe(_owe_userdata);
+	if (settled && _ready != nullptr)
+		_ready(_ready_userdata);
 }
 
 [[gnu::cold]] void git_completion::answered(void* self, const lua::run_outcome& outcome) {

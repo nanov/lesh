@@ -96,6 +96,13 @@ public:
 	[[nodiscard]] virtual bool carry_out(const want_completion& what,
 	                                     completion_candidates& answer) = 0;
 
+	// An edit left a blank in front of the cursor (#475): a word may begin here,
+	// and what completing it needs may be fetched ahead. NOTHING MAY WAIT in it.
+	virtual void word_begins(std::string_view line, std::size_t cursor) {
+		(void)line;
+		(void)cursor;
+	}
+
 	// The rows of the last automatic answer that the word still matches (#457).
 	// ON THE KEY PATH: no allocation, no directory read, no Lua. The default is
 	// `later`: a host that cannot filter is asked again after the pause.

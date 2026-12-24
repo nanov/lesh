@@ -384,6 +384,8 @@ struct lesh_registry {
 	std::size_t popup_accepted = no_word;
 	// The automatic query being made is a key's, from what is held (#457).
 	bool popup_from_held = false;
+	// The action being run has waited for its completion already (#475).
+	bool completion_waited = false;
 };
 
 // The editor, for the duration of one action call.

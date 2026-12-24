@@ -2325,10 +2325,10 @@ int32_t lesh_proposal_read(lesh_editor* editor, uint32_t kind, size_t index, cha
 
 // --- Completion, from the action side (#139, F-28/F-30) --------------------
 
-int32_t lesh_complete(lesh_editor* editor, size_t* count_out) {
-	LESH_EDITOR_HANDLE(editor);
-	if (count_out == nullptr)
-		return LESH_ERR_INVAL;
+namespace {
+
+int32_t ask_for_completion(lesh_editor* editor, size_t* count_out,
+                           lesh::leshper::want_completion::patience waits) {
 	*count_out = 0;
 	editor->completion = lesh::leshper::completion_candidates{};
 	editor->completion_ran = false;
@@ -2354,6 +2354,7 @@ int32_t lesh_complete(lesh_editor* editor, size_t* count_out) {
 	asked.follows = editor->automatic;
 	asked.held = editor->automatic && editor->registry->popup_from_held;
 	asked.open = editor->target != nullptr && editor->target->pager.open;
+	asked.waits = waits;
 	asked.popup = editor->automatic ? true
 	              : editor->target != nullptr && editor->target->pager.forced_menu != 0
 	                  ? editor->target->pager.forced_menu - 1
@@ -2371,6 +2372,35 @@ int32_t lesh_complete(lesh_editor* editor, size_t* count_out) {
 		return LESH_ERR_NOTFOUND;
 	editor->completion_ran = true;
 	*count_out = editor->completion.count;
+	return LESH_OK;
+}
+
+} // namespace
+
+int32_t lesh_complete(lesh_editor* editor, size_t* count_out) {
+	LESH_EDITOR_HANDLE(editor);
+	if (count_out == nullptr)
+		return LESH_ERR_INVAL;
+	return ask_for_completion(editor, count_out, lesh::leshper::want_completion::patience::none);
+}
+
+int32_t lesh_complete_or_wait(lesh_editor* editor, size_t* count_out, const char* action,
+                              int32_t* waiting_out) {
+	LESH_EDITOR_HANDLE(editor);
+	if (count_out == nullptr || action == nullptr || waiting_out == nullptr)
+		return LESH_ERR_INVAL;
+	*waiting_out = 0;
+	using patience = lesh::leshper::want_completion::patience;
+	lesh_registry* const reg = editor->registry;
+	const bool waited = reg != nullptr && reg->completion_waited;
+	const int32_t status =
+		ask_for_completion(editor, count_out, waited ? patience::waited : patience::may_wait);
+	if (status != LESH_OK || !editor->completion.waiting || editor->target == nullptr)
+		return status;
+	*waiting_out = 1;
+	reg->pending.push_back(lesh::leshper::completion_wait{
+		editor->target->gen, editor->target->cursor,
+		lesh::leshper::intern_timer_action(*reg, action), editor->automatic && !editor->by_key});
 	return LESH_OK;
 }
 

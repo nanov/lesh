@@ -774,6 +774,15 @@ int32_t lesh_overlay_dismiss(lesh_editor* editor);
  * discarded. */
 int32_t lesh_complete(lesh_editor* editor, size_t* count_out);
 
+/* The same for an action that can be run again (#475): `*waiting_out` is 1 when
+ * a source of this list is still being asked. There are no candidates then and
+ * nothing is to be shown; the host runs `action` once the source has answered,
+ * or after a short while without it, unless the line or the cursor has changed
+ * by then. That run is never told to wait. `lesh_complete` does not wait: its
+ * list is made without such a source. */
+int32_t lesh_complete_or_wait(lesh_editor* editor, size_t* count_out, const char* action,
+                              int32_t* waiting_out);
+
 /* THE COMPLETION SETTINGS (#371): `lesh.complete{}`'s door. A setting is a
  * name and a value, both bytes; a boolean is spelled `true` or `false`.
  *

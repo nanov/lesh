@@ -90,6 +90,8 @@ public:
 	// What may be asked at once. A test refuses a directory here.
 	[[nodiscard]] local_paths& local() const;
 
+	void word_begins(std::string_view line, std::size_t cursor) override;
+
 	[[nodiscard]] bool carry_out(const leshper::want_completion& what,
 	                             leshper::completion_candidates& answer) override;
 

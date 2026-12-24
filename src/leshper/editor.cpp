@@ -783,8 +783,11 @@ effects step(state& current, const event& incoming,
 		// what keeps a timer armed before its action is registered legal.
 		const std::string_view named =
 			timer_action_name(context_of(current).actions(), timer->action);
+		registry& reg = context_of(current).actions();
+		reg.completion_waited = timer->id == k_completion_waited;
 		if (!named.empty())
 			invoke_action(current, named, {}, out);
+		reg.completion_waited = false;
 	} else if (const auto* written = std::get_if<set_buffer>(&incoming)) {
 		// The writes, then what the function asked for (#186 step 2) - by name,
 		// through `invoke_action`, a timer's reasoning: no keys were typed. So
@@ -825,6 +828,14 @@ effects step(state& current, const event& incoming,
 	// function that injects text sees it take effect within the turn that
 	// injected it rather than on the next keystroke.
 	drain_pending(current, out);
+	// A word begins (#475), whether or not the popup opens by itself.
+	if (!(current.gen == before.gen)) {
+		const std::string_view text = current.buffer.text();
+		const std::size_t at = current.cursor.byte_offset();
+		leshper::host* const host = context_of(current).actions().host;
+		if (at > 0 && text[at - 1] == ' ' && host != nullptr)
+			host->word_begins(text, at);
+	}
 	// One branch when `lesh.complete.auto` is off (#453).
 	if (context_of(current).actions().completion.auto_open || current.pager.automatic)
 		follow_typing(current, incoming, before, out);

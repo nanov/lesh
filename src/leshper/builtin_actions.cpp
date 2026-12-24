@@ -522,10 +522,16 @@ bool copy_completion_description(lesh_editor* editor, size_t index) {
 }
 
 // `*offered` is how many candidates went in.
-int32_t offer_completion(lesh_editor* editor, uint32_t* outcome, bool list_only = false,
-                         size_t* offered = nullptr) {
+//
+// `action` is what to run again when a source is not done yet (#475); nothing is
+// offered then.
+int32_t offer_completion(lesh_editor* editor, const char* action, uint32_t* outcome,
+                         bool list_only = false, size_t* offered = nullptr) {
 	size_t count = 0;
-	int32_t status = lesh_complete(editor, &count);
+	int32_t waiting = 0;
+	int32_t status = lesh_complete_or_wait(editor, &count, action, &waiting);
+	if (waiting != 0)
+		return LESH_OK;
 	// No completer wired up. Not an error to report: Tab in a leshper with no
 	// completer is the same ordinary nothing that Tab on an unmatched prefix is.
 	if (status == LESH_ERR_NOTFOUND)
@@ -614,6 +620,10 @@ bool enter_automatic_popup(lesh_editor* editor, const char* move, int32_t* statu
 	return true;
 }
 
+constexpr const char* completion_action(bool as_popup) noexcept {
+	return as_popup ? "complete_popup" : "complete_word";
+}
+
 // ONE TAB, BOTH STEPS (#457): what the names have in common went in, and where
 // the menu is the popup it opens on them at once, on no row. True when it did.
 bool open_popup_on_the_rest(lesh_editor* editor, bool as_popup, uint32_t outcome, size_t offered,
@@ -624,7 +634,7 @@ bool open_popup_on_the_rest(lesh_editor* editor, bool as_popup, uint32_t outcome
 		(void)lesh_pager_force_menu(editor, LESH_PAGER_MENU_POPUP);
 	if (lesh_pager_auto_ask(editor) != LESH_OK)
 		return false;
-	*status = offer_completion(editor, &outcome, true);
+	*status = offer_completion(editor, completion_action(as_popup), &outcome, true);
 	return true;
 }
 
@@ -638,7 +648,7 @@ int32_t complete_as(lesh_editor* editor, bool as_popup) {
 		if (const int32_t forced = lesh_pager_force_menu(editor, LESH_PAGER_MENU_POPUP);
 		    forced != LESH_OK)
 			return forced;
-	int32_t status = offer_completion(editor, &outcome, false, &offered);
+	int32_t status = offer_completion(editor, completion_action(as_popup), &outcome, false, &offered);
 	if (status != LESH_OK || open_popup_on_the_rest(editor, as_popup, outcome, offered, &status))
 		return status;
 
@@ -661,7 +671,7 @@ int32_t complete_as(lesh_editor* editor, bool as_popup) {
 	if (as_popup)
 		(void)lesh_pager_force_menu(editor, LESH_PAGER_MENU_POPUP);
 	offered = 0;
-	status = offer_completion(editor, &outcome, false, &offered);
+	status = offer_completion(editor, completion_action(as_popup), &outcome, false, &offered);
 	if (status == LESH_OK)
 		(void)open_popup_on_the_rest(editor, as_popup, outcome, offered, &status);
 	return status;
@@ -943,7 +953,7 @@ int32_t delete_char_or_list(lesh_editor* editor, const lesh_invocation* how, voi
 	if (cursor < length)
 		return delete_char(editor, how, nullptr);
 	uint32_t outcome = LESH_PAGER_NOTHING;
-	return offer_completion(editor, &outcome, true);
+	return offer_completion(editor, "delete_char_or_list", &outcome, true);
 }
 
 // `clear-screen`: the host clears and repaints once the action returns.
@@ -1240,7 +1250,7 @@ int32_t reverse_menu_complete(lesh_editor* editor, const lesh_invocation*, void*
 		return moved == LESH_ERR_NOTFOUND || moved == LESH_ERR_REFUSED ? LESH_OK : moved;
 	}
 	uint32_t outcome = LESH_PAGER_NOTHING;
-	const int32_t status = offer_completion(editor, &outcome);
+	const int32_t status = offer_completion(editor, "reverse_menu_complete", &outcome);
 	if (status != LESH_OK || outcome != LESH_PAGER_OPENED)
 		return status;
 	// A `list` menu has no entry to be on (#371): it stays a list.
