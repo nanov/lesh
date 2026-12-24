@@ -797,7 +797,7 @@ size_t find_glob_qualifiers(std::string_view p, bool bare, bool hash_q, bool ksh
 			--depth;
 		}
 	}
-	if (depth != 0 || open == std::string_view::npos || open == 0)
+	if (depth != 0 || open == std::string_view::npos)
 		return std::string_view::npos;
 	const std::string_view inside = p.substr(open + 1, p.size() - open - 2);
 	if (inside.size() >= 2 && inside[0] == '#' && inside[1] == 'q')
@@ -805,7 +805,7 @@ size_t find_glob_qualifiers(std::string_view p, bool bare, bool hash_q, bool ksh
 	if (!bare || inside.empty() || inside[0] == '#')
 		return std::string_view::npos;
 	// zsh reads `*(...)` as qualifiers even under kshglob.
-	if (ksh && std::string_view{"@+?!"}.find(p[open - 1]) != std::string_view::npos)
+	if (ksh && open > 0 && std::string_view{"@+?!"}.find(p[open - 1]) != std::string_view::npos)
 		return std::string_view::npos;
 	for (size_t i = 0; i < inside.size(); ++i) {
 		if (inside[i] == '\\') {

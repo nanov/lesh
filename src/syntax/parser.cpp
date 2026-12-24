@@ -991,7 +991,7 @@ private:
 			// keyword that follows is read by require(kw_do) below, after the
 			// separator loop, exactly as the grammar's `sequential_sep do_group`
 			// spells it.
-			while (peek().kind == token_kind::word)
+			while (peek().kind == token_kind::word || group_word())
 				_scratch.push(word_node(advance(), node_kind::word));
 		}
 		// `sequential_sep: ';' linebreak | newline_list` - at most one `;`, and never
@@ -1069,7 +1069,7 @@ private:
 		advance();  // `(`
 		for (;;) {
 			skip_newlines();
-			if (peek().kind != token_kind::word)
+			if (peek().kind != token_kind::word && !group_word())
 				break;
 			_scratch.push(word_node(advance(), node_kind::word));
 		}
@@ -1457,6 +1457,33 @@ private:
 		t.flags |= old.flags & flag_preceded_by_blank;
 		_tree.set_token(_index, t);
 		if (_lexer.incomplete())
+			mark_incomplete();
+		return true;
+	}
+
+	// `ls (a|b)*`: whether the `(` here, where a word belongs, opens a pattern's
+	// group in zsh's grammar. The token becomes that word.
+	[[gnu::noinline]] bool group_word() noexcept {
+		const token old = peek();
+		if (!_word_groups || (old.kind != token_kind::lparen && old.kind != token_kind::arith_command) ||
+		    _index + 1 != _tree.token_count())
+			return false;
+		const uint32_t base = _alias_stack.empty() ? 0 : _alias_stack.back().base;
+		lexer& from = _alias_stack.empty() ? _lexer : _alias_stack.back().lex;
+		if (old.offset < base || old.offset - base >= from.source().size())
+			return false;
+		from.seek(old.offset - base);
+		token t = from.group_word();
+		if (t.length == 0) {
+			from.seek(old.end_offset() - base);
+			return false;
+		}
+		t.offset += base;
+		if (t.is_error())
+			t.error_offset += base;
+		t.flags |= old.flags & flag_preceded_by_blank;
+		_tree.set_token(_index, t);
+		if (from.incomplete())
 			mark_incomplete();
 		return true;
 	}
@@ -2024,7 +2051,7 @@ private:
 		skip_newlines();
 		_scratch.push(parse_command_or_compound());
 		// Any word is an argument but one that closes the construct around.
-		bool argument = peek().kind == token_kind::word;
+		bool argument = peek().kind == token_kind::word || group_word();
 		if (argument) {
 			switch (peek_reserved()) {
 				case reserved::kw_then: case reserved::kw_elif: case reserved::kw_else:
@@ -2826,6 +2853,9 @@ private:
 				if (defined != no_node)
 					return defined;
 			}
+			if ((t.kind == token_kind::lparen || t.kind == token_kind::arith_command) &&
+			    (seen_command_name || (_scratch.size() == mark && !required)) && group_word())
+				continue;
 			// An operator where a word belongs. Emit an error node for it and keep
 			// going: the point of recovery is that the rest of the line still parses.
 			_scratch.push(error_node(advance(), parse_error::unexpected_operator));
@@ -3321,7 +3351,7 @@ private:
 				advance();
 				continue;
 			}
-			if (k == token_kind::word) {
+			if (k == token_kind::word || group_word()) {
 				if (text_of_token(_index).starts_with('[')) [[unlikely]]
 					bracket = extended_bracket;
 				_scratch.push(word_node(advance(), node_kind::word));

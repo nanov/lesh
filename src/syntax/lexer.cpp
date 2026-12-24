@@ -1378,8 +1378,8 @@ token lexer::lex_word(lex_mode mode) noexcept {
 		}
 
 		// zsh's group inside a word (#347); see allow_word_groups.
-		if (c == '(' && _word_groups && mode == lex_mode::command && _position > start &&
-		    _source[_position - 1] != '=') [[unlikely]] {
+		if (c == '(' && _word_groups && mode == lex_mode::command &&
+		    (_position > start ? _source[_position - 1] != '=' : _leading_group)) [[unlikely]] {
 			// All of it is the word's, quotes, blanks and expansions too:
 			// `*(e:'[[ -s $REPLY ]]':)`. Not `f()` and `f ( )`, a definition.
 			uint32_t inside = _position + 1;
@@ -1799,6 +1799,15 @@ uint32_t subscript_end(std::string_view text, uint32_t open, bool inside_double_
 		++p;
 	}
 	return open;
+}
+
+token lexer::group_word() noexcept {
+	_incomplete = false;
+	_too_deep = false;
+	_leading_group = true;
+	const token t = lex_word(lex_mode::command);
+	_leading_group = false;
+	return t;
 }
 
 token lexer::next(lex_mode mode) noexcept {

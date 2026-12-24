@@ -160,6 +160,10 @@ public:
 		_process_subs = on;
 		_equals_subs = on && equals;
 	}
+	// The word that begins with the `(` or `((` at the cursor, where the parser
+	// knows a word belongs: `ls (a|b)*`. A zero-length token when it opens no
+	// group.
+	[[nodiscard]] token group_word() noexcept;
 	[[nodiscard]] constexpr std::string_view source() const noexcept { return _source; }
 
 	// The bytes a token spans. Borrowed from the source, never copied.
@@ -171,6 +175,7 @@ private:
 	std::string_view _source;
 	uint32_t _position = 0;
 	bool _word_groups = false;
+	bool _leading_group = false;
 	bool _ksh_groups = false;
 	bool _amp_redirects = false;
 	bool _zsh_operators = false;
