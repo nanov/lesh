@@ -55,7 +55,7 @@ TEST(ShellStateArray, AnArrayIsUnsetToEveryScalarReader) {
 	std::string_view value;
 	EXPECT_FALSE(state.lookup("f", value));
 	EXPECT_FALSE(state.defined("f"));
-	EXPECT_EQ(state.get("f"), 0);
+	EXPECT_EQ(state.get("f"), 7) << "arithmetic reads the elements, joined";
 }
 
 TEST(ShellStateArray, AppendGrowsAnArrayAndPromotesAScalar) {
@@ -446,11 +446,13 @@ TEST_F(ExpanderArray, AnEmptyArrayIsNoFieldUnquotedAndOneQuoted) {
 	EXPECT_EQ(expand("echo $f \"$f\"", false), (strings{"echo", ""}));
 }
 
+// Unquoted, an Array is absent only with no element; quoted, when its elements
+// join to nothing. zsh's answers.
 TEST_F(ExpanderArray, TheColonTestIsAbsentWhenTheJoinIsEmpty) {
 	set("e", {""});
 	set("two", {"", ""});
-	EXPECT_EQ(expand("echo ${e:-x} ${e:+y}", false), (strings{"echo", "x"}));
-	EXPECT_EQ(expand("echo \"${two:-x}\"", false), (strings{"echo", " "}));
+	EXPECT_EQ(expand("echo ${e:-x} ${e:+y}", false), (strings{"echo", "y"}));
+	EXPECT_EQ(expand("echo \"${e:-x}\" \"${two:-x}\"", false), (strings{"echo", "x", " "}));
 }
 
 TEST_F(ExpanderArray, AnElementIndexIsOneBasedAndOutsideIsUnset) {

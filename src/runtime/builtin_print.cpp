@@ -547,7 +547,9 @@ builtin_result zsh_echo(shell_state& state, char** argv, bool bsd) {
 		if (word[0] != '-')
 			break;
 		if (word[1] == '\0') {
-			++operand;
+			// bash prints it.
+			if (state.current_emulation().shell != emulation::bash)
+				++operand;
 			break;
 		}
 		if (word[std::strspn(word + 1, "neE") + 1] != '\0')
