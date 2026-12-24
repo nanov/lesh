@@ -174,7 +174,11 @@ int tree_walking_executor::condition_integer(std::string_view text, int64_t& out
 		return 0;
 	const arithmetic_result r = evaluate(text, _state);
 	if (!r.ok) {
-		if (!r.assignment_refused)
+		if (r.assignment_refused)
+			return 1;
+		if (_state.opts().on(zsh_opt::opt::zshdiagnostics))
+			report_zsh({}, "%s", r.zsh_error != nullptr ? r.zsh_error : "bad math expression");
+		else
 			report("bad math expression: %s: \"%.*s\"",
 			       r.error != nullptr ? r.error : "invalid expression",
 			       static_cast<int>(text.size()), text.data());

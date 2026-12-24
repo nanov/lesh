@@ -4234,7 +4234,8 @@ bool shell_state::derive_value(uint8_t attrs, uint32_t width, std::string_view r
 				return false;
 			}
 			if (!r.ok) {
-				t_refusal_text.assign(r.error != nullptr ? r.error : "bad math expression");
+				const char* const why = (arithmetic_mode() & arith_zsh) != 0 ? r.zsh_error : r.error;
+				t_refusal_text.assign(why != nullptr ? why : "bad math expression");
 				t_refusal = t_refusal_text.c_str();
 				return false;
 			}
