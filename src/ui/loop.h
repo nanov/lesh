@@ -992,22 +992,13 @@ public:
 	// happens when the sizes disagree or the screen's contents are unknown.
 	void render();
 
-	// Takes an overlay box off the screen before the line under it ends (#270),
-	// with one repaint. A box is about the line being edited: left in the frame
-	// it would go into the scrollback above the command's output, and the
-	// output's first row would land on the box's top rule.
-	void retire_overlay();
-	// THE LAST FRAME OF A LINE (#462): its final text, with the highlighter's
-	// answer to that text and nothing said about an earlier one. Nothing is drawn
-	// when the screen shows it already.
-	void settle_line();
+	// THE LAST FRAME OF A LINE (#462), accepted, cancelled or left by Ctrl-D: the
+	// prompt and the final text in the highlighter's answer to that text, and
+	// nothing else - no suggestion, hint, popup, menu, panel or reserve - with the
+	// cursor at the text's end, so what is written next starts below all of it.
+	// `accepted`: under TRANSIENT_RPROMPT (#370) the right prompt goes too.
+	void settle_line(bool accepted);
 	void settle_marks();
-	// The same for the right prompt, under TRANSIENT_RPROMPT (#370).
-	void retire_right_prompt();
-	// And the completion popup's reserve (#381, ADR-0023 B10): the line is
-	// repainted at the frame's top with the reserve rows erased, so no blank
-	// rows go into the scrollback. One repaint, and only when a reserve was made.
-	void retire_reserve();
 	// Forgets `previous`, so the next render repaints everything.
 	void invalidate() noexcept { _have_previous = false; }
 	// What the terminal can show (#377), recomputed by the session at a
@@ -1574,7 +1565,8 @@ private:
 	// still what the terminal shows, so the paint walks back to its top first.
 	// Read only while `_have_previous` holds; every render clears it.
 	bool _repaint_in_place = false;
-	// True for the one repaint `retire_right_prompt` makes.
+	// True for the one repaint `settle_line` makes.
+	bool _last_frame = false;
 	bool _right_prompt_retired = false;
 	// The reserve this line made for the completion popup (#381), handed back
 	// to every layout until the line ends.
@@ -1875,7 +1867,6 @@ private:
 	std::optional<clock::time_point> _popup_due;
 	leshper::popup_pause _popup_for;
 	void fire_popup_pause(clock::time_point now, turn_result& result);
-	void retire_popup();
 	[[nodiscard]] bool keys_waiting() const noexcept;
 
 	// The `watch` topic (#195; a list since #247). A slot whose `fd` is -1 is

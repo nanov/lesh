@@ -714,7 +714,12 @@ void give_automatic_popup_its_keys(state& current) {
 }
 
 void close_automatic_popup(state& current) {
-	if (!current.pager.automatic)
+	if (current.pager.automatic)
+		close_completion(current);
+}
+
+void close_completion(state& current) {
+	if (!current.pager.open && !current.pager.automatic)
 		return;
 	// Wherever the layer is: a key may have pushed another above it.
 	tl::vector<tl::small_string>& layers = current.keymaps.layers;

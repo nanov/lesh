@@ -10020,3 +10020,83 @@ TEST(UiPty, ASuggestionThatWasNotTakenLeavesWithTheLine) {
 	ASSERT_TRUE(shows(5, "lesh-test>"));
 	EXPECT_TRUE(shows(4, "lesh-test>echo se^C"));
 }
+
+// What comes after a line starts below ALL of it, wherever the cursor was, and
+// the line stands there without what was only offered.
+TEST(UiPty, WhatFollowsALineStartsBelowAllOfItAndNothingElseOfItsFrameStays) {
+	const scratch_home home{kRc};
+	home.write_config("init.lua", "lesh.complete{ menu = 'popup' }\n");
+	std::ofstream{home.path() + "/album.txt"};
+	std::ofstream{home.path() + "/alpha.txt"};
+	// Twelve rows: the later lines are typed on the screen's last ones.
+	constexpr std::uint16_t kColumns = 40;
+	constexpr std::uint16_t kRows = 12;
+	shell_on_a_pty shell{home, "xterm-256color", nullptr, kColumns, kRows};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt)) << "saw: " << shell.seen();
+
+	// The rows above the cursor's end with `rows`, and its own is `last`.
+	const auto stands = [&](std::initializer_list<std::string_view> rows, std::string_view last) {
+		const bool settled = screen_reaches(shell, kColumns, kRows, [&](const replayed_screen& screen) {
+			std::size_t at = screen.cursor_row();
+			if (at < rows.size() || screen.row(screen.cursor_row()) != last)
+				return false;
+			at -= rows.size();
+			for (const std::string_view row : rows)
+				if (screen.row(static_cast<std::uint16_t>(at++)) != row)
+					return false;
+			// Nothing of the old frame under the new prompt.
+			for (++at; at < kRows; ++at)
+				if (!screen.row(static_cast<std::uint16_t>(at)).empty())
+					return false;
+			return true;
+		});
+		EXPECT_TRUE(settled) << replayed_screen{shell.seen(), kColumns, kRows}.dump();
+		return settled;
+	};
+	const auto shows = [&](std::string_view text) {
+		return screen_reaches(shell, kColumns, kRows, [&](const replayed_screen& screen) {
+			return screen.row_holding(text) >= 0;
+		});
+	};
+	const std::string wrapped = "echo " + std::string(30, 'x') + " tail";
+	const std::string first = "lesh-test>echo " + std::string(25, 'x');
+
+	shell.type("cd\r");
+	ASSERT_TRUE(stands({"lesh-test>cd"}, "lesh-test>"));
+
+	// Twice: near the top of the screen, and scrolling at its bottom.
+	for (int round = 0; round < 2; ++round) {
+		SCOPED_TRACE(round);
+		constexpr std::string_view kThree = "\x1b[200~echo 1\necho 2\necho 3\x1b[201~\x1b[A\x1b[A";
+		shell.type(std::string{kThree} + "\r");
+		ASSERT_TRUE(stands({"lesh-test>echo 1", "> echo 2", "> echo 3", "1", "2", "3"}, "lesh-test>"));
+		shell.type(kThree);
+		// The rows are on the screen from the command before; the cursor's is not.
+		ASSERT_TRUE(screen_reaches(shell, kColumns, kRows, [](const replayed_screen& screen) {
+			return screen.row(screen.cursor_row()) == "lesh-test>echo 1";
+		}));
+		shell.type("\x03");
+		ASSERT_TRUE(stands({"lesh-test>echo 1", "> echo 2", "> echo 3^C"}, "lesh-test>"));
+		shell.type(wrapped + "\x01\r");
+		ASSERT_TRUE(stands({first, "xxxxx tail", std::string(30, 'x') + " tail"}, "lesh-test>"));
+	}
+
+	// An open popup goes too, and does not come back under the next prompt.
+	shell.type("cat al\t");
+	ASSERT_TRUE(shows("alpha.txt"));
+	shell.type("\x03");
+	ASSERT_TRUE(stands({"lesh-test>cat al^C"}, "lesh-test>"));
+
+	shell.type("\x04");
+	EXPECT_TRUE(shell.reap().has_value());
+	EXPECT_TRUE(stands({"lesh-test>cat al^C", "lesh-test>"}, ""));
+
+	// The command starts, mark C, directly after the newline under it.
+	std::size_t starts = 0;
+	const std::string& wire = shell.seen();
+	for (std::size_t at = wire.find("\r\n\x1b]133;C;\a"); at != std::string::npos;
+	     at = wire.find("\r\n\x1b]133;C;\a", at + 1))
+		++starts;
+	EXPECT_EQ(starts, shell.count_of("\x1b]133;C;\a")) << shell.seen();
+}

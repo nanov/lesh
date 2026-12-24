@@ -84,6 +84,8 @@ void give_automatic_popup_its_keys(state& current);
 
 // Drops an automatic popup and the layer it holds. Nothing otherwise.
 void close_automatic_popup(state& current);
+// The same for any completion menu or popup, when the line under it ends.
+void close_completion(state& current);
 
 // One turn of the state machine (A-2).
 //
