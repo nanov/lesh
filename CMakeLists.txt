@@ -792,6 +792,8 @@ add_library(lesh_ui STATIC
 	src/ui/spec_completion.h
 	src/ui/directory_cache.cpp
 	src/ui/directory_cache.h
+	src/ui/local_paths.cpp
+	src/ui/local_paths.h
 	src/ui/directory_picker.cpp
 	src/ui/directory_picker.h
 	src/ui/consoles.cpp

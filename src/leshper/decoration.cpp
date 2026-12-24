@@ -116,6 +116,12 @@ bool decorations::forget(std::string_view reactor) {
 	return false;
 }
 
+void decorations::drop_texts() noexcept {
+	for (layer& one : _layers)
+		one.texts.clear();
+	_texts.clear();
+}
+
 void decorations::clear() noexcept {
 	// `clear()` and not assignment, on all three: the capacity a steady state of
 	// keystrokes grew to is the whole reason a warm line does not allocate, and

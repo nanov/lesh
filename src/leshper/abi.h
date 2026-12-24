@@ -522,7 +522,11 @@ int32_t lesh_request_superseded(const lesh_request* request, int32_t* out);
  *
  * With no shell attached to the token the tables are empty and $PATH is the
  * process environment's - what a leshper embedded in something that is not this
- * shell sees. */
+ * shell sees.
+ *
+ * LESH_ERR_REFUSED on the last frame of an accepted line (#462), which waits for
+ * no slow filesystem, when only one of those has the answer. Not known is not
+ * LESH_COMMAND_UNKNOWN: a highlighter leaves the name plain. */
 int32_t lesh_request_command_kind(const lesh_request* request,
                                   const char* name, size_t length, uint32_t* out);
 

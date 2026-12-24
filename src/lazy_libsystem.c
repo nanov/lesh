@@ -42,7 +42,7 @@
 	X(cos) X(cosh) X(dirfd) X(dup2) X(execve) X(exit) X(exp) X(fchmod) X(fchown) X(fclose) \
 	X(fcntl) X(feof) X(ferror) X(fflush) X(fgets) X(flock) X(fmod) X(fnmatch) X(fopen) X(fork) \
 	X(fprintf) X(fpurge) X(fputc) X(fputs) X(fread) X(free) X(freelocale) X(frexp) X(fstat) \
-	X(fstatfs) X(fsync) X(ftruncate) X(fwrite) X(getcwd) X(getegid) X(getentropy) X(getenv) \
+	X(fstatfs) X(fsync) X(ftruncate) X(fwrite) X(getcwd) X(getegid) X(getentropy) X(getenv) X(getfsstat) \
 	X(geteuid) X(getgid) X(getgrgid) X(gethostname) X(getpgid) X(getpgrp) X(getpid) X(getppid) X(getpwnam) \
 	X(getpwuid) X(getrlimit) X(getrusage) X(getuid) X(getxattr) X(ioctl) X(isatty) X(kevent64) \
 	X(kill) X(kqueue) X(ldexp) X(listxattr) X(localtime_r) X(log) X(log10) X(log2) X(lseek) \

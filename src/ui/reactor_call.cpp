@@ -33,6 +33,7 @@ void take_snapshot(request_snapshot& into, const leshper::state& target,
 	// not obviously wrong at the point of use. A caller that wants one sets it
 	// after (see the field's note, and `event_loop::notify_reactors`).
 	into.host = nullptr;
+	into.at_once = false;
 	into.tick = 0;
 }
 
@@ -81,6 +82,7 @@ void run_reactor_here(std::string_view reactor, lesh_reactor_fn fn, void* userda
 	// stamp itself is the caller's - it knows whose shell this is; what belongs
 	// here is that the copy is now COMPLETE.
 	token.host = snapshot.host;
+	token.at_once = snapshot.at_once;
 	token.superseded = &superseded;
 	// WHO THE CANCELLATION POLL YIELDS TO (#202). Empty for every caller that is
 	// not a fiber, which is what makes the poll cost exactly the atomic load it

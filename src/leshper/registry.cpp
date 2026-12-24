@@ -2214,8 +2214,12 @@ int32_t lesh_request_command_kind(const lesh_request* request, const char* name,
 	// The documented fallback that used to live here - empty tables and the
 	// process environment's `$PATH` - is `ui::environment_knowledge`'s, behind
 	// `host::classify_command`, where the `$PATH` sweep it needs now lives too.
-	if (request->host != nullptr)
-		*out = request->host->classify_command(given);
+	if (request->host != nullptr) {
+		if (!request->at_once)
+			*out = request->host->classify_command(given);
+		else if (!request->host->classify_command_at_once(given, *out))
+			return LESH_ERR_REFUSED;
+	}
 	memo_store(request->command_kinds, given, *out);
 	return LESH_OK;
 }

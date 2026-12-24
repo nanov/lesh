@@ -368,6 +368,11 @@ struct reactor_lane {
 	// Whether this reactor's tokens carry the shell's host (#151), copied from
 	// its dispatch entry so a rerun stamps what a keystroke's send would.
 	bool host_stamped = false;
+	// A send no compute has finished for: what this reactor has on the screen is
+	// not its answer to the line (#462).
+	bool owes = false;
+	// The text its last applied batch was about.
+	leshper::generation applied;
 	fiber::fiber* self = nullptr;
 
 	// THE PENDING RERUN (#424): the virtual-clock tick it is due at, 0 for none.
@@ -1167,6 +1172,11 @@ void event_loop::leave_read() {
 	// Before `leave_raw`, because until it returns the terminal is still the
 	// loop's - the byte goes out the way every other byte the terminal receives
 	// does (#98).
+	//
+	// Below the WHOLE frame (#462): a hint or a panel may be open under the line,
+	// and it goes first.
+	if (_have_previous)
+		settle_line(false);
 	if (_have_previous && _previous.screen.cursor().column != 0 && _fds.output >= 0)
 		write_all(_fds.output, "\r\n");
 	// The terminal's own cursor shape back (#405), for whatever runs next: the
@@ -2306,9 +2316,9 @@ void event_loop::carry_out(const leshper::effects& produced) {
 				// prompt. `$?` = 130 and the user's INT trap are the SHELL's, and
 				// `finish_cancelled_line` is how they are asked for - the loop still
 				// does not own exit statuses, it owns the handoff.
-				retire_overlay();
-				retire_popup();
-				retire_reserve();
+				// The line stays on the screen in front of its `^C` (#462).
+				if (_have_previous)
+					settle_line(false);
 				if (_options.manage_terminal || _fds.output >= 0)
 					write_all(_fds.output, "^C\r\n");
 				apply_edit(_state, leshper::position{}, _state.buffer.end_position(), "");
@@ -2323,6 +2333,9 @@ void event_loop::carry_out(const leshper::effects& produced) {
 				// And an open Ctrl-R picker (#251): Ctrl-C is SIGINT, never a key
 				// the picker's map could see, so it ends the line under it.
 				leshper::end_picker(_state);
+				// And an open completion menu or popup, for the same reason: left
+				// open, it and its keys would be the next line's (#462).
+				leshper::close_completion(_state);
 				// The same rule accept follows, on both halves of what was applied.
 				_state.marks.clear();
 				_state.proposals.clear();
@@ -2496,6 +2509,7 @@ void event_loop::send_to_lane(reactor_lane& lane, std::uint32_t kinds, bool host
 	// mid-walk sees it at its next poll, abandons, and loops back to `recv`;
 	// a reactor parked on `recv` is woken by the send itself.
 	lane.superseded.store(true, std::memory_order_relaxed);
+	lane.owes = true;
 	lane.inbox.send(kinds);
 }
 
@@ -2715,9 +2729,12 @@ void event_loop::reactor_body(fiber::scheduler& on, void* userdata) {
 		++lane.computes;
 		run_reactor_here(lane.name, lane.fn, lane.userdata, lane.computing,
 		                 lane.superseded, lane.batch,
-		                 reactor_cooperation{&event_loop::reactor_yield, &lane});
+		                 lane.computing.at_once
+		                     ? reactor_cooperation{}
+		                     : reactor_cooperation{&event_loop::reactor_yield, &lane});
 		lane.batch.priority = lane.priority;
 		lane.owner->apply_reactor_batch(lane);
+		lane.owes = lane.superseded.load(std::memory_order_relaxed);
 		// THE RERUN IT ASKED FOR (#424), unless the compute was superseded: a
 		// send has replaced it, and the compute that send starts asks for itself.
 		// A batch dropped as stale still counts - the rerun sees the line as it
@@ -2784,6 +2801,7 @@ void event_loop::apply_reactor_batch(reactor_lane& lane) {
 	         "reactor %s gen=%llu status=%d spans=%zu", lane.name.c_str(),
 	         static_cast<unsigned long long>(lane.batch.computed_against.value()),
 	         static_cast<int>(lane.batch.status), lane.batch.spans.size());
+	lane.applied = lane.batch.computed_against;
 	if (!take_batch(lane.batch))
 		return;
 	// AND THE EDITOR HEARS ABOUT THE ARRIVAL: `step` carries the same drop rule,
@@ -2872,6 +2890,19 @@ void event_loop::render() {
 	leshper::layout_input in = input_for(_state, _options.prompt, _options.continuation);
 	if (!_right_prompt_retired)
 		in.right_prompt = _options.right_prompt;
+	// THE LAST FRAME OF A LINE (#462) is the prompt and the text, whatever else
+	// the state still has open, and the cursor at the text's end: what is
+	// written next starts below all of it.
+	if (_last_frame) {
+		in.buffer = _state.buffer.text();
+		in.cursor = _state.buffer.end_position();
+		in.marks = &_state.marks;
+		in.pager = nullptr;
+		in.picker = nullptr;
+		in.overlay = {};
+	}
+	const bool picking = _state.picker.active && !_last_frame;
+	const bool paneled = !_state.panels.open.empty() && !_last_frame;
 	// THE SEMANTIC PROMPT MARKS (#405): where OSC 133 A, P and B go.
 	const bool marking = _integrate && _options.terminal.marks;
 	in.semantic_marks = marking;
@@ -2916,14 +2947,14 @@ void event_loop::render() {
 	// `history` or `directories`.
 	const bool popup = in.pager != nullptr && in.pager->showing()
 	                   && in.pager->menu == leshper::complete_menu::popup;
-	if (popup || !_state.panels.open.empty() || _state.picker.active) {
+	if (popup || paneled || picking) {
 		apply_chrome_settings();
 		in.chrome = &_component_chrome[0];
 		for (std::size_t c = 0; c < leshper::ui_component_count; ++c)
 			in.component_chrome[c] = &_component_chrome[c];
 	}
-	if ((!_state.panels.open.empty() || popup || _state.picker.active) && _registry != nullptr) {
-		if (!_state.panels.open.empty() || _state.picker.active)
+	if ((paneled || popup || picking) && _registry != nullptr) {
+		if (paneled || picking)
 			leshper::attach_panels(in, _state, _registry->panels);
 		// EACH COMPONENT'S PENS, RESOLVED WHEN THE THEME CHANGED and read by
 		// pointer otherwise (#381 follow-up): a paint does no lookup at all.
@@ -3523,43 +3554,49 @@ void event_loop::assert_quiesced() const noexcept {
 // Accept, and the port
 // ---------------------------------------------------------------------------
 
-void event_loop::retire_overlay() {
-	// Only a box that is ON SCREEN costs a repaint: the common accept has none,
-	// and the check is a pointer and two integer compares.
-	if (!_have_previous || _fds.output < 0 || leshper::visible_overlay(_state) == nullptr)
-		return;
-	_state.marks.dismiss_overlay(_state.gen.value());
-	render();
+void event_loop::settle_marks() {
+	for (const tl::unique<reactor_lane>& each : _lanes) {
+		reactor_lane& lane = *each;
+		// `applied`: a rerun may be pending for a line it has answered already.
+		if (!lane.owes || lane.fn == nullptr || lane.applied == _state.gen)
+			continue;
+		// THE HIGHLIGHTER ANSWERS NOW. The send replaces whatever it was doing, so
+		// its one slice gives that up, takes this and runs to the end: a parse of
+		// microseconds, and questions to the shell's tables and the system's disk
+		// (`editor_host::classify_command_at_once`).
+		if (lane.host_stamped && !_sched.group_parked(group_index(fiber_group::emitters))) {
+			send_to_lane(lane, LESH_EVENT_BUFFER_CHANGED, true, tick_now());
+			lane.arriving.at_once = true;
+			_sched.run_one_slice(*lane.self);
+			if (!lane.owes)
+				continue;
+		}
+		// ANYBODY ELSE IS NOT WAITED FOR: a history walk, a Lua function. What they
+		// said was about an earlier line - colours on the wrong bytes, a suggestion
+		// in the middle of the text - so it goes.
+		if (_state.marks.forget(lane.name))
+			_needs_render = true;
+	}
 }
 
-void event_loop::retire_popup() {
-	// THE POPUP'S ROWS BACK BEFORE ANYTHING IS WRITTEN UNDER THE LINE (#453).
-	// The key that ended the line closed it in the editor's state, in this same
-	// turn, and the screen still shows it.
-	if (!_have_previous || _fds.output < 0 || _previous.popup_rect.rows == 0
-	    || _state.pager.showing())
+void event_loop::settle_line(bool accepted) {
+	if (_fds.output < 0)
 		return;
-	render();
-}
-
-void event_loop::retire_right_prompt() {
-	// TRANSIENT_RPROMPT (#370): the accepted line's frame without the right
-	// prompt. Off - zsh's default - the right prompt stays in the scrollback.
-	if (!_options.transient_right_prompt || _options.right_prompt.empty() || !_have_previous
-	    || _fds.output < 0)
-		return;
-	_right_prompt_retired = true;
-	render();
-	_right_prompt_retired = false;
-}
-
-void event_loop::retire_reserve() {
-	if (_line_reserve == 0)
-		return;
+	settle_marks();
+	// A SUGGESTION NOBODY TOOK IS NOT PART OF THE LINE, and neither is any other
+	// text drawn into it: fish and zsh-autosuggestions take theirs off too.
+	_state.marks.drop_texts();
+	// The rows kept free for a popup above the line go with it (#381), and no
+	// question goes to the terminal: its answer would be the command's.
 	_line_reserve = 0;
-	if (!_have_previous || _fds.output < 0)
-		return;
+	_ask_position = false;
+	// TRANSIENT_RPROMPT (#370) is about accepted lines. Off - zsh's default - the
+	// right prompt stays in the scrollback.
+	_right_prompt_retired = accepted && _options.transient_right_prompt;
+	_last_frame = true;
 	render();
+	_last_frame = false;
+	_right_prompt_retired = false;
 }
 
 std::optional<std::int32_t> event_loop::accept_current_line() {
@@ -3571,18 +3608,17 @@ std::optional<std::int32_t> event_loop::accept_current_line() {
 	// for the function and its repaint still owed - and the scrollback should
 	// read as Enter's does, the prompt and the line that ran above its output,
 	// not the output under whatever the function drew.
-	if (!_have_previous && _fds.output >= 0)
-		render();
-	retire_overlay();
-	retire_popup();
-	retire_right_prompt();
-	retire_reserve();
+	//
+	// AND SO DOES ONE WHOSE FRAME IS BEHIND IT (#462): the keys before this Enter
+	// may have come in the same read, with no frame between, or in the turns the
+	// highlighter was still at work. What stays on the screen is the line that
+	// runs, in its colours, whatever the timing was.
+	settle_line(true);
 	// The output under a popup back before the newline (#406).
 	settle_save_under();
 
-	// The cursor is left wherever the layout put it; the command's output has to
-	// start on a fresh row below the edit line (F-39 scrolls output above the
-	// prompt, which only works if the prompt is the last thing on screen).
+	// The last frame left the cursor at the end of the text, so the command's
+	// output starts on a fresh row below the whole of it (F-39).
 	// THE COMMAND STARTS (#405), in the same write: OSC 133;C, the command
 	// as the title, the terminal's own cursor shape. A blank line runs
 	// nothing, so its prompt's D is bare.
@@ -3683,6 +3719,7 @@ std::optional<std::int32_t> event_loop::accept_current_line() {
 	// A picker accept closed its picker before the line was accepted; this is
 	// for an accept that came some other way while one was open (#251).
 	leshper::end_picker(_state);
+	leshper::close_completion(_state);
 	begin_prompt_integration();
 	_needs_render = true;
 	render();

@@ -67,7 +67,7 @@ echo x >a >b 2> >(cat); echo x >a >b > >(cat); cat a b
 { echo out; echo err >&2 } >f 2> >(sed s/^/2/); echo -; cat f
 
 --- `exec` to one is not waited for
-x=$(exec 2> >(cat); echo e1 >&2; echo o1); echo $x | tr ' ' '\n' | sort; mkfifo w; exec 3> >(cat; echo >w); echo o2 >&3; exec 3>&-; read r <w; echo end
+x=$(exec 2> >(cat); echo e1 >&2; echo o1); echo $x | tr ' ' '\n' | sort; exec 3> >(cat; : >written); echo o2 >&3; exec 3>&-; until [[ -e written ]]; do sleep 0.01; done; echo end
 
 --- in a background job
 cat <(echo bg) & wait

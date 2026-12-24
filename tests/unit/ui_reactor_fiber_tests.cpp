@@ -1106,3 +1106,85 @@ TEST(UiReactorFiber, TheLaterRegistrationsSpanWinsWhicheverBatchLandsFirst) {
 	EXPECT_EQ(d.loop.editor().marks.spans()[0].style_id, 1u);
 	EXPECT_EQ(lesh_reactor_set_paint_priority(&d.reg, "nobody", 1), LESH_ERR_NOTFOUND);
 }
+
+TEST(UiReactorFiber, AnAcceptedLineIsNotLeftToAHeldBackHighlighter) {
+	// #462. Both reactors have answered "a" and are held in the middle of a later
+	// text when the line is accepted. The highlighter is run to its end for the
+	// final text before the last frame; the other one is not waited for, and what
+	// it said about "a" is gone.
+	fake_shell shell;
+	driven d;
+	d.loop.attach_shell(shell);
+	walker& highlighter = d.reactor("highlighter", LESH_EVENT_BUFFER_CHANGED);
+	walker& other = d.reactor("other", LESH_EVENT_BUFFER_CHANGED);
+	d.start();
+	d.tty.type("a");
+	ASSERT_TRUE(d.turn_until([&] { return d.loop.applied_batches() == 2u; }));
+
+	highlighter.units = 1000;
+	other.units = 1000;
+	d.tty.type("b");
+	d.loop.turn(0);
+	ASSERT_EQ(highlighter.started, 2u);
+	ASSERT_EQ(highlighter.finished, 1u) << "it must be held for this to be the case under test";
+	d.tty.type("c");
+	d.loop.turn(0);
+	ASSERT_EQ(highlighter.finished, 1u);
+
+	std::vector<std::string> said;
+	shell.on_execute = [&] {
+		for (const auto& layer : d.loop.editor().marks.layers())
+			for (const auto& span : layer.spans)
+				said.push_back(std::string{std::string_view{layer.reactor}} + ":"
+				               + std::to_string(span.end));
+	};
+	ASSERT_TRUE(d.loop.accept_current_line().has_value());
+	EXPECT_EQ(shell.executed, "abc");
+	EXPECT_EQ(said, std::vector<std::string>{"highlighter:3"});
+	EXPECT_EQ(highlighter.buffers.back(), "abc");
+	EXPECT_EQ(other.finished, 1u);
+}
+
+TEST(UiReactorFiber, ACommandNobodyMayAskAboutStaysPlainInTheLastFrame) {
+	// #462: not known is not "no such command", which is red.
+	class slow_disk final : public lesh::leshper::host {
+	public:
+		[[nodiscard]] std::uint32_t classify_command(std::string_view) const override {
+			++asked;
+			return LESH_COMMAND_EXTERNAL;
+		}
+		[[nodiscard]] bool classify_command_at_once(std::string_view name,
+		                                            std::uint32_t& kind) const override {
+			kind = LESH_COMMAND_UNKNOWN;
+			return name != "far";
+		}
+		[[nodiscard]] bool carry_out(const want_completion&, completion_candidates&) override {
+			return false;
+		}
+		mutable int asked = 0;
+	};
+	fake_shell shell;
+	slow_disk disk;
+	owned_highlighter highlighter;
+	driven d;
+	d.loop.attach_shell(shell, &disk);
+	ASSERT_EQ(register_reactors(d.reg, highlighter.get()), 1u);
+	d.start();
+	d.tty.type("far 'x'; near");
+	d.loop.turn(0);
+	ASSERT_EQ(d.loop.applied_batches(), 0u) << "it yields at its first poll, and is held there";
+
+	std::vector<std::string> said;
+	shell.on_execute = [&] {
+		for (const auto& span : d.loop.editor().marks.spans()) {
+			char name[64];
+			std::size_t length = 0;
+			ASSERT_EQ(lesh_style_name(&d.reg, span.style_id, name, sizeof name, &length), LESH_OK);
+			said.push_back(std::to_string(span.start) + "-" + std::to_string(span.end) + " "
+			               + std::string{name, length});
+		}
+	};
+	ASSERT_TRUE(d.loop.accept_current_line().has_value());
+	EXPECT_EQ(said, (std::vector<std::string>{"4-7 string.single", "9-13 command.unknown"}));
+	EXPECT_EQ(disk.asked, 0);
+}

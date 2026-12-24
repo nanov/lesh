@@ -9,6 +9,8 @@
 #include "ui/completion.h"
 #include "ui/directory_cache.h"
 #include "ui/editor_host.h"
+#include "ui/local_paths.h"
+#include "leshper/abi.h"
 #include "ui/shell_knowledge.h"
 #include "ui/shell_state_knowledge.h"
 #include "runtime/shell_state.h"
@@ -509,4 +511,83 @@ TEST_F(UiDirectoryCache, TheHostClassifiesThroughTheCache) {
 	EXPECT_EQ(lesh::ui::classify_command_name(shell, "tool", &cache), command_kind::unknown);
 	shell.unset_path();
 	EXPECT_EQ(lesh::ui::classify_command_name(shell, "tool", &cache), command_kind::unknown);
+}
+
+// ---------------------------------------------------------------------------
+// The answer that may not wait (#462). `dead` stands for a mount whose server is
+// gone: everything in it is there and executable, so an answer about it is proof
+// that it was asked.
+// ---------------------------------------------------------------------------
+
+TEST_F(UiDirectoryCache, APathIsWalkedToTheMountAndNoFurther) {
+	const std::string dead = std::filesystem::canonical(dir("dead")).string();
+	const std::string root = std::filesystem::path{dead}.parent_path().string();
+	make_executable(dead + "/tool");
+	std::filesystem::create_directories(root + "/a/b");
+	std::filesystem::create_symlink("../dead", root + "/a/relative");
+	std::filesystem::create_symlink(dead + "/tool", root + "/a/absolute");
+	std::filesystem::create_symlink("loop", root + "/a/loop");
+
+	lesh::ui::local_paths local;
+	local.refresh();
+	EXPECT_TRUE(local.reaches(dead + "/tool", ""));
+	local.refuse(dead);
+	EXPECT_FALSE(local.reaches(dead, ""));
+	EXPECT_FALSE(local.reaches(dead + "/tool", ""));
+	EXPECT_FALSE(local.reaches(root + "/a/relative/tool", ""));
+	EXPECT_FALSE(local.reaches(root + "/a/absolute", ""));
+	EXPECT_FALSE(local.reaches(root + "/a/b/../../dead/tool", ""));
+	EXPECT_FALSE(local.reaches("./tool", dead));
+	EXPECT_FALSE(local.reaches("../../dead/tool", root + "/a/b"));
+	EXPECT_FALSE(local.reaches("tool", "")) << "relative to nobody knows where";
+	EXPECT_TRUE(local.reaches(root + "/a/b/../loop/x", "")) << "ELOOP is an answer";
+	EXPECT_TRUE(local.reaches(root + "/nothing/here", ""));
+	EXPECT_TRUE(local.reaches("../a", root + "/a"));
+}
+
+TEST_F(UiDirectoryCache, AnAcceptedLinesCommandIsAnsweredWithoutAskingADeadMount) {
+	const std::string bin = dir("bin");
+	const std::string dead = std::filesystem::canonical(dir("dead")).string();
+	make_executable(bin + "/tool");
+	make_executable(dead + "/far");
+	std::filesystem::create_symlink(dead + "/far", bin + "/link");
+	lesh::testing::fake_knowledge shell;
+	shell.define("ll", command_kind::alias);
+	shell.set_variable("PWD", dead);
+	lesh::ui::editor_host host{&shell, nullptr, &cache};
+	host.local().refuse(dead);
+
+	const auto at_once = [&](std::string_view name) -> std::string {
+		std::uint32_t kind = 99;
+		if (!host.classify_command_at_once(name, kind))
+			return "not known";
+		return kind == LESH_COMMAND_EXTERNAL  ? "external"
+		       : kind == LESH_COMMAND_ALIAS   ? "alias"
+		       : kind == LESH_COMMAND_UNKNOWN ? "unknown"
+		                                      : "?";
+	};
+	// Cold, and warm: the listing answers where it can.
+	for (const bool warm : {false, true}) {
+		if (warm)
+			cache.warm_path(bin);
+		shell.set_path(bin);
+		EXPECT_EQ(at_once("ll"), "alias");
+		EXPECT_EQ(at_once("tool"), "external");
+		EXPECT_EQ(at_once("nothing"), "unknown");
+		EXPECT_EQ(at_once("link"), "not known") << "a link into the mount";
+		EXPECT_EQ(at_once(bin + "/tool"), "external");
+		EXPECT_EQ(at_once("./far"), "not known");
+		// A mount on `$PATH` hides nothing behind it, and leaves the rest open.
+		shell.set_path(dead + ":" + bin);
+		EXPECT_EQ(at_once("tool"), "external");
+		EXPECT_EQ(at_once("nothing"), "not known");
+	}
+
+	// WHAT TYPING WAS TOLD STANDS, for this line.
+	EXPECT_EQ(host.classify_command(dead + "/far"), LESH_COMMAND_EXTERNAL);
+	EXPECT_EQ(at_once(dead + "/far"), "external");
+	EXPECT_EQ(at_once(dead + "/fa"), "not known");
+	host.command_boundary();
+	host.local().refuse(dead);
+	EXPECT_EQ(at_once(dead + "/far"), "not known");
 }

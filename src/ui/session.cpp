@@ -1344,6 +1344,7 @@ void session::refresh_prompt() {
 	// so this is where an entry's kept kind goes stale: a `chmod +x` the command
 	// just ran is seen by the next highlight and the next Tab.
 	_directories.command_boundary();
+	_host.command_boundary();
 	// And fish's completion directories' watch (#308): a changed directory
 	// forgets the specs read from it.
 	_completion_providers.command_boundary();

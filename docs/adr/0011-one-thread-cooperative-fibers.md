@@ -9,7 +9,8 @@ architecture review, the tick statement and the later notes — and implemented 
 #198, #199, #200, #201 and #202. Amended by #206 (the yield's price), #208
 (phase 2a: execution as a fiber), #209 (phase 2b: `read` awaits its
 descriptor), #242 (an input wait ends at an abandoning Ctrl-C) and #217 (the
-timed wait takes descriptors) and #455 (readers of the line share its parse).
+timed wait takes descriptors), #455 (readers of the line share its parse) and
+#462 (the last frame of an accepted line waits for the highlighter alone).
 The library evidence is the research note,
 [2026-08-26 stackful fibers: Tarantool and minicoro](../superpowers/research/2026-08-26-stackful-fibers-tarantool-minicoro.md).
 
@@ -463,6 +464,18 @@ again after each yield and is told "stale"; and a text an action is still stagin
 is parsed beside the line's, in a second arena, never over it. The token ABI
 keeps its snapshot: a reactor written against it still sees text and nothing
 else.
+
+**The last frame of an accepted line has its highlighting** (#462). Enter used
+to abandon whatever was computing, and to draw nothing: keys read together with
+their Enter left a prompt with no text behind it. Now a frame that is behind the
+line is drawn before the command starts, and if the highlighter has not answered
+the final text it gets one slice with no yield in it. No other reactor is waited
+for. What one had said about an earlier text is dropped from that frame.
+That slice may not wait for a filesystem that can hang. The shell's tables, the
+cached listings and files on the system's own disk answer. For a command
+anywhere else (a network mount, FUSE, an automounter, another disk under
+`/Volumes`) it takes the answer given while the line was typed, and with none it
+leaves the word plain. Not known is not `command.unknown`, which is red.
 
 **Asio was considered and declined.** Asio has no stackful coroutines of its own,
 so "Asio instead of minicoro" means Asio plus C++20 stackless coroutines, and

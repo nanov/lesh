@@ -175,6 +175,9 @@ public:
 	// screen would have dismissed nothing the user can see.
 	bool forget(std::string_view reactor);
 
+	// Every virtual text goes and the colours stay: a line's last frame (#462).
+	void drop_texts() noexcept;
+
 	// Every layer goes. The loop's line boundary: an accepted or cancelled line
 	// takes its decorations with it, or the next line would open painted in the
 	// colours of the one before it.
