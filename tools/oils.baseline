@@ -1039,24 +1039,24 @@ pass	sh-specific	builtin-echo:73	echo builtin should disallow typed args - varia
 pass	zsh-specific	builtin-echo:73	echo builtin should disallow typed args - variable
 pass	zsh-specific	builtin-echo:81	echo -en
 pass	bash-specific	builtin-echo:93	echo -ez (invalid flag)
-FAIL	sh-specific	builtin-echo:93	echo -ez (invalid flag)
+pass	sh-specific	builtin-echo:93	echo -ez (invalid flag)
 pass	common	builtin-echo:107	echo -e with embedded newline
 pass	common	builtin-echo:118	echo -e line continuation
 pass	zsh-specific	builtin-echo:129	echo -e with C escapes
 pass	zsh-specific	builtin-echo:137	echo -e with whitespace C escapes
 pass	zsh-specific	builtin-echo:142	\0
-FAIL	common	builtin-echo:147	\c stops processing input
+pass	common	builtin-echo:147	\c stops processing input
 pass	zsh-specific	builtin-echo:155	echo -e with hex escape
-FAIL	common	builtin-echo:164	echo -e with octal escape
+pass	common	builtin-echo:164	echo -e with octal escape
 pass	zsh-specific	builtin-echo:173	echo -e with 4 digit unicode escape
 pass	zsh-specific	builtin-echo:185	echo -e with 8 digit unicode escape
 pass	zsh-specific	builtin-echo:197	\0377 is the highest octal byte
 pass	zsh-specific	builtin-echo:206	\0400 is one more than the highest octal byte
-FAIL	common	builtin-echo:219	\0777 is out of range
+pass	common	builtin-echo:219	\0777 is out of range
 pass	zsh-specific	builtin-echo:234	incomplete hex escape
 FAIL	bash-specific	builtin-echo:243	\x
 pass	zsh-specific	builtin-echo:243	\x
-FAIL	common	builtin-echo:256	incomplete octal escape
+pass	common	builtin-echo:256	incomplete octal escape
 pass	zsh-specific	builtin-echo:265	incomplete unicode escape
 pass	zsh-specific	builtin-echo:277	\u6
 pass	zsh-specific	builtin-echo:289	\0 \1 \8
@@ -1194,7 +1194,6 @@ FAIL	bash-specific	builtin-kill:224	kill -l 0 INT lists both signals
 pass	zsh-specific	builtin-kill:224	kill -l 0 INT lists both signals
 FAIL	bash-specific	builtin-kill:236	kill -9999 is an invalid signal
 FAIL	bash-specific	builtin-kill:251	kill -15 %% kills current job
-FAIL	zsh-specific	builtin-kill:287	kill -15 %- kills previous job
 pass	common	builtin-kill:319	kill multiple pids at once
 FAIL	zsh-specific	builtin-kill:333	kill pid and job at once
 FAIL	bash-specific	builtin-kill:345	Numeric signal out of range - OSH may send it anyway

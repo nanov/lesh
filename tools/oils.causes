@@ -901,11 +901,6 @@ builtin-bash:18	sh	usage-status
 builtin-bracket:709	sh	sh-extension
 builtin-cd:54	sh	too-many
 builtin-cd:488	sh	misc
-builtin-echo:93	sh	echo-escapes
-builtin-echo:147	sh	echo-escapes
-builtin-echo:164	sh	echo-escapes
-builtin-echo:219	sh	echo-escapes
-builtin-echo:256	sh	echo-escapes
 builtin-eval-source:164	sh	usage-status
 builtin-fc:249	sh	too-many
 builtin-getopts:43	sh	getopts
