@@ -101,7 +101,7 @@ pass	zsh-specific	append:105	error: append used like env prefix
 pass	bash-specific	append:115	myarray[1]+=s - Append to element
 pass	zsh-specific	append:115	myarray[1]+=s - Append to element
 pass	zsh-specific	append:125	myarray[-1]+=s - Append to last element
-FAIL	bash-specific	append:134	Try to append list to element
+pass	bash-specific	append:134	Try to append list to element
 pass	zsh-specific	append:134	Try to append list to element
 pass	zsh-specific	append:157	Strings have value semantics, not reference semantics
 pass	bash-specific	append:164	typeset s+=
@@ -242,12 +242,12 @@ pass	zsh-specific	array:63	array with empty string
 pass	bash-specific	array:68	Retrieve index
 pass	zsh-specific	array:68	Retrieve index
 pass	zsh-specific	array:73	Retrieve out of bounds index
-FAIL	bash-specific	array:78	Negative index
+pass	bash-specific	array:78	Negative index
 pass	zsh-specific	array:78	Negative index
-FAIL	bash-specific	array:84	Negative index and sparse array
-FAIL	bash-specific	array:121	Negative index and sparse array
+pass	bash-specific	array:84	Negative index and sparse array
+pass	bash-specific	array:121	Negative index and sparse array
 pass	zsh-specific	array:121	Negative index and sparse array
-FAIL	bash-specific	array:142	Length after unset
+pass	bash-specific	array:142	Length after unset
 pass	bash-specific	array:157	Retrieve index that is a variable
 pass	zsh-specific	array:157	Retrieve index that is a variable
 pass	bash-specific	array:163	Retrieve index that is a variable without $
@@ -255,7 +255,7 @@ pass	zsh-specific	array:163	Retrieve index that is a variable without $
 pass	bash-specific	array:169	Retrieve index that is a command sub
 pass	zsh-specific	array:169	Retrieve index that is a command sub
 pass	bash-specific	array:174	Retrieve array indices with ${!a}
-FAIL	bash-specific	array:179	Retrieve sparse array indices with ${!a}
+pass	bash-specific	array:179	Retrieve sparse array indices with ${!a}
 pass	bash-specific	array:187	${!a[1]} is named ref in bash
 pass	bash-specific	array:196	${!a} on array
 pass	bash-specific	array:209	All elements unquoted
@@ -273,7 +273,7 @@ pass	bash-specific	array:303	Set element with var ref
 pass	bash-specific	array:310	Set element with array ref
 pass	zsh-specific	array:329	Slice of array with [@]
 pass	zsh-specific	array:337	Negative slice begin
-FAIL	bash-specific	array:347	Negative slice length
+pass	bash-specific	array:347	Negative slice length
 pass	bash-specific	array:353	Slice with arithmetic
 pass	zsh-specific	array:361	Number of elements
 pass	bash-specific	array:366	Length of an element
@@ -295,17 +295,17 @@ FAIL	bash-specific	array:479	Tilde expansion within array
 pass	zsh-specific	array:479	Tilde expansion within array
 pass	zsh-specific	array:485	Brace Expansion within Array
 pass	zsh-specific	array:490	array default
-FAIL	bash-specific	array:495	Singleton Array Copy and Assign.  OSH can't index strings with ints
+pass	bash-specific	array:495	Singleton Array Copy and Assign.  OSH can't index strings with ints
 pass	zsh-specific	array:520	declare -a / local -a is empty array
-FAIL	bash-specific	array:540	Create sparse array
+pass	bash-specific	array:540	Create sparse array
 pass	zsh-specific	array:540	Create sparse array
-FAIL	bash-specific	array:554	Create sparse array implicitly
+pass	bash-specific	array:554	Create sparse array implicitly
 pass	zsh-specific	array:554	Create sparse array implicitly
-FAIL	bash-specific	array:567	Append sparse arrays
+pass	bash-specific	array:567	Append sparse arrays
 pass	zsh-specific	array:567	Append sparse arrays
-FAIL	bash-specific	array:581	Slice of sparse array with [@]
+pass	bash-specific	array:581	Slice of sparse array with [@]
 pass	zsh-specific	array:581	Slice of sparse array with [@]
-FAIL	bash-specific	array:612	a[$x$y] on LHS and RHS
+pass	bash-specific	array:612	a[$x$y] on LHS and RHS
 pass	zsh-specific	array:612	a[$x$y] on LHS and RHS
 pass	zsh-specific	array:629	Dynamic parsing of LHS a[$code]=value
 pass	bash-specific	array:650	Dynamic parsing of RHS ${a[$code]}
@@ -317,23 +317,23 @@ pass	zsh-specific	array:721	test -v a[i] with arith expressions
 pass	bash-specific	array:758	More arith expressions in [[ -v array[expr]] ]]
 pass	zsh-specific	array:758	More arith expressions in [[ -v array[expr]] ]]
 pass	bash-specific	array:823	Regression: Assigning with out-of-range negative index
-FAIL	bash-specific	array:846	Regression: Negative index in [[ -v a[index] ]]
-FAIL	bash-specific	array:868	Regression: Negative out-of-range index in [[ -v a[index] ]]
+pass	bash-specific	array:846	Regression: Negative index in [[ -v a[index] ]]
+pass	bash-specific	array:868	Regression: Negative out-of-range index in [[ -v a[index] ]]
 pass	zsh-specific	array:868	Regression: Negative out-of-range index in [[ -v a[index] ]]
-FAIL	bash-specific	array:906	Regression: unset a[-2]: out-of-bound negative index should cause error
-FAIL	bash-specific	array:930	Regression: Out-of-bound negative offset for ${a[@]:offset}
+pass	bash-specific	array:906	Regression: unset a[-2]: out-of-bound negative index should cause error
+pass	bash-specific	array:930	Regression: Out-of-bound negative offset for ${a[@]:offset}
 pass	zsh-specific	array:930	Regression: Out-of-bound negative offset for ${a[@]:offset}
-FAIL	bash-specific	array:954	Regression: Array length after unset
+pass	bash-specific	array:954	Regression: Array length after unset
 pass	zsh-specific	array:954	Regression: Array length after unset
-FAIL	bash-specific	array:975	Regression: ${a[@]@Q} crash with `a[0]=x a[2]=y`
-FAIL	bash-specific	array:994	Regression: silent out-of-bound negative index in ${a[-2]} and $((a[-2]))
+pass	bash-specific	array:975	Regression: ${a[@]@Q} crash with `a[0]=x a[2]=y`
+pass	bash-specific	array:994	Regression: silent out-of-bound negative index in ${a[-2]} and $((a[-2]))
 pass	zsh-specific	array:994	Regression: silent out-of-bound negative index in ${a[-2]} and $((a[-2]))
 pass	zsh-specific	array-assign:6	Indexed LHS without spaces, and +=
-FAIL	bash-specific	array-assign:31	Indexed LHS with spaces
+pass	bash-specific	array-assign:31	Indexed LHS with spaces
 pass	bash-specific	array-assign:46	Nested a[i[0]]=0
 FAIL	bash-specific	array-assign:64	Multiple LHS array words
 FAIL	bash-specific	array-assign:122	LHS array is protected with shopt -s eval_unsafe_arith, e.g. 'a[$(echo 2)]'
-FAIL	bash-specific	array-assign:161	file named a[ is  not executed
+pass	bash-specific	array-assign:161	file named a[ is  not executed
 pass	zsh-specific	array-assign:189	More fragments like a[  a[5  a[5 +  a[5 + 3]
 FAIL	zsh-specific	array-assign:267	Are quotes allowed?
 pass	bash-specific	array-assign:299	Tricky parsing - a[ a[0]=1 ]=X  a[ a[0]+=1 ]+=X
@@ -375,7 +375,7 @@ pass	bash-specific	array-assoc:484	nameref and assoc array
 pass	bash-specific	array-assoc:518	${!ref} and assoc array
 pass	bash-specific	array-assoc:540	printf -v and assoc array
 FAIL	zsh-specific	array-assoc:540	printf -v and assoc array
-FAIL	bash-specific	array-assoc:592	Implicit increment of keys
+pass	bash-specific	array-assoc:592	Implicit increment of keys
 pass	bash-specific	array-assoc:602	test -v assoc[key]
 pass	zsh-specific	array-assoc:644	test -v with dynamic parsing
 pass	zsh-specific	array-assoc:667	[[ -v assoc[key] ]]
@@ -396,25 +396,25 @@ FAIL	bash-specific	array-compat:16	Array Decay with IFS
 pass	sh-specific	array-compat:16	Array Decay with IFS
 pass	bash-specific	array-compat:23	User arrays decay
 pass	zsh-specific	array-compat:23	User arrays decay
-FAIL	bash-specific	array-compat:60	Assign to array index without initialization
+pass	bash-specific	array-compat:60	Assign to array index without initialization
 pass	zsh-specific	array-compat:60	Assign to array index without initialization
-FAIL	bash-specific	array-compat:66	a[40] grows array
+pass	bash-specific	array-compat:66	a[40] grows array
 pass	zsh-specific	array-compat:66	a[40] grows array
 pass	zsh-specific	array-compat:74	array decays to string when comparing with [[ a = b ]]
 pass	bash-specific	array-compat:94	Apply vectorized operations on ${a[*]}
 pass	zsh-specific	array-compat:94	Apply vectorized operations on ${a[*]}
-FAIL	bash-specific	array-compat:105	value.BashArray internal representation - Indexed
+pass	bash-specific	array-compat:105	value.BashArray internal representation - Indexed
 pass	bash-specific	array-compat:158	value.BashArray internal representation - Assoc (ordering is a problem)
 FAIL	bash-specific	array-literal:3	Tilde expansions in RHS of [k]=v (BashArray)
 pass	zsh-specific	array-literal:3	Tilde expansions in RHS of [k]=v (BashArray)
 pass	zsh-specific	array-literal:13	Tilde expansions in RHS of [k]=v (BashAssoc)
-FAIL	bash-specific	array-literal:30	index increments without [k]= (BashArray)
-FAIL	bash-specific	array-literal:44	[k]=$v and [k]="$@" (BashArray)
+pass	bash-specific	array-literal:30	index increments without [k]= (BashArray)
+pass	bash-specific	array-literal:44	[k]=$v and [k]="$@" (BashArray)
 pass	bash-specific	array-literal:77	[k]=$v and [k]="$@" (BashAssoc)
-FAIL	bash-specific	array-literal:111	append to element (BashArray)
-FAIL	bash-specific	array-literal:171	Evaluation order (1)
-FAIL	bash-specific	array-literal:183	Evaluation order (2)
-FAIL	bash-specific	array-literal:194	Evaluation order (3)
+pass	bash-specific	array-literal:111	append to element (BashArray)
+pass	bash-specific	array-literal:171	Evaluation order (1)
+pass	bash-specific	array-literal:183	Evaluation order (2)
+pass	bash-specific	array-literal:194	Evaluation order (3)
 pass	bash-specific	array-literal:213	[k1]=v1 (BashArray)
 pass	bash-specific	array-literal:226	[k1]=v1 (BashAssoc)
 pass	zsh-specific	array-literal:226	[k1]=v1 (BashAssoc)
@@ -422,58 +422,58 @@ pass	bash-specific	array-literal:236	[k1]=v1 looking like brace expansions (Bash
 pass	zsh-specific	array-literal:236	[k1]=v1 looking like brace expansions (BashAssoc)
 pass	bash-specific	array-literal:254	BashArray cannot be changed to BashAssoc and vice versa
 pass	zsh-specific	array-literal:254	BashArray cannot be changed to BashAssoc and vice versa
-FAIL	bash-specific	array-sparse:67	test length
+pass	bash-specific	array-sparse:67	test length
 pass	zsh-specific	array-sparse:67	test length
 pass	zsh-specific	array-sparse:84	test "declare -p sp"
-FAIL	bash-specific	array-sparse:129	+=
+pass	bash-specific	array-sparse:129	+=
 pass	zsh-specific	array-sparse:129	+=
-FAIL	bash-specific	array-sparse:158	a[i]=v
+pass	bash-specific	array-sparse:158	a[i]=v
 pass	zsh-specific	array-sparse:158	a[i]=v
-FAIL	bash-specific	array-sparse:187	Negative index with a[i]=v
+pass	bash-specific	array-sparse:187	Negative index with a[i]=v
 FAIL	zsh-specific	array-sparse:187	Negative index with a[i]=v
-FAIL	bash-specific	array-sparse:208	a[i]=v with BigInt
+pass	bash-specific	array-sparse:208	a[i]=v with BigInt
 FAIL	zsh-specific	array-sparse:208	a[i]=v with BigInt
-FAIL	bash-specific	array-sparse:234	Negative out-of-bound index with a[i]=v (1/2)
-FAIL	bash-specific	array-sparse:263	Negative out-of-bound index with a[i]=v (2/2)
+pass	bash-specific	array-sparse:234	Negative out-of-bound index with a[i]=v (1/2)
+pass	bash-specific	array-sparse:263	Negative out-of-bound index with a[i]=v (2/2)
 pass	bash-specific	array-sparse:293	xtrace a+=()
-FAIL	bash-specific	array-sparse:309	unset -v a[i]
-FAIL	bash-specific	array-sparse:373	unset -v a[i] with out-of-bound negative index
-FAIL	bash-specific	array-sparse:403	unset -v a[i] for max index
+pass	bash-specific	array-sparse:309	unset -v a[i]
+pass	bash-specific	array-sparse:373	unset -v a[i] with out-of-bound negative index
+pass	bash-specific	array-sparse:403	unset -v a[i] for max index
 pass	zsh-specific	array-sparse:403	unset -v a[i] for max index
-FAIL	bash-specific	array-sparse:428	[[ -v a[i] ]]
+pass	bash-specific	array-sparse:428	[[ -v a[i] ]]
 pass	zsh-specific	array-sparse:428	[[ -v a[i] ]]
-FAIL	bash-specific	array-sparse:477	[[ -v a[i] ]] with invalid negative index
+pass	bash-specific	array-sparse:477	[[ -v a[i] ]] with invalid negative index
 pass	bash-specific	array-sparse:520	((sp[i])) and ((sp[i]++))
 pass	zsh-specific	array-sparse:520	((sp[i])) and ((sp[i]++))
-FAIL	bash-specific	array-sparse:566	((sp[i])) and ((sp[i]++)) with invalid negative index
+pass	bash-specific	array-sparse:566	((sp[i])) and ((sp[i]++)) with invalid negative index
 pass	zsh-specific	array-sparse:566	((sp[i])) and ((sp[i]++)) with invalid negative index
-FAIL	bash-specific	array-sparse:593	${sp[i]}
+pass	bash-specific	array-sparse:593	${sp[i]}
 pass	zsh-specific	array-sparse:593	${sp[i]}
-FAIL	bash-specific	array-sparse:632	${sp[i]} with negative invalid index
+pass	bash-specific	array-sparse:632	${sp[i]} with negative invalid index
 pass	zsh-specific	array-sparse:632	${sp[i]} with negative invalid index
-FAIL	bash-specific	array-sparse:673	${a[@]:offset:length}
+pass	bash-specific	array-sparse:673	${a[@]:offset:length}
 pass	zsh-specific	array-sparse:673	${a[@]:offset:length}
 FAIL	bash-specific	array-sparse:745	${@:offset:length}
 pass	zsh-specific	array-sparse:745	${@:offset:length}
 FAIL	zsh-specific	array-sparse:791	${a[@]:BigInt}
-FAIL	bash-specific	array-sparse:846	${a[@]}
+pass	bash-specific	array-sparse:846	${a[@]}
 pass	zsh-specific	array-sparse:846	${a[@]}
-FAIL	bash-specific	array-sparse:859	${a[@]#...}
+pass	bash-specific	array-sparse:859	${a[@]#...}
 pass	zsh-specific	array-sparse:859	${a[@]#...}
-FAIL	bash-specific	array-sparse:883	${a[@]/pat/rep}
+pass	bash-specific	array-sparse:883	${a[@]/pat/rep}
 pass	zsh-specific	array-sparse:883	${a[@]/pat/rep}
-FAIL	bash-specific	array-sparse:915	${a[@]@P}, ${a[@]@Q}, and ${a[@]@a}
+pass	bash-specific	array-sparse:915	${a[@]@P}, ${a[@]@Q}, and ${a[@]@a}
 pass	bash-specific	array-sparse:950	${a[@]-unset}, ${a[@]:-empty}, etc.
 pass	zsh-specific	array-sparse:950	${a[@]-unset}, ${a[@]:-empty}, etc.
 pass	bash-specific	array-sparse:972	${a-}
 pass	zsh-specific	array-sparse:972	${a-}
 pass	bash-specific	array-sparse:988	${!a[0]}
-FAIL	bash-specific	array-sparse:1004	${!a[@]}
-FAIL	bash-specific	array-sparse:1020	"${a[*]}"
+pass	bash-specific	array-sparse:1004	${!a[@]}
+pass	bash-specific	array-sparse:1020	"${a[*]}"
 pass	zsh-specific	array-sparse:1020	"${a[*]}"
 FAIL	bash-specific	array-sparse:1037	compgen -F _set_COMPREPLY
 pass	bash-specific	array-sparse:1198	Regression: a[-1]=1
-FAIL	bash-specific	array-sparse:1218	Initializing indexed array with ([index]=value)
+pass	bash-specific	array-sparse:1218	Initializing indexed array with ([index]=value)
 pass	common	assign:4	Env value doesn't persist
 pass	common	assign:12	Env value with equals
 pass	common	assign:16	Env binding can use preceding bindings, but not subsequent ones
@@ -538,15 +538,15 @@ pass	zsh-specific	assign:664	declare -A dict does not remove existing arrays (OS
 pass	zsh-specific	assign:679	"readonly -a arr" and "readonly -A dict" should not not remove existing arrays
 pass	zsh-specific	assign:702	"declare -a arr" and "readonly -a a" creates an empty array (OSH)
 pass	zsh-specific	assign:751	readonly array should not be modified by a+=(1)
-FAIL	bash-specific	assign-deferred:7	typeset a[3]=4
-FAIL	bash-specific	assign-deferred:16	typeset -a a[1]=a a[3]=c
-FAIL	bash-specific	assign-deferred:23	local a[3]=4
+pass	bash-specific	assign-deferred:7	typeset a[3]=4
+pass	bash-specific	assign-deferred:16	typeset -a a[1]=a a[3]=c
+pass	bash-specific	assign-deferred:23	local a[3]=4
 pass	bash-specific	assign-deferred:50	export a[7]=8
 pass	zsh-specific	assign-deferred:71	'builtin' prefix is allowed on assignments
 pass	sh-specific	assign-deferred:81	'command' prefix is allowed on assignments
 pass	bash-specific	assign-deferred:95	is 'builtin' prefix and array allowed?  OSH is smarter
 pass	bash-specific	assign-deferred:106	is 'command' prefix and array allowed?  OSH is smarter
-FAIL	bash-specific	assign-dialects:6	K and V are variables in (( array[K] = V ))
+pass	bash-specific	assign-dialects:6	K and V are variables in (( array[K] = V ))
 pass	zsh-specific	assign-dialects:21	test -v with strings
 pass	bash-specific	assign-dialects:39	test -v with arrays
 pass	bash-specific	assign-dialects:89	test -v with assoc arrays
@@ -571,7 +571,7 @@ pass	zsh-specific	assign-extended:536	declare -pg var
 pass	bash-specific	assign-extended:554	ble.sh: eval -- "$(declare -p var arr)"
 pass	bash-specific	assign-extended:580	declare -p and value.Undef
 pass	zsh-specific	assign-extended:580	declare -p and value.Undef
-FAIL	bash-specific	assign-extended:601	eval -- "$(declare -p arr)" (restore arrays w/ unset elements)
+pass	bash-specific	assign-extended:601	eval -- "$(declare -p arr)" (restore arrays w/ unset elements)
 pass	zsh-specific	assign-extended:601	eval -- "$(declare -p arr)" (restore arrays w/ unset elements)
 pass	bash-specific	assign-extended:617	declare -p UNDEF (and typeset) -- prints something to stderr
 FAIL	sh-specific	assign-extended:617	declare -p UNDEF (and typeset) -- prints something to stderr
@@ -643,7 +643,7 @@ pass	zsh-specific	ble-idioms:89	recursive arith: array elements
 pass	common	ble-idioms:98	dynamic arith varname: assign
 pass	common	ble-idioms:113	dynamic arith varname: read
 pass	bash-specific	ble-idioms:151	is-array with ${var@a}
-FAIL	bash-specific	ble-idioms:175	Sparse array with big index
+pass	bash-specific	ble-idioms:175	Sparse array with big index
 pass	zsh-specific	ble-idioms:175	Sparse array with big index
 pass	bash-specific	ble-idioms:209	shift unshift reverse
 pass	zsh-specific	ble-idioms:209	shift unshift reverse
@@ -656,7 +656,7 @@ FAIL	zsh-specific	ble-idioms:347	Issue #1069 [49] BUG: \return 0 does not work (
 pass	zsh-specific	ble-idioms:376	Issue #1069 [52] BUG: \builtin local v=1 fails
 pass	bash-specific	ble-idioms:394	Issue #1069 [53] BUG: a[1 + 1]=2, etc. fails
 pass	zsh-specific	ble-idioms:394	Issue #1069 [53] BUG: a[1 + 1]=2, etc. fails
-FAIL	bash-specific	ble-idioms:425	Issue #1069 [53] - LHS array parsing a[1 + 2]=3 (see spec/array-assign for more)
+pass	bash-specific	ble-idioms:425	Issue #1069 [53] - LHS array parsing a[1 + 2]=3 (see spec/array-assign for more)
 pass	zsh-specific	ble-idioms:465	Issue #1069 [56] BUG: declare -p unset does not print any error message
 pass	common	ble-idioms:495	Issue #1069 [57] BUG: variable v is invisible after IFS= eval 'local v=...'
 pass	common	ble-idioms:509	Issue #1069 [57] - Variable v should be visible after IFS= eval 'local v=...'
@@ -1692,14 +1692,14 @@ pass	zsh-specific	builtin-vars:400	Unset invalid variable name
 pass	common	builtin-vars:416	Unset nonexistent variable
 pass	common	builtin-vars:423	Unset -v
 pass	common	builtin-vars:436	Unset -f
-FAIL	bash-specific	builtin-vars:450	Unset array member
+pass	bash-specific	builtin-vars:450	Unset array member
 pass	zsh-specific	builtin-vars:450	Unset array member
 pass	zsh-specific	builtin-vars:466	Unset errors
 FAIL	bash-specific	builtin-vars:487	Unset wrong type
 pass	zsh-specific	builtin-vars:487	Unset wrong type
 FAIL	bash-specific	builtin-vars:540	unset -v assoc (related to issue #661)
 pass	zsh-specific	builtin-vars:565	unset assoc errors
-FAIL	bash-specific	builtin-vars:579	Unset array member with dynamic parsing
+pass	bash-specific	builtin-vars:579	Unset array member with dynamic parsing
 pass	sh-specific	builtin-vars:595	Use local twice
 pass	zsh-specific	builtin-vars:595	Use local twice
 pass	bash-specific	builtin-vars:608	Local without variable is still unset!
@@ -1707,8 +1707,8 @@ pass	sh-specific	builtin-vars:608	Local without variable is still unset!
 pass	zsh-specific	builtin-vars:608	Local without variable is still unset!
 FAIL	sh-specific	builtin-vars:622	local after readonly
 pass	zsh-specific	builtin-vars:622	local after readonly
-FAIL	bash-specific	builtin-vars:647	unset a[-1] (bf.bash regression)
-FAIL	bash-specific	builtin-vars:676	unset a[-1] in sparse array (bf.bash regression)
+pass	bash-specific	builtin-vars:647	unset a[-1] (bf.bash regression)
+pass	bash-specific	builtin-vars:676	unset a[-1] in sparse array (bf.bash regression)
 pass	common	case_:6	Case statement
 FAIL	bash-specific	case_:25	Case statement with ;;&
 pass	zsh-specific	case_:44	Case statement with ;&
@@ -2850,7 +2850,7 @@ pass	sh-specific	strict-options:96	continue at top level is NOT an error
 pass	bash-specific	strict-options:102	break at top level is NOT an error
 pass	sh-specific	strict-options:102	break at top level is NOT an error
 pass	common	strict-options:107	empty argv WITHOUT strict_argv
-FAIL	bash-specific	strict-options:187	automatically creating arrays WITHOUT strict_array
+pass	bash-specific	strict-options:187	automatically creating arrays WITHOUT strict_array
 pass	zsh-specific	strict-options:187	automatically creating arrays WITHOUT strict_array
 pass	common	subshell:3	Subshell exit code
 pass	common	subshell:9	Subshell with redirects

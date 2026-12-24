@@ -136,10 +136,7 @@ public:
 		  _displaced_hook_runner(state.exchange_hook_runner(this)) {
 		note_shell_started();
 	}
-	~tree_walking_executor() override {
-		(void)_state.exchange_hook_runner(_displaced_hook_runner);
-		tl::free(_spare_pool);
-	}
+	~tree_walking_executor() override { (void)_state.exchange_hook_runner(_displaced_hook_runner); }
 	tree_walking_executor(const tree_walking_executor&) = delete;
 	tree_walking_executor& operator=(const tree_walking_executor&) = delete;
 
@@ -1193,6 +1190,10 @@ private:
 	[[nodiscard]] bool refuse_element_append(std::string_view name, bool list);
 	[[nodiscard]] int glob_assignment(std::string_view text, tl::arena_blocks& blocks,
 	                                  tl::arena_array<std::string_view>& traced);
+	[[nodiscard]] bool apply_indexed_list(const syntax::tree& t, const syntax::node& list,
+	                                      std::string_view name, bool append, expander& ex,
+	                                      lesh::tl::arena_blocks& blocks,
+	                                      lesh::tl::arena_array<std::string_view>& elements);
 	[[nodiscard]] bool insert_elements(std::string_view name, int64_t at,
 	                                   std::span<const std::string_view> with);
 	[[nodiscard]] bool apply_whole_assignment(const syntax::tree& t, syntax::node_index n,
@@ -1958,7 +1959,6 @@ private:
 	// substitutions. A command substitution is a fork that inherits the count,
 	// so recursion through `$(eval ...)` stops too rather than forking on.
 	int _source_depth = 0;
-	char* _spare_pool = nullptr;  // the block of the last nested pool
 	// The status an ABANDONED line leaves, while that unwind is in flight. See
 	// abandon_line.
 	std::optional<int> _abandoned_with;
@@ -2049,6 +2049,10 @@ private:
 	control_flow _held_flow = control_flow::normal;
 	int _held_level = 0;
 	int _trap_returned = 0;  // the status of the last trap that ended with `return`
+	// What the last `$( )` parsed its body into, kept for the next one: 32 KB
+	// taken and given back each time was 6% of `$(:)`, and more whenever malloc
+	// had no other block of that size.
+	tl::unique<tl::buffer_pool> _body_pool;
 };
 
 } // namespace lesh::runtime

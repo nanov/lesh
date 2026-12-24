@@ -534,7 +534,7 @@ TEST(ShellStateArray, UnderKshArraysAScalarWriteIsElementZero) {
 
 static_assert(zsh_opt::subscript_index(0, true) == 1);
 static_assert(zsh_opt::subscript_index(-1, true) == -1);
-static_assert(zsh_opt::subscript_index(INT64_MAX, true) == INT64_MAX);
+static_assert(zsh_opt::subscript_index(INT64_MAX, true) == zsh_opt::kHighestIndex);
 static_assert(zsh_opt::subscript_index(0, false) == 0);
 
 TEST_F(ExpanderArray, OnlyOneUnbracedSubscriptBinds) {
@@ -762,14 +762,12 @@ TEST(ShellStateArray, AnElementWriteToAScalarWritesItsCharacters) {
 	EXPECT_EQ(value, "aYZYXc");
 }
 
-TEST(ShellStateArray, UnderBasharraysAScalarRefusesAnElementWrite) {
+TEST(ShellStateArray, UnderBasharraysAnElementWriteMakesAScalarAnArray) {
 	shell_state state;
 	state.install_emulation({emulation::bash, true});
 	ASSERT_TRUE(state.set("s", "abc"));
-	EXPECT_FALSE(state.set_element("s", 1, "X"));
-	std::string_view value;
-	ASSERT_TRUE(state.lookup("s", value));
-	EXPECT_EQ(value, "abc");
+	EXPECT_TRUE(state.set_element("s", 2, "X"));
+	EXPECT_EQ(elements_of(state, "s"), (strings{"abc", "X"}));
 }
 
 TEST(ShellStateArray, SpliceReplacesDeletesInsertsAndPads) {
@@ -860,6 +858,18 @@ TEST(ShellStateArray, ClearElementBlanksAndKeepsTheCount) {
 	EXPECT_EQ(elements_of(state, "f"), (strings{"a", "", "c"}));
 	state.mark_readonly("f");
 	EXPECT_FALSE(state.clear_element("f", 1));
+}
+
+TEST_F(ExecutorArray, ARangeToTheHighestSubscriptIsToTheEnd) {
+	EXPECT_EQ(run("setopt ksharrays; f=(a b c); g=(\"${f[1,9223372036854775807]}\");"
+	              " h=(\"${f[9223372036854775807,9223372036854775807]}\");"
+	              " f[1,9223372036854775807]=(X)"),
+	          0);
+	EXPECT_EQ(elements_of(state, "g"), (strings{"b c"}));
+	EXPECT_EQ(elements_of(state, "h"), (strings{""}));
+	EXPECT_EQ(elements_of(state, "f"), (strings{"a", "X"}));
+	EXPECT_NE(run("f[9223372036854775807]=x"), 0);
+	EXPECT_EQ(elements_of(state, "f"), (strings{"a", "X"}));
 }
 
 // --- typeset -U (#479) --------------------------------------------------------

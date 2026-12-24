@@ -100,3 +100,9 @@ f=1.5; i=0; (( i++, f++ )); echo $i $f
 i=0; (( i++, i++, i++, i++, i++, i++, i++, i++, i++, i++ )); echo $i
 k=0; (( k++, k = k + 0.5 )); echo $k
 export e=1; (( e++, z = 1. )); echo $e $(printenv e)
+
+--- a value that names itself twice ends at the recursion limit, wherever it is read (#481)
+for x in x+x 'x+=x' 'x+=(0||x)' 'x?x:x' 'x&&x||x' '(x)*(x)' '1/0+x+x'; do (( x )); echo $?; let x; echo $?; (echo $((x)); echo no); echo $?; (a=(1 2); echo ${a[x]}; echo no); echo $?; done
+
+--- a chain of names is 254 deep
+for ((i = 0; i < 254; i++)); do typeset "x$i=x$((i + 1))"; done; x254=5; echo $((x0)); x254=x255 x255=5; (echo $((x0))); x255=x256; echo $((x0)); echo no

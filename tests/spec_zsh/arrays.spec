@@ -271,11 +271,6 @@ a=2 f[a]=x b=$f[2]; echo $b
 { f=(a b); f[0]=z; } 2>/dev/null
 echo not reached
 
---- a negative write before the start is refused [divergence: zsh prepends the element; lesh refuses, as the owner decided]
-f=(y b z); f[-4]=q
-echo not reached
-=== expect [status: 1] [stderr]
-
 --- an element write to a readonly array is refused
 f=(a); readonly f; f[1]=x
 echo not reached

@@ -24,3 +24,12 @@ a=(1 2 3 4); echo ${a[@]:x} ${a[@]:1:x} ${s:a[0]:a[1]}; set -- p q r; echo ${@:x
 --- arithmetic: a constant past the range wraps
 echo $((9223372036854775808)) $((18446744073709551616)) $((0xffffffffffffffff)) $((99999999999999999999))
 a=9223372036854775808; echo $((a)) $((a + 1)) $((-9223372036854775808)); declare -i i=18446744073709551617; echo $i
+
+--- a value that names itself twice ends at the recursion limit, wherever it is read (#481)
+for x in x+x 'x+=x' 'x+=(0||x)' 'x?x:x' 'x&&x||x' '(x)*(x)' '1/0+x+x'; do (( x )); echo $?; [[ x -eq 1 ]]; echo $?; let x; echo $?; (echo $((x)); echo no); echo $?; (a=(1 2); echo ${a[x]}; echo no); echo $?; done 2>/dev/null
+
+--- so does an element that names itself twice
+b=('b[0]+b[0]'); (echo $((b[0])); echo no) 2>/dev/null; echo $?
+
+--- a chain of names is 1,022 deep and no deeper
+for ((i = 0; i < 1022; i++)); do printf -v "x$i" %s "x$((i + 1))"; done; x1022=5; echo $((x0)); x1022=x1023 x1023=5; (echo $((x0))) 2>/dev/null; echo $?

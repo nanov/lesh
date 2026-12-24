@@ -15,6 +15,7 @@
 #include "substrate/grapheme.h"
 #include "substrate/unicode_ctype.h"
 
+#include "leshtl/decimal.h"
 #include "syntax/lexer.h"
 
 #include <algorithm>
@@ -1610,7 +1611,8 @@ int64_t expander::word_search(const subscript_flags& f,
 void expander::apply_flagged_group(const subscript_flags* fa, const subscript_flags* fb,
                                    bool range, int64_t a, int64_t b, array_view elements,
                                    subscript_state& now, std::string_view& value,
-                                   uint32_t& first, uint32_t& last) noexcept {
+                                   uint32_t& first, uint32_t& last,
+                                   const array_indices& gapped) noexcept {
 	const bool list = now == subscript_state::list;
 	const bool ksh = _options.on(zsh_opt::opt::ksharrays);
 	const int64_t n = list ? last - first : static_cast<int64_t>(grapheme::characters(value));
@@ -1665,6 +1667,10 @@ void expander::apply_flagged_group(const subscript_flags* fa, const subscript_fl
 				const int64_t base = ksh ? 1 : 0;
 				const int64_t answer = found != 0 ? found - base : f.how == 'i' ? n + 1 - base : 0;
 				value = int_to_scratch(static_cast<int>(answer));
+				if (gapped.count != 0 && answer + base != 0) [[unlikely]]  // its index (#349)
+					value = own_field(tl::decimal{
+						static_cast<uint64_t>(found != 0 ? gapped.at[found - 1] : gapped.end()) + 1 -
+						static_cast<uint64_t>(base)}.view());
 				now = subscript_state::scalar;
 			} else if (found == 0) {
 				// `(R)` finding nothing is index 0, which kshzerosubscript
@@ -1764,10 +1770,13 @@ expansion_status expander::read_subscript_side(std::string_view text, subscript_
 		}
 	}
 	end = unnested(text, ',', true);
-	const expansion_status s = evaluate_arithmetic(text.substr(0, end), value);
-	if (end == std::string_view::npos)
+	// bash's comma is arithmetic's: `${a[1,3]}` is `${a[3]}` (#349).
+	if (end == std::string_view::npos || _options.on(zsh_opt::opt::basharrays))
 		end = text.size();
-	value = zsh_opt::subscript_index(value, ksh);
+	const expansion_status s = evaluate_arithmetic(text.substr(0, end), value);
+	// Without ksharrays a side is what was written, INT64_MIN included.
+	if (ksh) [[unlikely]]
+		value = zsh_opt::subscript_index(value, true);
 	return s;
 }
 
@@ -1836,13 +1845,19 @@ expansion_status expander::flagged_write_subscript(std::string_view name,
 			return s;
 	}
 	parameter_value v;
-	const bool set = _params.lookup_value(name, v) && !v.is_hash;
+	const bool set = _params.lookup_value(name, v) && !v.is_hash();
 	const bool list = set && v.is_array;
 	const std::string_view value = set && !list ? v.scalar : std::string_view{};
 	const int64_t n = list ? v.elements.count : static_cast<int64_t>(grapheme::characters(value));
 	const auto at = [&](const subscript_flags& f, int64_t plain, bool at_end) {
-		return f.present ? flagged_position(f, plain, at_end, list, v.elements, 0, n, value)
-		                 : plain;
+		if (!f.present)
+			return plain;
+		const int64_t found = flagged_position(f, plain, at_end, list, v.elements, 0, n, value);
+		if (v.shape != array_shape::gapped || f.how == 0 || found == 0) [[likely]]
+			return found;
+		const array_indices gapped = _params.lookup_indices(name);  // its index (#349)
+		return static_cast<int64_t>(
+			(found > n ? gapped.end() : static_cast<uint64_t>(gapped.at[found - 1])) + 1);
 	};
 	if (!range && fa.present && fa.word && !list) {
 		first = at(fa, a, false);
@@ -1914,6 +1929,8 @@ expansion_status expander::select_subscripts(std::string_view name, std::string_
 		slot = kPlain;
 		if (text.empty() || text[0] != '(') [[likely]]
 			return read_subscript_side(text, nullptr, value, end);
+		if (_options.on(zsh_opt::opt::basharrays))
+			return read_subscript_side(text, nullptr, value, end);
 		if (flagged == kMaxFlagged) {
 			report("%.*s: too many subscripts", static_cast<int>(name.size()), name.data());
 			_fatal_error = true;
@@ -1924,6 +1941,66 @@ expansion_status expander::select_subscripts(std::string_view name, std::string_
 		if (f->present)
 			slot = static_cast<uint8_t>(flagged++);
 		return s;
+	};
+	// The groups of a value that is not an Array without gaps, made ready for
+	// the loop below. True when `out` is the answer already.
+	const auto settle_shape = [this](group* groups, size_t count, std::string_view name,
+	                                 parameter_value& v, selection& out)
+	                              __attribute__((noinline)) -> bool {
+		if (!v.is_array) {
+			// bash's scalar is an Array of one (#349): element 0 is all of it, no
+			// other is set, and nothing counts back from its end.
+			for (size_t k = 0; k < count; ++k) {
+				if (groups[k].kind != group_kind::index)
+					continue;
+				const int64_t at = zsh_opt::index_named(groups[k].a, 0);
+				if (at < 0)
+					report("%.*s: bad array subscript", static_cast<int>(name.size()), name.data());
+				if (at != 0)
+					return true;
+			}
+			out.found = true;
+			out.scalar = v.scalar;
+			return true;
+		}
+		if (v.is_hash())
+			return true;
+		// An Array with gaps (#349): the first group's numbers are indices, and
+		// become the positions of the elements that have them. A group with flags
+		// takes the indices themselves, and only when it is the first: v.shape
+		// says they are still due.
+		out.gapped = true;
+		if (!_options.on(zsh_opt::opt::ksharrays)) {
+			for (size_t k = 0; k < count; ++k) {
+				groups[k].a = zsh_opt::subscript_index(groups[k].a, false);
+				groups[k].b = zsh_opt::subscript_index(groups[k].b, false);
+			}
+		}
+		size_t k = 0;
+		while (k < count && (groups[k].kind == group_kind::all_fields ||
+		                     groups[k].kind == group_kind::all_joined))
+			++k;
+		if (k == count || (groups[k].fa & groups[k].fb) != kPlain)
+			return false;
+		v.shape = array_shape::dense;
+		const array_indices gapped = _params.lookup_indices(name);
+		group& g = groups[k];
+		const int64_t from = zsh_opt::index_named(g.a, gapped.end());
+		if (g.kind == group_kind::range) {
+			const int64_t to = zsh_opt::index_named(g.b, gapped.end());
+			g.a = from < 0 ? 1 : int64_t{gapped.position(from)} + 1;
+			g.b = to < 0 ? 0 : int64_t{gapped.position(to)} + (gapped.has(to) ? 1 : 0);
+			if (g.a > g.b)
+				g.a = 1, g.b = 0;
+		} else if (from >= 0) {
+			g.a = gapped.has(from) ? int64_t{gapped.position(from)} + 1 : int64_t{gapped.count} + 1;
+		}
+		return false;
+	};
+	// Out of line: inlined, its constants are loaded for a group with no range too.
+	const auto clamp_sides = [](int64_t& a, int64_t& b) __attribute__((noinline)) {
+		a = zsh_opt::range_side(a);
+		b = zsh_opt::range_side(b);
 	};
 	size_t count = 0;
 	for (size_t at = 0; at < subscripts.size();) {
@@ -1958,6 +2035,8 @@ expansion_status expander::select_subscripts(std::string_view name, std::string_
 			const expansion_status second = read_side(inner.substr(end + 1), g.fb, g.b, second_end);
 			if (second != expansion_status::ok)
 				return second;
+			if (_options.on(zsh_opt::opt::ksharrays))
+				clamp_sides(g.a, g.b);
 		}
 	}
 
@@ -1967,10 +2046,21 @@ expansion_status expander::select_subscripts(std::string_view name, std::string_
 	// Unset, and every subscript of it too - as is a name one of the
 	// subscripts made a hash, which only the next expansion reads as one.
 	parameter_value v;
-	if (given != nullptr)
-		v = *given;
-	else if (!_params.lookup_value(name, v) || v.is_hash)
-		return expansion_status::ok;
+	if (given != nullptr) {
+		v = *given;  // a hash's keys or values, which have no gaps
+	} else {
+		if (!_params.lookup_value(name, v))
+			return expansion_status::ok;
+		// Out of line, so an Array without gaps pays for one test.
+		if (v.is_array) [[likely]] {
+			if (v.shape != array_shape::dense) [[unlikely]]
+				if (settle_shape(groups, count, name, v, out))
+					return expansion_status::ok;
+		} else if (_options.on(zsh_opt::opt::basharrays)) [[unlikely]] {
+			if (settle_shape(groups, count, name, v, out))
+				return expansion_status::ok;
+		}
+	}
 	std::string_view value = v.scalar;
 	const array_view elements = v.elements;
 	const bool is_array = v.is_array;
@@ -1992,7 +2082,10 @@ expansion_status expander::select_subscripts(std::string_view name, std::string_
 			apply_flagged_group(g.fa == kPlain ? nullptr : &flags[g.fa],
 			                    g.fb == kPlain ? nullptr : &flags[g.fb],
 			                    g.kind == group_kind::range, g.a, g.b, elements, now, value,
-			                    first, last);
+			                    first, last,
+			                    v.shape == array_shape::gapped ? _params.lookup_indices(name)
+			                                                   : array_indices{});
+			v.shape = array_shape::dense;
 			continue;
 		}
 		if (now == state::list) {
@@ -2006,6 +2099,9 @@ expansion_status expander::select_subscripts(std::string_view name, std::string_
 						now = state::scalar;
 					} else {
 						now = state::unset;
+						if (i < 1 && _options.on(zsh_opt::opt::basharrays)) [[unlikely]]
+							report("%.*s: bad array subscript", static_cast<int>(name.size()),
+							       name.data());
 					}
 				} else {
 					value = elements[first + static_cast<uint32_t>(i) - 1];
@@ -2293,7 +2389,8 @@ std::string_view expander::hash_key(std::string_view interior, bool double_quote
 
 expansion_status expander::evaluate_subscript(std::string_view interior, int64_t& first,
                                               int64_t& last, bool& range) noexcept {
-	const size_t comma = unnested(interior, ',', true);
+	const size_t comma = _options.on(zsh_opt::opt::basharrays) ? std::string_view::npos
+	                                                          : unnested(interior, ',', true);
 	range = comma != std::string_view::npos;
 	expansion_status s = evaluate_arithmetic(interior.substr(0, comma), first);
 	if (s == expansion_status::ok && range)
@@ -2411,6 +2508,18 @@ expander::array_step expander::expand_array_parameter(
 			step.handled = step.no_content = true;
 			return step;
 		}
+		if (op == param_op::length && _options.on(zsh_opt::opt::basharrays) &&
+		    subscripts.data() == name.data() + name.size()) [[unlikely]] {
+			// bash: `${#s[@]}` is 1 for a scalar, and an element an Array does
+			// not have has length 0 under `set -u` too.
+			const bool whole = subscripts == "[@]" || subscripts == "[*]";
+			parameter_value v;
+			if (whole ? sel.found : !sel.found && _params.lookup_value(name, v) && v.is_array) {
+				append(whole ? "1" : "0");
+				step.handled = true;
+				return step;
+			}
+		}
 		step.found = sel.found;
 		step.value = sel.scalar;
 		// An element without shwordsplit, substituted unquoted: one field, or
@@ -2458,7 +2567,11 @@ expander::array_step expander::expand_array_parameter(
 		if (name == "argv" &&
 		    expand_argv_slice(subscripts, body, sel.as_fields, ctx, out, step.status)) [[unlikely]]
 			return step;
-		if (!slice_elements(sel.last - sel.first, bounds, first, last)) {
+		const bool whole = sel.first == 0 && sel.last == sel.elements.count;
+		if (!(whole && (sel.gapped || _options.on(zsh_opt::opt::basharrays))
+		          ? slice_by_index(sel.gapped ? _params.lookup_indices(name) : array_indices{},
+		                           sel.last, bounds, first, last)
+		          : slice_elements(sel.last - sel.first, bounds, first, last))) {
 			step.status = expansion_status::expansion_error;
 			return step;
 		}
@@ -3262,6 +3375,26 @@ bool expander::slice_characters(std::string_view value, const substring_bounds& 
 // 0-based: zsh's rules, which slice_characters follows - a negative offset
 // counts from the end and clamps to the start, a negative length counts from
 // the end and is an error when it ends before the offset.
+// bash's slice of a whole Array (#349): the offset is an index, the length how
+// many set elements to take from there. An offset before the start takes none.
+bool expander::slice_by_index(const array_indices& gapped, uint32_t n, const substring_bounds& b,
+                              uint32_t& first, uint32_t& last) noexcept {
+	if (b.has_length && b.length < 0) {
+		report("%lld: substring expression < 0", static_cast<long long>(b.length));
+		_fatal_error = true;
+		return false;
+	}
+	const int64_t from = b.offset >= 0 ? b.offset
+	                                   : zsh_opt::index_named(b.offset == INT64_MIN ? -INT64_MAX : b.offset,
+	                                                          gapped.count != 0 ? gapped.end() : n);
+	first = last = 0;
+	if (from < 0)
+		return true;
+	first = gapped.count != 0 ? gapped.position(from) : static_cast<uint32_t>(std::min<int64_t>(from, n));
+	last = b.has_length && b.length < int64_t{n} - first ? first + static_cast<uint32_t>(b.length) : n;
+	return true;
+}
+
 bool expander::slice_elements(uint32_t n, const substring_bounds& b, uint32_t& first,
                               uint32_t& last) noexcept {
 	const auto size = static_cast<int64_t>(n);
@@ -3756,7 +3889,7 @@ std::string_view expander::through_nested_hash(std::string_view rest) noexcept {
 	if (!indirect_target(name, name) || !is_assignable_name(name))
 		return rest;
 	parameter_value v;
-	if (!_params.lookup_value(name, v) || !v.is_hash)
+	if (!_params.lookup_value(name, v) || !v.is_hash())
 		return rest;
 	char* const text = _blocks.take(name.size() + after.size() + 1, 1);
 	copy_bytes(text, name.data(), name.size());
@@ -3780,7 +3913,7 @@ bool expander::indirect_target(std::string_view name, std::string_view& target) 
 		// zsh names the first element's parameter, and refuses an Array of
 		// more than one in a nested level.
 		parameter_value v;
-		if (!_params.lookup_value(name, v) || !v.is_array || v.is_hash || v.elements.count == 0)
+		if (!_params.lookup_value(name, v) || !v.is_array || v.is_hash() || v.elements.count == 0)
 			return false;
 		if (v.elements.count > 1 && _keep_elements) {
 			fail("parameter name reference used with array");
@@ -4307,7 +4440,7 @@ bool expander::fetch_parameter(std::string_view name, std::string_view subscript
 		if (!_params.lookup_value(name, v))
 			return true;
 		found = true;
-		if (v.is_hash && half != hash_half::natural && half != hash_half::values) [[unlikely]] {
+		if (v.is_hash() && half != hash_half::natural && half != hash_half::values) [[unlikely]] {
 			is_array = true;
 			entries(keys_of(name, v), v.elements, 0, v.elements.count);
 		} else if (v.is_array) {
@@ -6606,12 +6739,15 @@ bool expander::expand_transformed(std::string_view pbody, expand_context ctx,
 			}
 			words[0] = {};
 		} else if (listed != nullptr && (letter == 'K' || letter == 'k')) {
-			const bool hash = listed->is_hash;
+			const bool hash = listed->is_hash();
 			const array_view keys = hash ? keys_of(name, *listed) : array_view{};
+			const array_indices gapped = _params.lookup_indices(name);
 			word_list pairs{_pool, words.size() * 2 + 1};
 			for (uint32_t i = 0; i < words.size(); ++i) {
-				char digits[12];
-				const int written = std::snprintf(digits, sizeof digits, "%u", i);
+				char digits[24];
+				const int written = std::snprintf(
+					digits, sizeof digits, "%lld",
+					gapped.count != 0 ? static_cast<long long>(gapped.at[i]) : static_cast<long long>(i));
 				pairs.push(hash ? keys[i] : pin({digits, static_cast<size_t>(written)}));
 				pairs.push(words[i]);
 			}
@@ -6774,20 +6910,24 @@ bool expander::expand_indices(std::string_view spec, expand_context ctx,
 	if (_params.lookup_value(spec.substr(0, n), v))
 		count = v.is_array ? v.elements.count : 1;
 	// A hash's indices are its keys (#365).
-	if (v.is_hash) [[unlikely]] {
+	if (v.is_hash()) [[unlikely]] {
 		const array_view keys = keys_of(spec.substr(0, n), v);
 		no_content = !emit_elements(keys, 0, keys.count, spec[n + 1] == '@', ctx, out);
 		return true;
 	}
-	// The indices as one packed list, the shape emit_elements lays out: at most
-	// ten digits each, and one byte more for the NUL snprintf writes.
-	constexpr size_t kIndexDigits = 10;  // UINT32_MAX's
+	// The indices as one packed list, the shape emit_elements lays out, and one
+	// byte more for the NUL snprintf writes.
+	const array_indices gapped = _params.lookup_indices(spec.substr(0, n));
+	const size_t kIndexDigits = gapped.count != 0 ? 19 : 10;  // INT64_MAX's, UINT32_MAX's
 	char* const text = _blocks.take(size_t{count} * kIndexDigits + 1, 1);
 	auto* const ends = reinterpret_cast<uint32_t*>(
 		_blocks.take((count == 0 ? 1 : count) * sizeof(uint32_t), alignof(uint32_t)));
 	size_t at = 0;
 	for (uint32_t i = 0; i < count; ++i) {
-		at += static_cast<size_t>(std::snprintf(text + at, kIndexDigits + 1, "%u", i));
+		at += static_cast<size_t>(std::snprintf(text + at, kIndexDigits + 1, "%lld",
+		                                        gapped.count != 0
+		                                            ? static_cast<long long>(gapped.at[i])
+		                                            : static_cast<long long>(i)));
 		ends[i] = static_cast<uint32_t>(at);
 	}
 	const array_view indices{text, ends, count};

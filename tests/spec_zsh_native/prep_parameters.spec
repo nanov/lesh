@@ -36,6 +36,6 @@ f1() { :; }; f2() { :; }; g() { :; }; unset -fm 'f*'
 for f in f1 f2 g; do type $f >/dev/null 2>&1; echo $f $?; done
 
 --- a special parameter stays exported when it is unset and made again
-unset SHLVL; SHLVL=7; /usr/bin/env | /usr/bin/grep '^SHLVL'
-f() { unset HOME; /usr/bin/env | /usr/bin/grep '^HOME'; HOME=/q; /usr/bin/env | /usr/bin/grep '^HOME'; }; f
-unset PATH; PATH=/bin; /usr/bin/env | /usr/bin/grep '^PATH'; v=1; export v; unset v; v=2; /usr/bin/env | /usr/bin/grep '^v='
+unset SHLVL; SHLVL=7; /usr/bin/env | /usr/bin/grep '^SHLVL='
+f() { unset HOME; /usr/bin/env | /usr/bin/grep '^HOME='; HOME=/q; /usr/bin/env | /usr/bin/grep '^HOME='; }; f
+unset PATH; PATH=/bin; /usr/bin/env | /usr/bin/grep '^PATH='; v=1; export v; unset v; v=2; /usr/bin/env | /usr/bin/grep '^v='

@@ -87,7 +87,9 @@ difference between bash's hashes and zsh's: the key quoting above, an odd
 refusal of `declare -A` on an indexed Array and of `declare -a` on a hash
 (zsh converts each to an empty one of the other kind), a scalar kept as key
 `0` by `declare -A`, and `declare -p` in bash's format,
-`declare -A h=([k]="v" )`, for scalars and indexed Arrays too.
+`declare -A h=([k]="v" )`, for scalars and indexed Arrays too. Since #349 it
+also carries bash's rules for indexed Arrays: gaps, a scalar as its own element
+0, and the comma operator in a subscript (ADR-0018).
 
 **Subscript flags.** On a hash, `(r)` and `(R)` match the values against the
 pattern, `(i)` and `(I)` match the keys and give keys, and `(k)` and `(K)`

@@ -1,4 +1,5 @@
 #include "runtime/arithmetic.h"
+#include "runtime/diagnostic.h"
 #include "substrate/unwind_canary.h"
 
 #include "leshtl/decimal.h"
@@ -450,11 +451,11 @@ class evaluator {
 
 public:
 	evaluator(std::string_view text, arithmetic_variables& vars, uint8_t mode,
-	          int depth = 0, int recursion = 0) noexcept
+	          int depth = 0, int16_t recursion = 0, int16_t frames = 0) noexcept
 		: _p(text.data()), _end(text.data() + text.size()), _begin(text.data()), _vars(vars),
 		  _mode(mode),
 		  _precedence((_mode & arith_c_precedences) != 0 ? kCPrecedence : kZshPrecedence),
-		  _depth(depth), _recursion(recursion) {}
+		  _depth(depth), _recursion(recursion), _frames(frames) {}
 
 	// Into a default-constructed result: an integer answer writes two fields.
 	// False, with every write undone and `r` untouched, when the integer pass
@@ -491,6 +492,7 @@ private:
 	[[gnu::noinline]] void need_wide() noexcept {
 		_need_wide = true;
 		_failed = true;  // no further writes
+		_p = _end;
 	}
 
 	[[gnu::noinline]] void undo() noexcept {
@@ -562,8 +564,10 @@ private:
 	// How many of the recursive productions are open. See kMaxNesting.
 	int _depth = 0;
 	// How many variables' values this evaluation is inside: `a=b b=a`
-	// read as expressions would never end.
-	int _recursion = 0;
+	// read as expressions would never end. _frames counts those that took an
+	// evaluator of their own, and so stack.
+	int16_t _recursion = 0;
+	int16_t _frames = 0;
 	// The first name read that the caller had never set. Only the first, because
 	// that is the one `set -u` reports and the evaluation stops mattering after it.
 	std::string_view _unset_name;
@@ -655,7 +659,7 @@ private:
 			if (!is_set && _unset_name.empty()) [[unlikely]]
 				_unset_name = name;
 			if (!expression.empty()) [[unlikely]]
-				return evaluate_value(name, expression);
+				return evaluate_value(expression);
 			if ((_mode & arith_force_float) != 0) [[unlikely]]
 				value = make_real(value.as_double());
 			return value;
@@ -694,7 +698,7 @@ private:
 			return V{value.i};
 		} else {
 			if (!expression.empty())
-				return evaluate_value(lv.name, expression);
+				return evaluate_value(expression);
 			if ((_mode & arith_force_float) != 0)
 				return make_real(value.as_double());
 			return value;
@@ -705,21 +709,47 @@ private:
 	// expression of its own, so `x=1+2` reads as 3, `x=3.5` as a float and
 	// `x=y` as whatever y holds. bash reads it so too, without the floats.
 	// POSIX's reading is 0.
-	[[gnu::noinline]] V evaluate_value(std::string_view name,
-	                                             std::string_view expression) noexcept {
-		if (!reads_values())
+	[[gnu::noinline]] V evaluate_value(std::string_view expression) noexcept {
+		// A failure ends the evaluation. `x='x+x'` names itself twice, so going
+		// on at every level would be 2^limit evaluations (#481).
+		if (!reads_values() || _failed)
 			return {};
-		// zsh's is 256. Half of it leaves a fiber's 512 KB stack room to spare.
-		static constexpr int kMaxRecursion = 128;
-		if (_recursion >= kMaxRecursion) {
-			std::snprintf(t_zsh_words, sizeof t_zsh_words, "math recursion limit exceeded: %.*s",
-			              static_cast<int>(name.size()), name.data());
-			fail_words("math recursion limit exceeded", t_zsh_words);
+		// The levels zsh and bash allow, the expression itself being the first.
+		// Values that need an evaluator of their own stop at zsh's number in bash
+		// too: 1,024 of them do not fit a fiber's 512 KB stack.
+		static constexpr int kMaxFrames = 256;
+		const int max_recursion = bash() ? 1024 : kMaxFrames;
+		// A copy: the expression may assign to the very variable it came from.
+		tl::small_string text{expression};
+		int16_t level = _recursion;
+		for (;;) {
+			if (++level >= max_recursion) {
+				too_many_levels(text.view());
+				return {};
+			}
+			if (!is_plain_name(text.view()))
+				break;
+			// A value that is one name, `x1=x2`, is followed without a frame.
+			bool is_set = true;
+			std::string_view next;
+			const V value = _vars.read_value(text.view(), is_set, next);
+			if (!is_set)
+				note_unset(text.view());
+			if (next.empty()) {
+				// Both shells open a number like any other text.
+				if (is_set && level + 1 >= max_recursion) {
+					too_many_levels(tl::decimal{value.as_integer()});
+					return {};
+				}
+				return forced(value);
+			}
+			text = tl::small_string{next};
+		}
+		if (_frames + 1 >= kMaxFrames) {
+			too_many_levels(text.view());
 			return {};
 		}
-		// A copy: the expression may assign to the very variable it came from.
-		const tl::small_string text{expression};
-		evaluator inner{text.view(), _vars, _mode, _depth, _recursion + 1};
+		evaluator inner{text.view(), _vars, _mode, _depth, level, static_cast<int16_t>(_frames + 1)};
 		V value = inner.parse_whole();
 		if (inner._failed) {
 			const char* at = inner._begin;
@@ -731,14 +761,39 @@ private:
 			fail_words(inner._error, inner._zsh_error);
 			return {};
 		}
-		if (!inner._unset_name.empty() && _unset_name.empty()) {
-			const size_t n = std::min(inner._unset_name.size(), sizeof t_nested_unset);
-			std::memcpy(t_nested_unset, inner._unset_name.data(), n);
-			_unset_name = std::string_view{t_nested_unset, n};
-		}
-		if ((_mode & arith_force_float) != 0)
-			value = make_real(value.as_double());
-		return value;
+		if (!inner._unset_name.empty())
+			note_unset(inner._unset_name);
+		return forced(value);
+	}
+
+	// An unset name whose text goes away before the answer is used.
+	void note_unset(std::string_view name) noexcept {
+		if (!_unset_name.empty())
+			return;
+		const size_t n = std::min(name.size(), sizeof t_nested_unset);
+		std::memmove(t_nested_unset, name.data(), n);
+		_unset_name = std::string_view{t_nested_unset, n};
+	}
+
+	[[nodiscard]] V forced(V value) noexcept {
+		return (_mode & arith_force_float) != 0 ? make_real(value.as_double()) : value;
+	}
+
+	// Whether a value's text is one variable's name and nothing else.
+	[[nodiscard]] bool is_plain_name(std::string_view text) const noexcept {
+		if (text.empty() || !is_name_first(text[0]) ||
+		    !std::all_of(text.begin(), text.end(), [](char c) { return is_name_rest(c); }))
+			return false;
+		arith_value constant;
+		return !zsh() || !constant_named(text, constant);
+	}
+
+	// zsh's and bash's words when the values an expression names go too deep.
+	// zsh shows the text it would not open.
+	void too_many_levels(std::string_view text) noexcept {
+		std::snprintf(t_zsh_words, sizeof t_zsh_words, "math recursion limit exceeded: %.*s",
+		              static_cast<int>(text.size()), text.data());
+		fail_words("expression recursion level exceeded", t_zsh_words);
 	}
 
 	void fail(const char* why) noexcept { fail_words(why, why); }
@@ -748,6 +803,8 @@ private:
 			_failed = true;
 			_error = why;
 			_zsh_error = zsh_words;
+			// Nothing is left to read, so every production returns.
+			_p = _end;
 		}
 	}
 
@@ -849,6 +906,14 @@ private:
 	// the reader's depth, so the budget is shared.
 	static constexpr int kMaxNesting = 1024;
 
+	// Values that name each other through parentheses run out of levels here first.
+	[[gnu::cold, gnu::noinline]] void nested_too_deeply() noexcept {
+		if (_recursion != 0)
+			too_many_levels({_begin, static_cast<size_t>(_end - _begin)});
+		else
+			fail("nested too deeply");
+	}
+
 	// One level of a recursive production, refused past kMaxNesting. A counter and
 	// a compare, which is all the guard may cost: the evaluator is on the path of
 	// every `$(( ))`.
@@ -858,7 +923,7 @@ private:
 		explicit nesting(evaluator& owner) noexcept
 			: e(owner), too_deep(++owner._depth > kMaxNesting) {
 			if (too_deep)
-				e.fail("nested too deeply");
+				e.nested_too_deeply();
 		}
 		~nesting() { --e._depth; }
 		nesting(const nesting&) = delete;
@@ -1089,6 +1154,12 @@ private:
 					fail("readonly variable");
 					return;
 				case element_write::bad_subscript:
+					if (bash()) {
+						// bash says so and goes on with the value.
+						report("%.*s[%lld]: bad array subscript", static_cast<int>(lv.name.size()),
+						       lv.name.data(), static_cast<long long>(lv.index));
+						return;
+					}
 					std::snprintf(t_zsh_words, sizeof t_zsh_words,
 					              "%.*s: assignment to invalid subscript range",
 					              static_cast<int>(lv.name.size()), lv.name.data());
@@ -1383,7 +1454,7 @@ private:
 		if (f.string) {
 			args.emplace_back(inside);
 		} else {
-			evaluator each{inside, _vars, _mode, _depth, _recursion};
+			evaluator each{inside, _vars, _mode, _depth, _recursion, _frames};
 			each.arguments(args);
 			if (!each._unset_name.empty() && _unset_name.empty())
 				_unset_name = each._unset_name;
@@ -1585,9 +1656,9 @@ private:
 	}
 	uint64_t bash_digits(uint64_t base) noexcept {
 		const bash_digit_run found = scan_digits_bash(rest(), base);
+		_p += found.consumed;
 		if (found.bad)
 			fail("value too great for base");
-		_p += found.consumed;
 		return found.value;
 	}
 

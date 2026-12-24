@@ -1663,7 +1663,8 @@ arith_value shell_state::read_array_value(std::string_view name, bool& is_set,
 			if (is_hash(name)) {
 				if (!lookup_key(name, "0", text))
 					return {};
-			} else if (v.elements.count == 0) {
+			} else if (v.elements.count == 0 ||
+			           (v.shape == array_shape::gapped && !has_element(name, 0))) {
 				is_set = false;
 				return {};
 			} else {
@@ -1902,19 +1903,43 @@ arith_value shell_state::read_element(std::string_view name, int64_t index, bool
 	if (!is_set)
 		return {};
 	const int64_t i = zsh_opt::subscript_index(index, _options.on(zsh_opt::opt::ksharrays));
+	const int64_t count = v.elements.count;
+	if (v.is_array && v.shape == array_shape::dense && i >= 1 && i <= count) [[likely]]
+		return number_of(v.elements[static_cast<uint32_t>(i - 1)], expression);
+	return read_other_element(name, v, i, expression);
+}
+
+// Everything but a set element of a dense Array: a scalar, a subscript from the
+// end or past it, an Array with gaps (#349).
+[[gnu::noinline]] arith_value shell_state::read_other_element(std::string_view name,
+                                                              const parameter_value& v, int64_t i,
+                                                              std::string_view& expression) const {
+	const int64_t count = v.elements.count;
 	if (!v.is_array) {
-		if (_options.on(zsh_opt::opt::ksharrays))
-			return i == 1 ? number_of(v.scalar, expression) : arith_value{};
+		if (_options.on(zsh_opt::opt::ksharrays)) {
+			if (i == 1)
+				return number_of(v.scalar, expression);
+			if (i < 0 && _options.on(zsh_opt::opt::basharrays))
+				report("%.*s: bad array subscript", static_cast<int>(name.size()), name.data());
+			return {};
+		}
 		// A scalar's character, as in `$s[2]`.
 		const auto size = static_cast<int64_t>(v.scalar.size());
 		const int64_t at = i < 0 ? size + 1 + i : i;
 		return at < 1 || at > size ? arith_value{}
 		                           : number_of(v.scalar.substr(static_cast<size_t>(at - 1), 1), expression);
 	}
-	const int64_t count = v.elements.count;
-	const int64_t at = i < 0 ? count + 1 + i : i;
-	if (at < 1 || at > count)
+	int64_t at = i < 0 ? count + 1 + i : i;
+	if (v.shape == array_shape::gapped) [[unlikely]] {
+		const array_indices gapped = lookup_indices(name);
+		const int64_t index = zsh_opt::index_named(i, gapped.end());
+		at = index < 0 ? 0 : gapped.has(index) ? int64_t{gapped.position(index)} + 1 : count + 1;
+	}
+	if (at < 1 || at > count) {
+		if (at < 1 && _options.on(zsh_opt::opt::basharrays)) [[unlikely]]
+			report("%.*s: bad array subscript", static_cast<int>(name.size()), name.data());
 		return {};
+	}
 	return number_of(v.elements[static_cast<uint32_t>(at - 1)], expression);
 }
 
@@ -1941,14 +1966,13 @@ element_write shell_state::set_element_value(std::string_view name, int64_t inde
 	const int64_t i = zsh_opt::subscript_index(index, _options.on(zsh_opt::opt::ksharrays));
 	if (i == 0)
 		return element_write::bad_subscript;
-	if (is_readonly(name)) {
-		report_readonly({}, name);
-		return element_write::refused;
-	}
 	char text[kArithmeticTextMax];
-	if (!set_element(name, i, shown_value(value, text, sizeof text)))
+	if (set_element(name, i, shown_value(value, text, sizeof text))) [[likely]]
+		return element_write::ok;
+	if (!is_readonly(name))
 		return element_write::bad_subscript;
-	return element_write::ok;
+	report_readonly({}, name);
+	return element_write::refused;
 }
 
 void shell_state::set_numeric_format(std::string_view name, char kind, uint8_t precision,
@@ -2051,7 +2075,7 @@ size_t shell_state::describe_parameter(std::string_view name, char* out,
 	const bool special_pair = write_hooks::special_tie(name, scalar, array);
 	const bool integer = (attrs & attr_integer) != 0 || name == "OPTIND" || name == "LINENO" ||
 	                     name == "RANDOM" || name == "SECONDS";
-	put(v.is_hash ? "association" : v.is_array ? "array" : !integer ? "scalar" : numeric_kind(name) != 0 ? "float" : "integer");
+	put(v.is_hash() ? "association" : v.is_array ? "array" : !integer ? "scalar" : numeric_kind(name) != 0 ? "float" : "integer");
 	if (is_local(name))
 		put("local");
 	if ((attrs & attr_left) != 0)
@@ -2085,7 +2109,7 @@ size_t shell_state::describe_parameter(std::string_view name, char* out,
 	    name == "RANDOM" || name == "SECONDS" || name == "PS1" || name == "OPTARG" ||
 	    zsh_array_named(name) != zsh_array::none)
 		put("special");
-	else if (v.is_hash && computed_hash(name))
+	else if (v.is_hash() && computed_hash(name))
 		put(name == "builtins" || name == "parameters" ? "readonly-hide-hideval-special"
 		                                               : "hide-hideval-special");
 	return n;
@@ -2372,7 +2396,8 @@ tl::vector<shell_state::variable_row> shell_state::variables() const {
 		if (var.array_slot != 0) {
 			row.is_array = true;
 			row.elements = view_of(var);
-			if (hash_storage* const h = storage_of(var).hash; h != nullptr) [[unlikely]] {
+			row.indices = indices_of(storage_of(var));
+			if (hash_storage* const h = storage_of(var).hash(); h != nullptr) [[unlikely]] {
 				row.is_hash = true;
 				row.keys = hash_keys(*h);
 			}
@@ -2738,7 +2763,7 @@ shell_state::array_storage& shell_state::make_array(variable& v) {
 	if (v.array_slot != 0) {
 		array_storage& a = storage_of(v);
 		// A hash that becomes an indexed Array lets its entries go (#365).
-		drop_hash(a);
+		a.drop_extra();
 		// Emptied, not freed: a reassignment that fits reuses both blocks.
 		a.bytes.clear();
 		a.ends.clear();
@@ -2761,7 +2786,7 @@ shell_state::array_storage& shell_state::make_array(variable& v) {
 
 void shell_state::release_array(variable& v) noexcept {
 	array_storage& a = storage_of(v);
-	drop_hash(a);
+	a.drop_extra();
 	// A slot keeps its blocks for the next Array to reuse - unless they are big
 	// enough that holding them for a name that may never come back is the cost.
 	constexpr size_t kKeep = 64 * 1024;
@@ -2880,6 +2905,16 @@ bool shell_state::fill_array(variable& v, std::span<const std::string_view> elem
 	array_storage* a = nullptr;
 	if (onto_array) {
 		a = &storage_of(v);
+		if (index_storage* const g = a->gaps(); g != nullptr) [[unlikely]] {
+			// On from the highest index (#349), which may be the last there is.
+			const uint64_t end = indices_of(*a).end();
+			if (elements.size() > (uint64_t{1} << 63) - end) {
+				t_refusal = "bad array subscript";
+				return false;
+			}
+			for (size_t i = 0; i < elements.size(); ++i)
+				g->at.push_back(static_cast<int64_t>(end + i));
+		}
 	} else if (onto_scalar) {
 		// `s=x; s+=(y z)` is `(x y z)`: the scalar becomes the first element.
 		const tl::small_string scalar = std::move(v.value);
@@ -2945,7 +2980,8 @@ bool shell_state::append_array(std::string_view name, std::span<const std::strin
 	return false;
 }
 
-shell_state::variable* shell_state::element_target(std::string_view name, bool& created) {
+shell_state::variable* shell_state::element_target(std::string_view name, bool& created,
+                                                   bool& made) {
 	variable* v = array_target(name, created);
 	if (v == nullptr)
 		return nullptr;
@@ -2961,6 +2997,7 @@ shell_state::variable* shell_state::element_target(std::string_view name, bool& 
 	if (v->array_slot == 0) {
 		(void)make_array(*v);
 		v->assigned = true;
+		made = true;
 	}
 	return v;
 }
@@ -3055,15 +3092,18 @@ bool shell_state::replace_elements(array_storage& a, size_t first, size_t last,
 namespace {
 
 // A 1-based write index, negatives counted back from `count`. False, worded,
-// for one that lands at 0 or before the start.
-bool write_position(int64_t index, size_t count, size_t& out) noexcept {
+// for one that lands at 0 or before the start. zsh (`clamps`) writes a negative
+// one before the start at the start, where it replaces nothing.
+bool write_position(int64_t index, size_t count, bool clamps, size_t& out) noexcept {
 	const int64_t resolved = index < 0 ? static_cast<int64_t>(count) + 1 + index : index;
-	if (resolved < 1) {
-		t_refusal = "assignment to invalid subscript range";
-		return false;
-	}
-	if (resolved > static_cast<int64_t>(shell_state::kMaxArrayElements)) {
-		t_refusal = "array too large";
+	if (static_cast<uint64_t>(resolved) - 1 >= shell_state::kMaxArrayElements) [[unlikely]] {
+		if (clamps && resolved < 1 && index < 0 && index != zsh_opt::kHighestIndex) {
+			out = 1;
+			return true;
+		}
+		t_refusal = resolved < 1 && index != zsh_opt::kHighestIndex
+		                ? "assignment to invalid subscript range"
+		                : "array too large";
 		return false;
 	}
 	out = static_cast<size_t>(resolved);
@@ -3071,6 +3111,117 @@ bool write_position(int64_t index, size_t count, size_t& out) noexcept {
 }
 
 } // namespace
+
+shell_state::index_storage& shell_state::open_gaps(array_storage& a) {
+	if (index_storage* const there = a.gaps(); there != nullptr)
+		return *there;
+	auto* const made = new index_storage;
+	made->at.resize(a.ends.size());
+	for (size_t i = 0; i < made->at.size(); ++i)
+		made->at[i] = static_cast<int64_t>(i);
+	a.extra = made;
+	return *made;
+}
+
+bool shell_state::put_index(array_storage& a, int64_t index, std::string_view value) {
+	const std::string_view one[] = {value};
+	const size_t count = a.ends.size();
+	const array_indices gapped = indices_of(a);
+	const bool past = static_cast<uint64_t>(index) >= (gapped.count != 0 ? gapped.end() : count);
+	const size_t at = past ? count
+	                       : gapped.count != 0 ? gapped.position(index) : static_cast<size_t>(index);
+	const bool there = !past && (gapped.count == 0 || gapped.at[at] == index);
+	if (!replace_elements(a, at, there ? at + 1 : at, one))
+		return false;
+	if (there || (gapped.count == 0 && at == static_cast<size_t>(index)))
+		return true;
+	if (gapped.count == 0) {
+		a.ends.pop_back();  // the elements before the new one
+		index_storage& made = open_gaps(a);
+		a.ends.push_back(static_cast<uint32_t>(a.bytes.size()));
+		made.at.push_back(index);
+		return true;
+	}
+	index_storage& g = *a.gaps();
+	g.at.insert(g.at.begin() + at, &index, &index + 1);
+	if (g.at.back() == static_cast<int64_t>(count))
+		a.drop_extra();
+	return true;
+}
+
+void shell_state::remove_index(array_storage& a, int64_t index) {
+	const size_t count = a.ends.size();
+	const array_indices gapped = indices_of(a);
+	if (gapped.count != 0 ? !gapped.has(index) : static_cast<uint64_t>(index) >= count)
+		return;
+	const size_t at = gapped.count != 0 ? gapped.position(index) : static_cast<size_t>(index);
+	if (gapped.count != 0 || at + 1 != count) {
+		index_storage& g = open_gaps(a);
+		g.at.erase(g.at.begin() + at);
+		if (g.at.empty() || g.at.back() == static_cast<int64_t>(count) - 2)
+			a.drop_extra();
+	}
+	(void)replace_elements(a, at, at + 1, {});
+}
+
+bool shell_state::fill_gaps(array_storage& a) {
+	const index_storage* const g = a.gaps();
+	if (g == nullptr)
+		return true;
+	const uint64_t end = indices_of(a).end();
+	if (end > kMaxArrayElements) {
+		t_refusal = "array too large";
+		return false;
+	}
+	// An empty element ends where the one before it does. From the back, so an
+	// offset is read before its place is written.
+	size_t i = a.ends.size();
+	a.ends.resize(static_cast<size_t>(end));
+	size_t next = static_cast<size_t>(end);
+	while (i-- != 0) {
+		const uint32_t stop = a.ends[i];
+		for (const auto from = static_cast<size_t>(g->at[i]); next > from;)
+			a.ends[--next] = stop;
+	}
+	while (next != 0)
+		a.ends[--next] = 0;
+	a.drop_extra();
+	return true;
+}
+
+// `f[i]=v` where indices count: into a gapped Array, and any write bash makes
+// that opens a gap, counts from the end or turns a scalar (`v` null) into an
+// Array.
+[[gnu::noinline, gnu::cold]] bool shell_state::splice_by_index(std::string_view name, variable* v,
+                                                              int64_t first,
+                                                              std::string_view value) {
+	const bool scalar = v == nullptr;
+	const uint64_t end = scalar ? 1
+	                     : storage_of(*v).gaps() != nullptr ? indices_of(storage_of(*v)).end()
+	                                                        : storage_of(*v).ends.size();
+	const int64_t index = zsh_opt::index_named(first, end);
+	if (index < 0) {
+		t_refusal = _options.on(zsh_opt::opt::basharrays) ? "bad array subscript"
+		                                                  : "assignment to invalid subscript range";
+		return false;
+	}
+	tl::string held;  // `s[1]=$s` reads the value the change below moves
+	if (scalar) {
+		held.assign(value);
+		value = held.view();
+		t_refusal = nullptr;
+		bool created = false;
+		v = array_target(name, created);
+		if (v == nullptr || !fill_array(*v, {}, true))
+			return false;
+	}
+	if (!put_index(storage_of(*v), index, value))
+		return false;
+	if ((v->attrs & attr_unique) != 0) [[unlikely]]
+		make_unique(*v);
+	after_array_write(name, *v);
+	return true;
+}
 
 // zsh's write to a scalar's characters: the text before character `first`,
 // then `with`, then the text from character `last` on - each clamped to the
@@ -3115,23 +3266,53 @@ bool write_position(int64_t index, size_t count, size_t& out) noexcept {
 
 bool shell_state::splice(std::string_view name, int64_t first, int64_t last,
                          std::span<const std::string_view> with) {
+	if (first != last) {
+		first = zsh_opt::range_side(first);
+		last = zsh_opt::range_side(last);
+	}
 	bool created = false;
-	variable* v = element_target(name, created);
-	if (v == nullptr)
+	bool made = false;
+	variable* v = element_target(name, created, made);
+	if (v == nullptr) {
+		if (t_refusal == kScalarRefusal && with.size() == 1 && _options.on(zsh_opt::opt::basharrays))
+			return splice_by_index(name, nullptr, first, with[0]);
 		return write_scalar_characters(name, first, last, with, false);
+	}
 	array_storage& a = storage_of(*v);
 	const size_t count = a.ends.size();
+	// Two tests for the gaps (#349): one for an Array that has them, and one,
+	// for a subscript past the append, for a write that would open one.
+	if (a.extra != nullptr || static_cast<uint64_t>(first) > count + 1) [[unlikely]] {
+		if (first == last && with.size() == 1 &&
+		    (a.extra != nullptr || _options.on(zsh_opt::opt::basharrays))) {
+			const bool ok = splice_by_index(name, v, first, with[0]);
+			if (!ok && made) {
+				release_array(*v);
+				v->assigned = false;
+				if (created)
+					erase_variable(_vars.find(name));
+			}
+			return ok;
+		}
+		if (a.extra != nullptr) {
+			if (!fill_gaps(a))
+				return false;
+			return splice(name, first, last, with);
+		}
+	}
 	size_t from = 0;
-	bool ok = write_position(first, count, from);
+	bool ok = write_position(first, count, like_zsh(), from);
 	if (ok) {
 		const int64_t to = last < 0 ? static_cast<int64_t>(count) + 1 + last : last;
 		// `a > b` is an insertion before `a`: nothing replaced.
 		const size_t upto = to < static_cast<int64_t>(from) ? from - 1 : static_cast<size_t>(to);
 		ok = replace_elements(a, from - 1, upto, with);
 	}
-	if (!ok && created) {
+	if (!ok && made) {
 		release_array(*v);
-		erase_variable(_vars.find(name));
+		v->assigned = false;
+		if (created)
+			erase_variable(_vars.find(name));
 	}
 	if (ok && (v->attrs & attr_unique) != 0) [[unlikely]] {
 		// The new elements, with the empty ones that fill a gap before them.
@@ -3153,18 +3334,35 @@ bool shell_state::append_element(std::string_view name, int64_t index, std::stri
 	parameter_value now;
 	tl::string joined;
 	const bool set = lookup_value(name, now);
-	if (set && !now.is_array && !now.is_hash && !opts().on(zsh_opt::opt::basharrays)) [[unlikely]] {
+	if (set && !now.is_array && !opts().on(zsh_opt::opt::basharrays)) [[unlikely]] {
 		const tl::string held{now.scalar};
 		return splice_scalar(name, held.view(), index, index, value, true);
 	}
 	if (set && now.is_array) {
-		const int64_t count = now.elements.count;
-		const int64_t i = index < 0 ? count + 1 + index : index;
-		if (i >= 1 && i <= count)
-			joined.assign(now.elements[static_cast<uint32_t>(i - 1)]);
+		const int64_t at = element_index(name, index);
+		const array_indices gapped = lookup_indices(name);
+		if (has_element(name, at))
+			joined.assign(now.elements[gapped.count != 0 ? gapped.position(at)
+			                                             : static_cast<uint32_t>(at)]);
+	} else if (set && zsh_opt::index_named(index, 1) == 0) {
+		joined.assign(now.scalar);  // bash's `s[0]+=v` (#349)
 	}
 	joined.append(value);
 	return set_element(name, index, joined);
+}
+
+bool shell_state::put_listed(std::string_view name, const int64_t* written, std::string_view value,
+                             bool append, uint64_t& next) {
+	const int64_t at = written != nullptr
+	                       ? element_index(name, zsh_opt::subscript_index(*written, true))
+	                   : next <= INT64_MAX ? static_cast<int64_t>(next) : -1;
+	if (at < 0) {
+		t_refusal = "bad array subscript";
+		return false;
+	}
+	next = static_cast<uint64_t>(at) + 1;
+	const int64_t subscript = zsh_opt::subscript_index(at, true);
+	return append ? append_element(name, subscript, value) : set_element(name, subscript, value);
 }
 
 bool shell_state::clear_element(std::string_view name, int64_t index) {
@@ -3175,18 +3373,32 @@ bool shell_state::clear_element(std::string_view name, int64_t index) {
 		return true;
 	if (it->readonly)
 		return false;
-	const auto count = static_cast<int64_t>(storage_of(*it).ends.size());
-	const int64_t i = index < 0 ? count + 1 + index : index;
-	if (i < 1 || i > count) {
+	const int64_t at = element_index(name, index);
+	if (!has_element(name, at)) {
 		if (_seeded_array != zsh_array::none) [[unlikely]]
 			take_zsh_array(name);
 		return true;
 	}
-	const std::string_view blank[] = {std::string_view{}};
-	if (!replace_elements(storage_of(*it), static_cast<size_t>(i - 1), static_cast<size_t>(i),
-	                      blank))
+	if (!put_index(storage_of(*it), at, {}))
 		return false;
 	note_repeats(*it);
+	after_array_write(name, *it);
+	return true;
+}
+
+bool shell_state::remove_element(std::string_view name, int64_t index) {
+	t_refusal = nullptr;
+	variable* const it = _vars.find_own(name);
+	if (it == nullptr || it->array_slot == 0)
+		return true;
+	if (it->readonly)
+		return false;
+	const int64_t at = element_index(name, index);
+	if (at < 0) {
+		t_refusal = "bad array subscript";
+		return false;
+	}
+	remove_index(storage_of(*it), at);
 	after_array_write(name, *it);
 	return true;
 }
@@ -3216,7 +3428,24 @@ size_t shell_state::array_length(std::string_view name) const {
 	if (it->array_slot == 0)
 		return 0;
 	const array_storage& a = storage_of(*it);
-	return a.hash != nullptr ? a.hash->map.size() : a.ends.size();
+	const hash_storage* const h = a.hash();
+	return h != nullptr ? h->map.size() : a.ends.size();
+}
+
+int64_t shell_state::element_index(std::string_view name, int64_t subscript) const {
+	const array_indices gapped = lookup_indices(name);
+	return zsh_opt::index_named(subscript, gapped.count != 0 ? gapped.end() : array_length(name));
+}
+
+bool shell_state::has_element(std::string_view name, int64_t index) const {
+	const array_indices gapped = lookup_indices(name);
+	return gapped.count != 0 ? gapped.has(index)
+	                         : index >= 0 && static_cast<uint64_t>(index) < array_length(name);
+}
+
+array_indices shell_state::lookup_indices(std::string_view name) const {
+	const auto it = _vars.find(read_name(name));
+	return it != nullptr && it->array_slot != 0 ? indices_of(storage_of(*it)) : array_indices{};
 }
 
 void shell_state::names_starting(std::string_view prefix, tl::string& names) const {
@@ -3249,13 +3478,16 @@ template <bool Whole>
 	const auto array = [&](const variable& v) {
 		out.is_array = true;
 		const array_storage& a = storage_of(v);
-		if (a.hash != nullptr) [[unlikely]] {
-			out.is_hash = true;
-			if constexpr (Whole)
-				out.elements = hash_values(*a.hash);
-			return;
+		if (a.extra != nullptr) [[unlikely]] {
+			out.shape = a.extra->shape;
+			if (hash_storage* const h = a.hash(); h != nullptr) {
+				if constexpr (Whole)
+					out.elements = hash_values(*h);
+				return;
+			}
+		} else {
+			out.shape = array_shape::dense;
 		}
-		out.is_hash = false;
 		out.elements = {a.bytes.data(), a.ends.data(), static_cast<uint32_t>(a.ends.size())};
 	};
 	if (!answered_by_editor(name)) {
@@ -3266,7 +3498,7 @@ template <bool Whole>
 				return true;
 			}
 			out.is_array = false;
-			out.is_hash = false;
+			out.shape = array_shape::dense;
 			out.scalar = it->value;
 			return true;
 		}
@@ -3274,14 +3506,14 @@ template <bool Whole>
 			if (const std::string_view end = followed(name); end != name)
 				return Whole ? lookup_value(end, out) : peek_value(end, out);
 			out.is_array = false;
-			out.is_hash = false;
+			out.shape = array_shape::dense;
 			return lookup_reference(name, out.scalar);
 		}
 		if (name != "LINENO") {
 			if (computed_hash(name)) [[unlikely]] {
 				const function_listing& l = computed_listing(name);
 				out.is_array = true;
-				out.is_hash = true;
+				out.shape = array_shape::hash;
 				out.elements = {l.values.data(), l.value_ends.data(),
 				                static_cast<uint32_t>(l.value_ends.size())};
 				return true;
@@ -3297,19 +3529,19 @@ template <bool Whole>
 			else if (!kComputedNames.may_have(name) || !lookup_computed(name, out.scalar)) [[likely]]
 				return false;
 			out.is_array = false;
-			out.is_hash = false;
+			out.shape = array_shape::dense;
 			return true;
 		}
 	}
 	out.is_array = false;
-	out.is_hash = false;
+	out.shape = array_shape::dense;
 	if (lookup(name, out.scalar))
 		return true;
 	const auto it = _vars.find(name);
 	if (it == nullptr && computed_hash(name)) [[unlikely]] {
 		const function_listing& l = computed_listing(name);
 		out.is_array = true;
-		out.is_hash = true;
+		out.shape = array_shape::hash;
 		out.elements = {l.values.data(), l.value_ends.data(),
 		                static_cast<uint32_t>(l.value_ends.size())};
 		return true;
@@ -3390,7 +3622,7 @@ array_view shell_state::call_stack(call_list which) const {
 	if (which == zsh_array::none)
 		return false;
 	out.is_array = true;
-	out.is_hash = false;
+	out.shape = array_shape::dense;
 	out.elements = zsh_array_view(which);
 	return true;
 }
@@ -3400,7 +3632,7 @@ bool shell_state::answer_calls(std::string_view name, parameter_value& out) cons
 	if (all.count == 0)
 		return false;
 	out.is_array = true;
-	out.is_hash = false;
+	out.shape = array_shape::dense;
 	out.elements = all;
 	return true;
 }
@@ -3420,7 +3652,7 @@ bool shell_state::answer_statuses(std::string_view name, parameter_value& out) c
 	if (!statuses_named(name))
 		return false;
 	out.is_array = true;
-	out.is_hash = false;
+	out.shape = array_shape::dense;
 	out.elements = statuses_view();
 	return true;
 }
@@ -3578,7 +3810,7 @@ shell_state::saved_value shell_state::save_value(std::string_view name) const {
 		saved.was_set = true;
 		saved.was_array = true;
 		saved.was_hash = true;
-		const tl::insertion_map& map = storage_of(*it).hash->map;
+		const tl::insertion_map& map = storage_of(*it).hash()->map;
 		for (size_t i = 0; i < map.slots(); ++i) {
 			const tl::insertion_map::entry& e = map.at(i);
 			if (!e.live)
@@ -3596,6 +3828,8 @@ shell_state::saved_value shell_state::save_value(std::string_view name) const {
 		const array_storage& a = storage_of(*it);
 		saved.bytes = a.bytes;
 		saved.ends = a.ends;
+		if (const index_storage* const gaps = a.gaps(); gaps != nullptr) [[unlikely]]
+			saved.indices = gaps->at;
 		return saved;
 	}
 	std::string_view previous;
@@ -3647,6 +3881,11 @@ void shell_state::restore_value(saved_value&& saved) {
 	array_storage& a = make_array(*v);
 	a.bytes = std::move(saved.bytes);
 	a.ends = std::move(saved.ends);
+	if (!saved.indices.empty()) [[unlikely]] {
+		auto* const gaps = new index_storage;
+		gaps->at = std::move(saved.indices);
+		a.extra = gaps;
+	}
 	v->assigned = true;
 	note_repeats(*v);
 	after_array_write(saved.name, *v);
@@ -3696,7 +3935,7 @@ bool shell_state::find_hash(std::string_view name) const {
 bool shell_state::hash_declared_only(std::string_view name) const {
 	name = read_name(name);
 	const auto it = _vars.find(name);
-	return it != nullptr && holds_hash(*it) && storage_of(*it).hash->declared_only;
+	return it != nullptr && holds_hash(*it) && storage_of(*it).hash()->declared_only;
 }
 
 bool shell_state::make_hash(std::string_view name, bool declared) {
@@ -3716,8 +3955,9 @@ bool shell_state::make_hash(std::string_view name, bool declared) {
 	if (v == nullptr)
 		return false;
 	array_storage& a = make_array(*v);
-	a.hash = new hash_storage;
-	a.hash->declared_only = declared;
+	auto* const h = new hash_storage;
+	h->declared_only = declared;
+	a.extra = h;
 	v->assigned = true;
 	return true;
 }
@@ -3765,7 +4005,7 @@ bool shell_state::fill_hash(variable& v, std::span<const std::string_view> pairs
 		t_refusal = kOddPairs;
 		return false;
 	}
-	hash_storage& h = *storage_of(v).hash;
+	hash_storage& h = *storage_of(v).hash();
 	if (append) {
 		// The pairs may view this very hash (`h+=(c $h[a])`), whose entries a
 		// write moves: copied first, which costs the new pairs and not the hash.
@@ -3825,7 +4065,7 @@ bool shell_state::set_key(std::string_view name, std::string_view key, std::stri
 		t_refusal = "bad array subscript";
 		return false;
 	}
-	hash_storage& h = *storage_of(*v).hash;
+	hash_storage& h = *storage_of(*v).hash();
 	// The key and value may view an entry of this hash (`h[$h[a]]=$h[b]`),
 	// which an insert can move, so a write that inserts copies them first. A
 	// write to a key that is there moves nothing but the bytes it replaces.
@@ -3864,7 +4104,7 @@ bool shell_state::unset_key(std::string_view name, std::string_view key) {
 		return true;
 	if (it->readonly)
 		return false;
-	hash_storage& h = *storage_of(*it).hash;
+	hash_storage& h = *storage_of(*it).hash();
 	if (const tl::small_string* const at = h.map.find(key); at != nullptr) {
 		h.key_total -= key.size();
 		h.value_total -= at->size();
@@ -3885,7 +4125,7 @@ bool shell_state::lookup_keys(std::string_view name, array_view& out) const {
 	}
 	if (it == nullptr || !it->assigned || !holds_hash(*it))
 		return false;
-	out = hash_keys(*storage_of(*it).hash);
+	out = hash_keys(*storage_of(*it).hash());
 	return true;
 }
 
@@ -3918,7 +4158,7 @@ bool shell_state::lookup_key(std::string_view name, std::string_view key,
 		return lookup_table_key(computed_hash_named(name), key, out);
 	if (it == nullptr || !it->assigned || !holds_hash(*it))
 		return false;
-	const tl::small_string* const at = storage_of(*it).hash->map.find(key);
+	const tl::small_string* const at = storage_of(*it).hash()->map.find(key);
 	if (at == nullptr)
 		return false;
 	out = at->view();
@@ -4200,7 +4440,8 @@ bool shell_state::derive_value(uint8_t attrs, uint32_t width, std::string_view r
 				return false;
 			}
 			if (!r.ok) {
-				t_refusal_text.assign(r.error != nullptr ? r.error : "bad math expression");
+				const char* const why = (arithmetic_mode() & arith_zsh) != 0 ? r.zsh_error : r.error;
+				t_refusal_text.assign(why != nullptr ? why : "bad math expression");
 				t_refusal = t_refusal_text.c_str();
 				return false;
 			}
@@ -4346,6 +4587,11 @@ void shell_state::note_repeats(const variable& v) {
 void shell_state::make_unique(variable& v, uint32_t first, uint32_t last) {
 	array_storage& a = storage_of(v);
 	const auto count = static_cast<uint32_t>(a.ends.size());
+	if (a.gaps() != nullptr) [[unlikely]] {  // a -U Array has none (#349)
+		a.drop_extra();
+		first = 0;
+		last = count;
+	}
 	if (!_repeating_slots.empty() && tl::erase(_repeating_slots, v.array_slot) != 0) {
 		first = 0;
 		last = count;
@@ -5580,18 +5826,26 @@ void shell_state::restamp(tl::name_table<uint32_t>& stamps, std::string_view nam
 void shell_state::copy_array(const array_storage& from, array_storage& to) {
 	to.bytes = from.bytes;
 	to.ends = from.ends;
-	if (from.hash == nullptr)
+	if (from.extra == nullptr)
 		return;
-	// Live entries in insertion order, which is the order a hash iterates.
-	to.hash = new hash_storage;
-	for (size_t i = 0; i < from.hash->map.slots(); ++i) {
-		const tl::insertion_map::entry& e = from.hash->map.at(i);
-		if (e.live)
-			to.hash->map.try_emplace(e.key.view()).first->assign(e.value.view());
+	if (const index_storage* const gaps = from.gaps(); gaps != nullptr) {
+		auto* const copy = new index_storage;
+		copy->at = gaps->at;
+		to.extra = copy;
+		return;
 	}
-	to.hash->key_total = from.hash->key_total;
-	to.hash->value_total = from.hash->value_total;
-	to.hash->declared_only = from.hash->declared_only;
+	// Live entries in insertion order, which is the order a hash iterates.
+	const hash_storage& source = *from.hash();
+	auto* const copy = new hash_storage;
+	for (size_t i = 0; i < source.map.slots(); ++i) {
+		const tl::insertion_map::entry& e = source.map.at(i);
+		if (e.live)
+			copy->map.try_emplace(e.key.view()).first->assign(e.value.view());
+	}
+	copy->key_total = source.key_total;
+	copy->value_total = source.value_total;
+	copy->declared_only = source.declared_only;
+	to.extra = copy;
 }
 
 void shell_state::save_binding(std::string_view name) {

@@ -121,7 +121,7 @@ bool shell_state::lookup_reference(std::string_view name, std::string_view& valu
 		return v.elements.count != 0;
 	}
 	const tl::string key = subscript_text(subscript);
-	if (v.is_hash)
+	if (v.is_hash())
 		return lookup_key(array, key.view(), value);
 	// Arithmetic may assign (`a[i++]`), through the shell it belongs to.
 	const arithmetic_result r = evaluate(key.view(), const_cast<shell_state&>(*this));
@@ -131,10 +131,11 @@ bool shell_state::lookup_reference(std::string_view name, std::string_view& valu
 		value = v.scalar;
 		return r.value == 0;
 	}
-	const int64_t at = r.value < 0 ? static_cast<int64_t>(v.elements.count) + r.value : r.value;
-	if (at < 0 || at >= static_cast<int64_t>(v.elements.count))
+	const int64_t at = element_index(array, zsh_opt::subscript_index(r.value, true));
+	if (!has_element(array, at))
 		return false;
-	value = v.elements[static_cast<uint32_t>(at)];
+	const array_indices gapped = lookup_indices(array);
+	value = v.elements[gapped.count != 0 ? gapped.position(at) : static_cast<uint32_t>(at)];
 	return true;
 }
 

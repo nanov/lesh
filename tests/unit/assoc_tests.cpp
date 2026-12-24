@@ -100,7 +100,7 @@ namespace {
 strings values_of(const shell_state& state, std::string_view name) {
 	parameter_value v;
 	array_view keys;
-	if (!state.lookup_value(name, v) || !v.is_hash || !state.lookup_keys(name, keys))
+	if (!state.lookup_value(name, v) || !v.is_hash() || !state.lookup_keys(name, keys))
 		return {"<not a hash>"};
 	strings out;
 	for (uint32_t i = 0; i < v.elements.count; ++i)
@@ -133,7 +133,7 @@ TEST(ShellStateHash, APeekLeavesTheListingAlone) {
 	ASSERT_TRUE(state.set_key("h", "a", "1"));
 	parameter_value v;
 	ASSERT_TRUE(state.peek_value("h", v));
-	EXPECT_TRUE(v.is_hash);
+	EXPECT_TRUE(v.is_hash());
 	EXPECT_EQ(v.elements.count, 0u) << "a peek does not list";
 	ASSERT_TRUE(state.lookup_value("h", v));
 	EXPECT_EQ(v.elements.count, 1u);

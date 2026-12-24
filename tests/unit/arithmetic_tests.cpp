@@ -537,6 +537,123 @@ public:
 
 } // namespace
 
+namespace {
+
+// Variables that hold text, and how many reads the evaluator made of them.
+class TextVars final : public arithmetic_variables {
+public:
+	std::map<std::string, std::string, std::less<>> texts;
+	mutable int reads = 0;
+	int writes = 0;
+
+	arith_value read_value(std::string_view name, bool& is_set,
+	                       std::string_view& expression) const override {
+		++reads;
+		const auto it = texts.find(name);
+		is_set = it != texts.end();
+		if (is_set && it->second == "5")
+			return arith_value{5};
+		if (is_set)
+			expression = it->second;
+		return {};
+	}
+	arith_value read_element(std::string_view name, int64_t, bool& is_set,
+	                         std::string_view& expression) const override {
+		return read_value(name, is_set, expression);
+	}
+	bool is_keyed(std::string_view) const noexcept override { return false; }
+	int64_t get(std::string_view) const override { return 0; }
+	bool set(std::string_view, int64_t) override { return ++writes, true; }
+	element_write set_element_value(std::string_view, int64_t, arith_value&) override {
+		++writes;
+		return element_write::ok;
+	}
+	bool defined(std::string_view) const override { return true; }
+};
+
+constexpr uint8_t kReadings[] = {arith_zsh, arith_bash};
+
+} // namespace
+
+// #481: `x='x+x'; $((x))` evaluated 2^limit expressions. A failure ends the
+// whole evaluation, so the reads stay near the limit whatever the text is.
+TEST(ArithmeticRecursion, AFailureEndsTheWholeEvaluation) {
+	for (const uint8_t mode : kReadings) {
+		for (const char* const text :
+		     {"x+x", "x + x * x", "x,x", "x=x", "x+=x", "x+=(0||x)", "x+=(1&&x)", "x?x:x",
+		      "0?1:x+x", "x&&x||x", "x||x", "(x)*(x)", "~x-!x", "-x- -x", "x++ + x", "++x + x",
+		      "a[x]+a[x]", "a[0]+a[0]", "a[x]+=a[x]", "a[0]+=x+x", "x**x", "x/x", "x<x==x"}) {
+			TextVars vars;
+			vars.texts = {{"x", text}, {"a", text}};
+			const auto r = evaluate("x", vars, mode);
+			EXPECT_FALSE(r.ok) << text;
+			EXPECT_STREQ(r.error, "expression recursion level exceeded") << text;
+			EXPECT_EQ(std::string{r.zsh_error}, "math recursion limit exceeded: " + std::string{text});
+			// One a level, and a compound assignment looks its target up as well.
+			EXPECT_LE(vars.reads, 2 * 256) << text;
+			EXPECT_EQ(vars.writes, 0) << text;
+		}
+	}
+}
+
+TEST(ArithmeticRecursion, NothingIsReadOrWrittenAfterAnError) {
+	for (const uint8_t mode : kReadings) {
+		TextVars vars;
+		vars.texts = {{"x", "1/0+y+(y=2)"}, {"y", "5"}};
+		const auto r = evaluate("x+y, y=3, a[y]=4", vars, mode);
+		EXPECT_FALSE(r.ok);
+		EXPECT_STREQ(r.error, "division by zero");
+		EXPECT_EQ(vars.reads, 2);
+		EXPECT_EQ(vars.writes, 0);
+	}
+}
+
+// zsh opens 256 expressions one inside another and bash 1,024. The one written
+// is the first and the number at the end the last.
+TEST(ArithmeticRecursion, AChainOfNamesGoesAsDeepAsTheRealShells) {
+	for (const uint8_t mode : kReadings) {
+		const int deepest = mode == arith_zsh ? 254 : 1022;
+		TextVars vars;
+		for (int i = 0; i < deepest; ++i)
+			vars.texts["x" + std::to_string(i)] = "x" + std::to_string(i + 1);
+		const std::string last = "x" + std::to_string(deepest);
+		vars.texts[last] = "5";
+		const auto r = evaluate("x0", vars, mode);
+		EXPECT_TRUE(r.ok) << r.error;
+		EXPECT_EQ(r.value, 5);
+
+		vars.texts[last] = "y";
+		vars.texts["y"] = "5";
+		vars.reads = 0;
+		const auto over = evaluate("x0", vars, mode);
+		EXPECT_FALSE(over.ok);
+		EXPECT_STREQ(over.error, "expression recursion level exceeded");
+		EXPECT_STREQ(over.zsh_error, "math recursion limit exceeded: 5");
+		// x0 twice, for the integer pass, then the rest and y.
+		EXPECT_EQ(vars.reads, deepest + 3);
+	}
+}
+
+// Followed without an evaluator, a chain still ends as one: an unset name is
+// reported, Inf is a constant and an expression at the end is evaluated.
+TEST(ArithmeticRecursion, WhatAChainOfNamesEndsIn) {
+	for (const uint8_t mode : kReadings) {
+		TextVars vars;
+		vars.texts = {{"x", "y"}, {"y", "gone"}, {"p", "q"}, {"q", "r"}, {"r", "2*z"}, {"z", "5"}};
+		const auto unset = evaluate("x", vars, mode);
+		EXPECT_TRUE(unset.ok);
+		EXPECT_EQ(unset.value, 0);
+		EXPECT_EQ(unset.unset_name, "gone");
+		const auto product = evaluate("p", vars, mode);
+		EXPECT_TRUE(product.ok);
+		EXPECT_EQ(product.value, 10);
+	}
+	TextVars vars;
+	vars.texts = {{"x", "Inf"}};
+	EXPECT_EQ(evaluate("x > 5", vars, arith_zsh).value, 1);
+	EXPECT_EQ(evaluate("x > 5", vars, arith_bash).unset_name, "Inf");
+}
+
 TEST(ArithmeticLookups, EachReadIsOneLookup) {
 	CountingVars counting;
 	const auto r = evaluate("i + i * 2", counting);

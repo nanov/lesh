@@ -810,7 +810,7 @@ bool test_variable(const shell_state& state, std::string_view text) {
 		// bash asks an array for its element 0.
 		if (array && !t_test_zsh)
 			return state.is_hash(name) ? state.lookup_key(name, "0", ignored)
-			                           : state.array_length(name) != 0;
+			                           : state.has_element(name, 0);
 		return array || state.lookup(name, ignored) || (name.size() == 1 && !is_name(name));
 	}
 	// The key as the subscript spells it: a parameter, or the text.
@@ -832,11 +832,15 @@ bool test_variable(const shell_state& state, std::string_view text) {
 	if (!r.ok)
 		return false;
 	const bool ksh = state.opts().on(zsh_opt::opt::ksharrays);
-	if (!array)
-		return !t_test_zsh && r.value == 0 && state.lookup(name, ignored);
-	const auto count = static_cast<int64_t>(state.array_length(name));
-	const int64_t at = zsh_opt::subscript_index(r.value, ksh);
-	return at < 0 ? -at <= count : at > 0 && at <= count;
+	const bool scalar = !array && !t_test_zsh && state.lookup(name, ignored);
+	if (!array && !scalar)
+		return false;
+	const int64_t subscript_at = zsh_opt::subscript_index(r.value, ksh);
+	const int64_t at = scalar ? zsh_opt::index_named(subscript_at, 0)
+	                          : state.element_index(name, subscript_at);
+	if (at < 0 && state.opts().on(zsh_opt::opt::basharrays))
+		report("%.*s: bad array subscript", static_cast<int>(name.size()), name.data());
+	return scalar ? at == 0 : state.has_element(name, at);
 }
 
 bool is_test_unary(std::string_view op) {
@@ -1883,6 +1887,43 @@ static builtin_result builtin_unfunction(shell_state& state, char** argv) {
 	return ok;
 }
 
+// bash's `unset 'name[subscript]'` (#349): the element goes and leaves a gap,
+// `[@]` and `[*]` take them all, and a scalar is its own element 0. The status,
+// or -1 for a subscript that is no arithmetic.
+[[gnu::cold]] static int bash_unset_element(shell_state& state, std::string_view name,
+                                            std::string_view subscript) {
+	const bool array = state.is_array(name);
+	std::string_view scalar;
+	if (!array && !state.lookup(name, scalar))
+		return 0;
+	bool ok = true;
+	if (array && (subscript == "@" || subscript == "*")) {
+		ok = state.set_array(name, {});
+	} else {
+		const arithmetic_result r =
+			subscript == "@" || subscript == "*" ? arithmetic_result{.value = 1, .ok = true}
+			                                     : evaluate(subscript, state);
+		if (!r.ok) {
+			report("%.*s: %s", static_cast<int>(subscript.size()), subscript.data(),
+			       r.error != nullptr ? r.error : "bad array subscript");
+			return -1;
+		}
+		if (!array && r.value != 0) {
+			report("unset: %.*s: not an array variable", static_cast<int>(name.size()), name.data());
+			return 1;
+		}
+		ok = array ? state.remove_element(name, zsh_opt::subscript_index(r.value, true))
+		           : state.unset_binding(name);
+	}
+	if (ok)
+		return 0;
+	tl::string element{"["};
+	element.append(subscript);
+	element += ']';
+	shell_state::report_readonly("unset", state.is_readonly(name) ? name : element.view());
+	return 1;
+}
+
 builtin_result builtin_unset(shell_state& state, char** argv) {
 	const auto parsed = args::parse(kUnset, argv);
 	if (parsed.err)
@@ -1971,6 +2012,15 @@ builtin_result builtin_unset(shell_state& state, char** argv) {
 					shell_state::report_readonly("unset", name);
 					status = 2;
 				}
+				continue;
+			}
+			if (operand.back() == ']' && is_name(name) &&
+			    state.opts().on(zsh_opt::opt::basharrays)) {
+				const std::string_view sub = operand.substr(open + 1, operand.size() - open - 2);
+				const int one = bash_unset_element(state, name, sub);
+				if (one < 0)  // no number: the rest of the line goes, as bash has it
+					return {1, control_flow::exit_shell, 1, failure_kind::aborts};
+				status = std::max(status, one);
 				continue;
 			}
 			if (operand.back() == ']' && is_name(name) && state.is_array(name)) {
@@ -2223,6 +2273,10 @@ builtin_result set_array_operand(shell_state& state, char** argv) {
 	}
 	tl::vector<tl::string> kept;
 	if (argv[1][0] == '+') {
+		if (!state.close_gaps(name)) {
+			shell_state::report_readonly("set", name);
+			return {1};
+		}
 		parameter_value old;
 		if (state.lookup_value(name, old) && old.is_array)
 			for (uint32_t i = 0; i < old.elements.count; ++i)
@@ -4246,7 +4300,9 @@ int run_mapfile(shell_state& state, char** argv, int (*run)(void*, std::string_v
 		return refuse(o.count, "invalid line count");
 	if (skip < 0)
 		return refuse(o.skip, "invalid line count");
-	if (origin < 0 || origin > (int64_t{1} << 24))
+	// bash's Arrays have gaps, so an origin there costs nothing (#349).
+	const bool gaps = state.opts().on(zsh_opt::opt::basharrays);
+	if (origin < 0 || (!gaps && origin > (int64_t{1} << 24)))
 		return refuse(o.origin, "invalid array origin");
 	if (quantum <= 0)
 		return refuse(o.quantum, "invalid callback quantum");
@@ -4279,17 +4335,18 @@ int run_mapfile(shell_state& state, char** argv, int (*run)(void*, std::string_v
 		bytes.insert(bytes.end(), element.data(), element.data() + element.size());
 		ends.push_back(static_cast<uint32_t>(bytes.size()));
 	};
-	for (int64_t i = 0; i < origin; ++i)
+	// Each line assigned as it is read: where a callback sees the lines before
+	// its own, and where the lines go in among the elements there are.
+	const bool calls = o.callback.data() != nullptr;
+	const bool direct = calls || (gaps && o.origin.data() != nullptr);
+	for (int64_t i = 0; !direct && i < origin; ++i)
 		add(!keeps ? std::string_view{}
 		    : old.is_array
 		        ? i < old.elements.count ? old.elements[static_cast<uint32_t>(i)] : std::string_view{}
 		        : i == 0 ? old.scalar : std::string_view{});
 
-	// A callback sees the lines before its own, so with one each line is
-	// assigned as it is read.
-	const bool calls = o.callback.data() != nullptr;
-	if (calls && !keeps)
-		(void)state.set_array(name, {});
+	if (direct)
+		(void)(keeps && gaps ? state.append_array(name, {}) : keeps || state.set_array(name, {}));
 
 	// EVERYTHING IS TAKEN in blocks when everything is wanted; with `-n` what
 	// follows the last line belongs to the next reader, so it is a byte at a time.
@@ -4365,13 +4422,13 @@ int run_mapfile(shell_state& state, char** argv, int (*run)(void*, std::string_v
 			call += '\'';
 			(void)run(ctx, call.view());
 		}
-		if (calls)
+		if (direct)
 			(void)state.set_element(name, zsh_opt::subscript_index(index, true), text);
 		else
 			add(text);
 		++index;
 	}
-	if (status != 0 || calls)
+	if (status != 0 || direct)
 		return status;
 	if (keeps && state.lookup_value(name, old) && old.is_array)
 		for (auto i = static_cast<uint32_t>(ends.size()); i < old.elements.count; ++i)
@@ -5688,7 +5745,8 @@ constexpr builtin_result kShiftRefused{1, control_flow::normal, 1, failure_kind:
 		const std::string_view name{argv[at]};
 		if (!state.is_array(name) || state.is_hash(name))
 			continue;
-		const size_t have = state.array_length(name);
+		// With gaps (#349) up to the highest index, as the splice fills them.
+		const auto have = static_cast<uint64_t>(state.element_index(name, -1) + 1);
 		if (static_cast<uint64_t>(count) > have) {
 			status = 1;
 			(void)too_many();

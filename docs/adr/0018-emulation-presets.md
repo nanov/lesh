@@ -140,11 +140,26 @@ lesh preset; a unit test asserting POSIX's answer installs sh.
   then). Under it subscripts count from 0 and a name without one is its first
   element, `$a` = `${a[0]}`, for reads, element writes, `typeset`, `unset`,
   arithmetic, and a scalar write or `+=` without a subscript. Where bash and
-  zsh disagree, lesh follows zsh, whose option it is: `unset 'a[i]'` blanks
-  the element, a scalar's subscript is a character, a write past the end
-  fills the gap, `${a[i,j]}` is a range. `${a[@]:i:n}` and `${!a[@]}` are
-  still refused in every preset, so `BASH_REMATCH[1]` is bash's but an
-  array slice is not.
+  zsh disagree, `ksharrays` alone follows zsh, whose option it is:
+  `unset 'a[i]'` blanks the element, a scalar's subscript is a character, a
+  write past the end fills the gap, `${a[i,j]}` is a range.
+- **The bash preset takes bash's array rules** (#349, the owner's decision of
+  2026-12-24, which replaced zsh's there). `a[9]=x` sets element 9 and nothing
+  before it, `unset 'a[i]'` takes the element away, `${s[0]}` is the whole
+  scalar and `${s[1]}` is unset, and `${a[1,3]}` is arithmetic's comma, element
+  3. They hang on `basharrays` (ADR-0022), so there is no new option and the
+  other presets keep their rules.
+  - Storage: an Array holds its set elements packed, as before. One with a gap
+    also has a sorted list of their indices, which goes when the last gap
+    closes. A dense Array pays one null test for it.
+  - Only `basharrays` opens a gap, and how an Array is read depends on whether
+    it has one. `emulate` therefore converts nothing, and an Array with gaps
+    comes back unchanged from a function that says `emulate -L zsh`. In the
+    other presets `$a[5]` on such an Array is the element at that place,
+    `$#a` counts the set ones and a write to one element goes to its place. A
+    write of a list or a range fills the gaps with empty elements first, and is
+    refused as "array too large" when there would be too many.
+  - `typeset -U` closes an Array's gaps, since it removes elements anyway.
 - **Any switch into the bash preset sets `bashrematch`, and `banghist` at a
   prompt**, plain
   `emulate bash` and `emulate bash -c` included (#346). In zsh neither is

@@ -42,6 +42,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <optional>
 #include <string_view>
 #include <utility>
 
@@ -450,6 +451,7 @@ struct described {
 	std::string_view value;     // as assigned, for a scalar
 	tl::string float_text;      // a float's value in its form, which value views
 	array_view elements;
+	array_indices indices;  // of `elements`, when there are gaps (#349)
 	// A side of a tie (#367): the other side's name, the separator, and the
 	// array's elements, which a declaration of either side prints.
 	bool tied = false;
@@ -479,6 +481,7 @@ described describe(const shell_state& state, const shell_state::variable_row& ro
 	d.exported = row.exported;
 	d.readonly = row.readonly;
 	d.elements = row.elements;
+	d.indices = row.indices;
 	d.attrs = state.attributes(row.name);
 	d.width = state.attribute_width(row.name);
 	d.numeric_kind = state.numeric_kind(row.name);
@@ -639,7 +642,7 @@ void put_bash_elements(output_sink& out, const described& d) {
 		if (d.is_hash)
 			put_bash_key(out, d.keys[i]);
 		else
-			out.put(tl::decimal{i});
+			out.put(tl::decimal{d.indices.count != 0 ? d.indices.at[i] : int64_t{i}});
 		out.put("]=");
 		put_bash_quoted(out, d.elements[i]);
 		if (d.is_hash)
@@ -1089,6 +1092,71 @@ constexpr builtin_result kAborts{1, control_flow::exit_shell, 1, failure_kind::a
 		out.emplace_back(now.elements[i]);
 }
 
+// bash's `declare a=(x [3]=y z)` (#349), as the executor's apply_indexed_list
+// does it: each subscript is evaluated and its element written in turn, up to
+// one that is refused.
+[[gnu::cold, gnu::noinline]] builtin_result put_indexed_list(
+	shell_state& state, std::string_view name, const shell_state::declaration_operand& op) {
+	uint64_t next = static_cast<uint64_t>(state.element_index(name, -1)) + 1;
+	for (size_t i = 0; i + 1 < op.values.size(); i += 2) {
+		const uint8_t kind = op.mixed ? op.plain[i / 2] : 0;
+		const std::string_view key = op.values[i];
+		int64_t written = 0;
+		if (kind != 1) {
+			const arithmetic_result r = evaluate(key, state);
+			if (!r.ok) {
+				report("%.*s: %s", static_cast<int>(key.size()), key.data(),
+				       r.error != nullptr ? r.error : "bad array subscript");
+				return kAborts;
+			}
+			written = r.value;
+		}
+		if (state.put_listed(name, kind == 1 ? nullptr : &written, op.values[i + 1], kind == 2, next))
+			continue;
+		tl::string element;
+		if (kind == 1) {
+			element.append(name);
+		} else {
+			element += '[';
+			element.append(key);
+			element.append(kind == 2 ? "]+=" : "]=");
+			element.append(op.values[i + 1]);
+		}
+		shell_state::report_readonly({}, element);
+		return kAborts;
+	}
+	return {0};
+}
+
+// bash's `declare a[3]=x`, `local a[3]=x` and, with no value, `declare a[3]`,
+// which declares the array alone (#349). `element` is how it was written.
+[[gnu::cold, gnu::noinline]] int declare_element(shell_state& state, std::string_view who,
+                                                 std::string_view name, std::string_view element,
+                                                 int64_t written,
+                                                 std::optional<std::string_view> value, bool append,
+                                                 bool make_local, const typeset_opts& o) {
+	if (who == "export" || who == "readonly") {
+		complain(state, who, "`%.*s': not a valid identifier", static_cast<int>(element.size()),
+		         element.data());
+		return 1;
+	}
+	if (make_local && state.make_local(name))
+		(void)state.set_array(name, {});
+	const int64_t at = zsh_opt::subscript_index(written, true);
+	const bool ok = !value ? state.is_array(name) || state.append_array(name, {})
+	                : append ? state.append_element(name, at, *value)
+	                         : state.set_element(name, at, *value);
+	if (!ok) {
+		shell_state::report_readonly(who, state.is_readonly(name) ? name : element);
+		return 1;
+	}
+	if (o.export_on)
+		state.mark_exported(name);
+	if (o.readonly_on)
+		state.mark_readonly(name);
+	return 0;
+}
+
 [[gnu::cold, gnu::noinline]] bool live_seconds(shell_state& state, const typeset_opts& o,
                                               std::string_view name) {
 	if (name != "SECONDS" || !state.is_computed(name))
@@ -1401,6 +1469,21 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 				bracket == std::string_view::npos
 					? std::string_view{}
 					: name.substr(bracket + 1, name.size() - bracket - 2);
+			if (bracket != std::string_view::npos && is_name(base) && !state.is_hash(base) &&
+			    state.opts().on(zsh_opt::opt::basharrays)) {
+				// bash: arithmetic, and without a value the array alone.
+				const arithmetic_result r = has_value ? evaluate(sub, state) : arithmetic_result{};
+				if (has_value && !r.ok) {
+					report("%.*s: %s", static_cast<int>(sub.size()), sub.data(),
+					       r.error != nullptr ? r.error : "bad array subscript");
+					return kAborts;
+				}
+				status = std::max(
+					status, declare_element(state, who, base, name, r.value,
+				                            has_value ? std::optional{value} : std::nullopt, append,
+				                            make_local, o));
+				continue;
+			}
 			if (bracket != std::string_view::npos && is_name(base)) {
 				int64_t index = 0;
 				const auto parsed = std::from_chars(sub.data(), sub.data() + sub.size(), index);
@@ -1468,6 +1551,18 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 			continue;
 		}
 
+		if (op != nullptr && op->subscripted && !op->hash_key &&
+		    state.opts().on(zsh_opt::opt::basharrays)) {
+			tl::string element{name};
+			put_subscript(element, *op);
+			if (op->list) {
+				report("%s: cannot assign list to array member", element.c_str());
+				return kAborts;
+			}
+			status = std::max(status, declare_element(state, who, name, element, op->first,
+			                                          op->values[0], op->append, make_local, o));
+			continue;
+		}
 		if (op != nullptr && op->subscripted) {
 			if (o.readonly_on && state.like_zsh()) {
 				tl::string element{name};
@@ -1634,7 +1729,25 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 				status = 1;
 				continue;
 			}
+			if (op != nullptr && (op->keyed || op->mixed) && !hash &&
+			    state.opts().on(zsh_opt::opt::basharrays)) {
+				ok = append && !created ? state.append_array(name, {}) : state.set_array(name, {});
+				if (!ok) {
+					shell_state::report_readonly({}, name);
+					return kAborts;
+				}
+				if (const builtin_result r = put_indexed_list(state, name, *op); r.status != 0)
+					return r;
+				if (o.readonly_on)
+					state.mark_readonly(name);
+				continue;
+			}
 			if (op != nullptr && (op->keyed || op->mixed) && !hash) {
+				if (append && !state.close_gaps(name)) {
+					shell_state::report_readonly(who, name);  // too large to fill (#349)
+					status = 1;
+					continue;
+				}
 				// zsh 5.9's `local a=([1]=x [3]=z)` and `(a [3]=c d)`: `[i]=v`
 				// sets element i, a plain word the element after the last
 				// one set.
@@ -1697,17 +1810,13 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 					                   i + 1 < op->values.size() ? op->values[i + 1].view()
 					                                             : std::string_view{});
 			} else if (list) {
-				tl::vector<tl::string> joined;
-				if (append) {
-					if (!created)
-						append_elements(state, name, joined);
-					for (const tl::string& v : op->values)
-						joined.push_back(v);
-				}
-				const tl::vector<std::string_view> with = views_of(append ? joined : op->values);
-				ok = state.set_array(name, {with.data(), with.size()});
+				const tl::vector<std::string_view> with = views_of(op->values);
+				ok = append && !created ? state.append_array(name, {with.data(), with.size()})
+				                        : state.set_array(name, {with.data(), with.size()});
 			} else if (append) {
 				ok = state.append_scalar(name, value);
+			} else if (o.array && bash) {
+				ok = state.set_element(name, 1, value);
 			} else if (o.array) {
 				const std::string_view one[] = {op != nullptr ? std::string_view{op->values[0]}
 				                                              : value};

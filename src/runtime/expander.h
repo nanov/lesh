@@ -73,15 +73,47 @@ struct array_view {
 	}
 };
 
-// One parameter's value: a scalar, or an Array's elements. An associative
-// array (#365) is an Array whose `elements` are its values, so every reader of
-// a whole Array reads a hash's values, and `is_hash` says it is one; its keys,
-// in the same order, are `parameter_source::lookup_keys`'s.
+// How an Array's `elements` are named. `dense`: element i is index i. `hash`
+// (#365): they are its values, and `parameter_source::lookup_keys` lists the
+// keys in the same order. `gapped` (#349): only the set elements are there, and
+// `parameter_source::lookup_indices` lists their indices.
+enum class array_shape : uint8_t { dense, hash, gapped };
+
+// The indices of a gapped Array, 0-based and ascending, one per element.
+struct array_indices {
+	const int64_t* at = nullptr;
+	uint32_t count = 0;
+	// One past the highest, which a negative subscript counts back from.
+	// Unsigned: the highest index there is, 2^63-1, has one past it too.
+	[[nodiscard]] uint64_t end() const noexcept {
+		return count == 0 ? 0 : static_cast<uint64_t>(at[count - 1]) + 1;
+	}
+	// Where the first index not below `index` is: `count` when there is none.
+	[[nodiscard]] uint32_t position(int64_t index) const noexcept {
+		uint32_t low = 0;
+		for (uint32_t high = count; low < high;) {
+			const uint32_t middle = low + (high - low) / 2;
+			if (at[middle] < index)
+				low = middle + 1;
+			else
+				high = middle;
+		}
+		return low;
+	}
+	[[nodiscard]] bool has(int64_t index) const noexcept {
+		const uint32_t p = position(index);
+		return p < count && at[p] == index;
+	}
+};
+
+// One parameter's value: a scalar, or an Array's elements. Every reader of a
+// whole Array reads `elements`, whatever its shape.
 struct parameter_value {
 	std::string_view scalar;
 	array_view elements;
 	bool is_array = false;
-	bool is_hash = false;
+	array_shape shape = array_shape::dense;
+	[[nodiscard]] bool is_hash() const noexcept { return shape == array_shape::hash; }
 };
 
 // What the expander needs from shell state, as a port - so it does not depend on
@@ -127,6 +159,12 @@ public:
 		(void)name;
 		(void)out;
 		return false;
+	}
+	// A gapped Array's indices (#349), in the order lookup_value lists its
+	// elements. None when `name` is not one. Valid until the next write.
+	[[nodiscard]] virtual array_indices lookup_indices(std::string_view name) const {
+		(void)name;
+		return {};
 	}
 	// One key of a hash (#365). False when `name` is not a hash or has no
 	// such key. The view lives until the next write to any variable.
@@ -815,6 +853,9 @@ private:
 	[[nodiscard]] bool slice_arguments(const substring_bounds& b, size_t& first,
 	                                   size_t& last) noexcept;
 	// The same for an Array's elements (#348): [first, last) of `n`, 0-based.
+	[[nodiscard]] bool slice_by_index(const array_indices& gapped, uint32_t n,
+	                                  const substring_bounds& b, uint32_t& first,
+	                                  uint32_t& last) noexcept;
 	[[nodiscard]] bool slice_elements(uint32_t n, const substring_bounds& b, uint32_t& first,
 	                                  uint32_t& last) noexcept;
 	void report_substring_order(int64_t end, int64_t start) noexcept;
@@ -934,6 +975,7 @@ private:
 		bool is_array = false;
 		bool as_fields = false;
 		bool from_array = false;
+		bool gapped = false;  // `elements` have indices of their own (#349)
 		// What a HASH's subscript selected (#365), for the `(k)` and `(v)`
 		// flags; null for anything else.
 		hash_pick* picked = nullptr;
@@ -1126,7 +1168,8 @@ private:
 	                                           const subscript_flags* fb, bool range, int64_t a,
 	                                           int64_t b, array_view elements,
 	                                           subscript_state& now, std::string_view& value,
-	                                           uint32_t& first, uint32_t& last) noexcept;
+	                                           uint32_t& first, uint32_t& last,
+	                                           const array_indices& gapped) noexcept;
 	// kshzerosubscript: subscript 0 is the first element, unless ksharrays
 	// already counts from it.
 	[[nodiscard]] bool zero_is_first() const noexcept {

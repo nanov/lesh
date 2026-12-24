@@ -112,3 +112,9 @@ f=(a b c d e) g=(abc def); echo "${f[2,4]:1}|${f[2]:0:1}|${g[2]:1}|${g[-1]: -2:1
 --- a slice in a list, a loop and the positional parameters
 f=(a b c d e); g=("${f[@]:1:3}" "${f[@]:0:1}"); echo ${#g} $g
 for x in "${f[@]: -2}"; do echo $x; done; set -- "${f[@]:3}"; echo $# $1
+
+--- a negative write before the start goes in front
+t() { f=(y b z); eval $1; print -r -- "$1 -> ${#f}:<${(j:|:)f}>"; }
+for w in 'f[-4]=q' 'f[-9]=q' 'f[-4]=(p q)' 'f[-6]=()' 'f[-9,-7]=(p q)' 'f[-9,-3]=(p q)' 'f[-9,2]=q' 'f[-4]+=q' 'f[-2,-7]=q' 'f=(); f[-1]=q' 'unset f; f[-2,-1]=(a b)' '((f[-4]=7))'; do t $w; done
+typeset -U u; u=(a b); u[-5]=b; print $u; u[-7]=c; print $u; set -- a b; argv[-5]=z; print $@
+typeset -T PP pp; pp=(a b); pp[-3]=z; print $PP
