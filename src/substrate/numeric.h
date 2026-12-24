@@ -423,16 +423,18 @@ struct digit_run {
 // bash's form, for the bases to 64 it has: the whole run of letters, digits,
 // `@` and `_`, whatever the base. Past 36 the lower-case letters come first,
 // then the upper-case ones, `@` and `_`. `bad` says one of them is not under the
-// base, which bash makes an error rather than the end of the number.
+// base, which bash makes an error rather than the end of the number. A number
+// past the range keeps what is left of it: 2^63 is the smallest one, 2^64 is 0.
 struct bash_digit_run {
-	digit_run run;
+	size_t consumed = 0;
+	uint64_t value = 0;
 	bool bad = false;
 };
-[[nodiscard]] constexpr bash_digit_run scan_digits_bash(std::string_view text, uint64_t base,
-                                                        uint64_t limit) noexcept {
+[[nodiscard]] constexpr bash_digit_run scan_digits_bash(std::string_view text,
+                                                        uint64_t base) noexcept {
 	bash_digit_run out;
-	for (; out.run.consumed < text.size(); ++out.run.consumed) {
-		const char c = text[out.run.consumed];
+	for (; out.consumed < text.size(); ++out.consumed) {
+		const char c = text[out.consumed];
 		uint64_t digit = 0;
 		if (c == '@')
 			digit = 62;
@@ -445,8 +447,7 @@ struct bash_digit_run {
 		else
 			break;
 		out.bad = out.bad || digit >= base;
-		if (!accumulate_digit(out.run.value, digit, base, limit))
-			out.run.overflowed = true;
+		out.value = out.value * base + digit;
 	}
 	return out;
 }
