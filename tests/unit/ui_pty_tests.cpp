@@ -2354,12 +2354,11 @@ TEST(UiPty, ABoundKeyAcceptsTheSuggestionTheLoopApplied) {
 
 	// A prefix of the remembered line, then the bound key, then Enter.
 	shell.type("echo $((6*");
-	// THE ECHO OF WHAT WAS TYPED, UNCOLOURED (#201). Still the first occurrence -
-	// the run above typed its whole line and its Enter in one go, so that line was
-	// accepted inside the same turn and never painted - and uncoloured because the
+	// THE ECHO OF WHAT WAS TYPED, UNCOLOURED (#201). The second occurrence: the
+	// line above stays on the screen too (#462). Uncoloured because the
 	// highlighter's spans are in the first paint of a word now, which puts an SGR
 	// run between `echo` and `$((6*`. See `wait_for_uncoloured`.
-	ASSERT_TRUE(shell.wait_for_uncoloured("echo $((6*")) << "saw: " << shell.seen();
+	ASSERT_TRUE(shell.wait_for_uncoloured("echo $((6*", 2)) << "saw: " << shell.seen();
 	shell.type("\x07\r");
 
 	EXPECT_TRUE(shell.wait_for("42", 2)) << "the accept never reached the buffer; saw: "
@@ -3364,7 +3363,9 @@ TEST(UiPtyExecution, TailFollowWritesWhatIsAppendedAndControlCEndsItWith130InBot
 			std::ofstream out{log};
 			out << "first-line\n";
 		}
-		shell_on_a_pty shell{home, "xterm-256color", execution};
+		// WIDE, so the line stays on one row: growing by a row repaints the prompt, and
+		// the prompts are counted here (#462).
+		shell_on_a_pty shell{home, "xterm-256color", execution, 400};
 		ASSERT_TRUE(shell.alive()) << mode_name(execution);
 		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
 
@@ -4661,8 +4662,26 @@ class replayed_screen {
 public:
 	replayed_screen(std::string_view wire, std::uint16_t columns, std::uint16_t rows)
 	    : _columns(columns), _rows(rows),
-	      _cells(static_cast<std::size_t>(columns) * rows, " ") {
+	      _cells(static_cast<std::size_t>(columns) * rows, " "),
+	      _pens(static_cast<std::size_t>(columns) * rows) {
 		feed(wire);
+	}
+
+	// The row's text with its colours (#462): `{2}` where indexed colour 2
+	// begins, `{u1}` for underlined 1, `{}` back to none. Blanks have no colour,
+	// as nobody sees one on them.
+	[[nodiscard]] std::string painted_row(std::uint16_t at) const {
+		std::string out;
+		std::string pen;
+		const std::size_t from = static_cast<std::size_t>(at) * _columns;
+		for (std::size_t cell = from; cell < from + row(at).size(); ++cell) {
+			if (_cells[cell] != " " && _pens[cell] != pen) {
+				pen = _pens[cell];
+				out += "{" + pen + "}";
+			}
+			out += _cells[cell];
+		}
+		return out;
 	}
 
 	// The row's text, trailing blanks trimmed. A cell holds a whole UTF-8
@@ -4704,6 +4723,7 @@ private:
 	void scroll() {
 		std::copy(_cells.begin() + _columns, _cells.end(), _cells.begin());
 		std::fill(_cells.end() - _columns, _cells.end(), " ");
+		std::copy(_pens.begin() + _columns, _pens.end(), _pens.begin());
 	}
 
 	// LF and the spent wrap share this: down one row, scrolling on the last.
@@ -4725,10 +4745,36 @@ private:
 			_pending_wrap = false;
 		}
 		cell(_row, _column) = glyph;
+		_pens[static_cast<std::size_t>(_row) * _columns + _column] =
+			(_underlined ? "u" : "") + _colour;
 		if (_column + 1 == _columns)
 			_pending_wrap = true;  // the cursor holds the last column (DECAWM)
 		else
 			++_column;
+	}
+
+	// SGR, the part the theme's defaults use.
+	void sgr(std::string_view parameters) {
+		std::vector<std::string> all{""};
+		for (const char byte : parameters) {
+			if (byte == ';')
+				all.emplace_back();
+			else
+				all.back() += byte;
+		}
+		for (std::size_t at = 0; at < all.size(); ++at) {
+			if (all[at].empty() || all[at] == "0") {
+				_colour.clear();
+				_underlined = false;
+			} else if (all[at] == "38" && at + 2 < all.size()) {
+				_colour = all[at + 2];
+				at += 2;
+			} else if (all[at] == "39") {
+				_colour.clear();
+			} else if (all[at] == "4" || all[at] == "24") {
+				_underlined = all[at] == "4";
+			}
+		}
 	}
 
 	void csi(char final, unsigned count, bool counted) {
@@ -4817,6 +4863,7 @@ private:
 			const char kind = wire[at + 1];
 			if (kind == '[') {
 				at += 2;
+				const std::size_t parameters = at;
 				unsigned count = 0;
 				bool counted = false;
 				while (at < wire.size() && !(wire[at] >= '@' && wire[at] <= '~')) {
@@ -4826,7 +4873,9 @@ private:
 					}
 					++at;
 				}
-				if (at < wire.size())
+				if (at < wire.size() && wire[at] == 'm')
+					sgr(wire.substr(parameters, at - parameters));
+				else if (at < wire.size())
 					csi(wire[at], count, counted);
 			} else if (kind == ']') {
 				at += 2;
@@ -4852,6 +4901,9 @@ private:
 	std::uint16_t _columns;
 	std::uint16_t _rows;
 	std::vector<std::string> _cells;
+	std::vector<std::string> _pens;
+	std::string _colour;
+	bool _underlined = false;
 	std::uint16_t _row = 0;
 	std::uint16_t _column = 0;
 	bool _pending_wrap = false;
@@ -5310,7 +5362,9 @@ TEST(UiPtyExecution, ControlCInACommandSubstitutionAbandonsTheLineInBothModes) {
 	// bash and in lesh's existing rule for an interrupted line (zsh says 2).
 	for (const char* execution : kExecutionModes) {
 		const scratch_home home{kRc};
-		shell_on_a_pty shell{home, "xterm-256color", execution};
+		// WIDE, so the line stays on one row: growing by a row repaints the prompt, and
+		// the prompts are counted here (#462).
+		shell_on_a_pty shell{home, "xterm-256color", execution, 400};
 		ASSERT_TRUE(shell.alive()) << mode_name(execution);
 		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
 		std::size_t prompts = 1;
@@ -9888,4 +9942,68 @@ TEST(UiPtyAutoPopup, AtTheBottomThePromptMovesUpOnceAndNeverBack) {
 		EXPECT_EQ(prompt_row(), settled) << t.dump();
 	}
 	EXPECT_GE(t.screen().row_holding("row12"), 0) << t.dump();
+}
+
+// ---------------------------------------------------------------------------
+// #462: what an accepted line leaves on the screen. The text and its Enter go to
+// the terminal in ONE write, so the shell reads them together and no frame and
+// no slice of the highlighter's comes between them. The highlighter caught half
+// way is `UiReactorFiber.AnAcceptedLineIsNotLeftToAHeldBackHighlighter`.
+// ---------------------------------------------------------------------------
+
+TEST(UiPty, AnAcceptedLineIsWholeAndColouredHoweverFastItWasTyped) {
+	const scratch_home home{"PS1='lesh-test>'\nalias ll=echo\nff() { :; }\n"};
+	shell_on_a_pty shell{home, "xterm-256color", nullptr, 120, 60};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt)) << "saw: " << shell.seen();
+
+	// Every row the lines so far have left, the next prompt under them.
+	std::vector<std::string> expected;
+	const auto leaves = [&](std::string_view keys, std::initializer_list<const char*> rows) {
+		shell.type(keys);
+		expected.insert(expected.end(), rows.begin(), rows.end());
+		std::string seen;
+		const bool settled = screen_reaches(shell, 120, 60, [&](const replayed_screen& screen) {
+			seen.clear();
+			for (std::uint16_t at = 0; at < screen.cursor_row(); ++at)
+				seen += screen.painted_row(at) + "\n";
+			std::string all;
+			for (const std::string& row : expected)
+				all += row + "\n";
+			return seen == all && screen.row(screen.cursor_row()) == kPrompt;
+		});
+		EXPECT_TRUE(settled) << "after " << keys << "\n" << seen;
+		return settled;
+	};
+
+	ASSERT_TRUE(leaves("echo \"a\" # b\r", {"lesh-test>{2}echo {3}\"a\" {8}# b", "a"}));
+	ASSERT_TRUE(leaves("ll c; ff; cat </dev/null\r",
+	                   {"lesh-test>{2}ll {}c; {2}ff{}; {2}cat {}<{4}/dev/null", "c"}));
+	ASSERT_TRUE(leaves("no-such-command x\r",
+	                   {"lesh-test>{1}no-such-command {}x", "lesh: command not found: no-such-command"}));
+	ASSERT_TRUE(leaves("echo; )\r", {"lesh-test>{2}echo{}; {u1})", "lesh: parse error near `)'"}));
+	// Several lines: one paste, one command typed over three, two commands.
+	ASSERT_TRUE(leaves("\x1b[200~echo 1\necho 2\x1b[201~\r",
+	                   {"lesh-test>{2}echo {}1", "> {2}echo {}2", "1", "2"}));
+	ASSERT_TRUE(leaves("if :\rthen echo 3\rfi\r",
+	                   {"lesh-test>{5}if {2}:", "> {5}then {2}echo {}3", "> {5}fi", "3"}));
+	ASSERT_TRUE(leaves("echo 4\recho 5\r",
+	                   {"lesh-test>{2}echo {}4", "4", "lesh-test>{2}echo {}5", "5"}));
+	// From the history.
+	ASSERT_TRUE(leaves("\x1b[A\r", {"lesh-test>{2}echo {}5", "5"}));
+
+	// A suggestion shown for half the line is not left in the middle of it, and
+	// one taken is the line.
+	const auto suggested = [&] {
+		return screen_reaches(shell, 120, 60, [](const replayed_screen& screen) {
+			return screen.painted_row(screen.cursor_row()) == "lesh-test>{1}ec{8}ho 5";
+		});
+	};
+	shell.type("ec");
+	ASSERT_TRUE(suggested());
+	ASSERT_TRUE(leaves("ho 6\r", {"lesh-test>{2}echo {}6", "6"}));
+	ASSERT_TRUE(leaves("echo 5\r", {"lesh-test>{2}echo {}5", "5"}));
+	shell.type("ec");
+	ASSERT_TRUE(suggested());
+	ASSERT_TRUE(leaves("\x1b[C\r", {"lesh-test>{2}echo {}5", "5"}));
 }

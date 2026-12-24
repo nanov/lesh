@@ -814,7 +814,8 @@ public:
 	//
 	// AND IT IS ONE OF THE TWO PHASE WRITERS (#202): this is the accept path's
 	// park, so it is where `editing` becomes `executing`. The supersede is F-22's
-	// rule - at accept a pending highlight is abandoned - and it is what makes
+	// rule - at accept whatever is still computing is abandoned, the highlight having
+	// been settled before the last frame (#462) - and it is what makes
 	// "an emission computed for the dead line is never applied" a fact rather
 	// than a hope: the flag is up, so the fiber's own poll abandons the walk, and
 	// the receiver declines to apply a batch whose token was superseded.
@@ -996,6 +997,11 @@ public:
 	// it would go into the scrollback above the command's output, and the
 	// output's first row would land on the box's top rule.
 	void retire_overlay();
+	// THE LAST FRAME OF A LINE (#462): its final text, with the highlighter's
+	// answer to that text and nothing said about an earlier one. Nothing is drawn
+	// when the screen shows it already.
+	void settle_line();
+	void settle_marks();
 	// The same for the right prompt, under TRANSIENT_RPROMPT (#370).
 	void retire_right_prompt();
 	// And the completion popup's reserve (#381, ADR-0023 B10): the line is

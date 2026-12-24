@@ -63,6 +63,10 @@ struct request_snapshot {
 	// LESH_COMMAND_UNKNOWN. A notification that leaves it null is therefore honest
 	// rather than broken, and is what every state-free reactor gets.
 	const leshper::host* host = nullptr;
+
+	// For the last frame of an accepted line (#462): the compute runs to its end
+	// without a yield, and its host may not wait. Reset by `take_snapshot`.
+	bool at_once = false;
 };
 
 // The snapshot of an editor state, as the host would take it.

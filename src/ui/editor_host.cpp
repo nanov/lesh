@@ -10,7 +10,9 @@
 #include <cstddef>
 #include <cstring>
 #include <ctime>
+#include <optional>
 #include <string_view>
+#include <utility>
 
 namespace lesh::ui {
 
@@ -117,7 +119,68 @@ std::uint32_t editor_host::classify_command(std::string_view name) const {
 	// reads the harmless answer.
 	if (_knowledge == nullptr)
 		return LESH_COMMAND_UNKNOWN;
-	return static_cast<std::uint32_t>(classify_command_name(*_knowledge, name, _directories));
+	const command_kind kind = classify_command_name(*_knowledge, name, _directories);
+	if (kind == command_kind::external || kind == command_kind::unknown)
+		remember(name, static_cast<std::uint32_t>(kind));
+	return static_cast<std::uint32_t>(kind);
+}
+
+void editor_host::remember(std::string_view name, std::uint32_t kind) const noexcept {
+	if (name.size() > sizeof(told::name))
+		return;
+	std::size_t at = 0;
+	while (at < _told_count && std::string_view{_told[at].name, _told[at].length} != name)
+		++at;
+	// Out of its place and to the end, or over the oldest.
+	if (at == _told_count) {
+		if (_told_count < kTold)
+			++_told_count;
+		else
+			at = 0;
+	}
+	for (; at + 1 < _told_count; ++at)
+		_told[at] = _told[at + 1];
+	told& last = _told[at];
+	last.kind = kind;
+	last.length = static_cast<std::uint16_t>(name.size());
+	std::memcpy(last.name, name.data(), name.size());
+}
+
+local_paths& editor_host::local() const {
+	if (!std::exchange(_local_read, true))
+		_local.refresh();
+	return _local;
+}
+
+bool editor_host::classify_command_at_once(std::string_view name, std::uint32_t& kind) const {
+	kind = LESH_COMMAND_UNKNOWN;
+	if (_knowledge == nullptr)
+		return true;
+	std::optional<bool> found;
+	if (names_a_pathname(name)) {
+		if (local().reaches(name, logical_pwd()))
+			found = resolves_as_pathname(name);
+	} else {
+		kind = static_cast<std::uint32_t>(_knowledge->classify(name));
+		std::string_view path;
+		if (kind != LESH_COMMAND_UNKNOWN || !_knowledge->path(path))
+			return true;
+		if (_directories == nullptr)
+			found = resolves_on_path(path, name);
+		else
+			found = _directories->path_has_command_at_once(path, name, local(), logical_pwd());
+	}
+	if (found.has_value()) {
+		kind = *found ? LESH_COMMAND_EXTERNAL : LESH_COMMAND_UNKNOWN;
+		return true;
+	}
+	for (std::size_t at = 0; at < _told_count; ++at) {
+		if (std::string_view{_told[at].name, _told[at].length} == name) {
+			kind = _told[at].kind;
+			return true;
+		}
+	}
+	return false;
 }
 
 bool editor_host::carry_out(const leshper::want_completion& what,

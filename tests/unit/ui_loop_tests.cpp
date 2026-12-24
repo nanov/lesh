@@ -1009,8 +1009,9 @@ TEST(UiLoopShell, ASixteenKeyTurnWithAnAcceptInTheMiddleLosesNothing) {
 	// #90 always said it should.
 	EXPECT_EQ(result.events, 17u)
 		<< "the event a trailing slice pushed was dropped rather than walked";
-	EXPECT_EQ(loop.applied_batches(), 1u);
-	// AND THE ONE COMPUTE IS FOR THE LINE THAT SURVIVED. Seven of the fifteen sends
+	// One more, for the accepted line's last frame (#462).
+	EXPECT_EQ(loop.applied_batches(), 2u);
+	// AND THE LAST COMPUTE IS FOR THE LINE THAT SURVIVED. Seven of the fifteen sends
 	// landed while the group was parked for the execution; the resume replayed the
 	// wake, and what the fiber then received was the newest of them.
 	ASSERT_EQ(loop.editor().marks.layers().size(), 1u);

@@ -75,6 +75,15 @@ public:
 	// Const, and asked from a worker: see the header.
 	[[nodiscard]] virtual std::uint32_t classify_command(std::string_view name) const = 0;
 
+	// The same for an accepted line's last frame (#462), which may not wait for a
+	// slow disk or a server. False when only one of those has the answer. The
+	// default is a host that never waits.
+	[[nodiscard]] virtual bool classify_command_at_once(std::string_view name,
+	                                                    std::uint32_t& kind) const {
+		kind = classify_command(name);
+		return true;
+	}
+
 	// Perform `what` NOW and fill `answer`.
 	//
 	// False when the host has no completer wired up, which `lesh_complete`

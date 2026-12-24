@@ -70,6 +70,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include "leshtl/heap.h"
 #include <string_view>
 #include <sys/types.h>
@@ -79,6 +80,8 @@
 #include "leshtl/vector.h"
 
 namespace lesh::ui {
+
+class local_paths;
 
 // What an entry IS, resolved the way `ls -F` would: a symlink is followed for
 // the other two.
@@ -187,6 +190,14 @@ public:
 	// Whether `name` is a regular file `exec` would run in some element of
 	// `path` (the shell's `$PATH`, unsplit) - the highlighter's question.
 	[[nodiscard]] bool path_has_command(std::string_view path, std::string_view name);
+	// The same for an answer that may not wait (#462): no directory is opened or
+	// read, and a file is asked only where `local` says it cannot hang. No value
+	// is "found nowhere that was asked, and not everywhere was". `directory` is
+	// the working directory, for a relative element.
+	[[nodiscard]] std::optional<bool> path_has_command_at_once(std::string_view path,
+	                                                           std::string_view name,
+	                                                           const local_paths& local,
+	                                                           std::string_view directory);
 
 	// Brings the PATH side up to `path` and drains its watch. Answers how many
 	// distinct elements there are; `path_listing(i)` is each one's listing, null

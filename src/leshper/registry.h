@@ -552,6 +552,9 @@ struct lesh_request {
 	// that cannot name the second cannot be the route by which a worker reaches
 	// it.
 	const lesh::leshper::host* host = nullptr;
+	// The line is accepted and this is its last frame (#462): the host answers
+	// without waiting for a slow filesystem, or not at all.
+	bool at_once = false;
 
 	// Mutable because classifying is a QUERY - `lesh_request_command_kind` takes
 	// a `const lesh_request*` beside every other reader on this token - and the

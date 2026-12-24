@@ -1,6 +1,7 @@
 #include "ui/directory_cache.h"
 #include "leshtl/small_string.h"
 #include "leshtl/vector.h"
+#include "ui/local_paths.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -398,14 +399,21 @@ namespace {
 
 // The uncached answer: one `stat` of `dir/name`, not a readdir of a directory
 // nothing will remember.
-[[nodiscard]] bool probe_command(std::string_view directory, std::string_view name) {
+[[nodiscard]] std::string_view joined(std::string_view directory, std::string_view name,
+                                      char (&full)[kPathBytes]) noexcept {
 	if (directory.size() + 1 + name.size() >= kPathBytes)
-		return false;
-	char full[kPathBytes];
+		return {};
 	std::memcpy(full, directory.data(), directory.size());
 	full[directory.size()] = '/';
 	std::memcpy(full + directory.size() + 1, name.data(), name.size());
 	full[directory.size() + 1 + name.size()] = '\0';
+	return {full, directory.size() + 1 + name.size()};
+}
+
+[[nodiscard]] bool probe_command(std::string_view directory, std::string_view name) {
+	char full[kPathBytes];
+	if (joined(directory, name, full).empty())
+		return false;
 	struct ::stat info {};
 	return ::stat(full, &info) == 0 && S_ISREG(info.st_mode) && ::access(full, X_OK) == 0;
 }
@@ -441,6 +449,44 @@ bool directory_cache::path_has_command(std::string_view path, std::string_view n
 			return true;
 	}
 	return false;
+}
+
+std::optional<bool> directory_cache::path_has_command_at_once(std::string_view path,
+                                                              std::string_view name,
+                                                              const local_paths& local,
+                                                              std::string_view directory) {
+	const std::size_t count = sync_path(path);
+	bool asked_all = true;
+	for (std::size_t i = 0; i < count; ++i) {
+		const path_element& one = *_path[i];
+		if (one.state == element_state::absent && one.absent_epoch == _epoch)
+			continue;
+		const directory_listing::row* row = nullptr;
+		if (one.state == element_state::watched && one.listing._loaded) {
+			row = one.listing.find(name);
+			if (row == nullptr)
+				continue;
+			if (row->epoch == _epoch) {
+				if ((row->kind & entry_executable) != 0)
+					return true;
+				continue;
+			}
+		}
+		// THE FILE AND NOT ITS DIRECTORY: a command on a local `$PATH` directory
+		// may be a link into a mount.
+		char full[kPathBytes];
+		const std::string_view whole = joined(one.directory, name, full);
+		if (whole.empty())
+			continue;
+		if (!local.reaches(whole, directory)) {
+			asked_all = false;
+			continue;
+		}
+		if (row != nullptr ? (one.listing.kind_of(*row) & entry_executable) != 0
+		                   : probe_command(one.directory, name))
+			return true;
+	}
+	return asked_all ? std::optional<bool>{false} : std::nullopt;
 }
 
 // --- The listing side ---------------------------------------------------------

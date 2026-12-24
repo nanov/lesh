@@ -368,6 +368,11 @@ struct reactor_lane {
 	// Whether this reactor's tokens carry the shell's host (#151), copied from
 	// its dispatch entry so a rerun stamps what a keystroke's send would.
 	bool host_stamped = false;
+	// A send no compute has finished for: what this reactor has on the screen is
+	// not its answer to the line (#462).
+	bool owes = false;
+	// The text its last applied batch was about.
+	leshper::generation applied;
 	fiber::fiber* self = nullptr;
 
 	// THE PENDING RERUN (#424): the virtual-clock tick it is due at, 0 for none.
@@ -2306,6 +2311,9 @@ void event_loop::carry_out(const leshper::effects& produced) {
 				// prompt. `$?` = 130 and the user's INT trap are the SHELL's, and
 				// `finish_cancelled_line` is how they are asked for - the loop still
 				// does not own exit statuses, it owns the handoff.
+				// The line stays on the screen in front of its `^C` (#462).
+				if (_have_previous)
+					settle_line();
 				retire_overlay();
 				retire_popup();
 				retire_reserve();
@@ -2496,6 +2504,7 @@ void event_loop::send_to_lane(reactor_lane& lane, std::uint32_t kinds, bool host
 	// mid-walk sees it at its next poll, abandons, and loops back to `recv`;
 	// a reactor parked on `recv` is woken by the send itself.
 	lane.superseded.store(true, std::memory_order_relaxed);
+	lane.owes = true;
 	lane.inbox.send(kinds);
 }
 
@@ -2715,9 +2724,12 @@ void event_loop::reactor_body(fiber::scheduler& on, void* userdata) {
 		++lane.computes;
 		run_reactor_here(lane.name, lane.fn, lane.userdata, lane.computing,
 		                 lane.superseded, lane.batch,
-		                 reactor_cooperation{&event_loop::reactor_yield, &lane});
+		                 lane.computing.at_once
+		                     ? reactor_cooperation{}
+		                     : reactor_cooperation{&event_loop::reactor_yield, &lane});
 		lane.batch.priority = lane.priority;
 		lane.owner->apply_reactor_batch(lane);
+		lane.owes = lane.superseded.load(std::memory_order_relaxed);
 		// THE RERUN IT ASKED FOR (#424), unless the compute was superseded: a
 		// send has replaced it, and the compute that send starts asks for itself.
 		// A batch dropped as stale still counts - the rerun sees the line as it
@@ -2784,6 +2796,7 @@ void event_loop::apply_reactor_batch(reactor_lane& lane) {
 	         "reactor %s gen=%llu status=%d spans=%zu", lane.name.c_str(),
 	         static_cast<unsigned long long>(lane.batch.computed_against.value()),
 	         static_cast<int>(lane.batch.status), lane.batch.spans.size());
+	lane.applied = lane.batch.computed_against;
 	if (!take_batch(lane.batch))
 		return;
 	// AND THE EDITOR HEARS ABOUT THE ARRIVAL: `step` carries the same drop rule,
@@ -3553,6 +3566,43 @@ void event_loop::retire_right_prompt() {
 	_right_prompt_retired = false;
 }
 
+void event_loop::settle_marks() {
+	for (const tl::unique<reactor_lane>& each : _lanes) {
+		reactor_lane& lane = *each;
+		// `applied`: a rerun may be pending for a line it has answered already.
+		if (!lane.owes || lane.fn == nullptr || lane.applied == _state.gen)
+			continue;
+		// THE HIGHLIGHTER ANSWERS NOW. The send replaces whatever it was doing, so
+		// its one slice gives that up, takes this and runs to the end: a parse of
+		// microseconds, and questions to the shell's tables and the system's disk
+		// (`editor_host::classify_command_at_once`).
+		if (lane.host_stamped && !_sched.group_parked(group_index(fiber_group::emitters))) {
+			send_to_lane(lane, LESH_EVENT_BUFFER_CHANGED, true, tick_now());
+			lane.arriving.at_once = true;
+			_sched.run_one_slice(*lane.self);
+			if (!lane.owes)
+				continue;
+		}
+		// ANYBODY ELSE IS NOT WAITED FOR: a history walk, a Lua function. What they
+		// said was about an earlier line - colours on the wrong bytes, a suggestion
+		// in the middle of the text - so it goes.
+		if (_state.marks.forget(lane.name))
+			_needs_render = true;
+	}
+}
+
+void event_loop::settle_line() {
+	if (_fds.output < 0)
+		return;
+	settle_marks();
+	if (_have_previous && !_needs_render && _previous_input.cursor == _state.cursor
+	    && std::string_view{_previous_input.buffer} == _state.buffer.text())
+		return;
+	// No question to the terminal now: the answer would be the command's.
+	_ask_position = false;
+	render();
+}
+
 void event_loop::retire_reserve() {
 	if (_line_reserve == 0)
 		return;
@@ -3571,8 +3621,12 @@ std::optional<std::int32_t> event_loop::accept_current_line() {
 	// for the function and its repaint still owed - and the scrollback should
 	// read as Enter's does, the prompt and the line that ran above its output,
 	// not the output under whatever the function drew.
-	if (!_have_previous && _fds.output >= 0)
-		render();
+	//
+	// AND SO DOES ONE WHOSE FRAME IS BEHIND IT (#462): the keys before this Enter
+	// may have come in the same read, with no frame between, or in the turns the
+	// highlighter was still at work. What stays on the screen is the line that
+	// runs, in its colours, whatever the timing was.
+	settle_line();
 	retire_overlay();
 	retire_popup();
 	retire_right_prompt();

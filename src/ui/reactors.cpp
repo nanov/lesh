@@ -578,7 +578,12 @@ private:
 		if (superseded())
 			return LESH_ERR_SUPERSEDED;
 		std::uint32_t kind = LESH_COMMAND_UNKNOWN;
-		if (lesh_request_command_kind(_request, name.data(), name.size(), &kind) != LESH_OK)
+		const std::int32_t status =
+			lesh_request_command_kind(_request, name.data(), name.size(), &kind);
+		// Nobody knows yet, and nobody will be asked again (#462): plain.
+		if (status == LESH_ERR_REFUSED)
+			return LESH_OK;
+		if (status != LESH_OK)
 			kind = LESH_COMMAND_UNKNOWN;
 		style = style_of_command(kind);
 		return LESH_OK;
