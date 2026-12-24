@@ -35,21 +35,6 @@ static_assert(static_cast<std::uint32_t>(command_kind::alias) == LESH_COMMAND_AL
 // file - and answering about a different file is worse than not answering.
 constexpr std::size_t kPathBytes = 4096;
 
-// Moved here verbatim from builtin_reactors.cpp, where it was the highlighter's
-// private getenv-based guess (#124).
-//
-// access(X_OK) alone says yes for a DIRECTORY, so `echo /tmp` would paint as a
-// command. The mode test is what makes the answer mean "this is a thing exec
-// would run".
-bool is_executable_file(const char* path) noexcept {
-	struct stat info;
-	if (::stat(path, &info) != 0)
-		return false;
-	if (!S_ISREG(info.st_mode))
-		return false;
-	return ::access(path, X_OK) == 0;
-}
-
 // One stat per directory in `path`, in order, first hit wins - the search the
 // shell itself would do (POSIX 2.9.1.1).
 bool resolves_on_path(std::string_view path, std::string_view name) noexcept {
@@ -66,7 +51,7 @@ bool resolves_on_path(std::string_view path, std::string_view name) noexcept {
 			candidate[dir.size()] = '/';
 			std::memcpy(candidate + dir.size() + 1, name.data(), name.size());
 			candidate[dir.size() + 1 + name.size()] = '\0';
-			if (is_executable_file(candidate))
+			if (runs(candidate))
 				return true;
 		}
 		if (colon == std::string_view::npos)
@@ -83,13 +68,15 @@ bool names_a_pathname(std::string_view name) noexcept {
 	return name.find('/') != std::string_view::npos;
 }
 
-bool resolves_as_pathname(std::string_view name) noexcept {
+// `ask` gets the name with its NUL.
+template <typename Ask>
+std::optional<bool> resolve_as_pathname(std::string_view name, Ask&& ask) {
 	char candidate[kPathBytes];
 	if (name.size() >= sizeof(candidate))
 		return false;
 	std::memcpy(candidate, name.data(), name.size());
 	candidate[name.size()] = '\0';
-	return is_executable_file(candidate);
+	return ask(candidate);
 }
 
 } // namespace
@@ -101,7 +88,7 @@ command_kind classify_command_name(const shell_knowledge& shell, std::string_vie
 		if (known != command_kind::unknown)
 			return known;
 	} else {
-		return resolves_as_pathname(name) ? command_kind::external : command_kind::unknown;
+		return resolve_as_pathname(name, runs) == true ? command_kind::external : command_kind::unknown;
 	}
 	std::string_view path;
 	if (!shell.path(path))
@@ -112,75 +99,46 @@ command_kind classify_command_name(const shell_knowledge& shell, std::string_vie
 	return resolves_on_path(path, name) ? command_kind::external : command_kind::unknown;
 }
 
+slow_paths& editor_host::slow() const {
+	if (_slow != nullptr)
+		return *_slow;
+	if (_own_slow == nullptr)
+		_own_slow = tl::make_unique<slow_paths>(_knowledge);
+	return *_own_slow;
+}
+
 std::uint32_t editor_host::classify_command(std::string_view name) const {
+	std::uint32_t kind = LESH_COMMAND_UNKNOWN;
+	return classify(name, kind, true) ? kind : k_not_known;
+}
+
+bool editor_host::classify_command_at_once(std::string_view name, std::uint32_t& kind) const {
+	return classify(name, kind, false);
+}
+
+bool editor_host::classify(std::string_view name, std::uint32_t& kind, bool reads) const {
+	kind = LESH_COMMAND_UNKNOWN;
 	// No shell attached. `unknown` and not a guess: a `$PATH` sweep with no
 	// tables in front of it would paint `ll` as external the moment something on
 	// the path happened to be called that, and the caller who ignores a status
 	// reads the harmless answer.
 	if (_knowledge == nullptr)
-		return LESH_COMMAND_UNKNOWN;
-	const command_kind kind = classify_command_name(*_knowledge, name, _directories);
-	if (kind == command_kind::external || kind == command_kind::unknown)
-		remember(name, static_cast<std::uint32_t>(kind));
-	return static_cast<std::uint32_t>(kind);
-}
-
-void editor_host::remember(std::string_view name, std::uint32_t kind) const noexcept {
-	if (name.size() > sizeof(told::name))
-		return;
-	std::size_t at = 0;
-	while (at < _told_count && std::string_view{_told[at].name, _told[at].length} != name)
-		++at;
-	// Out of its place and to the end, or over the oldest.
-	if (at == _told_count) {
-		if (_told_count < kTold)
-			++_told_count;
-		else
-			at = 0;
-	}
-	for (; at + 1 < _told_count; ++at)
-		_told[at] = _told[at + 1];
-	told& last = _told[at];
-	last.kind = kind;
-	last.length = static_cast<std::uint16_t>(name.size());
-	std::memcpy(last.name, name.data(), name.size());
-}
-
-local_paths& editor_host::local() const {
-	if (!std::exchange(_local_read, true))
-		_local.refresh();
-	return _local;
-}
-
-bool editor_host::classify_command_at_once(std::string_view name, std::uint32_t& kind) const {
-	kind = LESH_COMMAND_UNKNOWN;
-	if (_knowledge == nullptr)
 		return true;
 	std::optional<bool> found;
 	if (names_a_pathname(name)) {
-		if (local().reaches(name, logical_pwd()))
-			found = resolves_as_pathname(name);
+		found = resolve_as_pathname(name, [this](const char* path) { return slow().is_command(path); });
 	} else {
 		kind = static_cast<std::uint32_t>(_knowledge->classify(name));
 		std::string_view path;
 		if (kind != LESH_COMMAND_UNKNOWN || !_knowledge->path(path))
 			return true;
-		if (_directories == nullptr)
-			found = resolves_on_path(path, name);
-		else
-			found = _directories->path_has_command_at_once(path, name, local(), logical_pwd());
+		found = _directories == nullptr ? resolves_on_path(path, name)
+		                                : _directories->find_command(path, name, reads);
 	}
-	if (found.has_value()) {
-		kind = *found ? LESH_COMMAND_EXTERNAL : LESH_COMMAND_UNKNOWN;
-		return true;
-	}
-	for (std::size_t at = 0; at < _told_count; ++at) {
-		if (std::string_view{_told[at].name, _told[at].length} == name) {
-			kind = _told[at].kind;
-			return true;
-		}
-	}
-	return false;
+	if (!found.has_value())
+		return false;
+	kind = *found ? LESH_COMMAND_EXTERNAL : LESH_COMMAND_UNKNOWN;
+	return true;
 }
 
 void editor_host::word_begins(std::string_view line, std::size_t cursor) {

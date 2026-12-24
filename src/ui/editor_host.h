@@ -40,7 +40,7 @@
 
 #include <cstdint>
 #include "leshtl/heap.h"
-#include "ui/local_paths.h"
+#include "ui/slow_paths.h"
 #include <string_view>
 
 namespace lesh::ui {
@@ -74,21 +74,15 @@ public:
 
 	[[nodiscard]] std::uint32_t classify_command(std::string_view name) const override;
 
-	// An accepted line's last frame (#462). The tables and the cached listings
-	// answer as ever, and a file on the system's own disk is asked; for one
-	// anywhere else, what `classify_command` last said about the name on this
-	// line, and with nothing said, false.
+	// An accepted line's last frame (#462): the same with no directory read.
 	[[nodiscard]] bool classify_command_at_once(std::string_view name,
 	                                            std::uint32_t& kind) const override;
 
-	// A command ran: the files may have changed, and so may the mounts.
-	void command_boundary() noexcept {
-		_told_count = 0;
-		_local_read = false;
-	}
-
-	// What may be asked at once. A test refuses a directory here.
-	[[nodiscard]] local_paths& local() const;
+	// What is asked about files that may not answer (#474), borrowed. Without it
+	// the host has one of its own, which starts no program: such a name is then
+	// not known.
+	void set_slow(slow_paths* slow) noexcept { _slow = slow; }
+	[[nodiscard]] slow_paths& slow() const;
 
 	void word_begins(std::string_view line, std::size_t cursor) override;
 
@@ -146,20 +140,9 @@ private:
 	// answers. One thread (ADR-0011).
 	directory_cache* _directories = nullptr;
 
-	// What this line's names answered, the newest last, for the frame that may
-	// not ask again (#462). Written per keystroke, so no heap; a name too long is
-	// not kept. The mounts are read when a frame first needs them.
-	struct told {
-		std::uint32_t kind = 0;
-		std::uint16_t length = 0;
-		char name[118];
-	};
-	static constexpr std::size_t kTold = 8;
-	void remember(std::string_view name, std::uint32_t kind) const noexcept;
-	mutable told _told[kTold];
-	mutable std::size_t _told_count = 0;
-	mutable local_paths _local;
-	mutable bool _local_read = false;
+	[[nodiscard]] bool classify(std::string_view name, std::uint32_t& kind, bool reads) const;
+	slow_paths* _slow = nullptr;
+	mutable tl::unique<slow_paths> _own_slow;
 	// The address-stable storage the event above points into. Mutable in spirit
 	// and in fact: `carry_out` is the only writer and it runs inside a turn.
 	completion_result _answer;

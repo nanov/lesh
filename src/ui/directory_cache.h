@@ -81,7 +81,7 @@
 
 namespace lesh::ui {
 
-class local_paths;
+class slow_paths;
 
 // What an entry IS, resolved the way `ls -F` would: a symlink is followed for
 // the other two.
@@ -138,7 +138,8 @@ public:
 			each(_rows[*first]);
 	}
 
-	// The entry's `entry_kind` bits, `stat`ing it at most once per epoch.
+	// The entry's `entry_kind` bits, `stat`ing it at most once per epoch. A link
+	// that `slow_paths` does not let through is a link and nothing more.
 	[[nodiscard]] std::uint8_t kind_of(const row& one) const noexcept;
 
 private:
@@ -159,6 +160,7 @@ private:
 	void folded_range(std::string_view lowered, const std::uint32_t*& first,
 	                  const std::uint32_t*& last) const noexcept;
 	const std::uint32_t* _epoch = nullptr;
+	slow_paths* const* _slow = nullptr;  // the cache's
 	bool _loaded = false;
 };
 
@@ -185,19 +187,22 @@ public:
 	// gets.
 	void allow_watch(bool allowed) noexcept;
 
+	// WHAT MAY NOT ANSWER (#474), borrowed; null, and every file is asked. A
+	// directory it does not call local is never kept or watched: a completion
+	// reads it each time, when it may.
+	void set_slow(slow_paths* slow) noexcept { _slow = slow; }
+
 	// --- The `$PATH` side --------------------------------------------------
 
 	// Whether `name` is a regular file `exec` would run in some element of
 	// `path` (the shell's `$PATH`, unsplit) - the highlighter's question.
 	[[nodiscard]] bool path_has_command(std::string_view path, std::string_view name);
-	// The same for an answer that may not wait (#462): no directory is opened or
-	// read, and a file is asked only where `local` says it cannot hang. No value
-	// is "found nowhere that was asked, and not everywhere was". `directory` is
-	// the working directory, for a relative element.
-	[[nodiscard]] std::optional<bool> path_has_command_at_once(std::string_view path,
-	                                                           std::string_view name,
-	                                                           const local_paths& local,
-	                                                           std::string_view directory);
+	// The same when the directories may be ones that do not answer (#462, #474):
+	// those are asked only through `slow_paths`, and last. No value is "found
+	// nowhere that was asked, and not everywhere was". Without `reads` - an
+	// accepted line's last frame - no directory is opened or read either.
+	[[nodiscard]] std::optional<bool> find_command(std::string_view path, std::string_view name,
+	                                               bool reads);
 
 	// Brings the PATH side up to `path` and drains its watch. Answers how many
 	// distinct elements there are; `path_listing(i)` is each one's listing, null
@@ -280,6 +285,8 @@ private:
 	void drain_path() noexcept;
 	void settle(path_element& one);
 	void establish(path_element& one);
+	// Brings the element up to date; whether its listing is one that is kept.
+	bool keep(path_element& one);
 	[[nodiscard]] bool open_watch(file_watch& watch);
 	[[nodiscard]] bool load(directory_listing& listing, std::string_view directory);
 	[[nodiscard]] bool fits(std::size_t more) const noexcept;
@@ -288,8 +295,15 @@ private:
 	void drop_listings() noexcept;
 	[[nodiscard]] const directory_listing* read_uncached(std::string_view directory);
 
+	// Whether `directory` is read without waiting.
+	[[nodiscard]] bool local(std::string_view directory) const;
+	[[nodiscard]] std::optional<bool> ask_command(const path_element& one,
+	                                              const directory_listing::row* row,
+	                                              std::string_view name, bool asks);
+
 	std::uint32_t _epoch = 1;
 	bool _watch_allowed = true;
+	slow_paths* _slow = nullptr;
 
 	file_watch _path_watch;
 	tl::small_string _path_value;

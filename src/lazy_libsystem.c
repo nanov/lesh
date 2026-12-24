@@ -52,7 +52,7 @@
 	X(posix_spawn_file_actions_adddup2) X(posix_spawn_file_actions_destroy) \
 	X(posix_spawn_file_actions_init) X(posix_spawnattr_destroy) X(posix_spawnattr_init) \
 	X(posix_spawnattr_setflags) X(posix_spawnattr_setpgroup) X(posix_spawnattr_setsigdefault) \
-	X(posix_spawnattr_setsigmask) X(posix_spawnp) X(pow) X(pread) X(printf) X(pthread_atfork) \
+	X(posix_spawnattr_setsigmask) X(pow) X(pread) X(printf) X(pthread_atfork) \
 	X(pthread_sigmask) X(pthread_threadid_np) X(putchar) X(puts) X(raise) X(read) X(readdir) \
 	X(readlink) X(realloc) X(realpath$DARWIN_EXTSN) X(regcomp) X(regwcomp) X(regerror) X(regexec) X(regfree) \
 	X(rename) X(select) X(setpgid) X(setrlimit) X(sigaction) X(sigprocmask) X(sin) X(sinh) \

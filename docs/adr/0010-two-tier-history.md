@@ -200,13 +200,18 @@ rewrites ~25 MB, accepted for now).
    unwritten `new_items`, dedup in an LRU map keyed on `cmd` bytes keeping the
    max timestamp (`history_lru_cache_t::add_item`), cap at
    `HISTORY_SAVE_MAX = 256 * 1024`, sort newest-first, serialize, `fsync`
-   (`F_FULLFSYNC` on macOS). This is the only fsync in the subsystem.
+   (`F_FULLFSYNC` on macOS).
 3. Reopen target, `LOCK_EX`, re-stat the **path**: if its `file_id` changed since
    step 1 → `ftruncate(tmp, 0)`, retry from 1, bounded by 1024. On give-up, do
    not drop data: fall back to plain append of unwritten items.
 4. `fstat` the original; `fchown`/`fchmod` the temp to match (fish #2355).
-5. `rename(tmp, target)`. Only after success: truncate the log, advance the
-   write cursor, drop the mmap state (`reload_needed`).
+5. `rename(tmp, target)`, then sync the directory the same way (#476). Only
+   after the rename: advance the write cursor, drop the mmap state
+   (`reload_needed`). Only after both: truncate the log. A power cut that undid
+   the rename and kept the truncation would lose what the log held; a log left
+   alone is merged again and adds nothing. A filesystem that cannot sync a
+   directory at all counts as synced; any other error keeps the log. These two are
+   the only syncs in the subsystem: an append has none.
 6. `unlink` the temp on every exit path.
 
 Writers never truncate or modify `history.data` in place — so a stale mapping
@@ -272,6 +277,18 @@ for the per-call budget above) and the remote-filesystem refusal. One behaviour 
 vacuum's step 3 is unaffected: "the target is gone" was always its own
 disjunct, and it, not the comparison, is what lets a first vacuum on a fresh
 machine proceed.
+
+Amended after #476: at the prompt **the countdown only notes that a vacuum is owed**,
+and idle work does it once the prompt is drawn, last of all and a step at a time
+(`store::step_vacuum`, `vacuum_run`). A key waits for one step, of which the drive's
+two flushes are the longest. The steps and their order are those above, and the lock
+is held within one. A store without idle work (`vared`, an import) vacuums where the
+countdown ends, as before. A command ends a vacuum that is under way: before the
+rename it is dropped and still owed; after it the new file is taken and the log left
+as it is. A shell that goes with one owed loses nothing, for the frames are in the
+log, and the next shell draws a countdown of its own. A command owes one before the
+prompt that follows it, so a shell of `n` commands has `n - 1` chances in 25: only
+one whose single command is `exit` never vacuums.
 
 `save()` on interactive exit flushes unwritten items to the log and does not
 vacuum. `~History` munmaps and closes everything (ADR-0007: the gate is "count

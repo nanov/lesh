@@ -388,7 +388,23 @@ public:
 	// oldest (`vacuum_request::imported`). Oldest first.
 	vacuum_result vacuum_now(std::span<const record> imported = {});
 
-	// Vacuums attempted this session, whatever they answered.
+	// THE PERIODIC VACUUM, OUT OF THE PROMPT'S WAY. A store on its own runs it
+	// where the countdown ends, in `resolve_pending`: `vared`, an import, a test.
+	// The session has idle work: there the countdown only notes that one is owed,
+	// and `step_vacuum` does a step of it, false when there is none to do.
+	//
+	// The rows it merged are those of its first step, so a command ends it
+	// (`settle_vacuum`, which `add` and `open` call): before the rename it is
+	// dropped and still owed, after it the new file is taken and the log is left for
+	// the next one. A store that goes with one owed or under way loses nothing, for
+	// the frames are in the log. The countdown goes with it, and the next shell
+	// draws its own.
+	void set_vacuum_in_steps(bool in_steps) noexcept { _vacuum_in_steps = in_steps; }
+	bool step_vacuum();
+	void settle_vacuum();
+	[[nodiscard]] bool vacuum_owed() const noexcept { return _vacuum_owed || _vacuum != nullptr; }
+
+	// Vacuums begun this session, whatever they answered.
 	[[nodiscard]] std::size_t vacuums() const noexcept { return _vacuums; }
 
 	// Turns the periodic vacuum off, leaving `vacuum_now` available (fish's
@@ -630,8 +646,12 @@ private:
 	// grown, the tail when it has, a re-read when it shrank or was replaced.
 	// True when the log tier changed.
 	bool refresh_log();
-	// The countdown (ADR-0010 §Vacuum), and `vacuum_now` when it reaches zero.
+	// The countdown (ADR-0010 §Vacuum), and what happens when it reaches zero.
 	void maybe_vacuum();
+	// A vacuum's two ends: the request, and the bookkeeping its answer earns.
+	void begin_vacuum(std::span<const record> imported);
+	vacuum_result finish_vacuum();
+	void drop_vacuum() noexcept;
 	// One line on stderr, once per process lifetime of this object.
 	void warn_once(const char* what, const char* consequence);
 
@@ -772,6 +792,11 @@ private:
 	int _vacuum_countdown = -1;
 	std::size_t _vacuums = 0;
 	bool _automatic_vacuum = true;
+	bool _vacuum_in_steps = false;
+	bool _vacuum_owed = false;
+	// The one under way, or null.
+	struct stepped_vacuum;
+	stepped_vacuum* _vacuum = nullptr;
 	// Test-only, and empty in every shipping build - see `set_vacuum_hook`.
 	tl::function_ref<void(vacuum_step)> _vacuum_hook;
 	// Test-only, and `k_history_save_max` in every shipping build - see

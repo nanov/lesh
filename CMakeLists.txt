@@ -797,6 +797,8 @@ add_library(lesh_ui STATIC
 	src/ui/directory_cache.h
 	src/ui/local_paths.cpp
 	src/ui/local_paths.h
+	src/ui/slow_paths.cpp
+	src/ui/slow_paths.h
 	src/ui/directory_picker.cpp
 	src/ui/directory_picker.h
 	src/ui/consoles.cpp
@@ -1129,6 +1131,7 @@ add_executable(lesh_tests
 	tests/unit/ui_spec_cache_tests.cpp
 	tests/unit/ui_completion_spec_tests.cpp
 	tests/unit/ui_directory_cache_tests.cpp
+	tests/unit/ui_slow_paths_tests.cpp
 	tests/unit/ui_directory_store_tests.cpp
 	tests/unit/invocation_tests.cpp
 	tests/unit/measure_tests.cpp

@@ -139,8 +139,4 @@ private:
 	lesh::tl::vector<int> _held;
 };
 
-// Whether `path` is on a filesystem another host can write, by the rule a watch
-// is refused with. One `statfs`; false when it will not say.
-[[nodiscard]] bool on_network_filesystem(const char* path) noexcept;
-
 } // namespace lesh

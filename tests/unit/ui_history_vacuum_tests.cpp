@@ -900,7 +900,7 @@ constexpr vacuum_step k_all_steps[] = {
 	vacuum_step::target_opened,   vacuum_step::temp_built,
 	vacuum_step::target_locked,   vacuum_step::ownership_copied,
 	vacuum_step::renamed,         vacuum_step::temp_unlinked,
-	vacuum_step::published,
+	vacuum_step::published,       vacuum_step::directory_synced,
 };
 
 // Lays down a directory holding two commands in the blob and one in the log,
@@ -1000,17 +1000,19 @@ class UiHistoryRuns : public ::testing::Test {
 protected:
 	void TearDown() override { test_hooks::clear_now_override(); }
 
-	void open(store& in) {
+	void open(store& in) { open(in, scratch.dir()); }
+	void open(store& in, const std::string& dir) {
 		in.set_automatic_vacuum(false);
-		ASSERT_TRUE(in.open(scratch.dir()).log_writable);
+		ASSERT_TRUE(in.open(dir).log_writable);
 	}
 	void run(store& in, std::string_view cmd, std::int32_t exit_code = 0) {
 		test_hooks::set_now_override(++_now);
 		run_command(in, cmd, "/tmp", exit_code);
 	}
-	std::map<std::string, std::uint32_t> runs() {
+	std::map<std::string, std::uint32_t> runs() { return runs(data); }
+	std::map<std::string, std::uint32_t> runs(const std::string& file) {
 		std::map<std::string, std::uint32_t> out;
-		EXPECT_EQ(read_records(read_file(data), [&](const record& one) {
+		EXPECT_EQ(read_records(read_file(file), [&](const record& one) {
 			out[as_text(one.cmd)] = one.runs;
 		}), blob_status::ok);
 		return out;
@@ -1069,6 +1071,44 @@ TEST_F(UiHistoryRuns, ALogReadAgainAfterACrashAddsNothing) {
 	}
 }
 
+// #476: the log is what brings the commands back when the rename does not outlive a
+// power cut.
+TEST_F(UiHistoryRuns, TheLogIsTruncatedOnlyOnceTheRenameIsOnTheDisk) {
+	if (::geteuid() == 0)
+		GTEST_SKIP() << "root opens any directory";
+	store mine;
+	open(mine);
+	run(mine, "make");
+	const std::vector<std::byte> logged = read_file(log);
+	ASSERT_FALSE(logged.empty());
+	bool sync_fails = true;
+	const auto hook = [&](vacuum_step step) {
+		// Written to, and not opened: there is nothing to sync it by.
+		if (step == vacuum_step::renamed && sync_fails)
+			ASSERT_EQ(::chmod(scratch.dir().c_str(), 0300), 0);
+		if (step == vacuum_step::directory_synced) {
+			EXPECT_EQ(read_file(log), logged) << "truncated before the sync";
+			EXPECT_EQ(::chmod(scratch.dir().c_str(), 0700), 0);
+		}
+	};
+	mine.set_vacuum_hook(hook);
+	const vacuum_result failed = mine.vacuum_now();
+	EXPECT_EQ(failed.status, vacuum_status::renamed);
+	EXPECT_FALSE(failed.directory_synced);
+	EXPECT_EQ(read_file(log), logged);
+	sync_fails = false;
+	EXPECT_TRUE(mine.vacuum_now().directory_synced);
+	EXPECT_TRUE(read_file(log).empty());
+	EXPECT_EQ(runs(), (counts{{"make", 1}})) << "merged twice, counted once";
+}
+
+TEST(UiHistoryVacuum, OnlyADirectoryThatCannotBeSyncedCountsAsSynced) {
+	for (const int cannot : {ENOTSUP, EINVAL, ENOTTY, EBADF})
+		EXPECT_TRUE(directory_sync_unsupported(cannot)) << std::strerror(cannot);
+	for (const int failed : {EIO, ENOSPC, EACCES, EROFS, ETIMEDOUT, ESTALE})
+		EXPECT_FALSE(directory_sync_unsupported(failed)) << std::strerror(failed);
+}
+
 TEST_F(UiHistoryRuns, ARunTheLogCouldNotTakeIsCountedOnce) {
 	store mine;
 	open(mine);
@@ -1120,6 +1160,61 @@ TEST(UiHistoryVacuumCountdown, ItFiresWithinOnePeriodAndThenEveryPeriod) {
 	// it are in the log, and the walk is what unites the two.
 	EXPECT_EQ(walk(storage).size(), static_cast<std::size_t>(2 * k_vacuum_frequency));
 	EXPECT_FALSE(blob_commands(scratch.file("history.data")).empty());
+}
+
+TEST_F(UiHistoryRuns, ACommandBetweenTwoStepsOfAnOwedVacuumLosesNothing) {
+	bool interrupted = true;
+	for (int before = 0; interrupted; ++before) {
+		SCOPED_TRACE(before);
+		const lesh::testing::temp_path place;
+		const std::string file = place.file("history.data");
+		{
+			store mine;
+			store other;
+			mine.set_vacuum_in_steps(true);
+			other.set_automatic_vacuum(false);
+			ASSERT_TRUE(mine.open(place.dir()).log_writable);
+			ASSERT_TRUE(other.open(place.dir()).log_writable);
+			for (int at = 0; at < k_vacuum_frequency; ++at)
+				run(mine, at % 2 == 0 ? "make" : "ls");
+			ASSERT_EQ(mine.vacuums(), 0u) << "a command waited for its vacuum";
+			ASSERT_TRUE(mine.vacuum_owed());
+
+			for (int at = 0; at < before && interrupted; ++at)
+				interrupted = mine.step_vacuum();
+			if (!interrupted) {
+				EXPECT_TRUE(read_file(place.file("history.new.log")).empty());
+				EXPECT_FALSE(mine.vacuum_owed());
+			}
+			run(other, "theirs");
+			run(mine, "between");
+			for (const auto& each : std::filesystem::directory_iterator{place.dir()})
+				EXPECT_FALSE(each.path().filename().string().starts_with("history.data."))
+					<< "a temp file while a command runs";
+			EXPECT_TRUE(mine.vacuum_owed() || !read_file(file).empty());
+			while (mine.step_vacuum()) {
+			}
+		}
+		store after;
+		open(after, place.dir());
+		ASSERT_EQ(after.vacuum_now().status, vacuum_status::renamed);
+		EXPECT_EQ(runs(file), (counts{{"make", 13}, {"ls", 12}, {"theirs", 1}, {"between", 1}}));
+	}
+}
+
+TEST_F(UiHistoryRuns, AnOwedVacuumDoesNotEmptyTheFileWhenNothingIsToBeSaved) {
+	const record older[] = {record{.cmd = as_bytes("kept"), .when = 1}};
+	write_blob(data, older);
+	store mine;
+	mine.set_vacuum_in_steps(true);
+	ASSERT_TRUE(mine.open(scratch.dir()).log_writable);
+	for (int at = 0; at < k_vacuum_frequency; ++at)
+		run(mine, "make");
+	ASSERT_TRUE(mine.vacuum_owed());
+	mine.set_save_limit(0);
+	while (mine.step_vacuum()) {
+	}
+	EXPECT_EQ(runs(), (counts{{"kept", 1}}));
 }
 
 TEST(UiHistoryVacuumCountdown, AnEphemeralCommandIsNotAnAppendAndDoesNotCount) {

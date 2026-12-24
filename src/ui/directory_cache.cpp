@@ -1,7 +1,7 @@
 #include "ui/directory_cache.h"
 #include "leshtl/small_string.h"
 #include "leshtl/vector.h"
-#include "ui/local_paths.h"
+#include "ui/slow_paths.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -175,8 +175,19 @@ std::uint8_t directory_listing::kind_of(const row& one) const noexcept {
 		std::memcpy(full, _path.data(), _path.size());
 		std::memcpy(full + _path.size(), _names.data() + one.offset, one.length);
 		full[_path.size() + one.length] = '\0';
+		bool regular = false;
+#ifdef DT_UNKNOWN
+		// A LINK MAY LEAD INTO A MOUNT, from any directory. Not kept: it may be
+		// let through a moment later.
+		if (one.type != DT_REG && _slow != nullptr && *_slow != nullptr
+		    && !(*_slow)->may_read({full, _path.size() + one.length}, false, &regular))
+			return kind;
+#endif
 		struct ::stat info {};
-		if (::stat(full, &info) == 0) {
+		if (regular) {
+			if (::access(full, X_OK) == 0)
+				kind |= entry_executable;
+		} else if (::stat(full, &info) == 0) {
 			if (S_ISDIR(info.st_mode))
 				kind |= entry_directory;
 			else if (S_ISREG(info.st_mode) && ::access(full, X_OK) == 0)
@@ -193,9 +204,13 @@ std::uint8_t directory_listing::kind_of(const row& one) const noexcept {
 // The cache
 // ---------------------------------------------------------------------------
 
-directory_cache::directory_cache() noexcept { _scratch._epoch = nullptr; }
+directory_cache::directory_cache() noexcept { _scratch._slow = &_slow; }
 
 directory_cache::~directory_cache() = default;
+
+bool directory_cache::local(std::string_view directory) const {
+	return _slow == nullptr || _slow->local(directory);
+}
 
 void directory_cache::allow_watch(bool allowed) noexcept {
 	_watch_allowed = allowed;
@@ -275,6 +290,7 @@ void directory_cache::retarget_path(std::string_view path) {
 			auto one = tl::make_unique<path_element>();
 			one->directory.assign(element);
 			one->listing._epoch = &_epoch;
+			one->listing._slow = &_slow;
 			_path.push_back(std::move(one));
 		}
 		if (colon == std::string_view::npos)
@@ -336,28 +352,25 @@ std::size_t directory_cache::sync_path(std::string_view path) {
 	return _path.size();
 }
 
+bool directory_cache::keep(path_element& one) {
+	settle(one);
+	if (one.state == element_state::watched && !one.listing._loaded
+	    && !load(one.listing, one.directory))
+		// Unreadable or too big to keep: it stays in the watch, harmlessly, and
+		// is read every time from here on.
+		one.state = element_state::uncached;
+	return one.state == element_state::watched;
+}
+
 const directory_listing* directory_cache::path_listing(std::size_t index) {
 	if (index >= _path.size())
 		return nullptr;
 	path_element& one = *_path[index];
-	settle(one);
-	switch (one.state) {
-		case element_state::watched:
-			if (one.listing._loaded)
-				return &one.listing;
-			if (load(one.listing, one.directory))
-				return &one.listing;
-			// Unreadable or too big to keep: it stays in the watch, harmlessly,
-			// and is read every time from here on.
-			one.state = element_state::uncached;
-			return read_uncached(one.directory);
-		case element_state::uncached:
-			return read_uncached(one.directory);
-		case element_state::absent:
-		case element_state::unestablished:
-			break;
-	}
-	return nullptr;
+	if (!one.listing._loaded && !local(one.directory))
+		return _slow->may_read(one.directory) ? read_uncached(one.directory) : nullptr;
+	if (keep(one))
+		return &one.listing;
+	return one.state == element_state::uncached ? read_uncached(one.directory) : nullptr;
 }
 
 bool directory_cache::path_held(std::string_view path) {
@@ -377,12 +390,11 @@ bool directory_cache::warm_step(std::string_view path) {
 	const std::size_t count = sync_path(path);
 	while (_warm_next < count) {
 		path_element& one = *_path[_warm_next++];
-		settle(one);
-		if (one.state != element_state::watched || one.listing._loaded)
+		if (!one.listing._loaded && !local(one.directory))
 			continue;
-		if (!load(one.listing, one.directory))
-			one.state = element_state::uncached;
-		if (_warm_next < count)
+		const std::size_t reads = _reads;
+		(void)keep(one);
+		if (_reads != reads && _warm_next < count)
 			return false;
 	}
 	_warm_owed = false;
@@ -410,57 +422,40 @@ namespace {
 	return {full, directory.size() + 1 + name.size()};
 }
 
-[[nodiscard]] bool probe_command(std::string_view directory, std::string_view name) {
-	char full[kPathBytes];
-	if (joined(directory, name, full).empty())
-		return false;
-	struct ::stat info {};
-	return ::stat(full, &info) == 0 && S_ISREG(info.st_mode) && ::access(full, X_OK) == 0;
-}
-
 } // namespace
 
 bool directory_cache::path_has_command(std::string_view path, std::string_view name) {
-	const std::size_t count = sync_path(path);
-	for (std::size_t i = 0; i < count; ++i) {
-		path_element& one = *_path[i];
-		// COLD, WITH A WARM OWED (#356): a directory the warm has not read yet is
-		// asked the uncached way, and is neither added to the watch nor read here.
-		// Both are the warm's, and the warm is already on its way. An element
-		// known absent since this epoch stays skipped.
-		if (_warm_owed && !(one.state == element_state::watched && one.listing._loaded)) {
-			if (one.state == element_state::absent && one.absent_epoch == _epoch)
-				continue;
-			if (probe_command(one.directory, name))
-				return true;
-			continue;
-		}
-		settle(one);
-		if (one.state == element_state::uncached) {
-			if (probe_command(one.directory, name))
-				return true;
-			continue;
-		}
-		const directory_listing* listing = path_listing(i);
-		if (listing == nullptr)
-			continue;
-		const directory_listing::row* row = listing->find(name);
-		if (row != nullptr && (listing->kind_of(*row) & entry_executable) != 0)
-			return true;
-	}
-	return false;
+	return find_command(path, name, true).value_or(false);
 }
 
-std::optional<bool> directory_cache::path_has_command_at_once(std::string_view path,
-                                                              std::string_view name,
-                                                              const local_paths& local,
-                                                              std::string_view directory) {
+std::optional<bool> directory_cache::ask_command(const path_element& one,
+                                                 const directory_listing::row* row,
+                                                 std::string_view name, bool asks) {
+	// THE FILE AND NOT ITS DIRECTORY: a command on a local `$PATH` directory may
+	// be a link into a mount.
+	char full[kPathBytes];
+	const std::string_view whole = joined(one.directory, name, full);
+	if (whole.empty())
+		return false;
+	if (_slow != nullptr && (row == nullptr || !_slow->local(whole)))
+		return _slow->is_command(full, asks);
+	return row != nullptr ? (one.listing.kind_of(*row) & entry_executable) != 0 : runs(full);
+}
+
+std::optional<bool> directory_cache::find_command(std::string_view path, std::string_view name,
+                                                  bool reads) {
 	const std::size_t count = sync_path(path);
-	bool asked_all = true;
+	bool passed_over = false;
 	for (std::size_t i = 0; i < count; ++i) {
-		const path_element& one = *_path[i];
+		path_element& one = *_path[i];
 		if (one.state == element_state::absent && one.absent_epoch == _epoch)
 			continue;
+		const bool loaded = one.state == element_state::watched && one.listing._loaded;
+		// COLD, WITH A WARM OWED (#356): a directory the warm has not read yet is
+		// asked about the one name, and is neither added to the watch nor read
+		// here. Both are the warm's, and the warm is already on its way.
+		if (!loaded && reads && !_warm_owed && local(one.directory))
+			(void)keep(one);
 		const directory_listing::row* row = nullptr;
 		if (one.state == element_state::watched && one.listing._loaded) {
 			row = one.listing.find(name);
@@ -471,20 +466,29 @@ std::optional<bool> directory_cache::path_has_command_at_once(std::string_view p
 					return true;
 				continue;
 			}
-		}
-		// THE FILE AND NOT ITS DIRECTORY: a command on a local `$PATH` directory
-		// may be a link into a mount.
-		char full[kPathBytes];
-		const std::string_view whole = joined(one.directory, name, full);
-		if (whole.empty())
-			continue;
-		if (!local.reaches(whole, directory)) {
-			asked_all = false;
+		} else if (one.state == element_state::absent && one.absent_epoch == _epoch) {
 			continue;
 		}
-		if (row != nullptr ? (one.listing.kind_of(*row) & entry_executable) != 0
-		                   : probe_command(one.directory, name))
+		const std::optional<bool> said = ask_command(one, row, name, false);
+		if (said == true)
 			return true;
+		passed_over = passed_over || !said.has_value();
+	}
+	if (!passed_over)
+		return false;
+	// ONLY NOW THE ONES THAT MAY NOT ANSWER: most names are found before.
+	bool asked_all = true;
+	for (std::size_t i = 0; i < count; ++i) {
+		const path_element& one = *_path[i];
+		const bool loaded = one.state == element_state::watched && one.listing._loaded;
+		const directory_listing::row* const row = loaded ? one.listing.find(name) : nullptr;
+		if ((loaded && (row == nullptr || row->epoch == _epoch))
+		    || (one.state == element_state::absent && one.absent_epoch == _epoch))
+			continue;
+		const std::optional<bool> said = ask_command(one, row, name, true);
+		if (said == true)
+			return true;
+		asked_all = asked_all && said.has_value();
 	}
 	return asked_all ? std::optional<bool>{false} : std::nullopt;
 }
@@ -512,7 +516,8 @@ void directory_cache::drain_listings() noexcept {
 
 void directory_cache::check_working_directory() noexcept {
 	struct ::stat here {};
-	const bool known = ::stat(".", &here) == 0;
+	// In a directory that may not answer nothing relative is kept.
+	const bool known = local(".") && ::stat(".", &here) == 0;
 	if (known && _cwd_known && here.st_dev == _cwd_device && here.st_ino == _cwd_inode)
 		return;
 	// `cd`: every relative listing names a different directory now. Dropping the
@@ -538,6 +543,8 @@ bool directory_cache::listing_held(std::string_view directory) {
 
 const directory_listing* directory_cache::listing(std::string_view directory) {
 	drain_listings();
+	if (!local(directory))
+		return read_uncached(directory);
 	const bool relative = !is_absolute(directory);
 	if (relative)
 		check_working_directory();
@@ -565,6 +572,7 @@ const directory_listing* directory_cache::listing(std::string_view directory) {
 	slot->directory.assign(directory);
 	slot->relative = relative;
 	slot->listing._epoch = &_epoch;
+	slot->listing._slow = &_slow;
 	if (!_listing_watch.add_directory(directory.empty() ? "." : slot->directory.c_str()))
 		return read_uncached(directory);
 	listing_slot& added = *slot;

@@ -9,8 +9,9 @@ architecture review, the tick statement and the later notes — and implemented 
 #198, #199, #200, #201 and #202. Amended by #206 (the yield's price), #208
 (phase 2a: execution as a fiber), #209 (phase 2b: `read` awaits its
 descriptor), #242 (an input wait ends at an abandoning Ctrl-C) and #217 (the
-timed wait takes descriptors), #455 (readers of the line share its parse) and
-#462 (the last frame of an accepted line waits for the highlighter alone).
+timed wait takes descriptors), #455 (readers of the line share its parse),
+#462 (the last frame of an accepted line waits for the highlighter alone) and
+#474 (a file that may not answer is a child's to ask).
 The library evidence is the research note,
 [2026-08-26 stackful fibers: Tarantool and minicoro](../superpowers/research/2026-08-26-stackful-fibers-tarantool-minicoro.md).
 
@@ -476,6 +477,30 @@ cached listings and files on the system's own disk answer. For a command
 anywhere else (a network mount, FUSE, an automounter, another disk under
 `/Volumes`) it takes the answer given while the line was typed, and with none it
 leaves the word plain. Not known is not `command.unknown`, which is red.
+
+**A file that may not answer is a child's to ask** (#474). A `stat` on a server
+that is gone does not return, and one thread cannot be interrupted out of it. So
+whatever the prompt looks up between two keys goes through `ui::slow_paths`. It
+walks the path a component at a time against the kernel's mount table and stops
+before a mount that can hang (the list above). What it lets through is asked on
+the thread, as before. The rest:
+
+- A command's name stays plain, and a child is asked, with two seconds to answer.
+  The highlighter runs again when it has. The answers stand until the next command.
+- An automatic popup reads no network directory (#453).
+- A Tab waits for a child to read the directory first, as it waits for git (#475),
+  with the keys and Ctrl-C at work. Then the thread reads it. An answer is good for
+  two seconds on a network mount and thirty on an external disk; one that goes in
+  that time still holds the prompt. Closing that means the child lists the
+  directory and the completer reads its output.
+- The prompt's `git` module sends git there, within the time it has.
+- A mount that did not answer is left alone for thirty seconds, except by a key
+  that names a path on it.
+
+The mount table is read again at every command, and by a look a second or more
+after the last reading. Files under `$HOME` and the XDG directories (the history,
+the caches, `~/.ssh`) are not covered: a home directory on a dead server stops
+more than the prompt.
 
 **Asio was considered and declined.** Asio has no stackful coroutines of its own,
 so "Asio instead of minicoro" means Asio plus C++20 stackless coroutines, and

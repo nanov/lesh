@@ -1097,6 +1097,27 @@ TEST(UiPty, UpTypedBeforeThePromptFindsTheHistoryTheIdleOpenReads) {
 	EXPECT_TRUE(shell.reap().has_value()) << "Ctrl-D did not end the session";
 }
 
+TEST(UiPty, TheHistoryIsRewrittenWhileThePromptWaits) {
+	const scratch_home home{kRc};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt));
+	// A period of commands, so one rewrite is owed by the last of them at the latest.
+	for (int at = 0; at < lesh::ui::history::k_vacuum_frequency; ++at)
+		shell.type("true\r");
+	const std::string file = home.history_dir() + "/history.data";
+	const auto written = [&] {
+		std::error_code none;
+		return std::filesystem::file_size(file, none) > 0 && !none;
+	};
+	// Reading what the shell draws meanwhile, or it would block on its terminal.
+	for (int turn = 0; turn < 500 && !written(); ++turn)
+		(void)shell.wait_for("never drawn", 1, std::chrono::milliseconds{20});
+	EXPECT_TRUE(written());
+	shell.type("\x04");
+	EXPECT_TRUE(shell.reap().has_value()) << "Ctrl-D did not end the session";
+}
+
 // `fc` over the session's history (#274), end to end: the listing numbers the
 // walk Up reads, `-s` substitutes and re-runs, `-e` runs an editor and then
 // what it left, and the history keeps the commands that RAN rather than the

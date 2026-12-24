@@ -47,12 +47,14 @@
 
 #include "ui/history/blob.h"
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <span>
 #include <string_view>
 
 #include "leshtl/function_ref.h"
+#include "leshtl/heap.h"
 #include "leshtl/string.h"
 #include "leshtl/vector.h"
 
@@ -131,6 +133,9 @@ enum class vacuum_step : int {
 	// `history`'s step, not this file's: the log is truncated, the write cursor
 	// is advanced, the written items are dropped and Tier 1 is re-mapped.
 	published = 7,
+	// After step 5 and before step 6: the directory is on the disk, or that failed
+	// (#476).
+	directory_synced = 8,
 };
 
 // ---------------------------------------------------------------------------
@@ -233,6 +238,9 @@ struct vacuum_result {
 	vacuum_status status = vacuum_status::gave_up;
 	// Records in the blob that was renamed into place. Zero unless `renamed`.
 	std::size_t records_written = 0;
+	// Whether the rename is on the disk (#476): only then may the log it was made
+	// from be truncated.
+	bool directory_synced = false;
 	// Speculative builds thrown away because a sibling won the race. Zero on
 	// an uncontended vacuum, which is every vacuum on a machine with one shell.
 	std::size_t retries = 0;
@@ -274,7 +282,7 @@ struct vacuum_result {
 // ---------------------------------------------------------------------------
 
 // Runs ADR-0010 §Vacuum steps 1-6. Blocking, the loop's alone, and the only
-// `fsync` in the subsystem.
+// place in the subsystem that syncs.
 //
 // THE CORRUPT-FILE POLICY, which #194 was asked to decide and which is decided
 // HERE rather than at the call site because it is a rule about the file and not
@@ -300,6 +308,40 @@ struct vacuum_result {
 // cannot say a rename is safe for whoever wrote it, and ADR-0010's rule stands
 // unqualified. The vacuum refuses and the session runs on Tier 2 plus memory.
 [[nodiscard]] vacuum_result vacuum(const vacuum_request& request);
+
+// The same vacuum a step at a time, for a prompt whose keys wait for one step and
+// not for all of them. The steps are the same and in the same order; the lock is
+// taken and let go within one. What the request borrows must outlive the run.
+class vacuum_run {
+public:
+	explicit vacuum_run(const vacuum_request& request);
+	// Before the rename this is an abandoned vacuum: the temp goes, and nothing
+	// else was touched.
+	~vacuum_run();
+
+	vacuum_run(const vacuum_run&) = delete;
+	vacuum_run& operator=(const vacuum_run&) = delete;
+
+	// True when it is over.
+	bool step();
+	// `renamed` as soon as the new file is in place, which is a step before the
+	// directory's sync.
+	[[nodiscard]] const vacuum_result& result() const noexcept;
+
+private:
+	struct state;
+	tl::unique<state> _state;
+};
+
+// Whether a sync of an open directory that answered `error` says "not here", and not
+// "it failed" (#476). There the rename counts as synced: nothing better is to be
+// had, and a log that is never truncated helps nobody. macOS answers ENOTSUP for a
+// filesystem without the call, Linux EINVAL; ENOTTY is an fcntl nobody knows, and
+// EBADF a filesystem that syncs only what is open for writing.
+[[nodiscard]] constexpr bool directory_sync_unsupported(int error) noexcept {
+	return error == ENOTSUP || error == EOPNOTSUPP || error == EINVAL || error == ENOTTY
+	       || error == EBADF;
+}
 
 // Whether the file at `path` holds exactly `bytes`: the question before the log
 // is truncated, asked under its lock.

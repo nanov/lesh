@@ -701,6 +701,8 @@ private:
 	// every read. One flag, so the two cannot be talking about different windows.
 	shell_executing_flag _executing;
 	shell_state_knowledge _knowledge;
+	// WHAT EITHER OF THE NEXT MAY ASK of a file that may not answer (#474).
+	slow_paths _slow{&_knowledge};
 	// THE DIRECTORY CACHE (#249): the `$PATH` directories and the directories
 	// Tab lists, each kept until a file watch says its entries changed. The
 	// completer's walks and the highlighter's "is `gi` a command" both read
@@ -998,6 +1000,9 @@ session::session(runtime::shell_state& state, tl::buffer_pool& pool,
 	_completer.set_providers(&_completion_providers);
 	_completer.set_lines(&_lines);
 	_completer.set_usage(&_usage);
+	_completer.set_slow(&_slow);
+	_directories.set_slow(&_slow);
+	_host.set_slow(&_slow);
 	_usage.attach(providers.history, providers.directories);
 	_usage.on_work([](void* self) noexcept { static_cast<session*>(self)->_loop.owe_idle_work(); },
 	               this);
@@ -1081,6 +1086,22 @@ session::session(runtime::shell_state& state, tl::buffer_pool& pool,
 		this);
 	_completion_providers.git().on_changes(
 		[](void* self) noexcept { static_cast<session*>(self)->_loop.completion_source_done(); }, this);
+	_slow.set_runner(
+		[](void* self, const lua::run_spec& spec, slow_paths::done_fn done, void* userdata) {
+			session& me = *static_cast<session*>(self);
+			return me._loop.run_aside(spec, me._state, done, userdata);
+		},
+		this);
+	_slow.on_work([](void* self) noexcept { static_cast<session*>(self)->_loop.owe_idle_work(); }, this);
+	_slow.on_answer(
+		[](void* self, bool completion) noexcept {
+			session& me = *static_cast<session*>(self);
+			if (completion)
+				me._loop.completion_source_done();
+			(void)lesh_reactor_wake(&context_of(me._loop.editor()).actions(), "highlighter");
+			me._loop.owe_idle_work();
+		},
+		this);
 	// AND THE OTHER DIRECTION (#208): what the RUNTIME may ask of the host. One
 	// pointer, never null, reset to the static no-op in every forked child by
 	// `enter_subshell` - so a `( )`, a `$( )` and a non-exec pipeline stage each
@@ -1316,15 +1337,24 @@ bool session::idle_step(void* self) {
 		me._usage.step(me._knowledge.aliases());
 		return false;
 	}
-	// A spec cache entry to write, or a question to git (#464), one per step.
-	if (me._completion_providers.idle_step())
-		return false;
 	std::string_view path;
-	if (!me._knowledge.path(path)) {
+	const bool any = me._knowledge.path(path);
+	if (!any)
 		me._directories.cancel_warm();
-		return true;
+	else if (!me._directories.warm_step(path))
+		return false;
+	// WHAT ASKS A PROGRAM, one at a time (#464): whoever is second is owed again
+	// when the first is over. A file that may not answer (#474) comes first, for
+	// a word on the screen waits for it.
+	if (!me._loop.aside_active()) {
+		if (me._slow.step())
+			return false;
+		// A spec cache entry to write, or a question to git (#464), one per step.
+		if (me._completion_providers.idle_step())
+			return false;
 	}
-	return me._directories.warm_step(path);
+	// The history's rewrite last: nothing on the screen waits for it.
+	return me._providers.own_history == nullptr || !me._providers.own_history->step_vacuum();
 }
 
 void session::refresh_prompt() {
@@ -1346,7 +1376,7 @@ void session::refresh_prompt() {
 	// so this is where an entry's kept kind goes stale: a `chmod +x` the command
 	// just ran is seen by the next highlight and the next Tab.
 	_directories.command_boundary();
-	_host.command_boundary();
+	_slow.command_boundary();
 	// And fish's completion directories' watch (#308): a changed directory
 	// forgets the specs read from it.
 	_completion_providers.command_boundary();
@@ -1879,6 +1909,8 @@ std::int32_t session::run_function(std::string_view name) {
 	// way the last command left it - zsh restores it round a widget too - so a
 	// prompt that shows the status does not start reporting the key.
 	const int status_before = _state.last_status();
+	if (_providers.own_history != nullptr)
+		_providers.own_history->settle_vacuum();
 
 	std::int32_t status = 127;
 	// A user's own `zi` function - zoxide's init script defines one - wins, as
@@ -2376,6 +2408,7 @@ int run_interactive_shell(runtime::shell_state& state, tl::buffer_pool& pool,
 	provider_bundle providers = given;
 	if (providers.history == nullptr && providers.recorder == nullptr) {
 		own_history.emplace();
+		own_history->set_vacuum_in_steps(true);
 		providers.own_history = &*own_history;
 		if (providers.directories == nullptr) {
 			own_directories.emplace();

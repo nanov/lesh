@@ -394,6 +394,16 @@ private:
 // Construction
 // ---------------------------------------------------------------------------
 
+// A vacuum between two of its steps, and what it borrows.
+struct store::stepped_vacuum {
+	tl::vector<record> session;
+	vacuum_run run;
+	bool over = false;
+
+	stepped_vacuum(tl::vector<record>&& items, const vacuum_request& request)
+		: session(std::move(items)), run(request) {}
+};
+
 // NOTHING IS ALLOCATED HERE. The empty view - generation 0, no rows, no tiers -
 // is a value, so `for_each_newest_first` is callable the instant this object
 // exists without a heap block for it, and a shell that never records a command
@@ -401,6 +411,8 @@ private:
 store::store() : _session_id(generate_uuidv7().low) {}
 
 store::~store() {
+	// One that was under way loses nothing: its frames are in the log.
+	drop_vacuum();
 	// THE CONTRACT (store.h): a store outlives its walks and cursors. The tiers
 	// would survive a cursor that broke it, and the rows it reads would not.
 	LESH_ASSERT(_readers == 0);
@@ -439,6 +451,8 @@ std::optional<tl::string> store::data_directory(std::string_view lesh_histdir) {
 
 open_report store::open(std::string_view directory) {
 	open_report out;
+	settle_vacuum();
+	_vacuum_owed = false;
 	++_layout;   // other files, another order (#378)
 	_rows_in_blob = 0;
 
@@ -736,6 +750,9 @@ void store::drain_watch() {
 	// leaves the descriptor readable and turns the loop's `poll` into a spin.
 	if (_watch.drain() == 0)
 		return;
+	// Our own rename: the vacuum's last step reads both files anew.
+	if (_vacuum != nullptr && _vacuum->run.result().status == vacuum_status::renamed)
+		return;
 	note_tier1_identity();
 	// The log (#248). Not when a reload is owed: `reload_tier1` re-reads it
 	// from zero anyway, and reading the tail first would be reading it twice.
@@ -773,6 +790,10 @@ std::uint32_t store::add_row(const own_row& row) {
 }
 
 add_status store::add(std::string_view cmd, std::string_view cwd, bool pending) {
+	// A vacuum's rows are those of its first step, and no temp file lies about
+	// while a command runs.
+	settle_vacuum();
+
 	// fish #6032. A blank line is not history in any shell, and the rule lives
 	// here rather than at the call site so that the second call site cannot get
 	// it wrong.
@@ -1074,14 +1095,64 @@ void store::maybe_vacuum() {
 	// twenty-five. fish's `countdown = kVacuumFrequency` followed by its
 	// unconditional `countdown--` says the same thing in two statements.
 	_vacuum_countdown = k_vacuum_frequency - 1;
-	(void)vacuum_now();
+	if (_vacuum_in_steps)
+		_vacuum_owed = true;
+	else
+		(void)vacuum_now();
 }
 
 vacuum_result store::vacuum_now(std::span<const record> imported) {
-	++_vacuums;
-	if (_data_path.empty())
+	settle_vacuum();
+	_vacuum_owed = false;
+	if (_data_path.empty()) {
+		++_vacuums;
 		return vacuum_result{.status = vacuum_status::refused};
+	}
+	begin_vacuum(imported);
+	while (!_vacuum->run.step()) {
+	}
+	return finish_vacuum();
+}
 
+bool store::step_vacuum() {
+	if (_vacuum == nullptr) {
+		if (!_vacuum_owed)
+			return false;
+		_vacuum_owed = false;
+		// `SAVEHIST=0` since it was owed: the file is left as it is, and not
+		// rewritten to hold nothing.
+		if (_memory_only)
+			return false;
+		begin_vacuum({});
+	}
+	// The bookkeeping is a step of its own, after the directory's sync.
+	if (_vacuum->over)
+		(void)finish_vacuum();
+	else
+		_vacuum->over = _vacuum->run.step();
+	return true;
+}
+
+void store::settle_vacuum() {
+	if (_vacuum == nullptr)
+		return;
+	if (_vacuum->run.result().status == vacuum_status::renamed) {
+		// The file is in place, and whether it is on the disk was not asked yet: the
+		// log stays, as after a sync that failed.
+		(void)finish_vacuum();
+		return;
+	}
+	drop_vacuum();
+	_vacuum_owed = true;
+}
+
+void store::drop_vacuum() noexcept {
+	tl::destroy(_vacuum);
+	_vacuum = nullptr;
+}
+
+void store::begin_vacuum(std::span<const record> imported) {
+	++_vacuums;
 	// EVERY RESOLVED, WRITABLE ITEM - see `vacuum_request::session` for why the
 	// unwritten ones alone are not enough. The spans borrow the rows' bytes,
 	// which never move.
@@ -1102,10 +1173,12 @@ vacuum_result store::vacuum_now(std::span<const record> imported) {
 		});
 	}
 
-	const vacuum_result done = vacuum(vacuum_request{
+	// The array stays where it is when the vector moves.
+	const std::span<const record> items{session.data(), session.size()};
+	_vacuum = tl::make<stepped_vacuum>(std::move(session), vacuum_request{
 		.data_path = _data_path,
 		.log_path = _log_path,
-		.session = std::span<const record>{session.data(), session.size()},
+		.session = items,
 		// Interleaved by its own timestamps, not fed as the newest source.
 		.imported = imported,
 		.policy = may_rewrite_tier1() ? tier1_policy::rewritable
@@ -1114,6 +1187,11 @@ vacuum_result store::vacuum_now(std::span<const record> imported) {
 		.cap = _vacuum_cap,
 		.on_step = _vacuum_hook,
 	});
+}
+
+vacuum_result store::finish_vacuum() {
+	const vacuum_result done = _vacuum->run.result();
+	drop_vacuum();
 
 	switch (done.status) {
 	case vacuum_status::refused:
@@ -1145,7 +1223,10 @@ vacuum_result store::vacuum_now(std::span<const record> imported) {
 	// append can no longer land between the size and the `ftruncate`. A busy
 	// lock skips the truncation, which is the duplicates case above. The size
 	// is asked first, so that a log that grew is not read again.
-	const lock_result log_lock = _log_fd >= 0 ? lock_exclusive(_log_fd, k_lock_wait_seconds)
+	//
+	// AND ONLY WHEN THE RENAME IS ON THE DISK (#476): a power cut could undo it and
+	// keep the truncation.
+	const lock_result log_lock = done.directory_synced && _log_fd >= 0 ? lock_exclusive(_log_fd, k_lock_wait_seconds)
 	                                          : lock_result::busy;
 	if (log_lock != lock_result::busy) {
 		const file_id_t now = file_id_of_path(_log_path);

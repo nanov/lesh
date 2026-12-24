@@ -732,7 +732,10 @@ public:
 		request.knowledge = o._knowledge;
 		request.automatic = query.automatic;
 		request.open = query.open;
-		request.waits = query.waits;
+		request.waits = o._waited_for_disk && query.waits == source_patience::waited
+		                    ? source_patience::may_wait
+		                    : query.waits;
+		request.slow = o._slow;
 		provider_source source = provider_source::none;
 		if (!o._providers->dispatch(request, *this, source))
 			return false;
@@ -1174,6 +1177,7 @@ void shell_completer::word_begins(std::string_view line, std::size_t cursor) con
 	request.current = _words.size() - 1;
 	request.knowledge = _knowledge;
 	request.automatic = true;
+	request.slow = _slow;
 	_providers->word_begins(request);
 }
 
@@ -1197,6 +1201,17 @@ void shell_completer::complete(const completion_query& query, completion_result&
 		return;
 	const token_under_cursor word = found;  // before a provider narrows it
 	_left_to_key = false;
+	if (_slow != nullptr)
+		_slow->begin(!query.automatic, !query.open && !query.held, query.waits);
+	// THE SAME QUESTION COMES AGAIN when the child has said, and finds the
+	// directory read just now.
+	const auto wait_for_disk = [&] {
+		if (_slow == nullptr || !_slow->pending())
+			return false;
+		into.candidates.clear();
+		into.waiting = _waited_for_disk = true;
+		return true;
+	};
 
 	// THE SETTINGS ARE A FIELD LOAD (#371): the registry's struct, borrowed
 	// through the query, or the defaults.
@@ -1243,7 +1258,10 @@ void shell_completer::complete(const completion_query& query, completion_result&
 		                    : sink->ask(query, cursor, lines(), *at);
 		if (_left_to_key)
 			return;
+		if (wait_for_disk())
+			return;
 		if (sink->waiting()) {
+			_waited_for_disk = false;
 			into.waiting = true;
 			return;
 		}
@@ -1292,6 +1310,9 @@ void shell_completer::complete(const completion_query& query, completion_result&
 		}
 	}
 
+	if (wait_for_disk())
+		return;
+	_waited_for_disk = false;
 	tidy(into.candidates, settings);
 	if (_usage != nullptr)
 		rank_by_use(found, answered ? &*sink : nullptr, settings.groups, into.candidates);
@@ -1502,10 +1523,7 @@ void shell_completer::gather_paths(std::string_view directory, const gather_pass
 	tl::small_string where;
 	if (!directory_to_read(directory, base, where))
 		return;
-	// A NETWORK DIRECTORY IS A KEY'S TO READ (#453): nothing keeps its listing,
-	// so every pause would ask the server again. One the cache holds is not one.
-	if (pass.automatic && !(_cache != nullptr && _cache->listing_held(where))
-	    && on_network_filesystem(where.empty() ? "." : where.c_str()))
+	if (_slow != nullptr && !_slow->may_read(where, true))
 		return;
 	if (_cache != nullptr) {
 		gather_cached_paths(where, pass, out, dirs_only);
