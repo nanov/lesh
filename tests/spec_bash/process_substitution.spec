@@ -46,6 +46,9 @@ for f in <(echo a) <(echo b); do cat $f; done
 --- in a pipeline stage and in a subshell
 cat <(echo p) | cat; (cat <(echo sub))
 
+--- a stage's own redirection to one (#466), which bash expands in turn
+echo b 2> >(cat) | cat; { echo out; echo err >&2; } >f 2> >(sed s/^/2/); wait $!; cat f
+
 --- in a background job
 cat <(echo bg) & wait
 

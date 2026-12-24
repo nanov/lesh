@@ -2712,6 +2712,11 @@ TEST(UiPtyExecution, EveryForkLaneRunsFromTheInteractiveShellInBothModes) {
 		// An `&` child and then `wait` for it - the one wait with no WUNTRACED and
 		// the one child the sweep must never reap on its own.
 		run("sleep 0.1 & wait; echo after-$((1 + 1))", "after-2");
+		// A child nobody waits for, asked after with WNOHANG once its line is over
+		// (#466): the question held the prompt until the child ended, and this one
+		// ends when the shell closes fd 7.
+		run("exec 7> >(cat); echo open-$((1 + 1))", "open-2");
+		run("exec 7>&-; echo closed-$((1 + 1))", "closed-2");
 		// A function calling an external: shell code on the fiber stack forking to
 		// exec.
 		run("f() { /bin/echo fn-$((1 + 1)); }; f", "fn-2");
