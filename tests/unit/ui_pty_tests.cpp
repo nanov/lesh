@@ -8815,7 +8815,7 @@ TEST(UiPty, ColorSchemeTurnsOn2031AndFiresOnEachSwitch) {
 	shell.type("echo line$((1 + 1))\r");
 	ASSERT_TRUE(shell.wait_for("line2")) << shell.seen();
 	const std::string wire = shell.seen();
-	EXPECT_EQ(wire.find("997"), std::string::npos) << "a report was echoed: " << wire;
+	EXPECT_EQ(wire.find("997;"), std::string::npos) << "a report was echoed: " << wire;
 	const std::size_t off = wire.find("\x1b[?2031l");
 	ASSERT_NE(off, std::string::npos) << wire;
 	EXPECT_LT(off, wire.find("line2")) << wire;
@@ -9165,7 +9165,7 @@ TEST(UiPtySignals, NoProgramStatusOffRexOrWhenTurnedOff) {
 		ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << shell.seen();
 		shell.type("exit\r");
 		(void)shell.wait_for("never", 1, std::chrono::milliseconds{300});
-		EXPECT_EQ(shell.count_of("7501"), 0u) << shell.seen();
+		EXPECT_EQ(shell.count_of("]7501;"), 0u) << shell.seen();
 	}
 	{
 		const scratch_home home{kRc};
@@ -9176,7 +9176,7 @@ TEST(UiPtySignals, NoProgramStatusOffRexOrWhenTurnedOff) {
 		ASSERT_TRUE(shell.wait_for(kPrompt)) << shell.seen();
 		shell.type("false\r");
 		ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << shell.seen();
-		EXPECT_EQ(shell.count_of("7501"), 0u) << shell.seen();
+		EXPECT_EQ(shell.count_of("]7501;"), 0u) << shell.seen();
 	}
 }
 
@@ -9262,7 +9262,8 @@ TEST(UiPtySignals, NoResumeWithoutAValidToken) {
 		ASSERT_TRUE(shell.wait_for(kPrompt)) << shell.seen();
 		shell.type("echo x$((1 + 1))\r");
 		ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << shell.seen();
-		EXPECT_EQ(shell.count_of("7577"), 0u) << shell.seen();
+		// Not the digits alone, here and below: they may be in the shell's pid.
+		EXPECT_EQ(shell.count_of("]7577;"), 0u) << shell.seen();
 	}
 }
 
@@ -9508,7 +9509,7 @@ TEST(UiPtySignals, ATerminalThatReportsSchemesKeepsTheThemeInStep) {
 	ASSERT_TRUE(shell.wait_for("x2")) << shell.seen();
 	ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << shell.seen();
 	EXPECT_EQ(shell.count_of("\x1b]11;?"), queries + 1) << shell.seen();
-	EXPECT_EQ(shell.seen().find("997"), std::string::npos) << "a report was echoed: " << shell.seen();
+	EXPECT_EQ(shell.seen().find("997;"), std::string::npos) << "a report was echoed: " << shell.seen();
 	EXPECT_EQ(shell.count_of("rgb:ffff"), 0u) << "an answer was echoed: " << shell.seen();
 }
 
