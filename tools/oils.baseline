@@ -217,9 +217,9 @@ pass	zsh-specific	arith-context:65	Ambiguous colon in slice
 pass	zsh-specific	arith-context:78	Triple parens should be disambiguated
 pass	zsh-specific	arith-context:87	Quadruple parens should be disambiguated
 pass	sh-specific	arith-context:94	$[ is a synonym for $((
-FAIL	zsh-specific	arith-context:94	$[ is a synonym for $((
+pass	zsh-specific	arith-context:94	$[ is a synonym for $((
 pass	sh-specific	arith-context:104	$[$var is a synonym for $(($var (#2426)
-FAIL	zsh-specific	arith-context:104	$[$var is a synonym for $(($var (#2426)
+pass	zsh-specific	arith-context:104	$[$var is a synonym for $(($var (#2426)
 FAIL	bash-specific	arith-context:115	$[$undefined] is a synonym for $(($undefined (#2566)
 pass	zsh-specific	arith-context:115	$[$undefined] is a synonym for $(($undefined (#2566)
 pass	zsh-specific	arith-context:133	Empty expression (( ))  $(( ))
@@ -852,7 +852,7 @@ pass	zsh-specific	bugs:374	(( status bug
 pass	common	bugs:392	autotools as_fn_arith bug in configure
 pass	zsh-specific	bugs:407	OSH can use ARGV name
 pass	common	bugs:430	Crash in {1..10} - issue #2296
-FAIL	zsh-specific	bugs:438	Crash after changing $[] to be alias of $(( ))
+pass	zsh-specific	bugs:438	Crash after changing $[] to be alias of $(( ))
 pass	common	bugs:452	#2640 Hanging when reading from character devices
 FAIL	bash-specific	builtin-bash:5	help
 pass	bash-specific	builtin-bash:18	bad help topic
@@ -1839,7 +1839,7 @@ pass	bash-specific	dbracket:459	negative numbers - zero, decimal, octal, hex, ba
 pass	bash-specific	divergence:10	xz package: dirprefix="${line##*([}"
 FAIL	sh-specific	divergence:10	xz package: dirprefix="${line##*([}"
 pass	sh-specific	divergence:38	!( as negation and subshell versus extended glob - #2463
-FAIL	zsh-specific	divergence:38	!( as negation and subshell versus extended glob - #2463
+pass	zsh-specific	divergence:38	!( as negation and subshell versus extended glob - #2463
 pass	common	divergence:57	Changing PATH will invalidate PATH cache
 pass	common	divergence:107	builtin cat crashes a subshell (#2530)
 pass	zsh-specific	dparen:3	(( )) result
@@ -1936,7 +1936,7 @@ pass	common	explore-parsing:10	Length of length of ARGS!  2 digit
 pass	common	explore-parsing:15	Is \r considered whitespace?
 pass	bash-specific	explore-parsing:23	readonly +
 pass	sh-specific	explore-parsing:23	readonly +
-FAIL	zsh-specific	explore-parsing:23	readonly +
+pass	zsh-specific	explore-parsing:23	readonly +
 pass	common	explore-parsing:38	set +
 pass	bash-specific	extglob-files:37	@() matches exactly one of the patterns
 pass	bash-specific	extglob-files:45	?() matches 0 or 1
