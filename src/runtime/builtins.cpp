@@ -6207,24 +6207,29 @@ constexpr const builtin_descriptor* kFirstOfSome =
 static_assert(find_core("unfunction") == kFirstOfSome && find_core("unhash") == kFirstOfSome + 1 &&
               find_core("shopt") == kFirstOfSome + 2);
 
+[[nodiscard, gnu::cold, gnu::noinline]] bool gate_opens(const shell_state& state,
+                                                       const builtin_descriptor* core) noexcept {
+	if (state.builtin_disabled(static_cast<size_t>(core - kBuiltinTable.data())))
+		return false;
+	if (core < kFirstOfSome)
+		return true;
+	const emulation shell = state.current_emulation().shell;
+	return core >= kFirstOfSome + kZshBuiltins ? shell == emulation::bash
+	                                           : shell != emulation::sh && shell != emulation::bash;
+}
+
 // find_core as `state`'s preset sees the table. One compare on a found row:
-// the state's bound is kFirstOfSome until `enable -n` (#469) takes a name away,
+// the state's bound is kFirstOfSome's row until `enable -n` (#469) takes a name away,
 // and the start of the table from then on.
 [[nodiscard]] const builtin_descriptor* find_core(const shell_state& state,
                                                   std::string_view name) noexcept {
 	const builtin_descriptor* core = find_core(name);
-	if (core >= state.gated_builtins()) [[unlikely]] {
-		if (core == nullptr)
-			return nullptr;
-		if (state.builtin_disabled(static_cast<size_t>(core - kBuiltinTable.data())))
-			return nullptr;
-		if (core < kFirstOfSome)
-			return core;
-		const emulation shell = state.current_emulation().shell;
-		if (core >= kFirstOfSome + kZshBuiltins ? shell != emulation::bash
-		                                        : shell == emulation::sh || shell == emulation::bash)
-			return nullptr;
-	}
+	if (core == nullptr)
+		return nullptr;
+	// By row: the name index gave it, and a pointer would be divided back.
+	const auto row = static_cast<std::size_t>(core - kBuiltinTable.data());
+	if (row >= state.gated_builtins() && !gate_opens(state, core)) [[unlikely]]
+		return nullptr;
 	return core;
 }
 
@@ -6281,7 +6286,7 @@ builtin_result builtin_enable(shell_state& state, char** argv) {
 			status = 1;
 			continue;
 		}
-		state.disable_builtin(row_of(*d), off, kBuiltinTable.data(), kFirstOfSome);
+		state.disable_builtin(row_of(*d), off);
 	}
 	return {status};
 }
@@ -6599,7 +6604,9 @@ namespace {
 
 } // namespace
 
-const builtin_descriptor* first_gated_builtin() noexcept { return kFirstOfSome; }
+uint8_t first_gated_builtin() noexcept {
+	return static_cast<uint8_t>(kFirstOfSome - kBuiltinTable.data());
+}
 
 builtin_lookup find_builtin(const shell_state& state, std::string_view name) noexcept {
 	builtin_lookup found;

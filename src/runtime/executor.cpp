@@ -136,7 +136,7 @@ private:
 class call_frame_guard : private unwind_canary::guard {
 public:
 	call_frame_guard(shell_state& state, const shell_state::function_definition* function,
-	                 std::string_view name, const shell_state::command_origin& caller) noexcept
+	                 const char* name, const shell_state::command_origin& caller) noexcept
 		: _state(state) {
 		if (state.current_emulation().shell == emulation::bash) [[unlikely]]
 			state.set_calls(&_frame.emplace(state.calls(), function, name, caller,
@@ -5861,7 +5861,7 @@ bool tree_walking_executor::search_path_for_dot(std::string_view name,
 		// zsh names the file too, even from inside a function.
 		const zsh_frame_guard frame{_state, {}};
 		const argzero_guard zero{_state, operand};
-		const call_frame_guard call{_state, nullptr, path, _state.command_origin_now()};
+		const call_frame_guard call{_state, nullptr, path.c_str(), _state.command_origin_now()};
 		// `. file a b`: zsh and bash give the script its own positional
 		// parameters for the run and put the caller's back; with none it sees
 		// the caller's.
@@ -6272,7 +6272,8 @@ bool tree_walking_executor::try_run_function(const tree& t, tl::arena_array<char
 	// body's last list short-circuited. The exemption stops at the call boundary;
 	// a ZERR trap that ran for the body's last command does not, except in bash,
 	// where the call is a command that failed too.
-	_status_tested = zsh_loops ? _status_tested & kZerrDone : 0;
+	if (_status_tested != 0) [[unlikely]]
+		_status_tested = zsh_loops ? _status_tested & kZerrDone : 0;
 	return true;
 }
 
@@ -6694,9 +6695,12 @@ bool tree_walking_executor::build_argv(const tree& t, node_index n,
 			named_before_failure = before != 0;
 			break;
 		}
-		if (declaration.searching() && fields.size() > before)
-			declaration.note_expanded_word(
-				fields[before], word, _state.current_emulation().shell == emulation::bash);
+		if (declaration.searching() && fields.size() > before) {
+			declaration.note_expanded_word(fields[before]);
+			if (declaration.may_declare() &&
+			    _state.current_emulation().shell == emulation::bash) [[unlikely]]
+				declaration.require_literal(fields[before], word);
+		}
 	}
 
 	if (ex.globbed()) [[unlikely]]

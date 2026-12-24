@@ -378,10 +378,16 @@ public:
 	// an assignment operand. Only the words BEFORE the utility's name can change
 	// the answer: once a declaration utility has been named nothing takes it back,
 	// so `export B A=$a` still assigns `x y` as dash does.
-	// In bash (`literal`) the name counts only `written` out, unquoted and first:
-	// `$m x=$w`, `\export x=$w` and `command export x=$w` split.
-	void note_expanded_word(std::string_view field, std::string_view written = {},
-	                        bool literal = false) noexcept;
+	void note_expanded_word(std::string_view field) noexcept;
+	// Whether the words so far leave a declaration possible, or made one.
+	[[nodiscard]] bool may_declare() const noexcept { return _state != state::other; }
+	// bash, after the word was noted: the name counts only `written` out,
+	// unquoted and first. `$m x=$w`, `\export x=$w` and `command export x=$w`
+	// split.
+	void require_literal(std::string_view field, std::string_view written) noexcept {
+		if (_after_command || (_state == state::declaring && written != field))
+			_state = state::other;
+	}
 	// Whether the name has not been seen yet: past it a word changes nothing,
 	// and the caller need not call.
 	[[nodiscard]] bool searching() const noexcept { return _state == state::searching; }

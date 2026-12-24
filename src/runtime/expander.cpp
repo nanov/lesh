@@ -7837,8 +7837,7 @@ bool declaration_scan::operand_is_assignment(std::string_view word) const noexce
 	return is_assignable_name(name);
 }
 
-void declaration_scan::note_expanded_word(std::string_view field, std::string_view written,
-                                          bool literal) noexcept {
+void declaration_scan::note_expanded_word(std::string_view field) noexcept {
 	// The utility is settled by the first word that names one, and a later operand
 	// does not unname it: `export B A=$a` assigns `x y` in dash.
 	if (_state != state::searching)
@@ -7846,13 +7845,13 @@ void declaration_scan::note_expanded_word(std::string_view field, std::string_vi
 	// zsh's and bash's declaration builtins are declaration utilities too (#285):
 	// `local x=$y` assigns `$y` whole.
 	if (syntax::posix_declaration(field) || syntax::declares_arrays(field)) {
-		_state = literal && written != field ? state::other : state::declaring;
+		_state = state::declaring;
 		return;
 	}
 	// `command` bypasses function lookup; it does not change what the utility it
 	// runs IS. declutil-p.tst requires the rule to survive TWO of them, which is
 	// the assertion zsh fails and dash passes.
-	if (field == "command" && !literal) {
+	if (field == "command") {
 		_after_command = true;
 		return;
 	}
