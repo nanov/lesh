@@ -364,3 +364,23 @@ TEST_F(GappedArray, DeclarePrintsWhatMakesItAgain) {
 	EXPECT_EQ(held("a"), (entries{{1, "a b"}, {4, "$x"}, {7, "n\nl"}, {9, "q\"uote"}}));
 	EXPECT_EQ(held("b"), (entries{{0, "a b"}, {1, "$x"}, {2, "n\nl"}, {3, "q\"uote"}}));
 }
+
+TEST_F(GappedArray, UnsetOfAllAndOfAScalar) {
+	EXPECT_EQ(run("a=([1]=x [3]=y); unset 'a[@]'; b=(1 2); unset 'b[*]'; s=t; unset 's[0]'"), 0);
+	EXPECT_EQ(held("a"), entries{});
+	EXPECT_EQ(held("b"), entries{});
+	EXPECT_EQ(output("echo ${s-gone}; s=t; unset 's[1]'; echo $? $s"),
+	          "gone\nlesh:1:24: unset: s: not an array variable\n1 t\n");
+}
+
+TEST_F(GappedArray, BuiltinsThatWriteElements) {
+	EXPECT_EQ(run("m=(0 1); mapfile -t -O 4 m <<< $'x\ny'; mapfile -t -O 3 n <<< z;"
+	              " printf -v 'p[3]' x; read 'p[5]' <<< hi; mapfile -t -O 1073741824 q <<< w"),
+	          0);
+	EXPECT_EQ(held("m"), (entries{{0, "0"}, {1, "1"}, {4, "x"}, {5, "y"}}));
+	EXPECT_EQ(held("n"), (entries{{3, "z"}}));
+	EXPECT_EQ(held("p"), (entries{{3, "x"}, {5, "hi"}}));
+	EXPECT_EQ(held("q"), (entries{{1073741824, "w"}}));
+	EXPECT_EQ(run("read -a m <<< 'a b'; set +A p"), 0);
+	EXPECT_EQ(held("m"), (entries{{0, "a"}, {1, "b"}}));
+}
