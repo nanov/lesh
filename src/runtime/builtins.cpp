@@ -2158,6 +2158,10 @@ void print_variables(const shell_state& state) {
 		if (!row.assigned)
 			continue;
 		std::fwrite(row.name.data(), 1, row.name.size(), stdout);
+		if ((state.display_flags(row.name) & shell_state::hide_value) != 0) [[unlikely]] {
+			std::fputc('\n', stdout);
+			continue;
+		}
 		std::fputc('=', stdout);
 		if (row.is_array) {
 			print_array_list(row.elements);  // #283

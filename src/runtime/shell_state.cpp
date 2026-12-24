@@ -1957,10 +1957,19 @@ size_t shell_state::describe_parameter(std::string_view name, char* out,
 		put("readonly");
 	if (special_pair || (attrs & attr_tied) != 0)
 		put("tied");
+	if ((display_flags(name) & tagged) != 0)
+		put("tag");
 	if (is_exported(name))
 		put("export");
 	if ((attrs & attr_unique) != 0)
 		put("unique");
+	const uint8_t shown = display_flags(name);
+	if ((shown & hidden) != 0)
+		put("hide");
+	if ((shown & hide_value) != 0)
+		put("hideval");
+	if ((shown & hidden) != 0)
+		return n;
 	if (special_pair || name == "IFS" || name == "HOME" || name == "OPTIND" || name == "LINENO" ||
 	    name == "RANDOM" || name == "SECONDS" || name == "PS1" || name == "OPTARG" ||
 	    zsh_array_named(name) != zsh_array::none)
@@ -4237,7 +4246,7 @@ tl::string unique_joined(std::string_view value, char separator) {
 
 bool shell_state::tie_for(std::string_view name, const variable* v, bool hooked,
                           tie_view& out) const {
-	if (hooked && _special_ties) {
+	if (hooked && _special_ties && (v == nullptr || (v->display & hidden) == 0)) {
 		std::string_view scalar, array;
 		if (write_hooks::special_tie(name, scalar, array)) {
 			out = {scalar, array, ':', true};
@@ -4440,9 +4449,12 @@ shell_state::tie_refusal shell_state::tie(std::string_view scalar, std::string_v
 		return tie_refusal::itself;
 	if (tie_view special; tie_for(scalar, nullptr, has_write_hook(scalar), special) ||
 	                      tie_for(array, nullptr, has_write_hook(array), special)) {
+		if (((display_flags(scalar) | display_flags(array)) & hidden) != 0)
+			return tie_refusal::special;
 		// The special pair is tied already, and stays as it is.
-		return special.scalar == scalar && special.array == array ? tie_refusal::none
-		                                                          : tie_refusal::special;
+		return special.scalar != scalar || special.array != array ? tie_refusal::special
+		       : special.separator != separator                   ? tie_refusal::separator
+		                                                          : tie_refusal::none;
 	}
 	if (layer_depth() != 0) [[unlikely]]
 		save_ties();
@@ -4455,10 +4467,14 @@ shell_state::tie_refusal shell_state::tie(std::string_view scalar, std::string_v
 		const tie_entry& t = _ties[i];
 		if (t.scalar.view() == scalar && t.array.view() == array)
 			same = i;
-		else if (scalar_tied && (t.scalar.view() == scalar || t.array.view() == scalar))
+		else if (scalar_tied && t.array.view() == scalar)
+			return tie_refusal::array_tied;
+		else if (scalar_tied && t.scalar.view() == scalar)
 			return tie_refusal::scalar_tied;
 	}
 	if (same != _ties.size() && scalar_tied && array_tied) {
+		if (_ties[same].separator != separator && (sv->readonly || av->readonly))
+			return tie_refusal::readonly;
 		if (_ties[same].separator != separator && sv->assigned) {
 			// A new separator: zsh joins the array with it and splits that
 			// again, so `typeset -T V v +` on `V=a+b` makes v `(a b)`.
@@ -4576,6 +4592,16 @@ uint8_t shell_state::attributes(std::string_view name) const noexcept {
 	name = read_name(name);
 	const auto it = _vars.find(name);
 	return it == nullptr ? 0 : it->attrs;
+}
+
+uint8_t shell_state::display_flags(std::string_view name) const noexcept {
+	const auto it = _vars.find(read_name(name));
+	return it == nullptr ? 0 : it->display;
+}
+
+void shell_state::change_display_flags(std::string_view name, uint8_t on, uint8_t off) {
+	if (variable* const v = _vars.find(read_name(name)); v != nullptr)
+		v->display = static_cast<uint8_t>((v->display | on) & ~off & 7);
 }
 
 uint32_t shell_state::attribute_width(std::string_view name) const noexcept {
@@ -4753,8 +4779,12 @@ void shell_state::run_rebinding_hooks(std::string_view name, const std::string_v
 	}
 }
 
-bool shell_state::make_local(std::string_view name) {
+bool shell_state::make_local(std::string_view name, bool hide) {
 	const bool made = make_local_one(name);
+	if (hide) [[unlikely]] {
+		_vars.find(name)->display |= hidden;
+		return made;
+	}
 	// A special tie's two sides are local together, and tied (#367): zsh's
 	// `local PATH` is a PATH and a path of this call's. The new pair is the
 	// declared side's empty value: `local PATH` makes path `('')`, `local path`

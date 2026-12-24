@@ -620,7 +620,7 @@ public:
 	// over a readonly global. When `name` is already local to this call, the
 	// binding is left as it is and false comes back; true when one was made.
 	// At level 0 there is no call to scope it to and nothing is hidden.
-	bool make_local(std::string_view name);
+	bool make_local(std::string_view name, bool hide = false);
 
 	// --- the layer: a subshell in this process (#331 phase 2) --------------------
 	//
@@ -791,6 +791,12 @@ public:
 	// byte test a write already paid for the value attributes.
 	static constexpr uint8_t kSlowWriteAttributes = kValueAttributes | attr_tied;
 	[[nodiscard]] uint8_t attributes(std::string_view name) const noexcept;
+	// zsh's `typeset -H`, `-t` and `-h`, which no expansion asks: a value a
+	// listing leaves out, a tag, and a function's own variable that has
+	// nothing of the special one it hides (`local -h path`).
+	enum : uint8_t { hide_value = 1, tagged = 2, hidden = 4 };
+	[[nodiscard]] uint8_t display_flags(std::string_view name) const noexcept;
+	void change_display_flags(std::string_view name, uint8_t on, uint8_t off);
 	// The width -L, -R or -Z justify to; 0 when none was given.
 	[[nodiscard]] uint32_t attribute_width(std::string_view name) const noexcept;
 	// Turns `on` on and `off` off, and re-derives the value from the text as
@@ -858,6 +864,9 @@ public:
 		none,
 		special,       // a special parameter tied to anything but its partner
 		itself,        // `typeset -T A A`
+		array_tied,    // the scalar is the array side of another tie
+		separator,     // a special pair's separator is ':'
+		readonly,      // a new separator would write both sides
 		scalar_tied,   // the scalar is already tied to another array
 	};
 	// `typeset -T scalar array sep`, on the bindings visible now (the builtin
@@ -2658,7 +2667,9 @@ private:
 			: value(v), exported(exported_), readonly(readonly_), assigned(assigned_) {}
 		lesh::tl::small_string value;
 		bool exported = false;
-		bool readonly = false;
+		bool readonly : 1 = false;
+		// What only a listing and `${(t)x}` read (display_flags), beside it.
+		uint8_t display : 3 = 0;
 		// `readonly x` or `export x` on an unset x creates the entry to hold the
 		// flag without creating the variable. lookup() reports it as absent, and
 		// the environment block leaves it out - otherwise `export x` would send an
@@ -2677,7 +2688,10 @@ private:
 	// is the library's (24 on libc++, 32 on libstdc++).
 	struct variable_without_arrays {
 		lesh::tl::small_string value;
-		bool exported, readonly, assigned;
+		bool exported;
+		bool readonly : 1;
+		uint8_t display : 3;
+		bool assigned;
 		origin where;
 	};
 	static_assert(sizeof(variable) == sizeof(variable_without_arrays),
