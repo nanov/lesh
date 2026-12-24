@@ -125,12 +125,17 @@ public:
 	struct entry {
 		owned_text path;
 		std::uint32_t hits = 0;
+		bool given = false;  // by `hash`, not found on `$PATH`
 	};
 
 	// The pathname remembered for `name` under `path_value`, or null. Const and
 	// allocation-free: the forked child asks this one.
 	[[nodiscard]] const char* find(std::string_view name,
 	                               std::string_view path_value) const noexcept;
+
+	// The pathname `hash` was given for `name`, or null.
+	[[nodiscard]] const char* find_given(std::string_view name,
+	                                     std::string_view path_value) const noexcept;
 
 	// Looks `name` up, searching `$PATH` on a miss and remembering what it
 	// finds. `hit` counts a use, which is what `hash`'s listing reports; `hash
@@ -140,6 +145,10 @@ public:
 
 	// `hash -p PATH NAME`: remembered as given, searched for nothing.
 	void assign(std::string_view name, std::string_view path, std::string_view path_value);
+
+	// zsh's `hash -f`: every file of `$PATH`'s absolute directories, where the
+	// table has no entry of the name yet.
+	void fill(std::string_view path_value);
 
 	// `hash -d NAME`. False when it was not there.
 	bool forget(std::string_view name, std::string_view path_value);
@@ -183,7 +192,7 @@ public:
 		tl::vector<std::uint32_t> name_ends;
 		tl::string paths;
 		tl::vector<std::uint32_t> path_ends;
-		tl::vector<std::uint32_t> hits;
+		tl::vector<std::uint32_t> hits;  // twice, and one more for a given entry
 	};
 	void save(saved& out) const;
 	void restore(const saved& from);

@@ -203,10 +203,10 @@ constexpr builtin_result operational(int status) {
 	return {status, control_flow::normal, 1, failure_kind::operational};
 }
 
-// `name=dir`, or with `reusable` (-L) the `hash -d` line that makes it.
-void put_named(output_sink& out, const named_directory& d, bool reusable) {
-	if (reusable) {
-		out.put("hash -d ");
+// `name=value`, or after a `prefix` (-L) the `hash` line that makes it.
+void put_named(output_sink& out, const named_directory& d, std::string_view prefix) {
+	if (!prefix.empty()) {
+		out.put(prefix);
 		if (!d.name.empty() && d.name.view()[0] == '-')
 			out.put("-- ");
 	}
@@ -245,35 +245,39 @@ tl::small_string expand_directory(const shell_state& state, std::string_view pat
 
 } // namespace
 
-bool hash_names_directories(const shell_state& state, char* const* argv) noexcept {
+bool hash_is_zshs(const shell_state& state, char* const* argv) noexcept {
 	if (!state.has_zsh_tables_preset())
 		return false;
 	for (size_t i = 1; argv[i] != nullptr; ++i) {
 		const std::string_view word{argv[i]};
 		if (word.size() < 2 || word[0] != '-' || word == "--")
-			return false;
+			break;
+		// bash's -l, -p and -t; its -d is zsh's named directories.
 		if (word.find('d') != std::string_view::npos)
-			return true;
-		// The word after it is `-p`'s pathname.
-		if (word.find('p') != std::string_view::npos)
+			break;
+		if (word.find_first_of("lpt", 1) != std::string_view::npos)
 			return false;
 	}
-	return false;
+	return true;
 }
 
-builtin_result hash_directories(shell_state& state, char** argv) {
-	constexpr std::string_view who{"hash"};
-	bool reset = false, fill = false, reusable = false, match = false, verbose = false;
+// zsh's `hash [-Ldfmrv] [name[=value]]...` over the command hash or, with -d,
+// the named directories; and `rehash [-df]`, which is `hash -r`.
+builtin_result zsh_hash_builtin(shell_state& state, char** argv) {
+	const std::string_view who{argv[0]};
+	const bool rehash = who == "rehash";
+	bool directories = false, reset = rehash, fill = false, reusable = false, match = false,
+	     verbose = false;
 	size_t i = 1;
-	for (; argv[i] != nullptr && argv[i][0] == '-' && argv[i][1] != '\0'; ++i) {
+	for (; argv[i] != nullptr && argv[i][0] == '-'; ++i) {
 		const std::string_view word{argv[i]};
-		if (word == "--") {
+		if (word == "--" || word == "-") {
 			++i;
 			break;
 		}
 		for (const char c : word.substr(1)) {
-			switch (c) {
-				case 'd': break;
+			switch (rehash && c != 'd' && c != 'f' ? '?' : c) {
+				case 'd': directories = true; break;
 				case 'r': reset = true; break;
 				case 'f': fill = true; break;
 				case 'L': reusable = true; break;
@@ -286,30 +290,57 @@ builtin_result hash_directories(shell_state& state, char** argv) {
 		}
 	}
 	char** const names = argv + i;
+	const std::string_view path = state.search_path();
+	// A listing changes nothing, but the rest does (#331).
+	if (!directories && (reset || fill || (*names != nullptr && !match)))
+		state.note_command_hash_write();
 	if (reset || fill) {
 		if (*names != nullptr) {
 			complain(state, who, "too many arguments");
 			return operational(1);
 		}
-		// `-f` names every user the password database lists, in zsh's
+		// `-df` names every user the password database lists, in zsh's
 		// interactive shell only; here a user is remembered when `~user` is read.
-		if (reset)
+		if (reset && directories)
 			state.clear_named_directories();
+		else if (reset)
+			state.commands().clear();
+		if (fill && !directories)
+			state.commands().fill(path);
 		return {0};
 	}
+
 	output_sink out{state.captured_output()};
+	// The entries as they are listed, by name.
+	const auto each = [&](auto&& visit) {
+		if (directories) {
+			for (const named_directory& d : state.named_directories())
+				visit(d);
+			return;
+		}
+		tl::vector<named_directory> rows;
+		state.commands().for_each(path, [&](std::string_view name, const command_hash::entry& one) {
+			rows.push_back({name, one.path.view()});
+		});
+		std::sort(rows.begin(), rows.end(), [](const named_directory& a, const named_directory& b) {
+			return a.name.view() < b.name.view();
+		});
+		for (const named_directory& row : rows)
+			visit(row);
+	};
+	const std::string_view prefix = !reusable ? "" : directories ? "hash -d " : "hash ";
 	if (*names == nullptr) {
-		for (const named_directory& d : state.named_directories())
-			put_named(out, d, reusable);
+		each([&](const named_directory& row) { put_named(out, row, prefix); });
 		return {0};
 	}
 	int status = 0;
 	for (char** at = names; *at != nullptr; ++at) {
 		const std::string_view word{*at};
 		if (match) {
-			for (const named_directory& d : state.named_directories())
-				if (pattern_match(word, d.name.view()))
-					put_named(out, d, reusable);
+			each([&](const named_directory& row) {
+				if (pattern_match(word, row.name.view()))
+					put_named(out, row, prefix);
+			});
 			continue;
 		}
 		const size_t equals = word.find('=');
@@ -319,16 +350,31 @@ builtin_result hash_directories(shell_state& state, char** argv) {
 				complain(state, who, "bad assignment");
 				return operational(1);
 			}
-			if (!is_user_name(name)) {
+			if (directories && !is_user_name(name)) {
 				complain(state, who, "invalid character in directory name: %.*s",
 				         static_cast<int>(name.size()), name.data());
 				status = 1;
 				continue;
 			}
-			const tl::small_string path = expand_directory(state, word.substr(equals + 1));
-			state.name_directory(name, path.view());
+			const tl::small_string value = expand_directory(state, word.substr(equals + 1));
+			if (directories)
+				state.name_directory(name, value.view());
+			else
+				state.commands().assign(name, value.view(), path);
 			if (verbose)
-				put_named(out, {name, path}, false);
+				put_named(out, {name, value}, {});
+			continue;
+		}
+		if (!directories) {
+			const command_hash::entry* const found =
+				name.find('/') != std::string_view::npos ? nullptr
+				                                         : state.commands().remember(name, path, false);
+			if (found == nullptr) {
+				complain(state, who, "no such command: %s", *at);
+				status = 1;
+			} else if (verbose) {
+				put_named(out, {name, found->path.view()}, {});
+			}
 			continue;
 		}
 		const auto& all = state.named_directories();
@@ -339,7 +385,7 @@ builtin_result hash_directories(shell_state& state, char** argv) {
 			complain(state, who, "no such directory name: %s", *at);
 			status = 1;
 		} else if (verbose) {
-			put_named(out, *found, false);
+			put_named(out, *found, {});
 		}
 	}
 	return operational(status);

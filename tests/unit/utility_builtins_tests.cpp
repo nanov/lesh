@@ -282,14 +282,14 @@ TEST_F(UtilityHash, DashRIsABuiltin) {
 }
 
 TEST_F(UtilityHash, RunningACommandRemembersItAndCountsItsHits) {
-	const outcome r = run("p=$(command -v cat); cat </dev/null; cat </dev/null; "
+	const outcome r = run_bash("p=$(command -v cat); cat </dev/null; cat </dev/null; "
 	                      "[ \"$(hash -t cat)\" = \"$p\" ] && echo same; hash | sed 1q; "
 	                      "hash | sed -n 2p | cut -f1");
 	EXPECT_EQ(r.out, "same\nhits\tcommand\n   2\n");
 }
 
 TEST_F(UtilityHash, NamingACommandRemembersItWithoutAHit) {
-	const outcome r = run("hash cat; hash | sed -n 2p | cut -f1; hash nosuch; echo $?");
+	const outcome r = run_bash("hash cat; hash | sed -n 2p | cut -f1; hash nosuch; echo $?");
 	EXPECT_EQ(r.out, "   0\n1\n");
 	EXPECT_NE(r.err.find("hash: nosuch: not found"), std::string::npos) << r.err;
 }
@@ -304,6 +304,15 @@ TEST_F(UtilityHash, DashRAndDashDForget) {
 	const outcome r = run("emulate bash; cat </dev/null; sed q </dev/null; hash -d cat; hash -t cat; echo $?; "
 	                      "hash -r; hash; hash -d sed; echo $?");
 	EXPECT_EQ(r.out, "1\nhash: hash table empty\n1\n");
+}
+
+// #418: rehash and zcompile are zsh's names.
+TEST_F(UtilityHash, TheShAndBashPresetsHaveNoRehash) {
+	for (const char* shell : {"sh", "bash"}) {
+		const outcome r = run(std::string{"emulate "} + shell +
+		                      "; rehash 2>/dev/null; echo $?; zcompile x 2>/dev/null; echo $?");
+		EXPECT_EQ(r.out, "127\n127\n") << shell;
+	}
 }
 
 // #444: neither dash nor bash has them, and a name given before the `emulate`
@@ -398,7 +407,7 @@ TEST_F(UtilityHash, ARelativePathElementIsNeverRemembered) {
 // The table keeps the order names were remembered in (#350 stage 4); the
 // listing sorts, as it did when the table was a node map in hash order.
 TEST_F(UtilityHash, TheListingIsSortedByName) {
-	const outcome r = run("hash -p /x/zz zz; hash -p /x/aa aa; hash -p /x/mm mm; hash -l; hash");
+	const outcome r = run_bash("hash -p /x/zz zz; hash -p /x/aa aa; hash -p /x/mm mm; hash -l; hash");
 	EXPECT_EQ(r.out, "hash -p /x/aa aa\nhash -p /x/mm mm\nhash -p /x/zz zz\n"
 	                 "hits\tcommand\n   0\t/x/aa\n   0\t/x/mm\n   0\t/x/zz\n");
 }

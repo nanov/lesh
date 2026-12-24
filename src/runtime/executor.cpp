@@ -13447,8 +13447,10 @@ bool tree_walking_executor::builtin_fits_layer(const builtin_lookup& builtin,
 				return false;
 		return true;
 	}
+	if (name == "rehash" || name == "zcompile")
+		return true;
 	if (name == "hash") {
-		if (hash_names_directories(_state, argv))
+		if (hash_is_zshs(_state, argv))
 			return true;
 		if (argv[1] == nullptr)
 			return false;

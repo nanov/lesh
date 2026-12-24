@@ -856,6 +856,15 @@ TEST_F(SubshellLayerEquivalence, TheTerminalsModulesAndRedirectedAssignments) {
 	          "1 8 0 x\n1 8\n8 yes\n8\n8\n1 55 0\n1 0 -r 0 0\n2 1\nout\n");
 }
 
+// #418: zsh's hash table, one entry of it given by hand, and lesh's own zrecompile.
+TEST_F(SubshellLayerEquivalence, TheHashTableComesBack) {
+	EXPECT_EQ(run("hash foo=/bin/ls; x=$(hash foo=/bin/echo; foo in; hash -r; whence foo; echo $?; hash bar=/x; hash)\n"
+	              "echo \"$x\"; whence -v foo; whence bar; echo $?; hash\n"
+	              "fpath=(); x=$(autoload -Uz zrecompile; zrecompile -pq /etc/profile; echo $?; rehash; echo $?); echo ${(f)x} ${+functions[zrecompile]}\n")
+	              .out,
+	          "in\n1\nbar=/x\nfoo is hashed to /bin/ls\n1\nfoo=/bin/ls\n1 0 0\n");
+}
+
 // #372: styles, one set, changed and deleted in a body, and an `-e` style's code.
 TEST_F(SubshellLayerEquivalence, StylesComeBack) {
 	EXPECT_EQ(run("x=$(zstyle ':a:*' s in; zstyle -s :a:b s v; echo $v); echo \"$x [$(zstyle)]\"\n"
