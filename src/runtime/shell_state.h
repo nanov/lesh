@@ -493,13 +493,17 @@ public:
 	[[nodiscard]] bool options_parameter(std::string_view name) const {
 		return name.size() == 7 && name == "options" && computed_parameter_live(name);
 	}
-	// One test for both lengths on every variable read; the names and the
-	// emulation are asked out of line.
-	[[nodiscard]] static bool computed_hash_length(size_t size) noexcept {
-		return ((size - 7) & ~size_t{2}) == 0;  // 7 or 9
-	}
+	// The rest of zsh/parameter's a config asks about (zsh_parameters.cpp):
+	// `$commands` ($PATH and what `hash` holds), `$aliases` and `$galiases`,
+	// `$builtins`, `$parameters` (a name's type, as `(t)` says it) and
+	// `$nameddirs`. One key is looked up, never found in a listing of all.
+	enum class zsh_hash : uint8_t {
+		functions, options, commands, aliases, galiases, builtins, parameters, nameddirs, none
+	};
+	// One test of length and first letter on every variable read; the names and
+	// the emulation are asked out of line.
 	[[nodiscard]] bool computed_hash(std::string_view name) const {
-		return computed_hash_length(name.size()) && computed_hash_named(name);
+		return kZshHashNames.may_have(name) && computed_hash_named(name) != zsh_hash::none;
 	}
 	// `typeset -A name`: `name` becomes an empty hash, whatever it was. A
 	// hash stays as it is. Refused for a readonly or tied name.
@@ -2873,7 +2877,13 @@ private:
 	[[nodiscard]] bool find_hash(std::string_view name) const;
 	[[nodiscard]] bool functions_parameter_live() const;
 	[[nodiscard]] bool computed_parameter_live(std::string_view name) const;
-	[[gnu::cold]] bool computed_hash_named(std::string_view name) const;
+	[[gnu::cold]] zsh_hash computed_hash_named(std::string_view name) const;
+	[[gnu::cold]] bool lookup_table_key(zsh_hash which, std::string_view key,
+	                                    std::string_view& out) const;
+	[[gnu::cold]] bool set_table_key(zsh_hash which, std::string_view key, std::string_view value,
+	                                 bool append);
+	void drop_table_listings() noexcept;
+	[[gnu::cold]] void unset_table_key(zsh_hash which, std::string_view key);
 	// `$functions`' listing: names sorted, values beside them, built on the
 	// first read after the function table changed.
 	struct function_listing {
@@ -2886,9 +2896,7 @@ private:
 	const function_listing& functions_listing() const;
 	const function_listing& options_listing() const;
 	// The listing a computed_hash name reads.
-	const function_listing& computed_listing(std::string_view name) const {
-		return name.size() == 7 ? options_listing() : functions_listing();
-	}
+	const function_listing& computed_listing(std::string_view name) const;
 	bool set_function_text(std::string_view name, std::string_view body, bool append);
 	static void drop_hash(array_storage& a) noexcept { delete std::exchange(a.hash, nullptr); }
 	[[nodiscard]] bool holds_hash(const variable& v) const noexcept {
@@ -3570,6 +3578,11 @@ private:
 	};
 	mutable array_listing _zsh_array_listings[static_cast<size_t>(zsh_array::none)];
 	zsh_array _seeded_array = zsh_array::none;
+	// One listing per hash that is not functions or options, and the value the
+	// last key lookup made.
+	struct table_listings;
+	mutable table_listings* _table_listings = nullptr;
+	mutable lesh::tl::string _table_value;
 };
 
 struct shell_state::call_frame {

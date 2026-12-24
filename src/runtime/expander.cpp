@@ -1878,11 +1878,11 @@ expansion_status expander::select_subscripts(std::string_view name, std::string_
 	// A HASH reads its subscripts as keys (#365), so what `name` holds is
 	// asked before they are evaluated: while no hash exists, a load and a
 	// branch.
-	// `$functions` (shell_state::functions_parameter) is a hash no storage
-	// counts, so a name of its length asks too, and so does `$options`.
+	// `$functions` and its like (kZshHashNames) are hashes no storage counts,
+	// so a name that may be one of them asks too.
 	if (given == nullptr &&
 	    (g_hashes_alive.load(std::memory_order_relaxed) != 0 ||
-	     ((name.size() - 7) & ~size_t{2}) == 0)) [[unlikely]] {  // 7 or 9
+	     kZshHashNames.may_have(name))) [[unlikely]] {
 		expansion_status status = expansion_status::ok;
 		if (select_if_hash(name, subscripts, inside_double_quotes, out, status))
 			return status;

@@ -485,6 +485,7 @@ shell_state::~shell_state() {
 	for (layer_frame& f : _layers)
 		drop_zsh_tables(f.zsh);
 	drop_zsh_tables(_zsh_tables);
+	drop_table_listings();
 	sweep_retired_aliases();
 	_aliases.for_each([&](std::string_view, alias_entry& entry) { free_alias_text(entry.text); });
 	for (void* chunk = _alias_slabs; chunk != nullptr;) {
@@ -857,9 +858,6 @@ bool shell_state::functions_parameter_live() const {
 	return computed_parameter_live("functions");
 }
 
-bool shell_state::computed_hash_named(std::string_view name) const {
-	return functions_parameter(name) || options_parameter(name);
-}
 
 bool shell_state::computed_parameter_live(std::string_view name) const {
 	const emulation e = _emulation.shell;
@@ -1946,6 +1944,9 @@ size_t shell_state::describe_parameter(std::string_view name, char* out,
 	    name == "RANDOM" || name == "SECONDS" || name == "PS1" || name == "OPTARG" ||
 	    zsh_array_named(name) != zsh_array::none)
 		put("special");
+	else if (v.is_hash && computed_hash(name))
+		put(name == "builtins" || name == "parameters" ? "readonly-hide-hideval-special"
+		                                               : "hide-hideval-special");
 	return n;
 }
 
@@ -3597,9 +3598,13 @@ bool shell_state::fill_hash(variable& v, std::span<const std::string_view> pairs
 
 bool shell_state::set_key(std::string_view name, std::string_view key, std::string_view value,
                           bool append) {
-	if (functions_parameter(name)) [[unlikely]]
+	const zsh_hash table =
+		kZshHashNames.may_have(name) ? computed_hash_named(name) : zsh_hash::none;
+	if (table == zsh_hash::functions) [[unlikely]]
 		return set_function_text(key, value, append);
-	if (options_parameter(name)) [[unlikely]] {
+	if (table != zsh_hash::options && table != zsh_hash::none) [[unlikely]]
+		return set_table_key(table, key, value, append);
+	if (table == zsh_hash::options) [[unlikely]] {
 		if (value != "on" && value != "off") {
 			report("invalid value: %.*s", static_cast<int>(value.size()), value.data());
 			return false;
@@ -3643,8 +3648,11 @@ bool shell_state::set_key(std::string_view name, std::string_view key, std::stri
 
 bool shell_state::unset_key(std::string_view name, std::string_view key) {
 	const auto it = _vars.find(name);
-	if (it == nullptr && functions_parameter(name)) [[unlikely]] {
-		unset_function(key);
+	if (it == nullptr && kZshHashNames.may_have(name)) [[unlikely]] {
+		if (functions_parameter(name))
+			unset_function(key);
+		else
+			unset_table_key(computed_hash_named(name), key);
 		return true;
 	}
 	if (it == nullptr || !holds_hash(*it))
@@ -3701,6 +3709,8 @@ bool shell_state::lookup_key(std::string_view name, std::string_view key,
 		}
 		return false;
 	}
+	if (it == nullptr && kZshHashNames.may_have(name)) [[unlikely]]
+		return lookup_table_key(computed_hash_named(name), key, out);
 	if (it == nullptr || !it->assigned || !holds_hash(*it))
 		return false;
 	const tl::small_string* const at = storage_of(*it).hash->map.find(key);

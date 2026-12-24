@@ -725,6 +725,9 @@ builtin_result hash(shell_state& state, char** argv) {
 		const std::string_view name{*at};
 		if (assign) {
 			table.assign(name, o.path, path);
+		} else if (const size_t eq = name.find('='); eq != std::string_view::npos && eq != 0 &&
+		                                             !o.forget && !o.show && state.like_zsh()) {
+			table.assign(name.substr(0, eq), name.substr(eq + 1), path);  // zsh's `hash foo=/x/y`
 		} else if (o.forget) {
 			if (!table.forget(name, path)) {
 				report_after_output("hash: %s: not found", *at);
