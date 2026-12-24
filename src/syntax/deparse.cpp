@@ -235,7 +235,21 @@ private:
 		return no_node;
 	}
 
+	// zsh's getjobtext: a blank after what cannot take a `;`.
+	size_t _after_in = 0;  // where a `case x in` ends
+
+	void line_break() {
+		const std::string_view so_far = _out.view();
+		const bool bare = so_far.ends_with('{') || so_far.ends_with('(') || so_far.ends_with('&') ||
+		                  so_far.ends_with('|') || so_far.ends_with(";;") || so_far.size() == _after_in;
+		_out.append(bare ? " " : "; ");
+	}
+
 	void newline() {
+		if (_o.one_line) {
+			line_break();
+			return;
+		}
 		flush_here_docs();
 		_out.push_back('\n');
 		for (uint32_t i = 0; i < _indent; ++i)
@@ -251,7 +265,7 @@ private:
 	}
 
 	void flush_here_docs() {
-		if (_here_docs.size() == 0)
+		if (_here_docs.size() == 0 || _o.one_line)
 			return;
 		for (size_t i = 0; i < _here_docs.size(); ++i) {
 			const here_doc_body& b = _t.here_doc_at(_here_docs[i].body);
@@ -709,6 +723,7 @@ private:
 		if (self.children_count > 0)
 			word(at(child(self, 0)).first_token);
 		_out.append(" in");
+		_after_in = _out.size();
 		++_indent;
 		for (uint32_t i = 1; i < self.children_count; ++i) {
 			const node& it = at(child(self, i));
@@ -866,6 +881,12 @@ void deparse_function(tl::string& out, std::string_view name, const tree& t, nod
 
 void deparse_command(tl::string& out, const tree& t, node_index command) {
 	const deparse_options options{};
+	printer p{out, t, options};
+	p.command_only(command);
+}
+
+void deparse_job(tl::string& out, const tree& t, node_index command) {
+	const deparse_options options{.one_line = true};
 	printer p{out, t, options};
 	p.command_only(command);
 }
