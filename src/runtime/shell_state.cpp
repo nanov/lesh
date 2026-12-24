@@ -1949,7 +1949,7 @@ size_t shell_state::describe_parameter(std::string_view name, char* out,
 	const bool special_pair = write_hooks::special_tie(name, scalar, array);
 	const bool integer = (attrs & attr_integer) != 0 || name == "OPTIND" || name == "LINENO" ||
 	                     name == "RANDOM" || name == "SECONDS";
-	put(v.is_hash ? "association" : v.is_array ? "array" : !integer ? "scalar" : numeric_kind(name) != 0 ? "float" : "integer");
+	put(v.is_hash() ? "association" : v.is_array ? "array" : !integer ? "scalar" : numeric_kind(name) != 0 ? "float" : "integer");
 	if (is_local(name))
 		put("local");
 	if ((attrs & attr_left) != 0)
@@ -2222,7 +2222,8 @@ tl::vector<shell_state::variable_row> shell_state::variables() const {
 		if (var.array_slot != 0) {
 			row.is_array = true;
 			row.elements = view_of(var);
-			if (hash_storage* const h = storage_of(var).hash; h != nullptr) [[unlikely]] {
+			row.indices = indices_of(storage_of(var));
+			if (hash_storage* const h = storage_of(var).hash(); h != nullptr) [[unlikely]] {
 				row.is_hash = true;
 				row.keys = hash_keys(*h);
 			}
@@ -2581,7 +2582,7 @@ shell_state::array_storage& shell_state::make_array(variable& v) {
 	if (v.array_slot != 0) {
 		array_storage& a = storage_of(v);
 		// A hash that becomes an indexed Array lets its entries go (#365).
-		drop_hash(a);
+		a.drop_extra();
 		// Emptied, not freed: a reassignment that fits reuses both blocks.
 		a.bytes.clear();
 		a.ends.clear();
@@ -2604,7 +2605,7 @@ shell_state::array_storage& shell_state::make_array(variable& v) {
 
 void shell_state::release_array(variable& v) noexcept {
 	array_storage& a = storage_of(v);
-	drop_hash(a);
+	a.drop_extra();
 	// A slot keeps its blocks for the next Array to reuse - unless they are big
 	// enough that holding them for a name that may never come back is the cost.
 	constexpr size_t kKeep = 64 * 1024;
@@ -2987,7 +2988,7 @@ bool shell_state::append_element(std::string_view name, int64_t index, std::stri
 	parameter_value now;
 	tl::string joined;
 	const bool set = lookup_value(name, now);
-	if (set && !now.is_array && !now.is_hash && !opts().on(zsh_opt::opt::basharrays)) [[unlikely]] {
+	if (set && !now.is_array && !opts().on(zsh_opt::opt::basharrays)) [[unlikely]] {
 		const tl::string held{now.scalar};
 		return splice_scalar(name, held.view(), index, index, value, true);
 	}
@@ -3039,7 +3040,13 @@ size_t shell_state::array_length(std::string_view name) const {
 	if (it == nullptr || it->array_slot == 0)
 		return 0;
 	const array_storage& a = storage_of(*it);
-	return a.hash != nullptr ? a.hash->map.size() : a.ends.size();
+	const hash_storage* const h = a.hash();
+	return h != nullptr ? h->map.size() : a.ends.size();
+}
+
+array_indices shell_state::lookup_indices(std::string_view name) const {
+	const auto it = _vars.find(read_name(name));
+	return it != nullptr && it->array_slot != 0 ? indices_of(storage_of(*it)) : array_indices{};
 }
 
 void shell_state::names_starting(std::string_view prefix, tl::string& names) const {
@@ -3072,13 +3079,16 @@ template <bool Whole>
 	const auto array = [&](const variable& v) {
 		out.is_array = true;
 		const array_storage& a = storage_of(v);
-		if (a.hash != nullptr) [[unlikely]] {
-			out.is_hash = true;
-			if constexpr (Whole)
-				out.elements = hash_values(*a.hash);
-			return;
+		if (a.extra != nullptr) [[unlikely]] {
+			out.shape = a.extra->shape;
+			if (hash_storage* const h = a.hash(); h != nullptr) {
+				if constexpr (Whole)
+					out.elements = hash_values(*h);
+				return;
+			}
+		} else {
+			out.shape = array_shape::dense;
 		}
-		out.is_hash = false;
 		out.elements = {a.bytes.data(), a.ends.data(), static_cast<uint32_t>(a.ends.size())};
 	};
 	if (!answered_by_editor(name)) {
@@ -3089,7 +3099,7 @@ template <bool Whole>
 				return true;
 			}
 			out.is_array = false;
-			out.is_hash = false;
+			out.shape = array_shape::dense;
 			out.scalar = it->value;
 			return true;
 		}
@@ -3097,14 +3107,14 @@ template <bool Whole>
 			if (const std::string_view end = followed(name); end != name)
 				return Whole ? lookup_value(end, out) : peek_value(end, out);
 			out.is_array = false;
-			out.is_hash = false;
+			out.shape = array_shape::dense;
 			return lookup_reference(name, out.scalar);
 		}
 		if (name != "LINENO") {
 			if (computed_hash(name)) [[unlikely]] {
 				const function_listing& l = computed_listing(name);
 				out.is_array = true;
-				out.is_hash = true;
+				out.shape = array_shape::hash;
 				out.elements = {l.values.data(), l.value_ends.data(),
 				                static_cast<uint32_t>(l.value_ends.size())};
 				return true;
@@ -3118,19 +3128,19 @@ template <bool Whole>
 			else if (!kComputedNames.may_have(name) || !lookup_computed(name, out.scalar)) [[likely]]
 				return false;
 			out.is_array = false;
-			out.is_hash = false;
+			out.shape = array_shape::dense;
 			return true;
 		}
 	}
 	out.is_array = false;
-	out.is_hash = false;
+	out.shape = array_shape::dense;
 	if (lookup(name, out.scalar))
 		return true;
 	const auto it = _vars.find(name);
 	if (it == nullptr && computed_hash(name)) [[unlikely]] {
 		const function_listing& l = computed_listing(name);
 		out.is_array = true;
-		out.is_hash = true;
+		out.shape = array_shape::hash;
 		out.elements = {l.values.data(), l.value_ends.data(),
 		                static_cast<uint32_t>(l.value_ends.size())};
 		return true;
@@ -3208,7 +3218,7 @@ bool shell_state::answer_calls(std::string_view name, parameter_value& out) cons
 	if (all.count == 0)
 		return false;
 	out.is_array = true;
-	out.is_hash = false;
+	out.shape = array_shape::dense;
 	out.elements = all;
 	return true;
 }
@@ -3228,7 +3238,7 @@ bool shell_state::answer_statuses(std::string_view name, parameter_value& out) c
 	if (!statuses_named(name))
 		return false;
 	out.is_array = true;
-	out.is_hash = false;
+	out.shape = array_shape::dense;
 	out.elements = statuses_view();
 	return true;
 }
@@ -3386,7 +3396,7 @@ shell_state::saved_value shell_state::save_value(std::string_view name) const {
 		saved.was_set = true;
 		saved.was_array = true;
 		saved.was_hash = true;
-		const tl::insertion_map& map = storage_of(*it).hash->map;
+		const tl::insertion_map& map = storage_of(*it).hash()->map;
 		for (size_t i = 0; i < map.slots(); ++i) {
 			const tl::insertion_map::entry& e = map.at(i);
 			if (!e.live)
@@ -3404,6 +3414,8 @@ shell_state::saved_value shell_state::save_value(std::string_view name) const {
 		const array_storage& a = storage_of(*it);
 		saved.bytes = a.bytes;
 		saved.ends = a.ends;
+		if (const index_storage* const gaps = a.gaps(); gaps != nullptr) [[unlikely]]
+			saved.indices = gaps->at;
 		return saved;
 	}
 	std::string_view previous;
@@ -3455,6 +3467,11 @@ void shell_state::restore_value(saved_value&& saved) {
 	array_storage& a = make_array(*v);
 	a.bytes = std::move(saved.bytes);
 	a.ends = std::move(saved.ends);
+	if (!saved.indices.empty()) [[unlikely]] {
+		auto* const gaps = new index_storage;
+		gaps->at = std::move(saved.indices);
+		a.extra = gaps;
+	}
 	v->assigned = true;
 	note_repeats(*v);
 	after_array_write(saved.name, *v);
@@ -3504,7 +3521,7 @@ bool shell_state::find_hash(std::string_view name) const {
 bool shell_state::hash_declared_only(std::string_view name) const {
 	name = read_name(name);
 	const auto it = _vars.find(name);
-	return it != nullptr && holds_hash(*it) && storage_of(*it).hash->declared_only;
+	return it != nullptr && holds_hash(*it) && storage_of(*it).hash()->declared_only;
 }
 
 bool shell_state::make_hash(std::string_view name, bool declared) {
@@ -3524,8 +3541,9 @@ bool shell_state::make_hash(std::string_view name, bool declared) {
 	if (v == nullptr)
 		return false;
 	array_storage& a = make_array(*v);
-	a.hash = new hash_storage;
-	a.hash->declared_only = declared;
+	auto* const h = new hash_storage;
+	h->declared_only = declared;
+	a.extra = h;
 	v->assigned = true;
 	return true;
 }
@@ -3573,7 +3591,7 @@ bool shell_state::fill_hash(variable& v, std::span<const std::string_view> pairs
 		t_refusal = kOddPairs;
 		return false;
 	}
-	hash_storage& h = *storage_of(v).hash;
+	hash_storage& h = *storage_of(v).hash();
 	if (append) {
 		// The pairs may view this very hash (`h+=(c $h[a])`), whose entries a
 		// write moves: copied first, which costs the new pairs and not the hash.
@@ -3629,7 +3647,7 @@ bool shell_state::set_key(std::string_view name, std::string_view key, std::stri
 		t_refusal = "bad array subscript";
 		return false;
 	}
-	hash_storage& h = *storage_of(*v).hash;
+	hash_storage& h = *storage_of(*v).hash();
 	// The key and value may view an entry of this hash (`h[$h[a]]=$h[b]`),
 	// which an insert can move, so a write that inserts copies them first. A
 	// write to a key that is there moves nothing but the bytes it replaces.
@@ -3665,7 +3683,7 @@ bool shell_state::unset_key(std::string_view name, std::string_view key) {
 		return true;
 	if (it->readonly)
 		return false;
-	hash_storage& h = *storage_of(*it).hash;
+	hash_storage& h = *storage_of(*it).hash();
 	if (const tl::small_string* const at = h.map.find(key); at != nullptr) {
 		h.key_total -= key.size();
 		h.value_total -= at->size();
@@ -3686,7 +3704,7 @@ bool shell_state::lookup_keys(std::string_view name, array_view& out) const {
 	}
 	if (it == nullptr || !it->assigned || !holds_hash(*it))
 		return false;
-	out = hash_keys(*storage_of(*it).hash);
+	out = hash_keys(*storage_of(*it).hash());
 	return true;
 }
 
@@ -3717,7 +3735,7 @@ bool shell_state::lookup_key(std::string_view name, std::string_view key,
 	}
 	if (it == nullptr || !it->assigned || !holds_hash(*it))
 		return false;
-	const tl::small_string* const at = storage_of(*it).hash->map.find(key);
+	const tl::small_string* const at = storage_of(*it).hash()->map.find(key);
 	if (at == nullptr)
 		return false;
 	out = at->view();
@@ -5355,18 +5373,26 @@ void shell_state::restamp(tl::name_table<uint32_t>& stamps, std::string_view nam
 void shell_state::copy_array(const array_storage& from, array_storage& to) {
 	to.bytes = from.bytes;
 	to.ends = from.ends;
-	if (from.hash == nullptr)
+	if (from.extra == nullptr)
 		return;
-	// Live entries in insertion order, which is the order a hash iterates.
-	to.hash = new hash_storage;
-	for (size_t i = 0; i < from.hash->map.slots(); ++i) {
-		const tl::insertion_map::entry& e = from.hash->map.at(i);
-		if (e.live)
-			to.hash->map.try_emplace(e.key.view()).first->assign(e.value.view());
+	if (const index_storage* const gaps = from.gaps(); gaps != nullptr) {
+		auto* const copy = new index_storage;
+		copy->at = gaps->at;
+		to.extra = copy;
+		return;
 	}
-	to.hash->key_total = from.hash->key_total;
-	to.hash->value_total = from.hash->value_total;
-	to.hash->declared_only = from.hash->declared_only;
+	// Live entries in insertion order, which is the order a hash iterates.
+	const hash_storage& source = *from.hash();
+	auto* const copy = new hash_storage;
+	for (size_t i = 0; i < source.map.slots(); ++i) {
+		const tl::insertion_map::entry& e = source.map.at(i);
+		if (e.live)
+			copy->map.try_emplace(e.key.view()).first->assign(e.value.view());
+	}
+	copy->key_total = source.key_total;
+	copy->value_total = source.value_total;
+	copy->declared_only = source.declared_only;
+	to.extra = copy;
 }
 
 void shell_state::save_binding(std::string_view name) {

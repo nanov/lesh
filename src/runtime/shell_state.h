@@ -519,6 +519,7 @@ public:
 		return find_hash(name) || computed_hash(name);
 	}
 	[[nodiscard]] bool lookup_keys(std::string_view name, array_view& out) const override;
+	[[nodiscard]] array_indices lookup_indices(std::string_view name) const override;
 
 	// A NAME'S WHOLE VALUE, put aside and put back - what an assignment that
 	// prefixes a command needs (`f=x cmd` must not destroy an Array `f`).
@@ -534,6 +535,7 @@ public:
 		lesh::tl::small_string value;
 		lesh::tl::vector<char> bytes;
 		lesh::tl::vector<uint32_t> ends;
+		lesh::tl::vector<int64_t> indices;  // a gapped Array's (#349)
 	};
 	// `typeset -F SECONDS`: how many decimals it answers with, or -1.
 	void set_seconds_digits(int digits) noexcept { _computed.seconds_digits = static_cast<int8_t>(digits); }
@@ -1016,6 +1018,7 @@ public:
 		array_view elements;
 		array_view keys;
 		bool is_reference = false;  // `value` is a nameref's target (#469)
+		array_indices indices{};    // of `elements`, when there are gaps (#349)
 	};
 	[[nodiscard]] lesh::tl::vector<variable_row> variables() const;
 
@@ -2820,13 +2823,27 @@ private:
 	// the count. Two heap blocks whatever the length; a `tl::vector<char>` rather
 	// than a string, because a moved short string changes address and `_arrays`
 	// relocates as it grows.
+	//
+	// What an Array has beside its elements when position alone does not name
+	// them: a hash's entries, or the indices of an Array with gaps (#349).
+	struct array_extra {
+		array_shape shape;
+	};
+	// The indices of the elements in `bytes` and `ends`, ascending. Only while
+	// there is a gap: the last index is then past the count, and an Array whose
+	// last gap closes lets this go.
+	struct index_storage : array_extra {
+		LESH_TL_CLASS_HEAP
+		index_storage() noexcept : array_extra{array_shape::gapped} {}
+		lesh::tl::vector<int64_t> at;
+	};
 	// A HASH'S entries (#365), and the listing of them `view_of` hands out:
 	// keys and values packed as an Array's elements are, rebuilt on the first
 	// whole read after a write (`fresh` false). The byte totals are kept so a
 	// write that would make a listing past what an end offset holds is refused.
-	struct hash_storage {
+	struct hash_storage : array_extra {
 		LESH_TL_CLASS_HEAP
-		hash_storage() noexcept { g_hashes_alive.fetch_add(1, std::memory_order_relaxed); }
+		hash_storage() noexcept : array_extra{array_shape::hash} { g_hashes_alive.fetch_add(1, std::memory_order_relaxed); }
 		~hash_storage() { g_hashes_alive.fetch_sub(1, std::memory_order_relaxed); }
 		hash_storage(const hash_storage&) = delete;
 		hash_storage& operator=(const hash_storage&) = delete;
@@ -2851,24 +2868,46 @@ private:
 	struct array_storage {
 		lesh::tl::vector<char> bytes;
 		lesh::tl::vector<uint32_t> ends;
-		// Non-null for a hash, whose `bytes` and `ends` are then unused.
-		hash_storage* hash = nullptr;
+		// Null for a dense Array. For a hash `bytes` and `ends` are unused.
+		array_extra* extra = nullptr;
 		array_storage() = default;
 		array_storage(array_storage&& other) noexcept
 			: bytes(std::move(other.bytes)), ends(std::move(other.ends)),
-			  hash(std::exchange(other.hash, nullptr)) {}
+			  extra(std::exchange(other.extra, nullptr)) {}
 		array_storage& operator=(array_storage&& other) noexcept {
 			if (this != &other) {
 				bytes = std::move(other.bytes);
 				ends = std::move(other.ends);
-				delete hash;
-				hash = std::exchange(other.hash, nullptr);
+				drop_extra();
+				extra = std::exchange(other.extra, nullptr);
 			}
 			return *this;
 		}
 		array_storage(const array_storage&) = delete;
 		array_storage& operator=(const array_storage&) = delete;
-		~array_storage() { delete hash; }
+		~array_storage() { drop_extra(); }
+		// The hash's entries, or null: a dense or a gapped Array has none.
+		[[nodiscard]] hash_storage* hash() const noexcept {
+			return extra != nullptr && extra->shape == array_shape::hash
+			           ? static_cast<hash_storage*>(extra)
+			           : nullptr;
+		}
+		// The gapped Array's indices, or null.
+		[[nodiscard]] index_storage* gaps() const noexcept {
+			return extra != nullptr && extra->shape == array_shape::gapped
+			           ? static_cast<index_storage*>(extra)
+			           : nullptr;
+		}
+		void drop_extra() noexcept {
+			if (extra != nullptr) [[unlikely]]
+				destroy(std::exchange(extra, nullptr));
+		}
+		[[gnu::noinline]] static void destroy(array_extra* extra) noexcept {
+			if (extra->shape == array_shape::hash)
+				delete static_cast<hash_storage*>(extra);
+			else
+				delete static_cast<index_storage*>(extra);
+		}
 	};
 	lesh::tl::vector<array_storage> _arrays;
 	lesh::tl::vector<uint32_t> _free_array_slots;  // released slots, reused last-in first
@@ -2884,9 +2923,14 @@ private:
 	// A hash's view is its values, listed first if a write made them stale.
 	[[nodiscard]] array_view view_of(const variable& v) const noexcept {
 		const array_storage& a = storage_of(v);
-		if (a.hash != nullptr) [[unlikely]]
-			return hash_values(*a.hash);
+		if (hash_storage* const h = a.hash(); h != nullptr) [[unlikely]]
+			return hash_values(*h);
 		return {a.bytes.data(), a.ends.data(), static_cast<uint32_t>(a.ends.size())};
+	}
+	[[nodiscard]] static array_indices indices_of(const array_storage& a) noexcept {
+		const index_storage* const gaps = a.gaps();
+		return gaps == nullptr ? array_indices{}
+		                       : array_indices{gaps->at.data(), static_cast<uint32_t>(gaps->at.size())};
 	}
 	[[nodiscard]] static array_view hash_values(hash_storage& h) noexcept;
 	[[nodiscard]] static array_view hash_keys(hash_storage& h) noexcept;
@@ -2910,9 +2954,8 @@ private:
 		return name.size() == 7 ? options_listing() : functions_listing();
 	}
 	bool set_function_text(std::string_view name, std::string_view body, bool append);
-	static void drop_hash(array_storage& a) noexcept { delete std::exchange(a.hash, nullptr); }
 	[[nodiscard]] bool holds_hash(const variable& v) const noexcept {
-		return v.array_slot != 0 && storage_of(v).hash != nullptr;
+		return v.array_slot != 0 && storage_of(v).hash() != nullptr;
 	}
 	// The entry a key write lands in: a hash, or null with the refusal worded.
 	[[nodiscard]] variable* hash_target(std::string_view name);

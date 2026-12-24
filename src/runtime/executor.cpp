@@ -8231,7 +8231,7 @@ bool tree_walking_executor::apply_key_assignment(const tree& t, node_index n, ex
 // append into a number's characters. False, having said so.
 [[gnu::cold]] bool tree_walking_executor::refuse_element_append(std::string_view name, bool list) {
 	parameter_value now;
-	if (!_state.lookup_value(name, now) || now.is_array || now.is_hash)
+	if (!_state.lookup_value(name, now) || now.is_array)
 		return true;
 	const bool numeric = (_state.attributes(name) & shell_state::attr_integer) != 0;
 	if (!list && !numeric)
@@ -8284,7 +8284,7 @@ bool tree_walking_executor::apply_key_assignment(const tree& t, node_index n, ex
 		return true;
 	const std::span<const std::string_view> with{values.data(), values.size()};
 	parameter_value now;
-	const bool scalar = _state.lookup_value(name, now) && !now.is_array && !now.is_hash;
+	const bool scalar = _state.lookup_value(name, now) && !now.is_array;
 	bool ok = false;
 	if (scalar && !list)
 		ok = append ? _state.append_scalar(name, values[0]) : _state.set(name, values[0]);

@@ -121,7 +121,7 @@ bool shell_state::lookup_reference(std::string_view name, std::string_view& valu
 		return v.elements.count != 0;
 	}
 	const tl::string key = subscript_text(subscript);
-	if (v.is_hash)
+	if (v.is_hash())
 		return lookup_key(array, key.view(), value);
 	// Arithmetic may assign (`a[i++]`), through the shell it belongs to.
 	const arithmetic_result r = evaluate(key.view(), const_cast<shell_state&>(*this));

@@ -1835,7 +1835,7 @@ expansion_status expander::flagged_write_subscript(std::string_view name,
 			return s;
 	}
 	parameter_value v;
-	const bool set = _params.lookup_value(name, v) && !v.is_hash;
+	const bool set = _params.lookup_value(name, v) && !v.is_hash();
 	const bool list = set && v.is_array;
 	const std::string_view value = set && !list ? v.scalar : std::string_view{};
 	const int64_t n = list ? v.elements.count : static_cast<int64_t>(grapheme::characters(value));
@@ -1968,7 +1968,7 @@ expansion_status expander::select_subscripts(std::string_view name, std::string_
 	parameter_value v;
 	if (given != nullptr)
 		v = *given;
-	else if (!_params.lookup_value(name, v) || v.is_hash)
+	else if (!_params.lookup_value(name, v) || v.is_hash())
 		return expansion_status::ok;
 	std::string_view value = v.scalar;
 	const array_view elements = v.elements;
@@ -3678,7 +3678,7 @@ bool expander::indirect_target(std::string_view name, std::string_view& target) 
 		// zsh names the first element's parameter, and refuses an Array of
 		// more than one in a nested level.
 		parameter_value v;
-		if (!_params.lookup_value(name, v) || !v.is_array || v.is_hash || v.elements.count == 0)
+		if (!_params.lookup_value(name, v) || !v.is_array || v.is_hash() || v.elements.count == 0)
 			return false;
 		if (v.elements.count > 1 && _keep_elements) {
 			fail("parameter name reference used with array");
@@ -4204,7 +4204,7 @@ bool expander::fetch_parameter(std::string_view name, std::string_view subscript
 		if (!_params.lookup_value(name, v))
 			return true;
 		found = true;
-		if (v.is_hash && half != hash_half::natural && half != hash_half::values) [[unlikely]] {
+		if (v.is_hash() && half != hash_half::natural && half != hash_half::values) [[unlikely]] {
 			is_array = true;
 			entries(keys_of(name, v), v.elements, 0, v.elements.count);
 		} else if (v.is_array) {
@@ -6485,7 +6485,7 @@ bool expander::expand_transformed(std::string_view pbody, expand_context ctx,
 			}
 			words[0] = {};
 		} else if (listed != nullptr && (letter == 'K' || letter == 'k')) {
-			const bool hash = listed->is_hash;
+			const bool hash = listed->is_hash();
 			const array_view keys = hash ? keys_of(name, *listed) : array_view{};
 			word_list pairs{_pool, words.size() * 2 + 1};
 			for (uint32_t i = 0; i < words.size(); ++i) {
@@ -6653,7 +6653,7 @@ bool expander::expand_indices(std::string_view spec, expand_context ctx,
 	if (_params.lookup_value(spec.substr(0, n), v))
 		count = v.is_array ? v.elements.count : 1;
 	// A hash's indices are its keys (#365).
-	if (v.is_hash) [[unlikely]] {
+	if (v.is_hash()) [[unlikely]] {
 		const array_view keys = keys_of(spec.substr(0, n), v);
 		no_content = !emit_elements(keys, 0, keys.count, spec[n + 1] == '@', ctx, out);
 		return true;
