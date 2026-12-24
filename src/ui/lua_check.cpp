@@ -48,6 +48,9 @@ int lua_check_console::check(std::string_view file, tl::small_string& out) {
 	tl::buffer_pool pool{1024 * 64};
 	runtime::shell_state shell;
 	shell.mutable_opts() = _live.opts();
+	// The process's signals are the live shell's: a scratch one that installed its
+	// own left SIGTERM ignored and a user's traps dead.
+	shell.signals().set_table_only(true);
 	shell.set_interactive(true);
 	(void)shell.set_extension_builtins(_live.extension_builtins());
 	runtime::tree_walking_executor executor{pool, shell};

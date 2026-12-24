@@ -475,9 +475,51 @@ in 0.3 to 0.4 ms. After that a Tab takes 1 us for `git commit --am`, 3 us for
 `git commit --` and 8 us for the 122 options of `git log --`. A letter typed into
 the open list takes under 1 us. The binary grew by 55 KB, 27 KB of it the text.
 
-Not done: changed files for `add` and `restore` (files are listed instead, since
-the changed ones need a `git status` per completion), and aliases from git's own
-configuration.
+Not done: aliases from git's own configuration.
+
+## The files that changed (#475)
+
+`git add ` and Tab offers `.` first and then the files that changed, each with a
+word for what happened to it. `src/ui/git_changes.cpp` asks git and keeps the
+answer; `git_completion::offer_changes` decides what each subcommand takes:
+
+| Subcommand | Offered |
+|---|---|
+| `add` | `.`, changes in the working tree, new files, conflicts |
+| `restore` | `.`, changes in the working tree; with `--staged` the staged ones |
+| `checkout --` | as `restore`, without `.` |
+| `diff` | branches, tags and changes; with `--cached` the staged ones |
+| `stash push`, `commit` | changes to tracked files, staged or not |
+| `rm` | the ordinary files, and the deleted ones |
+
+A file is left out where git would refuse it or lose its contents: `restore`
+empties a file added with `-N`. What the line names already is left out too. The
+ordinary files are listed for `--source`, a commit on the line,
+`--pathspec-from-file`, `--git-dir`, outside a repository, and when the letters
+typed begin no changed name.
+
+Two runs make an answer: `git rev-parse` for where the shell stands in the
+repository, then `git status --porcelain=v2 -z`. They run aside, like the question
+for options, with optional locks, the fsmonitor, prompts and the pager off, and
+submodules' files not looked at. A clean filter in the repository's configuration
+can still run when a file's time or size has changed, as it does under fish and
+zsh.
+
+The space after `git add` or `git restore` asks, and so does the one after `--` for
+the others. Otherwise the Tab does. An answer is good for two seconds, and ends
+earlier when a command runs or the directory changes. A run is stopped after five
+seconds or 2 MiB, and that directory is not asked about again for a minute.
+
+A Tab that comes before the answer shows nothing for up to 400 ms. The
+`completion_wait` effect tells the loop which action to run again when the answer
+comes, if the line and the cursor are the same. After 400 ms the ordinary files
+open. A list that is open keeps its rows whatever git says later.
+
+Measured in release on 2026-12-24, on a loaded machine. Once the answer is there, a
+Tab takes 1 to 2 ms from the key to the row on the screen. A Tab typed together
+with the line takes 37 to 44 ms in a small repository and 105 to 141 ms in one of
+50,000 files (361 ms on the first run). A space on a line that is not git's costs
+under 0.1 us.
 
 ## Consequences
 

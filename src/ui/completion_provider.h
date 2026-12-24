@@ -34,6 +34,7 @@
 
 #include "spec/command_spec.h"
 #include "ui/shell_knowledge.h"
+#include "leshper/effect.h"
 #include "leshper/state.h"
 #include "leshtl/heap.h"
 #include "leshtl/name_table.h"
@@ -52,6 +53,8 @@ namespace lesh::ui {
 class fish_completions;
 class git_completion;
 class provider_sink;
+
+using source_patience = leshper::want_completion::patience;
 
 // Where in the command the word being completed sits (#308). Command
 // position, a parameter and a redirection target are answered by the trio and
@@ -93,6 +96,10 @@ struct provider_request {
 	const shell_knowledge* knowledge = nullptr;
 	// A pause in the typing asked (#453), and no key.
 	bool automatic = false;
+	// A list for this word is on the screen already (#461).
+	bool open = false;
+	// What to do about a program that has not answered yet (#475).
+	source_patience waits = source_patience::none;
 
 	[[nodiscard]] std::string_view word(std::size_t at) const noexcept {
 		return at < words.size() ? words[at] : std::string_view{};
@@ -166,6 +173,14 @@ public:
 	// one that does not (#464); the open popup asks again when that changes. One
 	// `head` per answer, a literal.
 	virtual void answer_changes_at(std::string_view head) { (void)head; }
+	// A program is still being asked (#475), and nothing is offered: only where
+	// `provider_request::waits` allows it. The question is put again.
+	virtual void wait() {}
+	// The files after all, where nothing that was put in matches (#475).
+	virtual void files_if_nothing() {}
+	// The candidate `label`, a literal, stands first in the list whatever its
+	// order is (#475).
+	virtual void put_first(std::string_view label) { (void)label; }
 	virtual void directories() = 0;
 	virtual void directories_in(std::string_view base) = 0;
 	virtual void commands() = 0;
@@ -258,6 +273,10 @@ public:
 	// Asks the tiers for `request`, in order. True when one answered, and
 	// `source` says which.
 	bool dispatch(const provider_request& request, provider_sink& sink, provider_source& source);
+
+	// A word begins after `words` (#475): git's own programs may start on what it
+	// takes. False, after one comparison, for any other command.
+	void word_begins(const provider_request& request);
 
 	// For the tests and the bench: how many lookups found no entry at all.
 	[[nodiscard]] std::size_t lookups() const noexcept { return _lookups; }

@@ -2351,6 +2351,10 @@ public:
 	// function its array names - needs the executor, and `cd` is a builtin
 	// that only has the state. The executor installs itself; the state only
 	// points at it.
+	// What a trap that ran during a wait for input makes of the wait. `ends`:
+	// the command is over with what it has, status 1. `leaves`: it is over with
+	// nothing done, and its status is `last_status()`.
+	enum class trap_in_wait : std::uint8_t { goes_on, ends, leaves };
 	class hook_runner {
 	public:
 		// True when the shell is leaving from inside a hook: `exit`, or errexit.
@@ -2381,6 +2385,11 @@ public:
 			(void)why;
 			return false;
 		}
+		// Runs the traps of the signals that came while a builtin waits for
+		// input (#472): see trap_in_wait. `break` and `continue` in bash are
+		// held until end_wait.
+		virtual trap_in_wait run_traps_in_wait() { return trap_in_wait::goes_on; }
+		virtual void end_wait() {}
 
 	protected:
 		~hook_runner() = default;
@@ -2404,6 +2413,13 @@ public:
 		hook_runner* const was = _hook_runner;
 		_hook_runner = runner;
 		return was;
+	}
+	[[nodiscard]] trap_in_wait run_traps_in_wait() {
+		return _hook_runner != nullptr ? _hook_runner->run_traps_in_wait() : trap_in_wait::goes_on;
+	}
+	void end_wait() {
+		if (_hook_runner != nullptr)
+			_hook_runner->end_wait();
 	}
 	// Runs the hook when it has a function or an array, one flag test when not.
 	// True when the shell is leaving from inside it, with `last_status()` the

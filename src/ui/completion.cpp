@@ -692,8 +692,9 @@ public:
 		return true;
 	}
 
-	bool ask(std::string_view buffer, std::size_t cursor, bool automatic,
-	         line_context& lines, const line_context::place& at) {
+	bool ask(const completion_query& query, std::size_t cursor, line_context& lines,
+	         const line_context::place& at) {
+		const std::string_view buffer = query.buffer;
 		const shell_completer& o = _owner;
 		_buffer = buffer;
 		_cursor = cursor;
@@ -706,35 +707,20 @@ public:
 		// owns either.
 		if (at.facts.command == syntax::no_node)
 			return false;
-		word_list* words = &o._typed_words;
-		line_context::words_before(at.tree, at.facts, *words);
-		if (words->size() == 0)
-			return false;
-		// AS IF THE ALIAS'S VALUE HAD BEEN TYPED (#456): `gc --am` asks what `git
-		// commit --am` would. Not where somebody registered a provider under the
-		// alias's own name, which is an answer to `gc` and to nothing else.
-		if (const syntax::alias_source* aliases =
-		        o._knowledge == nullptr ? nullptr : o._knowledge->aliases()) {
-			cursor_role role{};
-			if (lines.stands_for(at, *aliases, role, o._meant_words)
-			    && !o._providers->has_user((*words)[0])) {
-				if (role == cursor_role::command_name && _found.directory.empty()) {
-					// The alias ended in `;` or `|`: this word is the next command.
-					_want_commands = true;
-					_into.source = provider_source::core;
-					return true;
-				}
-				if (role != cursor_role::argument || o._meant_words.size() == 0)
+		switch (o.words_meant(lines, at,
+		                      buffer.substr(at.facts.word.offset, cursor - at.facts.word.offset))) {
+			case shell_completer::meant::nothing:
+				return false;
+			case shell_completer::meant::command:
+				// The alias ended in `;` or `|`: this word is the next command.
+				if (!_found.directory.empty())
 					return false;
-				words = &o._meant_words;
-			}
+				_want_commands = true;
+				_into.source = provider_source::core;
+				return true;
+			case shell_completer::meant::argument:
+				break;
 		}
-		// THE TREE IS NOT READ PAST THIS POINT: a provider may be Lua, and Lua may
-		// ask for a completion of its own.
-		words->push(buffer.substr(at.facts.word.offset, cursor - at.facts.word.offset));
-		o._words.clear();
-		for (std::size_t i = 0; i < words->size(); ++i)
-			o._words.push_back((*words)[i]);
 		_directory.clear();
 		unquote_into(_found.directory, _directory);
 
@@ -744,7 +730,9 @@ public:
 		request.prefix = o._words.back();
 		request.context = context_for(request.words, request.current);
 		request.knowledge = o._knowledge;
-		request.automatic = automatic;
+		request.automatic = query.automatic;
+		request.open = query.open;
+		request.waits = query.waits;
 		provider_source source = provider_source::none;
 		if (!o._providers->dispatch(request, *this, source))
 			return false;
@@ -762,6 +750,8 @@ public:
 		_want_directories = held.want_directories;
 		_want_commands = held.want_commands;
 		_changes_at = held.changes_at;
+		_files_if_nothing = held.files_if_nothing;
+		_first = held.first;
 		_subcommands = held.subcommands;
 		narrow(held.narrowed_by);
 		_into.source = held.tier;
@@ -773,9 +763,29 @@ public:
 		held.want_files = _want_files;
 		held.want_directories = _want_directories;
 		held.want_commands = _want_commands;
+		held.files_if_nothing = _files_if_nothing;
+		held.first = _first;
 		held.subcommands = _subcommands;
 		held.narrowed_by = _narrowed_by;
 		held.tier = _into.source;
+	}
+
+	[[nodiscard]] bool waiting() const noexcept { return _waiting; }
+	// Nothing the provider put in matches: true when the files may be tried, which
+	// the next `emit` does. Not remembered - a shorter word starts over.
+	bool fall_back() noexcept {
+		return _files_if_nothing && !std::exchange(_fell_back, true);
+	}
+	// `put_first`'s row to the front.
+	void put_first_row() const {
+		tl::vector<candidate>& rows = _into.candidates;
+		if (_first.empty())
+			return;
+		for (candidate& one : rows)
+			if (one.text == _first) {
+				std::rotate(rows.begin(), &one, &one + 1);
+				return;
+			}
 	}
 
 	// What the answer is ranked by (#461). A function of the user's has an order
@@ -816,8 +826,8 @@ public:
 					std::string_view{o._staged_text.data() + row.description_at, length});
 			_into.candidates.push_back(std::move(one));
 		}
-		if (_want_files || _want_directories)
-			o.gather_paths(_found.directory, pass, _into.candidates, !_want_files);
+		if (_want_files || _want_directories || _fell_back)
+			o.gather_paths(_found.directory, pass, _into.candidates, !_want_files && !_fell_back);
 		for (std::size_t i = 0; i + 1 < o._cdpath_bounds.size(); i += 2)
 			o.gather_paths(_found.directory, pass, _into.candidates, true,
 			               std::string_view{o._cdpath.data() + o._cdpath_bounds[i],
@@ -870,6 +880,9 @@ public:
 	}
 
 	void files() override { _want_files = true; }
+	void wait() override { _waiting = true; }
+	void files_if_nothing() override { _files_if_nothing = true; }
+	void put_first(std::string_view label) override { _first = label; }
 	void leave_to_key() override { _owner._left_to_key = true; }
 	void answer_depends_on_word() override { _depends_on_word = true; }
 	void answer_changes_at(std::string_view head) override { _changes_at = head; }
@@ -943,6 +956,10 @@ private:
 	bool _want_files = false;
 	bool _want_directories = false;
 	bool _want_commands = false;
+	bool _waiting = false;
+	bool _files_if_nothing = false;
+	bool _fell_back = false;
+	std::string_view _first;
 	bool _subcommands = false;
 	std::uint8_t _depth = 0;
 };
@@ -1040,7 +1057,8 @@ bool shell_completer::listings_held(const token_under_cursor& found) const {
 		return true;
 	if (_held.want_commands && !path_held())
 		return false;
-	if (_held.answered && !_held.want_files && !_held.want_directories && _cdpath_bounds.empty())
+	if (_held.answered && !_held.want_files && !_held.want_directories && !_held.files_if_nothing
+	    && _cdpath_bounds.empty())
 		return true;
 	// `narrow` moved the directory past an option's name; it is not worth
 	// working out here.
@@ -1050,7 +1068,8 @@ bool shell_completer::listings_held(const token_under_cursor& found) const {
 		tl::small_string where;
 		return !directory_to_read(found.directory, base, where) || _cache->listing_held(where);
 	};
-	if ((!_held.answered || _held.want_files || _held.want_directories) && !held({}))
+	if ((!_held.answered || _held.want_files || _held.want_directories || _held.files_if_nothing)
+	    && !held({}))
 		return false;
 	for (std::size_t i = 0; i + 1 < _cdpath_bounds.size(); i += 2)
 		if (!held(std::string_view{_cdpath.data() + _cdpath_bounds[i], _cdpath_bounds[i + 1]}))
@@ -1104,13 +1123,58 @@ completion_refilter::verdict shell_completer::refilter(const completion_query& q
 			into.rows.push_back(row);
 		}
 		// Nothing left, and no looser stage to fall back to.
-		if (!into.rows.empty() || !_held.fuzzy || typed.empty()
-		    || _held.stage == match_stage::subsequence)
+		if (!into.rows.empty()
+		    || ((!_held.fuzzy || typed.empty() || _held.stage == match_stage::subsequence)
+		        && !_held.files_if_nothing))
 			return verdict::rows;
 	}
 	// FEWER LETTERS THAN IT WAS GATHERED FOR, or the fuzzy fallback: rows that
 	// were never gathered. The sources' own copies have them.
 	return listings_held(found) ? verdict::at_once : verdict::later;
+}
+
+shell_completer::meant shell_completer::words_meant(line_context& lines,
+                                                    const line_context::place& at,
+                                                    std::string_view word) const {
+	word_list* words = &_typed_words;
+	line_context::words_before(at.tree, at.facts, *words);
+	if (words->size() == 0)
+		return meant::nothing;
+	// AS IF THE ALIAS'S VALUE HAD BEEN TYPED (#456): `gc --am` asks what `git
+	// commit --am` would. Not where somebody registered a provider under the
+	// alias's own name, which is an answer to `gc` and to nothing else.
+	if (const syntax::alias_source* aliases = _knowledge == nullptr ? nullptr : _knowledge->aliases()) {
+		cursor_role role{};
+		if (lines.stands_for(at, *aliases, role, _meant_words) && !_providers->has_user((*words)[0])) {
+			if (role == cursor_role::command_name)
+				return meant::command;
+			if (role != cursor_role::argument || _meant_words.size() == 0)
+				return meant::nothing;
+			words = &_meant_words;
+		}
+	}
+	// THE TREE IS NOT READ PAST THIS POINT: a provider may be Lua, and Lua may
+	// ask for a completion of its own.
+	words->push(word);
+	_words.clear();
+	for (std::size_t i = 0; i < words->size(); ++i)
+		_words.push_back((*words)[i]);
+	return meant::argument;
+}
+
+void shell_completer::word_begins(std::string_view line, std::size_t cursor) const {
+	if (_providers == nullptr)
+		return;
+	const line_context::place at = lines().at(line, cursor);
+	if (at.facts.role != cursor_role::argument || at.facts.command == syntax::no_node
+	    || words_meant(lines(), at, {}) != meant::argument)
+		return;
+	provider_request request;
+	request.words = std::span<const std::string_view>{_words.data(), _words.size()};
+	request.current = _words.size() - 1;
+	request.knowledge = _knowledge;
+	request.automatic = true;
+	_providers->word_begins(request);
 }
 
 void shell_completer::complete(const completion_query& query, completion_result& into) const {
@@ -1176,9 +1240,13 @@ void shell_completer::complete(const completion_query& query, completion_result&
 		if (recalled)
 			sink->recall(query.buffer, cursor);
 		answered = recalled ? _held.answered
-		                    : sink->ask(query.buffer, cursor, query.automatic, lines(), *at);
+		                    : sink->ask(query, cursor, lines(), *at);
 		if (_left_to_key)
 			return;
+		if (sink->waiting()) {
+			into.waiting = true;
+			return;
+		}
 		// `--color=al`: what is matched and replaced is `al` (#407).
 		if (answered && sink->narrowed()) {
 			into.replace_from = found.from;
@@ -1195,7 +1263,12 @@ void shell_completer::complete(const completion_query& query, completion_result&
 	const match_stage stages[] = {match_stage::prefix, match_stage::substring,
 	                              match_stage::subsequence};
 	const std::size_t passes = settings.fuzzy && !typed.empty() ? 3 : 1;
-	for (std::size_t at = 0; at < passes && into.candidates.empty(); ++at) {
+	for (std::size_t at = 0; into.candidates.empty(); ++at) {
+		if (at == passes) {
+			if (!answered || !sink->fall_back())
+				break;
+			at = 0;
+		}
 		pass.match.stage = stages[at];
 		if (answered) {
 			sink->emit(pass);
@@ -1222,6 +1295,8 @@ void shell_completer::complete(const completion_query& query, completion_result&
 	tidy(into.candidates, settings);
 	if (_usage != nullptr)
 		rank_by_use(found, answered ? &*sink : nullptr, settings.groups, into.candidates);
+	if (answered)
+		sink->put_first_row();
 
 	// WHERE EACH NAME MATCHED (#381), for the popup alone: the stage that found
 	// the set, run once more per candidate after the sort, so the spans index
@@ -1296,6 +1371,8 @@ void shell_completer::hold(const completion_query& query, const token_under_curs
 	held.depends_on_word = false;
 	held.changes_at = {};
 	held.want_files = held.want_directories = held.want_commands = held.subcommands = false;
+	held.files_if_nothing = false;
+	held.first = {};
 	held.narrowed_by = 0;
 	held.tier = provider_source::none;
 	if (sink != nullptr)

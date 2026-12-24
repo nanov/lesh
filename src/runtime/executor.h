@@ -675,7 +675,7 @@ private:
 	// `wait`, which needs the executor's record of background jobs.
 	int run_wait(char* const* argv);
 	struct background_pipeline;
-	int wait_background_pipeline(const background_pipeline& job);
+	int wait_background_pipeline(const background_pipeline& job, int& signo);
 	int run_negation(const syntax::tree& t, syntax::node_index n);
 	// $pipestatus (#421). A command records its status as a pipeline of one
 	// when the preset says it does - a bit the tree set as it was built
@@ -850,7 +850,9 @@ private:
 	}
 	// A redirection's failure status: 2 in sh, as dash has it; 1 in zsh, bash
 	// and ksh, and after a nomatch failure.
-	[[nodiscard]] int redirection_error_status() const noexcept {
+	[[nodiscard]] int redirection_error_status() noexcept {
+		if (_open_ended_by != 0) [[unlikely]]
+			return 128 + std::exchange(_open_ended_by, 0);
 		return _no_match || _state.current_emulation().shell != emulation::sh ? 1 : 2;
 	}
 	// Where an `eval`, a dot script or a prompt line contains that abort:
@@ -944,6 +946,9 @@ private:
 	bool apply_redirection(const syntax::tree& t, syntax::node_index n,
 	                       tl::arena_array<saved_fd>* restore, redirect_walk& walk);
 	bool open_onto(syntax::token_kind op, int fd, std::string_view target);
+	[[nodiscard]] int open_target(char* path, int flags);
+	[[nodiscard]] int open_unless_signalled(char* path, int flags);
+	[[nodiscard]] int open_ends_for() const;
 	// A token's text with its line continuations removed, the rewritten copy - when
 	// one is needed at all - taken from `blocks`. See the definition.
 	[[nodiscard]] std::string_view joined_text(std::string_view text,
@@ -1030,6 +1035,11 @@ private:
 	// which abandons the body; false in the child, which goes on, and when
 	// no lazy layer is open.
 	bool fork_out_of_layer(shell_state::unscoped why) override;
+	shell_state::trap_in_wait run_traps_in_wait() override;
+	[[nodiscard]] bool at_the_top() const noexcept {
+		return _function_depth == 0 && _source_depth == 0;
+	}
+	void end_wait() override;
 	// fork_out_of_layer's child half.
 	void become_layer_child(layer_entry& entry, int write_end) noexcept;
 	// A child forked inside a layer for a reason of its own (a `$( )` that
@@ -1348,6 +1358,7 @@ private:
 	}
 	// `wait`'s reap, which a trapped signal interrupts. See the definition.
 	pid_t reap_for_wait(pid_t pid, int* status, int& signo);
+	[[nodiscard]] int await_exit(pid_t pid);
 
 	// True when this shell has RECEIVED a keyboard interrupt it has not yet acted
 	// on, and acting on it means abandoning the command (#52's interactive
@@ -1947,6 +1958,17 @@ private:
 	// (#331 phase 2): put back at each layer's boundary, not at the command's.
 	// Last, so no member a command reads moves.
 	tl::vector<saved_fd> _layer_fds;
+	// Who open_target opens for: the shell itself, or a command that in other
+	// shells opens in a process of its own - in a subshell's, for a `$( )` or a
+	// pipeline. And the signal that ended an open for a command.
+	enum class opener : uint8_t { shell, command, subshell };
+	opener _opens_for = opener::shell;
+	int _open_ended_by = 0;
+	// bash's `break` or `continue` in a trap that ran during a `read` or a
+	// `select`: carried out when that is over.
+	control_flow _held_flow = control_flow::normal;
+	int _held_level = 0;
+	int _trap_returned = 0;  // the status of the last trap that ended with `return`
 };
 
 } // namespace lesh::runtime

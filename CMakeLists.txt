@@ -787,6 +787,7 @@ add_library(lesh_ui STATIC
 	src/ui/spec_cache.cpp
 	src/ui/spec_cache.h
 	src/ui/spec_completion.cpp
+	src/ui/git_changes.cpp
 	src/ui/git_completion.cpp
 	src/ui/git_options.cpp
 	src/ui/spec_completion.h
@@ -1062,6 +1063,7 @@ add_executable(lesh_tests
 	tests/unit/leshper_auto_popup_tests.cpp
 	tests/unit/ui_auto_popup_tests.cpp
 	tests/unit/ui_popup_refilter_tests.cpp
+	tests/unit/ui_git_changes_tests.cpp
 	tests/unit/ui_git_completion_tests.cpp
 	tests/unit/ui_usage_tests.cpp
 	tests/unit/leshper_hyperlink_tests.cpp

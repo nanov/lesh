@@ -117,6 +117,11 @@ void provider_registry::on_work(owe_fn owe, void* userdata) noexcept {
 	_git->on_work(owe, userdata);
 }
 
+void provider_registry::word_begins(const provider_request& request) {
+	if (request.command() == "git")
+		_git->word_begins(request);
+}
+
 bool provider_registry::idle_step() {
 	return (_fish != nullptr && _fish->store_step()) || _git->step();
 }

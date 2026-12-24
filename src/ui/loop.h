@@ -574,6 +574,10 @@ inline constexpr std::chrono::milliseconds popup_open_pause{100};
 // (#457): a `/`, a Lua function's rows. Its rows are an earlier word's until
 // then, so this one is short.
 inline constexpr std::chrono::milliseconds popup_refresh_pause{50};
+// How long a completion waits for a source that is still working (#475) before its
+// list is made without it. `git status` needs 160 ms for 50,000 files; much longer
+// than this and Tab looks as if it did nothing.
+inline constexpr std::chrono::milliseconds completion_patience{400};
 
 // What one turn did. A value rather than a log line, so a test can assert on it.
 struct turn_result {
@@ -1060,6 +1064,14 @@ public:
 	using aside_done_fn = void (*)(void* userdata, const lua::run_outcome& outcome);
 	bool run_aside(const lua::run_spec& spec, runtime::shell_state& shell, aside_done_fn done,
 	               void* userdata);
+	// The source a completion waits for is done (#475).
+	void completion_source_done() noexcept {
+		if (_completion_due.has_value())
+			_completion_due = clock::time_point::min();
+	}
+	void set_completion_patience_for_tests(std::chrono::milliseconds patience) noexcept {
+		_completion_patience = patience;
+	}
 	// --- The popup's save-under (#406) ------------------------------------
 	//
 	// INTERNAL. The constructor installs one by itself when `rex::detect_rex`
@@ -1867,6 +1879,13 @@ private:
 	std::optional<clock::time_point> _popup_due;
 	leshper::popup_pause _popup_for;
 	void fire_popup_pause(clock::time_point now, turn_result& result);
+
+	// THE COMPLETION THAT WAITS (#475): what to run again, for which line, and by
+	// when at the latest.
+	std::optional<clock::time_point> _completion_due;
+	leshper::completion_wait _completion_for;
+	std::chrono::milliseconds _completion_patience = completion_patience;
+	void fire_waiting_completion(clock::time_point now, turn_result& result);
 	[[nodiscard]] bool keys_waiting() const noexcept;
 
 	// The `watch` topic (#195; a list since #247). A slot whose `fd` is -1 is

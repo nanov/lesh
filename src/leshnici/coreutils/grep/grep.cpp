@@ -629,11 +629,7 @@ public:
 			if (std::string_view{name} == "-") {
 				one(STDIN_FILENO, name);
 			} else {
-				// A fifo's open waits for its writer, and Ctrl-C ends the wait.
-				int fd = -1;
-				while (!runtime::utility_ended() &&
-				       (fd = ::open(name, O_RDONLY | O_CLOEXEC)) < 0 && errno == EINTR) {
-				}
+				const int fd = open_input(name);
 				if (runtime::utility_ended())
 					break;
 				if (fd < 0) {
@@ -1070,7 +1066,10 @@ private:
 		if (!_regular) {
 			if (_ctx.stdout_is_terminal())
 				(void)_ctx.flush();
-			_state.cooperation().await_readable(fd);
+			// The prompt's loop does the waiting then, and a signal ends that too.
+			const runtime::interruptible_wait wait{fd};
+			if (!runtime::utility_ended())
+				_state.cooperation().await_readable(fd);
 		}
 		const ssize_t got = read_some(fd, into, size);
 		_stop = _stop || runtime::utility_ended();

@@ -285,6 +285,9 @@ struct completion_candidates {
 	// are names in, for the popup's OSC 8 links. Null for none.
 	const char* link_directory = nullptr;
 	std::size_t link_directory_size = 0;
+	// A source is not done yet and there are no candidates (#475); only for a
+	// question that `may_wait`.
+	bool waiting = false;
 	// WHICH ANSWER THIS IS (#457), never 0 from a host that can filter it again
 	// (`want_refilter`).
 	std::uint64_t serial = 0;

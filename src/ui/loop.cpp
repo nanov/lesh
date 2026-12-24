@@ -1239,6 +1239,9 @@ int event_loop::poll_timeout_ms() const noexcept {
 		if (_popup_due.has_value() && !_decoder.deadline().has_value()
 		    && (!soonest.has_value() || *_popup_due < *soonest))
 			soonest = _popup_due;
+		if (_completion_due.has_value() && !_decoder.deadline().has_value()
+		    && (!soonest.has_value() || *_completion_due < *soonest))
+			soonest = _completion_due;
 		if (_registry != nullptr && _registry->reactor_wakes != _reactor_wakes_seen)
 			return 0;
 		if (_reactor_wake_next != 0) {
@@ -1509,6 +1512,8 @@ turn_result event_loop::turn(int timeout_ms) {
 		fire_reactor_wakes(now);
 		if (_popup_due.has_value())
 			fire_popup_pause(now, result);
+		if (_completion_due.has_value())
+			fire_waiting_completion(now, result);
 	}
 	// LAST, AND IT PRODUCES NO EVENT. Everything above turns a descriptor into
 	// something the editor sees; the watch turns one into a fact about a file the
@@ -2106,6 +2111,17 @@ void event_loop::fire_popup_pause(clock::time_point now, turn_result& result) {
 		0, leshper::intern_timer_action(*_registry, "popup_open_automatically")});
 }
 
+void event_loop::fire_waiting_completion(clock::time_point now, turn_result& result) {
+	// The keys first, as for the popup's pause.
+	if (*_completion_due > now || !_events.empty() || keys_waiting())
+		return;
+	_completion_due.reset();
+	if (!(_completion_for.computed_against == _state.gen) || !(_completion_for.cursor == _state.cursor))
+		return;
+	++result.topics_drained;
+	_events.push_back(leshper::timer_fired{leshper::k_completion_waited, _completion_for.action});
+}
+
 bool event_loop::take_batch(leshper::reactor_batch& answer) {
 	// THE DROP RULE lives in `apply_batch` (N-4, ADR-0008), which is the one
 	// applier both this and the harness path go through (#144). A batch computed
@@ -2384,6 +2400,22 @@ void event_loop::carry_out(const leshper::effects& produced) {
 				_popup_due = clock::now()
 				             + (_popup_for.refresh ? popup_refresh_pause : popup_open_pause);
 				break;
+
+			case effect_index<leshper::completion_wait>: {
+				const auto& wait = *std::get_if<leshper::completion_wait>(&one);
+				const bool same = _completion_due.has_value()
+				                  && wait.computed_against == _completion_for.computed_against
+				                  && wait.cursor == _completion_for.cursor;
+				// One wait for one line, from the first who asked; and a key's list is
+				// not turned into the popup of a pause.
+				if (!same)
+					_completion_due = clock::now() + _completion_patience;
+				if (!same || !wait.automatic)
+					_completion_for = wait;
+				// Such a Tab changed nothing on the screen, and no frame starts what it owes.
+				start_idle_work();
+				break;
+			}
 
 			case effect_index<leshper::disarm_timer>: {
 				const std::uint64_t id = std::get_if<leshper::disarm_timer>(&one)->id;

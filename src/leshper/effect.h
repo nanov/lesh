@@ -200,12 +200,16 @@ struct want_completion {
 	// A list of completions is on the screen (#461): an answer for the same word
 	// keeps the order the last one had.
 	bool open = false;
+	// WHAT TO DO ABOUT A SOURCE THAT IS NOT DONE YET (#475): make the list without
+	// it, say so and be asked again, or - that second time - take what is there.
+	enum class patience : std::uint8_t { none, may_wait, waited };
+	patience waits = patience::none;
 
 	friend bool operator==(const want_completion& a, const want_completion& b) noexcept {
 		return a.computed_against == b.computed_against && a.buffer == b.buffer
 		       && a.length == b.length && a.cursor == b.cursor && a.settings == b.settings
 		       && a.popup == b.popup && a.automatic == b.automatic && a.held == b.held
-		       && a.follows == b.follows && a.open == b.open;
+		       && a.follows == b.follows && a.open == b.open && a.waits == b.waits;
 	}
 };
 
@@ -373,7 +377,25 @@ struct popup_pause {
 	}
 };
 
+// A completion found one of its sources still working (#475): the host runs
+// `action` again when the source is done or its patience ends, unless the buffer
+// or the cursor has moved on. One at a time. The event is a `timer_fired` whose
+// id is `k_completion_waited`, which no timer has.
+struct completion_wait {
+	generation computed_against;
+	position cursor;
+	std::uint32_t action = 0;  // `intern_timer_action`'s
+	bool automatic = false;    // no key asked
+
+	friend bool operator==(const completion_wait& a, const completion_wait& b) noexcept {
+		return a.computed_against == b.computed_against && a.cursor == b.cursor
+		       && a.action == b.action && a.automatic == b.automatic;
+	}
+};
+inline constexpr std::uint64_t k_completion_waited = ~std::uint64_t{0};
+
 static_assert(std::is_trivially_copyable_v<popup_pause>);
+static_assert(std::is_trivially_copyable_v<completion_wait>);
 static_assert(std::is_trivially_copyable_v<render_request>);
 static_assert(std::is_trivially_copyable_v<worker_request>);
 static_assert(std::is_trivially_copyable_v<line_accepted>);
@@ -394,7 +416,7 @@ static_assert(std::is_trivially_copyable_v<want_panel>);
 // and a callback would have to be intercepted to be observed.
 using effect = std::variant<render_request, worker_request, spawn_request, line_accepted,
                             line_cancelled, end_of_file, recursive_edit_request, arm_timer,
-                            disarm_timer, run_shell_function, popup_pause>;
+                            disarm_timer, run_shell_function, popup_pause, completion_wait>;
 
 // EIGHT INLINE, THEN THE HEAP (the reorg cleanup). This was a `std::vector`, and
 // since `step` returns it by value that was one malloc and one free per

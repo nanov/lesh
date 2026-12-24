@@ -72,23 +72,113 @@ volatile sig_atomic_t g_letting_go = 0;
 volatile sig_atomic_t g_hung_up = 0;
 volatile sig_atomic_t g_catches_hangup = 0;
 
-// utility_window: the four signals, which of them the kernel has a handler of
-// the shell's for (written by install, the one place that gives it one), whether
-// a window is open, and what the handler puts in standard output's place.
+// utility_window: the four signals, and whether a window is open.
 constexpr int kEndSignals[] = {SIGINT, SIGQUIT, SIGTERM, SIGHUP};
-unsigned g_ends_caught = 0;
 volatile sig_atomic_t g_utility_open = 0;
-volatile sig_atomic_t g_utility_dead = -1;
 
-constexpr unsigned end_bit(int signo) noexcept {
-	for (unsigned i = 0; i < std::size(kEndSignals); ++i)
-		if (kEndSignals[i] == signo)
-			return 1U << i;
-	return 0;
+constexpr uint64_t caught_bit(int signo) noexcept {
+	return signo > 0 && signo <= 64 ? uint64_t{1} << (signo - 1) : 0;
 }
+
+constexpr uint64_t end_mask() noexcept {
+	uint64_t mask = 0;
+	for (const int signo : kEndSignals)
+		mask |= caught_bit(signo);
+	return mask;
+}
+
+// The innermost interruptible_wait.
+interruptible_wait* volatile g_wait = nullptr;
 }  // namespace
 
 volatile sig_atomic_t g_utility_ended = 0;
+// Written by install, the one place that gives the kernel a handler.
+uint64_t g_caught = 0;
+#ifndef NDEBUG
+void (*g_before_blocking)() = nullptr;
+#endif
+
+bool ends_a_utility(int signo) noexcept { return (caught_bit(signo) & end_mask()) != 0; }
+
+// --- interruptible_wait (#472) ------------------------------------------------
+
+void interruptible_wait::arm(int fd, char* path) noexcept {
+	_fd = fd;
+	_path = path;
+	_first = path != nullptr ? *path : '\0';
+	_outer = g_wait;
+	_armed = true;
+	// The handler runs on this thread, so the order it sees is the compiler's.
+	std::atomic_signal_fence(std::memory_order_seq_cst);
+	g_wait = this;
+	std::atomic_signal_fence(std::memory_order_seq_cst);
+}
+
+void interruptible_wait::disarm() noexcept {
+	g_wait = _outer;
+	std::atomic_signal_fence(std::memory_order_seq_cst);
+	_armed = false;
+	if (_cut == 0)
+		return;
+	if (_path != nullptr) {
+		*_path = _first;
+	} else if (_saved >= 0) {
+		const int saved_errno = errno;
+		(void)::dup2(_saved, _fd);
+		if ((_flags & FD_CLOEXEC) != 0)
+			(void)::fcntl(_fd, F_SETFD, FD_CLOEXEC);
+		::close(_saved);
+		_saved = -1;
+		errno = saved_errno;
+	}
+}
+
+// What take_away calls is bound by dlsym at its first call (lazy_libsystem.c),
+// and a handler must not be that: each is called once, to fail, before one that
+// may use it is installed.
+static void fill_the_handlers_calls() noexcept {
+#if defined(__APPLE__)
+	const int saved = errno;
+	(void)::fcntl(-1, F_GETFD);
+	(void)::dup2(-1, -1);
+	(void)::close(::open("", O_RDONLY));
+	errno = saved;
+#endif
+}
+
+// In the handler. A second signal may arrive in the middle of it, and finds it
+// done as far as it is concerned: the first goes on before anything waits.
+void interruptible_wait::take_away() noexcept {
+	if (__atomic_exchange_n(&_cut, 1, __ATOMIC_RELAXED) != 0)
+		return;
+	if (_path != nullptr) {
+		*static_cast<char volatile*>(_path) = '\0';
+		return;
+	}
+	const int saved = ::fcntl(_fd, F_DUPFD_CLOEXEC, 10);
+	const int dead = saved < 0 ? -1 : ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+	if (dead < 0) {
+		if (saved >= 0)
+			::close(saved);
+		return;
+	}
+	_flags = ::fcntl(_fd, F_GETFD);
+	_saved = saved;
+	(void)::dup2(dead, _fd);
+	::close(dead);
+}
+
+// A utility's reads, the shell's under them not: a window's own wait is the last.
+void cut_waits(bool ends_utility) noexcept {
+	for (interruptible_wait* w = g_wait; w != nullptr; w = w->_outer) {
+		if (w->_window) {
+			if (ends_utility)
+				w->take_away();
+			break;
+		}
+		w->take_away();
+	}
+}
 
 void forget_pending_signals() noexcept {
 	g_hung_up = 0;
@@ -104,7 +194,8 @@ void forget_pending_signals() noexcept {
 	g_any_pending = 0;
 	g_pipe_owned = 0;
 	g_pipe_caught = 0;
-	g_ends_caught = 0;
+	g_caught = 0;
+	g_wait = nullptr;
 }
 
 void die_of_sigpipe() noexcept {
@@ -137,13 +228,13 @@ extern "C" void record_signal(int signo) {
 		// reads them, so nothing else can reorder it.
 		g_pending[signo] = 1;
 		g_any_pending = 1;
-		if (g_utility_open != 0 && end_bit(signo) != 0 && g_utility_ended == 0) {
+		const bool ends = g_utility_open != 0 && ends_a_utility(signo);
+		if (ends && g_utility_ended == 0)
 			g_utility_ended = signo;
-			if (g_utility_dead >= 0) {
-				const int saved = errno;
-				(void)::dup2(g_utility_dead, STDOUT_FILENO);
-				errno = saved;
-			}
+		if (g_wait != nullptr) {
+			const int saved = errno;
+			cut_waits(ends);
+			errno = saved;
 		}
 	}
 }
@@ -683,6 +774,7 @@ void signal_state::install(int signo) {
 		case disposition::ignore:         sa.sa_handler = SIG_IGN; break;
 		case disposition::handler:
 			g_handlers_of = ::getpid();
+			fill_the_handlers_calls();
 			if (signo == SIGINT) {
 #if defined(__APPLE__)
 				(void)find_sysctl();
@@ -700,8 +792,8 @@ void signal_state::install(int signo) {
 	sa.sa_flags = (_restart_off && effective == disposition::handler) || hangup ? 0 : SA_RESTART;
 	if (signo == SIGINT && effective == disposition::handler)
 		sa.sa_flags |= SA_SIGINFO;  // whose it is: see keyboard_relay
-	if (const unsigned bit = end_bit(signo); bit != 0)
-		g_ends_caught = effective == disposition::handler ? g_ends_caught | bit : g_ends_caught & ~bit;
+	g_caught = effective == disposition::handler ? g_caught | caught_bit(signo)
+	                                             : g_caught & ~caught_bit(signo);
 	sigaction(signo, &sa, nullptr);
 }
 
@@ -765,7 +857,10 @@ bool records_hangup(const struct sigaction& current) noexcept {
 
 void signal_state::set_interactive(bool v) {
 	_interactive = v;
-	set_interactive_defaults(v);
+	if (_table_only)
+		_interactive_defaults = v;
+	else
+		set_interactive_defaults(v);
 }
 
 void signal_state::drop_interactive_defaults() { set_interactive_defaults(false); }
@@ -951,6 +1046,20 @@ void signal_state::note_pending(int signo) {
 	}
 }
 
+void signal_state::defer_pending(int signo) {
+	if (signo <= 0 || signo >= kMaxSignal)
+		return;
+	// Not over one that has arrived since it was taken.
+	sig_atomic_t none = 0;
+	(void)__atomic_compare_exchange_n(&g_pending[signo], &none, 2, false, __ATOMIC_RELAXED,
+	                                  __ATOMIC_RELAXED);
+	g_any_pending = 1;
+}
+
+bool signal_state::fresh(int signo) const {
+	return signo > 0 && signo < kMaxSignal && g_pending[signo] == 1;
+}
+
 void signal_state::discard_pending(int signo) {
 	if (signo > 0 && signo < kMaxSignal)
 		g_pending[signo] = 0;
@@ -1126,21 +1235,15 @@ void signal_state::ignore_interrupts_for_async() {
 // --- utility_window (#470) ----------------------------------------------------
 
 utility_window::utility_window() noexcept
-    : _outer_open(g_utility_open), _outer_ended(g_utility_ended), _outer_dead(g_utility_dead) {
+    : _outer_open(g_utility_open), _outer_ended(g_utility_ended) {
 	g_utility_ended = 0;
-	g_utility_dead = -1;
-	if (g_ends_caught != 0) [[unlikely]] {
+	if ((g_caught & end_mask()) != 0) [[unlikely]] {
 		struct stat out {};
-		if (::fstat(STDOUT_FILENO, &out) == 0 && (S_ISFIFO(out.st_mode) || S_ISSOCK(out.st_mode))) {
-			const int dead = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
-			_stdout = dead < 0 ? -1 : ::fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 10);
-			if (_stdout >= 0)
-				g_utility_dead = ::fcntl(dead, F_DUPFD_CLOEXEC, 10);
-			if (dead >= 0)
-				::close(dead);
-		}
+		const bool may_block = ::fstat(STDOUT_FILENO, &out) == 0 && !S_ISREG(out.st_mode);
+		_stdout._window = true;
+		_stdout.arm(may_block ? STDOUT_FILENO : -1, nullptr);
 		for (unsigned i = 0; i < std::size(kEndSignals); ++i) {
-			if ((g_ends_caught >> i & 1) == 0 || ::sigaction(kEndSignals[i], nullptr, &_was[i]) != 0 ||
+			if ((g_caught & caught_bit(kEndSignals[i])) == 0 || ::sigaction(kEndSignals[i], nullptr, &_was[i]) != 0 ||
 			    (_was[i].sa_flags & SA_RESTART) == 0)
 				continue;
 			struct sigaction now = _was[i];
@@ -1160,19 +1263,11 @@ int utility_window::close() noexcept {
 	// take it away for good.
 	g_utility_open = _outer_open;
 	const int ended = static_cast<int>(g_utility_ended);
-	const int dead = static_cast<int>(g_utility_dead);
 	g_utility_ended = _outer_ended;
-	g_utility_dead = _outer_dead;
 	for (unsigned i = 0; i < std::size(kEndSignals); ++i)
 		if ((_changed >> i & 1) != 0)
 			(void)::sigaction(kEndSignals[i], &_was[i], nullptr);
-	if (dead >= 0)
-		::close(dead);
-	if (_stdout >= 0) {
-		if (ended != 0)
-			(void)::dup2(_stdout, STDOUT_FILENO);
-		::close(_stdout);
-	}
+	_stdout.finish();
 	return ended;
 }
 

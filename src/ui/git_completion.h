@@ -26,8 +26,15 @@
 //
 // NOTHING BEFORE THE FIRST COMPLETION OF GIT, not even the state below. Then a
 // subcommand is built when a line first names it.
+//
+// AND THE FILES THAT CHANGED (#475), for `add`, `restore` and the others that
+// take them: git_changes.h has where they come from, `offer_changes` which of
+// them each subcommand is offered. That question does go to git in the user's
+// own repository.
 
+#include "spec/command_spec.h"
 #include "ui/completion_provider.h"
+#include "ui/git_changes.h"
 #include "leshtl/heap.h"
 
 #include <string_view>
@@ -45,6 +52,8 @@ public:
 	~git_completion() override;
 
 	bool complete(const provider_request& request, provider_sink& sink) const override;
+	// A word begins (#475): `git add `, and what changed is asked before Tab is.
+	void word_begins(const provider_request& request);
 
 	// Fish's files, borrowed: `git.fish` when there is one.
 	void set_fish(fish_completions* fish) noexcept { _fish = fish; }
@@ -63,6 +72,12 @@ public:
 		_owe = owe;
 		_owe_userdata = userdata;
 	}
+	// Called when what changed is known, or will not be.
+	void on_changes(owe_fn ready, void* userdata) noexcept {
+		_ready = ready;
+		_ready_userdata = userdata;
+	}
+	void set_clock(git_changes::clock_fn now);
 	// Asks git one question, or writes one answer to the cache. False when there
 	// was nothing to do.
 	bool step();
@@ -71,13 +86,24 @@ public:
 
 private:
 	struct state;
+	[[nodiscard]] state& state_for(const provider_request& request) const;
+	enum class changes : std::uint8_t {
+		not_here,  // the spec answers
+		offered,
+	};
+	changes offer_changes(const provider_request& request, const spec::position& at,
+	                      provider_sink& sink) const;
 	static void answered(void* self, const lua::run_outcome& outcome);
+	static void changes_answered(void* self, const lua::run_outcome& outcome);
+	void take_changes(const lua::run_outcome* outcome);
 
 	fish_completions* _fish = nullptr;
 	run_fn _run = nullptr;
 	void* _runner = nullptr;
 	owe_fn _owe = nullptr;
 	void* _owe_userdata = nullptr;
+	owe_fn _ready = nullptr;
+	void* _ready_userdata = nullptr;
 	tl::unique<state> _state;  // made by the first completion
 };
 

@@ -3428,6 +3428,52 @@ TEST(UiPtyExecution, TailFollowOnAWatchWritesTheLineLongBeforeTheIntervalInBothM
 	}
 }
 
+// Ctrl-C ENDS `wait` AND `select` (#472), as it does in bash and dash, and for
+// `wait $!` in zsh: 130, with no trap. With one, `wait` answers 130 and the trap
+// runs. On the fiber the wait was parked on the child alone, and select's read
+// began again.
+TEST(UiPtyExecution, ControlCEndsWaitAndSelectInBothModes) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
+		std::size_t prompts = 1;
+		const auto interrupted = [&](const std::string& line, const char* running,
+		                             const std::string& answer) {
+			shell.type(line + "\r");
+			ASSERT_TRUE(shell.wait_for(running))
+				<< mode_name(execution) << ": " << line << "; saw: " << shell.seen();
+			// Again if it came before the wait: that ends the line, or runs the trap.
+			shell.type("\x03");
+			ASSERT_TRUE(shell.wait_for(kPrompt, ++prompts))
+				<< mode_name(execution) << ": Ctrl-C did not end " << line << "; saw: "
+				<< shell.seen();
+			shell.type("echo \"" + answer.substr(0, answer.find('=')) + "=$?.\"\r");
+			EXPECT_TRUE(shell.wait_for(answer))
+				<< mode_name(execution) << ": " << line << "; saw: " << shell.seen();
+			ASSERT_TRUE(shell.wait_for(kPrompt, ++prompts)) << mode_name(execution);
+		};
+		interrupted("sleep 300 & echo go-$((1 + 1)); wait $!", "go-2", "w=130.");
+		interrupted("select x in aa bb; do :; done", "?# ", "s=130.");
+		shell.type("trap 'echo tr$((1 + 1))ap' INT\r");
+		ASSERT_TRUE(shell.wait_for(kPrompt, ++prompts)) << mode_name(execution);
+		interrupted("echo go-$((1 + 2)); wait", "go-3", "t=130.");
+		EXPECT_TRUE(shell.wait_for("tr2ap")) << mode_name(execution) << "; saw: " << shell.seen();
+		// `read` runs the trap at once and goes on.
+		shell.type("echo go-$((2 + 2)); read x\r");
+		ASSERT_TRUE(shell.wait_for("go-4")) << mode_name(execution);
+		shell.type("\x03");
+		ASSERT_TRUE(shell.wait_for("tr2ap", 2)) << mode_name(execution) << "; saw: " << shell.seen();
+		shell.type("line\r");
+		ASSERT_TRUE(shell.wait_for(kPrompt, ++prompts)) << mode_name(execution);
+		shell.type("echo \"r=$?-$x.\"\r");
+		EXPECT_TRUE(shell.wait_for("r=0-line.")) << mode_name(execution) << "; saw: " << shell.seen();
+		ASSERT_TRUE(shell.wait_for(kPrompt, ++prompts)) << mode_name(execution);
+		shell.type("kill $!; exit\r");
+	}
+}
+
 // THE HOST'S SIGPIPE IGNORE IS ITS OWN. The editing loop ignores SIGPIPE for
 // itself (ui/loop.cpp), and SIG_IGN is the one disposition that survives
 // execve: every command an interactive lesh ran inherited it, where zsh and bash
@@ -4162,6 +4208,36 @@ TEST(UiPtyCompletion, GitsOptionsFromLeshAndFromGitItself) {
 		ASSERT_TRUE(shell.wait_for("bra-crossing")) << "saw: " << shell.seen();
 		shell.type("\r");
 		EXPECT_TRUE(shell.wait_for("ran<commit --zebra-crossing>")) << "saw: " << shell.seen();
+	}
+}
+
+// #475: `ga ze<Tab>` offers a file that only `git status` names. It may come
+// after the list without it, on a machine that is slow enough, so the line is
+// written again until it is there.
+TEST(UiPtyCompletion, GitAddOffersWhatGitStatusNames) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		std::filesystem::create_directory(home.path() + "/bin");
+		const std::string git = home.path() + "/bin/git";
+		std::ofstream{git} << "#!/bin/sh\ncase \"$*\" in\n"
+							  "*rev-parse*) printf 'true\\n\\n';;\n"
+							  "*status*) printf '? zebra-crossing\\0';;\n"
+							  "--no-pager*) exit 1;;\n"
+							  "*) echo \"ran<$*>\";;\nesac\n";
+		std::filesystem::permissions(git, std::filesystem::perms::owner_all);
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive());
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << "no prompt; saw: " << shell.seen();
+		shell.type("PATH=\"$HOME/bin:/usr/bin:/bin\"; alias ga='git add'\r");
+		ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << "saw: " << shell.seen();
+		bool there = false;
+		for (int i = 0; i < 20 && !there; ++i) {
+			shell.type("\x15ga ze\t");
+			there = shell.wait_for("bra-crossing", 1, std::chrono::seconds{2});
+		}
+		ASSERT_TRUE(there) << "saw: " << shell.seen();
+		shell.type("\r");
+		EXPECT_TRUE(shell.wait_for("ran<add zebra-crossing>")) << "saw: " << shell.seen();
 	}
 }
 

@@ -3,6 +3,8 @@
 // stubs - the sanitizers need dyld's binding - so the suite is release only.
 #if defined(LESH_LAZY_TABLE) && defined(__APPLE__) && defined(__aarch64__)
 
+#include "runtime/signals.h"
+
 #include <gtest/gtest.h>
 
 #include <cerrno>
@@ -104,6 +106,16 @@ TEST(LazyLibsystem, HandlersFindTheirCallsFilled) {
 	ASSERT_EQ(::sigaction(SIGPIPE, nullptr, &now), 0);
 	for (const char* name : kSigpipe)
 		EXPECT_TRUE(filled(name)) << name;
+
+	// A trap's, which takes away what a wait waits for (#472).
+	constexpr const char* kTrap[] = {"close", "dup2", "fcntl", "open"};
+	for (const char* name : kTrap)
+		empty(name);
+	lesh::runtime::signal_state signals;
+	signals.set_trap(SIGUSR1, ":");
+	for (const char* name : kTrap)
+		EXPECT_TRUE(filled(name)) << name;
+	signals.reset(SIGUSR1);
 
 	constexpr const char* kPrompt[] = {"getpgrp",   "getpid",    "raise", "sigaction",
 	                                   "tcgetpgrp", "tcsetattr", "write"};
