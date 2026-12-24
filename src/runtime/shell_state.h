@@ -32,6 +32,8 @@
 #include <string_view>
 #include <utility>
 
+struct termios;
+
 namespace lesh::runtime {
 
 // Shell state: variables, scopes, options, and $?. See issue #12.
@@ -119,28 +121,6 @@ struct extension_builtin;
 struct builtin_descriptor;
 struct disabled_tables;  // builtin_disable.cpp
 class output_sink;
-
-// What a forked child is to the shell that forked it, and the ONE thing that
-// answer decides: whether the child keeps the saved terminal fd (#158 decision 3,
-// scoped by #160). See shell_state::enter_subshell, which is the only reader.
-//
-// Two values rather than a bool because the question at each fork site is "what
-// is this child", not "should the fd be cleared" - the sites know the first and
-// would have to re-derive the second. `detached` is the DEFAULT: every fork that
-// does not claim to be a foreground job gets no terminal.
-enum class subshell_role {
-	// `&`, `$( )`, and every helper fork. No terminal: an asynchronous job taking
-	// the terminal from the line editor would be its own bug, which is #158
-	// decision 3's whole point. A `$( )` hands the terminal to nobody either - it
-	// never leaves the shell's own group, which already has it (#237).
-	detached,
-	// A `( )` the shell is WAITING ON, or a stage of a foreground pipeline. Keeps
-	// the fd, which two things then read: the handoff at the inner fork, so
-	// `(nvim .)` becomes the terminal's foreground group, and the per-process
-	// signal reset on the exec path, so every stage of `ls | less` execs with
-	// SIGTSTP at its default rather than only the one that made the handoff.
-	foreground_job,
-};
 
 // bash's one-line text of a command, for $BASH_COMMAND.
 void bash_command_text(lesh::tl::string& out, const syntax::tree& t, syntax::node_index n);
@@ -546,7 +526,8 @@ public:
 	// `$builtins`, `$parameters` (a name's type, as `(t)` says it) and
 	// `$nameddirs`. One key is looked up, never found in a listing of all.
 	enum class zsh_hash : uint8_t {
-		functions, options, commands, aliases, galiases, saliases, builtins, parameters, nameddirs, modules, sysparams, none
+		functions, options, commands, aliases, galiases, saliases, builtins, parameters, nameddirs, modules, sysparams,
+		jobstates, jobtexts, jobdirs, none
 	};
 	// One test of length and first letter on every variable read; the names and
 	// the emulation are asked out of line.
@@ -732,7 +713,7 @@ public:
 	// The subshell's own changes are made as TABLE state at entry: the traps
 	// reset as a fork's would (`reset_handlers_in_table`: no sigaction, pending
 	// signals stay the process's), no trap entry status, `in_subshell()`, and
-	// no terminal for a detached role. The executor's half - the layer-lifetime
+	// no terminal. The executor's half - the layer-lifetime
 	// descriptors `exec` saves and the boundary that contains an `exit` - is
 	// tree_walking_executor::run_in_layer.
 	//
@@ -744,7 +725,7 @@ public:
 	// the cap `enter_layer` refuses and the caller forks, the accepted fallback.
 	static constexpr uint32_t kMaxLayerDepth = 64;
 	// False at the cap, having entered nothing.
-	[[nodiscard]] bool enter_layer(subshell_role role = subshell_role::detached);
+	[[nodiscard]] bool enter_layer();
 	enum class layer_exit : uint8_t {
 		restored,
 		// The working directory could not be put back: the caller must not let
@@ -2234,59 +2215,19 @@ public:
 	// echo $?' INT` prints 2 - and it regressed the moment the entry status was
 	// added without this, because the child inherited a value that stopped applying
 	// to it. Two facts about one event, so they live in one call.
-	void enter_subshell(subshell_role role = subshell_role::detached) {
+	void enter_subshell() {
 		_signals.reset_for_subshell();
 		_trap_entry_status.reset();
 		++_subshell_forks;
 		note_context_change();
-		// A THIRD fact about the same event (#159, scoped by #160): whether this
-		// subshell manages the terminal.
-		//
-		// DETACHED CLEARS, and that is the default because it is the safe answer.
-		// The fd is what gates the handoff in `spawn`, so dropping it here is what
-		// keeps `nvim &` from taking the terminal away from the editor (a `$(nvim)`
-		// needs no handoff: it stays in the shell's foreground group, #237)
-		// - #158 decision 3 scopes the handoff to FOREGROUND jobs, and every one of
-		// those constructs reaches the same `run_simple_command` a foreground
-		// command does, one fork further down. Gating on `interactive()` instead
-		// would not do: an async child is still an interactive shell's child, and it
-		// stays one all the way to its own exec. A fork site that says nothing about
-		// its role therefore gets no terminal, and a NEW one cannot steal it from
-		// the line editor by omission.
-		//
-		// A FOREGROUND `( )` IS THE ONE EXCEPTION, and what it needs is the FD
-		// rather than the handoff. A subshell execs only its LAST command (#306): any
-		// other command inside it forks AGAIN, and only a live fd at that inner
-		// fork can make `(nvim .; :)` the terminal's foreground group. So the subshell
-		// keeps the fd and its own foreground children take the terminal the way any
-		// foreground command does, giving it back to the subshell's group after each
-		// - the subshell is a shell, and it manages the terminal for the jobs it
-		// runs exactly as its parent does.
-		//
-		// A FOREGROUND PIPELINE STAGE IS THE OTHER, for a different reason. The
-		// TERMINAL it does not need: `run_pipeline` hands it to the group leader
-		// before this call, and one handoff covers every stage because the later ones
-		// join that group. The FD it does need, because the fd is also what gates the
-		// per-process signal reset in `become_command` - and that reset is owed by
-		// every stage that execs, not just the leader. Clearing it here was the
-		// review defect in #160's first cut: stages 2..N exec'd with SIGTTOU, SIGTTIN
-		// and SIGTSTP still ignored, so `less` at the end of a pipeline could not be
-		// suspended and `sleep 30 | sleep 30` under Ctrl-Z stopped only its first
-		// stage while the shell blocked on the second.
-		//
-		// A COMPOUND stage keeps the fd too and that is now safe, where before the
-		// split it would not have been: the reset lives on the exec path, a compound
-		// stage never execs, so it keeps the SIGTTOU ignore that makes handing the
-		// terminal to a nested command and taking it back legal - exactly the
-		// property a foreground `( )` relies on.
-		//
-		// KEEPING IS NOT OBTAINING, which is what makes the exception compose: a
-		// `( )` inside `&` or inside `$( )` asks to keep an fd that is already -1,
-		// and -1 it stays.
-		if (role == subshell_role::detached)
-			_tty_fd = -1;
+		// A THIRD: A SUBSHELL HANDS THE TERMINAL TO NOBODY. The fd is what gates
+		// the handoff in `spawn`, so `nvim &` cannot take the terminal from the
+		// editor. A child that is part of a foreground job took the terminal for
+		// the job's group before this (join_job), and what it runs is in that
+		// group (#275).
+		_tty_fd = -1;
 
-		// A FOURTH FACT, AND IT IS NOT ROLE-DEPENDENT (#202, the question #199
+		// A FOURTH FACT (#202, the question #199
 		// recorded): A CHILD COOPERATES WITH NOBODY.
 		//
 		// `_cooperation` is a pointer into the PARENT's host, and `fork()` copies
@@ -2300,12 +2241,8 @@ public:
 		// terminal it does not own, and a queue whose other end is a process that
 		// will never read it.
 		//
-		// UNCONDITIONAL, unlike the fd above. The fd has one exception because a
-		// foreground `( )` genuinely manages the terminal for the jobs it runs; there
-		// is no matching exception here, because nothing a child can do makes its
-		// parent's host the right thing to talk to. The verb is the same for every
-		// role: cooperate with nobody, which is what every non-interactive shell
-		// does anyway.
+		// UNCONDITIONAL: nothing a child can do makes its parent's host the right
+		// thing to talk to.
 		//
 		// WHERE THIS IS NOT ENOUGH, written down rather than discovered later: the
 		// child of an `exec`less fork whose parent installed a host is covered
@@ -2418,6 +2355,16 @@ public:
 	// it simply never left the group that has it.
 	void set_forms_process_groups(bool v) noexcept { _forms_process_groups = v; }
 	[[nodiscard]] bool forms_process_groups() const noexcept { return _forms_process_groups; }
+	// `set -m` and `set +m` in the bash and sh presets (#275): job control on or
+	// off, in a script too. The terminal is the controlling one, and only while
+	// this shell's group has it.
+	void set_job_control(bool on) noexcept;
+
+	// The terminal modes the shell gives a command (#275), which come back when
+	// a job stops and leaves its own. Non-owning; null without a host, and
+	// `c_cflag` is 0 until the host has read them.
+	void set_shell_modes(const struct termios* modes) noexcept { _shell_modes = modes; }
+	[[nodiscard]] const struct termios* shell_modes() const noexcept { return _shell_modes; }
 
 	// Whether an external command that needs no terminal handoff may start with
 	// `posix_spawn` instead of fork and exec (#290). True unless the process was
@@ -2610,7 +2557,7 @@ public:
 	//
 	// AND A FORKED CHILD COOPERATES WITH NOBODY (#202, answering the question #199
 	// recorded here). `enter_subshell` resets this to `noop_cooperation()` for
-	// every role, beside the `_tty_fd` clear it already did for the same class of
+	// every subshell, beside the `_tty_fd` clear it already did for the same class of
 	// reason - see the argument there. So a `( )`, an `&`, a `$( )` and a pipeline
 	// stage all run their shell code cooperating with nobody, which is what a
 	// non-interactive shell does anyway.
@@ -2715,6 +2662,14 @@ public:
 	// the command is over with what it has, status 1. `leaves`: it is over with
 	// nothing done, and its status is `last_status()`.
 	enum class trap_in_wait : std::uint8_t { goes_on, ends, leaves };
+	// One job as the state's readers see it (#275).
+	struct job_row {
+		uint32_t number = 0;
+		bool stopped = false;
+		lesh::tl::string text;
+		lesh::tl::string state;  // `$jobstates`'s
+		lesh::tl::string directory;
+	};
 	enum class list_text : uint8_t { assigned, failed, no_list };
 	class hook_runner {
 	public:
@@ -2741,11 +2696,17 @@ public:
 			(void)code;
 			return true;
 		}
-		// zsh's %j (#370): background jobs that have not exited.
+		// zsh's %j (#370): jobs that have not ended.
 		[[nodiscard]] virtual std::size_t live_jobs() const { return 0; }
-		// Those jobs' process ids, appended (#308: what `kill`, `wait` and
-		// `fg` complete to). Asks the kernel as `live_jobs` does: reaps nothing.
-		virtual void background_pids(lesh::tl::vector<pid_t>& out) const { (void)out; }
+		// Those jobs (#275), for `$jobstates` and its like and for what `kill`,
+		// `fg` and `%` complete to.
+		virtual void list_jobs(lesh::tl::vector<job_row>& out) const { (void)out; }
+		// `kill %n`: the signal sent, or the complaint made. Its status.
+		virtual int signal_job(const char* spec, int signo) {
+			(void)spec;
+			(void)signo;
+			return 1;
+		}
 		// The lazy fork (#331 phase 4): see note_unscoped. True in the parent,
 		// which abandons the layer's body.
 		virtual bool fork_out_of_layer(unscoped why) {
@@ -2791,9 +2752,12 @@ public:
 	[[nodiscard]] std::size_t live_jobs() const {
 		return _hook_runner != nullptr ? _hook_runner->live_jobs() : 0;
 	}
-	void background_pids(lesh::tl::vector<pid_t>& out) const {
+	void list_jobs(lesh::tl::vector<job_row>& out) const {
 		if (_hook_runner != nullptr)
-			_hook_runner->background_pids(out);
+			_hook_runner->list_jobs(out);
+	}
+	int signal_job(const char* spec, int signo) {
+		return _hook_runner != nullptr ? _hook_runner->signal_job(spec, signo) : 1;
 	}
 	// %h's number (#370): the event the next line will be, as the session
 	// counts them. Zero in a script, as zsh's is.
@@ -3539,6 +3503,7 @@ private:
 	directory_console* _directory_console = nullptr;
 	// Non-owning; see set_lua_console.
 	lua_console* _lua_console = nullptr;
+	const struct termios* _shell_modes = nullptr;
 	command_hash _commands;
 	command_hash _lane_commands;  // see lane_command
 	std::uint64_t _lane_generation = 0;

@@ -5916,7 +5916,7 @@ uint32_t shell_state::binding_level(std::string_view name) const noexcept {
 
 // --- the layer (#331 phase 2) -------------------------------------------------
 
-bool shell_state::enter_layer(subshell_role role) {
+bool shell_state::enter_layer() {
 	if (_layers.size() >= kMaxLayerDepth)
 		return false;
 	note_context_change();
@@ -5959,8 +5959,7 @@ bool shell_state::enter_layer(subshell_role role) {
 	}
 	_trap_entry_status.reset();
 	_in_subshell = true;
-	if (role == subshell_role::detached)
-		_tty_fd = -1;
+	_tty_fd = -1;
 	return true;
 }
 

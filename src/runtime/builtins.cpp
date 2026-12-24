@@ -2499,6 +2499,17 @@ builtin_result builtin_set(shell_state& state, char** argv) {
 	    argv[2] != nullptr) [[unlikely]]
 		return set_array_operand(state, argv);
 
+	// `-m` and `+m` take effect once the words are read (#275). In the zsh and
+	// lesh presets a script has no job control to turn on (ADR-0015).
+	const struct monitor_change : unwind_canary::guard {
+		shell_state& state;
+		const bool was;
+		~monitor_change() {
+			if (const bool now = state.opts().monitor; now != was && !state.like_zsh()) [[unlikely]]
+				state.set_job_control(now);
+		}
+	} monitor{{}, state, state.opts().monitor};
+
 	// The scan IS the option state, seeded from it. A word that is refused half way
 	// therefore leaves the letters it had already applied applied - `set -x -Z`
 	// turns on xtrace and then reports - which is what the loop this replaces did,
@@ -3105,7 +3116,7 @@ int zsh_signal_named(const char* text) {
 // zsh's `kill`: `-n N`, any signal name in any case, `-l` over every operand -
 // a number, an exit status or a wait status to its name, a name to its number -
 // and one more in the status for every operand that failed.
-[[gnu::cold]] builtin_result zsh_kill(char** argv) {
+[[gnu::cold]] builtin_result zsh_kill(shell_state& state, char** argv) {
 	const auto unknown = [](const char* name, bool hint) -> builtin_result {
 		report_zsh("kill", "unknown signal: SIG%s", name);
 		if (hint)
@@ -3197,7 +3208,9 @@ int zsh_signal_named(const char* text) {
 	int failed = 0;
 	for (; argv[i] != nullptr; ++i) {
 		pid_t pid = 0;
-		if (!read_pid_operand(argv[i], pid)) {
+		if (argv[i][0] == '%') {
+			failed += state.signal_job(argv[i], signo) != 0 ? 1 : 0;
+		} else if (!read_pid_operand(argv[i], pid)) {
 			report_zsh("kill", "illegal pid: %s", argv[i]);
 			++failed;
 		} else if (::kill(pid, signo) != 0) {
@@ -3265,7 +3278,7 @@ int bash_signal(const char* text) {
 
 // bash's `kill`: `-n N` and `-L` too, a signal name in any case, and success
 // when one process at least was signalled.
-[[gnu::cold]] builtin_result bash_kill(char** argv) {
+[[gnu::cold]] builtin_result bash_kill(shell_state& state, char** argv) {
 	const auto usage = []() -> builtin_result {
 		std::fputs("kill: usage: kill [-s sigspec | -n signum | -sigspec] pid | jobspec ... "
 		           "or kill -l [sigspec]\n",
@@ -3314,9 +3327,10 @@ int bash_signal(const char* text) {
 	bool sent = false;
 	for (; *word != nullptr; ++word) {
 		pid_t pid = 0;
-		if (!read_pid_operand(*word, pid))
-			report(**word == '%' ? "kill: %s: no such job" : "kill: `%s': not a pid or valid job spec",
-			       *word);
+		if (**word == '%')
+			sent = state.signal_job(*word, signo) == 0 || sent;
+		else if (!read_pid_operand(*word, pid))
+			report("kill: `%s': not a pid or valid job spec", *word);
 		else if (::kill(pid, signo) != 0)
 			report("kill: (%d) - %s", static_cast<int>(pid), std::strerror(errno));
 		else
@@ -3329,9 +3343,9 @@ int bash_signal(const char* text) {
 
 builtin_result builtin_kill(shell_state& state, char** argv) {
 	if (state.like_zsh())
-		return zsh_kill(argv);
+		return zsh_kill(state, argv);
 	if (state.current_emulation().shell == emulation::bash)
-		return bash_kill(argv);
+		return bash_kill(state, argv);
 	const char* signal_operand = nullptr;
 	bool list = false;
 	// POSIX XCU 1.4: `--` ends the options. `first_operand` cannot serve here - it
@@ -3398,6 +3412,11 @@ builtin_result builtin_kill(shell_state& state, char** argv) {
 
 	int status = 0;
 	for (; argv[i] != nullptr; ++i) {
+		if (argv[i][0] == '%') {
+			if (const int failed = state.signal_job(argv[i], signo); failed != 0)
+				status = failed;
+			continue;
+		}
 		pid_t pid = 0;
 		if (!read_pid_operand(argv[i], pid)) {
 			report("kill: %s: not a process id", argv[i]);
@@ -6510,6 +6529,9 @@ constexpr executor_builtin executor_builtin_named(std::string_view name) noexcep
 	if (name == "wait") return executor_builtin::wait;
 	if (name == "mapfile" || name == "readarray") return executor_builtin::mapfile;
 	if (name == "disown") return executor_builtin::disown;
+	if (name == "jobs") return executor_builtin::jobs;
+	if (name == "fg") return executor_builtin::fg;
+	if (name == "bg") return executor_builtin::bg;
 	if (name == "fc") return executor_builtin::fc;
 	if (name == "emulate") return executor_builtin::emulate;
 	if (name == "autoload") return executor_builtin::autoload;

@@ -3053,6 +3053,12 @@ int expander::glob_zsh(std::string_view pattern, std::string_view field,
 	if (!ignore.empty())
 		drop_ignored(ignore, dialect, mark, globbed);
 	if (globbed.size() == mark) {
+		// `fg %?text`: zsh's job reference is no pattern (#275).
+		if (_options.on(zsh_opt::opt::nomatch) && field.starts_with("%?") &&
+		    !is_pattern(field.substr(2))) {
+			globbed.push(field);
+			return 0;
+		}
 		if (_options.on(zsh_opt::opt::badpattern) && glob_pattern_bad(walked, dialect)) {
 			report_zsh({}, "bad pattern: %.*s", static_cast<int>(field.size()), field.data());
 			_zsh_error = true;

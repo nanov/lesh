@@ -200,7 +200,16 @@ constexpr struct { std::string_view name; zsh_hash what; } kHashes[] = {
 	{"galiases", zsh_hash::galiases}, {"saliases", zsh_hash::saliases}, {"builtins", zsh_hash::builtins},
 	{"parameters", zsh_hash::parameters}, {"nameddirs", zsh_hash::nameddirs},
 	{"modules", zsh_hash::modules}, {"sysparams", zsh_hash::sysparams},
+	{"jobstates", zsh_hash::jobstates}, {"jobtexts", zsh_hash::jobtexts},
+	{"jobdirs", zsh_hash::jobdirs},
 };
+
+// `$jobstates`, `$jobtexts` and `$jobdirs` (#275), keyed by job number.
+[[nodiscard]] std::string_view job_value(const shell_state::job_row& row, zsh_hash which) noexcept {
+	return which == zsh_hash::jobstates  ? row.state.view()
+	       : which == zsh_hash::jobtexts ? row.text.view()
+	                                     : row.directory.view();
+}
 
 // The longest `(t)` text: every attribute at once.
 constexpr size_t kTypeRoom = 160;
@@ -283,6 +292,19 @@ bool shell_state::lookup_table_key(zsh_hash which, std::string_view key,
 			                                                : _process_sub_pid});
 			out = _table_value.view();
 			return true;
+		case zsh_hash::jobstates:
+		case zsh_hash::jobtexts:
+		case zsh_hash::jobdirs: {
+			tl::vector<job_row> rows;
+			list_jobs(rows);
+			for (const job_row& row : rows)
+				if (tl::decimal{row.number}.view() == key) {
+					_table_value.assign(job_value(row, which));
+					out = _table_value.view();
+					return true;
+				}
+			return false;
+		}
 		case zsh_hash::functions:
 		case zsh_hash::options:
 		case zsh_hash::none: break;
@@ -428,6 +450,15 @@ const shell_state::function_listing& shell_state::computed_listing(std::string_v
 				if (std::string_view value; lookup_table_key(which, key, value))
 					add(key, value);
 			break;
+		case zsh_hash::jobstates:
+		case zsh_hash::jobtexts:
+		case zsh_hash::jobdirs: {
+			tl::vector<job_row> rows;
+			list_jobs(rows);
+			for (const job_row& row : rows)
+				add(tl::decimal{row.number}, job_value(row, which));
+			break;
+		}
 		default: break;
 	}
 	return l;

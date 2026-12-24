@@ -190,47 +190,6 @@ int status_from_wait(int wait_status) noexcept {
 	return 0;
 }
 
-// The same question one answer wider, for a FOREGROUND job: exited, killed, or
-// STOPPED (#161, and #98 decision 4 which specified it).
-//
-// THE ONE PLACE THE THIRD ANSWER LIVES, and it is one rather than three on
-// purpose. Three foreground waits reach it - a simple command, a `( )` subshell,
-// and each member of a pipeline - and they read their status through here so
-// that the seam job control eventually slots into is a single function rather
-// than three copies to find and keep in step. #98 draws that line by name: the
-// plumbing (process groups, the terminal handoff, `WUNTRACED` reaping) lands and
-// the UI (`fg`, `bg`, `jobs`) stays out, and this is where the UI would attach.
-//
-// 128 + WSTOPSIG, NOT 128 + SIGTSTP, AND THAT IS A DELIBERATE GENERALIZATION OF
-// THE SPEC. #98 decision 4 says "128+SIGTSTP" because Ctrl-Z is the case it was
-// written for, but SIGTSTP is not the only signal that stops a child: SIGSTOP
-// (which cannot be caught or ignored), SIGTTIN and SIGTTOU all do, and after
-// #159 a foreground child carries the default disposition for every one of them.
-// Answering 128+SIGTSTP for a child stopped by SIGSTOP would be a lie the user
-// can check - `kill -l $?` names the signal - so the child's own stopping signal
-// is reported. This is exactly the generalization `status_from_wait` above
-// already makes for a KILLED child, where POSIX says 128+the signal rather than
-// 128+SIGINT, and it is what every shell with job control answers.
-//
-// The wait status of a stop is safe to keep carrying afterwards:
-// `note_interrupt_after_handoff` reads it through WIFSIGNALED, which is false
-// for a stop, so a stopped child cannot synthesize an interrupt.
-int foreground_status(pid_t pid, int wait_status) {
-	if (!WIFSTOPPED(wait_status))
-		return status_from_wait(wait_status);
-	// #98 decision 4's wording, kept verbatim, and the parenthesis is the load
-	// bearing half: it is the shell saying why nothing more will come back for
-	// this pid on its own. There is no job table to name the process by - that is
-	// the half of job control deliberately left out - so the PID is the handle,
-	// which is why the pid is in the text and not just in the shell's head.
-	// `kill -CONT` of it is the way out, for the determined.
-	//
-	// Through `report` and not a `fprintf` of its own: this is a shell diagnostic
-	// like every other, and it carries the same position prefix they do.
-	report("stopped: pid %d (job control not implemented)", static_cast<int>(pid));
-	return 128 + WSTOPSIG(wait_status);
-}
-
 // Whether a command's prefix assignments (`NAME=value`, already expanded) set
 // PATH, which is what keeps such a command out of the hash table (#254).
 bool assigns_path(const tl::arena_array<std::string_view>& assignments) noexcept {
@@ -2341,8 +2300,7 @@ int tree_walking_executor::run_redirections_only(const tree& t, node_index n) {
 	// NO WUNTRACED, deliberately (#161). This helper child is not a job: it opens
 	// the redirections, writes one struct back and `_exit`s without ever running a
 	// command or reaching an exec, so nothing the user typed is in it to stop and
-	// there is no pid they could have named. Reaping a stop here would report a
-	// "stopped: pid N" the shell then had no way to explain.
+	// there is no job they could have named.
 	(void)reap(pid, 0, &wait_status);
 	const int status = status_from_wait(wait_status);
 	if (status != 0)
@@ -2493,20 +2451,22 @@ void tree_walking_executor::restore_fd_entries(std::span<const saved_fd> saved) 
 
 // --- the layer's executor half (#331 phase 2) --------------------------------
 
-int tree_walking_executor::run_in_layer(std::string_view source, subshell_role role) {
+int tree_walking_executor::run_in_layer(std::string_view source) {
 	layer_entry entry;
-	if (!enter_layer(entry, role))
+	if (!enter_layer(entry))
 		return kLayerRefused;
 	const int status = run_source(source);
 	return leave_layer(entry, status);
 }
 
-bool tree_walking_executor::enter_layer(layer_entry& entry, subshell_role role) {
-	if (!_state.enter_layer(role))
+bool tree_walking_executor::enter_layer(layer_entry& entry) {
+	if (!_state.enter_layer())
 		return false;
 	entry.fds = _layer_fds.size();
-	entry.background = _background.size();
-	entry.pipelines = _background_pipelines.size();
+	// The body has no jobs yet: `wait` waits for its own, `jobs` lists these.
+	entry.outer_jobs = _outer_jobs;
+	if ((entry.jobs = _jobs.release()) != nullptr) [[unlikely]]
+		_outer_jobs = entry.jobs;
 	entry.variable_fds = _variable_fds;
 	entry.input_ended = _input_ended;
 	entry.expansion_error = _expansion_error;
@@ -2579,10 +2539,14 @@ int tree_walking_executor::leave_layer(const layer_entry& entry, int status) {
 	_variable_fds = entry.variable_fds;
 	// A job started inside is the layer's, as it would be a child's: the
 	// parent's `wait` does not see it, and it is reaped as a disowned one is.
-	for (size_t i = entry.background; i < _background.size(); ++i)
-		_disowned.push_back(_background[i]);
-	_background.resize(entry.background);
-	_background_pipelines.resize(entry.pipelines);
+	if (_jobs != nullptr) [[unlikely]] {
+		for (const tl::unique<job>& one : _jobs->all())
+			for (const job_process& p : one->processes)
+				if (p.now != job_phase::ended)
+					_disowned.push_back(p.pid);
+	}
+	_jobs.reset(entry.jobs);
+	_outer_jobs = entry.outer_jobs;
 	_state.restore_statuses(entry.statuses);
 	if (_state.leave_layer() == shell_state::layer_exit::cwd_lost) [[unlikely]] {
 		// ksh93u+m's rule (NEWS L3747): a shell that cannot get back to its
@@ -2944,24 +2908,11 @@ shell_state::list_text tree_walking_executor::assign_list_text(std::string_view 
 	return ok && !_expansion_error ? list_text::assigned : list_text::failed;
 }
 
-bool still_running(pid_t pid) noexcept {
+bool still_running(pid_t pid, int until) noexcept {
 	// WNOWAIT, so asking reaps nothing: `wait` still gets the status.
 	siginfo_t info{};
-	return ::waitid(P_PID, static_cast<id_t>(pid), &info, WEXITED | WNOHANG | WNOWAIT) == 0 &&
+	return ::waitid(P_PID, static_cast<id_t>(pid), &info, until | WNOHANG | WNOWAIT) == 0 &&
 	       info.si_pid == 0;
-}
-
-std::size_t tree_walking_executor::live_jobs() const {
-	std::size_t live = 0;
-	for (const pid_t pid : _background)
-		live += still_running(pid) ? 1 : 0;
-	return live;
-}
-
-void tree_walking_executor::background_pids(tl::vector<pid_t>& out) const {
-	for (const pid_t pid : _background)
-		if (still_running(pid))
-			out.push_back(pid);
 }
 
 bool tree_walking_executor::run_hook(shell_state::hook_function which,
@@ -3403,6 +3354,7 @@ int tree_walking_executor::run_input(std::string_view source, bool echo_when_ver
 		// after this tree, so its last command is the shell's last.
 		if (_input_is_the_shell && only_comments_left(source, at)) [[unlikely]]
 			claim_last_command(parsed, parsed.root(), /*shells_own=*/true);
+		_line_tree = &parsed;
 		status = run_parsed(parsed);
 		// zsh's EXIT trap reads the line the shell ended on, and nothing knows it
 		// once this tree is gone. run_exit_trap's pin takes it over.
@@ -3462,6 +3414,9 @@ int tree_walking_executor::run_input(std::string_view source, bool echo_when_ver
 				break;
 		}
 	}
+	_line_tree = nullptr;
+	if (_holds_rest) [[unlikely]]
+		leave_rest(status);
 	if (_prompts_on_pipe && !_exit_requested) [[unlikely]]
 		std::fputs("exit\n", stderr);
 	// And the last command's tree goes too, or an interactive session - one call
@@ -6593,6 +6548,11 @@ int tree_walking_executor::run_async(const tree& t, node_index n) {
 	if (!_disowned.empty()) [[unlikely]]
 		reap_disowned();
 	const bool disown = t[n].aux != 0;  // kAsyncDisown
+	// `%1 &` is `bg %1`.
+	if (t.text_of(t[t.child_of(t[n], 0)]).starts_with('%') &&
+	    _state.current_emulation().shell != emulation::sh) [[unlikely]]
+		if (const int status = background_by_name(t, t.child_of(t[n], 0)); status >= 0)
+			return status;
 	// bash's DEBUG trap for `cmd &` runs here, in the parent (#428).
 	if ((_state.signals().debug_trap() & signal_state::kDebugNode) != 0 &&
 	    t[t.child_of(t[n], 0)].kind != node_kind::pipeline) [[unlikely]] {
@@ -6600,9 +6560,9 @@ int tree_walking_executor::run_async(const tree& t, node_index n) {
 			return _state.last_status();
 	}
 	if (t[t.child_of(t[n], 0)].kind == node_kind::pipeline) {
+		_disowns_job = disown;
 		const int status = run_pipeline(t, t.child_of(t[n], 0), /*background=*/true);
-		if (disown) [[unlikely]]
-			disown_last_job(0, /*pipeline=*/true);
+		_disowns_job = false;
 		return status;
 	}
 
@@ -6613,16 +6573,18 @@ int tree_walking_executor::run_async(const tree& t, node_index n) {
 		return 1;
 	}
 	if (pid == 0) {
-		place_in_group(0, 0);
-		_state.enter_subshell();
 		// POSIX XCU 2.11: with job control disabled, an asynchronous command has
-		// SIGINT and SIGQUIT ignored. lesh has no job control (ADR-0001 puts it in
-		// the User Portability option), so this is the ordinary case rather than the
-		// exception - and SIG_IGN survives exec, which is what carries the rule into
-		// a background job that replaces itself.
-		if (!_state.opts().monitor)
+		// SIGINT and SIGQUIT ignored, and reads /dev/null. SIG_IGN survives exec,
+		// which carries the rule into a job that replaces itself. Under job
+		// control the job is out of the keyboard's reach in its own group, and one
+		// that reads the terminal stops until `fg` (#275).
+		const bool controlled = _state.forms_process_groups();
+		join_job(0, /*foreground=*/false, 0);
+		_state.enter_subshell();
+		if (!controlled) {
 			_state.signals().ignore_interrupts_for_async();
-		stdin_from_dev_null();
+			stdin_from_dev_null();
+		}
 		_exit_trap_ran = false;
 		claim_last_command(t, t.child_of(t[n], 0));
 		if (is_plain_subshell(t, t.child_of(t[n], 0)))
@@ -6638,9 +6600,9 @@ int tree_walking_executor::run_async(const tree& t, node_index n) {
 	place_in_group(pid, pid);
 	// Remembered so `wait` can reap it, and so it is not left as a zombie.
 	if (disown) [[unlikely]]
-		disown_last_job(pid, /*pipeline=*/false);
+		_disowned.push_back(pid);
 	else
-		_background.push_back(pid);
+		start_job(t, t.child_of(t[n], 0), {&pid, 1});
 	// `!` is not a NAME, so nothing can have made it readonly and the refusal path
 	// is unreachable here.
 	std::ignore = _state.set("!", tl::decimal(pid));
@@ -6669,7 +6631,7 @@ int tree_walking_executor::run_subshell(const tree& t, node_index n) {
 	if (_capture_layers != 0 || lazy_layer()) [[unlikely]]
 		return run_subshell_in_layer(t, n);
 	if (may_replace_child(t, n)) {
-		_state.enter_subshell(subshell_role::foreground_job);
+		_state.enter_subshell();
 		_exit_trap_ran = false;
 		int status = 0;
 		if (t[n].children_count > 0) {
@@ -6695,6 +6657,7 @@ int tree_walking_executor::run_subshell_forked(const tree& t, node_index n) {
 	// A separate execution environment whose changes do not escape. Forking gives
 	// that for free: the child mutates its own copy of shell state.
 	std::fflush(nullptr);
+	refresh_jobs();
 	keyboard_relay relay;
 	if (hands_over_terminal())
 		relay.begin(_state.signals(), _state.tty_fd());
@@ -6705,35 +6668,17 @@ int tree_walking_executor::run_subshell_forked(const tree& t, node_index n) {
 		return 1;
 	}
 	if (pid == 0) {
-		place_in_group(0, 0);
+		// ONE JOB, whatever it runs (#275): the group and the terminal are the
+		// subshell's, for `(read x)` as for `(nvim .; :)`, and Ctrl-Z stops all
+		// of it. Before enter_subshell, which drops the terminal.
+		join_job(0, /*foreground=*/true, shell);
 		// POSIX: a subshell resets traps to default, except those set to ignore.
-		//
-		// `foreground_job` IS #160's SCOPE DECISION FOR `( )`, and it is the one
-		// fork site in the file that claims it: this is a job the shell is waiting
-		// on with nothing between them, so the saved tty fd survives here where
-		// `&`, `$( )` and a pipeline stage all clear it. What survives is the fd and
-		// not a handoff - a command inside a subshell that is not its last forks
-		// AGAIN, so only a live fd at that inner fork can make `(nvim .; :)` the
-		// terminal's foreground group (the last one execs in place since #306).
-		// See shell_state::enter_subshell for why a pipeline stage is different.
-		_state.enter_subshell(subshell_role::foreground_job);
-		// And then the subshell takes the terminal for its OWN group, so that work
-		// it does IN PROCESS - `(read x)`, a builtin, a function - reads the
-		// terminal as a foreground process rather than meeting EIO on it. Measured:
-		// `(read v; echo $v)` returns nothing without this line and reads the user's
-		// typing with it.
-		//
-		// THE SAME ENTRY POINT A COMMAND'S FORK USES, which it can be only because
-		// the signal reset no longer lives inside it. While `take_terminal_in_child`
-		// still carried the reset, a subshell could not call it: this process stays a
-		// shell, and it calls `reclaim_terminal` after every foreground command it
-		// runs - from a group that is NOT the foreground one by then, because the
-		// command it just waited for took the terminal. With SIGTTOU at its default
-		// that reclaim STOPS the subshell, and the parent's WUNTRACED wait would
-		// report a stop nothing is ever going to continue. The reset now runs on the
-		// exec path in `become_command`, which a subshell never reaches, so the
-		// hazard is gone and the special case with it.
-		take_terminal_in_child(_state.tty_fd(), shell);
+		_state.enter_subshell();
+		// bash's and dash's `( jobs )` has none to list.
+		if (!_state.like_zsh()) {
+			(void)own_jobs();
+			_outer_jobs = nullptr;
+		}
 		// The subshell gets its own EXIT trap, and the flag must be cleared for it:
 		// a subshell forked from INSIDE the parent's EXIT trap inherits a raised
 		// flag and would skip its own. `trap '(trap "echo x" EXIT)' EXIT` is exactly
@@ -6754,32 +6699,23 @@ int tree_walking_executor::run_subshell_forked(const tree& t, node_index n) {
 	relay.to(pid);
 	pass_missed_interrupt(&pid, 1);
 	int wait_status = 0;
-	// A `( )` IS A FOREGROUND JOB, so it reaps like one (#158 decision 5, which
-	// names "the foreground subshell waits" beside the simple command and the
-	// pipeline). One process, waited on by a shell with nothing else to do, and a
-	// stop here would hang the shell exactly as it did at the simple-command wait -
-	// which Ctrl-Z can now reach, because #160 gave this fork the terminal the way
-	// #159 gave it to a simple command.
-	(void)reap(pid, WUNTRACED, &wait_status);
+	// A `( )` is a foreground job, so it reaps like one (#158 decision 5):
+	// Ctrl-Z ends this wait.
+	(void)reap(pid, foreground_flags(), &wait_status);
 	relay.end();
 	// The same two debts the simple-command and pipeline waits pay, in the same
 	// order (#158 decisions 2 and 3, #160). `(nvim .); read x` needs the first for
 	// the reason `nvim .; read x` does, and the second is what keeps `(sleep 5);
 	// echo after` from printing `after` after a Ctrl-C.
 	//
-	// The subshell reaches this note ALREADY KILLED BY SIGINT rather than exited
-	// 130, and that is not an accident of timing - it is what
-	// `note_interrupt_after_handoff` arranges one level down. The subshell's own
-	// foreground wait synthesizes the interrupt it was excluded from, finds no
-	// disposition in a subshell that will act on the flag, and takes SIGINT's
-	// actual default action; so the wait status here says WIFSIGNALED and this
-	// note fires, exactly as it would have if the terminal had never moved.
+	// The keyboard's SIGINT reached the subshell with its command, and it died
+	// of it: this note fires as it does for a command.
 	reclaim_terminal();
 	note_interrupt_after_handoff(wait_status);
 	// A subshell is a command in its own right: `set -e; (false && echo a)` exits
 	// even though the same list would not inside a brace group.
 	_status_tested = false;
-	return foreground_status(pid, wait_status);
+	return foreground_result(t, n, pid, wait_status);
 }
 
 namespace {
@@ -9724,6 +9660,7 @@ bool tree_walking_executor::search_path_for(std::string_view name, bool standard
 	if (lazy_layer() && which != executor_builtin::exec && which != executor_builtin::eval &&
 	    which != executor_builtin::dot && which != executor_builtin::functions &&
 	    which != executor_builtin::emulate && which != executor_builtin::mapfile &&
+	    which != executor_builtin::jobs &&
 	    !(which == executor_builtin::command &&
 	      (_state.captured_output() == nullptr || _state.like_zsh())) &&
 	    fork_out_of_layer(shell_state::unscoped::output))
@@ -9880,6 +9817,10 @@ bool tree_walking_executor::search_path_for(std::string_view name, bool standard
 			this);
 	} else if (which == executor_builtin::disown) {
 		status = run_disown(argv.data());
+	} else if (which == executor_builtin::jobs) {
+		status = run_jobs(argv.data());
+	} else if (which == executor_builtin::fg || which == executor_builtin::bg) {
+		status = run_fg_bg(argv.data(), which == executor_builtin::bg);
 	} else if (which == executor_builtin::autoload) {
 		status = run_autoload(argv.data());
 	} else if (which == executor_builtin::functions) {
@@ -9930,119 +9871,127 @@ int tree_walking_executor::run_wait(char* const* argv) {
 		// status is ZERO - not the last child's. Reporting the last one made
 		// `false & wait` fail, and under `set -e` that would exit the shell.
 		//
-		// NO WUNTRACED IN EITHER FORM OF `wait`, and that is POSIX rather than
-		// caution (#161). XCU `wait` waits for TERMINATION; a stopped background job
-		// has not terminated, and returning at its stop would both report a status
-		// for a process that has not got one yet and drop the pid from
-		// `_background`, so it could never be waited for again. `&` children are
-		// also the one child set that never receives the terminal (#158 decision 3),
-		// so nothing here can be the stop-and-return-to-a-prompt case #161 is about.
-		for (size_t k = 0; k < _background.size(); ++k) {
-			int wait_status = 0;
-			int signo = 0;
-			if (reap_for_wait(_background[k], &wait_status, signo) == 0 && signo != 0) {
-				// The children already reaped are gone; the rest stay waitable.
-				_background.erase(_background.begin(), _background.begin() + static_cast<ptrdiff_t>(k));
-				return 128 + signo;
+		// FOR THE END, not for a stop (#161): XCU `wait` waits for termination.
+		job_table* const table = own_jobs();
+		// Under job control one that has stopped is not waited for, and bash
+		// says so.
+		const bool controlled = _state.forms_process_groups();
+		const bool bash = _state.current_emulation().shell == emulation::bash;
+		if (table != nullptr && controlled)
+			poll_jobs(table);
+		for (size_t i = 0; table != nullptr && i < table->size();) {
+			job& one = *table->all()[i];
+			if (controlled && one.phase() == job_phase::stopped) {
+				if (bash)
+					report("wait: warning: job %u[%d] stopped", one.number,
+					       static_cast<int>(one.processes[0].pid));
+				++i;
+				continue;
 			}
+			int signo = 0;
+			const uint32_t number = one.number;
+			(void)wait_for_job(*table, one, signo, /*by_pid=*/false);
 			if (hung_up()) [[unlikely]]
 				return 128 + SIGHUP;  // the jobs are told on the way out
+			if (signo != 0)
+				return 128 + signo;  // the rest stay waitable
+			if (table->numbered(number) != nullptr)
+				++i;  // it has stopped
 		}
-		_background.clear();
-		_background_pipelines.clear();
+		if (table != nullptr && bash)
+			table->forget_ended();
 		return 0;
 	}
 	// With operands the status is the LAST operand's, and a child killed by a
 	// signal reports 128 + the signal number.
 	int status = 0;
 	for (size_t i = first; argv[i] != nullptr; ++i) {
-		// THE WRONG-SYSCALL HALF OF #45, VERBATIM, IN THE PATH THAT TICKET DID NOT
-		// FIX. std::atoi answers 0 for `notanumber`, for `--` and for `%1`, and
-		// waitpid(0, ...) waits for ANY CHILD IN THE PROCESS GROUP - so
-		// `wait notanumber` reaped a job the script never named and reported its
-		// status as though it had. #45 found exactly this in `kill`, where atoi's 0
-		// became kill(0, sig) and signalled the whole group; it fixed the pid path in
-		// `kill` and left the identical one here.
-		//
-		// Refused before the call, as `kill` refuses it, at dash's status 2. A pid is
-		// not clamped for the same reason a signal number is not: every value a
-		// clamp could land on names a REAL PROCESS, and waiting on the wrong one is
-		// the defect rather than the diagnosis.
-		const numeric_result parsed = parse_integer(argv[i], numeric_site::wait_pid_operand);
-		if (parsed.status != numeric_parse::ok) {
-			if (_state.like_zsh()) {
-				report_zsh("wait", argv[i][0] == '%' ? "%s: no such job" : "job not found: %s", argv[i]);
-				return 127;
-			}
-			if (_state.current_emulation().shell == emulation::bash) {
-				report(argv[i][0] == '%' ? "wait: %s: no such job"
-				                         : "wait: `%s': not a pid or valid job spec",
-				       argv[i]);
-				status = argv[i][0] == '%' ? 127 : 1;
-				continue;
-			}
-			status = report_bad_number("wait", argv[i], parsed.status);
-			continue;
-		}
-		const pid_t target = static_cast<pid_t>(parsed.value);
-		if (!_waited.empty()) [[unlikely]] {
-			const auto known = std::ranges::find(_waited, target, &waited_job::pid);
-			if (known != _waited.end() && std::ranges::find(_background, target) == _background.end()) {
-				status = known->status;
-				continue;
-			}
-		}
-		if (const auto job = std::ranges::find_if(_background_pipelines,
-		                                          [target](const background_pipeline& p) {
-			                                          return std::ranges::find(p.pids, target) != p.pids.end();
-		                                          });
-		    job != _background_pipelines.end()) {
-			int signo = 0;
-			status = wait_background_pipeline(*job, signo);
-			if (hung_up()) [[unlikely]]
-				return 128 + SIGHUP;
-			if (signo != 0)
-				return status;
-			remember_status(target, status);
-			_background_pipelines.erase(job);
-			continue;
-		}
-		// zsh's disowned job (`&|`, `&!`) is no job of this shell's to wait
-		// for, though it is still a child: it is reaped with the next job.
-		if (!_disowned.empty() && std::ranges::find(_disowned, target) != _disowned.end()) [[unlikely]] {
-			if (_state.opts().on(zsh_opt::opt::zshdiagnostics))
-				report_zsh("wait", "pid %d is not a child of this shell", static_cast<int>(target));
-			else
-				report("wait: pid %d is not a child of this shell", static_cast<int>(target));
-			status = 127;
-			continue;
-		}
-		int wait_status = 0;
 		int signo = 0;
-		// No WUNTRACED, for the reason given at the no-operand form above.
-		// 0 is zsh's `$!` before any job, and waitpid's word for any child.
-		const pid_t reaped = target == 0 ? -1 : reap_for_wait(target, &wait_status, signo);
-		if (reaped < 0 && hung_up()) [[unlikely]]
+		status = wait_for_operand(argv[i], signo);
+		if (hung_up()) [[unlikely]]
 			return 128 + SIGHUP;
-		if (reaped == 0 && signo != 0)
-			return 128 + signo;  // still a child, still waitable
-		if (reaped > 0) {
-			status = status_from_wait(wait_status);
-			remember_status(target, status);
-		} else {
-			// POSIX DEFINES the answer for a pid that is not a child: status 127.
-			// No diagnostic, because this is a specified result rather than a
-			// failure - dash is silent here too. zsh says it.
-			status = 127;
-			if (_state.like_zsh())
-				report_zsh("wait", "pid %d is not a child of this shell", static_cast<int>(target));
-			else if (_state.current_emulation().shell == emulation::bash)
-				report("wait: pid %d is not a child of this shell", static_cast<int>(target));
-		}
-		tl::erase(_background, target);
-		tl::erase(_disowned, target);
+		if (signo != 0)
+			return status;
+		if (status == 127 && argv[i][0] == '%' && _state.like_zsh())
+			return status;
 	}
 	return status;
+}
+
+// One operand of `wait`: a job by `%n` or by the pid of one of its processes,
+// or a process that ended before this asked.
+int tree_walking_executor::wait_for_operand(const char* operand, int& signo) {
+	job_table* const table = own_jobs();
+	const bool bash = _state.current_emulation().shell == emulation::bash;
+	if (operand[0] == '%') {
+		job* const one = job_named(table, "wait", operand);
+		if (one == nullptr)
+			return _state.like_zsh() || bash ? 127 : 2;
+		if (one->phase() == job_phase::stopped && _state.forms_process_groups()) {
+			// zsh lets it go on; bash and dash answer at once.
+			if (!_state.like_zsh()) {
+				if (bash)
+					report("warning: wait_for_job: job %u is stopped", one->number);
+				return one->status();
+			}
+			(void)::kill(-one->group, SIGCONT);
+			for (job_process& p : one->processes)
+				if (p.now == job_phase::stopped)
+					p.now = job_phase::running;
+		}
+		return wait_for_job(*table, *one, signo, /*by_pid=*/false);
+	}
+	// Refused before the call, as `kill` refuses it, at dash's status 2: 0 or a
+	// clamped number would name processes the script never did (#45).
+	const numeric_result parsed = parse_integer(operand, numeric_site::wait_pid_operand);
+	if (parsed.status != numeric_parse::ok) {
+		if (_state.like_zsh()) {
+			report_zsh("wait", "job not found: %s", operand);
+			return 127;
+		}
+		if (bash) {
+			report("wait: `%s': not a pid or valid job spec", operand);
+			return 1;
+		}
+		return report_bad_number("wait", operand, parsed.status);
+	}
+	const pid_t target = static_cast<pid_t>(parsed.value);
+	if (table != nullptr) {
+		if (job* const one = table->with_process(target); one != nullptr)
+			return wait_for_job(*table, *one, signo, /*by_pid=*/true);
+		if (int status = 0; table->recall(target, /*keep=*/!_state.like_zsh(), status))
+			return status;
+	}
+	// zsh's disowned job (`&|`, `&!`) is no job of this shell's to wait
+	// for, though it is still a child: it is reaped with the next job.
+	if (!_disowned.empty() && std::ranges::find(_disowned, target) != _disowned.end()) [[unlikely]] {
+		if (_state.opts().on(zsh_opt::opt::zshdiagnostics))
+			report_zsh("wait", "pid %d is not a child of this shell", static_cast<int>(target));
+		else
+			report("wait: pid %d is not a child of this shell", static_cast<int>(target));
+		return 127;
+	}
+	// A child that is no job: bash's `$!` after a process substitution.
+	int wait_status = 0;
+	// 0 is zsh's `$!` before any job, and waitpid's word for any child.
+	const pid_t reaped = target == 0 ? -1 : reap_for_wait(target, &wait_status, signo);
+	if (signo != 0)
+		return 128 + signo;  // still a child, still waitable
+	if (reaped > 0) {
+		if (!_state.like_zsh())
+			jobs_to_add_to().remember(target, status_from_wait(wait_status));
+		return status_from_wait(wait_status);
+	}
+	if (hung_up()) [[unlikely]]
+		return 128 + SIGHUP;
+	// POSIX DEFINES the answer for a pid that is not a child: status 127.
+	// No diagnostic, because this is a specified result rather than a
+	// failure - dash is silent here too. zsh and bash say it.
+	if (_state.like_zsh())
+		report_zsh("wait", "pid %d is not a child of this shell", static_cast<int>(target));
+	else if (bash)
+		report("wait: pid %d is not a child of this shell", static_cast<int>(target));
+	return 127;
 }
 
 namespace {
@@ -10098,19 +10047,21 @@ int exit_descriptor(std::span<const pid_t> pids) noexcept {
 	};
 	if (const int signo = arrival(); signo != 0 || !still_running(pid))
 		return signo;
+	// Under job control a stop ends the wait too, which a SIGCHLD announces.
+	const int until = WEXITED | (_state.forms_process_groups() ? WSTOPPED : 0);
 	const int fd = exit_descriptor({&pid, 1});
 	int signo = 0;
 	if (fd < 0) [[unlikely]] {
 		sigs.set_restart(false);
 		siginfo_t info{};
 		while ((signo = arrival()) == 0 && !hung_up() &&
-		       ::waitid(P_PID, static_cast<id_t>(pid), &info, WEXITED | WNOWAIT) == -1 &&
+		       ::waitid(P_PID, static_cast<id_t>(pid), &info, until | WNOWAIT) == -1 &&
 		       errno == EINTR) {
 		}
 		sigs.set_restart(true);
 		return signo;
 	}
-	while (still_running(pid)) {
+	while (still_running(pid, until)) {
 		const interruptible_wait wait{fd};
 		if ((signo = arrival()) != 0 || hung_up())
 			break;
@@ -10129,66 +10080,36 @@ int exit_descriptor(std::span<const pid_t> pids) noexcept {
 	return signo != 0 ? 0 : reap(pid, 0, status);
 }
 
-// Only bash answers for a job it has reaped already.
-void tree_walking_executor::remember_status(pid_t pid, int status) {
-	if (_state.current_emulation().shell != emulation::bash) [[likely]]
-		return;
-	constexpr size_t kKept = 1024;
-	if (_waited.size() >= kKept)
-		_waited.erase(_waited.begin(), _waited.begin() + kKept / 2);
-	if (const auto known = std::ranges::find(_waited, pid, &waited_job::pid); known != _waited.end())
-		known->status = status;
-	else
-		_waited.push_back({pid, status});
-}
-
-int tree_walking_executor::wait_for_job(pid_t pid, int& signo) {
-	const auto job = std::ranges::find_if(_background_pipelines, [pid](const background_pipeline& p) {
-		return std::ranges::find(p.pids, pid) != p.pids.end();
-	});
-	int status = 127;
-	if (job != _background_pipelines.end()) {
-		status = wait_background_pipeline(*job, signo);
-		if (signo != 0 || hung_up())
-			return status;
-		_background_pipelines.erase(job);
-	} else {
-		int wait_status = 0;
-		if (reap_for_wait(pid, &wait_status, signo) > 0)
-			status = status_from_wait(wait_status);
-		if (signo != 0)
-			return 128 + signo;
-		tl::erase(_background, pid);
-	}
-	remember_status(pid, status);
-	return status;
-}
-
 // bash's `wait -n`: the first of these jobs to end, one that has ended already
-// before any other. `ended` is its pid, 0 when there was none to wait for or a
-// signal came first.
-int tree_walking_executor::wait_for_any(std::span<const pid_t> of, pid_t& ended) {
+// before any other. `ended` is its last pid, 0 when there was none to wait for
+// or a signal came first.
+int tree_walking_executor::wait_for_any(std::span<const uint32_t> of, pid_t& ended) {
 	ended = 0;
-	if (of.empty())
+	job_table* const table = own_jobs();
+	if (of.empty() || table == nullptr)
 		return 127;
 	signal_state& sigs = _state.signals();
 	for (;;) {
 		// A pipeline is over when every stage is; the first one still running
 		// stands for it.
 		tl::vector<pid_t> running;
-		for (const pid_t pid : of) {
-			pid_t busy = still_running(pid) ? pid : 0;
-			for (const background_pipeline& job : _background_pipelines)
-				if (busy == 0 && std::ranges::find(job.pids, pid) != job.pids.end())
-					if (const auto stage = std::ranges::find_if(job.pids, still_running); stage != job.pids.end())
-						busy = *stage;
-			if (busy == 0) {
-				ended = pid;
+		for (const uint32_t number : of) {
+			job* const one = table->numbered(number);
+			if (one == nullptr)
+				continue;
+			poll_job(*one);
+			const auto busy = std::ranges::find_if(one->processes, [](const job_process& p) {
+				return p.now != job_phase::ended;
+			});
+			if (busy == one->processes.end()) {
+				ended = one->processes.back().pid;
 				int signo = 0;
-				return wait_for_job(pid, signo);
+				return wait_for_job(*table, *one, signo, /*by_pid=*/true);
 			}
-			running.push_back(busy);
+			running.push_back(busy->pid);
 		}
+		if (running.empty())
+			return 127;
 		if (sigs.any_pending())
 			for (int s = 1; s < kMaxSignal; ++s)
 				if (s != SIGCHLD && sigs.pending(s) &&
@@ -10264,69 +10185,56 @@ int tree_walking_executor::run_wait_with_options(char* const* argv) {
 		size_t last = i;
 		while (argv[last + 1] != nullptr)
 			++last;
-		status = run_wait(argv + i - 1);
-		const numeric_result parsed = parse_integer(argv[last], numeric_site::wait_pid_operand);
-		if (parsed.status == numeric_parse::ok && status != 127)
+		// Its pid is asked before the wait, which forgets the job.
+		job_table* const table = own_jobs();
+		job* named = nullptr;
+		if (argv[last][0] == '%') {
+			if (table != nullptr)
+				(void)table->find(argv[last], job_style::bash, named);
+			if (named != nullptr)
+				ended = named->processes.back().pid;
+		} else if (const numeric_result parsed =
+		               parse_integer(argv[last], numeric_site::wait_pid_operand);
+		           parsed.status == numeric_parse::ok) {
 			ended = static_cast<pid_t>(parsed.value);
-	} else {
-		tl::vector<pid_t> of;
-		if (argv[i] == nullptr) {
-			for (const pid_t pid : _background) {
-				const auto job = std::ranges::find_if(
-					_background_pipelines, [pid](const background_pipeline& p) {
-						return std::ranges::find(p.pids, pid) != p.pids.end();
-					});
-				// A pipeline by its last stage, which is `$!`.
-				if (job == _background_pipelines.end() || job->pids[job->pids.size() - 1] == pid)
-					of.push_back(pid);
-			}
 		}
+		status = run_wait(argv + i - 1);
+		if (status == 127)
+			ended = 0;
+	} else {
+		tl::vector<uint32_t> of;
+		job_table* const table = own_jobs();
+		if (argv[i] == nullptr && table != nullptr)
+			for (const tl::unique<job>& one : table->all())
+				of.push_back(one->number);
 		for (; argv[i] != nullptr; ++i) {
+			if (argv[i][0] == '%') {
+				if (const job* const one = job_named(table, "wait", argv[i]); one != nullptr)
+					of.push_back(one->number);
+				continue;
+			}
 			const numeric_result parsed = parse_integer(argv[i], numeric_site::wait_pid_operand);
 			const auto pid = static_cast<pid_t>(parsed.value);
-			const auto known = std::ranges::find(_waited, pid, &waited_job::pid);
-			if (parsed.status == numeric_parse::ok &&
-			    std::ranges::find(_background, pid) != _background.end()) {
-				of.push_back(pid);
-			} else if (parsed.status == numeric_parse::ok && known != _waited.end()) {
+			const job* const one = table != nullptr && parsed.status == numeric_parse::ok
+			                           ? table->with_process(pid)
+			                           : nullptr;
+			if (one != nullptr) {
+				of.push_back(one->number);
+			} else if (table != nullptr && parsed.status == numeric_parse::ok &&
+			           table->recall(pid, /*keep=*/true, status)) {
 				// One already waited for ended before any other.
 				if (name != nullptr)
 					(void)_state.set(name, tl::decimal{pid});
-				return known->status;
-			} else
-				report(argv[i][0] == '%' ? "wait: %s: no such job"
-				                         : "wait: `%s': not a pid or valid job spec", argv[i]);
+				return status;
+			} else {
+				report("wait: `%s': not a pid or valid job spec", argv[i]);
+			}
 		}
 		status = wait_for_any({of.data(), of.size()}, ended);
 	}
 	if (name != nullptr && ended != 0)
 		(void)_state.set(name, tl::decimal{ended});
 	return status;
-}
-
-// `wait` on any stage of `a | b &` waits for EVERY stage (#307), as dash waits
-// for the job, so none is left a zombie. The status is composed as a foreground
-// pipeline's is: the last stage's, or under `pipefail` the rightmost failure.
-int tree_walking_executor::wait_background_pipeline(const background_pipeline& job, int& signo) {
-	// None is reaped before all are over, so an interrupted wait can be made again.
-	for (const pid_t pid : job.pids)
-		if ((signo = await_exit(pid)) != 0)
-			return 128 + signo;
-	int last_status = 127;
-	int rightmost_failure = 0;
-	for (size_t i = 0; i < job.pids.size(); ++i) {
-		int wait_status = 0;
-		const bool reaped = reap(job.pids[i], 0, &wait_status) > 0;
-		if (!reaped && hung_up()) [[unlikely]]
-			return 128 + SIGHUP;
-		tl::erase(_background, job.pids[i]);
-		const int status = reaped ? status_from_wait(wait_status) : 127;
-		if (status != 0)
-			rightmost_failure = status;
-		if (i + 1 == job.pids.size())
-			last_status = status;
-	}
-	return job.pipefail ? rightmost_failure : last_status;
 }
 
 int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
@@ -10829,6 +10737,9 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 	// what makes `$!` the command's own pid. Its redirections are applied by
 	// become_command, here, as the forked child applied them.
 	// Not with a process substitution pending (#400): see may_replace_child.
+	if (argv[0][0] == '%' || _jobs != nullptr) [[unlikely]]
+		if (const int resumed = resume_by_name(argv.data()); resumed >= 0)
+			return resumed;
 	if (may_replace_child(t, n)) {
 		if (!_state.in_subshell() && _state.like_zsh())
 			_state.step_shell_level(-1);
@@ -10856,12 +10767,10 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 	const pid_t pid = child.pid;
 
 	int wait_status = 0;
-	// WUNTRACED, AND WITHOUT IT THIS WAIT NEVER RETURNS (#161). #159 handed the
-	// terminal to this child and reset its SIGTSTP to default, which is what makes
-	// Ctrl-Z genuinely stop a foreground command - and a plain `waitpid` does not
-	// report a stop, so the shell blocked here forever on a process that was never
-	// going to exit. This is the one wait in the file that Ctrl-Z can reach.
-	(void)reap(pid, WUNTRACED, &wait_status);
+	// WUNTRACED under job control, and without it this wait never returns (#161):
+	// the child has the terminal and SIGTSTP at its default, so Ctrl-Z stops it.
+	// A script waits a stop out: nothing in it could continue the command.
+	(void)reap(pid, foreground_flags(), &wait_status);
 	relay.end();
 	// IMMEDIATELY, not at end of line (#158 decision 2). `nvim .; read x` is the
 	// case: the loop's reclaim in resume_after_execution runs once the whole line
@@ -10881,7 +10790,7 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 	// already this command's 130. A stopped status passes through harmlessly -
 	// WIFSIGNALED is false for a stop.
 	note_interrupt_after_handoff(wait_status);
-	return foreground_status(pid, wait_status);
+	return foreground_result(t, n, pid, wait_status);
 }
 
 // One simple-command pipeline stage, in the process forked for it, with the pipe
@@ -11448,7 +11357,7 @@ int tree_walking_executor::run_pipeline_without_fork(const tree& t, node_index n
 			std::fflush(nullptr);
 			const pid_t writer = fork();
 			if (writer == 0) {
-				_state.enter_subshell(subshell_role::foreground_job);
+				_state.enter_subshell();
 				(void)::close(ends[0]);
 				size_t done = 0;
 				while (done < text.size()) {
@@ -11563,10 +11472,10 @@ int tree_walking_executor::run_pipeline_without_fork(const tree& t, node_index n
 		int status = statuses[i];
 		if (pids[i] > 0) {
 			int wait_status = 0;
-			(void)reap(pids[i], WUNTRACED, &wait_status);
+			(void)reap(pids[i], 0, &wait_status);
 			died_of |= death_bit(wait_status);
 			reaped = true;
-			status = foreground_status(pids[i], wait_status);
+			status = status_from_wait(wait_status);
 			statuses[i] = status;
 		}
 		if (status != 0)
@@ -11762,6 +11671,8 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool backgr
 	start_line line;
 	if (!background && hands_over_terminal())
 		line.open();
+	refresh_jobs();
+	const bool controlled = _state.forms_process_groups();
 
 	for (uint32_t i = 0; i < self.children_count; ++i) {
 		const bool is_last = (i + 1 == self.children_count);
@@ -11790,31 +11701,15 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool backgr
 		const pid_t shell = ::getpid();  // take_terminal_in_child
 		const pid_t pid = fork_for_keys();
 		if (pid == 0) {
-			place_in_group(0, group);
 			// EVERY STAGE TAKES THE TERMINAL FOR THE JOB (#160, #158 decision 3,
 			// #458): a pipeline is ONE foreground job in one group, and it is that
 			// group the terminal goes to, whoever says so. It was the leader alone,
 			// and a later stage that got the processor first read a terminal that
 			// was still the shell's. `ls | less` pages because of this line.
 			//
-			// THE HANDOFF IS PER GROUP; THE SIGNAL RESET IS PER PROCESS, and the two
-			// are separate functions for exactly that reason. Every stage that execs
-			// drops SIGTTOU/SIGTTIN/SIGTSTP for ITSELF in `become_command`, on the
-			// exec path, which is what keeps `less` at the far end of a pipeline
-			// suspendable. With both on the leader alone, stages 2..N exec'd with
-			// all three still ignored, which is the #158 defect surviving one stage
-			// over.
-			//
-			// Ordering, #158 decision 1's and both still held: after the `setpgid`
-			// above, because the child hands the terminal to the group it is IN, and
-			// before the dup2s further down - and the reset in `become_command` comes
-			// after this, which is the constraint that matters, since a child's own
-			// `tcsetpgrp` from a background group is legal only while the inherited
-			// SIGTTOU ignore stands. Reading the SAVED fd rather than fd 0 is what
-			// makes the position safe either way: fd 0 is about to become a pipe.
+			// Before the dup2s further down: fd 0 is about to become a pipe.
 			line.await(is_last);
-			if (!background)
-				take_terminal_in_child(_state.tty_fd(), shell);
+			join_job(group, !background, shell);
 			// A stage is a SUBSHELL ENVIRONMENT, and this is the one place per stage
 			// that is already inside it - after the fork, before anything in the
 			// stage is evaluated. So the traps reset here, exactly as they do for
@@ -11831,30 +11726,13 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool backgr
 			// leaves #37's ignored-on-entry rule alone, which is why a signal the
 			// shell was invoked ignoring is still untrappable in a stage.
 			//
-			// `foreground_job` (#160): A STAGE OF A FOREGROUND PIPELINE IS PART OF A
-			// FOREGROUND JOB, so it keeps the saved tty fd. Two things need it. The
-			// per-process signal reset in `become_command` is gated on that fd, and
-			// without it every stage would exec with the shell's ignored SIGTSTP -
-			// the review defect this whole split is here to fix. And a nested
-			// foreground command inside a COMPOUND stage (`{ nvim; } | cat`) can now
-			// take the terminal and give it back, which it could not before.
-			//
-			// THIS IS SAFE ONLY BECAUSE THE RESET LEFT THE FORK PATH. While the
-			// leader's handoff also reset its own SIGTTOU, a stage that kept the fd
-			// could hand the terminal to a nested command and then be STOPPED by
-			// SIGTTOU on its own reclaim. Now a compound stage never execs, never
-			// reaches the reset, and keeps the ignore that makes that reclaim legal -
-			// the same reasoning as the foreground `( )` in run_subshell.
-			//
 			// A BACKGROUND PIPELINE'S STAGES (#307) are what run_async's child is
-			// for a single command: detached, with SIGINT and SIGQUIT ignored when
-			// there is no job control, and the FIRST stage reading /dev/null. dash
-			// gives each stage of `a | b &` the same three, stage by stage.
-			_state.enter_subshell(background ? subshell_role::detached
-			                                 : subshell_role::foreground_job);
-			if (background) {
-				if (!_state.opts().monitor)
-					_state.signals().ignore_interrupts_for_async();
+			// for a single command: with SIGINT and SIGQUIT ignored when there is no
+			// job control, and the FIRST stage reading /dev/null. dash gives each
+			// stage of `a | b &` the same, stage by stage.
+			_state.enter_subshell();
+			if (background && !controlled) {
+				_state.signals().ignore_interrupts_for_async();
 				if (i == 0)
 					stdin_from_dev_null();
 			}
@@ -11956,13 +11834,12 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool backgr
 	if (background) {
 		if (pids.size() == 0)
 			return 1;
-		background_pipeline job;
-		job.pipefail = _state.opts().pipefail;
-		for (size_t i = 0; i < pids.size(); ++i) {
-			_background.push_back(pids[i]);
-			job.pids.push_back(pids[i]);
+		if (_disowns_job) [[unlikely]] {
+			for (const pid_t pid : pids)
+				_disowned.push_back(pid);
+		} else {
+			start_job(t, n, {pids.data(), pids.size()});
 		}
-		_background_pipelines.push_back(std::move(job));
 		std::ignore = _state.set("!", tl::decimal(pids[pids.size() - 1]));
 		return 0;
 	}
@@ -11977,30 +11854,9 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool backgr
 	// makes it the status of the RIGHTMOST member that failed, and zero when none
 	// did. `exit 1 | exit 2 | exit 0` is 0 without the option and 2 with it.
 	//
-	// WUNTRACED HERE TOO, AND THE LOOP KEEPS GOING (#161). A pipeline is a
-	// foreground job, and a member of it can stop: today only by a deliberate
-	// `kill -STOP`/`-TSTP` from elsewhere, because the stages inherit this shell's
-	// ignored SIGTSTP and are not the terminal's foreground group, and once #160
-	// hands the group leader the terminal Ctrl-Z will reach them the way it
-	// reaches a simple command. Either way, a plain wait on a stopped member is a
-	// permanent hang.
-	//
-	// THE DECISION IS THAT A STOPPED MEMBER DOES NOT END THE LOOP. `break`ing out
-	// would leave the other stages unwaited, and the first of them to exit becomes
-	// a zombie the shell never reaps - the leak this ticket's acceptance criteria
-	// forbid by name, and one no job table exists to clean up after. So every pid
-	// is still waited exactly once, a stopped one contributes 128+WSTOPSIG as its
-	// member status, and the pipeline's status is composed from those as usual.
-	//
-	// It does NOT follow that the prompt comes back: if an EARLY stage stops, the
-	// stage after it blocks on a pipe that will never close, and the wait below
-	// blocks with it. That is the floor and not a regression - measured on this
-	// machine, `sleep 30 | cat` with either stage sent SIGSTOP hangs dash, zsh AND
-	// bash outright, none of them reporting anything. lesh at least names the pid
-	// that stopped before it waits, and where the LAST stage is the one that stops
-	// (the earlier ones already reaped) it returns to the prompt where the other
-	// three still do not. Getting further than that needs the job table #98 keeps
-	// out of scope, which is the seam `foreground_status` marks.
+	// Under job control the stages are waited for as they stop or end, whichever
+	// comes first (await_stages): a stage that stopped must not hide behind one
+	// that never will.
 	// The stages are waited even when the shell's own last stage ran `exit`
 	// (#399). zsh leaves at once there, and `sleep 5 | exit 3` takes it no
 	// time; here it takes the sleep. An executor that outlives the `exit` - a
@@ -12016,10 +11872,19 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool backgr
 	int last_wait = 0;
 	int rightmost_failure_wait = 0;
 	tl::arena_array<int> statuses{_pool, pids.size() + 1};
+	tl::arena_array<int> ended{_pool, pids.size()};
+	for (size_t i = 0; i < pids.size(); ++i)
+		ended.push(0);
+	if (controlled)
+		await_stages(group, {pids.data(), pids.size()}, {ended.data(), ended.size()});
+	bool plain = true;  // every stage exited
 	for (size_t i = 0; i < pids.size(); ++i) {
-		int wait_status = 0;
-		(void)reap(pids[i], WUNTRACED, &wait_status);
-		const int status = foreground_status(pids[i], wait_status);
+		int& wait_status = ended[i];
+		if (!controlled)
+			(void)reap(pids[i], 0, &wait_status);
+		plain = plain && WIFEXITED(wait_status);
+		const int status = WIFSTOPPED(wait_status) ? 128 + WSTOPSIG(wait_status)
+		                                           : status_from_wait(wait_status);
 		statuses.push(status);
 		if (status != 0) {
 			rightmost_failure = status;
@@ -12090,6 +11955,9 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool backgr
 	// cat` both members are in the foreground group and both die of SIGINT, so the
 	// deciding member is a killed one and the two candidate rules agree there.
 	note_interrupt_after_handoff(pipefail ? rightmost_failure_wait : last_wait);
+	if (!plain && controlled) [[unlikely]]
+		return foreground_job_news(t, n, {pids.data(), pids.size()}, {ended.data(), ended.size()},
+		                           pipefail ? rightmost_failure : last_status);
 	return pipefail ? rightmost_failure : last_status;
 }
 
@@ -12712,7 +12580,7 @@ bool tree_walking_executor::capture_in_layer(const tree& inner, std::string_view
 	if (!body_fits_layer(inner, code))
 		return false;
 	layer_entry entry;
-	if (!enter_layer(entry, subshell_role::detached))
+	if (!enter_layer(entry))
 		return false;
 	tl::string own;
 	tl::string& text = _capture_layers == 0 ? _layer_text : own;
@@ -13078,7 +12946,7 @@ int tree_walking_executor::command_not_found_in_layer(
 	if (!assignments.empty() || cmd.standard_path || has_redirections(t, n))
 		return kLaneRefused;
 	layer_entry entry;
-	if (!enter_layer(entry, subshell_role::detached))
+	if (!enter_layer(entry))
 		return kLaneRefused;
 	entry.lazy = true;
 	entry.sink = _state.captured_output();
@@ -13137,7 +13005,7 @@ int tree_walking_executor::run_subshell_in_layer(const tree& t, node_index n) {
 	layer_entry entry;
 	// Past the depth cap the `$( )` around it forks out of its layer, and the
 	// `( )` is then an ordinary one in that child (#331 phase 4).
-	if (!enter_layer(entry, subshell_role::detached)) [[unlikely]] {
+	if (!enter_layer(entry)) [[unlikely]] {
 		if (fork_out_of_layer(shell_state::unscoped::process))
 			return 0;
 		// The child of that fork has no layer left, and the `( )` is an
@@ -13148,6 +13016,8 @@ int tree_walking_executor::run_subshell_in_layer(const tree& t, node_index n) {
 	// redirection around it named.
 	entry.lazy = true;
 	entry.sink = _state.captured_output();
+	if (!_state.like_zsh())
+		_outer_jobs = nullptr;
 	return leave_layer(entry, run_layered_subshell_body(t, n));
 }
 
@@ -13208,9 +13078,11 @@ bool tree_walking_executor::subshell_fits_layer() const noexcept {
 // child's place (#306) gave it; `$!` is not touched by either.
 int tree_walking_executor::run_subshell_as_layer(const tree& t, node_index n) {
 	layer_entry entry;
-	if (!enter_layer(entry, subshell_role::detached)) [[unlikely]]
+	if (!enter_layer(entry)) [[unlikely]]
 		return kLayerRefused;
 	entry.lazy = true;
+	if (!_state.like_zsh())
+		_outer_jobs = nullptr;
 	++_subshells_layered;
 	return leave_layer(entry, run_layered_subshell_body(t, n));
 }

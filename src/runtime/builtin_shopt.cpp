@@ -110,6 +110,7 @@ option_change set_bash_option(shell_state& state, std::string_view name, bool en
 	}
 	if (one->name == "monitor") {
 		state.mutable_opts().monitor = enable;
+		state.set_job_control(enable);
 		return option_change::applied;
 	}
 	return change_option_word(state, spelling(*one), enable);
