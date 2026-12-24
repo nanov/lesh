@@ -1,8 +1,7 @@
 # Aliases are substituted when a command is READ (#359): a tree runs the
 # alias bodies it was parsed with, whatever the command does to the table while
 # it runs. Against bash, which expands aliases in a script only under
-# expand_aliases; lesh has no `shopt`, and its error is silenced so stderr
-# compares.
+# expand_aliases.
 
 --- a loop runs the alias body it was read with, not a redefinition from its own body (#359) [stdin]
 shopt -s expand_aliases 2>/dev/null

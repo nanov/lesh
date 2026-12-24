@@ -5,7 +5,7 @@
 pass	zsh-specific	alias:10	Usage of builtins
 pass	common	alias:28	Basic alias
 pass	common	alias:40	define and use alias on a single line
-FAIL	bash-specific	alias:49	alias can override builtin
+pass	bash-specific	alias:49	alias can override builtin
 pass	sh-specific	alias:49	alias can override builtin
 pass	common	alias:55	defining multiple aliases, then unalias
 pass	sh-specific	alias:76	alias not defined
@@ -19,73 +19,73 @@ FAIL	bash-specific	alias:130	alias without args lists all aliases
 pass	sh-specific	alias:130	alias without args lists all aliases
 pass	zsh-specific	alias:130	alias without args lists all aliases
 pass	zsh-specific	alias:150	unalias without args is a usage error
-FAIL	bash-specific	alias:159	alias with trailing space causes alias expansion on second word
+pass	bash-specific	alias:159	alias with trailing space causes alias expansion on second word
 pass	sh-specific	alias:159	alias with trailing space causes alias expansion on second word
-FAIL	bash-specific	alias:176	Recursive alias expansion of first word
+pass	bash-specific	alias:176	Recursive alias expansion of first word
 pass	sh-specific	alias:176	Recursive alias expansion of first word
-FAIL	bash-specific	alias:185	Recursive alias expansion of SECOND word
+pass	bash-specific	alias:185	Recursive alias expansion of SECOND word
 pass	sh-specific	alias:185	Recursive alias expansion of SECOND word
-FAIL	bash-specific	alias:195	Expansion of alias with variable
+pass	bash-specific	alias:195	Expansion of alias with variable
 pass	sh-specific	alias:195	Expansion of alias with variable
 pass	common	alias:205	Alias must be an unquoted word, no expansions allowed
-FAIL	bash-specific	alias:217	first and second word are the same alias, but no trailing space
+pass	bash-specific	alias:217	first and second word are the same alias, but no trailing space
 pass	sh-specific	alias:217	first and second word are the same alias, but no trailing space
-FAIL	bash-specific	alias:226	first and second word are the same alias, with trailing space
+pass	bash-specific	alias:226	first and second word are the same alias, with trailing space
 pass	sh-specific	alias:226	first and second word are the same alias, with trailing space
 pass	common	alias:235	Invalid syntax of alias
-FAIL	bash-specific	alias:241	Dynamic alias definition
+pass	bash-specific	alias:241	Dynamic alias definition
 pass	sh-specific	alias:241	Dynamic alias definition
-FAIL	bash-specific	alias:250	Alias name with punctuation
+pass	bash-specific	alias:250	Alias name with punctuation
 pass	sh-specific	alias:250	Alias name with punctuation
 pass	sh-specific	alias:258	Syntax error after expansion
 pass	zsh-specific	alias:258	Syntax error after expansion
-FAIL	bash-specific	alias:265	Loop split across alias and arg works
+pass	bash-specific	alias:265	Loop split across alias and arg works
 pass	sh-specific	alias:265	Loop split across alias and arg works
-FAIL	bash-specific	alias:275	Loop split across alias in another way
+pass	bash-specific	alias:275	Loop split across alias in another way
 pass	sh-specific	alias:275	Loop split across alias in another way
-FAIL	bash-specific	alias:287	Loop split across both iterative and recursive aliases
+pass	bash-specific	alias:287	Loop split across both iterative and recursive aliases
 pass	sh-specific	alias:287	Loop split across both iterative and recursive aliases
 FAIL	zsh-specific	alias:287	Loop split across both iterative and recursive aliases
 pass	sh-specific	alias:306	Alias with a quote in the middle is a syntax error
 pass	zsh-specific	alias:306	Alias with a quote in the middle is a syntax error
-FAIL	bash-specific	alias:314	Alias with internal newlines
+pass	bash-specific	alias:314	Alias with internal newlines
 pass	sh-specific	alias:314	Alias with internal newlines
-FAIL	bash-specific	alias:327	Alias trailing newline
+pass	bash-specific	alias:327	Alias trailing newline
 pass	sh-specific	alias:327	Alias trailing newline
 pass	zsh-specific	alias:327	Alias trailing newline
-FAIL	bash-specific	alias:348	Two aliases in pipeline
+pass	bash-specific	alias:348	Two aliases in pipeline
 pass	sh-specific	alias:348	Two aliases in pipeline
 pass	common	alias:356	Alias not respected inside $()
 pass	common	alias:363	Alias can be defined and used on a single line
-FAIL	bash-specific	alias:371	Alias is respected inside eval
+pass	bash-specific	alias:371	Alias is respected inside eval
 pass	sh-specific	alias:371	Alias is respected inside eval
 pass	zsh-specific	alias:371	Alias is respected inside eval
-FAIL	bash-specific	alias:384	alias with redirects works
+pass	bash-specific	alias:384	alias with redirects works
 pass	sh-specific	alias:384	alias with redirects works
-FAIL	bash-specific	alias:397	alias with environment bindings works
+pass	bash-specific	alias:397	alias with environment bindings works
 pass	sh-specific	alias:397	alias with environment bindings works
-FAIL	bash-specific	alias:407	alias with line continuation in the middle
+pass	bash-specific	alias:407	alias with line continuation in the middle
 pass	sh-specific	alias:407	alias with line continuation in the middle
-FAIL	bash-specific	alias:419	alias for left brace
+pass	bash-specific	alias:419	alias for left brace
 pass	sh-specific	alias:419	alias for left brace
-FAIL	bash-specific	alias:430	alias for left paren
+pass	bash-specific	alias:430	alias for left paren
 pass	sh-specific	alias:430	alias for left paren
-FAIL	bash-specific	alias:441	alias used in subshell and command sub
+pass	bash-specific	alias:441	alias used in subshell and command sub
 pass	sh-specific	alias:441	alias used in subshell and command sub
-FAIL	bash-specific	alias:457	alias used in here doc
+pass	bash-specific	alias:457	alias used in here doc
 pass	sh-specific	alias:457	alias used in here doc
 pass	sh-specific	alias:467	here doc inside alias
-FAIL	bash-specific	alias:480	Corner case: alias inside LHS array arithmetic expression
-FAIL	bash-specific	alias:494	Alias that is pipeline
+pass	bash-specific	alias:480	Corner case: alias inside LHS array arithmetic expression
+pass	bash-specific	alias:494	Alias that is pipeline
 pass	sh-specific	alias:494	Alias that is pipeline
-FAIL	bash-specific	alias:502	Alias that is && || ;
+pass	bash-specific	alias:502	Alias that is && || ;
 pass	sh-specific	alias:502	Alias that is && || ;
-FAIL	bash-specific	alias:514	Alias and command sub (bug regression)
+pass	bash-specific	alias:514	Alias and command sub (bug regression)
 pass	sh-specific	alias:514	Alias and command sub (bug regression)
-FAIL	bash-specific	alias:522	Alias and arithmetic
+pass	bash-specific	alias:522	Alias and arithmetic
 pass	sh-specific	alias:522	Alias and arithmetic
 pass	zsh-specific	alias:528	Alias and PS4
-FAIL	bash-specific	alias:545	alias with keywords
+pass	bash-specific	alias:545	alias with keywords
 pass	sh-specific	alias:545	alias with keywords
 pass	common	alias:562	alias with word of multiple lines
 pass	zsh-specific	append:5	Append string to string
@@ -131,7 +131,7 @@ pass	common	arith:179	Newline in the middle of expression
 pass	common	arith:184	Ternary operator
 pass	zsh-specific	arith:190	Preincrement
 pass	zsh-specific	arith:204	Postincrement
-FAIL	bash-specific	arith:234	Increment undefined variables with nounset
+pass	bash-specific	arith:234	Increment undefined variables with nounset
 FAIL	sh-specific	arith:234	Increment undefined variables with nounset
 pass	zsh-specific	arith:234	Increment undefined variables with nounset
 pass	zsh-specific	arith:247	Comma operator (borrowed from C)
@@ -141,7 +141,7 @@ pass	common	arith:280	Logical Ops
 pass	zsh-specific	arith:290	Logical Ops Short Circuit
 pass	common	arith:313	Bitwise ops
 pass	common	arith:325	Unary minus and plus
-FAIL	bash-specific	arith:333	No floating point
+pass	bash-specific	arith:333	No floating point
 pass	sh-specific	arith:333	No floating point
 pass	zsh-specific	arith:333	No floating point
 pass	bash-specific	arith:339	Array indexing in arith
@@ -160,21 +160,21 @@ pass	zsh-specific	arith:412	nounset with arithmetic
 pass	common	arith:421	64-bit integer doesn't overflow
 pass	zsh-specific	arith:453	More 64-bit ops
 pass	zsh-specific	arith:507	Invalid LValue
-FAIL	bash-specific	arith:519	Invalid LValue that looks like array
+pass	bash-specific	arith:519	Invalid LValue that looks like array
 pass	zsh-specific	arith:519	Invalid LValue that looks like array
-FAIL	bash-specific	arith:534	Invalid LValue: two sets of brackets
+pass	bash-specific	arith:534	Invalid LValue: two sets of brackets
 pass	zsh-specific	arith:534	Invalid LValue: two sets of brackets
 pass	common	arith:547	Operator Precedence
 pass	zsh-specific	arith:551	Exponentiation with **
 pass	zsh-specific	arith:565	Exponentiation operator has buggy precedence
-FAIL	bash-specific	arith:575	Negative exponent
+pass	bash-specific	arith:575	Negative exponent
 pass	zsh-specific	arith:575	Negative exponent
 FAIL	bash-specific	arith:585	Comment not allowed in the middle of multiline arithmetic
 pass	sh-specific	arith:585	Comment not allowed in the middle of multiline arithmetic
 pass	zsh-specific	arith:585	Comment not allowed in the middle of multiline arithmetic
 pass	bash-specific	arith:608	Add integer to indexed array (a[0] decay)
 pass	zsh-specific	arith:620	Add integer to associative array (a[0] decay)
-FAIL	bash-specific	arith:629	Double subscript
+pass	bash-specific	arith:629	Double subscript
 pass	zsh-specific	arith:629	Double subscript
 pass	bash-specific	arith:644	result of ArithSub -- array[0] decay
 pass	bash-specific	arith:662	result of ArithSub -- assoc[0] decay
@@ -225,7 +225,7 @@ pass	zsh-specific	arith-context:115	$[$undefined] is a synonym for $(($undefined
 pass	zsh-specific	arith-context:133	Empty expression (( ))  $(( ))
 pass	zsh-specific	arith-context:147	Empty expression for (( ))
 pass	zsh-specific	arith-context:162	Empty expression in ${a[@]: : }
-FAIL	bash-specific	arith-context:205	Empty expression a[]
+pass	bash-specific	arith-context:205	Empty expression a[]
 pass	zsh-specific	arith-context:205	Empty expression a[]
 pass	bash-specific	arith-dynamic:6	Double quotes
 FAIL	bash-specific	arith-dynamic:26	Single quotes
@@ -288,7 +288,7 @@ pass	bash-specific	array:410	Stripping a whole array unquoted
 pass	zsh-specific	array:410	Stripping a whole array unquoted
 pass	zsh-specific	array:419	Stripping a whole array quoted
 FAIL	bash-specific	array:427	Multiple subscripts not allowed
-FAIL	bash-specific	array:436	Length op, index op, then transform op is not allowed
+pass	bash-specific	array:436	Length op, index op, then transform op is not allowed
 pass	zsh-specific	array:443	${mystr[@]} and ${mystr[*]} are no-ops
 pass	zsh-specific	array:472	Create a "user" array out of the argv array
 FAIL	bash-specific	array:479	Tilde expansion within array
@@ -368,7 +368,7 @@ FAIL	zsh-specific	array-assoc:336	bash variable can have an associative array pa
 pass	zsh-specific	array-assoc:358	Associative array expressions inside (( )) with keys that look like numbers
 pass	zsh-specific	array-assoc:370	(( A[5] += 42 ))
 pass	zsh-specific	array-assoc:388	setting key to itself (from bash-bug mailing list)
-FAIL	bash-specific	array-assoc:403	readonly associative array can't be modified
+pass	bash-specific	array-assoc:403	readonly associative array can't be modified
 pass	bash-specific	array-assoc:413	associative array and brace expansion
 pass	zsh-specific	array-assoc:413	associative array and brace expansion
 FAIL	bash-specific	array-assoc:484	nameref and assoc array
@@ -496,10 +496,10 @@ pass	zsh-specific	assign:166	assignments / array assignments not interpreted aft
 pass	sh-specific	assign:173	dynamic local variables (and splitting)
 pass	zsh-specific	assign:173	dynamic local variables (and splitting)
 pass	common	assign:198	readonly x= gives empty string (regression)
-FAIL	bash-specific	assign:205	'local x' does not set variable
+pass	bash-specific	assign:205	'local x' does not set variable
 pass	sh-specific	assign:205	'local x' does not set variable
 pass	zsh-specific	assign:205	'local x' does not set variable
-FAIL	bash-specific	assign:216	'local -a x' does not set variable
+pass	bash-specific	assign:216	'local -a x' does not set variable
 pass	sh-specific	assign:216	'local -a x' does not set variable
 pass	zsh-specific	assign:216	'local -a x' does not set variable
 pass	bash-specific	assign:227	'local x' and then array assignment
@@ -513,7 +513,7 @@ pass	sh-specific	assign:338	Test above without 'local' (which is not POSIX)
 pass	common	assign:373	Using ${x-default} after unsetting local shadowing a global
 pass	common	assign:397	Using ${x-default} after unsetting a temp binding shadowing a global
 pass	zsh-specific	assign:427	static assignment doesn't split
-FAIL	bash-specific	assign:442	aliased assignment doesn't split
+pass	bash-specific	assign:442	aliased assignment doesn't split
 pass	zsh-specific	assign:442	aliased assignment doesn't split
 FAIL	bash-specific	assign:458	assignment using dynamic keyword (splits in most shells, not in zsh/osh)
 pass	sh-specific	assign:458	assignment using dynamic keyword (splits in most shells, not in zsh/osh)
@@ -521,7 +521,7 @@ pass	sh-specific	assign:476	assignment using dynamic var names doesn't split
 pass	zsh-specific	assign:476	assignment using dynamic var names doesn't split
 pass	zsh-specific	assign:505	assign and glob
 pass	zsh-specific	assign:525	declare and glob
-FAIL	bash-specific	assign:538	readonly $x where x='b c'
+pass	bash-specific	assign:538	readonly $x where x='b c'
 pass	sh-specific	assign:538	readonly $x where x='b c'
 pass	zsh-specific	assign:538	readonly $x where x='b c'
 pass	sh-specific	assign:563	readonly a=(1 2) no_value c=(3 4) makes 'no_value' readonly
@@ -577,8 +577,8 @@ pass	bash-specific	assign-extended:617	declare -p UNDEF (and typeset) -- prints 
 FAIL	sh-specific	assign-extended:617	declare -p UNDEF (and typeset) -- prints something to stderr
 pass	zsh-specific	assign-extended:672	typeset -f
 pass	bash-specific	assign-extended:691	typeset -p
-FAIL	bash-specific	assign-extended:714	typeset -r makes a string readonly
-FAIL	bash-specific	assign-extended:746	typeset -ar makes it readonly
+pass	bash-specific	assign-extended:714	typeset -r makes a string readonly
+pass	bash-specific	assign-extended:746	typeset -ar makes it readonly
 pass	zsh-specific	assign-extended:779	typeset -x makes it exported
 pass	bash-specific	assign-extended:786	Multiple assignments / array assignments on a line
 FAIL	bash-specific	assign-extended:791	Env bindings shouldn't contain array assignments
@@ -588,11 +588,11 @@ pass	zsh-specific	assign-extended:847	myvar=typeset (another form of dynamic ass
 FAIL	bash-specific	assign-extended:859	dynamic array parsing is not allowed
 pass	zsh-specific	assign-extended:878	dynamic flag in array in assign builtin
 pass	zsh-specific	assign-extended:902	typeset +x
-FAIL	bash-specific	assign-extended:912	typeset +r removes read-only attribute (TODO: documented in bash to do nothing)
+pass	bash-specific	assign-extended:912	typeset +r removes read-only attribute (TODO: documented in bash to do nothing)
 pass	zsh-specific	assign-extended:912	typeset +r removes read-only attribute (TODO: documented in bash to do nothing)
 FAIL	bash-specific	assign-extended:946	function name with /
 pass	bash-specific	assign-extended:960	invalid var name
-FAIL	bash-specific	assign-extended:964	unset and shell funcs
+pass	bash-specific	assign-extended:964	unset and shell funcs
 pass	common	background:15	wait with nothing to wait for
 FAIL	bash-specific	background:48	wait -n with nothing to wait for
 FAIL	bash-specific	background:55	wait with jobspec syntax %nonexistent
@@ -647,7 +647,7 @@ FAIL	bash-specific	ble-idioms:175	Sparse array with big index
 pass	zsh-specific	ble-idioms:175	Sparse array with big index
 pass	bash-specific	ble-idioms:209	shift unshift reverse
 pass	zsh-specific	ble-idioms:209	shift unshift reverse
-FAIL	bash-specific	ble-idioms:289	shopt -u expand_aliases and eval
+pass	bash-specific	ble-idioms:289	shopt -u expand_aliases and eval
 pass	zsh-specific	ble-idioms:309	Issue #1069 [40] BUG: a=(declare v); "${a[@]}" fails
 pass	zsh-specific	ble-idioms:323	Issue #1069 [40] BUG: a=declare; "$a" v=1 fails
 pass	common	ble-idioms:336	Issue #1069 [49] BUG: \return 0 does not work
@@ -689,7 +689,7 @@ pass	common	blog1:42	${1####}
 pass	common	blog1:47	${1#'###'}
 pass	sh-specific	blog1:52	${#1#'###'}
 pass	zsh-specific	blog1:52	${#1#'###'}
-FAIL	bash-specific	blog1:63	Julia example from spec/oil-user-feedback
+pass	bash-specific	blog1:63	Julia example from spec/oil-user-feedback
 pass	common	blog2:7	-a
 pass	common	blog2:12	-a -a
 pass	common	blog2:17	-a -a -a
@@ -826,10 +826,10 @@ pass	sh-specific	bugs:32	assign readonly -- multiple lines
 pass	zsh-specific	bugs:32	assign readonly -- multiple lines
 pass	sh-specific	bugs:45	assign readonly -- multiple lines -- set -o posix
 pass	zsh-specific	bugs:45	assign readonly -- multiple lines -- set -o posix
-FAIL	bash-specific	bugs:55	unset readonly -- one line
+pass	bash-specific	bugs:55	unset readonly -- one line
 pass	sh-specific	bugs:55	unset readonly -- one line
 pass	zsh-specific	bugs:55	unset readonly -- one line
-FAIL	bash-specific	bugs:65	unset readonly -- multiple lines
+pass	bash-specific	bugs:65	unset readonly -- multiple lines
 pass	sh-specific	bugs:65	unset readonly -- multiple lines
 pass	zsh-specific	bugs:65	unset readonly -- multiple lines
 pass	sh-specific	bugs:74	First word like foo$x() and foo$[1+2] (regression)
@@ -1072,7 +1072,7 @@ pass	common	builtin-eval-source:134	exit within eval (regression)
 pass	common	builtin-eval-source:140	exit within source (regression)
 pass	common	builtin-eval-source:148	Source
 pass	zsh-specific	builtin-eval-source:155	source accepts/ignores --
-FAIL	bash-specific	builtin-eval-source:164	Source nonexistent
+pass	bash-specific	builtin-eval-source:164	Source nonexistent
 FAIL	sh-specific	builtin-eval-source:164	Source nonexistent
 FAIL	bash-specific	builtin-eval-source:170	Source with no arguments
 pass	zsh-specific	builtin-eval-source:170	Source with no arguments
@@ -1087,7 +1087,7 @@ pass	zsh-specific	builtin-eval-source:224	Eval with syntax error
 pass	zsh-specific	builtin-eval-source:234	Eval in does tilde expansion
 pass	bash-specific	builtin-eval-source:258	Eval in bash does tilde expansion in array
 pass	zsh-specific	builtin-eval-source:258	Eval in bash does tilde expansion in array
-FAIL	bash-specific	builtin-eval-source:291	source works for files in current directory (bash only)
+pass	bash-specific	builtin-eval-source:291	source works for files in current directory (bash only)
 pass	common	builtin-eval-source:311	source looks in PATH for files
 pass	common	builtin-eval-source:321	source finds files in PATH before current dir
 pass	common	builtin-eval-source:334	source works for files in subdirectory
@@ -1169,7 +1169,7 @@ FAIL	bash-specific	builtin-history:289	HISTFILESIZE shrinks the history file whe
 pass	sh-specific	builtin-history:289	HISTFILESIZE shrinks the history file when changed
 pass	zsh-specific	builtin-history:289	HISTFILESIZE shrinks the history file when changed
 FAIL	bash-specific	builtin-history:302	recording history can be toggled with set -o/+o history
-FAIL	bash-specific	builtin-history:327	shopt histappend toggle check
+pass	bash-specific	builtin-history:327	shopt histappend toggle check
 FAIL	bash-specific	builtin-history:348	shopt histappend - osh ignores shopt and appends, bash sometimes overwrites
 FAIL	sh-specific	builtin-kill:7	kill -15 kills the process with SIGTERM
 pass	zsh-specific	builtin-kill:7	kill -15 kills the process with SIGTERM
@@ -1235,7 +1235,7 @@ FAIL	bash-specific	builtin-misc:46	Print shell strings with weird chars: set and
 FAIL	bash-specific	builtin-misc:93	Print shell strings with normal chars: set and printf %q and ${x@Q}
 pass	common	builtin-misc:137	time pipeline
 pass	common	builtin-misc:142	shift
-FAIL	bash-specific	builtin-misc:154	Shifting too far
+pass	bash-specific	builtin-misc:154	Shifting too far
 pass	sh-specific	builtin-misc:154	Shifting too far
 pass	zsh-specific	builtin-misc:154	Shifting too far
 pass	sh-specific	builtin-misc:160	Invalid shift argument
@@ -1425,14 +1425,14 @@ pass	sh-specific	builtin-read:1104	read and "\ "
 pass	zsh-specific	builtin-read:1104	read and "\ "
 FAIL	sh-specific	builtin-read:1168	read bash bug
 pass	zsh-specific	builtin-read:1168	read bash bug
-FAIL	bash-specific	builtin-set:4	can continue after unknown option
+pass	bash-specific	builtin-set:4	can continue after unknown option
 pass	zsh-specific	builtin-set:4	can continue after unknown option
 pass	common	builtin-set:18	set with both options and argv
 pass	common	builtin-set:26	nounset with "$@"
 pass	common	builtin-set:32	set -u -- clears argv
 pass	common	builtin-set:38	set -u -- x y z
 FAIL	common	builtin-set:44	set -u with undefined variable exits the interpreter
-FAIL	bash-specific	builtin-set:65	set -u with undefined var in interactive shell does NOT exit the interpreter
+pass	bash-specific	builtin-set:65	set -u with undefined var in interactive shell does NOT exit the interpreter
 FAIL	zsh-specific	builtin-set:65	set -u with undefined var in interactive shell does NOT exit the interpreter
 pass	sh-specific	builtin-set:99	set -u error can break out of nested evals
 pass	zsh-specific	builtin-set:99	set -u error can break out of nested evals
@@ -1593,7 +1593,7 @@ pass	bash-specific	builtin-type:79	type -> not found
 pass	zsh-specific	builtin-type:79	type -> not found
 FAIL	sh-specific	builtin-type:109	special builtins are called out
 pass	bash-specific	builtin-type-bash:5	type -t -> function
-FAIL	bash-specific	builtin-type-bash:10	type -t -> alias
+pass	bash-specific	builtin-type-bash:10	type -t -> alias
 pass	bash-specific	builtin-type-bash:16	type -t -> builtin
 pass	bash-specific	builtin-type-bash:27	type -t -> keyword
 pass	bash-specific	builtin-type-bash:38	type -t control flow
@@ -1613,8 +1613,8 @@ FAIL	bash-specific	builtin-type-bash:179	type prints function source code
 FAIL	sh-specific	builtin-type-bash:179	type prints function source code
 pass	zsh-specific	builtin-type-bash:179	type prints function source code
 pass	bash-specific	builtin-type-bash:207	type -ap -> function
-FAIL	bash-specific	builtin-type-bash:213	type -a -> alias; prints alias definition
-FAIL	bash-specific	builtin-type-bash:220	type -ap -> alias
+pass	bash-specific	builtin-type-bash:213	type -a -> alias; prints alias definition
+pass	bash-specific	builtin-type-bash:220	type -ap -> alias
 pass	zsh-specific	builtin-type-bash:227	type -a -> builtin
 pass	bash-specific	builtin-type-bash:231	type -ap -> builtin
 pass	zsh-specific	builtin-type-bash:231	type -ap -> builtin
@@ -1678,15 +1678,15 @@ pass	zsh-specific	builtin-vars:265	assign to readonly variable - errexit
 pass	common	builtin-vars:273	Unset a variable
 pass	common	builtin-vars:283	Unset exit status
 pass	common	builtin-vars:289	Unset nonexistent variable
-FAIL	bash-specific	builtin-vars:294	Unset readonly variable
+pass	bash-specific	builtin-vars:294	Unset readonly variable
 pass	sh-specific	builtin-vars:294	Unset readonly variable
 pass	zsh-specific	builtin-vars:294	Unset readonly variable
-FAIL	bash-specific	builtin-vars:306	Unset a function without -f
+pass	bash-specific	builtin-vars:306	Unset a function without -f
 pass	common	builtin-vars:321	Unset has dynamic scope
 FAIL	bash-specific	builtin-vars:334	Unset and scope (bug #653)
 pass	sh-specific	builtin-vars:334	Unset and scope (bug #653)
 pass	common	builtin-vars:378	unset of local reveals variable in higher scope
-FAIL	bash-specific	builtin-vars:400	Unset invalid variable name
+pass	bash-specific	builtin-vars:400	Unset invalid variable name
 pass	sh-specific	builtin-vars:400	Unset invalid variable name
 pass	zsh-specific	builtin-vars:400	Unset invalid variable name
 pass	common	builtin-vars:416	Unset nonexistent variable
@@ -1702,7 +1702,7 @@ pass	zsh-specific	builtin-vars:565	unset assoc errors
 FAIL	bash-specific	builtin-vars:579	Unset array member with dynamic parsing
 pass	sh-specific	builtin-vars:595	Use local twice
 pass	zsh-specific	builtin-vars:595	Use local twice
-FAIL	bash-specific	builtin-vars:608	Local without variable is still unset!
+pass	bash-specific	builtin-vars:608	Local without variable is still unset!
 pass	sh-specific	builtin-vars:608	Local without variable is still unset!
 pass	zsh-specific	builtin-vars:608	Local without variable is still unset!
 FAIL	sh-specific	builtin-vars:622	local after readonly
@@ -1721,7 +1721,7 @@ pass	common	case_:106	Multiple Patterns Match
 pass	zsh-specific	case_:115	Pattern ? matches 1 code point (many bytes), but not multiple code points
 pass	common	case_:147	matching the byte 0xff against empty string - DISABLED - CI only bug?
 pass	common	case_:181	matching every byte against itself
-FAIL	bash-specific	case_:211	\(\) in pattern (regression)
+pass	bash-specific	case_:211	\(\) in pattern (regression)
 pass	zsh-specific	case_:211	\(\) in pattern (regression)
 pass	sh-specific	case_:234	case \n bug regression
 pass	zsh-specific	case_:234	case \n bug regression
@@ -1834,9 +1834,9 @@ FAIL	bash-specific	dbracket:390	tilde expansion with =~ (confusing)
 pass	zsh-specific	dbracket:390	tilde expansion with =~ (confusing)
 pass	zsh-specific	dbracket:419	[[ ]] with redirect
 pass	zsh-specific	dbracket:430	special chars
-FAIL	bash-specific	dbracket:441	\(\) in pattern (regression)
+pass	bash-specific	dbracket:441	\(\) in pattern (regression)
 FAIL	bash-specific	dbracket:459	negative numbers - zero, decimal, octal, hex, base N
-FAIL	bash-specific	divergence:10	xz package: dirprefix="${line##*([}"
+pass	bash-specific	divergence:10	xz package: dirprefix="${line##*([}"
 FAIL	sh-specific	divergence:10	xz package: dirprefix="${line##*([}"
 pass	sh-specific	divergence:38	!( as negation and subshell versus extended glob - #2463
 FAIL	zsh-specific	divergence:38	!( as negation and subshell versus extended glob - #2463
@@ -1900,20 +1900,20 @@ pass	common	errexit:468	errexit and compound command with redirect, ending with 
 pass	common	errexit:512	set -e enabled in function (regression)
 pass	sh-specific	errexit:531	set -e in function #2
 pass	common	errexit:548	Command sub exit code is lost
-FAIL	bash-specific	errexit-osh:15	command sub: errexit is NOT inherited and outer shell keeps going
+pass	bash-specific	errexit-osh:15	command sub: errexit is NOT inherited and outer shell keeps going
 pass	sh-specific	errexit-osh:15	command sub: errexit is NOT inherited and outer shell keeps going
-FAIL	bash-specific	errexit-osh:37	command sub with inherit_errexit only
+pass	bash-specific	errexit-osh:37	command sub with inherit_errexit only
 pass	sh-specific	errexit-osh:37	command sub with inherit_errexit only
 pass	common	errexit-osh:322	command sub: last command fails but keeps going and exit code is 0
-FAIL	bash-specific	errexit-osh:331	global assignment with command sub: middle command fails
+pass	bash-specific	errexit-osh:331	global assignment with command sub: middle command fails
 pass	sh-specific	errexit-osh:331	global assignment with command sub: middle command fails
 pass	common	errexit-osh:344	global assignment with command sub: last command fails and it aborts
-FAIL	bash-specific	errexit-osh:351	local: middle command fails and keeps going
+pass	bash-specific	errexit-osh:351	local: middle command fails and keeps going
 pass	sh-specific	errexit-osh:351	local: middle command fails and keeps going
 pass	common	errexit-osh:372	local: last command fails and also keeps going
 pass	common	errexit-osh:416	global assignment when last status is failure
 pass	bash-specific	errexit-osh:565	if pipeline doesn't fail fatally
-FAIL	bash-specific	errexit-osh:697	OLD: command sub in conditional, with inherit_errexit
+pass	bash-specific	errexit-osh:697	OLD: command sub in conditional, with inherit_errexit
 pass	common	errexit-osh:716	OLD: command sub in redirect in conditional
 pass	bash-specific	exit-status:10	Truncating 'exit' status
 FAIL	sh-specific	exit-status:10	Truncating 'exit' status
@@ -1934,82 +1934,82 @@ pass	common	exit-status:308	More test cases with empty argv
 pass	common	explore-parsing:5	Length of length of ARGS!
 pass	common	explore-parsing:10	Length of length of ARGS!  2 digit
 pass	common	explore-parsing:15	Is \r considered whitespace?
-FAIL	bash-specific	explore-parsing:23	readonly +
+pass	bash-specific	explore-parsing:23	readonly +
 pass	sh-specific	explore-parsing:23	readonly +
 FAIL	zsh-specific	explore-parsing:23	readonly +
 pass	common	explore-parsing:38	set +
-FAIL	bash-specific	extglob-files:37	@() matches exactly one of the patterns
-FAIL	bash-specific	extglob-files:45	?() matches 0 or 1
-FAIL	bash-specific	extglob-files:54	*() matches 0 or more
-FAIL	bash-specific	extglob-files:61	+() matches 1 or more
-FAIL	bash-specific	extglob-files:68	!(*.h|*.cc) to match everything except C++
-FAIL	bash-specific	extglob-files:76	Two adjacent alternations
-FAIL	bash-specific	extglob-files:89	Nested extended glob pattern
-FAIL	bash-specific	extglob-files:100	Extended glob patterns with spaces
-FAIL	bash-specific	extglob-files:109	Filenames with spaces
-FAIL	bash-specific	extglob-files:118	nullglob with extended glob
-FAIL	bash-specific	extglob-files:133	Glob other punctuation chars (lexer mode)
-FAIL	bash-specific	extglob-files:145	More glob escaping
-FAIL	bash-specific	extglob-files:159	Escaping of pipe (glibc bug, see demo/glibc_fnmatch.c)
-FAIL	bash-specific	extglob-files:174	Extended glob as argument to ${undef:-} (dynamic globbing)
-FAIL	bash-specific	extglob-files:204	Extended glob in assignment builtin
-FAIL	bash-specific	extglob-files:224	Extended glob in same word as array
-FAIL	bash-specific	extglob-files:255	Extended glob with word splitting
-FAIL	bash-specific	extglob-files:273	In Array Literal and for loop
-FAIL	bash-specific	extglob-files:305	no match
-FAIL	bash-specific	extglob-files:345	noglob
-FAIL	bash-specific	extglob-files:359	failglob
-FAIL	bash-specific	extglob-match:8	@ matches exactly one
+pass	bash-specific	extglob-files:37	@() matches exactly one of the patterns
+pass	bash-specific	extglob-files:45	?() matches 0 or 1
+pass	bash-specific	extglob-files:54	*() matches 0 or more
+pass	bash-specific	extglob-files:61	+() matches 1 or more
+pass	bash-specific	extglob-files:68	!(*.h|*.cc) to match everything except C++
+pass	bash-specific	extglob-files:76	Two adjacent alternations
+pass	bash-specific	extglob-files:89	Nested extended glob pattern
+pass	bash-specific	extglob-files:100	Extended glob patterns with spaces
+pass	bash-specific	extglob-files:109	Filenames with spaces
+pass	bash-specific	extglob-files:118	nullglob with extended glob
+pass	bash-specific	extglob-files:133	Glob other punctuation chars (lexer mode)
+pass	bash-specific	extglob-files:145	More glob escaping
+pass	bash-specific	extglob-files:159	Escaping of pipe (glibc bug, see demo/glibc_fnmatch.c)
+pass	bash-specific	extglob-files:174	Extended glob as argument to ${undef:-} (dynamic globbing)
+pass	bash-specific	extglob-files:204	Extended glob in assignment builtin
+pass	bash-specific	extglob-files:224	Extended glob in same word as array
+pass	bash-specific	extglob-files:255	Extended glob with word splitting
+pass	bash-specific	extglob-files:273	In Array Literal and for loop
+pass	bash-specific	extglob-files:305	no match
+pass	bash-specific	extglob-files:345	noglob
+pass	bash-specific	extglob-files:359	failglob
+pass	bash-specific	extglob-match:8	@ matches exactly one
 pass	zsh-specific	extglob-match:8	@ matches exactly one
-FAIL	bash-specific	extglob-match:16	@() with variable arms
+pass	bash-specific	extglob-match:16	@() with variable arms
 pass	zsh-specific	extglob-match:16	@() with variable arms
-FAIL	bash-specific	extglob-match:26	extglob in variable
-FAIL	bash-specific	extglob-match:53	Matching literal '@(cc)'
-FAIL	bash-specific	extglob-match:75	nested @()
-FAIL	bash-specific	extglob-match:92	nested @() with quotes and vars
-FAIL	bash-specific	extglob-match:101	? matches 0 or 1
+pass	bash-specific	extglob-match:26	extglob in variable
+pass	bash-specific	extglob-match:53	Matching literal '@(cc)'
+pass	bash-specific	extglob-match:75	nested @()
+pass	bash-specific	extglob-match:92	nested @() with quotes and vars
+pass	bash-specific	extglob-match:101	? matches 0 or 1
 pass	zsh-specific	extglob-match:101	? matches 0 or 1
-FAIL	bash-specific	extglob-match:109	+ matches 1 or more
+pass	bash-specific	extglob-match:109	+ matches 1 or more
 pass	zsh-specific	extglob-match:109	+ matches 1 or more
-FAIL	bash-specific	extglob-match:117	* matches 0 or more
+pass	bash-specific	extglob-match:117	* matches 0 or more
 pass	zsh-specific	extglob-match:117	* matches 0 or more
-FAIL	bash-specific	extglob-match:125	simple repetition with *(foo) and +(Foo)
-FAIL	bash-specific	extglob-match:133	! matches none
+pass	bash-specific	extglob-match:125	simple repetition with *(foo) and +(Foo)
+pass	bash-specific	extglob-match:133	! matches none
 pass	zsh-specific	extglob-match:133	! matches none
-FAIL	bash-specific	extglob-match:141	match is anchored
-FAIL	bash-specific	extglob-match:151	repeated match is anchored
-FAIL	bash-specific	extglob-match:161	repetition with glob
+pass	bash-specific	extglob-match:141	match is anchored
+pass	bash-specific	extglob-match:151	repeated match is anchored
+pass	bash-specific	extglob-match:161	repetition with glob
 pass	zsh-specific	extglob-match:161	repetition with glob
-FAIL	bash-specific	extglob-match:170	No brace expansion in ==
+pass	bash-specific	extglob-match:170	No brace expansion in ==
 pass	zsh-specific	extglob-match:170	No brace expansion in ==
-FAIL	bash-specific	extglob-match:178	adjacent extglob
-FAIL	bash-specific	extglob-match:186	nested extglob
+pass	bash-specific	extglob-match:178	adjacent extglob
+pass	bash-specific	extglob-match:186	nested extglob
 pass	zsh-specific	extglob-match:186	nested extglob
-FAIL	bash-specific	extglob-match:198	extglob empty string
-FAIL	bash-specific	extglob-match:207	extglob empty pattern
-FAIL	bash-specific	extglob-match:220	case with extglob
-FAIL	bash-specific	extglob-match:255	[[ $x == !($str) ]]
-FAIL	bash-specific	extglob-match:266	Turning extglob on changes the meaning of [[ !(str) ]] in bash
-FAIL	bash-specific	extglob-match:286	With extglob on, !($str) on the left or right of == has different meanings
-FAIL	bash-specific	extglob-match:295	extglob inside arg word
-FAIL	bash-specific	extglob-match:310	extglob is not detected in regex!
-FAIL	bash-specific	extglob-match:319	regular glob of single unicode char
-FAIL	bash-specific	extglob-match:334	extended glob of single unicode char
-FAIL	bash-specific	extglob-match:349	Extended glob in ${x//pat/replace}
-FAIL	bash-specific	extglob-match:361	Extended glob in ${x%PATTERN}
-FAIL	bash-specific	fatal-errors:8	Unrecoverable: divide by zero in redirect word
+pass	bash-specific	extglob-match:198	extglob empty string
+pass	bash-specific	extglob-match:207	extglob empty pattern
+pass	bash-specific	extglob-match:220	case with extglob
+pass	bash-specific	extglob-match:255	[[ $x == !($str) ]]
+pass	bash-specific	extglob-match:266	Turning extglob on changes the meaning of [[ !(str) ]] in bash
+pass	bash-specific	extglob-match:286	With extglob on, !($str) on the left or right of == has different meanings
+pass	bash-specific	extglob-match:295	extglob inside arg word
+pass	bash-specific	extglob-match:310	extglob is not detected in regex!
+pass	bash-specific	extglob-match:319	regular glob of single unicode char
+pass	bash-specific	extglob-match:334	extended glob of single unicode char
+pass	bash-specific	extglob-match:349	Extended glob in ${x//pat/replace}
+pass	bash-specific	extglob-match:361	Extended glob in ${x%PATTERN}
+pass	bash-specific	fatal-errors:8	Unrecoverable: divide by zero in redirect word
 pass	sh-specific	fatal-errors:8	Unrecoverable: divide by zero in redirect word
 pass	zsh-specific	fatal-errors:8	Unrecoverable: divide by zero in redirect word
-FAIL	bash-specific	fatal-errors:31	Unrecoverable: divide by zero in conditional word
+pass	bash-specific	fatal-errors:31	Unrecoverable: divide by zero in conditional word
 pass	sh-specific	fatal-errors:31	Unrecoverable: divide by zero in conditional word
 pass	zsh-specific	fatal-errors:31	Unrecoverable: divide by zero in conditional word
-FAIL	bash-specific	fatal-errors:83	Unrecoverable: divide by zero in case
+pass	bash-specific	fatal-errors:83	Unrecoverable: divide by zero in case
 pass	sh-specific	fatal-errors:83	Unrecoverable: divide by zero in case
 FAIL	zsh-specific	fatal-errors:83	Unrecoverable: divide by zero in case
-FAIL	bash-specific	fatal-errors:132	Unrecoverable: ${undef?message}
+pass	bash-specific	fatal-errors:132	Unrecoverable: ${undef?message}
 pass	sh-specific	fatal-errors:132	Unrecoverable: ${undef?message}
 pass	zsh-specific	fatal-errors:132	Unrecoverable: ${undef?message}
-FAIL	bash-specific	fatal-errors:161	${undef} with nounset
+pass	bash-specific	fatal-errors:161	${undef} with nounset
 pass	sh-specific	fatal-errors:161	${undef} with nounset
 FAIL	zsh-specific	fatal-errors:161	${undef} with nounset
 pass	zsh-specific	for-expr:6	C-style for loop
@@ -2088,58 +2088,58 @@ pass	common	glob:339	\ in unquoted substitutions is preserved with set -o noglob
 pass	common	glob:349	\ in unquoted substitutions is preserved without glob matching
 pass	sh-specific	glob:362	\ in unquoted substitutions escapes globchars
 pass	bash-specific	glob:388	pattern starting with . does not return . and ..
-FAIL	bash-specific	glob:399	shopt -u globskipdots shows . and ..
-FAIL	bash-specific	glob-bash:3	shopt -s nullglob
-FAIL	bash-specific	glob-bash:16	shopt -s failglob in command context
-FAIL	bash-specific	glob-bash:31	shopt -s failglob in loop context
-FAIL	bash-specific	glob-bash:49	shopt -s failglob in array literal context
-FAIL	bash-specific	glob-bash:66	shopt -s failglob exits properly in command context with set -e
-FAIL	bash-specific	glob-bash:81	shopt -s failglob exits properly in loop context with set -e
-FAIL	bash-specific	glob-bash:102	shopt -s failglob behavior on single line with semicolon
-FAIL	bash-specific	glob-bash:128	dotglob (bash option that no_dash_glob is roughly consistent with)
-FAIL	bash-specific	globignore:5	Don't glob flags on file system with GLOBIGNORE
+pass	bash-specific	glob:399	shopt -u globskipdots shows . and ..
+pass	bash-specific	glob-bash:3	shopt -s nullglob
+pass	bash-specific	glob-bash:16	shopt -s failglob in command context
+pass	bash-specific	glob-bash:31	shopt -s failglob in loop context
+pass	bash-specific	glob-bash:49	shopt -s failglob in array literal context
+pass	bash-specific	glob-bash:66	shopt -s failglob exits properly in command context with set -e
+pass	bash-specific	glob-bash:81	shopt -s failglob exits properly in loop context with set -e
+pass	bash-specific	glob-bash:102	shopt -s failglob behavior on single line with semicolon
+pass	bash-specific	glob-bash:128	dotglob (bash option that no_dash_glob is roughly consistent with)
+pass	bash-specific	globignore:5	Don't glob flags on file system with GLOBIGNORE
 pass	zsh-specific	globignore:5	Don't glob flags on file system with GLOBIGNORE
-FAIL	bash-specific	globignore:16	Ignore *.txt
+pass	bash-specific	globignore:16	Ignore *.txt
 pass	sh-specific	globignore:16	Ignore *.txt
 pass	zsh-specific	globignore:16	Ignore *.txt
-FAIL	bash-specific	globignore:26	Ignore ?.txt
+pass	bash-specific	globignore:26	Ignore ?.txt
 pass	sh-specific	globignore:26	Ignore ?.txt
 pass	zsh-specific	globignore:26	Ignore ?.txt
-FAIL	bash-specific	globignore:36	Ignore *.o:*.h
+pass	bash-specific	globignore:36	Ignore *.o:*.h
 pass	sh-specific	globignore:36	Ignore *.o:*.h
 pass	zsh-specific	globignore:36	Ignore *.o:*.h
-FAIL	bash-specific	globignore:44	Ignore single file src/__main__.py
+pass	bash-specific	globignore:44	Ignore single file src/__main__.py
 pass	sh-specific	globignore:44	Ignore single file src/__main__.py
 pass	zsh-specific	globignore:44	Ignore single file src/__main__.py
-FAIL	bash-specific	globignore:53	Ignore dirs dist/*:node_modules/*
+pass	bash-specific	globignore:53	Ignore dirs dist/*:node_modules/*
 pass	zsh-specific	globignore:53	Ignore dirs dist/*:node_modules/*
-FAIL	bash-specific	globignore:65	find files in subdirectory but not the ignored pattern
+pass	bash-specific	globignore:65	find files in subdirectory but not the ignored pattern
 pass	zsh-specific	globignore:65	find files in subdirectory but not the ignored pattern
-FAIL	bash-specific	globignore:75	Ignore globs with char patterns like [!ab]
+pass	bash-specific	globignore:75	Ignore globs with char patterns like [!ab]
 pass	sh-specific	globignore:75	Ignore globs with char patterns like [!ab]
 pass	zsh-specific	globignore:75	Ignore globs with char patterns like [!ab]
-FAIL	bash-specific	globignore:90	Ignore globs with char classes like [[:alnum:]]
+pass	bash-specific	globignore:90	Ignore globs with char classes like [[:alnum:]]
 pass	sh-specific	globignore:90	Ignore globs with char classes like [[:alnum:]]
 pass	zsh-specific	globignore:90	Ignore globs with char classes like [[:alnum:]]
-FAIL	bash-specific	globignore:108	Ignore *
+pass	bash-specific	globignore:108	Ignore *
 pass	sh-specific	globignore:108	Ignore *
 pass	zsh-specific	globignore:108	Ignore *
-FAIL	bash-specific	globignore:117	treat escaped patterns literally
+pass	bash-specific	globignore:117	treat escaped patterns literally
 pass	sh-specific	globignore:117	treat escaped patterns literally
-FAIL	bash-specific	globignore:125	resetting globignore reverts to default behaviour
+pass	bash-specific	globignore:125	resetting globignore reverts to default behaviour
 pass	sh-specific	globignore:125	resetting globignore reverts to default behaviour
-FAIL	bash-specific	globignore:136	Ignore .:..
-FAIL	bash-specific	globignore:150	Quoting GLOBIGNORE
+pass	bash-specific	globignore:136	Ignore .:..
+pass	bash-specific	globignore:150	Quoting GLOBIGNORE
 pass	sh-specific	globignore:150	Quoting GLOBIGNORE
-FAIL	bash-specific	globignore:168	. and .. always filtered when GLOBIGNORE is set
-FAIL	bash-specific	globignore:182	When GLOBIGNORE is set, glob may become empty (nullglob too)
-FAIL	bash-specific	globignore:218	Extended glob expansion combined with GLOBIGNORE
-FAIL	bash-specific	globstar:4	globstar is off -> ** is treated like *
-FAIL	bash-specific	globstar:19	each occurrence of ** recurses through all depths
+pass	bash-specific	globignore:168	. and .. always filtered when GLOBIGNORE is set
+pass	bash-specific	globignore:182	When GLOBIGNORE is set, glob may become empty (nullglob too)
+pass	bash-specific	globignore:218	Extended glob expansion combined with GLOBIGNORE
+pass	bash-specific	globstar:4	globstar is off -> ** is treated like *
+pass	bash-specific	globstar:19	each occurrence of ** recurses through all depths
 pass	zsh-specific	globstar:19	each occurrence of ** recurses through all depths
-FAIL	bash-specific	globstar:51	within braces, globstar works when there is a comma
+pass	bash-specific	globstar:51	within braces, globstar works when there is a comma
 pass	zsh-specific	globstar:51	within braces, globstar works when there is a comma
-FAIL	bash-specific	globstar:62	** behaves like * if adjacent to anything other than /
+pass	bash-specific	globstar:62	** behaves like * if adjacent to anything other than /
 pass	zsh-specific	globstar:62	** behaves like * if adjacent to anything other than /
 pass	sh-specific	globstar:82	in zsh, ***/ follows symlinked directories, while **/ does not
 pass	zsh-specific	globstar:82	in zsh, ***/ follows symlinked directories, while **/ does not
@@ -2219,7 +2219,7 @@ FAIL	bash-specific	introspect:145	${FUNCNAME} with prefix/suffix operators
 pass	zsh-specific	introspect:145	${FUNCNAME} with prefix/suffix operators
 FAIL	bash-specific	introspect:159	operators on FUNCNAME
 pass	zsh-specific	introspect:159	operators on FUNCNAME
-FAIL	bash-specific	introspect:175	${FUNCNAME} and "set -u" (OSH regression)
+pass	bash-specific	introspect:175	${FUNCNAME} and "set -u" (OSH regression)
 FAIL	bash-specific	introspect:181	$((BASH_LINENO)) (scalar form in arith)
 pass	sh-specific	introspect:181	$((BASH_LINENO)) (scalar form in arith)
 FAIL	bash-specific	introspect:188	${BASH_SOURCE[@]} with source and function name
@@ -2286,7 +2286,7 @@ FAIL	bash-specific	nameref:107	flag -n combined ${!ref} -- bash INVERTS
 pass	bash-specific	nameref:137	named ref with $# doesn't work
 FAIL	bash-specific	nameref:179	named ref with 1 $1 etc.
 pass	bash-specific	nameref:218	assign to invalid ref
-FAIL	bash-specific	nameref:258	name ref on Undef cell
+pass	bash-specific	nameref:258	name ref on Undef cell
 FAIL	bash-specific	nameref:275	assign to empty nameref and invalid nameref
 FAIL	bash-specific	nameref:299	-n attribute before it has a value
 FAIL	bash-specific	nameref:337	exported nameref
@@ -2308,12 +2308,12 @@ FAIL	bash-specific	nix-idioms:56	Similar to above with set -u
 FAIL	bash-specific	nix-idioms:103	${!ref} to undefined string var is fatal, INCONSISTENT with array
 FAIL	bash-specific	nix-idioms:119	export with dynamic var name +=
 FAIL	bash-specific	nix-idioms:156	let idiom can be written in POSIX shell - eval ": \$(( ))"
-FAIL	bash-specific	nocasematch-match:6	[[ equality matching
-FAIL	bash-specific	nocasematch-match:19	[[ regex matching
-FAIL	bash-specific	nocasematch-match:32	[ matching
-FAIL	bash-specific	nocasematch-match:41	case matching
-FAIL	bash-specific	nocasematch-match:54	file matching
-FAIL	bash-specific	nocasematch-match:62	parameter expansion matching
+pass	bash-specific	nocasematch-match:6	[[ equality matching
+pass	bash-specific	nocasematch-match:19	[[ regex matching
+pass	bash-specific	nocasematch-match:32	[ matching
+pass	bash-specific	nocasematch-match:41	case matching
+pass	bash-specific	nocasematch-match:54	file matching
+pass	bash-specific	nocasematch-match:62	parameter expansion matching
 pass	bash-specific	nul-bytes:5	NUL bytes with echo -e
 FAIL	zsh-specific	nul-bytes:5	NUL bytes with echo -e
 pass	bash-specific	nul-bytes:27	printf - literal NUL in format string
@@ -2360,7 +2360,7 @@ pass	zsh-specific	paren-ambiguity:136	$((which example - command sub versus arit
 pass	common	parse-errors:4	Long Token - 65535 bytes
 pass	common	parse-errors:14	Token that's too long for Oils - 65536 bytes
 pass	common	parse-errors:26	$% is not a parse error
-FAIL	bash-specific	parse-errors:30	Bad braced var sub -- not allowed
+pass	bash-specific	parse-errors:30	Bad braced var sub -- not allowed
 pass	sh-specific	parse-errors:30	Bad braced var sub -- not allowed
 pass	sh-specific	parse-errors:44	Incomplete while
 pass	sh-specific	parse-errors:51	Incomplete for
@@ -2371,7 +2371,7 @@ pass	sh-specific	parse-errors:78	{ is its own word, needs a space
 pass	sh-specific	parse-errors:87	} on the second line
 FAIL	sh-specific	parse-errors:93	Invalid for loop variable name
 pass	common	parse-errors:104	bad var name globally isn't parsed like an assignment
-FAIL	bash-specific	parse-errors:109	bad var name in export
+pass	bash-specific	parse-errors:109	bad var name in export
 pass	sh-specific	parse-errors:109	bad var name in export
 pass	bash-specific	parse-errors:115	bad var name in local
 FAIL	sh-specific	parse-errors:115	bad var name in local
@@ -2396,7 +2396,7 @@ pass	common	pipeline:49	Exit code is last status
 pass	bash-specific	pipeline:53	Initial value of PIPESTATUS is empty string
 pass	bash-specific	pipeline:66	PIPESTATUS
 pass	bash-specific	pipeline:80	PIPESTATUS is set on simple commands
-FAIL	bash-specific	pipeline:100	PIPESTATUS with shopt -s lastpipe
+pass	bash-specific	pipeline:100	PIPESTATUS with shopt -s lastpipe
 pass	zsh-specific	pipeline:115	|&
 pass	common	pipeline:127	! turns non-zero into zero
 pass	common	pipeline:132	! turns zero into 1
@@ -2408,9 +2408,9 @@ pass	common	pipeline:175	! is not a command
 pass	common	pipeline:180	Evaluation of argv[0] in pipeline occurs in child
 pass	sh-specific	pipeline:192	bash/dash/mksh run the last command is run in its own process
 pass	zsh-specific	pipeline:192	bash/dash/mksh run the last command is run in its own process
-FAIL	bash-specific	pipeline:198	shopt -s lastpipe (always on in OSH)
+pass	bash-specific	pipeline:198	shopt -s lastpipe (always on in OSH)
 pass	zsh-specific	pipeline:198	shopt -s lastpipe (always on in OSH)
-FAIL	bash-specific	pipeline:205	shopt -s lastpipe (always on in OSH)
+pass	bash-specific	pipeline:205	shopt -s lastpipe (always on in OSH)
 pass	zsh-specific	pipeline:205	shopt -s lastpipe (always on in OSH)
 pass	bash-specific	pipeline:216	SIGPIPE causes pipeline to die (regression for issue #295)
 pass	common	pipeline:229	Nested pipelines
@@ -2556,11 +2556,11 @@ pass	common	redirect:377	<> for read/write named pipes
 pass	zsh-specific	redirect:389	&>> appends stdout and stderr
 pass	common	redirect:412	exec redirect then various builtins
 FAIL	sh-specific	redirect:421	can't mention big file descriptor
-FAIL	bash-specific	redirect:443	: >/dev/null 2> / (OSH regression: fail to pop fd frame)
+pass	bash-specific	redirect:443	: >/dev/null 2> / (OSH regression: fail to pop fd frame)
 pass	sh-specific	redirect:443	: >/dev/null 2> / (OSH regression: fail to pop fd frame)
 pass	bash-specific	redirect:457	echo foo >&100 (OSH regression: does not fail with invalid fd 100)
 pass	sh-specific	redirect:457	echo foo >&100 (OSH regression: does not fail with invalid fd 100)
-FAIL	bash-specific	redirect:465	echo foo >&N where N is first unused fd
+pass	bash-specific	redirect:465	echo foo >&N where N is first unused fd
 FAIL	sh-specific	redirect:465	echo foo >&N where N is first unused fd
 FAIL	bash-specific	redirect:491	exec {fd}>&- (OSH regression: fails to close fd)
 pass	sh-specific	redirect:504	noclobber can still write to non-regular files like /dev/null
@@ -2597,16 +2597,16 @@ pass	common	redirect-command:323	Nested function stdout redirect
 pass	zsh-specific	redirect-multi:3	File redirects with glob args (bash and zsh only)
 pass	sh-specific	redirect-multi:23	File redirect without matching any file
 pass	zsh-specific	redirect-multi:23	File redirect without matching any file
-FAIL	bash-specific	redirect-multi:58	File redirect without matching any file, with failglob
+pass	bash-specific	redirect-multi:58	File redirect without matching any file, with failglob
 pass	zsh-specific	redirect-multi:58	File redirect without matching any file, with failglob
 pass	zsh-specific	redirect-multi:82	Redirect to $empty (in function body)
 pass	zsh-specific	redirect-multi:94	Redirect to ''
 FAIL	bash-specific	redirect-multi:103	File redirect to $var with glob char
 pass	zsh-specific	redirect-multi:103	File redirect to $var with glob char
-FAIL	bash-specific	redirect-multi:132	File redirect that globs to more than one file (bash and zsh only)
+pass	bash-specific	redirect-multi:132	File redirect that globs to more than one file (bash and zsh only)
 pass	zsh-specific	redirect-multi:132	File redirect that globs to more than one file (bash and zsh only)
-FAIL	bash-specific	redirect-multi:165	File redirect with extended glob
-FAIL	bash-specific	redirect-multi:193	Extended glob that doesn't match anything
+pass	bash-specific	redirect-multi:165	File redirect with extended glob
+pass	bash-specific	redirect-multi:193	Extended glob that doesn't match anything
 pass	bash-specific	redirect-multi:258	Redirect with brace expansion isn't allowed
 pass	sh-specific	redirect-multi:258	Redirect with brace expansion isn't allowed
 pass	zsh-specific	redirect-multi:258	Redirect with brace expansion isn't allowed
@@ -2689,7 +2689,7 @@ pass	sh-specific	sh-func:95	return "" (a lot of disagreement)
 pass	zsh-specific	sh-func:95	return "" (a lot of disagreement)
 pass	common	sh-func:124	return $empty
 pass	common	sh-func:138	Subshell function
-FAIL	bash-specific	sh-func:158	Scope of global variable when sourced in function (Shell Functions aren't Closures)
+pass	bash-specific	sh-func:158	Scope of global variable when sourced in function (Shell Functions aren't Closures)
 pass	sh-specific	sh-func:158	Scope of global variable when sourced in function (Shell Functions aren't Closures)
 FAIL	bash-specific	sh-options:7	$- with -c
 pass	sh-specific	sh-options:7	$- with -c
@@ -2703,18 +2703,18 @@ pass	common	sh-options:48	pass short options like sh -e
 pass	common	sh-options:53	pass long options like sh -o errexit
 FAIL	bash-specific	sh-options:58	pass shopt options like sh -O nullglob
 pass	common	sh-options:69	set -o vi/emacs
-FAIL	bash-specific	sh-options:79	vi and emacs are mutually exclusive
+pass	bash-specific	sh-options:79	vi and emacs are mutually exclusive
 FAIL	bash-specific	sh-options:109	interactive shell starts with emacs mode on
-FAIL	bash-specific	sh-options:139	nounset
+pass	bash-specific	sh-options:139	nounset
 pass	sh-specific	sh-options:139	nounset
-FAIL	bash-specific	sh-options:148	-u is nounset
+pass	bash-specific	sh-options:148	-u is nounset
 pass	sh-specific	sh-options:148	-u is nounset
 pass	common	sh-options:157	-n for no execution (useful with --ast-output)
 pass	zsh-specific	sh-options:170	pipefail
-FAIL	bash-specific	sh-options:188	shopt -p -o prints 'set' options
-FAIL	bash-specific	sh-options:210	shopt -o prints 'set' options
-FAIL	bash-specific	sh-options:224	shopt -p prints 'shopt' options
-FAIL	bash-specific	sh-options:235	shopt with no flags prints options
+pass	bash-specific	sh-options:188	shopt -p -o prints 'set' options
+pass	bash-specific	sh-options:210	shopt -o prints 'set' options
+pass	bash-specific	sh-options:224	shopt -p prints 'shopt' options
+pass	bash-specific	sh-options:235	shopt with no flags prints options
 pass	common	sh-options:257	noclobber off
 pass	bash-specific	sh-options:279	noclobber on
 pass	sh-specific	sh-options:279	noclobber on
@@ -2729,23 +2729,23 @@ FAIL	bash-specific	sh-options:432	set without args and array variables
 FAIL	zsh-specific	sh-options:432	set without args and array variables
 FAIL	bash-specific	sh-options:453	set without args and assoc array variables (not in OSH)
 FAIL	zsh-specific	sh-options:453	set without args and assoc array variables (not in OSH)
-FAIL	bash-specific	sh-options:468	shopt -q
-FAIL	bash-specific	sh-options:499	shopt -q invalid
-FAIL	bash-specific	sh-options:567	shopt -p validates option names
-FAIL	bash-specific	sh-options:592	shopt -p -o validates option names
-FAIL	bash-specific	sh-options:608	stubbed out bash options
+pass	bash-specific	sh-options:468	shopt -q
+pass	bash-specific	sh-options:499	shopt -q invalid
+pass	bash-specific	sh-options:567	shopt -p validates option names
+pass	bash-specific	sh-options:592	shopt -p -o validates option names
+pass	bash-specific	sh-options:608	stubbed out bash options
 pass	sh-specific	sh-options:608	stubbed out bash options
-FAIL	bash-specific	sh-options:633	shopt -s nounset works in YSH, not in bash
-FAIL	bash-specific	sh-options:658	Unimplemented options - print, query, set, unset
-FAIL	bash-specific	sh-options:699	Unimplemented options - OSH shopt -s ignore_shopt_not_impl
-FAIL	bash-specific	sh-options:735	shopt -p exit code (regression)
-FAIL	bash-specific	sh-options:748	no-ops not shown by shopt -p
+pass	bash-specific	sh-options:633	shopt -s nounset works in YSH, not in bash
+pass	bash-specific	sh-options:658	Unimplemented options - print, query, set, unset
+pass	bash-specific	sh-options:699	Unimplemented options - OSH shopt -s ignore_shopt_not_impl
+pass	bash-specific	sh-options:735	shopt -p exit code (regression)
+pass	bash-specific	sh-options:748	no-ops not shown by shopt -p
 pass	sh-specific	sh-options:748	no-ops not shown by shopt -p
-FAIL	bash-specific	sh-options-bash:4	SHELLOPTS is updated when options are changed
-FAIL	bash-specific	sh-options-bash:24	SHELLOPTS is readonly
+pass	bash-specific	sh-options-bash:4	SHELLOPTS is updated when options are changed
+pass	bash-specific	sh-options-bash:24	SHELLOPTS is readonly
 pass	zsh-specific	sh-options-bash:24	SHELLOPTS is readonly
-FAIL	bash-specific	sh-options-bash:34	SHELLOPTS and BASHOPTS are non-empty
-FAIL	bash-specific	sh-options-bash:58	SHELLOPTS reflects flags like sh -x
+pass	bash-specific	sh-options-bash:34	SHELLOPTS and BASHOPTS are non-empty
+pass	bash-specific	sh-options-bash:58	SHELLOPTS reflects flags like sh -x
 FAIL	bash-specific	sh-options-bash:66	export SHELLOPTS does cross-process tracing
 pass	sh-specific	sh-options-bash:66	export SHELLOPTS does cross-process tracing
 pass	zsh-specific	sh-options-bash:66	export SHELLOPTS does cross-process tracing
@@ -2753,7 +2753,7 @@ FAIL	bash-specific	sh-options-bash:83	export SHELLOPTS does cross-process tracin
 pass	sh-specific	sh-options-bash:83	export SHELLOPTS does cross-process tracing with bash
 pass	zsh-specific	sh-options-bash:83	export SHELLOPTS does cross-process tracing with bash
 pass	common	sh-options-bash:102	OSH calling bash with SHELLOPTS does not change braceexpand
-FAIL	bash-specific	sh-options-bash:142	shopt -s progcomp hostcomplete are stubs (bash-completion)
+pass	bash-specific	sh-options-bash:142	shopt -s progcomp hostcomplete are stubs (bash-completion)
 pass	common	sh-usage:5	sh -c
 pass	common	sh-usage:10	empty -c input
 FAIL	common	sh-usage:16	sh +c is accepted
@@ -2883,9 +2883,9 @@ FAIL	bash-specific	tilde:137	x=${undef-~:~}
 pass	sh-specific	tilde:137	x=${undef-~:~}
 pass	common	tilde:172	temp assignment x=~ env
 FAIL	bash-specific	toysh:6	@Q
-FAIL	bash-specific	toysh:24	extglob $IFS 1
-FAIL	bash-specific	toysh:48	extglob $IFS 2
-FAIL	bash-specific	toysh:59	char class / extglob
+pass	bash-specific	toysh:24	extglob $IFS 1
+pass	bash-specific	toysh:48	extglob $IFS 2
+pass	bash-specific	toysh:59	char class / extglob
 pass	zsh-specific	toysh:84	patsub of $* - http://landley.net/notes.html#23-04-2020
 FAIL	bash-specific	toysh:93	Brace Expansion
 pass	sh-specific	toysh:93	Brace Expansion
@@ -2896,7 +2896,7 @@ pass	sh-specific	toysh-posix:4	Fatal error
 pass	zsh-specific	toysh-posix:4	Fatal error
 pass	sh-specific	toysh-posix:12	setting readonly var (bash is only one where it's non-fatal)
 pass	zsh-specific	toysh-posix:12	setting readonly var (bash is only one where it's non-fatal)
-FAIL	bash-specific	toysh-posix:26	readonly with temp binding
+pass	bash-specific	toysh-posix:26	readonly with temp binding
 pass	sh-specific	toysh-posix:26	readonly with temp binding
 pass	zsh-specific	toysh-posix:26	readonly with temp binding
 pass	sh-specific	toysh-posix:46	Failed redirect in assignment, vs. export
@@ -2909,7 +2909,7 @@ pass	zsh-specific	toysh-posix:94	dynamic glob - http://landley.net/notes.html#08
 pass	common	toysh-posix:107	no shebang
 pass	bash-specific	toysh-posix:123	IFS
 FAIL	zsh-specific	toysh-posix:123	IFS
-FAIL	bash-specific	toysh-posix:140	shift is fatal at top level?
+pass	bash-specific	toysh-posix:140	shift is fatal at top level?
 pass	sh-specific	toysh-posix:140	shift is fatal at top level?
 pass	zsh-specific	toysh-posix:140	shift is fatal at top level?
 pass	common	toysh-posix:154	var and func - http://landley.net/notes.html#19-03-2020
@@ -2973,7 +2973,7 @@ FAIL	bash-specific	var-op-bash:303	assoc array and @P @Q @a
 FAIL	bash-specific	var-op-bash:324	${!var[@]@X}
 pass	bash-specific	var-op-bash:341	${#var@X} is a parse error
 FAIL	bash-specific	var-op-bash:381	undef vs. empty string in var ops
-FAIL	bash-specific	var-op-bash:410	-o nounset with var ops
+pass	bash-specific	var-op-bash:410	-o nounset with var ops
 FAIL	bash-specific	var-op-bash:424	${a[0]@a} and ${a@a}
 FAIL	bash-specific	var-op-bash:436	${!r@a} with r='a[0]' (attribute for indirect expansion of an array element)
 FAIL	bash-specific	var-op-bash:458	Array expansion with nullary var op @Q
@@ -2987,7 +2987,7 @@ pass	zsh-specific	var-op-len:93	String length with invalid utf-8 continuation by
 pass	common	var-op-len:188	Length of undefined variable
 pass	sh-specific	var-op-len:192	Length of undefined variable with nounset
 pass	zsh-specific	var-op-len:192	Length of undefined variable with nounset
-FAIL	bash-specific	var-op-len:198	Length operator can't be followed by test operator
+pass	bash-specific	var-op-len:198	Length operator can't be followed by test operator
 pass	zsh-specific	var-op-len:198	Length operator can't be followed by test operator
 FAIL	zsh-specific	var-op-len:223	${#s} respects LC_ALL - length in bytes or code points
 pass	zsh-specific	var-op-patsub:7	Pattern replacement
@@ -3024,7 +3024,7 @@ pass	zsh-specific	var-op-patsub:358	Pattern is empty $foo$bar -- regression for 
 FAIL	bash-specific	var-op-patsub:373	Chromium from http://www.oilshell.org/blog/2016/11/07.html
 pass	zsh-specific	var-op-patsub:397	${x//~homedir/}
 pass	zsh-specific	var-op-slice:7	String slice
-FAIL	bash-specific	var-op-slice:14	Cannot take length of substring slice
+pass	bash-specific	var-op-slice:14	Cannot take length of substring slice
 pass	zsh-specific	var-op-slice:14	Cannot take length of substring slice
 pass	zsh-specific	var-op-slice:24	Out of range string slice: begin
 pass	zsh-specific	var-op-slice:39	Out of range string slice: length
@@ -3081,7 +3081,7 @@ pass	common	var-op-strip:329	strip none unicode
 FAIL	sh-specific	var-op-strip:342	Strip Right Brace (#702)
 pass	zsh-specific	var-op-strip:342	Strip Right Brace (#702)
 pass	common	var-op-strip:369	\(\) in pattern (regression)
-FAIL	bash-specific	var-op-strip:382	extglob in pattern
+pass	bash-specific	var-op-strip:382	extglob in pattern
 pass	zsh-specific	var-op-test:4	Lazy Evaluation of Alternative
 pass	common	var-op-test:24	Default value when empty
 pass	common	var-op-test:29	Default value when unset
@@ -3132,8 +3132,8 @@ FAIL	bash-specific	var-op-test:734	op-test for ${!array} with array="a" and arra
 pass	zsh-specific	var-op-test:813	op-test for unquoted ${a[*]:-empty} with IFS=
 FAIL	bash-specific	var-ref:11	var ref ${!a}
 FAIL	bash-specific	var-ref:17	${!ref-default}
-FAIL	bash-specific	var-ref:33	${!undef:-}
-FAIL	bash-specific	var-ref:98	${!a[@]-'default'} is legal but fails with more than one element
+pass	bash-specific	var-ref:33	${!undef:-}
+pass	bash-specific	var-ref:98	${!a[@]-'default'} is legal but fails with more than one element
 FAIL	bash-specific	var-ref:129	var ref to $@ with @
 FAIL	bash-specific	var-ref:137	var ref to $1 and $2 with 1 and 2
 FAIL	bash-specific	var-ref:149	var ref: 1, @, *
@@ -3147,17 +3147,17 @@ FAIL	bash-specific	var-ref:275	array ref
 FAIL	bash-specific	var-ref:298	var ref TO array var
 FAIL	bash-specific	var-ref:314	var ref TO array var, with subscripts
 FAIL	bash-specific	var-ref:333	var ref TO assoc array a[key]
-FAIL	bash-specific	var-ref:409	Bizarre tilde expansion in array index
-FAIL	bash-specific	var-ref:423	Indirect expansion TO fancy expansion features bash disallows
-FAIL	bash-specific	var-ref:458	Bad var ref
-FAIL	bash-specific	var-ref:467	Bad var ref 2
+pass	bash-specific	var-ref:409	Bizarre tilde expansion in array index
+pass	bash-specific	var-ref:423	Indirect expansion TO fancy expansion features bash disallows
+pass	bash-specific	var-ref:458	Bad var ref
+pass	bash-specific	var-ref:467	Bad var ref 2
 FAIL	bash-specific	var-ref:475	${!OPTIND} (used by bash completion
 FAIL	bash-specific	var-ref:491	var ref doesn't need cycle detection
 FAIL	bash-specific	var-ref:536	${!array_ref:-set} and ${!array_ref:=assign}
 FAIL	bash-specific	var-ref:566	Array indirect expansion with suffix operators
 FAIL	bash-specific	var-ref:637	Array indirect expansion with replacements
 FAIL	bash-specific	var-ref:692	Array indirect expansion with @? conversion
-FAIL	bash-specific	var-sub:8	Bad var sub
+pass	bash-specific	var-sub:8	Bad var sub
 pass	sh-specific	var-sub:8	Bad var sub
 pass	common	var-sub:14	Braced block inside ${}
 pass	common	var-sub:19	Nested ${}
@@ -3206,7 +3206,7 @@ pass	common	var-sub-quote:168	The string to strip is space sensitive
 pass	sh-specific	var-sub-quote:173	The string to strip can be single quoted, outer is unquoted
 pass	zsh-specific	var-sub-quote:173	The string to strip can be single quoted, outer is unquoted
 FAIL	sh-specific	var-sub-quote:178	Syntax error for single quote in double quote
-FAIL	bash-specific	var-sub-quote:185	"${undef-'c d'}" and "${foo%'c d'}" are parsed differently
+pass	bash-specific	var-sub-quote:185	"${undef-'c d'}" and "${foo%'c d'}" are parsed differently
 pass	zsh-specific	var-sub-quote:185	"${undef-'c d'}" and "${foo%'c d'}" are parsed differently
 pass	zsh-specific	var-sub-quote:217	$'' allowed within VarSub arguments
 pass	common	var-sub-quote:231	# operator with single quoted arg (dash/ash and bash/mksh disagree, reported by Crestwave)
@@ -3255,7 +3255,7 @@ pass	zsh-specific	vars-special:545	$_ with simple command and evaluation
 pass	zsh-specific	vars-special:559	$_ and ${_}
 FAIL	bash-specific	vars-special:576	$_ with word splitting
 pass	zsh-specific	vars-special:576	$_ with word splitting
-FAIL	bash-specific	vars-special:590	$_ with pipeline and subshell
+pass	bash-specific	vars-special:590	$_ with pipeline and subshell
 FAIL	zsh-specific	vars-special:590	$_ with pipeline and subshell
 pass	zsh-specific	vars-special:620	$_ with && and ||
 pass	zsh-specific	vars-special:639	$_ is not reset with (( and [[
@@ -3402,5 +3402,5 @@ pass	zsh-specific	zsh-assoc:53	get length
 pass	zsh-specific	zsh-assoc:59	index by integer does not work
 pass	common	zsh-idioms:3	git-completion snippet
 pass	common	zsh-idioms:16	asdf snippet
-FAIL	bash-specific	zsh-idioms:27	zsh var sub is rejected at runtime
+pass	bash-specific	zsh-idioms:27	zsh var sub is rejected at runtime
 pass	zsh-specific	zsh-idioms:27	zsh var sub is rejected at runtime

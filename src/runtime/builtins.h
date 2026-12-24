@@ -234,7 +234,7 @@ struct builtin_descriptor {
 // `getopts` is regular and not special: POSIX 2.14 lists it nowhere in the
 // special set, so its failure must not exit a non-interactive shell - `getopts`
 // with too few operands has to report and carry on, the way dash does.
-constexpr std::array<builtin_descriptor, 65> kBuiltinRegistry = {{
+constexpr std::array<builtin_descriptor, 66> kBuiltinTable = {{
 	// POSIX XCU 2.14, the special builtins. The list is closed and the membership
 	// matters: a failure in one of these exits a non-interactive shell, and
 	// assignments preceding one persist.
@@ -356,14 +356,6 @@ constexpr std::array<builtin_descriptor, 65> kBuiltinRegistry = {{
 	{"umask", builtin_kind::regular, builtin_home::table, builtin_report::name,
 	 "umask [-p] [-S] [mode]"},
 	{"unalias", builtin_kind::regular, builtin_home::table},
-	// zsh's `unfunction name...`: `unset -f`, but a name with no function is
-	// an error, as zsh reports it.
-	{"unfunction", builtin_kind::regular, builtin_home::table, builtin_report::name,
-	 "unfunction name..."},
-	// zsh's `unhash` (#444): out of the command hash, the named directories, the
-	// functions or the aliases.
-	{"unhash", builtin_kind::regular, builtin_home::table, builtin_report::name,
-	 "unhash [-adfm] name..."},
 	// zsh's and bash's `builtin name args`: the executor strips it when `name`
 	// is a builtin, so the handler is reached only to refuse a name that is not.
 	{"builtin", builtin_kind::regular, builtin_home::table, builtin_report::name,
@@ -430,7 +422,27 @@ constexpr std::array<builtin_descriptor, 65> kBuiltinRegistry = {{
 	// is searched first, and regular, as in zsh (#395).
 	{"source", builtin_kind::regular, builtin_home::executor, builtin_report::name,
 	 "source file [arg...]"},
+	// ONLY IN SOME PRESETS, and last for it: find_core tells such a row by its
+	// place, so every other name is found at the cost of one compare.
+	// zsh's `unfunction name...`: `unset -f`, but a name with no function is
+	// an error, as zsh reports it.
+	{"unfunction", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "unfunction name..."},
+	// zsh's `unhash` (#444): out of the command hash, the named directories, the
+	// functions or the aliases.
+	{"unhash", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "unhash [-adfm] name..."},
+	// Only bash's (#469).
+	{"shopt", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "shopt [-pqsu] [-o] [optname...]"},
 }};
+// The rows only bash has, the last ones, and the two before them zsh's.
+inline constexpr size_t kBashBuiltins = 1;
+inline constexpr size_t kZshBuiltins = 2;
+// The table without bash's own rows: what `help`, the completer and a shell in
+// any other preset see.
+inline constexpr std::span<const builtin_descriptor, kBuiltinTable.size() - kBashBuiltins>
+	kBuiltinRegistry{kBuiltinTable.data(), kBuiltinTable.size() - kBashBuiltins};
 
 // ---------------------------------------------------------------------------
 // `bind`, and the link boundary it sits on (#117 decision 7, #118).
@@ -863,6 +875,8 @@ builtin_result zsh_echo(shell_state& state, char** argv, bool bsd = false);
 // defined in builtin_typeset.cpp.
 builtin_result builtin_typeset(shell_state& state, char** argv);
 builtin_result builtin_setopt(shell_state& state, char** argv);
+// bash's `shopt` (#469), builtin_shopt.cpp.
+builtin_result builtin_shopt(shell_state& state, char** argv);
 // Whether the option `word` names is on, as `[[ -o word ]]` asks (#320).
 enum class option_query { off, on, unknown };
 [[nodiscard]] option_query query_option(const shell_state& state, std::string_view word);
@@ -874,6 +888,13 @@ enum class option_query { off, on, unknown };
 enum class option_change { applied, unknown, refused };
 [[nodiscard]] option_change change_option_word(shell_state& state, std::string_view word,
                                                bool enable);
+// bash's names for `set -o` (#469, builtin_shopt.cpp): one set, and the
+// listing, `reusable` as the commands that set them.
+[[nodiscard]] option_change set_bash_option(shell_state& state, std::string_view name, bool enable);
+class output_sink;
+// The names that are on, joined by colons: $SHELLOPTS, or $BASHOPTS.
+void join_bash_options(const shell_state& state, bool set_names, lesh::tl::string& out);
+void list_bash_options(const shell_state& state, output_sink& out, bool reusable);
 // The option row (zsh_opt::at) a word names as `setopt` and `emulate -o` read
 // it - zsh's spelling rules, an alias resolved, a `no` turning it around in
 // `enable` - or -1. The command line's `-o NAME` falls back to it (#329).

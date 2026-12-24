@@ -6,6 +6,7 @@
 
 #include <cstring>
 #include <tuple>
+#include <utility>
 
 namespace lesh::runtime {
 
@@ -75,10 +76,16 @@ struct parser {
 	bool whole = false;
 	unsigned groups = 0;
 	int depth = 0;
+	int bare = 0;  // pattern_bash: literal `(` open in this group, whose `)` are literal too
 	bool bad = false;
 
 	[[nodiscard]] bool extended() const noexcept { return (dialect & pattern_extended) != 0; }
 	[[nodiscard]] bool ksh() const noexcept { return (dialect & pattern_ksh) != 0; }
+
+	[[nodiscard]] uint8_t initial_fold() const noexcept {
+		return (dialect & pattern_nocase) != 0 ? 1 : 0;
+	}
+	[[nodiscard]] bool bash() const noexcept { return (dialect & pattern_bash) != 0; }
 
 	uint32_t add(ast::kind what) {
 		ast a;
@@ -118,7 +125,7 @@ struct parser {
 			// At the top, each alternative starts from no flags, as zsh's
 			// patcompswitch resets them; inside a group they carry on.
 			if (!paren) {
-				fold = 0;
+				fold = initial_fold();
 				backrefs = false;
 			}
 			kids.push_back(exclusion(paren));
@@ -149,8 +156,10 @@ struct parser {
 		tl::vector<uint32_t> kids;
 		while (!bad && i < p.size()) {
 			const char c = p[i];
-			if (c == '|' || (c == ')' && paren) || at_tilde())
+			if ((c == '|' && (paren || !bash())) || (c == ')' && paren && bare == 0) || at_tilde())
 				break;
+			if (c == ')' && paren)
+				--bare;
 			if (c == '^' && extended()) {
 				// The rest of the branch, negated.
 				++i;
@@ -264,7 +273,9 @@ struct parser {
 			return kNone;
 		}
 		++i;
+		const int saved_bare = std::exchange(bare, 0);
 		const uint32_t inner = alternation(true);
+		bare = saved_bare;
 		--depth;
 		fold = saved_fold;
 		backrefs = saved_backrefs;
@@ -415,9 +426,11 @@ struct parser {
 			case '(':
 				if (extended() && i + 1 < p.size() && p[i + 1] == '#')
 					return flags();
-				if (const uint32_t g = group('\0'); g != kNone || bad)
-					return g;
+				if (!bash())
+					if (const uint32_t g = group('\0'); g != kNone || bad)
+						return g;
 				++i;
+				++bare;
 				return literal('(');
 			default:
 				break;
@@ -559,6 +572,7 @@ bool extended_pattern::compile(std::string_view pattern, uint8_t dialect) noexce
 	_too_big = false;
 	tl::vector<ast> tree;
 	parser ps{pattern, dialect, tree};
+	ps.fold = ps.initial_fold();
 	uint32_t root = kNone;
 	if (!pattern.empty())
 		root = ps.alternation(false);
@@ -852,6 +866,8 @@ extended_pattern::ends extended_pattern::match_ends(std::string_view text, size_
 bool needs_extended(std::string_view p, uint8_t dialect) noexcept {
 	if (dialect == 0)
 		return false;
+	if ((dialect & pattern_nocase) != 0)
+		return true;
 	const bool extended = (dialect & pattern_extended) != 0;
 	const bool ksh = (dialect & pattern_ksh) != 0;
 	const bool numeric = (dialect & pattern_numeric) != 0;

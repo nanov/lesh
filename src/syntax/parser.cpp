@@ -251,6 +251,8 @@ public:
 		_amp_redirects = (grammar & alias_source::amp_redirects) != 0;
 		_brace_words = _close_braces && _zsh_grammar;
 		_lexer.allow_word_groups(_word_groups);
+		_ksh_groups = (grammar & alias_source::ksh_groups_in_words) != 0;
+		_lexer.allow_ksh_groups(_ksh_groups);
 		_lexer.allow_amp_redirects(_amp_redirects);
 		_lexer.allow_zsh_operators(_zsh_grammar);
 		_process_subs = (grammar & alias_source::process_substitution) != 0;
@@ -2444,6 +2446,7 @@ private:
 	[[nodiscard]] lexer word_lexer(std::string_view text) const noexcept {
 		lexer l{text};
 		l.allow_word_groups(_word_groups);
+		l.allow_ksh_groups(_ksh_groups);
 		l.allow_amp_redirects(_amp_redirects);
 		l.allow_zsh_operators(_zsh_grammar);
 		l.allow_process_subs(_process_subs, _equals_subs);
@@ -3357,6 +3360,7 @@ private:
 	// `(` inside a word opens a group of it (#347). Every lexer the parse makes
 	// - the input's and each alias body's - is told.
 	bool _word_groups = false;
+	bool _ksh_groups = false;
 	// zsh's loop forms and their short bodies (#344). See alias_source.
 	bool _zsh_loops = false;
 	bool _short_loops = false;

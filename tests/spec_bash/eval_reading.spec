@@ -18,12 +18,12 @@ echo after
 eval 'echo a; if' 2>/dev/null
 echo "st=$?"
 
---- an alias eval defines on one line is in effect on the next (#398) [xfail: no shopt in lesh's bash preset, and bash expands aliases only under expand_aliases]
+--- an alias eval defines on one line is in effect on the next (#398)
 shopt -s expand_aliases
 eval 'alias x=echo
 x hi'
 
---- a function eval defines after an alias line expands the alias (#398) [xfail: no shopt in lesh's bash preset, and bash expands aliases only under expand_aliases]
+--- a function eval defines after an alias line expands the alias (#398)
 shopt -s expand_aliases
 eval 'alias x=echo
 f() { x in-f; }

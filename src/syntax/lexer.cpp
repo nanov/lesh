@@ -1083,6 +1083,19 @@ token lexer::lex_operator() noexcept {
 	}
 }
 
+// Whether the `(` here follows one of ksh's pattern operators, not quoted.
+bool lexer::opens_ksh_group(uint32_t word_start) const noexcept {
+	if (_position == word_start)
+		return false;
+	const char before = _source[_position - 1];
+	if (before != '?' && before != '*' && before != '+' && before != '@' && before != '!')
+		return false;
+	uint32_t escapes = _position - 1;
+	while (escapes > word_start && _source[escapes - 1] == '\\')
+		--escapes;
+	return (_position - 1 - escapes) % 2 == 0;
+}
+
 token lexer::lex_word(lex_mode mode) noexcept {
 	const uint32_t start = _position;
 	bool literal = true;
@@ -1319,6 +1332,11 @@ token lexer::lex_word(lex_mode mode) noexcept {
 		// A conditional's word carries its parenthesised groups whole, blanks and
 		// `|` inside them included (ADR-0017). Counted, so `((a)|b)` closes at the
 		// last paren; a quote or an expansion inside one was stepped over above.
+		// `!(a)` is one only where bash's extglob or zsh's grammar has it: in
+		// plain bash `!` negates what the parentheses hold (#469).
+		if (conditional && c == '(' && _position == start + 1 && _source[start] == '!' &&
+		    mode == lex_mode::conditional && !_ksh_groups && !_zsh_operators) [[unlikely]]
+			break;
 		if (conditional && (c == '(' || (c == ')' && groups > 0) ||
 		                    (groups > 0 && c != '\n' && is_word_terminator(c)) ||
 		                    (regex && c == '|' && peek(1) != '|'))) {
@@ -1379,6 +1397,21 @@ token lexer::lex_word(lex_mode mode) noexcept {
 				_position = p;
 				continue;
 			}
+		}
+
+		// ksh's and bash's group inside a word (#469); see allow_ksh_groups.
+		if (c == '(' && _ksh_groups && mode == lex_mode::command && opens_ksh_group(start))
+			[[unlikely]] {
+			const uint32_t opened_at = _position;
+			bool closed = false;
+			literal = false;
+			_position = skip_quoted_or_expansion(opened_at, false, &closed, false, nullptr,
+			                                     /*bare_paren=*/true);
+			if (!closed) {
+				_incomplete = true;
+				return finish(token_error::unterminated_group, opened_at);
+			}
+			continue;
 		}
 
 		if (operators_terminate && is_word_terminator(c))

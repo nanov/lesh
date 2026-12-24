@@ -128,6 +128,7 @@ enum class token_error : uint8_t {
 	unterminated_command_sub,
 	unterminated_arithmetic,
 	unterminated_parameter_expansion,
+	unterminated_group,  // bash's `@(` and its kin under extglob
 	unexpected_byte,
 	// Quoting and expansions nested deeper than the lexer's scan follows. Not
 	// incomplete: closing more of them cannot help (#272).
@@ -156,6 +157,8 @@ enum class token_error : uint8_t {
 			return "unterminated arithmetic expansion";
 		case token_error::unterminated_parameter_expansion:
 			return "unterminated parameter expansion";
+		case token_error::unterminated_group:
+			return "unterminated pattern group";
 		case token_error::nested_too_deeply:
 			return "nested too deeply";
 		case token_error::unexpected_byte:

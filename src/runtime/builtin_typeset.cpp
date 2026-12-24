@@ -1248,9 +1248,11 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 		}
 		// zsh 5.9 without POSIX_BUILTINS takes the attribute away, silently,
 		// status 0, and the name is writable again (#285, verified on `zsh -f`).
-		// Under posixbuiltins (the sh, ksh and bash presets) it is still the refusal.
+		// Under posixbuiltins (the sh and ksh presets) and in bash it is still the
+		// refusal.
 		if (o.readonly_off && state.is_readonly(name)) {
-			if (state.opts().on(zsh_opt::opt::posixbuiltins)) {
+			if (state.opts().on(zsh_opt::opt::posixbuiltins) ||
+			    state.current_emulation().shell == emulation::bash) {
 				shell_state::report_readonly(who, name);
 				status = 1;
 				continue;

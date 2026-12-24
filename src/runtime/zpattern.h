@@ -50,6 +50,12 @@ enum pattern_dialect : uint8_t {
 	// itself, but its SEARCH does not, so `${x/(b|c)/X}` asks for this: the
 	// engine then searches. Unless shglob, as zsh has groups.
 	pattern_groups = 1u << 3,
+	// Every character folds, as after a (#i): bash's nocasematch, and
+	// nocaseglob in a glob (#469).
+	pattern_nocase = 1u << 4,
+	// bash's extglob: a `(` without one of ksh's operators before it and a `|`
+	// outside a group are ordinary characters.
+	pattern_bash = 1u << 5,
 };
 
 // What (#b) and (#m) recorded on a successful match. Byte offsets into the

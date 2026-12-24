@@ -150,6 +150,18 @@ lesh preset; a unit test asserting POSIX's answer installs sh.
   OPT_EMULATE, so only `emulate -R`, `--emulate` and argv[0] set them, but
   lesh's bash preset is its own. The rule is one-way: leaving bash for another
   preset follows zsh, where a plain `emulate` leaves non-OPT_EMULATE options alone.
+- **`shopt` is a builtin of the bash preset alone** (#469), over the table in
+  `src/runtime/shopt.h`. A name that says what an option of zsh's says
+  (`nullglob`, `dotglob`, `extglob`, `failglob`, `nocasematch` and others)
+  sets that option's bit. The names only bash has are bits of `options::shopts`,
+  set while a value is not bash's default, so the word is zero in every script
+  that asks for none. Names of the line editor, the history and completion are
+  accepted and do nothing. A name whose other value would change what a script
+  computes, and that lesh does not implement (`extdebug`, `compat31` to
+  `compat44`, `localvar_inherit` and others), is refused with status 1.
+- Three more rows of the bash column part from sh for it: `aliases`,
+  `appendhistory` and `posixbuiltins` are off. At a prompt `aliases` is turned
+  on, as bash's `expand_aliases` is, and `banghist` is on only there.
 - `emulate -l` lists lesh's seven options too, so its line counts are seven more
   than zsh's; tests/spec_zsh_native/emulate.spec records that as a divergence.
 - Conformance runs the testee as `sh`, whose preset differs from the old

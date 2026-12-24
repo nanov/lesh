@@ -467,8 +467,14 @@ int tree_walking_executor::condition_regex(std::string_view subject, std::string
 // 0 matched, 1 not, 2 a bad pattern - reported, as zsh's "bad pattern: ...".
 int tree_walking_executor::condition_match(std::string_view pattern, std::string_view text) {
 	uint8_t dialect = zsh_opt::pattern_dialect(_state.opts().flags);
-	if (pattern.find('<') != std::string_view::npos && !_state.opts().on(zsh_opt::opt::shglob))
-		dialect |= pattern_numeric;
+	if (!_state.opts().on(zsh_opt::opt::shglob)) {
+		if (pattern.find('<') != std::string_view::npos)
+			dialect |= pattern_numeric;
+	} else if (_state.opts().on(zsh_opt::opt::basharrays) &&
+	           pattern.find('(') != std::string_view::npos) {
+		// bash reads this one pattern with extglob, whatever the option says.
+		dialect |= pattern_ksh | pattern_bash;
+	}
 	if (dialect != 0) [[unlikely]]
 		return condition_match_dialect(pattern, text, dialect);
 	return pattern_match(pattern, text) ? 0 : 1;

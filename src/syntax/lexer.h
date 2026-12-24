@@ -140,6 +140,10 @@ public:
 	// POSIX and shglob have it. The parser turns it on from the shell's
 	// grammar options; this lexer only delimits - nothing matches a group yet.
 	constexpr void allow_word_groups(bool on) noexcept { _word_groups = on; }
+	// bash's extglob (#469): a `(` right after an unescaped `?`, `*`, `+`, `@`
+	// or `!` of a command's word opens a group, and the word runs to its `)`,
+	// blanks, quotes, expansions and nested groups included.
+	constexpr void allow_ksh_groups(bool on) noexcept { _ksh_groups = on; }
 	// zsh's and bash's `&>file` and `&>>file`: one operator rather than `&`
 	// then `>`. Off in the sh preset, where dash reads a background job.
 	// The same two shells' `|&`, a pipe of standard output and standard error.
@@ -167,6 +171,7 @@ private:
 	std::string_view _source;
 	uint32_t _position = 0;
 	bool _word_groups = false;
+	bool _ksh_groups = false;
 	bool _amp_redirects = false;
 	bool _zsh_operators = false;
 	bool _process_subs = false;
@@ -242,6 +247,7 @@ private:
 	// absent: `<->`), or 0 when there is none (#347). Read as part of a WORD in
 	// a conditional's operand, where `<` would otherwise be an operator.
 	[[nodiscard]] uint32_t scan_numeric_range(uint32_t at) const noexcept;
+	[[nodiscard, gnu::noinline]] bool opens_ksh_group(uint32_t word_start) const noexcept;
 
 	// A `$(` or `$((` at `at` (the `$`): where it ends, whether it closed, and
 	// which of the two it turned out to be (#272 B-12).

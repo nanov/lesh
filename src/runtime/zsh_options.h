@@ -137,6 +137,9 @@ inline constexpr std::array<zsh_option, 185> kZshRows = {{
 //          and fills BASH_REMATCH, where zsh's sh emulation does none of the
 //          three (D1): ignorebraces off, banghist and bashrematch on - and
 //          ignoreclosebraces on, so a sole `}` is still a word (#347).
+//          aliases is off, as bash has it in a script (`expand_aliases`,
+//          #469); at a prompt install_emulation turns it on. posixbuiltins is
+//          off: only bash's posix mode ends a script for a special builtin.
 [[nodiscard]] constexpr uint8_t with_lesh_columns(const zsh_option& o) noexcept {
 	uint8_t m = o.mask;
 	if ((m & Z) != 0)
@@ -144,7 +147,8 @@ inline constexpr std::array<zsh_option, 185> kZshRows = {{
 	bool bash = (m & S) != 0;
 	if (o.name == "banghist" || o.name == "bashrematch")
 		bash = true;
-	else if (o.name == "ignorebraces")
+	else if (o.name == "ignorebraces" || o.name == "aliases" || o.name == "posixbuiltins" ||
+	         o.name == "appendhistory")
 		bash = false;
 	// bash reads a sole `}` as a word, so with braces expanding it needs the
 	// other half off too (#347).
@@ -295,7 +299,7 @@ enum class opt : uint8_t {
 	braceccl,             // `{abc}` is a brace expansion of its characters
 	rcexpandparam,        // `a${arr}b` is a word per element
 	rcquotes,             // `''` inside single quotes is one quote
-	aliases,              // aliases are expanded
+	aliases,              // aliases are expanded; bash's expand_aliases
 	localloops,           // a `break` in a function cannot reach its caller's loop
 	posixtraps,           // an EXIT trap set in a function is the shell's, not the call's
 	// Patterns (zpattern.h): zsh's `#` `^` `~` and (#flags), ksh's `@(...)`
@@ -309,6 +313,7 @@ enum class opt : uint8_t {
 	shnullcmd,            // a command of only redirections is `:`, not $NULLCMD
 	kshzerosubscript,     // subscript 0 is the first element, not nothing
 	globassign,           // an assignment's value is globbed (#395)
+	caseglob,             // pathname expansion is case-sensitive (#469)
 	count_,
 };
 inline constexpr std::array<std::string_view, static_cast<size_t>(opt::count_)> kOptNames = {
@@ -323,8 +328,9 @@ inline constexpr std::array<std::string_view, static_cast<size_t>(opt::count_)> 
 	"errreturn", "printexitvalue", "appendcreate", "braceccl", "rcexpandparam", "rcquotes",
 	"aliases", "localloops", "posixtraps", "extendedglob", "kshglob", "bareglobqual",
 	"badpattern", "clobberempty", "shnullcmd", "kshzerosubscript", "globassign",
+	"caseglob",
 };
-static_assert(kOptNames.size() <= 64);
+static_assert(kOptNames.size() <= 63);
 static_assert(std::all_of(kOptNames.begin(), kOptNames.end(),
                           [](std::string_view n) { return row(n) >= 0; }));
 
@@ -352,20 +358,49 @@ static_assert(std::all_of(kOptNames.begin(), kOptNames.end(),
 // lookups is a string search and three `options` are made at every start (#435).
 inline constexpr uint64_t kLeshPresetFlags = preset_flags(emulation::lesh);
 
+// The options pattern_dialect reads, as a mask of the word, and their values
+// when a pattern is POSIX's: casematch on, the others off.
+inline constexpr uint64_t kPatternOptions =
+	flag(opt::extendedglob) | flag(opt::kshglob) | flag(opt::casematch);
+inline constexpr uint64_t kPatternOff = flag(opt::casematch);
+
 // The pattern dialect (zpattern.h's bits) these options read patterns in:
-// extendedglob is 1, kshglob 2. Zero in every preset's defaults.
+// extendedglob is 1, kshglob 2, and under basharrays - bash's reading (#469) -
+// 16 without casematch (bash's nocasematch; zsh's casematch is `=~`'s alone)
+// and 32 with kshglob, for a `(` or a top-level `|` that is only itself. Zero
+// in every preset's defaults but ksh's.
 [[nodiscard]] constexpr uint8_t pattern_dialect(uint64_t bits) noexcept {
-	return static_cast<uint8_t>(((bits >> static_cast<unsigned>(opt::extendedglob)) & 1u) |
-	                            (((bits >> static_cast<unsigned>(opt::kshglob)) & 1u) << 1));
+	if (((bits ^ kPatternOff) & kPatternOptions) == 0) [[likely]]
+		return 0;
+	const bool ksh = (bits & flag(opt::kshglob)) != 0;
+	const bool bash = (bits & flag(opt::basharrays)) != 0;
+	const bool fold = bash && (bits & flag(opt::casematch)) == 0;
+	return static_cast<uint8_t>(((bits & flag(opt::extendedglob)) != 0 ? 1u : 0u) |
+	                            (ksh ? 2u : 0u) | (fold ? 16u : 0u) |
+	                            (bash && (ksh || fold) ? 32u : 0u));
+}
+// The same for a glob, where caseglob decides the case and casematch nothing.
+[[nodiscard]] constexpr uint8_t glob_dialect(uint64_t bits) noexcept {
+	const bool ksh = (bits & flag(opt::kshglob)) != 0;
+	const bool bash = (bits & flag(opt::basharrays)) != 0;
+	const bool fold = (bits & flag(opt::caseglob)) == 0;
+	return static_cast<uint8_t>(((bits & flag(opt::extendedglob)) != 0 ? 1u : 0u) |
+	                            (ksh ? 2u : 0u) | (fold ? 16u : 0u) |
+	                            (bash && (ksh || fold) ? 32u : 0u));
 }
 
-// The options pattern_dialect reads, as a mask of the word.
-inline constexpr uint64_t kPatternOptions = flag(opt::extendedglob) | flag(opt::kshglob);
-// The options under which a glob is zsh's rather than POSIX's, and their
-// values when it is POSIX's: shglob on, the others off.
+// No option but a note beside them (#469): the bash preset's globs have a
+// setting that is not one - globstar on, globskipdots off or GLOBIGNORE set.
+// shell_state::note_bash_glob keeps it.
+inline constexpr uint64_t kBashGlobNote = uint64_t{1} << 63;
+static_assert(static_cast<size_t>(opt::count_) <= 63);
+
+// The options under which a glob is zsh's or bash's rather than POSIX's, and
+// their values when it is POSIX's: shglob and caseglob on, the others off.
 inline constexpr uint64_t kZshGlobOptions =
-	kPatternOptions | flag(opt::shglob) | flag(opt::bareglobqual);
-inline constexpr uint64_t kZshGlobOff = flag(opt::shglob);
+	flag(opt::extendedglob) | flag(opt::kshglob) | flag(opt::shglob) | flag(opt::bareglobqual) |
+	flag(opt::caseglob) | kBashGlobNote;
+inline constexpr uint64_t kZshGlobOff = flag(opt::shglob) | flag(opt::caseglob);
 
 // The word as a value a reader keeps beside it - the expander snapshots it
 // once per construction. Explicit, so a `bool` cannot pass for one.

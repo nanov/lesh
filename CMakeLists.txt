@@ -415,6 +415,7 @@ add_library(lesh_runtime STATIC
 	src/runtime/builtin_bindkey.cpp
 	src/runtime/builtin_print.cpp
 	src/runtime/builtin_printf.cpp
+	src/runtime/builtin_shopt.cpp
 	src/runtime/builtin_sound.cpp
 	src/runtime/builtin_functions.cpp
 	src/runtime/math_functions.cpp

@@ -149,6 +149,17 @@ public:
 		(void)path;
 		return {home, {}};
 	}
+	// What bash's glob settings that are no option of zsh's say (#469), asked
+	// only while zsh_opt::kBashGlobNote is set: globstar, globskipdots off, and
+	// GLOBIGNORE's value.
+	struct bash_glob {
+		bool star = false;
+		bool dot_dirs = false;
+		std::string_view ignore;
+	};
+	[[nodiscard]] virtual bash_glob bash_glob_settings() const { return {}; }
+	// bash's patsub_replacement (#469), asked for a replacement with a `&` in it.
+	[[nodiscard]] virtual bool ampersand_is_match() const { return true; }
 	// Field separators. POSIX defaults to space, tab, newline when IFS is unset.
 	[[nodiscard]] virtual std::string_view ifs() const = 0;
 
@@ -440,7 +451,10 @@ public:
 	[[nodiscard]] bool unmatched_glob() const noexcept { return _unmatched_glob; }
 	// A failure zsh makes its error abort, status 1: nomatch, or an `=cmd`
 	// naming no command (#342).
-	[[nodiscard]] bool zsh_error() const noexcept { return _zsh_error; }
+	[[nodiscard]] bool zsh_error() const noexcept {
+		// bash's expansion errors unwind as zsh's do, `errorabort` on (#469).
+		return _zsh_error || (_fatal_error && _options.on(zsh_opt::opt::basharrays));
+	}
 	[[nodiscard]] bool zsh_exit() const noexcept { return _zsh_exit; }
 
 	// build_argv's mode (#326): every field expand_word hands out is then a
@@ -545,9 +559,13 @@ private:
 		// `case` pattern and `${x#$p}` without globsubst (#320, #337). Only
 		// meaningful with `pattern`.
 		bool literal_values = false;
-		// The text is a bash `=~` operand: a QUOTED byte is escaped for regcomp
-		// rather than only having its quotes removed (#320).
-		bool regex = false;
+		// What a QUOTED byte becomes besides itself. `regex`: the text is a bash
+		// `=~` operand, and the byte is escaped for regcomp (#320).
+		// `replacement`: the text is what `${x/pat/text}` puts in bash (#469),
+		// where a `&` is the match unless it was quoted, so a quoted `&` or `\\`
+		// gets a backslash for expand_bash_replacement to read.
+		enum class quoted_form : uint8_t { plain, regex, replacement };
+		quoted_form quoted = quoted_form::plain;
 		// The word holds a process substitution (#400), the lexer's flag_process_sub
 		// on its token: only then is `<(...)` a segment rather than bytes, so the
 		// inner text of `$(( a<(b) ))` and every other word read as they did.
@@ -757,6 +775,15 @@ private:
 	                                                  replace_kind kind, expand_context ctx,
 	                                                  tl::arena_array<std::string_view>& out,
 	                                                  bool& nothing) noexcept;
+	// The text bash puts for a match (#469): expanded as an unquoted word, also
+	// inside double quotes. `active` when it has a `&` standing for the match;
+	// such a text is still escaped, and put_replacement writes it.
+	struct bash_replacement {
+		std::string_view text;
+		bool active = false;
+	};
+	[[nodiscard, gnu::noinline]] bash_replacement expand_bash_replacement(
+		std::string_view text) noexcept;
 	// ${x/pat/rep} whose pattern records (#b) or (#m): the replacement is
 	// expanded once per match, after the match is published, as zsh does - so
 	// `${x//(#m)?/<$MATCH>}` sees each match. Built whole and pinned.
@@ -764,7 +791,8 @@ private:
 	                                                   const search_pattern& pattern,
 	                                                   replace_kind kind,
 	                                                   std::string_view replacement,
-	                                                   expand_context ctx) noexcept;
+	                                                   expand_context ctx,
+	                                                   bool ampersand) noexcept;
 	// `${@#pat}` and the other trims on each positional parameter (#244): `#`/`##`
 	// trim a prefix, `##`/`%%` the longest match. "${*#pat}" is not one of these:
 	// it trims the joined value, as zsh does.
@@ -1101,12 +1129,21 @@ private:
 		return prefix ? match_prefix(pattern, text, longest) : match_suffix(pattern, text, longest);
 	}
 	// The pattern_syntax classes an unquoted literal globs on: POSIX's three,
-	// zsh's `(` and `<` outside shglob, and extendedglob's `^ ~ #`.
+	// zsh's `(` and `<` outside shglob - `(` under bash's extglob too - and
+	// extendedglob's `^ ~ #`.
 	[[nodiscard]] uint8_t glob_characters() const noexcept {
 		return static_cast<uint8_t>(
-			1u | (_options.on(zsh_opt::opt::shglob) ? 0u : 2u) |
+			1u |
+			(_options.on(zsh_opt::opt::shglob) && !_options.on(zsh_opt::opt::kshglob) ? 0u : 2u) |
 			(_options.on(zsh_opt::opt::extendedglob) ? 4u : 0u));
 	}
+	// The same for an expansion's value: POSIX's three, and `(` under extglob.
+	[[nodiscard]] uint8_t value_characters() const noexcept {
+		return _options.on(zsh_opt::opt::kshglob) ? 3u : 1u;
+	}
+	[[gnu::noinline, gnu::cold]] void drop_ignored(
+		std::string_view ignore, uint8_t dialect, size_t mark,
+		tl::arena_array<std::string_view>& globbed) noexcept;
 	// A literal word the lexer marked with flag_open_bracket or flag_extended:
 	// 0 to keep it as it is, 1 to expand it (extendedglob globs it), -1 for
 	// badpattern's error, reported.
@@ -1128,6 +1165,7 @@ private:
 	struct lazy_replacement {
 		std::string_view text;
 		expand_context ctx;
+		bool ampersand = false;  // `text` is bash's, expanded already
 	};
 	[[nodiscard]] std::string_view replace_flagged(std::string_view word,
 	                                               std::string_view pattern,

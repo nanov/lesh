@@ -7,6 +7,7 @@
 #include "runtime/cooperation.h"
 #include "runtime/expander.h"
 #include "runtime/script_host.h"
+#include "runtime/shopt.h"
 #include "runtime/signals.h"
 #include "runtime/zsh_options.h"
 #include "runtime/zsh_tables.h"
@@ -495,6 +496,8 @@ public:
 	};
 	// `typeset -F SECONDS`: how many decimals it answers with, or -1.
 	void set_seconds_digits(int digits) noexcept { _computed.seconds_digits = static_cast<int8_t>(digits); }
+	// Whether the table holds the name at all, with or without a value.
+	[[nodiscard]] bool has_entry(std::string_view name) const { return _vars.find(name) != nullptr; }
 	[[nodiscard]] bool is_computed(std::string_view name) const {
 		std::string_view ignored;
 		return _vars.find(name) == nullptr && lookup_computed(name, ignored);
@@ -1205,6 +1208,7 @@ public:
 	// zsh's name for `-c` text in a diagnostic: the shell's own, whatever $0
 	// is - `zsh:1:`. lesh's is the last component of argv[0].
 	void set_command_string_name(std::string_view name) { _command_string_name.assign(name); }
+	[[nodiscard]] bool is_command_string() const noexcept { return !_command_string_name.empty(); }
 	[[nodiscard]] std::string_view zsh_origin_file() const noexcept {
 		return _origin_file.empty() && !_command_string_name.empty()
 		           ? std::string_view{_command_string_name}
@@ -1443,6 +1447,10 @@ public:
 		// and the command line move it. `set -o zsh` is no longer an option
 		// but `emulate zsh` (ADR-0018).
 		uint64_t flags = zsh_opt::kLeshPresetFlags;
+		// bash's shopt options that no option of zsh's names (#469,
+		// runtime/shopt.h): a bit is set while the value is not bash's
+		// default. Always zero outside the bash preset.
+		uint64_t shopts = 0;
 		[[nodiscard]] bool on(zsh_opt::opt o) const noexcept {
 			return (flags & zsh_opt::flag(o)) != 0;
 		}
@@ -1621,8 +1629,22 @@ public:
 	[[nodiscard]] bool has_global_aliases() const noexcept override {
 		return _global_aliases != 0 && _options.on(zsh_opt::opt::aliases);
 	}
+	// --- bash's shopt (#469, runtime/shopt.h) -------------------------------------
+	[[nodiscard]] bool is_bash_option_list(std::string_view name) const noexcept;
+	[[nodiscard]] bool shopt_on(size_t row) const noexcept;
+	// The value alone; whether it may change is the builtin's question.
+	void set_shopt(size_t row, bool on) noexcept;
+	[[nodiscard]] bash_glob bash_glob_settings() const override;
+	[[nodiscard]] bool ampersand_is_match() const override {
+		return (_options.shopts & shopt::kPlainReplacement) == 0;
+	}
+
 	[[nodiscard]] uint16_t grammar_options() const noexcept override {
 		uint16_t g = 0;
+		// bash's extglob (#469): a `(` after one of `?*+@!` opens a group of
+		// the word. In zsh's grammar any `(` in a word does already.
+		if (_options.on(zsh_opt::opt::kshglob) && _options.on(zsh_opt::opt::shglob))
+			g |= ksh_groups_in_words;
 		if (!_options.on(zsh_opt::opt::ignorebraces) && !_options.on(zsh_opt::opt::ignoreclosebraces))
 			g |= close_brace_ends_command;
 		if (!_options.on(zsh_opt::opt::shglob))
@@ -2928,6 +2950,12 @@ private:
 	std::uint64_t _ui_settings_generation = 0;
 	ui_setting_check _ui_setting_check = nullptr;
 	void note_editor_setting(std::string_view name) noexcept;
+	// Keeps zsh_opt::kBashGlobNote (#469), after a change of one of the shopt
+	// options it stands for.
+	[[gnu::cold]] void note_bash_glob(std::string_view ignore) noexcept;
+	// GLOBIGNORE's hook, nullptr when it is unset. bash turns dotglob on with a
+	// value and off when the variable goes.
+	[[gnu::cold]] void note_globignore(const std::string_view* value) noexcept;
 	// The history variables' hooks (#262). `refuse_history_value` answers
 	// whether `value` may be assigned to `name`, wording the refusal when not;
 	// `note_history_setting` records an accepted write (nullptr: an unset).

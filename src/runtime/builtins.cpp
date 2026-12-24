@@ -1628,7 +1628,8 @@ builtin_result run_declaration(shell_state& state, char** argv, bool make_readon
 	// zsh's `readonly` is `typeset -r` (owner, 2026-12-18): local in a function,
 	// listed as `typeset -r`, and a readonly refusal is the error abort
 	// (try_run_builtin), not POSIX's special-builtin exit.
-	if (make_readonly && !state.opts().on(zsh_opt::opt::posixbuiltins)) {
+	if (make_readonly && !state.opts().on(zsh_opt::opt::posixbuiltins) &&
+	    state.current_emulation().shell != emulation::bash) {
 		builtin_result r = builtin_typeset(state, argv);
 		r.failure = failure_kind::operational;
 		return r;
@@ -1710,12 +1711,13 @@ builtin_result builtin_readonly(shell_state& state, char** argv) {
 // to live. That is the same argument the registry `static_assert` (#35) makes one
 // layer up.
 enum class unset_target : std::uint8_t {
-	variables,  // -v, and the default
+	either,     // no letter: the variable, or in bash a function of the name
+	variables,  // -v
 	functions,  // -f
 };
 
 struct unset_opts {
-	unset_target target = unset_target::variables;
+	unset_target target = unset_target::either;
 	bool by_pattern = false;
 };
 
@@ -1906,6 +1908,12 @@ builtin_result builtin_unset(shell_state& state, char** argv) {
 		// POSIX: unsetting a readonly variable is an error, and `unset` is a special
 		// builtin, so it takes a non-interactive shell down with it. Two cases in
 		// unset-p.tst check that, and both were passing silently.
+		if (parsed.opts.target == unset_target::either &&
+		    state.current_emulation().shell == emulation::bash && !state.has_entry(argv[i]) &&
+		    state.has_function(argv[i])) [[unlikely]] {
+			state.unset_function(argv[i]);
+			continue;
+		}
 		if (!state.unset(argv[i])) {
 			shell_state::report_readonly("unset", argv[i]);
 			status = 2;
@@ -2109,7 +2117,10 @@ builtin_result builtin_set(shell_state& state, char** argv) {
 				// the loop tested as `argv[i + 1] == nullptr`. dash prints the verbose
 				// form for `-o` and the re-inputtable form for `+o`, and set-p.tst's
 				// round trip depends on the second.
-				if (cur[1][0] == '-')
+				if (state.current_emulation().shell == emulation::bash) {
+					output_sink out{state.captured_output()};
+					list_bash_options(state, out, cur[1][0] != '-');
+				} else if (cur[1][0] == '-')
 					print_options_verbose(state.opts());
 				else
 					print_options_reinputtable(state.opts());
@@ -2135,6 +2146,10 @@ builtin_result builtin_set(shell_state& state, char** argv) {
 				state.install_emulation({cur[1][0] == '-' ? emulation::zsh : emulation::sh, false});
 				static_cast<shell_state::options&>(scan) = state.opts();
 			} else if (shell_state::apply_option_name(scan, scan.name, cur[1][0] == '-')) {
+			} else if (state.current_emulation().shell == emulation::bash &&
+			           set_bash_option(state, scan.name, cur[1][0] == '-') ==
+			               option_change::applied) {
+				static_cast<shell_state::options&>(scan) = state.opts();
 			} else if (const emulation shell = state.current_emulation().shell;
 			           shell != emulation::sh && shell != emulation::bash &&
 			           set_option_word(state, scan.name, cur[1][0] == '-')) {
@@ -4913,6 +4928,13 @@ builtin_result builtin_shift(shell_state& state, char** argv) {
 		count = static_cast<size_t>(parsed.value);
 	}
 	if (!state.shift_positional(count)) {
+		// bash fails without a word, unless shopt's shift_verbose asks for one.
+		if (state.current_emulation().shell == emulation::bash) {
+			if ((state.opts().shopts & shopt::kShiftVerbose) != 0)
+				report("shift: %s: shift count out of range",
+				       argv[operand] != nullptr ? argv[operand] : "1");
+			return {1};
+		}
 		report("shift: can't shift that many");
 		// TWO, the same as the operand that would not parse above it (#73).
 		//
@@ -5063,7 +5085,7 @@ builtin_result builtin_return(shell_state& state, char** argv) {
 }
 
 // The handler table. Names, kinds and the executor's share of the work all live
-// in kBuiltinRegistry (runtime/builtins.h); this table carries only the functions,
+// in kBuiltinTable (runtime/builtins.h); this table carries only the functions,
 // and the static_assert below is what keeps the two from drifting.
 //
 // `options` is the builtin's spec, for `help` (#148): the rows the parse reads
@@ -5106,6 +5128,7 @@ constexpr entry kBuiltins[] = {
 	{"typeset", builtin_typeset}, {"declare", builtin_typeset},
 	{"local", builtin_typeset}, {"integer", builtin_typeset},
 	{"float", builtin_typeset}, {"let", builtin_let},
+	{"shopt", builtin_shopt},
 	{"setopt", builtin_setopt}, {"unsetopt", builtin_unsetopt},
 	{"whence", builtin_whence}, {"which", builtin_whence},
 	{"where", builtin_whence},
@@ -5120,7 +5143,7 @@ constexpr bool has_handler(std::string_view name) {
 }
 
 constexpr bool in_registry(std::string_view name) {
-	for (const auto& d : kBuiltinRegistry)
+	for (const auto& d : kBuiltinTable)
 		if (d.name == name)
 			return true;
 	return false;
@@ -5140,7 +5163,7 @@ constexpr bool in_registry(std::string_view name) {
 // registry name with no handler is a command that silently succeeds, and a handler
 // with no registry entry is a builtin the search order never reaches.
 constexpr bool registry_agrees_with_handlers() {
-	for (const auto& d : kBuiltinRegistry)
+	for (const auto& d : kBuiltinTable)
 		if ((d.home == builtin_home::table) != has_handler(d.name))
 			return false;
 	for (const auto& b : kBuiltins)
@@ -5150,7 +5173,7 @@ constexpr bool registry_agrees_with_handlers() {
 }
 
 static_assert(registry_agrees_with_handlers(),
-              "kBuiltinRegistry and kBuiltins disagree: every registry entry with "
+              "kBuiltinTable and kBuiltins disagree: every registry entry with "
               "builtin_home::table needs a handler here, every handler needs a "
               "registry entry, and a name the executor implements must be marked "
               "builtin_home::executor. See issue #35.");
@@ -5167,7 +5190,7 @@ constexpr const entry* handler_of(std::string_view name) {
 // nothing for a name it lists, and never both, which would leave a reader to
 // guess which one `help` writes and the other to drift.
 constexpr bool every_builtin_has_help() {
-	for (const auto& d : kBuiltinRegistry) {
+	for (const auto& d : kBuiltinTable) {
 		const entry* handler = handler_of(d.name);
 		const bool has_spec = handler != nullptr && !handler->options.empty();
 		if (d.synopsis.empty() == !has_spec)
@@ -5177,7 +5200,7 @@ constexpr bool every_builtin_has_help() {
 }
 
 static_assert(every_builtin_has_help(),
-              "every kBuiltinRegistry name needs exactly one of a synopsis in its "
+              "every kBuiltinTable name needs exactly one of a synopsis in its "
               "registry row or a spec in its kBuiltins row. See issue #148.");
 
 // --- THE NAME INDEX (#321) ----------------------------------------------------
@@ -5196,11 +5219,11 @@ static_assert(every_builtin_has_help(),
 // than any builtin is refused before it is hashed.
 
 constexpr std::uint8_t kNoBuiltin = 0xff;
-static_assert(kBuiltinRegistry.size() < kNoBuiltin, "the name index stores rows as bytes");
+static_assert(kBuiltinTable.size() < kNoBuiltin, "the name index stores rows as bytes");
 
 constexpr std::size_t kLongestBuiltinName = [] {
 	std::size_t longest = 0;
-	for (const auto& d : kBuiltinRegistry)
+	for (const auto& d : kBuiltinTable)
 		longest = std::max(longest, d.name.size());
 	return longest;
 }();
@@ -5237,7 +5260,7 @@ constexpr name_seed find_name_seed() {
 			const std::uint64_t seed = (z ^ (z >> 31)) | 1;
 			std::array<std::uint64_t, (std::size_t{1} << 14) / 64> taken{};
 			bool perfect = true;
-			for (const auto& d : kBuiltinRegistry) {
+			for (const auto& d : kBuiltinTable) {
 				const std::size_t slot = name_slot(name_word(d.name), seed, bits);
 				const std::uint64_t bit = std::uint64_t{1} << (slot % 64);
 				if ((taken[slot / 64] & bit) != 0) {
@@ -5254,24 +5277,24 @@ constexpr name_seed find_name_seed() {
 }
 
 constexpr name_seed kNameSeed = find_name_seed();
-static_assert(kNameSeed.seed != 0, "no perfect hash found for kBuiltinRegistry's names");
+static_assert(kNameSeed.seed != 0, "no perfect hash found for kBuiltinTable's names");
 
 constexpr auto kNameSlots = [] {
 	std::array<std::uint8_t, std::size_t{1} << kNameSeed.bits> slots{};
 	slots.fill(kNoBuiltin);
-	for (std::size_t row = 0; row < kBuiltinRegistry.size(); ++row)
-		slots[name_slot(name_word(kBuiltinRegistry[row].name), kNameSeed.seed,
+	for (std::size_t row = 0; row < kBuiltinTable.size(); ++row)
+		slots[name_slot(name_word(kBuiltinTable[row].name), kNameSeed.seed,
 		                kNameSeed.bits)] = static_cast<std::uint8_t>(row);
 	return slots;
 }();
 
 // Registry row -> kBuiltins row, kNoBuiltin for a name the executor implements.
 constexpr auto kHandlerRow = [] {
-	std::array<std::uint8_t, kBuiltinRegistry.size()> rows{};
+	std::array<std::uint8_t, kBuiltinTable.size()> rows{};
 	rows.fill(kNoBuiltin);
-	for (std::size_t row = 0; row < kBuiltinRegistry.size(); ++row)
+	for (std::size_t row = 0; row < kBuiltinTable.size(); ++row)
 		for (std::size_t b = 0; b < std::size(kBuiltins); ++b)
-			if (kBuiltins[b].name == kBuiltinRegistry[row].name)
+			if (kBuiltins[b].name == kBuiltinTable[row].name)
 				rows[row] = static_cast<std::uint8_t>(b);
 	return rows;
 }();
@@ -5294,18 +5317,18 @@ constexpr executor_builtin executor_builtin_named(std::string_view name) noexcep
 	return executor_builtin::none;
 }
 constexpr auto kExecutorRow = [] {
-	std::array<executor_builtin, kBuiltinRegistry.size()> rows{};
-	for (std::size_t row = 0; row < kBuiltinRegistry.size(); ++row)
-		rows[row] = kBuiltinRegistry[row].home == builtin_home::executor
-			? executor_builtin_named(kBuiltinRegistry[row].name)
+	std::array<executor_builtin, kBuiltinTable.size()> rows{};
+	for (std::size_t row = 0; row < kBuiltinTable.size(); ++row)
+		rows[row] = kBuiltinTable[row].home == builtin_home::executor
+			? executor_builtin_named(kBuiltinTable[row].name)
 			: executor_builtin::none;
 	return rows;
 }();
 // Every row the registry gives the executor is one the executor knows by
 // value, and every other row has a handler here: nothing falls between.
 constexpr bool every_row_dispatches() {
-	for (std::size_t row = 0; row < kBuiltinRegistry.size(); ++row) {
-		const bool executor = kBuiltinRegistry[row].home == builtin_home::executor;
+	for (std::size_t row = 0; row < kBuiltinTable.size(); ++row) {
+		const bool executor = kBuiltinTable[row].home == builtin_home::executor;
 		if (executor && kExecutorRow[row] == executor_builtin::none)
 			return false;
 		if (!executor && kHandlerRow[row] == kNoBuiltin)
@@ -5321,9 +5344,9 @@ static_assert(every_row_dispatches(), "a registry row reaches neither the execut
 		return nullptr;
 	const std::uint8_t row =
 		kNameSlots[name_slot(name_word(name), kNameSeed.seed, kNameSeed.bits)];
-	if (row == kNoBuiltin || kBuiltinRegistry[row].name != name)
+	if (row == kNoBuiltin || kBuiltinTable[row].name != name)
 		return nullptr;
-	return &kBuiltinRegistry[row];
+	return &kBuiltinTable[row];
 }
 
 // The handler a core name dispatches to, or null - an executor builtin or no
@@ -5332,34 +5355,35 @@ static_assert(every_row_dispatches(), "a registry row reaches neither the execut
 	const builtin_descriptor* core = find_core(name);
 	if (core == nullptr)
 		return nullptr;
-	const std::uint8_t row = kHandlerRow[static_cast<std::size_t>(core - kBuiltinRegistry.data())];
+	const std::uint8_t row = kHandlerRow[static_cast<std::size_t>(core - kBuiltinTable.data())];
 	return row == kNoBuiltin ? nullptr : &kBuiltins[row];
 }
 
 constexpr bool index_finds_every_name() {
-	for (const auto& d : kBuiltinRegistry)
+	for (const auto& d : kBuiltinTable)
 		if (find_core(d.name) != &d)
 			return false;
 	return true;
 }
-static_assert(index_finds_every_name(), "the name index lost a kBuiltinRegistry row");
+static_assert(index_finds_every_name(), "the name index lost a kBuiltinTable row");
 
-// zsh's `unfunction` is a builtin only where zsh's grammar is: under the sh
-// and bash presets the name is not found, as dash and bash have it. `builtin`
-// stays in every preset; bash has it.
-constexpr const builtin_descriptor* kUnfunction = find_core("unfunction");
-static_assert(kUnfunction != nullptr);
-// zsh's `unhash` (#444) likewise: neither dash nor bash has it.
-constexpr const builtin_descriptor* kUnhash = find_core("unhash");
-static_assert(kUnhash != nullptr);
+// zsh's `unfunction` and `unhash` (#444) are builtins only where zsh's grammar
+// is: under the sh and bash presets the names are not found, as dash and bash
+// have it. `builtin` stays in every preset; bash has it. And bash's own
+// (#469), `shopt` first, are builtins in its preset alone.
+constexpr const builtin_descriptor* kFirstOfSome =
+	kBuiltinTable.data() + (kBuiltinTable.size() - kBashBuiltins - kZshBuiltins);
+static_assert(find_core("unfunction") == kFirstOfSome && find_core("unhash") == kFirstOfSome + 1 &&
+              find_core("shopt") == kFirstOfSome + 2);
 
-// find_core as `state`'s preset sees the table. Two compares on a found row.
+// find_core as `state`'s preset sees the table. One compare on a found row.
 [[nodiscard]] const builtin_descriptor* find_core(const shell_state& state,
                                                   std::string_view name) noexcept {
 	const builtin_descriptor* core = find_core(name);
-	if (core == kUnfunction || core == kUnhash) [[unlikely]] {
+	if (core >= kFirstOfSome) [[unlikely]] {
 		const emulation shell = state.current_emulation().shell;
-		if (shell == emulation::sh || shell == emulation::bash)
+		if (core >= kFirstOfSome + kZshBuiltins ? shell != emulation::bash
+		                                        : shell == emulation::sh || shell == emulation::bash)
 			return nullptr;
 	}
 	return core;
@@ -5394,9 +5418,10 @@ builtin_result builtin_help(shell_state& state, char** argv) {
 
 	if (*parsed.rest == nullptr) {
 		tl::vector<std::string_view> names;
-		names.reserve(kBuiltinRegistry.size() + state.extension_builtins().size());
-		for (const auto& d : kBuiltinRegistry)
-			names.push_back(d.name);
+		names.reserve(kBuiltinTable.size() + state.extension_builtins().size());
+		for (const auto& d : kBuiltinTable)
+			if (find_core(state, d.name) != nullptr)
+				names.push_back(d.name);
 		if (extensions)
 			for (const extension_builtin& one : state.extension_builtins())
 				names.push_back(one.name);
@@ -5412,7 +5437,7 @@ builtin_result builtin_help(shell_state& state, char** argv) {
 	int status = 0;
 	for (char** at = parsed.rest; *at != nullptr; ++at) {
 		const std::string_view name{*at};
-		const builtin_descriptor* core = find_core(name);
+		const builtin_descriptor* core = find_core(state, name);
 		if (core != nullptr) {
 			if (!core->synopsis.empty()) {
 				out("usage: ");
@@ -5600,7 +5625,7 @@ std::int32_t shell_state::add_extension_builtin(std::string_view name, lesh_buil
                                                 void* userdata) {
 	if (note_unscoped(unscoped::extension))
 		return LESH_ERR_REFUSED;
-	if (find_core(name) != nullptr)
+	if (find_core(*this, name) != nullptr)
 		return LESH_ERR_REFUSED;
 	for (extension_builtin& mine : _registered_builtins)
 		if (mine.name == name) {
@@ -5678,7 +5703,7 @@ builtin_lookup find_builtin(const shell_state& state, std::string_view name) noe
 	builtin_lookup found;
 	// The core first, for the reason classify_builtin's overload below gives.
 	if (const builtin_descriptor* core = find_core(state, name); core != nullptr) {
-		const auto row = static_cast<std::size_t>(core - kBuiltinRegistry.data());
+		const auto row = static_cast<std::size_t>(core - kBuiltinTable.data());
 		found.kind = core->kind;
 		found.output = core->output;
 		found.in_executor = kExecutorRow[row];
@@ -6061,6 +6086,13 @@ bool zsh_refuses_count(const shell_state& state, std::string_view who, char* con
 
 builtin_result refuse_name(const shell_state& state, std::string_view who, std::string_view name) {
 	const int width = static_cast<int>(name.size());
+	if (state.current_emulation().shell == emulation::bash) {
+		if (who == "unset")
+			return {0};  // no variable and no function: nothing to do
+		report("%.*s: `%.*s': not a valid identifier", static_cast<int>(who.size()), who.data(),
+		       width, name.data());
+		return {1};
+	}
 	if (!state.like_zsh()) {
 		report("%.*s: %.*s: bad variable name", static_cast<int>(who.size()), who.data(), width,
 		       name.data());
@@ -6094,8 +6126,13 @@ bool run_builtin(shell_state& state, const builtin_lookup& found, char** argv,
 		// `typeset`, `unset`, `read`, `printf -v`. Every refusal reports through
 		// report_readonly, so asking it here is one rule for all of them. Taken
 		// on every failure, so a refusal POSIX mode reported is not left over.
+		// In bash the builtin fails and the line goes on.
 		if (out.status != 0 && shell_state::take_readonly_report() &&
 		    state.opts().on(zsh_opt::opt::errorabort)) {
+			if (state.current_emulation().shell == emulation::bash) {
+				out.status = 1;
+				return true;
+			}
 			out.flow = control_flow::exit_shell;
 			out.failure = failure_kind::aborts;
 			return true;
@@ -6115,7 +6152,7 @@ bool run_builtin(shell_state& state, const builtin_lookup& found, char** argv,
 		if (out.flow == control_flow::normal && out.status != 0 && !demoted &&
 		    out.failure == failure_kind::usage &&
 		    found.kind == builtin_kind::special && !state.interactive() &&
-		    (!state.like_zsh() || state.opts().on(zsh_opt::opt::posixbuiltins)))
+		    state.opts().on(zsh_opt::opt::posixbuiltins))
 			out.flow = control_flow::exit_shell;
 		return true;
 	}

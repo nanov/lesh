@@ -1385,6 +1385,9 @@ TEST_F(ExecutorTest, ShAndBashEvalReadOneCommandAtATime) {
 	// an alias defined on one line is in effect on the next.
 	for (const emulation e : {emulation::sh, emulation::bash}) {
 		state.install_emulation({e, true});
+		if (e == emulation::bash) {  // whose scripts expand no alias until asked (#469)
+			EXPECT_EQ(run("shopt -s expand_aliases"), 0);
+		}
 		EXPECT_EQ(capture("eval 'echo a\necho b\nfi' 2>/dev/null"), "a\nb\n");
 		EXPECT_EQ(capture("eval 'echo a; if' 2>/dev/null"), "");
 		EXPECT_EQ(capture("unalias -a; eval 'alias x=echo\nx hi'"), "hi\n");
@@ -2936,7 +2939,7 @@ TEST_F(ExecutorTest, CaseModificationRunsEndToEndUnderBash) {
 	EXPECT_EQ(capture("w='a b'; printf '<%s>' ${w^^} \"${w^^}\"; x=AbC; y=${x^^};"
 	                  " case ABC in ${x^^}) echo \" $y\";; esac"),
 	          "<A><B><A B> ABC\n");
-	EXPECT_EQ(run("set -u; echo ${nope^^}; exit 42"), 2) << "an unset name under set -u";
+	EXPECT_EQ(run("set -u; echo ${nope^^}; exit 42"), 1) << "an unset name under set -u";
 }
 
 // ${x/pat/rep} (#240), end to end: the positional parameters per element, the

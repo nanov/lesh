@@ -277,9 +277,10 @@ bool prompt_partner(std::string_view name, std::string_view& partner) noexcept {
 		case 8:
 			return name == "FUNCNEST" || name == "SAVEHIST" || name == "HISTSIZE" ||
 			       name == "MAILPATH" || name == "mailpath" || name == "NO_COLOR" ||
-			       name == "RPROMPT2" || name == "CLICOLOR" || name == "LC_CTYPE";
-		case 9:  return name == "WORDCHARS" || name == "COLORTERM";
-		case 10: return name == "pipestatus" || name == "PIPESTATUS";
+			       name == "RPROMPT2" || name == "CLICOLOR" || name == "LC_CTYPE" ||
+			       name == "BASHOPTS";
+		case 9:  return name == "WORDCHARS" || name == "COLORTERM" || name == "SHELLOPTS";
+		case 10: return name == "pipestatus" || name == "PIPESTATUS" || name == "GLOBIGNORE";
 		case 11: return name == "MODULE_PATH" || name == "module_path";
 		case 12: return name == "LESH_HISTDIR" || is_ui_setting(name);
 		case 14: return name == "CLICOLOR_FORCE" || (name[0] == 'L' && is_ui_setting(name));
@@ -1083,7 +1084,7 @@ namespace {
 
 enum class computed : uint8_t {
 	none, random, seconds, ostype, host, machtype, vendor, cputype, username, logname, status,
-	argc, oldpwd, epochseconds, epochrealtime, home
+	argc, oldpwd, epochseconds, epochrealtime, home, shellopts, bashopts
 };
 
 struct computed_row { std::string_view name; computed what; uint8_t shells; };
@@ -1098,6 +1099,7 @@ constexpr computed_row kComputedRows[] = {
 	{"ARGC", computed::argc, kZshHas}, {"OLDPWD", computed::oldpwd, kZshHas},
 	{"HOME", computed::home, kZshHas}, {"EPOCHSECONDS", computed::epochseconds, kBashHas},
 	{"EPOCHREALTIME", computed::epochrealtime, kBashHas},
+	{"SHELLOPTS", computed::shellopts, kBashHas}, {"BASHOPTS", computed::bashopts, kBashHas},
 };
 constexpr name_filter kComputedNames = [] {
 	name_filter names;
@@ -1268,6 +1270,12 @@ bool shell_state::lookup_computed(std::string_view name, std::string_view& value
 			length = std::snprintf(text, room, "%zu", positional_count());
 			break;
 		case computed::oldpwd: return lookup("PWD", value);
+		case computed::shellopts:
+		case computed::bashopts:
+			_joined_elements.clear();
+			join_bash_options(*this, what == computed::shellopts, _joined_elements);
+			value = _joined_elements;
+			return true;
 		case computed::epochseconds:
 			length = std::snprintf(text, room, "%lld",
 			                       static_cast<long long>(nanoseconds(CLOCK_REALTIME) / 1'000'000'000));
@@ -1282,6 +1290,12 @@ bool shell_state::lookup_computed(std::string_view name, std::string_view& value
 		return false;
 	value = std::string_view{text, std::min(static_cast<size_t>(length), room - 1)};
 	return true;
+}
+
+// $SHELLOPTS and $BASHOPTS, which only bash has and nobody may write (#469).
+bool shell_state::is_bash_option_list(std::string_view name) const noexcept {
+	return current_emulation().shell == emulation::bash &&
+	       (name == "SHELLOPTS" || name == "BASHOPTS");
 }
 
 // A write to $RANDOM seeds it, one to $SECONDS says what it is now. False when
@@ -1900,6 +1914,8 @@ bool shell_state::set_variable(std::string_view name, std::string_view value, co
 	const bool hooked = has_write_hook(name);
 	if (hooked && (name == "RANDOM" || name == "SECONDS") && assign_computed(name, value))
 		return true;
+	if (hooked && is_bash_option_list(name)) [[unlikely]]
+		return false;
 	// The line being edited (#186): a write is the console's to collect, and
 	// outside a bound function it is refused - which every caller reports
 	// through `report_readonly`, worded by the console's reason.
@@ -2049,7 +2065,7 @@ void shell_state::report_readonly(std::string_view who, std::string_view name) {
 	// writer already turns a false `set` into this call, so the wording rides
 	// along from the refusal rather than through sixteen call sites that would
 	// each have to learn a second reason.
-	const char* const why = t_refusal != nullptr ? t_refusal : "is read only";
+	const char* why = t_refusal != nullptr ? t_refusal : "is read only";
 	t_readonly_reported = t_refusal == nullptr;
 	t_refusal = nullptr;
 	if (*why == '\0')
@@ -2067,6 +2083,9 @@ void shell_state::report_readonly(std::string_view who, std::string_view name) {
 			report_zsh(who, "%.*s: %s", static_cast<int>(name.size()), name.data(), why);
 		return;
 	}
+	if (t_readonly_reported && g_diagnostic_state != nullptr &&
+	    g_diagnostic_state->current_emulation().shell == emulation::bash)
+		why = who == "unset" ? "cannot unset: readonly variable" : "readonly variable";
 	if (who.empty()) {
 		report("%.*s: %s", static_cast<int>(name.size()), name.data(), why);
 		return;
@@ -2117,6 +2136,8 @@ tl::vector<shell_state::variable_row> shell_state::variables() const {
 bool shell_state::unset(std::string_view name) {
 	if (name.size() == 10) [[unlikely]]
 		unset_statuses(name);
+	if (kComputedNames.may_have(name) && is_bash_option_list(name)) [[unlikely]]
+		return false;
 	if (kComputedNames.may_have(name)) [[unlikely]]
 		if (const computed what = computed_named(name, current_emulation().shell);
 		    what != computed::none)
@@ -2135,6 +2156,8 @@ bool shell_state::unset(std::string_view name) {
 			_getopts_offset = 0, ++_optind_writes;  // same restart as an assignment; see set()
 		if (name == "FUNCNEST")
 			note_function_nest(nullptr);
+		if (name == "GLOBIGNORE")
+			note_globignore(nullptr);
 		note_history_setting(name, nullptr);
 		note_editor_setting(name);
 		note_write(in_environment(*it));
@@ -2197,6 +2220,8 @@ bool shell_state::run_assignment_hooks(std::string_view name, std::string_view v
 		_commands.clear();
 	if (name == "FUNCNEST")
 		note_function_nest(&value);
+	if (name == "GLOBIGNORE")
+		note_globignore(&value);
 	// A write to $pipestatus stands until the next record (#421).
 	if (name.size() == 10 && name == statuses_name())
 		_status_shadowed = true;
@@ -4355,6 +4380,8 @@ void shell_state::run_rebinding_hooks(std::string_view name, const std::string_v
 		_commands.clear();
 	else if (name == "FUNCNEST")
 		note_function_nest(value);
+	else if (name == "GLOBIGNORE")
+		note_globignore(value);
 	else {
 		note_history_setting(name, value);
 		note_editor_setting(name);
@@ -5141,7 +5168,8 @@ void shell_state::set_zsh_option(size_t row, bool on) noexcept {
 // `emulate -R X`. lesh's own rows (zsh_opt::kLeshTable) are rows like any
 // other, and so are its two presets. Switching INTO lesh's bash preset also
 // writes `banghist` and `bashrematch` though neither is OPT_EMULATE (#346):
-// the preset is lesh's, not zsh's bash = sh.
+// the preset is lesh's, not zsh's bash = sh. `banghist` at a prompt only, as
+// bash's histexpand (#469).
 void shell_state::install_emulation(emulation_mode mode) {
 	note_option_write();
 	note_context_change();
@@ -5151,12 +5179,68 @@ void shell_state::install_emulation(emulation_mode mode) {
 		const zsh_option& o = zsh_opt::at(row);
 		const bool bash_pair = mode.shell == emulation::bash && (row == banghist || row == bashrematch);
 		if (bash_pair || o.emulated(mode.fully))
-			set_zsh_option(row, o.on_in(mode.shell));
+			set_zsh_option(row, o.on_in(mode.shell) &&
+			                        !(bash_pair && row == banghist && !_interactive));
 	}
+	// bash's expand_aliases is on at a prompt and off in a script (#469).
+	if (mode.shell == emulation::bash && _interactive)
+		_options.set(zsh_opt::opt::aliases, true);
+	_options.shopts = 0;
+	_options.flags &= ~zsh_opt::kBashGlobNote;
 	_emulation = mode;
 	_status_style = statuses_style_of(mode.shell);
 	_records_mask = records_mask_of(_status_style);
 	_signals.set_debug_style(mode.shell == emulation::bash);
+	if (mode.shell == emulation::bash) {
+		std::string_view ignore;
+		if (lookup("GLOBIGNORE", ignore) && !ignore.empty())
+			note_globignore(&ignore);
+	}
+}
+
+void shell_state::note_bash_glob(std::string_view ignore) noexcept {
+	if (!ignore.empty() || (_options.shopts & (shopt::kGlobStar | shopt::kShowDots)) != 0)
+		_options.flags |= zsh_opt::kBashGlobNote;
+	else
+		_options.flags &= ~zsh_opt::kBashGlobNote;
+}
+
+void shell_state::note_globignore(const std::string_view* value) noexcept {
+	if (_emulation.shell != emulation::bash)
+		return;
+	note_option_write();
+	if (value == nullptr)
+		_options.set(zsh_opt::opt::globdots, false);
+	else if (!value->empty())
+		_options.set(zsh_opt::opt::globdots, true);
+	note_bash_glob(value != nullptr ? *value : std::string_view{});
+}
+
+parameter_source::bash_glob shell_state::bash_glob_settings() const {
+	bash_glob out{.star = (_options.shopts & shopt::kGlobStar) != 0,
+	              .dot_dirs = (_options.shopts & shopt::kShowDots) != 0,
+	              .ignore = {}};
+	(void)lookup("GLOBIGNORE", out.ignore);
+	return out;
+}
+
+bool shell_state::shopt_on(size_t row) const noexcept {
+	const shopt::descriptor& d = shopt::kTable[row];
+	if (d.what == shopt::kind::option)
+		return zsh_option_on(static_cast<size_t>(zsh_opt::row(d.option))) != d.inverted;
+	return ((_options.shopts >> row & 1U) != 0) != d.on_by_default;
+}
+
+void shell_state::set_shopt(size_t row, bool on) noexcept {
+	const shopt::descriptor& d = shopt::kTable[row];
+	if (d.what == shopt::kind::option) {
+		set_zsh_option(static_cast<size_t>(zsh_opt::row(d.option)), on != d.inverted);
+		return;
+	}
+	note_option_write();
+	const uint64_t bit = uint64_t{1} << row;
+	_options.shopts = on == d.on_by_default ? _options.shopts & ~bit : _options.shopts | bit;
+	note_bash_glob(bash_glob_settings().ignore);
 }
 
 uint32_t shell_state::intern_sticky(sticky_emulation sticky) {

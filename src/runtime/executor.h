@@ -812,6 +812,10 @@ private:
 		if (exit_script && !_state.interactive()) {
 			_no_match = true;
 			_exit_requested = true;
+			// bash's status for it in `bash -c` is 127, and 1 in a script.
+			if (_state.current_emulation().shell == emulation::bash && !_state.in_subshell() &&
+			    _state.is_command_string())
+				_exit_from_math = 127;
 			_state.set_last_status(1);
 			return;
 		}
@@ -834,6 +838,13 @@ private:
 			return true;
 		return _state.opts().on(zsh_opt::opt::nomatch) && may_glob(text);
 	}
+	// Whether a file redirection's target is globbed: where may_fail_to_match
+	// says so, and in bash wherever a pattern is written in it (#469).
+	[[nodiscard]] bool may_glob_target(std::string_view text) const noexcept {
+		return may_fail_to_match(text) ||
+		       (_state.opts().on(zsh_opt::opt::basharrays) &&
+		        text.find_first_of("*?[(") != std::string_view::npos && may_glob(text));
+	}
 	[[nodiscard]] bool may_glob(std::string_view text) const noexcept;
 	// zsh's cshnullglob (#338): a command, `for` list or array whose patterns
 	// all matched nothing fails as nomatch does, worded `no match`.
@@ -854,6 +865,20 @@ private:
 		if (_open_ended_by != 0) [[unlikely]]
 			return 128 + std::exchange(_open_ended_by, 0);
 		return _no_match || _state.current_emulation().shell != emulation::sh ? 1 : 2;
+	}
+	// bash's reading of the same abort (#469): it takes the rest of the LINE,
+	// and the script, the `eval` or the `.` it is on goes on with its next one.
+	// In a subshell, and under `set -e`, the shell ends.
+	// bash runs a `$( )` without the shell's `set -e` unless shopt's
+	// inherit_errexit is on (#469).
+	void clear_inherited_errexit() noexcept {
+		if (_state.current_emulation().shell == emulation::bash &&
+		    (_state.opts().shopts & shopt::kInheritErrexit) == 0)
+			_state.mutable_opts().exit_on_error = false;
+	}
+	[[nodiscard]] bool abandons_line() const noexcept {
+		return _state.current_emulation().shell == emulation::bash && !_state.in_subshell() &&
+		       !_state.opts().exit_on_error;
 	}
 	// Where an `eval`, a dot script or a prompt line contains that abort:
 	// true when one reached it, having cleared it.

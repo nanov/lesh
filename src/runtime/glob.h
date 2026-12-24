@@ -46,6 +46,11 @@ enum glob_flag : uint8_t {
 	glob_mark_dirs = 1u << 1,     // markdirs: a directory gets a trailing `/`
 	glob_numeric_sort = 1u << 2,  // numericglobsort: digit runs sort by value
 	glob_recursive = 1u << 3,     // zsh outside shglob: `**/` and `***/` recurse
+	glob_star = 1u << 4,          // bash's globstar: `**/` recurses and a last `**`
+	                              // is everything below, directories included
+	glob_dot_dirs = 1u << 5,      // bash without globskipdots: `.*` finds `.` and `..`
+	glob_plain_names = 1u << 6,   // bash's nocaseglob: a part of the path that is no
+	                              // pattern keeps its case, where zsh looks for it in any
 };
 
 // zsh's glob qualifiers, the `(...)` that ends a word under bareglobqual or the

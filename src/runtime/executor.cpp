@@ -754,7 +754,7 @@ bool tree_walking_executor::apply_redirection(const tree& t, node_index n,
 	                    !_state.opts().on(zsh_opt::opt::ignorebraces);
 	// zsh globs a file operator's target too; under nomatch (#338) one that
 	// matches nothing is an error, and one that matches is the file it names.
-	const bool globbed = !braced && self.children_count == 1 && may_fail_to_match(target_text) &&
+	const bool globbed = !braced && self.children_count == 1 && may_glob_target(target_text) &&
 	                     (op_token.kind == token_kind::great || op_token.kind == token_kind::dgreat ||
 	                      op_token.kind == token_kind::clobber || op_token.kind == token_kind::less);
 	// `cat < <(ls)` (#400): the target node's expansion, which reads the token's
@@ -3201,8 +3201,8 @@ int tree_walking_executor::run_input(std::string_view source, bool echo_when_ver
 		}
 		// zsh's error abort abandons the LINE of an interactive shell, which
 		// reads on; a script exits 1 below (abort_to_eval).
-		if (_state.interactive() && contain_abort())
-			status = 1;
+		if (_aborting && (_state.interactive() || abandons_line()) && contain_abort())
+			status = _state.last_status();
 		// `_input_ended` is a `return` outside any function or dot script, which
 		// dash and zsh both answer by ending the input. Not folded into
 		// `_exit_requested`: that flag is `exit`, and every construct that stops
@@ -4785,8 +4785,14 @@ int tree_walking_executor::arith_clause(std::string_view text, int empty_status,
 		return empty_status;
 	expander ex = make_expander();
 	int64_t value = 0;
-	if (ex.evaluate_arithmetic_command(text, value, blank_is_zero) != expansion_status::ok)
-		return 2;
+	if (ex.evaluate_arithmetic_command(text, value, blank_is_zero) != expansion_status::ok) {
+		if (!_state.opts().on(zsh_opt::opt::basharrays))
+			return 2;
+		// bash's is 1, and `set -u` ends the shell from in here too.
+		if (ex.zsh_exit())
+			zsh_expansion_failed(true);
+		return 1;
+	}
 	return value != 0 ? 0 : 1;
 }
 
@@ -4955,7 +4961,7 @@ int tree_walking_executor::run_case(const tree& t, node_index n) {
 	const bool last = is_claimed(t, n);
 	// Under extendedglob or kshglob the items are tested by the matcher's
 	// dialect: a second copy of the loop, so the plain one is unchanged.
-	if ((_state.opts().flags & zsh_opt::kPatternOptions) != 0) [[unlikely]]
+	if ((_state.opts().flags & zsh_opt::kPatternOptions) != zsh_opt::kPatternOff) [[unlikely]]
 		return run_case_dialect(t, self, ex, text, last);
 	return run_case_items<false>(t, self, ex, text, last);
 }
@@ -5361,7 +5367,7 @@ int tree_walking_executor::run_eval_builtin(std::string_view source) {
 	const int status = run_source(source, /*echo_as_read=*/false, {}, /*claim_last=*/false,
 	                              /*whole=*/shell == emulation::zsh || shell == emulation::lesh);
 	// zsh's error abort stops here: the eval returns 1 (abort_to_eval).
-	return contain_abort() ? 1 : status;
+	return contain_abort() ? _state.last_status() : status;
 }
 
 int tree_walking_executor::run_source(std::string_view source, bool echo_as_read,
@@ -5466,6 +5472,8 @@ int tree_walking_executor::run_source(std::string_view source, bool echo_as_read
 		// whichever copy last remembered to grow them.
 		status = run_parsed(parsed, source_kind::nested);
 		_state.forget_origin(parsed);
+		if (_aborting && abandons_line() && contain_abort())
+			status = _state.last_status();
 		// `status` and not `_state.last_status()`: run_parsed already re-reads the
 		// state for every unwind it can take - so the two agree wherever the old loop
 		// re-read - and it returns 2 for a syntax error, which is BEFORE any command
@@ -5582,16 +5590,29 @@ bool tree_walking_executor::search_path_for_dot(std::string_view name,
 	} else if (here_first && ::access(tl::string{operand}.c_str(), R_OK) == 0) [[unlikely]] {
 		// zsh's `source` looks in the current directory before $path.
 		path.assign(operand);
-	} else if (!search_path_for_dot(operand, path)) {
-		if (_state.opts().on(zsh_opt::opt::zshdiagnostics)) [[unlikely]]
-			return dot_not_found(operand, ENOENT, status);
-		report(".: %.*s: not found",
-		       static_cast<int>(operand.size()), operand.data());
-		status = kDotNotFound;
-		return false;
+	} else if ((_state.opts().shopts & shopt::kNoSourcePath) != 0 ||
+	           !search_path_for_dot(operand, path)) {
+		// bash looks in the current directory after $PATH, or, with shopt's
+		// sourcepath off, only there.
+		if (_state.current_emulation().shell == emulation::bash) {
+			path.assign(operand);
+		} else {
+			if (_state.opts().on(zsh_opt::opt::zshdiagnostics)) [[unlikely]]
+				return dot_not_found(operand, ENOENT, status);
+			report(".: %.*s: not found",
+			       static_cast<int>(operand.size()), operand.data());
+			status = kDotNotFound;
+			return false;
+		}
 	}
 	std::FILE* f = std::fopen(path.c_str(), "rb");
 	if (f == nullptr) {
+		// Not fatal to a bash script, `.` being special only in posix mode.
+		if (_state.current_emulation().shell == emulation::bash) {
+			report("%s: %s", path.c_str(), std::strerror(errno));
+			status = 1;
+			return true;
+		}
 		if (_state.opts().on(zsh_opt::opt::zshdiagnostics)) [[unlikely]]
 			return dot_not_found(operand, errno, status);
 		report(".: %s: %s", path.c_str(), std::strerror(errno));
@@ -5904,7 +5925,8 @@ bool tree_walking_executor::try_run_function(const tree& t, tl::arena_array<char
 	// zsh's getopts frame, by the caller's posixbuiltins; put back after the
 	// call's locals, so a `local OPTIND` is gone before the caller's returns.
 	shell_state::optind_frame optind;
-	if (!_state.opts().on(zsh_opt::opt::posixbuiltins))
+	if (!_state.opts().on(zsh_opt::opt::posixbuiltins) &&
+	    _state.current_emulation().shell != emulation::bash)
 		_state.enter_optind_frame(optind);
 	// STICKY EMULATION (#286): a function defined under `emulate X -c` runs
 	// under X, unless the caller already is in that same sticky emulation, and
@@ -6424,8 +6446,10 @@ bool tree_walking_executor::build_argv(const tree& t, node_index n,
 	// there fails that command, status 1, and nothing is abandoned: `/bin/echo
 	// *.none; echo after` prints `after` in `zsh -f`, and `command` always names
 	// an external command. A builtin's or a function's words abort (#338).
+	// Not in bash, where failglob abandons the line whatever the command is.
 	if (named_before_failure && ex.unmatched_glob() &&
-	    _state.opts().on(zsh_opt::opt::errorabort)) [[unlikely]] {
+	    _state.opts().on(zsh_opt::opt::errorabort) &&
+	    !_state.opts().on(zsh_opt::opt::basharrays)) [[unlikely]] {
 		const std::string_view name = fields[0];
 		if (name == "command" || (classify_builtin(_state, name) == builtin_kind::none &&
 		                          !_state.has_function(name))) {
@@ -6750,6 +6774,10 @@ bool tree_walking_executor::may_glob(std::string_view text) const noexcept {
 			case '*':
 			case '?':
 				return true;
+			case '(':  // of `@(...)` and its kin; `?(` and `*(` returned above
+				if (_state.opts().on(zsh_opt::opt::kshglob))
+					return true;
+				break;
 			case '[':
 				if (text.find(']', i + 1) != std::string_view::npos)
 					return true;
@@ -6835,7 +6863,7 @@ bool tree_walking_executor::redirections_fit_spawn(const tree& t, node_index com
 		// close-on-exec cleared for just that command (inherit_process_subs).
 		if ((t.token_at(r.last_token).flags & syntax::flag_process_sub) != 0 ||
 		    !expands_without_effects(target, _state.opts().error_on_unset) ||
-		    may_fail_to_match(target))
+		    may_glob_target(target))
 			return false;
 		const token_kind op = syntax::redirect_operator(t, r).kind;
 		switch (op) {
@@ -8599,7 +8627,7 @@ void tree_walking_executor::trace_command(const tl::arena_array<std::string_view
 	// The failure exits a NON-INTERACTIVE shell. An interactive one reports and
 	// survives, which is exec-p.tst's 'executing non-existing command (relative,
 	// interactive)' case - dash fails that one by exiting anyway.
-	if (fatal)
+	if (fatal && ((_state.opts().shopts & shopt::kExecFail) == 0 || _state.in_subshell()))
 		_exit_requested = true;
 	return status;
 }
@@ -9454,7 +9482,8 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 	// because each applies the prefix somewhere else - a builtin's is applied in
 	// this process, an external command's in the CHILD, where a refusal could no
 	// longer exit the shell, and a regular builtin's not at all yet.
-	for (const auto& a : assignments) {
+	for (size_t i = 0; i < assignments.size(); ++i) {
+		const std::string_view a = assignments[i];
 		const size_t eq = a.find('=');
 		if (eq == std::string_view::npos || !_state.is_readonly(a.substr(0, eq)))
 			continue;
@@ -9482,6 +9511,15 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 		// after the fds are back - onto the terminal, which is the leak this fixes.
 		flush_command_streams();
 		restore_fds(saved);
+		// bash runs the command without the refused one (#469).
+		if (redirected && _state.current_emulation().shell == emulation::bash) {
+			(void)shell_state::take_readonly_report();
+			for (size_t k = i + 1; k < assignments.size(); ++k)
+				assignments[k - 1] = assignments[k];
+			assignments.truncate(assignments.size() - 1);
+			--i;
+			continue;
+		}
 		// zsh applies an EXTERNAL command's prefix in the child it forked, so
 		// the refusal fails that command, status 1, and nothing is abandoned:
 		// `r=2 /bin/echo; echo after` prints `after` in `zsh -f`. zsh's
@@ -11260,7 +11298,7 @@ bool tree_walking_executor::capture_without_fork(const tree& inner, tl::arena_ar
 			inner.text_of_token(inner.token_at(inner[redirect].last_token));
 		if ((inner.token_at(inner[redirect].last_token).flags & syntax::flag_process_sub) != 0 ||
 		    !expands_without_effects(operand, _state.opts().error_on_unset) ||
-		    may_fail_to_match(operand))
+		    may_glob_target(operand))
 			return false;
 		const origin_guard origin{_state};
 		_state.set_command_origin(inner, inner.span_of(inner[redirect]).offset);
@@ -11676,6 +11714,8 @@ bool tree_walking_executor::capture_in_layer(const tree& inner, std::string_view
 	text.clear();
 	// The layer's frame saved the sink in force; leave_layer puts it back.
 	_state.set_captured_output(&text);
+	if (_state.opts().exit_on_error)
+		clear_inherited_errexit();
 	entry.lazy = true;
 	entry.sink = &text;
 	++_capture_layers;
@@ -12218,7 +12258,7 @@ bool tree_walking_executor::builtin_fits_layer(const builtin_lookup& builtin,
 	    name == "local" || name == "typeset" || name == "declare" || name == "integer" ||
 	    name == "float" || name == "cd" || name == "pushd" || name == "popd" || name == "dirs" ||
 	    name == "getopts" || name == "unfunction" || name == "setopt" || name == "unsetopt" ||
-	    name == "whence" || name == "which" || name == "where" || name == "unalias" ||
+	    name == "shopt" || name == "whence" || name == "which" || name == "where" || name == "unalias" ||
 	    name == "unhash")
 		return true;
 	// Every form of these either lists on fd 1 or makes a change the layer
@@ -12480,6 +12520,7 @@ substitution_result tree_walking_executor::capture(std::string_view code,
 		// PARENT's EXIT trap ran inside every command substitution - `trap 'echo T'
 		// EXIT; x=$(echo body)` put T into x.
 		_state.enter_subshell();
+		clear_inherited_errexit();
 		_exit_trap_ran = false;
 		// ONE COMPLETE COMMAND AT A TIME, the way every other shell input is read.
 		// A substituted body is shell input like any other: POSIX 2.3.1 has the

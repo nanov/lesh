@@ -50,13 +50,14 @@ TEST(EmulationTable, TheMasksAreZshs) {
 }
 
 // The two lesh columns (#329): lesh is zsh on every row, bash is sh but for
-// four rows (#347 added ignoreclosebraces), and lesh's own rows carry all six columns.
+// a few rows (#347 added ignoreclosebraces, #469 the last three), and lesh's own rows carry all six columns.
 TEST(EmulationTable, TheLeshColumnsAreDerived) {
 	for (size_t row = 0; row < zsh_opt::kRowCount; ++row) {
 		const zsh_option& o = zsh_opt::at(row);
 		EXPECT_EQ(o.on_in(emulation::lesh), o.on_in(emulation::zsh)) << o.name;
 		if (row < zsh_opt::kTable.size() && o.name != "banghist" && o.name != "bashrematch" &&
-		    o.name != "ignorebraces" && o.name != "ignoreclosebraces")
+		    o.name != "ignorebraces" && o.name != "ignoreclosebraces" && o.name != "aliases" &&
+		    o.name != "appendhistory" && o.name != "posixbuiltins")
 			EXPECT_EQ(o.on_in(emulation::bash), o.on_in(emulation::sh)) << o.name;
 	}
 	EXPECT_TRUE(zsh_opt::kTable[row_of("bashrematch")].on_in(emulation::bash));
@@ -283,6 +284,7 @@ TEST_F(Emulate, DashLIsLocalToTheFunction) {
 }
 
 TEST_F(Emulate, AnySwitchIntoBashSetsBanghistAndBashrematch) {
+	state.set_interactive(true);  // bash's histexpand is off in a script (#469)
 	state.install_emulation({emulation::sh, true});
 	EXPECT_FALSE(on(state, "banghist"));
 	EXPECT_FALSE(on(state, "bashrematch"));

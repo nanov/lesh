@@ -44,7 +44,8 @@ std::string_view intern(tl::arena_blocks& blocks, std::string_view text) {
 // which is kept as written.
 void expand_component(tl::arena_blocks& blocks, std::string_view dir,
                       std::string_view component, std::string_view separators,
-                      bool is_last, bool dots, path_list& results, uint8_t dialect) {
+                      bool is_last, bool dots, path_list& results, uint8_t dialect,
+                      bool dot_dirs) {
 	DIR* handle = opendir(dir.empty() ? "." : dir.data());
 	if (handle == nullptr)
 		return;
@@ -57,9 +58,10 @@ void expand_component(tl::arena_blocks& blocks, std::string_view dir,
 		// directory itself and its parent, which is how `rm -rf .*` reaches up a
 		// level. bash 5.2's default (globskipdots) and zsh's; dash returns both
 		// (#273).
-		if (name == "." || name == "..")
+		const bool dot_dir = name == "." || name == "..";
+		if (dot_dir && !dot_dirs)
 			continue;
-		if (!pattern_match(pattern, name, /*period_is_special=*/!dots))
+		if (!pattern_match(pattern, name, /*period_is_special=*/!dots || dot_dir))
 			continue;
 		if (!is_last && entry->d_type != DT_DIR && entry->d_type != DT_LNK && entry->d_type != DT_UNKNOWN)
 			continue;
@@ -112,6 +114,24 @@ void expand_recursive(tl::arena_blocks& blocks, std::string_view dir, bool dots,
 		}
 		closedir(handle);
 	}
+}
+
+// bash's globstar with `**` last: every file and directory below `dir`, as
+// paths, directories without a slash - and `dir` itself where the word named
+// one: `a/**` begins with `a/`, and `*/**` with `a`, a name the walk `found`.
+void expand_everything(tl::arena_blocks& blocks, std::string_view dir, bool found, bool dots,
+                       path_list& into) {
+	if (!dir.empty()) {
+		struct stat st;
+		if (::stat(dir.data(), &st) != 0 || !S_ISDIR(st.st_mode))
+			return;
+		into.push(found ? intern(blocks, dir.substr(0, dir.find_last_not_of('/') + 1)) : dir);
+	}
+	path_list dirs{blocks.pool(), 0};
+	expand_recursive(blocks, dir, dots, false, dirs);
+	for (const std::string_view parent : dirs)
+		expand_component(blocks, parent, "*", {parent.data() + parent.size(), 0}, true, dots, into,
+		                 0, false);
 }
 
 // The top-level `~` of an extendedglob pattern, or npos: what follows it is
@@ -370,10 +390,14 @@ bool expand_walk(tl::arena_blocks& blocks, std::string_view pattern,
 	// metacharacters arrived quoted: `a\*b` holds no live `*` and is not a pattern
 	// at all, so it costs no directory scan either (#210).
 	if (!forced && !is_pattern(pattern) &&
-	    !(dialect != 0 && needs_extended(pattern, dialect)))
+	    !(dialect != 0 &&
+	      needs_extended(pattern, static_cast<uint8_t>(dialect & ~pattern_nocase))))
 		return false;
 	if (pattern.empty()) [[unlikely]]
 		return false;
+
+	const auto names_dialect = static_cast<uint8_t>(
+		(flags & glob_plain_names) != 0 ? dialect & ~pattern_nocase : dialect);
 
 	// Every path in a list is empty or ends in the separator run that followed
 	// its last component IN THE WORD: `d//*` expands to `d//e`, as in bash, dash
@@ -394,6 +418,7 @@ bool expand_walk(tl::arena_blocks& blocks, std::string_view pattern,
 	path_list* next = &second_list;
 	const size_t base = out.size();
 
+	bool found = false;  // the walk scanned a directory for a component before this one
 	size_t at = run_end(0);
 	// The empty literal is NUL-terminated already; a leading `/` run is copied.
 	current->push(at == 0 ? std::string_view{""} : intern(blocks, pattern.substr(0, at)));
@@ -422,7 +447,8 @@ bool expand_walk(tl::arena_blocks& blocks, std::string_view pattern,
 		// `]`, but a bracket expression cannot span a `/`, so neither component
 		// is a pattern and neither is scanned.
 		const bool scanned =
-			is_pattern(component) || (dialect != 0 && needs_extended(component, dialect));
+			is_pattern(component) ||
+			(names_dialect != 0 && needs_extended(component, names_dialect));
 		// zsh's recursive step: `**/` or `***/` names every directory below.
 		if ((flags & glob_recursive) != 0 && !is_last &&
 		    (component == "**" || component == "***")) [[unlikely]] {
@@ -434,10 +460,32 @@ bool expand_walk(tl::arena_blocks& blocks, std::string_view pattern,
 			at = next_at;
 			continue;
 		}
+		// bash's globstar (#469). `**/**/` is one step: a second would name every
+		// directory again.
+		if ((flags & glob_star) != 0 && component == "**") [[unlikely]] {
+			at = next_at;
+			if (!is_last) {
+				while (pattern.substr(at, 3) == "**/")
+					at = run_end(at + 2);
+				if (at < pattern.size() && pattern.substr(at) != "**") {
+					for (const std::string_view dir : *current)
+						expand_recursive(blocks, dir, (flags & glob_dots) != 0, false, *next);
+					std::swap(current, next);
+					found = true;
+					continue;
+				}
+			}
+			// A `**/` that ends the word keeps the directories alone, below.
+			for (const std::string_view dir : *current)
+				expand_everything(blocks, dir, found, (flags & glob_dots) != 0, out);
+			break;
+		}
+		found |= scanned;
 		for (const std::string_view dir : *current) {
 			if (scanned) {
 				expand_component(blocks, dir, component, separators, is_last,
-				                 (flags & glob_dots) != 0, into, dialect);
+				                 (flags & glob_dots) != 0, into, dialect,
+				                 (flags & glob_dot_dirs) != 0);
 				continue;
 			}
 			// A literal component: extend without a directory scan - a non-last

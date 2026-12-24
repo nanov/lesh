@@ -72,6 +72,9 @@ public:
 		// and zsh's `=(cmd)`. See lexer::allow_process_subs.
 		process_substitution = 1u << 7,
 		equals_substitution = 1u << 8,
+		// bash's extglob (#469): `@(...)`, `*(...)`, `+(...)`, `?(...)` and
+		// `!(...)` are part of a word. See lexer::allow_ksh_groups.
+		ksh_groups_in_words = 1u << 9,
 	};
 	[[nodiscard]] virtual uint16_t grammar_options() const noexcept { return 0; }
 };
