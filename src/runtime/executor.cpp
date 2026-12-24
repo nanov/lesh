@@ -6462,7 +6462,7 @@ int tree_walking_executor::run_subshell(const tree& t, node_index n) {
 	}
 	// With no terminal to hand over, the body runs in a layer of this process
 	// instead (#331 phase 6): see subshell_fits_layer.
-	if (subshell_fits_layer()) {
+	if (subshell_fits_layer() && !_state.reads_own_pid(t.text_of(t[n]))) {
 		if (const int status = run_subshell_as_layer(t, n); status != kLayerRefused)
 			return status;
 	}

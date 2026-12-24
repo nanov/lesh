@@ -45,4 +45,4 @@ f() { local FUNCNAME; echo $? $FUNCNAME; }; f 2>/dev/null; f() { local FUNCNAME=
 --- scopes: $BASHPID is the process that reads it, functions included
 [ $BASHPID = $$ ] && echo same; f() { echo $BASHPID; }
 for p in "$(echo $BASHPID)" "$(f)" "$(eval 'echo $BASHPID')"; do [ "$p" != $$ ] && echo other; done
-echo $BASHPID | { read p; [ "$p" != $$ ] && echo other; }; BASHPID=3; [ $BASHPID = $$ ]; echo $?
+(f; echo $BASHPID) | uniq | grep -c .; ([ $BASHPID != $$ ] && echo other); echo $BASHPID | { read p; [ "$p" != $$ ] && echo other; }; BASHPID=3; [ $BASHPID = $$ ]; echo $?
