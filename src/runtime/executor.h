@@ -1137,6 +1137,9 @@ private:
 	// Performs the redirections of a command that has NO command name, in a
 	// subshell, and returns the status POSIX gives that command.
 	int run_redirections_only(const syntax::tree& t, syntax::node_index n);
+	[[gnu::noinline, gnu::cold]] int assign_redirected(const syntax::tree& t, syntax::node_index n,
+	                                                   tl::arena_blocks& blocks,
+	                                                   uint64_t substitutions_before);
 
 	// Expands a command's words into a NUL-terminated argv whose bytes `blocks`
 	// owns - the caller's owner, declared beside the argv it fills, because past

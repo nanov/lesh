@@ -177,6 +177,8 @@ public:
 	}
 	[[nodiscard]] bool home_directory_of(std::string_view user,
 	                                     std::string_view& out) const override;
+	[[nodiscard]] bool stacked_directory(char sign, std::string_view digits,
+	                                     std::string_view& out) const;
 	[[nodiscard]] std::string_view ifs() const override;
 	[[nodiscard]] int last_status_value() const override { return _last_status; }
 	[[nodiscard]] int process_id_value() const override { return _pid; }

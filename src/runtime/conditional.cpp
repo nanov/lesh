@@ -408,7 +408,10 @@ int tree_walking_executor::condition_regex(std::string_view subject, std::string
 	char error[256];
 	const regex_t* re = _regex_cache.get(pattern, flags, locale, error, sizeof error);
 	if (re == nullptr) {
-		report("failed to compile regex: %s", error);
+		if (_state.like_zsh())
+			report_zsh({}, "failed to compile regex: %s", error);
+		else
+			report("failed to compile regex: %s", error);
 		return _state.opts().on(zsh_opt::opt::rematcherrorstatus) ? 2 : 1;
 	}
 

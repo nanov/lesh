@@ -79,3 +79,6 @@ f() { :; }; { time :; time f; time { true; }; } 2>&1; echo done
 
 --- wait on a disowned job is not a child
 sleep 0.1 &!; wait $!; echo $?
+
+--- assignments with a redirection are made and complain under it
+readonly x=1; (x=2 2>/dev/null; print no); print $?; (x=(2) 2>/dev/null; print no); print $?; y=$(print a; print b >&2) 2>/dev/null; print $y; z=1 >/nonexistent/f 2>/dev/null; print $? "[$z]"; integer i; (i=1+ 2>/dev/null); print $?; set -x; w=1 2>/dev/null

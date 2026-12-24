@@ -1592,6 +1592,11 @@ std::string_view shell_state::home_directory() const {
 bool shell_state::home_directory_of(std::string_view user, std::string_view& out) const {
 	if (user.empty())
 		return false;
+	if (const char c = user[0]; (c == '+' || c == '-' || (c >= '0' && c <= '9')) &&
+	                            _emulation.shell != emulation::sh) [[unlikely]]
+		if (const std::string_view digits = user.substr(c == '+' || c == '-');
+		    digits.find_first_not_of("0123456789") == std::string_view::npos)
+			return stacked_directory(c, digits, out);
 	// zsh looks at its named directories and the parameters first (#444).
 	const bool zsh = has_zsh_tables_preset();
 	if (zsh && named_directory_of(user, out))
@@ -1616,6 +1621,27 @@ bool shell_state::home_directory_of(std::string_view user, std::string_view& out
 		return false;
 	out = home;
 	return remember();
+}
+
+// zsh's and bash's `~+` and `~-`, $PWD and $OLDPWD, and `~2`, `~+2` and `~-2`, a
+// directory of the stack counted from its top or, for the last, from its end.
+bool shell_state::stacked_directory(char sign, std::string_view digits,
+                                    std::string_view& out) const {
+	if (digits.empty())
+		return (sign == '-' && lookup("OLDPWD", out)) ||
+		       ((sign == '+' || like_zsh()) && lookup("PWD", out));
+	const auto& stack = directory_stack();
+	const numeric_result n = parse_integer(digits, numeric_site::dir_stack_index);
+	const size_t count = stack.size() + 1;  // the working directory is the first
+	if (n.status != numeric_parse::ok || static_cast<uint64_t>(n.value) >= count)
+		return false;
+	auto at = static_cast<size_t>(n.value);
+	if (sign == (_options.on(zsh_opt::opt::pushdminus) ? '+' : '-'))
+		at = count - 1 - at;
+	if (at == 0)
+		return lookup("PWD", out);
+	out = stack[at - 1].view();
+	return true;
 }
 
 std::string_view shell_state::ifs() const {
@@ -2119,6 +2145,8 @@ uint8_t shell_state::numeric_precision(std::string_view name) const noexcept {
 }
 
 bool shell_state::assign_parameter(std::string_view name, std::string_view value) {
+	if (name[0] >= '0' && name[0] <= '9') [[unlikely]]
+		return assign_positional(name, value, false);
 	// `${x=default}`. Reported here rather than in the expander, because the
 	// expander must not know what a variable table is - and dash words this one
 	// like a plain assignment too.

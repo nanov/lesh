@@ -77,3 +77,9 @@ for f in '${x^^}' '${x,}' '${x~~}' '${x^[a]}'; do (x=ab; eval "echo $f"; echo no
 
 --- "${@:-x}" with arguments is a field each, and $[...] is $((...)) (#469)
 n() { print $#; }; set -- a "b c"; n "${@:-x}"; n "${@-x}"; n "${*:-x}"; n "x${@:-x}y"; set --; n "${@:-x y}"; a=(3 4); i=2; print $[a[i]*2] "$[ (1+2)*3 ]" x$[1]y
+
+--- ${1:=w} assigns a positional parameter
+f() { : ${3:=x}; print $# "[$2]" $3; : ${1::=q}; print $1; : ${4:-no}; print $#; }; f a
+
+--- $#a[2] is the length of an element or of a range
+a=(aa bbb c); s=hello; typeset -A h=(k val); n=2; print $#a[2] $#a[n] $#a[2,3] $#s[2,3] $#h[k] $#a[-1] "$#a[1]"; (( $#a[2] > 2 )); print $?; print $(( $#a[2] + 1 ))

@@ -10329,6 +10329,27 @@ int tree_walking_executor::wait_background_pipeline(const background_pipeline& j
 	return job.pipefail ? rightmost_failure : last_status;
 }
 
+// `x=1 2>/dev/null` in zsh: the assignments are made, and complain, under the
+// redirections. POSIX's shells only try those, in a child.
+int tree_walking_executor::assign_redirected(const tree& t, node_index n, tl::arena_blocks& blocks,
+                                             uint64_t substitutions_before) {
+	const process_sub_scope process_subs{*this};
+	tl::arena_array<saved_fd> saved{_pool, 4};
+	flush_command_streams();
+	tl::arena_array<std::string_view> traced{_pool, 4};
+	int status = redirection_error_status();
+	const bool redirected = apply_redirections(t, n, &saved);
+	if (redirected)
+		status = apply_assignments_in_order(t, n, blocks, traced);
+	flush_command_streams();
+	restore_fds(saved);
+	if (!redirected || status != 0)
+		return status;
+	if (_state.opts().trace)
+		trace_command(traced, nullptr);
+	return _substitutions != substitutions_before ? _state.last_status() : 0;
+}
+
 int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 	// A command with NO WORDS AT ALL is not a command: it is what is left when an
 	// alias substituted to nothing but blanks, and POSIX leaves `$?` alone for it.
@@ -10376,6 +10397,8 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 		// through: dash leaves x UNSET after `x=1 </missing` and sets it after
 		// `x=1 </dev/null`. Forking is skipped when there is nothing to redirect,
 		// because a bare `x=1` is the most common command in any script.
+		if (redirected_only && _state.like_zsh() && t[t.child_of(t[n], 0)].kind != node_kind::redirect)
+			return assign_redirected(t, n, blocks, substitutions_before);
 		if (redirected_only) {
 			const int status = run_redirections_only(t, n);
 			if (status != 0)

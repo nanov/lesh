@@ -553,17 +553,45 @@ builtin_result builtin_zle(shell_state& state, char** argv) {
 					(void)console->define_widget(*name, {});
 		return {0};
 	}
-	if (first == "-l" || first == "-lL" || first == "-L") {
+	if (first.size() > 1 && first[0] == '-' && first.find('l') != std::string_view::npos &&
+	    first.find_first_not_of("lLa", 1) == std::string_view::npos && at[1] != nullptr) {
+		// Asked by name: whether there are such widgets, and with -L their lines.
+		const bool as_commands = first.find('L') != std::string_view::npos;
+		const bool all = first.find('a') != std::string_view::npos;
+		tl::small_string out;
 		tl::vector<std::pair<tl::small_string, tl::small_string>> rows;
 		if (console != nullptr)
 			console->widgets(rows);
-		const bool as_commands = first != "-l";
+		int status = 0;
+		for (char** name = at + 1; *name != nullptr; ++name) {
+			const auto* const row = std::find_if(
+				rows.begin(), rows.end(), [&](const auto& r) { return r.first == *name; });
+			if (row == rows.end()) {
+				if (!all || zle::widget(*name, zle::family::line).what ==
+				                zle::widget_answer::kind::unknown)
+					status = 1;
+			} else if (as_commands) {
+				out.append("zle -N ").append(row->first);
+				if (row->second != row->first)
+					out.append(" ").append(row->second);
+				out += '\n';
+			}
+		}
+		flush(out);
+		return {status};
+	}
+	if (first == "-l" || first == "-lL" || first == "-L" || first == "-la" || first == "-al") {
+		tl::vector<std::pair<tl::small_string, tl::small_string>> rows;
+		if (console != nullptr)
+			console->widgets(rows);
+		const bool as_commands = first.find('L') != std::string_view::npos;
+		const bool names_only = first.find('a') != std::string_view::npos;
 		tl::small_string out;
 		for (const auto& [name, function] : rows) {
 			if (as_commands)
 				out += "zle -N ";
 			out += name;
-			if (function != name) {
+			if (function != name && !names_only) {
 				out += as_commands ? " " : " (";
 				out += function;
 				if (!as_commands)

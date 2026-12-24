@@ -974,6 +974,7 @@ private:
 		array_view values;
 		std::string_view key;
 		std::string_view value;
+		bool looked_up = false;  // `h[key]`: `(kv)` is the value alone, as in zsh
 	};
 	// Elements [first, last) of an Array, laid out as the context asks (#283):
 	// `as_fields` is the `[@]` reading, a field each inside double quotes, and
@@ -1294,7 +1295,13 @@ private:
 			}
 		return dialect;
 	}
-	// The pattern_syntax classes an unquoted literal globs on: POSIX's three,
+	// `${1:=x}`, which zsh assigns and POSIX refuses.
+	[[nodiscard]] bool assigns_positional(std::string_view name) const noexcept {
+		return _options.on(zsh_opt::opt::zshdiagnostics) && !name.empty() &&
+		       name.find_first_not_of("0123456789") == std::string_view::npos;
+	}
+	// The pattern_syntax classes an unquoted literal, or a value under globsubst,
+	// globs on: POSIX's three,
 	// zsh's `(` and `<` outside shglob - `(` under bash's extglob too - and
 	// extendedglob's `^ ~ #`.
 	[[nodiscard]] uint8_t glob_characters() const noexcept {
@@ -1302,10 +1309,6 @@ private:
 			1u |
 			(_options.on(zsh_opt::opt::shglob) && !_options.on(zsh_opt::opt::kshglob) ? 0u : 2u) |
 			(_options.on(zsh_opt::opt::extendedglob) ? 4u : 0u));
-	}
-	// The same for an expansion's value: POSIX's three, and `(` under extglob.
-	[[nodiscard]] uint8_t value_characters() const noexcept {
-		return _options.on(zsh_opt::opt::kshglob) ? 3u : 1u;
 	}
 	[[gnu::noinline, gnu::cold]] void drop_ignored(
 		std::string_view ignore, uint8_t dialect, size_t mark,

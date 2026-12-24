@@ -59,3 +59,6 @@ hash -d a=/x; x=$(hash -d a=/y b=/z; echo ~a ~b; unhash -d a; hash -d); echo $x;
 echo ~nosuch444
 === expect
 ~nosuch444
+
+--- ~+, ~- and the entries of the directory stack
+cd /tmp; cd /usr; echo ~- ~+ ~-/x ~+/y; pushd /; echo ~1 ~+1 ~-0 ~0/x ~-1; x=~-:~+; echo $x; a='~-/x'; echo $~a ${~a}; cd ~-; echo $PWD; setopt pushdminus; echo ~1 ~+1 ~-1 ~0; echo "~-" a~-

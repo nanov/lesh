@@ -835,7 +835,7 @@ void expander::append_unquoted(std::string_view value, expand_context ctx, bool 
 	if (_options.on(zsh_opt::opt::globsubst)) {
 		if (!value.empty() && value[0] == '~' && _current->empty()) [[unlikely]]
 			value = append_value_tilde(value, ctx);
-		if (has_pattern_characters(value, value_characters()))
+		if (has_pattern_characters(value, glob_characters()))
 			_field_globbable = true;
 		if (split) {
 			append_split(value, out);
@@ -1324,7 +1324,7 @@ bool expander::emit_elements(array_view elements, uint32_t first, uint32_t last,
 			if (e.empty())
 				continue;
 			if (glob_subst) {
-				if (has_pattern_characters(e, value_characters()))
+				if (has_pattern_characters(e, glob_characters()))
 					_field_globbable = true;
 				append(e);
 			} else {
@@ -1340,7 +1340,7 @@ bool expander::emit_elements(array_view elements, uint32_t first, uint32_t last,
 		const std::string_view e = elements[i];
 		if (i > first)
 			next_split_element(out);
-		if (glob_subst && has_pattern_characters(e, value_characters()))
+		if (glob_subst && has_pattern_characters(e, glob_characters()))
 			_field_globbable = true;
 		append_split(e, out);
 	}
@@ -2298,6 +2298,7 @@ expansion_status expander::select_hash(std::string_view name, std::string_view s
 		out.found = true;
 		out.scalar = picked.value = value;
 		picked.key = key;
+		picked.looked_up = true;
 		return expansion_status::ok;
 	}
 	if (!_params.lookup_value(name, v))
@@ -2511,6 +2512,16 @@ expander::array_step expander::expand_array_parameter(
 			} else {
 				name = step.name = tail.counted;
 				op = step.op = param_op::length;
+				// `$#a[2]`, the length of the element.
+				if (step.resume < text.size() && text[step.resume] == '[' && is_assignable_name(name)) [[unlikely]] {
+					const unbraced_tail group =
+						take_unbraced_tail(text, step.resume, name, ctx.double_quoted);
+					if (group.resume != 0) {
+						subscripts = text.substr(step.resume, group.resume - step.resume);
+						subscripts_quoted = ctx.double_quoted;
+						step.resume = group.resume;
+					}
+				}
 			}
 		}
 	}
@@ -2587,7 +2598,7 @@ expander::array_step expander::expand_array_parameter(
 				if (sel.scalar.empty()) {
 					// nothing: an empty element is no field
 				} else if (_options.on(zsh_opt::opt::globsubst)) {
-					if (has_pattern_characters(sel.scalar, value_characters()))
+					if (has_pattern_characters(sel.scalar, glob_characters()))
 						_field_globbable = true;
 					append(sel.scalar);
 				} else {
@@ -4500,6 +4511,8 @@ bool expander::fetch_parameter(std::string_view name, std::string_view subscript
 				is_array = true;
 				entries(sel.picked->keys, sel.picked->values, sel.first, sel.last);
 			} else {
+				if (half == hash_half::both && sel.picked->looked_up)
+					half = hash_half::values;
 				is_array = half == hash_half::both;
 				if (half != hash_half::values)
 					words.push(pin(sel.picked->key));
@@ -4844,7 +4857,7 @@ void expander::emit_flag_words(const word_list& words, bool is_array, bool separ
 		// IFS's first character (Rule 23).
 		const std::string_view joined = words.size() == 0 ? std::string_view{} : join_words(words, joiner);
 		if (glob && !ctx.double_quoted) {
-			if (has_pattern_characters(joined, value_characters()))
+			if (has_pattern_characters(joined, glob_characters()))
 				_field_globbable = true;
 			append(joined);
 		} else {
@@ -4877,7 +4890,7 @@ void expander::emit_flag_words(const word_list& words, bool is_array, bool separ
 		if (w.empty())
 			continue;
 		if (glob) {
-			if (has_pattern_characters(w, value_characters()))
+			if (has_pattern_characters(w, glob_characters()))
 				_field_globbable = true;
 			append(w);
 		} else {
@@ -5941,7 +5954,7 @@ bool expander::expand_with_flags(const flag_spec& f, std::string_view rest, expa
 					break;
 				case param_op::assign_default:
 					if (absent || always_assign) {
-						if (!is_assignable_name(name) || nested) {
+						if ((!is_assignable_name(name) && !assigns_positional(name)) || nested) {
 							report("%.*s: bad variable name", static_cast<int>(name.size()),
 							       name.data());
 							status = expansion_status::expansion_error;
@@ -7799,8 +7812,9 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 								p.name = p.name.substr(0, bracket);
 							}
 						}
-						if (absent && !is_assignable_name(p.name)) {
-							// POSIX: only a VARIABLE can be assigned to. `${1:=x}` and
+						if (absent && !is_assignable_name(p.name) && !assigns_positional(p.name)) {
+							// POSIX: only a VARIABLE can be assigned to; zsh takes a
+							// positional parameter too. `${1:=x}` and
 							// `${*:=x}` reported nothing and quietly substituted the
 							// default - a stub that succeeded, which param-p.tst:198 and
 							// :202 both assert against. dash says `1: bad variable name`
@@ -8833,8 +8847,10 @@ bool expander::expand_bare_variable(std::string_view text, bool one_value,
 			if (_options.on(zsh_opt::opt::kshglob)) [[unlikely]]
 				return false;
 			const std::string_view ifs = split ? _params.ifs() : std::string_view{};
+			if (glob && has_pattern_characters(v.scalar, glob_characters())) [[unlikely]]
+				return false;
 			for (const char c : v.scalar)
-				if ((glob && (c == '*' || c == '?' || c == '[')) || is_ifs(c, ifs))
+				if (is_ifs(c, ifs))
 					return false;
 		}
 		if (found && !v.scalar.empty())
