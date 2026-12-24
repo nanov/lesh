@@ -135,7 +135,7 @@ namespace {
 	const int fd = ::open(c_path{parent}.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
 	if (fd < 0)
 		return false;
-	const bool synced = sync_to_disk(fd);
+	const bool synced = sync_to_disk(fd) || directory_sync_unsupported(errno);
 	::close(fd);
 	return synced;
 }

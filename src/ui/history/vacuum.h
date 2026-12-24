@@ -47,6 +47,7 @@
 
 #include "ui/history/blob.h"
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -306,6 +307,16 @@ struct vacuum_result {
 // cannot say a rename is safe for whoever wrote it, and ADR-0010's rule stands
 // unqualified. The vacuum refuses and the session runs on Tier 2 plus memory.
 [[nodiscard]] vacuum_result vacuum(const vacuum_request& request);
+
+// Whether a sync of an open directory that answered `error` says "not here", and not
+// "it failed" (#476). There the rename counts as synced: nothing better is to be
+// had, and a log that is never truncated helps nobody. macOS answers ENOTSUP for a
+// filesystem without the call, Linux EINVAL; ENOTTY is an fcntl nobody knows, and
+// EBADF a filesystem that syncs only what is open for writing.
+[[nodiscard]] constexpr bool directory_sync_unsupported(int error) noexcept {
+	return error == ENOTSUP || error == EOPNOTSUPP || error == EINVAL || error == ENOTTY
+	       || error == EBADF;
+}
 
 // Whether the file at `path` holds exactly `bytes`: the question before the log
 // is truncated, asked under its lock.

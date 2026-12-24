@@ -1100,6 +1100,13 @@ TEST_F(UiHistoryRuns, TheLogIsTruncatedOnlyOnceTheRenameIsOnTheDisk) {
 	EXPECT_EQ(runs(), (counts{{"make", 1}})) << "merged twice, counted once";
 }
 
+TEST(UiHistoryVacuum, OnlyADirectoryThatCannotBeSyncedCountsAsSynced) {
+	for (const int cannot : {ENOTSUP, EINVAL, ENOTTY, EBADF})
+		EXPECT_TRUE(directory_sync_unsupported(cannot)) << std::strerror(cannot);
+	for (const int failed : {EIO, ENOSPC, EACCES, EROFS, ETIMEDOUT, ESTALE})
+		EXPECT_FALSE(directory_sync_unsupported(failed)) << std::strerror(failed);
+}
+
 TEST_F(UiHistoryRuns, ARunTheLogCouldNotTakeIsCountedOnce) {
 	store mine;
 	open(mine);

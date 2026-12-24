@@ -209,8 +209,9 @@ rewrites ~25 MB, accepted for now).
    after the rename: advance the write cursor, drop the mmap state
    (`reload_needed`). Only after both: truncate the log. A power cut that undid
    the rename and kept the truncation would lose what the log held; a log left
-   alone is merged again and adds nothing. These two are the only syncs in the
-   subsystem: an append has none.
+   alone is merged again and adds nothing. A filesystem that cannot sync a
+   directory at all counts as synced; any other error keeps the log. These two are
+   the only syncs in the subsystem: an append has none.
 6. `unlink` the temp on every exit path.
 
 Writers never truncate or modify `history.data` in place — so a stale mapping
