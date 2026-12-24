@@ -1357,6 +1357,7 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 
 	// THE DECLARATIONS, one operand at a time and in order.
 	const bool make_local = !o.global && state.scope_level() > 0;
+	const shell_state::creation_hold declares{state, shell_state::creation::quiet};
 	// sh and bash have their own answer to a bare `local x`.
 	const emulation shell = state.current_emulation().shell;
 	const bool bare_differs =

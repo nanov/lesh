@@ -7777,6 +7777,8 @@ bool tree_walking_executor::apply_assignment(std::string_view text) {
 
 bool tree_walking_executor::apply_prefix(const tl::arena_array<std::string_view>& assignments,
                                          bool persist, bool exports) {
+	const shell_state::creation_hold passing{
+		_state, persist ? shell_state::creation::scalar : shell_state::creation::quiet};
 	for (const auto& a : assignments) {
 		const size_t eq = a.find('=');
 		if (eq == std::string_view::npos)
@@ -8598,6 +8600,7 @@ bool tree_walking_executor::expand_prefix(const tl::arena_array<std::string_view
                                           tl::arena_blocks& blocks) {
 	// `a=1 b=$a cmd` reads the new `a`: each value is set for the ones after it,
 	// and put back once all are read.
+	const shell_state::creation_hold passing{_state, shell_state::creation::quiet};
 	const size_t mark = _prefix_saves.size();
 	for (size_t i = 0; i < assignments.size(); ++i) {
 		const std::string_view text = expand_assignment(assignments[i], blocks);

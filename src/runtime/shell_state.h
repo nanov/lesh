@@ -446,6 +446,24 @@ public:
 	};
 	[[nodiscard]] status_snapshot save_statuses() const;
 	void restore_statuses(const status_snapshot& saved);
+	// zsh's warncreateglobal (#347): what a write that creates a variable is
+	// told as, or nothing for a declaration and a command's prefix.
+	enum class creation : uint8_t { scalar, array, numeric, quiet };
+	class creation_hold : private unwind_canary::guard {
+	public:
+		creation_hold(shell_state& state, creation as) noexcept
+			: _state(state), _saved(state._creates) {
+			if (as != creation::scalar)
+				state._creates = as;
+		}
+		~creation_hold() { _state._creates = _saved; }
+		creation_hold(const creation_hold&) = delete;
+		creation_hold& operator=(const creation_hold&) = delete;
+
+	private:
+		shell_state& _state;
+		creation _saved;
+	};
 	class status_hold : private unwind_canary::guard {
 	public:
 		explicit status_hold(shell_state& state) : _state(state), _saved(state.save_statuses()) {}
@@ -2857,6 +2875,8 @@ private:
 		return {_shadowed_names.data() + record.name_at, record.name_size};
 	}
 	lesh::tl::vector<uint32_t> _scope_marks;
+	creation _creates = creation::scalar;
+	[[gnu::noinline, gnu::cold]] void warn_created(std::string_view name, creation as) const;
 	uint32_t _prefix_level = 0;  // how many prefixes with bindings are open
 	// The innermost record of `name`, or SIZE_MAX. A record whose binding was
 	// taken away keeps its place on the list, without a name.

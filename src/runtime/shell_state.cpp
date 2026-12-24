@@ -1838,7 +1838,15 @@ bool shell_state::set_value_slowly(std::string_view name, arith_value& value,
 	const bool typed = fresh && (it == nullptr || !it->readonly) &&
 	                   _options.on(zsh_opt::opt::zsharithmetic) &&
 	                   !_options.on(zsh_opt::opt::posixidentifiers);
-	if (!set(name, shown)) {
+	bool stored = false;
+	if (typed) {
+		const creation_hold numeric{*this, _creates == creation::quiet ? creation::quiet
+		                                                               : creation::numeric};
+		stored = set(name, shown);
+	} else {
+		stored = set(name, shown);
+	}
+	if (!stored) {
 		report_readonly({}, name);
 		return false;
 	}
@@ -2186,10 +2194,34 @@ bool shell_state::set_variable(std::string_view name, std::string_view value, co
 	if (where != nullptr)
 		placed->where = *where;
 	note_write(exported);
+	if (!_scope_marks.empty()) [[unlikely]]
+		warn_created(name, creation::scalar);
 	return true;
 }
 
+// zsh's warncreateglobal: an assignment in a function made a global. A local of
+// a running call that was unset is that local again.
+void shell_state::warn_created(std::string_view name, creation as) const {
+	static constexpr auto warns = static_cast<size_t>(zsh_opt::row("warncreateglobal"));
+	if (!zsh_option_on(warns) || _creates == creation::quiet || !like_zsh())
+		return;
+	// The shell's own.
+	if (name == "!" || name == "OPTARG" || name == "MATCH" || name == "MBEGIN" || name == "MEND")
+		return;
+	for (const shadowed& s : _shadowed)
+		if (name_of(s) == name)
+			return;
+	const zsh_frame* f = _zsh_frame;
+	while (f != nullptr && f->what != zsh_frame::kind::function)
+		f = f->outer;
+	const std::string_view in = f == nullptr ? std::string_view{} : f->name;
+	report_zsh({}, "%s parameter %.*s created globally in function %.*s",
+	           _creates == creation::numeric ? "numeric" : as == creation::array ? "array" : "scalar",
+	           static_cast<int>(name.size()), name.data(), static_cast<int>(in.size()), in.data());
+}
+
 bool shell_state::set_exported(std::string_view name, std::string_view value) {
+	const creation_hold declares{*this, creation::quiet};
 	if (!set(name, value))
 		return false;
 	mark_assigned_exported(name);
@@ -2773,6 +2805,8 @@ shell_state::variable* shell_state::array_target(std::string_view name, bool& cr
 	note_write(false);
 	variable* const placed = _vars.try_emplace(name, std::string_view{}, _options.all_export).first;
 	placed->assigned = false;  // fill_array assigns it, or nothing does
+	if (!_scope_marks.empty()) [[unlikely]]
+		warn_created(name, creation::array);
 	created = true;
 	return placed;
 }
