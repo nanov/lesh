@@ -8,6 +8,7 @@
 #include "runtime/zsh_modules.h"
 #include "runtime/zsh_tables.h"
 #include "substrate/char_utils.h"
+#include "substrate/numeric.h"
 
 #include <algorithm>
 #include <cmath>
@@ -43,7 +44,7 @@ bool is_real(std::string_view text) noexcept {
 
 std::int64_t as_integer(std::string_view text) {
 	if (!is_real(text))
-		return std::strtoll(text.data(), nullptr, 10);
+		return parse_integer(text, numeric_site::module_number).value;
 	const double v = as_real(text);
 	if (std::isnan(v))
 		return 0;

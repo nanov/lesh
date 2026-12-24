@@ -207,12 +207,10 @@ void put_time(std::string_view format, const std::tm& tm, long nanoseconds, tl::
 			++i;
 		}
 		int digits = -1;
-		if (std::size_t end = i; format[i] >= '0' && format[i] <= '9') {
-			int number = 0;
-			for (; end < format.size() && format[end] >= '0' && format[end] <= '9'; ++end)
-				number = std::min(number * 10 + (format[end] - '0'), 9);
+		if (const digit_run run = scan_digits(format.substr(i), 10, 9); run.consumed != 0) {
+			const std::size_t end = i + run.consumed;
 			if (end < format.size() && format[end] == '.') {
-				digits = number;
+				digits = static_cast<int>(run.value);
 				i = end;
 			}
 		}

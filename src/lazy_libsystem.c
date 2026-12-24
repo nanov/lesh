@@ -58,7 +58,7 @@
 	X(rename) X(select) X(setenv) X(setpgid) X(setrlimit) X(sigaction) X(sigprocmask) X(sin) X(sinh) \
 	X(snprintf) X(socket) X(sscanf) X(stat) X(statfs) X(strchr) X(strcmp) X(strcoll_l) X(strcpy) \
 	X(strcspn) X(strerror) X(strftime) X(strlen) X(strncmp) X(strncpy) X(strpbrk) X(strptime) X(strrchr) X(strspn) \
-	X(strtod) X(strtol) X(strtoll) X(strtoull) X(sysconf) X(tan) X(tanh) X(tcgetattr) X(tcgetpgrp) X(tcsetattr) \
+	X(strtod) X(strtoull) X(sysconf) X(tan) X(tanh) X(tcgetattr) X(tcgetpgrp) X(tcsetattr) \
 	X(tcsetpgrp) X(time) X(ttyname) X(tzset) X(umask) X(uname) X(unlink) X(unsetenv) X(uselocale) X(vfprintf) X(vsnprintf) \
 	X(waitid) X(waitpid) X(wcscoll_l) X(wmemchr) X(write) X(writev) \
 	X(acosh) X(asinh) X(atanh) X(cbrt) X(erf) X(erfc) X(expm1) X(hypot) X(gmtime_r) X(ilogb) X(j0) X(j1) \

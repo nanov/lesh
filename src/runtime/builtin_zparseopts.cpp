@@ -3,6 +3,7 @@
 #include "runtime/builtins.h"
 #include "runtime/diagnostic.h"
 #include "runtime/shell_state.h"
+#include "substrate/numeric.h"
 #include "substrate/measure.h"
 
 #include <algorithm>
@@ -377,10 +378,10 @@ struct format_values {
 const char* put_format(shell_state& state, const char* at, char end, const format_values& values,
                        bool skip, tl::string& out) {
 	const auto number = [&at] {
-		int n = 0;
-		for (; *at >= '0' && *at <= '9'; ++at)
-			n = std::min(n, 100'000) * 10 + (*at - '0');
-		return n;
+		const digit_run run = scan_digits(
+			at, 10, numeric_limit(policy_for(numeric_site::format_width), false));
+		at += run.consumed;
+		return static_cast<int>(run.value);
 	};
 	const auto digit = [](char c) { return c >= '0' && c <= '9'; };
 	for (; *at != '\0' && *at != end; ++at) {

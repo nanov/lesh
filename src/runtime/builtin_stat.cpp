@@ -6,6 +6,7 @@
 #include "runtime/output_sink.h"
 #include "runtime/prompt_escapes.h"
 #include "runtime/shell_state.h"
+#include "substrate/numeric.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -218,14 +219,13 @@ private:
 	bool look(const char* file, struct stat& found) const {
 		int failed = 0;
 		if (_o.descriptor != nullptr) {
-			char* end = nullptr;
-			const long fd = std::strtol(_o.descriptor, &end, 10);
-			if (end == _o.descriptor || *end != '\0' || fd < 0 || fd > INT_MAX) {
+			const numeric_result fd = parse_integer(_o.descriptor, numeric_site::module_descriptor);
+			if (fd.status != numeric_parse::ok) {
 				report_zsh(_who, "bad file descriptor");
 				return false;
 			}
 			file = _o.descriptor;
-			failed = ::fstat(static_cast<int>(fd), &found);
+			failed = ::fstat(static_cast<int>(fd.value), &found);
 		} else {
 			failed = _o.of_link ? ::lstat(file, &found) : ::stat(file, &found);
 		}

@@ -132,6 +132,9 @@ enum class numeric_site : uint8_t {
 	rex_message,                  // `"pid":4242` in a Rex reply       rex/wire.cpp
 	osc_color_reply,              // `OSC 4 ; 12 ; rgb:8/8/8`          decode.cpp
 	theme_amount,                 // `darken(bg,6%)`, `0.06`      theme_spec.cpp
+	module_number,                // `strftime %s 5`, `syserror 2`   zsh's modules
+	module_descriptor,            // `sysread -i 3`, `stat -f 3`     zsh's modules
+	format_width,                 // `zformat`'s `%5.3x`    builtin_zparseopts.cpp
 	count_,                       // must stay last
 };
 
@@ -311,6 +314,13 @@ inline constexpr numeric_policy kNumericPolicies[] = {
 	{numeric_site::osc_color_reply,            0,              INT64_MAX,      false, numeric_blanks::none},
 	// A derived colour's amount: the whole part and the decimals, each a run.
 	{numeric_site::theme_amount,               0,              INT64_MAX,      false, numeric_blanks::none},
+	// The operands of zsh's modules (#347), which zsh reads with strtol: blanks
+	// before, a sign. What a caller says about a bad one is its own.
+	{numeric_site::module_number,              INT64_MIN,      INT64_MAX,      true,  numeric_blanks::c_space},
+	{numeric_site::module_descriptor,          0,              kNumericIntMax, true,  numeric_blanks::c_space},
+	// A width or a precision in a format. No output is wider than this, so a
+	// longer number is this one.
+	{numeric_site::format_width,               0,              1'000'000,      false, numeric_blanks::none},
 };
 
 // The registry guard, in #35's shape. The first catches a site added to the enum

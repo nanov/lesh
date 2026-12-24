@@ -7,6 +7,7 @@
 #include "runtime/output_sink.h"
 #include "runtime/prompt_escapes.h"
 #include "runtime/shell_state.h"
+#include "substrate/numeric.h"
 
 #include <cerrno>
 #include <charconv>
@@ -37,17 +38,19 @@ constexpr std::string_view kWho{"strftime"};
 
 // A whole decimal number; false once reported.
 bool read_number(const char* text, const char* no_digits, long long& out) {
-	char* end = nullptr;
-	errno = 0;
-	out = std::strtoll(text, &end, 10);
-	if (errno == ERANGE)
-		report_zsh(kWho, "%s: result too large", text);
-	else if (end == text)
-		report_zsh(kWho, "%s: %s", text, no_digits);
-	else if (*end != '\0')
-		report_zsh(kWho, "%s: invalid decimal number", text);
-	else
+	const numeric_result number = parse_integer(text, numeric_site::module_number);
+	out = number.value;
+	if (number.status == numeric_parse::ok)
 		return true;
+	const char* first = text + std::strspn(text, " \t\n\v\f\r");
+	if (*first == '-' || *first == '+')
+		++first;
+	if (number.status == numeric_parse::out_of_range)
+		report_zsh(kWho, "%s: result too large", text);
+	else if (*first < '0' || *first > '9')
+		report_zsh(kWho, "%s: %s", text, no_digits);
+	else
+		report_zsh(kWho, "%s: invalid decimal number", text);
 	return false;
 }
 

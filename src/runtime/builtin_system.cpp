@@ -15,6 +15,7 @@
 #include "runtime/shell_state.h"
 #include "runtime/signals.h"
 #include "runtime/zsh_tables.h"
+#include "substrate/numeric.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -44,13 +45,12 @@ int fail(std::string_view who, const char* text) {
 bool read_descriptor(std::string_view who, const char* text, int& fd) {
 	if (text == nullptr)
 		return true;
-	char* end = nullptr;
-	const long value = std::strtol(text, &end, 10);
-	if (end == text || *end != '\0' || value < 0 || value > INT_MAX) {
+	const numeric_result number = parse_integer(text, numeric_site::module_descriptor);
+	if (number.status != numeric_parse::ok) {
 		report_zsh(who, "integer expected: %s", text);
 		return false;
 	}
-	fd = static_cast<int>(value);
+	fd = static_cast<int>(number.value);
 	return true;
 }
 
@@ -282,13 +282,13 @@ builtin_result builtin_sysopen(shell_state& state, char** argv) {
 	}
 	mode_t mode = 0666;
 	if (const char* const text = given.value('m'); text != nullptr) {
-		char* end = nullptr;
-		const long value = std::strtol(text, &end, 8);
-		if (end == text || *end != '\0' || value < 0 || value > 07777) {
+		const digit_run run =
+			scan_digits(text, 8, numeric_limit(policy_for(numeric_site::umask_octal), false));
+		if (run.consumed == 0 || text[run.consumed] != '\0' || run.overflowed) {
 			report_zsh(kWho, "invalid mode %s", text);
 			return {1};
 		}
-		mode = static_cast<mode_t>(value);
+		mode = static_cast<mode_t>(run.value);
 	}
 	const char* const target = given.value('u');
 	if (target == nullptr)
@@ -456,7 +456,7 @@ builtin_result builtin_syserror(shell_state& state, char** argv) {
 	if (*at != nullptr) {
 		const std::string_view text{*at};
 		if (!text.empty() && text.find_first_not_of("0123456789") == std::string_view::npos)
-			number = static_cast<int>(std::strtol(*at, nullptr, 10));
+			number = static_cast<int>(parse_integer(text, numeric_site::module_number).value);
 		else if ((number = errno_named(text)) == 0)
 			return {2};
 	}
