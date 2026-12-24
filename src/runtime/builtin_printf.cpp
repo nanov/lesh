@@ -978,7 +978,10 @@ builtin_result builtin_printf(shell_state& state, char** argv) {
 	// -v names its variable before anything is formatted, as bash checks it: a
 	// name no expansion could reach is refused with nothing done.
 	const bool assigning = var.data() != nullptr;
-	if (assigning && !is_variable_name(var)) {
+	// bash's `printf -v 'a[1]'` and `-v 'h[key]'` (#469).
+	const bool element = assigning && var.ends_with(']') &&
+	                     state.current_emulation().shell == emulation::bash;
+	if (assigning && !element && !is_variable_name(var)) {
 		if (state.like_zsh())
 			return refuse_name(state, "read", var);
 		report("printf: %.*s: bad variable name", static_cast<int>(var.size()), var.data());
@@ -998,6 +1001,8 @@ builtin_result builtin_printf(shell_state& state, char** argv) {
 	// `\c` assigns what came before it, as bash and zsh both do.
 	if (result.refused)
 		return {result.status};
+	if (element)
+		return {assign_reference(state, "printf", var, assigned.view()) != 0 ? 1 : result.status};
 	if (assigning && !assign_printed(state, "printf", var, assigned, &s.pass_ends, zsh))
 		return {kUsage};
 	return {result.status};

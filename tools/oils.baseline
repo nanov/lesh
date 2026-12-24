@@ -386,7 +386,7 @@ FAIL	bash-specific	array-assoc:772	BashAssoc ${a[@]@Q}
 pass	zsh-specific	array-basic:5	"${a[@]}" and "${a[*]}"
 pass	bash-specific	array-basic:10	${a[@]} and ${a[*]}
 pass	zsh-specific	array-basic:10	${a[@]} and ${a[*]}
-FAIL	bash-specific	array-basic:20	4 ways to interpolate empty array
+pass	bash-specific	array-basic:20	4 ways to interpolate empty array
 pass	zsh-specific	array-basic:20	4 ways to interpolate empty array
 pass	zsh-specific	array-basic:30	empty array
 pass	bash-specific	array-basic:37	Empty array with :-
@@ -541,7 +541,7 @@ pass	zsh-specific	assign:751	readonly array should not be modified by a+=(1)
 FAIL	bash-specific	assign-deferred:7	typeset a[3]=4
 FAIL	bash-specific	assign-deferred:16	typeset -a a[1]=a a[3]=c
 FAIL	bash-specific	assign-deferred:23	local a[3]=4
-FAIL	bash-specific	assign-deferred:50	export a[7]=8
+pass	bash-specific	assign-deferred:50	export a[7]=8
 pass	zsh-specific	assign-deferred:71	'builtin' prefix is allowed on assignments
 pass	sh-specific	assign-deferred:81	'command' prefix is allowed on assignments
 pass	bash-specific	assign-deferred:95	is 'builtin' prefix and array allowed?  OSH is smarter
@@ -857,17 +857,17 @@ pass	common	bugs:452	#2640 Hanging when reading from character devices
 FAIL	bash-specific	builtin-bash:5	help
 pass	bash-specific	builtin-bash:18	bad help topic
 FAIL	sh-specific	builtin-bash:18	bad help topic
-FAIL	bash-specific	builtin-bash:28	mapfile
-FAIL	bash-specific	builtin-bash:47	readarray (synonym for mapfile)
-FAIL	bash-specific	builtin-bash:66	mapfile (array name): arr
-FAIL	bash-specific	builtin-bash:85	mapfile (delimiter): -d delim
-FAIL	bash-specific	builtin-bash:102	mapfile (delimiter): -d '' (null-separated)
-FAIL	bash-specific	builtin-bash:119	mapfile (truncate delim): -t
-FAIL	bash-specific	builtin-bash:135	mapfile -t doesn't remove \r
-FAIL	bash-specific	builtin-bash:147	mapfile -t bugs (ble.sh)
-FAIL	bash-specific	builtin-bash:170	mapfile (store position): -O start
-FAIL	bash-specific	builtin-bash:189	mapfile (input range): -s start -n count
-FAIL	bash-specific	builtin-bash:205	mapfile / readarray stdin  TODO: Fix me.
+pass	bash-specific	builtin-bash:28	mapfile
+pass	bash-specific	builtin-bash:47	readarray (synonym for mapfile)
+pass	bash-specific	builtin-bash:66	mapfile (array name): arr
+pass	bash-specific	builtin-bash:85	mapfile (delimiter): -d delim
+pass	bash-specific	builtin-bash:102	mapfile (delimiter): -d '' (null-separated)
+pass	bash-specific	builtin-bash:119	mapfile (truncate delim): -t
+pass	bash-specific	builtin-bash:135	mapfile -t doesn't remove \r
+pass	bash-specific	builtin-bash:147	mapfile -t bugs (ble.sh)
+pass	bash-specific	builtin-bash:170	mapfile (store position): -O start
+pass	bash-specific	builtin-bash:189	mapfile (input range): -s start -n count
+pass	bash-specific	builtin-bash:205	mapfile / readarray stdin  TODO: Fix me.
 FAIL	bash-specific	builtin-bind:8	bind -l should report readline functions
 FAIL	bash-specific	builtin-bind:23	bind -p -P to print function names and key bindings
 FAIL	bash-specific	builtin-bind:37	bind -s -S accepted
@@ -1244,7 +1244,7 @@ pass	sh-specific	builtin-printf:18	printf with no args
 pass	zsh-specific	builtin-printf:18	printf with no args
 pass	bash-specific	builtin-printf:24	printf -v %s
 FAIL	bash-specific	builtin-printf:38	printf -v %q
-FAIL	bash-specific	builtin-printf:60	printf -v a[1]
+pass	bash-specific	builtin-printf:60	printf -v a[1]
 pass	sh-specific	builtin-printf:76	printf -v syntax error
 pass	zsh-specific	builtin-printf:84	dynamic declare instead of %s
 pass	bash-specific	builtin-printf:95	dynamic declare instead of %q
@@ -1354,17 +1354,17 @@ pass	zsh-specific	builtin-read:42	read with zero args
 pass	common	builtin-read:52	read builtin with no newline returns status 1
 pass	common	builtin-read:65	read builtin splits value across multiple vars
 pass	common	builtin-read:75	read builtin with too few variables
-FAIL	bash-specific	builtin-read:85	read -n (with $REPLY)
-FAIL	bash-specific	builtin-read:93	IFS= read -n (OSH regression: value saved in tempenv)
-FAIL	bash-specific	builtin-read:100	read -n doesn't strip whitespace (bug fix)
-FAIL	bash-specific	builtin-read:154	read -d -n - respects delimiter and splits
-FAIL	bash-specific	builtin-read:213	read -n with invalid arg
-FAIL	bash-specific	builtin-read:220	read -n from pipe
+pass	bash-specific	builtin-read:85	read -n (with $REPLY)
+pass	bash-specific	builtin-read:93	IFS= read -n (OSH regression: value saved in tempenv)
+pass	bash-specific	builtin-read:100	read -n doesn't strip whitespace (bug fix)
+pass	bash-specific	builtin-read:154	read -d -n - respects delimiter and splits
+pass	bash-specific	builtin-read:213	read -n with invalid arg
+pass	bash-specific	builtin-read:220	read -n from pipe
 pass	bash-specific	builtin-read:231	read without args uses $REPLY, no splitting occurs (without -n)
 pass	zsh-specific	builtin-read:231	read without args uses $REPLY, no splitting occurs (without -n)
-FAIL	bash-specific	builtin-read:274	read -n vs. -N
-FAIL	bash-specific	builtin-read:311	read -N ignores delimiters
-FAIL	bash-specific	builtin-read:324	read will unset extranous vars
+pass	bash-specific	builtin-read:274	read -n vs. -N
+pass	bash-specific	builtin-read:311	read -N ignores delimiters
+pass	bash-specific	builtin-read:324	read will unset extranous vars
 pass	zsh-specific	builtin-read:324	read will unset extranous vars
 pass	common	builtin-read:349	read -r ignores backslashes
 pass	sh-specific	builtin-read:356	read -r with other backslash escapes
@@ -1373,19 +1373,19 @@ pass	zsh-specific	builtin-read:365	read with line continuation reads multiple ph
 pass	common	builtin-read:375	read multiple vars spanning many lines
 pass	bash-specific	builtin-read:385	read -r with \n
 pass	zsh-specific	builtin-read:385	read -r with \n
-FAIL	bash-specific	builtin-read:395	read -s from pipe, not a terminal
+pass	bash-specific	builtin-read:395	read -s from pipe, not a terminal
 pass	zsh-specific	builtin-read:415	read with IFS=$'\n'
 pass	common	builtin-read:426	read multiple lines with IFS=:
 pass	common	builtin-read:441	read with IFS=''
 pass	bash-specific	builtin-read:449	read does not respect C backslash escapes
 pass	zsh-specific	builtin-read:449	read does not respect C backslash escapes
 pass	common	builtin-read:465	dynamic scope used to set vars
-FAIL	bash-specific	builtin-read:477	read -a reads into array
+pass	bash-specific	builtin-read:477	read -a reads into array
 pass	zsh-specific	builtin-read:509	read -d : (colon-separated records)
 pass	zsh-specific	builtin-read:530	read -d '' (null-separated records)
 pass	zsh-specific	builtin-read:551	read -rd
 pass	zsh-specific	builtin-read:565	read -d when there's no delimiter
-FAIL	bash-specific	builtin-read:582	read -t 0 tests if input is available
+pass	bash-specific	builtin-read:582	read -t 0 tests if input is available
 pass	zsh-specific	builtin-read:605	read -t 0.5
 FAIL	zsh-specific	builtin-read:619	read -t -0.5 is invalid
 pass	zsh-specific	builtin-read:634	read -u
@@ -1393,27 +1393,27 @@ pass	bash-specific	builtin-read:647	read -u syntax error
 pass	zsh-specific	builtin-read:647	read -u syntax error
 pass	zsh-specific	builtin-read:657	read -u -s
 pass	zsh-specific	builtin-read:670	read -u 3 -d 5
-FAIL	bash-specific	builtin-read:683	read -u 3 -d b -N 6
-FAIL	bash-specific	builtin-read:705	read -N doesn't respect delimiter, while read -n does
-FAIL	bash-specific	builtin-read:720	read -p (not fully tested)
-FAIL	bash-specific	builtin-read:736	read usage
+pass	bash-specific	builtin-read:683	read -u 3 -d b -N 6
+pass	bash-specific	builtin-read:705	read -N doesn't respect delimiter, while read -n does
+pass	bash-specific	builtin-read:720	read -p (not fully tested)
+pass	bash-specific	builtin-read:736	read usage
 FAIL	zsh-specific	builtin-read:736	read usage
-FAIL	bash-specific	builtin-read:748	read with smooshed args
+pass	bash-specific	builtin-read:748	read with smooshed args
 pass	bash-specific	builtin-read:757	read -r -d '' for NUL strings, e.g. find -print0
-FAIL	bash-specific	builtin-read:777	read from redirected directory is non-fatal error
+pass	bash-specific	builtin-read:777	read from redirected directory is non-fatal error
 pass	sh-specific	builtin-read:777	read from redirected directory is non-fatal error
-FAIL	bash-specific	builtin-read:794	read -n from directory
+pass	bash-specific	builtin-read:794	read -n from directory
 pass	zsh-specific	builtin-read:794	read -n from directory
-FAIL	bash-specific	builtin-read:825	read -n 0
-FAIL	bash-specific	builtin-read:841	read -n and backslash escape
-FAIL	bash-specific	builtin-read:863	read -n 4 with incomplete backslash
-FAIL	bash-specific	builtin-read:889	read -n 4 with backslash + delim
+pass	bash-specific	builtin-read:825	read -n 0
+pass	bash-specific	builtin-read:841	read -n and backslash escape
+pass	bash-specific	builtin-read:863	read -n 4 with incomplete backslash
+pass	bash-specific	builtin-read:889	read -n 4 with backslash + delim
 pass	bash-specific	builtin-read:905	"backslash + newline" should be swallowed regardless of "-d <delim>"
 pass	zsh-specific	builtin-read:905	"backslash + newline" should be swallowed regardless of "-d <delim>"
-FAIL	bash-specific	builtin-read:926	empty input and splitting
-FAIL	bash-specific	builtin-read:942	IFS='x ' read -a: trailing spaces (unlimited split)
+pass	bash-specific	builtin-read:926	empty input and splitting
+pass	bash-specific	builtin-read:942	IFS='x ' read -a: trailing spaces (unlimited split)
 pass	common	builtin-read:966	IFS='x ' read a b: trailing spaces (with max_split)
-FAIL	bash-specific	builtin-read:983	IFS='x ' read -a: intermediate spaces (unlimited split)
+pass	bash-specific	builtin-read:983	IFS='x ' read -a: intermediate spaces (unlimited split)
 FAIL	sh-specific	builtin-read:1010	IFS='x ' incomplete backslash
 pass	zsh-specific	builtin-read:1010	IFS='x ' incomplete backslash
 pass	sh-specific	builtin-read:1021	IFS='\ ' and backslash escaping
@@ -2335,9 +2335,9 @@ pass	sh-specific	nul-bytes:230	Compare \x00 byte versus \x01 byte - command sub
 FAIL	zsh-specific	nul-bytes:230	Compare \x00 byte versus \x01 byte - command sub
 FAIL	sh-specific	nul-bytes:268	Compare \x00 byte versus \x01 byte - read builtin
 FAIL	zsh-specific	nul-bytes:268	Compare \x00 byte versus \x01 byte - read builtin
-FAIL	bash-specific	nul-bytes:301	Compare \x00 byte versus \x01 byte - read -n
+pass	bash-specific	nul-bytes:301	Compare \x00 byte versus \x01 byte - read -n
 FAIL	zsh-specific	nul-bytes:301	Compare \x00 byte versus \x01 byte - read -n
-FAIL	bash-specific	nul-bytes:344	Compare \x00 byte versus \x01 byte - mapfile builtin
+pass	bash-specific	nul-bytes:344	Compare \x00 byte versus \x01 byte - mapfile builtin
 FAIL	bash-specific	nul-bytes:371	Strip ops # ## % %% with NUL bytes
 pass	sh-specific	nul-bytes:371	Strip ops # ## % %% with NUL bytes
 FAIL	zsh-specific	nul-bytes:371	Strip ops # ## % %% with NUL bytes
@@ -2718,7 +2718,7 @@ pass	bash-specific	sh-options:235	shopt with no flags prints options
 pass	common	sh-options:257	noclobber off
 pass	bash-specific	sh-options:279	noclobber on
 pass	sh-specific	sh-options:279	noclobber on
-FAIL	bash-specific	sh-options:308	noclobber on <>
+pass	bash-specific	sh-options:308	noclobber on <>
 pass	zsh-specific	sh-options:308	noclobber on <>
 pass	sh-specific	sh-options:323	noclobber on >>
 pass	bash-specific	sh-options:336	noclobber on &> >
@@ -3102,7 +3102,7 @@ pass	bash-specific	var-op-test:181	"${a[@]+foo}" and "${a[@]:+foo}" - operators 
 pass	zsh-specific	var-op-test:181	"${a[@]+foo}" and "${a[@]:+foo}" - operators are equivalent on arrays?
 pass	bash-specific	var-op-test:263	Nix idiom ${!hooksSlice+"${!hooksSlice}"} - was workaround for obsolete bash 4.3 bug
 pass	common	var-op-test:304	${v-foo} and ${v:-foo} when set -u
-FAIL	bash-specific	var-op-test:319	array and - and +
+pass	bash-specific	var-op-test:319	array and - and +
 FAIL	bash-specific	var-op-test:396	$@ (empty) and - and +
 pass	zsh-specific	var-op-test:396	$@ (empty) and - and +
 pass	sh-specific	var-op-test:414	$@ ("") and - and +

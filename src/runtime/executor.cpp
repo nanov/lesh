@@ -9006,7 +9006,7 @@ bool tree_walking_executor::search_path_for(std::string_view name, bool standard
 	// is the forked child's. zsh's form writes into the capture.
 	if (lazy_layer() && which != executor_builtin::exec && which != executor_builtin::eval &&
 	    which != executor_builtin::dot && which != executor_builtin::functions &&
-	    which != executor_builtin::emulate &&
+	    which != executor_builtin::emulate && which != executor_builtin::mapfile &&
 	    !(which == executor_builtin::command &&
 	      (_state.captured_output() == nullptr || _state.like_zsh())) &&
 	    fork_out_of_layer(shell_state::unscoped::output))
@@ -9139,6 +9139,13 @@ bool tree_walking_executor::search_path_for(std::string_view name, bool standard
 			_state, argv.data(),
 			[](void* self, std::string_view source) {
 				return static_cast<tree_walking_executor*>(self)->run_eval_builtin(source);
+			},
+			this);
+	} else if (which == executor_builtin::mapfile) {
+		status = run_mapfile(
+			_state, argv.data(),
+			[](void* self, std::string_view source) {
+				return static_cast<tree_walking_executor*>(self)->run_source(source);
 			},
 			this);
 	} else if (which == executor_builtin::disown) {
@@ -12300,8 +12307,10 @@ bool tree_walking_executor::builtin_fits_layer(const builtin_lookup& builtin,
 	if (name == "read") {
 		// From whatever its stdin is, the caller's included: a forked body
 		// shared that descriptor and read from it the same way. -e and -E
-		// echo onto fd 1, -p is a prompt or the coprocess, -q and -z the
-		// editor's.
+		// echo onto fd 1, -p is the coprocess, -q and -z the editor's. bash's
+		// letters all read, its -p prompting on standard error.
+		if (_state.current_emulation().shell == emulation::bash)
+			return true;
 		for (char* const* a = argv + 1; *a != nullptr; ++a) {
 			const std::string_view arg{*a};
 			if (arg == "--" || arg.empty() || arg[0] != '-')

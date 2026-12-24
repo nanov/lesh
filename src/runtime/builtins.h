@@ -108,6 +108,14 @@ struct builtin_result {
 // a trap's `exit` or `return` did, and the status is the shell's last.
 enum class byte_read { byte, end, interrupted, trapped, left };
 [[nodiscard]] byte_read read_byte(shell_state& state, int fd, char& c);
+// bash's `mapfile` and `readarray` (#469). `run` runs a callback's text.
+[[nodiscard]] int run_mapfile(shell_state& state, char** argv,
+                              int (*run)(void*, std::string_view), void* ctx);
+// bash's operand that names what to assign, of `read` and `printf -v`: a name,
+// or `a[3]` and `h[key]` with the subscript as the shell expanded it. The
+// builtin's status, 0 or 1 with the refusal reported.
+[[nodiscard]] int assign_reference(shell_state& state, std::string_view who,
+                                   std::string_view target, std::string_view value);
 
 // zsh's words and status for a call with the wrong number of operands: 1, and
 // never the end of a script. `low` and `high` bound the operands from
@@ -234,7 +242,7 @@ struct builtin_descriptor {
 // `getopts` is regular and not special: POSIX 2.14 lists it nowhere in the
 // special set, so its failure must not exit a non-interactive shell - `getopts`
 // with too few operands has to report and carry on, the way dash does.
-constexpr std::array<builtin_descriptor, 66> kBuiltinTable = {{
+constexpr std::array<builtin_descriptor, 68> kBuiltinTable = {{
 	// POSIX XCU 2.14, the special builtins. The list is closed and the membership
 	// matters: a failure in one of these exits a non-interactive shell, and
 	// assignments preceding one persist.
@@ -435,9 +443,15 @@ constexpr std::array<builtin_descriptor, 66> kBuiltinTable = {{
 	// Only bash's (#469).
 	{"shopt", builtin_kind::regular, builtin_home::table, builtin_report::name,
 	 "shopt [-pqsu] [-o] [optname...]"},
+	{"mapfile", builtin_kind::regular, builtin_home::executor, builtin_report::name,
+	 "mapfile [-d delim] [-n count] [-O origin] [-s count] [-t] [-u fd] [-C callback] "
+	 "[-c quantum] [array]", builtin_output::silent},
+	{"readarray", builtin_kind::regular, builtin_home::executor, builtin_report::name,
+	 "readarray [-d delim] [-n count] [-O origin] [-s count] [-t] [-u fd] [-C callback] "
+	 "[-c quantum] [array]", builtin_output::silent},
 }};
 // The rows only bash has, the last ones, and the two before them zsh's.
-inline constexpr size_t kBashBuiltins = 1;
+inline constexpr size_t kBashBuiltins = 3;
 inline constexpr size_t kZshBuiltins = 2;
 // The table without bash's own rows: what `help`, the completer and a shell in
 // any other preset see.
@@ -1178,6 +1192,7 @@ enum class executor_builtin : std::uint8_t {
 	eval,
 	dot,
 	wait,
+	mapfile,
 	disown,
 	fc,
 	emulate,

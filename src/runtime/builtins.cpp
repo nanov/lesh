@@ -3160,8 +3160,10 @@ extern "C" void restore_echo_and_die(int signo) {
 // at its default action ends the shell in it, as in bash. zsh leaves it off.
 class echo_off : private unwind_canary::guard {
 public:
-	echo_off(int fd, bool wanted) noexcept : _fd(fd) {
-		if (!wanted || ::tcgetattr(fd, &_before) != 0)
+	// `by_character`: bash's `read -n`, `-N` and `-d`, which the terminal's
+	// line editing would hold back until Enter.
+	echo_off(int fd, bool wanted, bool by_character = false) noexcept : _fd(fd) {
+		if ((!wanted && !by_character) || ::tcgetattr(fd, &_before) != 0)
 			return;
 		// A trap's own `read -s`, inside another: the terminal goes back to what
 		// the outer one found.
@@ -3171,7 +3173,13 @@ public:
 			guard();
 		}
 		termios quiet = _before;
-		quiet.c_lflag &= ~static_cast<tcflag_t>(ECHO);
+		if (wanted)
+			quiet.c_lflag &= ~static_cast<tcflag_t>(ECHO);
+		if (by_character) {
+			quiet.c_lflag &= ~static_cast<tcflag_t>(ICANON);
+			quiet.c_cc[VMIN] = 1;
+			quiet.c_cc[VTIME] = 0;
+		}
 		_changed = ::tcsetattr(fd, TCSADRAIN, &quiet) == 0;
 		_armed = true;
 	}
@@ -3316,7 +3324,284 @@ struct held_flow : unwind_canary::guard {
 	}
 };
 
+// bash 5.3's `read` options.
+struct bash_read_opts {
+	bool raw = false;                 // -r
+	bool silent = false;              // -s
+	bool readline = false;            // -e, -E: the terminal's own line editing serves
+	std::string_view array;           // -a
+	std::string_view delimiter{"\n"}; // -d
+	std::string_view initial;         // -i: readline's text to start from
+	std::string_view up_to;           // -n
+	std::string_view exactly;         // -N
+	std::string_view prompt;          // -p
+	std::string_view timeout;         // -t
+	std::string_view fd;              // -u
+};
+constexpr auto kBashRead = args::spec<bash_read_opts>(
+	args::option{'a', args::field<&bash_read_opts::array>, args::value("ARRAY")}
+		.help("assign the words to ARRAY's elements"),
+	args::option{'d', args::field<&bash_read_opts::delimiter>, args::value("DELIM")}
+		.help("read up to DELIM's first byte rather than to a newline"),
+	args::option{'e', args::field<&bash_read_opts::readline>}
+		.help("no effect: the terminal edits the line"),
+	args::option{'E', args::field<&bash_read_opts::readline>}
+		.help("no effect: the terminal edits the line"),
+	args::option{'i', args::field<&bash_read_opts::initial>, args::value("TEXT")}
+		.help("no effect: the text is not offered for editing"),
+	args::option{'n', args::field<&bash_read_opts::up_to>, args::value("COUNT")}
+		.help("read COUNT characters at most, or up to the delimiter"),
+	args::option{'N', args::field<&bash_read_opts::exactly>, args::value("COUNT")}
+		.help("read exactly COUNT characters, delimiters included, and do not split"),
+	args::option{'p', args::field<&bash_read_opts::prompt>, args::value("PROMPT")}
+		.help("write PROMPT to standard error first, when reading from a terminal"),
+	args::option{'r', args::field<&bash_read_opts::raw>}
+		.help("do not treat a backslash as an escape"),
+	args::option{'s', args::field<&bash_read_opts::silent>}
+		.help("do not echo what is typed at a terminal"),
+	args::option{'t', args::field<&bash_read_opts::timeout>, args::value("SECONDS")}
+		.help("give up after SECONDS, with a status above 128"),
+	args::option{'u', args::field<&bash_read_opts::fd>, args::value("FD")}
+		.help("read from descriptor FD rather than standard input"));
+
+// The count of an option that takes one, or -1.
+int64_t count_of(std::string_view text) {
+	const numeric_result n = parse_integer(text, numeric_site::print_descriptor);
+	return n.status == numeric_parse::ok ? n.value : -1;
+}
+
+// `-u FD`, as bash's `read` and `mapfile` check it; -1 when refused.
+int descriptor_of(const char* who, std::string_view text) {
+	const int64_t fd = count_of(text);
+	if (fd < 0) {
+		report("%s: %.*s: invalid file descriptor specification", who,
+		       static_cast<int>(text.size()), text.data());
+		return -1;
+	}
+	if (::fcntl(static_cast<int>(fd), F_GETFD) < 0) {
+		report("%s: %lld: invalid file descriptor: %s", who, static_cast<long long>(fd),
+		       std::strerror(errno));
+		return -1;
+	}
+	return static_cast<int>(fd);
+}
+
+// bash's reading by the character or against the clock: `limit` characters at
+// most when it is not negative, a backslash's pair one of them; `whole` reads
+// through the delimiter; `due` is when to give up, or null. True when it did.
+bool read_characters(shell_state& state, int fd, char delimiter, bool raw, int64_t limit,
+                     bool whole, const tl::steady_clock::time_point* due, input_line& line) {
+	line.text.clear();
+	line.escaped.clear();
+	line.at_eof = false;
+	line.over = byte_read::byte;
+	size_t more = 0;  // continuation bytes the last character is owed
+	const auto next = [&](char& c) {
+		if (due != nullptr) {
+			const std::chrono::duration<double> left = *due - tl::steady_clock::now();
+			if (const byte_read ready = readable_within(state, fd, std::max(left.count(), 0.0));
+			    ready != byte_read::byte) {
+				line.over = ready;
+				return false;
+			}
+		}
+		if (const byte_read got = read_byte(state, fd, c); got != byte_read::byte) {
+			line.at_eof = true;
+			line.over = got;
+			return false;
+		}
+		return true;
+	};
+	for (int64_t count = 0; limit < 0 || count < limit || more > 0;) {
+		char c = '\0';
+		if (!next(c))
+			return !line.at_eof && line.over == byte_read::end;
+		if (!whole && c == delimiter)
+			break;
+		bool escaped = false;
+		if (!raw && c == '\\') {
+			if (!next(c))
+				return !line.at_eof && line.over == byte_read::end;
+			if (c == '\n')
+				continue;
+			escaped = true;
+		}
+		if (c == '\0')
+			continue;
+		line.text += c;
+		line.escaped += escaped ? '\1' : '\0';
+		const auto byte = static_cast<unsigned char>(c);
+		if ((byte & 0xC0) == 0x80 && more > 0) {
+			--more;
+			continue;
+		}
+		more = byte >= 0xF0 ? 3 : byte >= 0xE0 ? 2 : byte >= 0xC0 ? 1 : 0;
+		++count;
+	}
+	return false;
+}
+
+builtin_result bash_read(shell_state& state, char** argv) {
+	const auto parsed = args::parse(kBashRead, argv);
+	if (parsed.err)
+		return {report_option_error("read", parsed.err)};
+	const bash_read_opts& o = parsed.opts;
+	char** const names = parsed.rest;
+	const auto refuse = [](std::string_view what, const char* why) {
+		report("read: %.*s: %s", static_cast<int>(what.size()), what.data(), why);
+		return builtin_result{1};
+	};
+	int64_t limit = -1;
+	const bool whole = o.exactly.data() != nullptr;
+	if (const std::string_view count = whole ? o.exactly : o.up_to; count.data() != nullptr)
+		if ((limit = count_of(count)) < 0)
+			return refuse(count, "invalid number");
+	double seconds = -1;
+	if (o.timeout.data() != nullptr) {
+		char* end = nullptr;
+		const tl::small_string text{o.timeout};
+		seconds = std::strtod(text.c_str(), &end);
+		if (end == text.c_str() || *end != '\0' || seconds < 0)
+			return refuse(o.timeout, "invalid timeout specification");
+	}
+	int fd = STDIN_FILENO;
+	if (o.fd.data() != nullptr && (fd = descriptor_of("read", o.fd)) < 0)
+		return {1};
+	if (o.array.data() != nullptr) {
+		if (!is_name(o.array))
+			return refuse_name(state, "read", o.array);
+		if (state.is_hash(o.array))
+			return refuse(o.array, "not an indexed array");
+	}
+	const held_flow held{{}, state};
+	if (seconds == 0) {  // only asks
+		const byte_read ready = readable_within(state, fd, 0);
+		return {ready == byte_read::byte ? 0 : 1};
+	}
+	const char delimiter = o.delimiter.empty() ? '\0' : o.delimiter[0];
+	const echo_off quiet{fd, o.silent, limit >= 0 || delimiter != '\n'};
+	if (!o.prompt.empty() && ::isatty(fd) != 0) {
+		std::fflush(stdout);
+		(void)::write(STDERR_FILENO, o.prompt.data(), o.prompt.size());
+	}
+
+	read_scratch* scratch = &shared_read_scratch();
+	read_scratch own;
+	if (scratch->busy)
+		scratch = &own;
+	scratch->busy = true;
+	struct release_scratch : unwind_canary::guard {
+		read_scratch* held;
+		~release_scratch() { held->busy = false; }
+	} const release{{}, scratch};
+	const tl::small_string ifs{state.ifs()};  // from before the wait; see builtin_read
+	input_line& line = scratch->line;
+	bool gave_up = false;
+	if (limit < 0 && seconds < 0) [[likely]] {
+		read_input_line(state, fd, {&delimiter, 1}, o.raw, false, line);
+		// bash drops a NUL that does not end the line.
+		if (line.text.view().find('\0') != std::string_view::npos) [[unlikely]] {
+			size_t kept = 0;
+			for (size_t i = 0; i < line.text.size(); ++i) {
+				if (line.text[i] == '\0')
+					continue;
+				line.escaped.data()[kept] = line.escaped[i];
+				line.text.data()[kept++] = line.text[i];
+			}
+			line.text.resize(kept);
+			line.escaped.resize(kept);
+		}
+	} else {
+		tl::steady_clock::time_point due{};
+		if (seconds > 0)
+			due = tl::steady_clock::now() + std::chrono::milliseconds{
+				seconds > 2e6 ? 2000000000 : static_cast<int64_t>(seconds * 1000.0)};
+		gave_up = read_characters(state, fd, delimiter, o.raw, limit, whole,
+		                          seconds > 0 ? &due : nullptr, line);
+	}
+	if (line.over == byte_read::interrupted) [[unlikely]]
+		return {128 + SIGINT};
+	if (line.over == byte_read::left) [[unlikely]]
+		return {state.last_status()};
+	// An error, a directory's say, ends the input as the end of a file does; a
+	// read of nothing tells the two apart.
+	if (char none = '\0'; line.at_eof && ::read(fd, &none, 0) < 0) [[unlikely]]
+		report("read: %d: read error: %s", fd, std::strerror(errno));
+	const int status = gave_up ? 128 + SIGALRM : line.at_eof ? 1 : 0;
+
+	const std::string_view text = line.text.view();
+	if (o.array.data() != nullptr) {
+		tl::vector<std::string_view> elements;
+		if (whole) {
+			elements.push_back(text);
+		} else {
+			split_line(line, ifs, false, scratch->fields);
+			for (const line_field& f : scratch->fields)
+				elements.push_back(text.substr(f.start, f.end - f.start));
+		}
+		if (!state.set_array(o.array, {elements.data(), elements.size()})) {
+			shell_state::report_readonly({}, o.array);
+			return {1};
+		}
+		return {status};
+	}
+	if (names[0] == nullptr)
+		return {assign_reference(state, "read", "REPLY", text) != 0 ? 1 : status};
+	const tl::vector<line_field>& fields = scratch->fields;
+	if (whole) {
+		scratch->fields.clear();
+		scratch->fields.push_back({0, text.size()});
+	} else {
+		split_line(line, ifs, false, scratch->fields);
+	}
+	for (size_t v = 0; names[v] != nullptr; ++v) {
+		std::string_view value;
+		if (names[v + 1] == nullptr && fields.size() > v + 1) {
+			// The last name takes what is left, less the IFS white space at its end.
+			size_t end = text.size();
+			while (end > fields[v].start && is_ifs_space_at(line, ifs, end - 1))
+				--end;
+			value = text.substr(fields[v].start, end - fields[v].start);
+		} else if (v < fields.size()) {
+			value = text.substr(fields[v].start, fields[v].end - fields[v].start);
+		}
+		if (assign_reference(state, "read", names[v], value) != 0)
+			return {1};
+	}
+	return {status};
+}
+
+struct mapfile_opts {
+	std::string_view delimiter{"\n"}; // -d
+	std::string_view count;           // -n: 0 is all
+	std::string_view origin;          // -O
+	std::string_view skip;            // -s
+	bool trim = false;                // -t
+	std::string_view fd;              // -u
+	std::string_view callback;        // -C
+	std::string_view quantum;         // -c
+};
+constexpr auto kMapfile = args::spec<mapfile_opts>(
+	args::option{'d', args::field<&mapfile_opts::delimiter>, args::value("DELIM")}
+		.help("a line ends at DELIM's first byte rather than at a newline"),
+	args::option{'n', args::field<&mapfile_opts::count>, args::value("COUNT")}
+		.help("read COUNT lines at most; 0 reads all"),
+	args::option{'O', args::field<&mapfile_opts::origin>, args::value("ORIGIN")}
+		.help("assign from index ORIGIN on and keep the other elements"),
+	args::option{'s', args::field<&mapfile_opts::skip>, args::value("COUNT")}
+		.help("drop the first COUNT lines"),
+	args::option{'t', args::field<&mapfile_opts::trim>}
+		.help("remove the delimiter from each line"),
+	args::option{'u', args::field<&mapfile_opts::fd>, args::value("FD")}
+		.help("read from descriptor FD rather than standard input"),
+	args::option{'C', args::field<&mapfile_opts::callback>, args::value("CALLBACK")}
+		.help("run CALLBACK with the index and the line before each QUANTUM-th line is assigned"),
+	args::option{'c', args::field<&mapfile_opts::quantum>, args::value("QUANTUM")}
+		.help("how many lines pass between two calls of CALLBACK, 5000 unless given"));
+
 builtin_result builtin_read(shell_state& state, char** argv) {
+	if (state.current_emulation().shell == emulation::bash)
+		return bash_read(state, argv);
 	// POSIX: reads ONE line, splits it on IFS, and assigns to the named variables
 	// with the LAST one receiving everything that remains - which is what makes
 	// `read first rest` work.
@@ -3371,11 +3656,6 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 		fd = static_cast<int>(n.value);
 	}
 	if (parsed.opts.coprocess) [[unlikely]] {
-		// bash's `-p` is a prompt, which lesh's `read` does not print.
-		if (state.current_emulation().shell == emulation::bash) {
-			report("read: -p: option not supported");
-			return {2};
-		}
 		fd = state.coprocess().read;
 		if (fd < 0) {
 			report("read: -p: no coprocess");
@@ -3418,13 +3698,12 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 	}
 	const echo_off quiet{fd, parsed.opts.silent};
 
-	// zsh's `-e` and `-E`; bash's `-e` is readline, which reads as without it.
-	const bool zsh_echo = state.current_emulation().shell != emulation::bash;
-	const bool echo_line = zsh_echo && (parsed.opts.echo || parsed.opts.echo_only);
-	const bool assign_none = zsh_echo && parsed.opts.echo_only;
+	// zsh's `-e` and `-E`.
+	const bool echo_line = parsed.opts.echo || parsed.opts.echo_only;
+	const bool assign_none = parsed.opts.echo_only;
 
 	// zsh's `-q` and `-kN`: characters, not a line, and no splitting.
-	if (zsh_echo && (parsed.opts.query || parsed.opts.characters)) [[unlikely]] {
+	if (parsed.opts.query || parsed.opts.characters) [[unlikely]] {
 		const size_t want = parsed.opts.query || character_count == 0 ? 1 : character_count;
 		tl::string got;
 		size_t read = 0;
@@ -3523,7 +3802,7 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 	const size_t names = argc_of(argv) - first;
 
 	// zsh's `-A name`: every field an element.
-	if (parsed.opts.array && zsh_echo) [[unlikely]] {
+	if (parsed.opts.array) [[unlikely]] {
 		tl::vector<std::string_view> elements;
 		elements.reserve(fields.size());
 		for (const line_field& f : fields)
@@ -3596,6 +3875,205 @@ bool is_name(std::string_view text) {
 			return false;
 	return true;
 }
+
+} // namespace
+
+int assign_reference(shell_state& state, std::string_view who, std::string_view target,
+                     std::string_view value) {
+	const size_t bracket = target.find('[');
+	const std::string_view name = target.substr(0, bracket);
+	bool ok = false;
+	if (bracket == std::string_view::npos) {
+		if (!is_name(name))
+			return refuse_name(state, who, target).status;
+		ok = state.set(name, value);
+	} else {
+		if (!is_name(name) || !target.ends_with(']') || target.size() == bracket + 2)
+			return refuse_name(state, who, target).status;
+		const std::string_view subscript =
+			target.substr(bracket + 1, target.size() - bracket - 2);
+		if (state.is_hash(name)) {
+			ok = state.set_key(name, subscript, value);
+		} else {
+			const arithmetic_result r = evaluate(subscript, state);
+			if (!r.ok) {
+				report("%.*s: %s", static_cast<int>(subscript.size()), subscript.data(),
+				       r.error != nullptr ? r.error : "bad array subscript");
+				return 1;
+			}
+			ok = state.set_element(name, zsh_opt::subscript_index(r.value, true), value);
+		}
+	}
+	if (ok)
+		return 0;
+	shell_state::report_readonly({}, name);
+	return 1;
+}
+
+int run_mapfile(shell_state& state, char** argv, int (*run)(void*, std::string_view), void* ctx) {
+	const char* const who = argv[0];
+	const auto parsed = args::parse(kMapfile, argv);
+	if (parsed.err)
+		return report_option_error(who, parsed.err);
+	const mapfile_opts& o = parsed.opts;
+	const auto refuse = [who](std::string_view what, const char* why) {
+		report("%s: %.*s: %s", who, static_cast<int>(what.size()), what.data(), why);
+		return 1;
+	};
+	const auto number = [](std::string_view text, int64_t otherwise) {
+		return text.data() == nullptr ? otherwise : count_of(text);
+	};
+	const int64_t count = number(o.count, 0);
+	const int64_t skip = number(o.skip, 0);
+	const int64_t origin = number(o.origin, 0);
+	const int64_t quantum = number(o.quantum, 5000);
+	if (count < 0)
+		return refuse(o.count, "invalid line count");
+	if (skip < 0)
+		return refuse(o.skip, "invalid line count");
+	if (origin < 0 || origin > (int64_t{1} << 24))
+		return refuse(o.origin, "invalid array origin");
+	if (quantum <= 0)
+		return refuse(o.quantum, "invalid callback quantum");
+	int fd = STDIN_FILENO;
+	if (o.fd.data() != nullptr && (fd = descriptor_of(who, o.fd)) < 0)
+		return 1;
+	const std::string_view name =
+		parsed.rest[0] != nullptr ? std::string_view{parsed.rest[0]} : std::string_view{"MAPFILE"};
+	if (name.empty()) {
+		report("%s: empty array variable name", who);
+		return 2;
+	}
+	if (!is_name(name))
+		return refuse_name(state, who, name).status;
+	if (state.is_hash(name))
+		return refuse(name, "not an indexed array");
+	if (state.is_readonly(name)) {
+		shell_state::report_readonly({}, name);
+		return 1;
+	}
+
+	const held_flow held{{}, state};
+	const char delimiter = o.delimiter.empty() ? '\0' : o.delimiter[0];
+	// With `-O` the elements there are stay; without it the array starts empty.
+	tl::vector<char> bytes;
+	tl::vector<uint32_t> ends;
+	parameter_value old;
+	const bool keeps = o.origin.data() != nullptr && state.lookup_value(name, old);
+	const auto add = [&](std::string_view element) {
+		bytes.insert(bytes.end(), element.data(), element.data() + element.size());
+		ends.push_back(static_cast<uint32_t>(bytes.size()));
+	};
+	for (int64_t i = 0; i < origin; ++i)
+		add(!keeps ? std::string_view{}
+		    : old.is_array
+		        ? i < old.elements.count ? old.elements[static_cast<uint32_t>(i)] : std::string_view{}
+		        : i == 0 ? old.scalar : std::string_view{});
+
+	// A callback sees the lines before its own, so with one each line is
+	// assigned as it is read.
+	const bool calls = o.callback.data() != nullptr;
+	if (calls && !keeps)
+		(void)state.set_array(name, {});
+
+	// EVERYTHING IS TAKEN in blocks when everything is wanted; with `-n` what
+	// follows the last line belongs to the next reader, so it is a byte at a time.
+	char block[4096];
+	size_t have = 0, used = 0;
+	bool ended = false;
+	int status = 0;
+	const auto next = [&](char& c) {
+		if (count != 0) {
+			const byte_read got = read_byte(state, fd, c);
+			if (got == byte_read::left)
+				status = state.last_status();
+			else if (got == byte_read::interrupted)
+				status = 128 + SIGINT;
+			return got == byte_read::byte;
+		}
+		if (used == have) {
+			char first = '\0';
+			// The first byte of a block through read_byte, for the signals.
+			const byte_read got = read_byte(state, fd, first);
+			if (got != byte_read::byte) {
+				status = got == byte_read::left ? state.last_status()
+				         : got == byte_read::interrupted ? 128 + SIGINT : 0;
+				return false;
+			}
+			block[0] = first;
+			const ssize_t n = [&] {
+				pollfd ready{fd, POLLIN, 0};
+				return ::poll(&ready, 1, 0) > 0 ? ::read(fd, block + 1, sizeof block - 1) : 0;
+			}();
+			have = n > 0 ? static_cast<size_t>(n) + 1 : 1;
+			used = 0;
+		}
+		c = block[used++];
+		return true;
+	};
+	tl::string line;
+	int64_t index = origin;
+	for (int64_t seen = 0; !ended && (count == 0 || seen < skip + count); ++seen) {
+		line.clear();
+		bool any = false;
+		for (;;) {
+			char c = '\0';
+			if (!next(c)) {
+				ended = true;
+				break;
+			}
+			any = true;
+			if (c == delimiter) {
+				if (!o.trim && c != '\0')
+					line.push_back(c);
+				break;
+			}
+			// A line with a NUL ends there, as bash's does.
+			line.push_back(c);
+		}
+		if (!any || status != 0)
+			break;
+		if (seen < skip)
+			continue;
+		const std::string_view text = line.view().substr(0, line.view().find('\0'));
+		if (calls && (index - origin + 1) % quantum == 0) {
+			tl::string call{o.callback};
+			call += ' ';
+			call += tl::decimal{index};
+			call += " '";
+			for (const char c : text) {
+				if (c == '\'')
+					call += "'\\''";
+				else
+					call.push_back(c);
+			}
+			call += '\'';
+			(void)run(ctx, call.view());
+		}
+		if (calls)
+			(void)state.set_element(name, zsh_opt::subscript_index(index, true), text);
+		else
+			add(text);
+		++index;
+	}
+	if (status != 0 || calls)
+		return status;
+	if (keeps && state.lookup_value(name, old) && old.is_array)
+		for (auto i = static_cast<uint32_t>(ends.size()); i < old.elements.count; ++i)
+			add(old.elements[i]);
+	tl::vector<std::string_view> elements;
+	elements.reserve(ends.size());
+	for (size_t i = 0; i < ends.size(); ++i) {
+		const uint32_t from = i == 0 ? 0 : ends[i - 1];
+		elements.push_back({bytes.data() + from, ends[i] - from});
+	}
+	if (state.set_array(name, {elements.data(), elements.size()}))
+		return 0;
+	shell_state::report_readonly({}, name);
+	return 1;
+}
+
+namespace {
 
 // The arguments getopts parses: the `arg...` operands when given, and the
 // positional parameters otherwise.
@@ -5309,6 +5787,7 @@ constexpr executor_builtin executor_builtin_named(std::string_view name) noexcep
 	if (name == "eval") return executor_builtin::eval;
 	if (name == "." || name == "source") return executor_builtin::dot;
 	if (name == "wait") return executor_builtin::wait;
+	if (name == "mapfile" || name == "readarray") return executor_builtin::mapfile;
 	if (name == "disown") return executor_builtin::disown;
 	if (name == "fc") return executor_builtin::fc;
 	if (name == "emulate") return executor_builtin::emulate;
