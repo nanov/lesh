@@ -42,6 +42,8 @@ namespace lesh::lua {
 inline constexpr std::size_t kDefaultMaxBytes = std::size_t{16} * 1024 * 1024;
 
 // After a timeout's SIGTERM, how long before SIGKILL.
+// And as long again for the kill to end it: a program waiting for a server that is
+// gone may not even die. Then the run is over and the program is left behind.
 inline constexpr std::chrono::milliseconds kKillGrace{2000};
 
 struct run_spec {
@@ -176,9 +178,14 @@ private:
 	std::size_t _max_bytes = kDefaultMaxBytes;
 	std::optional<clock::time_point> _term_at;
 	std::optional<clock::time_point> _kill_at;
+	std::optional<clock::time_point> _leave_at;
 	bool _reaped = false;
 	int _status = 0;
 };
+
+// SIGKILL to `pid`, a child, or to the group it leads, and it is waited for: at
+// once, or when it cannot die yet, once a later one starts. Never blocks for long.
+void end_child(pid_t pid, bool group) noexcept;
 
 // Runs `spec` to completion on this stack. For config time and every caller
 // that may wait.

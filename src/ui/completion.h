@@ -372,6 +372,9 @@ public:
 	// its own from the first question on.
 	void set_lines(line_context* lines) noexcept { _lines = lines; }
 
+	// WHAT MAY NOT ANSWER (#474), borrowed; null, and every file is asked.
+	void set_slow(slow_paths* slow) noexcept { _slow = slow; }
+
 	// WHAT IS USED MOST (#461), borrowed; null, and nothing is moved.
 	void set_usage(completion_usage* usage) noexcept { _usage = usage; }
 
@@ -416,6 +419,9 @@ private:
 	provider_registry* _providers = nullptr;
 	line_context* _lines = nullptr;
 	completion_usage* _usage = nullptr;
+	slow_paths* _slow = nullptr;
+	// The last question waited for a disk: what it finds there may wait again.
+	mutable bool _waited_for_disk = false;
 	mutable tl::unique<line_context> _own_lines;
 	[[nodiscard]] line_context& lines() const;
 

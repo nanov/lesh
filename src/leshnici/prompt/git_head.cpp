@@ -1,4 +1,6 @@
 #include "leshnici/prompt/git_head.h"
+#include "lua/run.h"
+#include "ui/slow_paths.h"
 #include "leshtl/clock.h"
 #include "leshtl/small_string.h"
 #include "leshtl/vector.h"
@@ -294,6 +296,9 @@ enum class layout_outcome : std::uint8_t {
 	// Something on the path was not what this reader knows how to read. The
 	// only outcome that exits to the spawn.
 	unrecognized,
+	// It goes on where the shell's own look might not come back (#474): git's,
+	// which the deadline ends.
+	out_of_reach,
 	// The deadline passed mid-walk. Answers not-found WITHOUT the fallback: a
 	// probe that has already spent its budget on a slow mount must not then
 	// spend a process on it.
@@ -310,7 +315,7 @@ enum class layout_outcome : std::uint8_t {
 // and a hand or another tool may. A change anywhere else cannot move the answer.
 // Built only on a miss of the cache.
 layout_outcome resolve_head(std::string_view directory, const budget& deadline, git_head& out,
-                            git_watch_targets* watched = nullptr) {
+                            ui::local_paths& paths, git_watch_targets* watched = nullptr) {
 	if (directory.empty())
 		return layout_outcome::not_a_repo;
 	const auto note_in = [](tl::vector<tl::small_string>& list, const tl::small_string& one) {
@@ -351,6 +356,8 @@ layout_outcome resolve_head(std::string_view directory, const budget& deadline, 
 
 		note(scan);
 		join_into(path, scan, ".git");
+		if (path.front() == '/' && !paths.reaches(path, {}))
+			return layout_outcome::out_of_reach;
 		struct ::stat st{};
 		// stat, not lstat: a `.git` SYMLINK to a directory elsewhere is a
 		// layout git follows, so following it is agreement, not laxity.
@@ -405,6 +412,8 @@ layout_outcome resolve_head(std::string_view directory, const budget& deadline, 
 	// common dir, and no third rule.
 	if (deadline.expired())
 		return layout_outcome::expired;
+	if (gitdir.front() == '/' && !paths.reaches(gitdir, {}))
+		return layout_outcome::out_of_reach;
 	tl::small_string commondir = gitdir;
 	join_into(path, gitdir, "commondir");
 	{
@@ -424,6 +433,8 @@ layout_outcome resolve_head(std::string_view directory, const budget& deadline, 
 		}
 	}
 
+	if (commondir.front() == '/' && !paths.reaches(commondir, {}))
+		return layout_outcome::out_of_reach;
 	note(gitdir);
 	note(commondir);
 
@@ -611,13 +622,7 @@ bool run_command(const char* command, char* const argv[], const budget& deadline
 		POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK));
 
 	pid_t pid = -1;
-	// A command with a slash is a path and a bare name is a PATH search, which
-	// is the shell's own rule and the one a caller pointing `git_command` at a
-	// stub is relying on.
-	const bool has_slash = std::strchr(command, '/') != nullptr;
-	const int rc = has_slash
-		? ::posix_spawn(&pid, command, &actions, &attr, argv, process_environ())
-		: ::posix_spawnp(&pid, command, &actions, &attr, argv, process_environ());
+	const int rc = ::posix_spawn(&pid, command, &actions, &attr, argv, process_environ());
 
 	::posix_spawn_file_actions_destroy(&actions);
 	::posix_spawnattr_destroy(&attr);
@@ -701,19 +706,8 @@ bool run_command(const char* command, char* const argv[], const budget& deadline
 		}
 	}
 	if (!reaped && !no_child) {
-		// Negative pid: the group, because the child leads its own.
-		if (::kill(-pid, SIGKILL) != 0)
-			::kill(pid, SIGKILL);
-		for (;;) {
-			const pid_t done = ::waitpid(pid, &status, 0);
-			if (done == pid) {
-				reaped = true;
-				break;
-			}
-			if (done < 0 && errno == EINTR)
-				continue;
-			break;
-		}
+		// The group, because the child leads its own.
+		lua::end_child(pid, true);
 		timed_out = true;   // killed is not answered
 	}
 
@@ -727,9 +721,31 @@ bool run_command(const char* command, char* const argv[], const budget& deadline
 	return true;
 }
 
+// `name` through `$PATH`, whose slow directories are passed over: the search of
+// `posix_spawnp` is made by the caller, who would wait for them. A name with a
+// slash is a path.
+bool find_command(const char* name, ui::local_paths& paths, tl::small_string& out) {
+	out.assign(name);
+	if (out.find('/') != tl::small_string::npos)
+		return true;
+	const char* const path = ::getenv("PATH");
+	for (std::string_view rest = path == nullptr ? "/usr/bin:/bin" : path; !rest.empty();) {
+		const std::size_t colon = rest.find(':');
+		const std::string_view one = rest.substr(0, colon);
+		rest.remove_prefix(colon == std::string_view::npos ? rest.size() : colon + 1);
+		join_into(out, one, name);
+		if (one.starts_with('/') && paths.reaches(out, {}) && ui::runs(out.c_str()))
+			return true;
+	}
+	return false;
+}
+
 git_head spawn_fallback(std::string_view directory, const git_probe_options& options,
-                        const budget& deadline) {
+                        const budget& deadline, ui::local_paths& paths) {
 	git_head head;
+	tl::small_string command;
+	if (!find_command(options.git_command, paths, command))
+		return head;
 
 	// `-C <directory>`, not the gitdir the walk may have found: the walk is the
 	// half we do not trust here, so handing git one of its intermediate results
@@ -755,7 +771,7 @@ git_head spawn_fallback(std::string_view directory, const git_probe_options& opt
 		const_cast<char*>("--show-current"),
 		nullptr,
 	};
-	if (!run_command(options.git_command, branch_argv.data(), deadline, line, exit_code))
+	if (!run_command(command.c_str(), branch_argv.data(), deadline, line, exit_code))
 		return head;
 	// Non-zero is "not a repository", a broken repository, or a git too old for
 	// the flag. All three are not-found, and none of them is a second guess.
@@ -778,7 +794,7 @@ git_head spawn_fallback(std::string_view directory, const git_probe_options& opt
 		const_cast<char*>("HEAD"),
 		nullptr,
 	};
-	if (!run_command(options.git_command, sha_argv.data(), deadline, line, exit_code))
+	if (!run_command(command.c_str(), sha_argv.data(), deadline, line, exit_code))
 		return head;
 	if (exit_code != 0 || line.empty())
 		return head;
@@ -806,19 +822,21 @@ git_head read_git_head(std::string_view directory, const git_probe_options& opti
 	// from a scratch string, which this turned into "no repository"; lesh builds
 	// without exceptions, and an allocation failure is fatal everywhere.
 	git_head head;
-	switch (resolve_head(directory, deadline, head)) {
+	ui::local_paths paths;
+	switch (resolve_head(directory, deadline, head, paths)) {
 	case layout_outcome::answered:
 		return head;
 	case layout_outcome::not_a_repo:
 	case layout_outcome::expired:
 		return {};
 	case layout_outcome::unrecognized:
+	case layout_outcome::out_of_reach:
 		break;
 	}
 
 	if (!options.allow_spawn)
 		return {};
-	return spawn_fallback(directory, options, deadline);
+	return spawn_fallback(directory, options, deadline, paths);
 }
 
 // ---------------------------------------------------------------------------
@@ -884,6 +902,7 @@ const git_head& git_head_cache::read(std::string_view directory,
 	// re-adding the files one by one; a miss is rare enough - a `cd`, or git
 	// having written something - that a fresh instance is the simpler price.
 	_valid = false;
+	_paths.expire();
 	unwatch();
 
 	const budget deadline{options.budget_ms};
@@ -892,13 +911,24 @@ const git_head& git_head_cache::read(std::string_view directory,
 	_targets.files.clear();
 	git_head head;
 	++_resolves;
-	const layout_outcome first = resolve_head(directory, deadline, head, &_targets);
+	const layout_outcome first = resolve_head(directory, deadline, head, _paths, &_targets);
 	const bool cacheable =
 		first == layout_outcome::answered || first == layout_outcome::not_a_repo;
 	if (!cacheable || !_watch_allowed || directory == _unwatchable) {
 		// Today's answer, today's way: not cached, read again next time.
-		if (first == layout_outcome::unrecognized && options.allow_spawn)
-			head = spawn_fallback(directory, options, deadline);
+		if (first == layout_outcome::out_of_reach) {
+			// NOT AT EVERY PROMPT where it took too long: the server may be gone.
+			head = git_head{};
+			const auto now = tl::steady_clock::now();
+			if (options.allow_spawn && (directory != _silent || now >= _rests_until)) {
+				head = spawn_fallback(directory, options, deadline, _paths);
+				if (deadline.expired()) {
+					_silent.assign(directory);
+					_rests_until = now + ui::slow_paths::k_rest;
+				}
+			}
+		} else if (first == layout_outcome::unrecognized && options.allow_spawn)
+			head = spawn_fallback(directory, options, deadline, _paths);
 		else if (first != layout_outcome::answered)
 			head = git_head{};
 		_head = std::move(head);
@@ -921,7 +951,7 @@ const git_head& git_head_cache::read(std::string_view directory,
 	_scratch.files.clear();
 	git_head second;
 	++_resolves;
-	const layout_outcome again = resolve_head(directory, deadline, second, &_scratch);
+	const layout_outcome again = resolve_head(directory, deadline, second, _paths, &_scratch);
 	if ((again == layout_outcome::answered || again == layout_outcome::not_a_repo)
 	    && _scratch == _targets) {
 		_head = std::move(second);

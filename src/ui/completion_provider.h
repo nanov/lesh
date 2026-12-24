@@ -34,6 +34,7 @@
 
 #include "spec/command_spec.h"
 #include "ui/shell_knowledge.h"
+#include "ui/slow_paths.h"
 #include "leshper/effect.h"
 #include "leshper/state.h"
 #include "leshtl/heap.h"
@@ -100,6 +101,11 @@ struct provider_request {
 	bool open = false;
 	// What to do about a program that has not answered yet (#475).
 	source_patience waits = source_patience::none;
+	// What may not answer (#474), or null: a file is asked only through it.
+	slow_paths* slow = nullptr;
+	[[nodiscard]] bool may_read(std::string_view path, bool named = false) const {
+		return slow == nullptr || slow->may_read(path, named);
+	}
 
 	[[nodiscard]] std::string_view word(std::size_t at) const noexcept {
 		return at < words.size() ? words[at] : std::string_view{};

@@ -2834,6 +2834,10 @@ void event_loop::apply_reactor_batch(reactor_lane& lane) {
 	         static_cast<unsigned long long>(lane.batch.computed_against.value()),
 	         static_cast<int>(lane.batch.status), lane.batch.spans.size());
 	lane.applied = lane.batch.computed_against;
+	// What it left to be asked (#474) waits for no frame: a batch that changes
+	// nothing draws none.
+	if (!_sched.group_parked(group_index(fiber_group::idle)))
+		start_idle_work();
 	if (!take_batch(lane.batch))
 		return;
 	// AND THE EDITOR HEARS ABOUT THE ARRIVAL: `step` carries the same drop rule,

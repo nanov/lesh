@@ -1,7 +1,9 @@
 #include "ui/local_paths.h"
+#include "leshtl/hash.h"
 
 #include <algorithm>
 #include <cstring>
+#include <iterator>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -76,13 +78,21 @@ constexpr std::string_view kDataVolume = "/System/Volumes/Data/";
 
 } // namespace
 
-void local_paths::refuse(std::string_view mount) {
-	if (mount.size() > 1)
-		_refused.emplace_back(as_seen(mount));
+void local_paths::add(std::string_view point, bool network) {
+	if (point.size() > 1)
+		_refused.push_back(mount{tl::small_string{as_seen(point)}, network});
+}
+
+void local_paths::refuse(std::string_view point, bool network) {
+	_refused.resize(_kept);
+	add(point, network);
+	_kept = _refused.size();
+	_read = false;
 }
 
 void local_paths::refresh() {
-	_refused.clear();
+	_refused.resize(_kept);
+	std::fill(std::begin(_walked), std::end(_walked), 0);
 #if defined(__linux__)
 	tl::small_string table;
 	if (!read_file("/proc/self/mountinfo", table))
@@ -109,7 +119,7 @@ void local_paths::refresh() {
 				point.push_back(field[i]);
 			}
 		}
-		refuse(point);
+		add(point, true);
 	}
 #else
 	// MNT_NOWAIT: what the kernel holds, no server asked. A few more than the
@@ -128,22 +138,37 @@ void local_paths::refresh() {
 	for (int i = 0; i < got; ++i) {
 		const struct statfs& one = mounts[static_cast<std::size_t>(i)];
 		const std::string_view point{one.f_mntonname};
-		if ((one.f_flags & MNT_LOCAL) == 0
-		    || (point.starts_with("/Volumes/") && disk_of(one.f_mntfromname) != system))
-			refuse(point);
+		const bool network = (one.f_flags & MNT_LOCAL) == 0;
+		if (network || (point.starts_with("/Volumes/") && disk_of(one.f_mntfromname) != system))
+			add(point, network);
 	}
 #endif
 }
 
-bool local_paths::refused(std::string_view path) const noexcept {
+const local_paths::mount* local_paths::refused(std::string_view path) const noexcept {
 	const std::string_view seen = as_seen(path);
-	for (const tl::small_string& mount : _refused)
-		if (same_path(seen, mount))
-			return true;
-	return false;
+	for (const mount& one : _refused)
+		if (same_path(seen, one.point))
+			return &one;
+	return nullptr;
 }
 
-bool local_paths::reaches(std::string_view path, std::string_view directory) const noexcept {
+bool local_paths::walked_through(std::string_view directory) const noexcept {
+	const std::uint64_t hash = tl::hash_bytes(directory) | 1;
+	return _walked[(hash >> 32) % k_walked] == hash;
+}
+
+void local_paths::remember(std::string_view directory) noexcept {
+	const std::uint64_t hash = tl::hash_bytes(directory) | 1;
+	_walked[(hash >> 32) % k_walked] = hash;
+}
+
+local_paths::found local_paths::look(std::string_view path, std::string_view directory) {
+	if (const clock::time_point now = _now(); !_read || now - _at >= k_fresh) {
+		refresh();
+		_read = true;
+		_at = now;
+	}
 	// What is still to walk, filled from the back: a link's target goes in front
 	// of the rest. Every piece ends in a slash.
 	char pending[kPathBytes];
@@ -156,15 +181,25 @@ bool local_paths::reaches(std::string_view path, std::string_view directory) con
 		std::memcpy(pending + at, text.data(), text.size());
 		return true;
 	};
-	if (path.empty() || !put_in_front(path))
-		return false;
+	if (path.empty())
+		return {answer::nothing};
+	if (!put_in_front(path))
+		return {};
 	if (path.front() != '/'
 	    && (directory.empty() || directory.front() != '/' || !put_in_front(directory)))
-		return false;
+		return {};
 
 	char walked[kPathBytes];
 	std::size_t length = 0;
+	// A name in a directory walked before, spelled the same: only the name is left.
+	if (const std::size_t slash = path.rfind('/');
+	    path.front() == '/' && slash > 0 && slash + 2 < sizeof(walked) && walked_through(path.substr(0, slash))) {
+		std::memcpy(walked, path.data(), slash);
+		length = slash;
+		at += slash + 1;
+	}
 	int links = 0;
+	answer last = answer::other;
 	while (at < sizeof(pending)) {
 		const std::string_view rest{pending + at, sizeof(pending) - at};
 		const std::string_view one = rest.substr(0, rest.find('/'));
@@ -174,35 +209,44 @@ bool local_paths::reaches(std::string_view path, std::string_view directory) con
 		if (one == "..") {
 			while (length > 0 && walked[--length] != '/') {
 			}
+			last = answer::other;
 			continue;
 		}
 		const std::size_t parent = length;
 		if (length + one.size() + 2 > sizeof(walked))
-			return false;
+			return {};
 		walked[length++] = '/';
 		std::memcpy(walked + length, one.data(), one.size());
 		length += one.size();
-		walked[length] = '\0';
+		const std::string_view here{walked, length};
+		last = answer::other;
+		if (walked_through(here))
+			continue;
 		// BEFORE it is looked up: the lookup is what waits.
-		if (refused(std::string_view{walked, length}))
-			return false;
+		if (const mount* const on = refused(here); on != nullptr)
+			return {answer::refused, on};
+		walked[length] = '\0';
 		// Where the walk ends, `stat` ends too, with the same error.
 		struct ::stat info {};
 		if (::lstat(walked, &info) != 0)
-			return true;
+			return {answer::nothing};
+		if (S_ISDIR(info.st_mode))
+			remember(here);
+		else if (S_ISREG(info.st_mode))
+			last = answer::file;
 		if (!S_ISLNK(info.st_mode))
 			continue;
 		if (++links > kMaxLinks)
-			return true;
+			return {answer::nothing};
 		char target[kPathBytes];
 		const ::ssize_t got = ::readlink(walked, target, sizeof(target));
 		if (got <= 0)
-			return true;
+			return {answer::other};
 		if (!put_in_front(std::string_view{target, static_cast<std::size_t>(got)}))
-			return false;
+			return {};
 		length = target[0] == '/' ? 0 : parent;
 	}
-	return true;
+	return {last};
 }
 
 } // namespace lesh::ui

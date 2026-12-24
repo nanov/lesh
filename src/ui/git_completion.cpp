@@ -439,7 +439,7 @@ struct git_completion::state {
 	source_stamp stamp;
 	spec_cache cache;
 
-	void locate(const shell_knowledge* knowledge);
+	void locate(const provider_request& request);
 	const answer& want(std::string_view path, const git_completion& owner);
 	void build(const spec::command_spec* fish);
 	void write(spec::builder& b, spec::index at, std::string_view path, std::string_view text,
@@ -468,20 +468,30 @@ void git_completion::set_clock(git_changes::clock_fn now) {
 	_state->changed.set_clock(now);
 }
 
-[[gnu::cold]] void git_completion::state::locate(const shell_knowledge* knowledge) {
+[[gnu::cold]] void git_completion::state::locate(const provider_request& request) {
+	const shell_knowledge* const knowledge = request.knowledge;
 	if (located || knowledge == nullptr)
 		return;
 	located = true;
 	tl::small_string found;
 	source_stamp now;
 	std::string_view path;
-	if (knowledge->path(path)) {
-		while (!path.empty()) {
-			const std::string_view directory = take(path, ':');
+	// A SLOW DISK'S GIT ONLY WHEN THERE IS NO OTHER (#474).
+	const bool any = knowledge->path(path);
+	for (const bool local : {true, false}) {
+		for (std::string_view rest = any && found.empty() ? path : std::string_view{}; !rest.empty();) {
+			const std::string_view directory = take(rest, ':');
 			// A `git` lying in the current directory is not ours to run.
 			if (directory.empty() || directory.front() != '/')
 				continue;
 			found.assign(directory).append("/git");
+			const bool here = request.slow == nullptr || request.slow->local(found);
+			if (here != local || (!here && !request.may_read(found))) {
+				// To be looked for again when the child has said.
+				located = located && here != local;
+				found.clear();
+				continue;
+			}
 			if (stamp_file(found.c_str(), now) && ::access(found.c_str(), X_OK) == 0)
 				break;
 			found.clear();
@@ -496,7 +506,7 @@ void git_completion::set_clock(git_changes::clock_fn now) {
 		                                   "/Applications/Xcode.app/Contents/Developer/usr/bin/git",
 		                                   "/Library/Developer/CommandLineTools/usr/bin/git"}) {
 			tl::small_string real{one};
-			if (stamp_file(real.c_str(), now)) {
+			if (request.may_read(real) && stamp_file(real.c_str(), now)) {
 				found = std::move(real);
 				break;
 			}
@@ -622,7 +632,7 @@ void git_completion::state::write(spec::builder& b, spec::index at, std::string_
 git_completion::state& git_completion::state_for(const provider_request& request) const {
 	if (_state == nullptr)
 		const_cast<git_completion*>(this)->_state = tl::make_unique<state>();
-	_state->locate(request.knowledge);
+	_state->locate(request);
 	return *_state;
 }
 
@@ -785,8 +795,8 @@ git_completion::changes git_completion::offer_changes(const provider_request& re
 	std::size_t subcommand_at = 0;
 	if (!read_place(request, where, home, inside, subcommand_at))
 		return changes::not_here;
-	// A SERVER'S FILES ARE A KEY'S TO READ (#453).
-	if (request.automatic && on_network_filesystem(tl::small_string{where.directory}.c_str()))
+	// Git starts there. A server's files are a key's to read (#453).
+	if (!request.may_read(where.directory, true))
 		return changes::not_here;
 
 	// What the line names already, and whether one of them is a commit: then it is
@@ -896,7 +906,7 @@ void git_completion::word_begins(const provider_request& request) {
 	                     || command == "stash" || command == "rm";
 	if (last == "--" ? !files && !perhaps : !files || last.substr(0, 1) == "-")
 		return;
-	if (on_network_filesystem(tl::small_string{where.directory}.c_str()))
+	if (request.slow != nullptr && !request.slow->local(where.directory))
 		return;
 	state& s = state_for(request);
 	if (s.program.empty())

@@ -1064,6 +1064,7 @@ public:
 	using aside_done_fn = void (*)(void* userdata, const lua::run_outcome& outcome);
 	bool run_aside(const lua::run_spec& spec, runtime::shell_state& shell, aside_done_fn done,
 	               void* userdata);
+	[[nodiscard]] bool aside_active() const noexcept { return _aside.active(); }
 	// The source a completion waits for is done (#475).
 	void completion_source_done() noexcept {
 		if (_completion_due.has_value())

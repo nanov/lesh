@@ -555,7 +555,8 @@ struct git_repository {
 	tl::small_string common_dir;
 };
 
-bool find_repository(const shell_knowledge* knowledge, git_repository& out) {
+bool find_repository(const provider_request& request, git_repository& out) {
+	const shell_knowledge* const knowledge = request.knowledge;
 	std::string_view pwd;
 	if (knowledge == nullptr || !knowledge->variable("PWD", pwd) || pwd.empty() || pwd.front() != '/')
 		return false;
@@ -567,6 +568,8 @@ bool find_repository(const shell_knowledge* knowledge, git_repository& out) {
 	for (;;) {
 		probe.assign(dir == "/" ? std::string_view{} : std::string_view{dir});
 		probe.append("/.git");
+		if (!request.may_read(probe, true))
+			return false;
 		struct ::stat info {};
 		if (::stat(probe.c_str(), &info) == 0) {
 			if (S_ISDIR(info.st_mode)) {
@@ -588,6 +591,8 @@ bool find_repository(const shell_knowledge* knowledge, git_repository& out) {
 					out.git_dir.append(to);
 				}
 			}
+			if (!request.may_read(out.git_dir, true))
+				return false;
 			out.common_dir = out.git_dir;
 			probe.assign(out.git_dir);
 			probe.append("/commondir");
@@ -604,7 +609,7 @@ bool find_repository(const shell_knowledge* knowledge, git_repository& out) {
 					out.common_dir.append(to);
 				}
 			}
-			return true;
+			return request.may_read(out.common_dir, true);
 		}
 		if (dir == "/")
 			return false;
@@ -758,7 +763,7 @@ void offer_sources(spec::sources from, const provider_request& request, provider
 	if ((from & kRepository) == 0)
 		return;
 	git_repository repository;
-	if (!find_repository(request.knowledge, repository))
+	if (!find_repository(request, repository))
 		return;
 	tl::vector<tl::small_string> names;
 	if ((from & spec::branch) != 0) {

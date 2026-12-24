@@ -2215,10 +2215,17 @@ int32_t lesh_request_command_kind(const lesh_request* request, const char* name,
 	// process environment's `$PATH` - is `ui::environment_knowledge`'s, behind
 	// `host::classify_command`, where the `$PATH` sweep it needs now lives too.
 	if (request->host != nullptr) {
-		if (!request->at_once)
+		bool known = true;
+		if (request->at_once) {
+			known = request->host->classify_command_at_once(given, *out);
+		} else {
 			*out = request->host->classify_command(given);
-		else if (!request->host->classify_command_at_once(given, *out))
+			known = *out != lesh::leshper::host::k_not_known;
+		}
+		if (!known) {
+			*out = LESH_COMMAND_UNKNOWN;
 			return LESH_ERR_REFUSED;
+		}
 	}
 	memo_store(request->command_kinds, given, *out);
 	return LESH_OK;

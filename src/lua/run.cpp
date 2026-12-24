@@ -87,12 +87,46 @@ tl::small_string signal_name(int signo) {
 	}
 }
 
-child_run::~child_run() {
-	if (_pid > 0 && !_reaped) {
-		signal_group(SIGKILL);
-		int status = 0;
-		(void)::waitpid(_pid, &status, 0);
+namespace {
+
+// Killed children that had not gone yet, waited for when the next one starts.
+pid_t left_behind[16];
+
+[[nodiscard]] bool gone(pid_t pid) noexcept {
+	int status = 0;
+	return ::waitpid(pid, &status, WNOHANG) != 0;  // or -1: somebody else's now
+}
+
+void leave(pid_t pid) noexcept {
+	for (pid_t& one : left_behind)
+		if (one == 0 || gone(one)) {
+			one = pid;
+			return;
+		}
+}
+
+void collect_left_behind() noexcept {
+	for (pid_t& one : left_behind)
+		if (one != 0 && gone(one))
+			one = 0;
+}
+
+} // namespace
+
+void end_child(pid_t pid, bool group) noexcept {
+	collect_left_behind();
+	(void)::kill(group ? -pid : pid, SIGKILL);
+	for (int tries = 0; tries < 50; ++tries) {
+		if (gone(pid))
+			return;
+		(void)::poll(nullptr, 0, 1);
 	}
+	leave(pid);
+}
+
+child_run::~child_run() {
+	if (_pid > 0 && !_reaped)
+		end_child(_pid, _own_group);
 	close_all();
 }
 
@@ -118,11 +152,13 @@ void child_run::signal_group(int signo) noexcept {
 
 bool child_run::start(const run_spec& spec, ::lesh::runtime::shell_state& shell, run_outcome& into) {
 	into.clear();
+	collect_left_behind();
 	_pid = -1;
 	_reaped = false;
 	_status = 0;
 	_term_at.reset();
 	_kill_at.reset();
+	_leave_at.reset();
 	_max_bytes = spec.max_bytes;
 	if (spec.argv.empty() || spec.argv[0].empty()) {
 		into.error = "empty argv";
@@ -355,6 +391,7 @@ bool child_run::service(run_outcome& into) {
 	if (_kill_at.has_value() && now >= *_kill_at) {
 		_kill_at.reset();
 		signal_group(SIGKILL);
+		_leave_at = now + kKillGrace;
 		// PAST THE KILL WITH THE CHILD ALREADY REAPED (#314): what holds the
 		// pipes left the group - `setsid`, a daemon - and nothing here can
 		// signal it. The deadline still ends the run; its descriptors go.
@@ -375,6 +412,12 @@ bool child_run::service(run_outcome& into) {
 				// What it started may still hold the pipes; the group goes with it.
 				(void)::kill(-_pid, SIGKILL);
 		}
+	}
+	if (!_reaped && _leave_at.has_value() && now >= *_leave_at) {
+		leave(_pid);
+		_reaped = true;
+		_status = SIGKILL;
+		close_all();
 	}
 	// Over when the child is reaped and its output is all in. A grandchild that
 	// kept a pipe open past the child is killed with the group above; one that
@@ -404,7 +447,7 @@ bool child_run::service(run_outcome& into) {
 std::optional<child_run::clock::time_point> child_run::deadline() const noexcept {
 	if (_term_at.has_value())
 		return _term_at;
-	return _kill_at;
+	return _kill_at.has_value() ? _kill_at : _leave_at;
 }
 
 void child_run::interrupt(run_outcome& into) {

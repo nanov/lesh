@@ -9,7 +9,7 @@
 #include "ui/completion.h"
 #include "ui/directory_cache.h"
 #include "ui/editor_host.h"
-#include "ui/local_paths.h"
+#include "ui/slow_paths.h"
 #include "leshper/abi.h"
 #include "ui/shell_knowledge.h"
 #include "ui/shell_state_knowledge.h"
@@ -529,7 +529,6 @@ TEST_F(UiDirectoryCache, APathIsWalkedToTheMountAndNoFurther) {
 	std::filesystem::create_symlink("loop", root + "/a/loop");
 
 	lesh::ui::local_paths local;
-	local.refresh();
 	EXPECT_TRUE(local.reaches(dead + "/tool", ""));
 	local.refuse(dead);
 	EXPECT_FALSE(local.reaches(dead, ""));
@@ -543,9 +542,23 @@ TEST_F(UiDirectoryCache, APathIsWalkedToTheMountAndNoFurther) {
 	EXPECT_TRUE(local.reaches(root + "/a/b/../loop/x", "")) << "ELOOP is an answer";
 	EXPECT_TRUE(local.reaches(root + "/nothing/here", ""));
 	EXPECT_TRUE(local.reaches("../a", root + "/a"));
+
+	// WHAT THE WALK REMEMBERS IS NEVER OLDER THAN THE TABLE, which is read again
+	// after a second, or a command.
+	static lesh::ui::local_paths::clock::time_point now{};
+	local.set_clock([] { return now; });
+	const auto move_there = [&] {
+		std::filesystem::remove_all(root + "/a/b");
+		std::filesystem::create_symlink("../dead", root + "/a/b");
+	};
+	local.expire();
+	EXPECT_TRUE(local.reaches(root + "/a/b/tool", ""));
+	move_there();
+	now += lesh::ui::local_paths::k_fresh;
+	EXPECT_FALSE(local.reaches(root + "/a/b/tool", ""));
 }
 
-TEST_F(UiDirectoryCache, AnAcceptedLinesCommandIsAnsweredWithoutAskingADeadMount) {
+TEST_F(UiDirectoryCache, ACommandIsAnsweredWithoutAskingADeadMount) {
 	const std::string bin = dir("bin");
 	const std::string dead = std::filesystem::canonical(dir("dead")).string();
 	make_executable(bin + "/tool");
@@ -555,18 +568,22 @@ TEST_F(UiDirectoryCache, AnAcceptedLinesCommandIsAnsweredWithoutAskingADeadMount
 	shell.define("ll", command_kind::alias);
 	shell.set_variable("PWD", dead);
 	lesh::ui::editor_host host{&shell, nullptr, &cache};
-	host.local().refuse(dead);
+	cache.set_slow(&host.slow());
+	host.slow().table().refuse(dead);
 
+	// An accepted line's last frame, and a key: one answer.
 	const auto at_once = [&](std::string_view name) -> std::string {
 		std::uint32_t kind = 99;
+		const std::uint32_t typed = host.classify_command(name);
 		if (!host.classify_command_at_once(name, kind))
-			return "not known";
+			return typed == lesh::leshper::host::k_not_known ? "not known" : "known to a key alone";
+		EXPECT_EQ(typed, kind) << name;
 		return kind == LESH_COMMAND_EXTERNAL  ? "external"
 		       : kind == LESH_COMMAND_ALIAS   ? "alias"
 		       : kind == LESH_COMMAND_UNKNOWN ? "unknown"
 		                                      : "?";
 	};
-	// Cold, and warm: the listing answers where it can.
+	// Read by the keys, and warm: the listing answers where it can.
 	for (const bool warm : {false, true}) {
 		if (warm)
 			cache.warm_path(bin);
@@ -582,12 +599,4 @@ TEST_F(UiDirectoryCache, AnAcceptedLinesCommandIsAnsweredWithoutAskingADeadMount
 		EXPECT_EQ(at_once("tool"), "external");
 		EXPECT_EQ(at_once("nothing"), "not known");
 	}
-
-	// WHAT TYPING WAS TOLD STANDS, for this line.
-	EXPECT_EQ(host.classify_command(dead + "/far"), LESH_COMMAND_EXTERNAL);
-	EXPECT_EQ(at_once(dead + "/far"), "external");
-	EXPECT_EQ(at_once(dead + "/fa"), "not known");
-	host.command_boundary();
-	host.local().refuse(dead);
-	EXPECT_EQ(at_once(dead + "/far"), "not known");
 }

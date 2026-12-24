@@ -77,6 +77,37 @@ protected:
 	lesh::testing::temp_path _tmp;
 };
 
+// `refuse` stands for a mount whose server is gone (#474): git is sent there, and
+// the shell itself does not look.
+TEST_F(LeshniciGitCache, OnlyGitIsSentWhereTheFilesMayNotAnswer) {
+	const std::string root = std::filesystem::canonical(make_repo("far")).string();
+	const std::string log = _tmp.file("asked");
+	const std::string stub = _tmp.file("git-stub");
+	write_file(stub, "#!/bin/sh\necho \"$2\" >>'" + log + "'\necho from-git\n");
+	std::filesystem::permissions(stub, std::filesystem::perms::owner_all);
+	std::filesystem::create_directories(_tmp.file("near"));
+	write_file(_tmp.file("near/.git"), "gitdir: " + root + "/.git\n");
+
+	git_head_cache cache;
+	cache.paths().refuse(root);
+	lesh::leshnici::prompt::git_probe_options options;
+	options.budget_ms = 20000;
+	options.git_command = stub.c_str();
+	EXPECT_EQ(cache.read(root, options).branch, "from-git");
+	EXPECT_EQ(cache.read(_tmp.file("near"), options).branch, "from-git") << "a worktree of it";
+	EXPECT_FALSE(cache.watching());
+
+	// NOT AT EVERY PROMPT when there was no answer in time.
+	write_file(stub, "#!/bin/sh\necho \"$2\" >>'" + log + "'\nexec sleep 60\n");
+	std::filesystem::remove(log);
+	options.budget_ms = 300;
+	EXPECT_FALSE(cache.read(root, options).found);
+	const auto size = std::filesystem::exists(log) ? std::filesystem::file_size(log) : 0;
+	options.budget_ms = 20000;
+	EXPECT_FALSE(cache.read(root, options).found);
+	EXPECT_EQ(std::filesystem::exists(log) ? std::filesystem::file_size(log) : 0, size);
+}
+
 TEST_F(LeshniciGitCache, AnUnchangedRepositoryIsAnsweredWithoutAWalk) {
 	const std::string repo = make_repo("plain");
 	git_head_cache cache;

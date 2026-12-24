@@ -49,6 +49,7 @@
 #include "leshtl/small_string.h"
 #include "leshtl/vector.h"
 #include "substrate/file_watch.h"
+#include "ui/local_paths.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -158,6 +159,9 @@ public:
 		}
 	}
 
+	// What may be read here, and what only git is sent for (#474).
+	[[nodiscard]] ui::local_paths& paths() noexcept { return _paths; }
+
 	// What a test and the measurement read: reads answered from the cache, layout
 	// walks run, and watches opened.
 	[[nodiscard]] std::size_t hits() const noexcept { return _hits; }
@@ -185,6 +189,10 @@ private:
 	git_watch_targets _scratch;
 	// The last directory a watch could not be established for.
 	tl::small_string _unwatchable;
+	ui::local_paths _paths;
+	// The directory git took too long about, and until when it is left alone.
+	tl::small_string _silent;
+	tl::steady_clock::time_point _rests_until{};
 	git_head _head;
 	bool _valid = false;
 	bool _watch_allowed = true;
