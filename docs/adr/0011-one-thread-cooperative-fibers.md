@@ -489,9 +489,10 @@ the thread, as before. The rest:
   The highlighter runs again when it has. The answers stand until the next command.
 - An automatic popup reads no network directory (#453).
 - A Tab waits for a child to read the directory first, as it waits for git (#475),
-  with the keys and Ctrl-C at work. Then the thread reads it. A server that goes in
-  the two seconds an answer is good for still holds the prompt; closing that means
-  the child lists the directory and the completer reads its output.
+  with the keys and Ctrl-C at work. Then the thread reads it. An answer is good for
+  two seconds on a network mount and thirty on an external disk; one that goes in
+  that time still holds the prompt. Closing that means the child lists the
+  directory and the completer reads its output.
 - The prompt's `git` module sends git there, within the time it has.
 - A mount that did not answer is left alone for thirty seconds, except by a key
   that names a path on it.
