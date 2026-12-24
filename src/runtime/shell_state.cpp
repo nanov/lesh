@@ -4779,6 +4779,16 @@ void shell_state::resync_retied(const tl::vector<tl::small_string>& retied) noex
 	}
 }
 
+tl::vector<std::string_view> shell_state::local_names() const {
+	tl::vector<std::string_view> names;
+	for (size_t i = _scope_marks.empty() ? _shadowed.size() : _scope_marks.back();
+	     i < _shadowed.size(); ++i)
+		if (!_shadowed[i].layer)
+			names.push_back(name_of(_shadowed[i]));
+	std::sort(names.begin(), names.end());
+	return names;
+}
+
 uint32_t shell_state::binding_level(std::string_view name) const noexcept {
 	for (size_t r = _shadowed.size(); r-- > 0;) {
 		if (_shadowed[r].layer || name_of(_shadowed[r]) != name)

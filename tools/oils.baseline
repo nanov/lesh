@@ -12,10 +12,10 @@ pass	sh-specific	alias:76	alias not defined
 pass	zsh-specific	alias:76	alias not defined
 pass	common	alias:87	unalias not defined
 pass	common	alias:95	unalias -a
-FAIL	bash-specific	alias:112	List aliases by providing names
+pass	bash-specific	alias:112	List aliases by providing names
 pass	sh-specific	alias:112	List aliases by providing names
 pass	zsh-specific	alias:112	List aliases by providing names
-FAIL	bash-specific	alias:130	alias without args lists all aliases
+pass	bash-specific	alias:130	alias without args lists all aliases
 pass	sh-specific	alias:130	alias without args lists all aliases
 pass	zsh-specific	alias:130	alias without args lists all aliases
 pass	zsh-specific	alias:150	unalias without args is a usage error
@@ -404,7 +404,7 @@ pass	zsh-specific	array-compat:74	array decays to string when comparing with [[ 
 FAIL	bash-specific	array-compat:94	Apply vectorized operations on ${a[*]}
 pass	zsh-specific	array-compat:94	Apply vectorized operations on ${a[*]}
 FAIL	bash-specific	array-compat:105	value.BashArray internal representation - Indexed
-FAIL	bash-specific	array-compat:158	value.BashArray internal representation - Assoc (ordering is a problem)
+pass	bash-specific	array-compat:158	value.BashArray internal representation - Assoc (ordering is a problem)
 FAIL	bash-specific	array-literal:3	Tilde expansions in RHS of [k]=v (BashArray)
 pass	zsh-specific	array-literal:3	Tilde expansions in RHS of [k]=v (BashArray)
 pass	zsh-specific	array-literal:13	Tilde expansions in RHS of [k]=v (BashAssoc)
@@ -515,7 +515,7 @@ pass	common	assign:397	Using ${x-default} after unsetting a temp binding shadowi
 pass	zsh-specific	assign:427	static assignment doesn't split
 pass	bash-specific	assign:442	aliased assignment doesn't split
 pass	zsh-specific	assign:442	aliased assignment doesn't split
-FAIL	bash-specific	assign:458	assignment using dynamic keyword (splits in most shells, not in zsh/osh)
+pass	bash-specific	assign:458	assignment using dynamic keyword (splits in most shells, not in zsh/osh)
 pass	sh-specific	assign:458	assignment using dynamic keyword (splits in most shells, not in zsh/osh)
 pass	sh-specific	assign:476	assignment using dynamic var names doesn't split
 pass	zsh-specific	assign:476	assignment using dynamic var names doesn't split
@@ -569,7 +569,7 @@ FAIL	zsh-specific	assign-extended:438	declare -paA
 pass	zsh-specific	assign-extended:518	declare -pg
 pass	zsh-specific	assign-extended:536	declare -pg var
 pass	bash-specific	assign-extended:554	ble.sh: eval -- "$(declare -p var arr)"
-FAIL	bash-specific	assign-extended:580	declare -p and value.Undef
+pass	bash-specific	assign-extended:580	declare -p and value.Undef
 pass	zsh-specific	assign-extended:580	declare -p and value.Undef
 FAIL	bash-specific	assign-extended:601	eval -- "$(declare -p arr)" (restore arrays w/ unset elements)
 pass	zsh-specific	assign-extended:601	eval -- "$(declare -p arr)" (restore arrays w/ unset elements)
@@ -583,14 +583,14 @@ pass	zsh-specific	assign-extended:779	typeset -x makes it exported
 pass	bash-specific	assign-extended:786	Multiple assignments / array assignments on a line
 FAIL	bash-specific	assign-extended:791	Env bindings shouldn't contain array assignments
 pass	zsh-specific	assign-extended:818	declare -g (bash-specific; bash-completion uses it)
-FAIL	bash-specific	assign-extended:847	myvar=typeset (another form of dynamic assignment)
+pass	bash-specific	assign-extended:847	myvar=typeset (another form of dynamic assignment)
 pass	zsh-specific	assign-extended:847	myvar=typeset (another form of dynamic assignment)
 FAIL	bash-specific	assign-extended:859	dynamic array parsing is not allowed
 pass	zsh-specific	assign-extended:878	dynamic flag in array in assign builtin
 pass	zsh-specific	assign-extended:902	typeset +x
 pass	bash-specific	assign-extended:912	typeset +r removes read-only attribute (TODO: documented in bash to do nothing)
 pass	zsh-specific	assign-extended:912	typeset +r removes read-only attribute (TODO: documented in bash to do nothing)
-FAIL	bash-specific	assign-extended:946	function name with /
+pass	bash-specific	assign-extended:946	function name with /
 pass	bash-specific	assign-extended:960	invalid var name
 pass	bash-specific	assign-extended:964	unset and shell funcs
 pass	common	background:15	wait with nothing to wait for
@@ -2672,9 +2672,9 @@ pass	zsh-specific	serialize:76	printf %q unprintable
 pass	zsh-specific	serialize:94	printf %q unicode
 FAIL	bash-specific	serialize:111	printf %q invalid unicode
 pass	zsh-specific	serialize:111	printf %q invalid unicode
-FAIL	bash-specific	serialize:159	set
+pass	bash-specific	serialize:159	set
 FAIL	sh-specific	serialize:159	set
-FAIL	bash-specific	serialize:174	declare
+pass	bash-specific	serialize:174	declare
 pass	bash-specific	serialize:193	${var@Q}
 pass	zsh-specific	serialize:213	xtrace
 pass	common	sh-func:4	Locals don't leak
@@ -2725,7 +2725,7 @@ pass	bash-specific	sh-options:336	noclobber on &> >
 pass	bash-specific	sh-options:366	noclobber on &>> >>
 FAIL	sh-specific	sh-options:399	set without args lists variables
 pass	zsh-specific	sh-options:399	set without args lists variables
-FAIL	bash-specific	sh-options:432	set without args and array variables
+pass	bash-specific	sh-options:432	set without args and array variables
 FAIL	zsh-specific	sh-options:432	set without args and array variables
 FAIL	bash-specific	sh-options:453	set without args and assoc array variables (not in OSH)
 FAIL	zsh-specific	sh-options:453	set without args and assoc array variables (not in OSH)

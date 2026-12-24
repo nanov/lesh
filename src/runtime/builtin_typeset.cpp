@@ -607,6 +607,24 @@ bool put_bash_letters(output_sink& out, const described& d) {
 }
 
 // `declare -p` under basharrays (#365): bash's form, `declare -Ar h=([k]="v" )`.
+void put_bash_elements(output_sink& out, const described& d) {
+	out.put('(');
+	for (uint32_t i = 0; i < d.elements.count; ++i) {
+		if (i != 0 && !d.is_hash)
+			out.put(' ');
+		out.put('[');
+		if (d.is_hash)
+			put_bash_key(out, d.keys[i]);
+		else
+			out.put(tl::decimal{i});
+		out.put("]=");
+		put_bash_quoted(out, d.elements[i]);
+		if (d.is_hash)
+			out.put(' ');
+	}
+	out.put(')');
+}
+
 void put_bash_declaration(output_sink& out, const described& d) {
 	out.put("declare -");
 	if (!put_bash_letters(out, d))
@@ -618,31 +636,27 @@ void put_bash_declaration(output_sink& out, const described& d) {
 		return;
 	}
 	out.put('=');
-	if (d.is_hash) {
-		out.put('(');
-		for (uint32_t i = 0; i < d.elements.count; ++i) {
-			out.put('[');
-			put_bash_key(out, d.keys[i]);
-			out.put("]=");
-			put_bash_quoted(out, d.elements[i]);
-			out.put(' ');
-		}
-		out.put(')');
-	} else if (d.is_array) {
-		out.put('(');
-		for (uint32_t i = 0; i < d.elements.count; ++i) {
-			if (i != 0)
-				out.put(' ');
-			out.put('[');
-			out.put(tl::decimal{i});
-			out.put("]=");
-			put_bash_quoted(out, d.elements[i]);
-		}
-		out.put(')');
-	} else {
+	if (d.is_hash || d.is_array)
+		put_bash_elements(out, d);
+	else
 		put_bash_quoted(out, d.value);
-	}
 	out.put('\n');
+}
+
+// A value in bash's `set`: bare unless a byte in it is special to the shell.
+void put_bash_listed(output_sink& out, std::string_view text) {
+	if (tl::string quoted; modifier::append_ansi_c_quoted(text, quoted)) {
+		out.put(quoted.view());
+		return;
+	}
+	bool plain = text.empty() || text[0] != '#';
+	for (size_t i = 0; i < text.size() && plain; ++i)
+		plain = std::strchr(" \t\n'\"\\|&;()<>!{}*[]?^$`", text[i]) == nullptr &&
+		        (text[i] != '~' || (i != 0 && text[i - 1] != '=' && text[i - 1] != ':'));
+	if (plain)
+		out.put(text);
+	else
+		put_quoted(out, text);
 }
 
 // `typeset -p`: a declaration that reads back.
@@ -1042,6 +1056,26 @@ constexpr builtin_result kAborts{1, control_flow::exit_shell, 1, failure_kind::a
 
 } // namespace
 
+void list_bash_variables(const shell_state& state, output_sink& out) {
+	for (const auto& row : state.variables()) {
+		if (!row.assigned && !row.is_reference)
+			continue;
+		const described d = describe(state, row);
+		out.put(d.name);
+		out.put('=');
+		if (d.is_hash || d.is_array)
+			put_bash_elements(out, d);
+		else
+			put_bash_listed(out, d.value);
+		out.put('\n');
+	}
+	for (const std::string_view name : state.function_names()) {
+		tl::string text;
+		write_function_text(text, state, name);
+		out.put(text.view());
+	}
+}
+
 builtin_result builtin_typeset(shell_state& state, char** argv) {
 	const std::string_view who{argv[0]};
 	// `-f` and `+f` are about functions, not variables, and so is bash's
@@ -1095,7 +1129,9 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 		o.print = o.print && !(bash_shell && *first != nullptr);
 	}
 	// bash's `declare -px`: the letters say which to list, all of them asked.
-	const bool filters = o.print && o.changes() && state.current_emulation().shell == emulation::bash;
+	const bool any_operand = *first != nullptr;
+	const bool filters = bash_shell && (o.print || !any_operand) &&
+	                     (o.changes() || o.array || o.assoc || o.reference);
 	const auto listed = [&](const shell_state::variable_row& row) {
 		if (filters) [[unlikely]]
 			return (!o.reference || row.is_reference) && (!o.readonly_on || row.readonly) &&
@@ -1106,7 +1142,6 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 	};
 
 	output_sink out{state.captured_output()};
-	const bool any_operand = *first != nullptr;
 
 	// +T: alone it lists the tied names, and with a name it is refused.
 	if (o.untie) {
@@ -1125,6 +1160,29 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 	if (o.tie && !o.print && !o.match && !o.match_names) {
 		o.export_on = o.export_on || export_builtin;
 		return {declare_tie(state, who, argv, first, o)};
+	}
+
+	// bash's listings: `set`'s for a bare `declare`, and `declare -p`'s for the
+	// rest, a `local` listing the call's own.
+	if (bash_shell && !any_operand && !o.match && !o.match_names) [[unlikely]] {
+		if (!o.print && !filters && (who == "declare" || who == "typeset")) {
+			list_bash_variables(state, out);
+			return {0};
+		}
+		const auto rows = state.variables();
+		if (who == "local") {
+			for (const std::string_view name : state.local_names()) {
+				const shell_state::variable_row* const row = find_row(rows, name);
+				const shell_state::variable_row unset{.name = name};
+				if (row == nullptr ? !filters : listed(*row))
+					put_bash_declaration(out, describe(state, row != nullptr ? *row : unset));
+			}
+			return {0};
+		}
+		for (const auto& row : rows)
+			if (listed(row))
+				put_bash_declaration(out, describe(state, row));
+		return {0};
 	}
 
 	if (o.reference && !o.print && !any_operand) [[unlikely]] {
@@ -1192,10 +1250,13 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 				continue;
 			}
 			// An unset local is still declared, and lists as nothing.
-			if (state.is_local(name))
+			if (state.is_local(name)) {
+				if (bash_shell)
+					put_bash_declaration(out, describe(state, {.name = name}));
 				continue;
-			complain(state, who, "no such variable: %.*s", static_cast<int>(name.size()),
-			         name.data());
+			}
+			complain(state, who, bash_shell ? "%.*s: not found" : "no such variable: %.*s",
+			         static_cast<int>(name.size()), name.data());
 			status = 1;
 		}
 		return {status};

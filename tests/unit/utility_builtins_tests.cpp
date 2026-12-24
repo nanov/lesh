@@ -210,13 +210,14 @@ TEST_F(UtilityUlimit, ABadNumberIsStatusOneAndABadOptionIsTwo) {
 // `f(){ :; }; type f` said "not found" (#274): `type` was `/usr/bin/type` in a
 // child, which knows none of this shell's aliases or functions.
 TEST_F(UtilityType, EachKindInBashsWording) {
-	const outcome r = run_bash("alias ll='ls -l'; f() { :; }; type ll f if export cat");
+	const outcome r = run_bash(
+		"shopt -s expand_aliases; alias ll='ls -l'; f() { :; }; type ll f if export cat");
 	std::string cat;
 	EXPECT_EQ(r.status, 0);
 	EXPECT_EQ(r.out.substr(0, r.out.find("cat is ")),
 	          "ll is aliased to `ls -l'\n"
-	          // bash goes on to print the body; lesh has no function printer.
-	          "f is a function\n"
+	          // The text in lesh's own layout.
+	          "f is a function\nf () {\n\t:\n}\n"
 	          "if is a shell keyword\n"
 	          // bash's wording for a special builtin too; dash says "special".
 	          "export is a shell builtin\n");

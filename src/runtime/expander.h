@@ -378,7 +378,10 @@ public:
 	// an assignment operand. Only the words BEFORE the utility's name can change
 	// the answer: once a declaration utility has been named nothing takes it back,
 	// so `export B A=$a` still assigns `x y` as dash does.
-	void note_expanded_word(std::string_view field) noexcept;
+	// In bash (`literal`) the name counts only `written` out, unquoted and first:
+	// `$m x=$w`, `\export x=$w` and `command export x=$w` split.
+	void note_expanded_word(std::string_view field, std::string_view written = {},
+	                        bool literal = false) noexcept;
 
 private:
 	enum class state : uint8_t {

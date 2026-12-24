@@ -586,6 +586,8 @@ public:
 	// The level that made `name`'s current binding: the call whose `local` hid
 	// the one before it, or 0 for a global.
 	[[nodiscard]] uint32_t binding_level(std::string_view name) const noexcept;
+	// The names local to the running call, sorted: those unset since too.
+	[[nodiscard]] lesh::tl::vector<std::string_view> local_names() const;
 	// A NEW BINDING for `name` in the running call, the old one hidden. Set and
 	// empty, unexported, without attributes - what zsh's `local x` makes, even
 	// over a readonly global. When `name` is already local to this call, the

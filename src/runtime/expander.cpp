@@ -7820,13 +7820,18 @@ bool declaration_scan::operand_is_assignment(std::string_view word) const noexce
 	return is_assignable_name(name);
 }
 
-void declaration_scan::note_expanded_word(std::string_view field) noexcept {
+void declaration_scan::note_expanded_word(std::string_view field, std::string_view written,
+                                          bool literal) noexcept {
 	// The utility is settled by the first word that names one, and a later operand
 	// does not unname it: `export B A=$a` assigns `x y` in dash.
 	if (_state != state::searching)
 		return;
 	// zsh's and bash's declaration builtins are declaration utilities too (#285):
 	// `local x=$y` assigns `$y` whole.
+	if (literal && (written != field || field == "command" || field == "builtin")) {
+		_state = state::other;
+		return;
+	}
 	if (syntax::posix_declaration(field) || syntax::declares_arrays(field)) {
 		_state = state::declaring;
 		return;

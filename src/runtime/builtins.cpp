@@ -1702,6 +1702,13 @@ builtin_result run_declaration(shell_state& state, char** argv, bool make_readon
 	// `-p` PRINTS and ignores any operands, which is dash's behaviour: `readonly -p
 	// x` there neither lists x nor makes it readonly.
 	if (print_only || argv[i] == nullptr) {
+		if (state.current_emulation().shell == emulation::bash) {
+			char list[] = "declare", letters[] = "-px";
+			if (make_readonly)
+				letters[2] = 'r';
+			char* listing[] = {list, letters, nullptr};
+			return builtin_typeset(state, listing);
+		}
 		for (const auto& row : state.variables())
 			if (make_readonly ? row.readonly : row.exported)
 				print_declaration(keyword, row);
@@ -2195,6 +2202,11 @@ bool has_bash_letter(const char* word) {
 
 builtin_result builtin_set(shell_state& state, char** argv) {
 	if (argv[1] == nullptr) {
+		if (state.current_emulation().shell == emulation::bash) {
+			output_sink out{state.captured_output()};
+			list_bash_variables(state, out);
+			return {0};
+		}
 		print_variables(state);
 		return {0};
 	}
@@ -4735,17 +4747,27 @@ builtin_result builtin_alias(shell_state& state, char** argv) {
 			break;
 		which = w.back() == 'g' ? kind::global : kind::regular;
 	}
-	if (first == 1)
-		first = first_operand(argv);
+	const bool bash = state.current_emulation().shell == emulation::bash;
+	bool list = false;
+	if (first == 1) {
+		// bash's `alias -p` lists before it reads its operands.
+		if (bash && argv[1] != nullptr && std::strcmp(argv[1], "-p") == 0) {
+			list = true;
+			first = 2;
+		} else {
+			first = first_operand(argv);
+		}
+	}
 
 	// No operands: every alias, sorted. It printed NOTHING before - a listing that
 	// produces no output fails every case that inspects one, and it made `unalias -a`
 	// look correct while doing nothing (#40).
-	if (argv[first] == nullptr) {
+	if (list || argv[first] == nullptr) {
 		for (const auto& row : state.aliases())
 			if (which == kind::any || state.alias_is_global(row.name) == (which == kind::global))
 				print_alias(state, row.name, row.value);
-		return {0};
+		if (argv[first] == nullptr)
+			return {0};
 	}
 	int status = 0;
 	for (size_t i = first; argv[i] != nullptr; ++i) {
@@ -6282,8 +6304,9 @@ int report_bad_number(std::string_view builtin, std::string_view operand,
 }
 
 void print_alias(const shell_state& state, std::string_view name, std::string_view value) {
-	std::printf("%.*s=", static_cast<int>(name.size()), name.data());
 	const emulation shell = state.current_emulation().shell;
+	std::printf("%s%.*s=", shell == emulation::bash ? "alias " : "", static_cast<int>(name.size()),
+	            name.data());
 	if (shell == emulation::zsh || shell == emulation::lesh) {
 		output_sink out;
 		put_zsh_quoted(out, value);

@@ -345,7 +345,9 @@ builtin_result typeset_functions(shell_state& state, char** argv) {
 	}
 	const auto put_one = [&](std::string_view name, const shell_state::function_definition& def) {
 		if (declare_lines) {
-			out.put("declare -f ");
+			// bash's `declare -F` lists that way, and answers a name with the name.
+			if (*operands == nullptr)
+				out.put("declare -f ");
 			out.put(name);
 			out.put('\n');
 		} else if (names_only) {

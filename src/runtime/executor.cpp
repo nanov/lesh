@@ -6653,7 +6653,8 @@ bool tree_walking_executor::build_argv(const tree& t, node_index n,
 			break;
 		}
 		if (fields.size() > before)
-			declaration.note_expanded_word(fields[before]);
+			declaration.note_expanded_word(
+				fields[before], word, _state.current_emulation().shell == emulation::bash);
 	}
 
 	if (ex.globbed()) [[unlikely]]
@@ -9120,7 +9121,9 @@ bool tree_walking_executor::search_path_for(std::string_view name, bool standard
 		std::printf(verbose ? "%.*s is a shell keyword\n" : "%.*s\n", width, name.data());
 		return 0;
 	}
-	if (std::string_view value; _state.find_alias(name, value)) {
+	const bool bash = _state.current_emulation().shell == emulation::bash;
+	if (std::string_view value; (!bash || _state.opts().on(zsh_opt::opt::aliases)) &&
+	                            _state.find_alias(name, value)) {
 		if (verbose) {
 			std::printf("%.*s is an alias for %.*s\n", width, name.data(),
 			            static_cast<int>(value.size()), value.data());
@@ -9132,7 +9135,8 @@ bool tree_walking_executor::search_path_for(std::string_view name, bool standard
 			// text is `abc='xyz'`, which on re-input assigns a VARIABLE. The listing
 			// form omits the keyword because the `alias` builtin is the context
 			// there; dash prints both exactly this way.
-			std::fputs("alias ", stdout);
+			if (!bash)
+				std::fputs("alias ", stdout);
 			print_alias(_state, name, value);
 		}
 		return 0;

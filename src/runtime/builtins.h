@@ -893,6 +893,10 @@ builtin_result zsh_echo(shell_state& state, char** argv, bool bsd = false);
 // `typeset`, `declare`, `local`, `integer`, `setopt` and `unsetopt` (#285),
 // defined in builtin_typeset.cpp.
 builtin_result builtin_typeset(shell_state& state, char** argv);
+// bash's `set` and `declare` with nothing after them (#469): every variable as
+// `name=value`, then every function.
+class output_sink;
+void list_bash_variables(const shell_state& state, output_sink& out);
 builtin_result builtin_setopt(shell_state& state, char** argv);
 // bash's `shopt` (#469), builtin_shopt.cpp.
 builtin_result builtin_shopt(shell_state& state, char** argv);

@@ -72,8 +72,6 @@ cause	bash-home	not a gap	this bash 5.3 keeps the HOME it was started with for ~
 cause	bash-warnings	not a gap	only bash prints a warning
 cause	quoting	-	$"...", $'\c?' and quotes inside ${ }
 # case, pair, cause
-alias:112	bash	listings
-alias:130	bash	listings
 append:134	bash	append-declare
 arith-context:115	bash	sparse
 array:78	bash	sparse
@@ -113,7 +111,6 @@ array-compat:60	bash	sparse
 array-compat:66	bash	sparse
 array-compat:94	bash	sparse
 array-compat:105	bash	sparse
-array-compat:158	bash	sparse
 array-literal:3	bash	bash-home
 array-literal:30	bash	sparse
 array-literal:44	bash	sparse
@@ -147,7 +144,6 @@ array-sparse:1020	bash	sparse
 array-sparse:1037	bash	completion
 array-sparse:1218	bash	sparse
 assign:338	bash	temp-env
-assign:458	bash	misc
 assign-deferred:7	bash	sparse
 assign-deferred:16	bash	sparse
 assign-deferred:23	bash	sparse
@@ -156,12 +152,9 @@ assign-extended:69	bash	shopt
 assign-extended:95	bash	shopt
 assign-extended:132	bash	nameref
 assign-extended:351	bash	listings
-assign-extended:580	bash	listings
 assign-extended:601	bash	listings
 assign-extended:791	bash	temp-env
-assign-extended:847	bash	listings
 assign-extended:859	bash	listings
-assign-extended:946	bash	listings
 background:48	bash	wait-n
 background:261	bash	wait-n
 background:319	bash	jobspec
@@ -363,9 +356,6 @@ regex:116	bash	regex
 regex:550	bash	regex
 serialize:12	bash	printf-range
 serialize:111	bash	printf-range
-serialize:159	bash	listings
-serialize:174	bash	listings
-sh-options:432	bash	listings
 sh-options:453	bash	listings
 sh-usage:171	bash	locale
 sh-usage:222	bash	locale
