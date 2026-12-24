@@ -400,13 +400,10 @@ word-split:765	sh	sh-extension
 word-split:881	sh	sh-extension
 alias:287	zsh	misc
 arith:789	zsh	grammar
-arith-context:94	zsh	dollar-bracket
-arith-context:104	zsh	dollar-bracket
 array-assign:267	zsh	subscripts
 array-assoc:159	zsh	assoc-order
 array-assoc:336	zsh	assoc-order
 array-assoc:540	zsh	printf-v
-array-sparse:187	zsh	subscripts
 array-sparse:208	zsh	subscripts
 array-sparse:791	zsh	subscripts
 assign:596	zsh	misc
@@ -422,7 +419,6 @@ bugs:88	zsh	grammar
 bugs:105	zsh	nul
 bugs:276	zsh	assoc-arith
 bugs:323	zsh	subscripts
-bugs:438	zsh	dollar-bracket
 builtin-bracket:144	zsh	test-edges
 builtin-dirs:44	zsh	usage-status
 builtin-kill:333	zsh	jobspec
@@ -449,8 +445,6 @@ builtin-umask:109	zsh	too-many
 command-sub:123	zsh	grammar
 command_:154	zsh	listings
 dbracket:332	zsh	grammar
-divergence:38	zsh	grammar
-explore-parsing:23	zsh	grammar
 fatal-errors:83	zsh	fatal-status
 fatal-errors:161	zsh	fatal-status
 for-expr:96	zsh	grammar
