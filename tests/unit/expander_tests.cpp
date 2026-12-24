@@ -602,17 +602,25 @@ TEST_F(ExpanderTest, ButAnythingElseInThoseQuotesStillStartsIt) {
 TEST_F(ExpanderTest, AssigningToAPositionalOrSpecialParameterIsRefusedNotIgnored) {
 	// A stub that succeeded: `${1:=}` reported nothing and quietly substituted the
 	// default. dash says `1: bad variable name` and exits 2 (param-p.tst:198, :202).
+	// The zsh presets assign a positional, but still not `*` or `@`.
+	install_sh();
 	FakeAssigner assigner;
 	for (const std::string_view form : {"${1:=x}", "${*:=x}", "${@:=x}", "${1=x}"}) {
 		const std::string src = std::string("echo ") + std::string(form);
 		const tree t = parse(pool, src);
 		const node_index cmd = t.child_of(t[t.root()], 0);
-		expander ex{pool, params, nullptr, true, nullptr, &assigner};
+		expander ex{pool, params, nullptr, true, nullptr, &assigner, false, options};
 		lesh::tl::arena_array<std::string_view> fields{pool, 4};
 		ex.expand_word(t, t.child_of(t[cmd], 1), fields);
 		EXPECT_TRUE(ex.fatal_error()) << form;
 	}
 	EXPECT_TRUE(assigner.assigned.empty()) << "and nothing was assigned";
+	const tree t = parse(pool, "echo ${1:=x}");
+	expander ex{pool, params, nullptr, true, nullptr, &assigner};
+	lesh::tl::arena_array<std::string_view> fields{pool, 4};
+	ex.expand_word(t, t.child_of(t[t.child_of(t[t.root()], 0)], 1), fields);
+	EXPECT_FALSE(ex.fatal_error());
+	EXPECT_EQ(assigner.assigned["1"], "x");
 }
 
 TEST_F(ExpanderTest, ButOnlyWhenTheAssignmentWouldActuallyHappen) {

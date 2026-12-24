@@ -2322,7 +2322,8 @@ int session::run(std::string_view rc_path, const lua::locations* lua) {
 	// says status 0 and no time. Only when a hook exists does the prompt render
 	// again.
 	if (_state.hooked(LESH_HOOK_PRECMD)
-	    || _state.has_hook_function(runtime::shell_state::hook_function::precmd)
+	    || _state.has_hook(runtime::shell_state::hook_function::precmd)
+	    || _state.has_hook(runtime::shell_state::hook_function::periodic)
 	    || has_prompt_command()) {
 		// A hook may ask the history (`fc -l`), and it runs before the loop.
 		ensure_history_open();

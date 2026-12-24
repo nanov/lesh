@@ -36,3 +36,21 @@ zmodload -lF zsh/main; print $?; zmodload -Fe zsh/parameter p:nope; print $?
 print $modules[zsh/main] $modules[zsh/parameter] ${+modules[zsh/nope]} ${(t)modules}
 print ${${(k)modules}[(r)zsh/parameter]}
 modules[zsh/main]=x
+
+--- unloading zsh/zutil forgets the styles, and an autoloaded module says nothing
+zmodload -u zsh/zutil; print $?; zstyle a b c; zmodload -u zsh/zutil; print $?; zstyle -L; zmodload -u zsh/terminfo zsh/rlimits; print $?; zmodload -u zsh/stat; print $?
+
+--- zselect
+zmodload zsh/zselect; zselect -t 1; print $? ${+reply}; zselect -t 5 -r 0 -w 1; print $? $reply; zselect -A h -w 1; print $? ${(kv)h}; zselect -a q -rw 0 -t 0; print $? $q; zselect -t; print $?; zselect -t x 0; print $?; zselect -x; print $?; zselect -t 0 5x; print $?; zselect -a 1x -t 1; print $?; print hi | { zselect -r 0; print $? $reply; }
+
+--- $langinfo
+zmodload zsh/langinfo; print ${#langinfo} ${(t)langinfo} $langinfo[MON_1] $langinfo[DAY_7] $langinfo[RADIXCHAR] $langinfo[CODESET] ${+langinfo[nope]}; zmodload -u zsh/langinfo; print ${+langinfo}
+
+--- $terminfo
+TERM=xterm; print ${#terminfo} ${(t)terminfo} ${+terminfo[nope]} $terminfo[am] $terminfo[hs] $terminfo[colors] ${(qqqq)terminfo[khome]} ${(qqqq)terminfo[kcuu1]} ${(qqqq)terminfo[kUP5]} ${(qqqq)terminfo[flash]}; (terminfo[x]=1; print no)
+
+--- echoti
+TERM=xterm-256color; echoti cup 3 4 | od -c; echoti setaf 1 | od -c; echoti setaf 200 | od -c; echoti sgr 0 1 0 0 0 1 | od -c; echoti colors; echoti am; echoti hs; echoti nope; print $?; echoti; print $?; echoti flash | od -c; echoti cup | od -c; echoti cup a b | od -c; echoti ech 5 | od -c; echoti rep x 4 | od -c
+
+--- a bindkey block reads the keys from $terminfo
+TERM=xterm; typeset -A key; key[Home]=${terminfo[khome]}; key[Up]=${terminfo[kcuu1]}; (( ${+terminfo[smkx]} && ${+terminfo[rmkx]} )) && print app; [[ -n ${key[Home]} ]] && bindkey -- "${key[Home]}" beginning-of-line; print $?; print -r -- ${(V)key[Home]} ${(V)key[Up]}

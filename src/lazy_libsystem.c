@@ -47,7 +47,7 @@
 	X(getpwuid) X(getrlimit) X(getrusage) X(getuid) X(getxattr) X(ioctl) X(isatty) X(kevent64) \
 	X(kill) X(kqueue) X(ldexp) X(listxattr) X(localtime_r) X(log) X(log10) X(log2) X(lseek) \
 	X(lstat) X(malloc) X(mbstowcs_l) X(memchr) X(memcmp) X(memcpy) X(memmove) X(memset) \
-	X(memset_pattern16) X(mkdir) X(mkstemp) X(mktime) X(mmap) X(modf) X(mprotect) X(munmap) X(newlocale) \
+	X(memset_pattern16) X(mkdir) X(mkstemp) X(mktime) X(mmap) X(modf) X(mprotect) X(munmap) X(newlocale) X(nl_langinfo_l) \
 	X(open) X(opendir) X(pipe) X(poll) X(posix_spawn) X(posix_spawn_file_actions_addchdir_np) \
 	X(posix_spawn_file_actions_adddup2) X(posix_spawn_file_actions_destroy) \
 	X(posix_spawn_file_actions_init) X(posix_spawnattr_destroy) X(posix_spawnattr_init) \

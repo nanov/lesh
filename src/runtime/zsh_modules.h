@@ -59,6 +59,9 @@ inline constexpr module_feature kStat[] = {{'b', "stat"}, {'b', "zstat"}};
 inline constexpr module_feature kSystem[] = {
 	{'b', "syserror"}, {'b', "sysread"}, {'b', "syswrite"}, {'b', "sysopen"}, {'b', "sysseek"},
 	{'b', "zsystem"}, {'f', "systell"}, {'p', "errnos"}, {'p', "sysparams"}};
+inline constexpr module_feature kLanguage[] = {{'p', "langinfo"}};
+inline constexpr module_feature kTerminal[] = {{'b', "echoti"}, {'p', "terminfo"}};
+inline constexpr module_feature kSelect[] = {{'b', "zselect"}};
 inline constexpr module_feature kZle[] = {{'b', "bindkey"}, {'b', "zle"}};
 inline constexpr module_feature kUtilities[] = {
 	{'b', "zformat"}, {'b', "zparseopts"}, {'b', "zstyle"}};
@@ -67,6 +70,7 @@ inline constexpr module_feature kUtilities[] = {
 // Sorted by name, the order `zmodload` lists.
 inline constexpr zsh_module kZshModules[] = {
 	{"zsh/datetime", module_features::kDateTime},
+	{"zsh/langinfo", module_features::kLanguage},
 	{"zsh/main", {}, false, true},
 	{"zsh/mathfunc", module_features::kMath},
 	{"zsh/param/private", module_features::kPrivate, true},
@@ -74,7 +78,9 @@ inline constexpr zsh_module kZshModules[] = {
 	{"zsh/rlimits", module_features::kLimits, true},
 	{"zsh/stat", module_features::kStat},
 	{"zsh/system", module_features::kSystem},
+	{"zsh/terminfo", module_features::kTerminal, true},
 	{"zsh/zle", module_features::kZle, true},
+	{"zsh/zselect", module_features::kSelect},
 	{"zsh/zutil", module_features::kUtilities, true},
 };
 inline constexpr std::size_t kZshModuleCount = std::size(kZshModules);

@@ -65,3 +65,9 @@ setopt shwordsplit; p='f* f?'; n $p; n $(echo 'f* x'); n ${u:-$p}
 --- globsubst without shwordsplit globs one field
 touch f1 f2; n(){ echo "argc=$#"; printf '<%s>' "$@"; echo; }
 setopt globsubst; p='f*'; n $p; x='a b'; n $x
+
+--- a value's groups and ranges are patterns too
+mkdir d; cd d; : > a; : > b; : > 1.n; : > 25.n; x='(a|b)'; print $~x ${~x}; x='<1-9>.n'; print $~x; x='<->.n'; print ${~x}; x='(#i)A'; setopt extendedglob; print $~x
+
+--- under globsubst without the ~
+setopt globsubst; mkdir d; cd d; : > a; : > b; x='(a|b)'; print $x ${x}; y='<x>'; print "$x"

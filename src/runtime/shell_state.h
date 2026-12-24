@@ -102,6 +102,8 @@ namespace write_hooks {
 // Declared in runtime/builtins.h; only POINTED AT here, so shell_state can hold
 // the `bind` seam (#134) without this header depending on the builtin table.
 class binding_console;
+class terminal_description;
+struct terminal_capability;
 // The prompt's, on the same terms (#157). Two consoles, one rule.
 class prompt_console;
 // And the editor's (#186): the line being edited, as `$BUFFER` and friends.
@@ -157,6 +159,8 @@ public:
 	}
 	[[nodiscard]] bool home_directory_of(std::string_view user,
 	                                     std::string_view& out) const override;
+	[[nodiscard]] bool stacked_directory(char sign, std::string_view digits,
+	                                     std::string_view& out) const;
 	[[nodiscard]] std::string_view ifs() const override;
 	[[nodiscard]] int last_status_value() const override { return _last_status; }
 	[[nodiscard]] int process_id_value() const override { return _pid; }
@@ -527,13 +531,19 @@ public:
 	// `$nameddirs`. One key is looked up, never found in a listing of all.
 	enum class zsh_hash : uint8_t {
 		functions, options, commands, aliases, galiases, saliases, builtins, parameters, nameddirs, modules, sysparams,
-		jobstates, jobtexts, jobdirs, none
+		jobstates, jobtexts, jobdirs, terminfo, langinfo, none
 	};
 	// One test of length and first letter on every variable read; the names and
 	// the emulation are asked out of line.
 	[[nodiscard]] bool computed_hash(std::string_view name) const {
 		return kZshHashNames.may_have(name) && computed_hash_named(name) != zsh_hash::none;
 	}
+	// The terminfo description of $TERM, for $terminfo and `echoti`: read from
+	// its file at the first question, and again when $TERM names another.
+	[[nodiscard]] const terminal_description& terminal() const;
+	// One of its capabilities. `lines` and `cols` are $LINES and $COLUMNS where
+	// those are set, as curses has them.
+	[[nodiscard]] terminal_capability terminal_capability_named(std::string_view name) const;
 	// `typeset -A name`: `name` becomes an empty hash, whatever it was. A
 	// hash stays as it is. Refused for a readonly or tied name.
 	// `declared` marks a hash this call makes as bash's declared-but-unset
@@ -1907,34 +1917,39 @@ public:
 	}
 
 	[[nodiscard]] uint16_t grammar_options() const noexcept override {
+		return grammar_of(_emulation.shell, zsh_opt::option_flags{_options.flags}) | _rare_grammar;
+	}
+	// The grammar `shell` reads with `options`.
+	[[nodiscard]] static constexpr uint16_t grammar_of(emulation shell,
+	                                                   zsh_opt::option_flags options) noexcept {
 		uint16_t g = 0;
 		// bash's extglob (#469): a `(` after one of `?*+@!` opens a group of
 		// the word. In zsh's grammar any `(` in a word does already.
-		if (_options.on(zsh_opt::opt::kshglob) && _options.on(zsh_opt::opt::shglob))
+		if (options.on(zsh_opt::opt::kshglob) && options.on(zsh_opt::opt::shglob))
 			g |= ksh_groups_in_words;
-		if (!_options.on(zsh_opt::opt::ignorebraces) && !_options.on(zsh_opt::opt::ignoreclosebraces))
+		if (!options.on(zsh_opt::opt::ignorebraces) && !options.on(zsh_opt::opt::ignoreclosebraces))
 			g |= close_brace_ends_command;
-		if (!_options.on(zsh_opt::opt::shglob))
+		if (!options.on(zsh_opt::opt::shglob))
 			g |= groups_in_words;
 		// zsh's loop grammar (#344), which zsh keeps under every emulation. The
 		// sh preset alone refuses it, as dash does, unless shortloops or
 		// shortrepeat asks for the short forms, which need the rest.
-		const bool short_loops_on = _options.on(zsh_opt::opt::shortloops);
-		const bool short_repeat_on = short_loops_on || _options.on(zsh_opt::opt::shortrepeat);
-		if (_emulation.shell != emulation::sh || short_repeat_on)
+		const bool short_loops_on = options.on(zsh_opt::opt::shortloops);
+		const bool short_repeat_on = short_loops_on || options.on(zsh_opt::opt::shortrepeat);
+		if (shell != emulation::sh || short_repeat_on)
 			g |= zsh_loop_forms;
 		if (short_loops_on)
 			g |= short_loops;
 		if (short_repeat_on)
 			g |= short_repeat;
-		if (_emulation.shell != emulation::sh && _emulation.shell != emulation::bash)
+		if (shell != emulation::sh && shell != emulation::bash)
 			g |= zsh_grammar;
-		if (_emulation.shell != emulation::sh)
+		if (shell != emulation::sh)
 			g |= amp_redirects | process_substitution | posix_declarations_take_lists;
 		// zsh's `=(cmd)` (#400): bash has no such thing, and dash neither.
-		if (_emulation.shell != emulation::sh && _emulation.shell != emulation::bash)
+		if (shell != emulation::sh && shell != emulation::bash)
 			g |= equals_substitution;
-		return g | _rare_grammar;
+		return g;
 	}
 	[[nodiscard]] bool lookup_global_alias(std::string_view name,
 	                                       std::string_view& value) const override;

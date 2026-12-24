@@ -7,6 +7,7 @@
 #include "runtime/modifiers.h"
 #include "runtime/name_filter.h"
 #include "runtime/builtins.h"
+#include "runtime/own_functions.h"
 #include "runtime/pattern.h"
 #include "runtime/prompt_escapes.h"
 #include "runtime/zpattern.h"
@@ -5380,9 +5381,9 @@ inline int tree_walking_executor::run_case_items(const tree& t, const node& self
 //
 // $fpath is read as an Array when set and FPATH's colon list otherwise: lesh
 // does not yet tie the two as zsh does, and FPATH is what the environment
-// carries. -U (no alias expansion) and -z/-k (the style) are accepted, kept in
-// the stub's text and not read; -d searches $fpath after a stub's directory,
-// and -r/-R find the file when `autoload` runs (-R failing when none does).
+// carries. -d searches $fpath after a stub's directory, and -r/-R find the
+// file when `autoload` runs (-R failing when none does). A name no directory
+// has may be one of lesh's own (own_functions.h), unless a directory was given.
 namespace {
 
 [[nodiscard]] bool plain_function_name(std::string_view name) {
@@ -5413,12 +5414,42 @@ namespace {
 	}
 }
 
+// `autoload -U`: a function's text is parsed without the shell's aliases. One
+// of lesh's own is read in lesh's own grammar too, whatever the options are.
+class unaliased final : public syntax::alias_source {
+public:
+	unaliased(const shell_state& state, bool own) noexcept : _state(state), _own(own) {}
+	[[nodiscard]] bool lookup_alias(std::string_view, std::string_view&) const override {
+		return false;
+	}
+	[[nodiscard]] bool reserved_word_disabled(std::string_view word) const noexcept override {
+		return _state.reserved_word_disabled(word);
+	}
+	[[nodiscard]] uint16_t grammar_options() const noexcept override {
+		return static_cast<uint16_t>(
+			(_own ? shell_state::grammar_of(emulation::lesh, {}) : _state.grammar_options()) &
+			~suffix_aliases);
+	}
+
+private:
+	const shell_state& _state;
+	const bool _own;
+};
+
 } // namespace
 
 int tree_walking_executor::load_function(std::string_view name, const tl::string& file,
-                                         bool ksh_style) {
+                                         bool ksh_style, bool no_aliases) {
+	const std::string_view own = file.empty() ? own_function_text(name) : std::string_view{};
+	if (file.empty() && own.empty())
+		return -1;
+	const unaliased plain{_state, !own.empty()};
+	const syntax::alias_source* const aliases =
+		no_aliases || !own.empty() ? static_cast<const syntax::alias_source*>(&plain) : &_state;
 	tl::string text;
-	{
+	if (!own.empty()) {
+		text.append(own);
+	} else {
 		const int fd = ::open(file.c_str(), O_RDONLY | O_CLOEXEC);
 		if (fd < 0)
 			return -1;
@@ -5433,12 +5464,14 @@ int tree_walking_executor::load_function(std::string_view name, const tl::string
 		}
 		::close(fd);
 	}
-	{
+	if (own.empty()) {
 		tl::buffer_pool pool{BUFFER_POOL_SIZE};
 		const shell_state::alias_hold hold{_state};
-		const tree t = syntax::parse(pool, text, &_state);
-		if (ksh_style || defines_only(t, name))
+		const tree t = syntax::parse(pool, text, aliases);
+		if (ksh_style || defines_only(t, name)) {
+			_next_aliases = aliases;
 			return run_source(text, false, file);
+		}
 	}
 	tl::string wrapped;
 	wrapped.reserve(text.size() + name.size() + 8);
@@ -5448,7 +5481,8 @@ int tree_walking_executor::load_function(std::string_view name, const tl::string
 	wrapped.append(_state.like_zsh() ? "() {\n" : "() { ");
 	wrapped.append(text);
 	wrapped.append("\n}");
-	return run_source(wrapped, false, file);
+	_next_aliases = aliases;
+	return run_source(wrapped, false, own.empty() ? file.view() : kOwnFunctionFile);
 }
 
 // The file `name` loads from: `dir/name` for the first directory that has one,
@@ -5576,7 +5610,8 @@ int tree_walking_executor::run_autoload(char** argv) {
 		const tl::string name{running};
 		const std::string_view dir = argv[i] != nullptr ? std::string_view{argv[i]} : std::string_view{};
 		const tl::string file = find_function_file(name, dir, fpath_too || dir.empty());
-		if (file.empty()) {
+		const bool own = file.empty() && dir.empty() && _state.like_zsh();
+		if (file.empty() && (!own || own_function_text(name).empty())) {
 			// A stub's line is the function's, and a hand-written one's an eval's.
 			report_not_found(name, (self->flags & shell_state::function_undefined) != 0
 			                           ? name.view() : std::string_view{"(eval)"});
@@ -5588,10 +5623,11 @@ int tree_walking_executor::run_autoload(char** argv) {
 		const bool ksh_style =
 			letters.view().find('k') != std::string_view::npos ||
 			(letters.view().find('z') == std::string_view::npos && _state.zsh_option_on(kKshAutoload));
-		const int loaded = load_function(name, file, ksh_style);
+		const int loaded = load_function(name, file, ksh_style,
+		                                 letters.view().find('U') != std::string_view::npos);
 		if (loaded != 0)
 			return loaded;
-		if (ksh_style) {
+		if (ksh_style && !own) {
 			const auto* const now = _state.lookup_function(name);
 			if (now == nullptr || (now->flags & shell_state::function_undefined) != 0) {
 				report_zsh({}, "%s: function not defined by file", name.c_str());
@@ -5601,7 +5637,7 @@ int tree_walking_executor::run_autoload(char** argv) {
 		// What the body defines on this first run came from the file too.
 		tl::string call{name};
 		call.append(" \"$@\"");
-		return run_source(call, false, file);
+		return run_source(call, false, own ? kOwnFunctionFile : file.view());
 	}
 
 	int status = 0;
@@ -5638,7 +5674,7 @@ int tree_walking_executor::run_autoload(char** argv) {
 						dir += '/';
 						dir.append(std::string_view{file}.substr(0, file.view().rfind('/')));
 					}
-				} else if (strict) {
+				} else if (strict && (!_state.like_zsh() || own_function_text(name).empty())) {
 					report_not_found(name);
 					status = 1;
 					continue;
@@ -5680,12 +5716,14 @@ int tree_walking_executor::run_autoload(char** argv) {
 		if (absolute)
 			dir = tl::string{operand.substr(0, slash == 0 ? 1 : slash)};
 		const tl::string file = find_function_file(name, dir, fpath_too);
-		if (file.empty()) {
+		if (file.empty() &&
+		    (!dir.empty() || !_state.like_zsh() || own_function_text(name).empty())) {
 			report_not_found(name);
 			status = 1;
 			continue;
 		}
-		const int loaded = load_function(name, file);
+		const int loaded =
+			load_function(name, file, false, letters.view().find('U') != std::string_view::npos);
 		if (loaded != 0)
 			status = loaded;
 	}
@@ -5749,6 +5787,8 @@ int tree_walking_executor::run_source(std::string_view source, bool echo_as_read
 	// 1,000 levels with these words, fails that one `eval` or `.` with status 1 and
 	// carries on; FUNCNEST does not count them, and neither does this count
 	// functions. See kMaxSourceDepth for the number.
+	const syntax::alias_source& aliases = _next_aliases != nullptr ? *_next_aliases : _state;
+	_next_aliases = nullptr;
 	if (_source_depth >= kMaxSourceDepth) {
 		report("job table full or recursion limit exceeded");
 		return 1;
@@ -5796,7 +5836,7 @@ int tree_walking_executor::run_source(std::string_view source, bool echo_as_read
 	// one parse and one run_parsed instead of one per line.
 	if (whole) {
 		const shell_state::alias_hold hold{_state};
-		const tree parsed = syntax::parse(nested, source, &_state);
+		const tree parsed = syntax::parse(nested, source, &aliases);
 		if (!parsed.has_errors() && parsed.holds_no_command())
 			return 0;
 		status = run_parsed(parsed, source_kind::nested);
@@ -5809,7 +5849,7 @@ int tree_walking_executor::run_source(std::string_view source, bool echo_as_read
 		const size_t from = at;
 		nested.reset(nothing_parsed);
 		const shell_state::alias_hold hold{_state};
-		tree parsed = syntax::parse_next_command(nested, source, at, &_state);
+		tree parsed = syntax::parse_next_command(nested, source, at, &aliases);
 		// A `$( )` or `<( )` body counts its lines from the command it is in,
 		// and so does bash's `eval`. A signal's trap counts from 1.
 		if (claim_last || (file.empty() && !_state.trap_entry_status().has_value() &&
@@ -10237,6 +10277,27 @@ int tree_walking_executor::run_wait_with_options(char* const* argv) {
 	return status;
 }
 
+// `x=1 2>/dev/null` in zsh: the assignments are made, and complain, under the
+// redirections. POSIX's shells only try those, in a child.
+int tree_walking_executor::assign_redirected(const tree& t, node_index n, tl::arena_blocks& blocks,
+                                             uint64_t substitutions_before) {
+	const process_sub_scope process_subs{*this};
+	tl::arena_array<saved_fd> saved{_pool, 4};
+	flush_command_streams();
+	tl::arena_array<std::string_view> traced{_pool, 4};
+	int status = redirection_error_status();
+	const bool redirected = apply_redirections(t, n, &saved);
+	if (redirected)
+		status = apply_assignments_in_order(t, n, blocks, traced);
+	flush_command_streams();
+	restore_fds(saved);
+	if (!redirected || status != 0)
+		return status;
+	if (_state.opts().trace)
+		trace_command(traced, nullptr);
+	return _substitutions != substitutions_before ? _state.last_status() : 0;
+}
+
 int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 	// A command with NO WORDS AT ALL is not a command: it is what is left when an
 	// alias substituted to nothing but blanks, and POSIX leaves `$?` alone for it.
@@ -10284,6 +10345,8 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 		// through: dash leaves x UNSET after `x=1 </missing` and sets it after
 		// `x=1 </dev/null`. Forking is skipped when there is nothing to redirect,
 		// because a bare `x=1` is the most common command in any script.
+		if (redirected_only && _state.like_zsh() && t[t.child_of(t[n], 0)].kind != node_kind::redirect)
+			return assign_redirected(t, n, blocks, substitutions_before);
 		if (redirected_only) {
 			const int status = run_redirections_only(t, n);
 			if (status != 0)
@@ -13271,7 +13334,7 @@ bool tree_walking_executor::builtin_fits_layer(const builtin_lookup& builtin,
 	// The zsh modules' own, but those that read, write or open a descriptor.
 	return name == "zmodload" || name == "zstyle" || name == "zparseopts" || name == "zformat" ||
 	       name == "strftime" || name == "zstat" || name == "stat" || name == "syserror" ||
-	       name == "sysseek";
+	       name == "sysseek" || name == "echoti" || name == "zselect";
 }
 
 bool tree_walking_executor::redirections_reach_stdout(const tree& t, node_index command) const {

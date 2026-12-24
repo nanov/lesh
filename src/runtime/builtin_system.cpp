@@ -148,10 +148,14 @@ builtin_result lock(shell_state& state, char** at) {
 			} else if (letter == 't') {
 				if (!read_expression(state, value, limit))
 					return kAborts;
+				if (limit > 1073741823) {
+					report_zsh("zsystem", "flock: invalid timeout value: '%s'", value);
+					return {1};
+				}
 			} else {
 				if (!read_expression(state, value, interval))
 					return kAborts;
-				if (!(interval > 0)) {
+				if (!(interval > 0 && interval * 1e6 <= 0.999 * static_cast<double>(INT64_MAX))) {
 					report_zsh("zsystem", "flock: invalid interval value: '%s'", value);
 					return {1};
 				}
@@ -366,7 +370,7 @@ builtin_result builtin_sysread(shell_state& state, char** argv) {
 	}
 	if (got < 0) {
 		t_last_error = errno;
-		return {2};
+		return count == nullptr ? builtin_result{2} : give_scalar(state, count, "-1", 2);
 	}
 	const std::string_view data{buffer.data(), static_cast<std::size_t>(got)};
 	if (out >= 0 && got > 0) {

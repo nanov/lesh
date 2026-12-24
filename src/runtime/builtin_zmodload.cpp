@@ -302,8 +302,14 @@ private:
 		int status = 0;
 		for (; *at != nullptr; ++at) {
 			const std::size_t m = find_zsh_module(*at);
+			// Unloading zsh/zutil forgets the styles, which do not wait for a
+			// `zmodload` of it.
+			if (m == find_zsh_module("zsh/zutil") && _state.zsh_tables_or_null() != nullptr &&
+			    !_state.zsh_tables_or_null()->styles.empty())
+				_state.writable_zsh_tables().styles.clear();
 			if (m == kNoZshModule || !_state.module_loaded(m)) {
-				if (!_o.quiet_repeat) {
+				// One that is there without being loaded has nothing to say.
+				if (!_o.quiet_repeat && (m == kNoZshModule || !kZshModules[m].autoloads)) {
 					report_zsh(kWho, "no such module %s", *at);
 					status = 1;
 				}

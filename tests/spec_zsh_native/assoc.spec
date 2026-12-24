@@ -125,3 +125,6 @@ typeset -A h; typeset -g "h[a\"b]"=QQ; typeset -g 'h[a\"b]'=qq; echo "$h[a\"b]" 
 
 --- inside double quotes a nested search's \" is a quote
 typeset -A h; h[a\"b]=q; h[a\"b\"]=bs; h[a'"'b'"']=dq; print -r -- "$h[$h[(i)a\"b\"]]" $h[$h[(i)a\"b\"]]
+
+--- (kv) of a key looked up is the value alone, of a search the pair
+typeset -A h=(key val b c); print -rl -- "${(kv)h[key]}" ${(kv)h[key]} ${(k)h[key]} ${(kv)h[(i)k*]} ${(kv)h[(r)v*]} ${(kv)h[(e)key]} ${(kv)h[nope]:-none}; alias x=y; print ${(kv)aliases[x]} ${(kv)options[xtrace]}

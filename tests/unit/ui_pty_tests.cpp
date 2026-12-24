@@ -8075,6 +8075,26 @@ TEST(UiPtyExecution, PromptCommandRunsBeforeEachPromptInTheBashPreset) {
 }
 
 // bash's `suspend` (#469): the shell stops, and reads on after SIGCONT.
+// The functions lesh brings, in a .zshrc's usual lines and on a typed one.
+TEST(UiPty, ItsOwnFunctionsRunFromAZshrcAndATypedLine) {
+	const scratch_home home{std::string{kRc} +
+	                        "fpath=()\n"
+	                        "autoload -Uz compinit is-at-least colors add-zsh-hook add-zle-hook-widget\n"
+	                        "compinit -C; colors; compdef _git g=git\n"
+	                        "is-at-least 5.1 && print -r -- \"rc-${(V)fg[red]}\"\n"
+	                        "w() { :; }; zle -N w; add-zle-hook-widget line-init w\n"
+	                        "h() { print hook-$?; }; add-zsh-hook precmd h\n"};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	EXPECT_TRUE(shell.wait_for("rc-^[[31m")) << "saw: " << shell.seen();
+	EXPECT_TRUE(shell.wait_for("hook-0")) << "saw: " << shell.seen();
+	ASSERT_TRUE(shell.wait_for(kPrompt)) << "saw: " << shell.seen();
+	shell.type("autoload -Uz zargs; zargs -n2 -- 1 2 -- print z; print $(is-at-least 9 5 || print old)-$_comps[g]; (exit 7)\r");
+	EXPECT_TRUE(shell.wait_for("z 2")) << "saw: " << shell.seen();
+	EXPECT_TRUE(shell.wait_for("old-_git")) << "saw: " << shell.seen();
+	EXPECT_TRUE(shell.wait_for("hook-7")) << "saw: " << shell.seen();
+}
+
 TEST(UiPty, SuspendStopsTheShellUntilItIsContinued) {
 	const scratch_home home{std::string{kRc} + "emulate bash\n"};
 	shell_on_a_pty shell{home};
@@ -8109,10 +8129,7 @@ std::string zsh_add_zsh_hook_directory() {
 // hook Arrays, precmd_functions and preexec_functions run at the prompt after
 // the plain functions with preexec's three arguments, and -d takes one away. And
 // `periodic` runs once $PERIOD allows.
-TEST(UiPtyExecution, ZshsAddZshHookDrivesTheHookArraysInBothModes) {
-	const std::string dir = zsh_add_zsh_hook_directory();
-	if (dir.empty())
-		GTEST_SKIP() << "no zsh with add-zsh-hook on $PATH";
+void hook_arrays_are_driven(const std::string& dir) {
 	const std::string rc = std::string{kRc}
 	                       + "fpath=('" + dir + "')\n"
 	                         "autoload -Uz add-zsh-hook\n"
@@ -8144,6 +8161,18 @@ TEST(UiPtyExecution, ZshsAddZshHookDrivesTheHookArraysInBothModes) {
 		// periodic: at the first prompt, then not again within $PERIOD.
 		EXPECT_EQ(shell.count_of("PERIODIC"), 1u) << mode_name(execution) << ": saw: " << shell.seen();
 	}
+}
+
+TEST(UiPtyExecution, ZshsAddZshHookDrivesTheHookArraysInBothModes) {
+	const std::string dir = zsh_add_zsh_hook_directory();
+	if (dir.empty())
+		GTEST_SKIP() << "no zsh with add-zsh-hook on $PATH";
+	hook_arrays_are_driven(dir);
+}
+
+// lesh's own, with nothing in $fpath.
+TEST(UiPtyExecution, ItsOwnAddZshHookDrivesTheHookArraysInBothModes) {
+	hook_arrays_are_driven("/nonexistent");
 }
 
 TEST(UiPtyExecution, ALuaBuiltinRunsInAPipelineAndASubstitutionInBothModes) {

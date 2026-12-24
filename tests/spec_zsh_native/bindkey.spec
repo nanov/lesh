@@ -73,3 +73,6 @@ bindkey '^[[A'; bindkey '^[[B'; bindkey '^X^E'
 
 --- the aliases bind without a warning
 bindkey -e; bindkey '^Xb' emacs-backward-word; echo $?; bindkey '^Xp' push-input; echo $?
+
+--- zle -l with names says whether there are such widgets
+zmodload zsh/zle; f() { :; }; zle -N ww f; zle -l ww; print $?; zle -l nope; print $?; zle -l ww nope; print $?; zle -lL ww; zle -la up-line-or-history; print $?; zle -l up-line-or-history; print $?

@@ -825,6 +825,37 @@ TEST_F(SubshellLayerEquivalence, ModulesComeBack) {
 	          "zsh/main\nzsh/parameter\nzsh/main\nzsh/parameter\n");
 }
 
+// #418: the functions lesh brings, loaded in a body, before one, in a process
+// substitution, a pipeline and a trap; a file in $fpath comes first.
+TEST_F(SubshellLayerEquivalence, ItsOwnFunctionsLoadInABodyAndOutside) {
+	EXPECT_EQ(run("fpath=(); autoload -Uz is-at-least zargs regexp-replace\n"
+	              "x=$(is-at-least 6 5; echo $?; whence -v is-at-least); echo \"$x\"; whence -v is-at-least\n"
+	              "is-at-least 5 6; whence -v is-at-least; echo $(is-at-least 7 6 || echo old)\n"
+	              "f() { zargs -n2 -- a b -- echo $1; }; f in; f sub | cat; cat <(f ps); x=$(/bin/echo x; f lazy); echo ${(f)x}\n"
+	              "trap 'v=aXb; regexp-replace v X -; echo trap $v' USR1; kill -USR1 $$; (v=q; regexp-replace v q r; echo $v)\n"
+	              "g() { echo late; }; h() { autoload +X colors; echo ${+functions[colors]}; whence -v colors; }; h\n"
+	              "autoload -R nosuch 2>/dev/null; echo $?; (exec 2>&1; autoload nosuch; nosuch); echo $?\n"
+	              "autoload -Uz add-zsh-hook; trap - USR1; add-zsh-hook zshexit g\n")
+	              .out,
+	          "1\nis-at-least is a shell function from lesh\nis-at-least is an autoload shell function\n"
+	          "is-at-least is a shell function from lesh\nold\n"
+	          "in a\nin b\nsub a\nsub b\nps a\nps b\nx lazy a lazy b\n"
+	          "trap a-b\nr\n1\ncolors is a shell function from lesh\n1\n"
+	          "nosuch:1: nosuch: function definition file not found\n1\nlate\n");
+}
+
+// #347: zsh/terminfo, zsh/langinfo and zsh/zselect in the lanes, and an
+// assignment under a redirection.
+TEST_F(SubshellLayerEquivalence, TheTerminalsModulesAndRedirectedAssignments) {
+	EXPECT_EQ(run("TERM=xterm; f() { echo ${+terminfo[khome]} $terminfo[colors]; }; x=$(f; TERM=nosuch; f; /bin/echo x); echo ${(f)x}; f\n"
+	              "echo $(echoti colors) $(echoti am | cat); trap 'echoti colors' USR1; kill -USR1 $$; cat <(echoti colors)\n"
+	              "x=$(zmodload zsh/langinfo; echo ${+langinfo} $(echo ${#langinfo})); echo $x ${+langinfo}\n"
+	              "zmodload zsh/zselect; x=$(zselect -t 1; echo $?; zselect -r 0 -t 5; echo $? $reply); echo ${(f)x} ${+reply}\n"
+	              "readonly r=1; x=$(y=2 2>/dev/null; echo $y; r=2 2>/dev/null; echo no); echo $x $?; y=$(echo out; echo err >&2) 2>/dev/null; echo $y\n")
+	              .out,
+	          "1 8 0 x\n1 8\n8 yes\n8\n8\n1 55 0\n1 0 -r 0 0\n2 1\nout\n");
+}
+
 // #372: styles, one set, changed and deleted in a body, and an `-e` style's code.
 TEST_F(SubshellLayerEquivalence, StylesComeBack) {
 	EXPECT_EQ(run("x=$(zstyle ':a:*' s in; zstyle -s :a:b s v; echo $v); echo \"$x [$(zstyle)]\"\n"

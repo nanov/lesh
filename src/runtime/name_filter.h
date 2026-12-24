@@ -33,7 +33,7 @@ inline constexpr name_filter kZshHashNames = [] {
 	name_filter names;
 	for (const std::string_view name :
 	     {"functions", "options", "commands", "aliases", "galiases", "saliases", "builtins", "parameters",
-	      "nameddirs", "modules", "sysparams", "jobstates", "jobtexts", "jobdirs"})
+	      "nameddirs", "modules", "sysparams", "jobstates", "jobtexts", "jobdirs", "terminfo", "langinfo"})
 		names.add(name);
 	return names;
 }();
