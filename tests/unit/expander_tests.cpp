@@ -1873,10 +1873,16 @@ TEST_F(SubstringTest, AnUnsupportedModifierIsABadSubstitution) {
 	for (const char* form :
 	     {"${x^^}", "${x^}", "${x,,}", "${x,}", "${x~}",
 	      "${x@Q}", "${!y}", "${x!}", "${x.y}", "${x;}", "${x }", "${ x}", "${=}",
-	      "${1[1]}", "${1a}", "${}", "${x*}"}) {
+	      "${1a}", "${}", "${x*}"}) {
 		const std::string src = std::string("echo ") + form;
 		EXPECT_TRUE(refused(src)) << form;
 	}
+}
+
+// zsh's subscripts on a positional parameter (#347).
+TEST_F(SubstringTest, APositionalParameterTakesASubscript) {
+	params.args = {"abc"};
+	EXPECT_EQ(e("echo ${1[1]} ${1[2,3]}"), (fields_t{"echo", "a", "bc"}));
 }
 
 // bash's case modification (#429): bash's preset only. Every expectation was
