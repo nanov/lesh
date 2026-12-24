@@ -451,6 +451,19 @@ std::string_view expander::modify_one(const modifier_step& step, std::string_vie
 	return own_field({built.data(), built.size()});
 }
 
+// Where the `:t:r...` at `text[at]` ends; `at` when nothing there is one.
+size_t expander::modifiers_end(std::string_view text, size_t at) const noexcept {
+	while (at < text.size() && text[at] == ':') {
+		modifier_step step;
+		char bad = 0;
+		const size_t next = read_modifier(text, at + 1, false, step, bad);
+		if (next == 0)
+			break;
+		at = next;
+	}
+	return at;
+}
+
 [[gnu::noinline]] size_t expander::expand_unbraced_modified(
 	std::string_view text, size_t end, std::string_view name, expand_context ctx,
 	tl::arena_array<std::string_view>& out, expansion_status& status) noexcept {
@@ -466,16 +479,8 @@ std::string_view expander::modify_one(const modifier_step& step, std::string_vie
 			return 0;
 		at = close;
 	}
-	size_t chain_end = 0;
-	while (at < text.size() && text[at] == ':') {
-		modifier_step step;
-		char bad = 0;
-		const size_t next = read_modifier(text, at + 1, false, step, bad);
-		if (next == 0)
-			break;
-		chain_end = at = next;
-	}
-	if (chain_end == 0)
+	const size_t chain_end = modifiers_end(text, at);
+	if (chain_end == at)
 		return 0;
 	// As if written in braces, which is how zsh reads it: `$a[1]:h` is
 	// `${a[1]:h}`.

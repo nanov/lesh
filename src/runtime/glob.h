@@ -53,6 +53,11 @@ enum glob_flag : uint8_t {
 	                              // pattern keeps its case, where zsh looks for it in any
 };
 
+// Runs the code of a qualifier `e`, `+`, `oe` or `o+` for one pathname, with
+// $REPLY the pathname. `replies` gets what the code left in `reply` or `REPLY`.
+class command_runner;
+enum class glob_reply : uint8_t { keep, drop, leaving };
+
 // zsh's glob qualifiers, the `(...)` that ends a word under bareglobqual or the
 // `(#q...)` under extendedglob: tests on each file, an order, a subscript and
 // a chain of modifiers. parse_glob_qualifiers fills one; expand_pathnames
@@ -68,6 +73,7 @@ struct glob_qualifiers {
 		uint8_t group = 0;    // `,` starts the next alternative
 		int64_t unit = 1;
 		int64_t value = 0;
+		std::string_view code;  // e and +: what to run, f: the mode specification
 	};
 	static constexpr size_t kMaxTests = 16;
 	static constexpr size_t kMaxSorts = 4;
@@ -78,6 +84,14 @@ struct glob_qualifiers {
 	bool descending[kMaxSorts] = {};
 	bool sort_follow[kMaxSorts] = {};
 	uint8_t sort_count = 0;
+	std::string_view sort_code[kMaxSorts] = {};  // the code of `oe` and `o+`
+	// `P:word:` before every match, in order, and `^P:word:` after it.
+	std::string_view words[kMaxTests];
+	bool word_after[kMaxTests] = {};
+	uint8_t word_count = 0;
+	bool has_code = false;
+	command_runner* runner = nullptr;  // who runs the code
+	mutable bool leaving = false;      // the code is leaving the shell: no answer
 	bool null_glob = false;
 	bool dots = false;
 	bool numeric = false;
@@ -94,10 +108,11 @@ struct glob_qualifiers {
 // patterns.
 [[nodiscard]] size_t find_glob_qualifiers(std::string_view pattern, bool bare, bool hash_q,
                                           bool ksh) noexcept;
-// Reads the text between the parentheses. False, with `bad` the offending
-// character, for a qualifier lesh does not know.
-[[nodiscard]] bool parse_glob_qualifiers(std::string_view text, glob_qualifiers& q,
-                                         char& bad) noexcept;
+// Reads the text between the parentheses. A diagnostic, with `bad` the character
+// it names, for a qualifier lesh does not know; null when all is well. `blocks`
+// takes the unquoted form of a word the text holds.
+[[nodiscard]] const char* parse_glob_qualifiers(tl::arena_blocks& blocks, std::string_view text,
+                                                glob_qualifiers& q, char& bad);
 
 [[nodiscard]] bool expand_pathnames(tl::arena_blocks& blocks, std::string_view pattern,
                                     std::string_view quote_removed,

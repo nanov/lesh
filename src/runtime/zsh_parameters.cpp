@@ -12,6 +12,8 @@
 #include "runtime/diagnostic.h"
 #include "runtime/shell_state.h"
 
+#include "substrate/numeric.h"
+
 #include <dirent.h>
 
 #include <cstdint>
@@ -39,6 +41,7 @@ using zsh_frame = shell_state::zsh_frame;
 // The words of $ZSH_EVAL_CONTEXT, by zsh_frame::kind from `function` on.
 constexpr std::string_view kContexts[] = {
 	"shfunc", "file", "eval", "trap", "cmdsubst", "insubst", "outsubst", "equalsubst",
+	"globqual", "globsort",
 };
 
 // The next frame `$funcstack` shows, `f` itself or one around it.
@@ -387,8 +390,13 @@ const shell_state::function_listing& shell_state::computed_listing(std::string_v
 void shell_state::step_shell_level(int by) {
 	variable* const v = _vars.find("SHLVL");
 	long level = 0;
-	if (v != nullptr && v->assigned && v->array_slot == 0)
-		level = std::strtol(v->value.c_str(), nullptr, 10);
+	if (v != nullptr && v->assigned && v->array_slot == 0) {
+		const std::string_view text{v->value};
+		const bool minus = text.starts_with('-');
+		level = static_cast<long>(lesh::scan_digits(text.substr(minus), 10, INT32_MAX).value);
+		if (minus)
+			level = -level;
+	}
 	const tl::decimal text{level + by};
 	if (v == nullptr)
 		_vars.insert_or_assign("SHLVL", variable{text, true});

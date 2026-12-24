@@ -9,7 +9,10 @@
 #include "leshtl/arena.h"
 #include "leshtl/arena_array.h"
 #include "leshtl/arena_blocks.h"
+#include "leshtl/small_string.h"
 #include "leshtl/string.h"
+#include "leshtl/vector.h"
+#include "runtime/glob.h"
 #include "syntax/ast.h"
 #include "syntax/lexer.h"
 
@@ -273,6 +276,17 @@ public:
 	[[nodiscard]] virtual substitution_result process_substitution(std::string_view,
 	                                                               tl::string&) {
 		return substitution_result::unavailable;
+	}
+	// The code of a glob qualifier (glob_qualifiers), for the pathname `name`.
+	// `replies` gets what it left in `reply` or `REPLY`.
+	virtual glob_reply run_glob_code(std::string_view code, std::string_view name,
+	                                 std::string_view context,
+	                                 tl::vector<tl::small_string>& replies) {
+		(void)code;
+		(void)name;
+		(void)context;
+		(void)replies;
+		return glob_reply::drop;
 	}
 };
 
@@ -1005,6 +1019,7 @@ private:
 	// Where an unbraced `$=x` or `$~x` ends in `text`, its subscript or the
 	// name `$=#x` counts included; `at` is the first switch. Zero when what
 	// follows the switches is not a parameter, and the bytes stay text.
+	[[nodiscard]] size_t modifiers_end(std::string_view text, size_t at) const noexcept;
 	[[nodiscard]] size_t switched_unbraced_end(std::string_view text, size_t at,
 	                                           bool double_quoted) const noexcept;
 	// `"${=x}"`: zsh splits inside double quotes too, keeping an empty field at
@@ -1193,6 +1208,13 @@ private:
 	[[gnu::noinline, gnu::cold]] int literal_word_globs(const syntax::node& n,
 	                                                    std::string_view text,
 	                                                    uint8_t flags) noexcept;
+public:
+	// `[[ -n *.zwc(#qN) ]]`: a condition's operand that ends in `(#q...)` is the
+	// pathnames it matches, joined.
+	[[nodiscard, gnu::noinline, gnu::cold]] expansion_status expand_condition_glob(
+		std::string_view text, tl::arena_array<std::string_view>& out);
+
+private:
 	[[gnu::noinline, gnu::cold]] int glob_zsh(std::string_view pattern, std::string_view field,
 	                                          tl::arena_array<std::string_view>& globbed,
 	                                          bool null_glob, bool report_unmatched,

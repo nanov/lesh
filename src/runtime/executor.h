@@ -644,6 +644,8 @@ private:
 	bool run_hook(shell_state::hook_function which,
 	              std::span<const std::string_view> args) override;
 	// `name(args)` in arithmetic (#444).
+	glob_reply run_glob_code(std::string_view code, std::string_view name,
+	                         std::string_view context, tl::vector<tl::small_string>& replies);
 	math_call_end run_math_function(const math_function& f,
 	                                std::span<const tl::small_string> args) override;
 	// PROMPT_SUBST and %j (#370), for `runtime/prompt_escapes.cpp`.
@@ -1727,6 +1729,11 @@ private:
 		substitution_result process_substitution(std::string_view whole,
 		                                         tl::string& path) override {
 			return _owner.start_process_sub(whole, path);
+		}
+		glob_reply run_glob_code(std::string_view code, std::string_view name,
+		                         std::string_view context,
+		                         tl::vector<tl::small_string>& replies) override {
+			return _owner.run_glob_code(code, name, context, replies);
 		}
 	private:
 		tree_walking_executor& _owner;

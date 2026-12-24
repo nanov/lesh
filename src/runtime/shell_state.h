@@ -1305,7 +1305,8 @@ public:
 	struct function_definition;
 	struct zsh_frame {
 		enum class kind : uint8_t {
-			none, startup, function, file, eval, trap, command_subst, in_subst, out_subst, equal_subst
+			none, startup, function, file, eval, trap, command_subst, in_subst, out_subst, equal_subst,
+			glob_qualifier, glob_sort
 		};
 		std::string_view name; // empty: origin_file()
 		uint32_t line_base = 0;

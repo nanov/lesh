@@ -3027,6 +3027,61 @@ bool tree_walking_executor::run_hook(shell_state::hook_function which,
 	return math_call_end::ok;
 }
 
+// The code of a glob qualifier (#347), run in this shell for one pathname. What
+// it writes to REPLY and `reply` is the call's own, as zsh has it, and the
+// executor is put back as for a math function.
+[[gnu::cold, gnu::noinline]] glob_reply tree_walking_executor::run_glob_code(
+	std::string_view code, std::string_view name, std::string_view context,
+	tl::vector<tl::small_string>& replies) {
+	const int status_before = _state.last_status();
+	const shell_state::status_hold statuses{_state};
+	const shell_state::command_origin caller = _state.command_origin_now();
+	const auto tested = _status_tested;
+	const auto substitutions = _substitutions;
+	const bool expansion_error = _expansion_error;
+	const bool no_match = _no_match;
+	const bool saw_extended = _saw_extended_assignment;
+	_state.enter_function_scope();
+	(void)_state.make_local("reply");
+	(void)_state.unset("reply");
+	(void)_state.make_local("REPLY");
+	(void)_state.set("REPLY", name);
+	replies.clear();
+	int status = 0;
+	{
+		const zsh_frame_guard frame{_state, context == "globqual"
+		                                        ? shell_state::zsh_frame::kind::glob_qualifier
+		                                        : shell_state::zsh_frame::kind::glob_sort};
+		status = run_source(code);
+	}
+	parameter_value v;
+	if (_state.lookup_value("reply", v)) {
+		if (v.is_array && v.elements.count == 0 && status == 0)
+			status = 1;  // no name at all
+		if (v.is_array)
+			for (uint32_t i = 0; i < v.elements.count; ++i)
+				replies.emplace_back(v.elements[i]);
+		else
+			replies.emplace_back(v.scalar);
+	} else if (std::string_view one; _state.lookup("REPLY", one)) {
+		replies.emplace_back(one);
+	}
+	(void)_state.leave_function_scope();
+	_status_tested = tested;
+	_substitutions = substitutions;
+	_expansion_error = expansion_error;
+	_no_match = no_match;
+	_saw_extended_assignment = saw_extended;
+	_state.restore_command_origin(caller);
+	if (_exit_requested || _flow == control_flow::interrupted) {
+		if (_exit_requested && !_aborting)
+			_exit_from_math = _state.last_status();
+		return glob_reply::leaving;
+	}
+	_state.set_last_status(status_before);
+	return status == 0 ? glob_reply::keep : glob_reply::drop;
+}
+
 int tree_walking_executor::call_hook_function(std::string_view name,
                                               std::span<const std::string_view> args) {
 	// BY NAME, QUOTED, so nothing in the line is expanded twice and no alias
