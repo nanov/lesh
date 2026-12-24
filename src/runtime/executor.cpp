@@ -132,6 +132,35 @@ private:
 	shell_state::zsh_frame _saved;
 };
 
+// One record on bash's call stack (#469); nothing in the other presets.
+class call_frame_guard : private unwind_canary::guard {
+public:
+	call_frame_guard(shell_state& state, const shell_state::function_definition* function,
+	                 std::string_view name, const shell_state::command_origin& caller) noexcept
+		: _state(state) {
+		if (state.current_emulation().shell != emulation::bash) [[likely]]
+			return;
+		_frame.outer = state.calls();
+		_frame.function = function;
+		_frame.name = name;
+		_frame.caller = caller;
+		_frame.pin = state.lineno_pin_now();
+		_pushed = true;
+		state.set_calls(&_frame);
+	}
+	~call_frame_guard() {
+		if (_pushed)
+			_state.set_calls(_frame.outer);
+	}
+	call_frame_guard(const call_frame_guard&) = delete;
+	call_frame_guard& operator=(const call_frame_guard&) = delete;
+
+private:
+	shell_state& _state;
+	bool _pushed = false;
+	shell_state::call_frame _frame;
+};
+
 // `$0` for a function call or a dot script under functionargzero (#343),
 // read when the call starts as zsh's doshfunc reads it: with the option off
 // the caller's `$0` carries through, the caller's own name included.
@@ -5830,6 +5859,7 @@ bool tree_walking_executor::search_path_for_dot(std::string_view name,
 		// zsh names the file too, even from inside a function.
 		const zsh_frame_guard frame{_state, {}};
 		const argzero_guard zero{_state, operand};
+		const call_frame_guard call{_state, nullptr, path, _state.command_origin_now()};
 		// `. file a b`: zsh and bash give the script its own positional
 		// parameters for the run and put the caller's back; with none it sees
 		// the caller's.
@@ -6130,6 +6160,10 @@ bool tree_walking_executor::try_run_function(const tree& t, tl::arena_array<char
 	// A call is a SCOPE for `local` (#285): whatever the body hid is put back
 	// when it returns, by however the body ended.
 	_state.enter_function_scope();
+	if (_function_has_prefix) [[unlikely]] {
+		_function_has_prefix = false;
+		_state.scope_takes_prefix();
+	}
 	// zsh's getopts frame, by the caller's posixbuiltins; put back after the
 	// call's locals, so a `local OPTIND` is gone before the caller's returns.
 	shell_state::optind_frame optind;
@@ -6166,6 +6200,7 @@ bool tree_walking_executor::try_run_function(const tree& t, tl::arena_array<char
 			named.fixed_line = traced_fixed_line(target);
 		const zsh_frame_guard frame{_state, named};
 		const argzero_guard zero{_state, argv[0]};
+		const call_frame_guard call{_state, &target, argv[0], caller};
 		// A `{ }` body without redirections is its list: what it would
 		// record in $pipestatus the call records over (#421).
 		const tree& body = *target.tree;
@@ -7659,6 +7694,26 @@ bool tree_walking_executor::apply_prefix(const tl::arena_array<std::string_view>
 			if (!persist)
 				_prefix_saves.back().unexport = !_state.is_exported(name);
 			_state.mark_exported(name);
+		}
+	}
+	return true;
+}
+
+// The builtins before which bash's prefix is a binding of its own: those that
+// take a binding away or make one.
+[[gnu::cold]] static bool binds_prefix(std::string_view name) noexcept {
+	return name == "unset" || name == "local" || name == "declare" || name == "typeset";
+}
+
+bool tree_walking_executor::bind_prefix(const tl::arena_array<std::string_view>& assignments) {
+	for (const auto& a : assignments) {
+		tl::arena_blocks blocks{_pool};
+		const assignment_parts parts = expand_assignment_parts(a, blocks);
+		if (_expansion_error)
+			return false;
+		if (parts.valid && !_state.make_temporary(parts.name, parts.value)) {
+			shell_state::report_readonly({}, parts.name);
+			return false;
 		}
 	}
 	return true;
@@ -9294,10 +9349,16 @@ bool tree_walking_executor::search_path_for(std::string_view name, bool standard
 	const bool ok = apply_redirections(t, n, &saved);
 	const size_t restore_vars = _prefix_saves.size();
 	bool refused = false;
-	if (ok)
-		refused = !apply_prefix(assignments, prefix_persists(special, cmd),
-		                        which == executor_builtin::eval &&
-		                            _state.current_emulation().shell == emulation::bash);
+	const bool persists = prefix_persists(special, cmd);
+	const bool bound = !assignments.empty() && !persists &&
+	                   (which == executor_builtin::eval || which == executor_builtin::dot) &&
+	                   _state.current_emulation().shell == emulation::bash;
+	if (bound) [[unlikely]] {
+		(void)_state.begin_prefix();
+		refused = !ok || !bind_prefix(assignments);
+	} else if (ok) {
+		refused = !apply_prefix(assignments, persists);
+	}
 	if (!ok) {
 		// POSIX 2.8.1 makes a redirection error on a SPECIAL builtin fatal to a
 		// non-interactive shell. dash agrees: `dash -c 'eval : </missing; echo
@@ -9416,7 +9477,9 @@ bool tree_walking_executor::search_path_for(std::string_view name, bool standard
 		_xtrace_fd = caller_xtrace_fd;
 	}
 	restore_prefix(restore_vars);
-	if (refused)
+	if (bound) [[unlikely]]
+		_state.end_prefix();
+	if (refused && ok)
 		status = assignment_error();
 	return true;
 }
@@ -9869,8 +9932,15 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 		// The pre-check above makes this unreachable; leaving the path correct is
 		// cheaper than relying on that.
 		bool refused = false;
-		if (ok && !assignments.empty())
+		const bool bound = ok && !assignments.empty() &&
+		                   _state.current_emulation().shell == emulation::bash;
+		if (bound) {
+			(void)_state.begin_prefix();
+			refused = !bind_prefix(assignments);
+			_function_has_prefix = !refused;
+		} else if (ok && !assignments.empty()) {
 			refused = !apply_prefix(assignments, /*persist=*/false, /*exports=*/true);
+		}
 		// The lookup above is still good when nothing ran between it and here: a
 		// redirection or a prefix can run a `$( )` that redefines the function
 		// and rehashes the table, so with either the call looks it up again.
@@ -9879,6 +9949,10 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 		if (ok && !refused)
 			ran = try_run_function(t, argv, status, nothing_ran ? function : nullptr);
 		restore_prefix(restore_vars);
+		if (bound) {
+			_function_has_prefix = false;
+			_state.end_prefix();
+		}
 		if (redirected)
 			flush_command_streams();
 		restore_fds(saved);
@@ -9956,9 +10030,18 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 		// flag rather than an early return. The readonly pre-check above makes it
 		// unreachable; leaving the path correct is cheaper than relying on that.
 		bool refused = false;
-		if (ok && !assignments.empty())
-			refused = !apply_prefix(
-				assignments, prefix_persists(builtin.kind == builtin_kind::special, cmd));
+		bool bound = false;
+		if (ok && !assignments.empty()) {
+			const bool persists = prefix_persists(builtin.kind == builtin_kind::special, cmd);
+			bound = !persists && _state.current_emulation().shell == emulation::bash &&
+			        binds_prefix(argv[0]);
+			if (bound) [[unlikely]] {
+				(void)_state.begin_prefix();
+				refused = !bind_prefix(assignments);
+			} else {
+				refused = !apply_prefix(assignments, persists);
+			}
+		}
 		if (ok && !refused) {
 			if (!run_builtin(_state, builtin, argv.data(), result, cmd.present)) {
 				// A CLASSIFIED name with no implementation. The registry guard in
@@ -10001,6 +10084,8 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 		}
 		restore_fds(saved);
 		restore_prefix(restore_vars);
+		if (bound) [[unlikely]]
+			_state.end_prefix(/*keep_locals=*/true);
 		if (refused)
 			result.status = assignment_error();
 
@@ -10288,8 +10373,15 @@ int tree_walking_executor::run_pipeline_stage(const tree& t, node_index stage) {
 		// this stage, so there is no later command to hide the variables from
 		// again - and the fork is what keeps POSIX's "affects only that command's
 		// execution environment" true in the parent.
-		if (!apply_prefix(assignments, /*persist=*/true, function != nullptr))
+		if (function != nullptr && !assignments.empty() &&
+		    _state.current_emulation().shell == emulation::bash) {
+			(void)_state.begin_prefix();
+			if (!bind_prefix(assignments))
+				return assignment_error();
+			_function_has_prefix = true;
+		} else if (!apply_prefix(assignments, /*persist=*/true, function != nullptr)) {
 			return assignment_error();
+		}
 		// Still good when nothing ran since the lookup: a redirection or a prefix
 		// can run a `$( )` that redefines the function, as in run_simple_command.
 		const bool nothing_ran = !has_redirections(t, stage) && assignments.empty();
@@ -12520,10 +12612,20 @@ bool tree_walking_executor::builtin_fits_layer(const builtin_lookup& builtin,
 				return false;
 		return word.size() > 1;
 	};
+	// bash's `unset v` takes away a binding made outside the layer, and `local
+	// v` takes one over.
+	if ((name == "unset" || name == "local") && _state.current_emulation().shell == emulation::bash)
+		[[unlikely]] {
+		for (char* const* a = argv + 1; *a != nullptr; ++a) {
+			const std::string_view word{*a};
+			if (_state.bound_outside_layer(word.substr(0, word.find('='))))
+				return false;
+		}
+	}
 	if (name == ":" || name == "true" || name == "false" || name == "echo" || name == "printf" ||
 	    name == "pwd" || name == "shift" || name == "return" || name == "exit" ||
 	    name == "break" || name == "continue" || name == "let" || name == "unset" ||
-	    name == "local" || name == "typeset" || name == "declare" || name == "integer" ||
+	    name == "caller" || name == "local" || name == "typeset" || name == "declare" || name == "integer" ||
 	    name == "float" || name == "cd" || name == "pushd" || name == "popd" || name == "dirs" ||
 	    name == "getopts" || name == "unfunction" || name == "setopt" || name == "unsetopt" ||
 	    name == "shopt" || name == "whence" || name == "which" || name == "where" || name == "unalias" ||

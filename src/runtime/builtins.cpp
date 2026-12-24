@@ -1998,7 +1998,8 @@ builtin_result builtin_unset(shell_state& state, char** argv) {
 			state.unset_function(argv[i]);
 			continue;
 		}
-		if (!state.unset(argv[i])) {
+		if (state.current_emulation().shell == emulation::bash ? !state.unset_binding(argv[i])
+		                                                       : !state.unset(argv[i])) {
 			shell_state::report_readonly("unset", argv[i]);
 			status = 2;
 		}
@@ -2103,6 +2104,42 @@ constexpr auto kSet = args::spec<set_scan>(
 	args::option{'o', args::field<&set_scan::name>, args::value("NAME")}
 		.plus_sigil()
 		.help("set the option NAME names; with no NAME, list the options"));
+
+// bash's `caller [n]` (#469): where the running function or dot script was
+// called, `LINE FILE`, or of the nth call out `LINE NAME FILE`. Status 1 where
+// there is no such call.
+builtin_result builtin_caller(shell_state& state, char** argv) {
+	char** at = argv + 1;
+	if (*at != nullptr && std::strcmp(*at, "--") == 0)
+		++at;
+	size_t n = 0;
+	const bool given = *at != nullptr;
+	if (given) {
+		const std::string_view word{*at};
+		const lesh::digit_run digits = lesh::scan_digits(word, 10, INT32_MAX);
+		if (word.empty() || digits.consumed != word.size()) {
+			report("caller: %s: %s", *at, word[0] == '-' ? "invalid option" : "invalid number");
+			return {2};
+		}
+		n = static_cast<size_t>(digits.value);
+	}
+	using list = shell_state::call_list;
+	const array_view lines = state.call_stack(list::line);
+	const array_view files = state.call_stack(list::source);
+	const array_view names = state.call_stack(list::function);
+	if (given ? n + 1 >= names.count : lines.count == 0)
+		return {1};
+	output_sink out{state.captured_output()};
+	out.put(lines[static_cast<uint32_t>(n)]);
+	out.put(' ');
+	if (given) {
+		out.put(names[static_cast<uint32_t>(n + 1)]);
+		out.put(' ');
+	}
+	out.put(n + 1 < files.count ? files[static_cast<uint32_t>(n + 1)] : std::string_view{"NULL"});
+	out.put('\n');
+	return {0};
+}
 
 // Bare `set`: every assigned variable, sorted, one `NAME=VALUE` a line in a form
 // the shell reads back (#273 B-13). The quoting is bash's and zsh's - bare when
@@ -5882,6 +5919,7 @@ constexpr entry kBuiltins[] = {
 	{"local", builtin_typeset}, {"integer", builtin_typeset},
 	{"float", builtin_typeset}, {"let", builtin_let},
 	{"shopt", builtin_shopt},
+	{"caller", builtin_caller},
 	{"setopt", builtin_setopt}, {"unsetopt", builtin_unsetopt},
 	{"whence", builtin_whence}, {"which", builtin_whence},
 	{"where", builtin_whence},

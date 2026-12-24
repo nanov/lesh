@@ -278,10 +278,12 @@ bool prompt_partner(std::string_view name, std::string_view& partner) noexcept {
 			return name == "FUNCNEST" || name == "SAVEHIST" || name == "HISTSIZE" ||
 			       name == "MAILPATH" || name == "mailpath" || name == "NO_COLOR" ||
 			       name == "RPROMPT2" || name == "CLICOLOR" || name == "LC_CTYPE" ||
-			       name == "BASHOPTS";
+			       name == "BASHOPTS" || name == "FUNCNAME";
 		case 9:  return name == "WORDCHARS" || name == "COLORTERM" || name == "SHELLOPTS";
 		case 10: return name == "pipestatus" || name == "PIPESTATUS" || name == "GLOBIGNORE";
-		case 11: return name == "MODULE_PATH" || name == "module_path";
+		case 11:
+			return name == "MODULE_PATH" || name == "module_path" || name == "BASH_SOURCE" ||
+			       name == "BASH_LINENO";
 		case 12: return name == "LESH_HISTDIR" || is_ui_setting(name);
 		case 14: return name == "CLICOLOR_FORCE" || (name[0] == 'L' && is_ui_setting(name));
 		// Past twelve bytes only the UI's settings are hooked: one byte read
@@ -819,7 +821,7 @@ void shell_state::define_function(std::string_view name, const syntax::tree& t,
 	// first function interns it. A line typed at a prompt or read from stdin has
 	// no file.
 	if (!_origin_file.empty()) {
-		if (like_zsh())
+		if (like_zsh() || _emulation.shell == emulation::bash)
 			fresh.owner->set_file(make_origin(_origin_file, 0).file);
 	} else if (_own_file != 0) {
 		fresh.owner->set_file(_own_file);
@@ -1986,6 +1988,9 @@ bool shell_state::set_variable(std::string_view name, std::string_view value, co
 		return true;
 	if (hooked && is_bash_option_list(name)) [[unlikely]]
 		return false;
+	// bash takes a write to $FUNCNAME and its like, and drops it.
+	if (hooked && call_list_named(name) != call_list::none) [[unlikely]]
+		return true;
 	// The line being edited (#186): a write is the console's to collect, and
 	// outside a bound function it is refused - which every caller reports
 	// through `report_readonly`, worded by the console's reason.
@@ -2216,6 +2221,8 @@ bool shell_state::unset(std::string_view name) {
 	name = read_name(name);
 	if (name.size() == 10) [[unlikely]]
 		unset_statuses(name);
+	if (const call_list calls = call_list_named(name); calls != call_list::none) [[unlikely]]
+		_call_lists_gone |= static_cast<uint8_t>(1u << static_cast<unsigned>(calls));
 	if (kComputedNames.may_have(name) && is_bash_option_list(name)) [[unlikely]]
 		return false;
 	if (kComputedNames.may_have(name)) [[unlikely]]
@@ -2970,7 +2977,8 @@ bool shell_state::clear_element(std::string_view name, int64_t index) {
 bool shell_state::is_array(std::string_view name) const {
 	name = read_name(name);
 	const auto it = _vars.find(name);
-	if ((it == nullptr || !it->assigned) && statuses_parameter(name)) [[unlikely]]
+	if ((it == nullptr || !it->assigned) &&
+	    (statuses_parameter(name) || call_list_named(name) != call_list::none)) [[unlikely]]
 		return true;
 	return it != nullptr && it->array_slot != 0;
 }
@@ -2980,6 +2988,8 @@ size_t shell_state::array_length(std::string_view name) const {
 	const auto it = _vars.find(name);
 	if ((it == nullptr || !it->assigned) && statuses_parameter(name)) [[unlikely]]
 		return _status_count;
+	if (it == nullptr && call_list_named(name) != call_list::none) [[unlikely]]
+		return call_stack(call_list_named(name)).count;
 	if (it == nullptr || it->array_slot == 0)
 		return 0;
 	const array_storage& a = storage_of(*it);
@@ -3055,6 +3065,8 @@ template <bool Whole>
 			}
 			if (name.size() == 10)
 				return answer_statuses(name, out);
+			if (call_list_named(name) != call_list::none) [[unlikely]]
+				return answer_calls(name, out);
 			if (name.size() == 1 && name[0] == '!' && like_zsh())
 				out.scalar = "0";  // zsh's, before any job
 			else if (!kComputedNames.may_have(name) || !lookup_computed(name, out.scalar)) [[likely]]
@@ -3082,6 +3094,76 @@ template <bool Whole>
 	if (it == nullptr || !it->assigned || it->array_slot == 0)
 		return false;
 	array(*it);
+	return true;
+}
+
+// --- $FUNCNAME, $BASH_SOURCE and $BASH_LINENO (#469) -----------------------------
+
+shell_state::call_list shell_state::find_call_list(std::string_view name) const {
+	const call_list which = name == "FUNCNAME"      ? call_list::function
+	                        : name == "BASH_SOURCE" ? call_list::source
+	                        : name == "BASH_LINENO" ? call_list::line
+	                                                : call_list::none;
+	return current_emulation().shell == emulation::bash &&
+	               (_call_lists_gone >> static_cast<unsigned>(which) & 1u) == 0
+	           ? which
+	           : call_list::none;
+}
+
+uint32_t shell_state::line_of_call(const call_frame& frame) const noexcept {
+	// A call from a trap is on the line the trap ran at.
+	if (frame.pin.line != 0) {
+		uint32_t level = 0;
+		for (const call_frame* f = frame.outer; f != nullptr; f = f->outer)
+			level += f->function != nullptr ? 1 : 0;
+		if (frame.pin.level == level)
+			return frame.pin.line - 1;
+	}
+	return line_of(frame.caller);
+}
+
+array_view shell_state::call_stack(call_list which) const {
+	tl::vector<char>& bytes = _call_bytes[static_cast<size_t>(which)];
+	tl::vector<uint32_t>& ends = _call_ends[static_cast<size_t>(which)];
+	bytes.clear();
+	ends.clear();
+	const auto add = [&](std::string_view text) {
+		bytes.append(text.data(), text.size());
+		ends.push_back(static_cast<uint32_t>(bytes.size()));
+	};
+	bool in_function = false;
+	for (const call_frame* f = _calls; f != nullptr; f = f->outer) {
+		in_function = in_function || f->function != nullptr;
+		if (which == call_list::function) {
+			add(f->function != nullptr ? f->name : "source");
+		} else if (which == call_list::line) {
+			char digits[12];
+			add({digits, static_cast<size_t>(
+							 std::to_chars(digits, digits + sizeof digits, line_of_call(*f)).ptr -
+							 digits)});
+		} else {
+			const std::string_view file =
+				f->function != nullptr ? function_file(*f->function) : f->name;
+			add(file.empty() ? _script_name.view() : file);
+		}
+	}
+	// A script has one more frame, itself; `-c` and standard input have none.
+	if (!is_command_string() && !reads_commands_from_stdin())
+		add(which == call_list::function ? "main"
+		    : which == call_list::line   ? "0"
+		                                 : _script_name.view());
+	// $FUNCNAME is there only while a function runs.
+	const auto count = which == call_list::function && !in_function ? size_t{0} : ends.size();
+	return {bytes.data(), ends.data(), static_cast<uint32_t>(count)};
+}
+
+bool shell_state::answer_calls(std::string_view name, parameter_value& out) const {
+	const array_view all = call_stack(call_list_named(name));
+	if (all.count == 0)
+		return false;
+	out.is_array = true;
+	out.is_hash = false;
+	out.elements = all;
 	return true;
 }
 
@@ -4604,23 +4686,35 @@ bool shell_state::make_local_one(std::string_view name) {
 		fresh();
 		return true;
 	}
-	for (size_t i = _scope_marks.back(); i < _shadowed.size(); ++i) {
+	// Newest first: a prefix hides a local of the same call (#469).
+	for (size_t i = _shadowed.size(); i-- > _scope_marks.back();) {
 		if (_shadowed[i].layer || name_of(_shadowed[i]) != name)
 			continue;
+		_shadowed[i].temporary = false;
 		// Local to this call already. Unset since, it is set and empty again.
 		if (it != nullptr)
 			return false;
 		fresh();
 		return true;
 	}
+	hide_binding(name, it);
+	return true;
+}
+
+// The binding `it` of `name`, or none, goes on the undo list and an empty one
+// takes its place.
+void shell_state::hide_binding(std::string_view name, variable* it) {
 	shadowed record;
 	record.name_at = static_cast<uint32_t>(_shadowed_names.size());
 	record.name_size = static_cast<uint32_t>(name.size());
 	_shadowed_names.append(name.data(), name.size());
+	const std::string_view empty;
 	if (it == nullptr) {
 		_shadowed.push_back(std::move(record));
-		fresh();
-		return true;
+		_vars.try_emplace(name, std::string_view{}, false);
+		note_write(false);
+		run_rebinding_hooks(name, &empty);
+		return;
 	}
 	record.existed = true;
 	const bool was_in_environment = in_environment(*it);
@@ -4638,8 +4732,95 @@ bool shell_state::make_local_one(std::string_view name) {
 	*it = variable{std::string_view{}, false};
 	_shadowed.push_back(std::move(record));
 	note_write(was_in_environment);
-	const std::string_view empty;
 	run_rebinding_hooks(name, &empty);
+}
+
+size_t shell_state::innermost(std::string_view name) const noexcept {
+	for (size_t r = _shadowed.size(); r-- > 0;)
+		if (!_shadowed[r].layer && name_of(_shadowed[r]) == name)
+			return r;
+	return SIZE_MAX;
+}
+
+bool shell_state::make_temporary(std::string_view name, std::string_view value) {
+	variable* const it = _vars.find_own(name);
+	if (it != nullptr && it->readonly)
+		return false;
+	// `v=1 v=2 f` is one binding.
+	bool mine = false;
+	for (size_t r = _shadowed.size();
+	     r-- > 0 && (_shadowed[r].layer || _shadowed[r].prefix == _prefix_level) && !mine;)
+		mine = !_shadowed[r].layer && name_of(_shadowed[r]) == name;
+	if (!mine) {
+		hide_binding(name, it);
+		_shadowed.back().temporary = true;
+		_shadowed.back().prefix = _prefix_level;
+	}
+	const bool ok = set(name, value);
+	mark_exported(name);
+	return ok;
+}
+
+void shell_state::take_away(size_t record) noexcept {
+	tl::vector<tl::small_string> retied;
+	put_back(_shadowed[record], retied);
+	_shadowed[record].name_size = 0;
+	_shadowed[record].existed = false;
+	if (!retied.empty()) [[unlikely]]
+		resync_retied(retied);
+}
+
+void shell_state::end_prefix(bool keep_locals) noexcept {
+	const uint32_t level = _prefix_level--;
+	for (size_t r = _shadowed.size(); r-- > 0;) {
+		if (keep_locals && _shadowed[r].prefix == level && !_shadowed[r].temporary &&
+		    !_scope_marks.empty()) {
+			_shadowed[r].prefix = 0;
+			continue;
+		}
+		const shadowed& record = _shadowed[r];
+		if (record.prefix == level && record.name_size != 0)
+			take_away(r);
+		// Off the list when nothing above it needs its place.
+		if (_shadowed[r].prefix == level && r + 1 == _shadowed.size()) {
+			_shadowed_names.resize(_shadowed[r].name_at);
+			_shadowed.pop_back();
+		} else if (_shadowed[r].prefix != 0 && _shadowed[r].prefix < level) {
+			break;
+		}
+		if (!_scope_marks.empty() && r <= _scope_marks.back())
+			break;
+	}
+}
+
+void shell_state::scope_takes_prefix() noexcept {
+	uint32_t& mark = _scope_marks.back();
+	while (mark > 0 && _shadowed[mark - 1].prefix == _prefix_level)
+		--mark;
+}
+
+bool shell_state::is_temporary(std::string_view name) const noexcept {
+	if (_prefix_level == 0)
+		return false;
+	const size_t r = innermost(name);
+	// Though a `local` of its call took it over.
+	return r != SIZE_MAX && _shadowed[r].prefix != 0;
+}
+
+bool shell_state::bound_outside_layer(std::string_view name) const noexcept {
+	if (_layers.empty())
+		return false;
+	const size_t r = innermost(name);
+	return r != SIZE_MAX && r < _layers.back().undo_mark;
+}
+
+bool shell_state::unset_binding(std::string_view name) {
+	const size_t r = _shadowed.empty() ? SIZE_MAX : innermost(name);
+	if (r == SIZE_MAX || (!_shadowed[r].temporary && r >= _scope_marks.back()))
+		return unset(name);
+	if (is_readonly(name))
+		return false;
+	take_away(r);
 	return true;
 }
 
@@ -4667,7 +4848,8 @@ bool shell_state::leave_function_scope(bool restore_options) noexcept {
 	tl::vector<tl::small_string> retied;
 	while (_shadowed.size() > mark) {
 		shadowed& record = _shadowed.back();
-		put_back(record, retied);
+		if (record.name_size != 0) [[likely]]
+			put_back(record, retied);
 		_shadowed_names.resize(record.name_at);
 		_shadowed.pop_back();
 	}
@@ -4783,7 +4965,7 @@ tl::vector<std::string_view> shell_state::local_names() const {
 	tl::vector<std::string_view> names;
 	for (size_t i = _scope_marks.empty() ? _shadowed.size() : _scope_marks.back();
 	     i < _shadowed.size(); ++i)
-		if (!_shadowed[i].layer)
+		if (!_shadowed[i].layer && !_shadowed[i].temporary && _shadowed[i].name_size != 0)
 			names.push_back(name_of(_shadowed[i]));
 	std::sort(names.begin(), names.end());
 	return names;
@@ -4872,7 +5054,8 @@ shell_state::layer_exit shell_state::leave_layer() noexcept {
 	tl::vector<tl::small_string> retied;
 	while (_shadowed.size() > f.undo_mark) {
 		shadowed& record = _shadowed.back();
-		put_back(record, retied);
+		if (record.name_size != 0) [[likely]]
+			put_back(record, retied);
 		_shadowed_names.resize(record.name_at);
 		_shadowed.pop_back();
 	}

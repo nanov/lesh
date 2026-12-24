@@ -571,6 +571,28 @@ public:
 	// stored on the variable: it is where on the undo list the name was hidden,
 	// which only the declaration builtins and their listings ever ask.
 	void enter_function_scope() { _scope_marks.push_back(static_cast<uint32_t>(_shadowed.size())); }
+
+	// bash's TEMPORARY BINDINGS (#469): `v=x f`, `v=x eval ...`. Each is a
+	// binding of its own on the undo list, as a `local`'s is, exported and with
+	// no attributes of the one it hides; `unset v` takes it away and shows that
+	// one again. begin/end enclose the command, and the bindings of a function's
+	// prefix become its locals: `scope_takes_prefix` moves the running call's
+	// mark below them.
+	[[nodiscard]] uint32_t begin_prefix() noexcept { return ++_prefix_level; }
+	// `keep_locals`: a binding the command made a local stays one, as
+	// `v=x local v` leaves it.
+	void end_prefix(bool keep_locals = false) noexcept;
+	// False when refused: a readonly name, or a value the name does not take.
+	[[nodiscard]] bool make_temporary(std::string_view name, std::string_view value);
+	void scope_takes_prefix() noexcept;
+	[[nodiscard]] bool is_temporary(std::string_view name) const noexcept;
+	// bash's `unset`: a name's innermost binding goes when a caller made it or
+	// it is temporary, and what it hid is back. A local of the running call
+	// stays local, unset. False for a readonly name.
+	bool unset_binding(std::string_view name);
+	// Whether `name`'s innermost binding was made outside the open layer, so
+	// that taking it away is no write the layer saves.
+	[[nodiscard]] bool bound_outside_layer(std::string_view name) const noexcept;
 	// Also where zsh's LOCAL_OPTIONS and LOCAL_TRAPS take effect (#286): a call
 	// that changed an option and returns with localoptions on gets the options
 	// it was entered with back, and a trap it set under localtraps is put back.
@@ -1208,6 +1230,25 @@ public:
 		_origin_file = saved.file;
 	}
 
+	// bash's CALL STACK (#469): $FUNCNAME, $BASH_SOURCE, $BASH_LINENO and
+	// `caller`. One record per function call and dot script, in the caller's own
+	// C++ frame and linked, pushed in the bash preset alone. It holds where the
+	// call was made and what was called; names, files and lines are worked out
+	// when one of the four asks.
+	struct call_frame;
+	[[nodiscard]] const call_frame* calls() const noexcept { return _calls; }
+	void set_calls(const call_frame* top) noexcept { _calls = top; }
+	enum class call_list : uint8_t { function, source, line, none };
+	// Which of the three arrays `name` is: none outside the bash preset and
+	// after the script unset it.
+	[[nodiscard]] call_list call_list_named(std::string_view name) const {
+		return (name.size() == 8 || name.size() == 11) && (name[0] == 'F' || name[0] == 'B')
+		           ? find_call_list(name)
+		           : call_list::none;
+	}
+	// The array's elements, innermost first. A view until the next call.
+	[[nodiscard]] array_view call_stack(call_list which) const;
+
 	// WHICH FILE A DIAGNOSTIC NAMES while a DOT SCRIPT is running.
 	//
 	// `$0` everywhere else, per #61 - but a dot script's lines are not `$0`'s
@@ -1261,6 +1302,13 @@ public:
 		           : origin_file();
 	}
 
+	// The line of a place command_origin_now() gave earlier.
+	[[nodiscard]] uint32_t line_of(const command_origin& at) const noexcept {
+		if (at.tree == nullptr)
+			return 0;
+		return lines_over(at.tree->source()).at(at.tree->invocation_of(at.offset).offset).line +
+		       at.tree->first_line() - 1;
+	}
 	// Where the running command sits in the text the user typed, as 1-based line
 	// and column. An offset inside an ALIAS BODY has no such place, so it resolves
 	// to the invocation site and the aliases crossed come back in `site`.
@@ -2693,6 +2741,8 @@ private:
 		bool existed = false;     // false: the name had no binding to hide
 		bool had_extra = false;
 		bool layer = false;       // a layer's copy, not a `local`'s move
+		bool temporary = false;   // a prefix's (#469), until a `local` takes it over
+		uint32_t prefix = 0;      // the level of the prefix that made it, or 0
 		uint32_t prior_stamp = 0; // a layer's: what _layer_stamps held for the name
 		// A `local`'s owns the hidden binding's Array slot, if any. A layer's
 		// `array_slot` is instead one past its copy's index in _layer_arrays.
@@ -2705,6 +2755,12 @@ private:
 		return {_shadowed_names.data() + record.name_at, record.name_size};
 	}
 	lesh::tl::vector<uint32_t> _scope_marks;
+	uint32_t _prefix_level = 0;  // how many prefixes with bindings are open
+	// The innermost record of `name`, or SIZE_MAX. A record whose binding was
+	// taken away keeps its place on the list, without a name.
+	[[nodiscard]] size_t innermost(std::string_view name) const noexcept;
+	void hide_binding(std::string_view name, variable* it);
+	void take_away(size_t record) noexcept;
 	// A record put back: by a call's return, or by a layer's leaving. Written
 	// through the raw table, since a restore is never a write a layer saves.
 	void put_back(shadowed& record, lesh::tl::vector<lesh::tl::small_string>& retied) noexcept;
@@ -2982,6 +3038,13 @@ private:
 	const lesh::tl::string* _command_pin = nullptr;
 	mutable lesh::tl::string _command_text;
 	uint32_t _dot_depth = 0;
+	const call_frame* _calls = nullptr;
+	uint8_t _call_lists_gone = 0;  // a bit per call_list the script unset
+	mutable lesh::tl::vector<char> _call_bytes[3];
+	mutable lesh::tl::vector<uint32_t> _call_ends[3];
+	[[nodiscard]] call_list find_call_list(std::string_view name) const;
+	[[nodiscard]] bool answer_calls(std::string_view name, parameter_value& out) const;
+	[[nodiscard]] uint32_t line_of_call(const call_frame& frame) const noexcept;
 	int _status_before_return = 0;
 	bool _login_shell = false;
 	bool _runs_command_string = false;
@@ -3466,6 +3529,14 @@ private:
 	mutable lesh::tl::vector<uint32_t> _status_ends;
 	// The DEBUG trap's `$LINENO` (#428); see pin_lineno. Last, as above.
 	lineno_pin _lineno_pin;
+};
+
+struct shell_state::call_frame {
+	const call_frame* outer = nullptr;
+	const function_definition* function = nullptr;  // null for a dot script
+	std::string_view name;                          // the function's, or the script's path
+	command_origin caller;
+	lineno_pin pin;
 };
 
 } // namespace lesh::runtime

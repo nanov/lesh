@@ -401,7 +401,7 @@ pass	zsh-specific	array-compat:60	Assign to array index without initialization
 FAIL	bash-specific	array-compat:66	a[40] grows array
 pass	zsh-specific	array-compat:66	a[40] grows array
 pass	zsh-specific	array-compat:74	array decays to string when comparing with [[ a = b ]]
-FAIL	bash-specific	array-compat:94	Apply vectorized operations on ${a[*]}
+pass	bash-specific	array-compat:94	Apply vectorized operations on ${a[*]}
 pass	zsh-specific	array-compat:94	Apply vectorized operations on ${a[*]}
 FAIL	bash-specific	array-compat:105	value.BashArray internal representation - Indexed
 pass	bash-specific	array-compat:158	value.BashArray internal representation - Assoc (ordering is a problem)
@@ -508,7 +508,7 @@ pass	zsh-specific	assign:240	'declare -A' and then dict assignment
 pass	common	assign:252	declare in an if statement
 pass	common	assign:268	Modify a temporary binding
 pass	common	assign:281	Reveal existence of "temp frame" (All shells disagree here!!!)
-FAIL	bash-specific	assign:338	Test above without 'local' (which is not POSIX)
+pass	bash-specific	assign:338	Test above without 'local' (which is not POSIX)
 pass	sh-specific	assign:338	Test above without 'local' (which is not POSIX)
 pass	common	assign:373	Using ${x-default} after unsetting local shadowing a global
 pass	common	assign:397	Using ${x-default} after unsetting a temp binding shadowing a global
@@ -616,16 +616,16 @@ pass	zsh-specific	background:319	jobs prints one line per job
 FAIL	sh-specific	background:333	jobs -p prints one line per job
 FAIL	zsh-specific	background:333	jobs -p prints one line per job
 pass	common	background:348	No stderr spew when shell is not interactive
-FAIL	bash-specific	ble-features:3	[bash_unset] local-unset / dynamic-unset for localvar
+pass	bash-specific	ble-features:3	[bash_unset] local-unset / dynamic-unset for localvar
 pass	sh-specific	ble-features:3	[bash_unset] local-unset / dynamic-unset for localvar
-FAIL	bash-specific	ble-features:47	[bash_unset] local-unset / dynamic-unset for localvar (mutated from tempenv)
+pass	bash-specific	ble-features:47	[bash_unset] local-unset / dynamic-unset for localvar (mutated from tempenv)
 pass	sh-specific	ble-features:47	[bash_unset] local-unset / dynamic-unset for localvar (mutated from tempenv)
-FAIL	bash-specific	ble-features:95	[bash_unset] local-unset / dynamic-unset for tempenv
+pass	bash-specific	ble-features:95	[bash_unset] local-unset / dynamic-unset for tempenv
 pass	sh-specific	ble-features:95	[bash_unset] local-unset / dynamic-unset for tempenv
-FAIL	bash-specific	ble-features:128	[bash_unset] function call with tempenv vs tempenv-eval
+pass	bash-specific	ble-features:128	[bash_unset] function call with tempenv vs tempenv-eval
 pass	sh-specific	ble-features:128	[bash_unset] function call with tempenv vs tempenv-eval
 pass	zsh-specific	ble-features:128	[bash_unset] function call with tempenv vs tempenv-eval
-FAIL	bash-specific	ble-features:240	[bash_unset] localvar-inherit from tempenv
+pass	bash-specific	ble-features:240	[bash_unset] localvar-inherit from tempenv
 pass	sh-specific	ble-features:240	[bash_unset] localvar-inherit from tempenv
 pass	zsh-specific	ble-features:240	[bash_unset] localvar-inherit from tempenv
 pass	zsh-specific	ble-features:322	[compat_array] ${arr} is ${arr[0]}
@@ -664,13 +664,13 @@ pass	bash-specific	ble-idioms:533	Issue #1069 [59] N-I: arr=s should set RHS to 
 FAIL	bash-specific	ble-idioms:549	Issue #1069 [59] - Assigning Str to BashArray/BashAssoc should not remove BashArray/BashAssoc
 pass	sh-specific	ble-unset:7	[bash_unset] nested context by tempenv-eval
 pass	zsh-specific	ble-unset:7	[bash_unset] nested context by tempenv-eval
-FAIL	bash-specific	ble-unset:37	[bash_unset] local-unset / dynamic-unset for localvar on nested-context
+pass	bash-specific	ble-unset:37	[bash_unset] local-unset / dynamic-unset for localvar on nested-context
 pass	sh-specific	ble-unset:37	[bash_unset] local-unset / dynamic-unset for localvar on nested-context
-FAIL	bash-specific	ble-unset:73	[bash_unset] dynamic-unset for nested localvars
+pass	bash-specific	ble-unset:73	[bash_unset] dynamic-unset for nested localvars
 pass	sh-specific	ble-unset:73	[bash_unset] dynamic-unset for nested localvars
-FAIL	bash-specific	ble-unset:134	[bash_unset] dynamic-unset for nested tempenvs
+pass	bash-specific	ble-unset:134	[bash_unset] dynamic-unset for nested tempenvs
 pass	sh-specific	ble-unset:134	[bash_unset] dynamic-unset for nested tempenvs
-FAIL	bash-specific	ble-unset:190	[bash_unset] local-unset for nested tempenvs
+pass	bash-specific	ble-unset:190	[bash_unset] local-unset for nested tempenvs
 pass	sh-specific	ble-unset:190	[bash_unset] local-unset for nested tempenvs
 pass	bash-specific	blog-other1:10	Blog Post Example
 FAIL	sh-specific	blog-other1:10	Blog Post Example
@@ -1683,7 +1683,7 @@ pass	sh-specific	builtin-vars:294	Unset readonly variable
 pass	zsh-specific	builtin-vars:294	Unset readonly variable
 pass	bash-specific	builtin-vars:306	Unset a function without -f
 pass	common	builtin-vars:321	Unset has dynamic scope
-FAIL	bash-specific	builtin-vars:334	Unset and scope (bug #653)
+pass	bash-specific	builtin-vars:334	Unset and scope (bug #653)
 pass	sh-specific	builtin-vars:334	Unset and scope (bug #653)
 pass	common	builtin-vars:378	unset of local reveals variable in higher scope
 pass	bash-specific	builtin-vars:400	Unset invalid variable name
@@ -2210,28 +2210,28 @@ FAIL	bash-specific	interactive:348	HISTFILE default value
 FAIL	bash-specific	interactive:358	HISTFILE=my-history loads history from that file, and writes back to it
 FAIL	bash-specific	interactive:382	HISTFILE=my-history with history -a
 FAIL	sh-specific	interactive-parse:7	parse if
-FAIL	bash-specific	introspect:28	${FUNCNAME[@]} array
+pass	bash-specific	introspect:28	${FUNCNAME[@]} array
 pass	zsh-specific	introspect:28	${FUNCNAME[@]} array
 pass	zsh-specific	introspect:44	FUNCNAME with source (scalar or array)
-FAIL	bash-specific	introspect:110	BASH_SOURCE and BASH_LINENO scalar or array (e.g. for virtualenv)
+pass	bash-specific	introspect:110	BASH_SOURCE and BASH_LINENO scalar or array (e.g. for virtualenv)
 pass	zsh-specific	introspect:110	BASH_SOURCE and BASH_LINENO scalar or array (e.g. for virtualenv)
-FAIL	bash-specific	introspect:145	${FUNCNAME} with prefix/suffix operators
+pass	bash-specific	introspect:145	${FUNCNAME} with prefix/suffix operators
 pass	zsh-specific	introspect:145	${FUNCNAME} with prefix/suffix operators
-FAIL	bash-specific	introspect:159	operators on FUNCNAME
+pass	bash-specific	introspect:159	operators on FUNCNAME
 pass	zsh-specific	introspect:159	operators on FUNCNAME
 pass	bash-specific	introspect:175	${FUNCNAME} and "set -u" (OSH regression)
-FAIL	bash-specific	introspect:181	$((BASH_LINENO)) (scalar form in arith)
+pass	bash-specific	introspect:181	$((BASH_LINENO)) (scalar form in arith)
 pass	sh-specific	introspect:181	$((BASH_LINENO)) (scalar form in arith)
-FAIL	bash-specific	introspect:188	${BASH_SOURCE[@]} with source and function name
+pass	bash-specific	introspect:188	${BASH_SOURCE[@]} with source and function name
 pass	zsh-specific	introspect:188	${BASH_SOURCE[@]} with source and function name
 pass	bash-specific	introspect:200	${BASH_SOURCE[@]} with line numbers
-FAIL	bash-specific	introspect:216	${BASH_LINENO[@]} is a stack of line numbers for function calls
+pass	bash-specific	introspect:216	${BASH_LINENO[@]} is a stack of line numbers for function calls
 pass	zsh-specific	introspect:216	${BASH_LINENO[@]} is a stack of line numbers for function calls
-FAIL	bash-specific	introspect:235	Locations with temp frame
+pass	bash-specific	introspect:235	Locations with temp frame
 pass	zsh-specific	introspect:235	Locations with temp frame
-FAIL	bash-specific	introspect:249	Locations when sourcing
+pass	bash-specific	introspect:249	Locations when sourcing
 pass	zsh-specific	introspect:249	Locations when sourcing
-FAIL	bash-specific	introspect:271	Sourcing inside function grows the debug stack
+pass	bash-specific	introspect:271	Sourcing inside function grows the debug stack
 pass	zsh-specific	introspect:271	Sourcing inside function grows the debug stack
 FAIL	sh-specific	known-differences:11	`set` output format - ifupdown-ng
 pass	zsh-specific	known-differences:11	`set` output format - ifupdown-ng
@@ -3138,7 +3138,7 @@ pass	bash-specific	var-ref:129	var ref to $@ with @
 pass	bash-specific	var-ref:137	var ref to $1 and $2 with 1 and 2
 pass	bash-specific	var-ref:149	var ref: 1, @, *
 pass	bash-specific	var-ref:161	var ref to special var BASH_SOURCE
-FAIL	bash-specific	var-ref:168	var ref to $? with '?'
+pass	bash-specific	var-ref:168	var ref to $? with '?'
 pass	bash-specific	var-ref:181	Var ref, then assignment with ${ := }
 pass	bash-specific	var-ref:191	Var ref, then error with ${ ? }
 FAIL	bash-specific	var-ref:200	Indirect expansion, THEN suffix operators

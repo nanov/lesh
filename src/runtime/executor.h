@@ -1153,6 +1153,11 @@ private:
 	// environment, in every shell.
 	[[nodiscard]] bool apply_prefix(const tl::arena_array<std::string_view>& assignments,
 	                                bool persist, bool exports = false);
+	// bash's, before a function, `eval`, `.` and `unset` (#469): each assignment
+	// makes a binding (shell_state::make_temporary), which end_prefix drops.
+	// The caller has called begin_prefix.
+	[[nodiscard]] bool bind_prefix(const tl::arena_array<std::string_view>& assignments);
+	bool _function_has_prefix = false;  // the call about to start takes them
 	// Whether a special builtin's prefix outlives it: POSIX's rule, which zsh has
 	// behind posixbuiltins and bash behind its posix mode.
 	[[nodiscard]] bool prefix_persists(bool special, const command_prefix& cmd) const noexcept;

@@ -956,20 +956,24 @@ int declare_tie(shell_state& state, std::string_view who, char** argv, char** fi
 	return status;
 }
 
-// dash's `local x` keeps the outer value, and bash's leaves x unset. False when
-// x is an Array or cannot be local.
+// dash's `local x` keeps the outer value, and bash's leaves x unset, but for
+// the value and the export of a prefix, `x=1 f`. False when x is an Array or
+// cannot be local.
 [[gnu::cold, gnu::noinline]] bool bare_local(shell_state& state, std::string_view name) {
 	tl::small_string outer;
 	std::string_view now;
-	const bool set =
-		state.current_emulation().shell == emulation::sh && state.lookup(name, now);
+	const bool temporary = state.is_temporary(name);
+	const bool set = (temporary || state.current_emulation().shell == emulation::sh) &&
+	                 state.lookup(name, now);
 	if (set)
 		outer.assign(now);
 	if (state.is_array(name) || !state.make_local(name))
 		return false;
 	if (set)
 		(void)state.set(name, outer.view());
-	else
+	if (temporary)
+		state.mark_exported(name);
+	else if (!set)
 		(void)state.unset(name);
 	return true;
 }
@@ -1234,6 +1238,13 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 			const std::string_view arg{*p};
 			const std::string_view name = arg.substr(0, arg.find('='));
 			const shell_state::variable_row* row = find_row(rows, name);
+			if (state.call_list_named(name) != shell_state::call_list::none) [[unlikely]] {
+				parameter_value calls;
+				const bool any = state.lookup_value(name, calls);
+				put_bash_declaration(out, describe(state, {.name = name, .assigned = any,
+				                                           .is_array = true, .elements = calls.elements}));
+				continue;
+			}
 			// bash declares what nothing has assigned too: $SECONDS, $SHELLOPTS.
 			if (std::string_view value; bash_shell && (row == nullptr || !row->assigned) &&
 			                            state.computed_value(name, value)) {

@@ -2481,7 +2481,14 @@ expander::array_step expander::expand_array_parameter(
 		// each element on its own, evaluated as a flagged expansion with no
 		// flags.
 		bool nothing = false;
-		if (!expand_with_flags(flag_spec{}, parameter_body(without_continuations(body)), ctx, out,
+		flag_spec flags{};
+		if (ctx.double_quoted && !sel.as_fields && _options.on(zsh_opt::opt::basharrays)) {
+			// bash's "${a[*]#x}": the operator on each, joined after.
+			const std::string_view sep = _params.ifs();
+			flags.at = flags.has_join = true;
+			flags.join = sep.substr(0, sep.empty() ? 0 : 1);
+		}
+		if (!expand_with_flags(flags, parameter_body(without_continuations(body)), ctx, out,
 		                       step.status, nothing)) {
 			bad_substitution(body);
 			step.status = expansion_status::expansion_error;
@@ -3502,8 +3509,15 @@ std::string_view expander::substitute_captured(std::string_view value,
 	}
 	_saw_empty_at = outer_empty_at;
 	_saw_other_content = outer_other;
+	// Each positional parameter on its own - except "${*/...}", which zsh joins
+	// FIRST and substitutes into once, as lesh does for "${*#pat}" too; bash
+	// joins after.
+	const bool each = name == "@" || (name == "*" && (!ctx.double_quoted ||
+	                                                  _options.on(zsh_opt::opt::basharrays)));
+	if (each && name == "*" && ctx.double_quoted)
+		ctx.fields = false;
 	if (captured || ampersand) [[unlikely]] {
-		if ((name == "@" || name == "*") && !(name == "*" && ctx.double_quoted)) {
+		if (each) {
 			each_argument(ctx, out, nothing, [&](std::string_view arg, const auto& into) {
 				into(substitute_captured(arg, search, kind, with, word, ampersand));
 			});
@@ -3523,10 +3537,7 @@ std::string_view expander::substitute_captured(std::string_view value,
 		return expansion_status::ok;
 	}
 
-	// Each positional parameter on its own - except "${*/...}", which zsh joins
-	// FIRST and substitutes into once, as lesh does for "${*#pat}" too; bash
-	// substitutes element by element.
-	if ((name == "@" || name == "*") && !(name == "*" && ctx.double_quoted)) {
+	if (each) {
 		each_argument(ctx, out, nothing, [&](std::string_view arg, const auto& into) {
 			substitute(arg, search, kind, with, into);
 		});
@@ -7459,15 +7470,17 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 						// Each positional parameter trimmed on its own (#244), as bash
 						// and zsh do - except "${*#pat}", the joined value trimmed once
 						// below: zsh's reading, where bash trims each and joins after.
-						if ((p.name == "@" || p.name == "*") &&
-						    !(p.name == "*" && ctx.double_quoted)) {
+						const bool joins = p.name == "*" && ctx.double_quoted;
+						if (p.name == "@" || (p.name == "*" && (!joins || _options.on(zsh_opt::opt::basharrays)))) {
 							bool nothing = false;
+							expand_context each = ctx;
+							each.fields = ctx.fields && !joins;
 							const expansion_status trimmed = expand_trim_arguments(
 								p.op == param_op::trim_prefix_short ||
 									p.op == param_op::trim_prefix_long,
 								p.op == param_op::trim_prefix_long ||
 									p.op == param_op::trim_suffix_long,
-								p.argument, ctx, out, nothing);
+								p.argument, each, out, nothing);
 							if (trimmed != expansion_status::ok)
 								status = trimmed;
 							if (nothing)

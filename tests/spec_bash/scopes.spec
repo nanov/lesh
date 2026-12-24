@@ -1,0 +1,33 @@
+# Which binding `unset`, `local` and an assignment before a command reach
+# (#469), where the Oils cases do not look.
+
+--- scopes: an assignment before a function is its local, exported, until `local` takes it over
+u() { unset -v "$1"; }
+f() { declare -p v; unset v; echo "${v-none}"; }; v=g; v=t f; echo "$v"
+f() { local v; local -p; u v; echo "${v-none}"; }; v=t f; echo "$v"
+f() { u v; v=new; }; v=t f; echo "$v"; f() { v=x; }; v=t f; echo "$v"
+f() { g() { local v; echo "[${v-none}]"; }; g; local v=u; g; }; v=t f
+f() { return 3; }; v=t f; echo $? $v
+
+--- scopes: `eval`, `.` and `unset` bind what is assigned before them
+v=g; v=t eval 'v=new; w=1'; echo $v $w; v=t eval 'unset v; echo $v; v=5'; echo $v
+v=1 v=2 eval 'unset v; echo $v; unset v; echo ${v-none}'; echo ${v-none}
+v=g; v=t . /dev/stdin <<<'echo $v; unset v; echo $v'; echo $v; v=t unset v; echo $v
+for i in 1 2; do v=t eval break; done; echo $i $v; f() { v=u eval 'return 4'; }; v=t f; echo $? $v
+
+--- scopes: the binding has none of the attributes of the one it hides
+declare -a a=(1 2 3); a=t eval 'declare -p a'; declare -p a
+declare -i n=1; n=1+1 eval 'declare -p n'; declare -p n; v=g; v+=x eval 'echo $v'; echo $v
+
+--- scopes: the same in a command substitution, which leaves the caller's alone
+u() { unset -v "$1"; }; v=g
+f() { echo "$(u v; echo $v) $v $(local v; unset v; echo ${v-none})"; unset v; echo $v; }; v=t f
+
+--- scopes: IFS and PATH come back with the binding
+u() { unset -v "$1"; }; x=a:b:c
+f() { local IFS=:; g; set -- $x; echo $#; }; g() { unset IFS; set -- $x; echo $#; }; f
+IFS=: f; f() { local PATH=/nope; u PATH; ls / >/dev/null && echo ok; }; f
+
+--- scopes: an assignment before `local` and `declare`
+f() { v=1 local v; echo "$v"; v=2 local v=3; echo "$v"; v=4 declare v; echo "$v"; v=5 unset v; echo "$v"; }
+v=g; f; echo "$v"; v=1 declare v; echo "$v"
