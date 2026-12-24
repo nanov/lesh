@@ -826,11 +826,6 @@ bool tree_walking_executor::apply_redirection(const tree& t, node_index n,
 	    op_token.kind == token_kind::amp_clobber ||
 	    op_token.kind == token_kind::amp_dgreat_clobber ||
 	    both) [[unlikely]] {
-		if (fields.size() > 1 && shell == emulation::bash) {
-			report("%.*s: ambiguous redirect", static_cast<int>(target_text.size()),
-			       target_text.data());
-			return false;
-		}
 		return redirect_both(both_as(op_token.kind),
 		                     both && self.aux != 0xFFFFFFFFu ? static_cast<int>(self.aux)
 		                                                     : STDOUT_FILENO,

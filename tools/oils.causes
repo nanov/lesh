@@ -1061,7 +1061,6 @@ nul-bytes:268	zsh	nul
 nul-bytes:301	zsh	nul
 nul-bytes:371	zsh	nul
 nul-bytes:423	zsh	nul
-quote:202	zsh	quoting
 quote:240	zsh	quoting
 redirect:38	zsh	fd-move
 regex:116	zsh	regex
