@@ -7841,18 +7841,14 @@ void declaration_scan::note_expanded_word(std::string_view field, std::string_vi
 		return;
 	// zsh's and bash's declaration builtins are declaration utilities too (#285):
 	// `local x=$y` assigns `$y` whole.
-	if (literal && (written != field || field == "command" || field == "builtin")) {
-		_state = state::other;
-		return;
-	}
 	if (syntax::posix_declaration(field) || syntax::declares_arrays(field)) {
-		_state = state::declaring;
+		_state = literal && written != field ? state::other : state::declaring;
 		return;
 	}
 	// `command` bypasses function lookup; it does not change what the utility it
 	// runs IS. declutil-p.tst requires the rule to survive TWO of them, which is
 	// the assertion zsh fails and dash passes.
-	if (field == "command") {
+	if (field == "command" && !literal) {
 		_after_command = true;
 		return;
 	}

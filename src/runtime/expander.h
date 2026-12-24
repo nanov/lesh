@@ -382,6 +382,9 @@ public:
 	// `$m x=$w`, `\export x=$w` and `command export x=$w` split.
 	void note_expanded_word(std::string_view field, std::string_view written = {},
 	                        bool literal = false) noexcept;
+	// Whether the name has not been seen yet: past it a word changes nothing,
+	// and the caller need not call.
+	[[nodiscard]] bool searching() const noexcept { return _state == state::searching; }
 
 private:
 	enum class state : uint8_t {

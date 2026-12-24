@@ -3532,8 +3532,8 @@ private:
 };
 
 struct shell_state::call_frame {
-	const call_frame* outer = nullptr;
-	const function_definition* function = nullptr;  // null for a dot script
+	const call_frame* outer;
+	const function_definition* function;  // null for a dot script
 	std::string_view name;                          // the function's, or the script's path
 	command_origin caller;
 	lineno_pin pin;

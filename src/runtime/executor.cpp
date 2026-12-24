@@ -138,27 +138,20 @@ public:
 	call_frame_guard(shell_state& state, const shell_state::function_definition* function,
 	                 std::string_view name, const shell_state::command_origin& caller) noexcept
 		: _state(state) {
-		if (state.current_emulation().shell != emulation::bash) [[likely]]
-			return;
-		_frame.outer = state.calls();
-		_frame.function = function;
-		_frame.name = name;
-		_frame.caller = caller;
-		_frame.pin = state.lineno_pin_now();
-		_pushed = true;
-		state.set_calls(&_frame);
+		if (state.current_emulation().shell == emulation::bash) [[unlikely]]
+			state.set_calls(&_frame.emplace(state.calls(), function, name, caller,
+			                                state.lineno_pin_now()));
 	}
 	~call_frame_guard() {
-		if (_pushed)
-			_state.set_calls(_frame.outer);
+		if (_frame.has_value()) [[unlikely]]
+			_state.set_calls(_frame->outer);
 	}
 	call_frame_guard(const call_frame_guard&) = delete;
 	call_frame_guard& operator=(const call_frame_guard&) = delete;
 
 private:
 	shell_state& _state;
-	bool _pushed = false;
-	shell_state::call_frame _frame;
+	std::optional<shell_state::call_frame> _frame;
 };
 
 // `$0` for a function call or a dot script under functionargzero (#343),
@@ -6692,7 +6685,7 @@ bool tree_walking_executor::build_argv(const tree& t, node_index n,
 			named_before_failure = before != 0;
 			break;
 		}
-		if (fields.size() > before)
+		if (declaration.searching() && fields.size() > before)
 			declaration.note_expanded_word(
 				fields[before], word, _state.current_emulation().shell == emulation::bash);
 	}
