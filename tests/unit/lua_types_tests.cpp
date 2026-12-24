@@ -152,6 +152,23 @@ TEST_F(LuaTypes, TheLanguageServerAgrees) {
 	}
 }
 
+// #449: reference.md names every function there is.
+TEST_F(LuaTypes, TheReferenceNamesTheApi) {
+	const std::string reference = slurp(LESH_LUA_SOURCE_DIR "/../../docs/lua/reference.md");
+	ASSERT_NE(reference, "");
+	ASSERT_TRUE(lua.run_string("local names = {}\n"
+	                           "for name in pairs(lesh.api) do names[#names + 1] = name end\n"
+	                           "lesh.var.NAMES = table.concat(names, ' ')", "t")) << lua.last_error();
+	const std::string api = reference.substr(reference.find("## `lesh.api`"));
+	std::istringstream names{value("NAMES")};
+	int count = 0;
+	for (std::string name; names >> name; ++count)
+		EXPECT_NE(api.find("`" + name + "`"), std::string::npos) << "lesh.api." << name;
+	EXPECT_GT(count, 50);
+	for (const char* name : {"## `lesh.panels`", "`MAIN`, `CONTINUATION`"})
+		EXPECT_NE(reference.find(name), std::string::npos) << name;
+}
+
 // The prompt modules a config names are the engine's.
 TEST_F(LuaTypes, ListThePromptModules) {
 	const lesh::tl::small_string text = lesh::ui::lua_types(&lesh::leshnici::install_prompt_modules);

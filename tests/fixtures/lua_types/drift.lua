@@ -208,12 +208,9 @@ local function highest(name, seen)
 end
 
 -- Where a count cannot be read: an index that is a variable or a name in the C
--- source, a stack slot above the arguments, and `lesh.color`'s one-colour
--- operations, closures over one `function(a, b, c)` for all.
+-- source, and a stack slot above the arguments.
 local ARITY = {
 	["lesh.api.color_op"] = 4, ["lesh.api.lazy_register"] = 6, ["lesh.api.prompt_set"] = 9,
-	["lesh.color.darken"] = 2, ["lesh.color.lighten"] = 2, ["lesh.color.elevate"] = 2,
-	["lesh.color.saturate"] = 2, ["lesh.color.desaturate"] = 2,
 }
 
 local counted = { functions = 0, constants = 0 }

@@ -577,8 +577,9 @@ TEST_F(LuaTheme, TheColorHelpersArePureOklabMaths) {
 		<< lua.last_error();
 	EXPECT_FALSE(run("lesh.color.darken('red', 0.1)"));
 	EXPECT_NE(lua.last_error().find("argument 1"), std::string::npos) << lua.last_error();
+	EXPECT_NE(lua.last_error().find("t:1: lesh.color.darken: argument 1"), std::string::npos) << lua.last_error();
 	EXPECT_FALSE(run("lesh.color.mix('#000000', '#ffffff')"));
-	EXPECT_NE(lua.last_error().find("argument 3"), std::string::npos) << lua.last_error();
+	EXPECT_NE(lua.last_error().find("t:1: lesh.color.mix: argument 3"), std::string::npos) << lua.last_error();
 }
 
 TEST_F(LuaTheme, ElevateRaisesAndANegativeAmountSinksInBothDoors) {
@@ -993,7 +994,9 @@ TEST_F(LuaPanels, AnythingWrongRaisesNamingItAndAppliesNothing) {
 		 "t:1: lesh.panels.history: filter: not a value it takes: table"},
 		{"lesh.panels.history{ height = 12, styles = { ['panel.nope'] = 'red' } }",
 		 "t:1: lesh.panels.history: unknown role 'styles.panel.nope'"},
-		{"lesh.panels.nope{ height = 12 }", "t:1: lesh.panels.nope: no such panel"},
+		{"lesh.panels.histroy{ height = 12 }",
+		 "t:1: lesh.panels: unknown panel 'histroy' (did you mean 'history'?)"},
+		{"local p = lesh.panels.nope", "t:1: lesh.panels: unknown panel 'nope'"},
 		{"lesh.panels.history('x')", "t:1: lesh.panels.history: expected a table, not string"},
 	};
 	for (const auto& [code, message] : cases) {

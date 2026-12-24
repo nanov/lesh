@@ -1484,6 +1484,16 @@ function lesh.api.lazy_register(module, keys, commands, events, file, line) end
 ---@return lesh.api.Status? err
 function lesh.api.prompt_module_register(name, render, file, line) end
 
+---@param index integer
+---@return string?
+---@return lesh.api.Status? err
+function lesh.api.prompt_module_name(index) end
+
+---@param index integer
+---@return string?
+---@return lesh.api.Status? err
+function lesh.api.complete_source_name(index) end
+
 ---What `lesh.prompt.set` calls with its own records.
 ---@param stack table|false
 ---@param names string[]

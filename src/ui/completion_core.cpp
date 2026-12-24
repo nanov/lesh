@@ -12,6 +12,7 @@
 #include "ui/completion.h"
 #include "ui/spec_completion.h"
 #include "leshper/abi.h"
+#include "runtime/builtins.h"
 #include "substrate/read_file.h"
 #include "leshtl/small_string.h"
 #include "leshtl/vector.h"
@@ -175,6 +176,40 @@ tl::unique<spec::command_spec> build_kill() {
 		b.option(spec::builder::root, {std::string_view{spelled, n + 1}}, one.description);
 	}
 	b.rest(spec::builder::root, b.value(spec::job, "JOB"));
+	return b.finish();
+}
+
+// --- leshper ----------------------------------------------------------------------
+
+// From the table the builtin runs by (#448), so nothing it has is missing here.
+tl::unique<spec::command_spec> build_leshper() {
+	spec::builder b{"leshper", "the editor's and lesh's own commands"};
+	const spec::index nothing = b.value();
+	b.rest(spec::builder::root, nothing);
+	const std::span<const runtime::leshper_command> rows = runtime::leshper_commands();
+	tl::vector<spec::index> made;
+	tl::small_string path;
+	for (const runtime::leshper_command& one : rows) {
+		spec::index parent = spec::builder::root;
+		for (std::size_t i = 0; i < made.size(); ++i) {
+			path.assign(rows[i].under);
+			if (!path.empty())
+				path.push_back(' ');
+			path.append(rows[i].name);
+			if (path == one.under)
+				parent = made[i];
+		}
+		if (is_option(one.name)) {
+			made.push_back(parent);
+			b.option(parent, {one.name}, one.description);
+			continue;
+		}
+		const spec::index node = b.subcommand(parent, one.name, one.description);
+		made.push_back(node);
+		if (!one.operand.empty())
+			b.positional(node, b.value(spec::file, one.operand));
+		b.rest(node, nothing);
+	}
 	return b.finish();
 }
 
@@ -718,6 +753,7 @@ void read_remotes(const git_repository& repository, tl::vector<tl::small_string>
 const directories_provider kDirectories;
 const files_provider kFiles;
 const spec_provider kKill{&build_kill};
+const spec_provider kLeshper{&build_leshper};
 const jobs_provider kJobs;
 const table_provider kParameters{name_domain::variable, pager_origin::variable};
 const table_provider kAliases{name_domain::alias, pager_origin::alias};
@@ -805,6 +841,7 @@ void register_core_providers(provider_registry& into) {
 	for (const std::string_view name : {"source", "."})
 		into.set_core(name, &kFiles);
 	into.set_core("kill", &kKill);
+	into.set_core("leshper", &kLeshper);
 	for (const std::string_view name : {"fg", "bg", "wait", "disown", "jobs"})
 		into.set_core(name, &kJobs);
 	for (const std::string_view name : {"unset", "export", "typeset", "local", "declare",

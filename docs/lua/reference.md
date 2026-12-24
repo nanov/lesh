@@ -861,6 +861,38 @@ reported at that descent. Every later Tab reads the
 compiled spec, allocates nothing, and calls no Lua unless the value under the
 cursor is a function. A warm Tab on the example costs about 200 to 270 ns.
 
+## `lesh.panels` — the history and directories panels
+
+| Name | Signature | Cost | Errors | Status |
+|---|---|---|---|---|
+| `history`, `directories` | `lesh.panels.history{ OPTION = value, ... }` | config, one crossing | raises for an unknown option, action or role, or a value the option does not take, and nothing applies | available |
+| `get` | `lesh.panels.get(panel, action, option) -> string`; `""` or nil for `action` reads the panel's defaults | config | raises for an unknown panel, action or option | available |
+
+Any other name raises, with did-you-mean: `lesh.panels.histroy` is `unknown panel
+'histroy' (did you mean 'history'?)`. The two panels can be configured, not
+replaced, and there is no way to add one.
+
+| Option | Values |
+|---|---|
+| `height` | a number of cells |
+| `max_height` | a number of cells, or a fraction of the screen |
+| `placement` | `"below"` or `"above"` |
+| `input` | where the query is typed: `"line"` or `"panel"` |
+| `filter` | `"global"`, `"session"` or `"directory"` |
+| `query` | what the query starts as: `"empty"`, `"line"` or `"prefix"` |
+| `row` | a preset or a [row template](#row-templates-414) |
+| `columns` | a list of `"duration"`, `"age"`, `"exit"`, `"cwd"` and `"command"`; `row` or `columns`, not both |
+| `reverse` | a boolean: the newest entry at the bottom |
+| `numbers`, `hints`, `tabs` | booleans |
+| `actions` | the options above for one action that opens the panel: `{ history_up = { height = 6 } }`. They win over the panel's own. |
+| `styles` | `{ ["panel.scale.5"] = style }`, theme roles for this panel only |
+| `chrome` | as in [Chrome](#chrome) |
+
+```lua
+lesh.panels.history{ height = 20, actions = { history_up = { height = 6, tabs = false } } }
+assert(lesh.panels.get("history", "history_up", "height") == "6")
+```
+
 ## `lesh.terminal` — shell integration
 
 | Name | Signature | Cost | Errors | Status |
@@ -1973,13 +2005,14 @@ range raises where it is passed.
 | compose | `lesh.prompt(seg, ...) -> prompt` | config; no allocation once warm | raises for an argument that is not a segment or a string, for a value used after the `set` that consumed it, and for a build continued from another coroutine | available |
 | `set` | `lesh.prompt.set(main[, continuation]) -> true` or `nil, err`; each a template string or a prompt value | config, one crossing | raises for a bad segment (unknown module, refused type) or template, and nothing applies; raises inside a prompt module, which runs within the render the set would replace; `nil, err` with no line editor | available |
 | `module` | `lesh.prompt.module(name, fn(ctx) -> string) -> constructor` | config to register; `fn` is prompt | raises for a bad name or a non-function. An error inside `fn` is reported once and the module renders empty. | available |
-| `path`, `git`, `status`, `duration`, `jobs`, `time`, `mode` | `P.path([style][, opts]) -> segment` | config | an unknown module raises at `set` | available |
+| `path`, `git`, `status`, `duration`, `jobs`, `time`, `mode` | `P.path([style][, opts]) -> segment` | config | a name that is not snake_case raises at once; one that no module has raises at `set`, with did-you-mean | available |
 | `env` | `P.env(name[, style][, opts])` | config | raises for a bad name | available |
 | `char` | `P.char([normal][, root][, style])`; `»` and `#` by default | config | raises for a text with a blank | available |
 | `literal` | `P.literal(text[, style])` | config | raises for empty text | available |
 | `text` | `P.text(text)`, or a bare string inside `P(...)` | config | raises for empty text | available |
 | `group` | `P.group(seg, ...)`: shown only when a module inside it renders | config | as compose; raises with no segments | available |
 | `space` | `P.space`, one blank (the string `" "`) | none | none | available |
+| `MAIN`, `CONTINUATION` | `P.MAIN` is 0 and `P.CONTINUATION` is 1: the prompts' numbers in the C ABI, and what `lesh.api.prompt_set` answers for the one it refused | none | none | available |
 
 `set` takes each surface in either of two forms, and they set the same prompt.
 A **template** is a string in the `prompt` builtin's language, compiled once.
@@ -2021,6 +2054,12 @@ whether it was passed to that `set` or not. Using it after that raises `prompt
 value used after P.set; build it again`. A value under construction belongs to
 its coroutine: building in another one raises until that coroutine's next
 `set`. ADR-0013 has the rules.
+
+A module may be named before it is registered: `P.weather` can stand above the
+`P.module("weather", ...)` that makes it, or above the plugin that does. The name
+is looked up by the `set` that shows it, so that is where a typo raises: `unknown
+module 'gti' (did you mean 'git'?)`. `leshper lua check` also warns about a name
+no `set` came to, at the line that used it.
 
 `opts` is `{ type = string, prefix = string, postfix = string }`: the template
 language's slots (`P.path(nil, { type = "short" })` is `{path::short}`).
@@ -2240,6 +2279,25 @@ loops.
 | `builtin_spec` | `lesh.api.builtin_spec(name, spec, usage, flags, file, line)`: the spec of a command a `lesh.lazy` line declared (#422); `flags` 1 for `help = false`, 2 for a lazy line's | config | raises for a bad name or a non-table spec | available |
 | `lazy_register` | `lesh.api.lazy_register(module, flat_keys, commands, event_ids, file, line) -> nil` or the refused command name, what `lesh.lazy` calls after checking | config | raises for a non-table list | available |
 | `config_time` | `lesh.api.config_time() -> boolean`, whether a config is loading | config | none | available |
+| `hook_event_id`, `hook_event_name` | `lesh.api.hook_event_id(name) -> id`; `lesh.api.hook_event_name(index) -> string`, 0-based | config | raises for a wrong type; `nil, "notfound"` for an unknown name or past the end | available |
+| `hook_add`, `hook_remove` | `lesh.api.hook_add(event_id, fn, file, line) -> id` or `nil, err`; `lesh.api.hook_remove(id) -> true` or `nil, "notfound"` | config | raises for a wrong type | available |
+| `action_reuse` | `lesh.api.action_reuse(file, line, label) -> name`: during a reload, the name a function bound at this line had before; nothing otherwise | config | raises for a wrong type | available |
+| `keyboard_defer` | `lesh.api.keyboard_defer(text)`: a warning printed only if the terminal turns out to have the legacy keyboard protocol | config | raises for a non-string | available |
+| `complete_provider` | `lesh.api.complete_provider(name, function_or_spec, file, line) -> generation` or `nil, err`, what `lesh.complete.provider` calls after checking | config | as `lesh.complete.provider` | available |
+| `complete_source_name` | `lesh.api.complete_source_name(index) -> string`, 0-based: the words a spec's value may name a source by | config | raises for a negative or non-number index; `nil, "notfound"` past the end | available |
+| `complete_set`, `complete_get` | `lesh.api.complete_set({ NAME = string \| boolean, ... }) -> nil` or the bad name and why; `lesh.api.complete_get(name) -> value` or `nil, "name"`. The popup's settings are dotted (`popup.row`). | config | raises for a wrong type | available |
+| `terminal_set`, `terminal_get` | the same two for `lesh.terminal` | config | as above | available |
+| `panel_set`, `panel_get` | `lesh.api.panel_set(panel, { { action, option, value }, ... }) -> nil` or the bad entry's index and why; `lesh.api.panel_get(panel, action, option) -> string` or `nil, why`. What `lesh.panels` calls. | config | raises for a wrong type | available |
+| `prompt_module_register` | `lesh.api.prompt_module_register(name, fn, file, line) -> true` or `nil, "notfound"` with no line editor | config | raises for a name that is not snake_case | available |
+| `prompt_module_name` | `lesh.api.prompt_module_name(index) -> string`, 0-based, in no order | config | raises for a negative or non-number index; `nil, "notfound"` past the end or with no line editor | available |
+| `prompt_set` | what `lesh.prompt.set` calls with its own records; not for other callers | config | raises for a malformed record | available |
+| `style_parse` | `lesh.api.style_parse(spec) -> fg, bg, attrs` or `nil, "inval"` | config | raises for a non-string | available |
+| `theme_spec_check` | `lesh.api.theme_spec_check({ [role] = spec, ... }) -> nil` or the first bad role, the byte and `"syntax"` or `"cycle"` | config | raises for a non-table | available |
+| `theme_kinds`, `theme_kinds_get` | `lesh.api.theme_kinds(kinds) -> nil` or the bad key and why; `lesh.api.theme_kinds_get() -> kinds` | config | raises for a non-table | available |
+| `color_op`, `color_get` | `lesh.api.color_op(op, a, b, amount) -> "#rrggbb"` or `nil` and the bad argument's number; `lesh.api.color_get(role)`, which is `lesh.color.get` | config | raises for an unknown `op` or a non-string role | available |
+| `chrome_check`, `chrome_get` | `lesh.api.chrome_check(text) -> nil` or the byte and why; `lesh.api.chrome_get(ui_text, own_text, component) -> chrome`, `component` 0 every panel, 1 the popup, 2 history, 3 directories | config | raises for a non-string | available |
+| `wordchars_set`, `wordchars_get` | `lesh.api.wordchars_set(chars) -> nil` or why not; `lesh.api.wordchars_get() -> string` | config | none | available |
+| `banner` | `lesh.api.banner(as_text)`: prints the banner, or with `true` returns it | as `lesh.banner` | none | available |
 
 Offsets are 0-based bytes, as in the ABI. Out-parameters become return values:
 `lesh.api.buffer_length(editor)` returns the length. A batch verb's per-entry
@@ -2269,7 +2327,8 @@ reach outside the process is counted and not done: `lesh.cmd` returns 0,
 `lesh.run` returns a successful result with no output, `lesh.job` returns
 `nil, "not started (leshper lua check)"`, and a timer gets a handle that never
 fires. No bytecode cache is written. Modules named by `lesh.lazy` are loaded
-after a clean run, so their mistakes show too. Output is one line of non-zero
+after a clean run, so their mistakes show too. A prompt module that is named and
+that nothing registered by then is a warning. Output is one line of non-zero
 counts, then one line per warning, then the error:
 
 ```

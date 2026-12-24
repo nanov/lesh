@@ -5,6 +5,7 @@
 #include "leshper/state.h"
 #include "lua/locations.h"
 #include "lua/runtime.h"
+#include "runtime/builtins.h"
 #include "runtime/executor.h"
 #include "runtime/shell_state.h"
 #include "ui/completion.h"
@@ -312,6 +313,51 @@ TEST(UiCompleteProviders, SourceOffersFiles) {
 	fixture f;
 	EXPECT_EQ(fixture::texts(f.run("source al")), (std::vector<std::string>{"alpha", "alpha.txt"}));
 	EXPECT_EQ(fixture::texts(f.run(". no")), (std::vector<std::string>{"notes.md"}));
+}
+
+// #448: what the builtin runs is what is offered, each with its words. A verb
+// added without them, or that the usage line does not name, fails here.
+TEST(UiCompleteProviders, LeshperOffersEveryVerbItHas) {
+	fixture f;
+	std::map<std::string, std::vector<std::string>> expected;
+	lesh::runtime::shell_state state;
+	lesh::tl::buffer_pool pool{1024 * 64};
+	lesh::runtime::tree_walking_executor executor{pool, state};
+	std::string_view usage;
+	for (const auto& one : lesh::runtime::kBuiltinRegistry)
+		if (one.name == "leshper")
+			usage = one.synopsis;
+	for (const auto& one : lesh::runtime::leshper_commands()) {
+		const std::string name{one.name};
+		const std::string before = "leshper " + std::string{one.under} + (one.under.empty() ? "" : " ");
+		EXPECT_FALSE(one.description.empty()) << before << name;
+		EXPECT_NE(usage.find(name), std::string_view::npos) << before << name;
+		EXPECT_EQ(fixture::description_of(f.run(before + name), name), one.description) << before << name;
+		if (name.front() == '-')
+			continue;
+		expected[before].push_back(name);
+		// The builtin knows it too: what it says is never that there is no such verb.
+		::testing::internal::CaptureStderr();
+		(void)executor.run_input(before + name);
+		EXPECT_EQ(::testing::internal::GetCapturedStderr().find("no such"), std::string::npos)
+			<< before << name;
+	}
+	for (auto& [before, names] : expected) {
+		std::sort(names.begin(), names.end());
+		EXPECT_EQ(fixture::texts(f.run(before)), names) << before;
+	}
+	EXPECT_EQ(fixture::texts(f.run("leshper ")),
+	          (std::vector<std::string>{"accept-line", "import", "lua", "reset-prompt"}));
+}
+
+TEST(UiCompleteProviders, LeshperOffersFilesOnlyWhereItTakesOne) {
+	fixture f;
+	EXPECT_EQ(fixture::texts(f.run("leshper lua check no")), (std::vector<std::string>{"notes.md"}));
+	EXPECT_EQ(fixture::texts(f.run("leshper import atuin no")), (std::vector<std::string>{"notes.md"}));
+	EXPECT_EQ(fixture::texts(f.run("leshper lua types -")), (std::vector<std::string>{"--luarc"}));
+	for (const char* line : {"leshper lua check notes.md ", "leshper lua reload ", "leshper lua types ",
+	                         "leshper accept-line ", "leshper nosuch "})
+		EXPECT_TRUE(fixture::texts(f.run(line)).empty()) << line;
 }
 
 TEST(UiCompleteProviders, KillOffersSignalsWithDescriptionsAndJobs) {

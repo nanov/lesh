@@ -140,7 +140,9 @@ void push_prelude(lua_State* L, runtime& self) {
 	push_api(L, lesh::runtime::abi_handle(self.shell()), *self.bindings(), *self.shell_callbacks(),
 	         *self.shell_timers(), *self.shell_jobs(), *self.lazy_modules());
 	lua_getfield(L, LUA_REGISTRYINDEX, "lesh.getinfo");
-	lua_call(L, 4, 1);
+	lua_pushboolean(L, self.bindings()->check() != nullptr ? 1 : 0);
+	lua_call(L, 5, 2);
+	lua_setfield(L, LUA_REGISTRYINDEX, "lesh.unregistered_modules");   // false but in a check
 	lua_pushvalue(L, -1);
 	lua_setfield(L, LUA_REGISTRYINDEX, "lesh.prelude");
 	// Loaded in the middle of a reload: its tables are the reload's too.

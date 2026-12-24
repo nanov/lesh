@@ -5142,9 +5142,9 @@ builtin_result builtin_bind(shell_state& state, char** argv) {
 // a key is bound to with `bind -x`, and it reaches the editor through the same
 // `editor_console` the four buffer variables do.
 //
-// A TABLE BY NAME, so that exposing another of the editor's actions later is a
-// row and not a new parse: each verb names the registry action the console
-// queues. v1 is exactly the two the owner asked for.
+// ONE TABLE, `kLeshperCommands` below: every verb, sub-verb and option, with what
+// runs it and the words its completion shows (#448). Dispatch reads nothing else,
+// so a verb without a row does not run, and one with a row is offered.
 //
 // `reset-prompt` QUEUES NOTHING, and that is the honest answer rather than a
 // stub: the host re-evaluates the prompt (`session::run_function` ends in
@@ -5152,26 +5152,17 @@ builtin_result builtin_bind(shell_state& state, char** argv) {
 // a `cd` inside one shows in the prompt it comes back to whether or not the
 // function asked. zsh repaints only when asked; a widget written for zsh asks,
 // and here the asking is accepted and costs nothing.
-struct leshper_verb {
-	std::string_view verb;
-	std::string_view action;   // the registry's name; empty: nothing to queue
-};
-
-constexpr leshper_verb kLeshperVerbs[] = {
-	{"accept-line", "accept_line"},
-	{"reset-prompt", ""},
-};
+const leshper_command* leshper_command_named(std::string_view under, std::string_view name) noexcept;
 
 // `leshper import SOURCE [PATH]` (#251): another tool's data merged into
 // lesh's own, idempotently. Not an editor verb - it works at any prompt, not
-// only inside a bound function - so it is dispatched before the editing check,
-// and each SOURCE is one row naming the function that reads it: a second
-// source is a row and a function, never a new parse.
+// only inside a bound function.
 builtin_result operational_failure() {
 	return {1, control_flow::normal, 1, failure_kind::operational};
 }
 
-builtin_result import_zoxide(shell_state& state, const char* path) {
+builtin_result import_zoxide(shell_state& state, char** operands) {
+	const char* const path = operands[0];
 	directory_console* const directories = state.directories();
 	if (directories == nullptr) {
 		report("leshper: import zoxide: no directory store in this shell");
@@ -5193,7 +5184,8 @@ builtin_result import_zoxide(shell_state& state, const char* path) {
 // success, the one the ticket asks for; the path defaults the way atuin's own
 // does, read from the shell's variables so `ATUIN_DB_PATH=... leshper import
 // atuin` means what it says.
-builtin_result import_atuin(shell_state& state, const char* operand) {
+builtin_result import_atuin(shell_state& state, char** operands) {
+	const char* const operand = operands[0];
 	tl::small_string path;
 	if (operand != nullptr) {
 		path = operand;
@@ -5225,17 +5217,6 @@ builtin_result import_atuin(shell_state& state, const char* operand) {
 	return {0};
 }
 
-struct leshper_import_source {
-	std::string_view source;
-	// The operand after SOURCE, or null.
-	builtin_result (*run)(shell_state&, const char* path);
-};
-
-constexpr leshper_import_source kLeshperImports[] = {
-	{"atuin", &import_atuin},
-	{"zoxide", &import_zoxide},
-};
-
 builtin_result leshper_import(shell_state& state, char** operands) {
 	if (operands[0] == nullptr) {
 		report("leshper: import: missing source (atuin or zoxide)");
@@ -5245,12 +5226,9 @@ builtin_result leshper_import(shell_state& state, char** operands) {
 		report("leshper: import: too many operands");
 		return {2};
 	}
-	const std::string_view source{operands[0]};
-	for (const leshper_import_source& row : kLeshperImports)
-		if (row.source == source)
-			return row.run(state, operands[1]);
-	report("leshper: import: %.*s: no such source", static_cast<int>(source.size()),
-	       source.data());
+	if (const leshper_command* const source = leshper_command_named("import", operands[0]))
+		return source->run(state, operands + 1);
+	report("leshper: import: %s: no such source", operands[0]);
 	return {2};
 }
 
@@ -5258,7 +5236,7 @@ builtin_result leshper_import(shell_state& state, char** operands) {
 // state. Interactive only - a script has no session config - and quiet on
 // success; a warning or the error went to stderr as the file ran.
 builtin_result leshper_lua_reload(shell_state& state, char** operands) {
-	if (operands[1] != nullptr) {
+	if (operands[0] != nullptr) {
 		report("leshper: lua reload: too many operands");
 		return {2};
 	}
@@ -5277,13 +5255,13 @@ builtin_result leshper_lua_reload(shell_state& state, char** operands) {
 // language server reads. In a script too, as a check runs in one.
 builtin_result leshper_lua_types(shell_state& state, char** operands) {
 	bool luarc = false;
-	for (char** at = operands + 1; *at != nullptr; ++at) {
-		if (std::string_view{*at} != "--luarc") {
+	for (char** at = operands; *at != nullptr; ++at) {
+		if (leshper_command_named("lua types", *at) == nullptr) {
 			report("leshper: lua types: %s: %s", *at,
 			       (*at)[0] == '-' ? "no such option" : "too many operands");
 			return {2};
 		}
-		luarc = true;
+		luarc = true;  // the one option there is
 	}
 	lua_console* const lua = state.lua();
 	if (lua == nullptr) {
@@ -5304,20 +5282,8 @@ builtin_result leshper_lua_types(shell_state& state, char** operands) {
 // `leshper lua check [FILE]` (#277). Not an editor verb either: a check builds
 // its own scratch world and applies nothing, so it runs in a script too. The
 // report goes to standard output; the status is the check's.
-builtin_result leshper_lua(shell_state& state, char** operands) {
-	if (operands[0] == nullptr) {
-		report("leshper: lua: missing verb (check, reload or types)");
-		return {2};
-	}
-	if (std::string_view{operands[0]} == "reload")
-		return leshper_lua_reload(state, operands);
-	if (std::string_view{operands[0]} == "types")
-		return leshper_lua_types(state, operands);
-	if (std::string_view{operands[0]} != "check") {
-		report("leshper: lua: %s: no such verb", operands[0]);
-		return {2};
-	}
-	if (operands[1] != nullptr && operands[2] != nullptr) {
+builtin_result leshper_lua_check(shell_state& state, char** operands) {
+	if (operands[0] != nullptr && operands[1] != nullptr) {
 		report("leshper: lua check: too many operands");
 		return {2};
 	}
@@ -5328,9 +5294,42 @@ builtin_result leshper_lua(shell_state& state, char** operands) {
 	}
 	tl::small_string out;
 	const int status =
-		lua->check(operands[1] != nullptr ? std::string_view{operands[1]} : std::string_view{}, out);
+		lua->check(operands[0] != nullptr ? std::string_view{operands[0]} : std::string_view{}, out);
 	std::fwrite(out.data(), 1, out.size(), stdout);
 	return {status};
+}
+
+builtin_result leshper_lua(shell_state& state, char** operands) {
+	if (operands[0] == nullptr) {
+		report("leshper: lua: missing verb (check, reload or types)");
+		return {2};
+	}
+	if (const leshper_command* const verb = leshper_command_named("lua", operands[0]))
+		return verb->run(state, operands + 1);
+	report("leshper: lua: %s: no such verb", operands[0]);
+	return {2};
+}
+
+// A row stands after the one it is under. One without `run` is an editor's verb,
+// or an option its command reads.
+constexpr leshper_command kLeshperCommands[] = {
+	{"", "accept-line", "run the line when the bound function ends", "", nullptr, "accept_line"},
+	{"", "reset-prompt", "draw the prompt again when the bound function ends"},
+	{"", "import", "take over another tool's data", "", &leshper_import},
+	{"import", "atuin", "atuin's history", "PATH", &import_atuin},
+	{"import", "zoxide", "zoxide's directories", "PATH", &import_zoxide},
+	{"", "lua", "the Lua configuration", "", &leshper_lua},
+	{"lua", "check", "look for mistakes in a config without applying it", "FILE", &leshper_lua_check},
+	{"lua", "reload", "run this session's config again", "", &leshper_lua_reload},
+	{"lua", "types", "write the type definitions a Lua language server reads", "", &leshper_lua_types},
+	{"lua types", "--luarc", "also write .luarc.json beside init.lua"},
+};
+
+const leshper_command* leshper_command_named(std::string_view under, std::string_view name) noexcept {
+	for (const leshper_command& row : kLeshperCommands)
+		if (row.under == under && row.name == name)
+			return &row;
+	return nullptr;
 }
 
 // No options beyond `--`: a zero-row spec, `help`'s shape, so `leshper -x` is
@@ -5350,19 +5349,14 @@ builtin_result builtin_leshper(shell_state& state, char** argv) {
 		report("leshper: missing verb (accept-line, reset-prompt, import or lua)");
 		return {2};
 	}
-	if (std::string_view{at[0]} == "import")
-		return leshper_import(state, at + 1);
-	if (std::string_view{at[0]} == "lua")
-		return leshper_lua(state, at + 1);
+	const std::string_view verb{at[0]};
+	const leshper_command* const found = leshper_command_named("", verb);
+	if (found != nullptr && found->run != nullptr)
+		return found->run(state, at + 1);
 	if (at[1] != nullptr) {
 		report("leshper: too many operands");
 		return {2};
 	}
-	const std::string_view verb{at[0]};
-	const leshper_verb* found = nullptr;
-	for (const leshper_verb& row : kLeshperVerbs)
-		if (row.verb == verb)
-			found = &row;
 	if (found == nullptr) {
 		report("leshper: %.*s: no such verb", static_cast<int>(verb.size()), verb.data());
 		return {2};
@@ -6377,6 +6371,8 @@ builtin_result builtin_help(shell_state& state, char** argv) {
 }
 
 } // namespace
+
+std::span<const leshper_command> leshper_commands() noexcept { return kLeshperCommands; }
 
 // The one seam between the shell's `bind` and leshper's keymap registry.
 //

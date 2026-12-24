@@ -616,7 +616,7 @@ std::string_view git_option_table() noexcept {
 +save|the old form of push
 @-
 =reset
-@REF+FILE
+@REF+FILE FILE
 --soft|move the branch only
 --mixed|and reset the index (the default)
 --hard|and the working tree: changes are lost

@@ -390,6 +390,25 @@ TEST_F(UiLuaCheck, ALazyModuleIsLoadedSoItsErrorsShow) {
 	EXPECT_NE(out.find("later.lua:1: unknown option 'noclober'"), std::string::npos) << out;
 }
 
+// #449: a prompt module nothing registers, named and never shown. One that a
+// plugin registers, or that stands below its first use, is none.
+TEST_F(UiLuaCheck, APromptModuleNobodyRegistersIsNamed) {
+	std::filesystem::create_directories(dir.file("config/lesh/lua"));
+	std::ofstream{dir.file("config/lesh/lua/plugin.lua")}
+		<< "lesh.prompt.module('from_plugin', function() end)";
+	init("local P = lesh.prompt\n"
+	     "local a, b, c = P.from_plugin(), P.below(), P.path()\n"
+	     "P.module('below', function() end)\n"
+	     "lesh.lazy{ module = 'plugin', keys = { 'ctrl+g' } }");
+	EXPECT_EQ(check(), 0) << out;
+	init("local P = lesh.prompt\n"
+	     "local later = function() P.set(P(P.never_run())) end\n"
+	     "local seg = P.gti()");
+	EXPECT_EQ(check(), 1) << out;
+	EXPECT_NE(out.find("\ninit.lua:3: unknown prompt module 'gti' (did you mean 'git'?)\n"),
+	          std::string::npos) << out;
+}
+
 // #316: what the rc file added to the live editor - a `bind -x` action, a
 // `bind -N` keymap - is there when init.lua runs, so a check sees it too.
 TEST_F(UiLuaCheck, TheLiveEditorsActionsAndKeymapsAreInTheScratchWorld) {

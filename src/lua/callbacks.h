@@ -65,6 +65,8 @@ struct prompt_abi {
 	decltype(&lesh_prompt_save_module) save_module = nullptr;
 	decltype(&lesh_prompt_restore) restore = nullptr;
 	decltype(&lesh_prompt_discard) discard = nullptr;
+	// For a did-you-mean (#449). Null: none is given.
+	decltype(&lesh_prompt_module_name) module_name = nullptr;
 };
 
 class callbacks {

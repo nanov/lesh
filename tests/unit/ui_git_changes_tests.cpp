@@ -300,6 +300,76 @@ TEST_F(UiGitChanges, EachSubcommandGetsWhatItTakes) {
 	EXPECT_EQ(std::count(restored.begin(), restored.end(), "noted"), 0);
 }
 
+TEST_F(UiGitChanges, ResetOffersWhatIsStaged) {
+	f.change_everything();
+	ASSERT_EQ(f.git("branch topic"), 0);
+	// The first word may be a commit, and git takes a file that is gone only
+	// behind a `--` or another word.
+	EXPECT_EQ(f.offered("git reset "), (strings{"added", "both", "main", "staged", "topic"}));
+	const strings staged{"added", "both", "removed", "staged"};
+	EXPECT_EQ(f.offered("git reset -- "), staged);
+	EXPECT_EQ(f.offered("git reset HEAD "), staged);
+	EXPECT_EQ(f.offered("git reset HEAD -- "), staged);
+	EXPECT_EQ(f.offered("git reset -q @ "), staged);
+	EXPECT_EQ(f.offered("git reset both "), (strings{"added", "removed", "staged"}));
+	EXPECT_EQ(f.offered("git reset HEAD re"), (strings{"removed"}));
+	EXPECT_EQ(f.offered("git reset -p "), (strings{"added", "both", "main", "staged", "topic"}));
+	auto told = f.told("git reset HEAD ");
+	EXPECT_EQ(told["added"], "new");
+	EXPECT_EQ(told["both"], "modified");
+	EXPECT_EQ(told["removed"], "deleted");
+	EXPECT_EQ(f.told("git reset ")["topic"], "branch");
+
+	for (const char* mode : {"--hard", "--soft", "--mixed", "--merge", "--keep"}) {
+		EXPECT_EQ(f.offered("git reset " + std::string{mode} + " "), (strings{"main", "topic"})) << mode;
+		EXPECT_EQ(f.offered("git reset " + std::string{mode} + " HEAD "), strings{}) << mode;
+	}
+	// What differs from another commit nobody asked: the ordinary files.
+	const strings any = f.offered("git reset topic ");
+	for (const char* name : {"added", "main"})
+		EXPECT_EQ(std::count(any.begin(), any.end(), name), 0) << name;
+
+	f.cd(f.repo + "/sub");
+	EXPECT_EQ(f.offered("git reset HEAD "), (strings{"../added", "../both", "../removed", "../staged"}));
+}
+
+TEST_F(UiGitChanges, ResetWithFilesThatAreNotWhereTheIndexHasThem) {
+	f.change_everything();
+	// Renamed: one deleted and one new. Staged and then removed: gone too.
+	ASSERT_EQ(f.git("mv kept named"), 0);
+	std::filesystem::remove(f.repo + "/staged");
+	// Out of the index only, alone and with its directory: still files.
+	ASSERT_EQ(f.git("rm -q --cached modified sub/inner"), 0);
+	EXPECT_EQ(f.offered("git reset "), (strings{"added", "both", "main", "modified", "named", "sub/inner"}));
+	EXPECT_EQ(f.offered("git reset -- "), (strings{"added", "both", "kept", "modified", "named", "removed",
+	                                               "staged", "sub/inner"}));
+	// Each of them is one git takes.
+	ASSERT_EQ(f.git("reset added both modified named sub/inner"), 0);
+	ASSERT_EQ(f.git("reset -- kept removed staged"), 0);
+	f.providers.command_boundary();
+	EXPECT_EQ(f.offered("git reset -- "), strings{});
+}
+
+TEST_F(UiGitChanges, BeforeTheFirstCommitThereIsNothingToPutBackTo) {
+	ASSERT_EQ(f.git("init -q"), 0);
+	for (const char* name : {"two words", "-dash", "plain"})
+		f.put(name, "x\n");
+	ASSERT_EQ(f.git("add -- plain 'two words' -dash"), 0);
+	strings expected{"./-dash", "plain", "two\\ words"};
+	strings got = f.offered("git reset ");
+	std::sort(got.begin(), got.end());
+	EXPECT_EQ(got, expected);
+	EXPECT_EQ(f.offered("git reset HEAD "), strings{});
+	EXPECT_EQ(f.offered("git restore --staged "), strings{});
+	EXPECT_EQ(f.offered("git stash push -- "), strings{});
+	ASSERT_EQ(f.git("reset 'two words'"), 0);
+	ASSERT_EQ(f.git("commit -qm one"), 0);
+	ASSERT_EQ(f.git("add 'two words'"), 0);
+	f.providers.command_boundary();
+	EXPECT_EQ(f.offered("git reset HEAD "), (strings{"two\\ words"}));
+	EXPECT_EQ(f.offered("git restore --staged "), (strings{".", "two\\ words"}));
+}
+
 TEST_F(UiGitChanges, PathsAreFromWhereTheShellStands) {
 	f.change_everything();
 	f.cd(f.repo + "/sub");
@@ -355,6 +425,7 @@ TEST_F(UiGitChanges, AConflictIsForAddAndNotForCommit) {
 	EXPECT_EQ(f.offered("git restore "), strings{}) << "git refuses it";
 	EXPECT_EQ(f.offered("git restore --ours "), (strings{".", "f"}));
 	EXPECT_EQ(f.offered("git commit -- "), strings{});
+	EXPECT_EQ(f.told("git reset HEAD ")["f"], "conflict");
 }
 
 TEST_F(UiGitChanges, WorktreesSubmodulesAndNoWorkingTree) {
@@ -377,6 +448,9 @@ TEST_F(UiGitChanges, WorktreesSubmodulesAndNoWorkingTree) {
 	f.providers.command_boundary();
 	EXPECT_EQ(f.told("git add ")["inner"], "new commits");
 	EXPECT_EQ(f.offered("git restore "), strings{});
+	ASSERT_EQ(f.git_in(outer, "add inner"), 0);
+	f.providers.command_boundary();
+	EXPECT_EQ(f.told("git reset HEAD ")["inner"], "new commits");
 
 	// The ordinary files, and at once the second time.
 	ASSERT_EQ(f.git_in(f.scratch.dir(), "init -q --bare bare"), 0);
@@ -425,13 +499,18 @@ TEST_F(UiGitChanges, ItIsAskedWhenTheWordBeginsAndNotPerKey) {
 	EXPECT_EQ(f.texts(f.ask("ga mo")), (strings{"modified"}));
 	EXPECT_EQ(f.runs.size(), 2u);
 
-	for (const char* other : {"echo ", "git log ", "git commit ", "git commit -m ", "git diff ", "git "})
+	for (const char* other : {"echo ", "git log ", "git commit ", "git commit -m ", "git reset --hard ",
+	                          "git reset --soft HEAD ", "git diff ", "git "})
 		f.completer.word_begins(other, std::string_view{other}.size());
 	f.idle();
 	EXPECT_EQ(f.runs.size(), 2u);
 	f.completer.word_begins("git checkout -- ", 16);
 	f.idle();
 	EXPECT_EQ(f.runs.size(), 2u) << "the answer is still good";
+	f.providers.command_boundary();
+	f.completer.word_begins("git reset ", 10);
+	f.idle();
+	EXPECT_EQ(f.runs.size(), 4u);
 }
 
 TEST_F(UiGitChanges, AnAnswerEndsWithACommandACdOrItsAge) {

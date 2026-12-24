@@ -190,6 +190,10 @@ int32_t lesh_prompt_module_register_with(lesh_registry* registry,
 /* True (1) when a module of that name is registered, built-in ones included. */
 int32_t lesh_prompt_module_exists(lesh_registry* registry, const char* name, int32_t* out);
 
+/* The `index`th module's name, in no order; LESH_ERR_NOTFOUND past the last. */
+int32_t lesh_prompt_module_name(lesh_registry* registry, size_t index, char* out, size_t capacity,
+                                size_t* length_out);
+
 /* ---- Inside a module call ---- */
 
 /* Appends bytes to the prompt. They are BYTES, not a string: no NUL is looked
