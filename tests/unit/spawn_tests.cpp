@@ -13,6 +13,7 @@
 #include "syntax/parser.h"
 
 #include "interactive_signal_guard.h"
+#include "signal_before_the_wait.h"
 #include "pipeline_status_script.h"
 #include "temp_path.h"
 
@@ -78,6 +79,121 @@ int lowest_free_fd() {
 }
 
 } // namespace
+
+#ifndef NDEBUG
+// A CAUGHT SIGNAL JUST BEFORE A WAIT OF THE SHELL'S OWN (#472): raised after the
+// last look at the flags. Nothing else would end the first of these.
+TEST_F(ExecutorSpawnLane, ASignalJustBeforeAWaitOfTheShellEndsIt) {
+	const lesh::testing::interactive_disposition_guard guard;  // TERM ends a sleep
+	const lesh::testing::saved_disposition saved{SIGHUP};
+	saved.default_action();
+	shell_state fresh;
+	const std::string out = scratch.file("out");
+	const std::string fifo = scratch.file("fifo");
+	ASSERT_EQ(::mkfifo(fifo.c_str(), 0600), 0);
+	const auto run = [&](emulation shell, const std::string& src) {
+		fresh.install_emulation({shell, true});
+		const lesh::testing::signal_before_the_wait sent{SIGHUP, fifo};
+		tree_walking_executor ex{pool, fresh};
+		(void)ex.run_input("{ trap 'echo T' HUP; " + src + "; } >" + out + " 2>&1; trap - HUP");
+		EXPECT_TRUE(sent.raised()) << src;
+		std::ifstream in{out};
+		std::string text{std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}};
+		// Where it happened is not what is asked here.
+		if (const size_t at = text.find("lesh:"); at != std::string::npos)
+			text.erase(at, text.find(fifo) - at);
+		return text;
+	};
+	EXPECT_EQ(run(emulation::zsh, "sleep 100 & wait $!; echo st=$?; kill $!; wait"), "T\nst=129\n");
+	int held[2];
+	ASSERT_EQ(::pipe(held), 0);
+	(void)::fcntl(held[1], F_SETFD, FD_CLOEXEC);
+	EXPECT_EQ(run(emulation::zsh, "/bin/cat <&" + std::to_string(held[0]) +
+	                                  " | sleep 100 & wait $!; echo st=$?; kill $!"),
+	          "T\nst=129\n");
+	::close(held[0]);
+	::close(held[1]);
+	// A redirection that waits for a fifo's writer, as each shell has it.
+	EXPECT_EQ(run(emulation::zsh, "{ echo in; } <" + fifo + "; echo st=$?"), "T\nst=1\n");
+	EXPECT_EQ(run(emulation::bash, "{ echo in; } <" + fifo + "; echo st=$?"), "T\nin\nst=0\n");
+	EXPECT_EQ(run(emulation::sh, "{ echo in; } <" + fifo + "; echo st=$?"),
+	          fifo + ": Interrupted system call\nT\nst=2\n");
+	EXPECT_EQ(run(emulation::zsh, "/bin/cat <" + fifo + "; echo st=$?"), "T\nst=129\n");
+	// Any other file is opened all the same.
+	EXPECT_EQ(run(emulation::zsh, "echo x >" + scratch.file("plain") + "; echo st=$?"), "T\nst=0\n");
+}
+
+// A TRAP DURING `read` AND `select` RUNS AT ONCE (#472), measured in zsh 5.9,
+// bash 5.3 and dash. The input holds `ab`, the signal comes at the wait for the
+// third byte, and the trap writes the rest itself: a trap that waited for the
+// line would wait for ever.
+TEST_F(ExecutorSpawnLane, ATrapRunsDuringAReadThatGoesOn) {
+	const lesh::testing::saved_disposition saved{SIGUSR1};
+	saved.default_action();
+	const std::string out = scratch.file("out");
+	struct one {
+		emulation shell;
+		std::string trap;
+		std::string line;
+		const char* expected;
+		int at = 3;
+	};
+	const auto run = [&](const one& c) {
+		int ends[2];
+		EXPECT_EQ(::pipe(ends), 0);
+		EXPECT_EQ(::write(ends[1], "ab", 2), 2);
+		shell_state fresh;
+		fresh.install_emulation({c.shell, true});
+		const lesh::testing::signal_before_the_wait sent{SIGUSR1, {}, c.at};
+		tree_walking_executor ex{pool, fresh};
+		(void)ex.run_input("{ x=old; trap '" + c.trap + "' USR1; { " + c.line + "; } <&" +
+		                   std::to_string(ends[0]) + " 7>&" + std::to_string(ends[1]) + "; } >" + out +
+		                   " 2>&1; trap - USR1");
+		EXPECT_TRUE(sent.raised()) << c.line;
+		::close(ends[0]);
+		::close(ends[1]);
+		std::ifstream in{out};
+		return std::string{std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}};
+	};
+	const std::string rest = "echo \"T$?[$x]\"; echo cd >&7";
+	const std::string say = "; echo \"s=$? [$x]\"";
+	const std::string in_f = "f() { read x" + say + "; }; f" + say;
+	const std::string in_loop = "for i in 1 2; do read x" + say + "; done" + say;
+	for (const one& c : std::initializer_list<one>{
+		     // What was read is kept, and `$?` is the last command's before and after.
+		     {emulation::zsh, rest, "false; read x" + say, "T1[old]\ns=0 [abcd]\n"},
+		     {emulation::bash, rest, "false; read x" + say, "T1[old]\ns=0 [abcd]\n"},
+		     {emulation::sh, rest, "false; read x" + say, "T1[ab]\ns=1 [ab]\n"},
+		     {emulation::zsh, rest, "read -u0 -k3 x" + say, "T0[old]\ns=0 [abc]\n"},
+		     {emulation::zsh, "echo cd: >&7", "read -d : x" + say, "s=0 [abcd]\n"},
+		     {emulation::zsh, "IFS=b; echo \"c d\" >&7", "read x y" + say, "s=0 [abc]\n"},
+		     // The trap's own `read` takes the next line, and the first goes on.
+		     {emulation::zsh, "echo cd >&7; read y; echo \"y=$y\"; echo ef >&7", "read x" + say,
+		      "y=cd\ns=0 [abef]\n"},
+		     // Only zsh gives a `read -t` up before its first byte.
+		     {emulation::zsh, "echo T", "read -t 100 x" + say, "T\ns=1 [old]\n", 1},
+		     {emulation::bash, "echo T", "read -t 100 -d b x" + say, "T\ns=0 [a]\n", 1},
+		     // What the body does to the command around it.
+		     {emulation::zsh, "return 6", in_f, "s=1 [ab]\n"},
+		     {emulation::bash, "return 6", in_f, "s=6 [old]\n"},
+		     {emulation::sh, "return 6", in_f, "s=6 [ab]\n"},
+		     {emulation::zsh, "break", in_loop, "s=1 [ab]\n"},
+		     {emulation::bash, "echo cd >&7; break", in_loop, "s=0 [abcd]\n"},
+		     {emulation::zsh, "echo T; exit 5", "read x" + say, "T\n"},
+		     {emulation::zsh, "echo 1 >&7",
+		      "select w in aa bb; do echo \"[$REPLY]\"; break; done 2>/dev/null; echo \"s=$?\"",
+		      "[ab1]\ns=0\n"},
+		     {emulation::zsh, "break",
+		      "select w in aa bb; do echo no; done 2>/dev/null; echo \"s=$?\"", "s=0\n"}})
+		EXPECT_EQ(run(c), c.expected) << static_cast<int>(c.shell) << " " << c.trap << " | " << c.line;
+}
+
+// `while return 5` in a function, which a trap's `return` meets too.
+TEST_F(ExecutorSpawnLane, AReturnInALoopsConditionIsTheFunctions) {
+	(void)spawned("f() { while return 5; do :; done; }; f; s=$?");
+	EXPECT_EQ(value_of("s"), "5");
+}
+#endif
 
 TEST_F(ExecutorSpawnLane, PlainExternalSpawns) {
 	EXPECT_EQ(spawned("/usr/bin/true"), 1u);

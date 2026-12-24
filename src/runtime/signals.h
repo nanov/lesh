@@ -3,11 +3,15 @@
 #include "leshtl/string.h"
 #include "leshtl/vector.h"
 
+#include <cerrno>
 #include <csignal>
+#include <cstddef>
 #include <cstdint>
+#include <fcntl.h>
 #include <string_view>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <unistd.h>
 
 namespace lesh::runtime {
 
@@ -183,6 +187,12 @@ public:
 	// took any other route would be a second timing to get wrong. This one is
 	// indistinguishable from a real arrival by the time run_pending_traps sees it.
 	void note_pending(int signo);
+	// A signal taken at a command boundary that cannot be dealt with there - in a
+	// layer, or inside its own trap. Pending again, but no longer fresh: it was
+	// there before the next command, whose waits it does not end.
+	void defer_pending(int signo);
+	// `pending`, for one that arrived since the last command boundary.
+	[[nodiscard]] bool fresh(int signo) const;
 
 	// Drops `signo`'s pending flag without acting on it (#259). One caller: a
 	// Ctrl-C the line editor answered itself - by interrupting the program a
@@ -451,18 +461,127 @@ extern volatile sig_atomic_t g_pipe_caught;
 // still pending when a trap action runs `cat` is not that `cat`'s.
 extern volatile sig_atomic_t g_utility_ended;
 [[nodiscard]] inline bool utility_ended() noexcept { return g_utility_ended != 0; }
+// Whether `signo` is one of the four.
+[[nodiscard]] bool ends_a_utility(int signo) noexcept;
+
+// A WAIT THAT A CAUGHT SIGNAL ENDS WHEREVER IT LANDS (#472). A signal between
+// the last look at the flags and the entry into a blocking call has already run
+// its handler, and there is nothing left to interrupt the call. So the handler
+// takes away what the call is about to wait for:
+//
+//   - a DESCRIPTOR, to read or to poll: /dev/null is put in its place, which
+//     is at its end at once. The destructor puts the descriptor back;
+//   - a PATH, to open: it becomes the empty string, and the open fails at once.
+//     Nothing on the disk or at the other end of a fifo notices.
+//
+// So: make one, look at the flags, make the call. A signal before the look is
+// seen by it, and one after it ends the call. `cut()` says that it happened: what
+// the call answered then means nothing, unless it is a byte or a descriptor.
+//
+// It covers a signal the shell records (signal_state::install), and no other.
+// Nested, the inner frame's goes first: they are frames of one stack.
+//
+// A few stores, and one load when nothing is caught. The one thing it needs is
+// a free descriptor when the signal comes; in a shell with none left the wait
+// ends as it did before, only if the signal found it waiting.
+extern uint64_t g_caught;  // bit `signo` - 1 where the kernel has a recording handler
+
+class interruptible_wait {
+public:
+	interruptible_wait() noexcept = default;
+	explicit interruptible_wait(int fd) noexcept {
+		if (g_caught != 0 && fd >= 0)
+			arm(fd, nullptr);
+	}
+	explicit interruptible_wait(char* path) noexcept {
+		if (g_caught != 0)
+			arm(-1, path);
+	}
+	~interruptible_wait() { finish(); }
+	interruptible_wait(const interruptible_wait&) = delete;
+	interruptible_wait& operator=(const interruptible_wait&) = delete;
+
+	[[nodiscard]] bool cut() const noexcept { return _cut != 0; }
+	// Puts back what the handler took. The destructor's work, once.
+	void finish() noexcept {
+		if (_armed)
+			disarm();
+	}
+
+private:
+	friend class utility_window;
+	friend void cut_waits(bool ends_utility) noexcept;
+
+	void arm(int fd, char* path) noexcept;
+	void disarm() noexcept;
+	void take_away() noexcept;
+
+	interruptible_wait* _outer;
+	char* _path;
+	int _fd;
+	volatile int _saved = -1;
+	volatile int _flags = 0;
+	volatile int _cut = 0;
+	char _first;
+	bool _armed = false;
+	// utility_window's: standard output, for the length of the builtin.
+	bool _window = false;
+};
+
+#ifndef NDEBUG
+// Tests only: called between the look and the call, where a signal used to be
+// lost.
+extern void (*g_before_blocking)();
+#endif
+
+inline void before_blocking() noexcept {
+#ifndef NDEBUG
+	if (g_before_blocking != nullptr)
+		g_before_blocking();
+#endif
+}
+
+// `read(2)`, ended by EINTR when `stop()` says so or a recorded signal comes,
+// even before the read has begun.
+template <class Stop>
+[[nodiscard]] ssize_t read_unless(int fd, void* into, std::size_t size, Stop stop) noexcept {
+	interruptible_wait wait{fd};
+	if (stop()) {
+		errno = EINTR;
+		return -1;
+	}
+	before_blocking();
+	const ssize_t got = ::read(fd, into, size);
+	if (got > 0 || !wait.cut())
+		return got;
+	wait.finish();
+	errno = EINTR;
+	return -1;
+}
+
+// `open(2)`, the same. `path` is written to by the handler, and is whole again
+// afterwards.
+template <class Stop>
+[[nodiscard]] int open_unless(char* path, int flags, mode_t mode, Stop stop) noexcept {
+	interruptible_wait wait{path};
+	if (stop()) {
+		errno = EINTR;
+		return -1;
+	}
+	before_blocking();
+	const int fd = ::open(path, flags, mode);
+	if (fd < 0 && wait.cut())
+		errno = EINTR;
+	return fd;
+}
 
 // The window `run_extension` holds around such a builtin. Nothing but one load
 // when none of the four is caught. Otherwise, for its length:
 //
-//   - their handlers lose SA_RESTART, so a blocked read, open or write returns;
-//   - when standard output is a pipe or a socket, the handler puts a descriptor
-//     that cannot be written in its place. stdio goes on after a partial write,
-//     and would block again for the rest; now that write fails.
-//
-// What is not covered: a signal that lands between a builtin's last look at
-// `utility_ended` and its entry into a blocking read is seen when the read
-// returns, or by the next signal.
+//   - their handlers lose SA_RESTART, so a blocked call returns;
+//   - standard output, unless it is a file, is an interruptible_wait of its
+//     own. stdio goes on after a partial write, and would block again for the
+//     rest; now that write fails.
 class utility_window {
 public:
 	utility_window() noexcept;
@@ -476,11 +595,10 @@ private:
 	static constexpr int kSignals = 4;
 	struct sigaction _was[kSignals];  // only where `_changed` has the bit
 	unsigned _changed = 0;
-	int _stdout = -1;
 	bool _open = true;
 	sig_atomic_t _outer_open;
 	sig_atomic_t _outer_ended;
-	sig_atomic_t _outer_dead;
+	interruptible_wait _stdout;
 };
 
 // A COMMAND SPAWNED FROM A LAYER HAS THIS SHELL AS ITS PARENT (#434), where a

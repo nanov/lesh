@@ -13,6 +13,7 @@
 #include "substrate/char_utils.h"
 #include "substrate/grapheme.h"
 #include "substrate/numeric.h"
+#include "leshtl/clock.h"
 #include "leshtl/decimal.h"
 #include "leshtl/nul_terminated.h"
 
@@ -2797,36 +2798,94 @@ builtin_result builtin_kill(shell_state& state, char** argv) {
 // WHAT IT IS NOT is an error path. EOF and EBADF from a closed fd are decided
 // exactly where they always were, by the read.
 //
-// A KEYBOARD INTERRUPT ENDS IT (#242), as it ends `read` in zsh and bash: the
-// line is abandoned, nothing is assigned, and the command boundary after it
-// answers the interrupt. Asked in the three places one can arrive: before the
-// read; after the wait, which an interactive host on a fiber ends early for this
-// interrupt and for nothing else, so the await still answers nothing; and after
-// an EINTR, because an interactive host's SIGINT handler carries no SA_RESTART
-// and inline the read itself is what the signal ends. With an INT trap, or in a
-// shell that is not interactive, the interrupt does not end the command, and
-// the read goes on as before.
-enum class byte_read { byte, end, interrupted };
+// A SIGNAL IS ANSWERED IN THE WAIT, wherever it lands (#242, #472):
+//
+//   - a keyboard interrupt that abandons the command ends `read`: nothing is
+//     assigned, and the command boundary after it answers the interrupt. In a
+//     `$( )` or `( )` the shell runs in itself a SIGINT always does: the forked
+//     body would have died of it;
+//   - a trap runs AT ONCE and the wait goes on, with what was read so far kept,
+//     as in zsh and bash. bash keeps SIGCHLD's for afterwards;
+//   - in the sh preset a trapped signal ends `read` with status 1 and what was
+//     read assigned, and the trap runs after it, as in dash.
+//
+// Any other - ignored by a trap being run, a layer's shell's - waits for the
+// boundary, and is no longer fresh once it has been looked at.
+//
+// Nothing of this is asked when no handler is installed and nothing is pending:
+// then a byte costs the host's wait and the read.
+enum class wait_answer { none, interrupted, trapped, run };
 
-byte_read read_byte(shell_state& state, int fd, char& c) {
-	cooperation& host = state.cooperation();
-	const auto interrupted = [&state] {
-		return hung_up() ||
-		       (state.signals().pending(SIGINT) && state.signals().interrupts_command(SIGINT));
-	};
+wait_answer answer_to_signals(const shell_state& state) {
+	const signal_state& signals = state.signals();
+	if (hung_up())
+		return wait_answer::interrupted;
+	if (!signals.any_pending()) [[likely]]
+		return wait_answer::none;
+	const bool layered = state.layer_depth() != 0;
+	if (signals.pending(SIGINT) && signals.interrupts_command(SIGINT))
+		return wait_answer::interrupted;
+	if (layered)
+		return signals.fresh(SIGINT) ? wait_answer::interrupted : wait_answer::none;
+	const emulation shell = state.current_emulation().shell;
+	for (int s = 1; s < kMaxSignal; ++s)
+		if (signals.fresh(s) && signals.disposition_of(s) == disposition::handler &&
+		    !(s == SIGCHLD && shell == emulation::bash))
+			return shell == emulation::sh ? wait_answer::trapped : wait_answer::run;
+	return wait_answer::none;
+}
+
+void guard_the_echo() noexcept;
+
+// What the wait makes of the signals that are there; `byte` when it goes on.
+byte_read answer_signals(shell_state& state, wait_answer answer) {
+	switch (answer) {
+		case wait_answer::none: return byte_read::byte;
+		case wait_answer::interrupted: return byte_read::interrupted;
+		case wait_answer::trapped: return byte_read::trapped;
+		case wait_answer::run: break;
+	}
+	const shell_state::trap_in_wait after = state.run_traps_in_wait();
+	guard_the_echo();
+	return after == shell_state::trap_in_wait::goes_on ? byte_read::byte
+	       : after == shell_state::trap_in_wait::ends  ? byte_read::trapped
+	                                                   : byte_read::left;
+}
+
+[[gnu::noinline]] byte_read read_byte_answering(shell_state& state, int fd, char& c) {
 	for (;;) {
-		if (interrupted())
-			return byte_read::interrupted;
-		host.await_readable(fd);
-		if (interrupted())
-			return byte_read::interrupted;
+		if (const byte_read over = answer_signals(state, answer_to_signals(state));
+		    over != byte_read::byte)
+			return over;
+		interruptible_wait wait{fd};
+		if (answer_to_signals(state) != wait_answer::none)
+			continue;
+		state.cooperation().await_readable(fd);
+		if (wait.cut())
+			continue;
+		if (answer_to_signals(state) != wait_answer::none)
+			continue;
+		before_blocking();
 		const ssize_t n = ::read(fd, &c, 1);
 		if (n == 1)
 			return byte_read::byte;
-		if (n == 0 || errno != EINTR)
+		if (!wait.cut() && (n == 0 || errno != EINTR))
 			return byte_read::end;
 	}
 }
+} // namespace
+
+byte_read read_byte(shell_state& state, int fd, char& c) {
+	if (g_caught != 0 || g_any_pending != 0) [[unlikely]]
+		return read_byte_answering(state, fd, c);
+	state.cooperation().await_readable(fd);
+	ssize_t n = 0;
+	while ((n = ::read(fd, &c, 1)) < 0 && errno == EINTR) {
+	}
+	return n == 1 ? byte_read::byte : byte_read::end;
+}
+
+namespace {
 
 // One line of input, as `read` needs it: the delimiter removed, backslashes
 // resolved, and a parallel flag per character saying whether it came from an
@@ -2840,7 +2899,7 @@ struct input_line {
 	tl::string text;
 	tl::string escaped;  // '\1' where text[i] came from a backslash escape
 	bool at_eof = false;  // input ended before the delimiter was seen
-	bool interrupted = false;  // a keyboard interrupt ended it (#242)
+	byte_read over = byte_read::byte;  // what ended it, when no delimiter did
 };
 
 // Into `line`, emptied first: the caller's buffers, kept between reads (#350).
@@ -2853,13 +2912,13 @@ void read_input_line(shell_state& state, int fd, std::string_view delimiter, boo
 	line.text.clear();
 	line.escaped.clear();
 	line.at_eof = false;
-	line.interrupted = false;
+	line.over = byte_read::byte;
 	const char last = delimiter.back();
 	for (;;) {
 		char c = '\0';
 		if (const byte_read got = read_byte(state, fd, c); got != byte_read::byte) {
 			line.at_eof = true;
-			line.interrupted = got == byte_read::interrupted;
+			line.over = got;
 			break;
 		}
 		if (c == last) {
@@ -2880,7 +2939,7 @@ void read_input_line(shell_state& state, int fd, std::string_view delimiter, boo
 				// "orphan backslash is ignored": a trailing backslash at end of input
 				// contributes nothing rather than being kept as a literal.
 				line.at_eof = true;
-				line.interrupted = got == byte_read::interrupted;
+				line.over = got;
 				break;
 			}
 			if (zsh ? next == last && delimiter.size() == 1 : next == '\n')
@@ -3065,6 +3124,7 @@ char* bare_read_timeout(char** argv) {
 struct quiet_terminal {
 	int fd;
 	termios before;
+	bool on;
 };
 quiet_terminal g_quiet_terminal{};
 
@@ -3088,13 +3148,13 @@ public:
 	echo_off(int fd, bool wanted) noexcept : _fd(fd) {
 		if (!wanted || ::tcgetattr(fd, &_before) != 0)
 			return;
-		g_quiet_terminal = {fd, _before};
-		struct sigaction restore {};
-		restore.sa_handler = restore_echo_and_die;
-		sigemptyset(&restore.sa_mask);
-		for (const int signo : kEnding)
-			if (at_default(signo))
-				(void)::sigaction(signo, &restore, nullptr);
+		// A trap's own `read -s`, inside another: the terminal goes back to what
+		// the outer one found.
+		_outer = g_quiet_terminal.on;
+		if (!_outer) {
+			g_quiet_terminal = {fd, _before, true};
+			guard();
+		}
 		termios quiet = _before;
 		quiet.c_lflag &= ~static_cast<tcflag_t>(ECHO);
 		_changed = ::tcsetattr(fd, TCSADRAIN, &quiet) == 0;
@@ -3103,8 +3163,9 @@ public:
 	~echo_off() {
 		if (_changed)
 			(void)::tcsetattr(_fd, TCSADRAIN, &_before);
-		if (!_armed)
+		if (!_armed || _outer)
 			return;
+		g_quiet_terminal.on = false;
 		struct sigaction dfl {};
 		dfl.sa_handler = SIG_DFL;
 		sigemptyset(&dfl.sa_mask);
@@ -3115,6 +3176,17 @@ public:
 	}
 	echo_off(const echo_off&) = delete;
 	echo_off& operator=(const echo_off&) = delete;
+
+	// For the signals at their default action, again after a trap ran: it may
+	// have put one back there.
+	static void guard() noexcept {
+		struct sigaction restore {};
+		restore.sa_handler = restore_echo_and_die;
+		sigemptyset(&restore.sa_mask);
+		for (const int signo : kEnding)
+			if (at_default(signo))
+				(void)::sigaction(signo, &restore, nullptr);
+	}
 
 private:
 	static constexpr int kEnding[] = {SIGINT, SIGTERM, SIGHUP, SIGQUIT};
@@ -3130,7 +3202,13 @@ private:
 	termios _before;  // only when _changed
 	bool _changed = false;
 	bool _armed = false;
+	bool _outer = false;
 };
+
+void guard_the_echo() noexcept {
+	if (g_quiet_terminal.on) [[unlikely]]
+		echo_off::guard();
+}
 
 // zsh's `-kN`: the count is attached digits the option table cannot read, so
 // it is taken off the word first. 0 when no option word holds a `k`. `timeout`:
@@ -3168,23 +3246,60 @@ size_t strip_character_count(char** argv, tl::small_string& kept, char*& word, b
 	return 0;
 }
 
+// `read -t`: whether `fd` has something to say in time, `byte` or `end`. A
+// signal is answered as read_byte has it, and the time is not begun again; only
+// zsh gives up when a trap has run, with status 1, its poll being over.
+byte_read readable_within(shell_state& state, int fd, double seconds) {
+	using namespace std::chrono;
+	const auto due = tl::steady_clock::now() +
+	                 milliseconds{seconds > 2e6 ? 2000000000 : static_cast<int>(seconds * 1000.0)};
+	for (;;) {
+		if (const wait_answer answer = answer_to_signals(state); answer != wait_answer::none)
+			[[unlikely]] {
+			if (const byte_read over = answer_signals(state, answer); over != byte_read::byte)
+				return over;
+			if (state.like_zsh())
+				return byte_read::end;
+		}
+		interruptible_wait wait{fd};
+		if (answer_to_signals(state) != wait_answer::none)
+			continue;
+		const auto left = ceil<milliseconds>(due - tl::steady_clock::now()).count();
+		pollfd ready{fd, POLLIN, 0};
+		before_blocking();
+		const int got = ::poll(&ready, 1, left > 0 ? static_cast<int>(left) : 0);
+		if (!wait.cut() && (got >= 0 || errno != EINTR))
+			return got > 0 ? byte_read::byte : byte_read::end;
+	}
+}
+
 // One character from `fd`, whole: a lead byte's continuation bytes are read
-// with it. Empty at the end of input.
-void read_one_character(shell_state& state, int fd, tl::string& out) {
+// with it. Empty at the end of input, or what ended the wait.
+byte_read read_one_character(shell_state& state, int fd, tl::string& out) {
 	char c = '\0';
-	if (read_byte(state, fd, c) != byte_read::byte)
-		return;
+	if (const byte_read got = read_byte(state, fd, c); got != byte_read::byte)
+		return got;
 	out += c;
 	const auto lead = static_cast<unsigned char>(c);
 	const size_t more = lead >= 0xF0 ? 3 : lead >= 0xE0 ? 2 : lead >= 0xC0 ? 1 : 0;
 	for (size_t i = 0; i < more; ++i) {
-		if (read_byte(state, fd, c) != byte_read::byte)
-			return;
+		if (const byte_read got = read_byte(state, fd, c); got != byte_read::byte)
+			return got;
 		out += c;
 		if ((static_cast<unsigned char>(c) & 0xC0) != 0x80)
-			return;
+			break;
 	}
+	return byte_read::byte;
 }
+
+// A `break` that bash holds while a `read` waits is due when the `read` is over.
+struct held_flow : unwind_canary::guard {
+	shell_state& state;
+	~held_flow() {
+		if (state.current_emulation().shell == emulation::bash)
+			state.end_wait();
+	}
+};
 
 builtin_result builtin_read(shell_state& state, char** argv) {
 	// POSIX: reads ONE line, splits it on IFS, and assigns to the named variables
@@ -3252,6 +3367,7 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 			return {1};
 		}
 	}
+	const held_flow held{{}, state};
 	// `-t SECONDS`: nothing arriving in time fails with nothing assigned.
 	if (!parsed.opts.timeout.empty()) [[unlikely]] {
 		char* end = nullptr;
@@ -3262,12 +3378,10 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 			       static_cast<int>(parsed.opts.timeout.size()), parsed.opts.timeout.data());
 			return {1};
 		}
-		pollfd ready{fd, POLLIN, 0};
-		const int ms = seconds > 2e6 ? 2000000000 : static_cast<int>(seconds * 1000.0);
-		int got = 0;
-		while ((got = ::poll(&ready, 1, ms)) == -1 && errno == EINTR && !hung_up()) {
-		}
-		if (got <= 0)
+		const byte_read arrived = readable_within(state, fd, seconds);
+		if (arrived == byte_read::left)
+			return {state.last_status()};
+		if (arrived != byte_read::byte)
 			return {1};
 	}
 	// zsh's and ksh's `name?prompt`: the prompt goes to a terminal's reader.
@@ -3301,7 +3415,9 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 		size_t read = 0;
 		for (; read < want; ++read) {
 			const size_t before = got.size();
-			read_one_character(state, fd, got);
+			const byte_read ended = read_one_character(state, fd, got);
+			if (ended == byte_read::left) [[unlikely]]
+				return {state.last_status()};
 			if (got.size() == before)
 				break;
 		}
@@ -3328,13 +3444,19 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 	// An IFS with a backslash splits at it, so nothing is escaped (zsh).
 	const bool escapes =
 		!raw && !(like_zsh && state.ifs().find('\\') != std::string_view::npos);
+	// A COPY, and from before the wait: IFS may be one of the targets (#271 B-1),
+	// and a trap may assign it, but the line is split by what `read` began with.
+	// Three bytes by default, so the small-string buffer holds it.
+	const tl::small_string ifs{state.ifs()};
 	read_input_line(state, fd, delimiter, !escapes, like_zsh, scratch->line);
 	const input_line& line = scratch->line;
 	// INTERRUPTED: nothing assigned, 130, and the SIGINT left pending for the
 	// boundary, which abandons the rest of the line (#242). bash leaves the
-	// variables as they were too; zsh empties them.
-	if (line.interrupted)
+	// variables as they were too; zsh empties them. LEFT by a trap: its status.
+	if (line.over == byte_read::interrupted) [[unlikely]]
 		return {128 + SIGINT};
+	if (line.over == byte_read::left) [[unlikely]]
+		return {state.last_status()};
 
 	// A readonly target makes `read` FAIL rather than discard the line quietly.
 	// dash reports `read: v: is read only` and returns 2 and, being a regular
@@ -3373,7 +3495,6 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 	if (argv[first] == nullptr && !parsed.opts.array) {
 		if (!like_zsh)
 			return {assign("REPLY", line.text) ? status : 2};
-		const std::string_view ifs = state.ifs();
 		size_t start = 0;
 		while (start < line.text.size() && is_ifs_space_at(line, ifs, start))
 			++start;
@@ -3382,12 +3503,6 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 		return {assign_none || assign("REPLY", value) ? status : 2};
 	}
 
-	// A COPY, because IFS may be one of the targets (#271 B-1): `read IFS x y`
-	// assigns IFS from the first field and goes on splitting with this value, and
-	// a view of the old one dangled the moment that assignment reallocated it - a
-	// heap-use-after-free. bash and dash split the whole line on the IFS `read`
-	// started with. Three bytes by default, so the small-string buffer holds it.
-	const tl::small_string ifs{state.ifs()};
 	split_line(line, ifs, like_zsh, scratch->fields);
 	const tl::vector<line_field>& fields = scratch->fields;
 	const size_t names = argc_of(argv) - first;

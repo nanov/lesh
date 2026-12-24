@@ -103,6 +103,12 @@ struct builtin_result {
 	failure_kind failure = failure_kind::usage;
 };
 
+// One byte of input for `read` and `select`, and never more. See the definition.
+// `trapped`: a trapped signal ended the wait, and what was read counts; `left`:
+// a trap's `exit` or `return` did, and the status is the shell's last.
+enum class byte_read { byte, end, interrupted, trapped, left };
+[[nodiscard]] byte_read read_byte(shell_state& state, int fd, char& c);
+
 // zsh's words and status for a call with the wrong number of operands: 1, and
 // never the end of a script. `low` and `high` bound the operands from
 // `operands`; false when they fit, or when the shell is not like zsh.
