@@ -57,6 +57,18 @@ for f in <(echo a) =(echo b); do cat $f; done
 --- in a pipeline stage and in a subshell
 cat <(echo p) | cat; (cat <(echo sub)); (cat =(echo subfile)); echo x | cat =(echo last) -
 
+--- a stage's own redirection to one, waited for by the stage (#466)
+echo b 2> >(cat) | cat; f() { echo f; echo err >&2; }; f 2> >(sed s/^/2/) | sort; echo m >&2 2> >(cat) | cat
+
+--- one beside several targets, whose writer ends first
+echo x >a >b 2> >(cat); echo x >a >b > >(cat); cat a b
+
+--- its output goes where the shell's does, not into the command's file
+{ echo out; echo err >&2 } >f 2> >(sed s/^/2/); echo -; cat f
+
+--- `exec` to one is not waited for
+x=$(exec 2> >(cat); echo e1 >&2; echo o1); echo $x | tr ' ' '\n' | sort; exec 3> >(cat); echo o2 >&3; exec 3>&-; sleep 0.2; echo end
+
 --- in a background job
 cat <(echo bg) & wait
 

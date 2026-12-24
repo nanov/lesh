@@ -4393,7 +4393,11 @@ pid_t event_loop::await_child(pid_t pid, int flags, int* status) noexcept {
 	// reason would find nothing. Asking the kernel per foreground command is a
 	// syscall nowhere near a keystroke, and the alternative is a shell that hangs
 	// on `trap '' CHLD; sleep 1`.
-	if (_signals == nullptr || !_signals->catches(SIGCHLD))
+	//
+	// And a WNOHANG is a question, not a wait: "not yet" is its answer, where a
+	// park would hold the line until the child ended (#466) - `: <(sleep 9)` and
+	// `exec 2> >(cat)`, whose children the shell only looks after.
+	if (_signals == nullptr || !_signals->catches(SIGCHLD) || (flags & WNOHANG) != 0)
 		return ::waitpid(pid, status, flags);
 
 	child_frame frame{pid, flags, status};

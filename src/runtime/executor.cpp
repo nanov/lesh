@@ -1520,6 +1520,23 @@ bool tree_walking_executor::apply_redirections(const tree& t, node_index command
 		[[unlikely]]
 		return false;
 	redirect_walk walk{_pool, _state.opts().on(zsh_opt::opt::multios)};
+	walk.process_subs = static_cast<uint32_t>(_process_subs.size());
+	// zsh starts every process substitution of the redirections before it
+	// applies the first of them, so `cmd >log 2> >(sed ...)`'s sed writes where
+	// the shell does; bash takes them in turn, and there it writes to log.
+	bool started_here = false;
+	if (t.has_process_subs() && _started_operands.empty() &&
+	    _state.current_emulation().shell != emulation::bash) [[unlikely]] {
+		if (!expand_operand_process_subs(t, command)) {
+			_started_operands.clear();
+			return false;
+		}
+		started_here = !_started_operands.empty();
+	}
+	const auto started_done = [&] {
+		if (started_here) [[unlikely]]
+			_started_operands.clear();
+	};
 	// A pipeline stage's own pipes are targets of its own redirections.
 	if (walk.multios && command == _stage_command && &t == _stage_tree) [[unlikely]] {
 		if ((_stage_pipes & 1u) != 0)
@@ -1538,10 +1555,12 @@ bool tree_walking_executor::apply_redirections(const tree& t, node_index command
 			         ? apply_here_string(t, child, restore, walk)
 			         : apply_redirection(t, child, restore, walk);
 		if (!ok) {
+			started_done();
 			discard_multios(walk);
 			return false;
 		}
 	}
+	started_done();
 	if (walk.list.empty()) [[likely]]
 		return true;
 	return start_writers(walk, restore);
@@ -1759,7 +1778,7 @@ bool tree_walking_executor::start_writers(redirect_walk& walk,
 		if (pid == 0)
 			run_writer(walk, m);
 		if (restore != nullptr)
-			restore->push({saved_fd::writer, pid});
+			restore->push({saved_fd::writer, pid, false, walk.process_subs});
 		else
 			_orphan_writers[_orphan_count++] = pid;
 	}
@@ -1818,6 +1837,12 @@ ssize_t read_some(int fd, char* buffer, size_t size) noexcept {
 		if (!mine(fd))
 			close(fd);
 	}
+	// Nor the shell's end of a `>(...)`, whose reader waits to see every
+	// writer gone while the shell waits for that reader (#466).
+	for (const process_sub& sub : _process_subs) {
+		if (sub.fd >= 0 && !mine(sub.fd))
+			close(sub.fd);
+	}
 	for (const multio& m : walk.list) {
 		if (m.fd < 0)
 			continue;
@@ -1869,6 +1894,7 @@ void tree_walking_executor::finish_orphan_writers() noexcept {
 		return;
 	for (int fd = 0; fd <= _orphan_highest; ++fd)
 		close(fd);
+	close_process_sub_fds(0);  // as in restore_fd_entries
 	for (uint8_t i = 0; i < _orphan_count; ++i) {
 		int status = 0;
 		while (reap(_orphan_writers[i], 0, &status) == -1 && errno == EINTR) {
@@ -1935,8 +1961,20 @@ tree_walking_executor::spawned tree_walking_executor::spawn_with_process_subs(
 }
 
 bool tree_walking_executor::start_operand_process_subs(const tree& t, node_index command) {
-	const node& self = t[command];
 	const size_t mark = _process_subs.size();
+	if (!expand_operand_process_subs(t, command))
+		return false;
+	// zsh expands an external command's operand in the forked child, so it
+	// never waits for that `>(...)`: `/bin/echo x > >(sleep 1; cat); echo y`
+	// prints y first. Its `=(...)` file is the shell's to remove, which zsh's
+	// child, replaced by the command, never does.
+	for (size_t i = mark; i < _process_subs.size(); ++i)
+		_process_subs[i].waited = false;
+	return true;
+}
+
+bool tree_walking_executor::expand_operand_process_subs(const tree& t, node_index command) {
+	const node& self = t[command];
 	_started_operands.clear();
 	if (!has_redirections(t, command))
 		return true;
@@ -1955,12 +1993,6 @@ bool tree_walking_executor::start_operand_process_subs(const tree& t, node_index
 			started.text.append(fields[0]);
 		_started_operands.push_back(std::move(started));
 	}
-	// zsh expands an external command's operand in the forked child, so it
-	// never waits for that `>(...)`: `/bin/echo x > >(sleep 1; cat); echo y`
-	// prints y first. Its `=(...)` file is the shell's to remove, which zsh's
-	// child, replaced by the command, never does.
-	for (size_t i = mark; i < _process_subs.size(); ++i)
-		_process_subs[i].waited = false;
 	return true;
 }
 
@@ -2242,6 +2274,10 @@ void tree_walking_executor::restore_fd_entries(std::span<const saved_fd> saved) 
 		for (const saved_fd& entry : saved) {
 			if (entry.original != saved_fd::writer)
 				continue;
+			// `echo x >f >g 2> >(cat)` (#466): cat started with the multio's
+			// pipe on its fd 1, so the writer ends after cat, and cat after
+			// this process lets go of the pipe it reads.
+			close_process_sub_fds(entry.layer_mark);
 			int status = 0;
 			while (reap(entry.saved, 0, &status) == -1 && errno == EINTR) {
 			}
@@ -8063,6 +8099,7 @@ void tree_walking_executor::trace_command(const tl::arena_array<std::string_view
 	// layer: what they displaced is kept until its boundary, as ksh93 keeps
 	// its IOSUBSHELL saves, and the parent's descriptors come back there.
 	bool redirected = false;
+	const size_t process_subs_mark = _process_subs.size();
 	if (in_layer()) [[unlikely]] {
 		tl::arena_array<saved_fd> displaced{_pool, 0};
 		redirected = apply_redirections(t, n, &displaced);
@@ -8081,6 +8118,10 @@ void tree_walking_executor::trace_command(const tl::arena_array<std::string_view
 			_exit_requested = true;
 		return redirection_error_status();
 	}
+	// `exec 2> >(cat)` (#466): the shell holds the pipe from here on, so its
+	// reader ends after the shell and nothing waits for it, as in zsh.
+	for (size_t i = process_subs_mark; i < _process_subs.size(); ++i)
+		_process_subs[i].waited = false;
 	// The writers of `exec >a >b` belong to the shell from here on: its fds hold
 	// their pipes for as long as it runs, so nothing waits for them.
 	_orphan_count = 0;
@@ -9362,6 +9403,14 @@ int tree_walking_executor::run_pipeline_stage(const tree& t, node_index stage) {
 	const operand_scope operands_of_this_command{_state, argv};
 	tl::arena_array<std::string_view> assignments{_pool, 4};
 	const process_sub_scope process_subs{*this};
+	// A stage's redirections are never undone, its process being the stage's -
+	// except where one leads to a process substitution (#466): the scope above
+	// waits for `echo x 2> >(cat) | cat`'s cat, which reads until fd 2 here is
+	// closed. So a tree with a substitution keeps what the redirections
+	// displaced, and this puts it back before the scope ends.
+	tl::arena_array<saved_fd> displaced{_pool, 0};
+	tl::arena_array<saved_fd>* const undo = t.has_process_subs() ? &displaced : nullptr;
+	const stage_redirections redirections_of_the_stage{*this, displaced};
 	_expansion_error = false;
 	_no_match = false;
 	const bool has_command = build_argv(t, stage, argv, blocks, &assignments);
@@ -9378,7 +9427,7 @@ int tree_walking_executor::run_pipeline_stage(const tree& t, node_index stage) {
 		// subshell - which this process already is, so they are applied directly
 		// rather than through run_redirections_only, which forks one of its own.
 		// The stage used to be skipped entirely, so `echo a | >out` created no file.
-		if (has_redirections(t, stage) && !apply_redirections(t, stage, nullptr))
+		if (has_redirections(t, stage) && !apply_redirections(t, stage, undo))
 			return redirection_error_status();
 		tl::arena_array<std::string_view> traced{_pool, 4};
 		if (const int refused = apply_assignments_in_order(t, stage, blocks, traced); refused != 0)
@@ -9420,11 +9469,11 @@ int tree_walking_executor::run_pipeline_stage(const tree& t, node_index stage) {
 		int status = 0;
 		if (try_run_executor_builtin(t, stage, argv, assignments, cmd, builtin, status))
 			return status;
-		// nullptr for `restore`: this process exists only for this stage, so there
-		// is nothing to put the fds back for. Its status matters though - a failed
+		// Nothing to put the fds back for - this process exists only for this
+		// stage - but a process substitution (`undo` above). Its status matters though - a failed
 		// redirection has to make the STAGE fail, and discarding the result ran the
 		// builtin anyway, on the unredirected fds.
-		if (!apply_redirections(t, stage, nullptr))
+		if (!apply_redirections(t, stage, undo))
 			return redirection_error_status();
 		// POSIX 2.9.1 order for the stage too: the redirections, then the
 		// assignments, then the command. THE PREFIX REACHED NEITHER DISPATCH BELOW
@@ -12159,6 +12208,11 @@ substitution_result tree_walking_executor::start_process_sub(std::string_view wh
 	path.assign("/dev/fd/");
 	path.append(tl::decimal(fd).view());
 	return substitution_result::ok;
+}
+
+void tree_walking_executor::undo_stage_redirections(tl::arena_array<saved_fd>& displaced) {
+	flush_command_streams();
+	restore_fds(displaced);
 }
 
 void tree_walking_executor::hand_process_subs_to_body() noexcept {

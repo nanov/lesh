@@ -263,6 +263,8 @@ private:
 		// A command's save made inside a layer: _layer_fds's size then, so the
 		// command's restore can drop what an `exec` inside it recorded for the
 		// same fd since (restore_fds). kNoLayer otherwise.
+		// A writer's entry keeps the size _process_subs had before the command's
+		// redirections instead (#466).
 		static constexpr uint32_t kNoLayer = UINT32_MAX;
 		uint32_t layer_mark = kNoLayer;
 	};
@@ -301,6 +303,8 @@ private:
 		// The highest fd a redirection here named: every holder of this command's
 		// pipes is at or below it.
 		int highest = 2;
+		// _process_subs' size before the first redirection.
+		uint32_t process_subs = 0;
 		tl::arena_array<multio> list;
 		tl::arena_array<multio_member> members;
 
@@ -937,7 +941,7 @@ private:
 	static void drop_multio(redirect_walk& walk, multio& m) noexcept;
 	static void discard_multios(redirect_walk& walk) noexcept;
 	bool start_writers(redirect_walk& walk, tl::arena_array<saved_fd>* restore);
-	[[noreturn]] static void run_writer(redirect_walk& walk, const multio& own);
+	[[noreturn]] void run_writer(redirect_walk& walk, const multio& own);
 	void finish_orphan_writers() noexcept;
 	void fork_command_from_writers();
 	void restore_fds(tl::arena_array<saved_fd>& saved);
@@ -1469,6 +1473,10 @@ private:
 	// child applies the operand as expanded (_started_operands). False when
 	// an expansion failed, which has been reported.
 	[[nodiscard]] bool start_operand_process_subs(const syntax::tree& t, syntax::node_index command);
+	// The same expansions, into _started_operands, for the command that
+	// applies its redirections in this process.
+	[[gnu::cold, gnu::noinline]] bool expand_operand_process_subs(const syntax::tree& t,
+	                                                             syntax::node_index command);
 	struct started_operand {
 		const syntax::node* redirect = nullptr;
 		tl::string text;
@@ -1500,6 +1508,23 @@ private:
 	private:
 		tree_walking_executor& _owner;
 		size_t _mark;
+	};
+	[[gnu::cold, gnu::noinline]] void undo_stage_redirections(
+		tl::arena_array<saved_fd>& displaced);
+	// Puts back what a pipeline stage's redirections displaced (#466).
+	class stage_redirections {
+	public:
+		stage_redirections(tree_walking_executor& owner, tl::arena_array<saved_fd>& displaced) noexcept
+			: _owner(owner), _displaced(displaced) {}
+		~stage_redirections() {
+			if (_displaced.size() != 0) [[unlikely]]
+				_owner.undo_stage_redirections(_displaced);
+		}
+		stage_redirections(const stage_redirections&) = delete;
+		stage_redirections& operator=(const stage_redirections&) = delete;
+	private:
+		tree_walking_executor& _owner;
+		tl::arena_array<saved_fd>& _displaced;
 	};
 
 	// A `$( )` body run WITHOUT the subshell's fork (#291), when the subshell
