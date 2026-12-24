@@ -252,6 +252,15 @@ Amended by #194, five points, all in `src/ui/history/vacuum.{h,cpp}`:
   reason — reaching the 256 Ki cap or 1024 retries honestly is a benchmark,
   not a unit test.
 
+Amended by #473, two holes in the rewrite, both of which lost commands:
+
+- **A `history.data` that is there and cannot be read stops the vacuum** (a
+  root-owned file after `sudo -E`, no descriptor left). It was read as empty,
+  and the rename, which needs only the directory, replaced it.
+- **The log is truncated only if it still holds the bytes that were merged**,
+  not merely as many: a sibling's vacuum between the read and the truncation
+  empties the log, and new frames can add up to the old length.
+
 Locking is `src/ui/history/locking.{h,cpp}`, the seam #194 and #195 share.
 #194 was written against a stub of it and #195 landed first, so the merge takes
 #195's bodies: `file_id_t` with `k_invalid_file_id` for a failed `stat`, the

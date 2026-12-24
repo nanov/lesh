@@ -31,26 +31,33 @@ namespace {
 // Bytes in and out of descriptors
 // ---------------------------------------------------------------------------
 
-// Reads `fd` whole, from wherever it is.
+// Reads `fd` whole into `out`, from wherever it is. False when it could not -
+// `errno` says why - and then `out` holds what did arrive.
 //
 // EIGHT-ALIGNED BY CONSTRUCTION, which `read_records` requires: the vector's
 // storage comes from plain `operator new`, aligned for every fundamental type.
-[[nodiscard]] tl::vector<std::byte> read_all(int fd) {
-	tl::vector<std::byte> out;
+[[nodiscard]] bool read_all(int fd, tl::vector<std::byte>& out) {
+	out.clear();
 	if (fd < 0)
-		return out;
+		return false;
 
 	struct ::stat info {};
-	if (::fstat(fd, &info) != 0 || !S_ISREG(info.st_mode))
-		return out;
+	if (::fstat(fd, &info) != 0)
+		return false;
+	if (!S_ISREG(info.st_mode)) {
+		errno = EINVAL;
+		return false;
+	}
 
 	out.resize(static_cast<std::size_t>(info.st_size));
 	std::size_t filled = 0;
+	bool complete = true;
 	while (filled < out.size()) {
 		const ::ssize_t got = ::read(fd, out.data() + filled, out.size() - filled);
 		if (got < 0) {
 			if (errno == EINTR)
 				continue;
+			complete = false;
 			break;
 		}
 		if (got == 0)
@@ -60,15 +67,16 @@ namespace {
 	// A file that shrank under us: keep what arrived. The blob Verifier or the
 	// log's torn-tail rule takes it from here, and both already have to.
 	out.resize(filled);
-	return out;
+	return complete;
 }
 
 [[nodiscard]] tl::vector<std::byte> read_whole_path(std::string_view path) {
 	const c_path terminated{path};
+	tl::vector<std::byte> out;
 	const int fd = ::open(terminated.c_str(), O_RDONLY | O_CLOEXEC);
 	if (fd < 0)
-		return {};
-	tl::vector<std::byte> out = read_all(fd);
+		return out;
+	(void)read_all(fd, out);
 	::close(fd);
 	return out;
 }
@@ -388,6 +396,11 @@ private:
 
 } // namespace
 
+bool file_holds(std::string_view path, std::span<const std::byte> bytes) {
+	const tl::vector<std::byte> now = read_whole_path(path);
+	return std::equal(now.begin(), now.end(), bytes.begin(), bytes.end());
+}
+
 // ---------------------------------------------------------------------------
 // The vacuum
 // ---------------------------------------------------------------------------
@@ -422,11 +435,11 @@ vacuum_result vacuum(const vacuum_request& request) {
 	// been merged. Read once, and the two sides describe the same bytes.
 	//
 	// A sibling appending AFTER this read is still a live race, and `history`
-	// closes it on the other side: it truncates only if the log is still
-	// exactly this long, and otherwise leaves it alone and lets the next vacuum
-	// collapse the duplicates.
-	const tl::vector<std::byte> log_bytes = read_whole_path(request.log_path);
-	out.log_bytes_merged = log_bytes.size();
+	// closes it on the other side: it truncates only if the log still holds
+	// exactly these bytes, and otherwise leaves it alone and lets the next
+	// vacuum collapse the duplicates.
+	out.log_merged = read_whole_path(request.log_path);
+	const tl::vector<std::byte>& log_bytes = out.log_merged;
 
 	bool done = false;
 	for (int attempt = 0; attempt < request.max_tries && !done; ++attempt) {
@@ -453,9 +466,21 @@ vacuum_result vacuum(const vacuum_request& request) {
 		// don't trust our old file contents"). The stronger reason is the
 		// protocol: `before` is this descriptor's identity, so the bytes merged
 		// below have to be this descriptor's bytes or step 3 guards nothing.
-		const tl::vector<std::byte> old_bytes = read_all(target_before);
+		//
+		// NOT READABLE IS NOT EMPTY. The rename below needs no permission on the
+		// file, only on the directory, so a `history.data` this user cannot open -
+		// root's, after a `sudo -E`; or no descriptor left - would be replaced by
+		// one without its commands. Nothing is written then, and the log keeps
+		// this session's.
+		tl::vector<std::byte> old_bytes;
+		const bool readable = read_all(target_before, old_bytes);
+		const int read_error = errno;
 		if (target_before >= 0)
 			::close(target_before);
+		if (!readable) {
+			out.error = read_error;
+			break;
+		}
 
 		// THE OLD BLOB IS NEWEST-FIRST AND `merge_set` WANTS OLDEST FIRST, so
 		// it is collected and then walked backwards. Feeding it in file order
@@ -539,9 +564,12 @@ vacuum_result vacuum(const vacuum_request& request) {
 			out.error = EWOULDBLOCK;
 			break;
 		}
-		const file_id_t after = target_after.fd() >= 0
-			                            ? file_id_of_path(request.data_path)
-			                            : k_invalid_file_id;
+		const file_id_t after = file_id_of_path(request.data_path);
+		if (target_after.fd() < 0 && after != k_invalid_file_id) {
+			// There, and not openable now: not a file to rename over.
+			out.error = EACCES;
+			break;
+		}
 
 		// fish's condition, and the second half of it matters: a target that is
 		// GONE is not a target somebody is defending. Nothing there is nothing

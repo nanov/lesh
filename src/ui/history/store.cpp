@@ -1126,17 +1126,19 @@ vacuum_result store::vacuum_now(std::span<const record> imported) {
 	// truncated away without it ever having reached the blob - the one path in
 	// this design that could lose a resolved command. Leaving the log alone
 	// instead costs duplicates, which the merge walk hides and the next vacuum
-	// removes. `vacuum_result::log_bytes_merged` carries the length.
+	// removes. `vacuum_result::log_merged` carries the bytes.
 	//
 	// THE CHECK AND THE TRUNCATION ARE ONE STEP UNDER THE LOG'S LOCK (#366),
 	// the lock every append takes on its own descriptor of the same file: an
 	// append can no longer land between the size and the `ftruncate`. A busy
-	// lock skips the truncation, which is the duplicates case above.
+	// lock skips the truncation, which is the duplicates case above. The size
+	// is asked first, so that a log that grew is not read again.
 	const lock_result log_lock = _log_fd >= 0 ? lock_exclusive(_log_fd, k_lock_wait_seconds)
 	                                          : lock_result::busy;
 	if (log_lock != lock_result::busy) {
 		const file_id_t now = file_id_of_path(_log_path);
-		if (file_id_equal(now, file_id_of_fd(_log_fd)) && now.size == done.log_bytes_merged) {
+		if (file_id_equal(now, file_id_of_fd(_log_fd)) && now.size == done.log_merged.size()
+		    && file_holds(_log_path, {done.log_merged.data(), done.log_merged.size()})) {
 			(void)::ftruncate(_log_fd, 0);
 			// FRAMES OF ANOTHER VERSION GO BACK, verbatim and in order: this
 			// build skipped them, so the blob does not hold them, and the

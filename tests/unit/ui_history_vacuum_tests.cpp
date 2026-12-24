@@ -696,9 +696,9 @@ TEST(UiHistoryVacuumRace, ASiblingThatRenamesBetweenStepsOneAndThreeCostsARetry)
 
 TEST(UiHistoryVacuumRace, AnAppendThatLandsDuringTheRewriteIsNotTruncatedAway) {
 	// The one hole ADR-0010's step 5 leaves open, and the reason
-	// `vacuum_result::log_bytes_merged` exists. A sibling shell appends a frame
+	// `vacuum_result::log_merged` exists. A sibling shell appends a frame
 	// after the vacuum has read the log; truncating the log afterwards would
-	// delete a resolved command that never reached the blob. The length check
+	// delete a resolved command that never reached the blob. The comparison
 	// turns that into the outcome everything else on this path has - the log is
 	// left alone, and the duplicate is the next vacuum's problem.
 	const lesh::testing::temp_path scratch;
@@ -737,6 +737,50 @@ TEST(UiHistoryVacuumRace, AnAppendThatLandsDuringTheRewriteIsNotTruncatedAway) {
 	EXPECT_NE(std::find(seen_now.begin(), seen_now.end(), "ours"), seen_now.end());
 	EXPECT_NE(std::find(seen_now.begin(), seen_now.end(), "a sibling's command"),
 	          seen_now.end());
+}
+
+TEST(UiHistoryVacuumRace, ALogOfTheSameLengthWithOtherFramesIsNotTruncated) {
+	// A sibling's whole vacuum fits between this one's read of the log and its
+	// truncation: the sibling empties the log, and what is appended after that can
+	// be exactly as long as what was merged. The length alone cannot tell.
+	const lesh::testing::temp_path scratch;
+	const std::string log = scratch.file("history.new.log");
+	store storage;
+	ASSERT_TRUE(storage.open(scratch.dir()).log_writable);
+	const auto frame = [](std::string_view cmd) {
+		return record{.cmd = as_bytes(cmd), .when = 100, .session_id = 7};
+	};
+	append_frame(log, frame("aaaa"));
+	const auto hook = [&](vacuum_step step) {
+		if (step != vacuum_step::temp_built)
+			return;
+		ASSERT_EQ(::truncate(log.c_str(), 0), 0);
+		append_frame(log, frame("bbbb"));
+	};
+	storage.set_vacuum_hook(hook);
+	ASSERT_EQ(storage.vacuum_now().status, vacuum_status::renamed);
+	storage.set_vacuum_hook(nullptr);
+	EXPECT_EQ(log_commands(log), (std::vector<std::string>{"bbbb"}));
+}
+
+TEST(UiHistoryVacuumRace, AHistoryThatCannotBeReadIsNotReplaced) {
+	// `sudo -E` leaves a root-owned 0600 `history.data` that this user cannot open
+	// and, owning the directory, can rename over. Not readable is not empty.
+	if (::geteuid() == 0)
+		GTEST_SKIP() << "root reads every file";
+	const lesh::testing::temp_path scratch;
+	const std::string data = scratch.file("history.data");
+	const record older[] = {record{.cmd = as_bytes("years of work"), .when = 1}};
+	write_blob(data, older);
+	ASSERT_EQ(::chmod(data.c_str(), 0), 0);
+	store storage;
+	ASSERT_TRUE(storage.open(scratch.dir()).log_writable);
+	run_command(storage, "newer");
+	EXPECT_EQ(storage.vacuum_now().status, vacuum_status::gave_up);
+	ASSERT_EQ(::chmod(data.c_str(), 0600), 0);
+	EXPECT_EQ(blob_commands(data), (std::vector<std::string>{"years of work"}));
+	EXPECT_EQ(log_commands(scratch.file("history.new.log")), (std::vector<std::string>{"newer"}));
+	EXPECT_TRUE(temp_files(scratch.dir()).empty());
 }
 
 // ===========================================================================
