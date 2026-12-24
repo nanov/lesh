@@ -1154,6 +1154,24 @@ void list_bash_variables(const shell_state& state, output_sink& out) {
 	}
 }
 
+// An operand that is no name: bash's `local -` keeps the `set` options and is
+// true, the rest is reported.
+[[gnu::cold, gnu::noinline]] static bool takes_or_refuses_word(
+	shell_state& state, std::string_view who, std::string_view name, std::string_view arg) {
+	const bool in_bash = state.current_emulation().shell == emulation::bash;
+	if (in_bash && who == "local" && arg == "-") {
+		state.localize_set_options();
+		return true;
+	}
+	const char* format = in_bash ? "`%.*s': not a valid identifier" : "%.*s: bad variable name";
+	// zsh's `{X}` is a redirection's fd variable, which a declaration cannot hold.
+	if (name.size() > 2 && name.front() == '{' && name.back() == '}' &&
+	    is_name(name.substr(1, name.size() - 2)))
+		format = "not valid in this context: %.*s";
+	complain(state, who, format, static_cast<int>(arg.size()), arg.data());
+	return false;
+}
+
 builtin_result builtin_typeset(shell_state& state, char** argv) {
 	const std::string_view who{argv[0]};
 	// `-f` and `+f` are about functions, not variables, and so is bash's
@@ -1447,23 +1465,13 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 				}
 			}
 		}
-		if (in_bash && who == "local" && arg == "-") [[unlikely]] {
-			state.localize_set_options();
-			continue;
-		}
 		if (!is_name(name)) {
-			// zsh's `{X}` is a redirection's fd variable, which a declaration
-			// cannot hold.
-			if (name.size() > 2 && name.front() == '{' && name.back() == '}' &&
-			    is_name(name.substr(1, name.size() - 2)))
-				complain(state, who, "not valid in this context: %.*s",
-				         static_cast<int>(arg.size()), arg.data());
-			else if (state.like_zsh())
+			if (state.like_zsh() && !(name.size() > 2 && name.front() == '{' &&
+			                          name.back() == '}' &&
+			                          is_name(name.substr(1, name.size() - 2))))
 				return refuse_name(state, who, name);
-			else
-				complain(state, who,
-				         in_bash ? "`%.*s': not a valid identifier" : "%.*s: bad variable name",
-				         static_cast<int>(arg.size()), arg.data());
+			if (takes_or_refuses_word(state, who, name, arg))
+				continue;
 			status = 1;
 			continue;
 		}
@@ -1663,10 +1671,11 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 			bool ok = false;
 			const bool hash = state.is_hash(name);
 			// bash's `declare -a 'x=(5 6)'`: the text is read as a list.
-			if (const std::string_view text = op != nullptr && !list ? op->values[0].view() : value;
-			    bash && !list && text.starts_with('(') && text.ends_with(')') &&
-			    state.is_array(name)) [[unlikely]] {
-				const auto read = state.assign_list_text(name, text, append);
+			if (bash && !list && state.is_array(name)) [[unlikely]] {
+				const std::string_view text = op != nullptr ? op->values[0].view() : value;
+				const auto read = text.starts_with('(') && text.ends_with(')')
+					? state.assign_list_text(name, text, append)
+					: shell_state::list_text::no_list;
 				if (read == shell_state::list_text::failed)
 					return kAborts;
 				if (read == shell_state::list_text::assigned) {

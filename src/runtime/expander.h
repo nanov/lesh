@@ -882,8 +882,7 @@ private:
 	// `${@#pat}` and the other trims on each positional parameter (#244): `#`/`##`
 	// trim a prefix, `##`/`%%` the longest match. "${*#pat}" is not one of these:
 	// it trims the joined value, as zsh does.
-	[[nodiscard]] expansion_status expand_trim_arguments(std::string_view name, bool prefix,
-	                                                     bool longest,
+	[[nodiscard]] expansion_status expand_trim_arguments(char name, param_op op,
 	                                                     std::string_view pattern,
 	                                                     expand_context ctx,
 	                                                     tl::arena_array<std::string_view>& out,
@@ -899,6 +898,13 @@ private:
 	// not for one with an operator inside double quotes.
 	// '\0' for nothing.
 	[[nodiscard]] char value_joiner(bool at) const noexcept;
+	void settle_arguments_operator(std::string_view name, param_op& op, bool& colon,
+	                               expand_context ctx) noexcept;
+	[[nodiscard]] char arguments_joiner(std::string_view name, param_op op,
+	                                    expand_context ctx) const noexcept;
+	[[nodiscard]] size_t square_arithmetic(std::string_view text, size_t at, expand_context ctx,
+	                                       tl::arena_array<std::string_view>& out,
+	                                       expansion_status& status) noexcept;
 	[[nodiscard]] size_t argument_value(std::string_view text) const noexcept;
 
 	// How deep expansion may nest.
@@ -1019,7 +1025,7 @@ private:
 	size_t _brace_words = 0;
 	// Where the value of a word like `if=~/x` starts, for expand_one; see
 	// tilde_in_arguments.
-	size_t _value_at = 0;
+	uint32_t _value_at = 0;
 	bool _list_words = false;
 	// A hash's subscript inside double quotes is being expanded: a nested
 	// subscript's `\"` is a quote (hash_key).

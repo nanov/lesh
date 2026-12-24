@@ -564,16 +564,15 @@ builtin_result zsh_echo(shell_state& state, char** argv, bool bsd) {
 		}
 	}
 	const bool decode = e || (!big_e && !bsd);
-	const escape_set set = state.current_emulation().shell == emulation::bash
-	                           ? escape_set::bash_echo
-	                           : escape_set::echo;
 	output_sink out{state.captured_output()};
 	for (char** a = operand; *a != nullptr; ++a) {
 		if (a != operand)
 			out.put(' ');
 		if (!decode)
 			out.put(*a);
-		else if (!put_decoded(out, *a, set))
+		else if (!put_decoded(out, *a, state.current_emulation().shell == emulation::bash
+		                                   ? escape_set::bash_echo
+		                                   : escape_set::echo))
 			return {0};   // `\c`: nothing more, not even the newline
 	}
 	if (newline)

@@ -3822,9 +3822,14 @@ void shell_state::restore_value(saved_value&& saved) {
 		return;
 	}
 	bool created = false;
-	const bool was = std::exchange(_writes_derived, true);  // the elements as they were
-	variable* v = array_target(saved.name, created);
-	_writes_derived = was;
+	variable* v = nullptr;
+	if (_options.on(zsh_opt::opt::basharrays)) [[unlikely]] {
+		const bool was = std::exchange(_writes_derived, true);  // the elements as they were
+		v = array_target(saved.name, created);
+		_writes_derived = was;
+	} else {
+		v = array_target(saved.name, created);
+	}
 	if (v == nullptr)
 		return;
 	array_storage& a = make_array(*v);

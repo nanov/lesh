@@ -1984,12 +1984,6 @@ private:
 		bool pipefail = false;
 	};
 	tl::vector<background_pipeline> _background_pipelines;
-	// bash answers a second `wait` for a job it already reaped: the last ones.
-	struct waited_job {
-		pid_t pid;
-		int status;
-	};
-	tl::vector<waited_job> _waited;
 
 	// `=~`'s compiled patterns, kept for the life of the shell (#320).
 	regex_cache _regex_cache;
@@ -2008,17 +2002,6 @@ private:
 	// Descriptors 10-73 a `{name}>` opened and nothing has closed since:
 	// noclobber refuses to overwrite a name holding one.
 	uint64_t _variable_fds = 0;
-	// Descriptors 10-73 that are the shell's own copies of redirected ones.
-	uint64_t _saved_copies = 0;
-	void note_copy(int copy) noexcept {
-		if (copy < 74) [[likely]]
-			_saved_copies |= uint64_t{1} << (copy - 10);
-	}
-	void close_copy(int copy) noexcept {
-		if (copy < 74) [[likely]]
-			_saved_copies &= ~(uint64_t{1} << (copy - 10));
-		::close(copy);
-	}
 	// Last, so no member a command reads moves: read only once a command has
 	// failed or a call has returned with an EXIT trap of its own.
 	// The function depth errexit fired at: of the EXIT traps calls set, only
@@ -2069,6 +2052,23 @@ private:
 	// taken and given back each time was 6% of `$(:)`, and more whenever malloc
 	// had no other block of that size.
 	tl::unique<tl::buffer_pool> _body_pool;
+	// Descriptors 10-73 that are the shell's own copies of redirected ones.
+	uint64_t _saved_copies = 0;
+	void note_copy(int copy) noexcept {
+		if (copy < 74) [[likely]]
+			_saved_copies |= uint64_t{1} << (copy - 10);
+	}
+	void close_copy(int copy) noexcept {
+		if (copy < 74) [[likely]]
+			_saved_copies &= ~(uint64_t{1} << (copy - 10));
+		::close(copy);
+	}
+	// bash answers a second `wait` for a job it already reaped: the last ones.
+	struct waited_job {
+		pid_t pid;
+		int status;
+	};
+	tl::vector<waited_job> _waited;
 };
 
 } // namespace lesh::runtime

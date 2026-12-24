@@ -1284,8 +1284,8 @@ public:
 	// after the script unset it. $GROUPS and $DIRSTACK are arrays made when
 	// asked for just so.
 	[[nodiscard]] call_list call_list_named(std::string_view name) const {
-		return (name.size() == 8 || name.size() == 11 || name.size() == 6 || name.size() == 13) && name[0] >= 'B' &&
-		               name[0] <= 'G'
+		return !name.empty() && name[0] >= 'B' && name[0] <= 'G' &&
+		               (name.size() == 8 || name.size() == 11 || name.size() == 6 || name.size() == 13)
 		           ? find_call_list(name)
 		           : call_list::none;
 	}
@@ -3200,8 +3200,6 @@ private:
 	const call_frame* _calls = nullptr;
 	bool _function_reads_pid = false;  // a function's text names $BASHPID
 	uint8_t _call_lists_gone = 0;  // a bit per call_list the script unset
-	mutable lesh::tl::vector<char> _call_bytes[6];
-	mutable lesh::tl::vector<uint32_t> _call_ends[6];
 	[[nodiscard]] call_list find_call_list(std::string_view name) const;
 	[[nodiscard]] bool answer_calls(std::string_view name, parameter_value& out) const;
 	[[nodiscard]] uint32_t line_of_call(const call_frame& frame) const noexcept;
@@ -3465,12 +3463,6 @@ private:
 	uint32_t _options_saved_through = 0;
 	// The deepest call with anything to put back, so a return tests one number.
 	uint32_t _restore_through = 0;
-	// bash's `local -`: the `set` options a call gives back when it returns.
-	struct local_options {
-		uint32_t level;
-		uint32_t on;
-	};
-	lesh::tl::vector<local_options> _local_options;
 	emulation_mode _emulation;
 	uint32_t _sticky = 0;
 	lesh::tl::vector<sticky_emulation> _stickies;
@@ -3697,6 +3689,15 @@ private:
 	mutable lesh::tl::vector<uint32_t> _status_ends;
 	// The DEBUG trap's `$LINENO` (#428); see pin_lineno. Last, as above.
 	lineno_pin _lineno_pin;
+	// The text a read of a call_list built.
+	mutable lesh::tl::vector<char> _call_bytes[6];
+	mutable lesh::tl::vector<uint32_t> _call_ends[6];
+	// bash's `local -`: the `set` options a call gives back when it returns.
+	struct local_options {
+		uint32_t level;
+		uint32_t on;
+	};
+	lesh::tl::vector<local_options> _local_options;
 };
 
 struct shell_state::call_frame {
