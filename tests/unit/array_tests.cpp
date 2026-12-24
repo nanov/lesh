@@ -735,15 +735,28 @@ TEST(ShellStateArray, SetElementReplacesFillsAndCreates) {
 	EXPECT_EQ(elements_of(state, "f"), (strings{"longer", "", "z"}));
 }
 
-TEST(ShellStateArray, AWriteBeforeTheStartIsRefusedAndChangesNothing) {
+TEST(ShellStateArray, AWriteAtZeroIsRefusedAndChangesNothing) {
 	shell_state state;
 	const std::string_view abc[] = {"a", "b", "c"};
 	ASSERT_TRUE(state.set_array("f", abc));
 	EXPECT_FALSE(state.set_element("f", 0, "z"));
-	EXPECT_FALSE(state.set_element("f", -4, "z"));
 	EXPECT_EQ(elements_of(state, "f"), (strings{"a", "b", "c"}));
 	EXPECT_FALSE(state.set_element("g", 0, "z"));
 	EXPECT_FALSE(state.is_array("g")) << "a refused write created the name";
+}
+
+TEST(ShellStateArray, AWriteBeforeTheStartGoesInFrontAsInZshAndIsRefusedInSh) {
+	shell_state state;
+	const std::string_view ab[] = {"a", "b"};
+	ASSERT_TRUE(state.set_array("f", ab));
+	EXPECT_TRUE(state.set_element("f", -3, "y"));
+	EXPECT_TRUE(state.set_element("f", -9, "x"));
+	EXPECT_EQ(elements_of(state, "f"), (strings{"x", "y", "a", "b"}));
+	EXPECT_TRUE(state.set_element("g", -1, "z"));
+	EXPECT_EQ(elements_of(state, "g"), (strings{"z"}));
+	state.install_emulation({emulation::sh, true});
+	EXPECT_FALSE(state.set_element("f", -9, "z"));
+	EXPECT_EQ(elements_of(state, "f"), (strings{"x", "y", "a", "b"}));
 }
 
 TEST(ShellStateArray, AnElementWriteToAScalarWritesItsCharacters) {

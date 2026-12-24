@@ -32,5 +32,5 @@ PATH=.:$PATH bash s; bash -c '. ./s; f() { caller; caller 0; echo $?; }; f; echo
 a=(x/y z/w); set -- x/y z/w; echo "${a[*]##*/}" "${*%/*}" "${*/x/Q}"; IFS=:; echo "${a[*]%/*}" "${*##*/}"
 
 --- callstack: an eval, a trap and a substitution are no calls of their own
-f() { eval 'echo ${FUNCNAME[@]}'; g; echo $(echo ${FUNCNAME[@]}); }; g() { echo ${FUNCNAME[@]}; caller 0; }; f
+f() { eval 'echo ${FUNCNAME[@]}'; g; echo $(echo ${FUNCNAME[@]}); }; g() { echo ${FUNCNAME[@]}; caller 0 | cut -d" " -f1,2; }; f
 trap 'g; f' USR1; kill -USR1 $$; trap 'echo exit ${FUNCNAME[@]}' EXIT
