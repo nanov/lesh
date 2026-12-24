@@ -171,6 +171,14 @@ lesh preset; a unit test asserting POSIX's answer installs sh.
   `~/.profile`; a script reads `$BASH_ENV`. `-r` and `-D` are refused.
   An exported `$SHELLOPTS` or `$BASHOPTS` is computed for each child, so the
   environment block is built anew for every command while one is exported.
+- **Errors, traps and scope in the bash preset** (#469) are bash's. Too many
+  operands to a special builtin go back to the top of the script; a failed
+  expansion takes the rest of its line. ERR, DEBUG and RETURN are off inside a
+  function unless `set -E` or `set -T` passes them on. An assignment before a
+  function, `eval`, `.` or `unset` is a binding of its own that `unset` can
+  take away. `set -o posix` turns on `posixbuiltins` and `aliases`, and with
+  them POSIX's list of errors that end a script. `keyword` and `onecmd` are
+  refused. A function lists in lesh's own layout, as in every preset.
 - **Namerefs** (`declare -n`, #469) are the bash preset's too. A nameref is an
   entry of the variable table that is not assigned, so a read of any other
   variable never meets the test, and a write shares the one test a layered

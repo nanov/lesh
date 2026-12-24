@@ -895,7 +895,16 @@ private:
 	}
 	[[nodiscard]] bool abandons_line() const noexcept {
 		return _state.current_emulation().shell == emulation::bash && !_state.in_subshell() &&
-		       (!_state.opts().exit_on_error || _arithmetic_abort);
+		       (!_state.opts().exit_on_error || _arithmetic_abort) && !bash_posix();
+	}
+	// bash's `set -o posix`, in which POSIX's list of errors ends a script.
+	[[nodiscard]] bool bash_posix() const noexcept {
+		return (_state.opts().shopts & shopt::kPosix) != 0;
+	}
+	[[nodiscard]] int posix_error(int status) noexcept {
+		if (bash_posix() && !_state.interactive())
+			_exit_requested = true;
+		return status;
 	}
 	// Where an `eval`, a dot script or a prompt line contains that abort:
 	// true when one reached it, having cleared it.

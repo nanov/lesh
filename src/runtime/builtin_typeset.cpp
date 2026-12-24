@@ -32,6 +32,7 @@
 #include "runtime/output_sink.h"
 #include "runtime/pattern.h"
 #include "runtime/shell_state.h"
+#include "runtime/shopt.h"
 #include "substrate/numeric.h"
 #include "leshtl/decimal.h"
 
@@ -1073,6 +1074,9 @@ void list_bash_variables(const shell_state& state, output_sink& out) {
 			put_bash_listed(out, d.value);
 		out.put('\n');
 	}
+	// `(set -o posix; set)` is how a bash script lists its variables alone.
+	if ((state.opts().shopts & shopt::kPosix) != 0)
+		return;
 	for (const std::string_view name : state.function_names()) {
 		tl::string text;
 		write_function_text(text, state, name);

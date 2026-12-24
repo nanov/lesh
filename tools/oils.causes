@@ -287,7 +287,6 @@ builtin-printf:1007	bash	printf-range
 builtin-printf:1028	bash	printf-range
 builtin-printf:1054	bash	printf-range
 builtin-process:335	bash	misc
-builtin-special:30	bash	set-posix
 builtin-type-bash:179	bash	listings
 builtin-vars:450	bash	sparse
 builtin-vars:487	bash	sparse
@@ -338,7 +337,6 @@ sh-options:453	bash	listings
 sh-usage:171	bash	locale
 sh-usage:222	bash	locale
 strict-options:187	bash	loop-control
-temp-binding:84	bash	unset-dynamic
 tilde:3	bash	bash-home
 tilde:9	bash	bash-home
 tilde:34	bash	bash-home

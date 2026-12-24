@@ -1457,7 +1457,7 @@ pass	common	builtin-set:395	variables set before set -a are not exported
 pass	common	builtin-set:405	set -a exports local variables
 pass	zsh-specific	builtin-set:417	set -a exports declare variables
 pass	common	builtin-special:4	true is not special; prefix assignments don't persist, it can be redefined
-FAIL	bash-specific	builtin-special:30	Prefix assignments persist after special builtins, like : (set -o posix)
+pass	bash-specific	builtin-special:30	Prefix assignments persist after special builtins, like : (set -o posix)
 pass	sh-specific	builtin-special:30	Prefix assignments persist after special builtins, like : (set -o posix)
 pass	zsh-specific	builtin-special:30	Prefix assignments persist after special builtins, like : (set -o posix)
 pass	sh-specific	builtin-special:52	Prefix assignments persist after readonly, but NOT exported (set -o posix)
@@ -2857,7 +2857,7 @@ pass	common	subshell:9	Subshell with redirects
 pass	common	temp-binding:7	More eval 'local v='
 pass	sh-specific	temp-binding:40	Temp bindings with local
 pass	zsh-specific	temp-binding:40	Temp bindings with local
-FAIL	bash-specific	temp-binding:84	Temp bindings with unset
+pass	bash-specific	temp-binding:84	Temp bindings with unset
 pass	zsh-specific	temp-binding:84	Temp bindings with unset
 pass	common	temp-binding:156	FOO=bar $unset - temp binding, then empty argv from unquoted unset var (#2411)
 FAIL	bash-specific	tilde:3	~ expansion in assignment

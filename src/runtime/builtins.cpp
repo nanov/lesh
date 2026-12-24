@@ -2004,9 +2004,13 @@ builtin_result builtin_unset(shell_state& state, char** argv) {
 			status = 2;
 		}
 	}
-	// zsh: status 1, which try_run_builtin turns into the error abort.
-	if (status != 0 && state.opts().on(zsh_opt::opt::errorabort))
+	// zsh: status 1, which try_run_builtin turns into the error abort. In
+	// bash's posix mode it ends a script, as POSIX has it.
+	if (status != 0 && state.opts().on(zsh_opt::opt::errorabort)) {
+		if ((state.opts().shopts & shopt::kPosix) != 0)
+			return {1};
 		return {1, control_flow::normal, 1, failure_kind::operational};
+	}
 	return {status};
 }
 
@@ -5690,7 +5694,7 @@ builtin_result builtin_shift(shell_state& state, char** argv) {
 			if (argv[operand][0] == '-' && state.current_emulation().shell == emulation::bash &&
 			    is_unsigned_integer(argv[operand] + 1)) {
 				report("shift: %s: shift count out of range", argv[operand]);
-				return {1};
+				return {1, control_flow::normal, 1, failure_kind::operational};
 			}
 			return {report_bad_number("shift", argv[operand], parsed.status)};
 		}
@@ -5702,7 +5706,7 @@ builtin_result builtin_shift(shell_state& state, char** argv) {
 			if ((state.opts().shopts & shopt::kShiftVerbose) != 0)
 				report("shift: %s: shift count out of range",
 				       argv[operand] != nullptr ? argv[operand] : "1");
-			return {1};
+			return {1, control_flow::normal, 1, failure_kind::operational};
 		}
 		report("shift: can't shift that many");
 		// TWO, the same as the operand that would not parse above it (#73).
@@ -6343,7 +6347,9 @@ int report_bad_number(std::string_view builtin, std::string_view operand,
 
 void print_alias(const shell_state& state, std::string_view name, std::string_view value) {
 	const emulation shell = state.current_emulation().shell;
-	std::printf("%s%.*s=", shell == emulation::bash ? "alias " : "", static_cast<int>(name.size()),
+	std::printf("%s%.*s=", 
+	            shell == emulation::bash && (state.opts().shopts & shopt::kPosix) == 0 ? "alias " : "",
+	             static_cast<int>(name.size()),
 	            name.data());
 	if (shell == emulation::zsh || shell == emulation::lesh) {
 		output_sink out;
@@ -6922,13 +6928,14 @@ bool run_builtin(shell_state& state, const builtin_lookup& found, char** argv,
 		// In bash the builtin fails and the line goes on.
 		if (out.status != 0 && shell_state::take_readonly_report() &&
 		    state.opts().on(zsh_opt::opt::errorabort)) {
-			if (state.current_emulation().shell == emulation::bash) {
-				out.status = 1;
+			if (state.current_emulation().shell != emulation::bash) {
+				out.flow = control_flow::exit_shell;
+				out.failure = failure_kind::aborts;
 				return true;
 			}
-			out.flow = control_flow::exit_shell;
-			out.failure = failure_kind::aborts;
-			return true;
+			out.status = 1;
+			if ((state.opts().shopts & shopt::kPosix) == 0)
+				return true;
 		}
 
 		// POSIX 2.8.1: a failing SPECIAL builtin exits a non-interactive shell. The

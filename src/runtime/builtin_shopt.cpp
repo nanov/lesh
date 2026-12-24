@@ -34,7 +34,7 @@ constexpr std::array kSetNames = {
 	set_name{"monitor", 'm'}, set_name{"noclobber", 'C'}, set_name{"noexec", 'n'},
 	set_name{"noglob", 'f'}, set_name{"nolog"}, set_name{"notify", 'b'}, set_name{"nounset", 'u'},
 	set_name{"onecmd", 't', true}, set_name{"physical", 'P'}, set_name{"pipefail"},
-	set_name{"posix", '\0', true}, set_name{"privileged", 'p'}, set_name{"verbose", 'v'},
+	set_name{"posix", '\0', false, shopt::kPosix}, set_name{"privileged", 'p'}, set_name{"verbose", 'v'},
 	set_name{"vi"}, set_name{"xtrace", 'x'},
 };
 
@@ -96,6 +96,16 @@ option_change set_bash_option(shell_state& state, std::string_view name, bool en
 		return enable == set_name_on(state, *one) ? option_change::applied : option_change::refused;
 	if (one->bit != 0) {
 		state.set_shopt_bit(one->bit, enable);
+		// Posix mode: special builtins come before functions, their errors end
+		// a script and an assignment before one stays; a script has aliases.
+		if (one->bit == shopt::kPosix) {
+			(void)change_option_word(state, "posixbuiltins", enable);
+			(void)change_option_word(state, "aliases", enable || state.interactive());
+			if (enable)
+				(void)state.set("POSIXLY_CORRECT", "y");
+			else
+				(void)state.unset("POSIXLY_CORRECT");
+		}
 		return option_change::applied;
 	}
 	if (one->name == "monitor") {

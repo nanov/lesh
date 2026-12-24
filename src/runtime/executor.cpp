@@ -4749,7 +4749,7 @@ int tree_walking_executor::run_for(const tree& t, node_index n) {
 		} else if (!_state.set(var, item)) {
 			shell_state::report_readonly({}, var);
 			if (_state.current_emulation().shell == emulation::bash)
-				return 1;  // and the line goes on
+				return posix_error(1);  // and the line goes on
 			return assignment_error();
 		}
 		status = run_node(t, t.child_of(self, word_count));
@@ -4922,7 +4922,7 @@ byte_read read_select_line(shell_state& state, tl::string& line) {
 		if (!_state.set(var, item)) {
 			shell_state::report_readonly({}, var);
 			if (_state.current_emulation().shell == emulation::bash)
-				return 1;  // and the line goes on
+				return posix_error(1);  // and the line goes on
 			return assignment_error();
 		}
 		status = run_node(t, t.child_of(self, self.children_count - 1));
@@ -5702,7 +5702,7 @@ int tree_walking_executor::run_source(std::string_view source, bool echo_as_read
 		// An interactive shell outlives the error, and the rest of the text is
 		// not read, as in bash.
 		if (parsed.has_errors()) [[unlikely]]
-			return status;
+			return posix_error(status);
 	}
 	return status;
 }
@@ -5829,7 +5829,7 @@ bool tree_walking_executor::search_path_for_dot(std::string_view name,
 		if (_state.current_emulation().shell == emulation::bash) {
 			report("%s: %s", path.c_str(), std::strerror(errno));
 			status = 1;
-			return true;
+			return !bash_posix();
 		}
 		if (_state.opts().on(zsh_opt::opt::zshdiagnostics)) [[unlikely]]
 			return dot_not_found(operand, errno, status);
@@ -6005,6 +6005,11 @@ int tree_walking_executor::run_function_definition(const tree& t, node_index n) 
 			if (expansion_failed(ex))
 				return 1;
 			name = tl::string{expanded};
+		}
+		if ((_state.opts().shopts & shopt::kPosix) != 0 &&
+		    classify_builtin(_state, name.view()) == builtin_kind::special) [[unlikely]] {
+			report("`%s': is a special builtin", name.c_str());
+			return posix_error(2);
 		}
 		// Recorded in SHELL STATE, which COPIES the body into storage the function
 		// owns (#234): `t` may be an `eval`'s or a dot script's tree, and dies with
@@ -7725,8 +7730,8 @@ bool tree_walking_executor::bind_prefix(const tl::arena_array<std::string_view>&
 }
 
 bool tree_walking_executor::prefix_persists(bool special, const command_prefix& cmd) const noexcept {
-	return special && !cmd.present && special_builtins_fatal() &&
-	       _state.current_emulation().shell != emulation::bash;
+	// posixbuiltins is on in bash only in its posix mode.
+	return special && !cmd.present && special_builtins_fatal();
 }
 
 void tree_walking_executor::restore_saved_prefix(size_t mark) {
@@ -9839,6 +9844,8 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 		// bash runs the command without the refused one (#469).
 		if (redirected && _state.current_emulation().shell == emulation::bash) {
 			(void)shell_state::take_readonly_report();
+			if (bash_posix() && !_state.interactive()) [[unlikely]]
+				return posix_error(1);
 			for (size_t k = i + 1; k < assignments.size(); ++k)
 				assignments[k - 1] = assignments[k];
 			assignments.truncate(assignments.size() - 1);
