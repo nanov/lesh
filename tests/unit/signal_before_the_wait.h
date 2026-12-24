@@ -16,14 +16,15 @@
 
 namespace lesh::testing {
 
-// Raises `signo` once, at the first wait after its trap is set; it must be at its
+// Raises `signo` once, at the `at`-th wait after its trap is set; it must be at its
 // default action before that. At the wait after
 // that it gives `fifo` a writer, so that a second open of it succeeds. A
 // watchdog kills the process if a wait goes on for good: a failure, not a hang.
 class signal_before_the_wait {
 public:
-	explicit signal_before_the_wait(int signo, std::string fifo = {}) {
+	explicit signal_before_the_wait(int signo, std::string fifo = {}, int at = 1) {
 		_signo = signo;
+		_waits = at;
 		_fifo = std::move(fifo);
 		const pid_t parent = ::getpid();
 		_watchdog = ::fork();
@@ -52,12 +53,14 @@ private:
 		// guard put the disposition back behind the shell's back.
 		struct sigaction now {};
 		if (_signo != 0) {
-			if (::sigaction(_signo, nullptr, &now) == 0 && now.sa_handler != SIG_DFL)
+			if (::sigaction(_signo, nullptr, &now) == 0 && now.sa_handler != SIG_DFL &&
+			    --_waits == 0)
 				(void)::raise(std::exchange(_signo, 0));
 		} else if (_writer < 0 && !_fifo.empty())
 			_writer = ::open(_fifo.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
 	}
 	static inline int _signo = 0;
+	static inline int _waits = 0;
 	static inline int _writer = -1;
 	static inline std::string _fifo;
 	pid_t _watchdog = -1;

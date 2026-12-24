@@ -3471,6 +3471,16 @@ TEST(UiPtyExecution, ControlCEndsWaitAndSelectInBothModes) {
 		ASSERT_TRUE(shell.wait_for(kPrompt, ++prompts)) << mode_name(execution);
 		interrupted("echo go-$((1 + 2)); wait", "go-3", "t=130.");
 		EXPECT_TRUE(shell.wait_for("tr2ap")) << mode_name(execution) << "; saw: " << shell.seen();
+		// `read` runs the trap at once and goes on.
+		shell.type("echo go-$((2 + 2)); read x\r");
+		ASSERT_TRUE(shell.wait_for("go-4")) << mode_name(execution);
+		shell.type("\x03");
+		ASSERT_TRUE(shell.wait_for("tr2ap", 2)) << mode_name(execution) << "; saw: " << shell.seen();
+		shell.type("line\r");
+		ASSERT_TRUE(shell.wait_for(kPrompt, ++prompts)) << mode_name(execution);
+		shell.type("echo \"r=$?-$x.\"\r");
+		EXPECT_TRUE(shell.wait_for("r=0-line.")) << mode_name(execution) << "; saw: " << shell.seen();
+		ASSERT_TRUE(shell.wait_for(kPrompt, ++prompts)) << mode_name(execution);
 		shell.type("kill $!; exit\r");
 	}
 }

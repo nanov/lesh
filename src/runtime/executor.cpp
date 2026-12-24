@@ -1217,6 +1217,12 @@ int tree_walking_executor::open_ends_for() const {
 //
 // Any other signal, a child's exit above all, and any other file: open again.
 int tree_walking_executor::open_target(char* path, int flags) {
+	if (g_caught == 0) [[likely]]
+		return ::open(path, flags, 0666);
+	return open_unless_signalled(path, flags);
+}
+
+[[gnu::cold, gnu::noinline]] int tree_walking_executor::open_unless_signalled(char* path, int flags) {
 	const emulation shell = _state.current_emulation().shell;
 	for (;;) {
 		int signo = 0;
@@ -3494,6 +3500,7 @@ int tree_walking_executor::run_command_list(const tree& t, node_index list,
 			}
 			_flow = control_flow::normal;
 			_input_ended = true;
+			status = _state.last_status();  // a trap's `return` decides it too
 			break;
 		}
 		// A `break` or `continue` cannot reach here in the shell's own process: with
@@ -4008,9 +4015,13 @@ void tree_walking_executor::run_pending_traps() {
 		// status of the `kill` the trap interrupted (exit-p.tst:83). Only when the
 		// body exited - otherwise the status around the trap is preserved, which is
 		// what makes `trap '(exit 2)' EXIT; (exit 1); exit` still exit 1.
-		if (_exit_requested)
+		// So does a `return` in it, but not a function's in zsh.
+		if (_flow == control_flow::return_from)
+			_trap_returned = in_trap;
+		if (_exit_requested || (_flow == control_flow::return_from &&
+		                        (!_state.like_zsh() || at_the_top()))) {
 			_state.set_last_status(in_trap);
-		else {
+		} else {
 			_state.set_last_status(saved);
 			_exit_requested = leaving;
 		}
@@ -4040,6 +4051,45 @@ void tree_walking_executor::run_pending_traps() {
 	// odd one out. Nothing in the conformance suite asserts it - every case runs
 	// `echo ok` next - so the two shells that agree win.
 	_state.set_last_status(128 + interrupted_by);
+}
+
+// A trapped signal while `read` or `select` waits for input: the trap runs at
+// once and the wait goes on, as in zsh and bash. What its body may do to the
+// command, measured:
+//
+//   exit, or an error that ends the shell    the command goes with it;
+//   return                 zsh: read is over with what it has, status 1; at
+//                          the top the script ends with `return`'s.
+//                          bash: with nothing assigned, and `return`'s status;
+//   break, continue        zsh: the same as `return`. bash: the wait goes on,
+//                          and the loop hears of it afterwards (end_wait).
+shell_state::trap_in_wait tree_walking_executor::run_traps_in_wait() {
+	using trap_in_wait = shell_state::trap_in_wait;
+	run_pending_traps();
+	if (_exit_requested)
+		return trap_in_wait::leaves;
+	if (_flow == control_flow::normal)
+		return trap_in_wait::goes_on;
+	if (_flow == control_flow::interrupted)
+		return trap_in_wait::leaves;
+	if (_state.like_zsh())
+		return _flow == control_flow::return_from && at_the_top() ? trap_in_wait::leaves
+		                                                          : trap_in_wait::ends;
+	if (_flow == control_flow::return_from)
+		return trap_in_wait::leaves;
+	_held_flow = std::exchange(_flow, control_flow::normal);
+	_held_level = _flow_level;
+	return trap_in_wait::goes_on;
+}
+
+void tree_walking_executor::end_wait() {
+	if (_held_flow == control_flow::normal)
+		return;
+	const control_flow held = std::exchange(_held_flow, control_flow::normal);
+	if (_flow == control_flow::normal && !_exit_requested) {
+		_flow = held;
+		_flow_level = _held_level;
+	}
 }
 
 // Runs the EXIT trap, once, on the way out. True when the BODY itself exited, in
@@ -4377,6 +4427,9 @@ int tree_walking_executor::run_loop(const tree& t, node_index n, bool until) {
 			// more time before the check after it noticed (#52).
 			if (_flow == control_flow::interrupted)
 				return status;
+			// `while return 5`, or a `return` in a trap that ran there: the
+			// function's status is the condition's.
+			return cond;
 		}
 		const bool keep_going = until ? (cond != 0) : (cond == 0);
 		if (!keep_going) {
@@ -4624,10 +4677,27 @@ byte_read read_select_line(shell_state& state, tl::string& line) {
 			std::string_view prompt = "?# ";
 			(void)_state.lookup("PS3", prompt);
 			std::fwrite(prompt.data(), 1, prompt.size(), stderr);
-			if (const byte_read got = read_select_line(_state, line); got != byte_read::byte) {
-				std::fputc('\n', stderr);
-				return got == byte_read::end ? status : 128 + (hung_up() ? SIGHUP : SIGINT);
+			const byte_read got = read_select_line(_state, line);
+			if (got != byte_read::byte) [[unlikely]] {
+				if (got == byte_read::left)
+					return _state.last_status();
+				if (got != byte_read::trapped)
+					std::fputc('\n', stderr);
+				if (got == byte_read::interrupted)
+					return 128 + (hung_up() ? SIGHUP : SIGINT);
 			}
+			end_wait();
+			if (_flow != control_flow::normal) [[unlikely]] {
+				bool should_break = false;
+				(void)consume_loop_flow(should_break);
+				if (_flow == control_flow::return_from)
+					return _trap_returned;
+				if (should_break || _flow != control_flow::normal)
+					return status;
+				continue;
+			}
+			if (got != byte_read::byte)
+				return status;
 			if (!line.empty())
 				break;
 			write_select_menu(items, columns);
