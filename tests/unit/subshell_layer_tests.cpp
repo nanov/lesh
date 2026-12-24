@@ -730,6 +730,40 @@ TEST_F(SubshellLayerEquivalence, ConstructsAndBuiltins) {
 	          "a\n123 []\n2 []\nA\n3\n2 b c 0\n1\n");
 }
 
+// $ZSH_SUBSHELL and bash's $BASH_SUBSHELL are one count, whichever of the
+// subshells had a process. bash expands a stage's words before it counts it.
+TEST_F(SubshellLayerEquivalence, SubshellsAreCountedAlike) {
+	const std::string script =
+		"n() { echo ${BASH_SUBSHELL:-$ZSH_SUBSHELL}; }\n"
+		"echo \"$( (n) )\" $( (n; (n)) ) $(n | cat) $( (n) | cat) \"$(echo $(n))\"\n"
+		"(n) | cat; ( (n) ) | cat; (n) 2>/dev/null | cat; (n) & wait; { (n); } & wait\n"
+		"(n; echo $(n)); (cd /; (n))\n"
+		"echo ${BASH_SUBSHELL:-$ZSH_SUBSHELL} | cat; echo $(n) | cat; n | cat\n";
+	const std::string both = "2 2 3 2 2 2\n1\n2\n1\n1\n2\n1\n2\n2\n";
+	EXPECT_EQ(run(script).out, both + "1\n2\n1\n");
+	EXPECT_EQ(run_in(script, "", "--emulate bash").out, both + "0\n1\n1\n");
+}
+
+// `local -` (#469), and zsh's words switched off and suffix aliases (#347),
+// inside every kind of subshell.
+TEST_F(SubshellLayerEquivalence, LocalOptionsAndRareGrammar) {
+	const std::string local =
+		"f() { local -; set -fu; echo \"${-//[!uf]}\"; x=$(local -; set +f; echo \"${-//[!uf]}\"); echo $x; }\n"
+		"f; (f); f | cat; echo $(f; echo \"${-//[!uf]}.\"); trap 'f' USR1; kill -USR1 $$; echo \"${-//[!uf]}.\"\n"
+		"w() { (exit 6) & wait -n; echo $?; }; w; (w); echo $(w); w | cat\n";
+	const std::string words =
+		"alias -s txt=print; disable -r time; eval 'time() { print T $1 }'\n"
+		"print $[1+2] $(a.txt $[ 3 * 4 ]) \"${@:-$(time d)}\" $(print $(time a) | cat) ${${:-$(b.txt q)}##*.}\n"
+		"print foo.txt | read v; a.txt one | { read v; time $v }; x=$(time 1; b.txt 2); print $x\n";
+	const char* const lanes[] = {"", "LESH_SUBSHELL=fork ", "LESH_SPAWN=fork "};
+	for (const char* lane : lanes) {
+		EXPECT_EQ(run_in(local, lane, "--emulate bash").out,
+		          "fu\nu\nfu\nu\nfu\nu\nfu u .\nfu\nu\n.\n6\n6\n6\n6\n") << lane;
+		EXPECT_EQ(run_in(words, lane, "").out,
+		          "3 a.txt 12 T d T a txt q\nT a.txt one\nT 1\nb.txt 2\n") << lane;
+	}
+}
+
 TEST_F(SubshellLayerEquivalence, StateComesBack) {
 	EXPECT_EQ(run("T=$PWD; a=1; set -- p q r\n"
 	              "x=$(a=2; cd /; set -- s t; shift; readonly ro=1; export EX=x;"

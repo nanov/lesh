@@ -1404,6 +1404,13 @@ private:
 				if (zsh())
 					return output_format();
 				break;
+			case '?':
+				// zsh's `$((?))`, the last status.
+				if (zsh()) {
+					++_p;
+					return static_cast<V>(_vars.status_value());
+				}
+				break;
 			case '.':
 				if (zsh() && is_digit(peek(1)))
 					return number_slowly(_p);

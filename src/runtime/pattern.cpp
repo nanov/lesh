@@ -77,6 +77,8 @@ namespace {
 	if (name == "print")  return c >= 0x20 && c < 0x7f;
 	if (name == "graph")  return c > 0x20 && c < 0x7f;
 	if (name == "punct")  return c > 0x20 && c < 0x7f && !(lower || upper || digit);
+	// zsh's own (#347): a character of a parameter's name.
+	if (name == "IDENT")  return lower || upper || digit || c == '_';
 	return false;
 }
 
@@ -85,6 +87,8 @@ namespace {
 // in no class.
 [[gnu::noinline]] bool in_wide_class(std::string_view name, char32_t c) {
 	unicode::posix_class k{};
+	if (name == "IDENT")
+		name = "alnum";
 	if (c > 0x10FFFF || !unicode::posix_class_named(name, k))
 		return false;
 	return unicode::in_class(k, c);

@@ -1,5 +1,8 @@
 #include "runtime/glob.h"
 
+#include "leshtl/small_string.h"
+#include "leshtl/vector.h"
+#include "runtime/expander.h"
 #include "runtime/pattern.h"
 #include "runtime/zpattern.h"
 #include "substrate/numeric.h"
@@ -8,6 +11,8 @@
 #include <cstring>
 #include <ctime>
 #include <dirent.h>
+#include <grp.h>
+#include <pwd.h>
 #include <sys/stat.h>
 #include <tuple>
 #include <unistd.h>
@@ -162,6 +167,59 @@ size_t exclusion_at(std::string_view p) noexcept {
 	return std::string_view::npos;
 }
 
+// `f`'s specification against a file's mode: `644`, `=644`, `-22`, `+111` with
+// `?` for any digit, or a list of chmod's symbolic clauses.
+bool mode_holds(std::string_view spec, mode_t mode) noexcept {
+	mode &= 07777;
+	size_t i = 0;
+	while (i < spec.size()) {
+		const size_t end = std::min(spec.find(',', i), spec.size());
+		std::string_view clause = spec.substr(i, end - i);
+		i = end + 1;
+		if (clause.empty())
+			return false;
+		mode_t who = 0;
+		size_t at = 0;
+		for (; at < clause.size() && std::string_view{"ugoa"}.find(clause[at]) != std::string_view::npos; ++at)
+			who |= clause[at] == 'u' ? 04700 : clause[at] == 'g' ? 02070
+			     : clause[at] == 'o' ? 01007 : 07777;
+		if (who == 0)
+			who = 07777;
+		const char op = at < clause.size() && std::string_view{"+-="}.find(clause[at]) != std::string_view::npos
+		                    ? clause[at++] : '=';
+		mode_t bits = 0;
+		mode_t mask = 0;  // what `=` compares
+		if (at < clause.size() && ((clause[at] >= '0' && clause[at] <= '7') || clause[at] == '?')) {
+			for (; at < clause.size(); ++at) {
+				const char d = clause[at];
+				if (d != '?' && (d < '0' || d > '7'))
+					return false;
+				bits = static_cast<mode_t>(bits << 3 | (d == '?' ? 0 : d - '0'));
+				mask = static_cast<mode_t>(mask << 3 | (d == '?' ? 0 : 7));
+			}
+			if (clause.find('?') == std::string_view::npos)
+				mask = 07777;
+		} else {
+			for (; at < clause.size(); ++at) {
+				switch (clause[at]) {
+				case 'r': bits |= 0444; break;
+				case 'w': bits |= 0222; break;
+				case 'x': bits |= 0111; break;
+				case 's': bits |= 06000; break;
+				case 't': bits |= 01000; break;
+				default: return false;
+				}
+			}
+			bits &= who;
+			mask = who & 0777;
+		}
+		if (op == '+' ? (mode & bits) != bits : op == '-' ? (mode & bits) != 0
+		                                                  : (mode & mask) != (bits & mask))
+			return false;
+	}
+	return true;
+}
+
 // One qualifier's test of a file. `st` is lstat's answer, or stat's after `-`.
 bool qualifier_holds(const glob_qualifiers::test& t, const struct stat& st, const char* path,
                      time_t now) noexcept {
@@ -191,6 +249,12 @@ bool qualifier_holds(const glob_qualifiers::test& t, const struct stat& st, cons
 	case 'S': return (m & S_ISGID) != 0;
 	case 't': return (m & S_ISVTX) != 0;
 	case 'U': return st.st_uid == ::geteuid();
+	case 'G': return st.st_gid == ::getegid();
+	case 'u': return st.st_uid == static_cast<uid_t>(t.value);
+	case 'g': return st.st_gid == static_cast<gid_t>(t.value);
+	case 'd': return st.st_dev == static_cast<dev_t>(t.value);
+	case 'l': return compare(static_cast<int64_t>(st.st_nlink));
+	case 'f': return mode_holds(t.code, m);
 	case 'L': return compare((static_cast<int64_t>(st.st_size) + t.unit - 1) / t.unit);
 	case 'm': return age(st.st_mtime);
 	case 'a': return age(st.st_atime);
@@ -217,10 +281,12 @@ bool qualifier_holds(const glob_qualifiers::test& t, const struct stat& st, cons
 }
 
 // Whether `path` passes the qualifiers' tests: every test of one `,`
-// alternative.
-bool qualifiers_hold(const glob_qualifiers& q, const char* path, time_t now) noexcept {
+// alternative, in order, so the code of an `e` sees only what the tests before
+// it passed.
+glob_reply qualifiers_hold(const glob_qualifiers& q, const char* path, time_t now,
+                           tl::vector<tl::small_string>& replies) {
 	if (q.count == 0)
-		return true;
+		return glob_reply::keep;
 	struct stat own;
 	struct stat target;
 	const bool have_own = ::lstat(path, &own) == 0;
@@ -231,6 +297,14 @@ bool qualifiers_hold(const glob_qualifiers& q, const char* path, time_t now) noe
 			const glob_qualifiers::test& t = q.tests[i];
 			if (t.group != g)
 				continue;
+			if (t.kind == 'e') [[unlikely]] {
+				const glob_reply answer =
+					q.runner->run_glob_code(t.code, path, "globqual", replies);
+				if (answer == glob_reply::leaving)
+					return answer;
+				all = (answer == glob_reply::keep) != t.negate;
+				continue;
+			}
 			const struct stat* st = have_own ? &own : nullptr;
 			if (t.follow) {
 				if (have_target < 0)
@@ -242,9 +316,9 @@ bool qualifiers_hold(const glob_qualifiers& q, const char* path, time_t now) noe
 			all = holds != t.negate;
 		}
 		if (all)
-			return true;
+			return glob_reply::keep;
 	}
-	return false;
+	return glob_reply::drop;
 }
 
 bool numeric_before(std::string_view a, std::string_view b) noexcept;
@@ -252,20 +326,47 @@ bool numeric_before(std::string_view a, std::string_view b) noexcept;
 struct sort_entry {
 	std::string_view path;
 	int64_t keys[glob_qualifiers::kMaxSorts];
+	const std::string_view* texts;  // the keys of `oe`, null without one
 };
 
 // The qualifiers' tests over out[base..], and `Y`'s limit in the order the
-// walk found them, as zsh's short-circuit takes the first it meets.
-void filter_qualified(const glob_qualifiers& q, tl::arena_array<std::string_view>& out,
-                      size_t base) {
+// walk found them, as zsh's short-circuit takes the first it meets. False when
+// a qualifier's code is leaving the shell.
+bool filter_qualified(tl::arena_blocks& blocks, const glob_qualifiers& q,
+                      tl::arena_array<std::string_view>& out, size_t base) {
 	const time_t now = ::time(nullptr);
-	size_t kept = base;
-	for (size_t i = base; i < out.size(); ++i)
-		if (qualifiers_hold(q, out[i].data(), now))
-			out[kept++] = out[i];
-	out.truncate(kept);
+	tl::vector<tl::small_string> replies;
+	if (q.has_code) [[unlikely]] {
+		// The code may leave several names for one, or another.
+		tl::arena_array<std::string_view> found{blocks.pool(), out.size() - base};
+		for (size_t i = base; i < out.size(); ++i) {
+			replies.clear();
+			const glob_reply answer = qualifiers_hold(q, out[i].data(), now, replies);
+			if (answer == glob_reply::leaving) {
+				q.leaving = true;
+				out.truncate(base);
+				return false;
+			}
+			if (answer == glob_reply::drop)
+				continue;
+			if (replies.empty())
+				found.push(out[i]);
+			for (const tl::small_string& reply : replies)
+				found.push(intern(blocks, reply.view()));
+		}
+		out.truncate(base);
+		for (const std::string_view name : found)
+			out.push(name);
+	} else {
+		size_t kept = base;
+		for (size_t i = base; i < out.size(); ++i)
+			if (qualifiers_hold(q, out[i].data(), now, replies) == glob_reply::keep)
+				out[kept++] = out[i];
+		out.truncate(kept);
+	}
 	if (q.limit > 0 && out.size() - base > static_cast<size_t>(q.limit))
 		out.truncate(base + static_cast<size_t>(q.limit));
+	return true;
 }
 
 // The qualifiers' order and subscript, over out[base..].
@@ -278,7 +379,27 @@ void apply_qualifiers(tl::arena_blocks& blocks, const glob_qualifiers& q,
 	if (q.sort_count != 0 && !unsorted && n > 1) {
 		tl::arena_array<sort_entry> entries{blocks.pool(), n};
 		for (size_t i = base; i < out.size(); ++i) {
-			sort_entry e{out[i], {}};
+			sort_entry e{out[i], {}, nullptr};
+			if (q.has_code) [[unlikely]] {
+				auto* const texts = reinterpret_cast<std::string_view*>(blocks.take(
+					sizeof(std::string_view) * glob_qualifiers::kMaxSorts, alignof(std::string_view)));
+				for (uint8_t k = 0; k < q.sort_count; ++k) {
+					texts[k] = out[i];
+					if (q.sorts[k] != 'e')
+						continue;
+					tl::vector<tl::small_string> replies;
+					const glob_reply answer =
+						q.runner->run_glob_code(q.sort_code[k], out[i], "globsort", replies);
+					if (answer == glob_reply::leaving) {
+						q.leaving = true;
+						out.truncate(base);
+						return;
+					}
+					if (!replies.empty())
+						texts[k] = intern(blocks, replies[0].view());
+				}
+				e.texts = texts;
+			}
 			struct stat st;
 			const bool have = ::lstat(out[i].data(), &st) == 0;
 			for (uint8_t k = 0; k < q.sort_count; ++k) {
@@ -304,9 +425,11 @@ void apply_qualifiers(tl::arena_blocks& blocks, const glob_qualifiers& q,
 		const bool numeric = q.numeric;
 		std::sort(entries.begin(), entries.end(), [&](const sort_entry& a, const sort_entry& b) {
 			for (uint8_t k = 0; k < q.sort_count; ++k) {
-				if (q.sorts[k] == 'n') {
-					const bool lt = numeric ? numeric_before(a.path, b.path) : a.path < b.path;
-					const bool gt = numeric ? numeric_before(b.path, a.path) : b.path < a.path;
+				if (q.sorts[k] == 'n' || q.sorts[k] == 'e') {
+					const std::string_view x = q.sorts[k] == 'e' ? a.texts[k] : a.path;
+					const std::string_view y = q.sorts[k] == 'e' ? b.texts[k] : b.path;
+					const bool lt = numeric ? numeric_before(x, y) : x < y;
+					const bool gt = numeric ? numeric_before(y, x) : y < x;
 					if (lt != gt)
 						return q.descending[k] ? gt : lt;
 					continue;
@@ -394,7 +517,7 @@ bool expand_walk(tl::arena_blocks& blocks, std::string_view pattern,
 	      needs_extended(pattern, static_cast<uint8_t>(dialect & ~pattern_nocase))))
 		return false;
 	if (pattern.empty()) [[unlikely]]
-		return false;
+		return q != nullptr;  // `(N)` alone: no file has no name
 
 	const auto names_dialect = static_cast<uint8_t>(
 		(flags & glob_plain_names) != 0 ? dialect & ~pattern_nocase : dialect);
@@ -563,7 +686,8 @@ bool expand_walk(tl::arena_blocks& blocks, std::string_view pattern,
 	}
 
 	if (q != nullptr) [[unlikely]]
-		filter_qualified(*q, out, base);
+		if (!filter_qualified(blocks, *q, out, base))
+			return true;
 
 	// POSIX requires the matches collated over the WHOLE pathname, byte-wise: a
 	// per-directory sort is not enough, because the separator takes part. `a/f`
@@ -673,7 +797,7 @@ size_t find_glob_qualifiers(std::string_view p, bool bare, bool hash_q, bool ksh
 			--depth;
 		}
 	}
-	if (depth != 0 || open == std::string_view::npos || open == 0)
+	if (depth != 0 || open == std::string_view::npos)
 		return std::string_view::npos;
 	const std::string_view inside = p.substr(open + 1, p.size() - open - 2);
 	if (inside.size() >= 2 && inside[0] == '#' && inside[1] == 'q')
@@ -681,7 +805,7 @@ size_t find_glob_qualifiers(std::string_view p, bool bare, bool hash_q, bool ksh
 	if (!bare || inside.empty() || inside[0] == '#')
 		return std::string_view::npos;
 	// zsh reads `*(...)` as qualifiers even under kshglob.
-	if (ksh && std::string_view{"@+?!"}.find(p[open - 1]) != std::string_view::npos)
+	if (ksh && open > 0 && std::string_view{"@+?!"}.find(p[open - 1]) != std::string_view::npos)
 		return std::string_view::npos;
 	for (size_t i = 0; i < inside.size(); ++i) {
 		if (inside[i] == '\\') {
@@ -694,7 +818,9 @@ size_t find_glob_qualifiers(std::string_view p, bool bare, bool hash_q, bool ksh
 	return open;
 }
 
-bool parse_glob_qualifiers(std::string_view text, glob_qualifiers& q, char& bad) noexcept {
+const char* parse_glob_qualifiers(tl::arena_blocks& blocks, std::string_view text,
+                                  glob_qualifiers& q, char& bad) {
+	constexpr const char* kUnknown = "unknown file attribute: %c";
 	size_t i = 0;
 	if (text.size() >= 2 && text[0] == '#' && text[1] == 'q')
 		i = 2;
@@ -713,6 +839,49 @@ bool parse_glob_qualifiers(std::string_view text, glob_qualifiers& q, char& bad)
 			v = -v;
 		return digits.consumed != 0;
 	};
+	// `e:code:`, `P:word:` and `u:name:`: the text between a character, quoted or
+	// not, and the next of it. False without the second.
+	const auto delimited = [&](std::string_view& word) {
+		const auto next = [&](size_t& at) {
+			at += text[at] == '\\' && at + 1 < text.size();
+			return text[at];
+		};
+		if (i >= text.size())
+			return false;
+		char close = next(i);
+		++i;
+		constexpr std::string_view kOpen{"[{<("};
+		if (const size_t pair = kOpen.find(close); pair != std::string_view::npos)
+			close = "]}>)"[pair];
+		const size_t start = i;
+		while (i < text.size()) {
+			const size_t at = i;
+			if (next(i) == close) {
+				char* const plain = blocks.take(at - start + 1, 1);
+				const size_t n = remove_pattern_escapes(text.substr(start, at - start), plain);
+				plain[n] = '\0';
+				word = {plain, n};
+				++i;
+				return true;
+			}
+			++i;
+		}
+		return false;
+	};
+	// The code of `e` and `+`.
+	const auto code = [&](char c, std::string_view& out) {
+		q.has_code = true;
+		if (c == 'e')
+			return delimited(out);
+		const size_t start = i;
+		while (i < text.size() && ((text[i] >= '0' && text[i] <= '9') || text[i] == '_' ||
+		                           ((text[i] | 0x20) >= 'a' && (text[i] | 0x20) <= 'z') ||
+		                           static_cast<unsigned char>(text[i]) >= 0x80))
+			++i;
+		out = text.substr(start, i - start);
+		return !out.empty();
+	};
+	constexpr const char* kUnended = "missing end of string";
 	while (i < text.size()) {
 		const char c = text[i++];
 		switch (c) {
@@ -721,13 +890,13 @@ bool parse_glob_qualifiers(std::string_view text, glob_qualifiers& q, char& bad)
 		case ',':
 			if (q.groups == 255) {
 				bad = c;
-				return false;
+				return kUnknown;
 			}
 			++q.groups;
 			negate = false;
 			follow = false;
 			continue;
-		case ':': q.modifiers = text.substr(i); return true;
+		case ':': q.modifiers = text.substr(i); return nullptr;
 		case 'N': q.null_glob = true; continue;
 		case 'D': q.dots = true; continue;
 		case 'n': q.numeric = true; continue;
@@ -741,17 +910,24 @@ bool parse_glob_qualifiers(std::string_view text, glob_qualifiers& q, char& bad)
 			}
 			if (!number(q.limit)) {
 				bad = c;
-				return false;
+				return kUnknown;
 			}
 			continue;
 		case 'o':
 		case 'O': {
-			if (i >= text.size() || std::string_view{"nLmacdN"}.find(text[i]) == std::string_view::npos ||
+			if (i >= text.size() || std::string_view{"nLmacdNe+"}.find(text[i]) == std::string_view::npos ||
 			    q.sort_count == glob_qualifiers::kMaxSorts) {
 				bad = c;
-				return false;
+				return kUnknown;
 			}
-			q.sorts[q.sort_count] = text[i++];
+			const char order = text[i++];
+			if (order == 'e' || order == '+') {
+				if (!code(order, q.sort_code[q.sort_count]))
+					return kUnended;
+				q.sorts[q.sort_count] = 'e';
+			} else {
+				q.sorts[q.sort_count] = order;
+			}
 			q.descending[q.sort_count] = c == 'O';
 			++q.sort_count;
 			continue;
@@ -759,39 +935,84 @@ bool parse_glob_qualifiers(std::string_view text, glob_qualifiers& q, char& bad)
 		case '[': {
 			if (!number(q.first)) {
 				bad = c;
-				return false;
+				return kUnknown;
 			}
 			q.last = q.first;
 			if (i < text.size() && text[i] == ',') {
 				++i;
 				if (!number(q.last)) {
 					bad = c;
-					return false;
+					return kUnknown;
 				}
 			}
 			if (i >= text.size() || text[i] != ']') {
 				bad = c;
-				return false;
+				return kUnknown;
 			}
 			++i;
 			q.subscript = true;
 			continue;
 		}
+		case 'P':
+			if (q.word_count == glob_qualifiers::kMaxTests) {
+				bad = c;
+				return kUnknown;
+			}
+			if (!delimited(q.words[q.word_count]))
+				return kUnended;
+			q.word_after[q.word_count++] = negate;
+			continue;
 		default: break;
 		}
-		if (std::string_view{"/.@=p%*rwxAIERWXsStUFLmac"}.find(c) == std::string_view::npos ||
+		if (std::string_view{"/.@=p%*rwxAIERWXsStUGFLmacugdlfe+"}.find(c) == std::string_view::npos ||
 		    q.count == glob_qualifiers::kMaxTests) {
 			bad = c;
-			return false;
+			return kUnknown;
 		}
 		glob_qualifiers::test t;
 		t.kind = c;
 		t.negate = negate;
 		t.follow = follow;
 		t.group = static_cast<uint8_t>(q.groups - 1);
-		if (c == 'L' || c == 'm' || c == 'a' || c == 'c') {
-			t.unit = c == 'L' ? 1 : 86400;
-			if (i < text.size()) {
+		if (c == 'e' || c == '+') {
+			t.kind = 'e';
+			if (!code(c, t.code))
+				return kUnended;
+		} else if (c == 'f') {
+			// `f644`, or a specification between delimiters.
+			const size_t start = i;
+			if (i < text.size() && std::string_view{"+-="}.find(text[i]) != std::string_view::npos)
+				++i;
+			while (i < text.size() && ((text[i] >= '0' && text[i] <= '7') || text[i] == '?'))
+				++i;
+			t.code = text.substr(start, i - start);
+			if (t.code.empty() && !delimited(t.code))
+				return kUnended;
+		} else if (c == 'u' || c == 'g') {
+			if (i < text.size() && text[i] >= '0' && text[i] <= '9') {
+				std::ignore = number(t.value);
+			} else {
+				std::string_view name;
+				if (!delimited(name))
+					return kUnended;
+				bool known = false;
+				if (c == 'u') {
+					const passwd* const user = ::getpwnam(name.data());
+					if ((known = user != nullptr))
+						t.value = user->pw_uid;
+				} else {
+					const group* const found = ::getgrnam(name.data());
+					if ((known = found != nullptr))
+						t.value = found->gr_gid;
+				}
+				if (!known)
+					return c == 'u' ? "unknown username" : "unknown group";
+			}
+		} else if (c == 'd') {
+			std::ignore = number(t.value);
+		} else if (c == 'L' || c == 'm' || c == 'a' || c == 'c' || c == 'l') {
+			t.unit = c == 'L' || c == 'l' ? 1 : 86400;
+			if (i < text.size() && c != 'l') {
 				const char u = text[i];
 				int64_t unit = 0;
 				if (c == 'L')
@@ -809,13 +1030,13 @@ bool parse_glob_qualifiers(std::string_view text, glob_qualifiers& q, char& bad)
 				t.cmp = text[i++] == '+' ? 1 : -1;
 			if (i >= text.size() || text[i] < '0' || text[i] > '9') {
 				bad = c;
-				return false;
+				return kUnknown;
 			}
 			std::ignore = number(t.value);
 		}
 		q.tests[q.count++] = t;
 	}
-	return true;
+	return nullptr;
 }
 
 } // namespace lesh::runtime

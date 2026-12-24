@@ -511,6 +511,8 @@ int start_shell(int argc, char** argv, const char* own_path) {
 	    preset == lesh::runtime::emulation::sh || preset == lesh::runtime::emulation::ksh ||
 	    preset == lesh::runtime::emulation::bash)
 		state.untie_specials();
+	if (state.like_zsh())
+		state.step_shell_level(1);
 	{
 		const auto& table = lesh::runtime::shell_state::option_table();
 		for (size_t i = 0; i < table.size(); ++i)

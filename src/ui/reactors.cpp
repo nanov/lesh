@@ -712,8 +712,9 @@ void highlighter_set_specs(highlighter& self, builtin_spec_lookup lookup, void* 
 	self.specs_userdata = userdata;
 }
 
-void highlighter_set_grammar(highlighter& self, std::uint16_t options) noexcept {
-	self.lines->set_grammar(options);
+void highlighter_set_grammar(highlighter& self, std::uint16_t options,
+                             const syntax::alias_source* words) noexcept {
+	self.lines->set_grammar(options, words);
 }
 
 std::size_t register_reactors(lesh_registry& reg, highlighter& self) {

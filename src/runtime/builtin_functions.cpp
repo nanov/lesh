@@ -23,6 +23,7 @@
 #include <cstring>
 #include <string_view>
 
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace lesh::runtime {
@@ -311,6 +312,7 @@ builtin_result typeset_functions(shell_state& state, char** argv) {
 	bool declare_lines = false;  // bash's `declare -F`
 	bool match = false;
 	uint16_t set = 0, clear = 0;
+	char autoload = '\0';  // `typeset -fu name`
 	size_t i = 1;
 	for (; argv[i] != nullptr; ++i) {
 		const std::string_view word{argv[i]};
@@ -330,12 +332,20 @@ builtin_result typeset_functions(shell_state& state, char** argv) {
 					if (minus) set |= shell_state::function_traced;
 					else clear |= shell_state::function_traced;
 					break;
+				case 'u':
+				case 'U': autoload = word[k]; break;
 				default: break;
 			}
 		}
 	}
 	char** operands = argv + i;
 	output_sink out{state.captured_output()};
+	if (autoload != '\0' && *operands != nullptr && state.like_zsh()) {
+		for (char** at = operands; *at != nullptr; ++at)
+			if (!state.has_function(*at))
+				state.define_autoload_stub(*at, autoload == 'U');
+		return {0};
+	}
 	if ((set | clear) != 0 && *operands != nullptr) {
 		int status = 0;
 		for (char** at = operands; *at != nullptr; ++at)
@@ -480,6 +490,31 @@ void put_links(output_sink& out, const char* path, char links) {
 
 } // namespace
 
+bool path_dirs_find(const shell_state& state, std::string_view name, int access_mode,
+                    tl::string& out) {
+	constexpr int kPathDirs = zsh_opt::row("pathdirs");
+	if (!state.zsh_option_on(static_cast<size_t>(kPathDirs)) || name.starts_with('/') ||
+	    name.starts_with("./") || name.starts_with("../"))
+		return false;
+	const tl::nul_terminated given{name};
+	if (::access(given.c_str(), F_OK) == 0)
+		return false;
+	std::string_view path = state.search_path();
+	while (!path.empty()) {
+		const size_t colon = path.find(':');
+		out.assign(path.substr(0, colon));
+		if (!out.empty())
+			out.push_back('/');
+		out.append(name);
+		struct stat info;
+		if (::access(out.c_str(), access_mode) == 0 && ::stat(out.c_str(), &info) == 0 &&
+		    S_ISREG(info.st_mode))
+			return true;
+		path = colon == std::string_view::npos ? std::string_view{} : path.substr(colon + 1);
+	}
+	return false;
+}
+
 builtin_result whence_names(shell_state& state, const whence_options& o, char* const* names) {
 	if (names[0] == nullptr)
 		return {1, control_flow::normal, 1, failure_kind::operational};
@@ -512,6 +547,17 @@ builtin_result whence_names(shell_state& state, const whence_options& o, char* c
 					put_zsh_quoted(out, value);
 					out.put('\n');
 				} else
+					line(value, {}, {});
+			}
+			if (std::string_view suffix, value; state.suffix_alias_of(name, suffix, value)) [[unlikely]] {
+				found = true;
+				if (mode == 'v')
+					line(suffix, " is a suffix alias for ", value);
+				else if (mode == 'c')
+					line(suffix, ": suffix aliased to ", value);
+				else if (mode == 'w')
+					line(suffix, ": suffix alias", {});
+				else
 					line(value, {}, {});
 			}
 			if ((!found || o.all) && syntax::is_reserved_word(name)) {
@@ -568,8 +614,11 @@ builtin_result whence_names(shell_state& state, const whence_options& o, char* c
 			};
 			if (name.find('/') != std::string_view::npos) {
 				const tl::nul_terminated given{name};
+				tl::string below;
 				if (is_executable_file(given.c_str()))
 					say(given.c_str());
+				else if (path_dirs_find(state, name, X_OK, below))
+					say(below.c_str());
 			} else {
 				const std::string_view path = o.path.data() != nullptr ? o.path : state.search_path();
 				for_each_on_path(name, path, [&](const char* hit) {

@@ -65,12 +65,18 @@ class typed_grammar final : public syntax::alias_source {
 public:
 	bool lookup_alias(std::string_view, std::string_view&) const override { return false; }
 	[[nodiscard]] std::uint16_t grammar_options() const noexcept override { return options; }
+	[[nodiscard]] bool reserved_word_disabled(std::string_view word) const noexcept override {
+		return words != nullptr && words->reserved_word_disabled(word);
+	}
 
 	// The lesh preset's, for a context with no session.
 	std::uint16_t options = close_brace_ends_command | groups_in_words | zsh_loop_forms
 	                        | short_loops | short_repeat | syntax::alias_source::zsh_grammar
 	                        | amp_redirects | process_substitution | equals_substitution
 	                        | posix_declarations_take_lists;
+	// Whom to ask about a word `disable -r` switched off, only while the options
+	// say there is one.
+	const syntax::alias_source* words = nullptr;
 };
 
 // The words of one command, unquoted: `arena` holds them end to end, `bounds`
@@ -114,7 +120,16 @@ public:
 	// THE SHELL'S OPTION BITS, by value (`alias_source::grammar_option`). The
 	// session hands them over at every command boundary, where they change, so
 	// no keystroke reads shell state for them.
-	void set_grammar(std::uint16_t options) noexcept { _grammar.options = options; }
+	// `words` is asked while the options hold words_disabled, and so has to
+	// outlive them.
+	void set_grammar(std::uint16_t options,
+	                 const syntax::alias_source* words = nullptr) noexcept {
+		_grammar.options = options;
+		_grammar.words = words;
+		// The bit is not which words, so a tree parsed under it is not kept.
+		if ((options & syntax::alias_source::words_disabled) != 0) [[unlikely]]
+			_slots[0].serial = _slots[1].serial = 0;
+	}
 
 	// The line is `text` now. Parses it unless that has been done.
 	handle follow(std::string_view text, std::uint64_t generation);

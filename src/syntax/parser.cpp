@@ -98,14 +98,15 @@ assignment_head classify_head(std::string_view text) noexcept {
 	return head;
 }
 
-// zsh's `2=x` and `3+=y`, which set a positional parameter: digits, then `=`
-// or `+=`. No list and no subscript.
+// zsh's `2=x` and `3+=y`, which set a positional parameter, and `0=x`, the
+// first line of most plugins: digits, then `=` or `+=`. No list and no
+// subscript.
 assignment_head classify_positional(std::string_view text) noexcept {
 	assignment_head head;
-	if (text.empty() || text[0] < '1' || text[0] > '9')
+	if (text.empty() || text[0] < '0' || text[0] > '9')
 		return head;
 	size_t i = 1;
-	while (i < text.size() && text[i] >= '0' && text[i] <= '9')
+	while (text[0] != '0' && i < text.size() && text[i] >= '0' && text[i] <= '9')
 		++i;
 	if (i < text.size() && text[i] == '+') {
 		head.flags |= extended_append;
@@ -237,10 +238,10 @@ public:
 	            const alias_source* aliases, uint32_t from = 0,
 	            parse_context context = parse_context::execution) noexcept
 		: _lexer(source, from), _tree(pool, source), _scratch(pool, 64),
-		  _aliases(aliases), _input_cursor(from),
+		  _aliases(aliases), _words(aliases), _input_cursor(from),
 		  _max_depth(context == parse_context::reactor ? kMaxReactorParseDepth
 		                                               : kMaxParseDepth) {
-		_global_aliases = aliases != nullptr && aliases->has_global_aliases();
+		const bool global_aliases = aliases != nullptr && aliases->has_global_aliases();
 		const uint16_t grammar = aliases != nullptr ? aliases->grammar_options() : 0;
 		_close_braces = (grammar & alias_source::close_brace_ends_command) != 0;
 		_word_groups = (grammar & alias_source::groups_in_words) != 0;
@@ -250,6 +251,8 @@ public:
 		_zsh_grammar = (grammar & alias_source::zsh_grammar) != 0;
 		_amp_redirects = (grammar & alias_source::amp_redirects) != 0;
 		_posix_declarations = (grammar & alias_source::posix_declarations_take_lists) != 0;
+		_rare = static_cast<uint8_t>((global_aliases ? rare_global_aliases : 0) |
+		                             grammar / alias_source::words_disabled);
 		_brace_words = _close_braces && _zsh_grammar;
 		// Of the presets that take `export a=(1)`, bash is the one without
 		// zsh's grammar.
@@ -316,8 +319,12 @@ public:
 		// the same reason parse() defaults the table to nullptr for the highlight
 		// parse (#95). It also keeps every span here an offset into the input,
 		// rather than into a region registered above it.
+		// The words `disable -r` switched off still count (_words): they are
+		// grammar and leave the spans alone.
 		const alias_source* const aliases = _aliases;
+		const uint8_t rare = _rare;
 		_aliases = nullptr;
+		_rare &= rare_words_disabled;
 		_in_sub_parse = true;
 		_alias_stack.clear();
 		_pending_here_docs.clear();
@@ -347,6 +354,7 @@ public:
 		}
 		_in_sub_parse = false;
 		_aliases = aliases;
+		_rare = rare;
 		_input_cursor = cursor;
 	}
 
@@ -531,6 +539,9 @@ private:
 		// the lexer already computed it.
 		if ((t.flags & syntax::flag_literal) != 0)
 			return reserved_of(text_of_token(_index));
+		// zsh's `disable -r`: unreserve took the flag away.
+		if ((_rare & rare_words_disabled) != 0 && _words->reserved_word_disabled(text_of_token(_index))) [[unlikely]]
+			return reserved::none;
 		// `[[` is flag_literal since #326 and takes the line above. Read by its
 		// text here as well, which any quoting at all makes something else.
 		if (text_of_token(_index) == "[[")
@@ -993,7 +1004,7 @@ private:
 			// keyword that follows is read by require(kw_do) below, after the
 			// separator loop, exactly as the grammar's `sequential_sep do_group`
 			// spells it.
-			while (peek().kind == token_kind::word)
+			while (peek().kind == token_kind::word || opens_group_word())
 				_scratch.push(word_node(advance(), node_kind::word));
 		}
 		// `sequential_sep: ';' linebreak | newline_list` - at most one `;`, and never
@@ -1071,7 +1082,7 @@ private:
 		advance();  // `(`
 		for (;;) {
 			skip_newlines();
-			if (peek().kind != token_kind::word)
+			if (peek().kind != token_kind::word && !opens_group_word())
 				break;
 			_scratch.push(word_node(advance(), node_kind::word));
 		}
@@ -1468,6 +1479,37 @@ private:
 		t.flags |= old.flags & flag_preceded_by_blank;
 		_tree.set_token(_index, t);
 		if (_lexer.incomplete())
+			mark_incomplete();
+		return true;
+	}
+
+	// `ls (a|b)*`: whether the `(` here, where a word belongs, opens a pattern's
+	// group in zsh's grammar. The token becomes that word.
+	[[nodiscard]] bool opens_group_word() noexcept {
+		const token_kind k = peek().kind;
+		return (k == token_kind::lparen || k == token_kind::arith_command) && group_word();
+	}
+	[[gnu::noinline, gnu::cold]] bool group_word() noexcept {
+		const token old = peek();
+		if (!_word_groups || (old.kind != token_kind::lparen && old.kind != token_kind::arith_command) ||
+		    _index + 1 != _tree.token_count())
+			return false;
+		const uint32_t base = _alias_stack.empty() ? 0 : _alias_stack.back().base;
+		lexer& from = _alias_stack.empty() ? _lexer : _alias_stack.back().lex;
+		if (old.offset < base || old.offset - base >= from.source().size())
+			return false;
+		from.seek(old.offset - base);
+		token t = from.group_word();
+		if (t.length == 0) {
+			from.seek(old.end_offset() - base);
+			return false;
+		}
+		t.offset += base;
+		if (t.is_error())
+			t.error_offset += base;
+		t.flags |= old.flags & flag_preceded_by_blank;
+		_tree.set_token(_index, t);
+		if (from.incomplete())
 			mark_incomplete();
 		return true;
 	}
@@ -2106,7 +2148,7 @@ private:
 		skip_newlines();
 		_scratch.push(parse_command_or_compound());
 		// Any word is an argument but one that closes the construct around.
-		bool argument = peek().kind == token_kind::word;
+		bool argument = peek().kind == token_kind::word || opens_group_word();
 		if (argument) {
 			switch (peek_reserved()) {
 				case reserved::kw_then: case reserved::kw_elif: case reserved::kw_else:
@@ -2283,6 +2325,16 @@ private:
 		if (_aliases != nullptr)
 			try_substitute_alias();
 	}
+	// A word in command position, which alone may end in a suffix alias.
+	void substitute_command_word() noexcept {
+		if ((_rare & rare_suffix_aliases) != 0) [[unlikely]]
+			substitute_suffix();
+		else
+			substitute_word();
+	}
+	[[gnu::noinline, gnu::cold]] void substitute_suffix() noexcept {
+		try_substitute_alias<true>();
+	}
 
 	// `required` is false only where the grammar lets a command be absent - see
 	// parse_command.
@@ -2293,7 +2345,7 @@ private:
 		const depth_guard guard{*this};
 		if (guard.too_deep())
 			return too_deep_node();
-		substitute_word();
+		substitute_command_word();
 		if (_brace_words && (peek().flags & flag_brace) != 0 && peek().length > 1) [[unlikely]]
 			split_opening_brace();
 		if (peek().kind == token_kind::lparen)
@@ -2407,8 +2459,8 @@ private:
 				}
 				if (eligible)
 					substitute_word();
-				else if (_global_aliases)
-					substitute_global();
+				else if ((_rare & (rare_global_aliases | rare_words_disabled)) != 0)
+					rare_word();
 				return;
 			}
 			eligible = eligible || _alias_stack.back().trailing_blank;
@@ -2467,8 +2519,8 @@ private:
 		// clause with `c p`.
 		if (eligible)
 			substitute_word();
-		else if (_global_aliases)
-			substitute_global();
+		else if ((_rare & (rare_global_aliases | rare_words_disabled)) != 0)
+			rare_word();
 	}
 
 	// zsh's `{` and `}` inside words (close_brace_ends_command with its
@@ -2544,6 +2596,18 @@ private:
 	// try_substitute_alias like any other command word. Only while the table
 	// had one when the parse began: a shell without global aliases pays the
 	// flag test per word and nothing else.
+	// A word read while there are global aliases or disabled reserved words. One
+	// of those loses flag_literal, which every reserved word is read by.
+	[[gnu::noinline]] void rare_word() noexcept {
+		if ((_rare & rare_words_disabled) != 0 && peek().kind == token_kind::word &&
+		    _words->reserved_word_disabled(text_of_token(_index))) {
+			token t = peek();
+			t.flags &= static_cast<uint8_t>(~syntax::flag_literal);
+			_tree.set_token(_index, t);
+		}
+		if ((_rare & rare_global_aliases) != 0)
+			substitute_global();
+	}
 	void substitute_global() noexcept {
 		if (_aliases == nullptr || peek().kind != token_kind::word || peek().is_error() ||
 		    (peek().flags & syntax::flag_literal) == 0 ||
@@ -2824,14 +2888,14 @@ private:
 				    (t.flags & syntax::flag_literal) != 0 &&
 				    text_of_token(_index) == "nocorrect") [[unlikely]] {
 					advance();
-					substitute_word();
+					substitute_command_word();
 					continue;
 				}
 				if (!seen_command_name && _scratch.size() > mark &&
 				    !looks_like_assignment(text_of_token(_index)) &&
 				    !extended_head_at(_index).extended) {
 					const uint32_t before = _index;
-					substitute_word();
+					substitute_command_word();
 					if (_index != before)
 						continue;
 				}
@@ -2908,6 +2972,9 @@ private:
 				if (defined != no_node)
 					return defined;
 			}
+			if ((t.kind == token_kind::lparen || t.kind == token_kind::arith_command) &&
+			    (seen_command_name || (_scratch.size() == mark && !required)) && opens_group_word())
+				continue;
 			// An operator where a word belongs. Emit an error node for it and keep
 			// going: the point of recovery is that the rest of the line still parses.
 			_scratch.push(error_node(advance(), parse_error::unexpected_operator));
@@ -3060,6 +3127,7 @@ private:
 	// for a word a trailing blank made eligible too: `alias forx='for x ' do=';'`
 	// leaves `forx do echo $x; done` looping over the positional parameters, which
 	// is the case alias-p.tst calls an inapplicable substitution.
+	template <bool Suffix = false>
 	void try_substitute_alias() noexcept {
 		for (int guard = 0; guard < kMaxAliasDepth; ++guard) {
 			if (peek().kind != token_kind::word || peek().is_error())
@@ -3085,7 +3153,8 @@ private:
 				name = text_of_token(_index);
 
 			std::string_view value;
-			if (!_aliases->lookup_alias(name, value))
+			if (!_aliases->lookup_alias(name, value) &&
+			    (!Suffix || !_aliases->lookup_suffix_alias(name, value)))
 				return;
 
 			// Cycle guard: `alias a=b; alias b=a` must terminate. POSIX says an
@@ -3402,7 +3471,7 @@ private:
 				advance();
 				continue;
 			}
-			if (k == token_kind::word) {
+			if (k == token_kind::word || opens_group_word()) {
 				if (text_of_token(_index).starts_with('[')) [[unlikely]] {
 					bracket = extended_bracket;
 					if (_bash_grammar)
@@ -3449,10 +3518,17 @@ private:
 	// A body was collected without its terminator. See settle_here_docs.
 	bool _open_here_doc = false;
 	tl::vector<alias_frame> _alias_stack;
-	const alias_source* _aliases = nullptr;
+	const alias_source* _aliases = nullptr;  // null in an interior, which substitutes none
+	const alias_source* _words = nullptr;    // the same source, for reserved_word_disabled
 	// The table had a global alias when this parse began (#347): only then is
 	// every word drawn looked up as one. See substitute_global.
-	bool _global_aliases = false;
+	// What few shells use, in one byte: the grammar's last bits, then the global
+	// aliases. A bit says the pointer it is read through is there: the words' is
+	// _words, the other two's _aliases.
+	static constexpr uint8_t rare_words_disabled = 1u << 0;  // zsh's `disable -r`
+	static constexpr uint8_t rare_suffix_aliases = alias_source::suffix_aliases / alias_source::words_disabled;
+	static constexpr uint8_t rare_global_aliases = 1u << 2;
+	uint8_t _rare = 0;
 	// A sole `}` ends the simple command it stands in (#347). See
 	// alias_source::close_brace_ends_command.
 	bool _close_braces = false;

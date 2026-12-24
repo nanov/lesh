@@ -9,7 +9,10 @@
 #include "leshtl/arena.h"
 #include "leshtl/arena_array.h"
 #include "leshtl/arena_blocks.h"
+#include "leshtl/small_string.h"
 #include "leshtl/string.h"
+#include "leshtl/vector.h"
+#include "runtime/glob.h"
 #include "syntax/ast.h"
 #include "syntax/lexer.h"
 
@@ -314,6 +317,17 @@ public:
 	[[nodiscard]] virtual substitution_result process_substitution(std::string_view,
 	                                                               tl::string&) {
 		return substitution_result::unavailable;
+	}
+	// The code of a glob qualifier (glob_qualifiers), for the pathname `name`.
+	// `replies` gets what it left in `reply` or `REPLY`.
+	virtual glob_reply run_glob_code(std::string_view code, std::string_view name,
+	                                 std::string_view context,
+	                                 tl::vector<tl::small_string>& replies) {
+		(void)code;
+		(void)name;
+		(void)context;
+		(void)replies;
+		return glob_reply::drop;
 	}
 };
 
@@ -1069,12 +1083,31 @@ private:
 	// An unbraced `$=x` or `$~x` at `text[at]`, the first switch, expanded:
 	// where lexing goes on, or zero when the bytes are text - under
 	// posixidentifiers, or with no parameter after the switches.
-	[[nodiscard, gnu::noinline]] size_t expand_unbraced_switch(
+	[[nodiscard, gnu::noinline, gnu::cold]] size_t expand_unbraced_switch(
 		std::string_view text, size_t at, expand_context ctx,
 		tl::arena_array<std::string_view>& out, expansion_status& status) noexcept;
 	// Where an unbraced `$=x` or `$~x` ends in `text`, its subscript or the
 	// name `$=#x` counts included; `at` is the first switch. Zero when what
 	// follows the switches is not a parameter, and the bytes stay text.
+	[[nodiscard, gnu::noinline, gnu::cold]] std::string_view through_nested_hash(
+		std::string_view rest) noexcept;
+	[[nodiscard, gnu::noinline, gnu::cold]] bool expand_argv_slice(
+		std::string_view subscripts, std::string_view body, bool as_fields, expand_context ctx,
+		tl::arena_array<std::string_view>& out, expansion_status& status) noexcept;
+	// What a refused body left: content or not, or a word each that took the
+	// rest of the text with it.
+	enum class refused_step : uint8_t { content, no_content, took_the_rest };
+	[[nodiscard, gnu::noinline]] refused_step expand_refused_body(
+		std::string_view text, size_t end, std::string_view body, std::string_view pbody,
+		expand_context ctx, tl::arena_array<std::string_view>& out,
+		expansion_status& status) noexcept;
+	[[nodiscard, gnu::noinline, gnu::cold]] bool expand_flagged_rc(
+		std::string_view text, size_t end, std::string_view pbody, expand_context ctx,
+		tl::arena_array<std::string_view>& out, expansion_status& status) noexcept;
+	[[nodiscard, gnu::noinline, gnu::cold]] expansion_status expand_magic_equal(
+		std::string_view text, expand_context ctx,
+		tl::arena_array<std::string_view>& out) noexcept;
+	[[nodiscard]] size_t modifiers_end(std::string_view text, size_t at) const noexcept;
 	[[nodiscard]] size_t switched_unbraced_end(std::string_view text, size_t at,
 	                                           bool double_quoted) const noexcept;
 	// `"${=x}"`: zsh splits inside double quotes too, keeping an empty field at
@@ -1264,6 +1297,13 @@ private:
 	[[gnu::noinline, gnu::cold]] int literal_word_globs(const syntax::node& n,
 	                                                    std::string_view text,
 	                                                    uint8_t flags) noexcept;
+public:
+	// `[[ -n *.zwc(#qN) ]]`: a condition's operand that ends in `(#q...)` is the
+	// pathnames it matches, joined.
+	[[nodiscard, gnu::noinline, gnu::cold]] expansion_status expand_condition_glob(
+		std::string_view text, tl::arena_array<std::string_view>& out);
+
+private:
 	[[gnu::noinline, gnu::cold]] int glob_zsh(std::string_view pattern, std::string_view field,
 	                                          tl::arena_array<std::string_view>& globbed,
 	                                          bool null_glob, bool report_unmatched,
@@ -1423,6 +1463,26 @@ private:
 	// zsh's unbraced `$x:h`, `$a[1]:t:u`, `$x:s/l/r/` (not under ksharrays):
 	// `end` is where the name's segment ends. Where lexing goes on, or 0 when no
 	// modifier follows and the bytes stay text.
+	// zsh's subscripts on a positional parameter: `$@[2]`, `${1[1,3]}`,
+	// `${#1[2]}`. `body` is what braces hold, or would. False when it is none
+	// of these, or the shell's arrays are ksh's.
+	[[gnu::cold, gnu::noinline]] bool expand_special_subscript(
+		std::string_view body, expand_context ctx, tl::arena_array<std::string_view>& out,
+		expansion_status& status) noexcept;
+	// The same for an unbraced one, whose subscript or `:h` is at `text[end]`:
+	// where the word goes on, or 0.
+	[[gnu::cold, gnu::noinline]] size_t expand_unbraced_special(
+		std::string_view text, size_t end, std::string_view name, expand_context ctx,
+		tl::arena_array<std::string_view>& out, expansion_status& status) noexcept;
+	// The positional parameters under their other name: `head`, `rest` and
+	// `tail` put together and expanded.
+	[[gnu::cold, gnu::noinline]] expansion_status expand_arguments_as(
+		std::string_view head, std::string_view rest, expand_context ctx,
+		tl::arena_array<std::string_view>& out, std::string_view tail = {}) noexcept;
+	// The same body with the parameter in a form that takes a subscript, for
+	// one that comes after flags; `body` itself when it has none.
+	[[gnu::cold, gnu::noinline]] std::string_view subscripted_special(std::string_view body,
+	                                                                  bool& fields) noexcept;
 	[[gnu::noinline]] size_t expand_unbraced_modified(std::string_view text, size_t end,
 	                                                  std::string_view name, expand_context ctx,
 	                                                  tl::arena_array<std::string_view>& out,

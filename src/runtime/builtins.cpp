@@ -2391,6 +2391,10 @@ void print_variables(const shell_state& state) {
 		if (!row.assigned)
 			continue;
 		std::fwrite(row.name.data(), 1, row.name.size(), stdout);
+		if ((state.display_flags(row.name) & shell_state::hide_value) != 0) [[unlikely]] {
+			std::fputc('\n', stdout);
+			continue;
+		}
 		std::fputc('=', stdout);
 		if (row.is_array) {
 			print_array_list(row.elements);  // #283
@@ -5128,6 +5132,8 @@ builtin_result builtin_times(shell_state& state, char** argv) {
 // to define the same alias the listing would.
 
 builtin_result builtin_alias(shell_state& state, char** argv) {
+	if (state.like_zsh())
+		return zsh_alias(state, argv);
 	// `--` as the FIRST argument is discarded. POSIX XCU 1.4 requires it of a utility
 	// with no options that takes operands - "Standard utilities that do not accept
 	// options, but that do accept operands, shall recognize '--' as a first argument
@@ -5903,6 +5909,8 @@ constexpr auto kUnalias = args::spec<unalias_opts>(
 	args::option{'a', args::field<&unalias_opts::all>}.help("remove every alias"));
 
 builtin_result builtin_unalias(shell_state& state, char** argv) {
+	if (state.like_zsh())
+		return zsh_unalias(state, argv);
 	// `-a` removes every alias. It used to be looked up as the NAME `-a`, which
 	// removed nothing and reported nothing - and the case that asserts it passed
 	// anyway, because `alias` printed nothing to compare against. Two silent
@@ -6277,6 +6285,7 @@ constexpr entry kBuiltins[] = {
 	{"test", builtin_test}, {"[", builtin_test},
 	{"help", builtin_help},
 	{"hash", utility::hash}, {"unhash", builtin_unhash},
+	{"disable", builtin_disable},
 	{"type", utility::type},
 	{"ulimit", utility::ulimit}, {"umask", utility::umask},
 	{"print", builtin_print}, {"printf", builtin_printf},
@@ -6524,14 +6533,16 @@ constexpr bool index_finds_every_name() {
 }
 static_assert(index_finds_every_name(), "the name index lost a kBuiltinTable row");
 
-// zsh's `unfunction` and `unhash` (#444) are builtins only where zsh's grammar
-// is: under the sh and bash presets the names are not found, as dash and bash
-// have it. `builtin` stays in every preset; bash has it. And bash's own
-// (#469), `shopt` first, are builtins in its preset alone.
+// zsh's `unfunction`, `unhash` (#444) and `disable` (#347) are builtins only
+// where zsh's grammar is: under the sh and bash presets the names are not
+// found, as dash and bash have it. `enable` is zsh's and bash's, each with its
+// own letters, and bash's own (#469), `shopt` first, are builtins in its
+// preset alone. `builtin` stays in every preset; bash has it.
 constexpr const builtin_descriptor* kFirstOfSome =
-	kBuiltinTable.data() + (kBuiltinTable.size() - kBashBuiltins - kZshBuiltins);
-static_assert(find_core("unfunction") == kFirstOfSome && find_core("unhash") == kFirstOfSome + 1 &&
-              find_core("shopt") == kFirstOfSome + 2);
+	kBuiltinTable.data() + kBuiltinTable.size() - kBashBuiltins - 1 - kZshBuiltins;
+constexpr const builtin_descriptor* kEnable = kFirstOfSome + kZshBuiltins;
+static_assert(find_core("unfunction") == kFirstOfSome && find_core("enable") == kEnable &&
+              find_core("shopt") == kEnable + 1);
 
 [[nodiscard, gnu::cold, gnu::noinline]] bool gate_opens(const shell_state& state,
                                                        const builtin_descriptor* core) noexcept {
@@ -6540,12 +6551,15 @@ static_assert(find_core("unfunction") == kFirstOfSome && find_core("unhash") == 
 	if (core < kFirstOfSome)
 		return true;
 	const emulation shell = state.current_emulation().shell;
-	return core >= kFirstOfSome + kZshBuiltins ? shell == emulation::bash
-	                                           : shell != emulation::sh && shell != emulation::bash;
+	if (core == kEnable)
+		return shell != emulation::sh;
+	return core > kEnable ? shell == emulation::bash
+	                      : shell != emulation::sh && shell != emulation::bash;
 }
 
 // find_core as `state`'s preset sees the table. One compare on a found row:
-// the state's bound is kFirstOfSome's row until `enable -n` (#469) takes a name away,
+// the state's bound is kFirstOfSome's row until `disable` (#347) or bash's
+// `enable -n` (#469) takes a name away,
 // and the start of the table from then on.
 [[nodiscard]] const builtin_descriptor* find_core(const shell_state& state,
                                                   std::string_view name) noexcept {
@@ -6562,7 +6576,10 @@ static_assert(find_core("unfunction") == kFirstOfSome && find_core("unhash") == 
 // bash's `enable` (#469). The names are listed in its order, the byte order,
 // a disabled one with -n. A builtin loaded from a file is not something lesh
 // has, so -f and -d are refused as a bash built without them refuses them.
+// zsh's is the other half of `disable`, over the same bits.
 builtin_result builtin_enable(shell_state& state, char** argv) {
+	if (state.current_emulation().shell != emulation::bash)
+		return builtin_disable(state, argv);
 	bool all = false, off = false, print = false, special = false;
 	char** at = argv + 1;
 	for (; *at != nullptr && (*at)[0] == '-' && (*at)[1] != '\0'; ++at) {
@@ -6587,7 +6604,7 @@ builtin_result builtin_enable(shell_state& state, char** argv) {
 	};
 	// Bash's own table: without the rows only zsh's grammar has.
 	const auto has = [](const builtin_descriptor* d) {
-		return d != nullptr && (d < kFirstOfSome || d >= kFirstOfSome + kZshBuiltins);
+		return d != nullptr && (d < kFirstOfSome || d >= kEnable);
 	};
 	if (*at == nullptr || print) {
 		tl::vector<const builtin_descriptor*> rows;

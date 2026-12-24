@@ -158,6 +158,7 @@ struct typeset_opts {
 	bool assoc = false;        // -A (#365)
 	bool global = false;       // -g
 	bool export_on = false;    // -x
+	bool not_global = false;   // +g
 	bool export_off = false;   // +x
 	bool readonly_on = false;  // -r
 	bool readonly_off = false; // +r
@@ -175,10 +176,12 @@ struct typeset_opts {
 	char numeric_kind = 0;
 	uint8_t precision = 0;
 	uint8_t base = 0;  // -i N, 0 when no N was given
+	uint8_t show = 0;  // -H, -t, -h: display_flags to set, and to clear
+	uint8_t show_off = 0;
 	// Any letter that changes a variable, as opposed to one that lists.
 	[[nodiscard]] bool changes() const noexcept {
 		return on != 0 || off != 0 || array || assoc || export_on || export_off || readonly_on ||
-		       readonly_off || reference || unreference;
+		       readonly_off || reference || unreference || (show | show_off) != 0;
 	}
 };
 
@@ -233,8 +236,14 @@ char** parse_options(const shell_state& state, std::string_view who, char** argv
 	for (; *word != nullptr; ++word) {
 		const char* w = *word;
 		const bool minus = w[0] == '-';
-		if ((!minus && w[0] != '+') || w[1] == '\0')
+		if ((!minus && w[0] != '+') || w[1] == '\0') {
+			// zsh's `typeset +`: the names and what they are, without values.
+			if (w[0] == '+' && word[1] == nullptr && state.like_zsh()) {
+				o.match_names = true;
+				++word;
+			}
 			break;
+		}
 		if (minus && w[1] == '-' && w[2] == '\0') {
 			++word;
 			break;
@@ -323,6 +332,7 @@ char** parse_options(const shell_state& state, std::string_view who, char** argv
 						return nullptr;
 					}
 					o.global = minus;
+					o.not_global = !minus;
 					break;
 				case 'p':
 					o.print = minus;
@@ -355,11 +365,19 @@ char** parse_options(const shell_state& state, std::string_view who, char** argv
 						break;
 					}
 					[[fallthrough]];
-				case 'h': case 'H': case 't': case 'f':
+				case 'f':
 					complain(state, who, "%c%c: option not supported", minus ? '-' : '+',
 					         *letter);
 					status = 2;
 					return nullptr;
+				case 'h': case 'H': case 't': {
+					const uint8_t bit = *letter == 'h'   ? shell_state::hidden
+					                    : *letter == 'H' ? shell_state::hide_value
+					                                     : shell_state::tagged;
+					(minus ? o.show : o.show_off) |= bit;
+					(minus ? o.show_off : o.show) &= static_cast<uint8_t>(~bit);
+					break;
+				}
 				case 'n':
 					if (state.current_emulation().shell == emulation::bash) {
 						o.reference = minus;
@@ -441,6 +459,7 @@ struct described {
 	char separator = ':';
 	array_view tie_elements;
 	bool reference = false;  // a nameref, `value` its target
+	uint8_t display = 0;     // shell_state::display_flags
 };
 
 described describe(const shell_state& state, const shell_state::variable_row& row) {
@@ -468,6 +487,7 @@ described describe(const shell_state& state, const shell_state::variable_row& ro
 	d.numeric_kind = state.numeric_kind(row.name);
 	d.base = state.numeric_base(row.name);
 	d.level = state.binding_level(row.name);
+	d.display = state.display_flags(row.name);
 	// bash's -u and -l change what is stored, zsh's what is shown.
 	if ((state.current_emulation().shell == emulation::bash && d.numeric_kind == 0) ||
 	    !state.assigned_text(row.name, d.value)) {
@@ -499,7 +519,7 @@ bool shows_exported(const described& d) noexcept {
 }
 
 void put_value(output_sink& out, const described& d, int style) {
-	if (!d.assigned)
+	if (!d.assigned || (d.display & shell_state::hide_value) != 0)
 		return;
 	out.put('=');
 	if (!d.is_array) {
@@ -712,6 +732,8 @@ void put_declaration(output_sink& out, const shell_state& state, const described
 		letter('u', 0);
 	if (d.readonly)
 		letter('r', 0);
+	if ((d.display & shell_state::tagged) != 0)
+		letter('t', 0);
 	if (shows_exported(d))
 		letter('x', 0);
 	if ((d.attrs & attr::attr_unique) != 0)
@@ -778,6 +800,8 @@ void put_attribute_words(output_sink& out, const described& d) {
 		word("uppercase");
 	if (d.readonly)
 		word("readonly");
+	if ((d.display & shell_state::tagged) != 0)
+		word("tagged");
 	if (shows_exported(d))
 		word("exported");
 	if ((d.attrs & attr::attr_unique) != 0)
@@ -918,6 +942,16 @@ int declare_tie(shell_state& state, std::string_view who, char** argv, char** fi
 			complain(state, who, "can't tie a variable to itself: %.*s",
 			         static_cast<int>(scalar.name.size()), scalar.name.data());
 			return 1;
+		case shell_state::tie_refusal::array_tied:
+			complain(state, who, "already tied as non-scalar: %.*s",
+			         static_cast<int>(scalar.name.size()), scalar.name.data());
+			return 1;
+		case shell_state::tie_refusal::separator:
+			complain(state, who, "cannot change the join character of special tied parameters");
+			return 1;
+		case shell_state::tie_refusal::readonly:
+			shell_state::report_readonly({}, array.name);
+			return 1;
 		case shell_state::tie_refusal::scalar_tied:
 			complain(state, who, "can't tie already tied scalar: %.*s",
 			         static_cast<int>(scalar.name.size()), scalar.name.data());
@@ -939,6 +973,8 @@ int declare_tie(shell_state& state, std::string_view who, char** argv, char** fi
 		state.mark_exported(scalar.name);
 	else if (o.export_off)
 		state.unmark_exported(scalar.name);
+	state.change_display_flags(scalar.name, o.show, o.show_off);
+	state.change_display_flags(array.name, o.show, o.show_off);
 	if (scalar.has_value &&
 	    !state.set(scalar.name, scalar.op != nullptr ? std::string_view{scalar.op->values[0]}
 	                                                 : scalar.value))
@@ -1219,6 +1255,12 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 	const bool unexport = export_builtin && bash_shell && o.reference;
 	if (unexport)
 		o.reference = false;
+	// zsh's globalexport, on by default: `typeset -x` in a function is
+	// `typeset -gx`, and `local -x` and `typeset +g -x` are not.
+	static constexpr auto kGlobalExport = static_cast<size_t>(zsh_opt::row("globalexport"));
+	if (o.export_on && !o.global && !o.not_global && who != "local" && state.scope_level() > 0 &&
+	    state.like_zsh() && state.zsh_option_on(kGlobalExport)) [[unlikely]]
+		o.global = true;
 	if (export_builtin || (readonly_builtin && bash_shell)) {
 		o.global = true;
 		// bash's -p with operands declares them.
@@ -1255,6 +1297,7 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 	}
 	if (o.tie && !o.print && !o.match && !o.match_names) {
 		o.export_on = o.export_on || export_builtin;
+		o.readonly_on = o.readonly_on || readonly_builtin;
 		return {declare_tie(state, who, argv, first, o)};
 	}
 
@@ -1307,16 +1350,35 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 				if (!row.assigned || !listed(row) || !match_with_groups(pattern, row.name))
 					continue;
 				if (o.changes()) {
+					if ((o.show | o.show_off) != 0)
+						state.change_display_flags(row.name, o.show, o.show_off);
 					if (o.numeric && (o.on & attr::attr_integer) != 0)
 						state.set_numeric_format(row.name, o.numeric_kind, o.precision, o.base);
 					if (!state.change_attributes(row.name, o.on, o.off, o.width))
 						status = 1;
 					continue;
 				}
-				put_listing(out, state, describe(state, row), how, o.print_style);
+				described d = describe(state, row);
+				if (how == listing::value)
+					d.display = 0;  // asked for by name, -H shows it
+				put_listing(out, state, d, how, o.print_style);
 			}
 		}
 		return {status};
+	}
+	// zsh's `typeset -x`: the variables that have what the letters say.
+	if (!any_operand && !o.print && state.like_zsh() && !o.reference) {
+		for (const auto& row : state.variables()) {
+			if (!row.assigned || !listed(row))
+				continue;
+			const described d = describe(state, row);
+			if ((o.export_on && d.exported) || (o.readonly_on && d.readonly) ||
+			    (o.array && d.is_array && !d.is_hash) || (o.assoc && d.is_hash) ||
+			    ((d.attrs & o.on) != 0 && (d.numeric_kind == 0 || o.numeric_kind != 0) &&
+			     (o.numeric_kind == 0 || d.numeric_kind != 0)) || (d.display & o.show) != 0)
+				put_listing(out, state, d, listing::value, 0);
+		}
+		return {0};
 	}
 	if (o.print) {
 		const auto rows = state.variables();
@@ -1357,6 +1419,14 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 				put_declaration(out, state, describe(state, *row), o.print_style);
 				continue;
 			}
+			if (parameter_value live; state.zsh_array_named(name) != shell_state::zsh_array::none &&
+			                          state.lookup_value(name, live)) {
+				put_declaration(out, state,
+				                describe(state, {.name = name, .assigned = true, .is_array = true,
+				                                 .elements = live.elements}),
+				                o.print_style);
+				continue;
+			}
 			// An unset local is still declared, and lists as nothing.
 			if (state.is_local(name)) {
 				if (bash_shell)
@@ -1380,6 +1450,7 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 
 	// THE DECLARATIONS, one operand at a time and in order.
 	const bool make_local = !o.global && state.scope_level() > 0;
+	const shell_state::creation_hold declares{state, shell_state::creation::quiet};
 	// sh and bash have their own answer to a bare `local x`.
 	const emulation shell = state.current_emulation().shell;
 	const bool bare_differs =
@@ -1566,7 +1637,7 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 		if (make_local) {
 			if (bare_differs && !has_value && bare_local(state, name)) [[unlikely]]
 				continue;
-			created = state.make_local(name);
+			created = state.make_local(name, (o.show & shell_state::hidden) != 0);
 		} else if (state.attributes(name) == 0 && !state.is_array(name)) {
 			std::string_view ignored;
 			if (!state.lookup(name, ignored) && !state.is_readonly(name)) {
@@ -1667,6 +1738,8 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 			state.mark_exported(name);
 		else if (o.export_off)
 			state.unmark_exported(name);
+		if ((o.show | o.show_off) != 0) [[unlikely]]
+			state.change_display_flags(name, o.show, o.show_off);
 		if (has_value) {
 			bool ok = false;
 			const bool hash = state.is_hash(name);

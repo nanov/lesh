@@ -1839,7 +1839,7 @@ pass	bash-specific	dbracket:459	negative numbers - zero, decimal, octal, hex, ba
 pass	bash-specific	divergence:10	xz package: dirprefix="${line##*([}"
 FAIL	sh-specific	divergence:10	xz package: dirprefix="${line##*([}"
 pass	sh-specific	divergence:38	!( as negation and subshell versus extended glob - #2463
-FAIL	zsh-specific	divergence:38	!( as negation and subshell versus extended glob - #2463
+pass	zsh-specific	divergence:38	!( as negation and subshell versus extended glob - #2463
 pass	common	divergence:57	Changing PATH will invalidate PATH cache
 pass	common	divergence:107	builtin cat crashes a subshell (#2530)
 pass	zsh-specific	dparen:3	(( )) result
@@ -1936,7 +1936,7 @@ pass	common	explore-parsing:10	Length of length of ARGS!  2 digit
 pass	common	explore-parsing:15	Is \r considered whitespace?
 pass	bash-specific	explore-parsing:23	readonly +
 pass	sh-specific	explore-parsing:23	readonly +
-FAIL	zsh-specific	explore-parsing:23	readonly +
+pass	zsh-specific	explore-parsing:23	readonly +
 pass	common	explore-parsing:38	set +
 pass	bash-specific	extglob-files:37	@() matches exactly one of the patterns
 pass	bash-specific	extglob-files:45	?() matches 0 or 1

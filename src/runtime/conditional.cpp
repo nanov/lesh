@@ -160,7 +160,15 @@ bool tree_walking_executor::condition_operand(const tree& t, node_index word, ex
                                               tl::arena_array<std::string_view>& scratch,
                                               std::string_view& out) {
 	scratch.truncate(0);
-	(void)ex.expand_word(t, word, scratch);
+	// zsh's `(#q...)` makes it a pattern of files, under extendedglob.
+	if (const std::string_view text = t.text_of(t[word]);
+	    !text.empty() && text.back() == ')' &&
+	    static_cast<syntax::word_role>(t[word].aux) != syntax::word_role::cond_pattern &&
+	    _state.opts().on(zsh_opt::opt::extendedglob) &&
+	    text.find("(#q") != std::string_view::npos) [[unlikely]]
+		(void)ex.expand_condition_glob(text, scratch);
+	else
+		(void)ex.expand_word(t, word, scratch);
 	if (expansion_failed(ex))
 		return false;
 	out = scratch.empty() ? std::string_view{} : scratch[0];

@@ -3,6 +3,7 @@
 #include "leshper/abi.h"
 #include "leshper/registry.h"
 #include "leshper/state.h"
+#include "runtime/shell_state.h"
 #include "ui/completion.h"
 #include "ui/editor_host.h"
 #include "ui/reactors.h"
@@ -103,6 +104,27 @@ TEST(UiLineContext, TheGrammarIsPartOfTheKey) {
 	EXPECT_EQ(lines.at("repeat 3 ec", 11).facts.role, syntax::cursor_role::argument);
 	lines.set_grammar(typed_grammar{}.options);
 	EXPECT_EQ(lines.at("repeat 3 ec", 11).facts.role, syntax::cursor_role::command_name);
+}
+
+// What `disable -r` switched off (#347) is no reserved word on the typed line,
+// in a `$( )` neither, and `alias -s` changes nothing on it.
+TEST(UiLineContext, AWordSwitchedOffIsOneOnTheTypedLineToo) {
+	runtime::shell_state state;
+	line_context lines;
+	ASSERT_TRUE(state.set_disabled('r', "repeat", true));
+	state.set_suffix_alias("txt", "print");
+	lines.set_grammar(state.grammar_options(), &state);
+	EXPECT_EQ(lines.at("repeat 3 ec", 11).facts.role, syntax::cursor_role::argument);
+	EXPECT_EQ(lines.at("echo $(repeat 3 ec", 18).facts.role, syntax::cursor_role::argument);
+	EXPECT_EQ(lines.at("echo $(a.txt; if ec", 19).facts.role, syntax::cursor_role::command_name);
+	// The bit alone does not say which words: the same line is parsed again.
+	ASSERT_TRUE(state.set_disabled('r', "if", true));
+	lines.set_grammar(state.grammar_options(), &state);
+	EXPECT_EQ(lines.at("echo $(a.txt; if ec", 19).facts.role, syntax::cursor_role::argument);
+	ASSERT_TRUE(state.set_disabled('r', "if", false));
+	ASSERT_TRUE(state.set_disabled('r', "repeat", false));
+	lines.set_grammar(state.grammar_options(), &state);
+	EXPECT_EQ(lines.at("echo $(repeat 3 ec", 18).facts.role, syntax::cursor_role::command_name);
 }
 
 TEST(UiLineContext, NoSubscriberNoParse) {

@@ -3,16 +3,13 @@
 cause	nul	ztst B02typeset:288, B04read:87, D04parameter:1162, A03quoting:57	a NUL byte in a string is dropped, or ends it
 cause	lineno	-	$LINENO in a function or in a for (( )) header
 cause	underscore	ztst D04parameter:1910	$_ is not set to the last word of the previous command
-cause	test-v	-	test -v and [ -v ] are missing ([[ -v ]] works)
 cause	read-options	-	read: options -n, -N, -s, -a, -p
 cause	read-split	-	read: backslash and IFS details, bad arguments
 cause	getopts	#319, ztst B10getopts:100	getopts: the name at the end, OPTIND inside a cluster, OPTARG
 cause	usage-status	-	a builtin used wrongly: status 2 (or 127) where the real shell gives 1
 cause	too-many	-	a builtin accepts extra arguments the real shell refuses, or the reverse
 cause	describe	-	command -v/-V, type, which: wording, several names, status
-cause	dollar-bracket	-	$[ ] arithmetic is not known
 cause	jobspec	#275, ztst A05execution:346	wait, kill and jobs do not know %n, %+, %- and -p
-cause	loop-control	-	break or continue outside a loop is not reported
 cause	fatal-status	-	status after a fatal expansion or arithmetic error
 cause	kill-forms	-	kill -n, -L, -l 0, SIG names, ranges
 cause	special-builtins	-	special builtins cannot be redefined as functions, and an assignment before one stays
@@ -44,29 +41,13 @@ cause	subshell-traps	-	trap in $( ) and ( )
 cause	messages	not a gap	only dash prints a line on stderr (killed job, no tty)
 cause	exit-range	-	exit and return with a number below 0 or above 255
 cause	shopt	-	shopt, and what it turns on (extglob, globstar, expand_aliases, lastpipe, ...)
-cause	extglob	-	@( ) ?( ) +( ) *( ) !( ) patterns without shopt
 cause	completion	-	compgen, complete, compopt
 cause	at-ops	-	${x@Q} ${x@P} ${x@a} ${x@u} and the like
-cause	indirect	-	${!name} and ${!prefix*}
 cause	nameref	-	declare -n, local -n, typeset -n
 cause	history	-	the history builtin, set -o history, ! expansion, fc in a script
-cause	mapfile	-	mapfile and readarray
-cause	array-subscript-words	-	a[1 + 2]=x, with spaces in the subscript
-cause	append-declare	-	declare, local, export with name+=value
-cause	slices	-	${s:expr} with a name or an operator in it
-cause	trap-bash	-	trap: -l, SIG names in lists, RETURN, errtrace, what a function or subshell inherits
-cause	stack	-	FUNCNAME, BASH_SOURCE, BASH_LINENO, caller
-cause	shellopts	-	SHELLOPTS and BASHOPTS
-cause	globignore	-	GLOBIGNORE
 cause	bind	-	bind -p, -s, -v, -q, -X, -r
-cause	wait-n	-	wait -n
-cause	readonly-abort	-	an error on a readonly name or a bad name ends the script; bash goes on
 cause	syntax-status	-	a syntax error in a script or in [[ ]] gives 1; bash gives 2
-cause	arith-status	-	an arithmetic or substitution error gives 2; bash gives 1
-cause	set-posix	-	set -o posix
 cause	help	-	help, enable, builtin with a declaration, dirs, pushd details
-cause	export-n	-	export -n
-cause	unset-dynamic	-	unset of a name that is local in a caller
 cause	bash-home	not a gap	this bash 5.3 keeps the HOME it was started with for ~; lesh gives the recorded answer
 cause	bash-warnings	not a gap	only bash prints a warning
 cause	quoting	-	$"...", $'\c?' and quotes inside ${ }
@@ -90,9 +71,11 @@ brace-expansion:147	bash	bash-home
 brace-expansion:157	bash	bash-home
 brace-expansion:199	bash	bash-home
 brace-expansion:236	bash	bash-home
+bugs:105	bash	echo-escapes
 builtin-bash:5	bash	help
 builtin-bind:8	bash	bind
 builtin-bind:23	bash	bind
+builtin-bind:37	bash	bind
 builtin-bind:47	bash	bind
 builtin-bind:61	bash	bind
 builtin-bind:83	bash	bind
@@ -104,16 +87,24 @@ builtin-completion:24	bash	completion
 builtin-completion:53	bash	completion
 builtin-completion:74	bash	completion
 builtin-completion:79	bash	completion
+builtin-completion:102	bash	completion
 builtin-completion:108	bash	completion
+builtin-completion:113	bash	completion
+builtin-completion:118	bash	completion
 builtin-completion:123	bash	completion
 builtin-completion:139	bash	completion
+builtin-completion:151	bash	completion
 builtin-completion:156	bash	completion
 builtin-completion:164	bash	completion
+builtin-completion:177	bash	completion
+builtin-completion:183	bash	completion
 builtin-completion:188	bash	completion
 builtin-completion:196	bash	completion
 builtin-completion:209	bash	completion
 builtin-completion:221	bash	completion
 builtin-completion:227	bash	completion
+builtin-completion:233	bash	completion
+builtin-completion:242	bash	completion
 builtin-completion:251	bash	completion
 builtin-completion:256	bash	completion
 builtin-completion:265	bash	completion
@@ -157,6 +148,7 @@ builtin-history:38	bash	history
 builtin-history:57	bash	history
 builtin-history:75	bash	history
 builtin-history:97	bash	history
+builtin-history:114	bash	history
 builtin-history:130	bash	history
 builtin-history:197	bash	history
 builtin-history:215	bash	history
@@ -166,6 +158,7 @@ builtin-history:272	bash	history
 builtin-history:289	bash	history
 builtin-history:302	bash	history
 builtin-history:348	bash	history
+builtin-kill:37	bash	kill-forms
 builtin-kill:251	bash	jobspec
 builtin-meta:146	bash	function-text
 builtin-meta:361	bash	help
@@ -180,17 +173,26 @@ command-sub-ksh:86	bash	funsub
 dbracket:347	bash	bash-home
 dbracket:364	bash	bash-home
 dbracket:390	bash	bash-home
+func-parsing:18	bash	grammar
+func-parsing:66	bash	grammar
+func-parsing:71	bash	grammar
 glob:69	bash	bash-home
 history-expand:3	bash	history
 interactive:327	bash	history
 interactive:348	bash	history
 interactive:358	bash	history
 interactive:382	bash	history
+known-differences:23	bash	grammar
 let:15	bash	grammar
 loop:52	bash	bash-home
 loop:564	bash	help
 nameref:556	bash	nameref
+nul-bytes:116	bash	nul
+nul-bytes:230	bash	bash-warnings
+nul-bytes:371	bash	bash-warnings
+nul-bytes:423	bash	bash-warnings
 prompt:265	bash	jobspec
+prompt:301	bash	history
 prompt:315	bash	at-ops
 regex:116	bash	regex
 sh-options:453	bash	assoc-order
@@ -207,16 +209,24 @@ tilde:123	bash	bash-home
 tilde:137	bash	bash-home
 toysh:93	bash	bash-home
 toysh-posix:69	bash	misc
+toysh-posix:202	bash	empty-fields
 type-compat:122	bash	assoc-order
 var-op-bash:458	bash	assoc-order
 var-op-bash:488	bash	assoc-order
 var-ref:200	bash	at-ops
+var-sub:37	bash	fd-move
 vars-special:96	bash	history
+vars-special:576	bash	underscore
 word-eval:18	bash	bash-home
 word-split:18	bash	bash-home
+word-split:519	bash	empty-fields
+word-split:668	bash	empty-fields
+word-split:712	bash	empty-fields
+word-split:765	bash	empty-fields
 zsh-assoc:21	bash	assoc-order
 arith:234	sh	fatal-status
 arith:1021	sh	fatal-status
+assign:620	sh	fd-move
 assign-extended:617	sh	sh-extension
 background:333	sh	jobspec
 blog-other1:10	sh	var-ops
@@ -224,6 +234,7 @@ blog-other1:46	sh	var-ops
 bugs:298	sh	sh-extension
 builtin-bash:18	sh	usage-status
 builtin-bracket:709	sh	sh-extension
+builtin-cd:54	sh	too-many
 builtin-cd:488	sh	misc
 builtin-eval-source:164	sh	usage-status
 builtin-fc:249	sh	too-many
@@ -233,9 +244,13 @@ builtin-getopts:240	sh	getopts
 builtin-getopts:304	sh	getopts
 builtin-getopts:332	sh	getopts
 builtin-getopts:350	sh	getopts
+builtin-kill:7	sh	messages
+builtin-kill:24	sh	messages
+builtin-kill:60	sh	messages
 builtin-meta:3	sh	describe
 builtin-meta:40	sh	describe
 builtin-meta:146	sh	describe
+builtin-process:455	sh	messages
 builtin-read:1010	sh	read-split
 builtin-read:1168	sh	read-split
 builtin-set:44	sh	fatal-status
@@ -255,6 +270,7 @@ builtin-vars:622	sh	temp-env
 command-parsing:9	sh	temp-env
 command-sub:123	sh	sh-extension
 command_:5	sh	sh-extension
+command_:20	sh	usage-status
 command_:70	sh	hash
 command_:101	sh	hash
 command_:154	sh	listings
@@ -266,24 +282,43 @@ exit-status:83	sh	exit-range
 exit-status:189	sh	exit-range
 func-parsing:47	sh	sh-extension
 func-parsing:55	sh	sh-extension
+func-parsing:66	sh	sh-extension
+func-parsing:71	sh	sh-extension
 glob:116	sh	var-ops
+if_:17	sh	messages
+if_:27	sh	sh-extension
+interactive-parse:7	sh	messages
 known-differences:11	sh	listings
 loop:28	sh	sh-extension
 nul-bytes:268	sh	nul
+paren-ambiguity:4	sh	sh-extension
 paren-ambiguity:36	sh	sh-extension
 parse-errors:93	sh	sh-extension
+parse-errors:115	sh	fatal-status
+redirect:4	sh	fd-move
 redirect:121	sh	fd-move
 redirect:421	sh	fd-move
+redirect:465	sh	fd-move
 redirect-command:154	sh	fd-move
 serialize:159	sh	listings
+sh-options:41	sh	messages
 sh-options:399	sh	listings
 sh-usage:16	sh	invocation
+sh-usage:129	sh	invocation
 sh-usage:362	sh	invocation
+toysh-posix:304	sh	sh-extension
+var-num:27	sh	messages
 var-op-strip:158	sh	var-ops
 var-op-strip:180	sh	var-ops
 var-op-strip:342	sh	var-ops
 var-op-test:450	sh	var-ops
 var-sub-quote:178	sh	sh-extension
+vars-special:73	sh	messages
+word-split:540	sh	sh-extension
+word-split:621	sh	sh-extension
+word-split:668	sh	sh-extension
+word-split:712	sh	sh-extension
+word-split:765	sh	sh-extension
 word-split:881	sh	sh-extension
 alias:287	zsh	misc
 arith:789	zsh	grammar
@@ -294,6 +329,7 @@ array-assoc:540	zsh	printf-v
 array-sparse:187	zsh	subscripts
 array-sparse:208	zsh	subscripts
 array-sparse:791	zsh	subscripts
+assign:596	zsh	misc
 assign-extended:438	zsh	listings
 background:333	zsh	jobspec
 ble-idioms:70	zsh	assoc-arith
@@ -302,6 +338,7 @@ bool-parse:44	zsh	test-edges
 brace-expansion:22	zsh	braces
 brace-expansion:280	zsh	braces
 brace-expansion:471	zsh	braces
+bugs:88	zsh	grammar
 bugs:105	zsh	nul
 bugs:276	zsh	assoc-arith
 bugs:323	zsh	subscripts
@@ -331,8 +368,6 @@ builtin-umask:109	zsh	too-many
 command-sub:123	zsh	grammar
 command_:154	zsh	listings
 dbracket:332	zsh	grammar
-divergence:38	zsh	grammar
-explore-parsing:23	zsh	grammar
 fatal-errors:83	zsh	fatal-status
 fatal-errors:161	zsh	fatal-status
 for-expr:96	zsh	grammar
@@ -360,18 +395,21 @@ sh-options:15	zsh	dollar-dash
 sh-options:432	zsh	listings
 sh-options:453	zsh	listings
 sh-usage:73	zsh	invocation
+sh-usage:134	zsh	invocation
 sh-usage:171	zsh	locale
 sh-usage:362	zsh	fatal-status
 tilde:41	zsh	tilde
 toysh:93	zsh	braces
 toysh-posix:123	zsh	braces
 toysh-posix:304	zsh	empty-fields
+toysh-posix:374	zsh	usage-status
 var-op-len:223	zsh	locale
 var-op-patsub:104	zsh	var-ops
 var-op-patsub:127	zsh	braces
 var-op-patsub:245	zsh	locale
 var-op-strip:158	zsh	var-ops
 vars-special:110	zsh	special-vars
+vars-special:180	zsh	special-vars
 vars-special:506	zsh	lineno
 vars-special:590	zsh	underscore
 vars-special:662	zsh	underscore

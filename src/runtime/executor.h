@@ -646,6 +646,8 @@ private:
 	bool run_hook(shell_state::hook_function which,
 	              std::span<const std::string_view> args) override;
 	// `name(args)` in arithmetic (#444).
+	glob_reply run_glob_code(std::string_view code, std::string_view name,
+	                         std::string_view context, tl::vector<tl::small_string>& replies);
 	math_call_end run_math_function(const math_function& f,
 	                                std::span<const tl::small_string> args) override;
 	// PROMPT_SUBST and %j (#370), for `runtime/prompt_escapes.cpp`.
@@ -661,12 +663,12 @@ private:
 	// `autoload` (#347).
 	int run_autoload(char** argv);
 	// `autoload +X`: `name`'s definition read from `file` and installed.
-	int load_function(std::string_view name, const tl::string& file);
+	int load_function(std::string_view name, const tl::string& file, bool ksh_style = false);
 	// The file `name` loads from (`dir`, then $fpath when `fpath_too` or no
 	// `dir`), or empty; and the directory an autoload stub was given.
 	tl::string find_function_file(std::string_view name, std::string_view dir, bool fpath_too);
 	[[nodiscard]] std::string_view stub_directory(std::string_view name) const;
-	void report_not_found(std::string_view name) const;
+	void report_not_found(std::string_view name, std::string_view from = {}) const;
 	// `exec`. Returns only when there is no command to become, or the exec failed;
 	// on success this process IS the command. See the definition for why it is not
 	// a builtins.cpp builtin.
@@ -1171,7 +1173,11 @@ private:
 	// `exports` for a function call, whose commands see the prefix in their
 	// environment, in every shell.
 	[[nodiscard]] bool apply_prefix(const tl::arena_array<std::string_view>& assignments,
-	                                bool persist, bool exports = false);
+	                                bool persist, bool exports = false) {
+		return assignments.empty() || apply_assignments(assignments, persist, exports);
+	}
+	[[nodiscard]] bool apply_assignments(const tl::arena_array<std::string_view>& assignments,
+	                                     bool persist, bool exports);
 	// bash's, before a function, `eval`, `.` and `unset` (#469): each assignment
 	// makes a binding (shell_state::make_temporary), which end_prefix drops.
 	// The caller has called begin_prefix.
@@ -1205,7 +1211,7 @@ private:
 	// zsh's `2=x` and `3+=y`: a positional parameter by its number (#395). Only
 	// zsh's grammar reads such a word as an assignment.
 	[[nodiscard]] static bool is_positional_name(std::string_view name) noexcept {
-		return !name.empty() && static_cast<unsigned char>(name[0] - '1') < 9;
+		return !name.empty() && static_cast<unsigned char>(name[0] - '0') < 10;
 	}
 	[[nodiscard]] std::string_view traced_list(std::string_view head,
 	                                           std::span<const std::string_view> values,
@@ -1563,7 +1569,7 @@ private:
 	// Runs one SIMPLE-COMMAND pipeline stage, in the process forked for it and
 	// after its pipe is on its fds. Returns the status to _exit with, or never
 	// returns because the stage became an external command.
-	int run_pipeline_stage(const syntax::tree& t, syntax::node_index stage);
+	int run_pipeline_stage(const syntax::tree& t, syntax::node_index stage, bool background);
 
 	// Parses and runs `code` with stdout captured. Used by command substitution.
 	//
@@ -1743,6 +1749,11 @@ private:
 		substitution_result process_substitution(std::string_view whole,
 		                                         tl::string& path) override {
 			return _owner.start_process_sub(whole, path);
+		}
+		glob_reply run_glob_code(std::string_view code, std::string_view name,
+		                         std::string_view context,
+		                         tl::vector<tl::small_string>& replies) override {
+			return _owner.run_glob_code(code, name, context, replies);
 		}
 	private:
 		tree_walking_executor& _owner;

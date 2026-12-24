@@ -151,7 +151,7 @@ inline void write_zsh_prefix(std::FILE* out, std::string_view cmd) {
 		return;
 	}
 	const bool positioned = !state->interactive() || state->scope_level() > 0;
-	const shell_state::zsh_frame frame = state->zsh_frame_now();
+	const shell_state::call_frame& frame = state->naming_frame();
 	const std::string_view name = frame.name.empty() ? state->zsh_origin_file() : frame.name;
 	if (positioned || cmd.empty())
 		std::fprintf(out, "%.*s:", static_cast<int>(name.size()), name.data());

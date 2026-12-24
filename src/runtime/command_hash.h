@@ -161,6 +161,13 @@ public:
 		_entries.for_each(std::forward<Visit>(visit));
 	}
 
+	// The same for a reader: nothing when the table is another `$PATH`'s.
+	template <typename Visit>
+	void for_each_now(std::string_view path_value, Visit&& visit) const {
+		if (!empty(path_value))
+			_entries.for_each(std::forward<Visit>(visit));
+	}
+
 	[[nodiscard]] bool empty(std::string_view path_value) const noexcept {
 		return _entries.empty() || path_value != _path.view();
 	}

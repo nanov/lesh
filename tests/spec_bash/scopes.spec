@@ -53,6 +53,7 @@ echo $-; f; echo $-; shopt nullglob; h() { set -f; local -; set +f; }; h; echo $
 
 --- scopes: $BASH_SUBSHELL, $BASH_ARGV0, $SRANDOM, $GROUPS and $DIRSTACK
 f() { echo $BASH_SUBSHELL; }; f; x=$(f); echo $x; (f; (f)); (f) | cat; f | cat; : | { f; }; (f) & wait; echo $(echo $BASH_SUBSHELL $(f)); cat <(f); BASH_SUBSHELL=7; (f); f
+BASH_SUBSHELL=0; echo $BASH_SUBSHELL | cat; eval 'echo $BASH_SUBSHELL' | cat; echo $(echo $BASH_SUBSHELL) | cat; echo $BASH_SUBSHELL | cat & wait; (f) 2>&1 | cat; (echo $BASH_SUBSHELL | cat)
 BASH_ARGV0=me; echo "$0 $BASH_ARGV0"; [[ $SRANDOM == $SRANDOM ]]; echo $?; [[ $GROUPS == $(id -g) ]]; echo $?; GROUPS=3; echo $?
 cd /; pushd /tmp >/dev/null; echo ${#DIRSTACK[@]} "${DIRSTACK[@]}"
 

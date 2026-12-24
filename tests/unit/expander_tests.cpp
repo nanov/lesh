@@ -629,6 +629,9 @@ TEST_F(ExpanderTest, DollarAtAndDollarStarAreAlwaysSet) {
 	// `${@-unset}` is EMPTY in dash, not `unset`: only the colon forms treat an
 	// empty `$@` as absent. Reported unset, `${@=x}` took the assignment path and
 	// refused a name dash accepts.
+	// In zsh it is no field.
+	EXPECT_EQ(expand("echo \"${@-unset}\""), (std::vector<std::string>{"echo"}));
+	install_sh();
 	EXPECT_EQ(expand("echo \"${@-unset}\""), (std::vector<std::string>{"echo", ""}));
 	EXPECT_EQ(expand("echo \"${@:-unset}\""),
 	          (std::vector<std::string>{"echo", "unset"}));
@@ -1873,10 +1876,16 @@ TEST_F(SubstringTest, AnUnsupportedModifierIsABadSubstitution) {
 	for (const char* form :
 	     {"${x^^}", "${x^}", "${x,,}", "${x,}", "${x~}",
 	      "${x@Q}", "${!y}", "${x!}", "${x.y}", "${x;}", "${x }", "${ x}", "${=}",
-	      "${1[1]}", "${1a}", "${}", "${x*}"}) {
+	      "${1a}", "${}", "${x*}"}) {
 		const std::string src = std::string("echo ") + form;
 		EXPECT_TRUE(refused(src)) << form;
 	}
+}
+
+// zsh's subscripts on a positional parameter (#347).
+TEST_F(SubstringTest, APositionalParameterTakesASubscript) {
+	params.args = {"abc"};
+	EXPECT_EQ(e("echo ${1[1]} ${1[2,3]}"), (fields_t{"echo", "a", "bc"}));
 }
 
 // bash's case modification (#429): bash's preset only. Every expectation was
