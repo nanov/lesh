@@ -764,6 +764,7 @@ bool tree_walking_executor::save_fd(int fd, tl::arena_array<saved_fd>* restore) 
 	// The copy a lazy fork's child points at its pipe (become_layer_child).
 	if (stood_aside) [[unlikely]]
 		_suspended_sinks.back().copy = copy;
+	note_copy(copy);
 	restore->push({fd, copy, (flags & FD_CLOEXEC) != 0, mark});
 	return true;
 }
@@ -803,7 +804,8 @@ bool tree_walking_executor::apply_redirection(const tree& t, node_index n,
 	// matches nothing is an error, and one that matches is the file it names.
 	const bool globbed = !braced && self.children_count == 1 && may_glob_target(target_text) &&
 	                     (op_token.kind == token_kind::great || op_token.kind == token_kind::dgreat ||
-	                      op_token.kind == token_kind::clobber || op_token.kind == token_kind::less);
+	                      op_token.kind == token_kind::clobber || op_token.kind == token_kind::less ||
+	                      _state.opts().on(zsh_opt::opt::basharrays));
 	// `cat < <(ls)` (#400): the target node's expansion, which reads the token's
 	// flag, rather than its text through expand_value.
 	const bool process_sub =
@@ -831,7 +833,9 @@ bool tree_walking_executor::apply_redirection(const tree& t, node_index n,
 		return false;
 	// Several targets are bash's ambiguous redirect. Under multios each is a
 	// target of its own, in order, exactly as `>a >b` writes them.
-	if (fields.size() > 1 && !walk.multios) [[unlikely]] {
+	// None is too, in bash.
+	if (fields.size() != 1 && (fields.empty() ? _state.opts().on(zsh_opt::opt::basharrays)
+	                                          : !walk.multios)) [[unlikely]] {
 		report("%.*s: ambiguous redirect", static_cast<int>(target_text.size()),
 		       target_text.data());
 		return false;
@@ -885,7 +889,7 @@ bool tree_walking_executor::apply_redirection(const tree& t, node_index n,
 	if (self.aux == syntax::kVariableFd) [[unlikely]] {
 		if ((op_token.kind == token_kind::great_and || op_token.kind == token_kind::less_and) &&
 		    fields[0] == "-")
-			return close_variable_fd(t, self);
+			return close_variable_fd(t, self, restore, walk);
 		const int fd = variable_fd(t, self);
 		if (fd < 0)
 			return false;
@@ -1119,7 +1123,9 @@ bool tree_walking_executor::variable_fd_opened(const tree& t, const node& r, int
 	return true;
 }
 
-bool tree_walking_executor::close_variable_fd(const tree& t, const node& r) {
+bool tree_walking_executor::close_variable_fd(const tree& t, const node& r,
+                                              tl::arena_array<saved_fd>* restore,
+                                              redirect_walk& walk) {
 	const std::string_view name = variable_fd_name(t, r);
 	if (_state.is_readonly(name)) {
 		VFD_REPORT("can't close file descriptor from readonly parameter %.*s",
@@ -1128,6 +1134,11 @@ bool tree_walking_executor::close_variable_fd(const tree& t, const node& r) {
 	}
 	std::string_view held;
 	const int fd = _state.lookup(name, held) ? recorded_fd(held) : -1;
+	const bool bash = _state.current_emulation().shell == emulation::bash;
+	if (fd < 0 && bash) {
+		report("%.*s: ambiguous redirect", static_cast<int>(name.size()), name.data());
+		return false;
+	}
 	if (fd < 0) {
 		VFD_REPORT("parameter %.*s does not contain a file descriptor",
 		       static_cast<int>(name.size()), name.data());
@@ -1138,7 +1149,10 @@ bool tree_walking_executor::close_variable_fd(const tree& t, const node& r) {
 	// The parent's descriptor comes back at the layer's boundary (#331).
 	if (in_layer()) [[unlikely]]
 		(void)save_fd_for_layer(fd);
-	if (close(fd) == -1) {
+	// bash puts it back after any command but `exec`, and minds no closed one.
+	if (bash && !save_once(fd, restore, walk))
+		return false;
+	if (close(fd) == -1 && !bash) {
 		const int error = errno;
 		if (_state.opts().on(zsh_opt::opt::zshdiagnostics)) {
 			char what[48];
@@ -1401,9 +1415,14 @@ bool tree_walking_executor::open_onto(token_kind op, int fd, std::string_view ta
 			// read-only fd at stdout, which is why `3</dev/null >&3` succeeded here
 			// and in dash, and why both fail redir-p.tst's 'output duplication,
 			// failure (unreadable file descriptor)'.
-			const int flags = fcntl(source, F_GETFL);
+			// `>&10` with 10 closed: a copy the shell keeps under that number is
+			// no descriptor the script opened.
+			const bool own = source >= 10 && source < 74 &&
+			                 (_saved_copies & (uint64_t{1} << (source - 10))) != 0 &&
+			                 (fcntl(source, F_GETFD) & FD_CLOEXEC) != 0;
+			const int flags = own ? -1 : fcntl(source, F_GETFL);
 			if (flags == -1) {
-				report("%d: %s", source, std::strerror(errno));
+				report("%d: %s", source, std::strerror(own ? EBADF : errno));
 				return false;
 			}
 			const int access = flags & O_ACCMODE;
@@ -2428,7 +2447,7 @@ void tree_walking_executor::drop_layer_fds_under(const tl::arena_array<saved_fd>
 				continue;
 			}
 			if (held.saved >= 0)
-				::close(held.saved);
+				close_copy(held.saved);
 		}
 		_layer_fds.resize(kept);
 	}
@@ -2460,7 +2479,7 @@ void tree_walking_executor::restore_fd_entries(std::span<const saved_fd> saved) 
 		dup2(entry.saved, entry.original);
 		if (entry.cloexec) [[unlikely]]
 			(void)fcntl(entry.original, F_SETFD, FD_CLOEXEC);
-		close(entry.saved);
+		close_copy(entry.saved);
 	}
 	// A multio's writer (#353) ends when the last holder of its pipe lets go, and
 	// the restores above were the shell's holds - so it is reaped only now, and
@@ -2815,7 +2834,7 @@ void tree_walking_executor::forget_layers_in_child() noexcept {
 	// `exec`'s saved descriptors are put back by nobody now.
 	for (const saved_fd& held : _layer_fds)
 		if (held.original >= 0 && held.saved >= 0)
-			::close(held.saved);
+			close_copy(held.saved);
 	_layer_fds.clear();
 	_layer_stack.clear();
 	_capture_layers = 0;
@@ -2833,6 +2852,7 @@ bool tree_walking_executor::save_fd_for_layer(int fd) {
 		report("%d: %s", fd, std::strerror(errno));
 		return false;
 	}
+	note_copy(copy);
 	_layer_fds.push_back({fd, copy, (flags & FD_CLOEXEC) != 0});
 	return true;
 }
@@ -6637,6 +6657,16 @@ private:
 	return UINT32_MAX;
 }
 
+namespace {
+// Whether a word follows child `i`: what stands before it is a prefix.
+[[gnu::cold]] bool names_command_after(const tree& t, const node& self, uint32_t i) noexcept {
+	while (++i < self.children_count)
+		if (t[t.child_of(self, i)].kind == node_kind::word)
+			return true;
+	return false;
+}
+} // namespace
+
 bool tree_walking_executor::build_argv(const tree& t, node_index n,
                                        tl::arena_array<char*>& argv,
                                        tl::arena_blocks& blocks,
@@ -6698,6 +6728,12 @@ bool tree_walking_executor::build_argv(const tree& t, node_index n,
 					assignments->push(text);
 					continue;
 				}
+			}
+			if (assignments != nullptr && _state.current_emulation().shell == emulation::bash &&
+			    names_command_after(t, self, i)) [[unlikely]] {
+				if (const std::string_view text = bash_prefix(t, child, blocks); !text.empty())
+					assignments->push(text);
+				continue;
 			}
 			// Applied by the caller, in order with the scalar ones (#283).
 			_saw_extended_assignment = true;
@@ -7012,6 +7048,45 @@ bool tree_walking_executor::spawn_lane_fits(const spawn_context& ctx, const tree
 // `[` with a `]` after it, outside every quote and expansion - `$?`, `${o#*}`
 // and a lone `[` are not. Under globsubst any expansion may be one too.
 // Conservative where it cannot tell, which only costs a fork.
+// Whether bash's redirection target may be more or less than the one word
+// written: a pattern, or a value with a blank or a pattern in it, or none.
+bool tree_walking_executor::bash_target_may_split(std::string_view text) const {
+	bool quoted = false;
+	for (size_t i = 0; i < text.size(); ++i) {
+		const char c = text[i];
+		if (c == '"') {
+			quoted = !quoted;
+		} else if (quoted && c != '\\') {
+			continue;
+		} else if (c == '\\') {
+			++i;
+		} else if (c == '\'') {
+			if (i = text.find('\'', i + 1); i == std::string_view::npos)
+				return false;
+		} else if (c == '`' || c == '*' || c == '?' || c == '[' || c == '(') {
+			return true;
+		} else if (c == '$') {
+			const bool braced = i + 1 < text.size() && text[i + 1] == '{';
+			const size_t first = i + (braced ? 2 : 1);
+			size_t end = first;
+			while (end < text.size() &&
+			       string_utils::is_valid_var_name_non_first_char(static_cast<unsigned char>(text[end])))
+				++end;
+			if (!braced && end > first && text[first] >= '0' && text[first] <= '9')
+				end = first + 1;
+			if (end == first || (braced && (end == text.size() || text[end] != '}')))
+				return true;
+			std::string_view value;
+			if (!_state.lookup(text.substr(first, end - first), value) || value.empty() ||
+			    value.find_first_of("*?[(\\") != std::string_view::npos ||
+			    value.find_first_of(_state.ifs()) != std::string_view::npos)
+				return true;
+			i = braced ? end : end - 1;
+		}
+	}
+	return false;
+}
+
 bool tree_walking_executor::may_glob(std::string_view text) const noexcept {
 	const bool values = _state.opts().on(zsh_opt::opt::globsubst);
 	for (size_t i = 0; i < text.size(); ++i) {
@@ -8596,6 +8671,31 @@ int tree_walking_executor::apply_assignments_in_order(const tree& t, node_index 
 	return {kept, text.size()};
 }
 
+// bash's `a=(1 2) cmd` gives the command the text `(1 2)`; `a[1]=x cmd` gives
+// it nothing, and is named.
+[[gnu::cold, gnu::noinline]] std::string_view tree_walking_executor::bash_prefix(
+	const tree& t, node_index n, tl::arena_blocks& blocks) {
+	const node& self = t[n];
+	const std::string_view head = t.text_of_token(t.token_at(self.first_token));
+	const std::string_view name = extended_name(head);
+	if ((self.aux & syntax::extended_subscript) != 0) {
+		const size_t end = syntax::subscript_end(head, static_cast<uint32_t>(name.size()), false);
+		report("`%.*s': not a valid identifier", static_cast<int>(end), head.data());
+		return {};
+	}
+	tl::string text{name};
+	text.append("=(");
+	for (uint32_t i = 0; i < self.children_count; ++i) {
+		if (i != 0)
+			text.push_back(' ');
+		text.append(t.text_of(t[t.child_of(self, i)]));
+	}
+	text.push_back(')');
+	char* const kept = blocks.take(text.size(), 1);
+	std::memcpy(kept, text.data(), text.size());
+	return {kept, text.size()};
+}
+
 int tree_walking_executor::refuse_extended_prefix(const tree& t, node_index n) {
 	if (!_saw_extended_assignment)
 		return 0;
@@ -9299,6 +9399,22 @@ bool tree_walking_executor::search_path_for(std::string_view name, bool standard
 	const std::string_view name{argv[opts.operand]};
 	const int width = static_cast<int>(name.size());
 	const bool verbose = opts.describe == 'V';
+	if (_state.current_emulation().shell == emulation::bash) {
+		// bash describes every operand, `-V` as `type` does.
+		if (verbose)
+			return utility::describe_names(_state, "command", argv + opts.operand);
+		if (argv[opts.operand + 1] != nullptr) {
+			int status = 1;
+			for (char* const* at = argv + opts.operand; *at != nullptr; ++at) {
+				char* const one[] = {*at, nullptr};
+				command_prefix alone = opts;
+				alone.operand = 0;
+				if (describe_command(alone, one) == 0)
+					status = 0;
+			}
+			return status;
+		}
+	}
 
 	if (syntax::is_reserved_word(name)) {
 		std::printf(verbose ? "%.*s is a shell keyword\n" : "%.*s\n", width, name.data());
@@ -9377,11 +9493,8 @@ bool tree_walking_executor::search_path_for(std::string_view name, bool standard
 		// the question -V asks, not a diagnostic about failing to answer. dash
 		// prefixes its real diagnostics with `dash: <line>:` and prints this one
 		// bare. POSIX leaves the format unspecified either way.
-		if (_state.current_emulation().shell == emulation::bash) {
-			if (verbose)
-				report("command: %.*s: not found", width, name.data());
+		if (_state.current_emulation().shell == emulation::bash)
 			return 1;
-		}
 		if (verbose)
 			std::printf("%.*s: not found\n", width, name.data());
 		// 127, dash's answer, not 1: the question was what would run, and nothing

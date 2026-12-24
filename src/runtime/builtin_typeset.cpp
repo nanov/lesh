@@ -1431,7 +1431,9 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 				}
 				if (state.is_hash(base) || numeric) {
 					const bool ok = state.is_hash(base)
-						? state.set_key(base, sub, value, false)
+						? state.set_key(base,
+						                in_bash ? state.subscript_text(sub).view() : sub, value,
+						                false)
 						: state.set_element(
 							  base,
 							  zsh_opt::subscript_index(index,

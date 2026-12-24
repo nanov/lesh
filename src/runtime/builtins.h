@@ -875,6 +875,9 @@ namespace utility {
 builtin_result umask(shell_state& state, char** argv);
 builtin_result ulimit(shell_state& state, char** argv);
 builtin_result type(shell_state& state, char** argv);
+// `command -V name...` in bash: `type`'s answers, with `who` in front of a
+// complaint; 1 when none of the names was found.
+int describe_names(shell_state& state, const char* who, char* const* names);
 builtin_result hash(shell_state& state, char** argv);
 } // namespace utility
 

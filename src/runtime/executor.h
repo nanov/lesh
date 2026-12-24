@@ -736,7 +736,8 @@ private:
 	// `{name}>&-`. The descriptor outlives the command, as in both shells.
 	[[gnu::noinline]] int variable_fd(const syntax::tree& t, const syntax::node& r);
 	bool variable_fd_opened(const syntax::tree& t, const syntax::node& r, int fd);
-	[[gnu::noinline]] bool close_variable_fd(const syntax::tree& t, const syntax::node& r);
+	[[gnu::noinline]] bool close_variable_fd(const syntax::tree& t, const syntax::node& r,
+	                                          tl::arena_array<saved_fd>* restore, redirect_walk& walk);
 
 	// Builds an expander wired to this executor AND to this shell's options.
 	//
@@ -867,9 +868,9 @@ private:
 	// says so, and in bash wherever a pattern is written in it (#469).
 	[[nodiscard]] bool may_glob_target(std::string_view text) const noexcept {
 		return may_fail_to_match(text) ||
-		       (_state.opts().on(zsh_opt::opt::basharrays) &&
-		        text.find_first_of("*?[(") != std::string_view::npos && may_glob(text));
+		       (_state.opts().on(zsh_opt::opt::basharrays) && bash_target_may_split(text));
 	}
+	[[nodiscard]] bool bash_target_may_split(std::string_view text) const;
 	[[nodiscard]] bool may_glob(std::string_view text) const noexcept;
 	// zsh's cshnullglob (#338): a command, `for` list or array whose patterns
 	// all matched nothing fails as nomatch does, worded `no match`.
@@ -1231,6 +1232,8 @@ private:
 	                                            expander& ex, tl::arena_blocks& blocks,
 	                                            tl::arena_array<std::string_view>& traced);
 	[[nodiscard]] int refuse_extended_prefix(const syntax::tree& t, syntax::node_index n);
+	[[nodiscard]] std::string_view bash_prefix(const syntax::tree& t, syntax::node_index n,
+	                                           tl::arena_blocks& blocks);
 	[[nodiscard]] std::string_view appended_prefix(const syntax::tree& t, syntax::node_index n,
 	                                               tl::arena_blocks& blocks);
 	// `h[key]=v` and `h[key]+=v` on a hash (#365); apply_element_assignment's
@@ -2005,6 +2008,17 @@ private:
 	// Descriptors 10-73 a `{name}>` opened and nothing has closed since:
 	// noclobber refuses to overwrite a name holding one.
 	uint64_t _variable_fds = 0;
+	// Descriptors 10-73 that are the shell's own copies of redirected ones.
+	uint64_t _saved_copies = 0;
+	void note_copy(int copy) noexcept {
+		if (copy < 74) [[likely]]
+			_saved_copies |= uint64_t{1} << (copy - 10);
+	}
+	void close_copy(int copy) noexcept {
+		if (copy < 74) [[likely]]
+			_saved_copies &= ~(uint64_t{1} << (copy - 10));
+		::close(copy);
+	}
 	// Last, so no member a command reads moves: read only once a command has
 	// failed or a call has returned with an EXIT trap of its own.
 	// The function depth errexit fired at: of the EXIT traps calls set, only

@@ -1716,6 +1716,19 @@ private:
 		                       text1[0] == '-';
 		const uint32_t left = advance_as(lex_mode::conditional);
 
+		// bash decides on the first word: a unary operator takes whatever word is
+		// next, `[[ -f == ]]`, and needs one; any other `-X` is text.
+		if (_bash_grammar && dash_word) [[unlikely]] {
+			const cond_op unary = unary_op_of(text1);
+			if (unary != cond_op::unknown || text1 == "-R") {
+				if (!at_cond_word())
+					return cond_missing();
+				_scratch.push(word_node(advance_as(lex_mode::conditional), node_kind::word,
+				                        word_role::cond_operand));
+				return cond_node(node_kind::cond_unary, first, unary, mark);
+			}
+		}
+
 		// `word op word`: the operator decides how the next word is lexed.
 		const cond_op binary = binary_op_at(_index);
 		if (binary != cond_op::unknown) {
@@ -1732,7 +1745,7 @@ private:
 			_scratch.push(word_node(advance_as(lex_mode::conditional), node_kind::word, role));
 			return cond_node(node_kind::cond_binary, first, binary, mark);
 		}
-		if (dash_word) {
+		if (dash_word && !_bash_grammar) {
 			// `-X word`. A `-X` zsh has no test for still parses, and fails when it
 			// runs; so does a two-byte one with nothing after it (`[[ -f ]]`).
 			if (at_cond_word()) {

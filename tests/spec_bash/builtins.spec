@@ -31,3 +31,12 @@ b=(3 4); i=1; echo $[b[$i] * 2] "$[ (1+2)*3 ]" x$[i==1?5:6]y; (set -x; echo a=b 
 
 --- a tilde in an argument that looks like an assignment (#469)
 echo x=~nobody_x --p=~/x 1x=~ "x"=~ y:~ | cat; [[ $(echo if=~/a:~) == "if=$(echo ~)/a:$(echo ~)" ]]; echo $?; a=(x=~ q=a:~); echo "${a[@]}"; set -o posix; echo x=~/a
+
+--- a target of no word or several, a closed descriptor above 9, and {fd}>&- (#469)
+d=$(mktemp -d); cd "$d"; f=; echo a > $f; echo $?; f='1 2'; echo a >> $f; echo $?; echo a &> $f; echo $?; echo a > "$f"; echo b > {a,b}; echo $?; f=x; echo c > $f$f; ls; (echo x >&10); echo $?; exec {n}> z; : {n}>&-; echo ok >&$n; exec {n}>&-; echo $?; (echo bad >&$n) 2>/dev/null; echo $?; cat z; cd /; rm -r "$d"
+
+--- an array in front of a command is text for it, and a subscripted name nothing (#469)
+x="1 2"; B=($x "a b"   'c') printenv B; echo "[${B[*]}]"; f() { echo "$B|${#B[@]}"; }; a=0 B=(1 2) b[0]=2 f; echo $? "${b[*]}"
+
+--- subscripts given to unset, declare and read are expanded once more (#469)
+declare -A A; key='a b'; A[$key]=1 A['$key']=2; unset 'A[$key]'; echo "${!A[@]}"; unset "A[\\\$key]"; declare 'A["y y"]=1'; read 'A[$key]' <<< r; echo "${A['y y']}${A[$key]}${#A[@]}"; a=(1 2 3); i=1; unset 'a[$i]' 'a["2"]'; echo ${a[@]}

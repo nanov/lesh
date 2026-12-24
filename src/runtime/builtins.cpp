@@ -858,6 +858,8 @@ bool is_test_unary(std::string_view op) {
 		case 'v': case 'N': return t_test_shell != nullptr;
 		// bash's `test -o NAME`: an option that is on.
 		case 'o': return t_test_shell != nullptr && !t_test_zsh;
+		// bash's `-a FILE` is `-e FILE`.
+		case 'a': return t_test_shell != nullptr && !t_test_zsh;
 		default: return false;
 	}
 }
@@ -940,7 +942,7 @@ bool test_unary(std::string_view op, const char* operand, test_failure& fail) {
 		return access(operand, X_OK) == 0;
 	if (stat(operand, &info) != 0)
 		return false;
-	if (op == "-e")
+	if (op == "-e" || op == "-a")
 		return true;
 	if (op == "-b")
 		return S_ISBLK(info.st_mode);
@@ -1502,6 +1504,144 @@ builtin_result builtin_popd(shell_state& state, char** argv) {
 	return moved_directory(state);
 }
 
+// bash's `test`: its count rules, and an expression in which a word is an
+// operator wherever one may stand - `test -a -a -a` asks for the file `-a`.
+struct bash_test {
+	char** args;
+	size_t count;
+	bool newer_than_missing;
+	size_t at = 0;
+	int depth = 0;
+	test_failure fail{};
+
+	[[nodiscard]] std::string_view word(size_t i) const { return i < count ? args[i] : std::string_view{}; }
+
+	bool unary(size_t i) {
+		if (!is_test_unary(args[i])) {
+			fail = {"unary operator expected", word(i)};
+			return false;
+		}
+		return test_unary(args[i], args[i + 1], fail);
+	}
+
+	bool two(size_t i) {
+		if (word(i) == "!")
+			return !test_one(args[i + 1]);
+		return unary(i);
+	}
+
+	bool three(size_t i) {
+		if (is_test_binary(args[i + 1]))
+			return test_binary(args[i], args[i + 1], args[i + 2], newer_than_missing, fail);
+		if (word(i + 1) == "-a")
+			return test_one(args[i]) && test_one(args[i + 2]);
+		if (word(i + 1) == "-o")
+			return test_one(args[i]) || test_one(args[i + 2]);
+		if (word(i) == "!")
+			return !two(i + 1);
+		if (word(i) == "(" && word(i + 2) == ")")
+			return test_one(args[i + 1]);
+		fail = {"binary operator expected", word(i + 1)};
+		return false;
+	}
+
+	bool either() {
+		bool value = both();
+		while (fail.message == nullptr && word(at) == "-o") {
+			++at;
+			const bool right = both();
+			value = value || right;
+		}
+		return value;
+	}
+
+	bool both() {
+		bool value = term();
+		while (fail.message == nullptr && word(at) == "-a") {
+			++at;
+			const bool right = term();
+			value = value && right;
+		}
+		return value;
+	}
+
+	bool term() {
+		bool negate = false;
+		while (word(at) == "!") {
+			++at;
+			negate = !negate;
+		}
+		if (at >= count) {
+			fail = {"argument expected", {}};
+			return false;
+		}
+		bool value = false;
+		if (word(at) == "(") {
+			if (depth >= kMaxTestNesting) {
+				fail = {"expression nested too deeply", {}};
+				return false;
+			}
+			++at;
+			++depth;
+			value = either();
+			--depth;
+			if (fail.message == nullptr && word(at) != ")") {
+				if (at < count)
+					fail = {"`)' expected, found", args[at], true};
+				else
+					fail = {"`)' expected", {}};
+			}
+			++at;
+		} else if (at + 3 <= count && is_test_binary(args[at + 1])) {
+			value = test_binary(args[at], args[at + 1], args[at + 2], newer_than_missing, fail);
+			at += 3;
+		} else if (at + 1 < count && is_test_unary(args[at])) {
+			value = test_unary(args[at], args[at + 1], fail);
+			at += 2;
+		} else {
+			value = test_one(args[at++]);
+		}
+		return value != negate;
+	}
+
+	bool run() {
+		if (count <= 1)
+			return count == 1 && test_one(args[0]);
+		if (count == 2)
+			return two(0);
+		if (count == 3)
+			return three(0);
+		if (count == 4 && word(0) == "!")
+			return !three(1);
+		if (count == 4 && word(0) == "(" && word(3) == ")")
+			return two(1);
+		const bool value = either();
+		if (fail.message == nullptr && at < count)
+			fail = args[at][0] == '-' ? test_failure{"syntax error: unexpected", args[at], true}
+			                          : test_failure{"too many arguments", {}};
+		return value;
+	}
+};
+
+builtin_result run_bash_test(std::string_view name, bash_test test) {
+	const bool value = test.run();
+	const test_failure& fail = test.fail;
+	if (fail.message == nullptr) [[likely]]
+		return {value ? 0 : 1};
+	if (std::string_view{fail.message} == "Illegal number")
+		report("%.*s: %.*s: integer expected", static_cast<int>(name.size()), name.data(),
+		       static_cast<int>(fail.token.size()), fail.token.data());
+	else if (fail.leftover)
+		report("%.*s: %s %.*s", static_cast<int>(name.size()), name.data(), fail.message,
+		       static_cast<int>(fail.token.size()), fail.token.data());
+	else if (fail.token.data() == nullptr)
+		report("%.*s: %s", static_cast<int>(name.size()), name.data(), fail.message);
+	else
+		report("%.*s: %.*s: %s", static_cast<int>(name.size()), name.data(),
+		       static_cast<int>(fail.token.size()), fail.token.data(), fail.message);
+	return {2};
+}
+
 builtin_result builtin_test(shell_state& state, char** argv) {
 	const std::string_view name{argv[0]};
 	size_t count = argc_of(argv) - 1;
@@ -1521,6 +1661,9 @@ builtin_result builtin_test(shell_state& state, char** argv) {
 	// zsh's lone `-t` asks about fd 1.
 	if (t_test_zsh && count == 1 && std::string_view{argv[1]} == "-t")
 		return {isatty(STDOUT_FILENO) == 1 ? 0 : 1};
+	if (shell == emulation::bash) [[unlikely]]
+		return run_bash_test(
+			name, {argv + 1, count, state.opts().on(zsh_opt::opt::newerthanmissing)});
 	return run_test(name, argv + 1, count, state.opts().on(zsh_opt::opt::newerthanmissing),
 	                state.opts().on(zsh_opt::opt::zshdiagnostics));
 }
@@ -2009,7 +2152,11 @@ builtin_result builtin_unset(shell_state& state, char** argv) {
 			}
 			// A hash's subscript is its key, as written (#365): `unset 'h[a b]'`.
 			if (operand.back() == ']' && is_name(name) && state.is_hash(name)) [[unlikely]] {
-				if (!state.unset_key(name, operand.substr(open + 1, operand.size() - open - 2))) {
+				const std::string_view key = operand.substr(open + 1, operand.size() - open - 2);
+				// bash expands it once more: `unset 'h["$k"]'`.
+				if (state.current_emulation().shell == emulation::bash
+				        ? !state.unset_key(name, state.subscript_text(key).view())
+				        : !state.unset_key(name, key)) {
 					shell_state::report_readonly("unset", name);
 					status = 2;
 				}
@@ -2017,8 +2164,9 @@ builtin_result builtin_unset(shell_state& state, char** argv) {
 			}
 			if (operand.back() == ']' && is_name(name) &&
 			    state.opts().on(zsh_opt::opt::basharrays)) {
-				const std::string_view sub = operand.substr(open + 1, operand.size() - open - 2);
-				const int one = bash_unset_element(state, name, sub);
+				const tl::string sub =
+					state.subscript_text(operand.substr(open + 1, operand.size() - open - 2));
+				const int one = bash_unset_element(state, name, sub.view());
 				if (one < 0)  // no number: the rest of the line goes, as bash has it
 					return {1, control_flow::exit_shell, 1, failure_kind::aborts};
 				status = std::max(status, one);
@@ -3060,11 +3208,126 @@ int zsh_signal_named(const char* text) {
 	return {failed};
 }
 
+// A signal as bash reads one: a number it has, or a name in any case, with or
+// without SIG. `EXIT` is zero, as the number is.
+int bash_signal(const char* text) {
+	if (is_unsigned_integer(text)) {
+		const numeric_result parsed = parse_integer(text, numeric_site::kill_pid_operand);
+		return parsed.status == numeric_parse::ok && parsed.value < kMaxSignal
+		           ? static_cast<int>(parsed.value)
+		           : -1;
+	}
+	constexpr std::string_view exit_name = "exit";
+	size_t same = 0;
+	while (same < exit_name.size() && (text[same] | 0x20) == exit_name[same])
+		++same;
+	return same == exit_name.size() && text[same] == '\0' ? 0 : zsh_signal_named(text);
+}
+
+[[gnu::cold]] builtin_result bash_kill_list(char** operand) {
+	if (*operand == nullptr) {
+		int column = 0;
+		for (int s = 1; s < kMaxSignal; ++s)
+			if (const std::string_view name = signal_state::signal_name(s); !name.empty()) {
+				++column;
+				std::printf("%2d) SIG%.*s%s", s, static_cast<int>(name.size()), name.data(),
+				            column % 5 == 0 ? "\n" : "\t");
+			}
+		if (column % 5 != 0)
+			std::putchar('\n');
+		return {0};
+	}
+	int status = 0;
+	for (; *operand != nullptr; ++operand) {
+		const numeric_result parsed = parse_integer(*operand, numeric_site::kill_pid_operand);
+		if (parsed.status == numeric_parse::ok) {
+			const long long value = parsed.value > 128 ? parsed.value - 128 : parsed.value;
+			const std::string_view name =
+				value >= 0 && value < kMaxSignal ? signal_state::signal_name(static_cast<int>(value)) : std::string_view{};
+			if (!name.empty()) {
+				std::printf("%.*s\n", static_cast<int>(name.size()), name.data());
+				continue;
+			}
+		} else if (const int signo = bash_signal(*operand); signo >= 0) {
+			std::printf("%d\n", signo);
+			continue;
+		}
+		std::fflush(stdout);
+		report("kill: %s: invalid signal specification", *operand);
+		status = 1;
+	}
+	return {status};
+}
+
+// bash's `kill`: `-n N` and `-L` too, a signal name in any case, and success
+// when one process at least was signalled.
+[[gnu::cold]] builtin_result bash_kill(char** argv) {
+	const auto usage = []() -> builtin_result {
+		std::fputs("kill: usage: kill [-s sigspec | -n signum | -sigspec] pid | jobspec ... "
+		           "or kill -l [sigspec]\n",
+		           stderr);
+		return {kKillUsageError};
+	};
+	const char* named = "TERM";
+	bool list = false;
+	bool seen = false;
+	char** word = argv + 1;
+	for (; *word != nullptr && (*word)[0] == '-'; ++word) {
+		const char* const w = *word + 1;
+		const bool alone = w[0] != '\0' && w[1] == '\0';
+		if (alone && (w[0] == 'l' || w[0] == 'L')) {
+			list = true;
+		} else if (alone && (w[0] == 's' || w[0] == 'n')) {
+			if (word[1] == nullptr) {
+				report("kill: -%c: option requires an argument", w[0]);
+				return {1};
+			}
+			named = *++word;
+		} else if (alone && w[0] == '-') {
+			++word;
+			break;
+		} else if (alone && w[0] == '?') {
+			return usage();
+		} else if ((w[0] == 's' && bash_signal(w) < 0 && w[1] != '\0') ||
+		           (w[0] == 'n' && w[1] >= '0' && w[1] <= '9')) {
+			named = w + 1;
+		} else if (!seen) {
+			named = w;
+			seen = true;
+		} else {
+			break;
+		}
+	}
+	if (list)
+		return bash_kill_list(word);
+	const int signo = bash_signal(named);
+	if (signo < 0) {
+		report("kill: %s: invalid signal specification", named);
+		return {1};
+	}
+	if (*word == nullptr)
+		return usage();
+	bool sent = false;
+	for (; *word != nullptr; ++word) {
+		pid_t pid = 0;
+		if (!read_pid_operand(*word, pid))
+			report(**word == '%' ? "kill: %s: no such job" : "kill: `%s': not a pid or valid job spec",
+			       *word);
+		else if (::kill(pid, signo) != 0)
+			report("kill: (%d) - %s", static_cast<int>(pid), std::strerror(errno));
+		else
+			sent = true;
+	}
+	return {sent ? 0 : 1};
+}
+
 } // namespace
 
 builtin_result builtin_kill(shell_state& state, char** argv) {
 	if (state.like_zsh())
 		return zsh_kill(argv);
+	if (state.current_emulation().shell == emulation::bash)
+		return bash_kill(argv);
 	const char* signal_operand = nullptr;
 	bool list = false;
 	// POSIX XCU 1.4: `--` ends the options. `first_operand` cannot serve here - it
@@ -3105,7 +3368,7 @@ builtin_result builtin_kill(shell_state& state, char** argv) {
 		if (argv[i] == nullptr)
 			return kill_list_all();
 		const builtin_result one = kill_list_one(argv[i]);
-		return {one.status != 0 && state.current_emulation().shell == emulation::bash ? 1 : one.status};
+		return one;
 	}
 
 	int signo = SIGTERM;
@@ -3122,7 +3385,7 @@ builtin_result builtin_kill(shell_state& state, char** argv) {
 			// this message with nothing in it to say WHICH signal the shell had never
 			// heard of.
 			report("kill: %s: bad signal", signal_operand);
-			return {state.current_emulation().shell == emulation::bash ? 1 : kKillUsageError};
+			return {kKillUsageError};
 		}
 	}
 	// The ticket's case, and the reason for all of the above: a signal with no pid.
@@ -4498,8 +4761,13 @@ constexpr int kGetoptsAborts = -1;  // a name zsh's error abort refused
 
 int getopts_step(shell_state& state, char** argv, bool& refused) {
 	const auto write = [&state, &refused](std::string_view name, std::string_view value) {
-		if (!state.set(name, value)) {
-			shell_state::report_readonly("getopts", name);
+		const bool named = is_name(name);
+		if (!named || !state.set(name, value)) {
+			if (named)
+				shell_state::report_readonly("getopts", name);
+			else
+				report("getopts: `%.*s': not a valid identifier", static_cast<int>(name.size()),
+				       name.data());
 			refused = true;
 		}
 	};
@@ -4540,9 +4808,12 @@ int getopts_step(shell_state& state, char** argv, bool& refused) {
 			report_zsh({}, "not an identifier: %.*s", static_cast<int>(name.size()), name.data());
 			return kGetoptsAborts;
 		}
-		report("getopts: %.*s: bad variable name",
-		       static_cast<int>(name.size()), name.data());
-		return state.current_emulation().shell == emulation::bash ? 1 : 2;
+		// bash reads the option and minds the name when it writes it.
+		if (state.current_emulation().shell != emulation::bash) {
+			report("getopts: %.*s: bad variable name",
+			       static_cast<int>(name.size()), name.data());
+			return 2;
+		}
 	}
 
 	// A leading colon in optstring hands the diagnostics to the CALLER: nothing is
@@ -4766,6 +5037,8 @@ builtin_result builtin_getopts(shell_state& state, char** argv) {
 	// A refused write is getopts' OWN failure: reporting an option it could not
 	// record would leave `while getopts ...` looping on a variable that never
 	// changes.
+	if (refused && state.current_emulation().shell == emulation::bash)
+		return {1};
 	return {refused ? 2 : status};
 }
 

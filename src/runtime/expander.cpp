@@ -2527,6 +2527,14 @@ expander::array_step expander::expand_array_parameter(
 		if (_options.on(zsh_opt::opt::ksharrays))
 			subscripts = "[0]";
 	}
+	if (_options.on(zsh_opt::opt::basharrays) &&
+	    syntax::subscript_end(subscripts, 0, subscripts_quoted) != subscripts.size()) [[unlikely]] {
+		bad_substitution(body);  // `${a[0][0]}` has one subscript too many
+		_fatal_error = true;
+		step.status = expansion_status::expansion_error;
+		step.handled = true;
+		return step;
+	}
 	selection sel;
 	const expansion_status selected = select_subscripts(name, subscripts, subscripts_quoted, sel);
 	if (selected != expansion_status::ok) {
@@ -2669,11 +2677,13 @@ expander::array_step expander::expand_array_parameter(
 	// `${f:-d}`, `("" "")` is not. Absent goes on as an unset scalar would.
 	if (colon) {
 		const std::string_view sep = _params.ifs();
+		// bash joins `[@]` by a space here, whatever IFS is.
+		const bool spaced = sel.as_fields && _options.on(zsh_opt::opt::basharrays);
 		// zsh's `[@]` and `$@` are absent only with no element at all.
 		bool absent = !((sel.as_fields || !ctx.double_quoted) && !_options.on(zsh_opt::opt::basharrays) &&
 		                _options.on(zsh_opt::opt::zshdiagnostics)) || sel.first >= sel.last;
 		for (uint32_t i = sel.first; i < sel.last && absent; ++i)
-			absent = sel.elements[i].empty() && (i == sel.first || sep.empty());
+			absent = sel.elements[i].empty() && (i == sel.first || (sep.empty() && !spaced));
 		if (absent) {
 			step.handled = false;
 			return step;
@@ -3782,6 +3792,10 @@ bool expander::expand_unnamed(std::string_view pbody, expand_context ctx,
 		return true;
 	}
 	if (_options.on(zsh_opt::opt::basharrays)) {
+		// `${!!x}` and `${!#x}`: one prefix is all bash reads.
+		if (pbody.size() > 2 && pbody[0] == '!' && (pbody[1] == '!' || pbody[1] == '#') &&
+		    lesh::string_utils::is_valid_var_name_first_char(static_cast<unsigned char>(pbody[2])))
+			return false;
 		if (pbody.size() > 1 && pbody[0] == '!')
 			return expand_indirect(pbody.substr(1), ctx, out, status, no_content);
 		if (expand_transformed(pbody, ctx, out, status, no_content))
