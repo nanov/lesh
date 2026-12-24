@@ -2525,20 +2525,20 @@ TEST(UiPty, TheShellsOwnPathDecidesWhetherAnExternalIsKnown) {
 	// RUN, not merely typed, because a typed prefix assignment has not happened
 	// yet - which is the distinction the highlighter is required to respect.
 	//
-	// `grep` AND NOT `ls`, since #165. This case needs a name that is an EXTERNAL
+	// `sort` AND NOT `ls`, since #165. This case needs a name that is an EXTERNAL
 	// COMMAND AND NOTHING ELSE, and `ls` stopped being one interactively the day
 	// leshnici's extension builtins arrived: `set -o leshnici` defaults on when
 	// the shell is interactive, and a builtin is runnable whatever `PATH` says -
-	// which is the correct answer and a useless subject for this test. `grep` is
-	// on PATH, in no builtin table, and not something this tree plans to ship.
+	// which is the correct answer and a useless subject for this test. `sort` is
+	// on PATH and in no builtin table; it was `grep` here until #436.
 	const scratch_home home{kRc};
 	shell_on_a_pty shell{home};
 	ASSERT_TRUE(shell.alive());
 	ASSERT_TRUE(shell.wait_for(kPrompt));
 
-	shell.type("grep");
+	shell.type("sort");
 	ASSERT_TRUE(shell.wait_for(kRunnable))
-		<< "`grep` was not found on the inherited PATH; saw: " << shell.seen();
+		<< "`sort` was not found on the inherited PATH; saw: " << shell.seen();
 
 	shell.type("\x03");
 	ASSERT_TRUE(shell.wait_for("^C"));
@@ -2548,9 +2548,9 @@ TEST(UiPty, TheShellsOwnPathDecidesWhetherAnExternalIsKnown) {
 	shell.type("PATH=/nonexistent\r");
 	ASSERT_TRUE(shell.wait_for(kPrompt, 3));
 
-	shell.type("grep");
+	shell.type("sort");
 	EXPECT_TRUE(shell.wait_for(kUnknown, unknown + 1))
-		<< "`grep` did not go unknown under an empty PATH; saw: " << shell.seen();
+		<< "`sort` did not go unknown under an empty PATH; saw: " << shell.seen();
 	EXPECT_EQ(shell.count_of(kRunnable), runnable)
 		<< "nothing on this line can be runnable any more; saw: " << shell.seen();
 }
@@ -3429,6 +3429,13 @@ TEST(UiPtyExecution, TailFollowOnAWatchWritesTheLineLongBeforeTheIntervalInBothM
 		shell.type("echo st=$? alive-$((1 + 1))\r");
 		EXPECT_TRUE(shell.wait_for("st=130 alive-2"))
 			<< mode_name(execution) << ": saw: " << shell.seen();
+
+		// A trap's SIGTERM ends it too (#470), and is no byte in the loop's pipe.
+		// Sent until the shell is gone, so one before the wait does no harm.
+		shell.type("trap : TERM; (while sleep 0.2 && kill -TERM $$; do :; done) & "
+		           "PATH=/nonexistent tail -f -s 60 " + log + "; echo ended-$?\r");
+		EXPECT_TRUE(shell.wait_for("ended-143"))
+			<< mode_name(execution) << ": SIGTERM did not end the follow; saw: " << shell.seen();
 	}
 }
 

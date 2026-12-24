@@ -3957,8 +3957,9 @@ public:
 			steps[taken++]();
 			return;
 		}
-		// THE SCRIPTED Ctrl-C: the same flag the handler writes.
+		// THE SCRIPTED Ctrl-C: the flags the handler writes.
 		state->signals().note_pending(SIGINT);
+		lesh::runtime::g_utility_ended = SIGINT;
 	}
 };
 
@@ -4324,6 +4325,59 @@ TEST_F(LeshniciUtilitiesFollowTest, InAScriptTheWatchWakesTheFollowAtTheAppendNo
 	(void)::waitpid(child, &status, 0);
 	EXPECT_EQ(r.out, "a\nb\ntrapped\nst=130\n");
 	EXPECT_LT(took, 29000.0) << "the interval ended the wait, not the watch";
+}
+
+// A CAUGHT SIGNAL ENDS A UTILITY THAT WAITS (#470), as it ends the external: 128
+// and the signal, the trap run, the script going on. The signal is sent again
+// and again, so one that lands before the utility waits only runs the trap.
+// SIGTERM is UiPtyExecution's: a suite that ran an interactive shell in this
+// process may have left it ignored, and then it cannot be trapped.
+TEST_F(LeshniciUtilitiesFollowTest, ACaughtSignalEndsAWaitForInputOrForRoomInAPipe) {
+	state.set_cooperation(noop_cooperation());
+	ASSERT_EQ(::mkfifo(data_file("fifo").c_str(), 0600), 0);
+	write_file("big", std::string(std::size_t{1} << 20, 'x') + "\n");
+	const std::string fifo = data_file("fifo");
+	const std::string big = data_file("big");
+	int empty[2];
+	int full[2];
+	ASSERT_EQ(::pipe(empty), 0);
+	ASSERT_EQ(::pipe(full), 0);
+	const std::string in = " <&" + std::to_string(empty[0]);
+	const std::string into = " >&" + std::to_string(full[1]);
+	const struct {
+		int signo;
+		std::string command;
+	} cases[] = {
+		{SIGINT, "cat" + in},   {SIGHUP, "head -n1" + in}, {SIGHUP, "tail -n1" + in},
+		{SIGHUP, "cat " + fifo + " " + fifo},              // the open, and not the next one either
+		{SIGINT, "x=$(cat" + in + ")"},
+		{SIGHUP, "cat " + big + into}, {SIGINT, "cat " + big + into},
+	};
+	for (const auto& one : cases) {
+		const pid_t parent = ::getpid();
+		const pid_t sender = ::fork();
+		ASSERT_GE(sender, 0);
+		if (sender == 0) {
+			// Until it is killed, but never for good.
+			for (int i = 0; i < 600; ++i) {
+				::usleep(50 * 1000);
+				(void)::kill(parent, one.signo);
+			}
+			// Nothing ended it: a failure, not a hang.
+			(void)::kill(parent, SIGKILL);
+			::_exit(0);
+		}
+		const std::string name = one.signo == SIGINT ? "INT" : "HUP";
+		const followed_run r = follow("trap 't=1' " + name + "; " + one.command + "; echo st=$? $t");
+		(void)::kill(sender, SIGKILL);
+		int status = 0;
+		(void)::waitpid(sender, &status, 0);
+		(void)run("trap - " + name);
+		EXPECT_EQ(r.out, "st=" + std::to_string(128 + one.signo) + " 1\n") << one.command;
+		EXPECT_EQ(r.err, "") << one.command;
+	}
+	for (const int fd : {empty[0], empty[1], full[0], full[1]})
+		::close(fd);
 }
 
 TEST_F(LeshniciUtilitiesFollowTest, TheWatchReopensANameAtItsEventAndRechecksAfterIntervalTimesN) {

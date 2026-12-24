@@ -889,8 +889,8 @@ void recheck(followed& f, const follow_plan& plan) {
 		// grows faster than it is read never lets the loop reach the wait, and
 		// Ctrl-C must still end it. The flag is LEFT SET - the command boundary
 		// is where the trap or the interactive default runs.
-		if (state.signals().pending(SIGINT))
-			return 128 + SIGINT;
+		if (runtime::utility_ended())
+			return 1;  // the seam answers with the signal (#470)
 		// And a `kill -PIPE` that landed during the wait is the default action,
 		// dealt here at the latest - `poll` is never restarted, so the wait ends
 		// with it (#233).
@@ -981,7 +981,7 @@ void recheck(followed& f, const follow_plan& plan) {
 		if (std::fflush(stdout) != 0) {
 			if (errno == EPIPE)
 				runtime::note_broken_pipe(kFlushWords);
-			else
+			else if (!runtime::utility_ended())
 				runtime::report("tail: %s", std::strerror(errno));
 			return 1;
 		}
@@ -1134,7 +1134,7 @@ void recheck(followed& f, const follow_plan& plan) {
 	if (!ended && std::fflush(stdout) != 0) {
 		if (errno == EPIPE)
 			runtime::note_broken_pipe(kFlushWords);
-		else
+		else if (!runtime::utility_ended())
 			runtime::report("tail: %s", std::strerror(errno));
 		answer = 1;
 		ended = true;

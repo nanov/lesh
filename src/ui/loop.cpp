@@ -4309,6 +4309,10 @@ bool child_is_done(void* self, std::intptr_t& answer) noexcept {
 // (#242). The second half is asked only when a signal has been drained since the
 // wait began, so a wait that nothing signalled costs what it always did.
 // Readiness first, so a byte and a signal in one wake read as the byte.
+//
+// Both waits also end for a signal that ends a leshnici builtin (#470). A trap's
+// SIGTERM does not come through the hub, so it is no drained byte: its EINTR
+// ends the loop's poll and `utility_ended` says why.
 struct fd_frame {
 	int fd = -1;
 	const std::uint64_t* drained = nullptr;   // the loop's `_signals_drained`
@@ -4324,8 +4328,9 @@ bool fd_is_readable(void* self, std::intptr_t& answer) noexcept {
 		one.events = POLLIN;
 		const int ready = ready_now(&one, 1, 0);
 		if (ready == 0) {
-			if (*waiting.drained == waiting.seen || waiting.shell == nullptr
-			    || !waiting.shell->interrupt_abandons_command())
+			if (!runtime::utility_ended()
+			    && (*waiting.drained == waiting.seen || waiting.shell == nullptr
+			        || !waiting.shell->interrupt_abandons_command()))
 				return false;
 			answer = 0;
 			return true;
@@ -4369,7 +4374,7 @@ bool has_something_to_say(int fd) noexcept {
 
 bool deadline_is_over(void* self, std::intptr_t& answer) noexcept {
 	const auto& waiting = *static_cast<const deadline_frame*>(self);
-	if (*waiting.drained != waiting.seen) {
+	if (*waiting.drained != waiting.seen || runtime::utility_ended()) {
 		answer = 0;
 		return true;
 	}

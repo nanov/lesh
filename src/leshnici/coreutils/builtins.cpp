@@ -29,10 +29,14 @@ namespace {
 // four rows, which is cheaper than any structure that would make the order
 // matter; when this list is long enough for that to be false it wants a sorted
 // table and a binary search, not a rearrangement.
-constexpr std::array<runtime::extension_builtin, 6> kExtensionBuiltins = {{
-	// The four coreutils are READERS (#433): they change nothing in the shell,
+constexpr std::array<runtime::extension_builtin, 7> kExtensionBuiltins = {{
+	// The coreutils and grep are READERS (#433): they change nothing in the shell,
 	// so one may stream as a pipeline's first stage without a fork.
 	{"cat", &coreutils::builtin_cat, &coreutils::usage_cat, 1, nullptr, nullptr, true},
+	// 2: both greps' status for trouble. The one row that may be left to the
+	// binary in PATH (#436).
+	{.name = "grep", .fn = &coreutils::builtin_grep, .usage = &coreutils::usage_grep,
+	 .write_failure = 2, .reader = true, .declines = &coreutils::grep_declines},
 	{"head", &coreutils::builtin_head, &coreutils::usage_head, 1, nullptr, nullptr, true},
 	// 2: GNU ls's LS_FAILURE for a write that failed (#233), where the other
 	// three exit 1.

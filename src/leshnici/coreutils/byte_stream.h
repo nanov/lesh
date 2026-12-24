@@ -81,9 +81,11 @@ inline void answer_stray_sigpipe() noexcept {
 //
 // Every read is where a stray SIGPIPE is answered, so a utility streaming a slow
 // pipe for hours still dies of `kill -PIPE` at its next block. A hang-up is the
-// end of the input: the session is leaving (#460).
+// end of the input: the session is leaving (#460). So is a signal that ended the
+// utility (#470, `runtime::utility_ended`): the external would be dead, so
+// nothing is said, `open_operand` opens no more and `out_write` writes no more.
 [[nodiscard]] inline ssize_t read_some(int fd, char* into, std::size_t size) noexcept {
-	while (!runtime::hung_up()) {
+	while (!runtime::hung_up() && !runtime::utility_ended()) {
 		const ssize_t got = ::read(fd, into, size);
 		answer_stray_sigpipe();
 		if (got < 0 && errno == EINTR)
@@ -101,6 +103,8 @@ inline void answer_stray_sigpipe() noexcept {
 // GNU's words differ by utility: cat's `write_error` says `write error`, head's
 // and tail's `xwrite_stdout` says `error writing 'standard output'`.
 [[nodiscard]] inline bool write_failed(std::string_view utility) {
+	if (runtime::utility_ended())
+		return false;
 	if (errno == EPIPE)
 		runtime::note_broken_pipe(utility == "cat" ? "write error"
 		                                           : "error writing 'standard output'");
@@ -137,12 +141,16 @@ inline void answer_stray_sigpipe() noexcept {
 // Returns -1 having REPORTED, in the shell's own diagnostic voice: an open that
 // fails is the one failure these utilities have that is not a usage error, so
 // the wording is `head: nosuchfile: No such file or directory` and the status
-// the caller answers is 1 rather than 2.
+// the caller answers is 1 rather than 2. A fifo's open waits for its writer, and
+// a signal that ends the utility ends that wait, with nothing reported.
 [[nodiscard]] inline int open_operand(std::string_view utility, const char* name) {
 	if (name == nullptr || std::string_view{name} == "-")
 		return STDIN_FILENO;
-	const int fd = ::open(name, O_RDONLY | O_CLOEXEC);
-	if (fd < 0)
+	int fd = -1;
+	while (!runtime::utility_ended() && (fd = ::open(name, O_RDONLY | O_CLOEXEC)) < 0 &&
+	       errno == EINTR) {
+	}
+	if (fd < 0 && !runtime::utility_ended())
 		runtime::report("%.*s: %s: %s", static_cast<int>(utility.size()), utility.data(),
 		                name, std::strerror(errno));
 	return fd;
