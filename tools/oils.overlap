@@ -1,0 +1,134 @@
+# Oils cases that ask what a case of ours, or of the yash suite, already asks (#465).
+# Read by hand from the 500 closest pairs; about one in ten is only a near match.
+# Oils case, our case (file:line), what the Oils case is called.
+alias:371	spec_bash/eval_reading:21	Alias is respected inside eval
+append:5	spec_zsh/arrays:71	Append string to string
+append:54	spec_bash/arrays:44	error: myarray+=s
+arith:25	spec/posix_gaps:298	Add one to var
+arith:30	spec/posix_gaps:313	$ is optional
+arith:35	spec/posix_gaps:298	SimpleVarSub within arith
+arith:247	spec/expansion:772	Comma operator (borrowed from C)
+arith:783	yash/arith-p:297	nested ternary (bug fix)
+array:347	spec_zsh_native/arrays:85	Negative slice length
+array-assoc:177	spec_bash/assoc:41	length ${#a[@]}
+array-assoc:195	spec_bash/assoc:32	lookup with double quoted strings "mykey"
+array-assoc:213	spec_bash/assoc:32	lookup with unquoted $key and quoted "$i$i"
+array-assoc:755	spec_bash/assoc:26	BashAssoc a+=()
+array-basic:30	spec_zsh/arrays:178	empty array
+assign:135	spec/expansion:360	Assignment doesn't do word splitting
+assign:427	spec/expansion:360	static assignment doesn't split
+assign-extended:912	spec_zsh_native/typeset:271	typeset +r removes read-only attribute (TODO: documented in bash to do nothing)
+background:15	yash/builtins-p:372	wait with nothing to wait for
+background:113	yash/async-p:18	Builtin in background
+background:250	yash/wait-p:21	Wait on multiple specific IDs returns last status
+background:276	spec/syntax_errors:392	Async for loop
+brace-expansion:32	spec/curated_layer:18	single expansion
+brace-expansion:103	spec_zsh/braces:29	Empty expansion
+brace-expansion:107	spec_zsh/braces:29	Empty alternative
+brace-expansion:147	yash/tilde-p:15	Tilde expansion
+brace-expansion:236	yash/tilde-p:44	Tilde expansion come before var expansion
+brace-expansion:249	spec_zsh/braces:7	Number range expansion
+brace-expansion:260	spec_zsh/braces:7	Ascending number range expansion with negative step is invalid
+brace-expansion:270	spec_zsh/braces:7	regression: -1 step disallowed
+brace-expansion:280	spec_zsh/braces:66	regression: 0 step disallowed
+brace-expansion:290	spec_zsh/braces:7	Descending number range expansion with positive step is invalid
+brace-expansion:344	spec_zsh/braces:4	Char range expansion
+brace-expansion:349	spec_zsh/braces:23	Char range expansion with step
+brace-expansion:407	spec_zsh/braces:7	Inconsistent fixed width number range expansion
+brace-expansion:414	spec_zsh/braces:7	Inconsistent fixed width number range expansion
+brace-expansion:479	spec_zsh/braces:23	Invalid brace expansions don't expand
+brace-expansion:489	spec_zsh/braces:71	Invalid brace expansions mixing characters and numbers
+bugs:8	spec/posix_gaps:27	if/else
+bugs:25	yash/simple-p:92	assign readonly -- one line
+bugs:32	yash/simple-p:92	assign readonly -- multiple lines
+bugs:55	spec/posix_gaps:845	unset readonly -- one line
+bugs:65	spec/posix_gaps:845	unset readonly -- multiple lines
+builtin-echo:147	spec_zsh_native/bsdecho:10	\c stops processing input
+builtin-eval-source:4	spec/harder:67	Eval
+builtin-eval-source:9	yash/eval-p:22	eval accepts/ignores --
+builtin-eval-source:134	spec/eval_reading:41	exit within eval (regression)
+builtin-eval-source:311	spec/posix_gaps:1330	source looks in PATH for files
+builtin-getopts:155	yash/getopts-p:5	OPTIND
+builtin-kill:203	spec/signals:74	kill -l with 128 is invalid
+builtin-printf:1321	spec/printf:107	printf %b respects \c early return
+builtin-process:27	yash/exec-p:15	exec builtin accepts --
+builtin-process:46	spec_zsh_native/a01grammar:110	exec -a sets argv[0]
+builtin-read:565	yash/read-p:271	read -d when there's no delimiter
+builtin-set:363	spec/posix_gaps:723	set -a exports variables
+builtin-special:52	yash/builtins-p:69	Prefix assignments persist after readonly, but NOT exported (set -o posix)
+builtin-trap:134	spec/signals:441	trap -p is like trap: it prints the handlers and full signal names
+builtin-trap:395	spec/signals:217	trap EXIT with explicit exit
+builtin-vars:228	yash/simple-p:92	assign to readonly variable
+builtin-vars:294	spec/posix_gaps:845	Unset readonly variable
+builtin-vars:378	spec_zsh_native/typeset:32	unset of local reveals variable in higher scope
+case_:6	spec/posix_gaps:36	Case statement
+command-parsing:31	yash/builtins-p:23	Prefix env on control flow
+command-sub:62	yash/cmdsub-p:160	Command Sub word split
+command_:40	spec/posix_gaps:505	File with relative path and no shebang is executed
+dbracket:28	spec_bash/conditional:24	[[ glob matching with unquoted var
+dbracket:197	spec_bash/conditional:54	[[ over multiple lines is OK
+dbracket:267	spec_bash/conditional:41	-eq does dynamic arithmetic parsing (not supported in OSH)
+errexit:27	spec/posix_gaps:2119	errexit with { }
+errexit:130	spec/posix_gaps:481	errexit with ! and ;
+here-doc:4	spec_bash/here_string:9	Here string
+here-doc:195	spec/subshell_layer:743	Compound command here doc
+here-doc:328	yash/redir-p:458	here doc stripping tabs
+here-doc:412	yash/redir-p:370	Here doc and backslash double quote
+here-doc:421	spec/expansion:131	Here doc escapes
+if_:9	spec_zsh_native/traps:135	else
+loop:4	spec/harder:97	implicit for loop
+loop:20	spec/harder:100	empty for loop (has "in")
+loop:39	yash/for-p:111	the word 'in' can be the loop variable
+loop:93	spec/posix_gaps:204	continue
+loop:110	spec/posix_gaps:201	break
+loop:154	yash/function-p:53	until loop
+loop:162	spec/posix_gaps:1402	continue at top level
+pipeline:43	yash/comment-p:43	Pipeline comments
+pipeline:137	yash/if-p:25	! in if
+pipeline:192	spec_bash/lastpipe:6	bash/dash/mksh run the last command is run in its own process
+posix:8	spec/harder:100	Empty for loop is allowed
+posix:16	spec/harder:94	Empty for loop without in.  Do can be on the same line I guess.
+posix:140	spec/posix_gaps:277	Multiple here docs on one line
+redirect-multi:289	spec_zsh_native/shwordsplit:80	File redirects have word splitting too!
+sh-func:4	spec_zsh_native/typeset:8	Locals don't leak
+sh-func:12	spec/posix_gaps:412	Globals leak
+sh-func:20	spec/posix_gaps:403	Return statement
+sh-func:30	spec_zsh_native/typeset:47	Dynamic Scope
+sh-func:41	spec_zsh_native/typeset:11	Dynamic Scope Mutation (wow this is bad)
+sh-func:84	yash/return-p:114	Return without args gives previous
+sh-options:148	spec/posix_gaps:732	-u is nounset
+sh-options:170	spec/posix_gaps:1043	pipefail
+sh-options:279	spec/posix_gaps:717	noclobber on
+sh-usage:94	spec/invocation:91	args that look like flags are passed after -c
+sh-usage:98	spec/invocation:51	exit with explicit arg
+shell-grammar:32	yash/andor-p:51	a && b || c
+shell-grammar:60	spec/posix_gaps:39	Subshell
+shell-grammar:67	spec/posix_gaps:39	Subshell on multiple lines
+shell-grammar:73	spec/posix_gaps:33	For loop
+shell-grammar:98	yash/if-p:18	If
+shell-grammar:106	yash/if-p:407	If with then on same line
+shell-grammar:122	yash/if-p:18	If on one line
+shell-grammar:181	yash/case-p:286	Case all on one line
+shell-grammar:184	yash/case-p:286	Case all on one line without trailing ;;
+smoke:15	spec/basics:37	command sub with builtin
+smoke:111	spec/posix_gaps:33	for loop
+strict-options:96	spec/posix_gaps:1402	continue at top level is NOT an error
+strict-options:102	spec/posix_gaps:1396	break at top level is NOT an error
+tilde:3	yash/tilde-p:53	~ expansion in assignment
+tilde:9	yash/declutil-p:41	~ expansion in readonly assignment
+tilde:41	spec_zsh_native/named_directories:58	other user
+toysh-posix:12	yash/simple-p:92	setting readonly var (bash is only one where it's non-fatal)
+type-compat:139	spec_bash/unicode_ctype:6	declare -l -u
+var-op-len:7	spec/posix_gaps:48	String length
+var-op-test:24	spec/posix_gaps:319	Default value when empty
+var-op-test:100	spec/posix_gaps:325	${v:+foo} Alternative value when empty
+var-sub:19	spec/word_boundaries:63	Nested ${}
+var-sub-quote:22	spec/posix_gaps:319	${empty:-}
+var-sub-quote:86	spec/posix_gaps:331	Multiple words: outer double quotes, no inner quotes
+vars-special:398	spec/posix_gaps:1894	$LINENO is the current line, not line of function call
+word-split:110	yash/fsplit-p:91	Leading/trailing word elision with non-whitespace IFS
+word-split:129	yash/fsplit-p:91	Multiple non-whitespace IFS chars.
+word-split:162	yash/fsplit-p:57	no splitting when IFS is empty
+word-split:181	yash/fsplit-p:57	IFS empty doesn't do splitting
+word-split:189	yash/fsplit-p:66	IFS unset behaves like $' \t\n'
+zsh-assoc:41	spec_zsh_native/assoc:24	iterate over both keys and values

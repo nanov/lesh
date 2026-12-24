@@ -7,3 +7,5 @@ third_party/zsh-tests/** -text
 tests/fixtures/rex/** -text
 # Vendored TinySoundFont (#416) is kept byte for byte: upstream ships CRLF headers.
 third_party/tinysoundfont/** -text
+# Vendored Oils spec tests (#465) are kept byte for byte: some carry raw control bytes.
+third_party/oils-tests/** -text

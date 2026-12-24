@@ -1,0 +1,33 @@
+#!/usr/bin/python3 -IS
+"""The little of Python 2 the Oils spec tests use, on Python 3: `python2 -c CODE`
+where strings are bytes and `print x` is a statement (tools/oils.py, #465)."""
+import builtins
+import os
+import re
+import sys
+
+
+def encoded(value):
+    # A Python 2 string literal is bytes: "\xce" is one byte, not U+00CE.
+    if isinstance(value, bytes):
+        return value
+    return str(value).encode("latin-1", "surrogateescape")
+
+
+def py2_print(*values, file=None, sep=" ", end="\n"):
+    out = (file or sys.stdout)
+    out.flush()
+    out.buffer.write(encoded(sep).join(encoded(v) for v in values) + encoded(end))
+    out.buffer.flush()
+
+
+def py2_repr(value):
+    return repr(os.fsencode(value))[1:] if isinstance(value, str) else repr(value)
+
+
+if len(sys.argv) < 3 or sys.argv[1] != "-c":
+    sys.exit("python2 stand-in: only `python2 -c CODE` is supported")
+code = re.sub(r"^(\s*(?:import [^;]*; *)?)print +(?!\()(.*)$", r"\1print(\2)", sys.argv[2], flags=re.M)
+sys.argv = ["-c"] + sys.argv[3:]
+exec(compile(code, "<string>", "exec"),
+     {"__name__": "__main__", "__builtins__": dict(vars(builtins), print=py2_print, repr=py2_repr)})
