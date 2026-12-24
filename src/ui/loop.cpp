@@ -3595,6 +3595,12 @@ void event_loop::settle_line() {
 	if (_fds.output < 0)
 		return;
 	settle_marks();
+	// A SUGGESTION NOBODY TOOK IS NOT PART OF THE LINE, and neither is any other
+	// text drawn into it: fish and zsh-autosuggestions take theirs off too.
+	if (!_state.marks.texts().empty()) {
+		_state.marks.drop_texts();
+		_needs_render = true;
+	}
 	if (_have_previous && !_needs_render && _previous_input.cursor == _state.cursor
 	    && std::string_view{_previous_input.buffer} == _state.buffer.text())
 		return;

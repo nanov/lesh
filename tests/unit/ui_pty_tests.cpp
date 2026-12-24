@@ -9992,3 +9992,31 @@ TEST(UiPty, AnAcceptedLineIsWholeAndColouredHoweverFastItWasTyped) {
 	ASSERT_TRUE(suggested());
 	ASSERT_TRUE(leaves("\x1b[C\r", {"lesh-test>{2}echo {}5", "5"}));
 }
+
+// A suggestion nobody took is not part of the line, at Enter or at Ctrl-C.
+TEST(UiPty, ASuggestionThatWasNotTakenLeavesWithTheLine) {
+	const scratch_home home{kRc};
+	shell_on_a_pty shell{home, "xterm-256color", nullptr, 80, 24};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt)) << "saw: " << shell.seen();
+	const auto shows = [&](std::uint16_t row, std::string_view text) {
+		const bool settled = screen_reaches(shell, 80, 24, [&](const replayed_screen& screen) {
+			return screen.row(row) == text && screen.cursor_row() >= row;
+		});
+		EXPECT_TRUE(settled) << replayed_screen{shell.seen(), 80, 24}.dump();
+		return settled;
+	};
+	shell.type("echo seen\r");
+	ASSERT_TRUE(shows(2, "lesh-test>"));
+	shell.type("echo s");
+	ASSERT_TRUE(shows(2, "lesh-test>echo seen"));
+	shell.type("\r");
+	ASSERT_TRUE(shows(4, "lesh-test>"));
+	EXPECT_TRUE(shows(2, "lesh-test>echo s"));
+	EXPECT_TRUE(shows(3, "s"));
+	shell.type("echo se");
+	ASSERT_TRUE(shows(4, "lesh-test>echo seen"));
+	shell.type("\x03");
+	ASSERT_TRUE(shows(5, "lesh-test>"));
+	EXPECT_TRUE(shows(4, "lesh-test>echo se^C"));
+}
