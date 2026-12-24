@@ -9,7 +9,6 @@ cause	getopts	#319, ztst B10getopts:100	getopts: the name at the end, OPTIND ins
 cause	usage-status	-	a builtin used wrongly: status 2 (or 127) where the real shell gives 1
 cause	too-many	-	a builtin accepts extra arguments the real shell refuses, or the reverse
 cause	describe	-	command -v/-V, type, which: wording, several names, status
-cause	jobspec	#275, ztst A05execution:346	wait, kill and jobs do not know %n, %+, %- and -p
 cause	fatal-status	-	status after a fatal expansion or arithmetic error
 cause	kill-forms	-	kill -n, -L, -l 0, SIG names, ranges
 cause	special-builtins	-	special builtins cannot be redefined as functions, and an assignment before one stays
@@ -65,7 +64,6 @@ assign-extended:69	bash	shopt
 assign-extended:95	bash	shopt
 assign-extended:132	bash	function-text
 assign-extended:351	bash	assoc-order
-background:319	bash	jobspec
 ble-idioms:549	bash	assoc-order
 brace-expansion:147	bash	bash-home
 brace-expansion:157	bash	bash-home
@@ -159,7 +157,6 @@ builtin-history:289	bash	history
 builtin-history:302	bash	history
 builtin-history:348	bash	history
 builtin-kill:37	bash	kill-forms
-builtin-kill:251	bash	jobspec
 builtin-meta:146	bash	function-text
 builtin-meta:361	bash	help
 builtin-meta-assign:239	bash	help
@@ -191,7 +188,7 @@ nul-bytes:116	bash	nul
 nul-bytes:230	bash	bash-warnings
 nul-bytes:371	bash	bash-warnings
 nul-bytes:423	bash	bash-warnings
-prompt:265	bash	jobspec
+prompt:265	bash	bash-warnings
 prompt:301	bash	history
 prompt:315	bash	at-ops
 regex:116	bash	regex
@@ -228,7 +225,6 @@ arith:234	sh	fatal-status
 arith:1021	sh	fatal-status
 assign:620	sh	fd-move
 assign-extended:617	sh	sh-extension
-background:333	sh	jobspec
 blog-other1:10	sh	var-ops
 blog-other1:46	sh	var-ops
 bugs:298	sh	sh-extension
@@ -331,7 +327,6 @@ array-sparse:208	zsh	subscripts
 array-sparse:791	zsh	subscripts
 assign:596	zsh	misc
 assign-extended:438	zsh	listings
-background:333	zsh	jobspec
 ble-idioms:70	zsh	assoc-arith
 ble-idioms:347	zsh	grammar
 bool-parse:44	zsh	test-edges
@@ -344,7 +339,6 @@ bugs:276	zsh	assoc-arith
 bugs:323	zsh	subscripts
 builtin-bracket:144	zsh	test-edges
 builtin-dirs:44	zsh	usage-status
-builtin-kill:333	zsh	jobspec
 builtin-misc:4	zsh	history
 builtin-printf:557	zsh	printf-range
 builtin-printf:1111	zsh	printf-range

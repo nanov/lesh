@@ -611,10 +611,10 @@ pass	bash-specific	background:261	wait -n
 pass	common	background:276	Async for loop
 pass	common	background:289	Background process doesn't affect parent
 pass	common	background:302	Background process and then a singleton pipeline
-FAIL	bash-specific	background:319	jobs prints one line per job
+pass	bash-specific	background:319	jobs prints one line per job
 pass	zsh-specific	background:319	jobs prints one line per job
-FAIL	sh-specific	background:333	jobs -p prints one line per job
-FAIL	zsh-specific	background:333	jobs -p prints one line per job
+pass	sh-specific	background:333	jobs -p prints one line per job
+pass	zsh-specific	background:333	jobs -p prints one line per job
 pass	common	background:348	No stderr spew when shell is not interactive
 pass	bash-specific	ble-features:3	[bash_unset] local-unset / dynamic-unset for localvar
 pass	sh-specific	ble-features:3	[bash_unset] local-unset / dynamic-unset for localvar
@@ -1193,9 +1193,9 @@ pass	zsh-specific	builtin-kill:214	kill -l 0 returns EXIT
 pass	bash-specific	builtin-kill:224	kill -l 0 INT lists both signals
 pass	zsh-specific	builtin-kill:224	kill -l 0 INT lists both signals
 pass	bash-specific	builtin-kill:236	kill -9999 is an invalid signal
-FAIL	bash-specific	builtin-kill:251	kill -15 %% kills current job
+pass	bash-specific	builtin-kill:251	kill -15 %% kills current job
 pass	common	builtin-kill:319	kill multiple pids at once
-FAIL	zsh-specific	builtin-kill:333	kill pid and job at once
+pass	zsh-specific	builtin-kill:333	kill pid and job at once
 pass	bash-specific	builtin-kill:345	Numeric signal out of range - OSH may send it anyway
 pass	sh-specific	builtin-kill:345	Numeric signal out of range - OSH may send it anyway
 FAIL	sh-specific	builtin-meta:3	command -v
