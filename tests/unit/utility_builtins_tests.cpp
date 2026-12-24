@@ -41,11 +41,11 @@ protected:
 	// `lesh -c SCRIPT` in the scratch directory, standard output and standard
 	// error kept apart. The script travels in the environment, so nothing has to
 	// be quoted for the `sh` popen starts.
-	outcome run(const std::string& script) const {
+	outcome run(const std::string& script, const std::string& options = {}) const {
 		const std::string err_path = scratch.file(".stderr");
 		::setenv("LESH_UTILITY_SCRIPT", script.c_str(), 1);
 		const std::string command = "cd '" + scratch.dir() + "' && '" LESH_BINARY
-		                            "' -c \"$LESH_UTILITY_SCRIPT\" 2>'" + err_path + "'";
+		                            "' " + options + " -c \"$LESH_UTILITY_SCRIPT\" 2>'" + err_path + "'";
 		outcome result;
 		std::FILE* pipe = ::popen(command.c_str(), "r");
 		if (pipe == nullptr)
@@ -63,6 +63,9 @@ protected:
 		::unsetenv("LESH_UTILITY_SCRIPT");
 		return result;
 	}
+
+	// Under the bash preset, for the forms and words that are bash's.
+	outcome run_bash(const std::string& script) const { return run(script, "--emulate bash"); }
 
 	// A one-line executable script at `dir/name` that prints `word`.
 	void tool(const std::string& dir, const std::string& name, const std::string& word) const {
@@ -127,7 +130,7 @@ TEST_F(UtilityUmask, ABadModeFailsWithStatusOneAndLeavesTheMask) {
 }
 
 TEST_F(UtilityUmask, AnUnknownOptionIsAUsageError) {
-	const outcome r = run("umask -x; echo $?");
+	const outcome r = run_bash("umask -x; echo $?");
 	EXPECT_EQ(r.out, "2\n");
 	EXPECT_FALSE(r.err.empty());
 }
@@ -196,7 +199,7 @@ TEST_F(UtilityUlimit, TheWordsHardSoftAndUnlimited) {
 }
 
 TEST_F(UtilityUlimit, ABadNumberIsStatusOneAndABadOptionIsTwo) {
-	const outcome r = run("ulimit -n abc; echo $?; ulimit -Q; echo $?; ulimit -p 3; echo $?");
+	const outcome r = run_bash("ulimit -n abc; echo $?; ulimit -Q; echo $?; ulimit -p 3; echo $?");
 	EXPECT_EQ(r.out, "1\n2\n1\n");
 	EXPECT_NE(r.err.find("ulimit: abc: invalid number"), std::string::npos) << r.err;
 	EXPECT_NE(r.err.find("ulimit: pipe size: cannot modify limit"), std::string::npos) << r.err;
@@ -207,7 +210,7 @@ TEST_F(UtilityUlimit, ABadNumberIsStatusOneAndABadOptionIsTwo) {
 // `f(){ :; }; type f` said "not found" (#274): `type` was `/usr/bin/type` in a
 // child, which knows none of this shell's aliases or functions.
 TEST_F(UtilityType, EachKindInBashsWording) {
-	const outcome r = run("alias ll='ls -l'; f() { :; }; type ll f if export cat");
+	const outcome r = run_bash("alias ll='ls -l'; f() { :; }; type ll f if export cat");
 	std::string cat;
 	EXPECT_EQ(r.status, 0);
 	EXPECT_EQ(r.out.substr(0, r.out.find("cat is ")),
@@ -227,14 +230,14 @@ TEST_F(UtilityType, DashTWritesOneWordPerName) {
 }
 
 TEST_F(UtilityType, ANameNotFoundIsReportedInOrderAndFailsTheCommand) {
-	const outcome r = run("type nosuch echo 2>&1; echo $?");
+	const outcome r = run_bash("type nosuch echo 2>&1; echo $?");
 	EXPECT_NE(r.out.find("type: nosuch: not found\necho is a shell builtin\n1\n"),
 	          std::string::npos)
 		<< r.out;
 }
 
 TEST_F(UtilityType, DashPWritesOnlyFilesAndDashCapitalPSearchesAnyway) {
-	const outcome r = run("type -p echo if; echo $?; type -P echo | grep -c /echo");
+	const outcome r = run_bash("type -p echo if; echo $?; type -P echo | grep -c /echo");
 	EXPECT_EQ(r.out, "0\n1\n");
 }
 
@@ -245,18 +248,18 @@ TEST_F(UtilityType, DashAWritesEveryAnswer) {
 }
 
 TEST_F(UtilityType, DashFSkipsFunctions) {
-	const outcome r = run("f() { :; }; type -f f; echo $?");
+	const outcome r = run_bash("f() { :; }; type -f f; echo $?");
 	EXPECT_EQ(r.out, "1\n");
 }
 
 TEST_F(UtilityType, AHashedCommandSaysSo) {
-	const outcome r = run("cat </dev/null; type cat; type -t cat");
+	const outcome r = run_bash("cat </dev/null; type cat; type -t cat");
 	EXPECT_EQ(r.out.rfind("cat is hashed (/", 0), 0u) << r.out;
 	EXPECT_NE(r.out.find(")\nfile\n"), std::string::npos) << r.out;
 }
 
 TEST_F(UtilityType, APathIsAnsweredAsGiven) {
-	const outcome r = run("type /bin/sh ./missing; echo $?");
+	const outcome r = run_bash("type /bin/sh ./missing; echo $?");
 	EXPECT_EQ(r.out, "/bin/sh is /bin/sh\n1\n");
 	EXPECT_NE(r.err.find("type: ./missing: not found"), std::string::npos) << r.err;
 }
@@ -264,7 +267,7 @@ TEST_F(UtilityType, APathIsAnsweredAsGiven) {
 // --- hash -----------------------------------------------------------------
 
 TEST_F(UtilityHash, AFreshShellHasAnEmptyTable) {
-	const outcome r = run("hash; echo $?");
+	const outcome r = run_bash("hash; echo $?");
 	EXPECT_EQ(r.out, "hash: hash table empty\n0\n");
 }
 
@@ -289,7 +292,7 @@ TEST_F(UtilityHash, NamingACommandRemembersItWithoutAHit) {
 }
 
 TEST_F(UtilityHash, BuiltinsFunctionsAndPathsAreNotRememberedAndNotErrors) {
-	const outcome r = run("f() { :; }; hash echo f /bin/sh; echo $?; hash");
+	const outcome r = run_bash("f() { :; }; hash echo f /bin/sh; echo $?; hash");
 	EXPECT_EQ(r.out, "0\nhash: hash table empty\n");
 }
 
@@ -346,13 +349,13 @@ TEST_F(UtilityHash, DashPAssignsAPathThatTheSearchThenUses) {
 }
 
 TEST_F(UtilityHash, ChangingPathEmptiesTheTable) {
-	const outcome r = run("cat </dev/null; PATH=\"/nonexistent:$PATH\"; hash");
+	const outcome r = run_bash("cat </dev/null; PATH=\"/nonexistent:$PATH\"; hash");
 	EXPECT_EQ(r.out, "hash: hash table empty\n");
 }
 
 // POSIX: any assignment to PATH forgets the table, even one that keeps the value.
 TEST_F(UtilityHash, AssigningPathItsOwnValueEmptiesTheTable) {
-	const outcome r = run("cat </dev/null; PATH=\"$PATH\"; hash");
+	const outcome r = run_bash("cat </dev/null; PATH=\"$PATH\"; hash");
 	EXPECT_EQ(r.out, "hash: hash table empty\n");
 }
 
@@ -384,7 +387,7 @@ TEST_F(UtilityHash, ShadowingIsSeenAfterDashR) {
 
 TEST_F(UtilityHash, ARelativePathElementIsNeverRemembered) {
 	tool(scratch.file("bin"), "tool", "relative");
-	const outcome r = run("PATH=\"bin:$PATH\"; tool; hash");
+	const outcome r = run_bash("PATH=\"bin:$PATH\"; tool; hash");
 	EXPECT_EQ(r.out, "relative\nhash: hash table empty\n");
 }
 
@@ -399,7 +402,7 @@ TEST_F(UtilityHash, TheListingIsSortedByName) {
 // `hash -r NAME`: the table is emptied, every pathname with it, and the same
 // call then searches for NAME and remembers it afresh.
 TEST_F(UtilityHash, DashRWithANameEmptiesThenRemembersIt) {
-	const outcome r = run("p=$(command -v sed); cat </dev/null; hash -r sed; "
+	const outcome r = run_bash("p=$(command -v sed); cat </dev/null; hash -r sed; "
 	                      "hash | sed 1d | cut -f2 | { read -r one; [ \"$one\" = \"$p\" ] && echo sed; }; "
 	                      "hash -t cat; echo $?");
 	EXPECT_EQ(r.out, "sed\n1\n");
@@ -444,7 +447,7 @@ TEST_F(UtilityFc, WithNoHistoryDashSFindsNoCommand) {
 }
 
 TEST_F(UtilityFc, AnUnknownOptionIsAUsageError) {
-	const outcome r = run("fc -x; echo $?");
+	const outcome r = run_bash("fc -x; echo $?");
 	EXPECT_EQ(r.out, "2\n");
 }
 

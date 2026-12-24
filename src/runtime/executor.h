@@ -594,7 +594,7 @@ private:
 	}
 	int run_function_definition(const syntax::tree& t, syntax::node_index n);
 	[[nodiscard]] bool names_a_file(std::string_view target) const noexcept;
-	bool redirect_both(syntax::token_kind op, std::string_view target,
+	bool redirect_both(syntax::token_kind op, int fd, std::string_view target,
 	                   tl::arena_array<saved_fd>* restore, redirect_walk& walk);
 	// The last of zsh's several function names starting at token `first`.
 	[[nodiscard]] static uint32_t last_function_name(const syntax::tree& t, uint32_t first) noexcept;
@@ -742,6 +742,14 @@ private:
 	// Forced inline: it is asked after every expansion, and one call more
 	// left the inliner putting it out of line, which cost every assignment
 	// (#365).
+	// What a construct ended with, a failed expansion in it 1 where zsh's error
+	// abort is on.
+	[[nodiscard]] int construct_status(int status) const noexcept {
+		return status == 2 && _expansion_error &&
+		               _state.opts().on(zsh_opt::opt::errorabort)
+		           ? 1
+		           : status;
+	}
 	[[gnu::always_inline]] bool expansion_failed(const expander& ex) noexcept {
 		if (!ex.fatal_error())
 			return false;
@@ -1089,10 +1097,19 @@ private:
 	// puts it back and pops it. A command run while the prefix stands pushes and
 	// pops above it, so the stack is the commands in progress (#350 stage 6): a
 	// warm `IFS= read -r line` saves and restores without the heap.
+	// `exports` for a function call, whose commands see the prefix in their
+	// environment, in every shell.
 	[[nodiscard]] bool apply_prefix(const tl::arena_array<std::string_view>& assignments,
-	                                bool persist);
+	                                bool persist, bool exports = false);
+	// Whether a special builtin's prefix outlives it: POSIX's rule, which zsh has
+	// behind posixbuiltins and bash behind its posix mode.
+	[[nodiscard]] bool prefix_persists(bool special, const command_prefix& cmd) const noexcept;
 	// Puts back what apply_prefix displaced since `mark`, and pops it.
-	void restore_prefix(size_t mark);
+	void restore_prefix(size_t mark) {
+		if (_prefix_saves.size() != mark) [[unlikely]]
+			restore_saved_prefix(mark);
+	}
+	void restore_saved_prefix(size_t mark);
 	// One extended assignment (#283) - `f=(...)`, `f+=(...)`, `f+=x` - expanded
 	// and applied, its trace text pushed to `traced`. False when it was refused,
 	// having reported why; an expansion error sets _expansion_error instead.
@@ -1110,8 +1127,6 @@ private:
 	[[nodiscard]] static bool is_positional_name(std::string_view name) noexcept {
 		return !name.empty() && static_cast<unsigned char>(name[0] - '1') < 9;
 	}
-	[[nodiscard]] bool assign_positional(std::string_view name, std::string_view value,
-	                                     bool append);
 	[[nodiscard]] std::string_view traced_list(std::string_view head,
 	                                           std::span<const std::string_view> values,
 	                                           tl::arena_blocks& blocks, bool list = true);
@@ -1137,6 +1152,8 @@ private:
 	                                            expander& ex, tl::arena_blocks& blocks,
 	                                            tl::arena_array<std::string_view>& traced);
 	[[nodiscard]] int refuse_extended_prefix(const syntax::tree& t, syntax::node_index n);
+	[[nodiscard]] std::string_view appended_prefix(const syntax::tree& t, syntax::node_index n,
+	                                               tl::arena_blocks& blocks);
 	// `h[key]=v` and `h[key]+=v` on a hash (#365); apply_element_assignment's
 	// arguments. Out of line so the indexed path is the size it was.
 	[[gnu::noinline]] bool apply_key_assignment(const syntax::tree& t, syntax::node_index n,
@@ -1833,6 +1850,13 @@ private:
 	// reset it, outside the sh and bash presets: a `break` in a function
 	// breaks the caller's loop.
 	int _loop_depth = 0;
+	// `$_`, the last word of the command before: kept only from the first text
+	// that spells it on, so a script that never asks pays one test a command.
+	void keep_last_argument(std::string_view source);
+	void note_last_argument(const tl::arena_array<char*>& argv);
+	bool _keeps_last_argument = false;
+	// A function has a special builtin's name, which zsh lets it have.
+	bool _special_shadowed = false;
 	// Under zsh's localloops, the loops the callers are running, which a
 	// `break` in the function sees, and which stop it at the function's end
 	// with zsh's warning.
@@ -1899,6 +1923,10 @@ private:
 	// The ZERR trap's body is running, and does not run again for its own
 	// failures (_trap_running's, for the one condition that is not a signal).
 	bool _zerr_running = false;
+	// Not from its own body; zsh's from no trap's.
+	[[nodiscard]] bool zerr_trap_blocked() const noexcept {
+		return _zerr_running || (_state.like_zsh() && _state.trap_entry_status().has_value());
+	}
 	// The DEBUG trap's body is running (#428): it never runs for its own
 	// commands. And bash's pipeline or `&` that ran it in the parent for the
 	// commands it starts, which do not run it again.

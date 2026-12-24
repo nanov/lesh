@@ -265,7 +265,7 @@ int tree_walking_executor::run_disown(char* const* argv) {
 		if (!none && pid.status == numeric_parse::ok && disown_job_of(static_cast<pid_t>(pid.value)))
 			continue;
 		report_zsh("disown", "job not found: %s", argv[i]);
-		status = 1;
+		status = _state.like_zsh() ? 127 : 1;
 	}
 	return status;
 }

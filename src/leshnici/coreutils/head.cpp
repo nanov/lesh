@@ -429,7 +429,7 @@ runtime::builtin_result builtin_head(runtime::shell_state&, const runtime::built
 	const output_scope output{ctx};
 	const auto parsed = args::parse(kHead, argv);
 	if (parsed.err)
-		return {runtime::report_option_error("head", parsed.err)};
+		return {runtime::report_option_error("head", parsed.err, /*coreutils=*/true)};
 
 	char** const operands = parsed.rest;
 	int count = 0;

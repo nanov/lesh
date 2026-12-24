@@ -169,11 +169,9 @@ f=("a b" "" c); n $f; n "$f"; n "$f[@]"; n "${f[@]}"; n "${f[*]}"; n $f[@]; n $f
 n(){ printf '<%s>' "$@"; echo; }
 f=("a b" "" c); IFS=:; n "$f" "${f[*]}"; n "$f[@]"
 
---- an empty element vanishes unquoted under any IFS [divergence: zsh with shwordsplit keeps it as an empty field when IFS has no blank; an unquoted element follows lesh's `$@`, which drops it as dash does]
+--- an unquoted array is joined and split at IFS: an empty element is a field unless IFS begins with a blank
 n(){ printf '<%s>' "$@"; echo; }
-f=("a b" "" c); IFS=:; n $f
-=== expect
-<a b><c>
+f=("a b" "" c ""); IFS=:; n $f; n -$f[@]-; set -- $f; n $@; IFS=' :'; n $f; IFS=:; x=a:; n $x $(echo b:)
 
 --- an empty array under each quoting
 n(){ echo "argc=$#"; }

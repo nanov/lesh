@@ -250,10 +250,10 @@ TEST(UiBind, ARefusedCommandLineIsAUsageErrorAndAWrongNameIsNot) {
 	state s;
 	const console_guard guard{context_of(s)};
 
-	// Usage errors: status 2, the answer every other builtin gives for a command
-	// line that is not the shape the utility accepts.
-	EXPECT_EQ(run_bind({"bind", "-z"}).status, 2);
-	EXPECT_EQ(run_bind({"bind", "-m"}).status, 2);
+	// Usage errors: status 2. A bad option is zsh's 1, the answer every builtin
+	// gives for one under the lesh preset.
+	EXPECT_EQ(run_bind({"bind", "-z"}).status, 1);
+	EXPECT_EQ(run_bind({"bind", "-m"}).status, 1);
 	EXPECT_EQ(run_bind({"bind", "-l", "extra"}).status, 2);
 	EXPECT_EQ(run_bind({"bind", "a", "b", "c"}).status, 2);
 

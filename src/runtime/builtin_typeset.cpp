@@ -892,6 +892,32 @@ int declare_tie(shell_state& state, std::string_view who, char** argv, char** fi
 	return status;
 }
 
+// dash's `local x` keeps the outer value, and bash's leaves x unset. False when
+// x is an Array or cannot be local.
+[[gnu::cold, gnu::noinline]] bool bare_local(shell_state& state, std::string_view name) {
+	tl::small_string outer;
+	std::string_view now;
+	const bool set =
+		state.current_emulation().shell == emulation::sh && state.lookup(name, now);
+	if (set)
+		outer.assign(now);
+	if (state.is_array(name) || !state.make_local(name))
+		return false;
+	if (set)
+		(void)state.set(name, outer.view());
+	else
+		(void)state.unset(name);
+	return true;
+}
+
+[[gnu::cold, gnu::noinline]] bool live_seconds(shell_state& state, const typeset_opts& o,
+                                              std::string_view name) {
+	if (name != "SECONDS" || !state.is_computed(name))
+		return false;
+	state.set_seconds_digits(o.numeric_kind != 0 ? (o.precision != 0 ? o.precision : 10) : -1);
+	return true;
+}
+
 } // namespace
 
 builtin_result builtin_typeset(shell_state& state, char** argv) {
@@ -923,7 +949,7 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 	int status = 0;
 	char** first = parse_options(state, who, argv, o, status);
 	if (first == nullptr)
-		return {status};
+		return state.like_zsh() ? kZshRefused : builtin_result{status};
 	// zsh's `readonly` is `typeset -r` (#285 follow-up; run_declaration sends it
 	// here without posixbuiltins), and its listings list only the readonly names,
 	// `name=value` bare and `typeset -r ...` with -p. The -r is taken AFTER the
@@ -1015,6 +1041,10 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 
 	// THE DECLARATIONS, one operand at a time and in order.
 	const bool make_local = !o.global && state.scope_level() > 0;
+	// sh and bash have their own answer to a bare `local x`.
+	const emulation shell = state.current_emulation().shell;
+	const bool bare_differs =
+		(shell == emulation::sh || shell == emulation::bash) && make_local && !o.changes();
 	for (char** p = first; *p != nullptr; ++p) {
 		const auto index = static_cast<size_t>(p - argv);
 		const shell_state::declaration_operand* op = operand_for(index);
@@ -1075,6 +1105,8 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 			    is_name(name.substr(1, name.size() - 2)))
 				complain(state, who, "not valid in this context: %.*s",
 				         static_cast<int>(arg.size()), arg.data());
+			else if (state.like_zsh())
+				return refuse_name(state, who, name);
 			else
 				complain(state, who, "%.*s: bad variable name", static_cast<int>(arg.size()),
 				         arg.data());
@@ -1129,8 +1161,17 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 			continue;
 		}
 
+		// `typeset -F SECONDS`: the live one, with decimals.
+		if (o.numeric && live_seconds(state, o, name)) [[unlikely]] {
+			if (has_value)
+				std::ignore = state.set(name, op != nullptr ? op->values[0].view() : value);
+			continue;
+		}
+
 		bool created = false;
 		if (make_local) {
+			if (bare_differs && !has_value && bare_local(state, name)) [[unlikely]]
+				continue;
 			created = state.make_local(name);
 		} else if (state.attributes(name) == 0 && !state.is_array(name)) {
 			std::string_view ignored;

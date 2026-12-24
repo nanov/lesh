@@ -91,6 +91,7 @@ TEST_F(TestBuiltinTest, ArgumentCountRulesComeBeforeTheOperators) {
 }
 
 TEST_F(TestBuiltinTest, StringAndIntegerComparison) {
+	state.install_emulation({emulation::sh, true});  // POSIX's answer
 	EXPECT_EQ(run("test abc = abc"), 0);
 	EXPECT_EQ(run("test abc != abc"), 1);
 	EXPECT_EQ(run("test 1 -eq 1"), 0);
@@ -175,6 +176,7 @@ TEST_F(TestBuiltinTest, NegationAndOrParentheses) {
 }
 
 TEST_F(TestBuiltinTest, ErrorsAreTwoRatherThanASilentAnswer) {
+	state.install_emulation({emulation::sh, true});  // POSIX's answer
 	// The distinction the whole builtin turns on: 1 is "the expression is false"
 	// and 2 is "the expression is not an expression". An unimplemented `test`
 	// answered 0 to both.

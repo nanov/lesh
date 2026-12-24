@@ -5,6 +5,7 @@
 
 #include "runtime/diagnostic.h"
 #include "runtime/option_word.h"
+#include "runtime/escape.h"
 #include "runtime/output_sink.h"
 #include "runtime/pattern.h"
 #include "runtime/zle.h"
@@ -32,6 +33,7 @@
 #include <algorithm>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <termios.h>
 #include <unistd.h>
 // `__fpurge` lives here on glibc and musl; the BSDs and macOS spell it `fpurge`
 // in <stdio.h> and have no <stdio_ext.h>.
@@ -64,16 +66,37 @@ bool is_name(std::string_view text);
 builtin_result builtin_true(shell_state&, char**) { return {0}; }
 builtin_result builtin_false(shell_state&, char**) { return {1}; }
 
+// dash's `conv_escape_str`: `\0` takes up to three more octal digits, `\1` to
+// `\7` two, and an unknown escape - `\e`, `\E`, `\x` and `\u` among them -
+// stands as written. False when it met `\c`, which ends all output, the newline
+// too.
+bool put_dash_escaped(output_sink& out, const char* text) {
+	for (;;) {
+		const size_t run = std::strcspn(text, "\\");
+		out.put(std::string_view{text, run});
+		text += run;
+		if (*text == '\0')
+			return true;
+		++text;
+		if (*text == 'c')
+			return false;
+		int value = '\\';
+		if (*text != 'e' && *text != 'E') {
+			if (*text == '0' && escape::is_octal(text[1]))
+				++text;
+			text = escape::read(text, value);
+		}
+		out.put(static_cast<char>(value));
+	}
+}
+
 builtin_result builtin_echo(shell_state& state, char** argv) {
 	// bsdecho OFF - the lesh and zsh presets - is zsh's echo (#341): -n, -e
 	// and -E, and `echo 'a\nb'` prints two lines. See zsh_echo.
 	//
-	// bsdecho ON - the sh and bash presets - is this one. POSIX leaves -n
-	// implementation-defined and XSI specifies backslash escapes; this echo
-	// honours -n and interprets NO escapes: `echo 'a\nb'` prints `a\nb`, as
-	// bash and ksh93 do. It keeps dash's grammar, `-e` and `-` are operands,
-	// where zsh's echo under bsdecho still takes -e and -E: the sh preset
-	// stays as the spec_dash corpus has it.
+	// bsdecho ON in the sh preset is this one, dash's (the owner's decision,
+	// #468): one leading `-n` is the only option, so `-e`, `-E` and `-` are
+	// operands, and the backslash escapes XSI specifies are always read.
 	//
 	// `echo` GETS NO SPEC (#148), and the reasoning was re-read against the corpus
 	// rather than carried over. POSIX gives `echo` no OPTIONS section at all, so a
@@ -91,10 +114,10 @@ builtin_result builtin_echo(shell_state& state, char** argv) {
 	// for the same reason - `echo --` prints `--`, as it does in dash.
 	if (!state.opts().on(zsh_opt::opt::bsdecho))
 		return zsh_echo(state, argv);
-	// `setopt bsdecho` outside the sh and bash presets is zsh's: its echo,
+	// `setopt bsdecho` outside the sh preset is zsh's: its echo,
 	// with escapes only after -e.
-	if (const emulation shell = state.current_emulation().shell;
-	    shell != emulation::sh && shell != emulation::bash) [[unlikely]]
+	// bash's is the same: `-n`, `-e` and `-E`.
+	if (state.current_emulation().shell != emulation::sh) [[unlikely]]
 		return zsh_echo(state, argv, true);
 	size_t first = 1;
 	bool newline = true;
@@ -106,7 +129,8 @@ builtin_result builtin_echo(shell_state& state, char** argv) {
 	for (size_t i = first; argv[i] != nullptr; ++i) {
 		if (i > first)
 			out.put(' ');
-		out.put(argv[i]);
+		if (!put_dash_escaped(out, argv[i]))
+			return {0};
 	}
 	if (newline)
 		out.put('\n');
@@ -188,6 +212,8 @@ builtin_result builtin_pwd(shell_state& state, char** argv) {
 	const auto parsed = args::parse(kPwd, argv);
 	if (parsed.err)
 		return {report_option_error("pwd", parsed.err)};
+	if (zsh_refuses_count(state, "pwd", parsed.rest, 0, 0)) [[unlikely]]
+		return kZshRefused;
 	const cd_mode mode = resolved(parsed.opts.mode, state);
 	// Operands are IGNORED rather than diagnosed, which is where `pwd` parts from
 	// `cd`: #46 diagnoses `cd a b` because taking the first operand and dropping the
@@ -489,7 +515,14 @@ builtin_result cd_to(shell_state& state, char** argv, bool stack_move) {
 	// deliberately (ADR-0001 wants the divergence in writing, and #46 carries it):
 	// POSIX's synopsis takes one operand, bash, ksh, yash and zsh all diagnose a
 	// second, dash is the outlier, and cd-p.tst asserts nothing either way.
-	if (argc_of(argv) - at > 1) {
+	//
+	// zsh's `cd OLD NEW` is $PWD with NEW for OLD.
+	const bool like_zsh = state.like_zsh();
+	const char* const replacement = like_zsh && argv[at] != nullptr ? argv[at + 1] : nullptr;
+	if (replacement != nullptr) [[unlikely]] {
+		if (zsh_refuses_count(state, "cd", parsed.rest, 0, 2))
+			return kZshRefused;
+	} else if (argc_of(argv) - at > 1) {
 		report("cd: too many operands");
 		return {2};
 	}
@@ -498,7 +531,20 @@ builtin_result cd_to(shell_state& state, char** argv, bool stack_move) {
 	tl::string curpath;       // POSIX's curpath, which may come from CDPATH
 	bool announce = false;     // POSIX: some forms WRITE the new directory
 	long from_stack = -1;      // `cd ±N`: the entry, the working directory being 0
-	if (argv[at] != nullptr && stack_words && is_stack_word(argv[at])) [[unlikely]] {
+	if (replacement != nullptr) [[unlikely]] {
+		const std::string_view old{argv[at]};
+		const tl::string here = state.logical_working_directory();
+		const size_t found = here.view().find(old);
+		if (found == std::string_view::npos) {
+			report_zsh("cd", "string not in pwd: %s", argv[at]);
+			return kZshRefused;
+		}
+		operand.assign(here.view().substr(0, found));
+		operand += replacement;
+		operand.append(here.view().substr(found + old.size()));
+		curpath = operand;
+		announce = state.interactive();
+	} else if (argv[at] != nullptr && stack_words && is_stack_word(argv[at])) [[unlikely]] {
 		// pushd's own index, pushdminus and all; zsh's words when there is no
 		// such entry, and its 1.
 		bool is_index = false;
@@ -516,6 +562,9 @@ builtin_result cd_to(shell_state& state, char** argv, bool stack_move) {
 	} else if (argv[at] == nullptr) {
 		std::string_view home;
 		if (!state.lookup("HOME", home) || home.empty()) {
+			// zsh stays where it is.
+			if (like_zsh)
+				return {0};
 			report("cd: HOME not set");
 			return {2};
 		}
@@ -524,6 +573,8 @@ builtin_result cd_to(shell_state& state, char** argv, bool stack_move) {
 	} else if (std::strcmp(argv[at], "-") == 0) {
 		std::string_view previous;
 		if (!state.lookup("OLDPWD", previous) || previous.empty()) {
+			if (like_zsh)
+				return {0};
 			report("cd: OLDPWD not set");
 			return {2};
 		}
@@ -538,6 +589,8 @@ builtin_result cd_to(shell_state& state, char** argv, bool stack_move) {
 		// `CDPATH=/x; cd ''` would land in /x. dash succeeds here; cd-p.tst's 'empty
 		// operand' asserts the failure, and #46 records the divergence.
 		if (operand.empty()) {
+			if (like_zsh)
+				return {0};
 			report("cd: : %s", std::strerror(ENOENT));
 			return {2};
 		}
@@ -629,7 +682,8 @@ builtin_result cd_to(shell_state& state, char** argv, bool stack_move) {
 	// POSIX: `cd -`, and a cd resolved through a NON-EMPTY CDPATH entry, write the
 	// new working directory to standard output. `pwd` is not enough for a script to
 	// find out where a CDPATH search landed it - that is what the rule is for.
-	if (announce) {
+	// zsh writes it at a prompt only, unless posixcd.
+	if (announce && (state.interactive() || !like_zsh || state.opts().on(zsh_opt::opt::posixcd))) {
 		// Into a layered `$( )`'s capture when one is running (#331 phase 3).
 		output_sink out{state.captured_output()};
 		out.put(std::string_view{next_pwd.data(), next_pwd.size()});
@@ -714,32 +768,93 @@ struct test_failure {
 	bool leftover = false;
 };
 
+// The shell a running `test` asks: `-v`, which dash does not have, and zsh's
+// readings of an operator with no operand. Set for the one call.
+const shell_state* t_test_shell = nullptr;
+bool t_test_zsh = false;
+
+// `-v NAME` and `-v NAME[SUBSCRIPT]`.
+bool test_variable(const shell_state& state, std::string_view text) {
+	if (text.empty())
+		return false;
+	std::string_view name = text;
+	std::string_view subscript;
+	if (const size_t open = text.find('['); open != std::string_view::npos) {
+		if (text.back() != ']')
+			return false;
+		name = text.substr(0, open);
+		subscript = text.substr(open + 1, text.size() - open - 2);
+	}
+	std::string_view ignored;
+	const bool array = state.is_array(name);
+	if (subscript.data() == nullptr) {
+		if (name[0] >= '0' && name[0] <= '9') {
+			const numeric_result n = parse_integer(name, numeric_site::arithmetic_literal);
+			return n.status == numeric_parse::ok &&
+			       static_cast<uint64_t>(n.value) <= state.positional_count();
+		}
+		// bash asks an array for its element 0.
+		if (array && !t_test_zsh)
+			return state.is_hash(name) ? state.lookup_key(name, "0", ignored)
+			                           : state.array_length(name) != 0;
+		return array || state.lookup(name, ignored) || (name.size() == 1 && !is_name(name));
+	}
+	// The key as the subscript spells it: a parameter, or the text.
+	const auto key = [&state](std::string_view raw) {
+		if (raw.size() < 2 || raw[0] != '$')
+			return raw;
+		std::string_view inner = raw.substr(1);
+		if (inner.size() > 2 && inner.front() == '{' && inner.back() == '}')
+			inner = inner.substr(1, inner.size() - 2);
+		std::string_view value;
+		return is_name(inner) && state.lookup(inner, value) ? value : raw;
+	};
+	if (state.is_hash(name))
+		return state.lookup_key(name, key(subscript), ignored);
+	if (subscript == "@" || subscript == "*")
+		return array || state.lookup(name, ignored);
+	arithmetic_result r;
+	evaluate_into(key(subscript), const_cast<shell_state&>(state), state.arithmetic_mode(), r);
+	if (!r.ok)
+		return false;
+	const bool ksh = state.opts().on(zsh_opt::opt::ksharrays);
+	if (!array)
+		return !t_test_zsh && r.value == 0 && state.lookup(name, ignored);
+	const auto count = static_cast<int64_t>(state.array_length(name));
+	const int64_t at = zsh_opt::subscript_index(r.value, ksh);
+	return at < 0 ? -at <= count : at > 0 && at <= count;
+}
+
 bool is_test_unary(std::string_view op) {
 	// POSIX's unary primaries, plus `-G`, `-O` and `-k`, which dash also accepts.
 	// `-N` is deliberately absent: dash rejects it, and accepting it here would
 	// make `test -N f` differ from the reference for no standard's sake.
-	static constexpr std::string_view ops[] = {
-		"-b", "-c", "-d", "-e", "-f", "-g", "-h", "-k", "-L", "-n",
-		"-O", "-G", "-p", "-r", "-S", "-s", "-t", "-u", "-w", "-x", "-z",
-	};
-	for (const auto& candidate : ops)
-		if (candidate == op)
+	if (op.size() != 2 || op[0] != '-')
+		return false;
+	switch (op[1]) {
+		case 'b': case 'c': case 'd': case 'e': case 'f': case 'g': case 'h':
+		case 'k': case 'L': case 'n': case 'O': case 'G': case 'p': case 'r':
+		case 'S': case 's': case 't': case 'u': case 'w': case 'x': case 'z':
 			return true;
-	return false;
+		// zsh's and bash's: a variable, and a file modified since it was read.
+		case 'v': case 'N': return t_test_shell != nullptr;
+		default: return false;
+	}
 }
 
 bool is_test_binary(std::string_view op) {
 	// `<` and `>` are not POSIX primaries; dash has them, and a shell script that
 	// reaches the builtin with them would otherwise get "unexpected operator" where
 	// the reference answers.
-	static constexpr std::string_view ops[] = {
-		"=", "!=", "<", ">", "-eq", "-ne", "-lt", "-le", "-gt", "-ge",
-		"-nt", "-ot", "-ef",
-	};
-	for (const auto& candidate : ops)
-		if (candidate == op)
-			return true;
-	return false;
+	// zsh and bash read `==` as `=`.
+	switch (op.size()) {
+		case 1: return op[0] == '=' || op[0] == '<' || op[0] == '>';
+		case 2: return op[1] == '=' && (op[0] == '!' || (op[0] == '=' && t_test_shell != nullptr));
+		case 3:
+			return op == "-eq" || op == "-ne" || op == "-lt" || op == "-le" || op == "-gt" ||
+			       op == "-ge" || op == "-nt" || op == "-ot" || op == "-ef";
+		default: return false;
+	}
 }
 
 // dash's `getn`: optional sign, decimal digits, blanks either side, and nothing
@@ -778,7 +893,8 @@ bool test_unary(std::string_view op, const char* operand, test_failure& fail) {
 	if (op == "-t") {
 		int64_t fd = 0;
 		if (!test_integer(text, fd)) {
-			fail = {"Illegal number", text};
+			if (!t_test_zsh)
+				fail = {"Illegal number", text};
 			return false;
 		}
 		// No descriptor is outside an int, and casting one there asked about a
@@ -787,6 +903,8 @@ bool test_unary(std::string_view op, const char* operand, test_failure& fail) {
 			return false;
 		return isatty(static_cast<int>(fd)) == 1;
 	}
+	if (op == "-v")
+		return test_variable(*t_test_shell, text);
 	// -h and -L ask about the LINK, so they must not follow it; everything else
 	// follows, which is why there are two stat calls rather than one.
 	struct stat info {};
@@ -826,6 +944,15 @@ bool test_unary(std::string_view op, const char* operand, test_failure& fail) {
 		return info.st_uid == geteuid();
 	if (op == "-G")
 		return info.st_gid == getegid();
+	if (op == "-N") {
+#if defined(__APPLE__)
+		const timespec &read = info.st_atimespec, &written = info.st_mtimespec;
+#else
+		const timespec &read = info.st_atim, &written = info.st_mtim;
+#endif
+		return read.tv_sec < written.tv_sec ||
+		       (read.tv_sec == written.tv_sec && read.tv_nsec <= written.tv_nsec);
+	}
 	fail = {"unexpected operator", op};
 	return false;
 }
@@ -834,14 +961,13 @@ bool test_binary(const char* left, std::string_view op, const char* right,
                  bool newer_than_missing, test_failure& fail) {
 	const std::string_view a{left};
 	const std::string_view b{right};
-	if (op == "=")
-		return a == b;
-	if (op == "!=")
-		return a != b;
-	if (op == "<")
-		return a < b;
-	if (op == ">")
-		return a > b;
+	if (op.size() < 3) {
+		if (op == "=" || op == "==")
+			return a == b;
+		if (op == "!=")
+			return a != b;
+		return op == "<" ? a < b : a > b;
+	}
 	if (op == "-nt" || op == "-ot" || op == "-ef") {
 		struct stat first {};
 		struct stat second {};
@@ -885,11 +1011,12 @@ bool test_binary(const char* left, std::string_view op, const char* right,
 	}
 	int64_t x = 0;
 	int64_t y = 0;
-	if (!test_integer(a, x)) {
+	// zsh reads an empty operand as 0.
+	if (!test_integer(a, x) && !(t_test_zsh && a.empty())) {
 		fail = {"Illegal number", a};
 		return false;
 	}
-	if (!test_integer(b, y)) {
+	if (!test_integer(b, y) && !(t_test_zsh && b.empty())) {
 		fail = {"Illegal number", b};
 		return false;
 	}
@@ -912,6 +1039,12 @@ bool test_two(char** args, test_failure& fail) {
 		return !test_one(args[1]);
 	if (is_test_unary(op))
 		return test_unary(op, args[1], fail);
+	// `x -a` and `x -o`: nothing after it, which is false.
+	const std::string_view last{args[1]};
+	if ((last == "-a" || last == "-o") && (t_test_zsh || op == "-a" || op == "-o"))
+		return last == "-o" && !op.empty();
+	if (op == "(" && last == ")")
+		return false;
 	fail = {"unexpected operator", op};
 	return false;
 }
@@ -979,8 +1112,11 @@ struct test_parser {
 	}
 
 	bool parse_primary() {
+		// After an `-a` or an `-o` with nothing behind it, false.
 		if (done()) {
-			fail = {"argument expected", {}};
+			const std::string_view before = at != 0 ? std::string_view{args[at - 1]} : std::string_view{};
+			if (before != "-a" && before != "-o")
+				fail = {"argument expected", {}};
 			return false;
 		}
 		if (peek() == "(") {
@@ -1004,7 +1140,12 @@ struct test_parser {
 		}
 		// A unary primary only when an operand follows it. Without that test, a
 		// trailing `-n` would read past the end of the arguments.
-		if (is_test_unary(peek()) && at + 1 < count) {
+		// zsh reads one before an `-a` or an `-o` that more follows as a string.
+		const std::string_view next = at + 2 < count ? std::string_view{args[at + 1]} : std::string_view{};
+		// One before a binary operator that more follows is that one's operand:
+		// `1 -eq 1 -a -z != x`.
+		if (is_test_unary(peek()) && at + 1 < count && !is_test_binary(next) &&
+		    !(t_test_zsh && (next == "-a" || next == "-o"))) {
 			const std::string_view op = peek();
 			at += 2;
 			return test_unary(op, args[at - 1], fail);
@@ -1018,7 +1159,8 @@ struct test_parser {
 		// A bare operand is true when it is not the empty string. An operator here
 		// is a syntax error rather than a string, which is what tells
 		// `test 1 = 1 = 1` from `test = = =`.
-		if (!done() && (is_test_binary(peek()) || is_test_unary(peek()))) {
+		if (!done() && peek() != "-a" && peek() != "-o" &&
+		    (is_test_binary(peek()) || is_test_unary(peek()))) {
 			fail = {"unexpected operator", std::string_view{left}};
 			return false;
 		}
@@ -1092,6 +1234,9 @@ builtin_result run_test(std::string_view invoked_as, char** args, size_t count,
 		// zsh's words for operands left over, `(eval):[:1: too many arguments`.
 		if (zsh_words && fail.leftover)
 			report_zsh(invoked_as, "too many arguments");
+		else if (zsh_words && std::string_view{fail.message} == "Illegal number")
+			report_zsh(invoked_as, "integer expression expected: %.*s",
+			           static_cast<int>(fail.token.size()), fail.token.data());
 		else if (fail.token.empty())
 			report("%.*s: %s",
 			       static_cast<int>(invoked_as.size()), invoked_as.data(),
@@ -1348,6 +1493,12 @@ builtin_result builtin_test(shell_state& state, char** argv) {
 		}
 		--count;
 	}
+	const emulation shell = state.current_emulation().shell;
+	t_test_shell = shell == emulation::sh ? nullptr : &state;
+	t_test_zsh = shell != emulation::sh && shell != emulation::bash;
+	// zsh's lone `-t` asks about fd 1.
+	if (t_test_zsh && count == 1 && std::string_view{argv[1]} == "-t")
+		return {isatty(STDOUT_FILENO) == 1 ? 0 : 1};
 	return run_test(name, argv + 1, count, state.opts().on(zsh_opt::opt::newerthanmissing),
 	                state.opts().on(zsh_opt::opt::zshdiagnostics));
 }
@@ -1386,6 +1537,8 @@ builtin_result builtin_exit(shell_state& state, char** argv) {
 	if (argv[operand] == nullptr)
 		return {state.trap_entry_status().value_or(state.last_status()),
 		        control_flow::exit_shell};
+	if (zsh_refuses_count(state, "exit", argv + operand, 0, 1))
+		return kZshRefused;
 
 	// THE WORST OF THE FOUR `std::atoi` SITES, because a script's exit status is
 	// what its caller branches on: atoi answered 0 for `notanumber`, so
@@ -1501,12 +1654,8 @@ builtin_result run_declaration(shell_state& state, char** argv, bool make_readon
 		const std::string_view arg{argv[i]};
 		const size_t eq = arg.find('=');
 		const std::string_view name = arg.substr(0, eq);
-		if (!is_name(name)) {
-			report("%.*s: %.*s: bad variable name",
-			       static_cast<int>(keyword.size()), keyword.data(),
-			       static_cast<int>(name.size()), name.data());
-			return {2};
-		}
+		if (!is_name(name))
+			return refuse_name(state, keyword, name);
 		if (eq != std::string_view::npos) {
 			const bool ok = make_readonly ? state.set(name, arg.substr(eq + 1))
 			                              : state.set_exported(name, arg.substr(eq + 1));
@@ -1631,11 +1780,47 @@ static builtin_result builtin_unfunction(shell_state& state, char** argv) {
 	return {status};
 }
 
+// zsh's `unset 'name[subscript]'`: an Array's element becomes the empty string,
+// a range one empty element, a string loses the characters. Nothing there is no
+// error; a subscript of 0, or no number, is. `$i` reads as `i`, which is what
+// arithmetic makes of the name anyway.
+[[gnu::cold]] static bool zsh_unset_element(shell_state& state, std::string_view name,
+                                            std::string_view subscript) {
+	std::string_view scalar;
+	if (!state.is_array(name) && !state.lookup(name, scalar))
+		return true;
+	const auto index = [&](std::string_view text) -> int64_t {
+		tl::string plain;
+		for (const char c : text)
+			if (c != '$' && c != '{' && c != '}')
+				plain += c;
+		const arithmetic_result r = evaluate(plain.view(), state);
+		return !r.ok ? 0 : zsh_opt::subscript_index(r.value, state.opts().on(zsh_opt::opt::ksharrays));
+	};
+	const size_t comma = subscript.find(',');
+	const int64_t first = index(subscript.substr(0, comma));
+	const int64_t last = comma == std::string_view::npos ? first : index(subscript.substr(comma + 1));
+	if (first == 0) {
+		report_zsh({}, "%.*s: assignment to invalid subscript range", static_cast<int>(name.size()),
+		           name.data());
+		return false;
+	}
+	const std::string_view blank[] = {std::string_view{}};
+	const bool ok = first == last && state.is_array(name) ? state.clear_element(name, first)
+	                                                      : state.splice(name, first, last, blank);
+	if (!ok)
+		shell_state::report_readonly("unset", name);
+	return ok;
+}
+
 builtin_result builtin_unset(shell_state& state, char** argv) {
 	const auto parsed = args::parse(kUnset, argv);
 	if (parsed.err)
 		return {report_option_error("unset", parsed.err)};
 	size_t i = static_cast<size_t>(parsed.rest - argv);
+
+	if (zsh_refuses_count(state, "unset", argv + i, 1, SIZE_MAX)) [[unlikely]]
+		return kZshRefused;
 
 	if (parsed.opts.by_pattern) [[unlikely]]
 		return unset_by_pattern(state, argv + i, parsed.opts.target == unset_target::functions);
@@ -1649,9 +1834,16 @@ builtin_result builtin_unset(shell_state& state, char** argv) {
 	// there is no diagnostic and no status but zero. The operands are deliberately NOT
 	// validated as names either - `unset -f 1bad` succeeds silently in dash.
 	if (parsed.opts.target == unset_target::functions) {
-		for (; argv[i] != nullptr; ++i)
-			state.unset_function(argv[i]);
-		return {0};
+		int status = 0;
+		for (; argv[i] != nullptr; ++i) {
+			if (state.like_zsh() && state.lookup_function(argv[i]) == nullptr) {
+				report_zsh("unset", "no such hash table element: %s", argv[i]);
+				status = 1;
+			} else {
+				state.unset_function(argv[i]);
+			}
+		}
+		return {status, control_flow::normal, 1, failure_kind::operational};
 	}
 
 	int status = 0;
@@ -1680,6 +1872,11 @@ builtin_result builtin_unset(shell_state& state, char** argv) {
 			const std::string_view operand{argv[i]};
 			const auto open = static_cast<size_t>(bracket - argv[i]);
 			const std::string_view name = operand.substr(0, open);
+			if (operand.back() == ']' && is_name(name) && state.like_zsh() && !state.is_hash(name)) {
+				if (!zsh_unset_element(state, name, operand.substr(open + 1, operand.size() - open - 2)))
+					status = 1;
+				continue;
+			}
 			// A hash's subscript is its key, as written (#365): `unset 'h[a b]'`.
 			if (operand.back() == ']' && is_name(name) && state.is_hash(name)) [[unlikely]] {
 				if (!state.unset_key(name, operand.substr(open + 1, operand.size() - open - 2))) {
@@ -1703,10 +1900,8 @@ builtin_result builtin_unset(shell_state& state, char** argv) {
 				continue;
 			}
 		}
-		if (!is_name(argv[i])) {
-			report("unset: %s: bad variable name", argv[i]);
-			return {2};
-		}
+		if (!is_name(argv[i]))
+			return refuse_name(state, "unset", argv[i]);
 		// POSIX: unsetting a readonly variable is an error, and `unset` is a special
 		// builtin, so it takes a non-interactive shell down with it. Two cases in
 		// unset-p.tst check that, and both were passing silently.
@@ -1946,6 +2141,11 @@ builtin_result builtin_set(shell_state& state, char** argv) {
 				// glob`, `set -o globdots` - where sh and bash know only theirs.
 				static_cast<shell_state::options&>(scan) = state.opts();
 			} else {
+				if (state.like_zsh()) {
+					report_zsh("set", "no such option: %.*s", static_cast<int>(scan.name.size()),
+					           scan.name.data());
+					return {1, control_flow::exit_shell, 1, failure_kind::aborts};
+				}
 				report("set: Illegal option %co %.*s", cur[1][0],
 				       static_cast<int>(scan.name.size()), scan.name.data());
 				return {2};
@@ -1974,9 +2174,12 @@ builtin_result builtin_set(shell_state& state, char** argv) {
 	// A lone `-` is not an operand: bash and dash end the options there and turn
 	// -x and -v off, POSIX's obsolescent spelling of `set +xv --` (#273 B-13).
 	// Alone it keeps the positional parameters, as `set --` does not.
+	// zsh ends the options and leaves the two on.
 	if (!separator && argv[i] != nullptr && argv[i][0] == '-' && argv[i][1] == '\0') {
-		state.mutable_opts().trace = false;
-		state.mutable_opts().verbose = false;
+		if (!state.like_zsh()) {
+			state.mutable_opts().trace = false;
+			state.mutable_opts().verbose = false;
+		}
 		++i;
 	}
 	if (argv[i] != nullptr || separator)
@@ -2356,7 +2559,134 @@ constexpr auto kKill = args::spec<kill_opts>(
 	args::option{'s', args::field<&kill_opts::signal>, args::value("SIGNAL")}
 		.help("the signal to send, by name or by number"));
 
+namespace {
+
+// A signal by zsh's name for it: any case, with or without SIG, never a number.
+int zsh_signal_named(const char* text) {
+	tl::string name;
+	for (const char* c = text; *c != '\0'; ++c)
+		name += *c >= 'a' && *c <= 'z' ? static_cast<char>(*c - 'a' + 'A') : *c;
+	if (name.empty() || (name[0] >= '0' && name[0] <= '9'))
+		return -1;
+	const int signo = signal_state::signal_number(name.view());
+	return signo > 0 ? signo : -1;
+}
+
+// zsh's `kill`: `-n N`, any signal name in any case, `-l` over every operand -
+// a number, an exit status or a wait status to its name, a name to its number -
+// and one more in the status for every operand that failed.
+[[gnu::cold]] builtin_result zsh_kill(char** argv) {
+	const auto unknown = [](const char* name, bool hint) -> builtin_result {
+		report_zsh("kill", "unknown signal: SIG%s", name);
+		if (hint)
+			report_zsh("kill", "type kill -l for a list of signals");
+		return {1};
+	};
+	int signo = SIGTERM;
+	size_t i = 1;
+	if (argv[1] != nullptr && argv[1][0] == '-' && std::strcmp(argv[1], "--") != 0) {
+		const char* const word = argv[1] + 1;
+		i = 2;
+		if (std::strcmp(word, "l") == 0) {
+			if (argv[2] == nullptr) {
+				bool any = false;
+				for (int s = 1; s < kMaxSignal; ++s)
+					if (const std::string_view name = signal_state::signal_name(s); !name.empty()) {
+						std::printf("%s%.*s", any ? " " : "", static_cast<int>(name.size()), name.data());
+						any = true;
+					}
+				std::putchar('\n');
+				return {0};
+			}
+			int failed = 0;
+			for (; argv[i] != nullptr; ++i) {
+				const numeric_result parsed = parse_integer(argv[i], numeric_site::kill_pid_operand);
+				if (parsed.status == numeric_parse::ok) {
+					int value = static_cast<int>(parsed.value);
+					if (WIFSIGNALED(value))
+						value = WTERMSIG(value);
+					else if (WIFSTOPPED(value))
+						value = WSTOPSIG(value);
+					const std::string_view name =
+						value > 0 ? signal_state::signal_name(value) : std::string_view{};
+					if (name.empty())
+						std::printf("%d\n", value);
+					else
+						std::printf("%.*s\n", static_cast<int>(name.size()), name.data());
+				} else if (const int number = zsh_signal_named(argv[i]); number > 0) {
+					std::printf("%d\n", number);
+				} else {
+					(void)unknown(argv[i], false);
+					++failed;
+				}
+			}
+			return {failed};
+		}
+		if (word[0] == 'n' && word[1] == '\0') {
+			if (argv[2] == nullptr) {
+				report_zsh("kill", "-n: argument expected");
+				return {1};
+			}
+			const numeric_result parsed = parse_integer(argv[2], numeric_site::kill_pid_operand);
+			if (parsed.status != numeric_parse::ok) {
+				report_zsh("kill", "invalid signal number: %s", argv[2]);
+				return {1};
+			}
+			signo = static_cast<int>(parsed.value);
+			i = 3;
+		} else if (word[0] == 's' && (word[1] == '\0' || zsh_signal_named(word) < 0)) {
+			const char* const name = word[1] != '\0' ? word + 1 : argv[2];
+			if (name == nullptr) {
+				report_zsh("kill", "-s: argument expected");
+				return {1};
+			}
+			if (word[1] == '\0')
+				i = 3;
+			signo = std::strcmp(name, "0") == 0 ? 0 : zsh_signal_named(name);
+			if (signo < 0)
+				return unknown(name, true);
+		} else if (word[0] >= '0' && word[0] <= '9') {
+			const numeric_result parsed = parse_integer(word, numeric_site::kill_pid_operand);
+			if (parsed.status != numeric_parse::ok) {
+				report_zsh("kill", "invalid signal number: %s", word);
+				return {1};
+			}
+			signo = static_cast<int>(parsed.value);
+		} else {
+			signo = zsh_signal_named(word);
+			if (signo < 0)
+				return unknown(word, true);
+		}
+	}
+	if (argv[i] != nullptr && std::strcmp(argv[i], "--") == 0)
+		++i;
+	if (argv[i] == nullptr) {
+		report_zsh("kill", "not enough arguments");
+		return {1};
+	}
+	int failed = 0;
+	for (; argv[i] != nullptr; ++i) {
+		pid_t pid = 0;
+		if (!read_pid_operand(argv[i], pid)) {
+			report_zsh("kill", "illegal pid: %s", argv[i]);
+			++failed;
+		} else if (::kill(pid, signo) != 0) {
+			const int error = errno;
+			tl::string what{"kill "};
+			what.append(argv[i]);
+			what.append(" failed");
+			report_zsh_reason("kill", what.view(), error);
+			++failed;
+		}
+	}
+	return {failed};
+}
+
+} // namespace
+
 builtin_result builtin_kill(shell_state& state, char** argv) {
+	if (state.like_zsh())
+		return zsh_kill(argv);
 	const char* signal_operand = nullptr;
 	bool list = false;
 	// POSIX XCU 1.4: `--` ends the options. `first_operand` cannot serve here - it
@@ -2414,35 +2744,13 @@ builtin_result builtin_kill(shell_state& state, char** argv) {
 			return {kKillUsageError};
 		}
 	}
-	// zsh's words and zsh's status: one more for every pid that failed, and 1
-	// for a line with none, `(eval):kill:2: illegal pid: a`.
-	const bool zsh_words = state.opts().on(zsh_opt::opt::zshdiagnostics);
 	// The ticket's case, and the reason for all of the above: a signal with no pid.
-	if (argv[i] == nullptr) {
-		if (zsh_words) {
-			report_zsh("kill", "not enough arguments");
-			return {1};
-		}
+	if (argv[i] == nullptr)
 		return kill_usage();
-	}
 
 	int status = 0;
 	for (; argv[i] != nullptr; ++i) {
 		pid_t pid = 0;
-		if (zsh_words) {
-			if (!read_pid_operand(argv[i], pid)) {
-				report_zsh("kill", "illegal pid: %s", argv[i]);
-				++status;
-			} else if (::kill(pid, signo) != 0) {
-				const int error = errno;
-				tl::string what{"kill "};
-				what.append(argv[i]);
-				what.append(" failed");
-				report_zsh_reason("kill", what.view(), error);
-				++status;
-			}
-			continue;
-		}
 		if (!read_pid_operand(argv[i], pid)) {
 			report("kill: %s: not a process id", argv[i]);
 			status = kKillUsageError;
@@ -2538,7 +2846,9 @@ struct input_line {
 // Into `line`, emptied first: the caller's buffers, kept between reads (#350).
 // `delimiter` is one character, of one byte or (zsh's `-d £`) several: a
 // multibyte one ends the line when its last byte completes it.
-void read_input_line(shell_state& state, int fd, std::string_view delimiter, bool raw,
+// `zsh`: a backslash before the delimiter, whatever it is, joins the lines, and
+// before a newline that is not the delimiter only takes itself away.
+void read_input_line(shell_state& state, int fd, std::string_view delimiter, bool raw, bool zsh,
                      input_line& line) {
 	line.text.clear();
 	line.escaped.clear();
@@ -2573,7 +2883,7 @@ void read_input_line(shell_state& state, int fd, std::string_view delimiter, boo
 				line.interrupted = got == byte_read::interrupted;
 				break;
 			}
-			if (next == '\n')
+			if (zsh ? next == last && delimiter.size() == 1 : next == '\n')
 				continue;  // line continuation: the pair vanishes from the line
 			line.text += next;
 			line.escaped += '\1';
@@ -2619,7 +2929,10 @@ struct line_field {
 	size_t end = 0;
 };
 
-void split_line(const input_line& line, std::string_view ifs, tl::vector<line_field>& fields) {
+// zsh counts the empty field after a delimiter that ends the line, and reads an
+// empty line as one empty field.
+void split_line(const input_line& line, std::string_view ifs, bool zsh,
+                tl::vector<line_field>& fields) {
 	fields.clear();
 	const size_t n = line.text.size();
 	size_t at = 0;
@@ -2644,8 +2957,23 @@ void split_line(const input_line& line, std::string_view ifs, tl::vector<line_fi
 			at += delimiter;
 			while (at < n && is_ifs_space_at(line, ifs, at))
 				++at;
+			if (zsh && at == n)
+				fields.push_back({n, n});
 		}
 	}
+	if (zsh && fields.empty())
+		fields.push_back({n, n});
+}
+
+// What zsh gives the last name: all from `start` on, less the IFS white space
+// at the end, escaped or not.
+std::string_view zsh_remainder(const input_line& line, std::string_view ifs, size_t start) {
+	const std::string_view text = line.text.view();
+	size_t end = text.size();
+	while (end > start && (text[end - 1] == ' ' || text[end - 1] == '\t' || text[end - 1] == '\n') &&
+	       ifs.find(text[end - 1]) != std::string_view::npos)
+		--end;
+	return text.substr(start, end - start);
 }
 
 // `read`'s buffers, kept between calls so a warm `while read` loop takes no heap
@@ -2680,6 +3008,8 @@ struct read_opts {
 	bool array = false;               // -A: zsh's, the fields into the first name
 	bool query = false;               // -q: zsh's, one character, y or n
 	bool characters = false;          // -k[N]: zsh's, N characters (the count stripped first)
+	bool silent = false;              // -s: zsh's and bash's, no echo on a terminal
+	bool nothing = false;             // -n: zsh's completion flag, which reads as without it
 };
 
 constexpr auto kRead = args::spec<read_opts>(
@@ -2702,11 +3032,110 @@ constexpr auto kRead = args::spec<read_opts>(
 	args::option{'q', args::field<&read_opts::query>}
 		.help("read one character: y for y or Y, n otherwise (zsh)"),
 	args::option{'k', args::field<&read_opts::characters>}
-		.help("-kN: read N characters, one without N (zsh)"));
+		.help("-kN: read N characters, one without N (zsh)"),
+	args::option{'s', args::field<&read_opts::silent>}
+		.help("do not echo what is typed at a terminal"),
+	args::option{'n', args::field<&read_opts::nothing>}
+		.help("no effect here (zsh)"));
+
+// zsh's `-t` takes its number only where one stands: attached, or a next word
+// that begins with a digit. Otherwise it is no wait at all, and the letter is
+// turned into `n`, which means nothing. Returns where, to be put back.
+char* bare_read_timeout(char** argv) {
+	for (size_t i = 1; argv[i] != nullptr && argv[i][0] == '-' && argv[i][1] != '\0'; ++i) {
+		const std::string_view w = argv[i];
+		if (w == "--")
+			break;
+		const size_t k = std::min(w.find_first_of("dut", 1), w.size());
+		if (k + 1 < w.size() || k == w.size())
+			continue;
+		const char* const next = argv[i + 1];
+		if (w[k] == 't' && (next == nullptr || !((*next >= '0' && *next <= '9') || *next == '.'))) {
+			argv[i][k] = 'n';
+			return argv[i] + k;
+		}
+		if (next == nullptr)
+			break;
+		++i;
+	}
+	return nullptr;
+}
+
+// What a signal that ends the shell in a `read -s` puts back first.
+struct quiet_terminal {
+	int fd;
+	termios before;
+};
+quiet_terminal g_quiet_terminal{};
+
+// tcgetpgrp, or a script in the background would stop at the tcsetattr. All of
+// these are the lazy slots' `for_handlers`, or echo_off has called them.
+extern "C" void restore_echo_and_die(int signo) {
+	const int fd = g_quiet_terminal.fd;
+	if (::tcgetpgrp(fd) == ::getpgrp())
+		(void)::tcsetattr(fd, TCSANOW, &g_quiet_terminal.before);
+	struct sigaction dfl {};
+	dfl.sa_handler = SIG_DFL;
+	sigemptyset(&dfl.sa_mask);
+	(void)::sigaction(signo, &dfl, nullptr);
+	(void)::raise(signo);  // held until the handler returns
+}
+
+// `read -s`: the terminal's echo off while it lives, and on again when a signal
+// at its default action ends the shell in it, as in bash. zsh leaves it off.
+class echo_off : private unwind_canary::guard {
+public:
+	echo_off(int fd, bool wanted) noexcept : _fd(fd) {
+		if (!wanted || ::tcgetattr(fd, &_before) != 0)
+			return;
+		g_quiet_terminal = {fd, _before};
+		struct sigaction restore {};
+		restore.sa_handler = restore_echo_and_die;
+		sigemptyset(&restore.sa_mask);
+		for (const int signo : kEnding)
+			if (at_default(signo))
+				(void)::sigaction(signo, &restore, nullptr);
+		termios quiet = _before;
+		quiet.c_lflag &= ~static_cast<tcflag_t>(ECHO);
+		_changed = ::tcsetattr(fd, TCSADRAIN, &quiet) == 0;
+		_armed = true;
+	}
+	~echo_off() {
+		if (_changed)
+			(void)::tcsetattr(_fd, TCSADRAIN, &_before);
+		if (!_armed)
+			return;
+		struct sigaction dfl {};
+		dfl.sa_handler = SIG_DFL;
+		sigemptyset(&dfl.sa_mask);
+		// A trap that ran meanwhile may have set its own.
+		for (const int signo : kEnding)
+			if (handler_of(signo) == restore_echo_and_die)
+				(void)::sigaction(signo, &dfl, nullptr);
+	}
+	echo_off(const echo_off&) = delete;
+	echo_off& operator=(const echo_off&) = delete;
+
+private:
+	static constexpr int kEnding[] = {SIGINT, SIGTERM, SIGHUP, SIGQUIT};
+	static void (*handler_of(int signo) noexcept)(int) {
+		struct sigaction now {};
+		if (::sigaction(signo, nullptr, &now) != 0 || (now.sa_flags & SA_SIGINFO) != 0)
+			return SIG_IGN;
+		return now.sa_handler;
+	}
+	static bool at_default(int signo) noexcept { return handler_of(signo) == SIG_DFL; }
+
+	int _fd;
+	termios _before;  // only when _changed
+	bool _changed = false;
+	bool _armed = false;
+};
 
 // zsh's `-kN`: the count is attached digits the option table cannot read, so
-// it is taken off the word first. 0 when no option word holds a `k`.
-size_t strip_character_count(char** argv, tl::small_string& kept, char*& word) {
+// it is taken off the word first. 0 when no option word holds a `k`. `timeout`:
+// some word may hold a `-t`.
+size_t strip_character_count(char** argv, tl::small_string& kept, char*& word, bool& timeout) {
 	for (size_t i = 1; argv[i] != nullptr && argv[i][0] == '-' && argv[i][1] != '\0'; ++i) {
 		const std::string_view w = argv[i];
 		if (w == "--")
@@ -2716,6 +3145,7 @@ size_t strip_character_count(char** argv, tl::small_string& kept, char*& word) {
 		size_t k = 1;
 		while (k < w.size() && w[k] != 'k' && w[k] != 'd' && w[k] != 'u' && w[k] != 't')
 			++k;
+		timeout |= k != w.size() && (w[k] == 't' || w[k] == 'k');
 		if (k == w.size() || w[k] != 'k') {
 			if (k + 1 == w.size() && argv[i + 1] != nullptr)
 				++i;
@@ -2762,8 +3192,14 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 	// `read first rest` work.
 	tl::small_string stripped;
 	char* stripped_word = nullptr;
-	const size_t character_count = strip_character_count(argv, stripped, stripped_word);
+	bool timeout_word = false;
+	const size_t character_count =
+		strip_character_count(argv, stripped, stripped_word, timeout_word);
+	const bool like_zsh = state.like_zsh();
+	char* const timeout_letter = like_zsh && timeout_word ? bare_read_timeout(argv) : nullptr;
 	const auto parsed = args::parse(kRead, argv);
+	if (timeout_letter != nullptr) [[unlikely]]
+		*timeout_letter = 't';
 	if (stripped_word != nullptr) [[unlikely]] {
 		for (size_t i = 1; argv[i] != nullptr; ++i)
 			if (argv[i] == stripped.data())
@@ -2771,6 +3207,11 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 	}
 	if (parsed.err)
 		return {report_option_error("read", parsed.err)};
+	if ((parsed.opts.nothing && !like_zsh) ||
+	    (parsed.opts.silent && state.current_emulation().shell == emulation::sh)) [[unlikely]] {
+		return {report_option_error("read", args::error{args::error_kind::unknown_option,
+		                                                parsed.opts.nothing ? 'n' : 's'})};
+	}
 	const bool raw = parsed.opts.raw;
 	// The delimiter is the rest of the word (`-d:`) or the next one (`-d :`) - the
 	// table takes both, as XBD 12.2 Guideline 7 requires and as this loop already
@@ -2786,6 +3227,12 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 	int fd = STDIN_FILENO;
 	if (!parsed.opts.fd.empty()) [[unlikely]] {
 		const numeric_result n = parse_integer(parsed.opts.fd, numeric_site::print_descriptor);
+		if (n.status != numeric_parse::ok && like_zsh) {
+			const int width = static_cast<int>(parsed.opts.fd.size());
+			if (parsed.opts.fd[0] != '-')
+				report_zsh("read", "number expected after -u: %.*s", width, parsed.opts.fd.data());
+			return {1};
+		}
 		if (n.status != numeric_parse::ok) {
 			report("read: %.*s: invalid file descriptor specification",
 			       static_cast<int>(parsed.opts.fd.size()), parsed.opts.fd.data());
@@ -2823,6 +3270,25 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 		if (got <= 0)
 			return {1};
 	}
+	// zsh's and ksh's `name?prompt`: the prompt goes to a terminal's reader.
+	std::string_view first_name = argv[first] != nullptr ? argv[first] : "";
+	size_t mark = like_zsh ? 0 : first_name.size();
+	while (mark < first_name.size() && first_name[mark] != '?')
+		++mark;
+	if (mark != first_name.size()) [[unlikely]] {
+		if (::isatty(fd) != 0) {
+			std::fflush(stdout);
+			(void)::write(STDERR_FILENO, first_name.data() + mark + 1, first_name.size() - mark - 1);
+		}
+		first_name = mark == 0 ? std::string_view{"REPLY"} : first_name.substr(0, mark);
+	}
+	if (like_zsh && parsed.opts.array && argv[first] != nullptr && argv[first + 1] != nullptr)
+		[[unlikely]] {
+		report_zsh("read", "only one array argument allowed");
+		return {1};
+	}
+	const echo_off quiet{fd, parsed.opts.silent};
+
 	// zsh's `-e` and `-E`; bash's `-e` is readline, which reads as without it.
 	const bool zsh_echo = state.current_emulation().shell != emulation::bash;
 	const bool echo_line = zsh_echo && (parsed.opts.echo || parsed.opts.echo_only);
@@ -2840,7 +3306,7 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 				break;
 		}
 		const std::string_view target =
-			parsed.rest[0] != nullptr ? std::string_view{parsed.rest[0]} : std::string_view{"REPLY"};
+			first_name.empty() ? std::string_view{"REPLY"} : first_name;
 		const bool yes = got.view() == "y" || got.view() == "Y";
 		const std::string_view value = !parsed.opts.query ? got.view() : yes ? "y" : "n";
 		if (!state.set(target, value)) {
@@ -2859,7 +3325,10 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 		read_scratch* held;
 		~release_scratch() { held->busy = false; }
 	} const release{{}, scratch};
-	read_input_line(state, fd, delimiter, raw, scratch->line);
+	// An IFS with a backslash splits at it, so nothing is escaped (zsh).
+	const bool escapes =
+		!raw && !(like_zsh && state.ifs().find('\\') != std::string_view::npos);
+	read_input_line(state, fd, delimiter, !escapes, like_zsh, scratch->line);
 	const input_line& line = scratch->line;
 	// INTERRUPTED: nothing assigned, 130, and the SIGINT left pending for the
 	// boundary, which abandons the rest of the line (#242). bash leaves the
@@ -2884,7 +3353,7 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 	// reached without newline"). Returning early on EOF is what left every variable
 	// UNSET.
 	const int status = line.at_eof ? 1 : 0;
-	if (echo_line) [[unlikely]] {
+	if (echo_line && !like_zsh) [[unlikely]] {
 		std::fwrite(line.text.data(), 1, line.text.size(), stdout);
 		std::fputc('\n', stdout);
 		std::fflush(stdout);
@@ -2894,8 +3363,24 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 
 	// No operands: bash, ksh and zsh assign REPLY; dash makes it an error. Kept
 	// because no conformance assertion covers it and `while read; do` is common.
-	if (argv[first] == nullptr && !parsed.opts.array)
-		return {assign("REPLY", line.text) ? status : 2};
+	// zsh's is trimmed as one name's value is.
+	const auto echo_value = [echo_line, like_zsh](std::string_view value) {
+		if (!echo_line || !like_zsh) [[likely]]
+			return;
+		std::fwrite(value.data(), 1, value.size(), stdout);
+		std::fputc('\n', stdout);
+	};
+	if (argv[first] == nullptr && !parsed.opts.array) {
+		if (!like_zsh)
+			return {assign("REPLY", line.text) ? status : 2};
+		const std::string_view ifs = state.ifs();
+		size_t start = 0;
+		while (start < line.text.size() && is_ifs_space_at(line, ifs, start))
+			++start;
+		const std::string_view value = zsh_remainder(line, ifs, start);
+		echo_value(value);
+		return {assign_none || assign("REPLY", value) ? status : 2};
+	}
 
 	// A COPY, because IFS may be one of the targets (#271 B-1): `read IFS x y`
 	// assigns IFS from the first field and goes on splitting with this value, and
@@ -2903,7 +3388,7 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 	// heap-use-after-free. bash and dash split the whole line on the IFS `read`
 	// started with. Three bytes by default, so the small-string buffer holds it.
 	const tl::small_string ifs{state.ifs()};
-	split_line(line, ifs, scratch->fields);
+	split_line(line, ifs, like_zsh, scratch->fields);
 	const tl::vector<line_field>& fields = scratch->fields;
 	const size_t names = argc_of(argv) - first;
 
@@ -2913,7 +3398,13 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 		elements.reserve(fields.size());
 		for (const line_field& f : fields)
 			elements.push_back(std::string_view{line.text}.substr(f.start, f.end - f.start));
-		const std::string_view target = argv[first] != nullptr ? argv[first] : "reply";
+		if (echo_line) {
+			for (const std::string_view element : elements)
+				echo_value(element);
+			if (assign_none)
+				return {status};
+		}
+		const std::string_view target = first_name.empty() ? std::string_view{"reply"} : first_name;
 		if (!state.set_array(target, std::span<const std::string_view>{elements.data(), elements.size()})) {
 			shell_state::report_readonly("read", target);
 			return {2};
@@ -2923,7 +3414,10 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 
 	for (size_t v = 0; v < names; ++v) {
 		std::string_view value;
-		if (v + 1 == names && fields.size() > names) {
+		if (v + 1 == names && like_zsh) {
+			if (v < fields.size())
+				value = zsh_remainder(line, ifs, fields[v].start);
+		} else if (v + 1 == names && fields.size() > names) {
 			// The last variable takes the raw REMAINDER of the line, delimiters and
 			// all, with trailing IFS white space removed - which is why a joined value
 			// keeps a trailing `-` but not a trailing space. Trailing white space that
@@ -2941,13 +3435,19 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 		// because dash consumes the line first and then fails on the operand:
 		// `printf 'A\nB\n' | { read 1bad; read x; }` leaves x as B, and the earlier
 		// names are assigned before the bad one stops it.
-		if (!is_name(argv[first + v])) {
-			report("read: %s: bad variable name", argv[first + v]);
-			return {2};
+		const std::string_view name = v == 0 ? first_name : std::string_view{argv[first + v]};
+		echo_value(value);
+		if (assign_none && like_zsh) [[unlikely]]
+			continue;
+		if (!is_name(name)) {
+			// zsh's `read 2`: a positional parameter.
+			if (like_zsh && state.assign_positional(name, value, false))
+				continue;
+			return refuse_name(state, "read", name);
 		}
 		// Fewer fields than variables: the surplus variables are assigned the empty
 		// string rather than left alone.
-		if (!assign(argv[first + v], value))
+		if (!assign(name, value))
 			return {2};
 	}
 	return {status};
@@ -3017,6 +3517,8 @@ private:
 // XBD 8.1 lets the builtin fail rather than ignore the readonlyness. dash fails,
 // and getopts-p.tst's 'readonly OPTIND' and 'readonly OPTARG' each require a
 // diagnostic and a non-zero status from one of the two builtins involved.
+constexpr int kGetoptsAborts = -1;  // a name zsh's error abort refused
+
 int getopts_step(shell_state& state, char** argv, bool& refused) {
 	const auto write = [&state, &refused](std::string_view name, std::string_view value) {
 		if (!state.set(name, value)) {
@@ -3038,11 +3540,29 @@ int getopts_step(shell_state& state, char** argv, bool& refused) {
 	};
 
 	if (argv[1] == nullptr || argv[2] == nullptr) {
+		if (zsh_refuses_count(state, "getopts", argv + 1, 2, SIZE_MAX))
+			return 1;
 		report("getopts: usage: getopts optstring name [arg...]");
 		return 2;
 	}
 	const std::string_view name{argv[2]};
 	if (!is_name(name)) {
+		if (state.like_zsh()) {
+			// zsh minds the name when it has an option to put there.
+			const getopts_arguments args{state, argv};
+			size_t at = 1;
+			if (std::string_view text; state.lookup("OPTIND", text))
+				if (const numeric_result n = parse_integer(text, numeric_site::optind);
+				    n.status != numeric_parse::not_a_number && n.value > 0)
+					at = static_cast<size_t>(n.value);
+			if (at > args.size())
+				return 1;
+			const std::string_view word = args[at - 1];
+			if (word.size() < 2 || (word[0] != '-' && word[0] != '+') || word == "--")
+				return 1;
+			report_zsh({}, "not an identifier: %.*s", static_cast<int>(name.size()), name.data());
+			return kGetoptsAborts;
+		}
 		report("getopts: %.*s: bad variable name",
 		       static_cast<int>(name.size()), name.data());
 		return 2;
@@ -3094,15 +3614,76 @@ int getopts_step(shell_state& state, char** argv, bool& refused) {
 	// clamps to $#+1 and reports the end, dash silently restarts from 1, ksh and
 	// zsh report the end and leave the value. bash's is the one that cannot lose
 	// arguments, so it is what this does.
-	if (index > args.size() + 1) {
+	const bool zsh_step = state.like_zsh() && !state.opts().on(zsh_opt::opt::posixbuiltins);
+	if (index > args.size() + 1 && !zsh_step) {
 		index = args.size() + 1;
 		offset = 0;
 	}
 	// The arguments changed between calls, or shrank under a saved offset - also
 	// unspecified. Starting the word over is the only answer that cannot read off
 	// the end of it.
-	if (offset > 0 && (index > args.size() || offset >= args[index - 1].size()))
+	if (offset > 0 && !zsh_step && (index > args.size() || offset >= args[index - 1].size()))
 		offset = 0;
+
+	if (zsh_step) {
+		// zsh's own: OPTIND stays on the word it reads until the next call finds
+		// nothing left in it, the end leaves the name and OPTARG as they are, and
+		// an option without an argument makes OPTARG empty.
+		if (index > args.size())
+			return 1;
+		std::string_view word = args[index - 1];
+		if (offset >= word.size() && offset != 0) {
+			offset = 0;
+			++index;
+			if (index > args.size()) {
+				write_optind(index, 0);
+				return 1;
+			}
+			word = args[index - 1];
+		}
+		if (offset == 0) {
+			const bool ends = word == "--";
+			if (ends || word.size() < 2 || (word[0] != '-' && word[0] != '+')) {
+				write_optind(index + (ends ? 1 : 0), 0);
+				return 1;
+			}
+			offset = 1;
+		}
+		const char letter = word[offset++];
+		const char signed_letter[2] = {'+', letter};
+		const std::string_view found = word[0] == '+' ? std::string_view{signed_letter, 2}
+		                                              : std::string_view{&letter, 1};
+		const size_t place = letters.find(letter);
+		if (letter == ':' || place == std::string_view::npos) {
+			write_optind(index, offset);
+			write(name, "?");
+			write("OPTARG", quiet ? found : std::string_view{});
+			if (!quiet)
+				report_zsh({}, "bad option: %c%c", word[0], letter);
+			return 0;
+		}
+		if (place + 1 < letters.size() && letters[place + 1] == ':') {
+			if (offset < word.size()) {
+				write_optind(index + 1, 0);
+				write("OPTARG", word.substr(offset));
+			} else if (index < args.size()) {
+				write_optind(index + 2, 0);
+				write("OPTARG", args[index]);
+			} else {
+				write_optind(index, offset);
+				write(name, quiet ? ":" : "?");
+				write("OPTARG", quiet ? found : std::string_view{});
+				if (!quiet)
+					report_zsh({}, "argument expected after %c%c option", word[0], letter);
+				return 0;
+			}
+		} else {
+			write_optind(index, offset);
+			write("OPTARG", {});
+		}
+		write(name, found);
+		return 0;
+	}
 
 	// End of options: no word left, a word that is not an option, or `--`. POSIX
 	// requires status >0, `name` set to `?`, and OPTARG unset - the last of which
@@ -3203,6 +3784,8 @@ int getopts_step(shell_state& state, char** argv, bool& refused) {
 builtin_result builtin_getopts(shell_state& state, char** argv) {
 	bool refused = false;
 	const int status = getopts_step(state, argv, refused);
+	if (status == kGetoptsAborts) [[unlikely]]
+		return {1, control_flow::exit_shell, 1, failure_kind::aborts};
 	// A refused write is getopts' OWN failure: reporting an option it could not
 	// record would leave `while getopts ...` looping on a variable that never
 	// changes.
@@ -3252,7 +3835,9 @@ builtin_result builtin_let(shell_state& state, char** argv) {
 	return {truth ? 0 : 1};
 }
 
-builtin_result builtin_times(shell_state&, char**) {
+builtin_result builtin_times(shell_state& state, char** argv) {
+	if (zsh_refuses_count(state, "times", argv + 1, 0, 0))
+		return kZshRefused;
 	// The shell's own user and system time, then its waited-for children's, in
 	// POSIX's `%dm%fs` shape with bash's three decimals (#273: this printed
 	// zeros, a stub that succeeds). getrusage rather than times(3), whose clock
@@ -3343,8 +3928,10 @@ builtin_result builtin_alias(shell_state& state, char** argv) {
 		} else if (std::string_view value; state.find_alias(arg, value)) {
 			print_alias(state, arg, value);
 		} else {
-			report("alias: %.*s: not found",
-			       static_cast<int>(arg.size()), arg.data());
+			// zsh says it with the status alone.
+			if (!state.like_zsh())
+				report("alias: %.*s: not found",
+				       static_cast<int>(arg.size()), arg.data());
 			status = 1;
 		}
 	}
@@ -4077,6 +4664,8 @@ builtin_result builtin_unalias(shell_state& state, char** argv) {
 		state.clear_aliases();
 		return {0};
 	}
+	if (zsh_refuses_count(state, "unalias", parsed.rest, 1, SIZE_MAX))
+		return kZshRefused;
 	int status = 0;
 	for (size_t i = static_cast<size_t>(parsed.rest - argv); argv[i] != nullptr; ++i) {
 		// POSIX: removing an alias that does not exist is an ERROR. Returning 0 made
@@ -4301,6 +4890,8 @@ builtin_result refused_flow_level(const shell_state& state) {
 
 builtin_result builtin_break(shell_state& state, char** argv) {
 	int level = 1;
+	if (argv[1] != nullptr && zsh_refuses_count(state, "break", argv + first_operand(argv), 0, 1))
+		return kZshRefused;
 	if (!read_flow_level(state, "break", argv, level))
 		return refused_flow_level(state);
 	return {0, control_flow::break_loop, level};
@@ -4308,6 +4899,8 @@ builtin_result builtin_break(shell_state& state, char** argv) {
 
 builtin_result builtin_continue(shell_state& state, char** argv) {
 	int level = 1;
+	if (argv[1] != nullptr && zsh_refuses_count(state, "continue", argv + first_operand(argv), 0, 1))
+		return kZshRefused;
 	if (!read_flow_level(state, "continue", argv, level))
 		return refused_flow_level(state);
 	return {0, control_flow::continue_loop, level};
@@ -4330,6 +4923,8 @@ builtin_result builtin_return(shell_state& state, char** argv) {
 	if (argv[operand] == nullptr)
 		return {state.trap_entry_status().value_or(state.last_status()),
 		        control_flow::return_from};
+	if (zsh_refuses_count(state, "return", argv + operand, 0, 1))
+		return kZshRefused;
 
 	// `return 99999999999999999999` REPORTED -1 through std::atoi, which is not a
 	// status any shell can produce and not a number atoi is defined on. Refused
@@ -4398,6 +4993,7 @@ constexpr entry kBuiltins[] = {
 	{"float", builtin_typeset}, {"let", builtin_let},
 	{"setopt", builtin_setopt}, {"unsetopt", builtin_unsetopt},
 	{"whence", builtin_whence}, {"which", builtin_whence},
+	{"where", builtin_whence},
 	{"sound", builtin_sound},
 };
 
@@ -5323,6 +5919,35 @@ bool broken_pipe_noted() noexcept {
 	return g_noted;
 }
 
+bool zsh_refuses_count(const shell_state& state, std::string_view who, char* const* operands,
+                       size_t low, size_t high) {
+	size_t count = 0;
+	while (operands[count] != nullptr && count <= high)
+		++count;
+	if ((count >= low && count <= high) || !state.like_zsh())
+		return false;
+	report_zsh(who, count < low ? "not enough arguments" : "too many arguments");
+	return true;
+}
+
+builtin_result refuse_name(const shell_state& state, std::string_view who, std::string_view name) {
+	const int width = static_cast<int>(name.size());
+	if (!state.like_zsh()) {
+		report("%.*s: %.*s: bad variable name", static_cast<int>(who.size()), who.data(), width,
+		       name.data());
+		return {2};
+	}
+	if (who == "unset")
+		report_zsh(who, "%.*s: invalid parameter name", width, name.data());
+	else
+		report_zsh(who == "read" ? std::string_view{} : who,
+		           !name.empty() && name[0] >= '0' && name[0] <= '9'
+		               ? "not an identifier: %.*s"
+		               : "not valid in this context: %.*s",
+		           width, name.data());
+	return {1, control_flow::exit_shell, 1, failure_kind::aborts};
+}
+
 bool try_run_builtin(shell_state& state, char** argv, builtin_result& out,
                      bool demoted) {
 	if (argv == nullptr || argv[0] == nullptr)
@@ -5360,7 +5985,8 @@ bool run_builtin(shell_state& state, const builtin_lookup& found, char** argv,
 		// name came to end a script at a line that had handled it.
 		if (out.flow == control_flow::normal && out.status != 0 && !demoted &&
 		    out.failure == failure_kind::usage &&
-		    found.kind == builtin_kind::special && !state.interactive())
+		    found.kind == builtin_kind::special && !state.interactive() &&
+		    (!state.like_zsh() || state.opts().on(zsh_opt::opt::posixbuiltins)))
 			out.flow = control_flow::exit_shell;
 		return true;
 	}

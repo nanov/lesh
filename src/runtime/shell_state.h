@@ -198,6 +198,13 @@ public:
 	[[nodiscard]] bool read_text(std::string_view name, std::string_view& text) const override {
 		return lookup(name, text);
 	}
+	[[nodiscard]] bool is_keyed(std::string_view name) const noexcept override {
+		return is_hash(name);
+	}
+	[[nodiscard]] arith_value read_keyed(std::string_view name, std::string_view key,
+	                                     std::string_view& expression) const override;
+	[[nodiscard]] element_write set_keyed(std::string_view name, std::string_view key,
+	                                      arith_value& value) override;
 	[[nodiscard]] arith_value read_element(std::string_view name, int64_t index, bool& is_set,
 	                                       std::string_view& expression) const override;
 	[[nodiscard]] element_write set_element_value(std::string_view name, int64_t index,
@@ -480,10 +487,18 @@ public:
 		bool was_set = false;
 		bool was_array = false;
 		bool was_hash = false;  // `bytes` and `ends` hold key, value, key, value...
+		bool exported = false;
+		bool unexport = false;  // the command exported it, and it was not
 		lesh::tl::small_string value;
 		lesh::tl::vector<char> bytes;
 		lesh::tl::vector<uint32_t> ends;
 	};
+	// `typeset -F SECONDS`: how many decimals it answers with, or -1.
+	void set_seconds_digits(int digits) noexcept { _computed.seconds_digits = static_cast<int8_t>(digits); }
+	[[nodiscard]] bool is_computed(std::string_view name) const {
+		std::string_view ignored;
+		return _vars.find(name) == nullptr && lookup_computed(name, ignored);
+	}
 	[[nodiscard]] saved_value save_value(std::string_view name) const;
 	// Puts it back. A refusal - the command made the name readonly - is the
 	// correct outcome and nobody is told: a readonly variable stays readonly.
@@ -983,14 +998,23 @@ public:
 	[[nodiscard]] std::optional<int> trap_entry_status() const noexcept {
 		return _trap_entry_status;
 	}
-	// zsh's and bash's DEBUG trap reads the line of the command it runs
-	// before, not one of its own text (#428): non-zero, `$LINENO` is this.
-	// Not in a function the trap calls, which reads its own lines.
-	void pin_lineno(uint32_t line) noexcept {
-		_lineno_pin = line;
-		_lineno_pin_level = scope_level();
+	// A trap reads the line of the command it runs at, not one of its own text
+	// (#428): zsh's every trap, bash's DEBUG. Not in a function the trap calls,
+	// which reads its own lines. `line` is one more than the line, 0 for none.
+	struct lineno_pin {
+		uint32_t line = 0;
+		uint32_t level = 0;
+	};
+	[[nodiscard]] lineno_pin lineno_pin_now() const noexcept { return _lineno_pin; }
+	void set_lineno_pin(lineno_pin pin) noexcept { _lineno_pin = pin; }
+	void pin_lineno() noexcept { _lineno_pin = {lineno() + 1, scope_level()}; }
+	// The line `$LINENO` says: zsh counts a function's from its definition.
+	[[nodiscard]] uint32_t lineno() const noexcept {
+		if (_lineno_pin.line != 0 && _lineno_pin.level == scope_level())
+			return _lineno_pin.line - 1;
+		const uint32_t line = where().line;
+		return like_zsh() ? _zsh_frame.relative(line) : line;
 	}
-	[[nodiscard]] uint32_t lineno_pin() const noexcept { return _lineno_pin; }
 
 	// $0 is the shell or script name; $1.. are the positional parameters. Held
 	// separately from variables because they are not variables: they have no
@@ -1005,6 +1029,8 @@ public:
 	// reader that runs code before it is done with the views copies them.
 	//
 	// The argv forms take a NULL-terminated array, as a command's argv is.
+	// `N=value` (zsh): false when `name` is not a number a parameter can have.
+	[[nodiscard]] bool assign_positional(std::string_view name, std::string_view value, bool append);
 	void set_positional(char* const* argv) {
 		note_positional_write();
 		_positional.replace(argv_count(argv),
@@ -1509,6 +1535,10 @@ public:
 		friend bool operator==(emulation_mode, emulation_mode) = default;
 	};
 	[[nodiscard]] emulation_mode current_emulation() const noexcept { return _emulation; }
+	// The lesh preset or zsh's own: where no option says whose words to use.
+	[[nodiscard]] bool like_zsh() const noexcept {
+		return _emulation.shell == emulation::lesh || _emulation.shell == emulation::zsh;
+	}
 	void install_emulation(emulation_mode mode);
 	// An option by its row (zsh_opt::at): lesh's own field where lesh has one
 	// (`clobber` is `noclobber` turned the other way), its bit of
@@ -1759,6 +1789,9 @@ public:
 		uint16_t sticky = 0;
 		uint16_t flags = 0;
 	};
+	// The file the function was defined in, for `whence -v`; empty for one
+	// typed at a prompt.
+	[[nodiscard]] std::string_view function_file(const function_definition& def) const noexcept;
 	// zsh's per-function flags (`functions -t`, `autoload`), kept beside the
 	// sticky emulation so a call that has neither pays one test for both.
 	enum function_flag : uint16_t {
@@ -2807,6 +2840,26 @@ private:
 	// because writing them changes nothing an observer can see - the same offset
 	// gives the same digits - which is what keeps lookup() const.
 	mutable std::array<char, 12> _lineno_digits{};
+	// The parameters whose value is a question - $RANDOM, $SECONDS, $OSTYPE, ... -
+	// asked in lookup()'s miss path, so a script that names none pays nothing
+	// (#467). A write to one but the first two is an ordinary variable.
+	struct computed_parameters {
+		uint32_t random = 0;       // the generator, 0 until it is first asked
+		int64_t started = 0;       // $SECONDS is 0 here, in nanoseconds
+		int8_t seconds_digits = -1;  // the decimals after `typeset -F SECONDS`
+		uint32_t unset = 0;        // the ones `unset` made ordinary names
+	};
+	mutable computed_parameters _computed;
+	[[nodiscard]] arith_value read_array_value(std::string_view name, bool& is_set,
+	                                           std::string_view& expression) const;
+	uint32_t _own_file = 0;  // what define_function calls the shell's own text
+	mutable std::array<char, 128> _computed_text{};
+	// A whole array read in arithmetic, joined.
+	mutable tl::string _joined_elements;
+	[[gnu::noinline]] bool lookup_missing(std::string_view name, std::string_view& value) const;
+	[[gnu::cold, gnu::noinline]] bool lookup_computed(std::string_view name,
+	                                                  std::string_view& value) const;
+	[[gnu::cold, gnu::noinline]] bool assign_computed(std::string_view name, std::string_view value);
 	// The record behind $pipestatus / $PIPESTATUS (#421); its members are last.
 	[[nodiscard]] const int* status_data() const noexcept {
 		return _status_count <= kInlineStatuses ? _status_inline : _status_more.data();
@@ -3152,6 +3205,7 @@ private:
 		size_t getopts_offset = 0;
 		uint32_t optind_writes = 0;
 		uint32_t optind_one = 0;
+		computed_parameters computed;
 		std::optional<int> trap_entry_status;
 		int tty_fd = -1;
 		bool in_subshell = false;
@@ -3253,8 +3307,7 @@ private:
 	mutable lesh::tl::vector<char> _status_bytes;
 	mutable lesh::tl::vector<uint32_t> _status_ends;
 	// The DEBUG trap's `$LINENO` (#428); see pin_lineno. Last, as above.
-	uint32_t _lineno_pin = 0;
-	uint32_t _lineno_pin_level = 0;
+	lineno_pin _lineno_pin;
 };
 
 } // namespace lesh::runtime

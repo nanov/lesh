@@ -313,10 +313,10 @@ TEST_F(LuaBuiltins, InASubstitutionItRunsInTheLayerAndWritesTheCapture) {
 }
 
 TEST_F(LuaBuiltins, InSubshellReadsTheContext) {
-	ASSERT_TRUE(run("lesh.builtin('where', function() print(lesh.in_subshell()) end)")) << lua.last_error();
+	ASSERT_TRUE(run("lesh.builtin('spot', function() print(lesh.in_subshell()) end)")) << lua.last_error();
 	(void)executor.run_input("set -o leshnici");
 	const std::string out = dir.file("where");
-	(void)executor.run_input("where >'" + out + "'; (where) >>'" + out + "'; W=$(where)");
+	(void)executor.run_input("spot >'" + out + "'; (spot) >>'" + out + "'; W=$(spot)");
 	std::FILE* f = std::fopen(out.c_str(), "r");
 	ASSERT_NE(f, nullptr);
 	char got[64] = {};

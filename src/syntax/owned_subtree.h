@@ -72,6 +72,11 @@ public:
 	// `unset -f` frees the old body rather than parking it somewhere.
 	[[nodiscard]] static size_t live() noexcept { return _live.load(std::memory_order_relaxed); }
 
+	// Where it was defined, an index the shell gives meaning to (shell_state's
+	// interned file names); 0 for nowhere.
+	[[nodiscard]] uint32_t file() const noexcept { return _tree.file(); }
+	void set_file(uint32_t file) noexcept { _tree.set_file(file); }
+
 	void retain() noexcept { ++_refs; }
 	// Deletes this object when the last reference goes.
 	void release() noexcept {

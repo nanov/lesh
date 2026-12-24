@@ -4334,7 +4334,7 @@ runtime::builtin_result builtin_ls(runtime::shell_state& state, const runtime::b
 
 	const args::scan_result parsed = args::parse_into(kLs, argv, opts);
 	if (parsed.err)
-		return {runtime::report_option_error("ls", parsed.err)};
+		return {runtime::report_option_error("ls", parsed.err, /*coreutils=*/true)};
 	lister one{state, opts, patterns};
 	return {one.run(parsed.rest)};
 }

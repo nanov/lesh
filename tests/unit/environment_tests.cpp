@@ -322,7 +322,7 @@ TEST_F(EnvironmentExec, APrefixPathIsSearched) {
 TEST_F(EnvironmentExec, APrefixOnAFunctionOrBuiltinBehavesAsBefore) {
 	EXPECT_EQ(capture("f() { echo \"[$E_F]\"; /bin/sh -c 'echo \"<$E_F>\"'; }; E_F=1 f; "
 	                  "echo \"[${E_F-unset}]\""),
-	          "[1]\n<>\n[unset]\n");
+	          "[1]\n<1>\n[unset]\n");  // the call's environment has it, as in zsh
 }
 
 TEST_F(EnvironmentExec, ASubshellsChangesStayInTheSubshell) {

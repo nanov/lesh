@@ -238,9 +238,22 @@ inline void report(const char* fmt, ...) {
 // sentence with `--format` where `-f` would be. An UNRECOGNISED long name has
 // neither - no row matched, so there is nothing to name - and drops the option
 // from the wording altogether, which is the line this already had.
-[[nodiscard]] inline int report_option_error(std::string_view name, args::error err) {
+[[nodiscard]] inline int report_option_error(std::string_view name, args::error err,
+                                             bool coreutils = false) {
 	const int width = static_cast<int>(name.size());
 	const bool named = err.letter == '\0' && err.name != nullptr;
+	// zsh's words and its 1; a leshnici utility keeps coreutils'.
+	if (!coreutils && err.letter != '\0' && g_diagnostic_state != nullptr &&
+	    g_diagnostic_state->opts().on(zsh_opt::opt::zshdiagnostics)) {
+		if (err.kind == args::error_kind::unknown_option) {
+			report_zsh(name, "bad option: -%c", err.letter);
+			return 1;
+		}
+		if (err.kind == args::error_kind::missing_argument) {
+			report_zsh(name, "argument expected: -%c", err.letter);
+			return 1;
+		}
+	}
 	switch (err.kind) {
 	case args::error_kind::unknown_option:
 		if (named)

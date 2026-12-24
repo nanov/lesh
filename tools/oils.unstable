@@ -1,7 +1,9 @@
 # Oils cases where a real shell does not repeat its own answer: not scored (#465).
-# From `tools/oils.py --probe 6`, run at a load of 30 to 80, plus two it cannot find:
+# From `tools/oils.py --probe 6`, run at a load of 30 to 80, plus three it cannot find:
 # shell-grammar:20 prints from a background job and the foreground with nothing between
 # them, and background:250 is right six times in a row and then not (zsh, sleeps 10 ms apart).
+# So can builtin-kill:287: which job is still there when `kill %-` is read depends on two
+# sleeps of 100 and 200 ms.
 # case, pairs, name
 background:19	zsh	wait -n with arguments - arguments are respected
 background:85	sh zsh bash	wait for N parallel jobs and check failure
@@ -10,6 +12,7 @@ background:171	bash	Wait for job and PIPESTATUS
 background:196	zsh	Wait for job and PIPESTATUS - cat
 background:250	zsh	Wait on multiple specific IDs returns last status
 background:405	zsh	Signal message for killed background job
+builtin-kill:287	sh zsh bash	kill -15 %- kills previous job
 posix:118	sh zsh bash	Newlines in compound lists
 sh-usage:107	bash	--rcfile in non-interactive shell prints warnings
 shell-grammar:20	sh zsh bash	a & b

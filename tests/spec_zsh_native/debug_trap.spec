@@ -75,6 +75,17 @@ trap - DEBUG; g() { setopt localtraps; trap 'echo GD' DEBUG; echo in; }; g; echo
 trap 'echo "L$LINENO"' DEBUG; echo a
 echo b
 
+--- LINENO in any trap is the command's, in a function from its definition, in $( ) on from the command
+trap 'echo "Z$LINENO $(echo $LINENO)"' ZERR; false
+f() {
+  false; echo $LINENO $(
+    echo $LINENO)
+}
+f
+trap - ZERR; trap 'echo "U$LINENO"' USR1; trap 'false; echo "E$LINENO"' EXIT
+kill -USR1 $$
+exit
+
 --- eval's commands and a dot script's
 echo 'echo s' > debug_trap_dot; trap 'echo "[$ZSH_DEBUG_CMD]"' DEBUG; eval 'echo a; echo b'
 . ./debug_trap_dot; rm debug_trap_dot

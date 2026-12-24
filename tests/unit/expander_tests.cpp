@@ -1337,8 +1337,8 @@ TEST_F(ExpanderTest, DollarSingleQuoteDecodesControlEscapes) {
 	EXPECT_EQ(expand("echo $'\\cM'"), (std::vector<std::string>{"echo", "\r"}));
 	EXPECT_EQ(expand("echo $'\\c?'"), (std::vector<std::string>{"echo", "\x7f"}));
 	EXPECT_EQ(expand("echo $'\\c^'"), (std::vector<std::string>{"echo", "\x1e"}));
-	EXPECT_EQ(expand("echo $'a\\c'"), (std::vector<std::string>{"echo", "a\\c"}))
-		<< "a `\\c` with nothing after it is not an escape";
+	EXPECT_EQ(expand("echo $'a\\c'"), (std::vector<std::string>{"echo", "ac"}))
+		<< "a `\\c` with nothing after it is not an escape: zsh drops its backslash";
 	// `\e` and `\E` are ESC. Not in POSIX Issue 8's list, and left out on that
 	// reading until quote-p.tst:402 - the assertion this ticket exists to move -
 	// turned out to require it. bash and zsh both produce 033 as well.
@@ -1373,7 +1373,7 @@ TEST_F(ExpanderTest, DollarSingleQuoteHexTakesAtMostTwoDigits) {
 	// rule an unrecognised escape follows. zsh emits a NUL here instead.
 	EXPECT_EQ(expand("echo $'\\xZ'"), (std::vector<std::string>{"echo", "\\xZ"}));
 	EXPECT_EQ(expand("echo $'a\\x'"), (std::vector<std::string>{"echo", "a\\x"}));
-	EXPECT_EQ(expand("echo $'\\XA'"), (std::vector<std::string>{"echo", "\\XA"}))
+	EXPECT_EQ(expand("echo $'\\XA'"), (std::vector<std::string>{"echo", "XA"}))
 		<< "an uppercase X is not the escape at all";
 }
 
@@ -1409,16 +1409,16 @@ TEST_F(ExpanderTest, DollarSingleQuoteTruncatesAtANulByte) {
 	EXPECT_EQ(expand("echo x$'a\\0b'y"), (std::vector<std::string>{"echo", "xay"}));
 }
 
-TEST_F(ExpanderTest, DollarSingleQuoteKeepsAnUnrecognisedEscape) {
-	// bash keeps the backslash, zsh drops it. Keeping it is the rule an
-	// incomplete `\x` already follows, so there is one rule and not two.
-	EXPECT_EQ(expand("echo $'a\\qb'"), (std::vector<std::string>{"echo", "a\\qb"}));
-	// `\u` and `\U` with no hex digit are not escapes either, as for `\x`.
+TEST_F(ExpanderTest, DollarSingleQuoteDropsTheBackslashOfAnUnrecognisedEscape) {
+	// zsh's answer; bash keeps the backslash.
+	EXPECT_EQ(expand("echo $'a\\qb'"), (std::vector<std::string>{"echo", "aqb"}));
+	// `\u` and `\U` with no hex digit stay as written, as `\x` does: zsh has a
+	// NUL there, which no value holds here.
 	EXPECT_EQ(expand("echo $'\\u' $'\\uZ' $'\\U'"),
 	          (std::vector<std::string>{"echo", "\\u", "\\uZ", "\\U"}));
 	// A backslash-newline is not a line continuation in here either: it is an
-	// unrecognised escape like any other and both bytes survive, as in bash.
-	EXPECT_EQ(expand("echo $'a\\\nb'"), (std::vector<std::string>{"echo", "a\\\nb"}));
+	// unrecognised escape like any other, and the newline survives.
+	EXPECT_EQ(expand("echo $'a\\\nb'"), (std::vector<std::string>{"echo", "a\nb"}));
 }
 
 // `\u` and `\U` (#430): a code point of up to four or eight hex digits, in

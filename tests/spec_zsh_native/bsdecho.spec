@@ -3,9 +3,9 @@
 # options are -n, -e and -E, clustered, in a word made only of those letters;
 # a lone `-` ends them and is consumed, and any other word, `--` included, is
 # printed. The escapes are zsh's echo set, not print's: an unknown one keeps
-# its backslash and octal needs a leading `\0`. With bsdecho on - the sh and
-# bash presets - echo is POSIX's, as tests/spec asserts; lesh keeps dash's
-# grammar there, where zsh's echo would still take -e and -E.
+# its backslash and octal needs a leading `\0`. With bsdecho on, escapes
+# are read only after -e, as in bash. The sh preset's echo is dash's, which reads
+# them always and takes only -n; tests/spec has it.
 
 --- escapes are read by default
 echo 'a\nb'; echo 'tab\there'; x='c\nd'; echo $x; echo "$x"

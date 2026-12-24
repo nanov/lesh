@@ -1172,7 +1172,7 @@ runtime::builtin_result builtin_tail(runtime::shell_state& state, const runtime:
 	const output_scope output{ctx};
 	const auto parsed = args::parse(kTail, argv);
 	if (parsed.err)
-		return {runtime::report_option_error("tail", parsed.err)};
+		return {runtime::report_option_error("tail", parsed.err, /*coreutils=*/true)};
 	const tail_opts& opts = parsed.opts;
 
 	// THE FOLLOW VALUES, in tail.c's order and with its words and its status 1.

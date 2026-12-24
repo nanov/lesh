@@ -328,7 +328,7 @@ TEST_F(BuiltinRegistryTest, LeshperWithoutAnEditorIsNotEditingAndRegular) {
 	          "lesh:1:3: leshper: nosuch-verb: no such verb\nst=2\n");
 	EXPECT_EQ(capture("leshper 2>/dev/null; echo st=$?"), "st=2\n");
 	EXPECT_EQ(capture("leshper accept-line extra 2>/dev/null; echo st=$?"), "st=2\n");
-	EXPECT_EQ(capture("leshper -x 2>/dev/null; echo st=$?"), "st=2\n");
+	EXPECT_EQ(capture("leshper -x 2>/dev/null; echo st=$?"), "st=1\n");
 	EXPECT_EQ(capture("leshper -- accept-line 2>/dev/null; echo st=$?"), "st=1\n")
 		<< "`--` ends the options, as for every builtin";
 }
@@ -359,7 +359,7 @@ TEST_F(BuiltinRegistryTest, HelpReportsAnUnknownNameAndAnswersTheRest) {
 
 TEST_F(BuiltinRegistryTest, HelpIsRegularSoItsFailureDoesNotEndTheShell) {
 	EXPECT_EQ(capture("help nosuch 2>/dev/null; echo reached"), "reached\n");
-	EXPECT_EQ(capture("help -x 2>/dev/null; echo $?"), "2\n")
+	EXPECT_EQ(capture("help -x 2>/dev/null; echo $?"), "1\n")
 		<< "help has no options beyond --";
 	EXPECT_EQ(capture("help -- echo"), "usage: echo [string...]\n");
 }
@@ -409,6 +409,7 @@ TEST_F(BuiltinRegistryTest, AnInvalidSignalNameIsReportedRatherThanFatal) {
 }
 
 TEST_F(BuiltinRegistryTest, TrapRefusesAnOptionItDoesNotHave) {
+	state.install_emulation({emulation::sh, true});  // dash's words (#467)
 	// The option loop used to BREAK on anything unrecognised, so `-Z` became the
 	// ACTION STRING and `trap -Z x INT` went on to read `x` as a condition -
 	// reporting `x: bad signal` at 1, a diagnostic about the wrong operand. dash
@@ -507,6 +508,7 @@ TEST_F(BuiltinRegistryTest, ExecutorBuiltinsWorkInsideAPipelineStage) {
 // directory`, which is a NON-ZERO status, and that is the only reason
 // command-p.tst's 'describing non-existent command (-V)' was among its 14 passes.
 TEST_F(BuiltinRegistryTest, CommandDescribesEveryCategoryOfName) {
+	state.install_emulation({emulation::sh, true});  // dash's words (#467)
 	// A reserved word is recognised by POSITION in the parser, so the runtime has
 	// to ask syntax::is_reserved_word rather than keep a list of its own.
 	EXPECT_EQ(capture("command -v if"), "if\n");
@@ -566,6 +568,7 @@ TEST_F(BuiltinRegistryTest, CommandDescribesAUtilityByPathnameAndTheRestByName) 
 }
 
 TEST_F(BuiltinRegistryTest, CommandReportsANameItCannotFindAsNotFound) {
+	state.install_emulation({emulation::sh, true});  // dash's words (#467)
 	// 127 rather than 1: the question was what would run, and nothing would.
 	EXPECT_EQ(run("PATH= command -v _no_such_command_"), 127);
 	EXPECT_EQ(capture("PATH= command -v _no_such_command_"), "")
@@ -586,6 +589,7 @@ TEST_F(BuiltinRegistryTest, CommandStandardPathFindsAUtilityWithoutPath) {
 }
 
 TEST_F(BuiltinRegistryTest, CommandOptionsAndTheirAbsence) {
+	state.install_emulation({emulation::sh, true});  // dash's words (#467)
 	// -V wins over -v whatever order they arrive in, which is what dash answers for
 	// both spellings. "Last one wins" would disagree with it on the first.
 	EXPECT_EQ(capture("command -v -V :"), ": is a special shell builtin\n");
@@ -663,12 +667,14 @@ TEST_F(BuiltinRegistryTest, TimesReportsTheTimeActuallyUsed) {
 }
 
 TEST_F(BuiltinRegistryTest, KillWithNoSignalAfterDashSSaysSo) {
+	state.install_emulation({emulation::sh, true});  // dash's words (#467)
 	// The old reading fell through to the `-NAME` form and reported `s: bad
 	// signal`, a diagnostic about a letter the user did not type.
 	EXPECT_EQ(run("kill -s 2>/dev/null"), 2);
 }
 
 TEST_F(BuiltinRegistryTest, KillRefusesAnEmptySignalName) {
+	state.install_emulation({emulation::sh, true});  // dash's words (#467)
 	// #273 B-14: `kill -s ''` was read as no `-s` at all and sent SIGTERM. bash,
 	// dash and zsh all refuse it. The pid names no process, so the old answer was
 	// ESRCH's 1 and the right one is the usage error's 2 - nothing is signalled.
@@ -691,6 +697,7 @@ TEST_F(BuiltinRegistryTest, KillRefusesAnOperandThatIsNotAProcessId) {
 }
 
 TEST_F(BuiltinRegistryTest, KillRefusesASignalItDoesNotKnow) {
+	state.install_emulation({emulation::sh, true});  // zsh knows `-n 9` (#467)
 	EXPECT_EQ(run("kill -s NOSUCH $$ 2>/dev/null"), 2);
 	EXPECT_EQ(run("kill -x 1 2>/dev/null"), 2);
 	EXPECT_EQ(run("kill -n 9 $$ 2>/dev/null"), 2);
@@ -714,6 +721,7 @@ TEST_F(BuiltinRegistryTest, KillStillAcceptsEveryFormPOSIXDefines) {
 	EXPECT_EQ(capture("kill -l 9"), "KILL\n");
 	EXPECT_EQ(capture("kill -l 137"), "KILL\n");
 	EXPECT_EQ(capture("kill -l -- 1"), "HUP\n");
+	state.install_emulation({emulation::sh, true});  // zsh names them
 	EXPECT_EQ(run("kill -l 0 2>/dev/null"), 2);
 	EXPECT_EQ(run("kill -l 128 2>/dev/null"), 2);
 }
@@ -730,6 +738,7 @@ TEST_F(BuiltinRegistryTest, KillRefusesEXITBecauseItIsATrapConditionAndNotASigna
 	// the same operand twice: `kill -s 0 $$` must work and `kill -s EXIT $$` must
 	// not. It reported success having sent nothing - the same category error
 	// `kill -l` refuses at the other end, and dash refuses this one too.
+	state.install_emulation({emulation::sh, true});  // POSIX's status
 	EXPECT_EQ(run("kill -s EXIT $$ 2>/dev/null"), 2);
 	EXPECT_EQ(run("kill -EXIT $$ 2>/dev/null"), 2);
 	EXPECT_EQ(run("kill -s 0 $$"), 0);
@@ -876,7 +885,7 @@ bool hooked_by_a_list(std::string_view name) {
 	       write_hooks::is_editor_setting(name) || write_hooks::is_terminal_setting(name) ||
 	       write_hooks::is_ui_setting(name) || write_hooks::is_context_setting(name) ||
 	       write_hooks::special_tie(name, scalar, array) || name == "OPTIND" ||
-	       name == "PATH" || name == "FUNCNEST" || name == "pipestatus" ||
+	       name == "RANDOM" || name == "SECONDS" || name == "PATH" || name == "FUNCNEST" || name == "pipestatus" ||
 	       name == "PIPESTATUS";
 }
 

@@ -18,3 +18,6 @@ cd() { echo function cd; }; builtin cd /; pwd
 
 --- command -v names a builtin by its name
 command -v echo; command -V cd | head -1
+
+--- N>&M- moves a descriptor
+exec 5>f.$$; exec 6>&5-; echo a >&6; { echo b >&5; } 2>/dev/null; cat f.$$; rm f.$$

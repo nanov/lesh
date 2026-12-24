@@ -140,7 +140,7 @@ TEST_F(PrintTest, TheSlowPathOptions) {
 	EXPECT_EQ(status, 1);
 }
 
-TEST_F(PrintTest, RefusedOptionsPrintNothingAndFailWithTwo) {
+TEST_F(PrintTest, RefusedOptionsPrintNothing) {
 	int status = -1;
 	for (const char* letter : {"z", "s", "b", "S"}) {
 		EXPECT_EQ(capture(std::string("print -l") + letter + " a", &status), "") << letter;
@@ -149,9 +149,9 @@ TEST_F(PrintTest, RefusedOptionsPrintNothingAndFailWithTwo) {
 	EXPECT_EQ(capture("print -p a", &status), "") << "-p with no coprocess";
 	EXPECT_EQ(status, 1);
 	EXPECT_EQ(capture("print -Q a", &status), "");
-	EXPECT_EQ(status, 2);
+	EXPECT_EQ(status, 1);
 	EXPECT_EQ(capture("print -n1 a", &status), "");
-	EXPECT_EQ(status, 2);
+	EXPECT_EQ(status, 1);
 	EXPECT_EQ(capture("print -Q; echo after"), "after\n")
 		<< "print is a regular builtin: its failure does not exit the shell";
 }
