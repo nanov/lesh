@@ -176,3 +176,145 @@ TEST_F(GappedArray, ASavedValueKeepsItsIndices) {
 	ASSERT_TRUE(state.set_array("a", dense));
 	EXPECT_EQ(held("a"), (entries{{0, "p"}, {1, "q"}}));
 }
+
+// --- writes ---------------------------------------------------------------------
+
+TEST_F(GappedArray, AWritePastTheEndOpensAGapAndFillingItClosesIt) {
+	EXPECT_EQ(run("a=(p q); a[4]=t"), 0);
+	EXPECT_EQ(held("a"), (entries{{0, "p"}, {1, "q"}, {4, "t"}}));
+	EXPECT_EQ(run("a[3]=s; a[1]=QQ; a+=(u)"), 0);
+	EXPECT_EQ(held("a"), (entries{{0, "p"}, {1, "QQ"}, {3, "s"}, {4, "t"}, {5, "u"}}));
+	EXPECT_EQ(run("a[2]=r"), 0);
+	EXPECT_EQ(held("a"), (entries{{0, "p"}, {1, "QQ"}, {2, "r"}, {3, "s"}, {4, "t"}, {5, "u"}}));
+	EXPECT_EQ(run("a[-1]=U; a[-6]=P; a[6]=v"), 0);
+	EXPECT_EQ(held("a"),
+	          (entries{{0, "P"}, {1, "QQ"}, {2, "r"}, {3, "s"}, {4, "t"}, {5, "U"}, {6, "v"}}));
+	EXPECT_EQ(run("b[3]=x; b[0]=w; (( b[2] = 7 )); b[1]=''"), 0);
+	EXPECT_EQ(held("b"), (entries{{0, "w"}, {1, ""}, {2, "7"}, {3, "x"}}));
+}
+
+TEST_F(GappedArray, UnsetTakesTheElementAway) {
+	EXPECT_EQ(run("a=(0 1 2 3 4); unset 'a[2]'"), 0);
+	EXPECT_EQ(held("a"), (entries{{0, "0"}, {1, "1"}, {3, "3"}, {4, "4"}}));
+	EXPECT_EQ(run("unset 'a[0]' 'a[2]' 'a[99]'"), 0);
+	EXPECT_EQ(held("a"), (entries{{1, "1"}, {3, "3"}, {4, "4"}}));
+	EXPECT_EQ(run("unset 'a[-1]' 'a[-1]'"), 0);
+	EXPECT_EQ(held("a"), (entries{{1, "1"}}));
+	EXPECT_EQ(run("unset 'a[1]'"), 0);
+	EXPECT_EQ(held("a"), entries{});
+	EXPECT_EQ(run("a+=(z)"), 0);
+	EXPECT_EQ(held("a"), (entries{{0, "z"}}));
+	// The last ones of a dense Array leave it dense, and so does closing up.
+	EXPECT_EQ(run("a=(0 1 2 3); unset 'a[3]'; unset 'a[1]'; unset 'a[2]'"), 0);
+	EXPECT_EQ(held("a"), (entries{{0, "0"}}));
+}
+
+TEST_F(GappedArray, AppendingToAnElement) {
+	EXPECT_EQ(run("a=(p q); a[4]+=t; a[4]+=u; a[0]+=x; a+=y; a[-1]+=v"), 0);
+	EXPECT_EQ(held("a"), (entries{{0, "pxy"}, {1, "q"}, {4, "tuv"}}));
+	EXPECT_EQ(run("unset 'a[0]'; a+=w"), 0);
+	EXPECT_EQ(held("a"), (entries{{0, "w"}, {1, "q"}, {4, "tuv"}}));
+}
+
+TEST_F(GappedArray, AValueReadFromTheArrayItGoesInto) {
+	EXPECT_EQ(run("a=(one two); a[9]=${a[1]}; a[4]=${a[9]}; a[0]=${a[4]}; a[6]=\"${a[*]}\""), 0);
+	EXPECT_EQ(held("a"), (entries{{0, "two"}, {1, "two"}, {4, "two"}, {6, "two two two two"}, {9, "two"}}));
+}
+
+TEST_F(GappedArray, AScalarBecomesElementZero) {
+	EXPECT_EQ(run("s=hello; s[2]=y; t=hello; t[0]=x; u=hello; u[-1]+=z; v=hello; v[1]=$v"), 0);
+	EXPECT_EQ(held("s"), (entries{{0, "hello"}, {2, "y"}}));
+	EXPECT_EQ(held("t"), (entries{{0, "x"}}));
+	EXPECT_EQ(held("u"), (entries{{0, "helloz"}}));
+	EXPECT_EQ(held("v"), (entries{{0, "hello"}, {1, "hello"}}));
+	EXPECT_NE(output("w=hello; w[-3]=x").find("w[-3]: bad array subscript"), std::string::npos);
+	EXPECT_EQ(output("echo $w; declare -p w"), "hello\ndeclare -- w=\"hello\"\n");
+}
+
+TEST_F(GappedArray, TheHighestIndexIsWritable) {
+	EXPECT_EQ(run("a=(x); a[9223372036854775807]=y"), 0);
+	const entries both{{0, "x"}, {INT64_MAX, "y"}};
+	EXPECT_EQ(held("a"), both);
+	EXPECT_NE(run("a+=(z)"), 0);
+	EXPECT_EQ(held("a"), both);
+	EXPECT_NE(run("a[9223372036854775808]=z"), 0);
+	EXPECT_EQ(held("a"), both);
+	EXPECT_EQ(run("a[1099511627776]=t; unset 'a[-1]'"), 0);
+	EXPECT_EQ(held("a"), (entries{{0, "x"}, {1099511627776, "t"}}));
+}
+
+TEST_F(GappedArray, ARefusedWriteChangesNothing) {
+	const entries before{{2, "x"}, {5, "y"}};
+	place("a", before);
+	EXPECT_NE(output("a[-7]=q").find("a[-7]: bad array subscript"), std::string::npos);
+	EXPECT_NE(output("unset 'a[-7]'").find("a: bad array subscript"), std::string::npos);
+	EXPECT_NE(output("a[1]=(p q)").find("a[1]: cannot assign list to array member"),
+	          std::string::npos);
+	EXPECT_NE(run("(( a[-7] = 1 ))"), 0);
+	EXPECT_EQ(held("a"), before);
+	EXPECT_NE(run("readonly a; a[3]=z"), 0);
+	EXPECT_NE(run("unset 'a[2]'"), 0);
+	EXPECT_NE(run("(( a[3] = 1 ))"), 0);
+	EXPECT_NE(run("a+=(z)"), 0);
+	EXPECT_EQ(held("a"), before);
+	EXPECT_NE(run("n[-1]=q"), 0);
+	EXPECT_EQ(output("echo ${n-unset}"), "unset\n");
+}
+
+TEST_F(GappedArray, OnlyTheBashPresetOpensGaps) {
+	for (const char* preset : {"zsh", "sh", "ksh", "lesh"}) {
+		EXPECT_EQ(output("emulate " + std::string{preset} +
+		                 "; a=(p q r); a[7]=x; unset 'a[2]'; b=([4]=y); emulate bash;"
+		                 " echo ${#a[@]} ${#b[@]}; unset a b"),
+		          std::string{preset} == "ksh" || std::string{preset} == "sh" ? "8 5\n" : "7 4\n")
+			<< preset;
+	}
+}
+
+TEST_F(GappedArray, WhatTheZshPresetWritesIntoOne) {
+	const entries in{{1, "x"}, {4, "y"}};
+	const auto after = [&](const char* source) {
+		state.install_emulation({emulation::bash, true});
+		(void)run("unset a");
+		place("a", in);
+		state.install_emulation({emulation::zsh, true});
+		(void)run(source);
+		return held("a");
+	};
+	EXPECT_EQ(after("a[2]=X"), (entries{{1, "X"}, {4, "y"}}));
+	EXPECT_EQ(after("a[3]=n"), (entries{{1, "x"}, {2, "n"}, {4, "y"}}));
+	EXPECT_EQ(after("a[9]=n"), (entries{{1, "x"}, {4, "y"}, {8, "n"}}));
+	EXPECT_EQ(after("a+=(n m)"), (entries{{1, "x"}, {4, "y"}, {5, "n"}, {6, "m"}}));
+	EXPECT_EQ(after("a[2,3]=(n)"), (entries{{0, ""}, {1, "n"}, {2, ""}, {3, "y"}}));
+	EXPECT_EQ(after("a[1]=()"), (entries{{0, "x"}, {1, ""}, {2, ""}, {3, "y"}}));
+	EXPECT_EQ(after("a[2]+=(n)"), (entries{{0, ""}, {1, "x"}, {2, "n"}, {3, ""}, {4, ""}, {5, "y"}}));
+	EXPECT_EQ(after("shift a"), (entries{{0, "x"}, {1, ""}, {2, ""}, {3, "y"}}));
+	EXPECT_EQ(after("shift -p a"), (entries{{0, ""}, {1, "x"}, {2, ""}, {3, ""}}));
+	EXPECT_EQ(after("unset 'a[2]'"), (entries{{1, ""}, {4, "y"}}));
+	EXPECT_EQ(after("unset 'a[3]'"), in);
+	EXPECT_EQ(after("typeset -U a"), (entries{{0, "x"}, {1, "y"}}));
+	EXPECT_EQ(after("a=(n)"), (entries{{0, "n"}}));
+	EXPECT_EQ(after("(( a[5] += 1 )); a[-1]=z"), (entries{{1, "x"}, {4, "z"}}));
+}
+
+TEST_F(GappedArray, ARangeWriteNeedsAnArrayThatCanBeFilled) {
+	const entries in{{1, "x"}, {int64_t{1} << 40, "y"}};
+	place("a", in);
+	state.install_emulation({emulation::zsh, true});
+	EXPECT_NE(output("a[1,2]=(q)").find("array too large"), std::string::npos);
+	EXPECT_EQ(held("a"), in);
+}
+
+TEST_F(GappedArray, LayersAndLocalsBringTheGapsBack) {
+	const entries in{{1, "x"}, {4, "y"}};
+	place("a", in);
+	EXPECT_EQ(output("x=$(a[2]=n; unset 'a[1]'; echo ${!a[@]}); echo $x; ( a[9]=q; echo ${!a[@]} );"
+	                 " y=$(a=(1); echo ${#a[@]}; :); echo $y"),
+	          "2 4\n1 4 9\n1\n");
+	EXPECT_EQ(held("a"), in);
+	EXPECT_EQ(output("f() { local a; a[3]=in; echo ${!a[@]}; g; }; g() { unset 'a[3]'; echo ${#a[@]}; };"
+	                 " f; echo ${!a[@]}; h() { echo ${#a[@]}; }; a=t h"),
+	          "3\n0\n1 4\n1\n");
+	EXPECT_EQ(held("a"), in);
+	EXPECT_EQ(output("f() { emulate -L zsh; a[3]=n; print $#a; }; f; echo ${!a[@]}"), "3\n1 2 4\n");
+}

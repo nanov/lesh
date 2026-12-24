@@ -334,6 +334,12 @@ public:
 	// A scalar's subscripts are its characters, as zsh's (`x[2]=Z`); under
 	// basharrays it is refused.
 	//
+	// bash's Arrays have gaps instead (#349): under basharrays a write past the
+	// end leaves the indices between unset, and a scalar written by subscript
+	// becomes an Array with the text at index 0. A gapped Array another preset
+	// meets keeps its gaps under single writes and has them filled with empty
+	// elements by a list or a range.
+	//
 	// `f[i]=v`.
 	[[nodiscard]] bool set_element(std::string_view name, int64_t index, std::string_view value);
 	// `f[i]+=v`: text appended to the element, which is empty when absent.
@@ -346,6 +352,8 @@ public:
 	// `unset 'f[i]'`: the element becomes empty and the count stays, as in zsh.
 	// An index outside the Array is no write at all, and succeeds.
 	[[nodiscard]] bool clear_element(std::string_view name, int64_t index);
+	// bash's `unset 'f[i]'`: the element goes and its index is left unset.
+	[[nodiscard]] bool remove_element(std::string_view name, int64_t index);
 	[[nodiscard]] bool is_array(std::string_view name) const;
 	// The element count, or zero for a name that is not an Array.
 	[[nodiscard]] size_t array_length(std::string_view name) const;
@@ -2997,6 +3005,15 @@ private:
 	// Elements [first, last) of `a`, 0-based, replaced by `with`; a `first` past
 	// the end pads with empty elements first. The one primitive every element
 	// write is, so a same-size replace moves no byte it does not have to.
+	// The gaps (#349). put_index writes the element at a 0-based index,
+	// remove_index takes it away, fill_gaps makes the Array dense with empty
+	// elements. A write that is refused changes nothing.
+	[[nodiscard]] static bool put_index(array_storage& a, int64_t index, std::string_view value);
+	static void remove_index(array_storage& a, int64_t index);
+	[[nodiscard]] static bool fill_gaps(array_storage& a);
+	[[nodiscard]] static index_storage& open_gaps(array_storage& a);
+	[[nodiscard]] bool splice_by_index(std::string_view name, variable* v, int64_t first,
+	                                   std::string_view value);
 	[[nodiscard]] static bool replace_elements(array_storage& a, size_t first, size_t last,
 	                                           std::span<const std::string_view> with);
 	// One alias body (#359): a header that chains it onto the retired list or a

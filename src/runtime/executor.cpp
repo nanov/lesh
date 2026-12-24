@@ -8258,8 +8258,9 @@ bool tree_walking_executor::apply_key_assignment(const tree& t, node_index n, ex
 [[gnu::cold]] bool tree_walking_executor::insert_elements(std::string_view name, int64_t at,
                                                           std::span<const std::string_view> with) {
 	parameter_value now;
-	const int64_t count =
-		_state.lookup_value(name, now) && now.is_array ? static_cast<int64_t>(now.elements.count) : 0;
+	const int64_t count = _state.lookup_value(name, now) && now.is_array
+	                          ? _state.element_index(name, -1) + 1
+	                          : 0;
 	const int64_t end = at < 0 ? count + at + 1 : at;
 	const int64_t after = end > 0 ? end : 0;
 	// `a > b` is an insertion before `a`, which splice writes nothing over.
@@ -8330,6 +8331,11 @@ bool tree_walking_executor::apply_element_assignment(const tree& t, node_index n
 		(void)expansion_failed(ex);
 		return true;
 	}
+	if (list && _state.opts().on(zsh_opt::opt::basharrays)) [[unlikely]] {
+		report("%.*s: cannot assign list to array member",
+		       static_cast<int>(name.size() + subscript.size() + 2), head.data());
+		return false;
+	}
 	if (append && !refuse_element_append(name, list)) [[unlikely]]
 		return false;
 	tl::arena_array<std::string_view> values{_pool, 8};
@@ -8367,7 +8373,11 @@ bool tree_walking_executor::apply_element_assignment(const tree& t, node_index n
 	else
 		ok = _state.set_element(name, first, values[0]);
 	if (!ok) {
-		shell_state::report_readonly({}, name);
+		// bash words a bad subscript with the element: `a[-9]: bad array subscript`.
+		shell_state::report_readonly(
+			{}, _state.opts().on(zsh_opt::opt::basharrays) && !_state.is_readonly(name)
+			        ? head.substr(0, name.size() + subscript.size() + 2)
+			        : name);
 		return false;
 	}
 	if (_state.opts().trace) {

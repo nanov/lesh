@@ -762,14 +762,12 @@ TEST(ShellStateArray, AnElementWriteToAScalarWritesItsCharacters) {
 	EXPECT_EQ(value, "aYZYXc");
 }
 
-TEST(ShellStateArray, UnderBasharraysAScalarRefusesAnElementWrite) {
+TEST(ShellStateArray, UnderBasharraysAnElementWriteMakesAScalarAnArray) {
 	shell_state state;
 	state.install_emulation({emulation::bash, true});
 	ASSERT_TRUE(state.set("s", "abc"));
-	EXPECT_FALSE(state.set_element("s", 1, "X"));
-	std::string_view value;
-	ASSERT_TRUE(state.lookup("s", value));
-	EXPECT_EQ(value, "abc");
+	EXPECT_TRUE(state.set_element("s", 2, "X"));
+	EXPECT_EQ(elements_of(state, "s"), (strings{"abc", "X"}));
 }
 
 TEST(ShellStateArray, SpliceReplacesDeletesInsertsAndPads) {

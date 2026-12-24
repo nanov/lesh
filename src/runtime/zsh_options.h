@@ -366,7 +366,7 @@ inline constexpr int64_t kHighestIndex = INT64_MIN;
 	if (subscript == kHighestIndex)
 		return INT64_MAX;
 	const uint64_t back = uint64_t{0} - static_cast<uint64_t>(subscript);
-	return back != 0 && back <= end ? static_cast<int64_t>(end - back) : -1;
+	return back != 0 && back <= end && back != INT64_MAX ? static_cast<int64_t>(end - back) : -1;
 }
 
 // The word a preset gives the options lesh reads.

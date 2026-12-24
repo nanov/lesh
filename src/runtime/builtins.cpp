@@ -1981,10 +1981,12 @@ builtin_result builtin_unset(shell_state& state, char** argv) {
 					report("unset: %s: %s", argv[i], r.error != nullptr ? r.error : "bad subscript");
 					return {2};
 				}
-				if (!state.clear_element(name, zsh_opt::subscript_index(
-				                                   r.value, state.opts().on(zsh_opt::opt::ksharrays)))) {
+				const int64_t at = zsh_opt::subscript_index(
+					r.value, state.opts().on(zsh_opt::opt::ksharrays));
+				const bool bash = state.opts().on(zsh_opt::opt::basharrays);
+				if (!(bash ? state.remove_element(name, at) : state.clear_element(name, at))) {
 					shell_state::report_readonly("unset", name);
-					status = 2;
+					status = bash ? 1 : 2;
 				}
 				continue;
 			}
@@ -5681,7 +5683,8 @@ constexpr builtin_result kShiftRefused{1, control_flow::normal, 1, failure_kind:
 		const std::string_view name{argv[at]};
 		if (!state.is_array(name) || state.is_hash(name))
 			continue;
-		const size_t have = state.array_length(name);
+		// With gaps (#349) up to the highest index, as the splice fills them.
+		const auto have = static_cast<uint64_t>(state.element_index(name, -1) + 1);
 		if (static_cast<uint64_t>(count) > have) {
 			status = 1;
 			(void)too_many();
