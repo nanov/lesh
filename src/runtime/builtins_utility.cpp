@@ -522,7 +522,18 @@ namespace utility {
 // builtin touches no file at all unless `-a` or `-P` asks for files too; a
 // hashed name is answered from the table; only an unhashed file searches, and
 // it stops at the first match unless `-a`.
+//
+// UNDER ZSH `type` IS `whence -v`, wording and all, and a name that is not
+// found is an answer on standard output. bash's -t and -P, which zsh has not,
+// keep bash's form there.
 builtin_result type(shell_state& state, char** argv) {
+	if (state.like_zsh()) {
+		bool bash_form = false;
+		for (char** at = argv + 1; *at != nullptr && (*at)[0] == '-' && (*at)[1] != '-'; ++at)
+			bash_form |= std::strpbrk(*at, "tP") != nullptr;
+		if (!bash_form)
+			return builtin_whence(state, argv);
+	}
 	const auto parsed = args::parse(kType, argv);
 	if (parsed.err)
 		return {report_option_error("type", parsed.err)};

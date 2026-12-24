@@ -4397,6 +4397,7 @@ constexpr entry kBuiltins[] = {
 	{"float", builtin_typeset}, {"let", builtin_let},
 	{"setopt", builtin_setopt}, {"unsetopt", builtin_unsetopt},
 	{"whence", builtin_whence}, {"which", builtin_whence},
+	{"where", builtin_whence},
 	{"sound", builtin_sound},
 };
 

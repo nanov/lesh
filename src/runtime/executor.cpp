@@ -8476,6 +8476,15 @@ bool tree_walking_executor::search_path_for(std::string_view name, bool standard
                                            char* const* argv) {
 	// No operand at all: nothing to report, and nothing wrong either. dash answers
 	// 0 for a bare `command -v`.
+	// zsh's `command -v` is a form of its `whence`: every operand, its words,
+	// and 1 for a name it can't find.
+	if (_state.like_zsh()) {
+		whence_options o;
+		o.mode = opts.describe == 'V' ? 'v' : 'd';
+		if (opts.standard_path)
+			o.path = standard_path();
+		return whence_names(_state, o, argv + opts.operand).status;
+	}
 	if (argv[opts.operand] == nullptr)
 		return 0;
 	// Only the FIRST operand is described - POSIX gives the option one
@@ -8594,11 +8603,12 @@ bool tree_walking_executor::search_path_for(std::string_view name, bool standard
 	// `exec` decides for itself; the rest - `wait` for the parent's jobs,
 	// `command -v` and `fc` writing fd 1 directly, `autoload` - fork here.
 	// `command -v` misses nothing where no capture is open (#439): its fd 1
-	// is the forked child's.
+	// is the forked child's. zsh's form writes into the capture.
 	if (lazy_layer() && which != executor_builtin::exec && which != executor_builtin::eval &&
 	    which != executor_builtin::dot && which != executor_builtin::functions &&
 	    which != executor_builtin::emulate &&
-	    !(which == executor_builtin::command && _state.captured_output() == nullptr) &&
+	    !(which == executor_builtin::command &&
+	      (_state.captured_output() == nullptr || _state.like_zsh())) &&
 	    fork_out_of_layer(shell_state::unscoped::output))
 		[[unlikely]] {
 		status = 0;
@@ -11715,12 +11725,14 @@ bool tree_walking_executor::builtin_fits_layer(const builtin_lookup& builtin,
 	    name == "local" || name == "typeset" || name == "declare" || name == "integer" ||
 	    name == "float" || name == "cd" || name == "pushd" || name == "popd" || name == "dirs" ||
 	    name == "getopts" || name == "unfunction" || name == "setopt" || name == "unsetopt" ||
-	    name == "whence" || name == "which" || name == "unalias" ||
+	    name == "whence" || name == "which" || name == "where" || name == "unalias" ||
 	    name == "unhash")
 		return true;
 	// Every form of these either lists on fd 1 or makes a change the layer
 	// saves: aliases (global or not), the command table, the mask, the
 	// variables' attributes. A limit set forks inside (note_unscoped).
+	if (name == "type" && _state.like_zsh())
+		return true;
 	if (real_stdout &&
 	    (name == "type" || name == "help" || name == "alias" || name == "hash" ||
 	     name == "umask" || name == "ulimit" || name == "export" || name == "readonly"))

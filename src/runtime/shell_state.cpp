@@ -622,6 +622,10 @@ shell_state::origin shell_state::make_origin(std::string_view file, uint32_t lin
 	return {static_cast<uint32_t>(_origin_files.size()), line};
 }
 
+std::string_view shell_state::function_file(const function_definition& def) const noexcept {
+	return def.owner == nullptr ? std::string_view{} : origin_file(origin{def.owner->file(), 0});
+}
+
 std::string_view shell_state::origin_file(origin where) const noexcept {
 	if (where.file == 0 || where.file > _origin_files.size())
 		return {};
@@ -780,6 +784,10 @@ void shell_state::define_function(std::string_view name, const syntax::tree& t,
 	}
 	function_definition fresh{syntax::owned_subtree::copy(t, body, lines_over(t.source()))};
 	fresh.sticky = static_cast<uint16_t>(sticky);
+	// For `whence -v`; the name is interned, so a file's second function costs
+	// one comparison. A line typed at a prompt or read from stdin has no file.
+	if (like_zsh() && (!_origin_file.empty() || !(_interactive || _reads_stdin)))
+		fresh.owner->set_file(make_origin(zsh_origin_file(), 0).file);
 	_function_listing.fresh = false;
 	const auto [entry, made] = _functions.try_emplace(name, std::move(fresh));
 	if (!made) {

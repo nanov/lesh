@@ -111,6 +111,9 @@ a() { echo a; }; typeset -f a; typeset +f; typeset -f nosuch; echo $?
 alias ll='ls -l'; f() { :; }
 whence ll echo if f; whence -v ll echo if nosuch; whence -w ll echo if f nosuch; whence -c f nosuch; echo $?
 
+--- type is whence -v, where is whence -ca, and command -v takes every name
+f() { :; }; alias ll='ls -l'; alias -g G='| grep'; type f ll G while cd ls; type -w cd; where cd; command -v cd nosuch ll; echo $?; command -V nosuch; echo $?
+
 --- which is whence -c
 f() { echo f; }; alias ll='ls -l'; which f ll echo if
 

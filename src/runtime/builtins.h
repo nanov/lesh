@@ -216,7 +216,7 @@ struct builtin_descriptor {
 // `getopts` is regular and not special: POSIX 2.14 lists it nowhere in the
 // special set, so its failure must not exit a non-interactive shell - `getopts`
 // with too few operands has to report and carry on, the way dash does.
-constexpr std::array<builtin_descriptor, 63> kBuiltinRegistry = {{
+constexpr std::array<builtin_descriptor, 64> kBuiltinRegistry = {{
 	// POSIX XCU 2.14, the special builtins. The list is closed and the membership
 	// matters: a failure in one of these exits a non-interactive shell, and
 	// assignments preceding one persist.
@@ -375,6 +375,8 @@ constexpr std::array<builtin_descriptor, 63> kBuiltinRegistry = {{
 	 "whence [-vcwfpamsS] [-x num] name..."},
 	{"which", builtin_kind::regular, builtin_home::table, builtin_report::name,
 	 "which [-apmsS] [-x num] name..."},
+	{"where", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "where [-pmsS] [-x num] name..."},
 	{"emulate", builtin_kind::regular, builtin_home::executor, builtin_report::name,
 	 "emulate [-lLR] [{zsh|sh|ksh|csh} [-o|+o option]... [-c arg]]"},
 	{"integer", builtin_kind::regular, builtin_home::table, builtin_report::name,
@@ -882,8 +884,18 @@ builtin_result builtin_unhash(shell_state& state, char** argv);
 // `functions -M` and `+M` (#444), math_functions.cpp: `string` is `-s`, `match`
 // `-m`. The status.
 int math_functions(shell_state& state, char** operands, bool remove, bool string, bool match);
-// zsh's `whence` and `which`.
+// zsh's `whence`, `which` and `where`, and its `type`.
 builtin_result builtin_whence(shell_state& state, char** argv);
+struct whence_options {
+	char mode = '\0';        // v, c, w; d for `command -v`; '\0' plain
+	char links = '\0';       // s or S
+	bool bodies = false;     // -f
+	bool path_only = false;  // -p
+	bool all = false;        // -a
+	uint32_t indent_spaces = 0;
+	std::string_view path{};  // searched instead of $PATH, `command -p`'s
+};
+builtin_result whence_names(shell_state& state, const whence_options& options, char* const* names);
 // `name () { ... }` for `name`'s definition, appended; nothing when there is
 // none. The body's list alone, a tab before each line, is `$functions[name]`.
 void write_function_text(tl::string& out, const shell_state& state, std::string_view name);

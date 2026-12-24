@@ -1509,6 +1509,10 @@ public:
 		friend bool operator==(emulation_mode, emulation_mode) = default;
 	};
 	[[nodiscard]] emulation_mode current_emulation() const noexcept { return _emulation; }
+	// The lesh preset or zsh's own: where no option says whose words to use.
+	[[nodiscard]] bool like_zsh() const noexcept {
+		return _emulation.shell == emulation::lesh || _emulation.shell == emulation::zsh;
+	}
 	void install_emulation(emulation_mode mode);
 	// An option by its row (zsh_opt::at): lesh's own field where lesh has one
 	// (`clobber` is `noclobber` turned the other way), its bit of
@@ -1759,6 +1763,9 @@ public:
 		uint16_t sticky = 0;
 		uint16_t flags = 0;
 	};
+	// The file the function was defined in, for `whence -v`; empty for one
+	// typed at a prompt.
+	[[nodiscard]] std::string_view function_file(const function_definition& def) const noexcept;
 	// zsh's per-function flags (`functions -t`, `autoload`), kept beside the
 	// sticky emulation so a call that has neither pays one test for both.
 	enum function_flag : uint16_t {
