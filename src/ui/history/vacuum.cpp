@@ -130,6 +130,9 @@ namespace {
 // The merge (fish `history_lru_cache_t`)
 // ---------------------------------------------------------------------------
 
+// The status of a command that was not found.
+constexpr std::int32_t k_not_found = 127;
+
 // Every record the new blob might hold, keyed on its command bytes.
 //
 // FISH'S LRU, WITH ITS TWO JOBS SEPARATED. fish's `history_lru_cache_t` does
@@ -154,9 +157,23 @@ public:
 	// here does not add a second entry: it promotes the one that is there and
 	// takes the later timestamp.
 	//
-	// `imported` marks a record from another shell's history (#251), so that
-	// `finish` can say how many of those the new blob actually holds.
-	void add(const record& one, bool imported = false) {
+	// THE RUNS ARE ADDED UP (#473), and the three sources overlap, so each says
+	// what is already counted:
+	//
+	//   - `blob`: the count the old file has.
+	//   - `fresh`, a log frame or an item of this session: its runs, unless they
+	//     are no newer than the old file's record of that command. Those are in
+	//     its count: a crash, a busy lock or a sibling's append can leave a merged
+	//     log in place, and the next vacuum reads it again. A run that started
+	//     before the one the file knows and ended after that vacuum is missed;
+	//     nothing is ever counted twice.
+	//   - `imported`, another shell's history (#251): all the runs it knows, on
+	//     every import again, so the larger of the two counts and not their sum.
+	//
+	// "Not found" (127) is not a run (#461). Counts saturate.
+	enum class source : std::uint8_t { blob, fresh, imported };
+
+	void add(const record& one, source from) {
 		// fish skips empty items, and so does the schema - `cmd` is
 		// `(required)`, so a record without one could not be written back.
 		if (one.cmd.empty())
@@ -165,8 +182,10 @@ public:
 		const std::string_view key = as_text(one.cmd);
 		std::uint32_t& slot = slot_for(key);
 		if (slot == 0) {
-			_entries.push_back(entry{one, ++_seq, imported});
+			_entries.push_back(entry{one, ++_seq, from == source::imported});
 			slot = static_cast<std::uint32_t>(_entries.size());
+			_entries.back().what.runs = 0;
+			count(_entries.back(), one, from);
 			if (_entries.size() * 2 > _slots.size())
 				rehash();
 			return;
@@ -178,15 +197,21 @@ public:
 		// a newer source is one the user is still using, whatever clock skew
 		// says about its `when`.
 		stored.seq = ++_seq;
-		if (one.when < stored.what.when)
+		count(stored, one, from);
+		// An imported run of the same second is the same run, or as good: lesh's
+		// record stays.
+		if (one.when < stored.what.when
+		    || (from == source::imported && one.when == stored.what.when))
 			return;
 		// THE WHOLE RECORD AND NOT JUST THE TIMESTAMP, which is where this
 		// departs from fish ("What to do about paths here? Let's just ignore
 		// them"). Keeping the max `when` beside an older run's cwd and exit
 		// code would produce a record that never happened; every field belongs
 		// to one run of the command, and the newest run is the one to keep.
+		const std::uint32_t runs = stored.what.runs;
 		stored.what = one;
-		stored.imported = imported;
+		stored.what.runs = runs;
+		stored.imported = from == source::imported;
 	}
 
 	// The survivors, newest first, with the cap applied. `imported_kept` is how
@@ -227,6 +252,10 @@ public:
 		out.reserve(_entries.size());
 		for (const entry& one : _entries) {
 			out.push_back(one.what);
+			// An item whose frame should have been in the log, and was not, says
+			// zero; it did run.
+			const std::uint32_t runs = std::max(one.what.runs, one.imported_runs);
+			out.back().runs = runs == 0 && one.what.exit_code != k_not_found ? 1 : runs;
 			imported_kept += one.imported ? 1 : 0;
 		}
 		return out;
@@ -234,11 +263,33 @@ public:
 
 private:
 	struct entry {
+		// The newest run, whole; its `runs` are what `count` adds up.
 		record what;
 		std::uint64_t seq = 0;
 		// `what` came from `vacuum_request::imported`.
 		bool imported = false;
+		// The old file has this command, up to `counted_to`.
+		bool in_blob = false;
+		std::uint32_t imported_runs = 0;
+		std::uint64_t counted_to = 0;
 	};
+
+	static void count(entry& into, const record& one, source from) noexcept {
+		switch (from) {
+		case source::blob:
+			into.in_blob = true;
+			into.counted_to = std::max(into.counted_to, one.when);
+			break;
+		case source::fresh:
+			if (one.exit_code == k_not_found || (into.in_blob && one.when <= into.counted_to))
+				return;
+			break;
+		case source::imported:
+			into.imported_runs = std::max(into.imported_runs, one.runs);
+			return;
+		}
+		into.what.runs += std::min(one.runs, UINT32_MAX - into.what.runs);
+	}
 
 	// THE INDEX: open addressing over the entries, each slot an entry's index
 	// plus one (zero is empty), linear probing at no more than half load. The
@@ -518,21 +569,23 @@ vacuum_result vacuum(const vacuum_request& request) {
 		// this a merge by position rather than a sort, which is the point: it
 		// never reorders lesh's history, only places the import inside it.
 		std::size_t next_import = 0;
-		const auto add_lesh = [&](const record& one) {
+		using source = merge_set::source;
+		const auto add_lesh = [&](const record& one, source from) {
 			while (next_import < request.imported.size()
 			       && request.imported[next_import].when <= one.when)
-				merged.add(request.imported[next_import++], true);
-			merged.add(one);
+				merged.add(request.imported[next_import++], source::imported);
+			merged.add(one, from);
 		};
 		for (std::size_t at = old_records.size(); at-- > 0;)
-			add_lesh(old_records[at]);
+			add_lesh(old_records[at], source::blob);
 		out.foreign_frames.clear();
-		(void)for_each(std::span<const std::byte>{log_bytes.data(), log_bytes.size()}, add_lesh,
+		(void)for_each(std::span<const std::byte>{log_bytes.data(), log_bytes.size()},
+		               [&](const record& one) { add_lesh(one, source::fresh); },
 		               &out.foreign_frames);
 		for (const record& one : request.session)
-			add_lesh(one);
+			add_lesh(one, source::fresh);
 		while (next_import < request.imported.size())
-			merged.add(request.imported[next_import++], true);
+			merged.add(request.imported[next_import++], source::imported);
 
 		const tl::vector<record> keeping =
 			merged.finish(request.cap, out.evicted, out.imported_kept);

@@ -333,6 +333,27 @@ TEST(UiHistoryBlob, DurationRoundTripsInBothBuffers) {
 	EXPECT_EQ(blob.records()[1].duration_ms, -1) << "never measured";
 }
 
+TEST(UiHistoryBlob, RunsRoundTripInBothBuffers) {
+	record written = make_record("make", 1'724'000'002ull, "/tmp", 0, 7);
+	written.runs = UINT32_MAX;
+	record_writer writer;
+	const std::span<const std::byte> built = writer.build(written);
+	const std::vector<std::byte> buffer{built.begin(), built.end()};
+	record_reader reader;
+	record read;
+	ASSERT_TRUE(reader.read(buffer, read));
+	EXPECT_EQ(read.runs, UINT32_MAX);
+
+	lesh::testing::temp_path scratch;
+	const std::string path = scratch.file("history.data");
+	const record both[] = {written, make_record("ls")};
+	write_blob(path, both);
+	mapped_blob blob;
+	ASSERT_EQ(blob.open(path), blob_status::ok);
+	EXPECT_EQ(blob.records()[0].runs, UINT32_MAX);
+	EXPECT_EQ(blob.records()[1].runs, 1u);
+}
+
 TEST(UiHistoryBlob, ARecordFromBeforeDurationReadsItAsUnknown) {
 	// The bytes of one log payload as lesh wrote it before ADR-0023 B8 -
 	// `make`, run at 1724000000 from `/src`, exit 2 - produced by the previous
@@ -355,8 +376,9 @@ TEST(UiHistoryBlob, ARecordFromBeforeDurationReadsItAsUnknown) {
 	EXPECT_EQ(read.exit_code, 2);
 	EXPECT_EQ(read.session_id, 0x1122'3344'5566'7788ull);
 	EXPECT_EQ(read.duration_ms, -1);
+	EXPECT_EQ(read.runs, 1u);
 
-	// And a record written today with no duration is those same bytes: an
+	// And a record written today with no duration and one run is those same bytes: an
 	// older lesh reading a newer file loses nothing it could read before.
 	record_writer writer;
 	const record same = make_record("make", 1'724'000'000ull, "/src", 2, 0x1122'3344'5566'7788ull);

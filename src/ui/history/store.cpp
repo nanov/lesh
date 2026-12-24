@@ -320,6 +320,7 @@ struct store::log_tier {
 		std::uint64_t when = 0;
 		std::uint64_t session_id = 0;
 		std::int32_t exit_code = 0;
+		std::uint32_t runs = 1;
 		std::int64_t duration_ms = -1;
 	};
 	tl::vector<row> rows;
@@ -439,6 +440,7 @@ std::optional<tl::string> store::data_directory(std::string_view lesh_histdir) {
 open_report store::open(std::string_view directory) {
 	open_report out;
 	++_layout;   // other files, another order (#378)
+	_rows_in_blob = 0;
 
 	// A SECOND `open` REPLACES THE FIRST, descriptor and all - `$LESH_HISTDIR`
 	// re-targeting does exactly this (#262). A leaked fd per re-target is the
@@ -661,6 +663,7 @@ bool store::read_log_tail() {
 				.when = one.when,
 				.session_id = one.session_id,
 				.exit_code = one.exit_code,
+				.runs = one.runs,
 				.duration_ms = one.duration_ms,
 			});
 			grew = true;
@@ -714,8 +717,11 @@ void store::note_tier1_identity() {
 	// check needs; here two failures mean "there was no `history.data` before
 	// and there is none now", which is a first run and is emphatically not a
 	// change to reload for.
-	if (file_id_of_path(_data_path) != _data_id)
-		_reload_needed = true;
+	if (file_id_of_path(_data_path) == _data_id)
+		return;
+	_reload_needed = true;
+	// A sibling's vacuum: the rows whose frames were in the log are in its file.
+	_rows_in_blob = _first_unwritten < _new_items.size() ? _new_items[_first_unwritten] : _rows.size();
 }
 
 void store::incorporate_external_changes() {
@@ -816,6 +822,8 @@ add_status store::add(std::string_view cmd, std::string_view cwd, bool pending) 
 			// that never happened.
 			merged.cwd = _own_bytes.keep(cwd);
 			merged.pending = pending;
+			// One run more than whatever of the old row is in no frame.
+			merged.runs = back.runs + (back.runs != UINT32_MAX);
 			merged.born = pending ? k_never : next;
 			merged.dead = k_never;
 			_rows[_new_items.back()].dead = next;
@@ -958,7 +966,7 @@ bool store::flush() {
 
 	bool complete = true;
 	while (_first_unwritten < _new_items.size()) {
-		const own_row& one = _rows[_new_items[_first_unwritten]];
+		own_row& one = _rows[_new_items[_first_unwritten]];
 		// A pending item is not ours to write, and neither is anything behind
 		// it: the cursor stops here and picks up at the next `resolve_pending`.
 		if (one.pending)
@@ -979,10 +987,13 @@ bool store::flush() {
 					.when = one.when,
 					.cwd = as_bytes(one.cwd),
 					.exit_code = one.exit_code,
+					.runs = one.runs,
 					.session_id = one.session_id,
 					.duration_ms = one.duration_ms,
 				};
-				if (_appender.append(write_fd, framed) != append_status::ok) {
+				if (_appender.append(write_fd, framed) == append_status::ok) {
+					one.runs = 0;
+				} else {
 					// A full disk, or a frame that will not fit a u32 length.
 					// Counted and stepped over for the reason above; `log.h` is
 					// explicit that a short write must NOT be finished with a
@@ -1085,6 +1096,7 @@ vacuum_result store::vacuum_now(std::span<const record> imported) {
 			.when = one.when,
 			.cwd = as_bytes(one.cwd),
 			.exit_code = one.exit_code,
+			.runs = one.runs,
 			.session_id = one.session_id,
 			.duration_ms = one.duration_ms,
 		});
@@ -1179,6 +1191,9 @@ vacuum_result store::vacuum_now(std::span<const record> imported) {
 		const std::uint32_t id = _new_items[at];
 		own_row& one = _rows[id];
 		const bool below_cursor = at < _first_unwritten;
+		// Counted by the file now, the ones that still wait for the log too.
+		if (!one.pending)
+			one.runs = 0;
 		if (below_cursor && !one.pending && one.mode == persist_mode::disk) {
 			one.archived = next;
 			continue;
@@ -1189,6 +1204,8 @@ vacuum_result store::vacuum_now(std::span<const record> imported) {
 	}
 	_new_items.truncate(kept);
 	_first_unwritten = cursor;
+	// The merge took every resolved item, a dead row's runs with them.
+	_rows_in_blob = _rows.size() - (!_rows.empty() && _rows.back().pending ? 1 : 0);
 	// Rows moving into the archive tier: a rebuild for a kept index (#378),
 	// whatever the remap below does.
 	++_layout;
@@ -1320,6 +1337,7 @@ struct store::walker {
 						.when = one.when,
 						.cwd = as_bytes(one.cwd),
 						.exit_code = one.exit_code,
+						.runs = one.runs,
 						.session_id = one.session_id,
 						.duration_ms = one.duration_ms,
 					};
@@ -1479,6 +1497,7 @@ class store::uses_cursor final : public history_cursor {
 public:
 	uses_cursor(const store& owner, const uses_mark& from, const uses_mark& to, bool same_log)
 		: _owner(owner), _taken(owner, owner._view), _row(from.own), _row_end(to.own),
+		  _in_blob(!from.begun && owner._view.blob != nullptr ? owner._rows_in_blob : 0),
 		  _logged(same_log ? from.logged : 0), _all(!from.begun), _same_log(same_log),
 		  _newer_than(from.when) {}
 
@@ -1493,9 +1512,12 @@ public:
 	bool next_item(item& entry) override {
 		const view& over = _taken.get();
 		while (_row < _row_end) {
-			const own_row& one = _owner._rows[_row++];
+			const std::uint64_t at = _row++;
+			const own_row& one = _owner._rows[at];
 			if (one.mode == persist_mode::ephemeral || one.born > over.generation)
 				continue;
+			if (at < _in_blob && one.mode == persist_mode::disk)
+				continue;  // in the count of a record below
 			entry = {one.cmd, one.cwd, true, one.when, one.exit_code, one.duration_ms};
 			return true;
 		}
@@ -1503,7 +1525,7 @@ public:
 			const log_tier::row& one = over.logged->rows[_logged++];
 			if (!_same_log && !_all && one.when <= _newer_than)
 				continue;
-			entry = {one.cmd, one.cwd, false, one.when, one.exit_code, one.duration_ms};
+			entry = {one.cmd, one.cwd, false, one.when, one.exit_code, one.duration_ms, one.runs};
 			return true;
 		}
 		if (_same_log || over.blob == nullptr)
@@ -1513,9 +1535,10 @@ public:
 			const record one = records[_record++];
 			if (!_all && one.when <= _newer_than)
 				return false;  // newest first: the rest are covered
-			if (one.session_id == _owner._session_id)
+			if (!_all && one.session_id == _owner._session_id)
 				continue;  // a row of ours, counted above
-			entry = {as_text(one.cmd), as_text(one.cwd), false, one.when, one.exit_code, one.duration_ms};
+			entry = {as_text(one.cmd), as_text(one.cwd), false, one.when, one.exit_code,
+			         one.duration_ms, _all ? one.runs : 1};
 			return true;
 		}
 		return false;
@@ -1526,6 +1549,7 @@ private:
 	pinned_view _taken;
 	std::uint64_t _row;
 	std::uint64_t _row_end;
+	std::uint64_t _in_blob;
 	std::uint64_t _logged;
 	std::size_t _record = 0;
 	bool _all;

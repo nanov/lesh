@@ -8,6 +8,7 @@
 //   lesh_history_share_bench --make <dir>               write the 100k data set below and stop
 //   lesh_history_share_bench --load <dir> [iterations]  `open` an EXISTING history, and walk it once
 //   lesh_history_share_bench --append <dir> [count]     `count` commands recorded, on disk and in memory
+//   lesh_history_share_bench --counts <dir> [records]   what the run counts cost (#473): file, open, first completion, vacuum
 //
 // `<dir>` must not exist or be empty: each mode writes a history into it.
 //
@@ -34,6 +35,7 @@
 #include "ui/history/blob.h"
 #include "ui/history/store.h"
 #include "ui/history_search.h"
+#include "ui/usage.h"
 #include "leshper/abi.h"
 #include "leshper/effect.h"
 #include "leshper/event.h"
@@ -450,11 +452,87 @@ int append(const std::string& dir, int count) {
 	return 0;
 }
 
+// COUNTS (#473): a history of `records` different lines, every fifth of them run
+// more than once, and what reading its counts costs where a user would notice:
+// the file's size, `open`, the first completion's slice and all the idle steps
+// after it, and a vacuum.
+int counts(const std::string& dir, std::size_t records) {
+	std::filesystem::create_directories(dir);
+	const std::string data = dir + "/history.data";
+	if (!std::filesystem::exists(data)) {
+		static constexpr const char* kShapes[] = {
+			"git commit -m 'the change number %zu'", "git checkout feature-%zu",
+			"vim src/module/file%zu.cpp", "cd ../thing%zu && ls -la",
+			"grep -rn needle%zu src | head -20 | sort -u", "./tool%zu --verbose --output=x",
+			"curl -sS https://example.com/%zu | jq .data",
+		};
+		std::vector<std::string> lines;
+		std::vector<std::string> places;
+		for (std::size_t at = 0; at < records; ++at) {
+			char line[160];
+			std::snprintf(line, sizeof line, kShapes[at % std::size(kShapes)], at);
+			lines.emplace_back(line);
+			places.push_back("/Users/somebody/projects/thing" + std::to_string(at * 7 % 60));
+		}
+		std::vector<record> all;
+		for (std::size_t at = records; at-- > 0;) {
+			record one{
+				.cmd = {reinterpret_cast<const std::byte*>(lines[at].data()), lines[at].size()},
+				.when = 1'700'000'000 + at * 60,
+				.cwd = {reinterpret_cast<const std::byte*>(places[at].data()), places[at].size()},
+				.runs = at % 5 == 0 ? static_cast<std::uint32_t>(2 + at % 50) : 1,
+				.session_id = at % 97 + 1,
+				.duration_ms = static_cast<std::int64_t>(at % 4000),
+			};
+			all.push_back(one);
+		}
+		blob_writer writer;
+		const std::span<const std::byte> built = writer.build(all);
+		std::ofstream out{data, std::ios::binary};
+		out.write(reinterpret_cast<const char*>(built.data()), static_cast<std::streamsize>(built.size()));
+	}
+	std::printf("%zu records, history.data %.0f bytes\n", records,
+	            static_cast<double>(std::filesystem::file_size(data)));
+	std::vector<double> opened;
+	std::vector<double> first;
+	std::vector<double> whole;
+	for (int round = 0; round < 15; ++round) {
+		auto storage = std::make_unique<store>();
+		storage->set_automatic_vacuum(false);
+		std::int64_t start = now_ns();
+		(void)storage->open(dir);
+		opened.push_back(static_cast<double>(now_ns() - start) / 1000.0);
+		lesh::ui::completion_usage usage;
+		usage.attach(storage.get(), nullptr);
+		start = now_ns();
+		usage.begin("", false, "/tmp", nullptr);
+		first.push_back(static_cast<double>(now_ns() - start) / 1000.0);
+		while (usage.working())
+			usage.step(nullptr);
+		whole.push_back(static_cast<double>(now_ns() - start) / 1000.0);
+	}
+	report("counts: open", opened, "us");
+	report("counts: first completion", first, "us");
+	report("counts: with all the idle steps", whole, "us");
+	std::vector<double> vacuumed;
+	store storage;
+	storage.set_automatic_vacuum(false);
+	(void)storage.open(dir);
+	for (int round = 0; round < 7; ++round) {
+		run_command(storage, "git status");
+		const std::int64_t start = now_ns();
+		(void)storage.vacuum_now();
+		vacuumed.push_back(static_cast<double>(now_ns() - start) / 1000.0);
+	}
+	report("counts: vacuum", vacuumed, "us");
+	return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
 	if (argc < 3) {
-		std::fprintf(stderr, "usage: %s --latency|--drain|--walk|--up|--search|--make|--load|--append <dir> [n]\n", argv[0]);
+		std::fprintf(stderr, "usage: %s --latency|--drain|--walk|--up|--search|--make|--load|--append|--counts <dir> [n]\n", argv[0]);
 		return 2;
 	}
 	const std::string mode = argv[1];
@@ -476,5 +554,7 @@ int main(int argc, char** argv) {
 		return load(dir, n > 0 ? n : 20);
 	if (mode == "--append")
 		return append(dir, n > 0 ? n : 10000);
+	if (mode == "--counts")
+		return counts(dir, n > 0 ? static_cast<std::size_t>(n) : 50000);
 	return 2;
 }

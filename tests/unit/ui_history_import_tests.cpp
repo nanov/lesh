@@ -466,6 +466,7 @@ protected:
 		std::int32_t exit_code = 0;
 		std::string cwd;
 		std::uint64_t session_id = 0;
+		std::uint32_t runs = 0;
 		merged_entry::origin from = merged_entry::origin::session;
 	};
 
@@ -481,6 +482,7 @@ protected:
 			out.exit_code = one.what.exit_code;
 			out.cwd.assign(reinterpret_cast<const char*>(one.what.cwd.data()), one.what.cwd.size());
 			out.session_id = one.what.session_id;
+			out.runs = one.what.runs;
 			out.from = one.from;
 			return false;
 		});
@@ -511,6 +513,7 @@ TEST_F(UiHistoryImport, OneRecordPerCommandCarryingItsNewestRun) {
 	EXPECT_EQ(five.cwd, "/dir/" + std::to_string(245 % 4));
 	EXPECT_EQ(five.session_id, 0xddddeeee00000001u) << "the low 64 bits of atuin's session";
 	EXPECT_EQ(five.from, merged_entry::origin::blob) << "imported commands are others'";
+	EXPECT_EQ(five.runs, 3u);
 }
 
 TEST_F(UiHistoryImport, ASecondRunImportsNothing) {
@@ -532,6 +535,30 @@ TEST_F(UiHistoryImport, ASecondRunImportsNothing) {
 	(void)again.open(_temp.dir());
 	ASSERT_TRUE(import_atuin(again, k_fixtures + "/main.db", report, error)) << error;
 	EXPECT_EQ(report.imported, 0u);
+}
+
+TEST_F(UiHistoryImport, ACommandLeshAlreadyHasTakesTheLargerCountOnce) {
+	// `echo row 5` ran three times in atuin, and later once here.
+	{
+		store before;
+		before.set_automatic_vacuum(false);
+		(void)before.open(_temp.dir());
+		(void)before.add("echo row 5", "/here", false);
+		ASSERT_TRUE(before.save());
+	}
+	for (int again = 0; again < 2; ++again) {
+		store target;
+		target.set_automatic_vacuum(false);
+		(void)target.open(_temp.dir());
+		import_report report;
+		lesh::tl::small_string error;
+		ASSERT_TRUE(import_atuin(target, k_fixtures + "/main.db", report, error)) << error;
+		EXPECT_EQ(report.imported, again == 0 ? 120u : 0u);
+		EXPECT_EQ(report.imported + report.skipped, report.rows);
+		const found five = look_up(target, "echo row 5");
+		EXPECT_EQ(five.runs, 3u);
+		EXPECT_EQ(five.cwd, "/here");
+	}
 }
 
 TEST_F(UiHistoryImport, TheLogsRowsAndDeletionsAreHonoured) {

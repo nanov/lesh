@@ -172,7 +172,8 @@ struct vacuum_request {
 	// rule "unwritten" would silently exclude exactly the items that never
 	// reached the disk - the ones with the most to lose. The superset costs
 	// nothing: the dedup below collapses the overlap with the log, and
-	// `new_items` is bounded by this very cadence at ~25 entries.
+	// `new_items` is bounded by this very cadence at ~25 entries. An item whose
+	// frame reached the log says `runs = 0` (#473): the frame is what counts it.
 	session_records session;
 	// Another shell's history being imported (#251), oldest first by `when`.
 	//
@@ -181,6 +182,7 @@ struct vacuum_request {
 	// recently seen" and the cap would evict lesh's own history to keep it.
 	// Interleaved by `when` into lesh's sources instead, each imported record
 	// ranks where its time puts it, and the cap takes the genuinely oldest.
+	// `runs` is every run the other shell knows of; the larger count is kept.
 	session_records imported;
 	// False when `history.data` must never be written. The vacuum re-derives
 	// this from the file's current bytes as well; this is the early-out, and

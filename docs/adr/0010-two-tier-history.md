@@ -59,6 +59,8 @@ table Record {
   cwd:        [ubyte];             // logical $PWD bytes at add time
   exit_code:  int32;
   session_id: uint64;              // low 64 bits of the session's uuidv7
+  duration_ms: int64 = -1;         // appended by ADR-0023 B8
+  runs:       uint32 = 1;          // appended by #473, see "Vacuum"
 }
 table HistoryFile { records: [Record]; }
 root_type HistoryFile;
@@ -274,6 +276,24 @@ machine proceed.
 `save()` on interactive exit flushes unwritten items to the log and does not
 vacuum. `~History` munmaps and closes everything (ADR-0007: the gate is "count
 zero at exit", not "no long-lived descriptors").
+
+Amended by #473 (owner decision, 2026-12-24): how often a command was run
+survives the dedup. `Record` ends in `runs: uint32 = 1`.
+
+- **A run costs what it did**: its frame in the log. The vacuum folds repeats
+  into one record, as before, and adds their runs up. A command run once stores
+  nothing more; `runs` is 4 bytes in a record that has another value.
+- **No run is added twice.** A log frame counts only when it is newer than the
+  record `history.data` already has for that command, because a crash, a busy
+  lock or a sibling's append can leave merged frames in the log. An item of this
+  session counts only while no file holds it. The price is a missed run when two
+  terminals run the same command line and the one that started first ends after
+  a vacuum has seen the other, or when it repeats in the second of the vacuum.
+- **Status 127 is not a run** (#461). A command that was never found has 0.
+- **An import takes the larger count**, atuin's or lesh's, so importing again
+  adds nothing.
+- **An older lesh** verifies and reads the file as it is. Its vacuum keeps every
+  record and writes it without the field, so the counts start again at 1.
 
 ### Phase 2 (not this feature)
 
