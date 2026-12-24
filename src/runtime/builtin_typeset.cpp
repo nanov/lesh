@@ -218,6 +218,14 @@ uint32_t letter_number(const char*& letter, char**& word) {
 char** parse_options(const shell_state& state, std::string_view who, char** argv,
                      typeset_opts& o, int& status) {
 	char** word = argv + 1;
+	// `export` and bash's `readonly` have fewer letters than typeset.
+	std::string_view letters;
+	if (state.current_emulation().shell == emulation::bash) {
+		if (who == "export" || who == "readonly")
+			letters = "aAfnp";
+	} else if (who == "export") {
+		letters = "aEFhHiLlpRrTtUuZ";
+	}
 	for (; *word != nullptr; ++word) {
 		const char* w = *word;
 		const bool minus = w[0] == '-';
@@ -228,6 +236,16 @@ char** parse_options(const shell_state& state, std::string_view who, char** argv
 			break;
 		}
 		for (const char* letter = w + 1; *letter != '\0'; ++letter) {
+			if (!letters.empty() && letters.find(*letter) == std::string_view::npos &&
+			    (*letter < '0' || *letter > '9')) [[unlikely]] {
+				if (state.like_zsh())
+					complain(state, who, "bad option: %c%c", minus ? '-' : '+', *letter);
+				else
+					std::ignore = report_option_error(
+						who, args::error{args::error_kind::unknown_option, *letter});
+				status = state.like_zsh() ? 1 : 2;
+				return nullptr;
+			}
 			const auto flip = [&](uint8_t bit) {
 				if (minus) {
 					o.on |= bit;
@@ -979,6 +997,39 @@ int declare_tie(shell_state& state, std::string_view who, char** argv, char** fi
 	return true;
 }
 
+// An operand's subscript as it was written: `[2]`, `[1,3]`, a hash's `[key]`.
+[[gnu::cold]] void put_subscript(tl::string& element, const shell_state::declaration_operand& op) {
+	element += '[';
+	if (op.hash_key) {
+		element += op.key.view();
+	} else {
+		element += tl::decimal{op.first};
+		if (op.range) {
+			element += ',';
+			element += tl::decimal{op.last};
+		}
+	}
+	element += ']';
+}
+
+// zsh's error abort; in bash, where an array assignment is refused before the
+// builtin runs, the rest of the line.
+constexpr builtin_result kAborts{1, control_flow::exit_shell, 1, failure_kind::aborts};
+
+// What `name` holds, for a `+=( ... )` to go on from: a scalar is element 0.
+[[gnu::cold, gnu::noinline]] void append_elements(const shell_state& state, std::string_view name,
+                                                  tl::vector<tl::string>& out) {
+	parameter_value now;
+	if (!state.lookup_value(name, now))
+		return;
+	if (!now.is_array) {
+		out.emplace_back(now.scalar);
+		return;
+	}
+	for (uint32_t i = 0; i < now.elements.count; ++i)
+		out.emplace_back(now.elements[i]);
+}
+
 [[gnu::cold, gnu::noinline]] bool live_seconds(shell_state& state, const typeset_opts& o,
                                               std::string_view name) {
 	if (name != "SECONDS" || !state.is_computed(name))
@@ -1024,6 +1075,18 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 	// `name=value` bare and `typeset -r ...` with -p. The -r is taken AFTER the
 	// listing tests below, which ask whether anything else would change.
 	const bool readonly_builtin = who == "readonly";
+	// `export` is `typeset -gx`, and bash's `readonly` a `declare -gr`, once
+	// run_declaration sends them here.
+	const bool export_builtin = who == "export";
+	const bool bash_shell = state.current_emulation().shell == emulation::bash;
+	const bool unexport = export_builtin && bash_shell && o.reference;
+	if (unexport)
+		o.reference = false;
+	if (export_builtin || (readonly_builtin && bash_shell)) {
+		o.global = true;
+		// bash's -p with operands declares them.
+		o.print = o.print && !(bash_shell && *first != nullptr);
+	}
 	// bash's `declare -px`: the letters say which to list, all of them asked.
 	const bool filters = o.print && o.changes() && state.current_emulation().shell == emulation::bash;
 	const auto listed = [&](const shell_state::variable_row& row) {
@@ -1032,7 +1095,7 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 			       (!o.export_on || row.exported) && (!o.array || (row.is_array && !row.is_hash)) &&
 			       (!o.assoc || row.is_hash) &&
 			       (o.on == 0 || (!row.is_reference && (state.attributes(row.name) & o.on) == o.on));
-		return !readonly_builtin || row.readonly;
+		return (!readonly_builtin || row.readonly) && (!export_builtin || row.exported);
 	};
 
 	output_sink out{state.captured_output()};
@@ -1052,8 +1115,10 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 		}
 		return {0};
 	}
-	if (o.tie && !o.print && !o.match && !o.match_names)
+	if (o.tie && !o.print && !o.match && !o.match_names) {
+		o.export_on = o.export_on || export_builtin;
 		return {declare_tie(state, who, argv, first, o)};
+	}
 
 	if (o.reference && !o.print && !any_operand) [[unlikely]] {
 		for (const auto& row : state.variables())
@@ -1066,7 +1131,7 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 	if (o.match || o.match_names || (!any_operand && !o.changes())) {
 		const listing how = o.print         ? listing::declaration
 		                    : o.match_names ? listing::names
-		                    : any_operand || readonly_builtin ? listing::value
+		                    : any_operand || readonly_builtin || export_builtin ? listing::value
 		                                                      : listing::full;
 		const auto rows = state.variables();
 		if (!any_operand) {
@@ -1122,6 +1187,10 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 		o.readonly_on = true;
 		o.readonly_off = false;
 	}
+	if (export_builtin) {
+		o.export_on = !unexport;
+		o.export_off = unexport;
+	}
 
 	// THE DECLARATIONS, one operand at a time and in order.
 	const bool make_local = !o.global && state.scope_level() > 0;
@@ -1136,13 +1205,24 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 		std::string_view name = arg;
 		std::string_view value;
 		bool has_value = op != nullptr;
+		bool append = op != nullptr && op->append;
 		if (op == nullptr) {
 			const size_t eq = arg.find('=');
 			if (eq != std::string_view::npos) {
 				name = arg.substr(0, eq);
 				value = arg.substr(eq + 1);
 				has_value = true;
+				// bash's `declare a+=x`.
+				if (bash_shell && name.ends_with('+')) {
+					name.remove_suffix(1);
+					append = true;
+				}
 			}
+		}
+		if (append && !bash_shell) [[unlikely]] {
+			complain(state, who, "not valid in this context: %.*s+", static_cast<int>(name.size()),
+			         name.data());
+			return kAborts;
 		}
 		if (!is_name(name) && op == nullptr && name.size() > 2 && name.back() == ']')
 			[[unlikely]] {
@@ -1205,22 +1285,18 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 		}
 
 		if (op != nullptr && op->subscripted) {
+			if (o.readonly_on && state.like_zsh()) {
+				tl::string element{name};
+				put_subscript(element, *op);
+				complain(state, who, "%s: can't create readonly array elements", element.c_str());
+				return kAborts;
+			}
 			// zsh: an element can only be written to a binding this call
 			// already has, never made local by its own assignment.
 			if (make_local && !state.is_local(name)) {
 				// Named with its subscript, as zsh names it: `a[2]`, `a[1,3]`.
 				tl::string element{name};
-				element += '[';
-				if (op->hash_key) {
-					element += op->key.view();
-				} else {
-					element += tl::decimal{op->first};
-					if (op->range) {
-						element += ',';
-						element += tl::decimal{op->last};
-					}
-				}
-				element += ']';
+				put_subscript(element, *op);
 				complain(state, who, "%s: can't create local array elements", element.c_str());
 				status = 1;
 				continue;
@@ -1377,7 +1453,9 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 				// sets element i, a plain word the element after the last
 				// one set.
 				tl::vector<tl::string> built;
-				size_t next = 0;
+				if (append && !created)
+					append_elements(state, name, built);
+				size_t next = built.size();
 				bool bad = false;
 				const bool ksh = state.opts().on(zsh_opt::opt::ksharrays);
 				for (size_t i = 0; i + 1 < op->values.size(); i += 2) {
@@ -1408,7 +1486,9 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 				}
 				const tl::vector<std::string_view> with = views_of(built);
 				if (!state.set_array(name, {with.data(), with.size()})) {
-					shell_state::report_readonly(who, name);
+					shell_state::report_readonly(bash_shell ? std::string_view{} : who, name);
+					if (bash_shell)
+						return kAborts;
 					status = 1;
 				}
 				if (o.readonly_on)
@@ -1424,9 +1504,24 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 					continue;
 				}
 				ok = state.set_key(name, "0", op != nullptr ? std::string_view{op->values[0]} : value);
+			} else if (list && append && hash) {
+				ok = true;
+				for (size_t i = 0; ok && i < op->values.size(); i += 2)
+					ok = state.set_key(name, op->values[i],
+					                   i + 1 < op->values.size() ? op->values[i + 1].view()
+					                                             : std::string_view{});
 			} else if (list) {
-				const tl::vector<std::string_view> with = views_of(op->values);
+				tl::vector<tl::string> joined;
+				if (append) {
+					if (!created)
+						append_elements(state, name, joined);
+					for (const tl::string& v : op->values)
+						joined.push_back(v);
+				}
+				const tl::vector<std::string_view> with = views_of(append ? joined : op->values);
 				ok = state.set_array(name, {with.data(), with.size()});
+			} else if (append) {
+				ok = state.append_scalar(name, value);
 			} else if (o.array) {
 				const std::string_view one[] = {op != nullptr ? std::string_view{op->values[0]}
 				                                              : value};
@@ -1435,7 +1530,10 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 				ok = state.set(name, op != nullptr ? std::string_view{op->values[0]} : value);
 			}
 			if (!ok) {
-				shell_state::report_readonly(who, name);
+				const bool aborts = list && (bash_shell || state.like_zsh());
+				shell_state::report_readonly(aborts && bash_shell ? std::string_view{} : who, name);
+				if (aborts)
+					return kAborts;
 				status = 1;
 				continue;
 			}

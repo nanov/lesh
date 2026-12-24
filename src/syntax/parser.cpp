@@ -249,6 +249,7 @@ public:
 		_short_repeat = _zsh_loops && (grammar & alias_source::short_repeat) != 0;
 		_zsh_grammar = (grammar & alias_source::zsh_grammar) != 0;
 		_amp_redirects = (grammar & alias_source::amp_redirects) != 0;
+		_posix_declarations = (grammar & alias_source::posix_declarations_take_lists) != 0;
 		_brace_words = _close_braces && _zsh_grammar;
 		_lexer.allow_word_groups(_word_groups);
 		_ksh_groups = (grammar & alias_source::ksh_groups_in_words) != 0;
@@ -2680,6 +2681,7 @@ private:
 		const uint32_t mark = mark_scratch();
 		bool seen_command_name = false;
 		bool declaring = false;
+		bool elements = true;  // and `name[i]=value` is one of its operands
 
 		while (!ends_command(peek().kind)) {
 			// A reserved word is only a keyword in COMMAND position. `echo done`
@@ -2774,6 +2776,12 @@ private:
 					} else {
 						seen_command_name = true;
 						declaring = declares_arrays(text_of_token(at));
+						if (!declaring && _posix_declarations &&
+						    posix_declaration(text_of_token(at))) [[unlikely]] {
+							declaring = true;
+							// bash's `export a[1]=x` is a word, which names nothing.
+							elements = _zsh_grammar;
+						}
 						// The flip IS the classification: this word names the
 						// command (#103). The expander treats it exactly as
 						// ordinary; the role is for the readers that resolve it -
@@ -2786,13 +2794,16 @@ private:
 					// plain `name=value` stays a word, which the declaration scan
 					// already expands as an assignment.
 					const assignment_head head = classify_head(text_of_token(at));
-					if (head.list_capable && (head.flags & extended_append) == 0 &&
+					// `declare a+=(1)`: bash's, and a refusal of the builtin's in
+					// zsh, not of the grammar.
+					if (head.list_capable &&
+					    ((head.flags & extended_append) == 0 || _posix_declarations) &&
 					    peek().kind == token_kind::lparen &&
 					    (peek().flags & flag_preceded_by_blank) == 0) {
 						_scratch.push(parse_array_list(at, head.flags | extended_operand));
 						continue;
 					}
-					if ((head.flags & extended_subscript) != 0 &&
+					if (elements && (head.flags & extended_subscript) != 0 &&
 					    (head.flags & extended_append) == 0) {
 						_scratch.push(word_node(at, node_kind::extended_assignment,
 						                        static_cast<word_role>(head.flags |
@@ -3369,6 +3380,7 @@ private:
 	// amp_redirects).
 	bool _zsh_grammar = false;
 	bool _amp_redirects = false;
+	bool _posix_declarations = false;
 	bool _process_subs = false;  // `<(...)` and `>(...)` (#400)
 	bool _equals_subs = false;   // zsh's `=(...)`
 	// zsh's `{` and `}` inside words: _close_braces in its grammar. See

@@ -43,7 +43,8 @@ public:
 	}
 	[[nodiscard]] std::uint16_t grammar_options() const noexcept override {
 		return close_brace_ends_command | groups_in_words | zsh_loop_forms | short_loops | short_repeat
-		       | alias_source::zsh_grammar | amp_redirects | process_substitution | equals_substitution;
+		       | alias_source::zsh_grammar | amp_redirects | process_substitution | equals_substitution
+		       | posix_declarations_take_lists;
 	}
 	std::map<std::string, std::string> regular;
 };
@@ -135,7 +136,8 @@ TEST(SyntaxCursor, TheOtherRoles) {
 	            {"for |^|", "for x|^|", "for x in |^|", "for x in a |^|", "for x in a b|^|", "case |^|",
 	             "case $x|^|", "case x in |^|", "case x in\n|^|", "case x in a|^|", "case x in a||^|",
 	             "case x in a) b;; |^|", "case x in a) b;;\n|^|", "f=(|^|", "f=(a |^|", "f=(a b|^|",
-	             "local f=(a|^|", "function |^|", "function f|^|", "select x in |^|", "for x (a |^|"});
+	             "local f=(a|^|", "export f=(a|^|", "readonly -a f=(|^|",
+	             "function |^|", "function f|^|", "select x in |^|", "for x (a |^|"});
 	expect_role(cursor_role::here_doc,
 	            {"cat <<E\n|^|", "cat <<E\nab|^|", "cat <<E\nab cd|^|\nE\nls", "cat <<E\nab\nE|^|"});
 	expect_role(cursor_role::none, {"ls # not|^|", "ls &|^|& b", "((1 +|^| 2))"});

@@ -1623,6 +1623,36 @@ constexpr auto kDeclaration = args::spec<declaration_opts>(
 	args::option{'p', args::field<&declaration_opts::print_only>}
 		.help("write the declarations in a form that can be re-input"));
 
+// Whether `export` or `readonly` is asked for what only `typeset` does: an
+// array operand, an attribute letter, bash's `+=` (#469). zsh and bash make
+// both a typeset, global and with -x or -r. The sh preset asks for none.
+bool wants_typeset(shell_state& state, char** argv) {
+	const emulation shell = state.current_emulation().shell;
+	if (shell == emulation::sh)
+		return false;
+	for (const auto& op : state.declaration_operands())
+		for (size_t i = 1; argv[i] != nullptr; ++i)
+			if (op.text == argv[i])
+				return true;
+	size_t i = 1;
+	for (; argv[i] != nullptr && argv[i][0] == '-' && argv[i][1] != '\0'; ++i) {
+		if (std::string_view{argv[i]} == "--") {
+			++i;
+			break;
+		}
+		if (std::strspn(argv[i] + 1, "p") != std::strlen(argv[i] + 1))
+			return true;
+	}
+	if (shell == emulation::bash)
+		for (; argv[i] != nullptr; ++i) {
+			const std::string_view arg{argv[i]};
+			if (const size_t eq = arg.find('=');
+			    eq != std::string_view::npos && eq != 0 && arg[eq - 1] == '+')
+				return true;
+		}
+	return false;
+}
+
 builtin_result run_declaration(shell_state& state, char** argv, bool make_readonly) {
 	const std::string_view keyword{argv[0]};
 	// zsh's `readonly` is `typeset -r` (owner, 2026-12-18): local in a function,
@@ -1631,7 +1661,14 @@ builtin_result run_declaration(shell_state& state, char** argv, bool make_readon
 	if (make_readonly && !state.opts().on(zsh_opt::opt::posixbuiltins) &&
 	    state.current_emulation().shell != emulation::bash) {
 		builtin_result r = builtin_typeset(state, argv);
-		r.failure = failure_kind::operational;
+		if (r.failure != failure_kind::aborts)
+			r.failure = failure_kind::operational;
+		return r;
+	}
+	if (wants_typeset(state, argv)) {
+		builtin_result r = builtin_typeset(state, argv);
+		if (r.failure != failure_kind::aborts)
+			r.failure = failure_kind::operational;
 		return r;
 	}
 	// `--` ends the options: readonly-p.tst's 'separator preceding operand' is

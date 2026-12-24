@@ -219,9 +219,18 @@ enum extended_assignment_flags : uint32_t {
 	extended_bracket = 1u << 4,
 };
 
+// POSIX's two declaration builtins, whose operands may be array assignments
+// where alias_source::posix_declarations_take_lists says so.
+[[nodiscard, gnu::always_inline]] constexpr bool posix_declaration(std::string_view word) noexcept {
+	switch (word.size()) {
+		case 6: return word == "export";
+		case 8: return word == "readonly";
+		default: return false;
+	}
+}
+
 // Whether a command word, as written, names a declaration builtin whose
-// operands may be array assignments (#285). zsh parses these five as reserved
-// words; lesh reads the literal name, so `v=local; $v f=(a)` is a syntax error.
+// operands may be array assignments (#285). zsh parses these as reserved words; lesh reads the literal name, so `v=local; $v f=(a)` is a syntax error.
 // By length first: every simple command's first word asks.
 [[nodiscard, gnu::always_inline]] constexpr bool declares_arrays(std::string_view word) noexcept {
 	switch (word.size()) {

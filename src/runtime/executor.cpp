@@ -7734,6 +7734,7 @@ bool tree_walking_executor::expand_declaration_operand(
 	shell_state::declaration_operand operand;
 	operand.index = fields.size();
 	operand.list = (self.aux & syntax::extended_list) != 0;
+	operand.append = (self.aux & syntax::extended_append) != 0;
 	size_t eq = name.size();
 	if (eq < head.size() && head[eq] == '[') {
 		const uint32_t close = syntax::subscript_end(head, static_cast<uint32_t>(eq), false);

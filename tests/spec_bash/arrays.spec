@@ -111,3 +111,20 @@ e=(); s=v; n "${!e[@]}"; n "${!e[*]}"; n "${!s[@]}"; n "${!u[@]}"; n ${!u[*]}
 
 --- the indices in a loop
 a=(x y z); for i in "${!a[@]}"; do echo "$i=${a[i]}"; done
+
+--- export and readonly take array assignments, global in a function too (#469)
+f() { export a=(1 "2 3") b=4; readonly c=(5); }; f; declare -p a b c
+export -a d=(1); readonly -A h=([k]=v); export -n a=(6); declare -p d h a
+
+--- += in a declaration
+a=(1); declare a+=(2); export a+=(3); echo "${a[@]}"; f() { local a+=(9); echo "${a[@]}"; }; f
+declare -A h=([a]=1); declare h+=([b]=2); echo ${h[a]}${h[b]}; v='x y'; export s+=$v; export s+=z; echo "$s"
+declare -i n=1; declare n+=2; echo $n
+
+--- a refused list ends the line, a refused value does not
+readonly a=(1) s=1
+readonly a=(2); echo no
+export s=2; echo $?
+
+--- an element is no name for export
+export a[1]=x; echo $?

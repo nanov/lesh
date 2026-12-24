@@ -845,6 +845,7 @@ public:
 		// its own command's operands from any other's.
 		const char* text = nullptr;
 		bool subscripted = false;
+		bool append = false;     // `+=( ... )`
 		bool range = false;      // `[a,b]`
 		bool list = false;       // `=( ... )`
 		int64_t first = 0;
@@ -1697,7 +1698,7 @@ public:
 		if (_emulation.shell != emulation::sh && _emulation.shell != emulation::bash)
 			g |= zsh_grammar;
 		if (_emulation.shell != emulation::sh)
-			g |= amp_redirects | process_substitution;
+			g |= amp_redirects | process_substitution | posix_declarations_take_lists;
 		// zsh's `=(cmd)` (#400): bash has no such thing, and dash neither.
 		if (_emulation.shell != emulation::sh && _emulation.shell != emulation::bash)
 			g |= equals_substitution;

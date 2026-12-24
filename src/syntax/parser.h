@@ -75,6 +75,9 @@ public:
 		// bash's extglob (#469): `@(...)`, `*(...)`, `+(...)`, `?(...)` and
 		// `!(...)` are part of a word. See lexer::allow_ksh_groups.
 		ksh_groups_in_words = 1u << 9,
+		// `export a=(1 2)` and `readonly a=(1 2)`, which zsh and bash take as
+		// they take `typeset a=(1 2)` and dash refuses.
+		posix_declarations_take_lists = 1u << 10,
 	};
 	[[nodiscard]] virtual uint16_t grammar_options() const noexcept { return 0; }
 };

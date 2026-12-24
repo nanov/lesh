@@ -601,6 +601,7 @@ TEST(UiHighlight, TheGrammarOfThePresetDecidesTheColours) {
 		{"repeat 3 echo x", "repeat", "command.unknown", false, false, true},
 		{"cat <(ls)", "<(ls)", "expansion.command", true, true, false},
 		{"cat =(ls)", "=(ls)", "expansion.command", true, false, false},
+		{"export a=(1 2)", "(", "error.syntax", false, false, true},
 	};
 	using lesh::runtime::emulation;
 	for (const emulation preset : {emulation::lesh, emulation::bash, emulation::sh}) {

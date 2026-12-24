@@ -23,7 +23,7 @@ public:
 	uint16_t grammar_options() const noexcept override {
 		return close_brace_ends_command | groups_in_words | zsh_loop_forms | short_loops |
 		       short_repeat | zsh_grammar_bit | amp_redirects | process_substitution |
-		       equals_substitution;
+		       equals_substitution | posix_declarations_take_lists;
 	}
 
 private:

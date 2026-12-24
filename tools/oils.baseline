@@ -95,7 +95,7 @@ pass	zsh-specific	append:37	Append to array to undefined variable
 pass	zsh-specific	append:45	error: s+=(my array)
 pass	bash-specific	append:54	error: myarray+=s
 pass	zsh-specific	append:54	error: myarray+=s
-FAIL	bash-specific	append:68	typeset s+=(my array)
+pass	bash-specific	append:68	typeset s+=(my array)
 pass	zsh-specific	append:87	error: typeset myarray+=s
 pass	zsh-specific	append:105	error: append used like env prefix
 pass	bash-specific	append:115	myarray[1]+=s - Append to element
@@ -104,11 +104,11 @@ pass	zsh-specific	append:125	myarray[-1]+=s - Append to last element
 FAIL	bash-specific	append:134	Try to append list to element
 pass	zsh-specific	append:134	Try to append list to element
 pass	zsh-specific	append:157	Strings have value semantics, not reference semantics
-FAIL	bash-specific	append:164	typeset s+=
-FAIL	bash-specific	append:186	typeset s${dyn}+=
-FAIL	bash-specific	append:210	export readonly +=
-FAIL	bash-specific	append:234	local +=
-FAIL	bash-specific	append:253	assign builtin appending array: declare d+=(d e)
+pass	bash-specific	append:164	typeset s+=
+pass	bash-specific	append:186	typeset s${dyn}+=
+pass	bash-specific	append:210	export readonly +=
+pass	bash-specific	append:234	local +=
+pass	bash-specific	append:253	assign builtin appending array: declare d+=(d e)
 pass	bash-specific	append:301	Type mismatching of lhs+=rhs should not cause a crash
 pass	common	arg-parse:8	true extra
 FAIL	bash-specific	arg-parse:13	shift 1 extra
@@ -1657,9 +1657,9 @@ pass	sh-specific	builtin-umask:462	umask permcopy
 FAIL	sh-specific	builtin-umask:486	umask permcopy running value
 pass	sh-specific	builtin-umask:505	umask sequential actions
 pass	common	builtin-vars:8	Export sets a global variable
-FAIL	bash-specific	builtin-vars:19	Export sets a global variable that persists after export -n
-FAIL	bash-specific	builtin-vars:46	export -n undefined is ignored
-FAIL	bash-specific	builtin-vars:56	export -n foo=bar not allowed
+pass	bash-specific	builtin-vars:19	Export sets a global variable that persists after export -n
+pass	bash-specific	builtin-vars:46	export -n undefined is ignored
+pass	bash-specific	builtin-vars:56	export -n foo=bar not allowed
 pass	common	builtin-vars:78	Export a global variable and unset it
 pass	common	builtin-vars:93	Export existing global variables
 pass	common	builtin-vars:103	Export existing local variable
@@ -3389,7 +3389,7 @@ pass	common	xtrace:331	PS4 with unterminated ${
 pass	common	xtrace:348	PS4 with unterminated $(
 pass	common	xtrace:365	PS4 with runtime error
 pass	common	xtrace:383	Reading $? in PS4
-FAIL	bash-specific	xtrace:401	Regression: xtrace for "declare -a a+=(v)"
+pass	bash-specific	xtrace:401	Regression: xtrace for "declare -a a+=(v)"
 pass	bash-specific	xtrace:418	Regression: xtrace for "a+=(v)"
 pass	zsh-specific	zsh-assoc:11	TODO: SETUP should be shared
 pass	zsh-specific	zsh-assoc:15	retrieve key

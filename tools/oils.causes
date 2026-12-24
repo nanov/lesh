@@ -74,13 +74,7 @@ cause	quoting	-	$"...", $'\c?' and quotes inside ${ }
 # case, pair, cause
 alias:112	bash	listings
 alias:130	bash	listings
-append:68	bash	append-declare
 append:134	bash	append-declare
-append:164	bash	append-declare
-append:186	bash	append-declare
-append:210	bash	append-declare
-append:234	bash	append-declare
-append:253	bash	append-declare
 arg-parse:13	bash	too-many
 arg-parse:28	bash	loop-control
 arith:354	bash	arith-status
@@ -358,9 +352,6 @@ builtin-trap-err:312	bash	trap-bash
 builtin-trap-err:330	bash	trap-bash
 builtin-trap-err:370	bash	trap-bash
 builtin-type-bash:179	bash	listings
-builtin-vars:19	bash	export-n
-builtin-vars:46	bash	export-n
-builtin-vars:56	bash	export-n
 builtin-vars:334	bash	unset-dynamic
 builtin-vars:450	bash	sparse
 builtin-vars:487	bash	sparse
@@ -494,7 +485,6 @@ word-split:668	bash	empty-fields
 word-split:712	bash	empty-fields
 word-split:765	bash	empty-fields
 xtrace:49	bash	nul
-xtrace:401	bash	append-declare
 zsh-assoc:21	bash	assoc-order
 arith:234	sh	fatal-status
 arith:1021	sh	fatal-status

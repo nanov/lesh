@@ -315,3 +315,27 @@ f() { local x=1; setopt typesetsilent; typeset x; unsetopt typesetsilent; typese
 
 --- a float keeps every digit across a change of form, and lists unpadded
 float -E3 f=3.14159; echo $f; float -F f; echo $f; typeset -p f; typeset -FL10 g=-4.91; typeset -p g
+
+--- export and readonly take array assignments, as typeset does (#469)
+export a=(1 "2 3") b=4 c=(); typeset -p a b c; readonly d=(1 2); typeset -p d
+readonly -A h=(k v); typeset -p h; export -U u=(x x y); typeset -p u; x=1 export e=([2]=q [1]=p); echo $e
+
+--- exported, an array is global and a readonly one is local
+f() { export a=(1 2); readonly b=(3); echo $b; }; f; echo $a ${b-none}
+g() { local a=(0); export a=(5); echo $a; }; g; echo $a
+
+--- export path sets PATH
+export path=(/x /y); echo $PATH; f() { export path=(/z $path); }; f; echo $PATH
+
+--- in $( ), through an alias and in a function's body as printed
+echo $(export a=(1 2); echo $a) $(readonly b=(3); echo $b)
+alias ex=export; eval 'ex a=(1 2)'; echo $a; f() { export a=(1 2); }; typeset -f f
+
+--- a quoted or expanded command word takes no list
+for c in '\export' '"readonly"' 'builtin export' '$e'; do e=export; (eval "$c a=(1 2)") 2>/dev/null; echo $?; done
+
+--- what export and readonly refuse
+a=(1)
+(export a+=(2); echo on) 2>/dev/null; echo $?; (readonly a[1]=x; echo on) 2>/dev/null; echo $?
+(export -A h=(k v); echo $?) 2>/dev/null; (readonly a=(2); a=(3); echo on) 2>/dev/null; echo $?
+(readonly a=(2); readonly a=(3); echo on) 2>/dev/null; echo $?

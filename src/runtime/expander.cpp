@@ -7733,7 +7733,13 @@ bool declaration_scan::operand_is_assignment(std::string_view word) const noexce
 	// The word AS WRITTEN, so an `=` that only appears after an expansion does not
 	// count: `a='A=1'; export $a` sets A through field splitting, not through this.
 	const size_t eq = word.find('=');
-	return eq != std::string_view::npos && is_assignable_name(word.substr(0, eq));
+	if (eq == std::string_view::npos)
+		return false;
+	// bash's `export a+=$x` too, which the other presets' builtins refuse.
+	std::string_view name = word.substr(0, eq);
+	if (name.ends_with('+'))
+		name.remove_suffix(1);
+	return is_assignable_name(name);
 }
 
 void declaration_scan::note_expanded_word(std::string_view field) noexcept {
@@ -7743,7 +7749,7 @@ void declaration_scan::note_expanded_word(std::string_view field) noexcept {
 		return;
 	// zsh's and bash's declaration builtins are declaration utilities too (#285):
 	// `local x=$y` assigns `$y` whole.
-	if (field == "export" || field == "readonly" || syntax::declares_arrays(field)) {
+	if (syntax::posix_declaration(field) || syntax::declares_arrays(field)) {
 		_state = state::declaring;
 		return;
 	}

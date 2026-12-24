@@ -2168,3 +2168,6 @@ PATH=/usr/bin:/bin; path=/x; fpath=/f; cdpath=/c; echo "$PATH $path $fpath $cdpa
 --- echo reads dash's escapes and takes -n alone
 { echo -n 'a\tb'; echo -e '|\0101\101\0777\08\e\x41\q\\n\' -; echo 'p\nq\c' r; } | od -c
 x=$(echo 's\0101t\nu\cv' w; echo ' -n' -n); echo "$x"
+
+--- export and readonly take no list (#469)
+(eval 'export a=(1)') 2>/dev/null; echo $?; (eval 'readonly a=(1)') 2>/dev/null; echo $?
