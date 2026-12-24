@@ -643,6 +643,9 @@ git_completion::state& git_completion::state_for(const provider_request& request
 namespace {
 
 constexpr std::string_view kDot = ".";
+constexpr spec::sources kCommits = spec::branch | spec::remote_branch | spec::tag;
+constexpr std::initializer_list<std::string_view> kMoves = {"--soft", "--mixed", "--hard", "--merge",
+                                                            "--keep"};
 // More words than this on the line and the files are the ordinary ones.
 constexpr std::size_t kMostWords = 256;
 
@@ -730,8 +733,6 @@ git_completion::changes git_completion::offer_changes(const provider_request& re
 	state& s = *_state;
 	const spec::command_spec& spec = *s.spec;
 	const tl::small_string command = path_of(spec, at.node);
-	if (_run == nullptr || s.program.empty() || request.current > kMostWords)
-		return changes::not_here;
 	const auto used = [&](std::string_view name) {
 		std::size_t joined = 0;
 		const spec::index found = spec.find_option(at.node, name, joined);
@@ -740,6 +741,15 @@ git_completion::changes git_completion::offer_changes(const provider_request& re
 	const auto any = [&](std::initializer_list<std::string_view> names) {
 		return std::any_of(names.begin(), names.end(), used);
 	};
+	// THESE MOVE THE BRANCH and take a commit, no file. With `--mixed` git still
+	// takes files, and warns against it.
+	if (command == "reset" && any(kMoves)) {
+		if (at.operand == 0 && !at.options_ended)
+			offer_sources(kCommits, request, sink);
+		return changes::offered;
+	}
+	if (_run == nullptr || s.program.empty() || request.current > kMostWords)
+		return changes::not_here;
 
 	bool tree = false;       // changed since it was staged
 	bool index = false;      // staged
@@ -772,6 +782,13 @@ git_completion::changes git_completion::offer_changes(const provider_request& re
 		// Without a `--` git takes the name of a file that is gone for a commit's.
 		gone = at.options_ended;
 		refs = !at.options_ended;
+	} else if (command == "reset") {
+		// NO `.` FIRST: `git reset` alone takes everything back, and the first
+		// word is as often a commit.
+		index = conflicts = true;
+		// Only the first word is looked at, and only without a `--`.
+		gone = at.options_ended || at.operand != 0;
+		refs = !gone;
 	} else if (command == "stash push") {
 		if (used("--all"))
 			return changes::not_here;
@@ -817,6 +834,9 @@ git_completion::changes git_completion::offer_changes(const provider_request& re
 	if (command == "checkout" && before_dashes != 0)
 		return changes::not_here;
 
+	const bool from_head =
+		command == "reset" && before_dashes != 0 && (named[0] == "HEAD" || named[0] == "@");
+
 	const git_changes::verdict said = s.changed.ask(where, request.waits, request.open);
 	if (s.changed.owed() && _owe != nullptr)
 		_owe(_owe_userdata);
@@ -827,16 +847,41 @@ git_completion::changes git_completion::offer_changes(const provider_request& re
 		return changes::offered;
 	}
 
-	if (command == "diff")
-		for (std::size_t i = 0; i < before_dashes; ++i)
-			if (std::none_of(s.changed.changes().begin(), s.changed.changes().end(),
-			                 [&](const git_changes::change& one) {
-				                 return covers(named[i], s.changed.path(one));
-			                 }))
-				return changes::not_here;
+	// Git refuses every file while there is no commit to put it back to.
+	if (s.changed.unborn()
+	    && ((command == "restore" && index) || command == "stash push" || from_head))
+		return changes::offered;
+
+	std::size_t perhaps_commits = command == "diff" ? before_dashes : 0;
+	if (command == "reset" && !from_head)
+		perhaps_commits = std::min<std::size_t>(before_dashes, 1);
+	for (std::size_t i = 0; i < perhaps_commits; ++i)
+		if (std::none_of(s.changed.changes().begin(), s.changed.changes().end(),
+		                 [&](const git_changes::change& one) {
+			                 return covers(named[i], s.changed.path(one));
+		                 }))
+			return changes::not_here;
 
 	bool here = false;
 	tl::small_string label;
+	// Out of the index and still a file, after `git rm --cached`: git lists it a
+	// second time, among those it does not know.
+	tl::name_table<bool> unknown;
+	if (!gone && std::any_of(s.changed.changes().begin(), s.changed.changes().end(),
+	                         [](const git_changes::change& one) { return one.index == 'D'; }))
+		for (const git_changes::change& one : s.changed.changes())
+			if (one.tree == '?')
+				unknown[s.changed.path(one)] = true;
+	const auto still_there = [&](std::string_view path) {
+		for (;;) {
+			if (unknown.find(path) != nullptr)
+				return true;
+			const std::size_t slash = path.rfind('/');
+			if (slash == std::string_view::npos)
+				return false;
+			path = path.substr(0, slash);
+		}
+	};
 	const bool from_dot = starts_with(request.prefix, "./");
 	for (const git_changes::change& one : s.changed.changes()) {
 		char letter = '.';
@@ -850,7 +895,9 @@ git_completion::changes git_completion::offer_changes(const provider_request& re
 			letter = one.tree;
 		else if (index)
 			letter = one.index;
-		if (letter == '.' || (letter == 'D' && !gone))
+		if (letter == '.')
+			continue;
+		if (!gone && (one.tree == 'D' || (letter == 'D' && !still_there(s.changed.path(one)))))
 			continue;
 		if (overwrites && (one.submodule || one.tree == 'A'))
 			continue;
@@ -881,7 +928,7 @@ git_completion::changes git_completion::offer_changes(const provider_request& re
 		sink.put_first(kDot);
 	}
 	if (refs)
-		offer_sources(spec::branch | spec::remote_branch | spec::tag, request, sink);
+		offer_sources(kCommits, request, sink);
 	if (all_files)
 		sink.files();
 	// Letters that begin nothing that changed: the user means another file.
@@ -901,7 +948,12 @@ void git_completion::word_begins(const provider_request& request) {
 	const std::string_view last = request.words[request.current - 1];
 	// `commit ` and `diff ` are mostly followed by Enter or by an option; behind a
 	// `--` stands a file.
-	const bool files = command == "add" || command == "restore";
+	bool files = command == "add" || command == "restore";
+	if (command == "reset")
+		files = std::none_of(request.words.begin() + at, request.words.begin() + request.current,
+		                     [](std::string_view word) {
+			                     return std::find(kMoves.begin(), kMoves.end(), word) != kMoves.end();
+		                     });
 	const bool perhaps = command == "checkout" || command == "diff" || command == "commit"
 	                     || command == "stash" || command == "rm";
 	if (last == "--" ? !files && !perhaps : !files || last.substr(0, 1) == "-")

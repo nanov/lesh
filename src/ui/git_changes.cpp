@@ -97,6 +97,10 @@ void git_changes::put(std::string_view program, lua::run_spec& run) {
 		// A renamed file is one deleted and one new, which is how each path is
 		// added and restored; and finding renames reads the files.
 		say("--no-renames");
+		// Says when there is no commit yet; how far the branch is from another
+		// would be a walk through the commits.
+		say("--branch");
+		say("--no-ahead-behind");
 	}
 	const auto set = [&](std::string_view name, std::string_view value) {
 		run.env.emplace_back(tl::small_string{name}, tl::small_string{value});
@@ -174,10 +178,13 @@ void git_changes::add(std::string_view path, change one) {
 bool git_changes::read(std::string_view output) {
 	_changes.clear();
 	_text.clear();
+	_unborn = false;
 	while (!output.empty()) {
 		std::string_view record = take(output, '\0');
 		const std::string_view what = take(record, ' ');
 		change one;
+		if (what == "#")
+			_unborn |= record == "branch.oid (initial)";
 		if (what == "#" || what == "!")
 			continue;
 		if (what == "?") {

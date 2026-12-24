@@ -73,6 +73,8 @@ public:
 	[[nodiscard]] std::span<const change> changes() const noexcept {
 		return {_changes.data(), _changes.size()};
 	}
+	// There is no commit yet: nothing to restore from.
+	[[nodiscard]] bool unborn() const noexcept { return _unborn; }
 	// From the directory asked about, with no `/` at its end: `a`, `../a`. Empty
 	// for that directory itself, which is new as a whole.
 	[[nodiscard]] std::string_view path(const change& one) const noexcept {
@@ -113,6 +115,7 @@ private:
 	bool _fell_back = false;  // the open list was made without the answer
 	tl::small_string _directory;
 	tl::vector<tl::small_string> _inside;
+	bool _unborn = false;
 	tl::small_string _prefix;  // `src/ui/`, or empty at the top
 	tl::vector<change> _changes;
 	tl::small_string _text;
