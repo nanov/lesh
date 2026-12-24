@@ -76,8 +76,8 @@ bit test and a literal word keeps its fast path.
 
 **Writes.** `f=(...)`, `f+=(...)` and `f+=v` on any name; `f[i]=v`, `f[i]+=v`,
 `f[a,b]=v`, `f[i]=(...)` and `f[a,b]=(...)` on an Array or an unset name. A write
-past the end fills the gap; one at 0 or before the start is refused, where zsh
-prepends. A subscript write to a scalar is refused, since assigning a scalar's
+past the end fills the gap; one at 0 is refused. One before the start goes in
+front, as in zsh (#347; it was refused until then), and bash and sh refuse it. A subscript write to a scalar is refused, since assigning a scalar's
 characters is not built. `unset 'f[i]'` blanks the element and keeps the count,
 as zsh does. An array assignment cannot prefix a command; zsh makes it
 temporary, and lesh refuses with status 2.
