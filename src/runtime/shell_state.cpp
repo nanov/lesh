@@ -986,7 +986,8 @@ void shell_state::show_module_parameter(std::string_view name, char kind, bool o
 			set_numeric_format(name, kind, 0);
 		(void)change_attributes(name, attr_integer, 0, 0);
 	}
-	mark_readonly(name);
+	if (name != "langinfo")
+		mark_readonly(name);
 }
 
 // Built at every read: an option write is far more common than a read of
@@ -2250,7 +2251,8 @@ size_t shell_state::describe_parameter(std::string_view name, char* out,
 		put("hide");
 	if ((shown & hide_value) != 0)
 		put("hideval");
-	if (has_no_value(name) && shown == (hidden | hide_value) && is_readonly(name)) {
+	if (has_no_value(name) && shown == (hidden | hide_value) &&
+	    (is_readonly(name) || name == "langinfo")) {
 		put("special");
 		return n;
 	}
@@ -2259,8 +2261,10 @@ size_t shell_state::describe_parameter(std::string_view name, char* out,
 	if (special_parameter(name) && !(v.is_hash() && computed_hash(name)))
 		put("special");
 	else if (v.is_hash() && computed_hash(name))
-		put(name == "builtins" || name == "parameters" || name == "modules" || name == "sysparams" ? "readonly-hide-hideval-special"
-		                                               : "hide-hideval-special");
+		put(name == "builtins" || name == "parameters" || name == "modules" || name == "sysparams" ||
+		            name == "terminfo"
+		        ? "readonly-hide-hideval-special"
+		        : "hide-hideval-special");
 	return n;
 }
 

@@ -12,10 +12,13 @@
 #include "runtime/diagnostic.h"
 #include "runtime/errno_names.h"
 #include "runtime/shell_state.h"
-
+#include "runtime/terminfo.h"
 #include "substrate/numeric.h"
 
 #include <dirent.h>
+#include <langinfo.h>
+#include <locale.h>
+#include <xlocale.h>
 
 #include <cstdint>
 #include <span>
@@ -200,6 +203,25 @@ constexpr struct { std::string_view name; zsh_hash what; } kHashes[] = {
 	{"galiases", zsh_hash::galiases}, {"saliases", zsh_hash::saliases}, {"builtins", zsh_hash::builtins},
 	{"parameters", zsh_hash::parameters}, {"nameddirs", zsh_hash::nameddirs},
 	{"modules", zsh_hash::modules}, {"sysparams", zsh_hash::sysparams},
+	{"terminfo", zsh_hash::terminfo}, {"langinfo", zsh_hash::langinfo},
+};
+
+// zsh/langinfo's $langinfo.
+constexpr struct { std::string_view name; ::nl_item item; } kLanguageItems[] = {
+	{"CODESET", CODESET}, {"D_T_FMT", D_T_FMT}, {"D_FMT", D_FMT}, {"T_FMT", T_FMT},
+	{"RADIXCHAR", RADIXCHAR}, {"THOUSEP", THOUSEP}, {"YESEXPR", YESEXPR}, {"NOEXPR", NOEXPR},
+	{"CRNCYSTR", CRNCYSTR}, {"ABDAY_1", ABDAY_1}, {"ABDAY_2", ABDAY_2}, {"ABDAY_3", ABDAY_3},
+	{"ABDAY_4", ABDAY_4}, {"ABDAY_5", ABDAY_5}, {"ABDAY_6", ABDAY_6}, {"ABDAY_7", ABDAY_7},
+	{"DAY_1", DAY_1}, {"DAY_2", DAY_2}, {"DAY_3", DAY_3}, {"DAY_4", DAY_4}, {"DAY_5", DAY_5},
+	{"DAY_6", DAY_6}, {"DAY_7", DAY_7}, {"ABMON_1", ABMON_1}, {"ABMON_2", ABMON_2},
+	{"ABMON_3", ABMON_3}, {"ABMON_4", ABMON_4}, {"ABMON_5", ABMON_5}, {"ABMON_6", ABMON_6},
+	{"ABMON_7", ABMON_7}, {"ABMON_8", ABMON_8}, {"ABMON_9", ABMON_9}, {"ABMON_10", ABMON_10},
+	{"ABMON_11", ABMON_11}, {"ABMON_12", ABMON_12}, {"MON_1", MON_1}, {"MON_2", MON_2},
+	{"MON_3", MON_3}, {"MON_4", MON_4}, {"MON_5", MON_5}, {"MON_6", MON_6}, {"MON_7", MON_7},
+	{"MON_8", MON_8}, {"MON_9", MON_9}, {"MON_10", MON_10}, {"MON_11", MON_11}, {"MON_12", MON_12},
+	{"T_FMT_AMPM", T_FMT_AMPM}, {"AM_STR", AM_STR}, {"PM_STR", PM_STR}, {"ERA", ERA},
+	{"ERA_D_FMT", ERA_D_FMT}, {"ERA_D_T_FMT", ERA_D_T_FMT}, {"ERA_T_FMT", ERA_T_FMT},
+	{"ALT_DIGITS", ALT_DIGITS},
 };
 
 // The longest `(t)` text: every attribute at once.
@@ -210,13 +232,40 @@ constexpr size_t kTypeRoom = 160;
 struct shell_state::table_listings {
 	LESH_TL_CLASS_HEAP
 	function_listing of[static_cast<size_t>(zsh_hash::none)];
+	terminal_description terminal;
 };
+
+const terminal_description& shell_state::terminal() const {
+	if (_table_listings == nullptr)
+		_table_listings = new table_listings;
+	terminal_description::place from;
+	(void)lookup("TERM", from.term);
+	(void)lookup("TERMINFO", from.terminfo);
+	(void)lookup("HOME", from.home);
+	(void)lookup("TERMINFO_DIRS", from.directories);
+	_table_listings->terminal.read(from);
+	return _table_listings->terminal;
+}
+
+terminal_capability shell_state::terminal_capability_named(std::string_view name) const {
+	terminal_capability found = terminal().find(name);
+	if (!terminal())
+		return found;
+	std::string_view size;
+	if (name == "lines" ? lookup("LINES", size) : name == "cols" && lookup("COLUMNS", size))
+		if (const numeric_result n = parse_integer(size, numeric_site::module_number);
+		    n.status == numeric_parse::ok && n.value > 0 && n.value <= INT32_MAX)
+			found = {terminal_capability::kind::number, static_cast<int32_t>(n.value), {}};
+	return found;
+}
 
 shell_state::zsh_hash shell_state::computed_hash_named(std::string_view name) const {
 	for (const auto& row : kHashes)
 		if (row.name == name)
 			return computed_parameter_live(name) &&
-			               (row.what != zsh_hash::sysparams || module_parameter_on(name))
+			               (row.what < zsh_hash::sysparams ||
+			                (row.what == zsh_hash::terminfo && _zsh_tables == nullptr) ||
+			                module_parameter_on(name))
 			           ? row.what
 			           : zsh_hash::none;
 	return zsh_hash::none;
@@ -283,6 +332,27 @@ bool shell_state::lookup_table_key(zsh_hash which, std::string_view key,
 			                                                : _process_sub_pid});
 			out = _table_value.view();
 			return true;
+		case zsh_hash::terminfo: {
+			const terminal_capability found = terminal_capability_named(key);
+			if (!found)
+				return false;
+			tl::decimal room{0};
+			_table_value.assign(found.shown(room));
+			out = _table_value.view();
+			return true;
+		}
+		case zsh_hash::langinfo:
+			for (const auto& row : kLanguageItems)
+				if (row.name == key) {
+					::locale_t of = ::newlocale(LC_ALL_MASK, "", nullptr);
+					if (of == nullptr)
+						of = ::newlocale(LC_ALL_MASK, "C", nullptr);
+					_table_value.assign(::nl_langinfo_l(row.item, of));
+					::freelocale(of);
+					out = _table_value.view();
+					return true;
+				}
+			return false;
 		case zsh_hash::functions:
 		case zsh_hash::options:
 		case zsh_hash::none: break;
@@ -427,6 +497,19 @@ const shell_state::function_listing& shell_state::computed_listing(std::string_v
 			for (const std::string_view key : {"pid", "ppid", "procsubstpid"})
 				if (std::string_view value; lookup_table_key(which, key, value))
 					add(key, value);
+			break;
+		case zsh_hash::terminfo:
+			terminal().for_each([&](std::string_view key, terminal_capability one) {
+				if (key == "lines" || key == "cols")
+					one = terminal_capability_named(key);
+				tl::decimal room{0};
+				add(key, one.shown(room));
+			});
+			break;
+		case zsh_hash::langinfo:
+			for (const auto& row : kLanguageItems)
+				if (std::string_view value; lookup_table_key(which, row.name, value))
+					add(row.name, value);
 			break;
 		default: break;
 	}

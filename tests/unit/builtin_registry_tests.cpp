@@ -55,7 +55,7 @@ protected:
 	}
 
 	// Some rows are found only once their zsh module is loaded (#347).
-	void load_modules() { ASSERT_EQ(run("zmodload zsh/datetime zsh/stat zsh/system"), 0); }
+	void load_modules() { ASSERT_EQ(run("zmodload zsh/datetime zsh/stat zsh/system zsh/zselect"), 0); }
 
 	std::string capture(std::string_view src) {
 		const std::string path = scratch.file("registry_capture.txt");

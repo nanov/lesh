@@ -252,7 +252,7 @@ struct builtin_descriptor {
 // `getopts` is regular and not special: POSIX 2.14 lists it nowhere in the
 // special set, so its failure must not exit a non-interactive shell - `getopts`
 // with too few operands has to report and carry on, the way dash does.
-inline constexpr std::array<builtin_descriptor, 86> kBuiltinTable = {{
+inline constexpr std::array<builtin_descriptor, 88> kBuiltinTable = {{
 	// POSIX XCU 2.14, the special builtins. The list is closed and the membership
 	// matters: a failure in one of these exits a non-interactive shell, and
 	// assignments preceding one persist.
@@ -481,6 +481,10 @@ inline constexpr std::array<builtin_descriptor, 86> kBuiltinTable = {{
 	 "sysseek [-u fd] [-w start|end|current] offset"},
 	{"zsystem", builtin_kind::regular, builtin_home::table, builtin_report::name,
 	 "zsystem flock [-er] [-t seconds] [-i seconds] [-f name] file | flock -u fd | supports name"},
+	{"echoti", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "echoti capability [parameter...]"},
+	{"zselect", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "zselect [-rwe] [-t hundredths] [-a array] [-A assoc] [fd...]"},
 	{"private", builtin_kind::regular, builtin_home::table, builtin_report::name,
 	 "private [-AEFHLRUZahilmprtux] [name[=value] ...]"},
 	// zsh's, and bash's with its own letters (-a -n -p -s).
@@ -500,8 +504,8 @@ inline constexpr std::array<builtin_descriptor, 86> kBuiltinTable = {{
 }};
 // The rows only some presets have: zsh's alone, then `enable`, zsh's and
 // bash's, then bash's alone.
-inline constexpr size_t kZshBuiltins = 17;
-inline constexpr size_t kModuleBuiltins = 13;  // the last of them
+inline constexpr size_t kZshBuiltins = 19;
+inline constexpr size_t kModuleBuiltins = 15;  // the last of them
 inline constexpr size_t kBashBuiltins = 5;
 // The table without bash's own rows: what `help`, the completer and a shell in
 // any other preset see.
@@ -1023,6 +1027,8 @@ builtin_result builtin_sysread(shell_state& state, char** argv);
 builtin_result builtin_syswrite(shell_state& state, char** argv);
 builtin_result builtin_sysopen(shell_state& state, char** argv);
 builtin_result builtin_sysseek(shell_state& state, char** argv);
+builtin_result builtin_echoti(shell_state& state, char** argv);
+builtin_result builtin_zselect(shell_state& state, char** argv);
 builtin_result builtin_zsystem(shell_state& state, char** argv);
 // The C library reads $TZ from the process; a script may have set the shell's.
 void use_shell_time_zone(const shell_state& state);

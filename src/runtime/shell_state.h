@@ -100,6 +100,8 @@ namespace write_hooks {
 // Declared in runtime/builtins.h; only POINTED AT here, so shell_state can hold
 // the `bind` seam (#134) without this header depending on the builtin table.
 class binding_console;
+class terminal_description;
+struct terminal_capability;
 // The prompt's, on the same terms (#157). Two consoles, one rule.
 class prompt_console;
 // And the editor's (#186): the line being edited, as `$BUFFER` and friends.
@@ -548,13 +550,20 @@ public:
 	// `$builtins`, `$parameters` (a name's type, as `(t)` says it) and
 	// `$nameddirs`. One key is looked up, never found in a listing of all.
 	enum class zsh_hash : uint8_t {
-		functions, options, commands, aliases, galiases, saliases, builtins, parameters, nameddirs, modules, sysparams, none
+		functions, options, commands, aliases, galiases, saliases, builtins, parameters, nameddirs, modules, sysparams,
+		terminfo, langinfo, none
 	};
 	// One test of length and first letter on every variable read; the names and
 	// the emulation are asked out of line.
 	[[nodiscard]] bool computed_hash(std::string_view name) const {
 		return kZshHashNames.may_have(name) && computed_hash_named(name) != zsh_hash::none;
 	}
+	// The terminfo description of $TERM, for $terminfo and `echoti`: read from
+	// its file at the first question, and again when $TERM names another.
+	[[nodiscard]] const terminal_description& terminal() const;
+	// One of its capabilities. `lines` and `cols` are $LINES and $COLUMNS where
+	// those are set, as curses has them.
+	[[nodiscard]] terminal_capability terminal_capability_named(std::string_view name) const;
 	// `typeset -A name`: `name` becomes an empty hash, whatever it was. A
 	// hash stays as it is. Refused for a readonly or tied name.
 	// `declared` marks a hash this call makes as bash's declared-but-unset

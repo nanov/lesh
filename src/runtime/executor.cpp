@@ -13422,7 +13422,7 @@ bool tree_walking_executor::builtin_fits_layer(const builtin_lookup& builtin,
 	// The zsh modules' own, but those that read, write or open a descriptor.
 	return name == "zmodload" || name == "zstyle" || name == "zparseopts" || name == "zformat" ||
 	       name == "strftime" || name == "zstat" || name == "stat" || name == "syserror" ||
-	       name == "sysseek";
+	       name == "sysseek" || name == "echoti" || name == "zselect";
 }
 
 bool tree_walking_executor::redirections_reach_stdout(const tree& t, node_index command) const {
