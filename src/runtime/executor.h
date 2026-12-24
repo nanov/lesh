@@ -2038,6 +2038,10 @@ private:
 	control_flow _held_flow = control_flow::normal;
 	int _held_level = 0;
 	int _trap_returned = 0;  // the status of the last trap that ended with `return`
+	// What the last `$( )` parsed its body into, kept for the next one: 32 KB
+	// taken and given back each time was 6% of `$(:)`, and more whenever malloc
+	// had no other block of that size.
+	tl::unique<tl::buffer_pool> _body_pool;
 };
 
 } // namespace lesh::runtime

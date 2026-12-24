@@ -12869,6 +12869,37 @@ bool tree_walking_executor::redirections_reach_stdout(const tree& t, node_index 
 	return false;
 }
 
+namespace {
+
+// The pool one `$( )` parses its body into: the one the last left behind, or a
+// new one when that is in use by a `$( )` around this one.
+class body_pool {
+public:
+	explicit body_pool(tl::unique<tl::buffer_pool>& kept)
+		: _kept(kept),
+		  _pool(kept != nullptr ? kept.release() : tl::make<tl::buffer_pool>(BUFFER_POOL_SIZE)),
+		  _start(_pool->at()) {}
+	~body_pool() {
+#ifndef LESH_ENABLE_ASSERTS
+		if (_kept == nullptr) {
+			_pool->reset(_start);
+			_kept.reset(_pool.release());
+		}
+#endif
+		// A checked build frees it, so ASan sees a use after the substitution.
+	}
+	body_pool(const body_pool&) = delete;
+	body_pool& operator=(const body_pool&) = delete;
+	[[nodiscard]] tl::buffer_pool& operator*() const noexcept { return *_pool; }
+
+private:
+	tl::unique<tl::buffer_pool>& _kept;
+	tl::unique<tl::buffer_pool> _pool;
+	[[maybe_unused]] char* _start;
+};
+
+} // namespace
+
 substitution_result tree_walking_executor::capture(std::string_view code,
                                                   tl::arena_array<char>& out) {
 	// PARSED ON THIS SIDE OF THE FORK, and that is the whole of #57.
@@ -12894,7 +12925,8 @@ substitution_result tree_walking_executor::capture(std::string_view code,
 	// of this same body define, and defining them means running them - in the
 	// child. `x=$(alias false=:<newline>false)` is that difference, and yash is
 	// the shell that gets it right.
-	tl::buffer_pool inner_pool{BUFFER_POOL_SIZE};
+	const body_pool parsed_into{_body_pool};
+	tl::buffer_pool& inner_pool = *parsed_into;
 	const shell_state::alias_hold hold{_state};
 	// A body the shell runs itself - spawned, a builtin, a layer - must leave
 	// the caller's $pipestatus as a forked one does (#421).

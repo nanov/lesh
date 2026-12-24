@@ -1768,13 +1768,14 @@ expansion_status expander::read_subscript_side(std::string_view text, subscript_
 				operand, f->exact ? search_text::string : search_text::pattern, false, f->pattern);
 		}
 	}
+	end = unnested(text, ',', true);
 	// bash's comma is arithmetic's: `${a[1,3]}` is `${a[3]}` (#349).
-	end = ksh && _options.on(zsh_opt::opt::basharrays) ? std::string_view::npos
-	                                                   : unnested(text, ',', true);
-	const expansion_status s = evaluate_arithmetic(text.substr(0, end), value);
-	if (end == std::string_view::npos)
+	if (end == std::string_view::npos || _options.on(zsh_opt::opt::basharrays))
 		end = text.size();
-	value = zsh_opt::subscript_index(value, ksh);
+	const expansion_status s = evaluate_arithmetic(text.substr(0, end), value);
+	// Without ksharrays a side is what was written, INT64_MIN included.
+	if (ksh) [[unlikely]]
+		value = zsh_opt::subscript_index(value, true);
 	return s;
 }
 
@@ -1925,7 +1926,9 @@ expansion_status expander::select_subscripts(std::string_view name, std::string_
 	const auto read_side = [&](std::string_view text, uint8_t& slot, int64_t& value,
 	                           size_t& end) -> expansion_status {
 		slot = kPlain;
-		if (text.empty() || text[0] != '(' || _options.on(zsh_opt::opt::basharrays)) [[likely]]
+		if (text.empty() || text[0] != '(') [[likely]]
+			return read_subscript_side(text, nullptr, value, end);
+		if (_options.on(zsh_opt::opt::basharrays))
 			return read_subscript_side(text, nullptr, value, end);
 		if (flagged == kMaxFlagged) {
 			report("%.*s: too many subscripts", static_cast<int>(name.size()), name.data());
@@ -1937,6 +1940,66 @@ expansion_status expander::select_subscripts(std::string_view name, std::string_
 		if (f->present)
 			slot = static_cast<uint8_t>(flagged++);
 		return s;
+	};
+	// The groups of a value that is not an Array without gaps, made ready for
+	// the loop below. True when `out` is the answer already.
+	const auto settle_shape = [this](group* groups, size_t count, std::string_view name,
+	                                 parameter_value& v, selection& out)
+	                              __attribute__((noinline)) -> bool {
+		if (!v.is_array) {
+			// bash's scalar is an Array of one (#349): element 0 is all of it, no
+			// other is set, and nothing counts back from its end.
+			for (size_t k = 0; k < count; ++k) {
+				if (groups[k].kind != group_kind::index)
+					continue;
+				const int64_t at = zsh_opt::index_named(groups[k].a, 0);
+				if (at < 0)
+					report("%.*s: bad array subscript", static_cast<int>(name.size()), name.data());
+				if (at != 0)
+					return true;
+			}
+			out.found = true;
+			out.scalar = v.scalar;
+			return true;
+		}
+		if (v.is_hash())
+			return true;
+		// An Array with gaps (#349): the first group's numbers are indices, and
+		// become the positions of the elements that have them. A group with flags
+		// takes the indices themselves, and only when it is the first: v.shape
+		// says they are still due.
+		out.gapped = true;
+		if (!_options.on(zsh_opt::opt::ksharrays)) {
+			for (size_t k = 0; k < count; ++k) {
+				groups[k].a = zsh_opt::subscript_index(groups[k].a, false);
+				groups[k].b = zsh_opt::subscript_index(groups[k].b, false);
+			}
+		}
+		size_t k = 0;
+		while (k < count && (groups[k].kind == group_kind::all_fields ||
+		                     groups[k].kind == group_kind::all_joined))
+			++k;
+		if (k == count || (groups[k].fa & groups[k].fb) != kPlain)
+			return false;
+		v.shape = array_shape::dense;
+		const array_indices gapped = _params.lookup_indices(name);
+		group& g = groups[k];
+		const int64_t from = zsh_opt::index_named(g.a, gapped.end());
+		if (g.kind == group_kind::range) {
+			const int64_t to = zsh_opt::index_named(g.b, gapped.end());
+			g.a = from < 0 ? 1 : int64_t{gapped.position(from)} + 1;
+			g.b = to < 0 ? 0 : int64_t{gapped.position(to)} + (gapped.has(to) ? 1 : 0);
+			if (g.a > g.b)
+				g.a = 1, g.b = 0;
+		} else if (from >= 0) {
+			g.a = gapped.has(from) ? int64_t{gapped.position(from)} + 1 : int64_t{gapped.count} + 1;
+		}
+		return false;
+	};
+	// Out of line: inlined, its constants are loaded for a group with no range too.
+	const auto clamp_sides = [](int64_t& a, int64_t& b) __attribute__((noinline)) {
+		a = zsh_opt::range_side(a);
+		b = zsh_opt::range_side(b);
 	};
 	size_t count = 0;
 	for (size_t at = 0; at < subscripts.size();) {
@@ -1971,8 +2034,8 @@ expansion_status expander::select_subscripts(std::string_view name, std::string_
 			const expansion_status second = read_side(inner.substr(end + 1), g.fb, g.b, second_end);
 			if (second != expansion_status::ok)
 				return second;
-			g.a = zsh_opt::range_side(g.a);
-			g.b = zsh_opt::range_side(g.b);
+			if (_options.on(zsh_opt::opt::ksharrays))
+				clamp_sides(g.a, g.b);
 		}
 	}
 
@@ -1982,50 +2045,19 @@ expansion_status expander::select_subscripts(std::string_view name, std::string_
 	// Unset, and every subscript of it too - as is a name one of the
 	// subscripts made a hash, which only the next expansion reads as one.
 	parameter_value v;
-	if (given != nullptr)
-		v = *given;
-	else if (!_params.lookup_value(name, v))
-		return expansion_status::ok;
-	if (!v.is_array && _options.on(zsh_opt::opt::basharrays) && given == nullptr) [[unlikely]] {
-		// bash's scalar is an Array of one (#349): element 0 is all of it, no
-		// other is set, and nothing counts back from its end.
-		for (size_t k = 0; k < count; ++k) {
-			if (groups[k].kind != group_kind::index)
-				continue;
-			const int64_t at = zsh_opt::index_named(groups[k].a, 0);
-			if (at < 0)
-				report("%.*s: bad array subscript", static_cast<int>(name.size()), name.data());
-			if (at != 0)
-				return expansion_status::ok;
-		}
-		out.found = true;
-		out.scalar = v.scalar;
-		return expansion_status::ok;
-	}
-	array_indices gapped;
-	if (v.shape != array_shape::dense) [[unlikely]] {
-		if (v.is_hash())
+	if (given != nullptr) {
+		v = *given;  // a hash's keys or values, which have no gaps
+	} else {
+		if (!_params.lookup_value(name, v))
 			return expansion_status::ok;
-		// An Array with gaps (#349): the first group's numbers are indices, and
-		// become the positions of the elements that have them.
-		gapped = _params.lookup_indices(name);
-		size_t k = 0;
-		while (k < count && (groups[k].kind == group_kind::all_fields ||
-		                     groups[k].kind == group_kind::all_joined))
-			++k;
-		if (k < count && (groups[k].fa & groups[k].fb) == kPlain) {
-			group& g = groups[k];
-			const int64_t from = zsh_opt::index_named(g.a, gapped.end());
-			if (g.kind == group_kind::range) {
-				const int64_t to = zsh_opt::index_named(g.b, gapped.end());
-				g.a = from < 0 ? 1 : int64_t{gapped.position(from)} + 1;
-				g.b = to < 0 ? 0 : int64_t{gapped.position(to)} + (gapped.has(to) ? 1 : 0);
-				if (g.a > g.b)
-					g.a = 1, g.b = 0;
-			} else if (from >= 0) {
-				g.a = gapped.has(from) ? int64_t{gapped.position(from)} + 1 : int64_t{gapped.count} + 1;
-			}
-			gapped = {};
+		// Out of line, so an Array without gaps pays for one test.
+		if (v.is_array) [[likely]] {
+			if (v.shape != array_shape::dense) [[unlikely]]
+				if (settle_shape(groups, count, name, v, out))
+					return expansion_status::ok;
+		} else if (_options.on(zsh_opt::opt::basharrays)) [[unlikely]] {
+			if (settle_shape(groups, count, name, v, out))
+				return expansion_status::ok;
 		}
 	}
 	std::string_view value = v.scalar;
@@ -2049,8 +2081,10 @@ expansion_status expander::select_subscripts(std::string_view name, std::string_
 			apply_flagged_group(g.fa == kPlain ? nullptr : &flags[g.fa],
 			                    g.fb == kPlain ? nullptr : &flags[g.fb],
 			                    g.kind == group_kind::range, g.a, g.b, elements, now, value,
-			                    first, last, gapped);
-			gapped = {};
+			                    first, last,
+			                    v.shape == array_shape::gapped ? _params.lookup_indices(name)
+			                                                   : array_indices{});
+			v.shape = array_shape::dense;
 			continue;
 		}
 		if (now == state::list) {
@@ -2124,7 +2158,6 @@ expansion_status expander::select_subscripts(std::string_view name, std::string_
 		return expansion_status::ok;
 	}
 	out.is_array = true;
-	out.gapped = v.shape == array_shape::gapped;
 	out.elements = elements;
 	out.first = first;
 	out.last = last;
@@ -2474,8 +2507,8 @@ expander::array_step expander::expand_array_parameter(
 			step.handled = step.no_content = true;
 			return step;
 		}
-		if (op == param_op::length && subscripts.data() == name.data() + name.size() &&
-		    _options.on(zsh_opt::opt::basharrays)) [[unlikely]] {
+		if (op == param_op::length && _options.on(zsh_opt::opt::basharrays) &&
+		    subscripts.data() == name.data() + name.size()) [[unlikely]] {
 			// bash: `${#s[@]}` is 1 for a scalar, and an element an Array does
 			// not have has length 0 under `set -u` too.
 			const bool whole = subscripts == "[@]" || subscripts == "[*]";
