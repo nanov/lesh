@@ -663,8 +663,11 @@ private:
 	void run_zshexit(int status);
 	// `autoload` (#347).
 	int run_autoload(char** argv);
-	// `autoload +X`: `name`'s definition read from `file` and installed.
-	int load_function(std::string_view name, const tl::string& file, bool ksh_style = false);
+	// `autoload +X`: `name`'s definition read from `file` and installed, or when
+	// `file` is empty from the functions lesh brings (own_functions.h). -1 when
+	// there is neither.
+	int load_function(std::string_view name, const tl::string& file, bool ksh_style,
+	                  bool no_aliases);
 	// The file `name` loads from (`dir`, then $fpath when `fpath_too` or no
 	// `dir`), or empty; and the directory an autoload stub was given.
 	tl::string find_function_file(std::string_view name, std::string_view dir, bool fpath_too);
@@ -1973,6 +1976,8 @@ private:
 	// substitutions. A command substitution is a fork that inherits the count,
 	// so recursion through `$(eval ...)` stops too rather than forking on.
 	int _source_depth = 0;
+	// What the next run_source parses with instead of the shell's aliases.
+	const syntax::alias_source* _next_aliases = nullptr;
 	// The status an ABANDONED line leaves, while that unwind is in flight. See
 	// abandon_line.
 	std::optional<int> _abandoned_with;
