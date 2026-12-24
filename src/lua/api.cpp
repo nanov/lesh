@@ -25,6 +25,7 @@
 #include "lua/reactors.h"
 #include "lua/reload.h"
 #include "lua/runtime.h"
+#include "lua/spec_compile.h"
 #include "runtime/abi.h"
 #include "runtime/shell_state.h"
 
@@ -615,6 +616,19 @@ int32_t key_name_verb(lesh_registry*, size_t index, char* out, size_t capacity, 
 
 int api_key_name(lua_State* L) { return nth_name(L, "key_name", &key_name_verb, false); }
 int api_action_name(lua_State* L) { return nth_name(L, "action_name", &lesh_action_name, true); }
+int32_t source_name_verb(lesh_registry*, size_t index, char* out, size_t capacity, size_t* length) {
+	const std::string_view name = source_name(index);
+	*length = name.size();
+	if (name.empty())
+		return LESH_ERR_NOTFOUND;
+	if (name.size() > capacity)
+		return LESH_ERR_TOOSMALL;
+	std::memcpy(out, name.data(), name.size());
+	return LESH_OK;
+}
+int api_complete_source_name(lua_State* L) {
+	return nth_name(L, "complete_source_name", &source_name_verb, false);
+}
 int api_keymap_name(lua_State* L) { return nth_name(L, "keymap_name", &lesh_keymap_name, true); }
 
 using id_of = int32_t (*)(lesh_registry*, const char*, size_t, uint32_t*);
@@ -2276,6 +2290,14 @@ int api_prompt_module_register(lua_State* L) {
 	return 1;
 }
 
+// `prompt_module_name(index) -> string`: the modules there are, in no order.
+int api_prompt_module_name(lua_State* L) {
+	const prompt_abi* const verbs = callbacks_of(L).prompt();
+	if (verbs == nullptr || verbs->module_name == nullptr)
+		return push_failure(L, LESH_ERR_NOTFOUND);
+	return nth_name(L, "prompt_module_name", verbs->module_name, true);
+}
+
 // `style_parse(spec) -> fg, bg, attrs` or `nil, "inval"`.
 int api_style_parse(lua_State* L) {
 	size_t n = 0;
@@ -2722,9 +2744,11 @@ constexpr luaL_Reg kVerbs[] = {
 	{"builtin_register", api_builtin_register},
 	{"builtin_spec", api_builtin_spec},
 	{"complete_provider", api_complete_provider},
+	{"complete_source_name", api_complete_source_name},
 	{"handle_close", api_handle_close},
 	{"handle_alive", api_handle_alive},
 	{"prompt_module_register", api_prompt_module_register},
+	{"prompt_module_name", api_prompt_module_name},
 	{"prompt_set", api_prompt_set},
 	{"style_parse", api_style_parse},
 	{"key_lookup", api_key_lookup},

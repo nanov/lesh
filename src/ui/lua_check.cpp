@@ -93,6 +93,8 @@ int lua_check_console::check(std::string_view file, tl::small_string& out) {
 	const bool ok = lua.run_file(path, name);
 	if (ok && lua.lazy_modules() != nullptr)
 		lua.lazy_modules()->load_all();
+	if (ok)
+		lua.check_prompt_modules();
 
 	out += name + ": " + counts.summary() + "\n";
 	for (const auto& warning : counts.warnings)

@@ -1077,6 +1077,8 @@ public:
 	// Sorted, because the table keeps name order and a caller listing modules wants
 	// an order that does not depend on registration history.
 	void module_names(tl::vector<tl::small_string>& out) const;
+	// The `index`th of them, in no order; empty past the last.
+	[[nodiscard]] std::string_view module_name(std::size_t index) const noexcept;
 
 	// --- Configuration ---
 

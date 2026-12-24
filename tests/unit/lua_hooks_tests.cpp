@@ -33,7 +33,7 @@ namespace prompt = lesh::ui::prompt;
 constexpr lesh::lua::prompt_abi kVerbs{
 	&lesh_prompt_module_register, &lesh_prompt_write, &lesh_prompt_arg, &lesh_prompt_last_status,
 	&lesh_prompt_set_surfaces, &lesh_prompt_save_surface, &lesh_prompt_save_module, &lesh_prompt_restore,
-	&lesh_prompt_discard,
+	&lesh_prompt_discard, &lesh_prompt_module_name,
 };
 
 prompt::state facts_at(std::string_view pwd) {
@@ -466,6 +466,41 @@ TEST_F(LuaPrompt, ABadSegmentRaisesAndNothingApplies) {
 	EXPECT_NE(lua.last_error().find("t:2"), std::string::npos) << lua.last_error();
 	EXPECT_EQ(render(), "before");
 	EXPECT_EQ(continuation(), "cont");
+}
+
+// #449: a wrong name says what was meant, where it is known to be wrong.
+TEST_F(LuaPrompt, AWrongModuleNameSaysWhatWasMeant) {
+	const struct {
+		const char* code;
+		const char* message;
+	} cases[] = {
+		{"local P = lesh.prompt\nP.set(P(P.word(), P.wrod()))",
+		 "t:2: lesh.prompt.set: main: unknown module 'wrod' (did you mean 'word'?)"},
+		{"\nlesh.prompt.set(nil, '{wrod}')", "unknown module 'wrod' at byte 1 (did you mean 'word'?)"},
+		{"local P = lesh.prompt\nP.set(P(P.txt()))", "unknown module 'txt' (did you mean 'text'?)"},
+		{"local P = lesh.prompt\nP.set(P(P.nothing_like_it()))", "unknown module 'nothing_like_it'"},
+		// No module is ever called so.
+		{"\nlocal x = lesh.prompt.Word", "t:2: lesh.prompt: unknown module 'Word' (did you mean 'word'?)"},
+	};
+	for (const auto& c : cases) {
+		ASSERT_TRUE(run("lesh.prompt.module('word', function() return 'w' end)")) << lua.last_error();
+		EXPECT_FALSE(run(c.code)) << c.code;
+		EXPECT_NE(lua.last_error().find(c.message), std::string::npos) << c.code << ": " << lua.last_error();
+	}
+}
+
+// The name is looked up by the `set` that shows it, so what registers it may
+// stand below, in a file loaded later or in a callback.
+TEST_F(LuaPrompt, AModuleMayBeNamedBeforeItIsRegistered) {
+	ASSERT_TRUE(run("local P = lesh.prompt\n"
+	                "local make = P.later\n"
+	                "local leaf = make()\n"
+	                "local show = function() P.set(P(leaf, make(nil, { prefix = '<' }))) end\n"
+	                "assert(not pcall(show))\n"
+	                "P.module('later', function() return 'l' end)\n"
+	                "P.set(P(leaf, make(nil, { prefix = '<' })))"))
+		<< lua.last_error();
+	EXPECT_EQ(render(), "l<l");
 }
 
 TEST_F(LuaPrompt, AnOmittedContinuationIsLeftAlone) {

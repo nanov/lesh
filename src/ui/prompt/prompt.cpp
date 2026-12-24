@@ -399,6 +399,15 @@ bool engine::module_exists(std::string_view name) const {
 	return _modules.find(name) != nullptr;
 }
 
+std::string_view engine::module_name(std::size_t index) const noexcept {
+	for (const auto& [name, which] : _modules) {
+		(void)which;
+		if (index-- == 0)
+			return name;
+	}
+	return {};
+}
+
 void engine::module_names(tl::vector<tl::small_string>& out) const {
 	out.clear();
 	out.reserve(_modules.size());
@@ -1160,6 +1169,15 @@ std::int32_t lesh_prompt_module_exists(lesh_registry* registry, const char* name
 		return LESH_ERR_INVAL;
 	*out = which->module_exists(std::string_view{name}) ? 1 : 0;
 	return LESH_OK;
+}
+
+std::int32_t lesh_prompt_module_name(lesh_registry* registry, std::size_t index, char* out,
+                                     std::size_t capacity, std::size_t* length_out) {
+	if (registry == nullptr)
+		return LESH_ERR_INVAL;
+	const engine* const which = engine_of(registry);
+	const std::string_view name = which == nullptr ? std::string_view{} : which->module_name(index);
+	return name.empty() ? LESH_ERR_NOTFOUND : copy_out(name, out, capacity, length_out);
 }
 
 std::int32_t lesh_prompt_write(lesh_prompt_context* context, const char* bytes,

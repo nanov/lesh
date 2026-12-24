@@ -232,6 +232,16 @@ void runtime::set_check(check_counts* counts) noexcept {
 		_bindings->set_check(counts);
 }
 
+void runtime::check_prompt_modules() noexcept {
+	if (_L == nullptr || _check == nullptr)
+		return;
+	const int top = lua_gettop(_L);
+	lua_getfield(_L, LUA_REGISTRYINDEX, "lesh.unregistered_modules");
+	if (lua_isfunction(_L, -1))
+		(void)protected_call(_L, 0, 0);
+	lua_settop(_L, top);
+}
+
 void runtime::attach_terminal(terminal_settings* settings) noexcept {
 	_terminal = settings;
 	if (_bindings != nullptr)

@@ -168,6 +168,9 @@ public:
 	// config does and the ones that reach outside the process are stubbed.
 	// Attached before or after the state exists; must outlive the runs.
 	void set_check(check_counts* counts) noexcept;
+	// The last of a check: a warning for each prompt module the config names and
+	// nothing registered (#449).
+	void check_prompt_modules() noexcept;
 
 	// The state, created on first use (null if it cannot be).
 	[[nodiscard]] lua_State* lua() { return state(); }

@@ -9,13 +9,14 @@
 --
 -- Loaded once per state, the first time a script touches one of the five.
 -- `...` is the `lesh.api` table, `lesh.var`'s and `lesh.env`'s `__index` in C
--- (#446), and `debug.getinfo` as the state was created with it.
+-- (#446), `debug.getinfo` as the state was created with it, and whether this is a
+-- check (`leshper lua check`).
 --
 -- The checks below run in Lua even though `api` checks types too: here an
 -- error can name the user's own line, which a C function called from this
 -- file cannot.
 
-local api, var_index, env_index, getinfo = ...
+local api, var_index, env_index, getinfo, checking = ...
 
 local type, next, error, tostring, setmetatable = type, next, error, tostring, setmetatable
 local find, byte, sort, min = string.find, string.byte, table.sort, math.min
@@ -472,9 +473,6 @@ local complete = setmetatable({}, {
 		return value
 	end,
 	__newindex = function(_, name, value)
-		if value == nil and name == "notify" then
-			value = false
-		end
 		if value == nil then
 			local _, unknown = api.complete_get(type(name) == "string" and name or "")
 			complete_error(name, name == "popup" and "type" or unknown or "type", nil, 2)
@@ -651,9 +649,6 @@ local alias = setmetatable({}, {
 		return (api.alias_get(name))
 	end,
 	__newindex = function(_, name, value)
-		if value == nil and name == "notify" then
-			value = false
-		end
 		if value == nil then
 			value = false
 		end
@@ -1326,21 +1321,26 @@ local theme = {
 
 local color, ui
 do
-local function color_op(op, two)
-	local who = "lesh.color." .. op
-	return function(a, b, c)
-		local out, bad
-		if two then
-			out, bad = api.color_op(op == "alpha_over" and "alpha" or op, a, b, c)
-		else
-			out, bad = api.color_op(op, a, b)
-		end
-		if out == nil then
-			local last = two and 3 or 2
-			error(who .. ": argument " .. bad .. ": expected "
-				.. (bad == last and (op == "elevate" and "a number from -1 to 1" or "a number from 0 to 1")
-					or "a colour '#rrggbb'"), 2)
-		end
+-- `last` is the number's place among the arguments.
+local function color_answer(op, last, out, bad)
+	if out == nil then
+		error("lesh.color." .. op .. ": argument " .. bad .. ": expected "
+			.. (bad == last and (op == "elevate" and "a number from -1 to 1" or "a number from 0 to 1")
+				or "a colour '#rrggbb'"), 3)
+	end
+	return out
+end
+
+local function color_op(op)
+	return function(a, t)
+		local out = color_answer(op, 2, api.color_op(op, a, t))
+		return out   -- no tail call: an error counts frames
+	end
+end
+
+local function color_pair_op(op, verb)
+	return function(a, b, t)
+		local out = color_answer(op, 3, api.color_op(verb, a, b, t))
 		return out
 	end
 end
@@ -1351,8 +1351,8 @@ color = {
 	elevate = color_op("elevate"),
 	saturate = color_op("saturate"),
 	desaturate = color_op("desaturate"),
-	mix = color_op("mix", true),
-	alpha_over = color_op("alpha_over", true),
+	mix = color_pair_op("mix", "mix"),
+	alpha_over = color_pair_op("alpha_over", "alpha"),
 	-- A role as the theme resolves it now: { fg, bg, attrs }, each colour
 	-- "#rrggbb" when its RGB is known, a palette number when only the slot
 	-- is, nil for the terminal's own.
@@ -1893,14 +1893,6 @@ end
 
 local provider_fields = { options = true, commands = true, args = true, positional = true }
 local provider_field_names = sorted_keys(provider_fields)
--- The source names a value may be (spec_compile.cpp's kSourceWords).
-local provider_sources = {}
-for word in string.gmatch("file files dir dirs directory directories command commands signal "
-	.. "job variable alias function shell_option host branch local_branch remote_branch remote "
-	.. "tag widget keymap", "%S+") do
-	provider_sources[word] = true
-end
-local provider_source_names = sorted_keys(provider_sources)
 
 local function check_spec(name, spec)
 	local function fail(what)
@@ -1920,8 +1912,14 @@ local function check_spec(name, spec)
 	end
 	local args = spec.args
 	if type(args) == "string" then
-		if not provider_sources[args] then
-			fail("args: '" .. args .. "' is not a source" .. hint(closest(args, provider_source_names)))
+		local i, source = 0, nil
+		repeat
+			source = api.complete_source_name(i)
+			i = i + 1
+		until source == nil or source == args
+		if source == nil then
+			fail("args: '" .. args .. "' is not a source"
+				.. hint(closest(args, names_from(api.complete_source_name))))
 		end
 	elseif args ~= nil and type(args) ~= "table" and type(args) ~= "function" then
 		fail("args must be a list, a source name, a function or { type, choices, placeholder }, not "
@@ -2552,9 +2550,6 @@ local function panel_config(panel, map, level)
 		end
 		return
 	end
-	if why == "panel" then
-		error(where .. ": no such panel", level + 1)
-	end
 	local entry = list[bad]
 	if why == "action" then
 		error(where .. ": actions: no action '" .. tostring(entry[1]) .. "' opens this panel", level + 1)
@@ -2581,8 +2576,10 @@ local panels = setmetatable({
 	end,
 }, {
 	__index = function(_, panel)
-		if type(panel) ~= "string" then
-			return nil
+		if panel ~= "history" and panel ~= "directories" then
+			panel = tostring(panel)
+			error("lesh.panels: unknown panel '" .. panel .. "'"
+				.. hint(closest(panel, { "history", "directories", "get" })), 2)
 		end
 		return function(map)
 			return panel_config(panel, map, 1)   -- a tail call: no frame of its own
@@ -2620,7 +2617,7 @@ local panels = setmetatable({
 -- else. (3) One owner coroutine, only while records are unconsumed: building
 -- from another coroutine raises until the owner's next set.
 
-local prompt, prompt_methods
+local prompt, prompt_methods, unregistered_modules
 do
 local running = coroutine.running
 local FIELD, CODE = 0x1000000, 0x40000000000            -- 2^24, 2^42
@@ -2892,6 +2889,44 @@ local prompt_constructors = {
 	end,
 }
 
+-- The name in `why` a module may have been meant by, for a refused `set`. A
+-- template has no constructors: only the engine's names stand in one.
+local function meant(why, template)
+	local name = string.match(why, "unknown module '([^']*)'")
+	if name == nil then
+		return ""
+	end
+	local names = names_from(api.prompt_module_name)
+	if not template then
+		for _, own in ipairs({ "text", "group", "space" }) do
+			names[#names + 1] = own
+		end
+	end
+	return hint(closest(name, names))
+end
+
+-- A NAME THAT IS NO MODULE YET MAY BECOME ONE: `P.weather` can stand above the
+-- `P.module("weather", ...)` that makes it, or above the plugin that does, and
+-- the name is looked up by the `set` that shows it. That is where a wrong one
+-- raises. `leshper lua check` also names those that no `set` came to: `uses` is
+-- each name's first use, kept for a check only.
+local uses = checking and {} or nil
+unregistered_modules = checking and function()
+	local names = names_from(api.prompt_module_name)
+	local known = {}
+	for _, name in ipairs(names) do
+		known[name] = true
+	end
+	for _, own in ipairs({ "text", "group", "space", "set", "module" }) do
+		names[#names + 1] = own
+	end
+	for _, use in ipairs(uses) do
+		if not known[use[1]] then
+			unknown(use[2], use[3], "prompt module", use[1], names)
+		end
+	end
+end
+
 -- `P.set`'s argument: nil, a template, or a live prompt handle.
 local function check_surface(v)
 	if v == nil or type(v) == "string" then
@@ -2943,7 +2978,8 @@ prompt_methods = {
 			return nil, "no prompt engine (no line editor)"
 		end
 		if surface ~= nil then
-			error("lesh.prompt.set: " .. (surface == 0 and "main" or "continuation") .. ": " .. why, 2)
+			error("lesh.prompt.set: " .. (surface == 0 and "main" or "continuation") .. ": " .. why
+				.. meant(why, type(surface == 0 and main or continuation) == "string"), 2)
 		end
 		return true
 	end,
@@ -2967,12 +3003,18 @@ prompt_methods = {
 
 prompt = setmetatable({}, {
 	-- `P.path(style, opts)`, `P.git(...)`, any module by name: one constructor
-	-- each, made on first touch. The engine checks the name at `set`.
+	-- each, made on first touch. The engine checks the name at `set`; one that
+	-- could never be a module's is refused here.
 	__index = function(t, name)
 		local v = prompt_methods[name] or prompt_constructors[name]
 		if v == nil then
 			if type(name) ~= "string" or find(name, "^[a-z][a-z0-9_]*$") == nil then
-				return nil
+				name = tostring(name)
+				error("lesh.prompt: unknown module '" .. name .. "'"
+					.. hint(closest(lower(name), names_from(api.prompt_module_name))), 2)
+			end
+			if uses ~= nil then
+				uses[#uses + 1] = { name, caller(1) }
 			end
 			v = module_constructor(name)
 			prompt_constructors[name] = v
@@ -3002,4 +3044,4 @@ return {
 	timer = timer, sleep = api.sleep, async = api.async, job = job, reactor = reactor, lazy = lazy,
 	complete = complete, banner = banner, panels = panels, terminal = terminal,
 	jit = api.jit, now = api.now,
-}
+}, unregistered_modules
