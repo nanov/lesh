@@ -1053,6 +1053,18 @@ protected:
 	lua_console() = default;
 };
 
+// One verb, sub-verb or option of `leshper`: what runs it, and what its completion
+// says about it (#448).
+struct leshper_command {
+	std::string_view under;        // the words before it: `lua types`, empty for a verb
+	std::string_view name;
+	std::string_view description;
+	std::string_view operand = {}; // the one path it takes, by name
+	builtin_result (*run)(shell_state&, char** operands) = nullptr;
+	std::string_view action = {};  // the editor's action it queues
+};
+[[nodiscard]] std::span<const leshper_command> leshper_commands() noexcept;
+
 // ---------------------------------------------------------------------------
 // THE EXTENSION BUILTIN TABLE (#165), and the third thing installed console-style.
 // ---------------------------------------------------------------------------
