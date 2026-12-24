@@ -393,6 +393,9 @@ inline constexpr uint64_t kPatternOff = flag(opt::casematch);
 // setting that is not one - globstar on, globskipdots off or GLOBIGNORE set.
 // shell_state::note_bash_glob keeps it.
 inline constexpr uint64_t kBashGlobNote = uint64_t{1} << 63;
+// Without basharrays the same bit says magicequalsubst is on (#347): the word
+// has no other left. shell_state::set_zsh_option keeps it.
+inline constexpr uint64_t kMagicEqualNote = kBashGlobNote;
 static_assert(static_cast<size_t>(opt::count_) <= 63);
 
 // The options under which a glob is zsh's or bash's rather than POSIX's, and

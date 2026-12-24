@@ -5753,6 +5753,12 @@ void shell_state::set_zsh_option(size_t row, bool on) noexcept {
 		return;
 	}
 	set_recorded_option_flipped(row, on != zsh_opt::at(row).on_by_default());
+	static constexpr auto magic = static_cast<size_t>(zsh_opt::row("magicequalsubst"));
+	if (row == magic && _emulation.shell != emulation::bash) {
+		note_option_write();
+		_options.flags = on ? _options.flags | zsh_opt::kMagicEqualNote
+		                    : _options.flags & ~zsh_opt::kMagicEqualNote;
+	}
 }
 
 // zsh's installemulation: every row the emulation covers takes its value in

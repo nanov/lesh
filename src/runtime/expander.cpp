@@ -2830,7 +2830,7 @@ int expander::glob_zsh(std::string_view pattern, std::string_view field,
 	if (_options.on(zsh_opt::opt::basharrays))
 		walk |= glob_plain_names;
 	std::string_view ignore;
-	if ((_options.bits & zsh_opt::kBashGlobNote) != 0) {
+	if ((_options.bits & zsh_opt::kBashGlobNote) != 0 && _options.on(zsh_opt::opt::basharrays)) {
 		const parameter_source::bash_glob bash = _params.bash_glob_settings();
 		walk |= (bash.star ? glob_star : 0) | (bash.dot_dirs ? glob_dot_dirs : 0);
 		ignore = bash.ignore;
@@ -8129,6 +8129,21 @@ std::string_view expander::expand_value(std::string_view text,
 	return expand_to_value(text, ctx);
 }
 
+// magicequalsubst: the value of an argument `anything=value` has an
+// assignment's tildes, at its start and after a colon.
+expansion_status expander::expand_magic_equal(std::string_view text, expand_context ctx,
+                                              tl::arena_array<std::string_view>& out) noexcept {
+	const size_t equals = text.find('=');
+	if (equals == std::string_view::npos ||
+	    text.substr(0, equals).find_first_of("'\"\\`$") != std::string_view::npos)
+		return expand_text(text, ctx, out);
+	const expansion_status head = expand_text(text.substr(0, equals + 1), ctx, out);
+	if (head != expansion_status::ok)
+		return head;
+	ctx.mode = lex_mode::assignment_interior;
+	return expand_text(text.substr(equals + 1), ctx, out);
+}
+
 // Under rcexpandparam, a named parameter, braced or not and with its
 // subscripts, goes to expand_rc. False for anything else - `$1`, `${#x}`,
 // `${^x}`, a quoted one - which goes its usual way.
@@ -8559,7 +8574,10 @@ expansion_status expander::expand_one(std::string_view text, expand_context ctx,
 	// expand_text, where quoting context is still being tracked.
 	const size_t before_fields = out.size();
 	_field_globbable = false;
-	const expansion_status status = expand_text(text, ctx, out);
+	const bool magic = (_options.bits & zsh_opt::kMagicEqualNote) != 0 && !one_value &&
+	                   !_options.on(zsh_opt::opt::basharrays);
+	const expansion_status status =
+		magic ? expand_magic_equal(text, ctx, out) : expand_text(text, ctx, out);
 	finish_field(out, /*even_if_empty=*/one_value);
 
 	// `build_pattern` rather than `_glob_enabled` alone, which is the same test:

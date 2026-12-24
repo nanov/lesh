@@ -1021,6 +1021,9 @@ private:
 	// follows the switches is not a parameter, and the bytes stay text.
 	[[nodiscard, gnu::noinline, gnu::cold]] std::string_view through_nested_hash(
 		std::string_view rest) noexcept;
+	[[nodiscard, gnu::noinline, gnu::cold]] expansion_status expand_magic_equal(
+		std::string_view text, expand_context ctx,
+		tl::arena_array<std::string_view>& out) noexcept;
 	[[nodiscard]] size_t modifiers_end(std::string_view text, size_t at) const noexcept;
 	[[nodiscard]] size_t switched_unbraced_end(std::string_view text, size_t at,
 	                                           bool double_quoted) const noexcept;
