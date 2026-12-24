@@ -74,3 +74,6 @@ typeset -A hash; hash=(X x Y y); f() { print $#; }; f "${(@)hash[(I)Z]}"; f x "$
 
 --- bash's case modification is a bad substitution here (#429)
 for f in '${x^^}' '${x,}' '${x~~}' '${x^[a]}'; do (x=ab; eval "echo $f"; echo no) 2>/dev/null; echo "st=$?"; done
+
+--- "${@:-x}" with arguments is a field each, and $[...] is $((...)) (#469)
+n() { print $#; }; set -- a "b c"; n "${@:-x}"; n "${@-x}"; n "${*:-x}"; n "x${@:-x}y"; set --; n "${@:-x y}"; a=(3 4); i=2; print $[a[i]*2] "$[ (1+2)*3 ]" x$[1]y

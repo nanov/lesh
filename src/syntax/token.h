@@ -97,7 +97,7 @@ enum class token_kind : uint16_t {
 	seg_double_quoted,  // "..." - expansion inside, but no field splitting
 	seg_parameter,      // $name or ${...}
 	seg_command_sub,    // $(...) or `...`
-	seg_arithmetic,     // $((...))
+	seg_arithmetic,     // $((...)), $[...]
 	seg_tilde,          // a leading ~ eligible for tilde expansion
 	// `<(...)`, `>(...)` and zsh's `=(...)` (#400): a process substitution,
 	// delimited as `$(...)` is and spanning its opener and its `)`. Emitted only

@@ -262,7 +262,7 @@ int tree_walking_executor::condition_unary(const tree& t, const node& self, expa
 		                        ? name
 		                        : std::string_view{"-n"});
 		_cond_trace->push_back(' ');
-		put_trace_word(*_cond_trace, operand);
+		put_trace_word(*_cond_trace, operand, _state.current_emulation().shell);
 		_cond_trace->push_back(' ');
 	}
 	const auto truth = [](bool b) { return b ? 0 : 1; };
@@ -613,7 +613,7 @@ int tree_walking_executor::run_conditional(const tree& t, node_index n) {
 void tree_walking_executor::trace_condition_binary(const tree& t, const node& self,
                                                    std::string_view left, std::string_view right) {
 	const auto op = static_cast<cond_op>(self.aux);
-	put_trace_word(*_cond_trace, left);
+	put_trace_word(*_cond_trace, left, _state.current_emulation().shell);
 	_cond_trace->push_back(' ');
 	_cond_trace->append(t.text_of_token(t.token_at(t[t.child_of(self, 0)].last_token + 1)));
 	_cond_trace->push_back(' ');
@@ -633,7 +633,7 @@ void tree_walking_executor::trace_condition_binary(const tree& t, const node& se
 			_cond_trace->push_back(c);
 		}
 	} else
-		put_trace_word(*_cond_trace, right);
+		put_trace_word(*_cond_trace, right, _state.current_emulation().shell);
 	_cond_trace->push_back(' ');
 }
 

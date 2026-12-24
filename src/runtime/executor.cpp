@@ -4,6 +4,7 @@
 #include "substrate/numeric.h"
 
 #include "runtime/diagnostic.h"
+#include "runtime/modifiers.h"
 #include "runtime/name_filter.h"
 #include "runtime/builtins.h"
 #include "runtime/pattern.h"
@@ -8174,7 +8175,7 @@ std::string_view tree_walking_executor::traced_list(std::string_view head,
 		shown.append("( ");
 	for (const std::string_view v : values) {
 		if (quoted)
-			put_trace_word(shown, v);
+			put_trace_word(shown, v, _state.current_emulation().shell);
 		else
 			shown.append(v);
 		if (list)
@@ -8208,6 +8209,7 @@ bool tree_walking_executor::apply_extended_assignment(const tree& t, node_index 
 	if ((self.aux & syntax::extended_subscript) != 0)
 		return apply_element_assignment(t, n, head, name, subscript, eq, ex, blocks, traced);
 	if ((self.aux & syntax::extended_list) != 0) {
+		ex.take_list_words();
 		// Every word of the list expanded as a command's argument is - split,
 		// globbed, quote-removed - into ONE run of fields, then copied in whole.
 		tl::arena_array<std::string_view> elements{_pool, 8};
@@ -8557,7 +8559,7 @@ int tree_walking_executor::apply_assignments_in_order(const tree& t, node_index 
 					// zsh's and bash's `z=''`, `y='p q'`.
 					tl::string shown{parts.name};
 					shown.push_back('=');
-					put_trace_word(shown, parts.value);
+					put_trace_word(shown, parts.value, _state.current_emulation().shell);
 					char* line = blocks.take(shown.size(), 1);
 					std::memcpy(line, shown.data(), shown.size());
 					traced.push({line, shown.size()});
@@ -8738,7 +8740,7 @@ size_t utf8_run(std::string_view s, size_t at) noexcept {
 // nothing in it is special, `''` when empty, `$'...'` when it holds a byte no
 // terminal prints (`\C-A`, `\M-\C-@`), single quotes otherwise - a quote
 // inside as `'\''`, and no empty `''` left at either end by one there.
-void put_trace_word(tl::string& out, std::string_view w) {
+void put_trace_word(tl::string& out, std::string_view w, emulation shell) {
 	if (w.empty()) {
 		out.append("''");
 		return;
@@ -8753,10 +8755,16 @@ void put_trace_word(tl::string& out, std::string_view w) {
 			i += n == 0 ? 0 : n - 1;
 		} else if (u < 0x20 || u == 0x7f) {
 			unprintable = true;
-		} else if (std::strchr("#$^*()=|{}[]`<>?~;&\\'\" ", static_cast<char>(u)) != nullptr) {
+		} else if (shell == emulation::bash
+		               ? std::strchr("$^*()|{}[]`<>?;&!\\'\" ", static_cast<char>(u)) != nullptr ||
+		                     (u == '#' && i == 0) ||
+		                     (u == '~' && (i == 0 || w[i - 1] == '=' || w[i - 1] == ':'))
+		               : std::strchr("#$^*()=|{}[]`<>?~;&\\'\" ", static_cast<char>(u)) != nullptr) {
 			special = true;
 		}
 	}
+	if (unprintable && shell == emulation::bash && modifier::append_ansi_c_quoted(w, out))
+		return;
 	if (unprintable) {
 		out.append("$'");
 		for (size_t i = 0; i < w.size(); ++i) {
@@ -8842,7 +8850,7 @@ void tree_walking_executor::trace_command(const tl::arena_array<std::string_view
 		if (!first)
 			line += ' ';
 		if (quoted)
-			put_trace_word(line, argv[i]);
+			put_trace_word(line, argv[i], _state.current_emulation().shell);
 		else
 			line += argv[i];
 		first = false;

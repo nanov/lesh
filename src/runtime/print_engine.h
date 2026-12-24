@@ -23,7 +23,7 @@ class shell_state;
 // Which reading of a backslash. `print` is zsh's print set; `echo` is zsh's
 // GETKEYS_ECHO set (#341); `printf_b` is echo's set as printf's `%b` reads it in
 // zsh, except that `\E` is ESC, lesh's deliberate reading (#299).
-enum class escape_set : uint8_t { print, echo, printf_b };
+enum class escape_set : uint8_t { print, echo, printf_b, bash_echo };
 
 // One argument, escapes decoded, into `sink`. False when it met `\c`, which
 // ends all output. Defined in builtin_print.cpp.

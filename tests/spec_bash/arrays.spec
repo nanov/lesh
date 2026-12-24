@@ -144,3 +144,7 @@ declare 's=(5 6)'; declare -p s; declare -a t='(a); (b)'; declare -p t; declare 
 --- names declared without a value (#469)
 f() { local b c; b[-1]=x; declare -p b; local -a l; declare -p l; unset 'c[3]' 2>/dev/null; echo $?; l+=(1); declare -p l; }; f
 declare -a d; declare -p d; [[ -v d ]] || echo "unset ${d-none}"; unset 'd[3]'; echo $?; declare -a d; d=v; declare -p d; (set -u; declare -a e; echo ${#e[@]}) 2>/dev/null; echo $?
+
+--- what goes between "$@" as one value, and unquoted fields with a visible $IFS (#469)
+p() { printf '<%s>' "$@"; echo; }; IFS=,; set -- a "" c; v="$@"; p "$v"; v=$@; p "$v"; v="$*"; p "$v"; v="${@:2}"; p "$v"; v="${@#a}"; p "$v"; b=(1 2); v="${b[@]}"; p "$v"; v="${b[@]:0}"; p "$v"
+p $@; p $*; p =$@=; for i in "${@:-x}"; do echo "[$i]"; done; v="${@-x}"; p "$v"; set --; for i in "${@:-x y}"; do echo "[$i]"; done; p "${*+set}"; set -- "${@+z}"; echo $#

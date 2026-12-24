@@ -1821,6 +1821,9 @@ public:
 	// The value alone; whether it may change is the builtin's question.
 	void set_shopt(size_t row, bool on) noexcept;
 	[[nodiscard]] bash_glob bash_glob_settings() const override;
+	[[nodiscard]] bool tilde_in_arguments() const override {
+		return current_emulation().shell == emulation::bash && (_options.shopts & shopt::kPosix) == 0;
+	}
 	[[nodiscard]] bool ampersand_is_match() const override {
 		return (_options.shopts & shopt::kPlainReplacement) == 0;
 	}

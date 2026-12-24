@@ -22,3 +22,12 @@ trap 'echo usr' USR1; (sleep .1; kill -USR1 $$; sleep .2; exit 3) & wait -n; ech
 [[ $BASH_VERSION == 5* ]] && echo a; (( BASH_VERSINFO[0] >= 4 )) && echo b; [ "$(printf '%s\n' 4.4 "$BASH_VERSION" | sort -V | head -n1)" = 4.4 ] && echo c
 [[ $BASH_VERSION =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)\(([0-9]+)\)-(.*)$ ]]; for i in 1 2 3 4 5; do [[ ${BASH_REMATCH[i]} == "${BASH_VERSINFO[i - 1]}" ]] || echo "field $i"; done; [[ $MACHTYPE == "${BASH_VERSINFO[5]}" ]]; echo $? ${#BASH_VERSINFO[@]}
 declare -p BASH_VERSINFO | cut -d= -f1; (unset BASH_VERSINFO) 2>/dev/null; echo $?; env | grep -c BASH_VERS; BASH_VERSION=x; echo $BASH_VERSION; (BASH_VERSINFO[0]=3; echo no) 2>/dev/null; echo $?
+
+--- $"..." and $[...] in every place (#469)
+x=X; case $"a b" in $"a"\ b) echo y;; esac; v=$"q  $x"; echo "$v" "a$" "$"x$; [[ 'a.' =~ $"." ]] && echo re; a=($"m n" o); echo ${#a[@]} `echo $"bq"`; cat <<E1
+$"in here" $[1 + 2]
+E1
+b=(3 4); i=1; echo $[b[$i] * 2] "$[ (1+2)*3 ]" x$[i==1?5:6]y; (set -x; echo a=b '~' x=~ '#' a# $'a\003' "q'r") 2>&1
+
+--- a tilde in an argument that looks like an assignment (#469)
+echo x=~nobody_x --p=~/x 1x=~ "x"=~ y:~ | cat; [[ $(echo if=~/a:~) == "if=$(echo ~)/a:$(echo ~)" ]]; echo $?; a=(x=~ q=a:~); echo "${a[@]}"; set -o posix; echo x=~/a

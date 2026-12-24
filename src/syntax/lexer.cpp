@@ -515,7 +515,7 @@ ansi_c_step decode_ansi_c_escape(std::string_view body, size_t at) noexcept {
 		return step;
 	}
 
-	// `\cX`: toupper(X) XOR 0x40, which is why `\cA` and `\ca` are both 001, `\c?`
+	// `\cX`: the low five bits of X, as in bash, which is why `\cA` and `\ca` are both 001, `\c?`
 	// is 0177 and `\c@` is the NUL that truncates. zsh does NOT implement `\cX` at
 	// all - it prints a literal `cA` - so this follows bash and POSIX Issue 8
 	// against zsh rather than with it. A `\c` at the very end is not an escape.
@@ -538,9 +538,7 @@ ansi_c_step decode_ansi_c_escape(std::string_view body, size_t at) noexcept {
 			x = '\\';
 			used = 4;
 		}
-		if (x >= 'a' && x <= 'z')
-			x = static_cast<uint8_t>(x - ('a' - 'A'));
-		return one(static_cast<uint8_t>(x ^ 0x40), used);
+		return one(x == '?' ? uint8_t{0x7f} : static_cast<uint8_t>(x & 0x1f), used);
 	}
 
 	// Anything else is not an escape and KEEPS ITS BACKSLASH, as in bash; zsh
@@ -1300,6 +1298,17 @@ token lexer::lex_word(lex_mode mode) noexcept {
 			continue;
 		}
 
+		// `$[1 + 2]` is one word where process substitution is one: in dash the
+		// blank ends it.
+		if (c == '$' && _process_subs && char_at(_position + 1) == '[') [[unlikely]] {
+			if (const uint32_t end = subscript_end(_source, _position + 1, false);
+			    end != _position + 1) {
+				literal = false;
+				_position = end;
+				continue;
+			}
+		}
+
 		if (c == '`') {
 			literal = false;
 			const uint32_t tick_at = _position;
@@ -1663,6 +1672,15 @@ token lexer::lex_word_segment(lex_mode mode) noexcept {
 		if (next >= '0' && next <= '9') {
 			_position = at_next + 1;
 			return finish(token_kind::seg_parameter);
+		}
+		// `$[...]`, the old spelling of `$((...))`. The expander reads it as text
+		// in the sh preset.
+		if (next == '[' && at_next == _position + 1) {
+			if (const uint32_t end = subscript_end(_source, at_next, quotes_are_bytes);
+			    end != at_next) {
+				_position = end;
+				return finish(token_kind::seg_arithmetic);
+			}
 		}
 		// A lone '$' is an ordinary character.
 		++_position;

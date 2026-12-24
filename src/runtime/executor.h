@@ -105,7 +105,7 @@ public:
 void note_shell_started() noexcept;
 
 // One word of a `set -x` line, quoted as zsh's and bash's xtrace quote it.
-void put_trace_word(tl::string& out, std::string_view word);
+void put_trace_word(tl::string& out, std::string_view word, emulation shell);
 
 // Whether this child has not ended. Reaps nothing.
 [[nodiscard]] bool still_running(pid_t pid) noexcept;
