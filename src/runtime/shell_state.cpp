@@ -2727,9 +2727,18 @@ bool shell_state::replace_elements(array_storage& a, size_t first, size_t last,
 		}
 	}
 
+	// Growing an Array that holds something at least doubles the block, so filling
+	// one with `a[n]=x` copies each element a constant number of times (#478).
+	// The first elements get exactly what they need, as in fill_array.
+	const auto make_room = [count](auto& block, size_t wanted) {
+		if (count != 0 && wanted > block.capacity())
+			block.reserve(std::max(wanted, 2 * block.capacity()));
+	};
+
 	// The bytes: the tail moved once, then the new elements written in.
 	const size_t tail = a.bytes.size() - end;
 	if (inserted > end - begin) {
+		make_room(a.bytes, total);
 		a.bytes.resize(total);
 		std::memmove(a.bytes.data() + begin + inserted, a.bytes.data() + end, tail);
 	} else {
@@ -2748,6 +2757,7 @@ bool shell_state::replace_elements(array_storage& a, size_t first, size_t last,
 	const size_t old_tail = count - at - removed;
 	const auto shift = static_cast<int64_t>(inserted) - static_cast<int64_t>(end - begin);
 	if (added > removed) {
+		make_room(a.ends, count - removed + added);
 		a.ends.resize(count - removed + added);
 		std::memmove(a.ends.data() + at + added, a.ends.data() + at + removed,
 		             old_tail * sizeof(uint32_t));

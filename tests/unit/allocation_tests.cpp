@@ -3748,6 +3748,50 @@ TEST_F(AllocationTest, AssigningAnElementInPlaceCostsNoHeap) {
 	EXPECT_EQ(state.array_length("f"), 64u);
 }
 
+// #478: an Array filled with `a[n]=x` doubles its two blocks; one that is
+// assigned once has exactly the bytes it needs, and an exact copy of it does too.
+TEST_F(AllocationTest, FillingAnArrayOneElementAtATimeGrowsGeometrically) {
+	constexpr int64_t kCount = 4096;
+	runtime::shell_state state;
+	const std::string_view first[] = {"text"};
+	ASSERT_TRUE(state.set_array("f", first));
+	ASSERT_TRUE(state.set_array("g", first));
+	bool ok = true;
+	const size_t written = mallocs_during([&] {
+		for (int64_t i = 2; i <= kCount; ++i)
+			ok = ok && state.set_element("f", i, "text");
+	});
+	// From 1 element to 4096 is twelve doublings, of the text and of the ends.
+	EXPECT_LE(written, 24u);
+	const size_t inserted = mallocs_during([&] {
+		for (int64_t i = 2; i <= kCount; ++i)
+			ok = ok && state.splice("g", 1, 0, first);
+	});
+	EXPECT_LE(inserted, 24u) << "an insertion grew the Array to the exact size";
+	EXPECT_TRUE(ok);
+	EXPECT_EQ(state.array_length("f"), size_t{kCount});
+	EXPECT_EQ(state.array_length("g"), size_t{kCount});
+}
+
+TEST_F(AllocationTest, AnArrayAssignedOnceTakesNoMoreThanItsElements) {
+	constexpr size_t kCount = 4096;
+	const std::vector<std::string_view> elements(kCount, "text");
+	constexpr size_t kExact = kCount * (4 + sizeof(uint32_t));
+	runtime::shell_state state;
+	const std::string_view small[] = {"x"};
+	ASSERT_TRUE(state.set_array("list", small));
+	ASSERT_TRUE(state.set("scalar", "x"));
+	const size_t before = __sanitizer_get_current_allocated_bytes();
+	const bool listed = state.set_array("list", elements);
+	const size_t after_list = __sanitizer_get_current_allocated_bytes();
+	// The first write to a new name, which pads up to the element.
+	const bool padded = state.set_element("padded", kCount, "text");
+	const size_t after_padded = __sanitizer_get_current_allocated_bytes();
+	ASSERT_TRUE(listed && padded);
+	EXPECT_LE(after_list - before, kExact);
+	EXPECT_LE(after_padded - after_list, kCount * sizeof(uint32_t) + 1024);
+}
+
 // --- #299: printf ---------------------------------------------------------------
 //
 // THE BASELINE IS `echo`: a builtin writing to standard output through stdio,

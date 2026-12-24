@@ -740,6 +740,20 @@ TEST_F(SubshellLayerEquivalence, StateComesBack) {
 	          "2 / t 1\n1 3 p unset unset\nhome\n");
 }
 
+// #478: an Array grown past its block inside a body, from its own elements,
+// comes back as it was and goes on growing. Never element 0, so every preset
+// has the same subscripts.
+TEST_F(SubshellLayerEquivalence, AnArrayGrownInTheBodyComesBack) {
+	EXPECT_EQ(run("a[1]=first; i=2; while [ $i -le 20 ]; do a[$i]=${a[1]}$i; i=$((i+1)); done\n"
+	              "x=$(while [ $i -le 200 ]; do a[$i]=${a[$((i-1))]}; i=$((i+1)); done;"
+	              " y=$(a[201]=${a[1]}; a[202]=${a[201]}; echo \"${a[202]}\");"
+	              " echo \"$y ${a[200]} [${a[201]}]\")\n"
+	              "echo \"$x\"; echo \"$i ${a[20]} [${a[21]}]\"\n"
+	              "a[21]=${a[1]}; a[22]=${a[21]}; echo \"${a[22]} ${a[20]}\"\n")
+	              .out,
+	          "first first20 []\n21 first20 []\nfirst first20\n");
+}
+
 // #444: named directories, also where the outer shell had none, where a nested
 // body changes them again, and where the body forks half way.
 TEST_F(SubshellLayerEquivalence, NamedDirectoriesComeBack) {

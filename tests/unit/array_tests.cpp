@@ -793,6 +793,49 @@ TEST(ShellStateArray, AValueReadFromTheSameArrayIsCopiedBeforeTheMove) {
 	EXPECT_EQ(elements_of(state, "f"), (strings{"second", "second"}));
 }
 
+// #478: the block moves on some of these writes and not on others, and the
+// value views it every time. Under ASan a value read after the move fails.
+TEST(ShellStateArray, AValueReadFromTheSameArraySurvivesTheBlockMoving) {
+	shell_state state;
+	const std::string text(40, 'q');
+	const std::string_view in[] = {text, "b"};
+	ASSERT_TRUE(state.set_array("f", in));
+	strings want{text, "b"};
+	parameter_value v;
+	for (int64_t n = 3; n <= 300; ++n) {
+		ASSERT_TRUE(state.lookup_value("f", v));
+		ASSERT_TRUE(state.set_element("f", n, v.elements[0]));
+		want.push_back(text);
+	}
+	// Two of them, inserted in front of themselves.
+	for (int i = 0; i < 100; ++i) {
+		ASSERT_TRUE(state.lookup_value("f", v));
+		const std::string_view both[] = {v.elements[1], v.elements[0]};
+		ASSERT_TRUE(state.splice("f", 1, 0, both));
+		want.insert(want.begin(), {want[1], want[0]});
+	}
+	EXPECT_EQ(elements_of(state, "f"), want);
+	for (int i = 0; i < 6; ++i) {
+		ASSERT_TRUE(state.lookup_value("f", v));
+		ASSERT_TRUE(state.append_element("f", 2, v.elements[1]));
+		want[1] += want[1];
+	}
+	EXPECT_EQ(elements_of(state, "f"), want);
+}
+
+TEST(ShellStateArray, ACopyPutBackKeepsGrowing) {
+	shell_state state;
+	for (int64_t n = 1; n <= 20; ++n)
+		ASSERT_TRUE(state.set_element("f", n, "x"));
+	auto saved = state.save_value("f");
+	for (int64_t n = 21; n <= 90; ++n)
+		ASSERT_TRUE(state.set_element("f", n, "y"));
+	state.restore_value(std::move(saved));
+	EXPECT_EQ(elements_of(state, "f"), strings(20, "x"));
+	ASSERT_TRUE(state.set_element("f", 21, "z"));
+	EXPECT_EQ(state.array_length("f"), 21u);
+}
+
 TEST(ShellStateArray, AppendElementAddsText) {
 	shell_state state;
 	const std::string_view abc[] = {"a", "b", "c"};
