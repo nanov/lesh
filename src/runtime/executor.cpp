@@ -3149,6 +3149,44 @@ void tree_walking_executor::keep_last_argument(std::string_view source) {
 	std::ignore = _state.set("_", last);
 }
 
+void tree_walking_executor::run_startup_file(std::string_view path) {
+	if (::access(tl::string{path}.c_str(), R_OK) != 0)
+		return;
+	// A path without a slash is a file here, not one to look for on $PATH.
+	const tl::string here = path.find('/') == std::string_view::npos ? tl::concat("./", path)
+	                                                                  : tl::string{path};
+	int status = 0;
+	(void)run_dot_script(here, status, nullptr);
+	_state.set_last_status(status);
+}
+
+// bash runs $PROMPT_COMMAND, or each element of the Array of that name, as
+// commands of its own; an error in one is reported and the next line is read.
+[[gnu::cold, gnu::noinline]] void tree_walking_executor::prompt_on_pipe() {
+	const int status = _state.last_status();
+	tl::vector<tl::string> commands;
+	if (parameter_value value; _state.lookup_value("PROMPT_COMMAND", value)) {
+		if (value.is_array)
+			for (uint32_t i = 0; i < value.elements.count; ++i)
+				commands.emplace_back(value.elements[i]);
+		else
+			commands.emplace_back(value.scalar);
+	}
+	for (const tl::string& command : commands) {
+		(void)run_source(command);
+		if (_exit_requested)
+			return;
+		_state.set_last_status(status);
+	}
+	std::string_view text;
+	if (!_state.lookup("PS1", text))
+		return;
+	tl::string shown;
+	expand_prompt(_state, tl::string{text}, prompt_expansion::full, shown);
+	flush_command_streams();
+	std::fwrite(shown.data(), 1, shown.size(), stderr);
+}
+
 int tree_walking_executor::run_input(std::string_view source, bool echo_when_verbose,
                                      script_input* input) {
 	keep_last_argument(source);
@@ -3160,6 +3198,11 @@ int tree_walking_executor::run_input(std::string_view source, bool echo_when_ver
 	// that boundary parsed and ran on malloc.
 	char* const mark = _pool.at();
 	const tl::rewind_scope rewinds{_pool};
+	if (_prompts_on_pipe) [[unlikely]] {
+		prompt_on_pipe();
+		if (_exit_requested)
+			at = source.size();
+	}
 	while (at < source.size()) {
 		const size_t from = at;
 		// The tree dies with this command. A function it defines COPIES its body
@@ -3229,7 +3272,14 @@ int tree_walking_executor::run_input(std::string_view source, bool echo_when_ver
 		// fed its own following lines instead of executing them.
 		if (input != nullptr)
 			at = input->resume_at(at, source.size());
+		if (_prompts_on_pipe) [[unlikely]] {
+			prompt_on_pipe();
+			if (_exit_requested)
+				break;
+		}
 	}
+	if (_prompts_on_pipe && !_exit_requested) [[unlikely]]
+		std::fputs("exit\n", stderr);
 	// And the last command's tree goes too, or an interactive session - one call
 	// per line - would leave one tree behind per line.
 	_pool.reset(mark);

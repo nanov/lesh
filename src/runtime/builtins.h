@@ -909,6 +909,17 @@ class output_sink;
 // The names that are on, joined by colons: $SHELLOPTS, or $BASHOPTS.
 void join_bash_options(const shell_state& state, bool set_names, lesh::tl::string& out);
 void list_bash_options(const shell_state& state, output_sink& out, bool reusable);
+[[nodiscard]] bool is_bash_option_name(std::string_view name) noexcept;
+[[nodiscard]] bool is_bash_option_on(const shell_state& state, std::string_view name);
+// The `set -o` name of an option letter, empty for one bash does not have.
+[[nodiscard]] std::string_view bash_option_name(char letter) noexcept;
+// `$-` in the bash preset.
+void join_bash_flags(const shell_state& state, lesh::tl::string& out);
+// $SHELLOPTS or $BASHOPTS as the environment brought it: each name turned on.
+void take_bash_option_list(shell_state& state, bool set_names, std::string_view list);
+// One shopt option (a row of shopt::kTable), and the listing of all.
+[[nodiscard]] option_change change_shopt(shell_state& state, size_t row, bool on);
+void list_shopt(const shell_state& state, output_sink& out, bool reusable);
 // The option row (zsh_opt::at) a word names as `setopt` and `emulate -o` read
 // it - zsh's spelling rules, an alias resolved, a `no` turning it around in
 // `enable` - or -1. The command line's `-o NAME` falls back to it (#329).

@@ -920,7 +920,7 @@ pass	common	builtin-bracket:407	test -p named pipe
 pass	common	builtin-bracket:420	-G and -O for effective user ID and group ID
 pass	common	builtin-bracket:441	-u for setuid, -g too
 pass	zsh-specific	builtin-bracket:467	-v to test variable (bash)
-FAIL	bash-specific	builtin-bracket:506	test -o for options
+pass	bash-specific	builtin-bracket:506	test -o for options
 pass	common	builtin-bracket:529	-nt -ot
 pass	common	builtin-bracket:534	-ef
 pass	common	builtin-bracket:554	Overflow error
@@ -1159,7 +1159,7 @@ FAIL	bash-specific	builtin-history:75	history -n reads *new* commands from the h
 FAIL	bash-specific	builtin-history:97	history -c clears in-memory history
 FAIL	bash-specific	builtin-history:114	history -d to delete 1 item
 FAIL	bash-specific	builtin-history:130	history -d to delete history from end
-FAIL	bash-specific	builtin-history:184	HISTFILE is defined initially
+pass	bash-specific	builtin-history:184	HISTFILE is defined initially
 FAIL	bash-specific	builtin-history:197	HISTFILE must point to a file
 FAIL	bash-specific	builtin-history:215	HISTFILE set to array
 FAIL	bash-specific	builtin-history:237	HISTFILE unset
@@ -2191,19 +2191,19 @@ pass	zsh-specific	if_:27	Long style
 FAIL	bash-specific	if_:42	if break corner case
 pass	sh-specific	if_:42	if break corner case
 pass	zsh-specific	if_:42	if break corner case
-FAIL	bash-specific	interactive:4	'exit' in oshrc (regression)
-FAIL	bash-specific	interactive:16	fatal errors continue
-FAIL	bash-specific	interactive:28	interactive shell loads rcfile (when combined with -c)
-FAIL	bash-specific	interactive:40	--rcfile with parse error - shell is executed anyway
-FAIL	bash-specific	interactive:138	interactive shell runs PROMPT_COMMAND after each command
+pass	bash-specific	interactive:4	'exit' in oshrc (regression)
+pass	bash-specific	interactive:16	fatal errors continue
+pass	bash-specific	interactive:28	interactive shell loads rcfile (when combined with -c)
+pass	bash-specific	interactive:40	--rcfile with parse error - shell is executed anyway
+pass	bash-specific	interactive:138	interactive shell runs PROMPT_COMMAND after each command
 pass	sh-specific	interactive:138	interactive shell runs PROMPT_COMMAND after each command
-FAIL	bash-specific	interactive:164	parse error in PROMPT_COMMAND
+pass	bash-specific	interactive:164	parse error in PROMPT_COMMAND
 pass	sh-specific	interactive:164	parse error in PROMPT_COMMAND
-FAIL	bash-specific	interactive:186	runtime error in PROMPT_COMMAND
+pass	bash-specific	interactive:186	runtime error in PROMPT_COMMAND
 pass	sh-specific	interactive:186	runtime error in PROMPT_COMMAND
-FAIL	bash-specific	interactive:208	Error message with bad oshrc file (currently ignored)
+pass	bash-specific	interactive:208	Error message with bad oshrc file (currently ignored)
 pass	sh-specific	interactive:225	PROMPT_COMMAND can see $?, like bash
-FAIL	bash-specific	interactive:254	PROMPT_COMMAND that writes to BASH_REMATCH
+pass	bash-specific	interactive:254	PROMPT_COMMAND that writes to BASH_REMATCH
 pass	sh-specific	interactive:254	PROMPT_COMMAND that writes to BASH_REMATCH
 FAIL	bash-specific	interactive:327	HISTFILE is written in interactive shell
 FAIL	bash-specific	interactive:348	HISTFILE default value
@@ -2441,7 +2441,7 @@ pass	zsh-specific	process-sub:32	Non-linear pipeline with >()
 pass	bash-specific	process-sub:58	$(<file) idiom with process sub
 pass	zsh-specific	process-sub:58	$(<file) idiom with process sub
 pass	zsh-specific	process-sub:187	process sub in background &
-FAIL	bash-specific	prompt:4	sh -i
+pass	bash-specific	prompt:4	sh -i
 pass	sh-specific	prompt:4	sh -i
 pass	bash-specific	prompt:15	\[\] are non-printing
 pass	bash-specific	prompt:22	literal escapes
@@ -2474,7 +2474,7 @@ pass	bash-specific	prompt:285	\l for TTY device basename
 FAIL	bash-specific	prompt:301	\! for history number
 FAIL	bash-specific	prompt:315	\# for command number
 pass	bash-specific	prompt:325	@P with array
-FAIL	bash-specific	prompt:341	default PS1
+pass	bash-specific	prompt:341	default PS1
 pass	common	quote:4	Unquoted words
 pass	common	quote:8	Single-quoted
 pass	common	quote:12	Two single-quoted parts
@@ -2691,20 +2691,20 @@ pass	common	sh-func:124	return $empty
 pass	common	sh-func:138	Subshell function
 pass	bash-specific	sh-func:158	Scope of global variable when sourced in function (Shell Functions aren't Closures)
 pass	sh-specific	sh-func:158	Scope of global variable when sourced in function (Shell Functions aren't Closures)
-FAIL	bash-specific	sh-options:7	$- with -c
+pass	bash-specific	sh-options:7	$- with -c
 pass	sh-specific	sh-options:7	$- with -c
 FAIL	zsh-specific	sh-options:7	$- with -c
-FAIL	bash-specific	sh-options:15	$- with pipefail
+pass	bash-specific	sh-options:15	$- with pipefail
 FAIL	zsh-specific	sh-options:15	$- with pipefail
 pass	zsh-specific	sh-options:25	$- and more options
 FAIL	sh-specific	sh-options:41	$- with interactive shell
 pass	zsh-specific	sh-options:41	$- with interactive shell
 pass	common	sh-options:48	pass short options like sh -e
 pass	common	sh-options:53	pass long options like sh -o errexit
-FAIL	bash-specific	sh-options:58	pass shopt options like sh -O nullglob
+pass	bash-specific	sh-options:58	pass shopt options like sh -O nullglob
 pass	common	sh-options:69	set -o vi/emacs
 pass	bash-specific	sh-options:79	vi and emacs are mutually exclusive
-FAIL	bash-specific	sh-options:109	interactive shell starts with emacs mode on
+pass	bash-specific	sh-options:109	interactive shell starts with emacs mode on
 pass	bash-specific	sh-options:139	nounset
 pass	sh-specific	sh-options:139	nounset
 pass	bash-specific	sh-options:148	-u is nounset
@@ -2746,10 +2746,10 @@ pass	bash-specific	sh-options-bash:24	SHELLOPTS is readonly
 pass	zsh-specific	sh-options-bash:24	SHELLOPTS is readonly
 pass	bash-specific	sh-options-bash:34	SHELLOPTS and BASHOPTS are non-empty
 pass	bash-specific	sh-options-bash:58	SHELLOPTS reflects flags like sh -x
-FAIL	bash-specific	sh-options-bash:66	export SHELLOPTS does cross-process tracing
+pass	bash-specific	sh-options-bash:66	export SHELLOPTS does cross-process tracing
 pass	sh-specific	sh-options-bash:66	export SHELLOPTS does cross-process tracing
 pass	zsh-specific	sh-options-bash:66	export SHELLOPTS does cross-process tracing
-FAIL	bash-specific	sh-options-bash:83	export SHELLOPTS does cross-process tracing with bash
+pass	bash-specific	sh-options-bash:83	export SHELLOPTS does cross-process tracing with bash
 pass	sh-specific	sh-options-bash:83	export SHELLOPTS does cross-process tracing with bash
 pass	zsh-specific	sh-options-bash:83	export SHELLOPTS does cross-process tracing with bash
 pass	common	sh-options-bash:102	OSH calling bash with SHELLOPTS does not change braceexpand
@@ -3217,13 +3217,13 @@ pass	sh-specific	var-sub-quote:289	Right Brace as argument (similar to #702)
 pass	common	var-sub-quote:314	Var substitution with newlines (#2492)
 pass	bash-specific	var-sub-quote:344	Var substitution with \n in value
 pass	zsh-specific	var-sub-quote:344	Var substitution with \n in value
-FAIL	bash-specific	vars-bash:4	$SHELL is set to what is in /etc/passwd
+pass	bash-specific	vars-bash:4	$SHELL is set to what is in /etc/passwd
 pass	common	vars-special:17	$PWD is set
 pass	common	vars-special:25	$PWD is not only set, but exported
 pass	common	vars-special:31	$PATH is set if unset at startup
 FAIL	sh-specific	vars-special:73	$HOME is NOT set
 FAIL	bash-specific	vars-special:96	Vars set interactively only: $HISTFILE
-FAIL	bash-specific	vars-special:110	Some vars are set, even without startup file, or env: PATH, PWD
+pass	bash-specific	vars-special:110	Some vars are set, even without startup file, or env: PATH, PWD
 FAIL	zsh-specific	vars-special:110	Some vars are set, even without startup file, or env: PATH, PWD
 FAIL	zsh-specific	vars-special:180	UID EUID PPID can't be changed
 pass	sh-specific	vars-special:209	HOSTNAME OSTYPE can be changed

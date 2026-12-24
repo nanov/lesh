@@ -535,6 +535,10 @@ public:
 		std::string_view ignored;
 		return _vars.find(name) == nullptr && lookup_computed(name, ignored);
 	}
+	// What it answers while nothing has assigned it.
+	[[nodiscard]] bool computed_value(std::string_view name, std::string_view& value) const {
+		return lookup_computed(name, value);
+	}
 	[[nodiscard]] saved_value save_value(std::string_view name) const;
 	// Puts it back. A refusal - the command made the name readonly - is the
 	// correct outcome and nobody is told: a readonly variable stays readonly.
@@ -1666,6 +1670,15 @@ public:
 	}
 	// --- bash's shopt (#469, runtime/shopt.h) -------------------------------------
 	[[nodiscard]] bool is_bash_option_list(std::string_view name) const noexcept;
+	// What bash settles once at its start: a login shell (`-l`), and `-c`.
+	void set_login_shell(bool on) noexcept { _login_shell = on; }
+	[[nodiscard]] bool login_shell() const noexcept { return _login_shell; }
+	void set_runs_command_string(bool on) noexcept { _runs_command_string = on; }
+	[[nodiscard]] bool runs_command_string() const noexcept { return _runs_command_string; }
+	// Its start as bash's: the option lists the environment brought are taken
+	// over and stay exported, and the prompts are the environment's, or in a
+	// script none at all.
+	[[gnu::cold]] void start_as_bash(bool prompts_on_pipe);
 	[[nodiscard]] bool shopt_on(size_t row) const noexcept;
 	// The value alone; whether it may change is the builtin's question.
 	void set_shopt(size_t row, bool on) noexcept;
@@ -2944,6 +2957,11 @@ private:
 		uint32_t unset = 0;        // the ones `unset` made ordinary names
 	};
 	mutable computed_parameters _computed;
+	bool _login_shell = false;
+	bool _runs_command_string = false;
+	// $SHELLOPTS or $BASHOPTS is exported: a child's environment is built anew
+	// each time, as any option may have changed.
+	bool _exports_option_lists = false;
 	[[nodiscard]] arith_value read_array_value(std::string_view name, bool& is_set,
 	                                           std::string_view& expression) const;
 	uint32_t _own_file = 0;  // what define_function calls the shell's own text

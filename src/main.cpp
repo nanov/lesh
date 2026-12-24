@@ -55,6 +55,9 @@ x .d88"               z`    ^%    .uef^"
 
 namespace {
 
+constexpr const char* kUsage =
+	"usage: lesh [-abCefhimnsuvx] [-o option]... [-c command | script] [args...]\n";
+
 [[noreturn]] void usage_error(const char* message, const char* operand = nullptr,
                               int status = 2) {
 	if (operand != nullptr)
@@ -64,27 +67,10 @@ namespace {
 	// zsh's `--emulate` errors are zsh's: status 1 and no usage line.
 	if (status != 2)
 		std::exit(status);
-	std::fprintf(stderr,
-	             "usage: lesh [-abCefhimnsuvx] [-o option]... "
-	             "[-c command | script] [args...]\n");
+	std::fputs(kUsage, stderr);
 	// POSIX: a shell that cannot parse its own invocation exits >0; 2 is the
 	// conventional choice, matching a syntax error.
 	std::exit(2);
-}
-
-// zsh's reading of the name it was started as: the basename, a login
-// shell's `-` dropped, then read as `emulate` reads a name (#329, D3):
-// `sh`, `dash`, `bash`, `ksh`, `csh` and `zsh` each select their preset,
-// and `lesh` - or anything unknown - the lesh preset.
-lesh::runtime::emulation started_as(const char* argv0) {
-	if (argv0 == nullptr)
-		return lesh::runtime::emulation::lesh;
-	std::string_view name{argv0};
-	if (const size_t slash = name.rfind('/'); slash != std::string_view::npos)
-		name.remove_prefix(slash + 1);
-	if (name.starts_with('-'))
-		name.remove_prefix(1);
-	return lesh::runtime::zsh_opt::emulation_named(name);
 }
 
 } // namespace
@@ -105,8 +91,19 @@ lesh::runtime::emulation started_as(const char* argv0) {
 int run_shell(std::string_view source, lesh::tl::buffer_pool& pool,
               lesh::runtime::shell_state& state,
               bool echo_when_verbose = true,
-              lesh::runtime::script_input* input = nullptr, bool last_in_place = false) {
+              lesh::runtime::script_input* input = nullptr, bool last_in_place = false,
+              std::span<const lesh::tl::string> startup = {}, bool prompts = false) {
 	lesh::runtime::tree_walking_executor executor{pool, state};
+	for (const lesh::tl::string& file : startup) {
+		// $BASH_ENV, whose value is expanded first.
+		lesh::tl::string expanded;
+		const bool expands = !state.interactive() && !state.login_shell() &&
+		                     state.substitute_prompt(file, expanded);
+		executor.run_startup_file(expands ? expanded : file);
+		if (executor.exit_requested())
+			return executor.finish(state.last_status());
+	}
+	executor.set_prompts_on_pipe(prompts);
 	executor.set_last_in_place(last_in_place);
 	return executor.run_input(source, echo_when_verbose, input);
 }
@@ -184,7 +181,7 @@ const char* terminal_name(int fd, char (&into)[PATH_MAX]) {
 // execs and reaps, still the one a signal is delivered to, and now the only one
 // there is.
 int run_interactive(lesh::runtime::shell_state& state, lesh::tl::buffer_pool& pool,
-                    const char* term) {
+                    const char* term, const lesh::runtime::invocation& inv) {
 	// #97 decision 3: below the floor, leshper never starts. One line, exit 2,
 	// the shape this file already had. The owner explicitly held open the
 	// courtesy of exec'ing /bin/sh instead; that is not taken here, because a
@@ -228,8 +225,12 @@ int run_interactive(lesh::runtime::shell_state& state, lesh::tl::buffer_pool& po
 	// WHICH rc, decided here; WHEN it runs is the session's (#101 decision 3).
 	// `$ENV` wins when it is set, per POSIX for an interactive shell; otherwise
 	// `~/.leshrc`, one file, no search. init.lua is looked up beside it, below.
+	// bash's --rcfile and --norc say so on the command line.
 	lesh::tl::string rc;
-	if (const char* env = std::getenv("ENV"); env != nullptr && env[0] != '\0') {
+	if (inv.rc_file != nullptr || inv.no_rc) {
+		if (!inv.no_rc)
+			rc.assign(inv.rc_file);
+	} else if (const char* env = std::getenv("ENV"); env != nullptr && env[0] != '\0') {
 		rc.assign(env);
 	} else if (const char* home = std::getenv("HOME"); home != nullptr && home[0] != '\0') {
 		rc = lesh::tl::concat(home, "/.leshrc");
@@ -392,6 +393,47 @@ int main(int argc, char **argv) {
 
 namespace {
 
+// The files bash reads before its first command (#469): $BASH_ENV in a script,
+// /etc/profile and the first of its three in a login shell, and --rcfile's at a
+// prompt. Without --rcfile a prompt reads lesh's own file, in run_interactive:
+// a ~/.bashrc is written for another shell.
+[[gnu::cold]] void bash_startup_files(lesh::runtime::shell_state& state,
+                                      const lesh::runtime::invocation& inv, bool interactive,
+                                      lesh::tl::vector<lesh::tl::string>& files) {
+	if (inv.login) {
+		std::string_view home;
+		if (inv.no_profile)
+			return;
+		files.push_back(lesh::tl::string{"/etc/profile"});
+		if (state.lookup("HOME", home) && !home.empty())
+			for (const char* const name : {"/.bash_profile", "/.bash_login", "/.profile"})
+				if (lesh::tl::string path = lesh::tl::concat(home, name);
+				    ::access(path.c_str(), R_OK) == 0) {
+					files.push_back(std::move(path));
+					break;
+				}
+		return;
+	}
+	if (interactive) {
+		if (inv.rc_file != nullptr && !inv.no_rc && (inv.command_string || !isatty(STDIN_FILENO)))
+			files.push_back(lesh::tl::string{inv.rc_file});
+		return;
+	}
+	std::string_view named;
+	if (state.lookup("BASH_ENV", named) && !named.empty()) {
+		files.push_back(lesh::tl::string{named});
+	}
+}
+
+// Whether there is a terminal this shell could do job control on.
+bool controls_a_terminal() {
+	const int tty = ::open("/dev/tty", O_RDWR | O_NONBLOCK | O_CLOEXEC);
+	if (tty < 0)
+		return false;
+	::close(tty);
+	return true;
+}
+
 // Everything a lesh does from its argv: main's whole body, and what a forked
 // child runs when it becomes a fresh lesh in place of an exec (#330), with
 // `own_path` the executable path that exec would have resolved.
@@ -416,6 +458,11 @@ int start_shell(int argc, char** argv, const char* own_path) {
 	const lesh::runtime::invocation inv = lesh::runtime::parse_invocation(argc, argv);
 	if (inv.error != nullptr)
 		usage_error(inv.error, inv.error_operand, inv.error_status);
+
+	if (inv.help) {
+		std::fputs(kUsage, stdout);
+		return 0;
+	}
 
 	const char* const command_string = inv.command_string;
 	const char* const script_path = inv.script_path;
@@ -453,7 +500,7 @@ int start_shell(int argc, char** argv, const char* own_path) {
 	// the command line named, so they win and nothing else is overwritten:
 	// assigning the whole struct here once threw away the rows the preset had
 	// set (`--emulate csh` lost nounset, a plain lesh lost notify).
-	state.install_emulation({inv.emulate ? *inv.emulate : started_as(argv[0]), true});
+	state.install_emulation({inv.emulate ? *inv.emulate : lesh::runtime::started_as(argv[0]), true});
 	if (inv.zsh)
 		state.install_emulation(
 			{*inv.zsh ? lesh::runtime::emulation::zsh : lesh::runtime::emulation::sh, false});
@@ -471,6 +518,20 @@ int start_shell(int argc, char** argv, const char* own_path) {
 				state.mutable_opts().*table[i].field = inv.options.*table[i].field;
 		for (const auto& [row, on] : inv.zsh_options)
 			state.set_zsh_option(row, on);
+	}
+	const bool bash = state.current_emulation().shell == lesh::runtime::emulation::bash;
+	const bool prompts_on_pipe =
+		bash && interactive && !command_string && !script_path && !isatty(STDIN_FILENO);
+	if (bash) {
+		state.set_login_shell(inv.login);
+		state.set_runs_command_string(command_string != nullptr);
+		state.start_as_bash(interactive && !isatty(STDIN_FILENO));
+		if (!lesh::runtime::apply_bash_options(state, inv))
+			return 2;
+		if (inv.list != lesh::runtime::invocation::listing::none) {
+			lesh::runtime::list_for_invocation(state, inv.list);
+			return 0;
+		}
 	}
 	// THE SHIPPED EXTENSION BUILTINS (#165), installed once and before either mode
 	// runs a byte. `lesh_leshnici` is linked by this executable and by nothing
@@ -530,6 +591,13 @@ int start_shell(int argc, char** argv, const char* own_path) {
 		state.set_script_name(inv.command_name);
 	state.set_positional(argv + i);
 
+	lesh::tl::vector<lesh::tl::string> startup;
+	if (bash) {
+		bash_startup_files(state, inv, interactive, startup);
+		if (interactive && !controls_a_terminal())
+			std::fputs("bash: no job control in this shell\n", stderr);
+	}
+
 	if (command_string) {
 		if (argc > 0 && argv[0] != nullptr) {
 			const std::string_view zero{argv[0]};
@@ -540,7 +608,9 @@ int start_shell(int argc, char** argv, const char* own_path) {
 		// `-c` does not echo under `set -v`; see run_shell. Its last command may
 		// replace the shell, as in dash, bash and zsh (#420) - a script's does
 		// not, in any of the three, and does not here.
-		return run_shell(command_string, pool, state, false, nullptr, state.last_in_place());
+		// bash echoes it.
+		return run_shell(command_string, pool, state, bash, nullptr, state.last_in_place(),
+		                 startup);
 	}
 	if (script_path) {
 		int script = ::open(script_path, O_RDONLY | O_CLOEXEC);
@@ -577,7 +647,7 @@ int start_shell(int argc, char** argv, const char* own_path) {
 		// Closed before the first command runs: held open, it reached every
 		// command the script ran as an fd 3 the user never opened (#302).
 		::close(script);
-		return run_shell(source, pool, state);
+		return run_shell(source, pool, state, true, nullptr, false, startup);
 	}
 	// `-i` with input that is not a terminal is an ordinary POSIX invocation:
 	// interactive is about SEMANTICS - which signals are fatal, whether an error
@@ -592,9 +662,19 @@ int start_shell(int argc, char** argv, const char* own_path) {
 		// A pipe or a terminal leaves it inert and nothing below changes (#67).
 		lesh::runtime::script_input input{STDIN_FILENO};
 		const lesh::tl::string source = read_all(STDIN_FILENO);
-		return run_shell(source, pool, state, true, &input);
+		return run_shell(source, pool, state, true, &input, false, startup, prompts_on_pipe);
 	}
-	return run_interactive(state, pool, term_on_entry);
+	// A login shell's files first, as a script's: the terminal is the
+	// session's to take.
+	if (!startup.empty()) {
+		lesh::runtime::tree_walking_executor executor{pool, state};
+		for (const lesh::tl::string& file : startup) {
+			executor.run_startup_file(file);
+			if (executor.exit_requested())
+				return executor.finish(state.last_status());
+		}
+	}
+	return run_interactive(state, pool, term_on_entry, inv);
 }
 
 } // namespace

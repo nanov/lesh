@@ -1084,7 +1084,8 @@ namespace {
 
 enum class computed : uint8_t {
 	none, random, seconds, ostype, host, machtype, vendor, cputype, username, logname, status,
-	argc, oldpwd, epochseconds, epochrealtime, home, shellopts, bashopts
+	argc, oldpwd, epochseconds, epochrealtime, home, shellopts, bashopts,
+	shell
 };
 
 struct computed_row { std::string_view name; computed what; uint8_t shells; };
@@ -1100,6 +1101,7 @@ constexpr computed_row kComputedRows[] = {
 	{"HOME", computed::home, kZshHas}, {"EPOCHSECONDS", computed::epochseconds, kBashHas},
 	{"EPOCHREALTIME", computed::epochrealtime, kBashHas},
 	{"SHELLOPTS", computed::shellopts, kBashHas}, {"BASHOPTS", computed::bashopts, kBashHas},
+	{"SHELL", computed::shell, kBashHas},
 };
 constexpr name_filter kComputedNames = [] {
 	name_filter names;
@@ -1267,6 +1269,13 @@ bool shell_state::lookup_computed(std::string_view name, std::string_view& value
 			length = std::snprintf(text, room, "%s", user->pw_dir);
 			break;
 		}
+		case computed::shell: {
+			const passwd* const user = ::getpwuid(::getuid());
+			if (user == nullptr || user->pw_shell == nullptr)
+				return false;
+			length = std::snprintf(text, room, "%s", user->pw_shell);
+			break;
+		}
 		case computed::status: length = std::snprintf(text, room, "%d", last_status()); break;
 		case computed::argc:
 			length = std::snprintf(text, room, "%zu", positional_count());
@@ -1292,6 +1301,29 @@ bool shell_state::lookup_computed(std::string_view name, std::string_view& value
 		return false;
 	value = std::string_view{text, std::min(static_cast<size_t>(length), room - 1)};
 	return true;
+}
+
+void shell_state::start_as_bash(bool prompts_on_pipe) {
+	for (const bool set_names : {true, false}) {
+		const std::string_view name = set_names ? "SHELLOPTS" : "BASHOPTS";
+		const variable* const inherited = _vars.find(name);
+		if (inherited == nullptr)
+			continue;
+		const tl::string list{inherited->value.view()};
+		_vars.insert_or_assign(name, variable{std::string_view{}, true, false, false});
+		_exports_option_lists = true;
+		note_write(true);
+		take_bash_option_list(*this, set_names, list);
+	}
+	for (const char* const name : {"PS1", "PS2"}) {
+		const char* const inherited = std::getenv(name);
+		if (inherited != nullptr && _interactive)
+			(void)set_exported(name, inherited);
+		else if (!_interactive && name[2] == '1')
+			(void)unset(name);
+		else if (prompts_on_pipe && name[2] == '1')
+			(void)set(name, "\\s-\\v\\$ ");
+	}
 }
 
 // $SHELLOPTS and $BASHOPTS, which only bash has and nobody may write (#469).
@@ -2016,6 +2048,8 @@ bool shell_state::set_exported(std::string_view name, std::string_view value) {
 }
 
 void shell_state::mark_exported(std::string_view name) {
+	if (is_bash_option_list(name)) [[unlikely]]
+		_exports_option_lists = true;
 	const auto it = _vars.find(name);
 	if (it != nullptr) {
 		if (it->exported)
@@ -2461,6 +2495,10 @@ bool shell_state::apply_option_name(options& o, std::string_view name, bool enab
 // among the flags `$-` reports and dash prints it, so it is appended here.
 std::string_view shell_state::option_flags() const {
 	_option_flags.clear();
+	if (current_emulation().shell == emulation::bash) {
+		join_bash_flags(*this, _option_flags);
+		return _option_flags;
+	}
 	for (const auto& row : option_table())
 		if (row.letter != '\0' && _options.*row.field)
 			_option_flags.push_back(row.letter);
@@ -3508,8 +3546,23 @@ bool shell_state::lookup_key(std::string_view name, std::string_view key,
 }
 
 char** shell_state::environment_block() {
-	if (_env_built == _export_gen)
+	if (_env_built == _export_gen && !_exports_option_lists)
 		return _env_pointers.data();
+	// Their values are asked for here: nothing holds them (start_as_bash).
+	std::array<tl::string, 2> option_lists;
+	if (_exports_option_lists) [[unlikely]]
+		for (const bool set_names : {true, false}) {
+			const std::string_view name = set_names ? "SHELLOPTS" : "BASHOPTS";
+			const variable* const v = _vars.find(name);
+			if (v == nullptr || !v->exported || !is_bash_option_list(name))
+				continue;
+			tl::string& entry = option_lists[set_names ? 0 : 1];
+			entry.assign(name);
+			entry.push_back('=');
+			tl::string names;
+			join_bash_options(*this, set_names, names);
+			entry.append(names.view());
+		}
 	// Sized first, so the bytes are placed once and no pointer is taken into a
 	// buffer that could still move.
 	//
@@ -3529,6 +3582,8 @@ char** shell_state::environment_block() {
 		bytes += name.size() + 1 + var.value.size() + 1;
 		++count;
 	});
+	for (const tl::string& entry : option_lists)
+		bytes += entry.empty() ? 0 : (++count, entry.size() + 1);
 	_env_bytes.resize(bytes);
 	_env_pointers.clear();
 	_env_pointers.reserve(count + 1);
@@ -3545,6 +3600,14 @@ char** shell_state::environment_block() {
 		at += var.value.size();
 		*at++ = '\0';
 	});
+	for (const tl::string& entry : option_lists) {
+		if (entry.empty())
+			continue;
+		_env_pointers.push_back(at);
+		std::memcpy(at, entry.data(), entry.size());
+		at += entry.size();
+		*at++ = '\0';
+	}
 	_env_pointers.push_back(nullptr);
 	_env_built = _export_gen;
 	++_env_rebuilds;

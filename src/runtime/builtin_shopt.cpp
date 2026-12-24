@@ -21,17 +21,19 @@ namespace {
 // turning it on is refused.
 struct set_name {
 	std::string_view name;
+	char letter = '\0';
 	bool lacking = false;
 };
 constexpr std::array kSetNames = {
-	set_name{"allexport"}, set_name{"braceexpand"}, set_name{"emacs"}, set_name{"errexit"},
-	set_name{"errtrace", true}, set_name{"functrace", true}, set_name{"hashall"},
-	set_name{"histexpand"}, set_name{"history", true}, set_name{"ignoreeof"},
-	set_name{"interactive-comments"}, set_name{"keyword", true}, set_name{"monitor"},
-	set_name{"noclobber"}, set_name{"noexec"}, set_name{"noglob"}, set_name{"nolog"},
-	set_name{"notify"}, set_name{"nounset"}, set_name{"onecmd", true}, set_name{"physical"},
-	set_name{"pipefail"}, set_name{"posix", true}, set_name{"privileged"}, set_name{"verbose"},
-	set_name{"vi"}, set_name{"xtrace"},
+	set_name{"allexport", 'a'}, set_name{"braceexpand", 'B'}, set_name{"emacs"},
+	set_name{"errexit", 'e'}, set_name{"errtrace", 'E', true}, set_name{"functrace", 'T', true},
+	set_name{"hashall", 'h'}, set_name{"histexpand", 'H'}, set_name{"history", '\0', true},
+	set_name{"ignoreeof"}, set_name{"interactive-comments"}, set_name{"keyword", 'k', true},
+	set_name{"monitor", 'm'}, set_name{"noclobber", 'C'}, set_name{"noexec", 'n'},
+	set_name{"noglob", 'f'}, set_name{"nolog"}, set_name{"notify", 'b'}, set_name{"nounset", 'u'},
+	set_name{"onecmd", 't', true}, set_name{"physical", 'P'}, set_name{"pipefail"},
+	set_name{"posix", '\0', true}, set_name{"privileged", 'p'}, set_name{"verbose", 'v'},
+	set_name{"vi"}, set_name{"xtrace", 'x'},
 };
 
 const set_name* find_set_name(std::string_view name) noexcept {
@@ -48,6 +50,8 @@ std::string_view spelling(const set_name& one) noexcept {
 bool set_name_on(const shell_state& state, const set_name& one) {
 	if (one.name == "history")
 		return state.interactive();
+	if (one.name == "monitor")
+		return state.opts().monitor || state.forms_process_groups();
 	return !one.lacking && query_option(state, spelling(one)) == option_query::on;
 }
 
@@ -74,7 +78,7 @@ constexpr size_t kSetWidth = 15;
 bool shopt_value(const shell_state& state, size_t row) {
 	const shopt::descriptor& d = shopt::kTable[row];
 	if (d.what == shopt::kind::state)
-		return d.name == "login_shell" && query_option(state, "login") == option_query::on;
+		return d.name == "login_shell" && state.login_shell();
 	return state.shopt_on(row);
 }
 
@@ -86,7 +90,68 @@ option_change set_bash_option(shell_state& state, std::string_view name, bool en
 		return option_change::unknown;
 	if (one->lacking)
 		return enable == set_name_on(state, *one) ? option_change::applied : option_change::refused;
+	if (one->name == "monitor") {
+		state.mutable_opts().monitor = enable;
+		return option_change::applied;
+	}
 	return change_option_word(state, spelling(*one), enable);
+}
+
+std::string_view bash_option_name(char letter) noexcept {
+	for (const set_name& one : kSetNames)
+		if (one.letter == letter && letter != '\0')
+			return one.name;
+	return {};
+}
+
+bool is_bash_option_name(std::string_view name) noexcept {
+	return find_set_name(name) != nullptr;
+}
+
+bool is_bash_option_on(const shell_state& state, std::string_view name) {
+	const set_name* const one = find_set_name(name);
+	return one != nullptr && set_name_on(state, *one);
+}
+
+void join_bash_flags(const shell_state& state, lesh::tl::string& out) {
+	for (const char letter : std::string_view{"abefhikmnptuvxBCEHPT"})
+		if (letter == 'i' ? state.interactive()
+		                  : set_name_on(state, *find_set_name(bash_option_name(letter))))
+			out.push_back(letter);
+	if (state.runs_command_string())
+		out.push_back('c');
+	else if (state.reads_commands_from_stdin())
+		out.push_back('s');
+}
+
+void take_bash_option_list(shell_state& state, bool set_names, std::string_view list) {
+	while (!list.empty()) {
+		const size_t colon = list.find(':');
+		const std::string_view name = list.substr(0, colon);
+		list.remove_prefix(colon == std::string_view::npos ? list.size() : colon + 1);
+		if (set_names) {
+			if (set_bash_option(state, name, true) == option_change::unknown)
+				report("%.*s: invalid option name", static_cast<int>(name.size()), name.data());
+		} else if (const int row = shopt::row(name); row >= 0) {
+			(void)change_shopt(state, static_cast<size_t>(row), true);
+		}
+	}
+}
+
+option_change change_shopt(shell_state& state, size_t row, bool on) {
+	const shopt::descriptor& d = shopt::kTable[row];
+	// bash answers 0 and changes nothing.
+	if (d.what == shopt::kind::state)
+		return option_change::applied;
+	if (d.what == shopt::kind::fixed)
+		return on == d.on_by_default ? option_change::applied : option_change::refused;
+	state.set_shopt(row, on);
+	return option_change::applied;
+}
+
+void list_shopt(const shell_state& state, output_sink& out, bool reusable) {
+	for (size_t row = 0; row < shopt::kTable.size(); ++row)
+		put_line(out, shopt::kTable[row].name, shopt_value(state, row), kShoptWidth, reusable, false);
 }
 
 void list_bash_options(const shell_state& state, output_sink& out, bool reusable) {
@@ -182,18 +247,10 @@ builtin_result builtin_shopt(shell_state& state, char** argv) {
 			}
 			continue;
 		}
-		const shopt::descriptor& d = shopt::kTable[static_cast<size_t>(row)];
-		// bash answers 0 and changes nothing.
-		if (d.what == shopt::kind::state)
-			continue;
-		if (d.what == shopt::kind::fixed) {
-			if (set != d.on_by_default) {
-				report("shopt: %s: not supported", *word);
-				status = 1;
-			}
-			continue;
+		if (change_shopt(state, static_cast<size_t>(row), set) == option_change::refused) {
+			report("shopt: %s: not supported", *word);
+			status = 1;
 		}
-		state.set_shopt(static_cast<size_t>(row), set);
 	}
 	return {status};
 }

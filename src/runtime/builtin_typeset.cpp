@@ -1169,6 +1169,16 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 			const std::string_view arg{*p};
 			const std::string_view name = arg.substr(0, arg.find('='));
 			const shell_state::variable_row* row = find_row(rows, name);
+			// bash declares what nothing has assigned too: $SECONDS, $SHELLOPTS.
+			if (std::string_view value; bash_shell && (row == nullptr || !row->assigned) &&
+			                            state.computed_value(name, value)) {
+				const shell_state::variable_row computed{
+					.name = name, .value = value, .assigned = true,
+					.exported = row != nullptr && row->exported,
+					.readonly = state.is_bash_option_list(name)};
+				put_declaration(out, state, describe(state, computed), o.print_style);
+				continue;
+			}
 			if (row != nullptr && (row->assigned || row->readonly || row->exported ||
 			                       state.current_emulation().shell == emulation::bash)) {
 				put_declaration(out, state, describe(state, *row), o.print_style);

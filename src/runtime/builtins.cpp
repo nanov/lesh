@@ -839,6 +839,8 @@ bool is_test_unary(std::string_view op) {
 			return true;
 		// zsh's and bash's: a variable, and a file modified since it was read.
 		case 'v': case 'N': return t_test_shell != nullptr;
+		// bash's `test -o NAME`: an option that is on.
+		case 'o': return t_test_shell != nullptr && !t_test_zsh;
 		default: return false;
 	}
 }
@@ -906,6 +908,8 @@ bool test_unary(std::string_view op, const char* operand, test_failure& fail) {
 	}
 	if (op == "-v")
 		return test_variable(*t_test_shell, text);
+	if (op == "-o")
+		return is_bash_option_on(*t_test_shell, text);
 	// -h and -L ask about the LINK, so they must not follow it; everything else
 	// follows, which is why there are two stat calls rather than one.
 	struct stat info {};
@@ -2136,6 +2140,44 @@ builtin_result set_array_operand(shell_state& state, char** argv) {
 	return {0};
 }
 
+// Whether an option word holds one of the letters only bash has (#469), which
+// kSet does not name: `set -E`, `set -Eeuo pipefail`.
+bool has_bash_letter(const char* word) {
+	return word != nullptr && (word[0] == '-' || word[0] == '+') &&
+	       word[1] != '-' && std::strpbrk(word + 1, "BEHPTkpt") != nullptr;
+}
+
+// Such a word, in the bash preset: the words it took, or 0 with the error
+// reported.
+[[gnu::cold]] size_t apply_bash_word(shell_state& state, char** word) {
+	size_t taken = 1;
+	const bool on = (*word)[0] == '-';
+	for (const char* letter = *word + 1; *letter != '\0'; ++letter) {
+		std::string_view name = bash_option_name(*letter);
+		if (*letter == 'o') {
+			if (word[taken] == nullptr) {
+				output_sink out{state.captured_output()};
+				list_bash_options(state, out, !on);
+				continue;
+			}
+			name = word[taken++];
+		}
+		switch (name.empty() ? option_change::unknown : set_bash_option(state, name, on)) {
+			case option_change::applied: break;
+			case option_change::refused:
+				report("set: %.*s: not supported", static_cast<int>(name.size()), name.data());
+				return 0;
+			case option_change::unknown:
+				if (*letter == 'o')
+					report("set: %.*s: invalid option name", static_cast<int>(name.size()), name.data());
+				else
+					report("set: -%c: invalid option", *letter);
+				return 0;
+		}
+	}
+	return taken;
+}
+
 builtin_result builtin_set(shell_state& state, char** argv) {
 	if (argv[1] == nullptr) {
 		print_variables(state);
@@ -2164,6 +2206,14 @@ builtin_result builtin_set(shell_state& state, char** argv) {
 	bool separator = false;
 	for (;;) {
 		scan.name = {};
+		if (has_bash_letter(cur[1]) && state.current_emulation().shell == emulation::bash) [[unlikely]] {
+			const size_t taken = apply_bash_word(state, cur + 1);
+			if (taken == 0)
+				return {2};
+			static_cast<shell_state::options&>(scan) = state.opts();
+			cur += taken;
+			continue;
+		}
 		const option_word step = next_option_word(kSet, cur, scan);
 		state.mutable_opts() = scan;
 		if (step.err) {

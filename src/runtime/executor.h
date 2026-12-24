@@ -169,6 +169,13 @@ public:
 	// test's: a test's executor runs in the test process.
 	void set_last_in_place(bool on) noexcept { _input_is_the_shell = on; }
 
+	// A STARTUP FILE (#469): `.` on `path`, saying nothing when it is not
+	// there. The caller asks exit_requested() before it goes on.
+	void run_startup_file(std::string_view path);
+	// bash's interactive shell on input that is not a terminal: before each
+	// command `run_input` reads, $PROMPT_COMMAND runs and $PS1 goes to stderr.
+	void set_prompts_on_pipe(bool on) noexcept { _prompts_on_pipe = on; }
+
 	// `eval SOURCE` without the word: in this environment, one command at a
 	// time, under the same 500-deep bound as `eval` and `.`. Lua's `lesh.cmd`
 	// (#258) is the caller - a foreign entry that re-enters the shell is a
@@ -1865,6 +1872,8 @@ private:
 	bool _claim_is_shells = false;
 	// Set by main for `-c`: see set_last_in_place.
 	bool _input_is_the_shell = false;
+	bool _prompts_on_pipe = false;
+	void prompt_on_pipe();
 	// Set by break, continue and return; consumed by the enclosing loop or
 	// function. _flow_level implements `break 2`.
 	control_flow _flow = control_flow::normal;
