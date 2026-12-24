@@ -1077,17 +1077,14 @@ bool shell_state::lookup(std::string_view name, std::string_view& value) const {
 	// Not in the map also means NOT EXPORTED, which is what dash does: `env` in a
 	// dash script lists no LINENO.
 	if (name == "LINENO") {
-		const uint32_t line = _lineno_pin != 0 && _lineno_pin_level == scope_level()
-		                          ? _lineno_pin
-		                          : where().line;
 		// Zero means no command is running - startup, or the shell's own command
 		// line. POSIX leaves LINENO unspecified outside a script or function, and
 		// reporting ABSENT there is what lets `${LINENO-x}` say so.
-		if (line == 0)
+		if (_origin == nullptr && _lineno_pin.line == 0)
 			return false;
 		const auto [end, ec] = std::to_chars(_lineno_digits.data(),
 		                                     _lineno_digits.data() + _lineno_digits.size(),
-		                                     line);
+		                                     lineno());
 		if (ec != std::errc{})
 			return false;
 		value = std::string_view{_lineno_digits.data(),

@@ -983,14 +983,23 @@ public:
 	[[nodiscard]] std::optional<int> trap_entry_status() const noexcept {
 		return _trap_entry_status;
 	}
-	// zsh's and bash's DEBUG trap reads the line of the command it runs
-	// before, not one of its own text (#428): non-zero, `$LINENO` is this.
-	// Not in a function the trap calls, which reads its own lines.
-	void pin_lineno(uint32_t line) noexcept {
-		_lineno_pin = line;
-		_lineno_pin_level = scope_level();
+	// A trap reads the line of the command it runs at, not one of its own text
+	// (#428): zsh's every trap, bash's DEBUG. Not in a function the trap calls,
+	// which reads its own lines. `line` is one more than the line, 0 for none.
+	struct lineno_pin {
+		uint32_t line = 0;
+		uint32_t level = 0;
+	};
+	[[nodiscard]] lineno_pin lineno_pin_now() const noexcept { return _lineno_pin; }
+	void set_lineno_pin(lineno_pin pin) noexcept { _lineno_pin = pin; }
+	void pin_lineno() noexcept { _lineno_pin = {lineno() + 1, scope_level()}; }
+	// The line `$LINENO` says: zsh counts a function's from its definition.
+	[[nodiscard]] uint32_t lineno() const noexcept {
+		if (_lineno_pin.line != 0 && _lineno_pin.level == scope_level())
+			return _lineno_pin.line - 1;
+		const uint32_t line = where().line;
+		return like_zsh() ? _zsh_frame.relative(line) : line;
 	}
-	[[nodiscard]] uint32_t lineno_pin() const noexcept { return _lineno_pin; }
 
 	// $0 is the shell or script name; $1.. are the positional parameters. Held
 	// separately from variables because they are not variables: they have no
@@ -3260,8 +3269,7 @@ private:
 	mutable lesh::tl::vector<char> _status_bytes;
 	mutable lesh::tl::vector<uint32_t> _status_ends;
 	// The DEBUG trap's `$LINENO` (#428); see pin_lineno. Last, as above.
-	uint32_t _lineno_pin = 0;
-	uint32_t _lineno_pin_level = 0;
+	lineno_pin _lineno_pin;
 };
 
 } // namespace lesh::runtime

@@ -71,6 +71,26 @@ private:
 	shell_state::command_origin _saved;
 };
 
+// Pins `$LINENO` where it is for a trap action, or frees it for an `eval` in
+// one, which counts its own lines.
+class lineno_pin_guard : private unwind_canary::guard {
+public:
+	lineno_pin_guard(shell_state& state, bool pin) noexcept
+		: _state(state), _saved(state.lineno_pin_now()) {
+		if (pin)
+			state.pin_lineno();
+		else
+			state.set_lineno_pin({});
+	}
+	~lineno_pin_guard() { _state.set_lineno_pin(_saved); }
+	lineno_pin_guard(const lineno_pin_guard&) = delete;
+	lineno_pin_guard& operator=(const lineno_pin_guard&) = delete;
+
+private:
+	shell_state& _state;
+	shell_state::lineno_pin _saved;
+};
+
 // What zsh calls the running code for a diagnostic (shell_state::zsh_frame),
 // set for a call, an `eval` or a dot script and the caller's put back however
 // it ends.
@@ -2972,6 +2992,11 @@ int tree_walking_executor::run_input(std::string_view source, bool echo_when_ver
 		if (_input_is_the_shell && only_comments_left(source, at)) [[unlikely]]
 			claim_last_command(parsed, parsed.root(), /*shells_own=*/true);
 		status = run_parsed(parsed);
+		// zsh's EXIT trap reads the line the shell ended on, and nothing knows it
+		// once this tree is gone. run_exit_trap's pin takes it over.
+		if ((_exit_requested || at >= source.size()) && !_defer_exit_trap && _state.like_zsh() &&
+		    _state.signals().disposition_of(kExitTrap) == disposition::handler) [[unlikely]]
+			_state.pin_lineno();
 		_state.forget_origin(parsed);
 		// THIS is the prompt an interrupted command returns to (#52). Clearing the
 		// unwind here and not in run_parsed is what makes the interrupt travel out of
@@ -3336,7 +3361,7 @@ int tree_walking_executor::run_command_list(const tree& t, node_index list,
 	uint8_t done = 0;
 	if (!_status_tested && _errexit_suppressed == 0 &&
 	    _state.signals().disposition_of(kZerrTrap) == disposition::handler &&
-	    !_zerr_running) {
+	    !zerr_trap_blocked()) {
 		run_zerr_trap(status);
 		// What the body's commands left is theirs; this status is still this
 		// command's. Marked done once errexit and errreturn have had it.
@@ -3361,7 +3386,7 @@ int tree_walking_executor::run_command_list(const tree& t, node_index list,
 [[gnu::cold, gnu::noinline]] void tree_walking_executor::zerr_on_return(int status) {
 	if (_status_tested != 0 || _errexit_suppressed != 0 ||
 	    _state.signals().disposition_of(kZerrTrap) != disposition::handler ||
-	    _zerr_running)
+	    zerr_trap_blocked())
 		return;
 	// The trap body runs as commands do, not inside the unwind it interrupts.
 	_flow = control_flow::normal;
@@ -3384,6 +3409,7 @@ int tree_walking_executor::run_command_list(const tree& t, node_index list,
 	_state.set_trap_entry_status(status);
 	_zerr_running = true;
 	const bool function = _state.signals().is_function_trap(kZerrTrap);
+	const lineno_pin_guard line{_state, _state.like_zsh()};
 	const int in_trap = function ? call_trap_function(kZerrTrap)
 	                             : run_source(tl::string{_state.signals().trap_command(kZerrTrap)});
 	_zerr_running = false;
@@ -3441,9 +3467,11 @@ int tree_walking_executor::run_command_list(const tree& t, node_index list,
 	const std::optional<int> outer = _state.trap_entry_status();
 	_state.set_trap_entry_status(saved);
 	_debug_running = true;
-	_state.pin_lineno(_state.where().line);
-	const int in_trap = run_trap_action(kDebugTrap, function, command);
-	_state.pin_lineno(0);
+	int in_trap = 0;
+	{
+		const lineno_pin_guard line{_state, true};
+		in_trap = run_trap_action(kDebugTrap, function, command);
+	}
 	_debug_running = false;
 	_state.set_trap_entry_status(outer);
 	bool skip = false;
@@ -3611,8 +3639,10 @@ void bash_command_text(tl::string& out, const tree& t, node_index n) {
 // run_pending_traps runs per command, with the snapshot's frame.
 [[gnu::cold, gnu::noinline]] int tree_walking_executor::run_trap_action(int signo, bool function,
                                                                        const tl::string& command) {
-	if (!function && _state.statuses_style() != shell_state::status_style::bash)
+	if (!function && _state.statuses_style() != shell_state::status_style::bash) {
+		const lineno_pin_guard line{_state, _state.like_zsh()};
 		return run_source(command);
+	}
 	const shell_state::status_hold statuses{_state};
 	return function ? call_trap_function(signo) : run_source(command);
 }
@@ -3658,6 +3688,7 @@ void bash_command_text(tl::string& out, const tree& t, node_index n) {
 			_state.restore_command_origin(caller);
 		}
 	} else {
+		const lineno_pin_guard line{_state, _state.like_zsh()};
 		in_trap = run_source(taken.command);
 	}
 	_state.set_trap_entry_status(outer);
@@ -3850,7 +3881,10 @@ bool tree_walking_executor::run_exit_trap(int& status) {
 	// `trap exit EXIT; (exit 2); exit` exits 2 (exit-p.tst).
 	const std::optional<int> outer = _state.trap_entry_status();
 	_state.set_trap_entry_status(_state.last_status());
-	const int in_trap = function ? call_trap_function(kExitTrap) : run_source(command);
+	const int in_trap = [&] {
+		const lineno_pin_guard line{_state, _state.like_zsh()};
+		return function ? call_trap_function(kExitTrap) : run_source(command);
+	}();
 	_state.set_trap_entry_status(outer);
 	const bool exited_here = _exit_requested;
 	_exit_requested = already_exiting || exited_here;
@@ -5056,6 +5090,7 @@ int tree_walking_executor::run_autoload(char** argv) {
 // `. ./config` able to set variables the caller then reads.
 int tree_walking_executor::run_eval_builtin(std::string_view source) {
 	const zsh_frame_guard frame{_state, {"(eval)", 0}};
+	const lineno_pin_guard line{_state, false};
 	// Whole in the zsh and lesh presets, as zsh reads it; one command at a time
 	// in sh and bash, as dash and bash do (#398, see run_source).
 	const emulation shell = _state.current_emulation().shell;
@@ -5124,12 +5159,16 @@ int tree_walking_executor::run_source(std::string_view source, bool echo_as_read
 		_state.forget_origin(parsed);
 		return status;
 	}
+	const shell_state::command_origin outer = _state.command_origin_now();
 	size_t at = 0;
 	while (at < source.size()) {
 		const size_t from = at;
 		nested.reset(nothing_parsed);
 		const shell_state::alias_hold hold{_state};
-		const tree parsed = syntax::parse_next_command(nested, source, at, &_state);
+		tree parsed = syntax::parse_next_command(nested, source, at, &_state);
+		// A `$( )` or `<( )` body counts its lines from the command it is in.
+		if (claim_last)
+			parsed.set_outer(outer.tree, outer.offset);
 		// `set -v` writes input to standard error AS IT IS READ, and a dot script is
 		// input: dash echoes each of its commands, in the script's own bytes, right
 		// where this reads them. lesh echoed the `. ./script` line and then nothing,
@@ -11898,7 +11937,8 @@ substitution_result tree_walking_executor::capture(std::string_view code,
 	// A body the shell runs itself - spawned, a builtin, a layer - must leave
 	// the caller's $pipestatus as a forked one does (#421).
 	const shell_state::status_hold statuses{_state};
-	const tree inner = syntax::parse(inner_pool, code, &_state);
+	tree inner = syntax::parse(inner_pool, code, &_state);
+	inner.set_outer(_state.command_origin_now().tree, _state.command_origin_now().offset);
 	// has_errors() and never incomplete(): the body arrived whole, so there is no
 	// more input to continue it with - the same reading run_parsed gives the top
 	// level, and the reason `$(if true` and `$(if true)` answer alike.

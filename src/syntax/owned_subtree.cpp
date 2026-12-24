@@ -6,6 +6,13 @@
 
 namespace lesh::syntax {
 
+void tree::resolve_outer() const noexcept {
+	const tree& outer = *_outer;
+	_outer = nullptr;
+	const uint32_t offset = outer.invocation_of(_outer_offset).offset;
+	_first_line = outer.first_line() + source_map{outer.source()}.at(offset).line - 1;
+}
+
 namespace {
 
 constexpr uint32_t kNone = std::numeric_limits<uint32_t>::max();

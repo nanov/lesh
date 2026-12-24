@@ -1860,6 +1860,10 @@ private:
 	// The ZERR trap's body is running, and does not run again for its own
 	// failures (_trap_running's, for the one condition that is not a signal).
 	bool _zerr_running = false;
+	// Not from its own body; zsh's from no trap's.
+	[[nodiscard]] bool zerr_trap_blocked() const noexcept {
+		return _zerr_running || (_state.like_zsh() && _state.trap_entry_status().has_value());
+	}
 	// The DEBUG trap's body is running (#428): it never runs for its own
 	// commands. And bash's pipeline or `&` that ran it in the parent for the
 	// commands it starts, which do not run it again.
