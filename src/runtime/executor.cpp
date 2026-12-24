@@ -3208,8 +3208,10 @@ void tree_walking_executor::run_startup_file(std::string_view path) {
 
 // bash runs $PROMPT_COMMAND, or each element of the Array of that name, as
 // commands of its own; an error in one is reported and the next line is read.
-[[gnu::cold, gnu::noinline]] void tree_walking_executor::prompt_on_pipe() {
+[[gnu::cold, gnu::noinline]] void tree_walking_executor::run_prompt_command() {
 	const int status = _state.last_status();
+	// $PIPESTATUS is the command line's in the commands and after them.
+	const shell_state::status_hold statuses{_state};
 	tl::vector<tl::string> commands;
 	if (parameter_value value; _state.lookup_value("PROMPT_COMMAND", value)) {
 		if (value.is_array)
@@ -3222,10 +3224,17 @@ void tree_walking_executor::run_startup_file(std::string_view path) {
 		(void)run_source(command);
 		if (_exit_requested)
 			return;
+		// An aborted one abandoned its own line, not the next one.
+		if (_flow == control_flow::interrupted)
+			_flow = control_flow::normal;
 		_state.set_last_status(status);
 	}
+}
+
+[[gnu::cold, gnu::noinline]] void tree_walking_executor::prompt_on_pipe() {
+	run_prompt_command();
 	std::string_view text;
-	if (!_state.lookup("PS1", text))
+	if (_exit_requested || !_state.lookup("PS1", text))
 		return;
 	tl::string shown;
 	expand_prompt(_state, tl::string{text}, prompt_expansion::full, shown);

@@ -7775,6 +7775,49 @@ TEST(UiPtyExecution, ZshStyleHookFunctionsRunInBothModes) {
 	}
 }
 
+// bash's $PROMPT_COMMAND (#469): before every prompt, the first one included,
+// each element a command of its own, with the line's `$?` and leaving it. One
+// that fails or will not parse costs its own output; one that exits ends the
+// session. The lesh preset has no such variable.
+TEST(UiPtyExecution, PromptCommandRunsBeforeEachPromptInTheBashPreset) {
+	const std::string rc = std::string{kRc} +
+	                       "emulate bash\nPROMPT_COMMAND=('echo \"PC-$?\"' 'echo ${x?}' 'if' false 'echo last')\n";
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{rc};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for("PC-0")) << mode_name(execution) << ": saw: " << shell.seen();
+		ASSERT_TRUE(shell.wait_for("last")) << mode_name(execution) << ": saw: " << shell.seen();
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("(exit 4)\r");
+		EXPECT_TRUE(shell.wait_for("PC-4")) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("echo \"status-$?\"\r");
+		EXPECT_TRUE(shell.wait_for("status-4")) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("emulate zsh; echo gone-$?\r");
+		EXPECT_TRUE(shell.wait_for("gone-0")) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("(exit 6)\r");
+		shell.type("emulate bash; PROMPT_COMMAND='exit 5'\r");
+		const std::optional<int> status = shell.reap();
+		ASSERT_TRUE(status.has_value()) << mode_name(execution) << ": saw: " << shell.seen();
+		EXPECT_TRUE(WIFEXITED(*status) && WEXITSTATUS(*status) == 5) << mode_name(execution);
+		EXPECT_EQ(shell.seen().find("PC-6"), std::string::npos) << mode_name(execution);
+	}
+}
+
+// bash's `suspend` (#469): the shell stops, and reads on after SIGCONT.
+TEST(UiPty, SuspendStopsTheShellUntilItIsContinued) {
+	const scratch_home home{std::string{kRc} + "emulate bash\n"};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt)) << "saw: " << shell.seen();
+	shell.type("suspend; echo back-$?\r");
+	int status = 0;
+	ASSERT_EQ(::waitpid(shell.child(), &status, WUNTRACED), shell.child());
+	ASSERT_TRUE(WIFSTOPPED(status)) << status;
+	ASSERT_EQ(::kill(shell.child(), SIGCONT), 0);
+	EXPECT_TRUE(shell.wait_for("back-0")) << "saw: " << shell.seen();
+}
+
 // The directory zsh's own add-zsh-hook lives in, from the zsh on $PATH, or
 // empty when there is none (#368).
 std::string zsh_add_zsh_hook_directory() {

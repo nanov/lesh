@@ -56,6 +56,9 @@ enum class builtin_kind {
 // disagreed: `test` and `readonly` were classified with no handler anywhere, so
 // the command search never reached PATH and `test 1 = 2` silently succeeded (#35).
 [[nodiscard]] builtin_kind classify_builtin(std::string_view name) noexcept;
+struct builtin_descriptor;
+// The first of the builtins only some presets have (builtins.cpp).
+[[nodiscard]] const builtin_descriptor* first_gated_builtin() noexcept;
 
 // The names a variable write must do more than store (#327), visible so a test
 // can pin the precheck to the lists it summarises (#326). Defined in
@@ -1751,6 +1754,19 @@ public:
 	// bash's dot scripts running now, where `return` has something to end.
 	[[nodiscard]] uint32_t& dot_depth() noexcept { return _dot_depth; }
 	// What bash settles once at its start: a login shell (`-l`), and `-c`.
+	// bash's `enable` (#469). The command search looks closer at every builtin
+	// from `gated_builtins` on, which is all of them once one is disabled.
+	[[nodiscard]] const builtin_descriptor* gated_builtins() const noexcept { return _gated_builtins; }
+	[[nodiscard]] bool builtin_disabled(size_t row) const noexcept {
+		return (_disabled_builtins[row / 64] >> (row % 64) & 1u) != 0;
+	}
+	void disable_builtin(size_t row, bool off, const builtin_descriptor* all,
+	                     const builtin_descriptor* some) noexcept {
+		const uint64_t bit = uint64_t{1} << (row % 64);
+		uint64_t& word = _disabled_builtins[row / 64];
+		word = off ? word | bit : word & ~bit;
+		_gated_builtins = (_disabled_builtins[0] | _disabled_builtins[1]) != 0 ? all : some;
+	}
 	void set_login_shell(bool on) noexcept { _login_shell = on; }
 	[[nodiscard]] bool login_shell() const noexcept { return _login_shell; }
 	// Whether `code`, or a function it may call, reads bash's $BASHPID: then
@@ -3076,6 +3092,8 @@ private:
 	[[nodiscard]] bool answer_calls(std::string_view name, parameter_value& out) const;
 	[[nodiscard]] uint32_t line_of_call(const call_frame& frame) const noexcept;
 	int _status_before_return = 0;
+	const builtin_descriptor* _gated_builtins = first_gated_builtin();
+	std::array<uint64_t, 2> _disabled_builtins{};  // a bit per registry row
 	bool _login_shell = false;
 	bool _runs_command_string = false;
 	// $SHELLOPTS or $BASHOPTS is exported: a child's environment is built anew

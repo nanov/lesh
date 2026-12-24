@@ -175,6 +175,8 @@ public:
 	// bash's interactive shell on input that is not a terminal: before each
 	// command `run_input` reads, $PROMPT_COMMAND runs and $PS1 goes to stderr.
 	void set_prompts_on_pipe(bool on) noexcept { _prompts_on_pipe = on; }
+	// $PROMPT_COMMAND on its own: the terminal session's, before each prompt.
+	void run_prompt_command();
 
 	// `eval SOURCE` without the word: in this environment, one command at a
 	// time, under the same 500-deep bound as `eval` and `.`. Lua's `lesh.cmd`
