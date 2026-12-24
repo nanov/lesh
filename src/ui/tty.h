@@ -14,6 +14,9 @@
 // `tcsetpgrp`, `tcgetpgrp` and `TIOCGWINSZ` appear in tty.cpp and nowhere else
 // in the tree above the runtime.
 //
+// `read -s` is the one exception (#467): it turns ECHO off for the line it reads
+// and puts it back before it returns, while a command holds the terminal.
+//
 // THE RULE'S SCOPE, clarified by #158 decision 1 and landed by #159: *outside
 // the loop, IN THE SHELL PROCESS*, is a defect. There is one sanctioned seam
 // outside it, and it is a seam rather than a second owner because both halves

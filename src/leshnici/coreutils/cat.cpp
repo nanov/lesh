@@ -331,7 +331,7 @@ runtime::builtin_result builtin_cat(runtime::shell_state&, const runtime::builti
 	const output_scope output{ctx};
 	const auto parsed = args::parse(kCat, argv);
 	if (parsed.err)
-		return {runtime::report_option_error("cat", parsed.err)};
+		return {runtime::report_option_error("cat", parsed.err, /*coreutils=*/true)};
 	const cat_format format = fold(parsed.opts);
 
 	// The output block and the two counters live HERE, across every operand, for

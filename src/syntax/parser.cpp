@@ -421,7 +421,9 @@ private:
 	// grammar takes a `;` after one, `a & ; b` and `a &| ; b`, so there every
 	// item counts.
 	bool refuse_stray_separator(bool after_item) noexcept {
-		if (after_item || peek().kind == token_kind::newline)
+		// zsh reads a `;` as a newline here too: `; echo a`, `echo a; ; echo b`.
+		if (after_item || peek().kind == token_kind::newline ||
+		    (_zsh_grammar && peek().kind == token_kind::semi))
 			return false;
 		_scratch.push(error_node(advance(), parse_error::unexpected_operator));
 		return true;
@@ -719,7 +721,8 @@ private:
 		uint32_t stray = no_token;
 		for (;;) {
 			if (is_separator(peek().kind)) {
-				if (!after_item && peek().kind != token_kind::newline && stray == no_token)
+				if (!after_item && peek().kind != token_kind::newline && stray == no_token &&
+				    !(_zsh_grammar && peek().kind == token_kind::semi))
 					stray = _index;
 				after_item = false;
 				advance();
@@ -797,6 +800,9 @@ private:
 		return require_list(parse_compound_list(), defect);
 	}
 
+	// A do-group's list, which zsh too lets be empty: `while false; do done`.
+	node_index do_body(parse_error& defect) noexcept { return if_body(defect); }
+
 	node_index parse_if() noexcept {
 		const uint32_t first = _index;
 		const uint32_t mark = mark_scratch();
@@ -810,7 +816,7 @@ private:
 			// three lists is a required `compound_list` and an empty one is a syntax
 			// error - the condition of the `if` and of each `elif`, each body, and the
 			// `else` part below (#58).
-			_scratch.push(require_list(parse_condition(), defect));  // condition
+			_scratch.push(condition_list(defect));  // condition
 			if (_zsh_loops) [[unlikely]] {
 				const zsh_if_step step = zsh_if_body(pairs, defect);
 				if (step == zsh_if_step::next_condition)
@@ -857,12 +863,12 @@ private:
 		// condition reaches the ceiling in 40 seconds with a no-op body and about 100
 		// with `echo x`, and then returns 0 - so the ceiling turns an unbounded hang
 		// into a long one that reports SUCCESS for input dash refuses (#58).
-		_scratch.push(require_list(parse_condition(), defect));  // condition
+		_scratch.push(condition_list(defect));  // condition
 		if (_zsh_loops) [[unlikely]] {
 			zsh_body(defect, _short_loops);
 		} else {
 			if (require(reserved::kw_do, defect))
-				_scratch.push(require_list(parse_compound_list(), defect));  // body
+				_scratch.push(do_body(defect));  // body
 			require(reserved::kw_done, defect);
 		}
 
@@ -873,6 +879,17 @@ private:
 		n.last_token = _index > first ? _index - 1 : first;
 		commit_children(n, mark);
 		return _tree.add_node(n);
+	}
+
+	// What zsh takes as a `for` loop's name: an identifier, or digits.
+	[[nodiscard]] static bool loop_name(std::string_view text) noexcept {
+		const bool digits = !text.empty() && text[0] >= '0' && text[0] <= '9';
+		for (const char c : text)
+			if (!((c >= '0' && c <= '9') ||
+			      (!digits && ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' ||
+			                   static_cast<unsigned char>(c) >= 0x80 || c == '\\' || c == '\n'))))
+				return false;
+		return true;
 	}
 
 	node_index parse_for() noexcept {
@@ -903,7 +920,7 @@ private:
 				_scratch.push(parse_command_or_compound());
 			} else {
 				if (require(reserved::kw_do, defect))
-					_scratch.push(require_list(parse_compound_list(), defect));
+					_scratch.push(do_body(defect));
 				require(reserved::kw_done, defect);
 			}
 			if (_scratch.size() == mark)
@@ -927,7 +944,10 @@ private:
 		// name - `for 1 in a` - is a different refusal dash spells `Bad for loop
 		// variable`, and is not this one.
 		uint32_t name_token = _index;
-		if (peek().kind == token_kind::word)
+		if (peek().kind == token_kind::word && _zsh_grammar && !loop_name(text_of_token(_index)))
+			[[unlikely]]
+			_scratch.push(error_node(name_token = advance(), parse_error::unexpected_operator));
+		else if (peek().kind == token_kind::word)
 			name_token = advance();
 		else
 			record_missing(defect, parse_error::missing_operand);
@@ -995,7 +1015,7 @@ private:
 			zsh_body(defect, _short_loops && separated);
 		} else {
 			if (require(reserved::kw_do, defect))
-				_scratch.push(require_list(parse_compound_list(), defect));
+				_scratch.push(do_body(defect));
 			require(reserved::kw_done, defect);
 		}
 		return finish_for(first, mark, defect, name_token | flags, has_in);
@@ -1058,6 +1078,13 @@ private:
 	// list knows it is one by its depth, a member rather than a parameter, so
 	// parse_compound_list's frame - on every level of the recursion - does not
 	// grow for it (ParserStack).
+	// zsh lets a test be empty too, which is true: `if ; then echo a; fi`.
+	node_index condition_list(parse_error& defect) noexcept {
+		if (_zsh_grammar) [[unlikely]]
+			return parse_condition();
+		return require_list(parse_condition(), defect);
+	}
+
 	[[gnu::noinline]] node_index parse_condition() noexcept {
 		const uint32_t saved = _condition_depth;
 		_condition_depth = _zsh_loops ? _depth : kNoCondition;
@@ -1100,7 +1127,7 @@ private:
 	// defect.
 	[[gnu::noinline]] void zsh_body(parse_error& defect, bool short_ok) noexcept {
 		if (accept(reserved::kw_do)) {
-			_scratch.push(require_list(parse_compound_list(), defect));
+			_scratch.push(do_body(defect));
 			require(reserved::kw_done, defect);
 		} else if (peek_reserved() == reserved::kw_lbrace) {
 			_scratch.push(parse_brace_group());
@@ -1155,7 +1182,7 @@ private:
 		if (peek().kind == token_kind::semi)
 			advance();
 		++_foreach_depth;
-		_scratch.push(require_list(parse_compound_list(), defect));
+		_scratch.push(do_body(defect));
 		require(reserved::kw_end, defect);
 		--_foreach_depth;
 		return finish_for(first, mark, defect, name_token, true);
@@ -1205,6 +1232,10 @@ private:
 			// optional, so `case a in b) ;; esac` and `case a in esac` are both valid
 			// and dash runs them. The other exception is `program` itself (#58).
 			_scratch.push(parse_compound_list(/*empty_is_valid=*/true));
+
+			// zsh's `a) b) x;;`: nothing opened the second `)`.
+			if (peek().kind == token_kind::rparen && _zsh_grammar) [[unlikely]]
+				_scratch.push(error_node(advance(), parse_error::unexpected_operator));
 
 			// Read before the terminator is consumed, so the node records which one
 			// closed IT rather than whatever follows.
@@ -2117,6 +2148,39 @@ private:
 		return _tree.add_node(n);
 	}
 
+	// Whether a compound command starts here, after redirections alone.
+	[[nodiscard]] bool opens_after_redirect(bool assigned) const noexcept {
+		if (assigned)
+			return false;
+		if (peek().kind == token_kind::lparen || peek().kind == token_kind::arith_command)
+			return true;
+		switch (peek_reserved()) {
+			case reserved::kw_if:     case reserved::kw_while:   case reserved::kw_until:
+			case reserved::kw_for:    case reserved::kw_repeat:  case reserved::kw_foreach:
+			case reserved::kw_select: case reserved::kw_case:    case reserved::kw_lbrace:
+			case reserved::kw_dlbracket:
+				return true;
+			default:
+				return false;
+		}
+	}
+
+	// zsh's `>f { ... }`: the redirections in _scratch from `mark` on, and the
+	// compound command after them, as attach_trailing_redirects groups them.
+	[[gnu::noinline]] node_index redirected_compound(uint32_t first, uint32_t mark) noexcept {
+		const node_index compound = parse_command_or_compound();
+		_scratch.push(compound);
+		for (uint32_t i = static_cast<uint32_t>(_scratch.size()) - 1; i > mark; --i)
+			_scratch[i] = _scratch[i - 1];
+		_scratch[mark] = compound;
+		node n;
+		n.kind = node_kind::brace_group;
+		n.first_token = first;
+		n.last_token = _index > first ? _index - 1 : first;
+		commit_children(n, mark);
+		return _tree.add_node(n);
+	}
+
 	// Offers the word the parser is looking at to alias substitution.
 	//
 	// Called from two kinds of place. In COMMAND POSITION, because that is where
@@ -2635,6 +2699,22 @@ private:
 			    (t.flags & syntax::flag_literal) != 0 && t.length == 1 &&
 			    text_of_token(_index) == "}") [[unlikely]]
 				break;
+
+			// zsh keeps the word after redirections and assignments in command
+			// position: `>f for ...` is the loop redirected, and `A=b for` nothing.
+			if (_zsh_grammar && !seen_command_name && _scratch.size() > mark) [[unlikely]] {
+				bool assigned = false;
+				for (uint32_t i = mark; i < _scratch.size(); ++i)
+					assigned |= _tree[_scratch[i]].kind != node_kind::redirect &&
+					            _tree[_scratch[i]].kind != node_kind::here_doc;
+				if (opens_after_redirect(assigned))
+					return redirected_compound(first, mark);
+				if (const reserved r = peek_reserved(); r != reserved::none && r != reserved::kw_in &&
+				                                            (assigned || r != reserved::kw_time)) {
+					_scratch.push(error_node(advance(), parse_error::unexpected_operator));
+					continue;
+				}
+			}
 
 			if (t.kind == token_kind::word) {
 				// POSIX substitutes an alias for the COMMAND WORD, which is the first

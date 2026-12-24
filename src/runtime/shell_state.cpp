@@ -40,6 +40,7 @@
 #include <pwd.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/utsname.h>
 #include <unistd.h>
 
 #if defined(__APPLE__)
@@ -267,11 +268,11 @@ bool prompt_partner(std::string_view name, std::string_view& partner) noexcept {
 		case 5:  return name == "FPATH" || name == "fpath" || name == "SHLVL";
 		case 6:
 			return name == "OPTIND" || name == "BUFFER" || name == "CURSOR" ||
-			       name == "CDPATH" || name == "cdpath" || name == "PROMPT" || name == "LC_ALL";
+			       name == "CDPATH" || name == "cdpath" || name == "PROMPT" || name == "LC_ALL" || name == "RANDOM";
 		case 7:
 			return name == "LBUFFER" || name == "RBUFFER" || name == "MANPATH" ||
 			       name == "manpath" || name == "PROMPT2" || name == "PROMPT3" ||
-			       name == "PROMPT4" || name == "RPROMPT";
+			       name == "PROMPT4" || name == "RPROMPT" || name == "SECONDS";
 		case 8:
 			return name == "FUNCNEST" || name == "SAVEHIST" || name == "HISTSIZE" ||
 			       name == "MAILPATH" || name == "mailpath" || name == "NO_COLOR" ||
@@ -299,10 +300,34 @@ using write_hooks::is_terminal_setting;
 using write_hooks::is_ui_setting;
 using write_hooks::is_context_setting;
 
+// $SECONDS' clock. The counter itself on arm64, because every shell reads it once
+// at startup and clock_gettime there is a symbol to resolve first.
+int64_t monotonic_nanoseconds() noexcept {
+#if defined(__aarch64__)
+	uint64_t ticks = 0;
+	uint64_t frequency = 1;
+	asm volatile("mrs %0, cntvct_el0" : "=r"(ticks));
+	asm volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
+	return static_cast<int64_t>(ticks / frequency * 1'000'000'000 +
+	                            ticks % frequency * 1'000'000'000 / frequency);
+#else
+	timespec now{};
+	::clock_gettime(CLOCK_MONOTONIC, &now);
+	return static_cast<int64_t>(now.tv_sec) * 1'000'000'000 + now.tv_nsec;
+#endif
+}
+
+int64_t nanoseconds(clockid_t clock) noexcept {
+	timespec now{};
+	::clock_gettime(clock, &now);
+	return static_cast<int64_t>(now.tv_sec) * 1'000'000'000 + now.tv_nsec;
+}
+
 } // namespace
 
 shell_state::shell_state() {
 	_pid = static_cast<int>(getpid());
+	_computed.started = monotonic_nanoseconds();
 	_own_path = resolve_own_path();
 	_own_identity = identity_of(_own_path);
 	if (const char* lane = std::getenv("LESH_SPAWN"); lane != nullptr && std::string_view{lane} == "fork")
@@ -1091,7 +1116,147 @@ bool shell_state::lookup(std::string_view name, std::string_view& value) const {
 		                         static_cast<size_t>(end - _lineno_digits.data())};
 		return true;
 	}
-	return false;
+	return name.size() >= 4 && name.size() <= 13 && lookup_computed(name, value);
+}
+
+namespace {
+
+enum class computed : uint8_t {
+	none, random, seconds, ostype, host, machtype, vendor, cputype, username, logname, status,
+	argc, oldpwd, epochseconds, epochrealtime
+};
+
+// Which one `name` is under `shell`: dash has none of them.
+computed computed_named(std::string_view name, emulation shell) noexcept {
+	struct row { std::string_view name; computed what; uint8_t shells; };
+	constexpr uint8_t zsh = 1, bash = 2;
+	static constexpr row rows[] = {
+		{"RANDOM", computed::random, zsh | bash}, {"SECONDS", computed::seconds, zsh | bash},
+		{"OSTYPE", computed::ostype, zsh | bash}, {"HOST", computed::host, zsh},
+		{"HOSTNAME", computed::host, bash}, {"MACHTYPE", computed::machtype, zsh},
+		{"VENDOR", computed::vendor, zsh}, {"CPUTYPE", computed::cputype, zsh},
+		{"HOSTTYPE", computed::cputype, bash}, {"USERNAME", computed::username, zsh},
+		{"LOGNAME", computed::logname, zsh}, {"status", computed::status, zsh},
+		{"ARGC", computed::argc, zsh}, {"OLDPWD", computed::oldpwd, zsh},
+		{"EPOCHSECONDS", computed::epochseconds, bash},
+		{"EPOCHREALTIME", computed::epochrealtime, bash},
+	};
+	const uint8_t mine = shell == emulation::sh ? 0 : shell == emulation::bash ? bash : zsh;
+	for (const row& r : rows)
+		if (r.name == name)
+			return (r.shells & mine) != 0 ? r.what : computed::none;
+	return computed::none;
+}
+
+} // namespace
+
+bool shell_state::lookup_computed(std::string_view name, std::string_view& value) const {
+	const computed what = computed_named(name, current_emulation().shell);
+	if (what == computed::none || (_computed.unset >> static_cast<unsigned>(what) & 1u) != 0)
+		return false;
+	char* const text = _computed_text.data();
+	const size_t room = _computed_text.size();
+	int length = -1;
+	switch (what) {
+		case computed::none: return false;
+		case computed::random: {
+			// xorshift, never 0; seeded by the clock and the process when nobody
+			// assigned a seed.
+			uint32_t x = _computed.random;
+			if (x == 0)
+				x = (static_cast<uint32_t>(nanoseconds(CLOCK_REALTIME)) ^
+				     (static_cast<uint32_t>(::getpid()) * 2654435761u)) | 1u;
+			x ^= x << 13;
+			x ^= x >> 17;
+			x ^= x << 5;
+			_computed.random = x;
+			length = std::snprintf(text, room, "%u", (x >> 8) & 0x7FFFu);
+			break;
+		}
+		case computed::seconds: {
+			const int64_t passed = monotonic_nanoseconds() - _computed.started;
+			length = _computed.seconds_digits < 0
+			             ? std::snprintf(text, room, "%lld",
+			                             static_cast<long long>(passed / 1'000'000'000))
+			             : std::snprintf(text, room, "%.*f", _computed.seconds_digits,
+			                             static_cast<double>(passed) / 1e9);
+			break;
+		}
+		case computed::ostype:
+		case computed::machtype:
+		case computed::cputype: {
+			utsname system{};
+			if (::uname(&system) != 0)
+				return false;
+			if (what != computed::ostype) {
+				length = std::snprintf(text, room, "%s", system.machine);
+				break;
+			}
+#if defined(__linux__)
+			length = std::snprintf(text, room, "linux-gnu");
+#else
+			length = std::snprintf(text, room, "%s%s", system.sysname, system.release);
+			for (char* c = text; *c != '\0'; ++c)
+				if (*c >= 'A' && *c <= 'Z')
+					*c = static_cast<char>(*c - 'A' + 'a');
+#endif
+			break;
+		}
+		case computed::vendor:
+#if defined(__APPLE__)
+			value = "apple";
+#else
+			value = "unknown";
+#endif
+			return true;
+		case computed::host:
+			if (::gethostname(text, room - 1) != 0)
+				return false;
+			length = static_cast<int>(std::strlen(text));
+			break;
+		case computed::username:
+		case computed::logname: {
+			const passwd* const user = ::getpwuid(::geteuid());
+			if (user == nullptr || user->pw_name == nullptr)
+				return false;
+			length = std::snprintf(text, room, "%s", user->pw_name);
+			break;
+		}
+		case computed::status: length = std::snprintf(text, room, "%d", last_status()); break;
+		case computed::argc:
+			length = std::snprintf(text, room, "%zu", positional_count());
+			break;
+		case computed::oldpwd: return lookup("PWD", value);
+		case computed::epochseconds:
+			length = std::snprintf(text, room, "%lld",
+			                       static_cast<long long>(nanoseconds(CLOCK_REALTIME) / 1'000'000'000));
+			break;
+		case computed::epochrealtime: {
+			const long long us = nanoseconds(CLOCK_REALTIME) / 1000;
+			length = std::snprintf(text, room, "%lld.%06lld", us / 1'000'000, us % 1'000'000);
+			break;
+		}
+	}
+	if (length < 0)
+		return false;
+	value = std::string_view{text, std::min(static_cast<size_t>(length), room - 1)};
+	return true;
+}
+
+// A write to $RANDOM seeds it, one to $SECONDS says what it is now. False when
+// the name is an ordinary variable.
+bool shell_state::assign_computed(std::string_view name, std::string_view value) {
+	const computed what = computed_named(name, current_emulation().shell);
+	if ((what != computed::random && what != computed::seconds) ||
+	    (_computed.unset >> static_cast<unsigned>(what) & 1u) != 0 || _vars.find(name) != nullptr)
+		return false;
+	const tl::small_string text{value};
+	const double number = std::strtod(text.c_str(), nullptr);
+	if (what == computed::random)
+		_computed.random = (static_cast<uint32_t>(static_cast<int64_t>(number)) * 2654435761u) | 1u;
+	else
+		_computed.started = monotonic_nanoseconds() - static_cast<int64_t>(number * 1e9);
+	return true;
 }
 
 std::string_view shell_state::home_directory() const {
@@ -1638,6 +1803,8 @@ bool shell_state::set_variable(std::string_view name, std::string_view value, co
 	// write a script makes - skips the editor's names, OPTIND, PATH, FUNCNEST
 	// and the history settings in a switch on its length.
 	const bool hooked = has_write_hook(name);
+	if (hooked && (name == "RANDOM" || name == "SECONDS") && assign_computed(name, value))
+		return true;
 	// The line being edited (#186): a write is the console's to collect, and
 	// outside a bound function it is refused - which every caller reports
 	// through `report_readonly`, worded by the console's reason.
@@ -1855,6 +2022,9 @@ tl::vector<shell_state::variable_row> shell_state::variables() const {
 bool shell_state::unset(std::string_view name) {
 	if (name.size() == 10) [[unlikely]]
 		unset_statuses(name);
+	if (const computed what = computed_named(name, current_emulation().shell); what != computed::none)
+		[[unlikely]]
+		_computed.unset |= static_cast<uint16_t>(1u << static_cast<unsigned>(what));
 	// POSIX: unsetting a readonly variable is an error. Checked before the OPTIND
 	// hook, so a refused `unset OPTIND` does not restart getopts as a side effect
 	// of failing.
@@ -2644,7 +2814,13 @@ template <bool Whole>
 				                static_cast<uint32_t>(l.value_ends.size())};
 				return true;
 			}
-			return name.size() == 10 && answer_statuses(name, out);
+			if (name.size() == 10)
+				return answer_statuses(name, out);
+			if (name.size() < 4 || name.size() > 13 || !lookup_computed(name, out.scalar)) [[likely]]
+				return false;
+			out.is_array = false;
+			out.is_hash = false;
+			return true;
 		}
 	}
 	out.is_array = false;
@@ -2859,6 +3035,7 @@ shell_state::saved_value shell_state::save_value(std::string_view name) const {
 	saved.was_set = lookup(name, previous);
 	if (saved.was_set)
 		saved.value.assign(previous);
+	saved.exported = it != nullptr && it->exported;
 	return saved;
 }
 
@@ -2869,6 +3046,10 @@ void shell_state::restore_value(saved_value&& saved) {
 	}
 	if (!saved.was_array) {
 		std::ignore = set(saved.name, saved.value);
+		if (saved.unexport)
+			unmark_exported(saved.name);
+		else if (saved.exported)
+			mark_exported(saved.name);
 		return;
 	}
 	if (saved.was_hash) [[unlikely]] {
@@ -4336,6 +4517,7 @@ bool shell_state::enter_layer(subshell_role role) {
 	f.sticky = _sticky;
 	f.getopts_offset = _getopts_offset;
 	f.optind_writes = _optind_writes;
+	f.computed = _computed;
 	f.optind_one = _optind_one;
 	f.trap_entry_status = _trap_entry_status;
 	f.tty_fd = _tty_fd;
@@ -4451,6 +4633,7 @@ shell_state::layer_exit shell_state::leave_layer() noexcept {
 	// The variables' hooks moved these; the values at the mark are the truth.
 	_getopts_offset = f.getopts_offset;
 	_optind_writes = f.optind_writes;
+	_computed = f.computed;
 	_optind_one = f.optind_one;
 	_trap_entry_status = f.trap_entry_status;
 	_tty_fd = f.tty_fd;

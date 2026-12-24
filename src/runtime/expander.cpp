@@ -2637,7 +2637,8 @@ std::string_view expander::equals_value(std::string_view text) noexcept {
 int expander::literal_word_globs(const syntax::node& n, std::string_view text,
                                  uint8_t flags) noexcept {
 	if (!_glob_enabled || n.kind != syntax::node_kind::word ||
-	    static_cast<syntax::word_role>(n.aux) != syntax::word_role::ordinary)
+	    (static_cast<syntax::word_role>(n.aux) != syntax::word_role::ordinary &&
+	     static_cast<syntax::word_role>(n.aux) != syntax::word_role::command_name))
 		return 0;
 	if ((flags & syntax::flag_open_bracket) != 0 && text.size() > 1 &&
 	    _options.on(zsh_opt::opt::badpattern) && !_options.on(zsh_opt::opt::shglob)) {

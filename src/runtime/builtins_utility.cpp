@@ -192,6 +192,8 @@ builtin_result umask(shell_state& state, char** argv) {
 	if (parsed.err)
 		return {report_option_error("umask", parsed.err)};
 	const char* operand = *parsed.rest;
+	if (zsh_refuses_count(state, "umask", parsed.rest, 0, 1)) [[unlikely]]
+		return kZshRefused;
 	if (operand == nullptr) {
 		const mode_t mask = current_mask();
 		if (parsed.opts.reusable)
@@ -209,7 +211,7 @@ builtin_result umask(shell_state& state, char** argv) {
 	if (!text.empty() && text[0] >= '0' && text[0] <= '9') {
 		const digit_run run = scan_digits(
 			text, 8, numeric_limit(policy_for(numeric_site::umask_octal), false));
-		if (run.consumed != text.size() || run.overflowed) {
+		if (run.consumed != text.size() || (run.overflowed && !state.like_zsh())) {
 			// bash's wording and status; dash says `Illegal number` and answers 2.
 			report("umask: %s: octal number out of range", operand);
 			return {1, control_flow::normal, 1, failure_kind::operational};
@@ -666,6 +668,8 @@ builtin_result hash(shell_state& state, char** argv) {
 		state.note_command_hash_write();
 	command_hash& table = state.commands();
 
+	if (o.reset && *names != nullptr && zsh_refuses_count(state, "hash", names, 0, 0))
+		return kZshRefused;
 	if (o.reset)
 		table.clear();
 

@@ -675,6 +675,9 @@ private:
 		bool is_set = true;
 		std::string_view expression;
 		const arith_value value = _vars.read_element(lv.name, lv.index, is_set, expression);
+		// The name, not the element: `a[9]` of a short a is 0 under nounset.
+		if (!is_set && _unset_name.empty()) [[unlikely]]
+			_unset_name = lv.name;
 		if constexpr (!Wide) {
 			if (value.is_float || !expression.empty())
 				return not_an_integer();

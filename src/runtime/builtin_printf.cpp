@@ -979,6 +979,8 @@ builtin_result builtin_printf(shell_state& state, char** argv) {
 	// name no expansion could reach is refused with nothing done.
 	const bool assigning = var.data() != nullptr;
 	if (assigning && !is_variable_name(var)) {
+		if (state.like_zsh())
+			return refuse_name(state, "read", var);
 		report("printf: %.*s: bad variable name", static_cast<int>(var.size()), var.data());
 		return {kUsage};
 	}

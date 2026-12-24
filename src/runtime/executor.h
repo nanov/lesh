@@ -1067,8 +1067,13 @@ private:
 	// puts it back and pops it. A command run while the prefix stands pushes and
 	// pops above it, so the stack is the commands in progress (#350 stage 6): a
 	// warm `IFS= read -r line` saves and restores without the heap.
+	// `exports` for a function call, whose commands see the prefix in their
+	// environment, in every shell.
 	[[nodiscard]] bool apply_prefix(const tl::arena_array<std::string_view>& assignments,
-	                                bool persist);
+	                                bool persist, bool exports = false);
+	// Whether a special builtin's prefix outlives it: POSIX's rule, which zsh has
+	// behind posixbuiltins and bash behind its posix mode.
+	[[nodiscard]] bool prefix_persists(bool special, const command_prefix& cmd) const noexcept;
 	// Puts back what apply_prefix displaced since `mark`, and pops it.
 	void restore_prefix(size_t mark);
 	// One extended assignment (#283) - `f=(...)`, `f+=(...)`, `f+=x` - expanded
@@ -1115,6 +1120,8 @@ private:
 	                                            expander& ex, tl::arena_blocks& blocks,
 	                                            tl::arena_array<std::string_view>& traced);
 	[[nodiscard]] int refuse_extended_prefix(const syntax::tree& t, syntax::node_index n);
+	[[nodiscard]] std::string_view appended_prefix(const syntax::tree& t, syntax::node_index n,
+	                                               tl::arena_blocks& blocks);
 	// `h[key]=v` and `h[key]+=v` on a hash (#365); apply_element_assignment's
 	// arguments. Out of line so the indexed path is the size it was.
 	[[gnu::noinline]] bool apply_key_assignment(const syntax::tree& t, syntax::node_index n,
@@ -1794,6 +1801,13 @@ private:
 	// reset it, outside the sh and bash presets: a `break` in a function
 	// breaks the caller's loop.
 	int _loop_depth = 0;
+	// `$_`, the last word of the command before: kept only from the first text
+	// that spells it on, so a script that never asks pays one test a command.
+	void keep_last_argument(std::string_view source);
+	void note_last_argument(const tl::arena_array<char*>& argv);
+	bool _keeps_last_argument = false;
+	// A function has a special builtin's name, which zsh lets it have.
+	bool _special_shadowed = false;
 	// Under zsh's localloops, the loops the callers are running, which a
 	// `break` in the function sees, and which stop it at the function's end
 	// with zsh's warning.

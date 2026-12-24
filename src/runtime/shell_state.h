@@ -480,10 +480,18 @@ public:
 		bool was_set = false;
 		bool was_array = false;
 		bool was_hash = false;  // `bytes` and `ends` hold key, value, key, value...
+		bool exported = false;
+		bool unexport = false;  // the command exported it, and it was not
 		lesh::tl::small_string value;
 		lesh::tl::vector<char> bytes;
 		lesh::tl::vector<uint32_t> ends;
 	};
+	// `typeset -F SECONDS`: how many decimals it answers with, or -1.
+	void set_seconds_digits(int digits) noexcept { _computed.seconds_digits = static_cast<int8_t>(digits); }
+	[[nodiscard]] bool is_computed(std::string_view name) const {
+		std::string_view ignored;
+		return _vars.find(name) == nullptr && lookup_computed(name, ignored);
+	}
 	[[nodiscard]] saved_value save_value(std::string_view name) const;
 	// Puts it back. A refusal - the command made the name readonly - is the
 	// correct outcome and nobody is told: a readonly variable stays readonly.
@@ -2823,6 +2831,20 @@ private:
 	// because writing them changes nothing an observer can see - the same offset
 	// gives the same digits - which is what keeps lookup() const.
 	mutable std::array<char, 12> _lineno_digits{};
+	// The parameters whose value is a question - $RANDOM, $SECONDS, $OSTYPE, ... -
+	// asked in lookup()'s miss path, so a script that names none pays nothing
+	// (#467). A write to one but the first two is an ordinary variable.
+	struct computed_parameters {
+		uint32_t random = 0;       // the generator, 0 until it is first asked
+		int64_t started = 0;       // $SECONDS is 0 here, in nanoseconds
+		int8_t seconds_digits = -1;  // the decimals after `typeset -F SECONDS`
+		uint16_t unset = 0;        // the ones `unset` made ordinary names
+	};
+	mutable computed_parameters _computed;
+	mutable std::array<char, 128> _computed_text{};
+	[[gnu::cold, gnu::noinline]] bool lookup_computed(std::string_view name,
+	                                                  std::string_view& value) const;
+	[[gnu::cold, gnu::noinline]] bool assign_computed(std::string_view name, std::string_view value);
 	// The record behind $pipestatus / $PIPESTATUS (#421); its members are last.
 	[[nodiscard]] const int* status_data() const noexcept {
 		return _status_count <= kInlineStatuses ? _status_inline : _status_more.data();
@@ -3168,6 +3190,7 @@ private:
 		size_t getopts_offset = 0;
 		uint32_t optind_writes = 0;
 		uint32_t optind_one = 0;
+		computed_parameters computed;
 		std::optional<int> trap_entry_status;
 		int tty_fd = -1;
 		bool in_subshell = false;

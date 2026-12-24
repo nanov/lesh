@@ -103,6 +103,18 @@ struct builtin_result {
 	failure_kind failure = failure_kind::usage;
 };
 
+// zsh's words and status for a call with the wrong number of operands: 1, and
+// never the end of a script. `low` and `high` bound the operands from
+// `operands`; false when they fit, or when the shell is not like zsh.
+[[nodiscard]] bool zsh_refuses_count(const shell_state& state, std::string_view who,
+                                     char* const* operands, size_t low, size_t high);
+inline constexpr builtin_result kZshRefused{1, control_flow::normal, 1, failure_kind::operational};
+
+// An operand that is no name: zsh's error abort with zsh's words, or `{2}` with
+// dash's.
+[[nodiscard]] builtin_result refuse_name(const shell_state& state, std::string_view who,
+                                         std::string_view name);
+
 // Where a builtin's implementation lives.
 //
 // Not a detail: a name the shell CLASSIFIES as a builtin is never looked up on

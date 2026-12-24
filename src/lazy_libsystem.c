@@ -59,7 +59,7 @@
 	X(snprintf) X(socket) X(sscanf) X(stat) X(statfs) X(strchr) X(strcmp) X(strcoll_l) X(strcpy) \
 	X(strcspn) X(strerror) X(strftime) X(strlen) X(strncmp) X(strncpy) X(strrchr) X(strspn) \
 	X(strtod) X(strtoull) X(sysconf) X(tan) X(tanh) X(tcgetattr) X(tcgetpgrp) X(tcsetattr) \
-	X(tcsetpgrp) X(time) X(ttyname) X(umask) X(unlink) X(uselocale) X(vfprintf) X(vsnprintf) \
+	X(tcsetpgrp) X(time) X(ttyname) X(umask) X(uname) X(unlink) X(uselocale) X(vfprintf) X(vsnprintf) \
 	X(waitid) X(waitpid) X(wcscoll_l) X(wmemchr) X(write) X(writev)
 
 /* The slots are zero-fill, so they add no fixup. x16 and x17 are the registers the ABI leaves to stubs. */

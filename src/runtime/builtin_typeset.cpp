@@ -923,7 +923,7 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 	int status = 0;
 	char** first = parse_options(state, who, argv, o, status);
 	if (first == nullptr)
-		return {status};
+		return state.like_zsh() ? kZshRefused : builtin_result{status};
 	// zsh's `readonly` is `typeset -r` (#285 follow-up; run_declaration sends it
 	// here without posixbuiltins), and its listings list only the readonly names,
 	// `name=value` bare and `typeset -r ...` with -p. The -r is taken AFTER the
@@ -1075,6 +1075,8 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 			    is_name(name.substr(1, name.size() - 2)))
 				complain(state, who, "not valid in this context: %.*s",
 				         static_cast<int>(arg.size()), arg.data());
+			else if (state.like_zsh())
+				return refuse_name(state, who, name);
 			else
 				complain(state, who, "%.*s: bad variable name", static_cast<int>(arg.size()),
 				         arg.data());
@@ -1126,6 +1128,14 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 				shell_state::report_readonly(who, name);
 				status = 1;
 			}
+			continue;
+		}
+
+		// `typeset -F SECONDS`: the live one, with decimals.
+		if (o.numeric && name == "SECONDS" && state.is_computed(name)) [[unlikely]] {
+			state.set_seconds_digits(o.numeric_kind != 0 ? (o.precision != 0 ? o.precision : 10) : -1);
+			if (has_value)
+				std::ignore = state.set(name, op != nullptr ? op->values[0].view() : value);
 			continue;
 		}
 
