@@ -157,6 +157,7 @@ struct typeset_opts {
 	bool assoc = false;        // -A (#365)
 	bool global = false;       // -g
 	bool export_on = false;    // -x
+	bool not_global = false;   // +g
 	bool export_off = false;   // +x
 	bool readonly_on = false;  // -r
 	bool readonly_off = false; // +r
@@ -330,6 +331,7 @@ char** parse_options(const shell_state& state, std::string_view who, char** argv
 						return nullptr;
 					}
 					o.global = minus;
+					o.not_global = !minus;
 					break;
 				case 'p':
 					o.print = minus;
@@ -1165,6 +1167,12 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 	const bool unexport = export_builtin && bash_shell && o.reference;
 	if (unexport)
 		o.reference = false;
+	// zsh's globalexport, on by default: `typeset -x` in a function is
+	// `typeset -gx`, and `local -x` and `typeset +g -x` are not.
+	static constexpr auto kGlobalExport = static_cast<size_t>(zsh_opt::row("globalexport"));
+	if (o.export_on && !o.global && !o.not_global && who != "local" && state.scope_level() > 0 &&
+	    state.like_zsh() && state.zsh_option_on(kGlobalExport)) [[unlikely]]
+		o.global = true;
 	if (export_builtin || (readonly_builtin && bash_shell)) {
 		o.global = true;
 		// bash's -p with operands declares them.
