@@ -1574,7 +1574,8 @@ arith_value shell_state::read_array_value(std::string_view name, bool& is_set,
 			if (is_hash(name)) {
 				if (!lookup_key(name, "0", text))
 					return {};
-			} else if (v.elements.count == 0) {
+			} else if (v.elements.count == 0 ||
+			           (v.shape == array_shape::gapped && !has_element(name, 0))) {
 				is_set = false;
 				return {};
 			} else {
@@ -1805,6 +1806,18 @@ arith_value shell_state::read_element(std::string_view name, int64_t index, bool
 	if (!is_set)
 		return {};
 	const int64_t i = zsh_opt::subscript_index(index, _options.on(zsh_opt::opt::ksharrays));
+	const int64_t count = v.elements.count;
+	if (v.is_array && v.shape == array_shape::dense && i >= 1 && i <= count) [[likely]]
+		return number_of(v.elements[static_cast<uint32_t>(i - 1)], expression);
+	return read_other_element(name, v, i, expression);
+}
+
+// Everything but a set element of a dense Array: a scalar, a subscript from the
+// end or past it, an Array with gaps (#349).
+[[gnu::noinline]] arith_value shell_state::read_other_element(std::string_view name,
+                                                              const parameter_value& v, int64_t i,
+                                                              std::string_view& expression) const {
+	const int64_t count = v.elements.count;
 	if (!v.is_array) {
 		if (_options.on(zsh_opt::opt::ksharrays))
 			return i == 1 ? number_of(v.scalar, expression) : arith_value{};
@@ -1814,10 +1827,17 @@ arith_value shell_state::read_element(std::string_view name, int64_t index, bool
 		return at < 1 || at > size ? arith_value{}
 		                           : number_of(v.scalar.substr(static_cast<size_t>(at - 1), 1), expression);
 	}
-	const int64_t count = v.elements.count;
-	const int64_t at = i < 0 ? count + 1 + i : i;
-	if (at < 1 || at > count)
+	int64_t at = i < 0 ? count + 1 + i : i;
+	if (v.shape == array_shape::gapped) [[unlikely]] {
+		const array_indices gapped = lookup_indices(name);
+		const int64_t index = zsh_opt::index_named(i, gapped.end());
+		at = index < 0 ? 0 : gapped.has(index) ? int64_t{gapped.position(index)} + 1 : count + 1;
+	}
+	if (at < 1 || at > count) {
+		if (at < 1 && _options.on(zsh_opt::opt::basharrays)) [[unlikely]]
+			report("%.*s: bad array subscript", static_cast<int>(name.size()), name.data());
 		return {};
+	}
 	return number_of(v.elements[static_cast<uint32_t>(at - 1)], expression);
 }
 
@@ -2893,12 +2913,10 @@ namespace {
 // for one that lands at 0 or before the start.
 bool write_position(int64_t index, size_t count, size_t& out) noexcept {
 	const int64_t resolved = index < 0 ? static_cast<int64_t>(count) + 1 + index : index;
-	if (resolved < 1) {
-		t_refusal = "assignment to invalid subscript range";
-		return false;
-	}
-	if (resolved > static_cast<int64_t>(shell_state::kMaxArrayElements)) {
-		t_refusal = "array too large";
+	if (static_cast<uint64_t>(resolved) - 1 >= shell_state::kMaxArrayElements) [[unlikely]] {
+		t_refusal = resolved < 1 && index != zsh_opt::kHighestIndex
+		                ? "assignment to invalid subscript range"
+		                : "array too large";
 		return false;
 	}
 	out = static_cast<size_t>(resolved);
@@ -2950,6 +2968,10 @@ bool write_position(int64_t index, size_t count, size_t& out) noexcept {
 
 bool shell_state::splice(std::string_view name, int64_t first, int64_t last,
                          std::span<const std::string_view> with) {
+	if (first != last) {
+		first = zsh_opt::range_side(first);
+		last = zsh_opt::range_side(last);
+	}
 	bool created = false;
 	variable* v = element_target(name, created);
 	if (v == nullptr)
@@ -3042,6 +3064,17 @@ size_t shell_state::array_length(std::string_view name) const {
 	const array_storage& a = storage_of(*it);
 	const hash_storage* const h = a.hash();
 	return h != nullptr ? h->map.size() : a.ends.size();
+}
+
+int64_t shell_state::element_index(std::string_view name, int64_t subscript) const {
+	const array_indices gapped = lookup_indices(name);
+	return zsh_opt::index_named(subscript, gapped.count != 0 ? gapped.end() : array_length(name));
+}
+
+bool shell_state::has_element(std::string_view name, int64_t index) const {
+	const array_indices gapped = lookup_indices(name);
+	return gapped.count != 0 ? gapped.has(index)
+	                         : index >= 0 && static_cast<uint64_t>(index) < array_length(name);
 }
 
 array_indices shell_state::lookup_indices(std::string_view name) const {

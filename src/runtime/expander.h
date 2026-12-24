@@ -839,6 +839,9 @@ private:
 	[[nodiscard]] bool slice_arguments(const substring_bounds& b, size_t& first,
 	                                   size_t& last) noexcept;
 	// The same for an Array's elements (#348): [first, last) of `n`, 0-based.
+	[[nodiscard]] bool slice_by_index(const array_indices& gapped, uint32_t n,
+	                                  const substring_bounds& b, uint32_t& first,
+	                                  uint32_t& last) noexcept;
 	[[nodiscard]] bool slice_elements(uint32_t n, const substring_bounds& b, uint32_t& first,
 	                                  uint32_t& last) noexcept;
 	void report_substring_order(int64_t end, int64_t start) noexcept;
@@ -958,6 +961,7 @@ private:
 		bool is_array = false;
 		bool as_fields = false;
 		bool from_array = false;
+		bool gapped = false;  // `elements` have indices of their own (#349)
 		// What a HASH's subscript selected (#365), for the `(k)` and `(v)`
 		// flags; null for anything else.
 		hash_pick* picked = nullptr;
@@ -1131,7 +1135,8 @@ private:
 	                                           const subscript_flags* fb, bool range, int64_t a,
 	                                           int64_t b, array_view elements,
 	                                           subscript_state& now, std::string_view& value,
-	                                           uint32_t& first, uint32_t& last) noexcept;
+	                                           uint32_t& first, uint32_t& last,
+	                                           const array_indices& gapped) noexcept;
 	// kshzerosubscript: subscript 0 is the first element, unless ksharrays
 	// already counts from it.
 	[[nodiscard]] bool zero_is_first() const noexcept {

@@ -224,7 +224,7 @@ int tree_walking_executor::condition_integer(std::string_view text, int64_t& out
 	// `(I)`'s 0 for nothing found reads as the first element, as in zsh.
 	const numeric_result n = parse_integer(index, numeric_site::arithmetic_literal);
 	return n.status == numeric_parse::ok &&
-	               static_cast<uint64_t>(n.value == 0 ? 1 : n.value) <= _state.array_length(name)
+	               _state.has_element(name, n.value == 0 ? 0 : n.value - 1)
 	           ? 0
 	           : 1;
 }

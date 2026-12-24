@@ -810,7 +810,7 @@ bool test_variable(const shell_state& state, std::string_view text) {
 		// bash asks an array for its element 0.
 		if (array && !t_test_zsh)
 			return state.is_hash(name) ? state.lookup_key(name, "0", ignored)
-			                           : state.array_length(name) != 0;
+			                           : state.has_element(name, 0);
 		return array || state.lookup(name, ignored) || (name.size() == 1 && !is_name(name));
 	}
 	// The key as the subscript spells it: a parameter, or the text.
@@ -834,9 +834,10 @@ bool test_variable(const shell_state& state, std::string_view text) {
 	const bool ksh = state.opts().on(zsh_opt::opt::ksharrays);
 	if (!array)
 		return !t_test_zsh && r.value == 0 && state.lookup(name, ignored);
-	const auto count = static_cast<int64_t>(state.array_length(name));
-	const int64_t at = zsh_opt::subscript_index(r.value, ksh);
-	return at < 0 ? -at <= count : at > 0 && at <= count;
+	const int64_t at = state.element_index(name, zsh_opt::subscript_index(r.value, ksh));
+	if (at < 0 && state.opts().on(zsh_opt::opt::basharrays))
+		report("%.*s: bad array subscript", static_cast<int>(name.size()), name.data());
+	return state.has_element(name, at);
 }
 
 bool is_test_unary(std::string_view op) {

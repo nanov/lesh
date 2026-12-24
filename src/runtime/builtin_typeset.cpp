@@ -432,6 +432,7 @@ struct described {
 	std::string_view value;     // as assigned, for a scalar
 	tl::string float_text;      // a float's value in its form, which value views
 	array_view elements;
+	array_indices indices;  // of `elements`, when there are gaps (#349)
 	// A side of a tie (#367): the other side's name, the separator, and the
 	// array's elements, which a declaration of either side prints.
 	bool tied = false;
@@ -460,6 +461,7 @@ described describe(const shell_state& state, const shell_state::variable_row& ro
 	d.exported = row.exported;
 	d.readonly = row.readonly;
 	d.elements = row.elements;
+	d.indices = row.indices;
 	d.attrs = state.attributes(row.name);
 	d.width = state.attribute_width(row.name);
 	d.numeric_kind = state.numeric_kind(row.name);
@@ -619,7 +621,7 @@ void put_bash_elements(output_sink& out, const described& d) {
 		if (d.is_hash)
 			put_bash_key(out, d.keys[i]);
 		else
-			out.put(tl::decimal{i});
+			out.put(tl::decimal{d.indices.count != 0 ? d.indices.at[i] : int64_t{i}});
 		out.put("]=");
 		put_bash_quoted(out, d.elements[i]);
 		if (d.is_hash)

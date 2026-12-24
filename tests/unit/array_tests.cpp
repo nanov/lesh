@@ -534,7 +534,7 @@ TEST(ShellStateArray, UnderKshArraysAScalarWriteIsElementZero) {
 
 static_assert(zsh_opt::subscript_index(0, true) == 1);
 static_assert(zsh_opt::subscript_index(-1, true) == -1);
-static_assert(zsh_opt::subscript_index(INT64_MAX, true) == INT64_MAX);
+static_assert(zsh_opt::subscript_index(INT64_MAX, true) == zsh_opt::kHighestIndex);
 static_assert(zsh_opt::subscript_index(0, false) == 0);
 
 TEST_F(ExpanderArray, OnlyOneUnbracedSubscriptBinds) {
@@ -860,6 +860,18 @@ TEST(ShellStateArray, ClearElementBlanksAndKeepsTheCount) {
 	EXPECT_EQ(elements_of(state, "f"), (strings{"a", "", "c"}));
 	state.mark_readonly("f");
 	EXPECT_FALSE(state.clear_element("f", 1));
+}
+
+TEST_F(ExecutorArray, ARangeToTheHighestSubscriptIsToTheEnd) {
+	EXPECT_EQ(run("setopt ksharrays; f=(a b c); g=(\"${f[1,9223372036854775807]}\");"
+	              " h=(\"${f[9223372036854775807,9223372036854775807]}\");"
+	              " f[1,9223372036854775807]=(X)"),
+	          0);
+	EXPECT_EQ(elements_of(state, "g"), (strings{"b c"}));
+	EXPECT_EQ(elements_of(state, "h"), (strings{""}));
+	EXPECT_EQ(elements_of(state, "f"), (strings{"a", "X"}));
+	EXPECT_NE(run("f[9223372036854775807]=x"), 0);
+	EXPECT_EQ(elements_of(state, "f"), (strings{"a", "X"}));
 }
 
 // --- typeset -U (#479) --------------------------------------------------------

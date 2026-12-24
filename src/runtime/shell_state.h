@@ -213,6 +213,8 @@ public:
 	                                      arith_value& value) override;
 	[[nodiscard]] arith_value read_element(std::string_view name, int64_t index, bool& is_set,
 	                                       std::string_view& expression) const override;
+	[[nodiscard]] arith_value read_other_element(std::string_view name, const parameter_value& v,
+	                                             int64_t i, std::string_view& expression) const;
 	[[nodiscard]] element_write set_element_value(std::string_view name, int64_t index,
 	                                              arith_value& value) override;
 	[[nodiscard]] uint8_t arithmetic_mode() const noexcept override {
@@ -347,6 +349,11 @@ public:
 	[[nodiscard]] bool is_array(std::string_view name) const;
 	// The element count, or zero for a name that is not an Array.
 	[[nodiscard]] size_t array_length(std::string_view name) const;
+	// The 0-based index a subscript_index names in `name` (#349), counted back
+	// from one past the highest index when negative; -1 before the start.
+	[[nodiscard]] int64_t element_index(std::string_view name, int64_t subscript) const;
+	// Whether the Array `name` has an element at the 0-based `index`.
+	[[nodiscard]] bool has_element(std::string_view name, int64_t index) const;
 	[[nodiscard]] bool lookup_value(std::string_view name, parameter_value& out) const override;
 	// bash's `declare -i x` (#469): the name has its attributes and no value.
 	void leave_unassigned(std::string_view name) {

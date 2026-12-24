@@ -131,10 +131,11 @@ bool shell_state::lookup_reference(std::string_view name, std::string_view& valu
 		value = v.scalar;
 		return r.value == 0;
 	}
-	const int64_t at = r.value < 0 ? static_cast<int64_t>(v.elements.count) + r.value : r.value;
-	if (at < 0 || at >= static_cast<int64_t>(v.elements.count))
+	const int64_t at = element_index(array, zsh_opt::subscript_index(r.value, true));
+	if (!has_element(array, at))
 		return false;
-	value = v.elements[static_cast<uint32_t>(at)];
+	const array_indices gapped = lookup_indices(array);
+	value = v.elements[gapped.count != 0 ? gapped.position(at) : static_cast<uint32_t>(at)];
 	return true;
 }
 

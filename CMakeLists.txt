@@ -1019,6 +1019,7 @@ add_executable(lesh_tests
 	tests/unit/allocation_tests.cpp
 	tests/unit/array_tests.cpp
 	tests/unit/assoc_tests.cpp
+	tests/unit/gapped_array_tests.cpp
 	tests/unit/typeset_tests.cpp
 	tests/unit/layer_tests.cpp
 	tests/unit/subshell_layer_tests.cpp

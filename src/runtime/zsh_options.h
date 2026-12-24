@@ -342,8 +342,31 @@ static_assert(std::all_of(kOptNames.begin(), kOptNames.end(),
 // (#345). Under ksharrays one counts from 0, as zsh's getarg does it: a
 // non-negative subscript moves up by one, a negative one still counts back
 // from the end. Both ends of a range move.
+//
+// Index 2^63-1, which bash has, moves up to one past what fits: INT64_MIN
+// stands for it, and the subscript written INT64_MIN gives that place up. It is
+// before the start of any Array either way.
+inline constexpr int64_t kHighestIndex = INT64_MIN;
 [[nodiscard]] constexpr int64_t subscript_index(int64_t written, bool ksharrays) noexcept {
-	return ksharrays && written >= 0 && written != INT64_MAX ? written + 1 : written;
+	if (written >= 0)
+		return static_cast<int64_t>(static_cast<uint64_t>(written) + (ksharrays ? 1 : 0));
+	return written == INT64_MIN ? INT64_MIN + 1 : written;
+}
+
+// One side of a range, which clamps: past every element is as good as there.
+[[nodiscard]] constexpr int64_t range_side(int64_t subscript) noexcept {
+	return subscript == kHighestIndex ? INT64_MAX : subscript;
+}
+
+// A subscript_index as the 0-based index it names in an Array whose indices end
+// before `end`; -1 for one before the start.
+[[nodiscard]] constexpr int64_t index_named(int64_t subscript, uint64_t end) noexcept {
+	if (subscript > 0)
+		return subscript - 1;
+	if (subscript == kHighestIndex)
+		return INT64_MAX;
+	const uint64_t back = uint64_t{0} - static_cast<uint64_t>(subscript);
+	return back != 0 && back <= end ? static_cast<int64_t>(end - back) : -1;
 }
 
 // The word a preset gives the options lesh reads.
