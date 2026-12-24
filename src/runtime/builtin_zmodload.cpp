@@ -65,18 +65,28 @@ builtin_result refused(std::string_view name) {
 	return {1};
 }
 
-bool named_well(std::string_view name) {
+bool named_well(std::string_view name, std::string_view who = {}) {
 	bool ok = !name.empty() &&
 	          string_utils::is_valid_var_name_first_char(static_cast<unsigned char>(name[0]));
 	for (const char c : name)
 		ok = ok && string_utils::is_valid_var_name_non_first_char(static_cast<unsigned char>(c));
 	if (ok)
 		return true;
-	report_zsh({}, "not an identifier: %.*s", static_cast<int>(name.size()), name.data());
+	report_zsh(who, "not an identifier: %.*s", static_cast<int>(name.size()), name.data());
 	return false;
 }
 
 } // namespace
+
+bool names_parameter(std::string_view who, const char* name) {
+	if (name == nullptr)
+		return true;
+	const std::string_view all{name};
+	if (!all.empty() && all.find_first_not_of("0123456789") == std::string_view::npos)
+		return true;
+	const std::size_t bracket = all.ends_with(']') ? all.find('[') : std::string_view::npos;
+	return named_well(all.substr(0, bracket), who);
+}
 
 builtin_result give_scalar(shell_state& state, std::string_view name, std::string_view value,
                            int status) {
@@ -108,6 +118,8 @@ builtin_result give_scalar(shell_state& state, std::string_view name, std::strin
 
 builtin_result give_array(shell_state& state, std::string_view name,
                           std::span<const tl::small_string> values, int status) {
+	if (values.size() == 1 && name.ends_with(']'))
+		return give_scalar(state, name, values[0].view(), status);
 	if (!named_well(name))
 		return {1, control_flow::exit_shell, 1, failure_kind::aborts};
 	tl::vector<std::string_view> views;
@@ -116,6 +128,18 @@ builtin_result give_array(shell_state& state, std::string_view name,
 		views.push_back(value.view());
 	return state.set_array(name, {views.data(), views.size()}) ? builtin_result{status}
 	                                                            : refused(name);
+}
+
+builtin_result give_hash(shell_state& state, std::string_view name,
+                         std::span<const tl::small_string> pairs, int status) {
+	if (!named_well(name))
+		return {1, control_flow::exit_shell, 1, failure_kind::aborts};
+	if (!state.unset(name) || !state.make_hash(name))
+		return refused(name);
+	for (std::size_t i = 0; i + 1 < pairs.size(); i += 2)
+		if (!state.set_key(name, pairs[i].view(), pairs[i + 1].view()))
+			return refused(name);
+	return {status};
 }
 
 namespace {
@@ -260,8 +284,16 @@ private:
 		module_state& to = change();
 		to.loaded |= std::uint32_t{1} << m;
 		to.on[m] = on;
+		show_parameters(m, on);
 		_state.note_modules_changed();
 		return status;
+	}
+
+	void show_parameters(std::size_t m, std::uint64_t on) {
+		const zsh_module& module = kZshModules[m];
+		for (std::size_t f = 0; !module.autoloads && f < module.features.size(); ++f)
+			if (const module_feature& feature = module.features[f]; feature.kind == 'p')
+				_state.show_module_parameter(feature.name, feature.number, (on >> f & 1u) != 0);
 	}
 
 	int unload(char** at) {
@@ -280,6 +312,7 @@ private:
 			module_state& to = change();
 			to.loaded &= ~(std::uint32_t{1} << m);
 			to.on[m] = 0;
+			show_parameters(m, 0);
 			_state.note_modules_changed();
 		}
 		return status;

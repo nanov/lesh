@@ -1,5 +1,6 @@
 #include "runtime/arithmetic.h"
 #include "runtime/diagnostic.h"
+#include "runtime/name_filter.h"
 #include "substrate/unwind_canary.h"
 
 #include "leshtl/decimal.h"
@@ -969,7 +970,8 @@ private:
 	// evaluated here, once, whatever the name is then used for: `a[++x]++`
 	// steps x once.
 	bool subscript(lvalue& lv) noexcept {
-		if (g_hashes_alive.load(std::memory_order_relaxed) != 0 && _vars.is_keyed(lv.name))
+		if ((g_hashes_alive.load(std::memory_order_relaxed) != 0 || kZshHashNames.may_have(lv.name)) &&
+		    _vars.is_keyed(lv.name))
 			[[unlikely]] {
 			const char* const start = _p;
 			int depth = 1;
@@ -2035,6 +2037,7 @@ namespace {
 } // namespace
 
 void note_math_value(int64_t value) noexcept { t_last_value = arith_value{value}; }
+void note_math_value(double value) noexcept { t_last_value = arith_value::real(value); }
 
 void evaluate_into(std::string_view expression, arithmetic_variables& vars, uint8_t mode,
                    arithmetic_result& out, arithmetic_format* format) noexcept {

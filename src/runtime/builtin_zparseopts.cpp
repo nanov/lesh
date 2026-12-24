@@ -67,7 +67,10 @@ public:
 private:
 	template <class... Args>
 	static builtin_result refuse(const char* fmt, Args... args) {
-		report_zsh(kParser, fmt, args...);
+		if constexpr (sizeof...(args) == 0)
+			report_zsh(kParser, "%s", fmt);
+		else
+			report_zsh(kParser, fmt, args...);
 		return {1};
 	}
 

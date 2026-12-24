@@ -189,6 +189,8 @@ void put_truncated(std::string_view text, int width, std::string_view marker, bo
 
 // --- Time --------------------------------------------------------------------
 
+} // namespace
+
 // One conversion of zsh's ztrftime that strftime does not have or spells
 // differently: %f %K %L (unpadded day and hours), `%N.` and %N (fractions of
 // the second), and `-` before any conversion to drop its padding.
@@ -205,9 +207,14 @@ void put_time(std::string_view format, const std::tm& tm, long nanoseconds, tl::
 			++i;
 		}
 		int digits = -1;
-		if (format[i] >= '1' && format[i] <= '9' && i + 1 < format.size() && format[i + 1] == '.') {
-			digits = format[i] - '0';
-			++i;
+		if (std::size_t end = i; format[i] >= '0' && format[i] <= '9') {
+			int number = 0;
+			for (; end < format.size() && format[end] >= '0' && format[end] <= '9'; ++end)
+				number = std::min(number * 10 + (format[end] - '0'), 9);
+			if (end < format.size() && format[end] == '.') {
+				digits = number;
+				i = end;
+			}
 		}
 		const char c = format[i];
 		const int hour12 = tm.tm_hour % 12 == 0 ? 12 : tm.tm_hour % 12;
@@ -218,9 +225,11 @@ void put_time(std::string_view format, const std::tm& tm, long nanoseconds, tl::
 			case '.':
 			case 'N': {
 				const int want = c == 'N' ? 9 : digits < 0 ? 3 : digits;
-				long value = nanoseconds;
+				// Rounded, but never up to the next second.
+				long unit = 1;
 				for (int d = 9; d > want; --d)
-					value /= 10;
+					unit *= 10;
+				long value = std::min((nanoseconds + unit / 2) / unit, 1'000'000'000 / unit - 1);
 				char buf[10];
 				for (int d = want - 1; d >= 0; --d) {
 					buf[d] = static_cast<char>('0' + value % 10);
@@ -232,9 +241,9 @@ void put_time(std::string_view format, const std::tm& tm, long nanoseconds, tl::
 			default: break;
 		}
 		// Everything else is the C library's, one conversion at a time - with its
-		// E or O modifier when it has one.
+		// E, O, _ or 0 modifier when it has one.
 		char spec[4] = {'%', c, '\0', '\0'};
-		if ((c == 'E' || c == 'O') && i + 1 < format.size()) {
+		if ((c == 'E' || c == 'O' || c == '_' || c == '0') && i + 1 < format.size()) {
 			spec[2] = format[++i];
 		}
 		char buf[128];
@@ -246,6 +255,8 @@ void put_time(std::string_view format, const std::tm& tm, long nanoseconds, tl::
 		out.append(got);
 	}
 }
+
+namespace {
 
 // --- The renderer ------------------------------------------------------------
 

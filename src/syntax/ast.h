@@ -235,7 +235,7 @@ enum extended_assignment_flags : uint32_t {
 [[nodiscard, gnu::always_inline]] constexpr bool declares_arrays(std::string_view word) noexcept {
 	switch (word.size()) {
 		case 5: return word == "local" || word == "float";
-		case 7: return word == "typeset" || word == "declare" || word == "integer";
+		case 7: return word == "typeset" || word == "declare" || word == "integer" || word == "private";
 		default: return false;
 	}
 }

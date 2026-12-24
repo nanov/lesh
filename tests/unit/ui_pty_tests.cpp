@@ -829,6 +829,26 @@ TEST(UiPty, ASubstitutionIsTypedWithASuffixAliasAndAWordSwitchedOff) {
 	EXPECT_TRUE(shell.alive());
 }
 
+// #347: what an rc sets with the module builtins, used from a typed line.
+TEST(UiPty, ModulesAndStylesFromTheRcWorkOnATypedLine) {
+	const scratch_home home{std::string{kRc} +
+	                        "zmodload zsh/datetime zsh/mathfunc zsh/system; zmodload -F zsh/stat b:zstat\n"
+	                        "zstyle ':t:*' color blue; zstyle -e ':e:*' n 'reply=($((6 * 7)))'\n"
+	                        "f() { local -a v; private p=$1; zparseopts -D -E v=v; g; print f-$#v-$p }; g() { print g-${p-none} }\n"};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt)) << "no prompt; saw: " << shell.seen();
+	for (const char c : std::string_view{"zstyle -s :t:x color c; zstyle -s :e:x n n; print st-$c-$n-$(zstyle -s :t:y color d; print $d)"})
+		shell.type(std::string(1, c));
+	shell.type("\r");
+	EXPECT_TRUE(shell.wait_for("st-blue-42-blue")) << "saw: " << shell.seen();
+	shell.type("print $(f x -v) $((int(sqrt(49)))) $((EPOCHSECONDS > 9)) $(syswrite -- sw)\r");
+	EXPECT_TRUE(shell.wait_for("g-none f-1-x 7 1 sw")) << "saw: " << shell.seen();
+	shell.type("zstat -A z +size /dev/null; private q=1; print z-$z-$q-$sysparams[pid]-$$-\r");
+	EXPECT_TRUE(shell.wait_for("z-0-1-")) << "saw: " << shell.seen();
+	EXPECT_TRUE(shell.alive());
+}
+
 // #302: a command the rc runs inherits what a command typed at the prompt does,
 // and no more. The rc's stream used to stay open while it ran, so everything it
 // started got the `.leshrc` as an extra descriptor. Compared against the typed

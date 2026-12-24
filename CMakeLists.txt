@@ -446,9 +446,13 @@ add_library(lesh_runtime STATIC
 	src/runtime/pattern.cpp
 	src/runtime/builtin_alias.cpp
 	src/runtime/builtin_disable.cpp
+	src/runtime/builtin_datetime.cpp
+	src/runtime/builtin_stat.cpp
+	src/runtime/builtin_system.cpp
 	src/runtime/builtin_zmodload.cpp
 	src/runtime/builtin_zparseopts.cpp
 	src/runtime/builtin_zstyle.cpp
+	src/runtime/zsh_math.cpp
 	src/runtime/zsh_parameters.cpp
 	src/runtime/zpattern.cpp
 	src/runtime/prompt_escapes.cpp

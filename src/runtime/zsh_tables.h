@@ -46,6 +46,7 @@ struct math_function {
 	int min = 0;
 	int max = -1;
 	bool string = false;
+	uint8_t native = 0;  // a function of zsh/mathfunc: its place there, plus one
 };
 
 // How a call ended: `left` when the shell is leaving from inside it - `exit`,
@@ -72,10 +73,18 @@ struct zsh_tables {
 	// Newest first, zsh's order for the listing. A handful at most, so a
 	// lookup reads them all.
 	tl::vector<math_function> math;
+	static constexpr std::size_t kSystemModule = find_zsh_module("zsh/system");
+	static constexpr std::uint64_t kSystemMath = math_features(kSystemModule);
+	[[nodiscard]] bool has_math() const noexcept {
+		return !math.empty() || modules.on[find_zsh_module("zsh/mathfunc")] != 0 ||
+		       (modules.on[kSystemModule] & kSystemMath) != 0;
+	}
 	// `zmodload`'s (#347): what is on, and the autoloads of what lesh has not.
 	module_state modules;
 	tl::vector<module_autoload> autoloads;
 	tl::vector<zsh_style> styles;  // sorted by name
+	tl::vector<int> locks;         // `zsystem flock`'s descriptors
+	std::array<uint16_t, 3> random_seed{};  // rand48()'s, all zero before the first
 };
 
 // What a path is written under after a `~`: $HOME with no name, or a named

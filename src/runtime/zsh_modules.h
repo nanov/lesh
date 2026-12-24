@@ -24,6 +24,7 @@ namespace lesh::runtime {
 struct module_feature {
 	char kind;
 	std::string_view name;
+	char number = 0;  // a parameter that is a number: 'i', or a float's form
 };
 
 struct zsh_module {
@@ -35,13 +36,29 @@ struct zsh_module {
 };
 
 namespace module_features {
+inline constexpr module_feature kDateTime[] = {
+	{'b', "strftime"}, {'p', "EPOCHSECONDS", 'i'}, {'p', "EPOCHREALTIME", 'f'}, {'p', "epochtime"}};
+inline constexpr module_feature kMath[] = {
+	{'f', "abs"}, {'f', "acos"}, {'f', "acosh"}, {'f', "asin"}, {'f', "asinh"}, {'f', "atan"},
+	{'f', "atanh"}, {'f', "cbrt"}, {'f', "ceil"}, {'f', "copysign"}, {'f', "cos"}, {'f', "cosh"},
+	{'f', "erf"}, {'f', "erfc"}, {'f', "exp"}, {'f', "expm1"}, {'f', "fabs"}, {'f', "float"},
+	{'f', "floor"}, {'f', "fmod"}, {'f', "gamma"}, {'f', "hypot"}, {'f', "ilogb"}, {'f', "int"},
+	{'f', "j0"}, {'f', "j1"}, {'f', "jn"}, {'f', "ldexp"}, {'f', "lgamma"}, {'f', "log"},
+	{'f', "log10"}, {'f', "log1p"}, {'f', "log2"}, {'f', "logb"}, {'f', "nextafter"},
+	{'f', "rand48"}, {'f', "rint"}, {'f', "scalb"}, {'f', "signgam"}, {'f', "sin"}, {'f', "sinh"},
+	{'f', "sqrt"}, {'f', "tan"}, {'f', "tanh"}, {'f', "y0"}, {'f', "y1"}, {'f', "yn"}};
 inline constexpr module_feature kParameter[] = {
 	{'p', "aliases"}, {'p', "builtins"}, {'p', "commands"}, {'p', "dirstack"},
 	{'p', "funcfiletrace"}, {'p', "funcsourcetrace"}, {'p', "funcstack"}, {'p', "functions"},
 	{'p', "functrace"}, {'p', "galiases"}, {'p', "modules"}, {'p', "nameddirs"},
 	{'p', "options"}, {'p', "parameters"}, {'p', "saliases"},
 };
+inline constexpr module_feature kPrivate[] = {{'b', "private"}};
 inline constexpr module_feature kLimits[] = {{'b', "ulimit"}};
+inline constexpr module_feature kStat[] = {{'b', "stat"}, {'b', "zstat"}};
+inline constexpr module_feature kSystem[] = {
+	{'b', "syserror"}, {'b', "sysread"}, {'b', "syswrite"}, {'b', "sysopen"}, {'b', "sysseek"},
+	{'b', "zsystem"}, {'f', "systell"}, {'p', "errnos"}, {'p', "sysparams"}};
 inline constexpr module_feature kZle[] = {{'b', "bindkey"}, {'b', "zle"}};
 inline constexpr module_feature kUtilities[] = {
 	{'b', "zformat"}, {'b', "zparseopts"}, {'b', "zstyle"}};
@@ -49,9 +66,14 @@ inline constexpr module_feature kUtilities[] = {
 
 // Sorted by name, the order `zmodload` lists.
 inline constexpr zsh_module kZshModules[] = {
+	{"zsh/datetime", module_features::kDateTime},
 	{"zsh/main", {}, false, true},
+	{"zsh/mathfunc", module_features::kMath},
+	{"zsh/param/private", module_features::kPrivate, true},
 	{"zsh/parameter", module_features::kParameter, true, true},
 	{"zsh/rlimits", module_features::kLimits, true},
+	{"zsh/stat", module_features::kStat},
+	{"zsh/system", module_features::kSystem},
 	{"zsh/zle", module_features::kZle, true},
 	{"zsh/zutil", module_features::kUtilities, true},
 };
@@ -67,6 +89,14 @@ inline constexpr std::size_t kNoZshModule = kZshModuleCount;
 [[nodiscard]] constexpr std::uint64_t all_features(std::size_t m) noexcept {
 	const std::size_t n = kZshModules[m].features.size();
 	return n == 0 ? 0 : ~std::uint64_t{0} >> (64 - n);
+}
+
+// The bits of `m`'s math functions.
+[[nodiscard]] constexpr std::uint64_t math_features(std::size_t m) noexcept {
+	std::uint64_t bits = 0;
+	for (std::size_t f = 0; f < kZshModules[m].features.size(); ++f)
+		bits |= std::uint64_t{kZshModules[m].features[f].kind == 'f'} << f;
+	return bits;
 }
 
 struct module_state {

@@ -893,8 +893,8 @@ void shell_state::define_function(std::string_view name, const syntax::tree& t,
 		else if (note_trap_change(trap_signo))
 			return;
 	}
-	if (_emulation.shell == emulation::bash && !_function_reads_pid) [[unlikely]]
-		_function_reads_pid = t.text_of(t[body]).find("BASHPID") != std::string_view::npos;
+	if ((_emulation.shell == emulation::bash || _pid_in_table) && !_function_reads_pid) [[unlikely]]
+		_function_reads_pid = names_own_pid(t.text_of(t[body]));
 	function_definition fresh{syntax::owned_subtree::copy(t, body, lines_over(t.source()))};
 	fresh.sticky = static_cast<uint16_t>(sticky);
 	// For `whence -v`. The shell's own text keeps one name for good, so only its
@@ -941,7 +941,43 @@ bool shell_state::computed_parameter_live(std::string_view name) const {
 	const emulation e = _emulation.shell;
 	return (e == emulation::zsh || e == emulation::lesh || e == emulation::ksh ||
 	        e == emulation::csh) &&
-	       _vars.find(name) == nullptr;
+	       has_no_value(name);
+}
+
+void shell_state::show_module_parameter(std::string_view name, char kind, bool on) {
+	if (name == "sysparams") {
+		_pid_in_table = on;
+		_function_reads_pid = false;
+		if (on)
+			_functions.for_each([&](std::string_view, const function_definition& one) {
+				_function_reads_pid = _function_reads_pid || names_own_pid(one.tree->source());
+			});
+	}
+	// Under a function's own variable of the name, it goes from there.
+	if (!on && _vars.layers() == 0)
+		for (shadowed& record : _shadowed)
+			if (record.existed && !record.saved.assigned &&
+			    record.saved.display == (hidden | hide_value) && name_of(record) == name) {
+				record.existed = record.had_extra = false;
+				record.saved = variable{};
+			}
+	if (variable* const old = _vars.find(name); old != nullptr) {
+		if (on || old->assigned)
+			return;
+		old->readonly = false;
+		(void)unset(name);
+		return;
+	}
+	if (!on)
+		return;
+	variable* const v = _vars.try_emplace(name, std::string_view{}, false, false, false).first;
+	v->display = hidden | hide_value;
+	if (kind != 0) {
+		if (kind != 'i')
+			set_numeric_format(name, kind, 0);
+		(void)change_attributes(name, attr_integer, 0, 0);
+	}
+	mark_readonly(name);
 }
 
 // Built at every read: an option write is far more common than a read of
@@ -1177,8 +1213,8 @@ constexpr computed_row kComputedRows[] = {
 	{"HOSTTYPE", computed::cputype, kBashHas}, {"USERNAME", computed::username, kZshHas},
 	{"LOGNAME", computed::logname, kZshHas}, {"status", computed::status, kZshHas},
 	{"ARGC", computed::argc, kZshHas}, {"OLDPWD", computed::oldpwd, kZshHas},
-	{"HOME", computed::home, kZshHas}, {"EPOCHSECONDS", computed::epochseconds, kBashHas},
-	{"EPOCHREALTIME", computed::epochrealtime, kBashHas},
+	{"HOME", computed::home, kZshHas}, {"EPOCHSECONDS", computed::epochseconds, kZshHas | kBashHas},
+	{"EPOCHREALTIME", computed::epochrealtime, kZshHas | kBashHas},
 	{"SHELLOPTS", computed::shellopts, kBashHas}, {"BASHOPTS", computed::bashopts, kBashHas},
 	{"ZSH_EVAL_CONTEXT", computed::eval_context, kZshHas},
 	{"ZSH_SUBSHELL", computed::subshell, kZshHas},
@@ -1273,6 +1309,10 @@ bool shell_state::lookup_missing(std::string_view name, std::string_view& value)
 bool shell_state::lookup_computed(std::string_view name, std::string_view& value) const {
 	const computed what = computed_named(name, current_emulation().shell);
 	if (what == computed::none || (_computed.unset >> static_cast<unsigned>(what) & 1u) != 0)
+		return false;
+	// zsh's are zsh/datetime's.
+	const bool of_module = like_zsh() && (what == computed::epochseconds || what == computed::epochrealtime);
+	if (of_module && !module_parameter_on(name))
 		return false;
 	char* const text = _computed_text.data();
 	const size_t room = _computed_text.size();
@@ -1401,7 +1441,13 @@ bool shell_state::lookup_computed(std::string_view name, std::string_view& value
 			                       static_cast<long long>(nanoseconds(CLOCK_REALTIME) / 1'000'000'000));
 			break;
 		case computed::epochrealtime: {
-			const long long us = nanoseconds(CLOCK_REALTIME) / 1000;
+			const int64_t now = nanoseconds(CLOCK_REALTIME);
+			if (of_module) {
+				length = std::snprintf(text, room, "%lld.%09lld0", static_cast<long long>(now / 1'000'000'000),
+				                       static_cast<long long>(now % 1'000'000'000));
+				break;
+			}
+			const long long us = now / 1000;
 			length = std::snprintf(text, room, "%lld.%06lld", us / 1'000'000, us % 1'000'000);
 			break;
 		}
@@ -2048,6 +2094,15 @@ bool shell_state::assign_element(std::string_view name, int64_t first, int64_t l
 	return true;
 }
 
+bool shell_state::special_parameter(std::string_view name) const {
+	std::string_view scalar;
+	std::string_view array;
+	return write_hooks::special_tie(name, scalar, array) || name == "IFS" || name == "HOME" ||
+	       name == "OPTIND" || name == "LINENO" || name == "RANDOM" || name == "SECONDS" ||
+	       name == "PS1" || name == "OPTARG" || zsh_array_named(name) != zsh_array::none ||
+	       computed_hash(name);
+}
+
 // `${(t)name}` (zsh's paramsubst order): the type, then `local`, the
 // justification and case attributes, `readonly`, `tied`, `export`, `unique`
 // and `special`.
@@ -2099,18 +2154,24 @@ size_t shell_state::describe_parameter(std::string_view name, char* out,
 	if ((attrs & attr_unique) != 0)
 		put("unique");
 	const uint8_t shown = display_flags(name);
+	if ((shown & is_private) != 0) [[unlikely]] {
+		put("hide-special");
+		return n;
+	}
 	if ((shown & hidden) != 0)
 		put("hide");
 	if ((shown & hide_value) != 0)
 		put("hideval");
+	if (has_no_value(name) && shown == (hidden | hide_value) && is_readonly(name)) {
+		put("special");
+		return n;
+	}
 	if ((shown & hidden) != 0)
 		return n;
-	if (special_pair || name == "IFS" || name == "HOME" || name == "OPTIND" || name == "LINENO" ||
-	    name == "RANDOM" || name == "SECONDS" || name == "PS1" || name == "OPTARG" ||
-	    zsh_array_named(name) != zsh_array::none)
+	if (special_parameter(name) && !(v.is_hash() && computed_hash(name)))
 		put("special");
 	else if (v.is_hash() && computed_hash(name))
-		put(name == "builtins" || name == "parameters" || name == "modules" ? "readonly-hide-hideval-special"
+		put(name == "builtins" || name == "parameters" || name == "modules" || name == "sysparams" ? "readonly-hide-hideval-special"
 		                                               : "hide-hideval-special");
 	return n;
 }
@@ -2433,7 +2494,7 @@ bool shell_state::unset(std::string_view name) {
 		return false;
 	if (kComputedNames.may_have(name)) [[unlikely]]
 		if (const computed what = computed_named(name, current_emulation().shell);
-		    what != computed::none)
+		    what != computed::none && !is_readonly(name))
 			_computed.unset |= 1u << static_cast<unsigned>(what);
 	// POSIX: unsetting a readonly variable is an error. Checked before the OPTIND
 	// hook, so a refused `unset OPTIND` does not restart getopts as a side effect
@@ -2813,8 +2874,14 @@ shell_state::variable* shell_state::array_target(std::string_view name, bool& cr
 		}
 	}
 	auto it = _vars.find_own(name);
-	if (it != nullptr && it->readonly)
-		return nullptr;
+	if (it != nullptr && (it->readonly || (it->display & is_private) != 0)) [[unlikely]] {
+		if (it->readonly)
+			return nullptr;
+		if (it->array_slot == 0) {
+			t_refusal = "attempt to assign array value to non-array";
+			return nullptr;
+		}
+	}
 	const bool hooked = has_write_hook(name);
 	if (hooked && it == nullptr) [[unlikely]]
 		if (variable* const seeded = seed_zsh_array(name); seeded != nullptr)
@@ -3413,7 +3480,7 @@ size_t shell_state::array_length(std::string_view name) const {
 	const auto it = _vars.find(name);
 	if ((it == nullptr || !it->assigned) && statuses_parameter(name)) [[unlikely]]
 		return _status_count;
-	if (it == nullptr) [[unlikely]] {
+	if (it == nullptr || !it->assigned) [[unlikely]] {
 		if (call_list_named(name) != call_list::none)
 			return call_stack(call_list_named(name)).count;
 		if (const zsh_array which = zsh_array_named(name); which != zsh_array::none)
@@ -3533,7 +3600,7 @@ template <bool Whole>
 	if (lookup(name, out.scalar))
 		return true;
 	const auto it = _vars.find(name);
-	if (it == nullptr && computed_hash(name)) [[unlikely]] {
+	if ((it == nullptr || !it->assigned) && computed_hash(name)) [[unlikely]] {
 		const function_listing& l = computed_listing(name);
 		out.is_array = true;
 		out.shape = array_shape::hash;
@@ -4088,7 +4155,7 @@ bool shell_state::set_key(std::string_view name, std::string_view key, std::stri
 
 bool shell_state::unset_key(std::string_view name, std::string_view key) {
 	const auto it = _vars.find(name);
-	if (it == nullptr && kZshHashNames.may_have(name)) [[unlikely]] {
+	if ((it == nullptr || !it->assigned) && kZshHashNames.may_have(name)) [[unlikely]] {
 		if (functions_parameter(name))
 			unset_function(key);
 		else
@@ -4113,7 +4180,7 @@ bool shell_state::unset_key(std::string_view name, std::string_view key) {
 bool shell_state::lookup_keys(std::string_view name, array_view& out) const {
 	name = read_name(name);
 	const auto it = _vars.find(name);
-	if (it == nullptr && computed_hash(name)) [[unlikely]] {
+	if ((it == nullptr || !it->assigned) && computed_hash(name)) [[unlikely]] {
 		const function_listing& l = computed_listing(name);
 		out = {l.keys.data(), l.key_ends.data(), static_cast<uint32_t>(l.key_ends.size())};
 		return true;
@@ -4149,7 +4216,7 @@ bool shell_state::lookup_key(std::string_view name, std::string_view key,
 		}
 		return false;
 	}
-	if (it == nullptr && kZshHashNames.may_have(name)) [[unlikely]]
+	if ((it == nullptr || !it->assigned) && kZshHashNames.may_have(name)) [[unlikely]]
 		return lookup_table_key(computed_hash_named(name), key, out);
 	if (it == nullptr || !it->assigned || !holds_hash(*it))
 		return false;
@@ -4188,7 +4255,17 @@ char** shell_state::environment_block() {
 	// `export -p`, `typeset -p`) sorts through variables().
 	size_t bytes = 0;
 	size_t count = 0;
-	_vars.for_each([&](std::string_view name, const variable& var) {
+	const auto each = [&](auto&& one) {
+		_vars.for_each(one);
+		// zsh: an exported private stays in the environment of what is called.
+		if (_privates_aside != 0) [[unlikely]]
+			for (const shadowed& record : _shadowed)
+				if (record.is_private > kPrivate && record.existed)
+					if (const variable* const over = _vars.find(name_of(record));
+					    over == nullptr || !in_environment(*over))
+						one(name_of(record), record.saved);
+	};
+	each([&](std::string_view name, const variable& var) {
 		// An Array is never exported: zsh accepts `export f` on one and puts
 		// nothing in the environment, and so does this (#283).
 		if (!in_environment(var) &&
@@ -4203,7 +4280,7 @@ char** shell_state::environment_block() {
 	_env_pointers.clear();
 	_env_pointers.reserve(count + 1);
 	char* at = _env_bytes.data();
-	_vars.for_each([&](std::string_view name, const variable& var) {
+	each([&](std::string_view name, const variable& var) {
 		if (!in_environment(var) &&
 		    !(var.exported && is_nameref(var) && !var.value.view().empty()))
 			return;
@@ -5291,7 +5368,8 @@ void shell_state::hide_binding(std::string_view name, variable* it) {
 
 size_t shell_state::innermost(std::string_view name) const noexcept {
 	for (size_t r = _shadowed.size(); r-- > 0;)
-		if (!_shadowed[r].layer && name_of(_shadowed[r]) == name)
+		if (!_shadowed[r].layer && _shadowed[r].is_private <= kPrivate &&
+		    name_of(_shadowed[r]) == name)
 			return r;
 	return SIZE_MAX;
 }
@@ -5414,6 +5492,10 @@ bool shell_state::leave_function_scope(bool restore_options) noexcept {
 	// The user-tied bindings this return put back (#367). One whose partner
 	// stayed visible through the call may have missed a write to it.
 	tl::vector<tl::small_string> retied;
+	const bool privates = _privates != 0;
+	if (privates) [[unlikely]]
+		for (size_t i = mark; i < _shadowed.size(); ++i)
+			_privates -= _shadowed[i].is_private != 0;
 	while (_shadowed.size() > mark) {
 		shadowed& record = _shadowed.back();
 		if (record.name_size != 0) [[likely]]
@@ -5423,7 +5505,98 @@ bool shell_state::leave_function_scope(bool restore_options) noexcept {
 	}
 	if (!retied.empty()) [[unlikely]]
 		resync_retied(retied);
+	if (privates) [[unlikely]]
+		bring_privates_back(level);
 	return restored;
+}
+
+void shell_state::mark_private(std::string_view name) {
+	for (size_t i = _shadowed.size(); !_scope_marks.empty() && i-- > _scope_marks.back();) {
+		if (_shadowed[i].layer || name_of(_shadowed[i]) != name)
+			continue;
+		_shadowed[i].is_private = kPrivate;
+		++_privates;
+		if (variable* const v = _vars.find(name); v != nullptr)
+			v->display |= is_private;
+		return;
+	}
+}
+
+// The binding of `record`'s name and the one the record holds change places.
+void shell_state::change_places(shadowed& record, tl::vector<tl::small_string>& retied) {
+	const std::string_view name = name_of(record);
+	variable_table::table& vars = _vars.raw();
+	variable now;
+	attribute_extra extra;
+	bool had_extra = false;
+	auto it = vars.find(name);
+	const bool existed = it != nullptr;
+	bool environment_changed = existed && in_environment(*it);
+	if (existed) {
+		if (attribute_extra* const e = _attribute_extras.find(name); e != nullptr) {
+			extra = std::move(*e);
+			had_extra = true;
+			_attribute_extras.erase(e);
+		}
+		now = std::move(*it);
+	}
+	const tl::small_string* value = nullptr;
+	if (record.existed) {
+		if (!existed)
+			it = vars.try_emplace(name).first;
+		*it = std::move(record.saved);
+		if (record.had_extra)
+			_attribute_extras.insert_or_assign(name, std::move(record.extra));
+		environment_changed = environment_changed || in_environment(*it);
+		if (it->assigned && it->array_slot == 0)
+			value = &it->value;
+		if ((it->attrs & attr_tied) != 0)
+			retied.emplace_back(name);
+	} else if (existed) {
+		_ifs_entry = nullptr;
+		vars.erase(it);
+	}
+	record.existed = existed;
+	record.saved = std::move(now);
+	record.had_extra = had_extra;
+	record.extra = std::move(extra);
+	const std::string_view text = value != nullptr ? value->view() : std::string_view{};
+	run_rebinding_hooks(name, value != nullptr ? &text : nullptr);
+	note_write(environment_changed);
+}
+
+void shell_state::set_privates_aside() {
+	if (_privates == _privates_aside)
+		return;
+	tl::vector<tl::small_string> retied;
+	_aside_for = kPrivate + scope_level();
+	for (size_t i = _shadowed.size(); _privates != _privates_aside && i-- > 0;) {
+		if (_shadowed[i].is_private != kPrivate)
+			continue;
+		change_places(_shadowed[i], retied);
+		_shadowed[i].is_private = _aside_for;
+		++_privates_aside;
+	}
+	resync_retied(retied);
+}
+
+void shell_state::bring_privates_back(uint32_t level) {
+	if (_aside_for != kPrivate + level)
+		return;
+	tl::vector<tl::small_string> retied;
+	const uint32_t mine = std::exchange(_aside_for, 0);
+	for (size_t i = _shadowed.size(); _privates_aside != 0 && i-- > 0;) {
+		if (_shadowed[i].is_private <= kPrivate)
+			continue;
+		if (_shadowed[i].is_private != mine) {
+			_aside_for = _shadowed[i].is_private;
+			break;
+		}
+		change_places(_shadowed[i], retied);
+		_shadowed[i].is_private = kPrivate;
+		--_privates_aside;
+	}
+	resync_retied(retied);
 }
 
 // Inlined: a return pops one record per `local`, and this is that pop.
@@ -5543,7 +5716,7 @@ tl::vector<std::string_view> shell_state::local_names() const {
 
 uint32_t shell_state::binding_level(std::string_view name) const noexcept {
 	for (size_t r = _shadowed.size(); r-- > 0;) {
-		if (_shadowed[r].layer || name_of(_shadowed[r]) != name)
+		if (_shadowed[r].layer || _shadowed[r].is_private > kPrivate || name_of(_shadowed[r]) != name)
 			continue;
 		return static_cast<uint32_t>(
 			std::upper_bound(_scope_marks.begin(), _scope_marks.end(), static_cast<uint32_t>(r)) -

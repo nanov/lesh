@@ -39,6 +39,9 @@ namespace lesh::runtime {
 
 class shell_state;
 
+// strftime with zsh's additions: `%D{...}`, and zsh/datetime's `strftime`.
+void put_time(std::string_view format, const std::tm& tm, long nanoseconds, lesh::tl::string& out);
+
 // What a render reads. A view whose `data()` is null is "ask the system":
 // `user`, `host` and `tty` are looked up lazily, only when an escape names
 // them, so a prompt without `%m` never calls gethostname.

@@ -113,6 +113,11 @@ struct builtin_result {
 // a trap's `exit` or `return` did, and the status is the shell's last.
 enum class byte_read { byte, end, interrupted, trapped, left };
 [[nodiscard]] byte_read read_byte(shell_state& state, int fd, char& c);
+// One read(2) of up to `size` bytes, a signal answered as read_byte does it.
+// `got` is what it returned.
+[[nodiscard]] byte_read read_some(shell_state& state, int fd, char* into, size_t size, ssize_t& got);
+// `read -t`: `byte` when `fd` has something to say in time, else `end`.
+[[nodiscard]] byte_read readable_within(shell_state& state, int fd, double seconds);
 // bash's `mapfile` and `readarray` (#469). `run` runs a callback's text.
 [[nodiscard]] int run_mapfile(shell_state& state, char** argv,
                               int (*run)(void*, std::string_view), void* ctx);
@@ -247,7 +252,7 @@ struct builtin_descriptor {
 // `getopts` is regular and not special: POSIX 2.14 lists it nowhere in the
 // special set, so its failure must not exit a non-interactive shell - `getopts`
 // with too few operands has to report and carry on, the way dash does.
-inline constexpr std::array<builtin_descriptor, 76> kBuiltinTable = {{
+inline constexpr std::array<builtin_descriptor, 86> kBuiltinTable = {{
 	// POSIX XCU 2.14, the special builtins. The list is closed and the membership
 	// matters: a failure in one of these exits a non-interactive shell, and
 	// assignments preceding one persist.
@@ -458,6 +463,26 @@ inline constexpr std::array<builtin_descriptor, 76> kBuiltinTable = {{
 	 "zparseopts [-D] [-E] [-F] [-K] [-M] [-a array] [-A assoc] [-] spec..."},
 	{"zformat", builtin_kind::regular, builtin_home::table, builtin_report::name,
 	 "zformat -f|-F name format char:text... | -a array separator name:text..."},
+	{"strftime", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "strftime [-s name | -n] format [seconds [nanoseconds]] | -r [-q] [-s name | -n] format text"},
+	{"zstat", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "zstat [-gnNolLtTrs] [-f fd] [-H assoc] [-A array] [-F format] [+element] [file...]"},
+	{"stat", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "stat [-gnNolLtTrs] [-f fd] [-H assoc] [-A array] [-F format] [+element] [file...]"},
+	{"syserror", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "syserror [-e name] [-p prefix] [number|name]"},
+	{"sysread", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "sysread [-c name] [-i fd] [-o fd] [-s size] [-t seconds] [name]"},
+	{"syswrite", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "syswrite [-c name] [-o fd] data"},
+	{"sysopen", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "sysopen [-arw] [-m mode] [-o options] -u fd|name file"},
+	{"sysseek", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "sysseek [-u fd] [-w start|end|current] offset"},
+	{"zsystem", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "zsystem flock [-er] [-t seconds] [-i seconds] [-f name] file | flock -u fd | supports name"},
+	{"private", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "private [-AEFHLRUZahilmprtux] [name[=value] ...]"},
 	// zsh's, and bash's with its own letters (-a -n -p -s).
 	{"enable", builtin_kind::regular, builtin_home::table, builtin_report::name,
 	 "enable [-afnmprs] [name...]"},
@@ -475,8 +500,8 @@ inline constexpr std::array<builtin_descriptor, 76> kBuiltinTable = {{
 }};
 // The rows only some presets have: zsh's alone, then `enable`, zsh's and
 // bash's, then bash's alone.
-inline constexpr size_t kZshBuiltins = 7;
-inline constexpr size_t kModuleBuiltins = 3;  // the last of them
+inline constexpr size_t kZshBuiltins = 17;
+inline constexpr size_t kModuleBuiltins = 13;  // the last of them
 inline constexpr size_t kBashBuiltins = 5;
 // The table without bash's own rows: what `help`, the completer and a shell in
 // any other preset see.
@@ -985,12 +1010,28 @@ builtin_result builtin_zmodload(shell_state& state, char** argv);
 builtin_result builtin_zstyle(shell_state& state, char** argv);
 builtin_result builtin_zparseopts(shell_state& state, char** argv);
 builtin_result builtin_zformat(shell_state& state, char** argv);
+builtin_result builtin_strftime(shell_state& state, char** argv);
+builtin_result builtin_zstat(shell_state& state, char** argv);
+builtin_result builtin_syserror(shell_state& state, char** argv);
+builtin_result builtin_sysread(shell_state& state, char** argv);
+builtin_result builtin_syswrite(shell_state& state, char** argv);
+builtin_result builtin_sysopen(shell_state& state, char** argv);
+builtin_result builtin_sysseek(shell_state& state, char** argv);
+builtin_result builtin_zsystem(shell_state& state, char** argv);
+// The C library reads $TZ from the process; a script may have set the shell's.
+void use_shell_time_zone(const shell_state& state);
+// Whether `name`, a null one included, is a parameter's; said in `who`'s name
+// if not.
+[[nodiscard]] bool names_parameter(std::string_view who, const char* name);
 // A module builtin's answer in the parameter its caller named - `name` or
 // `name[subscript]` - as zsh assigns it: `status`, or the refusal reported.
 builtin_result give_scalar(shell_state& state, std::string_view name, std::string_view value,
                            int status = 0);
 builtin_result give_array(shell_state& state, std::string_view name,
                           std::span<const tl::small_string> values, int status = 0);
+// `name` becomes a hash of these keys and values, by turns.
+builtin_result give_hash(shell_state& state, std::string_view name,
+                         std::span<const tl::small_string> pairs, int status = 0);
 // zsh's `whence`, `which` and `where`, and its `type`.
 builtin_result builtin_whence(shell_state& state, char** argv);
 // `alias` and `unalias` in the zsh and lesh presets (builtin_alias.cpp).

@@ -3018,7 +3018,7 @@ bool tree_walking_executor::run_hook(shell_state::hook_function which,
 	const bool expansion_error = _expansion_error;
 	const bool no_match = _no_match;
 	const bool saw_extended = _saw_extended_assignment;
-	_state.enter_function_scope();
+	_state.enter_code_scope();
 	(void)_state.make_local("reply");
 	(void)_state.unset("reply");
 	(void)_state.make_local("REPLY");
@@ -6491,7 +6491,9 @@ bool tree_walking_executor::may_replace_child(const tree& t, node_index n) const
 	// became the command could not wait for a `>(...)` or remove an `=(...)`
 	// file after it. One an operand of the command's own redirections names is
 	// not started yet, and is the child's, as in zsh.
+	// Nor while `zsystem flock` holds a lock, which the exec would let go.
 	return is_claimed(t, n) && !_state.signals().any_handler() && _process_subs.empty() &&
+	       (_state.zsh_tables_or_null() == nullptr || _state.zsh_tables_or_null()->locks.empty()) &&
 	       !(_claim_is_shells && shell_has_more_to_do());
 }
 
@@ -6625,7 +6627,7 @@ int tree_walking_executor::run_subshell(const tree& t, node_index n) {
 	}
 	// With no terminal to hand over, the body runs in a layer of this process
 	// instead (#331 phase 6): see subshell_fits_layer.
-	if (subshell_fits_layer() && !_state.reads_own_pid(t.text_of(t[n]))) {
+	if (subshell_fits_layer() && !_state.needs_own_process(t.text_of(t[n]))) {
 		if (const int status = run_subshell_as_layer(t, n); status != kLayerRefused)
 			return status;
 	}
@@ -10888,7 +10890,7 @@ int tree_walking_executor::run_pipeline_without_fork(const tree& t, node_index n
 	// search does not find (#437), asked per stage below.
 	const bool handler = search_runs_shell_code(true);
 	const node& self = t[n];
-	if (_state.reads_own_pid(t.text_of(self))) [[unlikely]]
+	if (_state.needs_own_process(t.text_of(self))) [[unlikely]]
 		return kLaneRefused;
 	const uint32_t count = self.children_count;
 	for (uint32_t i = 0; i < count; ++i)
@@ -12910,13 +12912,28 @@ bool tree_walking_executor::builtin_fits_layer(const builtin_lookup& builtin,
 	}
 	if (name == ":" || name == "true" || name == "false" || name == "echo" || name == "printf" ||
 	    name == "pwd" || name == "shift" || name == "return" || name == "exit" ||
-	    name == "break" || name == "continue" || name == "let" || name == "unset" ||
-	    name == "caller" || name == "local" || name == "typeset" || name == "declare" || name == "integer" ||
+	    name == "break" || name == "continue" || name == "let" || name == "unset" || name == "caller")
+		return true;
+	if (name == "print") {
+		// -s, -S and -z write the history and the editor's buffer stack, -c
+		// and -C ask fd 1 for its width, -p and -u take a descriptor.
+		for (char* const* a = argv + 1; *a != nullptr; ++a) {
+			const std::string_view arg{*a};
+			if (arg == "--" || arg == "-" || arg.empty() || arg[0] != '-')
+				return true;
+			if (!options_among(arg, real_stdout ? "rlnNRoOimDacCu" : "rlnNRoOimDa"))
+				return false;
+		}
+		return true;
+	}
+	// zsh's `local -P` is `private`.
+	if (name == "local" && argv[1] != nullptr && argv[1][0] == '-' && std::strchr(argv[1], 'P') != nullptr)
+		return false;
+	if (name == "local" || name == "typeset" || name == "declare" || name == "integer" ||
 	    name == "float" || name == "cd" || name == "pushd" || name == "popd" || name == "dirs" ||
 	    name == "getopts" || name == "unfunction" || name == "setopt" || name == "unsetopt" ||
 	    name == "shopt" || name == "whence" || name == "which" || name == "where" || name == "unalias" ||
-	    name == "unhash" || name == "zmodload" || name == "zstyle" ||
-	    name == "zparseopts" || name == "zformat")
+	    name == "unhash")
 		return true;
 	// Every form of these either lists on fd 1 or makes a change the layer
 	// saves: aliases (global or not), the command table, the mask, the
@@ -12934,18 +12951,6 @@ bool tree_walking_executor::builtin_fits_layer(const builtin_lookup& builtin,
 			if (std::string_view{*a} == "-t" || names_standard_output(*a))
 				return false;
 		return !file_test_reaches_stdout(argv);
-	}
-	if (name == "print") {
-		// -s, -S and -z write the history and the editor's buffer stack, -c
-		// and -C ask fd 1 for its width, -p and -u take a descriptor.
-		for (char* const* a = argv + 1; *a != nullptr; ++a) {
-			const std::string_view arg{*a};
-			if (arg == "--" || arg == "-" || arg.empty() || arg[0] != '-')
-				return true;
-			if (!options_among(arg, real_stdout ? "rlnNRoOimDacCu" : "rlnNRoOimDa"))
-				return false;
-		}
-		return true;
 	}
 	if (name == "read") {
 		// From whatever its stdin is, the caller's included: a forked body
@@ -13034,7 +13039,10 @@ bool tree_walking_executor::builtin_fits_layer(const builtin_lookup& builtin,
 	}
 	if (name == "umask")
 		return argv[1] != nullptr && argv[1][0] != '-';
-	return false;
+	// The zsh modules' own, but those that read, write or open a descriptor.
+	return name == "zmodload" || name == "zstyle" || name == "zparseopts" || name == "zformat" ||
+	       name == "strftime" || name == "zstat" || name == "stat" || name == "syserror" ||
+	       name == "sysseek";
 }
 
 bool tree_walking_executor::redirections_reach_stdout(const tree& t, node_index command) const {
@@ -13117,7 +13125,7 @@ substitution_result tree_walking_executor::capture(std::string_view code,
 	// shell code and the builtins the layer can undo needs no process (#331
 	// phase 3).
 	bool done = false;
-	const bool own_process = _state.reads_own_pid(code);
+	const bool own_process = _state.needs_own_process(code);
 	if (!own_process) {
 		// Its pipeline or spawned command writes this capture's pipe, not the
 		// layer's string: a layer around it does not fork out from in there.
@@ -13386,6 +13394,7 @@ substitution_result tree_walking_executor::start_process_sub(std::string_view wh
 		_exit(status);
 	}
 	::close(child_end);
+	_state.note_process_sub(pid);
 
 	if (kind == '=') {
 		// The file is whole once its writer has ended. Its status is not the

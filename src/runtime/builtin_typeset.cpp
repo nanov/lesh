@@ -166,6 +166,8 @@ struct typeset_opts {
 	int print_style = 0;       // -p1: an Array one element per line
 	bool match = false;        // -m
 	bool match_names = false;  // +m
+	bool lists = false;        // zsh's `typeset + name`
+	bool is_private = false;   // `private`, and `local -P`
 	bool tie = false;          // -T
 	bool untie = false;        // +T
 	bool reference = false;    // -n: bash's nameref (#469)
@@ -232,16 +234,16 @@ char** parse_options(const shell_state& state, std::string_view who, char** argv
 			letters = "aAfFgiIlnprtux";
 	} else if (who == "export") {
 		letters = "aEFhHiLlpRrTtUuZ";
+	} else if (who == "private") {
+		letters = "AEFHLRUZahilmprtux";
 	}
 	for (; *word != nullptr; ++word) {
 		const char* w = *word;
 		const bool minus = w[0] == '-';
 		if ((!minus && w[0] != '+') || w[1] == '\0') {
 			// zsh's `typeset +`: the names and what they are, without values.
-			if (w[0] == '+' && word[1] == nullptr && state.like_zsh()) {
-				o.match_names = true;
-				++word;
-			}
+			if (w[0] == '+' && state.like_zsh())
+				o.lists = (o.match_names = *++word == nullptr) == false;
 			break;
 		}
 		if (minus && w[1] == '-' && w[2] == '\0') {
@@ -378,6 +380,14 @@ char** parse_options(const shell_state& state, std::string_view who, char** argv
 					(minus ? o.show_off : o.show) &= static_cast<uint8_t>(~bit);
 					break;
 				}
+				case 'P':
+					if (who != "local" || !state.module_loaded(find_zsh_module("zsh/param/private"))) {
+						complain(state, who, "bad option: %c%c", minus ? '-' : '+', *letter);
+						status = 1;
+						return nullptr;
+					}
+					o.is_private = minus;
+					break;
 				case 'n':
 					if (state.current_emulation().shell == emulation::bash) {
 						o.reference = minus;
@@ -476,6 +486,12 @@ described describe(const shell_state& state, const shell_state::variable_row& ro
 	d.assigned = row.assigned;
 	d.is_array = row.is_array;
 	d.is_hash = row.is_hash;
+	if (!row.assigned && (state.display_flags(row.name) & shell_state::hide_value) != 0) {
+		// A loaded module's parameter ($epochtime): a row says it is there,
+		// and what it holds is computed.
+		d.is_hash = state.is_hash(row.name);
+		d.is_array = d.is_hash || state.is_array(row.name);
+	}
 	d.keys = row.keys;
 	d.declared_only = row.is_hash && state.hash_declared_only(row.name);
 	d.exported = row.exported;
@@ -1221,6 +1237,9 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 		o.numeric = true;
 		o.numeric_kind = who == "float" ? 'e' : 0;
 	}
+	o.is_private = who == "private";
+	if (o.is_private) [[unlikely]]
+		state.note_module_used('b', "private");
 	int status = 0;
 	char** first = parse_options(state, who, argv, o, status);
 	if (first == nullptr)
@@ -1240,7 +1259,7 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 	// zsh's globalexport, on by default: `typeset -x` in a function is
 	// `typeset -gx`, and `local -x` and `typeset +g -x` are not.
 	static constexpr auto kGlobalExport = static_cast<size_t>(zsh_opt::row("globalexport"));
-	if (o.export_on && !o.global && !o.not_global && who != "local" && state.scope_level() > 0 &&
+	if (o.export_on && !o.global && !o.not_global && who != "local" && !o.is_private && state.scope_level() > 0 &&
 	    state.like_zsh() && state.zsh_option_on(kGlobalExport)) [[unlikely]]
 		o.global = true;
 	if (export_builtin || (readonly_builtin && bash_shell)) {
@@ -1391,6 +1410,8 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 				put_declaration(out, state, describe(state, computed), o.print_style);
 				continue;
 			}
+			if (row != nullptr && (state.display_flags(name) & shell_state::is_private) != 0) [[unlikely]]
+				continue;  // zsh's -p has no way to write one
 			if (row != nullptr && (row->assigned || row->readonly || row->exported ||
 			                       state.current_emulation().shell == emulation::bash)) {
 				put_declaration(out, state, describe(state, *row), o.print_style);
@@ -1489,6 +1510,11 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 				const auto parsed = std::from_chars(sub.data(), sub.data() + sub.size(), index);
 				const bool numeric =
 					parsed.ec == std::errc{} && parsed.ptr == sub.data() + sub.size();
+				if (o.is_private && make_local) {
+					complain(state, who, "%.*s: can't create local array elements",
+					         static_cast<int>(name.size()), name.data());
+					return kAborts;
+				}
 				if (make_local && !state.is_local(base)) {
 					complain(state, who, "%.*s: can't create local array elements",
 					         static_cast<int>(name.size()), name.data());
@@ -1543,6 +1569,30 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 			}
 			if (!make_local && (o.export_on || o.readonly_on))
 				state.keep_temporary(name);
+		}
+
+		if (state.shows_privates() && (state.display_flags(name) & shell_state::is_private) != 0)
+			[[unlikely]] {
+			if (o.lists) {
+				const auto rows = state.variables();
+				if (const auto* row = find_row(rows, name); row != nullptr && row->assigned)
+					put_listing(out, state, describe(state, *row), listing::value, 0);
+				continue;
+			}
+			if (has_value && op == nullptr && !o.changes() && state.is_array(name)) {
+				complain(state, who, "%.*s: inconsistent type for assignment",
+				         static_cast<int>(name.size()), name.data());
+				return kAborts;
+			}
+		}
+		const bool hides = o.is_private && make_local;
+		if (hides && (op == nullptr || !op->subscripted) &&
+		    (state.binding_level(name) == state.scope_level() ||
+		     ((o.show & shell_state::hidden) == 0 && state.special_parameter(name)))) [[unlikely]] {
+			complain(state, who, "can't change scope of existing param: %.*s",
+			         static_cast<int>(name.size()), name.data());
+			status = 1;
+			continue;
 		}
 
 		if (o.reference || o.unreference) [[unlikely]] {
@@ -1837,6 +1887,8 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 		}
 		if (o.readonly_on)
 			state.mark_readonly(name);
+		if (hides) [[unlikely]]
+			state.mark_private(name);
 	}
 	return {status};
 }

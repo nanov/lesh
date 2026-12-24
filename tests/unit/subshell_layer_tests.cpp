@@ -808,6 +808,46 @@ TEST_F(SubshellLayerEquivalence, StylesComeBack) {
 	          "in 1\nin 1 in 9\nin 1\nin 1\ntrap 1\n1\n");
 }
 
+// #347: the modules' builtins and parameters where the lanes meet - a layer,
+// the forks out of one, a pipeline, `<( )`, a trap.
+TEST_F(SubshellLayerEquivalence, ModuleFeaturesInABody) {
+	EXPECT_EQ(run("zmodload zsh/system; printf 'one two' >f; exec 5<f\n"
+	              "x=$(sysread -i 5 -s 3 v; echo \"$v\"; sysread -i 5 v; echo \"$v\"); echo \"$x [$v]\"\n"
+	              "sysseek -u 5 0; f() { local v; sysread -i 5 -s 1 v; echo \"$v\"; }; echo $(f; f; f) $(sysseek -u 5 1; f)\n"
+	              "x=$(syswrite a; echo b; syswrite c); echo $x; syswrite p | cat; echo; cat <(syswrite q; echo); echo r | { sysread v; echo $v; }\n"
+	              "echo $(syserror -e e ENOENT; echo $e) \"[$e]\"; trap 'syswrite trap; echo' USR1; kill -USR1 $$; echo $(syswrite t)\n"
+	              "g() { [[ $sysparams[pid] == $$ ]] && echo same || echo other; }; g; echo $(g) $(echo $(g)); (g); g | cat; cat <(g)\n"
+	              "x=$(zsystem flock -f fd f; echo $((fd > 9))); echo $x; zsystem flock -t 0 f; echo $?\n"
+	              "x=$(zmodload -u zsh/system; echo ${+errnos}; type sysread); echo $x ${+errnos}\n")
+	              .out,
+	          "one\n two []\no n e n\nab\nc\np\nq\nr\n\nNo such file or directory []\ntrap\nt\n"
+	          "same\nother other\nother\nother\nother\n1\n0\n0\nsysread not found 1\n");
+}
+
+TEST_F(SubshellLayerEquivalence, NumbersAndFilesFromModules) {
+	EXPECT_EQ(run("x=$(zmodload zsh/mathfunc; echo $((sqrt(9)))); echo $x; zmodload zsh/mathfunc zsh/datetime; zmodload -F zsh/stat b:zstat\n"
+	              "export TZ=UTC; f() { local d; strftime -s d %Y-%m 0; echo $d $((int(sqrt(16)))); }; f; echo $(f) $(strftime %H 7200)\n"
+	              "f | cat; cat <(f); trap f USR1; kill -USR1 $$; printf abc >s; x=$(zstat -A a +size s; echo $a); echo $x \"[$a]\" $(zstat +size s)\n"
+	              "x=$(u() { local EPOCHSECONDS=1; zmodload -u zsh/datetime; echo ${+EPOCHREALTIME}; }; u); echo $x ${+EPOCHREALTIME}; h() { echo $((EPOCHSECONDS > 9)); }; echo $(h) $(h | cat)\n")
+	              .out,
+	          "3.\n1970-01 4\n1970-01 4 02\n1970-01 4\n1970-01 4\n1970-01 4\n3 [] 3\n0 1\n1 1\n");
+}
+
+// `private`: each call changes places with its caller's bindings, and a body
+// that runs while one is there has a process of its own.
+TEST_F(SubshellLayerEquivalence, PrivatesInABody) {
+	EXPECT_EQ(run("x=G; g() { echo \"g $x\"; }; w() { x=$1; }\n"
+	              "f() { private x=1; g; echo $(g; x=2; g; echo $x) $x; w W; (x=3; g; echo $x); g | cat; cat <(g; echo $x); eval 'x=4; g'; echo $x; }\n"
+	              "f; echo $x; x=G; echo $(f) $x; y=$(private x=5; echo $x; f; echo $x); echo $y $x\n"
+	              "h() { local -P -a x=(a b); x+=(c); k; echo ${#x}; }; k() { local x=k; g; private x 2>/dev/null; echo $?; }; h; echo $x; x=$(h); echo $x\n"
+	              "t() { private x=t; trap 'echo trap $x' USR1; kill -USR1 $$; trap - USR1; z=$(trap 'echo exit $x' EXIT; echo $x); echo $z; }; t; echo $x\n"
+	              "r() { private n=$1; (( n )) && echo $(r $((n - 1))); echo $n; }; r 2; e() { private -x v=1; /bin/sh -c 'echo $v'; ee; }; ee() { /bin/sh -c 'echo $v'; echo ${v-unset}; }; e; echo ${v-gone}\n")
+	              .out,
+	          "g G\ng G g G 2 1\ng W\n3\ng W\ng W\n1\ng W\n4\nW\n"
+	          "g G g G g G 2 1 g W 3 g W g W 1 g W 4 G\n5\ng 5\ng 5 g 5 2 1\ng W\n3\ng W\ng W\n1\ng W\n4\nW G\n"
+	          "g k\n1\n3\nG\ng k\n1\n3\ntrap t\nt\nexit t\ng k\n1\n3\n0 1\n2\n1\n1\nunset\ngone\n");
+}
+
 // #347: `zparseopts -D` in a body changes the body's arguments only.
 TEST_F(SubshellLayerEquivalence, ZparseoptsInABody) {
 	EXPECT_EQ(run("p() { local -a o; local -A A; zparseopts -D -a o -A A -- q v+: -long:; echo \"o:$o A:$A[-v]$A[--long] $#:$*\"; }\n"

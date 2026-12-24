@@ -310,6 +310,7 @@ void evaluate_into(std::string_view expression, arithmetic_variables& vars, uint
 // operand among them - which `return N` tells here, having no expression to
 // evaluate. Kept only while the mode has arith_calls.
 void note_math_value(int64_t value) noexcept;
+void note_math_value(double value) noexcept;
 
 // What `$(( ))` substitutes for a result that is floating point or asked for
 // an output base; an integer with neither is the caller's to_chars.

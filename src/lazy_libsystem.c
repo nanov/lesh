@@ -47,7 +47,7 @@
 	X(getpwuid) X(getrlimit) X(getrusage) X(getuid) X(getxattr) X(ioctl) X(isatty) X(kevent64) \
 	X(kill) X(kqueue) X(ldexp) X(listxattr) X(localtime_r) X(log) X(log10) X(log2) X(lseek) \
 	X(lstat) X(malloc) X(mbstowcs_l) X(memchr) X(memcmp) X(memcpy) X(memmove) X(memset) \
-	X(memset_pattern16) X(mkdir) X(mkstemp) X(mmap) X(modf) X(mprotect) X(munmap) X(newlocale) \
+	X(memset_pattern16) X(mkdir) X(mkstemp) X(mktime) X(mmap) X(modf) X(mprotect) X(munmap) X(newlocale) \
 	X(open) X(opendir) X(pipe) X(poll) X(posix_spawn) X(posix_spawn_file_actions_addchdir_np) \
 	X(posix_spawn_file_actions_adddup2) X(posix_spawn_file_actions_destroy) \
 	X(posix_spawn_file_actions_init) X(posix_spawnattr_destroy) X(posix_spawnattr_init) \
@@ -55,12 +55,14 @@
 	X(posix_spawnattr_setsigmask) X(pow) X(pread) X(printf) X(pthread_atfork) \
 	X(pthread_sigmask) X(pthread_threadid_np) X(putchar) X(puts) X(raise) X(read) X(readdir) \
 	X(readlink) X(realloc) X(realpath$DARWIN_EXTSN) X(regcomp) X(regwcomp) X(regerror) X(regexec) X(regfree) \
-	X(rename) X(select) X(setpgid) X(setrlimit) X(sigaction) X(sigprocmask) X(sin) X(sinh) \
+	X(rename) X(select) X(setenv) X(setpgid) X(setrlimit) X(sigaction) X(sigprocmask) X(sin) X(sinh) \
 	X(snprintf) X(socket) X(sscanf) X(stat) X(statfs) X(strchr) X(strcmp) X(strcoll_l) X(strcpy) \
-	X(strcspn) X(strerror) X(strftime) X(strlen) X(strncmp) X(strncpy) X(strpbrk) X(strrchr) X(strspn) \
-	X(strtod) X(strtoull) X(sysconf) X(tan) X(tanh) X(tcgetattr) X(tcgetpgrp) X(tcsetattr) \
-	X(tcsetpgrp) X(time) X(ttyname) X(umask) X(uname) X(unlink) X(uselocale) X(vfprintf) X(vsnprintf) \
-	X(waitid) X(waitpid) X(wcscoll_l) X(wmemchr) X(write) X(writev)
+	X(strcspn) X(strerror) X(strftime) X(strlen) X(strncmp) X(strncpy) X(strpbrk) X(strptime) X(strrchr) X(strspn) \
+	X(strtod) X(strtol) X(strtoll) X(strtoull) X(sysconf) X(tan) X(tanh) X(tcgetattr) X(tcgetpgrp) X(tcsetattr) \
+	X(tcsetpgrp) X(time) X(ttyname) X(tzset) X(umask) X(uname) X(unlink) X(unsetenv) X(uselocale) X(vfprintf) X(vsnprintf) \
+	X(waitid) X(waitpid) X(wcscoll_l) X(wmemchr) X(write) X(writev) \
+	X(acosh) X(asinh) X(atanh) X(cbrt) X(erf) X(erfc) X(expm1) X(hypot) X(gmtime_r) X(ilogb) X(j0) X(j1) \
+	X(jn) X(lgamma_r) X(log1p) X(logb) X(nextafter) X(tgamma) X(y0) X(y1) X(yn)
 
 /* The slots are zero-fill, so they add no fixup. x16 and x17 are the registers the ABI leaves to stubs. */
 #define LESH_LAZY_STUB(name)                                                                       \

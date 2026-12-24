@@ -26,7 +26,7 @@ const math_function* shell_state::find_math_function(std::string_view name) cons
 	for (const math_function& f : _zsh_tables->math)
 		if (f.name.view() == name)
 			return &f;
-	return nullptr;
+	return find_module_math(name);
 }
 
 void shell_state::define_math_function(math_function f) {
@@ -49,6 +49,8 @@ void shell_state::remove_math_functions(std::string_view name, bool pattern) {
 
 math_call_end shell_state::call_math_function(const math_function& f,
                                               std::span<const tl::small_string> args) {
+	if (f.native != 0)
+		return call_module_math(f, args);
 	return _hook_runner != nullptr ? _hook_runner->run_math_function(f, args)
 	                               : math_call_end::no_shell_function;
 }

@@ -3268,6 +3268,28 @@ byte_read read_byte(shell_state& state, int fd, char& c) {
 	return n == 1 ? byte_read::byte : byte_read::end;
 }
 
+byte_read read_some(shell_state& state, int fd, char* into, size_t size, ssize_t& got) {
+	for (;;) {
+		if (const byte_read over = answer_signals(state, answer_to_signals(state));
+		    over != byte_read::byte)
+			return over;
+		interruptible_wait wait{fd};
+		if (answer_to_signals(state) != wait_answer::none)
+			continue;
+		state.cooperation().await_readable(fd);
+		if (wait.cut() || answer_to_signals(state) != wait_answer::none)
+			continue;
+		before_blocking();
+		got = ::read(fd, into, size);
+		const int error = errno;
+		if (got > 0 || (!wait.cut() && (got == 0 || error != EINTR))) {
+			wait.finish();
+			errno = error;
+			return byte_read::byte;
+		}
+	}
+}
+
 namespace {
 
 // One line of input, as `read` needs it: the delimiter removed, backslashes
@@ -3640,6 +3662,8 @@ size_t strip_character_count(char** argv, tl::small_string& kept, char*& word, b
 // `read -t`: whether `fd` has something to say in time, `byte` or `end`. A
 // signal is answered as read_byte has it, and the time is not begun again; only
 // zsh gives up when a trap has run, with status 1, its poll being over.
+} // namespace
+
 byte_read readable_within(shell_state& state, int fd, double seconds) {
 	using namespace std::chrono;
 	const auto due = tl::steady_clock::now() +
@@ -3663,6 +3687,8 @@ byte_read readable_within(shell_state& state, int fd, double seconds) {
 			return got > 0 ? byte_read::byte : byte_read::end;
 	}
 }
+
+namespace {
 
 // One character from `fd`, whole: a lead byte's continuation bytes are read
 // with it. Empty at the end of input, or what ended the wait.
@@ -6013,6 +6039,9 @@ constexpr entry kBuiltins[] = {
 	{"hash", utility::hash}, {"unhash", builtin_unhash},
 	{"disable", builtin_disable}, {"zmodload", builtin_zmodload}, {"zstyle", builtin_zstyle},
 	{"zparseopts", builtin_zparseopts}, {"zformat", builtin_zformat},
+	{"strftime", builtin_strftime}, {"zstat", builtin_zstat}, {"stat", builtin_zstat},
+	{"syserror", builtin_syserror}, {"sysread", builtin_sysread}, {"syswrite", builtin_syswrite},
+	{"sysopen", builtin_sysopen}, {"sysseek", builtin_sysseek}, {"zsystem", builtin_zsystem}, {"private", builtin_typeset},
 	{"type", utility::type},
 	{"ulimit", utility::ulimit}, {"umask", utility::umask},
 	{"print", builtin_print}, {"printf", builtin_printf},
@@ -6142,7 +6171,11 @@ struct name_seed {
 };
 
 constexpr name_seed find_name_seed() {
-	for (unsigned bits = 8; bits <= 14; ++bits) {
+	// The words once: the search is bounded by the compiler's step limit too.
+	std::array<std::uint64_t, kBuiltinTable.size()> words{};
+	for (std::size_t row = 0; row < words.size(); ++row)
+		words[row] = name_word(kBuiltinTable[row].name);
+	for (unsigned bits = 9; bits <= 14; ++bits) {
 		std::uint64_t state = 0;
 		for (int attempt = 0; attempt < 512; ++attempt) {
 			state += 0x9e3779b97f4a7c15ULL;
@@ -6152,8 +6185,8 @@ constexpr name_seed find_name_seed() {
 			const std::uint64_t seed = (z ^ (z >> 31)) | 1;
 			std::array<std::uint64_t, (std::size_t{1} << 14) / 64> taken{};
 			bool perfect = true;
-			for (const auto& d : kBuiltinTable) {
-				const std::size_t slot = name_slot(name_word(d.name), seed, bits);
+			for (const std::uint64_t word : words) {
+				const std::size_t slot = name_slot(word, seed, bits);
 				const std::uint64_t bit = std::uint64_t{1} << (slot % 64);
 				if ((taken[slot / 64] & bit) != 0) {
 					perfect = false;

@@ -546,7 +546,7 @@ public:
 	// `$builtins`, `$parameters` (a name's type, as `(t)` says it) and
 	// `$nameddirs`. One key is looked up, never found in a listing of all.
 	enum class zsh_hash : uint8_t {
-		functions, options, commands, aliases, galiases, saliases, builtins, parameters, nameddirs, modules, none
+		functions, options, commands, aliases, galiases, saliases, builtins, parameters, nameddirs, modules, sysparams, none
 	};
 	// One test of length and first letter on every variable read; the names and
 	// the emulation are asked out of line.
@@ -627,7 +627,22 @@ public:
 	// The level of a binding - which call made it, 0 for a global - is not
 	// stored on the variable: it is where on the undo list the name was hidden,
 	// which only the declaration builtins and their listings ever ask.
-	void enter_function_scope() { _scope_marks.push_back(static_cast<uint32_t>(_shadowed.size())); }
+	void enter_function_scope() {
+		_scope_marks.push_back(static_cast<uint32_t>(_shadowed.size()));
+		if (_privates != 0) [[unlikely]]
+			set_privates_aside();
+	}
+	// The same for code that is no function: it sees the caller's privates.
+	void enter_code_scope() { _scope_marks.push_back(static_cast<uint32_t>(_shadowed.size())); }
+	// zsh's `private` (zsh/param/private): the running call's `name` is hidden
+	// from what it calls. A call changes places with each private binding of
+	// its caller and the one that hid, and its return changes them back, so
+	// only a call made while one is there does any work. No layer is open then
+	// (needs_own_process): its records would name the wrong binding.
+	void mark_private(std::string_view name);
+	[[nodiscard]] bool shows_privates() const noexcept { return _privates != 0; }
+	// A name `private` refuses without -h: one the shell reads or keeps.
+	[[nodiscard]] bool special_parameter(std::string_view name) const;
 
 	// bash's TEMPORARY BINDINGS (#469): `v=x f`, `v=x eval ...`. Each is a
 	// binding of its own on the undo list, as a `local`'s is, exported and with
@@ -854,7 +869,7 @@ public:
 	// zsh's `typeset -H`, `-t` and `-h`, which no expansion asks: a value a
 	// listing leaves out, a tag, and a function's own variable that has
 	// nothing of the special one it hides (`local -h path`).
-	enum : uint8_t { hide_value = 1, tagged = 2, hidden = 4 };
+	enum : uint8_t { hide_value = 1, tagged = 2, hidden = 4, is_private = 8 };
 	[[nodiscard]] uint8_t display_flags(std::string_view name) const noexcept;
 	void change_display_flags(std::string_view name, uint8_t on, uint8_t off);
 	// The width -L, -R or -Z justify to; 0 when none was given.
@@ -1326,11 +1341,11 @@ public:
 	// None in the sh and bash presets, nor while a variable has the name. Asked
 	// after a name was not found, or was found to need more than a store.
 	enum class zsh_array : uint8_t {
-		argv, dirstack, funcstack, functrace, funcfiletrace, funcsourcetrace, eval_context, none
+		argv, dirstack, funcstack, functrace, funcfiletrace, funcsourcetrace, eval_context, epochtime, errnos, none
 	};
 	[[nodiscard]] zsh_array zsh_array_named(std::string_view name) const {
-		return kZshArrayNames.may_have(name) && _vars.find(name) == nullptr ? find_zsh_array(name)
-		                                                                    : zsh_array::none;
+		return kZshArrayNames.may_have(name) && has_no_value(name) ? find_zsh_array(name)
+		                                                           : zsh_array::none;
 	}
 
 	// WHICH FILE A DIAGNOSTIC NAMES while a DOT SCRIPT is running.
@@ -1735,7 +1750,7 @@ public:
 		_recorded_mode = static_cast<uint8_t>(
 			(recorded_option_flipped(kForceFloat) ? arith_force_float : 0) |
 			(recorded_option_flipped(kCBases) ? arith_c_bases : 0) |
-			(_zsh_tables != nullptr && !_zsh_tables->math.empty() ? arith_calls : 0));
+			(_zsh_tables != nullptr && _zsh_tables->has_math() ? arith_calls : 0));
 	}
 
 	// --- emulation (#286) -------------------------------------------------------
@@ -1873,11 +1888,16 @@ public:
 	}
 	void set_login_shell(bool on) noexcept { _login_shell = on; }
 	[[nodiscard]] bool login_shell() const noexcept { return _login_shell; }
-	// Whether `code`, or a function it may call, reads bash's $BASHPID: then
+	// The last process of a `<( )` and its like, for zsh's $sysparams.
+	void note_process_sub(int pid) noexcept { _process_sub_pid = pid; }
+	// Whether `code`, or a function it may call, reads bash's $BASHPID or, once
+	// zsh/system is loaded, zsh's $sysparams: then
 	// what the shell would run without a process of its own needs one.
-	[[nodiscard]] bool reads_own_pid(std::string_view code) const noexcept {
-		return _emulation.shell == emulation::bash &&
-		       (_function_reads_pid || code.find("BASHPID") != std::string_view::npos);
+	[[nodiscard]] bool needs_own_process(std::string_view code) const noexcept {
+		if (_privates != 0) [[unlikely]]
+			return true;
+		return (_emulation.shell == emulation::bash || _pid_in_table) &&
+		       (_function_reads_pid || names_own_pid(code));
 	}
 	void set_runs_command_string(bool on) noexcept { _runs_command_string = on; }
 	[[nodiscard]] bool runs_command_string() const noexcept { return _runs_command_string; }
@@ -1932,6 +1952,11 @@ public:
 		std::string_view name) const noexcept override;
 	[[nodiscard]] math_call_end call_math_function(const math_function& f,
 	                                               std::span<const tl::small_string> args) override;
+	// zsh/mathfunc's, zsh_math.cpp.
+	[[nodiscard]] const math_function* find_module_math(std::string_view name) const noexcept;
+	[[nodiscard]] math_call_end call_module_math(const math_function& f,
+	                                             std::span<const lesh::tl::small_string> args);
+	[[nodiscard]] bool random_48(std::string_view name, double& out);
 	void define_math_function(math_function f);
 	// The one named so, or with `pattern` every one it matches.
 	void remove_math_functions(std::string_view name, bool pattern);
@@ -1942,6 +1967,10 @@ public:
 	[[nodiscard]] bool module_loaded(std::size_t m) const noexcept;
 	[[nodiscard]] std::uint64_t module_on(std::size_t m) const noexcept;  // its features' bits
 	// Whether a module's feature works now; true for a name no module has.
+	// Whether a parameter of a module that is off until loaded is on.
+	[[nodiscard]] bool module_parameter_on(std::string_view name) const noexcept {
+		return _zsh_tables != nullptr && module_has('p', name);
+	}
 	[[nodiscard, gnu::cold]] bool module_has(char kind, std::string_view name) const noexcept;
 	// A builtin that autoloads was used: its module is loaded from here on, with
 	// that feature on.
@@ -1949,6 +1978,10 @@ public:
 	// The tables above, for a write: made at the first one, saved by a layer.
 	zsh_tables& writable_zsh_tables();
 	void note_modules_changed() noexcept { refresh_recorded_mode(); }
+	// A module's parameter: read-only, hidden and without a value of its own, so
+	// a read goes on to the computed ones. `kind` is a float's form or 'i' for
+	// a number. Off, its entry goes.
+	void show_module_parameter(std::string_view name, char kind, bool on);
 
 	// --- zsh's named directories (#444, runtime/zsh_tables.h) --------------------
 	//
@@ -2799,7 +2832,7 @@ private:
 		bool exported = false;
 		bool readonly : 1 = false;
 		// What only a listing and `${(t)x}` read (display_flags), beside it.
-		uint8_t display : 3 = 0;
+		uint8_t display : 4 = 0;
 		// `readonly x` or `export x` on an unset x creates the entry to hold the
 		// flag without creating the variable. lookup() reports it as absent, and
 		// the environment block leaves it out - otherwise `export x` would send an
@@ -2820,7 +2853,7 @@ private:
 		lesh::tl::small_string value;
 		bool exported;
 		bool readonly : 1;
-		uint8_t display : 3;
+		uint8_t display : 4;
 		bool assigned;
 		origin where;
 	};
@@ -2941,6 +2974,7 @@ private:
 		bool layer = false;       // a layer's copy, not a `local`'s move
 		bool temporary = false;   // a prefix's (#469), until a `local` takes it over
 		uint32_t prefix = 0;      // the level of the prefix that made it, or 0
+		uint32_t is_private = 0;  // kPrivate, or past it the level of the call it is aside for
 		uint32_t prior_stamp = 0; // a layer's: what _layer_stamps held for the name
 		// A `local`'s owns the hidden binding's Array slot, if any. A layer's
 		// `array_slot` is instead one past its copy's index in _layer_arrays.
@@ -2953,6 +2987,13 @@ private:
 		return {_shadowed_names.data() + record.name_at, record.name_size};
 	}
 	lesh::tl::vector<uint32_t> _scope_marks;
+	static constexpr uint32_t kPrivate = 1;
+	uint32_t _privates = 0;        // private bindings alive, and those of them set aside
+	uint32_t _privates_aside = 0;
+	uint32_t _aside_for = 0;  // the innermost call with some aside, as is_private says it
+	[[gnu::cold, gnu::noinline]] void set_privates_aside();
+	[[gnu::cold, gnu::noinline]] void bring_privates_back(uint32_t level);
+	void change_places(shadowed& record, lesh::tl::vector<lesh::tl::small_string>& retied);
 	creation _creates = creation::scalar;
 	[[gnu::noinline, gnu::cold]] void warn_created(std::string_view name, creation as) const;
 	uint32_t _prefix_level = 0;  // how many prefixes with bindings are open
@@ -3139,11 +3180,17 @@ private:
 		names.add("argv");
 		names.add("dirstack");
 		for (const std::string_view name :
-		     {"funcstack", "functrace", "funcfiletrace", "funcsourcetrace", "zsh_eval_context"})
+		     {"funcstack", "functrace", "funcfiletrace", "funcsourcetrace", "zsh_eval_context", "epochtime", "errnos"})
 			names.add(name);
 		return names;
 	}();
 	[[nodiscard]] zsh_array find_zsh_array(std::string_view name) const;
+	// No entry, or one that holds flags only: `readonly x` on an unset x, and a
+	// loaded module's parameter (show_module_parameter).
+	[[nodiscard]] bool has_no_value(std::string_view name) const {
+		const variable* const v = _vars.find(name);
+		return v == nullptr || !v->assigned;
+	}
 	[[nodiscard]] array_view zsh_array_view(zsh_array which) const;
 	[[gnu::cold]] variable* seed_zsh_array(std::string_view name);
 	[[gnu::cold]] void take_zsh_array(std::string_view name);
@@ -3313,7 +3360,12 @@ private:
 	mutable lesh::tl::string _command_text;
 	uint32_t _dot_depth = 0;
 	uint32_t _subshell_forks = 0;
-	bool _function_reads_pid = false;  // a function's text names $BASHPID
+	bool _function_reads_pid = false;  // a function's text names it
+	bool _pid_in_table = false;        // $sysparams is there
+	int _process_sub_pid = 0;
+	[[nodiscard]] bool names_own_pid(std::string_view code) const noexcept {
+		return code.find(_pid_in_table ? "sysparams" : "BASHPID") != std::string_view::npos;
+	}
 	uint8_t _call_lists_gone = 0;  // a bit per call_list the script unset
 	mutable lesh::tl::vector<char> _call_bytes[3];
 	mutable lesh::tl::vector<uint32_t> _call_ends[3];

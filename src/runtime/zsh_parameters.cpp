@@ -10,6 +10,7 @@
 #include "runtime/builtins.h"
 #include "runtime/command_hash.h"
 #include "runtime/diagnostic.h"
+#include "runtime/errno_names.h"
 #include "runtime/shell_state.h"
 
 #include "substrate/numeric.h"
@@ -34,6 +35,7 @@ constexpr struct { std::string_view name; zsh_array what; } kArrays[] = {
 	{"funcfiletrace", zsh_array::funcfiletrace},
 	{"funcsourcetrace", zsh_array::funcsourcetrace},
 	{"zsh_eval_context", zsh_array::eval_context},
+	{"epochtime", zsh_array::epochtime}, {"errnos", zsh_array::errnos},
 };
 
 using call_frame = shell_state::call_frame;
@@ -56,7 +58,9 @@ const call_frame* shown_frame(const call_frame* f) noexcept {
 shell_state::zsh_array shell_state::find_zsh_array(std::string_view name) const {
 	for (const auto& row : kArrays)
 		if (row.name == name)
-			return like_zsh() ? row.what : zsh_array::none;
+			return like_zsh() && (row.what < zsh_array::epochtime || module_parameter_on(name))
+			           ? row.what
+			           : zsh_array::none;
 	return zsh_array::none;
 }
 
@@ -117,6 +121,19 @@ array_view shell_state::zsh_array_view(zsh_array which) const {
 				add(words[i]);
 			break;
 		}
+		case zsh_array::epochtime: {
+			timespec now{};
+			::clock_gettime(CLOCK_REALTIME, &now);
+			add(tl::decimal{now.tv_sec});
+			add(tl::decimal{now.tv_nsec});
+			break;
+		}
+		case zsh_array::errnos:
+			each_errno_name([&](std::string_view name) {
+				add(name);
+				return true;
+			});
+			break;
 		case zsh_array::funcstack:
 			for (const call_frame* f = shown_frame(_call_frame); f != nullptr; f = shown_frame(f->outer))
 				add(f->name);
@@ -182,7 +199,7 @@ constexpr struct { std::string_view name; zsh_hash what; } kHashes[] = {
 	{"commands", zsh_hash::commands}, {"aliases", zsh_hash::aliases},
 	{"galiases", zsh_hash::galiases}, {"saliases", zsh_hash::saliases}, {"builtins", zsh_hash::builtins},
 	{"parameters", zsh_hash::parameters}, {"nameddirs", zsh_hash::nameddirs},
-	{"modules", zsh_hash::modules},
+	{"modules", zsh_hash::modules}, {"sysparams", zsh_hash::sysparams},
 };
 
 // The longest `(t)` text: every attribute at once.
@@ -198,7 +215,10 @@ struct shell_state::table_listings {
 shell_state::zsh_hash shell_state::computed_hash_named(std::string_view name) const {
 	for (const auto& row : kHashes)
 		if (row.name == name)
-			return computed_parameter_live(name) ? row.what : zsh_hash::none;
+			return computed_parameter_live(name) &&
+			               (row.what != zsh_hash::sysparams || module_parameter_on(name))
+			           ? row.what
+			           : zsh_hash::none;
 	return zsh_hash::none;
 }
 
@@ -255,6 +275,14 @@ bool shell_state::lookup_table_key(zsh_hash which, std::string_view key,
 				return true;
 			}
 			return false;
+		case zsh_hash::sysparams:
+			if (key != "pid" && key != "ppid" && key != "procsubstpid")
+				return false;
+			_table_value.assign(tl::decimal{key == "pid"    ? ::getpid()
+			                                : key == "ppid" ? ::getppid()
+			                                                : _process_sub_pid});
+			out = _table_value.view();
+			return true;
 		case zsh_hash::functions:
 		case zsh_hash::options:
 		case zsh_hash::none: break;
@@ -394,6 +422,11 @@ const shell_state::function_listing& shell_state::computed_listing(std::string_v
 			for (const zsh_module& row : kZshModules)
 				if (std::string_view how; lookup_table_key(which, row.name, how))
 					add(row.name, how);
+			break;
+		case zsh_hash::sysparams:
+			for (const std::string_view key : {"pid", "ppid", "procsubstpid"})
+				if (std::string_view value; lookup_table_key(which, key, value))
+					add(key, value);
 			break;
 		default: break;
 	}
