@@ -1284,7 +1284,7 @@ public:
 	// after the script unset it. $GROUPS and $DIRSTACK are arrays made when
 	// asked for just so.
 	[[nodiscard]] call_list call_list_named(std::string_view name) const {
-		return (name.size() == 8 || name.size() == 11 || name.size() == 6) && name[0] >= 'B' &&
+		return (name.size() == 8 || name.size() == 11 || name.size() == 6 || name.size() == 13) && name[0] >= 'B' &&
 		               name[0] <= 'G'
 		           ? find_call_list(name)
 		           : call_list::none;

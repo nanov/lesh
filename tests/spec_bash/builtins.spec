@@ -17,3 +17,8 @@ export TZ=UTC0; printf '%(%F %T)T|%()T|%8(%Y)T|%(a(b)%%)T\n' 86399 0 0 0; TZ=Asi
 (sleep .4; exit 3) & a=$!; (sleep .1; exit 4) & b=$!; wait -n -p v; echo $? $((v == b)); wait -n $a; echo $?; wait $a; echo $?
 wait -n; echo $?; wait -n -p v 99999 2>/dev/null; echo "$? ${v-unset}"; false | (sleep .1; exit 9) & wait -fn; echo $?
 trap 'echo usr' USR1; (sleep .1; kill -USR1 $$; sleep .2; exit 3) & wait -n; echo $?; wait -n; echo $?
+
+--- the usual tests of $BASH_VERSION and $BASH_VERSINFO (#469)
+[[ $BASH_VERSION == 5* ]] && echo a; (( BASH_VERSINFO[0] >= 4 )) && echo b; [ "$(printf '%s\n' 4.4 "$BASH_VERSION" | sort -V | head -n1)" = 4.4 ] && echo c
+[[ $BASH_VERSION =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)\(([0-9]+)\)-(.*)$ ]]; for i in 1 2 3 4 5; do [[ ${BASH_REMATCH[i]} == "${BASH_VERSINFO[i - 1]}" ]] || echo "field $i"; done; [[ $MACHTYPE == "${BASH_VERSINFO[5]}" ]]; echo $? ${#BASH_VERSINFO[@]}
+declare -p BASH_VERSINFO | cut -d= -f1; (unset BASH_VERSINFO) 2>/dev/null; echo $?; env | grep -c BASH_VERS; BASH_VERSION=x; echo $BASH_VERSION; (BASH_VERSINFO[0]=3; echo no) 2>/dev/null; echo $?

@@ -292,7 +292,8 @@ bool prompt_partner(std::string_view name, std::string_view& partner) noexcept {
 		case 11:
 			return name == "MODULE_PATH" || name == "module_path" || name == "BASH_SOURCE" ||
 			       name == "BASH_LINENO";
-		case 13: return name == "BASH_SUBSHELL" || (name[0] == 'L' && is_ui_setting(name));
+		case 13: return name == "BASH_SUBSHELL" || name == "BASH_VERSINFO" ||
+			        (name[0] == 'L' && is_ui_setting(name));
 		case 12: return name == "LESH_HISTDIR" || is_ui_setting(name);
 		case 14: return name == "CLICOLOR_FORCE" || (name[0] == 'L' && is_ui_setting(name));
 		// Past twelve bytes only the UI's settings are hooked: one byte read
@@ -1098,11 +1099,17 @@ namespace {
 enum class computed : uint8_t {
 	none, random, seconds, ostype, host, machtype, vendor, cputype, username, logname, status,
 	argc, oldpwd, epochseconds, epochrealtime, home, shellopts, bashopts,
-	shell, bash_command, bash_path, bash_pid, bash_subshell, bash_argv0, srandom
+	shell, bash_command, bash_path, bash_pid, bash_subshell, bash_argv0, srandom, bash_version,
+	bash_machtype
 };
 
 struct computed_row { std::string_view name; computed what; uint8_t shells; };
 constexpr uint8_t kZshHas = 1, kBashHas = 2;
+
+// $BASH_VERSINFO in the bash preset, but for the machine at its end: the
+// release whose features scripts may ask for by number, and `lesh` where bash
+// has `release`. $BASH_VERSION is the same as one text.
+constexpr std::string_view kBashVersion[] = {"5", "2", "0", "1", "lesh"};
 constexpr computed_row kComputedRows[] = {
 	{"RANDOM", computed::random, kZshHas | kBashHas}, {"SECONDS", computed::seconds, kZshHas | kBashHas},
 	{"OSTYPE", computed::ostype, kZshHas | kBashHas}, {"HOST", computed::host, kZshHas},
@@ -1117,7 +1124,8 @@ constexpr computed_row kComputedRows[] = {
 	{"SHELL", computed::shell, kBashHas}, {"BASH_COMMAND", computed::bash_command, kBashHas},
 	{"BASH", computed::bash_path, kBashHas}, {"BASHPID", computed::bash_pid, kBashHas},
 	{"BASH_SUBSHELL", computed::bash_subshell, kBashHas}, {"BASH_ARGV0", computed::bash_argv0, kBashHas},
-	{"SRANDOM", computed::srandom, kBashHas},
+	{"SRANDOM", computed::srandom, kBashHas}, {"BASH_VERSION", computed::bash_version, kBashHas},
+	{"MACHTYPE", computed::bash_machtype, kBashHas},
 };
 constexpr name_filter kComputedNames = [] {
 	name_filter names;
@@ -1138,8 +1146,8 @@ constexpr name_filter kAssignedComputed = [] {
 [[gnu::cold, gnu::noinline]] computed computed_named(std::string_view name, emulation shell) noexcept {
 	const uint8_t mine = shell == emulation::sh ? 0 : shell == emulation::bash ? kBashHas : kZshHas;
 	for (const computed_row& r : kComputedRows)
-		if (r.name == name)
-			return (r.shells & mine) != 0 ? r.what : computed::none;
+		if (r.name == name && (r.shells & mine) != 0)
+			return r.what;
 	return computed::none;
 }
 
@@ -1243,6 +1251,24 @@ bool shell_state::lookup_computed(std::string_view name, std::string_view& value
 			                             static_cast<long long>(passed / 1'000'000'000))
 			             : std::snprintf(text, room, "%.*f", _computed.seconds_digits,
 			                             static_cast<double>(passed) / 1e9);
+			break;
+		}
+		case computed::bash_version:
+			length = std::snprintf(text, room, "%s.%s.%s(%s)-%s", kBashVersion[0].data(),
+			                       kBashVersion[1].data(), kBashVersion[2].data(),
+			                       kBashVersion[3].data(), kBashVersion[4].data());
+			break;
+		case computed::bash_machtype: {
+			std::string_view os;
+			utsname system{};
+			if (::uname(&system) != 0 || !lookup_computed("OSTYPE", os))
+				return false;
+			const tl::small_string kind{os};
+#if defined(__linux__)
+			length = std::snprintf(text, room, "%s-pc-%s", system.machine, kind.c_str());
+#else
+			length = std::snprintf(text, room, "%s-apple-%s", system.machine, kind.c_str());
+#endif
 			break;
 		}
 		case computed::ostype:
@@ -2310,7 +2336,9 @@ bool shell_state::unset(std::string_view name) {
 	name = read_name(name);
 	if (name.size() == 10) [[unlikely]]
 		unset_statuses(name);
-	if (const call_list calls = call_list_named(name); calls != call_list::none) [[unlikely]]
+	if (const call_list calls = call_list_named(name); calls == call_list::version) [[unlikely]]
+		return false;
+	else if (calls != call_list::none) [[unlikely]]
 		_call_lists_gone |= static_cast<uint8_t>(1u << static_cast<unsigned>(calls));
 	if (kComputedNames.may_have(name) && is_bash_option_list(name)) [[unlikely]]
 		return false;
@@ -2738,6 +2766,8 @@ shell_state::variable* shell_state::array_target(std::string_view name, bool& cr
 	}
 	// The hooks every write runs, after the readonly test as set_variable's are.
 	if (hooked) [[unlikely]] {
+		if (name.size() == 13 && call_list_named(name) == call_list::version)
+			return nullptr;
 		if (name == "OPTIND")
 			_getopts_offset = 0, ++_optind_writes;
 		if (name == "PATH")
@@ -3460,6 +3490,7 @@ shell_state::call_list shell_state::find_call_list(std::string_view name) const 
 	                        : name == "BASH_LINENO" ? call_list::line
 	                        : name == "GROUPS"      ? call_list::groups
 	                        : name == "DIRSTACK"    ? call_list::directories
+	                        : name == "BASH_VERSINFO" ? call_list::version
 	                                                : call_list::none;
 	return current_emulation().shell == emulation::bash &&
 	               (_call_lists_gone >> static_cast<unsigned>(which) & 1u) == 0
@@ -3507,6 +3538,14 @@ array_view shell_state::call_stack(call_list which) const {
 		add(logical_working_directory());
 		for (const tl::string& dir : directory_stack())
 			add(dir);
+		return all(ends.size());
+	}
+	if (which == call_list::version) {
+		for (const std::string_view part : kBashVersion)
+			add(part);
+		std::string_view machine;
+		(void)lookup_computed("MACHTYPE", machine);
+		add(machine);
 		return all(ends.size());
 	}
 	bool in_function = false;

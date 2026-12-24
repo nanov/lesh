@@ -1316,7 +1316,9 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 				parameter_value calls;
 				const bool any = state.lookup_value(name, calls);
 				put_bash_declaration(out, describe(state, {.name = name, .assigned = any,
-				                                           .is_array = true, .elements = calls.elements}));
+				                                           .readonly = name == "BASH_VERSINFO",
+				                                           .is_array = true,
+				                                           .elements = calls.elements}));
 				continue;
 			}
 			// bash declares what nothing has assigned too: $SECONDS, $SHELLOPTS.
