@@ -371,9 +371,9 @@ pass	zsh-specific	array-assoc:388	setting key to itself (from bash-bug mailing l
 pass	bash-specific	array-assoc:403	readonly associative array can't be modified
 pass	bash-specific	array-assoc:413	associative array and brace expansion
 pass	zsh-specific	array-assoc:413	associative array and brace expansion
-FAIL	bash-specific	array-assoc:484	nameref and assoc array
+pass	bash-specific	array-assoc:484	nameref and assoc array
 pass	bash-specific	array-assoc:518	${!ref} and assoc array
-FAIL	bash-specific	array-assoc:540	printf -v and assoc array
+pass	bash-specific	array-assoc:540	printf -v and assoc array
 FAIL	zsh-specific	array-assoc:540	printf -v and assoc array
 FAIL	bash-specific	array-assoc:592	Implicit increment of keys
 pass	bash-specific	array-assoc:602	test -v assoc[key]
@@ -563,8 +563,8 @@ FAIL	bash-specific	assign-extended:132	declare
 FAIL	bash-specific	assign-extended:351	declare -p arr
 pass	zsh-specific	assign-extended:351	declare -p arr
 pass	bash-specific	assign-extended:382	declare -p foo=bar doesn't make sense
-FAIL	bash-specific	assign-extended:399	declare -pnrx
-FAIL	bash-specific	assign-extended:438	declare -paA
+pass	bash-specific	assign-extended:399	declare -pnrx
+pass	bash-specific	assign-extended:438	declare -paA
 FAIL	zsh-specific	assign-extended:438	declare -paA
 pass	zsh-specific	assign-extended:518	declare -pg
 pass	zsh-specific	assign-extended:536	declare -pg var
@@ -2276,33 +2276,33 @@ pass	common	loop:433	multi-level continue
 pass	common	loop:465	$b break, $c continue, $r return, $e exit
 pass	common	loop:518	\break \continue \return \exit
 FAIL	bash-specific	loop:564	builtin,command break,continue,return,exit
-FAIL	bash-specific	nameref:4	pass array by reference
-FAIL	bash-specific	nameref:14	mutate array by reference
-FAIL	bash-specific	nameref:27	pass assoc array by reference
-FAIL	bash-specific	nameref:39	pass local array by reference, relying on DYNAMIC SCOPING
-FAIL	bash-specific	nameref:56	flag -n and +n
-FAIL	bash-specific	nameref:80	mutating through nameref: ref=
-FAIL	bash-specific	nameref:107	flag -n combined ${!ref} -- bash INVERTS
+pass	bash-specific	nameref:4	pass array by reference
+pass	bash-specific	nameref:14	mutate array by reference
+pass	bash-specific	nameref:27	pass assoc array by reference
+pass	bash-specific	nameref:39	pass local array by reference, relying on DYNAMIC SCOPING
+pass	bash-specific	nameref:56	flag -n and +n
+pass	bash-specific	nameref:80	mutating through nameref: ref=
+pass	bash-specific	nameref:107	flag -n combined ${!ref} -- bash INVERTS
 pass	bash-specific	nameref:137	named ref with $# doesn't work
-FAIL	bash-specific	nameref:179	named ref with 1 $1 etc.
+pass	bash-specific	nameref:179	named ref with 1 $1 etc.
 pass	bash-specific	nameref:218	assign to invalid ref
 pass	bash-specific	nameref:258	name ref on Undef cell
-FAIL	bash-specific	nameref:275	assign to empty nameref and invalid nameref
-FAIL	bash-specific	nameref:299	-n attribute before it has a value
-FAIL	bash-specific	nameref:337	exported nameref
-FAIL	bash-specific	nameref:362	readonly nameref doesn't prevent assigning through it
-FAIL	bash-specific	nameref:384	readonly var can't be assigned through nameref
-FAIL	bash-specific	nameref:417	unset nameref
-FAIL	bash-specific	nameref:433	Chain of namerefs
-FAIL	bash-specific	nameref:479	Dynamic scope with namerefs
-FAIL	bash-specific	nameref:504	change reference itself
-FAIL	bash-specific	nameref:537	a[2] in nameref
-FAIL	bash-specific	nameref:546	a[expr] in nameref
+pass	bash-specific	nameref:275	assign to empty nameref and invalid nameref
+pass	bash-specific	nameref:299	-n attribute before it has a value
+pass	bash-specific	nameref:337	exported nameref
+pass	bash-specific	nameref:362	readonly nameref doesn't prevent assigning through it
+pass	bash-specific	nameref:384	readonly var can't be assigned through nameref
+pass	bash-specific	nameref:417	unset nameref
+pass	bash-specific	nameref:433	Chain of namerefs
+pass	bash-specific	nameref:479	Dynamic scope with namerefs
+pass	bash-specific	nameref:504	change reference itself
+pass	bash-specific	nameref:537	a[2] in nameref
+pass	bash-specific	nameref:546	a[expr] in nameref
 FAIL	bash-specific	nameref:556	a[@] in nameref
-FAIL	bash-specific	nameref:577	mutate through nameref: ref[0]=
-FAIL	bash-specific	nameref:589	bad mutation through nameref: ref[0]= where ref is array[0]
-FAIL	bash-specific	nameref:604	@ in nameref isn't supported, unlike in ${!ref}
-FAIL	bash-specific	nameref:621	Unquoted assoc reference on RHS
+pass	bash-specific	nameref:577	mutate through nameref: ref[0]=
+pass	bash-specific	nameref:589	bad mutation through nameref: ref[0]= where ref is array[0]
+pass	bash-specific	nameref:604	@ in nameref isn't supported, unlike in ${!ref}
+pass	bash-specific	nameref:621	Unquoted assoc reference on RHS
 pass	bash-specific	nix-idioms:3	var ref to array 'preHooks[@]'
 pass	bash-specific	nix-idioms:56	Similar to above with set -u
 pass	bash-specific	nix-idioms:103	${!ref} to undefined string var is fatal, INCONSISTENT with array

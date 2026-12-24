@@ -6479,6 +6479,16 @@ bool expander::expand_indirect(std::string_view spec, expand_context ctx,
 			return false;
 	}
 	const std::string_view rest = spec.substr(at);
+	if (std::string_view target; at == spec.size() && at == n &&
+	                             _params.reference_target(name, target) && !target.empty()) {
+		// The other way round: the name it holds, the last one of a chain.
+		std::string_view next;
+		for (int depth = 0; depth < 8 && _params.reference_target(target, next) && !next.empty();
+		     ++depth)
+			target = next;
+		append_value(pin(target), ctx);
+		return true;
+	}
 	if (is_assignable_name(name)) {
 		parameter_value v;
 		if (tl::string letters; !_params.lookup_value(name, v) &&

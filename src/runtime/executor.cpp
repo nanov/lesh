@@ -2849,6 +2849,15 @@ bool tree_walking_executor::substitute_prompt(std::string_view text, lesh::tl::s
 	return ok;
 }
 
+bool tree_walking_executor::expand_subscript(std::string_view text, lesh::tl::string& out) {
+	expander ex = make_expander(false);
+	const std::string_view result = ex.expand_value(text, value_context::redirection_operand);
+	if (ex.fatal_error())
+		return false;
+	out.assign(result);
+	return true;
+}
+
 bool still_running(pid_t pid) noexcept {
 	// WNOWAIT, so asking reaps nothing: `wait` still gets the status.
 	siginfo_t info{};
@@ -4481,6 +4490,8 @@ int tree_walking_executor::run_for(const tree& t, node_index n) {
 
 	// Every child but the last is a word to iterate; the last is the body.
 	const uint32_t word_count = self.children_count - 1;
+	// bash's `for` over a nameref gives it a new target each time (#469).
+	const bool reference = _state.is_reference(var);
 	expander ex = make_expander();
 	tl::arena_array<std::string_view> items{_pool, 8};
 
@@ -4545,7 +4556,10 @@ int tree_walking_executor::run_for(const tree& t, node_index n) {
 		// A readonly loop variable stops the loop: dash exits the shell over
 		// `readonly i; for i in 1 2; do echo $i; done`, because assigning the
 		// variable is how the loop advances and POSIX makes the failure fatal.
-		if (!_state.set(var, item)) {
+		if (reference) [[unlikely]] {
+			if (!_state.set_reference(var, item))
+				return 1;
+		} else if (!_state.set(var, item)) {
 			shell_state::report_readonly({}, var);
 			return assignment_error();
 		}

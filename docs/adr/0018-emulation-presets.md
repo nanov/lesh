@@ -162,6 +162,13 @@ lesh preset; a unit test asserting POSIX's answer installs sh.
 - Three more rows of the bash column part from sh for it: `aliases`,
   `appendhistory` and `posixbuiltins` are off. At a prompt `aliases` is turned
   on, as bash's `expand_aliases` is, and `banghist` is on only there.
+- **Namerefs** (`declare -n`, #469) are the bash preset's too. A nameref is an
+  entry of the variable table that is not assigned, so a read of any other
+  variable never meets the test, and a write shares the one test a layered
+  `$( )` already has (`src/runtime/nameref.cpp`). The questions "is it
+  readonly, an array, a hash" test one word more. One that names itself in a
+  function, `local -n x=x`, is reported and unset, where bash reaches the
+  outer x.
 - `emulate -l` lists lesh's seven options too, so its line counts are seven more
   than zsh's; tests/spec_zsh_native/emulate.spec records that as a divergence.
 - Conformance runs the testee as `sh`, whose preset differs from the old

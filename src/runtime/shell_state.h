@@ -347,6 +347,31 @@ public:
 		if (const auto it = _vars.find(name); it != nullptr)
 			it->assigned = false;
 	}
+	// --- namerefs (#469), nameref.cpp ---------------------------------------------
+	// The name `name` stands for when it is a nameref: the end of its chain. The
+	// nameref itself when that is an element, none yet, or a circle.
+	[[nodiscard]] std::string_view followed(std::string_view name) const;
+	[[nodiscard]] std::string_view read_name(std::string_view name) const {
+		return _vars.references() ? followed(name) : name;
+	}
+	// The text a nameref holds. False when `name` is none.
+	[[nodiscard]] bool reference_target(std::string_view name,
+	                                    std::string_view& target) const override;
+	[[nodiscard]] bool is_reference(std::string_view name) const {
+		std::string_view target;
+		return reference_target(name, target);
+	}
+	// The end of the chain as an operand: a name, or `a[1]`. False for no nameref.
+	[[nodiscard]] bool resolve_reference(std::string_view name, lesh::tl::string& out) const;
+	// `declare -n name=target`; false when refused, with the reason reported.
+	[[nodiscard]] bool set_reference(std::string_view name, std::string_view target);
+	// `declare +n`: the target's name becomes the value.
+	void clear_reference(std::string_view name);
+	[[nodiscard]] bool unset_reference(std::string_view name);
+	[[nodiscard]] bool reference_is_readonly(std::string_view name) const;
+	void mark_reference(std::string_view name, bool readonly, bool exported);
+	// A subscript that came as text, its quotes and expansions done.
+	[[nodiscard]] lesh::tl::string subscript_text(std::string_view subscript) const;
 	[[nodiscard]] bool attribute_letters(std::string_view name, tl::string& out) const override;
 	void declaration_of(std::string_view name, tl::string& out) const override;
 	void names_starting(std::string_view prefix, tl::string& names) const override;
@@ -944,6 +969,7 @@ public:
 		bool is_hash = false;    // and `keys` holds a hash's keys (#365)
 		array_view elements;
 		array_view keys;
+		bool is_reference = false;  // `value` is a nameref's target (#469)
 	};
 	[[nodiscard]] lesh::tl::vector<variable_row> variables() const;
 
@@ -2420,6 +2446,13 @@ public:
 		// held until end_wait.
 		virtual trap_in_wait run_traps_in_wait() { return trap_in_wait::goes_on; }
 		virtual void end_wait() {}
+		// A subscript a builtin or a nameref holds as text, expanded as the word
+		// of an assignment. False when the expansion failed.
+		virtual bool expand_subscript(std::string_view text, lesh::tl::string& out) {
+			(void)text;
+			(void)out;
+			return false;
+		}
 
 	protected:
 		~hook_runner() = default;
@@ -2520,6 +2553,18 @@ private:
 	};
 	static_assert(sizeof(variable) == sizeof(variable_without_arrays),
 	              "an array slot and the attributes must not grow the scalar variable");
+	// bash's nameref (nameref.cpp): these two bits on a variable that is not
+	// assigned, with attr_lower for the nameref's own -r.
+	static constexpr uint8_t kNameref = attr_tied | attr_unique;
+	[[nodiscard]] static bool is_nameref(const variable& v) noexcept {
+		return (v.attrs & ~attr_lower) == kNameref && !v.assigned && v.array_slot == 0;
+	}
+	// The funnel's work before a write: the name to write, its binding saved.
+	[[nodiscard, gnu::noinline, gnu::cold]] std::string_view before_write(std::string_view name);
+	[[nodiscard, gnu::noinline, gnu::cold]] bool lookup_reference(std::string_view name,
+	                                                              std::string_view& value) const;
+	// The refusal was reported where it happened.
+	static void refusal_was_reported() noexcept;
 
 	// What a variable with value attributes keeps beside it (#285): the text as
 	// assigned, and the justification width. Keyed by name, and touched only
@@ -2579,6 +2624,8 @@ private:
 	// set_variable's two ways off its plain store: a tied side or a value
 	// attribute on an existing entry, and a special side created anew.
 	enum class write_outcome : uint8_t { plain, written, refused };
+	[[nodiscard]] write_outcome write_reference(variable& v, std::string_view name,
+	                                            std::string_view value, const origin* where);
 	[[nodiscard]] write_outcome write_slow(variable& v, std::string_view name,
 	                                       std::string_view value, const origin* where,
 	                                       bool hooked);
@@ -3193,6 +3240,13 @@ private:
 		variable_table& operator=(const variable_table&) = delete;
 
 		[[nodiscard]] variable* find(std::string_view name) noexcept {
+			if (_watch != 0) [[unlikely]]
+				name = _owner.before_write(name);
+			return _table.find(name);
+		}
+		// The entry of `name` itself, a nameref too, where find() gives the
+		// variable the nameref names.
+		[[nodiscard]] variable* find_own(std::string_view name) noexcept {
 			touch(name);
 			return _table.find(name);
 		}
@@ -3201,7 +3255,8 @@ private:
 		}
 		template <typename... Args>
 		std::pair<variable*, bool> try_emplace(std::string_view name, Args&&... args) {
-			touch(name);
+			if (_watch != 0) [[unlikely]]
+				name = _owner.before_write(name);
 			return _table.try_emplace(name, std::forward<Args>(args)...);
 		}
 		template <typename U>
@@ -3214,7 +3269,7 @@ private:
 		// A write about to happen to `name` by a path that does not look it up
 		// first (`set_numeric_format`).
 		void touch(std::string_view name) {
-			if (_layers != 0) [[unlikely]]
+			if (layers() != 0) [[unlikely]]
 				_owner.save_binding(name);
 		}
 		[[nodiscard]] std::size_t size() const noexcept { return _table.size(); }
@@ -3224,12 +3279,18 @@ private:
 			_table.for_each(std::forward<Visit>(visit));
 		}
 		[[nodiscard]] table& raw() noexcept { return _table; }
-		[[nodiscard]] uint32_t layers() const noexcept { return _layers; }
+		[[nodiscard]] uint32_t layers() const noexcept { return _watch & ~kReferences; }
 		// Zero while a layer's records are put back: a restore saves nothing.
-		void set_layers(uint32_t depth) noexcept { _layers = depth; }
+		void set_layers(uint32_t depth) noexcept { _watch = (_watch & kReferences) | depth; }
+		// Whether a nameref was ever declared (#469), which stays.
+		[[nodiscard]] bool references() const noexcept { return (_watch & kReferences) != 0; }
+		void note_reference() noexcept { _watch |= kReferences; }
 
 	private:
-		uint32_t _layers = 0;
+		static constexpr uint32_t kReferences = 1u << 31;
+		// What a write has to do first, in one word: the open layers, and
+		// whether a name may be a nameref.
+		uint32_t _watch = 0;
 		shell_state& _owner;
 		table _table;
 	};

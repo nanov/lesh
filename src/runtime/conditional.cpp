@@ -234,6 +234,13 @@ int tree_walking_executor::condition_unary(const tree& t, const node& self, expa
 	const auto op = static_cast<cond_op>(self.aux);
 	if (op == cond_op::unknown || self.children_count == 0) {
 		const std::string_view name = t.text_of_token(t.token_at(self.first_token));
+		// bash's `-R name`: a nameref that has a target.
+		if (std::string_view word, target; name == "-R" && self.children_count != 0 &&
+		                                   _state.current_emulation().shell == emulation::bash) {
+			if (!condition_operand(t, t.child_of(self, 0), ex, scratch, word))
+				return kExpansionError;
+			return _state.reference_target(word, target) && !target.empty() ? 0 : 1;
+		}
 		if (_state.opts().on(zsh_opt::opt::zshdiagnostics))
 			report_zsh({}, "unknown condition: %.*s", static_cast<int>(name.size()), name.data());
 		else

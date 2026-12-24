@@ -1714,6 +1714,7 @@ enum class unset_target : std::uint8_t {
 	either,     // no letter: the variable, or in bash a function of the name
 	variables,  // -v
 	functions,  // -f
+	references, // -n: bash's, the nameref itself (#469)
 };
 
 struct unset_opts {
@@ -1727,7 +1728,9 @@ constexpr auto kUnset = args::spec<unset_opts>(
 	args::option{'m', args::field<&unset_opts::by_pattern>, true}
 		.help("each operand is a pattern; unset every name it matches"),
 	args::option{'v', args::field<&unset_opts::target>, unset_target::variables}
-		.help("unset variables, which is the default"));
+		.help("unset variables, which is the default"),
+	args::option{'n', args::field<&unset_opts::target>, unset_target::references}
+		.help("unset a nameref itself rather than what it names (bash)"));
 
 // `unset -m pattern...` (#347), zsh's: every variable, or with -f every
 // function, whose NAME the pattern matches. D07multibyte's %prep runs
@@ -1849,8 +1852,26 @@ builtin_result builtin_unset(shell_state& state, char** argv) {
 		return {status, control_flow::normal, 1, failure_kind::operational};
 	}
 
+	if (parsed.opts.target == unset_target::references) [[unlikely]] {
+		if (state.current_emulation().shell != emulation::bash)
+			return {report_option_error(
+				"unset", args::error{args::error_kind::unknown_option, 'n'})};
+		int status = 0;
+		for (; argv[i] != nullptr; ++i) {
+			if (state.is_reference(argv[i]) ? state.unset_reference(argv[i]) : state.unset(argv[i]))
+				continue;
+			shell_state::report_readonly("unset", argv[i]);
+			status = 1;
+		}
+		return {status};
+	}
+
 	int status = 0;
+	tl::string resolved;
 	for (; argv[i] != nullptr; ++i) {
+		// A nameref's target goes, which may be an element.
+		if (state.resolve_reference(argv[i], resolved)) [[unlikely]]
+			argv[i] = resolved.data();
 		// AN OPERAND THAT IS NOT A NAME, refused before anything is unset (#73).
 		//
 		// `unset 1bad` reported 0 and said nothing - accepted, and silently
@@ -3892,10 +3913,11 @@ int assign_reference(shell_state& state, std::string_view who, std::string_view 
 			return refuse_name(state, who, target).status;
 		const std::string_view subscript =
 			target.substr(bracket + 1, target.size() - bracket - 2);
+		const tl::string expanded = state.subscript_text(subscript);
 		if (state.is_hash(name)) {
-			ok = state.set_key(name, subscript, value);
+			ok = state.set_key(name, expanded.view(), value);
 		} else {
-			const arithmetic_result r = evaluate(subscript, state);
+			const arithmetic_result r = evaluate(expanded.view(), state);
 			if (!r.ok) {
 				report("%.*s: %s", static_cast<int>(subscript.size()), subscript.data(),
 				       r.error != nullptr ? r.error : "bad array subscript");

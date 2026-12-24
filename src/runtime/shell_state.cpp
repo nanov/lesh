@@ -1148,6 +1148,8 @@ bool shell_state::lookup(std::string_view name, std::string_view& value) const {
 // lookup() for a name with no value of its own. Out of line, so that a hit has a
 // small frame to set up.
 bool shell_state::lookup_missing(std::string_view name, std::string_view& value) const {
+	if (_vars.references() && is_reference(name)) [[unlikely]]
+		return lookup_reference(name, value);
 	// `LINENO` LAST, so an explicit assignment wins (#76). POSIX says the shell
 	// sets it, not that the shell owns it, and dash agrees: `LINENO=99; echo
 	// $LINENO` prints 99. Answering it before the map would make the variable
@@ -1759,6 +1761,7 @@ element_write shell_state::set_element_value(std::string_view name, int64_t inde
 
 void shell_state::set_numeric_format(std::string_view name, char kind, uint8_t precision,
                                      uint8_t base) {
+	name = read_name(name);
 	_vars.touch(name);
 	attribute_extra& extra = _attribute_extras[name];
 	extra.numeric_kind = kind;
@@ -1770,6 +1773,7 @@ void shell_state::set_numeric_format(std::string_view name, char kind, uint8_t p
 }
 
 uint8_t shell_state::numeric_base(std::string_view name) const noexcept {
+	name = read_name(name);
 	const auto v = _vars.find(name);
 	if (v == nullptr || (v->attrs & attr_integer) == 0)
 		return 10;
@@ -1778,6 +1782,7 @@ uint8_t shell_state::numeric_base(std::string_view name) const noexcept {
 }
 
 char shell_state::numeric_kind(std::string_view name) const noexcept {
+	name = read_name(name);
 	const auto v = _vars.find(name);
 	if (v == nullptr || (v->attrs & attr_integer) == 0)
 		return 0;
@@ -1786,6 +1791,7 @@ char shell_state::numeric_kind(std::string_view name) const noexcept {
 }
 
 uint8_t shell_state::numeric_precision(std::string_view name) const noexcept {
+	name = read_name(name);
 	const auto it = _attribute_extras.find(name);
 	return it == nullptr ? 0 : it->precision;
 }
@@ -1945,7 +1951,7 @@ bool shell_state::set_variable(std::string_view name, std::string_view value, co
 		if (const int written = assign_statuses_scalar(name, value); written >= 0)
 			return written != 0;
 	}
-	const auto it = _vars.find(name);
+	const auto it = _vars.find_own(name);
 	if (it != nullptr) {
 		// POSIX: a readonly variable cannot be assigned to. Refused here, in the
 		// ONE place every assignment funnels through, so `x=1`, a `for` variable,
@@ -2055,6 +2061,7 @@ void shell_state::unmark_readonly(std::string_view name) {
 }
 
 bool shell_state::is_readonly(std::string_view name) const {
+	name = read_name(name);
 	const auto it = _vars.find(name);
 	return it != nullptr && it->readonly;
 }
@@ -2084,8 +2091,10 @@ void shell_state::report_readonly(std::string_view who, std::string_view name) {
 		return;
 	}
 	if (t_readonly_reported && g_diagnostic_state != nullptr &&
-	    g_diagnostic_state->current_emulation().shell == emulation::bash)
+	    g_diagnostic_state->current_emulation().shell == emulation::bash) {
+		name = g_diagnostic_state->read_name(name);  // the variable, not its nameref
 		why = who == "unset" ? "cannot unset: readonly variable" : "readonly variable";
+	}
 	if (who.empty()) {
 		report("%.*s: %s", static_cast<int>(name.size()), name.data(), why);
 		return;
@@ -2106,6 +2115,10 @@ tl::vector<shell_state::variable_row> shell_state::variables() const {
 	rows.reserve(_vars.size());
 	_vars.for_each([&](std::string_view name, const variable& var) {
 		variable_row row{name, var.value, var.assigned, var.exported, var.readonly, false, false, {}, {}};
+		if (!var.assigned && is_nameref(var)) [[unlikely]] {
+			row.is_reference = true;
+			row.readonly = (var.attrs & attr_lower) != 0;
+		}
 		if (var.array_slot != 0) {
 			row.is_array = true;
 			row.elements = view_of(var);
@@ -2134,6 +2147,7 @@ tl::vector<shell_state::variable_row> shell_state::variables() const {
 }
 
 bool shell_state::unset(std::string_view name) {
+	name = read_name(name);
 	if (name.size() == 10) [[unlikely]]
 		unset_statuses(name);
 	if (kComputedNames.may_have(name) && is_bash_option_list(name)) [[unlikely]]
@@ -2329,6 +2343,7 @@ void shell_state::leave_optind_frame(optind_frame& frame) {
 }
 
 bool shell_state::is_exported(std::string_view name) const {
+	name = read_name(name);
 	const auto it = _vars.find(name);
 	return it != nullptr && it->exported;
 }
@@ -2509,7 +2524,7 @@ shell_state::variable* shell_state::array_target(std::string_view name, bool& cr
 			return nullptr;
 		}
 	}
-	auto it = _vars.find(name);
+	auto it = _vars.find_own(name);
 	if (it != nullptr && it->readonly)
 		return nullptr;
 	const bool hooked = has_write_hook(name);
@@ -2518,6 +2533,14 @@ shell_state::variable* shell_state::array_target(std::string_view name, bool& cr
 		it = _vars.find(name);
 	// The scalar side of a tie takes no Array, as in zsh (#367).
 	if (hooked || (it != nullptr && (it->attrs & attr_tied) != 0)) [[unlikely]] {
+		if (it != nullptr && is_nameref(*it)) {
+			if (const std::string_view end = followed(name); end != name)
+				return array_target(end, created);
+			const std::string_view target = it->value;
+			report("`%.*s': not a valid identifier", static_cast<int>(target.size()), target.data());
+			t_refusal = "";
+			return nullptr;
+		}
 		if (tie_view t; tie_for(name, it, hooked, t) && name == t.scalar) {
 			t_refusal = "attempt to assign array value to non-array";
 			return nullptr;
@@ -2875,6 +2898,7 @@ bool shell_state::clear_element(std::string_view name, int64_t index) {
 }
 
 bool shell_state::is_array(std::string_view name) const {
+	name = read_name(name);
 	const auto it = _vars.find(name);
 	if ((it == nullptr || !it->assigned) && statuses_parameter(name)) [[unlikely]]
 		return true;
@@ -2882,6 +2906,7 @@ bool shell_state::is_array(std::string_view name) const {
 }
 
 size_t shell_state::array_length(std::string_view name) const {
+	name = read_name(name);
 	const auto it = _vars.find(name);
 	if ((it == nullptr || !it->assigned) && statuses_parameter(name)) [[unlikely]]
 		return _status_count;
@@ -2941,6 +2966,13 @@ template <bool Whole>
 			out.is_hash = false;
 			out.scalar = it->value;
 			return true;
+		}
+		if (_vars.references() && is_reference(name)) [[unlikely]] {
+			if (const std::string_view end = followed(name); end != name)
+				return Whole ? lookup_value(end, out) : peek_value(end, out);
+			out.is_array = false;
+			out.is_hash = false;
+			return lookup_reference(name, out.scalar);
 		}
 		if (name != "LINENO") {
 			if (computed_hash(name)) [[unlikely]] {
@@ -3143,6 +3175,7 @@ bool shell_state::peek_value(std::string_view name, parameter_value& out) const 
 }
 
 shell_state::saved_value shell_state::save_value(std::string_view name) const {
+	name = read_name(name);
 	saved_value saved;
 	saved.name.assign(name);
 	const auto it = _vars.find(name);
@@ -3250,11 +3283,13 @@ array_view shell_state::hash_keys(hash_storage& h) noexcept {
 }
 
 bool shell_state::find_hash(std::string_view name) const {
+	name = read_name(name);
 	const auto it = _vars.find(name);
 	return it != nullptr && holds_hash(*it);
 }
 
 bool shell_state::hash_declared_only(std::string_view name) const {
+	name = read_name(name);
 	const auto it = _vars.find(name);
 	return it != nullptr && holds_hash(*it) && storage_of(*it).hash->declared_only;
 }
@@ -3425,6 +3460,7 @@ bool shell_state::unset_key(std::string_view name, std::string_view key) {
 }
 
 bool shell_state::lookup_keys(std::string_view name, array_view& out) const {
+	name = read_name(name);
 	const auto it = _vars.find(name);
 	if (it == nullptr && computed_hash(name)) [[unlikely]] {
 		const function_listing& l = computed_listing(name);
@@ -3439,6 +3475,7 @@ bool shell_state::lookup_keys(std::string_view name, array_view& out) const {
 
 bool shell_state::lookup_key(std::string_view name, std::string_view key,
                              std::string_view& out) const {
+	name = read_name(name);
 	const auto it = _vars.find(name);
 	if (it == nullptr && options_parameter(name)) [[unlikely]] {
 		const option_query q = query_option(*this, key);
@@ -3486,7 +3523,8 @@ char** shell_state::environment_block() {
 	_vars.for_each([&](std::string_view name, const variable& var) {
 		// An Array is never exported: zsh accepts `export f` on one and puts
 		// nothing in the environment, and so does this (#283).
-		if (!in_environment(var))
+		if (!in_environment(var) &&
+		    !(var.exported && is_nameref(var) && !var.value.view().empty()))
 			return;
 		bytes += name.size() + 1 + var.value.size() + 1;
 		++count;
@@ -3496,7 +3534,8 @@ char** shell_state::environment_block() {
 	_env_pointers.reserve(count + 1);
 	char* at = _env_bytes.data();
 	_vars.for_each([&](std::string_view name, const variable& var) {
-		if (!in_environment(var))
+		if (!in_environment(var) &&
+		    !(var.exported && is_nameref(var) && !var.value.view().empty()))
 			return;
 		_env_pointers.push_back(at);
 		std::memcpy(at, name.data(), name.size());
@@ -3830,6 +3869,20 @@ bool shell_state::set_with_attributes(variable& v, std::string_view name, std::s
 	return true;
 }
 
+void shell_state::refusal_was_reported() noexcept { t_refusal = ""; }
+
+std::string_view shell_state::before_write(std::string_view name) {
+	if (_vars.references()) {
+		// A name with a hook is written by set(), which runs it: the caller
+		// finds the nameref, which holds no value, and goes there.
+		if (const std::string_view end = followed(name); !has_write_hook(end))
+			name = end;
+	}
+	if (_vars.layers() != 0)
+		save_binding(name);
+	return name;
+}
+
 void shell_state::clear_attributes(variable& v, std::string_view name) noexcept {
 	if ((v.attrs & kValueAttributes) != 0) {
 		const auto it = _attribute_extras.find(name);
@@ -3921,6 +3974,8 @@ bool shell_state::tie_for(std::string_view name, const variable* v, bool hooked,
 [[gnu::noinline]] shell_state::write_outcome
 shell_state::write_slow(variable& v, std::string_view name, std::string_view value,
                         const origin* where, bool hooked) {
+	if (is_nameref(v)) [[unlikely]]
+		return write_reference(v, name, value, where);
 	if (std::string_view partner;
 	    hooked && _special_ties && write_hooks::prompt_partner(name, partner)) [[unlikely]]
 		return write_prompt_pair(name, value, where, partner);
@@ -4229,16 +4284,19 @@ void shell_state::untie_specials() noexcept {
 }
 
 uint8_t shell_state::attributes(std::string_view name) const noexcept {
+	name = read_name(name);
 	const auto it = _vars.find(name);
 	return it == nullptr ? 0 : it->attrs;
 }
 
 uint32_t shell_state::attribute_width(std::string_view name) const noexcept {
+	name = read_name(name);
 	const auto it = _attribute_extras.find(name);
 	return it == nullptr ? 0 : it->width;
 }
 
 bool shell_state::assigned_text(std::string_view name, std::string_view& out) const {
+	name = read_name(name);
 	const auto it = _vars.find(name);
 	if (it == nullptr || !it->assigned || it->array_slot != 0)
 		return false;
@@ -4255,6 +4313,7 @@ bool shell_state::assigned_text(std::string_view name, std::string_view& out) co
 
 bool shell_state::change_attributes(std::string_view name, uint8_t on, uint8_t off,
                                     uint32_t width) {
+	name = read_name(name);
 	t_refusal = nullptr;
 	// `x='f()'; integer x` runs shell code (#444): before anything below holds
 	// on to the variable.
@@ -4362,6 +4421,7 @@ bool shell_state::append_scalar(std::string_view name, std::string_view value) {
 		const auto it = _vars.find(name);
 		if (it != nullptr && it->assigned && it->array_slot == 0 &&
 		    (it->attrs & kValueAttributes) != 0) [[unlikely]] {
+			name = read_name(name);
 			const auto extra = _attribute_extras.find(name);
 			const std::string_view was = extra != nullptr ? extra->raw.view() : it->value.view();
 			tl::string joined;
@@ -4432,7 +4492,7 @@ bool shell_state::make_local(std::string_view name) {
 }
 
 bool shell_state::make_local_one(std::string_view name) {
-	const auto it = _vars.find(name);
+	const auto it = _vars.find_own(name);
 	const auto fresh = [&] {
 		_vars.try_emplace(name, std::string_view{}, false);
 		note_write(false);

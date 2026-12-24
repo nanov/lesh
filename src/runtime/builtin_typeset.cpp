@@ -165,6 +165,8 @@ struct typeset_opts {
 	bool match_names = false;  // +m
 	bool tie = false;          // -T
 	bool untie = false;        // +T
+	bool reference = false;    // -n: bash's nameref (#469)
+	bool unreference = false;  // +n
 	// -E, -F and -i: the numeric form attr_integer is given, with -E's or
 	// -F's precision. `numeric` says one of them was written.
 	bool numeric = false;
@@ -174,7 +176,7 @@ struct typeset_opts {
 	// Any letter that changes a variable, as opposed to one that lists.
 	[[nodiscard]] bool changes() const noexcept {
 		return on != 0 || off != 0 || array || assoc || export_on || export_off || readonly_on ||
-		       readonly_off;
+		       readonly_off || reference || unreference;
 	}
 };
 
@@ -336,6 +338,13 @@ char** parse_options(const shell_state& state, std::string_view who, char** argv
 					         *letter);
 					status = 2;
 					return nullptr;
+				case 'n':
+					if (state.current_emulation().shell == emulation::bash) {
+						o.reference = minus;
+						o.unreference = !minus;
+						break;
+					}
+					[[fallthrough]];
 				default:
 					status = report_option_error(
 						who, args::error{args::error_kind::unknown_option, *letter});
@@ -408,11 +417,20 @@ struct described {
 	std::string_view partner;
 	char separator = ':';
 	array_view tie_elements;
+	bool reference = false;  // a nameref, `value` its target
 };
 
 described describe(const shell_state& state, const shell_state::variable_row& row) {
 	described d;
 	d.name = row.name;
+	if (row.is_reference) [[unlikely]] {
+		// The questions below would answer for its target.
+		d.reference = true;
+		d.exported = row.exported;
+		d.readonly = row.readonly;
+		d.value = row.value;
+		return d;
+	}
 	d.assigned = row.assigned;
 	d.is_array = row.is_array;
 	d.is_hash = row.is_hash;
@@ -549,6 +567,8 @@ bool put_bash_letters(output_sink& out, const described& d) {
 		out.put(c);
 		any = true;
 	};
+	if (d.reference)
+		letter('n');
 	if (d.is_hash)
 		letter('A');
 	else if (d.is_array)
@@ -573,7 +593,7 @@ void put_bash_declaration(output_sink& out, const described& d) {
 		out.put('-');
 	out.put(' ');
 	out.put(d.name);
-	if (!d.assigned || d.declared_only) {
+	if ((!d.assigned && !(d.reference && !d.value.empty())) || d.declared_only) {
 		out.put('\n');
 		return;
 	}
@@ -920,6 +940,45 @@ int declare_tie(shell_state& state, std::string_view who, char** argv, char** fi
 	return true;
 }
 
+// bash's `declare -n name[=target]` and `+n` (#469). False when refused, with
+// the reason reported. `list`: the operand was `name=(...)` or `name[i]=`.
+[[gnu::cold, gnu::noinline]] bool declare_reference(shell_state& state, std::string_view who,
+                                                    std::string_view name, bool list,
+                                                    bool has_value, std::string_view value,
+                                                    bool make_local, const typeset_opts& o) {
+	if (state.reference_is_readonly(name)) {
+		report("%.*s: readonly variable", static_cast<int>(name.size()), name.data());
+		return false;
+	}
+	if (make_local)
+		(void)state.make_local(name);
+	const bool was = state.is_reference(name);
+	if (o.unreference) {
+		state.clear_reference(name);
+		return !has_value || state.set(name, value);
+	}
+	if (list || (!was && state.is_array(name))) {
+		complain(state, who, "%.*s: reference variable cannot be an array",
+		         static_cast<int>(name.size()), name.data());
+		return false;
+	}
+	// Without a target the text it has is one: `r=x; declare -n r`.
+	tl::string target{value};
+	if (!has_value) {
+		if (std::string_view now; !was && state.lookup(name, now))
+			target.assign(now);
+		else if (state.reference_target(name, now))
+			target.assign(now);
+	}
+	if (target.view() == name && state.scope_level() > 0)
+		complain(state, who, "warning: %.*s: circular name reference",
+		         static_cast<int>(name.size()), name.data());
+	if (!state.set_reference(name, target.view()))
+		return false;
+	state.mark_reference(name, o.readonly_on, o.export_on);
+	return true;
+}
+
 [[gnu::cold, gnu::noinline]] bool live_seconds(shell_state& state, const typeset_opts& o,
                                               std::string_view name) {
 	if (name != "SECONDS" || !state.is_computed(name))
@@ -965,7 +1024,14 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 	// `name=value` bare and `typeset -r ...` with -p. The -r is taken AFTER the
 	// listing tests below, which ask whether anything else would change.
 	const bool readonly_builtin = who == "readonly";
+	// bash's `declare -px`: the letters say which to list, all of them asked.
+	const bool filters = o.print && o.changes() && state.current_emulation().shell == emulation::bash;
 	const auto listed = [&](const shell_state::variable_row& row) {
+		if (filters) [[unlikely]]
+			return (!o.reference || row.is_reference) && (!o.readonly_on || row.readonly) &&
+			       (!o.export_on || row.exported) && (!o.array || (row.is_array && !row.is_hash)) &&
+			       (!o.assoc || row.is_hash) &&
+			       (o.on == 0 || (!row.is_reference && (state.attributes(row.name) & o.on) == o.on));
 		return !readonly_builtin || row.readonly;
 	};
 
@@ -988,6 +1054,13 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 	}
 	if (o.tie && !o.print && !o.match && !o.match_names)
 		return {declare_tie(state, who, argv, first, o)};
+
+	if (o.reference && !o.print && !any_operand) [[unlikely]] {
+		for (const auto& row : state.variables())
+			if (row.is_reference)
+				put_declaration(out, state, describe(state, row), o.print_style);
+		return {0};
+	}
 
 	// THE LISTINGS: -p, -m, +m, and no operand at all.
 	if (o.match || o.match_names || (!any_operand && !o.changes())) {
@@ -1122,6 +1195,12 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 				complain(state, who, "%.*s: bad variable name", static_cast<int>(arg.size()),
 				         arg.data());
 			status = 1;
+			continue;
+		}
+
+		if (o.reference || o.unreference) [[unlikely]] {
+			if (!declare_reference(state, who, name, op != nullptr, has_value, value, make_local, o))
+				status = 1;
 			continue;
 		}
 
@@ -1952,7 +2031,7 @@ void put_zsh_quoted(output_sink& out, std::string_view text) { put_quoted(out, t
 // What bash's `${x@a}` and `${a[@]@A}` read (#469); see parameter_source.
 bool shell_state::attribute_letters(std::string_view name, tl::string& out) const {
 	const auto rows = variables();
-	const variable_row* const row = find_row(rows, name);
+	const variable_row* const row = find_row(rows, read_name(name));
 	if (row == nullptr)
 		return false;
 	output_sink sink{&out};
@@ -1962,7 +2041,7 @@ bool shell_state::attribute_letters(std::string_view name, tl::string& out) cons
 
 void shell_state::declaration_of(std::string_view name, tl::string& out) const {
 	const auto rows = variables();
-	const variable_row* const row = find_row(rows, name);
+	const variable_row* const row = find_row(rows, read_name(name));
 	if (row == nullptr)
 		return;
 	output_sink sink{&out};

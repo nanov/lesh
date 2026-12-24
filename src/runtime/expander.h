@@ -194,6 +194,13 @@ public:
 		(void)out;
 		return false;
 	}
+	// `${!r}` for a nameref r (#469): the name it holds. False when it is none.
+	[[nodiscard]] virtual bool reference_target(std::string_view name,
+	                                            std::string_view& target) const {
+		(void)name;
+		(void)target;
+		return false;
+	}
 	// `${a[@]@A}`: the whole `declare -a a=(...)`, as `declare -p` prints it.
 	virtual void declaration_of(std::string_view name, tl::string& out) const {
 		(void)name;
