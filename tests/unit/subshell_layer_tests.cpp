@@ -740,6 +740,29 @@ TEST_F(SubshellLayerEquivalence, StateComesBack) {
 	          "2 / t 1\n1 3 p unset unset\nhome\n");
 }
 
+// #478: an Array grown past its block inside a body, from its own elements,
+// comes back as it was and goes on growing. Never element 0, so every preset
+// has the same subscripts.
+TEST_F(SubshellLayerEquivalence, AnArrayGrownInTheBodyComesBack) {
+	EXPECT_EQ(run("a[1]=first; i=2; while [ $i -le 20 ]; do a[$i]=${a[1]}$i; i=$((i+1)); done\n"
+	              "x=$(while [ $i -le 200 ]; do a[$i]=${a[$((i-1))]}; i=$((i+1)); done;"
+	              " y=$(a[201]=${a[1]}; a[202]=${a[201]}; echo \"${a[202]}\");"
+	              " echo \"$y ${a[200]} [${a[201]}]\")\n"
+	              "echo \"$x\"; echo \"$i ${a[20]} [${a[21]}]\"\n"
+	              "a[21]=${a[1]}; a[22]=${a[21]}; echo \"${a[22]} ${a[20]}\"\n")
+	              .out,
+	          "first first20 []\n21 first20 []\nfirst first20\n");
+}
+
+// #479: repeats a -U array holds are still found after a body that removed them.
+TEST_F(SubshellLayerEquivalence, AUniqueArrayComesBackWithItsRepeats) {
+	EXPECT_EQ(run("typeset -aU a; a=(1 2 3 4); unset 'a[2]'; unset 'a[3]'\n"
+	              "x=$(a+=(5); echo ${#a}); echo \"$x ${#a}\"; a+=(6); echo \"${#a}\"\n"
+	              "x=$(typeset +U a; a+=(6 6); echo ${#a}); a+=(6 7); echo \"$x $a\"\n")
+	              .out,
+	          "4 4\n4\n6 1  4 6 7\n");
+}
+
 // #444: named directories, also where the outer shell had none, where a nested
 // body changes them again, and where the body forks half way.
 TEST_F(SubshellLayerEquivalence, NamedDirectoriesComeBack) {

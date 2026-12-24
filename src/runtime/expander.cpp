@@ -7,6 +7,7 @@
 #include "runtime/arithmetic.h"
 #include "runtime/glob.h"
 #include "runtime/pattern.h"
+#include "runtime/unique.h"
 #include "runtime/zpattern.h"
 
 #include "substrate/assert.h"
@@ -6024,12 +6025,15 @@ operated:
 	}
 	// 18: unique - the first of equal words kept.
 	if (f.unique && words.size() > 1) {
+		const auto count = static_cast<uint32_t>(words.size());
+		tl::vector<uint32_t> repeats;
+		find_repeats(count, 0, count, [&words](uint32_t i) { return words[i]; }, repeats);
 		size_t kept = 0;
-		for (size_t i = 0; i < words.size(); ++i) {
-			bool seen = false;
-			for (size_t j = 0; j < kept && !seen; ++j)
-				seen = words[j] == words[i];
-			if (!seen)
+		size_t next = 0;
+		for (uint32_t i = 0; i < count; ++i) {
+			if (next < repeats.size() && repeats[next] == i)
+				++next;
+			else
 				words[kept++] = words[i];
 		}
 		words.truncate(kept);
