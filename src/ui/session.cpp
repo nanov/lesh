@@ -1346,12 +1346,15 @@ bool session::idle_step(void* self) {
 	// WHAT ASKS A PROGRAM, one at a time (#464): whoever is second is owed again
 	// when the first is over. A file that may not answer (#474) comes first, for
 	// a word on the screen waits for it.
-	if (me._loop.aside_active())
-		return true;
-	if (me._slow.step())
-		return false;
-	// A spec cache entry to write, or a question to git (#464), one per step.
-	return !me._completion_providers.idle_step();
+	if (!me._loop.aside_active()) {
+		if (me._slow.step())
+			return false;
+		// A spec cache entry to write, or a question to git (#464), one per step.
+		if (me._completion_providers.idle_step())
+			return false;
+	}
+	// The history's rewrite last: nothing on the screen waits for it.
+	return me._providers.own_history == nullptr || !me._providers.own_history->step_vacuum();
 }
 
 void session::refresh_prompt() {
@@ -1906,6 +1909,8 @@ std::int32_t session::run_function(std::string_view name) {
 	// way the last command left it - zsh restores it round a widget too - so a
 	// prompt that shows the status does not start reporting the key.
 	const int status_before = _state.last_status();
+	if (_providers.own_history != nullptr)
+		_providers.own_history->settle_vacuum();
 
 	std::int32_t status = 127;
 	// A user's own `zi` function - zoxide's init script defines one - wins, as
@@ -2403,6 +2408,7 @@ int run_interactive_shell(runtime::shell_state& state, tl::buffer_pool& pool,
 	provider_bundle providers = given;
 	if (providers.history == nullptr && providers.recorder == nullptr) {
 		own_history.emplace();
+		own_history->set_vacuum_in_steps(true);
 		providers.own_history = &*own_history;
 		if (providers.directories == nullptr) {
 			own_directories.emplace();

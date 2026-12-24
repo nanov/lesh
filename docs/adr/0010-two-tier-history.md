@@ -278,6 +278,18 @@ vacuum's step 3 is unaffected: "the target is gone" was always its own
 disjunct, and it, not the comparison, is what lets a first vacuum on a fresh
 machine proceed.
 
+Amended after #476: at the prompt **the countdown only notes that a vacuum is owed**,
+and idle work does it once the prompt is drawn, last of all and a step at a time
+(`store::step_vacuum`, `vacuum_run`). A key waits for one step, of which the drive's
+two flushes are the longest. The steps and their order are those above, and the lock
+is held within one. A store without idle work (`vared`, an import) vacuums where the
+countdown ends, as before. A command ends a vacuum that is under way: before the
+rename it is dropped and still owed; after it the new file is taken and the log left
+as it is. A shell that goes with one owed loses nothing, for the frames are in the
+log, and the next shell draws a countdown of its own. A command owes one before the
+prompt that follows it, so a shell of `n` commands has `n - 1` chances in 25: only
+one whose single command is `exit` never vacuums.
+
 `save()` on interactive exit flushes unwritten items to the log and does not
 vacuum. `~History` munmaps and closes everything (ADR-0007: the gate is "count
 zero at exit", not "no long-lived descriptors").

@@ -7,6 +7,7 @@
 #include <cerrno>
 #include <charconv>
 #include <ctime>
+#include <optional>
 #include <string_view>
 #include <utility>
 
@@ -470,28 +471,78 @@ bool file_holds(std::string_view path, std::span<const std::byte> bytes) {
 // The vacuum
 // ---------------------------------------------------------------------------
 
-vacuum_result vacuum(const vacuum_request& request) {
-	vacuum_result out;
-
-	const auto fire = [&request](vacuum_step step) {
-		if (request.on_step)
-			request.on_step(step);
+// ONE VACUUM, IN STEPS. What a step leaves for the next is a member; none ends with
+// the lock held or the target open.
+struct vacuum_run::state {
+	enum class at : std::uint8_t {
+		begin, open_target, collect, merge, sort, build, write, sync, swap, sync_directory, over,
 	};
 
-	if (request.policy != tier1_policy::rewritable) {
+	// Of the old file's records, how many one step merges.
+	static constexpr std::size_t k_merged_per_step = 8192;
+
+	explicit state(const vacuum_request& request) : asked(request) {}
+
+	vacuum_request asked;
+	vacuum_result out;
+	at next = at::begin;
+	int attempt = 0;
+	std::optional<temp_file> temp;
+	file_id_t before = k_invalid_file_id;
+	// The target's bytes, and its records, which view them.
+	tl::vector<std::byte> old_bytes;
+	tl::vector<record> old_records;
+	// The records not merged yet are the first `old_left`.
+	std::size_t old_left = 0;
+	std::size_t next_import = 0;
+	bool corrupt = false;
+	merge_set merged;
+	tl::vector<record> keeping;
+	blob_writer writer;
+	std::span<const std::byte> built;
+
+	void fire(vacuum_step step) {
+		if (asked.on_step)
+			asked.on_step(step);
+	}
+
+	// Each does one step and answers which is next.
+	at begin();
+	at open_target();
+	at collect();
+	at merge();
+	at write();
+	at swap();
+
+	// --- Step 6 --------------------------------------------------------------
+	at end() {
+		if (temp)
+			temp->discard();
+		fire(vacuum_step::temp_unlinked);
+		return at::over;
+	}
+	at give_up(int error) {
+		out.error = error;
+		return end();
+	}
+
+	void add_lesh(const record& one, merge_set::source from) {
+		while (next_import < asked.imported.size() && asked.imported[next_import].when <= one.when)
+			merged.add(asked.imported[next_import++], merge_set::source::imported);
+		merged.add(one, from);
+	}
+};
+
+vacuum_run::state::at vacuum_run::state::begin() {
+	if (asked.policy != tier1_policy::rewritable) {
 		out.status = vacuum_status::refused;
-		fire(vacuum_step::temp_unlinked);
-		return out;
+		return end();
 	}
+	temp.emplace(asked.data_path);
+	if (!temp->valid())
+		return give_up(temp->error());
 
-	temp_file temp{request.data_path};
-	if (!temp.valid()) {
-		out.error = temp.error();
-		fire(vacuum_step::temp_unlinked);
-		return out;
-	}
-
-	// THE LOG IS READ ONCE, OUTSIDE THE RETRY LOOP, and that is a correctness
+	// THE LOG IS READ ONCE, BEFORE THE RETRIES, and that is a correctness
 	// choice rather than a saving. `history` truncates the log after a
 	// successful rename, and it may only truncate frames this vacuum actually
 	// put in the blob; re-reading per attempt would make the set of frames in
@@ -503,212 +554,255 @@ vacuum_result vacuum(const vacuum_request& request) {
 	// closes it on the other side: it truncates only if the log still holds
 	// exactly these bytes, and otherwise leaves it alone and lets the next
 	// vacuum collapse the duplicates.
-	out.log_merged = read_whole_path(request.log_path);
-	const tl::vector<std::byte>& log_bytes = out.log_merged;
+	out.log_merged = read_whole_path(asked.log_path);
+	return at::open_target;
+}
 
-	bool done = false;
-	for (int attempt = 0; attempt < request.max_tries && !done; ++attempt) {
-		if (attempt > 0 && !temp.reset()) {
-			out.error = errno;
-			break;
-		}
-
-		// --- Step 1: open the target and snapshot its identity ---------------
-		//
-		// `O_CREAT` so that a first vacuum has something to compare against:
-		// without it, `before` is invalid on a fresh machine and the check in
-		// step 3 could not tell "nobody has written one yet" from "somebody
-		// deleted it while I worked".
-		const int target_before =
-			::open(c_path{request.data_path}.c_str(), O_RDONLY | O_CREAT | O_CLOEXEC, 0600);
-		const file_id_t before = file_id_of_fd(target_before);
-		fire(vacuum_step::target_opened);
-
-		// --- Step 2: build the whole thing into the temp ---------------------
-		//
-		// RE-READ FROM THE FD AND NOT FROM THE CACHED MAPPING (ADR-0010, and
-		// fish says why: "which may have changed out from underneath us, so
-		// don't trust our old file contents"). The stronger reason is the
-		// protocol: `before` is this descriptor's identity, so the bytes merged
-		// below have to be this descriptor's bytes or step 3 guards nothing.
-		//
-		// NOT READABLE IS NOT EMPTY. The rename below needs no permission on the
-		// file, only on the directory, so a `history.data` this user cannot open -
-		// root's, after a `sudo -E`; or no descriptor left - would be replaced by
-		// one without its commands. Nothing is written then, and the log keeps
-		// this session's.
-		tl::vector<std::byte> old_bytes;
-		const bool readable = read_all(target_before, old_bytes);
-		const int read_error = errno;
-		if (target_before >= 0)
-			::close(target_before);
-		if (!readable) {
-			out.error = read_error;
-			break;
-		}
-
-		// THE OLD BLOB IS NEWEST-FIRST AND `merge_set` WANTS OLDEST FIRST, so
-		// it is collected and then walked backwards. Feeding it in file order
-		// would make the blob's most recent records its least recently seen,
-		// and the cap would then evict exactly the ones it exists to keep.
-		tl::vector<record> old_records;
-		merge_set merged;
-		const blob_status old_status = read_records(
-			std::span<const std::byte>{old_bytes.data(), old_bytes.size()},
-			[&old_records](const record& one) { old_records.push_back(one); });
-
-		// NOT OURS - and re-derived here rather than trusted from `open`,
-		// because the file may have BECOME somebody else's since. ADR-0010's
-		// rule is unconditional: the session simply runs without Tier 1.
-		if (old_status == blob_status::unknown_identifier) {
-			out.status = vacuum_status::refused;
-			break;
-		}
-		// Ours, and unreadable. `vacuum.h` argues the policy: rebuild, but move
-		// the broken file aside first, under the lock in step 3. It contributes
-		// no records - there is no safe way to read them - so `merged` holds
-		// only the log and the session, which are exactly what is not lost.
-		const bool corrupt = old_status == blob_status::corrupt;
-
-		// OLDEST SOURCE FIRST AND OLDEST RECORD FIRST WITHIN IT, so that
-		// `merge_set`'s promotion and its tie-break both mean what the merge
-		// walk means by "newer": the blob, then the log (which is already in
-		// append order), then this session.
-		//
-		// AN IMPORT IS INTERLEAVED BY ITS OWN TIMESTAMPS (#251): before each of
-		// lesh's records goes in, every imported record no newer than it does,
-		// so an imported run ranks where its time puts it among lesh's - and a
-		// tie goes to lesh's, which is added after. Whatever is newer than all
-		// of lesh's history goes in last. Clock skew in lesh's own sources makes
-		// this a merge by position rather than a sort, which is the point: it
-		// never reorders lesh's history, only places the import inside it.
-		std::size_t next_import = 0;
-		using source = merge_set::source;
-		const auto add_lesh = [&](const record& one, source from) {
-			while (next_import < request.imported.size()
-			       && request.imported[next_import].when <= one.when)
-				merged.add(request.imported[next_import++], source::imported);
-			merged.add(one, from);
-		};
-		for (std::size_t at = old_records.size(); at-- > 0;)
-			add_lesh(old_records[at], source::blob);
-		out.foreign_frames.clear();
-		(void)for_each(std::span<const std::byte>{log_bytes.data(), log_bytes.size()},
-		               [&](const record& one) { add_lesh(one, source::fresh); },
-		               &out.foreign_frames);
-		for (const record& one : request.session)
-			add_lesh(one, source::fresh);
-		while (next_import < request.imported.size())
-			merged.add(request.imported[next_import++], source::imported);
-
-		const tl::vector<record> keeping =
-			merged.finish(request.cap, out.evicted, out.imported_kept);
-
-		blob_writer writer;
-		if (const int failed = write_all(temp.fd(), writer.build(std::span<const record>{keeping.data(), keeping.size()})); failed != 0) {
-			out.error = failed;
-			break;
-		}
-		if (!sync_to_disk(temp.fd())) {
-			out.error = errno;
-			break;
-		}
-		fire(vacuum_step::temp_built);
-
-		// --- Step 3: lock, and see whether the target moved ------------------
-		//
-		// THE LOCK COMES BEFORE THE CHECK AND IS HELD PAST THE RENAME, which is
-		// the only ordering that works: checking first would leave a window in
-		// which a sibling renames between our check and our own rename, and
-		// dropping the lock before renaming would leave the same window at the
-		// other end. And the check is on the PATH, not on the descriptor - the
-		// descriptor still names the old inode however many times it has been
-		// renamed over.
-		const locked_target target_after{request.data_path};
-		if (target_after.busy()) {
-			// Another shell is vacuuming now. The caller's give-up path
-			// appends instead, and the next period rewrites.
-			out.error = EWOULDBLOCK;
-			break;
-		}
-		const file_id_t after = file_id_of_path(request.data_path);
-		if (target_after.fd() < 0 && after != k_invalid_file_id) {
-			// There, and not openable now: not a file to rename over.
-			out.error = EACCES;
-			break;
-		}
-
-		// fish's condition, and the second half of it matters: a target that is
-		// GONE is not a target somebody is defending. Nothing there is nothing
-		// to lose by renaming ours into place.
-		//
-		// THE SECOND HALF IS ALSO WHAT CARRIES "nothing there before, nothing
-		// there now" (#195). `file_id_equal` refuses to call two failed `stat`s
-		// a match - the absence of evidence is not evidence - so the "gone"
-		// disjunct, and not the comparison, is what lets a first vacuum on a
-		// fresh machine proceed. The outcome is the one the stub gave.
-		if (!(file_id_equal(after, before) || after == k_invalid_file_id)) {
-			++out.retries;
-			continue;
-		}
-		fire(vacuum_step::target_locked);
-
-		if (corrupt) {
-			// UNDER THE LOCK, and before the rename that would otherwise
-			// destroy it. A failure here is not fatal to the vacuum - the file
-			// is unreadable either way - but it does cancel the rebuild, on
-			// the principle that we only overwrite what we could preserve.
-			out.corrupt_path = aside_path(request.data_path);
-			if (::rename(c_path{request.data_path}.c_str(), out.corrupt_path.c_str()) != 0) {
-				out.error = errno;
-				out.corrupt_path.clear();
-				break;
-			}
-			out.corrupt_moved_aside = true;
-		}
-
-		// --- Step 4: the original's ownership and mode (fish #2355) ----------
-		//
-		// Somebody's first command in a session may have been `sudo -E`, which
-		// leaves a root-owned `history.data` in the user's directory; a rewrite
-		// that quietly reset it to the current process's uid and umask would be
-		// a permissions change the user never asked for. A failed `stat` is the
-		// case fish names too, and the answer is the same: hope the defaults
-		// are right, because there is nothing better to copy from.
-		struct ::stat original {};
-		if (target_after.fd() >= 0 && ::fstat(target_after.fd(), &original) == 0) {
-			(void)::fchown(temp.fd(), original.st_uid, original.st_gid);
-			// The permission bits only: `fchmod` is specified on those, and
-			// handing it `S_IFREG` back is a portability bet with nothing to
-			// win.
-			(void)::fchmod(temp.fd(), original.st_mode & 07777);
-		}
-		fire(vacuum_step::ownership_copied);
-
-		// --- Step 5: slide it into place -------------------------------------
-		if (::rename(temp.path().c_str(), c_path{request.data_path}.c_str()) != 0) {
-			out.error = errno;
-			break;
-		}
-		temp.released();
-		out.status = vacuum_status::renamed;
-		out.records_written = keeping.size();
-		done = true;
-		// STILL UNDER THE LOCK, which `~locked_target` drops at the end of this
-		// iteration - the whole point of holding it past the rename.
-		fire(vacuum_step::renamed);
+vacuum_run::state::at vacuum_run::state::open_target() {
+	if (attempt >= asked.max_tries)
+		return end();
+	if (attempt++ > 0) {
+		if (!temp->reset())
+			return give_up(errno);
+		merged = merge_set{};
+		old_records.clear();
 	}
 
-	if (done) {
+	// --- Step 1: open the target and snapshot its identity ---------------
+	//
+	// `O_CREAT` so that a first vacuum has something to compare against:
+	// without it, `before` is invalid on a fresh machine and the check in
+	// step 3 could not tell "nobody has written one yet" from "somebody
+	// deleted it while I worked".
+	const int target_before =
+		::open(c_path{asked.data_path}.c_str(), O_RDONLY | O_CREAT | O_CLOEXEC, 0600);
+	before = file_id_of_fd(target_before);
+	fire(vacuum_step::target_opened);
+
+	// --- Step 2: build the whole thing into the temp ---------------------
+	//
+	// RE-READ FROM THE FD AND NOT FROM THE CACHED MAPPING (ADR-0010, and
+	// fish says why: "which may have changed out from underneath us, so
+	// don't trust our old file contents"). The stronger reason is the
+	// protocol: `before` is this descriptor's identity, so the bytes merged
+	// below have to be this descriptor's bytes or step 3 guards nothing.
+	//
+	// NOT READABLE IS NOT EMPTY. The rename below needs no permission on the
+	// file, only on the directory, so a `history.data` this user cannot open -
+	// root's, after a `sudo -E`; or no descriptor left - would be replaced by
+	// one without its commands. Nothing is written then, and the log keeps
+	// this session's.
+	const bool readable = read_all(target_before, old_bytes);
+	const int read_error = errno;
+	if (target_before >= 0)
+		::close(target_before);
+	return readable ? at::collect : give_up(read_error);
+}
+
+vacuum_run::state::at vacuum_run::state::collect() {
+	// THE OLD BLOB IS NEWEST-FIRST AND `merge_set` WANTS OLDEST FIRST, so
+	// it is collected and then walked backwards. Feeding it in file order
+	// would make the blob's most recent records its least recently seen,
+	// and the cap would then evict exactly the ones it exists to keep.
+	const blob_status old_status = read_records(
+		std::span<const std::byte>{old_bytes.data(), old_bytes.size()},
+		[this](const record& one) { old_records.push_back(one); });
+
+	// NOT OURS - and re-derived here rather than trusted from `open`,
+	// because the file may have BECOME somebody else's since. ADR-0010's
+	// rule is unconditional: the session simply runs without Tier 1.
+	if (old_status == blob_status::unknown_identifier) {
+		out.status = vacuum_status::refused;
+		return end();
+	}
+	// Ours, and unreadable. `vacuum.h` argues the policy: rebuild, but move
+	// the broken file aside first, under the lock in step 3. It contributes
+	// no records - there is no safe way to read them - so `merged` holds
+	// only the log and the session, which are exactly what is not lost.
+	corrupt = old_status == blob_status::corrupt;
+	old_left = old_records.size();
+	next_import = 0;
+	return at::merge;
+}
+
+vacuum_run::state::at vacuum_run::state::merge() {
+	// OLDEST SOURCE FIRST AND OLDEST RECORD FIRST WITHIN IT, so that
+	// `merge_set`'s promotion and its tie-break both mean what the merge
+	// walk means by "newer": the blob, then the log (which is already in
+	// append order), then this session.
+	//
+	// AN IMPORT IS INTERLEAVED BY ITS OWN TIMESTAMPS (#251): before each of
+	// lesh's records goes in, every imported record no newer than it does,
+	// so an imported run ranks where its time puts it among lesh's - and a
+	// tie goes to lesh's, which is added after. Whatever is newer than all
+	// of lesh's history goes in last. Clock skew in lesh's own sources makes
+	// this a merge by position rather than a sort, which is the point: it
+	// never reorders lesh's history, only places the import inside it.
+	for (std::size_t one = 0; one < k_merged_per_step && old_left > 0; ++one)
+		add_lesh(old_records[--old_left], merge_set::source::blob);
+	if (old_left > 0)
+		return at::merge;
+	out.foreign_frames.clear();
+	(void)for_each(std::span<const std::byte>{out.log_merged.data(), out.log_merged.size()},
+	               [this](const record& one) { add_lesh(one, merge_set::source::fresh); },
+	               &out.foreign_frames);
+	for (const record& one : asked.session)
+		add_lesh(one, merge_set::source::fresh);
+	while (next_import < asked.imported.size())
+		merged.add(asked.imported[next_import++], merge_set::source::imported);
+	return at::sort;
+}
+
+vacuum_run::state::at vacuum_run::state::write() {
+	const int failed = write_all(temp->fd(), built);
+	return failed == 0 ? at::sync : give_up(failed);
+}
+
+vacuum_run::state::at vacuum_run::state::swap() {
+	// --- Step 3: lock, and see whether the target moved ------------------
+	//
+	// THE LOCK COMES BEFORE THE CHECK AND IS HELD PAST THE RENAME, which is
+	// the only ordering that works: checking first would leave a window in
+	// which a sibling renames between our check and our own rename, and
+	// dropping the lock before renaming would leave the same window at the
+	// other end. And the check is on the PATH, not on the descriptor - the
+	// descriptor still names the old inode however many times it has been
+	// renamed over.
+	const locked_target target_after{asked.data_path};
+	if (target_after.busy()) {
+		// Another shell is vacuuming now. The caller's give-up path
+		// appends instead, and the next period rewrites.
+		out.error = EWOULDBLOCK;
+		return end();
+	}
+	const file_id_t after = file_id_of_path(asked.data_path);
+	if (target_after.fd() < 0 && after != k_invalid_file_id) {
+		// There, and not openable now: not a file to rename over.
+		out.error = EACCES;
+		return end();
+	}
+
+	// fish's condition, and the second half of it matters: a target that is
+	// GONE is not a target somebody is defending. Nothing there is nothing
+	// to lose by renaming ours into place.
+	//
+	// THE SECOND HALF IS ALSO WHAT CARRIES "nothing there before, nothing
+	// there now" (#195). `file_id_equal` refuses to call two failed `stat`s
+	// a match - the absence of evidence is not evidence - so the "gone"
+	// disjunct, and not the comparison, is what lets a first vacuum on a
+	// fresh machine proceed. The outcome is the one the stub gave.
+	if (!(file_id_equal(after, before) || after == k_invalid_file_id)) {
+		++out.retries;
+		return at::open_target;
+	}
+	fire(vacuum_step::target_locked);
+
+	if (corrupt) {
+		// UNDER THE LOCK, and before the rename that would otherwise
+		// destroy it. A failure here is not fatal to the vacuum - the file
+		// is unreadable either way - but it does cancel the rebuild, on
+		// the principle that we only overwrite what we could preserve.
+		out.corrupt_path = aside_path(asked.data_path);
+		if (::rename(c_path{asked.data_path}.c_str(), out.corrupt_path.c_str()) != 0) {
+			out.error = errno;
+			out.corrupt_path.clear();
+			return end();
+		}
+		out.corrupt_moved_aside = true;
+	}
+
+	// --- Step 4: the original's ownership and mode (fish #2355) ----------
+	//
+	// Somebody's first command in a session may have been `sudo -E`, which
+	// leaves a root-owned `history.data` in the user's directory; a rewrite
+	// that quietly reset it to the current process's uid and umask would be
+	// a permissions change the user never asked for. A failed `stat` is the
+	// case fish names too, and the answer is the same: hope the defaults
+	// are right, because there is nothing better to copy from.
+	struct ::stat original {};
+	if (target_after.fd() >= 0 && ::fstat(target_after.fd(), &original) == 0) {
+		(void)::fchown(temp->fd(), original.st_uid, original.st_gid);
+		// The permission bits only: `fchmod` is specified on those, and
+		// handing it `S_IFREG` back is a portability bet with nothing to
+		// win.
+		(void)::fchmod(temp->fd(), original.st_mode & 07777);
+	}
+	fire(vacuum_step::ownership_copied);
+
+	// --- Step 5: slide it into place -------------------------------------
+	if (::rename(temp->path().c_str(), c_path{asked.data_path}.c_str()) != 0) {
+		out.error = errno;
+		return end();
+	}
+	temp->released();
+	out.status = vacuum_status::renamed;
+	out.records_written = keeping.size();
+	// STILL UNDER THE LOCK, which `~locked_target` drops on the way out of this
+	// step - the whole point of holding it past the rename.
+	fire(vacuum_step::renamed);
+	return at::sync_directory;
+}
+
+vacuum_run::vacuum_run(const vacuum_request& request) : _state(tl::make<state>(request)) {}
+vacuum_run::~vacuum_run() = default;
+
+bool vacuum_run::step() {
+	state& now = *_state;
+	using at = state::at;
+	switch (now.next) {
+	case at::begin:
+		now.next = now.begin();
+		break;
+	case at::open_target:
+		now.next = now.open_target();
+		break;
+	case at::collect:
+		now.next = now.collect();
+		break;
+	case at::merge:
+		now.next = now.merge();
+		break;
+	case at::sort:
+		now.keeping = now.merged.finish(now.asked.cap, now.out.evicted, now.out.imported_kept);
+		now.next = at::build;
+		break;
+	case at::build:
+		now.built = now.writer.build(std::span<const record>{now.keeping.data(), now.keeping.size()});
+		now.next = at::write;
+		break;
+	case at::write:
+		now.next = now.write();
+		break;
+	case at::sync:
+		if (sync_to_disk(now.temp->fd())) {
+			now.fire(vacuum_step::temp_built);
+			now.next = at::swap;
+		} else {
+			now.next = now.give_up(errno);
+		}
+		break;
+	case at::swap:
+		now.next = now.swap();
+		break;
+	case at::sync_directory:
 		// The lock is let go: a sibling need not wait for the disk.
-		out.directory_synced = sync_directory_of(request.data_path);
-		fire(vacuum_step::directory_synced);
+		now.out.directory_synced = sync_directory_of(now.asked.data_path);
+		now.fire(vacuum_step::directory_synced);
+		now.next = now.end();
+		break;
+	case at::over:
+		break;
 	}
+	return now.next == at::over;
+}
 
-	// --- Step 6 --------------------------------------------------------------
-	temp.discard();
-	fire(vacuum_step::temp_unlinked);
-	return out;
+const vacuum_result& vacuum_run::result() const noexcept { return _state->out; }
+
+vacuum_result vacuum(const vacuum_request& request) {
+	vacuum_run run{request};
+	while (!run.step()) {
+	}
+	return run.result();
 }
 
 } // namespace lesh::ui::history

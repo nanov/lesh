@@ -54,6 +54,7 @@
 #include <string_view>
 
 #include "leshtl/function_ref.h"
+#include "leshtl/heap.h"
 #include "leshtl/string.h"
 #include "leshtl/vector.h"
 
@@ -307,6 +308,30 @@ struct vacuum_result {
 // cannot say a rename is safe for whoever wrote it, and ADR-0010's rule stands
 // unqualified. The vacuum refuses and the session runs on Tier 2 plus memory.
 [[nodiscard]] vacuum_result vacuum(const vacuum_request& request);
+
+// The same vacuum a step at a time, for a prompt whose keys wait for one step and
+// not for all of them. The steps are the same and in the same order; the lock is
+// taken and let go within one. What the request borrows must outlive the run.
+class vacuum_run {
+public:
+	explicit vacuum_run(const vacuum_request& request);
+	// Before the rename this is an abandoned vacuum: the temp goes, and nothing
+	// else was touched.
+	~vacuum_run();
+
+	vacuum_run(const vacuum_run&) = delete;
+	vacuum_run& operator=(const vacuum_run&) = delete;
+
+	// True when it is over.
+	bool step();
+	// `renamed` as soon as the new file is in place, which is a step before the
+	// directory's sync.
+	[[nodiscard]] const vacuum_result& result() const noexcept;
+
+private:
+	struct state;
+	tl::unique<state> _state;
+};
 
 // Whether a sync of an open directory that answered `error` says "not here", and not
 // "it failed" (#476). There the rename counts as synced: nothing better is to be
