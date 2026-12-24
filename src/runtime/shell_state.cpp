@@ -4,6 +4,7 @@
 #include "runtime/diagnostic.h"
 #include "runtime/name_filter.h"
 #include "runtime/prompt_escapes.h"
+#include "runtime/unique.h"
 #include "sound/engine.h"
 #include "syntax/deparse.h"
 #include "syntax/parser.h"
@@ -2661,8 +2662,10 @@ bool shell_state::append_array(std::string_view name, std::span<const std::strin
 	if (holds_hash(*v)) [[unlikely]]
 		return fill_hash(*v, elements, true);
 	if (fill_array(*v, elements, true)) {
-		if ((v->attrs & attr_unique) != 0) [[unlikely]]
-			make_unique(*v);
+		if ((v->attrs & attr_unique) != 0) [[unlikely]] {
+			const auto count = static_cast<uint32_t>(storage_of(*v).ends.size());
+			make_unique(*v, count - static_cast<uint32_t>(elements.size()), count);
+		}
 		after_array_write(name, *v);
 		return true;
 	}
@@ -2859,8 +2862,12 @@ bool shell_state::splice(std::string_view name, int64_t first, int64_t last,
 		release_array(*v);
 		erase_variable(_vars.find(name));
 	}
-	if (ok && (v->attrs & attr_unique) != 0) [[unlikely]]
-		make_unique(*v);
+	if (ok && (v->attrs & attr_unique) != 0) [[unlikely]] {
+		// The new elements, with the empty ones that fill a gap before them.
+		const size_t at = std::min(from - 1, count);
+		make_unique(*v, static_cast<uint32_t>(at),
+		            static_cast<uint32_t>(from - 1 + with.size()));
+	}
 	if (ok)
 		after_array_write(name, *v);
 	return ok;
@@ -2903,6 +2910,7 @@ bool shell_state::clear_element(std::string_view name, int64_t index) {
 	if (!replace_elements(storage_of(*it), static_cast<size_t>(i - 1), static_cast<size_t>(i),
 	                      blank))
 		return false;
+	note_repeats(*it);
 	after_array_write(name, *it);
 	return true;
 }
@@ -3254,6 +3262,7 @@ void shell_state::restore_value(saved_value&& saved) {
 	a.bytes = std::move(saved.bytes);
 	a.ends = std::move(saved.ends);
 	v->assigned = true;
+	note_repeats(*v);
 	after_array_write(saved.name, *v);
 }
 
@@ -3902,24 +3911,45 @@ void shell_state::clear_attributes(variable& v, std::string_view name) noexcept 
 	v.attrs = 0;
 }
 
-void shell_state::make_unique(variable& v) {
-	array_storage& a = storage_of(v);
-	const array_view view{a.bytes.data(), a.ends.data(), static_cast<uint32_t>(a.ends.size())};
-	tl::vector<std::string_view> kept;
-	kept.reserve(view.count);
-	for (uint32_t i = 0; i < view.count; ++i) {
-		const std::string_view e = view[i];
-		if (std::find(kept.begin(), kept.end(), e) == kept.end())
-			kept.push_back(e);
-	}
-	if (kept.size() == view.count)
+void shell_state::note_repeats(const variable& v) {
+	if ((v.attrs & attr_unique) == 0 || v.array_slot == 0)
 		return;
-	array_storage fresh;
-	for (const std::string_view e : kept) {
-		fresh.bytes.append(e.data(), e.size());
-		fresh.ends.push_back(static_cast<uint32_t>(fresh.bytes.size()));
+	if (std::find(_repeating_slots.begin(), _repeating_slots.end(), v.array_slot) ==
+	    _repeating_slots.end())
+		_repeating_slots.push_back(v.array_slot);
+}
+
+void shell_state::make_unique(variable& v, uint32_t first, uint32_t last) {
+	array_storage& a = storage_of(v);
+	const auto count = static_cast<uint32_t>(a.ends.size());
+	if (!_repeating_slots.empty() && tl::erase(_repeating_slots, v.array_slot) != 0) {
+		first = 0;
+		last = count;
 	}
-	a = std::move(fresh);
+	const array_view view{a.bytes.data(), a.ends.data(), count};
+	tl::vector<uint32_t> repeats;
+	find_repeats(count, first, last, [&view](uint32_t i) { return view[i]; }, repeats);
+	if (repeats.empty())
+		return;
+	// The kept elements moved down over the repeats, in place.
+	uint32_t kept = 0;
+	uint32_t written = 0;
+	uint32_t begin = 0;
+	size_t next = 0;
+	for (uint32_t i = 0; i < count; ++i) {
+		const uint32_t end = a.ends[i];
+		if (next < repeats.size() && repeats[next] == i) {
+			++next;
+		} else {
+			if (written != begin)
+				std::memmove(a.bytes.data() + written, a.bytes.data() + begin, end - begin);
+			written += end - begin;
+			a.ends[kept++] = written;
+		}
+		begin = end;
+	}
+	a.bytes.truncate(written);
+	a.ends.truncate(kept);
 }
 
 // --- tied parameters (#367) ---------------------------------------------------
@@ -3943,16 +3973,22 @@ void split_at(std::string_view value, char separator, Each&& each) {
 // `value` without the elements equal to an earlier one: a write through a
 // tied scalar that has -U.
 tl::string unique_joined(std::string_view value, char separator) {
-	tl::vector<std::string_view> kept;
-	split_at(value, separator, [&](std::string_view e) {
-		if (std::find(kept.begin(), kept.end(), e) == kept.end())
-			kept.push_back(e);
-	});
+	tl::vector<std::string_view> pieces;
+	split_at(value, separator, [&](std::string_view e) { pieces.push_back(e); });
+	const auto count = static_cast<uint32_t>(pieces.size());
+	tl::vector<uint32_t> repeats;
+	find_repeats(count, 0, count, [&pieces](uint32_t i) { return pieces[i]; }, repeats);
 	tl::string out;
-	for (size_t i = 0; i < kept.size(); ++i) {
+	out.reserve(value.size());
+	size_t next = 0;
+	for (uint32_t i = 0; i < count; ++i) {
+		if (next < repeats.size() && repeats[next] == i) {
+			++next;
+			continue;
+		}
 		if (i != 0)
 			out.push_back(separator);
-		out.append(kept[i]);
+		out.append(pieces[i]);
 	}
 	return out;
 }
@@ -4076,6 +4112,7 @@ void shell_state::sync_array_from_scalar(const tie_view& t, std::string_view val
 		a.ends.push_back(static_cast<uint32_t>(a.bytes.size()));
 	});
 	p->assigned = true;
+	note_repeats(*p);
 }
 
 void shell_state::sync_scalar_from_array(const tie_view& t, const variable& array) {
@@ -4623,8 +4660,10 @@ bool shell_state::leave_function_scope(bool restore_options) noexcept {
 			it = vars.try_emplace(name).first;
 		const uint32_t copy = record.layer ? std::exchange(record.saved.array_slot, 0) : 0;
 		*it = std::move(record.saved);
-		if (copy != 0) [[unlikely]]
+		if (copy != 0) [[unlikely]] {
 			make_array(*it) = std::move(_layer_arrays[copy - 1]);
+			note_repeats(*it);
+		}
 		if (record.had_extra)
 			_attribute_extras.insert_or_assign(name, std::move(record.extra));
 		environment_changed = environment_changed || in_environment(*it);

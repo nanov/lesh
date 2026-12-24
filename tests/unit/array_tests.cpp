@@ -1,15 +1,18 @@
 #include "runtime/abi.h"
 #include "runtime/executor.h"
 #include "runtime/shell_state.h"
+#include "runtime/unique.h"
 #include "syntax/parser.h"
 
 #include "temp_path.h"
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <random>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -854,6 +857,149 @@ TEST(ShellStateArray, ClearElementBlanksAndKeepsTheCount) {
 	EXPECT_EQ(elements_of(state, "f"), (strings{"a", "", "c"}));
 	state.mark_readonly("f");
 	EXPECT_FALSE(state.clear_element("f", 1));
+}
+
+// --- typeset -U (#479) --------------------------------------------------------
+
+namespace {
+
+std::vector<std::string_view> views_of(const strings& in) { return {in.begin(), in.end()}; }
+
+strings names(int from, int to) {
+	strings out;
+	for (int i = from; i < to; ++i)
+		out.push_back("name" + std::to_string(i));
+	return out;
+}
+
+} // namespace
+
+TEST(ShellStateUnique, AnAppendLooksAtEachElementOnce) {
+	shell_state state;
+	ASSERT_TRUE(state.set_array("f", {}));
+	ASSERT_TRUE(state.change_attributes("f", shell_state::attr_unique, 0, 0));
+	for (int i = 0; i < 2000; ++i) {
+		const std::string value = "name" + std::to_string(i % 1500);
+		const std::string_view one[] = {value};
+		const uint64_t before = g_unique_steps;
+		ASSERT_TRUE(state.append_array("f", one));
+		ASSERT_LE(g_unique_steps - before, static_cast<uint64_t>(std::min(i, 1500))) << i;
+	}
+	EXPECT_EQ(elements_of(state, "f"), names(0, 1500));
+	const uint64_t before = g_unique_steps;
+	ASSERT_TRUE(state.set_element("f", 700, "new"));
+	EXPECT_LE(g_unique_steps - before, 1500u);
+}
+
+TEST(ShellStateUnique, AListIsNotComparedAllWithAll) {
+	shell_state state;
+	const strings once = names(0, 10000);
+	strings twice = once;
+	twice.insert(twice.end(), once.begin(), once.end());
+	std::string joined;
+	for (const std::string& e : twice)
+		joined += (joined.empty() ? "" : ":") + e;
+	const auto in = views_of(twice);
+	const uint64_t limit = 4 * in.size();
+	ASSERT_TRUE(state.set_array("late", in));
+	uint64_t before = g_unique_steps;
+	ASSERT_TRUE(state.change_attributes("late", shell_state::attr_unique, 0, 0));
+	EXPECT_LE(g_unique_steps - before, limit);
+	EXPECT_EQ(elements_of(state, "late"), once);
+	before = g_unique_steps;
+	ASSERT_TRUE(state.set_array("late", in));
+	EXPECT_LE(g_unique_steps - before, limit);
+	EXPECT_EQ(elements_of(state, "late"), once);
+	before = g_unique_steps;
+	ASSERT_TRUE(state.append_array("late", in));
+	EXPECT_LE(g_unique_steps - before, limit + once.size() * 4);
+	EXPECT_EQ(elements_of(state, "late"), once);
+	ASSERT_TRUE(state.set("PATH", "/a"));
+	ASSERT_TRUE(state.change_attributes("PATH", shell_state::attr_unique, 0, 0));
+	before = g_unique_steps;
+	ASSERT_TRUE(state.set("PATH", joined));
+	EXPECT_LE(g_unique_steps - before, limit);
+	EXPECT_EQ(elements_of(state, "path"), once);
+}
+
+// Every kind of write to `path`, whose repeats some of them keep, against the
+// rule itself: a write that dedups leaves the first of all equal elements.
+TEST(ShellStateUnique, AnyRunOfWritesLeavesTheFirstOfEqualElements) {
+	for (unsigned seed = 0; seed < 60; ++seed) {
+		std::mt19937 random(seed);
+		const auto below = [&random](size_t n) { return static_cast<size_t>(random() % n); };
+		const size_t pool = seed % 3 == 0 ? 6 : 60;
+		const auto some = [&](size_t most) {
+			strings out(below(most + 1));
+			for (std::string& e : out)
+				e = below(12) == 0 ? "" : std::string(below(3) + 1, 'x') + std::to_string(below(pool));
+			return out;
+		};
+		shell_state state;
+		ASSERT_TRUE(state.set("PATH", "/a"));
+		ASSERT_TRUE(state.change_attributes("path", shell_state::attr_unique, 0, 0));
+		strings model{"/a"};
+		const auto dedup = [&model] {
+			strings kept;
+			for (const std::string& e : model)
+				if (std::find(kept.begin(), kept.end(), e) == kept.end())
+					kept.push_back(e);
+			model = kept;
+		};
+		for (int step = 0; step < 80; ++step) {
+			const strings list = some(seed % 2 == 0 ? 4 : 40);
+			const auto in = views_of(list);
+			const size_t kind = below(8);
+			if (kind == 0) {
+				ASSERT_TRUE(state.set_array("path", in));
+				model = list;
+				dedup();
+			} else if (kind <= 2) {
+				ASSERT_TRUE(state.append_array("path", in));
+				model.insert(model.end(), list.begin(), list.end());
+				dedup();
+			} else if (kind == 3) {
+				// Past the end too: the gap is filled with empty elements.
+				const size_t from = below(model.size() + 4);
+				const size_t upto = from + below(4);
+				ASSERT_TRUE(state.splice("path", static_cast<int64_t>(from + 1),
+				                         static_cast<int64_t>(upto), in));
+				if (from > model.size())
+					model.resize(from);
+				const auto at = model.begin() + static_cast<std::ptrdiff_t>(from);
+				const auto end =
+					model.begin() + static_cast<std::ptrdiff_t>(std::min(upto, model.size()));
+				model.insert(model.erase(at, std::max(at, end)), list.begin(), list.end());
+				dedup();
+			} else if (kind == 4) {
+				const size_t at = below(model.size() + 3);
+				ASSERT_TRUE(state.set_element("path", static_cast<int64_t>(at + 1), "x1"));
+				if (at >= model.size())
+					model.resize(at + 1);
+				model[at] = "x1";
+				dedup();
+			} else if (kind == 5) {
+				const size_t at = below(model.size() + 1);
+				ASSERT_TRUE(state.clear_element("path", static_cast<int64_t>(at + 1)));
+				if (at < model.size())
+					model[at].clear();
+			} else if (kind == 6) {
+				std::string joined = "x2";
+				model = {"x2"};
+				for (const std::string& e : list) {
+					joined += ":" + e;
+					model.push_back(e);
+				}
+				ASSERT_TRUE(state.set("PATH", joined));
+			} else {
+				auto saved = state.save_value("path");
+				ASSERT_TRUE(state.set_array("path", in));
+				state.restore_value(std::move(saved));
+			}
+			ASSERT_EQ(elements_of(state, "path"), model)
+				<< "seed " << seed << " step " << step << " kind " << kind;
+		}
+	}
 }
 
 TEST_F(ParserArray, ASubscriptedHeadIsAnExtendedAssignment) {

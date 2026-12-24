@@ -2599,8 +2599,17 @@ private:
 	                                       std::string_view value);
 	// Drops a variable's attributes and what they keep.
 	void clear_attributes(variable& v, std::string_view name) noexcept;
-	// -U: equal elements after the first are dropped.
-	void make_unique(variable& v);
+	// -U: equal elements after the first are dropped. Elements [first, last)
+	// are the ones just written; the rest differ from each other already,
+	// unless the slot is in _repeating_slots, and then all are looked at.
+	void make_unique(variable& v, uint32_t first, uint32_t last);
+	void make_unique(variable& v) {
+		make_unique(v, 0, static_cast<uint32_t>(storage_of(v).ends.size()));
+	}
+	// After a write that puts elements into a -U Array and keeps the repeats:
+	// `unset 'a[i]'`, a tied scalar without -U, a value put back. The next
+	// make_unique looks at every element.
+	void note_repeats(const variable& v);
 
 	// TIES (#367). User pairs; the special ones are a constant table.
 	struct tie_entry {
@@ -2741,6 +2750,9 @@ private:
 	};
 	lesh::tl::vector<array_storage> _arrays;
 	lesh::tl::vector<uint32_t> _free_array_slots;  // released slots, reused last-in first
+	// The -U Arrays that may hold equal elements; see note_repeats. A slot left
+	// here after its Array went only costs the next -U Array one full look.
+	lesh::tl::vector<uint32_t> _repeating_slots;
 	[[nodiscard]] array_storage& storage_of(const variable& v) noexcept {
 		return _arrays[v.array_slot - 1];
 	}

@@ -754,6 +754,15 @@ TEST_F(SubshellLayerEquivalence, AnArrayGrownInTheBodyComesBack) {
 	          "first first20 []\n21 first20 []\nfirst first20\n");
 }
 
+// #479: repeats a -U array holds are still found after a body that removed them.
+TEST_F(SubshellLayerEquivalence, AUniqueArrayComesBackWithItsRepeats) {
+	EXPECT_EQ(run("typeset -aU a; a=(1 2 3 4); unset 'a[2]'; unset 'a[3]'\n"
+	              "x=$(a+=(5); echo ${#a}); echo \"$x ${#a}\"; a+=(6); echo \"${#a}\"\n"
+	              "x=$(typeset +U a; a+=(6 6); echo ${#a}); a+=(6 7); echo \"$x $a\"\n")
+	              .out,
+	          "4 4\n4\n6 1  4 6 7\n");
+}
+
 // #444: named directories, also where the outer shell had none, where a nested
 // body changes them again, and where the body forks half way.
 TEST_F(SubshellLayerEquivalence, NamedDirectoriesComeBack) {

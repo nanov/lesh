@@ -131,6 +131,11 @@ integer -Z 10 z; for z in 42 -42 " 43"; do print "'$z'"; done
 --- -U keeps the first of equal elements
 typeset -U u=(a b a c b); u+=(a d); echo $u; typeset -p u
 
+--- -U past the size where a table finds the repeats
+typeset -aU u=({1..40} {30..50} 7); u+=(3 x x 51); u=(12 z $u); echo $u; u[5]=40; u[60]=y; u[2,4]=(50 q 1); echo $u
+a=({1..30} {20..35}); echo ${(u)a}
+typeset -T FOO foo; typeset -U FOO; FOO=${(j.:.)a}:1:q; echo $FOO; foo=(9 $foo 9); echo $FOO
+
 --- the attributes are hidden with the binding
 typeset -u u=abc; f() { local u=def; echo $u; }; f; echo $u
 
