@@ -472,7 +472,9 @@ public:
 	// The runs `mark` does not cover (#461): this session's rows, repeats of one
 	// command among them; the log's frames since; and, when the log was read anew
 	// - a vacuum has moved what it held into the mapping - whatever of the others'
-	// is newer than the newest one covered.
+	// is newer than the newest one covered. The first time, a record of the
+	// mapping is all the runs it counts, this session's vacuumed ones included,
+	// and those rows are left out; after that a newer record is one run more.
 	[[nodiscard]] tl::unique<history_cursor> open_uses(uses_mark& mark) const override;
 
 	// --- What the session and #194 ask -------------------------------------
@@ -557,6 +559,11 @@ private:
 		std::int32_t exit_code = 0;
 		// Likewise (ADR-0023 B8); -1 until then, and for an item never timed.
 		std::int64_t duration_ms = -1;
+		// The runs of it that no file holds (#473): one, plus those of the row it
+		// replaced if they could not be written; zero once its frame is in the log
+		// or a vacuum of ours has taken it. For the mutating side alone - no view reads it - so it may
+		// change while a view has the row.
+		std::uint32_t runs = 1;
 		persist_mode mode = persist_mode::disk;
 		// Added, running, not yet finished: EXCLUDED FROM READS until
 		// `resolve_pending`. A session that dies holding one loses it, by design
@@ -672,6 +679,9 @@ private:
 	// The write cursor: everything in `_new_items` below it has been offered to
 	// the log.
 	std::size_t _first_unwritten = 0;
+	// The `disk` rows below it have been vacuumed into `history.data`, by us or
+	// by a sibling, whose records count their runs (#473).
+	std::size_t _rows_in_blob = 0;
 
 	// --- The tiers a walk shares with the mutating side --------------------------
 

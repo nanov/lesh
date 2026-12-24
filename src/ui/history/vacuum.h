@@ -172,7 +172,8 @@ struct vacuum_request {
 	// rule "unwritten" would silently exclude exactly the items that never
 	// reached the disk - the ones with the most to lose. The superset costs
 	// nothing: the dedup below collapses the overlap with the log, and
-	// `new_items` is bounded by this very cadence at ~25 entries.
+	// `new_items` is bounded by this very cadence at ~25 entries. An item whose
+	// frame reached the log says `runs = 0` (#473): the frame is what counts it.
 	session_records session;
 	// Another shell's history being imported (#251), oldest first by `when`.
 	//
@@ -181,6 +182,7 @@ struct vacuum_request {
 	// recently seen" and the cap would evict lesh's own history to keep it.
 	// Interleaved by `when` into lesh's sources instead, each imported record
 	// ranks where its time puts it, and the cap takes the genuinely oldest.
+	// `runs` is every run the other shell knows of; the larger count is kept.
 	session_records imported;
 	// False when `history.data` must never be written. The vacuum re-derives
 	// this from the file's current bytes as well; this is the early-out, and
@@ -217,8 +219,9 @@ enum class vacuum_status : std::uint8_t {
 	// bytes on disk turned out not to be ours). Nothing was touched, nothing
 	// was lost: the session's commands are in the log where `flush` put them.
 	refused,
-	// `k_max_save_tries` speculative builds all lost the race, or the temp
-	// could not be created or written. Nothing was touched. THE CALLER'S
+	// `k_max_save_tries` speculative builds all lost the race, the temp could
+	// not be created or written, or `history.data` is there and could not be
+	// read. Nothing was touched. THE CALLER'S
 	// FALLBACK IS A PLAIN APPEND - ADR-0010 step 3's "on give-up, do not drop
 	// data" - which in a two-tier design is simply the Tier 2 append `flush`
 	// already does, so the caller re-flushes and tries again in another
@@ -238,17 +241,21 @@ struct vacuum_result {
 	// Records of `vacuum_request::imported` that are in the new blob as
 	// written: neither evicted by the cap nor replaced by a newer run lesh held.
 	std::size_t imported_kept = 0;
-	// BYTES OF THE LOG THAT WENT INTO THE BLOB, and the caller may truncate the
-	// log only if it is still exactly this long.
+	// THE BYTES OF THE LOG THAT WENT INTO THE BLOB, and the caller may truncate
+	// the log only while it holds exactly these (`file_holds`).
 	//
 	// This is the one hole ADR-0010's step 5 leaves open, closed here. A
 	// sibling shell appending a frame between this read and the truncation
 	// would have that frame deleted without it ever having been merged - the
-	// one way this design could lose a resolved command. Comparing the length
-	// turns that into the outcome everything else on this path has: the log is
-	// left alone, its frames are duplicated in the blob, the merge walk hides
-	// the duplicates and the next vacuum removes them.
-	std::size_t log_bytes_merged = 0;
+	// one way this design could lose a resolved command. Comparing turns that
+	// into the outcome everything else on this path has: the log is left alone,
+	// its frames are duplicated in the blob, the merge walk hides the
+	// duplicates and the next vacuum removes them.
+	//
+	// THE BYTES AND NOT THEIR NUMBER: a sibling's whole vacuum fits in that
+	// window too, and the frames appended to the log it emptied can add up to
+	// the same length.
+	tl::vector<std::byte> log_merged;
 	// THE LOG'S FRAMES OF ANOTHER VERSION, whole and in file order (#251).
 	// This build skips them, so they never reach the blob; a caller that
 	// truncates the log must write these back, or an older lesh erases a newer
@@ -293,5 +300,9 @@ struct vacuum_result {
 // cannot say a rename is safe for whoever wrote it, and ADR-0010's rule stands
 // unqualified. The vacuum refuses and the session runs on Tier 2 plus memory.
 [[nodiscard]] vacuum_result vacuum(const vacuum_request& request);
+
+// Whether the file at `path` holds exactly `bytes`: the question before the log
+// is truncated, asked under its lock.
+[[nodiscard]] bool file_holds(std::string_view path, std::span<const std::byte> bytes);
 
 } // namespace lesh::ui::history

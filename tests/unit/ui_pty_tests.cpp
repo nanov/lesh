@@ -4211,6 +4211,36 @@ TEST(UiPtyCompletion, GitsOptionsFromLeshAndFromGitItself) {
 	}
 }
 
+// #475: `ga ze<Tab>` offers a file that only `git status` names. It may come
+// after the list without it, on a machine that is slow enough, so the line is
+// written again until it is there.
+TEST(UiPtyCompletion, GitAddOffersWhatGitStatusNames) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		std::filesystem::create_directory(home.path() + "/bin");
+		const std::string git = home.path() + "/bin/git";
+		std::ofstream{git} << "#!/bin/sh\ncase \"$*\" in\n"
+							  "*rev-parse*) printf 'true\\n\\n';;\n"
+							  "*status*) printf '? zebra-crossing\\0';;\n"
+							  "--no-pager*) exit 1;;\n"
+							  "*) echo \"ran<$*>\";;\nesac\n";
+		std::filesystem::permissions(git, std::filesystem::perms::owner_all);
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive());
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << "no prompt; saw: " << shell.seen();
+		shell.type("PATH=\"$HOME/bin:/usr/bin:/bin\"; alias ga='git add'\r");
+		ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << "saw: " << shell.seen();
+		bool there = false;
+		for (int i = 0; i < 20 && !there; ++i) {
+			shell.type("\x15ga ze\t");
+			there = shell.wait_for("bra-crossing", 1, std::chrono::seconds{2});
+		}
+		ASSERT_TRUE(there) << "saw: " << shell.seen();
+		shell.type("\r");
+		EXPECT_TRUE(shell.wait_for("ran<add zebra-crossing>")) << "saw: " << shell.seen();
+	}
+}
+
 // #371: the completion settings on the real binary. `lesh.complete{}` in
 // init.lua, then smart case (lowercase `do` finds `Documents.txt` and
 // `Downloads.txt`, and the first Tab writes their agreement in THEIR case) and
@@ -8785,7 +8815,7 @@ TEST(UiPty, ColorSchemeTurnsOn2031AndFiresOnEachSwitch) {
 	shell.type("echo line$((1 + 1))\r");
 	ASSERT_TRUE(shell.wait_for("line2")) << shell.seen();
 	const std::string wire = shell.seen();
-	EXPECT_EQ(wire.find("997"), std::string::npos) << "a report was echoed: " << wire;
+	EXPECT_EQ(wire.find("997;"), std::string::npos) << "a report was echoed: " << wire;
 	const std::size_t off = wire.find("\x1b[?2031l");
 	ASSERT_NE(off, std::string::npos) << wire;
 	EXPECT_LT(off, wire.find("line2")) << wire;
@@ -9135,7 +9165,7 @@ TEST(UiPtySignals, NoProgramStatusOffRexOrWhenTurnedOff) {
 		ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << shell.seen();
 		shell.type("exit\r");
 		(void)shell.wait_for("never", 1, std::chrono::milliseconds{300});
-		EXPECT_EQ(shell.count_of("7501"), 0u) << shell.seen();
+		EXPECT_EQ(shell.count_of("]7501;"), 0u) << shell.seen();
 	}
 	{
 		const scratch_home home{kRc};
@@ -9146,7 +9176,7 @@ TEST(UiPtySignals, NoProgramStatusOffRexOrWhenTurnedOff) {
 		ASSERT_TRUE(shell.wait_for(kPrompt)) << shell.seen();
 		shell.type("false\r");
 		ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << shell.seen();
-		EXPECT_EQ(shell.count_of("7501"), 0u) << shell.seen();
+		EXPECT_EQ(shell.count_of("]7501;"), 0u) << shell.seen();
 	}
 }
 
@@ -9232,7 +9262,8 @@ TEST(UiPtySignals, NoResumeWithoutAValidToken) {
 		ASSERT_TRUE(shell.wait_for(kPrompt)) << shell.seen();
 		shell.type("echo x$((1 + 1))\r");
 		ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << shell.seen();
-		EXPECT_EQ(shell.count_of("7577"), 0u) << shell.seen();
+		// Not the digits alone, here and below: they may be in the shell's pid.
+		EXPECT_EQ(shell.count_of("]7577;"), 0u) << shell.seen();
 	}
 }
 
@@ -9478,7 +9509,7 @@ TEST(UiPtySignals, ATerminalThatReportsSchemesKeepsTheThemeInStep) {
 	ASSERT_TRUE(shell.wait_for("x2")) << shell.seen();
 	ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << shell.seen();
 	EXPECT_EQ(shell.count_of("\x1b]11;?"), queries + 1) << shell.seen();
-	EXPECT_EQ(shell.seen().find("997"), std::string::npos) << "a report was echoed: " << shell.seen();
+	EXPECT_EQ(shell.seen().find("997;"), std::string::npos) << "a report was echoed: " << shell.seen();
 	EXPECT_EQ(shell.count_of("rgb:ffff"), 0u) << "an answer was echoed: " << shell.seen();
 }
 

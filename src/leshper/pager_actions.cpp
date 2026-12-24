@@ -208,9 +208,12 @@ bool copy_completion_description(lesh_editor* editor, size_t index) {
 
 int32_t relist_completions(lesh_editor* editor) {
 	size_t count = 0;
-	int32_t status = lesh_complete(editor, &count);
+	int32_t waiting = 0;
+	int32_t status = lesh_complete_or_wait(editor, &count, "popup_open_automatically", &waiting);
 	if (status == LESH_ERR_NOTFOUND)
 		return lesh_pager_close(editor);   // no completer can vouch for the list
+	if (waiting != 0)
+		return LESH_OK;   // no list is open: one that is open is never kept waiting
 	if (status != LESH_OK)
 		return status;
 	size_t from = 0;

@@ -391,7 +391,9 @@ directories you visit most, and a visit to `projects/lesh` counts for `projects`
 too. `gi` starts with the commands you run most, `git c` with the subcommands of
 `git`. Recent use counts more, and so does use in the current directory. An alias
 counts for its own name and for the command it stands for. A command that was not
-found does not count. With `groups` on, a row moves to the top of its own group.
+found does not count. The history file keeps the number of runs of each command
+line, so a new shell knows them (#473); a line's runs count half for every month
+since its last one. With `groups` on, a row moves to the top of its own group.
 The rows of a Lua function stay in place, and an open list keeps its order while
 you type. In a new shell with more than about 4000 history entries, the first
 command list still has the plain order: lesh counts the rest after it is drawn.

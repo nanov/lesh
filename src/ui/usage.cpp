@@ -63,6 +63,15 @@ bool normalize(std::string_view path, tl::small_string& into) {
 	return true;
 }
 
+// `runs` of a line last run at `when`, as uses at `since`.
+[[nodiscard]] float uses_of(std::uint32_t runs, std::uint64_t when, std::uint64_t since) noexcept {
+	const std::uint64_t apart = when < since ? since - when : when - since;
+	const auto factor = static_cast<float>(
+		1u << std::min<std::uint64_t>(apart / completion_usage::k_half_life, 30));
+	const auto uses = static_cast<float>(runs);
+	return when < since ? uses / factor : uses * factor;
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -103,6 +112,8 @@ void completion_usage::count(const history_cursor::item& line, const syntax::ali
 			(void)fresh;
 			_line_place = *place;
 			_line_when = static_cast<std::uint32_t>(std::min<std::uint64_t>(line.when, UINT32_MAX));
+			// A time that has not come is a clock that was wrong, not a use of then.
+			_line_uses = uses_of(line.runs, std::min(line.when, _now), _since);
 			_in_line.clear();
 			// AN ALIAS IS A USE OF ITS OWN NAME, and of what it stands for below.
 			for (std::uint32_t i = 0; i < tree.region_count(); ++i) {
@@ -200,7 +211,7 @@ void completion_usage::add(subject& what) {
 		return;
 	_in_line.push_back(what.id);
 	tally& one = tally_for(what.id, _line_place);
-	++one.count;
+	one.count += _line_uses;
 	one.last = std::max(one.last, _line_when);
 }
 
@@ -224,7 +235,7 @@ completion_usage::tally& completion_usage::tally_for(std::uint32_t subject, std:
 		if (one.subject == subject && one.place == place)
 			return one;
 	}
-	_tallies.push_back(tally{subject, place, 0, 0});
+	_tallies.push_back(tally{subject, place, 0.0f, 0});
 	_slots[at] = static_cast<std::uint32_t>(_tallies.size());
 	return _tallies.back();
 }
@@ -251,6 +262,8 @@ void completion_usage::begin(std::string_view before, bool open, std::string_vie
 	_before.assign(before);
 	_here.assign(here);
 	_now = _clock != nullptr ? _clock() : seconds_now();
+	if (_since == 0)
+		_since = _now;
 	_summed = false;
 	_refreshed = false;
 	_offered.clear();
@@ -269,7 +282,7 @@ void completion_usage::sum_up() {
 	_used.assign(_subjects.size(), used{});
 	for (const tally& one : _tallies) {
 		used& sum = _used[one.subject];
-		sum.weight += one.count * (one.place == here ? k_here : 1u);
+		sum.weight += one.count * static_cast<float>(one.place == here ? k_here : 1u);
 		sum.last = std::max(sum.last, one.last);
 	}
 }

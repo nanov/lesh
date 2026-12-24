@@ -88,6 +88,10 @@ struct record {
 	std::span<const std::byte> cwd;
 	// The command's exit status, as `resolve_pending` saw it (#193).
 	std::int32_t exit_code = 0;
+	// How many runs of `cmd` it stands for (#473): what the vacuum added up, in
+	// the blob; one, or the few a merged repeat stands for, in a log frame.
+	// ZERO is a command that was only ever "not found" (status 127).
+	std::uint32_t runs = 1;
 	// Low 64 bits of the session's uuidv7. Exists only for the dedup
 	// tie-break in #193's merge walk; it is not an identity anybody looks up.
 	std::uint64_t session_id = 0;

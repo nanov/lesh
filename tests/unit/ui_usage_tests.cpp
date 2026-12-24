@@ -74,6 +74,7 @@ struct line {
 	std::string cwd = "/elsewhere";
 	std::uint64_t when = kNow - 2 * kDay;
 	std::int32_t exit_code = 0;
+	std::uint32_t runs = 1;
 };
 
 // Newest first is oldest last: the counting does not care.
@@ -100,7 +101,7 @@ public:
 			if (at == over->size())
 				return false;
 			const line& one = (*over)[at++];
-			entry = {one.text, one.cwd, false, one.when, one.exit_code, -1};
+			entry = {one.text, one.cwd, false, one.when, one.exit_code, -1, one.runs};
 			return true;
 		}
 	};
@@ -181,13 +182,24 @@ TEST_F(UiUsage, TheCommandsRunMostGoFirstWhereverTheLineRunsThem) {
 }
 
 TEST_F(UiUsage, AgeAndTheCurrentDirectoryWeighAndFiveMoveAtMost) {
-	history.ran(3, {.text = "gate", .when = kNow - 30 * kDay});     // 3 x 0.25
+	history.ran(3, {.text = "gate", .when = kNow - 29 * kDay});     // 3 x 0.25
 	history.ran(2, {.text = "gcc", .when = kNow - 60});              // 2 x 4
 	history.ran(3, {.text = "gdb", .when = kNow - 3 * kDay});        // 3 x 0.5
 	history.ran(1, {.text = "gimp", .cwd = "/work", .when = kNow - 3 * kDay});  // 4 x 0.5
 	history.ran(1, {.text = "gitk", .when = kNow - 3 * kDay});       // 0.5
 	history.ran(5, {.text = "grep", .when = kNow - 3 * kDay});       // 2.5
 	EXPECT_EQ(ask("g"), (names{"gcc", "grep", "gimp", "gdb", "gate", "git", "gitk", "go"}));
+}
+
+TEST_F(UiUsage, TheRunsOfALineCountAndHalveWithEveryMonth) {
+	history.ran(1, {.text = "gate old", .when = kNow - 365 * kDay, .runs = 100});
+	history.ran(1, {.text = "gcc x", .when = kNow - 2 * kHour, .runs = 3});
+	history.ran(1, {.text = "gdb x", .when = kNow - 2 * kHour, .runs = 5});
+	history.ran(4, {.text = "gimp", .when = kNow - 2 * kHour});
+	// As long ago: 100 halved twice is less than 30.
+	history.ran(1, {.text = "grep x", .when = kNow - 65 * kDay, .runs = 100});
+	history.ran(1, {.text = "go x", .when = kNow - 20 * kDay, .runs = 30});
+	EXPECT_EQ(ask("g"), (names{"gdb", "gimp", "go", "grep", "gcc", "gate", "git", "gitk"}));
 }
 
 TEST_F(UiUsage, AnAliasCountsForItselfAndForWhatItStandsFor) {
@@ -345,5 +357,55 @@ TEST(UiUsageStore, RunsAreReadOnceAcrossSiblingsAndAVacuum) {
 	EXPECT_EQ(fresh(), (names{"false", "true"}));
 	(void)mine.vacuum_now();
 	EXPECT_EQ(fresh(), names{});
+	history::test_hooks::clear_now_override();
+}
+
+TEST(UiUsageStore, ANewShellKnowsHowOftenAndCountsItsOwnOnce) {
+	const lesh::testing::temp_path tree;
+	std::uint64_t now = kNow;
+	const auto run = [&](history::store& in, std::string_view text) {
+		history::test_hooks::set_now_override(++now);
+		(void)in.add(text, "/work");
+		in.resolve_pending(0);
+	};
+	const auto counted = [](const history::store& in) {
+		std::map<std::string, std::uint32_t> out;
+		history_source::uses_mark mark;
+		if (const tl::unique<history_cursor> walk = in.open_uses(mark)) {
+			history_cursor::item one;
+			while (walk->next_item(one))
+				out[std::string{one.text}] += one.runs;
+		}
+		return out;
+	};
+	using counts = std::map<std::string, std::uint32_t>;
+	{
+		history::store before;
+		before.set_automatic_vacuum(false);
+		(void)before.open(tree.dir());
+		for (int i = 0; i < 6; ++i)
+			run(before, i % 3 == 0 ? "ls" : "make");
+		(void)before.vacuum_now();
+		run(before, "make");
+	}
+	history::store mine;
+	mine.set_automatic_vacuum(false);
+	(void)mine.open(tree.dir());
+	EXPECT_EQ(counted(mine), (counts{{"ls", 2}, {"make", 5}}));
+	// Its own runs are rows and, after a vacuum, in the file's counts as well.
+	run(mine, "make");
+	run(mine, "make");
+	(void)mine.vacuum_now();
+	run(mine, "ls");
+	EXPECT_EQ(counted(mine), (counts{{"ls", 3}, {"make", 7}}));
+	// The same after another shell's.
+	history::store other;
+	other.set_automatic_vacuum(false);
+	(void)other.open(tree.dir());
+	run(other, "true");
+	(void)other.vacuum_now();
+	mine.drain_watch();
+	run(mine, "ls");
+	EXPECT_EQ(counted(mine), (counts{{"ls", 4}, {"make", 7}, {"true", 1}}));
 	history::test_hooks::clear_now_override();
 }

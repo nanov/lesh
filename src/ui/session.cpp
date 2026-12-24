@@ -1079,6 +1079,8 @@ session::session(runtime::shell_state& state, tl::buffer_pool& pool,
 			return me._loop.run_aside(spec, me._state, done, userdata);
 		},
 		this);
+	_completion_providers.git().on_changes(
+		[](void* self) noexcept { static_cast<session*>(self)->_loop.completion_source_done(); }, this);
 	// AND THE OTHER DIRECTION (#208): what the RUNTIME may ask of the host. One
 	// pointer, never null, reset to the static no-op in every forked child by
 	// `enter_subshell` - so a `( )`, a `$( )` and a non-exec pipeline stage each

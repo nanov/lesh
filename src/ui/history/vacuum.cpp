@@ -31,26 +31,33 @@ namespace {
 // Bytes in and out of descriptors
 // ---------------------------------------------------------------------------
 
-// Reads `fd` whole, from wherever it is.
+// Reads `fd` whole into `out`, from wherever it is. False when it could not -
+// `errno` says why - and then `out` holds what did arrive.
 //
 // EIGHT-ALIGNED BY CONSTRUCTION, which `read_records` requires: the vector's
 // storage comes from plain `operator new`, aligned for every fundamental type.
-[[nodiscard]] tl::vector<std::byte> read_all(int fd) {
-	tl::vector<std::byte> out;
+[[nodiscard]] bool read_all(int fd, tl::vector<std::byte>& out) {
+	out.clear();
 	if (fd < 0)
-		return out;
+		return false;
 
 	struct ::stat info {};
-	if (::fstat(fd, &info) != 0 || !S_ISREG(info.st_mode))
-		return out;
+	if (::fstat(fd, &info) != 0)
+		return false;
+	if (!S_ISREG(info.st_mode)) {
+		errno = EINVAL;
+		return false;
+	}
 
 	out.resize(static_cast<std::size_t>(info.st_size));
 	std::size_t filled = 0;
+	bool complete = true;
 	while (filled < out.size()) {
 		const ::ssize_t got = ::read(fd, out.data() + filled, out.size() - filled);
 		if (got < 0) {
 			if (errno == EINTR)
 				continue;
+			complete = false;
 			break;
 		}
 		if (got == 0)
@@ -60,15 +67,16 @@ namespace {
 	// A file that shrank under us: keep what arrived. The blob Verifier or the
 	// log's torn-tail rule takes it from here, and both already have to.
 	out.resize(filled);
-	return out;
+	return complete;
 }
 
 [[nodiscard]] tl::vector<std::byte> read_whole_path(std::string_view path) {
 	const c_path terminated{path};
+	tl::vector<std::byte> out;
 	const int fd = ::open(terminated.c_str(), O_RDONLY | O_CLOEXEC);
 	if (fd < 0)
-		return {};
-	tl::vector<std::byte> out = read_all(fd);
+		return out;
+	(void)read_all(fd, out);
 	::close(fd);
 	return out;
 }
@@ -122,6 +130,9 @@ namespace {
 // The merge (fish `history_lru_cache_t`)
 // ---------------------------------------------------------------------------
 
+// The status of a command that was not found.
+constexpr std::int32_t k_not_found = 127;
+
 // Every record the new blob might hold, keyed on its command bytes.
 //
 // FISH'S LRU, WITH ITS TWO JOBS SEPARATED. fish's `history_lru_cache_t` does
@@ -146,9 +157,23 @@ public:
 	// here does not add a second entry: it promotes the one that is there and
 	// takes the later timestamp.
 	//
-	// `imported` marks a record from another shell's history (#251), so that
-	// `finish` can say how many of those the new blob actually holds.
-	void add(const record& one, bool imported = false) {
+	// THE RUNS ARE ADDED UP (#473), and the three sources overlap, so each says
+	// what is already counted:
+	//
+	//   - `blob`: the count the old file has.
+	//   - `fresh`, a log frame or an item of this session: its runs, unless they
+	//     are no newer than the old file's record of that command. Those are in
+	//     its count: a crash, a busy lock or a sibling's append can leave a merged
+	//     log in place, and the next vacuum reads it again. A run that started
+	//     before the one the file knows and ended after that vacuum is missed;
+	//     nothing is ever counted twice.
+	//   - `imported`, another shell's history (#251): all the runs it knows, on
+	//     every import again, so the larger of the two counts and not their sum.
+	//
+	// "Not found" (127) is not a run (#461). Counts saturate.
+	enum class source : std::uint8_t { blob, fresh, imported };
+
+	void add(const record& one, source from) {
 		// fish skips empty items, and so does the schema - `cmd` is
 		// `(required)`, so a record without one could not be written back.
 		if (one.cmd.empty())
@@ -157,8 +182,10 @@ public:
 		const std::string_view key = as_text(one.cmd);
 		std::uint32_t& slot = slot_for(key);
 		if (slot == 0) {
-			_entries.push_back(entry{one, ++_seq, imported});
+			_entries.push_back(entry{one, ++_seq, from == source::imported});
 			slot = static_cast<std::uint32_t>(_entries.size());
+			_entries.back().what.runs = 0;
+			count(_entries.back(), one, from);
 			if (_entries.size() * 2 > _slots.size())
 				rehash();
 			return;
@@ -170,15 +197,21 @@ public:
 		// a newer source is one the user is still using, whatever clock skew
 		// says about its `when`.
 		stored.seq = ++_seq;
-		if (one.when < stored.what.when)
+		count(stored, one, from);
+		// An imported run of the same second is the same run, or as good: lesh's
+		// record stays.
+		if (one.when < stored.what.when
+		    || (from == source::imported && one.when == stored.what.when))
 			return;
 		// THE WHOLE RECORD AND NOT JUST THE TIMESTAMP, which is where this
 		// departs from fish ("What to do about paths here? Let's just ignore
 		// them"). Keeping the max `when` beside an older run's cwd and exit
 		// code would produce a record that never happened; every field belongs
 		// to one run of the command, and the newest run is the one to keep.
+		const std::uint32_t runs = stored.what.runs;
 		stored.what = one;
-		stored.imported = imported;
+		stored.what.runs = runs;
+		stored.imported = from == source::imported;
 	}
 
 	// The survivors, newest first, with the cap applied. `imported_kept` is how
@@ -219,6 +252,10 @@ public:
 		out.reserve(_entries.size());
 		for (const entry& one : _entries) {
 			out.push_back(one.what);
+			// An item whose frame should have been in the log, and was not, says
+			// zero; it did run.
+			const std::uint32_t runs = std::max(one.what.runs, one.imported_runs);
+			out.back().runs = runs == 0 && one.what.exit_code != k_not_found ? 1 : runs;
 			imported_kept += one.imported ? 1 : 0;
 		}
 		return out;
@@ -226,11 +263,33 @@ public:
 
 private:
 	struct entry {
+		// The newest run, whole; its `runs` are what `count` adds up.
 		record what;
 		std::uint64_t seq = 0;
 		// `what` came from `vacuum_request::imported`.
 		bool imported = false;
+		// The old file has this command, up to `counted_to`.
+		bool in_blob = false;
+		std::uint32_t imported_runs = 0;
+		std::uint64_t counted_to = 0;
 	};
+
+	static void count(entry& into, const record& one, source from) noexcept {
+		switch (from) {
+		case source::blob:
+			into.in_blob = true;
+			into.counted_to = std::max(into.counted_to, one.when);
+			break;
+		case source::fresh:
+			if (one.exit_code == k_not_found || (into.in_blob && one.when <= into.counted_to))
+				return;
+			break;
+		case source::imported:
+			into.imported_runs = std::max(into.imported_runs, one.runs);
+			return;
+		}
+		into.what.runs += std::min(one.runs, UINT32_MAX - into.what.runs);
+	}
 
 	// THE INDEX: open addressing over the entries, each slot an entry's index
 	// plus one (zero is empty), linear probing at no more than half load. The
@@ -388,6 +447,11 @@ private:
 
 } // namespace
 
+bool file_holds(std::string_view path, std::span<const std::byte> bytes) {
+	const tl::vector<std::byte> now = read_whole_path(path);
+	return std::equal(now.begin(), now.end(), bytes.begin(), bytes.end());
+}
+
 // ---------------------------------------------------------------------------
 // The vacuum
 // ---------------------------------------------------------------------------
@@ -422,11 +486,11 @@ vacuum_result vacuum(const vacuum_request& request) {
 	// been merged. Read once, and the two sides describe the same bytes.
 	//
 	// A sibling appending AFTER this read is still a live race, and `history`
-	// closes it on the other side: it truncates only if the log is still
-	// exactly this long, and otherwise leaves it alone and lets the next vacuum
-	// collapse the duplicates.
-	const tl::vector<std::byte> log_bytes = read_whole_path(request.log_path);
-	out.log_bytes_merged = log_bytes.size();
+	// closes it on the other side: it truncates only if the log still holds
+	// exactly these bytes, and otherwise leaves it alone and lets the next
+	// vacuum collapse the duplicates.
+	out.log_merged = read_whole_path(request.log_path);
+	const tl::vector<std::byte>& log_bytes = out.log_merged;
 
 	bool done = false;
 	for (int attempt = 0; attempt < request.max_tries && !done; ++attempt) {
@@ -453,9 +517,21 @@ vacuum_result vacuum(const vacuum_request& request) {
 		// don't trust our old file contents"). The stronger reason is the
 		// protocol: `before` is this descriptor's identity, so the bytes merged
 		// below have to be this descriptor's bytes or step 3 guards nothing.
-		const tl::vector<std::byte> old_bytes = read_all(target_before);
+		//
+		// NOT READABLE IS NOT EMPTY. The rename below needs no permission on the
+		// file, only on the directory, so a `history.data` this user cannot open -
+		// root's, after a `sudo -E`; or no descriptor left - would be replaced by
+		// one without its commands. Nothing is written then, and the log keeps
+		// this session's.
+		tl::vector<std::byte> old_bytes;
+		const bool readable = read_all(target_before, old_bytes);
+		const int read_error = errno;
 		if (target_before >= 0)
 			::close(target_before);
+		if (!readable) {
+			out.error = read_error;
+			break;
+		}
 
 		// THE OLD BLOB IS NEWEST-FIRST AND `merge_set` WANTS OLDEST FIRST, so
 		// it is collected and then walked backwards. Feeding it in file order
@@ -493,21 +569,23 @@ vacuum_result vacuum(const vacuum_request& request) {
 		// this a merge by position rather than a sort, which is the point: it
 		// never reorders lesh's history, only places the import inside it.
 		std::size_t next_import = 0;
-		const auto add_lesh = [&](const record& one) {
+		using source = merge_set::source;
+		const auto add_lesh = [&](const record& one, source from) {
 			while (next_import < request.imported.size()
 			       && request.imported[next_import].when <= one.when)
-				merged.add(request.imported[next_import++], true);
-			merged.add(one);
+				merged.add(request.imported[next_import++], source::imported);
+			merged.add(one, from);
 		};
 		for (std::size_t at = old_records.size(); at-- > 0;)
-			add_lesh(old_records[at]);
+			add_lesh(old_records[at], source::blob);
 		out.foreign_frames.clear();
-		(void)for_each(std::span<const std::byte>{log_bytes.data(), log_bytes.size()}, add_lesh,
+		(void)for_each(std::span<const std::byte>{log_bytes.data(), log_bytes.size()},
+		               [&](const record& one) { add_lesh(one, source::fresh); },
 		               &out.foreign_frames);
 		for (const record& one : request.session)
-			add_lesh(one);
+			add_lesh(one, source::fresh);
 		while (next_import < request.imported.size())
-			merged.add(request.imported[next_import++], true);
+			merged.add(request.imported[next_import++], source::imported);
 
 		const tl::vector<record> keeping =
 			merged.finish(request.cap, out.evicted, out.imported_kept);
@@ -539,9 +617,12 @@ vacuum_result vacuum(const vacuum_request& request) {
 			out.error = EWOULDBLOCK;
 			break;
 		}
-		const file_id_t after = target_after.fd() >= 0
-			                            ? file_id_of_path(request.data_path)
-			                            : k_invalid_file_id;
+		const file_id_t after = file_id_of_path(request.data_path);
+		if (target_after.fd() < 0 && after != k_invalid_file_id) {
+			// There, and not openable now: not a file to rename over.
+			out.error = EACCES;
+			break;
+		}
 
 		// fish's condition, and the second half of it matters: a target that is
 		// GONE is not a target somebody is defending. Nothing there is nothing

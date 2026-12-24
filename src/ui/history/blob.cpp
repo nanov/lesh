@@ -155,7 +155,8 @@ std::span<const std::byte> blob_writer::build(std::span<const record> newest_fir
 				reinterpret_cast<const std::uint8_t*>(one.cwd.data()), one.cwd.size());
 
 		offsets.push_back(fb::CreateRecord(builder, cmd, one.when, cwd,
-		                                   one.exit_code, one.session_id, one.duration_ms));
+		                                   one.exit_code, one.session_id, one.duration_ms,
+		                                   one.runs));
 	}
 
 	const auto vector = builder.CreateVector(offsets.data(), offsets.size());
@@ -211,7 +212,7 @@ std::span<const std::byte> record_writer::build(const record& one) {
 	// per append. `record_reader` therefore verifies with a null identifier, and
 	// the ROOT TYPE is what keeps the two buffers from being confused.
 	builder.Finish(fb::CreateRecord(builder, cmd, one.when, cwd, one.exit_code,
-	                                one.session_id, one.duration_ms));
+	                                one.session_id, one.duration_ms, one.runs));
 	return bytes();
 }
 
@@ -296,6 +297,7 @@ bool record_reader::read(std::span<const std::byte> payload, record& out) {
 		.when = one->when(),
 		.cwd = rebased(one->cwd()),
 		.exit_code = one->exit_code(),
+		.runs = one->runs(),
 		.session_id = one->session_id(),
 		.duration_ms = one->duration_ms(),
 	};
@@ -348,6 +350,7 @@ blob_status read_records(std::span<const std::byte> bytes,
 			.when = one->when(),
 			.cwd = bytes_of(one->cwd()),
 			.exit_code = one->exit_code(),
+			.runs = one->runs(),
 			.session_id = one->session_id(),
 			.duration_ms = one->duration_ms(),
 		};
@@ -572,6 +575,7 @@ record mapped_blob::record_at(std::size_t index) const noexcept {
 		.when = one->when(),
 		.cwd = bytes_of(one->cwd()),
 		.exit_code = one->exit_code(),
+		.runs = one->runs(),
 		.session_id = one->session_id(),
 		.duration_ms = one->duration_ms(),
 	};

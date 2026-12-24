@@ -32,7 +32,8 @@ struct Record FLATBUFFERS_FINAL_CLASS : private ::flatbuffers::Table {
     VT_CWD = 8,
     VT_EXIT_CODE = 10,
     VT_SESSION_ID = 12,
-    VT_DURATION_MS = 14
+    VT_DURATION_MS = 14,
+    VT_RUNS = 16
   };
   const ::flatbuffers::Vector<uint8_t> *cmd() const {
     return GetPointer<const ::flatbuffers::Vector<uint8_t> *>(VT_CMD);
@@ -52,6 +53,9 @@ struct Record FLATBUFFERS_FINAL_CLASS : private ::flatbuffers::Table {
   int64_t duration_ms() const {
     return GetField<int64_t>(VT_DURATION_MS, -1LL);
   }
+  uint32_t runs() const {
+    return GetField<uint32_t>(VT_RUNS, 1);
+  }
   template <bool B = false>
   bool Verify(::flatbuffers::VerifierTemplate<B> &verifier) const {
     return VerifyTableStart(verifier) &&
@@ -63,6 +67,7 @@ struct Record FLATBUFFERS_FINAL_CLASS : private ::flatbuffers::Table {
            VerifyField<int32_t>(verifier, VT_EXIT_CODE, 4) &&
            VerifyField<uint64_t>(verifier, VT_SESSION_ID, 8) &&
            VerifyField<int64_t>(verifier, VT_DURATION_MS, 8) &&
+           VerifyField<uint32_t>(verifier, VT_RUNS, 4) &&
            verifier.EndTable();
   }
 };
@@ -89,6 +94,9 @@ struct RecordBuilder {
   void add_duration_ms(int64_t duration_ms) {
     fbb_.AddElement<int64_t>(Record::VT_DURATION_MS, duration_ms, -1LL);
   }
+  void add_runs(uint32_t runs) {
+    fbb_.AddElement<uint32_t>(Record::VT_RUNS, runs, 1);
+  }
   explicit RecordBuilder(::flatbuffers::FlatBufferBuilder &_fbb)
         : fbb_(_fbb) {
     start_ = fbb_.StartTable();
@@ -108,11 +116,13 @@ inline ::flatbuffers::Offset<Record> CreateRecord(
     ::flatbuffers::Offset<::flatbuffers::Vector<uint8_t>> cwd = 0,
     int32_t exit_code = 0,
     uint64_t session_id = 0,
-    int64_t duration_ms = -1LL) {
+    int64_t duration_ms = -1LL,
+    uint32_t runs = 1) {
   RecordBuilder builder_(_fbb);
   builder_.add_duration_ms(duration_ms);
   builder_.add_session_id(session_id);
   builder_.add_when(when);
+  builder_.add_runs(runs);
   builder_.add_exit_code(exit_code);
   builder_.add_cwd(cwd);
   builder_.add_cmd(cmd);
@@ -126,7 +136,8 @@ inline ::flatbuffers::Offset<Record> CreateRecordDirect(
     const std::vector<uint8_t> *cwd = nullptr,
     int32_t exit_code = 0,
     uint64_t session_id = 0,
-    int64_t duration_ms = -1LL) {
+    int64_t duration_ms = -1LL,
+    uint32_t runs = 1) {
   auto cmd__ = cmd ? _fbb.CreateVector<uint8_t>(*cmd) : 0;
   auto cwd__ = cwd ? _fbb.CreateVector<uint8_t>(*cwd) : 0;
   return lesh::ui::history::fb::CreateRecord(
@@ -136,7 +147,8 @@ inline ::flatbuffers::Offset<Record> CreateRecordDirect(
       cwd__,
       exit_code,
       session_id,
-      duration_ms);
+      duration_ms,
+      runs);
 }
 
 struct HistoryFile FLATBUFFERS_FINAL_CLASS : private ::flatbuffers::Table {

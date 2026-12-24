@@ -112,6 +112,8 @@ public:
 		std::uint64_t when = 0;
 		std::int32_t exit_code = 0;
 		std::int64_t duration_ms = -1;
+		// The runs it stands for (#473); only `open_uses` answers more than one.
+		std::uint32_t runs = 1;
 	};
 
 	// THE DEFAULT KNOWS ONLY THE TEXT: no directory, nobody's own - which is

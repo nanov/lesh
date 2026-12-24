@@ -183,6 +183,11 @@ bool editor_host::classify_command_at_once(std::string_view name, std::uint32_t&
 	return false;
 }
 
+void editor_host::word_begins(std::string_view line, std::size_t cursor) {
+	if (_completion != nullptr)
+		_completion->word_begins(line, cursor);
+}
+
 bool editor_host::carry_out(const leshper::want_completion& what,
                             leshper::completion_candidates& answer) {
 	if (_completion == nullptr)
@@ -202,6 +207,7 @@ bool editor_host::carry_out(const leshper::want_completion& what,
 	query.follows = what.follows;
 	query.held = what.held;
 	query.open = what.open;
+	query.waits = what.waits;
 	_completion->complete(query, _answer);
 	answer.serial = ++_answer_serial;
 	if (what.follows) {
@@ -212,6 +218,7 @@ bool editor_host::carry_out(const leshper::want_completion& what,
 		_refiltered.spans.reserve(_answer.candidates.size() + 2 * _answer.spans.size());
 	}
 
+	answer.waiting = _answer.waiting;
 	answer.computed_against = what.computed_against;
 	answer.items = _answer.candidates.empty() ? nullptr : _answer.candidates.data();
 	answer.count = _answer.candidates.size();

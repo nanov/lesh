@@ -17,12 +17,14 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -696,9 +698,9 @@ TEST(UiHistoryVacuumRace, ASiblingThatRenamesBetweenStepsOneAndThreeCostsARetry)
 
 TEST(UiHistoryVacuumRace, AnAppendThatLandsDuringTheRewriteIsNotTruncatedAway) {
 	// The one hole ADR-0010's step 5 leaves open, and the reason
-	// `vacuum_result::log_bytes_merged` exists. A sibling shell appends a frame
+	// `vacuum_result::log_merged` exists. A sibling shell appends a frame
 	// after the vacuum has read the log; truncating the log afterwards would
-	// delete a resolved command that never reached the blob. The length check
+	// delete a resolved command that never reached the blob. The comparison
 	// turns that into the outcome everything else on this path has - the log is
 	// left alone, and the duplicate is the next vacuum's problem.
 	const lesh::testing::temp_path scratch;
@@ -737,6 +739,50 @@ TEST(UiHistoryVacuumRace, AnAppendThatLandsDuringTheRewriteIsNotTruncatedAway) {
 	EXPECT_NE(std::find(seen_now.begin(), seen_now.end(), "ours"), seen_now.end());
 	EXPECT_NE(std::find(seen_now.begin(), seen_now.end(), "a sibling's command"),
 	          seen_now.end());
+}
+
+TEST(UiHistoryVacuumRace, ALogOfTheSameLengthWithOtherFramesIsNotTruncated) {
+	// A sibling's whole vacuum fits between this one's read of the log and its
+	// truncation: the sibling empties the log, and what is appended after that can
+	// be exactly as long as what was merged. The length alone cannot tell.
+	const lesh::testing::temp_path scratch;
+	const std::string log = scratch.file("history.new.log");
+	store storage;
+	ASSERT_TRUE(storage.open(scratch.dir()).log_writable);
+	const auto frame = [](std::string_view cmd) {
+		return record{.cmd = as_bytes(cmd), .when = 100, .session_id = 7};
+	};
+	append_frame(log, frame("aaaa"));
+	const auto hook = [&](vacuum_step step) {
+		if (step != vacuum_step::temp_built)
+			return;
+		ASSERT_EQ(::truncate(log.c_str(), 0), 0);
+		append_frame(log, frame("bbbb"));
+	};
+	storage.set_vacuum_hook(hook);
+	ASSERT_EQ(storage.vacuum_now().status, vacuum_status::renamed);
+	storage.set_vacuum_hook(nullptr);
+	EXPECT_EQ(log_commands(log), (std::vector<std::string>{"bbbb"}));
+}
+
+TEST(UiHistoryVacuumRace, AHistoryThatCannotBeReadIsNotReplaced) {
+	// `sudo -E` leaves a root-owned 0600 `history.data` that this user cannot open
+	// and, owning the directory, can rename over. Not readable is not empty.
+	if (::geteuid() == 0)
+		GTEST_SKIP() << "root reads every file";
+	const lesh::testing::temp_path scratch;
+	const std::string data = scratch.file("history.data");
+	const record older[] = {record{.cmd = as_bytes("years of work"), .when = 1}};
+	write_blob(data, older);
+	ASSERT_EQ(::chmod(data.c_str(), 0), 0);
+	store storage;
+	ASSERT_TRUE(storage.open(scratch.dir()).log_writable);
+	run_command(storage, "newer");
+	EXPECT_EQ(storage.vacuum_now().status, vacuum_status::gave_up);
+	ASSERT_EQ(::chmod(data.c_str(), 0600), 0);
+	EXPECT_EQ(blob_commands(data), (std::vector<std::string>{"years of work"}));
+	EXPECT_EQ(log_commands(scratch.file("history.new.log")), (std::vector<std::string>{"newer"}));
+	EXPECT_TRUE(temp_files(scratch.dir()).empty());
 }
 
 // ===========================================================================
@@ -941,6 +987,107 @@ TEST(UiHistoryVacuumCrash, NoResolvedCommandIsLostAtAnyStep) {
 			<< " left duplicates in the file";
 		EXPECT_EQ(settled.size(), 4u);
 	}
+}
+
+// ===========================================================================
+// The runs (#473): each one counted, none twice
+// ===========================================================================
+
+namespace {
+
+// The clock of these tests, a second per command.
+class UiHistoryRuns : public ::testing::Test {
+protected:
+	void TearDown() override { test_hooks::clear_now_override(); }
+
+	void open(store& in) {
+		in.set_automatic_vacuum(false);
+		ASSERT_TRUE(in.open(scratch.dir()).log_writable);
+	}
+	void run(store& in, std::string_view cmd, std::int32_t exit_code = 0) {
+		test_hooks::set_now_override(++_now);
+		run_command(in, cmd, "/tmp", exit_code);
+	}
+	std::map<std::string, std::uint32_t> runs() {
+		std::map<std::string, std::uint32_t> out;
+		EXPECT_EQ(read_records(read_file(data), [&](const record& one) {
+			out[as_text(one.cmd)] = one.runs;
+		}), blob_status::ok);
+		return out;
+	}
+	using counts = std::map<std::string, std::uint32_t>;
+
+	const lesh::testing::temp_path scratch;
+	const std::string data = scratch.file("history.data");
+	const std::string log = scratch.file("history.new.log");
+	std::uint64_t _now = 1000;
+};
+
+} // namespace
+
+TEST_F(UiHistoryRuns, AVacuumAddsUpTheFileTheLogAndTheSession) {
+	const record older[] = {record{.cmd = as_bytes("make"), .when = 2, .runs = 40},
+	                        record{.cmd = as_bytes("full"), .when = 1, .runs = UINT32_MAX - 1}};
+	write_blob(data, older);
+	store mine;
+	store other;
+	open(mine);
+	open(other);
+	run(mine, "make");
+	run(mine, "make");
+	run(other, "make");
+	run(mine, "ls");
+	run(mine, "make", 2);
+	run(mine, "gti", 127);
+	for (int i = 0; i < 3; ++i)
+		run(other, "full");
+	ASSERT_EQ(mine.vacuum_now().status, vacuum_status::renamed);
+	EXPECT_EQ(runs(), (counts{{"make", 44}, {"ls", 1}, {"gti", 0}, {"full", UINT32_MAX}}));
+	run(mine, "gti");
+	run(other, "ls");
+	ASSERT_EQ(other.vacuum_now().status, vacuum_status::renamed);
+	EXPECT_EQ(runs(), (counts{{"make", 44}, {"ls", 2}, {"gti", 1}, {"full", UINT32_MAX}}));
+}
+
+TEST_F(UiHistoryRuns, ALogReadAgainAfterACrashAddsNothing) {
+	for (const vacuum_step step : k_all_steps) {
+		const lesh::testing::temp_path place;
+		seed(place);
+		append_frame(place.file("history.new.log"), record{.cmd = as_bytes("logged"), .when = 301});
+		crash_at(place.dir(), step);
+		if (::testing::Test::HasFatalFailure())
+			return;
+		store reopened;
+		(void)reopened.open(place.dir());
+		ASSERT_EQ(reopened.vacuum_now().status, vacuum_status::renamed);
+		counts found;
+		(void)read_records(read_file(place.file("history.data")), [&](const record& one) {
+			found[as_text(one.cmd)] = one.runs;
+		});
+		EXPECT_EQ(found, (counts{{"blob-newer", 1}, {"blob-older", 1}, {"logged", 2}, {"session", 1}}))
+			<< "after step " << static_cast<int>(step);
+	}
+}
+
+TEST_F(UiHistoryRuns, ARunTheLogCouldNotTakeIsCountedOnce) {
+	store mine;
+	open(mine);
+	// Another shell holds the log for the length of two commands.
+	const int held = ::open(log.c_str(), O_RDONLY | O_CLOEXEC);
+	ASSERT_EQ(::flock(held, LOCK_EX), 0);
+	run(mine, "make");
+	run(mine, "make");
+	ASSERT_TRUE(log_commands(log).empty());
+	// This vacuum counts them from memory, and the frame that follows stands for
+	// the third alone.
+	ASSERT_EQ(mine.vacuum_now().status, vacuum_status::renamed);
+	EXPECT_EQ(runs(), (counts{{"make", 2}}));
+	run(mine, "make");
+	::close(held);
+	ASSERT_TRUE(mine.save());
+	ASSERT_EQ(log_commands(log).size(), 1u);
+	ASSERT_EQ(mine.vacuum_now().status, vacuum_status::renamed);
+	EXPECT_EQ(runs(), (counts{{"make", 3}}));
 }
 
 // ===========================================================================
