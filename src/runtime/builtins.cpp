@@ -4988,6 +4988,13 @@ bool extension_is_reader(const shell_state& state, std::string_view name) noexce
 	return one != nullptr && one->reader && one->abi_fn == nullptr;
 }
 
+bool extension_declines(const shell_state& state, char** argv,
+                        std::span<const std::string_view> assignments, bool standard_path) {
+	const extension_builtin* const one = find_extension(state, argv[0]);
+	return one != nullptr && one->declines != nullptr &&
+	       (standard_path || one->declines(state, argv, assignments));
+}
+
 builtin_kind classify_builtin(const shell_state& state, std::string_view name) noexcept {
 	// The CORE first, always: `set_extension_builtins` has already refused any
 	// name that could reach this line twice, so the order is a statement rather

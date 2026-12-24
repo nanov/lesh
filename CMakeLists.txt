@@ -914,6 +914,7 @@ add_library(lesh_leshnici STATIC
 	src/leshnici/coreutils/byte_stream.h
 	src/leshnici/coreutils/cat.cpp
 	src/leshnici/coreutils/filevercmp.h
+	src/leshnici/coreutils/grep/grep.cpp
 	src/leshnici/coreutils/grep/regex.cpp
 	src/leshnici/coreutils/grep/regex.h
 	src/leshnici/coreutils/grep/ugrep_search.h
@@ -1059,6 +1060,7 @@ add_executable(lesh_tests
 	tests/unit/leshper_row_template_tests.cpp
 	tests/unit/leshnici_builtins_tests.cpp
 	tests/unit/leshnici_git_tests.cpp
+	tests/unit/leshnici_grep_tests.cpp
 	tests/unit/leshnici_git_cache_tests.cpp
 	tests/unit/leshtl_tests.cpp
 	tests/unit/lazy_libsystem_tests.cpp

@@ -1056,7 +1056,24 @@ struct extension_builtin {
 	// `lesh_builtin_set_help`); null for none.
 	lesh_builtin_help_fn abi_help = nullptr;
 	void* help_userdata = nullptr;
+	// WHETHER THIS CALL IS THE EXTERNAL'S (#436): grep answers here only what it
+	// answers as the grep in PATH does, and the rest is that binary's. True, and
+	// the command is what it would be without the row: found in PATH, spawned,
+	// with a job of its own. Asked once the words are expanded and before
+	// anything is redirected or read, wherever a command is classified by its
+	// words, so it must depend on nothing but the shell's state and them, and
+	// change nothing. `assignments` are the command's `NAME=value` words as
+	// written, not expanded. A question about a NAME - `type`, `command -v` - has
+	// no words to ask with and is answered by the row.
+	bool (*declines)(const shell_state&, char** argv,
+	                 std::span<const std::string_view> assignments) = nullptr;
 };
+
+// The row's answer for one call; false for a name with no such row.
+// `standard_path`: `command -p`, which names a binary PATH may not lead to.
+[[nodiscard]] bool extension_declines(const shell_state& state, char** argv,
+                                      std::span<const std::string_view> assignments,
+                                      bool standard_path = false);
 
 // Whether `name` is a visible extension builtin whose row says `reader`.
 [[nodiscard]] bool extension_is_reader(const shell_state& state, std::string_view name) noexcept;

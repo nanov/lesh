@@ -2,8 +2,8 @@
 
 // LESHNICI'S COREUTILS BUILTINS (#165).
 //
-// `ls`, `cat`, `head` and `tail`: the four functions the shipped extension
-// set's builtin table wires together. `leshnici.h` is the visible list and
+// `ls`, `cat`, `head`, `tail` and `grep` (#436): the functions the shipped
+// extension set's builtin table wires together. `leshnici.h` is the visible list and
 // `install_builtins` the one verb that installs them - `src/main.cpp` includes
 // that header, not this one - so nothing outside `coreutils/` needs to know
 // that `ls` runs in-process, and nothing below leshnici can find out.
@@ -23,7 +23,7 @@
 // the POSIX command search a script sees is the one it saw before this file
 // existed.
 //
-// THE FOUR ARE `ls`, `cat`, `head` AND `tail`, and each has outgrown #165's
+// OF THE FIRST FOUR, `ls`, `cat`, `head` AND `tail`, each has outgrown #165's
 // deliberately small first shape. `ls` is POSIX XCU whole (#180) - the option
 // set is written out on its declaration below. `head` and `tail` are XCU's `-c`
 // and `-n`, the counts `tail` may spell `+N` (#177). `cat` is coreutils' whole
@@ -39,6 +39,8 @@
 #include "leshtl/small_string.h"
 #include "runtime/shell_state.h"
 
+#include <span>
+#include <string_view>
 
 namespace lesh::leshnici::coreutils {
 
@@ -103,5 +105,16 @@ void usage_head(const args::sink& out);
                                                    char** argv);
 // `help tail`: `args::write_usage` over the table above, beside it in tail.cpp.
 void usage_tail(const args::sink& out);
+
+// `grep [-EFGacHhiLlnoqsvwx] [-A num] [-B num] [-C num] [-m num] [-e pattern]
+// [-f file] [pattern] [file...]` (#436): the grep PATH leads to, macOS's or GNU
+// 3.12, answered in the shell where the answer is the same. Everything else is
+// `grep_declines`' to send to that binary. The matcher is `grep/regex.h`.
+[[nodiscard]] runtime::builtin_result builtin_grep(runtime::shell_state& state,
+                                                   const runtime::builtin_context& ctx,
+                                                   char** argv);
+void usage_grep(const args::sink& out);
+[[nodiscard]] bool grep_declines(const runtime::shell_state& state, char** argv,
+                                 std::span<const std::string_view> assignments);
 
 } // namespace lesh::leshnici::coreutils

@@ -9071,7 +9071,11 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 	// The registry's answer for this name, ONCE (#326): the search below asks
 	// whether it is special, whether it is a builtin at all, which executor
 	// builtin it is, whether it writes and which handler runs it.
-	const builtin_lookup builtin = find_builtin(_state, argv[0]);
+	builtin_lookup builtin = find_builtin(_state, argv[0]);
+	if (builtin.extension &&
+	    extension_declines(_state, argv.data(), {assignments.data(), assignments.size()},
+	                       cmd.standard_path)) [[unlikely]]
+		builtin = {};  // the external's to answer (#436)
 
 	// `set -x` traces the command once, HERE - before the search order decides
 	// whether this is a function, a builtin or a PATH lookup, so every one of them
@@ -9478,7 +9482,11 @@ int tree_walking_executor::run_pipeline_stage(const tree& t, node_index stage) {
 	// A `command` prefix takes the FUNCTION table out of the question, so a stage
 	// written `command f` where f is only a function is an external command that
 	// will not be found - which is what dash reports for it.
-	const builtin_lookup builtin = find_builtin(_state, argv[0]);
+	builtin_lookup builtin = find_builtin(_state, argv[0]);
+	if (builtin.extension &&
+	    extension_declines(_state, argv.data(), {assignments.data(), assignments.size()},
+	                       cmd.standard_path)) [[unlikely]]
+		builtin = {};
 	// Looked up ONCE and carried to the call, as run_simple_command does.
 	const shell_state::function_definition* const function =
 		cmd.present ? nullptr : _state.lookup_function(argv[0]);
@@ -9777,18 +9785,22 @@ int tree_walking_executor::run_pipeline_without_fork(const tree& t, node_index n
 		bool pure = false;
 		bool streamed = false;
 		if (classify_builtin(_state, name) != builtin_kind::none) {
+			const bool bare = !redirected && assign_end == assign_at;
+			// Asked after the #291 list, whose builtins have no such question.
+			const auto declined = [&] {
+				return extension_declines(_state, &words[at],
+				                          {assigns.data() + assign_at, assign_end - assign_at});
+			};
 			// A READER at the front (#433): `cat f | wc -l`. No prefix and no
 			// redirection, as a pure stage.
-			if (i == 0 && count > 1 && !redirected && assign_end == assign_at &&
-			    extension_is_reader(_state, name)) {
-				streamed = true;
-			} else {
-				// The #291 list, with no prefix and no redirection.
-				if (redirected || assign_end != assign_at || !builtin_fits_capture(&words[at]))
-					return kLaneRefused;
+			if (i == 0 && count > 1 && bare && extension_is_reader(_state, name))
+				streamed = !declined();
+			else if (bare && builtin_fits_capture(&words[at]))
 				pure = true;
-			}
-		} else {
+			else if (!declined())
+				return kLaneRefused;
+		}
+		if (!pure && !streamed) {
 			for (uint32_t a = assign_at; a < assign_end; ++a) {
 				const size_t eq = assigns[a].find('=');
 				if (eq == std::string_view::npos || _state.is_readonly(assigns[a].substr(0, eq)))
@@ -10882,12 +10894,14 @@ bool tree_walking_executor::capture_without_fork(const tree& inner, tl::arena_ar
 	// it, with no prefix and no redirection, runs right here; every other one -
 	// `command`, `cd`, `exec` among them - is the subshell's.
 	if (classify_builtin(_state, name) != builtin_kind::none) {
-		if (redirected || !assignments.empty() || !builtin_fits_capture(argv.data()))
+		if (!redirected && assignments.empty() && builtin_fits_capture(argv.data())) {
+			const origin_guard origin{_state};
+			_state.set_command_origin(inner, inner.span_of(self).offset);
+			capture_in_process(argv.data(), out);
+			return true;
+		}
+		if (!extension_declines(_state, argv.data(), {assignments.data(), assignments.size()}))
 			return false;
-		const origin_guard origin{_state};
-		_state.set_command_origin(inner, inner.span_of(self).offset);
-		capture_in_process(argv.data(), out);
-		return true;
 	}
 	// A readonly prefix is an assignment error, which the subshell reports.
 	for (const auto& a : assignments) {
