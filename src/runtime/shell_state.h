@@ -217,6 +217,7 @@ public:
 		return static_cast<uint8_t>(
 			(_options.on(zsh_opt::opt::octalzeroes) ? arith_octal_zeroes : 0) |
 			(_options.on(zsh_opt::opt::cprecedences) ? arith_c_precedences : 0) |
+			(_options.on(zsh_opt::opt::basharrays) ? arith_bash : 0) |
 			(_options.on(zsh_opt::opt::zsharithmetic) ? arith_zsh | _recorded_mode : 0));
 	}
 	bool set(std::string_view name, int64_t value) override;
@@ -789,6 +790,7 @@ public:
 	[[nodiscard]] bool is_local(std::string_view name) const noexcept {
 		return binding_level(name) != 0;
 	}
+
 
 	// --- tied parameters (#367) -------------------------------------------------
 	//

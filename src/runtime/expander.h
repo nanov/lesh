@@ -481,6 +481,8 @@ public:
 		return _zsh_error || (_fatal_error && _options.on(zsh_opt::opt::basharrays));
 	}
 	[[nodiscard]] bool zsh_exit() const noexcept { return _zsh_exit; }
+	// The failure was arithmetic's, which bash's `set -e` does not end a script for.
+	[[nodiscard]] bool arithmetic_error() const noexcept { return _arithmetic_error; }
 
 	// build_argv's mode (#326): every field expand_word hands out is then a
 	// NUL-terminated copy in this expander's blocks - a literal word included,
@@ -725,6 +727,7 @@ private:
 	// The zsh error was `${x?}`'s, which exits a script rather than abort to
 	// the nearest `eval`.
 	bool _zsh_exit = false;
+	bool _arithmetic_error = false;
 	// Patterns walked and patterns that matched, for cshnullglob.
 	uint32_t _patterns = 0;
 	uint32_t _patterns_matched = 0;

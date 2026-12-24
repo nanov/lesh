@@ -577,6 +577,11 @@ private:
 	};
 
 	[[nodiscard]] bool zsh() const noexcept { return (_mode & arith_zsh) != 0; }
+	[[nodiscard]] bool bash() const noexcept { return (_mode & arith_bash) != 0; }
+	// Whether a variable's text is an expression of its own.
+	[[nodiscard]] bool reads_values() const noexcept {
+		return (_mode & (arith_zsh | arith_bash)) != 0;
+	}
 
 	// The whole text, its trailing bytes refused.
 	V parse_whole() noexcept {
@@ -659,7 +664,7 @@ private:
 	// A value the integer pass cannot hold: a float, or text zsh's reading
 	// evaluates. POSIX's reading is 0.
 	[[gnu::noinline]] V not_an_integer() noexcept {
-		if (zsh())
+		if (reads_values())
 			need_wide();
 		return {};
 	}
@@ -697,10 +702,11 @@ private:
 
 	// A VALUE THAT IS NOT A NUMBER, read the way zsh reads it: as an
 	// expression of its own, so `x=1+2` reads as 3, `x=3.5` as a float and
-	// `x=y` as whatever y holds. POSIX's reading, and lesh's bash preset's, is 0.
+	// `x=y` as whatever y holds. bash reads it so too, without the floats.
+	// POSIX's reading is 0.
 	[[gnu::noinline]] V evaluate_value(std::string_view name,
 	                                             std::string_view expression) noexcept {
-		if (!zsh())
+		if (!reads_values())
 			return {};
 		// zsh's is 256. Half of it leaves a fiber's 512 KB stack room to spare.
 		static constexpr int kMaxRecursion = 128;
@@ -805,6 +811,14 @@ private:
 			fail_illegal(c);
 	}
 
+	// bash reads one token past a value before it assigns it, so `a=1 # x` leaves
+	// `a` alone.
+	[[gnu::noinline]] void check_after_value() noexcept {
+		skip_blanks();
+		if (!_failed && _p != _end && std::strchr(",):]", *_p) == nullptr)
+			trailing_failure();
+	}
+
 	// Dividing by zero is an evaluation error, not a syntax one, so an operand
 	// that is only being parsed does not commit it: `$((0 && 1/0))` is 0 in dash
 	// and in zsh. bash reports the error there; dash is the POSIX oracle. True
@@ -900,6 +914,10 @@ private:
 					break;
 			}
 			lv.key = {start, static_cast<size_t>(_p - start)};
+			// Quotes a variable's text still has: `x="m['a b']"; $((x))`.
+			if (bash() && lv.key.size() > 1 && (lv.key[0] == '\'' || lv.key[0] == '"') &&
+			    lv.key.back() == lv.key[0])
+				lv.key = lv.key.substr(1, lv.key.size() - 2);
 			lv.indexed = true;
 			if (_p != _end) {
 				++_p;
@@ -955,6 +973,8 @@ private:
 		if (op.length != 0 && (!is_logical(op.kind) || zsh())) {
 			_p = op_at + op.length;
 			V rhs = parse_assignment();
+			if (bash()) [[unlikely]]
+				check_after_value();
 			if (op.kind == binary_op::none && !op.power) {
 				store_variable(name, rhs);
 				return rhs;
@@ -995,6 +1015,8 @@ private:
 		if (op.length != 0 && (!is_logical(op.kind) || zsh())) {
 			_p = op_at + op.length;
 			V rhs = parse_assignment();
+			if (bash()) [[unlikely]]
+				check_after_value();
 			if (op.kind == binary_op::none && !op.power) {
 				store(lv, rhs);
 				return rhs;
@@ -1495,6 +1517,8 @@ private:
 	[[gnu::noinline]] V any_number() noexcept {
 		if (zsh())
 			return zsh_number();
+		if (bash())
+			return bash_number();
 		// C bases, as POSIX requires: 0x hex, leading 0 octal, otherwise decimal.
 		// Without octalzeroes a leading 0 is decimal, as in zsh (#339).
 		uint64_t base = 10;
@@ -1524,6 +1548,37 @@ private:
 		if (base == 10 && peek() == '#') [[unlikely]]
 			return based(run.value, false);
 		return V{static_cast<int64_t>(run.value)};
+	}
+
+	// A constant as bash reads one: `0x`, a leading 0 for octal, `base#digits`.
+	V bash_number() noexcept {
+		uint64_t base = 10;
+		if (peek() == '0' && (peek(1) == 'x' || peek(1) == 'X')) {
+			base = 16;
+			_p += 2;
+		} else if (peek() == '0' && (_mode & arith_octal_zeroes) != 0) {
+			base = 8;
+		}
+		uint64_t value = bash_digits(base);
+		if (peek() == '#' && !_failed) {
+			if (base != 10 || value < 2 || value > 64) {
+				fail("invalid base");
+				return {};
+			}
+			++_p;
+			const char* const start = _p;
+			value = bash_digits(value);
+			if (_p == start)
+				fail("invalid integer constant");
+		}
+		return constant(value);
+	}
+	uint64_t bash_digits(uint64_t base) noexcept {
+		const bash_digit_run found = scan_digits_bash(rest(), base, literal_limit());
+		_p += found.run.consumed;
+		if (found.bad)
+			fail("value too great for base");
+		return found.run.value;
 	}
 
 	// `base#digits`, `_p` at the `#`.

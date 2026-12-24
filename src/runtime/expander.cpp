@@ -385,6 +385,43 @@ void parse_substring(std::string_view rest, parsed_parameter& out) noexcept {
 		out.replacement = after.substr(second + 1);
 }
 
+// bash's reading of the same text (#469): what follows the colon is arithmetic,
+// a letter or not, and the length begins at the first colon that is outside
+// parentheses and belongs to no `?`. An empty length is zero.
+[[gnu::noinline]] void parse_bash_slice(std::string_view body, parsed_parameter& out) noexcept {
+	const char* const before =
+		out.subscripts.empty() ? out.name.data() + out.name.size()
+		                       : out.subscripts.data() + out.subscripts.size();
+	const std::string_view rest = body.substr(static_cast<size_t>(before - body.data()) + 1);
+	out.op = param_op::substring;
+	out.replacement = {};
+	size_t questions = 0;
+	size_t from = 0;
+	size_t colon = std::string_view::npos;
+	for (size_t i = 0; i < rest.size(); ++i) {
+		if (rest[i] == '?' && i >= from) {
+			++questions;
+		} else if (rest[i] == ':' && i >= from) {
+			if (questions == 0) {
+				colon = i;
+				break;
+			}
+			--questions;
+		} else if (i >= from && std::string_view{"$([\"'`\\"}.find(rest[i]) != std::string_view::npos) {
+			// Past a quoted or parenthesised run: to the next colon outside it.
+			const size_t next = unnested(rest.substr(i), ':', true);
+			const size_t question = unnested(rest.substr(i), '?', true);
+			const size_t stop = std::min(next, question);
+			if (stop == std::string_view::npos)
+				break;
+			from = i + stop;
+		}
+	}
+	out.argument = rest.substr(0, colon);
+	out.has_length = colon != std::string_view::npos;
+	out.length = out.has_length ? rest.substr(colon + 1) : std::string_view{};
+}
+
 // `${name/` has been read: pattern substitution (#240). `rest` is what follows
 // that slash, or for zsh's `${name:/pat/rep}` what follows `:/`.
 //
@@ -2575,6 +2612,9 @@ bool expander::report_unset(std::string_view name, bool arithmetic) noexcept {
 	// and an expansion alike.
 	(void)arithmetic;
 	if (_options.on(zsh_opt::opt::basharrays)) {
+		// All of an array that has nothing is no error.
+		if (name.ends_with("[@]") || name.ends_with("[*]"))
+			return false;
 		fail("%.*s: unbound variable", static_cast<int>(name.size()), name.data());
 		_zsh_exit = true;
 		return true;
@@ -2899,6 +2939,7 @@ void expander::report_arithmetic(const arithmetic_result& r, std::string_view ex
 	       r.error != nullptr ? r.error : "invalid expression",
 	       static_cast<int>(expression.size()), expression.data());
 	_fatal_error = true;
+	_arithmetic_error = true;
 }
 
 namespace {
@@ -2944,11 +2985,40 @@ bool has_arithmetic_expansions(std::string_view text) noexcept {
 	return false;
 }
 
+// A `'` in the expression itself, which bash refuses: not one in a subscript,
+// where it quotes a key, nor one inside `$( )`, `${ }` or backquotes.
+[[nodiscard]] bool has_bare_single_quote(std::string_view text) noexcept {
+	if (text.find('\'') == std::string_view::npos) [[likely]]
+		return false;
+	int inside = 0;
+	bool backquoted = false;
+	for (size_t i = 0; i < text.size(); ++i) {
+		const char c = text[i];
+		if (c == '\\')
+			++i;
+		else if (c == '`')
+			backquoted = !backquoted;
+		else if (c == '[' || c == '{' || (c == '(' && (inside > 0 || (i > 0 && text[i - 1] == '$'))))
+			++inside;
+		else if ((c == ']' || c == '}' || c == ')') && inside > 0)
+			--inside;
+		else if (c == '\'' && inside == 0 && !backquoted)
+			return true;
+	}
+	return false;
+}
+
 } // namespace
 
 expansion_status expander::evaluate_arithmetic(std::string_view text, arithmetic_result& out,
                                                bool blank_is_zero, uint8_t extra_mode,
                                                arithmetic_format* format) noexcept {
+	if (_options.on(zsh_opt::opt::basharrays) && has_bare_single_quote(text)) [[unlikely]] {
+		out.ok = false;
+		out.error = "unexpected character";
+		report_arithmetic(out, text);
+		return expansion_status::expansion_error;
+	}
 	// The text is expanded first: `$((x + $y))` is legal, and the evaluator sees
 	// only arithmetic. Double-quoted rules, because the evaluator wants the bytes
 	// the user wrote rather than a shell-quoted version of them.
@@ -2979,6 +3049,7 @@ expansion_status expander::evaluate_arithmetic(std::string_view text, arithmetic
 	const auto mode = static_cast<uint8_t>(
 		(_options.on(zsh_opt::opt::octalzeroes) ? arith_octal_zeroes : 0) |
 		(_options.on(zsh_opt::opt::cprecedences) ? arith_c_precedences : 0) |
+		(_options.on(zsh_opt::opt::basharrays) ? arith_bash : 0) |
 		(_options.on(zsh_opt::opt::zsharithmetic) ? arith_zsh | extra_mode | _vars->recorded_mode() : 0));
 	evaluate_into(resolved, *_vars, mode, out, format);
 	const arithmetic_result& r = out;
@@ -3047,6 +3118,7 @@ void expander::report_substring_order(int64_t end, int64_t start) noexcept {
 		           static_cast<long long>(start));
 		_zsh_error = true;
 	} else {
+		_arithmetic_error = true;
 		report("substring expression: %lld < %lld", static_cast<long long>(end),
 		       static_cast<long long>(start));
 	}
@@ -6289,7 +6361,10 @@ bool expander::expand_transformed(std::string_view pbody, expand_context ctx,
 	if (at + 2 != pbody.size() || pbody[at] != '@')
 		return false;
 	const char letter = pbody[at + 1];
-	if (std::string_view{"QEPAaKkUuL"}.find(letter) == std::string_view::npos) {
+	// Nobody asks what an unset name's letter means.
+	if (parameter_value held;
+	    std::string_view{"QEPAaKkUuL"}.find(letter) == std::string_view::npos &&
+	    (at != n || !is_assignable_name(name) || _params.lookup_value(name, held))) {
 		_zsh_exit = true;  // and an unknown one ends the script
 		return false;
 	}
@@ -7015,6 +7090,9 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 					}
 				}
 				parsed_parameter p = parse_parameter(pbody);
+				if ((p.op == param_op::modify || p.op == param_op::substring) &&
+				    _options.on(zsh_opt::opt::basharrays)) [[unlikely]]
+					parse_bash_slice(pbody, p);
 
 				if (p.op == param_op::invalid) [[unlikely]] {
 					// zsh's `${^a}`: an element per word; `${^^a}` turns

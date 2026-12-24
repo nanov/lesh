@@ -1511,6 +1511,17 @@ bool reads_as_octal(std::string_view text) noexcept {
 		++at;
 	return at + 1 < text.size() && text[at] == '0' && text[at + 1] >= '0' && text[at + 1] <= '7';
 }
+
+// `08` and its like: a leading 0 with a digit no octal number has.
+bool bad_octal(std::string_view text) noexcept {
+	size_t i = text.find_first_not_of(" \t\n");
+	if (i == std::string_view::npos)
+		return false;
+	if (text[i] == '-' || text[i] == '+')
+		++i;
+	return i + 1 < text.size() && text[i] == '0' && text[i + 1] >= '0' && text[i + 1] <= '9' &&
+	       text.find_first_of("89", i) != std::string_view::npos;
+}
 } // namespace
 
 arith_value shell_state::read_value(std::string_view name, bool& is_set,
@@ -1591,6 +1602,12 @@ arith_value shell_state::number_of(std::string_view text, std::string_view& expr
 	// Without octalzeroes a value's leading 0 is decimal too, as a literal's is
 	// (#339): x=010 is ten. Only a value that read as octal is read again.
 	// The first byte decides most values: a digit 1-9 is never octal.
+	// bash refuses a leading 0 with an 8 or a 9 after it, which the evaluator says.
+	if (!text.empty() && !(text[0] >= '1' && text[0] <= '9') && _options.on(zsh_opt::opt::basharrays) &&
+	    bad_octal(text)) [[unlikely]] {
+		expression = text;
+		return {};
+	}
 	if (!text.empty() && !(text[0] >= '1' && text[0] <= '9') && r.status == numeric_parse::ok &&
 	    !_options.on(zsh_opt::opt::octalzeroes) && reads_as_octal(text)) [[unlikely]]
 		return arith_value{parse_integer(text, numeric_site::test_operand).value};
@@ -1659,9 +1676,15 @@ int64_t shell_state::read_integer(std::string_view name, bool& is_set, bool& pla
 		plain = false;
 		return 0;
 	}
-	if (!text.empty() && !(text[0] >= '1' && text[0] <= '9') && r.status == numeric_parse::ok &&
-	    !_options.on(zsh_opt::opt::octalzeroes) && reads_as_octal(text)) [[unlikely]]
-		return parse_integer(text, numeric_site::test_operand).value;
+	if (!text.empty() && !(text[0] >= '1' && text[0] <= '9')) [[unlikely]] {
+		if (_options.on(zsh_opt::opt::basharrays) && bad_octal(text)) {
+			plain = false;
+			return 0;
+		}
+		if (r.status == numeric_parse::ok && !_options.on(zsh_opt::opt::octalzeroes) &&
+		    reads_as_octal(text))
+			return parse_integer(text, numeric_site::test_operand).value;
+	}
 	return r.value;
 }
 
@@ -3459,6 +3482,10 @@ bool shell_state::set_key(std::string_view name, std::string_view key, std::stri
 	variable* const v = hash_target(name);
 	if (v == nullptr)
 		return false;
+	if (key.empty() && _options.on(zsh_opt::opt::basharrays)) [[unlikely]] {
+		t_refusal = "bad array subscript";
+		return false;
+	}
 	hash_storage& h = *storage_of(*v).hash;
 	// The key and value may view an entry of this hash (`h[$h[a]]=$h[b]`),
 	// which an insert can move, so a write that inserts copies them first. A
