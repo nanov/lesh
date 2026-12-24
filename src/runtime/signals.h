@@ -440,6 +440,49 @@ extern volatile sig_atomic_t g_any_pending;
 extern volatile sig_atomic_t g_pipe_owned;
 extern volatile sig_atomic_t g_pipe_caught;
 
+// A SIGNAL THAT WOULD HAVE ENDED THE COMMAND A LESHNICI BUILTIN STANDS IN FOR
+// (#470): SIGINT, SIGQUIT, SIGTERM or SIGHUP, caught by the shell while the
+// builtin runs - by a trap or, at a prompt, by the shell's own handling. The
+// external in its place has the default action and dies; the builtin stops
+// waiting, says nothing more and answers 128 + the signal, and the trap runs at
+// the command boundary, where the signal is still pending.
+//
+// 0 while there was none. Only what arrives inside the window counts: a signal
+// still pending when a trap action runs `cat` is not that `cat`'s.
+extern volatile sig_atomic_t g_utility_ended;
+[[nodiscard]] inline bool utility_ended() noexcept { return g_utility_ended != 0; }
+
+// The window `run_extension` holds around such a builtin. Nothing but one load
+// when none of the four is caught. Otherwise, for its length:
+//
+//   - their handlers lose SA_RESTART, so a blocked read, open or write returns;
+//   - when standard output is a pipe or a socket, the handler puts a descriptor
+//     that cannot be written in its place. stdio goes on after a partial write,
+//     and would block again for the rest; now that write fails.
+//
+// What is not covered: a signal that lands between a builtin's last look at
+// `utility_ended` and its entry into a blocking read is seen when the read
+// returns, or by the next signal.
+class utility_window {
+public:
+	utility_window() noexcept;
+	~utility_window() { (void)close(); }
+	utility_window(const utility_window&) = delete;
+	utility_window& operator=(const utility_window&) = delete;
+	// Puts everything back. The signal that ended the builtin, or 0.
+	int close() noexcept;
+
+private:
+	static constexpr int kSignals = 4;
+	struct sigaction _was[kSignals];  // only where `_changed` has the bit
+	unsigned _changed = 0;
+	int _stdout = -1;
+	bool _open = true;
+	sig_atomic_t _outer_open;
+	sig_atomic_t _outer_ended;
+	sig_atomic_t _outer_dead;
+};
+
 // A COMMAND SPAWNED FROM A LAYER HAS THIS SHELL AS ITS PARENT (#434), where a
 // forked `$( )` gave it a subshell whose traps were reset and whose
 // interactive defaults were dropped. So `sh -c 'kill -s TERM $PPID'` signalled

@@ -16,6 +16,7 @@
 // back. Not a thread_local: builtins run on the shell's one thread.
 
 #include "runtime/builtin_context.h"
+#include "runtime/signals.h"
 
 #include <cstdarg>
 #include <cstddef>
@@ -45,8 +46,11 @@ private:
 }
 
 // The whole span, or false: a short stdio write IS the error, and
-// `ferror(stdout)` carries the reason on to the executor.
+// `ferror(stdout)` carries the reason on to the executor. False too once a
+// signal has ended the utility (#470): `write_failed` then says nothing.
 [[nodiscard]] inline bool out_write(const char* data, std::size_t size) {
+	if (runtime::utility_ended()) [[unlikely]]
+		return false;
 	if (lesh::tl::string* const into = output_capture(); into != nullptr) [[unlikely]] {
 		into->append(std::string_view{data, size});
 		return true;

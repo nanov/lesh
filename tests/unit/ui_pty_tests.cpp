@@ -3426,6 +3426,13 @@ TEST(UiPtyExecution, TailFollowOnAWatchWritesTheLineLongBeforeTheIntervalInBothM
 		shell.type("echo st=$? alive-$((1 + 1))\r");
 		EXPECT_TRUE(shell.wait_for("st=130 alive-2"))
 			<< mode_name(execution) << ": saw: " << shell.seen();
+
+		// A trap's SIGTERM ends it too (#470), and is no byte in the loop's pipe.
+		// Sent until the shell is gone, so one before the wait does no harm.
+		shell.type("trap : TERM; (while sleep 0.2 && kill -TERM $$; do :; done) & "
+		           "PATH=/nonexistent tail -f -s 60 " + log + "; echo ended-$?\r");
+		EXPECT_TRUE(shell.wait_for("ended-143"))
+			<< mode_name(execution) << ": SIGTERM did not end the follow; saw: " << shell.seen();
 	}
 }
 

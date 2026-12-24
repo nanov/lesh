@@ -4281,7 +4281,8 @@ int lister::run(char** operands) {
 		_wrote_a_block = true;
 	}
 
-	while (!_pending.empty()) {
+	// A signal that would have ended ls ends the walk (#470).
+	while (!_pending.empty() && !runtime::utility_ended()) {
 		pending_directory next = std::move(_pending.back());
 		_pending.pop_back();
 		if (next.is_marker) {

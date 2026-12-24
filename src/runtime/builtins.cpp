@@ -5852,6 +5852,7 @@ uint32_t g_extension_depth = 0;
 	g_pipe_owned = 1;
 
 	builtin_result out;
+	int ended = 0;
 	if (one.abi_fn != nullptr) {
 		// A C builtin may write fd 1 directly: inside a capture fd 1 is a file
 		// whose bytes join the capture after the call.
@@ -5866,7 +5867,20 @@ uint32_t g_extension_depth = 0;
 				caught.end(sink);
 		}
 	} else {
+		utility_window window;
 		out = one.fn(state, ctx, argv);
+		if (!g_noted && !utility_ended() && std::fflush(stdout) != 0 && errno == EPIPE)
+			note_broken_pipe("write error");
+		ended = window.close();
+	}
+	if (ended != 0 && !g_noted) [[unlikely]] {
+		// A signal ended it (#470). What it had written and stdio still holds goes
+		// out if somebody can take it, as an external's would have gone.
+		pollfd room{.fd = STDOUT_FILENO, .events = POLLOUT, .revents = 0};
+		if (std::ferror(stdout) != 0 || ::poll(&room, 1, 0) != 1 || (room.revents & POLLOUT) == 0 ||
+		    std::fflush(stdout) != 0)
+			discard_unwritten_output();
+		out = {128 + ended};
 	}
 	--g_extension_depth;
 	state.restore_lazy_floor(floor);

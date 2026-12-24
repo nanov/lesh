@@ -16,7 +16,6 @@
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
-#include <poll.h>
 #include <regex.h>
 #include <span>
 #include <string_view>
@@ -632,13 +631,11 @@ public:
 			} else {
 				// A fifo's open waits for its writer, and Ctrl-C ends the wait.
 				int fd = -1;
-				do
-					fd = ::open(name, O_RDONLY | O_CLOEXEC);
-				while (fd < 0 && errno == EINTR && !interrupted());
-				if (fd < 0 && errno == EINTR) {
-					_interrupted = true;
-					break;
+				while (!runtime::utility_ended() &&
+				       (fd = ::open(name, O_RDONLY | O_CLOEXEC)) < 0 && errno == EINTR) {
 				}
+				if (runtime::utility_ended())
+					break;
 				if (fd < 0) {
 					complain(name, std::strerror(errno));
 					continue;
@@ -649,8 +646,6 @@ public:
 			if (_stop)
 				break;
 		}
-		if (_interrupted)
-			return 128 + SIGINT;
 		if (_broken)
 			return 2;
 		if (_error && !(_s.quiet && _matched))
@@ -678,6 +673,8 @@ private:
 	void put(const char* data, std::size_t size) {
 		if (!_broken && !out_write(data, size)) {
 			_broken = _stop = true;
+			if (runtime::utility_ended())
+				return;
 			const char* const words = _gnu ? "write error" : "stdout";
 			if (errno == EPIPE)
 				runtime::note_broken_pipe(words);
@@ -1067,41 +1064,19 @@ private:
 
 	// --- one input
 
-	[[nodiscard]] bool interrupted() const {
-		return _state.signals().pending(SIGINT) &&
-		       (_state.interactive() || _state.signals().catches(SIGINT));
-	}
 	[[nodiscard]] ssize_t read_block(int fd, char* into, std::size_t size) {
-		for (;;) {
-			if (runtime::hung_up())
-				return 0;
-			// With a trap too: the real one, in the same process group, would be
-			// gone, and the trap runs when this returns.
-			if (interrupted()) {
-				_interrupted = _stop = true;
-				return 0;
-			}
-			// A prompt's shell goes on turning while a pipe or a terminal has
-			// nothing to say; what is found so far is shown first.
-			if (!_regular) {
-				if (_ctx.stdout_is_terminal())
-					(void)_ctx.flush();
-				_state.cooperation().await_readable(fd);
-				// A handler does not end a read, and it does end a poll.
-				if (!_state.interactive() && _state.signals().catches(SIGINT)) {
-					pollfd one{.fd = fd, .events = POLLIN, .revents = 0};
-					(void)::poll(&one, 1, -1);
-				}
-				if (interrupted())
-					continue;
-			}
-			const ssize_t got = ::read(fd, into, size);
-			answer_stray_sigpipe();
-			if (got < 0 && errno == EINTR)
-				continue;
-			return got;
+		// A prompt's shell goes on turning while a pipe or a terminal has nothing
+		// to say; what is found so far is shown first.
+		if (!_regular) {
+			if (_ctx.stdout_is_terminal())
+				(void)_ctx.flush();
+			_state.cooperation().await_readable(fd);
 		}
+		const ssize_t got = read_some(fd, into, size);
+		_stop = _stop || runtime::utility_ended();
+		return got;
 	}
+
 
 	void one(int fd, const char* name) {
 		_name = name;
@@ -1129,7 +1104,7 @@ private:
 			return;
 		}
 		const bool counted = scan(fd, name, st);
-		if (_interrupted || _broken)
+		if (runtime::utility_ended() || _broken)
 			return;
 		if (counted) {
 			if (_selected != 0)
@@ -1188,7 +1163,7 @@ private:
 			if (_last_out != nullptr)
 				_last_out = _begin;
 			const ssize_t got = read_block(fd, base + 1 + size, wanted);
-			if (_interrupted)
+			if (runtime::utility_ended())
 				return false;
 			if (got < 0) {
 				complain(name, std::strerror(errno));
@@ -1334,7 +1309,7 @@ private:
 	// Of the whole run:
 	bool _used = false;        // a line has been printed, so a gap shows
 	bool _matched = false, _error = false;
-	bool _stop = false, _broken = false, _interrupted = false;
+	bool _stop = false, _broken = false;
 };
 
 } // namespace

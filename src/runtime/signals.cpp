@@ -14,6 +14,8 @@
 #include <sys/resource.h>
 #include <unistd.h>
 #include <cstdlib>
+#include <iterator>
+#include <sys/stat.h>
 #include <utility>
 #if defined(__APPLE__)
 #include <sys/event.h>
@@ -69,7 +71,24 @@ volatile sig_atomic_t g_handlers_of = 0;
 volatile sig_atomic_t g_letting_go = 0;
 volatile sig_atomic_t g_hung_up = 0;
 volatile sig_atomic_t g_catches_hangup = 0;
+
+// utility_window: the four signals, which of them the kernel has a handler of
+// the shell's for (written by install, the one place that gives it one), whether
+// a window is open, and what the handler puts in standard output's place.
+constexpr int kEndSignals[] = {SIGINT, SIGQUIT, SIGTERM, SIGHUP};
+unsigned g_ends_caught = 0;
+volatile sig_atomic_t g_utility_open = 0;
+volatile sig_atomic_t g_utility_dead = -1;
+
+constexpr unsigned end_bit(int signo) noexcept {
+	for (unsigned i = 0; i < std::size(kEndSignals); ++i)
+		if (kEndSignals[i] == signo)
+			return 1U << i;
+	return 0;
+}
 }  // namespace
+
+volatile sig_atomic_t g_utility_ended = 0;
 
 void forget_pending_signals() noexcept {
 	g_hung_up = 0;
@@ -85,6 +104,7 @@ void forget_pending_signals() noexcept {
 	g_any_pending = 0;
 	g_pipe_owned = 0;
 	g_pipe_caught = 0;
+	g_ends_caught = 0;
 }
 
 void die_of_sigpipe() noexcept {
@@ -117,6 +137,14 @@ extern "C" void record_signal(int signo) {
 		// reads them, so nothing else can reorder it.
 		g_pending[signo] = 1;
 		g_any_pending = 1;
+		if (g_utility_open != 0 && end_bit(signo) != 0 && g_utility_ended == 0) {
+			g_utility_ended = signo;
+			if (g_utility_dead >= 0) {
+				const int saved = errno;
+				(void)::dup2(g_utility_dead, STDOUT_FILENO);
+				errno = saved;
+			}
+		}
 	}
 }
 
@@ -672,6 +700,8 @@ void signal_state::install(int signo) {
 	sa.sa_flags = (_restart_off && effective == disposition::handler) || hangup ? 0 : SA_RESTART;
 	if (signo == SIGINT && effective == disposition::handler)
 		sa.sa_flags |= SA_SIGINFO;  // whose it is: see keyboard_relay
+	if (const unsigned bit = end_bit(signo); bit != 0)
+		g_ends_caught = effective == disposition::handler ? g_ends_caught | bit : g_ends_caught & ~bit;
 	sigaction(signo, &sa, nullptr);
 }
 
@@ -1091,6 +1121,59 @@ void signal_state::restore(saved_table& saved) noexcept {
 void signal_state::ignore_interrupts_for_async() {
 	set_ignore(SIGINT);
 	set_ignore(SIGQUIT);
+}
+
+// --- utility_window (#470) ----------------------------------------------------
+
+utility_window::utility_window() noexcept
+    : _outer_open(g_utility_open), _outer_ended(g_utility_ended), _outer_dead(g_utility_dead) {
+	g_utility_ended = 0;
+	g_utility_dead = -1;
+	if (g_ends_caught != 0) [[unlikely]] {
+		struct stat out {};
+		if (::fstat(STDOUT_FILENO, &out) == 0 && (S_ISFIFO(out.st_mode) || S_ISSOCK(out.st_mode))) {
+			const int dead = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+			_stdout = dead < 0 ? -1 : ::fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 10);
+			if (_stdout >= 0)
+				g_utility_dead = ::fcntl(dead, F_DUPFD_CLOEXEC, 10);
+			if (dead >= 0)
+				::close(dead);
+		}
+		for (unsigned i = 0; i < std::size(kEndSignals); ++i) {
+			if ((g_ends_caught >> i & 1) == 0 || ::sigaction(kEndSignals[i], nullptr, &_was[i]) != 0 ||
+			    (_was[i].sa_flags & SA_RESTART) == 0)
+				continue;
+			struct sigaction now = _was[i];
+			now.sa_flags &= ~SA_RESTART;
+			if (::sigaction(kEndSignals[i], &now, nullptr) == 0)
+				_changed |= 1U << i;
+		}
+	}
+	g_utility_open = 1;
+}
+
+int utility_window::close() noexcept {
+	if (!_open)
+		return 0;
+	_open = false;
+	// Closed before standard output is put back, or a signal in between would
+	// take it away for good.
+	g_utility_open = _outer_open;
+	const int ended = static_cast<int>(g_utility_ended);
+	const int dead = static_cast<int>(g_utility_dead);
+	g_utility_ended = _outer_ended;
+	g_utility_dead = _outer_dead;
+	for (unsigned i = 0; i < std::size(kEndSignals); ++i)
+		if ((_changed >> i & 1) != 0)
+			(void)::sigaction(kEndSignals[i], &_was[i], nullptr);
+	if (dead >= 0)
+		::close(dead);
+	if (_stdout >= 0) {
+		if (ended != 0)
+			(void)::dup2(_stdout, STDOUT_FILENO);
+		::close(_stdout);
+	}
+	return ended;
 }
 
 // --- keyboard_relay (#458) ----------------------------------------------------
