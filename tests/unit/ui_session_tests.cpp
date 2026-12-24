@@ -89,6 +89,18 @@ TEST(UiSessionSyntax, ABareCloseBraceEndsTheLineWhereTheParserSaysItDoes) {
 		EXPECT_FALSE(syntax.line_is_complete(line)) << line;
 }
 
+TEST(UiSessionSyntax, AWordSwitchedOffOpensNothingAndASuffixAliasIsRead) {
+	lesh::runtime::shell_state state;
+	const shell_syntax_layer syntax{state};
+	EXPECT_FALSE(syntax.line_is_complete("if a"));
+	ASSERT_TRUE(state.set_disabled('r', "if", true));
+	state.set_suffix_alias("txt", "print");
+	for (const char* line : {"if a", "echo $(if a)", "echo `if a`", "echo $(a.txt)", "a.txt"})
+		EXPECT_TRUE(syntax.line_is_complete(line)) << line;
+	for (const char* line : {"echo $(if a", "echo $(a.txt", "while $(a.txt)"})
+		EXPECT_FALSE(syntax.line_is_complete(line)) << line;
+}
+
 TEST(UiSessionSyntax, UnderShAndBashABareCloseBraceIsAnArgument) {
 	for (const lesh::runtime::emulation preset :
 	     {lesh::runtime::emulation::sh, lesh::runtime::emulation::bash}) {

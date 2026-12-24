@@ -24,6 +24,10 @@
 #include <cstdint>
 #include <string_view>
 
+namespace lesh::syntax {
+class alias_source;
+}
+
 namespace lesh::spec {
 class command_spec;
 }
@@ -74,7 +78,8 @@ void highlighter_set_specs(highlighter& self, builtin_spec_lookup lookup, void* 
 // THE GRAMMAR THE LINE WILL RUN UNDER (#452): `syntax::alias_source`'s option
 // bits, by value, for the parse the highlighter reads - `line_context::
 // set_grammar` by another name. Unset: the lesh preset's.
-void highlighter_set_grammar(highlighter& self, std::uint16_t options) noexcept;
+void highlighter_set_grammar(highlighter& self, std::uint16_t options,
+                             const syntax::alias_source* words = nullptr) noexcept;
 
 // The owner ADR-0007 asks for, so no caller has to remember the pair above.
 class owned_highlighter {

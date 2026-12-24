@@ -238,7 +238,7 @@ public:
 	            const alias_source* aliases, uint32_t from = 0,
 	            parse_context context = parse_context::execution) noexcept
 		: _lexer(source, from), _tree(pool, source), _scratch(pool, 64),
-		  _aliases(aliases), _input_cursor(from),
+		  _aliases(aliases), _words(aliases), _input_cursor(from),
 		  _max_depth(context == parse_context::reactor ? kMaxReactorParseDepth
 		                                               : kMaxParseDepth) {
 		const bool global_aliases = aliases != nullptr && aliases->has_global_aliases();
@@ -319,8 +319,12 @@ public:
 		// the same reason parse() defaults the table to nullptr for the highlight
 		// parse (#95). It also keeps every span here an offset into the input,
 		// rather than into a region registered above it.
+		// The words `disable -r` switched off still count (_words): they are
+		// grammar and leave the spans alone.
 		const alias_source* const aliases = _aliases;
+		const uint8_t rare = _rare;
 		_aliases = nullptr;
+		_rare &= rare_words_disabled;
 		_in_sub_parse = true;
 		_alias_stack.clear();
 		_pending_here_docs.clear();
@@ -350,6 +354,7 @@ public:
 		}
 		_in_sub_parse = false;
 		_aliases = aliases;
+		_rare = rare;
 		_input_cursor = cursor;
 	}
 
@@ -535,7 +540,7 @@ private:
 		if ((t.flags & syntax::flag_literal) != 0)
 			return reserved_of(text_of_token(_index));
 		// zsh's `disable -r`: unreserve took the flag away.
-		if ((_rare & rare_words_disabled) != 0 && _aliases->reserved_word_disabled(text_of_token(_index))) [[unlikely]]
+		if ((_rare & rare_words_disabled) != 0 && _words->reserved_word_disabled(text_of_token(_index))) [[unlikely]]
 			return reserved::none;
 		// `[[` is flag_literal since #326 and takes the line above. Read by its
 		// text here as well, which any quoting at all makes something else.
@@ -2573,7 +2578,7 @@ private:
 	// of those loses flag_literal, which every reserved word is read by.
 	[[gnu::noinline]] void rare_word() noexcept {
 		if ((_rare & rare_words_disabled) != 0 && peek().kind == token_kind::word &&
-		    _aliases->reserved_word_disabled(text_of_token(_index))) {
+		    _words->reserved_word_disabled(text_of_token(_index))) {
 			token t = peek();
 			t.flags &= static_cast<uint8_t>(~syntax::flag_literal);
 			_tree.set_token(_index, t);
@@ -3491,11 +3496,13 @@ private:
 	// A body was collected without its terminator. See settle_here_docs.
 	bool _open_here_doc = false;
 	tl::vector<alias_frame> _alias_stack;
-	const alias_source* _aliases = nullptr;
+	const alias_source* _aliases = nullptr;  // null in an interior, which substitutes none
+	const alias_source* _words = nullptr;    // the same source, for reserved_word_disabled
 	// The table had a global alias when this parse began (#347): only then is
 	// every word drawn looked up as one. See substitute_global.
 	// What few shells use, in one byte: the grammar's last bits, then the global
-	// aliases.
+	// aliases. A bit says the pointer it is read through is there: the words' is
+	// _words, the other two's _aliases.
 	static constexpr uint8_t rare_words_disabled = 1u << 0;  // zsh's `disable -r`
 	static constexpr uint8_t rare_suffix_aliases = alias_source::suffix_aliases / alias_source::words_disabled;
 	static constexpr uint8_t rare_global_aliases = 1u << 2;

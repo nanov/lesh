@@ -1987,6 +1987,52 @@ TEST_F(ParserTest, AlwaysWrapsTheBraceGroupInZshGrammarOnly) {
 	EXPECT_FALSE(holds_kind(posix, node_kind::try_always));
 }
 
+// `disable -r` and `alias -s` (#347) set bits the parser reads its source by, and
+// the interior of a substitution is parsed with no aliases: neither may be asked
+// of a source that is not there.
+TEST_F(ParserTest, AnInteriorKeepsTheWordsSwitchedOffAndNoAlias) {
+	class rare_source final : public alias_source {
+	public:
+		explicit rare_source(uint16_t bits) : _bits(bits) {}
+		bool lookup_alias(std::string_view, std::string_view&) const override { return false; }
+		bool lookup_suffix_alias(std::string_view word, std::string_view& value) const override {
+			value = "print x";
+			return word.ends_with(".txt");
+		}
+		[[nodiscard]] bool has_global_aliases() const noexcept override { return true; }
+		bool lookup_global_alias(std::string_view word, std::string_view& value) const override {
+			value = "g";
+			return word == "G";
+		}
+		[[nodiscard]] bool reserved_word_disabled(std::string_view word) const noexcept override {
+			return word == "if" || word == "[[";
+		}
+		[[nodiscard]] uint16_t grammar_options() const noexcept override { return _bits; }
+	private:
+		uint16_t _bits;
+	};
+	constexpr uint16_t kBase = kZshBits | alias_source::process_substitution;
+	constexpr uint16_t kWords = alias_source::words_disabled;
+	constexpr uint16_t kSuffix = alias_source::suffix_aliases;
+	for (const uint16_t rare : {uint16_t{0}, kWords, kSuffix, uint16_t(kWords | kSuffix)}) {
+		const rare_source source{static_cast<uint16_t>(kBase | rare)};
+		for (const char* text : {"echo $(a.txt G)", "echo `a.txt G`", "echo <(a.txt G)",
+		                         "echo \"$(echo $(a.txt G))\"", "cat <<E\n$(a.txt G)\nE\n",
+		                         "[[ $(a.txt) == b ]]", "echo ${x:-$(a.txt)}"}) {
+			const tree t = parse(pool, text, &source);
+			EXPECT_FALSE(t.has_errors() && (rare & kWords) == 0) << text;
+			EXPECT_EQ(t.region_count(), 0u) << "an alias in an interior: " << text;
+		}
+		// `if` opens a clause in the interior exactly when it is a reserved word.
+		const tree t = parse(pool, "echo $(if a; b)", &source);
+		ASSERT_EQ(t.sub_parse_count(), 1u);
+		EXPECT_EQ(holds_kind(t, node_kind::if_clause), (rare & kWords) == 0);
+		// The top level goes on with its aliases after the interiors.
+		const tree next = parse(pool, "echo $(a.txt)\na.txt", &source);
+		EXPECT_EQ(next.region_count(), (rare & kSuffix) != 0 ? 1u : 0u);
+	}
+}
+
 TEST_F(ParserTest, ZshForTakesSeveralNamesAndSelectIsAForLoop) {
 	const zsh_grammar_source zsh{kZshBits};
 	const tree t = parse(pool, "for k v in a 1 b 2; do echo $k; done", &zsh);

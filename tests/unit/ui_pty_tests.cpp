@@ -812,6 +812,23 @@ TEST(UiPty, APromptAppearsAndACommandRuns) {
 	EXPECT_TRUE(shell.wait_for(kPrompt, 2)) << "saw: " << shell.seen();
 }
 
+// #347: every key is parsed with the `$( )` in the line, by the painter, by
+// completion and by the test for a complete line.
+TEST(UiPty, ASubstitutionIsTypedWithASuffixAliasAndAWordSwitchedOff) {
+	const scratch_home home{std::string{kRc} + "alias -s txt=print\ndisable -r time\n"};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt)) << "no prompt; saw: " << shell.seen();
+	for (const char c : std::string_view{"print in-$(print $((40 + 2)))-$(a.txt)-`b.txt`"})
+		shell.type(std::string(1, c));
+	shell.type("\r");
+	EXPECT_TRUE(shell.wait_for("in-42-a.txt-b.txt")) << "saw: " << shell.seen();
+	shell.type("time() { print timed-$(( $1 + 1 )) }\r");
+	shell.type("print $(time 6)\r");
+	EXPECT_TRUE(shell.wait_for("timed-7")) << "saw: " << shell.seen();
+	EXPECT_TRUE(shell.alive());
+}
+
 // #302: a command the rc runs inherits what a command typed at the prompt does,
 // and no more. The rc's stream used to stay open while it ran, so everything it
 // started got the `.leshrc` as an extra descriptor. Compared against the typed
