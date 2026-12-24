@@ -257,7 +257,7 @@ enum class opt : uint8_t {
 	errorabort,
 	zshdiagnostics,
 	functionargzero,      // `$0` in a function or dot script is its name (#343)
-	bsdecho,              // `echo` is POSIX's: -n only, no escapes (#341)
+	bsdecho,              // `echo` reads escapes only after -e (#341); dash's in the sh preset
 	octalzeroes,          // a leading `0` makes an arithmetic constant octal (#339)
 	cprecedences,         // arithmetic binds as C does (#340)
 	nomatch,              // an unmatched glob is an error (#338)

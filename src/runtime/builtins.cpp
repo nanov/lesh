@@ -5,6 +5,7 @@
 
 #include "runtime/diagnostic.h"
 #include "runtime/option_word.h"
+#include "runtime/escape.h"
 #include "runtime/output_sink.h"
 #include "runtime/pattern.h"
 #include "runtime/zle.h"
@@ -65,16 +66,37 @@ bool is_name(std::string_view text);
 builtin_result builtin_true(shell_state&, char**) { return {0}; }
 builtin_result builtin_false(shell_state&, char**) { return {1}; }
 
+// dash's `conv_escape_str`: `\0` takes up to three more octal digits, `\1` to
+// `\7` two, and an unknown escape - `\e`, `\E`, `\x` and `\u` among them -
+// stands as written. False when it met `\c`, which ends all output, the newline
+// too.
+bool put_dash_escaped(output_sink& out, const char* text) {
+	for (;;) {
+		const size_t run = std::strcspn(text, "\\");
+		out.put(std::string_view{text, run});
+		text += run;
+		if (*text == '\0')
+			return true;
+		++text;
+		if (*text == 'c')
+			return false;
+		int value = '\\';
+		if (*text != 'e' && *text != 'E') {
+			if (*text == '0' && escape::is_octal(text[1]))
+				++text;
+			text = escape::read(text, value);
+		}
+		out.put(static_cast<char>(value));
+	}
+}
+
 builtin_result builtin_echo(shell_state& state, char** argv) {
 	// bsdecho OFF - the lesh and zsh presets - is zsh's echo (#341): -n, -e
 	// and -E, and `echo 'a\nb'` prints two lines. See zsh_echo.
 	//
-	// bsdecho ON - the sh preset - is this one. POSIX leaves -n
-	// implementation-defined and XSI specifies backslash escapes; this echo
-	// honours -n and interprets NO escapes: `echo 'a\nb'` prints `a\nb`, as
-	// bash and ksh93 do without -e. It keeps dash's grammar, `-e` and `-` are operands,
-	// where zsh's echo under bsdecho still takes -e and -E: the sh preset
-	// stays as the spec_dash corpus has it.
+	// bsdecho ON in the sh preset is this one, dash's (the owner's decision,
+	// #468): one leading `-n` is the only option, so `-e`, `-E` and `-` are
+	// operands, and the backslash escapes XSI specifies are always read.
 	//
 	// `echo` GETS NO SPEC (#148), and the reasoning was re-read against the corpus
 	// rather than carried over. POSIX gives `echo` no OPTIONS section at all, so a
@@ -107,7 +129,8 @@ builtin_result builtin_echo(shell_state& state, char** argv) {
 	for (size_t i = first; argv[i] != nullptr; ++i) {
 		if (i > first)
 			out.put(' ');
-		out.put(argv[i]);
+		if (!put_dash_escaped(out, argv[i]))
+			return {0};
 	}
 	if (newline)
 		out.put('\n');

@@ -120,7 +120,10 @@ lesh preset; a unit test asserting POSIX's answer installs sh.
   `nomatch` (with `nullglob` and `cshnullglob`), `octalzeroes`,
   `cprecedences`, `bsdecho`, `equals`, `functionargzero` and `shortloops`
   (with `shortrepeat`) are each read from the word, so the lesh preset behaves
-  as `zsh -f` does and the sh and bash presets as before. zsh's alternate loop
+  as `zsh -f` does and the sh and bash presets as before. `echo` in the sh
+  preset has been dash's since 2026-12-24 (owner, #468): `-n` is its only option
+  and it always reads backslash escapes, where zsh's `emulate sh` turns them
+  off. zsh's alternate loop
   forms (`for x (a b)`, a brace body, `repeat`, `foreach ... end`) are its
   grammar rather than an option, and zsh takes them under every emulation;
   real bash and ksh take a for loop's brace body too. Every preset parses
