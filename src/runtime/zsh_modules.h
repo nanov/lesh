@@ -43,6 +43,7 @@ inline constexpr module_feature kParameter[] = {
 };
 inline constexpr module_feature kLimits[] = {{'b', "ulimit"}};
 inline constexpr module_feature kZle[] = {{'b', "bindkey"}, {'b', "zle"}};
+inline constexpr module_feature kUtilities[] = {{'b', "zstyle"}};
 } // namespace module_features
 
 // Sorted by name, the order `zmodload` lists.
@@ -51,6 +52,7 @@ inline constexpr zsh_module kZshModules[] = {
 	{"zsh/parameter", module_features::kParameter, true, true},
 	{"zsh/rlimits", module_features::kLimits, true},
 	{"zsh/zle", module_features::kZle, true},
+	{"zsh/zutil", module_features::kUtilities, true},
 };
 inline constexpr std::size_t kZshModuleCount = std::size(kZshModules);
 inline constexpr std::size_t kNoZshModule = kZshModuleCount;

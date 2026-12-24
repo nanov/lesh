@@ -3059,6 +3059,34 @@ bool tree_walking_executor::run_hook(shell_state::hook_function which,
 	return status == 0 ? glob_reply::keep : glob_reply::drop;
 }
 
+// What a builtin runs as part of its own work, a style's code (#372): in this
+// shell, `$?` as it was after.
+[[gnu::cold, gnu::noinline]] bool tree_walking_executor::run_in_builtin(std::string_view code) {
+	const int status_before = _state.last_status();
+	const shell_state::status_hold statuses{_state};
+	const shell_state::command_origin caller = _state.command_origin_now();
+	const auto tested = _status_tested;
+	const auto substitutions = _substitutions;
+	const bool expansion_error = _expansion_error;
+	const bool no_match = _no_match;
+	const bool saw_extended = _saw_extended_assignment;
+	{
+		const call_frame_guard frame{_state, shell_state::call_frame::kind::style};
+		const lineno_pin_guard line{_state, true};
+		(void)run_source(code);
+	}
+	_status_tested = tested;
+	_substitutions = substitutions;
+	_expansion_error = expansion_error;
+	_no_match = no_match;
+	_saw_extended_assignment = saw_extended;
+	_state.restore_command_origin(caller);
+	if (_exit_requested || _flow == control_flow::interrupted)
+		return false;
+	_state.set_last_status(status_before);
+	return true;
+}
+
 int tree_walking_executor::call_hook_function(std::string_view name,
                                               std::span<const std::string_view> args) {
 	// BY NAME, QUOTED, so nothing in the line is expanded twice and no alias
@@ -12887,7 +12915,7 @@ bool tree_walking_executor::builtin_fits_layer(const builtin_lookup& builtin,
 	    name == "float" || name == "cd" || name == "pushd" || name == "popd" || name == "dirs" ||
 	    name == "getopts" || name == "unfunction" || name == "setopt" || name == "unsetopt" ||
 	    name == "shopt" || name == "whence" || name == "which" || name == "where" || name == "unalias" ||
-	    name == "unhash" || name == "zmodload")
+	    name == "unhash" || name == "zmodload" || name == "zstyle")
 		return true;
 	// Every form of these either lists on fd 1 or makes a change the layer
 	// saves: aliases (global or not), the command table, the mask, the

@@ -247,7 +247,7 @@ struct builtin_descriptor {
 // `getopts` is regular and not special: POSIX 2.14 lists it nowhere in the
 // special set, so its failure must not exit a non-interactive shell - `getopts`
 // with too few operands has to report and carry on, the way dash does.
-inline constexpr std::array<builtin_descriptor, 73> kBuiltinTable = {{
+inline constexpr std::array<builtin_descriptor, 74> kBuiltinTable = {{
 	// POSIX XCU 2.14, the special builtins. The list is closed and the membership
 	// matters: a failure in one of these exits a non-interactive shell, and
 	// assignments preceding one persist.
@@ -449,6 +449,11 @@ inline constexpr std::array<builtin_descriptor, 73> kBuiltinTable = {{
 	 "disable [-afrsm] [name...]"},
 	{"zmodload", builtin_kind::regular, builtin_home::table, builtin_report::name,
 	 "zmodload [-abcdefFilLmpsu] [-P array] [module [name...]]"},
+	// A module's (runtime/zsh_modules.h): there while the feature is on.
+	{"zstyle", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "zstyle [-e] pattern style value... | -L [pattern [style]] | -d [pattern [style...]] | "
+	 "-g name [pattern [style]] | -s|-b|-a context style name | -t|-T context style [value...] | "
+	 "-m context style pattern"},
 	// zsh's, and bash's with its own letters (-a -n -p -s).
 	{"enable", builtin_kind::regular, builtin_home::table, builtin_report::name,
 	 "enable [-afnmprs] [name...]"},
@@ -466,7 +471,8 @@ inline constexpr std::array<builtin_descriptor, 73> kBuiltinTable = {{
 }};
 // The rows only some presets have: zsh's alone, then `enable`, zsh's and
 // bash's, then bash's alone.
-inline constexpr size_t kZshBuiltins = 4;
+inline constexpr size_t kZshBuiltins = 5;
+inline constexpr size_t kModuleBuiltins = 1;  // the last of them
 inline constexpr size_t kBashBuiltins = 5;
 // The table without bash's own rows: what `help`, the completer and a shell in
 // any other preset see.
@@ -972,6 +978,13 @@ builtin_result builtin_unhash(shell_state& state, char** argv);
 int math_functions(shell_state& state, char** operands, bool remove, bool string, bool match);
 // zsh's modules (#347), over runtime/zsh_modules.h.
 builtin_result builtin_zmodload(shell_state& state, char** argv);
+builtin_result builtin_zstyle(shell_state& state, char** argv);
+// A module builtin's answer in the parameter its caller named - `name` or
+// `name[subscript]` - as zsh assigns it: `status`, or the refusal reported.
+builtin_result give_scalar(shell_state& state, std::string_view name, std::string_view value,
+                           int status = 0);
+builtin_result give_array(shell_state& state, std::string_view name,
+                          std::span<const tl::small_string> values, int status = 0);
 // zsh's `whence`, `which` and `where`, and its `type`.
 builtin_result builtin_whence(shell_state& state, char** argv);
 // `alias` and `unalias` in the zsh and lesh presets (builtin_alias.cpp).

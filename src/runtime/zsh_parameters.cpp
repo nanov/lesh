@@ -41,7 +41,7 @@ using call_frame = shell_state::call_frame;
 // The words of $ZSH_EVAL_CONTEXT, by call_frame::kind from `function` on.
 constexpr std::string_view kContexts[] = {
 	"shfunc", "file", "eval", "trap", "cmdsubst", "insubst", "outsubst", "equalsubst",
-	"globqual", "globsort",
+	"globqual", "globsort", "style",
 };
 
 // The next frame `$funcstack` shows, `f` itself or one around it.

@@ -676,7 +676,8 @@ sets of names are disjoint.
 `lesh_complete_setting_get` and `lesh_complete_setting_default`
 (`src/leshper/abi.h`) take a setting as two strings, a boolean spelled `true` or
 `false`. `lesh.api.complete_set(map)` and `lesh.api.complete_get(name)` bind
-them. `zstyle` (#372) can write the same struct through the same verbs.
+them. The shell's `zstyle` (#372) keeps `:completion:*` styles in a store of
+its own and does not write these settings yet.
 
 ### Providers
 

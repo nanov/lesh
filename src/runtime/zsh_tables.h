@@ -52,6 +52,19 @@ struct math_function {
 // errexit, an interrupt - so the expression has no value and no report.
 enum class math_call_end : uint8_t { ok, no_shell_function, left };
 
+// `zstyle` (#372): a style's values under each pattern, the most specific first
+// and those of one weight in the order they were set.
+struct style_values {
+	tl::small_string pattern;
+	uint64_t weight = 0;
+	bool eval = false;  // `-e`: code that sets `reply`
+	tl::vector<tl::small_string> values;
+};
+struct zsh_style {
+	tl::small_string name;
+	tl::vector<style_values> patterns;
+};
+
 struct zsh_tables {
 	LESH_TL_CLASS_HEAP
 	// Sorted by name, which is also the order `hash -d` lists.
@@ -62,6 +75,7 @@ struct zsh_tables {
 	// `zmodload`'s (#347): what is on, and the autoloads of what lesh has not.
 	module_state modules;
 	tl::vector<module_autoload> autoloads;
+	tl::vector<zsh_style> styles;  // sorted by name
 };
 
 // What a path is written under after a `~`: $HOME with no name, or a named

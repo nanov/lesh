@@ -7,6 +7,7 @@
 #include "runtime/shell_state.h"
 #include "runtime/zsh_modules.h"
 #include "runtime/zsh_tables.h"
+#include "substrate/char_utils.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -36,6 +37,83 @@ bool shell_state::module_has(char kind, std::string_view name) const noexcept {
 				return (now.live(m) >> f & 1u) != 0;
 	}
 	return true;
+}
+
+void shell_state::note_module_used(char kind, std::string_view name) {
+	for (std::size_t m = 0; m < kZshModuleCount; ++m) {
+		const auto& features = kZshModules[m].features;
+		for (std::size_t f = 0; f < features.size(); ++f) {
+			if (features[f].kind != kind || features[f].name != name)
+				continue;
+			const std::uint64_t bit = std::uint64_t{1} << f;
+			if (!modules().is_loaded(m) || (modules().on[m] & bit) == 0) {
+				module_state& to = writable_zsh_tables().modules;
+				to.loaded |= std::uint32_t{1} << m;
+				to.on[m] |= bit;
+			}
+			return;
+		}
+	}
+}
+
+// --- what the modules' builtins share ---------------------------------------------
+
+namespace {
+
+builtin_result refused(std::string_view name) {
+	shell_state::report_readonly({}, name);
+	return {1};
+}
+
+bool named_well(std::string_view name) {
+	bool ok = !name.empty() &&
+	          string_utils::is_valid_var_name_first_char(static_cast<unsigned char>(name[0]));
+	for (const char c : name)
+		ok = ok && string_utils::is_valid_var_name_non_first_char(static_cast<unsigned char>(c));
+	if (ok)
+		return true;
+	report_zsh({}, "not an identifier: %.*s", static_cast<int>(name.size()), name.data());
+	return false;
+}
+
+} // namespace
+
+builtin_result give_scalar(shell_state& state, std::string_view name, std::string_view value,
+                           int status) {
+	constexpr builtin_result kAborts{1, control_flow::exit_shell, 1, failure_kind::aborts};
+	const std::size_t bracket = name.find('[');
+	if (bracket == std::string_view::npos || !name.ends_with(']')) {
+		if (!named_well(name))
+			return kAborts;
+		return state.set(name, value) ? builtin_result{status} : refused(name);
+	}
+	const std::string_view base = name.substr(0, bracket);
+	if (!named_well(base))
+		return kAborts;
+	const tl::string subscript =
+		state.subscript_text(name.substr(bracket + 1, name.size() - bracket - 2));
+	if (state.is_hash(base))
+		return state.set_key(base, subscript.view(), value) ? builtin_result{status} : refused(base);
+	const arithmetic_result r = evaluate(subscript.view(), state);
+	if (!r.ok) {
+		report_zsh({}, "%s", r.zsh_error != nullptr ? r.zsh_error : "bad math expression");
+		return kAborts;
+	}
+	const std::int64_t index =
+		zsh_opt::subscript_index(r.value, state.opts().on(zsh_opt::opt::ksharrays));
+	return state.set_element(base, index, value) ? builtin_result{status} : refused(base);
+}
+
+builtin_result give_array(shell_state& state, std::string_view name,
+                          std::span<const tl::small_string> values, int status) {
+	if (!named_well(name))
+		return {1, control_flow::exit_shell, 1, failure_kind::aborts};
+	tl::vector<std::string_view> views;
+	views.reserve(values.size());
+	for (const tl::small_string& value : values)
+		views.push_back(value.view());
+	return state.set_array(name, {views.data(), views.size()}) ? builtin_result{status}
+	                                                            : refused(name);
 }
 
 namespace {

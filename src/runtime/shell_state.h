@@ -1364,7 +1364,7 @@ public:
 	struct call_frame {
 		enum class kind : uint8_t {
 			none, startup, function, file, eval, trap, command_subst, in_subst, out_subst, equal_subst,
-			glob_qualifier, glob_sort
+			glob_qualifier, glob_sort, style
 		};
 		std::string_view name; // empty: origin_file()
 		uint32_t line_base = 0;
@@ -1943,6 +1943,9 @@ public:
 	[[nodiscard]] std::uint64_t module_on(std::size_t m) const noexcept;  // its features' bits
 	// Whether a module's feature works now; true for a name no module has.
 	[[nodiscard, gnu::cold]] bool module_has(char kind, std::string_view name) const noexcept;
+	// A builtin that autoloads was used: its module is loaded from here on, with
+	// that feature on.
+	void note_module_used(char kind, std::string_view name);
 	// The tables above, for a write: made at the first one, saved by a layer.
 	zsh_tables& writable_zsh_tables();
 	void note_modules_changed() noexcept { refresh_recorded_mode(); }
@@ -2686,6 +2689,12 @@ public:
 			(void)args;
 			return math_call_end::no_shell_function;
 		}
+		// Shell code a builtin runs as part of its own work (#372). False when
+		// the shell is leaving from inside it.
+		virtual bool run_in_builtin(std::string_view code) {
+			(void)code;
+			return true;
+		}
 		// zsh's %j (#370): background jobs that have not exited.
 		[[nodiscard]] virtual std::size_t live_jobs() const { return 0; }
 		// Those jobs' process ids, appended (#308: what `kill`, `wait` and
@@ -2716,6 +2725,9 @@ public:
 	// The two prompt questions, through the runner when there is one.
 	bool substitute_prompt(std::string_view text, lesh::tl::string& out) const {
 		return _hook_runner != nullptr && _hook_runner->substitute_prompt(text, out);
+	}
+	bool run_in_builtin(std::string_view code) {
+		return _hook_runner != nullptr && _hook_runner->run_in_builtin(code);
 	}
 	[[nodiscard]] std::size_t live_jobs() const {
 		return _hook_runner != nullptr ? _hook_runner->live_jobs() : 0;

@@ -6011,7 +6011,7 @@ constexpr entry kBuiltins[] = {
 	{"test", builtin_test}, {"[", builtin_test},
 	{"help", builtin_help},
 	{"hash", utility::hash}, {"unhash", builtin_unhash},
-	{"disable", builtin_disable}, {"zmodload", builtin_zmodload},
+	{"disable", builtin_disable}, {"zmodload", builtin_zmodload}, {"zstyle", builtin_zstyle},
 	{"type", utility::type},
 	{"ulimit", utility::ulimit}, {"umask", utility::umask},
 	{"print", builtin_print}, {"printf", builtin_printf},
@@ -6267,6 +6267,8 @@ static_assert(index_finds_every_name(), "the name index lost a kBuiltinTable row
 constexpr const builtin_descriptor* kFirstOfSome =
 	kBuiltinTable.data() + kBuiltinTable.size() - kBashBuiltins - 1 - kZshBuiltins;
 constexpr const builtin_descriptor* kEnable = kFirstOfSome + kZshBuiltins;
+constexpr const builtin_descriptor* kFirstOfModules = kEnable - kModuleBuiltins;
+static_assert(find_core("zstyle") == kFirstOfModules);
 static_assert(find_core("unfunction") == kFirstOfSome && find_core("enable") == kEnable &&
               find_core("shopt") == kEnable + 1);
 
@@ -6279,8 +6281,10 @@ static_assert(find_core("unfunction") == kFirstOfSome && find_core("enable") == 
 	const emulation shell = state.current_emulation().shell;
 	if (core == kEnable)
 		return shell != emulation::sh;
-	return core > kEnable ? shell == emulation::bash
-	                      : shell != emulation::sh && shell != emulation::bash;
+	if (core > kEnable)
+		return shell == emulation::bash;
+	return shell != emulation::sh && shell != emulation::bash &&
+	       (core < kFirstOfModules || state.module_has('b', core->name));
 }
 
 // find_core as `state`'s preset sees the table. One compare on a found row:

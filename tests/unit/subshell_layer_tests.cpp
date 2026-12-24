@@ -791,6 +791,23 @@ TEST_F(SubshellLayerEquivalence, ModulesComeBack) {
 	          "zsh/main\nzsh/parameter\nzsh/main\nzsh/parameter\n");
 }
 
+// #372: styles, one set, changed and deleted in a body, and an `-e` style's code.
+TEST_F(SubshellLayerEquivalence, StylesComeBack) {
+	EXPECT_EQ(run("x=$(zstyle ':a:*' s in; zstyle -s :a:b s v; echo $v); echo \"$x [$(zstyle)]\"\n"
+	              "zstyle ':a:*' s 1; zstyle ':b:*' t 2\n"
+	              "x=$(zstyle ':a:*' s 3; y=$(zstyle -d; zstyle -L; echo none); echo $y; zstyle -L; /bin/echo x; zstyle -d ':b:*'; zstyle -L)\n"
+	              "echo \"$x\"; zstyle -L\n"
+	              "zstyle -e ':e:*' s 'n=$((n+1)); zstyle c d e; reply=($n)'; n=0\n"
+	              "x=$(zstyle -s :e:x s v; echo $v $n; zstyle -L c); echo \"$x\" $n; zstyle -L c; zstyle -s :e:x s v; echo $v $n; zstyle -L c\n"
+	              "f() { local v; zstyle -a :a:x s v; echo in $v; }; f; echo $(f) $(zstyle ':a:*' s 9; f); f | cat; cat <(f)\n"
+	              "trap 'zstyle -s :a:x s v; echo trap $v' USR1; kill -USR1 $$; echo $(zstyle -s :a:x s v; echo $v)\n")
+	              .out,
+	          "in []\nnone\nzstyle ':a:*' s 3\nzstyle ':b:*' t 2\nx\nzstyle ':a:*' s 3\n"
+	          "zstyle ':a:*' s 1\nzstyle ':b:*' t 2\n"
+	          "1 1\nzstyle c d e 0\n1 1\nzstyle c d e\n"
+	          "in 1\nin 1 in 9\nin 1\nin 1\ntrap 1\n1\n");
+}
+
 // #444: math functions, and a call of one is an effect every lane contains:
 // the no-fork lanes for a pure builtin, a here-string and an external included.
 TEST_F(SubshellLayerEquivalence, MathFunctionsAndTheirEffectsStayInside) {
