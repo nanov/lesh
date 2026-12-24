@@ -2395,7 +2395,10 @@ void print_trap(const shell_state& state, int signo, bool include_default) {
 			break;
 		}
 	}
-	std::printf(" %.*s\n", static_cast<int>(name.size()), name.data());
+	// bash lists a signal with its SIG.
+	const bool prefix = signo != kExitTrap && signo < kMaxSignal &&
+	                    state.current_emulation().shell == emulation::bash;
+	std::printf(" %s%.*s\n", prefix ? "SIG" : "", static_cast<int>(name.size()), name.data());
 }
 
 // True for an unsigned decimal integer. POSIX: when `trap`'s first operand is one,
@@ -2435,9 +2438,86 @@ bool is_unsigned_integer(std::string_view text) {
 	return {status, control_flow::normal, 1, failure_kind::operational};
 }
 
-// The sh preset is dash's, which has no DEBUG trap (#428).
-[[nodiscard]] bool no_debug_trap(const shell_state& state) noexcept {
-	return state.current_emulation().shell == emulation::sh;
+// The condition a word names in this preset, or -1. The sh preset is dash's,
+// which has no DEBUG trap (#428). bash has RETURN and not ZERR, and reads a
+// name in either case.
+[[nodiscard]] int condition_named(const shell_state& state, const char* word) {
+	const emulation shell = state.current_emulation().shell;
+	if (shell != emulation::bash) {
+		const int signo = signal_state::trap_condition_number(word);
+		return signo == kDebugTrap && shell == emulation::sh ? -1 : signo;
+	}
+	tl::string name;
+	for (const char* c = word; *c != '\0'; ++c)
+		name.push_back(*c >= 'a' && *c <= 'z' ? static_cast<char>(*c - 'a' + 'A') : *c);
+	if (name.view() == "RETURN")
+		return kReturnTrap;
+	return name.view() == "ZERR" ? -1 : signal_state::trap_condition_number(name.view());
+}
+
+constexpr int kUsage = 2;
+
+// bash's `trap -l`: five to a line.
+void list_signals() {
+	int column = 0;
+	for (int i = 1; i < kMaxSignal; ++i) {
+		const std::string_view name = signal_state::signal_name(i);
+		if (name.empty())
+			continue;
+		++column;
+		std::printf("%2d) SIG%.*s%c", i, static_cast<int>(name.size()), name.data(),
+		            column % 5 == 0 ? '\n' : '\t');
+	}
+	if (column % 5 != 0)
+		std::fputc('\n', stdout);
+}
+
+[[gnu::cold]] builtin_result trap_usage() {
+	std::fputs("trap: usage: trap [-Plp] [[action] signal_spec ...]\n", stderr);
+	return {kUsage, control_flow::normal, 1, failure_kind::operational};
+}
+
+// What bash's `trap` asks before it sets anything: -l, -p, -P and no operand.
+// -p prints only a trap there is, and -P its action alone.
+[[gnu::cold]] builtin_result print_bash_traps(const shell_state& state, char** operands, bool list,
+                                              bool print, bool actions) {
+	constexpr auto answer = [](int status) {
+		return builtin_result{status, control_flow::normal, 1, failure_kind::operational};
+	};
+	if (list) {
+		list_signals();
+		return answer(0);
+	}
+	if (print && actions) {
+		report("trap: cannot specify both -p and -P");
+		return answer(kUsage);
+	}
+	if (*operands == nullptr) {
+		if (actions) {
+			report("trap: -P requires at least one signal name");
+			return answer(kUsage);
+		}
+		for (int signo = 0; signo < kMaxSignal; ++signo)
+			print_trap(state, signo, false);
+		for (const int signo : {kDebugTrap, kZerrTrap, kReturnTrap})
+			print_trap(state, signo, false);
+		return answer(0);
+	}
+	int status = 0;
+	for (; *operands != nullptr; ++operands) {
+		const int signo = condition_named(state, *operands);
+		if (signo < 0) {
+			report("trap: %s: bad signal", *operands);
+			status = 1;
+		} else if (!actions) {
+			print_trap(state, signo, false);
+		} else if (const std::string_view command = state.signals().trap_command(signo);
+		           !command.empty() || state.signals().disposition_of(signo) == disposition::ignore) {
+			std::fwrite(command.data(), 1, command.size(), stdout);
+			std::fputc('\n', stdout);
+		}
+	}
+	return answer(status);
 }
 
 // `trap`'s one option. The OPERAND grammar after it - a lone `-` for reset, a
@@ -2445,11 +2525,18 @@ bool is_unsigned_integer(std::string_view text) {
 // below; only the option scan moved into the table.
 struct trap_opts {
 	bool print_defaults = false;  // -p
+	bool list = false;            // -l, bash's
+	bool actions = false;         // -P, bash's
 };
 
 constexpr auto kTrap = args::spec<trap_opts>(
 	args::option{'p', args::field<&trap_opts::print_defaults>}
 		.help("include conditions left at their default disposition"));
+
+constexpr auto kBashTrap = args::spec<trap_opts>(
+	args::option{'l', args::field<&trap_opts::list>}.help("list the signals with their numbers"),
+	args::option{'p', args::field<&trap_opts::print_defaults>}.help("print the traps that are set"),
+	args::option{'P', args::field<&trap_opts::actions>}.help("print a trap's action alone"));
 
 builtin_result builtin_trap(shell_state& state, char** argv) {
 	signal_state& sigs = state.signals();
@@ -2467,11 +2554,16 @@ builtin_result builtin_trap(shell_state& state, char** argv) {
 	// A BARE HYPHEN is `trap`'s reset ACTION and not an option, and every
 	// `trap - SIG` in both test suites depends on it - the parser knows a one-
 	// character word is an operand, so this no longer needs its own guard.
-	const auto parsed = args::parse(kTrap, argv);
+	const bool bash = state.current_emulation().shell == emulation::bash;
+	const auto parsed = bash ? args::parse(kBashTrap, argv) : args::parse(kTrap, argv);
 	if (parsed.err)
 		return {report_option_error("trap", parsed.err)};
 	const bool include_default = parsed.opts.print_defaults;
 	size_t i = static_cast<size_t>(parsed.rest - argv);
+
+	if (bash && (argv[i] == nullptr || include_default || parsed.opts.list || parsed.opts.actions))
+		return print_bash_traps(state, argv + i, parsed.opts.list, include_default,
+		                        parsed.opts.actions);
 
 	// `trap`, `trap -p` and `trap -p SIG...` all PRINT rather than set. Only the
 	// presence of an action operand makes this a setting call, and after `-p` there
@@ -2479,14 +2571,15 @@ builtin_result builtin_trap(shell_state& state, char** argv) {
 	if (argv[i] == nullptr || include_default) {
 		if (argv[i] == nullptr) {
 			for (int signo = 0; signo < kTrapConditions; ++signo)
-				if (signo != kDebugTrap || !no_debug_trap(state))
+				if (signo != kReturnTrap &&
+				    (signo != kDebugTrap || state.current_emulation().shell != emulation::sh))
 					print_trap(state, signo, include_default);
 			return trap_condition_status(0);
 		}
 		int status = 0;
 		for (; argv[i] != nullptr; ++i) {
-			const int signo = signal_state::trap_condition_number(argv[i]);
-			if (signo < 0 || (signo == kDebugTrap && no_debug_trap(state))) {
+			const int signo = condition_named(state, argv[i]);
+			if (signo < 0) {
 				report("trap: %s: bad signal", argv[i]);
 				status = 1;
 				continue;
@@ -2509,7 +2602,10 @@ builtin_result builtin_trap(shell_state& state, char** argv) {
 		// The POSIX rule: a numeric first operand makes every operand a condition.
 		reset_only = true;
 		first_signal = i;
-	} else if (signal_state::trap_condition_number(action) >= 0 && argv[i + 1] == nullptr) {
+	} else if (bash ? argv[i + 1] == nullptr
+	                : signal_state::trap_condition_number(action) >= 0 && argv[i + 1] == nullptr) {
+		if (bash && condition_named(state, argv[i]) < 0)
+			return trap_usage();
 		// `trap INT` with nothing after it. POSIX specifies only the numeric form,
 		// so this stays conditional on there being no further operands - otherwise
 		// `trap INT USR1` would stop meaning "run the command INT on USR1".
@@ -2519,6 +2615,8 @@ builtin_result builtin_trap(shell_state& state, char** argv) {
 
 	// zsh's `trap -` with no condition: every trap back to its default.
 	if (reset_only && argv[first_signal] == nullptr) {
+		if (bash)
+			return trap_usage();
 		const emulation shell = state.current_emulation().shell;
 		if (shell == emulation::zsh || shell == emulation::lesh)
 			for (int signo = 0; signo < kTrapConditions; ++signo)
@@ -2530,15 +2628,14 @@ builtin_result builtin_trap(shell_state& state, char** argv) {
 
 	int status = 0;
 	for (size_t s = first_signal; argv[s] != nullptr; ++s) {
-		const int signo = signal_state::trap_condition_number(argv[s]);
-		// dash has no DEBUG trap (#428): under sh it names no condition.
-		if (signo < 0 || (signo == kDebugTrap && no_debug_trap(state))) {
+		const int signo = condition_named(state, argv[s]);
+		if (signo < 0) {
 			report("trap: %s: bad signal", argv[s]);
 			status = 1;
 			continue;
 		}
 		if (signo == kZerrTrap)
-			sigs.set_err_spelling(std::string_view{argv[s]} == "ERR");
+			sigs.set_err_spelling(bash || std::string_view{argv[s]} == "ERR");
 		// zsh's LOCAL_TRAPS (#286), a TRAPxxx function this replaces and the
 		// call a zsh EXIT trap belongs to: shell_state's one door.
 		// A lazy fork's parent (#331 phase 4) changes nothing more: its child
@@ -5631,6 +5728,13 @@ builtin_result builtin_continue(shell_state& state, char** argv) {
 }
 
 builtin_result builtin_return(shell_state& state, char** argv) {
+	// bash's has to have something to return from.
+	if (state.current_emulation().shell == emulation::bash && state.scope_level() == 0 &&
+	    state.dot_depth() == 0) [[unlikely]] {
+		report("return: can only `return' from a function or sourced script");
+		return {2, control_flow::normal, 1, failure_kind::operational};
+	}
+	state.status_before_return() = state.last_status();
 	const size_t operand = first_operand(argv);
 	// The same rule `exit` follows, and for the same reason: POSIX gives both the
 	// status of the last command executed, and inside a TRAP ACTION "the last

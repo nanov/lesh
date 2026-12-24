@@ -1,0 +1,69 @@
+# bash's trap (#469), where the Oils cases and debug_trap.spec do not look:
+# RETURN, what `set -E` and `set -T` let through, $BASH_COMMAND, and the
+# statuses of trap itself.
+
+--- traps: RETURN set in a body stays; its $? is the one before `return`
+g() { echo g; }
+f() { trap 'echo RET $?' RETURN; g; echo f; return 3; }
+f; echo $?; trap -p; g
+f2() { false; trap 'echo RET2 $?; false' RETURN; (exit 4); }
+f2; echo $?
+f3() { trap 'return 9' RETURN; trap - RETURN; }; f3; echo $?
+
+--- traps: RETURN after a dot script, and in functions under set -T
+printf 'echo src\nreturn 5\n' >s
+trap 'echo R $?' RETURN
+g() { echo g; }
+g; . ./s; echo $?
+set -T; g; (g); x=$(g); echo "$x"
+f() { trap - RETURN; }; f; g
+
+--- traps: set -T takes DEBUG into calls, once before each body
+f() { echo in f; g; }
+g() { echo in g; }
+trap 'echo "D $LINENO [$BASH_COMMAND]"' DEBUG
+f
+set -T
+f
+(echo sub)
+x=$(echo cs); echo "$x"
+set +T
+
+--- traps: what ERR sees, and once per command that failed
+set -E
+trap 'echo "E $LINENO $? [$BASH_COMMAND]"' ERR
+f() { return 3; }
+f
+g() { false; return 4; }
+g
+h() { f; }
+h
+eval 'false; true'
+{ f; }
+if true; then false; fi
+true | false
+x=$(exit 3)
+( exit 3 )
+f || true; ! f
+
+--- traps: BASH_COMMAND in EXIT and signal traps
+trap 'echo "X $? [$BASH_COMMAND]"' EXIT
+trap 'echo "U $? [$BASH_COMMAND]"' USR1
+kill -USR1 $$
+echo "[$BASH_COMMAND]"
+exit 5
+
+--- traps: trap's own listing and statuses
+trap 'a b' int SigTerm err; trap '' return; trap
+trap -p TERM QUIT ERR; trap -P INT RETURN QUIT; echo $?
+trap -P 2>/dev/null; echo $?
+trap -pP INT 2>/dev/null; echo $?
+trap - 2>/dev/null; echo $?
+trap nosuch 2>/dev/null; echo $?
+trap 'x' NOSUCH USR1 2>/dev/null; echo $?; trap -p USR1
+
+--- traps: errexit after an eval and a dot script that end in a failed &&
+echo 'false && true' >s
+(set -e; eval 'false && true'; echo no); echo $?
+(set -e; . ./s; echo no); echo $?
+(set -e; eval 'false && true' || echo yes)

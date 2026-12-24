@@ -136,6 +136,9 @@ enum class subshell_role {
 	foreground_job,
 };
 
+// bash's one-line text of a command, for $BASH_COMMAND.
+void bash_command_text(lesh::tl::string& out, const syntax::tree& t, syntax::node_index n);
+
 // Where a binding came from (#276); see shell_state::make_origin. At namespace
 // scope so its member initializers are usable inside shell_state's definition.
 struct binding_origin {
@@ -1670,6 +1673,21 @@ public:
 	}
 	// --- bash's shopt (#469, runtime/shopt.h) -------------------------------------
 	[[nodiscard]] bool is_bash_option_list(std::string_view name) const noexcept;
+	// `set -E` and `set -T`: a bit past the table's rows.
+	void set_shopt_bit(uint64_t bit, bool on) noexcept;
+	// Which traps those two let a function and a subshell keep, told to the
+	// trap table: after every write that may have changed them.
+	void note_trace_options() noexcept;
+	// $BASH_COMMAND: the command that runs, or in a trap the one it came
+	// after, which the trap pins as it does $LINENO. The text is made when
+	// something reads it, so a command pays nothing for it.
+	void running_command(lesh::tl::string& out) const;
+	[[nodiscard]] const lesh::tl::string* exchange_command_pin(const lesh::tl::string* text) noexcept {
+		return std::exchange(_command_pin, text);
+	}
+	[[nodiscard]] int& status_before_return() noexcept { return _status_before_return; }
+	// bash's dot scripts running now, where `return` has something to end.
+	[[nodiscard]] uint32_t& dot_depth() noexcept { return _dot_depth; }
 	// What bash settles once at its start: a login shell (`-l`), and `-c`.
 	void set_login_shell(bool on) noexcept { _login_shell = on; }
 	[[nodiscard]] bool login_shell() const noexcept { return _login_shell; }
@@ -1902,8 +1920,8 @@ public:
 	bool change_trap(int signo, trap_change what, std::string_view command = {});
 	// bash's DEBUG trap around a function call or a `.` script (#428):
 	// signal_state's hide and unhide, saved first inside a layer.
-	void hide_debug_trap(signal_state::hidden_debug& out);
-	void unhide_debug_trap(signal_state::hidden_debug& in);
+	void hide_trap(int condition, signal_state::hidden_trap& out);
+	void unhide_trap(int condition, signal_state::hidden_trap& in);
 	// zsh's TRAPxxx: the condition a function of this name is the trap for, -1
 	// for a name that is not one: TRAPZERR, TRAPEXIT, TRAPINT and the rest.
 	[[nodiscard]] static int trap_function_condition(std::string_view name) noexcept;
@@ -2957,6 +2975,10 @@ private:
 		uint32_t unset = 0;        // the ones `unset` made ordinary names
 	};
 	mutable computed_parameters _computed;
+	const lesh::tl::string* _command_pin = nullptr;
+	mutable lesh::tl::string _command_text;
+	uint32_t _dot_depth = 0;
+	int _status_before_return = 0;
 	bool _login_shell = false;
 	bool _runs_command_string = false;
 	// $SHELLOPTS or $BASHOPTS is exported: a child's environment is built anew

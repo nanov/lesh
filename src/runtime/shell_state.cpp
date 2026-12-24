@@ -1085,7 +1085,7 @@ namespace {
 enum class computed : uint8_t {
 	none, random, seconds, ostype, host, machtype, vendor, cputype, username, logname, status,
 	argc, oldpwd, epochseconds, epochrealtime, home, shellopts, bashopts,
-	shell
+	shell, bash_command
 };
 
 struct computed_row { std::string_view name; computed what; uint8_t shells; };
@@ -1101,7 +1101,7 @@ constexpr computed_row kComputedRows[] = {
 	{"HOME", computed::home, kZshHas}, {"EPOCHSECONDS", computed::epochseconds, kBashHas},
 	{"EPOCHREALTIME", computed::epochrealtime, kBashHas},
 	{"SHELLOPTS", computed::shellopts, kBashHas}, {"BASHOPTS", computed::bashopts, kBashHas},
-	{"SHELL", computed::shell, kBashHas},
+	{"SHELL", computed::shell, kBashHas}, {"BASH_COMMAND", computed::bash_command, kBashHas},
 };
 constexpr name_filter kComputedNames = [] {
 	name_filter names;
@@ -1269,6 +1269,15 @@ bool shell_state::lookup_computed(std::string_view name, std::string_view& value
 			length = std::snprintf(text, room, "%s", user->pw_dir);
 			break;
 		}
+		case computed::bash_command:
+			if (_command_pin != nullptr) {
+				value = _command_pin->view();
+				return true;
+			}
+			_command_text.clear();
+			running_command(_command_text);
+			value = _command_text.view();
+			return true;
 		case computed::shell: {
 			const passwd* const user = ::getpwuid(::getuid());
 			if (user == nullptr || user->pw_shell == nullptr)
@@ -5222,16 +5231,16 @@ void shell_state::save_traps() {
 		_signals.save(f.traps);
 }
 
-void shell_state::hide_debug_trap(signal_state::hidden_debug& out) {
+void shell_state::hide_trap(int condition, signal_state::hidden_trap& out) {
 	if (layer_depth() != 0) [[unlikely]]
 		save_traps();
-	_signals.hide_debug(out);
+	_signals.hide_trap(condition, out);
 }
 
-void shell_state::unhide_debug_trap(signal_state::hidden_debug& in) {
+void shell_state::unhide_trap(int condition, signal_state::hidden_trap& in) {
 	if (layer_depth() != 0) [[unlikely]]
 		save_traps();
-	_signals.unhide_debug(in);
+	_signals.unhide_trap(condition, in);
 }
 
 // --- LOCAL_OPTIONS, LOCAL_TRAPS and emulation (#286) ------------------------
@@ -5330,6 +5339,7 @@ void shell_state::install_emulation(emulation_mode mode) {
 	_status_style = statuses_style_of(mode.shell);
 	_records_mask = records_mask_of(_status_style);
 	_signals.set_debug_style(mode.shell == emulation::bash);
+	note_trace_options();
 	if (mode.shell == emulation::bash) {
 		std::string_view ignore;
 		if (lookup("GLOBIGNORE", ignore) && !ignore.empty())
@@ -5382,6 +5392,72 @@ void shell_state::set_shopt(size_t row, bool on) noexcept {
 	note_bash_glob(bash_glob_settings().ignore);
 }
 
+// bash's `$BASH_COMMAND`: the command on one line, as bash prints it - the
+// head of a compound one, no trailing blank but `case`'s.
+void bash_command_text(tl::string& out, const syntax::tree& t, syntax::node_index n) {
+	syntax::deparse_command(out, t, n);
+	if (t[n].kind == syntax::node_kind::subshell) {
+		// `( a; b )`, where the listing has a line for each.
+		tl::string line;
+		std::string_view rest = out.view();
+		while (!rest.empty()) {
+			const size_t eol = rest.find('\n');
+			std::string_view one = rest.substr(0, eol);
+			rest.remove_prefix(eol == std::string_view::npos ? rest.size() : eol + 1);
+			while (!one.empty() && (one.front() == ' ' || one.front() == '\t'))
+				one.remove_prefix(1);
+			if (!line.empty())
+				line.append(line.view() == "(" || one == ")" ? " " : "; ");
+			line.append(one);
+		}
+		out = std::move(line);
+		return;
+	}
+	if (const size_t eol = out.view().find('\n'); eol != std::string_view::npos)
+		out.resize(eol);
+	while (!out.empty() && (out.back() == ' ' || out.back() == '\t'))
+		out.pop_back();
+	if (t[n].kind == syntax::node_kind::case_clause)
+		out.push_back(' ');
+}
+
+void shell_state::set_shopt_bit(uint64_t bit, bool on) noexcept {
+	note_option_write();
+	_options.shopts = on ? _options.shopts | bit : _options.shopts & ~bit;
+	note_trace_options();
+}
+
+void shell_state::note_trace_options() noexcept {
+	uint8_t kept = 0;
+	if ((_options.shopts & shopt::kErrTrace) != 0)
+		kept |= signal_state::kCallErr;
+	if ((_options.shopts & shopt::kFuncTrace) != 0)
+		kept |= signal_state::kCallDebug | signal_state::kCallReturn;
+	_signals.set_inherited_call_traps(kept);
+}
+
+void shell_state::running_command(tl::string& out) const {
+	if (_origin == nullptr)
+		return;
+	const syntax::tree& t = *_origin;
+	for (size_t i = 0; i < t.node_count(); ++i) {
+		const auto n = static_cast<syntax::node_index>(i);
+		switch (t[n].kind) {
+			case syntax::node_kind::simple_command:
+			case syntax::node_kind::case_clause:
+			case syntax::node_kind::conditional:
+			case syntax::node_kind::arith_command:
+			case syntax::node_kind::subshell:
+				if (t.span_of(t[n]).offset == _origin_offset) {
+					bash_command_text(out, t, n);
+					return;
+				}
+				break;
+			default: break;
+		}
+	}
+}
+
 uint32_t shell_state::intern_sticky(sticky_emulation sticky) {
 	for (size_t i = 0; i < _stickies.size(); ++i)
 		if (_stickies[i] == sticky)
@@ -5412,6 +5488,7 @@ void shell_state::put_option_state(const option_state& saved) noexcept {
 	_status_style = statuses_style_of(saved.mode.shell);
 	_records_mask = records_mask_of(_status_style);
 	_signals.set_debug_style(saved.mode.shell == emulation::bash);
+	note_trace_options();
 	refresh_recorded_mode();
 }
 

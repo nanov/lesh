@@ -94,6 +94,26 @@ private:
 	shell_state::lineno_pin _saved;
 };
 
+// bash's $BASH_COMMAND while a trap runs: the command it came after. A null
+// `text` leaves an outer trap's.
+class command_pin_guard : private unwind_canary::guard {
+public:
+	command_pin_guard(shell_state& state, const tl::string* text) noexcept
+		: _state(state), _pinned(text != nullptr),
+		  _saved(_pinned ? state.exchange_command_pin(text) : nullptr) {}
+	~command_pin_guard() {
+		if (_pinned)
+			(void)_state.exchange_command_pin(_saved);
+	}
+	command_pin_guard(const command_pin_guard&) = delete;
+	command_pin_guard& operator=(const command_pin_guard&) = delete;
+
+private:
+	shell_state& _state;
+	bool _pinned;
+	const tl::string* _saved;
+};
+
 // What zsh calls the running code for a diagnostic (shell_state::zsh_frame),
 // set for a call, an `eval` or a dot script and the caller's put back however
 // it ends.
@@ -3226,9 +3246,13 @@ int tree_walking_executor::run_input(std::string_view source, bool echo_when_ver
 		status = run_parsed(parsed);
 		// zsh's EXIT trap reads the line the shell ended on, and nothing knows it
 		// once this tree is gone. run_exit_trap's pin takes it over.
-		if ((_exit_requested || at >= source.size()) && !_defer_exit_trap && _state.like_zsh() &&
-		    _state.signals().disposition_of(kExitTrap) == disposition::handler) [[unlikely]]
-			_state.pin_lineno();
+		if ((_exit_requested || at >= source.size()) && !_defer_exit_trap &&
+		    _state.signals().disposition_of(kExitTrap) == disposition::handler) [[unlikely]] {
+			if (_state.like_zsh())
+				_state.pin_lineno();
+			else if (_state.current_emulation().shell == emulation::bash)
+				_state.running_command(_exit_command);
+		}
 		_state.forget_origin(parsed);
 		// THIS is the prompt an interrupted command returns to (#52). Clearing the
 		// unwind here and not in run_parsed is what makes the interrupt travel out of
@@ -3592,7 +3616,7 @@ int tree_walking_executor::run_command_list(const tree& t, node_index list,
 		// list ends with `$?`, which is this status unless a trap's `return` or
 		// `exit` replaced it.
 		if (status != 0) [[unlikely]] {
-			if (command_failed(status)) {
+			if (command_failed(t, t.child_of(self, i), status)) {
 				status = _state.last_status();
 				break;
 			}
@@ -3601,7 +3625,8 @@ int tree_walking_executor::run_command_list(const tree& t, node_index list,
 	return status;
 }
 
-[[gnu::cold, gnu::noinline]] bool tree_walking_executor::command_failed(int status) {
+[[gnu::cold, gnu::noinline]] bool tree_walking_executor::command_failed(
+	const tree& t, node_index n, int status) {
 	// A body a lazy fork abandoned fails nothing: its child decides (#331).
 	if (_layer_forked) [[unlikely]]
 		return true;
@@ -3611,7 +3636,26 @@ int tree_walking_executor::run_command_list(const tree& t, node_index list,
 	if (!_status_tested && _errexit_suppressed == 0 &&
 	    _state.signals().disposition_of(kZerrTrap) == disposition::handler &&
 	    !zerr_trap_blocked()) {
-		run_zerr_trap(status);
+		// A call left the shell in its body: bash's trap reads the call's line,
+		// and the last command the body ran.
+		tl::string failed;
+		const bool bash = _state.signals().call_traps() != 0;
+		if (bash) {
+			// The last stage is the one that failed.
+			if (t[n].kind == node_kind::pipeline && t[n].children_count != 0)
+				_state.set_command_origin(
+					t, t.span_of(t[t.child_of(t[n], t[n].children_count - 1)]).offset);
+			_state.running_command(failed);
+		}
+		{
+			const shell_state::command_origin left = _state.command_origin_now();
+			if (bash && left.tree != &t)
+				_state.set_command_origin(t, t.span_of(t[n]).offset);
+			const command_pin_guard command{_state, bash ? &failed : nullptr};
+			run_zerr_trap(status);
+			if (bash)
+				_state.restore_command_origin(left);
+		}
 		// What the body's commands left is theirs; this status is still this
 		// command's. Marked done once errexit and errreturn have had it.
 		_status_tested = 0;
@@ -3633,7 +3677,8 @@ int tree_walking_executor::run_command_list(const tree& t, node_index list,
 }
 
 [[gnu::cold, gnu::noinline]] void tree_walking_executor::zerr_on_return(int status) {
-	if (_status_tested != 0 || _errexit_suppressed != 0 ||
+	// bash's ERR waits for the call to have failed.
+	if (_status_tested != 0 || _errexit_suppressed != 0 || _state.signals().call_traps() != 0 ||
 	    _state.signals().disposition_of(kZerrTrap) != disposition::handler ||
 	    zerr_trap_blocked())
 		return;
@@ -3658,7 +3703,7 @@ int tree_walking_executor::run_command_list(const tree& t, node_index list,
 	_state.set_trap_entry_status(status);
 	_zerr_running = true;
 	const bool function = _state.signals().is_function_trap(kZerrTrap);
-	const lineno_pin_guard line{_state, _state.like_zsh()};
+	const lineno_pin_guard line{_state, _state.current_emulation().shell != emulation::sh};
 	const int in_trap = function ? call_trap_function(kZerrTrap)
 	                             : run_source(tl::string{_state.signals().trap_command(kZerrTrap)});
 	_zerr_running = false;
@@ -3693,7 +3738,7 @@ int tree_walking_executor::run_command_list(const tree& t, node_index list,
 //
 // bash (execute_cmd.c): before each simple command, `for` iteration, `case`,
 // `select`, `[[ ]]`, `(( ))` and `for (( ))` clause - not a function body, a
-// `.` script or a subshell (they take it aside; `set -T` is not here), and not
+// `.` script or a subshell without `set -T` (they take it aside), and not
 // inside itself. `$BASH_COMMAND` is the command.
 //
 // Both: `$?` is the command's before and after; `return` in it returns from
@@ -3706,10 +3751,14 @@ int tree_walking_executor::run_command_list(const tree& t, node_index list,
 	const bool function = _state.signals().is_function_trap(kDebugTrap);
 	const tl::string command{_state.signals().trap_command(kDebugTrap)};
 	const int saved = _state.last_status();
-	const char* const name = bash ? "BASH_COMMAND" : "ZSH_DEBUG_CMD";
-	// bash's stays the command a trap interrupted while that trap runs.
-	if (bash ? !_state.trap_entry_status().has_value() : before)
+	static constexpr std::string_view name = "ZSH_DEBUG_CMD";
+	if (!bash && before)
 		(void)_state.set(name, text);
+	// bash's stays the command a trap interrupted while that trap runs.
+	tl::string own;
+	if (bash && !_state.trap_entry_status().has_value())
+		own.assign(text);
+	const command_pin_guard pinned{_state, own.empty() ? nullptr : &own};
 	const bool errexit = _state.opts().exit_on_error;
 	if (!bash && errexit)
 		_state.mutable_opts().exit_on_error = false;
@@ -3786,22 +3835,6 @@ int tree_walking_executor::run_command_list(const tree& t, node_index list,
 	(void)run_debug_trap({}, /*before=*/false);
 }
 
-namespace {
-
-// bash's `$BASH_COMMAND`: the command on one line, as bash prints it - the
-// head of a compound one, no trailing blank but `case`'s.
-void bash_command_text(tl::string& out, const tree& t, node_index n) {
-	syntax::deparse_command(out, t, n);
-	if (const size_t eol = out.view().find('\n'); eol != std::string_view::npos)
-		out.resize(eol);
-	while (!out.empty() && (out.back() == ' ' || out.back() == '\t'))
-		out.pop_back();
-	if (t[n].kind == node_kind::case_clause)
-		out.push_back(' ');
-}
-
-} // namespace
-
 [[gnu::cold, gnu::noinline]] bool tree_walking_executor::debug_before_node(const tree& t,
                                                                           node_index n) {
 	if (_debug_quiet != 0 || _debug_running)
@@ -3826,14 +3859,71 @@ void bash_command_text(tl::string& out, const tree& t, node_index n) {
 	return run_debug_trap(text.view(), /*before=*/true);
 }
 
-[[gnu::cold, gnu::noinline]] void tree_walking_executor::hide_debug_trap() {
-	_hidden_debug.emplace_back();
-	_state.hide_debug_trap(_hidden_debug.back());
+[[gnu::cold, gnu::noinline]] uint8_t tree_walking_executor::hide_call_traps(uint8_t set,
+                                                                           uint8_t kept) {
+	kept |= _state.signals().inherited_call_traps();
+	const auto hidden = static_cast<uint8_t>(set & ~kept);
+	for (const uint8_t bit :
+	     {signal_state::kCallDebug, signal_state::kCallErr, signal_state::kCallReturn})
+		if ((hidden & bit) != 0) {
+			_hidden_traps.emplace_back();
+			_state.hide_trap(signal_state::call_trap_condition(bit), _hidden_traps.back());
+		}
+	return (set & kept & signal_state::kCallDebug) != 0 ? hidden | kDebugInBody : hidden;
 }
 
-[[gnu::cold, gnu::noinline]] void tree_walking_executor::unhide_debug_trap() {
-	_state.unhide_debug_trap(_hidden_debug.back());
-	_hidden_debug.pop_back();
+[[gnu::cold, gnu::noinline]] void tree_walking_executor::unhide_call_traps(uint8_t hidden) {
+	for (const uint8_t bit :
+	     {signal_state::kCallReturn, signal_state::kCallErr, signal_state::kCallDebug})
+		if ((hidden & bit) != 0) {
+			_state.unhide_trap(signal_state::call_trap_condition(bit), _hidden_traps.back());
+			_hidden_traps.pop_back();
+		}
+}
+
+// bash's RETURN (#469): after the body of a function or a dot script, before
+// the caller's traps are back. `$?` is the call's before it and after it.
+[[gnu::cold, gnu::noinline]] void tree_walking_executor::run_return_trap(int& status) {
+	if (_return_running || _exit_requested || _aborting || _flow == control_flow::interrupted)
+		return;
+	const tl::string command{_state.signals().trap_command(kReturnTrap)};
+	const control_flow flow = std::exchange(_flow, control_flow::normal);
+	const std::optional<int> outer = _state.trap_entry_status();
+	const uint8_t tested = _status_tested;
+	// `return 3` leaves `$?` to the trap as the command before it did.
+	const int seen = flow == control_flow::return_from ? _state.status_before_return() : status;
+	_state.set_last_status(seen);
+	_state.set_trap_entry_status(seen);
+	tl::string last;
+	_state.running_command(last);
+	_return_running = true;
+	{
+		const command_pin_guard pinned{_state, &last};
+		const lineno_pin_guard line{_state, true};
+		(void)run_trap_action(kReturnTrap, false, command);
+	}
+	_return_running = false;
+	_state.set_trap_entry_status(outer);
+	_status_tested = tested;
+	if (_exit_requested || _flow == control_flow::interrupted) {
+		status = _state.last_status();
+		return;
+	}
+	if (_flow == control_flow::return_from)
+		status = _state.last_status();
+	_flow = flow;
+	_state.set_last_status(status);
+}
+
+// `set -T`: DEBUG once more before the body, with the call as the command.
+[[gnu::cold, gnu::noinline]] bool tree_walking_executor::debug_before_body(const tree& t,
+                                                                          node_index body) {
+	if (_debug_quiet != 0 || _debug_running)
+		return false;
+	tl::string call;
+	_state.running_command(call);
+	_state.set_command_origin(t, t.span_of(t[body]).offset);
+	return run_debug_trap(call.view(), /*before=*/true);
 }
 
 [[gnu::cold, gnu::noinline]] int tree_walking_executor::run_operand_debugged(const tree& t,
@@ -3853,6 +3943,8 @@ void bash_command_text(tl::string& out, const tree& t, node_index n) {
                                                                                node_index n) {
 	if (_debug_quiet != 0 || _debug_running)
 		return false;
+	// The loop's own line, not the one its last body left.
+	_state.set_command_origin(t, t.span_of(t[n]).offset);
 	tl::string text;
 	bash_command_text(text, t, n);
 	return run_debug_trap(text.view(), /*before=*/true);
@@ -4066,6 +4158,11 @@ void tree_walking_executor::run_pending_traps() {
 		// A shell already on its way out - dash's `: <fifo` that a signal ended -
 		// runs the whole body, and leaves with the status it had.
 		const bool leaving = std::exchange(_exit_requested, false);
+		tl::string last;
+		const bool bash = _state.current_emulation().shell == emulation::bash;
+		if (bash)
+			_state.running_command(last);
+		const command_pin_guard pinned{_state, bash ? &last : nullptr};
 		const int in_trap = run_trap_action(signo, function, command);
 		_trap_running.reset(static_cast<size_t>(signo));
 		_state.set_trap_entry_status(outer);
@@ -4188,6 +4285,7 @@ bool tree_walking_executor::run_exit_trap(int& status) {
 	_state.set_trap_entry_status(_state.last_status());
 	const int in_trap = [&] {
 		const lineno_pin_guard line{_state, _state.like_zsh()};
+		const command_pin_guard last{_state, _exit_command.empty() ? nullptr : &_exit_command};
 		return function ? call_trap_function(kExitTrap) : run_source(command);
 	}();
 	_state.set_trap_entry_status(outer);
@@ -4929,9 +5027,10 @@ int tree_walking_executor::run_for_arith(const tree& t, node_index n) {
 	const std::string_view step = interior.substr(second_semi + 1);
 
 	// bash's DEBUG trap before each clause, as `((clause))` (#428).
-	const auto traced = [this](std::string_view clause) {
+	const auto traced = [&](std::string_view clause) {
 		if ((_state.signals().debug_trap() & signal_state::kDebugNode) == 0) [[likely]]
 			return false;
+		_state.set_command_origin(t, t.span_of(t[n]).offset);
 		tl::string text{"(("};
 		text.append(clause);
 		text.append("))");
@@ -5437,6 +5536,9 @@ int tree_walking_executor::run_eval_builtin(std::string_view source) {
 	const emulation shell = _state.current_emulation().shell;
 	const int status = run_source(source, /*echo_as_read=*/false, {}, /*claim_last=*/false,
 	                              /*whole=*/shell == emulation::zsh || shell == emulation::lesh);
+	// In bash the `eval` is a command that failed, beside the one inside it.
+	if (shell == emulation::bash)
+		_status_tested = 0;
 	// zsh's error abort stops here: the eval returns 1 (abort_to_eval).
 	return contain_abort() ? _state.last_status() : status;
 }
@@ -5508,8 +5610,10 @@ int tree_walking_executor::run_source(std::string_view source, bool echo_as_read
 		nested.reset(nothing_parsed);
 		const shell_state::alias_hold hold{_state};
 		tree parsed = syntax::parse_next_command(nested, source, at, &_state);
-		// A `$( )` or `<( )` body counts its lines from the command it is in.
-		if (claim_last)
+		// A `$( )` or `<( )` body counts its lines from the command it is in,
+		// and so does bash's `eval`. A signal's trap counts from 1.
+		if (claim_last || (file.empty() && !_state.trap_entry_status().has_value() &&
+		                   _state.current_emulation().shell == emulation::bash))
 			parsed.set_outer(outer.tree, outer.offset);
 		// `set -v` writes input to standard error AS IT IS READ, and a dot script is
 		// input: dash echoes each of its commands, in the script's own bytes, right
@@ -5716,20 +5820,25 @@ bool tree_walking_executor::search_path_for_dot(std::string_view name,
 			_state.push_positional(std::span<const std::string_view>{views.data(), views.size()});
 		}
 		// bash's DEBUG trap stays outside the script, as outside a function.
-		const bool debug_hidden =
-			(_state.signals().debug_trap() & signal_state::kDebugNode) != 0;
-		if (debug_hidden) [[unlikely]]
-			hide_debug_trap();
+		uint8_t hidden = _state.signals().call_traps() & signal_state::kCallDebug;
+		if (hidden != 0) [[unlikely]]
+			hidden = hide_call_traps(hidden, 0);
 		// A `break` in the file is not the caller's loop's in zsh.
 		const int caller_loops = _loop_depth;
 		const int caller_hidden = _hidden_loops;
 		if (_state.like_zsh())
 			_loop_depth = _hidden_loops = 0;
+		++_state.dot_depth();
 		status = run_source(source, /*echo_as_read=*/true, path);
+		--_state.dot_depth();
+		if (_state.current_emulation().shell == emulation::bash)
+			_status_tested = 0;  // as after its eval
+		if ((_state.signals().call_traps() & signal_state::kCallReturn) != 0) [[unlikely]]
+			run_return_trap(status);
 		_loop_depth = caller_loops;
 		_hidden_loops = caller_hidden;
-		if (debug_hidden) [[unlikely]]
-			unhide_debug_trap();
+		if (hidden != 0) [[unlikely]]
+			unhide_call_traps(hidden);
 		if (own_args) [[unlikely]]
 			_state.pop_positional();
 	}
@@ -5887,6 +5996,9 @@ int tree_walking_executor::run_function_definition(const tree& t, node_index n) 
 		if (sticky)
 			_state.install_sticky(target.sticky);
 	}
+	// bash's `declare -ft` is about traps, not about xtrace (hide_call_traps).
+	if (_state.current_emulation().shell == emulation::bash)
+		return;
 	if ((target.flags & (shell_state::function_traced | shell_state::function_traced_local)) != 0) {
 		if (!_state.opts().trace) {
 			caller_trace = 0;
@@ -6015,10 +6127,12 @@ bool tree_walking_executor::try_run_function(const tree& t, tl::arena_array<char
 	const bool caller_local = _local_trace;
 	if (((target.sticky | target.flags) != 0) | caller_local) [[unlikely]]
 		enter_flagged_function(target, argv[0], caller_sticky, sticky, caller_trace);
-	// bash's DEBUG trap stays outside the body (#428).
-	const bool debug_hidden = (_state.signals().debug_trap() & signal_state::kDebugNode) != 0;
-	if (debug_hidden) [[unlikely]]
-		hide_debug_trap();
+	// bash's DEBUG, ERR and RETURN traps stay outside the body (#428, #469).
+	uint8_t hidden = _state.signals().call_traps();
+	if (hidden != 0) [[unlikely]]
+		hidden = hide_call_traps(hidden, (target.flags & shell_state::function_traced) != 0
+			                                 ? signal_state::kCallDebug | signal_state::kCallReturn
+			                                 : 0);
 	{
 		// zsh names the function and counts lines from its definition - except
 		// for a body that is not `{ }`, which reports its caller's line.
@@ -6031,13 +6145,18 @@ bool tree_walking_executor::try_run_function(const tree& t, tl::arena_array<char
 		// record in $pipestatus the call records over (#421).
 		const tree& body = *target.tree;
 		const node& outer = body[target.body];
-		status = outer.kind == node_kind::brace_group &&
+		if ((hidden & kDebugInBody) != 0 && debug_before_body(body, target.body)) [[unlikely]]
+			status = _state.last_status();
+		else
+			status = outer.kind == node_kind::brace_group &&
 		                 (outer.flags & syntax::redirected) == 0 && outer.children_count != 0
 		             ? run_node(body, body.child_of(outer, 0))
 		             : run_node(body, target.body);
+		if ((_state.signals().call_traps() & signal_state::kCallReturn) != 0) [[unlikely]]
+			run_return_trap(status);
 	}
-	if (debug_hidden) [[unlikely]]
-		unhide_debug_trap();
+	if (hidden != 0) [[unlikely]]
+		unhide_call_traps(hidden);
 	// Said where the caller is, as zsh says it.
 	if (local_loops && _hidden_loops > 0 &&
 	    (_flow == control_flow::break_loop || _flow == control_flow::continue_loop)) [[unlikely]] {
@@ -6084,8 +6203,9 @@ bool tree_walking_executor::try_run_function(const tree& t, tl::arena_array<char
 		run_function_exit_trap(status);
 	// A function CALL is a command in its own right, so `set -e; f` exits when the
 	// body's last list short-circuited. The exemption stops at the call boundary;
-	// a ZERR trap that ran for the body's last command does not.
-	_status_tested &= kZerrDone;
+	// a ZERR trap that ran for the body's last command does not, except in bash,
+	// where the call is a command that failed too.
+	_status_tested = zsh_loops ? _status_tested & kZerrDone : 0;
 	return true;
 }
 
@@ -11388,7 +11508,7 @@ bool tree_walking_executor::capture_without_fork(const tree& inner, tl::arena_ar
 	}
 	// zsh's DEBUG trap runs before the body's command in the subshell (#428),
 	// where `$(<file)` above runs no command.
-	if ((_state.signals().debug_trap() & signal_state::kDebugList) != 0) [[unlikely]]
+	if ((_state.signals().debug_trap() & signal_state::kDebugSubshell) != 0) [[unlikely]]
 		return false;
 	// ONE SIMPLE COMMAND and nothing else: a program of one child, which the
 	// parser leaves unwrapped when it is neither a pipeline nor an and-or list.
@@ -11777,7 +11897,7 @@ bool tree_walking_executor::capture_in_layer(const tree& inner, std::string_view
 	// zsh's ZERR and DEBUG traps run in a subshell, and their actions could
 	// run anything.
 	if (_state.signals().disposition_of(kZerrTrap) == disposition::handler ||
-	    (_state.signals().debug_trap() & signal_state::kDebugList) != 0) [[unlikely]]
+	    (_state.signals().debug_trap() & signal_state::kDebugSubshell) != 0) [[unlikely]]
 		return false;
 	// `set -x` traces through PS4, which may expand anything; `set -n` runs
 	// nothing, and the child said so with status 0.
@@ -12268,7 +12388,7 @@ bool tree_walking_executor::subshell_fits_layer() const noexcept {
 	if (_state.captured_output() != nullptr)
 		return false;
 	return _state.signals().disposition_of(kZerrTrap) != disposition::handler &&
-	       (_state.signals().debug_trap() & signal_state::kDebugList) == 0;
+	       (_state.signals().debug_trap() & signal_state::kDebugSubshell) == 0;
 }
 
 // THE `( )`'S FORK, SKIPPED (#331 phase 6). The body runs in a layer of this

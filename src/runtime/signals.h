@@ -62,7 +62,10 @@ inline constexpr int kZerrTrap = kMaxSignal;
 // command, so what the command path reads is one byte, signal_state's
 // debug_trap(), and nothing else.
 inline constexpr int kDebugTrap = kMaxSignal + 1;
-inline constexpr int kTrapConditions = kMaxSignal + 2;
+// bash's RETURN (#469): after a function's body and a dot script. In the bash
+// preset alone; no other shell's name leads here.
+inline constexpr int kReturnTrap = kMaxSignal + 2;
+inline constexpr int kTrapConditions = kMaxSignal + 3;
 
 enum class disposition {
 	default_action,  // whatever the signal normally does
@@ -104,21 +107,40 @@ public:
 	// predictable branch.
 	static constexpr uint8_t kDebugList = 1;  // zsh's
 	static constexpr uint8_t kDebugNode = 2;  // bash's
+	// Beside either: a subshell runs it too, zsh's always and bash's under
+	// functrace, so a body that would skip the subshell may not.
+	static constexpr uint8_t kDebugSubshell = 4;
 	[[nodiscard]] uint8_t debug_trap() const noexcept { return _debug; }
+	// THE TRAPS A FUNCTION CALL LOOKS AT (#469), bash's alone: the ones of
+	// DEBUG, ERR and RETURN that have an action. 0 in every other preset and
+	// in a script that sets none, so a call pays one test on its way in and
+	// one, for a RETURN the body set, on its way out.
+	static constexpr uint8_t kCallDebug = 1, kCallErr = 2, kCallReturn = 4;
+	[[nodiscard]] uint8_t call_traps() const noexcept { return _call_traps; }
+	static constexpr int call_trap_condition(uint8_t bit) noexcept {
+		return bit == kCallDebug ? kDebugTrap : bit == kCallErr ? kZerrTrap : kReturnTrap;
+	}
+	// `set -E` and `set -T`: which of the three a function and a subshell keep.
+	void set_inherited_call_traps(uint8_t which) noexcept {
+		_inherited = which;
+		sync_debug();
+	}
+	[[nodiscard]] uint8_t inherited_call_traps() const noexcept { return _inherited; }
 	// The preset's reading, set with the emulation: bash's, or zsh's.
 	void set_debug_style(bool bash) noexcept {
 		_debug_bash = bash;
 		sync_debug();
 	}
-	// bash's function call and `.` (#428): the DEBUG trap is taken aside for
-	// the body and put back after it, unless the body set one of its own.
-	struct hidden_debug {
+	// bash's function call and `.` (#428): one of those three traps is taken
+	// aside for the body and put back after it, unless the body set one of its
+	// own.
+	struct hidden_trap {
 		disposition how = disposition::default_action;
 		lesh::tl::string command;
 		bool function = false;
 	};
-	void hide_debug(hidden_debug& out) noexcept;
-	void unhide_debug(hidden_debug& in) noexcept;
+	void hide_trap(int condition, hidden_trap& out) noexcept;
+	void unhide_trap(int condition, hidden_trap& in) noexcept;
 	// zsh's DEBUG after each command (unsetopt DEBUG_BEFORE_CMD) runs after
 	// the very command that set it, which the list loop, testing the byte
 	// before a command, cannot see. Setting DEBUG raises the pending summary
@@ -408,13 +430,21 @@ private:
 	void reset_debug_for_subshell() noexcept;
 	// debug_trap()'s byte, kept from the DEBUG entry and the preset.
 	uint8_t _debug = 0;
+	uint8_t _call_traps = 0;
+	uint8_t _inherited = 0;
 	bool _debug_bash = false;
 	bool _debug_set = false;
 	void note_debug_set() noexcept;
 	void sync_debug() noexcept {
 		_debug = _entries[kDebugTrap].how != disposition::handler ? 0
-		         : _debug_bash                                    ? kDebugNode
-		                                                          : kDebugList;
+		         : !_debug_bash                                   ? kDebugList | kDebugSubshell
+		         : (_inherited & kCallDebug) != 0                 ? kDebugNode | kDebugSubshell
+		                                                          : kDebugNode;
+		_call_traps = 0;
+		if (_debug_bash)
+			for (const uint8_t bit : {kCallDebug, kCallErr, kCallReturn})
+				if (_entries[call_trap_condition(bit)].how == disposition::handler)
+					_call_traps |= bit;
 	}
 };
 

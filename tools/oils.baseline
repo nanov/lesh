@@ -1479,17 +1479,17 @@ FAIL	sh-specific	builtin-trap:75	trap foo gives non-zero error
 pass	zsh-specific	builtin-trap:75	trap foo gives non-zero error
 pass	zsh-specific	builtin-trap:86	SIGINT and INT are aliases
 pass	common	builtin-trap:100	trap without args prints traps
-FAIL	bash-specific	builtin-trap:114	print trap handler with multiple lines
+pass	bash-specific	builtin-trap:114	print trap handler with multiple lines
 pass	sh-specific	builtin-trap:114	print trap handler with multiple lines
 FAIL	zsh-specific	builtin-trap:114	print trap handler with multiple lines
-FAIL	bash-specific	builtin-trap:134	trap -p is like trap: it prints the handlers and full signal names
+pass	bash-specific	builtin-trap:134	trap -p is like trap: it prints the handlers and full signal names
 FAIL	zsh-specific	builtin-trap:134	trap -p is like trap: it prints the handlers and full signal names
-FAIL	bash-specific	builtin-trap:152	Register the same handler for multiple signals
+pass	bash-specific	builtin-trap:152	Register the same handler for multiple signals
 pass	sh-specific	builtin-trap:152	Register the same handler for multiple signals
 FAIL	sh-specific	builtin-trap:168	Remove multiple handlers with trap -
-FAIL	bash-specific	builtin-trap:186	trap EXIT clears the EXIT trap
+pass	bash-specific	builtin-trap:186	trap EXIT clears the EXIT trap
 pass	sh-specific	builtin-trap:186	trap EXIT clears the EXIT trap
-FAIL	bash-specific	builtin-trap:222	trap 0 is equivalent to trap EXIT
+pass	bash-specific	builtin-trap:222	trap 0 is equivalent to trap EXIT
 pass	sh-specific	builtin-trap:222	trap 0 is equivalent to trap EXIT
 pass	zsh-specific	builtin-trap:242	trap 1 is equivalent to SIGHUP; HUP is equivalent to SIGHUP
 pass	common	builtin-trap:265	trap 0 2 resets EXIT AND SIGINT
@@ -1515,18 +1515,18 @@ pass	sh-specific	builtin-trap:529	trap INT, sleep, SIGINT: non-interactively
 FAIL	zsh-specific	builtin-trap:529	trap INT, sleep, SIGINT: non-interactively
 pass	common	builtin-trap:553	trap EXIT, sleep, SIGINT: non-interactively
 pass	sh-specific	builtin-trap:562	Remove trap with an unsigned integer
-FAIL	bash-specific	builtin-trap:606	trap '' sets handler to empty string (SIG_IGN)
+pass	bash-specific	builtin-trap:606	trap '' sets handler to empty string (SIG_IGN)
 pass	sh-specific	builtin-trap:606	trap '' sets handler to empty string (SIG_IGN)
-FAIL	bash-specific	builtin-trap:623	trap '' with multiple signals
+pass	bash-specific	builtin-trap:623	trap '' with multiple signals
 pass	sh-specific	builtin-trap:623	trap '' with multiple signals
 pass	common	builtin-trap:641	trap with command.NoOp - check internal invariant
-FAIL	bash-specific	builtin-trap-bash:15	trap -l
+pass	bash-specific	builtin-trap-bash:15	trap -l
 pass	bash-specific	builtin-trap-bash:20	trap -p
 FAIL	zsh-specific	builtin-trap-bash:20	trap -p
 FAIL	zsh-specific	builtin-trap-bash:38	trap -p in child is BUGGY in bash
 pass	zsh-specific	builtin-trap-bash:62	trap DEBUG ignores $?
 pass	bash-specific	builtin-trap-bash:89	but trap DEBUG respects errexit
-FAIL	bash-specific	builtin-trap-bash:110	trap DEBUG with 'return'
+pass	bash-specific	builtin-trap-bash:110	trap DEBUG with 'return'
 pass	zsh-specific	builtin-trap-bash:146	trap DEBUG with 'exit'
 pass	bash-specific	builtin-trap-bash:166	trap DEBUG with non-compound commands
 pass	zsh-specific	builtin-trap-bash:166	trap DEBUG with non-compound commands
@@ -1543,20 +1543,20 @@ pass	zsh-specific	builtin-trap-bash:310	trap DEBUG and pipeline (lastpipe differ
 pass	bash-specific	builtin-trap-bash:362	trap DEBUG function call
 pass	zsh-specific	builtin-trap-bash:362	trap DEBUG function call
 pass	zsh-specific	builtin-trap-bash:396	trap DEBUG case
-FAIL	bash-specific	builtin-trap-bash:423	trap DEBUG for each
+pass	bash-specific	builtin-trap-bash:423	trap DEBUG for each
 pass	zsh-specific	builtin-trap-bash:423	trap DEBUG for each
-FAIL	bash-specific	builtin-trap-bash:462	trap DEBUG for expr
+pass	bash-specific	builtin-trap-bash:462	trap DEBUG for expr
 pass	zsh-specific	builtin-trap-bash:462	trap DEBUG for expr
 pass	bash-specific	builtin-trap-bash:497	trap DEBUG if while
 pass	zsh-specific	builtin-trap-bash:497	trap DEBUG if while
-FAIL	bash-specific	builtin-trap-bash:519	trap RETURN
-FAIL	bash-specific	builtin-trap-bash:552	Compare trap DEBUG vs. trap ERR
+pass	bash-specific	builtin-trap-bash:519	trap RETURN
+pass	bash-specific	builtin-trap-bash:552	Compare trap DEBUG vs. trap ERR
 pass	zsh-specific	builtin-trap-bash:552	Compare trap DEBUG vs. trap ERR
 pass	bash-specific	builtin-trap-bash:594	Combine DEBUG trap and USR1 trap
 pass	zsh-specific	builtin-trap-bash:594	Combine DEBUG trap and USR1 trap
 pass	bash-specific	builtin-trap-bash:616	Combine ERR trap and USR1 trap
 pass	zsh-specific	builtin-trap-bash:616	Combine ERR trap and USR1 trap
-FAIL	bash-specific	builtin-trap-bash:635	Combine DEBUG trap and ERR trap
+pass	bash-specific	builtin-trap-bash:635	Combine DEBUG trap and ERR trap
 pass	zsh-specific	builtin-trap-bash:635	Combine DEBUG trap and ERR trap
 pass	zsh-specific	builtin-trap-err:15	trap can use original $LINENO
 pass	zsh-specific	builtin-trap-err:29	trap ERR and set -o errexit
@@ -1565,19 +1565,19 @@ pass	zsh-specific	builtin-trap-err:72	trap ERR and if statement
 pass	zsh-specific	builtin-trap-err:85	trap ERR and || conditional
 pass	zsh-specific	builtin-trap-err:101	trap ERR and pipeline
 pass	zsh-specific	builtin-trap-err:127	trap ERR pipelines without simple commands
-FAIL	bash-specific	builtin-trap-err:174	Pipeline group quirk
+pass	bash-specific	builtin-trap-err:174	Pipeline group quirk
 pass	zsh-specific	builtin-trap-err:174	Pipeline group quirk
 pass	zsh-specific	builtin-trap-err:188	trap ERR does not run in errexit situations
-FAIL	bash-specific	builtin-trap-err:223	trap ERR doesn't run in subprograms - subshell, command sub, async
+pass	bash-specific	builtin-trap-err:223	trap ERR doesn't run in subprograms - subshell, command sub, async
 pass	zsh-specific	builtin-trap-err:223	trap ERR doesn't run in subprograms - subshell, command sub, async
-FAIL	bash-specific	builtin-trap-err:245	set -o errtrace: trap ERR runs in subprograms
-FAIL	bash-specific	builtin-trap-err:275	trap ERR doesn't run with &
+pass	bash-specific	builtin-trap-err:245	set -o errtrace: trap ERR runs in subprograms
+pass	bash-specific	builtin-trap-err:275	trap ERR doesn't run with &
 pass	zsh-specific	builtin-trap-err:275	trap ERR doesn't run with &
-FAIL	bash-specific	builtin-trap-err:288	set -o errtrace: trap ERR with &
-FAIL	bash-specific	builtin-trap-err:312	trap ERR not active in shell functions in (bash behavior)
+pass	bash-specific	builtin-trap-err:288	set -o errtrace: trap ERR with &
+pass	bash-specific	builtin-trap-err:312	trap ERR not active in shell functions in (bash behavior)
 pass	zsh-specific	builtin-trap-err:312	trap ERR not active in shell functions in (bash behavior)
-FAIL	bash-specific	builtin-trap-err:330	set -o errtrace - trap ERR runs in shell functions
-FAIL	bash-specific	builtin-trap-err:370	set -o errtrace - trap ERR runs in shell functions (LINENO)
+pass	bash-specific	builtin-trap-err:330	set -o errtrace - trap ERR runs in shell functions
+pass	bash-specific	builtin-trap-err:370	set -o errtrace - trap ERR runs in shell functions (LINENO)
 pass	zsh-specific	builtin-trap-err:410	trap ERR with "atoms": assignment (( [[
 pass	zsh-specific	builtin-trap-err:436	trap ERR with for,  case, { }
 pass	zsh-specific	builtin-trap-err:523	trap ERR
@@ -1919,7 +1919,7 @@ pass	bash-specific	exit-status:10	Truncating 'exit' status
 FAIL	sh-specific	exit-status:10	Truncating 'exit' status
 FAIL	bash-specific	exit-status:46	Truncating 'return' status
 FAIL	sh-specific	exit-status:46	Truncating 'return' status
-FAIL	bash-specific	exit-status:83	subshell OverflowError https://github.com/oilshell/oil/issues/996
+pass	bash-specific	exit-status:83	subshell OverflowError https://github.com/oilshell/oil/issues/996
 FAIL	sh-specific	exit-status:83	subshell OverflowError https://github.com/oilshell/oil/issues/996
 pass	zsh-specific	exit-status:83	subshell OverflowError https://github.com/oilshell/oil/issues/996
 FAIL	sh-specific	exit-status:189	func subshell OverflowError https://github.com/oilshell/oil/issues/996
@@ -2839,11 +2839,11 @@ pass	common	smoke:103	subshell
 pass	common	smoke:111	for loop
 pass	common	smoke:123	vars
 pass	common	strict-options:37	Sourcing a script that returns at the top level
-FAIL	bash-specific	strict-options:49	top level control flow
+pass	bash-specific	strict-options:49	top level control flow
 pass	sh-specific	strict-options:49	top level control flow
-FAIL	bash-specific	strict-options:65	errexit and top-level control flow
+pass	bash-specific	strict-options:65	errexit and top-level control flow
 pass	sh-specific	strict-options:65	errexit and top-level control flow
-FAIL	bash-specific	strict-options:88	return at top level is an error
+pass	bash-specific	strict-options:88	return at top level is an error
 pass	sh-specific	strict-options:88	return at top level is an error
 FAIL	bash-specific	strict-options:96	continue at top level is NOT an error
 pass	sh-specific	strict-options:96	continue at top level is NOT an error

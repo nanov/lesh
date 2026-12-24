@@ -23,10 +23,12 @@ struct set_name {
 	std::string_view name;
 	char letter = '\0';
 	bool lacking = false;
+	uint64_t bit = 0;  // the option's own, in options::shopts
 };
 constexpr std::array kSetNames = {
 	set_name{"allexport", 'a'}, set_name{"braceexpand", 'B'}, set_name{"emacs"},
-	set_name{"errexit", 'e'}, set_name{"errtrace", 'E', true}, set_name{"functrace", 'T', true},
+	set_name{"errexit", 'e'}, set_name{"errtrace", 'E', false, shopt::kErrTrace},
+	set_name{"functrace", 'T', false, shopt::kFuncTrace},
 	set_name{"hashall", 'h'}, set_name{"histexpand", 'H'}, set_name{"history", '\0', true},
 	set_name{"ignoreeof"}, set_name{"interactive-comments"}, set_name{"keyword", 'k', true},
 	set_name{"monitor", 'm'}, set_name{"noclobber", 'C'}, set_name{"noexec", 'n'},
@@ -52,6 +54,8 @@ bool set_name_on(const shell_state& state, const set_name& one) {
 		return state.interactive();
 	if (one.name == "monitor")
 		return state.opts().monitor || state.forms_process_groups();
+	if (one.bit != 0)
+		return (state.opts().shopts & one.bit) != 0;
 	return !one.lacking && query_option(state, spelling(one)) == option_query::on;
 }
 
@@ -90,6 +94,10 @@ option_change set_bash_option(shell_state& state, std::string_view name, bool en
 		return option_change::unknown;
 	if (one->lacking)
 		return enable == set_name_on(state, *one) ? option_change::applied : option_change::refused;
+	if (one->bit != 0) {
+		state.set_shopt_bit(one->bit, enable);
+		return option_change::applied;
+	}
 	if (one->name == "monitor") {
 		state.mutable_opts().monitor = enable;
 		return option_change::applied;

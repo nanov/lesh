@@ -400,7 +400,7 @@ private:
 	[[nodiscard]] bool zsh_command_failed(int status);
 	// A command of a list failed: zsh's ZERR trap, then errexit, printexitvalue
 	// and errreturn, all out of line. True to end the list, with `$?`.
-	[[nodiscard]] bool command_failed(int status);
+	[[nodiscard]] bool command_failed(const syntax::tree& t, syntax::node_index n, int status);
 	// Runs the ZERR trap for a command that failed with `status`.
 	void run_zerr_trap(int status);
 	// ZERR for a `return` with a failing status, as the unwind leaves a list.
@@ -417,9 +417,14 @@ private:
 	// bash's, for a text of its own: a `for` iteration, a `for (( ))` clause.
 	[[nodiscard]] bool debug_before_text(std::string_view text);
 	[[nodiscard]] bool debug_before_iteration(const syntax::tree& t, syntax::node_index n);
-	// bash's function call and `.`: the trap aside for the body, then back.
-	void hide_debug_trap();
-	void unhide_debug_trap();
+	// bash's function call and `.`: of the traps `set` (signal_state's
+	// call_traps bits), those the body does not keep are put aside, then back.
+	// kDebugInBody in the answer says it keeps DEBUG.
+	static constexpr uint8_t kDebugInBody = 0x80;
+	[[nodiscard]] uint8_t hide_call_traps(uint8_t set, uint8_t kept);
+	void unhide_call_traps(uint8_t hidden);
+	void run_return_trap(int& status);
+	[[nodiscard]] bool debug_before_body(const syntax::tree& t, syntax::node_index body);
 	// bash's before a fork: the trap runs in the parent for each simple
 	// command a pipeline or a `&` starts, as bash's does; true to skip.
 	[[nodiscard]] bool debug_before_fork(const syntax::tree& t, syntax::node_index n);
@@ -1979,7 +1984,10 @@ private:
 	bool _debug_running = false;
 	uint32_t _debug_quiet = 0;
 	// bash's DEBUG traps the calls running now took aside, innermost last.
-	tl::vector<signal_state::hidden_debug> _hidden_debug;
+	tl::vector<signal_state::hidden_trap> _hidden_traps;
+	bool _return_running = false;
+	// bash's $BASH_COMMAND in the EXIT trap: the shell's last command.
+	tl::string _exit_command;
 	// The process substitutions the commands being run have started (#400),
 	// innermost last. Last, so no member a command reads moves.
 	tl::vector<process_sub> _process_subs;

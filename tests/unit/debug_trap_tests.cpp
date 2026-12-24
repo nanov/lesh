@@ -50,22 +50,29 @@ TEST_F(TrapDebugFlag, ZeroUntilATrapWithAnActionIsSet) {
 	EXPECT_EQ(run("trap '' DEBUG"), 0);
 	EXPECT_EQ(flag(), 0);
 	EXPECT_EQ(run("trap ': x' DEBUG"), 0);
-	EXPECT_EQ(flag(), signal_state::kDebugList);
+	EXPECT_EQ(flag(), signal_state::kDebugList | signal_state::kDebugSubshell);
 	EXPECT_EQ(run("trap - DEBUG"), 0);
 	EXPECT_EQ(flag(), 0);
 	EXPECT_EQ(run("TRAPDEBUG() { :; }"), 0);
-	EXPECT_EQ(flag(), signal_state::kDebugList);
+	EXPECT_EQ(flag(), signal_state::kDebugList | signal_state::kDebugSubshell);
 	EXPECT_EQ(run("unfunction TRAPDEBUG"), 0);
 	EXPECT_EQ(flag(), 0);
 }
 
 TEST_F(TrapDebugFlag, TheStyleFollowsThePreset) {
 	EXPECT_EQ(run("trap ': x' DEBUG"), 0);
-	EXPECT_EQ(flag(), signal_state::kDebugList);
+	EXPECT_EQ(flag(), signal_state::kDebugList | signal_state::kDebugSubshell);
 	state.install_emulation({emulation::bash, true});
 	EXPECT_EQ(flag(), signal_state::kDebugNode);
+	EXPECT_EQ(state.signals().call_traps(), signal_state::kCallDebug);
+	EXPECT_EQ(run("set -T"), 0);
+	EXPECT_EQ(flag(), signal_state::kDebugNode | signal_state::kDebugSubshell);
+	EXPECT_EQ(run("set +T; trap - DEBUG; trap x ERR RETURN"), 0);
+	EXPECT_EQ(state.signals().call_traps(), signal_state::kCallErr | signal_state::kCallReturn);
+	EXPECT_EQ(run("trap - ERR RETURN; trap ': x' DEBUG"), 0);
 	state.install_emulation({emulation::zsh, true});
-	EXPECT_EQ(flag(), signal_state::kDebugList);
+	EXPECT_EQ(state.signals().call_traps(), 0);  // so a call there tests one zero byte
+	EXPECT_EQ(flag(), signal_state::kDebugList | signal_state::kDebugSubshell);
 }
 
 TEST_F(TrapDebugFlag, ShRefusesItAndAFunctionIsNotATrap) {
@@ -204,5 +211,5 @@ TEST_F(TrapDebug, ShRefusesIt) {
 	EXPECT_EQ(run("TRAPDEBUG() { echo D; }; echo a\n", "--emulate sh").out, "a\n");
 	// `trap -p` lists no condition that `trap` would then refuse (yash's trap-p.tst).
 	EXPECT_EQ(run("trap -p | grep DEBUG\n", "--emulate sh").out, "");
-	EXPECT_EQ(run("trap -p | grep DEBUG\n", "--emulate bash").out, "trap -- - DEBUG\n");
+	EXPECT_EQ(run("trap : DEBUG; trap -p | grep DEBUG\n", "--emulate bash").out, "trap -- ':' DEBUG\n");
 }
