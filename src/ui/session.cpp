@@ -1029,6 +1029,7 @@ session::session(runtime::shell_state& state, tl::buffer_pool& pool,
 	context.actions().host_prompt = &_prompt_engine;
 
 	_console.emplace(context);
+	_console->read_shell(_state);
 	// `bind` reaches the keymaps through here and by no other route, and only for
 	// as long as this session lives (#118, #134).
 	_state.set_binding_console(&*_console);

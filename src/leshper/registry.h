@@ -305,6 +305,13 @@ struct lesh_registry {
 	// NOT const: configuring is the point of the door.
 	void* host_prompt = nullptr;
 
+	// What a paste becomes before it lands (#418), or null: a zsh rc file's
+	// `zle -N bracketed-paste bracketed-paste-magic`, which is the host's to
+	// answer. False leaves the text as it came.
+	bool (*rewrite_paste)(void* userdata, std::string_view pasted,
+	                      lesh::tl::small_string& into) = nullptr;
+	void* rewrite_paste_data = nullptr;
+
 	// THE KEYMAPS, BORROWED (#259). `lesh_keymap_*` take the registry - the one
 	// long-lived handle a binding keeps - and the keymap table is its sibling in
 	// `editing_context`, which points this at it on construction. Null for a

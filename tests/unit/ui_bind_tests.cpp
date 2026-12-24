@@ -1120,3 +1120,69 @@ TEST(UiBind, AcceptsZleWidgetNamesAsAliasesOfItsActions) {
 	EXPECT_NE(lacking.output.find("copy-prev-word: no lesh equivalent"), std::string::npos);
 	EXPECT_EQ(bound(context, "emacs", "<C-g>"), "delete_backward_word");
 }
+
+// #418: zsh's url-quote-magic and bracketed-paste-magic, natively. Each line is
+// what zsh 5.9 has in $BUFFER for the same keys.
+TEST(UiBindkey, UrlQuoteMagicEscapesWhatIsTypedInAUrl) {
+	state s;
+	lesh::runtime::shell_state shell;
+	leshper_binding_console console{context_of(s)};
+	console.read_shell(shell);
+	g_test_console = &console;
+	const auto typed = [&](std::string_view keys) {
+		(void)step(s, set_buffer{s.gen, {}, 0});
+		type(s, keys);
+		return std::string{s.buffer.text()};
+	};
+	const auto pasted = [&](std::string_view before, std::string_view text) {
+		(void)typed(before);
+		(void)step(s, paste_event{lesh::tl::small_string{text}});
+		return std::string{s.buffer.text()};
+	};
+	EXPECT_EQ(typed("echo http://x/?a&b"), "echo http://x/?a&b");
+	EXPECT_EQ(pasted("echo ", "http://x/?a&b"), "echo http://x/?a&b");
+
+	EXPECT_EQ(run_bind({"zle", "-N", "self-insert", "url-quote-magic"}).status, 0);
+	for (const auto& [keys, line] : std::vector<std::pair<std::string_view, std::string_view>>{
+	         {"echo http://a.b/c?d=e&f=g*h[1]#x", "echo http://a.b/c\\?d\\=e\\&f\\=g\\*h\\[1\\]\\#x"},
+	         {"echo https://a.b/(x){y,z}^~|;<>!=q", "echo https://a.b/\\(x\\)\\{y,z\\}\\^\\~\\|\\;\\<\\>\\!\\=q"},
+	         {"echo ftp://x/?", "echo ftp://x/\\?"},
+	         {"echo file://x/?", "echo file://x/?"},
+	         {"echo gopher://x/?", "echo gopher://x/?"},
+	         {"echo foo?&", "echo foo?&"},
+	         {"echo http?", "echo http?"},
+	         {"echo HTTP://x/?", "echo HTTP://x/?"},
+	         {"echo x=http://x/?", "echo x=http://x/?"},
+	         {"a|http://x/?", "a|http://x/\\?"},
+	         {"{http://x/?", "{http://x/\\?"},
+	         {"echo \"http://x/?a&", "echo \"http://x/?a&"},
+	         {"echo 'a b' http://x/?", "echo 'a b' http://x/\\?"},
+	         {"echo http://x/'?'?", "echo http://x/'?'\\?"},
+	         {"echo http://x/\\??", "echo http://x/\\?\\?"},
+	         {"echo http://x/\\\\?", "echo http://x/\\\\\\?"},
+	         {"echo $(echo http://x/?", "echo $(echo http://x/?"},
+	         {"echo $(echo (a) b) http://x/?", "echo $(echo (a) b) http://x/\\?"},
+	         {"noglob curl ftp://x/?a&b", "noglob curl ftp://x/?a\\&b"},
+	         {"noglob curl http://x/?a&b", "noglob curl http://x/\\?a\\&b"}})
+		EXPECT_EQ(typed(keys), line);
+	// A paste is literal until its own widget is asked for.
+	EXPECT_EQ(pasted("echo ", "http://x/?a&b"), "echo http://x/?a&b");
+
+	EXPECT_EQ(run_bind({"zle", "-N", "bracketed-paste", "bracketed-paste-magic"}).status, 0);
+	EXPECT_EQ(pasted("echo ", "http://x/?a&b 'http://x/?' http://y/?c\nls ?"),
+	          "echo http://x/\\?a\\&b 'http://x/?' http://y/\\?c\nls ?");
+	EXPECT_EQ(pasted("echo ", "ls *.c; rm ?"), "echo ls *.c; rm ?");
+	(void)run_bind({"bind", "<C-t>", "undo"});
+	press(s, U'\x14');   // one undo entry
+	EXPECT_EQ(std::string(s.buffer.text()), "echo ");
+
+	EXPECT_EQ(run_bind({"zle", "-N", "bracketed-paste", "bracketed-paste-url-magic"}).status, 0);
+	EXPECT_EQ(pasted("echo ", "http://x/?a&b"), "echo 'http://x/?a&b'");
+	EXPECT_EQ(pasted("echo ", "see http://x/?a"), "echo see http://x/?a");
+
+	// Another widget, or none, is the plain key again.
+	EXPECT_EQ(run_bind({"zle", "-D", "bracketed-paste", "self-insert"}).status, 0);
+	EXPECT_EQ(typed("echo http://x/?"), "echo http://x/?");
+	EXPECT_EQ(pasted("echo ", "http://x/?a&b"), "echo http://x/?a&b");
+	g_test_console = nullptr;
+}

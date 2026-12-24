@@ -17,6 +17,8 @@
 
 namespace lesh::runtime {
 
+struct style_values;
+
 // The POSIX builtin set. See issue #24.
 //
 // A builtin runs in THIS process, which is the whole point: `cd` in a forked
@@ -1022,6 +1024,9 @@ int math_functions(shell_state& state, char** operands, bool remove, bool string
 // zsh's modules (#347), over runtime/zsh_modules.h.
 builtin_result builtin_zmodload(shell_state& state, char** argv);
 builtin_result builtin_zstyle(shell_state& state, char** argv);
+// The values `zstyle` holds for style `name` in `context`, or null.
+[[nodiscard]] const style_values* style_row(const shell_state& state, std::string_view context,
+                                            std::string_view name) noexcept;
 builtin_result builtin_zparseopts(shell_state& state, char** argv);
 builtin_result builtin_zformat(shell_state& state, char** argv);
 builtin_result builtin_strftime(shell_state& state, char** argv);

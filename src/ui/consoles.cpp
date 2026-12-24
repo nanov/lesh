@@ -1,4 +1,5 @@
 #include "ui/consoles.h"
+#include "runtime/url_quote.h"
 
 #include "leshper/abi.h"
 #include "leshper/decode.h"
@@ -388,10 +389,61 @@ bool leshper_binding_console::widget_action(std::string_view name,
 	return true;
 }
 
+void leshper_binding_console::take_magic(std::string_view widget, std::string_view function) {
+	lesh_registry* const registry = &context().actions();
+	if (widget == "self-insert") {
+		const bool on = function == "url-quote-magic";
+		if (on == _typed_magic)
+			return;
+		_typed_magic = on;
+		// `self_insert` is what a printable key runs, by name. `.self_insert`
+		// is the editor's own, which nothing can take away.
+		lesh_action_fn plain = nullptr;
+		void* plain_data = nullptr;
+		if (lesh_action_lookup(registry, ".self_insert", &plain, &plain_data) != LESH_OK)
+			return;
+		(void)lesh_action_register(registry, "self_insert", on ? &run_url_insert : plain,
+		                           on ? this : plain_data);
+	} else {
+		_paste_magic = function == "bracketed-paste-magic";
+		_paste_url_magic = function == "bracketed-paste-url-magic";
+	}
+	// bracketed-paste-magic puts a paste through what `self-insert` is.
+	const bool rewrites = _paste_url_magic || (_paste_magic && _typed_magic);
+	registry->rewrite_paste = nullptr;
+	registry->rewrite_paste_data = this;
+	if (rewrites)
+		registry->rewrite_paste = [](void* self, std::string_view pasted, tl::small_string& into) {
+			const auto& console = *static_cast<const leshper_binding_console*>(self);
+			return runtime::rewrite_paste(*console._shell,
+			                              console._paste_url_magic ? runtime::paste_magic::whole_url
+			                                                       : runtime::paste_magic::as_typed,
+			                              pasted, into);
+		};
+}
+
+std::int32_t leshper_binding_console::run_url_insert(lesh_editor* editor,
+                                                     const lesh_invocation* how, void* record) {
+	const auto& console = *static_cast<const leshper_binding_console*>(record);
+	std::size_t cursor = 0;
+	if (how == nullptr || how->keys_length != 1 || lesh_cursor_get(editor, &cursor) != LESH_OK)
+		return lesh_action_invoke(editor, ".self_insert", how);
+	tl::small_string left;
+	left.resize(cursor);
+	std::size_t length = 0;
+	if (lesh_buffer_read(editor, 0, cursor, left.data(), left.size(), &length) != LESH_OK ||
+	    !runtime::url_quote_wants(*console._shell, left.view(), how->keys[0]))
+		return lesh_action_invoke(editor, ".self_insert", how);
+	const char escaped[2] = {'\\', how->keys[0]};
+	return lesh_buffer_replace(editor, cursor, cursor, escaped, sizeof escaped);
+}
+
 bool leshper_binding_console::define_widget(std::string_view name, std::string_view function) {
 	tl::small_string action;
 	if (!widget_action(name, action))
 		return false;
+	if (_shell != nullptr && (name == "self-insert" || name == "bracketed-paste"))
+		take_magic(name, function);
 	for (const auto& one : _widgets)
 		if (one->name == name)
 			one->function.assign(function);
