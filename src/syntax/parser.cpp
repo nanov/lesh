@@ -251,6 +251,10 @@ public:
 		_zsh_grammar = (grammar & alias_source::zsh_grammar) != 0;
 		_amp_redirects = (grammar & alias_source::amp_redirects) != 0;
 		_posix_declarations = (grammar & alias_source::posix_declarations_take_lists) != 0;
+		if ((grammar & alias_source::words_disabled) != 0) [[unlikely]] {
+			_words_disabled = true;
+			_first_gated = reserved{};
+		}
 		_brace_words = _close_braces && _zsh_grammar;
 		_lexer.allow_word_groups(_word_groups);
 		_ksh_groups = (grammar & alias_source::ksh_groups_in_words) != 0;
@@ -505,8 +509,12 @@ private:
 
 	[[nodiscard]] reserved peek_reserved() const noexcept {
 		const reserved r = peek_reserved_word();
-		if (r >= reserved::kw_end) [[unlikely]]
-			return gated_reserved(r);
+		if (r >= _first_gated) [[unlikely]] {
+			if (r == reserved::none ||
+			    (_words_disabled && _aliases->reserved_word_disabled(text_of_token(_index))))
+				return reserved::none;
+			return r >= reserved::kw_end ? gated_reserved(r) : r;
+		}
 		return r;
 	}
 
@@ -3417,6 +3425,9 @@ private:
 	bool _posix_declarations = false;
 	bool _process_subs = false;  // `<(...)` and `>(...)` (#400)
 	bool _equals_subs = false;   // zsh's `=(...)`
+	// Where peek_reserved has to ask: at `none` while a word is disabled.
+	reserved _first_gated = reserved::kw_end;
+	bool _words_disabled = false;
 	// zsh's `{` and `}` inside words: _close_braces in its grammar. See
 	// split_opening_brace.
 	bool _brace_words = false;

@@ -5918,6 +5918,7 @@ constexpr entry kBuiltins[] = {
 	{"test", builtin_test}, {"[", builtin_test},
 	{"help", builtin_help},
 	{"hash", utility::hash}, {"unhash", builtin_unhash},
+	{"disable", builtin_disable}, {"enable", builtin_disable},
 	{"type", utility::type},
 	{"ulimit", utility::ulimit}, {"umask", utility::umask},
 	{"print", builtin_print}, {"printf", builtin_printf},
@@ -6169,16 +6170,20 @@ static_assert(index_finds_every_name(), "the name index lost a kBuiltinTable row
 // is: under the sh and bash presets the names are not found, as dash and bash
 // have it. `builtin` stays in every preset; bash has it. And bash's own
 // (#469), `shopt` first, are builtins in its preset alone.
-constexpr const builtin_descriptor* kFirstOfSome =
-	kBuiltinTable.data() + (kBuiltinTable.size() - kBashBuiltins - kZshBuiltins);
+constexpr const builtin_descriptor* kFirstOfSome = kGatedBuiltins;
 static_assert(find_core("unfunction") == kFirstOfSome && find_core("unhash") == kFirstOfSome + 1 &&
-              find_core("shopt") == kFirstOfSome + 2);
+              find_core("shopt") == kFirstOfSome + kZshBuiltins);
 
-// find_core as `state`'s preset sees the table. One compare on a found row.
+// find_core as `state`'s preset sees the table, without what `disable` took
+// out. One compare on a found row.
 [[nodiscard]] const builtin_descriptor* find_core(const shell_state& state,
                                                   std::string_view name) noexcept {
 	const builtin_descriptor* core = find_core(name);
-	if (core >= kFirstOfSome) [[unlikely]] {
+	if (core >= state.gated_builtins()) [[unlikely]] {
+		if (core == nullptr || state.builtin_disabled(static_cast<size_t>(core - kBuiltinTable.data())))
+			return nullptr;
+		if (core < kFirstOfSome)
+			return core;
 		const emulation shell = state.current_emulation().shell;
 		if (core >= kFirstOfSome + kZshBuiltins ? shell != emulation::bash
 		                                        : shell == emulation::sh || shell == emulation::bash)

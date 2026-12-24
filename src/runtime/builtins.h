@@ -247,7 +247,7 @@ struct builtin_descriptor {
 // `getopts` is regular and not special: POSIX 2.14 lists it nowhere in the
 // special set, so its failure must not exit a non-interactive shell - `getopts`
 // with too few operands has to report and carry on, the way dash does.
-constexpr std::array<builtin_descriptor, 69> kBuiltinTable = {{
+constexpr std::array<builtin_descriptor, 71> kBuiltinTable = {{
 	// POSIX XCU 2.14, the special builtins. The list is closed and the membership
 	// matters: a failure in one of these exits a non-interactive shell, and
 	// assignments preceding one persist.
@@ -445,6 +445,10 @@ constexpr std::array<builtin_descriptor, 69> kBuiltinTable = {{
 	// functions or the aliases.
 	{"unhash", builtin_kind::regular, builtin_home::table, builtin_report::name,
 	 "unhash [-adfm] name..."},
+	{"disable", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "disable [-afrsm] [name...]"},
+	{"enable", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "enable [-afrsm] [name...]"},
 	// Only bash's (#469).
 	{"shopt", builtin_kind::regular, builtin_home::table, builtin_report::name,
 	 "shopt [-pqsu] [-o] [optname...]"},
@@ -456,9 +460,12 @@ constexpr std::array<builtin_descriptor, 69> kBuiltinTable = {{
 	 "[-c quantum] [array]", builtin_output::silent},
 	{"caller", builtin_kind::regular, builtin_home::table, builtin_report::name, "caller [expr]"},
 }};
-// The rows only bash has, the last ones, and the two before them zsh's.
+// The rows only bash has, the last ones, and the four before them zsh's.
 inline constexpr size_t kBashBuiltins = 4;
-inline constexpr size_t kZshBuiltins = 2;
+inline constexpr size_t kZshBuiltins = 4;
+// The first of them: from here on a row's preset matters.
+inline constexpr const builtin_descriptor* kGatedBuiltins =
+	kBuiltinTable.data() + (kBuiltinTable.size() - kBashBuiltins - kZshBuiltins);
 // The table without bash's own rows: what `help`, the completer and a shell in
 // any other preset see.
 inline constexpr std::span<const builtin_descriptor, kBuiltinTable.size() - kBashBuiltins>
@@ -970,6 +977,8 @@ builtin_result builtin_whence(shell_state& state, char** argv);
                                   tl::string& out);
 builtin_result zsh_alias(shell_state& state, char** argv);
 builtin_result zsh_unalias(shell_state& state, char** argv);
+// zsh's `disable` and `enable` (#347), builtin_disable.cpp.
+builtin_result builtin_disable(shell_state& state, char** argv);
 struct whence_options {
 	char mode = '\0';        // v, c, w; d for `command -v`; '\0' plain
 	char links = '\0';       // s or S

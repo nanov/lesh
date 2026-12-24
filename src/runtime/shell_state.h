@@ -114,6 +114,9 @@ class lua_console;
 // below holds an incomplete type on purpose, so this header keeps knowing
 // nothing about what a builtin returns.
 struct extension_builtin;
+struct builtin_descriptor;
+struct disabled_tables;  // builtin_disable.cpp
+class output_sink;
 
 // What a forked child is to the shell that forked it, and the ONE thing that
 // answer decides: whether the child keeps the saved terminal fd (#158 decision 3,
@@ -1840,6 +1843,8 @@ public:
 		// zsh's `=(cmd)` (#400): bash has no such thing, and dash neither.
 		if (_emulation.shell != emulation::sh && _emulation.shell != emulation::bash)
 			g |= equals_substitution;
+		if (_disabled != nullptr && has_disabled_words()) [[unlikely]]
+			g |= words_disabled;
 		return g;
 	}
 	[[nodiscard]] bool lookup_global_alias(std::string_view name,
@@ -1891,6 +1896,19 @@ public:
 	// notes.txt`. In the alias table, under names no alias can have, so a layer
 	// undoes them and a tree may view them as it does the others.
 	void set_suffix_alias(std::string_view suffix, std::string_view value);
+	// --- zsh's `disable` and `enable` (#347, builtin_disable.cpp) ---------------
+	// The table is the option's letter, 'b' for builtins.
+	bool set_disabled(char table, std::string_view name, bool off);
+	[[nodiscard]] lesh::tl::vector<lesh::tl::small_string> names_disabled(char table, bool off) const;
+	void write_disabled(output_sink& out, char table, bool off);
+	[[nodiscard]] bool builtin_disabled(size_t row) const noexcept;
+	// The registry's first row a lookup has to ask about; null, so all of them,
+	// while a builtin is disabled.
+	[[nodiscard]] const builtin_descriptor* gated_builtins() const noexcept {
+		return _gated_builtins;
+	}
+	[[nodiscard]] bool has_disabled_words() const noexcept;
+	[[nodiscard]] bool reserved_word_disabled(std::string_view word) const noexcept override;
 	bool unset_suffix_alias(std::string_view suffix);
 	void clear_suffix_aliases();
 	[[nodiscard]] bool find_suffix_alias(std::string_view suffix, std::string_view& value) const;
@@ -3097,6 +3115,9 @@ private:
 	[[nodiscard]] directory_base named_base_of(std::string_view path, std::string_view home) const;
 	lesh::tl::name_table<alias_entry> _aliases;
 	bool _suffix_aliases = false;  // `alias -s` was used, ever
+	const builtin_descriptor* _gated_builtins = nullptr;
+	disabled_tables* _disabled = nullptr;  // null until `disable` is used
+	static void drop_disabled(disabled_tables* tables) noexcept;
 	// Interned origin file names (#276); an origin's `file` is an index + 1.
 	lesh::tl::vector<lesh::tl::small_string> _origin_files;
 	lesh::tl::vector<lesh::tl::string> _dir_stack;

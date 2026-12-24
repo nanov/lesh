@@ -82,7 +82,12 @@ public:
 		// `export a=(1 2)` and `readonly a=(1 2)`, which zsh and bash take as
 		// they take `typeset a=(1 2)` and dash refuses.
 		posix_declarations_take_lists = 1u << 10,
+		// zsh's `disable -r`: reserved_word_disabled has an answer.
+		words_disabled = 1u << 11,
 	};
+	[[nodiscard]] virtual bool reserved_word_disabled(std::string_view) const noexcept {
+		return false;
+	}
 	[[nodiscard]] virtual uint16_t grammar_options() const noexcept { return 0; }
 };
 

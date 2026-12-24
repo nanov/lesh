@@ -229,7 +229,7 @@ bool shell_state::lookup_table_key(zsh_hash which, std::string_view key,
 			return alias_is_global(key) == (which == zsh_hash::galiases) && find_alias(key, out);
 		case zsh_hash::saliases: return find_suffix_alias(key, out);
 		case zsh_hash::builtins:
-			if (classify_builtin(key) == builtin_kind::none)
+			if (classify_builtin(*this, key) == builtin_kind::none)
 				return false;
 			out = "defined";
 			return true;

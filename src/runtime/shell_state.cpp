@@ -331,6 +331,7 @@ int64_t nanoseconds(clockid_t clock) noexcept {
 } // namespace
 
 shell_state::shell_state() {
+	_gated_builtins = kGatedBuiltins;
 	_pid = static_cast<int>(getpid());
 	_computed.started = monotonic_nanoseconds();
 	_own_path = resolve_own_path();
@@ -485,6 +486,7 @@ shell_state::~shell_state() {
 	for (layer_frame& f : _layers)
 		drop_zsh_tables(f.zsh);
 	drop_zsh_tables(_zsh_tables);
+	drop_disabled(_disabled);
 	drop_table_listings();
 	sweep_retired_aliases();
 	_aliases.for_each([&](std::string_view, alias_entry& entry) { free_alias_text(entry.text); });
