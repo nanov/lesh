@@ -3,6 +3,7 @@
 #include "runtime/shell_state.h"
 #include "syntax/parser.h"
 
+#include "interactive_signal_guard.h"
 #include "temp_path.h"
 
 #include <gtest/gtest.h>
@@ -333,6 +334,7 @@ TEST_F(ExecutorHash, TheKeyedListAndThePairsList) {
 }
 
 TEST_F(ExecutorHash, AMixedListIsRefused) {
+	const lesh::testing::interactive_disposition_guard signals;
 	state.set_interactive(true);  // report and carry on
 	EXPECT_EQ(run("typeset -A h; h=([a]=1 b 2) 2>/dev/null"), 1) << "zsh's error abort";
 	EXPECT_EQ(state.array_length("h"), 0u);

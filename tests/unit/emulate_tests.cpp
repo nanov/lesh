@@ -4,6 +4,7 @@
 #include "runtime/zsh_options.h"
 #include "syntax/parser.h"
 
+#include "interactive_signal_guard.h"
 #include "temp_path.h"
 
 #include <gtest/gtest.h>
@@ -284,6 +285,7 @@ TEST_F(Emulate, DashLIsLocalToTheFunction) {
 }
 
 TEST_F(Emulate, AnySwitchIntoBashSetsBanghistAndBashrematch) {
+	const lesh::testing::interactive_disposition_guard signals;
 	state.set_interactive(true);  // bash's histexpand is off in a script (#469)
 	state.install_emulation({emulation::sh, true});
 	EXPECT_FALSE(on(state, "banghist"));
@@ -325,6 +327,7 @@ TEST_F(Emulate, TheSameStickyEmulationIsNotReinstalled) {
 }
 
 TEST_F(Emulate, LocalTrapsPutsBackATrapTheCallSet) {
+	const lesh::testing::saved_disposition saved{SIGUSR1};
 	EXPECT_EQ(capture("trap 'echo a' USR1; f() { setopt localtraps; trap 'echo b' USR1; "
 	                  "trap - USR2; }; f; trap"),
 	          "trap -- 'echo a' USR1\n");
