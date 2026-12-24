@@ -204,6 +204,11 @@ public:
 	// which is the order the conformance suite checks.
 	void ignore_interrupts_for_async();
 
+	// SIGHUP ends the shell in order (#460): the session asks for it, and the
+	// signal is recorded instead of killing - see hung_up. A trap or an ignore
+	// of the user's wins, as over the other interactive defaults.
+	void set_catches_hangup();
+
 	// POSIX XCU 2.11, the other half: a signal that was ALREADY IGNORED when a
 	// NON-INTERACTIVE shell was invoked cannot be trapped or reset, for the whole
 	// life of that shell. True for exactly those signals, and set_trap, set_ignore
@@ -383,6 +388,7 @@ private:
 	lesh::tl::vector<entry> _entries;
 	bool _interactive = false;
 	bool _interactive_defaults = false;
+	bool _catches_hangup = false;
 	bool _err_spelling = false;
 	bool _restart_off = false;
 	// Inside a layer: a trap changes the table and never the kernel (see
@@ -679,6 +685,23 @@ void note_interrupt_key() noexcept;
 // The plain recorder behind a disposition this file installed with a siginfo,
 // for the host's chain; null for any other.
 [[nodiscard]] void (*recorder_behind(const struct sigaction& current) noexcept)(int);
+
+// --- the terminal closed (#460) -------------------------------------------------
+//
+// A SIGHUP to an interactive session that neither traps nor ignores it. The
+// shell leaves from its next command boundary, or from its prompt, and no wait
+// holds it back: a foreground command is sent the signal and not waited for
+// (tree_walking_executor::reap), as in zsh. The jobs that are left get theirs
+// on the way out (session::leave_jobs).
+[[nodiscard]] bool hung_up() noexcept;
+// Whether a spawn_signal_window is open: a SIGHUP the command sent this shell
+// ends a blocking wait with EINTR, and is not the shell's.
+[[nodiscard]] bool signal_window_open() noexcept;
+// The shell is leaving for it: waits are waits again, for the EXIT trap, and
+// a second SIGHUP - closing a terminal can send two - changes nothing.
+void hangup_taken() noexcept;
+// Whether this is the disposition set_catches_hangup installs.
+[[nodiscard]] bool records_hangup(const struct sigaction& current) noexcept;
 
 // Every flag above back to the value a fresh image starts with: no trap
 // pending, no SIGPIPE window open. For a forked child that becomes a new lesh

@@ -1420,26 +1420,211 @@ TEST(UiPty, ACommandWhoseSubshellIsDeadDoesNotTakeTheTerminal) {
 	EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0) << status;
 }
 
-TEST(UiPty, ADefaultHangupKillsTheShell) {
-	// #142 rule 5 - SIGHUP left the hub entirely. The hub used to CATCH a
-	// SIG_DFL SIGHUP, and the editor's signal entrance is deliberately unbound,
-	// so `kill -HUP $$` on a shell with no HUP trap was simply eaten. `trap - HUP`
-	// is written out explicitly rather than relied upon, because the point is the
-	// disposition the shell itself asks for being the one that runs.
+TEST(UiPty, ADefaultHangupEndsTheShell) {
+	// #142 rule 5: `kill -HUP $$` on a shell with no HUP trap was once simply
+	// eaten. The shell leaves by its own door since #460, with zsh's status;
+	// bash's and dash's presets die of the signal, as those shells do.
+	for (const char* preset : {"", "emulate bash; ", "emulate sh; "}) {
+		const scratch_home home{kRc};
+		shell_on_a_pty shell{home};
+		ASSERT_TRUE(shell.alive());
+		ASSERT_TRUE(shell.wait_for(kPrompt));
+		shell.type(std::string{preset} + "trap - HUP\r");
+		ASSERT_TRUE(shell.wait_for(kPrompt, 2));
+
+		ASSERT_EQ(::kill(shell.child(), SIGHUP), 0);
+		const std::optional<int> status = shell.reap();
+		ASSERT_TRUE(status.has_value()) << "the shell swallowed a SIGHUP; saw: " << shell.seen();
+		if (*preset == '\0')
+			EXPECT_TRUE(WIFEXITED(*status) && WEXITSTATUS(*status) == 1) << *status;
+		else
+			EXPECT_TRUE(WIFSIGNALED(*status) && WTERMSIG(*status) == SIGHUP) << preset << *status;
+	}
+}
+
+// --- leaving with background jobs (#460) ---------------------------------------
+
+// A background job that says what ended it: SIGHUP, or the test's SIGUSR1 once
+// the shell is gone. SIGHUP is the lower number, so one sent before that wins.
+class told_job {
+public:
+	explicit told_job(const scratch_home& home) : _said{home.path() + "/said"} {}
+
+	// `around` is what stands before it, `end` what ends its command.
+	[[nodiscard]] std::string start(std::string_view around = "", std::string_view end = "&") const {
+		return std::string{around} + "/bin/sh -c 'trap \"echo hup >" + _said +
+		       "; kill \\$p; exit\" HUP; trap \"echo kept >" + _said +
+		       "; kill \\$p; exit\" USR1; sleep 60 & p=$!; echo up-$((1 + 1)) >/dev/tty; wait' >/dev/null 2>&1 " +
+		       std::string{end} + " echo job-$!-\r";
+	}
+	// "hup" or "kept". The shell has been reaped.
+	[[nodiscard]] std::string fate(const std::string& seen) const {
+		pid_t pid = 0;
+		for (std::size_t at = 0; (at = seen.find("job-", at)) != std::string::npos; at += 4)
+			if (seen[at + 4] >= '0' && seen[at + 4] <= '9')
+				pid = static_cast<pid_t>(std::strtol(seen.c_str() + at + 4, nullptr, 10));
+		if (pid <= 1)
+			return "no job";
+		(void)::kill(pid, SIGUSR1);
+		const auto limit = awake_clock::now() + std::chrono::seconds{20};
+		std::string word;
+		while (awake_clock::now() < limit) {
+			std::ifstream file{_said};
+			if (file >> word)
+				return word;
+			std::this_thread::sleep_for(std::chrono::milliseconds{2});
+		}
+		return "nothing";
+	}
+
+private:
+	std::string _said;
+};
+
+constexpr std::string_view kRunningJobs = "you have running jobs.";
+
+TEST(UiPty, LeavingWithAJobWarnsOnceAndHangsItUp) {
+	// zsh 5.9, each over a pty: `exit` and Ctrl-D alike, in any order; the rest
+	// of the warned line is dropped; an empty line and a syntax error in between
+	// leave the warning standing.
+	struct {
+		const char* first;
+		const char* between;
+		const char* second;
+		int status;
+	} const cases[] = {{"exit\r", "", "exit\r", 0},
+	                   {"\x04", "", "\x04", 0},
+	                   {"exit 3; echo not-$((1 + 1))\r", "", "\x04", 0},
+	                   {"\x04", "\r", "exit 4\r", 4},
+	                   {"exit\r", "echo )\r", "exit\r", 1}};
+	for (const auto& one : cases) {
+		SCOPED_TRACE(one.first + std::string{one.between} + one.second);
+		const scratch_home home{kRc};
+		const told_job job{home};
+		shell_on_a_pty shell{home};
+		ASSERT_TRUE(shell.wait_for(kPrompt));
+		shell.type(job.start());
+		ASSERT_TRUE(shell.wait_until_up() && shell.wait_for(kPrompt, 2)) << shell.seen();
+		shell.type(one.first);
+		ASSERT_TRUE(shell.wait_for(kRunningJobs) && shell.wait_for(kPrompt, 3)) << shell.seen();
+		if (*one.between != '\0') {
+			shell.type(one.between);
+			ASSERT_TRUE(shell.wait_for(kPrompt, 4)) << shell.seen();
+		}
+		shell.type(one.second);
+		const std::optional<int> status = shell.reap();
+		ASSERT_TRUE(status.has_value()) << shell.seen();
+		EXPECT_TRUE(WIFEXITED(*status) && WEXITSTATUS(*status) == one.status) << *status;
+		EXPECT_EQ(shell.seen().find("not-2"), std::string::npos) << shell.seen();
+		EXPECT_EQ(job.fate(shell.seen()), "hup");
+	}
+}
+
+TEST(UiPty, ACommandBetweenTwoExitsWarnsAgain) {
+	const scratch_home home{kRc};
+	const told_job job{home};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.wait_for(kPrompt));
+	shell.type(job.start());
+	ASSERT_TRUE(shell.wait_until_up() && shell.wait_for(kPrompt, 2)) << shell.seen();
+	shell.type("exit\r");
+	ASSERT_TRUE(shell.wait_for(kPrompt, 3)) << shell.seen();
+	shell.type("echo status-$?\r");
+	ASSERT_TRUE(shell.wait_for("status-0") && shell.wait_for(kPrompt, 4)) << shell.seen();
+	shell.type("\x04");
+	EXPECT_TRUE(shell.wait_for(kRunningJobs, 2) && shell.wait_for(kPrompt, 5)) << shell.seen();
+}
+
+TEST(UiPty, WhichJobsTheShellTakesWithIt) {
+	enum class way { exit, close, hangup };
+	struct {
+		const char* before;  // a line of its own
+		const char* around;
+		const char* end;
+		const char* after;
+		way leaves;
+		bool warns;
+		const char* fate;
+	} const cases[] = {
+		{"", "", "&", "", way::close, false, "hup"},
+		{"", "", "&", "", way::hangup, false, "hup"},
+		{"", ": | ", "&", "", way::exit, true, "hup"},
+		{"", "", "&!", "", way::exit, false, "kept"},
+		{"", "", "&!", "", way::close, false, "kept"},
+		{"", "", "&", "disown", way::exit, false, "kept"},
+		{"", ": | ", "&", "disown", way::close, false, "kept"},
+		{"", "", "&", "disown $!", way::hangup, false, "kept"},
+		{"", "nohup ", "&", "", way::exit, true, "kept"},
+		{"", "nohup ", "&", "", way::close, false, "kept"},
+		{"setopt no_hup", "", "&", "", way::exit, true, "kept"},
+		{"setopt no_hup", "", "&", "", way::close, false, "kept"},
+		{"setopt no_check_jobs", "", "&", "", way::exit, false, "hup"},
+		{"setopt no_check_running_jobs", "", "&", "", way::exit, false, "hup"},
+		// bash: no warning, and its jobs go only when it is hung up itself.
+		{"emulate bash", "", "&", "", way::exit, false, "kept"},
+		{"emulate bash", "", "&", "", way::close, false, "hup"},
+		{"emulate bash", "", "&", "disown", way::hangup, false, "kept"},
+		// dash: never.
+		{"emulate sh", "", "&", "", way::exit, false, "kept"},
+		{"emulate sh", "", "&", "", way::hangup, false, "kept"},
+	};
+	for (const auto& one : cases) {
+		SCOPED_TRACE(std::string{one.before} + " | " + one.around + "job " + one.end + " | " +
+		             one.after + " | " + std::to_string(static_cast<int>(one.leaves)));
+		const scratch_home home{kRc};
+		const told_job job{home};
+		shell_on_a_pty shell{home};
+		ASSERT_TRUE(shell.wait_for(kPrompt));
+		std::size_t prompts = 1;
+		const auto run = [&](const std::string& line) {
+			shell.type(line);
+			return shell.wait_for(kPrompt, ++prompts);
+		};
+		if (*one.before != '\0')
+			ASSERT_TRUE(run(std::string{one.before} + "\r")) << shell.seen();
+		ASSERT_TRUE(run(job.start(one.around, one.end)) && shell.wait_until_up()) << shell.seen();
+		if (*one.after != '\0')
+			ASSERT_TRUE(run(std::string{one.after} + "\r")) << shell.seen();
+		if (one.leaves == way::exit) {
+			if (one.warns)
+				ASSERT_TRUE(run("exit\r")) << shell.seen();
+			shell.type("exit\r");
+		} else if (one.leaves == way::hangup) {
+			ASSERT_EQ(::kill(shell.child(), SIGHUP), 0);
+		} else {
+			shell.hang_up();
+		}
+		ASSERT_TRUE(shell.reap().has_value()) << shell.seen();
+		EXPECT_EQ(shell.seen().find(kRunningJobs) != std::string::npos, one.warns) << shell.seen();
+		EXPECT_EQ(job.fate(shell.seen()), one.fate);
+	}
+}
+
+TEST(UiPty, AHangupTrapRunsWhenTheTerminalCloses) {
+	const scratch_home home{kRc};
+	const std::string file = home.path() + "/heard";
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.wait_for(kPrompt));
+	shell.type("trap 'echo heard >" + file + "' HUP\r");
+	ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << shell.seen();
+	shell.hang_up();
+	ASSERT_TRUE(shell.reap().has_value());
+	std::ifstream in{file};
+	std::string word;
+	EXPECT_TRUE(in >> word && word == "heard");
+}
+
+TEST(UiPty, DisownNamesTheLastJobOrAPid) {
 	const scratch_home home{kRc};
 	shell_on_a_pty shell{home};
-	ASSERT_TRUE(shell.alive());
 	ASSERT_TRUE(shell.wait_for(kPrompt));
-
-	shell.type("trap - HUP\r");
-	ASSERT_TRUE(shell.wait_for(kPrompt, 2));
-
-	ASSERT_EQ(::kill(shell.child(), SIGHUP), 0);
-	const std::optional<int> status = shell.reap();
-	ASSERT_TRUE(status.has_value()) << "the shell swallowed a default-fatal SIGHUP; saw: "
-	                                << shell.seen();
-	EXPECT_TRUE(WIFSIGNALED(*status) && WTERMSIG(*status) == SIGHUP)
-		<< "SIGHUP did not kill the shell the way its own disposition says it should";
+	shell.type("disown; echo none-$?\r");
+	EXPECT_TRUE(shell.wait_for("no current job") && shell.wait_for("none-1")) << shell.seen();
+	shell.type("disown 1; echo other-$?\r");
+	EXPECT_TRUE(shell.wait_for("job not found: 1") && shell.wait_for("other-1")) << shell.seen();
+	// A subshell has no jobs of its own, and the shell keeps its.
+	shell.type("sleep 60 & (disown); echo sub-$?; disown $!; echo mine-$?\r");
+	EXPECT_TRUE(shell.wait_for("sub-1") && shell.wait_for("mine-0")) << shell.seen();
 }
 
 TEST(UiPty, AChildTrapFiresAfterACommand) {
@@ -1494,6 +1679,9 @@ TEST(UiPty, TheHarnessLeavesNoProcessOfTheShellsSessionBehind) {
 			ASSERT_TRUE(shell.wait_for("stopped: pid ")) << "saw: " << shell.seen();
 			EXPECT_GE(session_members(session).size(), 3u);
 			if (exits) {
+				// The job is told of first (#460).
+				shell.type("exit\r");
+				ASSERT_TRUE(shell.wait_for("you have running jobs.")) << "saw: " << shell.seen();
 				shell.type("exit\r");
 				ASSERT_TRUE(shell.reap().has_value()) << "saw: " << shell.seen();
 			}
@@ -2675,6 +2863,42 @@ constexpr const char* kExecutionModes[] = {nullptr, "inline"};
 
 [[nodiscard]] const char* mode_name(const char* execution) {
 	return execution == nullptr ? "on_a_fiber" : execution;
+}
+
+TEST(UiPtyExecution, AHangupLeavesNoCommandWaitedForInBothModes) {
+	// The shell does not sit behind a command that ignores the signal, wherever
+	// it waits: in the foreground, in a `$( )`, in the `cat` builtin, in
+	// `wait`, in `read`. The EXIT trap runs, commands and all.
+	for (const char* execution : kExecutionModes)
+		for (const char* line : {"trap '' HUP; ", "x=$(", "cat <(", "wait", "read x"}) {
+			SCOPED_TRACE(std::string{mode_name(execution)} + " " + line);
+			const scratch_home home{kRc};
+			const std::string left = home.path() + "/left";
+			shell_on_a_pty shell{home, "xterm-256color", execution};
+			ASSERT_TRUE(shell.wait_for(kPrompt));
+			shell.type("trap '/bin/echo left >" + left + "' EXIT\r");
+			ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << shell.seen();
+			const std::string deaf = "/bin/sh -c 'trap \"\" HUP; echo up-$((1 + 1)) >&2; exec sleep 60'";
+			const std::string_view kind{line};
+			if (kind.starts_with("trap"))
+				shell.type(deaf + "\r");
+			else if (kind.starts_with("x="))
+				shell.type("x=$(" + deaf + "; echo)\r");
+			else if (kind.starts_with("cat"))
+				shell.type("cat <(" + deaf + ")\r");
+			else if (kind == "wait")
+				shell.type(deaf + " & wait\r");
+			else
+				shell.type("echo up-$((1 + 1)); read x\r");
+			ASSERT_TRUE(shell.wait_until_up()) << shell.seen();
+			ASSERT_EQ(::kill(shell.child(), SIGHUP), 0);
+			const std::optional<int> status = shell.reap(std::chrono::seconds{20});
+			ASSERT_TRUE(status.has_value()) << shell.seen();
+			EXPECT_TRUE(WIFEXITED(*status) && WEXITSTATUS(*status) == 1) << *status;
+			std::ifstream file{left};
+			std::string word;
+			EXPECT_TRUE(file >> word && word == "left");
+		}
 }
 
 } // namespace

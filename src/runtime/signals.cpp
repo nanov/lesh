@@ -67,9 +67,13 @@ volatile sig_atomic_t g_relay_stops = 0;
 volatile sig_atomic_t g_handlers_of = 0;
 // fork_for_keys is letting go of what it held: Darwin says of none who sent it.
 volatile sig_atomic_t g_letting_go = 0;
+volatile sig_atomic_t g_hung_up = 0;
+volatile sig_atomic_t g_catches_hangup = 0;
 }  // namespace
 
 void forget_pending_signals() noexcept {
+	g_hung_up = 0;
+	g_catches_hangup = 0;
 	g_relay_above = 0;
 	g_key_interrupt = 0;
 	g_key_stop = 0;
@@ -115,6 +119,13 @@ extern "C" void record_signal(int signo) {
 		g_any_pending = 1;
 	}
 }
+
+extern "C" void record_hangup(int signo) {
+	g_hung_up = 1;
+	record_signal(signo);
+}
+
+extern "C" void already_leaving(int) {}
 
 // Whether the siginfo names a sender. Darwin's may not: the slot an earlier
 // delivery of the same batch took (#442), or one that a child's exit, stop or
@@ -631,7 +642,10 @@ void signal_state::install(int signo) {
 		// has the shell abandon the current command and prompt again rather than
 		// discard the interrupt. What "prompt again" means with a script on stdin is
 		// tree_walking_executor::run_pending_traps.
-		effective = signo == SIGINT ? disposition::handler : disposition::ignore;
+		effective = signo == SIGINT || signo == SIGHUP ? disposition::handler
+		                                               : disposition::ignore;
+	const bool hangup = signo == SIGHUP && effective == disposition::handler &&
+	                    _entries[signo].how == disposition::default_action;
 
 	struct sigaction sa{};
 	switch (effective) {
@@ -647,14 +661,15 @@ void signal_state::install(int signo) {
 #endif
 				sa.sa_sigaction = record_interrupt;
 			} else
-				sa.sa_handler = record_signal;
+				sa.sa_handler = hangup ? record_hangup : record_signal;
 			break;
 	}
 	sigemptyset(&sa.sa_mask);
 	// SA_RESTART so a signal with a handler does not turn every blocking read
 	// into EINTR that callers would have to retry by hand - except while `wait`
 	// blocks, which a trapped signal must interrupt (set_restart).
-	sa.sa_flags = _restart_off && effective == disposition::handler ? 0 : SA_RESTART;
+	// A hang-up ends every wait (reap, drain_capture).
+	sa.sa_flags = (_restart_off && effective == disposition::handler) || hangup ? 0 : SA_RESTART;
 	if (signo == SIGINT && effective == disposition::handler)
 		sa.sa_flags |= SA_SIGINFO;  // whose it is: see keyboard_relay
 	sigaction(signo, &sa, nullptr);
@@ -666,14 +681,18 @@ bool signal_state::interactive_default(int signo) const {
 	// The three POSIX names and nothing else. SIGHUP does terminate an interactive
 	// shell and SIGURG is discarded whatever the mode, which is why sighup5/6-p.tst
 	// and sigurg5/6-p.tst were already 180/180 and are the canaries for over-reach.
-	return signo == SIGINT || signo == SIGQUIT || signo == SIGTERM;
+	// Except in a session on a terminal, which has jobs to tell first (#460).
+	return signo == SIGINT || signo == SIGQUIT || signo == SIGTERM ||
+	       (signo == SIGHUP && _catches_hangup);
 }
 
 void signal_state::set_interactive_defaults(bool on) {
 	if (_interactive_defaults == on)
 		return;  // nothing installed, so nothing to undo
 	_interactive_defaults = on;
-	for (const int signo : {SIGINT, SIGQUIT, SIGTERM}) {
+	for (const int signo : {SIGINT, SIGQUIT, SIGTERM, SIGHUP}) {
+		if (signo == SIGHUP && !_catches_hangup)
+			continue;
 		// The one case that must be left alone. An inherited SIG_IGN this shell has
 		// never replaced already spares it, so the interactive default has nothing to
 		// add - and must not overwrite it, because SIG_IGN is the ONE disposition a
@@ -684,6 +703,34 @@ void signal_state::set_interactive_defaults(bool on) {
 			continue;
 		install(signo);
 	}
+}
+
+void signal_state::set_catches_hangup() {
+	if (!_interactive_defaults || _catches_hangup)
+		return;
+	_catches_hangup = true;
+	g_catches_hangup = 1;
+	if (!_entries[SIGHUP].inherited_ignore_stands)
+		install(SIGHUP);
+}
+
+bool hung_up() noexcept { return g_hung_up != 0; }
+
+void hangup_taken() noexcept {
+	struct sigaction current {};
+	if (std::exchange(g_hung_up, 0) == 0 && (::sigaction(SIGHUP, nullptr, &current) != 0 ||
+	                                         !records_hangup(current)))
+		return;
+	g_pending[SIGHUP] = 0;
+	struct sigaction leaving {};
+	leaving.sa_handler = already_leaving;
+	sigemptyset(&leaving.sa_mask);
+	leaving.sa_flags = SA_RESTART;
+	(void)::sigaction(SIGHUP, &leaving, nullptr);
+}
+
+bool records_hangup(const struct sigaction& current) noexcept {
+	return (current.sa_flags & SA_SIGINFO) == 0 && current.sa_handler == record_hangup;
 }
 
 void signal_state::set_interactive(bool v) {
@@ -1365,10 +1412,14 @@ extern "C" void record_in_window(int signo, siginfo_t* info, void*) {
 		const int code = info != nullptr ? info->si_code : 0;
 		r.pid.store(sender, std::memory_order_relaxed);
 		r.code.store(code, std::memory_order_relaxed);
-		r.below.store(signo != SIGCHLD && sender > 0 && names_a_sender(sender, code)
-		                  ? child_above(sender)
-		                  : kSenderElsewhere,
-		              std::memory_order_relaxed);
+		const bool named = signo != SIGCHLD && sender > 0 && names_a_sender(sender, code);
+		const int below = named ? child_above(sender) : kSenderElsewhere;
+		r.below.store(below, std::memory_order_relaxed);
+		// A hang-up from outside ends the wait for the command now (#460), and
+		// so does one with no sender, as a closed terminal's may be; close()
+		// hands the signal on.
+		if (signo == SIGHUP && (named ? below <= 0 : sender == 0) && g_catches_hangup != 0)
+			g_hung_up = 1;
 		// Last, so a reader that sees the signal sees its sender too.
 		r.signo.store(signo, std::memory_order_release);
 	}
@@ -1467,6 +1518,8 @@ pid_t parent_of(pid_t pid) noexcept {
 #endif
 }
 
+bool signal_window_open() noexcept { return g_window_active; }
+
 spawn_signal_window::spawn_signal_window(uint64_t caught) noexcept {
 	caught &= ~signal_state::kNeedsASubshell;
 	if (caught == 0 || g_window_active)
@@ -1505,14 +1558,15 @@ spawn_signal_window::spawn_signal_window(uint64_t caught) noexcept {
 #endif
 	struct sigaction recorder{};
 	recorder.sa_sigaction = record_in_window;
-	// SA_RESTART: the waits in the window go on, and read EINTR where they
-	// do not. Nothing blocked while one is recorded: on Darwin a signal that
+	// SA_RESTART, but for a hang-up: the waits in the window go on, and read
+	// EINTR where they do not. Nothing blocked while one is recorded: on Darwin a signal that
 	// arrives held gets no sender (#442).
-	recorder.sa_flags = SA_SIGINFO | SA_RESTART | SA_NODEFER;
 	sigemptyset(&recorder.sa_mask);
 	for (int signo = 1; signo < 64; ++signo)
-		if ((caught >> signo) & 1)
+		if ((caught >> signo) & 1) {
+			recorder.sa_flags = SA_SIGINFO | SA_NODEFER | (signo == SIGHUP ? 0 : SA_RESTART);
 			(void)::sigaction(signo, &recorder, &_saved[signo]);
+		}
 }
 
 // Left without close() - a launch that failed: every signal that arrived is
@@ -1567,15 +1621,15 @@ int spawn_signal_window::close(const pid_t* children, size_t count, const signal
 		                    (kinds[i] == sender_kind::unknown || kinds[i] == sender_kind::gone);
 		if (kinds[i] != sender_kind::outsider)
 			end_body(signo, table);
-		// Nobody can say whose it was: both get it (#463). A SIGINT is the one
-		// the shell acts on. Where a child's exit wrote the sender over, a
+		// Nobody can say whose it was: both get it (#463). A SIGINT or a SIGHUP
+		// is one the shell acts on. Where a child's exit wrote the sender over, a
 		// command that heard none was not in the group a terminal signals, and
 		// it was the command's own.
 		const bool written_over =
 			kinds[i] == sender_kind::unknown &&
 			g_window_ring[i].pid.load(std::memory_order_relaxed) != 0;
 		if (kinds[i] == sender_kind::outsider ||
-		    (nobody && (signo != SIGINT || !written_over || signals_children_heard() != _heard)))
+		    (nobody && ((signo != SIGINT && signo != SIGHUP) || !written_over || signals_children_heard() != _heard)))
 			outside |= uint64_t{1} << signo;
 	}
 	// A signal that also killed the command went to the process group (#445):

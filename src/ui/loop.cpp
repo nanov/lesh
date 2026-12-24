@@ -605,13 +605,11 @@ bool signal_hub::take_dispositions() noexcept {
 	// thread, and there is nothing here that a child exiting should tear.
 	catch_it(SIGCHLD, SA_RESTART);
 	catch_it(SIGWINCH, SA_RESTART);
-
-	// SIGHUP IS NOT HERE, and its absence is the decision (#142). The editor's
-	// hangup is the tty's POLLHUP, which `drain_tty` already turns into
-	// `signal_event{SIGHUP}` and `_exiting`; a real SIGHUP is the shell's own,
-	// which makes `trap - HUP` fatal as POSIX says and `nohup` respected by
-	// construction rather than by the conditional that used to sit here. The
-	// termios residual is written down on `install()` in the header.
+	// SIGHUP only where the shell records it (#460), for the wake: a poll that
+	// has nothing else to say must hear that the shell is to leave.
+	struct sigaction hangup{};
+	if (::sigaction(SIGHUP, nullptr, &hangup) == 0 && runtime::records_hangup(hangup))
+		catch_it(SIGHUP, 0);
 
 	// "We are a shell, we know what is best for the user" (fish) - but only over
 	// the default. SIGTTOU and SIGTTIN also go through tty.h's
@@ -1301,6 +1299,8 @@ turn_result event_loop::turn(int timeout_ms) {
 		for (const int signo : _deferred_signals) {
 			LESH_LOG(log::level::debug, log::category::loop,
 			         "topic=signal (deferred past a command) signo=%d", signo);
+			if (signo == SIGHUP)
+				_exiting = _hung_up = true;
 			_events.push_back(leshper::signal_event{signo});
 		}
 		_deferred_signals.clear();
@@ -2022,6 +2022,8 @@ void event_loop::drain_signal_topic(turn_result& result) {
 
 	for (int signo : _signal_numbers) {
 		LESH_LOG(log::level::debug, log::category::loop, "topic=signal signo=%d", signo);
+		if (signo == SIGHUP)
+			_exiting = _hung_up = true;
 		_events.push_back(leshper::signal_event{signo});
 	}
 }
@@ -4270,8 +4272,13 @@ bool child_is_done(void* self, std::intptr_t& answer) noexcept {
 	for (;;) {
 		int status = 0;
 		const pid_t got = ::waitpid(waiting.pid, &status, waiting.flags | WNOHANG);
-		if (got == 0)
-			return false;
+		if (got == 0) {
+			// Nobody waits past a hang-up (#460): tree_walking_executor::reap.
+			if (!runtime::hung_up())
+				return false;
+			answer = -1;
+			return true;
+		}
 		// EINTR IS NOT AN ANSWER, so ask again about the SAME child rather than
 		// moving on: a signal landing inside `waitpid` says nothing about whether
 		// the child has exited, and leaving the entry enlisted on the strength of

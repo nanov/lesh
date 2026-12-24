@@ -216,7 +216,7 @@ struct builtin_descriptor {
 // `getopts` is regular and not special: POSIX 2.14 lists it nowhere in the
 // special set, so its failure must not exit a non-interactive shell - `getopts`
 // with too few operands has to report and carry on, the way dash does.
-constexpr std::array<builtin_descriptor, 63> kBuiltinRegistry = {{
+constexpr std::array<builtin_descriptor, 64> kBuiltinRegistry = {{
 	// POSIX XCU 2.14, the special builtins. The list is closed and the membership
 	// matters: a failure in one of these exits a non-interactive shell, and
 	// assignments preceding one persist.
@@ -403,6 +403,9 @@ constexpr std::array<builtin_descriptor, 63> kBuiltinRegistry = {{
 	 "unsetopt [option...]"},
 	{"wait", builtin_kind::regular, builtin_home::executor, builtin_report::name,
 	 "wait [pid...]"},
+	// zsh's and bash's: the job keeps running when the shell leaves (#460).
+	{"disown", builtin_kind::regular, builtin_home::executor, builtin_report::name,
+	 "disown [pid...]"},
 	// zsh's and bash's `source file [arg...]`: `.`, but the current directory
 	// is searched first, and regular, as in zsh (#395).
 	{"source", builtin_kind::regular, builtin_home::executor, builtin_report::name,
@@ -1107,6 +1110,7 @@ enum class executor_builtin : std::uint8_t {
 	eval,
 	dot,
 	wait,
+	disown,
 	fc,
 	emulate,
 	autoload,
