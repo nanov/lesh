@@ -119,8 +119,10 @@ are shell builtins, not editor code: they run
 in a script the moment it says `set -o leshnici`, and the seam that reaches them
 is in `src/runtime/` (`extension_builtin`, `shell_state::set_extension_builtins`,
 `try_run_builtin`, `classify_builtin`'s state-aware overload). A change to either
-side runs the sweeps. Their suites are `LeshniciBuiltins*` and
-`LeshniciUtilities*`; `Options*` and `BuiltinRegistry*` are the seam's other
+side runs the sweeps. A change to `grep/` there also runs
+`python3 tools/grep_diff.py` (#436), which compares it with macOS's grep and,
+when `ggrep` is installed, GNU grep. Their suites are `LeshniciBuiltins*`,
+`LeshniciGrep*` and `LeshniciUtilities*`; `Options*` and `BuiltinRegistry*` are the seam's other
 readers and belong in the same filter.
 **`src/ui/` is NOT exempt** - the host is the interactive path itself, and
 `UiPty` execs the real `lesh` binary, so a change there can move both. Its
