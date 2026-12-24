@@ -5757,7 +5757,7 @@ TEST(UiPty, EditCommandLineRunsTheEditorOnTheLineAndTakesBackWhatItWrote) {
 
 // #418: the same from a .zshrc's lines, and the temporary file is private and
 // gone on every way out: an editor that fails, one that removes it, a Ctrl-C
-// and a SIGHUP to the shell.
+// and a SIGHUP to the shell. The editor does not feel a Ctrl-Z.
 TEST(UiPty, EditCommandLineLeavesNoFileBehind) {
 	const scratch_home home{kRc};
 	const std::string files = home.path() + "/files";
@@ -5770,6 +5770,7 @@ TEST(UiPty, EditCommandLineLeavesNoFileBehind) {
 		          "case $line in\n"
 		          "*slow*) echo editing-$((40 + 2)); n=0; while [ $n -lt 600 ]; do sleep 0.05; n=$((n + 1)); done ;;\n"
 		          "*fail*) echo 'echo failed-$((3 + 4))' > \"$1\"; exit 3 ;;\n"
+		          "*stop*) echo stopping-$((40 + 2)); read go; echo 'echo went-$((2 + 3))' > \"$1\" ;;\n"
 		          "*gone*) rm \"$1\" ;;\n"
 		          "*) echo \"echo mode-$(ls -l \"$1\" | cut -c1-10)\" > \"$1\" ;;\n"
 		          "esac\n";
@@ -5803,7 +5804,14 @@ TEST(UiPty, EditCommandLineLeavesNoFileBehind) {
 	shell.type("\x15" "fail" + key);
 	ASSERT_TRUE(shell.wait_for_uncoloured("echo failed-$((3 + 4))")) << shell.seen();
 	EXPECT_EQ(left(), 0u);
+	shell.type("\x15" "stop" + key);
+	ASSERT_TRUE(shell.wait_for("stopping-42")) << shell.seen();
+	shell.type("\x1a" "\r");
+	ASSERT_TRUE(shell.wait_for_uncoloured("echo went-$((2 + 3))")) << shell.seen();
+	EXPECT_EQ(left(), 0u);
 	shell.type("\x15" "gone" + key);
+	// The fifth prompt: the shell has the terminal again, so the Ctrl-U is its key.
+	ASSERT_TRUE(shell.wait_for(kPrompt, 5)) << shell.seen();
 	shell.type("\x15" "echo after-$((4 + 4))\r");
 	ASSERT_TRUE(shell.wait_for("after-8")) << shell.seen();
 	EXPECT_EQ(left(), 0u);
