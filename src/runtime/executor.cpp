@@ -2172,6 +2172,24 @@ bool tree_walking_executor::has_redirections(const tree& t, node_index command) 
 	return false;
 }
 
+// Whether a redirection gives the command an input that is no terminal: not
+// `<&0` or `</dev/tty`, which may be one.
+bool tree_walking_executor::redirects_input(const tree& t, node_index command) noexcept {
+	const node& self = t[command];
+	for (uint32_t i = 0; i < self.children_count; ++i) {
+		const node& r = t[t.child_of(self, i)];
+		if (r.kind == node_kind::here_doc)
+			return true;
+		if (r.kind != node_kind::redirect)
+			continue;
+		const std::string_view op = t.text_of_token(syntax::redirect_operator(t, r));
+		if (op.starts_with('<') && op != "<&" &&
+		    t.text_of(r).find("/dev/") == std::string_view::npos)
+			return true;
+	}
+	return false;
+}
+
 // zsh's null command: in the zsh and lesh presets, without shnullcmd, a
 // command of nothing but redirections - no word, no assignment - runs
 // $NULLCMD (`cat`) on them, or $READNULLCMD (`more`) when its one
@@ -6693,7 +6711,9 @@ int tree_walking_executor::run_subshell(const tree& t, node_index n) {
 	return run_subshell_forked(t, n);
 }
 
-int tree_walking_executor::run_subshell_forked(const tree& t, node_index n) {
+// `body` in a child of its own that the shell waits for as one job.
+template <class Body>
+int tree_walking_executor::run_in_foreground_child(const tree& t, node_index n, Body body) {
 	// A separate execution environment whose changes do not escape. Forking gives
 	// that for free: the child mutates its own copy of shell state.
 	std::fflush(nullptr);
@@ -6724,11 +6744,7 @@ int tree_walking_executor::run_subshell_forked(const tree& t, node_index n) {
 		// flag and would skip its own. `trap '(trap "echo x" EXIT)' EXIT` is exactly
 		// that shape.
 		_exit_trap_ran = false;
-		int status = 0;
-		if (t[n].children_count > 0) {
-			claim_last_command(t, t.child_of(t[n], 0));
-			status = run_node(t, t.child_of(t[n], 0));
-		}
+		int status = body();
 		int from_trap = 0;
 		if (run_exit_trap(from_trap))
 			status = from_trap;
@@ -6752,10 +6768,20 @@ int tree_walking_executor::run_subshell_forked(const tree& t, node_index n) {
 	// of it: this note fires as it does for a command.
 	reclaim_terminal();
 	note_interrupt_after_handoff(wait_status);
+	return foreground_result(t, n, pid, wait_status);
+}
+
+int tree_walking_executor::run_subshell_forked(const tree& t, node_index n) {
+	const int status = run_in_foreground_child(t, n, [&] {
+		if (t[n].children_count == 0)
+			return 0;
+		claim_last_command(t, t.child_of(t[n], 0));
+		return run_node(t, t.child_of(t[n], 0));
+	});
 	// A subshell is a command in its own right: `set -e; (false && echo a)` exits
 	// even though the same list would not inside a brace group.
 	_status_tested = false;
-	return foreground_result(t, n, pid, wait_status);
+	return status;
 }
 
 namespace {
@@ -10564,6 +10590,29 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 		int status = 0;
 		if (try_run_executor_builtin(t, n, argv, assignments, cmd, builtin, status))
 			return status;
+	}
+
+	// `cat` at the terminal and `tail -f` are jobs, as the externals are (#275):
+	// Ctrl-Z stops a child, and nothing would continue the shell. They change
+	// nothing in the shell, so a child does what it would have done.
+	if (builtin.extension && hands_over_terminal()) [[unlikely]] {
+		const waits_for what = extension_waits(_state, argv.data());
+		if (what == waits_for::time ||
+		    (what == waits_for::standard_input &&
+		     !redirects_input(t, n) && ::isatty(STDIN_FILENO) != 0))
+			return run_in_foreground_child(t, n, [&] {
+				if (!apply_redirections(t, n, nullptr))
+					return redirection_error_status();
+				if (!apply_prefix(assignments, /*persist=*/true))
+					return assignment_error();
+				// A program's lines come as they are written. This stream may
+				// have met a file first, and kept its buffering.
+				if (::isatty(STDOUT_FILENO) != 0)
+					(void)std::setvbuf(stdout, nullptr, _IOLBF, 0);
+				builtin_result ran{};
+				(void)run_builtin(_state, builtin, argv.data(), ran, cmd.present);
+				return ran.status;
+			});
 	}
 
 	// A builtin runs in THIS process - `cd` in a forked child would change the

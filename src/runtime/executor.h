@@ -609,6 +609,8 @@ private:
 	int run_subshell(const syntax::tree& t, syntax::node_index n);
 	// The `( )` as a forked child: run_subshell when nothing lets it skip the fork.
 	int run_subshell_forked(const syntax::tree& t, syntax::node_index n);
+	template <class Body>
+	int run_in_foreground_child(const syntax::tree& t, syntax::node_index n, Body body);
 	int run_async(const syntax::tree& t, syntax::node_index n);
 	// Marks the command `body` ends in as the last thing this forked child
 	// runs, so it may replace the child rather than fork from it (#306).
@@ -1203,6 +1205,8 @@ private:
 	// case can skip forking when there is nothing to perform.
 	[[nodiscard]] static bool has_redirections(const syntax::tree& t,
 	                                           syntax::node_index command) noexcept;
+	[[nodiscard]] static bool redirects_input(const syntax::tree& t,
+	                                          syntax::node_index command) noexcept;
 	// Performs the redirections of a command that has NO command name, in a
 	// subshell, and returns the status POSIX gives that command.
 	int run_redirections_only(const syntax::tree& t, syntax::node_index n);

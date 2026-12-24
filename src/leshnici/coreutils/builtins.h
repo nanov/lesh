@@ -114,6 +114,11 @@ void usage_tail(const args::sink& out);
                                                    const runtime::builtin_context& ctx,
                                                    char** argv);
 void usage_grep(const args::sink& out);
+// `extension_builtin::waits` (#275). An option error waits for nothing.
+[[nodiscard]] runtime::waits_for operands_wait(char** operands) noexcept;
+[[nodiscard]] runtime::waits_for cat_waits(char** argv);
+[[nodiscard]] runtime::waits_for head_waits(char** argv);
+[[nodiscard]] runtime::waits_for tail_waits(char** argv);
 [[nodiscard]] bool grep_declines(const runtime::shell_state& state, char** argv,
                                  std::span<const std::string_view> assignments);
 

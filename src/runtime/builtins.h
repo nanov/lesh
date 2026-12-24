@@ -1233,6 +1233,11 @@ struct leshper_command {
 // the shell runs in itself - so it asks the shell, not the kernel, and writes
 // where the shell's own builtins write. The shell prepares it; the call passes
 // a reference.
+enum class waits_for : std::uint8_t {
+	nothing,
+	standard_input,  // which may be the terminal
+	time,            // `tail -f`
+};
 struct extension_builtin {
 	std::string_view name;
 	builtin_result (*fn)(shell_state&, const builtin_context&, char**);
@@ -1262,6 +1267,11 @@ struct extension_builtin {
 	// no words to ask with and is answered by the row.
 	bool (*declines)(const shell_state&, char** argv,
 	                 std::span<const std::string_view> assignments) = nullptr;
+	// WHETHER THIS CALL MAY SIT THERE until somebody types, or for good: Ctrl-Z
+	// has to stop it (#275), and the shell cannot stop itself. At a prompt with
+	// job control such a call of a reader runs in a child, a job as the external
+	// would be. Asked of the words alone.
+	waits_for (*waits)(char** argv) = nullptr;
 };
 
 // The row's answer for one call; false for a name with no such row.
@@ -1269,6 +1279,9 @@ struct extension_builtin {
 [[nodiscard]] bool extension_declines(const shell_state& state, char** argv,
                                       std::span<const std::string_view> assignments,
                                       bool standard_path = false);
+
+// The row's `waits` for one call; nothing for a name without one.
+[[nodiscard]] waits_for extension_waits(const shell_state& state, char** argv);
 
 // Whether `name` is a visible extension builtin whose row says `reader`.
 [[nodiscard]] bool extension_is_reader(const shell_state& state, std::string_view name) noexcept;

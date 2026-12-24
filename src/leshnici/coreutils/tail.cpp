@@ -1192,6 +1192,14 @@ private:
 
 } // namespace
 
+runtime::waits_for tail_waits(char** argv) {
+	const auto parsed = args::parse(kTail, argv);
+	if (parsed.err)
+		return runtime::waits_for::nothing;
+	return parsed.opts.follow != follow_mode::none ? runtime::waits_for::time
+	                                               : operands_wait(parsed.rest);
+}
+
 // `tail [-fFqvz] [-c count] [-n count] [--follow[=HOW]] [--retry] [--pid=PID]
 // [-s N] [--max-unchanged-stats=N] [file...]`, where a count may be `+count` or
 // `-count` or carry a multiplier suffix, and where `tail -5` and `tail +5cf` are

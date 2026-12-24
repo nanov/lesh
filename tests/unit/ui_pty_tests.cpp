@@ -3621,6 +3621,37 @@ TEST_P(UiPtyJobs, TheBashAndShPresetsSayItTheirWay) {
 	EXPECT_TRUE(shell->wait_for("[1] + Killed: 9 ")) << seen();
 }
 
+// `cat` and `tail -f` are builtins, and jobs all the same. No PATH, so that no
+// external can answer. Each writes before Ctrl-Z, so that it is known to run.
+TEST_P(UiPtyJobs, ABuiltinThatWaitsStops) {
+	const std::string log = home.path() + "/log";
+	ASSERT_TRUE(run("echo up-$((1 + 1)) > " + log)) << seen();
+	ASSERT_TRUE(stop("PATH=/nonexistent cat " + log + " -")) << seen();
+	EXPECT_EQ(shell->count_of("lesh: suspended  PATH=/nonexistent cat"), 1u) << seen();
+	shell->type("fg\r");
+	ASSERT_TRUE(shell->wait_for("[1]  + continued  PATH=/nonexistent cat")) << seen();
+	shell->type("typed\r");
+	ASSERT_TRUE(shell->wait_for("typed\r\ntyped\r\n")) << seen();
+	shell->type("\x04");
+	ASSERT_TRUE(prompt()) << seen();
+	// A numbered line comes before the next is read.
+	shell->type("PATH=/nonexistent cat -n\rthird\r");
+	ASSERT_TRUE(shell->wait_for("1\tthird\r\n")) << seen();
+	shell->type("\x04");
+	ASSERT_TRUE(prompt()) << seen();
+
+	ASSERT_TRUE(stop("PATH=/nonexistent tail -f -s 0.05 " + log)) << seen();
+	EXPECT_EQ(shell->count_of("lesh: suspended  PATH=/nonexistent tail"), 1u) << seen();
+	ASSERT_TRUE(run("echo more-$((3 + 4)) >> " + log)) << seen();
+	EXPECT_EQ(shell->count_of("more-7"), 0u) << seen();
+	shell->type("fg\r");
+	ASSERT_TRUE(shell->wait_for("more-7")) << seen();
+	shell->type("\x03");
+	ASSERT_TRUE(prompt()) << seen();
+	ASSERT_TRUE(run("jobs; echo none-$((3 + 5))")) << seen();
+	EXPECT_EQ(shell->count_of("[1]  + suspended"), 0u) << seen();
+}
+
 // `tail -f` ON THE REAL BINARY, IN BOTH MODES (#179).
 //
 // The builtin that waits on a CLOCK rather than on a child or a descriptor: its
@@ -3674,6 +3705,7 @@ TEST(UiPtyExecution, TailFollowWritesWhatIsAppendedAndControlCEndsItWith130InBot
 // descriptor in the loop's own poll, and inline is the no-op's `poll` on it.
 // The quiet follow is then still ended by Ctrl-C with 130 - an input wait with
 // no deadline must end on the interrupt that abandons the command (#242).
+// With job control off, or the follow is a child's and not the shell's (#275).
 TEST(UiPtyExecution, TailFollowOnAWatchWritesTheLineLongBeforeTheIntervalInBothModes) {
 	for (const char* execution : kExecutionModes) {
 		const scratch_home home{kRc};
@@ -3685,6 +3717,8 @@ TEST(UiPtyExecution, TailFollowOnAWatchWritesTheLineLongBeforeTheIntervalInBothM
 		shell_on_a_pty shell{home, "xterm-256color", execution};
 		ASSERT_TRUE(shell.alive()) << mode_name(execution);
 		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
+		shell.type("emulate bash; set -m; set +m; PS1='lesh''-test>'\r");
+		ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << mode_name(execution);
 
 		shell.type("PATH=/nonexistent tail -f -s 60 " + log + "\r");
 		ASSERT_TRUE(shell.wait_for("first-line"))
@@ -3700,7 +3734,7 @@ TEST(UiPtyExecution, TailFollowOnAWatchWritesTheLineLongBeforeTheIntervalInBothM
 		}
 
 		shell.type("\x03");
-		ASSERT_TRUE(shell.wait_for(kPrompt, 2, std::chrono::seconds{3}))
+		ASSERT_TRUE(shell.wait_for(kPrompt, 3, std::chrono::seconds{3}))
 			<< mode_name(execution) << ": Ctrl-C did not end the follow; saw: " << shell.seen();
 		shell.type("echo st=$? alive-$((1 + 1))\r");
 		EXPECT_TRUE(shell.wait_for("st=130 alive-2"))

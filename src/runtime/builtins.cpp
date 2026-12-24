@@ -7046,6 +7046,11 @@ bool extension_declines(const shell_state& state, char** argv,
 	       (standard_path || one->declines(state, argv, assignments));
 }
 
+waits_for extension_waits(const shell_state& state, char** argv) {
+	const extension_builtin* const one = find_extension(state, argv[0]);
+	return one != nullptr && one->waits != nullptr ? one->waits(argv) : waits_for::nothing;
+}
+
 builtin_kind classify_builtin(const shell_state& state, std::string_view name) noexcept {
 	// The CORE first, always: `set_extension_builtins` has already refused any
 	// name that could reach this line twice, so the order is a statement rather
