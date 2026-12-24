@@ -136,7 +136,10 @@ public:
 		  _displaced_hook_runner(state.exchange_hook_runner(this)) {
 		note_shell_started();
 	}
-	~tree_walking_executor() override { (void)_state.exchange_hook_runner(_displaced_hook_runner); }
+	~tree_walking_executor() override {
+		(void)_state.exchange_hook_runner(_displaced_hook_runner);
+		tl::free(_spare_pool);
+	}
 	tree_walking_executor(const tree_walking_executor&) = delete;
 	tree_walking_executor& operator=(const tree_walking_executor&) = delete;
 
@@ -175,6 +178,8 @@ public:
 	// bash's interactive shell on input that is not a terminal: before each
 	// command `run_input` reads, $PROMPT_COMMAND runs and $PS1 goes to stderr.
 	void set_prompts_on_pipe(bool on) noexcept { _prompts_on_pipe = on; }
+	// $PROMPT_COMMAND on its own: the terminal session's, before each prompt.
+	void run_prompt_command();
 
 	// `eval SOURCE` without the word: in this environment, one command at a
 	// time, under the same 500-deep bound as `eval` and `.`. Lua's `lesh.cmd`
@@ -1163,7 +1168,11 @@ private:
 	// `exports` for a function call, whose commands see the prefix in their
 	// environment, in every shell.
 	[[nodiscard]] bool apply_prefix(const tl::arena_array<std::string_view>& assignments,
-	                                bool persist, bool exports = false);
+	                                bool persist, bool exports = false) {
+		return assignments.empty() || apply_assignments(assignments, persist, exports);
+	}
+	[[nodiscard]] bool apply_assignments(const tl::arena_array<std::string_view>& assignments,
+	                                     bool persist, bool exports);
 	// bash's, before a function, `eval`, `.` and `unset` (#469): each assignment
 	// makes a binding (shell_state::make_temporary), which end_prefix drops.
 	// The caller has called begin_prefix.
@@ -1949,6 +1958,7 @@ private:
 	// substitutions. A command substitution is a fork that inherits the count,
 	// so recursion through `$(eval ...)` stops too rather than forking on.
 	int _source_depth = 0;
+	char* _spare_pool = nullptr;  // the block of the last nested pool
 	// The status an ABANDONED line leaves, while that unwind is in flight. See
 	// abandon_line.
 	std::optional<int> _abandoned_with;

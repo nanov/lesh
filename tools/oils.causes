@@ -98,11 +98,9 @@ array:954	bash	sparse
 array:975	bash	at-ops
 array:994	bash	sparse
 array-assign:31	bash	array-subscript-words
-array-assign:46	bash	array-subscript-words
 array-assign:64	bash	array-subscript-words
 array-assign:122	bash	array-subscript-words
 array-assign:161	bash	array-subscript-words
-array-assign:299	bash	array-subscript-words
 array-assign:328	bash	array-subscript-words
 array-assoc:592	bash	sparse
 array-assoc:772	bash	at-ops
@@ -157,7 +155,6 @@ background:48	bash	wait-n
 background:261	bash	wait-n
 background:319	bash	jobspec
 ble-idioms:175	bash	sparse
-ble-idioms:394	bash	array-subscript-words
 ble-idioms:425	bash	array-subscript-words
 ble-idioms:549	bash	sparse
 blog2:30	bash	test-edges
@@ -363,7 +360,6 @@ var-op-test:674	bash	var-ops
 var-ref:200	bash	at-ops
 var-sub:37	bash	fd-move
 vars-special:96	bash	history
-vars-special:305	bash	special-vars
 vars-special:576	bash	underscore
 word-eval:18	bash	bash-home
 word-split:18	bash	bash-home

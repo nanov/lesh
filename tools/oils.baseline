@@ -330,13 +330,13 @@ FAIL	bash-specific	array:994	Regression: silent out-of-bound negative index in $
 pass	zsh-specific	array:994	Regression: silent out-of-bound negative index in ${a[-2]} and $((a[-2]))
 pass	zsh-specific	array-assign:6	Indexed LHS without spaces, and +=
 FAIL	bash-specific	array-assign:31	Indexed LHS with spaces
-FAIL	bash-specific	array-assign:46	Nested a[i[0]]=0
+pass	bash-specific	array-assign:46	Nested a[i[0]]=0
 FAIL	bash-specific	array-assign:64	Multiple LHS array words
 FAIL	bash-specific	array-assign:122	LHS array is protected with shopt -s eval_unsafe_arith, e.g. 'a[$(echo 2)]'
 FAIL	bash-specific	array-assign:161	file named a[ is  not executed
 pass	zsh-specific	array-assign:189	More fragments like a[  a[5  a[5 +  a[5 + 3]
 FAIL	zsh-specific	array-assign:267	Are quotes allowed?
-FAIL	bash-specific	array-assign:299	Tricky parsing - a[ a[0]=1 ]=X  a[ a[0]+=1 ]+=X
+pass	bash-specific	array-assign:299	Tricky parsing - a[ a[0]=1 ]=X  a[ a[0]+=1 ]+=X
 FAIL	bash-specific	array-assign:328	argv.py a[1 + 2]=
 pass	bash-specific	array-assign:355	declare builtin doesn't allow spaces
 pass	bash-specific	array-assoc:19	Literal syntax ([x]=y)
@@ -654,7 +654,7 @@ pass	common	ble-idioms:336	Issue #1069 [49] BUG: \return 0 does not work
 pass	bash-specific	ble-idioms:347	Issue #1069 [49] BUG: \return 0 does not work (other variations)
 FAIL	zsh-specific	ble-idioms:347	Issue #1069 [49] BUG: \return 0 does not work (other variations)
 pass	zsh-specific	ble-idioms:376	Issue #1069 [52] BUG: \builtin local v=1 fails
-FAIL	bash-specific	ble-idioms:394	Issue #1069 [53] BUG: a[1 + 1]=2, etc. fails
+pass	bash-specific	ble-idioms:394	Issue #1069 [53] BUG: a[1 + 1]=2, etc. fails
 pass	zsh-specific	ble-idioms:394	Issue #1069 [53] BUG: a[1 + 1]=2, etc. fails
 FAIL	bash-specific	ble-idioms:425	Issue #1069 [53] - LHS array parsing a[1 + 2]=3 (see spec/array-assign for more)
 pass	zsh-specific	ble-idioms:465	Issue #1069 [56] BUG: declare -p unset does not print any error message
@@ -3233,7 +3233,7 @@ pass	common	vars-special:257	$?
 pass	common	vars-special:267	$#
 pass	common	vars-special:273	$$ looks like a PID
 pass	common	vars-special:280	$$ doesn't change with subshell or command sub
-FAIL	bash-specific	vars-special:305	$BASHPID DOES change with subshell and command sub
+pass	bash-specific	vars-special:305	$BASHPID DOES change with subshell and command sub
 pass	common	vars-special:335	Background PID $! looks like a PID
 pass	common	vars-special:343	$PPID
 pass	bash-specific	vars-special:349	$PIPESTATUS

@@ -2,6 +2,7 @@
 #include "runtime/shell_state.h"
 #include "syntax/parser.h"
 
+#include "interactive_signal_guard.h"
 #include "temp_path.h"
 
 #include <gtest/gtest.h>
@@ -553,6 +554,7 @@ TEST_F(ExecutorTypeset, TheExitTrapRunsAfterTheAbortAndItsEvalIsItsOwn) {
 }
 
 TEST_F(ExecutorTypeset, AnInteractiveAbortAbandonsTheLine) {
+	const lesh::testing::interactive_disposition_guard signals;
 	state.set_interactive(true);
 	const std::string path = scratch.file("ro_interactive.txt");
 	const std::string source = "readonly r=1\n{ r=2; echo no; } >" + path +

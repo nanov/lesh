@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <utility>
 
 #include "leshtl/heap.h"
 
@@ -102,8 +103,25 @@ class buffer_pool {
 			_current = _data;
 		}
 
+		// The same with a block kept from one pool to the next in `spare`, null or
+		// a block of `size`, which its owner frees: an `eval` or a `$( )` makes a
+		// pool each time. Not in a build with asserts, where the sanitizer should
+		// see each pool's end.
+		buffer_pool(size_t size, char*& spare)
+			: _data(spare != nullptr ? std::exchange(spare, nullptr)
+		                             : static_cast<char*>(tl::alloc_or_die(size))) {
+			_end = _data + size;
+			_current = _data;
+#ifndef LESH_ENABLE_ASSERTS
+			_spare = &spare;
+#endif
+		}
+
 		~buffer_pool() {
-			tl::free(_data);
+			if (_spare != nullptr && *_spare == nullptr)
+				*_spare = _data;
+			else
+				tl::free(_data);
 		}
 
 		bool reallocate(char* at, size_t new_size, char*& result) {
@@ -166,6 +184,7 @@ class buffer_pool {
 		char* _data;
 		char* _current;
 		const char* _end;
+		char** _spare = nullptr;
 #ifdef LESH_ENABLE_ASSERTS
 		uint32_t _rewind_depth = 0;
 #endif

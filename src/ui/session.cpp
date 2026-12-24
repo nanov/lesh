@@ -612,6 +612,8 @@ private:
 	void run_periodic();
 	// `precmd`: the function, its Array, then the Lua subscribers, before a prompt.
 	void before_prompt(int status, std::uint64_t duration_ms);
+	// bash's $PROMPT_COMMAND (#469), in its preset only.
+	[[nodiscard]] bool has_prompt_command() const;
 	// THE EDITOR'S SETTINGS (#262), brought in line with `set -o` at a command
 	// boundary: the highlighter and the autosuggester registered or unregistered
 	// as `highlight` and `autosuggest` say, and the mode `vi` or `emacs` selects.
@@ -1663,7 +1665,14 @@ void session::run_periodic() {
 	_periodic_at = now;
 }
 
+bool session::has_prompt_command() const {
+	return _state.current_emulation().shell == runtime::emulation::bash &&
+	       _state.has_entry("PROMPT_COMMAND");
+}
+
 void session::before_prompt(int status, std::uint64_t duration_ms) {
+	if (has_prompt_command()) [[unlikely]]
+		_executor.run_prompt_command();
 	// zsh's preprompt order: `precmd`, then `periodic` (#368). Each is one
 	// flag test when nothing is defined.
 	_state.run_hook(runtime::shell_state::hook_function::precmd);
@@ -1866,9 +1875,10 @@ std::int32_t session::execute(std::string_view line) {
 			_warned_of_jobs = false;
 		note_working_directory();
 		before_prompt(_state.last_status(), _last_duration_ms);
-	} else {
-		_loop.request_stop();
 	}
+	// Asked again: a hook or $PROMPT_COMMAND may have said `exit`.
+	if (leaves())
+		_loop.request_stop();
 
 	refresh_prompt();
 	// THE DISPOSITIONS, RE-ASSERTED HERE AND NOT IN THE LOOP (#142). The line that
@@ -2300,7 +2310,8 @@ int session::run(std::string_view rc_path, const lua::locations* lua) {
 	// says status 0 and no time. Only when a hook exists does the prompt render
 	// again.
 	if (_state.hooked(LESH_HOOK_PRECMD)
-	    || _state.has_hook_function(runtime::shell_state::hook_function::precmd)) {
+	    || _state.has_hook_function(runtime::shell_state::hook_function::precmd)
+	    || has_prompt_command()) {
 		// A hook may ask the history (`fc -l`), and it runs before the loop.
 		ensure_history_open();
 		before_prompt(_state.last_status(), 0);
@@ -2314,7 +2325,7 @@ int session::run(std::string_view rc_path, const lua::locations* lua) {
 	// on this object as it goes, and returns with the terminal already restored -
 	// `event_loop::run` leaves the read before it returns, which is the path
 	// every exit takes.
-	if (!runtime::hung_up())
+	if (!leaves())
 		_loop.run();
 
 	// HISTORY, ON THE WAY OUT (ADR-0010 §Vacuum: "`save()` on interactive exit

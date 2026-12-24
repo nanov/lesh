@@ -36,17 +36,17 @@ constexpr struct { std::string_view name; zsh_array what; } kArrays[] = {
 	{"zsh_eval_context", zsh_array::eval_context},
 };
 
-using zsh_frame = shell_state::zsh_frame;
+using call_frame = shell_state::call_frame;
 
-// The words of $ZSH_EVAL_CONTEXT, by zsh_frame::kind from `function` on.
+// The words of $ZSH_EVAL_CONTEXT, by call_frame::kind from `function` on.
 constexpr std::string_view kContexts[] = {
 	"shfunc", "file", "eval", "trap", "cmdsubst", "insubst", "outsubst", "equalsubst",
 	"globqual", "globsort",
 };
 
 // The next frame `$funcstack` shows, `f` itself or one around it.
-const zsh_frame* shown_frame(const zsh_frame* f) noexcept {
-	while (f != nullptr && (f->what < zsh_frame::kind::function || f->what > zsh_frame::kind::eval))
+const call_frame* shown_frame(const call_frame* f) noexcept {
+	while (f != nullptr && (f->what < call_frame::kind::function || f->what > call_frame::kind::eval))
 		f = f->outer;
 	return f;
 }
@@ -63,26 +63,26 @@ shell_state::zsh_array shell_state::find_zsh_array(std::string_view name) const 
 // One element of `$functrace` (who called `f`, and its own line there),
 // `$funcfiletrace` (the same as a line of a file) or `$funcsourcetrace` (where
 // `f`'s own text starts), as zsh's modules/parameter.c works them out.
-shell_state::traced_place shell_state::place_of(const zsh_frame& f, zsh_array which) const {
-	using kind = zsh_frame::kind;
+shell_state::traced_place shell_state::place_of(const call_frame& f, zsh_array which) const {
+	using kind = call_frame::kind;
 	if (which == zsh_array::funcsourcetrace) {
 		if (f.what == kind::file)
-			return {f.file, 0};
+			return {f.name, 0};
 		if (f.what == kind::function) {
 			const std::string_view file = function_file(*f.function);
 			return {file.empty() ? _script_name.view() : file, f.line_base};
 		}
-		const zsh_frame* const p = shown_frame(f.outer);
+		const call_frame* const p = shown_frame(f.outer);
 		return {p == nullptr ? _script_name.view() : place_of(*p, which).name,
 		        place_of(f, zsh_array::funcfiletrace).line};
 	}
-	const zsh_frame* const p = shown_frame(f.outer);
+	const call_frame* const p = shown_frame(f.outer);
 	const uint32_t line = f.caller == nullptr ? 0 : line_of(*f.caller);
 	if (p == nullptr)
 		return {_script_name.view(), line};
 	const uint32_t own = p->relative(line);
 	if (which == zsh_array::functrace || p->what == kind::file)
-		return {p->name.empty() ? p->file : p->name, own};
+		return {p->name, own};
 	const traced_place start = place_of(*p, zsh_array::funcsourcetrace);
 	return {start.name, start.line + own - (p->what == kind::eval ? 1 : 0)};
 }
@@ -107,24 +107,24 @@ array_view shell_state::zsh_array_view(zsh_array which) const {
 			break;
 		case zsh_array::eval_context: {
 			tl::inline_vector<std::string_view, 16> words;
-			const zsh_frame* f = _zsh_frame;
+			const call_frame* f = _call_frame;
 			for (; f->outer != nullptr; f = f->outer)
 				words.push_back(kContexts[static_cast<size_t>(f->what) -
-				                          static_cast<size_t>(zsh_frame::kind::function)]);
-			if (f->what != zsh_frame::kind::startup)
+				                          static_cast<size_t>(call_frame::kind::function)]);
+			if (f->what != call_frame::kind::startup)
 				words.push_back(is_command_string() ? "cmdarg" : "toplevel");
 			for (size_t i = words.size(); i-- > 0;)
 				add(words[i]);
 			break;
 		}
 		case zsh_array::funcstack:
-			for (const zsh_frame* f = shown_frame(_zsh_frame); f != nullptr; f = shown_frame(f->outer))
-				add(f->name.empty() ? f->file : f->name);
+			for (const call_frame* f = shown_frame(_call_frame); f != nullptr; f = shown_frame(f->outer))
+				add(f->name);
 			break;
 		case zsh_array::functrace:
 		case zsh_array::funcfiletrace:
 		case zsh_array::funcsourcetrace:
-			for (const zsh_frame* f = shown_frame(_zsh_frame); f != nullptr; f = shown_frame(f->outer)) {
+			for (const call_frame* f = shown_frame(_call_frame); f != nullptr; f = shown_frame(f->outer)) {
 				const traced_place at = place_of(*f, which);
 				l.bytes.append(at.name.data(), at.name.size());
 				l.bytes.push_back(':');

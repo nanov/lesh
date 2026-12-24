@@ -1335,6 +1335,7 @@ TEST_F(ExecutorTest, ZshEvalParsesItsWholeStringBeforeRunningAny) {
 }
 
 TEST_F(ExecutorTest, ZshEvalAtAPromptRunsNothingOfADefectiveString) {
+	const lesh::testing::interactive_disposition_guard signals;
 	// `eval 'echo b; if'` printed b, status 0.
 	grammar_from_state = true;
 	state.set_interactive(true);

@@ -1301,7 +1301,7 @@ token lexer::lex_word(lex_mode mode) noexcept {
 		}
 
 		// zsh's `$[...]`, blanks and operators included.
-		if (c == '$' && _word_groups && char_at(_position + 1) == '[') [[unlikely]] {
+		if (c == '$' && _word_groups != word_groups::off && char_at(_position + 1) == '[') [[unlikely]] {
 			if (const uint32_t end = subscript_end(_source, _position + 1, false);
 			    end != _position + 1) {
 				literal = false;
@@ -1331,7 +1331,7 @@ token lexer::lex_word(lex_mode mode) noexcept {
 		// lexer only keeps it whole; matching it is the pattern engine's. In a
 		// command's word too, after its first byte, where zsh globs it: `n<->`.
 		if (c == '<' && (mode == lex_mode::conditional_operand || regex ||
-		                 (mode == lex_mode::command && _word_groups && _position > start))) {
+		                 (mode == lex_mode::command && _word_groups != word_groups::off && _position > start))) {
 			if (const uint32_t end = scan_numeric_range(_position); end != 0) {
 				literal = false;
 				_position = end;
@@ -1388,8 +1388,8 @@ token lexer::lex_word(lex_mode mode) noexcept {
 		}
 
 		// zsh's group inside a word (#347); see allow_word_groups.
-		if (c == '(' && _word_groups && mode == lex_mode::command &&
-		    (_position > start ? _source[_position - 1] != '=' : _leading_group)) [[unlikely]] {
+		if (c == '(' && _word_groups != word_groups::off && mode == lex_mode::command &&
+		    (_position > start ? _source[_position - 1] != '=' : _word_groups == word_groups::leading)) [[unlikely]] {
 			const uint32_t opened_at = _position;
 			if (const uint32_t end = group_end(opened_at); end != opened_at) {
 				literal = false;
@@ -1818,9 +1818,9 @@ uint32_t subscript_end(std::string_view text, uint32_t open, bool inside_double_
 }
 
 token lexer::group_word() noexcept {
-	_leading_group = true;
+	_word_groups = word_groups::leading;
 	const token t = next(lex_mode::command);
-	_leading_group = false;
+	_word_groups = word_groups::on;
 	return t;
 }
 
@@ -1958,7 +1958,7 @@ token lexer::next(lex_mode mode) noexcept {
 	// close as one. Unclosed, it is two `(` operators as before, so a line still
 	// being typed is the incomplete subshell it always was.
 	if (mode == lex_mode::command && c == '(' && char_at(past_continuations(_position + 1)) == '(' &&
-	    !_leading_group) {
+	    _word_groups != word_groups::leading) {
 		if (const uint32_t end = scan_arith_command(_position); end != 0) {
 			token t;
 			t.kind = token_kind::arith_command;
@@ -1987,7 +1987,7 @@ token lexer::next(lex_mode mode) noexcept {
 	// `<(` and `>(` begin a WORD where the lexer was told (#400).
 	const bool process_sub = operator_here && (c == '<' || c == '>') && _process_subs &&
 	                         mode == lex_mode::command && peek(1) == '(';
-	token t = operator_here && !process_sub && !_leading_group ? lex_operator() : lex_word(mode);
+	token t = operator_here && !process_sub && _word_groups != word_groups::leading ? lex_operator() : lex_word(mode);
 	if (skipped)
 		t.flags |= flag_preceded_by_blank;
 	return t;

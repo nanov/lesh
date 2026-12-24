@@ -2050,6 +2050,10 @@ namespace {
 // A real pty pair. Only the tests that are ABOUT termios open one; everything
 // else runs on pipes, and nothing anywhere touches the process's own terminal.
 class pty_pair {
+	// `enter_raw` ignores both, as a shell with a terminal does.
+	lesh::testing::saved_disposition _ttin{SIGTTIN};
+	lesh::testing::saved_disposition _ttou{SIGTTOU};
+
 public:
 	pty_pair() {
 		if (::openpty(&_master, &_slave, nullptr, nullptr, nullptr) != 0) {

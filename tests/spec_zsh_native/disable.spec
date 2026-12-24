@@ -18,3 +18,6 @@ disable -r repeat; eval 'repeat 2 echo x'; enable -r repeat; eval 'repeat 2 echo
 
 --- defined again while disabled
 f() { print old }; disable -f f; f() { print new }; f; enable -f f; f
+
+--- disable -r: a word of a construct that is off is an ordinary one
+disable -r time '[['; eval 'time() { print t $1 }; time x; true && time y; print time [['; enable -r time '[['; eval '[[ a == a ]] && print ok'

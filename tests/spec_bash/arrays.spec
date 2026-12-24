@@ -128,3 +128,9 @@ export s=2; echo $?
 
 --- an element is no name for export
 export a[1]=x; echo $?
+
+--- arrays: blanks in a subscript that is assigned to
+declare -A A=([k e]=v [x]=2 ["a ]b" c]="1 2"); for k in "k e" x "a ]b c"; do echo "${A[$k]}"; done
+A+=([q r]=s); A[t  u]=w; echo "${A[q r]}|${A[t  u]}"; declare A[m n]=o 2>/dev/null; echo "$? ${A[m n]}"
+i=1; b[i + 1]=x; b[ 2 ]+=y; echo "${b[2]}"; c=(a [ d ] [e f]g); echo "${#c[@]}" "${c[3]}"
+echo a[1 2]=3 | cat; eval 'd=([a b)' 2>/dev/null || echo refused

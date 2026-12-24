@@ -13,7 +13,6 @@
 #include "syntax/deparse.h"
 
 #include <algorithm>
-#include <array>
 #include <string_view>
 
 namespace lesh::runtime {
@@ -32,7 +31,6 @@ struct disabled_tables {
 	tl::vector<alias> suffixes;
 	tl::vector<function> functions;
 	tl::vector<std::string_view> words;  // of kWords
-	std::array<uint64_t, (kBuiltinTable.size() + 63) / 64> builtins{};
 	LESH_TL_CLASS_HEAP
 };
 
@@ -74,19 +72,11 @@ void sort_rows(tl::vector<Row>& rows) {
 
 void shell_state::drop_disabled(disabled_tables* tables) noexcept { delete tables; }
 
-bool shell_state::builtin_disabled(size_t row) const noexcept {
-	return _disabled != nullptr && (_disabled->builtins[row / 64] >> (row % 64) & 1) != 0;
-}
-
 bool shell_state::reserved_word_disabled(std::string_view word) const noexcept {
 	if (_disabled == nullptr)
 		return false;
 	return std::find(_disabled->words.begin(), _disabled->words.end(), word) !=
 	       _disabled->words.end();
-}
-
-bool shell_state::has_disabled_words() const noexcept {
-	return _disabled != nullptr && !_disabled->words.empty();
 }
 
 // One name off or back on. False where the table has no such name.
@@ -162,6 +152,8 @@ bool shell_state::set_disabled(char table, std::string_view name, bool off) {
 				d.words.push_back(*word);
 			else if (!off && held != d.words.end())
 				d.words.erase(held);
+			_rare_grammar = static_cast<uint16_t>(
+				d.words.empty() ? _rare_grammar & ~words_disabled : _rare_grammar | words_disabled);
 			return true;
 		}
 		default: break;
@@ -169,15 +161,7 @@ bool shell_state::set_disabled(char table, std::string_view name, bool off) {
 	for (size_t row = 0; row < kBuiltinRegistry.size(); ++row) {
 		if (kBuiltinRegistry[row].name != name)
 			continue;
-		const uint64_t bit = uint64_t{1} << (row % 64);
-		if (off)
-			d.builtins[row / 64] |= bit;
-		else
-			d.builtins[row / 64] &= ~bit;
-		bool any = false;
-		for (const uint64_t word : d.builtins)
-			any = any || word != 0;
-		_gated_builtins = any ? nullptr : kGatedBuiltins;
+		disable_builtin(row, off);
 		return true;
 	}
 	return std::binary_search(std::begin(kNotHere), std::end(kNotHere), name);

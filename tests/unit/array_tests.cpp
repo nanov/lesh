@@ -4,6 +4,7 @@
 #include "runtime/unique.h"
 #include "syntax/parser.h"
 
+#include "interactive_signal_guard.h"
 #include "temp_path.h"
 
 #include <gtest/gtest.h>
@@ -270,6 +271,7 @@ TEST_F(ExecutorArray, ATraceSpellsTheListAsZshDoes) {
 }
 
 TEST_F(ExecutorArray, AnArrayAssignmentCannotPrefixACommand) {
+	const lesh::testing::interactive_disposition_guard signals;
 	state.set_interactive(true);  // report and carry on
 	// Status 1: under errorabort a refused write is zsh's error abort (#394).
 	EXPECT_EQ(run("f=(a b) true 2>/dev/null"), 1);
@@ -288,6 +290,7 @@ TEST_F(ExecutorArray, AppendingAValueToAScalarConcatenates) {
 }
 
 TEST_F(ExecutorArray, AReadonlyArrayRefusesTheWriteAndTheShellGoesOn) {
+	const lesh::testing::interactive_disposition_guard signals;
 	state.install_emulation({emulation::sh, true});  // POSIX's answer (#329, D11)
 	state.set_interactive(true);
 	ASSERT_EQ(run("f=(a); readonly f"), 0);
@@ -1024,6 +1027,7 @@ TEST_F(ExecutorArray, ElementWritesEvaluateTheSubscript) {
 }
 
 TEST_F(ExecutorArray, UnsetBlanksAnElement) {
+	const lesh::testing::interactive_disposition_guard signals;
 	ASSERT_EQ(run("f=(a b c); i=1; unset 'f[2]' \"f[$i]\" 'f[9]'"), 0);
 	EXPECT_EQ(elements_of(state, "f"), (strings{"", "", "c"}));
 	state.set_interactive(true);
@@ -1031,6 +1035,7 @@ TEST_F(ExecutorArray, UnsetBlanksAnElement) {
 }
 
 TEST_F(ExecutorArray, ARefusedElementWriteIsAnAssignmentError) {
+	const lesh::testing::interactive_disposition_guard signals;
 	state.set_interactive(true);
 	ASSERT_EQ(run("f=(a b)"), 0);
 	// zsh's error abort, status 1, under errorabort (#394); 2 without it.

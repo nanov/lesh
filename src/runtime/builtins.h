@@ -247,8 +247,7 @@ struct builtin_descriptor {
 // `getopts` is regular and not special: POSIX 2.14 lists it nowhere in the
 // special set, so its failure must not exit a non-interactive shell - `getopts`
 // with too few operands has to report and carry on, the way dash does.
-// One table for the whole program: rows are compared by address.
-inline constexpr std::array<builtin_descriptor, 71> kBuiltinTable = {{
+inline constexpr std::array<builtin_descriptor, 72> kBuiltinTable = {{
 	// POSIX XCU 2.14, the special builtins. The list is closed and the membership
 	// matters: a failure in one of these exits a non-interactive shell, and
 	// assignments preceding one persist.
@@ -448,8 +447,9 @@ inline constexpr std::array<builtin_descriptor, 71> kBuiltinTable = {{
 	 "unhash [-adfm] name..."},
 	{"disable", builtin_kind::regular, builtin_home::table, builtin_report::name,
 	 "disable [-afrsm] [name...]"},
+	// zsh's, and bash's with its own letters (-a -n -p -s).
 	{"enable", builtin_kind::regular, builtin_home::table, builtin_report::name,
-	 "enable [-afrsm] [name...]"},
+	 "enable [-afnmprs] [name...]"},
 	// Only bash's (#469).
 	{"shopt", builtin_kind::regular, builtin_home::table, builtin_report::name,
 	 "shopt [-pqsu] [-o] [optname...]"},
@@ -460,13 +460,12 @@ inline constexpr std::array<builtin_descriptor, 71> kBuiltinTable = {{
 	 "readarray [-d delim] [-n count] [-O origin] [-s count] [-t] [-u fd] [-C callback] "
 	 "[-c quantum] [array]", builtin_output::silent},
 	{"caller", builtin_kind::regular, builtin_home::table, builtin_report::name, "caller [expr]"},
+	{"suspend", builtin_kind::regular, builtin_home::table, builtin_report::name, "suspend [-f]"},
 }};
-// The rows only bash has, the last ones, and the four before them zsh's.
-inline constexpr size_t kBashBuiltins = 4;
-inline constexpr size_t kZshBuiltins = 4;
-// The first of them: from here on a row's preset matters.
-inline constexpr const builtin_descriptor* kGatedBuiltins =
-	kBuiltinTable.data() + (kBuiltinTable.size() - kBashBuiltins - kZshBuiltins);
+// The rows only some presets have: zsh's alone, then `enable`, zsh's and
+// bash's, then bash's alone.
+inline constexpr size_t kZshBuiltins = 3;
+inline constexpr size_t kBashBuiltins = 5;
 // The table without bash's own rows: what `help`, the completer and a shell in
 // any other preset see.
 inline constexpr std::span<const builtin_descriptor, kBuiltinTable.size() - kBashBuiltins>

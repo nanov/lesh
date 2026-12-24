@@ -479,6 +479,8 @@ size_t expander::modifiers_end(std::string_view text, size_t at) const noexcept 
 			return 0;
 		at = close;
 	}
+	if (at >= text.size() || text[at] != ':')
+		return 0;
 	const size_t chain_end = modifiers_end(text, at);
 	if (chain_end == at)
 		return 0;
@@ -548,6 +550,8 @@ size_t expander::expand_unbraced_special(std::string_view text, size_t end,
                                          std::string_view name, expand_context ctx,
                                          tl::arena_array<std::string_view>& out,
                                          expansion_status& status) noexcept {
+	if (text[end] == ':')
+		return expand_unbraced_modified(text, end, name, ctx, out, status);
 	const uint32_t close =
 		syntax::subscript_end(text, static_cast<uint32_t>(end), ctx.double_quoted);
 	if (close <= end)

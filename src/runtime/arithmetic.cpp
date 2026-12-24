@@ -64,7 +64,8 @@ namespace {
 //     strtoimax, which clamps and sets ERANGE. It is right on the merits too: an
 //     unrepresentable CONSTANT is not an operation that overflowed. It is visible
 //     in `$((-9223372036854775808))`, which has no negative literal in it and so
-//     is a saturated INT64_MAX negated - dash says -9223372036854775807.
+//     is a saturated INT64_MAX negated - dash says -9223372036854775807. The bash
+//     preset wraps it, as bash does (#469).
 //
 // NOTHING HERE FAILS THE EXPRESSION, which is a decision and not an omission. A
 // diagnostic would be a FOURTH effect site to gate on `_live` (#56), and the gate
@@ -1514,6 +1515,8 @@ private:
 			const digit_run run = scan_digits(rest(), 10, literal_limit());
 			const char* const after = _p + run.consumed;
 			if (after == _end || !kContinuesConstant[static_cast<unsigned char>(*after)]) [[likely]] {
+				if (run.overflowed && bash()) [[unlikely]]
+					return constant(bash_digits(10));
 				_p = after;
 				return constant(run.value);
 			}
@@ -1581,11 +1584,11 @@ private:
 		return constant(value);
 	}
 	uint64_t bash_digits(uint64_t base) noexcept {
-		const bash_digit_run found = scan_digits_bash(rest(), base, literal_limit());
-		_p += found.run.consumed;
+		const bash_digit_run found = scan_digits_bash(rest(), base);
 		if (found.bad)
 			fail("value too great for base");
-		return found.run.value;
+		_p += found.consumed;
+		return found.value;
 	}
 
 	// `base#digits`, `_p` at the `#`.

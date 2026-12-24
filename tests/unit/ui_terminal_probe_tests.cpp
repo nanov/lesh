@@ -21,6 +21,8 @@
 #include "ui/terminal_modes.h"
 #include "ui/tty.h"
 
+#include "interactive_signal_guard.h"
+
 #include <gtest/gtest.h>
 
 #include <csignal>
@@ -511,6 +513,9 @@ namespace {
 struct pty {
 	int master = -1;
 	int slave = -1;
+	// `enter_raw` ignores both, as a shell with a terminal does.
+	lesh::testing::saved_disposition _ttin{SIGTTIN};
+	lesh::testing::saved_disposition _ttou{SIGTTOU};
 	pty() {
 		if (::openpty(&master, &slave, nullptr, nullptr, nullptr) != 0) {
 			master = slave = -1;

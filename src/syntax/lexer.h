@@ -139,7 +139,7 @@ public:
 	// taken, so those still lex as before. Off, `(` always ends the word, as
 	// POSIX and shglob have it. The parser turns it on from the shell's
 	// grammar options; this lexer only delimits - nothing matches a group yet.
-	constexpr void allow_word_groups(bool on) noexcept { _word_groups = on; }
+	constexpr void allow_word_groups(bool on) noexcept { _word_groups = on ? word_groups::on : word_groups::off; }
 	// bash's extglob (#469): a `(` right after an unescaped `?`, `*`, `+`, `@`
 	// or `!` of a command's word opens a group, and the word runs to its `)`,
 	// blanks, quotes, expansions and nested groups included.
@@ -175,8 +175,9 @@ public:
 private:
 	std::string_view _source;
 	uint32_t _position = 0;
-	bool _word_groups = false;
-	bool _leading_group = false;
+	// `leading` while group_word reads the word that begins with its group.
+	enum class word_groups : uint8_t { off, on, leading };
+	word_groups _word_groups = word_groups::off;
 	bool _ksh_groups = false;
 	bool _amp_redirects = false;
 	bool _zsh_operators = false;
@@ -408,7 +409,7 @@ struct ansi_c_step {
 [[nodiscard]] ansi_c_step decode_ansi_c_escape(std::string_view body, size_t at) noexcept;
 
 // True for bytes that end an unquoted word in command position.
-[[nodiscard]] constexpr bool is_word_terminator(char c) noexcept {
+[[nodiscard, gnu::always_inline]] constexpr bool is_word_terminator(char c) noexcept {
 	switch (c) {
 		case '\0': case ' ': case '\t': case '\n':
 		case '|': case '&': case ';': case '(': case ')': case '<': case '>':

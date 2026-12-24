@@ -4,6 +4,7 @@
 #include "runtime/shell_state.h"
 #include "syntax/parser.h"
 
+#include "interactive_signal_guard.h"
 #include "temp_path.h"
 
 #include <gtest/gtest.h>
@@ -427,6 +428,7 @@ TEST_F(BuiltinRegistryTest, TrapRefusesAnOptionItDoesNotHave) {
 }
 
 TEST_F(BuiltinRegistryTest, TrapStillTakesABareHyphenAndTheSeparator) {
+	const lesh::testing::saved_disposition saved{SIGUSR1};
 	// The two things the check above must not swallow. A bare `-` is the RESET
 	// ACTION - every `trap - SIG` in both test suites depends on it - and after
 	// `--` an operand may start with as many hyphens as it likes.
@@ -438,6 +440,7 @@ TEST_F(BuiltinRegistryTest, TrapStillTakesABareHyphenAndTheSeparator) {
 }
 
 TEST_F(BuiltinRegistryTest, ABadConditionDoesNotStopTrapReadingTheRest) {
+	const lesh::testing::saved_disposition saved{SIGURG};
 	// The loop reports and continues, so a condition after the bad one is still
 	// set. SIGURG because its default action is to discard, which keeps a case that
 	// reaches the old path from killing this binary instead of failing.

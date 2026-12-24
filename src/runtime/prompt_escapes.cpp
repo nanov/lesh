@@ -816,8 +816,8 @@ void expand_prompt(const shell_state& state, std::string_view text, prompt_expan
 	// zsh's `scriptname` and its `lineno`: a function's name with its lines
 	// counted from the definition, `(eval)`, a dot script's path, the shell's
 	// name for `-c` text and $0 otherwise - the place a zsh diagnostic names
-	// (shell_state::zsh_frame).
-	const shell_state::zsh_frame frame = state.zsh_frame_now();
+	// (shell_state::call_frame).
+	const shell_state::call_frame& frame = state.naming_frame();
 	facts.script = !frame.name.empty() ? frame.name : state.zsh_origin_file();
 	facts.file = state.origin_file();
 	facts.status = state.last_status();

@@ -1,7 +1,8 @@
-// lesh_tests' main: gtest_main's, plus the working-directory listener (#257),
-// on a standard input that is /dev/null and with SIGINT and SIGQUIT at their
-// defaults.
+// lesh_tests' main: gtest_main's, plus the listeners for the working directory
+// (#257) and for the signals (#480), on a standard input that is /dev/null and
+// with SIGINT and SIGQUIT at their defaults.
 
+#include "signal_dispositions.h"
 #include "temp_path.h"
 #include "working_directory.h"
 #include "sound/engine.h"
@@ -37,6 +38,11 @@ int main(int argc, char** argv) {
 	// A test about an inherited ignore sets the ignore itself.
 	::signal(SIGINT, SIG_DFL);
 	::signal(SIGQUIT, SIG_DFL);
+	// The other three a shell ignores when it has a terminal, so the listener
+	// for #480 sees the same changes whoever started the binary.
+	::signal(SIGTERM, SIG_DFL);
+	::signal(SIGTTIN, SIG_DFL);
+	::signal(SIGTTOU, SIG_DFL);
 	// NO TEST MAKES A SOUND (#416). Anything in this process that reaches the
 	// sound engine - a `sound` builtin, `lesh.sound`, `setopt sound` - gets
 	// miniaudio's null device, which renders into nothing on a thread of its
@@ -56,6 +62,8 @@ int main(int argc, char** argv) {
 	// the note on the class.
 	::testing::UnitTest::GetInstance()->listeners().Append(
 		new lesh::testing::working_directory_listener);
+	::testing::UnitTest::GetInstance()->listeners().Append(
+		new lesh::testing::signal_disposition_listener);
 	const int status = RUN_ALL_TESTS();
 	lesh::sound::shutdown();
 	return status;

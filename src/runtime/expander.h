@@ -392,10 +392,16 @@ public:
 	// an assignment operand. Only the words BEFORE the utility's name can change
 	// the answer: once a declaration utility has been named nothing takes it back,
 	// so `export B A=$a` still assigns `x y` as dash does.
-	// In bash (`literal`) the name counts only `written` out, unquoted and first:
-	// `$m x=$w`, `\export x=$w` and `command export x=$w` split.
-	void note_expanded_word(std::string_view field, std::string_view written = {},
-	                        bool literal = false) noexcept;
+	void note_expanded_word(std::string_view field) noexcept;
+	// Whether the words so far leave a declaration possible, or made one.
+	[[nodiscard]] bool may_declare() const noexcept { return _state != state::other; }
+	// bash, after the word was noted: the name counts only `written` out,
+	// unquoted and first. `$m x=$w`, `\export x=$w` and `command export x=$w`
+	// split.
+	void require_literal(std::string_view field, std::string_view written) noexcept {
+		if (_after_command || (_state == state::declaring && written != field))
+			_state = state::other;
+	}
 	// Whether the name has not been seen yet: past it a word changes nothing,
 	// and the caller need not call.
 	[[nodiscard]] bool searching() const noexcept { return _state == state::searching; }
@@ -1013,7 +1019,7 @@ private:
 	// An unbraced `$=x` or `$~x` at `text[at]`, the first switch, expanded:
 	// where lexing goes on, or zero when the bytes are text - under
 	// posixidentifiers, or with no parameter after the switches.
-	[[nodiscard, gnu::noinline]] size_t expand_unbraced_switch(
+	[[nodiscard, gnu::noinline, gnu::cold]] size_t expand_unbraced_switch(
 		std::string_view text, size_t at, expand_context ctx,
 		tl::arena_array<std::string_view>& out, expansion_status& status) noexcept;
 	// Where an unbraced `$=x` or `$~x` ends in `text`, its subscript or the
@@ -1021,6 +1027,16 @@ private:
 	// follows the switches is not a parameter, and the bytes stay text.
 	[[nodiscard, gnu::noinline, gnu::cold]] std::string_view through_nested_hash(
 		std::string_view rest) noexcept;
+	[[nodiscard, gnu::noinline, gnu::cold]] bool expand_argv_slice(
+		std::string_view subscripts, std::string_view body, bool as_fields, expand_context ctx,
+		tl::arena_array<std::string_view>& out, expansion_status& status) noexcept;
+	// What a refused body left: content or not, or a word each that took the
+	// rest of the text with it.
+	enum class refused_step : uint8_t { content, no_content, took_the_rest };
+	[[nodiscard, gnu::noinline]] refused_step expand_refused_body(
+		std::string_view text, size_t end, std::string_view body, std::string_view pbody,
+		expand_context ctx, tl::arena_array<std::string_view>& out,
+		expansion_status& status) noexcept;
 	[[nodiscard, gnu::noinline, gnu::cold]] bool expand_flagged_rc(
 		std::string_view text, size_t end, std::string_view pbody, expand_context ctx,
 		tl::arena_array<std::string_view>& out, expansion_status& status) noexcept;
@@ -1388,8 +1404,8 @@ private:
 	[[gnu::cold, gnu::noinline]] bool expand_special_subscript(
 		std::string_view body, expand_context ctx, tl::arena_array<std::string_view>& out,
 		expansion_status& status) noexcept;
-	// The same for an unbraced one, whose subscript is at `text[end]`: where the
-	// word goes on, or 0.
+	// The same for an unbraced one, whose subscript or `:h` is at `text[end]`:
+	// where the word goes on, or 0.
 	[[gnu::cold, gnu::noinline]] size_t expand_unbraced_special(
 		std::string_view text, size_t end, std::string_view name, expand_context ctx,
 		tl::arena_array<std::string_view>& out, expansion_status& status) noexcept;

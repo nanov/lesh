@@ -57,6 +57,8 @@ enum class builtin_kind {
 // disagreed: `test` and `readonly` were classified with no handler anywhere, so
 // the command search never reached PATH and `test 1 = 2` silently succeeded (#35).
 [[nodiscard]] builtin_kind classify_builtin(std::string_view name) noexcept;
+// The registry row of the first builtin only some presets have (builtins.cpp).
+[[nodiscard]] uint8_t first_gated_builtin() noexcept;
 
 // The names a variable write must do more than store (#327), visible so a test
 // can pin the precheck to the lists it summarises (#326). Defined in
@@ -554,6 +556,8 @@ public:
 		bool was_hash = false;  // `bytes` and `ends` hold key, value, key, value...
 		bool exported = false;
 		bool unexport = false;  // the command exported it, and it was not
+		bool readonly = false;
+		uint8_t attrs = 0;
 		lesh::tl::small_string value;
 		lesh::tl::vector<char> bytes;
 		lesh::tl::vector<uint32_t> ends;
@@ -605,12 +609,20 @@ public:
 	// one again. begin/end enclose the command, and the bindings of a function's
 	// prefix become its locals: `scope_takes_prefix` moves the running call's
 	// mark below them.
-	[[nodiscard]] uint32_t begin_prefix() noexcept { return ++_prefix_level; }
+	// `declares`: the command is a builtin that may keep them (keep_temporary).
+	void begin_prefix(bool declares = false) noexcept {
+		++_prefix_level;
+		_declaring_prefix = declares ? _prefix_level : 0;
+	}
 	// `keep_locals`: a binding the command made a local stays one, as
 	// `v=x local v` leaves it.
 	void end_prefix(bool keep_locals = false) noexcept;
 	// False when refused: a readonly name, or a value the name does not take.
 	[[nodiscard]] bool make_temporary(std::string_view name, std::string_view value);
+	// `v=x export v`, and readonly and declare with -x or -r: the binding the
+	// command's own prefix made is the one it hid, from here on. Says nothing
+	// of a binding any other prefix made.
+	void keep_temporary(std::string_view name);
 	void scope_takes_prefix() noexcept;
 	[[nodiscard]] bool is_temporary(std::string_view name) const noexcept;
 	// bash's `unset`: a name's innermost binding goes when a caller made it or
@@ -1120,7 +1132,7 @@ public:
 		if (_lineno_pin.line != 0 && _lineno_pin.level == scope_level())
 			return _lineno_pin.line - 1;
 		const uint32_t line = where().line;
-		return like_zsh() ? _zsh_frame->relative(line) : line;
+		return like_zsh() ? naming_frame().relative(line) : line;
 	}
 
 	// $0 is the shell or script name; $1.. are the positional parameters. Held
@@ -1266,14 +1278,9 @@ public:
 		_origin_file = saved.file;
 	}
 
-	// bash's CALL STACK (#469): $FUNCNAME, $BASH_SOURCE, $BASH_LINENO and
-	// `caller`. One record per function call and dot script, in the caller's own
-	// C++ frame and linked, pushed in the bash preset alone. It holds where the
-	// call was made and what was called; names, files and lines are worked out
-	// when one of the four asks.
-	struct call_frame;
-	[[nodiscard]] const call_frame* calls() const noexcept { return _calls; }
-	void set_calls(const call_frame* top) noexcept { _calls = top; }
+	// bash's $FUNCNAME, $BASH_SOURCE, $BASH_LINENO and `caller` (#469): the
+	// functions and dot scripts among the call_frames below, worked out when one
+	// of the four asks.
 	enum class call_list : uint8_t { function, source, line, none };
 	// Which of the three arrays `name` is: none outside the bash preset and
 	// after the script unset it.
@@ -1287,7 +1294,7 @@ public:
 
 	// ZSH'S ARRAYS OVER THE SHELL'S OWN TABLES (#347, zsh_parameters.cpp):
 	// `$argv` is the positional parameters, `$dirstack` the directory stack,
-	// `$funcstack` and its three traces the zsh_frames below.
+	// `$funcstack` and its three traces the call_frames below.
 	// None in the sh and bash presets, nor while a variable has the name. Asked
 	// after a name was not found, or was found to need more than a store.
 	enum class zsh_array : uint8_t {
@@ -1319,13 +1326,14 @@ public:
 	// worded as zsh's reads it (write_zsh_prefix); the executor sets it around
 	// a call, an `eval` and a dot script and puts the caller's back.
 	//
-	// The frames are linked, each in its guard's own C++ frame, and `$funcstack`,
-	// `$functrace` and `$ZSH_EVAL_CONTEXT` are worked out from the chain when one
-	// is asked (#347): that is what `outer`, `what`, `function` and `caller` are
-	// for. A trap's or a substitution's frame has the name and line of the one
-	// around it.
+	// THE ONE RECORD OF WHAT IS RUNNING. The frames are linked, each in its
+	// guard's own C++ frame, and what a script can ask of them - `$funcstack`,
+	// `$functrace` and `$ZSH_EVAL_CONTEXT` (#347), bash's `$FUNCNAME` and its
+	// kin (#469) - is worked out from the chain when it asks. A trap's or a
+	// substitution's frame, from `trap` on, has `what` and `outer` alone: a
+	// diagnostic names the one around it (naming_frame).
 	struct function_definition;
-	struct zsh_frame {
+	struct call_frame {
 		enum class kind : uint8_t {
 			none, startup, function, file, eval, trap, command_subst, in_subst, out_subst, equal_subst,
 			glob_qualifier, glob_sort
@@ -1339,29 +1347,34 @@ public:
 		uint32_t fixed_line = 0;
 		kind what = kind::none;
 		const function_definition* function = nullptr;
-		std::string_view file;  // a dot script's path
 		const command_origin* caller = nullptr;  // where it was called
-		const zsh_frame* outer = nullptr;
+		lineno_pin pin;                          // and the trap it was called from
+		const call_frame* outer = nullptr;
 		// The line zsh's `%i` says for `line`, a line of the source.
 		[[nodiscard]] uint32_t relative(uint32_t line) const noexcept {
 			return fixed_line != 0 ? fixed_line - 1 : line > line_base ? line - line_base : 0;
 		}
 	};
-	[[nodiscard]] const zsh_frame& zsh_frame_now() const noexcept { return *_zsh_frame; }
+	[[nodiscard]] const call_frame& call_frame_now() const noexcept { return *_call_frame; }
+	void set_call_frame(const call_frame* frame) noexcept { _call_frame = frame; }
+	[[nodiscard]] const call_frame& naming_frame() const noexcept {
+		const call_frame* f = _call_frame;
+		while (f->what >= call_frame::kind::trap) [[unlikely]]
+			f = f->outer;
+		return *f;
+	}
 
 	// Whether this shell reads its commands from standard input: neither `-c`
 	// nor a script operand. zsh's SHIN_STDIN, which `setopt` lists from here.
 	[[nodiscard]] bool reads_commands_from_stdin() const noexcept { return _reads_stdin; }
 	void set_reads_commands_from_stdin(bool v) noexcept { _reads_stdin = v; }
-	void set_zsh_frame(const zsh_frame* frame) noexcept { _zsh_frame = frame; }
 	void set_reads_startup_file(bool reading) noexcept {
-		_base_frame.what = reading ? zsh_frame::kind::startup : zsh_frame::kind::none;
+		_base_frame.what = reading ? call_frame::kind::startup : call_frame::kind::none;
 	}
 
-	// `$ZSH_SUBSHELL`, put back with the layer.
-	void deepen_subshell() noexcept { ++_computed.subshell; }
-	// The child about to run a `( )` in its own place counted it already.
-	void fork_is_the_subshell() noexcept { --_computed.subshell; }
+	// `$ZSH_SUBSHELL` is the forks counted here and the open layers. The child
+	// about to run a `( )` in its own place counted it already.
+	void fork_is_the_subshell() noexcept { --_subshell_forks; }
 	// `$SHLVL` one up as the shell starts and one down when it becomes a
 	// command, as zsh counts.
 	void step_shell_level(int by);
@@ -1817,8 +1830,27 @@ public:
 	// bash's dot scripts running now, where `return` has something to end.
 	[[nodiscard]] uint32_t& dot_depth() noexcept { return _dot_depth; }
 	// What bash settles once at its start: a login shell (`-l`), and `-c`.
+	// Builtins switched off: bash's `enable -n` (#469), zsh's `disable` (#347).
+	// The command search looks closer at every builtin from `gated_builtins`
+	// on, which is all of them once one is off.
+	[[nodiscard]] uint8_t gated_builtins() const noexcept { return _gated_builtins; }
+	[[nodiscard]] bool builtin_disabled(size_t row) const noexcept {
+		return (_disabled_builtins[row / 64] >> (row % 64) & 1u) != 0;
+	}
+	void disable_builtin(size_t row, bool off) noexcept {
+		const uint64_t bit = uint64_t{1} << (row % 64);
+		uint64_t& word = _disabled_builtins[row / 64];
+		word = off ? word | bit : word & ~bit;
+		_gated_builtins = (_disabled_builtins[0] | _disabled_builtins[1]) != 0 ? uint8_t{0} : first_gated_builtin();
+	}
 	void set_login_shell(bool on) noexcept { _login_shell = on; }
 	[[nodiscard]] bool login_shell() const noexcept { return _login_shell; }
+	// Whether `code`, or a function it may call, reads bash's $BASHPID: then
+	// what the shell would run without a process of its own needs one.
+	[[nodiscard]] bool reads_own_pid(std::string_view code) const noexcept {
+		return _emulation.shell == emulation::bash &&
+		       (_function_reads_pid || code.find("BASHPID") != std::string_view::npos);
+	}
 	void set_runs_command_string(bool on) noexcept { _runs_command_string = on; }
 	[[nodiscard]] bool runs_command_string() const noexcept { return _runs_command_string; }
 	// Its start as bash's: the option lists the environment brought are taken
@@ -1861,11 +1893,7 @@ public:
 		// zsh's `=(cmd)` (#400): bash has no such thing, and dash neither.
 		if (_emulation.shell != emulation::sh && _emulation.shell != emulation::bash)
 			g |= equals_substitution;
-		if (_disabled != nullptr && has_disabled_words()) [[unlikely]]
-			g |= words_disabled;
-		if (_suffix_aliases) [[unlikely]]
-			g |= suffix_aliases;
-		return g;
+		return g | _rare_grammar;
 	}
 	[[nodiscard]] bool lookup_global_alias(std::string_view name,
 	                                       std::string_view& value) const override;
@@ -1926,13 +1954,6 @@ public:
 	bool set_disabled(char table, std::string_view name, bool off);
 	[[nodiscard]] lesh::tl::vector<lesh::tl::small_string> names_disabled(char table, bool off) const;
 	void write_disabled(output_sink& out, char table, bool off);
-	[[nodiscard]] bool builtin_disabled(size_t row) const noexcept;
-	// The registry's first row a lookup has to ask about; null, so all of them,
-	// while a builtin is disabled.
-	[[nodiscard]] const builtin_descriptor* gated_builtins() const noexcept {
-		return _gated_builtins;
-	}
-	[[nodiscard]] bool has_disabled_words() const noexcept;
 	[[nodiscard]] bool reserved_word_disabled(std::string_view word) const noexcept override;
 	bool unset_suffix_alias(std::string_view suffix);
 	void clear_suffix_aliases();
@@ -2130,7 +2151,7 @@ public:
 	void enter_subshell(subshell_role role = subshell_role::detached) {
 		_signals.reset_for_subshell();
 		_trap_entry_status.reset();
-		deepen_subshell();
+		++_subshell_forks;
 		note_context_change();
 		// A THIRD fact about the same event (#159, scoped by #160): whether this
 		// subshell manages the terminal.
@@ -2885,6 +2906,7 @@ private:
 	creation _creates = creation::scalar;
 	[[gnu::noinline, gnu::cold]] void warn_created(std::string_view name, creation as) const;
 	uint32_t _prefix_level = 0;  // how many prefixes with bindings are open
+	uint32_t _declaring_prefix = 0;  // the level of a declaration builtin's, or 0
 	// The innermost record of `name`, or SIZE_MAX. A record whose binding was
 	// taken away keeps its place on the list, without a name.
 	[[nodiscard]] size_t innermost(std::string_view name) const noexcept;
@@ -3142,7 +3164,7 @@ private:
 	[[nodiscard]] directory_base named_base_of(std::string_view path, std::string_view home) const;
 	lesh::tl::name_table<alias_entry> _aliases;
 	bool _suffix_aliases = false;  // `alias -s` was used, ever
-	const builtin_descriptor* _gated_builtins = nullptr;
+	uint16_t _rare_grammar = 0;    // words_disabled and suffix_aliases, while in use
 	disabled_tables* _disabled = nullptr;  // null until `disable` is used
 	static void drop_disabled(disabled_tables* tables) noexcept;
 	// Interned origin file names (#276); an origin's `file` is an index + 1.
@@ -3186,20 +3208,23 @@ private:
 		int64_t started = 0;       // $SECONDS is 0 here, in nanoseconds
 		int8_t seconds_digits = -1;  // the decimals after `typeset -F SECONDS`
 		uint32_t unset = 0;        // the ones `unset` made ordinary names
-		uint32_t subshell = 0;     // $ZSH_SUBSHELL
 	};
 	mutable computed_parameters _computed;
 	const lesh::tl::string* _command_pin = nullptr;
 	mutable lesh::tl::string _command_text;
 	uint32_t _dot_depth = 0;
-	const call_frame* _calls = nullptr;
+	uint32_t _subshell_forks = 0;
+	bool _function_reads_pid = false;  // a function's text names $BASHPID
 	uint8_t _call_lists_gone = 0;  // a bit per call_list the script unset
 	mutable lesh::tl::vector<char> _call_bytes[3];
 	mutable lesh::tl::vector<uint32_t> _call_ends[3];
 	[[nodiscard]] call_list find_call_list(std::string_view name) const;
+	[[nodiscard]] bool answer_zsh_array(std::string_view name, parameter_value& out) const;
 	[[nodiscard]] bool answer_calls(std::string_view name, parameter_value& out) const;
 	[[nodiscard]] uint32_t line_of_call(const call_frame& frame) const noexcept;
 	int _status_before_return = 0;
+	uint8_t _gated_builtins = first_gated_builtin();
+	std::array<uint64_t, 2> _disabled_builtins{};  // a bit per registry row
 	bool _login_shell = false;
 	bool _runs_command_string = false;
 	// $SHELLOPTS or $BASHOPTS is exported: a child's environment is built anew
@@ -3234,6 +3259,7 @@ private:
 	[[gnu::cold, gnu::noinline]] bool answer_statuses(std::string_view name,
 	                                                  parameter_value& out) const;
 	// A scalar written to the name: 1 written, 0 refused, -1 not the name.
+	[[nodiscard]] int assign_shown_array(std::string_view name, std::string_view value);
 	[[gnu::cold, gnu::noinline]] int assign_statuses_scalar(std::string_view name,
 	                                                        std::string_view value);
 	[[gnu::cold, gnu::noinline]] void unset_statuses(std::string_view name);
@@ -3409,10 +3435,10 @@ private:
 	[[nodiscard]] bool accepts_write(std::string_view name) const;
 	void mark_assigned_exported(std::string_view name);
 
-	// Last, so the hot members above keep their offsets. See zsh_frame and
+	// Last, so the hot members above keep their offsets. See call_frame and
 	// recorded_option_flipped.
-	zsh_frame _base_frame;
-	const zsh_frame* _zsh_frame = &_base_frame;
+	call_frame _base_frame;
+	const call_frame* _call_frame = &_base_frame;
 	bool _reads_stdin = false;
 	std::array<uint64_t, kRecordedOptionWords> _recorded_options{};
 
@@ -3695,18 +3721,10 @@ private:
 	// One listing per hash that is not functions or options, and the value the
 	// last key lookup made.
 	struct traced_place { std::string_view name; uint32_t line; };
-	[[nodiscard]] traced_place place_of(const zsh_frame& frame, zsh_array which) const;
+	[[nodiscard]] traced_place place_of(const call_frame& frame, zsh_array which) const;
 	struct table_listings;
 	mutable table_listings* _table_listings = nullptr;
 	mutable lesh::tl::string _table_value;
-};
-
-struct shell_state::call_frame {
-	const call_frame* outer;
-	const function_definition* function;  // null for a dot script
-	std::string_view name;                          // the function's, or the script's path
-	command_origin caller;
-	lineno_pin pin;
 };
 
 } // namespace lesh::runtime

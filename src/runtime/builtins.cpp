@@ -1721,6 +1721,7 @@ builtin_result run_declaration(shell_state& state, char** argv, bool make_readon
 		const std::string_view name = arg.substr(0, eq);
 		if (!is_name(name))
 			return refuse_name(state, keyword, name);
+		state.keep_temporary(name);
 		if (eq != std::string_view::npos) {
 			const bool ok = make_readonly ? state.set(name, arg.substr(eq + 1))
 			                              : state.set_exported(name, arg.substr(eq + 1));
@@ -2112,6 +2113,39 @@ constexpr auto kSet = args::spec<set_scan>(
 // bash's `caller [n]` (#469): where the running function or dot script was
 // called, `LINE FILE`, or of the nth call out `LINE NAME FILE`. Status 1 where
 // there is no such call.
+// bash's `suspend` (#469): the shell and its process group stop, until the
+// shell that started it says SIGCONT.
+builtin_result builtin_suspend(shell_state& state, char** argv) {
+	char** at = argv + 1;
+	bool force = false;
+	for (; *at != nullptr && (*at)[0] == '-' && (*at)[1] != '\0'; ++at) {
+		if (std::strcmp(*at, "--") == 0) {
+			++at;
+			break;
+		}
+		if (const size_t f = std::strspn(*at + 1, "f"); (*at)[1 + f] != '\0') {
+			report("suspend: -%c: invalid option", (*at)[1 + f]);
+			return {2};
+		}
+		force = true;
+	}
+	if (*at != nullptr) {
+		report("suspend: too many arguments");
+		return {2};
+	}
+	if (!force && !state.forms_process_groups()) {
+		report("suspend: cannot suspend: no job control");
+		return {1};
+	}
+	if (!force && state.login_shell()) {
+		report("suspend: cannot suspend a login shell");
+		return {1};
+	}
+	std::fflush(nullptr);
+	(void)::kill(0, SIGSTOP);
+	return {0};
+}
+
 builtin_result builtin_caller(shell_state& state, char** argv) {
 	char** at = argv + 1;
 	if (*at != nullptr && std::strcmp(*at, "--") == 0)
@@ -5896,6 +5930,7 @@ struct entry {
 
 // Defined after the table it reads.
 builtin_result builtin_help(shell_state& state, char** argv);
+builtin_result builtin_enable(shell_state& state, char** argv);
 
 constexpr entry kBuiltins[] = {
 	{"true", builtin_true},   {"false", builtin_false}, {"echo", builtin_echo},
@@ -5918,7 +5953,7 @@ constexpr entry kBuiltins[] = {
 	{"test", builtin_test}, {"[", builtin_test},
 	{"help", builtin_help},
 	{"hash", utility::hash}, {"unhash", builtin_unhash},
-	{"disable", builtin_disable}, {"enable", builtin_disable},
+	{"disable", builtin_disable},
 	{"type", utility::type},
 	{"ulimit", utility::ulimit}, {"umask", utility::umask},
 	{"print", builtin_print}, {"printf", builtin_printf},
@@ -5926,7 +5961,7 @@ constexpr entry kBuiltins[] = {
 	{"local", builtin_typeset}, {"integer", builtin_typeset},
 	{"float", builtin_typeset}, {"let", builtin_let},
 	{"shopt", builtin_shopt},
-	{"caller", builtin_caller},
+	{"caller", builtin_caller}, {"enable", builtin_enable}, {"suspend", builtin_suspend},
 	{"setopt", builtin_setopt}, {"unsetopt", builtin_unsetopt},
 	{"whence", builtin_whence}, {"which", builtin_whence},
 	{"where", builtin_whence},
@@ -6166,30 +6201,105 @@ constexpr bool index_finds_every_name() {
 }
 static_assert(index_finds_every_name(), "the name index lost a kBuiltinTable row");
 
-// zsh's `unfunction` and `unhash` (#444) are builtins only where zsh's grammar
-// is: under the sh and bash presets the names are not found, as dash and bash
-// have it. `builtin` stays in every preset; bash has it. And bash's own
-// (#469), `shopt` first, are builtins in its preset alone.
-constexpr const builtin_descriptor* kFirstOfSome = kGatedBuiltins;
-static_assert(find_core("unfunction") == kFirstOfSome && find_core("unhash") == kFirstOfSome + 1 &&
-              find_core("shopt") == kFirstOfSome + kZshBuiltins);
+// zsh's `unfunction`, `unhash` (#444) and `disable` (#347) are builtins only
+// where zsh's grammar is: under the sh and bash presets the names are not
+// found, as dash and bash have it. `enable` is zsh's and bash's, each with its
+// own letters, and bash's own (#469), `shopt` first, are builtins in its
+// preset alone. `builtin` stays in every preset; bash has it.
+constexpr const builtin_descriptor* kFirstOfSome =
+	kBuiltinTable.data() + kBuiltinTable.size() - kBashBuiltins - 1 - kZshBuiltins;
+constexpr const builtin_descriptor* kEnable = kFirstOfSome + kZshBuiltins;
+static_assert(find_core("unfunction") == kFirstOfSome && find_core("enable") == kEnable &&
+              find_core("shopt") == kEnable + 1);
 
-// find_core as `state`'s preset sees the table, without what `disable` took
-// out. One compare on a found row.
+[[nodiscard, gnu::cold, gnu::noinline]] bool gate_opens(const shell_state& state,
+                                                       const builtin_descriptor* core) noexcept {
+	if (state.builtin_disabled(static_cast<size_t>(core - kBuiltinTable.data())))
+		return false;
+	if (core < kFirstOfSome)
+		return true;
+	const emulation shell = state.current_emulation().shell;
+	if (core == kEnable)
+		return shell != emulation::sh;
+	return core > kEnable ? shell == emulation::bash
+	                      : shell != emulation::sh && shell != emulation::bash;
+}
+
+// find_core as `state`'s preset sees the table. One compare on a found row:
+// the state's bound is kFirstOfSome's row until `disable` (#347) or bash's
+// `enable -n` (#469) takes a name away,
+// and the start of the table from then on.
 [[nodiscard]] const builtin_descriptor* find_core(const shell_state& state,
                                                   std::string_view name) noexcept {
 	const builtin_descriptor* core = find_core(name);
-	if (core >= state.gated_builtins()) [[unlikely]] {
-		if (core == nullptr || state.builtin_disabled(static_cast<size_t>(core - kBuiltinTable.data())))
-			return nullptr;
-		if (core < kFirstOfSome)
-			return core;
-		const emulation shell = state.current_emulation().shell;
-		if (core >= kFirstOfSome + kZshBuiltins ? shell != emulation::bash
-		                                        : shell == emulation::sh || shell == emulation::bash)
-			return nullptr;
-	}
+	if (core == nullptr)
+		return nullptr;
+	// By row: the name index gave it, and a pointer would be divided back.
+	const auto row = static_cast<std::size_t>(core - kBuiltinTable.data());
+	if (row >= state.gated_builtins() && !gate_opens(state, core)) [[unlikely]]
+		return nullptr;
 	return core;
+}
+
+// bash's `enable` (#469). The names are listed in its order, the byte order,
+// a disabled one with -n. A builtin loaded from a file is not something lesh
+// has, so -f and -d are refused as a bash built without them refuses them.
+// zsh's is the other half of `disable`, over the same bits.
+builtin_result builtin_enable(shell_state& state, char** argv) {
+	if (state.current_emulation().shell != emulation::bash)
+		return builtin_disable(state, argv);
+	bool all = false, off = false, print = false, special = false;
+	char** at = argv + 1;
+	for (; *at != nullptr && (*at)[0] == '-' && (*at)[1] != '\0'; ++at) {
+		if (std::strcmp(*at, "--") == 0) {
+			++at;
+			break;
+		}
+		for (const char* c = *at + 1; *c != '\0'; ++c) {
+			switch (*c) {
+				case 'a': all = true; break;
+				case 'n': off = true; break;
+				case 'p': print = true; break;
+				case 's': special = true; break;
+				case 'd':
+				case 'f': report("enable: dynamic loading not available"); return {2};
+				default: report("enable: -%c: invalid option", *c); return {2};
+			}
+		}
+	}
+	const auto row_of = [](const builtin_descriptor& d) {
+		return static_cast<size_t>(&d - kBuiltinTable.data());
+	};
+	// Bash's own table: without the rows only zsh's grammar has.
+	const auto has = [](const builtin_descriptor* d) {
+		return d != nullptr && (d < kFirstOfSome || d >= kEnable);
+	};
+	if (*at == nullptr || print) {
+		tl::vector<const builtin_descriptor*> rows;
+		for (const auto& d : kBuiltinTable)
+			if (has(&d) && (!special || d.kind == builtin_kind::special) &&
+			    (all || state.builtin_disabled(row_of(d)) == off))
+				rows.push_back(&d);
+		std::sort(rows.begin(), rows.end(), [](const auto* a, const auto* b) { return a->name < b->name; });
+		output_sink out{state.captured_output()};
+		for (const builtin_descriptor* const d : rows) {
+			out.put(state.builtin_disabled(row_of(*d)) ? "enable -n " : "enable ");
+			out.put(d->name);
+			out.put('\n');
+		}
+		return {0};
+	}
+	int status = 0;
+	for (; *at != nullptr; ++at) {
+		const builtin_descriptor* const d = find_core(*at);
+		if (!has(d)) {
+			report("enable: %s: not a shell builtin", *at);
+			status = 1;
+			continue;
+		}
+		state.disable_builtin(row_of(*d), off);
+	}
+	return {status};
 }
 
 // `help` writes to standard output through stdio, as every other builtin here
@@ -6506,6 +6616,10 @@ namespace {
 }
 
 } // namespace
+
+uint8_t first_gated_builtin() noexcept {
+	return static_cast<uint8_t>(kFirstOfSome - kBuiltinTable.data());
+}
 
 builtin_lookup find_builtin(const shell_state& state, std::string_view name) noexcept {
 	builtin_lookup found;
