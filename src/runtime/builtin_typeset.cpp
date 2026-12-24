@@ -1326,7 +1326,10 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 					.name = name, .value = value, .assigned = true,
 					.exported = row != nullptr && row->exported,
 					.readonly = state.is_bash_option_list(name)};
-				put_declaration(out, state, describe(state, computed), o.print_style);
+				described d = describe(state, computed);
+				if (name == "RANDOM" || name == "SECONDS" || name == "SRANDOM" || name == "BASHPID")
+					d.attrs |= attr::attr_integer;
+				put_declaration(out, state, d, o.print_style);
 				continue;
 			}
 			if (row != nullptr && (row->assigned || row->readonly || row->exported ||
@@ -1439,6 +1442,10 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 					continue;
 				}
 			}
+		}
+		if (in_bash && who == "local" && arg == "-") [[unlikely]] {
+			state.localize_set_options();
+			continue;
 		}
 		if (!is_name(name)) {
 			// zsh's `{X}` is a redirection's fd variable, which a declaration

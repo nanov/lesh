@@ -689,6 +689,11 @@ private:
 		const builtin_lookup& builtin, int& status);
 	// `wait`, which needs the executor's record of background jobs.
 	int run_wait(char* const* argv);
+	int run_wait_with_options(char* const* argv);
+	int wait_for_any(std::span<const pid_t> of, pid_t& ended);
+	// One job by a process of it: its status, 127 for none of ours.
+	int wait_for_job(pid_t pid, int& signo);
+	void remember_status(pid_t pid, int status);
 	struct background_pipeline;
 	int wait_background_pipeline(const background_pipeline& job, int& signo);
 	int run_negation(const syntax::tree& t, syntax::node_index n);
@@ -1974,6 +1979,12 @@ private:
 		bool pipefail = false;
 	};
 	tl::vector<background_pipeline> _background_pipelines;
+	// bash answers a second `wait` for a job it already reaped: the last ones.
+	struct waited_job {
+		pid_t pid;
+		int status;
+	};
+	tl::vector<waited_job> _waited;
 
 	// `=~`'s compiled patterns, kept for the life of the shell (#320).
 	regex_cache _regex_cache;

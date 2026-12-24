@@ -42,6 +42,7 @@
 #include <pwd.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/random.h>
 #include <sys/utsname.h>
 #include <unistd.h>
 
@@ -270,22 +271,25 @@ bool prompt_partner(std::string_view name, std::string_view& partner) noexcept {
 		case 5:  return name == "FPATH" || name == "fpath" || name == "SHLVL";
 		case 6:
 			return name == "OPTIND" || name == "BUFFER" || name == "CURSOR" ||
-			       name == "CDPATH" || name == "cdpath" || name == "PROMPT" || name == "LC_ALL" || name == "RANDOM";
+			       name == "CDPATH" || name == "cdpath" || name == "PROMPT" || name == "LC_ALL" || name == "RANDOM" ||
+			       name == "GROUPS";
 		case 7:
 			return name == "LBUFFER" || name == "RBUFFER" || name == "MANPATH" ||
 			       name == "manpath" || name == "PROMPT2" || name == "PROMPT3" ||
 			       name == "PROMPT4" || name == "RPROMPT" || name == "SECONDS" ||
-			       name == "BASHPID";
+			       name == "BASHPID" || name == "SRANDOM";
 		case 8:
 			return name == "FUNCNEST" || name == "SAVEHIST" || name == "HISTSIZE" ||
 			       name == "MAILPATH" || name == "mailpath" || name == "NO_COLOR" ||
 			       name == "RPROMPT2" || name == "CLICOLOR" || name == "LC_CTYPE" ||
-			       name == "BASHOPTS" || name == "FUNCNAME";
+			       name == "BASHOPTS" || name == "FUNCNAME" || name == "DIRSTACK";
 		case 9:  return name == "WORDCHARS" || name == "COLORTERM" || name == "SHELLOPTS";
-		case 10: return name == "pipestatus" || name == "PIPESTATUS" || name == "GLOBIGNORE";
+		case 10: return name == "pipestatus" || name == "PIPESTATUS" || name == "GLOBIGNORE" ||
+			       name == "BASH_ARGV0";
 		case 11:
 			return name == "MODULE_PATH" || name == "module_path" || name == "BASH_SOURCE" ||
 			       name == "BASH_LINENO";
+		case 13: return name == "BASH_SUBSHELL" || (name[0] == 'L' && is_ui_setting(name));
 		case 12: return name == "LESH_HISTDIR" || is_ui_setting(name);
 		case 14: return name == "CLICOLOR_FORCE" || (name[0] == 'L' && is_ui_setting(name));
 		// Past twelve bytes only the UI's settings are hooked: one byte read
@@ -1091,7 +1095,7 @@ namespace {
 enum class computed : uint8_t {
 	none, random, seconds, ostype, host, machtype, vendor, cputype, username, logname, status,
 	argc, oldpwd, epochseconds, epochrealtime, home, shellopts, bashopts,
-	shell, bash_command, bash_path, bash_pid
+	shell, bash_command, bash_path, bash_pid, bash_subshell, bash_argv0, srandom
 };
 
 struct computed_row { std::string_view name; computed what; uint8_t shells; };
@@ -1109,11 +1113,21 @@ constexpr computed_row kComputedRows[] = {
 	{"SHELLOPTS", computed::shellopts, kBashHas}, {"BASHOPTS", computed::bashopts, kBashHas},
 	{"SHELL", computed::shell, kBashHas}, {"BASH_COMMAND", computed::bash_command, kBashHas},
 	{"BASH", computed::bash_path, kBashHas}, {"BASHPID", computed::bash_pid, kBashHas},
+	{"BASH_SUBSHELL", computed::bash_subshell, kBashHas}, {"BASH_ARGV0", computed::bash_argv0, kBashHas},
+	{"SRANDOM", computed::srandom, kBashHas},
 };
 constexpr name_filter kComputedNames = [] {
 	name_filter names;
 	for (const computed_row& r : kComputedRows)
 		names.add(r.name);
+	return names;
+}();
+
+// The ones a write reaches.
+constexpr name_filter kAssignedComputed = [] {
+	name_filter names;
+	for (const std::string_view name : {"RANDOM", "SECONDS", "BASHPID", "BASH_SUBSHELL", "BASH_ARGV0", "SRANDOM"})
+		names.add(name);
 	return names;
 }();
 
@@ -1289,6 +1303,17 @@ bool shell_state::lookup_computed(std::string_view name, std::string_view& value
 		case computed::bash_pid:
 			length = std::snprintf(text, room, "%d", static_cast<int>(::getpid()));
 			break;
+		case computed::bash_subshell:
+			length = std::snprintf(text, room, "%lld", static_cast<long long>(_computed.subshells));
+			break;
+		case computed::bash_argv0: value = script_name_value(); return true;
+		case computed::srandom: {
+			uint32_t number = 0;
+			if (::getentropy(&number, sizeof number) != 0)
+				return false;
+			length = std::snprintf(text, room, "%u", number);
+			break;
+		}
 		case computed::shell: {
 			const passwd* const user = ::getpwuid(::getuid());
 			if (user == nullptr || user->pw_shell == nullptr)
@@ -1368,15 +1393,22 @@ bool shell_state::is_bash_option_list(std::string_view name) const noexcept {
 // the name is an ordinary variable.
 bool shell_state::assign_computed(std::string_view name, std::string_view value) {
 	const computed what = computed_named(name, current_emulation().shell);
-	// bash takes a write to $BASHPID and drops it.
-	if (what == computed::bash_pid && !((_computed.unset >> static_cast<unsigned>(what)) & 1u))
-		return true;
-	if ((what != computed::random && what != computed::seconds) ||
-	    (_computed.unset >> static_cast<unsigned>(what) & 1u) != 0 || _vars.find(name) != nullptr)
+	if ((_computed.unset >> static_cast<unsigned>(what) & 1u) != 0 || _vars.find(name) != nullptr)
 		return false;
+	switch (what) {
+		case computed::bash_pid:
+		case computed::srandom: return true;  // bash takes the write and drops it
+		case computed::bash_argv0: set_script_name(value); return true;
+		case computed::random:
+		case computed::seconds:
+		case computed::bash_subshell: break;
+		default: return false;
+	}
 	const tl::small_string text{value};
 	const double number = std::strtod(text.c_str(), nullptr);
-	if (what == computed::random)
+	if (what == computed::bash_subshell)
+		_computed.subshells = static_cast<int64_t>(number);
+	else if (what == computed::random)
 		_computed.random = (static_cast<uint32_t>(static_cast<int64_t>(number)) * 2654435761u) | 1u;
 	else
 		_computed.started = monotonic_nanoseconds() - static_cast<int64_t>(number * 1e9);
@@ -2037,13 +2069,13 @@ bool shell_state::set_variable(std::string_view name, std::string_view value, co
 	// write a script makes - skips the editor's names, OPTIND, PATH, FUNCNEST
 	// and the history settings in a switch on its length.
 	const bool hooked = has_write_hook(name);
-	if (hooked && (name == "RANDOM" || name == "SECONDS" || name == "BASHPID") && assign_computed(name, value))
+	if (hooked && kAssignedComputed.may_have(name) && assign_computed(name, value))
 		return true;
 	if (hooked && is_bash_option_list(name)) [[unlikely]]
 		return false;
 	// bash takes a write to $FUNCNAME and its like, and drops it.
 	if (hooked && call_list_named(name) != call_list::none) [[unlikely]]
-		return true;
+		return call_list_named(name) != call_list::version;
 	// The line being edited (#186): a write is the console's to collect, and
 	// outside a bound function it is refused - which every caller reports
 	// through `report_readonly`, worded by the console's reason.
@@ -3336,8 +3368,8 @@ template <bool Whole>
 				                static_cast<uint32_t>(l.value_ends.size())};
 				return true;
 			}
-			if (name.size() == 10)
-				return answer_statuses(name, out);
+			if (name.size() == 10 && answer_statuses(name, out))
+				return true;
 			if (call_list_named(name) != call_list::none) [[unlikely]]
 				return answer_calls(name, out);
 			if (name.size() == 1 && name[0] == '!' && like_zsh())
@@ -3376,6 +3408,8 @@ shell_state::call_list shell_state::find_call_list(std::string_view name) const 
 	const call_list which = name == "FUNCNAME"      ? call_list::function
 	                        : name == "BASH_SOURCE" ? call_list::source
 	                        : name == "BASH_LINENO" ? call_list::line
+	                        : name == "GROUPS"      ? call_list::groups
+	                        : name == "DIRSTACK"    ? call_list::directories
 	                                                : call_list::none;
 	return current_emulation().shell == emulation::bash &&
 	               (_call_lists_gone >> static_cast<unsigned>(which) & 1u) == 0
@@ -3404,6 +3438,27 @@ array_view shell_state::call_stack(call_list which) const {
 		bytes.append(text.data(), text.size());
 		ends.push_back(static_cast<uint32_t>(bytes.size()));
 	};
+	const auto all = [&](size_t count) {
+		return array_view{bytes.data(), ends.data(), static_cast<uint32_t>(count)};
+	};
+	if (which == call_list::groups) {
+		tl::vector<gid_t> groups;
+		groups.resize(static_cast<size_t>(std::max(::getgroups(0, nullptr), 0)));
+		const int count = ::getgroups(static_cast<int>(groups.size()), groups.data());
+		// The process's own group leads, once.
+		const gid_t own = ::getgid();
+		add(tl::decimal{own}.view());
+		for (int i = 0; i < count; ++i)
+			if (groups[static_cast<size_t>(i)] != own)
+				add(tl::decimal{groups[static_cast<size_t>(i)]}.view());
+		return all(ends.size());
+	}
+	if (which == call_list::directories) {
+		add(logical_working_directory());
+		for (const tl::string& dir : directory_stack())
+			add(dir);
+		return all(ends.size());
+	}
 	bool in_function = false;
 	for (const call_frame* f = _calls; f != nullptr; f = f->outer) {
 		in_function = in_function || f->function != nullptr;
@@ -5356,6 +5411,7 @@ bool shell_state::enter_layer(subshell_role role) {
 	f.getopts_offset = _getopts_offset;
 	f.optind_writes = _optind_writes;
 	f.computed = _computed;
+	++_computed.subshells;
 	f.optind_one = _optind_one;
 	f.trap_entry_status = _trap_entry_status;
 	f.tty_fd = _tty_fd;
@@ -6066,11 +6122,23 @@ void shell_state::put_option_state(const option_state& saved) noexcept {
 	refresh_recorded_mode();
 }
 
+void shell_state::localize_set_options() {
+	const auto level = static_cast<uint32_t>(_scope_marks.size());
+	if (!_local_options.empty() && _local_options.back().level == level)
+		return;
+	_local_options.push_back({level, bash_set_options(*this)});
+	_restore_through = std::max(_restore_through, level);
+}
+
 // Leaving call `level`. zsh's doshfunc: the options come back when the call
 // returns with LOCAL_OPTIONS on (the value at the return is the one that
 // counts) or when it ran under a sticky emulation it installed; the traps it
 // saved under LOCAL_TRAPS come back either way.
 void shell_state::restore_call(uint32_t level, bool restore_options) noexcept {
+	if (!_local_options.empty() && _local_options.back().level == level) [[unlikely]] {
+		restore_bash_set_options(*this, _local_options.back().on);
+		_local_options.pop_back();
+	}
 	if (_options_saved_through == level) {
 		option_snapshot& top = _option_snapshots.back();
 		if (restore_options || _options.on(zsh_opt::opt::localoptions))
@@ -6103,7 +6171,8 @@ void shell_state::restore_call(uint32_t level, bool restore_options) noexcept {
 		_saved_traps.pop_back();
 	}
 	const uint32_t traps = _saved_traps.empty() ? 0 : _saved_traps.back().level;
-	_restore_through = std::max(_options_saved_through, traps);
+	_restore_through = std::max({_options_saved_through, traps,
+	                             _local_options.empty() ? 0 : _local_options.back().level});
 }
 
 // zsh's dosavetrap rule: under LOCAL_TRAPS for any condition, and for EXIT

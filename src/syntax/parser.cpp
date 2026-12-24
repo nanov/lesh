@@ -1246,7 +1246,8 @@ private:
 			// Read before the terminator is consumed, so the node records which one
 			// closed IT rather than whatever follows.
 			const bool falls_through = peek().kind == token_kind::semi_and;
-			const bool tests_on = peek().kind == token_kind::semi_pipe;
+			// bash's `;;&` is zsh's `;|`; the lexer reads `;;` and `&`.
+			bool tests_on = peek().kind == token_kind::semi_pipe;
 			if (tests_on && !_zsh_grammar)
 				record_missing(item_defect, parse_error::missing_terminator);
 
@@ -1255,6 +1256,14 @@ private:
 			item.error = item_defect;
 			item.first_token = item_first;
 			item.last_token = _index > item_first ? _index - 1 : item_first;
+			if (_bash_grammar && peek().kind == token_kind::dsemi) [[unlikely]] {
+				const uint32_t end = peek().offset + peek().length;
+				advance();
+				if (peek().kind == token_kind::amp && peek().offset == end) {
+					tests_on = true;
+					advance();
+				}
+			}
 			// The high bit says `;&` (POSIX.1-2024) closed this item rather than
 			// `;;` or `esac` directly - the same packing for_loop uses for its name
 			// token and `in` flag. run_case reads it to decide whether to keep

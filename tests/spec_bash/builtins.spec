@@ -7,3 +7,13 @@ x=1; f() { local x; echo "[${x-unset}]"; x=2; }; f; echo "$x"
 --- builtins: enable -n takes a builtin away, and enable gives it back
 enable -n test :; enable -n; type -t test; x=$(enable test; type -t test); echo "$x $(type -t test)"; : 2>/dev/null; echo $?
 f() { command -v test; builtin test a 2>/dev/null; echo $?; }; f; enable test :; type -t test :; enable nosuch 2>/dev/null; echo $?
+
+--- builtins: printf's %q, %Q and %(format)T
+printf '[%q]' '' 'a b' "it's" $'a\nb' '~x' 'a=~b' '#a' 'a,b' '%@+=' $'\x7f'; printf '[%8q|%.3q|%#q]\n' 'a b' 'a b c' 'a b'; printf '[%.3Q|%10.3Q]\n' 'a b c' 'a b c'
+export TZ=UTC0; printf '%(%F %T)T|%()T|%8(%Y)T|%(a(b)%%)T\n' 86399 0 0 0; TZ=Asia/Tokyo; printf '%(%H %Z)T\n' 0
+[[ $(printf '%(%s)T') -ge $(printf '%(%s)T' -2) ]]; echo $?; printf 'ab%n' n; echo "$n"; printf '\x41\u00e9 %ld %d\n' 5 "'é"
+
+--- builtins: wait -n takes the first job to end, and -p names it
+(sleep .4; exit 3) & a=$!; (sleep .1; exit 4) & b=$!; wait -n -p v; echo $? $((v == b)); wait -n $a; echo $?; wait $a; echo $?
+wait -n; echo $?; wait -n -p v 99999 2>/dev/null; echo "$? ${v-unset}"; false | (sleep .1; exit 9) & wait -fn; echo $?
+trap 'echo usr' USR1; (sleep .1; kill -USR1 $$; sleep .2; exit 3) & wait -n; echo $?; wait -n; echo $?

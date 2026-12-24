@@ -639,6 +639,7 @@ public:
 	// True when the return had something to put back - options or traps - so
 	// the caller asks take_function_exit_trap only then.
 	bool leave_function_scope(bool restore_options = false) noexcept;
+	void localize_set_options();
 	// How many function calls deep the shell is, zsh's `locallevel`.
 	[[nodiscard]] uint32_t scope_level() const noexcept {
 		return static_cast<uint32_t>(_scope_marks.size());
@@ -1278,11 +1279,13 @@ public:
 	struct call_frame;
 	[[nodiscard]] const call_frame* calls() const noexcept { return _calls; }
 	void set_calls(const call_frame* top) noexcept { _calls = top; }
-	enum class call_list : uint8_t { function, source, line, none };
+	enum class call_list : uint8_t { function, source, line, groups, directories, version, none };
 	// Which of the three arrays `name` is: none outside the bash preset and
-	// after the script unset it.
+	// after the script unset it. $GROUPS and $DIRSTACK are arrays made when
+	// asked for just so.
 	[[nodiscard]] call_list call_list_named(std::string_view name) const {
-		return (name.size() == 8 || name.size() == 11) && (name[0] == 'F' || name[0] == 'B')
+		return (name.size() == 8 || name.size() == 11 || name.size() == 6) && name[0] >= 'B' &&
+		               name[0] <= 'G'
 		           ? find_call_list(name)
 		           : call_list::none;
 	}
@@ -1801,6 +1804,13 @@ public:
 		return _emulation.shell == emulation::bash &&
 		       (_function_reads_pid || code.find("BASHPID") != std::string_view::npos);
 	}
+	void count_subshell(int64_t more) noexcept { _computed.subshells += more; }
+	// Whether it names $BASH_SUBSHELL, which a layer counts and a command run
+	// with neither a layer nor a process does not.
+	[[nodiscard]] bool reads_subshell(std::string_view code) const noexcept {
+		return _emulation.shell == emulation::bash &&
+		       code.find("BASH_SUBSHELL") != std::string_view::npos;
+	}
 	void set_runs_command_string(bool on) noexcept { _runs_command_string = on; }
 	[[nodiscard]] bool runs_command_string() const noexcept { return _runs_command_string; }
 	// Its start as bash's: the option lists the environment brought are taken
@@ -2076,6 +2086,7 @@ public:
 	void enter_subshell(subshell_role role = subshell_role::detached) {
 		_signals.reset_for_subshell();
 		_trap_entry_status.reset();
+		++_computed.subshells;
 		note_context_change();
 		// A THIRD fact about the same event (#159, scoped by #160): whether this
 		// subshell manages the terminal.
@@ -3154,6 +3165,7 @@ private:
 		int64_t started = 0;       // $SECONDS is 0 here, in nanoseconds
 		int8_t seconds_digits = -1;  // the decimals after `typeset -F SECONDS`
 		uint32_t unset = 0;        // the ones `unset` made ordinary names
+		int64_t subshells = 0;     // $BASH_SUBSHELL: the subshells around this one
 	};
 	mutable computed_parameters _computed;
 	const lesh::tl::string* _command_pin = nullptr;
@@ -3162,8 +3174,8 @@ private:
 	const call_frame* _calls = nullptr;
 	bool _function_reads_pid = false;  // a function's text names $BASHPID
 	uint8_t _call_lists_gone = 0;  // a bit per call_list the script unset
-	mutable lesh::tl::vector<char> _call_bytes[3];
-	mutable lesh::tl::vector<uint32_t> _call_ends[3];
+	mutable lesh::tl::vector<char> _call_bytes[6];
+	mutable lesh::tl::vector<uint32_t> _call_ends[6];
 	[[nodiscard]] call_list find_call_list(std::string_view name) const;
 	[[nodiscard]] bool answer_calls(std::string_view name, parameter_value& out) const;
 	[[nodiscard]] uint32_t line_of_call(const call_frame& frame) const noexcept;
@@ -3427,6 +3439,12 @@ private:
 	uint32_t _options_saved_through = 0;
 	// The deepest call with anything to put back, so a return tests one number.
 	uint32_t _restore_through = 0;
+	// bash's `local -`: the `set` options a call gives back when it returns.
+	struct local_options {
+		uint32_t level;
+		uint32_t on;
+	};
+	lesh::tl::vector<local_options> _local_options;
 	emulation_mode _emulation;
 	uint32_t _sticky = 0;
 	lesh::tl::vector<sticky_emulation> _stickies;

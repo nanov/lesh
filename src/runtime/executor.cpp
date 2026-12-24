@@ -6449,6 +6449,7 @@ int tree_walking_executor::run_subshell(const tree& t, node_index n) {
 		return run_subshell_in_layer(t, n);
 	if (may_replace_child(t, n)) {
 		_state.enter_subshell(subshell_role::foreground_job);
+		_state.count_subshell(-1);  // the child was counted
 		_exit_trap_ran = false;
 		int status = 0;
 		if (t[n].children_count > 0) {
@@ -9579,6 +9580,9 @@ bool tree_walking_executor::search_path_for(std::string_view name, bool standard
 // `wait` needs the executor's record of background jobs, so it lives here
 // alongside eval and . rather than in builtins.cpp.
 int tree_walking_executor::run_wait(char* const* argv) {
+	if (_state.current_emulation().shell == emulation::bash && argv[1] != nullptr &&
+	    argv[1][0] == '-' && argv[1][1] != '\0' && argv[1][1] != '-') [[unlikely]]
+		return run_wait_with_options(argv);
 	// `--` ends the options here too, and `wait` is the seventh utility of that
 	// shape: POSIX gives it operands and no options, so `wait -- 1` waits for pid 1
 	// and `wait --` waits for everything (#63). Reading argv[1] directly sent the
@@ -9644,6 +9648,13 @@ int tree_walking_executor::run_wait(char* const* argv) {
 			continue;
 		}
 		const pid_t target = static_cast<pid_t>(parsed.value);
+		if (!_waited.empty()) [[unlikely]] {
+			const auto known = std::ranges::find(_waited, target, &waited_job::pid);
+			if (known != _waited.end() && std::ranges::find(_background, target) == _background.end()) {
+				status = known->status;
+				continue;
+			}
+		}
 		if (const auto job = std::ranges::find_if(_background_pipelines,
 		                                          [target](const background_pipeline& p) {
 			                                          return std::ranges::find(p.pids, target) != p.pids.end();
@@ -9655,6 +9666,7 @@ int tree_walking_executor::run_wait(char* const* argv) {
 				return 128 + SIGHUP;
 			if (signo != 0)
 				return status;
+			remember_status(target, status);
 			_background_pipelines.erase(job);
 			continue;
 		}
@@ -9679,6 +9691,7 @@ int tree_walking_executor::run_wait(char* const* argv) {
 			return 128 + signo;  // still a child, still waitable
 		if (reaped > 0) {
 			status = status_from_wait(wait_status);
+			remember_status(target, status);
 		} else {
 			// POSIX DEFINES the answer for a pid that is not a child: status 127.
 			// No diagnostic, because this is a specified result rather than a
@@ -9697,21 +9710,25 @@ int tree_walking_executor::run_wait(char* const* argv) {
 
 namespace {
 
-// A descriptor that poll finds readable once `pid` has exited, or -1.
-int exit_descriptor(pid_t pid) noexcept {
+// A descriptor that poll finds readable once one of `pids` has exited, or -1.
+int exit_descriptor(std::span<const pid_t> pids) noexcept {
 #if defined(__APPLE__)
 	const int kq = ::kqueue();
-	struct kevent64_s change{};
-	EV_SET64(&change, static_cast<uint64_t>(pid), EVFILT_PROC, EV_ADD, NOTE_EXIT, 0, 0, 0, 0);
-	if (kq >= 0 && ::kevent64(kq, &change, 1, nullptr, 0, 0, nullptr) != 0) {
-		::close(kq);
+	if (kq < 0)
 		return -1;
+	for (const pid_t pid : pids) {
+		struct kevent64_s change{};
+		EV_SET64(&change, static_cast<uint64_t>(pid), EVFILT_PROC, EV_ADD, NOTE_EXIT, 0, 0, 0, 0);
+		if (::kevent64(kq, &change, 1, nullptr, 0, 0, nullptr) != 0) {
+			::close(kq);
+			return -1;
+		}
 	}
 	return kq;
 #elif defined(__linux__) && defined(SYS_pidfd_open)
-	return static_cast<int>(::syscall(SYS_pidfd_open, pid, 0));
+	return pids.size() == 1 ? static_cast<int>(::syscall(SYS_pidfd_open, pids[0], 0)) : -1;
 #else
-	(void)pid;
+	(void)pids;
 	return -1;
 #endif
 }
@@ -9744,7 +9761,7 @@ int exit_descriptor(pid_t pid) noexcept {
 	};
 	if (const int signo = arrival(); signo != 0 || !still_running(pid))
 		return signo;
-	const int fd = exit_descriptor(pid);
+	const int fd = exit_descriptor({&pid, 1});
 	int signo = 0;
 	if (fd < 0) [[unlikely]] {
 		sigs.set_restart(false);
@@ -9773,6 +9790,181 @@ int exit_descriptor(pid_t pid) noexcept {
 [[gnu::noinline]] pid_t tree_walking_executor::reap_for_wait(pid_t pid, int* status, int& signo) {
 	signo = await_exit(pid);
 	return signo != 0 ? 0 : reap(pid, 0, status);
+}
+
+// Only bash answers for a job it has reaped already.
+void tree_walking_executor::remember_status(pid_t pid, int status) {
+	if (_state.current_emulation().shell != emulation::bash) [[likely]]
+		return;
+	constexpr size_t kKept = 1024;
+	if (_waited.size() >= kKept)
+		_waited.erase(_waited.begin(), _waited.begin() + kKept / 2);
+	if (const auto known = std::ranges::find(_waited, pid, &waited_job::pid); known != _waited.end())
+		known->status = status;
+	else
+		_waited.push_back({pid, status});
+}
+
+int tree_walking_executor::wait_for_job(pid_t pid, int& signo) {
+	const auto job = std::ranges::find_if(_background_pipelines, [pid](const background_pipeline& p) {
+		return std::ranges::find(p.pids, pid) != p.pids.end();
+	});
+	int status = 127;
+	if (job != _background_pipelines.end()) {
+		status = wait_background_pipeline(*job, signo);
+		if (signo != 0 || hung_up())
+			return status;
+		_background_pipelines.erase(job);
+	} else {
+		int wait_status = 0;
+		if (reap_for_wait(pid, &wait_status, signo) > 0)
+			status = status_from_wait(wait_status);
+		if (signo != 0)
+			return 128 + signo;
+		tl::erase(_background, pid);
+	}
+	remember_status(pid, status);
+	return status;
+}
+
+// bash's `wait -n`: the first of these jobs to end, one that has ended already
+// before any other. `ended` is its pid, 0 when there was none to wait for or a
+// signal came first.
+int tree_walking_executor::wait_for_any(std::span<const pid_t> of, pid_t& ended) {
+	ended = 0;
+	if (of.empty())
+		return 127;
+	signal_state& sigs = _state.signals();
+	for (;;) {
+		// A pipeline is over when every stage is; the first one still running
+		// stands for it.
+		tl::vector<pid_t> running;
+		for (const pid_t pid : of) {
+			pid_t busy = still_running(pid) ? pid : 0;
+			for (const background_pipeline& job : _background_pipelines)
+				if (busy == 0 && std::ranges::find(job.pids, pid) != job.pids.end())
+					if (const auto stage = std::ranges::find_if(job.pids, still_running); stage != job.pids.end())
+						busy = *stage;
+			if (busy == 0) {
+				ended = pid;
+				int signo = 0;
+				return wait_for_job(pid, signo);
+			}
+			running.push_back(busy);
+		}
+		if (sigs.any_pending())
+			for (int s = 1; s < kMaxSignal; ++s)
+				if (s != SIGCHLD && sigs.pending(s) &&
+				    (sigs.disposition_of(s) == disposition::handler || sigs.interrupts_command(s)))
+					return 128 + s;
+		if (hung_up()) [[unlikely]]
+			return 128 + SIGHUP;
+		// None to be had when one ended meanwhile, which the next look sees, and
+		// for several children on Linux, which are looked at every 10 ms.
+		const int fd = exit_descriptor({running.data(), running.size()});
+		before_blocking();
+		if (fd < 0) {
+			_state.cooperation().await_deadline(10, {});
+			continue;
+		}
+		{
+			const interruptible_wait wait{fd};
+			const int watched[] = {fd};
+			_state.cooperation().await_deadline(-1, watched);
+		}
+		::close(fd);
+	}
+}
+
+// bash's `wait [-fn] [-p var] [id...]`. `-f` waits for the end rather than a
+// stop, which is all `wait` here does.
+int tree_walking_executor::run_wait_with_options(char* const* argv) {
+	bool any = false;
+	const char* name = nullptr;
+	size_t i = 1;
+	for (; argv[i] != nullptr && argv[i][0] == '-' && argv[i][1] != '\0'; ++i) {
+		if (std::strcmp(argv[i], "--") == 0) {
+			++i;
+			break;
+		}
+		for (const char* c = argv[i] + 1; *c != '\0'; ++c) {
+			if (*c == 'n') {
+				any = true;
+			} else if (*c == 'p') {
+				name = c[1] != '\0' ? c + 1 : argv[++i];
+				if (name == nullptr) {
+					report("wait: -p: option requires an argument");
+					return 2;
+				}
+				break;
+			} else if (*c != 'f') {
+				report("wait: -%c: invalid option", *c);
+				return 2;
+			}
+		}
+	}
+	if (name != nullptr) {
+		if (const std::string_view n{name}; n.empty() || (n[0] >= '0' && n[0] <= '9') ||
+		                                   !std::ranges::all_of(n, [](char c) {
+			                                   return string_utils::is_valid_var_name_non_first_char(
+												   static_cast<unsigned char>(c));
+		                                   })) {
+			report("wait: `%s': not a valid identifier", name);
+			return 1;
+		}
+		if (!_state.unset(name)) {
+			shell_state::report_readonly("wait", name);
+			return 1;
+		}
+	}
+	const char* const plain[] = {"wait", nullptr};
+	pid_t ended = 0;
+	int status = 0;
+	if (!any) {
+		if (argv[i] == nullptr)
+			return run_wait(const_cast<char* const*>(plain));
+		// The last operand is the one whose status and pid are asked for.
+		size_t last = i;
+		while (argv[last + 1] != nullptr)
+			++last;
+		status = run_wait(argv + i - 1);
+		const numeric_result parsed = parse_integer(argv[last], numeric_site::wait_pid_operand);
+		if (parsed.status == numeric_parse::ok && status != 127)
+			ended = static_cast<pid_t>(parsed.value);
+	} else {
+		tl::vector<pid_t> of;
+		if (argv[i] == nullptr) {
+			for (const pid_t pid : _background) {
+				const auto job = std::ranges::find_if(
+					_background_pipelines, [pid](const background_pipeline& p) {
+						return std::ranges::find(p.pids, pid) != p.pids.end();
+					});
+				// A pipeline by its last stage, which is `$!`.
+				if (job == _background_pipelines.end() || job->pids[job->pids.size() - 1] == pid)
+					of.push_back(pid);
+			}
+		}
+		for (; argv[i] != nullptr; ++i) {
+			const numeric_result parsed = parse_integer(argv[i], numeric_site::wait_pid_operand);
+			const auto pid = static_cast<pid_t>(parsed.value);
+			const auto known = std::ranges::find(_waited, pid, &waited_job::pid);
+			if (parsed.status == numeric_parse::ok &&
+			    std::ranges::find(_background, pid) != _background.end()) {
+				of.push_back(pid);
+			} else if (parsed.status == numeric_parse::ok && known != _waited.end()) {
+				// One already waited for ended before any other.
+				if (name != nullptr)
+					(void)_state.set(name, tl::decimal{pid});
+				return known->status;
+			} else
+				report(argv[i][0] == '%' ? "wait: %s: no such job"
+				                         : "wait: `%s': not a pid or valid job spec", argv[i]);
+		}
+		status = wait_for_any({of.data(), of.size()}, ended);
+	}
+	if (name != nullptr && ended != 0)
+		(void)_state.set(name, tl::decimal{ended});
+	return status;
 }
 
 // `wait` on any stage of `a | b &` waits for EVERY stage (#307), as dash waits
@@ -10700,7 +10892,7 @@ int tree_walking_executor::run_pipeline_without_fork(const tree& t, node_index n
 	// search does not find (#437), asked per stage below.
 	const bool handler = search_runs_shell_code(true);
 	const node& self = t[n];
-	if (_state.reads_own_pid(t.text_of(self))) [[unlikely]]
+	if (_state.reads_own_pid(t.text_of(self)) || _state.reads_subshell(t.text_of(self))) [[unlikely]]
 		return kLaneRefused;
 	const uint32_t count = self.children_count;
 	for (uint32_t i = 0; i < count; ++i)
@@ -12957,7 +13149,7 @@ substitution_result tree_walking_executor::capture(std::string_view code,
 	// phase 3).
 	bool done = false;
 	const bool own_process = _state.reads_own_pid(code);
-	if (!own_process) {
+	if (!own_process && !_state.reads_subshell(code)) {
 		// Its pipeline or spawned command writes this capture's pipe, not the
 		// layer's string: a layer around it does not fork out from in there.
 		++_lazy_off;
