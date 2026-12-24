@@ -1528,6 +1528,8 @@ private:
 	// screen, and nothing left to diff against. What a bound function (#186) and
 	// a pick (#251) do before and after they draw over where the prompt was.
 	void erase_frame();
+	// A job's `[1]  + done  make` above the line being typed (#275).
+	void tell_of_jobs();
 	// THE TERMINAL INTEGRATION (#405). `begin_prompt_integration` stages what
 	// a new prompt owes the terminal - D for the command before it, OSC 7,
 	// the title - into `_integration_owed`, which the next frame's write
@@ -1574,6 +1576,7 @@ private:
 	leshper::layout _next;
 	leshper::layout _reflowed;
 	bool _have_previous = false;
+	bool _child_changed = false;  // a SIGCHLD since the last tell_of_jobs
 	// The next render paints the frame whole, IN PLACE (#426): `_previous` is
 	// still what the terminal shows, so the paint walks back to its top first.
 	// Read only while `_have_previous` holds; every render clears it.

@@ -1318,6 +1318,7 @@ turn_result event_loop::turn(int timeout_ms) {
 			if (signo == SIGHUP)
 				_exiting = _hung_up = true;
 			_events.push_back(leshper::signal_event{signo});
+			_child_changed = _child_changed || signo == SIGCHLD;
 		}
 		_deferred_signals.clear();
 	}
@@ -1605,6 +1606,8 @@ turn_result event_loop::turn(int timeout_ms) {
 	// THE TERMINAL'S EVENTS (#410), at the prompt and before its render.
 	if (terminal_events_owed() && _phase == phase::editing && !_picking && !_exiting)
 		deliver_terminal_events();
+	if (_child_changed && _phase == phase::editing && !_picking && !_exiting)
+		tell_of_jobs();
 	// `lesh.complete.auto` TURNED OFF WITH ITS POPUP OPEN (#453), by a callback
 	// no key ran: a key's own turn has already closed it.
 	if (_state.pager.automatic && !_state.pager.by_key && _registry != nullptr
@@ -2047,6 +2050,7 @@ void event_loop::drain_signal_topic(turn_result& result) {
 
 	for (int signo : _signal_numbers) {
 		LESH_LOG(log::level::debug, log::category::loop, "topic=signal signo=%d", signo);
+		_child_changed = _child_changed || signo == SIGCHLD;
 		if (signo == SIGHUP)
 			_exiting = _hung_up = true;
 		_events.push_back(leshper::signal_event{signo});
@@ -4119,6 +4123,17 @@ void event_loop::erase_frame() {
 		write_all(_fds.output, erase);
 	}
 	_have_previous = false;
+}
+
+void event_loop::tell_of_jobs() {
+	_child_changed = false;
+	tl::string said;
+	if (_shell == nullptr || !_shell->job_news(said))
+		return;
+	erase_frame();
+	if (_fds.output >= 0)
+		write_all(_fds.output, said);
+	_needs_render = true;
 }
 
 // ---------------------------------------------------------------------------

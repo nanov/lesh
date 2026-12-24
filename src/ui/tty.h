@@ -311,6 +311,9 @@ public:
 	// gives after SIGHUP - answers false; fish redirects at that point and so does
 	// the caller here, by treating false as "the terminal is gone".
 	bool leave_raw() noexcept;
+	// The modes `leave_raw` gives a command: what a job that stopped is replaced
+	// with (#275). `c_cflag` is 0 until the first one.
+	[[nodiscard]] const struct termios& command_modes() const noexcept { return _for_commands; }
 
 	// Puts `bytes` back on the terminal's INPUT queue, one `TIOCSTI` per byte
 	// (#264), as though typed: the line discipline sees them, so they are echoed
@@ -475,6 +478,7 @@ private:
 	}();
 	// The modes at the first `enter_raw`: what the world gets back.
 	struct termios _original{};
+	struct termios _for_commands{};
 };
 
 // ---------------------------------------------------------------------------

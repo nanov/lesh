@@ -26,6 +26,7 @@
 #include "runtime/shell_state.h"
 #include "runtime/zsh_options.h"
 #include "substrate/assert.h"
+#include "leshtl/decimal.h"
 #include "leshtl/small_string.h"
 #include "leshtl/vector.h"
 
@@ -211,12 +212,14 @@ public:
 					put(row.name, row.value);
 				return;
 			case name_domain::job: {
-				tl::vector<pid_t> pids;
-				_state->background_pids(pids);
-				char digits[24];
-				for (const pid_t pid : pids) {
-					const int n = std::snprintf(digits, sizeof digits, "%d", static_cast<int>(pid));
-					put(std::string_view{digits, static_cast<std::size_t>(n)}, "background job");
+				// `%1`, and what it is (#275).
+				tl::vector<runtime::shell_state::job_row> rows;
+				_state->list_jobs(rows);
+				tl::string name;
+				for (const runtime::shell_state::job_row& row : rows) {
+					name = "%";
+					name.append(tl::decimal{row.number});
+					put(name, row.stopped ? tl::concat("suspended  ", row.text) : row.text);
 				}
 				return;
 			}
