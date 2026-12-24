@@ -964,6 +964,10 @@ int math_functions(shell_state& state, char** operands, bool remove, bool string
 // zsh's `whence`, `which` and `where`, and its `type`.
 builtin_result builtin_whence(shell_state& state, char** argv);
 // `alias` and `unalias` in the zsh and lesh presets (builtin_alias.cpp).
+// Where zsh's pathdirs finds `name`, a relative pathname with a slash that is
+// no file here: below a directory of $path. False with the option off.
+[[nodiscard]] bool path_dirs_find(const shell_state& state, std::string_view name, int access_mode,
+                                  tl::string& out);
 builtin_result zsh_alias(shell_state& state, char** argv);
 builtin_result zsh_unalias(shell_state& state, char** argv);
 struct whence_options {

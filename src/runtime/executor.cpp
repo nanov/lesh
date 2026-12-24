@@ -4746,6 +4746,8 @@ int tree_walking_executor::run_for(const tree& t, node_index n) {
 	const uint32_t word_count = self.children_count - 1;
 	// bash's `for` over a nameref gives it a new target each time (#469).
 	const bool reference = _state.is_reference(var);
+	// zsh's `for 1 in a b`.
+	const bool numbered = is_positional_name(var);
 	expander ex = make_expander();
 	tl::arena_array<std::string_view> items{_pool, 8};
 
@@ -4813,6 +4815,8 @@ int tree_walking_executor::run_for(const tree& t, node_index n) {
 		if (reference) [[unlikely]] {
 			if (!_state.set_reference(var, item))
 				return 1;
+		} else if (numbered) [[unlikely]] {
+			(void)_state.assign_positional(var, item, false);
 		} else if (!_state.set(var, item)) {
 			shell_state::report_readonly({}, var);
 			if (_state.current_emulation().shell == emulation::bash)
@@ -4859,7 +4863,9 @@ int tree_walking_executor::run_for(const tree& t, node_index n) {
 	for (size_t at = 0; at < items.size(); at += names.size()) {
 		for (size_t k = 0; k < names.size(); ++k) {
 			const std::string_view value = at + k < items.size() ? items[at + k] : std::string_view{};
-			if (!_state.set(names[k], value)) {
+			if (is_positional_name(names[k])) {
+				(void)_state.assign_positional(names[k], value, false);
+			} else if (!_state.set(names[k], value)) {
 				shell_state::report_readonly({}, names[k]);
 				return assignment_error();
 			}
@@ -5872,7 +5878,8 @@ bool tree_walking_executor::search_path_for_dot(std::string_view name,
                                                                char* const* args, bool here_first) {
 	tl::string path;
 	if (operand.find('/') != std::string_view::npos) {
-		path.assign(operand);
+		if (!path_dirs_find(_state, operand, R_OK, path))
+			path.assign(operand);
 	} else if (here_first && ::access(tl::string{operand}.c_str(), R_OK) == 0) [[unlikely]] {
 		// zsh's `source` looks in the current directory before $path.
 		path.assign(operand);
@@ -6040,6 +6047,10 @@ bool tree_walking_executor::search_path_for_dot(std::string_view name,
 	}
 	int status = 0;
 	(void)try_run_function(t, argv, status, nullptr);
+	if (_keeps_last_argument) [[unlikely]] {
+		argv[0] = nullptr;  // with no argument `$_` is empty
+		note_last_argument(argv);
+	}
 	if (redirected) {
 		flush_command_streams();
 		restore_fds(saved);
@@ -10239,6 +10250,16 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 		if (!cmd.present && assignments.empty() && argv[1] == nullptr &&
 		    !has_redirections(t, n) && run_autocd(argv[0], status))
 			return status;
+	}
+
+	// zsh's pathdirs: `dir/cmd` not here is looked for below each of $path.
+	if (std::strchr(argv[0], '/') != nullptr) [[unlikely]] {
+		tl::string found;
+		if (path_dirs_find(_state, argv[0], X_OK, found)) {
+			char* const kept = blocks.take(found.size() + 1, 1);
+			std::memcpy(kept, found.c_str(), found.size() + 1);
+			argv[0] = kept;
+		}
 	}
 
 	// AN EXTERNAL COMMAND INSIDE A LAYERED `$( )` is spawned from the layer

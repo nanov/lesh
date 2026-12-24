@@ -517,7 +517,7 @@ bool expand_walk(tl::arena_blocks& blocks, std::string_view pattern,
 	      needs_extended(pattern, static_cast<uint8_t>(dialect & ~pattern_nocase))))
 		return false;
 	if (pattern.empty()) [[unlikely]]
-		return false;
+		return q != nullptr;  // `(N)` alone: no file has no name
 
 	const auto names_dialect = static_cast<uint8_t>(
 		(flags & glob_plain_names) != 0 ? dialect & ~pattern_nocase : dialect);

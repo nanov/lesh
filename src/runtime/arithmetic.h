@@ -118,6 +118,8 @@ public:
 	// An unset or non-numeric variable evaluates to 0 rather than erroring, which
 	// is what makes `i=$((i+1))` work without initialising i first.
 	[[nodiscard]] virtual int64_t get(std::string_view name) const = 0;
+	// `$?`, for zsh's operand `?`.
+	[[nodiscard]] virtual int64_t status_value() const noexcept { return 0; }
 	// False when the write was REFUSED - a readonly variable - having already
 	// reported it. `$((x=1))` on a readonly x is a variable assignment error, and
 	// POSIX makes that fatal to a non-interactive shell, so the evaluator has to

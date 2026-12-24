@@ -184,6 +184,7 @@ public:
 
 	// --- arithmetic_variables -------------------------------------------------
 
+	[[nodiscard]] int64_t status_value() const noexcept override { return last_status(); }
 	[[nodiscard]] int64_t get(std::string_view name) const override {
 		bool ignored = false;
 		return read_number(name, ignored);
