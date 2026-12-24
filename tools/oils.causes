@@ -89,8 +89,6 @@ arith-context:53	bash	slices
 arith-context:65	bash	slices
 arith-context:115	bash	sparse
 arith-dynamic:26	bash	arith-status
-array:36	bash	syntax-status
-array:53	bash	syntax-status
 array:78	bash	sparse
 array:84	bash	sparse
 array:121	bash	sparse
@@ -100,7 +98,6 @@ array:275	bash	temp-env
 array:287	bash	temp-env
 array:347	bash	sparse
 array:353	bash	slices
-array:394	bash	syntax-status
 array:427	bash	sparse
 array:479	bash	bash-home
 array:495	bash	sparse
@@ -163,7 +160,6 @@ array-sparse:846	bash	sparse
 array-sparse:859	bash	sparse
 array-sparse:883	bash	sparse
 array-sparse:915	bash	at-ops
-array-sparse:950	bash	sparse
 array-sparse:1004	bash	sparse
 array-sparse:1020	bash	sparse
 array-sparse:1037	bash	completion
@@ -174,8 +170,6 @@ assign-deferred:7	bash	sparse
 assign-deferred:16	bash	sparse
 assign-deferred:23	bash	sparse
 assign-deferred:50	bash	readonly-abort
-assign-deferred:95	bash	syntax-status
-assign-deferred:106	bash	syntax-status
 assign-dialects:6	bash	assoc-arith
 assign-extended:69	bash	shopt
 assign-extended:95	bash	shopt
@@ -301,8 +295,6 @@ builtin-dirs:253	bash	help
 builtin-echo:243	bash	echo-escapes
 builtin-eval-source:17	bash	misc
 builtin-eval-source:170	bash	usage-status
-builtin-eval-source:210	bash	syntax-status
-builtin-eval-source:224	bash	syntax-status
 builtin-eval-source:343	bash	misc
 builtin-fc:5	bash	invocation
 builtin-fc:27	bash	invocation
@@ -423,14 +415,7 @@ builtin-vars:676	bash	sparse
 case_:25	bash	grammar
 command-sub:266	bash	syntax-status
 command-sub-ksh:86	bash	grammar
-dbracket:175	bash	syntax-status
-dbracket:207	bash	syntax-status
-dbracket:286	bash	syntax-status
 dbracket:297	bash	syntax-status
-dbracket:307	bash	syntax-status
-dbracket:318	bash	syntax-status
-dbracket:325	bash	syntax-status
-dbracket:332	bash	syntax-status
 dbracket:347	bash	bash-home
 dbracket:364	bash	bash-home
 dbracket:390	bash	bash-home
@@ -497,8 +482,6 @@ nameref:577	bash	nameref
 nameref:589	bash	nameref
 nameref:604	bash	nameref
 nameref:621	bash	nameref
-nix-idioms:3	bash	indirect
-nix-idioms:56	bash	indirect
 nix-idioms:119	bash	append-declare
 nul-bytes:116	bash	nul
 nul-bytes:230	bash	bash-warnings
@@ -506,7 +489,6 @@ nul-bytes:301	bash	read-options
 nul-bytes:344	bash	mapfile
 nul-bytes:371	bash	bash-warnings
 nul-bytes:423	bash	bash-warnings
-parse-errors:145	bash	syntax-status
 prompt:4	bash	at-ops
 prompt:265	bash	jobspec
 prompt:301	bash	history
@@ -518,11 +500,7 @@ redirect:491	bash	fd-move
 redirect-multi:103	bash	fd-move
 redirect-multi:289	bash	fd-move
 regex:116	bash	regex
-regex:126	bash	regex
-regex:433	bash	regex
-regex:477	bash	regex
 regex:550	bash	regex
-regex:596	bash	regex
 serialize:12	bash	printf-range
 serialize:111	bash	printf-range
 serialize:159	bash	listings
@@ -538,10 +516,6 @@ sh-options-bash:66	bash	shellopts
 sh-options-bash:83	bash	shellopts
 sh-usage:171	bash	locale
 sh-usage:222	bash	locale
-shell-grammar:113	bash	syntax-status
-shell-grammar:155	bash	syntax-status
-shell-grammar:187	bash	syntax-status
-shell-grammar:192	bash	syntax-status
 strict-options:49	bash	loop-control
 strict-options:65	bash	loop-control
 strict-options:88	bash	loop-control
@@ -572,10 +546,8 @@ var-op-patsub:127	bash	var-ops
 var-op-patsub:358	bash	var-ops
 var-op-patsub:373	bash	var-ops
 var-op-slice:385	bash	slices
-var-op-test:181	bash	var-ops
 var-op-test:319	bash	shopt
 var-op-test:396	bash	var-ops
-var-op-test:484	bash	var-ops
 var-op-test:674	bash	var-ops
 var-ref:168	bash	indirect
 var-ref:200	bash	at-ops
@@ -707,7 +679,6 @@ assign-extended:438	zsh	listings
 background:333	zsh	jobspec
 ble-idioms:70	zsh	assoc-arith
 ble-idioms:347	zsh	grammar
-ble-idioms:394	zsh	subscripts
 bool-parse:44	zsh	test-edges
 brace-expansion:22	zsh	braces
 brace-expansion:280	zsh	braces

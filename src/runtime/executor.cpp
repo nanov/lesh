@@ -3341,20 +3341,27 @@ int tree_walking_executor::run_parsed(const tree& t, source_kind kind) {
 	// tree::incomplete() for why the two are separate questions.
 	if (t.has_errors()) {
 		report_syntax_error(_state, t);
+		// Contained as zsh contains it, with bash's status: 2 (#469).
+		const bool bash = _state.current_emulation().shell == emulation::bash;
 		// AT A PROMPT the shell stays and nothing else differs (#459). It ran
 		// what the parser recovered: `echo x >` printed x with its redirection
 		// dropped, `cat <<` read the terminal. The status is a script's: 1
 		// as in zsh, 2 in the sh preset. An `eval` ends as below.
 		if (_state.interactive() &&
 		    (kind == source_kind::shell_input || !_state.opts().on(zsh_opt::opt::errorabort))) {
-			const int status = _state.opts().on(zsh_opt::opt::errorabort) ? 1 : 2;
+			const int status = _state.opts().on(zsh_opt::opt::errorabort) && !bash ? 1 : 2;
 			_state.set_last_status(status);
 			return status;
 		}
 		// zsh: status 1, and an `eval` or a dot script that holds the error
 		// fails with the error abort's status instead of ending the shell.
-		if (_state.opts().on(zsh_opt::opt::errorabort)) [[unlikely]]
-			return abort_to_eval();
+		if (_state.opts().on(zsh_opt::opt::errorabort)) [[unlikely]] {
+			const int status = abort_to_eval();
+			if (!bash)
+				return status;
+			_state.set_last_status(2);
+			return 2;
+		}
 		_exit_requested = true;
 		return 2;
 	}

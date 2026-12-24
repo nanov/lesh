@@ -235,9 +235,9 @@ pass	zsh-specific	array:4	nounset / set -u with empty array (bug in bash 4.3, fi
 pass	bash-specific	array:19	local array
 pass	zsh-specific	array:19	local array
 pass	zsh-specific	array:31	Command with with word splitting in array
-FAIL	bash-specific	array:36	space before ( in array initialization
+pass	bash-specific	array:36	space before ( in array initialization
 pass	zsh-specific	array:44	array over multiple lines
-FAIL	bash-specific	array:53	array with invalid token
+pass	bash-specific	array:53	array with invalid token
 pass	zsh-specific	array:63	array with empty string
 pass	bash-specific	array:68	Retrieve index
 pass	zsh-specific	array:68	Retrieve index
@@ -281,7 +281,7 @@ pass	zsh-specific	array:366	Length of an element
 pass	zsh-specific	array:371	Iteration
 pass	zsh-specific	array:381	glob within array yields separate elements
 pass	zsh-specific	array:387	declare array and then append
-FAIL	bash-specific	array:394	Array syntax in wrong place
+pass	bash-specific	array:394	Array syntax in wrong place
 pass	bash-specific	array:399	Single array with :-
 pass	zsh-specific	array:399	Single array with :-
 pass	bash-specific	array:410	Stripping a whole array unquoted
@@ -463,7 +463,7 @@ pass	zsh-specific	array-sparse:859	${a[@]#...}
 FAIL	bash-specific	array-sparse:883	${a[@]/pat/rep}
 pass	zsh-specific	array-sparse:883	${a[@]/pat/rep}
 FAIL	bash-specific	array-sparse:915	${a[@]@P}, ${a[@]@Q}, and ${a[@]@a}
-FAIL	bash-specific	array-sparse:950	${a[@]-unset}, ${a[@]:-empty}, etc.
+pass	bash-specific	array-sparse:950	${a[@]-unset}, ${a[@]:-empty}, etc.
 pass	zsh-specific	array-sparse:950	${a[@]-unset}, ${a[@]:-empty}, etc.
 pass	bash-specific	array-sparse:972	${a-}
 pass	zsh-specific	array-sparse:972	${a-}
@@ -544,8 +544,8 @@ FAIL	bash-specific	assign-deferred:23	local a[3]=4
 FAIL	bash-specific	assign-deferred:50	export a[7]=8
 pass	zsh-specific	assign-deferred:71	'builtin' prefix is allowed on assignments
 pass	sh-specific	assign-deferred:81	'command' prefix is allowed on assignments
-FAIL	bash-specific	assign-deferred:95	is 'builtin' prefix and array allowed?  OSH is smarter
-FAIL	bash-specific	assign-deferred:106	is 'command' prefix and array allowed?  OSH is smarter
+pass	bash-specific	assign-deferred:95	is 'builtin' prefix and array allowed?  OSH is smarter
+pass	bash-specific	assign-deferred:106	is 'command' prefix and array allowed?  OSH is smarter
 FAIL	bash-specific	assign-dialects:6	K and V are variables in (( array[K] = V ))
 pass	zsh-specific	assign-dialects:21	test -v with strings
 pass	bash-specific	assign-dialects:39	test -v with arrays
@@ -655,7 +655,7 @@ pass	bash-specific	ble-idioms:347	Issue #1069 [49] BUG: \return 0 does not work 
 FAIL	zsh-specific	ble-idioms:347	Issue #1069 [49] BUG: \return 0 does not work (other variations)
 pass	zsh-specific	ble-idioms:376	Issue #1069 [52] BUG: \builtin local v=1 fails
 FAIL	bash-specific	ble-idioms:394	Issue #1069 [53] BUG: a[1 + 1]=2, etc. fails
-FAIL	zsh-specific	ble-idioms:394	Issue #1069 [53] BUG: a[1 + 1]=2, etc. fails
+pass	zsh-specific	ble-idioms:394	Issue #1069 [53] BUG: a[1 + 1]=2, etc. fails
 FAIL	bash-specific	ble-idioms:425	Issue #1069 [53] - LHS array parsing a[1 + 2]=3 (see spec/array-assign for more)
 pass	zsh-specific	ble-idioms:465	Issue #1069 [56] BUG: declare -p unset does not print any error message
 pass	common	ble-idioms:495	Issue #1069 [57] BUG: variable v is invisible after IFS= eval 'local v=...'
@@ -1078,10 +1078,10 @@ FAIL	bash-specific	builtin-eval-source:170	Source with no arguments
 pass	zsh-specific	builtin-eval-source:170	Source with no arguments
 pass	zsh-specific	builtin-eval-source:177	Source with arguments
 pass	zsh-specific	builtin-eval-source:186	Source from a function, mutating argv and defining a local var
-FAIL	bash-specific	builtin-eval-source:210	Source with syntax error
+pass	bash-specific	builtin-eval-source:210	Source with syntax error
 pass	sh-specific	builtin-eval-source:210	Source with syntax error
 pass	zsh-specific	builtin-eval-source:210	Source with syntax error
-FAIL	bash-specific	builtin-eval-source:224	Eval with syntax error
+pass	bash-specific	builtin-eval-source:224	Eval with syntax error
 pass	sh-specific	builtin-eval-source:224	Eval with syntax error
 pass	zsh-specific	builtin-eval-source:224	Eval with syntax error
 pass	zsh-specific	builtin-eval-source:234	Eval in does tilde expansion
@@ -1805,26 +1805,26 @@ pass	common	dbracket:98	precedence of && and || in a command context
 pass	zsh-specific	dbracket:138	> on strings
 pass	zsh-specific	dbracket:147	!= on strings
 pass	zsh-specific	dbracket:166	[[ compare with literal -f (compare with test-builtin.test.sh)
-FAIL	bash-specific	dbracket:175	[[ with op variable (compare with test-builtin.test.sh)
+pass	bash-specific	dbracket:175	[[ with op variable (compare with test-builtin.test.sh)
 pass	zsh-specific	dbracket:183	[[ with unquoted empty var (compare with test-builtin.test.sh)
 pass	bash-specific	dbracket:188	[[ at runtime doesn't work
 pass	bash-specific	dbracket:193	[[ with env prefix doesn't work
 pass	zsh-specific	dbracket:197	[[ over multiple lines is OK
-FAIL	bash-specific	dbracket:207	Argument that looks like a real operator
+pass	bash-specific	dbracket:207	Argument that looks like a real operator
 pass	zsh-specific	dbracket:212	User array compared to "$@" (broken unless shopt -s strict_array)
 pass	zsh-specific	dbracket:225	Array coerces to string (shopt -s strict_array to disallow)
 pass	zsh-specific	dbracket:259	Quotes don't matter in comparison
 pass	zsh-specific	dbracket:267	-eq does dynamic arithmetic parsing (not supported in OSH)
 pass	zsh-specific	dbracket:281	[[ '(' ]] is treated as literal
-FAIL	bash-specific	dbracket:286	[[ '(' foo ]] is syntax error
+pass	bash-specific	dbracket:286	[[ '(' foo ]] is syntax error
 pass	zsh-specific	dbracket:292	empty ! is treated as literal
 FAIL	bash-specific	dbracket:297	[[ -z ]] is syntax error
 pass	zsh-specific	dbracket:303	[[ -z '>' ]]
-FAIL	bash-specific	dbracket:307	[[ -z '>' a ]] is syntax error
+pass	bash-specific	dbracket:307	[[ -z '>' a ]] is syntax error
 pass	zsh-specific	dbracket:313	test whether ']]' is empty
-FAIL	bash-specific	dbracket:318	[[ ]] is syntax error
-FAIL	bash-specific	dbracket:325	[[ && ]] is syntax error
-FAIL	bash-specific	dbracket:332	[[ a 3< b ]] doesn't work (bug regression)
+pass	bash-specific	dbracket:318	[[ ]] is syntax error
+pass	bash-specific	dbracket:325	[[ && ]] is syntax error
+pass	bash-specific	dbracket:332	[[ a 3< b ]] doesn't work (bug regression)
 FAIL	zsh-specific	dbracket:332	[[ a 3< b ]] doesn't work (bug regression)
 FAIL	bash-specific	dbracket:347	tilde expansion in [[
 pass	zsh-specific	dbracket:347	tilde expansion in [[
@@ -2303,8 +2303,8 @@ FAIL	bash-specific	nameref:577	mutate through nameref: ref[0]=
 FAIL	bash-specific	nameref:589	bad mutation through nameref: ref[0]= where ref is array[0]
 FAIL	bash-specific	nameref:604	@ in nameref isn't supported, unlike in ${!ref}
 FAIL	bash-specific	nameref:621	Unquoted assoc reference on RHS
-FAIL	bash-specific	nix-idioms:3	var ref to array 'preHooks[@]'
-FAIL	bash-specific	nix-idioms:56	Similar to above with set -u
+pass	bash-specific	nix-idioms:3	var ref to array 'preHooks[@]'
+pass	bash-specific	nix-idioms:56	Similar to above with set -u
 pass	bash-specific	nix-idioms:103	${!ref} to undefined string var is fatal, INCONSISTENT with array
 FAIL	bash-specific	nix-idioms:119	export with dynamic var name +=
 pass	bash-specific	nix-idioms:156	let idiom can be written in POSIX shell - eval ": \$(( ))"
@@ -2379,7 +2379,7 @@ pass	sh-specific	parse-errors:124	misplaced parentheses are not a subshell
 pass	sh-specific	parse-errors:129	incomplete command sub
 pass	sh-specific	parse-errors:134	incomplete backticks
 pass	sh-specific	parse-errors:139	misplaced ;;
-FAIL	bash-specific	parse-errors:145	empty clause in [[
+pass	bash-specific	parse-errors:145	empty clause in [[
 pass	sh-specific	parse-errors:154	interactive parse error (regression)
 pass	sh-specific	parse-errors:166	array literal inside array is a parse error
 pass	sh-specific	parse-errors:175	array literal inside loop is a parse error
@@ -2628,7 +2628,7 @@ pass	zsh-specific	regex:108	Mixing quoted and unquoted parts
 FAIL	bash-specific	regex:116	Regex with == and not =~ is parse error, different lexer mode required
 FAIL	zsh-specific	regex:116	Regex with == and not =~ is parse error, different lexer mode required
 pass	zsh-specific	regex:122	Omitting ( )
-FAIL	bash-specific	regex:126	Malformed regex
+pass	bash-specific	regex:126	Malformed regex
 pass	zsh-specific	regex:126	Malformed regex
 pass	bash-specific	regex:134	Regex with |
 pass	bash-specific	regex:140	Regex to match literal brackets []
@@ -2651,15 +2651,15 @@ pass	zsh-specific	regex:355	Bug: Nix idiom with closing ) next to pattern
 pass	zsh-specific	regex:371	unquoted (a  b) as pattern, (a  b|c)
 pass	bash-specific	regex:397	Multiple adjacent () groups
 FAIL	zsh-specific	regex:397	Multiple adjacent () groups
-FAIL	bash-specific	regex:433	unquoted [a  b] as pattern, [a  b|c]
+pass	bash-specific	regex:433	unquoted [a  b] as pattern, [a  b|c]
 pass	zsh-specific	regex:433	unquoted [a  b] as pattern, [a  b|c]
 pass	bash-specific	regex:466	c|a unquoted
-FAIL	bash-specific	regex:477	Operator chars ; & but not |
+pass	bash-specific	regex:477	Operator chars ; & but not |
 FAIL	zsh-specific	regex:477	Operator chars ; & but not |
 FAIL	bash-specific	regex:550	Quotes '' "" $'' $"" in pattern
 pass	zsh-specific	regex:550	Quotes '' "" $'' $"" in pattern
 pass	zsh-specific	regex:584	Unicode in pattern
-FAIL	bash-specific	regex:596	Parse error with 2 words
+pass	bash-specific	regex:596	Parse error with 2 words
 pass	zsh-specific	regex:596	Parse error with 2 words
 pass	bash-specific	regex:611	make a lisp example
 FAIL	zsh-specific	regex:611	make a lisp example
@@ -2800,7 +2800,7 @@ pass	common	shell-grammar:81	While loop with empty lines
 pass	common	shell-grammar:91	Until loop
 pass	common	shell-grammar:98	If
 pass	common	shell-grammar:106	If with then on same line
-FAIL	bash-specific	shell-grammar:113	If with then on same line missing semicolon
+pass	bash-specific	shell-grammar:113	If with then on same line missing semicolon
 pass	zsh-specific	shell-grammar:113	If with then on same line missing semicolon
 pass	common	shell-grammar:122	If on one line
 pass	common	shell-grammar:125	If pipe
@@ -2808,15 +2808,15 @@ pass	common	shell-grammar:133	Empty case
 pass	common	shell-grammar:137	Case without last dsemi
 pass	common	shell-grammar:142	Case with last dsemi
 pass	common	shell-grammar:148	Case with empty clauses
-FAIL	bash-specific	shell-grammar:155	case item without ;; is not allowed
+pass	bash-specific	shell-grammar:155	case item without ;; is not allowed
 pass	zsh-specific	shell-grammar:155	case item without ;; is not allowed
 pass	common	shell-grammar:165	Case with last dsemi on same line
 pass	common	shell-grammar:170	Case with 2 options
 pass	common	shell-grammar:181	Case all on one line
 pass	common	shell-grammar:184	Case all on one line without trailing ;;
-FAIL	bash-specific	shell-grammar:187	Case all on one line without trailing ;; or ;
+pass	bash-specific	shell-grammar:187	Case all on one line without trailing ;; or ;
 pass	zsh-specific	shell-grammar:187	Case all on one line without trailing ;; or ;
-FAIL	bash-specific	shell-grammar:192	case: Using ; instead of ;;
+pass	bash-specific	shell-grammar:192	case: Using ; instead of ;;
 pass	zsh-specific	shell-grammar:192	case: Using ; instead of ;;
 pass	common	shell-grammar:203	Function def
 pass	common	smoke:7	builtin
@@ -3098,7 +3098,7 @@ pass	common	var-op-test:111	"${x+foo}" quoted (regression)
 pass	common	var-op-test:118	${s+foo} and ${s:+foo} when set -u
 pass	zsh-specific	var-op-test:133	"${array[@]} with set -u (bash is outlier)
 pass	zsh-specific	var-op-test:165	"${undefined[@]+foo}" and "${undefined[@]:+foo}", with set -u
-FAIL	bash-specific	var-op-test:181	"${a[@]+foo}" and "${a[@]:+foo}" - operators are equivalent on arrays?
+pass	bash-specific	var-op-test:181	"${a[@]+foo}" and "${a[@]:+foo}" - operators are equivalent on arrays?
 pass	zsh-specific	var-op-test:181	"${a[@]+foo}" and "${a[@]:+foo}" - operators are equivalent on arrays?
 pass	bash-specific	var-op-test:263	Nix idiom ${!hooksSlice+"${!hooksSlice}"} - was workaround for obsolete bash 4.3 bug
 pass	common	var-op-test:304	${v-foo} and ${v:-foo} when set -u
@@ -3111,7 +3111,7 @@ pass	common	var-op-test:437	$@ ("" "") and - and +
 FAIL	sh-specific	var-op-test:450	$* ("" "") and - and + (IFS=)
 pass	zsh-specific	var-op-test:450	$* ("" "") and - and + (IFS=)
 pass	common	var-op-test:470	"$*" ("" "") and - and + (IFS=)
-FAIL	bash-specific	var-op-test:484	assoc array and - and +
+pass	bash-specific	var-op-test:484	assoc array and - and +
 pass	zsh-specific	var-op-test:484	assoc array and - and +
 pass	sh-specific	var-op-test:528	Error when empty
 pass	zsh-specific	var-op-test:528	Error when empty

@@ -1349,7 +1349,7 @@ TEST_F(ExecutorTest, AnInteractiveShellRunsNothingOfADefectiveLine) {
 	for (const emulation e : {emulation::lesh, emulation::zsh, emulation::sh, emulation::bash}) {
 		state.install_emulation({e, true});
 		state.set_interactive(true);
-		const int refused = e == emulation::sh ? 2 : 1;  // as a script's
+		const int refused = e == emulation::sh || e == emulation::bash ? 2 : 1;  // as a script's
 		for (const char* line : {"ran=1; echo x >", "ran=1; cat <<", "ran=1; foo )", "ran=1 && || ran=1",
 		                         "ran=1 ;; ran=1", "ran=1; done", "ran=1; echo x > >", "ran=1; fi",
 		                         "ran=1; echo a >&", "fi\nran=1"}) {

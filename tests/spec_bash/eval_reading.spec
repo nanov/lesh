@@ -14,7 +14,7 @@ echo after
 eval 'echo a; if' 2>/dev/null
 echo after
 
---- a syntax error in eval answers 2 (#398) [xfail: lesh's bash preset answers 1, zsh's status]
+--- a syntax error in eval answers 2 (#398)
 eval 'echo a; if' 2>/dev/null
 echo "st=$?"
 
