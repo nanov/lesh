@@ -15,6 +15,8 @@
 
 #include "runtime/shell_state.h"
 
+#include "interactive_signal_guard.h"
+
 #include <gtest/gtest.h>
 
 #include <cstdio>
@@ -325,6 +327,7 @@ TEST_F(UtilityHash, TheShAndBashPresetsHaveNoMathFunctions) {
 // Interactive zsh names the parameter or the user a `~name` found, so a path
 // is shortened to it from then on; the entry follows the parameter.
 TEST(NamedDirectories, AnInteractiveShellRemembersWhatATildeFound) {
+	const lesh::testing::interactive_disposition_guard signals;
 	lesh::runtime::shell_state state;
 	(void)state.set("proj", "/usr/lib");
 	std::string_view path;

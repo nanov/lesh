@@ -4098,6 +4098,7 @@ TEST_F(LeshniciUtilitiesFollowTest, TheDefaultIntervalIsOneSecond) {
 }
 
 TEST_P(LeshniciUtilitiesFollowBothTest, ATrapOnIntRunsAfterTheFollowReturns130) {
+	const lesh::testing::interactive_disposition_guard signals;
 	write_file("f", "a\n");
 	const followed_run r =
 		follow("trap 'echo trapped' INT; tail -f " + data_file("f") + "; echo st=$?");

@@ -38,6 +38,11 @@ int main(int argc, char** argv) {
 	// A test about an inherited ignore sets the ignore itself.
 	::signal(SIGINT, SIG_DFL);
 	::signal(SIGQUIT, SIG_DFL);
+	// The other three a shell ignores when it has a terminal, so the listener
+	// for #480 sees the same changes whoever started the binary.
+	::signal(SIGTERM, SIG_DFL);
+	::signal(SIGTTIN, SIG_DFL);
+	::signal(SIGTTOU, SIG_DFL);
 	// NO TEST MAKES A SOUND (#416). Anything in this process that reaches the
 	// sound engine - a `sound` builtin, `lesh.sound`, `setopt sound` - gets
 	// miniaudio's null device, which renders into nothing on a thread of its

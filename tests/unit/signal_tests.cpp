@@ -299,6 +299,7 @@ TEST(Signals, AnInteractiveShellMayStillTrapASignalIgnoredOnEntry) {
 	// that: sigurg6-p.tst runs the testee as `sh -i` with SIGURG already ignored and
 	// requires the trap to fire. dash and bash both apply the rule interactively
 	// anyway; following them there would have traded the sig*2 files for the sig*6.
+	const interactive_disposition_guard interactive;
 	const saved_disposition guard{SIGUSR1};
 	guard.ignore();
 	signal_state s;
