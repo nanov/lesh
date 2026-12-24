@@ -98,13 +98,15 @@ namespace {
 	return 0;
 }
 
-// THE ONLY FSYNC IN THE SUBSYSTEM (ADR-0010 §Vacuum step 2), and it is here
-// rather than after the `rename` for the reason every temp-and-rename protocol
-// puts it here: the rename is atomic with respect to the directory, but it
+// THE TWO SYNCS OF THE SUBSYSTEM are a vacuum's (ADR-0010 §Vacuum): the new file
+// before the `rename`, and the directory after it. The file's comes first for the
+// reason every temp-and-rename protocol has it there: the rename is atomic with respect to the directory, but it
 // makes no promise that the FILE's data reached the platter first. Without this
 // a power cut moments after a vacuum can leave `history.data` pointing at an
 // inode full of zeroes - a file that exists, is named right, and has no
-// history in it. Appends are not fsync'd, deliberately: a lost tail frame is
+// history in it. The directory's (#476) is what the log's truncation waits for: a
+// power cut that undid the rename and kept the truncation would lose every command
+// the log held. Appends are not fsync'd, deliberately: a lost tail frame is
 // one command line and the cost of syncing per keystroke is not one command
 // line.
 //
@@ -124,6 +126,18 @@ namespace {
 		return false;
 	}
 	return true;
+}
+
+[[nodiscard]] bool sync_directory_of(std::string_view path) {
+	const std::size_t slash = path.rfind('/');
+	const std::string_view parent = slash == std::string_view::npos ? std::string_view{"."}
+	                                                                 : path.substr(0, slash + 1);
+	const int fd = ::open(c_path{parent}.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (fd < 0)
+		return false;
+	const bool synced = sync_to_disk(fd);
+	::close(fd);
+	return synced;
 }
 
 // ---------------------------------------------------------------------------
@@ -683,6 +697,12 @@ vacuum_result vacuum(const vacuum_request& request) {
 		// STILL UNDER THE LOCK, which `~locked_target` drops at the end of this
 		// iteration - the whole point of holding it past the rename.
 		fire(vacuum_step::renamed);
+	}
+
+	if (done) {
+		// The lock is let go: a sibling need not wait for the disk.
+		out.directory_synced = sync_directory_of(request.data_path);
+		fire(vacuum_step::directory_synced);
 	}
 
 	// --- Step 6 --------------------------------------------------------------

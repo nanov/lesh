@@ -900,7 +900,7 @@ constexpr vacuum_step k_all_steps[] = {
 	vacuum_step::target_opened,   vacuum_step::temp_built,
 	vacuum_step::target_locked,   vacuum_step::ownership_copied,
 	vacuum_step::renamed,         vacuum_step::temp_unlinked,
-	vacuum_step::published,
+	vacuum_step::published,       vacuum_step::directory_synced,
 };
 
 // Lays down a directory holding two commands in the blob and one in the log,
@@ -1067,6 +1067,37 @@ TEST_F(UiHistoryRuns, ALogReadAgainAfterACrashAddsNothing) {
 		EXPECT_EQ(found, (counts{{"blob-newer", 1}, {"blob-older", 1}, {"logged", 2}, {"session", 1}}))
 			<< "after step " << static_cast<int>(step);
 	}
+}
+
+// #476: the log is what brings the commands back when the rename does not outlive a
+// power cut.
+TEST_F(UiHistoryRuns, TheLogIsTruncatedOnlyOnceTheRenameIsOnTheDisk) {
+	if (::geteuid() == 0)
+		GTEST_SKIP() << "root opens any directory";
+	store mine;
+	open(mine);
+	run(mine, "make");
+	const std::vector<std::byte> logged = read_file(log);
+	ASSERT_FALSE(logged.empty());
+	bool sync_fails = true;
+	const auto hook = [&](vacuum_step step) {
+		// Written to, and not opened: there is nothing to sync it by.
+		if (step == vacuum_step::renamed && sync_fails)
+			ASSERT_EQ(::chmod(scratch.dir().c_str(), 0300), 0);
+		if (step == vacuum_step::directory_synced) {
+			EXPECT_EQ(read_file(log), logged) << "truncated before the sync";
+			EXPECT_EQ(::chmod(scratch.dir().c_str(), 0700), 0);
+		}
+	};
+	mine.set_vacuum_hook(hook);
+	const vacuum_result failed = mine.vacuum_now();
+	EXPECT_EQ(failed.status, vacuum_status::renamed);
+	EXPECT_FALSE(failed.directory_synced);
+	EXPECT_EQ(read_file(log), logged);
+	sync_fails = false;
+	EXPECT_TRUE(mine.vacuum_now().directory_synced);
+	EXPECT_TRUE(read_file(log).empty());
+	EXPECT_EQ(runs(), (counts{{"make", 1}})) << "merged twice, counted once";
 }
 
 TEST_F(UiHistoryRuns, ARunTheLogCouldNotTakeIsCountedOnce) {

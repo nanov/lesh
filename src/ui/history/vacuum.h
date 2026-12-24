@@ -131,6 +131,9 @@ enum class vacuum_step : int {
 	// `history`'s step, not this file's: the log is truncated, the write cursor
 	// is advanced, the written items are dropped and Tier 1 is re-mapped.
 	published = 7,
+	// After step 5 and before step 6: the directory is on the disk, or that failed
+	// (#476).
+	directory_synced = 8,
 };
 
 // ---------------------------------------------------------------------------
@@ -233,6 +236,9 @@ struct vacuum_result {
 	vacuum_status status = vacuum_status::gave_up;
 	// Records in the blob that was renamed into place. Zero unless `renamed`.
 	std::size_t records_written = 0;
+	// Whether the rename is on the disk (#476): only then may the log it was made
+	// from be truncated.
+	bool directory_synced = false;
 	// Speculative builds thrown away because a sibling won the race. Zero on
 	// an uncontended vacuum, which is every vacuum on a machine with one shell.
 	std::size_t retries = 0;
@@ -274,7 +280,7 @@ struct vacuum_result {
 // ---------------------------------------------------------------------------
 
 // Runs ADR-0010 §Vacuum steps 1-6. Blocking, the loop's alone, and the only
-// `fsync` in the subsystem.
+// place in the subsystem that syncs.
 //
 // THE CORRUPT-FILE POLICY, which #194 was asked to decide and which is decided
 // HERE rather than at the call site because it is a rule about the file and not

@@ -1145,7 +1145,10 @@ vacuum_result store::vacuum_now(std::span<const record> imported) {
 	// append can no longer land between the size and the `ftruncate`. A busy
 	// lock skips the truncation, which is the duplicates case above. The size
 	// is asked first, so that a log that grew is not read again.
-	const lock_result log_lock = _log_fd >= 0 ? lock_exclusive(_log_fd, k_lock_wait_seconds)
+	//
+	// AND ONLY WHEN THE RENAME IS ON THE DISK (#476): a power cut could undo it and
+	// keep the truncation.
+	const lock_result log_lock = done.directory_synced && _log_fd >= 0 ? lock_exclusive(_log_fd, k_lock_wait_seconds)
 	                                          : lock_result::busy;
 	if (log_lock != lock_result::busy) {
 		const file_id_t now = file_id_of_path(_log_path);
