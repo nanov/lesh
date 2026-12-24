@@ -1,0 +1,9 @@
+# zsh's brace ranges over any character, and the padding of a step (#347).
+
+--- characters between any two
+print {Z..a} {a..e} {e..a} {a..z..5} {1..a}
+print {^..a} left{[..]}right {!..%} {\!..\%} {A..C}{1..2}
+print {1..2..3..4} {a..} {..b} {aa..b} {é..ë} "{a..b}" {'a'..c}
+
+--- the first padded number of the three sets the width
+print X{4..-4..02}Y X{01..5..2}Y X{1..5..02}Y X{-01..3}Y X{3..-01}Y X{1..003}Y X{10..1..-3}Y X{1..10..-3}Y {5..1..2}

@@ -8507,6 +8507,15 @@ size_t brace_padding(std::string_view text) noexcept {
 	return text.size() > digits_at + 1 && text[digits_at] == '0' ? text.size() : 0;
 }
 
+// The one character `text` is, or -1: zsh's `{a..e}` takes any, `{Z..a}` and
+// `{[..]}` too.
+int64_t single_character(std::string_view text) noexcept {
+	if (text.empty() || text.size() > 4)
+		return -1;
+	const grapheme::decoded d = grapheme::decode(text, 0);
+	return d.valid && d.length == text.size() ? static_cast<int64_t>(d.cp) : -1;
+}
+
 bool single_letter(std::string_view text) noexcept {
 	return text.size() == 1 && ((text[0] >= 'a' && text[0] <= 'z') ||
 	                            (text[0] >= 'A' && text[0] <= 'Z'));
@@ -8722,24 +8731,33 @@ expansion_status expander::expand_braces(std::string_view text, expand_context c
 		const std::string_view b_text =
 			expand_to_value(text.substr(first_dots + 2, second_dots - first_dots - 2), value_ctx);
 		int64_t step = 1;
+		size_t step_padding = 0;
+		const bool in_bash = _options.on(zsh_opt::opt::basharrays);
 		if (dot_count == 2) {
 			const std::string_view c_text =
 				expand_to_value(text.substr(second_dots + 2, close_at - second_dots - 2), value_ctx);
 			if (!brace_integer(c_text, step) || step == 0)
 				continue;
+			step_padding = brace_padding(c_text);
 		}
 		if (_fatal_error)
 			return expansion_status::expansion_error;
 
 		int64_t a = 0;
 		int64_t b = 0;
-		const bool letters = dot_count == 1 && single_letter(a_text) && single_letter(b_text) &&
-		                     ((a_text[0] >= 'a') == (b_text[0] >= 'a'));
+		bool letters = in_bash && dot_count == 1 && single_letter(a_text) &&
+		               single_letter(b_text) && ((a_text[0] >= 'a') == (b_text[0] >= 'a'));
 		if (letters) {
 			a = a_text[0];
 			b = b_text[0];
 		} else if (!brace_integer(a_text, a) || !brace_integer(b_text, b)) {
-			continue;
+			if (in_bash || dot_count != 1)
+				continue;
+			a = single_character(a_text);
+			b = single_character(b_text);
+			if (a < 0 || b < 0)
+				continue;
+			letters = true;
 		}
 		const uint64_t stride = step < 0 ? static_cast<uint64_t>(-step) : static_cast<uint64_t>(step);
 		const uint64_t span = a <= b ? static_cast<uint64_t>(b - a) : static_cast<uint64_t>(a - b);
@@ -8751,9 +8769,11 @@ expansion_status expander::expand_braces(std::string_view text, expand_context c
 		}
 		const int width = static_cast<int>(
 			letters                      ? 0
-			: _options.on(zsh_opt::opt::basharrays) || brace_padding(a_text) == 0
-				? std::max(brace_padding(a_text), brace_padding(b_text))
-				: brace_padding(a_text));  // zsh: the first one's, `{01..003}`
+			: in_bash                    ? std::max(brace_padding(a_text), brace_padding(b_text))
+			// zsh: the first of the three that has one, `{01..003}`.
+			: brace_padding(a_text) != 0 ? brace_padding(a_text)
+			: brace_padding(b_text) != 0 ? brace_padding(b_text)
+			                             : step_padding);
 		const int64_t direction = a <= b ? 1 : -1;
 		for (uint64_t i = 0; i < count; ++i) {
 			// A negative step walks the same values backwards: `{1..3..-1}` is
@@ -8763,8 +8783,13 @@ expansion_status expander::expand_braces(std::string_view text, expand_context c
 			char digits[32];
 			int written = 0;
 			if (letters) {
-				digits[0] = static_cast<char>(v);
-				written = 1;
+				// Text the word is read from again, so a byte that means
+				// something there is quoted.
+				const char byte = static_cast<char>(v);
+				if (v < 0x80 && !single_letter({&byte, 1}))
+					digits[written++] = '\\';
+				written += static_cast<int>(
+					unicode::encode_utf8(static_cast<char32_t>(v), digits + written));
 			} else {
 				written = std::snprintf(digits, sizeof(digits), "%0*lld", width,
 				                        static_cast<long long>(v));
