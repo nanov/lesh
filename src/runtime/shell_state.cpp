@@ -907,7 +907,7 @@ void shell_state::define_function(std::string_view name, const syntax::tree& t,
 	}
 	function_definition fresh{syntax::owned_subtree::copy(t, body, lines_over(t.source()))};
 	fresh.sticky = static_cast<uint16_t>(sticky);
-	if (names_own_pid(t.text_of(t[body]))) [[unlikely]]
+	if (names_own_pid(fresh.owner->text())) [[unlikely]]
 		fresh.flags = function_reads_pid;
 	// For `whence -v`. The shell's own text keeps one name for good, so only its
 	// first function interns it. A line typed at a prompt or read from stdin has
@@ -962,7 +962,7 @@ void shell_state::show_module_parameter(std::string_view name, char kind, bool o
 		// The ones defined before the module was loaded.
 		if (on)
 			_functions.for_each([&](std::string_view, function_definition& one) {
-				if (names_own_pid(one.tree->source()))
+				if (names_own_pid(one.owner->text()))
 					one.flags |= function_reads_pid;
 			});
 	}

@@ -1948,3 +1948,51 @@ TEST_F(SubshellLayerEquivalence, EveryStagesStatus) {
 	EXPECT_EQ(run_in(lesh::testing::kPipelineStatusScript, "", "--emulate bash").out,
 	          lesh::testing::kPipelineStatusBash);
 }
+
+// #417: a function that names $sysparams takes a process where it is called,
+// and no other `$( )` pays for it.
+TEST_F(SubshellLayerLane, OnlyABodyThatAsksItsProcessForks) {
+	EXPECT_EQ(layered("pidf() { echo $sysparams[pid]; }\nplain() { echo p; }\n"
+	                  "zmodload zsh/system; late() { echo $sysparams[pid]; }\n"
+	                  "ask='echo $sysparams[pid]'; x=$(plain; plain); y=$(eval 'echo e'; plain)"), 2u);
+	EXPECT_EQ(forked, 0u);
+	EXPECT_EQ(value_of("x"), "p\np");
+	for (const char* call : {"pidf", "late", "eval \"$ask\""}) {
+		EXPECT_EQ(layered("x=$(plain; " + std::string{call} + ")"), 1u) << call;
+		EXPECT_EQ(forked, 1u) << call;
+		EXPECT_NE(value_of("x"), "p\n" + std::to_string(::getpid())) << call;
+	}
+	// Not read once the parameter is gone.
+	EXPECT_EQ(layered("zmodload -u zsh/system; later() { echo $sysparams[pid]; }; x=$(plain; later)"), 1u);
+	EXPECT_EQ(forked, 0u);
+}
+
+TEST_F(SubshellLayerEquivalence, TheProcessABodyAsksFor) {
+	EXPECT_EQ(run("early() { [[ $sysparams[pid] == $$ ]] && echo same || echo other; }; zmodload zsh/system\n"
+	              "late() { early; }; copy() { :; }; functions -c early copy 2>/dev/null\n"
+	              "early; echo $(early) $(echo a; late) $(echo a; copy) $(eval 'early'); (early); (echo b; late)\n"
+	              "echo $(trap '[[ $sysparams[pid] == $$ ]] && echo same || echo other' EXIT; echo t)\n"
+	              "x=$(v=1; early; v=2; echo $v; exit 3); echo $? $x \"[$v]\"\n"
+	              "docs() { cat <<E; }\n$sysparams[pid]\nE\n[[ $(echo d; docs) == *$$* ]] || echo other\n"
+	              "functions[made]='echo $(( sysparams[pid] == $$ ))'; made; echo $(echo c; made)\n")
+	              .out,
+	          "same\nother a other a other other\nother\nb\nother\nt other\n3 other\n2 []\nother\n1\nc 0\n");
+}
+
+// #417: `$(<file)` with a $ZSH_ name in the operand, and the two that differ
+// in a subshell.
+TEST_F(SubshellLayerEquivalence, AZshNameInAReadFilesOperand) {
+	EXPECT_EQ(run("echo dump >d; echo one >1; echo zero >0; ZSH_COMPDUMP=d\n"
+	              "echo \"$(<$ZSH_COMPDUMP)\" \"$(<\"$ZSH_COMPDUMP\")\" \"$(<$ZSH_SUBSHELL)\"\n")
+	              .out,
+	          "dump dump one\n");
+}
+
+TEST_F(SubshellLayerLane, AutoloadRunsInTheLayer) {
+	std::ofstream{scratch.file("auto417")} << "echo loaded $1";
+	EXPECT_EQ(layered("fpath=(" + scratch.dir() + "); x=$(autoload -Uz auto417; auto417 a)"), 1u);
+	EXPECT_EQ(forked, 0u);
+	EXPECT_EQ(value_of("x"), "loaded a");
+	EXPECT_EQ(layered("x=${+functions[auto417]}"), 0u);
+	EXPECT_EQ(value_of("x"), "0");
+}

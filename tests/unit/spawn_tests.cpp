@@ -1435,3 +1435,62 @@ TEST_F(ExecutorSpawnEquivalence, EveryStagesStatus) {
 	EXPECT_EQ(run(lesh::testing::kPipelineStatusScript, "", "--emulate bash").out,
 	          lesh::testing::kPipelineStatusBash);
 }
+
+// #417: `&>` and `&>>`.
+TEST_F(ExecutorSpawnLane, BothOutputsToAFileSpawn) {
+	const std::string out = scratch.file("both");
+	const auto spawned = [&](const std::string& line) {
+		tree_walking_executor ex{pool, state};
+		last_status = ex.run_input(line);
+		return ex.spawned_without_fork();
+	};
+	const int before = lowest_free_fd();
+	EXPECT_EQ(spawned("/bin/sh -c 'echo o; echo e >&2' &>" + out), 1u);
+	EXPECT_EQ(spawned("/bin/sh -c 'echo o; echo e >&2' &>>" + out), 1u);
+	EXPECT_EQ(lowest_free_fd(), before);
+	std::ifstream in{out};
+	EXPECT_EQ((std::string{std::istreambuf_iterator<char>{in}, {}}), "o\ne\no\ne\n");
+	EXPECT_EQ(spawned("set -C; /usr/bin/true &>" + out), 0u);
+	EXPECT_NE(last_status, 0);
+}
+
+TEST_F(ExecutorSpawnEquivalence, BothOutputsToAFile) {
+	EXPECT_EQ(run("t() { /bin/sh -c 'echo o; echo e >&2'; }\n"
+	              "/bin/sh -c 'echo o; echo e >&2' &>f; cat f; /bin/sh -c 'echo o; echo e >&2' &>>f; cat f\n"
+	              "/bin/sh -c 'echo o; echo e >&2' &>a 2>b; cat a; echo -; cat b\n"
+	              "/bin/sh -c 'echo o; echo e >&2' &>a >c; echo -; cat a; echo -; cat c\n"
+	              "/bin/sh -c 'echo o; echo e >&2' &>/dev/null; echo $?; /usr/bin/true &>/nonexistent/x; echo $?\n")
+	              .out.substr(0, 12),
+	          "o\ne\no\ne\no\ne\n");
+}
+
+// #417: a sourced file and a function's file are read whole, whatever they are.
+TEST_F(ExecutorSpawnEquivalence, FilesThatAreSourced) {
+	EXPECT_EQ(run("printf 'echo no newline' >a; . ./a; : >e; . ./e; echo $?\n"
+	              "{ for i in {1..3000}; do echo \"v=$i # padding padding padding\"; done; echo 'echo $v'; } >big; . ./big\n"
+	              "rm -f p; mkfifo p; cat big >p & . ./p; wait; . /dev/fd/3 3<a\n"
+	              "mkdir -p fn; { for i in {1..3000}; do echo \"v=$i\"; done; printf 'echo fn $v $1'; } >fn/long; : >fn/none\n"
+	              "fpath=($PWD/fn); autoload -Uz long none; long x; none; echo $?\n")
+	              .out,
+	          "no newline\n0\n3000\n3000\nno newline\nfn 3000 x\n0\n");
+}
+
+// #417: one function's text from `$functions`, without the others'.
+TEST_F(ExecutorSpawnEquivalence, OneFunctionsText) {
+	EXPECT_EQ(run("a() { echo A; }; b() { echo B; }; echo ${+functions[a]}${+functions[c]}\n"
+	              "echo ${functions[a]/A/${functions[b]}}; [[ $functions[a] == $functions[b] ]] || echo differ\n"
+	              "functions[a]+='; echo more'; a; functions[n]+='echo new'; n; unset 'functions[b]'; echo ${+functions[b]}\n"
+	              "autoload -Uz stub; echo $functions[stub]; all=(\"${(@)functions}\"); echo ${all[(Ie)$functions[a]]:+in}\n")
+	              .out,
+	          "10\n\techo \techo B\ndiffer\nA\nmore\nnew\n0\nbuiltin autoload -XU\nin\n");
+}
+
+// $langinfo's locale is kept between questions, and made again for a script
+// that runs in this process with another environment (#417).
+TEST_F(ExecutorSpawnEquivalence, LanginfoFollowsTheEnvironment) {
+	EXPECT_EQ(run("echo 'zmodload zsh/langinfo; echo $langinfo[CODESET] $langinfo[DAY_1] $langinfo[DAY_1]' >day; chmod +x day\n"
+	              ". ./day; LC_TIME=de_DE.UTF-8 ./day; LC_ALL=C ./day; (LANG=fr_FR.UTF-8 ./day); ./day\n",
+	              "unset LC_ALL LC_TIME LC_CTYPE; export LANG=en_US.UTF-8;")
+	              .out,
+	          "UTF-8 Sunday Sunday\nUTF-8 Sonntag Sonntag\nUS-ASCII Sunday Sunday\nUTF-8 dimanche dimanche\nUTF-8 Sunday Sunday\n");
+}

@@ -84,6 +84,16 @@ namespace {
 // Set through `typeahead_scope`, never directly.
 const char* g_typeahead = nullptr;
 
+// And `$LESH_SPAWN`, through `spawn_scope` (#417).
+const char* g_spawn = nullptr;
+
+struct spawn_scope {
+	explicit spawn_scope(const char* value) noexcept { g_spawn = value; }
+	~spawn_scope() { g_spawn = nullptr; }
+	spawn_scope(const spawn_scope&) = delete;
+	spawn_scope& operator=(const spawn_scope&) = delete;
+};
+
 struct typeahead_scope {
 	explicit typeahead_scope(const char* value) noexcept { g_typeahead = value; }
 	~typeahead_scope() { g_typeahead = nullptr; }
@@ -327,6 +337,10 @@ public:
 				::setenv("LESH_TYPEAHEAD", g_typeahead, 1);
 			else
 				::unsetenv("LESH_TYPEAHEAD");
+			if (g_spawn != nullptr)
+				::setenv("LESH_SPAWN", g_spawn, 1);
+			else
+				::unsetenv("LESH_SPAWN");
 			// AND `$PWD`, so the shell's LOGICAL working directory is its physical
 			// one. `shell_state::logical_working_directory` prefers an inherited
 			// `$PWD` whenever it still names the current directory, and whatever
@@ -11487,4 +11501,78 @@ TEST(UiPty, WhatFollowsALineStartsBelowAllOfItAndNothingElseOfItsFrameStays) {
 	     at = wire.find("\r\n\x1b]133;C;\a", at + 1))
 		++starts;
 	EXPECT_EQ(starts, shell.count_of("\x1b]133;C;\a")) << shell.seen();
+}
+
+// #417: a startup file's and a hook's command is spawned with the terminal, and
+// must not be told from one that is forked: it has the terminal before it looks,
+// its signals are at their defaults, and the shell has the terminal after it.
+TEST(UiPtyExecution, ARcFilesAndAHooksCommandHaveTheTerminalInBothLanes) {
+	const std::string rc = std::string{kRc} + owns_terminal_probe("rc") + "\n" +
+		owns_terminal_probe("null") + " 2>/dev/null\n"
+		"/usr/bin/perl -e '$SIG{TTOU} eq \"IGNORE\" || $SIG{TSTP} eq \"IGNORE\" || $SIG{TTIN} eq \"IGNORE\" "
+		"or print \"sig\", 1 + 1, \"=default\\n\"'\n"
+		"/bin/sh -c 'exit 7'; echo status-$?\n"
+		"nosuch417; echo missing-$?\n"
+		"/bin/sh -c 'kill -TERM $$'; echo killed-$?\n"
+		"/bin/sh -c 'read x; echo got-$x-$((1 + 1))' <<< here\n"
+		"echo 'echo inplace-$((1 + 1))' >\"$HOME/s\"; chmod +x \"$HOME/s\"; \"$HOME/s\"\n"
+		"mkfifo \"$HOME/p\"; (echo through >\"$HOME/p\" &); /bin/cat <\"$HOME/p\"\n"
+		"precmd() { " + owns_terminal_probe("hook") + "; }\n";
+	for (const char* lane : {static_cast<const char*>(nullptr), "fork"}) {
+		const spawn_scope spawn{lane};
+		for (const char* execution : kExecutionModes) {
+			const std::string where = std::string{lane == nullptr ? "spawn " : "fork "} + mode_name(execution);
+			const scratch_home home{rc};
+			shell_on_a_pty shell{home, "xterm-256color", execution};
+			ASSERT_TRUE(shell.alive()) << where;
+			ASSERT_TRUE(shell.wait_for(kPrompt)) << where << ": saw: " << shell.seen();
+			for (const char* expected : {"rc2=owns", "null2=owns", "sig2=default", "status-7", "missing-127",
+			                             "killed-143", "got-here-2", "inplace-2", "through", "hook2=owns"})
+				EXPECT_NE(shell.seen().find(expected), std::string::npos)
+					<< where << " " << expected << ": saw: " << shell.seen();
+			shell.type("/bin/sh -c 'read x; echo typed-$x-$((1 + 1))'\r");
+			shell.type("word\r");
+			EXPECT_TRUE(shell.wait_for("typed-word-2")) << where << ": saw: " << shell.seen();
+			EXPECT_TRUE(shell.wait_for("hook2=owns", 2)) << where << ": saw: " << shell.seen();
+		}
+	}
+}
+
+// The command reads the keyboard and takes a Ctrl-C itself; the file goes on as
+// it does after a forked one.
+TEST(UiPtyExecution, ARcFilesCommandReadsTheKeyboardAndTakesControlC) {
+	const std::string rc = std::string{kRc} +
+		"/bin/sh -c 'echo ask-$((1 + 1)); read x; echo answer-$x-$((1 + 1))'\n"
+		"/bin/sh -c 'trap \"echo took-\\$((1 + 1)); exit 4\" INT; echo up-$((1 + 1)); while :; do sleep 0.05; done'\n"
+		"echo after-$?\n";
+	for (const char* lane : {static_cast<const char*>(nullptr), "fork"}) {
+		const spawn_scope spawn{lane};
+		for (const char* execution : kExecutionModes) {
+			const std::string where = std::string{lane == nullptr ? "spawn " : "fork "} + mode_name(execution);
+			const scratch_home home{rc};
+			shell_on_a_pty shell{home, "xterm-256color", execution};
+			ASSERT_TRUE(shell.wait_for("ask-2")) << where << ": saw: " << shell.seen();
+			shell.type("me\r");
+			ASSERT_TRUE(shell.wait_for("answer-me-2")) << where << ": saw: " << shell.seen();
+			ASSERT_TRUE(shell.wait_for("up-2")) << where << ": saw: " << shell.seen();
+			shell.type("\x03");
+			EXPECT_TRUE(shell.wait_for("took-2")) << where << ": saw: " << shell.seen();
+			EXPECT_TRUE(shell.wait_for("after-4")) << where << ": saw: " << shell.seen();
+			ASSERT_TRUE(shell.wait_for(kPrompt)) << where << ": saw: " << shell.seen();
+		}
+	}
+}
+
+// Asking bindkey inside a `$( )` runs in the layer; binding there still leaves
+// the shell's keymaps alone.
+TEST(UiPty, BindkeyInACommandSubstitution) {
+	const scratch_home home{std::string{kRc} +
+		"echo \"one:$(bindkey -M main '^I')\"; echo \"two:$(bindkey '^I')\"\n"
+		"x=$(bindkey '^I' undo; bindkey '^I'); echo \"three:$x\"; echo \"four:$(bindkey '^I')\"\n"
+		"y=$(bindkey -lL main; bindkey -l | wc -l); echo \"five:${y%%$'\\n'*}\"; echo six:$(bindkey -M nope '^I' 2>&1)$?\n"};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.wait_for(kPrompt)) << shell.seen();
+	for (const char* expected : {"one:\"^I\" expand-or-complete", "two:\"^I\" expand-or-complete", "three:\"^I\" undo",
+	                             "four:\"^I\" expand-or-complete", "five:bindkey -A emacs main", "no such keymap"})
+		EXPECT_NE(shell.seen().find(expected), std::string::npos) << expected << ": saw: " << shell.seen();
 }

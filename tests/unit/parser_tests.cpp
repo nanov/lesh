@@ -1,4 +1,5 @@
 #include "syntax/parser.h"
+#include "syntax/deparse.h"
 #include "syntax/owned_subtree.h"
 #include "syntax/source_map.h"
 
@@ -1843,6 +1844,53 @@ TEST_F(ParserTest, ACopiedFunctionBodyMayBeAsDeepAsTheTreeIs) {
 	// Every node but the program and the definition itself came across.
 	EXPECT_EQ(copy->tree().node_count(), t.node_count() - 2);
 	copy->release();
+}
+
+TEST_F(ParserTest, ACopiedSubtreeIsTheSubtree) {
+	// #417: a subtree that is one run of nodes is copied in that order, any other
+	// by a walk. Every node of these is copied, and says what it said.
+	fake_aliases aliases;
+	aliases.define("al", "echo from alias;");
+	const char* const sources[] = {
+		"f() { a; g() { b && c || d; }; for i in 1 2; do e $i; done; h; }",
+		"f() { if a; then b; elif c; then d; else e; fi; while x; do y; done; until z; do :; done; }",
+		"f() { case $1 in a|b) c;; (d) e;& *) ;; esac >out 2>&1; [[ -n $x && $y == z* ]]; (( i++ )); }",
+		"f() { cat <<A <<-B; al x; ( s ) & { t; } | u; ! w; time q; }\none $v\nA\n\ttwo\n\tB\n",
+		"f() { cat <<A; }\nbody\nA\ng() { x=1 y=(1 2) cmd >a <b; } 2>e; function h { k; }",
+		"f() { for ((i=0;i<3;i++)); do j; done; { k; } 3>&1; }; f a b",
+	};
+	for (const char* const src : sources) {
+		const tree t = parse(pool, src, &aliases);
+		ASSERT_FALSE(t.has_errors()) << src;
+		const source_map lines{t.source()};
+		std::vector<node_index> pending{t.root()};
+		while (!pending.empty()) {
+			const node_index at = pending.back();
+			pending.pop_back();
+			for (uint32_t i = 0; i < t[at].children_count; ++i)
+				pending.push_back(t.child_of(t[at], i));
+			owned_subtree* const copy = owned_subtree::copy(t, at, lines);
+			const tree& c = copy->tree();
+			std::vector<std::pair<node_index, node_index>> pairs{{at, copy->root()}};
+			while (!pairs.empty()) {
+				const auto [was, is] = pairs.back();
+				pairs.pop_back();
+				ASSERT_EQ(t[was].kind, c[is].kind) << src;
+				EXPECT_EQ(t[was].flags, c[is].flags) << src;
+				EXPECT_EQ(t.text_of_token(t.token_at(t[was].first_token)),
+				          c.text_of_token(c.token_at(c[is].first_token))) << src;
+				EXPECT_EQ(t.text_of_token(t.token_at(t[was].last_token)),
+				          c.text_of_token(c.token_at(c[is].last_token))) << src;
+				if (t[was].kind == node_kind::here_doc) {
+					EXPECT_EQ(t.here_doc_text(t[was].aux), c.here_doc_text(c[is].aux)) << src;
+				}
+				ASSERT_EQ(t[was].children_count, c[is].children_count) << src;
+				for (uint32_t i = 0; i < t[was].children_count; ++i)
+					pairs.emplace_back(t.child_of(t[was], i), c.child_of(c[is], i));
+			}
+			copy->release();
+		}
+	}
 }
 
 TEST_F(ParserTest, AnAliasHeavyCompoundCommandParsesInLinearTime) {
