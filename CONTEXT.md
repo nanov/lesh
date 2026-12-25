@@ -1177,7 +1177,9 @@ a shell that was waiting for them, however late it reads them. Keys behind an
 accepted line's Enter go to the command (#264). While the editor reads, VSUSP and
 VQUIT are off, so Ctrl-Z and Ctrl-\ are keys that lose no input (#483), and a
 Ctrl-Z behind an Enter stops the first job of that line, before it has read
-anything; the other keys stay for the next prompt. Ctrl-C keeps its signal and
+anything; the other keys stay for the next prompt. Once the line runs the driver
+makes signals again: a Ctrl-Z or Ctrl-\ that comes when no job has the terminal
+goes to the line's next job, and is forgotten when there is none. Ctrl-C keeps its signal and
 the driver's flush: what was typed before it is cancelled, and what is typed
 behind it is kept. That includes an Enter the shell had not read yet, whose
 command never runs, with `$?` 130. `NOFLSH` would keep those bytes but not where

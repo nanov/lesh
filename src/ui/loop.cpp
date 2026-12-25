@@ -3579,7 +3579,7 @@ event_loop::replaced_frame event_loop::frame_top_above_cursor() {
 // Quiesce
 // ---------------------------------------------------------------------------
 
-void event_loop::quiesce() {
+void event_loop::quiesce(bool runs) {
 	if (!_quiesced) {
 		// THE EMITTERS DIE AT ACCEPT - "cancel, park", in the owner's words, and
 		// not kill. Every flag is raised first, so a walk in progress abandons at
@@ -3627,6 +3627,9 @@ void event_loop::quiesce() {
 				runtime::look_for_stop_key();
 			if (_keys_owed && _per_byte_reads)
 				note_stop_among(_typeahead, 0);
+			// Before the driver makes signals again.
+			if (runs)
+				runtime::open_line_for_keys();
 			_terminal.leave_raw();
 		}
 		_keys_owed = false;
@@ -3653,6 +3656,7 @@ void event_loop::resume_after_execution() {
 		_terminal.reclaim();
 		want_event_modes();
 		_terminal.enter_raw();
+		runtime::end_line_for_keys();
 	}
 	// Unless the line read some of what was before it: where it stood is gone.
 	if (_stop_behind != 0
@@ -3804,7 +3808,7 @@ std::optional<std::int32_t> event_loop::accept_current_line() {
 	// have to be parked and the terminal handed back BEFORE the call is made.
 	// #201 shortened the distance between the park and the fork from a channel to
 	// a stack frame; it did not change what has to be true at it.
-	quiesce();
+	quiesce(std::string_view{_accepted}.find_first_not_of(" \t\n") != std::string_view::npos);
 	assert_quiesced();
 
 	std::optional<std::int32_t> status;
@@ -4151,7 +4155,7 @@ void event_loop::finish_cancelled_line() {
 	settle_save_under();
 	if (_shell == nullptr)
 		return;
-	quiesce();
+	quiesce(false);
 	assert_quiesced();
 	// THE STATUS IS KEPT, as it was when this went through the `execute` slot and
 	// `wait_on_shell` recorded every `execute_done` it matched: a cancel reports

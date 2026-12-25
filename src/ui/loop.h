@@ -831,7 +831,8 @@ public:
 	// nested case - `vared` running the editor from inside a command - is phase 2's
 	// nested await and not a second park. So a second call is a no-op and one
 	// resume is owed, which `resume_after_execution` asserts.
-	void quiesce();
+	// `runs`: a line that runs something, whose job a Ctrl-Z is for.
+	void quiesce(bool runs = true);
 
 	// The other end, and the SECOND phase writer: `executing` becomes `boundary`
 	// the moment `execute` has returned - the history append already happened

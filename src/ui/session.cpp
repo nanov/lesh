@@ -1859,6 +1859,7 @@ std::int32_t session::execute(std::string_view line) {
 		_executor.begin_line();
 		const int status = _executor.run_input(line);
 		const auto elapsed = tl::steady_clock::now() - began;
+		runtime::close_line_for_keys();
 
 		_last_duration_ms = static_cast<std::uint64_t>(
 			std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count());

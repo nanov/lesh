@@ -7600,7 +7600,7 @@ void tree_walking_executor::reset_job_control_signals(int tty_fd) noexcept {
 	dfl.sa_flags = 0;
 	for (const int signo : {SIGTTOU, SIGTTIN, SIGTSTP})
 		(void)sigaction(signo, &dfl, nullptr);
-	relay_ends_in_child(/*ignore_stops=*/false);
+	relay_ends_in_child(/*goes_on=*/false);
 }
 
 void tree_walking_executor::reclaim_terminal() noexcept {
