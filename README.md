@@ -50,6 +50,10 @@ widget names, and maps each widget to a lesh action when the binding is made.
 function. A zsh widget lesh has no action for is refused with a message, and the
 key keeps its binding. `bind` accepts the same widget names.
 
+`zle -N self-insert func`, or any other name of zsh's own, gives `func` that
+widget's keys, and `zle .self-insert` in it is still the editor's own code. Under
+an operator (`d`, `y`, `c`) the motion stays the editor's.
+
 A widget calls another one with `zle name`, on the same line. The widgets zsh
 runs by name run in lesh too: `zle-line-init`, `zle-line-finish`,
 `zle-line-pre-redraw`, `zle-keymap-select` and `zle-history-line-set`. vi-mode,

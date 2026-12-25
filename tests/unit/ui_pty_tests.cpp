@@ -9182,6 +9182,152 @@ TEST(UiPtyExecution, VaredEditsAVariableInBothModes) {
 	}
 }
 
+// A function under the name of a widget of zsh's is what that widget's keys run,
+// and `.name` in it stays the editor's own (#488).
+TEST(UiPtyExecution, AWidgetRedefinedByNameRunsFromItsKeysInBothModes) {
+	const std::string rc = std::string{kRc} + kLogTo +
+	                       "self-insert() { zle .self-insert; (( c++ )); lg \"si $KEYS $WIDGET ${NUMERIC-none} $LASTWIDGET\"; }; zle -N self-insert\n"
+	                       "fc() { zle .forward-char; lg \"fc $CURSOR\"; }; zle -N forward-char fc\n"
+	                       "bp() { local t; zle .bracketed-paste t; LBUFFER+=\"<$t>\"; lg \"paste $LBUFFER\"; }; zle -N bracketed-paste bp\n"
+	                       "gone() { :; }; zle -N backward-char gone; unfunction gone\n"
+	                       "lone() { lg \"c=$c b=$BUFFER l=$LASTWIDGET\"; }; zle -N lone; bindkey '^T' lone\n";
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{rc};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": saw: " << shell.seen();
+		// All in one read, and in order.
+		shell.type("abc\x01\x06\x05\x1b\x33z\x1b[200~p q\x1b[201~\x14");
+		EXPECT_TRUE(in_order(log_until(shell, home, "c=4"),
+		                     {"si a self-insert none", "si b self-insert none self-insert\n",
+		                      "si c self-insert none self-insert\n", "fc 1\n",
+		                      "si z self-insert 3 digit-argument\n", "paste abczzz<p q>\n",
+		                      "c=4 b=abczzz<p q> l=bracketed-paste\n"}))
+			<< mode_name(execution);
+		shell.type("\x02");
+		EXPECT_TRUE(shell.wait_for_uncoloured("No such shell function `gone'")) << mode_name(execution) << ": saw: " << shell.seen();
+	}
+}
+
+// `zle .vi-delete` in the function reads the motion, as oh-my-zsh's vi-mode
+// counts on: $CUTBUFFER is there behind it.
+TEST(UiPtyExecution, ARedefinedViOperatorReadsItsMotionInTheFunctionInBothModes) {
+	const std::string rc = std::string{kRc} + kLogTo +
+	                       "bindkey -v; KEYTIMEOUT=1\n"
+	                       "copy() { zle .$WIDGET; lg \"$WIDGET $? <$CUTBUFFER>\"; }\n"
+	                       "zle -N vi-yank copy; zle -N vi-delete copy; zle -N vi-put-after put\n"
+	                       "put() { CUTBUFFER=XY; zle .vi-put-after; }\n"
+	                       "ask() { lg \"line <$BUFFER> $CURSOR $KEYMAP\"; }; zle -N ask; bindkey -M vicmd Q ask\n";
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{rc};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("aa bb cc dd");
+		ASSERT_TRUE(shell.wait_for_uncoloured("aa bb cc dd")) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("\x1b");
+		::usleep(300'000);
+		shell.type("0y");
+		::usleep(100'000);
+		shell.type("wdw.Q");
+		EXPECT_TRUE(in_order(log_until(shell, home, "line"),
+		                     {"vi-yank 0 <aa >\n", "vi-delete 0 <aa >\n", "vi-delete 0 <bb >\n",
+		                      "line <cc dd> 0 vicmd\n"}))
+			<< mode_name(execution);
+		shell.type("d\x1b");
+		EXPECT_TRUE(in_order(log_until(shell, home, "vi-delete 1"), {"vi-delete 1 "})) << mode_name(execution);
+		shell.type("pQ");
+		EXPECT_TRUE(in_order(log_until(shell, home, "XY"), {"line <cXYc dd> 2 vicmd\n"})) << mode_name(execution);
+		// Ctrl-C while it reads gives the line up.
+		shell.type("d");
+		::usleep(100'000);
+		shell.type("\x03");
+		::usleep(300'000);
+		shell.type("lg back-$((1 + 2))\r");
+		EXPECT_NE(log_until(shell, home, "back-3").find("back-3"), std::string::npos) << mode_name(execution) << ": saw: " << shell.seen();
+	}
+}
+
+TEST(UiPtyExecution, ExitInAHookOrAWidgetIsTheSessionsStatusInBothModes) {
+	for (const char* what : {"zle-line-init() { exit 3; }; zle -N zle-line-init\n",
+	                         "w() { exit 3; }; zle -N w; bindkey q w\n",
+	                         "self-insert() { exit 3; }; zle -N self-insert\n"}) {
+		for (const char* execution : kExecutionModes) {
+			const scratch_home home{std::string{kRc} + what};
+			shell_on_a_pty shell{home, "xterm-256color", execution};
+			ASSERT_TRUE(shell.alive()) << mode_name(execution);
+			shell.type("q");
+			const std::optional<int> status = shell.reap();
+			ASSERT_TRUE(status.has_value()) << mode_name(execution) << what << ": saw: " << shell.seen();
+			EXPECT_TRUE(WIFEXITED(*status) && WEXITSTATUS(*status) == 3) << mode_name(execution) << what;
+		}
+	}
+}
+
+// Counts, $LASTWIDGET behind a key of the editor's, $KEYS for Enter, and a hook
+// that reads its standard input: the typed keys are not there.
+TEST(UiPtyExecution, AHookSeesTheKeysCountsAndNoTerminalAsInZshInBothModes) {
+	const std::string rc = std::string{kRc} + kLogTo +
+	                       "w() { lg \"n=${NUMERIC-none} l=$LASTWIDGET\"; }; zle -N w; bindkey '^T' w\n"
+	                       "two() { zle backward-char -n 2; lg \"at $CURSOR\"; }; zle -N two; bindkey '^O' two\n"
+	                       "zle-line-init() { local x=none; /bin/cat; read -r x; lg \"init $? <$x>\"; [[ -t 0 ]] || lg notty; }; zle -N zle-line-init\n"
+	                       "zle-line-finish() { lg \"finish ${(V)KEYS} $LASTWIDGET\"; }; zle -N zle-line-finish\n";
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{rc};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": saw: " << shell.seen();
+		(void)log_until(shell, home, "notty");
+		shell.type("true abc\x0f\x05\x14\x1b\x33\x14\r");
+		EXPECT_TRUE(in_order(log_until(shell, home, "finish"),
+		                     {"init 1 <>\nnotty\n", "at 6\n", "n=none l=end-of-line\n", "n=3 l=digit-argument\n",
+		                      "finish ^M accept-line\n"}))
+			<< mode_name(execution);
+		// A command still has the terminal.
+		shell.type("read -r y; lg \"got $y\"\r");
+		::usleep(200'000);
+		shell.type("typed\r");
+		EXPECT_NE(log_until(shell, home, "got typed").find("got typed"), std::string::npos) << mode_name(execution) << ": saw: " << shell.seen();
+	}
+}
+
+// `vared` is a line of its own to the hooks and to the keys' functions.
+TEST(UiPtyExecution, VaredRunsTheHooksAndTheWidgetsInBothModes) {
+	const std::string rc = std::string{kRc} + kLogTo +
+	                       "zle-line-init() { [[ -n $BUFFER ]] && { lg \"init <$BUFFER>\"; BUFFER+=1; CURSOR=$#BUFFER; }; }; zle -N zle-line-init\n"
+	                       "zle-line-finish() { lg \"finish <$BUFFER>\"; }; zle -N zle-line-finish\n"
+	                       "self-insert() { zle .self-insert; [[ $KEYS == z ]] && LBUFFER+=$(/bin/echo Z); }; zle -N self-insert\n"
+	                       "slow() { lg slow; /bin/sleep 5; lg NOT; }; zle -N slow; bindkey '^T' slow\n"
+	                       "bye() { exit 7; }; zle -N bye; bindkey '^O' bye\n";
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{rc};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("v=a; vared -p 'edit> ' v; lg \"v=$v\"\r");
+		ASSERT_TRUE(shell.wait_for_uncoloured("edit> a1")) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("bz\r");
+		EXPECT_TRUE(in_order(log_until(shell, home, "v=a1"), {"init <a>\n", "finish <a1bzZ>\n", "v=a1bzZ\n"}))
+			<< mode_name(execution);
+		// Ctrl-C in a function there ends the command as well.
+		shell.type("vared -p 'stop> ' v; lg NOT\r");
+		ASSERT_TRUE(shell.wait_for_uncoloured("stop> a1")) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("\x14");
+		(void)log_until(shell, home, "slow");
+		::usleep(300'000);
+		shell.type("\x03");
+		::usleep(300'000);
+		shell.type("lg ok-$((1 + 2))\r");
+		EXPECT_EQ(log_until(shell, home, "ok-3\n").find("NOT\n"), std::string::npos) << mode_name(execution);
+		shell.type("vared -p 'exit> ' v\r");
+		ASSERT_TRUE(shell.wait_for_uncoloured("exit> a1")) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("\x0f");
+		const std::optional<int> status = shell.reap();
+		ASSERT_TRUE(status.has_value()) << mode_name(execution) << ": saw: " << shell.seen();
+		EXPECT_TRUE(WIFEXITED(*status) && WEXITSTATUS(*status) == 7) << mode_name(execution);
+	}
+}
+
 // A descriptor closed behind the editor's back costs one call, not a spin.
 TEST(UiPtyExecution, AClosedDescriptorOfZleDashFIsCalledOnceInBothModes) {
 	const std::string rc = std::string{kRc} + "N=0; cb() { (( ++N )); echo \"call-$N-$2\"; }\n";

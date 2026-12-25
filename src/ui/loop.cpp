@@ -735,6 +735,13 @@ event_loop::event_loop(loop_fds fds, loop_options options)
 }
 
 event_loop::~event_loop() {
+	if (_null_input >= 0)
+		(void)::close(_null_input);
+	if (_own_input >= 0) {
+		// The terminal's own destructor still has modes to put back.
+		_terminal.go_through(STDIN_FILENO);
+		(void)::close(_own_input);
+	}
 	// ONE THING TO DO, AND IT IS NOT OPTIONAL. v1 has no cancellation by
 	// destruction: `~scheduler` unmaps a parked fiber's stack WITHOUT unwinding
 	// it, so anything that stack owned is lost - and the one thing a reactor's
@@ -1316,12 +1323,14 @@ turn_result event_loop::turn(int timeout_ms) {
 	}
 	_needs_render = false;
 	// A NEW LINE'S `zle-line-init` (#488): after its first frame, before a key.
-	if (_init_hook_owed && _phase == phase::editing) [[unlikely]] {
+	if (_init_hook_owed && (_phase == phase::editing || (_editing_value && _picking))) [[unlikely]] {
 		_init_hook_owed = false;
 		if (has_line_hook(hook_line_init)) {
 			tl::vector<leshper::event> typed;
 			typed.swap(_events);
 			(void)run_line_hook(hook_line_init, {}, false);
+			// A line that starts with text is drawn anew before a key.
+			_redraw_hook_owed = has_line_hook(hook_line_pre_redraw) && !_state.buffer.text().empty();
 			_events.insert(_events.end(), std::make_move_iterator(typed.begin()),
 			               std::make_move_iterator(typed.end()));
 			timeout_ms = 0;
@@ -1595,7 +1604,9 @@ turn_result event_loop::turn(int timeout_ms) {
 	// the outer walk - the line that ran `zi` was accepted by an event of it -
 	// and swapping `_carried_events` here would free what that walk is reading.
 	tl::vector<leshper::event>& carried = _walk_depth == 0 ? _carried_events : _nested_events;
-	LESH_ASSERT(_walk_depth < 2 && "a pick nested inside a pick");
+	// A function that runs inside a nested read turns the loop too, and with
+	// nothing to walk: what is typed waits.
+	LESH_ASSERT((_walk_depth < 2 || _events.empty()) && "a pick nested inside a pick");
 	// BY INDEX, AND THE SIZE RE-READ EVERY STEP: a pick or a bound function
 	// handled by the outer walk takes the events after it away (`take_walk_tail`),
 	// which shortens `carried` under this loop without reallocating it.
@@ -1620,8 +1631,7 @@ turn_result event_loop::turn(int timeout_ms) {
 					carried.resize(at);
 					break;
 				}
-				if (outer)
-					_walk_at = at;
+				(outer ? _walk_at : _nested_at) = at;
 				handle(carried[at], result);
 				if (_exiting)
 					break;
@@ -1631,12 +1641,18 @@ turn_result event_loop::turn(int timeout_ms) {
 			if (_exiting)
 				break;
 		}
-		if (sliced || _exiting)
+		if (sliced || _exiting) {
+			// `exit` in a function while `vared` reads: its wait is over as well,
+			// and the next turn runs it.
+			if (_exiting && _picking && _await_count != 0) [[unlikely]]
+				service_awaits();
 			break;
+		}
 		sliced = true;
 		// `zle-line-pre-redraw` (#488), before the slices, so that the colours are
 		// worked out once and for the line it leaves.
-		if (_redraw_hook_owed) [[unlikely]]
+		// Not in the turns of a function that runs: it is owed until that is over.
+		if (_redraw_hook_owed && may_run_in_place()) [[unlikely]]
 			run_redraw_hook();
 		// THE PICK'S WAIT IS ANSWERED BY AN EVENT, not by a descriptor: the key
 		// that closed the picker was walked just now. Asked here, so the fiber
@@ -2469,7 +2485,9 @@ void event_loop::carry_out(const leshper::effects& produced) {
 				// A PICK'S ENTER (#251) accepts the pick, not a line: the line is
 				// the one running. The same for the three below.
 				if (_picking) {
-					if (_editing_value)
+					if (_editing_value && *_line_hooks != 0 && !run_finish_hooks()) [[unlikely]]
+						_pick_interrupted = true;
+					else if (_editing_value)
 						_value_end = value_end::accepted;
 					break;
 				}
@@ -2478,7 +2496,7 @@ void event_loop::carry_out(const leshper::effects& produced) {
 
 			case effect_index<leshper::line_cancelled>:
 				if (_picking) {
-					if (_editing_value)
+					if (_editing_value || _reading_command)
 						_pick_interrupted = true;
 					break;
 				}
@@ -2540,11 +2558,18 @@ void event_loop::carry_out(const leshper::effects& produced) {
 				                  std::make_move_iterator(again.end()));
 				break;
 			}
-			case effect_index<leshper::run_shell_function>:
-				if (_picking)
-					break;
-				run_bound_function(*std::get_if<leshper::run_shell_function>(&one));
+			case effect_index<leshper::run_shell_function>: {
+				const auto& request = *std::get_if<leshper::run_shell_function>(&one);
+				const bool widget = request.name == kWidgetCall;
+				if (widget && (_editor_console.call.in_place || _editing_value)) {
+					if (may_run_in_place())
+						run_in_place(in_place::key);
+				} else if (!_picking) {
+					run_bound_function(request);
+				}
+				_registry->pasted.clear();
 				break;
+			}
 
 			case effect_index<leshper::recursive_edit_request>:
 				// F-18's recovery shape. Nothing in v1 nests reads, and inventing
@@ -4353,7 +4378,6 @@ void event_loop::run_bound_function(const leshper::run_shell_function& request) 
 		_function_text.assign(_state.buffer.text());
 		left.cursor = _state.cursor.byte_offset();
 	}
-	note_last_widget();
 	if (left.written || !left.then.empty()) {
 		leshper::set_buffer answer{_state.gen, _function_text, left.cursor};
 		_function_text.clear();
@@ -4424,6 +4448,19 @@ void event_loop::take_walk_tail(tl::vector<leshper::event>& into) {
 	// ERASED FROM THE END, so nothing before it moves: the walk is still
 	// holding a reference to the event at `_walk_at`.
 	_carried_events.erase(from, _carried_events.end());
+}
+
+void event_loop::take_this_walks_tail(tl::vector<leshper::event>& into) {
+	if (_walk_depth < 2) {
+		take_walk_tail(into);
+		return;
+	}
+	if (_nested_at + 1 >= _nested_events.size())
+		return;
+	const auto from = _nested_events.begin() + static_cast<std::ptrdiff_t>(_nested_at + 1);
+	into.insert(into.end(), std::make_move_iterator(from),
+	            std::make_move_iterator(_nested_events.end()));
+	_nested_events.erase(from, _nested_events.end());
 }
 
 void event_loop::erase_frame() {
@@ -4534,7 +4571,8 @@ event_loop::pick_end event_loop::pick(std::uint32_t source, std::string_view que
 
 bool event_loop::may_read_nested() const noexcept {
 	return _options.manage_terminal && _fds.input >= 0 && _fds.output >= 0 && !_picking
-	       && _registry != nullptr && ::getpid() == g_main_pid && _phase == phase::executing;
+	       && !_in_read.running && _registry != nullptr && ::getpid() == g_main_pid
+	       && _phase == phase::executing;
 }
 
 void event_loop::open_nested_read() {
@@ -4548,7 +4586,9 @@ void event_loop::open_nested_read() {
 void event_loop::turn_nested() {
 	_picking = true;
 	_pick_interrupted = false;
-	_have_previous = false;
+	// The rest of a command is typed under the line that is there.
+	if (!_reading_command)
+		_have_previous = false;
 	render();
 
 	const auto over = [this] {
@@ -4557,26 +4597,53 @@ void event_loop::turn_nested() {
 	struct pick_frame {
 		event_loop* loop;
 	} frame{this};
-	awaiter waiting{[](void* self, std::intptr_t& answer) noexcept {
-		                event_loop& me = *static_cast<pick_frame*>(self)->loop;
-		                answer = 0;
-		                return me.nested_read_over() || me._pick_interrupted
-		                       || me._exiting || me._poll_failed;
-	                },
-	                &frame,
-	                {-1, -1},
-	                {}};
-	(void)_sched.block_or_park(
-		waiting.slot,
-		// INLINE: this frame turns the loop itself, as `run_the_line` does
-		// for the fiber.
-		[&] {
-			while (!over())
-				(void)turn();
-			return 0;
-		},
-		[&] { enlist(waiting); });
+	for (;;) {
+		awaiter waiting{[](void* self, std::intptr_t& answer) noexcept {
+			                event_loop& me = *static_cast<pick_frame*>(self)->loop;
+			                answer = 0;
+			                return me.nested_read_over() || me._pick_interrupted
+			                       || me._exiting || me._poll_failed || me._in_read.wanted;
+		                },
+		                &frame,
+		                {-1, -1},
+		                {}};
+		(void)_sched.block_or_park(
+			waiting.slot,
+			// INLINE: this frame turns the loop itself, as `run_the_line` does
+			// for the fiber.
+			[&] {
+				while (!over())
+					(void)turn();
+				return 0;
+			},
+			[&] { enlist(waiting); });
+		if (!_in_read.wanted)
+			break;
+		_in_read.wanted = false;
+		_in_read.status = _shell->run_function(_in_read.name);
+		_in_read.done = true;
+	}
 	_picking = false;
+}
+
+std::int32_t event_loop::run_in_read(std::string_view function) {
+	const shell_executing_flag::scope executing{*_executing};
+	_in_read.name.assign(function);
+	_in_read.running = true;
+	// The turns below are a command's: they read no key.
+	_picking = false;
+	if (_options.execution == execution_mode::inline_) {
+		_in_read.status = _shell->run_function(_in_read.name);
+	} else {
+		_in_read.done = false;
+		_in_read.wanted = true;
+		service_awaits();
+		while (!_in_read.done)
+			(void)turn();
+	}
+	_picking = true;
+	_in_read.running = false;
+	return _in_read.status;
 }
 
 void event_loop::close_nested_read() {
@@ -4637,6 +4704,8 @@ void event_loop::execution_body(fiber::scheduler& on, void* userdata) {
 }
 
 std::int32_t event_loop::run_the_line(std::string_view line, bool as_function) {
+	if (_picking)
+		return run_in_read(line);
 	if (_options.execution == execution_mode::inline_) {
 		// THE DIRECT CALL, KEPT FIRST-CLASS. `execute` runs on this stack,
 		// `scheduler::current()` is null throughout, and every `wait_child` under

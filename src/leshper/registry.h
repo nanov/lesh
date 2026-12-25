@@ -312,6 +312,16 @@ struct lesh_registry {
 	                      lesh::tl::small_string& into) = nullptr;
 	void* rewrite_paste_data = nullptr;
 
+	// Who else a bound key's action is for (#488), or null: zsh's `zle -N
+	// self-insert f`, which the host answers. Given the action the key is bound
+	// to, it says which one runs. A paste is `bracketed_paste`, an action no
+	// editor has: answered as it came, the text lands as a paste does.
+	std::string_view (*on_binding)(void* userdata, const lesh::leshper::state& current,
+	                               std::string_view action) = nullptr;
+	void* on_binding_data = nullptr;
+	// The text of the paste that went to another action.
+	lesh::tl::small_string pasted;
+
 	// THE KEYMAPS, BORROWED (#259). `lesh_keymap_*` take the registry - the one
 	// long-lived handle a binding keeps - and the keymap table is its sibling in
 	// `editing_context`, which points this at it on construction. Null for a

@@ -2089,12 +2089,12 @@ std::int32_t session::run_function(std::string_view name) {
 	// and a `trap` in it re-takes a disposition.
 	if (scope.has_value()) {
 		scope.reset();
-		if (!hook)
-			_loop.editor_console().last_widget.assign(call.widget);
 	}
+	// `exit 3` in it is the session's status; anything else leaves $? alone.
 	if (leaves())
 		_loop.request_stop();
-	_state.set_last_status(status_before);
+	else
+		_state.set_last_status(status_before);
 	// A hook makes the prompt again only when it asks, and what it asked for is
 	// what it had set at that moment (`PROMPT=x; zle reset-prompt; PROMPT=$old`).
 	if (!hook)

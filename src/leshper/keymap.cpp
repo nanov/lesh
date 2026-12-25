@@ -752,6 +752,11 @@ void keymap_registry::install_defaults() {
 	bind_notation(*emacs_map, "<A-u>", "up_case_word");
 	bind_notation(*emacs_map, "<A-l>", "down_case_word");
 	bind_notation(*emacs_map, "<A-q>", "push_line");
+	// zsh's `digit-argument`: a count for the next key (#488).
+	static constexpr std::string_view counts[] = {"<A-0>", "<A-1>", "<A-2>", "<A-3>", "<A-4>",
+	                                              "<A-5>", "<A-6>", "<A-7>", "<A-8>", "<A-9>"};
+	for (const std::string_view one : counts)
+		bind_notation(*emacs_map, one, "vi_digit_argument");
 
 	// --- vi_insert ---------------------------------------------------------
 	//

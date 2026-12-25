@@ -362,6 +362,16 @@ struct change_replay {
 		in_progress_depth = depth;
 	}
 
+	// The sequence is over and was a change: it is what `.` types again.
+	void complete(std::string_view mode_now) {
+		present = true;
+		keys.assign(in_progress);
+		mode.assign(started_in);
+		mode_changed = mode_now != started_in;
+		typable = in_progress_typable;
+		abandon();
+	}
+
 	// The sequence is over and was not a change. Everything the accumulator held
 	// goes back to its default, not just the keys: two states that are both
 	// between commands must COMPARE equal (N-3), and a leftover "the last

@@ -87,6 +87,10 @@ void close_automatic_popup(state& current);
 // The same for any completion menu or popup, when the line under it ends.
 void close_completion(state& current);
 
+// The record of the change that ran as a host's function (`on_binding`), once the
+// function is over: a change when the line is not at `before` any more.
+void settle_change(state& current, generation before);
+
 // One turn of the state machine (A-2).
 //
 // The whole editor is this function: an event goes in, the state is advanced in

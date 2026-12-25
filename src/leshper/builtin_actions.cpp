@@ -49,13 +49,37 @@ constexpr size_t kCandidateBytes = 4096;
 // stage one write. Two accessor calls and a motion, per keystroke, which is the
 // friction the ADR priced.
 
-int32_t cursor_to(lesh_editor* editor, lesh_motion motion) {
+// How many times an action repeats: its count, at least one, capped so
+// a fat-fingered argument cannot spin the keystroke.
+int64_t count_of(const lesh_invocation* how) {
+	if (how == nullptr || how->has_numeric_argument == 0 || how->numeric_argument <= 1)
+		return 1;
+	return how->numeric_argument > 100000 ? 100000 : how->numeric_argument;
+}
+
+// Where `count` applications of `motion` from `from` land.
+int32_t move_times(lesh_editor* editor, size_t from, lesh_motion motion, int64_t count,
+                   size_t* out) {
+	*out = from;
+	for (; count > 0; --count) {
+		size_t next = 0;
+		const int32_t status = lesh_position_move(editor, *out, motion, &next);
+		if (status != LESH_OK)
+			return status;
+		if (next == *out)
+			break;
+		*out = next;
+	}
+	return LESH_OK;
+}
+
+int32_t cursor_to(lesh_editor* editor, lesh_motion motion, int64_t count = 1) {
 	size_t cursor = 0;
 	int32_t status = lesh_cursor_get(editor, &cursor);
 	if (status != LESH_OK)
 		return status;
 	size_t target = 0;
-	status = lesh_position_move(editor, cursor, motion, &target);
+	status = move_times(editor, cursor, motion, count, &target);
 	if (status != LESH_OK)
 		return status;
 	return lesh_cursor_set(editor, target);
@@ -64,13 +88,13 @@ int32_t cursor_to(lesh_editor* editor, lesh_motion motion) {
 // Deletes from the cursor back to wherever `motion` lands. Answers LESH_OK
 // having done nothing when the motion did not move - backspace at the start of
 // the line is the ordinary case, not an error.
-int32_t delete_back_to(lesh_editor* editor, lesh_motion motion) {
+int32_t delete_back_to(lesh_editor* editor, lesh_motion motion, int64_t count) {
 	size_t cursor = 0;
 	int32_t status = lesh_cursor_get(editor, &cursor);
 	if (status != LESH_OK)
 		return status;
 	size_t from = 0;
-	status = lesh_position_move(editor, cursor, motion, &from);
+	status = move_times(editor, cursor, motion, count, &from);
 	if (status != LESH_OK)
 		return status;
 	if (from >= cursor)
@@ -83,16 +107,19 @@ int32_t self_insert(lesh_editor* editor, const lesh_invocation* invocation, void
 		return LESH_ERR_INVAL;
 	if (invocation->keys == nullptr || invocation->keys_length == 0)
 		return LESH_OK;  // invoked without a key: there is nothing to insert
-	size_t cursor = 0;
-	const int32_t status = lesh_cursor_get(editor, &cursor);
-	if (status != LESH_OK)
-		return status;
-	return lesh_buffer_replace(editor, cursor, cursor,
-	                           invocation->keys, invocation->keys_length);
+	int32_t status = LESH_OK;
+	for (int64_t count = count_of(invocation); count > 0 && status == LESH_OK; --count) {
+		size_t cursor = 0;
+		status = lesh_cursor_get(editor, &cursor);
+		if (status == LESH_OK)
+			status = lesh_buffer_replace(editor, cursor, cursor, invocation->keys,
+			                             invocation->keys_length);
+	}
+	return status;
 }
 
-int32_t delete_backward_char(lesh_editor* editor, const lesh_invocation*, void*) {
-	return delete_back_to(editor, LESH_MOTION_PREV_CLUSTER);
+int32_t delete_backward_char(lesh_editor* editor, const lesh_invocation* how, void*) {
+	return delete_back_to(editor, LESH_MOTION_PREV_CLUSTER, count_of(how));
 }
 
 // emacs's `backward-kill-word`, and the word KILL is the operative half: #99
@@ -100,13 +127,13 @@ int32_t delete_backward_char(lesh_editor* editor, const lesh_invocation*, void*)
 // only killing built-in. `delete_backward_char` deliberately does not - emacs's
 // backspace does not kill either, and a store that filled up with single
 // characters would make `C-y` useless.
-int32_t delete_backward_word(lesh_editor* editor, const lesh_invocation*, void*) {
+int32_t delete_backward_word(lesh_editor* editor, const lesh_invocation* how, void*) {
 	size_t cursor = 0;
 	int32_t status = lesh_cursor_get(editor, &cursor);
 	if (status != LESH_OK)
 		return status;
 	size_t from = 0;
-	status = lesh_position_move(editor, cursor, LESH_MOTION_PREV_WORD, &from);
+	status = move_times(editor, cursor, LESH_MOTION_PREV_WORD, count_of(how), &from);
 	if (status != LESH_OK)
 		return status;
 	if (from >= cursor)
@@ -168,12 +195,12 @@ int32_t kill_line(lesh_editor* editor, const lesh_invocation*, void*) {
 	return lesh_buffer_replace(editor, cursor, to, nullptr, 0);
 }
 
-int32_t backward_char(lesh_editor* editor, const lesh_invocation*, void*) {
-	return cursor_to(editor, LESH_MOTION_PREV_CLUSTER);
+int32_t backward_char(lesh_editor* editor, const lesh_invocation* how, void*) {
+	return cursor_to(editor, LESH_MOTION_PREV_CLUSTER, count_of(how));
 }
 
-int32_t forward_char(lesh_editor* editor, const lesh_invocation*, void*) {
-	return cursor_to(editor, LESH_MOTION_NEXT_CLUSTER);
+int32_t forward_char(lesh_editor* editor, const lesh_invocation* how, void*) {
+	return cursor_to(editor, LESH_MOTION_NEXT_CLUSTER, count_of(how));
 }
 
 int32_t beginning_of_line(lesh_editor* editor, const lesh_invocation*, void*) {
@@ -191,8 +218,8 @@ int32_t end_of_line(lesh_editor* editor, const lesh_invocation*, void*) {
 // Registered but bound to nothing until #140's table below reaches it through
 // `accept_suggestion_or_forward_word` - `<A-f>` had no binding before, and the
 // wrapper needs a name to delegate to rather than a motion of its own.
-int32_t forward_word(lesh_editor* editor, const lesh_invocation*, void*) {
-	return cursor_to(editor, LESH_MOTION_NEXT_WORD);
+int32_t forward_word(lesh_editor* editor, const lesh_invocation* how, void*) {
+	return cursor_to(editor, LESH_MOTION_NEXT_WORD, count_of(how));
 }
 
 // --- Accepting an autosuggestion (#133, F-25) -------------------------------
@@ -701,21 +728,13 @@ int32_t complete_popup(lesh_editor* editor, const lesh_invocation*, void*) {
 // recalled multi-line entry walks up its lines before it walks on - zsh 5.9
 // does exactly that.
 //
-// How many times a vertical action repeats: its count, at least one, capped so
-// a fat-fingered argument cannot spin the keystroke.
-int64_t vertical_count(const lesh_invocation* how) {
-	if (how == nullptr || how->has_numeric_argument == 0 || how->numeric_argument <= 1)
-		return 1;
-	return how->numeric_argument > 100000 ? 100000 : how->numeric_argument;
-}
-
 // A count repeats the whole decision, one step at a time; a walk that hits the
 // oldest entry stops the count rather than spinning on it.
 using history_stepper = int32_t (*)(lesh_editor*, int64_t, int64_t*);
 
 int32_t line_or_history(lesh_editor* editor, const lesh_invocation* how, int64_t older,
                         history_stepper step = lesh_history_move) {
-	for (int64_t count = vertical_count(how); count > 0; --count) {
+	for (int64_t count = count_of(how); count > 0; --count) {
 		size_t cursor = 0;
 		int32_t status = lesh_cursor_get(editor, &cursor);
 		if (status != LESH_OK)
@@ -779,13 +798,13 @@ int32_t down_line_or_search(lesh_editor* editor, const lesh_invocation* how, voi
 // The two halves alone, unbound by default: zsh's `up-history` and
 // `down-history`, readline's `previous-history` / `next-history`. For a user
 // who wants Up to skip the lines of a multi-line buffer.
-int32_t previous_history(lesh_editor* editor, const lesh_invocation*, void*) {
-	const int32_t status = lesh_history_move(editor, 1, nullptr);
+int32_t previous_history(lesh_editor* editor, const lesh_invocation* how, void*) {
+	const int32_t status = lesh_history_move(editor, count_of(how), nullptr);
 	return status == LESH_ERR_NOTFOUND ? LESH_OK : status;
 }
 
-int32_t next_history(lesh_editor* editor, const lesh_invocation*, void*) {
-	const int32_t status = lesh_history_move(editor, -1, nullptr);
+int32_t next_history(lesh_editor* editor, const lesh_invocation* how, void*) {
+	const int32_t status = lesh_history_move(editor, -count_of(how), nullptr);
 	return status == LESH_ERR_NOTFOUND ? LESH_OK : status;
 }
 
@@ -800,7 +819,7 @@ int32_t next_history(lesh_editor* editor, const lesh_invocation*, void*) {
 // cursor to the start of the line on the way out; lesh has no failed-widget
 // beep, and a key that does nothing is the clearer edge.
 int32_t line_only(lesh_editor* editor, const lesh_invocation* how, lesh_motion motion) {
-	for (int64_t count = vertical_count(how); count > 0; --count) {
+	for (int64_t count = count_of(how); count > 0; --count) {
 		size_t before = 0;
 		int32_t status = lesh_cursor_get(editor, &before);
 		if (status == LESH_OK)
@@ -852,29 +871,13 @@ int32_t kill_span(lesh_editor* editor, size_t from, size_t to) {
 	return lesh_buffer_replace(editor, from, to, nullptr, 0);
 }
 
-// Where `count` applications of `motion` from `from` land.
-int32_t move_times(lesh_editor* editor, size_t from, lesh_motion motion, int64_t count,
-                   size_t* out) {
-	*out = from;
-	for (; count > 0; --count) {
-		size_t next = 0;
-		const int32_t status = lesh_position_move(editor, *out, motion, &next);
-		if (status != LESH_OK)
-			return status;
-		if (next == *out)
-			break;
-		*out = next;
-	}
-	return LESH_OK;
-}
-
 // `backward-word` and `emacs-backward-word`, which zsh 5.9 implements alike.
 int32_t backward_word(lesh_editor* editor, const lesh_invocation* how, void*) {
 	size_t cursor = 0;
 	int32_t status = lesh_cursor_get(editor, &cursor);
 	size_t target = 0;
 	if (status == LESH_OK)
-		status = move_times(editor, cursor, LESH_MOTION_SHELL_WORD_PREV, vertical_count(how),
+		status = move_times(editor, cursor, LESH_MOTION_SHELL_WORD_PREV, count_of(how),
 		                    &target);
 	return status == LESH_OK ? lesh_cursor_set(editor, target) : status;
 }
@@ -886,7 +889,7 @@ int32_t kill_word(lesh_editor* editor, const lesh_invocation* how, void*) {
 	size_t to = 0;
 	if (status == LESH_OK)
 		status = move_times(editor, cursor, LESH_MOTION_SHELL_WORD_END_NEXT,
-		                    vertical_count(how), &to);
+		                    count_of(how), &to);
 	return status == LESH_OK ? kill_span(editor, cursor, to) : status;
 }
 
@@ -917,7 +920,7 @@ int32_t kill_whole_line(lesh_editor* editor, const lesh_invocation*, void*) {
 // `delete-char`, the Delete key: the cluster under the cursor, not killed. At
 // the end of the buffer - an empty line included - nothing.
 int32_t delete_char(lesh_editor* editor, const lesh_invocation* how, void*) {
-	for (int64_t count = vertical_count(how); count > 0; --count) {
+	for (int64_t count = count_of(how); count > 0; --count) {
 		size_t cursor = 0;
 		size_t next = 0;
 		int32_t status = lesh_cursor_get(editor, &cursor);
@@ -1158,7 +1161,7 @@ int32_t transpose_words(lesh_editor* editor, const lesh_invocation*, void*) {
 enum class word_case { up, down, capitalize };
 
 int32_t case_words(lesh_editor* editor, const lesh_invocation* how, word_case which) {
-	for (int64_t count = vertical_count(how); count > 0; --count) {
+	for (int64_t count = count_of(how); count > 0; --count) {
 		size_t cursor = 0;
 		size_t end = 0;
 		int32_t status = lesh_cursor_get(editor, &cursor);
