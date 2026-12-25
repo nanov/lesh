@@ -1000,6 +1000,13 @@ enum class option_query { off, on, unknown };
 enum class option_change { applied, unknown, refused };
 [[nodiscard]] option_change change_option_word(shell_state& state, std::string_view word,
                                                bool enable);
+// builtin_bash_bind.cpp: bash's forms of `bind`, and a key of `bind -x` pressed.
+// False when `name` is not such a command but a function's name.
+// Whether a command line of `bind` is lesh's own form and not bash's.
+[[nodiscard]] bool is_lesh_bind(char* const* argv) noexcept;
+builtin_result run_bash_bind(shell_state& state, char** argv);
+bool run_bash_key_command(shell_state& state, std::string_view name,
+                          int (*run)(void* self, std::string_view source), void* self);
 // bash's names for `set -o` (#469, builtin_shopt.cpp): one set, and the
 // listing, `reusable` as the commands that set them.
 [[nodiscard]] option_change set_bash_option(shell_state& state, std::string_view name, bool enable);

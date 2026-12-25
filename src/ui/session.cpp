@@ -1995,6 +1995,12 @@ std::int32_t session::run_function(std::string_view name) {
 		if (!stays_for_jobs())
 			_loop.request_stop();
 		status = 0;
+	} else if (runtime::run_bash_key_command(_state, name, [](void* self, std::string_view text) {
+		           auto& executor = *static_cast<runtime::tree_walking_executor*>(self);
+		           executor.begin_line();
+		           return executor.run_input(text);
+	           }, &_executor)) {
+		status = _state.last_status();
 	} else if (!_state.has_function(name) && name != kDirectoryPickerCommand) {
 		// ONLY A FUNCTION, and checked HERE rather than at `bind -x` time: bash
 		// and zsh both take a name nothing defines yet - an rc file binds before

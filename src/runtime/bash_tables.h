@@ -109,7 +109,8 @@ void cut_bash_history_file(const shell_state& state, std::string_view limit);
 [[nodiscard]] int edit_for_fc(shell_state& state, std::string_view editor, const tl::string& text,
                               tl::string& result, source_runner run, void* self);
 
-// The names `bind -l` lists (builtin_bash_bind.cpp).
+// --- `bind`, builtin_bash_bind.cpp --------------------------------------------------
+// The names `bind -l` lists.
 [[nodiscard]] std::span<const std::string_view> line_editor_functions() noexcept;
 
 } // namespace lesh::runtime

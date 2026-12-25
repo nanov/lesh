@@ -5391,6 +5391,8 @@ void print_binding(const binding_console& console, std::string_view keys,
 }
 
 builtin_result builtin_bind(shell_state& state, char** argv) {
+	if (state.current_emulation().shell == emulation::bash && !is_lesh_bind(argv))
+		return run_bash_bind(state, argv);
 	binding_console* console = state.console();
 
 	// Options first, POSIX-style, and `--` ends them. Read before the console is
