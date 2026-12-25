@@ -4445,6 +4445,19 @@ bool tree_walking_executor::run_exit_trap(int& status) {
 	return true;
 }
 
+#if defined(__clang__)
+#define LESH_TAIL [[clang::musttail]]
+#else
+#define LESH_TAIL
+#endif
+
+// One kind of command, and its status in $pipestatus after it.
+template <auto Body, bool Construct>
+int tree_walking_executor::run_noted(const tree& t, node_index n) {
+	const int status = (this->*Body)(t, n);
+	return noted(t, n, Construct ? construct_status(status) : status);
+}
+
 int tree_walking_executor::run_node(const tree& t, node_index n) {
 	// Cleared on the way IN so that whatever runs deepest decides. Only a
 	// short-circuited and-or list and a `!` pipeline set it, on the way out.
@@ -4461,35 +4474,43 @@ int tree_walking_executor::run_node(const tree& t, node_index n) {
 	// Two stores. The line itself is a scan, and it happens only when something
 	// asks - see shell_state::set_command_origin.
 	_state.set_command_origin(t, t.span_of(t[n]).offset);
+	// A TAIL CALL each, so this function has no frame of its own: the groups and
+	// loops a command sits in are levels of the stack (#485), and each used to
+	// pay for the largest command as well.
+	using self = tree_walking_executor;
 	switch (t[n].kind) {
-		case node_kind::simple_command: return noted(t, n, run_simple_command(t, n));
-		case node_kind::pipeline:       return run_pipeline(t, n);
-		case node_kind::negation:       return run_negation(t, n);
-		case node_kind::and_or:         return run_and_or(t, n);
-		case node_kind::compound_list: return run_compound_list(t, n);
-		case node_kind::if_clause: return noted(t, n, run_if(t, n));
-		case node_kind::while_loop: return noted(t, n, run_loop(t, n, /*until=*/false));
-		case node_kind::until_loop: return noted(t, n, run_loop(t, n, /*until=*/true));
-		case node_kind::for_loop: return noted(t, n, run_for(t, n));
-		case node_kind::arith_command: return noted(t, n, run_arith_command(t, n));
-		case node_kind::for_arith: return noted(t, n, run_for_arith(t, n));
-		case node_kind::repeat_loop: return noted(t, n, run_repeat(t, n));
-		case node_kind::try_always: return noted(t, n, run_try_always(t, n));
-		case node_kind::case_clause: return noted(t, n, construct_status(run_case(t, n)));
-		case node_kind::conditional: return noted(t, n, construct_status(run_conditional(t, n)));
-		case node_kind::brace_group: return noted(t, n, run_brace_group(t, n));
-		case node_kind::subshell: return noted(t, n, run_subshell(t, n));
-		case node_kind::function_definition: return noted(t, n, run_function_definition(t, n));
-		case node_kind::async_list:          return run_async(t, n);
-		case node_kind::timed_pipeline: return noted(t, n, run_timed(t, n));
-		case node_kind::coproc:              return run_coproc(t, n);
-		case node_kind::error:
-			report("syntax error near '%.*s'",
-			       static_cast<int>(t.text_of(t[n]).size()), t.text_of(t[n]).data());
-			return 2;
+		case node_kind::simple_command: LESH_TAIL return run_noted<&self::run_simple_command>(t, n);
+		case node_kind::pipeline:       LESH_TAIL return run_foreground_pipeline(t, n);
+		case node_kind::negation:       LESH_TAIL return run_negation(t, n);
+		case node_kind::and_or:         LESH_TAIL return run_and_or(t, n);
+		case node_kind::compound_list:  LESH_TAIL return run_compound_list(t, n);
+		case node_kind::if_clause:      LESH_TAIL return run_noted<&self::run_if>(t, n);
+		case node_kind::while_loop:     LESH_TAIL return run_noted<&self::run_while>(t, n);
+		case node_kind::until_loop:     LESH_TAIL return run_noted<&self::run_until>(t, n);
+		case node_kind::for_loop:       LESH_TAIL return run_noted<&self::run_for>(t, n);
+		case node_kind::arith_command:  LESH_TAIL return run_noted<&self::run_arith_command>(t, n);
+		case node_kind::for_arith:      LESH_TAIL return run_noted<&self::run_for_arith>(t, n);
+		case node_kind::repeat_loop:    LESH_TAIL return run_noted<&self::run_repeat>(t, n);
+		case node_kind::try_always:     LESH_TAIL return run_noted<&self::run_try_always>(t, n);
+		case node_kind::case_clause:    LESH_TAIL return run_noted<&self::run_case, true>(t, n);
+		case node_kind::conditional:    LESH_TAIL return run_noted<&self::run_conditional, true>(t, n);
+		case node_kind::brace_group:    LESH_TAIL return run_noted<&self::run_brace_group>(t, n);
+		case node_kind::subshell:       LESH_TAIL return run_noted<&self::run_subshell>(t, n);
+		case node_kind::function_definition:
+			LESH_TAIL return run_noted<&self::run_function_definition>(t, n);
+		case node_kind::async_list:     LESH_TAIL return run_async(t, n);
+		case node_kind::timed_pipeline: LESH_TAIL return run_noted<&self::run_timed>(t, n);
+		case node_kind::coproc:         LESH_TAIL return run_coproc(t, n);
+		case node_kind::error:          LESH_TAIL return run_error_node(t, n);
 		default:
 			return 0;
 	}
+}
+
+[[gnu::cold, gnu::noinline]] int tree_walking_executor::run_error_node(const tree& t, node_index n) {
+	report("syntax error near '%.*s'",
+	       static_cast<int>(t.text_of(t[n]).size()), t.text_of(t[n]).data());
+	return 2;
 }
 
 int tree_walking_executor::run_brace_group(const tree& t, node_index n) {
@@ -4534,7 +4555,7 @@ int tree_walking_executor::run_negation(const tree& t, node_index n) {
 		const errexit_suppression quiet{*this};
 		inner = run_operand(t, t.child_of(t[n], 0));
 	}
-	// `! exit 3` leaves with 3, in every shell; so does one that FUNCNEST ends.
+	// `! exit 3` leaves with 3, in every shell; so does a shell that a limit ends.
 	if (_exit_requested) [[unlikely]]
 		return inner;
 	_status_tested = true;  // POSIX exempts a `!` pipeline from `set -e`
@@ -5459,6 +5480,24 @@ private:
 
 } // namespace
 
+// Out of line, for its buffer: see read_whole.
+[[gnu::noinline]] static bool read_function_file(const char* file, tl::string& text) {
+	const int fd = ::open(file, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return false;
+	char chunk[4096];
+	for (;;) {
+		const ssize_t got = ::read(fd, chunk, sizeof chunk);
+		if (got < 0 && errno == EINTR)
+			continue;
+		if (got <= 0)
+			break;
+		text.append(chunk, static_cast<size_t>(got));
+	}
+	::close(fd);
+	return true;
+}
+
 int tree_walking_executor::load_function(std::string_view name, const tl::string& file,
                                          bool ksh_style, bool no_aliases) {
 	const std::string_view own = file.empty() ? own_function_text(name) : std::string_view{};
@@ -5471,19 +5510,8 @@ int tree_walking_executor::load_function(std::string_view name, const tl::string
 	if (!own.empty()) {
 		text.append(own);
 	} else {
-		const int fd = ::open(file.c_str(), O_RDONLY | O_CLOEXEC);
-		if (fd < 0)
+		if (!read_function_file(file.c_str(), text))
 			return -1;
-		char chunk[4096];
-		for (;;) {
-			const ssize_t got = ::read(fd, chunk, sizeof chunk);
-			if (got < 0 && errno == EINTR)
-				continue;
-			if (got <= 0)
-				break;
-			text.append(chunk, static_cast<size_t>(got));
-		}
-		::close(fd);
 	}
 	if (own.empty()) {
 		tl::buffer_pool pool{BUFFER_POOL_SIZE};
@@ -6018,6 +6046,16 @@ bool tree_walking_executor::search_path_for_dot(std::string_view name,
 	return true;
 }
 
+// What `f` holds, and closes it. Out of line: the buffer would be on the stack
+// for as long as the script runs, and a dot script can run a dot script.
+[[gnu::noinline]] static void read_whole(std::FILE* f, tl::string& out) {
+	char buffer[4096];
+	size_t got;
+	while ((got = std::fread(buffer, 1, sizeof(buffer), f)) > 0)
+		out.append(buffer, got);
+	std::fclose(f);
+}
+
 [[gnu::noinline]] bool tree_walking_executor::run_dot_script(std::string_view operand, int& status,
                                                                char* const* args, bool here_first) {
 	tl::string path;
@@ -6064,11 +6102,7 @@ bool tree_walking_executor::search_path_for_dot(std::string_view name,
 		return true;
 	}
 	tl::string source;
-	char buffer[4096];
-	size_t got;
-	while ((got = std::fread(buffer, 1, sizeof(buffer), f)) > 0)
-		source.append(buffer, got);
-	std::fclose(f);
+	read_whole(f, source);
 	// A diagnostic inside the script names the SCRIPT, not `$0`, because the line
 	// it carries is counted in the script (#61). bash and zsh both do this; dash
 	// names $0 and then appends the path, which says the same thing at more length.
@@ -9706,6 +9740,29 @@ bool tree_walking_executor::search_path_for(std::string_view name, bool standard
 	return 0;
 }
 
+// `eval`'s operands, joined with blanks. A function of its own for a debug
+// build's stack: see run_found_command.
+inline int tree_walking_executor::run_eval_operands(char* const* argv) {
+	size_t operand = first_operand(argv);
+	// zsh drops a lone `-` before the operands.
+	if (argv[operand] != nullptr && std::string_view{argv[operand]} == "-" &&
+	    (operand == 1) && _state.like_zsh()) [[unlikely]]
+		++operand;
+	tl::string joined;
+	for (size_t i = operand; argv[i] != nullptr; ++i) {
+		if (i > operand)
+			joined += ' ';
+		joined += argv[i];
+	}
+	if (const char* const first = argv[first_operand(argv)];
+	    first != nullptr && first[0] == '-' && first[1] != '\0' && first[1] != '-' &&
+	    _state.current_emulation().shell == emulation::bash) [[unlikely]] {
+		report("eval: -%c: invalid option", first[1]);
+		return 2;
+	}
+	return run_eval_builtin(joined);
+}
+
 // The builtins the EXECUTOR implements instead of builtins.cpp, which is what
 // `builtin_home::executor` marks in the registry.
 //
@@ -9819,25 +9876,7 @@ bool tree_walking_executor::search_path_for(std::string_view name, bool standard
 		// the parse seeing the same aliases and the execution seeing the same state.
 		//
 		// POSIX: the arguments are joined with spaces and read as shell input.
-		size_t operand = first_operand(argv.data());
-		// zsh drops a lone `-` before the operands.
-		if (argv[operand] != nullptr && std::string_view{argv[operand]} == "-" &&
-		    (operand == 1) && _state.like_zsh()) [[unlikely]]
-			++operand;
-		tl::string joined;
-		for (size_t i = operand; argv[i] != nullptr; ++i) {
-			if (i > operand)
-				joined += ' ';
-			joined += argv[i];
-		}
-		if (const char* const first = argv[first_operand(argv.data())];
-		    first != nullptr && first[0] == '-' && first[1] != '\0' && first[1] != '-' &&
-		    _state.current_emulation().shell == emulation::bash) [[unlikely]] {
-			report("eval: -%c: invalid option", first[1]);
-			status = 2;
-		} else {
-			status = run_eval_builtin(joined);
-		}
+		status = run_eval_operands(argv.data());
 	} else if (which == executor_builtin::dot) {
 		const size_t operand = first_operand(argv.data());
 		if (zsh_refuses_count(_state, argv[0], argv.data() + operand, 1, SIZE_MAX)) {
@@ -10331,6 +10370,67 @@ int tree_walking_executor::assign_redirected(const tree& t, node_index n, tl::ar
 	return _substitutions != substitutions_before ? _state.last_status() : 0;
 }
 
+// A command that names a function: its redirections and its prefix around the
+// call. False when the function is gone by the time it is called.
+inline bool tree_walking_executor::run_function_command(
+	const tree& t, node_index n, tl::arena_array<char*>& argv,
+	const tl::arena_array<std::string_view>& assignments,
+	const shell_state::function_definition* function, int& status) {
+	tl::arena_array<saved_fd> saved{_pool, 4};
+	// Flushed only around a call that moves an fd (#324): the body's own
+	// commands flush what they write, so without a redirection the bytes are
+	// already where they belong.
+	const bool redirected = has_redirections(t, n);
+	if (redirected)
+		flush_command_streams();
+	const bool ok = apply_redirections(t, n, &saved);
+	// POSIX: an assignment prefixing a FUNCTION call affects the current
+	// environment for the duration of the call, and whether it persists
+	// afterwards is unspecified. dash and bash both restore, and so does the
+	// conformance suite's expectation: `foo=2; foo=3 f` shows 3 inside f and 2
+	// after. Applying them AFTER the call - which is what this did - both hid
+	// them from the function and made them permanent.
+	const size_t restore_vars = _prefix_saves.size();
+	// A refused prefix assignment must not skip the restores below - an early
+	// return here would leave the redirections applied to the shell's own fds.
+	// The pre-check above makes this unreachable; leaving the path correct is
+	// cheaper than relying on that.
+	bool refused = false;
+	const bool bound = ok && !assignments.empty() &&
+	                   _state.current_emulation().shell == emulation::bash;
+	if (bound) {
+		_state.begin_prefix();
+		refused = !bind_prefix(assignments);
+		_function_has_prefix = !refused;
+	} else if (ok && !assignments.empty()) {
+		refused = !apply_prefix(assignments, /*persist=*/false, /*exports=*/true);
+	}
+	// The lookup above is still good when nothing ran between it and here: a
+	// redirection or a prefix can run a `$( )` that redefines the function
+	// and rehashes the table, so with either the call looks it up again.
+	const bool nothing_ran = !redirected && assignments.empty();
+	bool ran = false;
+	if (ok && !refused)
+		ran = try_run_function(t, argv, status, nothing_ran ? function : nullptr);
+	restore_prefix(restore_vars);
+	if (bound) {
+		_function_has_prefix = false;
+		_state.end_prefix();
+	}
+	if (redirected)
+		flush_command_streams();
+	restore_fds(saved);
+	if (!ok) {
+		status = redirection_error_status();
+		return true;
+	}
+	if (refused) {
+		status = assignment_error();
+		return true;
+	}
+	return ran;
+}
+
 int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 	// A command with NO WORDS AT ALL is not a command: it is what is left when an
 	// alias substituted to nothing but blanks, and POSIX leaves `$?` alone for it.
@@ -10538,56 +10638,8 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 			? _state.lookup_function(argv[0])
 			: nullptr;
 	if (function != nullptr) {
-		tl::arena_array<saved_fd> saved{_pool, 4};
 		int status = 0;
-		// Flushed only around a call that moves an fd (#324): the body's own
-		// commands flush what they write, so without a redirection the bytes are
-		// already where they belong.
-		const bool redirected = has_redirections(t, n);
-		if (redirected)
-			flush_command_streams();
-		const bool ok = apply_redirections(t, n, &saved);
-		// POSIX: an assignment prefixing a FUNCTION call affects the current
-		// environment for the duration of the call, and whether it persists
-		// afterwards is unspecified. dash and bash both restore, and so does the
-		// conformance suite's expectation: `foo=2; foo=3 f` shows 3 inside f and 2
-		// after. Applying them AFTER the call - which is what this did - both hid
-		// them from the function and made them permanent.
-		const size_t restore_vars = _prefix_saves.size();
-		// A refused prefix assignment must not skip the restores below - an early
-		// return here would leave the redirections applied to the shell's own fds.
-		// The pre-check above makes this unreachable; leaving the path correct is
-		// cheaper than relying on that.
-		bool refused = false;
-		const bool bound = ok && !assignments.empty() &&
-		                   _state.current_emulation().shell == emulation::bash;
-		if (bound) {
-			_state.begin_prefix();
-			refused = !bind_prefix(assignments);
-			_function_has_prefix = !refused;
-		} else if (ok && !assignments.empty()) {
-			refused = !apply_prefix(assignments, /*persist=*/false, /*exports=*/true);
-		}
-		// The lookup above is still good when nothing ran between it and here: a
-		// redirection or a prefix can run a `$( )` that redefines the function
-		// and rehashes the table, so with either the call looks it up again.
-		const bool nothing_ran = !redirected && assignments.empty();
-		bool ran = false;
-		if (ok && !refused)
-			ran = try_run_function(t, argv, status, nothing_ran ? function : nullptr);
-		restore_prefix(restore_vars);
-		if (bound) {
-			_function_has_prefix = false;
-			_state.end_prefix();
-		}
-		if (redirected)
-			flush_command_streams();
-		restore_fds(saved);
-		if (!ok)
-			return redirection_error_status();
-		if (refused)
-			return assignment_error();
-		if (ran)
+		if (run_function_command(t, n, argv, assignments, function, status))
 			return status;
 	}
 
@@ -10598,7 +10650,18 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 		if (try_run_executor_builtin(t, n, argv, assignments, cmd, builtin, status))
 			return status;
 	}
+	return run_found_command(t, n, blocks, argv, assignments, cmd, builtin);
+}
 
+// A simple command that is no function and none of the executor's own builtins.
+// A function of its own so that a debug build, which gives every local of a
+// function its own bytes, does not keep these for each function call and `eval`
+// that is running (#485).
+int tree_walking_executor::run_found_command(const tree& t, node_index n, tl::arena_blocks& blocks,
+                                             tl::arena_array<char*>& argv,
+                                             tl::arena_array<std::string_view>& assignments,
+                                             const command_prefix& cmd,
+                                             const builtin_lookup& builtin) {
 	// `cat` at the terminal and `tail -f` are jobs, as the externals are (#275):
 	// Ctrl-Z stops a child, and nothing would continue the shell. They change
 	// nothing in the shell, so a child does what it would have done.
@@ -10784,6 +10847,12 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 		return result.status;
 	}
 
+	return run_external_command(t, n, blocks, argv, assignments, cmd);
+}
+
+[[gnu::noinline]] int tree_walking_executor::run_external_command(
+	const tree& t, node_index n, tl::arena_blocks& blocks, tl::arena_array<char*>& argv,
+	tl::arena_array<std::string_view>& assignments, const command_prefix& cmd) {
 	// zsh's autocd: at an interactive shell, a one-word command that names no
 	// command but a directory is `cd` to it. One bit test when it is off. Before
 	// the layer's spawn (#437): inside a layered `$( )` the `cd` is the layer's,

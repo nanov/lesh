@@ -515,6 +515,20 @@ private:
 	                     source_kind kind, int status);
 	void echo_if_verbose(std::string_view unit, bool enabled);
 	int run_node(const syntax::tree& t, syntax::node_index n);
+	// run_node's cases, each a tail call (#485).
+	// Out of line, or the largest of them is a part of run_node again.
+	template <auto Body, bool Construct = false>
+	[[gnu::noinline]] int run_noted(const syntax::tree& t, syntax::node_index n);
+	int run_error_node(const syntax::tree& t, syntax::node_index n);
+	int run_foreground_pipeline(const syntax::tree& t, syntax::node_index n) {
+		return run_pipeline(t, n);
+	}
+	int run_while(const syntax::tree& t, syntax::node_index n) {
+		return run_loop(t, n, /*until=*/false);
+	}
+	int run_until(const syntax::tree& t, syntax::node_index n) {
+		return run_loop(t, n, /*until=*/true);
+	}
 	// A command no list loop runs - an operand of `&&` or `||`, under `!` or
 	// `time` - with bash's DEBUG trap before it (#428), which the list loop
 	// gives a command of a list.
@@ -525,6 +539,18 @@ private:
 	}
 	int run_operand_debugged(const syntax::tree& t, syntax::node_index n);
 	int run_simple_command(const syntax::tree& t, syntax::node_index n);
+	bool run_function_command(const syntax::tree& t, syntax::node_index n,
+	                          tl::arena_array<char*>& argv,
+	                          const tl::arena_array<std::string_view>& assignments,
+	                          const shell_state::function_definition* function, int& status);
+	int run_found_command(const syntax::tree& t, syntax::node_index n, tl::arena_blocks& blocks,
+	                      tl::arena_array<char*>& argv,
+	                      tl::arena_array<std::string_view>& assignments,
+	                      const command_prefix& cmd, const builtin_lookup& builtin);
+	int run_external_command(const syntax::tree& t, syntax::node_index n, tl::arena_blocks& blocks,
+	                         tl::arena_array<char*>& argv,
+	                         tl::arena_array<std::string_view>& assignments,
+	                         const command_prefix& cmd);
 	// `background` is `a | b &` (#307): the stages are forked from this shell as
 	// a background job and not waited for. See run_async.
 	int run_pipeline(const syntax::tree& t, syntax::node_index n, bool background = false);
@@ -662,6 +688,7 @@ private:
 	// `eval`'s operand: run_source under zsh's `(eval)` name for a diagnostic.
 	// Out of line so the builtin dispatch that calls it carries no guard.
 	[[gnu::noinline]] int run_eval_builtin(std::string_view source);
+	int run_eval_operands(char* const* argv);
 	// zsh's callhookfunc (#368): the hook function, then each function its
 	// `_functions` Array names, in order, with `args`. `$?` is left as it was.
 	bool run_hook(shell_state::hook_function which,
