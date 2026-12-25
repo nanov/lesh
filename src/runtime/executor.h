@@ -1039,8 +1039,8 @@ private:
 	[[nodiscard]] bool may_glob(std::string_view text,
 	                            word_splits splits = word_splits::none) const noexcept;
 	[[nodiscard]] bool gives_fields(std::string_view text, size_t at) const noexcept;
-	// Whether `$name` is one word whatever it holds, and that word.
-	[[nodiscard]] bool scalar_target(std::string_view name, std::string_view& value) const;
+	// Whether `$name` or `${name}` is one word whatever it holds, and that word.
+	[[nodiscard]] bool scalar_target(std::string_view text, std::string_view& value) const;
 	// zsh's cshnullglob (#338): a command, `for` list or array whose patterns
 	// all matched nothing fails as nomatch does, worded `no match`.
 	void check_csh_null_glob(expander& ex) noexcept {

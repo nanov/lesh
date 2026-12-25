@@ -257,11 +257,11 @@ bool history_line::find_event(char c, tl::string& event, char& after, bool& take
 bool history_line::word_number(int argc, int& out) {
 	const char c = next();
 	if (is_digit(c)) {
-		out = 0;
-		char d = c;
-		for (; is_digit(d); d = next())
-			out = std::min(out * 10 + (d - '0'), INT_MAX / 20);
+		uint64_t number = 0;
+		for (char d = c; is_digit(d); d = next())
+			(void)accumulate_digit(number, static_cast<uint64_t>(d - '0'), 10, INT_MAX / 20);
 		back();
+		out = static_cast<int>(number);
 		return true;
 	}
 	if (c == '^') {
@@ -446,10 +446,10 @@ bool history_line::path(tl::string& text, char letter) {
 
 bool history_line::modify(tl::string& text, bool colon, bool braced) {
 	const auto count = [this] {
-		int64_t n = 0;
+		uint64_t n = 0;
 		while (is_digit(peek()))
-			n = std::min<int64_t>(n * 10 + (next() - '0'), INT_MAX);
-		return n;
+			(void)accumulate_digit(n, static_cast<uint64_t>(next() - '0'), 10, INT_MAX);
+		return static_cast<int64_t>(n);
 	};
 	const auto keep = [&text](std::string_view part) { text = tl::string{part}; };
 	for (;;) {

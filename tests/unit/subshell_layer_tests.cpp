@@ -1894,12 +1894,14 @@ TEST_F(SubshellLayerEquivalence, ASigintTheBodySendsToTheShellIsTheShells) {
 	// `kill -INT $$` from a lazily forked child (the kill builtin forks the
 	// body): the child lives on, so the SIGINT was not the group's keyboard
 	// interrupt. The trap runs after the `( )`, which ends as it would have.
+	// The bare `exit` in the trap gives zsh's 2; run() compares sh and bash,
+	// where it is the status from before the trap, between the lanes.
 	EXPECT_EQ(run("trap 'echo trapped $?' INT\n"
 	              "k() (trap 'sleep 0' EXIT; (trap 'sleep 0' EXIT; command kill \"$@\"))\n"
 	              "(exit 1); k -INT $$; echo \"st=$?\"\n"
 	              "trap '(exit 2); exit' INT\n"
 	              "(exit 1); k -INT $$; echo not reached\n"),
-	          (outcome{"trapped 0\nst=0\n", 0}));
+	          (outcome{"trapped 0\nst=0\n", 2}));
 }
 
 TEST_F(SubshellLayerEquivalence, ASigintSentRightBehindTheForkHasASender) {

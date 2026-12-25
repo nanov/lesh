@@ -2170,6 +2170,9 @@ TEST_F(ExecutorTest, ExitWithNoOperandInATrapReportsTheEntryStatus) {
 	// immediately BEFORE the action, so the `(exit 1)` inside the body does not
 	// decide - exit-p.tst's 'default exit status with previous command in trap in
 	// exiting with default' expects 2.
+	// zsh takes the body's own, checked against 5.9.
+	EXPECT_EQ(run("trap '(exit 1); exit' EXIT; (exit 2); exit"), 1);
+	state.install_emulation({emulation::sh, true});  // POSIX's answer
 	EXPECT_EQ(run("trap '(exit 1); exit' EXIT; (exit 2); exit"), 2);
 	EXPECT_EQ(run("trap exit EXIT; (exit 2); exit"), 2);
 	EXPECT_EQ(run("trap exit EXIT; exit 1"), 1);
@@ -2194,6 +2197,10 @@ TEST_F(ExecutorTest, ReturnWithNoOperandInATrapReportsTheEntryStatus) {
 	//
 	// A divergence from dash, recorded in ADR-0001: dash applies the rule to `exit`
 	// and not to `return`, bash and zsh to neither.
+	EXPECT_EQ(capture("( fn() { true; return; }; trap 'fn; echo trapped $?' EXIT; "
+	                  "(exit 19); exit )"),
+	          "trapped 0\n");
+	state.install_emulation({emulation::sh, true});
 	EXPECT_EQ(capture("( fn() { true; return; }; trap 'fn; echo trapped $?' EXIT; "
 	                  "(exit 19); exit )"),
 	          "trapped 19\n");

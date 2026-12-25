@@ -819,7 +819,7 @@ bool tree_walking_executor::apply_redirection(const tree& t, node_index n,
 	// The usual `>$log`: a scalar is the target as it stands.
 	std::string_view scalar;
 	const bool is_scalar = target_text.size() > 1 && target_text[0] == '$' &&
-	                       self.children_count == 1 && scalar_target(target_text.substr(1), scalar);
+	                       self.children_count == 1 && scalar_target(target_text, scalar);
 	// zsh globs a file operator's target too; under nomatch (#338) one that
 	// matches nothing is an error, and one that matches is the file it names.
 	// And bash's `>"$@"` is as many targets as it has fields.
@@ -7976,7 +7976,10 @@ bool tree_walking_executor::bash_target_may_split(std::string_view text) const {
 	return false;
 }
 
-bool tree_walking_executor::scalar_target(std::string_view name, std::string_view& value) const {
+bool tree_walking_executor::scalar_target(std::string_view text, std::string_view& value) const {
+	std::string_view name = text.substr(1);
+	if (name[0] == '{' && name.size() > 2 && name.back() == '}')
+		name = name.substr(1, name.size() - 2);
 	if (!string_utils::is_valid_var_name_first_char(static_cast<unsigned char>(name[0])) ||
 	    _state.opts().on(zsh_opt::opt::globsubst) || _state.opts().on(zsh_opt::opt::shwordsplit))
 		return false;
@@ -7995,11 +7998,44 @@ bool tree_walking_executor::scalar_target(std::string_view name, std::string_vie
 	while (end < text.size() && string_utils::is_valid_var_name_non_first_char(
 	                                static_cast<unsigned char>(text[end])))
 		++end;
-	const char after = end < text.size() ? text[end] : '\0';
-	if (end == from)
+	char after = end < text.size() ? text[end] : '\0';
+	if (end == from) {
+		// `${#name}` is a number.
+		if (brace && after == '#') {
+			while (++end < text.size() && string_utils::is_valid_var_name_non_first_char(
+			                                  static_cast<unsigned char>(text[end]))) {}
+			return end == from + 1 || end >= text.size() || text[end] != '}';
+		}
 		return brace || std::string_view{"@*=~^("}.find(after) != std::string_view::npos;
-	return (brace && after != '}') || after == '[' || _state.opts().on(zsh_opt::opt::shwordsplit) ||
-	       _state.is_array(text.substr(from, end - from));
+	}
+	if (_state.opts().on(zsh_opt::opt::shwordsplit))
+		return true;
+	const bool array = _state.is_array(text.substr(from, end - from));
+	if (after == '[') {
+		// `[2]` is one element.
+		size_t digit = end + 1;
+		while (digit < text.size() && text[digit] >= '0' && text[digit] <= '9')
+			++digit;
+		if (digit == end + 1 || digit >= text.size() || text[digit] != ']')
+			return true;
+		return brace && (digit + 1 >= text.size() || text[digit + 1] != '}');
+	}
+	if (array || !brace || after == '}')
+		return array;
+	// `${name%.*}` and `${name:-word}` of a scalar are one word, unless the word
+	// gives several.
+	if (after == ':' && end + 1 < text.size())
+		after = text[++end];
+	if (std::string_view{"-+=?#%"}.find(after) == std::string_view::npos ||
+	    (text[end - 1] == ':' && after == '#'))
+		return true;
+	for (size_t i = end + 1; i < text.size(); ++i) {
+		if (text[i] == '`' || text[i] == '"')
+			return true;
+		if (text[i] == '$' && (i + 1 >= text.size() || gives_fields(text, i)))
+			return true;
+	}
+	return false;
 }
 
 bool tree_walking_executor::may_glob(std::string_view text, word_splits splits) const noexcept {

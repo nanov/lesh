@@ -720,9 +720,7 @@ bool process_is_exiting(pid_t pid) noexcept {
 	const char* at = std::strrchr(text, ')');
 	for (int field = 0; at != nullptr && field < 7; ++field)
 		at = std::strchr(at + 1, ' ');
-	unsigned flags = 0;
-	for (; at != nullptr && at[1] >= '0' && at[1] <= '9'; ++at)
-		flags = flags * 10 + static_cast<unsigned>(at[1] - '0');
+	const uint64_t flags = at == nullptr ? 0 : scan_digits(at + 1, 10, UINT32_MAX).value;
 	return (flags & 4U) != 0;  // PF_EXITING
 #endif
 }
