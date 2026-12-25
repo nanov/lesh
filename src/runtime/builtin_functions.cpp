@@ -68,7 +68,7 @@ int list_all(const shell_state& state, output_sink& out, bool names_only, uint16
 		if (patterns != nullptr) {
 			bool matched = false;
 			for (const std::string_view p : *patterns)
-				matched = matched || pattern_match(p, name);
+				matched = matched || state.name_matches(p, name);
 			if (!matched)
 				continue;
 			status = 0;
@@ -262,7 +262,7 @@ int run_functions(shell_state& state, char** argv, source_runner run, void* self
 		if (match) {
 			for (const std::string_view name : state.function_names())
 				for (const std::string_view p : patterns)
-					if (pattern_match(p, name)) {
+					if (state.name_matches(p, name)) {
 						state.set_function_flags(name, set, clear);
 						break;
 					}
@@ -383,7 +383,7 @@ builtin_result typeset_functions(shell_state& state, char** argv) {
 		for (const std::string_view name : state.function_names()) {
 			bool matched = !match;
 			for (char** at = operands; match && *at != nullptr; ++at)
-				matched = matched || pattern_match(*at, name);
+				matched = matched || state.name_matches(*at, name);
 			if (!matched)
 				continue;
 			status = 0;
@@ -455,7 +455,7 @@ builtin_result builtin_whence(shell_state& state, char** argv) {
 	for (char** at = argv + i; *at != nullptr; ++at) {
 		bool any = false;
 		for (const std::string_view name : state.function_names())
-			if (pattern_match(*at, name)) {
+			if (state.name_matches(*at, name)) {
 				any = true;
 				tl::string one{name};
 				char* const names[] = {one.data(), nullptr};

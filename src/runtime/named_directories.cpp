@@ -338,7 +338,7 @@ builtin_result zsh_hash_builtin(shell_state& state, char** argv) {
 		const std::string_view word{*at};
 		if (match) {
 			each([&](const named_directory& row) {
-				if (pattern_match(word, row.name.view()))
+				if (state.name_matches(word, row.name.view()))
 					put_named(out, row, prefix);
 			});
 			continue;
@@ -470,7 +470,7 @@ builtin_result builtin_unhash(shell_state& state, char** argv) {
 	bool any = false;
 	for (; argv[i] != nullptr; ++i)
 		for (const tl::small_string& name : names)
-			if (pattern_match(argv[i], name.view()))
+			if (state.name_matches(argv[i], name.view()))
 				any = remove(name.view()) || any;
 	return operational(any ? 0 : 1);
 }

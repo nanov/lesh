@@ -534,7 +534,9 @@ public:
 	// `$nameddirs`. One key is looked up, never found in a listing of all.
 	enum class zsh_hash : uint8_t {
 		functions, options, commands, aliases, galiases, saliases, builtins, parameters, nameddirs, modules,
-		jobstates, jobtexts, jobdirs,
+		jobstates, jobtexts, jobdirs, history, function_files,
+		// what `disable` put away
+		dis_functions, dis_function_files, dis_aliases, dis_galiases, dis_saliases, dis_builtins,
 		// from here on, only with their module loaded
 		sysparams, terminfo, langinfo, none
 	};
@@ -1383,7 +1385,10 @@ public:
 	// None in the sh and bash presets, nor while a variable has the name. Asked
 	// after a name was not found, or was found to need more than a store.
 	enum class zsh_array : uint8_t {
-		argv, dirstack, funcstack, functrace, funcfiletrace, funcsourcetrace, eval_context, epochtime, errnos, none
+		argv, dirstack, funcstack, functrace, funcfiletrace, funcsourcetrace, eval_context,
+		history_words, reserved_words, dis_reserved_words,
+		// from here on, only with their module loaded
+		epochtime, errnos, none
 	};
 	[[nodiscard]] zsh_array zsh_array_named(std::string_view name) const {
 		return kZshArrayNames.may_have(name) && has_no_value(name) ? find_zsh_array(name)
@@ -1987,6 +1992,16 @@ public:
 		return (_options.shopts & shopt::kPlainReplacement) == 0;
 	}
 
+	// The dialect a builtin's `-m` pattern is read in: `[[ == ]]`'s (#347).
+	[[nodiscard]] uint8_t name_dialect(std::string_view pattern) const noexcept {
+		const uint8_t dialect = zsh_opt::pattern_dialect(_options.flags);
+		return pattern.find('<') != std::string_view::npos && !_options.on(zsh_opt::opt::shglob)
+		           ? static_cast<uint8_t>(dialect | pattern_numeric)
+		           : dialect;
+	}
+	[[nodiscard]] bool name_matches(std::string_view pattern, std::string_view name) const noexcept {
+		return pattern_match(pattern, name, false, name_dialect(pattern));
+	}
 	[[nodiscard]] uint16_t grammar_options() const noexcept override {
 		return grammar_of(_emulation.shell, zsh_opt::option_flags{_options.flags}) | _rare_grammar;
 	}
@@ -2106,6 +2121,11 @@ public:
 	// The table is the option's letter, 'b' for builtins.
 	bool set_disabled(char table, std::string_view name, bool off);
 	[[nodiscard]] lesh::tl::vector<lesh::tl::small_string> names_disabled(char table, bool off) const;
+	// What `disable` put away of a table, with what each stands for, for
+	// $dis_aliases and the rest: `g` is the global aliases, `F` the functions'
+	// files.
+	void each_disabled(char table,
+	                   lesh::tl::function_ref<void(std::string_view, std::string_view)> fn) const;
 	void write_disabled(output_sink& out, char table, bool off);
 	[[nodiscard]] bool reserved_word_disabled(std::string_view word) const noexcept override;
 	bool unset_suffix_alias(std::string_view suffix);
@@ -3235,6 +3255,10 @@ private:
 	[[gnu::cold]] bool set_table_key(zsh_hash which, std::string_view key, std::string_view value,
 	                                 bool append);
 	void drop_table_listings() noexcept;
+	// `functions+=(name body)`, `options=(...)`: a list written to a computed
+	// hash, whose variable the caller has made and this takes away again.
+	[[gnu::cold]] bool fill_computed_hash(std::string_view name,
+	                                      std::span<const std::string_view> pairs, bool append);
 	[[gnu::cold]] void unset_table_key(zsh_hash which, std::string_view key);
 	// `$functions`' listing: names sorted, values beside them, built on the
 	// first read after the function table changed.
@@ -3275,7 +3299,8 @@ private:
 		names.add("argv");
 		names.add("dirstack");
 		for (const std::string_view name :
-		     {"funcstack", "functrace", "funcfiletrace", "funcsourcetrace", "zsh_eval_context", "epochtime", "errnos"})
+		     {"funcstack", "functrace", "funcfiletrace", "funcsourcetrace", "zsh_eval_context", "epochtime", "errnos",
+		      "historywords", "reswords", "dis_reswords"})
 			names.add(name);
 		return names;
 	}();

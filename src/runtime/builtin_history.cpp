@@ -922,6 +922,11 @@ int remove_lines(bash_history& h, const char* text) {
 } // namespace
 
 builtin_result builtin_history(shell_state& state, char** argv) {
+	if (state.current_emulation().shell != emulation::bash) {
+		// zsh's is `fc -l`, which runs nothing.
+		const int status = run_zsh_fc(state, argv, nullptr, nullptr);
+		return {status, control_flow::normal, status, failure_kind::operational};
+	}
 	bool clears = false, stores = false, expands = false;
 	const char* position = nullptr;
 	char file = '\0';

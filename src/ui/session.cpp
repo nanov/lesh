@@ -256,8 +256,8 @@ constexpr std::string_view kLeaveWithJobs = "\x01lesh leave-with-jobs";
 class history_console_impl final : public runtime::history_console {
 public:
 	history_console_impl(runtime::history_console* importer, const history_source& history,
-	                     history_recorder* recorder) noexcept
-		: _importer(importer), _history(&history), _recorder(recorder) {}
+	                     history_recorder* recorder, const runtime::shell_state& state) noexcept
+		: _importer(importer), _history(&history), _recorder(recorder), _state(&state) {}
 
 	import_result import_atuin(std::string_view path) override {
 		if (_importer == nullptr) {
@@ -280,12 +280,33 @@ public:
 			(void)_recorder->replace_pending(command);
 	}
 
+	void for_each_record_newest_first(tl::function_ref<bool(const record&)> fn) const override {
+		// Times are the store's to know; a provider of the user's has text alone.
+		if (static_cast<const history_source*>(_recorder) == _history)
+			_recorder->for_each_merged_newest_first([&](const history::merged_entry& one) {
+				return fn({{reinterpret_cast<const char*>(one.what.cmd.data()), one.what.cmd.size()},
+				           one.what.when, one.what.duration_ms});
+			});
+		else
+			_history->for_each_newest_first([&](std::string_view text) { return fn({text}); });
+	}
+
+	[[nodiscard]] std::string_view current() const override {
+		return _recorder == nullptr ? std::string_view{} : _recorder->pending();
+	}
+
+	void append(std::string_view line) override {
+		if (_recorder != nullptr)
+			_recorder->append(line, _state->logical_working_directory());
+	}
+
 	[[nodiscard]] runtime::history_console* importer() const noexcept { return _importer; }
 
 private:
 	runtime::history_console* _importer;
 	const history_source* _history;
 	history_recorder* _recorder;
+	const runtime::shell_state* _state;
 };
 
 // `z`'s and `leshper import zoxide`'s door onto the session's directory store:
@@ -1045,7 +1066,7 @@ session::session(runtime::shell_state& state, tl::buffer_pool& pool,
 	// And the history's (#274), which `fc` reads and `leshper import atuin`
 	// still reaches through, handed on to whatever was installed before.
 	if (providers.history != nullptr) {
-		_history_console.emplace(_state.history(), *providers.history, providers.recorder);
+		_history_console.emplace(_state.history(), *providers.history, providers.recorder, _state);
 		_state.set_history_console(&*_history_console);
 	}
 

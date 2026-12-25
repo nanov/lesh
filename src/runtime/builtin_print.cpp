@@ -97,7 +97,7 @@ namespace {
 constexpr int kUsage = 2;
 
 // zsh's options this builtin knows and refuses.
-constexpr std::string_view kNotSupported = "zsSb";
+constexpr std::string_view kNotSupported = "zb";
 
 struct print_opts {
 	bool raw = false;          // -r: no escapes
@@ -119,6 +119,7 @@ struct print_opts {
 	bool all_tabs = false;                // -X
 	const char* format = nullptr;         // -f FMT
 	const char* var = nullptr;            // -v NAME
+	bool to_history = false;              // -s, -S
 	int fd = 1;                           // -u N (#368), -p
 
 	// Whatever needs the arguments built before anything is written.
@@ -436,7 +437,7 @@ int print_slow(shell_state& state, const print_opts& o, char** args, output_sink
 		tl::string expanded;
 		const std::string_view home = o.directories ? state.home_directory() : std::string_view{};
 		for (char** a = args; *a != nullptr && !truncated; ++a) {
-			if (pattern != nullptr && !pattern_match(std::string_view{pattern}, state.argument(*a)))
+			if (pattern != nullptr && !state.name_matches(pattern, state.argument(*a)))
 				continue;
 			std::string_view word = state.argument(*a);
 			if (o.format == nullptr && o.decodes()) {
@@ -641,6 +642,8 @@ builtin_result builtin_print(shell_state& state, char** argv) {
 					break;
 				case 'i': o.fold = true; break;
 				case 'm': o.match = true; break;
+				case 's':
+				case 'S': o.to_history = true; break;
 				case 'D': o.directories = true; break;
 				case 'c': o.columns = true; break;
 				case 'a': o.across = true; break;
@@ -698,7 +701,7 @@ builtin_result builtin_print(shell_state& state, char** argv) {
 
 	// Another descriptor's text, or a variable's, is built whole first.
 	tl::string other;
-	output_sink out{o.var != nullptr || o.fd != 1 ? &other : state.captured_output()};
+	output_sink out{o.var != nullptr || o.fd != 1 || o.to_history ? &other : state.captured_output()};
 	int status = 0;
 	if (o.slow()) {
 		tl::vector<size_t> pass_ends;
@@ -745,6 +748,13 @@ builtin_result builtin_print(shell_state& state, char** argv) {
 		}
 		if (terminate)
 			out.put(o.nul ? '\0' : '\n');
+	}
+	if (o.to_history) {
+		// A subshell's history goes with it.
+		if (history_console* const console = state.history(); console != nullptr && !state.in_subshell() &&
+		                                                     state.layer_depth() == 0)
+			console->append(other.view().substr(0, other.size() - (other.view().ends_with('\n') ? 1 : 0)));
+		return {status};
 	}
 	if (o.fd != 1) {
 		std::fflush(stdout);

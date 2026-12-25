@@ -303,12 +303,13 @@ TEST_F(BuiltinRegistryTest, HelpCdIsTheUsageWriterOverCdsSpec) {
 	// Exactly `args::write_usage` over kCd's four rows: the synopsis line, then
 	// one line per row with the row's own help text. `-q` is zsh's (#368).
 	EXPECT_EQ(capture("help cd"),
-	          "usage: cd [-L] [-P] [-e] [-q] [operand...]\n"
+	          "usage: cd [-L] [-P] [-e] [-q] [-s] [operand...]\n"
 	          "  -L   resolve .. against the logical working directory\n"
 	          "  -P   resolve .. against the physical working directory\n"
 	          "  -e   with -P, fail when the new working directory cannot be "
 	          "determined\n"
-	          "  -q   do not run the chpwd hook\n");
+	          "  -q   do not run the chpwd hook\n"
+	          "  -s   refuse a path that goes through a symbolic link\n");
 	EXPECT_EQ(run("help cd"), 0);
 }
 

@@ -210,11 +210,8 @@ print -P '%%'; echo "st=$?"
 --- -R prints as BSD echo does
 print -R 'a\tb'; echo "st=$?"
 
---- -s and -S are refused [divergence: not implemented; zsh adds to the history]
+--- -s and -S add to the history (#347)
 print -s a; echo "st=$?"; print -S a; echo "st=$?"
-=== expect [stderr]
-st=2
-st=2
 
 --- -z is refused [divergence: not implemented; zsh pushes onto the editing buffer stack]
 print -z a; echo "st=$?"

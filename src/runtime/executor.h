@@ -996,11 +996,15 @@ private:
 	// Whether a file redirection's target is globbed: where may_fail_to_match
 	// says so, and in bash wherever a pattern is written in it (#469).
 	[[nodiscard]] bool may_glob_target(std::string_view text) const noexcept {
-		return may_fail_to_match(text) ||
+		if (text.size() > 1 && text[0] == '=' && _state.opts().on(zsh_opt::opt::equals))
+			[[unlikely]]
+			return true;
+		// An unquoted `$(cmd)` splits into as many files as it names.
+		return (_state.opts().on(zsh_opt::opt::nomatch) && may_glob(text, true)) ||
 		       (_state.opts().on(zsh_opt::opt::basharrays) && bash_target_may_split(text));
 	}
 	[[nodiscard]] bool bash_target_may_split(std::string_view text) const;
-	[[nodiscard]] bool may_glob(std::string_view text) const noexcept;
+	[[nodiscard]] bool may_glob(std::string_view text, bool splits = false) const noexcept;
 	// zsh's cshnullglob (#338): a command, `for` list or array whose patterns
 	// all matched nothing fails as nomatch does, worded `no match`.
 	void check_csh_null_glob(expander& ex) noexcept {

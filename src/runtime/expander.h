@@ -2,6 +2,7 @@
 
 #include "runtime/zsh_tables.h"
 #include "runtime/arithmetic.h"
+#include "leshtl/function_ref.h"
 #include "leshtl/heap.h"
 #include "runtime/pattern.h"
 #include "runtime/zpattern.h"
@@ -1549,5 +1550,8 @@ private:
 	};
 	substitution_memory* _subst = nullptr;
 };
+
+// `text`'s words as `(z)` splits it, for $historywords.
+void each_line_word(std::string_view text, tl::function_ref<void(std::string_view)> fn);
 
 } // namespace lesh::runtime

@@ -976,6 +976,8 @@ int edit_for_fc(shell_state& state, std::string_view editor, const tl::string& t
 int run_fc(shell_state& state, char** argv, source_runner run, void* self) {
 	if (state.current_emulation().shell == emulation::bash)
 		return run_bash_fc(state, argv, run, self);
+	if (state.current_emulation().shell != emulation::sh)
+		return run_zsh_fc(state, argv, run, self);
 	bool list = false;
 	bool numbers = true;
 	bool reverse = false;

@@ -1235,8 +1235,8 @@ TEST(UiPty, FcListsReRunsAndRecordsWhatRan) {
 		ASSERT_TRUE(shell.wait_for(kPrompt, 3));
 
 		shell.type("fc -l\r");
-		EXPECT_TRUE(shell.wait_for_uncoloured("1\t echo first-$((1+1))\r\n"
-		                                      "2\t echo second-$((2+2))\r\n"))
+		EXPECT_TRUE(shell.wait_for_uncoloured("    1  echo first-$((1+1))\r\n"
+		                                      "    2  echo second-$((2+2))\r\n"))
 			<< shell.uncoloured();
 		ASSERT_TRUE(shell.wait_for(kPrompt, 4));
 
@@ -1262,6 +1262,48 @@ TEST(UiPty, FcListsReRunsAndRecordsWhatRan) {
 	EXPECT_EQ(entries, (std::vector<std::string>{"echo again-$((1+1))", "fc -l",
 	                                             "echo second-$((2+2))",
 	                                             "echo first-$((1+1))"}));
+}
+
+// zsh's `history`, `r`, `print -s` and $history at a prompt (#347): the running
+// line has $HISTCMD's number and is not listed, and a line `print -s` adds comes
+// after the one that added it.
+TEST(UiPty, HistoryListsRunsAgainAndTakesLines) {
+	const scratch_home home{kRc};
+	{
+		shell_on_a_pty shell{home};
+		ASSERT_TRUE(shell.alive());
+		ASSERT_TRUE(shell.wait_for(kPrompt));
+		shell.type("echo first-$((1+1))\r");
+		ASSERT_TRUE(shell.wait_for("first-2"));
+		ASSERT_TRUE(shell.wait_for(kPrompt, 2));
+		shell.type("print -s 'echo pushed-$((2+2))'\r");
+		ASSERT_TRUE(shell.wait_for(kPrompt, 3));
+		shell.type("history\r");
+		EXPECT_TRUE(shell.wait_for_uncoloured("    1  echo first-$((1+1))\r\n"
+		                                      "    2  print -s 'echo pushed-$((2+2))'\r\n"
+		                                      "    3  echo pushed-$((2+2))\r\n"))
+			<< shell.uncoloured();
+		ASSERT_TRUE(shell.wait_for(kPrompt, 4));
+		shell.type("print now-$HISTCMD-$#history \"$history[1]\" ${${history[$HISTCMD]}[1,5]}.\r");
+		EXPECT_TRUE(shell.wait_for("now-5-4 echo first-$((1+1)) print.")) << shell.uncoloured();
+		ASSERT_TRUE(shell.wait_for(kPrompt, 5));
+		shell.type("r pushed=again 3\r");
+		EXPECT_TRUE(shell.wait_for("again-4")) << shell.uncoloured();
+		ASSERT_TRUE(shell.wait_for(kPrompt, 6));
+		shell.type("\x04");
+		EXPECT_TRUE(shell.reap().has_value()) << "Ctrl-D did not end the session";
+	}
+
+	lesh::ui::history::store storage;
+	ASSERT_FALSE(storage.open(home.history_dir()).directory_unusable);
+	std::vector<std::string> entries;
+	storage.for_each_newest_first([&](std::string_view entry) {
+		entries.emplace_back(entry);
+		return true;
+	});
+	ASSERT_EQ(entries.size(), 6u);
+	EXPECT_EQ(entries.front(), "echo again-$((2+2))");
+	EXPECT_EQ(entries[3], "echo pushed-$((2+2))");
 }
 
 TEST(UiPty, ControlCCancelsTheLineAndLeavesTheStatusAt130) {

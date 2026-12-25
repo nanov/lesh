@@ -7533,7 +7533,7 @@ bool tree_walking_executor::bash_target_may_split(std::string_view text) const {
 	return false;
 }
 
-bool tree_walking_executor::may_glob(std::string_view text) const noexcept {
+bool tree_walking_executor::may_glob(std::string_view text, bool splits) const noexcept {
 	const bool values = _state.opts().on(zsh_opt::opt::globsubst);
 	for (size_t i = 0; i < text.size(); ++i) {
 		switch (text[i]) {
@@ -7575,6 +7575,8 @@ bool tree_walking_executor::may_glob(std::string_view text) const noexcept {
 					}
 					break;
 				}
+				if (splits && open == '(' && text.substr(i + 1, 2) != "((")
+					return true;
 				const char close = open == '{' ? '}' : ')';
 				int depth = 0;
 				for (++i; i < text.size(); ++i) {

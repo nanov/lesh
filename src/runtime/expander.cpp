@@ -8401,9 +8401,20 @@ bool expander::expand_flagged_rc(std::string_view text, size_t end, std::string_
 // assignment's tildes, at its start and after a colon.
 expansion_status expander::expand_magic_equal(std::string_view text, expand_context ctx,
                                               tl::arena_array<std::string_view>& out) noexcept {
-	const size_t equals = text.find('=');
-	if (equals == std::string_view::npos || _options.on(zsh_opt::opt::basharrays) ||
-	    text.substr(0, equals).find_first_of("'\"\\`$") != std::string_view::npos)
+	// The first `=` that is not quoted, past `'a b'` and `"q r"`.
+	size_t equals = 0;
+	for (char quote = 0; equals < text.size() && (quote != 0 || text[equals] != '='); ++equals) {
+		const char c = text[equals];
+		if (c == '\\' && quote != '\'')
+			++equals;
+		else if (c == quote)
+			quote = 0;
+		else if (quote == 0 && (c == '\'' || c == '"'))
+			quote = c;
+		else if (quote != '\'' && (c == '`' || c == '$'))
+			equals = text.size() - 1;
+	}
+	if (equals >= text.size() || _options.on(zsh_opt::opt::basharrays))
 		return expand_text(text, ctx, out);
 	const expansion_status head = expand_text(text.substr(0, equals + 1), ctx, out);
 	if (head != expansion_status::ok)
@@ -9396,6 +9407,10 @@ expansion_status expander::expand_braces(std::string_view text, expand_context c
 	    _options.on(zsh_opt::opt::equals) && expand_equals(text.substr(1), out)) [[unlikely]]
 		return _fatal_error ? expansion_status::expansion_error : expansion_status::ok;
 	return expand_one(text, ctx, false, out);
+}
+
+void each_line_word(std::string_view text, tl::function_ref<void(std::string_view)> fn) {
+	lex_words(text, false, false, false, [&](std::string_view word) { fn(word); });
 }
 
 } // namespace lesh::runtime

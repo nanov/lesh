@@ -443,13 +443,13 @@ TEST(HashTable, ARememberedPathnameStaysPutWhileTheTableGrows) {
 
 // No history outside an interactive shell, and bash's answers to that.
 TEST_F(UtilityFc, WithNoHistoryListingAndEditingDoNothing) {
-	const outcome r = run("fc -l; echo $?; fc -e true; echo $?; fc; echo $?");
+	const outcome r = run_bash("fc -l; echo $?; fc -e true; echo $?; fc; echo $?");
 	EXPECT_EQ(r.out, "0\n0\n0\n");
 	EXPECT_TRUE(r.err.empty()) << r.err;
 }
 
 TEST_F(UtilityFc, WithNoHistoryDashSFindsNoCommand) {
-	const outcome r = run("fc -s; echo $?; fc -s a=b; echo $?");
+	const outcome r = run_bash("fc -s; echo $?; fc -s a=b; echo $?");
 	EXPECT_EQ(r.out, "1\n1\n");
 	EXPECT_NE(r.err.find("fc: no command found"), std::string::npos) << r.err;
 }

@@ -142,7 +142,7 @@ TEST_F(PrintTest, TheSlowPathOptions) {
 
 TEST_F(PrintTest, RefusedOptionsPrintNothing) {
 	int status = -1;
-	for (const char* letter : {"z", "s", "b", "S"}) {
+	for (const char* letter : {"z", "b"}) {
 		EXPECT_EQ(capture(std::string("print -l") + letter + " a", &status), "") << letter;
 		EXPECT_EQ(status, 2) << letter;
 	}

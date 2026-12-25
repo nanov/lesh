@@ -1196,7 +1196,7 @@ y=w; x=$(echo "h $y" $#); echo "[$x]"
 	          "[a b] 0\n[a-1\nb-2] 0\n"
 	          "script.sh:3: bad math expression: operator expected at `x'\n[0] 1\n"
 	          "script.sh:printf:4: %z: invalid directive\n[] 1\n[a]\n[a\tb é]\n"
-	          "script.sh:7:1: print: -s: option not supported\n[] 2\n"
+	          "[] 0\n"
 	          "script.sh:pwd:8: bad option: -Z\n[] 1\nd\nd\n"
 	          "script.sh:11:1: test: 1: unexpected operator\n2\n"
 	          "script.sh:12:1: [: missing ]\n2\n1\n[h w 0]\n");

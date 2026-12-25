@@ -1022,8 +1022,25 @@ const shell_state::function_listing& shell_state::functions_listing() const {
 		l.keys.append(name);
 		l.key_ends.push_back(static_cast<uint32_t>(l.keys.size()));
 		// An autoload stub's text is its one command, unindented, as zsh's.
-		syntax::deparse_body(l.values, *def->tree, def->body,
-		                     (def->flags & function_undefined) != 0 ? 0 : 1);
+		const bool stub = (def->flags & function_undefined) != 0;
+		const size_t from = l.values.size();
+		syntax::deparse_body(l.values, *def->tree, def->body, stub ? 0 : 1);
+		if (stub) {
+			// zsh's text here has neither `-z` nor `-k`.
+			constexpr std::string_view kStub = "builtin autoload -X";
+			const std::string_view text = l.values.view().substr(from);
+			if (text.starts_with(kStub)) {
+				tl::string rest;
+				bool letters = true;
+				for (const char c : text.substr(kStub.size())) {
+					letters = letters && c != ' ' && c != '\n';
+					if (!letters || (c != 'z' && c != 'k'))
+						rest.push_back(c);
+				}
+				l.values.resize(from + kStub.size());
+				l.values.append(rest.view());
+			}
+		}
 		l.value_ends.push_back(static_cast<uint32_t>(l.values.size()));
 	}
 	l.fresh = true;
@@ -1239,7 +1256,7 @@ constexpr computed_row kComputedRows[] = {
 	{"BASH", computed::bash_path, kBashHas}, {"BASHPID", computed::bash_pid, kBashHas},
 	{"BASH_SUBSHELL", computed::subshell, kBashHas}, {"BASH_ARGV0", computed::bash_argv0, kBashHas},
 	{"SRANDOM", computed::srandom, kBashHas}, {"BASH_VERSION", computed::bash_version, kBashHas},
-	{"MACHTYPE", computed::bash_machtype, kBashHas}, {"HISTCMD", computed::histcmd, kBashHas},
+	{"MACHTYPE", computed::bash_machtype, kBashHas}, {"HISTCMD", computed::histcmd, kZshHas | kBashHas},
 };
 constexpr name_filter kComputedNames = [] {
 	name_filter names;
@@ -1461,7 +1478,8 @@ bool shell_state::lookup_computed(std::string_view name, std::string_view& value
 		case computed::bash_argv0: value = script_name_value(); return true;
 		case computed::histcmd:
 			length = std::snprintf(text, room, "%llu",
-			                       static_cast<unsigned long long>(bash_history_number(*this)));
+			                       static_cast<unsigned long long>(like_zsh() ? zsh_history_number(*this)
+			                                                                   : bash_history_number(*this)));
 			break;
 		case computed::srandom: {
 			uint32_t number = 0;
@@ -2271,6 +2289,10 @@ size_t shell_state::describe_parameter(std::string_view name, char* out,
 		put("array-readonly-hide-hideval-special");
 		return n;
 	}
+	if (name == "dirstack" && zsh_array_named(name) == zsh_array::dirstack) {
+		put("array-hide-hideval-special");
+		return n;
+	}
 	const uint8_t attrs = attributes(name);
 	std::string_view scalar;
 	std::string_view array;
@@ -2320,7 +2342,8 @@ size_t shell_state::describe_parameter(std::string_view name, char* out,
 		put("special");
 	else if (v.is_hash() && computed_hash(name))
 		put(name == "builtins" || name == "parameters" || name == "modules" || name == "sysparams" ||
-		            name == "terminfo"
+		            name == "terminfo" || name == "history" || name == "functions_source" ||
+		            name == "dis_functions_source" || name == "dis_builtins" || name.starts_with("job")
 		        ? "readonly-hide-hideval-special"
 		        : "hide-hideval-special");
 	return n;
@@ -3223,6 +3246,12 @@ bool shell_state::set_array(std::string_view name, std::span<const std::string_v
 		});
 	if (holds_hash(*v)) [[unlikely]]
 		return fill_hash(*v, elements, false);
+	if (created && kZshHashNames.may_have(name)) [[unlikely]] {
+		erase_variable(v);
+		if (computed_hash(name))
+			return fill_computed_hash(name, elements, false);
+		v = array_target(name, created);
+	}
 	if (fill_array(*v, elements, false)) {
 		if ((v->attrs & attr_unique) != 0) [[unlikely]]
 			make_unique(*v);
@@ -3245,6 +3274,12 @@ bool shell_state::append_array(std::string_view name, std::span<const std::strin
 		});
 	if (holds_hash(*v)) [[unlikely]]
 		return fill_hash(*v, elements, true);
+	if (created && kZshHashNames.may_have(name)) [[unlikely]] {
+		erase_variable(v);
+		if (computed_hash(name))
+			return fill_computed_hash(name, elements, true);
+		v = array_target(name, created);
+	}
 	if (fill_array(*v, elements, true)) {
 		if ((v->attrs & attr_unique) != 0) [[unlikely]] {
 			const auto count = static_cast<uint32_t>(storage_of(*v).ends.size());
@@ -4428,6 +4463,51 @@ bool shell_state::fill_hash(variable& v, std::span<const std::string_view> pairs
 	}
 	h.declared_only = false;
 	v.assigned = true;
+	return true;
+}
+
+bool shell_state::fill_computed_hash(std::string_view name, std::span<const std::string_view> pairs,
+                                     bool append) {
+	const zsh_hash which = computed_hash_named(name);
+	// zsh's `=` puts other aliases and named directories in place of the old
+	// ones, but nothing takes a function or an option away, and an empty list
+	// changes nothing.
+	const bool one_by_one = which == zsh_hash::options || which == zsh_hash::commands ||
+	                        which == zsh_hash::functions;
+	const bool written = one_by_one || which == zsh_hash::aliases ||
+	                     which == zsh_hash::galiases || which == zsh_hash::saliases ||
+	                     which == zsh_hash::nameddirs;
+	if (!written)
+		return false;  // read-only, as zsh's are
+	if ((pairs.size() & 1) != 0) {
+		t_refusal = kOddPairs;
+		return false;
+	}
+	// The pairs may view the very table (`aliases=("${(@kv)aliases}")`).
+	tl::vector<tl::string> held;
+	held.reserve(pairs.size());
+	for (const std::string_view p : pairs)
+		held.emplace_back(p);
+	if (!append && !one_by_one && !held.empty()) {
+		const function_listing& was = computed_listing(name);
+		tl::vector<tl::string> gone;
+		for (uint32_t i = 0; i < was.key_ends.size(); ++i) {
+			const uint32_t from = i == 0 ? 0 : was.key_ends[i - 1];
+			const std::string_view key = was.keys.view().substr(from, was.key_ends[i] - from);
+			bool stays = false;
+			for (size_t k = 0; k < held.size() && !stays; k += 2)
+				stays = held[k].view() == key;
+			if (!stays)
+				gone.emplace_back(key);
+		}
+		for (const tl::string& key : gone)
+			unset_table_key(which, key.view());
+	} else if (!append && which == zsh_hash::commands && !held.empty()) {
+		_commands.clear();
+	}
+	for (size_t i = 0; i < held.size(); i += 2)
+		if (!set_key(name, held[i].view(), held[i + 1].view(), false))
+			return false;
 	return true;
 }
 

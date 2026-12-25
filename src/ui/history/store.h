@@ -287,6 +287,17 @@ public:
 	// when nothing is pending or `cmd` is blank.
 	bool replace_pending(std::string_view cmd);
 
+	// zsh's `print -s` (#347): a line nobody typed. While a typed line runs it
+	// waits and goes in after that one is finished, so Up finds it first.
+	void append(std::string_view cmd, std::string_view cwd);
+
+	// The line running now, or empty.
+	[[nodiscard]] std::string_view pending() const noexcept {
+		return _new_items.empty() || !_rows[_new_items.back()].pending
+		           ? std::string_view{}
+		           : std::string_view{_rows[_new_items.back()].cmd};
+	}
+
 	// Flushes every unwritten resolved item to the log. Called on interactive
 	// exit.
 	//
@@ -717,6 +728,12 @@ private:
 	// A merge, an ephemeral item's removal and a vacuum change this list and
 	// stamp the rows; no walk reads it.
 	tl::vector<std::uint32_t> _new_items;
+	// append's lines that wait for the pending one.
+	struct waiting_line {
+		tl::small_string cmd;
+		tl::small_string cwd;
+	};
+	tl::vector<waiting_line> _after_pending;
 	// The write cursor: everything in `_new_items` below it has been offered to
 	// the log.
 	std::size_t _first_unwritten = 0;

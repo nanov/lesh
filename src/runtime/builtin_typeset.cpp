@@ -61,74 +61,6 @@ bool is_name(std::string_view text) noexcept {
 	return true;
 }
 
-// `-m`'s pattern with zsh's `(a|b)` groups, which the pattern engine does not
-// read: each group is tried one alternative at a time. add-zsh-hook -L lists
-// with `typeset -mp "(chpwd|precmd|...)_functions"`. A pattern longer than the
-// buffer, or nested deeper than it is sensible to try, matches as written.
-bool match_with_groups(std::string_view pattern, std::string_view name, int depth = 0) noexcept {
-	size_t open = std::string_view::npos;
-	size_t close = 0;
-	for (size_t i = 0; i < pattern.size() && open == std::string_view::npos; ++i) {
-		if (pattern[i] == '\\') {
-			++i;
-			continue;
-		}
-		if (pattern[i] != '(')
-			continue;
-		// A group of one alternative is a group too: `-L chpwd` lists
-		// `(chpwd)_functions`.
-		int level = 0;
-		for (size_t j = i; j < pattern.size(); ++j) {
-			const char c = pattern[j];
-			if (c == '\\') {
-				++j;
-			} else if (c == '(') {
-				++level;
-			} else if (c == ')' && --level == 0) {
-				open = i;
-				close = j;
-				break;
-			}
-		}
-	}
-	char built[512];
-	if (open == std::string_view::npos || depth > 8 || pattern.size() >= sizeof(built))
-		return pattern_match(pattern, name);
-	const std::string_view before = pattern.substr(0, open);
-	const std::string_view after = pattern.substr(close + 1);
-	size_t from = open + 1;
-	int level = 0;
-	for (size_t j = open + 1; j <= close; ++j) {
-		const char c = pattern[j];
-		if (c == '\\') {
-			++j;
-			continue;
-		}
-		if (c == '(') {
-			++level;
-			continue;
-		}
-		if (c == ')' && level > 0) {
-			--level;
-			continue;
-		}
-		if ((c != '|' || level != 0) && j != close)
-			continue;
-		const std::string_view alternative = pattern.substr(from, j - from);
-		size_t n = 0;
-		std::memcpy(built + n, before.data(), before.size());
-		n += before.size();
-		std::memcpy(built + n, alternative.data(), alternative.size());
-		n += alternative.size();
-		std::memcpy(built + n, after.data(), after.size());
-		n += after.size();
-		if (match_with_groups(std::string_view{built, n}, name, depth + 1))
-			return true;
-		from = j + 1;
-	}
-	return false;
-}
-
 using attr = shell_state::attribute;
 
 // One of these builtins' diagnostics: `who: message` positioned as every
@@ -1390,7 +1322,7 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 		for (char** p = first; *p != nullptr; ++p) {
 			const std::string_view pattern{*p};
 			for (const auto& row : rows) {
-				if (!row.assigned || !listed(row) || !match_with_groups(pattern, row.name))
+				if (!row.assigned || !listed(row) || !state.name_matches(pattern, row.name))
 					continue;
 				if (o.changes()) {
 					if ((o.show | o.show_off) != 0)
@@ -1912,6 +1844,16 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 				if (o.readonly_on)
 					state.mark_readonly(name);
 				continue;
+			}
+			if (created && make_local && !list && !bash &&
+			    (op != nullptr ? op->values[0].view() : value).empty()) [[unlikely]] {
+				// `local path=` is an empty array, where `path=` has one empty element.
+				if (shell_state::tie_view t; state.tie_of(name, t) && name == t.array) {
+					(void)state.set_array(name, {});
+					if (o.readonly_on)
+						state.mark_readonly(name);
+					continue;
+				}
 			}
 			if (hash && !list) {
 				// bash's `declare -A h=v` is `h[0]=v`; zsh refuses a scalar.
