@@ -89,6 +89,7 @@ enum entry_kind : std::uint8_t {
 	entry_directory = 1u << 0,
 	entry_executable = 1u << 1,  // a regular file `access(X_OK)` allows
 	entry_symlink = 1u << 2,
+	entry_unsaid = 1u << 3,  // there was no time to ask (#477)
 };
 
 // One directory's entries, sorted by name. `.` and `..` are never in it.
@@ -148,6 +149,11 @@ public:
 	// A regular file, from the listing alone: for who asks about directories only.
 	[[nodiscard]] static bool is_file(const row& one) noexcept;
 
+	// FROM A CHILD'S WORDS (#477): `names` is each name behind whatever path it was
+	// found under, a NUL after each, and `kinds` a letter for each, as far as there
+	// was time (`slow_paths`). `kind_of` then answers what was said.
+	void told(std::string_view names, std::string_view kinds);
+
 private:
 	friend class directory_cache;
 
@@ -156,6 +162,7 @@ private:
 	bool read(std::string_view path);
 	void clear() noexcept;
 	void release() noexcept;
+	void sort();
 
 	tl::small_string _path;  // as opened, with a trailing slash; for `stat`ing an entry
 	tl::small_string _names;
@@ -171,6 +178,7 @@ private:
 	const std::uint32_t* _epoch = nullptr;
 	slow_paths* const* _slow = nullptr;  // the cache's
 	bool _loaded = false;
+	bool _told = false;
 };
 
 class directory_cache {
@@ -198,7 +206,7 @@ public:
 
 	// WHAT MAY NOT ANSWER (#474), borrowed; null, and every file is asked. A
 	// directory it does not call local is never kept or watched: a completion
-	// reads it each time, when it may.
+	// asks it for the listing each time (#477).
 	void set_slow(slow_paths* slow) noexcept { _slow = slow; }
 
 	// --- The `$PATH` side --------------------------------------------------
@@ -252,7 +260,8 @@ public:
 	// --- The listing side --------------------------------------------------
 
 	// `directory`'s listing (empty is the working directory), null when it cannot
-	// be read. Valid until the next call into the cache.
+	// be read, or not yet (`slow_paths::pending`). Valid until the next call into
+	// the cache.
 	[[nodiscard]] const directory_listing* listing(std::string_view directory);
 	// Whether `listing(directory)` answers without a directory read, right now
 	// (#457).
@@ -303,6 +312,8 @@ private:
 	void check_working_directory() noexcept;
 	void drop_listings() noexcept;
 	[[nodiscard]] const directory_listing* read_uncached(std::string_view directory);
+	// The listing of one that `slow_paths` says may not answer.
+	[[nodiscard]] const directory_listing* read_slow(std::string_view directory, bool named);
 
 	// Whether `directory` is read without waiting.
 	[[nodiscard]] bool local(std::string_view directory) const;

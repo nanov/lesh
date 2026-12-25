@@ -229,8 +229,9 @@ public:
 		}
 		for (const std::string_view one : named)
 			_wanted.append("\n").append(one);
-		if (_wanted == _for && std::all_of(_files.begin(), _files.end(), [](const file& one) {
-			    return file_stamp::of(one.path) == one.stamp;
+		if (_wanted == _for && std::all_of(_files.begin(), _files.end(), [&](const file& one) {
+			    return (!one.slow || request.may_read(one.path, true))
+			           && file_stamp::of(one.path) == one.stamp;
 		    }))
 			return _targets;
 		_for.assign(_wanted);
@@ -252,6 +253,7 @@ private:
 	struct file {
 		tl::small_string path;
 		file_stamp stamp;
+		bool slow = false;  // to be asked about before it is looked at
 	};
 	static constexpr std::size_t k_most_files = 32;
 
@@ -267,10 +269,11 @@ private:
 			_for.clear();  // to be read again
 			return;
 		}
+		const bool slow = request.slow != nullptr && request.slow->was_slow();
 		tl::small_string text;
 		file_stamp stamp;
 		const bool any = read_regular(path, text, _left, stamp);
-		_files.push_back({path, stamp});
+		_files.push_back({path, stamp, slow});
 		if (!any)
 			return;
 		_left -= text.size();

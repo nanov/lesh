@@ -93,6 +93,40 @@ bool directory_listing::read(std::string_view path) {
 		_rows.push_back(one);
 	}
 	::closedir(dir);
+	sort();
+	return true;
+}
+
+void directory_listing::told(std::string_view names, std::string_view kinds) {
+	clear();
+	_told = true;
+	_names.reserve(names.size());
+	for (std::size_t at = 0; !names.empty(); ++at) {
+		const std::size_t end = names.find('\0');
+		std::string_view name = names.substr(0, end);
+		names.remove_prefix(end == std::string_view::npos ? names.size() : end + 1);
+		name.remove_prefix(name.rfind('/') + 1);
+		const char said = at < kinds.size() ? kinds[at] : '?';
+		// A pattern that matched nothing stands for itself, and is no file.
+		if (name.empty() || name == "." || name == ".." || name.size() > UINT16_MAX || said == '-'
+		    || (said == '?' && (name == "*" || name == ".*")))
+			continue;
+		row one;
+		one.offset = static_cast<std::uint32_t>(_names.size());
+		one.length = static_cast<std::uint16_t>(name.size());
+		one.kind = said == '?'                  ? entry_unsaid
+		           : said == 'd' || said == 'D' ? entry_directory
+		           : said == 'x' || said == 'X' ? entry_executable
+		                                        : 0;
+		if (said >= 'A' && said <= 'Z')
+			one.kind |= entry_symlink;
+		_names.append(name);
+		_rows.push_back(one);
+	}
+	sort();
+}
+
+void directory_listing::sort() {
 	const char* base = _names.data();
 	std::sort(_rows.begin(), _rows.end(), [base](const row& a, const row& b) {
 		return std::string_view{base + a.offset, a.length}
@@ -110,7 +144,6 @@ bool directory_listing::read(std::string_view path) {
 		});
 	}
 	_loaded = true;
-	return true;
 }
 
 void directory_listing::folded_range(std::string_view lowered, const std::uint32_t*& first,
@@ -179,7 +212,7 @@ std::uint32_t directory_listing::epoch() const noexcept {
 
 bool directory_listing::wants_count() const noexcept {
 #ifdef __APPLE__
-	return _rows.size() >= 16 && _learned != epoch();
+	return !_told && _rows.size() >= 16 && _learned != epoch();
 #else
 	return false;
 #endif
@@ -195,7 +228,7 @@ void directory_listing::expect(std::size_t files) const noexcept {
 }
 
 std::uint8_t directory_listing::kind_of(const row& one) const noexcept {
-	if (one.epoch == epoch())
+	if (_told || one.epoch == epoch())
 		return one.kind;
 	std::uint8_t kind = 0;
 	// `d_type` WHERE IT IS TRUSTWORTHY, `stat` where it is not - the rule and the
@@ -218,11 +251,21 @@ std::uint8_t directory_listing::kind_of(const row& one) const noexcept {
 		full[_path.size() + one.length] = '\0';
 		bool regular = false;
 #ifdef DT_UNKNOWN
-		// A LINK MAY LEAD INTO A MOUNT, from any directory. Not kept: it may be
-		// let through a moment later.
-		if (one.type != DT_REG && _slow != nullptr && *_slow != nullptr
-		    && !(*_slow)->may_read({full, _path.size() + one.length}, false, &regular))
-			return kind;
+		// A LINK MAY LEAD INTO A MOUNT, from any directory. While nobody knows
+		// where to, that is not kept: a child may say a moment later.
+		if (one.type != DT_REG && _slow != nullptr && *_slow != nullptr) {
+			bool here = true;
+			const std::optional<std::uint8_t> said =
+				(*_slow)->kind({full, _path.size() + one.length}, here, regular);
+			if (!here) {
+				if (!said.has_value())
+					return kind;
+				one.kind = kind | *said;
+				if (_epoch != nullptr)
+					one.epoch = *_epoch;
+				return one.kind;
+			}
+		}
 #endif
 		struct ::stat info {};
 		if (regular) {
@@ -368,6 +411,12 @@ const directory_listing* directory_cache::read_uncached(std::string_view directo
 	return &_scratch;
 }
 
+const directory_listing* directory_cache::read_slow(std::string_view directory, bool named) {
+	bool here = false;
+	const directory_listing* const said = _slow->entries(directory, named, here);
+	return here ? read_uncached(directory) : said;
+}
+
 // --- The `$PATH` side -------------------------------------------------------
 
 void directory_cache::retarget_path(std::string_view path) {
@@ -468,7 +517,7 @@ const directory_listing* directory_cache::path_listing(std::size_t index) {
 		return nullptr;
 	path_element& one = *_path[index];
 	if (!one.listing._loaded && !local(one.directory))
-		return _slow->may_read(one.directory) ? read_uncached(one.directory) : nullptr;
+		return read_slow(one.directory, false);
 	if (keep(one))
 		return &one.listing;
 	return one.state == element_state::uncached ? read_uncached(one.directory) : nullptr;
@@ -645,7 +694,7 @@ bool directory_cache::listing_held(std::string_view directory) {
 const directory_listing* directory_cache::listing(std::string_view directory) {
 	drain_listings();
 	if (!local(directory))
-		return read_uncached(directory);
+		return read_slow(directory, true);
 	const bool relative = !is_absolute(directory);
 	if (relative)
 		check_working_directory();

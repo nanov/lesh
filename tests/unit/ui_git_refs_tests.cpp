@@ -529,7 +529,10 @@ TEST_F(UiGitRefs, ARepositoryOnAServerIsAskedAboutByAChildFirst) {
 	for (int i = 0; i < 50'000; ++i)
 		packed += kHash + " refs/heads/t" + std::to_string(i) + "\n";
 	put(".git/packed-refs", packed);
-	EXPECT_FALSE(ask("git switch ", patience::may_wait).waiting);
+	EXPECT_TRUE(ask("git switch ", patience::may_wait).waiting) << "one answer is for one key";
+	ASSERT_TRUE(slow.step());
+	done(userdata, outcome);
+	EXPECT_FALSE(ask("git switch ", patience::waited).waiting);
 	EXPECT_FALSE(providers.read_step());
 	completer.set_slow(nullptr);
 }

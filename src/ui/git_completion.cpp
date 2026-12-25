@@ -446,7 +446,17 @@ struct git_completion::state {
 	tl::small_string program;
 	source_stamp stamp;
 	spec_cache cache;
+	// On a disk that may not answer (#477): the cache's, else null; and whether the
+	// completion that runs may read it.
+	slow_paths* slow_cache = nullptr;
+	bool cache_answers = true;
+	bool program_slow = false;
+	const spec::command_spec* built_with = nullptr;
 
+	// Whether an entry may be written now.
+	[[nodiscard]] bool may_write() {
+		return slow_cache == nullptr || slow_cache->settled(cache.directory());
+	}
 	void locate(const provider_request& request);
 	const answer& want(std::string_view path, const git_completion& owner);
 	void build(const spec::command_spec* fish);
@@ -500,8 +510,10 @@ void git_completion::set_clock(git_changes::clock_fn now) {
 				found.clear();
 				continue;
 			}
-			if (stamp_file(found.c_str(), now) && ::access(found.c_str(), X_OK) == 0)
+			if (stamp_file(found.c_str(), now) && ::access(found.c_str(), X_OK) == 0) {
+				program_slow = !here;
 				break;
+			}
 			found.clear();
 		}
 	}
@@ -527,6 +539,8 @@ void git_completion::set_clock(git_changes::clock_fn now) {
 		(void)knowledge->variable("XDG_CACHE_HOME", xdg);
 		(void)knowledge->variable("HOME", home);
 		cache = spec_cache{spec_cache::directory_for(xdg, home)};
+		if (request.slow != nullptr && request.slow->table().spelled_on(cache.directory()) != nullptr)
+			slow_cache = request.slow;
 	}
 	if (found == program
 	    && (found.empty()
@@ -544,6 +558,17 @@ void git_completion::set_clock(git_changes::clock_fn now) {
 
 namespace {
 
+// A PROGRAM ON A SERVER is read by whoever starts it, and a spawn does that on the
+// thread that spawns (#477).
+[[gnu::cold]] void start_from_a_shell(lua::run_spec& run) {
+	tl::vector<tl::small_string> argv;
+	for (const std::string_view word : {"/bin/sh", "-c", "exec \"$0\" \"$@\""})
+		argv.emplace_back(word);
+	for (tl::small_string& word : run.argv)
+		argv.push_back(std::move(word));
+	run.argv = std::move(argv);
+}
+
 // `stash push` as the cache names it: `git-stash-push`.
 void entry_name(std::string_view path, tl::small_string& into) {
 	into.assign("git");
@@ -559,7 +584,7 @@ void entry_name(std::string_view path, tl::small_string& into) {
 const answer& git_completion::state::want(std::string_view path, const git_completion& owner) {
 	answer& one = answers[path];
 	// A typed word becomes a file name in the cache, so one with a slash does not go on.
-	if (one.is != answer::status::unasked || program.empty() || !cache.enabled()
+	if (one.is != answer::status::unasked || program.empty() || !cache.enabled() || !cache_answers
 	    || path.find('/') != std::string_view::npos)
 		return one;
 	tl::small_string name;
@@ -1139,8 +1164,22 @@ bool git_completion::complete(const provider_request& asked, provider_sink& sink
 	state& s = state_for(asked);
 	provider_request request = asked;
 	const spec::command_spec* const fish =
-		_fish == nullptr ? nullptr : _fish->spec("git", request.knowledge);
+		_fish == nullptr ? nullptr : _fish->spec("git", request.knowledge, request.slow);
 
+	if (s.slow_cache != nullptr) {
+		const bool answers = request.may_read_own(s.cache.directory());
+		if (!answers && request.slow->pending())
+			return true;
+		// What was passed over meanwhile is looked for now.
+		if (answers && !s.cache_answers) {
+			s.open.clear();
+			s.spec = nullptr;
+		}
+		s.cache_answers = answers;
+	}
+	// The fish file may have come later than the rest.
+	if (std::exchange(s.built_with, fish) != fish)
+		s.spec = nullptr;
 	if (s.spec == nullptr)
 		s.build(fish);
 	if (request.refs != nullptr && !meant(request))
@@ -1276,6 +1315,8 @@ bool git_completion::state::may_ask(std::string_view path) const {
 	run.own_group = true;
 	run.timeout = kSeconds;
 	run.max_bytes = kMostOutput;
+	if (program_slow)
+		start_from_a_shell(run);
 	return owner._run(owner._runner, run, &git_completion::answered,
 	                  const_cast<git_completion*>(&owner));
 }
@@ -1286,7 +1327,7 @@ bool git_completion::state::may_ask(std::string_view path) const {
 	state& s = *_state;
 	bool saved = false;
 	s.answers.for_each([&](std::string_view path, answer& one) {
-		if (saved || !one.unsaved)
+		if (saved || !one.unsaved || !s.may_write())
 			return;
 		s.save(path, one);
 		saved = true;
@@ -1299,12 +1340,14 @@ bool git_completion::state::may_ask(std::string_view path) const {
 	if (s.changed.owed()) {
 		lua::run_spec run;
 		s.changed.put(s.program, run);
+		if (s.program_slow)
+			start_from_a_shell(run);
 		s.asking_changes = !s.program.empty() && _run(_runner, run, &git_completion::changes_answered, this);
 		if (!s.asking_changes)
 			take_changes(nullptr);
 		return true;
 	}
-	if (s.queue.empty())
+	if (s.queue.empty() || !s.may_write())
 		return false;
 	const tl::small_string path = std::move(s.queue.front());
 	s.queue.erase(s.queue.begin());

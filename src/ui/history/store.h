@@ -299,6 +299,21 @@ public:
 	// NO VACUUM. `save()` never rewrites `history.data` - see the seam below.
 	bool save();
 
+	// FOR A DIRECTORY ON A SERVER (#477): `gate` says whether the files may be used
+	// now. While it does not, a resolved item waits here and nothing is opened;
+	// `write_waiting` is for the moment it does. The vacuum is one step then, for no
+	// file of it may be left open between two answers. No gate, and nothing waits.
+	using gate_fn = bool (*)(void*);
+	void set_gate(gate_fn gate, void* userdata) noexcept {
+		_gate = gate;
+		_gate_userdata = userdata;
+	}
+	void write_waiting();
+	// Whether an item is not written that `save` would write.
+	[[nodiscard]] bool waiting() const noexcept {
+		return _first_unwritten < _new_items.size() && !_rows[_new_items[_first_unwritten]].pending;
+	}
+
 	// --- Staleness (#195, ADR-0010 §Locking and staleness) -------------------
 
 	// The descriptor the ui loop's `watch` topic polls, or -1 when this history
@@ -795,6 +810,8 @@ private:
 	// `save_unless_disabled`).
 	int _vacuum_countdown = -1;
 	std::size_t _vacuums = 0;
+	gate_fn _gate = nullptr;
+	void* _gate_userdata = nullptr;
 	bool _automatic_vacuum = true;
 	bool _vacuum_in_steps = false;
 	bool _vacuum_owed = false;

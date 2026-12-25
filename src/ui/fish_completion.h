@@ -159,9 +159,11 @@ public:
 	// `command`'s spec, read and compiled on its first question; null when no
 	// directory has a file for it, or the file says nothing usable.
 	// `knowledge` answers `$HOME` and `$__fish_data_dir` when the search path
-	// is first resolved.
+	// is first resolved. A directory that `slow` does not let through now is passed
+	// over, and then nothing is remembered for `command` (#477).
 	[[nodiscard]] const spec::command_spec* spec(std::string_view command,
-	                                             const shell_knowledge* knowledge);
+	                                             const shell_knowledge* knowledge,
+	                                             slow_paths* slow = nullptr);
 	// What became of the lines of `command`'s file, once read; null before.
 	[[nodiscard]] const fish_coverage* coverage(std::string_view command) const noexcept;
 
@@ -177,7 +179,8 @@ public:
 		_owe_userdata = userdata;
 	}
 	[[nodiscard]] bool stores_owed() const noexcept { return !_owed.empty(); }
-	// Writes one owed entry; false when none was owed.
+	// Writes one owed entry; false when none was owed, or its disk is to be asked
+	// first (`slow_paths::settled`).
 	bool store_step();
 
 	// What has been parsed this session, for the tests and the bench.
@@ -199,8 +202,8 @@ private:
 
 	void store(std::string_view command, const slot& from);
 
-	void resolve(const shell_knowledge* knowledge);
-	void watch_directories() noexcept;
+	void resolve(const shell_knowledge* knowledge, slow_paths* slow);
+	void watch_directories(slow_paths* slow) noexcept;
 
 	tl::vector<tl::small_string> _directories;
 	bool _resolved = false;
@@ -209,6 +212,7 @@ private:
 	spec_cache _cache;
 	owe_fn _owe = nullptr;
 	void* _owe_userdata = nullptr;
+	slow_paths* _slow = nullptr;  // null, too, for a cache no server has
 	tl::vector<tl::small_string> _owed;  // commands whose entry is owed
 	tl::small_string _path;
 	tl::small_string _source;

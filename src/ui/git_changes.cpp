@@ -75,6 +75,12 @@ void git_changes::ask_ahead(const place& where) {
 void git_changes::put(std::string_view program, lua::run_spec& run) {
 	const auto say = [&](std::string_view word) { run.argv.emplace_back(word); };
 	say(program);
+	// GIT GOES THERE ITSELF: a directory given to the spawn is entered on the thread
+	// that spawns, which a server that is gone would hold (#477).
+	if (!_directory.empty()) {
+		say("-C");
+		say(_directory);
+	}
 	say("--no-pager");
 	say("-c");
 	say("core.fsmonitor=false");  // may name a program
@@ -111,8 +117,7 @@ void git_changes::put(std::string_view program, lua::run_spec& run) {
 	for (const std::string_view name : {"GIT_TRACE", "GIT_TRACE_SETUP", "GIT_TRACE_PERFORMANCE",
 	                                    "GIT_TRACE2", "GIT_TRACE2_EVENT", "GIT_TRACE2_PERF"})
 		run.env.emplace_back(tl::small_string{name}, std::nullopt);
-	if (!_directory.empty())
-		run.cwd = _directory;
+	run.cwd = tl::small_string{"/"};
 	run.capture_stderr = false;
 	run.own_group = true;
 	run.timeout = k_seconds;

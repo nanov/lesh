@@ -353,7 +353,7 @@ void completion_usage::directories_in(std::string_view base) {
 	if (_directories == nullptr || !normalize(base, _unquoted))
 		return;
 	if (!std::exchange(_refreshed, true))
-		_directories->refresh();
+		_directories->refresh_for_completion();
 	const std::string_view above{_unquoted};
 	_directories->for_each([&](std::string_view path, double rank, std::uint64_t last) {
 		if (path.size() < above.size() + 2 || path.substr(0, above.size()) != above

@@ -197,6 +197,24 @@ public:
 	// replaced - the whole new log.
 	void refresh();
 
+	// As the history's (`store::set_gate`): a visit waits, and is not ranked, until
+	// `gate` lets it be written.
+	using gate_fn = bool (*)(void*);
+	void set_gate(gate_fn gate, void* userdata) noexcept {
+		_gate = gate;
+		_gate_userdata = userdata;
+	}
+	void write_waiting() {
+		if (!_pending.empty())
+			refresh();
+	}
+	// A completion's refresh. Under a gate it takes the table as it is: siblings'
+	// visits come with this shell's next one, and `z` looks for itself.
+	void refresh_for_completion() {
+		if (_gate == nullptr)
+			refresh();
+	}
+
 	// Rewrites the log as one import frame per entry, under the lock. Runs on
 	// its own when the log holds many more frames than entries; public for the
 	// tests.
@@ -304,6 +322,8 @@ private:
 	tl::vector<std::byte> _foreign;
 	std::size_t _foreign_frames = 0;
 	tl::function_ref<void()> _compaction_hook;
+	gate_fn _gate = nullptr;
+	void* _gate_userdata = nullptr;
 
 	std::size_t _compactions = 0;
 	std::size_t _rereads = 0;

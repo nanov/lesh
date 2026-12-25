@@ -114,6 +114,10 @@ struct provider_request {
 	[[nodiscard]] bool may_read(std::string_view path, bool named = false) const {
 		return slow == nullptr || slow->may_read(path, named);
 	}
+	// For a file that was read without a look at where it is (`slow_paths`).
+	[[nodiscard]] bool may_read_own(std::string_view path) const {
+		return slow == nullptr || slow->may_read_own(path);
+	}
 
 	[[nodiscard]] std::string_view word(std::size_t at) const noexcept {
 		return at < words.size() ? words[at] : std::string_view{};

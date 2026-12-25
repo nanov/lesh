@@ -1000,7 +1000,9 @@ public:
 	// would reject `/tmp` on a system where /tmp is a symlink to /private/tmp - and
 	// that value is precisely what the logical working directory is for, so a string
 	// comparison here would undo #46 at startup and again on every `pwd`.
-	[[nodiscard]] static bool names_current_directory(std::string_view path);
+	// `device` gets the current directory's, when it does.
+	[[nodiscard]] static bool names_current_directory(std::string_view path,
+	                                                  dev_t* device = nullptr);
 
 	// getcwd, as a string. Empty when the kernel cannot say - a directory that has
 	// been removed under the shell, which is a state `pwd -P` and `cd -e` both have
@@ -1011,7 +1013,7 @@ public:
 	// and the physical one otherwise. `pwd` prints it and `cd` extends a relative
 	// operand onto it, which is why a stale $PWD - what `readonly PWD; cd sub` leaves
 	// behind - must not be believed by either.
-	[[nodiscard]] lesh::tl::string logical_working_directory() const;
+	[[nodiscard]] lesh::tl::string logical_working_directory(dev_t* device = nullptr) const;
 
 	// zsh's directory stack (#347): the entries BELOW the top, which is always
 	// the working directory itself, nearest first. `pushd`, `popd` and `dirs`

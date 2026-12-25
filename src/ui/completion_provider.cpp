@@ -207,7 +207,7 @@ bool provider_registry::dispatch(const provider_request& request, provider_sink&
 	if (_fish != nullptr) {
 		// A FISH FILE THAT SAYS ANYTHING answers for its command, as #308's
 		// reader did: what the spec leaves undeclared is not passed on.
-		if (const spec::command_spec* spec = _fish->spec(command, request.knowledge); spec != nullptr) {
+		if (const spec::command_spec* spec = _fish->spec(command, request.knowledge, request.slow); spec != nullptr) {
 			(void)complete_from_spec(*spec, request, sink);
 			source = provider_source::fish;
 			return true;
