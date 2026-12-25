@@ -2941,7 +2941,8 @@ int expander::literal_word_globs(const syntax::node& n, std::string_view text,
 	     static_cast<syntax::word_role>(n.aux) != syntax::word_role::command_name))
 		return 0;
 	if ((flags & syntax::flag_open_bracket) != 0 && text.size() > 1 &&
-	    _options.on(zsh_opt::opt::badpattern) && !_options.on(zsh_opt::opt::shglob)) {
+	    _options.on(zsh_opt::opt::badpattern) && !_options.on(zsh_opt::opt::shglob) &&
+	    zsh_opt::patterns_off == 0) {
 		report_zsh({}, "bad pattern: %.*s", static_cast<int>(text.size()), text.data());
 		_zsh_error = true;
 		_fatal_error = true;
@@ -3013,6 +3014,10 @@ int expander::glob_zsh(std::string_view pattern, std::string_view field,
                        tl::arena_array<std::string_view>& globbed, bool null_glob,
                        bool report_unmatched, uint8_t walk) {
 	const bool sh = _options.on(zsh_opt::opt::shglob);
+	if (zsh_opt::patterns_off != 0) [[unlikely]] {
+		char* const escaped = _blocks.take(2 * pattern.size() + 1, 1);
+		pattern = {escaped, escape_disabled_patterns(pattern, escaped)};
+	}
 	const uint8_t dialect = static_cast<uint8_t>(
 		zsh_opt::glob_dialect(_options.bits) | (sh ? 0 : pattern_groups | pattern_numeric));
 	if (!sh)
@@ -3114,8 +3119,12 @@ int expander::glob_zsh(std::string_view pattern, std::string_view field,
 			globbed.push({copy, v.size()});
 		}
 		// zsh sorts what the modifiers made, unless an order was asked for.
-		if (q.sort_count == 0 && !q.subscript)
+		const bool by_name = q.sort_count == 1 && q.sorts[0] == 'n';
+		if ((q.sort_count == 0 || by_name) && !q.subscript) {
 			std::sort(globbed.begin() + static_cast<ptrdiff_t>(mark), globbed.end());
+			if (by_name && q.descending[0])
+				std::reverse(globbed.begin() + static_cast<ptrdiff_t>(mark), globbed.end());
+		}
 	}
 	if (q.word_count != 0) {
 		tl::arena_array<std::string_view> values{_pool, globbed.size() - mark};
@@ -3733,6 +3742,35 @@ std::string_view expander::substitute_captured(std::string_view value,
 		}
 	}
 	return pin(std::string_view{built.data(), built.size()});
+}
+
+[[gnu::noinline]] std::string_view expander::replace_pattern(std::string_view value,
+                                                            std::string_view left,
+                                                            std::string_view right,
+                                                            bool global) noexcept {
+	parsed_parameter anchors;
+	parse_replacement(left.substr(0, 2), false, anchors);
+	replace_kind kind = anchors.kind;
+	if (left.starts_with('/'))
+		kind = replace_kind::first;
+	left.remove_prefix(kind == replace_kind::whole ? 2 : kind == replace_kind::first ? 0 : 1);
+	if (global && kind == replace_kind::first)
+		kind = replace_kind::all;
+	const expand_context word{.split = false,
+	                          .fields = false,
+	                          .double_quoted = false,
+	                          .mode = lex_mode::word_interior};
+	expand_context pattern = word;
+	pattern.pattern = true;
+	pattern.literal_values = !_options.on(zsh_opt::opt::globsubst);
+	const std::string_view pat = expand_to_value(left, pattern);
+	char* const scratch =
+		pat.find('\\') != std::string_view::npos ? _blocks.take(pat.size(), 1) : nullptr;
+	const search_pattern search = prepare_search(
+		pat, scratch,
+		static_cast<uint8_t>(dialect_of(pat) |
+		                     (_options.on(zsh_opt::opt::shglob) ? 0 : pattern_groups)));
+	return substitute_captured(value, search, kind, right, word, false);
 }
 
 // ${@#pat} and its kin (#244), out of line for the reason expand_replacement is:
@@ -8509,6 +8547,10 @@ bool expander::expand_flagged_rc(std::string_view text, size_t end, std::string_
 // assignment's tildes, at its start and after a colon.
 expansion_status expander::expand_magic_equal(std::string_view text, expand_context ctx,
                                               tl::arena_array<std::string_view>& out) noexcept {
+	// The bit that brought the word here is `disable -p`'s too.
+	static constexpr auto magic = static_cast<size_t>(zsh_opt::row("magicequalsubst"));
+	if (zsh_opt::patterns_off != 0 && !_params.option_flipped(magic))
+		return expand_text(text, ctx, out);
 	// The first `=` that is not quoted, past `'a b'` and `"q r"`.
 	size_t equals = 0;
 	for (char quote = 0; equals < text.size() && (quote != 0 || text[equals] != '='); ++equals) {

@@ -1199,10 +1199,13 @@ public:
 	};
 	[[nodiscard]] lineno_pin lineno_pin_now() const noexcept { return _lineno_pin; }
 	void set_lineno_pin(lineno_pin pin) noexcept { _lineno_pin = pin; }
+	[[nodiscard]] bool lineno_is_pinned() const noexcept {
+		return _lineno_pin.line != 0 && _lineno_pin.level == scope_level();
+	}
 	void pin_lineno() noexcept { _lineno_pin = {lineno() + 1, scope_level()}; }
 	// The line `$LINENO` says: zsh counts a function's from its definition.
 	[[nodiscard]] uint32_t lineno() const noexcept {
-		if (_lineno_pin.line != 0 && _lineno_pin.level == scope_level())
+		if (lineno_is_pinned())
 			return _lineno_pin.line - 1;
 		const uint32_t line = where().line;
 		return like_zsh() ? naming_frame().relative(line) : line;
@@ -1856,10 +1859,15 @@ public:
 		options opts;
 		std::array<uint64_t, kRecordedOptionWords> recorded{};
 		emulation_mode mode;
+		uint16_t patterns_off = 0;
 	};
 	[[nodiscard]] option_state option_state_now() const noexcept {
-		return {_options, _recorded_options, _emulation};
+		return {_options, _recorded_options, _emulation, zsh_opt::patterns_off};
 	}
+	// zsh's `disable -p`: the pattern characters that are off from now on.
+	void set_patterns_off(uint16_t off) noexcept;
+	void note_zsh_glob() noexcept;
+	[[nodiscard]] bool option_flipped(size_t row) const override { return recorded_option_flipped(row); }
 	void restore_option_state(const option_state& saved) noexcept {
 		note_option_write();
 		put_option_state(saved);
@@ -2356,8 +2364,8 @@ public:
 	// echo $?' INT` prints 2 - and it regressed the moment the entry status was
 	// added without this, because the child inherited a value that stopped applying
 	// to it. Two facts about one event, so they live in one call.
-	void enter_subshell() {
-		_signals.reset_for_subshell();
+	void enter_subshell(bool pipeline_stage = false) {
+		_signals.reset_for_subshell(pipeline_stage);
 		_trap_entry_status.reset();
 		++_subshell_forks;
 		note_context_change();

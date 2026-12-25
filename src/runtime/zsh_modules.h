@@ -20,7 +20,7 @@
 namespace lesh::runtime {
 
 // One feature as `zmodload -lF` writes it: `b:` a builtin, `c:` a condition,
-// `p:` a parameter, `f:` a math function.
+// `C:` one between two words, `p:` a parameter, `f:` a math function.
 struct module_feature {
 	char kind;
 	std::string_view name;
@@ -57,6 +57,7 @@ inline constexpr module_feature kParameter[] = {
 	{'p', "nameddirs"}, {'p', "options"}, {'p', "parameters"}, {'p', "reswords"},
 	{'p', "saliases"},
 };
+inline constexpr module_feature kRegex[] = {{'C', "regex-match"}};
 inline constexpr module_feature kPrivate[] = {{'b', "private"}};
 inline constexpr module_feature kLimits[] = {{'b', "ulimit"}};
 inline constexpr module_feature kStat[] = {{'b', "stat"}, {'b', "zstat"}};
@@ -84,6 +85,7 @@ inline constexpr zsh_module kZshModules[] = {
 	{"zsh/mathfunc", module_features::kMath},
 	{"zsh/param/private", module_features::kPrivate, true},
 	{"zsh/parameter", module_features::kParameter, true, true},
+	{"zsh/regex", module_features::kRegex},
 	{"zsh/rlimits", module_features::kLimits, true},
 	{"zsh/stat", module_features::kStat},
 	{"zsh/system", module_features::kSystem},

@@ -6856,6 +6856,8 @@ bool shell_state::zsh_option_on(size_t row) const noexcept {
 	return recorded_option_flipped(row) != zsh_opt::at(row).on_by_default();
 }
 
+static constexpr auto kMagicEqual = static_cast<size_t>(zsh_opt::row("magicequalsubst"));
+
 void shell_state::set_zsh_option(size_t row, bool on) noexcept {
 	const option_home& home = kHomes[row];
 	if (home.field != nullptr) {
@@ -6869,12 +6871,27 @@ void shell_state::set_zsh_option(size_t row, bool on) noexcept {
 		return;
 	}
 	set_recorded_option_flipped(row, on != zsh_opt::at(row).on_by_default());
-	static constexpr auto magic = static_cast<size_t>(zsh_opt::row("magicequalsubst"));
-	if (row == magic && _emulation.shell != emulation::bash) {
+	if (row == kMagicEqual) {
 		note_option_write();
-		_options.flags = on ? _options.flags | zsh_opt::kMagicEqualNote
-		                    : _options.flags & ~zsh_opt::kMagicEqualNote;
+		note_zsh_glob();
 	}
+}
+
+// Keeps kMagicEqualNote.
+void shell_state::note_zsh_glob() noexcept {
+	if (_emulation.shell == emulation::bash)
+		return;
+	_options.flags = recorded_option_flipped(kMagicEqual) || zsh_opt::patterns_off != 0
+	                     ? _options.flags | zsh_opt::kMagicEqualNote
+	                     : _options.flags & ~zsh_opt::kMagicEqualNote;
+}
+
+void shell_state::set_patterns_off(uint16_t off) noexcept {
+	if (off == zsh_opt::patterns_off)
+		return;
+	note_option_write();
+	zsh_opt::patterns_off = off;
+	note_zsh_glob();
 }
 
 // zsh's installemulation: every row the emulation covers takes its value in
@@ -6902,6 +6919,8 @@ void shell_state::install_emulation(emulation_mode mode) {
 	_options.shopts = 0;
 	_options.flags &= ~zsh_opt::kBashGlobNote;
 	_emulation = mode;
+	zsh_opt::patterns_off = 0;
+	note_zsh_glob();
 	_records_history = mode.shell == emulation::bash && _interactive;
 	_status_style = statuses_style_of(mode.shell);
 	_records_mask = records_mask_of(_status_style);
@@ -7053,6 +7072,7 @@ void shell_state::save_options_for_calls() {
 void shell_state::put_option_state(const option_state& saved) noexcept {
 	_options = saved.opts;
 	_recorded_options = saved.recorded;
+	zsh_opt::patterns_off = saved.patterns_off;
 	_emulation = saved.mode;
 	_status_style = statuses_style_of(saved.mode.shell);
 	_records_mask = records_mask_of(_status_style);
@@ -7080,8 +7100,15 @@ void shell_state::restore_call(uint32_t level, bool restore_options) noexcept {
 	}
 	if (_options_saved_through == level) {
 		option_snapshot& top = _option_snapshots.back();
+		// The pattern characters `disable -p` turned off have a rule of their own.
+		const uint16_t off = _options.on(zsh_opt::opt::localpatterns) ? top.state.patterns_off
+		                                                              : zsh_opt::patterns_off;
 		if (restore_options || _options.on(zsh_opt::opt::localoptions))
 			put_option_state(top.state);
+		if (off != zsh_opt::patterns_off) [[unlikely]] {
+			zsh_opt::patterns_off = off;
+			note_zsh_glob();
+		}
 		// Still the entry state of every shallower call it covers.
 		if (top.highest == top.lowest)
 			_option_snapshots.pop_back();

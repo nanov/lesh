@@ -631,6 +631,19 @@ bool shell_state::pop_buffer(tl::string& out) {
 	return true;
 }
 
+builtin_result builtin_pushln(shell_state& state, char** argv) {
+	char print[] = "print";
+	char options[] = "-nz";
+	char end[] = "--";
+	tl::vector<char*> words;
+	for (char* const word : {print, options, end})
+		words.push_back(word);
+	for (char** a = argv + (argv[1] != nullptr && std::strcmp(argv[1], "--") == 0 ? 2 : 1); *a != nullptr; ++a)
+		words.push_back(*a);
+	words.push_back(nullptr);
+	return builtin_print(state, words.data());
+}
+
 builtin_result builtin_print(shell_state& state, char** argv) {
 	print_opts o;
 	char** operand = argv + 1;

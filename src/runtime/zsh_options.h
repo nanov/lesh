@@ -381,6 +381,13 @@ inline constexpr int64_t kHighestIndex = INT64_MIN;
 // lookups is a string search and three `options` are made at every start (#435).
 inline constexpr uint64_t kLeshPresetFlags = preset_flags(emulation::lesh);
 
+// zsh's `disable -p`: a bit per row of kPatternNames, for a pattern character
+// that is off. While one is, the word below carries the note at its top bit and
+// every pattern goes to the engine that reads this (zpattern.h).
+inline uint16_t patterns_off = 0;
+inline constexpr std::array<std::string_view, 15> kPatternNames = {
+	"|", "~", "(", "?", "*", "[", "<", "^", "#", "?(", "*(", "+(", "!(", "\\!(", "@("};
+
 // The options pattern_dialect reads, as a mask of the word, and their values
 // when a pattern is POSIX's: casematch on, the others off.
 inline constexpr uint64_t kPatternOptions =
@@ -393,14 +400,15 @@ inline constexpr uint64_t kPatternOff = flag(opt::casematch);
 // and 32 with kshglob, for a `(` or a top-level `|` that is only itself. Zero
 // in every preset's defaults but ksh's.
 [[nodiscard]] constexpr uint8_t pattern_dialect(uint64_t bits) noexcept {
-	if (((bits ^ kPatternOff) & kPatternOptions) == 0) [[likely]]
+	if (((bits ^ kPatternOff) & (kPatternOptions | uint64_t{1} << 63)) == 0) [[likely]]
 		return 0;
 	const bool ksh = (bits & flag(opt::kshglob)) != 0;
 	const bool bash = (bits & flag(opt::basharrays)) != 0;
 	const bool fold = bash && (bits & flag(opt::casematch)) == 0;
+	const bool off = static_cast<int64_t>(bits) < 0 && patterns_off != 0;
 	return static_cast<uint8_t>(((bits & flag(opt::extendedglob)) != 0 ? 1u : 0u) |
 	                            (ksh ? 2u : 0u) | (fold ? 16u : 0u) |
-	                            (bash && (ksh || fold) ? 32u : 0u));
+	                            (bash && (ksh || fold) ? 32u : 0u) | (off ? 64u : 0u));
 }
 // The same for a glob, where caseglob decides the case and casematch nothing.
 [[nodiscard]] constexpr uint8_t glob_dialect(uint64_t bits) noexcept {
@@ -416,8 +424,8 @@ inline constexpr uint64_t kPatternOff = flag(opt::casematch);
 // setting that is not one - globstar on, globskipdots off or GLOBIGNORE set.
 // shell_state::note_bash_glob keeps it.
 inline constexpr uint64_t kBashGlobNote = uint64_t{1} << 63;
-// Without basharrays the same bit says magicequalsubst is on (#347): the word
-// has no other left. shell_state::set_zsh_option keeps it.
+// Without basharrays the same bit says magicequalsubst is on or a pattern
+// character is off (#347): the word has no other left. note_zsh_glob keeps it.
 inline constexpr uint64_t kMagicEqualNote = kBashGlobNote;
 static_assert(static_cast<size_t>(opt::count_) <= 63);
 

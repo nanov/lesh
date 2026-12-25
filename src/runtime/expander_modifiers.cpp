@@ -287,10 +287,12 @@ expansion_status expander::modify_values(const modifier_step& step,
 	// The operands of `s`, and `&`'s, once for every value.
 	std::string_view left;
 	std::string_view right;
+	static constexpr auto patterns = static_cast<size_t>(zsh_opt::row("histsubstpattern"));
+	const bool as_pattern = step.letter == 's' && _params.option_flipped(patterns);
 	if (step.letter == 's') {
 		const char delimiter = step.left.data()[-1];
-		left = substitution_operand(step.left, delimiter, false);
-		right = substitution_operand(step.right, delimiter, true);
+		left = as_pattern ? step.left : substitution_operand(step.left, delimiter, false);
+		right = as_pattern ? step.right : substitution_operand(step.right, delimiter, true);
 		if (left.empty()) {
 			if (_subst == nullptr) {
 				complain(_options, "no previous substitution", '\0');
@@ -400,6 +402,8 @@ std::string_view expander::modify_one(const modifier_step& step, std::string_vie
 			break;
 		case 's':
 		case '&':
+			if (_params.option_flipped(static_cast<size_t>(zsh_opt::row("histsubstpattern"))))
+				return replace_pattern(value, left, right, step.global);
 			if (!modifier::substitute(value, left, right, step.global, built))
 				return value;
 			break;

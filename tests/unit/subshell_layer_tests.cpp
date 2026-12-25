@@ -1985,16 +1985,16 @@ TEST_F(SubshellLayerEquivalence, TheProcessABodyAsksForByAnotherName) {
 	EXPECT_EQ(run("r() { [[ $1 == $$ ]] && echo \"$2 same\" || echo \"$2 other\"; }; zmodload zsh/system\n"
 	              "a=sysparams; b='sysparams[pid]'; alias q='echo $sysparams[pid]'\n"
 	              "x=$(echo ${${(P)a}[pid]}); r $x nested; x=$(echo one; echo ${(P)b}); r ${x#one?} later\n"
-	              "x=$(y=${(P)b}$(echo hi >>log); echo $y); r $x effects; cat log\n"
+	              "x=$(y=${(P)b}$(echo hi >>log); echo $y); r $x effects; cat log; rm log\n"
 	              "x=$(echo $(( b ))); r $x arithmetic; (r ${(P)b} subshell; exit 3); echo $?\n"
-	              "x=$({ echo ${(P)b} } always { echo once >>log2 }); r $x always; cat log2\n"
+	              "x=$({ echo ${(P)b} } always { echo once >>log2 }); r $x always; cat log2; rm log2\n"
 	              "x=$(q); r $x alias; r ${(P)b} top\n")
 	              .out,
 	          "nested other\nlater other\neffects other\nhi\narithmetic other\nsubshell other\n3\n"
 	          "always other\nonce\nalias other\ntop same\n");
 	EXPECT_EQ(run_in("r() { [[ $1 == $$ ]] && echo \"$2 same\" || echo \"$2 other\"; }; v=BASHPID\n"
 	                 "x=$(echo ${!v}); r $x indirect; x=$(echo one; echo ${!v}$(echo hi >>log3)); r ${x#one?} effects\n"
-	                 "cat log3; shopt -s expand_aliases; alias p='echo $BASHPID'\n"
+	                 "cat log3; rm log3; shopt -s expand_aliases; alias p='echo $BASHPID'\n"
 	                 "x=$(p); r $x alias; declare -n n=BASHPID; x=$(echo $n); r $x reference; r ${!v} top\n",
 	                 "", "--emulate bash")
 	              .out,

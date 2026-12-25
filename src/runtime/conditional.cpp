@@ -259,6 +259,16 @@ int tree_walking_executor::condition_unary(const tree& t, const node& self, expa
 				return kExpansionError;
 			return _state.reference_target(word, target) && !target.empty() ? 0 : 1;
 		}
+		// zsh/regex's `text -regex-match pattern`.
+		if (name == "-regex-match" && self.children_count == 2 && _state.like_zsh() &&
+		    _state.module_has('C', name.substr(1))) {
+			std::string_view subject;
+			std::string_view pattern;
+			if (!condition_operand(t, t.child_of(self, 0), ex, scratch, subject) ||
+			    !condition_operand(t, t.child_of(self, 1), ex, scratch, pattern))
+				return kExpansionError;
+			return condition_regex(subject, pattern);
+		}
 		const bool zsh = _state.opts().on(zsh_opt::opt::zshdiagnostics);
 		// The completion system's tests, which zsh knows and refuses elsewhere.
 		if (zsh && (name == "-prefix" || name == "-suffix" || name == "-after" ||

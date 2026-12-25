@@ -3108,8 +3108,9 @@ void print_trap(const shell_state& state, int signo, bool include_default) {
 			// A command may still be recorded here: a subshell reverts the ACTION to
 			// default but keeps the text, so `trap` reports what it inherited. That
 			// is what makes `saved=$(trap)` able to save a parent's traps.
+			// In zsh only a stage of a pipeline lists it.
 			const std::string_view inherited = sigs.trap_command(signo);
-			if (!inherited.empty()) {
+			if (!inherited.empty() && !(zsh_quoting && sigs.hidden_from_zsh(signo))) {
 				std::fputs("trap -- ", stdout);
 				put_action(inherited);
 				break;
@@ -4046,6 +4047,21 @@ void read_input_line(shell_state& state, int fd, std::string_view delimiter, boo
 	}
 }
 
+// The same from the newest line of zsh's buffer stack; an empty stack is the end
+// of the input.
+[[gnu::noinline]] void read_set_aside(shell_state& state, bool raw, input_line& line) {
+	line.text.clear();
+	line.escaped.clear();
+	line.over = byte_read::byte;
+	tl::string text;
+	line.at_eof = !state.pop_buffer(text) || text.empty();
+	for (size_t i = 0; i < text.size(); ++i) {
+		const bool escape = !raw && text[i] == '\\' && i + 1 < text.size();
+		line.text += escape ? text[++i] : text[i];
+		line.escaped += escape ? '\1' : '\0';
+	}
+}
+
 bool is_ifs_at(const input_line& line, std::string_view ifs, size_t i) {
 	return line.escaped[i] == '\0' && ifs.find(line.text[i]) != std::string_view::npos;
 }
@@ -4706,24 +4722,15 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 				argv[i] = stripped_word;
 	}
 	if (parsed.err)
-		return {report_option_error("read", parsed.err)};
+		return {report_option_error(argv[0], parsed.err)};
 	if (((parsed.opts.nothing || parsed.opts.set_aside) && !like_zsh) ||
 	    (parsed.opts.silent && state.current_emulation().shell == emulation::sh)) [[unlikely]] {
 		return {report_option_error("read", args::error{args::error_kind::unknown_option,
 		                                                parsed.opts.nothing     ? 'n'
 		                                                : parsed.opts.set_aside ? 'z' : 's'})};
 	}
-	if (parsed.opts.set_aside) [[unlikely]] {
-		tl::string text;
-		const bool found = state.pop_buffer(text);
-		const std::string_view name = *parsed.rest == nullptr ? "REPLY" : *parsed.rest;
-		if (!state.set(name, text.view())) {
-			shell_state::report_readonly("read", name);
-			return {1};
-		}
-		return {found ? 0 : 1};
-	}
-	const bool raw = parsed.opts.raw;
+	const bool getln = argv[0][0] == 'g';
+	const bool raw = parsed.opts.raw || getln;
 	// The delimiter is the rest of the word (`-d:`) or the next one (`-d :`) - the
 	// table takes both, as XBD 12.2 Guideline 7 requires and as this loop already
 	// did. An EMPTY one means NUL, as it does in bash. Its first CHARACTER, which
@@ -4842,7 +4849,10 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 	// and a trap may assign it, but the line is split by what `read` began with.
 	// Three bytes by default, so the small-string buffer holds it.
 	const tl::small_string ifs{state.ifs()};
-	read_input_line(state, fd, delimiter, !escapes, like_zsh, scratch->line);
+	if (parsed.opts.set_aside || getln) [[unlikely]]
+		read_set_aside(state, !escapes, scratch->line);
+	else
+		read_input_line(state, fd, delimiter, !escapes, like_zsh, scratch->line);
 	const input_line& line = scratch->line;
 	note_value(line.text);
 	// INTERRUPTED: nothing assigned, 130, and the SIGINT left pending for the
@@ -6760,7 +6770,8 @@ constexpr entry kBuiltins[] = {
 	{"unfunction", builtin_unhash}, {"builtin", builtin_builtin},
 	{"bind", builtin_bind, kBind.view()}, {"prompt", builtin_prompt, kPrompt.view()},
 	{"leshper", builtin_leshper}, {"bindkey", builtin_bindkey}, {"zle", builtin_zle},
-	{"read", builtin_read, kRead.view()}, {"times", builtin_times},
+	{"read", builtin_read, kRead.view()}, {"getln", builtin_read}, {"pushln", builtin_pushln},
+	{"times", builtin_times},
 	{"trap", builtin_trap, kTrap.view()}, {"kill", builtin_kill, kKill.view()},
 	{"getopts", builtin_getopts},
 	{"readonly", builtin_readonly, kDeclaration.view()},

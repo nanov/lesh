@@ -2220,11 +2220,15 @@ bool tree_walking_executor::redirects_input(const tree& t, node_index command) n
 // command of nothing but redirections - no word, no assignment - runs
 // $NULLCMD (`cat`) on them, or $READNULLCMD (`more`) when its one
 // redirection is a `<`.
+namespace {
+constexpr auto kCshNullCmd = static_cast<size_t>(zsh_opt::row("cshnullcmd"));
+}
+
 [[gnu::noinline]] bool tree_walking_executor::wants_null_command(const tree& t,
                                                                 node_index n) const noexcept {
 	const emulation shell = _state.current_emulation().shell;
 	if ((shell != emulation::zsh && shell != emulation::lesh) ||
-	    _state.opts().on(zsh_opt::opt::shnullcmd))
+	    (_state.opts().on(zsh_opt::opt::shnullcmd) && !_state.recorded_option_flipped(kCshNullCmd)))
 		return false;
 	const node& self = t[n];
 	for (uint32_t i = 0; i < self.children_count; ++i) {
@@ -2242,7 +2246,8 @@ bool tree_walking_executor::push_null_command(const tree& t, node_index n,
                                               tl::arena_blocks& blocks) {
 	const node& self = t[n];
 	std::string_view name;
-	const bool has = _state.lookup("NULLCMD", name) && !name.empty();
+	const bool has = _state.lookup("NULLCMD", name) && !name.empty() &&
+	                 !_state.recorded_option_flipped(kCshNullCmd);
 	if (!has) {
 		report_zsh({}, "redirection with no command");
 		return false;
@@ -5444,7 +5449,8 @@ int tree_walking_executor::run_case(const tree& t, node_index n) {
 	// dialect: a second copy of the loop, so the plain one is unchanged.
 	// So are those that may have a numeric range, which the parser noted: in
 	// their own text, or under globsubst in an expansion's value.
-	if ((_state.opts().flags & zsh_opt::kPatternOptions) != zsh_opt::kPatternOff ||
+	if ((_state.opts().flags & (zsh_opt::kPatternOptions | zsh_opt::kBashGlobNote)) !=
+	        zsh_opt::kPatternOff ||
 	    (self.aux != 0 && (self.aux == syntax::kCaseHasRange ||
 	                       _state.opts().on(zsh_opt::opt::globsubst)))) [[unlikely]]
 		return run_case_dialect(t, self, ex, text, last);
@@ -5962,6 +5968,14 @@ int tree_walking_executor::run_autoload(char** argv) {
 // both must see the shell's own state rather than a copy - which is what makes
 // `. ./config` able to set variables the caller then reads.
 int tree_walking_executor::run_eval_builtin(std::string_view source) {
+	// zsh without evallineno: the text's lines are the line of the `eval`, and a
+	// diagnostic names the caller.
+	static constexpr auto own_lines = static_cast<size_t>(zsh_opt::row("evallineno"));
+	if (_state.recorded_option_flipped(own_lines) && _state.like_zsh()) [[unlikely]] {
+		const lineno_pin_guard line{_state, true};
+		const int status = run_source(source, false, {}, false, /*whole=*/true);
+		return contain_abort() ? _state.last_status() : status;
+	}
 	const shell_state::command_origin caller = _state.command_origin_now();
 	const call_frame_guard frame{_state, shell_state::call_frame::kind::eval, "(eval)", caller};
 	const lineno_pin_guard line{_state, false};
@@ -9973,6 +9987,10 @@ tree_walking_executor::take_command_prefix(tl::arena_array<char*>& argv) {
 			return;
 		if (word == "-" && _state.current_emulation().shell == emulation::bash)
 			return;
+		// A function named `builtin` comes first in zsh (its run-help tests).
+		if (word == "builtin" && !opts.present && _state.like_zsh() &&
+		    _state.has_function("builtin")) [[unlikely]]
+			return;
 		if (word == "builtin" && _state.current_emulation().shell == emulation::bash &&
 		    std::strcmp(argv[1], "--") == 0) {
 			for (size_t i = 1; i + 1 < argv.size(); ++i)
@@ -12379,7 +12397,7 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool backgr
 			// for a single command: with SIGINT and SIGQUIT ignored when there is no
 			// job control, and the FIRST stage reading /dev/null. dash gives each
 			// stage of `a | b &` the same, stage by stage.
-			_state.enter_subshell();
+			_state.enter_subshell(!background);
 			if (background && !controlled) {
 				_state.signals().ignore_interrupts_for_async();
 				if (i == 0)

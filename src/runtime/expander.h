@@ -274,6 +274,9 @@ public:
 		(void)text;
 		return false;
 	}
+	// Whether the zsh option of `row` is away from its default, for the options
+	// `_options` has no bit of.
+	[[nodiscard]] virtual bool option_flipped(size_t) const { return false; }
 	// A scalar's value as assigned, before `typeset -u`, `-l` and the like
 	// made it what `$name` reads: what `${(P)name}` names. False when the
 	// port keeps no such value, and the caller reads `$name`.
@@ -1501,6 +1504,9 @@ private:
 	                                           std::string_view left, std::string_view right) noexcept;
 	// An operand of `:s`, expanded: `left` a literal string, `right` a template
 	// whose `\c` is a literal `c` and whose bare `&` is the match.
+	// `:s` under zsh's histsubstpattern: `${value/left/right}`.
+	[[nodiscard]] std::string_view replace_pattern(std::string_view value, std::string_view left,
+	                                               std::string_view right, bool global) noexcept;
 	[[nodiscard]] std::string_view substitution_operand(std::string_view raw, char delimiter,
 	                                                    bool right) noexcept;
 	// The `modify` operator - or a slice followed by modifiers - as expand_text

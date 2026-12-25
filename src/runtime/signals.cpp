@@ -982,6 +982,7 @@ void signal_state::set_trap(int signo, std::string_view command) {
 	if (signo < 0 || signo >= kTrapConditions || cannot_be_trapped(signo))
 		return;
 	_entries[signo].how = disposition::handler;
+	_entries[signo].hidden = false;
 	_entries[signo].command.assign(command);
 	_entries[signo].function = false;
 	_entries[signo].level = 0;
@@ -996,6 +997,7 @@ void signal_state::set_function_trap(int signo) {
 	if (signo < 0 || signo >= kTrapConditions || cannot_be_trapped(signo))
 		return;
 	_entries[signo].how = disposition::handler;
+	_entries[signo].hidden = false;
 	_entries[signo].command.clear();
 	_entries[signo].function = true;
 	_entries[signo].level = 0;
@@ -1156,7 +1158,7 @@ bool signal_state::take_pending(int& signo) {
 	return true;
 }
 
-void signal_state::reset_for_subshell() {
+void signal_state::reset_for_subshell(bool pipeline_stage) {
 	// POSIX: a subshell resets traps to default, EXCEPT those set to ignore, which
 	// remain ignored. The asymmetry exists so `trap '' INT` genuinely protects a
 	// whole subtree, while a handler belongs to the shell that set it.
@@ -1190,6 +1192,7 @@ void signal_state::reset_for_subshell() {
 			_entries[i].how = disposition::default_action;
 			install(i);  // the text stays; only the action reverts
 		}
+		_entries[i].hidden = !pipeline_stage || _entries[i].hidden;
 	}
 	relay_ends_in_child();
 	reset_debug_for_subshell();
@@ -1239,9 +1242,11 @@ void signal_state::reset_handlers_in_table() noexcept {
 	// The same entries reset_for_subshell reverts - EXIT through the last
 	// signal, ZERR left alone, DEBUG by the preset - and nothing it does to
 	// the process.
-	for (int i = 0; i < kMaxSignal; ++i)
+	for (int i = 0; i < kMaxSignal; ++i) {
 		if (_entries[i].how == disposition::handler)
 			_entries[i].how = disposition::default_action;
+		_entries[i].hidden = true;
+	}
 	reset_debug_for_subshell();
 }
 

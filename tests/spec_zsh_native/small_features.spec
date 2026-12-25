@@ -1,0 +1,273 @@
+# Small features of zsh that came last (#347). Against `zsh -f`; a message is
+# compared without the name of the shell.
+
+--- a function named builtin is what runs
+{
+builtin() { echo "fn $*" }; builtin echo hi; builtin; \builtin echo a; 'builtin' x y
+} 2>&1 | sed -E 's/^(zsh|lesh):/X:/'
+
+--- and builtin is back when the function is gone
+{
+builtin() { echo "fn $*" }; f() { builtin print q }; f; unfunction builtin; f
+} 2>&1 | sed -E 's/^(zsh|lesh):/X:/'
+
+--- a subshell lists only its own handlers
+{
+trap 'echo x' USR1; (trap 'echo y' USR2; trap)
+} 2>&1 | sed -E 's/^(zsh|lesh):/X:/'
+
+--- but a TRAPxxx function
+{
+TRAPUSR1() { echo f }; (trap)
+} 2>&1 | sed -E 's/^(zsh|lesh):/X:/'
+
+--- nor the EXIT trap of its caller
+{
+trap 'echo x' EXIT; (trap); echo -; x=$(trap); echo "[$x]"
+} 2>&1 | sed -E 's/^(zsh|lesh):/X:/'
+
+--- a subshell of a subshell
+{
+trap 'echo x' USR1; ( (trap 'echo q' USR2; trap); trap)
+} 2>&1 | sed -E 's/^(zsh|lesh):/X:/'
+
+--- ZERR is kept
+{
+trap 'echo z' ZERR; (trap)
+} 2>&1 | sed -E 's/^(zsh|lesh):/X:/'
+
+--- evallineno off gives the line of the eval
+{
+f() {
+eval 'echo $LINENO
+echo $LINENO'
+}
+unsetopt evallineno
+f
+eval 'print $LINENO
+print $LINENO'
+setopt evallineno
+f
+} 2>&1 | sed -E 's/^(zsh|lesh):/X:/'
+
+--- and its diagnostics say that line
+{
+unsetopt evallineno
+eval 'nosuch'
+eval 'echo ${x?no}'
+} 2>&1 | sed -E 's/^(zsh|lesh):/X:/'
+
+--- cshnullcmd refuses a command of redirections
+{
+setopt cshnullcmd; echo a; > /nonexistent/x; echo $?
+} 2>&1 | sed -E 's/^(zsh|lesh):/X:/'
+
+--- in a pipeline
+{
+setopt cshnullcmd
+echo hi | < /dev/null
+echo $?
+} 2>&1 | sed -E 's/^(zsh|lesh):/X:/'
+
+--- in a subshell, and $(<file) is not one
+{
+setopt cshnullcmd; (< /dev/null); echo $?; x=$(< /dev/null); echo $?; { < /dev/null } always { echo al }; echo no
+} 2>&1 | sed -E 's/^(zsh|lesh):/X:/'
+
+--- before shnullcmd
+{
+setopt cshnullcmd shnullcmd; < /dev/null; echo $?
+} 2>&1 | sed -E 's/^(zsh|lesh):/X:/'
+
+--- getln reads what print -z and pushln set aside
+{
+print -z "  a  b "; getln x; print "[$x]"
+print -z "  a  b  c "; getln x y; print "[$x][$y]"
+print -z "a b"; getln -A q; print $#q $q[2]
+getln; print $? "[$REPLY]"
+print -rz "a\\ b"; getln x; print -r $x
+print -rz "a\\ b"; getln x y; print -r "$x|$y"
+pushln a 'b c' d; getln x; print "$x"
+pushln "a\nb"; getln x; print "[$x]"
+pushln one; pushln two; getln x; getln y; print $x $y
+pushln q; getln -e; pushln q r; getln -E x y; print $x-$y
+pushln; getln x; echo $? "[$x]"
+} 2>&1 | sed -E 's/^(zsh|lesh):/X:/'
+
+--- pushln takes no option
+{
+pushln -n a; getln x; print -r -- "$x"
+} 2>&1 | sed -E 's/^(zsh|lesh):/X:/'
+
+--- pushln and --
+{
+pushln -- a; getln x; print -r -- "$x"; pushln - b; getln x; print -r -- "$x"
+} 2>&1 | sed -E 's/^(zsh|lesh):/X:/'
+
+--- the stack in a command substitution
+{
+pushln x; x=$(getln q; echo $q); echo $x; getln z; echo $? $z; y=$(pushln w); getln v; echo $? $v
+} 2>&1 | sed -E 's/^(zsh|lesh):/X:/'
+
+--- getln and a readonly name
+{
+pushln "a b"; readonly k=1; getln k; echo $?
+} 2>&1 | sed -E 's/^(zsh|lesh):/X:/'
+
+--- getln splits by IFS
+{
+setopt shwordsplit; IFS=:; pushln "a:b c"; getln x y; print "$x|$y"
+} 2>&1 | sed -E 's/^(zsh|lesh):/X:/'
+
+--- getln disabled
+{
+disable getln; pushln a; getln x; echo $?
+} 2>&1 | sed -E 's/^(zsh|lesh):/X:/'
+
+--- zsh/regex loads
+{
+zmodload zsh/regex; echo $?; zmodload -lF zsh/regex; [[ abc -regex-match b ]]; echo $? $MATCH; zmodload | grep regex; zmodload -u zsh/regex; echo $?
+} 2>&1 | sed -E 's/^(zsh|lesh):/X:/'
+
+--- without its feature
+{
+zmodload -F zsh/regex; [[ a -regex-match a ]]; echo $?
+} 2>&1 | sed -E 's/^(zsh|lesh):/X:/'
+
+--- and lists it
+{
+zmodload -LF zsh/regex; zmodload zsh/regex; zmodload -LF zsh/regex; echo $modules[zsh/regex]; zmodload -e zsh/regex; echo $?
+} 2>&1 | sed -E 's/^(zsh|lesh):/X:/'
+
+--- a stage of a pipeline lists the traps
+{
+trap 'echo x' USR1; { trap } | cat; f() { trap }; f | cat; echo a | { trap; cat }; echo b | trap | cat
+} 2>&1 | sed -E 's/^(zsh|lesh):/X:/'
+
+--- and a stage inside a subshell, the subshell's
+{
+trap 'echo x' USR1; (trap 'echo y' USR2; trap | cat)
+} 2>&1 | sed -E 's/^(zsh|lesh):/X:/'
+
+--- disable -p lists, enable -p the others
+{
+disable -p; echo x; enable -p
+} 2>&1 | sed -E 's/^(zsh|lesh):/X:/'
+
+--- disable -p and a name that is none
+{
+disable -p zz; echo $?
+} 2>&1 | sed -E 's/^(zsh|lesh):/X:/'
+
+--- disable -p stops at the first
+{
+disable -p '*' zz '?'; echo hi
+} 2>&1 | sed -E 's/^(zsh|lesh):/X:/'
+
+--- emulate puts all back
+{
+disable -p '*'; emulate zsh; disable -p
+} 2>&1 | sed -E 's/^(zsh|lesh):/X:/'
+
+--- localpatterns
+{
+f() { setopt localpatterns; disable -p '*'; disable -p }; f; disable -p; g() { disable -p '#' }; g; disable -p
+} 2>&1 | sed -E 's/^(zsh|lesh):/X:/'
+
+--- disable -p in a glob
+{
+mkdir -p d; cd d; touch a1 b2 'c*'; disable -p '*'; echo *; echo c*; echo ?1; enable -p '*'; echo *
+} 2>&1 | sed -E 's/^(zsh|lesh):/X:/'
+
+--- disable -p of the extended ones
+{
+setopt extendedglob; disable -p '#' '^' '~'; [[ ab = a#b ]]; echo $?; [[ 'a#b' = a#b ]]; echo $?; [[ 'x^y' = x^y ]]; echo $?; echo HEAD^ a~b
+} 2>&1 | sed -E 's/^(zsh|lesh):/X:/'
+
+--- disable -p in ${x#} and case
+{
+x=aXb; disable -p '?' ; echo ${x#?} ${x/X/_} ${x##*X}; case $x in a?b) echo q;; a*) echo star;; esac
+} 2>&1 | sed -E 's/^(zsh|lesh):/X:/'
+
+--- disable -p of brackets and bars
+{
+disable -p '['; [[ '[ab]' = [ab] ]]; echo $?; disable -p '|'; [[ a = (a|b) ]]; echo $?; [[ 'a|b' = (a|b) ]]; echo $?
+} 2>&1 | sed -E 's/^(zsh|lesh):/X:/'
+
+--- disable -p of a group
+{
+disable -p '('; [[ a = (a|b) ]]; echo $?; echo a(b)
+} 2>&1 | sed -E 's/^(zsh|lesh):/X:/'
+
+--- disable -p of a range
+{
+disable -p '<'; [[ 5 = <1-9> ]]; echo $?
+} 2>&1 | sed -E 's/^(zsh|lesh):/X:/'
+
+--- emulate -L in a function
+{
+f() { emulate -L zsh; disable -p }; disable -p '*'; f; disable -p
+} 2>&1 | sed -E 's/^(zsh|lesh):/X:/'
+
+--- disable -p and globsubst
+{
+disable -p '*'; a=(x* y); echo $a; b='q*'; [[ qq = ${~b} ]]; echo $?; echo ${(M)a:#x*}
+} 2>&1 | sed -E 's/^(zsh|lesh):/X:/'
+
+--- disable -p in subshells
+{
+disable -p '*'; x=$(disable -p; enable -p '*'); echo $x; disable -p; (enable -p '*'; disable -p; echo in); disable -p
+} 2>&1 | sed -E 's/^(zsh|lesh):/X:/'
+
+--- disable -p and magicequalsubst
+{
+disable -p '*'; setopt magicequalsubst; echo a=~root; unsetopt magicequalsubst; echo a=~root; [[ ab = a* ]]; echo $?
+} 2>&1 | sed -E 's/^(zsh|lesh):/X:/'
+
+--- disable -pm
+{
+disable -pm '*'; echo $?; disable -a -p; echo $?
+} 2>&1 | sed -E 's/^(zsh|lesh):/X:/'
+
+--- disable -p in an eval
+{
+disable -p '*' '?'; enable -p '*'; disable -p; eval 'disable -p "#"'; disable -p
+} 2>&1 | sed -E 's/^(zsh|lesh):/X:/'
+
+--- histsubstpattern: anchors
+{
+setopt histsubstpattern; a=abcabc; echo ${a:s/b/X/} ${a:gs/b/X/} ${a:s/#a/Y/} ${a:s/#b/Y/} ${a:s/%c/Z/} ${a:s/#%a*/W/} ${a:s/b*/&&/} ${a:s/?/[&]/} ${a:s/#/pre/} ${a:s/%/post/}
+} 2>&1 | sed -E 's/^(zsh|lesh):/X:/'
+
+--- histsubstpattern: captures
+{
+setopt histsubstpattern extendedglob; a=(one.c two.c three.c); print ${a:s/#%(#b)t(*).c/T${match[1]}.X/}; print ${a:gs/(#b)([aeiou])/<$match[1]>/}
+} 2>&1 | sed -E 's/^(zsh|lesh):/X:/'
+
+--- histsubstpattern: & and no pattern
+{
+setopt histsubstpattern; a=xyx; echo ${a:s/x/1/} ${a:&} ${a:g&} ${a:s//2/}
+} 2>&1 | sed -E 's/^(zsh|lesh):/X:/'
+
+--- histsubstpattern: with the prefixes of a modifier
+{
+setopt histsubstpattern; a="a b ab"; echo ${a:ws/a*/X/} ${a:gs/a/x/:s/b/y/} ${a:fs/a/c/}
+} 2>&1 | sed -E 's/^(zsh|lesh):/X:/'
+
+--- histsubstpattern: where a chain is read
+{
+setopt histsubstpattern; a=/usr/local/bin; echo ${a:s,/*/,<>,} ${a:s/\/usr/U/} $a:s/usr/x/ "${a:s/l*l/Q/}" "$a:s/b?n/M/"
+} 2>&1 | sed -E 's/^(zsh|lesh):/X:/'
+
+--- a trap that calls a function
+{
+g() { nosuchg }
+trap 'g' DEBUG
+:
+} 2>&1 | sed -E 's/^(zsh|lesh):/X:/'
+
+--- an order by name is of the names the modifiers made
+mkdir a b c; touch a/z b/y c/x; print */*(:t); print */*(on:t); print */*(On:t); print */*(oN:t) | wc -w
+
+--- a function keeps a module's condition
+zmodload zsh/regex; f() { [[ a -regex-match b || abc -regex-match '^a(.)c' ]] && echo $match }; functions f; f

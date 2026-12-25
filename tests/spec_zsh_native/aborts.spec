@@ -93,4 +93,4 @@ FOO=; typeset -T FOO foo; echo $#foo; typeset -T NEW new; echo $#new
 ( while : ${x?no}; do :; done ) 2>/dev/null; echo $?
 
 --- nothing in the word runs after it failed
-( echo ${x?no}$(echo ran >&2) ) 2>&1; ( set -u; echo $x$(echo ran >&2) ) 2>&1; ( y=${x:?no}$(echo ran >&2) ) 2>&1; ( : "${x?no}`echo ran >&2`" ) 2>&1; echo end
+{ ( echo ${x?no}$(echo ran >&2) ) 2>&1; ( set -u; echo $x$(echo ran >&2) ) 2>&1; ( y=${x:?no}$(echo ran >&2) ) 2>&1; ( : "${x?no}`echo ran >&2`" ) 2>&1; echo end } | sed -E 's/^(zsh|lesh)://'

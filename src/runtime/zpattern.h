@@ -56,7 +56,14 @@ enum pattern_dialect : uint8_t {
 	// bash's extglob: a `(` without one of ksh's operators before it and a `|`
 	// outside a group are ordinary characters.
 	pattern_bash = 1u << 5,
+	// `disable -p` has turned a character off (zsh_opt::patterns_off).
+	pattern_off = 1u << 6,
 };
+
+// `pattern` with a backslash before each character that is off; `out` has room
+// for twice its size. The bytes written. A `*(` or `?(` that is off alone stays
+// what it is: the plain `*` cannot be told from ksh's here.
+[[nodiscard]] size_t escape_disabled_patterns(std::string_view pattern, char* out) noexcept;
 
 // What (#b) and (#m) recorded on a successful match. Byte offsets into the
 // subject; a group that took no part has begin == end == npos.

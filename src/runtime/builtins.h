@@ -258,7 +258,7 @@ struct builtin_descriptor {
 // `getopts` is regular and not special: POSIX 2.14 lists it nowhere in the
 // special set, so its failure must not exit a non-interactive shell - `getopts`
 // with too few operands has to report and carry on, the way dash does.
-inline constexpr std::array<builtin_descriptor, 106> kBuiltinTable = {{
+inline constexpr std::array<builtin_descriptor, 108> kBuiltinTable = {{
 	// POSIX XCU 2.14, the special builtins. The list is closed and the membership
 	// matters: a failure in one of these exits a non-interactive shell, and
 	// assignments preceding one persist.
@@ -481,6 +481,11 @@ inline constexpr std::array<builtin_descriptor, 106> kBuiltinTable = {{
 	 "disable [-afrsm] [name...]"},
 	{"zmodload", builtin_kind::regular, builtin_home::table, builtin_report::name,
 	 "zmodload [-abcdefFilLmpsu] [-P array] [module [name...]]"},
+	// zsh's buffer stack: `read -zr` and `print -nz`.
+	{"getln", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "getln [-AeE] [name...]"},
+	{"pushln", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "pushln [word...]"},
 	// A module's (runtime/zsh_modules.h): there while the feature is on.
 	{"zstyle", builtin_kind::regular, builtin_home::table, builtin_report::name,
 	 "zstyle [-e] pattern style value... | -L [pattern [style]] | -d [pattern [style...]] | "
@@ -546,7 +551,7 @@ inline constexpr std::array<builtin_descriptor, 106> kBuiltinTable = {{
 }};
 // The rows only some presets have: zsh's alone, then `enable` and `history`,
 // zsh's and bash's, then bash's alone.
-inline constexpr size_t kZshBuiltins = 30;
+inline constexpr size_t kZshBuiltins = 32;
 inline constexpr size_t kModuleBuiltins = 17;  // the last of them
 inline constexpr size_t kSharedBuiltins = 2;
 inline constexpr size_t kBashBuiltins = 8;
@@ -1026,6 +1031,7 @@ builtin_result builtin_zle(shell_state& state, char** argv);
 
 // `print` (#294), zsh's, defined in builtin_print.cpp.
 builtin_result builtin_print(shell_state& state, char** argv);
+builtin_result builtin_pushln(shell_state& state, char** argv);
 // zsh's `echo`, which `echo` is when bsdecho is off (#341); same file.
 // `bsd` is zsh's echo under its own bsdecho: escapes only after -e.
 builtin_result zsh_echo(shell_state& state, char** argv, bool bsd = false);

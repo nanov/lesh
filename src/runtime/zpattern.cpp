@@ -3,6 +3,7 @@
 #include "substrate/grapheme.h"
 #include "substrate/numeric.h"
 #include "substrate/unicode_ctype.h"
+#include "runtime/zsh_options.h"
 
 #include <cstring>
 #include <tuple>
@@ -863,10 +864,45 @@ extended_pattern::ends extended_pattern::match_ends(std::string_view text, size_
 	return out;
 }
 
+size_t escape_disabled_patterns(std::string_view p, char* out) noexcept {
+	static_assert(zsh_opt::kPatternNames.size() == 15);
+	constexpr std::string_view kSingles = "|~(?*[<^#";
+	const uint16_t off = zsh_opt::patterns_off;
+	const auto is_off = [off](size_t row) { return (off >> row & 1u) != 0; };
+	size_t n = 0;
+	for (size_t i = 0; i < p.size(); ++i) {
+		const char c = p[i];
+		if (c == '\\' && i + 1 < p.size()) {
+			out[n++] = c;
+			out[n++] = p[++i];
+			continue;
+		}
+		if (c == '[' && !is_off(5)) {
+			size_t past = i;
+			bool well_formed = true;
+			std::ignore = pattern_detail::bracket(p, past, 0, well_formed);
+			if (well_formed) {
+				while (i < past)
+					out[n++] = p[i++];
+				--i;
+				continue;
+			}
+		}
+		const size_t row = kSingles.find(c);
+		const bool before_group = i + 1 < p.size() && p[i + 1] == '(';
+		if ((row != std::string_view::npos && is_off(row)) ||
+		    (before_group && ((c == '+' && is_off(11)) || (c == '!' && is_off(12)) ||
+		                      (c == '@' && is_off(14)))))
+			out[n++] = '\\';
+		out[n++] = c;
+	}
+	return n;
+}
+
 bool needs_extended(std::string_view p, uint8_t dialect) noexcept {
 	if (dialect == 0)
 		return false;
-	if ((dialect & pattern_nocase) != 0)
+	if ((dialect & (pattern_nocase | pattern_off)) != 0)
 		return true;
 	const bool extended = (dialect & pattern_extended) != 0;
 	const bool ksh = (dialect & pattern_ksh) != 0;
@@ -904,6 +940,8 @@ namespace {
 // which the program's brackets are read from.
 struct cache_entry {
 	tl::vector<char> key;
+	tl::vector<char> escaped;  // what is compiled, under pattern_off
+	uint16_t off = 0;
 	uint8_t dialect = 0;
 	bool valid = false;
 	bool live = false;
@@ -918,6 +956,7 @@ size_t g_cache_next = 0;
 const extended_pattern* extended_cached(std::string_view pattern, uint8_t dialect) noexcept {
 	for (cache_entry& e : g_cache) {
 		if (e.live && e.dialect == dialect && e.key.size() == pattern.size() &&
+		    e.off == zsh_opt::patterns_off &&
 		    (pattern.empty() || std::memcmp(e.key.data(), pattern.data(), pattern.size()) == 0))
 			return e.valid ? &e.program : nullptr;
 	}
@@ -927,8 +966,14 @@ const extended_pattern* extended_cached(std::string_view pattern, uint8_t dialec
 	if (!pattern.empty())
 		std::memcpy(e.key.data(), pattern.data(), pattern.size());
 	e.dialect = dialect;
+	e.off = zsh_opt::patterns_off;
 	e.live = true;
-	e.valid = e.program.compile(std::string_view(e.key.data(), e.key.size()), dialect);
+	std::string_view text{e.key.data(), e.key.size()};
+	if ((dialect & pattern_off) != 0) [[unlikely]] {
+		e.escaped.resize(2 * text.size() + 1);
+		text = {e.escaped.data(), escape_disabled_patterns(text, e.escaped.data())};
+	}
+	e.valid = e.program.compile(text, dialect);
 	return e.valid ? &e.program : nullptr;
 }
 
