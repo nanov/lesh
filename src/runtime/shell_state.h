@@ -1968,14 +1968,15 @@ public:
 	[[nodiscard]] bool login_shell() const noexcept { return _login_shell; }
 	// The last process of a `<( )` and its like, for zsh's $sysparams.
 	void note_process_sub(int pid) noexcept { _process_sub_pid = pid; }
-	// Whether `code`, or a function it may call, reads bash's $BASHPID or, once
-	// zsh/system is loaded, zsh's $sysparams: then
-	// what the shell would run without a process of its own needs one.
-	[[nodiscard]] bool needs_own_process(std::string_view code) const noexcept {
-		if (_privates != 0) [[unlikely]]
-			return true;
+	// Whether `code` names bash's $BASHPID or, once zsh/system is loaded, zsh's
+	// $sysparams: what the shell would run without a process of its own needs
+	// one then. A function whose body does has function_reads_pid.
+	[[nodiscard]] bool names_own_pid(std::string_view code) const noexcept {
 		return (_emulation.shell == emulation::bash || _pid_in_table) &&
-		       (_function_reads_pid || names_own_pid(code));
+		       code.find(_pid_in_table ? "sysparams" : "BASHPID") != std::string_view::npos;
+	}
+	[[nodiscard]] bool needs_own_process(std::string_view code) const noexcept {
+		return _privates != 0 || names_own_pid(code);
 	}
 	// A TRAPEXIT the `$( )` or `<( )` about to start runs at its end, as zsh's
 	// do and a `( )` does not (#482). A function hides the trap of its caller.
@@ -2255,6 +2256,7 @@ public:
 		function_traced = 1u << 0,        // `functions -t`: runs under xtrace
 		function_traced_local = 1u << 1,  // `functions -T`: the same, zsh's local form
 		function_undefined = 1u << 2,     // an autoload stub not loaded yet
+		function_reads_pid = 1u << 3,     // the body asks which process it is in (names_own_pid)
 	};
 	// Sets and clears `function_flag` bits on `name`'s definition; false when
 	// there is no such function.
@@ -3281,6 +3283,7 @@ private:
 		bool fresh = false;
 	};
 	const function_listing& functions_listing() const;
+	static void append_function_text(lesh::tl::string& out, const function_definition& def);
 	const function_listing& options_listing() const;
 	// The listing a computed_hash name reads: made anew, unless `beside` is the
 	// values of the one that is held.
@@ -3503,12 +3506,8 @@ private:
 	mutable lesh::tl::string _command_text;
 	uint32_t _dot_depth = 0;
 	uint32_t _subshell_forks = 0;
-	bool _function_reads_pid = false;  // a function's text names it
 	bool _pid_in_table = false;        // $sysparams is there
 	int _process_sub_pid = 0;
-	[[nodiscard]] bool names_own_pid(std::string_view code) const noexcept {
-		return code.find(_pid_in_table ? "sysparams" : "BASHPID") != std::string_view::npos;
-	}
 	uint8_t _call_lists_gone = 0;  // a bit per call_list the script unset
 	[[nodiscard]] call_list find_call_list(std::string_view name) const;
 	[[nodiscard]] bool answer_zsh_array(std::string_view name, parameter_value& out) const;

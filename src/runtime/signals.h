@@ -950,6 +950,8 @@ bool forget_stop_key() noexcept;
 void open_line_for_keys() noexcept;
 void close_line_for_keys() noexcept;
 void end_line_for_keys() noexcept;
+// A line typed at the prompt is running: not a startup file, not a hook.
+[[nodiscard]] bool line_open_for_keys() noexcept;
 // The plain recorder behind a disposition this file installed with a siginfo,
 // for the host's chain; null for any other.
 [[nodiscard]] void (*recorder_behind(const struct sigaction& current) noexcept)(int);

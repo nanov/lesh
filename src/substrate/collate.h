@@ -85,6 +85,10 @@ namespace lesh::collate {
 // macOS and Linux - hence no `#ifdef` anywhere in this header or its source.
 [[nodiscard]] ::locale_t locale() noexcept;
 
+// Every category as the environment names it, for zsh's $langinfo; null where
+// the system lacks one of them. Kept the same way, keyed by all the variables.
+[[nodiscard]] ::locale_t whole_locale() noexcept;
+
 // The locale called `name`, held until another is asked for: what the shell's
 // own sorts use (#486), `${(o)...}` and `print -o`, whose name comes from the
 // shell's variables, as in zsh. Null is byte order: an empty name, `C`, `POSIX`,

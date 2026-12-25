@@ -14,6 +14,7 @@
 #include "runtime/expander.h"
 #include "runtime/shell_state.h"
 #include "runtime/terminfo.h"
+#include "substrate/collate.h"
 #include "substrate/numeric.h"
 
 #include <dirent.h>
@@ -403,11 +404,14 @@ bool shell_state::lookup_table_key(zsh_hash which, std::string_view key,
 		case zsh_hash::langinfo:
 			for (const auto& row : kLanguageItems)
 				if (row.name == key) {
-					::locale_t of = ::newlocale(LC_ALL_MASK, "", nullptr);
-					if (of == nullptr)
-						of = ::newlocale(LC_ALL_MASK, "C", nullptr);
-					_table_value.assign(::nl_langinfo_l(row.item, of));
-					::freelocale(of);
+					// Kept: a prompt that asks $langinfo[CODESET] asks each time (#417).
+					if (const ::locale_t of = collate::whole_locale(); of != nullptr) {
+						_table_value.assign(::nl_langinfo_l(row.item, of));
+					} else {
+						const ::locale_t c = ::newlocale(LC_ALL_MASK, "C", nullptr);
+						_table_value.assign(::nl_langinfo_l(row.item, c));
+						::freelocale(c);
+					}
 					out = _table_value.view();
 					return true;
 				}

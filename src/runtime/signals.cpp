@@ -1688,6 +1688,8 @@ pid_t fork_for_keys() noexcept {
 	return pid;
 }
 
+bool line_open_for_keys() noexcept { return g_line_open != 0; }
+
 stop_ignored_for_spawn::stop_ignored_for_spawn() noexcept {
 	if (g_relay_stops == 0) [[likely]]
 		return;

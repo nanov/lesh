@@ -905,10 +905,10 @@ void shell_state::define_function(std::string_view name, const syntax::tree& t,
 		else if (note_trap_change(trap_signo))
 			return;
 	}
-	if ((_emulation.shell == emulation::bash || _pid_in_table) && !_function_reads_pid) [[unlikely]]
-		_function_reads_pid = names_own_pid(t.text_of(t[body]));
 	function_definition fresh{syntax::owned_subtree::copy(t, body, lines_over(t.source()))};
 	fresh.sticky = static_cast<uint16_t>(sticky);
+	if (names_own_pid(t.text_of(t[body]))) [[unlikely]]
+		fresh.flags = function_reads_pid;
 	// For `whence -v`. The shell's own text keeps one name for good, so only its
 	// first function interns it. A line typed at a prompt or read from stdin has
 	// no file.
@@ -959,10 +959,11 @@ bool shell_state::computed_parameter_live(std::string_view name) const {
 void shell_state::show_module_parameter(std::string_view name, char kind, bool on) {
 	if (name == "sysparams") {
 		_pid_in_table = on;
-		_function_reads_pid = false;
+		// The ones defined before the module was loaded.
 		if (on)
-			_functions.for_each([&](std::string_view, const function_definition& one) {
-				_function_reads_pid = _function_reads_pid || names_own_pid(one.tree->source());
+			_functions.for_each([&](std::string_view, function_definition& one) {
+				if (names_own_pid(one.tree->source()))
+					one.flags |= function_reads_pid;
 			});
 	}
 	// Under a function's own variable of the name, it goes from there.
@@ -1020,33 +1021,35 @@ const shell_state::function_listing& shell_state::functions_listing() const {
 	l.values.clear();
 	l.value_ends.clear();
 	for (const std::string_view name : function_names()) {
-		const function_definition* def = _functions.find(name);
 		l.keys.append(name);
 		l.key_ends.push_back(static_cast<uint32_t>(l.keys.size()));
-		// An autoload stub's text is its one command, unindented, as zsh's.
-		const bool stub = (def->flags & function_undefined) != 0;
-		const size_t from = l.values.size();
-		syntax::deparse_body(l.values, *def->tree, def->body, stub ? 0 : 1);
-		if (stub) {
-			// zsh's text here has neither `-z` nor `-k`.
-			constexpr std::string_view kStub = "builtin autoload -X";
-			const std::string_view text = l.values.view().substr(from);
-			if (text.starts_with(kStub)) {
-				tl::string rest;
-				bool letters = true;
-				for (const char c : text.substr(kStub.size())) {
-					letters = letters && c != ' ' && c != '\n';
-					if (!letters || (c != 'z' && c != 'k'))
-						rest.push_back(c);
-				}
-				l.values.resize(from + kStub.size());
-				l.values.append(rest.view());
-			}
-		}
+		append_function_text(l.values, *_functions.find(name));
 		l.value_ends.push_back(static_cast<uint32_t>(l.values.size()));
 	}
 	l.fresh = true;
 	return l;
+}
+
+// What `$functions[name]` holds for `def`.
+void shell_state::append_function_text(tl::string& out, const function_definition& def) {
+	// An autoload stub's text is its one command, unindented, as zsh's.
+	const bool stub = (def.flags & function_undefined) != 0;
+	const size_t from = out.size();
+	syntax::deparse_body(out, *def.tree, def.body, stub ? 0 : 1);
+	// zsh's text here has neither `-z` nor `-k`.
+	constexpr std::string_view kStub = "builtin autoload -X";
+	const std::string_view text = out.view().substr(from);
+	if (!stub || !text.starts_with(kStub))
+		return;
+	tl::string rest;
+	bool letters = true;
+	for (const char c : text.substr(kStub.size())) {
+		letters = letters && c != ' ' && c != '\n';
+		if (!letters || (c != 'z' && c != 'k'))
+			rest.push_back(c);
+	}
+	out.resize(from + kStub.size());
+	out.append(rest.view());
 }
 
 // `functions[name]=body`: the text is parsed as a function's body and the
@@ -1056,15 +1059,8 @@ const shell_state::function_listing& shell_state::functions_listing() const {
 bool shell_state::set_function_text(std::string_view name, std::string_view body, bool append) {
 	tl::string text{"f() {\n"};
 	if (append) {
-		const function_listing& l = functions_listing();
-		for (uint32_t i = 0; i < l.key_ends.size(); ++i) {
-			const uint32_t kb = i == 0 ? 0 : l.key_ends[i - 1];
-			if (l.keys.view().substr(kb, l.key_ends[i] - kb) != name)
-				continue;
-			const uint32_t vb = i == 0 ? 0 : l.value_ends[i - 1];
-			text.append(l.values.view().substr(vb, l.value_ends[i] - vb));
-			break;
-		}
+		if (const function_definition* const def = _functions.find(name); def != nullptr)
+			append_function_text(text, *def);
 	}
 	text.append(body);
 	text.append("\n}");
@@ -4725,18 +4721,15 @@ bool shell_state::lookup_key(std::string_view name, std::string_view key,
 		return true;
 	}
 	if (it == nullptr && functions_parameter(name)) [[unlikely]] {
-		if (_functions.find(key) == nullptr)
+		// This one function's text, not the listing of them all (#417): a script
+		// asks `$+functions[name]` right after it has defined some.
+		const function_definition* const def = _functions.find(key);
+		if (def == nullptr)
 			return false;
-		const function_listing& l = functions_listing();
-		for (uint32_t i = 0; i < l.key_ends.size(); ++i) {
-			const uint32_t kb = i == 0 ? 0 : l.key_ends[i - 1];
-			if (l.keys.view().substr(kb, l.key_ends[i] - kb) != key)
-				continue;
-			const uint32_t vb = i == 0 ? 0 : l.value_ends[i - 1];
-			out = l.values.view().substr(vb, l.value_ends[i] - vb);
-			return true;
-		}
-		return false;
+		_table_value.clear();
+		append_function_text(_table_value, *def);
+		out = _table_value.view();
+		return true;
 	}
 	if ((it == nullptr || !it->assigned) && kZshHashNames.may_have(name)) [[unlikely]]
 		return lookup_table_key(computed_hash_named(name), key, out);
