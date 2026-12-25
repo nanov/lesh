@@ -9037,6 +9037,15 @@ int64_t single_character(std::string_view text) noexcept {
 	return d.valid && d.length == text.size() ? static_cast<int64_t>(d.cp) : -1;
 }
 
+// Text no expansion reads anything into, wherever in a word it stands.
+bool means_itself(std::string_view text) noexcept {
+	for (const char c : text)
+		if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '-' && c <= '9') ||
+		      c == '_'))
+			return false;
+	return true;
+}
+
 bool single_letter(std::string_view text) noexcept {
 	return text.size() == 1 && ((text[0] >= 'a' && text[0] <= 'z') ||
 	                            (text[0] >= 'A' && text[0] <= 'Z'));
@@ -9053,6 +9062,18 @@ expansion_status expander::brace_word(std::string_view prefix, std::string_view 
 			report("brace expansion: more than %zu words", kMaxBraceWords);
 		_fatal_error = true;
 		return expansion_status::expansion_error;
+	}
+	// `{1..1000}` and `file{a,b}.txt`: nothing left to expand, so the word is made
+	// once and not read again twice (#334).
+	if (const size_t n = prefix.size() + middle.size() + suffix.size();
+	    n != 0 && means_itself(middle) && means_itself(prefix) && means_itself(suffix)) {
+		char* const word = _blocks.take(n + 1, 1);
+		copy_bytes(word, prefix.data(), prefix.size());
+		copy_bytes(word + prefix.size(), middle.data(), middle.size());
+		copy_bytes(word + prefix.size() + middle.size(), suffix.data(), suffix.size());
+		word[n] = '\0';
+		out.push({word, n});
+		return expansion_status::ok;
 	}
 	// zsh ends a `$name` where the group began or the alternative ended: it is
 	// `${a}_x` for `{$a,b}_x` and `$a{_x,b}`, where bash reads `$a_x`.
@@ -9296,13 +9317,13 @@ expansion_status expander::expand_braces(std::string_view text, expand_context c
 			_fatal_error = true;
 			return expansion_status::expansion_error;
 		}
-		const int width = static_cast<int>(
+		const size_t width =
 			letters                      ? 0
 			: bash                       ? std::max(brace_padding(a_text), brace_padding(b_text))
 			// zsh: the first of the three that has one, `{01..003}`.
 			: brace_padding(a_text) != 0 ? brace_padding(a_text)
 			: brace_padding(b_text) != 0 ? brace_padding(b_text)
-			                             : step_padding);
+			                             : step_padding;
 		const int64_t direction = a <= b ? 1 : -1;
 		for (uint64_t i = 0; i < count; ++i) {
 			// A negative step walks the same values backwards: `{1..3..-1}` is
@@ -9310,22 +9331,30 @@ expansion_status expander::expand_braces(std::string_view text, expand_context c
 			const uint64_t nth = step < 0 ? count - 1 - i : i;
 			const int64_t v = a + direction * static_cast<int64_t>(nth * stride);
 			char digits[32];
-			int written = 0;
+			const tl::decimal number{v};
+			std::string_view middle{number};
 			if (letters) {
 				// Text the word is read from again, so a byte that means
 				// something there is quoted.
 				const char byte = static_cast<char>(v);
+				size_t written = 0;
 				if (v < 0x80 && !single_letter({&byte, 1}))
 					digits[written++] = '\\';
-				written += static_cast<int>(
+				written += static_cast<size_t>(
 					unicode::encode_utf8(static_cast<char32_t>(v), digits + written));
-			} else {
-				written = std::snprintf(digits, sizeof(digits), "%0*lld", width,
-				                        static_cast<long long>(v));
+				middle = {digits, written};
+			} else if (middle.size() < width) {
+				// As wide as the endpoint was written, which has no limit. The sign
+				// counts and stands before the zeros.
+				char* const padded = width <= sizeof(digits) ? digits : _blocks.take(width, 1);
+				const size_t sign = v < 0 ? 1 : 0;
+				const size_t body = middle.size() - sign;
+				padded[0] = '-';
+				std::memset(padded + sign, '0', width - sign - body);
+				copy_bytes(padded + width - body, middle.data() + sign, body);
+				middle = {padded, width};
 			}
-			const expansion_status s =
-				brace_word(prefix, std::string_view{digits, static_cast<size_t>(written)}, suffix,
-				           ctx, out, depth);
+			const expansion_status s = brace_word(prefix, middle, suffix, ctx, out, depth);
 			if (s != expansion_status::ok && _fatal_error)
 				return s;
 		}
