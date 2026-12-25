@@ -60,7 +60,7 @@ x .d88"               z`    ^%    .uef^"
 namespace {
 
 constexpr const char* kUsage =
-	"usage: lesh [-abCefhimnsuvx] [-o option]... [-c command | script] [args...]\n";
+	"usage: lesh [-abCefhilmnsuvx] [-o option]... [-c command | script] [args...]\n";
 
 [[noreturn]] void usage_error(const char* message, const char* operand = nullptr,
                               int status = 2) {
@@ -272,7 +272,7 @@ int run_interactive(lesh::runtime::shell_state& state, lesh::tl::buffer_pool& po
 	const int status = lesh::ui::run_interactive_shell(state, pool, providers,
 	                                                   STDIN_FILENO, STDOUT_FILENO, rc,
 	                                                   &lesh::leshnici::install_prompt_modules,
-	                                                   &lua);
+	                                                   inv.no_rc && state.like_zsh() ? nullptr : &lua);
 	// The state outlives this function (main built it), so the borrowed fd is
 	// taken back before it is closed - ADR-0007's ownership, and it also means a
 	// late `tcsetpgrp` cannot reach a descriptor that has been reused.

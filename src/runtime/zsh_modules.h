@@ -57,6 +57,9 @@ inline constexpr module_feature kParameter[] = {
 	{'p', "nameddirs"}, {'p', "options"}, {'p', "parameters"}, {'p', "reswords"},
 	{'p', "saliases"},
 };
+inline constexpr module_feature kPcre[] = {
+	{'b', "pcre_compile"}, {'b', "pcre_match"}, {'b', "pcre_study"}, {'C', "pcre-match"}};
+inline constexpr module_feature kPty[] = {{'b', "zpty"}};
 inline constexpr module_feature kRegex[] = {{'C', "regex-match"}};
 inline constexpr module_feature kPrivate[] = {{'b', "private"}};
 inline constexpr module_feature kLimits[] = {{'b', "ulimit"}};
@@ -71,7 +74,7 @@ inline constexpr module_feature kTermcap[] = {{'b', "echotc"}};
 inline constexpr module_feature kSelect[] = {{'b', "zselect"}};
 inline constexpr module_feature kZle[] = {{'b', "bindkey"}, {'b', "zle"}};
 inline constexpr module_feature kUtilities[] = {
-	{'b', "zformat"}, {'b', "zparseopts"}, {'b', "zstyle"}};
+	{'b', "zformat"}, {'b', "zparseopts"}, {'b', "zregexparse"}, {'b', "zstyle"}};
 } // namespace module_features
 
 // Sorted by name, the order `zmodload` lists.
@@ -85,6 +88,7 @@ inline constexpr zsh_module kZshModules[] = {
 	{"zsh/mathfunc", module_features::kMath},
 	{"zsh/param/private", module_features::kPrivate, true},
 	{"zsh/parameter", module_features::kParameter, true, true},
+	{"zsh/pcre", module_features::kPcre},
 	{"zsh/regex", module_features::kRegex},
 	{"zsh/rlimits", module_features::kLimits, true},
 	{"zsh/stat", module_features::kStat},
@@ -92,6 +96,7 @@ inline constexpr zsh_module kZshModules[] = {
 	{"zsh/termcap", module_features::kTermcap, true},
 	{"zsh/terminfo", module_features::kTerminal, true},
 	{"zsh/zle", module_features::kZle, true},
+	{"zsh/zpty", module_features::kPty},
 	{"zsh/zselect", module_features::kSelect},
 	{"zsh/zutil", module_features::kUtilities, true},
 };

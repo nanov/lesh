@@ -2920,6 +2920,14 @@ builtin_result builtin_set(shell_state& state, char** argv) {
 			cur += taken;
 			continue;
 		}
+		if (state.like_zsh() && zsh_opt::has_zsh_letter(cur[1])) [[unlikely]] {
+			const size_t taken = apply_letter_word(state, "set", cur + 1, cur[1][0] == '-');
+			if (taken == 0)
+				return {1, control_flow::normal, 1, failure_kind::operational};
+			static_cast<shell_state::options&>(scan) = state.opts();
+			cur += taken;
+			continue;
+		}
 		const option_word step = next_option_word(kSet, cur, scan);
 		state.mutable_opts() = scan;
 		if (step.err) {
@@ -6786,6 +6794,7 @@ constexpr entry kBuiltins[] = {
 	{"sysopen", builtin_sysopen}, {"sysseek", builtin_sysseek}, {"zsystem", builtin_zsystem},
 	{"echoti", builtin_echoti}, {"echotc", builtin_echotc},
 	{"compctl", builtin_compctl}, {"zselect", builtin_zselect}, {"private", builtin_typeset},
+	{"pcre_compile", builtin_pcre}, {"pcre_match", builtin_pcre}, {"pcre_study", builtin_pcre},
 	{"type", utility::type},
 	{"ulimit", utility::ulimit}, {"umask", utility::umask},
 	{"print", builtin_print}, {"printf", builtin_printf},
@@ -6983,6 +6992,8 @@ constexpr executor_builtin executor_builtin_named(std::string_view name) noexcep
 	if (name == "." || name == "source") return executor_builtin::dot;
 	if (name == "wait") return executor_builtin::wait;
 	if (name == "mapfile" || name == "readarray") return executor_builtin::mapfile;
+	if (name == "zregexparse") return executor_builtin::zregexparse;
+	if (name == "zpty") return executor_builtin::zpty;
 	if (name == "disown") return executor_builtin::disown;
 	if (name == "jobs") return executor_builtin::jobs;
 	if (name == "fg") return executor_builtin::fg;

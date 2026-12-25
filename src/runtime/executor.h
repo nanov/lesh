@@ -644,7 +644,9 @@ private:
 	                    tl::arena_array<std::string_view>& scratch);
 	int condition_binary(const syntax::tree& t, const syntax::node& self, expander& ex,
 	                     tl::arena_array<std::string_view>& scratch);
+	[[noreturn]] void run_pty_command(std::string_view source);
 	int condition_regex(std::string_view subject, std::string_view pattern);
+	int condition_posix_regex(std::string_view subject, std::string_view pattern);
 	int condition_files(syntax::cond_op op, std::string_view left, std::string_view right);
 	int condition_subscript_set(std::string_view operand, expander& ex);
 	int condition_integer(std::string_view text, int64_t& out);

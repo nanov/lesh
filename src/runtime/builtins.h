@@ -258,7 +258,7 @@ struct builtin_descriptor {
 // `getopts` is regular and not special: POSIX 2.14 lists it nowhere in the
 // special set, so its failure must not exit a non-interactive shell - `getopts`
 // with too few operands has to report and carry on, the way dash does.
-inline constexpr std::array<builtin_descriptor, 108> kBuiltinTable = {{
+inline constexpr std::array<builtin_descriptor, 113> kBuiltinTable = {{
 	// POSIX XCU 2.14, the special builtins. The list is closed and the membership
 	// matters: a failure in one of these exits a non-interactive shell, and
 	// assignments preceding one persist.
@@ -523,6 +523,16 @@ inline constexpr std::array<builtin_descriptor, 108> kBuiltinTable = {{
 	 "zselect [-rwe] [-t hundredths] [-a array] [-A assoc] [fd...]"},
 	{"private", builtin_kind::regular, builtin_home::table, builtin_report::name,
 	 "private [-AEFHLRUZahilmprtux] [name[=value] ...]"},
+	{"zregexparse", builtin_kind::regular, builtin_home::executor, builtin_report::name,
+	 "zregexparse [-c] from to text regex..."},
+	{"zpty", builtin_kind::regular, builtin_home::executor, builtin_report::name,
+	 "zpty [-be] name command... | -d [name...] | -w [-n] name [text...] | "
+	 "-r [-mt] name [variable [pattern]] | -t name | [-L]"},
+	{"pcre_compile", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "pcre_compile [-aimsx] pattern"},
+	{"pcre_match", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "pcre_match [-b] [-v name] [-a array] [-n offset] text"},
+	{"pcre_study", builtin_kind::regular, builtin_home::table, builtin_report::name, "pcre_study"},
 	// zsh's, and bash's with its own letters (-a -n -p -s).
 	{"enable", builtin_kind::regular, builtin_home::table, builtin_report::name,
 	 "enable [-afnmprs] [name...]"},
@@ -551,8 +561,8 @@ inline constexpr std::array<builtin_descriptor, 108> kBuiltinTable = {{
 }};
 // The rows only some presets have: zsh's alone, then `enable` and `history`,
 // zsh's and bash's, then bash's alone.
-inline constexpr size_t kZshBuiltins = 32;
-inline constexpr size_t kModuleBuiltins = 17;  // the last of them
+inline constexpr size_t kZshBuiltins = 37;
+inline constexpr size_t kModuleBuiltins = 22;  // the last of them
 inline constexpr size_t kSharedBuiltins = 2;
 inline constexpr size_t kBashBuiltins = 8;
 // The table without bash's own rows: what `help`, the completer and a shell in
@@ -1101,6 +1111,10 @@ void list_shopt(const shell_state& state, output_sink& out, bool reusable);
 // The option row (zsh_opt::at) a word names as `setopt` and `emulate -o` read
 // it - zsh's spelling rules, an alias resolved, a `no` turning it around in
 // `enable` - or -1. The command line's `-o NAME` falls back to it (#329).
+// An option word of letters, `-Jk` or `+o name`, for `setopt` and zsh's `set`:
+// how many words it took, or 0 with the error reported.
+[[nodiscard]] size_t apply_letter_word(shell_state& state, std::string_view who, char** words,
+                                       bool on);
 [[nodiscard]] int option_row_named(std::string_view word, bool& enable);
 builtin_result builtin_unsetopt(shell_state& state, char** argv);
 
@@ -1151,6 +1165,20 @@ builtin_result builtin_sysseek(shell_state& state, char** argv);
 builtin_result builtin_echoti(shell_state& state, char** argv);
 builtin_result builtin_echotc(shell_state& state, char** argv);
 builtin_result builtin_compctl(shell_state& state, char** argv);
+// zsh/pcre (builtin_pcre.cpp): the three builtins, `text -pcre-match pattern`,
+// and whether the system has the library.
+builtin_result builtin_pcre(shell_state& state, char** argv);
+[[nodiscard]] int match_pcre_condition(shell_state& state, std::string_view text,
+                                       std::string_view pattern);
+[[nodiscard]] bool has_pcre();
+// zsh/zutil's `zregexparse`. `run` runs code and gives its status; false when
+// the code left - `return`, `exit`, an abandoned command.
+[[nodiscard]] int run_zregexparse(shell_state& state, char** argv,
+                                  bool (*run)(void*, std::string_view, int&), void* ctx);
+// zsh/zpty's `zpty`. `child` runs the command in the new process, and does not
+// come back.
+[[nodiscard]] int run_zpty(shell_state& state, char** argv,
+                           void (*child)(void*, std::string_view), void* ctx);
 builtin_result builtin_zselect(shell_state& state, char** argv);
 builtin_result builtin_zsystem(shell_state& state, char** argv);
 // The C library reads $TZ from the process; a script may have set the shell's.
@@ -1466,6 +1494,8 @@ enum class executor_builtin : std::uint8_t {
 	dot,
 	wait,
 	mapfile,
+	zregexparse,
+	zpty,
 	disown,
 	jobs,
 	fg,

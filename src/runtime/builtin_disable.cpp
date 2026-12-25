@@ -50,7 +50,7 @@ constexpr std::string_view kWords[] = {
 constexpr std::string_view kNotHere[] = {
 	"compadd", "comparguments", "compcall", "compctl", "compdescribe",
 	"compfiles", "compgroups", "compquote", "compset", "comptags", "comptry", "compvalues",
-	"echotc", "log", "noglob", "sched", "suspend", "vared", "zregexparse"};
+	"echotc", "log", "noglob", "sched", "suspend", "vared"};
 
 template <class Row>
 [[nodiscard]] Row* find_row(tl::vector<Row>& rows, std::string_view name) {

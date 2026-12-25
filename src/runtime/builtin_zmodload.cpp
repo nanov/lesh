@@ -292,7 +292,9 @@ private:
 	[[nodiscard]] module_state& change() { return _state.writable_zsh_tables().modules; }
 
 	std::size_t find(std::string_view name) const {
-		const std::size_t m = find_zsh_module(name);
+		std::size_t m = find_zsh_module(name);
+		if (name == "zsh/pcre" && !has_pcre())
+			m = kNoZshModule;
 		if (m == kNoZshModule && !_o.silent)
 			report_zsh({}, "failed to load module `%.*s': lesh does not have it", LESH_VIEW(name));
 		return m;

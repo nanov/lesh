@@ -29,6 +29,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <string_view>
 #include <utility>
 
@@ -204,6 +205,48 @@ inline constexpr size_t kRowCount = kTable.size() + kLeshTable.size();
 
 [[nodiscard]] constexpr const zsh_option& at(size_t row) noexcept {
 	return row < kTable.size() ? kTable[row] : kLeshTable[row - kTable.size()];
+}
+
+// ZSH'S OPTION LETTERS that are not `set`'s own or mean another thing there
+// (`-f` is norcs, `-h` histignoredups), a `!` in front of an option the letter
+// turns off. `-b` and `-r` are not here: lesh's `-b` stays notify, and there is
+// no restricted shell to promise.
+struct option_letter {
+	char letter;
+	std::string_view name;
+};
+inline constexpr option_letter kLetters[] = {
+	{'0', "correct"}, {'1', "printexitvalue"}, {'2', "!badpattern"}, {'3', "!nomatch"},
+	{'4', "globdots"}, {'5', "notify"}, {'6', "bgnice"}, {'7', "ignoreeof"}, {'8', "markdirs"},
+	{'9', "autolist"}, {'B', "!beep"}, {'D', "pushdtohome"}, {'E', "pushdsilent"}, {'F', "!glob"},
+	{'G', "nullglob"}, {'H', "rmstarsilent"}, {'I', "ignorebraces"}, {'J', "autocd"},
+	{'K', "!banghist"}, {'L', "sunkeyboardhack"}, {'M', "singlelinezle"}, {'N', "autopushd"},
+	{'O', "correctall"}, {'P', "rcexpandparam"}, {'Q', "pathdirs"}, {'R', "longlistjobs"},
+	{'S', "recexact"}, {'T', "cdablevars"}, {'U', "mailwarning"}, {'V', "!promptcr"},
+	{'W', "autoresume"}, {'X', "listtypes"}, {'Y', "menucomplete"}, {'Z', "zle"},
+	{'d', "!globalrcs"}, {'f', "!rcs"}, {'g', "histignorespace"}, {'h', "histignoredups"},
+	{'k', "interactivecomments"}, {'l', "login"}, {'p', "privileged"}, {'w', "chaselinks"},
+	{'y', "shwordsplit"}};
+
+// The option `letter` names, and `on` turned around where it turns one off.
+// Empty for a letter that is not in the table.
+[[nodiscard]] constexpr std::string_view option_of_letter(char letter, bool& on) noexcept {
+	for (const option_letter& row : kLetters)
+		if (row.letter == letter) {
+			if (!row.name.starts_with('!'))
+				return row.name;
+			on = !on;
+			return row.name.substr(1);
+		}
+	return {};
+}
+
+// Whether an option word has one of them before an `o`, which takes the rest.
+[[nodiscard]] inline bool has_zsh_letter(const char* word) noexcept {
+	if (word == nullptr || (word[0] != '-' && word[0] != '+') || word[1] == '-')
+		return false;
+	const char* const at = std::strpbrk(word + 1, "o0123456789BDEFGHIJKLMNOPQRSTUVWXYZdfghklpwy");
+	return at != nullptr && *at != 'o';
 }
 
 // The row spelled `name` (already lower case, no underscores), or -1.

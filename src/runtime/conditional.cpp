@@ -259,15 +259,16 @@ int tree_walking_executor::condition_unary(const tree& t, const node& self, expa
 				return kExpansionError;
 			return _state.reference_target(word, target) && !target.empty() ? 0 : 1;
 		}
-		// zsh/regex's `text -regex-match pattern`.
-		if (name == "-regex-match" && self.children_count == 2 && _state.like_zsh() &&
+		// zsh/regex's `text -regex-match pattern`, and zsh/pcre's.
+		if ((name == "-regex-match" || name == "-pcre-match") && self.children_count == 2 && _state.like_zsh() &&
 		    _state.module_has('C', name.substr(1))) {
 			std::string_view subject;
 			std::string_view pattern;
 			if (!condition_operand(t, t.child_of(self, 0), ex, scratch, subject) ||
 			    !condition_operand(t, t.child_of(self, 1), ex, scratch, pattern))
 				return kExpansionError;
-			return condition_regex(subject, pattern);
+			return name == "-pcre-match" ? match_pcre_condition(_state, subject, pattern)
+			                             : condition_posix_regex(subject, pattern);
 		}
 		const bool zsh = _state.opts().on(zsh_opt::opt::zshdiagnostics);
 		// The completion system's tests, which zsh knows and refuses elsewhere.
@@ -428,6 +429,16 @@ int tree_walking_executor::condition_files(cond_op op, std::string_view left,
 // bash's BASH_REMATCH with bashrematch set (the bash preset; #329 took away
 // the sh and ksh emulations' own claim, which zsh 5.9 does not make).
 int tree_walking_executor::condition_regex(std::string_view subject, std::string_view pattern) {
+	static constexpr auto perl = static_cast<size_t>(zsh_opt::row("rematchpcre"));
+	if (_state.recorded_option_flipped(perl) && _state.like_zsh()) [[unlikely]] {
+		_state.note_module_used('C', "pcre-match");
+		return match_pcre_condition(_state, subject, pattern);
+	}
+	return condition_posix_regex(subject, pattern);
+}
+
+int tree_walking_executor::condition_posix_regex(std::string_view subject,
+                                                 std::string_view pattern) {
 	int flags = REG_EXTENDED;
 	if (!_state.opts().on(zsh_opt::opt::casematch))
 		flags |= REG_ICASE;

@@ -6895,6 +6895,22 @@ void stdin_from_dev_null() noexcept {
 }
 } // namespace
 
+// `zpty`'s command, in the process made for it: a subshell with no jobs of the
+// shell's and no terminal to hand over.
+void tree_walking_executor::run_pty_command(std::string_view source) {
+	_state.set_forms_process_groups(false);
+	_state.enter_subshell(/*pipeline_stage=*/true);
+	_state.fork_is_the_subshell();
+	(void)own_jobs();
+	_exit_trap_ran = false;
+	int status = run_source(source, false, {}, false, /*whole=*/true);
+	int from_trap = 0;
+	if (run_exit_trap(from_trap))
+		status = from_trap;
+	std::fflush(nullptr);
+	_exit(status);
+}
+
 // Runs a list in the background. POSIX: the shell does NOT wait, and the status
 // is zero regardless of what the command eventually does.
 int tree_walking_executor::run_async(const tree& t, node_index n) {
@@ -10395,6 +10411,23 @@ inline int tree_walking_executor::run_eval_operands(char* const* argv) {
 			_state, argv.data(),
 			[](void* self, std::string_view source) {
 				return static_cast<tree_walking_executor*>(self)->run_source(source);
+			},
+			this);
+	} else if (which == executor_builtin::zregexparse) {
+		status = run_zregexparse(
+			_state, argv.data(),
+			[](void* self, std::string_view source, int& result) {
+				auto& ex = *static_cast<tree_walking_executor*>(self);
+				result = ex.run_source(source);
+				ex._state.set_last_status(result);
+				return ex._flow == control_flow::normal && !ex._exit_requested;
+			},
+			this);
+	} else if (which == executor_builtin::zpty) {
+		status = run_zpty(
+			_state, argv.data(),
+			[](void* self, std::string_view source) {
+				static_cast<tree_walking_executor*>(self)->run_pty_command(source);
 			},
 			this);
 	} else if (which == executor_builtin::disown) {

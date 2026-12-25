@@ -8585,8 +8585,13 @@ bool expander::expand_rc_option(std::string_view text, size_t at, size_t length,
 	std::string_view spec;
 	size_t end = at + length;
 	if (body.size() > 1 && body[1] == '{') {
-		if (pbody.empty() || (pbody[0] != '(' && !lesh::string_utils::is_valid_var_name_first_char(
-		                                            static_cast<unsigned char>(pbody[0]))))
+		if (pbody.empty() || (pbody[0] != '(' && !pbody.starts_with("${") &&
+		                      !lesh::string_utils::is_valid_var_name_first_char(
+		                          static_cast<unsigned char>(pbody[0]))))
+			return false;
+		// `${(q)^^a}` turns it off.
+		if (const size_t flags = pbody[0] == '(' ? pbody.find(')') : std::string_view::npos;
+		    flags != std::string_view::npos && pbody.substr(flags + 1, 2) == "^^")
 			return false;
 		spec = pbody;
 	} else {
@@ -8651,7 +8656,8 @@ void expander::expand_rc(std::string_view text, size_t end, std::string_view ele
 	// The elements, empty ones kept: `"${(@)spec}"`, the flags joined. Flags and
 	// a nested `$` outside quotes are evaluated there, as a list.
 	const bool flagged = !elements.empty() && elements[0] == '(';
-	const bool as_list = !ctx.double_quoted && (flagged || elements.starts_with('$') || elements.starts_with('"'));
+	const bool nested = elements.starts_with('$');
+	const bool as_list = !ctx.double_quoted && (flagged || nested || elements.starts_with('"'));
 	const std::string_view open = as_list ? "${" : flagged ? "\"${(@" : "\"${(@)";
 	const std::string_view close = as_list ? "}" : "}\"";
 	const std::string_view spec = flagged && !as_list ? elements.substr(1) : elements;
@@ -8661,9 +8667,10 @@ void expander::expand_rc(std::string_view text, size_t end, std::string_view ele
 	copy_bytes(written + open.size(), spec.data(), spec.size());
 	copy_bytes(written + open.size() + spec.size(), close.data(), close.size());
 	tl::arena_array<std::string_view> values{_pool, 8};
+	const bool outer_off = std::exchange(_rc_off, true);  // the option asks once
 	if (as_list) {
 		bool is_array = false;
-		_rc_elements = flagged;  // `x${(o)^a}` keeps an empty element
+		_rc_elements = flagged || nested;  // `x${(o)^a}` keeps an empty element
 		const expansion_status s = expand_to_list(std::string_view{written, n}, ctx, values, is_array);
 		_rc_elements = false;
 		if (s != expansion_status::ok)
@@ -8671,6 +8678,7 @@ void expander::expand_rc(std::string_view text, size_t end, std::string_view ele
 	} else {
 		expand_isolated(std::string_view{written, n}, ctx, values, status);
 	}
+	_rc_off = outer_off;
 	if (_fatal_error)
 		return;
 
