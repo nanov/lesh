@@ -88,17 +88,20 @@ inline void answer_stray_sigpipe() noexcept {
 // One that lands before the read has begun ends it too (#472, `read_unless`).
 [[nodiscard]] inline ssize_t read_some(int fd, char* into, std::size_t size) noexcept {
 	const auto over = [] { return runtime::hung_up() || runtime::utility_ended(); };
+	// Looked at once the wait is set up: a key any earlier would cut nothing.
+	bool asked = false;
+	const auto stop_wanted = [&] { return runtime::g_key_stop != 0 && !asked; };
 	for (;;) {
-		if (runtime::g_key_stop != 0) [[unlikely]] {
-			runtime::stop_reader();
-			if (over())
-				return 0;  // a job reads on (#484)
-		}
-		const ssize_t got = runtime::read_unless(fd, into, size, over);
+		const ssize_t got =
+			runtime::read_unless(fd, into, size, [&] { return over() || stop_wanted(); });
 		const int error = errno;
 		answer_stray_sigpipe();
 		if (got >= 0 || error != EINTR)
 			return got;
+		if (stop_wanted()) {
+			asked = true;
+			runtime::stop_reader();  // and a job reads on (#484)
+		}
 		if (over())
 			return 0;
 	}
@@ -153,11 +156,15 @@ inline void answer_stray_sigpipe() noexcept {
 	if (runtime::g_caught == 0 || size > sizeof path) [[likely]]
 		return ::open(name, kFlags);
 	std::memcpy(path, name, size);
+	bool asked = false;
+	const auto stop_wanted = [&] { return runtime::g_key_stop != 0 && !asked; };
 	for (;;) {
-		const int fd = runtime::open_unless(path, kFlags, 0, &runtime::utility_ended);
+		const int fd = runtime::open_unless(
+			path, kFlags, 0, [&] { return runtime::utility_ended() || stop_wanted(); });
 		if (fd >= 0 || errno != EINTR || runtime::utility_ended())
 			return fd;
-		if (runtime::g_key_stop != 0) {
+		if (stop_wanted()) {
+			asked = true;
 			runtime::stop_reader();  // a Ctrl-Z while a fifo had no writer (#484)
 			if (runtime::utility_ended())
 				return -1;
