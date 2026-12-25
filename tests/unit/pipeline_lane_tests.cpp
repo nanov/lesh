@@ -384,10 +384,22 @@ TEST_F(ExecutorPipelineEquivalence, StdinAndTheLastStage) {
 }
 
 TEST_F(ExecutorPipelineEquivalence, ShellsWhereTheLaneStepsAside) {
-	run("set -x; /bin/echo a | cat\n");
 	run("f() { echo f; }; f | cat; /bin/echo a | f\n");
 	run("command_not_found_handler() { echo cnf \"$1\"; return 3; }\nnosuch_399 | cat; echo $?\n");
 	run("rm -f nc; set -C; /bin/echo a >nc | cat; /bin/echo b >nc | cat; echo $?\n");
+}
+
+TEST_F(ExecutorPipelineEquivalence, EveryStageIsTraced) {
+	// Each stage is a child that writes its own line, so either may come
+	// first, as in dash and bash (#469).
+	for (const bool fork_lane : {true, false}) {
+		for (const char* options : {"--emulate sh", "--emulate bash"}) {
+			const outcome ran = run_in("set -x; /bin/echo a | cat\n", fork_lane, options);
+			EXPECT_EQ(ran.out, "a\n") << options;
+			EXPECT_TRUE(ran.err == "+ /bin/echo a\n+ cat\n" || ran.err == "+ cat\n+ /bin/echo a\n")
+				<< options << ": " << ran.err;
+		}
+	}
 }
 
 TEST_F(ExecutorPipelineEquivalence, EveryStagesStatus) {
