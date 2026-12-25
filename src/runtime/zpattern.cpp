@@ -869,6 +869,8 @@ size_t escape_disabled_patterns(std::string_view p, char* out) noexcept {
 	constexpr std::string_view kSingles = "|~(?*[<^#";
 	const uint16_t off = zsh_opt::patterns_off;
 	const auto is_off = [off](size_t row) { return (off >> row & 1u) != 0; };
+	const bool ksh = zsh_opt::shell_flags != nullptr &&
+	                 (*zsh_opt::shell_flags & zsh_opt::flag(zsh_opt::opt::kshglob)) != 0;
 	size_t n = 0;
 	for (size_t i = 0; i < p.size(); ++i) {
 		const char c = p[i];
@@ -889,6 +891,14 @@ size_t escape_disabled_patterns(std::string_view p, char* out) noexcept {
 			}
 		}
 		const size_t row = kSingles.find(c);
+		// A group of kshglob's own is there while `(` alone is not.
+		if (const size_t group = std::string_view{"?*+!!@"}.find(c);
+		    ksh && group != std::string_view::npos && i + 1 < p.size() && p[i + 1] == '(' &&
+		    !is_off(9 + group)) {
+			out[n++] = c;
+			out[n++] = p[++i];
+			continue;
+		}
 		const bool before_group = i + 1 < p.size() && p[i + 1] == '(';
 		if ((row != std::string_view::npos && is_off(row)) ||
 		    (before_group && ((c == '+' && is_off(11)) || (c == '!' && is_off(12)) ||

@@ -290,3 +290,12 @@ for v in "'" "''" "a b" "a b'c" "ab'c" "'a" "a'" "" "a;b'c'd" "é'x" $'a\'\nb'; 
 
 --- posixbuiltins makes wait and -o quiet
 { setopt posixbuiltins; wait 999999; echo $?; [[ -o nosuch ]]; echo $?; unsetopt posixbuiltins; wait 999999; echo $?; [[ -o nosuch ]]; echo $?; } 2>&1 | sed -E 's/^(zsh|lesh):.*(no such option.*)$/X:\2/; s/^(zsh|lesh):/X:/'
+
+--- an unknown option in || and &&
+{ [[ -o nosuch || -n x ]]; echo $?; [[ -o nosuch || -z x ]]; echo $?; [[ -z x || -o nosuch ]]; echo $?; [[ ! -o nosuch ]]; echo $?; [[ -o nosuch && -n x ]]; echo $?; } 2>&1 | sed -E 's/^(zsh|lesh):/X:/'
+
+--- histsubstpattern in a glob's qualifiers, with what it matched
+setopt histsubstpattern extendedglob; touch tmpfile1 tmpfile2 tmpcd; print *(#q:s/#(#b)tmp(*e)/'scrunchy${match[1]}'/); print *(#q:s/f*e/"a[b]"/)
+
+--- disable -p '(' leaves kshglob's groups
+setopt kshglob; disable -p '('; for p in '@(a|b)' '(a|b)' '+(a|b)' '@(c)'; do for s in b '(a|b)' ab; do [[ $s == $~p ]]; print -n "$? "; done; print $p; done; disable -p '@('; [[ b == @(a|b) ]]; print $?; [[ '@(a|b)' == @(a|b) ]]; print $?

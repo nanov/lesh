@@ -636,7 +636,9 @@ int tree_walking_executor::condition(const tree& t, node_index n, expander& ex,
 			// that is not false.
 			const int keep_going = self.kind == node_kind::cond_and ? 0 : 1;
 			int s = keep_going;
-			for (uint32_t i = 0; i < self.children_count && s == keep_going; ++i) {
+			// An option zsh does not know, 3, is not the end of an `||`.
+			for (uint32_t i = 0; i < self.children_count &&
+			                     (s == keep_going || (s == 3 && keep_going == 1)); ++i) {
 				if (i != 0 && _cond_trace != nullptr) [[unlikely]]
 					_cond_trace->append(keep_going == 0 ? "&& " : "|| ");
 				s = condition(t, t.child_of(self, i), ex, scratch);

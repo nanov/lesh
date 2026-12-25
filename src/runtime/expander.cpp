@@ -3825,6 +3825,20 @@ std::string_view expander::substitute_captured(std::string_view value,
 		pat, scratch,
 		static_cast<uint8_t>(dialect_of(pat) |
 		                     (_options.on(zsh_opt::opt::shglob) ? 0 : pattern_groups)));
+	// A glob's modifier comes in the pattern's own form, `'${match\[1\]}'`.
+	if (right.find('\\') != std::string_view::npos) {
+		char* const plain = _blocks.take(right.size(), 1);
+		size_t n = 0;
+		for (size_t i = 0; i < right.size(); ++i) {
+			if (right[i] == '\\' && i + 1 < right.size()) {
+				if (right[i + 1] == '\\' || !is_pattern_syntax(right[i + 1]))
+					plain[n++] = right[i];
+				++i;
+			}
+			plain[n++] = right[i];
+		}
+		right = {plain, n};
+	}
 	return substitute_captured(value, search, kind, right, word, false);
 }
 
