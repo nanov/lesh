@@ -1927,6 +1927,9 @@ void tree_walking_executor::discard_multios(redirect_walk& walk) noexcept {
 // finish_orphan_writers for one run in a child the shell forked.
 bool tree_walking_executor::start_writers(redirect_walk& walk,
                                           tl::arena_array<saved_fd>* restore) {
+	// The shell waits for the writers when the command is over, and a stopped
+	// job would hold their pipe (#484).
+	withdraw_stop();
 	bool ok = true;
 	for (multio& m : walk.list) {
 		if (m.fd < 0)
@@ -2937,6 +2940,7 @@ bool still_running(pid_t pid, int until) noexcept {
 
 bool tree_walking_executor::run_hook(shell_state::hook_function which,
                                      std::span<const std::string_view> args) {
+	const callback_scope callback{*this};
 	const std::string_view name = shell_state::hook_name(which);
 	const int status_before = _state.last_status();
 	// A hook leaves $pipestatus as it found it, as zsh's doshfunc does with
@@ -6856,6 +6860,64 @@ int tree_walking_executor::run_in_foreground_child(const tree& t, node_index n, 
 	return foreground_result(t, n, pid, wait_status);
 }
 
+bool tree_walking_executor::reader_may_be_a_job() const noexcept {
+	return hands_over_terminal() && _line_tree != nullptr && _callback_depth == 0 &&
+	       !nested_in_extension() && _capture_layers == 0 && !in_layer() &&
+	       _state.captured_output() == nullptr;
+}
+
+void tree_walking_executor::offer_stop_to_reader(const tree& t, node_index n, const char* name) {
+	withdraw_stop();
+	if (!reader_may_be_a_job() || !extension_is_reader(_state, name))
+		return;
+	_reader.offer = {this, [](void* self) { static_cast<tree_walking_executor*>(self)->stop_reader(); },
+	                 [](void* self, int status) {
+		                 static_cast<tree_walking_executor*>(self)->leave_reader(status);
+	                 }};
+	_reader.tree = &t;
+	_reader.node = n;
+	_reader.name = name;
+	offer_stop(&_reader.offer);
+}
+
+void tree_walking_executor::stop_reader() {
+	// What is written so far is written once. An output that fails is for the
+	// builtin's next write to find.
+	if (!reader_may_be_a_job() || std::fflush(nullptr) != 0)
+		return;
+	keyboard_relay relay;
+	relay.begin(_state.signals(), _state.tty_fd());
+	const pid_t pid = fork_for_keys();
+	if (pid == -1) {
+		report("fork: %s", std::strerror(errno));
+		return;
+	}
+	if (pid == 0) {
+		// It has stopped itself in fork_for_keys, and goes on here. Without the
+		// terminal: `fg` hands that over, and `bg` does not.
+		join_job(0, /*foreground=*/false, 0);
+		_state.enter_subshell();
+		_exit_trap_ran = false;
+		goes_on_as_a_job();
+		return;
+	}
+	place_in_group(pid, pid);
+	relay.to(pid);
+	int wait_status = 0;
+	(void)reap(pid, foreground_flags(), &wait_status);
+	relay.end();
+	_reader.pid = pid;
+	_reader.wait_status = wait_status;
+	reader_went_to_a_job();
+}
+
+void tree_walking_executor::leave_reader(int status) {
+	flush_command_streams();
+	if (drop_unwritable_output(_reader.name, *_reader.tree, _reader.node) != 0)
+		status = 1;
+	_exit(status);
+}
+
 int tree_walking_executor::run_subshell_forked(const tree& t, node_index n) {
 	const int status = run_in_foreground_child(t, n, [&] {
 		if (t[n].children_count == 0)
@@ -10733,6 +10795,7 @@ int tree_walking_executor::run_found_command(const tree& t, node_index n, tl::ar
 				(void)run_builtin(_state, builtin, argv.data(), ran, cmd.present);
 				return ran.status;
 			});
+		offer_stop_to_reader(t, n, argv[0]);
 	}
 
 	// A builtin runs in THIS process - `cd` in a forked child would change the
@@ -10817,6 +10880,7 @@ int tree_walking_executor::run_found_command(const tree& t, node_index n, tl::ar
 				result.status = 127;
 			}
 		} else if (!ok) {
+			withdraw_stop();
 			result.status = redirection_error_status();
 			// POSIX 2.8.1: a redirection error on a SPECIAL builtin exits a
 			// non-interactive shell; on a regular one it does not. Verified against
@@ -10854,6 +10918,10 @@ int tree_walking_executor::run_found_command(const tree& t, node_index n, tl::ar
 
 		if (result.flow == control_flow::normal) [[likely]]
 			return result.status;
+		if (result.flow == control_flow::went_to_a_job) {
+			note_interrupt_after_handoff(_reader.wait_status);
+			return foreground_result(t, n, _reader.pid, _reader.wait_status);
+		}
 		if (result.flow == control_flow::exit_shell) {
 			if (result.failure == failure_kind::aborts) {
 				result.status = abort_to_eval();

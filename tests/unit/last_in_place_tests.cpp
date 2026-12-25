@@ -9,6 +9,7 @@
 // the same output, diagnostics and status, plus the value both must have.
 
 #include "interactive_signal_guard.h"
+#include "session_run.h"
 #include "temp_path.h"
 
 #include <gtest/gtest.h>
@@ -52,15 +53,9 @@ protected:
 		                            (wait ? "LESH_LAST=wait " : "") + "'" LESH_BINARY "' " +
 		                            options + " -c '" + quoted + "' 2>&1 </dev/null";
 		outcome result;
-		std::FILE* pipe = ::popen(command.c_str(), "r");
-		if (pipe == nullptr)
-			return result;
-		char chunk[4096];
-		std::size_t got = 0;
-		while ((got = std::fread(chunk, 1, sizeof(chunk), pipe)) > 0)
-			result.out.append(chunk, got);
-		const int raw = ::pclose(pipe);
-		result.status = WIFEXITED(raw) ? WEXITSTATUS(raw) : 128 + WTERMSIG(raw);
+		lesh::testing::session_output ran = lesh::testing::run_in_session(command);
+		result.out = std::move(ran.out);
+		result.status = ran.status;
 		return result;
 	}
 };

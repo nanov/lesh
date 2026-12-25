@@ -493,6 +493,32 @@ extern volatile sig_atomic_t g_pipe_caught;
 // still pending when a trap action runs `cat` is not that `cat`'s.
 extern volatile sig_atomic_t g_utility_ended;
 [[nodiscard]] inline bool utility_ended() noexcept { return g_utility_ended != 0; }
+// CTRL-Z IN THE MIDDLE OF A READER (#484). `cat big` at a prompt runs in the
+// shell, which cannot stop. So where it would read its next block the shell
+// forks: the child returns from the same call with everything the builtin had,
+// stops itself, and is the job. The parent sees the end of its input and
+// writes no more, as when a signal ended it, and the executor enters the job.
+//
+// THE EXECUTOR OFFERS IT, for one call of a builtin that changes nothing in the
+// shell; the utility_window of that call takes the offer, so nothing the
+// builtin runs in turn has it, and no builtin that follows. A script makes no
+// offer, and pays for the look at `g_key_stop` before each block.
+struct stoppable_reader {
+	void* self = nullptr;
+	// Forks. In the child it calls `goes_on_as_a_job`, in the parent
+	// `went_to_a_job`; neither when it may not or cannot, and the key waits for
+	// the line's next job.
+	void (*stop)(void* self) = nullptr;
+	// The child's end, with the builtin's status.
+	void (*leave)(void* self, int status) = nullptr;
+};
+extern volatile sig_atomic_t g_key_stop;  // a Ctrl-Z that no job has yet
+void offer_stop(const stoppable_reader* reader) noexcept;
+inline void withdraw_stop() noexcept { offer_stop(nullptr); }
+// Before a block is read, when `g_key_stop` is set.
+void stop_reader() noexcept;
+void goes_on_as_a_job() noexcept;
+void went_to_a_job() noexcept;
 // Whether `signo` is one of the four.
 [[nodiscard]] bool ends_a_utility(int signo) noexcept;
 
@@ -620,14 +646,23 @@ public:
 	~utility_window() { (void)close(); }
 	utility_window(const utility_window&) = delete;
 	utility_window& operator=(const utility_window&) = delete;
-	// Puts everything back. The signal that ended the builtin, or 0.
+	// Puts everything back. The signal that ended the builtin, SIGTSTP when it
+	// went to a job, or 0. kInJob in that job: the caller ends it with `leave`.
+	static constexpr int kInJob = -1;
 	int close() noexcept;
+	[[noreturn]] void leave(int status) const noexcept;
 
 private:
+	friend void goes_on_as_a_job() noexcept;
+	friend void stop_reader() noexcept;
+	// Both only where one of the four is caught: `_stdout._window`.
+	const stoppable_reader* _reader;
+	utility_window* _outer_stoppable;
 	static constexpr int kSignals = 4;
 	struct sigaction _was[kSignals];  // only where `_changed` has the bit
 	unsigned _changed = 0;
 	bool _open = true;
+	bool _in_job = false;
 	sig_atomic_t _outer_open;
 	sig_atomic_t _outer_ended;
 	interruptible_wait _stdout;
@@ -841,7 +876,8 @@ private:
 // picked for the shell's handler, in a child that is just setting the default,
 // is delivered to neither (one Ctrl-C in 100 in a C program of two calls). They
 // wait in the parent as well, and there a signal held loses its sender: the
-// child sends none before the parent listens again.
+// child sends none before the parent listens again. A Ctrl-\\ is held over the
+// fork alone; its default comes with the child's other resets.
 [[nodiscard]] pid_t fork_for_keys() noexcept;
 
 // SIGTSTP ignored again around a posix_spawn while a relay catches it: exec

@@ -11,6 +11,7 @@
 // prints.
 
 #include "runtime/command_hash.h"
+#include "session_run.h"
 #include "temp_path.h"
 
 #include "runtime/shell_state.h"
@@ -49,15 +50,9 @@ protected:
 		const std::string command = "cd '" + scratch.dir() + "' && '" LESH_BINARY
 		                            "' " + options + " -c \"$LESH_UTILITY_SCRIPT\" 2>'" + err_path + "'";
 		outcome result;
-		std::FILE* pipe = ::popen(command.c_str(), "r");
-		if (pipe == nullptr)
-			return result;
-		char chunk[4096];
-		std::size_t got = 0;
-		while ((got = std::fread(chunk, 1, sizeof(chunk), pipe)) > 0)
-			result.out.append(chunk, got);
-		const int raw = ::pclose(pipe);
-		result.status = WIFEXITED(raw) ? WEXITSTATUS(raw) : 128 + WTERMSIG(raw);
+		lesh::testing::session_output ran = lesh::testing::run_in_session(command);
+		result.out = std::move(ran.out);
+		result.status = ran.status;
 		std::ifstream in{err_path};
 		std::ostringstream text;
 		text << in.rdbuf();

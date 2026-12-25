@@ -203,7 +203,10 @@ public:
 	// time, under the same 500-deep bound as `eval` and `.`. Lua's `lesh.cmd`
 	// (#258) is the caller - a foreign entry that re-enters the shell is a
 	// nesting like any other, and counts against the same limit.
-	[[nodiscard]] int run_eval(std::string_view source) { return run_source(source); }
+	[[nodiscard]] int run_eval(std::string_view source) {
+		const callback_scope callback{*this};
+		return run_source(source);
+	}
 
 	// --- The interactive caller (#134) ---------------------------------------
 	//
@@ -641,6 +644,13 @@ private:
 	int run_subshell_forked(const syntax::tree& t, syntax::node_index n);
 	template <class Body>
 	int run_in_foreground_child(const syntax::tree& t, syntax::node_index n, Body body);
+	// A Ctrl-Z in the middle of a reader makes it a job (#484, see
+	// stoppable_reader). Offered to the call about to be made; `stop_reader`
+	// asks again whether it may, for the call may have come from elsewhere.
+	void offer_stop_to_reader(const syntax::tree& t, syntax::node_index n, const char* name);
+	[[nodiscard]] bool reader_may_be_a_job() const noexcept;
+	void stop_reader();
+	void leave_reader(int status);
 	int run_async(const syntax::tree& t, syntax::node_index n);
 	// Marks the command `body` ends in as the last thing this forked child
 	// runs, so it may replace the child rather than fork from it (#306).
@@ -2186,6 +2196,28 @@ private:
 	job_table* _outer_jobs = nullptr;
 	// The command of the shell's input being run, for a stop inside it.
 	const syntax::tree* _line_tree = nullptr;
+	// The reader a Ctrl-Z may make a job, and the job once it has (#484).
+	struct {
+		stoppable_reader offer;
+		const syntax::tree* tree = nullptr;
+		syntax::node_index node{};
+		const char* name = nullptr;
+		pid_t pid = -1;
+		int wait_status = 0;
+	} _reader;
+	// How many hooks and calls from Lua are on the stack: what they run is no
+	// job of the line's, and its frames must not go on in a second process.
+	uint32_t _callback_depth = 0;
+	class callback_scope {
+	public:
+		explicit callback_scope(tree_walking_executor& ex) noexcept : _ex(ex) { ++_ex._callback_depth; }
+		~callback_scope() { --_ex._callback_depth; }
+		callback_scope(const callback_scope&) = delete;
+		callback_scope& operator=(const callback_scope&) = delete;
+
+	private:
+		tree_walking_executor& _ex;
+	};
 	bool _disowns_job = false;  // `a | b &|`, while it starts
 	bool _holds_rest = false;  // this process is a job's rest: see hold_rest
 };

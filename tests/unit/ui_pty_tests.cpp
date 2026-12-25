@@ -5,6 +5,7 @@
 #include "ui/tty.h"
 
 #include "interactive_signal_guard.h"
+#include "session_run.h"
 #include "temp_path.h"
 
 #include <gtest/gtest-spi.h>
@@ -124,22 +125,7 @@ struct awake_clock {
 	}
 };
 
-// Every process of the session `leader` began, dead ones not yet reaped aside.
-[[nodiscard]] std::vector<pid_t> session_members(pid_t leader) {
-	std::vector<pid_t> all;
-#if defined(__APPLE__)
-	all.resize(static_cast<std::size_t>(std::max(::proc_listallpids(nullptr, 0), 0)) + 256);
-	const int count = ::proc_listallpids(all.data(), static_cast<int>(all.size() * sizeof(pid_t)));
-	all.resize(static_cast<std::size_t>(std::max(count, 0)));
-#else
-	std::error_code ignored;
-	for (const auto& entry : std::filesystem::directory_iterator{"/proc", ignored})
-		if (const int pid = std::atoi(entry.path().filename().c_str()); pid > 0)
-			all.push_back(pid);
-#endif
-	std::erase_if(all, [&](pid_t pid) { return pid <= 0 || ::getsid(pid) != leader; });
-	return all;
-}
+using lesh::testing::session_members;
 
 // Whether the kernel holds `pid` stopped.
 [[nodiscard]] bool is_stopped(pid_t pid) {
@@ -153,6 +139,18 @@ struct awake_clock {
 	std::getline(in, line);
 	const std::size_t name_ends = line.rfind(')');
 	return name_ends != std::string::npos && line.compare(name_ends, 3, ") T") == 0;
+#endif
+}
+
+// Whether `pid` runs the shell's own binary, and not a command's.
+[[nodiscard]] bool runs_lesh(pid_t pid) {
+#if defined(__APPLE__)
+	char path[PROC_PIDPATHINFO_MAXSIZE] = {};
+	const std::string_view found{path, static_cast<std::size_t>(std::max(::proc_pidpath(pid, path, sizeof path), 0))};
+	return found.ends_with("/lesh");
+#else
+	std::error_code ignored;
+	return std::filesystem::read_symlink("/proc/" + std::to_string(pid) + "/exe", ignored).filename() == "lesh";
 #endif
 }
 
@@ -361,6 +359,7 @@ public:
 			::_exit(121);
 		}
 		_session = _child;
+		lesh::testing::session_watcher::note(_session, true);
 		::close(_slave);
 		_slave = -1;
 		::fcntl(_master, F_SETFL, O_NONBLOCK);
@@ -397,6 +396,8 @@ public:
 			}
 			std::this_thread::sleep_for(std::chrono::milliseconds{1});
 		}
+		if (_session > 0)
+			lesh::testing::session_watcher::note(_session, false);
 	}
 
 	shell_on_a_pty(const shell_on_a_pty&) = delete;
@@ -448,6 +449,21 @@ public:
 	[[nodiscard]] bool wait_until_one_stopped() {
 		return read_until([&] { return std::ranges::any_of(session_members(_session), is_stopped); },
 		                  std::chrono::seconds{10});
+	}
+
+	// Something is stopped, and it is the shell's own code.
+	[[nodiscard]] bool a_builtin_is_stopped() const {
+		std::vector<pid_t> all = session_members(_session);
+		std::erase_if(all, [](pid_t pid) { return !is_stopped(pid); });
+		return !all.empty() && std::ranges::all_of(all, runs_lesh);
+	}
+
+	// Until `fg` is done with its job: that has the terminal and runs again. A
+	// Ctrl-Z between the two is one the SIGCONT takes back.
+	[[nodiscard]] bool wait_until_continued() {
+		return read_until(
+			[&] { return foreground() != _child && std::ranges::none_of(session_members(_session), is_stopped); },
+			std::chrono::seconds{20});
 	}
 
 	// TYPED AHEAD OF A SHELL THAT IS NOT RUNNING (#483): it is stopped while the
@@ -3801,6 +3817,247 @@ TEST_P(UiPtyKeyBetween, ATrapOnTheLineStands) {
 	ASSERT_TRUE(run("trap - TSTP")) << seen();
 	ASSERT_TRUE(key_while_held("", "; /bin/sleep 1000", '\x1a')) << seen();
 	EXPECT_TRUE(shell->wait_for("lesh: suspended  /bin/sleep 1000") && prompt()) << seen();
+}
+
+// CTRL-Z IN THE MIDDLE OF A READER (#484). The reader's file is a fifo that the
+// test feeds, so it is in the middle for as long as the test wants, and a key
+// typed at any moment of that has the same answer.
+class UiPtyStoppedReader : public UiPtyJobs {
+protected:
+	class feeder {
+	public:
+		// Once somebody has it open to read.
+		explicit feeder(const std::string& path) : _path(path) {
+			const auto limit = awake_clock::now() + std::chrono::seconds{20};
+			while ((_fd = ::open(path.c_str(), O_WRONLY | O_NONBLOCK | O_CLOEXEC)) < 0 && errno == ENXIO &&
+			       awake_clock::now() < limit)
+				std::this_thread::sleep_for(std::chrono::milliseconds{1});
+			EXPECT_GE(_fd, 0) << path;
+			_keeps = ::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+		}
+		// macOS sometimes leaves a reader in its read(2) when the last writer has
+		// gone, /bin/cat too; the end of another writer wakes it. So until nobody
+		// has the fifo open to read.
+		~feeder() {
+			const auto limit = awake_clock::now() + std::chrono::seconds{20};
+			if (_keeps >= 0)
+				::close(_keeps);
+			do {
+				::close(std::exchange(_fd, -1));
+				std::this_thread::sleep_for(std::chrono::milliseconds{5});
+			} while (awake_clock::now() < limit &&
+			         (_fd = ::open(_path.c_str(), O_WRONLY | O_NONBLOCK | O_CLOEXEC)) >= 0);
+			(void)std::signal(SIGPIPE, _was);
+		}
+		feeder(const feeder&) = delete;
+		feeder& operator=(const feeder&) = delete;
+		// Nothing more once the reader has all it wants.
+		void write(std::string_view text) const {
+			const auto limit = awake_clock::now() + std::chrono::seconds{20};
+			while (!text.empty() && awake_clock::now() < limit) {
+				const ssize_t put = ::write(_fd, text.data(), text.size());
+				if (put > 0) {
+					text.remove_prefix(static_cast<std::size_t>(put));
+					if (_keeps >= 0)
+						wait_for_the_reader(static_cast<int>(put));
+				} else if (errno == EPIPE) {
+					return;
+				} else {
+					std::this_thread::sleep_for(std::chrono::milliseconds{1});
+				}
+			}
+			EXPECT_TRUE(text.empty());
+		}
+
+	private:
+		// The first of it has been read, so the reader is past its open(2). A key
+		// that finds it still in there has that begun anew, and with no reader in
+		// between what was in the fifo is gone: `_keeps` is one meanwhile.
+		void wait_for_the_reader(int put) const {
+			const auto limit = awake_clock::now() + std::chrono::seconds{20};
+			int left = put;
+			while (::ioctl(_keeps, FIONREAD, &left) == 0 && left >= put && awake_clock::now() < limit)
+				std::this_thread::sleep_for(std::chrono::milliseconds{1});
+			EXPECT_LT(left, put);
+			::close(std::exchange(_keeps, -1));
+		}
+
+		std::string _path;
+		int _fd = -1;
+		mutable int _keeps = -1;
+		void (*_was)(int) = std::signal(SIGPIPE, SIG_IGN);
+	};
+
+	std::string parts[3];
+
+	void SetUp() override {
+		UiPtyJobs::SetUp();
+		// More than a pipe and a block hold, with the words at both sides of the
+		// cuts, and a cut in the middle of a line.
+		for (int i = 1; i <= 9000; ++i)
+			parts[i <= 4500 ? 0 : i <= 5000 ? 1 : 2] +=
+				"line " + std::to_string(i) + (i % 1500 <= 1 ? " needle" : " straw") + "\n";
+		parts[0] += "a li";
+		parts[1].insert(0, "ne with a needle in two\n");
+		ASSERT_TRUE(run("cd")) << seen();
+		ASSERT_EQ(::mkdir((home.path() + "/whole").c_str(), 0700), 0);
+		std::ofstream{home.path() + "/whole/p"} << parts[0] << parts[1] << parts[2];
+		for (const char* small : {"/small", "/whole/small"})
+			std::ofstream{home.path() + small} << "one needle\n\n\ntwo\n";
+		ASSERT_EQ(::mkfifo((home.path() + "/p").c_str(), 0600), 0);
+	}
+	[[nodiscard]] bool stopped(const std::string& text) {
+		const std::string report = "suspended  " + text;
+		const std::size_t reports = shell->count_of(report) + 1;
+		shell->type("\x1a");
+		return shell->wait_for(report, reports);
+	}
+	[[nodiscard]] std::string contents(const std::string& name) const {
+		std::ifstream in{home.path() + "/" + name};
+		return {std::istreambuf_iterator<char>{in}, {}};
+	}
+	// `command`'s output for the fifo `p`, stopped twice, is that for the file `whole/p`.
+	void comes_out_whole(const std::string& command) {
+		SCOPED_TRACE(command);
+		std::string line = command;
+		line.replace(line.find('@'), 1, "p");
+		const std::string name = command.substr(0, command.find(' '));
+		ASSERT_TRUE(run("cd whole; " + line + " >../want; echo $? >../want-status; cd ..")) << seen();
+		shell->type(line + " >out\r");
+		{
+			feeder feed{home.path() + "/p"};
+			feed.write(parts[0]);
+			ASSERT_TRUE(stopped(name) && prompt()) << seen();
+			EXPECT_TRUE(shell->a_builtin_is_stopped());
+			shell->type("fg\r");
+			ASSERT_TRUE(shell->wait_for("continued  " + name)) << seen();
+			feed.write(parts[1]);
+			ASSERT_TRUE(shell->wait_until_continued() && stopped(name)) << seen();
+			shell->type("bg; wait %1; echo $? >out-status\r");
+			feed.write(parts[2]);
+		}
+		ASSERT_TRUE(prompt()) << seen();
+		EXPECT_EQ(contents("out-status"), contents("want-status")) << seen();
+		EXPECT_TRUE(contents("out") == contents("want"))
+			<< contents("out").size() << " bytes for " << contents("want").size();
+		shell.reset();
+		start();
+		ASSERT_TRUE(run("cd")) << seen();
+	}
+};
+
+INSTANTIATE_TEST_SUITE_P(Execution, UiPtyStoppedReader, ::testing::Values(nullptr, "inline"),
+                         [](const auto& mode) { return mode.param == nullptr ? "Fiber" : "Inline"; });
+
+TEST_P(UiPtyStoppedReader, CatWritesEveryByteOnce) {
+	for (const char* command : {"cat @", "cat -n @", "cat -s -n small @ small", "cat <@"})
+		comes_out_whole(command);
+}
+
+TEST_P(UiPtyStoppedReader, HeadAndTailWriteEveryByteOnce) {
+	for (const char* command : {"head -c 120000 @", "head -n 8800 small @", "tail -n +3 @",
+	                            "tail -n 7000 small @", "head -n -20 @"})
+		comes_out_whole(command);
+}
+
+TEST_P(UiPtyStoppedReader, GrepCountsAndPrintsEveryLineOnce) {
+	for (const char* command : {"grep -c needle @", "grep -c needle small @ small", "grep -n -C2 needle @",
+	                            "grep -n -m 9 needle @", "grep -v -n straw small @", "grep -q 'line 8999 ' @",
+	                            "grep -q nowhere @"})
+		comes_out_whole(command);
+}
+
+TEST_P(UiPtyStoppedReader, IsAJobLikeTheExternal) {
+	// Stopped before anybody writes to the fifo, and then between two operands.
+	shell->type("cat small p\r");
+	ASSERT_TRUE(shell->wait_for("two\r\n")) << seen();
+	ASSERT_TRUE(stopped("cat small p") && run("echo st-$?")) << seen();
+	EXPECT_EQ(shell->count_of("st-146"), 1u) << seen();
+	ASSERT_TRUE(run("kill %1; wait %1; echo st-$?; jobs")) << seen();
+	EXPECT_EQ(shell->count_of("st-143"), 1u) << seen();
+	EXPECT_EQ(shell->count_of("two\r\n"), 1u) << seen();
+	// Ctrl-C after `fg` ends the job and not the shell.
+	shell->type("cat p\r");
+	{
+		const feeder feed{home.path() + "/p"};
+		feed.write("first-$\n");
+		ASSERT_TRUE(shell->wait_for("first-$")) << seen();
+		ASSERT_TRUE(stopped("cat p") && prompt()) << seen();
+		shell->type("fg\r");
+		ASSERT_TRUE(shell->wait_for("continued  cat p")) << seen();
+		feed.write("second-$\n");
+		ASSERT_TRUE(shell->wait_for("second-$")) << seen();
+		shell->type("\x03");
+		ASSERT_TRUE(run("echo st-$?; jobs | grep -c . | sed s/^/left/")) << seen();
+	}
+	EXPECT_TRUE(shell->wait_for("st-130") && shell->wait_for("left0")) << seen();
+	// In a pipeline it is a child already. More than the fifo and the pipe hold,
+	// so /bin/cat has read: macOS can lose a SIGTSTP that finds a process in the
+	// middle of its exec, and then only the first stage stops.
+	const std::string all = parts[0] + parts[1] + parts[2];
+	shell->type("cat p | /bin/cat >out\r");
+	{
+		const feeder feed{home.path() + "/p"};
+		feed.write(all);
+		ASSERT_TRUE(stopped("cat p | /bin/cat") && prompt()) << seen();
+		shell->type("fg\r");
+		ASSERT_TRUE(shell->wait_for("continued  cat p | /bin/cat")) << seen();
+		feed.write(parts[1]);
+	}
+	ASSERT_TRUE(prompt()) << seen();
+	EXPECT_EQ(contents("out"), all + parts[1]);
+}
+
+TEST_P(UiPtyStoppedReader, WhatIsLeftOfAConstructWaitsForFg) {
+	ASSERT_TRUE(run("f() { cat p >>out; echo after-$((1 + 1)); }")) << seen();
+	std::size_t round = 0;
+	for (const char* line : {"f; echo dropped-$((1 + 1))",
+	                         "{ cat p >>out; echo after-$((1 + 1)); }; echo dropped-$((1 + 1))",
+	                         "for i in 1; do cat p >>out; echo after-$((1 + 1)); done; echo dropped-$((1 + 1))"}) {
+		SCOPED_TRACE(line);
+		++round;
+		shell->type(std::string{line} + "\r");
+		{
+			const feeder feed{home.path() + "/p"};
+			feed.write("one\n");
+			ASSERT_TRUE(stopped("") && prompt()) << seen();
+			EXPECT_EQ(shell->count_of("after-2"), round - 1) << seen();
+			shell->type("fg\r");
+			ASSERT_TRUE(shell->wait_for("continued", round)) << seen();
+			feed.write("two\n");
+		}
+		ASSERT_TRUE(shell->wait_for("after-2", round) && prompt()) << seen();
+	}
+	EXPECT_EQ(shell->count_of("dropped-2"), 0u) << seen();
+	EXPECT_EQ(contents("out"), "one\ntwo\none\ntwo\none\ntwo\n");
+}
+
+TEST_P(UiPtyStoppedReader, WhereItMayNotForkItReadsOn) {
+	// A `$( )`, a hook, Lua, a trap on the key, and two outputs with a writer
+	// that the shell waits for. The key was the line's, and the line is over.
+	home.write_config("init.lua", "lesh.on('chpwd', function() if lesh.var.FROM_LUA then lesh.cmd('unset FROM_LUA; cat ~/p >~/out') end end)\n"
+	                              "lesh.builtin('from_lua', function() lesh.cmd('cat p >out') end)\n");
+	shell.reset();
+	start();
+	ASSERT_TRUE(run("cd; chpwd() { [[ -z $FROM_HOOK ]] || cat p >out; }")) << seen();
+	for (const char* line : {"x=$(cat p); print -r -- $x >out", "FROM_HOOK=1; cd .; FROM_HOOK=", "from_lua",
+	                         "trap '' TSTP; cat p >out; trap - TSTP",
+	                         "cat p >out >two", "FROM_LUA=1; cd whole"}) {
+		SCOPED_TRACE(line);
+		const std::size_t keys = shell->count_of("^Z") + 1;
+		shell->type(std::string{line} + "\r");
+		{
+			const feeder feed{home.path() + "/p"};
+			feed.write("one\n");
+			shell->type("\x1a");
+			ASSERT_TRUE(shell->wait_for("^Z", keys)) << seen();
+			feed.write("two\n");
+		}
+		ASSERT_TRUE(prompt()) << seen();
+		EXPECT_EQ(contents("out"), "one\ntwo\n");
+	}
+	EXPECT_EQ(shell->count_of("suspended"), 0u) << seen();
+	EXPECT_EQ(contents("two"), "one\ntwo\n");
 }
 
 TEST_P(UiPtyJobs, ABuiltinThatWaitsStops) {

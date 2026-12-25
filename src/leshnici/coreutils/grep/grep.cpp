@@ -1067,8 +1067,9 @@ private:
 			if (_ctx.stdout_is_terminal())
 				(void)_ctx.flush();
 			// The prompt's loop does the waiting then, and a signal ends that too.
+			// A Ctrl-Z that came already is for read_some (#484).
 			const runtime::interruptible_wait wait{fd};
-			if (!runtime::utility_ended())
+			if (!runtime::utility_ended() && runtime::g_key_stop == 0)
 				_state.cooperation().await_readable(fd);
 		}
 		const ssize_t got = read_some(fd, into, size);
