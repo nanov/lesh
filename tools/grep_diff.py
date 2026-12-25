@@ -20,6 +20,7 @@ import concurrent.futures
 import os
 import random
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -282,13 +283,28 @@ def shim(directory, flavour):
     return binary
 
 
+def run_group(command, timeout, **how):
+    """subprocess.run in a session of its own, which ends whole: a timeout that
+    kills only the shell leaves the grep it started running for good."""
+    child = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             start_new_session=True, **how)
+    try:
+        out, err = child.communicate(timeout=timeout)
+    finally:
+        try:
+            os.killpg(child.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):  # nothing left of it
+            pass
+        child.wait()
+    return subprocess.CompletedProcess(command, child.returncode, out, err)
+
+
 def run_one(shell, arguments, env, directory, one):
     line = one["line"]
     stdin = open(directory / one["stdin"], "rb") if one["stdin"] else subprocess.DEVNULL
     try:
-        done = subprocess.run([shell, *arguments, b"cd " + os.fsencode(directory) + b"\n" + line],
-                              stdin=stdin, capture_output=True, env={**env, "LC_ALL": one["locale"]},
-                              timeout=60)
+        done = run_group([shell, *arguments, b"cd " + os.fsencode(directory) + b"\n" + line], 60,
+                         stdin=stdin, env={**env, "LC_ALL": one["locale"]})
         return done.returncode, done.stdout, done.stderr
     except subprocess.TimeoutExpired:
         return "timeout", b"", b""
@@ -314,8 +330,8 @@ def run_batch(shell, arguments, env, directory, out, cases, start):
     # The real ones have patterns they never finish with.
     limit = b"ulimit -t 5\n" if shell == "/bin/sh" else b""
     script.write_bytes(limit + b"cd " + os.fsencode(directory) + b"\n" + b"\n".join(lines) + b"\n")
-    done = subprocess.run([shell, *arguments[:-1], script], stdin=subprocess.DEVNULL, capture_output=True,
-                          env={**env, "LC_ALL": locale}, timeout=600)
+    done = run_group([shell, *arguments[:-1], script], 600, stdin=subprocess.DEVNULL,
+                     env={**env, "LC_ALL": locale})
     if done.returncode not in (0, 1, 2, 99) or (done.stderr and not limit):
         print(f"  the shell itself: status {done.returncode} {done.stderr[-2000:]!r}")
     answers = []
