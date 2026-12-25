@@ -1260,6 +1260,7 @@ struct expander::flag_spec {
 	bool eval = false;             // e
 	pad left;   // l:expr::fill::first:
 	pad right;  // r:expr::fill::first:
+	bool operator_only = false;  // no flag written: `${a[@]#x}` on an Array
 };
 
 bool expander::emit_elements(array_view elements, uint32_t first, uint32_t last, bool as_fields,
@@ -2672,6 +2673,7 @@ expander::array_step expander::expand_array_parameter(
 		// flags.
 		bool nothing = false;
 		flag_spec flags{};
+		flags.operator_only = true;
 		if (ctx.double_quoted && !sel.as_fields && _options.on(zsh_opt::opt::basharrays)) {
 			// bash's "${a[*]#x}": the operator on each, joined after.
 			const std::string_view sep = _params.ifs();
@@ -6209,6 +6211,22 @@ operated:
 	bool split_done = operand_split;
 	const bool shell_split = !f.has_split && split_switch != 0 && !ctx.double_quoted &&
 	                         (split_switch == 1 || _options.on(zsh_opt::opt::shwordsplit));
+	if (shell_split && f.operator_only && split_switch != 1 && !_keep_elements) {
+		// Laid out as `${a[@]}` is: an IFS that is no white space keeps an
+		// empty element, and the empty field in `a::b`.
+		const bool glob = glob_switch == 1 ||
+		                  (glob_switch != 0 && _options.on(zsh_opt::opt::globsubst));
+		for (size_t i = 0; i < words.size(); ++i) {
+			if (i > 0)
+				next_split_element(out);
+			if (glob && has_pattern_characters(words[i], glob_characters()))
+				_field_globbable = true;
+			append_split(words[i], out);
+		}
+		end_split();
+		no_content = words.size() == 0;
+		return true;
+	}
 	if (f.has_split || shell_split) {
 		word_list split{_pool, 16};
 		for (const std::string_view w : words) {
