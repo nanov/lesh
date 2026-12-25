@@ -397,8 +397,9 @@ since its last one. With `groups` on, a row moves to the top of its own group.
 The rows of a Lua function stay in place, and an open list keeps its order while
 you type. In a new shell with more than about 4000 history entries, the first
 command list still has the plain order: lesh counts the rest after it is drawn.
-Git's branches have an order of their own (#407): the one you are on, then the
-others as you last used them, then remote branches and tags. Stash entries keep
+Git's branches have an order of their own (#407): as you last used them, then
+remote branches and tags. The one you are on comes first, but last of the local
+ones after `switch`, `checkout`, `merge`, `rebase` and `branch -d`. Stash entries keep
 git's order.
 
 **The popup** (`lesh.complete{ popup = { ... } }`, #381). Its layout is

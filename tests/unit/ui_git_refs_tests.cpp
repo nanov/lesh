@@ -51,6 +51,11 @@ public:
 	}
 };
 
+strings first(strings all, std::size_t count) {
+	all.resize(std::min(all.size(), count));
+	return all;
+}
+
 } // namespace
 
 TEST_F(UiGitRefs, BranchesStandInTheOrderTheyWereUsedAndTheCurrentOneSaysSo) {
@@ -60,12 +65,17 @@ TEST_F(UiGitRefs, BranchesStandInTheOrderTheyWereUsedAndTheCurrentOneSaysSo) {
 	tag("v1");
 	put("file", "");
 	EXPECT_EQ(told("git checkout "),
-	          (strings{"main: current branch", "beta: branch", "feature/x: branch", "alpha: branch",
-	                   "origin/zeta: remote branch", "v1: tag", "file: "}));
-	EXPECT_EQ(offered("git merge "),
-	          (strings{"main", "beta", "feature/x", "alpha", "origin/zeta", "v1"}));
-	EXPECT_EQ(offered("git rebase "), offered("git merge "));
-	EXPECT_EQ(offered("git branch -d "), (strings{"main", "beta", "feature/x", "alpha"}));
+	          (strings{"beta: branch", "feature/x: branch", "alpha: branch", "main: current branch",
+	                   "origin/zeta: remote branch", "v1: tag", "file: "}))
+		<< "nobody switches to where they are";
+	const strings other{"beta", "feature/x", "alpha", "main", "origin/zeta", "v1"};
+	for (const char* line : {"git merge ", "git rebase ", "git switch --detach ", "git checkout -q "})
+		EXPECT_EQ(first(offered(line), other.size()), other) << line;
+	for (const char* line : {"git branch -d ", "git branch -D "})
+		EXPECT_EQ(offered(line), (strings{"beta", "feature/x", "alpha", "main"})) << line;
+	// Where it is as good an answer as any other it is the first.
+	for (const char* line : {"git log ", "git reset ", "git branch -m ", "git push origin "})
+		EXPECT_EQ(first(offered(line), 2), (strings{"main", "beta"})) << line;
 	EXPECT_EQ(offered("git push origin "), (strings{"main", "beta", "feature/x", "alpha", "v1"}));
 	// A letter narrows the list and leaves the order.
 	EXPECT_EQ(offered("git checkout a"), (strings{"alpha"}));
@@ -90,7 +100,7 @@ TEST_F(UiGitRefs, TheOrderHoldsUnderEverySetting) {
 			out.emplace_back(one.text);
 		return out;
 	};
-	const strings expected{"main", "beta", "feature/x", "alpha", "a-directory", "a-file"};
+	const strings expected{"beta", "feature/x", "alpha", "main", "a-directory", "a-file"};
 	EXPECT_EQ(texts(), expected);
 	settings.groups = true;
 	EXPECT_EQ(texts(), expected);
@@ -124,20 +134,20 @@ TEST_F(UiGitRefs, WhatChangedIsSeenAndWhatDidNotIsNotReadAgain) {
 	put(".git/packed-refs", "# pack-refs with: peeled fully-peeled sorted \n" + kHash
 	                            + " refs/heads/main\n" + kHash + " refs/heads/packed\n" + kHash
 	                            + " refs/tags/v1\n^" + kHash + "\n");
-	EXPECT_EQ(offered("git switch "), (strings{"main", "beta", "feature/x", "alpha", "packed"}));
+	EXPECT_EQ(offered("git switch "), (strings{"beta", "feature/x", "alpha", "packed", "main"}));
 	(void)offered("git switch ");
 	(void)offered("git merge ");
 	EXPECT_EQ(providers.refs().packed_reads(), 1u);
 	branch("feature/new");
 	EXPECT_EQ(offered("git switch "),
-	          (strings{"main", "beta", "feature/x", "alpha", "feature/new", "packed"}));
+	          (strings{"beta", "feature/x", "alpha", "feature/new", "packed", "main"}));
 	std::filesystem::remove(root + "/.git/refs/heads/alpha");
-	EXPECT_EQ(offered("git switch "), (strings{"main", "beta", "feature/x", "feature/new", "packed"}));
+	EXPECT_EQ(offered("git switch "), (strings{"beta", "feature/x", "feature/new", "packed", "main"}));
 	EXPECT_EQ(providers.refs().packed_reads(), 1u) << "only the loose ones moved";
 	put(".git/packed-refs", kHash + " refs/heads/other");  // no line end
-	EXPECT_EQ(offered("git switch "), (strings{"main", "beta", "feature/x", "feature/new", "other"}));
+	EXPECT_EQ(offered("git switch "), (strings{"beta", "feature/x", "feature/new", "other", "main"}));
 	put(".git/HEAD", "ref: refs/heads/other\n");
-	EXPECT_EQ(offered("git switch ")[0], "other");
+	EXPECT_EQ(offered("git switch ").back(), "other");
 	std::filesystem::remove(root + "/.git/packed-refs");
 	EXPECT_EQ(offered("git switch ").size(), 4u);
 	// `git push ` needs none of this.
@@ -154,7 +164,7 @@ TEST_F(UiGitRefs, ARepositoryGitPackedItself) {
 	ASSERT_EQ(git("tag -a -m note v1"), 0);
 	ASSERT_EQ(git("checkout side"), 0);
 	ASSERT_EQ(git("pack-refs --all"), 0);
-	EXPECT_EQ(told("git checkout "), (strings{"side: current branch", "main: branch", "v1: tag"}));
+	EXPECT_EQ(told("git checkout "), (strings{"main: branch", "side: current branch", "v1: tag"}));
 	put("changed", "one");
 	ASSERT_EQ(git("add changed"), 0);
 	ASSERT_EQ(git("stash push -m first"), 0);
@@ -171,10 +181,10 @@ TEST_F(UiGitRefs, AWorktreeHasItsOwnHeadAndSharesTheRest) {
 	ASSERT_EQ(git("remote add origin https://example.org/x"), 0);
 	ASSERT_EQ(git("worktree add ../tree -b side"), 0);
 	shell.values["PWD"] = scratch.file("tree");
-	EXPECT_EQ(told("git switch "), (strings{"side: current branch", "main: branch"}));
+	EXPECT_EQ(told("git switch "), (strings{"main: branch", "side: current branch"}));
 	EXPECT_EQ(told("git push "), (strings{"origin: https://example.org/x"}));
 	shell.values["PWD"] = root;
-	EXPECT_EQ(told("git switch "), (strings{"main: current branch", "side: branch"}));
+	EXPECT_EQ(told("git switch "), (strings{"side: branch", "main: current branch"}));
 }
 
 TEST_F(UiGitRefs, ASubmoduleIsItsOwnRepository) {
@@ -261,10 +271,10 @@ TEST_F(UiGitRefs, SwitchOffersWhatItTakes) {
 	for (const char* name : {"origin/main", "origin/there", "origin/both", "fork/both", "fork/a/b"})
 		remote_branch(name);
 	EXPECT_EQ(told("git switch "),
-	          (strings{"main: current branch", "beta: branch", "feature/x: branch", "alpha: branch",
+	          (strings{"beta: branch", "feature/x: branch", "alpha: branch", "main: current branch",
 	                   "a/b: remote branch fork/a/b", "there: remote branch origin/there"}));
 	EXPECT_EQ(offered("git switch --detach "),
-	          (strings{"main", "beta", "feature/x", "alpha", "fork/a/b", "fork/both", "origin/both",
+	          (strings{"beta", "feature/x", "alpha", "main", "fork/a/b", "fork/both", "origin/both",
 	                   "origin/main", "origin/there", "v1"}));
 	EXPECT_EQ(offered("git switch -c new v"), (strings{"v1"}));
 	EXPECT_EQ(offered("git branch new v"), (strings{"v1"}));
@@ -310,7 +320,7 @@ TEST_F(UiGitRefs, GitsAliasesAreOfferedAndCompletedAsWhatTheyStandFor) {
 	                                   "config: read and set options"}))
 		<< "the repository's comes last, and git's own commands first";
 	EXPECT_EQ(told("git unst"), (strings{"unstage: restore --staged"}));
-	const strings names{"main", "beta", "feature/x", "alpha"};
+	const strings names{"beta", "feature/x", "alpha", "main"};
 	EXPECT_EQ(offered("git co "), names);
 	EXPECT_EQ(offered("git mg al"), (strings{"alpha"}));
 	EXPECT_EQ(offered("git MG al"), (strings{"alpha"}));
@@ -351,8 +361,8 @@ TEST_F(UiGitRefs, NoNameReachesTheTerminalOrTheLineAsAnythingButAName) {
 	                                + " A <a@b> 1 +0\tOn main: \x1b]52;c;eA==\x07 one\xc2\x9b""2J\xe2\x80\xae two\xff\n");
 	put(".git/config", "[remote \"\x1b[2J\"]\nurl = x\n[remote \"--exec=x\"]\nurl = x\n"
 	                   "[remote \"fine\"]\nurl = \"a\\nb\x1b[2J\"\n[alias]\nx = \"log \x1b[31m\"\n");
-	EXPECT_EQ(offered("git merge "), (strings{"main", "\\$\\(touch\\ x\\)\\;\\`id\\`\\&", "alpha", "beta",
-	                                          "feature/x"}));
+	EXPECT_EQ(offered("git merge "), (strings{"\\$\\(touch\\ x\\)\\;\\`id\\`\\&", "alpha", "beta",
+	                                          "feature/x", "main"}));
 	EXPECT_EQ(told("git stash pop "), (strings{"stash@{0}: On main:  ]52;c;eA==  one 2J  two "}));
 	EXPECT_EQ(told("git push "), (strings{"fine: a b [2J"}));
 	EXPECT_EQ(told("git x"), (strings{"x: log  [31m"}));
@@ -385,7 +395,7 @@ TEST_F(UiGitRefs, FilesOfAnotherShapeGiveWhatTheyHave) {
 	                          + "\tcheckout: moving from a to \n" + moved("main", "alpha"));
 	put(".git/packed-refs", "\n \n^\n#\nrefs/heads/\nx refs/heads/\nx refs/heads/ok\r\nx refs/heads\n"
 	                            + std::string(20'000, 'y') + "\nx refs/heads/after\n");
-	EXPECT_EQ(offered("git switch "), (strings{"main", "alpha", "after", "beta", "feature/x", "ok"}));
+	EXPECT_EQ(offered("git switch "), (strings{"alpha", "after", "beta", "feature/x", "ok", "main"}));
 	put(".git/config", "[remote \"a\"]\nurl = \"never closed\n[remote \"b\" \n]\n= x\nurl\n[");
 	EXPECT_EQ(offered("git push "), (strings{"a"}));
 	put(".git/config", "[remote \"a\"]\nurl = x\\");
@@ -425,7 +435,7 @@ TEST_F(UiGitRefs, ALargeRepositoryIsReadAsideWhileTheCompletionWaits) {
 	const completion_result some = ask(line, patience::waited);
 	EXPECT_FALSE(some.waiting);
 	ASSERT_GT(some.candidates.size(), 4u);
-	EXPECT_EQ(std::string_view{some.candidates[0].text}, "main");
+	EXPECT_EQ(std::string_view{some.candidates[0].text}, "beta");
 	EXPECT_EQ(ready, 0);
 	int steps = 0;
 	while (providers.read_step())
@@ -436,7 +446,7 @@ TEST_F(UiGitRefs, ALargeRepositoryIsReadAsideWhileTheCompletionWaits) {
 	const completion_result all = ask(line, patience::may_wait);
 	EXPECT_FALSE(all.waiting);
 	EXPECT_EQ(all.candidates.size(), git_refs::k_most_rows);
-	EXPECT_EQ(std::string_view{all.candidates[0].text}, "main");
+	EXPECT_EQ(std::string_view{all.candidates[0].text}, "beta");
 	EXPECT_EQ(offered("git merge zz"), (strings{"zz-last"})) << "no name is out of reach";
 	EXPECT_EQ(offered("git merge origin/topic-09999").size(), 10u);
 	EXPECT_EQ(offered("git merge 099999"), (strings{"origin/topic-099999"}));

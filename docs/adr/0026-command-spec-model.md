@@ -529,7 +529,9 @@ the `.git` file of a worktree or a submodule, and reads `HEAD`, `refs/`,
 Local branches come first, in the order they were last used: `checkout: moving
 from A to B` in HEAD's reflog says so, for up to 64 branches. The rest follow by
 name, then remote branches, then tags. #461's rule, at most five used rows above an
-alphabetical list, does not apply to these names.
+alphabetical list, does not apply to these names. After `switch`, `checkout`, `merge`,
+`rebase` and `branch -d` the current branch goes behind the other local ones, so the
+first row is the branch used before it. Everywhere else it is the first.
 
 | Line | Offered |
 |---|---|

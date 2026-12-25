@@ -93,6 +93,8 @@ private:
 	};
 	changes offer_changes(const provider_request& request, const spec::position& at,
 	                      provider_sink& sink) const;
+	// Whether the subcommand is one that nobody gives the branch they are on.
+	bool leaves_the_current(const spec::position& at) const;
 	// What stands after a subcommand whose names its spec cannot tell apart
 	// (#407): `tag -d` takes tags, `push --delete origin` branches of there.
 	bool offer_names(const provider_request& request, const spec::position& at,

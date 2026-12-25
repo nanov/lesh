@@ -735,6 +735,20 @@ void git_refs::within_reach(std::size_t names, const provider_request& request, 
 	}
 }
 
+template <typename Rows>
+void git_refs::put_locals(Rows& rows, bool current_last) const {
+	const auto put = [&](std::uint32_t at) {
+		if (const std::string_view name = _names[heads][at]; !rows.full() && rows.takes(name))
+			rows.put(name, at == _current ? "current branch" : "branch");
+	};
+	for (const tl::vector<std::uint32_t>* const part : {&_recent, &_others})
+		for (const std::uint32_t at : *part)
+			if (!current_last || at != _current)
+				put(at);
+	if (current_last && _current != UINT32_MAX)
+		put(_current);
+}
+
 void git_refs::offer_stash(const provider_request& request, provider_sink& sink) {
 	_path.assign(_common).append("/logs/refs/stash");
 	if (!request.open && !(file_stamp::of(_path) == _stash_stamp))
@@ -783,10 +797,7 @@ void git_refs::offer(spec::sources from, const provider_request& request, provid
 	within_reach(locals + others + marks, request, sink, [&](const name_matcher* match) {
 		rows_put rows{sink, match};
 		if (locals != 0)
-			for (const tl::vector<std::uint32_t>* const part : {&_recent, &_others})
-				for (const std::uint32_t at : *part)
-					if (const std::string_view name = _names[heads][at]; !rows.full() && rows.takes(name))
-						rows.put(name, at == _current ? "current branch" : "branch");
+			put_locals(rows, request.current_last);
 		if (others != 0)
 			for (const std::string_view name : _names[remotes])
 				if (!rows.full() && !is_remote_head(name) && rows.takes(name))
@@ -854,10 +865,7 @@ void git_refs::offer_to_switch(const provider_request& request, provider_sink& s
 	sink.in_order();
 	within_reach(_names[heads].size() + tracked.size(), request, sink, [&](const name_matcher* match) {
 		rows_put rows{sink, match};
-		for (const tl::vector<std::uint32_t>* const part : {&_recent, &_others})
-			for (const std::uint32_t at : *part)
-				if (const std::string_view name = _names[heads][at]; !rows.full() && rows.takes(name))
-					rows.put(name, at == _current ? "current branch" : "branch");
+		put_locals(rows, request.current_last);
 		for (const std::string_view whole : tracked) {
 			const std::size_t slash = whole.find('/');
 			if (rows.full())

@@ -1067,6 +1067,22 @@ bool git_completion::meant(provider_request& request) const {
 	return true;
 }
 
+bool git_completion::leaves_the_current(const spec::position& at) const {
+	const spec::command_spec& spec = *_state->spec;
+	if (at.node == 0)
+		return false;
+	const tl::small_string command = path_of(spec, at.node);
+	if (command == "branch") {
+		const auto used = [&](std::string_view name) {
+			std::size_t joined = 0;
+			const spec::index found = spec.find_option(at.node, name, joined);
+			return found != spec::kNone && at.was_used(found);
+		};
+		return used("--delete") || used("-D");
+	}
+	return command == "switch" || command == "checkout" || command == "merge" || command == "rebase";
+}
+
 bool git_completion::offer_names(const provider_request& request, const spec::position& at,
                                  provider_sink& sink) const {
 	const spec::command_spec& spec = *_state->spec;
@@ -1174,6 +1190,7 @@ bool git_completion::complete(const provider_request& asked, provider_sink& sink
 		if (v.choice_count == 0 && (v.from == 0 || v.placeholder.empty()))
 			return false;
 	}
+	request.current_last = leaves_the_current(at);
 	if (at.what == spec::position::kind::operand && !at.subcommand
 	    && (offer_names(request, at, sink) || offer_changes(request, at, sink) == changes::offered))
 		return true;

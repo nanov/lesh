@@ -108,6 +108,9 @@ struct provider_request {
 	// repository is the one `repository` is in, or with none given `$PWD`.
 	git_refs* refs = nullptr;
 	std::string_view repository;
+	// The branch HEAD is on goes behind the other local ones: what the command does
+	// is never wanted for it.
+	bool current_last = false;
 	[[nodiscard]] bool may_read(std::string_view path, bool named = false) const {
 		return slow == nullptr || slow->may_read(path, named);
 	}

@@ -147,6 +147,9 @@ private:
 	[[nodiscard]] bool has(area where, std::string_view head, std::string_view tail) const noexcept;
 	void read_config(const provider_request& request);
 	void read_config_file(std::string_view path, const provider_request& request, int depth);
+	// The local branches, in their order.
+	template <typename Rows>
+	void put_locals(Rows& rows, bool current_last) const;
 	void offer_stash(const provider_request& request, provider_sink& sink);
 	// Calls `offer(matches)`, which returns how many rows it put in.
 	template <typename Offer>
