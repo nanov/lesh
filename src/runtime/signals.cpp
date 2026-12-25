@@ -1637,6 +1637,9 @@ pid_t fork_for_keys() noexcept {
 	sigemptyset(&keys);
 	sigaddset(&keys, SIGINT);
 	sigaddset(&keys, SIGTSTP);
+	// Darwin's getpid() still answers with the parent's until fork() is through
+	// in the child, whose handler would take itself for the shell's.
+	sigaddset(&keys, SIGQUIT);
 	const bool held = ::sigprocmask(SIG_BLOCK, &keys, &was) == 0;
 #if defined(__APPLE__)
 	const pid_t self = ::getpid();
