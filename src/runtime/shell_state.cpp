@@ -346,6 +346,7 @@ int64_t nanoseconds(clockid_t clock) noexcept {
 } // namespace
 
 shell_state::shell_state() {
+	zsh_opt::shell_flags = &_options.flags;
 	_pid = static_cast<int>(getpid());
 	_computed.started = monotonic_nanoseconds();
 	_own_path = resolve_own_path();
@@ -493,6 +494,8 @@ shell_state::shell_state() {
 }
 
 shell_state::~shell_state() {
+	if (zsh_opt::shell_flags == &_options.flags)
+		zsh_opt::shell_flags = nullptr;
 	for (layer_frame& f : _layers)
 		drop_zsh_tables(f.zsh);
 	drop_zsh_tables(_zsh_tables);
@@ -699,6 +702,7 @@ bool shell_state::lookup_suffix_alias(std::string_view word, std::string_view& t
 }
 
 void shell_state::set_alias(std::string_view name, std::string_view value) {
+	note_pid_name(value);
 	note_alias_write(name);
 	if (alias_entry* const found = _aliases.find(name))
 		assign_alias(*found, value);
@@ -708,6 +712,7 @@ void shell_state::set_alias(std::string_view name, std::string_view value) {
 
 void shell_state::set_alias(std::string_view name, std::string_view value, origin where,
                             size_t still_to_come) {
+	note_pid_name(value);
 	note_alias_write(name);
 	// A re-set rewrites the body it has when the new value fits and no parse was
 	// handed it: zero allocations (#276). A new name is built in its slot,
@@ -3100,6 +3105,59 @@ bool shell_state::apply_option_name(options& o, std::string_view name, bool enab
 	return false;
 }
 
+// zsh's `$-`: its own letters (zsh_opt::kLetters) and those it shares with
+// `set`, in the order of the characters. Worked out at compile time, since rc
+// files ask `$-` for its `i`.
+struct flag_letter {
+	char letter;
+	bool own;     // a row of zsh_opt, on when it equals `on`; else one of kOptionTable
+	bool on;
+	uint8_t row;  // kInteractive for `i`
+};
+constexpr uint8_t kInteractive = 255;
+constexpr auto kFlagLetters = [] {
+	std::array<flag_letter, 'y' - '0' + 1> all{};
+	for (char letter = '0'; letter <= 'y'; ++letter) {
+		flag_letter& to = all[static_cast<size_t>(letter - '0')];
+		bool on = true;
+		if (const std::string_view name = zsh_opt::option_of_letter(letter, on); !name.empty()) {
+			to = {letter, true, on, static_cast<uint8_t>(zsh_opt::row(name))};
+		} else if (letter == 'i') {
+			to = {letter, false, true, kInteractive};
+		} else if (letter != 'b') {  // `notify`, which is `5`
+			for (size_t row = 0; row < kOptionTable.size(); ++row)
+				if (kOptionTable[row].letter == letter)
+					to = {letter, false, true, static_cast<uint8_t>(row)};
+		}
+	}
+	return all;
+}();
+static_assert(zsh_opt::kLeshTable.size() + zsh_opt::kTable.size() < kInteractive);
+
+// Kept until an option changes: the same options give the same letters.
+std::string_view shell_state::zsh_flags() const {
+	zsh_flags_kept& kept = _zsh_flags;
+	const uint8_t shell = _interactive ? 2 : 1;
+	if (kept.shell == shell && kept.recorded == _recorded_options &&
+	    std::memcmp(&kept.opts, &_options, sizeof _options) == 0) [[likely]]
+		return {kept.text, kept.size};
+	kept.size = 0;
+	for (const flag_letter& flag : kFlagLetters) {
+		if (flag.letter == '\0')
+			continue;
+		const bool on = flag.own ? zsh_option_on(flag.row) == flag.on
+		              : flag.row == kInteractive ? _interactive
+		                                         : _options.*kOptionTable[flag.row].field;
+		if (on)
+			kept.text[kept.size++] = flag.letter;
+	}
+	static_assert(kFlagLetters.size() <= sizeof kept.text);
+	kept.shell = shell;
+	kept.recorded = _recorded_options;
+	std::memcpy(static_cast<void*>(&kept.opts), &_options, sizeof _options);
+	return {kept.text, kept.size};
+}
+
 // `$-`: the letters of the options currently on.
 //
 // POSIX leaves the order unspecified, so the table's order is used - stable rather
@@ -3109,6 +3167,8 @@ bool shell_state::apply_option_name(options& o, std::string_view name, bool enab
 // `i` is not in the table: interactive is not a `set` option, but POSIX lists it
 // among the flags `$-` reports and dash prints it, so it is appended here.
 std::string_view shell_state::option_flags() const {
+	if (like_zsh())
+		return zsh_flags();
 	_option_flags.clear();
 	if (current_emulation().shell == emulation::bash) {
 		join_bash_flags(*this, _option_flags);
@@ -6518,6 +6578,12 @@ bool shell_state::leave_layer_for(unscoped why) {
 	return false;
 }
 
+bool shell_state::leaves_for_pid(std::string_view text) const {
+	return layer_depth() != 0 && _hook_runner != nullptr &&
+	       text.find(_pid_in_table ? "sysparams" : "BASHPID") != std::string_view::npos &&
+	       _hook_runner->fork_out_of_layer(unscoped::process);
+}
+
 void shell_state::forget_layers() noexcept {
 	if (_layers.empty())
 		return;
@@ -6887,6 +6953,8 @@ bool shell_state::zsh_option_on(size_t row) const noexcept {
 	return recorded_option_flipped(row) != zsh_opt::at(row).on_by_default();
 }
 
+static constexpr auto kMagicEqual = static_cast<size_t>(zsh_opt::row("magicequalsubst"));
+
 void shell_state::set_zsh_option(size_t row, bool on) noexcept {
 	const option_home& home = kHomes[row];
 	if (home.field != nullptr) {
@@ -6900,12 +6968,27 @@ void shell_state::set_zsh_option(size_t row, bool on) noexcept {
 		return;
 	}
 	set_recorded_option_flipped(row, on != zsh_opt::at(row).on_by_default());
-	static constexpr auto magic = static_cast<size_t>(zsh_opt::row("magicequalsubst"));
-	if (row == magic && _emulation.shell != emulation::bash) {
+	if (row == kMagicEqual) {
 		note_option_write();
-		_options.flags = on ? _options.flags | zsh_opt::kMagicEqualNote
-		                    : _options.flags & ~zsh_opt::kMagicEqualNote;
+		note_zsh_glob();
 	}
+}
+
+// Keeps kMagicEqualNote.
+void shell_state::note_zsh_glob() noexcept {
+	if (_emulation.shell == emulation::bash)
+		return;
+	_options.flags = recorded_option_flipped(kMagicEqual) || zsh_opt::patterns_off != 0
+	                     ? _options.flags | zsh_opt::kMagicEqualNote
+	                     : _options.flags & ~zsh_opt::kMagicEqualNote;
+}
+
+void shell_state::set_patterns_off(uint16_t off) noexcept {
+	if (off == zsh_opt::patterns_off)
+		return;
+	note_option_write();
+	zsh_opt::patterns_off = off;
+	note_zsh_glob();
 }
 
 // zsh's installemulation: every row the emulation covers takes its value in
@@ -6933,6 +7016,8 @@ void shell_state::install_emulation(emulation_mode mode) {
 	_options.shopts = 0;
 	_options.flags &= ~zsh_opt::kBashGlobNote;
 	_emulation = mode;
+	zsh_opt::patterns_off = 0;
+	note_zsh_glob();
 	_records_history = mode.shell == emulation::bash && _interactive;
 	_status_style = statuses_style_of(mode.shell);
 	_records_mask = records_mask_of(_status_style);
@@ -7084,10 +7169,13 @@ void shell_state::save_options_for_calls() {
 void shell_state::put_option_state(const option_state& saved) noexcept {
 	_options = saved.opts;
 	_recorded_options = saved.recorded;
+	zsh_opt::patterns_off = saved.patterns_off;
+	if (_emulation.shell != saved.mode.shell) {
+		_status_style = statuses_style_of(saved.mode.shell);
+		_records_mask = records_mask_of(_status_style);
+		_signals.set_debug_style(saved.mode.shell == emulation::bash);
+	}
 	_emulation = saved.mode;
-	_status_style = statuses_style_of(saved.mode.shell);
-	_records_mask = records_mask_of(_status_style);
-	_signals.set_debug_style(saved.mode.shell == emulation::bash);
 	note_trace_options();
 	refresh_recorded_mode();
 }
@@ -7111,8 +7199,15 @@ void shell_state::restore_call(uint32_t level, bool restore_options) noexcept {
 	}
 	if (_options_saved_through == level) {
 		option_snapshot& top = _option_snapshots.back();
+		// The pattern characters `disable -p` turned off have a rule of their own.
+		const uint16_t off = _options.on(zsh_opt::opt::localpatterns) ? top.state.patterns_off
+		                                                              : zsh_opt::patterns_off;
 		if (restore_options || _options.on(zsh_opt::opt::localoptions))
 			put_option_state(top.state);
+		if (off != zsh_opt::patterns_off) [[unlikely]] {
+			zsh_opt::patterns_off = off;
+			note_zsh_glob();
+		}
 		// Still the entry state of every shallower call it covers.
 		if (top.highest == top.lowest)
 			_option_snapshots.pop_back();

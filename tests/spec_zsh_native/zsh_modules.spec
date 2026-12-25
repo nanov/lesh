@@ -71,6 +71,22 @@ syserror 2; syserror -p 'x: ' ENOENT; syserror -e v 1; print $v; syserror NOPE; 
 print $sysparams[procsubstpid]; : <(:); print $(( sysparams[procsubstpid] > 0 ))
 zsystem supports flock; print $?; zsystem supports x; print $?; zsystem x; print $?; zsystem; print $?
 
+--- system: $sysparams[pid] under another name is the subshell's too
+zmodload zsh/system; r() { [[ $1 == $$ ]] && print -r -- "$2 same" || print -r -- "$2 other" }; a=sysparams; b='sysparams[pid]'
+x=$(echo ${${(P)a}[pid]}); r $x nested; x=$(echo ${(P)b}); r $x element; x=$(print one; print -r -- "${(P)b}"); r ${x#*$'\n'} later; print ${x%%$'\n'*}
+x=$(: >f1; y=${(P)b}$(print hi >>log); print -r -- $y); r $x effects; cat log; x=$(for i in ${(P)b}; do print $i; print again >>log2; done); r $x for; cat log2
+x=$(case ${(P)b} in $$) print same;; *) print other;; esac); print $x; x=$([[ ${(P)b} == $$ ]] && print same || print other); print $x
+x=$(print $(( b ))); r $x arithmetic; x=$(echo hi >f.${(P)b}); [[ -e f.$$ ]] && print bad; f() { print ${(P)1} }; x=$(f $b); r $x function
+( r ${(P)b} subshell; exit 3 ); print $?; x=$(r ${(P)b} status; exit 4); print $? $x; r ${(P)b} top
+x=$({ print ${(P)b} } always { print once >>log3 }); r $x always; cat log3; x=$(trap 'print in >>log4' EXIT; print ${(P)b}); r $x trap; cat log4
+
+--- system: $sysparams[pid] in an alias [stdin]
+zmodload zsh/system; r() { [[ $1 == $$ ]] && print -r -- "$2 same" || print -r -- "$2 other" }
+alias q='print $sysparams[pid]'
+x=$(q); r $x alias; x=$(print a
+q); r ${x#a?} line; g() { q }
+x=$(g); r $x function; q | { read x; r $x stage }; r $(eval q) eval
+
 --- system: a lock
 zmodload zsh/system
 f=lock; : > $f

@@ -4,8 +4,12 @@
 
 --- xtracefd: a trace goes to the descriptor, and is back on stderr after unset
 exec 5>tr; BASH_XTRACEFD=5; set -x; echo a; f() { echo b; }; f; (echo c); x=$(echo $(echo d))
-echo z | tr a-z A-Z; eval 'eval "echo e"' 2>/dev/null; { echo k; } 2>&1 | cat; unset BASH_XTRACEFD
+eval 'eval "echo e"' 2>/dev/null; { echo k; } 2>&1; unset BASH_XTRACEFD
 { set +x; } 2>/dev/null; cat tr; rm tr; echo h >&5; echo $?
+
+--- xtracefd: the stages of a pipeline, which trace in any order
+exec 5>tr; BASH_XTRACEFD=5; set -x; echo z | tr a-z A-Z; { echo k; } 2>&1 | cat; unset BASH_XTRACEFD
+{ set +x; } 2>/dev/null; sort tr
 
 --- xtracefd: what is no descriptor changes nothing, and an empty value closes
 BASH_XTRACEFD=abc; echo $? "[$BASH_XTRACEFD]"

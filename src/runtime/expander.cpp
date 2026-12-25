@@ -977,6 +977,7 @@ inline void expander::note_alternatives(std::string_view value, expand_context c
 // group, so the whole pattern becomes one.
 [[gnu::cold, gnu::noinline]] void expander::group_alternatives(tl::arena_array<char>& pattern) noexcept {
 	const size_t n = pattern.size();
+	_grouped = true;
 	pattern.push(')');
 	pattern.push(')');
 	for (size_t i = n; i > 0; --i)
@@ -1540,7 +1541,24 @@ expansion_status expander::subscript_pattern(std::string_view text, search_text 
 	_saw_other_content = outer_other;
 	if (_fatal_error && !was_fatal)
 		return expansion_status::expansion_error;
-	if (kind != search_text::pattern || out.find('\\') == std::string_view::npos)
+	if (kind != search_text::pattern)
+		return expansion_status::ok;
+	bool bar = false;
+	bool escaped = false;
+	for (const char c : out) {
+		bar |= c == '|';
+		escaped |= c == '\\';
+	}
+	if (bar && !_options.on(zsh_opt::opt::shglob) && has_alternatives(out)) {
+		char* const bytes = _blocks.take(out.size() + 2, 1);
+		bytes[0] = '(';
+		copy_bytes(bytes + 1, out.data(), out.size());
+		bytes[out.size() + 1] = ')';
+		out = {bytes, out.size() + 2};
+	}
+	// A bad pattern finds nothing here, and zsh says nothing of it.
+	_search_text = out.data();
+	if (!escaped)
 		return expansion_status::ok;
 	char* const bytes = _blocks.take(out.size() * 2, 1);
 	size_t n = 0;
@@ -1560,6 +1578,7 @@ expansion_status expander::subscript_pattern(std::string_view text, search_text 
 		}
 	}
 	out = {bytes, n};
+	_search_text = bytes;
 	return expansion_status::ok;
 }
 
@@ -2514,11 +2533,14 @@ expander::unbraced_tail expander::take_unbraced_tail(std::string_view text, size
 		out.resume = static_cast<uint32_t>(end + 1);
 		return out;
 	}
-	if (!lesh::string_utils::is_valid_var_name_first_char(static_cast<unsigned char>(text[end])))
+	const auto digit = [&](size_t at) { return text[at] >= '0' && text[at] <= '9'; };
+	const bool number = digit(end) && name == "#";  // `$#1`, `$#12`
+	if (!number && !lesh::string_utils::is_valid_var_name_first_char(static_cast<unsigned char>(text[end])))
 		return out;
 	size_t e = end + 1;
 	while (e < text.size() &&
-	       lesh::string_utils::is_valid_var_name_non_first_char(static_cast<unsigned char>(text[e])))
+	       (number ? digit(e)
+	               : lesh::string_utils::is_valid_var_name_non_first_char(static_cast<unsigned char>(text[e]))))
 		++e;
 	const std::string_view counted = text.substr(end, e - end);
 	if (!_options.on(zsh_opt::opt::posixidentifiers)) {
@@ -2979,7 +3001,8 @@ int expander::literal_word_globs(const syntax::node& n, std::string_view text,
 	     static_cast<syntax::word_role>(n.aux) != syntax::word_role::command_name))
 		return 0;
 	if ((flags & syntax::flag_open_bracket) != 0 && text.size() > 1 &&
-	    _options.on(zsh_opt::opt::badpattern) && !_options.on(zsh_opt::opt::shglob)) {
+	    _options.on(zsh_opt::opt::badpattern) && !_options.on(zsh_opt::opt::shglob) &&
+	    zsh_opt::patterns_off == 0) {
 		report_zsh({}, "bad pattern: %.*s", static_cast<int>(text.size()), text.data());
 		_zsh_error = true;
 		_fatal_error = true;
@@ -3051,6 +3074,10 @@ int expander::glob_zsh(std::string_view pattern, std::string_view field,
                        tl::arena_array<std::string_view>& globbed, bool null_glob,
                        bool report_unmatched, uint8_t walk) {
 	const bool sh = _options.on(zsh_opt::opt::shglob);
+	if (zsh_opt::patterns_off != 0) [[unlikely]] {
+		char* const escaped = _blocks.take(2 * pattern.size() + 1, 1);
+		pattern = {escaped, escape_disabled_patterns(pattern, escaped)};
+	}
 	const uint8_t dialect = static_cast<uint8_t>(
 		zsh_opt::glob_dialect(_options.bits) | (sh ? 0 : pattern_groups | pattern_numeric));
 	if (!sh)
@@ -3152,8 +3179,12 @@ int expander::glob_zsh(std::string_view pattern, std::string_view field,
 			globbed.push({copy, v.size()});
 		}
 		// zsh sorts what the modifiers made, unless an order was asked for.
-		if (q.sort_count == 0 && !q.subscript)
+		const bool by_name = q.sort_count == 1 && q.sorts[0] == 'n';
+		if ((q.sort_count == 0 || by_name) && !q.subscript) {
 			std::sort(globbed.begin() + static_cast<ptrdiff_t>(mark), globbed.end());
+			if (by_name && q.descending[0])
+				std::reverse(globbed.begin() + static_cast<ptrdiff_t>(mark), globbed.end());
+		}
 	}
 	if (q.word_count != 0) {
 		tl::arena_array<std::string_view> values{_pool, globbed.size() - mark};
@@ -3773,6 +3804,49 @@ std::string_view expander::substitute_captured(std::string_view value,
 	return pin(std::string_view{built.data(), built.size()});
 }
 
+[[gnu::noinline]] std::string_view expander::replace_pattern(std::string_view value,
+                                                            std::string_view left,
+                                                            std::string_view right,
+                                                            bool global) noexcept {
+	parsed_parameter anchors;
+	parse_replacement(left.substr(0, 2), false, anchors);
+	replace_kind kind = anchors.kind;
+	if (left.starts_with('/'))
+		kind = replace_kind::first;
+	left.remove_prefix(kind == replace_kind::whole ? 2 : kind == replace_kind::first ? 0 : 1);
+	if (global && kind == replace_kind::first)
+		kind = replace_kind::all;
+	const expand_context word{.split = false,
+	                          .fields = false,
+	                          .double_quoted = false,
+	                          .mode = lex_mode::word_interior};
+	expand_context pattern = word;
+	pattern.pattern = true;
+	pattern.literal_values = !_options.on(zsh_opt::opt::globsubst);
+	const std::string_view pat = expand_to_value(left, pattern);
+	char* const scratch =
+		pat.find('\\') != std::string_view::npos ? _blocks.take(pat.size(), 1) : nullptr;
+	const search_pattern search = prepare_search(
+		pat, scratch,
+		static_cast<uint8_t>(dialect_of(pat) |
+		                     (_options.on(zsh_opt::opt::shglob) ? 0 : pattern_groups)));
+	// A glob's modifier comes in the pattern's own form, `'${match\[1\]}'`.
+	if (right.find('\\') != std::string_view::npos) {
+		char* const plain = _blocks.take(right.size(), 1);
+		size_t n = 0;
+		for (size_t i = 0; i < right.size(); ++i) {
+			if (right[i] == '\\' && i + 1 < right.size()) {
+				if (right[i + 1] == '\\' || !is_pattern_syntax(right[i + 1]))
+					plain[n++] = right[i];
+				++i;
+			}
+			plain[n++] = right[i];
+		}
+		right = {plain, n};
+	}
+	return substitute_captured(value, search, kind, right, word, false);
+}
+
 // ${@#pat} and its kin (#244), out of line for the reason expand_replacement is:
 // the trim on one parameter keeps the code it had. The pattern is expanded once,
 // as ${x#pat}'s is, and shared by every parameter; what it expands is not content
@@ -3852,6 +3926,8 @@ std::string_view expander::substitute_captured(std::string_view value,
 	// A pattern recording (#b) or (#m) expands its replacement per match.
 	const bool captured = search.extended && [&] {
 		const extended_pattern* x = extended_cached(search.text, search.dialect);
+		if (x == nullptr)
+			refuse_pattern(pat);
 		return x != nullptr && x->wants_captures();
 	}();
 	bool ampersand = false;
@@ -4084,6 +4160,10 @@ bool expander::indirect_target(std::string_view name, std::string_view& target) 
 		    subscript_run(value, n, false) != value.size() ||
 		    value.find_first_of("$`") != std::string_view::npos)
 			return false;
+	}
+	if (_params.leaves_to_read(value)) [[unlikely]] {
+		_fatal_error = true;
+		return false;
 	}
 	// Pinned: expanding the rebuilt text may write the variable that holds it.
 	char* const copy = _blocks.take(value.size(), 1);
@@ -4633,10 +4713,36 @@ bool expander::fetch_parameter(std::string_view name, std::string_view subscript
 	return true;
 }
 
+bool expander::left_to_read(std::string_view name, expansion_status& status) noexcept {
+	if (!_params.leaves_to_read(name))
+		return false;
+	_fatal_error = true;
+	status = expansion_status::expansion_error;
+	return true;
+}
+
+// zsh's `bad pattern: #a`, the error abort of `${x#pat}`, `case` and the
+// others. The other presets match nothing with one, as they did.
+void expander::refuse_pattern(std::string_view pattern) noexcept {
+	if (pattern.data() == _search_text || _fatal_error ||
+	    !_options.on(zsh_opt::opt::zshdiagnostics))
+		return;
+	if (_grouped && pattern.size() > 2)
+		pattern = pattern.substr(1, pattern.size() - 2);
+	fail("bad pattern: %.*s", static_cast<int>(pattern.size()), pattern.data());
+}
+
+void expander::check_pattern(std::string_view pattern, uint8_t dialect) noexcept {
+	if (needs_extended(pattern, dialect) && extended_cached(pattern, dialect) == nullptr)
+		refuse_pattern(pattern);
+}
+
 bool expander::pmatch_dialect(std::string_view pattern, std::string_view text,
                               uint8_t dialect) noexcept {
 	pattern_captures caps;
 	const bool matched = pattern_match_dialect(pattern, text, false, dialect, &caps);
+	if (!matched)
+		check_pattern(pattern, dialect);
 	if (matched && caps.wanted() && _assign != nullptr)
 		publish_captures(*_assign, text, caps, _options.on(zsh_opt::opt::ksharrays) ? 0 : 1);
 	return matched;
@@ -4648,6 +4754,8 @@ size_t expander::trim_match_dialect(std::string_view pattern, std::string_view t
 	dialect &= static_cast<uint8_t>(~pattern_nocase);
 	pattern_captures caps;
 	const size_t n = match_affix_dialect(pattern, text, prefix, longest, dialect, &caps);
+	if (n == no_match)
+		check_pattern(pattern, dialect);
 	if (n != no_match && caps.wanted() && _assign != nullptr)
 		publish_captures(*_assign, text, caps, _options.on(zsh_opt::opt::ksharrays) ? 0 : 1);
 	return n;
@@ -4659,8 +4767,10 @@ bool expander::span_match(std::string_view pattern, std::string_view text, size_
 	if (dialect == 0 || !needs_extended(pattern, dialect))
 		return pattern_match(pattern, text.substr(s, e - s));
 	const extended_pattern* x = extended_cached(pattern, dialect);
-	if (x == nullptr)
+	if (x == nullptr) {
+		refuse_pattern(pattern);
 		return false;
+	}
 	if (!publish)
 		return x->match(text, s, e, false, nullptr);
 	pattern_captures caps;
@@ -5221,7 +5331,7 @@ void quote_dollar(std::string_view w, bool control, tl::arena_array<char>& out) 
 // is quoted when it holds a special byte, and each `'` is `\'` - the most
 // readable spelling, as zsh's own. `(q+)` spells an unprintable byte as
 // `$'...'` instead.
-void quote_minimal(std::string_view w, bool extended, tl::arena_array<char>& out) {
+[[gnu::noinline]] void quote_minimal(std::string_view w, bool extended, bool rc, tl::arena_array<char>& out) {
 	if (w.empty()) {
 		out.push('\'');
 		out.push('\'');
@@ -5236,11 +5346,29 @@ void quote_minimal(std::string_view w, bool extended, tl::arena_array<char>& out
 			}
 		}
 	}
+	// `(q+)` quotes every run once one of them asks for it: `'a'\''b c'`. Under
+	// rcquotes a word that needs quotes is one quoted run, `''` in it a quote.
+	bool all = false;
+	if (extended || rc) {
+		for (const char c : w)
+			all = all || (c == '\'' ? extended
+			                        : is_shell_special(c) && c != '\n');
+		if (all && rc && w.find('\'') != std::string_view::npos) {
+			out.push('\'');
+			for (const char c : w) {
+				if (c == '\'')
+					out.push('\'');
+				out.push(c);
+			}
+			out.push('\'');
+			return;
+		}
+	}
 	size_t at = 0;
 	for (;;) {
 		const size_t quote = w.find('\'', at);
 		const std::string_view run = w.substr(at, quote == std::string_view::npos ? w.npos : quote - at);
-		bool special = false;
+		bool special = all && !run.empty();
 		for (const char c : run)
 			special = special || is_shell_special(c) || !is_printable(static_cast<unsigned char>(c));
 		if (special) {
@@ -5788,6 +5916,8 @@ bool expander::expand_with_flags(const flag_spec& f, std::string_view rest, expa
 			// Rule 25: the value names the parameter.
 			const std::string_view joined = pin(join_words(words, " "));
 			words.truncate(0);
+			if (left_to_read(joined, status)) [[unlikely]]
+				return true;
 			is_array = false;
 			found = false;
 			const size_t n = joined.empty() ? 0 : parameter_name_length(joined);
@@ -5827,6 +5957,8 @@ bool expander::expand_with_flags(const flag_spec& f, std::string_view rest, expa
 					return true;
 				if (held_found && !held_array && held.size() == 1) {
 					const std::string_view v = held[0];
+					if (left_to_read(v, status)) [[unlikely]]
+						return true;
 					const size_t k = v.empty() ? 0 : parameter_name_length(v);
 					if (k != 0 && (k == v.size() || (is_assignable_name(v.substr(0, k)) &&
 					                                 subscript_run(v, k, false) == v.size() &&
@@ -6446,7 +6578,7 @@ operated:
 	if (f.quote != 0) {
 		rewrite([&](std::string_view w, tl::arena_array<char>& b) {
 			if (f.quote_style != 0)
-				quote_minimal(w, f.quote_style == '+', b);
+				quote_minimal(w, f.quote_style == '+', _options.on(zsh_opt::opt::rcquotes), b);
 			else if (f.quote == 1)
 				quote_backslashes(w, b);
 			else if (f.quote == 2)
@@ -7118,6 +7250,8 @@ bool expander::expand_indirect(std::string_view spec, expand_context ctx,
 		status = expansion_status::expansion_error;
 		return true;
 	}
+	if (left_to_read(target, status)) [[unlikely]]
+		return true;
 	status = expand_rebuilt({}, target, rest, ctx, out);
 	no_content = _saw_empty_at;  // `"${!r}"` with r='a[@]' and no element: no field
 	return true;
@@ -8239,6 +8373,11 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 					status = expansion_status::command_substitution_unavailable;
 					break;
 				}
+				// `${x?}$(cmd)`: the word failed, and nothing after it runs.
+				if (_fatal_error) [[unlikely]] {
+					status = expansion_status::expansion_error;
+					break;
+				}
 				tl::arena_array<char> captured{_pool, 256};
 				// The backquoted form escapes; `$(...)` does not, which is the whole
 				// reason POSIX prefers it.
@@ -8524,6 +8663,10 @@ bool expander::expand_flagged_rc(std::string_view text, size_t end, std::string_
 // assignment's tildes, at its start and after a colon.
 expansion_status expander::expand_magic_equal(std::string_view text, expand_context ctx,
                                               tl::arena_array<std::string_view>& out) noexcept {
+	// The bit that brought the word here is `disable -p`'s too.
+	static constexpr auto magic = static_cast<size_t>(zsh_opt::row("magicequalsubst"));
+	if (zsh_opt::patterns_off != 0 && !_params.option_flipped(magic))
+		return expand_text(text, ctx, out);
 	// The first `=` that is not quoted, past `'a b'` and `"q r"`.
 	size_t equals = 0;
 	for (char quote = 0; equals < text.size() && (quote != 0 || text[equals] != '='); ++equals) {
@@ -8558,8 +8701,13 @@ bool expander::expand_rc_option(std::string_view text, size_t at, size_t length,
 	std::string_view spec;
 	size_t end = at + length;
 	if (body.size() > 1 && body[1] == '{') {
-		if (pbody.empty() || (pbody[0] != '(' && !lesh::string_utils::is_valid_var_name_first_char(
-		                                            static_cast<unsigned char>(pbody[0]))))
+		if (pbody.empty() || (pbody[0] != '(' && !pbody.starts_with("${") &&
+		                      !lesh::string_utils::is_valid_var_name_first_char(
+		                          static_cast<unsigned char>(pbody[0]))))
+			return false;
+		// `${(q)^^a}` turns it off.
+		if (const size_t flags = pbody[0] == '(' ? pbody.find(')') : std::string_view::npos;
+		    flags != std::string_view::npos && pbody.substr(flags + 1, 2) == "^^")
 			return false;
 		spec = pbody;
 	} else {
@@ -8624,7 +8772,8 @@ void expander::expand_rc(std::string_view text, size_t end, std::string_view ele
 	// The elements, empty ones kept: `"${(@)spec}"`, the flags joined. Flags and
 	// a nested `$` outside quotes are evaluated there, as a list.
 	const bool flagged = !elements.empty() && elements[0] == '(';
-	const bool as_list = !ctx.double_quoted && (flagged || elements.starts_with('$') || elements.starts_with('"'));
+	const bool nested = elements.starts_with('$');
+	const bool as_list = !ctx.double_quoted && (flagged || nested || elements.starts_with('"'));
 	const std::string_view open = as_list ? "${" : flagged ? "\"${(@" : "\"${(@)";
 	const std::string_view close = as_list ? "}" : "}\"";
 	const std::string_view spec = flagged && !as_list ? elements.substr(1) : elements;
@@ -8634,9 +8783,10 @@ void expander::expand_rc(std::string_view text, size_t end, std::string_view ele
 	copy_bytes(written + open.size(), spec.data(), spec.size());
 	copy_bytes(written + open.size() + spec.size(), close.data(), close.size());
 	tl::arena_array<std::string_view> values{_pool, 8};
+	const bool outer_off = std::exchange(_rc_off, true);  // the option asks once
 	if (as_list) {
 		bool is_array = false;
-		_rc_elements = flagged;  // `x${(o)^a}` keeps an empty element
+		_rc_elements = flagged || nested;  // `x${(o)^a}` keeps an empty element
 		const expansion_status s = expand_to_list(std::string_view{written, n}, ctx, values, is_array);
 		_rc_elements = false;
 		if (s != expansion_status::ok)
@@ -8644,6 +8794,7 @@ void expander::expand_rc(std::string_view text, size_t end, std::string_view ele
 	} else {
 		expand_isolated(std::string_view{written, n}, ctx, values, status);
 	}
+	_rc_off = outer_off;
 	if (_fatal_error)
 		return;
 

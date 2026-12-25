@@ -360,9 +360,9 @@ TEST_F(LayerTest, TheLayersExitTrapRunsAtTheBoundaryAndNotTheParents) {
 
 TEST_F(LayerTest, TheParentsTrapsAreNotTheLayers) {
 	ASSERT_EQ(run("trap 'print -r usr2' USR2"), 0);
-	// A forked subshell resets caught signals to their default and still
-	// REPORTS them (`saved=$(trap)`, POSIX.1-2024); the layer does the same,
-	// and a trap it sets is its own.
+	// A forked subshell resets caught signals to their default, and in the zsh
+	// presets it does not list them (#347; POSIX does, `saved=$(trap)`). The
+	// layer does the same, and a trap it sets is its own.
 	const std::string path = scratch.file("traps.txt");
 	std::string body = "trap > ";
 	body += path;
@@ -370,7 +370,7 @@ TEST_F(LayerTest, TheParentsTrapsAreNotTheLayers) {
 	EXPECT_EQ(ex.run_in_layer(body), 0);
 	std::ifstream in{path};
 	EXPECT_EQ((std::string{std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}}),
-	          "trap -- 'print -r usr2' USR2\n");
+	          "");
 	EXPECT_EQ(output_of("trap"), "trap -- 'print -r usr2' USR2\n");
 	ASSERT_EQ(run("trap - USR2"), 0);
 }

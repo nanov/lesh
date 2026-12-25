@@ -75,9 +75,10 @@ struct zsh_tables {
 	// lookup reads them all.
 	tl::vector<math_function> math;
 	static constexpr std::size_t kSystemModule = find_zsh_module("zsh/system");
+	static constexpr std::size_t kMathModule = find_zsh_module("zsh/mathfunc");
 	static constexpr std::uint64_t kSystemMath = math_features(kSystemModule);
 	[[nodiscard]] bool has_math() const noexcept {
-		return !math.empty() || modules.on[find_zsh_module("zsh/mathfunc")] != 0 ||
+		return !math.empty() || modules.on[kMathModule] != 0 ||
 		       (modules.on[kSystemModule] & kSystemMath) != 0;
 	}
 	// `zmodload`'s (#347): what is on, and the autoloads of what lesh has not.

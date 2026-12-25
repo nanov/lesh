@@ -20,10 +20,10 @@
 namespace lesh::runtime {
 
 // One feature as `zmodload -lF` writes it: `b:` a builtin, `c:` a condition,
-// `p:` a parameter, `f:` a math function.
+// `C:` one between two words, `p:` a parameter, `f:` a math function.
 struct module_feature {
 	char kind;
-	std::string_view name;
+	char name[21];  // the text itself: a pointer is a relocation at startup
 	char number = 0;  // a parameter that is a number: 'i', or a float's form
 };
 
@@ -57,8 +57,13 @@ inline constexpr module_feature kParameter[] = {
 	{'p', "nameddirs"}, {'p', "options"}, {'p', "parameters"}, {'p', "reswords"},
 	{'p', "saliases"},
 };
+inline constexpr module_feature kPcre[] = {
+	{'b', "pcre_compile"}, {'b', "pcre_match"}, {'b', "pcre_study"}, {'C', "pcre-match"}};
+inline constexpr module_feature kPty[] = {{'b', "zpty"}};
+inline constexpr module_feature kRegex[] = {{'C', "regex-match"}};
 inline constexpr module_feature kPrivate[] = {{'b', "private"}};
 inline constexpr module_feature kLimits[] = {{'b', "ulimit"}};
+inline constexpr module_feature kSchedule[] = {{'b', "sched"}, {'p', "zsh_scheduled_events"}};
 inline constexpr module_feature kStat[] = {{'b', "stat"}, {'b', "zstat"}};
 inline constexpr module_feature kSystem[] = {
 	{'b', "syserror"}, {'b', "sysread"}, {'b', "syswrite"}, {'b', "sysopen"}, {'b', "sysseek"},
@@ -71,7 +76,7 @@ inline constexpr module_feature kSelect[] = {{'b', "zselect"}};
 inline constexpr module_feature kZle[] = {{'b', "bindkey"}, {'b', "vared"}, {'b', "zle"}};
 inline constexpr module_feature kWidgets[] = {{'p', "widgets"}};
 inline constexpr module_feature kUtilities[] = {
-	{'b', "zformat"}, {'b', "zparseopts"}, {'b', "zstyle"}};
+	{'b', "zformat"}, {'b', "zparseopts"}, {'b', "zregexparse"}, {'b', "zstyle"}};
 } // namespace module_features
 
 // Sorted by name, the order `zmodload` lists.
@@ -85,13 +90,17 @@ inline constexpr zsh_module kZshModules[] = {
 	{"zsh/mathfunc", module_features::kMath},
 	{"zsh/param/private", module_features::kPrivate, true},
 	{"zsh/parameter", module_features::kParameter, true, true},
+	{"zsh/pcre", module_features::kPcre},
+	{"zsh/regex", module_features::kRegex},
 	{"zsh/rlimits", module_features::kLimits, true},
+	{"zsh/sched", module_features::kSchedule, true},
 	{"zsh/stat", module_features::kStat},
 	{"zsh/system", module_features::kSystem},
 	{"zsh/termcap", module_features::kTermcap, true},
 	{"zsh/terminfo", module_features::kTerminal, true},
 	{"zsh/zle", module_features::kZle, true},
 	{"zsh/zleparameter", module_features::kWidgets, true},
+	{"zsh/zpty", module_features::kPty},
 	{"zsh/zselect", module_features::kSelect},
 	{"zsh/zutil", module_features::kUtilities, true},
 };

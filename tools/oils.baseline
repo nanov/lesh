@@ -1470,7 +1470,7 @@ pass	zsh-specific	builtin-special:130	Special builtins can't be redefined as she
 pass	common	builtin-special:160	Non-special builtins CAN be redefined as functions
 pass	sh-specific	builtin-special:172	Shift is special and fails whole script
 pass	sh-specific	builtin-special:203	set is special and fails whole script, even if using || true
-FAIL	zsh-specific	builtin-special:286	command, builtin - both can be redefined, not special (regression)
+pass	zsh-specific	builtin-special:286	command, builtin - both can be redefined, not special (regression)
 pass	common	builtin-times:3	times shows two formatted lines
 FAIL	sh-specific	builtin-trap:4	traps are not active inside subshells $() ()  trap | cat
 pass	common	builtin-trap:51	trap accepts/ignores --
@@ -2626,7 +2626,7 @@ pass	bash-specific	regex:100	Double quoting pat variable -- again bash doesn't l
 pass	zsh-specific	regex:100	Double quoting pat variable -- again bash doesn't like it.
 pass	zsh-specific	regex:108	Mixing quoted and unquoted parts
 FAIL	bash-specific	regex:116	Regex with == and not =~ is parse error, different lexer mode required
-FAIL	zsh-specific	regex:116	Regex with == and not =~ is parse error, different lexer mode required
+pass	zsh-specific	regex:116	Regex with == and not =~ is parse error, different lexer mode required
 pass	zsh-specific	regex:122	Omitting ( )
 pass	bash-specific	regex:126	Malformed regex
 pass	zsh-specific	regex:126	Malformed regex
@@ -2693,7 +2693,7 @@ pass	bash-specific	sh-func:158	Scope of global variable when sourced in function
 pass	sh-specific	sh-func:158	Scope of global variable when sourced in function (Shell Functions aren't Closures)
 pass	bash-specific	sh-options:7	$- with -c
 pass	sh-specific	sh-options:7	$- with -c
-FAIL	zsh-specific	sh-options:7	$- with -c
+pass	zsh-specific	sh-options:7	$- with -c
 pass	bash-specific	sh-options:15	$- with pipefail
 FAIL	zsh-specific	sh-options:15	$- with pipefail
 pass	zsh-specific	sh-options:25	$- and more options

@@ -268,6 +268,15 @@ public:
 		(void)prefix;
 		(void)names;
 	}
+	// Whether reading what `text` names, found in a value, made the shell leave a
+	// `$( )` that had no process (shell_state::leaves_to_read).
+	[[nodiscard]] virtual bool leaves_to_read(std::string_view text) const {
+		(void)text;
+		return false;
+	}
+	// Whether the zsh option of `row` is away from its default, for the options
+	// `_options` has no bit of.
+	[[nodiscard]] virtual bool option_flipped(size_t) const { return false; }
 	// A scalar's value as assigned, before `typeset -u`, `-l` and the like
 	// made it what `$name` reads: what `${(P)name}` names. False when the
 	// port keeps no such value, and the caller reads `$name`.
@@ -749,7 +758,7 @@ private:
 	                     tl::arena_array<std::string_view>& out, bool ends = true) noexcept;
 	void note_alternatives(std::string_view value, expand_context ctx) noexcept;
 	[[nodiscard]] bool has_alternatives(std::string_view pattern) const noexcept;
-	static void group_alternatives(tl::arena_array<char>& pattern) noexcept;
+	void group_alternatives(tl::arena_array<char>& pattern) noexcept;
 	[[nodiscard]] std::string_view append_value_tilde(std::string_view value,
 	                                                  expand_context ctx) noexcept;
 	void push_byte(char c) noexcept;
@@ -1364,6 +1373,13 @@ private:
 	                                                    std::string_view text,
 	                                                    uint8_t flags) noexcept;
 public:
+	// parameter_source::leaves_to_read, with the word given up.
+	[[nodiscard, gnu::noinline]] bool left_to_read(std::string_view name,
+	                                               expansion_status& status) noexcept;
+	// zsh's `bad pattern: X`, an error abort; `check_pattern` asks first.
+	[[gnu::noinline, gnu::cold]] void refuse_pattern(std::string_view pattern) noexcept;
+	[[gnu::noinline, gnu::cold]] void check_pattern(std::string_view pattern,
+	                                                uint8_t dialect) noexcept;
 	// `[[ -n *.zwc(#qN) ]]`: a condition's operand that ends in `(#q...)` is the
 	// pathnames it matches, joined.
 	[[nodiscard, gnu::noinline, gnu::cold]] expansion_status expand_condition_glob(
@@ -1446,6 +1462,8 @@ private:
 	// Where this word's fields begin in `out`: _pattern_fields[k] is the
 	// pattern of out[_pattern_first_field + k], once it holds any.
 	size_t _pattern_first_field = 0;
+	// The text of the last subscript search's pattern.
+	const char* _search_text = nullptr;
 	// Whether _pattern holds this field. False means "the field IS its pattern".
 	bool _field_escaped = false;
 	// The pattern under construction got a value with a `|` outside its groups.
@@ -1465,6 +1483,8 @@ private:
 	// not. Two flags rather than one, because `""` must still start a field.
 	bool _saw_empty_at = false;
 	bool _saw_other_content = false;
+	// A pattern here was given the group, which a message leaves out.
+	bool _grouped = false;
 
 	// --- zsh's modifiers (#372) ---------------------------------------------
 	// expander_modifiers.cpp. All of it is out of line: a plain `$x`, `${x}`,
@@ -1500,6 +1520,9 @@ private:
 	                                           std::string_view left, std::string_view right) noexcept;
 	// An operand of `:s`, expanded: `left` a literal string, `right` a template
 	// whose `\c` is a literal `c` and whose bare `&` is the match.
+	// `:s` under zsh's histsubstpattern: `${value/left/right}`.
+	[[nodiscard]] std::string_view replace_pattern(std::string_view value, std::string_view left,
+	                                               std::string_view right, bool global) noexcept;
 	[[nodiscard]] std::string_view substitution_operand(std::string_view raw, char delimiter,
 	                                                    bool right) noexcept;
 	// The `modify` operator - or a slice followed by modifiers - as expand_text

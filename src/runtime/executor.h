@@ -612,8 +612,8 @@ private:
 	               const tl::arena_array<std::string_view>& items);
 	// zsh's `{ ... } always { ... }`.
 	int run_try_always(const syntax::tree& t, syntax::node_index n);
-	[[nodiscard]] int condition_match(std::string_view pattern, std::string_view text);
-	[[gnu::noinline, gnu::cold]] int condition_match_dialect(std::string_view pattern,
+	[[nodiscard]] int condition_match(expander& ex, std::string_view pattern, std::string_view text);
+	[[gnu::noinline, gnu::cold]] int condition_match_dialect(expander& ex, std::string_view pattern,
 	                                                         std::string_view text,
 	                                                         uint8_t dialect);
 	[[gnu::noinline, gnu::cold]] int run_case_dialect(const syntax::tree& t,
@@ -647,7 +647,9 @@ private:
 	                    tl::arena_array<std::string_view>& scratch);
 	int condition_binary(const syntax::tree& t, const syntax::node& self, expander& ex,
 	                     tl::arena_array<std::string_view>& scratch);
+	[[noreturn]] void run_pty_command(std::string_view source);
 	int condition_regex(std::string_view subject, std::string_view pattern);
+	int condition_posix_regex(std::string_view subject, std::string_view pattern);
 	int condition_files(syntax::cond_op op, std::string_view left, std::string_view right);
 	int condition_subscript_set(std::string_view operand, expander& ex);
 	int condition_integer(std::string_view text, int64_t& out);

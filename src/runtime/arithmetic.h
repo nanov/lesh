@@ -217,6 +217,11 @@ public:
 	}
 	// One write_integer undone.
 	virtual void restore_integer(const arith_undo& undo) { (void)undo; }
+	// parameter_source's, for a value read as an expression.
+	[[nodiscard]] virtual bool leaves_to_read(std::string_view text) const {
+		(void)text;
+		return false;
+	}
 	// zsh's `name(args)` (#444). The entry is good until shell code runs.
 	[[nodiscard]] virtual const math_function* find_math_function(
 		std::string_view name) const noexcept {

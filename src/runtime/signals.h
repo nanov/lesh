@@ -188,6 +188,9 @@ public:
 	// keeps a subshell alive past its last command (#306). An ignore does not,
 	// since SIG_IGN crosses exec.
 	[[nodiscard]] bool any_handler() const;
+	// zsh's `( )`, `$( )` and `&` list none of the handlers they came with; a
+	// stage of a pipeline does.
+	[[nodiscard]] bool hidden_from_zsh(int signo) const noexcept { return _entries[signo].hidden; }
 	// The recorded command. Non-empty even after a subshell reset the disposition to
 	// default, because `trap` must still REPORT what it inherited - see
 	// reset_for_subshell.
@@ -240,7 +243,7 @@ public:
 	// A subshell resets traps to default EXCEPT those set to ignore, which stay
 	// ignored. That asymmetry is easy to miss and is exactly what several
 	// conformance cases test.
-	void reset_for_subshell();
+	void reset_for_subshell(bool pipeline_stage = false);
 
 	// POSIX XCU 2.11: when job control is DISABLED, a command started
 	// asynchronously has SIGINT and SIGQUIT set to ignore. Without job control
@@ -368,6 +371,7 @@ private:
 
 	struct entry {
 		disposition how = disposition::default_action;
+		bool hidden = false;  // see hidden_from_zsh
 		lesh::tl::string command;
 		// Ignored when this PROCESS started, read from the kernel in the constructor.
 		// A plain bool and not volatile sig_atomic_t: nothing in signal context ever

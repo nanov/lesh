@@ -2066,6 +2066,9 @@ std::int32_t session::run_function(std::string_view name) {
 		if (!stays_for_jobs())
 			_loop.request_stop();
 		status = 0;
+	} else if (name.starts_with(kScheduledCommand)) {
+		_executor.begin_line();
+		status = _executor.run_input(name.substr(kScheduledCommand.size()));
 	} else if (runtime::run_bash_key_command(_state, name, [](void* self, std::string_view text) {
 		           auto& executor = *static_cast<runtime::tree_walking_executor*>(self);
 		           executor.begin_line();

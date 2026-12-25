@@ -75,7 +75,7 @@ d=$(mktemp -d); cd $d && "$TESTEE" -cn 'echo hi > f'; echo "status=$? [$(ls $d)]
 "$TESTEE" -e -c 'false; echo not reached'; echo "status=$?"
 
 --- an invalid option letter is refused rather than run
-"$TESTEE" -Z -c 'echo hi' 2>/dev/null; echo "status=$?"
+"$TESTEE" -j -c 'echo hi' 2>/dev/null; echo "status=$?"
 
 --- exec replaces the shell with another shell
 "$TESTEE" -c 'exec "$TESTEE" -c "echo inner"; echo not reached'

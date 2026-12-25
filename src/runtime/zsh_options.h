@@ -29,6 +29,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <string_view>
 #include <utility>
 
@@ -206,6 +207,48 @@ inline constexpr size_t kRowCount = kTable.size() + kLeshTable.size();
 	return row < kTable.size() ? kTable[row] : kLeshTable[row - kTable.size()];
 }
 
+// ZSH'S OPTION LETTERS that are not `set`'s own or mean another thing there
+// (`-f` is norcs, `-h` histignoredups), a `!` in front of an option the letter
+// turns off. `-b` and `-r` are not here: lesh's `-b` stays notify, and there is
+// no restricted shell to promise.
+struct option_letter {
+	char letter;
+	char name[21];  // the text itself: a pointer is a relocation at startup
+};
+inline constexpr option_letter kLetters[] = {
+	{'0', "correct"}, {'1', "printexitvalue"}, {'2', "!badpattern"}, {'3', "!nomatch"},
+	{'4', "globdots"}, {'5', "notify"}, {'6', "bgnice"}, {'7', "ignoreeof"}, {'8', "markdirs"},
+	{'9', "autolist"}, {'B', "!beep"}, {'D', "pushdtohome"}, {'E', "pushdsilent"}, {'F', "!glob"},
+	{'G', "nullglob"}, {'H', "rmstarsilent"}, {'I', "ignorebraces"}, {'J', "autocd"},
+	{'K', "!banghist"}, {'L', "sunkeyboardhack"}, {'M', "singlelinezle"}, {'N', "autopushd"},
+	{'O', "correctall"}, {'P', "rcexpandparam"}, {'Q', "pathdirs"}, {'R', "longlistjobs"},
+	{'S', "recexact"}, {'T', "cdablevars"}, {'U', "mailwarning"}, {'V', "!promptcr"},
+	{'W', "autoresume"}, {'X', "listtypes"}, {'Y', "menucomplete"}, {'Z', "zle"},
+	{'d', "!globalrcs"}, {'f', "!rcs"}, {'g', "histignorespace"}, {'h', "histignoredups"},
+	{'k', "interactivecomments"}, {'l', "login"}, {'p', "privileged"}, {'w', "chaselinks"},
+	{'y', "shwordsplit"}};
+
+// The option `letter` names, and `on` turned around where it turns one off.
+// Empty for a letter that is not in the table.
+[[nodiscard]] constexpr std::string_view option_of_letter(char letter, bool& on) noexcept {
+	for (const option_letter& row : kLetters)
+		if (row.letter == letter) {
+			if (row.name[0] != '!')
+				return row.name;
+			on = !on;
+			return row.name + 1;
+		}
+	return {};
+}
+
+// Whether an option word has one of them before an `o`, which takes the rest.
+[[nodiscard]] inline bool has_zsh_letter(const char* word) noexcept {
+	if (word == nullptr || (word[0] != '-' && word[0] != '+') || word[1] == '-')
+		return false;
+	const char* const at = std::strpbrk(word + 1, "o0123456789BDEFGHIJKLMNOPQRSTUVWXYZdfghklpwy");
+	return at != nullptr && *at != 'o';
+}
+
 // The row spelled `name` (already lower case, no underscores), or -1.
 [[nodiscard]] constexpr int row(std::string_view name) noexcept {
 	const auto find = [name](const auto& table) {
@@ -381,6 +424,17 @@ inline constexpr int64_t kHighestIndex = INT64_MIN;
 // lookups is a string search and three `options` are made at every start (#435).
 inline constexpr uint64_t kLeshPresetFlags = preset_flags(emulation::lesh);
 
+// zsh's `disable -p`: a bit per row of kPatternNames, for a pattern character
+// that is off. While one is, the word below carries the note at its top bit and
+// every pattern goes to the engine that reads this (zpattern.h).
+inline uint16_t patterns_off = 0;
+
+// The option bits of this process's shell, for the plain matcher: a `(` that
+// came from a value is no group under shglob. Null without a shell.
+inline constinit const uint64_t* shell_flags = nullptr;
+inline constexpr char kPatternNames[][4] = {
+	"|", "~", "(", "?", "*", "[", "<", "^", "#", "?(", "*(", "+(", "!(", "\\!(", "@("};
+
 // The options pattern_dialect reads, as a mask of the word, and their values
 // when a pattern is POSIX's: casematch on, the others off.
 inline constexpr uint64_t kPatternOptions =
@@ -393,14 +447,15 @@ inline constexpr uint64_t kPatternOff = flag(opt::casematch);
 // and 32 with kshglob, for a `(` or a top-level `|` that is only itself. Zero
 // in every preset's defaults but ksh's.
 [[nodiscard]] constexpr uint8_t pattern_dialect(uint64_t bits) noexcept {
-	if (((bits ^ kPatternOff) & kPatternOptions) == 0) [[likely]]
+	if (((bits ^ kPatternOff) & (kPatternOptions | uint64_t{1} << 63)) == 0) [[likely]]
 		return 0;
 	const bool ksh = (bits & flag(opt::kshglob)) != 0;
 	const bool bash = (bits & flag(opt::basharrays)) != 0;
 	const bool fold = bash && (bits & flag(opt::casematch)) == 0;
+	const bool off = static_cast<int64_t>(bits) < 0 && patterns_off != 0;
 	return static_cast<uint8_t>(((bits & flag(opt::extendedglob)) != 0 ? 1u : 0u) |
 	                            (ksh ? 2u : 0u) | (fold ? 16u : 0u) |
-	                            (bash && (ksh || fold) ? 32u : 0u));
+	                            (bash && (ksh || fold) ? 32u : 0u) | (off ? 64u : 0u));
 }
 // The same for a glob, where caseglob decides the case and casematch nothing.
 [[nodiscard]] constexpr uint8_t glob_dialect(uint64_t bits) noexcept {
@@ -416,8 +471,8 @@ inline constexpr uint64_t kPatternOff = flag(opt::casematch);
 // setting that is not one - globstar on, globskipdots off or GLOBIGNORE set.
 // shell_state::note_bash_glob keeps it.
 inline constexpr uint64_t kBashGlobNote = uint64_t{1} << 63;
-// Without basharrays the same bit says magicequalsubst is on (#347): the word
-// has no other left. shell_state::set_zsh_option keeps it.
+// Without basharrays the same bit says magicequalsubst is on or a pattern
+// character is off (#347): the word has no other left. note_zsh_glob keeps it.
 inline constexpr uint64_t kMagicEqualNote = kBashGlobNote;
 static_assert(static_cast<size_t>(opt::count_) <= 63);
 

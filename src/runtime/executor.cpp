@@ -2229,11 +2229,15 @@ bool tree_walking_executor::redirects_input(const tree& t, node_index command) n
 // command of nothing but redirections - no word, no assignment - runs
 // $NULLCMD (`cat`) on them, or $READNULLCMD (`more`) when its one
 // redirection is a `<`.
+namespace {
+constexpr auto kCshNullCmd = static_cast<size_t>(zsh_opt::row("cshnullcmd"));
+}
+
 [[gnu::noinline]] bool tree_walking_executor::wants_null_command(const tree& t,
                                                                 node_index n) const noexcept {
 	const emulation shell = _state.current_emulation().shell;
 	if ((shell != emulation::zsh && shell != emulation::lesh) ||
-	    _state.opts().on(zsh_opt::opt::shnullcmd))
+	    (_state.opts().on(zsh_opt::opt::shnullcmd) && !_state.recorded_option_flipped(kCshNullCmd)))
 		return false;
 	const node& self = t[n];
 	for (uint32_t i = 0; i < self.children_count; ++i) {
@@ -2251,7 +2255,8 @@ bool tree_walking_executor::push_null_command(const tree& t, node_index n,
                                               tl::arena_blocks& blocks) {
 	const node& self = t[n];
 	std::string_view name;
-	const bool has = _state.lookup("NULLCMD", name) && !name.empty();
+	const bool has = _state.lookup("NULLCMD", name) && !name.empty() &&
+	                 !_state.recorded_option_flipped(kCshNullCmd);
 	if (!has) {
 		report_zsh({}, "redirection with no command");
 		return false;
@@ -2648,6 +2653,9 @@ int tree_walking_executor::leave_layer(const layer_entry& entry, int status) {
 // the child's status.
 bool tree_walking_executor::fork_out_of_layer(shell_state::unscoped why) {
 	(void)why;
+	// The word that left is still being given up.
+	if (_layer_forked)
+		return true;
 	if (!lazy_layer())
 		return false;
 	layer_entry& entry = *_layer_stack.back();
@@ -5505,7 +5513,8 @@ int tree_walking_executor::run_case(const tree& t, node_index n) {
 	// dialect: a second copy of the loop, so the plain one is unchanged.
 	// So are those that may have a numeric range, which the parser noted: in
 	// their own text, or under globsubst in an expansion's value.
-	if ((_state.opts().flags & zsh_opt::kPatternOptions) != zsh_opt::kPatternOff ||
+	if ((_state.opts().flags & (zsh_opt::kPatternOptions | zsh_opt::kBashGlobNote)) !=
+	        zsh_opt::kPatternOff ||
 	    (self.aux != 0 && (self.aux == syntax::kCaseHasRange ||
 	                       _state.opts().on(zsh_opt::opt::globsubst)))) [[unlikely]]
 		return run_case_dialect(t, self, ex, text, last);
@@ -6010,6 +6019,14 @@ int tree_walking_executor::run_autoload(char** argv) {
 // both must see the shell's own state rather than a copy - which is what makes
 // `. ./config` able to set variables the caller then reads.
 int tree_walking_executor::run_eval_builtin(std::string_view source) {
+	// zsh without evallineno: the text's lines are the line of the `eval`, and a
+	// diagnostic names the caller.
+	static constexpr auto own_lines = static_cast<size_t>(zsh_opt::row("evallineno"));
+	if (_state.recorded_option_flipped(own_lines) && _state.like_zsh()) [[unlikely]] {
+		const lineno_pin_guard line{_state, true};
+		const int status = run_source(source, false, {}, false, /*whole=*/true);
+		return contain_abort() ? _state.last_status() : status;
+	}
 	const shell_state::command_origin caller = _state.command_origin_now();
 	const call_frame_guard frame{_state, shell_state::call_frame::kind::eval, "(eval)", caller};
 	const lineno_pin_guard line{_state, false};
@@ -6928,6 +6945,22 @@ void stdin_from_dev_null() noexcept {
 	}
 }
 } // namespace
+
+// `zpty`'s command, in the process made for it: a subshell with no jobs of the
+// shell's and no terminal to hand over.
+void tree_walking_executor::run_pty_command(std::string_view source) {
+	_state.set_forms_process_groups(false);
+	_state.enter_subshell(/*pipeline_stage=*/true);
+	_state.fork_is_the_subshell();
+	(void)own_jobs();
+	_exit_trap_ran = false;
+	int status = run_source(source, false, {}, false, /*whole=*/true);
+	int from_trap = 0;
+	if (run_exit_trap(from_trap))
+		status = from_trap;
+	std::fflush(nullptr);
+	_exit(status);
+}
 
 // Runs a list in the background. POSIX: the shell does NOT wait, and the status
 // is zero regardless of what the command eventually does.
@@ -10021,6 +10054,10 @@ tree_walking_executor::take_command_prefix(tl::arena_array<char*>& argv) {
 			return;
 		if (word == "-" && _state.current_emulation().shell == emulation::bash)
 			return;
+		// A function named `builtin` comes first in zsh (its run-help tests).
+		if (word == "builtin" && !opts.present && _state.like_zsh() &&
+		    _state.has_function("builtin")) [[unlikely]]
+			return;
 		if (word == "builtin" && _state.current_emulation().shell == emulation::bash &&
 		    std::strcmp(argv[1], "--") == 0) {
 			for (size_t i = 1; i + 1 < argv.size(); ++i)
@@ -10243,9 +10280,10 @@ bool tree_walking_executor::search_path_for(std::string_view name, bool standard
 // build's stack: see run_found_command.
 inline int tree_walking_executor::run_eval_operands(char* const* argv) {
 	size_t operand = first_operand(argv);
+	const char* const first = argv[operand];
 	// zsh drops a lone `-` before the operands.
-	if (argv[operand] != nullptr && std::string_view{argv[operand]} == "-" &&
-	    (operand == 1) && _state.like_zsh()) [[unlikely]]
+	if (operand == 1 && first != nullptr && first[0] == '-' && first[1] == '\0' &&
+	    _state.like_zsh()) [[unlikely]]
 		++operand;
 	tl::string joined;
 	for (size_t i = operand; argv[i] != nullptr; ++i) {
@@ -10253,8 +10291,7 @@ inline int tree_walking_executor::run_eval_operands(char* const* argv) {
 			joined += ' ';
 		joined += argv[i];
 	}
-	if (const char* const first = argv[first_operand(argv)];
-	    first != nullptr && first[0] == '-' && first[1] != '\0' && first[1] != '-' &&
+	if (first != nullptr && first[0] == '-' && first[1] != '\0' && first[1] != '-' &&
 	    _state.current_emulation().shell == emulation::bash) [[unlikely]] {
 		report("eval: -%c: invalid option", first[1]);
 		return 2;
@@ -10427,6 +10464,23 @@ inline int tree_walking_executor::run_eval_operands(char* const* argv) {
 				return static_cast<tree_walking_executor*>(self)->run_source(source);
 			},
 			this);
+	} else if (which == executor_builtin::zregexparse) {
+		status = run_zregexparse(
+			_state, argv.data(),
+			[](void* self, std::string_view source, int& result) {
+				auto& ex = *static_cast<tree_walking_executor*>(self);
+				result = ex.run_source(source);
+				ex._state.set_last_status(result);
+				return ex._flow == control_flow::normal && !ex._exit_requested;
+			},
+			this);
+	} else if (which == executor_builtin::zpty) {
+		status = run_zpty(
+			_state, argv.data(),
+			[](void* self, std::string_view source) {
+				static_cast<tree_walking_executor*>(self)->run_pty_command(source);
+			},
+			this);
 	} else if (which == executor_builtin::disown) {
 		status = run_disown(argv.data());
 	} else if (which == executor_builtin::jobs) {
@@ -10597,9 +10651,10 @@ int tree_walking_executor::wait_for_operand(const char* operand, int& signo) {
 	// POSIX DEFINES the answer for a pid that is not a child: status 127.
 	// No diagnostic, because this is a specified result rather than a
 	// failure - dash is silent here too. zsh and bash say it.
-	if (_state.like_zsh())
-		report_zsh("wait", "pid %d is not a child of this shell", static_cast<int>(target));
-	else if (bash)
+	if (_state.like_zsh()) {
+		if (!_state.opts().on(zsh_opt::opt::posixbuiltins))
+			report_zsh("wait", "pid %d is not a child of this shell", static_cast<int>(target));
+	} else if (bash)
 		report("wait: pid %d is not a child of this shell", static_cast<int>(target));
 	return 127;
 }
@@ -12427,7 +12482,7 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool backgr
 			// for a single command: with SIGINT and SIGQUIT ignored when there is no
 			// job control, and the FIRST stage reading /dev/null. dash gives each
 			// stage of `a | b &` the same, stage by stage.
-			_state.enter_subshell();
+			_state.enter_subshell(!background);
 			if (background && !controlled) {
 				_state.signals().ignore_interrupts_for_async();
 				if (i == 0)
@@ -14444,8 +14499,12 @@ bool tree_walking_executor::case_item_matches(const tree& t, const node& item, u
 		if (expansion_failed(ex)) [[unlikely]]
 			return false;
 		pattern_captures caps;
-		if (!pattern_match_dialect(pattern[0], text, false, dialect, &caps))
+		if (!pattern_match_dialect(pattern[0], text, false, dialect, &caps)) {
+			ex.check_pattern(pattern[0], dialect);
+			if (expansion_failed(ex)) [[unlikely]]
+				return false;
 			continue;
+		}
 		if (caps.wanted())
 			publish_captures(_state, text, caps, _state.opts().on(zsh_opt::opt::ksharrays) ? 0 : 1);
 		return true;

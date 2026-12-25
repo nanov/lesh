@@ -880,6 +880,11 @@ public:
 	// `zle -F` (#486): the handlers of the descriptors the turn's poll found
 	// readable, from `first` in the poll set, each run as a bound function is.
 	void run_descriptor_handlers(int first, int count);
+	// `sched` (#347): whether a command of its list may run now - at the prompt,
+	// and not in the middle of a key sequence or a paste - and the run of one
+	// whose time has come.
+	[[nodiscard]] bool may_run_scheduled() const noexcept;
+	void run_scheduled();
 
 	// THE NESTED PICK (#251): a COMMAND asking for the editor's picker. `zi` is
 	// the one caller - a builtin that, like zoxide's `zi` running fzf, takes the

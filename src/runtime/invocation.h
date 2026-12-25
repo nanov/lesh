@@ -92,7 +92,7 @@ struct invocation {
 	bool help = false;                  // --help
 	bool login = false;                 // -l, --login
 	bool no_profile = false;            // --noprofile
-	bool no_rc = false;                 // --norc
+	bool no_rc = false;                 // --norc, and zsh's -f
 	const char* rc_file = nullptr;      // --rcfile FILE, --init-file FILE
 	// Non-null when the invocation cannot be honoured. The caller reports it and
 	// exits; a shell that cannot parse its own command line must not guess.

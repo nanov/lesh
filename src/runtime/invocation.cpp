@@ -289,8 +289,61 @@ invocation parse_invocation(int argc, char** argv) {
 		inv.login = argc > 0 && argv[0][0] == '-';
 		i = parse_bash_options(i, argc, argv, inv, scan.command_string);
 	}
+	const emulation preset = inv.emulate ? *inv.emulate : started_as(argc > 0 ? argv[0] : nullptr);
+	const bool zsh = preset == emulation::zsh || preset == emulation::lesh;
+	const auto zsh_option = [&](std::string_view name, bool on) {
+		if (name == "rcs")
+			inv.no_rc = !on;
+		inv.zsh_options.emplace_back(static_cast<uint16_t>(zsh_opt::row(name)), on);
+	};
+	if (zsh && argc > 0 && argv[0] != nullptr && argv[0][0] == '-')
+		zsh_option("login", true);
 	// Under every other preset, the table.
 	for (; !bash;) {
+		// A word with a letter only zsh has, `-lc` or `-df`.
+		if (zsh && zsh_opt::has_zsh_letter(cur[1])) {
+			const char* const word = cur[1];
+			const bool on = word[0] == '-';
+			size_t taken = 1;
+			for (const char* c = word + 1; *c != '\0'; ++c) {
+				bool enable = on;
+				if (*c == 'o') {
+					const char* const name = c[1] != '\0' ? c + 1 : cur[2];
+					const int row = name == nullptr ? -1 : option_row_named(name, enable);
+					if (row < 0) {
+						inv.error = name == nullptr ? "-o requires an option name" : "invalid option name";
+						inv.error_operand = name;
+						return inv;
+					}
+					zsh_option(zsh_opt::at(static_cast<size_t>(row)).name, enable);
+					taken = c[1] != '\0' ? 1 : 2;
+					break;
+				}
+				if (const std::string_view name = zsh_opt::option_of_letter(*c, enable); !name.empty()) {
+					zsh_option(name, enable);
+				} else if (*c == 'c' && on) {
+					scan.command_string = probe.command_string = true;
+				} else if (*c == 'i') {
+					scan.interactive = probe.interactive = on;
+				} else if (*c == 's') {
+					scan.read_stdin = probe.read_stdin = on;
+				} else {
+					bool known = false;
+					for (const auto& row : table)
+						if (row.letter == *c) {
+							scan.*row.field = probe.*row.field = on;
+							known = true;
+						}
+					if (!known) {
+						inv.error = "invalid option";
+						inv.error_operand = word;
+						return inv;
+					}
+				}
+			}
+			cur += taken;
+			continue;
+		}
 		const option_word step = next_option_word(kInvocation, cur, scan);
 		(void)next_option_word(kInvocation, cur, probe);
 		if (step.err && cur[1] != nullptr && std::string_view{cur[1]} == "--emulate") {
@@ -333,7 +386,7 @@ invocation parse_invocation(int argc, char** argv) {
 				(void)shell_state::apply_option_name(probe, scan.name, enable);
 			} else if (row = option_row_named(scan.name, row_enable); row >= 0) {
 				// zsh's names (#319 item 8): `lesh -o shwordsplit +o nomatch`.
-				inv.zsh_options.emplace_back(static_cast<uint16_t>(row), row_enable);
+				zsh_option(zsh_opt::at(static_cast<size_t>(row)).name, row_enable);
 			} else {
 				inv.error = "invalid option name";
 				inv.error_operand = scan.name.data();

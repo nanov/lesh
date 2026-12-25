@@ -69,11 +69,21 @@ template <std::size_t N>
 	return resolve(held, kKeys, LC_COLLATE_MASK | LC_CTYPE_MASK);
 }
 
-::locale_t whole_locale() noexcept {
-	static constexpr const char* kAll[] = {"LC_ALL",      "LC_COLLATE", "LC_CTYPE", "LC_MESSAGES",
-	                                       "LC_MONETARY", "LC_NUMERIC", "LC_TIME",  "LANG"};
-	static cache<sizeof kAll / sizeof kAll[0]> held;
-	return resolve(held, kAll, LC_ALL_MASK);
+::locale_t category(int mask, std::string_view name) noexcept {
+	static ::locale_t resolved = nullptr;
+	static int held_mask = 0;
+	static lesh::tl::small_string held_name;
+	if (held_mask == mask && held_name == name)
+		return resolved;
+	if (resolved != nullptr)
+		::freelocale(resolved);
+	held_mask = mask;
+	held_name.assign(name);
+	resolved = name.empty() ? nullptr
+	                        : ::newlocale(mask, held_name.c_str(), static_cast<::locale_t>(nullptr));
+	if (resolved == nullptr)
+		resolved = ::newlocale(LC_ALL_MASK, "C", static_cast<::locale_t>(nullptr));
+	return resolved;
 }
 
 ::locale_t named(std::string_view name) noexcept {

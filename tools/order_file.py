@@ -58,6 +58,34 @@ lesh.opt.autosuggest = true
 """
 KEYS = b"true\recho hi\x7f\x7fx\rexit\r"
 
+# Tables of pointers that every start reads (#347). A page of them is copied and
+# fixed up when it is first read, which costs more than a page of code, so they
+# go side by side too.
+DATA = """
+__ZN4lesh7runtime7zsh_opt6kTableE
+__ZN4lesh7runtime13kBuiltinTableE
+__ZN4lesh7runtime12_GLOBAL__N_19kBuiltinsE
+__ZTVN4lesh7runtime21tree_walking_executorE
+__ZN4lesh7runtime12_GLOBAL__N_111kInvocationE
+__ZTVN4lesh7runtime11shell_stateE
+__ZN4lesh8leshnici12_GLOBAL__N_118kExtensionBuiltinsE
+__ZTVN4lesh7runtime21tree_walking_executor14runner_adapterE
+__ZN12_GLOBAL__N_111kFreshShellE
+__ZTVN4lesh7runtime12_GLOBAL__N_121noop_cooperation_implE
+__ZN4lesh7runtime12_GLOBAL__N_111kZshVersionE
+__ZN4lesh7runtime12_GLOBAL__N_113kComputedRowsE
+__ZN4lesh7runtime12_GLOBAL__N_110kHookNamesE
+__ZN4lesh7runtime12_GLOBAL__N_19kSubjectsE
+__ZN4lesh7runtime12_GLOBAL__N_19kSetNamesE
+__ZN4lesh7runtime12_GLOBAL__N_19kSubjectsE
+__ZN4lesh7runtime12_GLOBAL__N_110kFunctionsE
+___const._ZN4lesh7runtime7zsh_opt15emulation_namedENSt3__117basic_string_viewIcNS2_11char_traitsIcEEEE.kExact
+__ZN4lesh7runtime12_GLOBAL__N_17kArraysE
+__ZN4lesh7runtime12_GLOBAL__N_17kHashesE
+__ZN4lesh7runtime11write_hooks12_GLOBAL__N_112kSpecialTiesE
+__ZN4lesh7runtime12_GLOBAL__N_112kOptionTableE
+""".split()
+
 LLDB = r'''
 import lldb
 
@@ -124,8 +152,8 @@ def main():
 	if len(order) < 100:
 		print(f"order_file: only {len(order)} functions seen; is {BINARY} stripped?")
 		return 1
-	ORDER.write_text("# Written by tools/order_file.py (#435).\n" + "\n".join(order) + "\n")
-	print(f"{ORDER}: {len(order)} functions")
+	ORDER.write_text("# Written by tools/order_file.py (#435).\n" + "\n".join([*order, *DATA]) + "\n")
+	print(f"{ORDER}: {len(order)} functions, {len(DATA)} tables")
 	return 0
 
 

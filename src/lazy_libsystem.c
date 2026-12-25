@@ -39,12 +39,12 @@
 	X(_Unwind_SetIP) X(abort) X(access) X(acl_free) X(acl_get_entry) X(acl_get_link_np) \
 	X(acl_to_text) X(acos) X(arc4random_buf) X(asin) X(atan) X(atan2) X(atexit) X(bzero) \
 	X(calloc) X(chdir) X(clearerr) X(clock_gettime) X(close) X(closedir) X(confstr) X(connect) \
-	X(cos) X(cosh) X(dirfd) X(dup2) X(endgrent) X(endpwent) X(endservent) X(execve) X(exit) X(exp) X(fchmod) X(fchown) X(fclose) \
+	X(cos) X(cosh) X(dirfd) X(dlopen) X(dup2) X(endgrent) X(endpwent) X(endservent) X(execve) X(exit) X(exp) X(fchmod) X(fchown) X(fclose) \
 	X(fcntl) X(feof) X(ferror) X(fflush) X(fgets) X(fileno) X(flock) X(fmod) X(fnmatch) X(fopen) X(fork) \
 	X(fprintf) X(fpurge) X(fputc) X(fputs) X(fread) X(free) X(freelocale) X(frexp) X(fstat) \
 	X(fstatfs) X(fsync) X(ftruncate) X(fwrite) X(getcwd) X(getattrlistbulk) X(getegid) X(getentropy) X(getenv) X(getfsstat) \
 	X(geteuid) X(getgid) X(getgrent) X(getgrgid) X(getgrnam) X(getgroups) X(gethostname) X(getpgid) X(getpgrp) X(getpid) X(getppid) X(getpwent) X(getpwnam) \
-	X(getpwuid) X(getrlimit) X(getrusage) X(getservent) X(getuid) X(getxattr) X(ioctl) X(isatty) X(kevent64) \
+	X(getpwuid) X(getrlimit) X(getrusage) X(getservent) X(getuid) X(getxattr) X(grantpt) X(ioctl) X(isatty) X(kevent64) \
 	X(kill) X(kqueue) X(ldexp) X(listxattr) X(localtime_r) X(log) X(log10) X(log2) X(lseek) \
 	X(lstat) X(malloc) X(mbstowcs_l) X(memchr) X(memcmp) X(memcpy) X(memmove) X(memset) \
 	X(memset_pattern16) X(mkdir) X(mkstemp) X(mktime) X(mmap) X(modf) X(mprotect) X(munmap) X(newlocale) X(nl_langinfo_l) \
@@ -52,13 +52,13 @@
 	X(posix_spawn_file_actions_adddup2) X(posix_spawn_file_actions_destroy) \
 	X(posix_spawn_file_actions_init) X(posix_spawnattr_destroy) X(posix_spawnattr_init) \
 	X(posix_spawnattr_setflags) X(posix_spawnattr_setpgroup) X(posix_spawnattr_setsigdefault) \
-	X(posix_spawnattr_setsigmask) X(pow) X(pread) X(printf) X(pthread_atfork) \
-	X(pthread_sigmask) X(pthread_threadid_np) X(putchar) X(puts) X(raise) X(read) X(readdir) \
+	X(posix_spawnattr_setsigmask) X(posix_openpt) X(pow) X(pread) X(printf) X(pthread_atfork) \
+	X(pthread_sigmask) X(pthread_threadid_np) X(ptsname) X(putchar) X(puts) X(raise) X(read) X(readdir) \
 	X(readlink) X(realloc) X(realpath$DARWIN_EXTSN) X(regcomp) X(regwcomp) X(regerror) X(regexec) X(regfree) \
-	X(rename) X(select) X(setenv) X(setgrent) X(setpgid) X(setpwent) X(setrlimit) X(setservent) X(setvbuf) X(sigaction) X(signal) X(sigprocmask) X(sin) X(sinh) \
+	X(rename) X(select) X(setenv) X(setgrent) X(setpgid) X(setpwent) X(setrlimit) X(setservent) X(setsid) X(setvbuf) X(sigaction) X(signal) X(sigprocmask) X(sin) X(sinh) \
 	X(snprintf) X(socket) X(sscanf) X(stat) X(statfs) X(strchr) X(strcmp) X(strcoll_l) X(strcpy) \
 	X(strcspn) X(strerror) X(strftime) X(strlen) X(strncmp) X(strncpy) X(strpbrk) X(strptime) X(strrchr) X(strsignal) X(strspn) \
-	X(strtod) X(strtoull) X(sysconf) X(tan) X(tanh) X(tcgetattr) X(tcgetpgrp) X(tcsetattr) \
+	X(strtod) X(strtoull) X(sysconf) X(tan) X(tanh) X(tcgetattr) X(tcgetpgrp) X(tcsetattr) X(unlockpt) \
 	X(tcsetpgrp) X(time) X(ttyname) X(tzset) X(umask) X(uname) X(unlink) X(unsetenv) X(uselocale) X(vfprintf) X(vsnprintf) \
 	X(waitid) X(waitpid) X(wcscoll_l) X(wmemchr) X(write) X(writev) \
 	X(acosh) X(asinh) X(atanh) X(cbrt) X(erf) X(erfc) X(expm1) X(hypot) X(gmtime_r) X(ilogb) X(j0) X(j1) \

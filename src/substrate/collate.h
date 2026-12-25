@@ -85,9 +85,10 @@ namespace lesh::collate {
 // macOS and Linux - hence no `#ifdef` anywhere in this header or its source.
 [[nodiscard]] ::locale_t locale() noexcept;
 
-// Every category as the environment names it, for zsh's $langinfo; null where
-// the system lacks one of them. Kept the same way, keyed by all the variables.
-[[nodiscard]] ::locale_t whole_locale() noexcept;
+// One category (`LC_TIME_MASK`) of the locale called `name`, for zsh's
+// $langinfo: C for no name and for one the system does not have. Kept until
+// another is asked for.
+[[nodiscard]] ::locale_t category(int mask, std::string_view name) noexcept;
 
 // The locale called `name`, held until another is asked for: what the shell's
 // own sorts use (#486), `${(o)...}` and `print -o`, whose name comes from the
@@ -98,9 +99,10 @@ namespace lesh::collate {
 // The name `named` wants, by POSIX's order. `lookup(name, value)` is false for a
 // variable that is not set.
 template <class Lookup>
-[[nodiscard]] std::string_view sorting_name(Lookup&& lookup) {
+[[nodiscard]] std::string_view sorting_name(Lookup&& lookup,
+                                            std::string_view category = "LC_COLLATE") {
 	std::string_view value;
-	for (const std::string_view name : {"LC_ALL", "LC_COLLATE", "LANG"})
+	for (const std::string_view name : {std::string_view{"LC_ALL"}, category, std::string_view{"LANG"}})
 		if (lookup(name, value) && !value.empty())
 			return value;
 	return {};

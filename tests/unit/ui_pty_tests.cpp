@@ -4209,11 +4209,11 @@ TEST_P(UiPtyJobs, MonitorIsOnAtAPromptAndTurnsOffWhereItMay) {
 		return shell->wait_for("row-" + std::string{name} + (on ? ":m:monitoron:0-" : ":no:monitoroff:1-"));
 	};
 	ASSERT_TRUE(run(say)) << seen();
-	ASSERT_TRUE(run("say a; set +m; say b; set +o monitor; say c; (echo sub-$-+)")) << seen();
+	ASSERT_TRUE(run("say a; set +m; say b; set +o monitor; say c; (case $- in *m*) echo sub-\"m\";; *i*) echo sub-\"i\";; esac)")) << seen();
 	// The editor's job control is not a line's to end (ADR-0015). A subshell has
 	// none, and zsh says so.
 	EXPECT_TRUE(row("a", true) && row("b", true) && row("c", true)) << seen();
-	EXPECT_TRUE(shell->wait_for("sub-bi+")) << seen();
+	EXPECT_TRUE(shell->wait_for("sub-i")) << seen();
 	for (const char* preset : {"bash", "sh"}) {
 		SCOPED_TRACE(preset);
 		start(preset);
@@ -5059,7 +5059,7 @@ TEST(UiPtyExecution, InitLuaSetsAVariableAndAnOptionAndTheShellSeesBothInBothMod
 			ASSERT_TRUE(shell.alive()) << mode_name(execution);
 			ASSERT_TRUE(shell.wait_for(kPrompt))
 				<< mode_name(execution) << " start " << start << ": saw: " << shell.seen();
-			shell.type("echo \"got=$FROM_LUA\"; case $- in *f*) echo noglob-on-$((1 + 1));; esac\r");
+			shell.type("echo \"got=$FROM_LUA\"; case $- in *F*) echo noglob-on-$((1 + 1));; esac\r");
 			EXPECT_TRUE(shell.wait_for("got=lua-2"))
 				<< mode_name(execution) << ": saw: " << shell.seen();
 			EXPECT_TRUE(shell.wait_for("noglob-on-2"))
@@ -5142,7 +5142,7 @@ TEST(UiPtyExecution, InitLuaTableFormsAndAnUnknownOptionWarningInBothModes) {
 				"lesh: init.lua:2: unknown option 'noclober' (did you mean 'noclobber'?)", 1,
 				std::chrono::milliseconds{0}))
 				<< mode_name(execution) << ": saw: " << shell.seen();
-			shell.type("hi; echo \"[$FROM_TABLE/$plain_var]\"; case $- in *f*) echo glob-$((1 + 1))-off;; esac\r");
+			shell.type("hi; echo \"[$FROM_TABLE/$plain_var]\"; case $- in *F*) echo glob-$((1 + 1))-off;; esac\r");
 			EXPECT_TRUE(shell.wait_for("alias-says-hi"))
 				<< mode_name(execution) << " start " << start << ": saw: " << shell.seen();
 			EXPECT_TRUE(shell.wait_for("[env-ok/var-ok]"))
@@ -8960,6 +8960,31 @@ TEST(UiPtyExecution, ZleDashFRunsItsHandlerWhileALineIsTypedInBothModes) {
 	}
 }
 
+// #347: `sched` runs its command while a line is being typed; the line stays, and
+// what is due while a command runs comes after it.
+TEST(UiPtyExecution, SchedRunsItsCommandAtThePromptInBothModes) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for("lesh-test>")) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("later() { print due-$1-$#; W=$1 }; sched +1 'later one; false'; sched +1 false\r");
+		shell.type("echo ty");
+		ASSERT_TRUE(shell.wait_for("due-one-1")) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("ped-$W-$((1 + 1))-$?\r");
+		EXPECT_TRUE(shell.wait_for("typed-one-2-0")) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("sched +1 'print mark$(( 40 + 2 ))'; sleep 2; echo slept-$#zsh_scheduled_events-$((3 + 3))\r");
+		ASSERT_TRUE(shell.wait_for("slept-1-6")) << mode_name(execution) << ": saw: " << shell.seen();
+		EXPECT_TRUE(shell.wait_for("mark42")) << mode_name(execution) << ": saw: " << shell.seen();
+		EXPECT_GT(shell.seen().find("mark42"), shell.seen().find("slept-1-6")) << mode_name(execution);
+		shell.type("echo left-$#zsh_scheduled_events-$((3 + 4)); sched +0 exit 7\r");
+		EXPECT_TRUE(shell.wait_for("left-0-7")) << mode_name(execution) << ": saw: " << shell.seen();
+		const std::optional<int> status = shell.reap();
+		ASSERT_TRUE(status.has_value()) << mode_name(execution);
+		EXPECT_TRUE(WIFEXITED(*status) && WEXITSTATUS(*status) == 7) << mode_name(execution);
+	}
+}
+
 // #488. What the hooks of the line write into $HOME/log, once `last` is in it.
 // The terminal is read meanwhile: a shell that changes its modes waits for that.
 std::string log_until(shell_on_a_pty& shell, const scratch_home& home, std::string_view last,
@@ -9341,6 +9366,10 @@ TEST(UiPtyExecution, ATrapRunsWhileThePromptWaitsAndHasTheTerminalInBothModes) {
 		::usleep(200'000);
 		shell.type("d\x14");
 		EXPECT_TRUE(in_order(log_until(shell, home, "line <d>"), {"winch\n", "line <d>\n"})) << mode_name(execution);
+		// `sched` is the same.
+		shell.type("\x15sched +2 'tty sched'\r");
+		shell.type("gh");
+		EXPECT_TRUE(in_order(log_until(shell, home, "\nsched tty"), {"hook <gh>\n", "sched tty\n"})) << mode_name(execution);
 		// A CHLD trap at the end of a job, and its own programs do not start it again.
 		shell.type("\x15/bin/sleep 0.5 &\r");
 		::usleep(100'000);

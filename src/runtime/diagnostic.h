@@ -169,9 +169,12 @@ inline void write_zsh_prefix(std::FILE* out, std::string_view cmd) {
 		std::fprintf(out, "%.*s:", static_cast<int>(name.size()), name.data());
 	if (!cmd.empty())
 		std::fprintf(out, "%.*s:", static_cast<int>(cmd.size()), cmd.data());
-	const uint32_t line = state->where().line;
-	if (positioned && line > frame.line_base)
-		std::fprintf(out, "%u: ", line - frame.line_base);
+	// In a trap, and in an `eval` without evallineno, the line it came from.
+	const uint32_t at = state->where().line;
+	const uint32_t line = state->lineno_is_pinned() ? state->lineno()
+	                      : at > frame.line_base    ? at - frame.line_base : 0;
+	if (positioned && line != 0)
+		std::fprintf(out, "%u: ", line);
 	else
 		std::fputc(' ', out);
 }

@@ -46,6 +46,12 @@ zmodload zsh/zselect; zselect -t 1; print $? ${+reply}; zselect -t 5 -r 0 -w 1; 
 --- $langinfo
 zmodload zsh/langinfo; print ${#langinfo} ${(t)langinfo} $langinfo[MON_1] $langinfo[DAY_7] $langinfo[RADIXCHAR] $langinfo[CODESET] ${+langinfo[nope]}; zmodload -u zsh/langinfo; print ${+langinfo}
 
+--- $langinfo follows the shell's own variables
+zmodload zsh/langinfo; p() { print -r -- "$1 $langinfo[DAY_1] $langinfo[CODESET] $langinfo[RADIXCHAR] ${(V)langinfo[CRNCYSTR]} $langinfo[THOUSEP]" }
+LANG=en_US.UTF-8; p en; LC_ALL=de_DE.UTF-8; p de; unset LC_ALL; p unset; LC_TIME=fr_FR.UTF-8; p time; LANG=it_IT.UTF-8; p lang; LC_TIME=; p empty
+LC_ALL=C; p C; LC_ALL=; f() { local LC_ALL=de_DE.UTF-8; p local }; f; p after; LC_ALL=fr_FR.UTF-8 p prefix; p after
+LANG=de_DE.ISO8859-1; LC_NUMERIC=en_US.UTF-8; p mix; ( LC_ALL=es_ES.UTF-8; p sub ); x=$(LC_ALL=es_ES.UTF-8; p sub); print -r -- $x; p end; for k in DAY_2 CODESET DAY_3; print $langinfo[$k]
+
 --- $terminfo
 TERM=xterm; print ${#terminfo} ${(t)terminfo} ${+terminfo[nope]} $terminfo[am] $terminfo[hs] $terminfo[colors] ${(qqqq)terminfo[khome]} ${(qqqq)terminfo[kcuu1]} ${(qqqq)terminfo[kUP5]} ${(qqqq)terminfo[flash]}; (terminfo[x]=1; print no)
 

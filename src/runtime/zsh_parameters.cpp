@@ -42,6 +42,7 @@ constexpr struct { std::string_view name; zsh_array what; } kArrays[] = {
 	{"funcsourcetrace", zsh_array::funcsourcetrace},
 	{"zsh_eval_context", zsh_array::eval_context},
 	{"epochtime", zsh_array::epochtime}, {"errnos", zsh_array::errnos},
+	{"zsh_scheduled_events", zsh_array::scheduled},
 	{"historywords", zsh_array::history_words}, {"reswords", zsh_array::reserved_words},
 	{"dis_reswords", zsh_array::dis_reserved_words},
 };
@@ -136,6 +137,11 @@ array_view shell_state::zsh_array_view(zsh_array which) const {
 			add(tl::decimal{now.tv_nsec});
 			break;
 		}
+		case zsh_array::scheduled:
+			each_scheduled([](void* to, std::string_view entry) {
+				(*static_cast<decltype(add)*>(to))(entry);
+			}, const_cast<void*>(static_cast<const void*>(&add)));
+			break;
 		case zsh_array::errnos:
 			each_errno_name([&](std::string_view name) {
 				add(name);
@@ -254,6 +260,20 @@ constexpr struct { std::string_view name; ::nl_item item; } kLanguageItems[] = {
 	{"ERA_D_FMT", ERA_D_FMT}, {"ERA_D_T_FMT", ERA_D_T_FMT}, {"ERA_T_FMT", ERA_T_FMT},
 	{"ALT_DIGITS", ALT_DIGITS},
 };
+
+struct language_category { int mask; std::string_view variable; };
+
+[[nodiscard]] language_category category_of(::nl_item item) noexcept {
+	switch (item) {
+		case CODESET: return {LC_CTYPE_MASK, "LC_CTYPE"};
+		case RADIXCHAR:
+		case THOUSEP: return {LC_NUMERIC_MASK, "LC_NUMERIC"};
+		case YESEXPR:
+		case NOEXPR: return {LC_MESSAGES_MASK, "LC_MESSAGES"};
+		case CRNCYSTR: return {LC_MONETARY_MASK, "LC_MONETARY"};
+		default: return {LC_TIME_MASK, "LC_TIME"};
+	}
+}
 
 // `$jobstates`, `$jobtexts` and `$jobdirs` (#275), keyed by job number.
 [[nodiscard]] std::string_view job_value(const shell_state::job_row& row, zsh_hash which) noexcept {
@@ -424,14 +444,13 @@ bool shell_state::lookup_table_key(zsh_hash which, std::string_view key,
 		case zsh_hash::langinfo:
 			for (const auto& row : kLanguageItems)
 				if (row.name == key) {
-					// Kept: a prompt that asks $langinfo[CODESET] asks each time (#417).
-					if (const ::locale_t of = collate::whole_locale(); of != nullptr) {
-						_table_value.assign(::nl_langinfo_l(row.item, of));
-					} else {
-						const ::locale_t c = ::newlocale(LC_ALL_MASK, "C", nullptr);
-						_table_value.assign(::nl_langinfo_l(row.item, c));
-						::freelocale(c);
-					}
+					// The shell's own variables, as zsh's setlocale follows them.
+					// Kept: a prompt asks $langinfo[CODESET] each time (#417).
+					const language_category of = category_of(row.item);
+					const ::locale_t locale = collate::category(of.mask, collate::sorting_name(
+						[this](std::string_view name, std::string_view& value) { return lookup(name, value); },
+						of.variable));
+					_table_value.assign(::nl_langinfo_l(row.item, locale));
 					out = _table_value.view();
 					return true;
 				}

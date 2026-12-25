@@ -1872,7 +1872,9 @@ private:
 			advance_as(lex_mode::conditional);
 			if (!at_cond_word())
 				return cond_expected(first);
-			advance_as(lex_mode::conditional);
+			_scratch.push(word_node(left, node_kind::word, word_role::cond_operand));
+			_scratch.push(word_node(advance_as(lex_mode::conditional), node_kind::word,
+			                        word_role::cond_operand));
 			return cond_node(node_kind::cond_unary, op, cond_op::unknown, mark);
 		}
 		_scratch.push(word_node(left, node_kind::word, word_role::cond_operand));

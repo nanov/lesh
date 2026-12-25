@@ -1200,10 +1200,13 @@ public:
 	};
 	[[nodiscard]] lineno_pin lineno_pin_now() const noexcept { return _lineno_pin; }
 	void set_lineno_pin(lineno_pin pin) noexcept { _lineno_pin = pin; }
+	[[nodiscard]] bool lineno_is_pinned() const noexcept {
+		return _lineno_pin.line != 0 && _lineno_pin.level == scope_level();
+	}
 	void pin_lineno() noexcept { _lineno_pin = {lineno() + 1, scope_level()}; }
 	// The line `$LINENO` says: zsh counts a function's from its definition.
 	[[nodiscard]] uint32_t lineno() const noexcept {
-		if (_lineno_pin.line != 0 && _lineno_pin.level == scope_level())
+		if (lineno_is_pinned())
 			return _lineno_pin.line - 1;
 		const uint32_t line = where().line;
 		return like_zsh() ? naming_frame().relative(line) : line;
@@ -1392,7 +1395,7 @@ public:
 		argv, dirstack, funcstack, functrace, funcfiletrace, funcsourcetrace, eval_context,
 		history_words, reserved_words, dis_reserved_words,
 		// from here on, only with their module loaded
-		epochtime, errnos, none
+		scheduled, epochtime, errnos, none
 	};
 	[[nodiscard]] zsh_array zsh_array_named(std::string_view name) const {
 		return kZshArrayNames.may_have(name) && has_no_value(name) ? find_zsh_array(name)
@@ -1857,10 +1860,15 @@ public:
 		options opts;
 		std::array<uint64_t, kRecordedOptionWords> recorded{};
 		emulation_mode mode;
+		uint16_t patterns_off = 0;
 	};
 	[[nodiscard]] option_state option_state_now() const noexcept {
-		return {_options, _recorded_options, _emulation};
+		return {_options, _recorded_options, _emulation, zsh_opt::patterns_off};
 	}
+	// zsh's `disable -p`: the pattern characters that are off from now on.
+	void set_patterns_off(uint16_t off) noexcept;
+	void note_zsh_glob() noexcept;
+	[[nodiscard]] bool option_flipped(size_t row) const override { return recorded_option_flipped(row); }
 	void restore_option_state(const option_state& saved) noexcept {
 		note_option_write();
 		put_option_state(saved);
@@ -1974,7 +1982,20 @@ public:
 	// one then. A function whose body does has function_reads_pid.
 	[[nodiscard]] bool names_own_pid(std::string_view code) const noexcept {
 		return (_emulation.shell == emulation::bash || _pid_in_table) &&
-		       code.find(_pid_in_table ? "sysparams" : "BASHPID") != std::string_view::npos;
+		       (_pid_by_other_name ||
+		        code.find(_pid_in_table ? "sysparams" : "BASHPID") != std::string_view::npos);
+	}
+	// A name the code does not show, `${!v}` or `${(P)v}`: the layer is left where
+	// the name turns up. True in the parent, which gives the word up.
+	[[nodiscard]] bool leaves_to_read(std::string_view text) const override {
+		return (_emulation.shell == emulation::bash || _pid_in_table) && leaves_for_pid(text);
+	}
+	[[gnu::cold, gnu::noinline]] bool leaves_for_pid(std::string_view text) const;
+	// An alias or a nameref holds the name: from here on no body is trusted.
+	void note_pid_name(std::string_view text) noexcept {
+		if (text.size() >= 7 && (text.find("BASHPID") != std::string_view::npos ||
+		                         text.find("sysparams") != std::string_view::npos)) [[unlikely]]
+			_pid_by_other_name = true;
 	}
 	[[nodiscard]] bool needs_own_process(std::string_view code) const noexcept {
 		return _privates != 0 || names_own_pid(code);
@@ -2349,8 +2370,8 @@ public:
 	// echo $?' INT` prints 2 - and it regressed the moment the entry status was
 	// added without this, because the child inherited a value that stopped applying
 	// to it. Two facts about one event, so they live in one call.
-	void enter_subshell() {
-		_signals.reset_for_subshell();
+	void enter_subshell(bool pipeline_stage = false) {
+		_signals.reset_for_subshell(pipeline_stage);
 		_trap_entry_status.reset();
 		++_subshell_forks;
 		note_context_change();
@@ -3330,6 +3351,7 @@ private:
 		names.add("dirstack");
 		for (const std::string_view name :
 		     {"funcstack", "functrace", "funcfiletrace", "funcsourcetrace", "zsh_eval_context", "epochtime", "errnos",
+		      "zsh_scheduled_events",
 		      "historywords", "reswords", "dis_reswords"})
 			names.add(name);
 		return names;
@@ -3718,6 +3740,7 @@ private:
 	// Backing store for option_flags(). Rebuilt on demand and mutable because
 	// parameter_source::option_flags() is const, for the same reason
 	// environment_block() owns its strings: the returned view must outlive the call.
+	[[nodiscard]] std::string_view zsh_flags() const;
 	mutable lesh::tl::string _option_flags;
 
 	// THE ENVIRONMENT CACHE (#288). `_env_bytes` holds every `name=value\0`
@@ -4060,6 +4083,16 @@ private:
 	lesh::tl::string _working_directory;
 	lesh::tl::vector<std::string_view> _nul_words;  // see argument()
 	lesh::tl::vector<lesh::tl::string> _set_aside;  // push_buffer's, in a script
+	bool _pid_by_other_name = false;                // see note_pid_name
+	// zsh's `$-` and the options it was made from; `shell` is 0 before the first.
+	struct zsh_flags_kept {
+		options opts;
+		std::array<uint64_t, kRecordedOptionWords> recorded;
+		char text[80];
+		uint8_t size;
+		uint8_t shell;
+	};
+	mutable zsh_flags_kept _zsh_flags{};
 };
 
 } // namespace lesh::runtime

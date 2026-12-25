@@ -846,6 +846,14 @@ private:
 					return;
 				}
 				const uint32_t operand = at(child(self, 0)).first_token;
+				if (operand < self.first_token) {  // a module's `a -regex-match b`
+					word(operand);
+					_out.push_back(' ');
+					word(self.first_token);
+					_out.push_back(' ');
+					word(at(child(self, 1)).first_token);
+					return;
+				}
 				if (operand == self.first_token)
 					_out.append("-n");
 				else

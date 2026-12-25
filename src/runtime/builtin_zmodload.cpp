@@ -232,13 +232,13 @@ struct wanted_feature {
 	[[nodiscard]] bool is(const module_feature& f, bool pattern) const noexcept {
 		if (pattern) {
 			char full[64];
-			const std::size_t n = std::min(f.name.size(), sizeof full - 2);
+			const std::size_t n = std::min(std::string_view{f.name}.size(), sizeof full - 2);
 			full[0] = f.kind;
 			full[1] = ':';
-			std::copy_n(f.name.data(), n, full + 2);
+			std::copy_n(f.name, n, full + 2);
 			return pattern_match(text, {full, n + 2});
 		}
-		return text.size() == f.name.size() + 2 && text[0] == f.kind && text[1] == ':' &&
+		return text.size() == std::string_view{f.name}.size() + 2 && text[0] == f.kind && text[1] == ':' &&
 		       text.substr(2) == f.name;
 	}
 };
@@ -292,7 +292,9 @@ private:
 	[[nodiscard]] module_state& change() { return _state.writable_zsh_tables().modules; }
 
 	std::size_t find(std::string_view name) const {
-		const std::size_t m = find_zsh_module(name);
+		std::size_t m = find_zsh_module(name);
+		if (name == "zsh/pcre" && !has_pcre())
+			m = kNoZshModule;
 		if (m == kNoZshModule && !_o.silent)
 			report_zsh({}, "failed to load module `%.*s': lesh does not have it", LESH_VIEW(name));
 		return m;
@@ -332,10 +334,10 @@ private:
 			if (feature.kind != 'p' || (on & bit) == 0 || (now().live(m) & bit) != 0 ||
 			    !taken(feature.name))
 				continue;
-			report_zsh({}, "Can't add module parameter `%.*s': %s", LESH_VIEW(feature.name),
+			report_zsh({}, "Can't add module parameter `%.*s': %s", LESH_VIEW(std::string_view{feature.name}),
 			           _state.binding_level(feature.name) != 0 ? "local parameter exists"
 			                                                   : "parameter already exists");
-			report_zsh(module.name, "error when adding parameter `%.*s'", LESH_VIEW(feature.name));
+			report_zsh(module.name, "error when adding parameter `%.*s'", LESH_VIEW(std::string_view{feature.name}));
 			on &= ~bit;
 			status = 2;
 		}

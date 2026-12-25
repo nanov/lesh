@@ -47,6 +47,19 @@ f() { local FUNCNAME; echo $? $FUNCNAME; }; f 2>/dev/null; f() { local FUNCNAME=
 for p in "$(echo $BASHPID)" "$(f)" "$(eval 'echo $BASHPID')"; do [ "$p" != $$ ] && echo other; done
 (f; echo $BASHPID) | uniq | grep -c .; ([ $BASHPID != $$ ] && echo other); echo $BASHPID | { read p; [ "$p" != $$ ] && echo other; }; BASHPID=3; [ $BASHPID = $$ ]; echo $?
 
+--- scopes: $BASHPID under another name
+r() { [[ $1 == $$ ]] && echo "$2 same" || echo "$2 other"; }; v=BASHPID
+x=$(echo ${!v}); r $x indirect; x=$(echo $(echo ${!v})); r $x nested; x=$(echo $((v))); r $x arithmetic
+x=$(echo one; echo ${!v}$(echo effect >>log)); r ${x#*$'\n'} effects; cat log; x=$(echo "${!v:-q}" ${!v%x} "${!v:0:9}"); set -- $x; r $1 operators; [[ $1 == $2 && $2 == $3 ]] && echo equal
+(r ${!v} subshell); r ${!v} top; r $((v)) top; declare -n ref=BASHPID; x=$(echo $ref); r $x reference; f() { echo $ref; }; x=$(f); r $x function
+
+--- scopes: $BASHPID in an alias
+r() { [[ $1 == $$ ]] && echo "$2 same" || echo "$2 other"; }; shopt -s expand_aliases
+alias p='echo $BASHPID'
+x=$(p); r $x alias; x=$(echo a
+p); r ${x#a?} line; g() { p; }
+x=$(g); r $x function; r $(eval p) eval
+
 --- scopes: local - gives the set options back, and shopt's not
 f() { local -; set -fu; shopt -s nullglob; echo $-; g; echo $-; }; g() { local - x=1; set +f; echo "$- $x"; }
 echo $-; f; echo $-; shopt nullglob; h() { set -f; local -; set +f; }; h; echo $-

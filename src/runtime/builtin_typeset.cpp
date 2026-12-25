@@ -319,14 +319,16 @@ char** parse_options(const shell_state& state, std::string_view who, char** argv
 					(minus ? o.show_off : o.show) &= static_cast<uint8_t>(~bit);
 					break;
 				}
-				case 'P':
-					if (who != "local" || !state.module_loaded(find_zsh_module("zsh/param/private"))) {
+				case 'P': {
+					static constexpr std::size_t private_module = find_zsh_module("zsh/param/private");
+					if (who != "local" || !state.module_loaded(private_module)) {
 						complain(state, who, "bad option: %c%c", minus ? '-' : '+', *letter);
 						status = 1;
 						return nullptr;
 					}
 					o.is_private = minus;
 					break;
+				}
 				case 'n':
 					if (state.current_emulation().shell == emulation::bash) {
 						o.reference = minus;
@@ -2156,6 +2158,44 @@ option_change apply_zsh_option(shell_state& state, std::string_view word, bool e
 
 } // namespace
 
+size_t apply_letter_word(shell_state& state, std::string_view who, char** words, bool on) {
+	const char* const word = *words;
+	for (const char* c = word + 1; *c != '\0'; ++c) {
+		const char* name = nullptr;
+		option_change made = option_change::unknown;
+		if (*c == 'o') {
+			name = c[1] != '\0' ? c + 1 : words[1];
+			if (name == nullptr) {
+				report_zsh(who, "string expected after -o");
+				return 0;
+			}
+			made = apply_zsh_option(state, name, on);
+		} else {
+			bool enable = on;
+			std::string_view option = zsh_opt::option_of_letter(*c, enable);
+			if (option.empty())
+				for (const auto& row : shell_state::option_table())
+					if (row.letter == *c)
+						option = row.name;
+			if (*c == 'i' || *c == 's' || *c == 't')
+				option = *c == 'i' ? "interactive" : *c == 's' ? "shinstdin" : "singlecommand";
+			if (!option.empty())
+				made = apply_zsh_option(state, option, enable);
+		}
+		if (made != option_change::applied) {
+			const char* const why = made == option_change::refused ? "can't change option" : name != nullptr ? "no such option" : "bad option";
+			if (name != nullptr)
+				report_zsh(who, "%s: %s", why, name);
+			else
+				report_zsh(who, "%s: -%c", why, *c);
+			return 0;
+		}
+		if (name != nullptr)
+			return c[1] != '\0' ? 1 : 2;
+	}
+	return 1;
+}
+
 bool set_option_word(shell_state& state, std::string_view word, bool enable) {
 	return apply_zsh_option(state, word, enable) == option_change::applied;
 }
@@ -2263,11 +2303,27 @@ void list_options_ksh(const shell_state& state, output_sink& out) {
 	}
 }
 
+// `setopt -m pattern...`: every option a pattern names.
+int set_matching_options(shell_state& state, std::string_view who, char** patterns, bool enable) {
+	int status = 0;
+	for (; *patterns != nullptr; ++patterns) {
+		const tl::small_string pattern = option_spelling(*patterns);
+		for (size_t row = 0; row < zsh_opt::kRowCount; ++row) {
+			const std::string_view name = zsh_opt::at(row).name;
+			if (!pattern_match(pattern.view(), name))
+				continue;
+			if (apply_zsh_option(state, name, enable) != option_change::applied) {
+				complain(state, who, "can't change option: %s", tl::string{name}.c_str());
+				status = 1;
+			}
+		}
+	}
+	return status;
+}
+
 builtin_result run_setopt(shell_state& state, char** argv, bool enable) {
 	const std::string_view who{argv[0]};
 	char** word = argv + 1;
-	if (*word != nullptr && std::strcmp(*word, "--") == 0)
-		++word;
 	if (*word == nullptr) {
 		static constexpr auto kKshOptionPrint = static_cast<size_t>(zsh_opt::row("kshoptionprint"));
 		const bool ksh = state.zsh_option_on(kKshOptionPrint);
@@ -2281,6 +2337,18 @@ builtin_result run_setopt(shell_state& state, char** argv, bool enable) {
 		return {0};
 	}
 	int status = 0;
+	while (*word != nullptr && ((*word)[0] == '-' || (*word)[0] == '+')) {
+		if ((*word)[1] == '\0' || std::strcmp(*word, "--") == 0) {
+			++word;
+			break;
+		}
+		if (std::strcmp(*word, "-m") == 0)
+			return {set_matching_options(state, who, word + 1, enable)};
+		const size_t taken = apply_letter_word(state, who, word, ((*word)[0] == '-') == enable);
+		if (taken == 0)
+			return {1};
+		word += taken;
+	}
 	for (; *word != nullptr; ++word) {
 		switch (apply_zsh_option(state, *word, enable)) {
 		case option_change::applied:
@@ -2466,6 +2534,11 @@ int run_emulate(shell_state& state, char** argv, source_runner run, void* self) 
 					}
 				}
 				break;
+			}
+			bool enable = minus;
+			if (const std::string_view named = zsh_opt::option_of_letter(letter, enable); !named.empty()) {
+				flags.emplace_back(static_cast<uint16_t>(zsh_opt::row(named)), enable);
+				continue;
 			}
 			complain(state, who, "bad option: %c%c", minus ? '-' : '+', letter);
 			return 1;

@@ -12,6 +12,7 @@
 #include "runtime/shell_state.h"
 #include "syntax/deparse.h"
 
+#include <cstring>
 #include <algorithm>
 #include <string_view>
 
@@ -50,7 +51,7 @@ constexpr std::string_view kWords[] = {
 constexpr std::string_view kNotHere[] = {
 	"compadd", "comparguments", "compcall", "compctl", "compdescribe",
 	"compfiles", "compgroups", "compquote", "compset", "comptags", "comptry", "compvalues",
-	"echotc", "getln", "log", "noglob", "pushln", "sched", "suspend", "zregexparse"};
+	"echotc", "log", "noglob", "sched", "suspend"};
 
 template <class Row>
 [[nodiscard]] Row* find_row(tl::vector<Row>& rows, std::string_view name) {
@@ -271,6 +272,45 @@ void shell_state::write_disabled(output_sink& out, char table, bool off) {
 	}
 }
 
+namespace {
+
+// `disable -p` and `enable -p`: a pattern character off, or back on.
+builtin_result disable_patterns(shell_state& state, std::string_view who, char** names) {
+	uint16_t off = zsh_opt::patterns_off;
+	const bool disables = who == "disable";
+	if (*names == nullptr) {
+		output_sink out{state.captured_output()};
+		const char* before = "";
+		for (size_t row = 0; row < std::size(zsh_opt::kPatternNames); ++row)
+			if ((off >> row & 1u) == (disables ? 1u : 0u)) {
+				out.put(before);
+				out.put('\'');
+				out.put(zsh_opt::kPatternNames[row]);
+				out.put('\'');
+				before = " ";
+			}
+		if (*before != '\0')
+			out.put('\n');
+		return {0};
+	}
+	for (; *names != nullptr; ++names) {
+		const auto* const row =
+			std::find_if(std::begin(zsh_opt::kPatternNames), std::end(zsh_opt::kPatternNames),
+		                 [&](const char* name) { return std::strcmp(name, *names) == 0; });
+		if (row == std::end(zsh_opt::kPatternNames)) {
+			state.set_patterns_off(off);
+			report_zsh(who, "invalid pattern: %s", *names);
+			return {1, control_flow::exit_shell, 1, failure_kind::aborts};
+		}
+		const auto bit = static_cast<uint16_t>(1u << (row - std::begin(zsh_opt::kPatternNames)));
+		off = static_cast<uint16_t>(disables ? off | bit : off & ~bit);
+	}
+	state.set_patterns_off(off);
+	return {0};
+}
+
+} // namespace
+
 builtin_result builtin_disable(shell_state& state, char** argv) {
 	const std::string_view who{argv[0]};
 	const bool off = who == "disable";
@@ -288,12 +328,16 @@ builtin_result builtin_disable(shell_state& state, char** argv) {
 				match = true;
 			} else if (c == 'a' || c == 'f' || c == 'r' || c == 's') {
 				table = c;
+			} else if (c == 'p') {
+				table = c;
 			} else {
-				report_zsh(who, c == 'p' ? "-%c: patterns cannot be disabled" : "bad option: -%c", c);
+				report_zsh(who, "bad option: -%c", c);
 				return kFailed;
 			}
 		}
 	}
+	if (table == 'p')
+		return disable_patterns(state, who, at);
 	if (*at == nullptr) {
 		output_sink out{state.captured_output()};
 		state.write_disabled(out, table, off);

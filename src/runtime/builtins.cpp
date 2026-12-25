@@ -2920,6 +2920,14 @@ builtin_result builtin_set(shell_state& state, char** argv) {
 			cur += taken;
 			continue;
 		}
+		if (state.like_zsh() && zsh_opt::has_zsh_letter(cur[1])) [[unlikely]] {
+			const size_t taken = apply_letter_word(state, "set", cur + 1, cur[1][0] == '-');
+			if (taken == 0)
+				return {1, control_flow::normal, 1, failure_kind::operational};
+			static_cast<shell_state::options&>(scan) = state.opts();
+			cur += taken;
+			continue;
+		}
 		const option_word step = next_option_word(kSet, cur, scan);
 		state.mutable_opts() = scan;
 		if (step.err) {
@@ -3108,8 +3116,9 @@ void print_trap(const shell_state& state, int signo, bool include_default) {
 			// A command may still be recorded here: a subshell reverts the ACTION to
 			// default but keeps the text, so `trap` reports what it inherited. That
 			// is what makes `saved=$(trap)` able to save a parent's traps.
+			// In zsh only a stage of a pipeline lists it.
 			const std::string_view inherited = sigs.trap_command(signo);
-			if (!inherited.empty()) {
+			if (!inherited.empty() && !(zsh_quoting && sigs.hidden_from_zsh(signo))) {
 				std::fputs("trap -- ", stdout);
 				put_action(inherited);
 				break;
@@ -4046,6 +4055,21 @@ void read_input_line(shell_state& state, int fd, std::string_view delimiter, boo
 	}
 }
 
+// The same from the newest line of zsh's buffer stack; an empty stack is the end
+// of the input.
+[[gnu::noinline]] void read_set_aside(shell_state& state, bool raw, input_line& line) {
+	line.text.clear();
+	line.escaped.clear();
+	line.over = byte_read::byte;
+	tl::string text;
+	line.at_eof = !state.pop_buffer(text) || text.empty();
+	for (size_t i = 0; i < text.size(); ++i) {
+		const bool escape = !raw && text[i] == '\\' && i + 1 < text.size();
+		line.text += escape ? text[++i] : text[i];
+		line.escaped += escape ? '\1' : '\0';
+	}
+}
+
 bool is_ifs_at(const input_line& line, std::string_view ifs, size_t i) {
 	return line.escaped[i] == '\0' && ifs.find(line.text[i]) != std::string_view::npos;
 }
@@ -4712,7 +4736,7 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 	// `-k 3`: the count stands before the options while they are parsed.
 	if (apart != 0) [[unlikely]]
 		std::rotate(argv + 1, argv + apart, argv + apart + 1);
-	const auto parsed = args::parse(kRead, apart != 0 ? argv + 1 : argv);
+	auto parsed = args::parse(kRead, apart != 0 ? argv + 1 : argv);
 	if (apart != 0) [[unlikely]]
 		std::rotate(argv + 1, argv + 2, argv + apart + 1);
 	if (timeout_letter != nullptr) [[unlikely]]
@@ -4723,23 +4747,15 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 				argv[i] = stripped_word;
 	}
 	if (parsed.err)
-		return {report_option_error("read", parsed.err)};
+		return {report_option_error(argv[0], parsed.err)};
 	if (((parsed.opts.nothing || parsed.opts.set_aside) && !like_zsh) ||
 	    (parsed.opts.silent && state.current_emulation().shell == emulation::sh)) [[unlikely]] {
 		return {report_option_error("read", args::error{args::error_kind::unknown_option,
 		                                                parsed.opts.nothing     ? 'n'
 		                                                : parsed.opts.set_aside ? 'z' : 's'})};
 	}
-	if (parsed.opts.set_aside) [[unlikely]] {
-		tl::string text;
-		const bool found = state.pop_buffer(text);
-		const std::string_view name = *parsed.rest == nullptr ? "REPLY" : *parsed.rest;
-		if (!state.set(name, text.view())) {
-			shell_state::report_readonly("read", name);
-			return {1};
-		}
-		return {found ? 0 : 1};
-	}
+	if (argv[0][0] == 'g') [[unlikely]]  // `getln` is `read -zr`
+		parsed.opts.set_aside = parsed.opts.raw = true;
 	const bool raw = parsed.opts.raw;
 	// The delimiter is the rest of the word (`-d:`) or the next one (`-d :`) - the
 	// table takes both, as XBD 12.2 Guideline 7 requires and as this loop already
@@ -4876,7 +4892,10 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 	// and a trap may assign it, but the line is split by what `read` began with.
 	// Three bytes by default, so the small-string buffer holds it.
 	const tl::small_string ifs{state.ifs()};
-	read_input_line(state, fd, delimiter, !escapes, like_zsh, scratch->line);
+	if (parsed.opts.set_aside) [[unlikely]]
+		read_set_aside(state, !escapes, scratch->line);
+	else
+		read_input_line(state, fd, delimiter, !escapes, like_zsh, scratch->line);
 	const input_line& line = scratch->line;
 	note_value(line.text);
 	// INTERRUPTED: nothing assigned, 130, and the SIGINT left pending for the
@@ -6794,7 +6813,8 @@ constexpr entry kBuiltins[] = {
 	{"unfunction", builtin_unhash}, {"builtin", builtin_builtin},
 	{"bind", builtin_bind, kBind.view()}, {"prompt", builtin_prompt, kPrompt.view()},
 	{"leshper", builtin_leshper}, {"bindkey", builtin_bindkey}, {"zle", builtin_zle},
-	{"read", builtin_read, kRead.view()}, {"times", builtin_times},
+	{"read", builtin_read, kRead.view()}, {"getln", builtin_read}, {"pushln", builtin_pushln},
+	{"times", builtin_times},
 	{"trap", builtin_trap, kTrap.view()}, {"kill", builtin_kill, kKill.view()},
 	{"getopts", builtin_getopts},
 	{"readonly", builtin_readonly, kDeclaration.view()},
@@ -6804,11 +6824,12 @@ constexpr entry kBuiltins[] = {
 	{"rehash", zsh_hash_builtin}, {"zcompile", builtin_zcompile},
 	{"disable", builtin_disable}, {"zmodload", builtin_zmodload}, {"zstyle", builtin_zstyle},
 	{"zparseopts", builtin_zparseopts}, {"zformat", builtin_zformat},
-	{"strftime", builtin_strftime}, {"zstat", builtin_zstat}, {"stat", builtin_zstat},
+	{"sched", builtin_sched}, {"strftime", builtin_strftime}, {"zstat", builtin_zstat}, {"stat", builtin_zstat},
 	{"syserror", builtin_syserror}, {"sysread", builtin_sysread}, {"syswrite", builtin_syswrite},
 	{"sysopen", builtin_sysopen}, {"sysseek", builtin_sysseek}, {"zsystem", builtin_zsystem},
 	{"echoti", builtin_echoti}, {"echotc", builtin_echotc}, {"vared", builtin_vared},
 	{"compctl", builtin_compctl}, {"zselect", builtin_zselect}, {"private", builtin_typeset},
+	{"pcre_compile", builtin_pcre}, {"pcre_match", builtin_pcre}, {"pcre_study", builtin_pcre},
 	{"type", utility::type},
 	{"ulimit", utility::ulimit}, {"umask", utility::umask},
 	{"print", builtin_print}, {"printf", builtin_printf},
@@ -7006,6 +7027,8 @@ constexpr executor_builtin executor_builtin_named(std::string_view name) noexcep
 	if (name == "." || name == "source") return executor_builtin::dot;
 	if (name == "wait") return executor_builtin::wait;
 	if (name == "mapfile" || name == "readarray") return executor_builtin::mapfile;
+	if (name == "zregexparse") return executor_builtin::zregexparse;
+	if (name == "zpty") return executor_builtin::zpty;
 	if (name == "disown") return executor_builtin::disown;
 	if (name == "jobs") return executor_builtin::jobs;
 	if (name == "fg") return executor_builtin::fg;
