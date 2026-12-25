@@ -135,6 +135,9 @@ public:
 	[[nodiscard]] bool interrupt_pending() const override {
 		return _state->signals().pending(SIGINT);
 	}
+	[[nodiscard]] bool trap_owed(bool job_ended) const override {
+		return _state->signals().trap_owed(job_ended);
+	}
 
 	// NO `assert_readable` IN EITHER, on purpose: they are asked while a command
 	// runs (the input wait is inside `execute`), and what they read is the

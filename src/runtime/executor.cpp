@@ -3231,6 +3231,18 @@ void tree_walking_executor::abandon_line(int status) {
 	_abandoned_with = status;
 }
 
+bool tree_walking_executor::traps_at_prompt() {
+	const int status = _state.last_status();
+	run_pending_traps();
+	const bool goes_on = _flow != control_flow::interrupted;
+	if (!_exit_requested) {
+		_flow = control_flow::normal;
+		_state.set_last_status(status);
+	}
+	_abandoned_with.reset();
+	return goes_on;
+}
+
 void tree_walking_executor::interrupt_at_prompt() {
 	// BEFORE the traps, so a trap body reads the 130 the cancel produced - and
 	// after them too, because `run_pending_traps` restores `$?` around a body it
@@ -3979,7 +3991,7 @@ int tree_walking_executor::run_command_list(const tree& t, node_index list,
 	if (_flow == control_flow::return_from)
 		return;
 	// A TRAPZERR that returns non-zero is an interrupt, with its status.
-	if (function && in_trap != 0) {
+	if (function && _trap_interrupts) {
 		_state.set_last_status(in_trap);
 		if (_state.interactive())
 			abandon_line(in_trap);
@@ -4047,7 +4059,7 @@ int tree_walking_executor::run_command_list(const tree& t, node_index list,
 	if (_exit_requested || _flow != control_flow::normal)
 		return true;
 	// A TRAPDEBUG that returns non-zero is an interrupt, with its status.
-	if (function && in_trap != 0) {
+	if (function && _trap_interrupts) {
 		_state.set_last_status(in_trap);
 		if (_state.interactive())
 			abandon_line(in_trap);
@@ -4279,7 +4291,12 @@ int tree_walking_executor::run_command_list(const tree& t, node_index list,
 	char digits[16];
 	const auto end = std::to_chars(digits, digits + sizeof digits, signo).ptr;
 	const std::string_view arg{digits, static_cast<size_t>(end - digits)};
-	return call_hook_function(name.view(), std::span<const std::string_view>{&arg, 1});
+	const int outer = std::exchange(_returned_depth, -1);
+	const int status = call_hook_function(name.view(), std::span<const std::string_view>{&arg, 1});
+	_trap_interrupts = status != 0 && _returned_depth == _function_depth;
+	if (signo != kExitTrap)
+		_returned_depth = outer;
+	return status;
 }
 
 [[gnu::cold, gnu::noinline]] void tree_walking_executor::run_function_exit_trap(int& status) {
@@ -4452,9 +4469,13 @@ void tree_walking_executor::run_pending_traps() {
 		const command_pin_guard pinned{_state, bash ? &last : nullptr};
 		const int in_trap = run_trap_action(signo, function, command);
 		_trap_running.reset(static_cast<size_t>(signo));
+		// The programs a CHLD trap ran are no reason to run it again: it would
+		// never end.
+		if (signo == SIGCHLD)
+			_state.signals().discard_pending(SIGCHLD);
 		_state.set_trap_entry_status(outer);
 		// zsh: a TRAPxxx that returns non-zero is an interrupt.
-		if (function && in_trap != 0 && !_exit_requested && _flow == control_flow::normal) {
+		if (function && _trap_interrupts && !_exit_requested && _flow == control_flow::normal) {
 			if (_state.interactive())
 				abandon_line(saved);
 			else

@@ -183,6 +183,9 @@ private:
 		std::string_view action;
 		const user_widget* plain = nullptr;
 		const user_widget* vi = nullptr;  // in a keymap of vi's
+		// Of the widget the key runs in zsh, where lesh's default is another one:
+		// Up is `up-line-or-history` there. Not for a key the user bound.
+		const user_widget* standing = nullptr;
 	};
 	struct named_key {
 		tl::small_string keymap;
@@ -195,6 +198,7 @@ private:
 	};
 	void take_keys(const user_widget& widget);
 	void bind_to_widget(const named_key& one);
+	[[nodiscard]] bool bound_by_user(std::string_view keymap, std::string_view keys) const;
 	[[nodiscard]] bool is_own_code(const user_widget& widget) const;
 	[[nodiscard]] std::string_view name_of(const ran_action& one, tl::small_string& scratch) const;
 	static std::string_view on_binding(void* self, const leshper::state& current,
@@ -224,6 +228,7 @@ private:
 	ran_action _before;
 	ran_action _now;
 	tl::small_string _read;
+	std::string_view _stands_for;       // the action a `standing` widget runs for
 	std::uint8_t _hooks = 0;
 	bool _typed_magic = false;
 	bool _paste_magic = false;

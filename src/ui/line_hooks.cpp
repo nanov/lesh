@@ -16,6 +16,7 @@
 #include "leshper/keymap.h"
 #include "leshper/registry.h"
 #include "leshper/state.h"
+#include "runtime/cooperation.h"
 #include "runtime/diagnostic.h"
 #include "runtime/zle.h"
 #include "substrate/grapheme.h"
@@ -82,7 +83,7 @@ std::string_view event_loop::zsh_keymap() const noexcept {
 
 void event_loop::line_console::commit() {
 	std::size_t cursor = 0;
-	if (!take_writes(_written, cursor))
+	if (!take_writes(_written, cursor) || call.reads_only)
 		return;
 	leshper::state& state = _loop._state;
 	const shell_executing_flag::pause reading{*_loop._executing};
@@ -130,6 +131,10 @@ runtime::editor_console::outcome event_loop::line_console::run_action(
 	if (!editing())
 		return outcome::not_editing;
 	leshper::state& state = _loop._state;
+	// Up is lesh's own `up-line-or-history`: a function the key was given does with
+	// `zle .up-line-or-history` what the key does.
+	if (!call.stands_for.empty() && action == runtime::zle::widget(call.widget, runtime::zle::family::line).action)
+		action = call.stands_for;
 	const bool region = state.selection_active();
 	if (action == "vi_command_mode" && state.keymaps.mode() == keymap_registry::vi_command)
 		return outcome::not_editing;  // it is on: no step to the left, and status 1
@@ -294,6 +299,8 @@ runtime::editor_console::outcome event_loop::read_rest_of(std::string_view actio
 	if (!done) {
 		_state.keymaps.clear_hold();
 		_state.keymaps.clear_count();
+		if (!_state.keymaps.pending_operator.empty())
+			_state.drop_selection();
 		_state.keymaps.pending_operator.clear();
 		while (_state.keymaps.layers.size() > _command_depth)
 			(void)_state.keymaps.pop();
@@ -384,6 +391,7 @@ bool event_loop::run_line_hook(line_hook which, std::string_view argument, bool 
 	call.widget.assign(kLineHooks[which]);
 	call.argument.assign(argument);
 	call.has_argument = with_argument;
+	call.stands_for = {};
 	call.numeric.reset();
 	call.keys.assign(which == hook_line_init ? std::string_view{} : std::string_view{_hook_keys});
 	run_in_place(which == hook_line_finish ? in_place::finish : in_place::hook);
@@ -406,8 +414,15 @@ void event_loop::set_stdin_aside() noexcept {
 	if (_null_input < 0)
 		return;
 	_saved_stdin = ::fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 10);
-	if (_saved_stdin >= 0)
-		(void)::dup2(_null_input, STDIN_FILENO);
+	if (_saved_stdin < 0)
+		return;
+	(void)::dup2(_null_input, STDIN_FILENO);
+	runtime::g_give_stdin_back_data = this;
+	runtime::g_give_stdin_back = +[](void* self) {
+		event_loop& me = *static_cast<event_loop*>(self);
+		if (!me._in_hook)
+			me.give_stdin_back();
+	};
 }
 
 void event_loop::give_stdin_back() noexcept {
@@ -416,6 +431,7 @@ void event_loop::give_stdin_back() noexcept {
 	(void)::dup2(_saved_stdin, STDIN_FILENO);
 	(void)::close(_saved_stdin);
 	_saved_stdin = -1;
+	runtime::g_give_stdin_back = nullptr;
 }
 
 void event_loop::run_in_place(in_place what) {
@@ -445,7 +461,12 @@ void event_loop::run_in_place(in_place what) {
 	_in_hook = what != in_place::key;
 	open_line_console();
 	_in_hook = true;
-	set_stdin_aside();
+	// A trap that waits runs with the function's first command, and the terminal is
+	// its input: `vared` cannot run it before.
+	if (_shell_knowledge != nullptr && _shell_knowledge->trap_owed(true)) [[unlikely]]
+		give_stdin_back();
+	else
+		set_stdin_aside();
 	const auto complaint = std::exchange(runtime::g_before_diagnostic, +[](void* self) {
 		static_cast<event_loop*>(self)->_editor_console.make_room();
 	});

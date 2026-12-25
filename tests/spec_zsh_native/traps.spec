@@ -176,3 +176,15 @@ TRAPEXIT() { return 7; }; true
 
 --- ${x?word} ends a subshell without its EXIT trap
 ( trap 'print bye' EXIT; print ${x?gone} ); print $?; y=$(trap 'print bye' EXIT; print ${x?gone}); print "$? [$y]"
+
+--- a TRAPxxx whose last command fails is no interrupt, only `return N` is
+TRAPUSR1() { false; }; TRAPZERR() { false; }; f() { kill -USR1 $$; false; echo in; }; f; echo after
+
+--- nor is the return of a function it calls
+g() { return 3; }; TRAPUSR1() { g; }; f() { kill -USR1 $$; echo in; }; f; echo after
+
+--- a TRAPDEBUG whose last command fails lets the command run
+TRAPDEBUG() { false; }; echo in; echo after
+
+--- a CHLD trap that starts a program ends
+TRAPCHLD() { /usr/bin/true; }; /usr/bin/true; echo end

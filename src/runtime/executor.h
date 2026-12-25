@@ -252,6 +252,9 @@ public:
 	// abandoned, and there is no command here to abandon, only a prompt to
 	// return to.
 	void interrupt_at_prompt();
+	// The traps of the signals that came while a line is edited, `$?` left alone.
+	// False when one of them gave the line up: zsh's TRAPxxx that fails.
+	[[nodiscard]] bool traps_at_prompt();
 
 	// How many commands started with `posix_spawn` rather than a fork (#290).
 	[[nodiscard]] uint64_t spawned_without_fork() const noexcept { return _spawned_without_fork; }
@@ -2222,6 +2225,9 @@ private:
 	control_flow _held_flow = control_flow::normal;
 	int _held_level = 0;
 	int _trap_returned = 0;  // the status of the last trap that ended with `return`
+	// The last TRAPxxx said `return N`, N not 0: an interrupt. A body whose last
+	// command fails is none.
+	bool _trap_interrupts = false;
 	// What the last `$( )` parsed its body into, kept for the next one: 32 KB
 	// taken and given back each time was 6% of `$(:)`, and more whenever malloc
 	// had no other block of that size.

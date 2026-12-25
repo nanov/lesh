@@ -198,6 +198,9 @@ public:
 	// case and must stay cheap.
 	[[nodiscard]] bool take_pending(int& signo);
 	[[nodiscard]] bool any_pending() const;
+	// Whether a signal with a trap waits to be taken. SIGINT is not asked about:
+	// at the prompt it is the line editor's first. SIGCHLD counts with `child`.
+	[[nodiscard]] bool trap_owed(bool child) const;
 	// Whether `signo` in particular has arrived and not yet been taken, WITHOUT
 	// taking it (#179). A builtin that waits - `tail -f` - asks this on each wake
 	// to answer 130 for a SIGINT, and leaves the flag for the command boundary,
@@ -472,6 +475,10 @@ extern volatile sig_atomic_t g_pending[kMaxSignal];
 // and the next take_pending then answers false and clears it. It is never clear
 // while a slot is set, except for the instant inside take_pending.
 extern volatile sig_atomic_t g_any_pending;
+// Where the handler writes a byte for the line editor of process
+// `g_wakes_prompt_of`, which may be about to sleep in `poll` (#488); -1 for none.
+extern volatile sig_atomic_t g_prompt_wake;
+extern volatile sig_atomic_t g_wakes_prompt_of;
 
 // SIGPIPE WHEN ITS RULE IS THE DEFAULT ACTION (#233). The shell does not hold
 // SIG_DFL for it but a handler that BEHAVES as SIG_DFL - it ends the process the

@@ -524,6 +524,23 @@ constexpr std::string_view kPaste{"bracketed_paste"};
 
 } // namespace
 
+// The keys whose default in lesh is another widget than in zsh: the action they
+// run, and zsh's widget.
+constexpr struct {
+	std::string_view action;
+	std::string_view widget;
+} kStanding[] = {
+	{"up_line_or_search", "up-line-or-history"},
+	{"down_line_or_search", "down-line-or-history"},
+	{"vi_up_line_or_history", "up-line-or-history"},
+	{"vi_down_line_or_history", "down-line-or-history"},
+};
+
+[[nodiscard]] bool stands_elsewhere(std::string_view action) noexcept {
+	return std::any_of(std::begin(kStanding), std::end(kStanding),
+	                   [&](const auto& one) { return one.action == action; });
+}
+
 bool reads_more(std::string_view action) noexcept {
 	return std::binary_search(std::begin(kReadsMore), std::end(kReadsMore), action);
 }
@@ -552,6 +569,9 @@ void leshper_binding_console::take_keys(const user_widget& widget) {
 	std::size_t count = runtime::zle::actions_of(widget.name, actions);
 	if (widget.name == "bracketed-paste")
 		actions[count++] = kPaste;
+	for (const auto& one : kStanding)
+		if (one.widget == widget.name)
+			actions[count++] = one.action;
 	for (const std::string_view action : std::span{actions}.first(count)) {
 		runtime::zle::key_widget names = runtime::zle::key_widget_of(action);
 		if (action == kPaste)
@@ -561,7 +581,7 @@ void leshper_binding_console::take_keys(const user_widget& widget) {
 		if (row == _taken.end()) {
 			if (!gives)
 				continue;
-			_taken.push_back({action, nullptr, nullptr});
+			_taken.push_back({action, nullptr, nullptr, nullptr});
 			row = _taken.end() - 1;
 		}
 		const user_widget* const whose = gives ? &widget : nullptr;
@@ -569,7 +589,11 @@ void leshper_binding_console::take_keys(const user_widget& widget) {
 			row->plain = whose;
 		if (names.vi == widget.name.view())
 			row->vi = whose;
-		if (row->plain == nullptr && row->vi == nullptr)
+		if (std::any_of(std::begin(kStanding), std::end(kStanding), [&](const auto& one) {
+			    return one.action == action && one.widget == widget.name;
+		    }))
+			row->standing = whose;
+		if (row->plain == nullptr && row->vi == nullptr && row->standing == nullptr)
 			_taken.erase(row);
 	}
 	if (gives)
@@ -589,12 +613,22 @@ void leshper_binding_console::bound_by_name(std::string_view keymap, std::string
 	if (action.empty() || name.starts_with('.'))
 		return;
 	const runtime::zle::key_widget names = runtime::zle::key_widget_of(action);
-	if (name == (keymap.starts_with("vi_") ? names.vi : names.plain))
+	if (name == (keymap.starts_with("vi_") ? names.vi : names.plain) && !stands_elsewhere(action))
 		return;
 	named_key& added = _named_keys.emplace_back(
 		named_key{tl::small_string{keymap}, tl::small_string{bytes}, tl::small_string{name}});
 	if (widget_defined(name))
 		bind_to_widget(added);
+}
+
+bool leshper_binding_console::bound_by_user(std::string_view keymap, std::string_view keys) const {
+	tl::small_string encoded;
+	for (const named_key& one : _named_keys) {
+		encoded.clear();
+		if (one.keymap == keymap && decode_bytes(one.bytes, encoded) && encoded == keys)
+			return true;
+	}
+	return false;
 }
 
 // The key runs the widget itself, if nobody has bound it to something else.
@@ -616,11 +650,19 @@ std::string_view leshper_binding_console::on_binding(void* self, const leshper::
 	// What a running function reads, and what follows an operator, is lesh's own:
 	// the motion has to be done before the operator is.
 	const bool reading = me._line->editing();
+	std::string_view stands_for;
 	if (!reading && !current.picker.active && current.keymaps.pending_operator.empty())
 		for (const taken_action& one : me._taken) {
 			if (one.action != action)
 				continue;
-			const user_widget* const widget = vi && one.vi != nullptr ? one.vi : one.plain;
+			const user_widget* widget = vi && one.vi != nullptr ? one.vi : one.plain;
+			if (one.standing != nullptr
+			    && !me.bound_by_user(mode, me.context().actions().running_keys)) {
+				widget = one.standing;
+				stands_for = std::find_if(std::begin(kStanding), std::end(kStanding), [&](const auto& row) {
+					             return row.action == action;
+				             })->action;
+			}
 			if (widget == nullptr || me.is_own_code(*widget)
 			    || (me._line->commands_stay && reads_more(action)))
 				break;
@@ -639,6 +681,7 @@ std::string_view leshper_binding_console::on_binding(void* self, const leshper::
 		me._read.assign(action);
 		return action;
 	}
+	me._stands_for = runs == action ? std::string_view{} : stands_for;
 	std::swap(me._before, me._now);
 	me._now.vi = vi;
 	me._now.action.assign(runs);
@@ -742,6 +785,7 @@ std::int32_t leshper_binding_console::run_widget(lesh_editor* editor, const lesh
 		// These two give the terminal away for a whole program.
 		call.in_place = !widget.native.empty() && widget.native != "history_search"
 		                && widget.native != "edit_command_line";
+		call.stands_for = std::exchange(widget.console->_stands_for, {});
 		call.numeric.reset();
 		if (how != nullptr && how->has_numeric_argument && how->numeric_argument >= 0)
 			call.numeric = static_cast<std::uint32_t>(how->numeric_argument);

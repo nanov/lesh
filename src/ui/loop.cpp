@@ -517,6 +517,8 @@ bool signal_hub::install() noexcept {
 	LESH_ASSERT(g_installed_hub == nullptr);
 	g_installed_hub = this;
 	_installed = true;
+	runtime::g_wakes_prompt_of = ::getpid();
+	runtime::g_prompt_wake = _write_fd;
 	return take_dispositions();
 }
 
@@ -639,6 +641,7 @@ bool signal_hub::take_dispositions() noexcept {
 void signal_hub::uninstall() noexcept {
 	if (!_installed)
 		return;
+	runtime::g_prompt_wake = -1;
 	for (int signo = 1; signo < kMaxTrackedSignal; ++signo) {
 		// THE ENTRY-TIME DISPOSITION, not the newest one. A signal never taken -
 		// an inherited SIG_IGN, a user's `trap` on the ignored set - has no
@@ -1323,6 +1326,8 @@ turn_result event_loop::turn(int timeout_ms) {
 		timeout_ms = 0;
 	}
 	_needs_render = false;
+	if (trap_owed()) [[unlikely]]
+		timeout_ms = 0;
 	// A NEW LINE'S `zle-line-init` (#488): after its first frame, before a key.
 	if (_init_hook_owed && (_phase == phase::editing || (_editing_value && _picking))) [[unlikely]] {
 		_init_hook_owed = false;
@@ -1583,6 +1588,12 @@ turn_result event_loop::turn(int timeout_ms) {
 	// readable then.
 	if (descriptors != 0 && _events.empty() && !_exiting) [[unlikely]]
 		run_descriptor_handlers(descriptors_at, descriptors);
+	// A TRAP, as in zsh at once and not with the next command (#488). Behind the
+	// keys that came first, which are walked in this turn.
+	if (_events.empty() && !_exiting && trap_owed()) [[unlikely]] {
+		_job_ended = false;
+		run_bound_function(leshper::run_shell_function{tl::small_string{kTraps}, _state.gen});
+	}
 
 	// SWAPPED OUT BEFORE THE WALK, the way `drain_registry_effects` does it
 	// (#162). `handle` PUSHES onto `_events` - the shell reactor's `worker_result`
@@ -2024,6 +2035,18 @@ void drop_typed(tl::vector<leshper::event>& events, std::size_t from, std::size_
 }
 
 } // namespace
+
+std::string_view event_loop::last_widget(tl::small_string& scratch) const {
+	return _widgets != nullptr ? _widgets->widget_now(scratch) : std::string_view{};
+}
+
+bool event_loop::trap_owed() const {
+	// Not in the middle of a key sequence, which the run would drop.
+	return _shell_knowledge != nullptr && _shell_knowledge->trap_owed(_job_ended)
+	       && _phase == phase::editing && !_picking && !_editor_console.editing()
+	       && _shell != nullptr && !_decoder.pasting() && !_decoder.deadline().has_value()
+	       && !_state.keymaps.holding();
+}
 
 bool event_loop::interrupt_owed() const {
 	return _shell_knowledge == nullptr || _shell_knowledge->interrupt_pending();
@@ -2568,6 +2591,9 @@ void event_loop::carry_out(const leshper::effects& produced) {
 				} else if (!_picking) {
 					run_bound_function(request);
 				}
+				// What ran in place has ended its record; any other is no change
+				// that `.` could do again.
+				leshper::settle_change(_state, _state.gen);
 				_registry->pasted.clear();
 				break;
 			}
@@ -4344,6 +4370,11 @@ void event_loop::run_bound_function(const leshper::run_shell_function& request) 
 	if (_have_previous)
 		erase_frame();
 	function_answer left = close_line_console(before);
+	// The line is not a trap's to write: $BUFFER is read only there in zsh.
+	if (_editor_console.call.reads_only) [[unlikely]] {
+		_editor_console.call.reads_only = false;
+		left.written = false;
+	}
 
 	// THE SAME QUESTION `accept_current_line` ASKS: the function may have run
 	// `exit`, and the poll may have failed while it ran.
@@ -4496,6 +4527,7 @@ void event_loop::tell_of_jobs() {
 	tl::string said;
 	if (_shell == nullptr || !_shell->job_news(said))
 		return;
+	_job_ended = true;
 	erase_frame();
 	if (_fds.output >= 0)
 		write_all(_fds.output, said);

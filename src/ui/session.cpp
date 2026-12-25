@@ -2042,11 +2042,22 @@ std::int32_t session::run_function(std::string_view name) {
 		call.widget.assign(name);
 		call.function.assign(name);
 		scope.emplace(_state, _loop.editor_console(), call);
+	} else if (name == kTraps) {
+		// $WIDGET, $KEYMAP and the rest are the line's here too.
+		call = {};
+		tl::small_string last;
+		call.widget.assign(_loop.last_widget(last));
+		call.reads_only = true;
+		scope.emplace(_state, _loop.editor_console(), call);
 	}
 	std::int32_t status = 127;
 	// A user's own `zi` function - zoxide's init script defines one - wins, as
 	// it does at the prompt; the builtin is what runs otherwise.
-	if (name == kEditCommandLine) {
+	if (name == kTraps) {
+		if (!_executor.traps_at_prompt())
+			(void)_loop.editor_console().run_action("cancel_line", std::nullopt);
+		status = 0;
+	} else if (name == kEditCommandLine) {
 		status = edit_command_line();
 	} else if (name == kIgnoredEof) {
 		runtime::report("use 'exit' to exit.");

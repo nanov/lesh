@@ -923,6 +923,8 @@ public:
 	}
 	// The running call is a hook's, not a pressed key's.
 	[[nodiscard]] bool in_line_hook() const noexcept { return _in_hook; }
+	// The widget the last key ran, by its zsh name.
+	[[nodiscard]] std::string_view last_widget(tl::small_string& scratch) const;
 	// `zle reset-prompt` made the prompt during the call that just ended.
 	[[nodiscard]] bool prompt_was_reset() const noexcept { return _prompt_reset; }
 	// `vared` is reading: Enter ends it whatever the text looks like.
@@ -1355,6 +1357,8 @@ private:
 	void interrupt_from_keys(tl::vector<leshper::event>& events, std::size_t from,
 	                         bool ahead = false) noexcept;
 	// Whether a SIGINT that has arrived still has something to interrupt.
+	// A trap to run at the prompt, now.
+	[[nodiscard]] bool trap_owed() const;
 	[[nodiscard]] bool interrupt_owed() const;
 	// A SIGINT behind the keys in hand: the pick is over, and they are nobody's.
 	void interrupt_the_pick() noexcept;
@@ -1610,6 +1614,7 @@ private:
 	leshper::layout _reflowed;
 	bool _have_previous = false;
 	bool _child_changed = false;  // a SIGCHLD since the last tell_of_jobs
+	bool _job_ended = false;      // a job had news, and no trap has run since
 	// The next render paints the frame whole, IN PLACE (#426): `_previous` is
 	// still what the terminal shows, so the paint walks back to its top first.
 	// Read only while `_have_previous` holds; every render clears it.

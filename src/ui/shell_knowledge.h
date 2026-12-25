@@ -341,6 +341,10 @@ public:
 	// DEFAULTED TO TRUE: with no shell behind the loop, every SIGINT is the
 	// editor's - which is what every fake in the loop's tests has always meant.
 	[[nodiscard]] virtual bool interrupt_pending() const { return true; }
+	// Whether a trap waits for another signal, which zsh runs at the prompt too.
+	// For SIGCHLD only when a job's process ended (`job_ended`): the programs of
+	// lesh's own prompt would start it over and over.
+	[[nodiscard]] virtual bool trap_owed(bool /*job_ended*/) const { return false; }
 
 	// Whether that interrupt ABANDONS the command running now (#242): pending,
 	// no INT trap, an interactive shell - #52's interactive default. Asked by

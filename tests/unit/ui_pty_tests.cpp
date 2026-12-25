@@ -8962,9 +8962,10 @@ TEST(UiPtyExecution, ZleDashFRunsItsHandlerWhileALineIsTypedInBothModes) {
 
 // #488. What the hooks of the line write into $HOME/log, once `last` is in it.
 // The terminal is read meanwhile: a shell that changes its modes waits for that.
-std::string log_until(shell_on_a_pty& shell, const scratch_home& home, std::string_view last) {
+std::string log_until(shell_on_a_pty& shell, const scratch_home& home, std::string_view last,
+                      int most = 1000) {
 	std::string text;
-	for (int tries = 0; tries < 1000; ++tries) {
+	for (int tries = 0; tries < most; ++tries) {
 		std::ifstream from{home.path() + "/log"};
 		text.assign(std::istreambuf_iterator<char>{from}, {});
 		if (text.find(last) != std::string::npos)
@@ -9246,6 +9247,161 @@ TEST(UiPtyExecution, ARedefinedViOperatorReadsItsMotionInTheFunctionInBothModes)
 		shell.type("lg back-$((1 + 2))\r");
 		EXPECT_NE(log_until(shell, home, "back-3").find("back-3"), std::string::npos) << mode_name(execution) << ": saw: " << shell.seen();
 	}
+}
+
+// `.` does the last change again and nothing else, whoever ran the keys before
+// it: an alias, a widget whose function is gone, a function, a function that took
+// the terminal. And the cursor stays on a character behind each command.
+TEST(UiPtyExecution, DotAfterARedefinedKeyRepeatsTheLastChangeInBothModes) {
+	const struct {
+		const char* rc;
+		const char* keys;
+		const char* line;
+	} cases[] = {
+		{"zle -A vi-backward-char vi-forward-char", "lxl.", "line <abcf> 3 "},
+		{"zle -N vi-forward-char gone", "0lxl.", "line <acef> 2 "},
+		{"zle -A vi-delete-char vi-forward-char", "0l.", "line <cdef> 0 "},
+		{"vi-forward-char() { zle .vi-forward-char; }; zle -N vi-forward-char", "0lxl.", "line <acef> 2 "},
+		{"vi-delete-char() { zle .vi-delete-char; }; zle -N vi-delete-char", "0lxl.", "line <acef> 2 "},
+		{"w() { :; }; zle -N w; bindkey -M vicmd l w", "0xl.", "line <cdef> 0 "},
+		{":", "x", "line <abcde> 4 "},
+		{":", "0wlD", "line <abcde> 4 "},
+	};
+	for (const auto& one : cases)
+		for (const char* execution : kExecutionModes) {
+			const scratch_home home{std::string{kRc} + kLogTo + "bindkey -v; KEYTIMEOUT=1\n" + one.rc +
+			                        "\nask() { lg \"line <$BUFFER> $CURSOR $KEYMAP\"; }; zle -N ask; bindkey -M vicmd Q ask\n"};
+			shell_on_a_pty shell{home, "xterm-256color", execution};
+			ASSERT_TRUE(shell.alive()) << mode_name(execution);
+			ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": saw: " << shell.seen();
+			shell.type("abcdef");
+			ASSERT_TRUE(shell.wait_for_uncoloured("abcdef")) << mode_name(execution) << ": saw: " << shell.seen();
+			shell.type("\x1b");
+			::usleep(300'000);
+			shell.type(std::string{one.keys} + "Q");
+			EXPECT_TRUE(in_order(log_until(shell, home, "line"), {one.line})) << mode_name(execution) << one.rc;
+		}
+}
+
+// Esc instead of a motion leaves no region, and the next command's cursor is on a
+// character.
+TEST(UiPtyExecution, AnOperatorGivenUpLeavesNoRegionInBothModes) {
+	for (const char* rc : {"", "vi-delete() { zle .vi-delete; }; zle -N vi-delete\n"})
+		for (const char* execution : kExecutionModes) {
+			const scratch_home home{std::string{kRc} + kLogTo + "bindkey -v; KEYTIMEOUT=1\n" + rc +
+			                        "ask() { lg \"<$BUFFER> $CURSOR $REGION_ACTIVE\"; }; zle -N ask; bindkey -M vicmd Q ask\n"};
+			shell_on_a_pty shell{home, "xterm-256color", execution};
+			ASSERT_TRUE(shell.alive()) << mode_name(execution);
+			ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": saw: " << shell.seen();
+			shell.type("one two");
+			ASSERT_TRUE(shell.wait_for_uncoloured("one two")) << mode_name(execution) << ": saw: " << shell.seen();
+			shell.type("\x1b");
+			::usleep(300'000);
+			shell.type("d");
+			::usleep(100'000);
+			shell.type("\x1b");
+			::usleep(300'000);
+			shell.type("QxQ");
+			EXPECT_TRUE(in_order(log_until(shell, home, "tw>"), {"<one two> 6 0\n", "<one tw> 5 0\n"}))
+				<< mode_name(execution) << rc;
+		}
+}
+
+// A trap runs while the prompt waits, sees the line and has the terminal, behind a
+// hook too; a TRAPxxx that returns non-zero gives the line up, as in zsh.
+TEST(UiPtyExecution, ATrapRunsWhileThePromptWaitsAndHasTheTerminalInBothModes) {
+	const std::string rc = std::string{kRc} + kLogTo +
+	                       "tty() { [[ -t 0 ]] && lg \"$1 tty\" || lg \"$1 none\"; }\n"
+	                       "r() { [[ -t 0 ]] || HOOK=none; lg \"hook <$BUFFER>\"; }; zle -N zle-line-pre-redraw r\n"
+	                       "TRAPUSR1() { tty \"usr1 $HOOK <$BUFFER> $KEYMAP\"; BUFFER=no; false; }\n"
+	                       "trap 'tty usr2; /bin/sh -c \"[ -t 0 ] && echo sh tty\" >>$HOME/log' USR2\n"
+	                       "TRAPWINCH() { lg winch; return 1; }\n"
+	                       "TRAPCHLD() { /usr/bin/true; lg \"chld <$BUFFER>\"; }\n"
+	                       "ask() { lg \"line <$BUFFER>\"; }; zle -N ask; bindkey '^T' ask\n";
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{rc};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": saw: " << shell.seen();
+		const pid_t pid = shell.child();
+		shell.type("ab");
+		(void)log_until(shell, home, "hook <ab>");
+		::kill(pid, SIGUSR1);
+		EXPECT_TRUE(in_order(log_until(shell, home, "usr1"), {"usr1 none <ab> main tty\n"})) << mode_name(execution);
+		::kill(pid, SIGUSR2);
+		EXPECT_TRUE(in_order(log_until(shell, home, "sh tty"), {"usr2 tty\n", "sh tty\n"})) << mode_name(execution);
+		// A trap runs with the terminal as a command has it, where macOS takes Ctrl-T
+		// for itself: the key waits until the last one, for that `sh`, is over.
+		(void)log_until(shell, home, "chld <ab>");
+		::usleep(300'000);
+		shell.type("c\x14");
+		EXPECT_TRUE(in_order(log_until(shell, home, "line"), {"line <abc>\n"})) << mode_name(execution);
+		::kill(pid, SIGWINCH);
+		(void)log_until(shell, home, "winch");
+		::usleep(200'000);
+		shell.type("d\x14");
+		EXPECT_TRUE(in_order(log_until(shell, home, "line <d>"), {"winch\n", "line <d>\n"})) << mode_name(execution);
+		// A CHLD trap at the end of a job, and its own programs do not start it again.
+		shell.type("\x15/bin/sleep 0.5 &\r");
+		::usleep(100'000);
+		shell.type("ef");
+		std::string all = log_until(shell, home, "chld <ef>");
+		EXPECT_NE(all.find("chld <ef>"), std::string::npos) << mode_name(execution) << ": saw: " << shell.seen();
+		all = log_until(shell, home, "never", 50);
+		const std::size_t was = all.size();
+		all = log_until(shell, home, "never", 50);
+		EXPECT_EQ(all.size(), was) << mode_name(execution);
+	}
+}
+
+// What a Lua callback runs has the terminal, behind a hook of the line as well.
+TEST(UiPtyExecution, ALuaCallbackHasTheTerminalBehindAHookInBothModes) {
+	const std::string rc = std::string{kRc} + kLogTo +
+	                       "r() { [[ -t 0 ]] || lg \"hook <$BUFFER>\"; }; zle -N zle-line-pre-redraw r\n";
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{rc};
+		home.write_config("init.lua", "lesh.keymap.set('emacs', 'ctrl+t', function()\n"
+		                              "  lesh.cmd('[[ -t 0 ]] && lg tty || lg none')\n"
+		                              "  lesh.cmd(\"/bin/sh -c '[ -t 0 ] && echo sh tty || echo sh none' >>$HOME/log\")\n"
+		                              "end)\n");
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("ab");
+		(void)log_until(shell, home, "hook <ab>");
+		shell.type("\x14");
+		EXPECT_TRUE(in_order(log_until(shell, home, "sh "), {"hook <ab>\n", "tty\n", "sh tty\n"})) << mode_name(execution);
+	}
+}
+
+// Up is `up-line-or-history` in zsh, and lesh's own search: a function under the
+// zsh name takes the key, unless the user bound it to something.
+TEST(UiPtyExecution, UpRunsTheFunctionOfUpLineOrHistoryUnlessItIsBoundInBothModes) {
+	const std::string f = "f() { lg \"up $WIDGET\"; zle .up-line-or-history; }; zle -N up-line-or-history f\n"
+	                      "g() { lg \"down $WIDGET\"; zle .down-line-or-history; }; zle -N down-line-or-history g\n"
+	                      "ask() { lg \"line <$BUFFER>\"; }; zle -N ask; bindkey '^T' ask\n";
+	const struct {
+		std::string rc;
+		const char* log;
+	} cases[] = {
+		{f, "up up-line-or-history\nup up-line-or-history\ndown down-line-or-history\nline <true two>\n"},
+		{f + "bindkey '^[[A' up-line-or-search; bindkey '^[[B' down-line-or-search\n", "line <true two>\n"},
+		{"bindkey '^[[A' up-line-or-search; bindkey '^[[B' down-line-or-search\n" + f, "line <true two>\n"},
+		{f + "bindkey '^[[A' beginning-of-line; bindkey '^[[B' end-of-line\n", "line <>\n"},
+	};
+	for (const auto& one : cases)
+		for (const char* execution : kExecutionModes) {
+			const scratch_home home{std::string{kRc} + kLogTo + one.rc};
+			shell_on_a_pty shell{home, "xterm-256color", execution};
+			ASSERT_TRUE(shell.alive()) << mode_name(execution);
+			ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": saw: " << shell.seen();
+			shell.type("true one\r");
+			::usleep(200'000);
+			shell.type("true two\r");
+			::usleep(200'000);
+			shell.type("\x1b[A\x1b[A\x1b[B\x14");
+			EXPECT_EQ(log_until(shell, home, "line"), one.log) << mode_name(execution) << one.rc;
+		}
 }
 
 TEST(UiPtyExecution, ExitInAHookOrAWidgetIsTheSessionsStatusInBothModes) {

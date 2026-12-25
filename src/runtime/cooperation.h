@@ -36,6 +36,16 @@ namespace lesh::runtime {
 // EVERY VERB IS `noexcept`, because every one of them is called from inside the
 // executor's own control flow, which expects to return a status rather than to
 // unwind.
+// Set while descriptor 0 is /dev/null for the hooks of a line (#488): what runs
+// the user's commands or a program for something else, a Lua callback say, calls
+// this first and has the terminal there.
+inline void (*g_give_stdin_back)(void*) = nullptr;
+inline void* g_give_stdin_back_data = nullptr;
+inline void want_stdin() {
+	if (g_give_stdin_back != nullptr) [[unlikely]]
+		g_give_stdin_back(g_give_stdin_back_data);
+}
+
 class cooperation {
 public:
 	virtual ~cooperation() = default;

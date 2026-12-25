@@ -237,6 +237,8 @@ constexpr widget_row kLine[] = {
 	// history
 	{"up-line-or-history", "up_line_or_history"},
 	{"down-line-or-history", "down_line_or_history"},
+	{"up-line-or-search", "up_line_or_search"},
+	{"down-line-or-search", "down_line_or_search"},
 	{"vi-up-line-or-history", "vi_up_line_or_history"},
 	{"vi-down-line-or-history", "vi_down_line_or_history"},
 	{"up-history", "previous_history"},
@@ -474,8 +476,6 @@ constexpr widget_row kListed[] = {
 	{"vi-yank", "vi_visual_yank"},
 	{"forward-char", "forward_char"},
 	{"forward-word", "forward_word"},
-	{"up-line-or-search", "up_line_or_search"},
-	{"down-line-or-search", "down_line_or_search"},
 };
 struct table_view {
 	const widget_row* rows;

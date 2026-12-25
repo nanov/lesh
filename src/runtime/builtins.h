@@ -955,6 +955,10 @@ public:
 		// Runs with the line on the screen and the terminal in the editor's modes,
 		// as in zsh: a widget of zsh's own that the user gave a function.
 		bool in_place = false;
+		// The action of the key, where that is another one than the widget's.
+		std::string_view stands_for;
+		// A trap at the prompt: it sees the line, and what it writes there is dropped.
+		bool reads_only = false;
 	};
 	struct widget_facts {
 		std::string_view keymap = "main";
