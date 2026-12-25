@@ -1064,6 +1064,19 @@ private:
 	                                          uint32_t depth) noexcept;
 	// Words brace expansion has made for the current word; capped (#283).
 	size_t _brace_words = 0;
+	// The word of `${x:-{a,b}}` in zsh: braces in it make words of their own.
+	// True when it had some and has been expanded.
+	[[gnu::cold]] bool operand_brace_words(std::string_view word, expand_context ctx,
+	                                       tl::arena_array<std::string_view>& texts) noexcept;
+	[[gnu::cold]] std::string_view value_with_braces(std::string_view word, expand_context ctx) noexcept;
+	[[gnu::cold]] bool expand_operand_braces(std::string_view word, expand_context ctx,
+	                                         tl::arena_array<std::string_view>& out,
+	                                         expansion_status& status) noexcept;
+	// Two high bits of _brace_words, which cost an expander no member of their
+	// own: set while it runs, expand_braces then collects the words as text;
+	// and its answer to a word without a group.
+	static constexpr size_t kOperandBraces = size_t{1} << 63;
+	static constexpr size_t kNoBraceGroup = size_t{1} << 62;
 	// Where the value of a word like `if=~/x` starts, for expand_one; see
 	// tilde_in_arguments.
 	uint32_t _value_at = 0;

@@ -4490,15 +4490,19 @@ bool shell_state::fill_computed_hash(std::string_view name, std::span<const std:
                                      bool append) {
 	const zsh_hash which = computed_hash_named(name);
 	// zsh's `=` puts other aliases and named directories in place of the old
-	// ones, but nothing takes a function or an option away, and an empty list
-	// changes nothing.
+	// ones, but nothing takes a function, a command or an option away, and an
+	// empty list changes nothing in any of them.
 	const bool one_by_one = which == zsh_hash::options || which == zsh_hash::commands ||
 	                        which == zsh_hash::functions;
 	const bool written = one_by_one || which == zsh_hash::aliases ||
 	                     which == zsh_hash::galiases || which == zsh_hash::saliases ||
 	                     which == zsh_hash::nameddirs;
-	if (!written)
-		return false;  // read-only, as zsh's are
+	if (!written) {
+		// $dis_functions and the $dis_aliases three take an empty list, which
+		// changes nothing; the rest, and a list here, are read-only.
+		return pairs.empty() && (which == zsh_hash::dis_functions || which == zsh_hash::dis_aliases ||
+		                         which == zsh_hash::dis_galiases || which == zsh_hash::dis_saliases);
+	}
 	if ((pairs.size() & 1) != 0) {
 		t_refusal = kOddPairs;
 		return false;
@@ -4522,8 +4526,6 @@ bool shell_state::fill_computed_hash(std::string_view name, std::span<const std:
 		}
 		for (const tl::string& key : gone)
 			unset_table_key(which, key.view());
-	} else if (!append && which == zsh_hash::commands && !held.empty()) {
-		_commands.clear();
 	}
 	for (size_t i = 0; i < held.size(); i += 2)
 		if (!set_key(name, held[i].view(), held[i + 1].view(), false))

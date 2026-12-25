@@ -1158,6 +1158,9 @@ struct whence_options {
 	bool bodies = false;     // -f
 	bool path_only = false;  // -p
 	bool all = false;        // -a
+	// -m's: the one table to look in, a, r, f, b as `disable` has them or p, the
+	// path; '\0' looks in each until it finds one.
+	char only = '\0';
 	uint32_t indent_spaces = 0;
 	std::string_view path{};  // searched instead of $PATH, `command -p`'s
 };

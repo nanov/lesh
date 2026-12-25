@@ -42,7 +42,9 @@ struct listing_options {
 };
 
 struct events {
-	explicit events(const history_console* console) : from(console) {
+	// A script's last line is the one that runs, as far as zsh is concerned:
+	// nothing searches it or runs it again, and a number from the end is 0.
+	events(const history_console* console, bool in_script) : from(console), script(in_script) {
 		if (from != nullptr)
 			from->for_each_record_newest_first([this](const history_console::record&) {
 				++count;
@@ -56,13 +58,14 @@ struct events {
 		if (from != nullptr)
 			from->for_each_record_newest_first([&](const history_console::record& one) {
 				--number;
-				if (one.text.starts_with(text))
+				if (!(script && number == count) && one.text.starts_with(text))
 					found = number;
 				return found == 0;
 			});
 		return found;
 	}
 	const history_console* from;
+	const bool script;
 	int64_t count = 0;
 };
 
@@ -71,7 +74,9 @@ struct events {
 bool resolve(const events& all, const char* word, int64_t& out) {
 	const numeric_result number = parse_integer(std::string_view{word}, numeric_site::fc_event);
 	if (number.status == numeric_parse::ok) {
-		out = number.value < 0 ? std::max<int64_t>(all.count + 1 + number.value, 0) : number.value;
+		out = number.value >= 0 ? number.value
+		      : all.script      ? 0
+		                        : std::max<int64_t>(all.count + 1 + number.value, 0);
 		return true;
 	}
 	out = all.starting_with(word);
@@ -211,7 +216,7 @@ int run_text(shell_state& state, std::string_view text, source_runner run, void*
 } // namespace
 
 uint64_t zsh_history_number(const shell_state& state) {
-	const events all{state.history()};
+	const events all{state.history(), !state.interactive()};
 	// A script runs no line of its history.
 	return static_cast<uint64_t>(all.count) + (state.interactive() ? 1 : 0);
 }
@@ -222,8 +227,9 @@ int run_zsh_fc(shell_state& state, char** argv, source_runner run, void* self) {
 	o.list = std::strcmp(who, "history") == 0;
 	o.rerun = std::strcmp(who, "r") == 0;
 	const bool only_lists = o.list;
+	const bool takes_options = !o.rerun;
 	char** at = argv + 1;
-	for (; !o.rerun && *at != nullptr && (*at)[0] == '-' && (*at)[1] != '\0' &&
+	for (; takes_options && *at != nullptr && (*at)[0] == '-' && (*at)[1] != '\0' &&
 	       ((*at)[1] < '0' || (*at)[1] > '9');
 	     ++at) {
 		if (std::strcmp(*at, "--") == 0) {
@@ -290,7 +296,7 @@ int run_zsh_fc(shell_state& state, char** argv, source_runner run, void* self) {
 			report_zsh(who, "-R: lesh reads its own history alone");
 			return 1;
 		}
-		return write_file(state, events{state.history()}, *at, o.file == 'A');
+		return write_file(state, events{state.history(), !state.interactive()}, *at, o.file == 'A');
 	}
 
 	const char* pattern = nullptr;
@@ -301,22 +307,24 @@ int run_zsh_fc(shell_state& state, char** argv, source_runner run, void* self) {
 		}
 		pattern = *at++;
 	}
-	const events all{state.history()};
+	const events all{state.history(), !state.interactive()};
 	char** const changes = at;
 	if (!o.list)
 		while (*at != nullptr && std::strchr(*at, '=') != nullptr)
 			++at;
 	char** const changes_end = at;
 
-	// A script's last line is the one that runs: zsh stops there too.
-	if (!o.list && (!state.interactive() || run == nullptr)) {
+	const auto recurses = [] {
 		report_zsh("fc", "current history line would recurse endlessly, aborted");
 		return 1;
-	}
+	};
+	const auto is_current = [&](int64_t number) { return all.script && number >= all.count; };
 	if (o.rerun) {
 		int64_t which = all.count;
 		if (*at != nullptr && !resolve(all, *at, which))
 			return 1;
+		if (run == nullptr || is_current(which))
+			return recurses();
 		tl::string text;
 		bool found = false;
 		int64_t number = all.count + 1;
@@ -328,7 +336,7 @@ int run_zsh_fc(shell_state& state, char** argv, source_runner run, void* self) {
 				return !found;
 			});
 		if (!found) {
-			report_zsh("fc", "no such event: %lld", static_cast<long long>(which == 0 ? 1 : which));
+			report_zsh("fc", "no such event: %lld", static_cast<long long>(which == 0 && !all.script ? 1 : which));
 			return 1;
 		}
 		if (!replace_words(changes, changes_end, text)) {
@@ -342,13 +350,27 @@ int run_zsh_fc(shell_state& state, char** argv, source_runner run, void* self) {
 		report_zsh("fc", "too many arguments");
 		return 1;
 	}
-	int64_t first = o.list ? all.count - (state.interactive() ? 15 : 16) : all.count;
-	int64_t last = all.count;
+	// What may run again: all but a script's last line. Without an event a
+	// script edits its first one, as zsh's negative default ends up there.
+	const int64_t newest = o.list || !all.script ? all.count : all.count - 1;
+	int64_t first = o.list ? std::max<int64_t>(all.count - (all.script ? 16 : 15), 1)
+	                       : all.script ? 1 : newest;
+	int64_t last = o.list ? newest : first;
 	if (at[0] != nullptr) {
 		if (!resolve(all, at[0], first) || (at[1] != nullptr && !resolve(all, at[1], last)))
 			return 1;
 		if (at[1] == nullptr && !o.list)
 			last = first;
+	}
+	if (!o.list) {
+		if (o.reverse || first > last) {
+			report_zsh("fc", "history events can't be executed backwards, aborted");
+			return 1;
+		}
+		if (at[0] != nullptr && at[1] != nullptr)
+			last = std::min(last, newest);
+		if (run == nullptr || is_current(std::max(first, last)))
+			return recurses();
 	}
 	// `fc -l 5 2` is the same events, the other way round.
 	if (at[0] != nullptr && at[1] != nullptr && first > last) {
@@ -359,7 +381,7 @@ int run_zsh_fc(shell_state& state, char** argv, source_runner run, void* self) {
 		if (at[0] != nullptr && at[1] != nullptr && first != last)
 			report_zsh("fc", "no events in that range");
 		else
-			report_zsh("fc", "no such event: %lld", static_cast<long long>(first < 1 ? 1 : first));
+			report_zsh("fc", "no such event: %lld", static_cast<long long>(first < 1 && !all.script ? 1 : first));
 		return 1;
 	}
 

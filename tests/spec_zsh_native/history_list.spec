@@ -25,3 +25,21 @@ print -s a; ( print -s b ); fc -l 1
 
 --- $reswords
 print $#reswords ${${reswords[(r)if]}} ${reswords[(I)nosuch]}; print $#dis_reswords; disable -r time; print $dis_reswords
+
+--- the last entry of a script counts as the line that runs
+print -s 'print one'; print -s 'print two'; print -s 'print three'; fc -s 'print o'; r 'print o'; fc -s -- -1; echo $?; fc -s 2; fc -s 3; echo $?; fc -s one=ONE 1; r two=x 2; fc -s zz=x 1; echo $?; fc -s 'print t'; print $HISTCMD; fc -l print
+
+--- a number from the end is 0 there
+for i in a b c d; do print -s echo $i; done; for n in -1 -4 -9 0 4 5 '-1 -1' '-1 4' '3 -1' '-1 1'; do fc -ln -- ${=n} 2>/dev/null; print "$n: $?"; done
+
+--- an event no line begins with
+print -s 'print a'; for w in echo pri; do fc -s $w; r $w; fc -e - $w; fc -l $w; done 2>&1 | sed 's/^[^:]*://'; fc -l; echo $?
+
+--- a line run again in a function
+print -s 'print one'; print -s x; f() { fc -s 1; echo in $?; }; f 2>/dev/null
+
+--- an editor over events in a script
+for w in a b c d; do print -s echo $w; done; for n in '' 2 4 -1 '1 2' '2 4' '3 1' '-r 1 3'; do print "[$n]"; fc -e true ${=n} 2>/dev/null; print $?; done
+
+--- an editor with one event or none
+fc -e true; echo $?; print -s a; fc -e true; echo $?

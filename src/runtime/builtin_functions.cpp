@@ -17,6 +17,8 @@
 #include "leshtl/string.h"
 #include "leshtl/vector.h"
 
+#include <dirent.h>
+#include <algorithm>
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
@@ -407,6 +409,40 @@ builtin_result typeset_functions(shell_state& state, char** argv) {
 // (`whence -ca`), `type` (`whence -v`) and `command -v`: what each name runs
 // as, in the command search's order - alias, reserved word, function, builtin,
 // file - the first answer only unless `-a`.
+namespace {
+
+// The commands of $PATH and of `hash` whose name the pattern matches, sorted.
+tl::vector<tl::small_string> commands_matching(const shell_state& state, std::string_view pattern) {
+	tl::vector<tl::small_string> names;
+	const auto take = [&](std::string_view name) {
+		if (state.name_matches(pattern, name))
+			names.emplace_back(name);
+	};
+	std::string_view path = state.search_path();
+	state.commands().for_each_now(path, [&](std::string_view name, const auto&) { take(name); });
+	while (!path.empty()) {
+		const size_t colon = path.find(':');
+		const tl::string dir{path.substr(0, colon)};
+		path = colon == std::string_view::npos ? std::string_view{} : path.substr(colon + 1);
+		DIR* const open = dir.view().starts_with('/') ? ::opendir(dir.c_str()) : nullptr;
+		if (open == nullptr)
+			continue;
+		while (const dirent* const one = ::readdir(open))
+			take(one->d_name);
+		::closedir(open);
+	}
+	std::sort(names.begin(), names.end(), [](const tl::small_string& a, const tl::small_string& b) {
+		return a.view() < b.view();
+	});
+	const auto same = [](const tl::small_string& a, const tl::small_string& b) {
+		return a.view() == b.view();
+	};
+	names.erase(std::unique(names.begin(), names.end(), same), names.end());
+	return names;
+}
+
+} // namespace
+
 builtin_result builtin_whence(shell_state& state, char** argv) {
 	const std::string_view who{argv[0]};
 	whence_options o;
@@ -451,20 +487,24 @@ builtin_result builtin_whence(shell_state& state, char** argv) {
 	}
 	if (!match)
 		return whence_names(state, o, argv + i);
-	int status = 0;
-	for (char** at = argv + i; *at != nullptr; ++at) {
-		bool any = false;
-		for (const std::string_view name : state.function_names())
-			if (state.name_matches(*at, name)) {
-				any = true;
-				tl::string one{name};
-				char* const names[] = {one.data(), nullptr};
-				(void)whence_names(state, o, names);
+	// Every name of every table, a table at a time.
+	bool any = false;
+	for (char** at = argv + i; *at != nullptr; ++at)
+		for (const char table : std::string_view{"arfbp"}) {
+			if (o.path_only && table != 'p')
+				continue;
+			o.only = table;
+			const tl::vector<tl::small_string> names =
+				table == 'p' ? commands_matching(state, *at) : state.names_disabled(table, false);
+			for (const tl::small_string& name : names) {
+				if (table != 'p' && !state.name_matches(*at, name.view()))
+					continue;
+				tl::string one{name.view()};
+				char* const names_of_one[] = {one.data(), nullptr};
+				any = whence_names(state, o, names_of_one).status == 0 || any;
 			}
-		if (!any)
-			status = 1;
-	}
-	return {status, control_flow::normal, 1, failure_kind::operational};
+		}
+	return {any ? 0 : 1, control_flow::normal, 1, failure_kind::operational};
 }
 
 namespace {
@@ -541,7 +581,8 @@ builtin_result whence_names(shell_state& state, const whence_options& o, char* c
 	const auto answer = [&](std::string_view name) -> bool {
 		bool found = false;
 		if (!o.path_only) {
-			if (std::string_view value; state.find_alias(name, value)) {
+			const auto in = [&](char table) { return o.only == '\0' || o.only == table; };
+			if (std::string_view value; in('a') && state.find_alias(name, value)) {
 				found = true;
 				const bool global = state.alias_is_global(name);
 				if (mode == 'v')
@@ -560,7 +601,7 @@ builtin_result whence_names(shell_state& state, const whence_options& o, char* c
 				} else
 					line(value, {}, {});
 			}
-			if (std::string_view suffix, value; state.suffix_alias_of(name, suffix, value)) [[unlikely]] {
+			if (std::string_view suffix, value; o.only == '\0' && state.suffix_alias_of(name, suffix, value)) [[unlikely]] {
 				found = true;
 				if (mode == 'v')
 					line(suffix, " is a suffix alias for ", value);
@@ -571,14 +612,15 @@ builtin_result whence_names(shell_state& state, const whence_options& o, char* c
 				else
 					line(value, {}, {});
 			}
-			if ((!found || o.all) && syntax::is_reserved_word(name)) {
+			if ((!found || o.all) && in('r') &&
+			    (o.only != '\0' || syntax::is_reserved_word(name))) {
 				found = true;
 				if (mode == 'v') line(name, " is a reserved word", {});
 				else if (mode == 'c') line(name, ": shell reserved word", {});
 				else if (mode == 'w') line(name, ": reserved", {});
 				else line(name, {}, {});
 			}
-			if (!found || o.all) {
+			if ((!found || o.all) && in('f')) {
 				if (const shell_state::function_definition* def = state.lookup_function(name)) {
 					found = true;
 					if (mode == 'w')
@@ -597,7 +639,7 @@ builtin_result whence_names(shell_state& state, const whence_options& o, char* c
 						line(name, {}, {});
 				}
 			}
-			if ((!found || o.all) && classify_builtin(state, name) != builtin_kind::none) {
+			if ((!found || o.all) && in('b') && classify_builtin(state, name) != builtin_kind::none) {
 				found = true;
 				if (mode == 'v') line(name, " is a shell builtin", {});
 				else if (mode == 'c') line(name, ": shell built-in command", {});
@@ -605,7 +647,7 @@ builtin_result whence_names(shell_state& state, const whence_options& o, char* c
 				else line(name, {}, {});
 			}
 		}
-		if ((!found || o.all) && !name.empty()) {
+		if ((!found || o.all) && !name.empty() && (o.only == '\0' || o.only == 'p')) {
 			const auto say = [&](const char* path, bool hashed) {
 				found = true;
 				if (mode == 'w') {
@@ -643,7 +685,7 @@ builtin_result whence_names(shell_state& state, const whence_options& o, char* c
 					});
 			}
 		}
-		if (!found) {
+		if (!found && o.only == '\0') {
 			if (mode == 'v' || mode == 'c') line(name, " not found", {});
 			else if (mode == 'w') line(name, ": none", {});
 		}

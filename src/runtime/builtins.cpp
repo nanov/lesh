@@ -2210,6 +2210,11 @@ builtin_result run_declaration(shell_state& state, char** argv, bool make_readon
 			return refuse_name(state, keyword, name);
 		state.keep_temporary(name);
 		if (eq != std::string_view::npos) {
+			if (state.is_array(name) && state.like_zsh()) [[unlikely]] {
+				report_zsh(keyword, "%.*s: inconsistent type for assignment",
+				           static_cast<int>(name.size()), name.data());
+				return {1, control_flow::exit_shell, 1, failure_kind::aborts};
+			}
 			const bool ok = make_readonly ? state.set(name, arg.substr(eq + 1))
 			                              : state.set_exported(name, arg.substr(eq + 1));
 			if (!ok) {

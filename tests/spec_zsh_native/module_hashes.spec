@@ -34,3 +34,12 @@ c=3
 z=9
 X=y
 txt=cat
+
+--- an empty list empties none of them
+f() { :; }; aliases=(ll x q r); aliases=(); print ${(ok)aliases}; galiases=(G x); galiases=(); print ${(k)galiases}; saliases=(s x); saliases=(); print ${(k)saliases}; functions=(); print ${(k)functions}; nameddirs=(a /usr); nameddirs=(); print ${(k)nameddirs}; options=(autocd on); options=(); print $options[autocd]; commands=(zz /bin/ls); commands=(); print $+commands[zz]
+
+--- nor what `disable` put away
+f() { :; }; alias a=b; alias -g g=b; alias -s s=b; disable -a a g; disable -s s; disable -f f; dis_aliases=(); dis_galiases=(); dis_saliases=(); dis_functions=(); print ${(k)dis_aliases} ${(k)dis_galiases} ${(k)dis_saliases} ${(k)dis_functions}
+
+--- a list of commands adds to them
+hash xx=/bin/ls; commands=(yy /bin/cat); print ${+commands[xx]} ${+commands[yy]} $commands[yy]

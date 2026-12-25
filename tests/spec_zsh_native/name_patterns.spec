@@ -12,3 +12,12 @@ f1(){}; f2(){}; g(){}; unfunction -m 'f<1-1>' 'zz*'; print $? ${(ok)functions}; 
 
 --- enable, disable and hash -d
 setopt extendedglob; disable -m 'l(#c0,1)imit'; print ${(k)dis_builtins}; enable -m '*(limit)'; print $#dis_builtins; hash -d q1=/usr q2=/bin; hash -dm 'q<1-1>'; unhash -dm 'q<2->'; hash -d
+
+--- whence -m looks in every table
+whence -m 'ech?'; whence -vm 'ech?' 'i[fn]'; whence -wm 'ech?' 'fol?'; which -m 'ech?'; where -m 'ech?'; type -m 'ech?'; whence -pm 'ech?'; whence -m 'chdi?' 'push?'
+
+--- whence -m and what each name is
+f1() { :; }; alias ech2=x; alias -g f=1; f() { print hi; }; hash qqq=/bin/ls; whence -m 'f[0-9]' 'ech?'; whence -cm f; whence -fm f; whence -vm qqq; whence -wm qqq; whence -pm f ls; echo $?
+
+--- whence -m's status
+whence -m zz; echo $?; whence -m zz echo; echo $?; whence -m echo zz; echo $?; whence -m; echo $?

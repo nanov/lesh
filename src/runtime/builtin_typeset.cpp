@@ -653,7 +653,7 @@ void put_bash_listed(output_sink& out, std::string_view text) {
 }
 
 // `typeset -p`: a declaration that reads back.
-// `posix_readonly` is `readonly -p`'s under posixbuiltins, which names itself.
+// `posix_readonly` is `readonly -p`'s, which names itself under posixbuiltins.
 void put_declaration(output_sink& out, const shell_state& state, const described& d, int style,
                      bool posix_readonly = false) {
 	if (state.opts().on(zsh_opt::opt::basharrays)) [[unlikely]] {
@@ -661,7 +661,8 @@ void put_declaration(output_sink& out, const shell_state& state, const described
 		return;
 	}
 	const uint32_t current = state.scope_level();
-	posix_readonly = posix_readonly && !(d.exported && !d.is_array);
+	posix_readonly = posix_readonly && !(d.exported && !d.is_array) && state.like_zsh() &&
+	                 state.opts().on(zsh_opt::opt::posixbuiltins);
 	if (posix_readonly)
 		out.put("readonly");
 	else if (current > 0 && d.level >= current)
@@ -1184,6 +1185,23 @@ void list_bash_variables(const shell_state& state, output_sink& out) {
 	return false;
 }
 
+namespace {
+
+[[gnu::cold, gnu::noinline]] builtin_result refuse_scalar(const shell_state& state, std::string_view who,
+                                                          std::string_view name) {
+	complain(state, who, "%.*s: inconsistent type for assignment", static_cast<int>(name.size()),
+	         name.data());
+	return kAborts;
+}
+
+// `local path=` is an empty array, where `path=` has one empty element.
+[[gnu::cold, gnu::noinline]] bool made_empty_list(shell_state& state, std::string_view name) {
+	shell_state::tie_view t;
+	return state.tie_of(name, t) && name == t.array && state.set_array(name, {});
+}
+
+} // namespace
+
 builtin_result builtin_typeset(shell_state& state, char** argv) {
 	const std::string_view who{argv[0]};
 	// `-f` and `+f` are about functions, not variables, and so is bash's
@@ -1322,8 +1340,7 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 			for (const auto& row : rows)
 				if ((row.assigned || o.print) && listed(row))
 					put_listing(out, state, describe(state, row), how, o.print_style,
-					            readonly_builtin && state.like_zsh() &&
-					                state.opts().on(zsh_opt::opt::posixbuiltins));
+					            readonly_builtin);
 			return {0};
 		}
 		for (char** p = first; *p != nullptr; ++p) {
@@ -1442,7 +1459,8 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 	for (char** p = first; *p != nullptr; ++p) {
 		const auto index = static_cast<size_t>(p - argv);
 		const shell_state::declaration_operand* op = operand_for(index);
-		const std::string_view arg = state.argument(*p);
+		// With `op` the value is not read from the word, so a NUL is not asked for.
+		const std::string_view arg = op != nullptr ? std::string_view{*p} : state.argument(*p);
 		std::string_view name = arg;
 		std::string_view value;
 		bool has_value = op != nullptr;
@@ -1563,9 +1581,7 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 				continue;
 			}
 			if (has_value && op == nullptr && !o.changes() && state.is_array(name)) {
-				complain(state, who, "%.*s: inconsistent type for assignment",
-				         static_cast<int>(name.size()), name.data());
-				return kAborts;
+				return refuse_scalar(state, who, name);
 			}
 		}
 		const bool hides = o.is_private && make_local;
@@ -1688,9 +1704,18 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 
 		const bool list = op != nullptr && op->list;
 		const bool bash = state.opts().on(zsh_opt::opt::basharrays);
+		// zsh takes no scalar for a name that holds an Array or a hash, or, here
+		// and below, for one it is told to make: the error abort.
+		const auto refused = [&] { return has_value && !list && !bash; };
+		if (!created) {
+			if (refused() && state.is_array(name)) [[unlikely]]
+				return refuse_scalar(state, who, arg.substr(0, arg.find('=')));
+		}
 		bool unassigned = false;  // bash's `declare -a a`, which has no value
 		// -A (#365): zsh makes whatever the name held an empty hash; bash
 		// keeps a scalar's value as key 0 and refuses an indexed Array.
+		if (o.assoc && refused()) [[unlikely]]
+			return refuse_scalar(state, who, arg.substr(0, arg.find('=')));
 		if (o.assoc && !state.is_hash(name)) {
 			if (bash && state.is_array(name)) {
 				complain(state, who, "%.*s: cannot convert indexed to associative array",
@@ -1709,6 +1734,8 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 			}
 		}
 		// -a on a hash: zsh's empty indexed Array, bash's refusal.
+		if (o.array && refused()) [[unlikely]]
+			return refuse_scalar(state, who, arg.substr(0, arg.find('=')));
 		if (o.array && state.is_hash(name)) {
 			if (bash) {
 				complain(state, who, "%.*s: cannot convert associative to indexed array",
@@ -1852,24 +1879,8 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 					state.mark_readonly(name);
 				continue;
 			}
-			if (created && make_local && !list && !bash &&
-			    (op != nullptr ? op->values[0].view() : value).empty()) [[unlikely]] {
-				// `local path=` is an empty array, where `path=` has one empty element.
-				if (shell_state::tie_view t; state.tie_of(name, t) && name == t.array) {
-					(void)state.set_array(name, {});
-					if (o.readonly_on)
-						state.mark_readonly(name);
-					continue;
-				}
-			}
 			if (hash && !list) {
-				// bash's `declare -A h=v` is `h[0]=v`; zsh refuses a scalar.
-				if (!bash) {
-					complain(state, who, "%.*s: inconsistent type for assignment",
-					         static_cast<int>(name.size()), name.data());
-					status = 1;
-					continue;
-				}
+				// bash's `declare -A h=v` is `h[0]=v`; zsh refused it above.
 				ok = state.set_key(name, "0", op != nullptr ? std::string_view{op->values[0]} : value);
 			} else if (list && append && hash) {
 				ok = true;
@@ -1890,7 +1901,11 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 				                                              : value};
 				ok = state.set_array(name, one);
 			} else {
-				ok = state.set(name, op != nullptr ? std::string_view{op->values[0]} : value);
+				if (op != nullptr)
+					value = op->values[0].view();
+				if (value.empty()) [[unlikely]]
+					ok = created && make_local && !bash && made_empty_list(state, name);
+				ok = ok || state.set(name, value);
 			}
 			if (!ok) {
 				const bool aborts = list && (bash_shell || state.like_zsh());

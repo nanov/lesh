@@ -47,3 +47,15 @@ emulate sh; x='{a'; eval 'echo ${x#{} "${x#{}"'
 
 --- the ksh emulation
 emulate ksh; x='{a'; eval 'echo ${x:-{q}} ${x#\{}'
+
+--- braces in the word of a default make words
+unset u; v=1; print -rl -- ${u:-{a,b}} "${u:-{a,b}}" ${u:-x{a,b}y} p${u-{a,b}}s ${v:+{c,d}} ${u:-{1..3}} ${u:-{a}} ${u:-a,b} ${${u:-{a,b}}} ${u:-'{a,b}'} ${u:-\{a,b\}} ${u:-{$v,"$v 2"}}
+
+--- a default's braces in an assignment, a list and a loop
+unset u w; x=${u:-{a,b}}; print -r -- $x; a=(${u:-{a,b}{1,2}}); print $#a $a; for i in ${u:-{1..2}}; do print $i; done; print ${u:-${w:-{a,b}}}; setopt ignorebraces; print ${u:-{a,b}}
+
+--- a default's braces with globs, patterns, flags and empty words
+unset u; cd /; print ${u:-/{us,bi}[rn]} ${u:-{"*",/us*}}; print -rl -- p${u:-{,a}}s ${u:-{a,}}x ${u:-{,}} ${u:-{a\,b,c}}; [[ "a b" == ${u:-{a,b}} ]]; echo $?; print ${(U)u:-{a,b}} ${(j:-:)${u:-{a,b}}} ${#${u:-{a,b}}}; a=(1 2); print ${a:+{x,y}}z ${a[5]:-{x,y}} "${a[@]:+{x,y}}"; print ${u:=x{1,2}}; print -r -- "$u"
+
+--- a brace inside a nested expansion in double quotes is a byte
+unset u; print "${${u:-{a,b}}}" "${(U)${u:-{a}}y}" "${#${u:-{a,b}}}"; u=1; print "${${u:-{a}}}" "${(@)${u:-"{a,b}"}}"
