@@ -86,6 +86,10 @@ private:
 			// Out of the group that ctest or a Ctrl-C kills, and holding nothing
 			// of the test's: neither its output nor another pipe's end.
 			(void)::setsid();
+			// And no child of the test's: with SIGCHLD ignored any waitpid waits
+			// until no child is left.
+			if (::fork() != 0)
+				::_exit(0);
 			const int from = ::dup2(ends[0], 0);
 			for (int fd = 1; fd < 256; ++fd)
 				(void)::close(fd);
@@ -107,6 +111,8 @@ private:
 			::_exit(0);
 		}
 		::close(ends[0]);
+		while (pid > 0 && ::waitpid(pid, nullptr, 0) == -1 && errno == EINTR) {
+		}
 		return ends[1];
 	}
 };
