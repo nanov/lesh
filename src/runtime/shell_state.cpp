@@ -1656,6 +1656,8 @@ void shell_state::start_as_zsh(bool interactive) {
 			if (variable* const prompt = _vars.find(name);
 			    prompt != nullptr && (prompt->value.view() == "$ " || prompt->value.view() == "> "))
 				prompt->value.clear();
+	if (variable* const parent = _vars.find("PPID"); parent != nullptr)
+		parent->readonly = true;
 	for (const auto& [name, value] : {std::pair{std::string_view{"ZSH_VERSION"}, kZshVersion},
 	                                  std::pair{std::string_view{"LESH_VERSION"}, std::string_view{LESH_VERSION}}})
 		if (const variable* const inherited = _vars.find(name);
@@ -1667,7 +1669,7 @@ void shell_state::start_as_zsh(bool interactive) {
 // `$PPID` the shell that started it.
 void shell_state::become_a_shell() {
 	_pid = static_cast<int>(::getpid());
-	_vars.insert_or_assign("PPID", variable{tl::decimal{::getppid()}, false});
+	_vars.insert_or_assign("PPID", variable{tl::decimal{::getppid()}, false, like_zsh()});
 }
 
 [[gnu::cold, gnu::noinline]] bool shell_state::refuses_write(std::string_view name) const {

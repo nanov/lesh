@@ -34,3 +34,12 @@ RANDOM=3; SECONDS=0; echo $SECONDS
 ( TTYIDLE=3; echo no ); echo $? ${(t)TTYIDLE} ${+parameters[TTY]}
 f() { local TTY=3; echo $TTY; }; f; unset TTY; echo ${TTY-u}
 ) 2>&1 | sed -E 's/^([+]?)(zsh|lesh):/\1X:/'
+
+--- PPID is the shell's own
+(
+( PPID=3; echo no ); echo $?
+( typeset PPID=3; echo no ); echo $?
+( unset PPID ); echo $?
+readonly -p | grep -c PPID; typeset -r | grep -c PPID; echo ${(t)PPID}
+(emulate sh -c 'PPID=3; echo no' 2>/dev/null); echo done
+) 2>&1 | sed -E 's/^([+]?)(zsh|lesh):/\1X:/'

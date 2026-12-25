@@ -51,3 +51,14 @@ echo a | cat
 
 --- command substitution in the new front end
 echo $(echo inner)
+
+--- `end` is an ordinary word
+end() { echo "x$1"; }
+end 1; { end 2; }; ( end 3 ); if true; then end 4; fi
+for end in 1 2; do end $end; done
+while end 5; do break; done
+case end in end) echo c;; esac
+end=7; echo $end; echo end; end | cat
+unset -f end
+alias end='echo aliased'
+end 8

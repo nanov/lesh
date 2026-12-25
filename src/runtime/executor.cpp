@@ -595,7 +595,7 @@ void flush_command_streams() {
 // `./x: bad interpreter: /nosuch: no such file or directory`. The search passes
 // one over, so a name it did not find is looked for again.
 bool report_bad_interpreter(const shell_state& state, const char* name, int failure) {
-	const auto refuses = [failure](const char* file) {
+	const auto refuses = [failure, &state](const char* file) {
 		const int fd = ::open(file, O_RDONLY | O_CLOEXEC);
 		if (fd < 0)
 			return false;
@@ -614,7 +614,11 @@ bool report_bad_interpreter(const shell_state& state, const char* name, int fail
 		const bool cr = text.ends_with('\r');
 		text.remove_suffix(cr ? 1 : 0);
 		const char* const reason = std::strerror(failure);
-		report_zsh({}, "%s: bad interpreter: %.*s%s: %c%s", file, static_cast<int>(text.size()),
+		if (state.current_emulation().shell == emulation::bash)
+			report("%s: %.*s%s: bad interpreter: %s", file, static_cast<int>(text.size()),
+			       text.data(), cr ? "^M" : "", reason);
+		else
+			report_zsh({}, "%s: bad interpreter: %.*s%s: %c%s", file, static_cast<int>(text.size()),
 		           text.data(), cr ? "^M" : "", reason[0] | 0x20, reason + 1);
 		return true;
 	};
@@ -655,6 +659,9 @@ int report_exec_failure(const char* name, int failure) {
 	if (name[0] == '\0' && state != nullptr &&
 	    state->current_emulation().shell == emulation::bash)
 		failure = ENOENT;
+	if (state != nullptr && state->current_emulation().shell == emulation::bash &&
+	    report_bad_interpreter(*state, name, failure))
+		return 126;
 	report("%s: %s", name, failure == ENOENT ? "not found" : std::strerror(failure));
 	return failure == ENOENT ? 127 : 126;
 }
@@ -816,14 +823,14 @@ bool tree_walking_executor::apply_redirection(const tree& t, node_index n,
 	                    (op_token.kind == token_kind::great || op_token.kind == token_kind::dgreat ||
 	                     op_token.kind == token_kind::clobber || op_token.kind == token_kind::less) &&
 	                    !_state.opts().on(zsh_opt::opt::ignorebraces);
-	// The usual `>$log`: a scalar is the target as it stands.
-	std::string_view scalar;
-	const bool is_scalar = target_text.size() > 1 && target_text[0] == '$' &&
-	                       self.children_count == 1 && scalar_target(target_text, scalar);
+	// Most targets are one word that can be read without the expander.
+	std::string_view simple;
+	tl::arena_array<char> joined{_pool, 0};  // `simple` may view it
+	const bool is_simple = self.children_count == 1 && read_simple_target(target_text, joined, simple);
 	// zsh globs a file operator's target too; under nomatch (#338) one that
 	// matches nothing is an error, and one that matches is the file it names.
 	// And bash's `>"$@"` is as many targets as it has fields.
-	const bool globbed = !braced && !is_scalar && self.children_count == 1 &&
+	const bool globbed = !braced && !is_simple && self.children_count == 1 &&
 	                     (may_glob_target(target_text, word_splits::any) ||
 	                      (_state.opts().on(zsh_opt::opt::basharrays) &&
 	                       target_text.find('@') != std::string_view::npos &&
@@ -843,8 +850,8 @@ bool tree_walking_executor::apply_redirection(const tree& t, node_index n,
 	}
 	if (!fields.empty()) [[unlikely]] {
 		// Started before the fork: the operand as the shell expanded it.
-	} else if (is_scalar) {
-		fields.push(scalar);
+	} else if (is_simple) {
+		fields.push(simple);
 	} else if (braced || process_sub) [[unlikely]] {
 		(void)ex.expand_word(t, t.child_of(self, 0), fields);
 	} else if (globbed) [[unlikely]] {
@@ -7976,17 +7983,135 @@ bool tree_walking_executor::bash_target_may_split(std::string_view text) const {
 	return false;
 }
 
-bool tree_walking_executor::scalar_target(std::string_view text, std::string_view& value) const {
-	std::string_view name = text.substr(1);
-	if (name[0] == '{' && name.size() > 2 && name.back() == '}')
-		name = name.substr(1, name.size() - 2);
-	if (!string_utils::is_valid_var_name_first_char(static_cast<unsigned char>(name[0])) ||
-	    _state.opts().on(zsh_opt::opt::globsubst) || _state.opts().on(zsh_opt::opt::shwordsplit))
+namespace {
+// Bytes that stand for themselves in a word wherever they are.
+constexpr auto kPlainBytes = [] {
+	std::array<bool, 256> plain{};
+	for (int c = 0; c < 128; ++c)
+		plain[static_cast<size_t>(c)] = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
+		                                (c >= 'A' && c <= 'Z') || c == '/' || c == '.' ||
+		                                c == '_' || c == '-' || c == '+' || c == ',' || c == '%';
+	return plain;
+}();
+constexpr bool is_plain(char c) noexcept { return kPlainBytes[static_cast<unsigned char>(c)]; }
+
+// `${x%.*}`, `${x##*/}` and `${x%.txt}`: an operator and plain text, with at most
+// a `*` at the open end. False for any other trim.
+bool trim_plainly(std::string_view& value, std::string_view trim) noexcept {
+	if (trim.empty() || (trim[0] != '%' && trim[0] != '#'))
 		return false;
-	for (const char c : name)
-		if (!string_utils::is_valid_var_name_non_first_char(static_cast<unsigned char>(c)))
+	const char side = trim[0];
+	const bool longest = trim.size() > 1 && trim[1] == side;
+	trim.remove_prefix(longest ? 2 : 1);
+	const bool open = !trim.empty() && (side == '%' ? trim.back() : trim.front()) == '*';
+	if (open)
+		side == '%' ? trim.remove_suffix(1) : trim.remove_prefix(1);
+	if (trim.empty() || trim[0] == '%' || !std::all_of(trim.begin(), trim.end(), is_plain))
+		return false;
+	if (!open) {
+		if (side == '%' ? value.ends_with(trim) : value.starts_with(trim))
+			side == '%' ? value.remove_suffix(trim.size()) : value.remove_prefix(trim.size());
+		return true;
+	}
+	// The shortest tail from the last one, the shortest head up to the first.
+	const size_t at = longest == (side == '%') ? value.find(trim) : value.rfind(trim);
+	if (at != std::string_view::npos)
+		value = side == '%' ? value.substr(0, at) : value.substr(at + trim.size());
+	return true;
+}
+} // namespace
+
+// One walk that both reads the target and puts it together: `/dev/null`,
+// `$log`, `"$dir/$name.txt"`. It stops at anything else, and the general way
+// starts over.
+bool tree_walking_executor::read_simple_target(std::string_view text, tl::arena_array<char>& joined,
+                                               std::string_view& value) const {
+	const bool values_split = _state.opts().on(zsh_opt::opt::globsubst) ||
+	                          _state.opts().on(zsh_opt::opt::shwordsplit);
+	value = {};
+	const auto add = [&](std::string_view piece) {
+		if (value.empty()) {
+			value = piece;
+			return;
+		}
+		if (joined.empty())
+			std::memcpy(joined.extend(value.size() + piece.size()), value.data(), value.size());
+		else
+			(void)joined.extend(piece.size());
+		std::memcpy(joined.end() - piece.size(), piece.data(), piece.size());
+		value = {joined.data(), joined.size()};
+	};
+	bool quoted = false;
+	for (size_t i = 0; i < text.size();) {
+		const size_t start = i;
+		while (i < text.size() && is_plain(text[i]))
+			++i;
+		if (i != start) {
+			add(text.substr(start, i - start));
+			continue;
+		}
+		if (text[i] == '"') {
+			quoted = !quoted;
+			++i;
+			continue;
+		}
+		if (text[i] == '\'' && !quoted) {
+			const size_t end = text.find('\'', i + 1);
+			// `'a''b'` holds a quote under rcquotes.
+			if (end == std::string_view::npos || (end + 1 < text.size() && text[end + 1] == '\''))
+				return false;
+			add(text.substr(i + 1, end - i - 1));
+			i = end + 1;
+			continue;
+		}
+		if (text[i] != '$' || (values_split && !quoted))
 			return false;
-	return _state.lookup(name, value);
+		const bool brace = ++i < text.size() && text[i] == '{';
+		i += brace ? 1 : 0;
+		const size_t from = i;
+		if (i >= text.size() ||
+		    !string_utils::is_valid_var_name_first_char(static_cast<unsigned char>(text[i])))
+			return false;
+		while (i < text.size() &&
+		       string_utils::is_valid_var_name_non_first_char(static_cast<unsigned char>(text[i])))
+			++i;
+		const std::string_view name = text.substr(from, i - from);
+		std::string_view piece;
+		// $RANDOM gives another number the second time.
+		if (name.ends_with("RANDOM"))
+			return false;
+		const bool set = _state.lookup(name, piece);
+		// `${x:-word}`, the word plain.
+		if (brace && i + 1 < text.size() && (text[i] == ':' || text[i] == '-')) [[unlikely]] {
+			const bool colon = text[i] == ':';
+			i += colon ? 1 : 0;
+			const size_t end = text.find('}', i);
+			if (text[i] != '-' || end == std::string_view::npos || (!set && _state.is_array(name)))
+				return false;
+			const std::string_view word = text.substr(i + 1, end - i - 1);
+			if (!std::all_of(word.begin(), word.end(), is_plain))
+				return false;
+			add(set && !(colon && piece.empty()) ? piece : word);
+			i = end + 1;
+			continue;
+		}
+		if (!set)
+			return false;
+		if (!brace) {
+			// `$x[1]` and `$x:h`.
+			if (i < text.size() && (text[i] == '[' || text[i] == ':'))
+				return false;
+		} else if (i < text.size() && text[i] == '}') {
+			++i;
+		} else {
+			const size_t end = text.find('}', i);
+			if (end == std::string_view::npos || !trim_plainly(piece, text.substr(i, end - i)))
+				return false;
+			i = end + 1;
+		}
+		add(piece);
+	}
+	return !quoted;
 }
 
 // `text[at]` is an unquoted `$`: whether it can give several words.

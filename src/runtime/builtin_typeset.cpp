@@ -1283,7 +1283,9 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 			       (!o.export_on || row.exported) && (!o.array || (row.is_array && !row.is_hash)) &&
 			       (!o.assoc || row.is_hash) &&
 			       (o.on == 0 || (!row.is_reference && (state.attributes(row.name) & o.on) == o.on));
-		return (!readonly_builtin || row.readonly) && (!export_builtin || row.exported);
+		// zsh's `readonly -p` leaves out what the shell itself keeps read-only.
+		return (!readonly_builtin || (row.readonly && (row.name != "PPID" || !state.like_zsh()))) &&
+		       (!export_builtin || row.exported);
 	};
 
 	output_sink out{state.captured_output()};
@@ -1358,7 +1360,10 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 			for (const auto& row : rows) {
 				if (!row.assigned || !listed(row) || !state.name_matches(pattern, row.name))
 					continue;
-				if (o.changes()) {
+				if (o.changes() || o.not_global) {
+					// zsh's `typeset +g -m`: each of them becomes a local without a value.
+					if (o.not_global && state.like_zsh() && state.scope_level() > 0)
+						(void)state.make_local(row.name, (o.show & shell_state::hidden) != 0);
 					if ((o.show | o.show_off) != 0)
 						state.change_display_flags(row.name, o.show, o.show_off);
 					if (o.numeric && (o.on & attr::attr_integer) != 0)

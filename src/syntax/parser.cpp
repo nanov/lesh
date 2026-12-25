@@ -536,6 +536,9 @@ private:
 		switch (r) {
 			case reserved::kw_time:
 			case reserved::kw_coproc: return _amp_redirects ? r : reserved::none;
+			// Everywhere in zsh; elsewhere only where a `foreach` waits for it.
+			case reserved::kw_end:
+				return _zsh_grammar || _foreach_depth != 0 ? r : reserved::none;
 			default: return _zsh_loops ? r : reserved::none;
 		}
 	}
@@ -1174,8 +1177,10 @@ private:
 
 	// A loop's body up to `end`: foreach's, and every loop's under cshjunkieloops.
 	[[gnu::noinline]] void end_body(parse_error& defect) noexcept {
+		++_foreach_depth;
 		_scratch.push(do_body(defect));
 		require(reserved::kw_end, defect);
+		--_foreach_depth;
 	}
 
 	// zsh's `repeat word body` (#344): a do-group or a brace group, and under
@@ -3708,6 +3713,7 @@ private:
 	bool _ksh_groups = false;
 	// zsh's loop forms and their short bodies (#344). See alias_source.
 	bool _zsh_loops = false;
+	uint32_t _foreach_depth = 0;
 	bool _short_loops = false;
 	bool _short_repeat = false;
 	// zsh's grammar past its loop forms, and `&>` (alias_source::zsh_grammar,

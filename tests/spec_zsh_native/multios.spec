@@ -307,3 +307,33 @@ echo 1 >$U; echo 2 >$l; echo 3 >$z; echo 4 >$s; echo 5 >>$s; ls; cat <$s; x=$(<$
 f() { echo f >$1; }; f n; cat n; echo no >$nope; echo $?
 cd /; rm -r $d
 ) 2>&1 | sed -E 's/^([+]?)(zsh|lesh):/\1X:/'
+
+--- targets read in one walk, plain and in quotes
+(
+( mkdir tg11; cd tg11; mkdir x; f=x/yy.c; echo 1 >$f:t; echo 2 >"$f:h/q"; echo 3 >${f:t}r; ls . x )
+( mkdir tg12; cd tg12; e=; echo 1 >"$e"a$e; echo 2 >"$e"; echo $?; echo 3 >""; echo $?; ls )
+( mkdir tg13; cd tg13; s='a b*'; echo 1 >"$s"q; echo 2 >$s-r; ls; setopt globsubst; touch 'a bcc-t'; echo 3 >$s-t; ls; echo 4 >"$s"-u; ls )
+( mkdir tg14; cd tg14; setopt shwordsplit; s='a b'; echo 1 >$s; ls; echo 2 >"$s"; ls; echo 3 >"$s"$s; ls )
+( mkdir tg15; cd tg15; a=(p q); echo 1 >"$a"z; echo 2 >"${a[@]}"y; echo 3 >x$a; ls; echo 4 >$a[1]-$a[2]; ls )
+( mkdir tg16; cd tg16; set -- one two; echo 1 >$1; echo 2 >"$1-$2"; echo 3 >${1}x; echo 4 >$#; echo 5 >"$@"; ls )
+( mkdir tg17; cd tg17; x=abc; echo 1 >${x%c}${x#a}; echo 2 >${x%?}-; echo 3 >${x%%*}n; echo 4 >${x%$x}m; ls; echo 5 >${x%y}; ls )
+( mkdir tg18; cd tg18; set -u; echo 1 >a$nope; echo $?; ls )
+( mkdir tg19; cd tg19; x=1; echo hi 2>&$x; exec 4>o; y=4; echo z >&$y; echo w >&"$y"; cat o; echo k >&${y}; cat o )
+( mkdir tg110; cd tg110; mkdir d; x=d; echo 1 >$x/%n; echo 2 >$x/a+b,c; echo 3 >$x/~; echo 4 >$x/=; echo 5 >$x/@; echo 6 >'$x'; ls . d; cat <$x/%n <$x/= )
+( mkdir tg111; cd tg111; foo() { local -A h=(k v); echo 1 >$h; echo 2 >"$h[k]"w; ls }; foo; typeset -T X x; X=a:b; echo 3 >$X; ls )
+) 2>&1 | sed -E 's/^([+]?)(zsh|lesh):/\1X:/'
+
+--- targets read in one walk, trimmed
+(
+( mkdir tm11; cd tm11; x=a.b.c; echo 1 >1${x%.*}; echo 2 >2${x%%.*}; echo 3 >3${x#*.}; echo 4 >4${x##*.}; echo 5 >5${x%.c}; echo 6 >6${x#a}; echo 7 >7${x%%.c}; echo 8 >8${x%.x}; echo 9 >9${x%q*}; ls )
+( mkdir tm12; cd tm12; x=a.b.c; echo 1 >"1${x%.*}"; echo 2 >"2${x%%.*}"; echo 3 >"3${x#*.}"; echo 4 >"4${x##*.}"; echo 5 >5${x%*}; echo 6 >6${x%%*}; echo 7 >7${x%.?}; echo 8 >8${x%}; ls )
+( mkdir tm13; cd tm13; x='a%b%%c'; echo 1 >1${x%%%*}; echo 2 >2${x%%}; echo 3 >3${x%\%*}; echo 4 >4${x%b*c}; echo 5 >5${x%"%c"}; ls )
+( mkdir tm14; cd tm14; x=aaa; echo 1 >1${x%a*}; echo 2 >2${x%%a*}; echo 3 >3${x#*a}; echo 4 >4${x##*a}; echo 5 >5${x%aa}; x=é.é; echo 6 >6${x%.*}; echo 7 >7${x#*.}; ls )
+( mkdir tm15; cd tm15; x=/u/v/w.c; echo 1 >${x##*/}; echo 2 >"${x##*/}o"; mkdir u; cd u; echo 3 >..${x%/*/*/*}/t; ls . ..; setopt shwordsplit; x='a b/c'; echo 4 >"${x%/*}"; ls )
+) 2>&1 | sed -E 's/^([+]?)(zsh|lesh):/\1X:/'
+
+--- targets read in one walk, with a default
+(
+( mkdir tq11; cd tq11; unset u; e=; s=S; a=(p q); echo 1 >1${u:-w}; echo 2 >2${e:-w}; echo 3 >3${e-w}; echo 4 >4${s:-w}; echo 5 >5${u-w}; echo 6 >6${u:-}; echo 7 >7${a:-w}; echo 8 >"8${u:-w x}"; echo 9 >9${s:-~}; b=(); echo 0 >0${b:-w}; ls )
+( mkdir tq12; cd tq12; emulate ksh; a=(p q); echo 1 >${a:-w}; echo 2 >$a; ls; emulate zsh; setopt ksharrays; echo 3 >${a:-w}z; ls )
+) 2>&1 | sed -E 's/^([+]?)(zsh|lesh):/\1X:/'
