@@ -18,6 +18,8 @@ namespace lesh::runtime {
 job::~job() {
 	if (go >= 0)
 		::close(go);
+	if (go_reader >= 0)
+		::close(go_reader);
 }
 
 job_phase job::phase() const noexcept {

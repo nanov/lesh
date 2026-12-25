@@ -45,6 +45,7 @@ struct job {
 	// construct's text, which names the job once the command has ended.
 	pid_t rest = 0;
 	int go = -1;
+	int go_reader = -1;  // so that a child killed meanwhile is no SIGPIPE
 	tl::string whole;
 	bool named_whole = false;  // by it from the start: a function's
 	bool pipefail = false;
