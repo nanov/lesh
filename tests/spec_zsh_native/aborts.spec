@@ -87,3 +87,7 @@ FOO=; typeset -T FOO foo; echo $#foo; typeset -T NEW new; echo $#new
 
 --- ${x:?} says what ${x?} says
 ( x=; echo ${x:?} ) 2>&1 | sed 's/^[a-z]*://'; ( echo ${x?} ) 2>&1 | sed 's/^[a-z]*://'
+
+--- the status of an exit in a loop's condition is the shell's
+( while exit 3; do :; done ); echo $?; ( until exit 4; do :; done ); echo $?
+( while : ${x?no}; do :; done ) 2>/dev/null; echo $?

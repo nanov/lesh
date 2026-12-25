@@ -4800,7 +4800,7 @@ int tree_walking_executor::run_loop(const tree& t, node_index n, bool until) {
 			cond = run_node(t, t.child_of(self, 0));
 		}
 		if (_exit_requested)
-			return _aborting && _state.like_zsh() ? 1 : status;
+			return _aborting && _state.like_zsh() ? 1 : cond;
 		if (_flow != control_flow::normal) {
 			bool should_break = false;
 			if (consume_loop_flow(should_break))
