@@ -170,8 +170,11 @@ bool tree_walking_executor::condition_operand(const tree& t, node_index word, ex
 		(void)ex.expand_condition_glob(text, scratch);
 	else
 		(void)ex.expand_word(t, word, scratch);
-	if (expansion_failed(ex))
+	if (expansion_failed(ex)) {
+		if (ex.refused_pattern())
+			_expansion_error = false;  // the condition's 2, not 1
 		return false;
+	}
 	out = scratch.empty() ? std::string_view{} : scratch[0];
 	return true;
 }
@@ -673,6 +676,41 @@ int tree_walking_executor::run_conditional(const tree& t, node_index n) {
 	return status;
 }
 
+// The pattern holds a quoted pattern character escaped already; a literal the
+// shell would read otherwise - a space, a quote, `$` - is escaped as zsh shows
+// it: `f\ x*` for `'f x'*`.
+void append_traced_pattern(tl::string& to, std::string_view pattern, bool zsh) {
+	if (zsh) {
+		// A character that stands for itself: escaped where it would mean
+		// something in a pattern.
+		for (size_t i = 0; i < pattern.size(); ++i) {
+			const bool literal = pattern[i] == '\\' && i + 1 < pattern.size();
+			i += literal ? 1 : 0;
+			const char c = pattern[i];
+			if (c == '\t' || c == '\n' || c == '\r') {
+				to.append(c == '\t' ? "$'\\t'" : c == '\n' ? "$'\\n'" : "$'\\r'");
+				continue;
+			}
+			if (c == '$' || c == ' ' || (c == '=' && i == (literal ? 1u : 0u)) ||
+			    (literal && c != '\0' && std::strchr("\\<>(|)^#~[]*?", c) != nullptr))
+				to.push_back('\\');
+			to.push_back(c);
+		}
+		return;
+	}
+	for (size_t i = 0; i < pattern.size(); ++i) {
+		const char c = pattern[i];
+		if (c == '\\' && i + 1 < pattern.size()) {
+			to.push_back(c);
+			to.push_back(pattern[++i]);
+			continue;
+		}
+		if (std::strchr(" \t\n'\"$;&{}=`", c) != nullptr)
+			to.push_back('\\');
+		to.push_back(c);
+	}
+}
+
 // One binary test of a traced `[[ ]]`: the left operand quoted, the operator as
 // written, and a pattern as the matcher reads it.
 void tree_walking_executor::trace_condition_binary(const tree& t, const node& self,
@@ -690,20 +728,7 @@ void tree_walking_executor::trace_condition_binary(const tree& t, const node& se
 	_cond_trace->append(t.text_of_token(t.token_at(t[t.child_of(self, 0)].last_token + 1)));
 	_cond_trace->push_back(' ');
 	if (op == cond_op::str_eq || op == cond_op::str_ne) {
-		// The pattern holds a quoted pattern character escaped already; a
-		// literal the shell would read otherwise - a space, a quote, `$` - is
-		// escaped as zsh shows it: `f\ x*` for `'f x'*`.
-		for (size_t i = 0; i < right.size(); ++i) {
-			const char c = right[i];
-			if (c == '\\' && i + 1 < right.size()) {
-				_cond_trace->push_back(c);
-				_cond_trace->push_back(right[++i]);
-				continue;
-			}
-			if (std::strchr(" \t\n'\"$;&{}=`", c) != nullptr)
-				_cond_trace->push_back('\\');
-			_cond_trace->push_back(c);
-		}
+		append_traced_pattern(*_cond_trace, right, _state.like_zsh());
 	} else
 		put_trace_word(*_cond_trace, right, _state.current_emulation().shell);
 	_cond_trace->push_back(' ');

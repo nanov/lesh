@@ -695,6 +695,31 @@ const tl::vector<name_entry>& signal_table() {
 
 } // namespace
 
+bool process_is_exiting(pid_t pid) noexcept {
+#if defined(__APPLE__)
+	struct kinfo_proc its;  // not cleared: that is a call to memset
+	return process_of(pid, its) && (its.kp_proc.p_flag & P_WEXIT) != 0;
+#else
+	// Field 9 of /proc/PID/stat, after a name that may hold anything.
+	char path[32];
+	char text[512];
+	(void)std::snprintf(path, sizeof path, "/proc/%d/stat", static_cast<int>(pid));
+	const int fd = ::open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return false;
+	const ssize_t got = ::read(fd, text, sizeof text - 1);
+	(void)::close(fd);
+	text[got > 0 ? got : 0] = '\0';
+	const char* at = std::strrchr(text, ')');
+	for (int field = 0; at != nullptr && field < 7; ++field)
+		at = std::strchr(at + 1, ' ');
+	unsigned flags = 0;
+	for (; at != nullptr && at[1] >= '0' && at[1] <= '9'; ++at)
+		flags = flags * 10 + static_cast<unsigned>(at[1] - '0');
+	return (flags & 4U) != 0;  // PF_EXITING
+#endif
+}
+
 signal_state::signal_state() {
 	_entries.resize(kTrapConditions);
 	// ISSUE #37. Which signals arrived already ignored has to be captured HERE, and
@@ -1192,7 +1217,7 @@ void signal_state::reset_for_subshell(bool pipeline_stage) {
 			_entries[i].how = disposition::default_action;
 			install(i);  // the text stays; only the action reverts
 		}
-		_entries[i].hidden = !pipeline_stage || _entries[i].hidden;
+		_entries[i].hidden = !pipeline_stage || i == 0 || _entries[i].hidden;  // 0 is EXIT
 	}
 	relay_ends_in_child();
 	reset_debug_for_subshell();

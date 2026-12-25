@@ -87,3 +87,6 @@ export x=1; f() { local x=2; env | grep ^x=; g; }; g() { local x; x=5; env | gre
 exec {c}>o3; echo kept >&$c; cat o3; f() { echo in >&$d; }; f {d}>o4; cat o4; (echo l >&$d) 2>/dev/null; echo $?
 while read -r -u $e l; do echo "r $l"; done {e}<o4; : {h}<<<here; (cat <&$h) 2>/dev/null; echo $?
 /bin/echo {i}>o1 ext; cat o1; x=$( { echo s >&$j; } {j}>o1; cat o1); echo $x; rm o1 o2 o3 o4
+
+--- set -x: for, case and (( )) trace as bash writes them
+{ set -x; case a in b|c) :;; a) :;; esac; for i in a b; do :; done; (( 1 )); for ((i=0;i<1;i++)); do :; done; while (( i++ < 2 )); do :; done; set +x; } 2>&1

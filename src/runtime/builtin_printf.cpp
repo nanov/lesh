@@ -384,7 +384,10 @@ void quote_q(std::string_view w, tl::string& out) {
 			continue;
 		}
 		const bool special = std::strchr(" \"#$&'()*;<>?[\\]^`{|}", static_cast<int>(c)) != nullptr ||
-		                     (i == 0 && (c == '=' || c == '~'));
+		                     (i == 0 && (c == '=' || c == '~')) ||
+		                     (c == '~' && zsh_opt::shell_flags != nullptr &&
+		                      (*zsh_opt::shell_flags & zsh_opt::flag(zsh_opt::opt::extendedglob)) != 0) ||
+		                     (c == '!' && zsh_opt::bang_is_special());
 		if (special)
 			out.push_back('\\');
 		out.push_back(static_cast<char>(c));

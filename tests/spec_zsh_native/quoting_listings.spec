@@ -34,3 +34,52 @@ x=hello; print $(( #x[2] )) $(( #x[2] + 1 )) $(( #x[1] )); i=2; print $(( #i )) 
 
 --- readonly -p under posixbuiltins
 setopt posixbuiltins; readonly p; readonly q=1 r='a b'; readonly -p | command grep ' [pqr]'; typeset -p q; readonly -a A; readonly -p | command grep 'A$'
+
+--- rcquotes writes a quote inside single quotes as two
+(
+setopt rcquotes; for x in "a'b c" "a'b" "'" "''" "a b" "'a b'" "a''b c" "" "x" $'a\nb' "it's a 'b'" "a'b*" "=a'b" "~'" 'a"b' "a'\\b"; do print -r -- 0 ${(q)x} 1 ${(qq)x} 2 ${(qqq)x} 3 ${(qqqq)x} 4 ${(q-)x} 5 ${(q+)x}; done
+) 2>&1 | sed -E 's/^([+]?)(zsh|lesh):/\1X:/'
+
+--- and without it
+(
+for x in "a'b c" "a'b" "'" "''" "a b" "'a b'" "a''b c" "" "x" $'a\nb' "it's a 'b'" "a'b*" "=a'b" "~'" 'a"b' "a'\\b"; do print -r -- 0 ${(q)x} 1 ${(qq)x} 2 ${(qqq)x} 3 ${(qqqq)x} 4 ${(q-)x} 5 ${(q+)x}; done
+) 2>&1 | sed -E 's/^([+]?)(zsh|lesh):/\1X:/'
+
+--- in listings
+(
+setopt rcquotes; x="a'b c"; y=(a "a'b c"); typeset -p x y; typeset -A h=(k "a'b c"); typeset -p h; alias q="a'b c"; alias q; alias -L q
+) 2>&1 | sed -E 's/^([+]?)(zsh|lesh):/\1X:/'
+
+--- and read back
+(
+setopt rcquotes; x="a'b c"; eval "print -r -- ${(qq)x} ${(q-)x} ${(q+)x}"; print -r -- "${(@qq)x}" ${(Q)${(qq)x}} ${(Q)${(q)x}}; printf '%q\n' $x; hash -d m="/a'b c"; hash -d
+) 2>&1 | sed -E 's/^([+]?)(zsh|lesh):/\1X:/'
+
+--- in bindings, styles and functions
+(
+setopt rcquotes; bindkey -s '^Xa' "a'b c"; bindkey '^Xa'; zmodload zsh/zutil; zstyle :a b "a'b c"; zstyle -L; f() { echo "a'b"; }; functions f; whence -c f
+) 2>&1 | sed -E 's/^([+]?)(zsh|lesh):/\1X:/'
+
+--- an equals sign or a tilde needs a backslash at the start
+(
+( x='q=one'; print -r ${(q)x} )
+( x=$'q=one\r'; print -r ${(q)x} )
+( x=$'q=one\r\nb=c =d a:=b a:~b x~y ~z'; print -r ${(q)x} )
+( x=$'\r=c ~z'; print -r ${(q)x} )
+( x=$'a \t=c\t~z'; print -r ${(q)x} )
+( x='a=b ~c =d'; print -r ${(q)x} )
+( setopt extendedglob; x='a~b =c a#b ^c #d'; print -r ${(q)x} )
+( setopt magicequalsubst; x='a~b a=c a:~b'; print -r ${(q)x} )
+( x=$'a=\r'; typeset -p x; print -r ${(q+)x} ${(q-)x} )
+( x=$'é=\r=é'; print -r ${(q)x} ${(qqqq)x} )
+) 2>&1 | sed -E 's/^([+]?)(zsh|lesh):/\1X:/'
+
+--- in minimal quotes
+(
+( for x in a=b '=b' '~b' 'a~b' 'b:~a' 'a=' 'a =b' 'x#' '#x' 'a^b' '^a' 'é' $'a\t' $'a\n' 'a~ b' '{' '}' 'a{b' '!' 'a!b' '' '-' 'a,b' '%1' ']' '[' ; do print -r - ${(q-)x} ${(q+)x} ${(q)x}; done )
+( setopt extendedglob; for x in a=b '=b' '~b' 'a~b' 'b:~a' 'a=' 'a =b' 'x#' '#x' 'a^b' '^a'; do print -r - ${(q-)x} ${(q+)x} ${(q)x}; done )
+( setopt magicequalsubst; for x in a=b '=b' '~b' 'a~b' 'b:~a' 'b:=a' 'b=~a' 'b==c' 'a=' 'a =b'; do print -r - ${(q-)x} ${(q+)x} ${(q)x}; done )
+( x='a=b =c'; print -r -- ${(b)x} ${(qq)x}; setopt xtrace; : a=b =ls 'x=y' '=b' 'a~b' '~b' 2>&1 )
+( x='a!b'; typeset x; alias k='!x'; alias k; set -x; : 'a!b' '!' )
+( x=$'a=\r'; print -r ${(q-)x} | od -c )
+) 2>&1 | sed -E 's/^([+]?)(zsh|lesh):/\1X:/'

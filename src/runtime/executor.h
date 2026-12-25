@@ -109,6 +109,7 @@ void note_shell_started() noexcept;
 
 // One word of a `set -x` line, quoted as zsh's and bash's xtrace quote it.
 void put_trace_word(tl::string& out, std::string_view word, emulation shell);
+void append_traced_pattern(tl::string& to, std::string_view pattern, bool zsh);
 
 // Whether this child has not ended. Reaps nothing.
 [[nodiscard]] bool still_running(pid_t pid, int until = WEXITED) noexcept;
@@ -1079,9 +1080,22 @@ private:
 	}
 	// One `set -x` trace line: the expanded PS4, then the command as it will run.
 	void trace_command(const tl::arena_array<std::string_view>& prefix,
-	                   char* const* argv);
+	                   char* const* argv, const syntax::tree* t = nullptr,
+	                   syntax::node_index n = 0);
+	// `y='a b'` or `q=( 1 'b c' )`, an operand of a declaration spelled as zsh's
+	// reserved word; false for any other word.
+	[[nodiscard]] bool trace_assignment(tl::string& line, const char* word, size_t index,
+	                                    const syntax::tree& t, syntax::node_index n);
 	// The expanded PS4 a trace line starts with, appended to `line`.
 	void trace_prefix(tl::string& line);
+	[[nodiscard]] bool traces_syntax() const noexcept;
+	void trace_line(std::string_view text);
+	void trace_for(const syntax::tree& t, syntax::node_index n, std::string_view name,
+	               std::string_view value);
+	[[nodiscard]] std::string_view trace_arithmetic(std::string_view text, expander& ex,
+	                                                bool clause);
+	int run_case_traced(const syntax::tree& t, syntax::node_index n, expander& ex,
+	                    std::string_view text, bool last);
 	// A whole trace line, onto `_xtrace_fd`.
 	void write_trace(std::string_view line);
 
@@ -2273,6 +2287,7 @@ private:
 	// error ends the line `compgen` is on, where an `eval`'s ends the `eval`.
 	int _abort_passes = -1;
 	tl::vector<uint32_t> _outer_quiet;  // hide_call_traps's, of _debug_quiet
+	tl::string* _case_trace = nullptr;  // `case a`, while its patterns are traced
 };
 
 } // namespace lesh::runtime

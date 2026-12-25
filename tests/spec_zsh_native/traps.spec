@@ -176,3 +176,60 @@ TRAPEXIT() { return 7; }; true
 
 --- ${x?word} ends a subshell without its EXIT trap
 ( trap 'print bye' EXIT; print ${x?gone} ); print $?; y=$(trap 'print bye' EXIT; print ${x?gone}); print "$? [$y]"
+
+--- the EXIT trap is the shell's own: no pipeline stage lists it
+(
+( zmodload zsh/system; trap 'echo x' EXIT; trap | cat ); echo =1
+( zmodload zsh/system; trap 'echo x' EXIT; trap | cat; trap ); echo =2
+( zmodload zsh/system; trap 'echo u' USR1; trap | cat; echo -; trap ); echo =3
+( zmodload zsh/system; trap 'echo i' INT; trap | cat; echo -; (trap); echo -; echo $(trap) ); echo =4
+( zmodload zsh/system; trap 'echo x' EXIT; { trap 'echo y' EXIT; trap; } | cat; trap ); echo =7
+( zmodload zsh/system; trap 'echo x' EXIT; trap 'echo d' DEBUG; trap | cat ); echo =8
+( zmodload zsh/system; trap 'echo x' EXIT; trap & wait; trap ); echo =10
+( zmodload zsh/system; f() { trap 'echo x' EXIT; trap | cat; echo in; }; f ); echo =11
+( zmodload zsh/system; TRAPEXIT() { echo fe; }; trap | cat; echo -; trap ); echo =12
+( zmodload zsh/system; TRAPUSR1() { echo fe; }; trap | cat; echo -; trap; (trap) ); echo =13
+( zmodload zsh/system; trap 'echo x' EXIT; trap >/dev/null; trap 2>&1 | cat ); echo =15
+( zmodload zsh/system; setopt posixtraps; trap 'echo x' EXIT; trap | cat; (trap) ); echo =16
+( zmodload zsh/system; trap 'echo a' 0; echo $(trap; echo b) $(trap 'echo c' EXIT; trap) ); echo =17
+) 2>&1 | sed -E 's/^([+]?)(zsh|lesh):/\1X:/'
+
+--- a TRAPxxx has a status only from return
+(
+( zmodload zsh/system; TRAPUSR1() { false; }; kill -USR1 $sysparams[pid]; echo e $? ); echo =$?
+( zmodload zsh/system; TRAPUSR1() { return 0; }; kill -USR1 $sysparams[pid]; echo e $? ); echo =$?
+( zmodload zsh/system; TRAPUSR1() { h() { return 4; }; h; }; kill -USR1 $sysparams[pid]; echo e $? ); echo =$?
+( zmodload zsh/system; TRAPUSR1() { nope; }; f() { kill -USR1 $sysparams[pid]; echo in $?; }; f; echo e $? ); echo =$?
+( zmodload zsh/system; TRAPINT() { false; }; kill -INT $sysparams[pid]; echo e $? ); echo =$?
+( zmodload zsh/system; TRAPINT() { return 2; }; kill -INT $sysparams[pid]; echo e $? ); echo =$?
+( zmodload zsh/system; TRAPINT() { return $(( 128 + $1 )); }; f() { kill -INT $sysparams[pid]; echo in; }; f; echo e $? ); echo =$?
+( zmodload zsh/system; TRAPZERR() { return 2; }; false; echo e $? ); echo =$?
+( zmodload zsh/system; TRAPZERR() { false; }; f() { false; echo in $?; }; f; echo e $? ); echo =$?
+( zmodload zsh/system; TRAPZERR() { return 2; }; f() { false; echo in $?; }; f; echo e $? ); echo =$?
+( zmodload zsh/system; TRAPDEBUG() { false; }; echo a; echo b $? ); echo =$?
+( zmodload zsh/system; trap 'return 3' USR1; f() { kill -USR1 $sysparams[pid]; echo in $?; }; f; echo e $? ); echo =$?
+( zmodload zsh/system; trap 'false' USR1; f() { kill -USR1 $sysparams[pid]; echo in $?; }; f; echo e $? ); echo =$?
+) 2>&1 | sed -E 's/^([+]?)(zsh|lesh):/\1X:/'
+
+--- exit and return in a trap give the last command's status
+(
+( zmodload zsh/system; trap 'false; return' USR1; f() { kill -USR1 $sysparams[pid]; echo in $?; }; f; echo e $? ); echo =$?
+( zmodload zsh/system; trap '(exit 4); exit' USR1; f() { kill -USR1 $sysparams[pid]; echo in $?; }; f; echo e $? ); echo =$?
+( zmodload zsh/system; TRAPUSR1() { (exit 4); exit; }; kill -USR1 $sysparams[pid]; echo e $? ); echo =$?
+( zmodload zsh/system; trap '(exit 4); exit' EXIT; (exit 3) ); echo =$?
+( zmodload zsh/system; TRAPEXIT() { (exit 4); exit; }; (exit 3) ); echo =$?
+( zmodload zsh/system; TRAPEXIT() { (exit 4); return; }; (exit 3) ); echo =$?
+( zmodload zsh/system; TRAPEXIT() { return 6; }; (exit 3) ); echo =$?
+( zmodload zsh/system; f() { trap '(exit 4); return' EXIT; (exit 3); }; f; echo $? ); echo =$?
+( zmodload zsh/system; f() { TRAPEXIT() { return 6; }; (exit 3); }; f; echo $? ); echo =$?
+( zmodload zsh/system; f() { TRAPEXIT() { (exit 5); }; (exit 3); }; f; echo $? ); echo =$?
+( zmodload zsh/system; f() { TRAPEXIT() { return 0; }; (exit 3); }; f; echo $? ); echo =$?
+( zmodload zsh/system; f() { TRAPEXIT() { return; }; (exit 3); }; f; echo $? ); echo =$?
+( zmodload zsh/system; f() { TRAPEXIT() { return 6; }; return 2; }; f; echo $? ); echo =$?
+( zmodload zsh/system; f() { trap 'return 6' EXIT; return 2; }; f; echo $? ); echo =$?
+( zmodload zsh/system; trap 'exit' EXIT; (exit 3) ); echo =$?
+( zmodload zsh/system; f() { TRAPEXIT() { return 6; }; (exit 3); }
+f
+echo $? ); echo =$?
+( zmodload zsh/system; x=$(f() { TRAPEXIT() { return 6; }; :; }; f; echo no); echo $? $x ); echo =$?
+) 2>&1 | sed -E 's/^([+]?)(zsh|lesh):/\1X:/'

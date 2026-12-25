@@ -73,6 +73,9 @@ enum class disposition {
 	handler,         // trap 'command' SIG
 };
 
+// Whether `pid` has begun to exit and is not gone yet.
+[[nodiscard]] bool process_is_exiting(pid_t pid) noexcept;
+
 class signal_state {
 public:
 	signal_state();

@@ -59,6 +59,21 @@ bool is_gone(pid_t pid) noexcept {
 	return reaped == pid || (reaped < 0 && errno == ECHILD && ::kill(pid, 0) < 0);
 }
 
+// macOS holds a process that exits until what it wrote to its terminal is read,
+// and on every system the terminal is closed a moment before the process is
+// gone. `finished` waits such a moment out rather than call the command alive.
+template <typename Until>
+bool wait_out_exit(const pty_command& p, Until until) {
+	for (int i = 0; i < 1000; ++i) {
+		if (until())
+			return true;
+		if (!process_is_exiting(p.pid))
+			return until();
+		(void)::poll(nullptr, 0, 1);
+	}
+	return false;
+}
+
 void reap_hung_up() {
 	auto& pids = g_ptys->hung_up;
 	pids.erase(std::remove_if(pids.begin(), pids.end(), is_gone), pids.end());
@@ -69,13 +84,16 @@ void reap_hung_up() {
 bool finished(pty_command& p) {
 	if (p.kept != -1 || p.done)
 		return p.done;
-	pollfd one{p.fd, POLLIN, 0};
-	if (::poll(&one, 1, 0) <= 0)
+	const auto readable = [&p] {
+		pollfd one{p.fd, POLLIN, 0};
+		return ::poll(&one, 1, 0) > 0;
+	};
+	if (!wait_out_exit(p, readable))
 		return false;
 	char c = '\0';
 	if (::read(p.fd, &c, 1) == 1)
 		p.kept = static_cast<unsigned char>(c);
-	else if (is_gone(p.pid)) {
+	else if (wait_out_exit(p, [&p] { return is_gone(p.pid); })) {
 		p.done = true;
 		(void)::close(p.fd);
 		p.fd = -1;
@@ -172,7 +190,7 @@ int start(shell_state& state, std::string_view name, char** words, const zpty_op
 		for (char** word = words; *word != nullptr; ++word) {
 			if (word != words)
 				source += ' ';
-			source.append(*word);
+			source.append(state.argument(*word));
 		}
 		child(ctx, source.view());
 		_exit(1);  // `child` does not return
@@ -185,7 +203,7 @@ int start(shell_state& state, std::string_view name, char** words, const zpty_op
 	pty_command p;
 	p.name = tl::small_string{name};
 	for (char** word = words; *word != nullptr; ++word)
-		p.words.emplace_back(std::string_view{*word});
+		p.words.emplace_back(state.argument(*word));
 	p.pid = pid;
 	p.fd = master;
 	p.echo = o.echo;
@@ -207,7 +225,7 @@ int read_command(shell_state& state, pty_command& p, char** args, const zpty_opt
 	const auto dialect =
 		static_cast<uint8_t>(zsh_opt::pattern_dialect(state.opts().flags) | pattern_groups |
 	                         pattern_numeric);
-	const prepared_pattern until = prepare_pattern(pattern != nullptr ? pattern : "", dialect);
+	const prepared_pattern until = prepare_pattern(pattern != nullptr ? state.argument(pattern) : std::string_view{}, dialect);
 	std::fflush(stdout);
 	tl::string text = std::move(p.partial);
 	p.partial = tl::string{};
@@ -302,7 +320,7 @@ int write_command(shell_state& state, pty_command& p, char** args, bool newline)
 	for (char** word = args; *word != nullptr; ++word) {
 		if (word != args)
 			text += ' ';
-		text.append(*word);
+		text.append(state.argument(*word));
 	}
 	if (newline)
 		text += '\n';

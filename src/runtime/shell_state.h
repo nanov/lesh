@@ -166,6 +166,9 @@ public:
 	[[nodiscard]] std::string_view ifs_default() const noexcept;
 	[[nodiscard]] int last_status_value() const override { return _last_status; }
 	[[nodiscard]] int process_id_value() const override { return _pid; }
+	void become_a_shell();
+	// Whether `name` is one zsh shows and refuses to have written.
+	[[nodiscard]] bool refuses_write(std::string_view name) const;
 	[[nodiscard]] size_t positional_count() const override { return _positional.size(); }
 	[[nodiscard]] bool positional_at(size_t index, std::string_view& out) const override;
 	[[nodiscard]] std::string_view script_name_value() const override {

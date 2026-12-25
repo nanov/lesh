@@ -1990,6 +1990,14 @@ builtin_result builtin_colon(shell_state&, char**) { return {0}; }
 	return shell == emulation::zsh || shell == emulation::lesh;
 }
 
+namespace {
+// zsh's is the last command's inside a trap as well.
+int status_without_operand(const shell_state& state) {
+	return state.like_zsh() ? state.last_status()
+	                        : state.trap_entry_status().value_or(state.last_status());
+}
+} // namespace
+
 builtin_result builtin_exit(shell_state& state, char** argv) {
 	const size_t operand = first_operand(argv);
 	// POSIX: with no operand, exit with the status of the last command - except
@@ -1998,7 +2006,7 @@ builtin_result builtin_exit(shell_state& state, char** argv) {
 	// exits with the status of the command the signal interrupted and not with 2,
 	// which is exit-p.tst's 'default exit status in signal trap' and dash's answer.
 	if (argv[operand] == nullptr)
-		return {state.trap_entry_status().value_or(state.last_status()),
+		return {status_without_operand(state),
 		        control_flow::exit_shell};
 	if (zsh_refuses_count(state, "exit", argv + operand, 0, 1))
 		return kZshRefused;
@@ -3055,7 +3063,7 @@ void print_single_quoted(std::string_view text) {
 	std::fputc('\'', stdout);
 	for (const char c : text) {
 		if (c == '\'')
-			std::fputs("'\\''", stdout);
+			std::fputs(zsh_opt::rc_quotes() ? "''" : "'\\''", stdout);
 		else
 			std::fputc(c, stdout);
 	}
@@ -3076,6 +3084,8 @@ void print_trap(const shell_state& state, int signo, bool include_default) {
 	// zsh's TRAPxxx: the trap is the function, and zsh lists it as `functions`
 	// would.
 	if (sigs.is_function_trap(signo)) {
+		if (signo == 0 && sigs.hidden_from_zsh(signo) && state.like_zsh())
+			return;
 		tl::string text;
 		write_function_text(text, state, state.trap_function_name(signo).view());
 		std::fwrite(text.data(), 1, text.size(), stdout);
@@ -4809,7 +4819,9 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 				editor->redisplay();
 			unseen = true;
 		}
-	const echo_off quiet{fd, unseen, by_character};
+	// So is what `-d` waits for, which the terminal would hold back until Enter.
+	const bool own_end = delimiter != "\n";
+	const echo_off quiet{fd, unseen, by_character || own_end};
 	// `-t SECONDS`: nothing arriving in time fails with nothing assigned.
 	if (!parsed.opts.timeout.empty() && read == 0) [[unlikely]] {
 		char* end = nullptr;
@@ -6749,7 +6761,7 @@ builtin_result builtin_return(shell_state& state, char** argv) {
 	// applies the rule to `exit`. A shell whose `exit` and `return` answer the same
 	// question differently would be the real defect.
 	if (argv[operand] == nullptr)
-		return {state.trap_entry_status().value_or(state.last_status()),
+		return {status_without_operand(state),
 		        control_flow::return_from};
 	if (zsh_refuses_count(state, "return", argv + operand, 0, 1))
 		return kZshRefused;

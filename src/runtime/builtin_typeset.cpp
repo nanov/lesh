@@ -359,7 +359,8 @@ void put_quoted(output_sink& out, std::string_view text) {
 		const auto u = static_cast<unsigned char>(c);
 		if (u < 0x20 || u >= 0x7f) {
 			odd = true;
-		} else if (std::strchr("#$^*()=|{}[]`<>?~;&! \\'\"", c) != nullptr) {
+		} else if (std::strchr("#$^*()=|{}[]`<>?~;& \\'\"", c) != nullptr ||
+		           (c == '!' && zsh_opt::bang_is_special())) {
 			plain = false;
 		}
 	}
@@ -379,19 +380,20 @@ void put_quoted(output_sink& out, std::string_view text) {
 	}
 	// Single quotes, each quote inside as `'\\''` - and, as zsh writes it, no
 	// empty `''` left at either end by a quote there: `'a'` is `\''a'\'`.
+	const bool rc = zsh_opt::rc_quotes();
 	tl::string quoted;
 	quoted.push_back('\'');
 	for (const char c : text) {
 		if (c == '\'')
-			quoted.append("'\\''");
+			quoted.append(rc ? "''" : "'\\''");
 		else
 			quoted.push_back(c);
 	}
 	quoted.push_back('\'');
 	std::string_view shown = quoted.view();
-	if (shown.starts_with("''"))
+	if (!rc && shown.starts_with("''"))
 		shown.remove_prefix(2);
-	if (shown.ends_with("''") && shown.size() >= 2 && text.back() == '\'')
+	if (!rc && shown.ends_with("''") && shown.size() >= 2 && text.back() == '\'')
 		shown.remove_suffix(2);
 	out.put(shown);
 }
