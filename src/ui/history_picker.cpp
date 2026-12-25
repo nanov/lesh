@@ -146,6 +146,12 @@ void history_picker::rebuild(const history_source& source) {
 	const tl::unique<history_cursor> cursor = source.open_cursor();
 	if (!cursor)
 		return;
+	const history_source::extent about = source.about_how_much();
+	_arena.reserve(about.bytes);
+	_raw.reserve(about.bytes);
+	_entries.reserve(about.entries);
+	_facts.reserve(about.entries);
+	_hashes.reserve(about.entries);
 	// THE ONE WALK of this index. Rank order in, rank order kept: the arena IS
 	// the list a query filters, so nothing downstream ever sorts.
 	history_cursor::item one;
