@@ -3089,7 +3089,8 @@ bool tree_walking_executor::run_hook(shell_state::hook_function which,
 
 // What a builtin runs as part of its own work, a style's code (#372): in this
 // shell, `$?` as it was after.
-[[gnu::cold, gnu::noinline]] bool tree_walking_executor::run_in_builtin(std::string_view code) {
+[[gnu::cold, gnu::noinline]] bool tree_walking_executor::run_in_builtin(std::string_view code,
+                                                                     int* status) {
 	const int status_before = _state.last_status();
 	const shell_state::status_hold statuses{_state};
 	const shell_state::command_origin caller = _state.command_origin_now();
@@ -3101,7 +3102,11 @@ bool tree_walking_executor::run_hook(shell_state::hook_function which,
 	{
 		const call_frame_guard frame{_state, shell_state::call_frame::kind::style};
 		const lineno_pin_guard line{_state, true};
-		(void)run_source(code);
+		const int passes = std::exchange(_abort_passes, _source_depth + 1);
+		const int own = run_source(code);
+		_abort_passes = passes;
+		if (status != nullptr)
+			*status = own;
 	}
 	_status_tested = tested;
 	_substitutions = substitutions;
@@ -5993,7 +5998,7 @@ int tree_walking_executor::run_source(std::string_view source, bool echo_as_read
 		// whichever copy last remembered to grow them.
 		status = run_parsed(parsed, source_kind::nested);
 		_state.forget_origin(parsed);
-		if (_aborting && abandons_line() && contain_abort())
+		if (_aborting && _source_depth != _abort_passes && abandons_line() && contain_abort())
 			status = _state.last_status();
 		// `status` and not `_state.last_status()`: run_parsed already re-reads the
 		// state for every unwind it can take - so the two agree wherever the old loop
@@ -13518,8 +13523,11 @@ bool tree_walking_executor::builtin_fits_layer(const builtin_lookup& builtin,
 	}
 	if (name == ":" || name == "true" || name == "false" || name == "echo" || name == "printf" ||
 	    name == "pwd" || name == "shift" || name == "return" || name == "exit" ||
-	    name == "break" || name == "continue" || name == "let" || name == "unset" || name == "caller")
+	    name == "break" || name == "continue" || name == "let" || name == "unset" || name == "caller" ||
+	    name == "compgen")
 		return true;
+	if (name == "complete")
+		return argv[1] != nullptr && argv[1][0] == '-' && argv[1][1] == 'p';
 	if (name == "print") {
 		// -s, -S and -z write the history and the editor's buffer stack, -c
 		// and -C ask fd 1 for its width, -p and -u take a descriptor.

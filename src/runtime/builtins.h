@@ -257,7 +257,7 @@ struct builtin_descriptor {
 // `getopts` is regular and not special: POSIX 2.14 lists it nowhere in the
 // special set, so its failure must not exit a non-interactive shell - `getopts`
 // with too few operands has to report and carry on, the way dash does.
-inline constexpr std::array<builtin_descriptor, 93> kBuiltinTable = {{
+inline constexpr std::array<builtin_descriptor, 96> kBuiltinTable = {{
 	// POSIX XCU 2.14, the special builtins. The list is closed and the membership
 	// matters: a failure in one of these exits a non-interactive shell, and
 	// assignments preceding one persist.
@@ -515,12 +515,20 @@ inline constexpr std::array<builtin_descriptor, 93> kBuiltinTable = {{
 	 "[-c quantum] [array]", builtin_output::silent},
 	{"caller", builtin_kind::regular, builtin_home::table, builtin_report::name, "caller [expr]"},
 	{"suspend", builtin_kind::regular, builtin_home::table, builtin_report::name, "suspend [-f]"},
+	{"complete", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "complete [-abcdefgjksuv] [-pr] [-DEI] [-o option] [-A action] [-G globpat] [-W wordlist] "
+	 "[-F function] [-C command] [-X filterpat] [-P prefix] [-S suffix] [name ...]"},
+	{"compgen", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "compgen [-V varname] [-abcdefgjksuv] [-o option] [-A action] [-G globpat] [-W wordlist] "
+	 "[-F function] [-C command] [-X filterpat] [-P prefix] [-S suffix] [word]"},
+	{"compopt", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "compopt [-o|+o option] [-DEI] [name ...]"},
 }};
 // The rows only some presets have: zsh's alone, then `enable`, zsh's and
 // bash's, then bash's alone.
 inline constexpr size_t kZshBuiltins = 21;
 inline constexpr size_t kModuleBuiltins = 15;  // the last of them
-inline constexpr size_t kBashBuiltins = 5;
+inline constexpr size_t kBashBuiltins = 8;
 // The table without bash's own rows: what `help`, the completer and a shell in
 // any other preset see.
 inline constexpr std::span<const builtin_descriptor, kBuiltinTable.size() - kBashBuiltins>
@@ -966,6 +974,10 @@ void list_bash_variables(const shell_state& state, output_sink& out);
 builtin_result builtin_setopt(shell_state& state, char** argv);
 // bash's `shopt` (#469), builtin_shopt.cpp.
 builtin_result builtin_shopt(shell_state& state, char** argv);
+// Completions as bash's scripts keep them (builtin_complete.cpp).
+builtin_result builtin_complete(shell_state& state, char** argv);
+builtin_result builtin_compgen(shell_state& state, char** argv);
+builtin_result builtin_compopt(shell_state& state, char** argv);
 // Whether the option `word` names is on, as `[[ -o word ]]` asks (#320).
 enum class option_query { off, on, unknown };
 [[nodiscard]] option_query query_option(const shell_state& state, std::string_view word);
@@ -993,6 +1005,13 @@ void join_bash_flags(const shell_state& state, lesh::tl::string& out);
 // Which of them are on, a bit each, and that put back: `local -`.
 [[nodiscard]] uint32_t bash_set_options(const shell_state& state) noexcept;
 void restore_bash_set_options(shell_state& state, uint32_t on);
+// The names in order, for `compgen -A setopt`; empty past the last.
+[[nodiscard]] std::string_view bash_option_name_at(size_t row) noexcept;
+// What `enable` lists in the bash preset, in its order.
+enum class builtin_choice : uint8_t { all, enabled, disabled };
+void list_bash_builtins(const shell_state& state, builtin_choice which,
+                        lesh::tl::vector<std::string_view>& into);
+[[nodiscard]] bool names_a_variable(std::string_view text) noexcept;
 // $SHELLOPTS or $BASHOPTS as the environment brought it: each name turned on.
 void take_bash_option_list(shell_state& state, bool set_names, std::string_view list);
 // One shopt option (a row of shopt::kTable), and the listing of all.

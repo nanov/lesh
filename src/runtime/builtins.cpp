@@ -6408,6 +6408,7 @@ constexpr entry kBuiltins[] = {
 	{"float", builtin_typeset}, {"let", builtin_let},
 	{"shopt", builtin_shopt},
 	{"caller", builtin_caller}, {"enable", builtin_enable}, {"suspend", builtin_suspend},
+	{"complete", builtin_complete}, {"compgen", builtin_compgen}, {"compopt", builtin_compopt},
 	{"setopt", builtin_setopt}, {"unsetopt", builtin_unsetopt},
 	{"whence", builtin_whence}, {"which", builtin_whence},
 	{"where", builtin_whence},
@@ -6698,6 +6699,11 @@ static_assert(find_core("unfunction") == kFirstOfSome && find_core("enable") == 
 	return core;
 }
 
+// Bash's own table: without the rows only zsh's grammar has.
+[[nodiscard]] bool bash_has(const builtin_descriptor* d) noexcept {
+	return d != nullptr && (d < kFirstOfSome || d >= kEnable);
+}
+
 // bash's `enable` (#469). The names are listed in its order, the byte order,
 // a disabled one with -n. A builtin loaded from a file is not something lesh
 // has, so -f and -d are refused as a bash built without them refuses them.
@@ -6727,14 +6733,10 @@ builtin_result builtin_enable(shell_state& state, char** argv) {
 	const auto row_of = [](const builtin_descriptor& d) {
 		return static_cast<size_t>(&d - kBuiltinTable.data());
 	};
-	// Bash's own table: without the rows only zsh's grammar has.
-	const auto has = [](const builtin_descriptor* d) {
-		return d != nullptr && (d < kFirstOfSome || d >= kEnable);
-	};
 	if (*at == nullptr || print) {
 		tl::vector<const builtin_descriptor*> rows;
 		for (const auto& d : kBuiltinTable)
-			if (has(&d) && (!special || d.kind == builtin_kind::special) &&
+			if (bash_has(&d) && (!special || d.kind == builtin_kind::special) &&
 			    (all || state.builtin_disabled(row_of(d)) == off))
 				rows.push_back(&d);
 		std::sort(rows.begin(), rows.end(), [](const auto* a, const auto* b) { return a->name < b->name; });
@@ -6749,7 +6751,7 @@ builtin_result builtin_enable(shell_state& state, char** argv) {
 	int status = 0;
 	for (; *at != nullptr; ++at) {
 		const builtin_descriptor* const d = find_core(*at);
-		if (!has(d)) {
+		if (!bash_has(d)) {
 			report("enable: %s: not a shell builtin", *at);
 			status = 1;
 			continue;
@@ -7586,6 +7588,19 @@ bool run_builtin(shell_state& state, const builtin_lookup& found, char** argv,
 		return true;
 	}
 	return false;
+}
+
+bool names_a_variable(std::string_view text) noexcept { return is_name(text); }
+
+void list_bash_builtins(const shell_state& state, builtin_choice which,
+                        tl::vector<std::string_view>& into) {
+	for (const auto& d : kBuiltinTable)
+		if (bash_has(&d) &&
+		    (which == builtin_choice::all ||
+		     state.builtin_disabled(static_cast<size_t>(&d - kBuiltinTable.data())) ==
+		         (which == builtin_choice::disabled)))
+			into.push_back(d.name);
+	std::sort(into.begin(), into.end());
 }
 
 } // namespace lesh::runtime

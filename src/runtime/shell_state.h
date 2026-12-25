@@ -122,6 +122,7 @@ class lua_console;
 struct extension_builtin;
 struct builtin_descriptor;
 struct disabled_tables;  // builtin_disable.cpp
+struct bash_tables;      // bash_tables.h
 class output_sink;
 
 // bash's one-line text of a command, for $BASH_COMMAND.
@@ -1866,6 +1867,10 @@ public:
 		return _global_aliases != 0 && _options.on(zsh_opt::opt::aliases);
 	}
 	// --- bash's shopt (#469, runtime/shopt.h) -------------------------------------
+	// Its completions, history list and `bind` tables (bash_tables.h).
+	[[nodiscard]] bash_tables* bash_tables_or_null() const noexcept { return _bash_tables; }
+	[[nodiscard]] bash_tables& writable_bash_tables();
+	void drop_bash_tables() noexcept;
 	[[nodiscard]] bool is_bash_option_list(std::string_view name) const noexcept;
 	// `set -E` and `set -T`: a bit past the table's rows.
 	void set_shopt_bit(uint64_t bit, bool on) noexcept;
@@ -2739,9 +2744,10 @@ public:
 			return math_call_end::no_shell_function;
 		}
 		// Shell code a builtin runs as part of its own work (#372). False when
-		// the shell is leaving from inside it.
-		virtual bool run_in_builtin(std::string_view code) {
+		// the shell is leaving from inside it. `status` gets the code's own.
+		virtual bool run_in_builtin(std::string_view code, int* status) {
 			(void)code;
+			(void)status;
 			return true;
 		}
 		// zsh's %j (#370): jobs that have not ended.
@@ -2794,8 +2800,8 @@ public:
 	bool substitute_prompt(std::string_view text, lesh::tl::string& out) const {
 		return _hook_runner != nullptr && _hook_runner->substitute_prompt(text, out);
 	}
-	bool run_in_builtin(std::string_view code) {
-		return _hook_runner != nullptr && _hook_runner->run_in_builtin(code);
+	bool run_in_builtin(std::string_view code, int* status = nullptr) {
+		return _hook_runner != nullptr && _hook_runner->run_in_builtin(code, status);
 	}
 	[[nodiscard]] std::size_t live_jobs() const {
 		return _hook_runner != nullptr ? _hook_runner->live_jobs() : 0;
@@ -3426,6 +3432,7 @@ private:
 	std::array<uint64_t, 2> _disabled_builtins{};  // a bit per registry row
 	bool _login_shell = false;
 	bool _runs_command_string = false;
+	bash_tables* _bash_tables = nullptr;  // null until the first write; owned
 	// $SHELLOPTS or $BASHOPTS is exported: a child's environment is built anew
 	// each time, as any option may have changed.
 	bool _exports_option_lists = false;

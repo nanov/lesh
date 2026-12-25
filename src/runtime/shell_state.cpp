@@ -496,6 +496,8 @@ shell_state::~shell_state() {
 		drop_zsh_tables(f.zsh);
 	drop_zsh_tables(_zsh_tables);
 	drop_disabled(_disabled);
+	if (_bash_tables != nullptr)
+		drop_bash_tables();
 	drop_table_listings();
 	sweep_retired_aliases();
 	_aliases.for_each([&](std::string_view, alias_entry& entry) { free_alias_text(entry.text); });

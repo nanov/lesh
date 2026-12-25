@@ -720,7 +720,7 @@ private:
 	// PROMPT_SUBST and %j (#370), for `runtime/prompt_escapes.cpp`.
 	bool substitute_prompt(std::string_view text, lesh::tl::string& out) override;
 	bool expand_subscript(std::string_view text, lesh::tl::string& out) override;
-	bool run_in_builtin(std::string_view code) override;
+	bool run_in_builtin(std::string_view code, int* status) override;
 	shell_state::list_text assign_list_text(std::string_view name, std::string_view text,
 	                                        bool append) override;
 	void list_jobs(tl::vector<shell_state::job_row>& out) const override;
@@ -1975,6 +1975,9 @@ private:
 	// Set with `_exit_requested` by abort_to_eval: the unwind is zsh's error
 	// abort, which an `eval` or a dot script stops, not an `exit`.
 	bool _aborting = false;
+	// The source depth whose text does not stop an abort: a completion function's
+	// error ends the line `compgen` is on, where an `eval`'s ends the `eval`.
+	int _abort_passes = -1;
 	// Set with `_exit_requested` by the `exit` builtin itself, so an always
 	// block can tell an exit from an error (run_try_always).
 	bool _exit_called = false;

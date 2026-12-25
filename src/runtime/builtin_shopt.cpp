@@ -123,6 +123,10 @@ std::string_view bash_option_name(char letter) noexcept {
 	return {};
 }
 
+std::string_view bash_option_name_at(size_t row) noexcept {
+	return row < kSetNames.size() ? kSetNames[row].name : std::string_view{};
+}
+
 bool is_bash_option_name(std::string_view name) noexcept {
 	return find_set_name(name) != nullptr;
 }
