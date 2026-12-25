@@ -162,7 +162,7 @@ TEST_F(UiGitRefs, ARepositoryGitPackedItself) {
 	ASSERT_EQ(git("add changed"), 0);
 	ASSERT_EQ(git("stash push -m second"), 0);
 	EXPECT_EQ(told("git stash drop "),
-	          (strings{"stash@\\{0\\}: On side: second", "stash@\\{1\\}: On side: first"}));
+	          (strings{"stash@{0}: On side: second", "stash@{1}: On side: first"}));
 }
 
 TEST_F(UiGitRefs, AWorktreeHasItsOwnHeadAndSharesTheRest) {
@@ -281,12 +281,17 @@ TEST_F(UiGitRefs, TheStashHasItsMessagesAndItsOwnOrder) {
 	for (const char* line : {"git stash pop ", "git stash apply ", "git stash drop ", "git stash show "}) {
 		const strings rows = told(line);
 		ASSERT_EQ(rows.size(), 12u) << line;
-		EXPECT_EQ(rows[0], "stash@\\{0\\}: On main: number 0");
-		EXPECT_EQ(rows[2], "stash@\\{2\\}: On main: number 2");
-		EXPECT_EQ(rows[11], "stash@\\{11\\}: On main: number 11");
+		EXPECT_EQ(rows[0], "stash@{0}: On main: number 0");
+		EXPECT_EQ(rows[2], "stash@{2}: On main: number 2");
+		EXPECT_EQ(rows[11], "stash@{11}: On main: number 11");
 	}
+	for (const char* line : {"git stash pop stash@{1", "git stash pop stash@\\{1"})
+		EXPECT_EQ(offered(line).size(), 3u) << line;
+	shell.classes = true;
+	EXPECT_EQ(offered("git stash pop ")[0], "stash@\\{0\\}");
+	shell.classes = false;
 	EXPECT_EQ(offered("git stash pop 'stash@{1"),
-	          (strings{"stash@\\{1\\}", "stash@\\{10\\}", "stash@\\{11\\}"}));
+	          (strings{"stash@{1}", "stash@{10}", "stash@{11}"}));
 	EXPECT_EQ(offered("git stash branch new ").size(), 12u);
 	std::filesystem::remove(root + "/.git/logs/refs/stash");
 	EXPECT_EQ(offered("git stash pop "), strings{});
@@ -312,7 +317,7 @@ TEST_F(UiGitRefs, GitsAliasesAreOfferedAndCompletedAsWhatTheyStandFor) {
 	EXPECT_EQ(offered("git del "), names);
 	EXPECT_EQ(offered("git -C . del -"), offered("git branch -d -"));
 	put(".git/logs/refs/stash", kHash + " " + kHash + " A <a@b> 1 +0\tWIP\n");
-	EXPECT_EQ(offered("git pops "), (strings{"stash@\\{0\\}"}));
+	EXPECT_EQ(offered("git pops "), (strings{"stash@{0}"}));
 	// Not ours to say; and none of them hangs.
 	for (const char* line : {"git shell ", "git loop ", "git a ", "git open "})
 		(void)offered(line);
@@ -348,7 +353,7 @@ TEST_F(UiGitRefs, NoNameReachesTheTerminalOrTheLineAsAnythingButAName) {
 	                   "[remote \"fine\"]\nurl = \"a\\nb\x1b[2J\"\n[alias]\nx = \"log \x1b[31m\"\n");
 	EXPECT_EQ(offered("git merge "), (strings{"main", "\\$\\(touch\\ x\\)\\;\\`id\\`\\&", "alpha", "beta",
 	                                          "feature/x"}));
-	EXPECT_EQ(told("git stash pop "), (strings{"stash@\\{0\\}: On main:  ]52;c;eA==  one 2J  two "}));
+	EXPECT_EQ(told("git stash pop "), (strings{"stash@{0}: On main:  ]52;c;eA==  one 2J  two "}));
 	EXPECT_EQ(told("git push "), (strings{"fine: a b [2J"}));
 	EXPECT_EQ(told("git x"), (strings{"x: log  [31m"}));
 }

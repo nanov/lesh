@@ -568,7 +568,9 @@ file above 1 MiB is not read.
 **Names from files are not trusted.** A name with a control character, a character
 that reverses the direction of text, or a `-` in front is not offered. In a
 description such characters become blanks. What goes into the line is quoted as every
-candidate is.
+candidate is. `stash@{0}` needs no quotes: a pair of braces behind some other byte,
+with no comma, `..` or brace in it, is plain text to lesh, zsh and bash. With zsh's
+`braceccl` on it is not, and is quoted.
 
 ## Consequences
 

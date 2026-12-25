@@ -128,14 +128,14 @@ private:
 // therefore what the pager shows AND what it inserts, which is pager.h's own
 // one-spelling rule honoured rather than worked around.
 void add_candidate(std::string_view name, leshper::pager_kind kind, tl::vector<candidate>& into,
-                   std::uint8_t group = 0,
+                   bool braceccl, std::uint8_t group = 0,
                    leshper::pager_origin origin = leshper::pager_origin::none) {
 	candidate one;
 	one.kind = kind;
 	one.group = group;
 	one.origin = static_cast<std::uint8_t>(origin);
-	if (needs_quoting(name))
-		quote_into(name, one.text);
+	if (needs_quoting(name, braceccl))
+		quote_into(name, one.text, braceccl);
 	else
 		one.text.assign(name);
 	into.push_back(std::move(one));
@@ -287,14 +287,41 @@ namespace {
 	return byte < 0x20 || byte == 0x7f;
 }
 
+// Whether every brace in `text` is of a pair that no shell expands (completion.h).
+[[nodiscard]] bool braces_are_text(std::string_view text) noexcept {
+	bool open = false;
+	for (std::size_t at = 0; at < text.size(); ++at) {
+		const char c = text[at];
+		if (c == '{') {
+			// `{}` and `{a}` as a whole word may be more to zsh than text.
+			if (open || at == 0)
+				return false;
+			open = true;
+		} else if (c == '}') {
+			if (!open)
+				return false;
+			open = false;
+		} else if (open && (c == ',' || (c == '.' && at + 1 < text.size() && text[at + 1] == '.'))) {
+			return false;
+		}
+	}
+	return !open;
+}
+
 } // namespace
 
-bool needs_quoting(std::string_view text) noexcept {
+bool needs_quoting(std::string_view text, bool braceccl) noexcept {
 	if (text.empty())
 		return false;
 	if (text.front() == '~' || text.front() == '#')
 		return true;
-	if (text.find_first_of(kAlwaysSpecial) != std::string_view::npos)
+	bool braces = false;
+	for (std::size_t at = 0; (at = text.find_first_of(kAlwaysSpecial, at)) != std::string_view::npos; ++at) {
+		if (text[at] != '{' && text[at] != '}')
+			return true;
+		braces = true;
+	}
+	if (braces && (braceccl || !braces_are_text(text)))
 		return true;
 	return std::any_of(text.begin(), text.end(), is_control);
 }
@@ -328,7 +355,8 @@ void escape_control(char c, Into& into) {
 // single quotes instead, which inserts a line break into the edit line; fish's
 // `\n` is fish syntax and means `n` to a POSIX shell.
 template <typename Into>
-void quote_onto(std::string_view text, Into& into) {
+void quote_onto(std::string_view text, Into& into, bool braceccl) {
+	const bool braces = braceccl || !braces_are_text(text);
 	for (std::size_t at = 0; at < text.size(); ++at) {
 		const char c = text[at];
 		if (is_control(c)) {
@@ -340,7 +368,8 @@ void quote_onto(std::string_view text, Into& into) {
 			--at;
 			continue;
 		}
-		const bool special = kAlwaysSpecial.find(c) != std::string_view::npos
+		const bool special = (kAlwaysSpecial.find(c) != std::string_view::npos
+		                      && (braces || (c != '{' && c != '}')))
 		                     || (at == 0 && (c == '~' || c == '#'));
 		if (special)
 			into.push_back('\\');
@@ -351,7 +380,9 @@ void quote_onto(std::string_view text, Into& into) {
 } // namespace
 
 // A candidate's own text is leshper's string (#350 stage 6b).
-void quote_into(std::string_view text, tl::small_string& into) { quote_onto(text, into); }
+void quote_into(std::string_view text, tl::small_string& into, bool braceccl) {
+	quote_onto(text, into, braceccl);
+}
 
 void unquote_into(std::string_view text, tl::small_string& into) {
 	// WHAT THE USER TYPED, READ BACK AS A NAME. Only what a half-typed word can
@@ -843,8 +874,8 @@ public:
 			one.origin = row.origin;
 			one.first_span = row.order;
 			_ordered |= row.order != 0;
-			if (needs_quoting(label))
-				quote_into(label, one.text);
+			if (needs_quoting(label, pass.braceccl))
+				quote_into(label, one.text, pass.braceccl);
 			else
 				one.text.assign(label);
 			std::size_t length = row.description_length;
@@ -1029,7 +1060,7 @@ namespace {
 		return false;
 	const std::string_view longer = a.size() > b.size() ? a : b;
 	const auto plain = [](std::string_view tail) {
-		return tail.find_first_of("/=:@") == std::string_view::npos && !needs_quoting(tail);
+		return tail.find_first_of("/=:@") == std::string_view::npos && !needs_quoting(tail, true);
 	};
 	if (!plain(a.substr(same)) || !plain(b.substr(same)))
 		return false;
@@ -1272,6 +1303,7 @@ void shell_completer::complete(const completion_query& query, completion_result&
 	pass.match.fold_case = folds_case(settings.match_case, typed);
 	pass.groups = settings.groups;
 	pass.automatic = query.automatic;
+	pass.braceccl = _knowledge != nullptr && _knowledge->braceccl();
 
 	// THE PROVIDER REGISTRY (#308): an argument - and only an argument - asks
 	// the command's providers first, ONCE, before any matching. What they put
@@ -1458,7 +1490,7 @@ void shell_completer::gather_names(name_domain which, leshper::pager_kind kind,
 	const std::uint8_t group = pass.groups ? domain_group(which) : std::uint8_t{0};
 	for (const tl::small_string& name : scratch) {
 		if (pass.match(name))
-			add_candidate(name, kind, out, group, domain_origin(which));
+			add_candidate(name, kind, out, pass.braceccl, group, domain_origin(which));
 	}
 }
 
@@ -1510,7 +1542,7 @@ void shell_completer::gather_commands(const gather_pass& pass, tl::vector<candid
 				continue;
 			if (!pass.match(one.name))
 				continue;
-			add_candidate(one.name, leshper::pager_kind::executable, out, group,
+			add_candidate(one.name, leshper::pager_kind::executable, out, pass.braceccl, group,
 			              leshper::pager_origin::command);
 		}
 	}
@@ -1592,7 +1624,7 @@ void shell_completer::gather_paths(std::string_view directory, const gather_pass
 			: one.symlink                     ? leshper::pager_kind::symlink
 			: one.executable                  ? leshper::pager_kind::executable
 			                                  : leshper::pager_kind::file;
-		add_candidate(one.name, kind, out, pass.groups ? path_group(kind) : std::uint8_t{0});
+		add_candidate(one.name, kind, out, pass.braceccl, pass.groups ? path_group(kind) : std::uint8_t{0});
 	}
 }
 
@@ -1664,7 +1696,7 @@ void shell_completer::gather_cached_commands(const gather_pass& pass,
 			const std::uint8_t kind = listing->kind_of(one);
 			if ((kind & entry_directory) != 0 || (kind & entry_executable) == 0)
 				return;
-			add_candidate(listing->name(one), leshper::pager_kind::executable, out, group,
+			add_candidate(listing->name(one), leshper::pager_kind::executable, out, pass.braceccl, group,
 			              leshper::pager_origin::command);
 		});
 	}
@@ -1688,7 +1720,7 @@ void shell_completer::gather_cached_paths(std::string_view where, const gather_p
 			: (kind & entry_symlink) != 0                           ? leshper::pager_kind::symlink
 			: (kind & entry_executable) != 0                        ? leshper::pager_kind::executable
 			                                                        : leshper::pager_kind::file;
-		add_candidate(name, as, out, pass.groups ? path_group(as) : std::uint8_t{0});
+		add_candidate(name, as, out, pass.braceccl, pass.groups ? path_group(as) : std::uint8_t{0});
 	});
 }
 

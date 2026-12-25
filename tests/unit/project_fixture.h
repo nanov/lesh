@@ -40,7 +40,9 @@ public:
 		out = found->second;
 		return true;
 	}
+	[[nodiscard]] bool braceccl() const override { return classes; }
 	std::map<std::string, std::string> values;
+	bool classes = false;  // zsh's braceccl
 };
 
 struct project_fixture {

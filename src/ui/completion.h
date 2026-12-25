@@ -386,6 +386,7 @@ private:
 		name_matcher match;
 		bool groups = false;
 		bool automatic = false;  // `completion_query::automatic`
+		bool braceccl = false;   // see needs_quoting
 	};
 
 	// One domain, one call into the shell's tables, filtered by `pass`.
@@ -521,11 +522,16 @@ private:
 
 // True when `text` contains a byte the shell would not read back literally, or
 // a control byte.
-[[nodiscard]] bool needs_quoting(std::string_view text) noexcept;
+//
+// `a{b}` IS PLAIN TEXT: a pair of braces behind some other byte, with no comma,
+// no `..` and no brace in it, is no expansion in lesh, zsh or bash, so
+// `stash@{0}` stays as it is. `braceccl` says that zsh's option of that name is
+// on, which makes such a pair the characters in it.
+[[nodiscard]] bool needs_quoting(std::string_view text, bool braceccl = false) noexcept;
 
 // `text` with every such byte backslash-escaped and every run of control bytes
 // in `$'...'` (zsh's spelling, #267), appended to `into`.
-void quote_into(std::string_view text, tl::small_string& into);
+void quote_into(std::string_view text, tl::small_string& into, bool braceccl = false);
 
 // The reverse, for matching what the user typed against real names: backslash
 // escapes removed, quotes taken literally-as-delimiters, `$'...'` escapes
