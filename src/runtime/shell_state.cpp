@@ -1216,6 +1216,7 @@ enum class computed : uint8_t {
 	shell, bash_command, eval_context, subshell, bash_path, bash_pid, bash_argv0, srandom,
 	bash_version, bash_machtype, zsh_version, lesh_version, columns, lines, histcmd
 };
+static_assert(static_cast<unsigned>(computed::histcmd) < 64);  // a bit each in computed_parameters::unset
 
 struct computed_row { std::string_view name; computed what; uint8_t shells; };
 constexpr uint8_t kZshHas = 1, kBashHas = 2;
@@ -2712,7 +2713,7 @@ bool shell_state::unset(std::string_view name) {
 	if (kComputedNames.may_have(name)) [[unlikely]]
 		if (const computed what = computed_named(name, current_emulation().shell);
 		    what != computed::none && !is_readonly(name))
-			_computed.unset |= 1u << static_cast<unsigned>(what);
+			_computed.unset |= uint64_t{1} << static_cast<unsigned>(what);
 	// POSIX: unsetting a readonly variable is an error. Checked before the OPTIND
 	// hook, so a refused `unset OPTIND` does not restart getopts as a side effect
 	// of failing.

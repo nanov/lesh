@@ -3434,9 +3434,9 @@ private:
 	// (#467). A write to one but the first two is an ordinary variable.
 	struct computed_parameters {
 		uint32_t random = 0;       // the generator, 0 until it is first asked
-		int64_t started = 0;       // $SECONDS is 0 here, in nanoseconds
 		int8_t seconds_digits = -1;  // the decimals after `typeset -F SECONDS`
-		uint32_t unset = 0;        // the ones `unset` made ordinary names
+		int64_t started = 0;       // $SECONDS is 0 here, in nanoseconds
+		uint64_t unset = 0;        // the ones `unset` made ordinary names
 		int64_t subshells = 0;     // what a script's BASH_SUBSHELL=n adds to the count
 	};
 	mutable computed_parameters _computed;
