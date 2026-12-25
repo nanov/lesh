@@ -319,14 +319,16 @@ char** parse_options(const shell_state& state, std::string_view who, char** argv
 					(minus ? o.show_off : o.show) &= static_cast<uint8_t>(~bit);
 					break;
 				}
-				case 'P':
-					if (who != "local" || !state.module_loaded(find_zsh_module("zsh/param/private"))) {
+				case 'P': {
+					static constexpr std::size_t private_module = find_zsh_module("zsh/param/private");
+					if (who != "local" || !state.module_loaded(private_module)) {
 						complain(state, who, "bad option: %c%c", minus ? '-' : '+', *letter);
 						status = 1;
 						return nullptr;
 					}
 					o.is_private = minus;
 					break;
+				}
 				case 'n':
 					if (state.current_emulation().shell == emulation::bash) {
 						o.reference = minus;

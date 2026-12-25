@@ -23,7 +23,7 @@ namespace lesh::runtime {
 // `C:` one between two words, `p:` a parameter, `f:` a math function.
 struct module_feature {
 	char kind;
-	std::string_view name;
+	char name[21];  // the text itself: a pointer is a relocation at startup
 	char number = 0;  // a parameter that is a number: 'i', or a float's form
 };
 
