@@ -692,6 +692,9 @@ public:
 	// binding is left as it is and false comes back; true when one was made.
 	// At level 0 there is no call to scope it to and nothing is hidden.
 	bool make_local(std::string_view name, bool hide = false);
+	// The local `name` just made begins with the value and the attributes of the
+	// binding it hides, as bash's `local -I`. False when that one had no value.
+	[[gnu::cold]] bool inherit_hidden(std::string_view name);
 
 	// --- the layer: a subshell in this process (#331 phase 2) --------------------
 	//
@@ -1227,6 +1230,7 @@ private:
 
 public:
 	void set_script_name(std::string_view name) { _script_name.assign(name); }
+	[[nodiscard]] std::string_view script_name() const noexcept { return _script_name; }
 	// `$0` inside a function or a dot script under functionargzero (#343): the
 	// function's name or the operand. A null view is the script name. The
 	// executor sets it around a call and puts the caller's back; the view's
@@ -1321,18 +1325,27 @@ public:
 	// bash's $FUNCNAME, $BASH_SOURCE, $BASH_LINENO and `caller` (#469): the
 	// functions and dot scripts among the call_frames below, worked out when one
 	// of the four asks. The others are bash's arrays made when asked for.
-	enum class call_list : uint8_t { function, source, line, groups, directories, version, none };
+	enum class call_list : uint8_t { function, source, line, groups, directories, version, argument_counts, arguments, none };
 	// Which of the three arrays `name` is: none outside the bash preset and
 	// after the script unset it. $GROUPS and $DIRSTACK are arrays made when
 	// asked for just so.
 	[[nodiscard]] call_list call_list_named(std::string_view name) const {
 		return !name.empty() && name[0] >= 'B' && name[0] <= 'G' &&
-		               (name.size() == 8 || name.size() == 11 || name.size() == 6 || name.size() == 13)
+		               (name.size() == 8 || name.size() == 11 || name.size() == 6 || name.size() == 13 ||
+		                name.size() == 9)
 		           ? find_call_list(name)
 		           : call_list::none;
 	}
 	// The array's elements, innermost first. A view until the next call.
 	[[nodiscard]] array_view call_stack(call_list which) const;
+	// bash's $BASH_ARGC and $BASH_ARGV: the arguments of the calls and dot
+	// scripts that began under `shopt -s extdebug`, written down as each begins.
+	[[gnu::cold]] void push_call_arguments(char* const* args);
+	[[gnu::cold]] void pop_call_arguments() noexcept;
+	// And below them the script's own, as it was started: a view of argv.
+	void keep_script_arguments(char* const* args) noexcept { _script_arguments = args; }
+	// $BASH_XTRACEFD, the descriptor a trace goes to; -1 for standard error.
+	[[nodiscard]] int trace_fd() const noexcept { return _trace_fd; }
 
 	// ZSH'S ARRAYS OVER THE SHELL'S OWN TABLES (#347, zsh_parameters.cpp):
 	// `$argv` is the positional parameters, `$dirstack` the directory stack,
@@ -3510,6 +3523,9 @@ private:
 	// GLOBIGNORE's hook, nullptr when it is unset. bash turns dotglob on with a
 	// value and off when the variable goes.
 	[[gnu::cold]] void note_globignore(const std::string_view* value) noexcept;
+	// `assigned`: by an empty value or `unset` themselves, which close the
+	// descriptor, and not by a `local` or its end.
+	[[gnu::cold]] void note_trace_fd(const std::string_view* value, bool assigned) noexcept;
 	// The history variables' hooks (#262). `refuse_history_value` answers
 	// whether `value` may be assigned to `name`, wording the refusal when not;
 	// `note_history_setting` records an accepted write (nullptr: an unset).
@@ -3949,6 +3965,10 @@ private:
 	bash_tables* _bash_tables = nullptr;  // null until the first write; owned
 	bool _records_history = false;
 	bool _history_from_pipe = false;
+	int _trace_fd = -1;
+	char* const* _script_arguments = nullptr;
+	mutable lesh::tl::vector<char> _argument_bytes;
+	mutable lesh::tl::vector<uint32_t> _argument_ends;
 };
 
 } // namespace lesh::runtime

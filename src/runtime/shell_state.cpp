@@ -288,13 +288,15 @@ bool prompt_partner(std::string_view name, std::string_view& partner) noexcept {
 			       name == "RPROMPT2" || name == "CLICOLOR" || name == "LC_CTYPE" ||
 			       name == "BASHOPTS" || name == "FUNCNAME" || name == "DIRSTACK" ||
 			       name == "dirstack";
-		case 9:  return name == "WORDCHARS" || name == "COLORTERM" || name == "SHELLOPTS";
+		case 9:
+			return name == "WORDCHARS" || name == "COLORTERM" || name == "SHELLOPTS" ||
+			       name == "BASH_ARGC" || name == "BASH_ARGV";
 		case 10: return name == "pipestatus" || name == "PIPESTATUS" || name == "GLOBIGNORE" ||
 			       name == "BASH_ARGV0";
 		case 11:
 			return name == "MODULE_PATH" || name == "module_path" || name == "BASH_SOURCE" ||
 			       name == "BASH_LINENO";
-		case 13: return name == "BASH_SUBSHELL" || name == "BASH_VERSINFO" ||
+		case 13: return name == "BASH_SUBSHELL" || name == "BASH_VERSINFO" || name == "BASH_XTRACEFD" ||
 			        (name[0] == 'L' && is_ui_setting(name));
 		case 12: return name == "LESH_HISTDIR" || name == "HISTFILESIZE" || is_ui_setting(name);
 		case 14: return name == "CLICOLOR_FORCE" || (name[0] == 'L' && is_ui_setting(name));
@@ -1548,6 +1550,8 @@ void shell_state::start_as_bash(bool prompts_on_pipe) {
 		note_write(true);
 		take_bash_option_list(*this, set_names, list);
 	}
+	if (std::string_view traced; lookup("BASH_XTRACEFD", traced))
+		note_trace_fd(&traced, false);
 	for (const std::string_view name : {"PPID", "UID", "EUID"})
 		if (variable* const v = _vars.find(name); v != nullptr) {
 			(void)change_attributes(name, attr_integer, 0, 0);
@@ -2619,8 +2623,11 @@ bool shell_state::unset(std::string_view name) {
 		unset_statuses(name);
 	if (zsh_array_named(name) != zsh_array::none) [[unlikely]]
 		return set_array(name, {});
-	if (const call_list calls = call_list_named(name); calls == call_list::version) [[unlikely]]
+	if (const call_list calls = call_list_named(name); calls >= call_list::version && calls != call_list::none) [[unlikely]] {
+		if (calls != call_list::version)
+			t_refusal = "cannot unset";
 		return false;
+	}
 	else if (calls != call_list::none) [[unlikely]]
 		_call_lists_gone |= static_cast<uint8_t>(1u << static_cast<unsigned>(calls));
 	if (kComputedNames.may_have(name) && is_bash_option_list(name)) [[unlikely]]
@@ -2645,6 +2652,8 @@ bool shell_state::unset(std::string_view name) {
 			note_function_nest(nullptr);
 		if (name == "GLOBIGNORE")
 			note_globignore(nullptr);
+		if (name == "BASH_XTRACEFD")
+			note_trace_fd(nullptr, true);
 		note_history_setting(name, nullptr);
 		note_editor_setting(name);
 		note_write(in_environment(*it));
@@ -2714,6 +2723,8 @@ bool shell_state::run_assignment_hooks(std::string_view name, std::string_view v
 		note_function_nest(&value);
 	if (name == "GLOBIGNORE")
 		note_globignore(&value);
+	if (name == "BASH_XTRACEFD")
+		note_trace_fd(&value, true);
 	if (name == "HISTFILESIZE" && _emulation.shell == emulation::bash)
 		cut_bash_history_file(*this, value);
 	if (name == "HISTSIZE" && _emulation.shell == emulation::bash && _bash_tables != nullptr)
@@ -3827,6 +3838,8 @@ shell_state::call_list shell_state::find_call_list(std::string_view name) const 
 	                        : name == "GROUPS"      ? call_list::groups
 	                        : name == "DIRSTACK"    ? call_list::directories
 	                        : name == "BASH_VERSINFO" ? call_list::version
+	                        : name == "BASH_ARGC"     ? call_list::argument_counts
+	                        : name == "BASH_ARGV"     ? call_list::arguments
 	                                                : call_list::none;
 	return current_emulation().shell == emulation::bash &&
 	               (_call_lists_gone >> static_cast<unsigned>(which) & 1u) == 0
@@ -3846,9 +3859,44 @@ uint32_t shell_state::line_of_call(const call_frame& frame) const noexcept {
 	return line_of(*frame.caller);
 }
 
+void shell_state::push_call_arguments(char* const* args) {
+	call_arguments& all = writable_bash_tables().arguments;
+	uint32_t count = 0;
+	for (; args[count] != nullptr; ++count)
+		all.words.emplace_back(args[count]);
+	all.counts.push_back(count);
+}
+
+void shell_state::pop_call_arguments() noexcept {
+	call_arguments& all = _bash_tables->arguments;
+	for (uint32_t left = all.counts.back(); left != 0; --left)
+		all.words.pop_back();
+	all.counts.pop_back();
+}
+
+void shell_state::note_trace_fd(const std::string_view* value, bool assigned) noexcept {
+	if (_emulation.shell != emulation::bash)
+		return;
+	if (value == nullptr || value->empty()) {
+		// Not a layer's, which is undone when it ends and leaves the shell's open.
+		if (assigned && _trace_fd >= 0 && layer_depth() == 0)
+			::close(_trace_fd);
+		_trace_fd = -1;
+		return;
+	}
+	const lesh::digit_run digits = lesh::scan_digits(*value, 10, INT32_MAX);
+	if (digits.consumed == value->size() && ::fcntl(static_cast<int>(digits.value), F_GETFD) != -1)
+		_trace_fd = static_cast<int>(digits.value);
+	else
+		report("BASH_XTRACEFD: %.*s: invalid value for trace file descriptor",
+		       static_cast<int>(value->size()), value->data());
+}
+
 array_view shell_state::call_stack(call_list which) const {
-	tl::vector<char>& bytes = _call_bytes[static_cast<size_t>(which)];
-	tl::vector<uint32_t>& ends = _call_ends[static_cast<size_t>(which)];
+	const bool counts = which == call_list::argument_counts;
+	const bool given = counts || which == call_list::arguments;
+	tl::vector<char>& bytes = given ? _argument_bytes : _call_bytes[static_cast<size_t>(which)];
+	tl::vector<uint32_t>& ends = given ? _argument_ends : _call_ends[static_cast<size_t>(which)];
 	bytes.clear();
 	ends.clear();
 	const auto add = [&](std::string_view text) {
@@ -3858,6 +3906,23 @@ array_view shell_state::call_stack(call_list which) const {
 	const auto all = [&](size_t count) {
 		return array_view{bytes.data(), ends.data(), static_cast<uint32_t>(count)};
 	};
+	if (given) {
+		uint32_t own = 0;
+		while (_script_arguments != nullptr && _script_arguments[own] != nullptr)
+			++own;
+		if (_bash_tables != nullptr) {
+			const call_arguments& calls = _bash_tables->arguments;
+			for (size_t i = calls.counts.size(); counts && i-- > 0;)
+				add(tl::decimal{calls.counts[i]}.view());
+			for (size_t i = calls.words.size(); !counts && i-- > 0;)
+				add(calls.words[i]);
+		}
+		if (counts)
+			add(tl::decimal{own}.view());
+		for (uint32_t i = own; !counts && i-- > 0;)
+			add(_script_arguments[i]);
+		return all(ends.size());
+	}
 	if (which == call_list::groups) {
 		tl::vector<gid_t> groups;
 		groups.resize(static_cast<size_t>(std::max(::getgroups(0, nullptr), 0)));
@@ -3924,8 +3989,9 @@ array_view shell_state::call_stack(call_list which) const {
 }
 
 bool shell_state::answer_calls(std::string_view name, parameter_value& out) const {
-	const array_view all = call_stack(call_list_named(name));
-	if (all.count == 0)
+	const call_list which = call_list_named(name);
+	const array_view all = call_stack(which);
+	if (all.count == 0 && which != call_list::arguments)
 		return false;
 	out.is_array = true;
 	out.shape = array_shape::dense;
@@ -5547,6 +5613,8 @@ void shell_state::run_rebinding_hooks(std::string_view name, const std::string_v
 		note_function_nest(value);
 	else if (name == "GLOBIGNORE")
 		note_globignore(value);
+	else if (name == "BASH_XTRACEFD")
+		note_trace_fd(value, false);
 	else {
 		note_history_setting(name, value);
 		note_editor_setting(name);
@@ -5611,6 +5679,34 @@ bool shell_state::make_local_one(std::string_view name) {
 	}
 	hide_binding(name, it);
 	return true;
+}
+
+bool shell_state::inherit_hidden(std::string_view name) {
+	const size_t at = innermost(name);
+	variable* const mine = _vars.find_own(name);
+	if (at == SIZE_MAX || mine == nullptr || !_shadowed[at].existed)
+		return false;
+	const shadowed& outer = _shadowed[at];
+	const bool refers = is_nameref(outer.saved);
+	mine->value = outer.saved.value;
+	mine->exported = outer.saved.exported;
+	mine->readonly = outer.saved.readonly;
+	mine->assigned = outer.saved.assigned || refers;
+	mine->attrs = refers ? 0 : static_cast<uint8_t>(outer.saved.attrs & ~attr_tied);
+	if (outer.saved.array_slot != 0) {
+		// Its elements may move when the new array is made.
+		const uint32_t from = outer.saved.array_slot;
+		(void)make_array(*mine);
+		copy_array(_arrays[from - 1], storage_of(*mine));
+		note_repeats(*mine);
+	}
+	if (outer.had_extra)
+		_attribute_extras.insert_or_assign(name, attribute_extra{outer.extra});
+	note_write(in_environment(*mine));
+	std::string_view value;
+	if (lookup(name, value))
+		run_rebinding_hooks(name, &value);
+	return mine->assigned;
 }
 
 // The binding `it` of `name`, or none, goes on the undo list and an empty one
@@ -6703,6 +6799,8 @@ void shell_state::note_trace_options() noexcept {
 		kept |= signal_state::kCallErr;
 	if ((_options.shopts & shopt::kFuncTrace) != 0)
 		kept |= signal_state::kCallDebug | signal_state::kCallReturn;
+	if ((_options.shopts & shopt::kExtDebug) != 0)
+		kept |= signal_state::kCallArguments;
 	_signals.set_inherited_call_traps(kept);
 }
 

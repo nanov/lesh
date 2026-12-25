@@ -855,7 +855,9 @@ private:
 	// reported why not); variable_fd_opened stores it; close_variable_fd is
 	// `{name}>&-`. The descriptor outlives the command, as in both shells.
 	[[gnu::noinline]] int variable_fd(const syntax::tree& t, const syntax::node& r);
-	bool variable_fd_opened(const syntax::tree& t, const syntax::node& r, int fd);
+	// `restore`: the command's saves, null for `exec`'s.
+	bool variable_fd_opened(const syntax::tree& t, const syntax::node& r, int fd,
+	                        tl::arena_array<saved_fd>* restore);
 	[[gnu::noinline]] bool close_variable_fd(const syntax::tree& t, const syntax::node& r,
 	                                          tl::arena_array<saved_fd>* restore, redirect_walk& walk);
 
@@ -1975,9 +1977,6 @@ private:
 	// Set with `_exit_requested` by abort_to_eval: the unwind is zsh's error
 	// abort, which an `eval` or a dot script stops, not an `exit`.
 	bool _aborting = false;
-	// The source depth whose text does not stop an abort: a completion function's
-	// error ends the line `compgen` is on, where an `eval`'s ends the `eval`.
-	int _abort_passes = -1;
 	// Set with `_exit_requested` by the `exit` builtin itself, so an always
 	// block can tell an exit from an error (run_try_always).
 	bool _exit_called = false;
@@ -2235,6 +2234,10 @@ private:
 	};
 	bool _disowns_job = false;  // `a | b &|`, while it starts
 	bool _holds_rest = false;  // this process is a job's rest: see hold_rest
+	// The source depth whose text does not stop an abort: a completion function's
+	// error ends the line `compgen` is on, where an `eval`'s ends the `eval`.
+	int _abort_passes = -1;
+	tl::vector<uint32_t> _outer_quiet;  // hide_call_traps's, of _debug_quiet
 };
 
 } // namespace lesh::runtime

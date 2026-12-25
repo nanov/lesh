@@ -849,7 +849,7 @@ bool tree_walking_executor::apply_redirection(const tree& t, node_index n,
 			return false;
 		if (!open_onto(op_token.kind, fd, fields[0]))
 			return false;
-		return variable_fd_opened(t, self, fd);
+		return variable_fd_opened(t, self, fd, restore);
 	}
 	const int fd = self.aux == 0xFFFFFFFFu ? default_fd_for(op_token.kind)
 	                                       : static_cast<int>(self.aux);
@@ -1061,7 +1061,8 @@ int tree_walking_executor::variable_fd(const tree& t, const node& r) {
 	}
 }
 
-bool tree_walking_executor::variable_fd_opened(const tree& t, const node& r, int fd) {
+bool tree_walking_executor::variable_fd_opened(const tree& t, const node& r, int fd,
+                                               tl::arena_array<saved_fd>* restore) {
 	char digits[12];
 	const int n = std::snprintf(digits, sizeof digits, "%d", fd);
 	if (fd >= 10 && fd < 74)
@@ -1074,6 +1075,9 @@ bool tree_walking_executor::variable_fd_opened(const tree& t, const node& r, int
 		close(fd);
 		return false;
 	}
+	// `shopt -s varredir_close`: closed with the command's other redirections.
+	if (restore != nullptr && (_state.opts().shopts & shopt::kCloseVariableFds) != 0) [[unlikely]]
+		restore->push({fd, saved_fd::closed});
 	return true;
 }
 
@@ -1510,7 +1514,7 @@ bool tree_walking_executor::apply_here_doc(const tree& t, node_index n,
 	// here-documents on single command'.
 	if (body.fd == syntax::kVariableFd) [[unlikely]] {
 		const int fd = variable_fd(t, t[n]);
-		return fd >= 0 && feed_input(fd, text, nullptr, walk) && variable_fd_opened(t, t[n], fd);
+		return fd >= 0 && feed_input(fd, text, nullptr, walk) && variable_fd_opened(t, t[n], fd, restore);
 	}
 	const int fd = body.fd == 0 ? STDIN_FILENO : static_cast<int>(body.fd);
 
@@ -1537,7 +1541,7 @@ bool tree_walking_executor::apply_here_string(const tree& t, node_index n,
 	if (self.aux == syntax::kVariableFd) [[unlikely]] {
 		const int fd = variable_fd(t, self);
 		return fd >= 0 && feed_input(fd, {line, value.size() + 1}, nullptr, walk) &&
-		       variable_fd_opened(t, self, fd);
+		       variable_fd_opened(t, self, fd, restore);
 	}
 	const int fd = self.aux == 0xFFFFFFFFu ? STDIN_FILENO : static_cast<int>(self.aux);
 	return feed_input(fd, {line, value.size() + 1}, restore, walk);
@@ -3981,6 +3985,17 @@ int tree_walking_executor::run_command_list(const tree& t, node_index list,
 			_exit_requested = true;
 		return true;
 	}
+	// Under `shopt -s extdebug` a trap that fails skips the command, as if it had
+	// succeeded; with 2, in a function or a dot script, it returns from that.
+	if (bash && in_trap != 0 && (_state.opts().shopts & shopt::kExtDebug) != 0) {
+		const bool returns = in_trap == 2 && (_function_depth > 0 || _state.dot_depth() > 0);
+		if (returns) {
+			_state.status_before_return() = saved;
+			_flow = control_flow::return_from;
+		}
+		_state.set_last_status(returns ? 2 : 0);
+		return true;
+	}
 	_state.set_last_status(saved);
 	return skip;
 }
@@ -4052,17 +4067,27 @@ int tree_walking_executor::run_command_list(const tree& t, node_index list,
 [[gnu::cold, gnu::noinline]] uint8_t tree_walking_executor::hide_call_traps(uint8_t set,
                                                                            uint8_t kept) {
 	kept |= _state.signals().inherited_call_traps();
-	const auto hidden = static_cast<uint8_t>(set & ~kept);
+	const auto hidden = static_cast<uint8_t>(set & ~(kept & ~signal_state::kCallArguments));
 	for (const uint8_t bit :
 	     {signal_state::kCallDebug, signal_state::kCallErr, signal_state::kCallReturn})
 		if ((hidden & bit) != 0) {
 			_hidden_traps.emplace_back();
 			_state.hide_trap(signal_state::call_trap_condition(bit), _hidden_traps.back());
 		}
-	return (set & kept & signal_state::kCallDebug) != 0 ? hidden | kDebugInBody : hidden;
+	if ((set & kept & signal_state::kCallDebug) == 0)
+		return hidden;
+	// A stage of a pipeline, asked about already: its body is not.
+	_outer_quiet.push_back(std::exchange(_debug_quiet, 0));
+	return hidden | kDebugInBody;
 }
 
 [[gnu::cold, gnu::noinline]] void tree_walking_executor::unhide_call_traps(uint8_t hidden) {
+	if ((hidden & kDebugInBody) != 0) {
+		_debug_quiet = _outer_quiet.back();
+		_outer_quiet.pop_back();
+	}
+	if ((hidden & signal_state::kCallArguments) != 0)
+		_state.pop_call_arguments();
 	for (const uint8_t bit :
 	     {signal_state::kCallReturn, signal_state::kCallErr, signal_state::kCallDebug})
 		if ((hidden & bit) != 0) {
@@ -4935,8 +4960,12 @@ int tree_walking_executor::run_for(const tree& t, node_index n) {
 	for (const auto& item : items) {
 		// bash's DEBUG trap, before each iteration (#428).
 		if ((_state.signals().debug_trap() & signal_state::kDebugNode) != 0) [[unlikely]] {
-			if (debug_before_iteration(t, n))
-				return _state.last_status();
+			if (debug_before_iteration(t, n)) {
+				if (_exit_requested || _flow != control_flow::normal)
+					return _state.last_status();
+				status = 0;
+				continue;
+			}
 		}
 		// A readonly loop variable stops the loop: dash exits the shell over
 		// `readonly i; for i in 1 2; do echo $i; done`, because assigning the
@@ -5282,15 +5311,21 @@ int tree_walking_executor::run_for_arith(const tree& t, node_index n) {
 		return debug_before_text(text.view());
 	};
 	// Any clause may expand to nothing in zsh: `for (( $(true); ; ))`.
-	if (traced(init))
-		return _state.last_status();
-	if (arith_clause(init, 0, /*blank_is_zero=*/true) == 2)
+	// A clause the trap skipped is 0.
+	const auto stopped = [&] { return _exit_requested || _flow != control_flow::normal; };
+	if (traced(init)) {
+		if (stopped())
+			return _state.last_status();
+	} else if (arith_clause(init, 0, /*blank_is_zero=*/true) == 2)
 		return 2;
 	const loop_scope inside{*this};
 	int status = 0;
 	for (uint64_t iteration = 0; iteration < kMaxLoopIterations; ++iteration) {
-		if (traced(test))
-			return _state.last_status();
+		if (traced(test)) {
+			if (stopped())
+				return _state.last_status();
+			break;
+		}
 		const int cond = arith_clause(test, 0, /*blank_is_zero=*/true);
 		if (cond == 2)
 			return 2;
@@ -5305,9 +5340,10 @@ int tree_walking_executor::run_for_arith(const tree& t, node_index n) {
 			if (!consume_loop_flow(should_break) || should_break || _flow != control_flow::normal)
 				return status;
 		}
-		if (traced(step))
-			return _state.last_status();
-		if (arith_clause(step, 0, /*blank_is_zero=*/true) == 2)
+		if (traced(step)) {
+			if (stopped())
+				return _state.last_status();
+		} else if (arith_clause(step, 0, /*blank_is_zero=*/true) == 2)
 			return 2;
 	}
 	return status;
@@ -6196,7 +6232,13 @@ bool tree_walking_executor::search_path_for_dot(std::string_view name,
 			_state.push_positional(std::span<const std::string_view>{views.data(), views.size()});
 		}
 		// bash's DEBUG trap stays outside the script, as outside a function.
-		uint8_t hidden = _state.signals().call_traps() & signal_state::kCallDebug;
+		uint8_t hidden = _state.signals().call_traps() &
+		                 (signal_state::kCallDebug | signal_state::kCallArguments);
+		if ((hidden & signal_state::kCallArguments) != 0) [[unlikely]] {
+			tl::string name{operand};
+			char* const only[] = {name.data(), nullptr};
+			_state.push_call_arguments(own_args ? args : only);
+		}
 		if (hidden != 0) [[unlikely]]
 			hidden = hide_call_traps(hidden, 0);
 		// A `break` in the file is not the caller's loop's in zsh.
@@ -6351,6 +6393,17 @@ int tree_walking_executor::run_function_definition(const tree& t, node_index n) 
 			_special_shadowed = true;
 		if ((self.aux & syntax::kFunctionTraced) != 0) [[unlikely]]
 			(void)_state.set_function_flags(name, shell_state::function_traced_local, 0);
+		if (_state.current_emulation().shell == emulation::bash) [[unlikely]] {
+			const uint32_t from = t.token_at(i).offset;
+			const uint32_t to = t.span_of(t[t.child_of(self, 0)]).offset;
+			const std::string_view between =
+				from < to ? t.source().substr(from, to - from) : std::string_view{};
+			const shell_state::function_definition* const made = _state.lookup_function(name);
+			if (made != nullptr && made->owner != nullptr &&
+			    between.find('\n') != std::string_view::npos)
+				made->owner->set_name_above(static_cast<uint32_t>(
+					std::count(between.begin(), between.end(), '\n')));
+		}
 	}
 	return 0;
 }
@@ -6547,6 +6600,8 @@ bool tree_walking_executor::try_run_function(const tree& t, tl::arena_array<char
 		enter_flagged_function(target, argv[0], caller_sticky, sticky, caller_trace);
 	// bash's DEBUG, ERR and RETURN traps stay outside the body (#428, #469).
 	uint8_t hidden = _state.signals().call_traps();
+	if ((hidden & signal_state::kCallArguments) != 0) [[unlikely]]
+		_state.push_call_arguments(argv.data() + 1);
 	if (hidden != 0) [[unlikely]]
 		hidden = hide_call_traps(hidden, (target.flags & shell_state::function_traced) != 0
 			                                 ? signal_state::kCallDebug | signal_state::kCallReturn
@@ -9230,23 +9285,6 @@ bool tree_walking_executor::expand_prefix(const tl::arena_array<std::string_view
 // zsh's PS4 is a PROMPT (#395): `+%N:%i> ` names the function and its line,
 // and PROMPT_SUBST, when set, expands `$` in it first as in any prompt. Under
 // POSIX's sh promptpercent is off, and PS4 is the parameter expansion it was.
-void tree_walking_executor::trace_prefix(tl::string& line) {
-	static constexpr int kPromptPercent = zsh_opt::row("promptpercent");
-	static_assert(kPromptPercent >= 0);
-	std::string_view raw;
-	if (!_state.lookup("PS4", raw)) {
-		line.append("+ ");
-	} else if (_state.zsh_option_on(static_cast<size_t>(kPromptPercent))) {
-		expand_prompt(_state, raw, prompt_expansion::full, line);
-	} else {
-		// A separate expander with NO runner: a command substitution in PS4 would
-		// otherwise recurse into tracing itself.
-		expander ex{_pool, _state, nullptr, false, &_state, &_state, false,
-		            zsh_opt::option_flags{_state.opts().flags}};
-		line.append(ex.expand_value(raw, value_context::assignment));
-	}
-}
-
 namespace {
 
 // The length of the valid UTF-8 sequence at `at`, or 0 when there is none.
@@ -9262,6 +9300,36 @@ size_t utf8_run(std::string_view s, size_t at) noexcept {
 }
 
 } // namespace
+
+void tree_walking_executor::trace_prefix(tl::string& line) {
+	static constexpr int kPromptPercent = zsh_opt::row("promptpercent");
+	static_assert(kPromptPercent >= 0);
+	std::string_view raw;
+	if (!_state.lookup("PS4", raw)) {
+		line.append("+ ");
+	} else if (_state.zsh_option_on(static_cast<size_t>(kPromptPercent))) {
+		expand_prompt(_state, raw, prompt_expansion::full, line);
+	} else {
+		// A separate expander with NO runner: a command substitution in PS4 would
+		// otherwise recurse into tracing itself.
+		expander ex{_pool, _state, nullptr, false, &_state, &_state, false,
+		            zsh_opt::option_flags{_state.opts().flags}};
+		line.append(ex.expand_value(raw, value_context::assignment));
+	}
+	// bash says the first character once more for each `eval`, dot script, trap
+	// and `$( )` the command is in.
+	if (_state.current_emulation().shell != emulation::bash || line.empty())
+		return;
+	const size_t one = std::max<size_t>(utf8_run(line.view(), 0), 1);
+	const tl::string once{line.view()};
+	line.clear();
+	using kind = shell_state::call_frame::kind;
+	for (const shell_state::call_frame* f = &_state.call_frame_now(); f != nullptr; f = f->outer)
+		if (f->what == kind::eval || f->what == kind::file || f->what == kind::trap ||
+		    f->what == kind::command_subst)
+			line.append(once.view().substr(0, one));
+	line.append(once.view());
+}
 
 // A word as zsh's and bash's xtrace write it (zsh's quotedzputs): bare when
 // nothing in it is special, `''` when empty, `$'...'` when it holds a byte no
@@ -9346,12 +9414,13 @@ void put_trace_word(tl::string& out, std::string_view w, emulation shell) {
 // stderr, per POSIX, and written whole so a trace line cannot be interleaved
 // with a child's output half-way through.
 void tree_walking_executor::write_trace(std::string_view line) {
-	if (_xtrace_fd == STDERR_FILENO) [[likely]] {
+	const int fd = _state.trace_fd() >= 0 ? _state.trace_fd() : _xtrace_fd;
+	if (fd == STDERR_FILENO) [[likely]] {
 		std::fwrite(line.data(), 1, line.size(), stderr);
 		return;
 	}
 	while (!line.empty()) {
-		const ssize_t wrote = ::write(_xtrace_fd, line.data(), line.size());
+		const ssize_t wrote = ::write(fd, line.data(), line.size());
 		if (wrote < 0 && errno == EINTR)
 			continue;
 		if (wrote <= 0)
@@ -11265,6 +11334,8 @@ int tree_walking_executor::run_pipeline_stage(const tree& t, node_index stage, b
 		tl::arena_array<std::string_view> traced{_pool, 4};
 		if (const int refused = apply_assignments_in_order(t, stage, blocks, traced); refused != 0)
 			return refused;
+		if (_state.opts().trace) [[unlikely]]
+			trace_command(traced, nullptr);
 		return _substitutions != substitutions_before ? _state.last_status() : 0;
 	}
 	if (const int refused = refuse_extended_prefix(t, stage); refused != 0)
@@ -11278,6 +11349,8 @@ int tree_walking_executor::run_pipeline_stage(const tree& t, node_index stage, b
 	const command_prefix cmd = take_command_prefix(argv);
 	if (argv.empty() || argv[0] == nullptr)
 		return 0;
+	if (_state.opts().trace) [[unlikely]]
+		trace_command(tl::arena_array<std::string_view>{_pool, 1}, argv.data());
 
 	// A function or builtin in a pipeline stage runs in ITS OWN process - this one -
 	// so its effects do not reach the shell. POSIX allows either, and running it in

@@ -74,10 +74,18 @@ struct bash_line_variable {
 	tl::small_string value;
 };
 
+// Under `shopt -s extdebug`, the calls on the stack: their arguments, outermost
+// call first, and how many each has.
+struct call_arguments {
+	tl::vector<tl::small_string> words;
+	tl::vector<uint32_t> counts;
+};
+
 struct bash_tables {
 	LESH_TL_CLASS_HEAP
 	tl::vector<completion_spec> completions;
 	bash_history history;
+	call_arguments arguments;
 	tl::vector<bash_binding> commands;
 	tl::vector<bash_line_variable> variables;
 };

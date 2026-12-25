@@ -607,6 +607,8 @@ int start_shell(int argc, char** argv, const char* own_path) {
 	if (inv.command_name != nullptr)
 		state.set_script_name(inv.command_name);
 	state.set_positional(argv + i);
+	if (bash)
+		state.keep_script_arguments(argv + i);
 
 	lesh::tl::vector<lesh::tl::string> startup;
 	if (bash) {

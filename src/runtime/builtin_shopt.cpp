@@ -188,6 +188,11 @@ option_change change_shopt(shell_state& state, size_t row, bool on) {
 	if (d.what == shopt::kind::fixed)
 		return on == d.on_by_default ? option_change::applied : option_change::refused;
 	state.set_shopt(row, on);
+	// `set -E` and `set -T` come and go with it.
+	if (d.name == "extdebug") {
+		state.set_shopt_bit(shopt::kErrTrace, on);
+		state.set_shopt_bit(shopt::kFuncTrace, on);
+	}
 	return option_change::applied;
 }
 

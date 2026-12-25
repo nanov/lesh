@@ -359,6 +359,17 @@ builtin_result typeset_functions(shell_state& state, char** argv) {
 			if (*operands == nullptr)
 				out.put("declare -f ");
 			out.put(name);
+			// And under `shopt -s extdebug` with its line and its file.
+			if (*operands != nullptr && (state.opts().shopts & shopt::kExtDebug) != 0) {
+				std::string_view file = state.function_file(def);
+				if (file.empty())
+					file = state.script_name();
+				out.put(' ');
+				out.put(tl::decimal{def.tree->first_line() -
+				                    (def.owner != nullptr ? def.owner->name_above() : 0)}.view());
+				out.put(' ');
+				out.put(file);
+			}
 			out.put('\n');
 		} else if (names_only) {
 			out.put(name);
