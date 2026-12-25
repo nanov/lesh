@@ -27,6 +27,9 @@ print -P '[%j]'; sleep 1 & print -P '[%j]'
 --- %n %m %M %l %y
 print -P '%n' | grep -c .; print -P '%m|%M' | grep -c '|'; print -P '%l|%y' </dev/null
 
+--- %n is $USERNAME, and the user's login name
+[[ $(print -P '%n|%n') == "$(id -un)|$(id -un)" && $USERNAME == $(id -un) ]] && print same
+
 --- %N is the function's name
 f() { print -P '%N'; }; f
 

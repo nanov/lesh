@@ -906,6 +906,10 @@ const git_head& git_head_cache::read(std::string_view directory,
 	unwatch();
 
 	const budget deadline{options.budget_ms};
+	// THE SECOND PROMPT IN A PLACE SETS THE WATCH, not the first (#354): the
+	// watch and the second resolve cost more than the answer, and the first
+	// prompt of a session, or of a `cd` passed through, is what waits for them.
+	const bool here_before = directory == _directory;
 	_directory.assign(directory);
 	_targets.dirs.clear();
 	_targets.files.clear();
@@ -914,8 +918,8 @@ const git_head& git_head_cache::read(std::string_view directory,
 	const layout_outcome first = resolve_head(directory, deadline, head, _paths, &_targets);
 	const bool cacheable =
 		first == layout_outcome::answered || first == layout_outcome::not_a_repo;
-	if (!cacheable || !_watch_allowed || directory == _unwatchable) {
-		// Today's answer, today's way: not cached, read again next time.
+	if (!cacheable || !_watch_allowed || !here_before || directory == _unwatchable) {
+		// Not cached, read again next time.
 		if (first == layout_outcome::out_of_reach) {
 			// NOT AT EVERY PROMPT where it took too long: the server may be gone.
 			head = git_head{};
