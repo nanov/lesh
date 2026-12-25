@@ -2179,6 +2179,7 @@ public:
 	[[nodiscard]] bool lookup_token_alias(std::string_view name, std::string_view& value,
 	                                      bool anywhere) const override;
 	[[nodiscard]] bool aliases_name_functions() const noexcept override;
+	[[nodiscard]] bool loops_end_with_end() const noexcept override;
 	[[nodiscard]] bool lookup_suffix_alias(std::string_view word,
 	                                       std::string_view& text) const override;
 

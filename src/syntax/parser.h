@@ -96,6 +96,8 @@ public:
 	                                              bool /*anywhere*/) const {
 		return false;
 	}
+	// zsh's cshjunkieloops: a loop's body may be a list up to `end`.
+	[[nodiscard]] virtual bool loops_end_with_end() const noexcept { return false; }
 	// zsh's aliasfuncdef: `f() { }` may define what the alias f stands for.
 	[[nodiscard]] virtual bool aliases_name_functions() const noexcept { return true; }
 	[[nodiscard]] virtual bool reserved_word_disabled(std::string_view) const noexcept {

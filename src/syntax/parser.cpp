@@ -526,7 +526,6 @@ private:
 	// A word reserved only in some grammars: none where this one lacks it.
 	[[nodiscard]] reserved gated_reserved(reserved r) const noexcept {
 		switch (r) {
-			case reserved::kw_end: return _foreach_depth != 0 ? r : reserved::none;
 			case reserved::kw_time:
 			case reserved::kw_coproc: return _amp_redirects ? r : reserved::none;
 			default: return _zsh_loops ? r : reserved::none;
@@ -943,6 +942,9 @@ private:
 			skip_newlines();
 			if (peek_reserved() == reserved::kw_lbrace) {
 				_scratch.push(parse_brace_group());
+			} else if (peek_reserved() != reserved::kw_do && _aliases != nullptr &&
+			           _aliases->loops_end_with_end()) [[unlikely]] {
+				end_body(defect);
 			} else if (peek_reserved() != reserved::kw_do && peek().kind == token_kind::word &&
 			           (_short_loops || !_zsh_loops)) {
 				// zsh's short form, `for (( ... )) command`.
@@ -1160,11 +1162,19 @@ private:
 			require(reserved::kw_done, defect);
 		} else if (peek_reserved() == reserved::kw_lbrace) {
 			_scratch.push(parse_brace_group());
+		} else if (_aliases != nullptr && _aliases->loops_end_with_end()) [[unlikely]] {
+			end_body(defect);
 		} else if (short_ok && starts_short_body()) {
 			_scratch.push(parse_and_or());
 		} else {
 			record_missing(defect, parse_error::missing_terminator);
 		}
+	}
+
+	// A loop's body up to `end`: foreach's, and every loop's under cshjunkieloops.
+	[[gnu::noinline]] void end_body(parse_error& defect) noexcept {
+		_scratch.push(do_body(defect));
+		require(reserved::kw_end, defect);
 	}
 
 	// zsh's `repeat word body` (#344): a do-group or a brace group, and under
@@ -1214,10 +1224,7 @@ private:
 		if (peek_reserved() == reserved::kw_do || peek_reserved() == reserved::kw_lbrace) {
 			zsh_body(defect, false);
 		} else {
-			++_foreach_depth;
-			_scratch.push(do_body(defect));
-			require(reserved::kw_end, defect);
-			--_foreach_depth;
+			end_body(defect);
 		}
 		return finish_for(first, mark, defect, name_token, true);
 	}
@@ -2198,13 +2205,19 @@ private:
 			_scratch.truncate(mark);
 			return parse_anonymous_function(first, 2, traced);
 		}
-		if (peek().kind == token_kind::word && peek_reserved() == reserved::none)
+		// In zsh any word but the `{` is a name there, a reserved one too.
+		const auto at_name = [this] {
+			return peek().kind == token_kind::word &&
+			       (peek_reserved() == reserved::none ||
+			        (_zsh_grammar && peek_reserved() != reserved::kw_lbrace));
+		};
+		if (at_name())
 			name_token = advance();
 		else
 			record_missing(defect, parse_error::missing_operand);
 		// zsh's several names, `function a b { }`: each is defined.
 		if (_zsh_grammar && defect == parse_error::none) [[unlikely]]
-			while (peek().kind == token_kind::word && peek_reserved() == reserved::none) {
+			while (at_name()) {
 				advance();
 				name_token |= kFunctionSeveralNames;
 			}
@@ -3709,8 +3722,6 @@ private:
 	bool _brace_words = false;
 	// Brace groups open around the word being drawn.
 	uint32_t _brace_depth = 0;
-	// How many `foreach` lists are open: only inside one is `end` reserved.
-	uint32_t _foreach_depth = 0;
 	// The _depth whose compound list is an if's or a loop's test (#344), or
 	// none. See parse_condition.
 	static constexpr uint32_t kNoCondition = 0xFFFFFFFFu;

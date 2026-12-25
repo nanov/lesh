@@ -789,6 +789,12 @@ void put_attribute_words(output_sink& out, const described& d) {
 	}
 }
 
+// zsh's typesettounset: a name declared without a value has none.
+bool declares_unset(const shell_state& state) noexcept {
+	static constexpr auto row = static_cast<size_t>(zsh_opt::row("typesettounset"));
+	return state.zsh_option_on(row) && state.like_zsh();
+}
+
 enum class listing : uint8_t { declaration, value, names, full };
 
 void put_listing(output_sink& out, const shell_state& state, const described& d, listing how,
@@ -1422,7 +1428,8 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 			if (row != nullptr && (state.display_flags(name) & shell_state::is_private) != 0) [[unlikely]]
 				continue;  // zsh's -p has no way to write one
 			if (row != nullptr && (row->assigned || row->readonly || row->exported ||
-			                       state.current_emulation().shell == emulation::bash)) {
+			                       state.current_emulation().shell == emulation::bash ||
+			                       declares_unset(state))) {
 				put_declaration(out, state, describe(state, *row), o.print_style);
 				continue;
 			}
@@ -1924,7 +1931,7 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 				status = 1;
 				continue;
 			}
-		} else if (unassigned || (bash && created && !o.array && !o.assoc)) {
+		} else if (unassigned || (created && (bash ? !o.array && !o.assoc : declares_unset(state)))) {
 			state.leave_unassigned(name);
 		}
 		if (o.readonly_on)

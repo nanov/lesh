@@ -897,6 +897,11 @@ bool shell_state::lookup_token_alias(std::string_view name, std::string_view& va
 	return true;
 }
 
+bool shell_state::loops_end_with_end() const noexcept {
+	static constexpr auto junkie = static_cast<size_t>(zsh_opt::row("cshjunkieloops"));
+	return zsh_option_on(junkie);
+}
+
 bool shell_state::aliases_name_functions() const noexcept {
 	static constexpr auto allowed = static_cast<size_t>(zsh_opt::row("aliasfuncdef"));
 	return zsh_option_on(allowed);
@@ -2465,8 +2470,14 @@ bool shell_state::special_parameter(std::string_view name) const {
 size_t shell_state::describe_parameter(std::string_view name, char* out,
                                        size_t capacity) const {
 	parameter_value v;
-	if (!peek_value(name, v))
-		return 0;
+	if (!peek_value(name, v)) {
+		// Declared without a value under typesettounset, it has a type.
+		static constexpr auto unset_row = static_cast<size_t>(zsh_opt::row("typesettounset"));
+		const auto it = _vars.find(name);
+		if (it == nullptr || it->assigned || !zsh_option_on(unset_row))
+			return 0;
+		v.is_array = is_array(name) || find_hash(name);
+	}
 	size_t n = 0;
 	const auto put = [&](std::string_view word) {
 		if (n != 0 && n < capacity)
@@ -2492,7 +2503,7 @@ size_t shell_state::describe_parameter(std::string_view name, char* out,
 	const bool shown_context = name == "ZSH_EVAL_CONTEXT" && !is_local(name);
 	const bool integer = (attrs & attr_integer) != 0 || name == "OPTIND" || shown_readonly ||
 	                     (one_of(kShownIntegers, name) && !is_local(name)) || name == "RANDOM" || name == "SECONDS" || name == "COLUMNS" || name == "LINES";
-	put(v.is_hash() ? "association" : v.is_array ? "array" : !integer ? "scalar" : numeric_kind(name) != 0 ? "float" : "integer");
+	put(v.is_hash() || (v.is_array && find_hash(name)) ? "association" : v.is_array ? "array" : !integer ? "scalar" : numeric_kind(name) != 0 ? "float" : "integer");
 	if (is_local(name))
 		put("local");
 	if ((attrs & attr_left) != 0)
@@ -4681,6 +4692,7 @@ shell_state::variable* shell_state::hash_target(std::string_view name) {
 	}
 	if (it->readonly)
 		return nullptr;
+	it->assigned = true;
 	return it;
 }
 

@@ -1023,10 +1023,15 @@ private:
 		if (text.size() > 1 && text[0] == '=' && _state.opts().on(zsh_opt::opt::equals))
 			[[unlikely]]
 			return true;
-		// An unquoted `$(cmd)` splits into as many files as it names.
-		return (_state.opts().on(zsh_opt::opt::nomatch) && may_glob(text, true)) ||
+		// An unquoted `$(cmd)` splits into as many files as it names, and so does
+		// an array. zsh does neither, nor globs, without multios.
+		return (_state.opts().on(zsh_opt::opt::multios) &&
+		        ((_state.opts().on(zsh_opt::opt::nomatch) && may_glob(text, true)) ||
+		         (text.find('$') != std::string_view::npos && target_gives_fields(text)))) ||
 		       (_state.opts().on(zsh_opt::opt::basharrays) && bash_target_may_split(text));
 	}
+	// Whether an operand with a `$` can expand to several words.
+	[[nodiscard]] bool target_gives_fields(std::string_view text) const;
 	[[nodiscard]] bool bash_target_may_split(std::string_view text) const;
 	[[nodiscard]] bool may_glob(std::string_view text, bool splits = false) const noexcept;
 	// zsh's cshnullglob (#338): a command, `for` list or array whose patterns

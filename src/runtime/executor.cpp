@@ -741,6 +741,42 @@ bool tree_walking_executor::save_fd(int fd, tl::arena_array<saved_fd>* restore) 
 //
 // Called after fork and before exec for external commands, and around the call
 // for builtins - which run in this process and therefore need their fds put back.
+[[gnu::noinline]] bool tree_walking_executor::target_gives_fields(std::string_view text) const {
+	bool quoted = false;
+	for (size_t i = 0; i < text.size(); ++i) {
+		const char c = text[i];
+		if (c == '\\') {
+			++i;
+		} else if (c == '"') {
+			quoted = !quoted;
+		} else if (c == '\'' && !quoted) {
+			i = std::min(text.find('\'', i + 1), text.size());
+		} else if (c == '$' && i + 1 < text.size()) {
+			if (quoted) {
+				if (text.find('@', i) != std::string_view::npos)
+					return true;
+				continue;
+			}
+			const bool brace = text[i + 1] == '{';
+			const size_t from = i + (brace ? 2 : 1);
+			size_t length = 0;
+			while (from + length < text.size() && lesh::string_utils::is_valid_var_name_non_first_char( static_cast<unsigned char>(text[from + length])))
+				++length;
+			const char after = from + length < text.size() ? text[from + length] : '\0';
+			if (length == 0) {
+				if (brace || std::string_view{"@*=~^("}.find(after) != std::string_view::npos)
+					return true;
+				continue;
+			}
+			if ((brace && after != '}') || after == '[' || _state.opts().on(zsh_opt::opt::shwordsplit) ||
+			    _state.is_array(text.substr(from, length)))
+				return true;
+			i = from + length - 1;
+		}
+	}
+	return false;
+}
+
 bool tree_walking_executor::apply_redirection(const tree& t, node_index n,
                                               tl::arena_array<saved_fd>* restore,
                                               redirect_walk& walk) {
@@ -778,7 +814,8 @@ bool tree_walking_executor::apply_redirection(const tree& t, node_index n,
 	                       target_text.find('$') != std::string_view::npos)) &&
 	                     (op_token.kind == token_kind::great || op_token.kind == token_kind::dgreat ||
 	                      op_token.kind == token_kind::clobber || op_token.kind == token_kind::less ||
-	                      _state.opts().on(zsh_opt::opt::basharrays));
+	                      op_token.kind == token_kind::great_and || op_token.kind == token_kind::amp_great ||
+	                      op_token.kind == token_kind::amp_dgreat || _state.opts().on(zsh_opt::opt::basharrays));
 	// `cat < <(ls)` (#400): the target node's expansion, which reads the token's
 	// flag, rather than its text through expand_value.
 	const bool process_sub =
@@ -853,10 +890,13 @@ bool tree_walking_executor::apply_redirection(const tree& t, node_index n,
 	    op_token.kind == token_kind::amp_clobber ||
 	    op_token.kind == token_kind::amp_dgreat_clobber ||
 	    both) [[unlikely]] {
-		return redirect_both(both_as(op_token.kind),
-		                     both && self.aux != 0xFFFFFFFFu ? static_cast<int>(self.aux)
-		                                                     : STDOUT_FILENO,
-		                     fields[0], restore, walk);
+		for (const std::string_view field : fields)
+			if (!redirect_both(both_as(op_token.kind),
+			                   both && self.aux != 0xFFFFFFFFu ? static_cast<int>(self.aux)
+			                                                   : STDOUT_FILENO,
+			                   field, restore, walk))
+				return false;
+		return true;
 	}
 
 	if (self.aux == syntax::kVariableFd) [[unlikely]] {
@@ -3666,6 +3706,12 @@ void tree_walking_executor::echo_if_verbose(std::string_view unit, bool enabled)
 		return;
 	}
 	uint32_t near = n.last_token;
+	// A loop whose body is missing: the word that is not one.
+	if (n.error == syntax::parse_error::missing_terminator && near + 1 < t.token_count() &&
+	    (n.kind == syntax::node_kind::for_loop || n.kind == syntax::node_kind::for_arith ||
+	     n.kind == syntax::node_kind::repeat_loop) &&
+	    t.token_at(near + 1).kind == syntax::token_kind::word)
+		++near;
 	while (near > n.first_token && near < t.token_count() &&
 	       (t.token_at(near).kind == syntax::token_kind::end || t.token_at(near).length == 0))
 		--near;
@@ -10039,6 +10085,25 @@ void tree_walking_executor::trace_command(const tl::arena_array<std::string_view
 		}
 	}
 
+	// zsh's exec runs a function or a builtin too, without posixbuiltins, and
+	// the shell is then gone as after an external: no EXIT trap, no zshexit.
+	if (opts.name == nullptr && _state.like_zsh() && !_state.opts().on(zsh_opt::opt::posixbuiltins) &&
+	    (_state.lookup_function(argv[0]) != nullptr ||
+	     classify_builtin(_state, argv[0]) != builtin_kind::none)) {
+		if (_state.signals().disposition_of(kExitTrap) == disposition::handler)
+			_state.signals().reset(kExitTrap);
+		tl::vector<std::string_view> words;
+		for (size_t i = 1; argv[i] != nullptr; ++i)
+			words.push_back(argv[i]);
+		const int status = call_hook_function(argv[0], words);
+		if (_state.interactive()) {
+			_exit_requested = true;
+			return status;
+		}
+		flush_command_streams();
+		_exit(_exit_requested ? _state.last_status() : status);
+	}
+
 	std::string_view path_value;
 	if (!_state.lookup("PATH", path_value))
 		path_value = "/usr/bin:/bin";
@@ -10086,7 +10151,11 @@ void tree_walking_executor::trace_command(const tl::arena_array<std::string_view
 	// message that names the builtin is what makes the failure findable, and
 	// `not found` rather than strerror's `No such file or directory` is what every
 	// other shell prints for a command search that came up empty.
-	report("exec: %s: %s", argv[0],
+	if (failure == ENOENT && _state.opts().on(zsh_opt::opt::zshdiagnostics))
+		report_zsh({}, std::strchr(argv[0], '/') == nullptr ? "command not found: %s"
+		                                                    : "no such file or directory: %s", argv[0]);
+	else
+		report("exec: %s: %s", argv[0],
 	       failure == ENOENT ? "not found" : std::strerror(failure));
 	// POSIX: 127 when the command was not found, 126 when it was found but could
 	// not be executed. Confirmed against dash: `exec ./_no_such_command_` is 127,

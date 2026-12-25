@@ -6142,7 +6142,7 @@ bool expander::expand_with_flags(const flag_spec& f, std::string_view rest, expa
 
 	if (f.type) {
 		char buffer[128];
-		const size_t n = name.empty() || !found ? 0 : _params.describe_parameter(name, buffer, sizeof buffer);
+		const size_t n = name.empty() ? 0 : _params.describe_parameter(name, buffer, sizeof buffer);
 		words.truncate(0);
 		words.push(pin(std::string_view{buffer, n}));
 		is_array = false;

@@ -131,3 +131,171 @@ d=$(mktemp -d); cd $d; echo one >a; echo two >b; x=$(cat <a <b); echo "[$x]"; rm
 
 --- emulate sh turns it off: the last target wins
 d=$(mktemp -d); cd $d; emulate sh; echo hi >a >b; echo "a:$(cat a) b:$(cat b)"; rm -r $d
+
+--- a target of several words 1
+(
+$TESTEE -fc 'cd $(mktemp -d)
+echo hi >a; echo ho >b
+cat <$(echo a b)'
+echo "= $?"
+$TESTEE -fc 'd=$(mktemp -d); cd $d
+echo hi >$(echo a b); cat a b; ls
+r=$?; cd /; rm -r $d; exit $r'
+echo "= $?"
+$TESTEE -fc 'd=$(mktemp -d); cd $d
+echo hi >"$(echo a b)"; ls
+r=$?; cd /; rm -r $d; exit $r'
+echo "= $?"
+$TESTEE -fc 'd=$(mktemp -d); cd $d
+echo hi >x$(echo a b)y; ls
+r=$?; cd /; rm -r $d; exit $r'
+echo "= $?"
+$TESTEE -fc 'd=$(mktemp -d); cd $d
+x="a b"; echo hi >$x; ls
+r=$?; cd /; rm -r $d; exit $r'
+echo "= $?"
+$TESTEE -fc 'd=$(mktemp -d); cd $d
+x=(a b); echo hi >$x; ls; cat a
+r=$?; cd /; rm -r $d; exit $r'
+echo "= $?"
+$TESTEE -fc 'd=$(mktemp -d); cd $d
+x="a b"; echo hi >$=x; ls
+r=$?; cd /; rm -r $d; exit $r'
+echo "= $?"
+$TESTEE -fc 'd=$(mktemp -d); cd $d
+x="a:b"; echo hi >${(s/:/)x}; ls
+r=$?; cd /; rm -r $d; exit $r'
+echo "= $?"
+) 2>&1 | sed -E 's/^([+]?)(zsh|lesh):/\1X:/'
+
+--- a target of several words 2
+(
+$TESTEE -fc 'd=$(mktemp -d); cd $d
+x=(a b); echo hi >"${x[@]}"; ls; cat a
+r=$?; cd /; rm -r $d; exit $r'
+echo "= $?"
+$TESTEE -fc 'd=$(mktemp -d); cd $d
+x=(a b); echo hi >"$x"; ls
+r=$?; cd /; rm -r $d; exit $r'
+echo "= $?"
+$TESTEE -fc 'd=$(mktemp -d); cd $d
+x=(a b); { echo hi } >$x; ls; cat <$x
+r=$?; cd /; rm -r $d; exit $r'
+echo "= $?"
+$TESTEE -fc 'd=$(mktemp -d); cd $d
+unsetopt multios; x=(a b); echo hi >$x; ls
+r=$?; cd /; rm -r $d; exit $r'
+echo "= $?"
+$TESTEE -fc 'd=$(mktemp -d); cd $d
+unsetopt multios; echo hi >$(echo a b); ls
+r=$?; cd /; rm -r $d; exit $r'
+echo "= $?"
+$TESTEE -fc 'd=$(mktemp -d); cd $d
+setopt shwordsplit; x="a b"; echo hi >$x; ls
+r=$?; cd /; rm -r $d; exit $r'
+echo "= $?"
+$TESTEE -fc 'd=$(mktemp -d); cd $d
+x=(); echo hi >$x; ls
+r=$?; cd /; rm -r $d; exit $r'
+echo "= $?"
+$TESTEE -fc 'd=$(mktemp -d); cd $d
+echo hi >$(true); ls
+r=$?; cd /; rm -r $d; exit $r'
+echo "= $?"
+) 2>&1 | sed -E 's/^([+]?)(zsh|lesh):/\1X:/'
+
+--- a target of several words 3
+(
+$TESTEE -fc 'd=$(mktemp -d); cd $d
+x=(a b); echo hi >>$x; cat <<<$x
+r=$?; cd /; rm -r $d; exit $r'
+echo "= $?"
+$TESTEE -fc 'd=$(mktemp -d); cd $d
+x=(a b); /bin/echo hi >$x; /bin/cat <$x
+r=$?; cd /; rm -r $d; exit $r'
+echo "= $?"
+$TESTEE -fc 'd=$(mktemp -d); cd $d
+f() { cat; }; echo q >a; f <$(echo a a)
+r=$?; cd /; rm -r $d; exit $r'
+echo "= $?"
+$TESTEE -fc 'd=$(mktemp -d); cd $d
+echo hi >a >$(echo b c); ls; cat c
+r=$?; cd /; rm -r $d; exit $r'
+echo "= $?"
+$TESTEE -fc 'd=$(mktemp -d); cd $d
+x=(a b); echo hi | cat >$x; ls
+r=$?; cd /; rm -r $d; exit $r'
+echo "= $?"
+$TESTEE -fc 'd=$(mktemp -d); cd $d
+x=(a b); echo hi &>$x; ls
+r=$?; cd /; rm -r $d; exit $r'
+echo "= $?"
+$TESTEE -fc 'd=$(mktemp -d); cd $d
+x=(a b); exec 3>$x; echo z >&3; exec 3>&-; sleep .1; cat a b
+r=$?; cd /; rm -r $d; exit $r'
+echo "= $?"
+$TESTEE -fc 'd=$(mktemp -d); cd $d
+x=a; echo hi >$x; echo ho >>${x}; cat a
+r=$?; cd /; rm -r $d; exit $r'
+echo "= $?"
+) 2>&1 | sed -E 's/^([+]?)(zsh|lesh):/\1X:/'
+
+--- a target of several words 4
+(
+$TESTEE -fc 'd=$(mktemp -d); cd $d
+x=a; echo hi >${x}b$x; ls
+r=$?; cd /; rm -r $d; exit $r'
+echo "= $?"
+$TESTEE -fc 'd=$(mktemp -d); cd $d
+x="a b"; echo hi >${x/ /_}; ls
+r=$?; cd /; rm -r $d; exit $r'
+echo "= $?"
+$TESTEE -fc 'd=$(mktemp -d); cd $d
+unsetopt multios; echo hi >*.t; ls
+r=$?; cd /; rm -r $d; exit $r'
+echo "= $?"
+$TESTEE -fc 'd=$(mktemp -d); cd $d
+touch q.t; unsetopt multios; echo hi >*.t; ls
+r=$?; cd /; rm -r $d; exit $r'
+echo "= $?"
+$TESTEE -fc 'd=$(mktemp -d); cd $d
+touch q.t r.t; echo hi >*.t; cat q.t r.t
+r=$?; cd /; rm -r $d; exit $r'
+echo "= $?"
+$TESTEE -fc 'd=$(mktemp -d); cd $d
+f() { echo in >$1; echo two >"$@"; }; f a b; ls; cat a b
+r=$?; cd /; rm -r $d; exit $r'
+echo "= $?"
+$TESTEE -fc 'd=$(mktemp -d); cd $d
+f() { echo two >$@; }; f a b; ls; cat a b
+r=$?; cd /; rm -r $d; exit $r'
+echo "= $?"
+$TESTEE -fc 'd=$(mktemp -d); cd $d
+typeset -A h=(k v1 l v2); echo hi >$h; ls
+r=$?; cd /; rm -r $d; exit $r'
+echo "= $?"
+) 2>&1 | sed -E 's/^([+]?)(zsh|lesh):/\1X:/'
+
+--- a target of several words 5
+(
+$TESTEE -fc 'd=$(mktemp -d); cd $d
+x=(a b c); echo hi >$x[2]; ls; echo hi >${x[1]}; ls
+r=$?; cd /; rm -r $d; exit $r'
+echo "= $?"
+$TESTEE -fc 'd=$(mktemp -d); cd $d
+x=(a b c); echo hi >$x[2,3]; ls
+r=$?; cd /; rm -r $d; exit $r'
+echo "= $?"
+$TESTEE -fc 'd=$(mktemp -d); cd $d
+x=(a b); echo hi >'\''$x'\''; ls
+r=$?; cd /; rm -r $d; exit $r'
+echo "= $?"
+$TESTEE -fc 'd=$(mktemp -d); cd $d
+x=(a b); echo hi >\$x; ls
+r=$?; cd /; rm -r $d; exit $r'
+echo "= $?"
+$TESTEE -fc 'd=$(mktemp -d); cd $d
+x=(a b); echo hi 2>$x; ls
+r=$?; cd /; rm -r $d; exit $r'
+echo "= $?"
+) 2>&1 | sed -E 's/^([+]?)(zsh|lesh):/\1X:/'
