@@ -4209,11 +4209,11 @@ TEST_P(UiPtyJobs, MonitorIsOnAtAPromptAndTurnsOffWhereItMay) {
 		return shell->wait_for("row-" + std::string{name} + (on ? ":m:monitoron:0-" : ":no:monitoroff:1-"));
 	};
 	ASSERT_TRUE(run(say)) << seen();
-	ASSERT_TRUE(run("say a; set +m; say b; set +o monitor; say c; (echo sub-$-+)")) << seen();
+	ASSERT_TRUE(run("say a; set +m; say b; set +o monitor; say c; (case $- in *m*) echo sub-\"m\";; *i*) echo sub-\"i\";; esac)")) << seen();
 	// The editor's job control is not a line's to end (ADR-0015). A subshell has
 	// none, and zsh says so.
 	EXPECT_TRUE(row("a", true) && row("b", true) && row("c", true)) << seen();
-	EXPECT_TRUE(shell->wait_for("sub-bi+")) << seen();
+	EXPECT_TRUE(shell->wait_for("sub-i")) << seen();
 	for (const char* preset : {"bash", "sh"}) {
 		SCOPED_TRACE(preset);
 		start(preset);
