@@ -27,6 +27,13 @@
 
 namespace lesh::runtime {
 
+// `${x?}`'s default message, and `${x:?}`'s where a shell has another for it.
+static std::string_view unset_words(const zsh_opt::option_flags& options, bool colon) noexcept {
+	return !colon || options.on(zsh_opt::opt::zshdiagnostics) ? "parameter not set"
+	       : options.on(zsh_opt::opt::basharrays)             ? "parameter null or not set"
+	                                                          : "parameter not set or null";
+}
+
 void publish_captures(parameter_assigner& to, std::string_view text,
                       const pattern_captures& caps, int64_t base) {
 	// Characters before `at`, counting UTF-8 lead bytes.
@@ -5996,8 +6003,7 @@ bool expander::expand_with_flags(const flag_spec& f, std::string_view rest, expa
 					if (absent) {
 						const std::string_view message =
 							p.argument.empty()
-								? (p.colon ? std::string_view{"parameter not set or null"}
-								           : std::string_view{"parameter not set"})
+								? unset_words(_options, p.colon)
 								: expand_to_value(p.argument, brace_ctx(ctx));
 						report_unset_message(name, message);
 						status = expansion_status::parameter_unset;
@@ -7883,13 +7889,8 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 
 					case param_op::error_if_unset:
 						if (absent) {
-							// The default message is dash's, word for word: `${x?}` says
-							// "parameter not set" and `${x:?}` distinguishes the null case.
-							const std::string_view fallback =
-								p.colon ? std::string_view{"parameter not set or null"}
-								        : std::string_view{"parameter not set"};
 							const std::string_view message =
-								p.argument.empty() ? fallback
+								p.argument.empty() ? unset_words(_options, p.colon)
 								                   : expand_to_value(p.argument, brace_ctx(ctx));
 							report_unset_message(p.name, message);
 							// Fatal to a non-interactive shell, whatever `set -u` says:

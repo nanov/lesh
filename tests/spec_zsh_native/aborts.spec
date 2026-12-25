@@ -84,3 +84,6 @@ typeset -U a; a=(x y z); unset 'a[1]'; echo "${(@qq)a}" $#a; unset 'a[2]'; echo 
 
 --- an empty scalar that is tied is one empty element
 FOO=; typeset -T FOO foo; echo $#foo; typeset -T NEW new; echo $#new
+
+--- ${x:?} says what ${x?} says
+( x=; echo ${x:?} ) 2>&1 | sed 's/^[a-z]*://'; ( echo ${x?} ) 2>&1 | sed 's/^[a-z]*://'
