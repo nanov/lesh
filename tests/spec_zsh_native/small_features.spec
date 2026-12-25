@@ -271,3 +271,22 @@ mkdir a b c; touch a/z b/y c/x; print */*(:t); print */*(on:t); print */*(On:t);
 
 --- a function keeps a module's condition
 zmodload zsh/regex; f() { [[ a -regex-match b || abc -regex-match '^a(.)c' ]] && echo $match }; functions f; f
+
+--- $#1 is the length of the first parameter
+set -- ab c; print $#1$#2 ${#1} "$#@"; setopt posixidentifiers; print $#1
+
+--- $#1 in a math function that takes its text
+strmathfunc() { if [[ $0 = stralpha ]]; then set -- ${1//[^[:alpha:]]}; fi; (( $#1 )); }; functions -Ms strlen 1 1 strmathfunc; functions -Ms stralpha 1 1 strmathfunc; print $(( strlen(this, could, be, any, string) )); print $(( stralpha(this, could, be, any, string) ))
+
+--- a group whose text starts with a parenthesis
+typeset -A r; r=(star '*' of '*this*' and '!that!' or '(the|other)'); print ${(kv)r[(re)*]}; print ${(kv)r[(re)*this*]}; print ${(kv)r[(re)!that!]}; print ${(kv)r[(re)(the|other)]}; print ${(kv)r[(r)*at*]}; print ${(kv)r[(r)*(ywis|bliss|kiss|miss|this)*]}; print ${(kv)r[(r)(this|that|\(the\|other\))]}
+a=('(the|other)' '(b'); print -r -- ${a[(r)(\(the\|other\)|q)]} ${${a[1]}:#(\(the\|other\)|q)}.; [[ $a[1] == (\(the\|other\)|q) ]]; echo $?; [[ $a[2] == (\(b|c) ]]; echo $? ${a:#(\(b|c)}; [[ '(é|x)' == (\(é\|x\)|q) ]]; echo $?
+
+--- (q+) and (q-), and rcquotes
+for v in "'" "''" "a b" "a b'c" "ab'c" "'a" "a'" "" "a;b'c'd" "é'x" $'a\'\nb'; do print -r -- ${(q+)v} ${(q-)v}; (setopt rcquotes; print -r -- ${(q+)v} ${(q-)v}); done
+
+--- posixidentifiers and [[:IDENT:]]
+[[ é = [[:IDENT:]] ]]; echo $?; setopt posixidentifiers; [[ é = [[:IDENT:]] ]]; echo $?
+
+--- posixbuiltins makes wait and -o quiet
+{ setopt posixbuiltins; wait 999999; echo $?; [[ -o nosuch ]]; echo $?; unsetopt posixbuiltins; wait 999999; echo $?; [[ -o nosuch ]]; echo $?; } 2>&1 | sed -E 's/^(zsh|lesh):.*(no such option.*)$/X:\2/; s/^(zsh|lesh):/X:/'

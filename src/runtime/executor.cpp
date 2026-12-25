@@ -10630,9 +10630,10 @@ int tree_walking_executor::wait_for_operand(const char* operand, int& signo) {
 	// POSIX DEFINES the answer for a pid that is not a child: status 127.
 	// No diagnostic, because this is a specified result rather than a
 	// failure - dash is silent here too. zsh and bash say it.
-	if (_state.like_zsh())
-		report_zsh("wait", "pid %d is not a child of this shell", static_cast<int>(target));
-	else if (bash)
+	if (_state.like_zsh()) {
+		if (!_state.opts().on(zsh_opt::opt::posixbuiltins))
+			report_zsh("wait", "pid %d is not a child of this shell", static_cast<int>(target));
+	} else if (bash)
 		report("wait: pid %d is not a child of this shell", static_cast<int>(target));
 	return 127;
 }
@@ -14477,8 +14478,12 @@ bool tree_walking_executor::case_item_matches(const tree& t, const node& item, u
 		if (expansion_failed(ex)) [[unlikely]]
 			return false;
 		pattern_captures caps;
-		if (!pattern_match_dialect(pattern[0], text, false, dialect, &caps))
+		if (!pattern_match_dialect(pattern[0], text, false, dialect, &caps)) {
+			ex.check_pattern(pattern[0], dialect);
+			if (expansion_failed(ex)) [[unlikely]]
+				return false;
 			continue;
+		}
 		if (caps.wanted())
 			publish_captures(_state, text, caps, _state.opts().on(zsh_opt::opt::ksharrays) ? 0 : 1);
 		return true;

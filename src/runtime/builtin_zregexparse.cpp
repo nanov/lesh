@@ -63,7 +63,8 @@ step_to joined(uint32_t state, const actions& first, const actions& second) {
 
 class regex_parser {
 public:
-	regex_parser(char** words, tl::vector<regex_state>& states) : _at(words), _states(states) {}
+	regex_parser(const shell_state& state, char** words, tl::vector<regex_state>& states)
+		: _state(state), _at(words), _states(states) {}
 
 	// False with the complaint made.
 	bool parse(fragment& out) {
@@ -77,6 +78,10 @@ public:
 	}
 
 private:
+	// With the NULs a word has.
+	[[nodiscard]] std::string_view word_of(const char* word) const noexcept {
+		return _state.argument(word);
+	}
 	static bool enclosed(std::string_view word, char open, char close) noexcept {
 		return word.size() >= 2 && word.front() == open && word.back() == close;
 	}
@@ -84,7 +89,7 @@ private:
 	bool element(fragment& out) {
 		if (*_at == nullptr)
 			return false;
-		std::string_view word{*_at};
+		std::string_view word = word_of(*_at);
 		if (word == "(") {
 			if (stack_room::low())
 				return false;
@@ -108,14 +113,14 @@ private:
 		s.cutoff = cutoff;
 		s.never = word == "[]";
 		std::string_view ahead;
-		if (*_at != nullptr && enclosed(*_at, '%', '%')) {
-			ahead = std::string_view{*_at++}.substr(1);
+		if (*_at != nullptr && enclosed(word_of(*_at), '%', '%')) {
+			ahead = word_of(*_at++).substr(1);
 			ahead.remove_suffix(1);
 		}
 		if (*_at != nullptr && **_at == '-')
-			s.guard = std::string_view{*_at++}.substr(1);
+			s.guard = word_of(*_at++).substr(1);
 		if (*_at != nullptr && **_at == ':')
-			s.completion = std::string_view{*_at++}.substr(1);
+			s.completion = word_of(*_at++).substr(1);
 		for (const std::string_view part : {std::string_view{"(#b)((#B)"}, word, std::string_view{")"},
 		                                    ahead, std::string_view{"*"}})
 			s.pattern.append(part);
@@ -147,8 +152,8 @@ private:
 	bool sequence(fragment& out) {
 		out.empty = true;
 		while (*_at != nullptr && std::string_view{*_at} != "|" && std::string_view{*_at} != ")") {
-			if (enclosed(*_at, '{', '}')) {
-				std::string_view code = std::string_view{*_at++}.substr(1);
+			if (enclosed(word_of(*_at), '{', '}')) {
+				std::string_view code = word_of(*_at++).substr(1);
 				code.remove_suffix(1);
 				if (out.empty)
 					out.empty_code.push_back(code);
@@ -199,6 +204,7 @@ private:
 		return true;
 	}
 
+	const shell_state& _state;
 	char** _at;
 	tl::vector<regex_state>& _states;
 };
@@ -240,11 +246,11 @@ int run_zregexparse(shell_state& state, char** argv, bool (*run)(void*, std::str
 			report_zsh({}, "not an identifier: %.*s", static_cast<int>(name.size()), name.data());
 			return 1;
 		}
-	std::string_view text{args[2]};
+	std::string_view text = state.argument(args[2]);
 
 	tl::vector<regex_state> states;
 	fragment whole;
-	if (!regex_parser{args + 3, states}.parse(whole))
+	if (!regex_parser{state, args + 3, states}.parse(whole))
 		return kInvalid;
 
 	// The patterns and the code are read with extendedglob on.

@@ -191,7 +191,9 @@ int start(shell_state& state, std::string_view name, char** words, const zpty_op
 	p.echo = o.echo;
 	p.nonblocking = o.nonblocking;
 	g_ptys->commands.push_back(std::move(p));
-	(void)state.assign_integer("REPLY", master);
+	char number[16];
+	const int n = std::snprintf(number, sizeof number, "%d", master);
+	(void)state.set("REPLY", {number, static_cast<size_t>(n)});
 	return 0;
 }
 

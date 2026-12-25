@@ -3,6 +3,7 @@
 #include "runtime/diagnostic.h"
 #include "runtime/shell_state.h"
 #include "runtime/zpattern.h"
+#include "runtime/zsh_options.h"
 
 #include "substrate/numeric.h"
 
@@ -110,8 +111,12 @@ namespace {
 // in no class.
 [[gnu::noinline]] bool in_wide_class(std::string_view name, char32_t c) {
 	unicode::posix_class k{};
-	if (name == "IDENT")
+	if (name == "IDENT") {
+		if (zsh_opt::shell_flags != nullptr &&
+		    (*zsh_opt::shell_flags & zsh_opt::flag(zsh_opt::opt::posixidentifiers)) != 0)
+			return false;
 		name = "alnum";
+	}
 	if (c > 0x10FFFF || !unicode::posix_class_named(name, k))
 		return false;
 	return unicode::in_class(k, c);
@@ -297,7 +302,9 @@ byte_element read_byte_element(std::string_view pattern, size_t& at, unsigned ch
 					++t;
 					continue;
 				}
-			} else if (pc == '*') {
+			} else if ((pc & ~2) == '(') {  // `(` or `*`, for one test
+				if (pc == '(') [[unlikely]]
+					return match_groups(pattern, text, period_is_special);
 				star_p = p++;
 				star_t = t;
 				continue;
@@ -308,8 +315,6 @@ byte_element read_byte_element(std::string_view pattern, size_t& at, unsigned ch
 			}
 		}
 
-		if (p < pattern.size() && pattern[p] == '(') [[unlikely]]
-			return match_groups(pattern, text, period_is_special);
 		// No match at this position: back up to the last '*' and let it swallow one
 		// more character.
 		if (star_p != std::string_view::npos) {
@@ -506,6 +511,8 @@ bool match_characters(std::string_view pattern, std::string_view text, size_t en
 				star_p = p++;
 				star_t = t;
 				continue;
+			} else if (pc == '(' && end == text.size()) {
+				return match_groups(pattern, text, period_is_special);
 			} else {
 				const character literal = read_character(pattern, p);
 				if (literal.value == tc.value) {
@@ -516,8 +523,6 @@ bool match_characters(std::string_view pattern, std::string_view text, size_t en
 			}
 		}
 
-		if (p < pattern.size() && pattern[p] == '(' && end == text.size()) [[unlikely]]
-			return match_groups(pattern, text, period_is_special);
 		if (star_p != std::string_view::npos) {
 			p = star_p + 1;
 			star_t += read_character(text, star_t).length;
@@ -642,7 +647,9 @@ bool match_groups_at(std::string_view pattern, std::string_view text, bool perio
 		// takes it as one.
 		tl::string literal;
 		for (size_t i = 0; i < pattern.size(); ++i) {
-			if (pattern[i] == '(' && (i == 0 || pattern[i - 1] != '\\'))
+			if (pattern[i] == '\\' && i + 1 < pattern.size())
+				literal += pattern[i++];
+			else if (pattern[i] == '(')
 				literal += '\\';
 			literal += pattern[i];
 		}
@@ -681,7 +688,10 @@ bool match_groups_at(std::string_view pattern, std::string_view text, bool perio
 
 bool match_groups(std::string_view pattern, std::string_view text,
                   bool period_is_special) noexcept {
-	return match_groups_at(pattern, text, period_is_special, 0);
+	// Under shglob a `(` can only come from a value, and is itself.
+	const bool none = zsh_opt::shell_flags != nullptr &&
+	                  (*zsh_opt::shell_flags & zsh_opt::flag(zsh_opt::opt::shglob)) != 0;
+	return match_groups_at(pattern, text, period_is_special, none ? kMaxGroupDepth : 0);
 }
 
 } // namespace

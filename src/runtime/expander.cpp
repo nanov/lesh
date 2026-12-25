@@ -977,6 +977,7 @@ inline void expander::note_alternatives(std::string_view value, expand_context c
 // group, so the whole pattern becomes one.
 [[gnu::cold, gnu::noinline]] void expander::group_alternatives(tl::arena_array<char>& pattern) noexcept {
 	const size_t n = pattern.size();
+	_grouped = true;
 	pattern.push(')');
 	pattern.push(')');
 	for (size_t i = n; i > 0; --i)
@@ -1540,7 +1541,19 @@ expansion_status expander::subscript_pattern(std::string_view text, search_text 
 	_saw_other_content = outer_other;
 	if (_fatal_error && !was_fatal)
 		return expansion_status::expansion_error;
-	if (kind != search_text::pattern || out.find('\\') == std::string_view::npos)
+	if (kind != search_text::pattern)
+		return expansion_status::ok;
+	if (out.find('|') != std::string_view::npos && !_options.on(zsh_opt::opt::shglob) &&
+	    has_alternatives(out)) {
+		char* const bytes = _blocks.take(out.size() + 2, 1);
+		bytes[0] = '(';
+		copy_bytes(bytes + 1, out.data(), out.size());
+		bytes[out.size() + 1] = ')';
+		out = {bytes, out.size() + 2};
+	}
+	// A bad pattern finds nothing here, and zsh says nothing of it.
+	_search_text = out.data();
+	if (out.find('\\') == std::string_view::npos)
 		return expansion_status::ok;
 	char* const bytes = _blocks.take(out.size() * 2, 1);
 	size_t n = 0;
@@ -1560,6 +1573,7 @@ expansion_status expander::subscript_pattern(std::string_view text, search_text 
 		}
 	}
 	out = {bytes, n};
+	_search_text = bytes;
 	return expansion_status::ok;
 }
 
@@ -2514,11 +2528,14 @@ expander::unbraced_tail expander::take_unbraced_tail(std::string_view text, size
 		out.resume = static_cast<uint32_t>(end + 1);
 		return out;
 	}
-	if (!lesh::string_utils::is_valid_var_name_first_char(static_cast<unsigned char>(text[end])))
+	const auto digit = [&](size_t at) { return text[at] >= '0' && text[at] <= '9'; };
+	const bool number = digit(end) && name == "#";  // `$#1`, `$#12`
+	if (!number && !lesh::string_utils::is_valid_var_name_first_char(static_cast<unsigned char>(text[end])))
 		return out;
 	size_t e = end + 1;
 	while (e < text.size() &&
-	       lesh::string_utils::is_valid_var_name_non_first_char(static_cast<unsigned char>(text[e])))
+	       (number ? digit(e)
+	               : lesh::string_utils::is_valid_var_name_non_first_char(static_cast<unsigned char>(text[e]))))
 		++e;
 	const std::string_view counted = text.substr(end, e - end);
 	if (!_options.on(zsh_opt::opt::posixidentifiers)) {
@@ -3890,6 +3907,8 @@ std::string_view expander::substitute_captured(std::string_view value,
 	// A pattern recording (#b) or (#m) expands its replacement per match.
 	const bool captured = search.extended && [&] {
 		const extended_pattern* x = extended_cached(search.text, search.dialect);
+		if (x == nullptr)
+			refuse_pattern(pat);
 		return x != nullptr && x->wants_captures();
 	}();
 	bool ampersand = false;
@@ -4675,10 +4694,28 @@ bool expander::fetch_parameter(std::string_view name, std::string_view subscript
 	return true;
 }
 
+// zsh's `bad pattern: #a`, the error abort of `${x#pat}`, `case` and the
+// others. The other presets match nothing with one, as they did.
+void expander::refuse_pattern(std::string_view pattern) noexcept {
+	if (pattern.data() == _search_text || _fatal_error ||
+	    !_options.on(zsh_opt::opt::zshdiagnostics))
+		return;
+	if (_grouped && pattern.size() > 2)
+		pattern = pattern.substr(1, pattern.size() - 2);
+	fail("bad pattern: %.*s", static_cast<int>(pattern.size()), pattern.data());
+}
+
+void expander::check_pattern(std::string_view pattern, uint8_t dialect) noexcept {
+	if (needs_extended(pattern, dialect) && extended_cached(pattern, dialect) == nullptr)
+		refuse_pattern(pattern);
+}
+
 bool expander::pmatch_dialect(std::string_view pattern, std::string_view text,
                               uint8_t dialect) noexcept {
 	pattern_captures caps;
 	const bool matched = pattern_match_dialect(pattern, text, false, dialect, &caps);
+	if (!matched)
+		check_pattern(pattern, dialect);
 	if (matched && caps.wanted() && _assign != nullptr)
 		publish_captures(*_assign, text, caps, _options.on(zsh_opt::opt::ksharrays) ? 0 : 1);
 	return matched;
@@ -4690,6 +4727,8 @@ size_t expander::trim_match_dialect(std::string_view pattern, std::string_view t
 	dialect &= static_cast<uint8_t>(~pattern_nocase);
 	pattern_captures caps;
 	const size_t n = match_affix_dialect(pattern, text, prefix, longest, dialect, &caps);
+	if (n == no_match)
+		check_pattern(pattern, dialect);
 	if (n != no_match && caps.wanted() && _assign != nullptr)
 		publish_captures(*_assign, text, caps, _options.on(zsh_opt::opt::ksharrays) ? 0 : 1);
 	return n;
@@ -4701,8 +4740,10 @@ bool expander::span_match(std::string_view pattern, std::string_view text, size_
 	if (dialect == 0 || !needs_extended(pattern, dialect))
 		return pattern_match(pattern, text.substr(s, e - s));
 	const extended_pattern* x = extended_cached(pattern, dialect);
-	if (x == nullptr)
+	if (x == nullptr) {
+		refuse_pattern(pattern);
 		return false;
+	}
 	if (!publish)
 		return x->match(text, s, e, false, nullptr);
 	pattern_captures caps;
@@ -5263,7 +5304,7 @@ void quote_dollar(std::string_view w, bool control, tl::arena_array<char>& out) 
 // is quoted when it holds a special byte, and each `'` is `\'` - the most
 // readable spelling, as zsh's own. `(q+)` spells an unprintable byte as
 // `$'...'` instead.
-void quote_minimal(std::string_view w, bool extended, tl::arena_array<char>& out) {
+void quote_minimal(std::string_view w, bool extended, bool rc, tl::arena_array<char>& out) {
 	if (w.empty()) {
 		out.push('\'');
 		out.push('\'');
@@ -5278,11 +5319,29 @@ void quote_minimal(std::string_view w, bool extended, tl::arena_array<char>& out
 			}
 		}
 	}
+	// `(q+)` quotes every run once one of them asks for it: `'a'\''b c'`. Under
+	// rcquotes a word that needs quotes is one quoted run, `''` in it a quote.
+	bool all = false;
+	if (extended || rc) {
+		for (const char c : w)
+			all = all || (c == '\'' ? extended
+			                        : is_shell_special(c) && c != '\n');
+		if (all && rc && w.find('\'') != std::string_view::npos) {
+			out.push('\'');
+			for (const char c : w) {
+				if (c == '\'')
+					out.push('\'');
+				out.push(c);
+			}
+			out.push('\'');
+			return;
+		}
+	}
 	size_t at = 0;
 	for (;;) {
 		const size_t quote = w.find('\'', at);
 		const std::string_view run = w.substr(at, quote == std::string_view::npos ? w.npos : quote - at);
-		bool special = false;
+		bool special = all && !run.empty();
 		for (const char c : run)
 			special = special || is_shell_special(c) || !is_printable(static_cast<unsigned char>(c));
 		if (special) {
@@ -6498,7 +6557,7 @@ operated:
 	if (f.quote != 0) {
 		rewrite([&](std::string_view w, tl::arena_array<char>& b) {
 			if (f.quote_style != 0)
-				quote_minimal(w, f.quote_style == '+', b);
+				quote_minimal(w, f.quote_style == '+', _options.on(zsh_opt::opt::rcquotes), b);
 			else if (f.quote == 1)
 				quote_backslashes(w, b);
 			else if (f.quote == 2)

@@ -609,8 +609,8 @@ private:
 	               const tl::arena_array<std::string_view>& items);
 	// zsh's `{ ... } always { ... }`.
 	int run_try_always(const syntax::tree& t, syntax::node_index n);
-	[[nodiscard]] int condition_match(std::string_view pattern, std::string_view text);
-	[[gnu::noinline, gnu::cold]] int condition_match_dialect(std::string_view pattern,
+	[[nodiscard]] int condition_match(expander& ex, std::string_view pattern, std::string_view text);
+	[[gnu::noinline, gnu::cold]] int condition_match_dialect(expander& ex, std::string_view pattern,
 	                                                         std::string_view text,
 	                                                         uint8_t dialect);
 	[[gnu::noinline, gnu::cold]] int run_case_dialect(const syntax::tree& t,

@@ -758,7 +758,7 @@ private:
 	                     tl::arena_array<std::string_view>& out, bool ends = true) noexcept;
 	void note_alternatives(std::string_view value, expand_context ctx) noexcept;
 	[[nodiscard]] bool has_alternatives(std::string_view pattern) const noexcept;
-	static void group_alternatives(tl::arena_array<char>& pattern) noexcept;
+	void group_alternatives(tl::arena_array<char>& pattern) noexcept;
 	[[nodiscard]] std::string_view append_value_tilde(std::string_view value,
 	                                                  expand_context ctx) noexcept;
 	void push_byte(char c) noexcept;
@@ -1373,6 +1373,10 @@ private:
 	                                                    std::string_view text,
 	                                                    uint8_t flags) noexcept;
 public:
+	// zsh's `bad pattern: X`, an error abort; `check_pattern` asks first.
+	[[gnu::noinline, gnu::cold]] void refuse_pattern(std::string_view pattern) noexcept;
+	[[gnu::noinline, gnu::cold]] void check_pattern(std::string_view pattern,
+	                                                uint8_t dialect) noexcept;
 	// `[[ -n *.zwc(#qN) ]]`: a condition's operand that ends in `(#q...)` is the
 	// pathnames it matches, joined.
 	[[nodiscard, gnu::noinline, gnu::cold]] expansion_status expand_condition_glob(
@@ -1459,6 +1463,10 @@ private:
 	bool _field_escaped = false;
 	// The pattern under construction got a value with a `|` outside its groups.
 	bool _alternatives = false;
+	// A pattern here was given the group, which a message leaves out.
+	bool _grouped = false;
+	// The text of the last subscript search's pattern.
+	const char* _search_text = nullptr;
 	// Whether an rc expansion (`${^a}`) took place in the text just expanded.
 	bool _rc_used = false;
 	// Set while a `${^^a}` expands its parameter, which rcexpandparam leaves alone.

@@ -320,8 +320,14 @@ int tree_walking_executor::condition_unary(const tree& t, const node& self, expa
 				case option_query::on:  return 0;
 				case option_query::off: return 1;
 				case option_query::unknown:
-					report("no such option: %.*s", static_cast<int>(operand.size()),
-					       operand.data());
+					if (_state.opts().on(zsh_opt::opt::posixbuiltins) && _state.like_zsh())
+						return 1;
+					if (_state.opts().on(zsh_opt::opt::zshdiagnostics))
+						report_zsh({}, "no such option: %.*s", static_cast<int>(operand.size()),
+						           operand.data());
+					else
+						report("no such option: %.*s", static_cast<int>(operand.size()),
+						       operand.data());
 					return 3;  // zsh's status for it
 			}
 			return 1;
@@ -525,7 +531,7 @@ int tree_walking_executor::condition_posix_regex(std::string_view subject,
 // matcher. (#b) and (#m) publish what a successful match recorded.
 //
 // 0 matched, 1 not, 2 a bad pattern - reported, as zsh's "bad pattern: ...".
-int tree_walking_executor::condition_match(std::string_view pattern, std::string_view text) {
+int tree_walking_executor::condition_match(expander& ex, std::string_view pattern, std::string_view text) {
 	uint8_t dialect = zsh_opt::pattern_dialect(_state.opts().flags);
 	if (!_state.opts().on(zsh_opt::opt::shglob)) {
 		if (pattern.find('<') != std::string_view::npos)
@@ -536,16 +542,22 @@ int tree_walking_executor::condition_match(std::string_view pattern, std::string
 		dialect |= pattern_ksh | pattern_bash;
 	}
 	if (dialect != 0) [[unlikely]]
-		return condition_match_dialect(pattern, text, dialect);
+		return condition_match_dialect(ex, pattern, text, dialect);
 	return pattern_match(pattern, text) ? 0 : 1;
 }
 
-int tree_walking_executor::condition_match_dialect(std::string_view pattern, std::string_view text,
+int tree_walking_executor::condition_match_dialect(expander& ex, std::string_view pattern, std::string_view text,
                                                    uint8_t dialect) {
 	if (needs_extended(pattern, dialect)) {
 		const extended_pattern* x = extended_cached(pattern, dialect);
 		if (x == nullptr) {
-			report("bad pattern: %.*s", static_cast<int>(pattern.size()), pattern.data());
+			if (!_state.opts().on(zsh_opt::opt::zshdiagnostics)) {
+				report("bad pattern: %.*s", static_cast<int>(pattern.size()), pattern.data());
+				return 2;
+			}
+			ex.refuse_pattern(pattern);
+			(void)expansion_failed(ex);
+			_expansion_error = false;  // the status is the condition's 2, not 1
 			return 2;
 		}
 		pattern_captures caps;
@@ -570,9 +582,9 @@ int tree_walking_executor::condition_binary(const tree& t, const node& self, exp
 		trace_condition_binary(t, self, left, right);
 	const auto truth = [](bool b) { return b ? 0 : 1; };
 	switch (op) {
-		case cond_op::str_eq: return condition_match(right, left);
+		case cond_op::str_eq: return condition_match(ex, right, left);
 		case cond_op::str_ne: {
-			const int matched = condition_match(right, left);
+			const int matched = condition_match(ex, right, left);
 			return matched == 2 ? 2 : 1 - matched;
 		}
 		case cond_op::str_lt: return truth(left < right);

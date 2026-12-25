@@ -346,6 +346,7 @@ int64_t nanoseconds(clockid_t clock) noexcept {
 } // namespace
 
 shell_state::shell_state() {
+	zsh_opt::shell_flags = &_options.flags;
 	_pid = static_cast<int>(getpid());
 	_computed.started = monotonic_nanoseconds();
 	_own_path = resolve_own_path();
@@ -493,6 +494,8 @@ shell_state::shell_state() {
 }
 
 shell_state::~shell_state() {
+	if (zsh_opt::shell_flags == &_options.flags)
+		zsh_opt::shell_flags = nullptr;
 	for (layer_frame& f : _layers)
 		drop_zsh_tables(f.zsh);
 	drop_zsh_tables(_zsh_tables);
