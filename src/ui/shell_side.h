@@ -40,6 +40,8 @@ inline constexpr std::string_view kScheduledCommand = "\x01lesh scheduled ";
 inline constexpr std::string_view kDescriptorHandler = "\x01lesh descriptor ";
 // A widget (#488): what runs is in the line console's `call`.
 inline constexpr std::string_view kWidgetCall = "\x01lesh widget";
+// The traps of the signals that came while the line was edited.
+inline constexpr std::string_view kTraps = "\x01lesh traps";
 
 struct terminal_caps;
 

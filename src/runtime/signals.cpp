@@ -47,6 +47,8 @@ namespace lesh::runtime {
 
 volatile sig_atomic_t g_pending[kMaxSignal] = {};
 volatile sig_atomic_t g_any_pending = 0;
+volatile sig_atomic_t g_prompt_wake = -1;
+volatile sig_atomic_t g_wakes_prompt_of = 0;
 volatile sig_atomic_t g_pipe_owned = 0;
 volatile sig_atomic_t g_pipe_caught = 0;
 volatile sig_atomic_t g_key_stop = 0;
@@ -255,6 +257,11 @@ extern "C" void record_signal(int signo) {
 		// reads them, so nothing else can reorder it.
 		g_pending[signo] = 1;
 		g_any_pending = 1;
+		if (g_prompt_wake >= 0 && ::getpid() == g_wakes_prompt_of) {
+			const int saved = errno;
+			(void)!::write(g_prompt_wake, "", 1);
+			errno = saved;
+		}
 		const bool ends = g_utility_open != 0 && ends_a_utility(signo);
 		if (ends && g_utility_ended == 0)
 			g_utility_ended = signo;
@@ -1120,6 +1127,16 @@ bool signal_state::any_handler() const {
 
 bool signal_state::any_pending() const {
 	return g_any_pending != 0;
+}
+
+bool signal_state::trap_owed(bool child) const {
+	if (g_any_pending == 0)
+		return false;
+	for (int signo = 1; signo < kMaxSignal; ++signo)
+		if (g_pending[signo] != 0 && signo != SIGINT && (child || signo != SIGCHLD) &&
+		    _entries[signo].how == disposition::handler)
+			return true;
+	return false;
 }
 
 bool signal_state::pending(int signo) const {

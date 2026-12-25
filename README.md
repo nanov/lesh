@@ -50,10 +50,21 @@ widget names, and maps each widget to a lesh action when the binding is made.
 function. A zsh widget lesh has no action for is refused with a message, and the
 key keeps its binding. `bind` accepts the same widget names.
 
+`zle -N self-insert func`, or any other name of zsh's own, gives `func` that
+widget's keys, and `zle .self-insert` in it is still the editor's own code. Under
+an operator (`d`, `y`, `c`) the motion stays the editor's. lesh's Up and Down are
+`up-line-or-search` and `down-line-or-search`, where zsh has `up-line-or-history`
+and `down-line-or-history`: a function under those zsh names gets the keys too, as
+long as you have not bound them yourself.
+
 A widget calls another one with `zle name`, on the same line. The widgets zsh
 runs by name run in lesh too: `zle-line-init`, `zle-line-finish`,
 `zle-line-pre-redraw`, `zle-keymap-select` and `zle-history-line-set`. vi-mode,
 zsh-vi-mode and zsh-autosuggestions work from their stock files.
+
+A trap (`TRAPUSR1`, `trap '...' WINCH`) runs at once while the prompt waits. It can
+read `$BUFFER`, not write it, and a `TRAPxxx` function that says `return 1` gives
+the line up.
 
 A key can also run a shell function mid-edit (`bind -x`). Inside it, `$BUFFER`,
 `$LBUFFER`, `$RBUFFER` and `$CURSOR` read and write the line, and `leshper

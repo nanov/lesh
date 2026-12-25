@@ -26,6 +26,7 @@ namespace {
 
 constexpr std::string_view kZle{"zle"};
 constexpr std::string_view kKeymapHook{"zle-keymap-select"};
+constexpr std::string_view kHistoryHook{"zle-history-line-set"};
 
 [[nodiscard]] bool parse_count(std::string_view text, std::uint32_t& out) noexcept {
 	const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), out);
@@ -151,6 +152,16 @@ void tell_of_keymap(shell_state& state, binding_console* console, editor_console
 	(void)run_function(state, function, args);
 }
 
+// `zle-history-line-set`, at once, when the line is another entry now.
+void tell_of_entry(shell_state& state, binding_console* console, editor_console& editor,
+                   std::size_t was) {
+	tl::small_string function;
+	if (console != nullptr && editor.facts().history_back != was &&
+	    console->widget_function(kHistoryHook, function) && !function.empty() &&
+	    state.has_function(function))
+		(void)run_function(state, function, {});
+}
+
 struct call_options {
 	std::optional<std::uint32_t> numeric;
 	bool no_numeric = false;  // -N
@@ -180,19 +191,20 @@ int run_action(shell_state& state, binding_console* console, editor_console& edi
 	if (scope != nullptr)
 		scope->take();
 	const tl::small_string was{editor.facts().keymap};
+	const std::size_t entry = editor.facts().history_back;
 	const bool ran = editor.run_action(action, numeric) == editor_console::outcome::ok;
 	if (scope != nullptr)
 		scope->show();
 	tell_of_keymap(state, console, editor, was);
+	tell_of_entry(state, console, editor, entry);
 	return ran ? 0 : 1;
 }
 
 // zsh's three url functions (#418) are lesh's own code behind `self-insert`
 // and `bracketed-paste`, not functions to call.
-[[nodiscard]] bool is_magic(std::string_view widget, std::string_view function) noexcept {
-	return (widget == "self-insert" || widget == "bracketed-paste") &&
-	       (function == "url-quote-magic" || function == "bracketed-paste-magic" ||
-	        function == "bracketed-paste-url-magic");
+[[nodiscard]] bool is_magic(std::string_view function) noexcept {
+	return function == "url-quote-magic" || function == "bracketed-paste-magic" ||
+	       function == "bracketed-paste-url-magic";
 }
 
 // zsh's region widgets that lesh has no action for. The region is from the mark
@@ -252,7 +264,7 @@ int run_action(shell_state& state, binding_console* console, editor_console& edi
 
 // `zle WIDGET [-n NUM] [-Nw] [-K KEYMAP] [-f nolast] [--] [ARG...]`.
 int call_widget(shell_state& state, binding_console* console, editor_console& editor, char** at) {
-	const std::string_view name{*at++};
+	std::string_view name{*at++};
 	call_options how;
 	for (; *at != nullptr && (*at)[0] == '-' && (*at)[1] != '\0'; ++at) {
 		const std::string_view word{*at};
@@ -303,13 +315,23 @@ int call_widget(shell_state& state, binding_console* console, editor_console& ed
 		args.push_back(*at);
 
 	tl::small_string function;
-	const bool plain = name.starts_with('.');
+	bool plain = name.starts_with('.');
+	tl::small_string real_name;
 	if (!plain && console != nullptr && console->widget_function(name, function)) {
-		if (const std::string_view action = console->widget_alias(name); !action.empty())
+		if (const std::string_view action = console->widget_alias(name); action.starts_with('.')) {
+			real_name.assign(action);
+			name = real_name;
+			plain = true;
+		} else if (!action.empty()) {
 			return run_action(state, console, editor, action, how);
-		if (!function.empty() && !is_magic(name, function)) {
+		} else if (is_magic(function)) {
+			name = function == "url-quote-magic" ? "self-insert" : "bracketed-paste";
+		} else if (!function.empty()) {
 			int status = 0;
 			const std::span<const std::string_view> words{args.data(), args.size()};
+			// `-N` takes away a count, and one is what is left.
+			if (how.no_numeric && editor.scope != nullptr && editor.scope->call().numeric.has_value())
+				how.numeric = 1;
 			if (editor.scope == nullptr || how.own_name || how.numeric.has_value()) {
 				editor_console::widget_call call;
 				if (editor.scope != nullptr)
@@ -346,9 +368,21 @@ int call_widget(shell_state& state, binding_console* console, editor_console& ed
 		editor.redisplay();
 		return 0;
 	}
+	if (bare == "bracketed-paste") {
+		// With a name, the text goes there and not into the line.
+		if (args.empty())
+			return run_action(state, console, editor, "bracketed_paste", how);
+		if (!state.set(args[0], editor.paste())) {
+			shell_state::report_readonly(kZle, args[0]);
+			return 1;
+		}
+		return 0;
+	}
 	const zle::widget_answer answer = zle::widget(name, zle::family::line);
 	if (answer.what == zle::widget_answer::kind::mapped && !answer.action.empty())
-		return run_action(state, console, editor, answer.action, how);
+		// `.self-insert` quotes nothing, whatever `self-insert` is (#418).
+		return run_action(state, console, editor,
+		                  plain && answer.action == "self_insert" ? ".self_insert" : answer.action, how);
 	if (answer.what == zle::widget_answer::kind::unbind)
 		return 1;
 	if (answer.what == zle::widget_answer::kind::unmapped) {
@@ -606,7 +640,7 @@ builtin_result builtin_vared(shell_state& state, char** argv) {
 		return {1};
 	}
 	if (ended != editor_console::edited::accepted)
-		return {1};
+		return {ended == editor_console::edited::left ? state.last_status() : 1};
 
 	if (element) {
 		state.enter_code_scope();

@@ -694,6 +694,12 @@ public:
 	// the action.
 	virtual bool define_widget(std::string_view name, std::string_view function) = 0;
 
+	// `bindkey KEYS NAME`, once the keys are bound to the action that is NAME: zsh
+	// has several names for some of lesh's actions, and a function given to one of
+	// them (`zle -N`) is for the keys bound by that name (#488).
+	virtual void bound_by_name(std::string_view keymap, std::string_view bytes,
+	                           std::string_view name);
+
 	// The action a user widget is bound through, made when there is none yet -
 	// so `bindkey KEY NAME` before `zle -N NAME` binds, as zsh's does. A widget
 	// nothing defined does nothing when its key is pressed.
@@ -963,6 +969,13 @@ public:
 		bool has_argument = false;
 		tl::small_string keys;      // $KEYS
 		std::optional<std::uint32_t> numeric;
+		// Runs with the line on the screen and the terminal in the editor's modes,
+		// as in zsh: a widget of zsh's own that the user gave a function.
+		bool in_place = false;
+		// The action of the key, where that is another one than the widget's.
+		std::string_view stands_for;
+		// A trap at the prompt: it sees the line, and what it writes there is dropped.
+		bool reads_only = false;
 	};
 	struct widget_facts {
 		std::string_view keymap = "main";
@@ -981,6 +994,8 @@ public:
 	// function left it, and the next read sees what it did. What ends the line
 	// or opens a list waits for the function's end, as `queue_action` does.
 	virtual outcome run_action(std::string_view action, std::optional<std::uint32_t> numeric);
+	// The paste a widget runs for: `zle .bracketed-paste VAR`.
+	[[nodiscard]] virtual std::string_view paste();
 	// `zle -K`: false when there is no such keymap.
 	virtual bool use_keymap(std::string_view zsh_name);
 	virtual void type(std::string_view bytes);             // `zle -U`
@@ -995,8 +1010,9 @@ public:
 	// line is, and the line is painted again below it.
 	virtual void make_room();
 	// `vared`: TEXT edited on a line of its own under PROMPT. `ended` is Ctrl-D,
-	// `unavailable` says there is no terminal to do it on.
-	enum class edited : std::uint8_t { accepted, interrupted, ended, unavailable };
+	// `unavailable` says there is no terminal to do it on, `left` that a widget
+	// ran `exit`.
+	enum class edited : std::uint8_t { accepted, interrupted, ended, unavailable, left };
 	virtual edited edit_value(tl::small_string& text, std::string_view prompt,
 	                          std::string_view right_prompt, std::string_view keymap,
 	                          bool eof_ends);

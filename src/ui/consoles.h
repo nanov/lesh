@@ -26,6 +26,7 @@
 
 namespace lesh::leshper {
 class editing_context;
+struct key_event;
 struct state;
 }
 
@@ -52,6 +53,12 @@ inline constexpr std::string_view kLineHooks[] = {
 [[nodiscard]] constexpr std::uint8_t hook_bit(line_hook which) noexcept {
 	return static_cast<std::uint8_t>(1u << which);
 }
+
+// A key as $KEYS has it: its bytes, with Enter the carriage return it sends.
+void append_key(const leshper::key_event& key, tl::small_string& keys);
+
+// An action that reads the rest of its command: a motion, or a character.
+[[nodiscard]] bool reads_more(std::string_view action) noexcept;
 
 // `bind`, from the other side of the link boundary.
 //
@@ -86,6 +93,13 @@ public:
 	// Where a pressed widget's name and keys go, for its parameters.
 	void tell(buffer_console& line) noexcept { _line = &line; }
 
+	// zsh's name for what the key before this one ran, and for what this one
+	// runs: $LASTWIDGET. Empty before the first widget was made.
+	[[nodiscard]] std::string_view widget_before(tl::small_string& scratch) const;
+	[[nodiscard]] std::string_view widget_now(tl::small_string& scratch) const;
+	// The action of the last key a running function read, by lesh's name.
+	[[nodiscard]] std::string_view action_read() const noexcept { return _read; }
+
 	void keymap_names(tl::vector<tl::small_string>& into) const override;
 	void action_names(tl::vector<tl::small_string>& into) const override;
 	outcome create_keymap(std::string_view name, std::string_view from) override;
@@ -115,6 +129,8 @@ public:
 	[[nodiscard]] bool widget_function(std::string_view name,
 	                                   tl::small_string& function_out) const override;
 	bool alias_widget(std::string_view name, std::string_view action) override;
+	void bound_by_name(std::string_view keymap, std::string_view bytes,
+	                   std::string_view name) override;
 	[[nodiscard]] std::string_view widget_alias(std::string_view name) const override;
 	void widgets(
 		tl::vector<std::pair<tl::small_string, tl::small_string>>& into) const override;
@@ -144,6 +160,7 @@ private:
 		tl::small_string function;
 		tl::small_string action;
 		tl::small_string alias;  // `zle -A` of one of lesh's own: the action it runs
+		std::string_view native; // the action a widget of zsh's own is; no function runs it
 		leshper_binding_console* console = nullptr;
 	};
 	// A `bindkey -s` string.
@@ -158,6 +175,34 @@ private:
 	void take_magic(std::string_view widget, std::string_view function);
 	static std::int32_t run_url_insert(lesh_editor* editor, const lesh_invocation* how,
 	                                   void* record);
+
+	// WHOSE KEY IT IS (#488): `zle -N self-insert f` gives f every key whose
+	// action is `self-insert`. A row per action somebody took; no rows, and the
+	// registry is not even told to ask.
+	struct taken_action {
+		std::string_view action;
+		const user_widget* plain = nullptr;
+		const user_widget* vi = nullptr;  // in a keymap of vi's
+		// Of the widget the key runs in zsh, where lesh's default is another one:
+		// Up is `up-line-or-history` there. Not for a key the user bound.
+		const user_widget* standing = nullptr;
+	};
+	struct named_key {
+		tl::small_string keymap;
+		tl::small_string bytes;
+		tl::small_string name;
+	};
+	struct ran_action {
+		tl::small_string action;
+		bool vi = false;
+	};
+	void take_keys(const user_widget& widget);
+	void bind_to_widget(const named_key& one);
+	[[nodiscard]] bool bound_by_user(std::string_view keymap, std::string_view keys) const;
+	[[nodiscard]] bool is_own_code(const user_widget& widget) const;
+	[[nodiscard]] std::string_view name_of(const ran_action& one, tl::small_string& scratch) const;
+	static std::string_view on_binding(void* self, const leshper::state& current,
+	                                   std::string_view action);
 
 	// An action name no other action has: `stem` folded to snake_case, and a
 	// suffix when that is taken.
@@ -178,6 +223,12 @@ private:
 	tl::vector<tl::unique<macro>> _macros;
 	const runtime::shell_state* _shell = nullptr;
 	buffer_console* _line = nullptr;
+	tl::vector<taken_action> _taken;
+	tl::vector<named_key> _named_keys;  // bound by a name that is not the action's first
+	ran_action _before;
+	ran_action _now;
+	tl::small_string _read;
+	std::string_view _stands_for;       // the action a `standing` widget runs for
 	std::uint8_t _hooks = 0;
 	bool _typed_magic = false;
 	bool _paste_magic = false;
@@ -213,6 +264,10 @@ private:
 // variable.
 class buffer_console : public runtime::editor_console {
 public:
+	// While `vared` reads, a function has no way to read a motion of its own, so
+	// `zle -N vi-delete f` does not get the key there: `d` stays the editor's.
+	bool commands_stay = false;
+
 	// The function starts: `cursor` is a byte offset into `text`.
 	void begin(std::string_view text, std::size_t cursor);
 	// The function returned. True when it wrote anything, with the result in

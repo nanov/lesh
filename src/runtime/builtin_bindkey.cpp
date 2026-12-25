@@ -16,9 +16,9 @@
 //   5. anything else: bound to a user widget nothing has defined yet, as zsh
 //      binds any name - `zle -N` may define it later, and until then the key
 //      does nothing.
-// (1) before (2) on purpose: `zle -N up-line-or-history` over zsh's own
-// autoloaded function would replace lesh's action with a shell function
-// written against zle's internals.
+// (1) before (2) so that the keymap says which action the key is, whoever runs
+// it: a widget of zsh's own that `zle -N` gives a function takes the action's
+// keys from there (#488, `leshper_binding_console::take_keys`).
 
 #include "runtime/builtins.h"
 #include "runtime/diagnostic.h"
@@ -565,7 +565,13 @@ builtin_result builtin_bindkey(shell_state& state, char** argv) {
 			status |= quiet && zle::widget(operands[i + 1], in).what == zle::widget_answer::kind::unmapped ? 0 : 1;
 			continue;
 		}
-		status |= bind_operand(*console, keymap, operands[i], o.range, action);
+		const int bound = bind_operand(*console, keymap, operands[i], o.range, action);
+		status |= bound;
+		if (bound == 0 && in == zle::family::line && !o.range) {
+			tl::small_string bytes;
+			zle::parse_keys(operands[i], bytes);
+			console->bound_by_name(keymap, bytes, operands[i + 1]);
+		}
 	}
 	return status == 0 ? builtin_result{0} : failed();
 }
@@ -646,7 +652,11 @@ bool copy_widget(binding_console& console, std::string_view old, std::string_vie
 	}
 	// Its own name back: `zle -A .accept-line accept-line`.
 	const std::string_view bare = own ? old.substr(1) : old;
-	return console.alias_widget(name, bare == name ? std::string_view{} : answer.action);
+	// One that is no action of lesh's goes by its name, `.kill-region`.
+	const tl::small_string by_name{tl::concat(".", bare).view()};
+	return console.alias_widget(name, bare == name             ? std::string_view{}
+	                                  : answer.action.empty() ? by_name.view()
+	                                                          : answer.action);
 }
 
 // --- `zle` -------------------------------------------------------------------

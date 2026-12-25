@@ -928,6 +928,8 @@ public:
 	}
 	// The running call is a hook's, not a pressed key's.
 	[[nodiscard]] bool in_line_hook() const noexcept { return _in_hook; }
+	// The widget the last key ran, by its zsh name.
+	[[nodiscard]] std::string_view last_widget(tl::small_string& scratch) const;
 	// `zle reset-prompt` made the prompt during the call that just ended.
 	[[nodiscard]] bool prompt_was_reset() const noexcept { return _prompt_reset; }
 	// `vared` is reading: Enter ends it whatever the text looks like.
@@ -1360,6 +1362,8 @@ private:
 	void interrupt_from_keys(tl::vector<leshper::event>& events, std::size_t from,
 	                         bool ahead = false) noexcept;
 	// Whether a SIGINT that has arrived still has something to interrupt.
+	// A trap to run at the prompt, now.
+	[[nodiscard]] bool trap_owed() const;
 	[[nodiscard]] bool interrupt_owed() const;
 	// A SIGINT behind the keys in hand: the pick is over, and they are nobody's.
 	void interrupt_the_pick() noexcept;
@@ -1578,6 +1582,8 @@ private:
 	// The outer walk's events after the one being handled, moved onto the end
 	// of `into` and gone from the walk. Nothing when no outer walk is running.
 	void take_walk_tail(tl::vector<leshper::event>& into);
+	// The same for the walk that is running, a nested read's included.
+	void take_this_walks_tail(tl::vector<leshper::event>& into);
 
 	// The user's `LESH_COLOR_*` over the default theme, re-read every repaint
 	// (#216). `names` is the registry's own style vector, whose index IS the id -
@@ -1613,6 +1619,7 @@ private:
 	leshper::layout _reflowed;
 	bool _have_previous = false;
 	bool _child_changed = false;  // a SIGCHLD since the last tell_of_jobs
+	bool _job_ended = false;      // a job had news, and no trap has run since
 	// The next render paints the frame whole, IN PLACE (#426): `_previous` is
 	// still what the terminal shows, so the paint walks back to its top first.
 	// Read only while `_have_previous` holds; every render clears it.
@@ -1857,6 +1864,7 @@ private:
 		void set_cut(std::string_view cut) override;
 		outcome run_action(std::string_view action,
 		                   std::optional<std::uint32_t> numeric) override;
+		[[nodiscard]] std::string_view paste() override;
 		bool use_keymap(std::string_view zsh_name) override;
 		void type(std::string_view bytes) override;
 		bool next_typed(tl::string& out) override;
@@ -1893,8 +1901,6 @@ private:
 	bool _prompt_reset = false;
 	std::size_t _keys_behind = 0;
 	tl::small_string _hook_keys;  // the last key's bytes, while a hook is defined
-	leshper::generation _last_widget_gen;
-	leshper::position _last_widget_cursor;
 	tl::small_string _message;  // `zle -M`'s, below the line until it ends
 	bool _message_passes = false;  // `zle -R`'s: until the next one
 
@@ -1922,9 +1928,19 @@ private:
 	[[nodiscard]] function_answer close_line_console(const line_mark& before);
 	void keep_effects(leshper::effects&& made);
 	void take_typed_by_function(tl::vector<leshper::event>& into);
-	void note_last_widget() noexcept;
 	// Runs the hook if it is defined and applies what it left. True when it ran.
 	bool run_line_hook(line_hook which, std::string_view argument, bool with_argument);
+	[[nodiscard]] bool may_run_in_place() const noexcept;
+	// The console's `call`, with the frame standing: a hook, or a key whose widget
+	// is one of zsh's own (#488).
+	enum class in_place : std::uint8_t { hook, finish, key };
+	void run_in_place(in_place what);
+	// zsh gives such a function no terminal to read: descriptor 0 is /dev/null
+	// from the first one until the shell runs something else, and the editor
+	// reads the terminal through a descriptor of its own. Not put back behind
+	// every hook: closing a terminal's descriptor costs 48k instructions on macOS.
+	void set_stdin_aside() noexcept;
+	void give_stdin_back() noexcept;
 	void run_hooks_after(const leshper::event& incoming, std::string_view keymap_before,
 	                     std::size_t entry_before);
 	void run_redraw_hook();
@@ -1947,12 +1963,34 @@ private:
 	bool _value_eof_ends = false;
 	bool _editing_value = false;
 	bool _nested_was_raw = false;
+	// `zle vi-delete` and its like in a function read the rest of the command:
+	// the motion, or the character to find.
+	runtime::editor_console::outcome read_rest_of(std::string_view action,
+	                                              const leshper::invocation& how);
+	[[nodiscard]] bool command_complete() const noexcept;
+	bool _reading_command = false;
+	std::size_t _command_depth = 0;
+	// A function that runs while `vared` reads (#488). The execution fiber waits
+	// inside `vared`, so it is woken for the function and waits again.
+	struct function_in_read {
+		tl::small_string name;
+		std::int32_t status = 0;
+		bool wanted = false;
+		bool done = false;
+		bool running = false;
+	};
+	function_in_read _in_read;
+	std::int32_t run_in_read(std::string_view function);
+	int _own_input = -1;   // the terminal, once `set_stdin_aside` was asked
+	int _null_input = -1;
+	int _saved_stdin = -1; // descriptor 0, while /dev/null is there
 	[[nodiscard]] bool may_read_nested() const noexcept;
 	void open_nested_read();
 	void turn_nested();
 	void close_nested_read();
 	[[nodiscard]] bool nested_read_over() const noexcept {
-		return _editing_value ? _value_end != value_end::open : !_state.picker.active;
+		return _reading_command ? command_complete()
+		       : _editing_value ? _value_end != value_end::open : !_state.picker.active;
 	}
 	leshper::effects _carried;         // what the registry queued, taken per turn
 
@@ -2065,6 +2103,7 @@ private:
 	// the outer walk's remaining events away from it - a pick and a bound
 	// function (see `take_walk_tail`).
 	std::size_t _walk_at = 0;
+	std::size_t _nested_at = 0;  // the same for `_nested_events`
 	// DECODED KEYS NO WALK HAS HANDLED YET, IN ORDER, for whatever reads the
 	// terminal next (#251's review) - the kernel's tty buffer, modelled one
 	// level up. A pick opens by taking the outer walk's remaining events here

@@ -13,6 +13,7 @@
 #include "lua/cache.h"
 #include "lua/reload.h"
 #include "lua/stdlib.h"
+#include "runtime/cooperation.h"
 #include "runtime/abi.h"
 #include "runtime/executor.h"
 #include "runtime/shell_state.h"
@@ -369,6 +370,7 @@ bool runtime::run_init() {
 
 int runtime::run_command(std::string_view source) noexcept {
 	const no_raise phase_two;
+	lesh::runtime::want_stdin();
 	const int status = _executor.run_eval(source);
 	_state.set_last_status(status);
 	return status;
@@ -400,6 +402,7 @@ bool runtime::source_file(std::string_view path, tl::small_string& error) noexce
 		return false;
 	}
 	int status = 0;
+	lesh::runtime::want_stdin();
 	if (_executor.run_named_file(file, status))
 		return true;
 	error = file + ": stopped by an error";

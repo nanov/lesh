@@ -16,9 +16,11 @@
 #include "leshper/keymap.h"
 #include "leshper/registry.h"
 #include "leshper/state.h"
+#include "runtime/cooperation.h"
 #include "runtime/diagnostic.h"
 #include "runtime/zle.h"
 #include "substrate/grapheme.h"
+#include "substrate/high_fd.h"
 #include "substrate/log.h"
 #include "ui/consoles.h"
 #include "ui/loop.h"
@@ -26,7 +28,9 @@
 
 #include <algorithm>
 #include <csignal>
+#include <fcntl.h>
 #include <iterator>
+#include <unistd.h>
 
 namespace lesh::ui {
 
@@ -39,9 +43,7 @@ using leshper::keymap_registry;
 constexpr std::string_view kAfterTheFunction[] = {
 	"accept_line", "cancel_line", "clear_screen", "complete_word", "copy_kill_to_clipboard",
 	"copy_to_clipboard", "directory_picker", "edit_command_line", "end_of_file",
-	"execute_autosuggestion", "history_search", "reverse_menu_complete", "vi_change_operator",
-	"vi_delete_operator", "vi_find_backward", "vi_find_forward", "vi_replace_char",
-	"vi_till_backward", "vi_till_forward", "vi_yank_operator",
+	"execute_autosuggestion", "history_search", "reverse_menu_complete",
 };
 
 constexpr std::string_view kVisual{"vi_visual"};
@@ -81,7 +83,7 @@ std::string_view event_loop::zsh_keymap() const noexcept {
 
 void event_loop::line_console::commit() {
 	std::size_t cursor = 0;
-	if (!take_writes(_written, cursor))
+	if (!take_writes(_written, cursor) || call.reads_only)
 		return;
 	leshper::state& state = _loop._state;
 	const shell_executing_flag::pause reading{*_loop._executing};
@@ -94,7 +96,10 @@ runtime::editor_console::widget_facts event_loop::line_console::facts() {
 	widget_facts now;
 	now.keymap = _loop.zsh_keymap();
 	if (const auto* const cut = state.kills.get(leshper::kill_store::unnamed))
-		now.cut = cut->text;
+		// The newline a line of vi's was cut with is not in $CUTBUFFER.
+		now.cut = std::string_view{cut->text}.substr(
+			0, cut->text.size()
+				   - ((cut->flags & leshper::kill_linewise) != 0 && cut->text.view().ends_with('\n') ? 1 : 0));
 	const std::string_view line = state.buffer.text();
 	now.mark = characters(line, state.selection_anchor().byte_offset());
 	now.region_active = state.selection_active();
@@ -126,6 +131,10 @@ runtime::editor_console::outcome event_loop::line_console::run_action(
 	if (!editing())
 		return outcome::not_editing;
 	leshper::state& state = _loop._state;
+	// Up is lesh's own `up-line-or-history`: a function the key was given does with
+	// `zle .up-line-or-history` what the key does.
+	if (!call.stands_for.empty() && action == runtime::zle::widget(call.widget, runtime::zle::family::line).action)
+		action = call.stands_for;
 	const bool region = state.selection_active();
 	if (action == "vi_command_mode" && state.keymaps.mode() == keymap_registry::vi_command)
 		return outcome::not_editing;  // it is on: no step to the left, and status 1
@@ -142,13 +151,25 @@ runtime::editor_console::outcome event_loop::line_console::run_action(
 		else if (action == "vi_yank_operator")
 			action = "vi_visual_yank";
 	}
-	if (waits_for_the_end(action))
+	const bool reads = reads_more(action);
+	if (waits_for_the_end(action) || (reads && !_loop.may_read_nested()))
 		return queue_action(action);
 	commit();
+	if (action == "bracketed_paste") {
+		const shell_executing_flag::pause reading{*_loop._executing};
+		_loop.keep_effects(step(state, leshper::paste_event{_loop._registry->pasted}, {}));
+		refresh(state.buffer.text(), state.cursor.byte_offset());
+		return outcome::ok;
+	}
 	leshper::invocation how;
 	how.keys = scope != nullptr ? scope->call().keys : call.keys;
 	how.numeric_argument = numeric.value_or(1);
 	how.has_numeric_argument = numeric.has_value();
+	if (reads) {
+		const outcome read = _loop.read_rest_of(action, how);
+		refresh(state.buffer.text(), state.cursor.byte_offset());
+		return read;
+	}
 	{
 		const shell_executing_flag::pause reading{*_loop._executing};
 		leshper::action_result ran = context_of(state).loop().invoke(state, action, how);
@@ -159,6 +180,8 @@ runtime::editor_console::outcome event_loop::line_console::run_action(
 	refresh(state.buffer.text(), state.cursor.byte_offset());
 	return outcome::ok;
 }
+
+std::string_view event_loop::line_console::paste() { return _loop._registry->pasted; }
 
 bool event_loop::line_console::use_keymap(std::string_view zsh_name) {
 	leshper::keymap_registry& maps = context_of(_loop._state).keymaps();
@@ -188,7 +211,7 @@ bool event_loop::line_console::next_typed(tl::string& out) {
 	if (_typed.empty()) {
 		tl::vector<leshper::event>& behind = _loop._typeahead;
 		if (behind.empty())
-			_loop.take_walk_tail(behind);
+			_loop.take_this_walks_tail(behind);
 		if (behind.empty())
 			return false;
 		if (const auto* const key = std::get_if<leshper::key_event>(&behind.front()))
@@ -222,7 +245,8 @@ void event_loop::line_console::show_message(std::string_view text) {
 }
 
 void event_loop::line_console::reset_prompt() {
-	if (_loop._shell == nullptr)
+	// `vared`'s prompt is not made of the shell's.
+	if (_loop._shell == nullptr || _loop._editing_value)
 		return;
 	const shell_executing_flag::pause reading{*_loop._executing};
 	_loop._shell->render_prompt();
@@ -248,6 +272,44 @@ void event_loop::line_console::redisplay(std::string_view text) {
 	_loop.render();
 }
 
+bool event_loop::command_complete() const noexcept {
+	const leshper::keymap_stack& keys = _state.keymaps;
+	return keys.pending_operator.empty() && keys.layers.size() <= _command_depth
+	       && !keys.has_pending_count && !keys.holding();
+}
+
+runtime::editor_console::outcome event_loop::read_rest_of(std::string_view action,
+                                                          const leshper::invocation& how) {
+	using outcome = runtime::editor_console::outcome;
+	const shell_executing_flag::pause reading{*_executing};
+	_command_depth = _state.keymaps.layers.size();
+	leshper::action_result ran = context_of(_state).loop().invoke(_state, action, how);
+	keep_effects(std::move(ran.produced));
+	if (command_complete())
+		return outcome::ok;
+	std::fflush(stdout);
+	// What came behind the key is the rest of it.
+	take_walk_tail(_typeahead);
+	open_nested_read();
+	_reading_command = true;
+	turn_nested();
+	const bool done = command_complete();
+	_reading_command = false;
+	close_nested_read();
+	if (!done) {
+		_state.keymaps.clear_hold();
+		_state.keymaps.clear_count();
+		if (!_state.keymaps.pending_operator.empty())
+			_state.drop_selection();
+		_state.keymaps.pending_operator.clear();
+		while (_state.keymaps.layers.size() > _command_depth)
+			(void)_state.keymaps.pop();
+	}
+	return done && (_widgets == nullptr || _widgets->action_read() != "vi_operator_abort")
+		? outcome::ok
+		: outcome::not_editing;
+}
+
 void event_loop::keep_effects(leshper::effects&& made) {
 	for (leshper::effect& one : made)
 		if (!std::holds_alternative<leshper::render_request>(one))
@@ -262,12 +324,16 @@ void event_loop::open_line_console() {
 	_function_effects.clear();
 	_prompt_reset = false;
 	_keys_behind = _typeahead.size();
-	if (_walk_depth != 0 && _walk_at + 1 < _carried_events.size())
+	if (_walk_depth == 1 && _walk_at + 1 < _carried_events.size())
 		_keys_behind += _carried_events.size() - _walk_at - 1;
-	// $LASTWIDGET is the last thing that touched the line, and only what a widget
-	// did is known here.
-	if (!(_state.gen == _last_widget_gen) || !(_state.cursor == _last_widget_cursor))
-		_editor_console.last_widget.clear();
+	else if (_walk_depth == 2 && _nested_at + 1 < _nested_events.size())
+		_keys_behind += _nested_events.size() - _nested_at - 1;
+	// A hook comes after the key it is run for, and a key's function is the key.
+	if (_widgets != nullptr) {
+		tl::small_string scratch;
+		_editor_console.last_widget.assign(_in_hook ? _widgets->widget_now(scratch)
+		                                            : _widgets->widget_before(scratch));
+	}
 	_editor_console.begin(_state.buffer.text(), _state.cursor.byte_offset());
 }
 
@@ -311,19 +377,66 @@ void event_loop::take_typed_by_function(tl::vector<leshper::event>& into) {
 	typed.clear();
 }
 
+bool event_loop::may_run_in_place() const noexcept {
+	return _shell != nullptr && _widgets != nullptr && !_in_hook && !_exiting && !_stopping
+	       && !_editor_console.editing()
+	       && (_picking ? _editing_value : _phase == phase::editing);
+}
+
 bool event_loop::run_line_hook(line_hook which, std::string_view argument, bool with_argument) {
 	runtime::editor_console::widget_call& call = _editor_console.call;
-	if (_shell == nullptr || _widgets == nullptr || _in_hook || _exiting || _stopping
-	    || _phase != phase::editing || _picking
-	    || !_widgets->widget_function(kLineHooks[which], call.function) || call.function.empty())
+	if (!may_run_in_place() || !_widgets->widget_function(kLineHooks[which], call.function)
+	    || call.function.empty())
 		return false;
 	call.widget.assign(kLineHooks[which]);
 	call.argument.assign(argument);
 	call.has_argument = with_argument;
+	call.stands_for = {};
 	call.numeric.reset();
 	call.keys.assign(which == hook_line_init ? std::string_view{} : std::string_view{_hook_keys});
-	_in_hook = true;
+	run_in_place(which == hook_line_finish ? in_place::finish : in_place::hook);
+	return true;
+}
 
+void event_loop::set_stdin_aside() noexcept {
+	if (_saved_stdin >= 0)
+		return;
+	if (_own_input < 0) {
+		if (_fds.input != STDIN_FILENO)
+			return;
+		_own_input = ::fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 10);
+		_null_input = move_high(::open("/dev/null", O_RDONLY | O_CLOEXEC));
+		if (_own_input < 0)
+			return;
+		_fds.input = _own_input;
+		_terminal.go_through(_own_input);
+	}
+	if (_null_input < 0)
+		return;
+	_saved_stdin = ::fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 10);
+	if (_saved_stdin < 0)
+		return;
+	(void)::dup2(_null_input, STDIN_FILENO);
+	runtime::g_give_stdin_back_data = this;
+	runtime::g_give_stdin_back = +[](void* self) {
+		event_loop& me = *static_cast<event_loop*>(self);
+		if (!me._in_hook)
+			me.give_stdin_back();
+	};
+}
+
+void event_loop::give_stdin_back() noexcept {
+	if (_saved_stdin < 0)
+		return;
+	(void)::dup2(_saved_stdin, STDIN_FILENO);
+	(void)::close(_saved_stdin);
+	_saved_stdin = -1;
+	runtime::g_give_stdin_back = nullptr;
+}
+
+void event_loop::run_in_place(in_place what) {
+	const bool nested = _picking;
+	const phase was = _phase;
 	// THE SHAPE THE EDITOR WANTS GOES FIRST (#405), so that a hook that sets
 	// another one has the last word.
 	write_cursor_shape();
@@ -345,7 +458,15 @@ bool event_loop::run_line_hook(line_hook which, std::string_view argument, bool 
 	held.swap(_events);
 
 	const line_mark before = mark_of_line();
+	_in_hook = what != in_place::key;
 	open_line_console();
+	_in_hook = true;
+	// A trap that waits runs with the function's first command, and the terminal is
+	// its input: `vared` cannot run it before.
+	if (_shell_knowledge != nullptr && _shell_knowledge->trap_owed(true)) [[unlikely]]
+		give_stdin_back();
+	else
+		set_stdin_aside();
 	const auto complaint = std::exchange(runtime::g_before_diagnostic, +[](void* self) {
 		static_cast<event_loop*>(self)->_editor_console.make_room();
 	});
@@ -358,7 +479,7 @@ bool event_loop::run_line_hook(line_hook which, std::string_view argument, bool 
 	held.insert(held.end(), std::make_move_iterator(_events.begin()),
 	            std::make_move_iterator(_events.end()));
 	_events.swap(held);
-	_phase = phase::editing;
+	_phase = was;
 	// `vared` in a hook, or a command that changed the modes behind it.
 	if (_options.manage_terminal && !_terminal.raw())
 		_terminal.enter_raw();
@@ -369,8 +490,12 @@ bool event_loop::run_line_hook(line_hook which, std::string_view argument, bool 
 	_needs_render = true;
 	if (_stopping || _exiting) {
 		_exiting = true;
-		return true;
+		return;
 	}
+	if (what == in_place::key)
+		settle_change(_state, before.gen);
+	if (nested && _pick_interrupted)
+		return;
 
 	// CTRL-C WHILE A HOOK RAN cancels the line, as in zsh. The shell has answered
 	// the signal for the function; the line's half is `handle`'s.
@@ -378,9 +503,15 @@ bool event_loop::run_line_hook(line_hook which, std::string_view argument, bool 
 		const auto at = std::find(_deferred_signals.begin(), _deferred_signals.end(), SIGINT);
 		if (at != _deferred_signals.end())
 			_deferred_signals.erase(at);
+		if (nested) {
+			// The command that waits in `vared` ends as well, with its line.
+			_pick_interrupted = true;
+			(void)::raise(SIGINT);
+			return;
+		}
 		_hook_interrupted = true;
 		_events.push_back(leshper::signal_event{SIGINT});
-		return true;
+		return;
 	}
 
 	if (!_function_effects.empty()) {
@@ -388,7 +519,7 @@ bool event_loop::run_line_hook(line_hook which, std::string_view argument, bool 
 		made.swap(_function_effects);
 		carry_out(made);
 	}
-	if (left.moved != 0)
+	if (left.moved != 0 && !nested)
 		notify_reactors(left.moved);
 	if (left.written) {
 		// HERE AND NOW, and not as an event behind the keys still to be walked:
@@ -396,16 +527,18 @@ bool event_loop::run_line_hook(line_hook which, std::string_view argument, bool 
 		turn_result ignored;
 		handle(leshper::set_buffer{_state.gen, _function_text, left.cursor}, ignored);
 	}
-	note_last_widget();
-	ask_reactors_again();
-	if (!left.then.empty() && which != hook_line_finish) {
+	if (!nested)
+		ask_reactors_again();
+	if (!left.then.empty() && what != in_place::finish) {
 		leshper::set_buffer answer{_state.gen, tl::small_string{_state.buffer.text()},
 		                           _state.cursor.byte_offset()};
 		answer.then = std::move(left.then);
 		_events.push_back(std::move(answer));
 	}
 	take_typed_by_function(_events);
-	return true;
+	// The keys behind this one come after what it asked for.
+	if (what == in_place::key && !_events.empty())
+		take_this_walks_tail(_events);
 }
 
 event_loop::line_mark event_loop::mark_of_line() const noexcept {
@@ -413,27 +546,25 @@ event_loop::line_mark event_loop::mark_of_line() const noexcept {
 	        _state.walk.active ? _state.walk.index : 0};
 }
 
-void event_loop::note_last_widget() noexcept {
-	_last_widget_gen = _state.gen;
-	_last_widget_cursor = _state.cursor;
-}
-
 void event_loop::run_hooks_after(const leshper::event& incoming, std::string_view keymap_before,
                                  std::size_t entry_before) {
-	if (_picking || _phase != phase::editing)
+	if (_picking ? !_editing_value || _reading_command : _phase != phase::editing)
 		return;
 	// $KEYS is what was pressed last.
 	if (const auto* const key = std::get_if<leshper::key_event>(&incoming)) {
 		_hook_keys.clear();
-		(void)leshper::append_legacy_bytes(*key, _hook_keys);
+		append_key(*key, _hook_keys);
 	}
 	if (_state.walk.active ? _state.walk.index != entry_before : entry_before != 0)
 		if (has_line_hook(hook_history_line_set))
 			(void)run_line_hook(hook_history_line_set, {}, false);
 	if (has_line_hook(hook_keymap_select) && zsh_keymap() != keymap_before)
 		(void)run_line_hook(hook_keymap_select, keymap_before, true);
+	// A key that waited for another one, and none came, is run by the clock.
+	const auto* const timer = std::get_if<leshper::timer_fired>(&incoming);
 	_redraw_hook_owed = _redraw_hook_owed || std::holds_alternative<leshper::key_event>(incoming)
-	                    || std::holds_alternative<leshper::paste_event>(incoming);
+	                    || std::holds_alternative<leshper::paste_event>(incoming)
+	                    || (timer != nullptr && timer->id == leshper::k_keys_waited);
 }
 
 void event_loop::run_redraw_hook() {
@@ -504,9 +635,19 @@ runtime::editor_console::edited event_loop::edit_value(tl::small_string& text,
 	_value_end = value_end::open;
 	_value_eof_ends = eof_ends;
 	_editing_value = true;
+	const bool line_waits = std::exchange(_init_hook_owed, !_editor_console.editing());
+	_editor_console.commands_stay = true;
 	turn_nested();
+	_editor_console.commands_stay = false;
+	// The command goes on, unless `vared` ran in a hook.
+	if (!_in_hook)
+		give_stdin_back();
+	_init_hook_owed = line_waits;
+	_redraw_hook_owed = false;
+	_hook_interrupted = false;
 	_editing_value = false;
-	edited ended = _pick_interrupted || _exiting || _poll_failed ? edited::interrupted
+	edited ended = _stopping ? edited::left
+	               : _pick_interrupted || _exiting || _poll_failed ? edited::interrupted
 	               : _value_end == value_end::ended              ? edited::ended
 	                                                             : edited::accepted;
 	if (ended == edited::accepted)

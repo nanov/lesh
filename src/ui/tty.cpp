@@ -350,6 +350,12 @@ int terminal::suspend_key() const noexcept {
 	return _saved && (_original.c_lflag & ISIG) != 0 && key != _POSIX_VDISABLE ? key : -1;
 }
 
+void terminal::go_through(int fd) noexcept {
+	if (g_exit_restore.fd == _fd)
+		g_exit_restore.fd = fd;
+	_fd = fd;
+}
+
 bool terminal::is_terminal() const noexcept { return _fd >= 0 && isatty(_fd) == 1; }
 
 bool terminal::apply(const struct termios& modes) noexcept { return set_modes(_fd, modes); }

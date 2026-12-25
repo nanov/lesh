@@ -3,6 +3,7 @@
 #include "leshtl/small_string.h"
 #include "leshtl/vector.h"
 
+#include "runtime/cooperation.h"
 #include "runtime/shell_state.h"
 
 #include <cerrno>
@@ -228,6 +229,8 @@ bool child_run::start(const run_spec& spec, ::lesh::runtime::shell_state& shell,
 	if ((spec.stdin_data.has_value() || spec.stdin_open) && !make_pipe(in_pipe))
 		return fail("cannot make a pipe");
 
+	if (spec.tty)
+		lesh::runtime::want_stdin();
 	posix_spawn_file_actions_t actions;
 	::posix_spawn_file_actions_init(&actions);
 	// IN TTY MODE stdin and stderr are the terminal, and stdout is captured

@@ -9,6 +9,7 @@
 #include "substrate/log.h"
 #include "leshtl/small_string.h"
 
+#include <algorithm>
 #include <chrono>
 #include <iterator>
 #include <optional>
@@ -227,6 +228,15 @@ void invoke_action(state& current, std::string_view name, std::string_view keys,
 // exactly that and gets the record for its own `.` for free.
 void run_binding(state& current, std::string_view name, std::string_view candidate,
                  effects& out) {
+	// A key the host has given to somebody else (#488).
+	bool given_away = false;
+	if (const registry& actions = context_of(current).actions(); actions.on_binding != nullptr)
+		[[unlikely]] {
+		const std::string_view runs = actions.on_binding(actions.on_binding_data, current, name);
+		given_away = runs != name;
+		name = runs;
+	}
+
 	change_replay& record = current.repeat;
 	if (record.in_progress.empty())
 		record.begin(current.keymaps.mode(), current.keymaps.layers.size());
@@ -245,7 +255,15 @@ void run_binding(state& current, std::string_view name, std::string_view candida
 		current.set_anchor(current.cursor);
 	}
 
+	const std::size_t so_far = out.size();
 	invoke_action(current, name, candidate, out);
+	// A function's changes are still to come, and `settle_change` ends the record
+	// behind them. An action that ran here, under another name, is done.
+	if (given_away && std::any_of(out.begin() + static_cast<std::ptrdiff_t>(so_far), out.end(),
+	                              [](const effect& one) {
+		                              return std::holds_alternative<run_shell_function>(one);
+	                              })) [[unlikely]]
+		return;
 
 	// Consume the pending operator unless the machine is still asking for input.
 	// Four ways it can be: the action cleared the slot (an abort, or a doubled
@@ -266,12 +284,7 @@ void run_binding(state& current, std::string_view name, std::string_view candida
 	// The record. A generation bump - and only that - completes a change (A-10
 	// makes the generation the one honest answer to "did the buffer move").
 	if (!(current.gen == before)) {
-		record.present = true;
-		record.keys.assign(record.in_progress);
-		record.mode.assign(record.started_in);
-		record.mode_changed = current.keymaps.mode() != record.started_in;
-		record.typable = record.in_progress_typable;
-		record.abandon();
+		record.complete(current.keymaps.mode());
 		return;
 	}
 	// No change, and nothing is waiting for more of this command: the sequence is
@@ -283,6 +296,21 @@ void run_binding(state& current, std::string_view name, std::string_view candida
 	                      || current.keymaps.layers.size() > record.in_progress_depth;
 	if (!mid_command)
 		record.abandon();
+}
+
+// vi's command mode has no place behind a line's last character: after every
+// command there the cursor steps back onto it, as zle does, unless a region is
+// open or the command wants more keys.
+void stay_on_a_character(state& current) {
+	const keymap_stack& keys = current.keymaps;
+	if (keys.mode() != keymap_registry::vi_command || current.selection_active()
+	    || !keys.pending_operator.empty())
+		return;
+	const std::string_view text = current.buffer.text();
+	const std::size_t at = current.cursor.byte_offset();
+	if (at == 0 || text[at - 1] == '\n' || (at < text.size() && text[at] != '\n'))
+		return;
+	current.cursor = position::from_byte_offset(grapheme::prev_boundary(text, at));
 }
 
 // How much of `keys` runs once nothing longer can come: the longest start of it
@@ -310,6 +338,7 @@ bool run_longest_start(state& current, std::string_view keys, std::size_t most, 
 		out.push_back(type_again{tl::small_string{keys.substr(used)}});
 	context.actions().running_keys = keys.substr(0, used);
 	run_binding(current, what.action, keys.substr(0, used), out);
+	stay_on_a_character(current);
 	return true;
 }
 
@@ -367,8 +396,23 @@ void handle_key(state& current, const key_event& key,
 	if (what.what == resolution::kind::dispatch) {
 		context.actions().running_keys = candidate;
 		run_binding(current, what.action, candidate, out);
+		stay_on_a_character(current);
 	}
 }
+
+} // namespace
+
+void settle_change(state& current, generation before) {
+	change_replay& record = current.repeat;
+	if (record.in_progress.empty())
+		return;
+	if (current.gen == before)
+		record.abandon();
+	else
+		record.complete(current.keymaps.mode());
+}
+
+namespace {
 
 void drain_pending(state& current, effects& out) {
 	while (!current.pending.empty()) {
@@ -381,7 +425,27 @@ void drain_pending(state& current, effects& out) {
 			// No instant: injected text is not something a terminal sent, so
 			// there is no arrival time to anchor a hold to. A prefix begun by
 			// injected input waits for the next real key rather than for a clock.
+			const std::size_t so_far = out.size();
 			handle_key(current, key_event::of(next.codepoint), std::nullopt, out);
+			if (rest.empty())
+				continue;
+			// A FUNCTION RUNS WHEN THE TURN CARRIES ITS EFFECTS OUT (#488), so
+			// the rest of the text waits for it, in front of what was typed.
+			const auto runs = std::find_if(
+				out.begin() + static_cast<std::ptrdiff_t>(so_far), out.end(), [](const effect& one) {
+					return std::holds_alternative<run_shell_function>(one);
+				});
+			if (runs == out.end())
+				continue;
+			type_again later;
+			while (!rest.empty()) {
+				const decoded one = decode_utf8(rest);
+				rest.remove_prefix(one.length);
+				encode_key(key_event::of(one.codepoint), later.keys);
+			}
+			effect function = std::move(*runs);
+			*runs = std::move(later);
+			out.push_back(std::move(function));
 		}
 	}
 }
@@ -852,8 +916,16 @@ effects step(state& current, const event& incoming,
 		// again afterwards (a paste is shaped like a plain insertion), letting
 		// the next typed character fold into it. A paste is its own undo step,
 		// full stop.
+		lesh_registry& reg = context_of(current).actions();
+		constexpr std::string_view kPaste{"bracketed_paste"};
+		std::string_view runs = kPaste;
+		if (reg.on_binding != nullptr) [[unlikely]]
+			runs = reg.on_binding(reg.on_binding_data, current, kPaste);
 		if (current.picker.active) {
 			paste_into_picker(current, pasted->text, out);
+		} else if (runs != kPaste) {
+			reg.pasted.assign(pasted->text);
+			invoke_action(current, runs, {}, out);
 		} else {
 			std::string_view text = pasted->text;
 			tl::small_string rewritten;

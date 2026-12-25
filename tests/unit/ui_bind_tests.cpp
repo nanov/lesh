@@ -1005,6 +1005,29 @@ TEST(UiBindkeyWidgets, ANameIsMappedUnmappedUnknownOrAnUnbind) {
 	EXPECT_EQ(lesh::runtime::zle::widget_for("dismiss_overlay", family::line), "");
 }
 
+// #488: the widget a key of an action runs, and back.
+TEST(UiBindkey, AnActionsKeyHasOneWidgetOfZshsToRun) {
+	using lesh::runtime::zle::key_widget_of;
+	EXPECT_EQ(key_widget_of("delete_backward_char").plain, "backward-delete-char");
+	EXPECT_EQ(key_widget_of("delete_backward_char").vi, "vi-backward-delete-char");
+	EXPECT_EQ(key_widget_of("forward_char").plain, "forward-char");
+	EXPECT_EQ(key_widget_of("self_insert").vi, "self-insert");
+	EXPECT_EQ(key_widget_of("dismiss_overlay").plain, "");
+	EXPECT_EQ(key_widget_of("widget_mine").plain, "");
+	std::string_view found[8];
+	for (const std::string_view name :
+	     {"self-insert", "vi-yank", "vi-delete", "accept-line", "vi-put-after", "up-history",
+	      "backward-delete-char", "vi-backward-delete-char", "expand-or-complete"}) {
+		const std::size_t count = lesh::runtime::zle::actions_of(name, found);
+		ASSERT_GE(count, 1u) << name;
+		// `vi-yank` is two actions here: with an operator's motion, and over a region.
+		for (std::size_t i = 0; i < count; ++i)
+			EXPECT_TRUE(key_widget_of(found[i]).plain == name || key_widget_of(found[i]).vi == name)
+				<< name << ' ' << found[i];
+	}
+	EXPECT_EQ(lesh::runtime::zle::actions_of("no-such-widget", found), 0u);
+}
+
 TEST(UiBindkey, AZshWidgetBindsTheLeshActionAtBindTime) {
 	state s;
 	editing_context& context = context_of(s);

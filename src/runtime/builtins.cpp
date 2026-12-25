@@ -4817,6 +4817,9 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 				editor->scope->count_pending();
 			if (read < want)
 				editor->redisplay();
+			// The terminal, whatever the function's standard input is.
+			if (state.tty_fd() >= 0)
+				fd = state.tty_fd();
 			unseen = true;
 		}
 	// So is what `-d` waits for, which the terminal would hold back until Enter.
@@ -7327,6 +7330,8 @@ bool editor_console::use_keymap(std::string_view) { return false; }
 void editor_console::type(std::string_view) {}
 void editor_console::show_message(std::string_view) {}
 void editor_console::redisplay(std::string_view) {}
+void binding_console::bound_by_name(std::string_view, std::string_view, std::string_view) {}
+std::string_view editor_console::paste() { return {}; }
 bool editor_console::next_typed(tl::string&) { return false; }
 void editor_console::reset_prompt() {}
 void editor_console::make_room() {}

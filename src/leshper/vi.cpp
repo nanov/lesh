@@ -102,6 +102,8 @@ void abort_operator(lesh_editor* editor) {
 		return;
 	lesh_pending_operator_set(editor, nullptr);
 	lesh_keymap_pop(editor);
+	// The region dispatch opened for the motion that did not come.
+	lesh_selection_clear(editor);
 }
 
 std::size_t cursor_now(lesh_editor* editor) {
@@ -387,7 +389,11 @@ std::int32_t vi_blank_word_end(lesh_editor* e, const lesh_invocation* how, void*
 // --- Counts (#99: `d2w`, `3dd`) ---------------------------------------------
 
 std::int32_t vi_digit_argument(lesh_editor* editor, const lesh_invocation* how, void*) {
-	const int digit = lesh::digit_value(last_key_byte(how), 10);
+	// Alt with a digit is no text: the key itself says which.
+	const char typed = last_key_byte(how) != 0 || how == nullptr
+		? last_key_byte(how)
+		: static_cast<char>(how->key & 0x7F);
+	const int digit = lesh::digit_value(typed, 10);
 	if (digit < 0)
 		return LESH_ERR_INVAL;
 	// The argument this key arrived with is the count SO FAR: dispatch cleared it

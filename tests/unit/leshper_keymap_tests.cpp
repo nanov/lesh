@@ -684,7 +684,7 @@ TEST(LeshperKeymapDispatch, ViCommandModeSwallowsAnUnboundPrintableAndStillMoves
 	press(s, U'l');
 	EXPECT_EQ(cursor_of(s), 1u);
 	press(s, U'$');
-	EXPECT_EQ(cursor_of(s), 7u);
+	EXPECT_EQ(cursor_of(s), 6u);   // on the last character
 }
 
 TEST(LeshperKeymapDispatch, AMultiKeySequenceRunsOnItsLastKey) {

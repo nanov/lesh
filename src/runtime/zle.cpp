@@ -237,6 +237,8 @@ constexpr widget_row kLine[] = {
 	// history
 	{"up-line-or-history", "up_line_or_history"},
 	{"down-line-or-history", "down_line_or_history"},
+	{"up-line-or-search", "up_line_or_search"},
+	{"down-line-or-search", "down_line_or_search"},
 	{"vi-up-line-or-history", "vi_up_line_or_history"},
 	{"vi-down-line-or-history", "vi_down_line_or_history"},
 	{"up-history", "previous_history"},
@@ -454,6 +456,27 @@ constexpr std::string_view kKnown[] = {
 static_assert(std::is_sorted(std::begin(kKnown), std::end(kKnown)),
               "kKnown is binary-searched");
 
+// Actions of lesh's own that do in their keymap what zsh's widget does there.
+constexpr widget_row kListed[] = {
+	{"select-in-word", "vi_object_inner_word"},
+	{"select-in-blank-word", "vi_object_inner_blank_word"},
+	{"select-a-word", "vi_object_a_word"},
+	{"select-a-blank-word", "vi_object_a_blank_word"},
+	{"down-line", "vi_line_down"},
+	{"up-line", "vi_line_up"},
+	{"vi-forward-word", "vi_word_next"},
+	{"vi-forward-word-end", "vi_word_end"},
+	{"vi-forward-blank-word", "vi_blank_word_next"},
+	{"vi-forward-blank-word-end", "vi_blank_word_end"},
+	{"vi-cmd-mode", "vi_normal_reset"},
+	{"deactivate-region", "vi_visual_exit"},
+	{"exchange-point-and-mark", "vi_visual_swap_ends"},
+	{"vi-delete", "vi_visual_delete"},
+	{"vi-change", "vi_visual_change"},
+	{"vi-yank", "vi_visual_yank"},
+	{"forward-char", "forward_char"},
+	{"forward-word", "forward_word"},
+};
 struct table_view {
 	const widget_row* rows;
 	std::size_t size;
@@ -487,31 +510,39 @@ widget_answer widget(std::string_view name, family in) noexcept {
 std::string_view listed_widget(std::string_view action, family in) noexcept {
 	if (const std::string_view widget = widget_for(action, in); !widget.empty())
 		return widget;
-	// Actions of lesh's own that do in their keymap what zsh's widget does there.
-	static constexpr widget_row kListed[] = {
-		{"select-in-word", "vi_object_inner_word"},
-		{"select-in-blank-word", "vi_object_inner_blank_word"},
-		{"select-a-word", "vi_object_a_word"},
-		{"select-a-blank-word", "vi_object_a_blank_word"},
-		{"down-line", "vi_line_down"},
-		{"up-line", "vi_line_up"},
-		{"vi-forward-word", "vi_word_next"},
-		{"vi-forward-word-end", "vi_word_end"},
-		{"vi-forward-blank-word", "vi_blank_word_next"},
-		{"vi-forward-blank-word-end", "vi_blank_word_end"},
-		{"vi-cmd-mode", "vi_normal_reset"},
-		{"deactivate-region", "vi_visual_exit"},
-		{"exchange-point-and-mark", "vi_visual_swap_ends"},
-		{"vi-delete", "vi_visual_delete"},
-		{"vi-change", "vi_visual_change"},
-		{"vi-yank", "vi_visual_yank"},
-		{"up-line-or-search", "up_line_or_search"},
-		{"down-line-or-search", "down_line_or_search"},
-	};
 	for (const widget_row& row : kListed)
 		if (row.action == action)
 			return row.widget;
 	return {};
+}
+
+key_widget key_widget_of(std::string_view action) noexcept {
+	key_widget out;
+	for (const widget_row& row : kLine) {
+		if (row.action != action)
+			continue;
+		if (out.plain.empty())
+			out.plain = row.widget;
+		if (out.vi.empty() && row.widget.starts_with("vi-"))
+			out.vi = row.widget;
+	}
+	if (out.plain.empty())
+		out.plain = listed_widget(action, family::line);
+	if (out.vi.empty())
+		out.vi = out.plain;
+	return out;
+}
+
+std::size_t actions_of(std::string_view widget, std::span<std::string_view> out) noexcept {
+	std::size_t n = 0;
+	const auto add = [&](std::span<const widget_row> rows) {
+		for (const widget_row& row : rows)
+			if (row.widget == widget && n < out.size())
+				out[n++] = row.action;
+	};
+	add(kLine);
+	add(kListed);
+	return n;
 }
 
 std::string_view widget_for(std::string_view action, family in) noexcept {

@@ -19,6 +19,7 @@
 #include "leshtl/small_string.h"
 
 #include <cstddef>
+#include <span>
 #include <string_view>
 
 namespace lesh::runtime::zle {
@@ -100,6 +101,19 @@ struct widget_answer {
 [[nodiscard]] std::string_view widget_for(std::string_view action, family in) noexcept;
 // The same for a listing, which also names what lesh does its own way.
 [[nodiscard]] std::string_view listed_widget(std::string_view action, family in) noexcept;
+
+// The widget a key running `action` runs in zsh (#488), where several are one
+// action of lesh's: Backspace is `backward-delete-char`, and
+// `vi-backward-delete-char` in a keymap of vi's. Empty for an action zsh has no
+// name for.
+struct key_widget {
+	std::string_view plain;
+	std::string_view vi;
+};
+[[nodiscard]] key_widget key_widget_of(std::string_view action) noexcept;
+// The line editor's actions that are `widget`, into `out`; how many.
+[[nodiscard]] std::size_t actions_of(std::string_view widget,
+                                     std::span<std::string_view> out) noexcept;
 
 // The table, for the tests: every row of family `in`'s table, and every name
 // that is a zsh widget lesh leaves unmapped.

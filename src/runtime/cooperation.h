@@ -9,6 +9,16 @@
 
 namespace lesh::runtime {
 
+// Set while descriptor 0 is /dev/null for the hooks of a line (#488): what runs
+// the user's commands or a program for something else, a Lua callback say, calls
+// this first and has the terminal there.
+inline void (*g_give_stdin_back)(void*) = nullptr;
+inline void* g_give_stdin_back_data = nullptr;
+inline void want_stdin() {
+	if (g_give_stdin_back != nullptr) [[unlikely]]
+		g_give_stdin_back(g_give_stdin_back_data);
+}
+
 // WHAT THE RUNTIME WANTS OF WHATEVER IS HOSTING IT (#199, #145; ADR-0011).
 //
 // The name is the whole point of this file. It says "cooperation" and never
