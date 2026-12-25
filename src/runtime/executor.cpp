@@ -1097,7 +1097,15 @@ bool tree_walking_executor::close_variable_fd(const tree& t, const node& r,
 		return false;
 	}
 	std::string_view held;
-	const int fd = _state.lookup(name, held) ? recorded_fd(held) : -1;
+	bool has = false;
+	if (name[0] >= '0' && name[0] <= '9') {
+		const numeric_result nth = parse_integer(name, numeric_site::redirection_target_fd);
+		has = nth.status == numeric_parse::ok && nth.value > 0 &&
+		      _state.positional_at(static_cast<size_t>(nth.value), held);
+	} else {
+		has = _state.lookup(name, held);
+	}
+	const int fd = has ? recorded_fd(held) : -1;
 	const bool bash = _state.current_emulation().shell == emulation::bash;
 	if (fd < 0 && bash) {
 		report("%.*s: ambiguous redirect", static_cast<int>(name.size()), name.data());
