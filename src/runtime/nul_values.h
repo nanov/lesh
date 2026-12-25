@@ -10,8 +10,6 @@
 namespace lesh::runtime {
 
 inline bool nul_in_values = false;
-// zsh's posixstrings: a `$'...'` ends at a NUL, and what is after it is lost.
-inline bool strings_end_at_nul = false;
 
 [[nodiscard]] inline bool holds_nul(std::string_view text) noexcept {
 	if (text.size() < 16) {  // most values: sooner looked at than memchr is called

@@ -4279,7 +4279,7 @@ syntax::ansi_c_step expander::decode_escape(std::string_view body, size_t at) co
 	if (!modifiers_on())
 		return syntax::decode_ansi_c_escape(body, at);
 	syntax::ansi_c_step step = syntax::decode_zsh_escape(body, at);
-	if (step.truncates && !strings_end_at_nul) {
+	if (step.truncates && !(_vars != nullptr && _vars->strings_end_at_nul())) {
 		nul_in_values = true;
 		step.truncates = false;
 	}
