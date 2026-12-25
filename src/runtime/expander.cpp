@@ -1,6 +1,7 @@
 #include "runtime/expander.h"
 
 #include "substrate/numeric.h"
+#include "substrate/stack_room.h"
 
 #include "runtime/diagnostic.h"
 #include "runtime/modifiers.h"
@@ -7352,7 +7353,7 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 	// expand_to_value. 2000 levels of the WELL-FORMED `${x-${x-...}}`
 	// exhausted the stack on the debug build, so refusing malformed input is not
 	// enough on its own - see kMaxExpansionDepth (#48).
-	if (_depth >= kMaxExpansionDepth) {
+	if (_depth >= kMaxExpansionDepth || stack_room::ended()) [[unlikely]] {
 		report("expansion nested too deeply");
 		_fatal_error = true;
 		return expansion_status::malformed_expansion;
@@ -9103,7 +9104,7 @@ expansion_status expander::brace_word(std::string_view prefix, std::string_view 
 expansion_status expander::expand_braces(std::string_view text, expand_context ctx,
                                          tl::arena_array<std::string_view>& out,
                                          uint32_t depth) noexcept {
-	if (depth >= kMaxBraceDepth) {
+	if (depth >= kMaxBraceDepth || stack_room::ended()) [[unlikely]] {
 		report("brace expansion nested too deeply");
 		_fatal_error = true;
 		return expansion_status::malformed_expansion;

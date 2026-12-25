@@ -20,6 +20,7 @@
 #include "runtime/diagnostic.h"
 #include "substrate/args.h"
 #include "substrate/numeric.h"
+#include "substrate/stack_room.h"
 #include "syntax/parser.h"
 
 #include <algorithm>
@@ -443,6 +444,8 @@ builtin_result ulimit(shell_state& state, char** argv) {
 			report("ulimit: %s: cannot modify limit: %s", row->description,
 			       std::strerror(errno));
 			status = 1;
+		} else if (row->resource == RLIMIT_STACK) {
+			stack_room::limit_changed();
 		}
 	}
 	return {status, control_flow::normal, 1, failure_kind::operational};

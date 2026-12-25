@@ -17,6 +17,7 @@
 #include "runtime/zsh_options.h"
 #include "substrate/collate.h"
 #include "substrate/numeric.h"
+#include "substrate/stack_room.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -568,6 +569,8 @@ int tree_walking_executor::condition_binary(const tree& t, const node& self, exp
 // recursion is through `!` and `( )`, which the parser bounds.
 int tree_walking_executor::condition(const tree& t, node_index n, expander& ex,
                                      tl::arena_array<std::string_view>& scratch) {
+	if (stack_room::low()) [[unlikely]]
+		return out_of_stack(), 2;
 	const node& self = t[n];
 	switch (self.kind) {
 		case node_kind::cond_unary:  return condition_unary(t, self, ex, scratch);

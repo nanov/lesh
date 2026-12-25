@@ -13,6 +13,7 @@
 #include "substrate/char_utils.h"
 #include "substrate/grapheme.h"
 #include "substrate/numeric.h"
+#include "substrate/stack_room.h"
 #include "leshtl/clock.h"
 #include "leshtl/decimal.h"
 #include "leshtl/nul_terminated.h"
@@ -1147,7 +1148,7 @@ struct test_parser {
 			// A parenthesis IS a recursion, through the whole grammar - four frames
 			// a level. Bounded so that a run of them is a diagnostic rather than
 			// SIGSEGV (#271 B-4); see kMaxTestNesting.
-			if (depth >= kMaxTestNesting) {
+			if (depth >= kMaxTestNesting || stack_room::low()) {
 				fail = {"expression nested too deeply", {}};
 				return false;
 			}
@@ -1577,7 +1578,7 @@ struct bash_test {
 		}
 		bool value = false;
 		if (word(at) == "(") {
-			if (depth >= kMaxTestNesting) {
+			if (depth >= kMaxTestNesting || stack_room::low()) {
 				fail = {"expression nested too deeply", {}};
 				return false;
 			}

@@ -4,6 +4,7 @@
 #include "runtime/diagnostic.h"
 #include "runtime/shell_state.h"
 #include "substrate/numeric.h"
+#include "substrate/stack_room.h"
 #include "substrate/measure.h"
 
 #include <algorithm>
@@ -377,6 +378,10 @@ struct format_values {
 // a `%(x.yes.no)` does not close.
 const char* put_format(shell_state& state, const char* at, char end, const format_values& values,
                        bool skip, tl::string& out) {
+	if (stack_room::low()) [[unlikely]] {
+		report_zsh(kFormatter, "format nested too deeply");
+		return nullptr;
+	}
 	const auto number = [&at] {
 		const digit_run run = scan_digits(
 			at, 10, numeric_limit(policy_for(numeric_site::format_width), false));

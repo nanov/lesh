@@ -1,5 +1,6 @@
 #include "runtime/executor.h"
 #include "substrate/unwind_canary.h"
+#include "substrate/stack_room.h"
 
 #include "substrate/numeric.h"
 
@@ -3516,7 +3517,14 @@ void tree_walking_executor::echo_if_verbose(std::string_view unit, bool enabled)
 	report_zsh({}, "parse error near `%.*s'", static_cast<int>(text.size()), text.data());
 }
 
+constexpr char kOutOfStack[] = "nested too deeply: no stack left";
+
 static void report_syntax_error(shell_state& state, const tree& t) {
+	// Nothing is wrong with the text: see tree::out_of_stack.
+	if (t.out_of_stack()) [[unlikely]] {
+		report("%s", kOutOfStack);
+		return;
+	}
 	const syntax::node_index at = t.first_error();
 	if (at != syntax::no_node && state.opts().on(zsh_opt::opt::zshdiagnostics)) [[unlikely]] {
 		report_zsh_syntax_error(state, t, at);
@@ -3557,6 +3565,8 @@ int tree_walking_executor::run_parsed(const tree& t, source_kind kind) {
 	// here even though an interactive reader would answer it with a prompt. See
 	// tree::incomplete() for why the two are separate questions.
 	if (t.has_errors()) {
+		if (t.out_of_stack()) [[unlikely]]
+			return out_of_stack();
 		report_syntax_error(_state, t);
 		// Contained as zsh contains it, with bash's status: 2 (#469).
 		const bool bash = _state.current_emulation().shell == emulation::bash;
@@ -3619,6 +3629,11 @@ int tree_walking_executor::run_parsed(const tree& t, source_kind kind) {
 // how a guard added to one reader silently fails to reach the others.
 int tree_walking_executor::run_command_list(const tree& t, node_index list,
                                             source_kind kind, int status) {
+	// EVERY LEVEL OF A SCRIPT'S NESTING COMES THROUGH HERE: a function, an
+	// `eval`, a dot script, a trap, a `$( )` run in the shell, a group, a loop.
+	// Each count bounds one of them; this is what bounds a mix (#485).
+	if (stack_room::low()) [[unlikely]]
+		return out_of_stack();
 	const node& self = t[list];
 	// EACH COMMAND GIVES ITS ARENA BACK (#323). Taken once, ABOVE everything the
 	// caller holds - the tree, a `for`'s words, a brace group's saved fds, a
@@ -4454,6 +4469,10 @@ bool tree_walking_executor::run_exit_trap(int& status) {
 // One kind of command, and its status in $pipestatus after it.
 template <auto Body, bool Construct>
 int tree_walking_executor::run_noted(const tree& t, node_index n) {
+	// zsh's short forms nest with no list between them: `repeat 1 repeat 1 f`.
+	if constexpr (Body != &tree_walking_executor::run_simple_command)
+		if (stack_room::low()) [[unlikely]]
+			return out_of_stack();
 	const int status = (this->*Body)(t, n);
 	return noted(t, n, Construct ? construct_status(status) : status);
 }
@@ -4548,6 +4567,8 @@ int tree_walking_executor::run_brace_group(const tree& t, node_index n) {
 // `set -e` never fires on the negated pipeline itself - its status is being tested,
 // which is the whole point of writing `!`.
 int tree_walking_executor::run_negation(const tree& t, node_index n) {
+	if (stack_room::low()) [[unlikely]]
+		return out_of_stack();
 	if (t[n].children_count == 0)
 		return 1;  // `!` with nothing after it inverts the status of nothing
 	int inner = 0;
@@ -5843,6 +5864,9 @@ int tree_walking_executor::run_source(std::string_view source, bool echo_as_read
 		return 1;
 	}
 	keep_last_argument(source);
+	// What a command before this one left behind is nobody's.
+	if (_source_depth == 0)
+		stack_room::g_ended = false;
 	++_source_depth;
 	struct leave : unwind_canary::guard { int& d; ~leave() { --d; } } const leave_depth{{}, _source_depth};
 	// A nested pool, holding ONE command's tree at a time: POSIX says `eval` and
@@ -6283,6 +6307,25 @@ int tree_walking_executor::run_function_definition(const tree& t, node_index n) 
 	return 0;
 }
 
+// No stack for another level, whatever mix of functions, `eval`s, dot scripts,
+// traps and groups used it up. It ends as FUNCNEST's limit does, and not as the
+// `eval` limit, which fails one `eval` and goes on: `f() { eval f; eval f; }`
+// would come back here from every level, twice from each.
+[[gnu::cold, gnu::noinline]] int tree_walking_executor::out_of_stack() {
+	report("%s", kOutOfStack);
+	return unwind_for_stack();
+}
+
+[[gnu::cold, gnu::noinline]] int tree_walking_executor::unwind_for_stack() {
+	stack_room::g_ended = false;
+	_state.set_last_status(1);
+	if (!_state.interactive())
+		_exit_requested = true;
+	else
+		abandon_line(1);
+	return 1;
+}
+
 // FUNCNEST's message. zsh names the function being entered, at its
 // caller's line, and gives no line when it is 0, as its zwarning does.
 [[gnu::cold, gnu::noinline]] void tree_walking_executor::report_funcnest(const char* name) const {
@@ -6377,6 +6420,11 @@ bool tree_walking_executor::try_run_function(const tree& t, tl::arena_array<char
 			_exit_requested = true;
 		else
 			abandon_line(status);
+		return true;
+	}
+	// `f() g` has no list for run_command_list to ask in (#485).
+	if (stack_room::low()) [[unlikely]] {
+		status = out_of_stack();
 		return true;
 	}
 
@@ -9002,6 +9050,8 @@ bool tree_walking_executor::expand_prefix(const tl::arena_array<std::string_view
 	// Already on the way out from inside a math function: no abort, an exit.
 	if (_exit_from_math >= 0 && _exit_requested)
 		return _exit_from_math;
+	if (stack_room::take_ended())
+		return unwind_for_stack();
 	_exit_requested = true;
 	_aborting = true;
 	_state.set_last_status(1);

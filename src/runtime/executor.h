@@ -1,6 +1,7 @@
 #pragma once
 
 #include "runtime/builtins.h"
+#include "substrate/stack_room.h"
 #include "substrate/unwind_canary.h"
 #include "leshtl/heap.h"
 #include "runtime/expander.h"
@@ -529,6 +530,9 @@ private:
 	int run_until(const syntax::tree& t, syntax::node_index n) {
 		return run_loop(t, n, /*until=*/true);
 	}
+	int out_of_stack();
+	// The same for what has already reported its error.
+	int unwind_for_stack();
 	// A command no list loop runs - an operand of `&&` or `||`, under `!` or
 	// `time` - with bash's DEBUG trap before it (#428), which the list loop
 	// gives a command of a list.
@@ -878,6 +882,11 @@ private:
 		if (!ex.fatal_error())
 			return false;
 		_expansion_error = true;
+		if (stack_room::take_ended()) [[unlikely]] {
+			_no_match = true;
+			(void)unwind_for_stack();
+			return true;
+		}
 		if (ex.zsh_error()) [[unlikely]] {
 			zsh_expansion_failed(ex.zsh_exit());
 			_arithmetic_abort = ex.arithmetic_error();
@@ -2083,12 +2092,12 @@ private:
 	// run_pending_traps.
 	std::bitset<kMaxSignal> _trap_running;
 
-	// Measured per level, release / debug: `eval` 1,552 / 11,488 bytes, `eval`
-	// inside a loop, a group, a `for` and a `case` 3,632 / 28,800, and a dot
-	// script that sources itself 5,904 / 18,176. zsh stops near 1,000, which on
-	// the 8 MB main stack of `lesh -c` - the smallest this runs on - would put the
-	// dot script at 5.9 MB in release. 500 keeps it at 2.9 MB, the same budget
-	// FUNCNEST's default leaves.
+	// zsh stops near 1,000. Measured per level (2026-12, #485), release / debug:
+	// `eval` 1,450 / 12,700 bytes and a dot script that sources itself 1,700 /
+	// 13,800, so 500 of either fits an 8 MB stack in both builds. What does not
+	// fit, a mix with functions or groups above all, stops at the end of the
+	// stack: see out_of_stack. This number is what a script can count on, not
+	// what keeps the stack.
 	static constexpr int kMaxSourceDepth = 500;
 	// See apply_prefix.
 	tl::vector<saved_variable> _prefix_saves;

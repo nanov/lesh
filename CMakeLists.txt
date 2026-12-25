@@ -281,6 +281,8 @@ add_library(lesh_substrate STATIC
 	src/substrate/log.cpp
 	src/substrate/log.h
 	src/substrate/measure.h
+	src/substrate/stack_room.cpp
+	src/substrate/stack_room.h
 	src/substrate/unicode_ctype.h
 	src/substrate/unicode_ctype_tables.h
 	src/substrate/unicode_tables.h
@@ -1129,6 +1131,7 @@ add_executable(lesh_tests
 	tests/unit/pipeline_lane_tests.cpp
 	tests/unit/pipeline_status_tests.cpp
 	tests/unit/last_in_place_tests.cpp
+	tests/unit/stack_room_tests.cpp
 	tests/unit/script_host_tests.cpp
 	tests/unit/environment_tests.cpp
 	tests/unit/file_palette_tests.cpp
@@ -1238,6 +1241,12 @@ target_compile_definitions(lesh_tests PRIVATE LESH_BINARY="$<TARGET_FILE:lesh>")
 add_dependencies(lesh_tests lesh)
 
 add_test(NAME lesh_tests COMMAND lesh_tests)
+
+# The cases that nest, once more on the stack a user has (#485): ctest raises its
+# own limit to the maximum, 64 MB on macOS, and what it starts inherits that.
+add_test(NAME lesh_tests_users_stack
+	COMMAND /bin/sh -c "ulimit -S -s 8176 && exec \"$1\" \"$2\"" sh $<TARGET_FILE:lesh_tests>
+		"--gtest_filter=LuaBindings.Cmd*:ExecutorTest.FunctionNest*:ExecutorTest.EvalRecursion*:ExecutorTest.CompoundCommandsNested*:ConditionalParse.*:ArithmeticTest.*Nesting*:ArithmeticRecursion.*:ParserTest.Nesting*:ParserTest.ACopied*")
 
 # THE LSan POSITIVE CONTROL (#198). `FiberLsan.ABlockHeldOnlyByAParkedFiberStackIsNotReported`
 # asserts that LeakSanitizer does NOT report a block reachable only from a parked

@@ -6,14 +6,26 @@
 #include "temp_path.h"
 #include "working_directory.h"
 #include "sound/engine.h"
+#include "substrate/stack_room.h"
 
 #include <gtest/gtest.h>
 
 #include <csignal>
 #include <fcntl.h>
+#if !defined(__APPLE__)
+#include <sys/auxv.h>
+#endif
 #include <unistd.h>
 
+#if defined(__APPLE__)
+int main(int argc, char** argv, char**, char** apple) {
+	// The shell run in this process asks how much stack is left, as in lesh's
+	// own main.
+	lesh::stack_room::start_main(lesh::stack_room::highest_of(apple));
+#else
 int main(int argc, char** argv) {
+	lesh::stack_room::start_main(reinterpret_cast<const char*>(::getauxval(AT_EXECFN)));
+#endif
 	// STDIN IS /dev/null, whoever started the binary. A test that runs shell code
 	// in this process hands this fd to every command it starts, and a command
 	// that reads it waits for an end of file that a terminal, or the socket an

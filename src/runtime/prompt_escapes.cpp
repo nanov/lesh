@@ -8,6 +8,7 @@
 #include "substrate/grapheme.h"
 #include "substrate/measure.h"
 #include "substrate/numeric.h"
+#include "substrate/stack_room.h"
 
 #include <pwd.h>
 #include <unistd.h>
@@ -271,6 +272,9 @@ private:
 	// `region` it also stops, unconsumed, at the next truncation, which is
 	// where the text a truncation governs ends.
 	void walk(bool print, char end, bool region, tl::string& out) {
+		// A ternary inside a ternary, thousands deep: the rest is not drawn.
+		if (stack_room::low()) [[unlikely]]
+			_at = _text.size();
 		while (_at < _text.size()) {
 			const char c = _text[_at];
 			if (end != '\0' && c == end)
