@@ -16,6 +16,7 @@
 #include "runtime/diagnostic.h"
 #include "runtime/output_sink.h"
 #include "runtime/shell_state.h"
+#include "substrate/numeric.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -294,27 +295,17 @@ void read_keys(std::string_view text, tl::small_string& bytes) {
 				case 't': c = '\t'; break;
 				case 'v': c = '\v'; break;
 				case 'x': {
-					unsigned value = 0;
-					int digits = 0;
-					for (; digits < 2 && i + 1 < text.size(); ++digits) {
-						const char d = lower(text[i + 1]);
-						if (!((d >= '0' && d <= '9') || (d >= 'a' && d <= 'f')))
-							break;
-						value = value * 16 + static_cast<unsigned>(d <= '9' ? d - '0' : d - 'a' + 10);
-						++i;
-					}
-					if (digits != 0)
-						c = static_cast<char>(value);
+					const lesh::digit_run run = lesh::scan_digits(text.substr(i + 1, 2), 16, 0xff);
+					if (run.consumed != 0)
+						c = static_cast<char>(run.value);
+					i += run.consumed;
 					break;
 				}
 				default:
 					if (c >= '0' && c <= '7') {
-						unsigned value = static_cast<unsigned>(c - '0');
-						for (int digits = 1; digits < 3 && i + 1 < text.size() &&
-						                     text[i + 1] >= '0' && text[i + 1] <= '7';
-						     ++digits)
-							value = value * 8 + static_cast<unsigned>(text[++i] - '0');
-						c = static_cast<char>(value);
+						const lesh::digit_run run = lesh::scan_digits(text.substr(i, 3), 8, 0777);
+						c = static_cast<char>(run.value);
+						i += run.consumed - 1;
 					}
 					break;
 			}

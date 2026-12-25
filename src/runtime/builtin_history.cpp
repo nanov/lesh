@@ -14,6 +14,7 @@
 #include "runtime/pattern.h"
 #include "runtime/shell_state.h"
 #include "runtime/shopt.h"
+#include "substrate/numeric.h"
 #include "syntax/ast.h"
 
 #include <algorithm>
@@ -608,11 +609,9 @@ private:
 	}
 
 	static size_t digits(std::string_view line, size_t i, size_t& value) noexcept {
-		const size_t begin = i;
-		value = 0;
-		for (; i < line.size() && line[i] >= '0' && line[i] <= '9'; ++i)
-			value = std::min<size_t>(value * 10 + static_cast<size_t>(line[i] - '0'), 1u << 30);
-		return i - begin;
+		const lesh::digit_run run = lesh::scan_digits(line.substr(std::min(i, line.size())), 10, 1u << 30);
+		value = static_cast<size_t>(run.value);
+		return run.consumed;
 	}
 
 	bool find_event(std::string_view line, size_t& i, char quote, const tl::string& so_far,
