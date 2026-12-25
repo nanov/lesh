@@ -12,6 +12,7 @@
 #include <gtest/gtest.h>
 
 #include <filesystem>
+#include <fstream>
 #include <map>
 #include <string>
 #include <string_view>
@@ -48,10 +49,14 @@ public:
 	alias_table table;
 	std::vector<std::string> builtins;
 	std::map<std::string, std::string> variables;
+	std::string path_directory;
 
 	[[nodiscard]] const syntax::alias_source* aliases() const override { return &table; }
 	[[nodiscard]] command_kind classify(std::string_view) const override { return command_kind::unknown; }
-	[[nodiscard]] bool path(std::string_view&) const override { return false; }
+	[[nodiscard]] bool path(std::string_view& out) const override {
+		out = path_directory;
+		return !path_directory.empty();
+	}
 	[[nodiscard]] bool variable(std::string_view name, std::string_view& out) const override {
 		const auto found = variables.find(std::string{name});
 		if (found == variables.end())
@@ -311,7 +316,16 @@ TEST_F(UiUsage, GroupsKeepTheirHeadingsAndAUsersOwnRowsTheirPlaces) {
 		return true;
 	}, nullptr);
 	EXPECT_EQ(ask("run g"), (names{"gate", "grep"}));
-	EXPECT_EQ(ask("sudo g").front(), "grep");
+	EXPECT_EQ(ask("time g").front(), "grep");
+	// `sudo` runs files only (#407), and they are ranked as any command is.
+	EXPECT_EQ(ask("sudo g"), names{});
+	const lesh::testing::temp_path files;
+	for (const char* name : {"gate", "grep"}) {
+		std::ofstream{files.file(name)} << "x";
+		std::filesystem::permissions(files.file(name), std::filesystem::perms::owner_all);
+	}
+	shell.path_directory = files.dir();
+	EXPECT_EQ(ask("sudo g"), (names{"grep", "gate"}));
 }
 
 // THE HISTORY FILE: every run of this session, the others' once each, and after
