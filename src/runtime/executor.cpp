@@ -15,6 +15,7 @@
 #include "runtime/zpattern.h"
 #include "runtime/script_host.h"
 #include "runtime/signals.h"
+#include "runtime/zsh_function_folders.h"
 #include "leshtl/decimal.h"
 #include "leshtl/nul_terminated.h"
 #include "substrate/assert.h"
@@ -5654,19 +5655,6 @@ int tree_walking_executor::load_function(std::string_view name, const tl::string
 	return run_source(wrapped, false, own.empty() ? file.view() : kOwnFunctionFile);
 }
 
-constexpr std::string_view kZshFunctionFolders[] = {
-	"/usr/share/zsh/5.9/functions/", "/usr/share/zsh/functions/",
-	"/opt/homebrew/share/zsh/functions/", "/usr/local/share/zsh/functions/"};
-
-// `.../share/zsh/5.9/functions` or `.../share/zsh/functions`; not site-functions.
-bool is_zsh_function_folder(std::string_view folder) noexcept {
-	while (folder.ends_with('/'))
-		folder.remove_suffix(1);
-	const size_t at = folder.rfind("/share/zsh/");
-	return at != std::string_view::npos && folder.ends_with("/functions")
-	       && folder.find('/', at + 11) >= folder.size() - 10;
-}
-
 // The file `name` loads from: `dir/name` for the first directory that has one,
 // `dirs` being the given directory when there is one and $fpath otherwise (or
 // after it, with `-d`). Empty when none does.
@@ -5709,17 +5697,17 @@ tl::string tree_walking_executor::find_function_file(std::string_view name, std:
 	// vcs_info (#486). lesh starts with an empty one, brings the common ones
 	// itself and takes the rest from an installed zsh, last of all. The folder
 	// joins $fpath then: vcs_info looks for its parts there.
-	if ((dir.empty() || fpath_too) && _state.like_zsh() && !own)
-		for (const std::string_view folder : kZshFunctionFolders) {
-			tl::string file{folder};
-			file.append(name);
-			struct stat info{};
-			if (::stat(file.c_str(), &info) == 0 && S_ISREG(info.st_mode)) {
-				const std::string_view added[] = {folder.substr(0, folder.size() - 1)};
-				(void)_state.append_array("fpath", added);
-				return file;
-			}
+	if ((dir.empty() || fpath_too) && _state.like_zsh() && !own) {
+		tl::vector<tl::string> folders;
+		tl::string file = find_installed_function(kZshHomes, name, folders);
+		if (!file.empty()) {
+			tl::vector<std::string_view> added;
+			for (const tl::string& folder : folders)
+				added.push_back(folder.view());
+			(void)_state.append_array("fpath", {added.data(), added.size()});
+			return file;
 		}
+	}
 	return {};
 }
 

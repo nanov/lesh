@@ -415,6 +415,7 @@ add_library(lesh_runtime STATIC
 	src/runtime/arithmetic.cpp
 	src/runtime/arithmetic.h
 	src/runtime/builtin_bindkey.cpp
+	src/runtime/zsh_function_folders.cpp
 	src/runtime/builtin_print.cpp
 	src/runtime/builtin_printf.cpp
 	src/runtime/builtin_shopt.cpp
@@ -1072,6 +1073,7 @@ add_executable(lesh_tests
 	tests/unit/arithmetic_tests.cpp
 	tests/unit/builtin_registry_tests.cpp
 	tests/unit/cd_tests.cpp
+	tests/unit/zsh_function_folders_tests.cpp
 	tests/unit/cooperation_tests.cpp
 	tests/unit/arena_tests.cpp
 	tests/unit/job_report_tests.cpp
