@@ -3224,7 +3224,7 @@ pass	common	vars-special:31	$PATH is set if unset at startup
 FAIL	sh-specific	vars-special:73	$HOME is NOT set
 FAIL	bash-specific	vars-special:96	Vars set interactively only: $HISTFILE
 pass	bash-specific	vars-special:110	Some vars are set, even without startup file, or env: PATH, PWD
-FAIL	zsh-specific	vars-special:110	Some vars are set, even without startup file, or env: PATH, PWD
+pass	zsh-specific	vars-special:110	Some vars are set, even without startup file, or env: PATH, PWD
 FAIL	zsh-specific	vars-special:180	UID EUID PPID can't be changed
 pass	sh-specific	vars-special:209	HOSTNAME OSTYPE can be changed
 pass	sh-specific	vars-special:234	$1 .. $9 are scoped, while $0 is not
