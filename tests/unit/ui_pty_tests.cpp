@@ -27,6 +27,7 @@
 #include <string>
 #include <string_view>
 #include <sys/ioctl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <system_error>
@@ -3241,6 +3242,51 @@ TEST(UiPtyExecution, RunawayRecursionAbandonsTheLineAtFuncnestInBothModes) {
 		EXPECT_TRUE(shell.wait_for("status=1-5"))
 			<< mode_name(execution) << ": saw: " << shell.seen();
 		ASSERT_TRUE(shell.wait_for(kPrompt, 3)) << mode_name(execution);
+	}
+}
+
+TEST(UiPtyExecution, TheEndOfTheStackAbandonsTheLineInBothModes) {
+	// #485: what no count stops ends as the count does, on the execution fiber's
+	// own stack and, inline, on the main one - a user's 8176 KB, where ctest gives
+	// what it starts 64 MB. Through a Lua builtin and a Lua binding as well. Each
+	// calls itself twice, so a stop that ended less than the line would come back
+	// to the end of the stack from every level, and the prompt never would.
+	struct rlimit before{};
+	ASSERT_EQ(::getrlimit(RLIMIT_STACK, &before), 0);
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{"PS1='lesh-test>'\nFUNCNEST=-1\n"
+		                        "twice() { twice; twice; }\n"
+		                        "words() { words ${1-a}; words ${1-$((1))}; }\n"
+		                        "through() { { through; again; } 2>&1; }\n"};
+		home.write_config("init.lua",
+		                  "lesh.builtin('again', function() return lesh.cmd('through') end)\n"
+		                  "lesh.keymap.set('emacs', 'ctrl+g', function(buf)\n"
+		                  "  buf:insert('st' .. lesh.cmd('twice'))\n"
+		                  "end)\n");
+		struct rlimit users = before;
+		users.rlim_cur = 8176u * 1024u;
+		ASSERT_EQ(::setrlimit(RLIMIT_STACK, &users), 0);
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		(void)::setrlimit(RLIMIT_STACK, &before);
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
+		std::size_t prompts = 1;
+		for (const std::string name : {"twice", "words", "through"}) {
+			SCOPED_TRACE(std::string{mode_name(execution)} + " " + name);
+			shell.type(name + "; echo $((1 + 1))-same-line\r");
+			ASSERT_TRUE(shell.wait_for(kPrompt, ++prompts)) << shell.seen();
+			EXPECT_EQ(shell.count_of("2-same-line"), 0u) << shell.seen();
+			shell.type("echo " + name + "=$?-$((2 + 3))\r");
+			EXPECT_TRUE(shell.wait_for(name + "=1-5")) << shell.seen();
+			ASSERT_TRUE(shell.wait_for(kPrompt, ++prompts)) << shell.seen();
+		}
+		// A binding: the line that is being typed is still there after it.
+		shell.type("echo x");
+		ASSERT_TRUE(shell.wait_for_uncoloured("echo x")) << shell.seen();
+		shell.type("\x07");
+		ASSERT_TRUE(shell.wait_for_uncoloured("xst1")) << shell.seen();
+		shell.type("-$((3 + 4))\r");
+		EXPECT_TRUE(shell.wait_for("xst1-7")) << mode_name(execution) << ": " << shell.seen();
 	}
 }
 

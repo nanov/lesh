@@ -731,11 +731,10 @@ public:
 	// tree_walking_executor::run_in_layer.
 	//
 	// Phase 3 calls it for a `$( )` whose body needs no process
-	// (tree_walking_executor::capture_in_layer). Depth is capped for the execution
-	// fiber's 8 MB stack: a layer level is at least an `eval`'s frames (3.6 KB
-	// release, 28.8 KB debug for the heavy shape, see kMaxSourceDepth), so 64
-	// levels stay under 2 MB even under ASan, beside FUNCNEST's budget. Past
-	// the cap `enter_layer` refuses and the caller forks, the accepted fallback.
+	// (tree_walking_executor::capture_in_layer). A layer level is at least an
+	// `eval`'s frames, so 64 levels stay under 2 MB of the execution fiber's 8
+	// even under ASan. Past the cap `enter_layer` refuses and the caller forks,
+	// the accepted fallback.
 	static constexpr uint32_t kMaxLayerDepth = 64;
 	// False at the cap, having entered nothing.
 	[[nodiscard]] bool enter_layer();
@@ -1525,15 +1524,11 @@ public:
 	// call pays an integer compare for it and nothing else. Unset, empty or not a
 	// number is the default; negative is no limit at all, as in zsh.
 	//
-	// THE DEFAULT IS zsh's 500, measured rather than borrowed. Per level of
-	// `f() { if ...; then f; fi; }`, release / debug: 1,536 / 12,896 bytes, and
-	// 3,552 / 28,480 for a call nested in a loop, a group, a `for` and a `case`;
-	// `eval f` costs 3,072 / 22,304. The smallest stack a function runs on is
-	// the 8 MB main stack of `lesh -c` (the execution fiber is 8 MB in release
-	// and 16 under ASan), and 500 levels of the heavy shape is 1.8 MB of it in
-	// release. 1,000 would put `eval "eval \"eval f\""` (6,144 bytes a level) at
-	// 6 MB, too close to the guard page to call safe, so the default stays at
-	// zsh's.
+	// THE DEFAULT IS zsh's 500. A level of `f() { f; }` is 1,150 bytes in
+	// release and 9,600 in debug (2026-12, #485), and 2,700 / 16,000 for a call
+	// nested in a loop, a group, a `for` and a `case`. The count is what a script
+	// can see; that no mix of levels reaches the end of the stack is
+	// stack_room::low's, asked beside it.
 	static constexpr int kDefaultFunctionNest = 500;
 	[[nodiscard]] int function_nest_limit() const noexcept { return _function_nest_limit; }
 

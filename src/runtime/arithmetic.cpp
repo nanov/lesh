@@ -2,6 +2,7 @@
 #include "runtime/diagnostic.h"
 #include "runtime/name_filter.h"
 #include "substrate/unwind_canary.h"
+#include "substrate/stack_room.h"
 
 #include "leshtl/decimal.h"
 #include "leshtl/small_string.h"
@@ -922,7 +923,7 @@ private:
 		evaluator& e;
 		bool too_deep;
 		explicit nesting(evaluator& owner) noexcept
-			: e(owner), too_deep(++owner._depth > kMaxNesting) {
+			: e(owner), too_deep(++owner._depth > kMaxNesting || stack_room::ended()) {
 			if (too_deep)
 				e.nested_too_deeply();
 		}

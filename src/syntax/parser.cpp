@@ -1,5 +1,6 @@
 #include "syntax/parser.h"
 #include "substrate/unwind_canary.h"
+#include "substrate/stack_room.h"
 
 #include "substrate/numeric.h"
 
@@ -276,6 +277,7 @@ public:
 		if (_too_deep) {
 			_tree.set_incomplete(false);
 			_tree.set_too_deep(true);
+			_tree.set_out_of_stack(_no_stack);
 		}
 		return std::move(_tree);
 	}
@@ -2443,7 +2445,16 @@ private:
 		~depth_guard() { --_p._depth; }
 		depth_guard(const depth_guard&) = delete;
 		depth_guard& operator=(const depth_guard&) = delete;
-		[[nodiscard]] bool too_deep() const noexcept { return _p._depth > _p._max_depth; }
+		// Or no stack for a level: a parse may begin deep inside functions and
+		// `eval`s, on any stack (#485).
+		[[nodiscard]] bool too_deep() const noexcept {
+			if (_p._depth > _p._max_depth)
+				return true;
+			if (!stack_room::low()) [[likely]]
+				return false;
+			_p._no_stack = true;
+			return true;
+		}
 
 	private:
 		parser_impl& _p;
@@ -3653,6 +3664,8 @@ private:
 	bool _too_deep = false;
 	// kMaxParseDepth or kMaxReactorParseDepth, by the stack the parse runs on.
 	uint32_t _max_depth;
+	// The stack ended first. See tree::out_of_stack.
+	bool _no_stack = false;
 };
 
 } // namespace

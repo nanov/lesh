@@ -33,6 +33,9 @@ x .d88"               z`    ^%    .uef^"
 #include <optional>
 #include <string_view>
 #include <sys/resource.h>
+#if defined(__linux__)
+#include <sys/auxv.h>
+#endif
 #include <unistd.h>
 
 #include "leshnici/leshnici.h"
@@ -46,6 +49,7 @@ x .d88"               z`    ^%    .uef^"
 #include "substrate/environ.h"
 #include "substrate/fork_guard.h"
 #include "substrate/log.h"
+#include "substrate/stack_room.h"
 #include "substrate/unwind_canary.h"
 #include "syntax/parser.h"
 #include "ui/consoles.h"
@@ -384,7 +388,15 @@ bool fresh_accepts(char** argv) {
 // There is ONE front end (#28). The strangler seam ADR-0002 opened - two front
 // ends compiled in and chosen by LESH_FRONTEND - closed when src/legacy/ was
 // deleted, so the variable is no longer read and setting it does nothing.
-int main(int argc, char **argv) {
+//
+// `apple` is macOS's fourth argument, strings the kernel put at the very top of
+// the stack. Linux passes three; its top is the program's name.
+int main(int argc, char** argv, char** /*envp*/, [[maybe_unused]] char** apple) {
+#if defined(__APPLE__)
+	lesh::stack_room::start_main(lesh::stack_room::highest_of(apple));
+#else
+	lesh::stack_room::start_main(reinterpret_cast<const char*>(::getauxval(AT_EXECFN)));
+#endif
 	g_stack_top = static_cast<char*>(__builtin_frame_address(0));
 	const int status = start_shell(argc, argv, nullptr);
 	lesh::sound::shutdown();  // ADR-0007; nothing to do unless a sound played (#416)

@@ -7,10 +7,18 @@
 namespace lesh::syntax {
 
 void tree::resolve_outer() const noexcept {
-	const tree& outer = *_outer;
-	_outer = nullptr;
-	const uint32_t offset = outer.invocation_of(_first_line).offset;
-	_first_line = outer.first_line() + source_map{outer.source()}.at(offset).line - 1;
+	// From the outermost in, one tree at a time: an `eval` inside an `eval` in
+	// the bash preset is a chain 500 long, and its end asks from the bottom of
+	// the stack (#485).
+	while (_outer != nullptr) {
+		const tree* inner = this;
+		while (inner->_outer->_outer != nullptr)
+			inner = inner->_outer;
+		const tree& outer = *inner->_outer;
+		inner->_outer = nullptr;
+		const uint32_t offset = outer.invocation_of(inner->_first_line).offset;
+		inner->_first_line = outer._first_line + source_map{outer.source()}.at(offset).line - 1;
+	}
 }
 
 namespace {

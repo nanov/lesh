@@ -1,6 +1,7 @@
 #include "syntax/deparse.h"
 
 #include "leshtl/vector.h"
+#include "substrate/stack_room.h"
 #include "syntax/token.h"
 
 namespace lesh::syntax {
@@ -201,6 +202,20 @@ private:
 	uint32_t _indent = 0;
 	tl::vector<pending_here_doc> _here_docs;
 
+	bool _cut = false;
+
+	// Whether the stack ends here (#485): a function defined at the top may be
+	// printed from the bottom. The text then says so, once, as a comment.
+	[[nodiscard]] bool no_room() {
+		if (!stack_room::low()) [[likely]]
+			return false;
+		if (!_cut) {
+			_cut = true;
+			_out.append("# nested too deeply: no stack left\n");
+		}
+		return true;
+	}
+
 	[[nodiscard]] const node& at(node_index n) const noexcept { return _t[n]; }
 	[[nodiscard]] node_index child(const node& n, uint32_t i) const noexcept {
 		return _t.child_of(n, i);
@@ -346,9 +361,19 @@ private:
 			pipeline(n);
 			return;
 		}
-		and_or(child(self, 0));
-		_out.append(_t.token_at(self.aux).kind == token_kind::and_if ? " && " : " || ");
-		and_or(child(self, 1));
+		// Up the left spine in a loop, as run_and_or does: the list's length is
+		// no nesting, and no limit bounds it.
+		tl::vector<node_index> spine;
+		while (at(n).kind == node_kind::and_or) {
+			spine.push_back(n);
+			n = child(at(n), 0);
+		}
+		pipeline(n);
+		for (size_t i = spine.size(); i-- > 0;) {
+			const node& list = at(spine[i]);
+			_out.append(_t.token_at(list.aux).kind == token_kind::and_if ? " && " : " || ");
+			pipeline(child(list, 1));
+		}
 	}
 
 	void pipeline(node_index n) {
@@ -401,6 +426,8 @@ private:
 	}
 
 	void command(node_index n) {
+		if (no_room()) [[unlikely]]
+			return;
 		const node& self = at(n);
 		switch (self.kind) {
 			case node_kind::simple_command: simple(self); return;
@@ -809,6 +836,8 @@ private:
 	}
 
 	void cond(node_index n) {
+		if (no_room()) [[unlikely]]
+			return;
 		const node& self = at(n);
 		switch (self.kind) {
 			case node_kind::cond_unary: {

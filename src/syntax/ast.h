@@ -534,8 +534,9 @@ inline constexpr uint32_t kMaxSubParseDepth = 256;
 // nests a thousand deep, and a generated one that does gets a diagnostic
 // instead of a crash.
 //
-// The executor is cheaper per level than the parser on every shape: a tree that
-// parsed has never overflowed running, on either build, at any depth probed.
+// The number is for a parse that starts near the top of a stack. One that starts
+// deep in a script, from `eval` or `.`, also stops at the end of the stack
+// (#485): see tree::out_of_stack. Running the tree asks the same question.
 //
 // A counter compare per command, and nothing else: see depth_guard.
 inline constexpr uint32_t kMaxParseDepth = 1000;
@@ -1055,6 +1056,10 @@ public:
 	// highlighter paints none of them.
 	[[nodiscard]] bool too_deep() const noexcept { return _too_deep; }
 	void set_too_deep(bool v) noexcept { _too_deep = v; }
+	// And it stopped because the stack it ran on had no room for a level, not
+	// because the text nests too deeply (#485): the same text parses elsewhere.
+	[[nodiscard]] bool out_of_stack() const noexcept { return _out_of_stack; }
+	void set_out_of_stack(bool v) noexcept { _out_of_stack = v; }
 
 	// A token of this tree holds a process substitution (#400), noted as it is
 	// added: the one bit a command of a tree without any pays for them.
@@ -1150,6 +1155,7 @@ private:
 	mutable const tree* _outer = nullptr;
 	bool _incomplete = false;
 	bool _too_deep = false;
+	bool _out_of_stack = false;
 	bool _process_subs = false;
 	uint32_t _file = 0;
 };

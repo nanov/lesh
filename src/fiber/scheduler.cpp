@@ -4,6 +4,7 @@
 #include "minicoro.h"
 #include "substrate/assert.h"
 #include "substrate/log.h"
+#include "substrate/stack_room.h"
 #include "substrate/unwind_canary.h"
 
 #include <cstdio>
@@ -283,7 +284,11 @@ void scheduler::run_one_slice(fiber& f) {
 
 	// The slice counts its scope guards on the fiber's own count (#361).
 	std::uint32_t* const host_guards = unwind_canary::enter(&f._guards);
+	// And has the fiber's own end of the stack (#485).
+	const stack_extents room = extents_of(*f._co);
+	stack_room::enter(stack_room::floor_of(room.stack_base, room.stack_size));
 	const mco_result res = mco_resume(f._co);
+	stack_room::leave();
 
 #if LESH_FIBER_ASAN
 	// FIRST THING AFTER THE RESUME, before the watchdog's clock read and before

@@ -267,6 +267,8 @@ TEST_F(ExecutorTest, NegationInvertsTheSenseOfTheStatus) {
 	// Any non-zero status becomes exactly zero, not the value negated. A subshell
 	// is used to produce 7 because `exit 7` would unwind before `!` could apply.
 	EXPECT_EQ(run("! (exit 7)"), 0);
+	// Not of an exit: every shell leaves with 3.
+	EXPECT_EQ(run("! exit 3"), 3);
 }
 
 // `set -e` must EXIT the shell. Ending the enclosing list instead left the loop
