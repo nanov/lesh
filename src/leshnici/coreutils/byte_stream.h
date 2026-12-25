@@ -89,6 +89,11 @@ inline void answer_stray_sigpipe() noexcept {
 [[nodiscard]] inline ssize_t read_some(int fd, char* into, std::size_t size) noexcept {
 	const auto over = [] { return runtime::hung_up() || runtime::utility_ended(); };
 	for (;;) {
+		if (runtime::g_key_stop != 0) [[unlikely]] {
+			runtime::stop_reader();
+			if (over())
+				return 0;  // a job reads on (#484)
+		}
 		const ssize_t got = runtime::read_unless(fd, into, size, over);
 		const int error = errno;
 		answer_stray_sigpipe();
@@ -152,6 +157,11 @@ inline void answer_stray_sigpipe() noexcept {
 		const int fd = runtime::open_unless(path, kFlags, 0, &runtime::utility_ended);
 		if (fd >= 0 || errno != EINTR || runtime::utility_ended())
 			return fd;
+		if (runtime::g_key_stop != 0) {
+			runtime::stop_reader();  // a Ctrl-Z while a fifo had no writer (#484)
+			if (runtime::utility_ended())
+				return -1;
+		}
 	}
 }
 

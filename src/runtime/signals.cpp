@@ -49,13 +49,13 @@ volatile sig_atomic_t g_pending[kMaxSignal] = {};
 volatile sig_atomic_t g_any_pending = 0;
 volatile sig_atomic_t g_pipe_owned = 0;
 volatile sig_atomic_t g_pipe_caught = 0;
+volatile sig_atomic_t g_key_stop = 0;
 
 namespace {
 // #458. Which of the keyboard's signals arrived and are nobody's yet, by
 // signal; whether they are being held for a job about to start; and where to
 // send them once it has: its group, negative, as kill(2) names one.
 volatile sig_atomic_t g_key_interrupt = 0;
-volatile sig_atomic_t g_key_stop = 0;
 volatile sig_atomic_t g_relay_holds = 0;
 // #483: a Ctrl-Z typed ahead of the job was read, or may be on the terminal;
 // and the terminal is being asked, so a SIGTSTP is its answer.
@@ -107,6 +107,9 @@ constexpr uint64_t end_mask() noexcept {
 
 // The innermost interruptible_wait.
 interruptible_wait* volatile g_wait = nullptr;
+// #484: the offer nobody has taken yet, and the window of the reader that did.
+const stoppable_reader* g_offered = nullptr;
+utility_window* volatile g_stoppable = nullptr;
 }  // namespace
 
 volatile sig_atomic_t g_utility_ended = 0;
@@ -401,8 +404,11 @@ void relay_key(int signo, const siginfo_t* info, volatile sig_atomic_t& held) no
 	    ((signo == SIGTSTP && g_stop_asking != 0) || from_the_keyboard(info))) {
 		if (g_relay_to != 0)
 			(void)::kill(static_cast<pid_t>(g_relay_to), signo);
-		else
+		else {
 			held = 1;
+			if (signo == SIGTSTP && g_stoppable != nullptr)
+				cut_waits(/*ends_utility=*/false);  // a write goes on
+		}
 	}
 	errno = saved;
 }
@@ -1307,13 +1313,17 @@ utility_window::utility_window() noexcept
 			if (::sigaction(kEndSignals[i], &now, nullptr) == 0)
 				_changed |= 1U << i;
 		}
+		const stoppable_reader* const offered = std::exchange(g_offered, nullptr);
+		_reader = offered;
+		_outer_stoppable = g_stoppable;
+		g_stoppable = offered != nullptr ? this : nullptr;
 	}
 	g_utility_open = 1;
 }
 
 int utility_window::close() noexcept {
-	if (!_open)
-		return 0;
+	if (!_open) [[unlikely]]
+		return _in_job ? kInJob : 0;
 	_open = false;
 	// Closed before standard output is put back, or a signal in between would
 	// take it away for good.
@@ -1323,9 +1333,35 @@ int utility_window::close() noexcept {
 	for (unsigned i = 0; i < std::size(kEndSignals); ++i)
 		if ((_changed >> i & 1) != 0)
 			(void)::sigaction(kEndSignals[i], &_was[i], nullptr);
+	if (_stdout._window) [[unlikely]]
+		g_stoppable = _outer_stoppable;
 	_stdout.finish();
 	return ended;
 }
+
+void utility_window::leave(int status) const noexcept {
+	_reader->leave(_reader->self, status);
+	::_exit(status);
+}
+
+void offer_stop(const stoppable_reader* reader) noexcept { g_offered = reader; }
+
+void stop_reader() noexcept {
+	if (g_stoppable != nullptr)
+		g_stoppable->_reader->stop(g_stoppable->_reader->self);
+}
+
+void goes_on_as_a_job() noexcept {
+	// The handlers it would put back are the shell's; the job has the defaults.
+	utility_window* const window = std::exchange(g_stoppable, nullptr);
+	window->_open = false;
+	window->_in_job = true;
+	window->_stdout.finish();
+	g_utility_open = 0;
+	g_key_stop = 0;
+}
+
+void went_to_a_job() noexcept { g_utility_ended = SIGTSTP; }
 
 // --- keyboard_relay (#458) ----------------------------------------------------
 

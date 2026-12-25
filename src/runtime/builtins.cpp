@@ -7363,8 +7363,24 @@ uint32_t g_extension_depth = 0;
 		if (!g_noted && !utility_ended() && std::fflush(stdout) != 0 && errno == EPIPE)
 			note_broken_pipe("write error");
 		ended = window.close();
+		if (ended == utility_window::kInJob) [[unlikely]] {
+			// This process is the job (#484). Its SIGPIPE is at the default, so a
+			// reader gone is noted only where that is ignored.
+			if (g_noted) {
+				out.status = write_failure;
+				if (g_noted_words != nullptr)
+					report("%s: %s: %s", argv[0], g_noted_words, std::strerror(EPIPE));
+				discard_unwritten_output();
+			}
+			window.leave(out.status);
+		}
 	}
-	if (ended != 0 && !g_noted) [[unlikely]] {
+	if (ended == SIGTSTP) [[unlikely]] {
+		// All it had written went out before the fork; the rest is the job's.
+		g_noted = false;
+		discard_unwritten_output();
+		out = {128 + ended, control_flow::went_to_a_job};
+	} else if (ended != 0 && !g_noted) [[unlikely]] {
 		// A signal ended it (#470). What it had written and stdio still holds goes
 		// out if somebody can take it, as an external's would have gone.
 		pollfd room{.fd = STDOUT_FILENO, .events = POLLOUT, .revents = 0};
@@ -7422,6 +7438,15 @@ void note_broken_pipe(const char* words) noexcept {
 
 bool broken_pipe_noted() noexcept {
 	return g_noted;
+}
+
+bool nested_in_extension() noexcept {
+	return g_extension_depth > 1;
+}
+
+void reader_went_to_a_job() noexcept {
+	went_to_a_job();
+	note_broken_pipe(nullptr);
 }
 
 bool zsh_refuses_count(const shell_state& state, std::string_view who, char* const* operands,

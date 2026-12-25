@@ -43,6 +43,9 @@ enum class control_flow {
 	// way `break` and `return` do, so every construct that already lets those out
 	// lets this out, and none of them had to learn a second mechanism.
 	interrupted,
+	// A READER THAT A CTRL-Z MADE A JOB (#484): the shell enters it as one it was
+	// waiting for. Only from a call the executor offered that to.
+	went_to_a_job,
 };
 
 // WHICH INPUT A COMMAND LOOP IS READING (#74).
@@ -1313,6 +1316,11 @@ void note_broken_pipe(const char* words) noexcept;
 // Whether this invocation has already noted it: a utility that walks several
 // operands asks before the next one, because the external would be dead.
 [[nodiscard]] bool broken_pipe_noted() noexcept;
+// went_to_a_job, and no operand after this one is opened (#484).
+void reader_went_to_a_job() noexcept;
+// Whether an extension builtin is running, and called this one: Lua's
+// `lesh.cmd`, or a function a module registered.
+[[nodiscard]] bool nested_in_extension() noexcept;
 
 // The two registry questions that have to be asked of a SHELL rather than of
 // the tables.
