@@ -1643,7 +1643,7 @@ namespace {
 
 // Calls `each(row)` for every row of `listing` whose name `match` takes.
 template <typename Each>
-void for_each_match(const directory_listing& listing, const name_matcher& match, Each&& each) {
+void walk_matches(const directory_listing& listing, const name_matcher& match, Each&& each) {
 	const directory_listing::row* first = nullptr;
 	const directory_listing::row* last = nullptr;
 	const auto walk = [&] {
@@ -1675,6 +1675,20 @@ void for_each_match(const directory_listing& listing, const name_matcher& match,
 	for (std::size_t at = 0; at < typed.size(); ++at)
 		lowered[at] = fold(typed[at]);
 	listing.with_folded_prefix(std::string_view{lowered, typed.size()}, each);
+}
+
+// The same for who asks for the kind of each. Counting them first is nothing next
+// to one kind asked for alone.
+template <typename Each>
+void for_each_match(const directory_listing& listing, const name_matcher& match, Each&& each) {
+	if (listing.wants_count()) {
+		std::size_t files = 0;
+		walk_matches(listing, match, [&](const directory_listing::row& one) {
+			files += directory_listing::is_file(one) ? 1 : 0;
+		});
+		listing.expect(files);
+	}
+	walk_matches(listing, match, each);
 }
 
 } // namespace
@@ -1709,9 +1723,11 @@ void shell_completer::gather_cached_paths(std::string_view where, const gather_p
 		return;
 	const std::string_view typed = pass.match.typed;
 	const bool wants_hidden = !typed.empty() && typed.front() == '.';
-	for_each_match(*listing, pass.match, [&](const directory_listing::row& one) {
+	const auto offer = [&](const directory_listing::row& one) {
 		const std::string_view name = listing->name(one);
 		if (!wants_hidden && name.front() == '.')
+			return;
+		if (dirs_only && directory_listing::is_file(one))
 			return;
 		const std::uint8_t kind = listing->kind_of(one);
 		if (dirs_only && (kind & entry_directory) == 0)
@@ -1721,7 +1737,11 @@ void shell_completer::gather_cached_paths(std::string_view where, const gather_p
 			: (kind & entry_executable) != 0                        ? leshper::pager_kind::executable
 			                                                        : leshper::pager_kind::file;
 		add_candidate(name, as, out, pass.braceccl, pass.groups ? path_group(as) : std::uint8_t{0});
-	});
+	};
+	if (dirs_only)
+		walk_matches(*listing, pass.match, offer);
+	else
+		for_each_match(*listing, pass.match, offer);
 }
 
 } // namespace lesh::ui

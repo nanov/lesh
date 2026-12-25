@@ -22,6 +22,7 @@
 #include <gtest/gtest.h>
 
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <string>
 #include <string_view>
@@ -599,4 +600,52 @@ TEST_F(UiDirectoryCache, ACommandIsAnsweredWithoutAskingADeadMount) {
 		EXPECT_EQ(at_once("tool"), "external");
 		EXPECT_EQ(at_once("nothing"), "not known");
 	}
+}
+
+// Many kinds asked for come from one read of the directory (#334) and not from
+// `access` for each, and must be what `access` says.
+TEST_F(UiDirectoryCache, TheKindsOfAWholeDirectoryAreWhatAccessAnswers) {
+	const std::string where = dir("many");
+	constexpr mode_t modes[] = {0755, 0644, 0100, 0011, 0600, 0, 0750};
+	for (int i = 0; i < 300; ++i)
+		make_file(where + "/f" + std::to_string(i), modes[i % 7]);
+	make_plain(where + "/caf\xc3\xa9 \xf0\x9f\x90\x9a");
+	std::filesystem::create_directory(where + "/d");
+	std::filesystem::create_symlink("f0", where + "/link");
+	std::filesystem::create_symlink("d", where + "/link-dir");
+	std::filesystem::create_symlink("nowhere", where + "/link-dead");
+#ifdef __APPLE__
+	const std::string acl = "/bin/chmod +a 'everyone allow execute' '" + where + "/f1' && "
+	                        "/bin/chmod +a 'everyone deny execute' '" + where + "/f0'";
+	ASSERT_EQ(std::system(acl.c_str()), 0);
+#endif
+	const auto check = [&](const char* when) {
+		const directory_listing* const listing = cache.listing(where);
+		ASSERT_NE(listing, nullptr);
+		EXPECT_EQ(listing->size(), 305u);
+		listing->expect(listing->size());
+		for (const directory_listing::row* one = listing->begin(); one != listing->end(); ++one) {
+			const std::string full = where + "/" + std::string{listing->name(*one)};
+			struct ::stat info {};
+			std::uint8_t want = 0;
+			if (std::filesystem::is_symlink(full))
+				want |= lesh::ui::entry_symlink;
+			if (::stat(full.c_str(), &info) == 0) {
+				if (S_ISDIR(info.st_mode))
+					want |= lesh::ui::entry_directory;
+				else if (::access(full.c_str(), X_OK) == 0)
+					want |= lesh::ui::entry_executable;
+			}
+			EXPECT_EQ(listing->kind_of(*one), want) << when << " " << full;
+		}
+	};
+	check("first");
+	ASSERT_EQ(::chmod((where + "/f1").c_str(), 0755), 0);
+	ASSERT_EQ(::chmod((where + "/f7").c_str(), 0644), 0);
+	cache.command_boundary();
+	check("after a command");
+	cache.allow_watch(false);
+	check("not kept");
+	ASSERT_EQ(::chmod((where + "/f7").c_str(), 0755), 0);
+	check("not kept, changed");
 }

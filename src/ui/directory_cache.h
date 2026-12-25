@@ -141,6 +141,12 @@ public:
 	// The entry's `entry_kind` bits, `stat`ing it at most once per epoch. A link
 	// that `slow_paths` does not let through is a link and nothing more.
 	[[nodiscard]] std::uint8_t kind_of(const row& one) const noexcept;
+	// WHO IS ABOUT TO ASK FOR MANY KINDS says for how many files first (#334): from
+	// a quarter of the rows on, one read that answers for all costs less than asking for each.
+	[[nodiscard]] bool wants_count() const noexcept;
+	void expect(std::size_t files) const noexcept;
+	// A regular file, from the listing alone: for who asks about directories only.
+	[[nodiscard]] static bool is_file(const row& one) noexcept;
 
 private:
 	friend class directory_cache;
@@ -159,6 +165,9 @@ private:
 	tl::vector<std::uint32_t> _folded;
 	void folded_range(std::string_view lowered, const std::uint32_t*& first,
 	                  const std::uint32_t*& last) const noexcept;
+	void learn_kinds() const noexcept;
+	[[nodiscard]] std::uint32_t epoch() const noexcept;
+	mutable std::uint32_t _learned = 0;  // the epoch `learn_kinds` ran in
 	const std::uint32_t* _epoch = nullptr;
 	slow_paths* const* _slow = nullptr;  // the cache's
 	bool _loaded = false;
