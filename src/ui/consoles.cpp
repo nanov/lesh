@@ -1,4 +1,5 @@
 #include "ui/consoles.h"
+#include "ui/shell_side.h"
 #include "runtime/url_quote.h"
 
 #include "leshper/abi.h"
@@ -379,7 +380,7 @@ bool leshper_binding_console::widget_action(std::string_view name,
 	tl::small_string action;
 	fresh_action("widget_", name, action);
 	user_widget& added = *_widgets.emplace_back(
-		tl::make_unique<user_widget>(user_widget{tl::small_string{name}, {}, action}));
+		tl::make_unique<user_widget>(user_widget{tl::small_string{name}, {}, action, {}, this}));
 	if (lesh_action_register(&context().actions(), added.action.c_str(),
 	                         &leshper_binding_console::run_widget, &added)
 	    != LESH_OK) {
@@ -446,16 +447,49 @@ bool leshper_binding_console::define_widget(std::string_view name, std::string_v
 	if (_shell != nullptr && (name == "self-insert" || name == "bracketed-paste"))
 		take_magic(name, function);
 	for (const auto& one : _widgets)
-		if (one->name == name)
+		if (one->name == name) {
 			one->function.assign(function);
+			one->alias.clear();
+		}
+	for (std::size_t i = 0; i < std::size(kLineHooks); ++i)
+		if (name == kLineHooks[i])
+			_hooks = static_cast<std::uint8_t>(function.empty() ? _hooks & ~(1u << i)
+			                                                    : _hooks | 1u << i);
 	return true;
 }
 
 bool leshper_binding_console::widget_defined(std::string_view name) const {
 	for (const auto& one : _widgets)
 		if (one->name == name)
-			return !one->function.empty();
+			return !one->function.empty() || !one->alias.empty();
 	return false;
+}
+
+bool leshper_binding_console::widget_function(std::string_view name,
+                                              tl::small_string& function_out) const {
+	for (const auto& one : _widgets)
+		if (one->name == name && (!one->function.empty() || !one->alias.empty())) {
+			function_out = one->function;
+			return true;
+		}
+	return false;
+}
+
+bool leshper_binding_console::alias_widget(std::string_view name, std::string_view action) {
+	tl::small_string own;
+	if (!define_widget(name, {}) || !widget_action(name, own))
+		return false;
+	for (const auto& one : _widgets)
+		if (one->name == name)
+			one->alias.assign(action);
+	return true;
+}
+
+std::string_view leshper_binding_console::widget_alias(std::string_view name) const {
+	for (const auto& one : _widgets)
+		if (one->name == name)
+			return one->alias;
+	return {};
 }
 
 void leshper_binding_console::widgets(
@@ -504,14 +538,31 @@ runtime::binding_console::maker leshper_binding_console::made_by(
 	return maker::none;
 }
 
-std::int32_t leshper_binding_console::run_widget(lesh_editor* editor, const lesh_invocation*,
+std::int32_t leshper_binding_console::run_widget(lesh_editor* editor, const lesh_invocation* how,
                                                  void* record) {
 	// `bind -x`'s door: the function runs after the commit, with the terminal,
 	// and what it leaves in `$BUFFER` and friends lands as one edit. A widget
 	// nothing defined yet is a key that does nothing - zsh's beeps.
 	const auto& widget = *static_cast<const user_widget*>(record);
+	if (!widget.alias.empty())
+		return lesh_action_invoke(editor, widget.alias.c_str(), how);
 	if (widget.function.empty())
 		return LESH_OK;
+	if (buffer_console* const line = widget.console->_line; line != nullptr) {
+		runtime::editor_console::widget_call& call = line->call;
+		call.widget = widget.name;
+		call.function = widget.function;
+		call.has_argument = false;
+		call.keys.clear();
+		const std::string_view keys = widget.console->context().actions().running_keys;
+		std::size_t at = 0;
+		for (leshper::key_event key; leshper::decode_key(keys, at, key);)
+			(void)leshper::append_legacy_bytes(key, call.keys);
+		call.numeric.reset();
+		if (how != nullptr && how->has_numeric_argument && how->numeric_argument >= 0)
+			call.numeric = static_cast<std::uint32_t>(how->numeric_argument);
+		return lesh_run_shell_function(editor, kWidgetCall.data());
+	}
 	return lesh_run_shell_function(editor, widget.function.c_str());
 }
 
@@ -573,6 +624,25 @@ bool buffer_console::end(tl::small_string& text_out, std::size_t& cursor_out) {
 	text_out.assign(_text);
 	cursor_out = _cursor;
 	return true;
+}
+
+bool buffer_console::take_writes(tl::small_string& text_out, std::size_t& cursor_out) {
+	const bool wrote = end(text_out, cursor_out);
+	_editing = true;
+	return wrote;
+}
+
+void buffer_console::refresh(std::string_view text, std::size_t cursor) {
+	_text.assign(text);
+	set_cursor_bytes(cursor);
+}
+
+std::size_t buffer_console::characters(std::string_view text, std::size_t bytes) noexcept {
+	return characters_in(text, std::min(bytes, text.size()));
+}
+
+std::size_t buffer_console::bytes_of(std::string_view text, std::size_t characters) noexcept {
+	return byte_of_character(text, characters);
 }
 
 runtime::editor_console::outcome buffer_console::queue_action(std::string_view action) {

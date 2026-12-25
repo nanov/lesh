@@ -218,6 +218,10 @@ struct layout_input {
 	// unconditionally.
 	const pager_state* pager = nullptr;
 
+	// TEXT BELOW THE LINE, `zle -M`'s (#488), where the pager goes and only when
+	// neither it nor the picker is there. Empty - the default - is none.
+	std::string_view message;
+
 	// Its two pens, beside the other two and for the same reason: theming is
 	// configuration (#101) and no ticket has decided it.
 	pager_pens pager_pen{};

@@ -550,13 +550,17 @@ TEST_F(UiEditorVariables, TheLastWriteWinsAndOnlyTheResultLeaves) {
 	EXPECT_EQ(cursor, 0u);
 }
 
-TEST_F(UiEditorVariables, NotACursorIsRefusedInTheShellsVoice) {
-	console.begin("abc", 1);
-	int status = 0;
-	const std::string err = run_for_stderr("CURSOR=abc", status);
-	EXPECT_NE(status, 0);
-	EXPECT_NE(err.find("CURSOR: not a number"), std::string::npos) << err;
-	EXPECT_EQ(value_of("CURSOR"), "1");
+// CURSOR is an integer in zsh: what is written is arithmetic (#488).
+TEST_F(UiEditorVariables, WhatIsWrittenToCursorIsArithmetic) {
+	console.begin("abcdef", 1);
+	EXPECT_EQ(run("CURSOR=1+2"), 0);
+	EXPECT_EQ(value_of("CURSOR"), "3");
+	EXPECT_EQ(run("CURSOR+=1"), 0);
+	EXPECT_EQ(value_of("CURSOR"), "4");
+	EXPECT_EQ(run("CURSOR=99"), 0);
+	EXPECT_EQ(value_of("CURSOR"), "6");
+	EXPECT_EQ(run("BUFFER[-1]="), 0);
+	EXPECT_EQ(value_of("BUFFER"), "abcde");
 }
 
 TEST_F(UiEditorVariables, OutsideABoundFunctionTheyAreUnsetAndWritesAreRefused) {

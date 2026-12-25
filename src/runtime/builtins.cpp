@@ -4199,8 +4199,10 @@ void guard_the_echo() noexcept {
 
 // zsh's `-kN`: the count is attached digits the option table cannot read, so
 // it is taken off the word first. 0 when no option word holds a `k`. `timeout`:
-// some word may hold a `-t`.
-size_t strip_character_count(char** argv, tl::small_string& kept, char*& word, bool& timeout) {
+// some word may hold a `-t`. `apart`: the count is this word, the one after a
+// `-k` that ends its own (`-k 3`), as zsh has it.
+size_t strip_character_count(char** argv, tl::small_string& kept, char*& word, bool& timeout,
+                             size_t& apart) {
 	for (size_t i = 1; argv[i] != nullptr && argv[i][0] == '-' && argv[i][1] != '\0'; ++i) {
 		const std::string_view w = argv[i];
 		if (w == "--")
@@ -4220,8 +4222,17 @@ size_t strip_character_count(char** argv, tl::small_string& kept, char*& word, b
 		const digit_run run =
 			scan_digits(digits.substr(0, std::min(digits.find_first_not_of("0123456789"), digits.size())),
 			            10, 1u << 20);
-		if (run.consumed == 0)
+		if (run.consumed == 0) {
+			if (digits.empty() && argv[i + 1] != nullptr) {
+				const std::string_view next = argv[i + 1];
+				const digit_run count = scan_digits(next, 10, 1u << 20);
+				if (count.consumed != 0 && count.consumed == next.size()) {
+					apart = i + 1;
+					return static_cast<size_t>(count.value);
+				}
+			}
 			return 1;
+		}
 		const size_t end = k + 1 + run.consumed;
 		const size_t count = static_cast<size_t>(run.value);
 		kept.assign(w.substr(0, k + 1));
@@ -4576,11 +4587,17 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 	tl::small_string stripped;
 	char* stripped_word = nullptr;
 	bool timeout_word = false;
+	size_t apart = 0;
 	const size_t character_count =
-		strip_character_count(argv, stripped, stripped_word, timeout_word);
+		strip_character_count(argv, stripped, stripped_word, timeout_word, apart);
 	const bool like_zsh = state.like_zsh();
 	char* const timeout_letter = like_zsh && timeout_word ? bare_read_timeout(argv) : nullptr;
-	const auto parsed = args::parse(kRead, argv);
+	// `-k 3`: the count stands before the options while they are parsed.
+	if (apart != 0) [[unlikely]]
+		std::rotate(argv + 1, argv + apart, argv + apart + 1);
+	const auto parsed = args::parse(kRead, apart != 0 ? argv + 1 : argv);
+	if (apart != 0) [[unlikely]]
+		std::rotate(argv + 1, argv + 2, argv + apart + 1);
 	if (timeout_letter != nullptr) [[unlikely]]
 		*timeout_letter = 't';
 	if (stripped_word != nullptr) [[unlikely]] {
@@ -4631,8 +4648,24 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 		}
 	}
 	const held_flow held{{}, state};
+	// `-q` and `-k` get a character as it is typed. In a widget the line stays on
+	// the screen while they wait, and the key is not echoed over it.
+	const bool by_character = parsed.opts.query || parsed.opts.characters;
+	bool unseen = parsed.opts.silent;
+	tl::string got;
+	size_t read = 0;
+	const size_t want = parsed.opts.query || character_count == 0 ? 1 : character_count;
+	if (by_character && parsed.opts.fd.empty()) [[unlikely]]
+		if (editor_console* const editor = state.editor(); editor != nullptr && editor->editing()) {
+			while (read < want && editor->next_typed(got))
+				++read;
+			if (read < want)
+				editor->redisplay();
+			unseen = true;
+		}
+	const echo_off quiet{fd, unseen, by_character};
 	// `-t SECONDS`: nothing arriving in time fails with nothing assigned.
-	if (!parsed.opts.timeout.empty()) [[unlikely]] {
+	if (!parsed.opts.timeout.empty() && read == 0) [[unlikely]] {
 		char* end = nullptr;
 		const tl::small_string text{parsed.opts.timeout};
 		const double seconds = std::strtod(text.c_str(), &end);
@@ -4664,17 +4697,13 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 		report_zsh("read", "only one array argument allowed");
 		return {1};
 	}
-	const echo_off quiet{fd, parsed.opts.silent};
 
 	// zsh's `-e` and `-E`.
 	const bool echo_line = parsed.opts.echo || parsed.opts.echo_only;
 	const bool assign_none = parsed.opts.echo_only;
 
 	// zsh's `-q` and `-kN`: characters, not a line, and no splitting.
-	if (parsed.opts.query || parsed.opts.characters) [[unlikely]] {
-		const size_t want = parsed.opts.query || character_count == 0 ? 1 : character_count;
-		tl::string got;
-		size_t read = 0;
+	if (by_character) [[unlikely]] {
 		for (; read < want; ++read) {
 			const size_t before = got.size();
 			const byte_read ended = read_one_character(state, fd, got);
@@ -6643,7 +6672,7 @@ constexpr entry kBuiltins[] = {
 	{"strftime", builtin_strftime}, {"zstat", builtin_zstat}, {"stat", builtin_zstat},
 	{"syserror", builtin_syserror}, {"sysread", builtin_sysread}, {"syswrite", builtin_syswrite},
 	{"sysopen", builtin_sysopen}, {"sysseek", builtin_sysseek}, {"zsystem", builtin_zsystem},
-	{"echoti", builtin_echoti}, {"echotc", builtin_echotc},
+	{"echoti", builtin_echoti}, {"echotc", builtin_echotc}, {"vared", builtin_vared},
 	{"compctl", builtin_compctl}, {"zselect", builtin_zselect}, {"private", builtin_typeset},
 	{"type", utility::type},
 	{"ulimit", utility::ulimit}, {"umask", utility::umask},
@@ -7117,6 +7146,25 @@ prompt_console::~prompt_console() = default;
 // And the editor's (#186): the third console, with the one question about names
 // that has to be answered before anything reaches it.
 editor_console::~editor_console() = default;
+
+editor_console::widget_facts editor_console::facts() { return {}; }
+void editor_console::set_region(std::size_t, bool) {}
+void editor_console::set_cut(std::string_view) {}
+editor_console::outcome editor_console::run_action(std::string_view action,
+                                                   std::optional<std::uint32_t>) {
+	return queue_action(action);
+}
+bool editor_console::use_keymap(std::string_view) { return false; }
+void editor_console::type(std::string_view) {}
+void editor_console::show_message(std::string_view) {}
+void editor_console::redisplay(std::string_view) {}
+bool editor_console::next_typed(tl::string&) { return false; }
+void editor_console::reset_prompt() {}
+void editor_console::make_room() {}
+editor_console::edited editor_console::edit_value(tl::small_string&, std::string_view,
+                                                  std::string_view, std::string_view, bool) {
+	return edited::unavailable;
+}
 history_console::~history_console() = default;
 void history_console::for_each_event_newest_first(
 	lesh::tl::function_ref<bool(std::string_view)>) const {}

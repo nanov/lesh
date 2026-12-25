@@ -914,6 +914,20 @@ public:
 	// while `run_bound_function` is running one.
 	[[nodiscard]] buffer_console& editor_console() noexcept { return _editor_console; }
 
+	// --- The widgets zsh's editor runs by itself (#488, line_hooks.cpp) -------
+
+	// Where `zle -N` keeps the widgets. Null, the default, is no hooks.
+	void attach_widgets(const leshper_binding_console* widgets) noexcept {
+		_widgets = widgets;
+		_line_hooks = widgets != nullptr ? &widgets->line_hooks() : &no_line_hooks;
+	}
+	// The running call is a hook's, not a pressed key's.
+	[[nodiscard]] bool in_line_hook() const noexcept { return _in_hook; }
+	// `zle reset-prompt` made the prompt during the call that just ended.
+	[[nodiscard]] bool prompt_was_reset() const noexcept { return _prompt_reset; }
+	// `vared` is reading: Enter ends it whatever the text looks like.
+	[[nodiscard]] bool editing_value() const noexcept { return _editing_value; }
+
 	// #92's port, from the loop's side: call `shell_side::port_call` and answer
 	// what it said. The action sees a synchronous call because it IS one; the
 	// terminal keeps the EDITOR's modes throughout (fish #7770 - an action's shell
@@ -1830,8 +1844,111 @@ private:
 	tl::small_string _hostname;
 	tl::small_string _aid;
 	// `bind -x` (#186): the console and what a function left in it.
-	buffer_console _editor_console;
+	class line_console final : public buffer_console {
+	public:
+		explicit line_console(event_loop& loop) noexcept : _loop(loop) {}
+		[[nodiscard]] widget_facts facts() override;
+		void set_region(std::size_t mark, bool active) override;
+		void set_cut(std::string_view cut) override;
+		outcome run_action(std::string_view action,
+		                   std::optional<std::uint32_t> numeric) override;
+		bool use_keymap(std::string_view zsh_name) override;
+		void type(std::string_view bytes) override;
+		bool next_typed(tl::string& out) override;
+		void show_message(std::string_view text) override;
+		void redisplay(std::string_view text) override;
+		void reset_prompt() override;
+		void make_room() override;
+		edited edit_value(tl::small_string& text, std::string_view prompt,
+		                  std::string_view right_prompt, std::string_view keymap,
+		                  bool eof_ends) override;
+		[[nodiscard]] tl::small_string& typed() noexcept { return _typed; }
+
+	private:
+		// The function's writes so far, made the editor's.
+		void commit();
+
+		event_loop& _loop;
+		tl::small_string _written;
+		tl::small_string _typed;  // `zle -U`'s
+	};
+	line_console _editor_console{*this};
 	tl::small_string _function_text;
+	leshper::effects _function_effects;  // what its `zle WIDGET`s asked of the loop
+
+	// THE HOOKS (#488). `_line_hooks` is read where one would run, and is a byte
+	// of zeros in a loop that has none.
+	static constexpr std::uint8_t no_line_hooks = 0;
+	const std::uint8_t* _line_hooks = &no_line_hooks;
+	const leshper_binding_console* _widgets = nullptr;
+	bool _init_hook_owed = false;    // a new line whose first frame is there
+	bool _redraw_hook_owed = false;  // a key since the last one; set only with a hook
+	bool _in_hook = false;
+	bool _hook_interrupted = false;
+	bool _prompt_reset = false;
+	std::size_t _keys_behind = 0;
+	tl::small_string _hook_keys;  // the last key's bytes, while a hook is defined
+	leshper::generation _last_widget_gen;
+	leshper::position _last_widget_cursor;
+	tl::small_string _message;  // `zle -M`'s, below the line until it ends
+	bool _message_passes = false;  // `zle -R`'s: until the next one
+
+	static constexpr fiber_group kQuietGroups[] = {fiber_group::emitters, fiber_group::idle,
+	                                               fiber_group::save_under};
+	struct line_mark {
+		leshper::generation gen;
+		leshper::position cursor;
+		leshper::position anchor;
+		bool region = false;
+		std::size_t entry = 0;
+	};
+	struct function_answer {
+		bool written = false;
+		std::size_t cursor = 0;
+		std::uint32_t moved = 0;  // LESH_EVENT_ bits of what already happened
+		tl::vector<tl::small_string> then;
+	};
+	[[nodiscard]] line_mark mark_of_line() const noexcept;
+	[[nodiscard]] bool has_line_hook(line_hook which) const noexcept {
+		return (*_line_hooks & hook_bit(which)) != 0;
+	}
+	[[nodiscard]] std::string_view zsh_keymap() const noexcept;
+	void open_line_console();
+	[[nodiscard]] function_answer close_line_console(const line_mark& before);
+	void keep_effects(leshper::effects&& made);
+	void take_typed_by_function(tl::vector<leshper::event>& into);
+	void note_last_widget() noexcept;
+	// Runs the hook if it is defined and applies what it left. True when it ran.
+	bool run_line_hook(line_hook which, std::string_view argument, bool with_argument);
+	void run_hooks_after(const leshper::event& incoming, std::string_view keymap_before,
+	                     std::size_t entry_before);
+	void run_redraw_hook();
+	// False when the line does not run after all.
+	bool run_finish_hooks();
+	void owe_init_hook();
+	// Every reactor in the middle of an answer gives it up; those that still owe
+	// one are asked again.
+	void supersede_reactors() noexcept;
+	void ask_reactors_again();
+	void write_cursor_shape();
+	void append_cursor_shape(tl::small_string& out);
+
+	// `vared` (#488), read as `pick` reads.
+	runtime::editor_console::edited edit_value(tl::small_string& text, std::string_view prompt,
+	                                           std::string_view right_prompt,
+	                                           std::string_view keymap, bool eof_ends);
+	enum class value_end : std::uint8_t { open, accepted, ended };
+	value_end _value_end = value_end::open;
+	bool _value_eof_ends = false;
+	bool _editing_value = false;
+	bool _nested_was_raw = false;
+	[[nodiscard]] bool may_read_nested() const noexcept;
+	void open_nested_read();
+	void turn_nested();
+	void close_nested_read();
+	[[nodiscard]] bool nested_read_over() const noexcept {
+		return _editing_value ? _value_end != value_end::open : !_state.picker.active;
+	}
 	leshper::effects _carried;         // what the registry queued, taken per turn
 
 	// THE REACTOR TABLE, FLATTENED. `registry::reactors` is a red-black tree keyed

@@ -484,6 +484,36 @@ widget_answer widget(std::string_view name, family in) noexcept {
 	return {widget_answer::kind::unknown, {}};
 }
 
+std::string_view listed_widget(std::string_view action, family in) noexcept {
+	if (const std::string_view widget = widget_for(action, in); !widget.empty())
+		return widget;
+	// Actions of lesh's own that do in their keymap what zsh's widget does there.
+	static constexpr widget_row kListed[] = {
+		{"select-in-word", "vi_object_inner_word"},
+		{"select-in-blank-word", "vi_object_inner_blank_word"},
+		{"select-a-word", "vi_object_a_word"},
+		{"select-a-blank-word", "vi_object_a_blank_word"},
+		{"down-line", "vi_line_down"},
+		{"up-line", "vi_line_up"},
+		{"vi-forward-word", "vi_word_next"},
+		{"vi-forward-word-end", "vi_word_end"},
+		{"vi-forward-blank-word", "vi_blank_word_next"},
+		{"vi-forward-blank-word-end", "vi_blank_word_end"},
+		{"vi-cmd-mode", "vi_normal_reset"},
+		{"deactivate-region", "vi_visual_exit"},
+		{"exchange-point-and-mark", "vi_visual_swap_ends"},
+		{"vi-delete", "vi_visual_delete"},
+		{"vi-change", "vi_visual_change"},
+		{"vi-yank", "vi_visual_yank"},
+		{"up-line-or-search", "up_line_or_search"},
+		{"down-line-or-search", "down_line_or_search"},
+	};
+	for (const widget_row& row : kListed)
+		if (row.action == action)
+			return row.widget;
+	return {};
+}
+
 std::string_view widget_for(std::string_view action, family in) noexcept {
 	const table_view table = table_of(in);
 	for (std::size_t i = 0; i < table.size; ++i)

@@ -285,6 +285,34 @@ void run_binding(state& current, std::string_view name, std::string_view candida
 		record.abandon();
 }
 
+// How much of `keys` runs once nothing longer can come: the longest start of it
+// that is bound, `most` at most. 0 when none is.
+std::size_t longest_start(editing_context& context, const state& current,
+                          std::string_view keys, std::size_t most, resolution& what) {
+	for (std::size_t used = most; used >= encoded_key_size; used -= encoded_key_size) {
+		what = resolve_expired_keys(context.keymaps(), current.keymaps, keys.substr(0, used));
+		if (what.what == resolution::kind::dispatch)
+			return used;
+	}
+	return 0;
+}
+
+// Runs it, and has the keys after it typed again, as zle does. False when no
+// start of them is bound: a prefix the user abandoned, and it is DROPPED -
+// typing the `x` out of an unfinished `<C-x>x` is the wrong recovery.
+bool run_longest_start(state& current, std::string_view keys, std::size_t most, effects& out) {
+	editing_context& context = context_of(current);
+	resolution what;
+	const std::size_t used = longest_start(context, current, keys, most, what);
+	if (used == 0)
+		return false;
+	if (used != keys.size())
+		out.push_back(type_again{tl::small_string{keys.substr(used)}});
+	context.actions().running_keys = keys.substr(0, used);
+	run_binding(current, what.action, keys.substr(0, used), out);
+	return true;
+}
+
 void handle_key(state& current, const key_event& key,
                 std::optional<std::chrono::steady_clock::time_point> now, effects& out) {
 	editing_context& context = context_of(current);
@@ -314,21 +342,32 @@ void handle_key(state& current, const key_event& key,
 		// The deadline is the LOOP's instant plus the configured timeout, never a
 		// clock read here (F-5). A caller with no instant to give leaves the hold
 		// unarmed, and the next key resolves it.
-		// Only what is bound by itself waits for a time: Esc, where `<Esc><Left>`
-		// is bound too. A bare prefix, `<C-x>`, waits for its key, as in zsh.
+		// Only what is bound by itself, or begins with what is, waits for a time:
+		// Esc, where `<Esc><Left>` is bound too. A bare prefix, `<C-x>`, waits for
+		// its key, as in zsh.
+		resolution alone;
 		current.keymaps.hold_deadline =
 			now.has_value()
-					&& resolve_expired_keys(context.keymaps(), current.keymaps,
-			                                current.keymaps.pending).what
-			               == resolution::kind::dispatch
+					&& longest_start(context, current, current.keymaps.pending,
+			                         current.keymaps.pending.size(), alone) != 0
 				? std::optional{*now + context.key_timeout}
 				: std::nullopt;
 		return;
 	}
 
+	// NOTHING IS BOUND TO THE WHOLE, BUT WHAT WAS HELD MAY BE (#488).
+	if (what.what == resolution::kind::unbound && current.keymaps.holding()) {
+		const std::size_t held = current.keymaps.pending.size();
+		current.keymaps.clear_hold();
+		run_longest_start(current, candidate, held, out);
+		return;
+	}
+
 	current.keymaps.clear_hold();
-	if (what.what == resolution::kind::dispatch)
+	if (what.what == resolution::kind::dispatch) {
+		context.actions().running_keys = candidate;
 		run_binding(current, what.action, candidate, out);
+	}
 }
 
 void drain_pending(state& current, effects& out) {
@@ -460,21 +499,14 @@ effects keymap_expire(state& current, std::chrono::steady_clock::time_point now)
 	if (current.keymaps.hold_deadline.has_value() && now < *current.keymaps.hold_deadline)
 		return out;
 
-	editing_context& context = context_of(current);
 	tl::small_string held;
 	held.swap(current.keymaps.pending);
 	current.keymaps.hold_deadline.reset();
-
 	// The longest exact match is the held sequence's own, if it has one: nothing
 	// longer can arrive now. A lone printable that was held only because
 	// something longer was bound falls to the floor and types itself, which is
 	// what makes `bind gg ...` survivable for anyone who wanted a single `g`.
-	// Anything else is a prefix the user abandoned, and it is DROPPED rather than
-	// replayed - typing the `x` out of an unfinished `<C-x>x` is the wrong
-	// recovery from a mistake.
-	const resolution what = resolve_expired_keys(context.keymaps(), current.keymaps, held);
-	if (what.what == resolution::kind::dispatch)
-		run_binding(current, what.action, held, out);
+	(void)run_longest_start(current, held, held.size(), out);
 	return out;
 }
 

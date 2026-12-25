@@ -8886,6 +8886,176 @@ TEST(UiPtyExecution, ZleDashFRunsItsHandlerWhileALineIsTypedInBothModes) {
 	}
 }
 
+// #488. What the hooks of the line write into $HOME/log, once `last` is in it.
+std::string log_until(const scratch_home& home, std::string_view last) {
+	std::string text;
+	for (int tries = 0; tries < 1000; ++tries) {
+		std::ifstream from{home.path() + "/log"};
+		text.assign(std::istreambuf_iterator<char>{from}, {});
+		if (text.find(last) != std::string::npos)
+			break;
+		::usleep(10'000);
+	}
+	return text;
+}
+
+// `parts` one after the other in `text`.
+::testing::AssertionResult in_order(const std::string& text, std::initializer_list<const char*> parts) {
+	std::size_t at = 0;
+	for (const char* part : parts) {
+		const std::size_t found = text.find(part, at);
+		if (found == std::string::npos)
+			return ::testing::AssertionFailure() << "`" << part << "` is not next in:\n" << text;
+		at = found + 1;
+	}
+	return ::testing::AssertionSuccess();
+}
+
+const std::string kLogTo = "lg() { print -r -- \"$*\" >>$HOME/log; }\n";
+
+TEST(UiPtyExecution, TheHooksOfTheLineRunInZshsOrderInBothModes) {
+	const std::string rc = std::string{kRc} + kLogTo +
+	                       "precmd() { lg precmd; }; preexec() { lg \"preexec $1\"; }\n"
+	                       "zle-line-init() { lg \"init <$BUFFER> $KEYMAP n=$#\"; }; zle -N zle-line-init\n"
+	                       "zle-line-pre-redraw() { lg \"redraw <$BUFFER>\"; return 1; }; zle -N zle-line-pre-redraw\n"
+	                       "zle-line-finish() { lg \"finish <$BUFFER>\"; }; zle -N zle-line-finish\n"
+	                       "zle-keymap-select() { lg \"select $1-$KEYMAP\"; }; zle -N zle-keymap-select\n"
+	                       "zle-history-line-set() { lg \"history <$BUFFER>\"; }; zle -N zle-history-line-set\n"
+	                       "bindkey -v; bindkey -M vicmd k up-line-or-history\n";
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{rc};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("echo a-$((1 + 1))\r");
+		ASSERT_TRUE(shell.wait_for("a-2")) << mode_name(execution) << ": saw: " << shell.seen();
+		(void)log_until(home, "preexec echo a-$((1 + 1))");
+		shell.type("\x1b");
+		(void)log_until(home, "select");
+		shell.type("k");
+		const std::string log = log_until(home, "history <");
+		EXPECT_TRUE(in_order(log, {"precmd\n", "init <> main n=0\n", "redraw <", "finish <echo a-$((1 + 1))>\n",
+		                           "preexec echo a-$((1 + 1))\n", "precmd\n", "init <> main n=0\n",
+		                           "select main-vicmd\n", "history <echo a-$((1 + 1))>\n"}))
+			<< mode_name(execution);
+		// A hook that fails every time leaves the prompt working.
+		shell.type("A; echo b-$((2 + 2))\r");
+		EXPECT_TRUE(shell.wait_for("b-4")) << mode_name(execution) << ": saw: " << shell.seen();
+	}
+}
+
+// add-zle-hook-widget, over a widget the .zshrc had for the hook already: that
+// one first, then the others by number, and one that fails ends the turn.
+TEST(UiPtyExecution, AddZleHookWidgetRunsTheWidgetsInTurnInBothModes) {
+	const std::string rc = std::string{kRc} + kLogTo +
+	                       "fpath=(); autoload -Uz add-zle-hook-widget\n"
+	                       "zle-line-init() { lg user; }; zle -N zle-line-init\n"
+	                       "a() { lg \"a $WIDGET\"; }; b() { lg b; return 1; }; c() { lg c; }; d() { lg d; }\n"
+	                       "add-zle-hook-widget line-init a; add-zle-hook-widget line-init d\n"
+	                       "add-zle-hook-widget -d line-init d\n"
+	                       "add-zle-hook-widget zle-line-init b; add-zle-hook-widget line-init c\n"
+	                       "precmd() { lg precmd; }\n";
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{rc};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("echo x-$((1 + 1))\r");
+		ASSERT_TRUE(shell.wait_for("x-2")) << mode_name(execution) << ": saw: " << shell.seen();
+		ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << mode_name(execution) << ": saw: " << shell.seen();
+		const std::string log = log_until(home, "b\nprecmd");
+		EXPECT_EQ(log.substr(0, 32), "precmd\nuser\na zle-line-init\nb\npr") << mode_name(execution);
+		EXPECT_EQ(log.find("c\n"), std::string::npos) << mode_name(execution) << log;
+	}
+}
+
+TEST(UiPtyExecution, AWidgetCallsAWidgetOnTheSameLineInBothModes) {
+	const std::string rc = std::string{kRc} + kLogTo +
+	                       "FUNCNEST=12\n"
+	                       "in2() { lg \"in $* $WIDGET $CURSOR ${NUMERIC-none}\"; LBUFFER+=X; return 3; }; zle -N in2\n"
+	                       "out() { BUFFER=abc; CURSOR=1; zle in2 a 'b c'; lg \"st $? $BUFFER $CURSOR $WIDGET\"\n"
+	                       "  zle in2 -w -n 4 -- z; zle .kill-line; lg \"cut $CUTBUFFER\"; zle .yank; zle .yank\n"
+	                       "  lg \"line $BUFFER\"; zle nope 2>/dev/null; lg \"nope $?\"; zle; lg \"active $?\"; }\n"
+	                       "zle -N out; bindkey '^T' out\n"
+	                       "rec() { zle rec; }; zle -N rec; bindkey '^R' rec\n"
+	                       "type-it() { BUFFER=; zle -U 'cho typed-$((3 + 4))'; zle -U e; }; zle -N type-it; bindkey '^G' type-it\n"
+	                       "two() { local k r; read -k 1 k; r=$k; read -k 1 k; lg \"read $r$k $PENDING\"; }; zle -N two; bindkey '^F' two\n"
+	                       "say() { zle -M \"message-$((40 + 2))\"; }; zle -N say; bindkey '^O' say\n"
+	                       "sel() { MARK=1; REGION_ACTIVE=1; CURSOR=3; }; zle -N sel; bindkey '^B' sel\n"
+	                       "ask() { lg \"region $MARK $CURSOR $REGION_ACTIVE\"; }; zle -N ask; bindkey '^P' ask\n";
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{rc};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("\x14");
+		EXPECT_TRUE(in_order(log_until(home, "active"),
+		                     {"in a b c in2 1 none\n", "st 3 aXbc 2 out\n", "in z in2 2 4\n", "cut bc\n",
+		                      "line aXXbcbc\n", "nope 1\n", "active 0\n"}))
+			<< mode_name(execution);
+		shell.type("\x02\x10");
+		EXPECT_TRUE(in_order(log_until(home, "region"), {"region 1 3 1\n"})) << mode_name(execution);
+		shell.type("\x06qz");
+		EXPECT_TRUE(in_order(log_until(home, "read"), {"read qz 0\n"})) << mode_name(execution);
+		shell.type("\x0f");
+		EXPECT_TRUE(shell.wait_for_uncoloured("message-42")) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("\x12");
+		EXPECT_TRUE(shell.wait_for("maximum nested function level reached")) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("\x07");
+		ASSERT_TRUE(shell.wait_for_uncoloured("echo typed-")) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("\r");
+		EXPECT_TRUE(shell.wait_for("typed-7")) << mode_name(execution) << ": saw: " << shell.seen();
+	}
+}
+
+// A sequence that stops fitting runs the longest binding it began with, and
+// what is left is typed again.
+TEST(UiPtyExecution, ASequenceThatGoesNowhereRunsItsLongestStartInBothModes) {
+	const std::string rc = std::string{kRc} + kLogTo +
+	                       "k() { lg \"${WIDGET}:$KEYS\"; }\n"
+	                       "zle -N one k; zle -N three k; zle -N end k\n"
+	                       "bindkey c one; bindkey ciw three; bindkey z end\n";
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{rc};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("ciwcizz");
+		EXPECT_TRUE(in_order(log_until(home, "end:z\nend:z"), {"three:ciw\n", "one:c\n", "end:z\n", "end:z\n"}))
+			<< mode_name(execution);
+	}
+}
+
+TEST(UiPtyExecution, VaredEditsAVariableInBothModes) {
+	const std::string rc = std::string{kRc} + "v='one two'; a=('p q' r); typeset -A h; h=(k1 v1)\n";
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{rc};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("vared -p 'edit> ' v; echo \"$? <$v>\"\r");
+		ASSERT_TRUE(shell.wait_for_uncoloured("edit> one two")) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("-three\r");
+		EXPECT_TRUE(shell.wait_for("0 <one two-three>")) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("vared -p 'list> ' a; echo \"$? ${#a} <${a[3]}>\"\r");
+		ASSERT_TRUE(shell.wait_for_uncoloured("list> p\\ q r")) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type(" s\\ t\r");
+		EXPECT_TRUE(shell.wait_for("0 3 <s t>")) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("vared -p 'hash> ' h; echo \"$? <${h[k2]}>\"\r");
+		ASSERT_TRUE(shell.wait_for_uncoloured("hash> k1 v1")) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type(" k2 v2\r");
+		EXPECT_TRUE(shell.wait_for("0 <v2>")) << mode_name(execution) << ": saw: " << shell.seen();
+		// Ctrl-C leaves the value and the line it was called from.
+		shell.type("vared -p 'stop> ' v; echo after\r");
+		ASSERT_TRUE(shell.wait_for_uncoloured("stop> one")) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("xx\x03");
+		shell.type("echo \"kept <$v>\"\r");
+		EXPECT_TRUE(shell.wait_for("kept <one two-three>")) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("vared nosuch; echo \"none-$?\"\r");
+		EXPECT_TRUE(shell.wait_for("none-1")) << mode_name(execution) << ": saw: " << shell.seen();
+	}
+}
+
 // A descriptor closed behind the editor's back costs one call, not a spin.
 TEST(UiPtyExecution, AClosedDescriptorOfZleDashFIsCalledOnceInBothModes) {
 	const std::string rc = std::string{kRc} + "N=0; cb() { (( ++N )); echo \"call-$N-$2\"; }\n";

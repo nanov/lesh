@@ -98,6 +98,8 @@ struct widget_answer {
 // zsh's name for lesh's action `action` in a keymap of `in` - the first row of
 // the table that maps to it - or empty when no widget is it.
 [[nodiscard]] std::string_view widget_for(std::string_view action, family in) noexcept;
+// The same for a listing, which also names what lesh does its own way.
+[[nodiscard]] std::string_view listed_widget(std::string_view action, family in) noexcept;
 
 // The table, for the tests: every row of family `in`'s table, and every name
 // that is a zsh widget lesh leaves unmapped.

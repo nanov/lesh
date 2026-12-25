@@ -524,6 +524,35 @@ std::size_t fitting_prefix(std::string_view row, int columns,
 	return at;
 }
 
+// `zle -M`'s text (#488) in the pager's place: a row wider than the terminal
+// goes on in the next, and the pager's own limit of half the screen holds.
+void render_message(surface& page, cluster_pool& pool, const layout_input& in) {
+	if (in.message.empty())
+		return;
+	const auto each = [&](auto&& row_at) {
+		std::uint16_t rows = 0;
+		const auto most = static_cast<std::uint16_t>(pager_row_budget(in.rows));
+		overlay_rows lines{in.message};
+		for (std::string_view line; rows < most && lines.next(line);) {
+			do {
+				std::size_t fits = fitting_prefix(line, in.columns, in.width);
+				if (fits == 0)
+					fits = line.size();
+				row_at(rows, line.substr(0, fits));
+				line.remove_prefix(fits);
+			} while (!line.empty() && ++rows < most);
+			if (rows < most)
+				++rows;
+		}
+		return rows;
+	};
+	const std::uint16_t rows = each([](std::uint16_t, std::string_view) {});
+	page.resize(in.columns, rows);
+	(void)each([&](std::uint16_t row, std::string_view text) {
+		(void)page.write(pool, row, 0, text, in.text_pen, in.width);
+	});
+}
+
 // THE PLACEMENT RULE, and it is layout.h's origin constraint applied: the
 // surface's origin is wherever the terminal's cursor happened to be, and every
 // row above it is previous output - scrollback - that is not ours to paint.
@@ -1768,6 +1797,8 @@ void lay_out(cluster_pool& pool, const layout_input& in, layout& made) {
 			if (!grid.empty())
 				render_pager(page, pool, *in.pager, grid, in.pager_pen, in.file_colors,
 				             in.width);
+		} else {
+			render_message(page, pool, in);
 		}
 		if (page.rows() != 0) {
 			made.panel_count = 1;

@@ -51,7 +51,7 @@ constexpr std::string_view kNotHere[] = {
 	"bye", "chdir", "compadd", "comparguments", "compcall", "compctl", "compdescribe",
 	"compfiles", "compgroups", "compquote", "compset", "comptags", "comptry", "compvalues",
 	"echotc", "getln", "history", "limit", "log", "logout", "noglob", "pushln",
-	"r", "sched", "suspend", "ttyctl", "unlimit", "vared", "zregexparse"};
+	"r", "sched", "suspend", "ttyctl", "unlimit", "zregexparse"};
 
 template <class Row>
 [[nodiscard]] Row* find_row(tl::vector<Row>& rows, std::string_view name) {

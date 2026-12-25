@@ -3139,6 +3139,40 @@ bool tree_walking_executor::run_hook(shell_state::hook_function which,
 	return true;
 }
 
+[[gnu::cold, gnu::noinline]] bool tree_walking_executor::call_function(
+	std::string_view name, std::span<const std::string_view> args, int& status) {
+	const shell_state::function_definition* const found = _state.lookup_function(name);
+	if (found == nullptr)
+		return true;
+	const shell_state::function_definition target = *found;
+	tl::vector<tl::small_string> words;
+	words.reserve(args.size() + 1);
+	words.emplace_back(name);
+	for (const std::string_view arg : args)
+		words.emplace_back(arg);
+	tl::arena_array<char*> argv{_pool, words.size() + 1};
+	for (tl::small_string& word : words)
+		argv.push(const_cast<char*>(word.c_str()));
+	argv.push(nullptr);
+
+	const shell_state::command_origin caller = _state.command_origin_now();
+	const auto tested = _status_tested;
+	const auto substitutions = _substitutions;
+	const bool expansion_error = _expansion_error;
+	const bool no_match = _no_match;
+	const bool saw_extended = _saw_extended_assignment;
+	(void)try_run_function(*target.tree, argv, status, &target);
+	_status_tested = tested;
+	_substitutions = substitutions;
+	_expansion_error = expansion_error;
+	_no_match = no_match;
+	_saw_extended_assignment = saw_extended;
+	if (target.last_reference())
+		_state.forget_source(target.tree->source());
+	_state.restore_command_origin(caller);
+	return !_exit_requested && _flow != control_flow::interrupted;
+}
+
 int tree_walking_executor::call_hook_function(std::string_view name,
                                               std::span<const std::string_view> args) {
 	// BY NAME, QUOTED, so nothing in the line is expanded twice and no alias

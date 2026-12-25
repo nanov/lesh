@@ -62,9 +62,10 @@ inline constexpr module_feature kSystem[] = {
 inline constexpr module_feature kLanguage[] = {{'p', "langinfo"}};
 inline constexpr module_feature kTerminal[] = {{'b', "echoti"}, {'p', "terminfo"}};
 inline constexpr module_feature kCompctl[] = {{'b', "compctl"}};
-inline constexpr module_feature kTermcap[] = {{'b', "echotc"}};
+inline constexpr module_feature kTermcap[] = {{'b', "echotc"}, {'p', "termcap"}};
 inline constexpr module_feature kSelect[] = {{'b', "zselect"}};
-inline constexpr module_feature kZle[] = {{'b', "bindkey"}, {'b', "zle"}};
+inline constexpr module_feature kZle[] = {{'b', "bindkey"}, {'b', "vared"}, {'b', "zle"}};
+inline constexpr module_feature kWidgets[] = {{'p', "widgets"}};
 inline constexpr module_feature kUtilities[] = {
 	{'b', "zformat"}, {'b', "zparseopts"}, {'b', "zstyle"}};
 } // namespace module_features
@@ -86,6 +87,7 @@ inline constexpr zsh_module kZshModules[] = {
 	{"zsh/termcap", module_features::kTermcap, true},
 	{"zsh/terminfo", module_features::kTerminal, true},
 	{"zsh/zle", module_features::kZle, true},
+	{"zsh/zleparameter", module_features::kWidgets, true},
 	{"zsh/zselect", module_features::kSelect},
 	{"zsh/zutil", module_features::kUtilities, true},
 };

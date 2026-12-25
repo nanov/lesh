@@ -1214,9 +1214,10 @@ enum class computed : uint8_t {
 	none, random, seconds, ostype, host, machtype, vendor, cputype, username, logname, status,
 	argc, oldpwd, epochseconds, epochrealtime, home, shellopts, bashopts,
 	shell, bash_command, eval_context, subshell, bash_path, bash_pid, bash_argv0, srandom,
-	bash_version, bash_machtype, zsh_version, lesh_version, columns, lines, histcmd
+	bash_version, bash_machtype, zsh_version, lesh_version, columns, lines, histcmd,
+	zsh_name, zsh_patchlevel
 };
-static_assert(static_cast<unsigned>(computed::histcmd) < 64);  // a bit each in computed_parameters::unset
+static_assert(static_cast<unsigned>(computed::zsh_patchlevel) < 64);  // a bit each in computed_parameters::unset
 
 struct computed_row { std::string_view name; computed what; uint8_t shells; };
 constexpr uint8_t kZshHas = 1, kBashHas = 2;
@@ -1247,6 +1248,7 @@ constexpr computed_row kComputedRows[] = {
 	{"SRANDOM", computed::srandom, kBashHas}, {"BASH_VERSION", computed::bash_version, kBashHas},
 	{"MACHTYPE", computed::bash_machtype, kBashHas}, {"HISTCMD", computed::histcmd, kBashHas},
 	{"ZSH_VERSION", computed::zsh_version, kZshHas}, {"LESH_VERSION", computed::lesh_version, kZshHas},
+	{"ZSH_NAME", computed::zsh_name, kZshHas}, {"ZSH_PATCHLEVEL", computed::zsh_patchlevel, kZshHas},
 	{"COLUMNS", computed::columns, kZshHas}, {"LINES", computed::lines, kZshHas},
 };
 constexpr name_filter kComputedNames = [] {
@@ -1396,6 +1398,9 @@ bool shell_state::lookup_computed(std::string_view name, std::string_view& value
 		}
 		case computed::zsh_version: value = kZshVersion; return true;
 		case computed::lesh_version: value = LESH_VERSION; return true;
+		case computed::zsh_name: value = "zsh"; return true;
+		// A zsh built from a release says `zsh-5.9-0-g` and its commit.
+		case computed::zsh_patchlevel: value = "zsh-5.9-0-g73d3173"; return true;
 		case computed::columns:
 		case computed::lines: {
 			const auto [columns, lines] = terminal_measure();
@@ -2447,6 +2452,13 @@ bool shell_state::set_variable(std::string_view name, std::string_view value, co
 	if (hooked && _editor_console != nullptr) {
 		editor_console::variable which{};
 		if (editor_console::variable_named(name, which)) {
+			// $CURSOR is an integer: what is written is an expression (#488).
+			tl::small_string number;
+			if (which == editor_console::variable::cursor && _editor_console->editing()) {
+				if (!derive_value(attr_integer, 0, value, number, true, 0, 0, 0))
+					return false;
+				value = number;
+			}
 			switch (_editor_console->write(which, value)) {
 				case editor_console::outcome::ok:
 					return true;
@@ -3134,7 +3146,7 @@ shell_state::variable* shell_state::array_target(std::string_view name, bool& cr
 	if (_editor_console != nullptr) {
 		editor_console::variable which{};
 		if (editor_console::variable_named(name, which)) {
-			t_refusal = "is not an array";
+			t_refusal = "attempt to assign array value to non-array";
 			return nullptr;
 		}
 	}
@@ -3326,8 +3338,12 @@ bool shell_state::append_array(std::string_view name, std::span<const std::strin
 shell_state::variable* shell_state::element_target(std::string_view name, bool& created,
                                                    element_home& made) {
 	variable* v = array_target(name, created);
-	if (v == nullptr)
+	if (v == nullptr) {
+		// `BUFFER[-1]=x` is a write to its characters, as any scalar's (#488).
+		if (answered_by_editor(name)) [[unlikely]]
+			t_refusal = kScalarRefusal;
 		return nullptr;
+	}
 	if (v->assigned && v->array_slot == 0) {
 		t_refusal = kScalarRefusal;
 		return nullptr;
@@ -3818,9 +3834,24 @@ void shell_state::names_starting(std::string_view prefix, tl::string& names) con
 }
 
 bool shell_state::expand_prompt(std::string_view text, bool full, lesh::tl::string& out) const {
+	prompt_attributes on = shown_attributes();
 	runtime::expand_prompt(*this, text, full ? prompt_expansion::full : prompt_expansion::escapes,
-	                       out);
+	                       out, &on);
+	// The expander reads through a const door; this is no variable of the script's.
+	const_cast<shell_state*>(this)->leave_attributes(on);
 	return true;
+}
+
+prompt_attributes shell_state::shown_attributes() const noexcept {
+	return _zsh_tables != nullptr ? _zsh_tables->shown : prompt_attributes{};
+}
+
+void shell_state::leave_attributes(const prompt_attributes& now) {
+	// The one builtin of a `$( )` that runs in the shell stands for a subshell.
+	if (captured_output() != nullptr && layer_depth() == 0)
+		return;
+	if (_zsh_tables != nullptr ? !(_zsh_tables->shown == now) : !(now == prompt_attributes{}))
+		writable_zsh_tables().shown = now;
 }
 
 template <bool Whole>
@@ -3834,7 +3865,6 @@ template <bool Whole>
 		if (a.extra != nullptr) [[unlikely]] {
 			out.shape = a.extra->shape;
 			if (hash_storage* const h = a.hash(); h != nullptr) {
-	prompt_attributes on = shown_attributes();
 				if constexpr (Whole)
 					out.elements = hash_values(*h);
 				return;
@@ -3842,18 +3872,6 @@ template <bool Whole>
 		} else {
 			out.shape = array_shape::dense;
 		}
-prompt_attributes shell_state::shown_attributes() const noexcept {
-	return _zsh_tables != nullptr ? _zsh_tables->shown : prompt_attributes{};
-}
-
-void shell_state::leave_attributes(const prompt_attributes& now) {
-	// The one builtin of a `$( )` that runs in the shell stands for a subshell.
-	if (captured_output() != nullptr && layer_depth() == 0)
-		return;
-	if (_zsh_tables != nullptr ? !(_zsh_tables->shown == now) : !(now == prompt_attributes{}))
-		writable_zsh_tables().shown = now;
-}
-
 		out.elements = {a.bytes.data(), a.ends.data(), static_cast<uint32_t>(a.ends.size())};
 	};
 	if (!answered_by_editor(name)) {
@@ -5667,7 +5685,9 @@ bool shell_state::change_attributes(std::string_view name, uint8_t on, uint8_t o
 }
 
 bool shell_state::append_scalar(std::string_view name, std::string_view value) {
-	if (_editor_console == nullptr) {
+	editor_console::variable edited{};
+	const bool of_editor = _editor_console != nullptr && editor_console::variable_named(name, edited);
+	if (!of_editor) {
 		const auto it = _vars.find(name);
 		if (it != nullptr && it->assigned && (it->attrs & kValueAttributes) != 0) [[unlikely]] {
 			name = read_name(name);
@@ -5694,6 +5714,9 @@ bool shell_state::append_scalar(std::string_view name, std::string_view value) {
 	if (lookup(name, previous)) {
 		// A copy, because the write replaces the bytes `previous` views.
 		tl::string joined{previous};
+		// `CURSOR+=1` adds: it is an integer.
+		if (of_editor && edited == editor_console::variable::cursor)
+			joined.push_back('+');
 		joined.append(value);
 		return set(name, joined);
 	}

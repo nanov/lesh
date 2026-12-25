@@ -602,6 +602,9 @@ private:
 	void register_line_actions();
 	void bind_line_keys();
 	void refresh_prompt();
+	// Its two halves: what every way out of a command settles, and the prompts.
+	void command_boundary();
+	void render_prompt() override;
 	void fill_prompt_facts();
 	void reconcile_prompt_timer();
 	void source_rc(std::string_view path);
@@ -1040,6 +1043,8 @@ session::session(runtime::shell_state& state, tl::buffer_pool& pool,
 
 	_console.emplace(context);
 	_console->read_shell(_state);
+	_console->tell(_loop.editor_console());
+	_loop.attach_widgets(&*_console);
 	// `bind` reaches the keymaps through here and by no other route, and only for
 	// as long as this session lives (#118, #134).
 	_state.set_binding_console(&*_console);
@@ -1384,6 +1389,11 @@ bool session::idle_step(void* self) {
 }
 
 void session::refresh_prompt() {
+	command_boundary();
+	render_prompt();
+}
+
+void session::command_boundary() {
 	// WRITTEN FROM THE SHELL SIDE, and safe because of WHEN. This runs inside
 	// `execute`, which since #201 is a call the loop made - so the loop is inside
 	// this call, renders nothing and reads no option until it returns. There is
@@ -1421,6 +1431,10 @@ void session::refresh_prompt() {
 	// every prompt waited ~1.8 ms for 27 directories nobody had asked about yet.
 	_directories.owe_warm();
 	_loop.owe_idle_work();
+}
+
+void session::render_prompt() {
+	_state.leave_attributes({});
 	// THE PRECEDENCE RULE, ADR-0021 (#370), which turned #157's round once more.
 	// The ENGINE renders unless the user chose a prompt of zsh's: an explicit
 	// engine configuration - `lesh.prompt` in init.lua, the `prompt` builtin -
@@ -1431,10 +1445,6 @@ void session::refresh_prompt() {
 	// `PS1='$ '` and `PS2='> '` because POSIX says those are the defaults, so
 	// every session starts holding bytes nobody typed; `chosen` is false for
 	// exactly those. `PS1='$ '` TYPED DELIBERATELY reads the same way, which is
-}
-
-void session::render_prompt() {
-	_state.leave_attributes({});
 	// #157's accepted imprecision and still the cheaper side of it.
 	//
 	// BOTH LEFT SURFACES TOGETHER, never one each: a user prompt and a native
@@ -1984,11 +1994,33 @@ std::int32_t session::run_function(std::string_view name) {
 		_providers.own_history->settle_vacuum();
 
 	std::string_view arguments;
-	if (name.starts_with(kDescriptorHandler)) {
+	tl::small_string quoted_argument;
+	std::optional<runtime::widget_scope> scope;
+	runtime::editor_console::widget_call& call = _loop.editor_console().call;
+	const bool hook = _loop.in_line_hook();
+	if (name == kWidgetCall) {
+		name = call.function;
+		if (call.has_argument) {
+			quoted_argument = "'";
+			for (const char c : call.argument) {
+				if (c == '\'')
+					quoted_argument += "'\\''";
+				else
+					quoted_argument += c;
+			}
+			quoted_argument += '\'';
+			arguments = quoted_argument;
+		}
+		scope.emplace(_state, _loop.editor_console(), call);
+	} else if (name.starts_with(kDescriptorHandler)) {
 		name.remove_prefix(kDescriptorHandler.size());
 		const std::size_t end = name.find('\n');
 		arguments = name.substr(0, end);
 		name.remove_prefix(end + 1);
+		call = {};
+		call.widget.assign(name);
+		call.function.assign(name);
+		scope.emplace(_state, _loop.editor_console(), call);
 	}
 	std::int32_t status = 127;
 	// A user's own `zi` function - zoxide's init script defines one - wins, as
@@ -2034,10 +2066,20 @@ std::int32_t session::run_function(std::string_view name) {
 	// The rest is `execute`'s way out, for `execute`'s reasons: an `exit` in the
 	// function ends the session, a `cd` in it (zoxide's widget) moves the prompt,
 	// and a `trap` in it re-takes a disposition.
+	if (scope.has_value()) {
+		scope.reset();
+		if (!hook)
+			_loop.editor_console().last_widget.assign(call.widget);
+	}
 	if (leaves())
 		_loop.request_stop();
 	_state.set_last_status(status_before);
-	refresh_prompt();
+	// A hook makes the prompt again only when it asks, and what it asked for is
+	// what it had set at that moment (`PROMPT=x; zle reset-prompt; PROMPT=$old`).
+	if (!hook)
+		command_boundary();
+	if (!hook && !_loop.prompt_was_reset())
+		render_prompt();
 	_signals.reassert();
 	return status;
 }
@@ -2152,7 +2194,7 @@ std::int32_t session::accept_line(lesh_editor* editor, const lesh_invocation*, v
 	// F-35, and the whole of what the syntax layer is asked at a prompt. An
 	// incomplete line does not accept: it grows a newline and the continuation
 	// prompt appears, which is what `> ` has always meant.
-	if (!me.syntax().line_is_complete(me._accept_scratch)) {
+	if (!me._loop.editing_value() && !me.syntax().line_is_complete(me._accept_scratch)) {
 		std::size_t cursor = 0;
 		if (lesh_cursor_get(editor, &cursor) != LESH_OK)
 			return LESH_ERR_INVAL;

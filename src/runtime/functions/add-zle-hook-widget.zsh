@@ -1,6 +1,7 @@
 # add-zle-hook-widget [-L | -dD] [-Uzk] hook widget: keeps the widgets of a
-# hook in the style `widgets' of zle-<hook>. lesh's editor does not call the
-# special widgets, so these run in zsh and are only recorded here.
+# hook in the style `widgets' of zle-<hook>, each with its number before it, and
+# makes the hook a widget that runs them in turn until one fails. A widget the
+# hook had before is the first of them.
 emulate -L zsh
 local known=' isearch-exit isearch-update line-pre-redraw line-init line-finish history-line-set keymap-select '
 local given= word
@@ -31,20 +32,44 @@ Valid hooks are:
 	return 1
 fi
 
-local -a widgets
-zstyle -a zle-$hook widgets widgets
+local special=zle-$hook runner=azhw:zle-$hook
+local -a given_widgets
+zstyle -a $special widgets given_widgets
 if [[ $given == *[dD]* ]]; then
 	[[ $given == *D* ]] || widget=${(b)widget}
-	widgets=(${widgets:#$~widget})
-	if [[ -z $widgets ]]; then
-		zstyle -d zle-$hook widgets
+	given_widgets=(${given_widgets:#<->:$~widget})
+	if [[ -z $given_widgets ]]; then
+		zstyle -d $special widgets
 		return 0
 	fi
 else
-	[[ -n ${(M)widgets:#$widget} ]] || widgets+=($widget)
-	if [[ -z ${functions[$widget]-} ]] && ! zle -l $widget; then
-		autoload ${${given//[^Uzk]/}:+-${given//[^Uzk]/}} -- $widget
+	local -i last=0
+	if [[ ${widgets[$special]-} != user:$runner ]]; then
+		if zle -l $special; then
+			zle -A $special ${widgets[$special]}
+			given_widgets=(0:${widgets[$special]} $given_widgets)
+		fi
+		functions[$runner]='local -a azhw_widgets
+			local azhw_widget
+			zstyle -a "$WIDGET" widgets azhw_widgets
+			for azhw_widget in "${azhw_widgets[@]#*:}"; do
+				if [[ $azhw_widget == user:* ]]; then
+					zle "$azhw_widget" -f nolast -N -- "$@" || return
+				else
+					zle "$azhw_widget" -f nolast -Nw -- "$@" || return
+				fi
+			done
+			return 0'
+		zle -N $special $runner
+	fi
+	for word in $given_widgets; do
+		(( last < ${word%%:*} )) && last=${word%%:*}
+	done
+	[[ -n ${(M)given_widgets:#<->:${(b)widget}} ]] || given_widgets+=($((last + 1)):$widget)
+	if ! zle -l $widget; then
+		[[ -n ${functions[$widget]-} ]] ||
+			autoload ${${given//[^Uzk]/}:+-${given//[^Uzk]/}} -- $widget
 		zle -N $widget
 	fi
 fi
-zstyle zle-$hook widgets $widgets
+zstyle $special widgets $given_widgets

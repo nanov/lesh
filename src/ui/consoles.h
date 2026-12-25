@@ -39,6 +39,19 @@ inline constexpr const char* session_action_names[] = {
 	"edit_command_line", "copy_to_clipboard", "copy_kill_to_clipboard",
 };
 
+// The widgets zsh's editor runs by itself (#488), a bit each in this order.
+enum line_hook : std::uint8_t {
+	hook_line_init, hook_line_finish, hook_keymap_select, hook_line_pre_redraw,
+	hook_history_line_set,
+};
+inline constexpr std::string_view kLineHooks[] = {
+	"zle-line-init", "zle-line-finish", "zle-keymap-select", "zle-line-pre-redraw",
+	"zle-history-line-set",
+};
+[[nodiscard]] constexpr std::uint8_t hook_bit(line_hook which) noexcept {
+	return static_cast<std::uint8_t>(1u << which);
+}
+
 // `bind`, from the other side of the link boundary.
 //
 // `bind -x KEYS FUNCTION` (#186) registers one ACTION per function, through
@@ -54,15 +67,23 @@ inline constexpr const char* session_action_names[] = {
 // console a non-interactive shell has, so `bindkey` and `zle -N` work on
 // keymaps in a script as zsh's do with zle off. A script that never binds a key
 // pays for nothing.
+class buffer_console;
+
 class leshper_binding_console final : public runtime::binding_console {
 public:
 	explicit leshper_binding_console(leshper::editing_context& context) noexcept;
 	leshper_binding_console() noexcept;
 	~leshper_binding_console() override;
 
+	// Which of `kLineHooks` `zle -N` has defined, a bit each. The loop reads this
+	// one byte where a hook would run.
+	[[nodiscard]] const std::uint8_t& line_hooks() const noexcept { return _hooks; }
+
 	// The shell whose styles and aliases url-quote-magic reads; without one,
 	// as in a script, it stays off.
 	void read_shell(const runtime::shell_state& shell) noexcept { _shell = &shell; }
+	// Where a pressed widget's name and keys go, for its parameters.
+	void tell(buffer_console& line) noexcept { _line = &line; }
 
 	void keymap_names(tl::vector<tl::small_string>& into) const override;
 	void action_names(tl::vector<tl::small_string>& into) const override;
@@ -90,6 +111,10 @@ public:
 	bool define_widget(std::string_view name, std::string_view function) override;
 	bool widget_action(std::string_view name, tl::small_string& action_out) override;
 	[[nodiscard]] bool widget_defined(std::string_view name) const override;
+	[[nodiscard]] bool widget_function(std::string_view name,
+	                                   tl::small_string& function_out) const override;
+	bool alias_widget(std::string_view name, std::string_view action) override;
+	[[nodiscard]] std::string_view widget_alias(std::string_view name) const override;
 	void widgets(
 		tl::vector<std::pair<tl::small_string, tl::small_string>>& into) const override;
 	bool macro_action(std::string_view bytes, tl::small_string& action_out) override;
@@ -117,6 +142,8 @@ private:
 		tl::small_string name;
 		tl::small_string function;
 		tl::small_string action;
+		tl::small_string alias;  // `zle -A` of one of lesh's own: the action it runs
+		leshper_binding_console* console = nullptr;
 	};
 	// A `bindkey -s` string.
 	struct macro {
@@ -149,6 +176,8 @@ private:
 	tl::vector<tl::unique<user_widget>> _widgets;
 	tl::vector<tl::unique<macro>> _macros;
 	const runtime::shell_state* _shell = nullptr;
+	buffer_console* _line = nullptr;
+	std::uint8_t _hooks = 0;
 	bool _typed_magic = false;
 	bool _paste_magic = false;
 	bool _paste_url_magic = false;
@@ -181,7 +210,7 @@ private:
 // FORKS INHERIT IT AS MEMORY. A `$( )` inside the function reads the snapshot
 // like any variable, and a write made in a subshell dies with it, like any
 // variable.
-class buffer_console final : public runtime::editor_console {
+class buffer_console : public runtime::editor_console {
 public:
 	// The function starts: `cursor` is a byte offset into `text`.
 	void begin(std::string_view text, std::size_t cursor);
@@ -203,6 +232,20 @@ public:
 	// into `out` (#186 step 2). Kept past `end` so the caller can take them
 	// after the window closes; `begin` clears what nobody took.
 	void take_actions(tl::vector<tl::small_string>& out);
+
+	// The widget the key bound to it was pressed for (#488): what the loop makes
+	// `$WIDGET` and its like from.
+	widget_call call;
+
+protected:
+	// The writes so far, handed over with the window still open.
+	[[nodiscard]] bool take_writes(tl::small_string& text_out, std::size_t& cursor_out);
+	// The line as the editor has it now.
+	void refresh(std::string_view text, std::size_t cursor);
+	[[nodiscard]] std::string_view text() const noexcept { return _text; }
+	// $CURSOR's unit, both ways.
+	[[nodiscard]] static std::size_t characters(std::string_view text, std::size_t bytes) noexcept;
+	[[nodiscard]] static std::size_t bytes_of(std::string_view text, std::size_t characters) noexcept;
 
 private:
 	void set_cursor_bytes(std::size_t at) noexcept;
