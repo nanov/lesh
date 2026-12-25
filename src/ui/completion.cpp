@@ -1,6 +1,7 @@
 #include "ui/completion.h"
 
 #include "ui/directory_cache.h"
+#include "ui/foreign_files.h"
 #include "ui/usage.h"
 #include "leshper/abi.h"
 #include "syntax/cursor.h"
@@ -151,11 +152,18 @@ void add_candidate(std::string_view name, leshper::pager_kind kind, tl::vector<c
 // THEN THE ORDER THE SETTINGS ASK FOR (#371), stably so names stay sorted
 // inside it: by group while `groups` is on, which puts directories before
 // files by the groups' own order, or directories first under `dirs_first`.
-void tidy(tl::vector<candidate>& candidates, const leshper::completion_settings& settings) {
+//
+// `ordered`: A PROVIDER HAS AN ORDER OF ITS OWN (#407), which each row carries in
+// `first_span` until the spans are put there. It comes before the text and before
+// `dirs_first`, and of two rows with one text the first stays.
+void tidy(tl::vector<candidate>& candidates, const leshper::completion_settings& settings,
+          bool ordered) {
 	std::sort(candidates.begin(), candidates.end(),
 	          [](const candidate& a, const candidate& b) {
 		          if (a.text != b.text)
 			          return a.text < b.text;
+		          if (a.first_span != b.first_span)
+			          return a.first_span < b.first_span;
 		          return static_cast<std::uint32_t>(a.kind) < static_cast<std::uint32_t>(b.kind);
 	          });
 	candidates.erase(std::unique(candidates.begin(), candidates.end(),
@@ -166,19 +174,27 @@ void tidy(tl::vector<candidate>& candidates, const leshper::completion_settings&
 	// Texts are unique by now, so a plain sort on (rank, text) is as good as a
 	// stable one - and allocates nothing, where `std::stable_sort` takes a
 	// buffer from `operator new` the release binary does not link.
-	if (!settings.groups && !settings.dirs_first)
+	if (!settings.groups && !settings.dirs_first && !ordered)
 		return;
 	const bool groups = settings.groups;
-	const auto rank = [groups](const candidate& one) -> std::uint32_t {
+	const bool dirs_first = settings.dirs_first;
+	const auto rank = [groups, dirs_first](const candidate& one) -> std::uint32_t {
 		if (groups)
 			return one.group;
+		if (!dirs_first)
+			return 0;
 		return one.kind == leshper::pager_kind::directory ? 0u : 1u;
 	};
 	std::sort(candidates.begin(), candidates.end(), [&](const candidate& a, const candidate& b) {
+		if (a.first_span != b.first_span && (!groups || a.group == b.group))
+			return a.first_span < b.first_span;
 		const std::uint32_t left = rank(a);
 		const std::uint32_t right = rank(b);
 		return left != right ? left < right : a.text < b.text;
 	});
+	if (ordered)
+		for (candidate& one : candidates)
+			one.first_span = 0;
 }
 
 [[nodiscard]] constexpr char fold(char c) noexcept {
@@ -736,9 +752,13 @@ public:
 		                    ? source_patience::may_wait
 		                    : query.waits;
 		request.slow = o._slow;
+		request.refs = &o._providers->refs();
 		provider_source source = provider_source::none;
-		if (!o._providers->dispatch(request, *this, source))
-			return false;
+		if (!o._providers->dispatch(request, *this, source)) {
+			if (!_in_part)
+				return false;
+			source = provider_source::core;
+		}
 		_into.source = source;
 		return true;
 	}
@@ -752,6 +772,7 @@ public:
 		_want_files = held.want_files;
 		_want_directories = held.want_directories;
 		_want_commands = held.want_commands;
+		_only_programs = held.only_programs;
 		_changes_at = held.changes_at;
 		_files_if_nothing = held.files_if_nothing;
 		_first = held.first;
@@ -766,6 +787,7 @@ public:
 		held.want_files = _want_files;
 		held.want_directories = _want_directories;
 		held.want_commands = _want_commands;
+		held.only_programs = _only_programs;
 		held.files_if_nothing = _files_if_nothing;
 		held.first = _first;
 		held.subcommands = _subcommands;
@@ -819,6 +841,8 @@ public:
 			candidate one;
 			one.kind = row.kind;
 			one.origin = row.origin;
+			one.first_span = row.order;
+			_ordered |= row.order != 0;
 			if (needs_quoting(label))
 				quote_into(label, one.text);
 			else
@@ -829,6 +853,7 @@ public:
 					std::string_view{o._staged_text.data() + row.description_at, length});
 			_into.candidates.push_back(std::move(one));
 		}
+		const std::size_t files_at = _into.candidates.size();
 		if (_want_files || _want_directories || _fell_back)
 			o.gather_paths(_found.directory, pass, _into.candidates, !_want_files && !_fell_back);
 		for (std::size_t i = 0; i + 1 < o._cdpath_bounds.size(); i += 2)
@@ -837,9 +862,14 @@ public:
 			                                o._cdpath_bounds[i + 1]});
 		if (_want_commands) {
 			tl::vector<tl::small_string> names;
-			o.gather_commands(pass, _into.candidates, names);
+			o.gather_commands(pass, _into.candidates, names, _only_programs);
 		}
+		if (_ordered)
+			for (std::size_t i = files_at; i < _into.candidates.size(); ++i)
+				_into.candidates[i].first_span = UINT32_MAX;
 	}
+	// Whether rows carry a place of their own (`tidy`).
+	[[nodiscard]] bool ordered() const noexcept { return _ordered; }
 
 	void add(std::string_view label, leshper::pager_kind kind, std::string_view description,
 	         leshper::pager_origin origin) override {
@@ -891,6 +921,9 @@ public:
 	void answer_changes_at(std::string_view head) override { _changes_at = head; }
 	void directories() override { _want_directories = true; }
 	void commands() override { _want_commands = true; }
+	void programs() override { _want_commands = _only_programs = true; }
+	void in_order() override { _next = std::max(_next, 1u); }
+	void answers_in_part() override { _in_part = true; }
 
 	void directories_in(std::string_view base) override {
 		if (base.empty())
@@ -936,13 +969,13 @@ private:
 		row.label_at = static_cast<std::uint32_t>(o._staged_text.size());
 		row.label_length = static_cast<std::uint32_t>(label.size());
 		o._staged_text.append(label);
-		description = clip_description(description);
 		row.description_at = static_cast<std::uint32_t>(o._staged_text.size());
-		row.description_length = static_cast<std::uint16_t>(description.size());
-		o._staged_text.append(description);
+		append_clean(clip_description(description), o._staged_text);
+		row.description_length = static_cast<std::uint16_t>(o._staged_text.size() - row.description_at);
 		row.kind = kind;
 		row.origin = static_cast<std::uint8_t>(origin);
 		row.replacement = replacement;
+		row.order = _next == 0 ? 0 : _next++;
 		o._staged.push_back(row);
 	}
 
@@ -959,6 +992,10 @@ private:
 	bool _want_files = false;
 	bool _want_directories = false;
 	bool _want_commands = false;
+	bool _only_programs = false;
+	bool _ordered = false;
+	bool _in_part = false;
+	std::uint32_t _next = 0;
 	bool _waiting = false;
 	bool _files_if_nothing = false;
 	bool _fell_back = false;
@@ -1313,7 +1350,7 @@ void shell_completer::complete(const completion_query& query, completion_result&
 	if (wait_for_disk())
 		return;
 	_waited_for_disk = false;
-	tidy(into.candidates, settings);
+	tidy(into.candidates, settings, answered && sink->ordered());
 	if (_usage != nullptr)
 		rank_by_use(found, answered ? &*sink : nullptr, settings.groups, into.candidates);
 	if (answered)
@@ -1392,6 +1429,7 @@ void shell_completer::hold(const completion_query& query, const token_under_curs
 	held.depends_on_word = false;
 	held.changes_at = {};
 	held.want_files = held.want_directories = held.want_commands = held.subcommands = false;
+	held.only_programs = false;
 	held.files_if_nothing = false;
 	held.first = {};
 	held.narrowed_by = 0;
@@ -1425,7 +1463,7 @@ void shell_completer::gather_names(name_domain which, leshper::pager_kind kind,
 }
 
 void shell_completer::gather_commands(const gather_pass& pass, tl::vector<candidate>& out,
-                                      tl::vector<tl::small_string>& scratch) const {
+                                      tl::vector<tl::small_string>& scratch, bool programs) const {
 	// A BUILTIN, A FUNCTION AND AN ALIAS ARE ALL `word`, and that is #138's
 	// vocabulary rather than an omission: `ls -F` has a marker for a file and
 	// none for a shell's own tables, and #137 fixed the marker as the only v1
@@ -1434,9 +1472,9 @@ void shell_completer::gather_commands(const gather_pass& pass, tl::vector<candid
 	// not that. Adding three markers would be adding a description vocabulary the
 	// pager does not have. With `groups` on (#371) they are told apart by the
 	// header they are listed under instead.
-	gather_names(name_domain::builtin, leshper::pager_kind::word, pass, out, scratch);
-	gather_names(name_domain::function, leshper::pager_kind::word, pass, out, scratch);
-	gather_names(name_domain::alias, leshper::pager_kind::word, pass, out, scratch);
+	if (!programs)
+		for (const name_domain table : {name_domain::builtin, name_domain::function, name_domain::alias})
+			gather_names(table, leshper::pager_kind::word, pass, out, scratch);
 
 	// THE `$PATH` WALK, AND THE SHELL DOES NOT DO IT. See shell_knowledge.h: the
 	// shell hands over the split value and this side does the readdir, which is

@@ -4,16 +4,19 @@
 // Each is a static object with no state but a cache the one loop thread
 // owns. What a provider reads of the shell it reads through the request's
 // `shell_knowledge` - the same door the trio uses - and what it reads of the
-// filesystem (an ssh config, a repository's refs) it reads with plain POSIX
-// calls the release binary already imports.
+// filesystem (an ssh config) it reads with plain POSIX calls the release binary
+// already imports. A repository's names are git_refs.h's, a project's scripts and
+// targets project_completion.h's.
 
 #include "ui/completion_provider.h"
 
 #include "ui/completion.h"
+#include "ui/foreign_files.h"
+#include "ui/git_refs.h"
 #include "ui/spec_completion.h"
 #include "leshper/abi.h"
 #include "runtime/builtins.h"
-#include "substrate/read_file.h"
+#include "leshtl/name_table.h"
 #include "leshtl/small_string.h"
 #include "leshtl/vector.h"
 
@@ -22,7 +25,6 @@
 #include <initializer_list>
 #include <cstdint>
 #include <string_view>
-#include <sys/stat.h>
 
 namespace lesh::ui {
 namespace {
@@ -308,23 +310,24 @@ struct wrapper_row {
 	// `root` is not the command.
 	std::string_view value_options;
 	bool assignments = false;  // `env NAME=value cmd`
+	bool programs = false;     // it can only run a file: no builtin, no function
 };
 
 constexpr wrapper_row kWrappers[] = {
-	{"sudo", "ugCDhpRrtTU", false},
-	{"doas", "uC", false},
-	{"env", "uSCP", true},
-	{"nice", "n", false},
-	{"nohup", "", false},
-	{"time", "", false},
-	{"exec", "a", false},
-	{"command", "", false},
-	{"builtin", "", false},
-	{"noglob", "", false},
-	{"caffeinate", "tw", false},
-	{"xargs", "IEJLnPRsS", false},
-	{"watch", "nd", false},
-	{"timeout", "sk", false},
+	{"sudo", "ugCDhpRrtTU", true, true},
+	{"doas", "uC", false, true},
+	{"env", "uSCP", true, true},
+	{"nice", "n", false, true},
+	{"nohup", "", false, true},
+	{"time", ""},
+	{"exec", "a", false, true},
+	{"command", ""},
+	{"builtin", ""},
+	{"noglob", ""},
+	{"caffeinate", "tw", false, true},
+	{"xargs", "IEJLnPRsS", false, true},
+	{"watch", "nd", false, true},
+	{"timeout", "sk", false, true},
 };
 
 [[nodiscard]] const wrapper_row* wrapper_named(std::string_view command) noexcept {
@@ -378,7 +381,10 @@ public:
 		if (inner == 0) {
 			if (value || is_option(request.prefix))
 				return false;
-			sink.commands();
+			if (row->programs)
+				sink.programs();
+			else
+				sink.commands();
 			return true;
 		}
 		sink.delegate(request, inner);
@@ -404,7 +410,8 @@ public:
 // again only when either file's size or modification time moved.
 class host_list {
 public:
-	const tl::vector<tl::small_string>& hosts(const shell_knowledge* knowledge) {
+	const tl::vector<tl::small_string>& hosts(const provider_request& request) {
+		const shell_knowledge* const knowledge = request.knowledge;
 		std::string_view home;
 		if (knowledge == nullptr || !knowledge->variable("HOME", home) || home.empty())
 			return _hosts;
@@ -412,53 +419,32 @@ public:
 		_config.append("/.ssh/config");
 		_known.assign(home);
 		_known.append("/.ssh/known_hosts");
-		const stamp config = stamp_of(_config);
-		const stamp known = stamp_of(_known);
+		if (!request.may_read(_config) || !request.may_read(_known))
+			return _hosts;
+		file_stamp config = file_stamp::of(_config);
+		file_stamp known = file_stamp::of(_known);
 		if (_read && config == _config_stamp && known == _known_stamp)
 			return _hosts;
 		_read = true;
+		_hosts.clear();
+		_seen.clear();
+		if (read_regular(_config, _text, k_most, config))
+			read_config(_text);
+		if (read_regular(_known, _text, k_most, known))
+			read_known(_text);
 		_config_stamp = config;
 		_known_stamp = known;
-		_hosts.clear();
-		_text.clear();
-		if (read_file(_config, _text))
-			read_config(_text);
-		_text.clear();
-		if (read_file(_known, _text))
-			read_known(_text);
 		return _hosts;
 	}
 
 private:
-	struct stamp {
-		long long size = -1;
-		long long seconds = 0;
-		long long nanoseconds = 0;
-		friend bool operator==(const stamp&, const stamp&) = default;
-	};
-
-	[[nodiscard]] static stamp stamp_of(const tl::small_string& path) {
-		struct ::stat info {};
-		stamp s;
-		if (::stat(path.c_str(), &info) != 0)
-			return s;
-		s.size = static_cast<long long>(info.st_size);
-#ifdef __APPLE__
-		s.seconds = static_cast<long long>(info.st_mtimespec.tv_sec);
-		s.nanoseconds = static_cast<long long>(info.st_mtimespec.tv_nsec);
-#else
-		s.seconds = static_cast<long long>(info.st_mtim.tv_sec);
-		s.nanoseconds = static_cast<long long>(info.st_mtim.tv_nsec);
-#endif
-		return s;
-	}
+	static constexpr std::size_t k_most = std::size_t{4} * 1024 * 1024;
 
 	void add(std::string_view host) {
-		if (host.empty() || host.find_first_of("*?!") != std::string_view::npos)
+		if (!usable_name(host) || host.find_first_of("*?!") != std::string_view::npos
+		    || _seen.find(host) != nullptr)
 			return;
-		for (const tl::small_string& one : _hosts)
-			if (one == host)
-				return;
+		_seen[host] = true;
 		_hosts.emplace_back(host);
 	}
 
@@ -531,8 +517,9 @@ private:
 	tl::small_string _config;
 	tl::small_string _known;
 	tl::small_string _text;
-	stamp _config_stamp;
-	stamp _known_stamp;
+	tl::name_table<bool> _seen;
+	file_stamp _config_stamp;
+	file_stamp _known_stamp;
 	bool _read = false;
 };
 
@@ -540,6 +527,18 @@ private:
 host_list& shared_hosts() {
 	static host_list one;
 	return one;
+}
+
+// Each host, behind the `user@` the word has already, and with `after` at its end.
+void offer_hosts(const provider_request& request, provider_sink& sink, std::string_view after,
+                 pager_kind kind) {
+	const std::size_t sign = is_option(request.prefix) ? std::string_view::npos : request.prefix.find('@');
+	const std::string_view user = request.prefix.substr(0, sign == std::string_view::npos ? 0 : sign + 1);
+	static tl::small_string label;  // one thread; kept for its capacity
+	for (const tl::small_string& host : shared_hosts().hosts(request)) {
+		label.assign(user).append(host).append(after);
+		sink.add(label, kind, "host");
+	}
 }
 
 class hosts_provider final : public completion_provider {
@@ -563,190 +562,12 @@ public:
 			sink.files();
 			return true;
 		}
-		const std::size_t at_sign = prefix.find('@');
-		const std::string_view user = at_sign == std::string_view::npos
-			? std::string_view{}
-			: prefix.substr(0, at_sign + 1);
-		tl::small_string label;
-		for (const tl::small_string& host : shared_hosts().hosts(request.knowledge)) {
-			label.assign(user);
-			label.append(host);
-			if (copies)
-				label.push_back(':');
-			sink.add(label, copies ? pager_kind::plain : pager_kind::word, "host");
-		}
+		offer_hosts(request, sink, copies ? ":" : "", copies ? pager_kind::plain : pager_kind::word);
 		if (copies)
 			sink.files();
 		return true;
 	}
 };
-
-// --- a repository's refs and remotes -------------------------------------------------------------------------
-
-// The repository the logical working directory is in: its git directory and
-// the common directory its refs live in (a worktree's differs).
-struct git_repository {
-	tl::small_string git_dir;
-	tl::small_string common_dir;
-};
-
-bool find_repository(const provider_request& request, git_repository& out) {
-	const shell_knowledge* const knowledge = request.knowledge;
-	std::string_view pwd;
-	if (knowledge == nullptr || !knowledge->variable("PWD", pwd) || pwd.empty() || pwd.front() != '/')
-		return false;
-	tl::small_string dir{pwd};
-	while (dir.size() > 1 && dir.back() == '/')
-		dir.pop_back();
-	tl::small_string probe;
-	tl::small_string text;
-	for (;;) {
-		probe.assign(dir == "/" ? std::string_view{} : std::string_view{dir});
-		probe.append("/.git");
-		if (!request.may_read(probe, true))
-			return false;
-		struct ::stat info {};
-		if (::stat(probe.c_str(), &info) == 0) {
-			if (S_ISDIR(info.st_mode)) {
-				out.git_dir = probe;
-			} else {
-				// A worktree or a submodule: `gitdir: <path>`.
-				text.clear();
-				if (!read_file(probe, text) || !starts_with(text, "gitdir: "))
-					return false;
-				std::string_view to{text};
-				to.remove_prefix(8);
-				while (!to.empty() && (to.back() == '\n' || to.back() == '\r'))
-					to.remove_suffix(1);
-				if (!to.empty() && to.front() == '/') {
-					out.git_dir.assign(to);
-				} else {
-					out.git_dir.assign(dir);
-					out.git_dir.push_back('/');
-					out.git_dir.append(to);
-				}
-			}
-			if (!request.may_read(out.git_dir, true))
-				return false;
-			out.common_dir = out.git_dir;
-			probe.assign(out.git_dir);
-			probe.append("/commondir");
-			text.clear();
-			if (read_file(probe, text)) {
-				std::string_view to{text};
-				while (!to.empty() && (to.back() == '\n' || to.back() == '\r'))
-					to.remove_suffix(1);
-				if (!to.empty() && to.front() == '/') {
-					out.common_dir.assign(to);
-				} else if (!to.empty()) {
-					out.common_dir.assign(out.git_dir);
-					out.common_dir.push_back('/');
-					out.common_dir.append(to);
-				}
-			}
-			return request.may_read(out.common_dir, true);
-		}
-		if (dir == "/")
-			return false;
-		const std::size_t slash = dir.rfind('/');
-		if (slash == std::string_view::npos)
-			return false;
-		dir.resize(slash == 0 ? 1 : slash);
-	}
-}
-
-// Every ref under `<common>/refs/<area>/`, loose and packed, as names relative
-// to `refs/<area>/`. Into `out`, de-duplicated.
-void read_refs(const git_repository& repository, std::string_view area,
-               tl::vector<tl::small_string>& out) {
-	const auto add = [&](std::string_view name) {
-		if (name.empty())
-			return;
-		for (const tl::small_string& one : out)
-			if (one == name)
-				return;
-		out.emplace_back(name);
-	};
-	// Loose refs, walked depth-first: `feature/x` is a directory and a file.
-	tl::small_string root{repository.common_dir};
-	root.append("/refs/");
-	root.append(area);
-	tl::vector<tl::small_string> pending;
-	pending.emplace_back("");
-	tl::vector<directory_reader::entry> entries;
-	tl::small_string where;
-	tl::small_string name;
-	std::size_t walked = 0;
-	while (!pending.empty() && walked < 256) {
-		++walked;
-		const tl::small_string relative = pending.back();
-		pending.pop_back();
-		where.assign(root);
-		if (!relative.empty()) {
-			where.push_back('/');
-			where.append(relative);
-		}
-		entries.clear();
-		if (!posix_directory_reader().read(where, entries))
-			continue;
-		for (const directory_reader::entry& one : entries) {
-			name.assign(relative);
-			if (!name.empty())
-				name.push_back('/');
-			name.append(one.name);
-			if (one.directory)
-				pending.push_back(name);
-			else
-				add(name);
-		}
-	}
-	// Packed refs: `<sha> refs/<area>/<name>`.
-	tl::small_string packed{repository.common_dir};
-	packed.append("/packed-refs");
-	tl::small_string text;
-	if (!read_file(packed, text))
-		return;
-	tl::small_string head{"refs/"};
-	head.append(area);
-	head.push_back('/');
-	const std::string_view all{text};
-	for (std::size_t at = 0; at < all.size();) {
-		std::size_t end = all.find('\n', at);
-		if (end == std::string_view::npos)
-			end = all.size();
-		const std::string_view line = all.substr(at, end - at);
-		at = end + 1;
-		const std::size_t space = line.find(' ');
-		if (space == std::string_view::npos || line.front() == '#' || line.front() == '^')
-			continue;
-		const std::string_view ref = line.substr(space + 1);
-		if (starts_with(ref, head))
-			add(ref.substr(head.size()));
-	}
-}
-
-void read_remotes(const git_repository& repository, tl::vector<tl::small_string>& out) {
-	tl::small_string config{repository.common_dir};
-	config.append("/config");
-	tl::small_string text;
-	if (!read_file(config, text))
-		return;
-	const std::string_view all{text};
-	for (std::size_t at = 0; at < all.size();) {
-		std::size_t end = all.find('\n', at);
-		if (end == std::string_view::npos)
-			end = all.size();
-		std::string_view line = all.substr(at, end - at);
-		at = end + 1;
-		const std::size_t open = line.find("[remote \"");
-		if (open == std::string_view::npos)
-			continue;
-		line.remove_prefix(open + 9);
-		const std::size_t close = line.find('"');
-		if (close != std::string_view::npos && close != 0)
-			out.emplace_back(line.substr(0, close));
-	}
-}
 
 // --- the registrations ------------------------------------------------------------
 
@@ -787,45 +608,16 @@ void offer_sources(spec::sources from, const provider_request& request, provider
 	if ((from & spec::shell_option) != 0)
 		offer_domain(request, sink, name_domain::option, pager_origin::option);
 	if ((from & spec::host) != 0)
-		for (const tl::small_string& host : shared_hosts().hosts(request.knowledge))
-			sink.add(host, pager_kind::word, "host");
+		offer_hosts(request, sink, {}, pager_kind::word);
 	if ((from & spec::widget) != 0)
 		offer_registry_names(sink, false);
 	if ((from & spec::keymap) != 0)
 		offer_registry_names(sink, true);
 
 	constexpr spec::sources kRepository =
-		spec::branch | spec::remote_branch | spec::remote | spec::tag;
-	if ((from & kRepository) == 0)
-		return;
-	git_repository repository;
-	if (!find_repository(request, repository))
-		return;
-	tl::vector<tl::small_string> names;
-	if ((from & spec::branch) != 0) {
-		read_refs(repository, "heads", names);
-		for (const tl::small_string& one : names)
-			sink.add(one, pager_kind::word, "branch", pager_origin::branch);
-	}
-	if ((from & spec::remote_branch) != 0) {
-		names.clear();
-		read_refs(repository, "remotes", names);
-		for (const tl::small_string& one : names)
-			if (!starts_with(one, "HEAD") && one.find("/HEAD") == std::string_view::npos)
-				sink.add(one, pager_kind::word, "remote branch", pager_origin::branch);
-	}
-	if ((from & spec::tag) != 0) {
-		names.clear();
-		read_refs(repository, "tags", names);
-		for (const tl::small_string& one : names)
-			sink.add(one, pager_kind::word, "tag", pager_origin::branch);
-	}
-	if ((from & spec::remote) != 0) {
-		names.clear();
-		read_remotes(repository, names);
-		for (const tl::small_string& one : names)
-			sink.add(one, pager_kind::word, "remote", pager_origin::branch);
-	}
+		spec::branch | spec::remote_branch | spec::remote | spec::tag | spec::stash;
+	if ((from & kRepository) != 0 && request.refs != nullptr)
+		request.refs->offer(from, request, sink);
 }
 
 std::size_t wrapped_command(std::span<const std::string_view> words) noexcept {

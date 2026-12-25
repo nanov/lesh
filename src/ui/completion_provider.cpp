@@ -2,7 +2,10 @@
 
 #include "ui/fish_completion.h"
 #include "ui/git_completion.h"
+#include "ui/git_refs.h"
 #include "ui/spec_completion.h"
+
+#include <algorithm>
 
 namespace lesh::ui {
 
@@ -25,8 +28,48 @@ std::string_view provider_request::command() const noexcept {
 	return name;
 }
 
+bool start_directory(const provider_request& request, tl::small_string& into) {
+	std::string_view pwd;
+	if (request.knowledge == nullptr || !request.knowledge->variable("PWD", pwd)
+	    || !pwd.starts_with('/'))
+		return false;
+	while (pwd.size() > 1 && pwd.back() == '/')
+		pwd.remove_suffix(1);
+	into.assign(pwd);
+	return true;
+}
+
+bool go_to(const provider_request& request, std::string_view value, tl::small_string& at) {
+	std::string_view home;
+	if (value.find_first_of("$`*?[") != std::string_view::npos)
+		return false;
+	if (value.starts_with('~')) {
+		if ((value.size() > 1 && value[1] != '/') || request.knowledge == nullptr
+		    || !request.knowledge->variable("HOME", home) || !home.starts_with('/'))
+			return false;
+		at.assign(home);
+		value.remove_prefix(1);
+	} else if (value.starts_with('/')) {
+		at.clear();
+	}
+	while (!at.empty() && at.back() == '/')
+		at.pop_back();
+	while (!value.empty()) {
+		const std::string_view part = value.substr(0, value.find('/'));
+		value.remove_prefix(std::min(part.size() + 1, value.size()));
+		if (part == "..")
+			at.resize(at.empty() ? 0 : at.rfind('/'));
+		else if (!part.empty() && part != ".")
+			at.append("/").append(part);
+	}
+	if (at.empty())
+		at.push_back('/');
+	return true;
+}
+
 provider_registry::provider_registry() noexcept
-	: _fish(tl::make_unique<fish_completions>()), _git(tl::make_unique<git_completion>()) {
+	: _fish(tl::make_unique<fish_completions>()), _git(tl::make_unique<git_completion>()),
+	  _refs(tl::make_unique<git_refs>()) {
 	register_core_providers(*this);
 	_git->set_fish(_fish.get());
 	set_core("git", _git.get());
@@ -115,7 +158,15 @@ void provider_registry::on_work(owe_fn owe, void* userdata) noexcept {
 	if (_fish != nullptr)
 		_fish->defer_stores(owe, userdata);
 	_git->on_work(owe, userdata);
+	_refs->on_work(owe, userdata);
 }
+
+void provider_registry::on_source_done(owe_fn ready, void* userdata) noexcept {
+	_git->on_changes(ready, userdata);
+	_refs->on_read(ready, userdata);
+}
+
+bool provider_registry::read_step() { return _refs->step(); }
 
 void provider_registry::word_begins(const provider_request& request) {
 	if (request.command() == "git")
@@ -130,6 +181,7 @@ void provider_registry::command_boundary() noexcept {
 	if (_fish != nullptr)
 		_fish->command_boundary();
 	_git->command_boundary();
+	_refs->command_boundary();
 }
 
 bool provider_registry::dispatch(const provider_request& request, provider_sink& sink,

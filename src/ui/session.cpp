@@ -1088,7 +1088,7 @@ session::session(runtime::shell_state& state, tl::buffer_pool& pool,
 			return me._loop.run_aside(spec, me._state, done, userdata);
 		},
 		this);
-	_completion_providers.git().on_changes(
+	_completion_providers.on_source_done(
 		[](void* self) noexcept { static_cast<session*>(self)->_loop.completion_source_done(); }, this);
 	_slow.set_runner(
 		[](void* self, const lua::run_spec& spec, slow_paths::done_fn done, void* userdata) {
@@ -1341,6 +1341,9 @@ bool session::idle_step(void* self) {
 	if (!any)
 		me._directories.cancel_warm();
 	else if (!me._directories.warm_step(path))
+		return false;
+	// A large repository, for the list that waits for its branches (#407).
+	if (me._completion_providers.read_step())
 		return false;
 	// WHAT ASKS A PROGRAM, one at a time (#464): whoever is second is owed again
 	// when the first is over. A file that may not answer (#474) comes first, for

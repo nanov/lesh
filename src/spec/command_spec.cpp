@@ -23,7 +23,7 @@ constexpr source_row kSources[] = {
 	{alias, "alias"},       {function, "function"},     {shell_option, "shell_option"},
 	{host, "host"},         {branch, "branch"},         {remote_branch, "remote_branch"},
 	{remote, "remote"},     {widget, "widget"},         {keymap, "keymap"},
-	{tag, "tag"},
+	{tag, "tag"},           {stash, "stash"},
 };
 
 [[nodiscard]] bool starts_with(std::string_view text, std::string_view head) noexcept {

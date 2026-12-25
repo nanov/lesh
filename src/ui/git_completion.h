@@ -93,6 +93,13 @@ private:
 	};
 	changes offer_changes(const provider_request& request, const spec::position& at,
 	                      provider_sink& sink) const;
+	// What stands after a subcommand whose names its spec cannot tell apart
+	// (#407): `tag -d` takes tags, `push --delete origin` branches of there.
+	bool offer_names(const provider_request& request, const spec::position& at,
+	                 provider_sink& sink) const;
+	// `request` with the alias it uses in its place, and with where git looks.
+	// False when it is in a repository that only the shell can name.
+	bool meant(provider_request& request) const;
 	static void answered(void* self, const lua::run_outcome& outcome);
 	static void changes_answered(void* self, const lua::run_outcome& outcome);
 	void take_changes(const lua::run_outcome* outcome);

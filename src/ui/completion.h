@@ -393,8 +393,9 @@ private:
 	void gather_names(name_domain which, leshper::pager_kind kind, const gather_pass& pass,
 	                  tl::vector<candidate>& out, tl::vector<tl::small_string>& scratch) const;
 	// The three tables plus the `$PATH` walk.
+	// `programs` leaves the tables out.
 	void gather_commands(const gather_pass& pass, tl::vector<candidate>& out,
-	                     tl::vector<tl::small_string>& scratch) const;
+	                     tl::vector<tl::small_string>& scratch, bool programs = false) const;
 	// `dirs_only` keeps the directories (#308's `cd`); a non-empty `base` is
 	// where a relative `directory` is read from instead of the working
 	// directory (CDPATH).
@@ -438,6 +439,7 @@ private:
 		leshper::pager_kind kind = leshper::pager_kind::word;
 		std::uint8_t origin = 0;
 		bool replacement = false;
+		std::uint32_t order = 0;  // its place, for a provider that has one (#407)
 	};
 	// The words of the command `at` belongs to with its aliases in place, `word`
 	// last, into `_words`. `command`: `word` names one, after an alias that ends
@@ -479,6 +481,7 @@ private:
 		bool want_files = false;
 		bool want_directories = false;
 		bool want_commands = false;
+		bool only_programs = false;
 		bool files_if_nothing = false;
 		std::string_view first;  // `put_first`'s literal
 		bool subcommands = false;
