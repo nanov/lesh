@@ -105,6 +105,11 @@ public:
 		return _state;
 	}
 
+	[[nodiscard]] bool braceccl() const override {
+		assert_readable();
+		return _state->opts().on(runtime::zsh_opt::opt::braceccl);
+	}
+
 	[[nodiscard]] std::string_view own_path() const override { return _state->own_path(); }
 	[[nodiscard]] bool ui_settings_generation(std::uint64_t& out) const override {
 		out = _state->ui_settings_generation();

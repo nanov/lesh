@@ -426,6 +426,21 @@ TEST(UiCompleteProviders, WrappersCompleteACommandThenDelegate) {
 	f.directories.file("/bin", "gzip", true);
 	EXPECT_EQ(fixture::texts(f.run("sudo g")), (std::vector<std::string>{"git", "gzip"}));
 	EXPECT_EQ(fixture::texts(f.run("sudo -u root g")), (std::vector<std::string>{"git", "gzip"}));
+	// Only what they can run (#407): a builtin, a function and an alias are the
+	// shell's own.
+	f.shell.define(name_domain::builtin, {{"getopts", ""}});
+	f.shell.define(name_domain::function, {{"greet", ""}});
+	f.shell.define(name_domain::alias, {{"gst", ""}});
+	for (const char* line : {"sudo g", "doas g", "env A=1 g", "sudo A=1 g", "nohup g", "xargs g"})
+		EXPECT_EQ(fixture::texts(f.run(line)), (std::vector<std::string>{"git", "gzip"})) << line;
+	EXPECT_EQ(fixture::texts(f.run("time g")).size(), 5u);
+	for (const name_domain table : {name_domain::builtin, name_domain::function, name_domain::alias})
+		f.shell.define(table, {});
+	// An alias behind `sudo` stands for itself, as in zsh; in front of it it does not.
+	f.shell.named.regular = {{"root", "sudo -u root"}, {"g", "git"}};
+	EXPECT_EQ(fixture::texts(f.run("root git chec")), (std::vector<std::string>{"checkout"}));
+	EXPECT_EQ(fixture::texts(f.run("g chec")), (std::vector<std::string>{"checkout"}));
+	f.shell.named.regular.clear();
 	const completion_result delegated = f.run("sudo -u root git chec");
 	EXPECT_EQ(fixture::texts(delegated), (std::vector<std::string>{"checkout"}));
 	EXPECT_EQ(fixture::description_of(delegated, "checkout"), "switch branches or restore files");
@@ -459,6 +474,8 @@ TEST(UiCompleteProviders, SshAndScpOfferHostsFromTheConfigAndKnownHosts) {
 	const std::vector<std::string> copies = fixture::texts(f.run("scp al"));
 	EXPECT_EQ(copies, (std::vector<std::string>{"alpha", "alpha.txt", "alpha:"}));
 	EXPECT_TRUE(fixture::texts(f.run("scp alpha:/e")).empty()) << "a remote path is the remote's";
+	EXPECT_EQ(fixture::texts(f.run("scp notes.md me@al")), (std::vector<std::string>{"me@alpha:"}));
+	EXPECT_EQ(fixture::texts(f.run("sudo ssh -p 22 me@")).size(), 7u);
 }
 
 TEST(UiCompleteProviders, GitOffersSubcommandsBranchesAndRemotes) {
@@ -483,7 +500,10 @@ TEST(UiCompleteProviders, GitOffersSubcommandsBranchesAndRemotes) {
 	          "apply commits from elsewhere");
 	const completion_result branches = f.run("git switch ");
 	EXPECT_EQ(fixture::texts(branches),
-	          (std::vector<std::string>{"feature/x", "main", "old", "origin/main"}));
+	          (std::vector<std::string>{"feature/x", "main", "old"}))
+		<< "`origin/main` is there already, as `main`";
+	EXPECT_EQ(fixture::texts(f.run("git merge ")),
+	          (std::vector<std::string>{"feature/x", "main", "old", "origin/main", "v1"}));
 	ASSERT_FALSE(branches.candidates.empty());
 	EXPECT_EQ(branches.candidates[0].origin, static_cast<std::uint8_t>(pager_origin::branch));
 	// A branch with a slash replaces only what follows the slash.

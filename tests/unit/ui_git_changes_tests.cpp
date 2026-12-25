@@ -274,8 +274,9 @@ TEST_F(UiGitChanges, EachSubcommandGetsWhatItTakes) {
 	EXPECT_EQ(f.told("git restore -S ")["."], "everything staged here");
 	EXPECT_EQ(f.offered("git checkout -- "), (strings{"both", "deleted", "modified", "sub/inner"}));
 	EXPECT_EQ(f.offered("git diff -- "), (strings{"both", "deleted", "modified", "sub/inner"}));
-	// A branch may stand there too, and a file that is gone may not.
-	EXPECT_EQ(f.offered("git diff "), (strings{"both", "main", "modified", "sub/inner"}));
+	// A branch may stand there too, behind the files (#407), and a file that is
+	// gone may not.
+	EXPECT_EQ(f.offered("git diff "), (strings{"both", "modified", "sub/inner", "main"}));
 	EXPECT_EQ(f.offered("git diff --cached -- "), (strings{"added", "both", "removed", "staged"}));
 	EXPECT_EQ(f.offered("git stash push -- "),
 	          (strings{"added", "both", "deleted", "modified", "staged", "sub/inner"}));
@@ -305,7 +306,7 @@ TEST_F(UiGitChanges, ResetOffersWhatIsStaged) {
 	ASSERT_EQ(f.git("branch topic"), 0);
 	// The first word may be a commit, and git takes a file that is gone only
 	// behind a `--` or another word.
-	EXPECT_EQ(f.offered("git reset "), (strings{"added", "both", "main", "staged", "topic"}));
+	EXPECT_EQ(f.offered("git reset "), (strings{"added", "both", "staged", "main", "topic"}));
 	const strings staged{"added", "both", "removed", "staged"};
 	EXPECT_EQ(f.offered("git reset -- "), staged);
 	EXPECT_EQ(f.offered("git reset HEAD "), staged);
@@ -313,7 +314,7 @@ TEST_F(UiGitChanges, ResetOffersWhatIsStaged) {
 	EXPECT_EQ(f.offered("git reset -q @ "), staged);
 	EXPECT_EQ(f.offered("git reset both "), (strings{"added", "removed", "staged"}));
 	EXPECT_EQ(f.offered("git reset HEAD re"), (strings{"removed"}));
-	EXPECT_EQ(f.offered("git reset -p "), (strings{"added", "both", "main", "staged", "topic"}));
+	EXPECT_EQ(f.offered("git reset -p "), (strings{"added", "both", "staged", "main", "topic"}));
 	auto told = f.told("git reset HEAD ");
 	EXPECT_EQ(told["added"], "new");
 	EXPECT_EQ(told["both"], "modified");
@@ -340,7 +341,7 @@ TEST_F(UiGitChanges, ResetWithFilesThatAreNotWhereTheIndexHasThem) {
 	std::filesystem::remove(f.repo + "/staged");
 	// Out of the index only, alone and with its directory: still files.
 	ASSERT_EQ(f.git("rm -q --cached modified sub/inner"), 0);
-	EXPECT_EQ(f.offered("git reset "), (strings{"added", "both", "main", "modified", "named", "sub/inner"}));
+	EXPECT_EQ(f.offered("git reset "), (strings{"added", "both", "modified", "named", "sub/inner", "main"}));
 	EXPECT_EQ(f.offered("git reset -- "), (strings{"added", "both", "kept", "modified", "named", "removed",
 	                                               "staged", "sub/inner"}));
 	// Each of them is one git takes.

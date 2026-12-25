@@ -4,6 +4,7 @@
 #include "spec/command_spec.h"
 #include "ui/fish_completion.h"
 #include "ui/git_options.h"
+#include "ui/git_refs.h"
 #include "ui/spec_cache.h"
 #include "ui/spec_completion.h"
 #include "substrate/file_watch.h"
@@ -298,6 +299,7 @@ private:
 			{"TAG", spec::tag},
 			{"REF", spec::branch | spec::remote_branch | spec::tag},
 			{"REMOTE", spec::remote},
+			{"STASH", spec::stash},
 		};
 		spec::sources from = 0;
 		for (std::string_view left = text; !left.empty();) {
@@ -432,6 +434,12 @@ struct git_completion::state {
 	bool outdated = false;      // another git was found meanwhile
 	git_changes changed;
 	bool asking_changes = false;
+
+	// The line with git's own alias in place (#407), and `-C` worked out.
+	tl::vector<std::string_view> words;
+	tl::vector<std::string_view> before;  // those of the alias before
+	tl::small_string alias_text;
+	tl::small_string directory;
 
 	// The git `$PATH` finds.
 	bool located = false;
@@ -968,10 +976,175 @@ void git_completion::word_begins(const provider_request& request) {
 		_owe(_owe_userdata);
 }
 
-bool git_completion::complete(const provider_request& request, provider_sink& sink) const {
-	state& s = state_for(request);
+namespace {
+
+// AN ALIAS'S WORDS, split as git does it: at blanks, with quotes and backslashes.
+// They are put into `text`, which the views are of. False for a quote left open.
+[[nodiscard]] bool split_alias(std::string_view value, tl::small_string& text,
+                               tl::vector<std::string_view>& words) {
+	// As long as `value` at most, so that the views stay.
+	const std::size_t begin = text.size();
+	text.reserve(begin + value.size());
+	std::size_t from = begin;
+	char quote = 0;
+	bool any = false;
+	const auto end_word = [&] {
+		if (any)
+			words.push_back(std::string_view{text}.substr(from));
+		from = text.size();
+		any = false;
+	};
+	for (std::size_t i = 0; i < value.size(); ++i) {
+		const char c = value[i];
+		if (quote == 0 && (c == ' ' || c == '\t' || c == '\n')) {
+			end_word();
+			continue;
+		}
+		any = true;
+		if (quote != 0 ? c == quote : c == '"' || c == '\'') {
+			quote = quote == 0 ? c : '\0';
+			continue;
+		}
+		if (c == '\\' && quote != '\'' && i + 1 < value.size())
+			++i;
+		text.push_back(value[i]);
+	}
+	end_word();
+	return quote == 0;
+}
+
+} // namespace
+
+bool git_completion::meant(provider_request& request) const {
+	state& s = *_state;
+	const std::string_view git = request.words[0];
+	s.alias_text.clear();
+	// Git goes from alias to alias, and refuses one that comes back to itself.
+	for (int hops = 0; hops < 8; ++hops) {
+		git_changes::place where;
+		tl::small_string home;
+		tl::inline_vector<std::string_view, 4> inside;
+		std::size_t at = 0;
+		if (!read_place(request, where, home, inside, at) && at < request.current)
+			return false;
+		if (!start_directory(request, s.directory))
+			return true;
+		for (const std::string_view one : where.inside)
+			if (!go_to(request, one, s.directory))
+				return false;
+		request.repository = s.directory;
+		if (at >= request.current)
+			return true;
+		// GIT'S OWN COMMANDS COME FIRST: an alias of such a name does nothing.
+		const std::string_view name = request.words[at];
+		if (s.spec->find_child(0, name) != spec::kNone)
+			return true;
+		std::string_view value;
+		for (const git_refs::pair& one : request.refs->aliases(request))
+			if (std::equal(one.name.begin(), one.name.end(), name.begin(), name.end(),
+			               [](char a, char b) { return a == (b >= 'A' && b <= 'Z' ? b + 32 : b); }))
+				value = one.value;
+		if (value.empty() || value.front() == '!')
+			return true;
+		std::swap(s.words, s.before);  // `request.words` may be of them
+		s.words.clear();
+		s.words.push_back(git);
+		for (std::size_t i = 1; i < at; ++i)
+			s.words.push_back(request.words[i]);
+		// The text grows by it, and what is there already must not move.
+		if (s.alias_text.capacity() - s.alias_text.size() < value.size()) {
+			if (hops != 0)
+				return true;
+			s.alias_text.reserve(std::max<std::size_t>(value.size() * 2, 4096));
+		}
+		if (!split_alias(value, s.alias_text, s.words))
+			return true;
+		for (std::size_t i = at + 1; i <= request.current; ++i)
+			s.words.push_back(request.words[i]);
+		request.words = {s.words.data(), s.words.size()};
+		request.current = s.words.size() - 1;
+	}
+	return true;
+}
+
+bool git_completion::leaves_the_current(const spec::position& at) const {
+	const spec::command_spec& spec = *_state->spec;
+	if (at.node == 0)
+		return false;
+	const tl::small_string command = path_of(spec, at.node);
+	if (command == "branch") {
+		const auto used = [&](std::string_view name) {
+			std::size_t joined = 0;
+			const spec::index found = spec.find_option(at.node, name, joined);
+			return found != spec::kNone && at.was_used(found);
+		};
+		return used("--delete") || used("-D");
+	}
+	return command == "switch" || command == "checkout" || command == "merge" || command == "rebase";
+}
+
+bool git_completion::offer_names(const provider_request& request, const spec::position& at,
+                                 provider_sink& sink) const {
+	const spec::command_spec& spec = *_state->spec;
+	if (at.node == 0 || at.options_ended || request.refs == nullptr)
+		return false;
+	const tl::small_string command = path_of(spec, at.node);
+	const auto used = [&](std::string_view name) {
+		std::size_t joined = 0;
+		const spec::index found = spec.find_option(at.node, name, joined);
+		return found != spec::kNone && at.was_used(found);
+	};
+	git_refs& names = *request.refs;
+	if (command == "switch") {
+		if (used("--orphan"))
+			return true;
+		// Without one of these it takes a branch and nothing else, and makes one
+		// for a branch that only a remote has.
+		if (used("--detach") || used("--create") || used("--force-create"))
+			names.offer(kCommits, request, sink);
+		else
+			names.offer_to_switch(request, sink);
+		return true;
+	}
+	if (command == "branch") {
+		constexpr std::string_view kOnBranches[] = {"--delete", "-D", "--move", "-M", "--copy", "-C"};
+		if (used("--remotes"))
+			names.offer(spec::remote_branch, request, sink);
+		// `git branch new main`: the second is where it starts.
+		else if (at.operand != 0
+		         && !std::any_of(std::begin(kOnBranches), std::end(kOnBranches), used))
+			names.offer(kCommits, request, sink);
+		else
+			names.offer(spec::branch, request, sink);
+		return true;
+	}
+	if (command == "tag" && (used("--delete") || used("--verify"))) {
+		names.offer(spec::tag, request, sink);
+		return true;
+	}
+	const bool deletes = command == "push" && used("--delete");
+	if (at.operand == 0 || !(deletes || command == "fetch" || command == "pull"))
+		return false;
+	// The branches of the remote that is named.
+	for (std::size_t i = 1; i < request.current; ++i) {
+		spec::position there;
+		spec::resolve(spec, request.words, i, there);
+		if (there.node == at.node && there.what == spec::position::kind::operand && there.operand == 0)
+			return names.offer_branches_of(request.words[i], request, sink);
+	}
+	return false;
+}
+
+bool git_completion::complete(const provider_request& asked, provider_sink& sink) const {
+	state& s = state_for(asked);
+	provider_request request = asked;
 	const spec::command_spec* const fish =
 		_fish == nullptr ? nullptr : _fish->spec("git", request.knowledge);
+
+	if (s.spec == nullptr)
+		s.build(fish);
+	if (request.refs != nullptr && !meant(request))
+		request.refs = nullptr;
 
 	// THE SUBCOMMANDS ON THE LINE are built when a line first names them.
 	spec::position at;
@@ -1017,11 +1190,17 @@ bool git_completion::complete(const provider_request& request, provider_sink& si
 		if (v.choice_count == 0 && (v.from == 0 || v.placeholder.empty()))
 			return false;
 	}
+	request.current_last = leaves_the_current(at);
 	if (at.what == spec::position::kind::operand && !at.subcommand
-	    && offer_changes(request, at, sink) == changes::offered)
+	    && (offer_names(request, at, sink) || offer_changes(request, at, sink) == changes::offered))
 		return true;
 	if (!complete_from_spec(*s.spec, request, sink))
 		return false;
+	if (at.what == spec::position::kind::operand && at.subcommand && at.node == 0
+	    && request.refs != nullptr)
+		for (const git_refs::pair& one : request.refs->aliases(request))
+			if (s.spec->find_child(0, one.name) == spec::kNone)
+				sink.add(one.name, leshper::pager_kind::word, one.value, leshper::pager_origin::alias);
 	if (at.what == spec::position::kind::option_name && fish != nullptr) {
 		const bool settled = std::find(s.settled.begin(), s.settled.end(), path_of(*s.spec, at.node))
 		                     != s.settled.end();

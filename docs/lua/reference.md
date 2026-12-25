@@ -397,6 +397,10 @@ since its last one. With `groups` on, a row moves to the top of its own group.
 The rows of a Lua function stay in place, and an open list keeps its order while
 you type. In a new shell with more than about 4000 history entries, the first
 command list still has the plain order: lesh counts the rest after it is drawn.
+Git's branches have an order of their own (#407): as you last used them, then
+remote branches and tags. The one you are on comes first, but last of the local
+ones after `switch`, `checkout`, `merge`, `rebase` and `branch -d`. Stash entries keep
+git's order.
 
 **The popup** (`lesh.complete{ popup = { ... } }`, #381). Its layout is
 configuration, as in blink.cmp and nvim-cmp:
@@ -684,7 +688,7 @@ its own and does not write these settings yet.
 `lesh.complete.provider(name, fn_or_table) -> handle` (#308) answers Tab for
 the words after command `name`. `"*"` registers the fallback, asked for a
 command nothing else answers. A user provider comes first, then lesh's own
-(cd, kill, git, ssh and the rest), then the command's fish completion file,
+(cd, kill, git, ssh, make, npm and the rest), then the command's fish completion file,
 then the fallback. Registering a name again replaces the first registration,
 whose handle then reports `alive() == false`. `handle:close()` removes it,
 and a config reload undoes it like any other registration. Without a line
