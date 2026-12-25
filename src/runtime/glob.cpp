@@ -571,6 +571,45 @@ bool numeric_before(std::string_view a, std::string_view b) noexcept {
 	return a.size() - i < b.size() - j;
 }
 
+// `(#i)/USR/BIN`: zsh's case flags hold for the rest of the word, and the walk
+// matches one component at a time, so each later one gets the flag of its own
+// (#486). A component of flags alone names nothing and goes.
+std::string_view carry_case_flag(tl::arena_blocks& blocks, std::string_view pattern) {
+	tl::small_string word;
+	char flag = 0;
+	for (size_t at = 0; at < pattern.size();) {
+		size_t end = pattern.find('/', at);
+		end = end == std::string_view::npos ? pattern.size() : end;
+		std::string_view component = pattern.substr(at, end - at);
+		char after = flag;
+		bool only_flags = !component.empty();
+		for (size_t i = 0; i < component.size();) {
+			size_t close = std::string_view::npos;
+			if (component[i] == '(' && i + 1 < component.size() && component[i + 1] == '#')
+				close = component.find(')', i);
+			if (close == std::string_view::npos) {
+				only_flags = false;
+				i += component[i] == '\\' ? 2 : 1;
+				continue;
+			}
+			for (const char c : component.substr(i + 2, close - i - 2))
+				if (c == 'i' || c == 'I' || c == 'l')
+					after = c;
+			i = close + 1;
+		}
+		if (!only_flags || (at == 0 && end == pattern.size())) {
+			if (flag != 0 && flag != 'I' && !component.empty() && component != "**" && component != "***")
+				word.append("(#").append(std::string_view{&flag, 1}).push_back(')');
+			word.append(component);
+		}
+		flag = after;
+		if (end < pattern.size())
+			word.push_back('/');
+		at = end + 1;
+	}
+	return intern(blocks, word.view());
+}
+
 // The walk. `dialect` is the matcher's, `q` zsh's qualifiers and `exclusion`
 // the extended program a pathname must not match; `forced` walks a word that
 // is no pattern, for a qualifier on a literal name.
@@ -593,6 +632,13 @@ bool expand_walk(tl::arena_blocks& blocks, std::string_view pattern,
 		return false;
 	if (pattern.empty()) [[unlikely]]
 		return q != nullptr;  // `(N)` alone: no file has no name
+
+	if ((dialect & pattern_extended) != 0) {
+		const size_t flag = pattern.find("(#");
+		if (flag != std::string_view::npos && pattern.find('/', flag) != std::string_view::npos)
+			[[unlikely]]
+			pattern = carry_case_flag(blocks, pattern);
+	}
 
 	const auto names_dialect = static_cast<uint8_t>(
 		(flags & glob_plain_names) != 0 ? dialect & ~pattern_nocase : dialect);

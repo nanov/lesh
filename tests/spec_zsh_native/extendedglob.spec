@@ -123,3 +123,7 @@ setopt kshglob
 [[ foo = !(foo)* ]] && echo 4
 [[ foob = !(foo)b* ]] || echo 5
 [[ +fours = +* ]] && echo 6
+
+--- a case flag holds for the later parts of a path (#486)
+setopt extendedglob; print -l (#i)/USR/BIN/AWK (#i)/U*/(#I)bin /(#i)USR/BIN (#i)/USR/**/AWK(N)
+print -l /usr/(#i)BIN/AWK (#l)/USR/usr(N) end
