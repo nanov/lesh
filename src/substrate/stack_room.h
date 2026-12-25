@@ -16,7 +16,9 @@
 // below the last check needs to report the error and to unwind: a builtin, a
 // library call, a signal handler. tools/stack_frames.py computes it from the
 // release binary: the deepest path through the call graph with the checked
-// functions taken out.
+// functions taken out. The sanitized build's frames are several times as large.
+// Its reserve is a quarter of a reactor fiber's 1 MB, which leaves the editor's
+// deepest parse the rest (ParserStack asserts that it fits).
 
 #include <cstddef>
 
@@ -28,7 +30,7 @@ namespace lesh::stack_room {
 #endif
 #endif
 #if defined(LESH_STACK_ROOM_ASAN)
-inline constexpr std::size_t kReserve = std::size_t{384} * 1024;
+inline constexpr std::size_t kReserve = std::size_t{256} * 1024;
 #else
 inline constexpr std::size_t kReserve = std::size_t{128} * 1024;
 #endif
