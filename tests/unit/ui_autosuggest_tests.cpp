@@ -12,9 +12,12 @@
 #include "ui_fakes.h"
 
 #include <gtest/gtest.h>
+#include <unistd.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <string>
 #include <string_view>
@@ -390,6 +393,95 @@ TEST(UiAutosuggest, TheComputePathTakesNothingFromTheHeapOverTheRealStore) {
 	EXPECT_EQ(counters.heap_allocations, heap_before);
 	EXPECT_EQ(lesh::ui::history::store::scratch_growths(), growths_before);
 	EXPECT_EQ(again.size(), 1u);
+}
+
+// The answer of the last walk is used again while more is typed (#334), so what
+// must not happen is an old answer after the history or the line went elsewhere.
+TEST(UiAutosuggest, AKeptAnswerFollowsTheLineAndTheHistory) {
+	lesh::ui::history::store storage;
+	const auto record = [&](const char* entry) {
+		ASSERT_NE(storage.add(entry, "/tmp"), lesh::ui::history::add_status::rejected);
+		storage.resolve_pending(0);
+	};
+	record("git stash pop");
+	record("git status");
+	record("git status");
+
+	registry reg;
+	loop_harness loop{reg};
+	owned_autosuggester self{&storage};
+	ASSERT_EQ(register_autosuggester(reg, self.get()), 1u);
+	const auto suggested = [&](std::string_view typed) -> std::string {
+		const lesh::leshper::state s = suggest_fixture::line(typed);
+		const lesh::tl::vector<reactor_batch> batches =
+			loop.react(s, LESH_EVENT_BUFFER_CHANGED);
+		return batches.size() == 1 && batches[0].proposals.size() == 1
+		       ? std::string{std::string_view{batches[0].proposals[0].bytes}} : std::string{};
+	};
+
+	EXPECT_EQ(suggested("g"), "git status");
+	EXPECT_EQ(suggested("git st"), "git status");
+	EXPECT_EQ(suggested("git status"), "");        // the whole line: nothing is longer
+	EXPECT_EQ(suggested("git sta"), "git status");  // back, after an answer of none
+	EXPECT_EQ(suggested("git stas"), "git stash pop");  // the kept one no longer fits
+	EXPECT_EQ(suggested("make"), "");
+	EXPECT_EQ(suggested("make t"), "");
+	record("make test");
+	EXPECT_EQ(suggested("make te"), "make test");
+	record("make tea");
+	EXPECT_EQ(suggested("make te"), "make tea");
+	EXPECT_EQ(suggested("make t"), "make tea");
+}
+
+// The walk that skips the dedup finds what the one with it finds first, in all
+// the tiers, before a vacuum and after it.
+TEST(UiAutosuggest, ThePrefixWalkKeepsTheHistorysOrder) {
+	const std::string dir = ::testing::TempDir() + "lesh-prefix-walk-" + std::to_string(::getpid());
+	std::filesystem::remove_all(dir);
+	std::filesystem::create_directories(dir);
+	{
+		lesh::ui::history::store mine;
+		lesh::ui::history::store other;
+		(void)mine.open(dir);
+		(void)other.open(dir);
+		const auto check = [&](const char* when) {
+			const lesh::ui::history_source& source = mine;
+			for (const std::string_view prefix : {"", "a", "a1", "b", "b2", "zz"}) {
+				std::vector<std::string> plain;
+				source.for_each_newest_first([&](std::string_view one) {
+					if (one.starts_with(prefix))
+						plain.emplace_back(one);
+					return true;
+				});
+				std::vector<std::string> walked;
+				EXPECT_TRUE(source.for_each_with_prefix(prefix, [&](std::string_view one) {
+					const std::string text{one};
+					if (std::find(walked.begin(), walked.end(), text) == walked.end())
+						walked.push_back(text);
+					return true;
+				}, [] { return false; }));
+				EXPECT_EQ(walked, plain) << when << " '" << prefix << "'";
+			}
+		};
+		const auto run = [](lesh::ui::history::store& in, std::string_view text) {
+			(void)in.add(text, "/tmp");
+			in.resolve_pending(0);
+		};
+		for (int i = 0; i < 6; ++i) {
+			run(mine, "a" + std::to_string(i % 4));
+			run(other, "b" + std::to_string(i % 3));
+			run(other, "a" + std::to_string(i));
+		}
+		mine.drain_watch();
+		check("logged");
+		(void)mine.vacuum_now();
+		check("archived");
+		run(mine, "a1");
+		run(other, "b9");
+		mine.drain_watch();
+		check("after");
+	}
+	std::filesystem::remove_all(dir);
 }
 
 // ---------------------------------------------------------------------------

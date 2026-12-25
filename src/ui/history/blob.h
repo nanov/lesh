@@ -293,6 +293,8 @@ public:
 
 	// Undefined for `index >= size()`, exactly as `std::span::operator[]` is.
 	[[nodiscard]] record operator[](std::size_t index) const noexcept;
+	// Its `cmd` alone, for a walk that reads no more of most records.
+	[[nodiscard]] std::span<const std::byte> command(std::size_t index) const noexcept;
 
 	[[nodiscard]] iterator begin() const noexcept { return {_blob, 0}; }
 	[[nodiscard]] iterator end() const noexcept { return {_blob, _count}; }
@@ -435,6 +437,7 @@ private:
 	// Out of line because unpacking a record needs the generated accessors, and
 	// they are not in this header. Undefined for `index >= _count`.
 	[[nodiscard]] record record_at(std::size_t index) const noexcept;
+	[[nodiscard]] std::span<const std::byte> command_at(std::size_t index) const noexcept;
 
 	// The whole of `open` and `open_copied`; `copy` chooses `read` over `mmap`
 	// and nothing else differs. One body, so the identifier check, the Verifier
@@ -465,6 +468,10 @@ private:
 
 inline record record_range::operator[](std::size_t index) const noexcept {
 	return _blob->record_at(index);
+}
+
+inline std::span<const std::byte> record_range::command(std::size_t index) const noexcept {
+	return _blob->command_at(index);
 }
 
 inline record record_range::iterator::operator*() const noexcept {

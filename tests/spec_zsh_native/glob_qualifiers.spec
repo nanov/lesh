@@ -79,3 +79,14 @@ unsetopt bareglobqual; echo a(b|.) ; rm -r $d
 --- shglob turns the group and `**` off
 d=$(mktemp -d); cd $d; mkdir s; touch ab s/f
 setopt shglob; echo **/f; echo s/*; rm -r $d
+
+--- the kind of a file, a link and a dead link, followed and negated
+d=$(mktemp -d); cd $d; mkdir s s/t; touch s/f s/t/f .h; mkfifo s/p; ln -s s ls; ln -s s/f lf; ln -s no ld
+echo *(.N) / *(/N) / *(@N) / *(pN) / *(.DN)
+echo *(-.) / *(-/) / *(-@) / *(^/) / *(^-/) / *(^@) / *(/,@)
+echo **/*(.) / **/*(/) / **/*(@) / **/*(p,/) / ***/f(.) / s/**/*(/); rm -r $d
+
+--- `**/` with the last component in one read
+d=$(mktemp -d); cd $d; mkdir -p a/b/c .x/y a/.z q; touch a/1.c a/b/2.c a/b/c/3.c .x/4.c .x/y/5.c a/.z/6.c 7.c .8.c
+chmod 000 q; echo **/*.c; echo **/.*; echo **/[a-c]; echo a/**/*.c */**/c/*; echo **/b/**/*.c
+setopt globdots; echo **/*.c; chmod 700 q; rm -r $d

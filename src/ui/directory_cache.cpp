@@ -7,8 +7,14 @@
 #include <cerrno>
 #include <cstring>
 #include <dirent.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <sys/attr.h>
+#include <sys/mount.h>
+#include <sys/vnode.h>
+#endif
 
 namespace lesh::ui {
 
@@ -18,6 +24,10 @@ namespace {
 // is DECLINED - no kind bits - rather than truncated into a different file's
 // name (`editor_host.cpp`'s rule).
 constexpr std::size_t kPathBytes = 4096;
+
+// The epoch of what `learn_kinds` found for a listing that has none: such a
+// listing is read again for every use, so it holds for this one.
+constexpr std::uint32_t kThisRead = UINT32_MAX;
 
 [[nodiscard]] bool is_absolute(std::string_view directory) noexcept {
 	return !directory.empty() && directory.front() == '/';
@@ -158,6 +168,7 @@ void directory_listing::clear() noexcept {
 	_rows.clear();
 	_folded.clear();
 	_loaded = false;
+	_learned = 0;
 }
 
 void directory_listing::release() noexcept {
@@ -186,8 +197,38 @@ const directory_listing::row* directory_listing::find(std::string_view wanted) c
 	return (at != end() && name(*at) == wanted) ? at : nullptr;
 }
 
+bool directory_listing::is_file(const row& one) noexcept {
+#ifdef DT_UNKNOWN
+	return one.type == DT_REG;
+#else
+	(void)one;
+	return false;
+#endif
+}
+
+std::uint32_t directory_listing::epoch() const noexcept {
+	return _epoch != nullptr ? *_epoch : kThisRead;
+}
+
+bool directory_listing::wants_count() const noexcept {
+#ifdef __APPLE__
+	return !_told && _rows.size() >= 16 && _learned != epoch();
+#else
+	return false;
+#endif
+}
+
+void directory_listing::expect(std::size_t files) const noexcept {
+#ifdef __APPLE__
+	if (files >= _rows.size() / 4 && wants_count())
+		learn_kinds();
+#else
+	(void)files;
+#endif
+}
+
 std::uint8_t directory_listing::kind_of(const row& one) const noexcept {
-	if (_told || (_epoch != nullptr && one.epoch == *_epoch))
+	if (_told || one.epoch == epoch())
 		return one.kind;
 	std::uint8_t kind = 0;
 	// `d_type` WHERE IT IS TRUSTWORTHY, `stat` where it is not - the rule and the
@@ -242,6 +283,66 @@ std::uint8_t directory_listing::kind_of(const row& one) const noexcept {
 		one.epoch = *_epoch;
 	return kind;
 }
+
+#ifdef __APPLE__
+// `getattrlistbulk` answers `access` for each entry it lists. One `access` costs
+// 150 thousand instructions here and one row of this 8 thousand, so a directory
+// of 10000 files takes 8 ms where asking for each took 65. (In /usr/bin a row
+// costs 20 thousand and an `access` 70, hence `expect`'s quarter.)
+//
+// Only what `d_type` called a regular file, by the name it was listed under. The
+// rest - a link, a file made since - `kind_of` asks for itself, and so does it
+// all where this fails or is not the same question: a mount that runs nothing,
+// and a set-uid shell, whose `access` asks for the other user.
+void directory_listing::learn_kinds() const noexcept {
+	_learned = epoch();
+	const int fd = ::open(_path.empty() ? "." : _path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (fd < 0)
+		return;
+	struct ::statfs mount {};
+	if (::getuid() != ::geteuid() || ::fstatfs(fd, &mount) != 0
+	    || (mount.f_flags & MNT_NOEXEC) != 0) {
+		::close(fd);
+		return;
+	}
+	struct ::attrlist want {};
+	want.bitmapcount = ATTR_BIT_MAP_COUNT;
+	want.commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_OBJTYPE | ATTR_CMN_USERACCESS;
+	// The kernel packs them in this order, four bytes aligned.
+	struct entry {
+		std::uint32_t length;
+		::attribute_set_t returned;
+		::attrreference_t name;
+		::fsobj_type_t type;
+		std::uint32_t access;
+	};
+	tl::small_string buffer;
+	buffer.resize(32u * 1024u);
+	for (;;) {
+		const int count = ::getattrlistbulk(fd, &want, buffer.data(), buffer.size(), 0);
+		if (count <= 0)
+			break;
+		const char* at = buffer.data();
+		for (int i = 0; i < count; ++i) {
+			std::uint32_t length = 0;
+			std::memcpy(&length, at, sizeof(length));
+			entry one {};
+			std::memcpy(&one, at, std::min<std::size_t>(length, sizeof(one)));
+			const char* const name = at + offsetof(entry, name) + one.name.attr_dataoffset;
+			at += length;
+			if ((one.returned.commonattr & want.commonattr) != want.commonattr || one.type != VREG
+			    || one.name.attr_length == 0)
+				continue;
+			const row* const found = find({name, one.name.attr_length - 1});
+			if (found == nullptr || found->type != DT_REG)
+				continue;
+			found->kind = (one.access & X_OK) != 0 ? entry_executable : std::uint8_t{0};
+			found->epoch = _learned;
+		}
+	}
+	::close(fd);
+}
+#endif
 
 // ---------------------------------------------------------------------------
 // The cache

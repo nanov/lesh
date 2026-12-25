@@ -146,6 +146,16 @@ public:
 	// indirect call where a `std::function` cost one through its own dispatch.
 	virtual void for_each_newest_first(tl::function_ref<bool(std::string_view)> fn) const = 0;
 
+	// WHAT THE AUTOSUGGESTER ASKS (#334): the entries that start with `prefix`,
+	// newest first, until `fn` answers false. The same entry may come twice, which
+	// changes nothing for who takes the first that fits, and is what lets the
+	// store skip hashing every line it holds. `cancelled` is asked before the
+	// first entry and every `history_search::poll_every` after it; answers false
+	// when it stopped the walk.
+	[[nodiscard]] virtual bool for_each_with_prefix(std::string_view prefix,
+	                                                tl::function_ref<bool(std::string_view)> fn,
+	                                                tl::function_ref<bool()> cancelled) const;
+
 	// A held walk over this history as it is NOW (#253).
 	//
 	// THE DEFAULT COPIES: it runs `for_each_newest_first` once, into strings the
