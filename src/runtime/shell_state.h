@@ -275,6 +275,7 @@ public:
 	[[nodiscard]] origin option_origin(std::string_view name) const;
 
 	bool assign_parameter(std::string_view name, std::string_view value) override;
+	void assign_integer(std::string_view name, int64_t value) override;
 	bool assign_array(std::string_view name,
 	                  std::span<const std::string_view> elements) override;
 	bool assign_key(std::string_view name, std::string_view key,
@@ -1404,6 +1405,14 @@ public:
 		return *f;
 	}
 
+	// Whether a `.` or a startup file is being read, below any number of evals.
+	[[nodiscard]] bool in_sourced_file() const noexcept {
+		for (const call_frame* f = _call_frame; f != nullptr; f = f->outer)
+			if (f->what == call_frame::kind::file || f->what == call_frame::kind::startup)
+				return true;
+		return false;
+	}
+
 	// Whether this shell reads its commands from standard input: neither `-c`
 	// nor a script operand. zsh's SHIN_STDIN, which `setopt` lists from here.
 	[[nodiscard]] bool reads_commands_from_stdin() const noexcept { return _reads_stdin; }
@@ -1587,6 +1596,8 @@ public:
 	// False when OPTIND is readonly, which POSIX XBD 8.1 lets getopts fail over
 	// rather than ignore - and dash does fail, so the offset is left alone too.
 	[[nodiscard]] bool set_optind(size_t index, size_t offset);
+	// OPTIND and OPTARG, which zsh's getopts writes though they are readonly.
+	[[nodiscard]] bool set_for_getopts(std::string_view name, std::string_view value);
 
 	// zsh's getopts frame: a function call starts its own parse, OPTIND 1 and
 	// no offset, and the caller's comes back on return - unless posixbuiltins
@@ -1898,6 +1909,13 @@ public:
 		return (_emulation.shell == emulation::bash || _pid_in_table) &&
 		       (_function_reads_pid || names_own_pid(code));
 	}
+	// A TRAPEXIT the `$( )` or `<( )` about to start runs at its end, as zsh's
+	// do and a `( )` does not (#482). A function hides the trap of its caller.
+	[[nodiscard]] bool substitution_runs_exit_function() const noexcept {
+		return _signals.exit_is_function() && like_zsh() &&
+		       (_signals.exit_level() == scope_level() ||
+		        (_signals.exit_level() == 0 && _options.on(zsh_opt::opt::posixtraps)));
+	}
 	void set_runs_command_string(bool on) noexcept { _runs_command_string = on; }
 	[[nodiscard]] bool runs_command_string() const noexcept { return _runs_command_string; }
 	// Its start as bash's: the option lists the environment brought are taken
@@ -2169,6 +2187,15 @@ public:
 	// redefine the function, and an insertion rehashes. The copy is also what keeps
 	// the body alive if the call replaces or unsets it.
 	[[nodiscard]] const function_definition* lookup_function(std::string_view name) const;
+	// The function a command the search does not find runs: zsh's
+	// command_not_found_handler, or bash's command_not_found_handle.
+	[[nodiscard]] const char* not_found_function() const noexcept {
+		return _emulation.shell == emulation::bash ? "command_not_found_handle"
+		                                           : "command_not_found_handler";
+	}
+	[[nodiscard]] const function_definition* not_found_handler() const {
+		return lookup_function(not_found_function());
+	}
 	[[nodiscard]] bool has_function(std::string_view name) const {
 		return lookup_function(name) != nullptr;
 	}

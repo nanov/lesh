@@ -402,6 +402,29 @@ TEST_F(ExecutorSpawnEquivalence, Status) {
 	EXPECT_EQ(run("/usr/bin/false; echo $?; /bin/sh -c 'exit 7'; echo $?\n").out, "1\n7\n");
 }
 
+TEST_F(ExecutorSpawnLane, ACommandThatIsFoundSpawnsWithAHandlerDefined) {
+	// #384: only a name the search does not find needs the forked child.
+	EXPECT_EQ(spawned("command_not_found_handler() { return 5; }; sleep 0; /usr/bin/true; :"), 2u);
+	EXPECT_EQ(spawned("nosuch_384"), 0u);
+	EXPECT_EQ(last_status, 5);
+	EXPECT_EQ(spawned("PATH=/usr/bin:/bin sleep 0"), 0u);
+	EXPECT_EQ(last_status, 0);
+}
+
+TEST_F(ExecutorSpawnEquivalence, ACommandThatIsNotFoundRunsTheHandler) {
+	const std::string body = "() { echo \"h $* $A\"; /bin/echo ext; return 5; }\n"
+	                         "A=1 nosuch a; echo $?; nosuch b | cat; x=$(nosuch c); echo \"$? $x\"\n"
+	                         "nosuch d & wait $!; echo $?; (nosuch e; echo $?) >f; cat f; nosuch g\n";
+	const std::string expected = "h nosuch a 1\next\n5\nh nosuch b \next\n5 h nosuch c \next\nh nosuch d \next\n5\n"
+	                             "h nosuch e \next\n5\nh nosuch g \next\n";
+	const outcome zsh = run("command_not_found_handler" + body);
+	EXPECT_EQ(zsh.out, expected);
+	EXPECT_EQ(zsh.status, 5);
+	const outcome bash = run("command_not_found_handle" + body, "", "--emulate bash");
+	EXPECT_EQ(bash.out, expected);
+	EXPECT_EQ(bash.status, 5);
+}
+
 TEST_F(ExecutorSpawnEquivalence, KilledBySignal) {
 	EXPECT_EQ(run("/bin/sh -c 'kill -TERM $$'; echo $?\n/bin/sh -c 'kill -KILL $$'; echo $?\n").out,
 	          "143\n137\n");

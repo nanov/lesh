@@ -994,8 +994,10 @@ TEST(ShellStateUnique, AnyRunOfWritesLeavesTheFirstOfEqualElements) {
 			} else if (kind == 5) {
 				const size_t at = below(model.size() + 1);
 				ASSERT_TRUE(state.clear_element("path", static_cast<int64_t>(at + 1)));
-				if (at < model.size())
+				if (at < model.size()) {
 					model[at].clear();
+					dedup();
+				}
 			} else if (kind == 6) {
 				std::string joined = "x2";
 				model = {"x2"};

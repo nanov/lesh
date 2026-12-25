@@ -67,6 +67,8 @@ struct job {
 	void append_text(tl::string& out) const;
 	// What waitpid said of one of its processes. True when it was one.
 	bool note(pid_t pid, int wait_status) noexcept;
+	// A SIGCONT was sent: what of it was stopped is running.
+	void goes_on() noexcept;
 };
 
 // Which shell's formats and messages.

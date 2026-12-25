@@ -479,11 +479,7 @@ void tree_walking_executor::await_stages(pid_t group, std::span<const pid_t> pid
 // modes it left and waits.
 int tree_walking_executor::continue_job(job_table& table, job& one, bool background) {
 	const bool was_stopped = one.phase() == job_phase::stopped;
-	for (job_process& p : one.processes)
-		if (p.now == job_phase::stopped) {
-			p.now = job_phase::running;
-			p.status = 0;
-		}
+	one.goes_on();
 	one.changed = false;
 	table.resumed(one, background);
 	job_line how = line_for_jobs();
@@ -566,7 +562,7 @@ job* tree_walking_executor::job_named(const job_table* table, const char* who, c
 	lookup how = lookup::none;
 	if (table != nullptr)
 		how = table->find(text, style, found);
-	else if (text == "%" || text == "%%" || text == "%+")
+	else if (text.empty() || text == "%" || text == "%%" || text == "%+")
 		how = lookup::no_current;
 	else if (text == "%-")
 		how = lookup::no_previous;
@@ -854,7 +850,7 @@ int tree_walking_executor::run_jobs_command(char* const* argv) {
 int tree_walking_executor::signal_job(const char* spec, int signo) {
 	const job_table* const table = jobs_in_sight();
 	poll_jobs(const_cast<job_table*>(table));
-	const job* const one = job_named(table, "kill", spec);
+	job* const one = job_named(table, "kill", spec);
 	if (one == nullptr)
 		return style_of(_state) == job_style::dash ? 2 : 1;
 	bool sent = false;
@@ -879,8 +875,13 @@ int tree_walking_executor::signal_job(const char* spec, int signo) {
 	}
 	// A stopped job acts on a signal once it runs.
 	if (one->phase() == job_phase::stopped && signo != 0 && signo != SIGKILL && signo != SIGCONT &&
-	    signo != SIGSTOP && signo != SIGTSTP && signo != SIGTTIN && signo != SIGTTOU)
+	    signo != SIGSTOP && signo != SIGTSTP && signo != SIGTTIN && signo != SIGTTOU) {
 		(void)::kill(one->group != 0 ? -one->group : one->processes[0].pid, SIGCONT);
+		// Running to zsh from here on, so a `wait` waits for its end; bash and
+		// dash have it as stopped until they hear of it.
+		if (_state.like_zsh())
+			one->goes_on();
+	}
 	return 0;
 }
 

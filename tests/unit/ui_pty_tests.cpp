@@ -4089,6 +4089,42 @@ TEST_P(UiPtyJobs, ABuiltinThatWaitsStops) {
 	EXPECT_EQ(shell->count_of("[1]  + suspended"), 0u) << seen();
 }
 
+// zsh's `kill` of a stopped job continues it, and the job counts as running from
+// there: `wait` on the same line waits for it. bash and dash return at once.
+TEST_P(UiPtyJobs, AStoppedJobThatIsKilledIsWaitedFor) {
+	ASSERT_TRUE(run("bg 2>&1 | sed s/^/none-/; bg")) << seen();
+	EXPECT_TRUE(shell->wait_for("bg: no current job")) << seen();
+	ASSERT_TRUE(stop("/bin/sh -c 'echo up-$((1 + 1)); exec /bin/sleep 1000'")) << seen();
+	ASSERT_TRUE(run("kill %1; wait; echo first-${#jobstates}-")) << seen();
+	EXPECT_TRUE(shell->wait_for("[1]  + terminated") && shell->wait_for("first-0-")) << seen();
+	ASSERT_TRUE(stop("/bin/sleep 1000 | /bin/sh -c 'echo up-$((1 + 1)); exec /bin/sleep 1000'")) << seen();
+	ASSERT_TRUE(run("kill -HUP %1; wait; echo second-${#jobstates}-")) << seen();
+	EXPECT_TRUE(shell->wait_for("[1]  + hangup") && shell->wait_for("second-0-")) << seen();
+}
+
+// The handler is a subshell and one job: Ctrl-Z, fg and Ctrl-C reach what it
+// runs, and what it runs hands the terminal to nobody (#384).
+TEST_P(UiPtyJobs, ACommandNotFoundHandlerIsOneJob) {
+	ASSERT_TRUE(run("command_not_found_handler() { " + std::string{kReader} + "; echo st-$?-; return 5; }"))
+		<< seen();
+	ASSERT_TRUE(stop("nosuch-384")) << seen();
+	EXPECT_TRUE(shell->wait_for("lesh: suspended  nosuch-384")) << seen();
+	shell->type("fg\r");
+	ASSERT_TRUE(shell->wait_for("[1]  + continued  nosuch-384")) << seen();
+	shell->type("one\rtwo\r");
+	// The mark a prompt starts with says the status of the line before it.
+	ASSERT_TRUE(shell->wait_for("end-two-") && shell->wait_for("st-0-")) << seen();
+	ASSERT_TRUE(shell->wait_for("]133;D;5;") && prompt()) << seen();
+	const std::size_t up = shell->count_of("up-2") + 1;
+	shell->type("nosuch-385\r");
+	ASSERT_TRUE(shell->wait_until_up(up)) << seen();
+	shell->type("\x03");
+	ASSERT_TRUE(shell->wait_for("]133;D;130;") && prompt()) << seen();
+	// `exec` of a name not found leaves the prompt its shell.
+	ASSERT_TRUE(run("command_not_found_handler() { return 6; }; exec nosuch-386")) << seen();
+	EXPECT_TRUE(shell->wait_for("]133;D;6;")) << seen();
+}
+
 TEST_P(UiPtyJobs, MonitorIsOnAtAPromptAndTurnsOffWhereItMay) {
 	// `row-<name>:<$->:<set -o>:<whether a job leads a group>`.
 	const std::string say =

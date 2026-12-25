@@ -2512,6 +2512,7 @@ int tree_walking_executor::leave_layer(const layer_entry& entry, int status) {
 	const auto contain = [this] {
 		_exit_requested = false;
 		_exit_called = false;
+		_skips_exit_trap = false;
 		_aborting = false;
 		_exit_from_math = -1;
 		_no_match = false;
@@ -2520,12 +2521,16 @@ int tree_walking_executor::leave_layer(const layer_entry& entry, int status) {
 			_flow_level = 0;
 		}
 	};
+	// zsh's abort skips the trap, as run_exit_trap says of a forked child.
+	const bool aborted = (_aborting && _state.like_zsh()) || _skips_exit_trap;
+	const bool called_exit = _exit_called;  // run_exit_trap asks
 	contain();
+	_exit_called = called_exit;
 	// The EXIT trap the BODY set: the table was reset at entry, so a handler
 	// on EXIT now is the layer's own. A body a lazy fork abandoned has its
 	// trap run by the child.
 	int from_trap = 0;
-	if (!_layer_forked && run_exit_trap(from_trap))
+	if (!_layer_forked && !aborted && run_exit_trap(from_trap))
 		status = from_trap;
 	contain();
 	// THE LAZY FORK'S CHILD ENDS HERE (#331 phase 4): this boundary is the
@@ -3506,6 +3511,17 @@ void tree_walking_executor::echo_if_verbose(std::string_view unit, bool enabled)
 			return;
 		}
 	}
+	if (n.kind == syntax::node_kind::conditional && n.aux != 0) {
+		const std::string_view word = t.text_of_token(t.token_at(n.aux));
+		const syntax::token& next = t.token_at(n.aux + 1);
+		// A lone dash is not the parser's to refuse there, and says less.
+		const bool alone = word == "-" && (next.kind != syntax::token_kind::word ||
+		                                   t.text_of_token(next) == "]]");
+		state.set_command_origin(t, t.token_at(n.aux).offset);
+		report_zsh({}, "%scondition expected: %.*s", alone ? "" : "parse error: ",
+		           static_cast<int>(word.size()), word.data());
+		return;
+	}
 	uint32_t near = n.last_token;
 	while (near > n.first_token && near < t.token_count() &&
 	       (t.token_at(near).kind == syntax::token_kind::end || t.token_at(near).length == 0))
@@ -4422,6 +4438,11 @@ bool tree_walking_executor::run_exit_trap(int& status) {
 	if (_exit_trap_ran)
 		return false;
 	_exit_trap_ran = true;
+	// zsh's abort skips it, except in a shell that reads a file or standard
+	// input, whose loop has the abort behind it by now (#319).
+	if (_skips_exit_trap || (_aborting && _state.like_zsh() &&
+	                         (_state.in_subshell() || _state.is_command_string()))) [[unlikely]]
+		return false;
 	if (_state.signals().disposition_of(kExitTrap) != disposition::handler)
 		return false;
 	const bool function = _state.signals().is_function_trap(kExitTrap);
@@ -4444,6 +4465,7 @@ bool tree_walking_executor::run_exit_trap(int& status) {
 	// `trap exit EXIT; (exit 2); exit` exits 2 (exit-p.tst).
 	const std::optional<int> outer = _state.trap_entry_status();
 	_state.set_trap_entry_status(_state.last_status());
+	_returned_depth = -1;
 	const int in_trap = [&] {
 		const lineno_pin_guard line{_state, _state.like_zsh()};
 		const command_pin_guard last{_state, _exit_command.empty() ? nullptr : &_exit_command};
@@ -4453,7 +4475,14 @@ bool tree_walking_executor::run_exit_trap(int& status) {
 	const bool exited_here = _exit_requested;
 	_exit_requested = already_exiting || exited_here;
 	_aborting = aborting || _aborting;
-	if (!exited_here)
+	// zsh takes the status of a `return` too: a string's anywhere, a TRAPEXIT's
+	// in a subshell and under -c, unless `exit` or `${x?}` gave one (#482).
+	const bool returned = function ? _returned_depth == _function_depth && !_exit_called &&
+	                                     !(already_exiting && _no_match) &&
+	                                     (_state.in_subshell() || _state.is_command_string() ||
+	                                      in_layer())
+	                               : _flow == control_flow::return_from;
+	if (!exited_here && !(returned && in_trap > 0 && _state.like_zsh()))
 		return false;
 	// `trap 'exit 7' EXIT; exit 1` exits 7: an `exit` in the trap REPLACES the
 	// status the shell was leaving with (exit-p.tst:50 and :55). A body that merely
@@ -4771,7 +4800,7 @@ int tree_walking_executor::run_loop(const tree& t, node_index n, bool until) {
 			cond = run_node(t, t.child_of(self, 0));
 		}
 		if (_exit_requested)
-			return status;
+			return _aborting && _state.like_zsh() ? 1 : cond;
 		if (_flow != control_flow::normal) {
 			bool should_break = false;
 			if (consume_loop_flow(should_break))
@@ -6387,7 +6416,8 @@ int tree_walking_executor::run_function_definition(const tree& t, node_index n) 
 
 bool tree_walking_executor::try_run_function(const tree& t, tl::arena_array<char*>& argv,
                                              int& status,
-                                             const shell_state::function_definition* known) {
+                                             const shell_state::function_definition* known,
+                                             const char* zero_name) {
 	const shell_state::function_definition* found =
 		known != nullptr ? known : _state.lookup_function(argv[0]);
 	if (found == nullptr)
@@ -6514,7 +6544,7 @@ bool tree_walking_executor::try_run_function(const tree& t, tl::arena_array<char
 		frame.now().line_base = target.tree->first_line();
 		frame.now().fixed_line = fixed_line;
 		frame.now().function = &target;
-		const argzero_guard zero{_state, argv[0]};
+		const argzero_guard zero{_state, zero_name != nullptr ? zero_name : argv[0]};
 		// A `{ }` body without redirections is its list: what it would
 		// record in $pipestatus the call records over (#421).
 		const tree& body = *target.tree;
@@ -6552,8 +6582,10 @@ bool tree_walking_executor::try_run_function(const tree& t, tl::arena_array<char
 
 	// `return` unwinds to here and no further. The control_flow machinery has been
 	// wired since #24 with nothing to unwind; this is what it was waiting for.
-	if (_flow == control_flow::return_from)
+	if (_flow == control_flow::return_from) {
 		_flow = control_flow::normal;
+		_returned_depth = _function_depth;
+	}
 	// And so does a `break n` whose level outlived the loops inside the body: with
 	// no loop here to consume it, it would break the CALLER's loop - which is
 	// what zsh's nolocalloops does, so there it travels on.
@@ -7172,7 +7204,8 @@ tree_walking_executor::spawn_command(tl::arena_array<char*>& argv, const spawn_c
 	// cached block, and the child only reads what was decided here.
 	const exec_plan plan = plan_exec(argv[0], assignments, standard_path);
 
-	if (t != nullptr && spawn_lane_fits(ctx, *t, command))
+	const bool found = plan.remembered != nullptr || std::strchr(argv[0], '/') != nullptr;
+	if (t != nullptr && spawn_lane_fits(found, ctx, *t, command))
 		return spawn_without_fork(argv, ctx, plan, *t, command);
 
 	const pid_t shell = ::getpid();  // take_terminal_in_child
@@ -7349,7 +7382,7 @@ bool expands_without_effects(std::string_view text, bool nounset) noexcept {
 
 } // namespace
 
-bool tree_walking_executor::spawn_lane_fits(const spawn_context& ctx, const tree& t,
+bool tree_walking_executor::spawn_lane_fits(bool found, const spawn_context& ctx, const tree& t,
                                             node_index command) const {
 	if (!_state.spawns_without_fork())
 		return false;
@@ -7366,8 +7399,8 @@ bool tree_walking_executor::spawn_lane_fits(const spawn_context& ctx, const tree
 	// the two is the child's, and the shell cannot reproduce it around a spawn.
 	if (ctx.input_fd != STDIN_FILENO || ctx.output_fd != STDOUT_FILENO)
 		return false;
-	// A command not found runs zsh's handler, which is shell code: the fork's.
-	if (_state.lookup_function("command_not_found_handler") != nullptr) [[unlikely]]
+	// A command not found runs the handler, which is shell code: the fork's.
+	if (!found && _state.not_found_handler() != nullptr) [[unlikely]]
 		return false;
 	return redirections_fit_spawn(t, command);
 }
@@ -7910,6 +7943,34 @@ void tree_walking_executor::learn_script_verdict(const char* file, char** envp) 
 	(void)classify_script(_state, file, args, envp, inv, true);
 }
 
+// `A=1 nosuch`: the handler, like a command, has A in its environment.
+[[gnu::cold]] bool tree_walking_executor::export_prefix(
+	const tl::arena_array<std::string_view>& expanded) {
+	for (const std::string_view a : expanded) {
+		const size_t eq = a.find('=');
+		const std::string_view name = a.substr(0, eq);
+		if (eq != std::string_view::npos && !_state.set_exported(name, a.substr(eq + 1))) {
+			shell_state::report_readonly({}, name);
+			return false;
+		}
+	}
+	return true;
+}
+
+// The handler with the command's words. zsh's `$0` in it is the command's name.
+[[gnu::cold]] int tree_walking_executor::call_not_found_handler(
+	const shell_state::function_definition& handler, const tl::arena_array<char*>& argv) {
+	tl::arena_array<char*> words{_pool, argv.size() + 1};
+	words.push(const_cast<char*>(_state.not_found_function()));
+	for (char* word : argv)
+		words.push(word);
+	if (words[words.size() - 1] != nullptr)
+		words.push(nullptr);
+	int status = 0;
+	(void)try_run_function(*handler.tree, words, status, &handler, argv[0]);
+	return status;
+}
+
 void tree_walking_executor::become_command(tl::arena_array<char*>& argv, exec_plan plan,
                                            const tl::arena_array<std::string_view>* assignments,
                                            const tree* t, node_index command,
@@ -7975,24 +8036,36 @@ void tree_walking_executor::become_command(tl::arena_array<char*>& argv, exec_pl
 	// read again; the rare case pays, in this child, what every command used to.
 	if (_state.variable_generation() != plan.written)
 		plan = plan_exec(argv[0], assignments, standard_path_wanted);
-	// zsh's command_not_found_handler: a command no search found runs it, in
-	// this child, with the command's words; its status is the command's.
-	if (const shell_state::function_definition* handler =
-	        _state.lookup_function("command_not_found_handler");
-	    handler != nullptr) [[unlikely]] {
+	// zsh's command_not_found_handler and bash's command_not_found_handle: a
+	// name no search found runs it, in this child, which is a subshell from
+	// here on; its status is the command's.
+	if (const shell_state::function_definition* handler = _state.not_found_handler();
+	    handler != nullptr && std::strchr(argv[0], '/') == nullptr) [[unlikely]] {
 		const int failure = search_and_exec(argv.data(), plan.envp, plan.path, _state.own_path(),
 		                                    plan.remembered, &_state, _argv0_override);
-		if (failure != ENOENT)
+		// bash finds no command with an empty name, and runs it for one.
+		if (failure != ENOENT && (argv[0][0] != '\0' ||
+		                          _state.current_emulation().shell != emulation::bash))
 			_exit(report_exec_failure(argv[0], failure));
-		tl::arena_array<char*> words{_pool, argv.size() + 1};
-		char name[] = "command_not_found_handler";
-		words.push(name);
-		for (char* word : argv)
-			words.push(word);
-		if (words[words.size() - 1] != nullptr)
-			words.push(nullptr);
+		// What it runs stays in the job's group, which has the terminal
+		// (join_job).
+		_state.set_forms_process_groups(false);
+		_state.enter_subshell();
+		if (!_state.like_zsh()) {
+			_state.fork_is_the_subshell();  // bash's BASH_SUBSHELL does not count it
+			(void)own_jobs();
+			_outer_jobs = nullptr;
+		}
+		_exit_trap_ran = false;
 		int status = 0;
-		(void)try_run_function(*handler->tree, words, status, handler);
+		if (assignments != nullptr && !export_prefix(*assignments))
+			status = 1;
+		else
+			status = call_not_found_handler(*handler, argv);
+		// An EXIT trap the handler set runs in bash only for its `exit`.
+		if (int from_trap = 0;
+		    (_exit_requested || _state.like_zsh()) && run_exit_trap(from_trap))
+			status = from_trap;
 		std::fflush(nullptr);
 		_exit(status);
 	}
@@ -9470,6 +9543,18 @@ void tree_walking_executor::trace_command(const tl::arena_array<std::string_view
 	if (pipe_dropped)
 		(void)::sigaction(SIGPIPE, &pipe_was, nullptr);
 
+	// zsh's handler, whose status is then exec's. In a child, so a prompt keeps
+	// its shell, as it does below.
+	if (failure == ENOENT && _state.like_zsh() && std::strchr(argv[0], '/') == nullptr)
+		if (const shell_state::function_definition* const handler = _state.not_found_handler();
+		    handler != nullptr) {
+			const int status = run_in_foreground_child(
+				t, n, [&] { return call_not_found_handler(*handler, argv); });
+			if (fatal)
+				_exit_requested = true;
+			return status;
+		}
+
 	// dash's shape, minus the line number lesh does not track:
 	// `dash: 1: exec: ./_no_such_command_: not found`. exec-p.tst only requires
 	// stderr to be non-empty (test_O -d), so this is not compared anywhere - but a
@@ -10159,9 +10244,7 @@ int tree_walking_executor::wait_for_operand(const char* operand, int& signo) {
 				return one->status();
 			}
 			(void)::kill(-one->group, SIGCONT);
-			for (job_process& p : one->processes)
-				if (p.now == job_phase::stopped)
-					p.now = job_phase::running;
+			one->goes_on();
 		}
 		return wait_for_job(*table, *one, signo, /*by_pid=*/false);
 	}
@@ -13065,14 +13148,13 @@ drain_end read_while_running(int fd, pid_t pid, tl::string& sink) noexcept {
 // that spawns from the shell asks search_finds first while one is in force.
 bool tree_walking_executor::search_runs_shell_code(bool stages) const {
 	return (!stages && _state.opts().on(zsh_opt::opt::autocd)) ||
-	       _state.lookup_function("command_not_found_handler") != nullptr;
+	       _state.not_found_handler() != nullptr;
 }
 
 // WHETHER THE SEARCH FINDS `name` (#437). Both pieces of shell code act only
 // when it does not: zsh runs `ls` from $PATH with a directory `ls` here, cds
 // only to a name it found no command for, and calls the handler only for a
-// name no search found. So a name found spawns. A pathname is found unless it
-// does not exist - the ENOENT the fork lane's child runs the handler for; any
+// name no search found, never for a pathname. So a name found spawns; any
 // other name when it is on the search path, from the visible table or the
 // lane's own (#425), and `found` is the file. A prefix that assigns PATH is
 // searched by the child under its own value: not found. Read from the words
@@ -13081,10 +13163,8 @@ bool tree_walking_executor::search_finds(const char* name,
                                          const tl::arena_array<std::string_view>& prefix,
                                          const char*& found) {
 	found = nullptr;
-	if (std::strchr(name, '/') != nullptr) {
-		struct stat info{};
-		return ::stat(name, &info) == 0 || errno != ENOENT;
-	}
+	if (std::strchr(name, '/') != nullptr)
+		return true;
 	for (const std::string_view a : prefix)
 		if (a.starts_with("PATH=") || a.starts_with("PATH+="))
 			return false;
@@ -13158,7 +13238,7 @@ int tree_walking_executor::spawn_in_layer(tl::arena_array<char*>& argv,
 	// before the prefix is expanded, which the fork would expand again.
 	const char* found = nullptr;
 	if (const shell_state::function_definition* handler =
-	        _state.lookup_function("command_not_found_handler");
+	        _state.not_found_handler();
 	    handler != nullptr && !search_finds(argv[0], assignments, found)) [[unlikely]]
 		return command_not_found_in_layer(*handler, argv, assignments, cmd, t, n);
 	tl::arena_array<std::string_view> expanded{_pool, 4};
@@ -13256,16 +13336,7 @@ int tree_walking_executor::command_not_found_in_layer(
 		return kLaneRefused;
 	entry.lazy = true;
 	entry.sink = _state.captured_output();
-	tl::arena_array<char*> words{_pool, argv.size() + 1};
-	char name[] = "command_not_found_handler";
-	words.push(name);
-	for (char* word : argv)
-		words.push(word);
-	if (words[words.size() - 1] != nullptr)
-		words.push(nullptr);
-	int status = 0;
-	(void)try_run_function(*handler.tree, words, status, &handler);
-	return leave_layer(entry, status);
+	return leave_layer(entry, call_not_found_handler(handler, argv));
 }
 
 // A PIPELINE FROM THE LAYER (#331 phase 5): the pipeline lane (never-fork
@@ -13662,7 +13733,10 @@ substitution_result tree_walking_executor::capture(std::string_view code,
 	// shell code and the builtins the layer can undo needs no process (#331
 	// phase 3).
 	bool done = false;
-	const bool own_process = _state.needs_own_process(code);
+	bool runs_trapexit = false;
+	if (_state.signals().exit_is_function()) [[unlikely]]
+		runs_trapexit = _state.substitution_runs_exit_function();
+	const bool own_process = runs_trapexit || _state.needs_own_process(code);
 	if (!own_process) {
 		// Its pipeline or spawned command writes this capture's pipe, not the
 		// layer's string: a layer around it does not fork out from in there.
@@ -13757,6 +13831,8 @@ substitution_result tree_walking_executor::capture(std::string_view code,
 			_state.set_command_origin(inner, inner.span_of(inner[redirect]).offset);
 			status = read_capture_file(inner, redirect, nullptr);
 		} else {
+			if (runs_trapexit)  // not for `$(<file)`, which zsh reads itself
+				_state.signals().keep_exit_function();
 			status = run_source(code, /*echo_as_read=*/false, {}, /*claim_last=*/true);
 		}
 		// The EXIT trap is the child's own - enter_subshell() cleared the parent's
@@ -13917,7 +13993,10 @@ substitution_result tree_walking_executor::start_process_sub(std::string_view wh
 			::close(shell_end);
 		::dup2(child_end, target);
 		::close(child_end);
+		const bool runs_trapexit = _state.substitution_runs_exit_function();
 		_state.enter_subshell();
+		if (runs_trapexit)
+			_state.signals().keep_exit_function();
 		_exit_trap_ran = false;
 		using context = shell_state::call_frame::kind;
 		const call_frame_guard frame{_state, kind == '=' ? context::equal_subst
@@ -14043,7 +14122,7 @@ bool tree_walking_executor::case_item_matches(const tree& t, const node& item, u
 		if (!pattern_match_dialect(pattern[0], text, false, dialect, &caps))
 			continue;
 		if (caps.wanted())
-			publish_captures(_state, text, caps);
+			publish_captures(_state, text, caps, _state.opts().on(zsh_opt::opt::ksharrays) ? 0 : 1);
 		return true;
 	}
 	return false;

@@ -254,10 +254,13 @@ int tree_walking_executor::condition_unary(const tree& t, const node& self, expa
 				return kExpansionError;
 			return _state.reference_target(word, target) && !target.empty() ? 0 : 1;
 		}
-		if (_state.opts().on(zsh_opt::opt::zshdiagnostics))
+		const bool zsh = _state.opts().on(zsh_opt::opt::zshdiagnostics);
+		if (zsh)
 			report_zsh({}, "unknown condition: %.*s", static_cast<int>(name.size()), name.data());
 		else
 			report("unknown condition: %.*s", static_cast<int>(name.size()), name.data());
+		if (_state.like_zsh())
+			(void)abort_to_eval();
 		return 2;
 	}
 	std::string_view operand;
@@ -453,13 +456,13 @@ int tree_walking_executor::condition_regex(std::string_view subject, std::string
 		(void)_state.set_array("BASH_REMATCH", std::span<const std::string_view>{parts, wanted});
 		return 0;
 	}
-	char begin_text[24];
-	char end_text[24];
-	const int64_t begin = characters(subject.substr(0, static_cast<size_t>(m[0].rm_so))) + 1;
-	const int64_t end = characters(subject.substr(0, static_cast<size_t>(m[0].rm_eo)));
+	// Positions from 0 under ksharrays, as its subscripts are.
+	const int64_t base = _state.opts().on(zsh_opt::opt::ksharrays) ? 0 : 1;
+	const int64_t begin = characters(subject.substr(0, static_cast<size_t>(m[0].rm_so))) + base;
+	const int64_t end = characters(subject.substr(0, static_cast<size_t>(m[0].rm_eo))) - 1 + base;
 	(void)_state.set("MATCH", parts[0]);
-	(void)_state.set("MBEGIN", digits(begin, begin_text, sizeof begin_text));
-	(void)_state.set("MEND", digits(end, end_text, sizeof end_text));
+	(void)_state.assign_integer("MBEGIN", begin);
+	(void)_state.assign_integer("MEND", end);
 	if (wanted > 1) {
 		const size_t groups = wanted - 1;
 		char numbers[2][kMaxCaptures][24];
@@ -468,9 +471,9 @@ int tree_walking_executor::condition_regex(std::string_view subject, std::string
 		for (size_t g = 0; g < groups; ++g) {
 			const regmatch_t& r = m[g + 1];
 			const int64_t b = r.rm_so < 0 ? -1
-				: characters(subject.substr(0, static_cast<size_t>(r.rm_so))) + 1;
+				: characters(subject.substr(0, static_cast<size_t>(r.rm_so))) + base;
 			const int64_t e = r.rm_so < 0 ? -1
-				: characters(subject.substr(0, static_cast<size_t>(r.rm_eo)));
+				: characters(subject.substr(0, static_cast<size_t>(r.rm_eo))) - 1 + base;
 			begins[g] = digits(b, numbers[0][g], sizeof numbers[0][g]);
 			ends[g] = digits(e, numbers[1][g], sizeof numbers[1][g]);
 		}
@@ -514,7 +517,7 @@ int tree_walking_executor::condition_match_dialect(std::string_view pattern, std
 		pattern_captures caps;
 		const bool matched = x->match(text, 0, text.size(), false, &caps);
 		if (matched && caps.wanted())
-			publish_captures(_state, text, caps);
+			publish_captures(_state, text, caps, _state.opts().on(zsh_opt::opt::ksharrays) ? 0 : 1);
 		return matched ? 0 : 1;
 	}
 	return pattern_match(pattern, text) ? 0 : 1;
@@ -629,6 +632,13 @@ void tree_walking_executor::trace_condition_binary(const tree& t, const node& se
 	const auto op = static_cast<cond_op>(self.aux);
 	put_trace_word(*_cond_trace, left, _state.current_emulation().shell);
 	_cond_trace->push_back(' ');
+	if (op == cond_op::regex && _state.like_zsh()) {
+		// zsh runs `=~` as its regex module's test, the pattern as written.
+		_cond_trace->append("-regex-match ");
+		_cond_trace->append(t.text_of_token(t.token_at(t[t.child_of(self, 1)].first_token)));
+		_cond_trace->push_back(' ');
+		return;
+	}
 	_cond_trace->append(t.text_of_token(t.token_at(t[t.child_of(self, 0)].last_token + 1)));
 	_cond_trace->push_back(' ');
 	if (op == cond_op::str_eq || op == cond_op::str_ne) {

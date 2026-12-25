@@ -10,6 +10,7 @@
 #include "leshtl/arena.h"
 #include "leshtl/arena_array.h"
 #include "leshtl/arena_blocks.h"
+#include "leshtl/decimal.h"
 #include "leshtl/small_string.h"
 #include "leshtl/string.h"
 #include "leshtl/vector.h"
@@ -353,6 +354,11 @@ public:
 		(void)elements;
 		return false;
 	}
+	// A number the shell sets itself, `$MBEGIN`: an integer where the table has
+	// such, and never a failure of the expansion.
+	virtual void assign_integer(std::string_view name, int64_t value) {
+		(void)assign_parameter(name, tl::decimal{value});
+	}
 	// `${h[key]=word}`: the hash's key takes `value`; and `${a[i]=word}`,
 	// `${s[i,j]::=word}`: the elements or characters `first` to `last`, 1-based.
 	// Refused as assign_parameter's are; the defaults refuse quietly.
@@ -378,10 +384,10 @@ struct search_pattern;
 
 // zsh's (#b) and (#m) after a successful match of `text`: the groups into
 // `match`, `mbegin` and `mend`, the whole match into MATCH, MBEGIN and MEND -
-// positions in characters, 1-based, `mend` the last character's. A group that
+// positions in characters, counted from `base`, `mend` the last character's. A group that
 // took no part is empty, at -1. Nothing when the pattern recorded nothing.
 void publish_captures(parameter_assigner& to, std::string_view text,
-                      const pattern_captures& caps);
+                      const pattern_captures& caps, int64_t base = 1);
 
 // What a caller wants expanded into a single VALUE rather than into a field list.
 //

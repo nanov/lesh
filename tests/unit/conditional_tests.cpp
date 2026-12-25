@@ -327,8 +327,10 @@ TEST_F(Conditional, NewerThanMissingDecidesAMissingOperand) {
 }
 
 TEST_F(Conditional, AnUnknownConditionIsStatusTwo) {
-	EXPECT_EQ(capture("[[ -f ]]; echo $?"), "2\n");
-	EXPECT_EQ(capture("[[ -q x ]]; echo $?"), "2\n");
+	// It abandons the line in zsh, and an `eval` contains that.
+	EXPECT_EQ(capture("eval '[[ -f ]]; echo no'; echo $?"), "2\n");
+	EXPECT_EQ(capture("eval '[[ -q x ]]; echo no'; echo $?"), "2\n");
+	EXPECT_EQ(capture("[[ -q x ]]; echo $?"), "");
 	EXPECT_EQ(capture("[[ -q x ]]", "2"), "lesh:1: unknown condition: -q\n");
 }
 

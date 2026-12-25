@@ -2561,7 +2561,7 @@ pass	sh-specific	redirect:443	: >/dev/null 2> / (OSH regression: fail to pop fd 
 pass	bash-specific	redirect:457	echo foo >&100 (OSH regression: does not fail with invalid fd 100)
 pass	sh-specific	redirect:457	echo foo >&100 (OSH regression: does not fail with invalid fd 100)
 pass	bash-specific	redirect:465	echo foo >&N where N is first unused fd
-FAIL	sh-specific	redirect:465	echo foo >&N where N is first unused fd
+pass	sh-specific	redirect:465	echo foo >&N where N is first unused fd
 pass	bash-specific	redirect:491	exec {fd}>&- (OSH regression: fails to close fd)
 pass	sh-specific	redirect:504	noclobber can still write to non-regular files like /dev/null
 pass	zsh-specific	redirect:504	noclobber can still write to non-regular files like /dev/null

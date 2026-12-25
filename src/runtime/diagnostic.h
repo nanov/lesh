@@ -141,8 +141,9 @@ inline void vreport(const char* fmt, std::va_list args) {
 // follow-up). zsh 5.9's zwarning: its `scriptname`, then the command when there
 // is one, then the line - `ro.zsh:3:`, `(eval):local:1:`, `f:2:`,
 // `fn:typeset:` - and no line when it is 0, which it is for a function
-// called on the line it was defined on. An interactive shell outside any
-// function prints `$0:` and no line, as zsh does with SHINSTDIN. No column,
+// called on the line it was defined on. A shell that reads its commands from
+// standard input, a prompt above all, prints `$0:` and no line outside any
+// function and sourced file, an `eval` there included (SHINSTDIN). No column,
 // and no alias chain: zsh has neither.
 inline void write_zsh_prefix(std::FILE* out, std::string_view cmd) {
 	const shell_state* state = g_diagnostic_state;
@@ -150,9 +151,11 @@ inline void write_zsh_prefix(std::FILE* out, std::string_view cmd) {
 		std::fputs("lesh: ", out);
 		return;
 	}
-	const bool positioned = !state->interactive() || state->scope_level() > 0;
+	const bool positioned = !state->reads_commands_from_stdin() || state->scope_level() > 0 ||
+	                        state->in_sourced_file();
 	const shell_state::call_frame& frame = state->naming_frame();
-	const std::string_view name = frame.name.empty() ? state->zsh_origin_file() : frame.name;
+	const std::string_view name =
+		frame.name.empty() || !positioned ? state->zsh_origin_file() : frame.name;
 	if (positioned || cmd.empty())
 		std::fprintf(out, "%.*s:", static_cast<int>(name.size()), name.data());
 	if (!cmd.empty())
