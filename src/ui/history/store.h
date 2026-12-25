@@ -461,6 +461,10 @@ public:
 	// too. Safe from anywhere, at any time, including from a fiber suspended
 	// across a recording.
 	void for_each_newest_first(tl::function_ref<bool(std::string_view)> fn) const override;
+	// The walk without the dedup: a line is compared and not hashed (#334).
+	[[nodiscard]] bool for_each_with_prefix(std::string_view prefix,
+	                                        tl::function_ref<bool(std::string_view)> fn,
+	                                        tl::function_ref<bool()> cancelled) const override;
 
 	// The same walk with the whole entry, for the callers that need more than
 	// the text: #194's vacuum, and the tests that have to see WHICH tier won a

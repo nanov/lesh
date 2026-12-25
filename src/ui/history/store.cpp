@@ -1502,6 +1502,46 @@ void store::for_each_newest_first(tl::function_ref<bool(std::string_view)> fn) c
 			return;
 }
 
+// `walker`'s tiers in `walker`'s order. Written out because the blob's loop, the
+// one a miss runs to its end, then reads a record's command and nothing else.
+bool store::for_each_with_prefix(std::string_view prefix,
+                                 tl::function_ref<bool(std::string_view)> fn,
+                                 tl::function_ref<bool()> cancelled) const {
+	const pinned_view taken{*this, _view};
+	const view& over = taken.get();
+	std::size_t examined = 0;
+	bool stopped = false;
+	// Whether the walk ends here.
+	const auto done = [&](std::string_view cmd) {
+		if ((examined++ & (history_search::poll_every - 1)) == 0 && cancelled()) {
+			stopped = true;
+			return true;
+		}
+		return cmd.starts_with(prefix) && !fn(cmd);
+	};
+	// By index and through the store: the rows may move while `cancelled` lets
+	// others run.
+	for (const bool archived : {false, true})
+		for (std::size_t at = over.own_end; at > 0; --at) {
+			const own_row& one = _rows[at - 1];
+			if (one.born > over.generation || one.dead <= over.generation
+			    || (one.archived <= over.generation) != archived)
+				continue;
+			if (done(one.cmd))
+				return !stopped;
+		}
+	for (std::size_t at = over.logged_end; at > 0; --at)
+		if (done(over.logged->rows[at - 1].cmd))
+			return !stopped;
+	if (over.blob != nullptr) {
+		const record_range records = over.blob->blob.records();
+		for (std::size_t at = 0; at < records.size(); ++at)
+			if (done(as_text(records.command(at))))
+				return !stopped;
+	}
+	return true;
+}
+
 // A walk that outlives the call that started it (#253): Up's.
 //
 // It holds everything the walk reads - the view and its pins, so a vacuum or a

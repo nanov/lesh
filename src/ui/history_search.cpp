@@ -48,6 +48,21 @@ tl::unique<history_cursor> history_source::open_cursor() const {
 	return tl::make_unique<copied_cursor>(*this);
 }
 
+bool history_source::for_each_with_prefix(std::string_view prefix,
+                                          tl::function_ref<bool(std::string_view)> fn,
+                                          tl::function_ref<bool()> cancelled) const {
+	std::size_t examined = 0;
+	bool stopped = false;
+	for_each_newest_first([&](std::string_view entry) {
+		if ((examined++ & (history_search::poll_every - 1)) == 0 && cancelled()) {
+			stopped = true;
+			return false;
+		}
+		return !entry.starts_with(prefix) || fn(entry);
+	});
+	return !stopped;
+}
+
 void vector_history_source::for_each_newest_first(
 	tl::function_ref<bool(std::string_view)> fn) const {
 	for (auto it = _entries.rbegin(); it != _entries.rend(); ++it)

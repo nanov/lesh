@@ -803,6 +803,25 @@ struct autosuggester {
 	// every implementation anyone has shipped - and a reactor that said "grey"
 	// here would be the thing F-21 exists to prevent.
 	std::uint32_t suggestion = LESH_STYLE_NONE;
+
+	// THE LAST WALK'S ANSWER (#334): the entry it found for `asked`, or none. More
+	// typed after `asked` can only match what `asked` matched, so the answer still
+	// stands while it starts with the line, and no answer stays none. A source that
+	// cannot say it is unchanged (layout 0) is walked every time.
+	history_source::revision at{};
+	tl::small_string asked;
+	tl::small_string answer;
+
+	[[nodiscard]] bool knows(std::string_view typed,
+	                         const history_source::revision& now) const noexcept {
+		return now.layout != 0 && now.layout == at.layout && now.own == at.own
+		       && !asked.empty() && typed.starts_with(asked.view())
+		       && (answer.empty() || extends(answer.view(), typed));
+	}
+	// Whether `entry` is a suggestion for `typed`: the line and more.
+	[[nodiscard]] static bool extends(std::string_view entry, std::string_view typed) noexcept {
+		return entry.size() > typed.size() && entry.starts_with(typed);
+	}
 };
 
 } // namespace lesh::ui
@@ -810,9 +829,8 @@ struct autosuggester {
 namespace {
 
 using lesh::ui::autosuggester;
-using lesh::ui::history_search;
 
-// The sink `history_search::run` calls, as a type rather than as a capture.
+// The sink the history walk calls, as a type rather than as a capture.
 //
 // A LAMBDA CAPTURING ONE POINTER is what `run`'s `std::function` parameter can
 // hold inside itself; a lambda capturing four things is a `std::function` that
@@ -823,10 +841,10 @@ public:
 	candidate(lesh_request* request, std::string_view typed, std::uint32_t style) noexcept
 		: _request(request), _typed(typed), _style(style) {}
 
-	// Answers `run`'s question: keep walking? Newest first, so the first entry
+	// Answers the walk's question: keep walking? Newest first, so the first entry
 	// this accepts is the answer and the walk stops.
 	bool offer(std::string_view entry) noexcept {
-		// Prefix mode guarantees `entry` starts with `_typed`, so "the match
+		// The walk guarantees `entry` starts with `_typed`, so "the match
 		// equals the buffer" is exactly "no bytes past what is typed". KEEP
 		// WALKING rather than giving up: an entry identical to the line is the
 		// commonest thing in a history the user is retyping from, and stopping on
@@ -908,27 +926,27 @@ std::int32_t autosuggest(lesh_request* request, void* userdata) {
 	if (typed.empty())
 		return LESH_OK;
 
-	history_search::options options;
-	// F-33's mode and F-24's, which are the same one: the typed text IS the
-	// constraint.
-	options.search = history_search::mode::prefix;
-	// No cap. The walk stops at the first entry that is a STRICT extension, and
-	// that is not always the first match - see `candidate::offer` - so a cap of
-	// one would settle for the entry the user has already typed out in full.
-	options.max_matches = 0;
-	// No ranges. Nothing here highlights where the match fell, and asking for
-	// none is also what keeps the searcher's scratch vector from ever allocating
-	// on a path that runs per keystroke.
-	options.max_ranges = 0;
-
-	// On the compute's own stack, per #125: two requests in flight must not
-	// share scratch. In prefix mode with no ranges it holds nothing.
-	history_search searcher{options};
 	candidate answer{request, typed, self->suggestion};
+	const lesh::ui::history_source::revision now = self->source->revision_now();
+	if (self->knows(typed, now)) {
+		if (!self->answer.empty())
+			(void)answer.offer(self->answer.view());
+		return answer.status();
+	}
 
-	const history_search::outcome walked = searcher.run(
-		typed, *self->source,
-		[&answer](const history_search::match& one) { return answer.offer(one.entry); },
+	// F-33's mode and F-24's, which are the same one: the typed text IS the
+	// constraint. The walk stops at the first entry that is a STRICT extension,
+	// and that is not always the first match - see `candidate::offer`.
+	std::string_view found;
+	const bool finished = self->source->for_each_with_prefix(
+		typed,
+		[&](std::string_view entry) {
+			if (answer.offer(entry))
+				return true;
+			found = entry;
+			self->answer.assign(entry);
+			return false;
+		},
 		// The cooperative poll, between entries (ADR-0008). Not checking would be
 		// safe - the loop drops a stale batch either way - it would just walk a
 		// history for a line the user has already typed past.
@@ -937,9 +955,14 @@ std::int32_t autosuggest(lesh_request* request, void* userdata) {
 			lesh_request_superseded(request, &superseded);
 			return superseded != 0;
 		});
-
-	if (walked.cancelled)
+	if (!finished) {
+		self->asked.clear();
 		return LESH_ERR_SUPERSEDED;
+	}
+	if (found.empty())
+		self->answer.clear();
+	self->asked.assign(typed);
+	self->at = now;
 	return answer.status();
 }
 

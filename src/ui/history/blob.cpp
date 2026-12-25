@@ -558,6 +558,14 @@ blob_status mapped_blob::open_impl(std::string_view path, bool copy) {
 	return blob_status::ok;
 }
 
+std::span<const std::byte> mapped_blob::command_at(std::size_t index) const noexcept {
+	if (_records == nullptr)
+		return {};
+	const fb::Record* const one = static_cast<const record_vector*>(_records)
+	                                  ->Get(static_cast<::flatbuffers::uoffset_t>(index));
+	return one == nullptr ? std::span<const std::byte>{} : bytes_of(one->cmd());
+}
+
 record mapped_blob::record_at(std::size_t index) const noexcept {
 	if (_records == nullptr)
 		return {};

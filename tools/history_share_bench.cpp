@@ -26,7 +26,8 @@
 // every character typed; the first character of a query, which matches the
 // most, is reported on its own as well.
 //
-// WALK is the autosuggester's question - prefix mode, first match - over 100k
+// WALK is a prefix search's question - first match, and the autosuggester's own
+// walk under it (#334) - over 100k
 // blob records from three other sessions, 50 sibling log frames and this
 // session's own 40 commands (30 of them already vacuumed), for an own hit, a
 // hit deep in the blob, and a miss that walks everything.
@@ -369,6 +370,19 @@ int walk(const std::string& dir, int iterations) {
 			us.push_back(static_cast<double>(now_ns() - start) / 1000.0);
 		}
 		report(one.label, us, "us");
+		us.clear();
+		for (int at = 0; at < iterations; ++at) {
+			const std::int64_t start = now_ns();
+			(void)static_cast<const lesh::ui::history_source&>(mine).for_each_with_prefix(
+				one.query,
+				[&found](std::string_view) {
+					++found;
+					return false;
+				},
+				[] { return false; });
+			us.push_back(static_cast<double>(now_ns() - start) / 1000.0);
+		}
+		report("  the autosuggester's walk", us, "us");
 	}
 	return 0;
 }
