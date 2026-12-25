@@ -30,6 +30,9 @@ struct deparse_options {
 	// zsh's comment lines after the header: `# undefined`, `# traced`.
 	bool undefined = false;
 	bool traced = false;
+	// A job's text (#275): one line, `; ` where a line would end, and no
+	// here-document bodies.
+	bool one_line = false;
 };
 
 // Appends `name () {`, the body of the function whose body node is `body` in
@@ -45,5 +48,8 @@ void deparse_body(tl::string& out, const tree& t, node_index body, uint32_t inde
 // One command of a list - an and-or list, `&` and all - as zsh's
 // getpermtext prints a sublist: the DEBUG trap's `$ZSH_DEBUG_CMD` (#428).
 void deparse_command(tl::string& out, const tree& t, node_index command);
+
+// The same on one line: what `jobs` calls a job (#275).
+void deparse_job(tl::string& out, const tree& t, node_index command);
 
 } // namespace lesh::syntax

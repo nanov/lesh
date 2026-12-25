@@ -1,6 +1,7 @@
 #pragma once
 
 #include "leshtl/heap.h"
+#include "leshtl/string.h"
 // A-5: what the editing session needs from the shell, and nothing more
 // (ADR-0009, #134, #136).
 //
@@ -98,6 +99,13 @@ public:
 	virtual void terminal_event(std::uint32_t event, std::int32_t status) {
 		(void)event;
 		(void)status;
+	}
+
+	// A CHILD CHANGED STATE WHILE THE LINE IS EDITED (#275): what to say of the
+	// shell's jobs, above the line, under `notify`. False when there is nothing.
+	virtual bool job_news(tl::string& out) {
+		(void)out;
+		return false;
 	}
 
 	// HOW LONG THE LAST `execute` RAN (#409's notification after a long

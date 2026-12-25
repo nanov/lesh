@@ -164,7 +164,8 @@ a terminal, monitor is the session's job control (`forms_process_groups`),
 and singlecommand is never on, as lesh has no `-t`. Turning zle or monitor off
 is accepted as zsh accepts it and changes nothing, since a script cannot turn
 lesh's editor or job control off; the listing still shows them on. `set -m` and
-`set -o monitor` are POSIX's and unchanged.
+`set -o monitor` are POSIX's: in the bash and sh presets they turn job control
+on and off, in a script too (#275), as bash and dash do.
 
 **zsh's alternative option names are aliases.** The twelve in zshoptions(1)'s
 OPTION ALIASES: `braceexpand` (`noignorebraces`), `dotglob`, `hashall`,

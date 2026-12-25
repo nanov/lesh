@@ -410,6 +410,11 @@ struct elide_ring {
 
 } // namespace
 
+runtime::waits_for head_waits(char** argv) {
+	const auto parsed = args::parse(kHead, argv);
+	return parsed.err ? runtime::waits_for::nothing : operands_wait(parsed.rest);
+}
+
 // `head [-qvz] [-c count] [-n count] [file...]`, where a count may be `-count` or
 // carry a multiplier suffix, and where `head -5` is still the spelling fingers
 // know.

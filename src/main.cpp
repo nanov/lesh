@@ -521,6 +521,9 @@ int start_shell(int argc, char** argv, const char* own_path) {
 		for (const auto& [row, on] : inv.zsh_options)
 			state.set_zsh_option(row, on);
 	}
+	// `sh -m script`: an editor's session turns it on itself.
+	if (state.opts().monitor && !interactive && !state.like_zsh()) [[unlikely]]
+		state.set_job_control(true);
 	const bool bash = state.current_emulation().shell == lesh::runtime::emulation::bash;
 	const bool prompts_on_pipe =
 		bash && interactive && !command_string && !script_path && !isatty(STDIN_FILENO);

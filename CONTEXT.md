@@ -255,6 +255,15 @@ _Avoid_: using "pipeline" for lesh's own lexer/parser/executor architecture — 
 **List** _[floor]_:
 Pipelines joined by `;`, `&`, `&&`, or `||`. An **AND-OR list** is the `&&`/`||` case.
 
+**Job** _[curated]_:
+What a line started in the background or Ctrl-Z stopped: a pipeline, a `( )`, a
+command or the rest of a function, with its number, text, directory and processes.
+`jobs`, `fg`, `bg`, `wait`, `kill` and `disown` name it `%n`; the shell keeps it in
+the **job table** (`src/runtime/jobs.h`), one per shell process or subshell. **Job
+control**, a process group and the terminal for each job, is on at the prompt and
+under `set -m`; a script has the table without it.
+_Avoid_: "job" for a pid, or for what `lesh.job` runs.
+
 **Subshell** _[floor]_:
 A separate execution environment whose changes do not affect its parent.
 _Avoid_: using this for command substitution or for its output buffer.

@@ -575,6 +575,7 @@ public:
 		return _state.hooked(event);
 	}
 	[[nodiscard]] std::uint64_t last_duration_ms() const override { return _last_duration_ms; }
+	bool job_news(tl::string& out) override;
 	void terminal_event(std::uint32_t event, std::int32_t status) override {
 		if (!_state.hooked(event))
 			return;
@@ -1310,13 +1311,8 @@ void session::fill_prompt_facts() {
 	_prompt_facts.status = _state.last_status();
 	_prompt_facts.duration_ms = _last_duration_ms;
 
-	// ZERO, AND IT IS RECORDED FOG rather than a value. The count lives in the
-	// executor's `_background`, which is private, and #157 does not open it: the
-	// accessor arrives when job-control UI needs one anyway (#98's seam), and
-	// widening `src/runtime/` for a number nothing yet displays would be paying
-	// for that ticket's design decision early and in the wrong place. Until then
-	// the `jobs` module omits, which is exactly what it does when there are none.
-	_prompt_facts.jobs = 0;
+	// Running and stopped ones; a null check without any (#275).
+	_prompt_facts.jobs = _executor.live_jobs();
 
 	_prompt_facts.tick = tick_now();
 	fill_wall_clock(_prompt_facts, _prompt_engine);
@@ -1730,19 +1726,32 @@ void session::reconcile_prompt_timer() {
 		_prompt_timer_interval = desired;
 }
 
-// zsh's CHECK_JOBS and CHECK_RUNNING_JOBS: the first `exit` or Ctrl-D with jobs
-// left says so and the shell stays, the second leaves. A command in between
-// starts over (`execute`). bash and dash have neither, and in their presets
-// both options are off.
+// The first `exit` or Ctrl-D with jobs left says so and the shell stays, the
+// second leaves. A command in between starts over (`execute`).
 bool session::stays_for_jobs() {
-	const auto on = [this](std::string_view name) {
-		return _state.zsh_option_on(static_cast<std::size_t>(runtime::zsh_opt::row(name)));
-	};
-	if (_warned_of_jobs || !on("checkjobs") || !on("checkrunningjobs") ||
-	    _executor.live_jobs() == 0)
+	if (_warned_of_jobs || _executor.listed_jobs() || !_executor.jobs_object())
 		return false;
-	runtime::report_zsh("", "you have running jobs.");
 	_warned_of_jobs = true;
+	return true;
+}
+
+// ON THE LOOP'S OWN TURN, between two keys: no command runs and no reactor is
+// in a slice. The prompt is drawn again below the notice with the new count,
+// except a PROMPT whose expansion could run a command.
+bool session::job_news(tl::string& out) {
+	if (!_state.opts().notify || !_executor.job_news(out))
+		return false;
+	_has_jobs = _executor.has_jobs();
+	if (_engine_owns_prompt) {
+		_prompt_facts.jobs = _executor.live_jobs();
+		_prompt_facts.getvar = &session::prompt_variable;
+		_prompt_facts.getvar_ctx = &_state;
+		_prompt_engine.render_full(_prompt_facts.view());
+		_loop.options().prompt = _prompt_engine.output(ui::prompt::surface_id::left);
+	} else if (!_state.zsh_option_on(static_cast<std::size_t>(runtime::zsh_opt::row("promptsubst")))) {
+		_providers.prompt->left(_prompt_left_scratch);
+		_loop.options().prompt = _prompt_left_scratch;
+	}
 	return true;
 }
 
@@ -1874,6 +1883,9 @@ std::int32_t session::execute(std::string_view line) {
 	if (!leaves()) {
 		if (warned && !line.empty() && _executor.ran_command())
 			_warned_of_jobs = false;
+		_warned_of_jobs = _warned_of_jobs || _executor.listed_jobs();
+		if (tl::string said; _executor.job_news(said)) [[unlikely]]
+			std::fwrite(said.data(), 1, said.size(), stderr);
 		note_working_directory();
 		before_prompt(_state.last_status(), _last_duration_ms);
 	}
@@ -2253,8 +2265,7 @@ int session::run(std::string_view rc_path, const lua::locations* lua) {
 	// `tcsetpgrp` and the executor takes it back after the wait, and both calls
 	// are made from a background group - legal only while SIGTTOU is ignored.
 	// Until the first read entry nothing ignored it, so every external command in
-	// `~/.leshrc` was stopped by the kernel before its exec and reported `stopped:
-	// (job control not implemented)`. bash and zsh take the terminal and ignore
+	// `~/.leshrc` was stopped by the kernel before its exec. bash and zsh take the terminal and ignore
 	// the job-control signals before they read a startup file; this is that take.
 	// Only SIGTTOU and SIGTTIN - the precondition, not the hub - so #142's rule
 	// below, that the hub's first take follows the rc, still holds.
@@ -2268,6 +2279,7 @@ int session::run(std::string_view rc_path, const lua::locations* lua) {
 	_state.set_forms_process_groups(true);
 	_state.signals().set_catches_hangup();
 	_loop.start_job_control();
+	_state.set_shell_modes(&_loop.tty().command_modes());
 	// INIT.LUA, THEN THE RC (#258, ADR-0012): both run when both exist, Lua
 	// first, so a `.leshrc` that is being migrated keeps the last word. Same
 	// place and same stack as the rc - the host's, before the loop - and the
@@ -2368,6 +2380,7 @@ int session::run(std::string_view rc_path, const lua::locations* lua) {
 	// the trap - whose commands are still this session's foreground jobs.
 	_loop.end_job_control();
 	_state.set_forms_process_groups(false);
+	_state.set_shell_modes(nullptr);
 	if (!exits) {
 		std::fflush(nullptr);
 		struct sigaction dies {};

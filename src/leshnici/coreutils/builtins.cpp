@@ -32,16 +32,19 @@ namespace {
 constexpr std::array<runtime::extension_builtin, 7> kExtensionBuiltins = {{
 	// The coreutils and grep are READERS (#433): they change nothing in the shell,
 	// so one may stream as a pipeline's first stage without a fork.
-	{"cat", &coreutils::builtin_cat, &coreutils::usage_cat, 1, nullptr, nullptr, true},
+	{.name = "cat", .fn = &coreutils::builtin_cat, .usage = &coreutils::usage_cat, .reader = true,
+	 .waits = &coreutils::cat_waits},
 	// 2: both greps' status for trouble. The one row that may be left to the
 	// binary in PATH (#436).
 	{.name = "grep", .fn = &coreutils::builtin_grep, .usage = &coreutils::usage_grep,
 	 .write_failure = 2, .reader = true, .declines = &coreutils::grep_declines},
-	{"head", &coreutils::builtin_head, &coreutils::usage_head, 1, nullptr, nullptr, true},
+	{.name = "head", .fn = &coreutils::builtin_head, .usage = &coreutils::usage_head, .reader = true,
+	 .waits = &coreutils::head_waits},
 	// 2: GNU ls's LS_FAILURE for a write that failed (#233), where the other
 	// three exit 1.
 	{"ls", &coreutils::builtin_ls, &coreutils::usage_ls, 2, nullptr, nullptr, true},
-	{"tail", &coreutils::builtin_tail, &coreutils::usage_tail, 1, nullptr, nullptr, true},
+	{.name = "tail", .fn = &coreutils::builtin_tail, .usage = &coreutils::usage_tail, .reader = true,
+	 .waits = &coreutils::tail_waits},
 	// zoxide's jump (#251). Not a coreutils clone, but an interactive builtin
 	// with the same visibility rule, so the same table.
 	{"z", &builtin_z, &usage_z},
@@ -49,6 +52,20 @@ constexpr std::array<runtime::extension_builtin, 7> kExtensionBuiltins = {{
 }};
 
 } // namespace
+
+namespace coreutils {
+
+runtime::waits_for operands_wait(char** operands) noexcept {
+	if (*operands == nullptr)
+		return runtime::waits_for::standard_input;
+	for (; *operands != nullptr; ++operands)
+		if (const std::string_view name{*operands};
+		    name == "-" || name == "/dev/tty" || name == "/dev/stdin")
+			return runtime::waits_for::standard_input;
+	return runtime::waits_for::nothing;
+}
+
+} // namespace coreutils
 
 void install_builtins(runtime::shell_state& state) {
 	// The refusal is `set_extension_builtins`': it knows `kBuiltinRegistry` and

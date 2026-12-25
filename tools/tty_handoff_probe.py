@@ -308,8 +308,15 @@ def main():
 		sh.send("sleep 30 | sleep 30\n")
 		sh.pump(0.4)
 		sh.send("\x1a")
-		sh.wait_for(r"stopped: pid \d+", timeout=6, times=2)
-		stage_pids = re.findall(r"stopped: pid (\d+)", sh.log)
+		sh.wait_for(r"lesh: suspended", timeout=6)
+		sh.send("echo PIPETSTP=$?\n")
+		want = 128 + int(signal.SIGTSTP)
+		ok = sh.wait_for(r"PIPETSTP=%d" % want, timeout=6)
+		check("and the pipeline's $? is 128+SIGTSTP from a usable prompt",
+		      ok, "" if ok else "no PIPETSTP=%d (tail: %r)" % (want, sh.log[-200:]))
+		sh.send("jobs -l\n")
+		sh.wait_for(r"\d+ suspended", timeout=6, times=2)
+		stage_pids = re.findall(r"(\d+) suspended", sh.log)
 		# The Ctrl-Z check further down reports one stop of its own, so count the
 		# ones this case added rather than the ones on the wire.
 		before = len(stopped_pids_seen)
@@ -318,11 +325,6 @@ def main():
 		check("every stage of a foreground pipeline stops on Ctrl-Z",
 		      len(stopped_pids_seen) - before >= 2,
 		      "stopped pids reported: %s" % stage_pids)
-		sh.send("echo PIPETSTP=$?\n")
-		want = 128 + int(signal.SIGTSTP)
-		ok = sh.wait_for(r"PIPETSTP=%d" % want, timeout=6)
-		check("and the pipeline's $? is 128+SIGTSTP from a usable prompt",
-		      ok, "" if ok else "no PIPETSTP=%d (tail: %r)" % (want, sh.log[-200:]))
 		# Continued and then killed: nothing else will, and a stopped `sleep 30`
 		# outliving this probe would be the probe's own leak.
 		for p in stage_pids:
@@ -368,16 +370,9 @@ def main():
 		sh.send("sleep 30\n")
 		sh.pump(0.4)
 		sh.send("\x1a")
-		# THE LAST REPORT ON THE WIRE, not the first. `sh.log` is cumulative and the
-		# pipeline case above already reported two stops of its own, so a `re.search`
-		# here would answer about one of THOSE - a pid this probe has already killed,
-		# which then passes the liveness check below on a zombie that still accepts
-		# signals. Found by adding that case: the check went green about the wrong
-		# process.
-		reported = sh.wait_for(r"stopped: pid \d+", timeout=5,
-		                       times=len(stopped_pids_seen) + 1)
-		all_reported = re.findall(r"stopped: pid (\d+)", sh.log)
-		m = all_reported[-1] if all_reported else None
+		# THE LAST ONE LISTED, not the first: `sh.log` is cumulative and the
+		# pipeline case above listed two of its own, which this probe has killed.
+		reported = sh.wait_for(r"lesh: suspended", timeout=5, times=2)
 		check("Ctrl-Z of a foreground command reports the stop and returns",
 		      reported, "" if reported else "no stopped report (tail: %r)" % sh.log[-200:])
 		check("the terminal is the shell's again after the stop",
@@ -387,11 +382,12 @@ def main():
 		ok = sh.wait_for(r"TSTPOK=%d" % want, timeout=5)
 		check("$? is 128+SIGTSTP after the stop",
 		      ok, "" if ok else "no TSTPOK=%d (tail: %r)" % (want, sh.log[-200:]))
-		# STILL THERE, which is the other half of the contract: the shell reported a
-		# pid and walked away, and `kill -CONT` of it has to be a real way out. Then
-		# killed, because nothing else is going to - the shell keeps no job table,
-		# and a stopped process outliving this probe would be the probe's own leak.
-		stopped_pid = int(m) if m else -1
+		# STILL THERE, and `kill -CONT` reaches it. Then killed: a stopped process
+		# outliving this probe would be the probe's own leak.
+		sh.send("jobs -l %+\n")
+		sh.wait_for(r"\+ \d+ suspended", timeout=5, times=2)
+		listed = re.findall(r"\+ (\d+) suspended", sh.log)
+		stopped_pid = int(listed[-1]) if listed else -1
 		alive = False
 		if stopped_pid > 0:
 			try:

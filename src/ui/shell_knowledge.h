@@ -97,7 +97,7 @@ enum class name_domain : std::uint8_t {
 	// commands: what is IN them is the completer's readdir.
 	path_directory = 4,
 	// The provider registry's domains (#308), appended and never reordered.
-	// The shell's background jobs still running, as process ids.
+	// The shell's jobs, as `%n` with their text.
 	job = 5,
 	// The option names `setopt` takes.
 	option = 6,

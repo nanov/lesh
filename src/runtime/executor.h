@@ -4,6 +4,7 @@
 #include "substrate/unwind_canary.h"
 #include "leshtl/heap.h"
 #include "runtime/expander.h"
+#include "runtime/jobs.h"
 #include "runtime/regex_cache.h"
 #include "runtime/shell_state.h"
 #include "syntax/ast.h"
@@ -17,6 +18,7 @@
 
 
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 namespace lesh::runtime {
@@ -108,18 +110,26 @@ void note_shell_started() noexcept;
 void put_trace_word(tl::string& out, std::string_view word, emulation shell);
 
 // Whether this child has not ended. Reaps nothing.
-[[nodiscard]] bool still_running(pid_t pid) noexcept;
+[[nodiscard]] bool still_running(pid_t pid, int until = WEXITED) noexcept;
+
+// How many jobs run and how many have stopped.
+struct job_count {
+	std::size_t running = 0;
+	std::size_t stopped = 0;
+};
 
 class tree_walking_executor final : public executor, private shell_state::hook_runner {
 public:
 	// THE WAY OUT OF A SESSION WITH JOBS (#460), for the session to decide on.
-	[[nodiscard]] bool has_jobs() const noexcept { return !_background.empty(); }
+	[[nodiscard]] bool has_jobs() const noexcept { return _jobs != nullptr && !_jobs->empty(); }
 	// Whether it was the `exit` builtin that asked, rather than errexit.
 	[[nodiscard]] bool exit_called() const noexcept { return _exit_called; }
 	// Whether a command ran since begin_line: an empty line and a line with a
 	// syntax error leave the warning standing.
-	void begin_line() noexcept { _ran_command = _exit_called = false; }
+	void begin_line() noexcept { _ran_command = _exit_called = _listed_jobs = false; }
 	[[nodiscard]] bool ran_command() const noexcept { return _ran_command; }
+	// `jobs` told of them, so the next `exit` need not: zsh's and bash's rule.
+	[[nodiscard]] bool listed_jobs() const noexcept { return _listed_jobs; }
 	// The shell warned instead of leaving.
 	void take_back_exit() noexcept {
 		_exit_requested = _exit_called = false;
@@ -127,7 +137,17 @@ public:
 	}
 	// SIGHUP to every job that still runs; how many got it.
 	std::size_t hang_up_jobs() noexcept;
-	[[nodiscard]] std::size_t live_jobs() const override;
+	[[nodiscard]] std::size_t live_jobs() const override {
+		const job_count count = count_jobs();
+		return count.running + count.stopped;
+	}
+	[[nodiscard]] job_count count_jobs() const;
+	// What the jobs did since it was last asked, in the preset's words (#275):
+	// a job that ended leaves the table. False, and nothing asked, without jobs.
+	bool job_news(tl::string& out);
+	// Whether running or stopped jobs keep the first `exit` from leaving, which
+	// is said in the preset's words.
+	bool jobs_object();
 
 	// Installs itself as the state's hook runner (#368) for as long as it
 	// lives, and puts back the one it displaced.
@@ -251,8 +271,7 @@ public:
 	// leave_layer, in capture_in_layer (#331 phase 3). kLayerRefused, having
 	// run nothing, at the layer depth cap - where a caller forks instead.
 	static constexpr int kLayerRefused = -1;
-	[[nodiscard]] int run_in_layer(std::string_view source,
-	                               subshell_role role = subshell_role::detached);
+	[[nodiscard]] int run_in_layer(std::string_view source);
 
 private:
 	// Where a spawned process sends its output and takes its input, and which
@@ -590,6 +609,8 @@ private:
 	int run_subshell(const syntax::tree& t, syntax::node_index n);
 	// The `( )` as a forked child: run_subshell when nothing lets it skip the fork.
 	int run_subshell_forked(const syntax::tree& t, syntax::node_index n);
+	template <class Body>
+	int run_in_foreground_child(const syntax::tree& t, syntax::node_index n, Body body);
 	int run_async(const syntax::tree& t, syntax::node_index n);
 	// Marks the command `body` ends in as the last thing this forked child
 	// runs, so it may replace the child rather than fork from it (#306).
@@ -656,7 +677,8 @@ private:
 	bool run_in_builtin(std::string_view code) override;
 	shell_state::list_text assign_list_text(std::string_view name, std::string_view text,
 	                                        bool append) override;
-	void background_pids(tl::vector<pid_t>& out) const override;
+	void list_jobs(tl::vector<shell_state::job_row>& out) const override;
+	int signal_job(const char* spec, int signo) override;
 	// One hook function by name, through `eval`'s door with every word quoted.
 	int call_hook_function(std::string_view name, std::span<const std::string_view> args);
 	// `zshexit`, on the main shell's way out after the EXIT trap (#368).
@@ -698,12 +720,62 @@ private:
 	// `wait`, which needs the executor's record of background jobs.
 	int run_wait(char* const* argv);
 	int run_wait_with_options(char* const* argv);
-	int wait_for_any(std::span<const pid_t> of, pid_t& ended);
-	// One job by a process of it: its status, 127 for none of ours.
-	int wait_for_job(pid_t pid, int& signo);
-	void remember_status(pid_t pid, int status);
-	struct background_pipeline;
-	int wait_background_pipeline(const background_pipeline& job, int& signo);
+	int wait_for_any(std::span<const uint32_t> of, pid_t& ended);
+	int wait_for_operand(const char* operand, int& signo);
+	// A job until it ends: its status. `signo` when a signal came first.
+	int wait_for_job(job_table& table, job& one, int& signo, bool by_pid);
+
+	// JOB CONTROL (#275), job_builtins.cpp.
+	void join_job(pid_t group, bool foreground, pid_t shell) noexcept;
+	[[nodiscard]] job_table* own_jobs() noexcept;
+	[[nodiscard]] job_table& jobs_to_add_to();
+	[[nodiscard]] const job_table* jobs_in_sight() noexcept;
+	void poll_job(job& one) noexcept;
+	void poll_jobs(job_table* table) noexcept;
+	// Before a fork whose child may list the jobs it cannot ask about.
+	void refresh_jobs() noexcept {
+		if (_jobs != nullptr) [[unlikely]]
+			look_at_jobs();
+	}
+	void look_at_jobs() noexcept;
+	void go_on_with_rest(job& one) noexcept;
+	void forget_job(job_table& table, const job& one, bool waited_for);
+	void start_job(const syntax::tree& t, syntax::node_index n, std::span<const pid_t> pids);
+	void fill_job(job& one, const syntax::tree& t, syntax::node_index n,
+	              std::span<const pid_t> pids);
+	[[nodiscard]] job_line line_for_jobs() const;
+	[[gnu::cold, gnu::noinline]] int foreground_job_news(const syntax::tree& t,
+	                                                     syntax::node_index n,
+	                                                     std::span<const pid_t> pids,
+	                                                     std::span<const int> ended, int status);
+	void job_has_stopped(job_table& table, job& one);
+	void say_death(const job_table& table, const job& one);
+	bool hold_rest(const syntax::tree& t, syntax::node_index n, job& one);
+	[[noreturn, gnu::cold]] void leave_rest(int status);
+	void await_job(job& one);
+	int continue_job(job_table& table, job& one, bool background);
+	void write_captured(std::string_view text);
+	job* job_named(const job_table* table, const char* who, const char* spec);
+	[[gnu::noinline]] int run_fg_bg(char* const* argv, bool background);
+	[[gnu::noinline]] int run_jobs(char* const* argv);
+	int run_jobs_command(char* const* argv);
+	void disown_job(job_table& table, const job& one);
+	// `%1`, and under zsh's autoresume `vim` for a stopped vim. -1: neither.
+	[[gnu::cold, gnu::noinline]] int resume_by_name(char* const* argv);
+	[[gnu::cold, gnu::noinline]] int background_by_name(const syntax::tree& t,
+	                                                    syntax::node_index n);
+	// `$?` for one foreground process, and what else its end says.
+	int foreground_result(const syntax::tree& t, syntax::node_index n, pid_t pid,
+	                      int wait_status) {
+		if (WIFEXITED(wait_status)) [[likely]]
+			return WEXITSTATUS(wait_status);
+		return foreground_job_news(t, n, {&pid, 1}, {&wait_status, 1}, 128 + WTERMSIG(wait_status));
+	}
+	void await_stages(pid_t group, std::span<const pid_t> pids, std::span<int> ended);
+	// Reaping a foreground process: a stop ends the wait only under job control.
+	[[nodiscard]] int foreground_flags() const noexcept {
+		return _state.forms_process_groups() ? WUNTRACED : 0;
+	}
 	int run_negation(const syntax::tree& t, syntax::node_index n);
 	// $pipestatus (#421). A command records its status as a pipeline of one
 	// when the preset says it does - a bit the tree set as it was built
@@ -727,11 +799,7 @@ private:
 	[[gnu::noinline]] int run_timed(const syntax::tree& t, syntax::node_index n);
 	void report_shell_times();
 	[[gnu::noinline]] int run_coproc(const syntax::tree& t, syntax::node_index n);
-	// zsh's `&|` and `&!`: the job just started is nobody's to wait for.
-	void disown_last_job(pid_t pid, bool pipeline);
-	// The builtin: the last job, or the one a pid names (#460).
 	[[gnu::noinline]] int run_disown(char* const* argv);
-	bool disown_job_of(pid_t pid);
 	void reap_disowned() noexcept;
 	// The `2>&1` a `|&` gives the command before it.
 	bool join_stderr_to_pipe(tl::arena_array<saved_fd>* restore, redirect_walk& walk);
@@ -1055,8 +1123,8 @@ private:
 	// What the executor keeps per open layer (#331 phase 2); see run_in_layer.
 	struct layer_entry {
 		size_t fds = 0;          // _layer_fds's size at entry
-		size_t background = 0;   // _background's
-		size_t pipelines = 0;    // _background_pipelines's
+		job_table* jobs = nullptr;        // the shell's, out of the body's reach
+		job_table* outer_jobs = nullptr;  // _outer_jobs at entry
 		uint64_t variable_fds = 0;
 		int errexit_depth = -1;
 		bool exit_trap_ran = false;
@@ -1078,7 +1146,7 @@ private:
 		// child's, and the parent sees only the subshell's own status (#421).
 		shell_state::status_snapshot statuses;
 	};
-	[[nodiscard]] bool enter_layer(layer_entry& entry, subshell_role role);
+	[[nodiscard]] bool enter_layer(layer_entry& entry);
 	// The boundary: contains the unwinds, runs the layer's EXIT trap, puts the
 	// descriptors back, leaves the state's layer. The layer's status.
 	int leave_layer(const layer_entry& entry, int status);
@@ -1137,6 +1205,8 @@ private:
 	// case can skip forking when there is nothing to perform.
 	[[nodiscard]] static bool has_redirections(const syntax::tree& t,
 	                                           syntax::node_index command) noexcept;
+	[[nodiscard]] static bool redirects_input(const syntax::tree& t,
+	                                          syntax::node_index command) noexcept;
 	// Performs the redirections of a command that has NO command name, in a
 	// subshell, and returns the status POSIX gives that command.
 	int run_redirections_only(const syntax::tree& t, syntax::node_index n);
@@ -1854,6 +1924,7 @@ private:
 	// block can tell an exit from an error (run_try_always).
 	bool _exit_called = false;
 	bool _ran_command = false;
+	bool _listed_jobs = false;
 	// The status an `exit` or errexit inside a math function (#444) leaves
 	// with, or -1. The command whose word made the call fails after it, and
 	// that failure must not replace the status nor become an abort an `eval`
@@ -1992,18 +2063,8 @@ private:
 	// dot script at 5.9 MB in release. 500 keeps it at 2.9 MB, the same budget
 	// FUNCNEST's default leaves.
 	static constexpr int kMaxSourceDepth = 500;
-	// Background jobs, so `wait` can reap them and they do not become zombies.
-	tl::vector<pid_t> _background;
 	// See apply_prefix.
 	tl::vector<saved_variable> _prefix_saves;
-	// `a | b &` (#307): the stages of each background pipeline, in order, so
-	// `wait` on any of them waits for all of them and answers the pipeline's
-	// status, as dash's job does. Each pid is in `_background` as well.
-	struct background_pipeline {
-		tl::vector<pid_t> pids;
-		bool pipefail = false;
-	};
-	tl::vector<background_pipeline> _background_pipelines;
 
 	// `=~`'s compiled patterns, kept for the life of the shell (#320).
 	regex_cache _regex_cache;
@@ -2083,12 +2144,14 @@ private:
 			_saved_copies &= ~(uint64_t{1} << (copy - 10));
 		::close(copy);
 	}
-	// bash answers a second `wait` for a job it already reaped: the last ones.
-	struct waited_job {
-		pid_t pid;
-		int status;
-	};
-	tl::vector<waited_job> _waited;
+	// The jobs (#275): null until the first `&` or the first stop. And the
+	// shell's above, which a subshell's `jobs` may list.
+	tl::unique<job_table> _jobs;
+	job_table* _outer_jobs = nullptr;
+	// The command of the shell's input being run, for a stop inside it.
+	const syntax::tree* _line_tree = nullptr;
+	bool _disowns_job = false;  // `a | b &|`, while it starts
+	bool _holds_rest = false;  // this process is a job's rest: see hold_rest
 };
 
 } // namespace lesh::runtime

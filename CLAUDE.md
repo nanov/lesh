@@ -182,6 +182,15 @@ run every case twice, and `UiPty`'s harness takes the value as its third
 constructor argument. Unset is the fiber. If a hang or a fork-related sanitizer
 report ever appears under a command, this variable is the first bisect.
 
+**Job control is one table** (#275): `src/runtime/jobs.{h,cpp}` holds the jobs,
+`job_builtins.cpp` has `jobs`, `fg`, `bg`, `disown` and `%n`, and the executor
+waits, signals and hands over the terminal. The table is allocated at the first
+`&` or the first stop. `cat`, `head` and `tail` that would read the terminal, and
+`tail -f`, run in a child at the prompt so that Ctrl-Z can stop them. A change
+there runs `--gtest_filter='*UiPtyJobs*:Cooperation*'` (every case in both
+execution modes) and the three `jobs.spec` files, then the sweeps. Conformance
+excludes job control, so it proves nothing about it.
+
 **`LESH_TYPEAHEAD=bytes` forces per-byte terminal reads** (#264). Keys typed after
 the Enter that starts a command reach the command: on macOS the loop pushes the
 leftover bytes back with TIOCSTI after leaving raw mode (re-encoded to legacy

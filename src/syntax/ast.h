@@ -618,6 +618,20 @@ public:
 		  _sub_parses(pool, 0), _regions(pool, exact.regions),
 		  _region_end(static_cast<uint32_t>(source.size())), _serial(next_tree_serial()) {}
 
+	// In the child that holds the rest of the command this tree's list is at
+	// (#275): nothing after that command runs. The list has no more commands, and
+	// the right side of a `&&` or `||` above it is the empty command, which
+	// leaves `$?` alone.
+	void end_at_running_command() noexcept {
+		node& top = _nodes[_root];
+		for (uint32_t i = 0; i < top.children_count; ++i)
+			for (node_index at = _children[top.children_start + i];
+			     _nodes[at].kind == node_kind::and_or; at = _children[_nodes[at].children_start])
+				_children[_nodes[at].children_start + 1] = _root;
+		top.kind = node_kind::simple_command;
+		top.children_count = 0;
+	}
+
 	// --- construction ---------------------------------------------------------
 
 	uint32_t add_token(const token& t) noexcept {

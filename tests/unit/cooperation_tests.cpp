@@ -306,8 +306,13 @@ TEST_F(CooperationTest, ABuiltinNeverReachesTheWait) {
 
 // THE ONE WAIT CTRL-Z CAN REACH, and the only reason `WUNTRACED` is in this file
 // at all (#161): #159 handed the terminal to this child and reset its SIGTSTP to
-// the default, so a plain wait would never return for a stopped command.
+// the default, so a plain wait would never return for a stopped command. Under
+// job control only: a script waits a stop out (#275).
+TEST_F(CooperationTest, AScriptsForegroundWaitIsPlain) {
+	EXPECT_EQ(waits("/bin/echo a >/dev/null\n"), (std::vector<int>{0}));
+}
 TEST_F(CooperationTest, AForegroundExternalIsOneWaitWithWUNTRACED) {
+	state.set_forms_process_groups(true);
 	EXPECT_EQ(waits("/bin/echo a >/dev/null\n"), (std::vector<int>{WUNTRACED}));
 }
 
@@ -315,6 +320,7 @@ TEST_F(CooperationTest, AForegroundExternalIsOneWaitWithWUNTRACED) {
 // a `WUNTRACED` wait - which is what lets Ctrl-Z stop `sleep 30 | cat` rather
 // than only its head.
 TEST_F(CooperationTest, EveryPipelineStageIsAWaitWithWUNTRACED) {
+	state.set_forms_process_groups(true);
 	EXPECT_EQ(waits("/bin/echo a | /bin/cat >/dev/null\n"),
 	          (std::vector<int>{WUNTRACED, WUNTRACED}));
 }
@@ -324,6 +330,7 @@ TEST_F(CooperationTest, EveryPipelineStageIsAWaitWithWUNTRACED) {
 // waited for by the SUBSHELL, whose `enter_subshell` put the no-op back, so its
 // wait never reaches this host.
 TEST_F(CooperationTest, AForegroundSubshellIsOneWaitWithWUNTRACED) {
+	state.set_forms_process_groups(true);
 	EXPECT_EQ(waits("( /bin/echo a >/dev/null )\n"), (std::vector<int>{WUNTRACED}));
 }
 
@@ -338,10 +345,12 @@ TEST_F(CooperationTest, ACommandSubstitutionWaitsWithoutWUNTRACED) {
 // ONE PER OPERAND, and no `WUNTRACED` in either form of `wait`: XCU `wait` waits
 // for TERMINATION, and a stopped background job has not terminated (#161).
 TEST_F(CooperationTest, OneWaitPerWaitOperandAndNeverWUNTRACED) {
-	// Two `&` children - which are not waited for at the `&` - and then one
-	// `wait` per known child in the no-operand form.
-	EXPECT_EQ(waits("/bin/echo a >/dev/null &\n/bin/echo b >/dev/null &\nwait\n"),
-	          (std::vector<int>{0, 0}));
+	// The `&` waits for nothing; the `wait` is one for its child.
+	EXPECT_EQ(waits("/bin/echo a >/dev/null &\nwait\n"), (std::vector<int>{0}));
+	// The second `&` looks once, without waiting, whether the first job is over.
+	for (const int flags :
+	     waits("/bin/echo a >/dev/null &\n/bin/echo b >/dev/null &\nwait\n"))
+		EXPECT_TRUE(flags == 0 || (flags & WNOHANG) != 0) << flags;
 }
 
 // The seam is never null and the default is `::waitpid`, so a shell that
@@ -556,23 +565,12 @@ TEST_F(CooperationTest, TheAwaitChangesNothingAboutWhatReadReads) {
 
 // The direct statement of the rule: `enter_subshell` puts the pointer back,
 // beside the `_tty_fd` clear it already did for the same class of reason.
-//
-// EVERY ROLE, which is the part worth pinning: the fd has an exception for a
-// foreground `( )`, because such a subshell genuinely manages the terminal for
-// the jobs it runs. There is no matching exception here - nothing a child can do
-// makes its parent's host the right thing to talk to - so a test that only
-// checked the default role would pass while a `( nvim )` called into a scheduler
-// that is not its own.
 TEST_F(CooperationTest, EnterSubshellPutsTheNoOpBack) {
-	for (const subshell_role role : {subshell_role::detached,
-	                                 subshell_role::foreground_job}) {
-		shell_state child;
-		child.set_cooperation(host);
-		ASSERT_EQ(&child.cooperation(), &host);
-		child.enter_subshell(role);
-		EXPECT_EQ(&child.cooperation(), &noop_cooperation())
-			<< "role " << static_cast<int>(role) << " inherited its parent's host";
-	}
+	shell_state child;
+	child.set_cooperation(host);
+	ASSERT_EQ(&child.cooperation(), &host);
+	child.enter_subshell();
+	EXPECT_EQ(&child.cooperation(), &noop_cooperation());
 }
 
 namespace {

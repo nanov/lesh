@@ -254,7 +254,7 @@ struct builtin_descriptor {
 // `getopts` is regular and not special: POSIX 2.14 lists it nowhere in the
 // special set, so its failure must not exit a non-interactive shell - `getopts`
 // with too few operands has to report and carry on, the way dash does.
-inline constexpr std::array<builtin_descriptor, 90> kBuiltinTable = {{
+inline constexpr std::array<builtin_descriptor, 93> kBuiltinTable = {{
 	// POSIX XCU 2.14, the special builtins. The list is closed and the membership
 	// matters: a failure in one of these exits a non-interactive shell, and
 	// assignments preceding one persist.
@@ -434,10 +434,15 @@ inline constexpr std::array<builtin_descriptor, 90> kBuiltinTable = {{
 	{"unsetopt", builtin_kind::regular, builtin_home::table, builtin_report::name,
 	 "unsetopt [option...]"},
 	{"wait", builtin_kind::regular, builtin_home::executor, builtin_report::name,
-	 "wait [pid...]"},
+	 "wait [job...]"},
 	// zsh's and bash's: the job keeps running when the shell leaves (#460).
 	{"disown", builtin_kind::regular, builtin_home::executor, builtin_report::name,
-	 "disown [pid...]"},
+	 "disown [job...]"},
+	// Job control (#275).
+	{"jobs", builtin_kind::regular, builtin_home::executor, builtin_report::name,
+	 "jobs [-lprsd] [job...]"},
+	{"fg", builtin_kind::regular, builtin_home::executor, builtin_report::name, "fg [job...]"},
+	{"bg", builtin_kind::regular, builtin_home::executor, builtin_report::name, "bg [job...]"},
 	// zsh's and bash's `source file [arg...]`: `.`, but the current directory
 	// is searched first, and regular, as in zsh (#395).
 	{"source", builtin_kind::regular, builtin_home::executor, builtin_report::name,
@@ -1237,6 +1242,11 @@ struct leshper_command {
 // the shell runs in itself - so it asks the shell, not the kernel, and writes
 // where the shell's own builtins write. The shell prepares it; the call passes
 // a reference.
+enum class waits_for : std::uint8_t {
+	nothing,
+	standard_input,  // which may be the terminal
+	time,            // `tail -f`
+};
 struct extension_builtin {
 	std::string_view name;
 	builtin_result (*fn)(shell_state&, const builtin_context&, char**);
@@ -1266,6 +1276,11 @@ struct extension_builtin {
 	// no words to ask with and is answered by the row.
 	bool (*declines)(const shell_state&, char** argv,
 	                 std::span<const std::string_view> assignments) = nullptr;
+	// WHETHER THIS CALL MAY SIT THERE until somebody types, or for good: Ctrl-Z
+	// has to stop it (#275), and the shell cannot stop itself. At a prompt with
+	// job control such a call of a reader runs in a child, a job as the external
+	// would be. Asked of the words alone.
+	waits_for (*waits)(char** argv) = nullptr;
 };
 
 // The row's answer for one call; false for a name with no such row.
@@ -1273,6 +1288,9 @@ struct extension_builtin {
 [[nodiscard]] bool extension_declines(const shell_state& state, char** argv,
                                       std::span<const std::string_view> assignments,
                                       bool standard_path = false);
+
+// The row's `waits` for one call; nothing for a name without one.
+[[nodiscard]] waits_for extension_waits(const shell_state& state, char** argv);
 
 // Whether `name` is a visible extension builtin whose row says `reader`.
 [[nodiscard]] bool extension_is_reader(const shell_state& state, std::string_view name) noexcept;
@@ -1328,6 +1346,9 @@ enum class executor_builtin : std::uint8_t {
 	wait,
 	mapfile,
 	disown,
+	jobs,
+	fg,
+	bg,
 	fc,
 	emulate,
 	autoload,

@@ -460,6 +460,7 @@ bool terminal::leave_raw() noexcept {
 	// its prompts.
 	cooked.c_lflag |= static_cast<tcflag_t>(ICANON | ECHO);
 	cooked.c_oflag |= static_cast<tcflag_t>(OPOST | ONLCR);
+	_for_commands = cooked;
 	return apply(cooked);
 }
 

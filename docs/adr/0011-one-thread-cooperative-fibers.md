@@ -156,12 +156,15 @@ host the right thing to talk to.
 (#208)** — which is why it could be introduced without moving one behaviour.
 `tree_walking_executor::reap` is the runtime's ONE wait: all seven former direct
 `waitpid` calls go through it, `WUNTRACED` staying exactly where the file already
-had it (the two foreground waits Ctrl-Z can reach), and `run_async`'s `_background`
+had it (the two foreground waits Ctrl-Z can reach), and `run_async`'s
 bookkeeping untouched. A script, `lesh -c`, a unit test and every forked child
 reach the identical syscall with the identical arguments through one indirect call.
 **The host reaps ONLY AWAITED PIDS, never `-1`**, so a background child stays a
 zombie until `wait` asks for it exactly as before and no job-control semantics
-moved in that ticket. The "notices mid-command" upgrade is a later ticket built on
+moved in that ticket. Since #275 a foreground pipeline under job control is
+awaited as `-pgid`, its own group and still never `-1`, and the job table asks
+about a background child's pid when it is looked at: before a prompt, on SIGCHLD
+while a line is edited, and in `jobs`, `fg`, `bg`, `wait` and `kill`. The "notices mid-command" upgrade is a later ticket built on
 this seam, not a side effect of it.
 
 **AND THE THIRD VERB IS `await_readable`, WHOSE NO-OP IMPLEMENTATION IS EMPTY
@@ -512,12 +515,10 @@ group park that this ADR is mostly about.
 
 ## Open
 
-- **What a stopped foreground job does to the loop is unchanged and still
-  unresolved** (#161's ledger line, restated because #208 is where it now lives).
-  `WUNTRACED | WNOHANG` in the sweep reports a stop exactly as the blocking wait
-  did, so Ctrl-Z returns the prompt and `$?` is 128+SIGTSTP; a pipeline whose
-  MIDDLE stage stops still hangs the shell, because there is no job table. That is
-  the same floor as before, now reached through a park.
+- **What a stopped foreground job does to the loop: resolved by #275.** Under job
+  control a pipeline is waited for by its process group, so a stop of any stage is
+  seen whichever stage it is, and the wait ends once no stage runs. The job goes
+  into the job table (`src/runtime/jobs.h`), where `jobs`, `fg` and `bg` find it.
 - **LSan on Linux is unverified** — no environment. Darwin needed the explicit
   root-region registration; the registration is unconditional, so it should be
   right either way, and the fix if it is not is `__lsan_ignore_object` on parked

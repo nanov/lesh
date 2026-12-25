@@ -26,7 +26,8 @@ on top, admitted one feature at a time by explicit decision.
 - The surface is large: IFS field splitting, globbing, the full parameter expansion
   family, here-documents, `trap`, special-builtin error semantics.
 - Job control is not scheduled in Phases 0-5. POSIX places it in the User
-  Portability option rather than the mandatory core.
+  Portability option rather than the mandatory core. (Built later: the terminal
+  handoff in #158-#161, the job table with `jobs`, `fg` and `bg` in #275.)
 - The single-pass parser cannot reach this target. See ADR-0002.
 
 ## Recorded divergences from dash

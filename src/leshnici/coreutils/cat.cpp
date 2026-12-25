@@ -261,6 +261,9 @@ struct cat_state {
                                  cat_state& st) {
 	char* const buffer = io_buffer();
 	for (;;) {
+		// This read may wait, for somebody who has not seen the last line yet.
+		if (fd == STDIN_FILENO && out.used != 0 && !out.flush())
+			return false;
 		const ssize_t got = read_some(fd, buffer, kIoBufferSize);
 		if (got == 0)
 			return true;
@@ -312,6 +315,11 @@ struct cat_state {
 }
 
 } // namespace
+
+runtime::waits_for cat_waits(char** argv) {
+	const auto parsed = args::parse(kCat, argv);
+	return parsed.err ? runtime::waits_for::nothing : operands_wait(parsed.rest);
+}
 
 // `cat [-AbeEnstTuv] [file...]`. No operands, or a lone `-`, is standard input.
 //
