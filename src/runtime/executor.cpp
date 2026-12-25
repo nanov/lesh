@@ -4,6 +4,7 @@
 
 #include "substrate/numeric.h"
 
+#include "runtime/bash_tables.h"
 #include "runtime/diagnostic.h"
 #include "runtime/modifiers.h"
 #include "runtime/name_filter.h"
@@ -3364,6 +3365,7 @@ int tree_walking_executor::run_input(std::string_view source, bool echo_when_ver
 	char* const mark = _pool.at();
 	const tl::rewind_scope rewinds{_pool};
 	if (_prompts_on_pipe) [[unlikely]] {
+		load_bash_history(_state);
 		prompt_on_pipe();
 		if (_exit_requested)
 			at = source.size();
@@ -3389,7 +3391,12 @@ int tree_walking_executor::run_input(std::string_view source, bool echo_when_ver
 		if (_input_is_the_shell && only_comments_left(source, at)) [[unlikely]]
 			claim_last_command(parsed, parsed.root(), /*shells_own=*/true);
 		_line_tree = &parsed;
+		const bool recorded = _state.history_recorded();
+		if (recorded) [[unlikely]]
+			record_bash_line(_state, parsed, source.substr(from, at - from));
 		status = run_parsed(parsed);
+		if (recorded) [[unlikely]]
+			finish_bash_line(_state);
 		// zsh's EXIT trap reads the line the shell ended on, and nothing knows it
 		// once this tree is gone. run_exit_trap's pin takes it over.
 		if ((_exit_requested || at >= source.size()) && !_defer_exit_trap &&
@@ -3451,8 +3458,11 @@ int tree_walking_executor::run_input(std::string_view source, bool echo_when_ver
 	_line_tree = nullptr;
 	if (_holds_rest) [[unlikely]]
 		leave_rest(status);
-	if (_prompts_on_pipe && !_exit_requested) [[unlikely]]
-		std::fputs("exit\n", stderr);
+	if (_prompts_on_pipe) [[unlikely]] {
+		if (!_exit_requested)
+			std::fputs("exit\n", stderr);
+		save_bash_history(_state);
+	}
 	// And the last command's tree goes too, or an interactive session - one call
 	// per line - would leave one tree behind per line.
 	_pool.reset(mark);

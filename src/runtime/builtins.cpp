@@ -6409,6 +6409,7 @@ constexpr entry kBuiltins[] = {
 	{"shopt", builtin_shopt},
 	{"caller", builtin_caller}, {"enable", builtin_enable}, {"suspend", builtin_suspend},
 	{"complete", builtin_complete}, {"compgen", builtin_compgen}, {"compopt", builtin_compopt},
+	{"history", builtin_history},
 	{"setopt", builtin_setopt}, {"unsetopt", builtin_unsetopt},
 	{"whence", builtin_whence}, {"which", builtin_whence},
 	{"where", builtin_whence},

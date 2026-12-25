@@ -13,6 +13,7 @@
 // places this file follows dash, zsh or POSIX instead are each said where they
 // are decided, and the test file names the bash output it diverges from.
 
+#include "runtime/bash_tables.h"
 #include "runtime/builtins.h"
 
 #include "runtime/command_hash.h"
@@ -919,6 +920,49 @@ void append_single_quoted(tl::string& out, std::string_view text) {
 
 } // namespace
 
+// The lines `fc` edits: `text` in a temporary file, the editor on it, and what
+// it left in `result`. Not zero, a status, when the editor failed.
+int edit_for_fc(shell_state& state, std::string_view editor, const tl::string& text,
+                tl::string& result, source_runner run, void* self) {
+	const char* tmpdir = std::getenv("TMPDIR");
+	tl::string file{std::string_view{tmpdir != nullptr && *tmpdir != '\0' ? tmpdir : "/tmp"}};
+	if (file.back() != '/')
+		file += '/';
+	file += "lesh-fc.XXXXXX";
+	const int fd = ::mkstemp(file.data());
+	if (fd < 0) {
+		report("fc: cannot create a temporary file: %s", std::strerror(errno));
+		return 1;
+	}
+	const bool written =
+		::write(fd, text.data(), text.size()) == static_cast<ssize_t>(text.size());
+	::close(fd);
+	if (!written) {
+		report("fc: %s: %s", file.c_str(), std::strerror(errno));
+		::unlink(file.c_str());
+		return 1;
+	}
+
+	tl::string command{editor_of(state, editor)};
+	command += ' ';
+	append_single_quoted(command, file);
+	const int edited = run(self, command);
+	if (edited != 0) {
+		// bash: an editor that failed runs nothing.
+		::unlink(file.c_str());
+		return edited;
+	}
+	if (std::FILE* in = std::fopen(file.c_str(), "r")) {
+		char chunk[4096];
+		std::size_t got = 0;
+		while ((got = std::fread(chunk, 1, sizeof(chunk), in)) > 0)
+			result.append(chunk, got);
+		std::fclose(in);
+	}
+	::unlink(file.c_str());
+	return 0;
+}
+
 // `fc [-e ename] [-lnr] [first [last]]` and `fc -s [old=new] [command]`.
 //
 // READ BY HAND, because `-2` is an OPERAND here - POSIX's `first` and `last`
@@ -930,6 +974,8 @@ void append_single_quoted(tl::string& out, std::string_view text) {
 // does: `fc -l` lists nothing, `fc` edits nothing, both with status 0, and
 // `fc -s` says "no command found" with status 1.
 int run_fc(shell_state& state, char** argv, source_runner run, void* self) {
+	if (state.current_emulation().shell == emulation::bash)
+		return run_bash_fc(state, argv, run, self);
 	bool list = false;
 	bool numbers = true;
 	bool reverse = false;
@@ -1041,50 +1087,14 @@ int run_fc(shell_state& state, char** argv, source_runner run, void* self) {
 		return 0;
 	}
 
-	// Edit: the range into a temporary file, the editor on it, and what it left
-	// run as one script.
-	const char* tmpdir = std::getenv("TMPDIR");
-	tl::string file{std::string_view{tmpdir != nullptr && *tmpdir != '\0' ? tmpdir : "/tmp"}};
-	if (file.back() != '/')
-		file += '/';
-	file += "lesh-fc.XXXXXX";
-	const int fd = ::mkstemp(file.data());
-	if (fd < 0) {
-		report("fc: cannot create a temporary file: %s", std::strerror(errno));
-		return 1;
-	}
 	tl::string text;
 	for (std::size_t k = 0; k < events.size(); ++k) {
 		text += events[reverse ? events.size() - 1 - k : k];
 		text += '\n';
 	}
-	const bool written =
-		::write(fd, text.data(), text.size()) == static_cast<ssize_t>(text.size());
-	::close(fd);
-	if (!written) {
-		report("fc: %s: %s", file.c_str(), std::strerror(errno));
-		::unlink(file.c_str());
-		return 1;
-	}
-
-	tl::string command{editor_of(state, editor)};
-	command += ' ';
-	append_single_quoted(command, file);
-	const int edited = run(self, command);
-	if (edited != 0) {
-		// bash: an editor that failed runs nothing.
-		::unlink(file.c_str());
-		return edited;
-	}
 	tl::string result;
-	if (std::FILE* in = std::fopen(file.c_str(), "r")) {
-		char chunk[4096];
-		std::size_t got = 0;
-		while ((got = std::fread(chunk, 1, sizeof(chunk), in)) > 0)
-			result.append(chunk, got);
-		std::fclose(in);
-	}
-	::unlink(file.c_str());
+	if (const int edited = edit_for_fc(state, editor, text, result, run, self); edited != 0)
+		return edited;
 	if (result.view().find_first_not_of(" \t\n") == std::string_view::npos)
 		return 0;
 	return rerun(state, result, run, self);

@@ -1,6 +1,7 @@
 #include "runtime/prompt_escapes.h"
 
 #include "leshtl/decimal.h"
+#include "runtime/bash_tables.h"
 #include "runtime/expander.h"
 #include "runtime/shell_state.h"
 #include "runtime/zsh_options.h"
@@ -841,7 +842,8 @@ void expand_prompt(const shell_state& state, std::string_view text, prompt_expan
 	facts.file_line = line;
 	facts.lineno = frame.relative(line);
 	facts.seconds = number_of(state, "SECONDS");
-	facts.history = state.history_event();
+	facts.history = state.current_emulation().shell == emulation::bash ? bash_history_number(state)
+	                                                                   : state.history_event();
 	facts.columns = number_of(state, "COLUMNS");
 	if (facts.columns <= 0)
 		facts.columns = 80;

@@ -17,10 +17,14 @@
 #include <span>
 #include <string_view>
 
+namespace lesh::syntax {
+class tree;
+}
+
 namespace lesh::runtime {
 
 class shell_state;
-class output_sink;
+using source_runner = int (*)(void* self, std::string_view source);
 
 // `complete`'s answer for one command, or for the three cases without a name.
 struct completion_spec {
@@ -38,21 +42,25 @@ struct completion_spec {
 	tl::small_string glob, words, prefix, suffix, filter, command, function;
 };
 
-// The history list `history` and `fc` read. The numbers bash gives the lines
-// are `first + index`.
+// The history list `history` and `fc` read. The number of a line is
+// `first + index`.
 struct bash_history {
 	struct line {
 		tl::string text;
-		int64_t when = 0;  // seconds, 0 when unknown
+		int64_t when = 0;      // seconds
+		bool stamped = false;  // `when` goes into a file: it was read there, or ran
+		bool unsaved = false;  // for `history -a` to write
 	};
 	tl::vector<line> lines;
 	uint64_t first = 1;
-	uint64_t session_lines = 0;  // those `history -a` has not written yet
 	uint64_t file_lines = 0;     // how far `history -n` has read
-	int64_t limit = -1;          // $HISTSIZE, -1 for none
-	bool times_in_file = false;  // $HISTTIMEFORMAT was set once
-	bool from_console = false;   // it began as a copy of the editor's history
+	uint64_t added = 0;          // by this shell since `history -a`
+	bool multi_line_file = false;  // $HISTTIMEFORMAT was set once: a time in a
+	                               // file begins a line that may hold newlines
 	bool current = false;        // the last line is the command that runs now
+	bool seeded = false;         // the editor's history was copied into it
+	tl::string running;          // at a prompt until then: the line that runs
+	tl::string comments;         // read behind it, recorded once it has run
 };
 
 // `bind`'s variables that a script set, and its `-x` commands.
@@ -73,6 +81,25 @@ struct bash_tables {
 	tl::vector<bash_binding> commands;
 	tl::vector<bash_line_variable> variables;
 };
+
+// --- the history, builtin_history.cpp ---------------------------------------------
+// The command about to run, as it was read.
+void record_bash_line(shell_state& state, const syntax::tree& read, std::string_view text);
+void finish_bash_line(shell_state& state);  // and it has run
+// `bash -i` that reads a pipe: $HISTFILE in, and out again.
+void load_bash_history(shell_state& state);
+void save_bash_history(shell_state& state);
+// $HISTSIZE and $HISTFILESIZE were set.
+void limit_bash_history(shell_state& state, std::string_view limit);
+void cut_bash_history_file(const shell_state& state, std::string_view limit);
+// $HISTCMD, and `\!` in a prompt; 0 while nothing records.
+[[nodiscard]] uint64_t bash_history_number(const shell_state& state);
+// `fc` in the bash preset.
+[[nodiscard]] int run_bash_fc(shell_state& state, char** argv, source_runner run, void* self);
+
+// builtins_utility.cpp's: the editor on `text`, and what it left in `result`.
+[[nodiscard]] int edit_for_fc(shell_state& state, std::string_view editor, const tl::string& text,
+                              tl::string& result, source_runner run, void* self);
 
 // The names `bind -l` lists (builtin_bash_bind.cpp).
 [[nodiscard]] std::span<const std::string_view> line_editor_functions() noexcept;

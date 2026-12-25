@@ -1,4 +1,5 @@
 #include "runtime/shell_state.h"
+#include "runtime/bash_tables.h"
 #include "runtime/builtins.h"
 
 #include "runtime/diagnostic.h"
@@ -295,7 +296,7 @@ bool prompt_partner(std::string_view name, std::string_view& partner) noexcept {
 			       name == "BASH_LINENO";
 		case 13: return name == "BASH_SUBSHELL" || name == "BASH_VERSINFO" ||
 			        (name[0] == 'L' && is_ui_setting(name));
-		case 12: return name == "LESH_HISTDIR" || is_ui_setting(name);
+		case 12: return name == "LESH_HISTDIR" || name == "HISTFILESIZE" || is_ui_setting(name);
 		case 14: return name == "CLICOLOR_FORCE" || (name[0] == 'L' && is_ui_setting(name));
 		// Past twelve bytes only the UI's settings are hooked: one byte read
 		// first, so a long name that is not one pays nothing more.
@@ -1213,7 +1214,7 @@ enum class computed : uint8_t {
 	none, random, seconds, ostype, host, machtype, vendor, cputype, username, logname, status,
 	argc, oldpwd, epochseconds, epochrealtime, home, shellopts, bashopts,
 	shell, bash_command, eval_context, subshell, bash_path, bash_pid, bash_argv0, srandom,
-	bash_version, bash_machtype
+	bash_version, bash_machtype, histcmd
 };
 
 struct computed_row { std::string_view name; computed what; uint8_t shells; };
@@ -1240,7 +1241,7 @@ constexpr computed_row kComputedRows[] = {
 	{"BASH", computed::bash_path, kBashHas}, {"BASHPID", computed::bash_pid, kBashHas},
 	{"BASH_SUBSHELL", computed::subshell, kBashHas}, {"BASH_ARGV0", computed::bash_argv0, kBashHas},
 	{"SRANDOM", computed::srandom, kBashHas}, {"BASH_VERSION", computed::bash_version, kBashHas},
-	{"MACHTYPE", computed::bash_machtype, kBashHas},
+	{"MACHTYPE", computed::bash_machtype, kBashHas}, {"HISTCMD", computed::histcmd, kBashHas},
 };
 constexpr name_filter kComputedNames = [] {
 	name_filter names;
@@ -1460,6 +1461,10 @@ bool shell_state::lookup_computed(std::string_view name, std::string_view& value
 			length = std::snprintf(text, room, "%d", static_cast<int>(::getpid()));
 			break;
 		case computed::bash_argv0: value = script_name_value(); return true;
+		case computed::histcmd:
+			length = std::snprintf(text, room, "%llu",
+			                       static_cast<unsigned long long>(bash_history_number(*this)));
+			break;
 		case computed::srandom: {
 			uint32_t number = 0;
 			if (::getentropy(&number, sizeof number) != 0)
@@ -1523,6 +1528,8 @@ bool shell_state::lookup_computed(std::string_view name, std::string_view& value
 }
 
 void shell_state::start_as_bash(bool prompts_on_pipe) {
+	_history_from_pipe = prompts_on_pipe;
+	_records_history = _interactive && !_runs_command_string;
 	// $BASH is a full path, and stays right after a `cd`.
 	if (!_own_path.empty() && _own_path[0] != '/')
 		if (tl::string own = physical_working_directory(); !own.empty()) {
@@ -2707,10 +2714,15 @@ bool shell_state::run_assignment_hooks(std::string_view name, std::string_view v
 		note_function_nest(&value);
 	if (name == "GLOBIGNORE")
 		note_globignore(&value);
+	if (name == "HISTFILESIZE" && _emulation.shell == emulation::bash)
+		cut_bash_history_file(*this, value);
+	if (name == "HISTSIZE" && _emulation.shell == emulation::bash && _bash_tables != nullptr)
+		limit_bash_history(*this, value);
 	// A write to $pipestatus stands until the next record (#421).
 	if (name.size() == 10 && name == statuses_name())
 		_status_shadowed = true;
-	if (refuse_history_value(name, value))
+	// bash takes any text for HISTSIZE, a negative number for no limit.
+	if (_emulation.shell != emulation::bash && refuse_history_value(name, value))
 		return false;
 	if (_ui_setting_check != nullptr && is_ui_setting(name)) [[unlikely]] {
 		if (const char* const why = _ui_setting_check(name, value); why != nullptr) {
@@ -6593,6 +6605,7 @@ void shell_state::install_emulation(emulation_mode mode) {
 	_options.shopts = 0;
 	_options.flags &= ~zsh_opt::kBashGlobNote;
 	_emulation = mode;
+	_records_history = mode.shell == emulation::bash && _interactive;
 	_status_style = statuses_style_of(mode.shell);
 	_records_mask = records_mask_of(_status_style);
 	_signals.set_debug_style(mode.shell == emulation::bash);

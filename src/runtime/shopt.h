@@ -49,7 +49,7 @@ inline constexpr std::array kTable = {
 	descriptor{"checkhash", kind::inert, false},
 	descriptor{"checkjobs", kind::option, false, "checkjobs"},
 	descriptor{"checkwinsize", kind::inert, true},
-	descriptor{"cmdhist", kind::inert, true},
+	descriptor{"cmdhist", kind::own, true},
 	descriptor{"compat31", kind::fixed, false},
 	descriptor{"compat32", kind::fixed, false},
 	descriptor{"compat40", kind::fixed, false},
@@ -80,7 +80,7 @@ inline constexpr std::array kTable = {
 	descriptor{"inherit_errexit", kind::own, false},
 	descriptor{"interactive_comments", kind::option, true, "interactivecomments"},
 	descriptor{"lastpipe", kind::option, false, "lastpipe"},
-	descriptor{"lithist", kind::inert, false},
+	descriptor{"lithist", kind::own, false},
 	descriptor{"localvar_inherit", kind::fixed, false},
 	descriptor{"localvar_unset", kind::fixed, false},
 	descriptor{"login_shell", kind::state, false},
@@ -128,6 +128,8 @@ void not_a_shopt_lesh_reads();  // never defined: calling it is the error below
 	return uint64_t{1} << r;
 }
 inline constexpr uint64_t kExecFail = changed("execfail");
+inline constexpr uint64_t kLitHist = changed("lithist");
+inline constexpr uint64_t kNoCmdHist = changed("cmdhist");
 inline constexpr uint64_t kShowDots = changed("globskipdots");
 inline constexpr uint64_t kGlobStar = changed("globstar");
 inline constexpr uint64_t kInheritErrexit = changed("inherit_errexit");

@@ -29,7 +29,7 @@ constexpr std::array kSetNames = {
 	set_name{"allexport", 'a'}, set_name{"braceexpand", 'B'}, set_name{"emacs"},
 	set_name{"errexit", 'e'}, set_name{"errtrace", 'E', false, shopt::kErrTrace},
 	set_name{"functrace", 'T', false, shopt::kFuncTrace},
-	set_name{"hashall", 'h'}, set_name{"histexpand", 'H'}, set_name{"history", '\0', true},
+	set_name{"hashall", 'h'}, set_name{"histexpand", 'H'}, set_name{"history"},
 	set_name{"ignoreeof"}, set_name{"interactive-comments"}, set_name{"keyword", 'k', true},
 	set_name{"monitor", 'm'}, set_name{"noclobber", 'C'}, set_name{"noexec", 'n'},
 	set_name{"noglob", 'f'}, set_name{"nolog"}, set_name{"notify", 'b'}, set_name{"nounset", 'u'},
@@ -51,7 +51,7 @@ std::string_view spelling(const set_name& one) noexcept {
 
 bool set_name_on(const shell_state& state, const set_name& one) {
 	if (one.name == "history")
-		return state.interactive();
+		return state.history_recorded() || (state.interactive() && state.runs_command_string());
 	if (one.name == "monitor")
 		return state.opts().monitor || state.forms_process_groups();
 	if (one.bit != 0)
@@ -106,6 +106,10 @@ option_change set_bash_option(shell_state& state, std::string_view name, bool en
 			else
 				(void)state.unset("POSIXLY_CORRECT");
 		}
+		return option_change::applied;
+	}
+	if (one->name == "history") {
+		state.record_history(enable);
 		return option_change::applied;
 	}
 	if (one->name == "monitor") {

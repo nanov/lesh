@@ -8,6 +8,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <ctime>
 #include "leshtl/function_ref.h"
 #include "leshtl/small_string.h"
 #include "leshtl/vector.h"
@@ -257,7 +258,7 @@ struct builtin_descriptor {
 // `getopts` is regular and not special: POSIX 2.14 lists it nowhere in the
 // special set, so its failure must not exit a non-interactive shell - `getopts`
 // with too few operands has to report and carry on, the way dash does.
-inline constexpr std::array<builtin_descriptor, 96> kBuiltinTable = {{
+inline constexpr std::array<builtin_descriptor, 97> kBuiltinTable = {{
 	// POSIX XCU 2.14, the special builtins. The list is closed and the membership
 	// matters: a failure in one of these exits a non-interactive shell, and
 	// assignments preceding one persist.
@@ -523,12 +524,14 @@ inline constexpr std::array<builtin_descriptor, 96> kBuiltinTable = {{
 	 "[-F function] [-C command] [-X filterpat] [-P prefix] [-S suffix] [word]"},
 	{"compopt", builtin_kind::regular, builtin_home::table, builtin_report::name,
 	 "compopt [-o|+o option] [-DEI] [name ...]"},
+	{"history", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "history [-c] [-d offset] [n] | -anrw [filename] | -ps arg [arg...]"},
 }};
 // The rows only some presets have: zsh's alone, then `enable`, zsh's and
 // bash's, then bash's alone.
 inline constexpr size_t kZshBuiltins = 21;
 inline constexpr size_t kModuleBuiltins = 15;  // the last of them
-inline constexpr size_t kBashBuiltins = 8;
+inline constexpr size_t kBashBuiltins = 9;
 // The table without bash's own rows: what `help`, the completer and a shell in
 // any other preset see.
 inline constexpr std::span<const builtin_descriptor, kBuiltinTable.size() - kBashBuiltins>
@@ -948,8 +951,15 @@ int describe_names(shell_state& state, const char* who, char* const* names);
 builtin_result hash(shell_state& state, char** argv);
 } // namespace utility
 
+// Whether bash's $HISTIGNORE or `set +o history` keeps a line typed at the
+// prompt out of the history (#469, builtin_history.cpp).
+[[nodiscard]] bool bash_history_refuses(const shell_state& state, std::string_view line);
+
 // `printf` (#299), defined in builtin_printf.cpp.
 builtin_result builtin_printf(shell_state& state, char** argv);
+// strftime's text for `when`, under the shell's exported $TZ.
+void put_strftime(const shell_state& state, std::string_view format, std::time_t when,
+                  lesh::tl::string& out);
 
 // `sound` (#416), defined in builtin_sound.cpp.
 builtin_result builtin_sound(shell_state& state, char** argv);
@@ -978,6 +988,7 @@ builtin_result builtin_shopt(shell_state& state, char** argv);
 builtin_result builtin_complete(shell_state& state, char** argv);
 builtin_result builtin_compgen(shell_state& state, char** argv);
 builtin_result builtin_compopt(shell_state& state, char** argv);
+builtin_result builtin_history(shell_state& state, char** argv);  // builtin_history.cpp
 // Whether the option `word` names is on, as `[[ -o word ]]` asks (#320).
 enum class option_query { off, on, unknown };
 [[nodiscard]] option_query query_option(const shell_state& state, std::string_view word);

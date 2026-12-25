@@ -679,26 +679,7 @@ void put_time(engine& e, std::string_view format, const char* text, tl::string& 
 			when = static_cast<std::time_t>(asked);
 		}
 	}
-	if (std::string_view zone; e.state.is_exported("TZ") && e.state.lookup("TZ", zone))
-		(void)::setenv("TZ", tl::small_string{zone}.c_str(), 1);
-	else
-		(void)::unsetenv("TZ");
-	::tzset();
-	tm parts{};
-	if (::localtime_r(&when, &parts) == nullptr)
-		return;
-	// A last byte tells an empty answer from a buffer too small.
-	const tl::small_string wanted{format.empty() ? std::string_view{"%X"} : format};
-	tl::string marked{wanted.view()};
-	marked.push_back('.');
-	for (size_t room = 128; room <= 65536; room *= 4) {
-		out.resize(room);
-		if (const size_t length = std::strftime(out.data(), room, marked.c_str(), &parts); length != 0) {
-			out.resize(length - 1);
-			return;
-		}
-	}
-	out.clear();
+	put_strftime(e.state, format.empty() ? std::string_view{"%X"} : format, when, out);
 }
 
 // ONE PASS OVER THE FORMAT, consuming arguments as its conversions ask.
@@ -1164,6 +1145,28 @@ builtin_result builtin_printf(shell_state& state, char** argv) {
 	if (assigning && !assign_printed(state, "printf", var, assigned, &s.pass_ends, zsh))
 		return {kUsage};
 	return {result.status};
+}
+
+void put_strftime(const shell_state& state, std::string_view format, std::time_t when, tl::string& out) {
+	if (std::string_view zone; state.is_exported("TZ") && state.lookup("TZ", zone))
+		(void)::setenv("TZ", tl::small_string{zone}.c_str(), 1);
+	else
+		(void)::unsetenv("TZ");
+	::tzset();
+	tm parts{};
+	if (::localtime_r(&when, &parts) == nullptr)
+		return;
+	// A last byte tells an empty answer from a buffer too small.
+	tl::string marked{format};
+	marked.push_back('.');
+	for (size_t room = 128; room <= 65536; room *= 4) {
+		out.resize(room);
+		if (const size_t length = std::strftime(out.data(), room, marked.c_str(), &parts); length != 0) {
+			out.resize(length - 1);
+			return;
+		}
+	}
+	out.clear();
 }
 
 } // namespace lesh::runtime

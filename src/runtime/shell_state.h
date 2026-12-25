@@ -1871,6 +1871,12 @@ public:
 	[[nodiscard]] bash_tables* bash_tables_or_null() const noexcept { return _bash_tables; }
 	[[nodiscard]] bash_tables& writable_bash_tables();
 	void drop_bash_tables() noexcept;
+	// bash's `set -o history`: the commands the shell reads are recorded, at a
+	// prompt by default. A script's go to bash_tables' list alone.
+	[[nodiscard]] bool history_recorded() const noexcept { return _records_history; }
+	void record_history(bool on) noexcept { _records_history = on; }
+	// `bash -i` that reads its commands from a pipe.
+	[[nodiscard]] bool history_from_pipe() const noexcept { return _history_from_pipe; }
 	[[nodiscard]] bool is_bash_option_list(std::string_view name) const noexcept;
 	// `set -E` and `set -T`: a bit past the table's rows.
 	void set_shopt_bit(uint64_t bit, bool on) noexcept;
@@ -3432,7 +3438,6 @@ private:
 	std::array<uint64_t, 2> _disabled_builtins{};  // a bit per registry row
 	bool _login_shell = false;
 	bool _runs_command_string = false;
-	bash_tables* _bash_tables = nullptr;  // null until the first write; owned
 	// $SHELLOPTS or $BASHOPTS is exported: a child's environment is built anew
 	// each time, as any option may have changed.
 	bool _exports_option_lists = false;
@@ -3941,6 +3946,9 @@ private:
 	struct table_listings;
 	mutable table_listings* _table_listings = nullptr;
 	mutable lesh::tl::string _table_value;
+	bash_tables* _bash_tables = nullptr;  // null until the first write; owned
+	bool _records_history = false;
+	bool _history_from_pipe = false;
 };
 
 } // namespace lesh::runtime

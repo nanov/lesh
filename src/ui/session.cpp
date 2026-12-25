@@ -1872,7 +1872,7 @@ std::int32_t session::execute(std::string_view line) {
 		// typed, and a history that silently resolved it would be recording
 		// somewhere they have never been.
 		bool recorded = false;
-		if (_providers.recorder != nullptr) {
+		if (_providers.recorder != nullptr && !runtime::bash_history_refuses(_state, line)) {
 			std::string_view pwd;
 			if (!_state.lookup(std::string_view{"PWD"}, pwd))
 				pwd = {};
