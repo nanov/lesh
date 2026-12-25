@@ -922,6 +922,8 @@ private:
 		if (exit_script && !_state.interactive()) {
 			_no_match = true;
 			_exit_requested = true;
+			// zsh ends a subshell for it there and then, its EXIT trap not run.
+			_skips_exit_trap = _state.like_zsh() && (_state.in_subshell() || in_layer());
 			// bash's status for it in `bash -c` is 127, and 1 in a script.
 			if (_state.current_emulation().shell == emulation::bash && !_state.in_subshell() &&
 			    _state.is_command_string() && !_state.opts().exit_on_error)
@@ -1933,6 +1935,9 @@ private:
 	// Set with `_exit_requested` by the `exit` builtin itself, so an always
 	// block can tell an exit from an error (run_try_always).
 	bool _exit_called = false;
+	bool _skips_exit_trap = false;  // see zsh_expansion_failed
+	// The depth of the call a `return` ended last, for run_exit_trap.
+	int _returned_depth = -1;
 	bool _ran_command = false;
 	bool _listed_jobs = false;
 	// The status an `exit` or errexit inside a math function (#444) leaves

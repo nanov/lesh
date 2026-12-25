@@ -275,6 +275,7 @@ public:
 	[[nodiscard]] origin option_origin(std::string_view name) const;
 
 	bool assign_parameter(std::string_view name, std::string_view value) override;
+	void assign_integer(std::string_view name, int64_t value) override;
 	bool assign_array(std::string_view name,
 	                  std::span<const std::string_view> elements) override;
 	bool assign_key(std::string_view name, std::string_view key,
@@ -1403,6 +1404,14 @@ public:
 		return *f;
 	}
 
+	// Whether a `.` or a startup file is being read, below any number of evals.
+	[[nodiscard]] bool in_sourced_file() const noexcept {
+		for (const call_frame* f = _call_frame; f != nullptr; f = f->outer)
+			if (f->what == call_frame::kind::file || f->what == call_frame::kind::startup)
+				return true;
+		return false;
+	}
+
 	// Whether this shell reads its commands from standard input: neither `-c`
 	// nor a script operand. zsh's SHIN_STDIN, which `setopt` lists from here.
 	[[nodiscard]] bool reads_commands_from_stdin() const noexcept { return _reads_stdin; }
@@ -1590,6 +1599,8 @@ public:
 	// False when OPTIND is readonly, which POSIX XBD 8.1 lets getopts fail over
 	// rather than ignore - and dash does fail, so the offset is left alone too.
 	[[nodiscard]] bool set_optind(size_t index, size_t offset);
+	// OPTIND and OPTARG, which zsh's getopts writes though they are readonly.
+	[[nodiscard]] bool set_for_getopts(std::string_view name, std::string_view value);
 
 	// zsh's getopts frame: a function call starts its own parse, OPTIND 1 and
 	// no offset, and the caller's comes back on return - unless posixbuiltins

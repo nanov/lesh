@@ -2502,6 +2502,18 @@ bool names_monitor(char** word) noexcept {
 
 } // namespace
 
+// zsh's names for `set -o` that lesh's own table has for something else:
+// `monitor` states a fact there, and `log` is an alias of nohistnofunctions
+// where `nolog` is POSIX's inert option (#319).
+[[gnu::cold]] static bool means_another_option(std::string_view name) {
+	return name == "monitor" || name == "nomonitor" || name == "log" || name == "nolog";
+}
+
+[[gnu::cold]] static builtin_result refuse_change(std::string_view word) {
+	report_zsh("set", "can't change option: %.*s", static_cast<int>(word.size()), word.data());
+	return {1, control_flow::exit_shell, 1, failure_kind::aborts};
+}
+
 builtin_result builtin_set(shell_state& state, char** argv) {
 	if (argv[1] == nullptr) {
 		if (state.current_emulation().shell == emulation::bash) {
@@ -2585,7 +2597,16 @@ builtin_result builtin_set(shell_state& state, char** argv) {
 				cur += 1;
 				break;
 			}
+			// zsh's `-i` and `-t`, which no shell can change.
+			if (state.like_zsh() && (step.err.letter == 'i' || step.err.letter == 't'))
+				return refuse_change(step.err.letter == 'i' ? "-i" : "-t");
 			return {report_option_error("set", step.err)};
+		}
+		// `-m` in a zsh-like script: there is no job control to turn on.
+		if (scan.monitor && !monitor.was && state.like_zsh() && !state.interactive())
+			[[unlikely]] {
+			state.mutable_opts().monitor = false;
+			return refuse_change("-m");
 		}
 		if (scan.name.data() != nullptr) {
 			// One option table, shared with command-line parsing
@@ -2603,26 +2624,36 @@ builtin_result builtin_set(shell_state& state, char** argv) {
 			if (scan.name == "zsh") {
 				state.install_emulation({cur[1][0] == '-' ? emulation::zsh : emulation::sh, false});
 				static_cast<shell_state::options&>(scan) = state.opts();
+			} else if (state.like_zsh() && means_another_option(scan.name)) {
+				if (change_option_word(state, scan.name, cur[1][0] == '-') != option_change::applied)
+					return refuse_change(scan.name);
+				static_cast<shell_state::options&>(scan) = state.opts();
 			} else if (shell_state::apply_option_name(scan, scan.name, cur[1][0] == '-')) {
 			} else if (state.current_emulation().shell == emulation::bash &&
 			           set_bash_option(state, scan.name, cur[1][0] == '-') ==
 			               option_change::applied) {
 				static_cast<shell_state::options&>(scan) = state.opts();
-			} else if (const emulation shell = state.current_emulation().shell;
-			           shell != emulation::sh && shell != emulation::bash &&
-			           set_option_word(state, scan.name, cur[1][0] == '-')) {
+			} else {
 				// zsh's `set -o` takes every name `setopt` does - `set -o
 				// glob`, `set -o globdots` - where sh and bash know only theirs.
-				static_cast<shell_state::options&>(scan) = state.opts();
-			} else {
-				if (state.like_zsh()) {
+				const emulation shell = state.current_emulation().shell;
+				const option_change made =
+					shell == emulation::sh || shell == emulation::bash
+						? option_change::unknown
+						: change_option_word(state, scan.name, cur[1][0] == '-');
+				if (made == option_change::refused && state.like_zsh())
+					return refuse_change(scan.name);
+				if (made == option_change::applied) {
+					static_cast<shell_state::options&>(scan) = state.opts();
+				} else if (state.like_zsh()) {
 					report_zsh("set", "no such option: %.*s", static_cast<int>(scan.name.size()),
 					           scan.name.data());
 					return {1, control_flow::exit_shell, 1, failure_kind::aborts};
+				} else {
+					report("set: Illegal option %co %.*s", cur[1][0],
+					       static_cast<int>(scan.name.size()), scan.name.data());
+					return {2};
 				}
-				report("set: Illegal option %co %.*s", cur[1][0],
-				       static_cast<int>(scan.name.size()), scan.name.data());
-				return {2};
 			}
 			// #416: `set -o sound` where there is no audio device leaves it off,
 			// with one line, and is not an error: `set` is a special builtin,
@@ -4841,7 +4872,8 @@ constexpr int kGetoptsAborts = -1;  // a name zsh's error abort refused
 int getopts_step(shell_state& state, char** argv, bool& refused) {
 	const auto write = [&state, &refused](std::string_view name, std::string_view value) {
 		const bool named = is_name(name);
-		if (!named || !state.set(name, value)) {
+		if (!named || !(name == "OPTARG" ? state.set_for_getopts(name, value)
+		                                 : state.set(name, value))) {
 			if (named)
 				shell_state::report_readonly("getopts", name);
 			else

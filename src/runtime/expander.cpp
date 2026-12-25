@@ -27,7 +27,7 @@
 namespace lesh::runtime {
 
 void publish_captures(parameter_assigner& to, std::string_view text,
-                      const pattern_captures& caps) {
+                      const pattern_captures& caps, int64_t base) {
 	// Characters before `at`, counting UTF-8 lead bytes.
 	const auto characters = [&](size_t at) {
 		int64_t n = 0;
@@ -48,20 +48,18 @@ void publish_captures(parameter_assigner& to, std::string_view text,
 			const bool took_part = caps.begin[g] != static_cast<size_t>(-1);
 			parts[g] = took_part ? text.substr(caps.begin[g], caps.end[g] - caps.begin[g])
 			                     : std::string_view{};
-			begins[g] = number(took_part ? characters(caps.begin[g]) + 1 : -1, numbers[0][g]);
-			ends[g] = number(took_part ? characters(caps.end[g]) : -1, numbers[1][g]);
+			begins[g] = number(took_part ? characters(caps.begin[g]) + base : -1, numbers[0][g]);
+			ends[g] = number(took_part ? characters(caps.end[g]) - 1 + base : -1, numbers[1][g]);
 		}
 		(void)to.assign_array("match", std::span<const std::string_view>{parts, caps.count});
 		(void)to.assign_array("mbegin", std::span<const std::string_view>{begins, caps.count});
 		(void)to.assign_array("mend", std::span<const std::string_view>{ends, caps.count});
 	}
 	if (caps.whole) {
-		char b[24];
-		char e[24];
 		(void)to.assign_parameter("MATCH", text.substr(caps.match_begin,
 		                                               caps.match_end - caps.match_begin));
-		(void)to.assign_parameter("MBEGIN", number(characters(caps.match_begin) + 1, b));
-		(void)to.assign_parameter("MEND", number(characters(caps.match_end), e));
+		to.assign_integer("MBEGIN", characters(caps.match_begin) + base);
+		to.assign_integer("MEND", characters(caps.match_end) - 1 + base);
 	}
 }
 
@@ -3663,7 +3661,7 @@ std::string_view expander::substitute_captured(std::string_view value,
 		if (_assign != nullptr && search_captures(pattern, value, start, end, caps)) {
 			caps.match_begin = start;
 			caps.match_end = end;
-			publish_captures(*_assign, value, caps);
+			publish_captures(*_assign, value, caps, _options.on(zsh_opt::opt::ksharrays) ? 0 : 1);
 		}
 		const bool outer_empty_at = _saw_empty_at;
 		const bool outer_other = _saw_other_content;
@@ -3800,7 +3798,7 @@ std::string_view expander::substitute_captured(std::string_view value,
 		static_cast<uint8_t>(dialect_of(pat) |
 		                     (_options.on(zsh_opt::opt::shglob) ? 0 : pattern_groups)));
 	// A pattern recording (#b) or (#m) expands its replacement per match.
-	const bool captured = search.extended && !is_plain_text(replacement) && [&] {
+	const bool captured = search.extended && [&] {
 		const extended_pattern* x = extended_cached(search.text, search.dialect);
 		return x != nullptr && x->wants_captures();
 	}();
@@ -4567,7 +4565,7 @@ bool expander::pmatch_dialect(std::string_view pattern, std::string_view text,
 	pattern_captures caps;
 	const bool matched = pattern_match_dialect(pattern, text, false, dialect, &caps);
 	if (matched && caps.wanted() && _assign != nullptr)
-		publish_captures(*_assign, text, caps);
+		publish_captures(*_assign, text, caps, _options.on(zsh_opt::opt::ksharrays) ? 0 : 1);
 	return matched;
 }
 
@@ -4578,7 +4576,7 @@ size_t expander::trim_match_dialect(std::string_view pattern, std::string_view t
 	pattern_captures caps;
 	const size_t n = match_affix_dialect(pattern, text, prefix, longest, dialect, &caps);
 	if (n != no_match && caps.wanted() && _assign != nullptr)
-		publish_captures(*_assign, text, caps);
+		publish_captures(*_assign, text, caps, _options.on(zsh_opt::opt::ksharrays) ? 0 : 1);
 	return n;
 }
 
@@ -4595,7 +4593,7 @@ bool expander::span_match(std::string_view pattern, std::string_view text, size_
 	pattern_captures caps;
 	const bool matched = x->match(text, s, e, false, &caps);
 	if (matched && caps.wanted() && _assign != nullptr)
-		publish_captures(*_assign, text, caps);
+		publish_captures(*_assign, text, caps, _options.on(zsh_opt::opt::ksharrays) ? 0 : 1);
 	return matched;
 }
 

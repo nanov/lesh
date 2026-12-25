@@ -149,9 +149,10 @@ success path changed: the 1e6-assignment loop in a function retires 27.50e9 to
 27.52e9 instructions before and after, with and without `set -o zsh`, in 1.18 s
 to 1.20 s median on release; the differences are run-to-run noise.
 
-`zsh -c` skips the EXIT trap after an abort, and a script zsh reads from a
-file or from standard input runs it. lesh runs it in all three; the spec case
-runs on standard input.
+`zsh -c` skips the EXIT trap after an abort, and so does every subshell; a
+script zsh reads from a file or from standard input runs it. lesh does the
+same in the zsh and lesh presets since #319 (it ran the trap everywhere
+before).
 
 **State options are refused.** `interactive`, `shinstdin` and `singlecommand`
 cannot change; `zle` and `monitor` cannot be turned on without a terminal or

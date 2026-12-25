@@ -1692,6 +1692,13 @@ private:
 		return no_node;
 	}
 
+	// zsh's "condition expected: WORD": the word that begins no condition.
+	node_index cond_expected(uint32_t word) noexcept {
+		if (_cond_defect == parse_error::none && !_bash_grammar)
+			_cond_no_condition = word;
+		return cond_missing();
+	}
+
 	static cond_op unary_op_of(std::string_view text) noexcept {
 		if (text.size() != 2 || text[0] != '-')
 			return cond_op::unknown;
@@ -1787,8 +1794,8 @@ private:
 		const uint32_t mark = mark_scratch();
 		const token& w1 = peek();
 		const std::string_view text1 = text_of_token(first);
-		const bool dash_word = (w1.flags & flag_literal) != 0 && text1.size() >= 2 &&
-		                       text1[0] == '-';
+		const bool dashed = (w1.flags & flag_literal) != 0 && text1[0] == '-';
+		const bool dash_word = dashed && text1.size() >= 2;
 		const uint32_t left = advance_as(lex_mode::conditional);
 
 		// bash decides on the first word: a unary operator takes whatever word is
@@ -1831,10 +1838,22 @@ private:
 			if (text1.size() == 2)
 				return cond_node(node_kind::cond_unary, first, cond_op::unknown, mark);
 		}
+		if (dashed && !dash_word && !_bash_grammar && !at_cond_word())  // `[[ - ]]`
+			return cond_expected(first);
 		// A lone operand is true when it is not empty; a second word with no
 		// operator between them is zsh's "condition expected".
-		if (at_cond_word())
-			return cond_missing();
+		if (at_cond_word()) {
+			// `a -xyz b` is zsh's test of a module, and fails when it runs.
+			const uint32_t op = _index;
+			if (_bash_grammar || (peek().flags & flag_literal) == 0 ||
+			    text_of_token(op).size() < 3 || text_of_token(op)[0] != '-')
+				return cond_expected(first);
+			advance_as(lex_mode::conditional);
+			if (!at_cond_word())
+				return cond_expected(first);
+			advance_as(lex_mode::conditional);
+			return cond_node(node_kind::cond_unary, op, cond_op::unknown, mark);
+		}
 		_scratch.push(word_node(left, node_kind::word, word_role::cond_operand));
 		return cond_node(node_kind::cond_unary, first, cond_op::nonempty, mark);
 	}
@@ -1903,6 +1922,7 @@ private:
 		const uint32_t first = _index;
 		const uint32_t mark = mark_scratch();
 		const parse_error outer = std::exchange(_cond_defect, parse_error::none);
+		const uint32_t outer_word = std::exchange(_cond_no_condition, 0);
 		_tree.mark_keyword(_index);
 		advance_as(lex_mode::conditional);  // `[[`
 		skip_cond_newlines();
@@ -1936,6 +1956,7 @@ private:
 		node n;
 		n.kind = node_kind::conditional;
 		n.error = std::exchange(_cond_defect, outer);
+		n.aux = std::exchange(_cond_no_condition, outer_word);
 		n.first_token = first;
 		n.last_token = _index > first ? _index - 1 : first;
 		commit_children(n, mark);
@@ -3614,6 +3635,8 @@ private:
 	lex_mode _lex_mode = lex_mode::command;
 	// The first defect of the `[[` being parsed; see parse_conditional.
 	parse_error _cond_defect = parse_error::none;
+	// Its word where no condition begins with it, and the node's `aux`; 0 is none.
+	uint32_t _cond_no_condition = 0;
 	size_t _alias_depth = 0;
 	static constexpr int kMaxAliasDepth = 16;
 	uint32_t _index = 0;

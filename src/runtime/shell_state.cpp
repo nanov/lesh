@@ -1919,6 +1919,26 @@ bool shell_state::set_value(std::string_view name, arith_value& value) {
 	return set_value_slowly(name, value, shown);
 }
 
+// `$MBEGIN`, written by every match: the integer it already is takes the digits
+// without evaluating them.
+void shell_state::assign_integer(std::string_view name, int64_t value) {
+	if (const auto it = _vars.find(name);
+	    it != nullptr && it->assigned && it->attrs == attr_integer && !it->readonly &&
+	    it->array_slot == 0 && !it->exported && _vars.layers() == 0) [[likely]] {
+		const auto extra = _attribute_extras.find(name);
+		if (extra != nullptr && extra->width == 0 && extra->numeric_kind == 0 &&
+		    extra->base == 0) [[likely]] {
+			const tl::decimal digits{value};
+			extra->raw = std::string_view{digits};
+			it->value = std::string_view{digits};
+			note_write(false);
+			return;
+		}
+	}
+	arith_value number{value};
+	(void)set_value(name, number);
+}
+
 // The integer pass's read: read_value's lookup, and `plain` false for
 // a value that is not an integer - a float's text never parses as one.
 int64_t shell_state::read_integer(std::string_view name, bool& is_set, bool& plain) const {
@@ -2741,10 +2761,24 @@ void shell_state::note_history_setting(std::string_view name,
 	_save_history = _save_history_set ? count : 0;
 }
 
+bool shell_state::set_for_getopts(std::string_view name, std::string_view value) {
+	if (set(name, value)) [[likely]]
+		return true;
+	variable* const v = _vars.find(name);
+	if (v == nullptr || !v->readonly || !like_zsh() || _options.on(zsh_opt::opt::posixbuiltins))
+		return false;
+	_vars.touch(name);
+	v->readonly = false;
+	const bool ok = set(name, value);
+	if (variable* const now = _vars.find(name); now != nullptr)
+		now->readonly = true;
+	return ok;
+}
+
 bool shell_state::set_optind(size_t index, size_t offset) {
 	// set() clears the offset unconditionally, so the offset getopts wants to keep
 	// is written back AFTER the index. Ordering, not redundancy.
-	if (!set("OPTIND", tl::decimal{index}))
+	if (!set_for_getopts("OPTIND", tl::decimal{index}))
 		return false;
 	_getopts_offset = offset;
 	return true;
@@ -2766,7 +2800,7 @@ void shell_state::enter_optind_frame(optind_frame& frame) {
 	frame.offset = _getopts_offset;
 	frame.value = value;
 	if (value != "1" || _getopts_offset != 0)
-		(void)set("OPTIND", std::string_view{"1"});
+		(void)set_for_getopts("OPTIND", std::string_view{"1"});
 	_optind_one = frame.writes = _optind_writes;
 }
 
@@ -2782,7 +2816,7 @@ void shell_state::leave_optind_frame(optind_frame& frame) {
 		if (!untouched && lookup("OPTIND", value) && value == caller &&
 		    _getopts_offset == frame.offset)
 			return;
-		(void)set("OPTIND", caller);
+		(void)set_for_getopts("OPTIND", caller);
 		_getopts_offset = frame.offset;
 		if (caller == "1" && frame.offset == 0)
 			_optind_one = _optind_writes;
@@ -3594,7 +3628,8 @@ bool shell_state::clear_element(std::string_view name, int64_t index) {
 	}
 	if (!put_index(storage_of(*it), at, {}))
 		return false;
-	note_repeats(*it);
+	if ((it->attrs & attr_unique) != 0) [[unlikely]]
+		make_unique(*it);
 	after_array_write(name, *it);
 	return true;
 }
@@ -5217,8 +5252,10 @@ shell_state::tie_refusal shell_state::tie(std::string_view scalar, std::string_v
 		same = _ties.size() - 1;
 	}
 	_ties[same].separator = separator;
-	// The scalar keeps a value it has; anything else is empty.
+	// The scalar keeps a value it has; anything else is empty. An empty one it
+	// was given is one empty element.
 	sv = _vars.find(scalar);
+	const bool given = sv != nullptr && sv->assigned && sv->array_slot == 0;
 	if (sv == nullptr) {
 		sv = _vars.try_emplace(scalar, std::string_view{}, _options.all_export).first;
 	} else if (sv->array_slot != 0 || !sv->assigned) {
@@ -5234,7 +5271,7 @@ shell_state::tie_refusal shell_state::tie(std::string_view scalar, std::string_v
 		av = _vars.try_emplace(array, std::string_view{}, false).first;
 	av->attrs = static_cast<uint8_t>(av->attrs | attr_tied);
 	const tie_view t{_ties[same].scalar, _ties[same].array, separator, false};
-	if (sv->value.empty()) {
+	if (sv->value.empty() && !given) {
 		note_write(in_environment(*av));
 		if ((av->attrs & kValueAttributes) != 0) {
 			const uint8_t keep = av->attrs & (attr_unique | attr_tied);
@@ -5354,21 +5391,20 @@ bool shell_state::change_attributes(std::string_view name, uint8_t on, uint8_t o
 	if (v.array_slot != 0) {
 		// An Array takes -U and nothing else; bash's takes -i, -l and -u for the
 		// elements written from here on.
-		const uint8_t was = v.attrs;
 		const auto taken = static_cast<uint8_t>(
 			_options.on(zsh_opt::opt::basharrays) ? attr_integer | attr_lower | attr_upper
 			                                      : attr_unique);
 		if ((on & taken & (attr_lower | attr_upper)) != 0)
 			v.attrs &= static_cast<uint8_t>(~(attr_lower | attr_upper));
 		v.attrs = static_cast<uint8_t>((v.attrs | (on & taken)) & ~(off & taken));
-		if ((v.attrs & attr_unique) != 0 && (was & attr_unique) == 0 && !holds_hash(v)) {
+		// Said again it is done again: PATH may have brought `path` repeats.
+		if ((on & taken & attr_unique) != 0 && !holds_hash(v)) {
 			make_unique(v);
 			after_array_write(name, v);
 		}
 		return true;
 	}
-	if ((on & attr_unique) != 0 && (v.attrs & (attr_unique | attr_tied)) == attr_tied &&
-	    v.assigned) [[unlikely]] {
+	if ((on & attr_unique) != 0 && v.assigned && !v.value.empty()) [[unlikely]] {
 		// -U on a tied scalar: its value is written again, deduplicated, and
 		// the array with it.
 		v.attrs = static_cast<uint8_t>(v.attrs | attr_unique);

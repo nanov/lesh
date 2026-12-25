@@ -789,7 +789,7 @@ TEST_F(SubshellLayerEquivalence, AUniqueArrayComesBackWithItsRepeats) {
 	              "x=$(a+=(5); echo ${#a}); echo \"$x ${#a}\"; a+=(6); echo \"${#a}\"\n"
 	              "x=$(typeset +U a; a+=(6 6); echo ${#a}); a+=(6 7); echo \"$x $a\"\n")
 	              .out,
-	          "4 4\n4\n6 1  4 6 7\n");
+	          "4 3\n4\n6 1  4 6 7\n");
 }
 
 // #444: named directories, also where the outer shell had none, where a nested

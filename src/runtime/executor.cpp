@@ -2511,6 +2511,7 @@ int tree_walking_executor::leave_layer(const layer_entry& entry, int status) {
 	const auto contain = [this] {
 		_exit_requested = false;
 		_exit_called = false;
+		_skips_exit_trap = false;
 		_aborting = false;
 		_exit_from_math = -1;
 		_no_match = false;
@@ -2519,12 +2520,16 @@ int tree_walking_executor::leave_layer(const layer_entry& entry, int status) {
 			_flow_level = 0;
 		}
 	};
+	// zsh's abort skips the trap, as run_exit_trap says of a forked child.
+	const bool aborted = (_aborting && _state.like_zsh()) || _skips_exit_trap;
+	const bool called_exit = _exit_called;  // run_exit_trap asks
 	contain();
+	_exit_called = called_exit;
 	// The EXIT trap the BODY set: the table was reset at entry, so a handler
 	// on EXIT now is the layer's own. A body a lazy fork abandoned has its
 	// trap run by the child.
 	int from_trap = 0;
-	if (!_layer_forked && run_exit_trap(from_trap))
+	if (!_layer_forked && !aborted && run_exit_trap(from_trap))
 		status = from_trap;
 	contain();
 	// THE LAZY FORK'S CHILD ENDS HERE (#331 phase 4): this boundary is the
@@ -3505,6 +3510,17 @@ void tree_walking_executor::echo_if_verbose(std::string_view unit, bool enabled)
 			return;
 		}
 	}
+	if (n.kind == syntax::node_kind::conditional && n.aux != 0) {
+		const std::string_view word = t.text_of_token(t.token_at(n.aux));
+		const syntax::token& next = t.token_at(n.aux + 1);
+		// A lone dash is not the parser's to refuse there, and says less.
+		const bool alone = word == "-" && (next.kind != syntax::token_kind::word ||
+		                                   t.text_of_token(next) == "]]");
+		state.set_command_origin(t, t.token_at(n.aux).offset);
+		report_zsh({}, "%scondition expected: %.*s", alone ? "" : "parse error: ",
+		           static_cast<int>(word.size()), word.data());
+		return;
+	}
 	uint32_t near = n.last_token;
 	while (near > n.first_token && near < t.token_count() &&
 	       (t.token_at(near).kind == syntax::token_kind::end || t.token_at(near).length == 0))
@@ -4407,6 +4423,11 @@ bool tree_walking_executor::run_exit_trap(int& status) {
 	if (_exit_trap_ran)
 		return false;
 	_exit_trap_ran = true;
+	// zsh's abort skips it, except in a shell that reads a file or standard
+	// input, whose loop has the abort behind it by now (#319).
+	if (_skips_exit_trap || (_aborting && _state.like_zsh() &&
+	                         (_state.in_subshell() || _state.is_command_string()))) [[unlikely]]
+		return false;
 	if (_state.signals().disposition_of(kExitTrap) != disposition::handler)
 		return false;
 	const bool function = _state.signals().is_function_trap(kExitTrap);
@@ -4726,7 +4747,7 @@ int tree_walking_executor::run_loop(const tree& t, node_index n, bool until) {
 			cond = run_node(t, t.child_of(self, 0));
 		}
 		if (_exit_requested)
-			return status;
+			return _aborting && _state.like_zsh() ? 1 : status;
 		if (_flow != control_flow::normal) {
 			bool should_break = false;
 			if (consume_loop_flow(should_break))
@@ -13919,7 +13940,7 @@ bool tree_walking_executor::case_item_matches(const tree& t, const node& item, u
 		if (!pattern_match_dialect(pattern[0], text, false, dialect, &caps))
 			continue;
 		if (caps.wanted())
-			publish_captures(_state, text, caps);
+			publish_captures(_state, text, caps, _state.opts().on(zsh_opt::opt::ksharrays) ? 0 : 1);
 		return true;
 	}
 	return false;
