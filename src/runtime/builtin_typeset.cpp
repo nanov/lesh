@@ -1698,16 +1698,14 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 			if (bare_differs && !has_value && !o.inherit &&
 			    (state.opts().shopts & shopt::kInheritLocal) == 0 && bare_local(state, name)) [[unlikely]]
 				continue;
-			// bash's local of an exported name is exported too.
-			const bool exported = in_bash && state.is_exported(name);
 			const bool inherits =
-				in_bash && state.binding_level(name) != state.scope_level() &&
-				(o.inherit || (state.opts().shopts & shopt::kInheritLocal) != 0);
+				(o.inherit || (state.opts().shopts & shopt::kInheritLocal) != 0) && in_bash &&
+				state.binding_level(name) != state.scope_level();
 			created = state.make_local(name, (o.show & shell_state::hidden) != 0);
 			if (inherits && state.inherit_hidden(name)) [[unlikely]]
 				created = false;
-			else if (created && exported)
-				state.mark_exported(name);
+			else if (created && in_bash && state.hid_exported(name)) [[unlikely]]
+				state.mark_exported(name);  // bash's local of an exported name is too
 		} else if (state.attributes(name) == 0 && !state.is_array(name)) {
 			std::string_view ignored;
 			if (!state.lookup(name, ignored) && !state.is_readonly(name)) {

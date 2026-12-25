@@ -695,6 +695,11 @@ public:
 	// The local `name` just made begins with the value and the attributes of the
 	// binding it hides, as bash's `local -I`. False when that one had no value.
 	[[gnu::cold]] bool inherit_hidden(std::string_view name);
+	// Whether the binding make_local has just hidden was exported.
+	[[nodiscard]] bool hid_exported(std::string_view name) const noexcept {
+		return !_shadowed.empty() && _shadowed.back().saved.exported &&
+		       _shadowed.back().existed && name_of(_shadowed.back()) == name;
+	}
 
 	// --- the layer: a subshell in this process (#331 phase 2) --------------------
 	//

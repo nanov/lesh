@@ -39,29 +39,24 @@ cause	hash	-	the remembered path of a command is used after PATH now finds anoth
 cause	subshell-traps	-	trap in $( ) and ( )
 cause	messages	not a gap	only dash prints a line on stderr (killed job, no tty)
 cause	exit-range	-	exit and return with a number below 0 or above 255
-cause	shopt	-	shopt, and what it turns on (extglob, globstar, expand_aliases, lastpipe, ...)
-cause	completion	-	compgen, complete, compopt
 cause	at-ops	-	${x@Q} ${x@P} ${x@a} ${x@u} and the like
 cause	nameref	-	declare -n, local -n, typeset -n
-cause	history	-	the history builtin, set -o history, ! expansion, fc in a script
-cause	bind	-	bind -p, -s, -v, -q, -X, -r
+cause	history	-	history in zsh, $HISTFILE's default, ! expansion
 cause	syntax-status	-	a syntax error in a script or in [[ ]] gives 1; bash gives 2
-cause	help	-	help, enable, builtin with a declaration, dirs, pushd details
+cause	help	-	the text of help, which is bash's own
 cause	bash-home	not a gap	this bash 5.3 keeps the HOME it was started with for ~; lesh gives the recorded answer
 cause	bash-warnings	not a gap	only bash prints a warning
 cause	quoting	-	$"...", $'\c?' and quotes inside ${ }
 cause	function-text	deliberate	declare -f and type print a function in lesh's one layout
 cause	funsub	-	${ cmd; }, new in bash 5.3
 cause	unsafe-arith	deliberate	a $( ) inside a variable's value is not run when arithmetic reads the variable
+cause	zsh-names	deliberate	the case calls setopt, which lesh keeps in its bash preset; bash prints "command not found"
 # case, pair, cause
 array:479	bash	bash-home
 array-assign:64	bash	bash-home
 array-assign:122	bash	unsafe-arith
 array-assoc:772	bash	assoc-order
 array-literal:3	bash	bash-home
-array-sparse:1037	bash	completion
-assign-extended:69	bash	shopt
-assign-extended:95	bash	shopt
 assign-extended:132	bash	function-text
 assign-extended:351	bash	assoc-order
 ble-idioms:549	bash	assoc-order
@@ -71,97 +66,8 @@ brace-expansion:199	bash	bash-home
 brace-expansion:236	bash	bash-home
 bugs:105	bash	echo-escapes
 builtin-bash:5	bash	help
-builtin-bind:8	bash	bind
-builtin-bind:23	bash	bind
-builtin-bind:37	bash	bind
-builtin-bind:47	bash	bind
-builtin-bind:61	bash	bind
-builtin-bind:83	bash	bind
-builtin-bind:100	bash	bind
-builtin-bind:121	bash	bind
-builtin-bind:141	bash	bind
-builtin-completion:4	bash	completion
-builtin-completion:24	bash	completion
-builtin-completion:53	bash	completion
-builtin-completion:74	bash	completion
-builtin-completion:79	bash	completion
-builtin-completion:102	bash	completion
-builtin-completion:108	bash	completion
-builtin-completion:113	bash	completion
-builtin-completion:118	bash	completion
-builtin-completion:123	bash	completion
-builtin-completion:139	bash	completion
-builtin-completion:151	bash	completion
-builtin-completion:156	bash	completion
-builtin-completion:164	bash	completion
-builtin-completion:177	bash	completion
-builtin-completion:183	bash	completion
-builtin-completion:188	bash	completion
-builtin-completion:196	bash	completion
-builtin-completion:209	bash	completion
-builtin-completion:221	bash	completion
-builtin-completion:227	bash	completion
-builtin-completion:233	bash	completion
-builtin-completion:242	bash	completion
-builtin-completion:251	bash	completion
-builtin-completion:256	bash	completion
-builtin-completion:265	bash	completion
-builtin-completion:292	bash	completion
-builtin-completion:304	bash	completion
-builtin-completion:370	bash	completion
-builtin-completion:384	bash	completion
-builtin-completion:392	bash	completion
-builtin-completion:411	bash	completion
-builtin-completion:423	bash	completion
-builtin-completion:446	bash	completion
-builtin-completion:458	bash	completion
-builtin-completion:476	bash	completion
-builtin-completion:488	bash	completion
-builtin-completion:509	bash	completion
-builtin-completion:518	bash	completion
-builtin-completion:542	bash	completion
-builtin-completion:549	bash	completion
-builtin-completion:560	bash	completion
-builtin-completion:566	bash	completion
-builtin-completion:572	bash	completion
-builtin-completion:631	bash	completion
-builtin-dirs:5	bash	help
-builtin-dirs:26	bash	help
-builtin-dirs:44	bash	help
-builtin-dirs:132	bash	help
-builtin-dirs:253	bash	help
-builtin-fc:5	bash	history
-builtin-fc:27	bash	history
-builtin-fc:49	bash	history
-builtin-fc:71	bash	history
-builtin-fc:93	bash	history
-builtin-fc:127	bash	history
-builtin-fc:148	bash	history
-builtin-fc:169	bash	history
-builtin-fc:189	bash	history
-builtin-fc:209	bash	history
-builtin-fc:229	bash	history
-builtin-history:6	bash	history
-builtin-history:38	bash	history
-builtin-history:57	bash	history
-builtin-history:75	bash	history
-builtin-history:97	bash	history
-builtin-history:114	bash	history
-builtin-history:130	bash	history
-builtin-history:197	bash	history
-builtin-history:215	bash	history
-builtin-history:237	bash	history
-builtin-history:253	bash	history
-builtin-history:272	bash	history
-builtin-history:289	bash	history
-builtin-history:302	bash	history
-builtin-history:348	bash	history
 builtin-kill:37	bash	kill-forms
 builtin-meta:146	bash	function-text
-builtin-meta:361	bash	help
-builtin-meta-assign:239	bash	help
-builtin-meta-assign:268	bash	help
-builtin-misc:4	bash	history
 builtin-printf:1054	bash	printf-range
 builtin-process:335	bash	misc
 builtin-type-bash:179	bash	function-text
@@ -175,21 +81,16 @@ func-parsing:66	bash	grammar
 func-parsing:71	bash	grammar
 glob:69	bash	bash-home
 history-expand:3	bash	history
-interactive:327	bash	history
 interactive:348	bash	history
-interactive:358	bash	history
-interactive:382	bash	history
 known-differences:23	bash	grammar
 let:15	bash	grammar
 loop:52	bash	bash-home
-loop:564	bash	help
 nameref:556	bash	nameref
 nul-bytes:116	bash	nul
 nul-bytes:230	bash	bash-warnings
 nul-bytes:371	bash	bash-warnings
 nul-bytes:423	bash	bash-warnings
 prompt:265	bash	bash-warnings
-prompt:301	bash	history
 prompt:315	bash	at-ops
 regex:116	bash	regex
 sh-options:453	bash	assoc-order
@@ -206,20 +107,19 @@ tilde:123	bash	bash-home
 tilde:137	bash	bash-home
 toysh:93	bash	bash-home
 toysh-posix:69	bash	misc
-toysh-posix:202	bash	empty-fields
+toysh-posix:202	bash	zsh-names
 type-compat:122	bash	assoc-order
 var-op-bash:458	bash	assoc-order
 var-op-bash:488	bash	assoc-order
 var-ref:200	bash	at-ops
-var-sub:37	bash	fd-move
 vars-special:96	bash	history
-vars-special:576	bash	underscore
+vars-special:576	bash	zsh-names
 word-eval:18	bash	bash-home
 word-split:18	bash	bash-home
-word-split:519	bash	empty-fields
-word-split:668	bash	empty-fields
-word-split:712	bash	empty-fields
-word-split:765	bash	empty-fields
+word-split:519	bash	zsh-names
+word-split:668	bash	zsh-names
+word-split:712	bash	zsh-names
+word-split:765	bash	zsh-names
 zsh-assoc:21	bash	assoc-order
 arith:234	sh	fatal-status
 arith:1021	sh	fatal-status

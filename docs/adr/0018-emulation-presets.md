@@ -173,8 +173,8 @@ lesh preset; a unit test asserting POSIX's answer installs sh.
   set while a value is not bash's default, so the word is zero in every script
   that asks for none. Names of the line editor, the history and completion are
   accepted and do nothing. A name whose other value would change what a script
-  computes, and that lesh does not implement (`extdebug`, `compat31` to
-  `compat44`, `localvar_inherit` and others), is refused with status 1.
+  computes, and that lesh does not implement (`compat31` to `compat44`,
+  `localvar_unset` and others), is refused with status 1.
 - Three more rows of the bash column part from sh for it: `aliases`,
   `appendhistory` and `posixbuiltins` are off. At a prompt `aliases` is turned
   on, as bash's `expand_aliases` is, and `banghist` is on only there.
@@ -194,6 +194,15 @@ lesh preset; a unit test asserting POSIX's answer installs sh.
   take away. `set -o posix` turns on `posixbuiltins` and `aliases`, and with
   them POSIX's list of errors that end a script. `keyword` and `onecmd` are
   refused. A function lists in lesh's own layout, as in every preset.
+- **bash's `complete`, `compgen`, `compopt`, `history`, `fc` and `bind`** (#469)
+  are commands of the bash preset. `complete` keeps its specs in a table that
+  `compgen` and scripts read; Tab at lesh's prompt does not ask it. `history`
+  is a list of its own beside lesh's store, which `history -c` and `-d` never
+  touch, and `$HISTFILE` is read and written only where a script or the user
+  sets it. `bind` reads and writes lesh's keymaps: a readline function lesh has
+  no action for is accepted and the key keeps what it had. lesh's own
+  `bind KEYS ACTION`, `-a`, `-N` and `-r '<C-x>'` work there too, while a bare
+  `bind` and `bind -l` answer as bash does.
 - **Namerefs** (`declare -n`, #469) are the bash preset's too. A nameref is an
   entry of the variable table that is not assigned, so a read of any other
   variable never meets the test, and a write shares the one test a layered
