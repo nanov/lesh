@@ -400,7 +400,7 @@ public:
 	                                 lesh::tl::string& out) const override;
 	// lookup_value without listing a hash (#365): its `elements` are left
 	// empty, since listing costs a pass over it the first time after a write.
-	[[nodiscard]] bool peek_value(std::string_view name, parameter_value& out) const;
+	[[nodiscard]] bool peek_value(std::string_view name, parameter_value& out) const override;
 
 	// --- every stage's status: $pipestatus and $PIPESTATUS (#421) ---------------
 	//
@@ -3366,7 +3366,6 @@ private:
 	static void drop_disabled(disabled_tables* tables) noexcept;
 	// Interned origin file names (#276); an origin's `file` is an index + 1.
 	lesh::tl::vector<lesh::tl::small_string> _origin_files;
-	lesh::tl::string _working_directory;
 	lesh::tl::vector<lesh::tl::string> _dir_stack;
 	std::array<origin, kOptionCount> _option_origins{};
 	lesh::tl::name_table<function_definition> _functions;
@@ -3940,6 +3939,8 @@ private:
 	struct table_listings;
 	mutable table_listings* _table_listings = nullptr;
 	mutable lesh::tl::string _table_value;
+	// The name `cd` moved to (#334). Here, where it moves no hot field.
+	lesh::tl::string _working_directory;
 };
 
 } // namespace lesh::runtime

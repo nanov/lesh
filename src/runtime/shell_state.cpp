@@ -3767,7 +3767,7 @@ template <bool Whole>
 			if (computed_hash(name)) [[unlikely]] {
 				out.is_array = true;
 				out.shape = array_shape::hash;
-				if (!out.wants_elements)
+				if constexpr (!Whole)
 					return true;
 				const function_listing& l = computed_listing(name);
 				out.elements = {l.values.data(), l.value_ends.data(),
@@ -3797,7 +3797,7 @@ template <bool Whole>
 	if ((it == nullptr || !it->assigned) && computed_hash(name)) [[unlikely]] {
 		out.is_array = true;
 		out.shape = array_shape::hash;
-		if (!out.wants_elements)
+		if constexpr (!Whole)
 			return true;
 		const function_listing& l = computed_listing(name);
 		out.elements = {l.values.data(), l.value_ends.data(),

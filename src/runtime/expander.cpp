@@ -1192,8 +1192,7 @@ bool expander::lookup_parameter(std::string_view name, std::string_view& out,
 	// as `lookup` was; an Array's elements are read again by the caller's slow
 	// path, so a scalar carries nothing of them.
 	parameter_value v;
-	v.wants_elements = false;
-	if (!_params.lookup_value(name, v))
+	if (!_params.peek_value(name, v))
 		return false;
 	is_array = v.is_array;
 	out = v.scalar;
@@ -8837,8 +8836,7 @@ bool expander::expand_bare_variable(std::string_view text, bool one_value,
 		return false;
 	// The same lookup the general path makes for a name (lookup_parameter).
 	parameter_value v;
-	v.wants_elements = false;
-	const bool found = _params.lookup_value(name, v);
+	const bool found = _params.peek_value(name, v);
 	if (v.is_array || (!found && _unset_is_error))
 		return false;
 	// Unquoted in a field list, the value is split under shwordsplit and globbed

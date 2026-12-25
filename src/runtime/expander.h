@@ -115,9 +115,6 @@ struct parameter_value {
 	array_view elements;
 	bool is_array = false;
 	array_shape shape = array_shape::dense;
-	// THE ASKER'S: false when only `is_array` and `scalar` are read, so that
-	// `$commands` does not list every directory of PATH to say "an array" (#334).
-	bool wants_elements = true;
 	[[nodiscard]] bool is_hash() const noexcept { return shape == array_shape::hash; }
 };
 
@@ -140,6 +137,12 @@ public:
 	[[nodiscard]] virtual bool lookup_value(std::string_view name, parameter_value& out) const {
 		out.is_array = false;
 		return lookup(name, out.scalar);
+	}
+	// lookup_value for who asks only whether it is an Array and reads `scalar`:
+	// a hash's `elements` are left empty, since `$commands` would list every
+	// directory of PATH for them (#334).
+	[[nodiscard]] virtual bool peek_value(std::string_view name, parameter_value& out) const {
+		return lookup_value(name, out);
 	}
 	// zsh's prompt expansion, for the `(%)` flag (#370): `full` is `(%%)`,
 	// which honours PROMPT_SUBST, PROMPT_PERCENT and PROMPT_BANG. False when
