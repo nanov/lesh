@@ -4534,6 +4534,9 @@ int tree_walking_executor::run_negation(const tree& t, node_index n) {
 		const errexit_suppression quiet{*this};
 		inner = run_operand(t, t.child_of(t[n], 0));
 	}
+	// `! exit 3` leaves with 3, in every shell; so does one that FUNCNEST ends.
+	if (_exit_requested) [[unlikely]]
+		return inner;
 	_status_tested = true;  // POSIX exempts a `!` pipeline from `set -e`
 	const int status = inner == 0 ? 1 : 0;
 	if (_state.statuses_style() != shell_state::status_style::none)
