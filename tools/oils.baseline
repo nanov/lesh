@@ -3248,7 +3248,7 @@ pass	zsh-specific	vars-special:452	$LINENO in [[
 pass	zsh-specific	vars-special:464	$LINENO in ((
 pass	common	vars-special:477	$LINENO in for loop
 pass	common	vars-special:495	$LINENO in other for loops
-FAIL	zsh-specific	vars-special:506	$LINENO in for (( loop
+pass	zsh-specific	vars-special:506	$LINENO in for (( loop
 pass	common	vars-special:523	$LINENO for assignment
 pass	common	vars-special:533	$LINENO in case
 pass	zsh-specific	vars-special:545	$_ with simple command and evaluation
@@ -3375,7 +3375,7 @@ pass	zsh-specific	word-split:892	Regression: "${v:-AxBxC}"x should not be split
 pass	bash-specific	xtrace:6	unset PS4
 pass	common	xtrace:28	set -o verbose prints unevaluated code
 pass	bash-specific	xtrace:49	xtrace with unprintable chars
-FAIL	zsh-specific	xtrace:49	xtrace with unprintable chars
+pass	zsh-specific	xtrace:49	xtrace with unprintable chars
 pass	bash-specific	xtrace:97	xtrace with unicode chars
 pass	common	xtrace:115	xtrace with paths
 pass	bash-specific	xtrace:139	xtrace with whitespace, quotes, and backslash
