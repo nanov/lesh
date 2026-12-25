@@ -633,6 +633,8 @@ private:
 	// One clause of an arithmetic command: 0 for non-zero, 1 for zero, 2 for
 	// an expression the evaluator refused. A blank clause is `empty_status`.
 	int arith_clause(std::string_view text, int empty_status, bool blank_is_zero = false);
+	int arith_clause_traced(std::string_view text, int empty_status, bool blank_is_zero);
+	int evaluate_clause(expander& ex, std::string_view text, bool blank_is_zero);
 	int run_case(const syntax::tree& t, syntax::node_index n);
 	// `[[ ... ]]` (#320), in conditional.cpp. Each helper answers 0 for true, 1
 	// for false and anything else for an error that ends the evaluation.

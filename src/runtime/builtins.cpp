@@ -4820,7 +4820,7 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 			unseen = true;
 		}
 	// So is what `-d` waits for, which the terminal would hold back until Enter.
-	const bool own_end = delimiter != "\n";
+	const bool own_end = delimiter.front() != '\n';
 	const echo_off quiet{fd, unseen, by_character || own_end};
 	// `-t SECONDS`: nothing arriving in time fails with nothing assigned.
 	if (!parsed.opts.timeout.empty() && read == 0) [[unlikely]] {

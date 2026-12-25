@@ -952,11 +952,21 @@ inline void expander::note_alternatives(std::string_view value, expand_context c
 		note_pattern_value(value);
 }
 
-[[gnu::cold, gnu::noinline]] void expander::note_pattern_value(std::string_view value) noexcept {
-	if (value.find('|') != std::string_view::npos && !_options.on(zsh_opt::opt::shglob) &&
-	    has_alternatives(value))
+[[gnu::noinline]] void expander::note_pattern_value(std::string_view value) noexcept {
+	static constexpr auto kNotes = [] {
+		std::array<uint8_t, 256> notes{};
+		notes['|'] = value_alternatives;
+		notes['['] = notes['('] = notes[')'] = value_brackets;
+		return notes;
+	}();
+	uint8_t seen = 0;
+	for (const char c : value)
+		seen |= kNotes[static_cast<unsigned char>(c)];
+	if (seen == 0) [[likely]]
+		return;
+	if ((seen & value_alternatives) != 0 && !_options.on(zsh_opt::opt::shglob) && has_alternatives(value))
 		_value_notes |= value_alternatives;
-	if (value.find_first_of("[()") != std::string_view::npos && _options.on(zsh_opt::opt::zshdiagnostics))
+	if ((seen & value_brackets) != 0 && _options.on(zsh_opt::opt::zshdiagnostics))
 		_value_notes |= value_brackets;
 }
 
@@ -4364,6 +4374,14 @@ bool is_shell_special(char c) noexcept {
 	       (c == '!' && zsh_opt::bang_is_special());
 }
 
+// The bytes that stand for themselves wherever they are.
+constexpr auto kPlain = [] {
+	std::array<bool, 256> plain{};
+	for (unsigned c = 0x20; c < 0x7f; ++c)
+		plain[c] = std::string_view{"#$^*()=|{}[]`<>?~;& \\'\"!"}.find(static_cast<char>(c)) == std::string_view::npos;
+	return plain;
+}();
+
 // The same byte in its place in the word: a `=` or a `~` means something at
 // the start, after a `=` or a `:` under magicequalsubst, and a `~` anywhere
 // under extendedglob.
@@ -4372,6 +4390,8 @@ struct quoting_rules {
 	bool extended_glob = false;
 	[[nodiscard]] bool escapes(std::string_view w, size_t i) const noexcept {
 		const char c = w[i];
+		if (kPlain[static_cast<unsigned char>(c)]) [[likely]]
+			return false;
 		if (c != '=' && c != '~')
 			return is_shell_special(c) || c == '\0';
 		return i == 0 || (magic_equal && (w[i - 1] == '=' || w[i - 1] == ':')) ||
@@ -5330,6 +5350,10 @@ void quote_backslashes(std::string_view w, quoting_rules rules, tl::arena_array<
 	}
 	for (size_t i = 0; i < w.size(); ++i) {
 		const auto c = static_cast<unsigned char>(w[i]);
+		if (kPlain[c]) [[likely]] {
+			out.push(static_cast<char>(c));
+			continue;
+		}
 		if (c >= 0x80) [[unlikely]] {
 			// A whole character is shown as it is; a byte that is not part of
 			// one is `$'\300'`, as zsh spells it.
@@ -5355,16 +5379,15 @@ void quote_backslashes(std::string_view w, quoting_rules rules, tl::arena_array<
 
 void quote_single(std::string_view w, bool rc, tl::arena_array<char>& out) {
 	out.push('\'');
-	for (const char c : w) {
-		if (c == '\'' && rc) {
-			out.push(c);
-			out.push(c);
-		} else if (c == '\'') {
-			for (const char k : std::string_view{"'\\''"})
-				out.push(k);
-		} else {
-			out.push(c);
-		}
+	for (;;) {
+		const size_t quote = w.find('\'');
+		const std::string_view run = w.substr(0, quote);
+		copy_bytes(out.extend(run.size()), run.data(), run.size());
+		if (quote == std::string_view::npos)
+			break;
+		const std::string_view as = rc ? "''" : "'\\''";
+		copy_bytes(out.extend(as.size()), as.data(), as.size());
+		w.remove_prefix(quote + 1);
 	}
 	out.push('\'');
 }
@@ -5448,7 +5471,7 @@ void quote_dollar(std::string_view w, bool control, tl::arena_array<char>& out) 
 		const std::string_view run = w.substr(at, quote == std::string_view::npos ? w.npos : quote - at);
 		bool special = all && !run.empty();
 		for (size_t i = at; i < at + run.size(); ++i)
-			special = special || (extended ? is_shell_special(w[i]) || !is_printable(static_cast<unsigned char>(w[i]))
+			special = special || (extended ? !kPlain[static_cast<unsigned char>(w[i])] && (is_shell_special(w[i]) || !is_printable(static_cast<unsigned char>(w[i])))
 			                               : rules.escapes(w, i));
 		if (special) {
 			out.push('\'');
@@ -6659,7 +6682,9 @@ operated:
 	}
 	if (f.quote != 0) {
 		static constexpr auto magic = static_cast<size_t>(zsh_opt::row("magicequalsubst"));
-		const quoting_rules rules{_params.option_flipped(magic), _options.on(zsh_opt::opt::extendedglob)};
+		const quoting_rules rules = f.quote == 1 ? quoting_rules{_params.option_flipped(magic),
+		                                                         _options.on(zsh_opt::opt::extendedglob)}
+		                                         : quoting_rules{};
 		rewrite([&](std::string_view w, tl::arena_array<char>& b) {
 			if (f.quote_style != 0)
 				quote_minimal(w, f.quote_style == '+', _options.on(zsh_opt::opt::rcquotes), rules, b);

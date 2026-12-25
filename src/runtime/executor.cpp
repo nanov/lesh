@@ -5048,6 +5048,7 @@ int tree_walking_executor::run_for(const tree& t, node_index n) {
 	// ahead of the first iteration, so a `break` in a command substitution there is
 	// not inside this loop.
 	const loop_scope inside{*this};
+	const bool unusual = reference || numbered;
 	int status = 0;
 	for (const auto& item : items) {
 		// bash's DEBUG trap, before each iteration (#428).
@@ -5064,11 +5065,11 @@ int tree_walking_executor::run_for(const tree& t, node_index n) {
 		// A readonly loop variable stops the loop: dash exits the shell over
 		// `readonly i; for i in 1 2; do echo $i; done`, because assigning the
 		// variable is how the loop advances and POSIX makes the failure fatal.
-		if (reference) [[unlikely]] {
-			if (!_state.set_reference(var, item))
+		if (unusual) [[unlikely]] {
+			if (!reference)
+				(void)_state.assign_positional(var, item, false);
+			else if (!_state.set_reference(var, item))
 				return 1;
-		} else if (numbered) [[unlikely]] {
-			(void)_state.assign_positional(var, item, false);
 		} else if (!_state.set(var, item)) {
 			shell_state::report_readonly({}, var);
 			if (_state.current_emulation().shell == emulation::bash)
@@ -5376,15 +5377,28 @@ tree_walking_executor::trace_arithmetic(std::string_view text, expander& ex, boo
 
 int tree_walking_executor::arith_clause(std::string_view text, int empty_status,
                                        bool blank_is_zero) {
-	const bool blank = text.find_first_not_of(" \t\n") == std::string_view::npos;
-	if (blank && !_state.opts().trace) [[unlikely]]
+	if (_state.opts().trace) [[unlikely]]
+		return arith_clause_traced(text, empty_status, blank_is_zero);
+	size_t at = 0;
+	while (at < text.size() && text[at] == ' ')
+		++at;
+	if (at == text.size() ||
+	    (text[at] < ' ' && text.find_first_not_of(" \t\n") == std::string_view::npos)) [[unlikely]]
 		return empty_status;
 	expander ex = make_expander();
-	if (_state.opts().trace) [[unlikely]] {
-		text = trace_arithmetic(text, ex, blank_is_zero);
-		if (blank)
-			return empty_status;
-	}
+	return evaluate_clause(ex, text, blank_is_zero);
+}
+
+[[gnu::cold, gnu::noinline]] int tree_walking_executor::arith_clause_traced(
+	std::string_view text, int empty_status, bool blank_is_zero) {
+	expander ex = make_expander();
+	const bool blank = text.find_first_not_of(" \t\n") == std::string_view::npos;
+	text = trace_arithmetic(text, ex, blank_is_zero);
+	return blank ? empty_status : evaluate_clause(ex, text, blank_is_zero);
+}
+
+[[gnu::always_inline]] inline int tree_walking_executor::evaluate_clause(expander& ex, std::string_view text,
+                                                                         bool blank_is_zero) {
 	int64_t value = 0;
 	if (ex.evaluate_arithmetic_command(text, value, blank_is_zero) != expansion_status::ok) {
 		if (!_state.opts().on(zsh_opt::opt::basharrays))
@@ -9041,7 +9055,7 @@ bool tree_walking_executor::expand_declaration_operand(
 
 // An assignment as `set -x` shows it, in `blocks`: `head` then the values,
 // `f=( a b )` for a list, each quoted as a traced word is outside POSIX's sh.
-std::string_view tree_walking_executor::traced_list(std::string_view head,
+[[gnu::cold, gnu::noinline]] std::string_view tree_walking_executor::traced_list(std::string_view head,
                                                     std::span<const std::string_view> values,
                                                     tl::arena_blocks& blocks, bool list) {
 	const bool quoted = _state.current_emulation().shell != emulation::sh;
@@ -9656,7 +9670,7 @@ void tree_walking_executor::trace_prefix(tl::string& line) {
 // nothing in it is special, `''` when empty, `$'...'` when it holds a byte no
 // terminal prints (`\C-A`, `\M-\C-@`), single quotes otherwise - a quote
 // inside as `'\''`, and no empty `''` left at either end by one there.
-void put_trace_word(tl::string& out, std::string_view w, emulation shell) {
+[[gnu::cold, gnu::noinline]] void put_trace_word(tl::string& out, std::string_view w, emulation shell) {
 	if (w.empty()) {
 		out.append("''");
 		return;
