@@ -18,6 +18,7 @@
 
 #include "interactive_signal_guard.h"
 #include "pipeline_status_script.h"
+#include "session_run.h"
 #include "temp_path.h"
 #include "working_directory.h"
 
@@ -685,15 +686,9 @@ protected:
 		const std::string command = "cd '" + scratch.dir() + "' && " + lane + "'" LESH_BINARY
 		                            "' " + options + " script.sh 2>&1 </dev/null";
 		outcome result;
-		std::FILE* pipe = ::popen(command.c_str(), "r");
-		if (pipe == nullptr)
-			return result;
-		char chunk[4096];
-		std::size_t got = 0;
-		while ((got = std::fread(chunk, 1, sizeof(chunk), pipe)) > 0)
-			result.out.append(chunk, got);
-		const int raw = ::pclose(pipe);
-		result.status = WIFEXITED(raw) ? WEXITSTATUS(raw) : 128 + WTERMSIG(raw);
+		lesh::testing::session_output ran = lesh::testing::run_in_session(command);
+		result.out = std::move(ran.out);
+		result.status = ran.status;
 		return result;
 	}
 
@@ -1099,7 +1094,7 @@ constexpr const char* kReadyWait = "/bin/sh -c 'echo ready >&2; exec sleep 10'";
 
 class SubshellLayerInterrupt : public SubshellLayerEquivalence {
 protected:
-	// `script` in a process group of its own; once it prints `ready`, SIGINT to
+	// `script` in a session, and so a process group, of its own; once it prints `ready`, SIGINT to
 	// the whole group, as the terminal sends it for Ctrl-C. The script prints
 	// `ready` from inside the body it wants interrupted (see kReady*), never
 	// before it: the signal is not timed, the body is known to be running.
@@ -1112,7 +1107,7 @@ protected:
 			return {};
 		const pid_t pid = ::fork();
 		if (pid == 0) {
-			::setpgid(0, 0);
+			::setsid();
 			::dup2(pipe_fds[1], STDOUT_FILENO);
 			::dup2(pipe_fds[1], STDERR_FILENO);
 			::close(pipe_fds[0]);
@@ -1128,7 +1123,7 @@ protected:
 			::execl(LESH_BINARY, LESH_BINARY, "script.sh", static_cast<char*>(nullptr));
 			::_exit(127);
 		}
-		::setpgid(pid, pid);
+		const lesh::testing::session_leash leash{pid};
 		::close(pipe_fds[1]);
 		outcome result;
 		char chunk[256];
@@ -1260,6 +1255,19 @@ TEST_F(SubshellLayerInterrupt, WithoutATrapTheScriptDies) {
 	const outcome got = both("x=$(" + std::string{kReadyLoop} + "); echo after\n");
 	EXPECT_EQ(got.out, "ready\n");
 	EXPECT_EQ(got.status, 128 + SIGINT);
+}
+
+TEST(SessionRun, NothingACommandStartedIsLeft) {
+	// #484: a reader of a fifo nobody writes to, in the background of a shell
+	// that is gone, and one in a group of its own.
+	lesh::testing::temp_path scratch;
+	const lesh::testing::session_output got = lesh::testing::run_in_session(
+		"cd '" + scratch.dir() + "' && mkfifo done && { cat done >/dev/null 2>&1 & echo $$; } &&"
+		" set -m && { cat done >/dev/null 2>&1 & } && exit 3");
+	EXPECT_EQ(got.status, 3);
+	const pid_t session = static_cast<pid_t>(std::atoi(got.out.c_str()));
+	ASSERT_GT(session, 0) << got.out;
+	EXPECT_TRUE(lesh::testing::session_members(session).empty());
 }
 
 // --- #331 phase 4: functions, eval and dot in the layer, and the lazy fork ---

@@ -15,6 +15,7 @@
 #include "interactive_signal_guard.h"
 #include "signal_before_the_wait.h"
 #include "pipeline_status_script.h"
+#include "session_run.h"
 #include "temp_path.h"
 
 #include <gtest/gtest.h>
@@ -378,15 +379,9 @@ protected:
 		                            (fork_lane ? "LESH_SPAWN=fork " : "") + "'" LESH_BINARY
 		                            "' " + options + " script.sh 2>&1 </dev/null";
 		outcome result;
-		std::FILE* pipe = ::popen(command.c_str(), "r");
-		if (pipe == nullptr)
-			return result;
-		char chunk[4096];
-		std::size_t got = 0;
-		while ((got = std::fread(chunk, 1, sizeof(chunk), pipe)) > 0)
-			result.out.append(chunk, got);
-		const int raw = ::pclose(pipe);
-		result.status = WIFEXITED(raw) ? WEXITSTATUS(raw) : 128 + WTERMSIG(raw);
+		lesh::testing::session_output ran = lesh::testing::run_in_session(command);
+		result.out = std::move(ran.out);
+		result.status = ran.status;
 		return result;
 	}
 
@@ -741,7 +736,7 @@ TEST_F(ExecutorSpawnEquivalence, AKillpgOfAScriptReachesItsChildren) {
 		const pid_t shell = ::fork();
 		ASSERT_NE(shell, -1);
 		if (shell == 0) {
-			(void)::setpgid(0, 0);
+			(void)::setsid();
 			if (::chdir(scratch.dir().c_str()) != 0)
 				::_exit(120);
 			if (fork_lane)
@@ -751,7 +746,7 @@ TEST_F(ExecutorSpawnEquivalence, AKillpgOfAScriptReachesItsChildren) {
 			::execl(LESH_BINARY, "lesh", "script.sh", static_cast<char*>(nullptr));
 			::_exit(121);
 		}
-		(void)::setpgid(shell, shell);
+		const lesh::testing::session_leash leash{shell};
 
 		auto read_pid = [](const std::string& file) {
 			pid_t pid = 0;

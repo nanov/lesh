@@ -5,6 +5,7 @@
 #include "ui/tty.h"
 
 #include "interactive_signal_guard.h"
+#include "session_run.h"
 #include "temp_path.h"
 
 #include <gtest/gtest-spi.h>
@@ -123,22 +124,7 @@ struct awake_clock {
 	}
 };
 
-// Every process of the session `leader` began, dead ones not yet reaped aside.
-[[nodiscard]] std::vector<pid_t> session_members(pid_t leader) {
-	std::vector<pid_t> all;
-#if defined(__APPLE__)
-	all.resize(static_cast<std::size_t>(std::max(::proc_listallpids(nullptr, 0), 0)) + 256);
-	const int count = ::proc_listallpids(all.data(), static_cast<int>(all.size() * sizeof(pid_t)));
-	all.resize(static_cast<std::size_t>(std::max(count, 0)));
-#else
-	std::error_code ignored;
-	for (const auto& entry : std::filesystem::directory_iterator{"/proc", ignored})
-		if (const int pid = std::atoi(entry.path().filename().c_str()); pid > 0)
-			all.push_back(pid);
-#endif
-	std::erase_if(all, [&](pid_t pid) { return pid <= 0 || ::getsid(pid) != leader; });
-	return all;
-}
+using lesh::testing::session_members;
 
 // Whether the kernel holds `pid` stopped.
 [[nodiscard]] bool is_stopped(pid_t pid) {
@@ -360,6 +346,7 @@ public:
 			::_exit(121);
 		}
 		_session = _child;
+		lesh::testing::session_watcher::note(_session, true);
 		::close(_slave);
 		_slave = -1;
 		::fcntl(_master, F_SETFL, O_NONBLOCK);
@@ -396,6 +383,8 @@ public:
 			}
 			std::this_thread::sleep_for(std::chrono::milliseconds{1});
 		}
+		if (_session > 0)
+			lesh::testing::session_watcher::note(_session, false);
 	}
 
 	shell_on_a_pty(const shell_on_a_pty&) = delete;
