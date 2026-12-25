@@ -94,6 +94,13 @@ public:
 	// returns, unless POSIX_TRAPS was on when it was set.
 	[[nodiscard]] uint32_t exit_level() const noexcept { return _entries[kExitTrap].level; }
 	void set_exit_level(uint32_t level) noexcept { _entries[kExitTrap].level = level; }
+	// Whether the EXIT trap is in force and a TRAPEXIT; and, in a child, the
+	// handler that reset_for_subshell took away.
+	[[nodiscard]] bool exit_is_function() const noexcept {
+		const entry& e = _entries[kExitTrap];
+		return e.how == disposition::handler && e.function;
+	}
+	void keep_exit_function() noexcept { _entries[kExitTrap].how = disposition::handler; }
 	// Whether ZERR was last set under bash's spelling, `ERR`, which is the name
 	// `trap` lists it under then.
 	void set_err_spelling(bool err) noexcept { _err_spelling = err; }

@@ -137,3 +137,42 @@ false; if true; then fi; echo $?; if false; then else echo else; fi
 
 --- a loop that ends on a short-circuited body does not fail under errexit
 set -e; i=0; while (( ! i++ )); do false && true; done; echo ok
+
+# --- TRAPEXIT and substitutions (#482) -------------------------------------------
+
+--- a TRAPEXIT runs at the end of every $( ), its output captured
+TRAPEXIT() { print bye; }
+y=$(print z); print $y; y=$(/bin/echo z); print $y; y=$(print z | cat); print $y; y=$(); print "[$y]"
+y=`print q`; print "$y $(print w)"; y=$( (print a) ); print $y; y=$(print $(print b)); print $y
+
+--- and of <( ), >( ) and =( )
+TRAPEXIT() { print bye; }
+cat <(print x); cat <(/bin/echo x); print x > >(cat); cat =(print q)
+
+--- but not of $(<file), a subshell, a pipeline stage, a job or an exec
+TRAPEXIT() { print bye; }; d=$(mktemp -d)
+print hi >${d%%[[:space:]]*}/f; print "[$(<${d%%[[:space:]]*}/f)]"; rm -r ${d%%[[:space:]]*}
+( print a; print $(print b) ); print c | cat; { print $(print d) } & wait; y=$(exec /bin/echo e); print $y
+
+--- nor where a function hides it, unless posixtraps
+f() { y=$(print z); print $y; }; TRAPEXIT() { print bye; }; f
+setopt posixtraps; TRAPEXIT() { print bye; }; f
+
+--- one that a function set runs for the function's own substitutions
+f() { TRAPEXIT() { print bye; }; print $(print z); print in; }; f; print $(print w)
+
+--- the body may change it
+TRAPEXIT() { print bye; }
+print $(TRAPEXIT() { print other; }; print z); print $(trap - EXIT; print z); print $(unset -f TRAPEXIT; print z)
+
+--- a return in it is the status, unless exit gave one
+TRAPEXIT() { return 7; }
+y=$(true); print $?; y=$(exit 3); print $?; unset -f TRAPEXIT
+( TRAPEXIT() { return 7; }; true ); print $?; ( TRAPEXIT() { return 7; }; exit 3 ); print $?
+( trap 'return 7' EXIT; exit 3 ); print $?; ( trap 'false' EXIT; true ); print $?; ( TRAPEXIT() { false; }; true ); print $?
+
+--- under -c too
+TRAPEXIT() { return 7; }; true
+
+--- ${x?word} ends a subshell without its EXIT trap
+( trap 'print bye' EXIT; print ${x?gone} ); print $?; y=$(trap 'print bye' EXIT; print ${x?gone}); print "$? [$y]"

@@ -4450,6 +4450,7 @@ bool tree_walking_executor::run_exit_trap(int& status) {
 	// `trap exit EXIT; (exit 2); exit` exits 2 (exit-p.tst).
 	const std::optional<int> outer = _state.trap_entry_status();
 	_state.set_trap_entry_status(_state.last_status());
+	_returned_depth = -1;
 	const int in_trap = [&] {
 		const lineno_pin_guard line{_state, _state.like_zsh()};
 		const command_pin_guard last{_state, _exit_command.empty() ? nullptr : &_exit_command};
@@ -4459,7 +4460,14 @@ bool tree_walking_executor::run_exit_trap(int& status) {
 	const bool exited_here = _exit_requested;
 	_exit_requested = already_exiting || exited_here;
 	_aborting = aborting || _aborting;
-	if (!exited_here)
+	// zsh takes the status of a `return` too: a string's anywhere, a TRAPEXIT's
+	// in a subshell and under -c, unless `exit` or `${x?}` gave one (#482).
+	const bool returned = function ? _returned_depth == _function_depth && !_exit_called &&
+	                                     !(already_exiting && _no_match) &&
+	                                     (_state.in_subshell() || _state.is_command_string() ||
+	                                      in_layer())
+	                               : _flow == control_flow::return_from;
+	if (!exited_here && !(returned && in_trap > 0 && _state.like_zsh()))
 		return false;
 	// `trap 'exit 7' EXIT; exit 1` exits 7: an `exit` in the trap REPLACES the
 	// status the shell was leaving with (exit-p.tst:50 and :55). A body that merely
@@ -6489,8 +6497,10 @@ bool tree_walking_executor::try_run_function(const tree& t, tl::arena_array<char
 
 	// `return` unwinds to here and no further. The control_flow machinery has been
 	// wired since #24 with nothing to unwind; this is what it was waiting for.
-	if (_flow == control_flow::return_from)
+	if (_flow == control_flow::return_from) {
 		_flow = control_flow::normal;
+		_returned_depth = _function_depth;
+	}
 	// And so does a `break n` whose level outlived the loops inside the body: with
 	// no loop here to consume it, it would break the CALLER's loop - which is
 	// what zsh's nolocalloops does, so there it travels on.
@@ -13598,7 +13608,10 @@ substitution_result tree_walking_executor::capture(std::string_view code,
 	// shell code and the builtins the layer can undo needs no process (#331
 	// phase 3).
 	bool done = false;
-	const bool own_process = _state.needs_own_process(code);
+	bool runs_trapexit = false;
+	if (_state.signals().exit_is_function()) [[unlikely]]
+		runs_trapexit = _state.substitution_runs_exit_function();
+	const bool own_process = runs_trapexit || _state.needs_own_process(code);
 	if (!own_process) {
 		// Its pipeline or spawned command writes this capture's pipe, not the
 		// layer's string: a layer around it does not fork out from in there.
@@ -13693,6 +13706,8 @@ substitution_result tree_walking_executor::capture(std::string_view code,
 			_state.set_command_origin(inner, inner.span_of(inner[redirect]).offset);
 			status = read_capture_file(inner, redirect, nullptr);
 		} else {
+			if (runs_trapexit)  // not for `$(<file)`, which zsh reads itself
+				_state.signals().keep_exit_function();
 			status = run_source(code, /*echo_as_read=*/false, {}, /*claim_last=*/true);
 		}
 		// The EXIT trap is the child's own - enter_subshell() cleared the parent's
@@ -13853,7 +13868,10 @@ substitution_result tree_walking_executor::start_process_sub(std::string_view wh
 			::close(shell_end);
 		::dup2(child_end, target);
 		::close(child_end);
+		const bool runs_trapexit = _state.substitution_runs_exit_function();
 		_state.enter_subshell();
+		if (runs_trapexit)
+			_state.signals().keep_exit_function();
 		_exit_trap_ran = false;
 		using context = shell_state::call_frame::kind;
 		const call_frame_guard frame{_state, kind == '=' ? context::equal_subst

@@ -1912,6 +1912,13 @@ public:
 		return (_emulation.shell == emulation::bash || _pid_in_table) &&
 		       (_function_reads_pid || names_own_pid(code));
 	}
+	// A TRAPEXIT the `$( )` or `<( )` about to start runs at its end, as zsh's
+	// do and a `( )` does not (#482). A function hides the trap of its caller.
+	[[nodiscard]] bool substitution_runs_exit_function() const noexcept {
+		return _signals.exit_is_function() && like_zsh() &&
+		       (_signals.exit_level() == scope_level() ||
+		        (_signals.exit_level() == 0 && _options.on(zsh_opt::opt::posixtraps)));
+	}
 	void set_runs_command_string(bool on) noexcept { _runs_command_string = on; }
 	[[nodiscard]] bool runs_command_string() const noexcept { return _runs_command_string; }
 	// Its start as bash's: the option lists the environment brought are taken
