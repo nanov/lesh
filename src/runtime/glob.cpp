@@ -43,20 +43,79 @@ std::string_view intern(tl::arena_blocks& blocks, std::string_view text) {
 	return {block, text.size()};
 }
 
-// Expands one path component against a directory, appending full paths:
-// `dir`, the entry's name, then `separators`, the run that followed this
-// component in the word. `dir` is empty or ends in the word's own separator run,
-// which is kept as written.
-void expand_component(tl::arena_blocks& blocks, std::string_view dir,
-                      std::string_view component, std::string_view separators,
-                      bool is_last, bool dots, path_list& results, uint8_t dialect,
-                      bool dot_dirs) {
-	DIR* handle = opendir(dir.empty() ? "." : dir.data());
-	if (handle == nullptr)
-		return;
+glob_reply qualifiers_hold(const glob_qualifiers& q, const char* path, time_t now,
+                           tl::vector<tl::small_string>& replies);
 
-	const prepared_pattern pattern = prepare_pattern(component, dialect);
-	while (const dirent* entry = readdir(handle)) {
+// QUALIFIERS THAT ASK ONLY WHAT KIND OF FILE IT IS (#334), `*(.)` and `*(/)`: the
+// directory entry says it, and an `lstat` for each file is most of the glob's
+// time. `test` null where they ask more.
+struct kind_test {
+	const glob_qualifiers* test = nullptr;
+
+	explicit kind_test(const glob_qualifiers* q) noexcept {
+		if (q == nullptr || q->count == 0 || q->has_code)
+			return;
+		for (uint8_t i = 0; i < q->count; ++i)
+			if (std::string_view{"/.@=p%"}.find(q->tests[i].kind) == std::string_view::npos)
+				return;
+		test = q;
+	}
+
+	[[nodiscard]] bool holds(uint8_t type, const char* path) const {
+		if (type == DT_UNKNOWN || (type == DT_LNK && follows())) {
+			tl::vector<tl::small_string> none;
+			return qualifiers_hold(*test, path, 0, none) == glob_reply::keep;
+		}
+		for (uint8_t g = 0; g < test->groups; ++g) {
+			bool all = true;
+			for (uint8_t i = 0; i < test->count && all; ++i)
+				if (test->tests[i].group == g)
+					all = is(test->tests[i].kind, type) != test->tests[i].negate;
+			if (all)
+				return true;
+		}
+		return false;
+	}
+
+private:
+	[[nodiscard]] bool follows() const noexcept {
+		for (uint8_t i = 0; i < test->count; ++i)
+			if (test->tests[i].follow)
+				return true;
+		return false;
+	}
+	[[nodiscard]] static bool is(char kind, uint8_t type) noexcept {
+		switch (kind) {
+		case '/': return type == DT_DIR;
+		case '.': return type == DT_REG;
+		case '@': return type == DT_LNK;
+		case '=': return type == DT_SOCK;
+		case 'p': return type == DT_FIFO;
+		default: return type == DT_CHR || type == DT_BLK;
+		}
+	}
+};
+
+// One path component to match names against, and where the paths go.
+struct component_match {
+	tl::arena_blocks& blocks;
+	std::string_view separators;  // the run that followed it in the word
+	bool is_last;
+	bool dots;
+	bool dot_dirs;
+	const kind_test* kinds;  // null: nothing is asked of the file
+	path_list& results;
+	const prepared_pattern pattern;
+
+	component_match(tl::arena_blocks& into, std::string_view component, std::string_view run,
+	                bool last, bool dotted, path_list& out, uint8_t dialect, bool with_dot_dirs,
+	                const kind_test* tests = nullptr)
+		: blocks(into), separators(run), is_last(last), dots(dotted), dot_dirs(with_dot_dirs),
+		  kinds(tests != nullptr && tests->test != nullptr ? tests : nullptr), results(out),
+		  pattern(prepare_pattern(component, dialect)) {}
+
+	// Appends `dir`, the entry's name and the separators, if the name matches.
+	[[gnu::always_inline]] void offer(std::string_view dir, const dirent* entry) const {
 		const std::string_view name{entry->d_name};
 		// A leading period must be matched explicitly - and even then `.` and
 		// `..` are never returned: `.*` and `.?` would otherwise name the
@@ -65,21 +124,33 @@ void expand_component(tl::arena_blocks& blocks, std::string_view dir,
 		// (#273).
 		const bool dot_dir = name == "." || name == "..";
 		if (dot_dir && !dot_dirs)
-			continue;
+			return;
 		if (!pattern_match(pattern, name, /*period_is_special=*/!dots || dot_dir))
-			continue;
+			return;
 		if (!is_last && entry->d_type != DT_DIR && entry->d_type != DT_LNK && entry->d_type != DT_UNKNOWN)
-			continue;
+			return;
 		const size_t length = dir.size() + name.size() + separators.size();
 		char* path = blocks.take(length + 1, 1);
 		std::memcpy(path, dir.data(), dir.size());
 		std::memcpy(path + dir.size(), name.data(), name.size());
 		std::memcpy(path + dir.size() + name.size(), separators.data(), separators.size());
 		path[length] = '\0';
+		if (kinds != nullptr && !kinds->holds(entry->d_type, path)) [[unlikely]]
+			return;
 		results.push({path, length});
 	}
-	closedir(handle);
+};
 
+// Expands one path component against a directory, appending full paths. `dir` is
+// empty or ends in the word's own separator run, which is kept as written.
+void expand_component(std::string_view dir, const component_match& match) {
+	DIR* handle = opendir(dir.empty() ? "." : dir.data());
+	if (handle == nullptr)
+		return;
+	const component_match mine = match;  // a local's fields stay in registers
+	while (const dirent* entry = readdir(handle))
+		mine.offer(dir, entry);
+	closedir(handle);
 }
 
 // zsh's `**/` and `***/`: `dir` itself and every directory below it, each
@@ -87,8 +158,12 @@ void expand_component(tl::arena_blocks& blocks, std::string_view dir,
 // walk needs no stack of its own. `**` does not descend through a link and
 // `***` does; a directory whose name starts with `.` is entered only under
 // globdots, as zsh does.
+//
+// `last` is the word's last component, when that is what follows: its matches are
+// taken in the same read of each directory (#334), in the order a second read of
+// all of `into` would have found them.
 void expand_recursive(tl::arena_blocks& blocks, std::string_view dir, bool dots, bool follow,
-                      path_list& into) {
+                      path_list& into, const component_match* last = nullptr) {
 	const size_t start = into.size();
 	into.push(dir);
 	for (size_t i = start; i < into.size(); ++i) {
@@ -97,6 +172,8 @@ void expand_recursive(tl::arena_blocks& blocks, std::string_view dir, bool dots,
 		if (handle == nullptr)
 			continue;
 		while (const dirent* entry = readdir(handle)) {
+			if (last != nullptr)
+				last->offer(parent, entry);
 			const std::string_view name{entry->d_name};
 			if (name == "." || name == ".." || (!dots && name[0] == '.'))
 				continue;
@@ -133,10 +210,8 @@ void expand_everything(tl::arena_blocks& blocks, std::string_view dir, bool foun
 		into.push(found ? intern(blocks, dir.substr(0, dir.find_last_not_of('/') + 1)) : dir);
 	}
 	path_list dirs{blocks.pool(), 0};
-	expand_recursive(blocks, dir, dots, false, dirs);
-	for (const std::string_view parent : dirs)
-		expand_component(blocks, parent, "*", {parent.data() + parent.size(), 0}, true, dots, into,
-		                 0, false);
+	const component_match all{blocks, "*", "", true, dots, into, 0, false};
+	expand_recursive(blocks, dir, dots, false, dirs, &all);
 }
 
 // The top-level `~` of an extendedglob pattern, or npos: what follows it is
@@ -331,9 +406,9 @@ struct sort_entry {
 
 // The qualifiers' tests over out[base..], and `Y`'s limit in the order the
 // walk found them, as zsh's short-circuit takes the first it meets. False when
-// a qualifier's code is leaving the shell.
+// a qualifier's code is leaving the shell. `tested`: the walk asked already.
 bool filter_qualified(tl::arena_blocks& blocks, const glob_qualifiers& q,
-                      tl::arena_array<std::string_view>& out, size_t base) {
+                      tl::arena_array<std::string_view>& out, size_t base, bool tested) {
 	const time_t now = ::time(nullptr);
 	tl::vector<tl::small_string> replies;
 	if (q.has_code) [[unlikely]] {
@@ -357,7 +432,7 @@ bool filter_qualified(tl::arena_blocks& blocks, const glob_qualifiers& q,
 		out.truncate(base);
 		for (const std::string_view name : found)
 			out.push(name);
-	} else {
+	} else if (!tested) {
 		size_t kept = base;
 		for (size_t i = base; i < out.size(); ++i)
 			if (qualifiers_hold(q, out[i].data(), now, replies) == glob_reply::keep)
@@ -541,6 +616,24 @@ bool expand_walk(tl::arena_blocks& blocks, std::string_view pattern,
 	path_list* next = &second_list;
 	const size_t base = out.size();
 
+	const kind_test kinds{q};
+	bool tested = false;  // `kinds` was asked in the walk
+	// The match for the word's last component, `text`.
+	const auto last_match = [&](std::string_view text) {
+		tested = kinds.test != nullptr;
+		return component_match{blocks, text, {pattern.data() + pattern.size(), 0}, true,
+		                       (flags & glob_dots) != 0, out, dialect,
+		                       (flags & glob_dot_dirs) != 0, &kinds};
+	};
+	const auto is_scanned = [&](std::string_view text) {
+		return is_pattern(text) || (names_dialect != 0 && needs_extended(text, names_dialect));
+	};
+	// Whether the rest of the word is one component that a directory is read for.
+	const auto only_last = [&](size_t from) {
+		return from < pattern.size() && pattern.find('/', from) == std::string_view::npos
+		       && is_scanned(pattern.substr(from));
+	};
+
 	bool found = false;  // the walk scanned a directory for a component before this one
 	size_t at = run_end(0);
 	// The empty literal is NUL-terminated already; a leading `/` run is copied.
@@ -569,12 +662,17 @@ bool expand_walk(tl::arena_blocks& blocks, std::string_view pattern,
 		// The same question again, per component: `[a/b]` holds a `[` and a
 		// `]`, but a bracket expression cannot span a `/`, so neither component
 		// is a pattern and neither is scanned.
-		const bool scanned =
-			is_pattern(component) ||
-			(names_dialect != 0 && needs_extended(component, names_dialect));
+		const bool scanned = is_scanned(component);
 		// zsh's recursive step: `**/` or `***/` names every directory below.
 		if ((flags & glob_recursive) != 0 && !is_last &&
 		    (component == "**" || component == "***")) [[unlikely]] {
+			if (only_last(next_at)) {
+				const component_match last = last_match(pattern.substr(next_at));
+				for (const std::string_view dir : *current)
+					expand_recursive(blocks, dir, (flags & glob_dots) != 0,
+					                 component.size() == 3, *next, &last);
+				break;
+			}
 			for (const std::string_view dir : *current)
 				expand_recursive(blocks, dir, (flags & glob_dots) != 0, component.size() == 3,
 				                 into);
@@ -591,6 +689,13 @@ bool expand_walk(tl::arena_blocks& blocks, std::string_view pattern,
 				while (pattern.substr(at, 3) == "**/")
 					at = run_end(at + 2);
 				if (at < pattern.size() && pattern.substr(at) != "**") {
+					if (only_last(at)) {
+						const component_match last = last_match(pattern.substr(at));
+						for (const std::string_view dir : *current)
+							expand_recursive(blocks, dir, (flags & glob_dots) != 0, false, *next,
+							                 &last);
+						break;
+					}
 					for (const std::string_view dir : *current)
 						expand_recursive(blocks, dir, (flags & glob_dots) != 0, false, *next);
 					std::swap(current, next);
@@ -604,13 +709,20 @@ bool expand_walk(tl::arena_blocks& blocks, std::string_view pattern,
 			break;
 		}
 		found |= scanned;
+		if (scanned) {
+			const component_match match =
+				is_last ? last_match(component)
+				        : component_match{blocks, component, separators, false,
+				                          (flags & glob_dots) != 0, into, dialect,
+				                          (flags & glob_dot_dirs) != 0};
+			for (const std::string_view dir : *current)
+				expand_component(dir, match);
+			if (!final_step)
+				std::swap(current, next);
+			at = next_at;
+			continue;
+		}
 		for (const std::string_view dir : *current) {
-			if (scanned) {
-				expand_component(blocks, dir, component, separators, is_last,
-				                 (flags & glob_dots) != 0, into, dialect,
-				                 (flags & glob_dot_dirs) != 0);
-				continue;
-			}
 			// A literal component: extend without a directory scan - a non-last
 			// one gets its existence check for free, because the NEXT component's
 			// opendir() on a path that isn't there fails and drops this branch.
@@ -686,7 +798,7 @@ bool expand_walk(tl::arena_blocks& blocks, std::string_view pattern,
 	}
 
 	if (q != nullptr) [[unlikely]]
-		if (!filter_qualified(blocks, *q, out, base))
+		if (!filter_qualified(blocks, *q, out, base, tested))
 			return true;
 
 	// POSIX requires the matches collated over the WHOLE pathname, byte-wise: a
