@@ -2237,6 +2237,7 @@ public:
 		_trap_entry_status.reset();
 		++_subshell_forks;
 		note_context_change();
+		monitor_is_the_shells();
 		// A THIRD: A SUBSHELL HANDS THE TERMINAL TO NOBODY. The fd is what gates
 		// the handoff in `spawn`, so `nvim &` cannot take the terminal from the
 		// editor. A child that is part of a foreground job took the terminal for
@@ -2371,6 +2372,12 @@ public:
 	// `_tty_fd`: the child is still detached and hands the terminal to nobody -
 	// it simply never left the group that has it.
 	void set_forms_process_groups(bool v) noexcept { _forms_process_groups = v; }
+	// `monitor` in a subshell: zsh turns it off there, bash and dash go on
+	// saying what the shell above has.
+	void monitor_is_the_shells() noexcept {
+		if (opts().monitor && like_zsh()) [[unlikely]]
+			mutable_opts().monitor = false;
+	}
 	[[nodiscard]] bool forms_process_groups() const noexcept { return _forms_process_groups; }
 	// `set -m` and `set +m` in the bash and sh presets (#275): job control on or
 	// off, in a script too. The terminal is the controlling one, and only while

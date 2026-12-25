@@ -181,6 +181,7 @@ void tree_walking_executor::go_on_with_rest(job& one) noexcept {
 		one.changed = false;
 	}
 	::close(std::exchange(one.go, -1));
+	::close(std::exchange(one.go_reader, -1));
 	tl::erase_if(one.processes, [&one](const job_process& p) { return p.pid != one.rest; });
 	one.processes[0].text = std::move(one.whole);
 }
@@ -402,7 +403,7 @@ bool tree_walking_executor::hold_rest(const tree& t, node_index n, job& one) {
 		return true;
 	}
 	(void)::setpgid(pid, one.group);
-	::close(ends[0]);
+	one.go_reader = ends[0];
 	one.go = ends[1];
 	one.rest = pid;
 	syntax::deparse_job(one.whole, *_line_tree, running_command(*_line_tree, offset));

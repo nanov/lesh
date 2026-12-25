@@ -2482,6 +2482,26 @@ bool has_bash_letter(const char* word) {
 	return taken;
 }
 
+namespace {
+
+// Whether the words of a `set` turn `-m` on by name or letter.
+bool names_monitor(char** word) noexcept {
+	for (; *word != nullptr && **word == '-'; ++word) {
+		const std::string_view one{*word};
+		if (one == "-o") {
+			if (word[1] != nullptr && std::string_view{word[1]} == "monitor")
+				return true;
+			if (word[1] != nullptr)
+				++word;
+		} else if (one.find('m') != std::string_view::npos) {
+			return true;
+		}
+	}
+	return false;
+}
+
+} // namespace
+
 builtin_result builtin_set(shell_state& state, char** argv) {
 	if (argv[1] == nullptr) {
 		if (state.current_emulation().shell == emulation::bash) {
@@ -2501,14 +2521,24 @@ builtin_result builtin_set(shell_state& state, char** argv) {
 
 	// `-m` and `+m` take effect once the words are read (#275). In the zsh and
 	// lesh presets a script has no job control to turn on (ADR-0015).
+	// At a prompt of theirs it is on, and stays so whatever is said.
 	const struct monitor_change : unwind_canary::guard {
 		shell_state& state;
+		char** argv;
 		const bool was;
 		~monitor_change() {
-			if (const bool now = state.opts().monitor; now != was && !state.like_zsh()) [[unlikely]]
+			const bool now = state.opts().monitor;
+			if (now == was && (!now || state.forms_process_groups())) [[likely]]
+				return;
+			if (state.like_zsh()) {
+				if (state.interactive())
+					state.mutable_opts().monitor = state.forms_process_groups();
+			} else if (now != was || names_monitor(argv + 1)) {
+				// A subshell says on and has none (join_job): `(set -m; ...)`.
 				state.set_job_control(now);
+			}
 		}
-	} monitor{{}, state, state.opts().monitor};
+	} monitor{{}, state, argv, state.opts().monitor};
 
 	// The scan IS the option state, seeded from it. A word that is refused half way
 	// therefore leaves the letters it had already applied applied - `set -x -Z`

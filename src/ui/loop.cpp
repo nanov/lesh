@@ -504,6 +504,13 @@ std::size_t signal_hub::drain(tl::vector<int>& out) noexcept {
 	return found;
 }
 
+bool signal_hub::take(int signo) noexcept {
+	if (_pending[signo] == 0)
+		return false;
+	_pending[signo] = 0;
+	return true;
+}
+
 bool signal_hub::install() noexcept {
 	if (_installed)
 		return true;
@@ -1633,6 +1640,22 @@ void event_loop::drain_tty(leshper::input_instant now, turn_result& result) {
 	++result.topics_drained;
 	_read_buffer.clear();
 
+	// A CTRL-C BEFORE THE READ IS A CTRL-C BEFORE THE KEYS (#483): the driver
+	// threw the unread input away with it, so all that is there now was typed
+	// behind it, and the event goes first. `foo`, Ctrl-C, `ls` Enter in one turn
+	// ran `ls` and interrupted it. One that arrives during the read is behind the
+	// keys, as `drain_signal_topic` puts it: an Enter among them runs its command
+	// and the interrupt is that command's.
+	if (_signals != nullptr && _signals->take(SIGINT)) {
+		_stop_behind = 0;
+		if (_picking) {
+			// The keys are for whoever reads after the pick.
+			interrupt_the_pick();
+			return;
+		}
+		_events.push_back(leshper::signal_event{SIGINT});
+	}
+
 	// THE OTHER WAY TO READ (#264), where the kernel will not take keys back.
 	// A branch on one bool; the bulk path below is untouched by it.
 	if (_per_byte_reads) {
@@ -1696,7 +1719,15 @@ void event_loop::drain_tty(leshper::input_instant now, turn_result& result) {
 
 	if (!_read_buffer.empty()) {
 		const std::size_t from = _events.size();
-		_decoder.feed(_read_buffer, now, _events);
+		std::string_view keys{_read_buffer};
+		if (const std::size_t before = std::exchange(_stop_behind, 0);
+		    before != 0 && before <= keys.size()) {
+			const char stop = static_cast<char>(_terminal.suspend_key());
+			_decoder.feed(keys.substr(0, before), now, _events);
+			_decoder.feed(std::string_view{&stop, 1}, now, _events);
+			keys.remove_prefix(before);
+		}
+		_decoder.feed(keys, now, _events);
 		after_tty_feed(from);
 	}
 
@@ -1921,8 +1952,39 @@ void event_loop::note_terminal_reports(unsigned reports) noexcept {
 				repaint_all();
 }
 
-void event_loop::interrupt_from_keys(tl::vector<leshper::event>& events,
-                                     std::size_t from) noexcept {
+namespace {
+
+[[nodiscard]] bool is_typed(const leshper::event& one) noexcept {
+	return std::holds_alternative<leshper::key_event>(one)
+	       || std::holds_alternative<leshper::paste_event>(one);
+}
+
+// Drops the typed events of `[from, to)`, keeping the rest in order.
+void drop_typed(tl::vector<leshper::event>& events, std::size_t from, std::size_t to) {
+	const auto begin = events.begin();
+	const auto end = begin + static_cast<std::ptrdiff_t>(to);
+	events.erase(std::remove_if(begin + static_cast<std::ptrdiff_t>(from), end, is_typed), end);
+}
+
+} // namespace
+
+bool event_loop::interrupt_owed() const {
+	return _shell_knowledge == nullptr || _shell_knowledge->interrupt_pending();
+}
+
+void event_loop::interrupt_the_pick() noexcept {
+	// AN INTERRUPT FLUSHES WHAT WAS TYPED BEFORE IT, as the line discipline's
+	// VINTR does to its own input queue. What comes behind it is the prompt's.
+	_pick_interrupted = true;
+	drop_typed(_typeahead, 0, _typeahead.size());
+	drop_typed(_events, 0, _events.size());
+	if (std::find(_deferred_signals.begin(), _deferred_signals.end(), SIGINT)
+	    == _deferred_signals.end())
+		_deferred_signals.push_back(SIGINT);
+}
+
+void event_loop::interrupt_from_keys(tl::vector<leshper::event>& events, std::size_t from,
+                                     bool ahead) noexcept {
 	// UNDER THE PROTOCOL CTRL-C IS A KEY, `CSI 99;5u`, and the line discipline
 	// never sees a VINTR byte to turn into SIGINT. Everything the shell does on
 	// Ctrl-C at the prompt - `cancel-line`, the INT trap the zsh way, a picker's
@@ -1930,6 +1992,12 @@ void event_loop::interrupt_from_keys(tl::vector<leshper::event>& events,
 	// one: dropped from the events, as the driver drops the byte, and raised, so
 	// it arrives through the hub exactly as the driver's would. Alt-Ctrl-C is not
 	// it; Ctrl-Shift-C is, as a legacy terminal sends 0x03 for both.
+	//
+	// AND ITS PLACE AMONG THE KEYS IS KNOWN HERE (#483), so it is kept: the event
+	// stands where the key did. Of several, what is between the first and the last
+	// was cancelled before anybody read it. `ahead` says the keys were typed
+	// behind an accepted line's Enter: the interrupt is the command's, and
+	// everything before it goes, as the driver's flush would have it.
 	const auto interrupt = [](const leshper::event& one) noexcept {
 		const auto* key = std::get_if<leshper::key_event>(&one);
 		return key != nullptr && !key->named && key->codepoint == 0x03 && !key->modifiers.alt;
@@ -1938,9 +2006,31 @@ void event_loop::interrupt_from_keys(tl::vector<leshper::event>& events,
 	                                 events.end(), interrupt);
 	if (first == events.end())
 		return;
-	events.erase(std::remove_if(first, events.end(), interrupt), events.end());
 	runtime::note_interrupt_key();
 	(void)::raise(SIGINT);
+	// Nobody caught it (`trap '' INT`): Ctrl-C is no key, and nothing else.
+	if (_signals == nullptr || !_signals->take(SIGINT)) {
+		events.erase(std::remove_if(first, events.end(), interrupt), events.end());
+		return;
+	}
+	auto last = events.end() - 1;
+	while (!interrupt(*last))
+		--last;
+	const auto behind = static_cast<std::size_t>(last - events.begin()) + 1;
+	if (ahead) {
+		drop_typed(events, 0, behind);
+	} else if (_picking) {
+		drop_typed(events, 0, behind);
+		tl::vector<leshper::event> after;
+		if (&events == &_events)
+			after.swap(_events);
+		interrupt_the_pick();
+		if (&events == &_events)
+			_events.swap(after);
+	} else {
+		*first = leshper::signal_event{SIGINT};
+		events.erase(first + 1, last + 1);
+	}
 }
 
 void event_loop::settle_keyboard_query() {
@@ -1977,7 +2067,7 @@ void event_loop::settle_keyboard_query() {
 		_decoder.feed(std::string_view{chunk, static_cast<std::size_t>(n)}, now, _typeahead);
 		note_terminal_reports(_decoder.take_reports());
 		if (_terminal.keyboard_pushed())
-			interrupt_from_keys(_typeahead, from);
+			interrupt_from_keys(_typeahead, from, _keys_owed);
 	}
 }
 
@@ -2020,7 +2110,7 @@ void event_loop::drain_signal_topic(turn_result& result) {
 			}
 			if (std::find(_signal_numbers.begin(), _signal_numbers.end(), SIGINT)
 			    != _signal_numbers.end())
-				_pick_interrupted = true;
+				interrupt_the_pick();
 		}
 		for (const int signo : _signal_numbers) {
 			// A LEVEL AND NOT A COUNT, exactly as the hub's own `_pending` is, which
@@ -2205,8 +2295,8 @@ void event_loop::handle(const leshper::event& incoming, turn_result& result) {
 		shaping && _state.keymaps.mode() == leshper::keymap_registry::vi_command;
 
 	// KEYBOARD INTERRUPT, BEFORE THE EDITOR SEES IT (#98 decision 2). Ctrl-C in
-	// raw mode never arrives as a byte - ISIG stays on precisely so the kernel
-	// turns it into SIGINT - so it can never reach a keymap, and `step` says as
+	// raw mode never arrives as a byte - ISIG and VINTR stay on precisely so the
+	// kernel turns it into SIGINT - so it can never reach a keymap, and `step` says as
 	// much: the entrance for a signal exists and the binding does not. The
 	// binding is HERE, by action name, so it is still the rebindable
 	// `cancel_line` of F-13 and not a hardcoded behaviour.
@@ -2227,7 +2317,7 @@ void event_loop::handle(const leshper::event& incoming, turn_result& result) {
 	if (const auto* signal = std::get_if<leshper::signal_event>(&incoming);
 	    !for_lua && signal != nullptr && signal->signal_number == SIGINT
 	    && !_options.interrupt_action.empty()
-	    && (_shell_knowledge == nullptr || _shell_knowledge->interrupt_pending())) {
+	    && interrupt_owed()) {
 		leshper::editing_context& context = context_of(_state);
 		leshper::action_result what =
 			context.loop().invoke(_state, _options.interrupt_action, leshper::invocation{});
@@ -3517,15 +3607,26 @@ void event_loop::quiesce() {
 		_sched.park_group(group_index(fiber_group::save_under));
 		if (_options.manage_terminal) {
 			settle_keyboard_query();
-			if (_keys_owed)
+			if (_keys_owed && !_per_byte_reads)
 				gather_keys_for_command(clock::now());
+			if (_keys_owed)
+				drop_keys_if_interrupted();
 			// PUSHED WHILE RAW (#396), where the queue can be counted. The input
 			// flags (ICRNL) apply as they are pushed; turning ICANON on then
 			// makes them the command's line, and the BSD driver echoes them
 			// when it is read (PENDIN) - keys bash's readline left unread get
 			// the same.
+			//
+			// A CTRL-Z AMONG THEM IS THE COMMAND'S, AS A SIGNAL (#483), and the
+			// runtime delivers it. What cannot be read back - per byte, or typed
+			// since - it looks for on the terminal once that is cooked, which
+			// echoes what is there; so not when keys were pushed.
 			if (!_for_command.empty())
 				push_keys_to_command();
+			else if (_keys_owed)
+				runtime::look_for_stop_key();
+			if (_keys_owed && _per_byte_reads)
+				note_stop_among(_typeahead, 0);
 			_terminal.leave_raw();
 		}
 		_keys_owed = false;
@@ -3539,6 +3640,7 @@ void event_loop::quiesce() {
 void event_loop::resume_after_execution() {
 	LESH_ASSERT(_quiesced && "a resume with nothing parked is a caller that lost track");
 	_quiesced = false;
+	const bool stop_left = runtime::forget_stop_key();
 	// THE SECOND PHASE WRITE. `execute` has returned, so the history append has
 	// already happened inside `session::execute` and the prompt is refreshed on
 	// the way out of the command; `boundary` is that instant, and it is the phase
@@ -3552,6 +3654,10 @@ void event_loop::resume_after_execution() {
 		want_event_modes();
 		_terminal.enter_raw();
 	}
+	// Unless the line read some of what was before it: where it stood is gone.
+	if (_stop_behind != 0
+	    && (!stop_left || _terminal.queued_input() < static_cast<int>(_stop_behind)))
+		_stop_behind = 0;
 	// The counter only; see `enter_read`. The command that just ran may well have
 	// been a `trap`, but the side that ran it re-asserts before it hands the loop
 	// back - one thread writes dispositions (#142).
@@ -3768,11 +3874,6 @@ std::optional<std::int32_t> event_loop::accept_current_line() {
 
 namespace {
 
-[[nodiscard]] bool is_typed(const leshper::event& one) noexcept {
-	return std::holds_alternative<leshper::key_event>(one)
-	       || std::holds_alternative<leshper::paste_event>(one);
-}
-
 // Moves the typed events of `from[begin..]` onto `into`, keeping the rest in
 // order. Compacted in place, so nothing before `begin` moves.
 void take_typed(tl::vector<leshper::event>& from, std::size_t begin,
@@ -3796,12 +3897,22 @@ void event_loop::take_keys_for_command() {
 	// (a pick's own walk keeps its keys, #251), and only for a line that runs
 	// something: a blank line's Enter starts no command, and its type-ahead is
 	// the next prompt's exactly as before.
-	if (!_options.manage_terminal || _per_byte_reads || _walk_depth != 1 || _picking)
+	if (!_options.manage_terminal || _walk_depth != 1 || _picking)
 		return;
 	if (std::all_of(_accepted.begin(), _accepted.end(),
 	                [](char c) { return c == ' ' || c == '\t' || c == '\n'; }))
 		return;
 	_keys_owed = true;
+	if (_per_byte_reads)
+		return;
+	// A CTRL-C BEHIND SOME OF THEM is the command's, and those went with it.
+	for (std::size_t at = _carried_events.size(); at-- > _walk_at + 1;) {
+		const auto* signal = std::get_if<leshper::signal_event>(&_carried_events[at]);
+		if (signal != nullptr && signal->signal_number == SIGINT && interrupt_owed()) {
+			drop_typed(_carried_events, _walk_at + 1, at);
+			break;
+		}
+	}
 	// THE TAIL OF THE WALK, keys and pastes only: a signal, a resize, a worker's
 	// answer stay where they are and are walked after the command, as before.
 	// The event being handled, at `_walk_at`, does not move.
@@ -3812,9 +3923,9 @@ void event_loop::gather_keys_for_command(leshper::input_instant now) {
 	// What the keyboard settle read while the answer was outstanding was typed
 	// after the Enter too.
 	take_typed(_typeahead, 0, _for_command);
-	// NOTHING LEFT OVER IS THE COMMON ACCEPT, and it costs nothing more: no
-	// syscall below runs unless a key is already waiting to go back.
-	if (_for_command.empty())
+	// NOTHING LEFT OVER IS THE COMMON ACCEPT, and one question settles it: a
+	// Ctrl-Z typed since the turn's read has to be found while it can be (#483).
+	if (_for_command.empty() && _terminal.queued_input() <= 0)
 		return;
 	// No kernel queue to put them on: they are the next prompt's, as before.
 	if (!_terminal.is_terminal()) {
@@ -3839,6 +3950,7 @@ void event_loop::read_queued_keys(leshper::input_instant now) {
 		more.events = POLLIN;
 		if (ready_now(&more, 1, 0) != 1 || (more.revents & kReadable) == 0)
 			break;
+		drop_keys_if_interrupted();
 		char chunk[4096];
 		const ssize_t n = ::read(_fds.input, chunk, sizeof(chunk));
 		if (n < 0 && (errno == EINTR || tty_read_recovered(errno)))
@@ -3851,7 +3963,36 @@ void event_loop::read_queued_keys(leshper::input_instant now) {
 		if (const unsigned reports = _decoder.take_reports(); reports != 0)
 			note_terminal_reports(reports);
 		if (_terminal.keyboard_pushed())
-			interrupt_from_keys(_for_command, from);
+			interrupt_from_keys(_for_command, from, true);
+	}
+}
+
+void event_loop::drop_keys_if_interrupted() {
+	if (_signals != nullptr && _signals->take(SIGINT) && interrupt_owed())
+		drop_typed(_for_command, 0, _for_command.size());
+}
+
+namespace {
+
+[[nodiscard]] bool is_key(const leshper::event& one, int byte, tl::small_string& scratch) {
+	const auto* key = std::get_if<leshper::key_event>(&one);
+	if (key == nullptr || byte < 0)
+		return false;
+	scratch.clear();
+	(void)leshper::append_legacy_bytes(*key, scratch);
+	return scratch.size() == 1 && static_cast<unsigned char>(scratch[0]) == byte;
+}
+
+} // namespace
+
+void event_loop::note_stop_among(tl::vector<leshper::event>& keys, std::size_t from) {
+	const int suspend = _terminal.suspend_key();
+	for (std::size_t at = from; at < keys.size(); ++at) {
+		if (!is_key(keys[at], suspend, _push_one))
+			continue;
+		runtime::note_stop_key();
+		keys.erase(keys.begin() + static_cast<std::ptrdiff_t>(at));
+		return;
 	}
 }
 
@@ -3886,17 +4027,31 @@ void event_loop::push_keys_to_command() {
 	// bytes are taken out of it in order, and what is left - typed after all of
 	// them - is decoded behind them for the next round.
 	//
+	// THE FIRST CTRL-Z IS NOT PUSHED (#483): on the queue it would be a signal
+	// only for a command that reads. It stops the line's first job before that
+	// has read a key, so what was typed before it and behind it stays on the
+	// queue, in order, for the next prompt. A line with no job leaves it to
+	// the lines behind it (`_stop_behind`).
+	//
 	// THE QUEUE IS THE KERNEL'S, and so is its size: macOS holds about a
 	// kilobyte of canonical input, and a push past that is lost there exactly as
 	// typing past it would be.
 	constexpr int kMostRounds = 4;
+	const int suspend = _terminal.suspend_key();
 	tl::small_string queued;
 	tl::small_string later;
 	for (int round = 0; round < kMostRounds; ++round) {
 		_push_bytes.clear();
 		std::size_t at = 0;
 		bool refused = false;
+		bool stopped = false;
 		for (; at < _for_command.size(); ++at) {
+			if (!stopped && is_key(_for_command[at], suspend, _push_one)) {
+				stopped = true;
+				runtime::note_stop_key();
+				_stop_behind = _push_bytes.size();
+				continue;
+			}
 			_push_one.clear();
 			if (const auto* key = std::get_if<leshper::key_event>(&_for_command[at]))
 				(void)leshper::append_legacy_bytes(*key, _push_one);
@@ -3922,6 +4077,8 @@ void event_loop::push_keys_to_command() {
 			}
 		}
 		if (refused) {
+			if (!stopped)
+				note_stop_among(_for_command, at);
 			if (at < _for_command.size())
 				_typeahead.insert(_typeahead.begin(),
 				                  std::make_move_iterator(_for_command.begin()
@@ -3963,7 +4120,7 @@ void event_loop::push_keys_to_command() {
 		if (const unsigned reports = _decoder.take_reports(); reports != 0)
 			note_terminal_reports(reports);
 		if (_terminal.keyboard_pushed())
-			interrupt_from_keys(_for_command, from);
+			interrupt_from_keys(_for_command, from, true);
 	}
 	_for_command.clear();
 }
@@ -4225,11 +4382,6 @@ event_loop::pick_end event_loop::pick(std::uint32_t source, std::string_view que
 		// A PICKER STILL OPEN - an interrupt, a terminal gone - is closed for the
 		// host too, so its snapshot goes and no choice is left behind.
 		leshper::end_picker(_state);
-		// AN INTERRUPT FLUSHES WHAT WAS TYPED, as the line discipline's VINTR
-		// does to its own input queue: the keys after a Ctrl-C are not the
-		// prompt's.
-		if (_pick_interrupted)
-			_typeahead.clear();
 		erase_frame();
 	}
 

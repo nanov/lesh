@@ -2276,7 +2276,9 @@ int session::run(std::string_view rc_path, const lua::locations* lua) {
 	//
 	// JOB CONTROL IS ON FROM HERE, so a child forms a process group of its own
 	// (#304): the runtime's default is a script's, where it never does.
+	// And `set -o` and `$-` say so, as in zsh and bash.
 	_state.set_forms_process_groups(true);
+	_state.mutable_opts().monitor = true;
 	_state.signals().set_catches_hangup();
 	_loop.start_job_control();
 	_state.set_shell_modes(&_loop.tty().command_modes());

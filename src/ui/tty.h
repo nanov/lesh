@@ -62,7 +62,8 @@
 //   into the next child - and only then forces `~ICANON ~ECHO` for the shell
 //   itself. `enter_raw` does the same. ISIG stays ON: Ctrl-C must reach the
 //   process as SIGINT so that #98's rebindable `cancel-line` runs off a signal
-//   event rather than off a byte the driver would have eaten anyway. IEXTEN
+//   event rather than off a byte the driver would have eaten anyway. VSUSP and
+//   VQUIT are off (#483): the driver flushes unread input with them. IEXTEN
 //   goes OFF with ICANON and ECHO (#140 decision 1): the BSD driver's extended
 //   `c_cc` entries - VDSUSP, VDISCARD, VLNEXT, VWERASE, VREPRINT - would
 //   otherwise swallow Ctrl-Y, Ctrl-O, Ctrl-V, Ctrl-W and Ctrl-R before the
@@ -289,7 +290,7 @@ public:
 	[[nodiscard]] bool is_terminal() const noexcept;
 
 	// Saves the modes as they are and installs the shell's: `~ICANON ~ECHO
-	// ~IEXTEN`, VMIN 0, VTIME 0, ISIG kept.
+	// ~IEXTEN`, VMIN 0, VTIME 0, ISIG kept, VSUSP and VQUIT off.
 	//
 	// THE MODES A CHILD LEFT ARE KEPT (fish's `term_copy_modes`). What is read
 	// here is whatever the last foreground command left behind, so a `stty -a`
@@ -337,6 +338,10 @@ public:
 	// will not say. In raw mode that is the whole input queue, which is what
 	// lets the loop tell whether a key slipped in ahead of a push (#396).
 	[[nodiscard]] int queued_input() const noexcept;
+
+	// The byte that suspends a command on this terminal - the user's own
+	// `stty susp` - or -1 when none does.
+	[[nodiscard]] int suspend_key() const noexcept;
 
 	// `tcsetpgrp(fd, getpgrp())` through `set_foreground_pgrp`, and `take_back`
 	// when another group has it. The read-entry reclaim of fish #9181.

@@ -11,6 +11,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sys/ioctl.h>
 #include <sys/resource.h>
 #include <unistd.h>
 #include <cstdlib>
@@ -56,6 +57,14 @@ namespace {
 volatile sig_atomic_t g_key_interrupt = 0;
 volatile sig_atomic_t g_key_stop = 0;
 volatile sig_atomic_t g_relay_holds = 0;
+// #483: a Ctrl-Z typed ahead of the job was read, or may be on the terminal;
+// and the terminal is being asked, so a SIGTSTP is its answer.
+bool g_stop_noted = false;
+bool g_stop_sought = false;
+volatile sig_atomic_t g_stop_asking = 0;
+// Which signals the shell ignores for itself alone, as g_caught has them: what
+// a child that stops before it has reset them must not keep (stop_before_start).
+uint64_t g_shells_ignores = 0;
 volatile sig_atomic_t g_relay_to = 0;
 // The terminal, and the second (CLOCK_MONOTONIC) the job began.
 volatile sig_atomic_t g_relay_tty = -1;
@@ -189,6 +198,7 @@ void forget_pending_signals() noexcept {
 	g_relay_holds = 0;
 	g_relay_to = 0;
 	g_relay_stops = 0;
+	(void)forget_stop_key();
 	for (int signo = 0; signo < kMaxSignal; ++signo)
 		g_pending[signo] = 0;
 	g_any_pending = 0;
@@ -369,7 +379,7 @@ extern "C" void relay_or_die(int signo, siginfo_t* info, void*) {
 // Caught only while a keyboard_relay lives; the shell itself never stops.
 extern "C" void relay_stop(int signo, siginfo_t* info, void*) {
 	const int saved = errno;
-	if (!default_in_fork(signo) && from_the_keyboard(info)) {
+	if (!default_in_fork(signo) && (g_stop_asking != 0 || from_the_keyboard(info))) {
 		if (g_relay_to != 0)
 			(void)::kill(static_cast<pid_t>(g_relay_to), signo);
 		else
@@ -797,6 +807,10 @@ void signal_state::install(int signo) {
 	g_caught = effective == disposition::handler ? g_caught | caught_bit(signo)
 	                                             : g_caught & ~caught_bit(signo);
 	sigaction(signo, &sa, nullptr);
+}
+
+bool signal_state::ignored_for_itself(int signo) const noexcept {
+	return interactive_default(signo) && _entries[signo].how == disposition::default_action;
 }
 
 bool signal_state::interactive_default(int signo) const {
@@ -1288,6 +1302,13 @@ bool relay_interrupt(const siginfo_t* info) noexcept {
 
 void note_interrupt_key() noexcept { g_key_interrupt = 1; }
 
+void note_stop_key() noexcept { g_stop_noted = true; }
+void look_for_stop_key() noexcept { g_stop_sought = true; }
+bool forget_stop_key() noexcept {
+	g_stop_sought = false;
+	return std::exchange(g_stop_noted, false);
+}
+
 void (*recorder_behind(const struct sigaction& current) noexcept)(int) {
 	return (current.sa_flags & SA_SIGINFO) != 0 && current.sa_sigaction == record_interrupt
 	           ? record_signal
@@ -1331,6 +1352,21 @@ void keyboard_relay::begin(const signal_state& signals, int tty) noexcept {
 		g_relay_stops = 1;
 		_stops = ::sigaction(SIGTSTP, &stop, &_stop_was) == 0;
 	}
+	g_shells_ignores = 0;
+	for (const int signo : {SIGQUIT, SIGTERM})
+		if (signals.ignored_for_itself(signo))
+			g_shells_ignores |= caught_bit(signo);
+	if (g_stop_noted)
+		g_key_stop = 1;
+#if defined(__APPLE__)
+	else if (g_stop_sought && _stops) {
+		int queued = 0;
+		g_stop_asking = 1;
+		(void)::ioctl(tty, FIONREAD, &queued);
+		g_stop_asking = 0;
+	}
+#endif
+	(void)forget_stop_key();
 }
 
 void keyboard_relay::to(pid_t group) noexcept {
@@ -1438,6 +1474,27 @@ constinit let_go g_let_go;
 }  // namespace
 #endif
 
+namespace {
+
+// A child that a Ctrl-Z stops before it has done anything: it may be a while
+// until it goes on, and `kill %1` must end it meanwhile. So the shell's own
+// ignores and handlers go first; the child resets them all itself later on.
+void stop_before_start() noexcept {
+	struct sigaction dfl {};
+	dfl.sa_handler = SIG_DFL;
+	sigemptyset(&dfl.sa_mask);
+	for (const int signo : {SIGHUP, SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2}) {
+		struct sigaction now {};
+		if (::sigaction(signo, nullptr, &now) == 0 &&
+		    ((now.sa_flags & SA_SIGINFO) != 0 || now.sa_handler != SIG_IGN ||
+		     (g_shells_ignores & caught_bit(signo)) != 0))
+			(void)::sigaction(signo, &dfl, nullptr);
+	}
+	(void)::raise(SIGTSTP);
+}
+
+} // namespace
+
 pid_t fork_for_keys() noexcept {
 	sigset_t keys;
 	sigset_t was;
@@ -1470,7 +1527,7 @@ pid_t fork_for_keys() noexcept {
 		if (g_relay_stops != 0) {
 			(void)::sigaction(SIGTSTP, &dfl, nullptr);
 			if (g_key_stop != 0)
-				(void)::raise(SIGTSTP);
+				stop_before_start();
 		}
 	}
 	const int saved = errno;
@@ -1510,6 +1567,7 @@ void relay_ends_in_child(bool ignore_stops) noexcept {
 	g_key_interrupt = 0;
 	g_key_stop = 0;
 	g_relay_above = ignore_stops ? ::getppid() : 0;
+	(void)forget_stop_key();
 	if (g_relay_stops == 0)
 		return;
 	g_relay_stops = 0;

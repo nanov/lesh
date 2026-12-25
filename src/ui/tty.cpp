@@ -345,22 +345,24 @@ int terminal::queued_input() const noexcept {
 	return ::ioctl(_fd, FIONREAD, &queued) == 0 ? queued : -1;
 }
 
+int terminal::suspend_key() const noexcept {
+	const cc_t key = _original.c_cc[VSUSP];
+	return _saved && (_original.c_lflag & ISIG) != 0 && key != _POSIX_VDISABLE ? key : -1;
+}
+
 bool terminal::is_terminal() const noexcept { return _fd >= 0 && isatty(_fd) == 1; }
 
 bool terminal::apply(const struct termios& modes) noexcept { return set_modes(_fd, modes); }
 
 bool terminal::enter_raw() noexcept {
-	if (!is_terminal()) {
-		// A pipe or a pty-less test harness. There are no modes to set, and
-		// answering true keeps every caller free of an `if (is_tty)` that would
-		// be a second place for the rule to be got wrong.
+	struct termios current{};
+	if (_fd < 0 || tcgetattr(_fd, &current) != 0) {
+		// A pipe or a pty-less test harness: `isatty` is this same call. There
+		// are no modes to set, and answering true keeps every caller free of an
+		// `if (is_tty)` that would be a second place for the rule to be got wrong.
 		_raw = true;
 		return true;
 	}
-
-	struct termios current{};
-	if (tcgetattr(_fd, &current) != 0)
-		return false;
 
 	// THE FIRST ENTRY RECORDS THE ORIGINALS. Later entries do not, so that a
 	// child's `stty` change survives into the next child (fish's
@@ -372,8 +374,21 @@ bool terminal::enter_raw() noexcept {
 
 	struct termios shell = current;
 	// The bits the editor needs, and no more. ISIG STAYS ON: Ctrl-C must
-	// arrive as SIGINT so #98's `cancel-line` runs off a signal event, and
-	// turning it off would mean re-implementing the driver's job.
+	// arrive as SIGINT so #98's `cancel-line` runs off a signal event, and so
+	// that it ends a callback that is not reading keys.
+	//
+	// BUT CTRL-Z AND CTRL-\ ARE KEYS HERE (#483). The shell ignores their
+	// signals, and the driver throws the unread input away with each: `sleep
+	// 1000`, Enter and Ctrl-Z typed before the shell had read them left an empty
+	// prompt. As keys they lose nothing, can be bound, and the loop delivers a
+	// Ctrl-Z typed behind an Enter to the command that Enter started.
+	//
+	// NO NOFLSH FOR CTRL-C. It would keep the unread keys, and with them the
+	// question on which side of the Ctrl-C they were typed: `foo^Cbar` Enter
+	// and `foobar` Enter Ctrl-C are the same bytes and the same signal. The
+	// flush answers it - what is still there came after - so what it throws away
+	// is what the Ctrl-C cancelled, an Enter nobody had read included, and the
+	// line typed behind it is whole. See `drain_tty`.
 	//
 	// IEXTEN GOES OFF (#140 decision 1, fish's and zle's answer). It is what
 	// makes the BSD driver's extended `c_cc` entries live, and on macOS those
@@ -396,6 +411,8 @@ bool terminal::enter_raw() noexcept {
 	// a second Ctrl-C only restarted it (#443). The loop polls before it reads.
 	shell.c_cc[VMIN] = 0;
 	shell.c_cc[VTIME] = 0;
+	shell.c_cc[VSUSP] = _POSIX_VDISABLE;
+	shell.c_cc[VQUIT] = _POSIX_VDISABLE;
 
 	if (!apply(shell))
 		return false;
@@ -440,7 +457,7 @@ bool terminal::enter_raw() noexcept {
 
 bool terminal::leave_raw() noexcept {
 	_raw = false;
-	if (!is_terminal() || !_saved)
+	if (!_saved)
 		return true;
 
 	// THE MODES GO OFF BEFORE THE TERMIOS GOES BACK, in one write (#410): a
