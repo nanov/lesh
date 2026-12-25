@@ -4112,19 +4112,17 @@ TEST_P(UiPtyJobs, ACommandNotFoundHandlerIsOneJob) {
 	shell->type("fg\r");
 	ASSERT_TRUE(shell->wait_for("[1]  + continued  nosuch-384")) << seen();
 	shell->type("one\rtwo\r");
-	ASSERT_TRUE(shell->wait_for("end-two-") && shell->wait_for("st-0-") && prompt()) << seen();
-	ASSERT_TRUE(run("echo left-$?-")) << seen();
-	EXPECT_TRUE(shell->wait_for("left-5-")) << seen();
+	// The mark a prompt starts with says the status of the line before it.
+	ASSERT_TRUE(shell->wait_for("end-two-") && shell->wait_for("st-0-")) << seen();
+	ASSERT_TRUE(shell->wait_for("]133;D;5;") && prompt()) << seen();
 	const std::size_t up = shell->count_of("up-2") + 1;
 	shell->type("nosuch-385\r");
 	ASSERT_TRUE(shell->wait_until_up(up)) << seen();
 	shell->type("\x03");
-	ASSERT_TRUE(prompt() && run("echo killed-$?-")) << seen();
-	EXPECT_TRUE(shell->wait_for("killed-130-")) << seen();
+	ASSERT_TRUE(shell->wait_for("]133;D;130;") && prompt()) << seen();
 	// `exec` of a name not found leaves the prompt its shell.
 	ASSERT_TRUE(run("command_not_found_handler() { return 6; }; exec nosuch-386")) << seen();
-	ASSERT_TRUE(run("echo here-$?-")) << seen();
-	EXPECT_TRUE(shell->wait_for("here-6-")) << seen();
+	EXPECT_TRUE(shell->wait_for("]133;D;6;")) << seen();
 }
 
 TEST_P(UiPtyJobs, MonitorIsOnAtAPromptAndTurnsOffWhereItMay) {

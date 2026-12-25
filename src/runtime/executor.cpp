@@ -8047,6 +8047,9 @@ void tree_walking_executor::become_command(tl::arena_array<char*>& argv, exec_pl
 		if (failure != ENOENT && (argv[0][0] != '\0' ||
 		                          _state.current_emulation().shell != emulation::bash))
 			_exit(report_exec_failure(argv[0], failure));
+		// What it runs stays in the job's group, which has the terminal
+		// (join_job).
+		_state.set_forms_process_groups(false);
 		_state.enter_subshell();
 		if (!_state.like_zsh()) {
 			_state.fork_is_the_subshell();  // bash's BASH_SUBSHELL does not count it
