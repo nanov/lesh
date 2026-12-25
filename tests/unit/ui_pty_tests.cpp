@@ -38,6 +38,7 @@
 #if defined(__APPLE__)
 #include <libproc.h>
 #include <util.h>
+#include <sys/proc.h>
 #else
 #include <pty.h>
 #include <utmp.h> // login_tty: glibc declares it here, macOS in <util.h>
@@ -137,6 +138,21 @@ struct awake_clock {
 #endif
 	std::erase_if(all, [&](pid_t pid) { return pid <= 0 || ::getsid(pid) != leader; });
 	return all;
+}
+
+// Whether the kernel holds `pid` stopped.
+[[nodiscard]] bool is_stopped(pid_t pid) {
+#if defined(__APPLE__)
+	struct proc_bsdinfo info {};
+	return ::proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, sizeof info) == sizeof info &&
+	       info.pbi_status == SSTOP;
+#else
+	std::ifstream in{"/proc/" + std::to_string(pid) + "/stat"};
+	std::string line;
+	std::getline(in, line);
+	const std::size_t name_ends = line.rfind(')');
+	return name_ends != std::string::npos && line.compare(name_ends, 3, ") T") == 0;
+#endif
 }
 
 // WHEN THE TEST THAT IS RUNNING IS OVER, WHATEVER IT WAITS FOR (#443). Every
@@ -423,6 +439,13 @@ public:
 	[[nodiscard]] bool wait_until_editing() {
 		struct termios now {};
 		return read_until([&] { return modes(now) && (now.c_lflag & ICANON) == 0; },
+		                  std::chrono::seconds{10});
+	}
+
+	// A process of the session has stopped: `kill -STOP $$` was run, and not only
+	// what stands before it.
+	[[nodiscard]] bool wait_until_one_stopped() {
+		return read_until([&] { return std::ranges::any_of(session_members(_session), is_stopped); },
 		                  std::chrono::seconds{10});
 	}
 
@@ -3491,7 +3514,7 @@ TEST_P(UiPtyJobs, AStoppedCommandIsAJobThatFgAndBgContinue) {
 TEST_P(UiPtyJobs, AStoppedMiddleStageReturnsThePrompt) {
 	// ADR-0011's hang: the stage that stopped stood behind one that never would.
 	shell->type("/bin/sleep 1000 | /bin/sh -c 'echo up-$((1 + 1)) >&2; kill -STOP $$; echo woke-$((1 + 1))' | cat\r");
-	ASSERT_TRUE(shell->wait_until_up()) << seen();
+	ASSERT_TRUE(shell->wait_until_up() && shell->wait_until_one_stopped()) << seen();
 	shell->type("\x1a");
 	ASSERT_TRUE(shell->wait_for("suspended") && run("echo st-$?")) << seen();
 	EXPECT_TRUE(shell->wait_for("st-146")) << seen();
