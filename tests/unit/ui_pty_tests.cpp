@@ -1306,6 +1306,24 @@ TEST(UiPty, HistoryListsRunsAgainAndTakesLines) {
 	EXPECT_EQ(entries[3], "echo pushed-$((2+2))");
 }
 
+// `print -z` (#347): what the next prompt starts with, cursor at its end.
+TEST(UiPty, PrintZFillsTheNextLine) {
+	const scratch_home home{kRc};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt));
+	shell.type("print -z 'echo set-$((1+1))'\r");
+	ASSERT_TRUE(shell.wait_for(kPrompt, 2));
+	shell.type("-aside\r");
+	EXPECT_TRUE(shell.wait_for("set-2-aside")) << shell.uncoloured();
+	ASSERT_TRUE(shell.wait_for(kPrompt, 3));
+	shell.type("print -z one; print -z two; read -z x; print got-$x-$#x; read -z\r");
+	EXPECT_TRUE(shell.wait_for("got-two-3")) << shell.uncoloured();
+	ASSERT_TRUE(shell.wait_for(kPrompt, 4));
+	shell.type("\x04");
+	EXPECT_TRUE(shell.reap().has_value()) << "Ctrl-D did not end the session";
+}
+
 TEST(UiPty, ControlCCancelsTheLineAndLeavesTheStatusAt130) {
 	const scratch_home home{kRc};
 	shell_on_a_pty shell{home};

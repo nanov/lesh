@@ -898,6 +898,11 @@ public:
 	// `not_editing` outside a bound function.
 	virtual outcome queue_action(std::string_view action) = 0;
 
+	// zsh's buffer stack, for `print -z` and `read -z` (#347): the newest line
+	// on it is what the next prompt starts with. False when there is none.
+	virtual void push_line(std::string_view text) = 0;
+	virtual bool pop_line(tl::string& out) = 0;
+
 protected:
 	editor_console() = default;
 };

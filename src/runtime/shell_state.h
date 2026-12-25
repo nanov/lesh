@@ -1955,6 +1955,9 @@ public:
 		word = off ? word | bit : word & ~bit;
 		_gated_builtins = (_disabled_builtins[0] | _disabled_builtins[1]) != 0 ? uint8_t{0} : first_gated_builtin();
 	}
+	// zsh's buffer stack: the prompt's, or in a script one of the shell's own.
+	void push_buffer(std::string_view text);
+	[[nodiscard]] bool pop_buffer(lesh::tl::string& out);
 	void set_login_shell(bool on) noexcept { _login_shell = on; }
 	[[nodiscard]] bool login_shell() const noexcept { return _login_shell; }
 	// The last process of a `<( )` and its like, for zsh's $sysparams.
@@ -3442,6 +3445,7 @@ private:
 	lesh::tl::name_table<alias_entry> _aliases;
 	bool _suffix_aliases = false;  // `alias -s` was used, ever
 	uint16_t _rare_grammar = 0;    // words_disabled and suffix_aliases, while in use
+	lesh::tl::vector<lesh::tl::string> _set_aside;  // push_buffer's, in a script
 	disabled_tables* _disabled = nullptr;  // null until `disable` is used
 	static void drop_disabled(disabled_tables* tables) noexcept;
 	// Interned origin file names (#276); an origin's `file` is an index + 1.

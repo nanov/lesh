@@ -4198,6 +4198,7 @@ struct read_opts {
 	bool characters = false;          // -k[N]: zsh's, N characters (the count stripped first)
 	bool silent = false;              // -s: zsh's and bash's, no echo on a terminal
 	bool nothing = false;             // -n: zsh's completion flag, which reads as without it
+	bool set_aside = false;           // -z: zsh's, the newest line of the buffer stack
 };
 
 constexpr auto kRead = args::spec<read_opts>(
@@ -4224,7 +4225,9 @@ constexpr auto kRead = args::spec<read_opts>(
 	args::option{'s', args::field<&read_opts::silent>}
 		.help("do not echo what is typed at a terminal"),
 	args::option{'n', args::field<&read_opts::nothing>}
-		.help("no effect here (zsh)"));
+		.help("no effect here (zsh)"),
+	args::option{'z', args::field<&read_opts::set_aside>}
+		.help("read what `print -z` or push-line set aside (zsh)"));
 
 // zsh's `-t` takes its number only where one stands: attached, or a next word
 // that begins with a digit. Otherwise it is no wait at all, and the letter is
@@ -4740,10 +4743,21 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 	}
 	if (parsed.err)
 		return {report_option_error("read", parsed.err)};
-	if ((parsed.opts.nothing && !like_zsh) ||
+	if (((parsed.opts.nothing || parsed.opts.set_aside) && !like_zsh) ||
 	    (parsed.opts.silent && state.current_emulation().shell == emulation::sh)) [[unlikely]] {
 		return {report_option_error("read", args::error{args::error_kind::unknown_option,
-		                                                parsed.opts.nothing ? 'n' : 's'})};
+		                                                parsed.opts.nothing     ? 'n'
+		                                                : parsed.opts.set_aside ? 'z' : 's'})};
+	}
+	if (parsed.opts.set_aside) [[unlikely]] {
+		tl::string text;
+		const bool found = state.pop_buffer(text);
+		const std::string_view name = *parsed.rest == nullptr ? "REPLY" : *parsed.rest;
+		if (!state.set(name, text.view())) {
+			shell_state::report_readonly("read", name);
+			return {1};
+		}
+		return {found ? 0 : 1};
 	}
 	const bool raw = parsed.opts.raw;
 	// The delimiter is the rest of the word (`-d:`) or the next one (`-d :`) - the

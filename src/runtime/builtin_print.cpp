@@ -97,7 +97,7 @@ namespace {
 constexpr int kUsage = 2;
 
 // zsh's options this builtin knows and refuses.
-constexpr std::string_view kNotSupported = "zb";
+constexpr std::string_view kNotSupported = "b";
 
 struct print_opts {
 	bool raw = false;          // -r: no escapes
@@ -120,6 +120,7 @@ struct print_opts {
 	const char* format = nullptr;         // -f FMT
 	const char* var = nullptr;            // -v NAME
 	bool to_history = false;              // -s, -S
+	bool to_prompt = false;               // -z
 	int fd = 1;                           // -u N (#368), -p
 
 	// Whatever needs the arguments built before anything is written.
@@ -598,6 +599,23 @@ builtin_result zsh_echo(shell_state& state, char** argv, bool bsd) {
 	return {0};
 }
 
+void shell_state::push_buffer(std::string_view text) {
+	if (_editor_console != nullptr)
+		_editor_console->push_line(text);
+	else
+		_set_aside.emplace_back(text);
+}
+
+bool shell_state::pop_buffer(tl::string& out) {
+	if (_editor_console != nullptr)
+		return _editor_console->pop_line(out);
+	if (_set_aside.empty())
+		return false;
+	out = std::move(_set_aside.back());
+	_set_aside.pop_back();
+	return true;
+}
+
 builtin_result builtin_print(shell_state& state, char** argv) {
 	print_opts o;
 	char** operand = argv + 1;
@@ -644,6 +662,7 @@ builtin_result builtin_print(shell_state& state, char** argv) {
 				case 'm': o.match = true; break;
 				case 's':
 				case 'S': o.to_history = true; break;
+				case 'z': o.to_prompt = true; break;
 				case 'D': o.directories = true; break;
 				case 'c': o.columns = true; break;
 				case 'a': o.across = true; break;
@@ -701,7 +720,7 @@ builtin_result builtin_print(shell_state& state, char** argv) {
 
 	// Another descriptor's text, or a variable's, is built whole first.
 	tl::string other;
-	output_sink out{o.var != nullptr || o.fd != 1 || o.to_history ? &other : state.captured_output()};
+	output_sink out{o.var != nullptr || o.fd != 1 || o.to_history || o.to_prompt ? &other : state.captured_output()};
 	int status = 0;
 	if (o.slow()) {
 		tl::vector<size_t> pass_ends;
@@ -748,6 +767,10 @@ builtin_result builtin_print(shell_state& state, char** argv) {
 		}
 		if (terminate)
 			out.put(o.nul ? '\0' : '\n');
+	}
+	if (o.to_prompt) {
+		state.push_buffer(other.view().substr(0, other.size() - (other.view().ends_with('\n') ? 1 : 0)));
+		return {status};
 	}
 	if (o.to_history) {
 		// A subshell's history goes with it.

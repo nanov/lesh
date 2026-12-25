@@ -13,6 +13,7 @@
 // could not grow `-x` without becoming a second implementation of it.
 
 #include "leshper/abi.h"
+#include "leshper/registry.h"
 #include "runtime/builtins.h"
 #include "leshtl/small_string.h"
 #include "leshtl/vector.h"
@@ -193,6 +194,10 @@ public:
 	bool read(variable which, std::string_view& out) override;
 	outcome write(variable which, std::string_view value) override;
 	outcome queue_action(std::string_view action) override;
+	void push_line(std::string_view text) override;
+	bool pop_line(tl::string& out) override;
+	// The stack `push-line` uses, which the loop's registry owns.
+	void set_stack(tl::vector<leshper::pushed_line>& stack) noexcept { _stack = &stack; }
 
 	// The actions `leshper` queued during the last function, in order, moved
 	// into `out` (#186 step 2). Kept past `end` so the caller can take them
@@ -202,6 +207,7 @@ public:
 private:
 	void set_cursor_bytes(std::size_t at) noexcept;
 
+	tl::vector<leshper::pushed_line>* _stack = nullptr;
 	tl::small_string _text;
 	tl::small_string _scratch;   // a write's new text, built before it replaces `_text`
 	tl::small_string _digits;    // CURSOR's value, as text
