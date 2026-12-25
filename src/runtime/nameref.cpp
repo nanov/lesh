@@ -179,6 +179,7 @@ bool shell_state::set_reference(std::string_view name, std::string_view target) 
 		return false;
 	}
 	_vars.note_reference();
+	note_pid_name(target);
 	variable* v = _vars.find_own(name);
 	if (v == nullptr) {
 		v = _vars.try_emplace(name, std::string_view{}, false).first;

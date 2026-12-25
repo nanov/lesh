@@ -1979,6 +1979,35 @@ TEST_F(SubshellLayerEquivalence, TheProcessABodyAsksFor) {
 	          "same\nother a other a other other\nother\nb\nother\nt other\n3 other\n2 []\nother\n1\nc 0\n");
 }
 
+// #347: the name found in a value, an alias or a nameref. The body leaves where
+// it turns up, and what the word would do after it is done once.
+TEST_F(SubshellLayerEquivalence, TheProcessABodyAsksForByAnotherName) {
+	EXPECT_EQ(run("r() { [[ $1 == $$ ]] && echo \"$2 same\" || echo \"$2 other\"; }; zmodload zsh/system\n"
+	              "a=sysparams; b='sysparams[pid]'; alias q='echo $sysparams[pid]'\n"
+	              "x=$(echo ${${(P)a}[pid]}); r $x nested; x=$(echo one; echo ${(P)b}); r ${x#one?} later\n"
+	              "x=$(y=${(P)b}$(echo hi >>log); echo $y); r $x effects; cat log\n"
+	              "x=$(echo $(( b ))); r $x arithmetic; (r ${(P)b} subshell; exit 3); echo $?\n"
+	              "x=$({ echo ${(P)b} } always { echo once >>log2 }); r $x always; cat log2\n"
+	              "x=$(q); r $x alias; r ${(P)b} top\n")
+	              .out,
+	          "nested other\nlater other\neffects other\nhi\narithmetic other\nsubshell other\n3\n"
+	          "always other\nonce\nalias other\ntop same\n");
+	EXPECT_EQ(run_in("r() { [[ $1 == $$ ]] && echo \"$2 same\" || echo \"$2 other\"; }; v=BASHPID\n"
+	                 "x=$(echo ${!v}); r $x indirect; x=$(echo one; echo ${!v}$(echo hi >>log3)); r ${x#one?} effects\n"
+	                 "cat log3; shopt -s expand_aliases; alias p='echo $BASHPID'\n"
+	                 "x=$(p); r $x alias; declare -n n=BASHPID; x=$(echo $n); r $x reference; r ${!v} top\n",
+	                 "", "--emulate bash")
+	              .out,
+	          "indirect other\neffects other\nhi\nalias other\nreference other\ntop same\n");
+}
+
+// An indirect name that is not the process's keeps its layer.
+TEST_F(SubshellLayerLane, AnotherIndirectNameNeedsNoProcess) {
+	EXPECT_EQ(layered("zmodload zsh/system; v=w; w=3; x=$(echo a; echo ${(P)v} $(( v )))"), 1u);
+	EXPECT_EQ(forked, 0u);
+	EXPECT_EQ(value_of("x"), "a\n3 3");
+}
+
 // #417: `$(<file)` with a $ZSH_ name in the operand, and the two that differ
 // in a subshell.
 TEST_F(SubshellLayerEquivalence, AZshNameInAReadFilesOperand) {

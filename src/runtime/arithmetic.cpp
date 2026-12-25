@@ -716,6 +716,11 @@ private:
 		// on at every level would be 2^limit evaluations (#481).
 		if (!reads_values() || _failed)
 			return {};
+		if (_vars.leaves_to_read(expression)) [[unlikely]] {
+			_refused = true;
+			fail("the shell is leaving");
+			return {};
+		}
 		// The levels zsh and bash allow, the expression itself being the first.
 		// Values that need an evaluator of their own stop at zsh's number in bash
 		// too: 1,024 of them do not fit a fiber's 512 KB stack.

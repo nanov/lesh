@@ -2639,6 +2639,9 @@ int tree_walking_executor::leave_layer(const layer_entry& entry, int status) {
 // the child's status.
 bool tree_walking_executor::fork_out_of_layer(shell_state::unscoped why) {
 	(void)why;
+	// The word that left is still being given up.
+	if (_layer_forked)
+		return true;
 	if (!lazy_layer())
 		return false;
 	layer_entry& entry = *_layer_stack.back();

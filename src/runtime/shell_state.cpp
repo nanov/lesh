@@ -699,6 +699,7 @@ bool shell_state::lookup_suffix_alias(std::string_view word, std::string_view& t
 }
 
 void shell_state::set_alias(std::string_view name, std::string_view value) {
+	note_pid_name(value);
 	note_alias_write(name);
 	if (alias_entry* const found = _aliases.find(name))
 		assign_alias(*found, value);
@@ -708,6 +709,7 @@ void shell_state::set_alias(std::string_view name, std::string_view value) {
 
 void shell_state::set_alias(std::string_view name, std::string_view value, origin where,
                             size_t still_to_come) {
+	note_pid_name(value);
 	note_alias_write(name);
 	// A re-set rewrites the body it has when the new value fits and no parse was
 	// handed it: zero allocations (#276). A new name is built in its slot,
@@ -6477,6 +6479,12 @@ bool shell_state::leave_layer_for(unscoped why) {
 	if (!_layers.empty())
 		mark_unscoped(why);
 	return false;
+}
+
+bool shell_state::leaves_for_pid(std::string_view text) const {
+	return layer_depth() != 0 && _hook_runner != nullptr &&
+	       text.find(_pid_in_table ? "sysparams" : "BASHPID") != std::string_view::npos &&
+	       _hook_runner->fork_out_of_layer(unscoped::process);
 }
 
 void shell_state::forget_layers() noexcept {

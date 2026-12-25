@@ -4047,6 +4047,10 @@ bool expander::indirect_target(std::string_view name, std::string_view& target) 
 		    value.find_first_of("$`") != std::string_view::npos)
 			return false;
 	}
+	if (_params.leaves_to_read(value)) [[unlikely]] {
+		_fatal_error = true;
+		return false;
+	}
 	// Pinned: expanding the rebuilt text may write the variable that holds it.
 	char* const copy = _blocks.take(value.size(), 1);
 	copy_bytes(copy, value.data(), value.size());
@@ -5749,6 +5753,11 @@ bool expander::expand_with_flags(const flag_spec& f, std::string_view rest, expa
 			// Rule 25: the value names the parameter.
 			const std::string_view joined = pin(join_words(words, " "));
 			words.truncate(0);
+			if (_params.leaves_to_read(joined)) [[unlikely]] {
+				_fatal_error = true;
+				status = expansion_status::expansion_error;
+				return true;
+			}
 			is_array = false;
 			found = false;
 			const size_t n = joined.empty() ? 0 : parameter_name_length(joined);
@@ -5788,6 +5797,11 @@ bool expander::expand_with_flags(const flag_spec& f, std::string_view rest, expa
 					return true;
 				if (held_found && !held_array && held.size() == 1) {
 					const std::string_view v = held[0];
+					if (_params.leaves_to_read(v)) [[unlikely]] {
+						_fatal_error = true;
+						status = expansion_status::expansion_error;
+						return true;
+					}
 					const size_t k = v.empty() ? 0 : parameter_name_length(v);
 					if (k != 0 && (k == v.size() || (is_assignable_name(v.substr(0, k)) &&
 					                                 subscript_run(v, k, false) == v.size() &&
@@ -7079,6 +7093,11 @@ bool expander::expand_indirect(std::string_view spec, expand_context ctx,
 		status = expansion_status::expansion_error;
 		return true;
 	}
+	if (_params.leaves_to_read(target)) [[unlikely]] {
+		_fatal_error = true;
+		status = expansion_status::expansion_error;
+		return true;
+	}
 	status = expand_rebuilt({}, target, rest, ctx, out);
 	no_content = _saw_empty_at;  // `"${!r}"` with r='a[@]' and no element: no field
 	return true;
@@ -8198,6 +8217,11 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 				if (_runner == nullptr) {
 					// Completion's mode: expand everything else, refuse to execute.
 					status = expansion_status::command_substitution_unavailable;
+					break;
+				}
+				// `${x?}$(cmd)`: the word failed, and nothing after it runs.
+				if (_fatal_error) [[unlikely]] {
+					status = expansion_status::expansion_error;
 					break;
 				}
 				tl::arena_array<char> captured{_pool, 256};

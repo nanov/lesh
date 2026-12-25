@@ -268,6 +268,12 @@ public:
 		(void)prefix;
 		(void)names;
 	}
+	// Whether reading what `text` names, found in a value, made the shell leave a
+	// `$( )` that had no process (shell_state::leaves_to_read).
+	[[nodiscard]] virtual bool leaves_to_read(std::string_view text) const {
+		(void)text;
+		return false;
+	}
 	// A scalar's value as assigned, before `typeset -u`, `-l` and the like
 	// made it what `$name` reads: what `${(P)name}` names. False when the
 	// port keeps no such value, and the caller reads `$name`.

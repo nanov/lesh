@@ -1973,7 +1973,20 @@ public:
 	// one then. A function whose body does has function_reads_pid.
 	[[nodiscard]] bool names_own_pid(std::string_view code) const noexcept {
 		return (_emulation.shell == emulation::bash || _pid_in_table) &&
-		       code.find(_pid_in_table ? "sysparams" : "BASHPID") != std::string_view::npos;
+		       (_pid_by_other_name ||
+		        code.find(_pid_in_table ? "sysparams" : "BASHPID") != std::string_view::npos);
+	}
+	// A name the code does not show, `${!v}` or `${(P)v}`: the layer is left where
+	// the name turns up. True in the parent, which gives the word up.
+	[[nodiscard]] bool leaves_to_read(std::string_view text) const override {
+		return (_emulation.shell == emulation::bash || _pid_in_table) && leaves_for_pid(text);
+	}
+	[[gnu::cold, gnu::noinline]] bool leaves_for_pid(std::string_view text) const;
+	// An alias or a nameref holds the name: from here on no body is trusted.
+	void note_pid_name(std::string_view text) noexcept {
+		if (text.size() >= 7 && (text.find("BASHPID") != std::string_view::npos ||
+		                         text.find("sysparams") != std::string_view::npos)) [[unlikely]]
+			_pid_by_other_name = true;
 	}
 	[[nodiscard]] bool needs_own_process(std::string_view code) const noexcept {
 		return _privates != 0 || names_own_pid(code);
@@ -4042,6 +4055,7 @@ private:
 	lesh::tl::string _working_directory;
 	lesh::tl::vector<std::string_view> _nul_words;  // see argument()
 	lesh::tl::vector<lesh::tl::string> _set_aside;  // push_buffer's, in a script
+	bool _pid_by_other_name = false;                // see note_pid_name
 };
 
 } // namespace lesh::runtime
