@@ -251,6 +251,9 @@ public:
 	// will run by. Valid until a command runs. Null is no shell, and no alias.
 	[[nodiscard]] virtual const syntax::alias_source* aliases() const { return nullptr; }
 
+	// zsh's option of that name: `a{bc}` is `ab ac`, so what is inserted quotes it.
+	[[nodiscard]] virtual bool braceccl() const { return false; }
+
 	// THE SHELL'S OWN EXECUTABLE, absolute (#409): what OSC 7577 tells a
 	// terminal to start again. Empty when unknown, and nothing is reported.
 	[[nodiscard]] virtual std::string_view own_path() const { return {}; }

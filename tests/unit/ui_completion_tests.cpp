@@ -395,6 +395,33 @@ TEST(UiCompleteQuoting, QuotingIsABackslashPerSpecialByte) {
 	EXPECT_EQ(into, "\\~x");
 }
 
+// `stash@{0}` (#407): lesh, zsh and bash leave such a pair of braces alone, and
+// zsh's `braceccl` does not.
+TEST(UiCompleteQuoting, BracesThatNoShellExpandsStayPlain) {
+	const auto quoted = [](std::string_view text, bool braceccl = false) {
+		lesh::tl::small_string out;
+		quote_into(text, out, braceccl);
+		EXPECT_EQ(needs_quoting(text, braceccl), std::string_view{out} != text) << text;
+		lesh::tl::small_string back;
+		unquote_into(out, back);
+		EXPECT_EQ(back, text);
+		return std::string{std::string_view{out}};
+	};
+	for (const char* plain : {"stash@{0}", "a{b}c", "a{}", "a{b}{c}", "p/{x}/q", "a{b},c", "a{b}..", "a{-}b",
+	                          "a{b.c}"}) {
+		EXPECT_EQ(quoted(plain), plain);
+		EXPECT_NE(quoted(plain, true), plain);
+	}
+	EXPECT_EQ(quoted("stash@{0}", true), "stash@\\{0\\}");
+	EXPECT_EQ(quoted("my {x}"), "my\\ {x}");
+	EXPECT_EQ(quoted("$a{x y}"), "\\$a{x\\ y}");
+	EXPECT_EQ(quoted("a{b,c}"), "a\\{b,c\\}");
+	EXPECT_EQ(quoted("a{1..3}"), "a\\{1..3\\}");
+	EXPECT_EQ(quoted("a{b}{c,d}"), "a\\{b\\}\\{c,d\\}") << "one is enough for all of them";
+	for (const char* text : {"{}", "{a}", "a{", "a}", "a}b{", "a{b{c}}", "a{b}}", "a{{b}"})
+		EXPECT_NE(quoted(text), text) << text;
+}
+
 // #267: a backslash before a newline is a line continuation, so `a\<NL>b` reads
 // back as `ab`. zsh's spelling, measured over a pty: `$'...'` around the run of
 // control bytes and nothing else.

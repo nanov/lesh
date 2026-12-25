@@ -37,6 +37,7 @@
 #include "substrate/log.h"
 #include "syntax/parser.h"
 
+#include "project_fixture.h"
 #include "temp_path.h"
 #include "leshtl_print.h"
 
@@ -4072,6 +4073,39 @@ TEST_F(AllocationTest, AWarmTabOnASpecdCommandCostsNoHeap) {
 				completer.complete(query, result);
 		});
 		EXPECT_EQ(counted, 0u) << line << ": a warm Tab on a spec'd command reached the heap";
+	}
+}
+
+// And for the names a repository, a package.json and a Makefile hold (#407): their
+// files are looked at on each Tab, and read again only when they changed.
+TEST_F(AllocationTest, AWarmTabOnAProjectsNamesCostsNoHeap) {
+	lesh::testing::project_fixture f;
+	const std::string hash(40, 'a');
+	for (const char* name : {"main", "side", "feature/x"})
+		f.put(std::string{".git/refs/heads/"} + name, hash + "\n");
+	f.put(".git/packed-refs", hash + " refs/remotes/origin/topic\n" + hash + " refs/tags/v1\n");
+	f.put(".git/HEAD", "ref: refs/heads/main\n");
+	f.put(".git/logs/HEAD", hash + " " + hash + " A <a@b> 1 +0\tcheckout: moving from side to main\n");
+	f.put(".git/logs/refs/stash", hash + " " + hash + " A <a@b> 1 +0\tOn main: something\n");
+	f.put(".git/config", "[remote \"origin\"]\nurl = https://example.org/x\n[alias]\ndel = branch -d\n");
+	f.put("package.json", R"({"scripts": {"build": "tsc -p .", "test": "vitest"}})");
+	f.put("Makefile", "all: lib ## Build everything\nlib:\n\techo\n");
+	f.put(".ssh/config", "Host alpha beta\n");
+	f.shell.values["HOME"] = f.root;
+	(void)f.ask("ls ");
+	for (const char* line : {"git merge ", "git switch ", "git push ", "git push --delete origin ",
+	                         "git stash pop ", "git del si", "git -C . branch -d ", "npm run ", "make ",
+	                         "make -C . al", "ssh me@"}) {
+		ui::completion_result result;
+		const ui::completion_query query{line, std::string_view{line}.size()};
+		for (int i = 0; i < 4; ++i)
+			f.completer.complete(query, result);
+		ASSERT_FALSE(result.candidates.empty()) << line;
+		const size_t counted = mallocs_during([&] {
+			for (int i = 0; i < 100; ++i)
+				f.completer.complete(query, result);
+		});
+		EXPECT_EQ(counted, 0u) << line << ": a warm Tab on a project's names reached the heap";
 	}
 }
 

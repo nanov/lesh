@@ -577,11 +577,11 @@ std::string_view git_option_table() noexcept {
 &hunks
 &pathspec
 +pop|apply an entry and drop it
-@-
+@STASH -
 --index|restore the index too
 -q --quiet|print less
 +apply|apply an entry and keep it
-@-
+@STASH -
 --index|restore the index too
 -q --quiet|print less
 +list|list the entries
@@ -592,17 +592,17 @@ std::string_view git_option_table() noexcept {
 -p --patch|show the diffs
 +show|show the changes of an entry
 ?
-@-
+@STASH -
 -u --include-untracked|untracked files too
 --only-untracked|only the untracked files
 &diff-common
 +drop|remove an entry
-@-
+@STASH -
 -q --quiet|print less
 +clear|remove every entry
 @-
 +branch|make a branch from an entry
-@-
+@- STASH -
 +create|make an entry without storing it
 @-
 +store|store an entry made by create

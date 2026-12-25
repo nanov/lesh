@@ -67,9 +67,10 @@ enum source : std::uint32_t {
 	widget = 1u << 13,
 	keymap = 1u << 14,
 	tag = 1u << 15,
+	stash = 1u << 16,          // `stash@{0}` (#407)
 };
 using sources = std::uint32_t;
-inline constexpr sources kAllSources = (1u << 16) - 1;
+inline constexpr sources kAllSources = (1u << 17) - 1;
 
 // The name a source is spelled by (`"file"`, `"remote_branch"`), and back;
 // 0 for a name that is none.

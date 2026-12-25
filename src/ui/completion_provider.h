@@ -53,6 +53,7 @@ namespace lesh::ui {
 
 class fish_completions;
 class git_completion;
+class git_refs;
 class provider_sink;
 
 using source_patience = leshper::want_completion::patience;
@@ -103,6 +104,13 @@ struct provider_request {
 	source_patience waits = source_patience::none;
 	// What may not answer (#474), or null: a file is asked only through it.
 	slow_paths* slow = nullptr;
+	// The names in repositories (#407), or null: then none are offered. The
+	// repository is the one `repository` is in, or with none given `$PWD`.
+	git_refs* refs = nullptr;
+	std::string_view repository;
+	// The branch HEAD is on goes behind the other local ones: what the command does
+	// is never wanted for it.
+	bool current_last = false;
 	[[nodiscard]] bool may_read(std::string_view path, bool named = false) const {
 		return slow == nullptr || slow->may_read(path, named);
 	}
@@ -187,9 +195,17 @@ public:
 	// The candidate `label`, a literal, stands first in the list whatever its
 	// order is (#475).
 	virtual void put_first(std::string_view label) { (void)label; }
+	// What is added from here on stands in the list as it was added, behind what
+	// was added before, and in front of the files (#407).
+	virtual void in_order() {}
+	// What was added is an answer although this provider passes the question on
+	// (#407): the scripts of `yarn`, beside whatever a spec says of its commands.
+	virtual void answers_in_part() {}
 	virtual void directories() = 0;
 	virtual void directories_in(std::string_view base) = 0;
 	virtual void commands() = 0;
+	// Only those that are files: what `sudo` can run (#407).
+	virtual void programs() { commands(); }
 
 	// Completes as if `words[from]` were the command: `sudo git ch<Tab>`
 	// asks git's provider. Files when nothing answers.
@@ -259,6 +275,8 @@ public:
 	[[nodiscard]] fish_completions* fish() noexcept { return _fish.get(); }
 	// Git's own (git_completion.h), which may want a program run.
 	[[nodiscard]] git_completion& git() noexcept { return *_git; }
+	// The names in repositories (#407). Reads nothing until it is asked.
+	[[nodiscard]] git_refs& refs() noexcept { return *_refs; }
 
 	// The editor's registry, for widget and keymap names. Borrowed.
 	void set_editor_registry(lesh_registry* registry) noexcept { _editor = registry; }
@@ -275,6 +293,11 @@ public:
 	using owe_fn = void (*)(void* userdata) noexcept;
 	void on_work(owe_fn owe, void* userdata) noexcept;
 	bool idle_step();
+	// Reads one more piece of a large repository (#407), false when none is owed.
+	// It starts no program, so it need not wait for one that runs.
+	bool read_step();
+	// `ready` is called when a source that a completion waits for has its answer.
+	void on_source_done(owe_fn ready, void* userdata) noexcept;
 
 	// Asks the tiers for `request`, in order. True when one answered, and
 	// `source` says which.
@@ -307,11 +330,20 @@ private:
 	user_slot _fallback;
 	tl::unique<fish_completions> _fish;
 	tl::unique<git_completion> _git;
+	tl::unique<git_refs> _refs;
 	owe_fn _owe = nullptr;
 	void* _owe_userdata = nullptr;
 	lesh_registry* _editor = nullptr;
 	std::size_t _lookups = 0;
 };
+
+// The directory a command would start in: `$PWD`, without a `/` at its end. False
+// when the shell has none.
+[[nodiscard]] bool start_directory(const provider_request& request, tl::small_string& into);
+// And where `-C value` takes it from `at`, by the text alone, with `~` read. False,
+// and `at` as it was, when only the shell can say.
+[[nodiscard]] bool go_to(const provider_request& request, std::string_view value,
+                         tl::small_string& at);
 
 // Where the command begins that `words` run through another (`sudo -u root git
 // ...`), as an index into them; 0 when `words[0]` is no such command or names
