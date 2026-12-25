@@ -6,6 +6,7 @@
 
 #include "runtime/bash_tables.h"
 #include "runtime/diagnostic.h"
+#include "runtime/history_expand.h"
 #include "runtime/modifiers.h"
 #include "runtime/name_filter.h"
 #include "runtime/builtins.h"
@@ -3435,6 +3436,39 @@ bool tree_walking_executor::run_named_file(std::string_view path, int& status) {
 	std::fwrite(shown.data(), 1, shown.size(), stderr);
 }
 
+tree tree_walking_executor::next_typed(std::string_view source, size_t& at, tl::string& typed) {
+	const size_t from = at;
+	typed.clear();
+	tree read = syntax::parse_next_command(_pool, source, at, &_state);
+	std::string_view line = source.substr(from, at - from);
+	while (line.starts_with('\n'))
+		line.remove_prefix(1);
+	history_answer answer = history_answer::unchanged;
+	tl::string shown;
+	history_console* const history = _state.history();
+	if (history != nullptr)
+		history->run_typed({});  // the last line runs no more
+	if (may_expand_history(line) && zsh_opt::bang_is_special())
+		answer = expand_history(_state, _runner, _pool, line, typed, shown);
+	if (answer != history_answer::unchanged)
+		line = shown.view();
+	while (line.ends_with('\n'))
+		line.remove_suffix(1);
+	if (answer == history_answer::expanded || answer == history_answer::print_only)
+		std::fprintf(stderr, "%.*s\n", static_cast<int>(line.size()), line.data());
+	if (answer == history_answer::failed)
+		_state.set_last_status(1);
+	else if (history != nullptr && line.find_first_not_of(" \t\n") != std::string_view::npos) {
+		history->run_typed(line);
+		_state.set_history_event(_state.history_event() + 1);
+	}
+	if (answer != history_answer::expanded && answer != history_answer::quiet)
+		typed.clear();
+	if (answer == history_answer::unchanged)
+		return read;
+	return syntax::parse(_pool, typed.view(), &_state);
+}
+
 int tree_walking_executor::run_input(std::string_view source, bool echo_when_verbose,
                                      script_input* input) {
 	keep_last_argument(source);
@@ -3452,6 +3486,7 @@ int tree_walking_executor::run_input(std::string_view source, bool echo_when_ver
 		if (_exit_requested)
 			at = source.size();
 	}
+	tl::string typed;  // next_typed's, which the tree views
 	while (at < source.size()) {
 		const size_t from = at;
 		// The tree dies with this command. A function it defines COPIES its body
@@ -3462,7 +3497,8 @@ int tree_walking_executor::run_input(std::string_view source, bool echo_when_ver
 		// the end of the pass; the last hold to go sweeps the bodies the command
 		// retired (#359).
 		const shell_state::alias_hold hold{_state};
-		const tree parsed = syntax::parse_next_command(_pool, source, at, &_state);
+		const tree parsed = _typed_on_pipe ? next_typed(source, at, typed)
+		                                   : syntax::parse_next_command(_pool, source, at, &_state);
 		echo_if_verbose(source.substr(from, at - from), echo_when_verbose);
 		// BEFORE the command runs, not after: the whole point is that a command
 		// reading fd 0 finds it positioned at the byte after itself (#67).
@@ -3489,6 +3525,8 @@ int tree_walking_executor::run_input(std::string_view source, bool echo_when_ver
 				_state.running_command(_exit_command);
 		}
 		_state.forget_origin(parsed);
+		if (!typed.empty()) [[unlikely]]
+			_state.forget_source(typed.view());
 		// THIS is the prompt an interrupted command returns to (#52). Clearing the
 		// unwind here and not in run_parsed is what makes the interrupt travel out of
 		// a function, an `eval` and a `.` script the same way it travels out of a
@@ -3596,6 +3634,14 @@ void tree_walking_executor::echo_if_verbose(std::string_view unit, bool enabled)
 [[gnu::cold]] static void report_zsh_syntax_error(shell_state& state, const tree& t,
                                                    syntax::node_index at) {
 	const syntax::node& n = t[at];
+	if (n.error == syntax::parse_error::function_of_alias) {
+		state.set_command_origin(t, t.token_at(n.first_token).offset);
+		const syntax::tree::text_region* const from = t.region_of(t.token_at(n.aux).offset);
+		report_zsh({}, "defining function based on alias `%.*s'",
+		           static_cast<int>(from->name.size()), from->name.data());
+		report_zsh({}, "parse error near `()'");
+		return;
+	}
 	for (uint32_t i = n.first_token; i <= n.last_token && i < t.token_count(); ++i) {
 		const syntax::token& tok = t.token_at(i);
 		const char quote = tok.error == syntax::token_error::unterminated_single_quote ? '\''
@@ -5769,7 +5815,7 @@ public:
 	[[nodiscard]] uint16_t grammar_options() const noexcept override {
 		return static_cast<uint16_t>(
 			(_own ? shell_state::grammar_of(emulation::lesh, {}) : _state.grammar_options()) &
-			~suffix_aliases);
+			~(suffix_aliases | token_aliases));
 	}
 
 private:

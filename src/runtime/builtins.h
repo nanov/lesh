@@ -1100,6 +1100,9 @@ public:
 	// `print -s`: a line for the history that nobody typed. The base keeps it
 	// for as long as the shell runs, which is a script's whole history in zsh.
 	virtual void append(std::string_view line);
+	// The line an interactive shell without the editor is about to run (#347):
+	// kept like `append`'s, and `current` until the next one is read.
+	void run_typed(std::string_view line);
 
 protected:
 	history_console() = default;

@@ -704,6 +704,9 @@ bool shell_state::lookup_suffix_alias(std::string_view word, std::string_view& t
 void shell_state::set_alias(std::string_view name, std::string_view value) {
 	note_pid_name(value);
 	note_alias_write(name);
+	if (syntax::is_reserved_word(name) ||
+	    (!name.empty() && std::string_view{";&|<>("}.find(name[0]) != std::string_view::npos))
+		_rare_grammar |= token_aliases;
 	if (alias_entry* const found = _aliases.find(name))
 		assign_alias(*found, value);
 	else
@@ -881,6 +884,22 @@ tl::vector<std::string_view> shell_state::function_names() const {
 
 bool shell_state::lookup_alias(std::string_view name, std::string_view& value) const {
 	return _options.on(zsh_opt::opt::aliases) && find_alias(name, value);
+}
+
+bool shell_state::lookup_token_alias(std::string_view name, std::string_view& value,
+                                     bool anywhere) const {
+	static constexpr auto posix = static_cast<size_t>(zsh_opt::row("posixaliases"));
+	const alias_entry* const found = _aliases.find(name);
+	if (found == nullptr || (anywhere && !found->global) || zsh_option_on(posix) || !_options.on(zsh_opt::opt::aliases))
+		return false;
+	value = found->value();
+	found->lent = true;
+	return true;
+}
+
+bool shell_state::aliases_name_functions() const noexcept {
+	static constexpr auto allowed = static_cast<size_t>(zsh_opt::row("aliasfuncdef"));
+	return zsh_option_on(allowed);
 }
 
 bool shell_state::find_alias(std::string_view name, std::string_view& value) const {

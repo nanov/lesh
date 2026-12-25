@@ -2176,6 +2176,9 @@ public:
 	// The suffix alias `word` ends in, and what the command becomes.
 	[[nodiscard]] bool suffix_alias_of(std::string_view word, std::string_view& suffix,
 	                                   std::string_view& value) const;
+	[[nodiscard]] bool lookup_token_alias(std::string_view name, std::string_view& value,
+	                                      bool anywhere) const override;
+	[[nodiscard]] bool aliases_name_functions() const noexcept override;
 	[[nodiscard]] bool lookup_suffix_alias(std::string_view word,
 	                                       std::string_view& text) const override;
 
@@ -3496,7 +3499,7 @@ private:
 	[[nodiscard]] directory_base named_base_of(std::string_view path, std::string_view home) const;
 	lesh::tl::name_table<alias_entry> _aliases;
 	bool _suffix_aliases = false;  // `alias -s` was used, ever
-	uint16_t _rare_grammar = 0;    // words_disabled and suffix_aliases, while in use
+	uint16_t _rare_grammar = 0;    // words_disabled, suffix_aliases and token_aliases
 	disabled_tables* _disabled = nullptr;  // null until `disable` is used
 	static void drop_disabled(disabled_tables* tables) noexcept;
 	// Interned origin file names (#276); an origin's `file` is an index + 1.

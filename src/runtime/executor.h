@@ -201,6 +201,9 @@ public:
 	// bash's interactive shell on input that is not a terminal: before each
 	// command `run_input` reads, $PROMPT_COMMAND runs and $PS1 goes to stderr.
 	void set_prompts_on_pipe(bool on) noexcept { _prompts_on_pipe = on; }
+	// zsh's interactive shell on such input (#347): each line `run_input` reads
+	// goes into the history, its `!` expanded first.
+	void set_typed_on_pipe(bool on) noexcept { _typed_on_pipe = on; }
 	// $PROMPT_COMMAND on its own: the terminal session's, before each prompt.
 	void run_prompt_command();
 
@@ -1913,6 +1916,8 @@ private:
 	// and running it there - kLayerRefused, having run nothing, at the cap.
 	[[nodiscard]] bool subshell_fits_layer() const noexcept;
 	int run_subshell_as_layer(const syntax::tree& t, syntax::node_index n);
+	// The next line under set_typed_on_pipe; `typed` holds it when it changed.
+	[[gnu::cold]] syntax::tree next_typed(std::string_view source, size_t& at, tl::string& typed);
 	// Both's body, its last command claimed for a lazy fork's child (#306).
 	int run_layered_subshell_body(const syntax::tree& t, syntax::node_index n);
 
@@ -2114,6 +2119,7 @@ private:
 	// Set by main for `-c`: see set_last_in_place.
 	bool _input_is_the_shell = false;
 	bool _prompts_on_pipe = false;
+	bool _typed_on_pipe = false;
 	void prompt_on_pipe();
 	// Set by break, continue and return; consumed by the enclosing loop or
 	// function. _flow_level implements `break 2`.

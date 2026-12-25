@@ -7340,15 +7340,29 @@ struct history_console::added {
 		uint64_t when;
 	};
 	tl::vector<line> lines;
+	size_t running = SIZE_MAX;  // run_typed's
 	LESH_TL_CLASS_HEAP
 };
 history_console::~history_console() { delete _added; }
 void history_console::for_each_record_newest_first(tl::function_ref<bool(const record&)> fn) const {
 	for (size_t i = _added == nullptr ? 0 : _added->lines.size(); i-- != 0;)
-		if (!fn({_added->lines[i].text.view(), _added->lines[i].when}))
+		if (i != _added->running && !fn({_added->lines[i].text.view(), _added->lines[i].when}))
 			return;
 }
-std::string_view history_console::current() const { return {}; }
+std::string_view history_console::current() const {
+	return _added == nullptr || _added->running >= _added->lines.size()
+	           ? std::string_view{}
+	           : _added->lines[_added->running].text.view();
+}
+void history_console::run_typed(std::string_view line) {
+	if (_added == nullptr)
+		_added = new added;
+	_added->running = SIZE_MAX;
+	if (line.empty())
+		return;
+	_added->running = _added->lines.size();
+	history_console::append(line);
+}
 void history_console::append(std::string_view line) {
 	if (_added == nullptr)
 		_added = new added;

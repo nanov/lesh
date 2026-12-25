@@ -86,7 +86,18 @@ public:
 		words_disabled = 1u << 11,
 		// `alias -s` was used: lookup_suffix_alias may have an answer.
 		suffix_aliases = 1u << 12,
+		// An alias was named like a reserved word or an operator, `{` or `&&`:
+		// lookup_token_alias may have an answer.
+		token_aliases = 1u << 13,
 	};
+	// zsh's alias of a reserved word or an operator, not under posixaliases.
+	// `anywhere`: only a global one will do.
+	[[nodiscard]] virtual bool lookup_token_alias(std::string_view, std::string_view&,
+	                                              bool /*anywhere*/) const {
+		return false;
+	}
+	// zsh's aliasfuncdef: `f() { }` may define what the alias f stands for.
+	[[nodiscard]] virtual bool aliases_name_functions() const noexcept { return true; }
 	[[nodiscard]] virtual bool reserved_word_disabled(std::string_view) const noexcept {
 		return false;
 	}

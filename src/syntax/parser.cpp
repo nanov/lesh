@@ -2112,9 +2112,33 @@ private:
 		}
 	}
 
+	// zsh refuses `f() { }` whose `f` came from an alias and whose `()` did not,
+	// unless aliasfuncdef is set. The parser stands on the `(`; no_node when the
+	// definition is one.
+	[[gnu::noinline]] node_index function_of_alias(uint32_t first) noexcept {
+		if (!_zsh_grammar || _aliases == nullptr || _aliases->aliases_name_functions())
+			return no_node;
+		const tree::text_region* const here = _tree.region_of(peek().offset);
+		for (uint32_t i = first; i < _index; ++i) {
+			const tree::text_region* const from = _tree.region_of(_tree.token_at(i).offset);
+			if (from != nullptr && from != here) {
+				node n;
+				n.kind = node_kind::error;
+				n.error = parse_error::function_of_alias;
+				n.aux = i;
+				n.first_token = n.last_token = _index;
+				return _tree.add_node(n);
+			}
+		}
+		return no_node;
+	}
+
 	node_index parse_function_definition() noexcept {
 		const uint32_t first = _index;
 		const uint32_t name_token = advance();  // the name
+		if (_tree.region_count() != 0) [[unlikely]]
+			if (const node_index refused = function_of_alias(name_token); refused != no_node)
+				return refused;
 		advance();  // (
 		advance();  // )
 		// `fname '(' ')' linebreak function_body`: newlines may stand here and
@@ -2318,6 +2342,11 @@ private:
 		if (after[0].kind != token_kind::rparen)
 			return no_node;
 		const uint32_t name_token = _tree[_scratch[mark]].first_token;
+		if (_tree.region_count() != 0) [[unlikely]]
+			if (const node_index refused = function_of_alias(name_token); refused != no_node) {
+				_scratch.truncate(mark);
+				return refused;
+			}
 		_scratch.truncate(mark);
 		advance();  // (
 		advance();  // )
@@ -2700,17 +2729,31 @@ private:
 		if ((_rare & rare_global_aliases) != 0)
 			substitute_global();
 	}
-	void substitute_global() noexcept {
-		if (_aliases == nullptr || peek().kind != token_kind::word || peek().is_error() ||
-		    (peek().flags & syntax::flag_literal) == 0 ||
-		    _alias_stack.size() >= static_cast<size_t>(kMaxAliasDepth))
-			return;
+	// An alias of a reserved word, or with `anywhere` a global one of an
+	// operator. A `{` is read out of `{word` first, as the shell reads it.
+	[[gnu::noinline, gnu::cold]] bool substitute_token(bool anywhere) noexcept {
+		if (_aliases == nullptr || peek().is_error() || peek().kind == token_kind::newline ||
+		    peek().kind == token_kind::end)
+			return false;
+		const bool word = peek().kind == token_kind::word;
 		std::string_view value;
-		if (!_aliases->lookup_global_alias(text_of_token(_index), value))
-			return;
+		if (anywhere == word)
+			return false;
+		if (word && _brace_words && (peek().flags & flag_brace) != 0 && peek().length > 1 &&
+		    _aliases->lookup_token_alias("{", value, false))
+			split_opening_brace();
+		if ((word && (_plain_word_position || peek_reserved() == reserved::none)) ||
+		    !_aliases->lookup_token_alias(text_of_token(_index), value, anywhere))
+			return false;
+		return push_alias(value);
+	}
+	// The alias's text in place of the token, unless it is being read already.
+	bool push_alias(std::string_view value) noexcept {
+		if (_alias_stack.size() >= static_cast<size_t>(kMaxAliasDepth))
+			return false;
 		for (const auto& frame : _alias_stack)
 			if (frame.text == value)
-				return;
+				return false;
 		const uint32_t invoked_at = peek().offset;
 		const std::string_view spelled = text_of_token(_index);
 		const bool trailing_blank =
@@ -2719,6 +2762,21 @@ private:
 			{word_lexer(value), value, _tree.add_text_region(value, spelled, invoked_at), trailing_blank});
 		_alias_depth = _alias_stack.size();
 		fill();
+		return true;
+	}
+	void substitute_global() noexcept {
+		if ((_rare & rare_token_aliases) != 0 && peek().kind != token_kind::word) [[unlikely]] {
+			(void)substitute_token(/*anywhere=*/true);
+			return;
+		}
+		if (_aliases == nullptr || peek().kind != token_kind::word || peek().is_error() ||
+		    (peek().flags & syntax::flag_literal) == 0 ||
+		    _alias_stack.size() >= static_cast<size_t>(kMaxAliasDepth))
+			return;
+		std::string_view value;
+		if (!_aliases->lookup_global_alias(text_of_token(_index), value))
+			return;
+		(void)push_alias(value);
 	}
 
 	[[nodiscard]] const token& peek() const noexcept { return _tree.token_at(_index); }
@@ -3226,6 +3284,10 @@ private:
 				return;
 			// A reserved word blocks substitution only where the grammar could accept
 			// one. See _plain_word_position: `in` after `for` is a NAME, not a keyword.
+			if ((_rare & rare_token_aliases) != 0) [[unlikely]] {
+				if (substitute_token(/*anywhere=*/false))
+					continue;
+			}
 			if (!_plain_word_position && peek_reserved() != reserved::none)
 				return;
 			// A quoted word is never an alias: `\ls` and `'ls'` are how you bypass
@@ -3620,7 +3682,8 @@ private:
 	// _words, the other two's _aliases.
 	static constexpr uint8_t rare_words_disabled = 1u << 0;  // zsh's `disable -r`
 	static constexpr uint8_t rare_suffix_aliases = alias_source::suffix_aliases / alias_source::words_disabled;
-	static constexpr uint8_t rare_global_aliases = 1u << 2;
+	static constexpr uint8_t rare_token_aliases = alias_source::token_aliases / alias_source::words_disabled;
+	static constexpr uint8_t rare_global_aliases = 1u << 3;
 	uint8_t _rare = 0;
 	// A sole `}` ends the simple command it stands in (#347). See
 	// alias_source::close_brace_ends_command.
