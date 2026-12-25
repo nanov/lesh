@@ -2183,6 +2183,15 @@ public:
 	// redefine the function, and an insertion rehashes. The copy is also what keeps
 	// the body alive if the call replaces or unsets it.
 	[[nodiscard]] const function_definition* lookup_function(std::string_view name) const;
+	// The function a command the search does not find runs: zsh's
+	// command_not_found_handler, or bash's command_not_found_handle.
+	[[nodiscard]] const char* not_found_function() const noexcept {
+		return _emulation.shell == emulation::bash ? "command_not_found_handle"
+		                                           : "command_not_found_handler";
+	}
+	[[nodiscard]] const function_definition* not_found_handler() const {
+		return lookup_function(not_found_function());
+	}
 	[[nodiscard]] bool has_function(std::string_view name) const {
 		return lookup_function(name) != nullptr;
 	}

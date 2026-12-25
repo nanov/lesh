@@ -645,9 +645,14 @@ private:
 	[[nodiscard]] static uint32_t last_function_name(const syntax::tree& t, uint32_t first) noexcept;
 	// Returns false when the name is not a function, so the caller execs instead.
 	// `known` is the caller's lookup of argv[0] when nothing has run since that
-	// could have changed the table (#326); nullptr looks it up here.
+	// could have changed the table (#326); nullptr looks it up here. `zero_name`
+	// is functionargzero's `$0` where that is not the function's name.
 	bool try_run_function(const syntax::tree& t, tl::arena_array<char*>& argv, int& status,
-	                      const shell_state::function_definition* known = nullptr);
+	                      const shell_state::function_definition* known = nullptr,
+	                      const char* zero_name = nullptr);
+	bool export_prefix(const tl::arena_array<std::string_view>& expanded);
+	int call_not_found_handler(const shell_state::function_definition& handler,
+	                           const tl::arena_array<char*>& argv);
 	void enter_flagged_function(const shell_state::function_definition& target, const char* name,
 	                            uint32_t& caller_sticky, bool& sticky, int& caller_trace);
 	[[nodiscard]] uint32_t traced_fixed_line(const shell_state::function_definition& target) const;
@@ -1400,12 +1405,14 @@ private:
 		const tl::arena_array<std::string_view>* assignments, const syntax::tree* t,
 		syntax::node_index command, bool standard_path);
 
+	// `found` says the search has the command's file, or it is a pathname.
+	//
 	// Whether a command may take the spawn lane: `posix_spawn` with the
 	// redirections applied in this process gives the process the fork lane's
 	// child would have given at exec, bit for bit. See the definition for the
 	// cases that answer no, each of them a thing a forked child does that the
 	// spawn attributes cannot, or a thing this process must not do itself.
-	[[nodiscard]] bool spawn_lane_fits(const spawn_context& ctx, const syntax::tree& t,
+	[[nodiscard]] bool spawn_lane_fits(bool found, const spawn_context& ctx, const syntax::tree& t,
 	                                   syntax::node_index command) const;
 	// The half of `spawn_lane_fits` about the command's own redirections: each
 	// one is a thing this process may do around a spawn and put back after.
