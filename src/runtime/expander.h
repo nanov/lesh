@@ -2,6 +2,7 @@
 
 #include "runtime/zsh_tables.h"
 #include "runtime/arithmetic.h"
+#include "leshtl/function_ref.h"
 #include "leshtl/heap.h"
 #include "runtime/pattern.h"
 #include "runtime/zpattern.h"
@@ -749,6 +750,15 @@ private:
 	[[nodiscard]] std::string_view append_value_tilde(std::string_view value,
 	                                                  expand_context ctx) noexcept;
 	void push_byte(char c) noexcept;
+	// The lexer of a word's text, with this preset's rule for a brace in
+	// `${...}` - the one the parser read the word by.
+	[[nodiscard]] syntax::lexer word_lexer(std::string_view text) const noexcept {
+		syntax::lexer lx{text};
+		if (!_options.on(zsh_opt::opt::zsharithmetic)) [[unlikely]]
+			lx.nest_braces(false);  // the sh and bash presets
+		return lx;
+	}
+	[[nodiscard]] syntax::ansi_c_step decode_escape(std::string_view body, size_t at) const noexcept;
 	// The same context, marked as the interior of a `${...}`.
 	[[nodiscard]] static expand_context brace_ctx(expand_context ctx) noexcept;
 	// A segment body with its line continuations removed. See the definition.
@@ -1057,6 +1067,19 @@ private:
 	                                          uint32_t depth) noexcept;
 	// Words brace expansion has made for the current word; capped (#283).
 	size_t _brace_words = 0;
+	// The word of `${x:-{a,b}}` in zsh: braces in it make words of their own.
+	// True when it had some and has been expanded.
+	[[gnu::cold]] bool operand_brace_words(std::string_view word, expand_context ctx,
+	                                       tl::arena_array<std::string_view>& texts) noexcept;
+	[[gnu::cold]] std::string_view value_with_braces(std::string_view word, expand_context ctx) noexcept;
+	[[gnu::cold]] bool expand_operand_braces(std::string_view word, expand_context ctx,
+	                                         tl::arena_array<std::string_view>& out,
+	                                         expansion_status& status) noexcept;
+	// Two high bits of _brace_words, which cost an expander no member of their
+	// own: set while it runs, expand_braces then collects the words as text;
+	// and its answer to a word without a group.
+	static constexpr size_t kOperandBraces = size_t{1} << 63;
+	static constexpr size_t kNoBraceGroup = size_t{1} << 62;
 	// Where the value of a word like `if=~/x` starts, for expand_one; see
 	// tilde_in_arguments.
 	uint32_t _value_at = 0;
@@ -1545,5 +1568,8 @@ private:
 	};
 	substitution_memory* _subst = nullptr;
 };
+
+// `text`'s words as `(z)` splits it, for $historywords.
+void each_line_word(std::string_view text, tl::function_ref<void(std::string_view)> fn);
 
 } // namespace lesh::runtime

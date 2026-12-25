@@ -258,7 +258,7 @@ struct builtin_descriptor {
 // `getopts` is regular and not special: POSIX 2.14 lists it nowhere in the
 // special set, so its failure must not exit a non-interactive shell - `getopts`
 // with too few operands has to report and carry on, the way dash does.
-inline constexpr std::array<builtin_descriptor, 100> kBuiltinTable = {{
+inline constexpr std::array<builtin_descriptor, 107> kBuiltinTable = {{
 	// POSIX XCU 2.14, the special builtins. The list is closed and the membership
 	// matters: a failure in one of these exits a non-interactive shell, and
 	// assignments preceding one persist.
@@ -461,6 +461,18 @@ inline constexpr std::array<builtin_descriptor, 100> kBuiltinTable = {{
 	// an error, as zsh reports it.
 	{"unfunction", builtin_kind::regular, builtin_home::table, builtin_report::name,
 	 "unfunction name..."},
+	// zsh's (#347): `fc -e -`, the limits by name, and other names for `cd` and
+	// `exit`.
+	{"r", builtin_kind::regular, builtin_home::executor, builtin_report::name,
+	 "r [old=new ...] [command]"},
+	{"limit", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "limit [-hs] [resource [limit]] ..."},
+	{"unlimit", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "unlimit [-hs] [resource ...]"},
+	{"ttyctl", builtin_kind::regular, builtin_home::table, builtin_report::name, "ttyctl [-fu]"},
+	{"bye", builtin_kind::regular, builtin_home::table, builtin_report::name, "bye [n]"},
+	{"logout", builtin_kind::regular, builtin_home::table, builtin_report::name, "logout [n]"},
+	{"chdir", builtin_kind::regular, builtin_home::table, builtin_report::name},
 	// zsh's `unhash` (#444): out of the command hash, the named directories, the
 	// functions or the aliases.
 	{"unhash", builtin_kind::regular, builtin_home::table, builtin_report::name,
@@ -513,6 +525,9 @@ inline constexpr std::array<builtin_descriptor, 100> kBuiltinTable = {{
 	// zsh's, and bash's with its own letters (-a -n -p -s).
 	{"enable", builtin_kind::regular, builtin_home::table, builtin_report::name,
 	 "enable [-afnmprs] [name...]"},
+	{"history", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "history [-nrdDfEi] [-t format] [-m pattern] [first [last]]; in bash "
+	 "[-c] [-d offset] [n] | -anrw [filename] | -ps arg [arg...]"},
 	// Only bash's (#469).
 	{"shopt", builtin_kind::regular, builtin_home::table, builtin_report::name,
 	 "shopt [-pqsu] [-o] [optname...]"},
@@ -532,14 +547,13 @@ inline constexpr std::array<builtin_descriptor, 100> kBuiltinTable = {{
 	 "[-F function] [-C command] [-X filterpat] [-P prefix] [-S suffix] [word]"},
 	{"compopt", builtin_kind::regular, builtin_home::table, builtin_report::name,
 	 "compopt [-o|+o option] [-DEI] [name ...]"},
-	{"history", builtin_kind::regular, builtin_home::table, builtin_report::name,
-	 "history [-c] [-d offset] [n] | -anrw [filename] | -ps arg [arg...]"},
 }};
-// The rows only some presets have: zsh's alone, then `enable`, zsh's and
-// bash's, then bash's alone.
-inline constexpr size_t kZshBuiltins = 23;
+// The rows only some presets have: zsh's alone, then `enable` and `history`,
+// zsh's and bash's, then bash's alone.
+inline constexpr size_t kZshBuiltins = 30;
 inline constexpr size_t kModuleBuiltins = 17;  // the last of them
-inline constexpr size_t kBashBuiltins = 9;
+inline constexpr size_t kSharedBuiltins = 2;
+inline constexpr size_t kBashBuiltins = 8;
 // The table without bash's own rows: what `help`, the completer and a shell in
 // any other preset see.
 inline constexpr std::span<const builtin_descriptor, kBuiltinTable.size() - kBashBuiltins>
@@ -903,6 +917,11 @@ public:
 	// `not_editing` outside a bound function.
 	virtual outcome queue_action(std::string_view action) = 0;
 
+	// zsh's buffer stack, for `print -z` and `read -z` (#347): the newest line
+	// on it is what the next prompt starts with. False when there is none.
+	virtual void push_line(std::string_view text) = 0;
+	virtual bool pop_line(tl::string& out) = 0;
+
 	// `zle -F fd handler` (#486): while the line is edited and `fd` has
 	// something to read, `function` runs with the descriptor as its argument.
 	struct descriptor_watch {
@@ -991,6 +1010,7 @@ public:
 
 	void take();
 	void show();
+	void count_pending();
 	[[nodiscard]] const editor_console::widget_call& call() const noexcept { return _call; }
 
 private:
@@ -1049,8 +1069,27 @@ public:
 	// what ran rather than the `fc` that ran it. The base records nothing.
 	virtual void replace_current(std::string_view command);
 
+	// The same events with what is known of each, for zsh's `fc -l` with times
+	// and `$history` (#347): seconds since 1970, and -1 for an unknown length.
+	struct record {
+		std::string_view text;
+		std::uint64_t when = 0;
+		std::int64_t duration_ms = -1;
+	};
+	virtual void for_each_record_newest_first(
+		lesh::tl::function_ref<bool(const record&)> fn) const;
+	// The line running now, which `$history[$HISTCMD]` is; empty for none.
+	[[nodiscard]] virtual std::string_view current() const;
+	// `print -s`: a line for the history that nobody typed. The base keeps it
+	// for as long as the shell runs, which is a script's whole history in zsh.
+	virtual void append(std::string_view line);
+
 protected:
 	history_console() = default;
+
+private:
+	struct added;
+	added* _added = nullptr;  // append's lines, made at the first
 };
 
 // ---------------------------------------------------------------------------
@@ -1114,6 +1153,7 @@ builtin_result builtin_complete(shell_state& state, char** argv);
 builtin_result builtin_compgen(shell_state& state, char** argv);
 builtin_result builtin_compopt(shell_state& state, char** argv);
 builtin_result builtin_history(shell_state& state, char** argv);  // builtin_history.cpp
+builtin_result builtin_limit(shell_state& state, char** argv);    // builtin_limit.cpp
 // Whether the option `word` names is on, as `[[ -o word ]]` asks (#320).
 enum class option_query { off, on, unknown };
 [[nodiscard]] option_query query_option(const shell_state& state, std::string_view word);
@@ -1170,6 +1210,10 @@ builtin_result builtin_unsetopt(shell_state& state, char** argv);
 // text)` is the executor's `eval`, and its status is `fc`'s.
 using source_runner = int (*)(void* self, std::string_view source);
 [[nodiscard]] int run_fc(shell_state& state, char** argv, source_runner run, void* self);
+// zsh's, and its `r` and `history` (builtin_fc.cpp); argv[0] says which.
+[[nodiscard]] int run_zsh_fc(shell_state& state, char** argv, source_runner run, void* self);
+// zsh's $HISTCMD: the number `fc` will give the line running now.
+[[nodiscard]] uint64_t zsh_history_number(const shell_state& state);
 
 // `emulate` (#286), defined in builtin_typeset.cpp. `run(self, text)` is the
 // executor's `eval`, which `-c` runs its argument with.
@@ -1246,6 +1290,9 @@ struct whence_options {
 	bool bodies = false;     // -f
 	bool path_only = false;  // -p
 	bool all = false;        // -a
+	// -m's: the one table to look in, a, r, f, b as `disable` has them or p, the
+	// path; '\0' looks in each until it finds one.
+	char only = '\0';
 	uint32_t indent_spaces = 0;
 	std::string_view path{};  // searched instead of $PATH, `command -p`'s
 };

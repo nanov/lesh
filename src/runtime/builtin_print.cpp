@@ -69,6 +69,7 @@
 //     sets its high bit, control masks it to 0x9f - `\C-?` is DEL. `\u` and `\U`
 //     clear a pending modifier; an argument that ends first drops it.
 
+#include "runtime/nul_values.h"
 #include "runtime/builtins.h"
 
 #include "runtime/diagnostic.h"
@@ -98,7 +99,7 @@ namespace {
 constexpr int kUsage = 2;
 
 // zsh's options this builtin knows and refuses.
-constexpr std::string_view kNotSupported = "zsSb";
+constexpr std::string_view kNotSupported = "b";
 
 struct print_opts {
 	bool raw = false;          // -r: no escapes
@@ -120,6 +121,8 @@ struct print_opts {
 	bool all_tabs = false;                // -X
 	const char* format = nullptr;         // -f FMT
 	const char* var = nullptr;            // -v NAME
+	bool to_history = false;              // -s, -S
+	bool to_prompt = false;               // -z
 	int fd = 1;                           // -u N (#368), -p
 
 	// Whatever needs the arguments built before anything is written.
@@ -351,6 +354,23 @@ bool put_decoded(output_sink& sink, const char* text, escape_set set) {
 	}
 }
 
+bool put_decoded_word(const shell_state& state, output_sink& sink, const char* word,
+                      escape_set set) {
+	if (!state.has_nul_words()) [[likely]]
+		return put_decoded(sink, word, set);
+	const std::string_view text = state.argument(word);
+	// Each piece ends in a NUL, the word's own or one in the value (#471).
+	for (;;) {
+		if (!put_decoded(sink, word, set))
+			return false;
+		word += std::strlen(word);
+		if (word == text.data() + text.size()) [[likely]]
+			return true;
+		sink.put('\0');
+		++word;
+	}
+}
+
 namespace {
 
 // -c and -C: the words in `columns` columns of the widest word's width plus
@@ -421,13 +441,13 @@ int print_slow(shell_state& state, const print_opts& o, char** args, output_sink
 		prompt_attributes attributes = o.prompt ? state.shown_attributes() : prompt_attributes{};
 		const std::string_view home = o.directories ? state.home_directory() : std::string_view{};
 		for (char** a = args; *a != nullptr && !truncated; ++a) {
-			if (pattern != nullptr && !pattern_match(std::string_view{pattern}, std::string_view{*a}))
+			if (pattern != nullptr && !state.name_matches(pattern, state.argument(*a)))
 				continue;
-			std::string_view word{*a};
+			std::string_view word = state.argument(*a);
 			if (o.format == nullptr && o.decodes()) {
 				decoded.clear();
 				output_sink into{&decoded};
-				truncated = !put_decoded(into, *a, escape_set::print);
+				truncated = !put_decoded_word(state, into, *a, escape_set::print);
 				word = decoded.view();
 			}
 			if (o.prompt) {
@@ -470,7 +490,8 @@ int print_slow(shell_state& state, const print_opts& o, char** args, output_sink
 		}
 		const char* const keys = folded.empty() ? text.data() : folded.data();
 		std::sort(order.begin(), order.end(), [&](size_t x, size_t y) {
-			const int c = locale != nullptr ? ::strcoll_l(keys + starts[x], keys + starts[y], locale)
+			const int c = locale != nullptr ? collate_values({keys + starts[x], words[x].size()},
+			                                                 {keys + starts[y], words[y].size()}, locale)
 			                                : compare_bytes(words[x], words[y], o.fold);
 			if (c == 0)
 				return x < y;
@@ -583,8 +604,8 @@ builtin_result zsh_echo(shell_state& state, char** argv, bool bsd) {
 		if (a != operand)
 			out.put(' ');
 		if (!decode)
-			out.put(*a);
-		else if (!put_decoded(out, *a, state.current_emulation().shell == emulation::bash
+			out.put(state.argument(*a));
+		else if (!put_decoded_word(state, out, *a, state.current_emulation().shell == emulation::bash
 		                                   ? escape_set::bash_echo
 		                                   : escape_set::echo))
 			return {0};   // `\c`: nothing more, not even the newline
@@ -592,6 +613,23 @@ builtin_result zsh_echo(shell_state& state, char** argv, bool bsd) {
 	if (newline)
 		out.put('\n');
 	return {0};
+}
+
+void shell_state::push_buffer(std::string_view text) {
+	if (_editor_console != nullptr)
+		_editor_console->push_line(text);
+	else
+		_set_aside.emplace_back(text);
+}
+
+bool shell_state::pop_buffer(tl::string& out) {
+	if (_editor_console != nullptr)
+		return _editor_console->pop_line(out);
+	if (_set_aside.empty())
+		return false;
+	out = std::move(_set_aside.back());
+	_set_aside.pop_back();
+	return true;
 }
 
 builtin_result builtin_print(shell_state& state, char** argv) {
@@ -638,6 +676,9 @@ builtin_result builtin_print(shell_state& state, char** argv) {
 					break;
 				case 'i': o.fold = true; break;
 				case 'm': o.match = true; break;
+				case 's':
+				case 'S': o.to_history = true; break;
+				case 'z': o.to_prompt = true; break;
 				case 'D': o.directories = true; break;
 				case 'c': o.columns = true; break;
 				case 'a': o.across = true; break;
@@ -695,7 +736,7 @@ builtin_result builtin_print(shell_state& state, char** argv) {
 
 	// Another descriptor's text, or a variable's, is built whole first.
 	tl::string other;
-	output_sink out{o.var != nullptr || o.fd != 1 ? &other : state.captured_output()};
+	output_sink out{o.var != nullptr || o.fd != 1 || o.to_history || o.to_prompt ? &other : state.captured_output()};
 	int status = 0;
 	if (o.slow()) {
 		tl::vector<size_t> pass_ends;
@@ -726,9 +767,9 @@ builtin_result builtin_print(shell_state& state, char** argv) {
 				output_sink into{&decoded};
 				bool more = true;
 				if (!decode)
-					into.put(*a);
+					into.put(state.argument(*a));
 				else
-					more = put_decoded(into, *a, escape_set::print);
+					more = put_decoded_word(state, into, *a, escape_set::print);
 				expanded.clear();
 				expand_prompt(state, decoded.view(), prompt_expansion::full, expanded, &attributes);
 				state.leave_attributes(attributes);
@@ -738,14 +779,25 @@ builtin_result builtin_print(shell_state& state, char** argv) {
 					break;
 				}
 			} else if (!decode) {
-				out.put(*a);
-			} else if (!put_decoded(out, *a, escape_set::print)) {
+				out.put(state.argument(*a));
+			} else if (!put_decoded_word(state, out, *a, escape_set::print)) {
 				terminate = false;   // `\c`: nothing more, not even the terminator
 				break;
 			}
 		}
 		if (terminate)
 			out.put(o.nul ? '\0' : '\n');
+	}
+	if (o.to_prompt) {
+		state.push_buffer(other.view().substr(0, other.size() - (other.view().ends_with('\n') ? 1 : 0)));
+		return {status};
+	}
+	if (o.to_history) {
+		// A subshell's history goes with it.
+		if (history_console* const console = state.history(); console != nullptr && !state.in_subshell() &&
+		                                                     state.layer_depth() == 0)
+			console->append(other.view().substr(0, other.size() - (other.view().ends_with('\n') ? 1 : 0)));
+		return {status};
 	}
 	if (o.fd != 1) {
 		std::fflush(stdout);

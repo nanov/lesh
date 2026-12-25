@@ -793,20 +793,34 @@ TEST(Lexer, DollarDoubleParenIsArithmeticOnlyWhenItClosesWithTwoParens) {
 	EXPECT_EQ(quoted[0].kind, token_kind::seg_command_sub);
 }
 
-TEST(Lexer, ABraceInsideAParameterExpansionDoesNotNest) {
-	// B-15. dash and bash close `${...}` at the first unquoted `}`: `${x#{}`
-	// trims a `{`, and `${x:-{a}b}` is `${x:-{a}` followed by `b}`. Counting the
-	// brace as nesting reported the first as unterminated.
-	EXPECT_EQ(lex_all("echo ${x#{}")[1].text, "${x#{}");
-	const auto segments = segments_of("${x:-{a}b}");
-	ASSERT_EQ(segments.size(), 2u);
-	EXPECT_EQ(segments[0].kind, token_kind::seg_parameter);
-	EXPECT_EQ(segments[0].text, "${x:-{a}");
-	EXPECT_EQ(segments[1].text, "b}");
-	// Inside `$(...)` the scan agrees.
-	EXPECT_EQ(lex_all("echo $(echo ${x#{}) z")[1].text, "$(echo ${x#{})");
-	// A nested EXPANSION still nests.
-	EXPECT_EQ(segments_of("${x:-${y}}")[0].text, "${x:-${y}}");
+TEST(Lexer, ABraceInsideAParameterExpansionNestsOnlyInZsh) {
+	// The length of the first token under each rule.
+	const auto first = [](std::string_view text, lex_mode mode, bool nests) {
+		lexer lx{text};
+		lx.nest_braces(nests);
+		const token t = lx.next(mode);
+		EXPECT_EQ(t.error, token_error::none) << text;
+		return text.substr(t.offset, t.length);
+	};
+	for (const lex_mode mode : {lex_mode::command, lex_mode::word_interior}) {
+		// B-15. dash and bash close `${...}` at the first unquoted `}`.
+		EXPECT_EQ(first("${x#{} y", mode, false), "${x#{}");
+		EXPECT_EQ(first("$(echo ${x#{}) z", mode, false), "$(echo ${x#{})");
+		// zsh, and the lexer until told: up to the brace's own `}`.
+		EXPECT_EQ(first("${x:-{a}b} y", mode, true), "${x:-{a}b}");
+		EXPECT_EQ(first("$(echo ${x:-{)}}) z", mode, true), "$(echo ${x:-{)}})");
+		// A nested expansion nests under both, a quoted brace under neither.
+		for (const bool nests : {false, true}) {
+			EXPECT_EQ(first("${x:-${y}} z", mode, nests), "${x:-${y}}");
+			EXPECT_EQ(first("${x:-\\{'{'\"{\"} z", mode, nests), "${x:-\\{'{'\"{\"}");
+		}
+	}
+	// zsh nests none inside double quotes.
+	for (const bool nests : {false, true}) {
+		EXPECT_EQ(first("${x:-{a}b}", lex_mode::word_interior, false), "${x:-{a}");
+		EXPECT_EQ(first("${x:-{a}b}", lex_mode::double_quote_interior, nests), "${x:-{a}");
+		EXPECT_EQ(first("\"${x:-{\"}\"}\" z", lex_mode::command, nests), "\"${x:-{\"}\"}\"");
+	}
 }
 
 TEST(Lexer, NestingPastTheScanLimitSaysSoRatherThanUnterminated) {

@@ -163,6 +163,7 @@ public:
 	[[nodiscard]] bool stacked_directory(char sign, std::string_view digits,
 	                                     std::string_view& out) const;
 	[[nodiscard]] std::string_view ifs() const override;
+	[[nodiscard]] std::string_view ifs_default() const noexcept;
 	[[nodiscard]] int last_status_value() const override { return _last_status; }
 	[[nodiscard]] int process_id_value() const override { return _pid; }
 	[[nodiscard]] size_t positional_count() const override { return _positional.size(); }
@@ -533,7 +534,10 @@ public:
 	// `$nameddirs`. One key is looked up, never found in a listing of all.
 	enum class zsh_hash : uint8_t {
 		functions, options, commands, aliases, galiases, saliases, builtins, parameters, nameddirs, modules,
-		jobstates, jobtexts, jobdirs, widgets, termcap,
+		jobstates, jobtexts, jobdirs, history, function_files,
+		// what `disable` put away
+		dis_functions, dis_function_files, dis_aliases, dis_galiases, dis_saliases, dis_builtins,
+		widgets, termcap,
 		// from here on, only with their module loaded
 		sysparams, terminfo, langinfo, none
 	};
@@ -994,6 +998,24 @@ public:
 		return _declaration_operands;
 	}
 
+	// A VALUE MAY HOLD A NUL, as in zsh (#471), and an argv is C strings. So the
+	// words of the running command that hold one are noted here with their
+	// length: build_argv notes them, `operand_scope` drops them, and a builtin
+	// whose operand is text reads it through argument(). An external command
+	// gets the word up to the NUL, as it does from zsh.
+	[[nodiscard]] std::string_view argument(const char* word) const noexcept {
+		if (_nul_words.empty()) [[likely]]
+			return std::string_view{word};
+		return nul_argument(word);
+	}
+	[[nodiscard]] bool has_nul_words() const noexcept { return !_nul_words.empty(); }
+	[[nodiscard]] std::string_view nul_argument(const char* word) const noexcept;
+	void note_nul_word(std::string_view word);
+	// A command is over: its operands and its words with a NUL go. While such a
+	// word waits, declaration_operands() holds one entry with no text, so the
+	// one test of it is all a command pays for both.
+	[[gnu::cold]] void drop_operands(std::span<char* const> argv) noexcept;
+
 	// --- the working directory, logical and physical --------------------------
 	//
 	// THE SHELL REMEMBERS WHERE IT WENT (#334), as zsh, bash and dash do: the name
@@ -1204,6 +1226,8 @@ public:
 	[[nodiscard]] bool assign_positional(std::string_view name, std::string_view value, bool append);
 	void set_positional(char* const* argv) {
 		note_positional_write();
+		if (!_nul_words.empty()) [[unlikely]]
+			return set_nul_positional(argv);
 		_positional.replace(argv_count(argv),
 		                    [argv](size_t i) { return std::string_view{argv[i]}; });
 	}
@@ -1215,6 +1239,9 @@ public:
 		_positional.push(argv_count(argv),
 		                 [argv](size_t i) { return std::string_view{argv[i]}; });
 	}
+	// set_positional where a word holds a NUL (#471). A call pushes its frame as
+	// ever and its executor calls this when it has noted one.
+	[[gnu::cold, gnu::noinline]] void set_nul_positional(char* const* argv);
 	// A dot script's arguments. Its own form, so the argv one keeps a single
 	// caller, the function call, and stays inlined there.
 	void push_positional(std::span<const std::string_view> args) {
@@ -1362,7 +1389,10 @@ public:
 	// None in the sh and bash presets, nor while a variable has the name. Asked
 	// after a name was not found, or was found to need more than a store.
 	enum class zsh_array : uint8_t {
-		argv, dirstack, funcstack, functrace, funcfiletrace, funcsourcetrace, eval_context, epochtime, errnos, none
+		argv, dirstack, funcstack, functrace, funcfiletrace, funcsourcetrace, eval_context,
+		history_words, reserved_words, dis_reserved_words,
+		// from here on, only with their module loaded
+		epochtime, errnos, none
 	};
 	[[nodiscard]] zsh_array zsh_array_named(std::string_view name) const {
 		return kZshArrayNames.may_have(name) && has_no_value(name) ? find_zsh_array(name)
@@ -1777,9 +1807,12 @@ public:
 	}
 	// forcefloat and cbases as arithmetic reads them: recorded options
 	// whose bits arithmetic_variables::recorded_mode() hands the expander.
+	// posixstrings goes to the reader of `$'...'` the same way.
 	void refresh_recorded_mode() noexcept {
 		static constexpr auto kForceFloat = static_cast<size_t>(zsh_opt::row("forcefloat"));
 		static constexpr auto kCBases = static_cast<size_t>(zsh_opt::row("cbases"));
+		static constexpr auto kStrings = static_cast<size_t>(zsh_opt::row("posixstrings"));
+		_strings_end_at_nul = recorded_option_flipped(kStrings);
 		_recorded_mode = static_cast<uint8_t>(
 			(recorded_option_flipped(kForceFloat) ? arith_force_float : 0) |
 			(recorded_option_flipped(kCBases) ? arith_c_bases : 0) |
@@ -1929,6 +1962,9 @@ public:
 		word = off ? word | bit : word & ~bit;
 		_gated_builtins = (_disabled_builtins[0] | _disabled_builtins[1]) != 0 ? uint8_t{0} : first_gated_builtin();
 	}
+	// zsh's buffer stack: the prompt's, or in a script one of the shell's own.
+	void push_buffer(std::string_view text);
+	[[nodiscard]] bool pop_buffer(lesh::tl::string& out);
 	void set_login_shell(bool on) noexcept { _login_shell = on; }
 	[[nodiscard]] bool login_shell() const noexcept { return _login_shell; }
 	// The last process of a `<( )` and its like, for zsh's $sysparams.
@@ -1968,6 +2004,16 @@ public:
 		return (_options.shopts & shopt::kPlainReplacement) == 0;
 	}
 
+	// The dialect a builtin's `-m` pattern is read in: `[[ == ]]`'s (#347).
+	[[nodiscard]] uint8_t name_dialect(std::string_view pattern) const noexcept {
+		const uint8_t dialect = zsh_opt::pattern_dialect(_options.flags);
+		return pattern.find('<') != std::string_view::npos && !_options.on(zsh_opt::opt::shglob)
+		           ? static_cast<uint8_t>(dialect | pattern_numeric)
+		           : dialect;
+	}
+	[[nodiscard]] bool name_matches(std::string_view pattern, std::string_view name) const noexcept {
+		return pattern_match(pattern, name, false, name_dialect(pattern));
+	}
 	[[nodiscard]] uint16_t grammar_options() const noexcept override {
 		return grammar_of(_emulation.shell, zsh_opt::option_flags{_options.flags}) | _rare_grammar;
 	}
@@ -2092,6 +2138,11 @@ public:
 	// The table is the option's letter, 'b' for builtins.
 	bool set_disabled(char table, std::string_view name, bool off);
 	[[nodiscard]] lesh::tl::vector<lesh::tl::small_string> names_disabled(char table, bool off) const;
+	// What `disable` put away of a table, with what each stands for, for
+	// $dis_aliases and the rest: `g` is the global aliases, `F` the functions'
+	// files.
+	void each_disabled(char table,
+	                   lesh::tl::function_ref<void(std::string_view, std::string_view)> fn) const;
 	void write_disabled(output_sink& out, char table, bool off);
 	[[nodiscard]] bool reserved_word_disabled(std::string_view word) const noexcept override;
 	bool unset_suffix_alias(std::string_view suffix);
@@ -3233,6 +3284,10 @@ private:
 	[[gnu::cold]] bool set_table_key(zsh_hash which, std::string_view key, std::string_view value,
 	                                 bool append);
 	void drop_table_listings() noexcept;
+	// `functions+=(name body)`, `options=(...)`: a list written to a computed
+	// hash, whose variable the caller has made and this takes away again.
+	[[gnu::cold]] bool fill_computed_hash(std::string_view name,
+	                                      std::span<const std::string_view> pairs, bool append);
 	[[gnu::cold]] void unset_table_key(zsh_hash which, std::string_view key);
 	// `$functions`' listing: names sorted, values beside them, built on the
 	// first read after the function table changed.
@@ -3271,7 +3326,8 @@ private:
 		names.add("argv");
 		names.add("dirstack");
 		for (const std::string_view name :
-		     {"funcstack", "functrace", "funcfiletrace", "funcsourcetrace", "zsh_eval_context", "epochtime", "errnos"})
+		     {"funcstack", "functrace", "funcfiletrace", "funcsourcetrace", "zsh_eval_context", "epochtime", "errnos",
+		      "historywords", "reswords", "dis_reswords"})
 			names.add(name);
 		return names;
 	}();
@@ -3377,7 +3433,9 @@ private:
 	                                size_t still_to_come);
 
 	// _vars, the variable table, is the LAST member: see the end of the class.
+	// zsh's ends in a NUL, so `$(find . -print0)` splits (#471).
 	static constexpr std::string_view kIfsDefault = " \t\n";
+	static constexpr std::string_view kZshIfsDefault{" \t\n\0", 4};
 	// IFS's entry in _vars, or null for "not looked up yet" (#327). See ifs();
 	// erase_variable is the one way an entry leaves _vars, and it clears this.
 	mutable const variable* _ifs_entry = nullptr;
@@ -4001,6 +4059,8 @@ private:
 	mutable lesh::tl::vector<uint32_t> _argument_ends;
 	// The name `cd` moved to (#334). Here, where it moves no hot field.
 	lesh::tl::string _working_directory;
+	lesh::tl::vector<std::string_view> _nul_words;  // see argument()
+	lesh::tl::vector<lesh::tl::string> _set_aside;  // push_buffer's, in a script
 };
 
 } // namespace lesh::runtime

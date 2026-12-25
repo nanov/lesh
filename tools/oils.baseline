@@ -1230,7 +1230,7 @@ pass	bash-specific	builtin-meta-assign:268	dynamic builtin command ASSIGN, comma
 pass	zsh-specific	builtin-meta-assign:322	builtin typeset, export,readonly
 pass	zsh-specific	builtin-meta-assign:357	builtin declare,local
 pass	bash-specific	builtin-misc:4	history builtin usage
-FAIL	zsh-specific	builtin-misc:4	history builtin usage
+pass	zsh-specific	builtin-misc:4	history builtin usage
 pass	bash-specific	builtin-misc:46	Print shell strings with weird chars: set and printf %q and ${x@Q}
 pass	bash-specific	builtin-misc:93	Print shell strings with normal chars: set and printf %q and ${x@Q}
 pass	common	builtin-misc:137	time pipeline
@@ -1481,7 +1481,7 @@ pass	zsh-specific	builtin-trap:86	SIGINT and INT are aliases
 pass	common	builtin-trap:100	trap without args prints traps
 pass	bash-specific	builtin-trap:114	print trap handler with multiple lines
 pass	sh-specific	builtin-trap:114	print trap handler with multiple lines
-FAIL	zsh-specific	builtin-trap:114	print trap handler with multiple lines
+pass	zsh-specific	builtin-trap:114	print trap handler with multiple lines
 pass	bash-specific	builtin-trap:134	trap -p is like trap: it prints the handlers and full signal names
 FAIL	zsh-specific	builtin-trap:134	trap -p is like trap: it prints the handlers and full signal names
 pass	bash-specific	builtin-trap:152	Register the same handler for multiple signals
@@ -2320,30 +2320,30 @@ pass	bash-specific	nul-bytes:27	printf - literal NUL in format string
 FAIL	zsh-specific	nul-bytes:27	printf - literal NUL in format string
 pass	common	nul-bytes:62	printf - \0 escape shows NUL byte
 pass	bash-specific	nul-bytes:71	printf - NUL byte in value (OSH and zsh agree)
-FAIL	zsh-specific	nul-bytes:71	printf - NUL byte in value (OSH and zsh agree)
+pass	zsh-specific	nul-bytes:71	printf - NUL byte in value (OSH and zsh agree)
 pass	bash-specific	nul-bytes:94	NUL bytes with echo $'\0' (OSH and zsh agree)
-FAIL	zsh-specific	nul-bytes:94	NUL bytes with echo $'\0' (OSH and zsh agree)
+pass	zsh-specific	nul-bytes:94	NUL bytes with echo $'\0' (OSH and zsh agree)
 FAIL	bash-specific	nul-bytes:116	NUL bytes and IFS splitting
-FAIL	zsh-specific	nul-bytes:116	NUL bytes and IFS splitting
+pass	zsh-specific	nul-bytes:116	NUL bytes and IFS splitting
 pass	bash-specific	nul-bytes:140	NUL bytes with test -n
-FAIL	zsh-specific	nul-bytes:140	NUL bytes with test -n
+pass	zsh-specific	nul-bytes:140	NUL bytes with test -n
 pass	zsh-specific	nul-bytes:169	NUL bytes with test -f
 pass	bash-specific	nul-bytes:206	NUL bytes with ${#s} (OSH and zsh agree)
-FAIL	zsh-specific	nul-bytes:206	NUL bytes with ${#s} (OSH and zsh agree)
+pass	zsh-specific	nul-bytes:206	NUL bytes with ${#s} (OSH and zsh agree)
 FAIL	bash-specific	nul-bytes:230	Compare \x00 byte versus \x01 byte - command sub
 pass	sh-specific	nul-bytes:230	Compare \x00 byte versus \x01 byte - command sub
-FAIL	zsh-specific	nul-bytes:230	Compare \x00 byte versus \x01 byte - command sub
+pass	zsh-specific	nul-bytes:230	Compare \x00 byte versus \x01 byte - command sub
 FAIL	sh-specific	nul-bytes:268	Compare \x00 byte versus \x01 byte - read builtin
-FAIL	zsh-specific	nul-bytes:268	Compare \x00 byte versus \x01 byte - read builtin
+pass	zsh-specific	nul-bytes:268	Compare \x00 byte versus \x01 byte - read builtin
 pass	bash-specific	nul-bytes:301	Compare \x00 byte versus \x01 byte - read -n
-FAIL	zsh-specific	nul-bytes:301	Compare \x00 byte versus \x01 byte - read -n
+pass	zsh-specific	nul-bytes:301	Compare \x00 byte versus \x01 byte - read -n
 pass	bash-specific	nul-bytes:344	Compare \x00 byte versus \x01 byte - mapfile builtin
 FAIL	bash-specific	nul-bytes:371	Strip ops # ## % %% with NUL bytes
 pass	sh-specific	nul-bytes:371	Strip ops # ## % %% with NUL bytes
-FAIL	zsh-specific	nul-bytes:371	Strip ops # ## % %% with NUL bytes
+pass	zsh-specific	nul-bytes:371	Strip ops # ## % %% with NUL bytes
 FAIL	bash-specific	nul-bytes:423	Issue 2269 Reduction
 pass	sh-specific	nul-bytes:423	Issue 2269 Reduction
-FAIL	zsh-specific	nul-bytes:423	Issue 2269 Reduction
+pass	zsh-specific	nul-bytes:423	Issue 2269 Reduction
 pass	sh-specific	nul-bytes:472	Issue 2269 - Do NUL bytes match ? in ${a#?}
 pass	zsh-specific	nul-bytes:472	Issue 2269 - Do NUL bytes match ? in ${a#?}
 FAIL	sh-specific	paren-ambiguity:4	(( closed with ) ) after multiple lines is command - #2337
@@ -2726,9 +2726,9 @@ pass	bash-specific	sh-options:366	noclobber on &>> >>
 FAIL	sh-specific	sh-options:399	set without args lists variables
 pass	zsh-specific	sh-options:399	set without args lists variables
 pass	bash-specific	sh-options:432	set without args and array variables
-FAIL	zsh-specific	sh-options:432	set without args and array variables
+pass	zsh-specific	sh-options:432	set without args and array variables
 FAIL	bash-specific	sh-options:453	set without args and assoc array variables (not in OSH)
-FAIL	zsh-specific	sh-options:453	set without args and assoc array variables (not in OSH)
+pass	zsh-specific	sh-options:453	set without args and assoc array variables (not in OSH)
 pass	bash-specific	sh-options:468	shopt -q
 pass	bash-specific	sh-options:499	shopt -q invalid
 pass	bash-specific	sh-options:567	shopt -p validates option names
@@ -2908,7 +2908,7 @@ pass	sh-specific	toysh-posix:94	dynamic glob - http://landley.net/notes.html#08-
 pass	zsh-specific	toysh-posix:94	dynamic glob - http://landley.net/notes.html#08-05-2020
 pass	common	toysh-posix:107	no shebang
 pass	bash-specific	toysh-posix:123	IFS
-FAIL	zsh-specific	toysh-posix:123	IFS
+pass	zsh-specific	toysh-posix:123	IFS
 pass	bash-specific	toysh-posix:140	shift is fatal at top level?
 pass	sh-specific	toysh-posix:140	shift is fatal at top level?
 pass	zsh-specific	toysh-posix:140	shift is fatal at top level?

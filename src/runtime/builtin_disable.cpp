@@ -48,10 +48,9 @@ constexpr std::string_view kWords[] = {
 // zsh's builtins that lesh has not. Disabling one is what a .zshrc asks for
 // (`disable r`), and the command it hid is found already.
 constexpr std::string_view kNotHere[] = {
-	"bye", "chdir", "compadd", "comparguments", "compcall", "compctl", "compdescribe",
+	"compadd", "comparguments", "compcall", "compctl", "compdescribe",
 	"compfiles", "compgroups", "compquote", "compset", "comptags", "comptry", "compvalues",
-	"echotc", "getln", "history", "limit", "log", "logout", "noglob", "pushln",
-	"r", "sched", "suspend", "ttyctl", "unlimit", "zregexparse"};
+	"echotc", "getln", "log", "noglob", "pushln", "sched", "suspend", "zregexparse"};
 
 template <class Row>
 [[nodiscard]] Row* find_row(tl::vector<Row>& rows, std::string_view name) {
@@ -208,6 +207,37 @@ tl::vector<tl::small_string> shell_state::names_disabled(char table, bool off) c
 	return names;
 }
 
+void shell_state::each_disabled(
+	char table, tl::function_ref<void(std::string_view, std::string_view)> fn) const {
+	if (_disabled == nullptr)
+		return;
+	switch (table) {
+		case 'a':
+		case 'g':
+			for (const auto& row : _disabled->aliases)
+				if (row.global == (table == 'g'))
+					fn(row.name.view(), row.value.view());
+			break;
+		case 's':
+			for (const auto& row : _disabled->suffixes)
+				fn(row.name.view(), row.value.view());
+			break;
+		case 'f':
+			for (const auto& row : _disabled->functions) {
+				tl::string text;
+				syntax::deparse_body(text, *row.definition.tree, row.definition.body,
+				                     (row.definition.flags & function_undefined) != 0 ? 0 : 1);
+				fn(row.name.view(), text.view());
+			}
+			break;
+		case 'F':
+			for (const auto& row : _disabled->functions)
+				fn(row.name.view(), function_file(row.definition));
+			break;
+		default: break;
+	}
+}
+
 void shell_state::write_disabled(output_sink& out, char table, bool off) {
 	for (const tl::small_string& name : names_disabled(table, off)) {
 		if (table == 'f') {
@@ -275,7 +305,7 @@ builtin_result builtin_disable(shell_state& state, char** argv) {
 		const tl::vector<tl::small_string> names = state.names_disabled(table, !off);
 		for (; *at != nullptr; ++at)
 			for (const tl::small_string& name : names)
-				if (pattern_match(*at, name.view())) {
+				if (state.name_matches(*at, name.view())) {
 					(void)state.set_disabled(table, name.view(), off);
 					status = 0;
 				}

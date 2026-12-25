@@ -11,6 +11,7 @@
 #include "runtime/command_hash.h"
 #include "runtime/diagnostic.h"
 #include "runtime/errno_names.h"
+#include "runtime/expander.h"
 #include "runtime/shell_state.h"
 #include "runtime/terminfo.h"
 #include "runtime/zle.h"
@@ -40,6 +41,8 @@ constexpr struct { std::string_view name; zsh_array what; } kArrays[] = {
 	{"funcsourcetrace", zsh_array::funcsourcetrace},
 	{"zsh_eval_context", zsh_array::eval_context},
 	{"epochtime", zsh_array::epochtime}, {"errnos", zsh_array::errnos},
+	{"historywords", zsh_array::history_words}, {"reswords", zsh_array::reserved_words},
+	{"dis_reswords", zsh_array::dis_reserved_words},
 };
 
 using call_frame = shell_state::call_frame;
@@ -152,6 +155,25 @@ array_view shell_state::zsh_array_view(zsh_array which) const {
 				add(tl::decimal{at.line});
 			}
 			break;
+		case zsh_array::history_words:
+			// Newest first, a line's words from its end.
+			if (const history_console* const console = history(); console != nullptr) {
+				tl::vector<std::string_view> words;
+				console->for_each_record_newest_first([&](const history_console::record& one) {
+					words.clear();
+					each_line_word(one.text, [&](std::string_view word) { words.push_back(word); });
+					for (size_t i = words.size(); i-- != 0;)
+						add(words[i]);
+					return true;
+				});
+			}
+			break;
+		case zsh_array::reserved_words:
+		case zsh_array::dis_reserved_words:
+			for (const tl::small_string& word :
+			     names_disabled('r', which == zsh_array::dis_reserved_words))
+				add(word.view());
+			break;
 		case zsh_array::none: break;
 	}
 	return {l.bytes.data(), l.ends.data(), static_cast<uint32_t>(l.ends.size())};
@@ -206,6 +228,10 @@ constexpr struct { std::string_view name; zsh_hash what; } kHashes[] = {
 	{"modules", zsh_hash::modules}, {"sysparams", zsh_hash::sysparams},
 	{"jobstates", zsh_hash::jobstates}, {"jobtexts", zsh_hash::jobtexts},
 	{"jobdirs", zsh_hash::jobdirs},
+	{"history", zsh_hash::history}, {"functions_source", zsh_hash::function_files},
+	{"dis_functions", zsh_hash::dis_functions}, {"dis_functions_source", zsh_hash::dis_function_files},
+	{"dis_aliases", zsh_hash::dis_aliases}, {"dis_galiases", zsh_hash::dis_galiases},
+	{"dis_saliases", zsh_hash::dis_saliases}, {"dis_builtins", zsh_hash::dis_builtins},
 	{"terminfo", zsh_hash::terminfo}, {"langinfo", zsh_hash::langinfo},
 	{"widgets", zsh_hash::widgets}, {"termcap", zsh_hash::termcap},
 };
@@ -233,6 +259,17 @@ constexpr struct { std::string_view name; ::nl_item item; } kLanguageItems[] = {
 	return which == zsh_hash::jobstates  ? row.state.view()
 	       : which == zsh_hash::jobtexts ? row.text.view()
 	                                     : row.directory.view();
+}
+
+// `disable`'s letter for one of the `$dis_...` hashes.
+[[nodiscard]] char disabled_table(zsh_hash which) noexcept {
+	switch (which) {
+		case zsh_hash::dis_aliases: return 'a';
+		case zsh_hash::dis_galiases: return 'g';
+		case zsh_hash::dis_saliases: return 's';
+		case zsh_hash::dis_functions: return 'f';
+		default: return 'F';
+	}
 }
 
 // The longest `(t)` text: every attribute at once.
@@ -392,6 +429,62 @@ bool shell_state::lookup_table_key(zsh_hash which, std::string_view key,
 					_table_value.assign(::nl_langinfo_l(row.item, of));
 					::freelocale(of);
 					out = _table_value.view();
+					return true;
+				}
+			return false;
+		case zsh_hash::history: {
+			const numeric_result wanted = parse_integer(key, numeric_site::fc_event);
+			const history_console* const console = history();
+			if (console == nullptr || wanted.status != numeric_parse::ok || wanted.value < 1)
+				return false;
+			int64_t number = 1;
+			console->for_each_record_newest_first([&](const history_console::record&) {
+				++number;
+				return true;
+			});
+			if (number == wanted.value && !console->current().empty()) {
+				_table_value.assign(console->current());
+				out = _table_value.view();
+				return true;
+			}
+			bool found = false;
+			console->for_each_record_newest_first([&](const history_console::record& one) {
+				found = --number == wanted.value;
+				if (found)
+					_table_value.assign(one.text);
+				return !found && number > wanted.value;
+			});
+			out = _table_value.view();
+			return found;
+		}
+		case zsh_hash::function_files:
+			if (const function_definition* const def = _functions.find(key)) {
+				// A stub's file is not known before it loads.
+				out = (def->flags & function_undefined) != 0 && function_file(*def) == script_name()
+				          ? std::string_view{}
+				          : function_file(*def);
+				return true;
+			}
+			return false;
+		case zsh_hash::dis_aliases:
+		case zsh_hash::dis_galiases:
+		case zsh_hash::dis_saliases:
+		case zsh_hash::dis_functions:
+		case zsh_hash::dis_function_files: {
+			bool found = false;
+			each_disabled(disabled_table(which), [&](std::string_view name, std::string_view value) {
+				if (name != key)
+					return;
+				_table_value.assign(value);
+				found = true;
+			});
+			out = _table_value.view();
+			return found;
+		}
+		case zsh_hash::dis_builtins:
+			for (const tl::small_string& name : names_disabled('b', true))
+				if (name.view() == key) {
+					out = "defined";
 					return true;
 				}
 			return false;
@@ -599,6 +692,36 @@ const shell_state::function_listing& shell_state::computed_listing(std::string_v
 			for (const auto& row : kLanguageItems)
 				if (std::string_view value; lookup_table_key(which, row.name, value))
 					add(row.name, value);
+			break;
+		case zsh_hash::history: {
+			const history_console* const console = history();
+			if (console == nullptr)
+				break;
+			int64_t number = 1;
+			console->for_each_record_newest_first([&](const history_console::record&) {
+				++number;
+				return true;
+			});
+			console->for_each_record_newest_first([&](const history_console::record& one) {
+				add(tl::decimal{--number}, one.text);
+				return true;
+			});
+			break;
+		}
+		case zsh_hash::function_files:
+			for (const std::string_view name : function_names())
+				add(name, function_file(*_functions.find(name)));
+			break;
+		case zsh_hash::dis_aliases:
+		case zsh_hash::dis_galiases:
+		case zsh_hash::dis_saliases:
+		case zsh_hash::dis_functions:
+		case zsh_hash::dis_function_files:
+			each_disabled(disabled_table(which), add);
+			break;
+		case zsh_hash::dis_builtins:
+			for (const tl::small_string& name : names_disabled('b', true))
+				add(name.view(), "defined");
 			break;
 		default: break;
 	}

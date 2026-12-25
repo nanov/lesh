@@ -913,6 +913,20 @@ void store::resolve_pending(std::int32_t exit_code, std::int64_t duration_ms) {
 	// crashes leaves a view describing the command that was just recorded.
 	if (appended)
 		maybe_vacuum();
+	if (!_after_pending.empty()) [[unlikely]] {
+		const tl::vector<waiting_line> lines = std::exchange(_after_pending, {});
+		for (const waiting_line& one : lines)
+			append(one.cmd.view(), one.cwd.view());
+	}
+}
+
+void store::append(std::string_view cmd, std::string_view cwd) {
+	if (!pending().empty()) {
+		_after_pending.push_back({tl::small_string{cmd}, tl::small_string{cwd}});
+		return;
+	}
+	if (add(cmd, cwd) != add_status::rejected)
+		resolve_pending(0);
 }
 
 int store::open_locked_log() {

@@ -655,6 +655,19 @@ runtime::editor_console::outcome buffer_console::queue_action(std::string_view a
 	return outcome::ok;
 }
 
+void buffer_console::push_line(std::string_view text) {
+	if (_stack != nullptr)
+		_stack->push_back({tl::small_string{text}, text.size()});
+}
+
+bool buffer_console::pop_line(tl::string& out) {
+	if (_stack == nullptr || _stack->empty())
+		return false;
+	out.assign(_stack->back().text.view());
+	_stack->pop_back();
+	return true;
+}
+
 void buffer_console::watch(descriptor_watch&& one) {
 	(void)unwatch(one.fd);
 	_watches.push_back(std::move(one));

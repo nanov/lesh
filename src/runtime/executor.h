@@ -1012,11 +1012,15 @@ private:
 	// Whether a file redirection's target is globbed: where may_fail_to_match
 	// says so, and in bash wherever a pattern is written in it (#469).
 	[[nodiscard]] bool may_glob_target(std::string_view text) const noexcept {
-		return may_fail_to_match(text) ||
+		if (text.size() > 1 && text[0] == '=' && _state.opts().on(zsh_opt::opt::equals))
+			[[unlikely]]
+			return true;
+		// An unquoted `$(cmd)` splits into as many files as it names.
+		return (_state.opts().on(zsh_opt::opt::nomatch) && may_glob(text, true)) ||
 		       (_state.opts().on(zsh_opt::opt::basharrays) && bash_target_may_split(text));
 	}
 	[[nodiscard]] bool bash_target_may_split(std::string_view text) const;
-	[[nodiscard]] bool may_glob(std::string_view text) const noexcept;
+	[[nodiscard]] bool may_glob(std::string_view text, bool splits = false) const noexcept;
 	// zsh's cshnullglob (#338): a command, `for` list or array whose patterns
 	// all matched nothing fails as nomatch does, worded `no match`.
 	void check_csh_null_glob(expander& ex) noexcept {
@@ -1294,6 +1298,11 @@ private:
 	bool build_argv(const syntax::tree& t, syntax::node_index n,
 	                tl::arena_array<char*>& argv, tl::arena_blocks& blocks,
 	                tl::arena_array<std::string_view>* assignments = nullptr);
+	// build_argv's words with a NUL in them, and a call's way of taking them.
+	[[gnu::cold, gnu::noinline]] void publish_operands(
+		tl::vector<shell_state::declaration_operand>& operands, const tl::arena_array<char*>& argv,
+		std::span<const std::string_view> fields);
+	[[gnu::cold, gnu::noinline]] void take_call_notes(const tl::arena_array<char*>& argv);
 	[[nodiscard]] bool apply_assignment(std::string_view text);
 
 	// Applies an assignment PREFIX, remembering what to put back.
@@ -1330,7 +1339,10 @@ private:
 	// makes a binding (shell_state::make_temporary), which end_prefix drops.
 	// The caller has called begin_prefix.
 	[[nodiscard]] bool bind_prefix(const tl::arena_array<std::string_view>& assignments);
-	bool _function_has_prefix = false;  // the call about to start takes them
+	// What the call about to start has to see to first: bash's prefix variables,
+	// and arguments that hold a NUL (#471), which stay noted while any wait.
+	enum call_note : uint8_t { call_prefix = 1, call_nuls = 2 };
+	uint8_t _call_notes = 0;
 	// Whether a special builtin's prefix outlives it: POSIX's rule, which zsh has
 	// behind posixbuiltins and bash behind its posix mode.
 	[[nodiscard]] bool prefix_persists(bool special, const command_prefix& cmd) const noexcept;

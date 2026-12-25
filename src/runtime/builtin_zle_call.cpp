@@ -98,6 +98,8 @@ void widget_scope::take() {
 	}
 }
 
+void widget_scope::count_pending() { set("PENDING", _editor.facts().pending); }
+
 void widget_scope::show() {
 	const editor_console::widget_facts now = _editor.facts();
 	_mark = now.mark;

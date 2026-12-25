@@ -24,7 +24,7 @@ private:
 	static constexpr std::uint32_t bit(char c) noexcept {
 		return std::uint32_t{1} << (static_cast<unsigned char>(c) & 31u);
 	}
-	std::array<std::uint32_t, 20> _letters{};
+	std::array<std::uint32_t, 21> _letters{};
 };
 
 // The hashes zsh/parameter computes from the shell's tables
@@ -34,7 +34,8 @@ inline constexpr name_filter kZshHashNames = [] {
 	for (const std::string_view name :
 	     {"functions", "options", "commands", "aliases", "galiases", "saliases", "builtins", "parameters",
 	      "nameddirs", "modules", "sysparams", "jobstates", "jobtexts", "jobdirs", "terminfo", "langinfo",
-	      "widgets", "termcap"})
+	      "history", "functions_source", "dis_functions", "dis_functions_source", "dis_aliases",
+	      "dis_galiases", "dis_saliases", "dis_builtins", "widgets", "termcap"})
 		names.add(name);
 	return names;
 }();

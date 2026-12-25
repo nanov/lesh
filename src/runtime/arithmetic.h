@@ -233,9 +233,12 @@ public:
 	// from its option word - forcefloat and cbases - and arith_calls, kept current by the table
 	// that owns them, so a reader takes them with one load and no call.
 	[[nodiscard]] uint8_t recorded_mode() const noexcept { return _recorded_mode; }
+	// zsh's posixstrings, recorded like the two above: a `$'...'` ends at a NUL.
+	[[nodiscard]] bool strings_end_at_nul() const noexcept { return _strings_end_at_nul; }
 
 protected:
 	uint8_t _recorded_mode = 0;
+	bool _strings_end_at_nul = false;
 };
 
 struct arithmetic_result {

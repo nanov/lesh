@@ -1,5 +1,7 @@
 #include "runtime/pattern.h"
 
+#include "runtime/diagnostic.h"
+#include "runtime/shell_state.h"
 #include "runtime/zpattern.h"
 
 #include "substrate/numeric.h"
@@ -60,6 +62,25 @@ namespace {
 // An unknown name matches NOTHING rather than being an error. POSIX leaves it
 // undefined; dash matches nothing, including the bytes the construct is spelled
 // with, so `[[:nosuch:]]` matches neither `a` nor `[` nor `:`.
+//
+// zsh's classes that depend on the shell: [:IFS:], [:IFSSPACE:] and [:WORD:].
+// `pure` is what keeps the matcher fast: with a call the compiler must take for
+// a write, every byte of every match reads the pattern again (## cost 23% more).
+[[nodiscard, gnu::cold, gnu::noinline, gnu::pure]] bool in_shell_class(std::string_view name,
+                                                                        char c) noexcept {
+	const shell_state* const state = g_diagnostic_state;
+	if (state == nullptr)
+		return false;
+	if (name == "WORD") {
+		std::string_view others = "*?_-.[]~=/&;!#$%^(){}<>";
+		(void)state->lookup("WORDCHARS", others);
+		return (c >= '0' && c <= '9') || ((c | 0x20) >= 'a' && (c | 0x20) <= 'z') ||
+		       others.find(c) != std::string_view::npos;
+	}
+	return state->ifs().find(c) != std::string_view::npos &&
+	       (name == "IFS" || c == ' ' || c == '\t' || c == '\n');
+}
+
 [[gnu::always_inline]] inline bool in_ascii_class(std::string_view name, char32_t c) {
 	const bool lower = c >= 'a' && c <= 'z';
 	const bool upper = c >= 'A' && c <= 'Z';
@@ -79,6 +100,8 @@ namespace {
 	if (name == "punct")  return c > 0x20 && c < 0x7f && !(lower || upper || digit);
 	// zsh's own (#347): a character of a parameter's name.
 	if (name == "IDENT")  return lower || upper || digit || c == '_';
+	if (name == "IFS" || name == "IFSSPACE" || name == "WORD") [[unlikely]]
+		return in_shell_class(name, static_cast<char>(c));
 	return false;
 }
 

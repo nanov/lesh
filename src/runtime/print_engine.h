@@ -28,6 +28,9 @@ enum class escape_set : uint8_t { print, echo, printf_b, bash_echo };
 // One argument, escapes decoded, into `sink`. False when it met `\c`, which
 // ends all output. Defined in builtin_print.cpp.
 bool put_decoded(output_sink& sink, const char* text, escape_set set);
+// The same for a word of the running command, which may hold a NUL.
+bool put_decoded_word(const shell_state& state, output_sink& sink, const char* word,
+                      escape_set set);
 
 // Whether printf reads its format as zsh does - `%q`, `%n`, `%N$`, `\c`, `\x`
 // in the format and arithmetic operands - or as dash does. zsh's under every

@@ -49,9 +49,13 @@ inline constexpr module_feature kMath[] = {
 	{'f', "sqrt"}, {'f', "tan"}, {'f', "tanh"}, {'f', "y0"}, {'f', "y1"}, {'f', "yn"}};
 inline constexpr module_feature kParameter[] = {
 	{'p', "aliases"}, {'p', "builtins"}, {'p', "commands"}, {'p', "dirstack"},
-	{'p', "funcfiletrace"}, {'p', "funcsourcetrace"}, {'p', "funcstack"}, {'p', "functions"},
-	{'p', "functrace"}, {'p', "galiases"}, {'p', "modules"}, {'p', "nameddirs"},
-	{'p', "options"}, {'p', "parameters"}, {'p', "saliases"},
+	{'p', "dis_aliases"}, {'p', "dis_builtins"}, {'p', "dis_functions"}, {'p', "dis_functions_source"},
+	{'p', "dis_galiases"}, {'p', "dis_reswords"}, {'p', "dis_saliases"}, {'p', "funcfiletrace"},
+	{'p', "funcsourcetrace"}, {'p', "funcstack"}, {'p', "functions"}, {'p', "functions_source"},
+	{'p', "functrace"}, {'p', "galiases"}, {'p', "history"}, {'p', "historywords"},
+	{'p', "jobdirs"}, {'p', "jobstates"}, {'p', "jobtexts"}, {'p', "modules"},
+	{'p', "nameddirs"}, {'p', "options"}, {'p', "parameters"}, {'p', "reswords"},
+	{'p', "saliases"},
 };
 inline constexpr module_feature kPrivate[] = {{'b', "private"}};
 inline constexpr module_feature kLimits[] = {{'b', "ulimit"}};

@@ -1,6 +1,6 @@
 # Why lesh misses the Oils cases it misses (#465). Read by tools/oils.py.
 # cause, key, known as ("-": not tracked), what it is
-cause	nul	ztst B02typeset:288, B04read:87, D04parameter:1162, A03quoting:57	a NUL byte in a string is dropped, or ends it
+cause	nul	ztst B02typeset:288	a NUL byte in a string is dropped, or ends it (sh and bash presets; in zsh's a value keeps it, what is left is other detail)
 cause	lineno	-	$LINENO in a function or in a for (( )) header
 cause	underscore	ztst D04parameter:1910	$_ is not set to the last word of the previous command
 cause	read-options	-	read: options -n, -N, -s, -a, -p
@@ -239,7 +239,6 @@ bugs:276	zsh	assoc-arith
 bugs:323	zsh	subscripts
 builtin-bracket:144	zsh	test-edges
 builtin-dirs:44	zsh	usage-status
-builtin-misc:4	zsh	history
 builtin-printf:557	zsh	printf-range
 builtin-printf:1111	zsh	printf-range
 builtin-printf:1192	zsh	printf-range
@@ -252,7 +251,6 @@ builtin-read:736	zsh	read-options
 builtin-set:65	zsh	fatal-status
 builtin-set:341	zsh	dollar-dash
 builtin-special:286	zsh	special-builtins
-builtin-trap:114	zsh	listings
 builtin-trap:134	zsh	listings
 builtin-trap:286	zsh	listings
 builtin-trap:529	zsh	int-trap
@@ -267,16 +265,6 @@ for-expr:96	zsh	grammar
 glob:260	zsh	locale
 nul-bytes:5	zsh	nul
 nul-bytes:27	zsh	nul
-nul-bytes:71	zsh	nul
-nul-bytes:94	zsh	nul
-nul-bytes:116	zsh	nul
-nul-bytes:140	zsh	nul
-nul-bytes:206	zsh	nul
-nul-bytes:230	zsh	nul
-nul-bytes:268	zsh	nul
-nul-bytes:301	zsh	nul
-nul-bytes:371	zsh	nul
-nul-bytes:423	zsh	nul
 quote:240	zsh	quoting
 redirect:38	zsh	fd-move
 regex:116	zsh	regex
@@ -285,15 +273,12 @@ regex:477	zsh	regex
 regex:611	zsh	regex
 sh-options:7	zsh	dollar-dash
 sh-options:15	zsh	dollar-dash
-sh-options:432	zsh	listings
-sh-options:453	zsh	listings
 sh-usage:73	zsh	invocation
 sh-usage:134	zsh	invocation
 sh-usage:171	zsh	locale
 sh-usage:362	zsh	fatal-status
 tilde:41	zsh	tilde
 toysh:93	zsh	braces
-toysh-posix:123	zsh	braces
 toysh-posix:304	zsh	empty-fields
 toysh-posix:374	zsh	usage-status
 var-op-len:223	zsh	locale

@@ -260,6 +260,14 @@ int tree_walking_executor::condition_unary(const tree& t, const node& self, expa
 			return _state.reference_target(word, target) && !target.empty() ? 0 : 1;
 		}
 		const bool zsh = _state.opts().on(zsh_opt::opt::zshdiagnostics);
+		// The completion system's tests, which zsh knows and refuses elsewhere.
+		if (zsh && (name == "-prefix" || name == "-suffix" || name == "-after" ||
+		            name == "-between")) {
+			report_zsh({}, "condition can only be used in completion function");
+			if (_state.like_zsh())
+				(void)abort_to_eval();
+			return 1;
+		}
 		if (zsh)
 			report_zsh({}, "unknown condition: %.*s", static_cast<int>(name.size()), name.data());
 		else

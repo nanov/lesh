@@ -28,6 +28,7 @@
 #include "runtime/builtins.h"
 
 #include "runtime/diagnostic.h"
+#include "runtime/executor.h"
 #include "runtime/modifiers.h"
 #include "runtime/output_sink.h"
 #include "runtime/pattern.h"
@@ -58,74 +59,6 @@ bool is_name(std::string_view text) noexcept {
 		if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'))
 			return false;
 	return true;
-}
-
-// `-m`'s pattern with zsh's `(a|b)` groups, which the pattern engine does not
-// read: each group is tried one alternative at a time. add-zsh-hook -L lists
-// with `typeset -mp "(chpwd|precmd|...)_functions"`. A pattern longer than the
-// buffer, or nested deeper than it is sensible to try, matches as written.
-bool match_with_groups(std::string_view pattern, std::string_view name, int depth = 0) noexcept {
-	size_t open = std::string_view::npos;
-	size_t close = 0;
-	for (size_t i = 0; i < pattern.size() && open == std::string_view::npos; ++i) {
-		if (pattern[i] == '\\') {
-			++i;
-			continue;
-		}
-		if (pattern[i] != '(')
-			continue;
-		// A group of one alternative is a group too: `-L chpwd` lists
-		// `(chpwd)_functions`.
-		int level = 0;
-		for (size_t j = i; j < pattern.size(); ++j) {
-			const char c = pattern[j];
-			if (c == '\\') {
-				++j;
-			} else if (c == '(') {
-				++level;
-			} else if (c == ')' && --level == 0) {
-				open = i;
-				close = j;
-				break;
-			}
-		}
-	}
-	char built[512];
-	if (open == std::string_view::npos || depth > 8 || pattern.size() >= sizeof(built))
-		return pattern_match(pattern, name);
-	const std::string_view before = pattern.substr(0, open);
-	const std::string_view after = pattern.substr(close + 1);
-	size_t from = open + 1;
-	int level = 0;
-	for (size_t j = open + 1; j <= close; ++j) {
-		const char c = pattern[j];
-		if (c == '\\') {
-			++j;
-			continue;
-		}
-		if (c == '(') {
-			++level;
-			continue;
-		}
-		if (c == ')' && level > 0) {
-			--level;
-			continue;
-		}
-		if ((c != '|' || level != 0) && j != close)
-			continue;
-		const std::string_view alternative = pattern.substr(from, j - from);
-		size_t n = 0;
-		std::memcpy(built + n, before.data(), before.size());
-		n += before.size();
-		std::memcpy(built + n, alternative.data(), alternative.size());
-		n += alternative.size();
-		std::memcpy(built + n, after.data(), after.size());
-		n += after.size();
-		if (match_with_groups(std::string_view{built, n}, name, depth + 1))
-			return true;
-		from = j + 1;
-	}
-	return false;
 }
 
 using attr = shell_state::attribute;
@@ -419,11 +352,23 @@ void put_quoted(output_sink& out, std::string_view text) {
 		return;
 	}
 	bool plain = true;
+	bool odd = false;
 	for (const char c : text) {
 		const auto u = static_cast<unsigned char>(c);
-		if (u < 0x20 || u == 0x7f || std::strchr("#$^*()=|{}[]`<>?~;&!\t \\'\"", c) != nullptr) {
+		if (u < 0x20 || u >= 0x7f) {
+			odd = true;
+		} else if (std::strchr("#$^*()=|{}[]`<>?~;&! \\'\"", c) != nullptr) {
 			plain = false;
-			break;
+		}
+	}
+	if (odd) [[unlikely]] {
+		// A byte that does not print makes it `$'...'`; put_trace_word tells one
+		// from a character that does.
+		tl::string whole;
+		put_trace_word(whole, text, emulation::zsh);
+		if (whole.view().starts_with("$'")) {
+			out.put(whole.view());
+			return;
 		}
 	}
 	if (plain) {
@@ -708,13 +653,19 @@ void put_bash_listed(output_sink& out, std::string_view text) {
 }
 
 // `typeset -p`: a declaration that reads back.
-void put_declaration(output_sink& out, const shell_state& state, const described& d, int style) {
+// `posix_readonly` is `readonly -p`'s, which names itself under posixbuiltins.
+void put_declaration(output_sink& out, const shell_state& state, const described& d, int style,
+                     bool posix_readonly = false) {
 	if (state.opts().on(zsh_opt::opt::basharrays)) [[unlikely]] {
 		put_bash_declaration(out, d);
 		return;
 	}
 	const uint32_t current = state.scope_level();
-	if (current > 0 && d.level >= current)
+	posix_readonly = posix_readonly && !(d.exported && !d.is_array) && state.like_zsh() &&
+	                 state.opts().on(zsh_opt::opt::posixbuiltins);
+	if (posix_readonly)
+		out.put("readonly");
+	else if (current > 0 && d.level >= current)
 		out.put("typeset");
 	else if (d.exported && !d.is_array)
 		out.put("export");
@@ -752,7 +703,7 @@ void put_declaration(output_sink& out, const shell_state& state, const described
 		letter('l', 0);
 	if ((d.attrs & attr::attr_upper) != 0)
 		letter('u', 0);
-	if (d.readonly)
+	if (d.readonly && !posix_readonly)
 		letter('r', 0);
 	if ((d.display & shell_state::tagged) != 0)
 		letter('t', 0);
@@ -837,10 +788,10 @@ void put_attribute_words(output_sink& out, const described& d) {
 enum class listing : uint8_t { declaration, value, names, full };
 
 void put_listing(output_sink& out, const shell_state& state, const described& d, listing how,
-                 int style) {
+                 int style, bool posix_readonly = false) {
 	switch (how) {
 		case listing::declaration:
-			put_declaration(out, state, d, style);
+			put_declaration(out, state, d, style, posix_readonly);
 			return;
 		case listing::value:
 			out.put(d.name);
@@ -910,7 +861,7 @@ int declare_tie(shell_state& state, std::string_view who, char** argv, char** fi
 	side sides[2];
 	for (int i = 0; i < 2; ++i) {
 		side& one = sides[i];
-		const std::string_view arg{first[i]};
+		const std::string_view arg = state.argument(first[i]);
 		one.name = arg;
 		one.op = operand_for(first + i);
 		one.has_value = one.op != nullptr;
@@ -1234,6 +1185,23 @@ void list_bash_variables(const shell_state& state, output_sink& out) {
 	return false;
 }
 
+namespace {
+
+[[gnu::cold, gnu::noinline]] builtin_result refuse_scalar(const shell_state& state, std::string_view who,
+                                                          std::string_view name) {
+	complain(state, who, "%.*s: inconsistent type for assignment", static_cast<int>(name.size()),
+	         name.data());
+	return kAborts;
+}
+
+// `local path=` is an empty array, where `path=` has one empty element.
+[[gnu::cold, gnu::noinline]] bool made_empty_list(shell_state& state, std::string_view name) {
+	shell_state::tie_view t;
+	return state.tie_of(name, t) && name == t.array && state.set_array(name, {});
+}
+
+} // namespace
+
 builtin_result builtin_typeset(shell_state& state, char** argv) {
 	const std::string_view who{argv[0]};
 	// `-f` and `+f` are about functions, not variables, and so is bash's
@@ -1364,19 +1332,21 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 	if (o.match || o.match_names || (!any_operand && !o.changes())) {
 		const listing how = o.print         ? listing::declaration
 		                    : o.match_names ? listing::names
-		                    : any_operand || readonly_builtin || export_builtin ? listing::value
+		                    : any_operand || readonly_builtin || export_builtin || who == "set"
+		                        ? listing::value
 		                                                      : listing::full;
 		const auto rows = state.variables();
 		if (!any_operand) {
 			for (const auto& row : rows)
 				if ((row.assigned || o.print) && listed(row))
-					put_listing(out, state, describe(state, row), how, o.print_style);
+					put_listing(out, state, describe(state, row), how, o.print_style,
+					            readonly_builtin);
 			return {0};
 		}
 		for (char** p = first; *p != nullptr; ++p) {
 			const std::string_view pattern{*p};
 			for (const auto& row : rows) {
-				if (!row.assigned || !listed(row) || !match_with_groups(pattern, row.name))
+				if (!row.assigned || !listed(row) || !state.name_matches(pattern, row.name))
 					continue;
 				if (o.changes()) {
 					if ((o.show | o.show_off) != 0)
@@ -1491,7 +1461,8 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 	for (char** p = first; *p != nullptr; ++p) {
 		const auto index = static_cast<size_t>(p - argv);
 		const shell_state::declaration_operand* op = operand_for(index);
-		const std::string_view arg{*p};
+		// With `op` the value is not read from the word, so a NUL is not asked for.
+		const std::string_view arg = op != nullptr ? std::string_view{*p} : state.argument(*p);
 		std::string_view name = arg;
 		std::string_view value;
 		bool has_value = op != nullptr;
@@ -1612,9 +1583,7 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 				continue;
 			}
 			if (has_value && op == nullptr && !o.changes() && state.is_array(name)) {
-				complain(state, who, "%.*s: inconsistent type for assignment",
-				         static_cast<int>(name.size()), name.data());
-				return kAborts;
+				return refuse_scalar(state, who, name);
 			}
 		}
 		// `typeset -g BUFFER`: the editor's own name, declared and not written (#486).
@@ -1740,9 +1709,18 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 
 		const bool list = op != nullptr && op->list;
 		const bool bash = state.opts().on(zsh_opt::opt::basharrays);
+		// zsh takes no scalar for a name that holds an Array or a hash, or, here
+		// and below, for one it is told to make: the error abort.
+		const auto refused = [&] { return has_value && !list && !bash; };
+		if (!created) {
+			if (refused() && state.is_array(name)) [[unlikely]]
+				return refuse_scalar(state, who, arg.substr(0, arg.find('=')));
+		}
 		bool unassigned = false;  // bash's `declare -a a`, which has no value
 		// -A (#365): zsh makes whatever the name held an empty hash; bash
 		// keeps a scalar's value as key 0 and refuses an indexed Array.
+		if (o.assoc && refused()) [[unlikely]]
+			return refuse_scalar(state, who, arg.substr(0, arg.find('=')));
 		if (o.assoc && !state.is_hash(name)) {
 			if (bash && state.is_array(name)) {
 				complain(state, who, "%.*s: cannot convert indexed to associative array",
@@ -1761,6 +1739,8 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 			}
 		}
 		// -a on a hash: zsh's empty indexed Array, bash's refusal.
+		if (o.array && refused()) [[unlikely]]
+			return refuse_scalar(state, who, arg.substr(0, arg.find('=')));
 		if (o.array && state.is_hash(name)) {
 			if (bash) {
 				complain(state, who, "%.*s: cannot convert associative to indexed array",
@@ -1905,13 +1885,7 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 				continue;
 			}
 			if (hash && !list) {
-				// bash's `declare -A h=v` is `h[0]=v`; zsh refuses a scalar.
-				if (!bash) {
-					complain(state, who, "%.*s: inconsistent type for assignment",
-					         static_cast<int>(name.size()), name.data());
-					status = 1;
-					continue;
-				}
+				// bash's `declare -A h=v` is `h[0]=v`; zsh refused it above.
 				ok = state.set_key(name, "0", op != nullptr ? std::string_view{op->values[0]} : value);
 			} else if (list && append && hash) {
 				ok = true;
@@ -1932,7 +1906,11 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 				                                              : value};
 				ok = state.set_array(name, one);
 			} else {
-				ok = state.set(name, op != nullptr ? std::string_view{op->values[0]} : value);
+				if (op != nullptr)
+					value = op->values[0].view();
+				if (value.empty()) [[unlikely]]
+					ok = created && make_local && !bash && made_empty_list(state, name);
+				ok = ok || state.set(name, value);
 			}
 			if (!ok) {
 				const bool aborts = list && (bash_shell || state.like_zsh());

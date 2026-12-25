@@ -1235,8 +1235,8 @@ TEST(UiPty, FcListsReRunsAndRecordsWhatRan) {
 		ASSERT_TRUE(shell.wait_for(kPrompt, 3));
 
 		shell.type("fc -l\r");
-		EXPECT_TRUE(shell.wait_for_uncoloured("1\t echo first-$((1+1))\r\n"
-		                                      "2\t echo second-$((2+2))\r\n"))
+		EXPECT_TRUE(shell.wait_for_uncoloured("    1  echo first-$((1+1))\r\n"
+		                                      "    2  echo second-$((2+2))\r\n"))
 			<< shell.uncoloured();
 		ASSERT_TRUE(shell.wait_for(kPrompt, 4));
 
@@ -1262,6 +1262,66 @@ TEST(UiPty, FcListsReRunsAndRecordsWhatRan) {
 	EXPECT_EQ(entries, (std::vector<std::string>{"echo again-$((1+1))", "fc -l",
 	                                             "echo second-$((2+2))",
 	                                             "echo first-$((1+1))"}));
+}
+
+// zsh's `history`, `r`, `print -s` and $history at a prompt (#347): the running
+// line has $HISTCMD's number and is not listed, and a line `print -s` adds comes
+// after the one that added it.
+TEST(UiPty, HistoryListsRunsAgainAndTakesLines) {
+	const scratch_home home{kRc};
+	{
+		shell_on_a_pty shell{home};
+		ASSERT_TRUE(shell.alive());
+		ASSERT_TRUE(shell.wait_for(kPrompt));
+		shell.type("echo first-$((1+1))\r");
+		ASSERT_TRUE(shell.wait_for("first-2"));
+		ASSERT_TRUE(shell.wait_for(kPrompt, 2));
+		shell.type("print -s 'echo pushed-$((2+2))'\r");
+		ASSERT_TRUE(shell.wait_for(kPrompt, 3));
+		shell.type("history\r");
+		EXPECT_TRUE(shell.wait_for_uncoloured("    1  echo first-$((1+1))\r\n"
+		                                      "    2  print -s 'echo pushed-$((2+2))'\r\n"
+		                                      "    3  echo pushed-$((2+2))\r\n"))
+			<< shell.uncoloured();
+		ASSERT_TRUE(shell.wait_for(kPrompt, 4));
+		shell.type("print now-$HISTCMD-$#history \"$history[1]\" ${${history[$HISTCMD]}[1,5]}.\r");
+		EXPECT_TRUE(shell.wait_for("now-5-4 echo first-$((1+1)) print.")) << shell.uncoloured();
+		ASSERT_TRUE(shell.wait_for(kPrompt, 5));
+		shell.type("r pushed=again 3\r");
+		EXPECT_TRUE(shell.wait_for("again-4")) << shell.uncoloured();
+		ASSERT_TRUE(shell.wait_for(kPrompt, 6));
+		shell.type("\x04");
+		EXPECT_TRUE(shell.reap().has_value()) << "Ctrl-D did not end the session";
+	}
+
+	lesh::ui::history::store storage;
+	ASSERT_FALSE(storage.open(home.history_dir()).directory_unusable);
+	std::vector<std::string> entries;
+	storage.for_each_newest_first([&](std::string_view entry) {
+		entries.emplace_back(entry);
+		return true;
+	});
+	ASSERT_EQ(entries.size(), 6u);
+	EXPECT_EQ(entries.front(), "echo again-$((2+2))");
+	EXPECT_EQ(entries[3], "echo pushed-$((2+2))");
+}
+
+// `print -z` (#347): what the next prompt starts with, cursor at its end.
+TEST(UiPty, PrintZFillsTheNextLine) {
+	const scratch_home home{kRc};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt));
+	shell.type("print -z 'echo set-$((1+1))'\r");
+	ASSERT_TRUE(shell.wait_for(kPrompt, 2));
+	shell.type("-aside\r");
+	EXPECT_TRUE(shell.wait_for("set-2-aside")) << shell.uncoloured();
+	ASSERT_TRUE(shell.wait_for(kPrompt, 3));
+	shell.type("print -z one; print -z two; read -z x; print got-$x-$#x; read -z\r");
+	EXPECT_TRUE(shell.wait_for("got-two-3")) << shell.uncoloured();
+	ASSERT_TRUE(shell.wait_for(kPrompt, 4));
+	shell.type("\x04");
+	EXPECT_TRUE(shell.reap().has_value()) << "Ctrl-D did not end the session";
 }
 
 TEST(UiPty, ControlCCancelsTheLineAndLeavesTheStatusAt130) {
@@ -8887,14 +8947,15 @@ TEST(UiPtyExecution, ZleDashFRunsItsHandlerWhileALineIsTypedInBothModes) {
 }
 
 // #488. What the hooks of the line write into $HOME/log, once `last` is in it.
-std::string log_until(const scratch_home& home, std::string_view last) {
+// The terminal is read meanwhile: a shell that changes its modes waits for that.
+std::string log_until(shell_on_a_pty& shell, const scratch_home& home, std::string_view last) {
 	std::string text;
 	for (int tries = 0; tries < 1000; ++tries) {
 		std::ifstream from{home.path() + "/log"};
 		text.assign(std::istreambuf_iterator<char>{from}, {});
 		if (text.find(last) != std::string::npos)
 			break;
-		::usleep(10'000);
+		(void)shell.wait_for("\x01not shown\x01", 1, std::chrono::milliseconds{10});
 	}
 	return text;
 }
@@ -8929,11 +8990,11 @@ TEST(UiPtyExecution, TheHooksOfTheLineRunInZshsOrderInBothModes) {
 		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": saw: " << shell.seen();
 		shell.type("echo a-$((1 + 1))\r");
 		ASSERT_TRUE(shell.wait_for("a-2")) << mode_name(execution) << ": saw: " << shell.seen();
-		(void)log_until(home, "preexec echo a-$((1 + 1))");
+		(void)log_until(shell, home, "preexec echo a-$((1 + 1))");
 		shell.type("\x1b");
-		(void)log_until(home, "select");
+		(void)log_until(shell, home, "select");
 		shell.type("k");
-		const std::string log = log_until(home, "history <");
+		const std::string log = log_until(shell, home, "history <");
 		EXPECT_TRUE(in_order(log, {"precmd\n", "init <> main n=0\n", "redraw <", "finish <echo a-$((1 + 1))>\n",
 		                           "preexec echo a-$((1 + 1))\n", "precmd\n", "init <> main n=0\n",
 		                           "select main-vicmd\n", "history <echo a-$((1 + 1))>\n"}))
@@ -8963,8 +9024,8 @@ TEST(UiPtyExecution, AddZleHookWidgetRunsTheWidgetsInTurnInBothModes) {
 		shell.type("echo x-$((1 + 1))\r");
 		ASSERT_TRUE(shell.wait_for("x-2")) << mode_name(execution) << ": saw: " << shell.seen();
 		ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << mode_name(execution) << ": saw: " << shell.seen();
-		const std::string log = log_until(home, "b\nprecmd");
-		EXPECT_EQ(log.substr(0, 32), "precmd\nuser\na zle-line-init\nb\npr") << mode_name(execution);
+		const std::string log = log_until(shell, home, "b\nprecmd");
+		EXPECT_EQ(log.substr(0, 18), "precmd\nuser\na a\nb\n") << mode_name(execution);
 		EXPECT_EQ(log.find("c\n"), std::string::npos) << mode_name(execution) << log;
 	}
 }
@@ -8989,14 +9050,14 @@ TEST(UiPtyExecution, AWidgetCallsAWidgetOnTheSameLineInBothModes) {
 		ASSERT_TRUE(shell.alive()) << mode_name(execution);
 		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": saw: " << shell.seen();
 		shell.type("\x14");
-		EXPECT_TRUE(in_order(log_until(home, "active"),
-		                     {"in a b c in2 1 none\n", "st 3 aXbc 2 out\n", "in z in2 2 4\n", "cut bc\n",
+		EXPECT_TRUE(in_order(log_until(shell, home, "active"),
+		                     {"in a b c out 1 none\n", "st 3 aXbc 2 out\n", "in z in2 2 4\n", "cut bc\n",
 		                      "line aXXbcbc\n", "nope 1\n", "active 0\n"}))
 			<< mode_name(execution);
 		shell.type("\x02\x10");
-		EXPECT_TRUE(in_order(log_until(home, "region"), {"region 1 3 1\n"})) << mode_name(execution);
+		EXPECT_TRUE(in_order(log_until(shell, home, "region"), {"region 1 3 1\n"})) << mode_name(execution);
 		shell.type("\x06qz");
-		EXPECT_TRUE(in_order(log_until(home, "read"), {"read qz 0\n"})) << mode_name(execution);
+		EXPECT_TRUE(in_order(log_until(shell, home, "read"), {"read qz 0\n"})) << mode_name(execution);
 		shell.type("\x0f");
 		EXPECT_TRUE(shell.wait_for_uncoloured("message-42")) << mode_name(execution) << ": saw: " << shell.seen();
 		shell.type("\x12");
@@ -9021,7 +9082,7 @@ TEST(UiPtyExecution, ASequenceThatGoesNowhereRunsItsLongestStartInBothModes) {
 		ASSERT_TRUE(shell.alive()) << mode_name(execution);
 		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": saw: " << shell.seen();
 		shell.type("ciwcizz");
-		EXPECT_TRUE(in_order(log_until(home, "end:z\nend:z"), {"three:ciw\n", "one:c\n", "end:z\n", "end:z\n"}))
+		EXPECT_TRUE(in_order(log_until(shell, home, "end:z\nend:z"), {"three:ciw\n", "one:c\n", "end:z\n", "end:z\n"}))
 			<< mode_name(execution);
 	}
 }

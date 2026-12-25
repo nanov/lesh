@@ -559,6 +559,50 @@ ansi_c_step decode_ansi_c_escape(std::string_view body, size_t at) noexcept {
 	return two('\\', e);
 }
 
+ansi_c_step decode_zsh_escape(std::string_view body, size_t at) noexcept {
+	const char letter = body[at] == '\\' && at + 1 < body.size() ? body[at + 1] : '\0';
+	if (letter == 'C' || letter == 'M') [[unlikely]] {
+		// zsh's getkeystring: `meta` is 2 when `\C` came first, so the high bit
+		// is set before the control mask.
+		int meta = 0;
+		bool control = false;
+		size_t p = at;
+		while (p + 1 < body.size() && body[p] == '\\' && (body[p + 1] == 'C' || body[p + 1] == 'M')) {
+			if (body[p + 1] == 'C')
+				control = true;
+			else
+				meta = control ? 2 : 1;
+			p += p + 2 < body.size() && body[p + 2] == '-' ? 3 : 2;
+		}
+		ansi_c_step step;
+		if (p < body.size() && p - at < 200) {
+			step = decode_zsh_escape(body, p);
+			uint8_t& byte = step.bytes[0];
+			if (meta == 2)
+				byte |= 0x80;
+			if (control)
+				byte = byte == '?' ? 0x7f : static_cast<uint8_t>(byte & 0x9f);
+			if (meta == 1)
+				byte |= 0x80;
+			step.truncates = step.count == 1 && byte == 0;
+		}
+		step.consumed = static_cast<uint8_t>(step.consumed + (p - at));
+		return step;
+	}
+	ansi_c_step step = decode_ansi_c_escape(body, at);
+	if (step.count == 2 && step.bytes[0] == '\\') {
+		step.count = 1;
+		step.bytes[0] = step.bytes[1];
+		if (letter == 'x' || letter == 'u' || letter == 'U') {
+			step.bytes[0] = 0;
+			step.truncates = true;
+		}
+	} else if (step.truncates) {
+		step.count = 1;
+	}
+	return step;
+}
+
 uint32_t lexer::skip_dollar_single_quote(uint32_t at, bool* terminated) const noexcept {
 	if (terminated != nullptr)
 		*terminated = false;
@@ -714,6 +758,55 @@ uint32_t lexer::skip_quoted_or_expansion(uint32_t at, bool inside_double_quotes,
 		// a `${...}` or an arithmetic expression they are ordinary text.
 		const bool command_list = cur.closer == ')' && !cur.arithmetic;
 		const char c = _source[p];
+		// `case` and `esac` are reserved WHERE A COMMAND COULD BEGIN and nowhere
+		// else, so this reads a whole word and asks the position - `$(echo case)` is
+		// one word today and has to stay one. The `in` is required before a `)` is
+		// treated as a pattern's: without it `$(echo $(echo a) case)`, where `case`
+		// is an ARGUMENT that happens to follow a paren, would lose its own closer.
+		//
+		// Only where a word BEGINS, and only as far as four letters. Every `c`, `i`
+		// and `e` used to read to the end of its word, so a long word of them made
+		// the scan quadratic - `x=$(echo eeee...)` took five seconds at 100,000
+		// bytes (#272 B-18) - and `xcase` was read as `case`.
+		//
+		// Asked first: of the bytes the table stops at, only these are letters, and
+		// no other test below is about one.
+		if (c >= 'c' && c <= 'i') {
+			if (command_list && (p == at || is_word_terminator(_source[p - 1]))) {
+				uint32_t w = p;
+				while (w < _source.size() && w - p <= 4 && _source[w] >= 'a' && _source[w] <= 'z')
+					++w;
+				const bool whole = w >= _source.size() || is_word_terminator(_source[w]);
+				const std::string_view word = whole ? _source.substr(p, w - p) : std::string_view{};
+				if (word == "case" && starts_a_command(p, at)) {
+					// Saturating rather than wrapping. A count that wrapped to zero would
+					// hand a pattern's paren back to the substitution and mis-scan; stuck at
+					// the ceiling the construct is reported UNTERMINATED instead, which is
+					// the same answer kMaxScanNesting gives to input this will not follow.
+					if (cur.awaiting_in < 255)
+						++cur.awaiting_in;
+					p = w;
+					continue;
+				}
+				if (word == "in" && cur.awaiting_in > 0) {
+					--cur.awaiting_in;
+					if (cur.open_cases < 255)
+						++cur.open_cases;
+					p = w;
+					continue;
+				}
+				if (word == "esac" && starts_a_command(p, at)) {
+					if (cur.open_cases > 0)
+						--cur.open_cases;
+					else if (cur.awaiting_in > 0)
+						--cur.awaiting_in;
+					p = w;
+					continue;
+				}
+			}
+			++p;
+			continue;
+		}
 		// A backslash consumes the next byte for DELIMITING purposes wherever it
 		// appears, which is what makes `\`` not close a backquote and `\"` not close
 		// a quoted string. What it MEANS is the expander's business.
@@ -875,49 +968,6 @@ uint32_t lexer::skip_quoted_or_expansion(uint32_t at, bool inside_double_quotes,
 			pending_count = first;
 			continue;
 		}
-		// `case` and `esac` are reserved WHERE A COMMAND COULD BEGIN and nowhere
-		// else, so this reads a whole word and asks the position - `$(echo case)` is
-		// one word today and has to stay one. The `in` is required before a `)` is
-		// treated as a pattern's: without it `$(echo $(echo a) case)`, where `case`
-		// is an ARGUMENT that happens to follow a paren, would lose its own closer.
-		//
-		// Only where a word BEGINS, and only as far as four letters. Every `c`, `i`
-		// and `e` used to read to the end of its word, so a long word of them made
-		// the scan quadratic - `x=$(echo eeee...)` took five seconds at 100,000
-		// bytes (#272 B-18) - and `xcase` was read as `case`.
-		if (command_list && (c == 'c' || c == 'i' || c == 'e') &&
-		    (p == at || is_word_terminator(_source[p - 1]))) {
-			uint32_t w = p;
-			while (w < _source.size() && w - p <= 4 && _source[w] >= 'a' && _source[w] <= 'z')
-				++w;
-			const bool whole = w >= _source.size() || is_word_terminator(_source[w]);
-			const std::string_view word = whole ? _source.substr(p, w - p) : std::string_view{};
-			if (word == "case" && starts_a_command(p, at)) {
-				// Saturating rather than wrapping. A count that wrapped to zero would
-				// hand a pattern's paren back to the substitution and mis-scan; stuck at
-				// the ceiling the construct is reported UNTERMINATED instead, which is
-				// the same answer kMaxScanNesting gives to input this will not follow.
-				if (cur.awaiting_in < 255)
-					++cur.awaiting_in;
-				p = w;
-				continue;
-			}
-			if (word == "in" && cur.awaiting_in > 0) {
-				--cur.awaiting_in;
-				if (cur.open_cases < 255)
-					++cur.open_cases;
-				p = w;
-				continue;
-			}
-			if (word == "esac" && starts_a_command(p, at)) {
-				if (cur.open_cases > 0)
-					--cur.open_cases;
-				else if (cur.awaiting_in > 0)
-					--cur.awaiting_in;
-				p = w;
-				continue;
-			}
-		}
 		// A bare paren or brace nests the construct it belongs to, which is how
 		// `$(a $(b) c)` and `${x-${y}}` were counted before there was a stack.
 		if (c == '(' && cur.closer == ')') {
@@ -927,8 +977,11 @@ uint32_t lexer::skip_quoted_or_expansion(uint32_t at, bool inside_double_quotes,
 			open(')', 1, cur.ordinary_single, cur.arithmetic);
 			continue;
 		}
-		// A bare BRACE does not: `${x#{}` trims a `{`, and dash and bash both close
-		// `${...}` at its first unquoted `}` (#272 B-15). Only a `${` nests, above.
+		// A bare BRACE nests only in zsh, outside double quotes; see nest_braces.
+		if (c == '{' && cur.closer == '}' && !cur.ordinary_single && !_flat_braces) {
+			open('}', 1, /*single_is_ordinary=*/false);
+			continue;
+		}
 		++p;
 	}
 	if (terminated != nullptr)
@@ -1275,6 +1328,10 @@ token lexer::lex_word(lex_mode mode) noexcept {
 			_position = past_continuations(_position + 1) + 1;
 			int depth = 1;
 			while (!at_end() && depth > 0) {
+				if (!kScanStop[static_cast<unsigned char>(peek())]) [[likely]] {
+					++_position;
+					continue;
+				}
 				// A quote inside the braces is a quote, so a `}` inside it does NOT
 				// close the expansion: `${e=a"b"c}` ends at the last brace and
 				// `${a+\}}` at the second. Counted braces alone stopped at the first.
@@ -1292,9 +1349,11 @@ token lexer::lex_word(lex_mode mode) noexcept {
 						continue;
 					}
 				}
-				// A bare `{` does not nest: dash and bash close at the first unquoted
-				// `}`, so `${x#{}` trims a brace (#272 B-15).
-				if (peek() == '}') --depth;
+				// A bare `{` nests in zsh; see nest_braces.
+				if (peek() == '}')
+					--depth;
+				else if (peek() == '{' && !_flat_braces)
+					++depth;
 				++_position;
 			}
 			if (depth > 0) {
@@ -1637,6 +1696,10 @@ token lexer::lex_word_segment(lex_mode mode) noexcept {
 			_position = at_next + 1;
 			int depth = 1;
 			while (!at_end() && depth > 0) {
+				if (!kScanStop[static_cast<unsigned char>(peek())]) [[likely]] {
+					++_position;
+					continue;
+				}
 				if (peek() == '\\' && _position + 1 < _source.size()) {
 					_position += 2;
 					continue;
@@ -1650,9 +1713,11 @@ token lexer::lex_word_segment(lex_mode mode) noexcept {
 						continue;
 					}
 				}
-				// A bare `{` does not nest: dash and bash close at the first unquoted
-				// `}`, so `${x#{}` trims a brace (#272 B-15).
-				if (peek() == '}') --depth;
+				// A bare `{` nests in zsh, outside double quotes; see nest_braces.
+				if (peek() == '}')
+					--depth;
+				else if (peek() == '{' && !_flat_braces && !quotes_are_bytes)
+					++depth;
 				++_position;
 			}
 			if (depth > 0) {

@@ -132,7 +132,7 @@ builtin_result builtin_zcompile(shell_state& state, char** argv) {
 			for (const std::string_view name : state.function_names()) {
 				bool wanted = at[1] == nullptr;
 				for (char** pattern = at + 1; !wanted && *pattern != nullptr; ++pattern)
-					wanted = pattern_match(*pattern, name);
+					wanted = state.name_matches(*pattern, name);
 				if (!wanted || !asked_for(name))
 					continue;
 				any = true;

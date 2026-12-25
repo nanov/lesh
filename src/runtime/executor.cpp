@@ -9,6 +9,7 @@
 #include "runtime/modifiers.h"
 #include "runtime/name_filter.h"
 #include "runtime/builtins.h"
+#include "runtime/nul_values.h"
 #include "runtime/own_functions.h"
 #include "runtime/pattern.h"
 #include "runtime/prompt_escapes.h"
@@ -6675,10 +6676,8 @@ bool tree_walking_executor::try_run_function(const tree& t, tl::arena_array<char
 	// A call is a SCOPE for `local` (#285): whatever the body hid is put back
 	// when it returns, by however the body ended.
 	_state.enter_function_scope();
-	if (_function_has_prefix) [[unlikely]] {
-		_function_has_prefix = false;
-		_state.scope_takes_prefix();
-	}
+	if (_call_notes != 0) [[unlikely]]
+		take_call_notes(argv);
 	// zsh's getopts frame, by the caller's posixbuiltins; put back after the
 	// call's locals, so a `local OPTIND` is gone before the caller's returns.
 	shell_state::optind_frame optind;
@@ -7149,12 +7148,8 @@ public:
 	operand_scope(const operand_scope&) = delete;
 	operand_scope& operator=(const operand_scope&) = delete;
 	~operand_scope() {
-		auto& operands = _state.declaration_operands();
-		if (operands.empty()) [[likely]]
-			return;
-		tl::erase_if(operands, [&](const shell_state::declaration_operand& op) {
-			return op.index < _argv.size() && _argv[op.index] == op.text;
-		});
+		if (!_state.declaration_operands().empty()) [[unlikely]]
+			_state.drop_operands({_argv.data(), _argv.size()});
 	}
 
 private:
@@ -7342,13 +7337,34 @@ bool tree_walking_executor::build_argv(const tree& t, node_index n,
 	// Each operand is told by the very string argv holds its name in, so a
 	// builtin can only ever take its own command's - and the command's
 	// operand_scope drops them when it is over, whether it ran or not.
-	if (!operands.empty()) [[unlikely]] {
-		for (auto& op : operands) {
-			op.text = argv[op.index];
-			_state.declaration_operands().push_back(std::move(op));
-		}
-	}
+	if (!operands.empty() || nul_in_values) [[unlikely]]
+		publish_operands(operands, argv, {fields.data(), fields.size()});
 	return true;
+}
+
+void tree_walking_executor::publish_operands(tl::vector<shell_state::declaration_operand>& operands,
+                                             const tl::arena_array<char*>& argv,
+                                             std::span<const std::string_view> fields) {
+	for (auto& op : operands) {
+		op.text = argv[op.index];
+		_state.declaration_operands().push_back(std::move(op));
+	}
+	if (!nul_in_values)
+		return;
+	for (const std::string_view f : fields) {
+		if (!holds_nul(f))
+			continue;
+		_state.note_nul_word(f);
+		_call_notes |= call_nuls;
+	}
+}
+
+void tree_walking_executor::take_call_notes(const tl::arena_array<char*>& argv) {
+	if ((_call_notes & call_prefix) != 0)
+		_state.scope_takes_prefix();
+	_call_notes = _state.has_nul_words() ? call_nuls : 0;
+	if (_call_notes != 0)
+		_state.set_nul_positional(argv.data() + 1);
 }
 
 tree_walking_executor::spawned
@@ -7621,7 +7637,7 @@ bool tree_walking_executor::bash_target_may_split(std::string_view text) const {
 	return false;
 }
 
-bool tree_walking_executor::may_glob(std::string_view text) const noexcept {
+bool tree_walking_executor::may_glob(std::string_view text, bool splits) const noexcept {
 	const bool values = _state.opts().on(zsh_opt::opt::globsubst);
 	for (size_t i = 0; i < text.size(); ++i) {
 		switch (text[i]) {
@@ -7663,6 +7679,8 @@ bool tree_walking_executor::may_glob(std::string_view text) const noexcept {
 					}
 					break;
 				}
+				if (splits && open == '(' && text.substr(i + 1, 2) != "((")
+					return true;
 				const char close = open == '{' ? '}' : ')';
 				int depth = 0;
 				for (++i; i < text.size(); ++i) {
@@ -10794,7 +10812,8 @@ inline bool tree_walking_executor::run_function_command(
 	if (bound) {
 		_state.begin_prefix();
 		refused = !bind_prefix(assignments);
-		_function_has_prefix = !refused;
+		if (!refused)
+			_call_notes |= call_prefix;
 	} else if (ok && !assignments.empty()) {
 		refused = !apply_prefix(assignments, /*persist=*/false, /*exports=*/true);
 	}
@@ -10807,7 +10826,7 @@ inline bool tree_walking_executor::run_function_command(
 		ran = try_run_function(t, argv, status, nothing_ran ? function : nullptr);
 	restore_prefix(restore_vars);
 	if (bound) {
-		_function_has_prefix = false;
+		_call_notes &= static_cast<uint8_t>(~call_prefix);
 		_state.end_prefix();
 	}
 	if (redirected)
@@ -11519,7 +11538,7 @@ int tree_walking_executor::run_pipeline_stage(const tree& t, node_index stage, b
 			_state.begin_prefix();
 			if (!bind_prefix(assignments))
 				return assignment_error();
-			_function_has_prefix = true;
+			_call_notes |= call_prefix;
 		} else if (!apply_prefix(assignments, /*persist=*/true, function != nullptr)) {
 			return assignment_error();
 		}

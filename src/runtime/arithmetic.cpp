@@ -1765,6 +1765,16 @@ private:
 		const char* const stop = name_end(_p + 1);
 		const std::string_view name{_p, static_cast<size_t>(stop - _p)};
 		_p = stop;
+		// `#name[sub]` is 0 in zsh: it looks for a parameter of that whole name.
+		if (_p != _end && *_p == '[') [[unlikely]] {
+			for (int open = 0; _p != _end;) {
+				const char c = *_p++;
+				open += c == '[' ? 1 : c == ']' ? -1 : 0;
+				if (open == 0)
+					break;
+			}
+			return {};
+		}
 		std::string_view text;
 		if (!_live || !_vars.read_text(name, text) || text.empty())
 			return {};

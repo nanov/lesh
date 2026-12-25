@@ -105,7 +105,7 @@ builtin_result zsh_alias(shell_state& state, char** argv) {
 		const auto rows = state.aliases(kind);
 		for (; *at != nullptr; ++at)
 			for (const auto& row : rows)
-				if (wanted(row.name) && pattern_match(*at, row.name))
+				if (wanted(row.name) && state.name_matches(*at, row.name))
 					put(row);
 		return {0};
 	}
@@ -167,11 +167,13 @@ builtin_result zsh_unalias(shell_state& state, char** argv) {
 		ok = false;
 		for (; *at != nullptr; ++at)
 			for (const tl::small_string& name : names)
-				if (pattern_match(*at, name.view()))
+				if (state.name_matches(*at, name.view()))
 					ok = remove(name.view()) || ok;
 	} else {
 		for (; *at != nullptr; ++at)
-			if (!remove(*at)) {
+			// zsh starts with these two, and a .zshrc takes them away.
+			if (!remove(*at) && std::strcmp(*at, "run-help") != 0 &&
+			    std::strcmp(*at, "which-command") != 0) {
 				report_zsh(who, "no such hash table element: %s", *at);
 				ok = false;
 			}

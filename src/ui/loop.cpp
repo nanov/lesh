@@ -894,6 +894,7 @@ void event_loop::settle_save_under() {
 
 void event_loop::attach_registry(leshper::registry& reg) noexcept {
 	_registry = &reg;
+	_editor_console.set_stack(reg.pushed);
 	note_terminal_colors();
 }
 

@@ -4,6 +4,7 @@
 #include "runtime/arithmetic.h"
 
 #include "runtime/diagnostic.h"
+#include "runtime/nul_values.h"
 #include "runtime/option_word.h"
 #include "runtime/escape.h"
 #include "runtime/output_sink.h"
@@ -185,6 +186,7 @@ struct directory_opts {
 	cd_mode mode = cd_mode::unspecified;   // POSIX: the default is -L
 	bool require_pwd = false;          // -e
 	bool quiet = false;                // cd -q: no chpwd (#368)
+	bool no_links = false;             // cd -s: not through a symlink
 };
 
 constexpr auto kCd = args::spec<directory_opts>(
@@ -195,7 +197,9 @@ constexpr auto kCd = args::spec<directory_opts>(
 	args::option{'e', args::field<&directory_opts::require_pwd>}
 		.help("with -P, fail when the new working directory cannot be determined"),
 	args::option{'q', args::field<&directory_opts::quiet>}
-		.help("do not run the chpwd hook"));
+		.help("do not run the chpwd hook"),
+	args::option{'s', args::field<&directory_opts::no_links>}
+		.help("refuse a path that goes through a symbolic link"));
 
 constexpr auto kPwd = args::spec<directory_opts>(
 	args::option{'L', args::field<&directory_opts::mode>, cd_mode::logical}
@@ -481,7 +485,7 @@ bool is_stack_word(const char* word) noexcept {
 
 // `cd` itself. `stack_move` is pushd's and popd's own move, which autopushd
 // leaves alone: they keep the stack themselves.
-builtin_result cd_to(shell_state& state, char** argv, bool stack_move) {
+builtin_result cd_to(shell_state& state, char** argv, bool stack_move, const char* who = "cd") {
 	// zsh's `cd +N` and `cd -N` (#415): an entry of the directory stack, unless
 	// posixcd (on in the sh, ksh and bash presets), where `+1` is a pathname
 	// and `-1` an option as POSIX has it. A `-N` among the option words ends
@@ -509,14 +513,14 @@ builtin_result cd_to(shell_state& state, char** argv, bool stack_move) {
 	if (stack_word != nullptr)
 		*stack_word = hidden;
 	if (parsed.err)
-		return {report_option_error("cd", parsed.err)};
+		return {report_option_error(who, parsed.err)};
 	// zsh words a failed cd as it words every failed call, and answers 1.
 	const bool zsh_words = state.opts().on(zsh_opt::opt::zshdiagnostics);
 	// 2 in sh, dash's; 1 in bash.
 	const int failure = state.current_emulation().shell == emulation::bash ? 1 : 2;
-	const auto failed = [zsh_words, failure](std::string_view subject, int error) -> builtin_result {
+	const auto failed = [zsh_words, failure, who](std::string_view subject, int error) -> builtin_result {
 		if (zsh_words) {
-			report_zsh_errno("cd", error, subject);
+			report_zsh_errno(who, error, subject);
 			return {1};
 		}
 		report("cd: %.*s: %s", static_cast<int>(subject.size()), subject.data(),
@@ -540,7 +544,7 @@ builtin_result cd_to(shell_state& state, char** argv, bool stack_move) {
 	const bool like_zsh = state.like_zsh();
 	const char* const replacement = like_zsh && argv[at] != nullptr ? argv[at + 1] : nullptr;
 	if (replacement != nullptr) [[unlikely]] {
-		if (zsh_refuses_count(state, "cd", parsed.rest, 0, 2))
+		if (zsh_refuses_count(state, who, parsed.rest, 0, 2))
 			return kZshRefused;
 	} else if (argc_of(argv) - at > 1) {
 		report("cd: too many operands");
@@ -556,7 +560,7 @@ builtin_result cd_to(shell_state& state, char** argv, bool stack_move) {
 		const tl::string here = state.logical_working_directory();
 		const size_t found = here.view().find(old);
 		if (found == std::string_view::npos) {
-			report_zsh("cd", "string not in pwd: %s", argv[at]);
+			report_zsh(who, "string not in pwd: %s", argv[at]);
 			return kZshRefused;
 		}
 		operand.assign(here.view().substr(0, found));
@@ -571,7 +575,7 @@ builtin_result cd_to(shell_state& state, char** argv, bool stack_move) {
 		const auto& stack = state.directory_stack();
 		from_stack = stack_index(state, argv[at], stack.size() + 1, is_index);
 		if (from_stack < 0) {
-			stack_complain(state, "cd", "no such entry in dir stack");
+			stack_complain(state, who, "no such entry in dir stack");
 			return {1};
 		}
 		operand = from_stack == 0 ? state.logical_working_directory()
@@ -689,6 +693,29 @@ builtin_result cd_to(shell_state& state, char** argv, bool stack_move) {
 			next_pwd = shell == emulation::bash ? curpath : previous_pwd;
 		return true;
 	};
+	// -s: every part of the path that was given is a directory of its own.
+	if (parsed.opts.no_links) [[unlikely]] {
+		tl::string path;
+		tl::string offender;
+		if (!canonicalize_logical(curpath, path, offender, trusted))
+			return failed(operand, errno);
+		const std::string_view text = path.view();
+		size_t from = 0;
+		if (trusted != 0 && text.starts_with(previous_pwd.view()) &&
+		    (text.size() == previous_pwd.size() || text[previous_pwd.size()] == '/'))
+			from = previous_pwd.size();
+		else if (trusted != 0 && previous_pwd.view().starts_with(text))
+			from = text.size();
+		while (from < text.size()) {
+			from = std::min(text.find('/', from + 1), text.size());
+			struct ::stat found{};
+			const tl::string part{text.substr(0, from)};
+			if (::lstat(part.c_str(), &found) != 0)
+				return failed(operand, errno);
+			if (!S_ISDIR(found.st_mode))
+				return failed(operand, ENOTDIR);
+		}
+	}
 	if (mode == cd_mode::physical) {
 		// -P: the kernel does the resolving, and PWD is read BACK from it. That is
 		// the whole difference - by the time getcwd answers, every symlink in curpath
@@ -809,7 +836,7 @@ builtin_result cd_to(shell_state& state, char** argv, bool stack_move) {
 constexpr builtin_result kBashDiscards{1, control_flow::exit_shell, 1, failure_kind::discards};
 
 builtin_result builtin_cd(shell_state& state, char** argv) {
-	return cd_to(state, argv, false);
+	return cd_to(state, argv, false, std::strcmp(argv[0], "chdir") == 0 ? "chdir" : "cd");
 }
 
 // --- test and [ --------------------------------------------------------------
@@ -954,8 +981,13 @@ bool test_integer(std::string_view text, int64_t& out) {
 	return true;
 }
 
+// An operand's text, NULs in it included (#471); the sh preset's has none.
+std::string_view test_text(const char* word) noexcept {
+	return t_test_shell != nullptr ? t_test_shell->argument(word) : std::string_view{word};
+}
+
 bool test_unary(std::string_view op, const char* operand, test_failure& fail) {
-	const std::string_view text{operand};
+	const std::string_view text = test_text(operand);
 	if (op == "-n")
 		return !text.empty();
 	if (op == "-z")
@@ -1031,8 +1063,8 @@ bool test_unary(std::string_view op, const char* operand, test_failure& fail) {
 
 bool test_binary(const char* left, std::string_view op, const char* right,
                  bool newer_than_missing, test_failure& fail) {
-	const std::string_view a{left};
-	const std::string_view b{right};
+	const std::string_view a = test_text(left);
+	const std::string_view b = test_text(right);
 	if (op.size() < 3) {
 		if (op == "=" || op == "==")
 			return a == b;
@@ -1103,7 +1135,7 @@ bool test_binary(const char* left, std::string_view op, const char* right,
 // The POSIX count rules for one and two arguments, used by the three- and
 // four-argument rules too - which is why they are functions rather than inline
 // branches: `test ! ! ""` is the two-argument rule applied inside the three.
-bool test_one(const char* arg) { return std::string_view{arg}.size() != 0; }
+bool test_one(const char* arg) { return !test_text(arg).empty(); }
 
 bool test_two(char** args, test_failure& fail) {
 	const std::string_view op{args[0]};
@@ -1341,13 +1373,47 @@ namespace {
 // cd's own diagnostic stands; the status is zsh's 1 rather than cd's 2.
 // Quiet, because zsh runs `chpwd` once the stack has moved too (#368): the
 // caller runs it, through `moved_directory`.
-builtin_result change_directory(shell_state& state, const tl::string& dir) {
+// `letters` are pushd's and popd's own of cd's options.
+builtin_result change_directory(shell_state& state, const tl::string& dir, const char* who = "cd",
+                                std::string_view letters = {}) {
 	char cd[] = "cd";
-	char quiet[] = "-q";
+	char quiet[8] = "-q";
+	letters.copy(quiet + 2, sizeof quiet - 3);
 	char dashes[] = "--";
 	tl::string target = dir;
 	char* argv[] = {cd, quiet, dashes, target.data(), nullptr};
-	return {cd_to(state, argv, true).status != 0 ? 1 : 0};
+	return {cd_to(state, argv, true, who).status != 0 ? 1 : 0};
+}
+
+// The `-qsLP` of zsh's pushd and popd: past them, `at` is the operand. Any
+// other word is one.
+struct stack_options {
+	char letters[5] = {};  // for cd, each letter once
+	bool quiet = false;
+};
+stack_options read_stack_options(char** argv, size_t& at) {
+	stack_options o;
+	size_t n = 0;
+	for (; argv[at] != nullptr && argv[at][0] == '-' && argv[at][1] != '\0'; ++at) {
+		const std::string_view word{argv[at] + 1};
+		if (word == "-") {
+			++at;
+			break;
+		}
+		if (word.find_first_not_of("qsLP") != std::string_view::npos)
+			break;
+		for (const char c : word) {
+			o.quiet = o.quiet || c == 'q';
+			if (c == 'L' || c == 'P')
+				n = static_cast<size_t>(std::remove_if(o.letters, o.letters + n, [](char had) {
+					return had == 'L' || had == 'P';
+				}) - o.letters);
+			if (std::string_view{o.letters, n}.find(c) == std::string_view::npos)
+				o.letters[n++] = c;
+		}
+	}
+	o.letters[n] = '\0';
+	return o;
 }
 
 // Whether pushd and popd print the stack after a move: interactively, unless
@@ -1631,8 +1697,7 @@ builtin_result builtin_pushd(shell_state& state, char** argv) {
 	if (state.current_emulation().shell == emulation::bash)
 		return bash_pushd(state, argv);
 	size_t i = 1;
-	if (argv[i] != nullptr && std::strcmp(argv[i], "--") == 0)
-		++i;
+	const stack_options o = read_stack_options(argv, i);
 	auto& stack = state.directory_stack();
 	const tl::string here = state.logical_working_directory();
 	if (argv[i] != nullptr && argv[i + 1] != nullptr) {
@@ -1674,7 +1739,7 @@ builtin_result builtin_pushd(shell_state& state, char** argv) {
 			whole.push_back(dir);
 		std::rotate(whole.begin(), whole.begin() + rotate, whole.end());
 		target = whole.front();
-		const builtin_result moved = change_directory(state, target);
+		const builtin_result moved = change_directory(state, target, "pushd", o.letters);
 		if (moved.status != 0)
 			return moved;
 		stack.clear();
@@ -1683,11 +1748,11 @@ builtin_result builtin_pushd(shell_state& state, char** argv) {
 		drop_pwd_copy(state);
 		if (stack_announced(state))
 			print_stack(state, false);
-		return moved_directory(state);
+		return o.quiet ? builtin_result{0} : moved_directory(state);
 	} else {
 		target = argv[i];
 	}
-	const builtin_result moved = change_directory(state, target);
+	const builtin_result moved = change_directory(state, target, "pushd", o.letters);
 	if (moved.status != 0) {
 		if (argv[i] == nullptr && !to_home)
 			stack.insert(stack.begin(), target);
@@ -1697,15 +1762,14 @@ builtin_result builtin_pushd(shell_state& state, char** argv) {
 	drop_pwd_copy(state);
 	if (stack_announced(state))
 		print_stack(state, false);
-	return moved_directory(state);
+	return o.quiet ? builtin_result{0} : moved_directory(state);
 }
 
 builtin_result builtin_popd(shell_state& state, char** argv) {
 	if (state.current_emulation().shell == emulation::bash)
 		return bash_popd(state, argv);
 	size_t i = 1;
-	if (argv[i] != nullptr && std::strcmp(argv[i], "--") == 0)
-		++i;
+	const stack_options o = read_stack_options(argv, i);
 	auto& stack = state.directory_stack();
 	if (stack.empty()) {
 		stack_complain(state, "popd", "directory stack empty");
@@ -1728,14 +1792,14 @@ builtin_result builtin_popd(shell_state& state, char** argv) {
 		}
 	}
 	const tl::string target = stack.front();
-	const builtin_result moved = change_directory(state, target);
+	const builtin_result moved = change_directory(state, target, "popd", o.letters);
 	if (moved.status != 0)
 		return moved;
 	stack.erase(stack.begin());
 	drop_pwd_copy(state);
 	if (stack_announced(state))
 		print_stack(state, false);
-	return moved_directory(state);
+	return o.quiet ? builtin_result{0} : moved_directory(state);
 }
 
 // bash's `test`: its count rules, and an expression in which a word is an
@@ -1961,6 +2025,43 @@ builtin_result builtin_exit(shell_state& state, char** argv) {
 	return {static_cast<int>(parsed.value), control_flow::exit_shell};
 }
 
+// zsh's `bye`, and `logout`, which only a login shell takes.
+builtin_result builtin_leave(shell_state& state, char** argv) {
+	if (argv[0][0] == 'l' && !state.login_shell()) {
+		report_zsh("logout", "not login shell");
+		return {1, control_flow::exit_shell, 1, failure_kind::aborts};
+	}
+	return builtin_exit(state, argv);
+}
+
+// zsh's `ttyctl`: whether a command's changes to the terminal stay. lesh sets
+// the terminal up again before every prompt, so frozen is what it always is;
+// `-f` and `-u` are for the script that asks.
+builtin_result builtin_ttyctl(shell_state& state, char** argv) {
+	static bool frozen = false;
+	bool asked = true;
+	char** at = argv + 1;
+	for (; *at != nullptr && (*at)[0] == '-' && (*at)[1] != '\0'; ++at) {
+		for (const char* c = *at + 1; *c != '\0'; ++c) {
+			if (*c != 'f' && *c != 'u') {
+				report_zsh("ttyctl", "bad option: -%c", *c);
+				return {1, control_flow::normal, 1, failure_kind::operational};
+			}
+			frozen = *c == 'f';
+			asked = false;
+		}
+	}
+	if (*at != nullptr) {
+		report_zsh("ttyctl", "too many arguments");
+		return {1, control_flow::normal, 1, failure_kind::operational};
+	}
+	if (asked) {
+		output_sink out{state.captured_output()};
+		out.put(frozen ? "tty is frozen\n" : "tty is not frozen\n");
+	}
+	return {0};
+}
+
 // One `export NAME='VALUE'` or `readonly NAME='VALUE'` line, quoted so the shell
 // reads it back as exactly these bytes.
 //
@@ -2030,6 +2131,11 @@ bool wants_typeset(shell_state& state, char** argv) {
 	const emulation shell = state.current_emulation().shell;
 	if (shell == emulation::sh)
 		return false;
+	// zsh's `export` alone lists `name=value`, as its typeset does.
+	// `-p` adds the `export`.
+	if (state.like_zsh() &&
+	    (argv[1] == nullptr || (std::strcmp(argv[1], "-p") == 0 && argv[2] == nullptr)))
+		return true;
 	for (const auto& op : state.declaration_operands())
 		for (size_t i = 1; argv[i] != nullptr; ++i)
 			if (op.text == argv[i])
@@ -2097,13 +2203,18 @@ builtin_result run_declaration(shell_state& state, char** argv, bool make_readon
 	}
 
 	for (; argv[i] != nullptr; ++i) {
-		const std::string_view arg{argv[i]};
+		const std::string_view arg = state.argument(argv[i]);
 		const size_t eq = arg.find('=');
 		const std::string_view name = arg.substr(0, eq);
 		if (!is_name(name))
 			return refuse_name(state, keyword, name);
 		state.keep_temporary(name);
 		if (eq != std::string_view::npos) {
+			if (state.is_array(name) && state.like_zsh()) [[unlikely]] {
+				report_zsh(keyword, "%.*s: inconsistent type for assignment",
+				           static_cast<int>(name.size()), name.data());
+				return {1, control_flow::exit_shell, 1, failure_kind::aborts};
+			}
 			const bool ok = make_readonly ? state.set(name, arg.substr(eq + 1))
 			                              : state.set_exported(name, arg.substr(eq + 1));
 			if (!ok) {
@@ -2194,9 +2305,9 @@ static builtin_result unset_by_pattern(shell_state& state, char** operands, bool
 	}
 	int status = 0;
 	for (; *operands != nullptr; ++operands) {
-		const prepared_pattern pattern = prepare_pattern(*operands);
+		const std::string_view pattern{*operands};
 		for (const tl::string& name : names) {
-			if (!pattern_match(pattern, name))
+			if (!state.name_matches(pattern, name))
 				continue;
 			if (functions) {
 				state.unset_function(name);
@@ -2751,8 +2862,11 @@ builtin_result builtin_set(shell_state& state, char** argv) {
 			list_bash_variables(state, out);
 			return {0};
 		}
-		print_variables(state);
-		return {0};
+		if (!state.like_zsh()) {
+			print_variables(state);
+			return {0};
+		}
+		return builtin_typeset(state, argv);  // zsh's listing, `name=value`
 	}
 	// zsh's `set -A name [value...]` and `set +A name [value...]` (#368):
 	// assign an Array, or with `+` overwrite only its first elements.
@@ -4048,6 +4162,7 @@ struct read_opts {
 	bool characters = false;          // -k[N]: zsh's, N characters (the count stripped first)
 	bool silent = false;              // -s: zsh's and bash's, no echo on a terminal
 	bool nothing = false;             // -n: zsh's completion flag, which reads as without it
+	bool set_aside = false;           // -z: zsh's, the newest line of the buffer stack
 };
 
 constexpr auto kRead = args::spec<read_opts>(
@@ -4074,7 +4189,9 @@ constexpr auto kRead = args::spec<read_opts>(
 	args::option{'s', args::field<&read_opts::silent>}
 		.help("do not echo what is typed at a terminal"),
 	args::option{'n', args::field<&read_opts::nothing>}
-		.help("no effect here (zsh)"));
+		.help("no effect here (zsh)"),
+	args::option{'z', args::field<&read_opts::set_aside>}
+		.help("read what `print -z` or push-line set aside (zsh)"));
 
 // zsh's `-t` takes its number only where one stands: attached, or a next word
 // that begins with a digit. Otherwise it is no wait at all, and the letter is
@@ -4607,10 +4724,21 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 	}
 	if (parsed.err)
 		return {report_option_error("read", parsed.err)};
-	if ((parsed.opts.nothing && !like_zsh) ||
+	if (((parsed.opts.nothing || parsed.opts.set_aside) && !like_zsh) ||
 	    (parsed.opts.silent && state.current_emulation().shell == emulation::sh)) [[unlikely]] {
 		return {report_option_error("read", args::error{args::error_kind::unknown_option,
-		                                                parsed.opts.nothing ? 'n' : 's'})};
+		                                                parsed.opts.nothing     ? 'n'
+		                                                : parsed.opts.set_aside ? 'z' : 's'})};
+	}
+	if (parsed.opts.set_aside) [[unlikely]] {
+		tl::string text;
+		const bool found = state.pop_buffer(text);
+		const std::string_view name = *parsed.rest == nullptr ? "REPLY" : *parsed.rest;
+		if (!state.set(name, text.view())) {
+			shell_state::report_readonly("read", name);
+			return {1};
+		}
+		return {found ? 0 : 1};
 	}
 	const bool raw = parsed.opts.raw;
 	// The delimiter is the rest of the word (`-d:`) or the next one (`-d :`) - the
@@ -4659,6 +4787,8 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 		if (editor_console* const editor = state.editor(); editor != nullptr && editor->editing()) {
 			while (read < want && editor->next_typed(got))
 				++read;
+			if (editor->scope != nullptr)
+				editor->scope->count_pending();
 			if (read < want)
 				editor->redisplay();
 			unseen = true;
@@ -4716,6 +4846,7 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 			first_name.empty() ? std::string_view{"REPLY"} : first_name;
 		const bool yes = got.view() == "y" || got.view() == "Y";
 		const std::string_view value = !parsed.opts.query ? got.view() : yes ? "y" : "n";
+		note_value(value);
 		if (like_zsh && !is_name(target))
 			return give_scalar(state, target, value,
 			                   parsed.opts.query ? (yes ? 0 : 1) : (read == want ? 0 : 1));
@@ -4744,6 +4875,7 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 	const tl::small_string ifs{state.ifs()};
 	read_input_line(state, fd, delimiter, !escapes, like_zsh, scratch->line);
 	const input_line& line = scratch->line;
+	note_value(line.text);
 	// INTERRUPTED: nothing assigned, 130, and the SIGINT left pending for the
 	// boundary, which abandons the rest of the line (#242). bash leaves the
 	// variables as they were too; zsh empties them. LEFT by a trap: its status.
@@ -6683,7 +6815,9 @@ constexpr entry kBuiltins[] = {
 	{"shopt", builtin_shopt},
 	{"caller", builtin_caller}, {"enable", builtin_enable}, {"suspend", builtin_suspend},
 	{"complete", builtin_complete}, {"compgen", builtin_compgen}, {"compopt", builtin_compopt},
-	{"history", builtin_history},
+	{"history", builtin_history}, {"limit", builtin_limit}, {"unlimit", builtin_limit},
+	{"ttyctl", builtin_ttyctl}, {"bye", builtin_leave}, {"logout", builtin_leave},
+	{"chdir", builtin_cd, kCd.view()},
 	{"setopt", builtin_setopt}, {"unsetopt", builtin_unsetopt},
 	{"whence", builtin_whence}, {"which", builtin_whence},
 	{"where", builtin_whence},
@@ -6873,7 +7007,7 @@ constexpr executor_builtin executor_builtin_named(std::string_view name) noexcep
 	if (name == "jobs") return executor_builtin::jobs;
 	if (name == "fg") return executor_builtin::fg;
 	if (name == "bg") return executor_builtin::bg;
-	if (name == "fc") return executor_builtin::fc;
+	if (name == "fc" || name == "r") return executor_builtin::fc;
 	if (name == "emulate") return executor_builtin::emulate;
 	if (name == "autoload") return executor_builtin::autoload;
 	if (name == "functions") return executor_builtin::functions;
@@ -6936,12 +7070,12 @@ static_assert(index_finds_every_name(), "the name index lost a kBuiltinTable row
 // own letters, and bash's own (#469), `shopt` first, are builtins in its
 // preset alone. `builtin` stays in every preset; bash has it.
 constexpr const builtin_descriptor* kFirstOfSome =
-	kBuiltinTable.data() + kBuiltinTable.size() - kBashBuiltins - 1 - kZshBuiltins;
+	kBuiltinTable.data() + kBuiltinTable.size() - kBashBuiltins - kSharedBuiltins - kZshBuiltins;
 constexpr const builtin_descriptor* kEnable = kFirstOfSome + kZshBuiltins;
 constexpr const builtin_descriptor* kFirstOfModules = kEnable - kModuleBuiltins;
 static_assert(find_core("zstyle") == kFirstOfModules);
 static_assert(find_core("unfunction") == kFirstOfSome && find_core("enable") == kEnable &&
-              find_core("shopt") == kEnable + 1);
+              find_core("history") == kEnable + 1 && find_core("shopt") == kEnable + kSharedBuiltins);
 
 [[nodiscard, gnu::cold, gnu::noinline]] bool gate_opens(const shell_state& state,
                                                        const builtin_descriptor* core) noexcept {
@@ -6950,7 +7084,7 @@ static_assert(find_core("unfunction") == kFirstOfSome && find_core("enable") == 
 	if (core < kFirstOfSome)
 		return true;
 	const emulation shell = state.current_emulation().shell;
-	if (core == kEnable)
+	if (core >= kEnable && core < kEnable + kSharedBuiltins)
 		return shell != emulation::sh;
 	if (core > kEnable)
 		return shell == emulation::bash;
@@ -7165,7 +7299,26 @@ editor_console::edited editor_console::edit_value(tl::small_string&, std::string
                                                   std::string_view, std::string_view, bool) {
 	return edited::unavailable;
 }
-history_console::~history_console() = default;
+struct history_console::added {
+	struct line {
+		tl::string text;
+		uint64_t when;
+	};
+	tl::vector<line> lines;
+	LESH_TL_CLASS_HEAP
+};
+history_console::~history_console() { delete _added; }
+void history_console::for_each_record_newest_first(tl::function_ref<bool(const record&)> fn) const {
+	for (size_t i = _added == nullptr ? 0 : _added->lines.size(); i-- != 0;)
+		if (!fn({_added->lines[i].text.view(), _added->lines[i].when}))
+			return;
+}
+std::string_view history_console::current() const { return {}; }
+void history_console::append(std::string_view line) {
+	if (_added == nullptr)
+		_added = new added;
+	_added->lines.push_back({tl::string{line}, static_cast<uint64_t>(std::time(nullptr))});
+}
 void history_console::for_each_event_newest_first(
 	lesh::tl::function_ref<bool(std::string_view)>) const {}
 void history_console::replace_current(std::string_view) {}
@@ -7616,7 +7769,8 @@ public:
 				at += got;
 			}
 		}
-		if (_kept && ::ftruncate(_file, 0) == 0) {
+		// Emptied and rewound: a write at the old offset would leave a hole of NULs.
+		if (_kept && ::ftruncate(_file, 0) == 0 && ::lseek(_file, 0, SEEK_SET) == 0) {
 			g_kept_fd1.busy = false;
 		} else {
 			if (_kept)

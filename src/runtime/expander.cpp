@@ -7,6 +7,7 @@
 #include "runtime/modifiers.h"
 #include "runtime/arithmetic.h"
 #include "runtime/glob.h"
+#include "runtime/nul_values.h"
 #include "runtime/pattern.h"
 #include "runtime/unique.h"
 #include "runtime/zpattern.h"
@@ -2717,7 +2718,9 @@ expander::array_step expander::expand_array_parameter(
 	if (op == param_op::use_alternate) {
 		expand_context arg = brace_ctx(ctx);
 		arg.substituted = _options.on(zsh_opt::opt::shwordsplit);
-		step.status = expand_text(argument, arg, out);
+		if (argument.find('{') == std::string_view::npos ||
+		    !expand_operand_braces(argument, arg, out, step.status)) [[likely]]
+			step.status = expand_text(argument, arg, out);
 		return step;
 	}
 	// A set Array under `-`, `=` or `?`: the Array itself.
@@ -4226,9 +4229,9 @@ std::string_view expander::join_words(const word_list& words, std::string_view s
 
 // One delimited argument of a flag, `at` on its opening delimiter and left
 // past its closing one. Any byte delimits, and the four brackets pair. A
-// string argument (`escapes`) has print's escapes read in it, as zsh reads
-// them with or without `p`; `p` before it (`dollar_name`) also takes a lone
-// `$name` as that parameter's value.
+// string argument (`escapes`) with a `p` before it (`dollar_name`) has print's
+// escapes read in it, or is a lone `$name`, that parameter's value; without `p`
+// it is taken as it stands, as in zsh.
 bool expander::flag_argument(std::string_view body, size_t& at, bool dollar_name, bool escapes,
                              std::string_view& arg) noexcept {
 	if (at >= body.size())
@@ -4249,9 +4252,9 @@ bool expander::flag_argument(std::string_view body, size_t& at, bool dollar_name
 		arg = body.substr(at + 1, end - at - 1);
 		at = end + 1;
 	}
-	if (!escapes)
+	if (!escapes || !dollar_name)
 		return true;
-	if (dollar_name && arg.size() > 1 && arg[0] == '$' &&
+	if (arg.size() > 1 && arg[0] == '$' &&
 	    parameter_name_length(arg.substr(1)) == arg.size() - 1) {
 		std::string_view value;
 		bool is_array = false;
@@ -4265,7 +4268,7 @@ bool expander::flag_argument(std::string_view body, size_t& at, bool dollar_name
 	char* const block = _blocks.take(arg.size(), 1);
 	size_t n = 0;
 	for (size_t i = 0; i < arg.size();) {
-		const syntax::ansi_c_step step = syntax::decode_ansi_c_escape(arg, i);
+		const syntax::ansi_c_step step = decode_escape(arg, i);
 		if (step.truncates)
 			break;
 		for (uint8_t k = 0; k < step.count; ++k)
@@ -4274,6 +4277,19 @@ bool expander::flag_argument(std::string_view body, size_t& at, bool dollar_name
 	}
 	arg = {block, n};
 	return true;
+}
+
+// One step of `$'...'`, as this preset reads it. `truncates` is left on only
+// where the string ends at a NUL.
+syntax::ansi_c_step expander::decode_escape(std::string_view body, size_t at) const noexcept {
+	if (!modifiers_on())
+		return syntax::decode_ansi_c_escape(body, at);
+	syntax::ansi_c_step step = syntax::decode_zsh_escape(body, at);
+	if (step.truncates && !(_vars != nullptr && _vars->strings_end_at_nul())) {
+		nul_in_values = true;
+		step.truncates = false;
+	}
+	return step;
 }
 
 // Reads the flags of `${(flags)...}` into `f`, leaving `at` on the closing
@@ -5064,7 +5080,8 @@ namespace {
 
 // How `$'...'` spells a byte it cannot show: the C escapes zsh names, else
 // octal. `control` is `(q+)`'s spelling, `\C-x`, for all but tab and newline.
-void dollar_escape(unsigned char c, bool control, tl::arena_array<char>& out) {
+// A NUL is `\0`, or `\000` where a digit follows it.
+void dollar_escape(unsigned char c, bool control, bool digit_next, tl::arena_array<char>& out) {
 	const char* named = nullptr;
 	switch (c) {
 		case '\n': named = "\\n"; break;
@@ -5083,7 +5100,7 @@ void dollar_escape(unsigned char c, bool control, tl::arena_array<char>& out) {
 	else if (control && (c < 0x20 || c == 0x7f))
 		n = std::snprintf(buf, sizeof(buf), "\\C-%c", c == 0x7f ? '?' : static_cast<char>(c + '@'));
 	else
-		n = std::snprintf(buf, sizeof(buf), "\\%03o", c);
+		n = std::snprintf(buf, sizeof(buf), c == 0 && !digit_next ? "\\%o" : "\\%03o", c);
 	copy_bytes(out.extend(static_cast<size_t>(n)), buf, static_cast<size_t>(n));
 }
 
@@ -5110,7 +5127,7 @@ void quote_backslashes(std::string_view w, tl::arena_array<char>& out) {
 		if (!is_printable(c) || c >= 0x80) {
 			out.push('$');
 			out.push('\'');
-			dollar_escape(c, false, out);
+			dollar_escape(c, false, i + 1 < w.size() && w[i + 1] >= '0' && w[i + 1] <= '7', out);
 			out.push('\'');
 			continue;
 		}
@@ -5146,13 +5163,14 @@ void quote_double(std::string_view w, tl::arena_array<char>& out) {
 void quote_dollar(std::string_view w, bool control, tl::arena_array<char>& out) {
 	out.push('$');
 	out.push('\'');
-	for (const char ch : w) {
+	for (size_t i = 0; i < w.size(); ++i) {
+		const char ch = w[i];
 		const auto c = static_cast<unsigned char>(ch);
 		if (c == '\\' || c == '\'') {
 			out.push('\\');
 			out.push(ch);
 		} else if (!is_printable(c)) {
-			dollar_escape(c, control, out);
+			dollar_escape(c, control, i + 1 < w.size() && w[i + 1] >= '0' && w[i + 1] <= '7', out);
 		} else {
 			out.push(ch);
 		}
@@ -5232,9 +5250,8 @@ bool remove_quotes(std::string_view w, tl::arena_array<char>& out, char& unmatch
 			}
 			const std::string_view in = w.substr(i + 2, j - i - 2);
 			for (size_t k = 0; k < in.size();) {
-				const syntax::ansi_c_step step = syntax::decode_ansi_c_escape(in, k);
-				if (step.truncates)
-					break;
+				const syntax::ansi_c_step step = syntax::decode_zsh_escape(in, k);
+				nul_in_values = nul_in_values || step.truncates;
 				for (uint8_t b = 0; b < step.count; ++b)
 					out.push(static_cast<char>(step.bytes[b]));
 				k += step.consumed;
@@ -5679,7 +5696,9 @@ bool expander::expand_with_flags(const flag_spec& f, std::string_view rest, expa
 	if (!rest.empty() && (rest[0] == '"' || rest[0] == '`' ||
 	                      (rest[0] == '$' && rest.size() > 1 &&
 	                       (rest[1] == '{' || rest[1] == '(' || rest[1] == '\'')))) {
-		lexer lx{rest};
+		lexer lx = word_lexer(rest);
+		if (ctx.double_quoted)
+			lx.nest_braces(false);  // the `{` of "${${u:-{a}}}" is a byte
 		const token seg = lx.next(lex_mode::word_interior);
 		if (seg.offset != 0 || seg.error != token_error::none)
 			return false;
@@ -5943,6 +5962,18 @@ bool expander::expand_with_flags(const flag_spec& f, std::string_view rest, expa
 					arg.double_quoted = false;
 					arg.substituted = true;
 					_options.bits |= zsh_opt::flag(zsh_opt::opt::shwordsplit);
+				}
+				word_list texts{_pool, 8};
+				if (operand_brace_words(text, arg, texts)) [[unlikely]] {
+					for (size_t i = 0; i < texts.size() && !_fatal_error; ++i) {
+						bool one = false;
+						std::ignore = expand_to_list(texts[i], arg, into, one);
+					}
+					array = true;
+					_options = outer;
+					if (_fatal_error)
+						status = expansion_status::expansion_error;
+					return !_fatal_error;
 				}
 				const expansion_status s = expand_to_list(text, arg, into, array);
 				_options = outer;
@@ -6473,7 +6504,7 @@ operated:
 				        : fold  ? compare_folded(a.word, b.word)
 				                : a.word.compare(b.word);
 				if (locale != nullptr && !by_number)
-					c = ::strcoll_l(a.key, b.key, locale);
+					c = collate_values({a.key, a.word.size()}, {b.key, b.word.size()}, locale);
 				if (c == 0)
 					return a.index < b.index;
 				return descending ? c > 0 : c < 0;
@@ -7417,7 +7448,7 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 	++_depth;
 
 	expansion_status status = expansion_status::ok;
-	lexer lx{text};
+	lexer lx = word_lexer(text);
 	if (ctx.process_subs) [[unlikely]]
 		lx.allow_process_subs(true, true);
 	// Where the last single-quoted segment ended: under rcquotes a second one
@@ -7555,16 +7586,10 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 				if (body.size() >= 3) {
 					const std::string_view inner = body.substr(2, body.size() - 3);
 					for (size_t i = 0; i < inner.size();) {
-						const syntax::ansi_c_step step = syntax::decode_ansi_c_escape(inner, i);
+						const syntax::ansi_c_step step = decode_escape(inner, i);
 						if (step.truncates)
 							break;  // a NUL ends the string, as in bash
-						// zsh drops the backslash of an escape it does not know. `\x`,
-						// `\u` and `\U` without a digit are a NUL there, which no value
-						// holds here: they stay as written.
-						const bool unknown = step.count == 2 && step.bytes[0] == '\\' &&
-						                     step.bytes[1] != 'x' && step.bytes[1] != 'u' &&
-						                     step.bytes[1] != 'U' && modifiers_on();
-						for (uint8_t k = unknown ? 1 : 0; k < step.count; ++k) {
+						for (uint8_t k = 0; k < step.count; ++k) {
 							const char decoded = static_cast<char>(step.bytes[k]);
 							append_quoted(std::string_view(&decoded, 1), ctx);
 						}
@@ -7856,6 +7881,9 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 						if (absent) {
 							expand_context arg = brace_ctx(ctx);
 							arg.substituted = _options.on(zsh_opt::opt::shwordsplit);
+							if (p.argument.find('{') != std::string_view::npos &&
+							    expand_operand_braces(p.argument, arg, out, status)) [[unlikely]]
+								break;
 							const expansion_status inner = expand_text(p.argument, arg, out);
 							if (inner != expansion_status::ok)
 								status = inner;
@@ -7907,7 +7935,10 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 							// the VALUE, leading blank and all. quote-p.tst's 'quotes in
 							// substitution of expansion ${a=b}' turns on exactly that:
 							// `${a=\ x}` substitutes `[x]` while `${a+\ x}` gives `[ x]`.
-							const std::string_view d = expand_to_value(p.argument, brace_ctx(ctx));
+							const std::string_view d =
+								p.argument.find('{') != std::string_view::npos
+									? value_with_braces(p.argument, brace_ctx(ctx))
+									: expand_to_value(p.argument, brace_ctx(ctx));
 							// A REFUSED assignment - `readonly x; : ${x=1}` - is a variable
 							// assignment error, which POSIX makes fatal to a non-interactive
 							// shell. The assigner has already reported it by name; what it
@@ -7933,6 +7964,9 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 						if (!absent) {
 							expand_context arg = brace_ctx(ctx);
 							arg.substituted = _options.on(zsh_opt::opt::shwordsplit);
+							if (p.argument.find('{') != std::string_view::npos &&
+							    expand_operand_braces(p.argument, arg, out, status)) [[unlikely]]
+								break;
 							const expansion_status inner = expand_text(p.argument, arg, out);
 							if (inner != expansion_status::ok)
 								status = inner;
@@ -8212,12 +8246,14 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 
 					case substitution_result::ok: {
 						std::string_view result{captured.data(), captured.size()};
-						// A NUL cannot live in a value that becomes a C string, and keeping
-						// it truncated `$(printf 'a\0b')` to `a` downstream. bash and dash
-						// drop the byte and keep the rest (#273 B-17), before the newline
-						// strip, so `a\n\0` loses its newline too. Compacted in place: the
-						// capture is this frame's own.
-						if (!result.empty() && std::memchr(result.data(), '\0', result.size()) != nullptr) {
+						// bash and dash drop a NUL and keep the rest (#273 B-17), before
+						// the newline strip, so `a\n\0` loses its newline too. Compacted
+						// in place: the capture is this frame's own.
+						// zsh keeps it, and splits at it (#471).
+						if (!holds_nul(result)) [[likely]] {
+						} else if (modifiers_on()) {
+							nul_in_values = true;
+						} else {
 							char* const bytes = captured.data();
 							size_t kept = 0;
 							for (size_t at = 0; at < result.size(); ++at)
@@ -8449,9 +8485,20 @@ bool expander::expand_flagged_rc(std::string_view text, size_t end, std::string_
 // assignment's tildes, at its start and after a colon.
 expansion_status expander::expand_magic_equal(std::string_view text, expand_context ctx,
                                               tl::arena_array<std::string_view>& out) noexcept {
-	const size_t equals = text.find('=');
-	if (equals == std::string_view::npos || _options.on(zsh_opt::opt::basharrays) ||
-	    text.substr(0, equals).find_first_of("'\"\\`$") != std::string_view::npos)
+	// The first `=` that is not quoted, past `'a b'` and `"q r"`.
+	size_t equals = 0;
+	for (char quote = 0; equals < text.size() && (quote != 0 || text[equals] != '='); ++equals) {
+		const char c = text[equals];
+		if (c == '\\' && quote != '\'')
+			++equals;
+		else if (c == quote)
+			quote = 0;
+		else if (quote == 0 && (c == '\'' || c == '"'))
+			quote = c;
+		else if (quote != '\'' && (c == '`' || c == '$'))
+			equals = text.size() - 1;
+	}
+	if (equals >= text.size() || _options.on(zsh_opt::opt::basharrays))
 		return expand_text(text, ctx, out);
 	const expansion_status head = expand_text(text.substr(0, equals + 1), ctx, out);
 	if (head != expansion_status::ok)
@@ -9154,8 +9201,8 @@ expansion_status expander::brace_word(std::string_view prefix, std::string_view 
                                       std::string_view suffix, expand_context ctx,
                                       tl::arena_array<std::string_view>& out,
                                       uint32_t depth) noexcept {
-	if (++_brace_words > kMaxBraceWords) {
-		if (_brace_words == kMaxBraceWords + 1)
+	if (const size_t made = ++_brace_words & (kNoBraceGroup - 1); made > kMaxBraceWords) {
+		if (made == kMaxBraceWords + 1)
 			report("brace expansion: more than %zu words", kMaxBraceWords);
 		_fatal_error = true;
 		return expansion_status::expansion_error;
@@ -9163,7 +9210,8 @@ expansion_status expander::brace_word(std::string_view prefix, std::string_view 
 	// `{1..1000}` and `file{a,b}.txt`: nothing left to expand, so the word is made
 	// once and not read again twice (#334).
 	if (const size_t n = prefix.size() + middle.size() + suffix.size();
-	    n != 0 && means_itself(middle) && means_itself(prefix) && means_itself(suffix)) {
+	    n != 0 && (_brace_words & kOperandBraces) == 0 && means_itself(middle) && means_itself(prefix) &&
+	    means_itself(suffix)) {
 		char* const word = _blocks.take(n + 1, 1);
 		copy_bytes(word, prefix.data(), prefix.size());
 		copy_bytes(word + prefix.size(), middle.data(), middle.size());
@@ -9231,7 +9279,7 @@ expansion_status expander::expand_braces(std::string_view text, expand_context c
 	// run or an expansion is a segment of its own and holds none.
 	tl::arena_array<brace_mark> marks{_pool, 16};
 	{
-		lexer lx{text};
+		lexer lx = word_lexer(text);
 		for (;;) {
 			const token seg = lx.next(lex_mode::word_interior);
 			if (seg.kind == token_kind::end)
@@ -9409,7 +9457,7 @@ expansion_status expander::expand_braces(std::string_view text, expand_context c
 		const uint64_t stride = step < 0 ? static_cast<uint64_t>(-step) : static_cast<uint64_t>(step);
 		const uint64_t span = a <= b ? static_cast<uint64_t>(b - a) : static_cast<uint64_t>(a - b);
 		const uint64_t count = span / stride + 1;
-		if (count > kMaxBraceWords - _brace_words) {
+		if (count > kMaxBraceWords - (_brace_words & (kNoBraceGroup - 1))) {
 			report("brace expansion: more than %zu words", kMaxBraceWords);
 			_fatal_error = true;
 			return expansion_status::expansion_error;
@@ -9458,12 +9506,71 @@ expansion_status expander::expand_braces(std::string_view text, expand_context c
 		return expansion_status::ok;
 	}
 
+	if ((_brace_words & kOperandBraces) != 0) [[unlikely]] {
+		if (depth == 0) {
+			_brace_words = kNoBraceGroup;
+			return expansion_status::ok;
+		}
+		out.push(text);  // in a block of its own since brace_word
+		return expansion_status::ok;
+	}
+
 	// No group: the word is itself, and an `=cmd` once the braces are gone
 	// (#342): `{=ls,b}` is `/bin/ls b`.
 	if (text.size() > 1 && text[0] == '=' && _runner != nullptr &&
 	    _options.on(zsh_opt::opt::equals) && expand_equals(text.substr(1), out)) [[unlikely]]
 		return _fatal_error ? expansion_status::expansion_error : expansion_status::ok;
 	return expand_one(text, ctx, false, out);
+}
+
+bool expander::operand_brace_words(std::string_view word, expand_context ctx,
+                                   word_list& texts) noexcept {
+	if (word.find('{') == std::string_view::npos || ctx.double_quoted ||
+	    !_options.on(zsh_opt::opt::zsharithmetic) || _options.on(zsh_opt::opt::ignorebraces) ||
+	    // Under shwordsplit zsh splits first: `${u:-{a,b} c}` stays as it is.
+	    (ctx.substituted && word.find_first_of(" \t\n") != std::string_view::npos))
+		return false;
+	const size_t outer = std::exchange(_brace_words, kOperandBraces);
+	std::ignore = expand_braces(word, ctx, texts, 0);  // a failure is _fatal_error
+	const bool any = _brace_words != kNoBraceGroup;
+	_brace_words = outer;
+	return any;
+}
+
+// In place, like the word without braces: each keeps its quoting, its glob
+// characters and what stands beside the `${`.
+bool expander::expand_operand_braces(std::string_view word, expand_context ctx,
+                                     tl::arena_array<std::string_view>& out,
+                                     expansion_status& status) noexcept {
+	word_list texts{_pool, 8};
+	if (!operand_brace_words(word, ctx, texts))
+		return false;
+	if (_fatal_error)
+		status = expansion_status::expansion_error;
+	for (size_t i = 0; i < texts.size() && !_fatal_error; ++i) {
+		if (i != 0 && ctx.fields)
+			finish_field(out);
+		else if (i != 0)
+			append_value(" ", ctx);
+		if (const expansion_status s = expand_text(texts[i], ctx, out); s != expansion_status::ok)
+			status = s;
+	}
+	return true;
+}
+
+// `${u:={a,b}}` assigns the words with a space between them.
+std::string_view expander::value_with_braces(std::string_view word, expand_context ctx) noexcept {
+	word_list texts{_pool, 8};
+	if (!operand_brace_words(word, ctx, texts))
+		return expand_to_value(word, ctx);
+	word_list values{_pool, 8};
+	for (size_t i = 0; i < texts.size() && !_fatal_error; ++i)
+		values.push(pin(expand_to_value(texts[i], ctx)));
+	return join_words(values, " ");
+}
+
+void each_line_word(std::string_view text, tl::function_ref<void(std::string_view)> fn) {
+	lex_words(text, false, false, false, [&](std::string_view word) { fn(word); });
 }
 
 } // namespace lesh::runtime
