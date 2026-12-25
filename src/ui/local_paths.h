@@ -20,7 +20,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <string_view>
-#include <sys/types.h>
 
 #include "leshtl/clock.h"
 #include "leshtl/small_string.h"
@@ -37,8 +36,6 @@ public:
 		tl::small_string point;
 		// Another machine has the files, or a program does; not a disk that sleeps.
 		bool network = true;
-		// `st_dev` of its files; zero when that is not known.
-		dev_t device = 0;
 	};
 	enum class answer : std::uint8_t {
 		refused,  // only `on` could say
@@ -66,8 +63,6 @@ public:
 	// always asked directly, where a `look` would cost a user of local disks more. So
 	// it is answered from the last table anybody read, however old.
 	[[nodiscard]] const mount* spelled_on(std::string_view path);
-	// The mount whose files have this `st_dev`, or null.
-	[[nodiscard]] const mount* with_device(dev_t device);
 	// Something learnt otherwise: `directory` is on another machine, however it is
 	// spelled. `spelled_on` knows it from here on.
 	void note_network(std::string_view directory);

@@ -203,13 +203,29 @@ constexpr auto kPwd = args::spec<directory_opts>(
 	args::option{'P', args::field<&directory_opts::mode>, cd_mode::physical}
 		.help("report the physical working directory"));
 
-// POSIX `pwd`. -L reports the LOGICAL working directory - $PWD, but only while it
-// still names the directory the shell is in - and -P reports the physical one.
+namespace {
+// `pwd -P`. zsh still says the name it went to when the directory is gone. bash
+// forgets that name here when nothing has it any more: a renamed directory.
+tl::string physical_for_pwd(shell_state& state) {
+	tl::string here = shell_state::physical_working_directory();
+	if (here.empty()) {
+		if (state.like_zsh())
+			here.assign(state.working_directory());
+	} else if (state.current_emulation().shell == emulation::bash &&
+	           ::access(tl::nul_terminated{state.working_directory()}.c_str(), F_OK) != 0) {
+		state.set_working_directory(here.view());
+	}
+	return here;
+}
+} // namespace
+
+// POSIX `pwd`. -L reports the LOGICAL working directory, the name `cd` moved to,
+// and -P reports the physical one.
 //
 // Both halves were missing. The options were not read at all, so `pwd -P` printed
-// the logical answer; and the stored value was never verified, so after `readonly
-// PWD; cd sub` - a cd that moved the shell and could not record it - `pwd` kept
-// printing the directory the shell had left (#51).
+// the logical answer; and it printed $PWD, so after `readonly PWD; cd sub` - a cd
+// that moved the shell and could not record it - `pwd` kept printing the directory
+// the shell had left (#51).
 builtin_result builtin_pwd(shell_state& state, char** argv) {
 	const auto parsed = args::parse(kPwd, argv);
 	if (parsed.err)
@@ -225,7 +241,7 @@ builtin_result builtin_pwd(shell_state& state, char** argv) {
 
 	const tl::string here = mode == cd_mode::logical
 		? state.logical_working_directory()
-		: shell_state::physical_working_directory();
+		: physical_for_pwd(state);
 	if (here.empty()) {
 		// getcwd could not answer: the directory has been removed under the shell.
 		// dash reports and fails here too, and printing nothing at status zero would
@@ -613,12 +629,21 @@ builtin_result cd_to(shell_state& state, char** argv, bool stack_move) {
 	// onto the LOGICAL PWD rather than onto the real path, which is what makes `cd
 	// link` then `cd ..` return where the user came from.
 	//
-	// It is shell_state's answer rather than a reading of $PWD, and #51 is why: a
-	// $PWD that no longer names the current directory - what `readonly PWD; cd sub`
-	// leaves behind, and what a lie in the environment used to leave at startup -
-	// would make every relative operand resolve against a directory the shell is not
-	// in. `pwd` falls back by the same rule, so the two cannot disagree.
+	// It is the name shell_state remembers rather than a reading of $PWD, and #51 is
+	// why: a $PWD that does not name the current directory - what `readonly PWD; cd
+	// sub` leaves behind - would make every relative operand resolve against a
+	// directory the shell is not in.
+	const emulation shell = state.current_emulation().shell;
 	const tl::string previous_pwd = state.logical_working_directory();
+	// bash alone makes OLDPWD of whatever $PWD holds.
+	tl::string old_pwd;
+	if (shell == emulation::bash) {
+		std::string_view pwd;
+		(void)state.lookup("PWD", pwd);
+		old_pwd.assign(pwd);
+	} else {
+		old_pwd = previous_pwd;
+	}
 	if (previous_pwd.empty() && (curpath.empty() || curpath[0] != '/')) {
 		// No directory to extend a relative operand onto: getcwd failed (the
 		// directory was removed) and PWD offers no absolute name. Joining onto ""
@@ -627,8 +652,10 @@ builtin_result cd_to(shell_state& state, char** argv, bool stack_move) {
 		return failed(operand, errno ? errno : ENOENT);
 	}
 	size_t trusted = 0;
+	tl::string given;  // a relative path, before it is joined
 	if (curpath.empty() || curpath[0] != '/') {
 		trusted = previous_pwd.size();
+		given = curpath;
 		tl::string joined = previous_pwd;
 		joined += '/';
 		joined += curpath;
@@ -650,6 +677,18 @@ builtin_result cd_to(shell_state& state, char** argv, bool stack_move) {
 
 	tl::string next_pwd;
 	bool pwd_unknown = false;
+	// A directory renamed while the shell stands in it: the joined path leads
+	// nowhere, and zsh and bash then take the operand as the kernel does. dash's
+	// `cd` fails, but its -P never joins.
+	const bool dash = shell == emulation::sh;
+	const auto move_as_given = [&] {
+		if (given.empty() || dash || ::chdir(given.c_str()) != 0)
+			return false;
+		next_pwd = shell_state::physical_working_directory();
+		if (next_pwd.empty())
+			next_pwd = shell == emulation::bash ? curpath : previous_pwd;
+		return true;
+	};
 	if (mode == cd_mode::physical) {
 		// -P: the kernel does the resolving, and PWD is read BACK from it. That is
 		// the whole difference - by the time getcwd answers, every symlink in curpath
@@ -660,28 +699,36 @@ builtin_result cd_to(shell_state& state, char** argv, bool stack_move) {
 		// same call behind an error_code and a libc++ import (#357).
 		if (state.note_cwd_change())
 			return {0};
-		if (::chdir(curpath.c_str()) != 0)
-			return failed(operand, errno);
-		next_pwd = shell_state::physical_working_directory();
+		if (::chdir(dash && !given.empty() ? given.c_str() : curpath.c_str()) != 0) {
+			if (const int error = errno; !move_as_given())
+				return failed(operand, error);
+		} else {
+			next_pwd = shell_state::physical_working_directory();
+		}
 		if (next_pwd.empty()) {
 			// The directory DID change and only its name is unknown, so this is not a
 			// failed cd: PWD gets the best answer available and the status is decided at
 			// the end, where -e is honoured.
-			next_pwd = curpath;
+			next_pwd = dash && !given.empty() ? previous_pwd : curpath;
 			pwd_unknown = true;
 		}
 	} else {
 		tl::string offender;
-		if (!canonicalize_logical(curpath, next_pwd, offender, trusted))
-			return failed(zsh_words ? std::string_view{operand} : std::string_view{offender}, errno);
+		const bool walks = canonicalize_logical(curpath, next_pwd, offender, trusted);
+		const int why = errno;
 		// The CANONICAL path is what gets chdir'd, not the operand: under -L the two
 		// name different directories whenever a symlink and a `..` meet, and PWD has
 		// to describe the one the shell actually moved to.
 		if (state.note_cwd_change())
 			return {0};
-		if (::chdir(next_pwd.c_str()) != 0)
-			return failed(operand, errno);
+		if (!walks || ::chdir(next_pwd.c_str()) != 0) {
+			const int error = walks ? errno : why;
+			if (!move_as_given())
+				return failed(walks || zsh_words ? std::string_view{operand}
+				                                 : std::string_view{offender}, error);
+		}
 	}
+	state.set_working_directory(next_pwd);
 
 	// POSIX: `cd -`, and a cd resolved through a NON-EMPTY CDPATH entry, write the
 	// new working directory to standard output. `pwd` is not enough for a script to
@@ -699,7 +746,7 @@ builtin_result cd_to(shell_state& state, char** argv, bool stack_move) {
 	// is what dash does too - the chdir is not undone, but the shell says that the
 	// variable no longer describes where it is.
 	int status = 0;
-	if (!previous_pwd.empty() && !state.set_exported("OLDPWD", previous_pwd)) {
+	if ((!old_pwd.empty() || shell == emulation::bash) && !state.set_exported("OLDPWD", old_pwd)) {
 		shell_state::report_readonly("cd", "OLDPWD");
 		status = 2;
 	}

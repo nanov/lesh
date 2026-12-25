@@ -763,8 +763,6 @@ private:
 	// so the loop, and the registry with it, has to go first.
 	ui::prompt::engine _prompt_engine;
 	prompt_facts _prompt_facts;
-	dev_t _pwd_device = 0;
-	bool _pwd_on_network = false;
 	// AND THE LOOP LAST OF THE BIG THREE (#201). The actor used to be declared on
 	// the line above this one, because `~event_loop` recycled the pooled messages
 	// back into the channel the actor owned; there is no channel and no actor, and
@@ -1318,19 +1316,9 @@ void session::fill_prompt_facts() {
 	// (§6.10: "shell facts reach modules through the provider seam"); it is handed
 	// a snapshot that has already been taken.
 	//
-	// NOT ASKED TWICE OF A SERVER (#477): the answer is two `stat`s, and one that is
-	// gone would hold every prompt of a shell that stands there.
-	std::string_view pwd;
-	if (!_pwd_on_network || !_state.lookup(std::string_view{"PWD"}, pwd)
-	    || pwd != std::string_view{_prompt_facts.pwd}) {
-		dev_t device = 0;
-		_prompt_facts.pwd = _state.logical_working_directory(&device).view();
-		if (device != _pwd_device) {
-			_pwd_device = device;
-			const local_paths::mount* const on = _slow.table().with_device(device);
-			_pwd_on_network = on != nullptr && on->network;
-		}
-	}
+	// THE NAME THE SHELL REMEMBERS (#334), which asks no disk: a server that is gone
+	// would hold every prompt of a shell that stands there (#477).
+	_prompt_facts.pwd = _state.logical_working_directory().view();
 
 	std::string_view home;
 	_prompt_facts.home.assign(_state.lookup(std::string_view{"HOME"}, home)
