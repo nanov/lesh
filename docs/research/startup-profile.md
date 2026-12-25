@@ -1,162 +1,132 @@
-# #354 startup profile — lesh -c true and the first prompt
+# #354 startup profile: `lesh -c true` and the first prompt
 
-2026-12-19, main 574516f (leshtl stage 1, mimalloc 3.7.2). Measurement only: no source changed in the repo, nothing committed.
-Machine: 12 cores, never quiet (load average 5.5–16.7 over the session; each table states its own). Release binaries built in
-`scratchpad/startup/{mi,sys,syslua,sym}` with the release preset's flags (Homebrew clang, O3, ThinLTO, `LESH_TRACE_LOGGING=OFF`):
+2026-12-25, main 5fe22133 and the three fixes of #354 on top of it. This replaces the profile of 2026-12-19
+(main 574516f); its numbers are the "19 Dec" rows below, measured again today with the same harness.
 
-| build | `LESH_ALLOCATOR` | Lua heap |
-|---|---|---|
-| `mi` (default) | mimalloc | mimalloc (`lua_newstate` hook) |
-| `sys` | system | LuaJIT's own lj_alloc |
-| `syslua` | system | **system malloc** through the same hook (scratch patch, see §6) |
-| `sym` | = `mi`, plus `-g -fno-omit-frame-pointer` | for profiling |
+Release builds (Homebrew clang, O3, ThinLTO), all run from paths of the same length. 12 cores, never quiet: the load
+average is given with each table. Instructions, system calls and page faults come from `proc_pid_rusage` and
+`proc_pidinfo` and do not depend on the load. Wall time is interleaved (A B C A B C) in milliseconds, p10 and p50.
+Every shell ran under `env -i` with an empty HOME, in a git worktree.
 
-Load-independent counts come from `/usr/bin/time -l` (instructions retired, page reclaims, max RSS, peak footprint), min/p50 of
-15–20 runs. Wall time comes from an interleaved `posix_spawn`+`wait4` harness (A B C A B C…, 300–400 runs each, 20 warm-up rounds).
-Min and p10 are the estimate. Interactive start is measured under a python `pty`, from fork to the first visible prompt byte. The harness
-answers DA1, and the "floor" row (a C program that prints one line) is the harness's own cost.
+## 1. `-c true` and a one-line script
 
-**Correction to the issue's premise:** lesh `-c true` does not take 12–16 ms here. Release takes **2.2–2.5 ms**, and an interactive
-start takes **6.9 ms** including about 3 ms of harness floor.
+200 runs, load 25. The fixes of 25 December do not change this path.
 
-## 1. `-c true` and a one-line script against other shells
-
-Instructions (min of 20, load-independent) and wall time (ms, 300 interleaved runs, load 11.5 at start and 10.0 at end):
-
-| shell | instr `-c true` | instr 1-line script | max RSS | wall min | p10 | p50 | script p10 |
+| shell | instructions | system calls | page faults | wall p10 | p50 | script, instructions | script p10 |
 |---|---|---|---|---|---|---|---|
-| `/usr/bin/true` (process floor) | 9.39 M | – | 1.0 MB | 1.16 | 1.22 | 1.36 | – |
-| dash | 10.15 M | 10.44 M | 1.2 MB | 1.46 | 1.59 | 1.76 | 1.63 |
-| **lesh (mimalloc)** | **24.85 M** | 25.10 M | 2.2 MB | 2.38 | 2.52 | 2.69 | 2.62 |
-| **lesh (system)** | **24.15 M** | 24.49 M | 2.2 MB | 2.29 | 2.43 | 2.66 | 2.47 |
-| lesh (system, Lua on malloc) | 24.21 M | – | 2.2 MB | 2.12 | 2.26 | 2.41 | – |
-| zsh -f | 19.78 M | 19.87 M | 2.7 MB | 3.22 | 3.36 | 3.63 | 3.36 |
-| fish -N (Homebrew) | 38.25 M | 38.63 M | 4.6 MB | 4.41 | 4.57 | 4.87 | 4.59 |
-| bash --norc (Homebrew 5.x) | 59.74 M | 60.07 M | 6.7 MB | 4.80 | 5.16 | 5.55 | 5.11 |
+| dash | 8.7 M | 140 | 140 | 1.28 | 1.41 | 9.0 M | 1.24 |
+| **lesh** | **11.4 M** | **157** | **218** | **1.70** | **1.90** | **12.1 M** | **1.74** |
+| lesh, 19 Dec | 23.2 M | 162 | 227 | 2.29 | 2.46 | 23.5 M | 2.27 |
+| zsh -f | 17.9 M | 252 | 260 | 2.84 | 3.04 | 18.1 M | 2.87 |
+| fish -N | 36.1 M | 278 | 419 | 4.03 | 4.27 | 36.5 M | 4.06 |
+| bash --norc | 60.7 M | 380 | 577 | 5.67 | 5.98 | 61.1 M | 5.76 |
 
-lesh is faster than zsh, fish and bash but takes about 1 ms longer than dash. A second interleaved round (load 9.5) put all
-four lesh builds and two byte-copies at p10 2.24–2.28 ms. The differences between lesh builds in the first round are noise, about
-±0.15 ms at this load. The mimalloc build costs +0.7 M instructions, which is its 19 extra libSystem imports (§2).
+System calls are counted at a `read` that waits on a pipe. The script column is `x=1; echo "hello $x"`, which fish
+refuses, so its row times an error message.
 
-## 2. Where lesh's `-c true` goes
+Where the 11.4 M go (200 runs, load 8):
 
-The process floor (`/usr/bin/true`, an OS binary that dyld loads from a prebuilt closure) is 9.4 M instructions. The rest:
+| step | instructions | wall p10 |
+|---|---|---|
+| an empty C program that Homebrew or a user built | 9.5 M | 1.30 |
+| to `main` and back, `lesh --version` | +0.9 M | +0.12 |
+| `main` to the end of `true` | +1.0 M | +0.08 |
 
-| step | instructions | wall (p10 delta) | how it was established |
-|---|---|---|---|
-| a non-OS executable (JustInTimeLoader) linking libc++ | +2.3 M | +0.33 ms | empty C / empty C++ (iostream) binaries: 11.3 M / 11.7 M |
-| **dyld binding lesh's 237 libSystem imports** | **+11.2 M** | **+0.56 ms** | a C program that imports exactly lesh's 237 libSystem symbols: 22.5 M, 1.99 ms p10 |
-| libc++ (53) and libc++abi (25) imports | +1.3 M | ~0.06 ms | the same test per library: +0.8 M, +0.5 M |
-| weak-def coalescing (14 exported C++ inline variables make lesh `WEAK_DEFINES`) | +0.6 M | ~0.03 ms | relinked with `-exported_symbols_list /dev/null`: 24.45 → 23.76 M |
-| static initialisers (`__init_offsets`: **2 entries**, the LTO-merged `_GLOBAL__sub_I_file_palette.cpp` and `_GLOBAL__sub_I_loop.cpp`) | ~0.1 M | <0.01 ms | `DYLD_INSERT` shim: rusage instructions at the shim's constructor and at main's first `printf` |
-| TLV (`__thread_bss` is 165 KB: coreutils `format_buffer` 64 K, `io_buffer` ~64 K, log `t_record` 32 K) | ~0.2 M | – | not instantiated on `-c true` (lldb: only `_tlv_exit` fires) |
-| **main → exit** (parse, `shell_state`, parse/run `true`, teardown) | **~0.5 M** | **<0.1 ms** | `lesh -c true` minus `lesh --version` (24.35 M) |
+An empty program costs 9.5 M, so lesh's own share is 1.9 M. macOS starts its own dash faster than any program it did
+not ship.
 
-**The headline:** about 98% of lesh's `-c true` happens before `main`. Half of the total, about 11 M instructions and 0.56 ms, is
-dyld resolving lesh's libSystem imports at about **47 k instructions each**, linear in their number (1/30/100/237 imports measured:
-11.5/13.0/15.8/22.5 M). Every libSystem symbol is resolved through libSystem's ~45 re-exported sub-libraries, and dyld4 binds all of
-them eagerly. `-no_fixup_chains` (classic lazy binding) did not help (22.3 M). dash and zsh avoid the cost because they are OS
-binaries with prebuilt loaders. Homebrew bash and fish pay it too.
+## 2. The first prompt
 
-Who imports the 237: LuaJIT alone imports 80 (libm, stdio, dlopen, unwinder), mimalloc alone 19 plus 13 shared with LuaJIT, and lesh
-itself about 125. So `-c true` pays about 3.8 M instructions (≈0.2 ms) to bind LuaJIT even though it never creates a Lua state.
+From the start of the process to the first visible byte, on a pty, 150 runs, load 12 to 8. "Key" is when a key typed at
+that moment is on the screen. dash is close to the floor of the harness.
 
-**Fixups:** 3,856 rebases and 567 binds (chained). 339 distinct targets: 25 weak-def-coalesce, 277 libSystem, 200 libc++abi and 65 libc++
-fixup sites. Rebases cost little. **Binary:** 2.8 MB (`__TEXT` 2.16 MB, `__DATA_CONST` 96 KB, `__DATA` 192 KB, `__LINKEDIT` 576 KB).
-`strip -x` (−0.5 MB) changed nothing, and padding a test binary with 2.2 MB of `__TEXT` cost +0.2 M. Size does not matter here.
-**Page faults:** 320 reclaims, 4 faults (dash 234/1, true 224/0). **dyld statistics:** `DYLD_PRINT_STATISTICS(_DETAILS)` prints nothing on
-this macOS (Darwin 27). `DYLD_PRINT_LOADERS` works and confirms "using JustInTimeLoader" for lesh.
+| shell | instructions | system calls | page faults | prompt p10 | p50 | key p10 |
+|---|---|---|---|---|---|---|
+| dash -i | 11.1 M | 166 | 248 | 2.55 | 3.09 | 2.57 |
+| **lesh, no config** | **16.0 M** | **260** | **387** | **3.25** | **3.73** | **3.82** |
+| lesh, main before the fixes | 17.9 M | 292 | 431 | 4.39 | 5.06 | 4.99 |
+| lesh, 19 Dec | 52.7 M | 727 | 400 | 6.01 | 6.62 | 6.07 |
+| zsh -f -i | 28.5 M | 697 | 374 | 5.46 | 5.97 | 5.47 |
+| bash --norc -i | 64.6 M | 470 | 716 | 7.74 | 8.39 | 7.77 |
+| fish -N -i | 103.5 M | 1707 | 723 | 31.7 | 36.7 | 31.7 |
+| **lesh, the owner's init.lua** | **21.2 M** | **321** | **483** | **3.69** | **4.16** | **4.25** |
+| the same, before the fixes | 26.7 M | 431 | 530 | 5.18 | 5.61 | 5.75 |
+| **lesh, a small init.lua that both read** | **20.3 M** | **308** | **472** | **3.49** | **3.87** | **4.05** |
+| the same, before the fixes | 25.8 M | 419 | 525 | 4.91 | 5.28 | 5.47 |
+| the same, 19 Dec | 57.9 M | 818 | 476 | 6.18 | 6.59 | 6.26 |
 
-**main → first command** (lldb breakpoints from `main` on, the `sym` build):
-- **No Lua state.** `luaL_newstate`/`lua_newstate` are never hit. `-c` reads no rc, no init.lua and no history file: there are no `open` calls at all.
-  `lua_check_console` still calls `locations::from_environment()` (getenv, XDG strings), about 1.7% of the post-constructor samples.
-- **mimalloc is not reached.** A regex breakpoint over all 194 `mi_*` locations got 0 hits, and `MIMALLOC_SHOW_STATS=1 MIMALLOC_VERBOSE=1`
-  prints nothing. The arena's first block is not a `tl::alloc` call on this path, so the "arena first block not heap-allocated" candidate has
-  nothing to save on `-c true`. The `-DMI_PRIM_HAS_PROCESS_ATTACH=1` lazy init works as intended.
-- 173 `malloc` / 170 `free` calls, of which ~165 are in `shell_state::shell_state()`, which imports the 68-variable environment into an
-  `unordered_map<string, variable>`. Also 31 `sigaction` queries (`signal_state` asks every signal its disposition), 2 `stat` (`names_current_directory`)
-  and 6 `getenv`. Together about 0.5 M instructions.
+The two modules that init.lua requires (`directories`, `fun`) were empty stand-ins, so the owner's own start costs what
+they cost on top. The lesh of 19 December stops with an error in that init.lua, so it has no row for it.
 
-## 3. Instructions by function (sampling, 2000× `lesh -c true`)
+fish took 6.7 ms with the harness of 19 December. Something in this one makes it wait, and nobody has looked at what, so
+do not compare its row.
 
-`xctrace` needs a full Xcode (not installed), and `dtrace`/`dtruss` need root (no sudo). `sample` attaches too late for a 2 ms process,
-and when attached to a suspended spawn its dyld notifications distort the result. **What worked:** a `DYLD_INSERT_LIBRARIES` sampler
-(`scratchpad/tools/prof_shim.c`). `ITIMER_PROF` runs at 20 µs, and the handler records PC+LR plus a frame-pointer walk. Each process dumps
-its samples at exit. lesh frames are symbolicated with `atos`, and dyld frames with `atos -o /usr/lib/dyld`.
-Limitation: the timer starts at the shim's constructor, so kernel exec and dyld's mapping/binding before it are invisible. Those are
-covered by the instruction counts in §2.
+CPU time between `main` and the prompt, from a sampler (600 runs of each, 200 us timer with a random first tick):
 
-10,957 samples over 2000 runs. Inclusive time, of the part after the shim's constructor:
+| step | no config | the owner's init.lua |
+|---|---|---|
+| parse the arguments, build the shell state, import the environment | 95 us | 178 us |
+| the editor: 326 actions, 11 keymaps, the panels | 126 us | 148 us |
+| Lua state, lesh's own Lua part, `init.lua` and its two modules from the cache | - | 539 us |
+| the prompt text, git's HEAD included | 12 us | 213 us |
+| job control, raw mode, terminal questions, the first frame | 63 us | 128 us |
 
-| % | function |
-|---|---|
-| 61.6 | `main` |
-| 38.3 | dyld `prepare` tail: `ExternallyViewableState::generateAtlas` (34%, dyld's own bookkeeping) |
-| 22.6 | `shell_state::shell_state()`: env import into `unordered_map` (12.3% `__hash_table::emplace` + `operator new` 12.6%), `getenv` 7.4%, `names_current_directory` → `stat` 3.8%, `signal_state` → `sigaction` 1.4% |
-| 17.2 | `parse_invocation` → `zsh_opt::row` (16.2% self): `preset_flags(emulation)` evaluated at run time, 20 binary searches by string over the 191-row table |
-| 11.4 | `run_input` (lexer 3.2%, parser 1.6%, `build_argv`, executor) |
-| 4.9 | `zsh_opt::emulation_named` (main, `started_as(argv[0])`) |
-| 3.8 | the 2 static initialisers (`file_palette` 1.3%, `loop` 0.6%) |
-| 1.7 | `lua::locations::from_environment` |
-| 1.2 | `regex_cache::~regex_cache` (teardown) |
+The two columns come from two runs, and the second had the higher load, so compare within a column.
 
-These shares describe a slice worth about 1–1.5 M instructions. Taken together, lesh's own code is ≈ 2–5% of `-c true`.
+After the prompt, before the first key can be read: opening the history, 0.14 ms. Then one directory of `$PATH` at a
+time, with a look at the keyboard after each one. The largest here, `/opt/homebrew/bin`, takes 0.4 ms, and that is
+what "key" waits for in the table. All of it is over 1.4 ms of CPU time after the prompt.
 
-## 4. Interactive start to the first prompt
+## 3. What moved startup since 19 December
 
-The same pty harness, 150 interleaved runs, the owner's environment (27 `PATH` directories, 2,868 entries), and `XDG_DATA/STATE/CACHE_HOME`
-pointed at scratch (with a copy of the owner's 10 KB history). The owner's `init.lua` came from a **read-only copy** in a temp
-`XDG_CONFIG_HOME`; the original was never touched. No `~/.leshrc` exists.
+Builds in between, prompt without a config, 60 runs, load 18 to 14:
 
-| ms to first prompt byte (load 8.6→10.5) | min | p10 | p50 | p90 |
+| build | instructions | system calls | p10 | what it was |
 |---|---|---|---|---|
-| floor: C printf (harness cost) | 2.96 | 3.67 | 4.41 | 8.94 |
-| lesh mimalloc, no init.lua | 6.63 | 7.21 | 8.76 | 18.0 |
-| lesh mimalloc, init.lua | 6.73 | 7.18 | 8.64 | 18.6 |
-| lesh system (lj_alloc), no init.lua | 6.24 | 6.84 | 8.43 | 17.5 |
-| lesh system (lj_alloc), init.lua | 6.57 | 6.91 | 8.75 | 19.0 |
-| zsh -f -i | 5.31 | 5.65 | 6.99 | 15.5 |
-| fish -N -i | 6.20 | 6.65 | 8.31 | 18.5 |
+| 574516f, 19 Dec | 52.0 M | 729 | 5.65 | |
+| 90c05e7d, 19 Dec | 26.2 M | 250 | 3.66 | #356: `$PATH` read after the prompt, no `ttyname`, time zone and history later |
+| 20300b04, 23 Dec | 16.0 M | 248 | 3.00 | #435: libSystem bound on first call, no mimalloc |
+| a033c110, 24 Dec | 16.1 M | 248 | 3.06 | |
+| **ea9d3feb, 24 Dec** | 17.9 M | 280 | **4.27** | **#467: `$USERNAME` became a computed parameter** |
+| 7c1ab7ee, 24 Dec | 17.9 M | 292 | 4.21 | 12 calls more, 26 with the git prompt; no difference in time |
+| 5fe22133, 25 Dec | 18.0 M | 292 | 4.17 | |
+| with the fixes | 16.0 M | 260 | 3.15 | |
 
-A second round at lower load (6.2) gave: floor 2.92 p10, lesh with init.lua 6.93, **the same with `PATH=/usr/bin:/bin` 5.74, with
-`PATH=/nonexistent` 5.15**, `TZ=UTC` 6.80, and zsh -f 5.40. init.lua adds ≈0.1 ms (noise level). Instructions, start → `exit`: lesh 63.5 M
-without init.lua and 68.2 M with it, against zsh -f 113 M. lesh retires fewer instructions than zsh but waits on more syscalls.
+ea9d3feb is the one regression. `lesh -c true` did not move in it, or in anything after 20300b04 (11.3 to 11.4 M).
+In 7c1ab7ee some of the 12 calls fill the lazy stubs a signal handler needs (#472), and with the git prompt the rest
+is the mount table and the walk that keep the prompt off a dead network disk (#474).
 
-Profile (400 runs × 2 configurations with the sampler, `scratchpad/startup/prof_i_xdg_*.txt`), inclusive CPU after the constructor:
+## 4. What was fixed on 25 December
 
-| % | where |
-|---|---|
-| **47.7** | `session::refresh_prompt` → **`directory_cache::warm_path`** (session.cpp:1107). Runs **before the first render**: for each of the 27 `PATH` dirs it does `opendir`/`readdir` (`__getdirentries64` 18%), `file_watch::add_directory` (`open` per dir, 15.8%) and `settle` → `lstat` (14%). |
-| **14.0** | **`ttyname(STDIN_FILENO)`** in `run_interactive` (`logging.tty`). macOS's `ttyname` → `devname_r` scans `/dev` (367 entries), measured at **0.55 ms**. `fcntl(fd, F_GETPATH)` returns the same `/dev/ttysNNN` in <1 µs. |
-| 8.3 | `apply_history_settings` → first `localtime_r` → `tzset`/`tzload` + `notify_register_tz`: **0.23 ms** measured |
-| 5.3 | `history::store::open` (+ `directory_store::open` 2.4%, `map_tier1` 1.8%) |
-| ~4 | `~session` / `~directory_cache` / `store::flush` (exit, after the prompt) |
-| 1.7 | `terminal::enter_raw`, `tcsetattr`, `tcgetpgrp` |
+| fix | before | after |
+|---|---|---|
+| **`$USERNAME` is asked once, and only for a prompt with an `n` in it.** Every prompt drawn asked `getpwuid`, which asks another process and waits. | 4.81 ms, 17.9 M, 292 calls | 3.63 ms, 16.2 M, 260 calls |
+| **The git prompt sets its watch from the second prompt in a directory.** The first read HEAD, set a watch on each file and directory, and read it all again. | 4.06 ms, 24.7 M, 399 calls | 3.87 ms, 21.0 M, 321 calls |
+| **The order file covers the prompt.** `tools/order_file.py` runs lesh at a pty too. | 524 faults, 25.0 M | 486 faults, 24.7 M; no difference in time |
 
-Estimated split of lesh's ≈4.0 ms above the floor (owner's `PATH`, p10): `PATH` warm **≈1.8 ms**, `ttyname` **≈0.55 ms**, the `-c` path
-common to every start ≈1.1 ms (of which binding ≈0.6), tz ≈0.2 ms, and the rest (history, terminal, Lua state ≈0.15 ms per
-`lesh_bench lua` "startup") ≈0.35 ms. Without the first two, lesh would reach its prompt in ≈4.6 ms, ahead of zsh -f (5.4).
+The first pair is without a config and the other two are with the owner's init.lua. 200 runs each (150 for the first),
+p10, load 9 to 19. The second prompt in a git directory pays for the watch the first one no longer sets, about 0.5 ms
+of CPU time in a linked worktree, once per `cd`.
 
-## 5. Ranked fix list
+`%n` was also wrong: it printed `0 name`, because `$SECONDS` was written over the first bytes of the name.
 
-| # | fix | saves (`-c true`) | saves (interactive) | notes |
-|---|---|---|---|---|
-| 1 | **Warm `PATH` after the first prompt is written** (move `_directories.warm_path` out of `refresh_prompt`'s first call: run it on the next loop turn or idle, or listing-on-demand as `path_has_command` already does for uncached dirs) | 0 | **≈1.8 ms** (≈26% of the start; scales with `PATH`) | measured directly: 27 dirs → `/usr/bin:/bin` −1.2 ms, → none −1.8 ms |
-| 2 | **Replace `ttyname()` with `fcntl(fd, F_GETPATH)`**, or compute it only when the log file actually opens | 0 | **≈0.55 ms** | microbenchmark under a pty: 538–849 µs vs <1 µs |
-| 3 | **Cut dyld's bind cost.** (a) Link the libSystem sub-libraries directly (`$SDK/usr/lib/system/*.tbd` + `-dead_strip_dylibs`): measured **−6.0 M**, and with (c) **−9.7 M (−39%) and 2.30 → 1.82 ms p10**. (b) Fewer imported symbols: ~47 k instr each, so each one removed saves ~2.5 µs. (c) `-Wl,-exported_symbols_list,/dev/null` drops `WEAK_DEFINES` and the 649 exports | (a+c) **≈0.48 ms, 9.7 M instr**; (b) ≈2.5 µs/symbol; (c) 0.6 M / ~0.03 ms | same | (a) binds to private dylib install names. If Apple ever moves a symbol between sub-libraries, lesh **fails to launch** ("symbol not found"), so it needs an owner decision and a CI check. (c) is risk-free. |
-| 4 | **LuaJIT as a dlopen'ed dylib**, loaded on first Lua use | ≈3.8 M, ≈0.2 ms (its 80 private imports, plus 13 shared) | ≈0 (paid at load instead) | structural; interactive always creates Lua today |
-| 5 | Defer the first `localtime_r` / tz load (history settings) until a timestamp is needed | 0 | ≈0.2 ms | |
-| 6 | Defer `history::store::open` (+ directory store) to after the first prompt | 0 | ≈0.1–0.2 ms (5–8% of samples) | |
-| 7 | Static tables: `preset_flags(emulation)` as a `constexpr std::array` indexed by emulation (kills the 20 run-time `row()` lookups), `emulation_named` once | ≈0.1–0.2 M, <0.01 ms | same | largest lesh-code hot spot on `-c`, but small |
-| 8 | Environment import without per-variable `std::string` + node (arena or views into `environ`) | ≈0.1–0.2 M (~150 mallocs) | same | |
-| 9 | mimalloc features: lesh already uses lazy init, and `-c` never reaches it. Its only startup cost is its 19 private libSystem imports and 16 KB more `__DATA` | 0.7 M measured (mi vs sys), ~0.04 ms | same | `MI_STAT=0`/no-OS-tag builds would not change the import list much; nothing to gain |
-| 10 | Static initialisers: 2 entries, ~0.1 M | <0.01 ms | | not worth touching |
-| 11 | `-dead_strip`: already done by LTO (24.45 → 24.47 M, no change) | 0 | 0 | |
-| 12 | Lazy `signal_state` query (31 `sigaction`) | ~2 µs | | not worth it |
-| – | "arena's first block not heap-allocated so mimalloc never initialises" | **0**: `-c true` never reaches `tl::alloc`/`mi_*` | | already true |
-| – | "lazy Lua state for `-c`/scripts" | **0**: `-c` and scripts create no Lua state | | already true; the remaining cost is fix 4 |
+Tried and dropped, because nothing could be measured: room for the keymaps and the action table reserved at once, and
+the Lua collector stopped while init.lua runs.
 
-## 6. Lua heap: LuaJIT lj_alloc vs mimalloc vs system malloc (owner's addition)
+## 5. What is left
+
+| what | about | why it is still there |
+|---|---|---|
+| lesh's own Lua part, `prelude.lua`, loads whole at the first `lesh.` in a config | 0.1 ms | 101 KB of source now, 57 KB on 19 December. Loading it in parts means splitting the file |
+| 326 actions and 11 keymaps built at each start, the vi ones too | 0.12 ms | they could be constant tables, or built on first use; `bindkey -l` and Lua read them |
+| three files read for init.lua and its two modules | 0.14 ms | one cache file for the whole config would do; a design question |
+| git's HEAD, 4 files in a linked worktree | 0.18 ms | the prompt shows it; drawing first and filling it in would repaint |
+| a key typed in the first 1.4 ms waits for one `$PATH` directory | up to 0.4 ms | nobody types that fast, and a key typed before the prompt waits for the history only |
+| binding libSystem | 0 | 6 imports are left |
+
+## 6. Lua heap, measured 2026-12-19
+
+mimalloc has been removed since (ADR-0019). This is the measurement the decision rests on.
 
 `LESH_LUA_ALLOCATOR` cannot express "system malloc" today: it offers mimalloc (hook) or luajit (no hook). The scratch copy
 `scratchpad/startup/src-syslua` (a `git archive` of HEAD, never touching the repo) patches `src/lua/runtime.cpp`. `lua_mimalloc` keeps
@@ -188,11 +158,11 @@ allocation-heavy Lua. The 20×20k churn takes +13% wall over mimalloc (about the
 small init.lua and reload show no difference beyond noise. After the heavy churn, none of the three heaps hands memory back by the time
 the prompt appears (10–12 MB footprint for all three).
 
-## Method notes and artefacts
+## 7. Method
 
-Everything is under `scratchpad/startup/`: the builds, `exp/` (relinked variants `lesh_noexp`, `lesh_dstrip`, `lesh_direct`,
-`lesh_direct2`, `lesh_strip`), `prof_report.txt` (the `-c` profile) and `prof_i_xdg_{empty,init}.txt` (interactive). The harnesses are in
-`scratchpad/tools/`: `counts.py` (time -l), `wall.py` (interleaved spawn), `pty_bench.py`, `pty_exit.py`, `pty_fp.py`, `prof_shim.c`,
-`agg.py`, `mark_shim.c`/`mark2.c` (rusage at constructor/main), and the bind-cost test programs `n{1,30,100,237}.c` and `b_*.c`.
-Every loop ran under `ulimit -u (procs+64)` on release binaries only. No `run-test.sh` was run, `./build/*` was not touched, and
-no background job was left running.
+The harness is one C program with three modes: `run` (spawn, wait, `proc_pid_rusage` on the process before it is
+reaped), `hold` (the same counters while the shell waits in `read`) and `pty` (`forkpty`, 40 by 120, answers DA1 and the
+cursor question, and looks for the first byte that is not part of an escape sequence). The sampler is an inserted
+library with `ITIMER_PROF`. It writes to a shared file, so a killed shell keeps its samples, and only samples from before the
+prompt's own time are counted. A fixed first tick hits the same places in every run and names the wrong functions,
+which is why it is random. A timer under 100 us slows the shell tenfold.
