@@ -1593,12 +1593,12 @@ void shell_completer::gather_paths(std::string_view directory, const gather_pass
 	tl::small_string where;
 	if (!directory_to_read(directory, base, where))
 		return;
-	if (_slow != nullptr && !_slow->may_read(where, true))
-		return;
 	if (_cache != nullptr) {
 		gather_cached_paths(where, pass, out, dirs_only);
 		return;
 	}
+	if (_slow != nullptr && !_slow->may_read(where, true))
+		return;
 
 	tl::vector<directory_reader::entry> entries;
 	if (!_directories->read(where, entries))
@@ -1694,7 +1694,7 @@ void shell_completer::gather_cached_commands(const gather_pass& pass,
 			continue;
 		for_each_match(*listing, pass.match, [&](const directory_listing::row& one) {
 			const std::uint8_t kind = listing->kind_of(one);
-			if ((kind & entry_directory) != 0 || (kind & entry_executable) == 0)
+			if ((kind & entry_directory) != 0 || (kind & (entry_executable | entry_unsaid)) == 0)
 				return;
 			add_candidate(listing->name(one), leshper::pager_kind::executable, out, pass.braceccl, group,
 			              leshper::pager_origin::command);
@@ -1714,9 +1714,10 @@ void shell_completer::gather_cached_paths(std::string_view where, const gather_p
 		if (!wants_hidden && name.front() == '.')
 			return;
 		const std::uint8_t kind = listing->kind_of(one);
-		if (dirs_only && (kind & entry_directory) == 0)
+		if (dirs_only && (kind & (entry_directory | entry_unsaid)) == 0)
 			return;
-		const leshper::pager_kind as = (kind & entry_directory) != 0 ? leshper::pager_kind::directory
+		const leshper::pager_kind as = (kind & entry_unsaid) != 0 ? leshper::pager_kind::plain
+			: (kind & entry_directory) != 0                         ? leshper::pager_kind::directory
 			: (kind & entry_symlink) != 0                           ? leshper::pager_kind::symlink
 			: (kind & entry_executable) != 0                        ? leshper::pager_kind::executable
 			                                                        : leshper::pager_kind::file;

@@ -763,6 +763,8 @@ private:
 	// so the loop, and the registry with it, has to go first.
 	ui::prompt::engine _prompt_engine;
 	prompt_facts _prompt_facts;
+	dev_t _pwd_device = 0;
+	bool _pwd_on_network = false;
 	// AND THE LOOP LAST OF THE BIG THREE (#201). The actor used to be declared on
 	// the line above this one, because `~event_loop` recycled the pooled messages
 	// back into the channel the actor owned; there is no channel and no actor, and
@@ -846,6 +848,8 @@ private:
 	bool _history_open_owed = false;
 	bool _history_opened = false;
 	bool _history_dir_named = false;
+	// Whether that directory is on a server, which is asked before a write (#477).
+	bool _history_gated = false;
 	bool _highlighting = false;
 	bool _suggesting = false;
 	bool _vi = false;
@@ -1097,6 +1101,18 @@ session::session(runtime::shell_state& state, tl::buffer_pool& pool,
 		},
 		this);
 	_slow.on_work([](void* self) noexcept { static_cast<session*>(self)->_loop.owe_idle_work(); }, this);
+	// WHAT WAITED FOR A SERVER is written now, for it has just answered (#477).
+	_slow.on_settled(
+		[](void* self) {
+			session& me = *static_cast<session*>(self);
+			if (me._providers.own_history != nullptr)
+				me._providers.own_history->write_waiting();
+			if (me._providers.own_directories != nullptr)
+				me._providers.own_directories->write_waiting();
+			while (!me._loop.aside_active() && me._completion_providers.idle_step()) {
+			}
+		},
+		this);
 	_slow.on_answer(
 		[](void* self, bool completion) noexcept {
 			session& me = *static_cast<session*>(self);
@@ -1301,7 +1317,20 @@ void session::fill_prompt_facts() {
 	// `refresh_prompt`. The composer never reaches across the boundary itself
 	// (§6.10: "shell facts reach modules through the provider seam"); it is handed
 	// a snapshot that has already been taken.
-	_prompt_facts.pwd = _state.logical_working_directory().view();
+	//
+	// NOT ASKED TWICE OF A SERVER (#477): the answer is two `stat`s, and one that is
+	// gone would hold every prompt of a shell that stands there.
+	std::string_view pwd;
+	if (!_pwd_on_network || !_state.lookup(std::string_view{"PWD"}, pwd)
+	    || pwd != std::string_view{_prompt_facts.pwd}) {
+		dev_t device = 0;
+		_prompt_facts.pwd = _state.logical_working_directory(&device).view();
+		if (device != _pwd_device) {
+			_pwd_device = device;
+			const local_paths::mount* const on = _slow.table().with_device(device);
+			_pwd_on_network = on != nullptr && on->network;
+		}
+	}
 
 	std::string_view home;
 	_prompt_facts.home.assign(_state.lookup(std::string_view{"HOME"}, home)
@@ -1593,6 +1622,21 @@ void session::open_history() {
 	}
 	if (_providers.own_directories != nullptr)
 		(void)_providers.own_directories->open(_history_dir);
+	const history::store::gate_fn gate =
+		opened.directory_remote ? [](void* self) {
+			session& me = *static_cast<session*>(self);
+			return me._slow.settled(me._history_dir);
+		} : history::store::gate_fn{};
+	_history_gated = gate != nullptr;
+	own.set_gate(gate, this);
+	if (_providers.own_directories != nullptr)
+		_providers.own_directories->set_gate(gate, this);
+	// A home that a link leads to: fish's files and the cache are there as well.
+	std::string_view home;
+	if (opened.directory_remote && _state.lookup(std::string_view{"HOME"}, home)
+	    && std::string_view{_history_dir}.starts_with(home)
+	    && _slow.table().spelled_on(_history_dir) == nullptr)
+		_slow.table().note_network(home);
 	// AND A LINE WRITTEN WHILE THE PROMPT IS UP is drawn under, not over (#98):
 	// the frame is painted again below it.
 	if (wrote && _loop.idle_fiber() != nullptr)
@@ -2360,6 +2404,14 @@ int session::run(std::string_view rc_path, const lua::locations* lua) {
 	// for. A failure costs the last few commands their place on disk and is not
 	// worth refusing to exit over - `unwritable_items()` is what a caller that
 	// wants to complain would read.
+	// And the visits, which are in the same directory. What a server that is gone
+	// was to be given is lost with the shell, as a kill loses it.
+	if (_history_gated) {
+		history::directory_store* const visits = _providers.own_directories;
+		if ((_providers.own_history->waiting() || (visits != nullptr && visits->pending_bytes() != 0))
+		    && _slow.wait_for(_history_dir, _state) && visits != nullptr)
+			visits->write_waiting();
+	}
 	if (_providers.recorder != nullptr)
 		(void)_providers.recorder->save();
 

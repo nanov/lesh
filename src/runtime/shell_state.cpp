@@ -1713,7 +1713,7 @@ bool is_canonical_absolute(std::string_view path) {
 
 } // namespace
 
-bool shell_state::names_current_directory(std::string_view path) {
+bool shell_state::names_current_directory(std::string_view path, dev_t* device) {
 	if (!is_canonical_absolute(path))
 		return false;
 
@@ -1726,6 +1726,8 @@ bool shell_state::names_current_directory(std::string_view path) {
 	const tl::nul_terminated terminated{path};   // stat needs a NUL, string_view has none
 	if (::stat(terminated.c_str(), &named) != 0 || ::stat(".", &here) != 0)
 		return false;
+	if (device != nullptr)
+		*device = here.st_dev;
 	return named.st_dev == here.st_dev && named.st_ino == here.st_ino;
 }
 
@@ -1740,10 +1742,10 @@ tl::string shell_state::physical_working_directory() {
 	return tl::string{std::string_view{buffer}};
 }
 
-tl::string shell_state::logical_working_directory() const {
+tl::string shell_state::logical_working_directory(dev_t* device) const {
 	std::string_view pwd;
 	const bool has_pwd = lookup("PWD", pwd);
-	if (has_pwd && names_current_directory(pwd))
+	if (has_pwd && names_current_directory(pwd, device))
 		return tl::string{pwd};
 	tl::string here = physical_working_directory();
 	// getcwd cannot answer once the directory is REMOVED under the shell, and

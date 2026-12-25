@@ -1521,18 +1521,20 @@ tl::unique<spec::command_spec> compile_fish_completions(std::string_view command
 fish_completions::fish_completions(tl::vector<tl::small_string> directories,
                                    tl::small_string cache_directory)
 	: _directories(std::move(directories)), _resolved(true), _cache(std::move(cache_directory)) {
-	watch_directories();
+	watch_directories(nullptr);
 }
 
-void fish_completions::watch_directories() noexcept {
+void fish_completions::watch_directories(slow_paths* slow) noexcept {
 	// Every directory that exists. One that does not is not watched, so a fish
 	// installed mid-session is seen by the next session.
 	if (_watch.open())
 		for (const tl::small_string& one : _directories)
-			(void)_watch.add_directory(one.c_str());
+			// A watch is refused on a network, but only after the open.
+			if (slow == nullptr || slow->table().spelled_on(one) == nullptr)
+				(void)_watch.add_directory(one.c_str());
 }
 
-void fish_completions::resolve(const shell_knowledge* knowledge) {
+void fish_completions::resolve(const shell_knowledge* knowledge, slow_paths* slow) {
 	_resolved = true;
 	const auto variable = [&](std::string_view name) -> std::string_view {
 		std::string_view value;
@@ -1567,30 +1569,42 @@ void fish_completions::resolve(const shell_knowledge* knowledge) {
 	under("/usr/local", "/share/fish/completions");
 	under("/usr", "/share/fish/completions");
 	_cache = spec_cache{spec_cache::directory_for(variable("XDG_CACHE_HOME"), home)};
-	watch_directories();
+	if (slow != nullptr && slow->table().spelled_on(_cache.directory()) != nullptr)
+		_slow = slow;
+	watch_directories(slow);
 }
 
 const spec::command_spec* fish_completions::spec(std::string_view command,
-                                                 const shell_knowledge* knowledge) {
+                                                 const shell_knowledge* knowledge,
+                                                 slow_paths* slow) {
 	if (command.empty() || command.find('/') != std::string_view::npos)
 		return nullptr;
 	if (const slot* known = _specs.find(command); known != nullptr)
 		return known->spec.get();
 	if (!_resolved)
-		resolve(knowledge);
+		resolve(knowledge, slow);
 	slot& fresh = *_specs.try_emplace(command).first;
+	bool passed_over = false;
 	for (const tl::small_string& directory : _directories) {
 		_path.assign(directory);
 		_path.push_back('/');
 		_path.append(command);
 		_path.append(".fish");
+		if (slow != nullptr && !slow->may_read_own(_path)) {
+			// The user's own file comes first, so one that waits is waited for.
+			passed_over = true;
+			if (slow->pending())
+				break;
+			continue;
+		}
 		source_stamp stamp;
 		if (!stamp_file(_path.c_str(), stamp))
 			continue;
 		fresh.found = true;
 		const std::span<std::byte> coverage{reinterpret_cast<std::byte*>(&fresh.coverage),
 		                                    sizeof fresh.coverage};
-		if (_cache.enabled()) {
+		const bool cached = _cache.enabled() && (slow == nullptr || slow->may_read_own(_cache.directory()));
+		if (cached) {
 			fresh.spec = _cache.load("fish", command, kFishCompilerVersion, _path, stamp, coverage);
 			if (fresh.spec != nullptr)
 				break;
@@ -1600,7 +1614,7 @@ const spec::command_spec* fish_completions::spec(std::string_view command,
 			break;
 		fresh.spec = compile_fish_completions(command, _source, &fresh.coverage);
 		++_parses;
-		if (fresh.spec == nullptr || !_cache.enabled())
+		if (fresh.spec == nullptr || !cached)
 			break;
 		// The stamp from before the read: a file changed since is a miss next
 		// time, never a stale hit.
@@ -1614,6 +1628,11 @@ const spec::command_spec* fish_completions::spec(std::string_view command,
 		}
 		break;
 	}
+	// Asked again by the next Tab, which may find the user's own.
+	if (passed_over && fresh.spec == nullptr) {
+		_specs.erase(command);
+		return nullptr;
+	}
 	return fresh.spec.get();
 }
 
@@ -1624,7 +1643,7 @@ void fish_completions::store(std::string_view command, const slot& from) {
 }
 
 bool fish_completions::store_step() {
-	if (_owed.empty())
+	if (_owed.empty() || (_slow != nullptr && !_slow->settled(_cache.directory())))
 		return false;
 	const tl::small_string command = std::move(_owed.back());
 	_owed.pop_back();

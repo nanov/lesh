@@ -660,6 +660,11 @@ void directory_store::visit(std::string_view path, std::uint64_t now, std::strin
 		encode_visit(path, now);
 	}
 	encode_frame(_framed, _payload, k_directory_log_version);
+	if (_gate != nullptr && _fd >= 0 && !_gate(_gate_userdata)) {
+		_pending.append(_framed.data(), _framed.size());
+		_framed.clear();
+		return;
+	}
 	commit(k_lock_wait_seconds);
 }
 

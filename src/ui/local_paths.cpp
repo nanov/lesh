@@ -8,7 +8,9 @@
 #include <unistd.h>
 
 #if defined(__linux__)
+#include "substrate/numeric.h"
 #include "substrate/read_file.h"
+#include <sys/sysmacros.h>
 #else
 #include <sys/mount.h>
 #include <sys/param.h>
@@ -61,6 +63,14 @@ constexpr std::string_view kDataVolume = "/System/Volumes/Data/";
 	return false;
 }
 
+// `98:0 ...`
+[[nodiscard]] dev_t device_of(std::string_view field) noexcept {
+	const digit_run major = scan_digits(field, 10, UINT32_MAX);
+	field.remove_prefix(std::min(field.size(), major.consumed + 1));
+	const digit_run minor = scan_digits(field, 10, UINT32_MAX);
+	return makedev(static_cast<unsigned>(major.value), static_cast<unsigned>(minor.value));
+}
+
 #else
 
 // `/dev/disk3s1s1` is `disk3`.
@@ -78,21 +88,15 @@ constexpr std::string_view kDataVolume = "/System/Volumes/Data/";
 
 } // namespace
 
-void local_paths::add(std::string_view point, bool network) {
+namespace {
+
+void add(tl::vector<local_paths::mount>& into, std::string_view point, bool network, dev_t device) {
 	if (point.size() > 1)
-		_refused.push_back(mount{tl::small_string{as_seen(point)}, network});
+		into.push_back(local_paths::mount{tl::small_string{as_seen(point)}, network, device});
 }
 
-void local_paths::refuse(std::string_view point, bool network) {
-	_refused.resize(_kept);
-	add(point, network);
-	_kept = _refused.size();
-	_read = false;
-}
-
-void local_paths::refresh() {
-	_refused.resize(_kept);
-	std::fill(std::begin(_walked), std::end(_walked), 0);
+void read_mounts(tl::vector<local_paths::mount>& into) {
+	into.clear();
 #if defined(__linux__)
 	tl::small_string table;
 	if (!read_file("/proc/self/mountinfo", table))
@@ -106,8 +110,12 @@ void local_paths::refresh() {
 		if (dash == std::string_view::npos || !may_wait(line.substr(dash + 3)))
 			continue;
 		std::string_view field = line;
-		for (int skipped = 0; skipped < 4; ++skipped)
+		dev_t device = 0;
+		for (int skipped = 0; skipped < 4; ++skipped) {
+			if (skipped == 2)
+				device = device_of(field);
 			field.remove_prefix(std::min(field.size(), field.find(' ') + 1));
+		}
 		field = field.substr(0, field.find(' '));
 		tl::small_string point;
 		for (std::size_t i = 0; i < field.size(); ++i) {
@@ -119,7 +127,7 @@ void local_paths::refresh() {
 				point.push_back(field[i]);
 			}
 		}
-		add(point, true);
+		add(into, point, true, device);
 	}
 #else
 	// MNT_NOWAIT: what the kernel holds, no server asked. A few more than the
@@ -140,9 +148,92 @@ void local_paths::refresh() {
 		const std::string_view point{one.f_mntonname};
 		const bool network = (one.f_flags & MNT_LOCAL) == 0;
 		if (network || (point.starts_with("/Volumes/") && disk_of(one.f_mntfromname) != system))
-			add(point, network);
+			add(into, point, network, one.f_fsid.val[0]);
 	}
 #endif
+}
+
+// THE LAST TABLE READ, for whoever looks next: the prompt's git module and the
+// editor look within a millisecond of each other. One thread (ADR-0011).
+struct mount_table {
+	tl::vector<local_paths::mount> mounts;
+	local_paths::clock::time_point at{};
+	bool read = false;
+	std::uint32_t number = 0;
+};
+
+[[nodiscard]] mount_table& last_table() noexcept {
+	static mount_table one;
+	return one;
+}
+
+} // namespace
+
+void local_paths::refuse(std::string_view point, bool network) {
+	_refused.resize(_kept);
+	add(_refused, point, network, 0);
+	_kept = _refused.size();
+	_read = false;
+}
+
+void local_paths::note_network(std::string_view directory) {
+	add(_noted, directory, true, 0);
+}
+
+void local_paths::command_boundary() noexcept {
+	_read = false;
+	last_table().read = false;
+}
+
+void local_paths::refresh() {
+	mount_table& last = last_table();
+	// A test's clock says nothing about when the kernel was asked.
+	if (!last.read || _now != &clock::now || clock::now() - last.at >= k_fresh) {
+		read_mounts(last.mounts);
+		last.read = true;
+		last.at = clock::now();
+		++last.number;
+	}
+	take_last();
+}
+
+void local_paths::take_last() {
+	const mount_table& last = last_table();
+	_taken = last.number;
+	_refused.resize(_kept);
+	for (const mount& one : last.mounts)
+		_refused.push_back(one);
+	std::fill(std::begin(_walked), std::end(_walked), 0);
+}
+
+void local_paths::settle() {
+	if (const clock::time_point now = _now(); !_read || now - _at >= k_fresh) {
+		refresh();
+		_read = true;
+		_at = now;
+	}
+}
+
+const local_paths::mount* local_paths::spelled_on(std::string_view path) {
+	if (last_table().number == 0)
+		settle();
+	else if (_taken != last_table().number)
+		take_last();
+	path = as_seen(path);
+	for (const tl::vector<mount>* const list : {&_refused, &_noted})
+		for (const mount& one : *list)
+			if (path.size() >= one.point.size() && same_path(path.substr(0, one.point.size()), one.point)
+			    && (path.size() == one.point.size() || path[one.point.size()] == '/'))
+				return &one;
+	return nullptr;
+}
+
+const local_paths::mount* local_paths::with_device(dev_t device) {
+	settle();
+	for (const mount& one : _refused)
+		if (device != 0 && one.device == device)
+			return &one;
+	return nullptr;
 }
 
 const local_paths::mount* local_paths::refused(std::string_view path) const noexcept {
@@ -164,11 +255,7 @@ void local_paths::remember(std::string_view directory) noexcept {
 }
 
 local_paths::found local_paths::look(std::string_view path, std::string_view directory) {
-	if (const clock::time_point now = _now(); !_read || now - _at >= k_fresh) {
-		refresh();
-		_read = true;
-		_at = now;
-	}
+	settle();
 	// What is still to walk, filled from the back: a link's target goes in front
 	// of the rest. Every piece ends in a slash.
 	char pending[kPathBytes];

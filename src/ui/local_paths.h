@@ -13,12 +13,14 @@
 // under /Volumes that is not the system's, which may be asleep.
 //
 // A MOUNT THAT COMES OR GOES is seen by the first look a second after the table
-// was last read: a clock on every look, and a few microseconds once a second.
+// was last read: a clock on every look, and a few microseconds once a second. The
+// process reads one table, whoever looks.
 
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <string_view>
+#include <sys/types.h>
 
 #include "leshtl/clock.h"
 #include "leshtl/small_string.h"
@@ -35,6 +37,8 @@ public:
 		tl::small_string point;
 		// Another machine has the files, or a program does; not a disk that sleeps.
 		bool network = true;
+		// `st_dev` of its files; zero when that is not known.
+		dev_t device = 0;
 	};
 	enum class answer : std::uint8_t {
 		refused,  // only `on` could say
@@ -57,8 +61,21 @@ public:
 		return look(path, directory).what != answer::refused;
 	}
 
-	// The table is read again by the next look: a command ran.
+	// WITHOUT ONE LOOK AT A DISK (#477): the mount `path` is spelled under, or null.
+	// Null is not "local", for a link may lead anywhere: it is for a file that was
+	// always asked directly, where a `look` would cost a user of local disks more. So
+	// it is answered from the last table anybody read, however old.
+	[[nodiscard]] const mount* spelled_on(std::string_view path);
+	// The mount whose files have this `st_dev`, or null.
+	[[nodiscard]] const mount* with_device(dev_t device);
+	// Something learnt otherwise: `directory` is on another machine, however it is
+	// spelled. `spelled_on` knows it from here on.
+	void note_network(std::string_view directory);
+
+	// The next look takes the table anew.
 	void expire() noexcept { _read = false; }
+	// And the kernel is asked for it: a command ran.
+	void command_boundary() noexcept;
 
 	// Whatever is mounted on `point`, a path with no symbolic link in it, is not
 	// to be asked, whatever the table says: how a test has a dead server.
@@ -67,13 +84,15 @@ public:
 	void set_clock(clock_fn now) noexcept { _now = now; }
 
 private:
+	void settle();
 	// Takes the mount table as it is now. Waits for no filesystem.
 	void refresh();
-	void add(std::string_view point, bool network);
+	void take_last();
 	[[nodiscard]] const mount* refused(std::string_view path) const noexcept;
 
 	tl::vector<mount> _refused;  // `refuse`'s first
 	std::size_t _kept = 0;       // how many those are
+	tl::vector<mount> _noted;    // `note_network`'s
 	// Directories the walk went through since the table was read, by the hash of
 	// their path, so that a line's words and the links of one directory do not
 	// each walk from the root.
@@ -82,6 +101,7 @@ private:
 	static constexpr std::size_t k_walked = 256;
 	std::uint64_t _walked[k_walked]{};
 	bool _read = false;
+	std::uint32_t _taken = 0;    // which of the process's tables
 	clock::time_point _at{};
 	clock_fn _now = &clock::now;
 };

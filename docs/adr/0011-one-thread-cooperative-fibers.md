@@ -11,7 +11,7 @@ architecture review, the tick statement and the later notes — and implemented 
 descriptor), #242 (an input wait ends at an abandoning Ctrl-C) and #217 (the
 timed wait takes descriptors), #455 (readers of the line share its parse),
 #462 (the last frame of an accepted line waits for the highlighter alone) and
-#474 (a file that may not answer is a child's to ask).
+#474 and #477 (a file that may not answer is a child's to ask).
 The library evidence is the research note,
 [2026-08-26 stackful fibers: Tarantool and minicoro](../superpowers/research/2026-08-26-stackful-fibers-tarantool-minicoro.md).
 
@@ -481,7 +481,7 @@ anywhere else (a network mount, FUSE, an automounter, another disk under
 `/Volumes`) it takes the answer given while the line was typed, and with none it
 leaves the word plain. Not known is not `command.unknown`, which is red.
 
-**A file that may not answer is a child's to ask** (#474). A `stat` on a server
+**A file that may not answer is a child's to ask** (#474, #477). A `stat` on a server
 that is gone does not return, and one thread cannot be interrupted out of it. So
 whatever the prompt looks up between two keys goes through `ui::slow_paths`. It
 walks the path a component at a time against the kernel's mount table and stops
@@ -491,19 +491,37 @@ the thread, as before. The rest:
 - A command's name stays plain, and a child is asked, with two seconds to answer.
   The highlighter runs again when it has. The answers stand until the next command.
 - An automatic popup reads no network directory (#453).
-- A Tab waits for a child to read the directory first, as it waits for git (#475),
-  with the keys and Ctrl-C at work. Then the thread reads it. An answer is good for
-  two seconds on a network mount and thirty on an external disk; one that goes in
-  that time still holds the prompt. Closing that means the child lists the
-  directory and the completer reads its output.
+- At a Tab the child lists the directory and hands over its names and then their
+  kinds, and the thread opens nothing. The completion waits as it does for git
+  (#475), with the keys and Ctrl-C at work. A server that goes after the names
+  leaves a list without all its kinds; one that goes before leaves none. A list
+  is good for two seconds, and until the next command at most.
+- A file's contents (a repository's refs, a fish file) the thread still reads
+  itself. A child has read the same file or directory first, and on a network its
+  answer is good only for the completion it was asked for.
+- An external disk sleeps but does not go away, so for thirty seconds after an
+  answer the thread reads it itself.
 - The prompt's `git` module sends git there, within the time it has.
 - A mount that did not answer is left alone for thirty seconds, except by a key
   that names a path on it.
 
 The mount table is read again at every command, and by a look a second or more
-after the last reading. Files under `$HOME` and the XDG directories (the history,
-the caches, `~/.ssh`) are not covered: a home directory on a dead server stops
-more than the prompt.
+after the last reading.
+
+**A home directory on a server** (#477). The history and the visited directories
+stay in memory until a child has read their directory, and are written in the
+call that takes its answer. While the server is gone they wait; a shell that ends
+asks once more, unless the server failed to answer within the last thirty seconds,
+and then gives up what it could not write.
+fish's files, the spec cache and git's configuration are asked about in the same
+way, but only where their path is spelled under a mount that can hang, or under a
+home that `statfs` found to be remote. So a user of local disks makes no system
+call for it. A prompt whose directory is on a network shows `$PWD` as it is
+instead of comparing it with `.` each time.
+
+What still blocks: startup, commands (`cd`, `z`, the `cd` that leaves such a
+directory), and a server that goes in the moment between a child's answer and the
+read or write that it allowed.
 
 **Asio was considered and declined.** Asio has no stackful coroutines of its own,
 so "Asio instead of minicoro" means Asio plus C++20 stackless coroutines, and

@@ -671,8 +671,9 @@ void git_refs::read_config(const provider_request& request) {
 	_text.assign(_git).append("\n").append(home).append("\n").append(xdg);
 	if (_text == _config_for
 	    && (request.open
-	        || std::all_of(_config_files.begin(), _config_files.end(), [](const config_file& one) {
-		           return file_stamp::of(one.path) == one.stamp;
+	        || std::all_of(_config_files.begin(), _config_files.end(), [&](const config_file& one) {
+		           // A home directory that has not answered: what was read stands.
+		           return !request.may_read_own(one.path) || file_stamp::of(one.path) == one.stamp;
 	           })))
 		return;
 	_config_for.assign(_text);

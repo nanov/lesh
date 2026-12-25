@@ -967,8 +967,10 @@ bool store::flush() {
 	// The cursor's own item decides it: the loop below stops at the first
 	// pending one, so if the item AT the cursor is pending (or there is none),
 	// there is nothing behind it either.
-	if (_first_unwritten >= _new_items.size() || _rows[_new_items[_first_unwritten]].pending)
+	if (!waiting())
 		return true;
+	if (_gate != nullptr && !_gate(_gate_userdata))
+		return false;  // the cursor stays, as below
 
 	// THE APPEND-PATH IDENTITY CHECK (ADR-0010: "If the fd's id differs from the
 	// cached id, another session vacuumed -> `reload_needed`"). One `stat` per
@@ -1040,6 +1042,12 @@ bool store::flush() {
 	return complete;
 }
 
+void store::write_waiting() {
+	(void)flush();
+	publish();
+	(void)step_vacuum();
+}
+
 bool store::save() {
 	// THE ANSWER IS ABOUT THE SESSION AND NOT ABOUT THIS CALL. `flush` reports
 	// what it could not write NOW, but an item dropped three commands ago is
@@ -1054,14 +1062,10 @@ bool store::save() {
 	// A BUSY LOG (#366) gets a few more budgets here and not more: this is the
 	// last chance, and the shell is exiting, not drawing a prompt. Items still
 	// behind the cursor after that are as absent as a dropped one.
-	const auto behind = [this] {
-		return _first_unwritten < _new_items.size()
-		       && !_rows[_new_items[_first_unwritten]].pending;
-	};
 	(void)flush();
-	for (int retry = 0; retry < 3 && behind(); ++retry)
+	for (int retry = 0; retry < 3 && waiting(); ++retry)
 		(void)flush();
-	return !behind() && _unwritable == 0;
+	return !waiting() && _unwritable == 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -1116,13 +1120,17 @@ vacuum_result store::vacuum_now(std::span<const record> imported) {
 
 bool store::step_vacuum() {
 	if (_vacuum == nullptr) {
-		if (!_vacuum_owed)
+		if (!_vacuum_owed || (_gate != nullptr && !_gate(_gate_userdata)))
 			return false;
 		_vacuum_owed = false;
 		// `SAVEHIST=0` since it was owed: the file is left as it is, and not
 		// rewritten to hold nothing.
 		if (_memory_only)
 			return false;
+		if (_gate != nullptr) {
+			(void)vacuum_now();
+			return true;
+		}
 		begin_vacuum({});
 	}
 	// The bookkeeping is a step of its own, after the directory's sync.
