@@ -5598,6 +5598,10 @@ int tree_walking_executor::load_function(std::string_view name, const tl::string
 	return run_source(wrapped, false, own.empty() ? file.view() : kOwnFunctionFile);
 }
 
+constexpr std::string_view kZshFunctionFolders[] = {
+	"/usr/share/zsh/5.9/functions/", "/usr/share/zsh/functions/",
+	"/opt/homebrew/share/zsh/functions/", "/usr/local/share/zsh/functions/"};
+
 // The file `name` loads from: `dir/name` for the first directory that has one,
 // `dirs` being the given directory when there is one and $fpath otherwise (or
 // after it, with `-d`). Empty when none does.
@@ -5630,6 +5634,21 @@ tl::string tree_walking_executor::find_function_file(std::string_view name, std:
 		if (::stat(file.c_str(), &info) == 0 && S_ISREG(info.st_mode))
 			return file;
 	}
+	// zsh starts with its own functions in $fpath, and themes count on it:
+	// vcs_info (#486). lesh starts with an empty one, brings the common ones
+	// itself and takes the rest from an installed zsh, last of all. The folder
+	// joins $fpath then: vcs_info looks for its parts there.
+	if ((dir.empty() || fpath_too) && _state.like_zsh() && own_function_text(name).empty())
+		for (const std::string_view folder : kZshFunctionFolders) {
+			tl::string file{folder};
+			file.append(name);
+			struct stat info{};
+			if (::stat(file.c_str(), &info) == 0 && S_ISREG(info.st_mode)) {
+				const std::string_view added[] = {folder.substr(0, folder.size() - 1)};
+				(void)_state.append_array("fpath", added);
+				return file;
+			}
+		}
 	return {};
 }
 
@@ -6318,7 +6337,16 @@ int tree_walking_executor::run_function_definition(const tree& t, node_index n) 
 		// backslash and a newline, so calling `func` reported "No such file or
 		// directory" (quote-p.tst's 'line continuation in function definition').
 		tl::arena_blocks blocks{_pool};
-		tl::string name{joined_text(t.text_of_token(t.token_at(i)), blocks)};
+		const token& word = t.token_at(i);
+		tl::string name{joined_text(t.text_of_token(word), blocks)};
+		// zsh's name is a word like a command's: `function {a,b}_x {`, quoted
+		// names, and `function ${=names} {` (#486).
+		if ((word.flags & (syntax::flag_literal | syntax::flag_brace)) != syntax::flag_literal &&
+		    _state.like_zsh()) [[unlikely]] {
+			if (!define_expanded_functions(t, n, word, name.view()))
+				return 1;
+			continue;
+		}
 		// zsh expands the name: `function f$$ () { }` defines f and the pid.
 		if (name.view().find_first_of("$`") != std::string_view::npos &&
 		    _state.current_emulation().shell != emulation::sh) [[unlikely]] {
@@ -6346,6 +6374,23 @@ int tree_walking_executor::run_function_definition(const tree& t, node_index n) 
 			(void)_state.set_function_flags(name, shell_state::function_traced_local, 0);
 	}
 	return 0;
+}
+
+[[gnu::cold, gnu::noinline]] bool tree_walking_executor::define_expanded_functions(
+	const tree& t, node_index n, const token& word, std::string_view text) {
+	expander ex = make_expander(!_state.opts().no_glob);
+	tl::arena_array<std::string_view> names{_pool, 8};
+	if (ex.expand_name_word(word, text, names) != expansion_status::ok || expansion_failed(ex))
+		return false;
+	const node& self = t[n];
+	for (const std::string_view name : names) {
+		_state.define_function(name, t, t.child_of(self, 0), _state.current_sticky());
+		if (!special_builtins_fatal() && classify_builtin(_state, name) == builtin_kind::special)
+			_special_shadowed = true;
+		if ((self.aux & syntax::kFunctionTraced) != 0)
+			(void)_state.set_function_flags(name, shell_state::function_traced_local, 0);
+	}
+	return true;
 }
 
 // No stack for another level, whatever mix of functions, `eval`s, dot scripts,
@@ -13658,7 +13703,8 @@ bool tree_walking_executor::builtin_fits_layer(const builtin_lookup& builtin,
 	// The zsh modules' own, but those that read, write or open a descriptor.
 	return name == "zmodload" || name == "zstyle" || name == "zparseopts" || name == "zformat" ||
 	       name == "strftime" || name == "zstat" || name == "stat" || name == "syserror" ||
-	       name == "sysseek" || name == "echoti" || name == "zselect";
+	       name == "sysseek" || name == "echoti" || name == "echotc" ||
+	       name == "zselect";
 }
 
 bool tree_walking_executor::redirections_reach_stdout(const tree& t, node_index command) const {

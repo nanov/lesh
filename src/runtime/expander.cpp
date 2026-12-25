@@ -8855,6 +8855,15 @@ expansion_status expander::expand_word(const syntax::tree& t, syntax::node_index
 	return expand_one(text, ctx, one_value, out);
 }
 
+expansion_status expander::expand_name_word(const token& word, std::string_view text,
+                                            tl::arena_array<std::string_view>& out) noexcept {
+	if ((word.flags & syntax::flag_brace) != 0 && !_options.on(zsh_opt::opt::ignorebraces)) {
+		_brace_words = 0;
+		return expand_braces(text, expand_context{}, out, 0);
+	}
+	return expand_one(text, expand_context{}, false, out);
+}
+
 std::string_view expander::own_field(std::string_view bytes) noexcept {
 	char* block = _blocks.take(bytes.size() + 1, 1);
 	if (!bytes.empty())

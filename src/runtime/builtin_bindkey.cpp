@@ -25,10 +25,12 @@
 #include "runtime/shell_state.h"
 #include "runtime/zle.h"
 #include "substrate/args.h"
+#include "leshtl/decimal.h"
 #include "leshtl/small_string.h"
 #include "leshtl/vector.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cstdio>
 #include <string_view>
 #include <utility>
@@ -189,9 +191,10 @@ void list_keymap(const binding_console& console, std::string_view keymap,
 }
 
 // What `name` binds to in a keymap of family `in` (the order at the top of
-// this file). False, having said why, when the name is a zsh widget lesh lacks.
+// this file). False when the name is a zsh widget lesh lacks, having said so
+// unless `quiet`.
 [[nodiscard]] bool resolve_widget(binding_console& console, std::string_view name,
-                                  zle::family in, tl::small_string& action) {
+                                  zle::family in, bool quiet, tl::small_string& action) {
 	const zle::widget_answer answer = zle::widget(name, in);
 	switch (answer.what) {
 	case zle::widget_answer::kind::mapped:
@@ -207,6 +210,8 @@ void list_keymap(const binding_console& console, std::string_view keymap,
 	if (console.widget_defined(name))
 		return console.widget_action(name, action);
 	if (answer.what == zle::widget_answer::kind::unmapped) {
+		if (quiet)
+			return false;
 		report("bindkey: %.*s: no lesh equivalent for this zsh widget",
 		       static_cast<int>(name.size()), name.data());
 		return false;
@@ -501,16 +506,77 @@ builtin_result builtin_bindkey(shell_state& state, char** argv) {
 		report("bindkey: even number of arguments required");
 		return failed();
 	}
+	// A zsh widget lesh has no equivalent for leaves the key as it is. A file
+	// written for zsh is not told so at every start (#486); a typed line is.
+	const bool quiet = state.in_sourced_file();
 	int status = 0;
 	for (std::size_t i = 0; i < count; i += 2) {
 		tl::small_string action;
-		if (!resolve_widget(*console, operands[i + 1], in, action)) {
-			status = 1;
+		if (!resolve_widget(*console, operands[i + 1], in, quiet, action)) {
+			status |= quiet && zle::widget(operands[i + 1], in).what == zle::widget_answer::kind::unmapped ? 0 : 1;
 			continue;
 		}
 		status |= bind_operand(*console, keymap, operands[i], o.range, action);
 	}
 	return status == 0 ? builtin_result{0} : failed();
+}
+
+// `zle -F [-L] [-w] [FD [HANDLER]]` (#486): a function to run while the line is
+// edited and FD can be read; without HANDLER, no more of it. A shell with no
+// line editor takes it and never runs one.
+builtin_result zle_descriptors(shell_state& state, binding_console* console,
+                               std::string_view flags, char** at) {
+	bool list = flags.find('L') != std::string_view::npos;
+	bool widget = flags.find('w') != std::string_view::npos;
+	for (; *at != nullptr && (*at)[0] == '-' && ((*at)[1] == 'L' || (*at)[1] == 'w'); ++at)
+		((*at)[1] == 'L' ? list : widget) = true;
+	editor_console* const editor = state.editor();
+	int fd = -1;
+	if (*at != nullptr) {
+		const std::string_view text{*at};
+		const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), fd);
+		if (error != std::errc{} || end != text.data() + text.size() || fd < 0) {
+			report("zle: Bad file descriptor number for -F: %s", *at);
+			return failed();
+		}
+		if (at[1] != nullptr && at[2] != nullptr) {
+			report("zle: too many arguments for -F");
+			return failed();
+		}
+	}
+	if (list || *at == nullptr) {
+		tl::small_string out;
+		bool found = false;
+		if (editor != nullptr)
+			for (const editor_console::descriptor_watch& one : editor->watches()) {
+				if (fd >= 0 && one.fd != fd)
+					continue;
+				found = true;
+				out.append(one.widget ? "zle -F -w " : "zle -F ").append(tl::decimal{one.fd});
+				out.append(" ").append(one.name).push_back('\n');
+			}
+		flush(out);
+		return {fd < 0 || found ? 0 : 1};
+	}
+	if (at[1] == nullptr) {
+		if (editor == nullptr || editor->unwatch(fd))
+			return {0};
+		report("zle: No handler installed for fd %d", fd);
+		return failed();
+	}
+	if (editor == nullptr)
+		return {0};
+	editor_console::descriptor_watch one{
+		.fd = fd, .widget = widget, .name = tl::small_string{at[1]}, .function = tl::small_string{at[1]}};
+	if (widget && console != nullptr) {
+		tl::vector<std::pair<tl::small_string, tl::small_string>> rows;
+		console->widgets(rows);
+		for (const auto& [name, function] : rows)
+			if (name == one.name)
+				one.function = function;
+	}
+	editor->watch(std::move(one));
+	return {0};
 }
 
 // --- `zle` -------------------------------------------------------------------
@@ -527,6 +593,8 @@ builtin_result builtin_zle(shell_state& state, char** argv) {
 	binding_console* const console = state.console();
 
 	if (first == "-N") {
+		if (at[1] != nullptr && std::string_view{at[1]} == "--")
+			++at;
 		if (at[1] == nullptr) {
 			report("zle: not enough arguments for -N");
 			return failed();
@@ -603,9 +671,13 @@ builtin_result builtin_zle(shell_state& state, char** argv) {
 		return {0};
 	}
 
+	if (first.starts_with("-F") && first.find_first_not_of("FLw", 1) == std::string_view::npos)
+		return zle_descriptors(state, console, first, at + 1);
+
 	editor_console* const editor = state.editor();
 	if (editor == nullptr || !editor->editing()) {
-		if (first.starts_with('-'))
+		// Alone it is a question: whether the line editor is on.
+		if (first.empty() || first.starts_with('-'))
 			return failed();
 		report("zle: widgets can only be called when ZLE is active");
 		return failed();
@@ -621,6 +693,15 @@ builtin_result builtin_zle(shell_state& state, char** argv) {
 	}
 	return editor->queue_action(answer.action) == editor_console::outcome::ok ? builtin_result{0}
 	                                                                         : failed();
+}
+
+// zsh's completion rules from before `compdef`. lesh does not use them; a
+// plugin's file may still give some, and only a typed one is told (#486).
+builtin_result builtin_compctl(shell_state& state, char**) {
+	if (state.in_sourced_file())
+		return {0};
+	report("compctl: lesh does not use zsh's old completion rules");
+	return failed();
 }
 
 } // namespace lesh::runtime

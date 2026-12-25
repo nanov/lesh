@@ -1985,19 +1985,6 @@ static builtin_result builtin_builtin(shell_state&, char** argv) {
 	return {1};
 }
 
-static builtin_result builtin_unfunction(shell_state& state, char** argv) {
-	int status = 0;
-	for (size_t i = 1; argv[i] != nullptr; ++i) {
-		if (!state.has_function(argv[i])) {
-			report("unfunction: no such hash table element: %s", argv[i]);
-			status = 1;
-			continue;
-		}
-		state.unset_function(argv[i]);
-	}
-	return {status};
-}
-
 // zsh's `unset 'name[subscript]'`: an Array's element becomes the empty string,
 // a range one empty element, a string loses the characters. Nothing there is no
 // error; a subscript of 0, or no number, is. `$i` reads as `i`, which is what
@@ -6396,7 +6383,7 @@ constexpr entry kBuiltins[] = {
 	{"continue", builtin_continue},
 	{"return", builtin_return}, {"shift", builtin_shift},
 	{"alias", builtin_alias}, {"unalias", builtin_unalias, kUnalias.view()},
-	{"unfunction", builtin_unfunction}, {"builtin", builtin_builtin},
+	{"unfunction", builtin_unhash}, {"builtin", builtin_builtin},
 	{"bind", builtin_bind, kBind.view()}, {"prompt", builtin_prompt, kPrompt.view()},
 	{"leshper", builtin_leshper}, {"bindkey", builtin_bindkey}, {"zle", builtin_zle},
 	{"read", builtin_read, kRead.view()}, {"times", builtin_times},
@@ -6412,7 +6399,8 @@ constexpr entry kBuiltins[] = {
 	{"strftime", builtin_strftime}, {"zstat", builtin_zstat}, {"stat", builtin_zstat},
 	{"syserror", builtin_syserror}, {"sysread", builtin_sysread}, {"syswrite", builtin_syswrite},
 	{"sysopen", builtin_sysopen}, {"sysseek", builtin_sysseek}, {"zsystem", builtin_zsystem},
-	{"echoti", builtin_echoti}, {"zselect", builtin_zselect}, {"private", builtin_typeset},
+	{"echoti", builtin_echoti}, {"echotc", builtin_echotc},
+	{"compctl", builtin_compctl}, {"zselect", builtin_zselect}, {"private", builtin_typeset},
 	{"type", utility::type},
 	{"ulimit", utility::ulimit}, {"umask", utility::umask},
 	{"print", builtin_print}, {"printf", builtin_printf},

@@ -147,3 +147,6 @@ typeset -A assoc=(key val num 4)
 for c in 'assoc[key]' 'assoc[(i)*]' 'assoc[(I)*]' 'assoc[x]' 'assoc[key][1]'; do
   [[ -v $c ]]; echo "$c $?"
 done
+
+--- no text is 0 in an integer comparison (#486)
+[[ $x -eq 0 ]]; echo $?; [[ "" -eq 1 ]]; echo $?; [[ " " -lt 1 && 0 -le $x ]]; echo $?; x=; [[ $x -ne 0 ]]; echo $?

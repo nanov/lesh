@@ -732,6 +732,8 @@ public:
 	// both-or-neither rule: a descriptor with nothing to consume it would be
 	// polled forever and never drained.
 	static constexpr std::size_t kMaxWatches = 4;
+	// `zle -F`'s descriptors in one poll; more wait their turn.
+	static constexpr std::size_t kMaxDescriptorWatches = 8;
 	bool attach_watch(int fd, void (*on_readable)(void* userdata), void* userdata) noexcept;
 	// Idempotent; a consumer that never attached is a no-op. Safe from inside a
 	// hook, including the consumer's own.
@@ -875,6 +877,9 @@ public:
 	// friends comes back as ONE `set_buffer` event for `step`, and the line is
 	// repainted in full whether it wrote anything or not.
 	void run_bound_function(const leshper::run_shell_function& request);
+	// `zle -F` (#486): the handlers of the descriptors the turn's poll found
+	// readable, from `first` in the poll set, each run as a bound function is.
+	void run_descriptor_handlers(int first, int count);
 
 	// THE NESTED PICK (#251): a COMMAND asking for the editor's picker. `zi` is
 	// the one caller - a builtin that, like zoxide's `zi` running fzf, takes the
@@ -1869,7 +1874,7 @@ private:
 	// stderr and the stdin pipe.
 	std::array<struct pollfd, static_cast<std::size_t>(topic::count_) + (kMaxWatches - 1) +
 	                              kMaxAwaits * runtime::cooperation::kMaxWakeDescriptors
-	                              + lua::jobs::kMaxJobs * 3 + 1>
+	                              + lua::jobs::kMaxJobs * 3 + 1 + kMaxDescriptorWatches>
 		_poll{};
 
 	// One armed timer, WHOLE (#168), and the host owns it: an `arm_timer` effect

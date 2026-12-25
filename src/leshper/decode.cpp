@@ -705,13 +705,25 @@ size_t input_decoder::consume_csi(std::string_view rest, event_sink out) {
 		return consumed;
 	}
 
+	// Shift-Tab, which a terminal without the kitty protocol sends as terminfo's
+	// kcbt.
+	if (final_byte == 'Z' && (!parameters.has_first || parameters.first == 1)) {
+		key_modifiers modifiers = modifiers_from(parameters.second);
+		modifiers.shift = true;
+		out(key_event::of(U'\t', modifiers));
+		return consumed;
+	}
+
 	if (const std::optional<named_key> key = key_for_final(final_byte)) {
 		// `ESC [ C` and `ESC [ 1 ; 5 C` are Right and Ctrl-Right: the first
 		// parameter is the vestigial 1 and the second carries the modifiers. A
 		// first parameter that is neither absent nor 1 is a sequence the floor
 		// does not speak, and guessing at it would type garbage into the line.
+		// xterm's older setting leaves the 1 out: `ESC [ 3 D` is Alt-Left.
 		if (!parameters.has_first || parameters.first == 1)
 			out(key_event::of(*key, modifiers_from(parameters.second)));
+		else if (parameters.second == 0 && parameters.first <= 16)
+			out(key_event::of(*key, modifiers_from(parameters.first)));
 		return consumed;
 	}
 

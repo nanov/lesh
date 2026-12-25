@@ -34,6 +34,9 @@
 
 namespace lesh::ui {
 
+// What `run_function` gets for a `zle -F` handler (#486), before its arguments.
+inline constexpr std::string_view kDescriptorHandler = "\x01lesh descriptor ";
+
 struct terminal_caps;
 
 // Both run ON THE CALLING THREAD, synchronously, with nothing else of the
@@ -75,6 +78,8 @@ public:
 	//
 	// NOT PURE, and the default is the honest one for a shell side that has no
 	// functions to run - every fake in the loop's tests is one.
+	// A name that starts with `kDescriptorHandler` is `zle -F`'s: its arguments,
+	// a newline and the function.
 	virtual std::int32_t run_function(std::string_view name) {
 		(void)name;
 		return 127;

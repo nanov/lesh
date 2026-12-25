@@ -1067,6 +1067,10 @@ TEST(LeshperDecodeEscape, ModifiersComeFromTheSecondCsiParameter) {
 	d.feed("\x1B[1;5C\x1B[1;2A\x1B[1;3D\x1B[1;6B\x1B[3;5~");
 	EXPECT_EQ(d.seen(),
 	          (lines{"C-right", "S-up", "M-left", "C-S-down", "C-delete"}));
+	// xterm's older setting leaves the first parameter out (#486).
+	driver older;
+	older.feed("\x1B[3D\x1B[5C\x1B[2A");
+	EXPECT_EQ(older.seen(), (lines{"M-left", "C-right", "S-up"}));
 }
 
 TEST(LeshperDecodeEscape, ASequenceSplitAtEveryPointDecodesTheSameWay) {
@@ -1473,7 +1477,7 @@ TEST(LeshperLegacyBytes, NamedKeysUseXtermsNormalCursorSpellings) {
 TEST(LeshperLegacyBytes, WhatALegacyTerminalSentGoesBackUnchanged) {
 	// The identity, for every spelling the floor reads in its CSI form.
 	constexpr std::string_view sent =
-	    "ls -la\r\x01\x05\x17\x7F\x1B[A\x1B[1;5C\x1B[3~\x1B[5;2~\x1BOP\x1B[15~\x1B" "b\t";
+	    "ls -la\r\x01\x05\x17\x7F\x1B[A\x1B[1;5C\x1B[3~\x1B[5;2~\x1BOP\x1B[15~\x1B" "b\t\x1B[Z";
 	EXPECT_EQ(legacy_of(sent), std::string{sent});
 }
 

@@ -193,6 +193,11 @@ public:
 	bool read(variable which, std::string_view& out) override;
 	outcome write(variable which, std::string_view value) override;
 	outcome queue_action(std::string_view action) override;
+	void watch(descriptor_watch&& one) override;
+	bool unwatch(int fd) override;
+	[[nodiscard]] std::span<const descriptor_watch> watches() const noexcept override {
+		return {_watches.data(), _watches.size()};
+	}
 
 	// The actions `leshper` queued during the last function, in order, moved
 	// into `out` (#186 step 2). Kept past `end` so the caller can take them
@@ -206,6 +211,7 @@ private:
 	tl::small_string _scratch;   // a write's new text, built before it replaces `_text`
 	tl::small_string _digits;    // CURSOR's value, as text
 	tl::vector<tl::small_string> _actions;   // queued by `leshper`, by registry name
+	tl::vector<descriptor_watch> _watches;   // `zle -F`'s, across functions
 	std::size_t _cursor = 0;
 	bool _editing = false;
 	bool _written = false;

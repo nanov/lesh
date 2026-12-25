@@ -8856,6 +8856,66 @@ TEST(UiPtyExecution, AFailingHookNeverEndsTheSessionInBothModes) {
 	}
 }
 
+// #486: `zle -F`, which oh-my-zsh's git prompt waits with. The handler runs while
+// a line is being typed, the prompt is made again and the line stays.
+TEST(UiPtyExecution, ZleDashFRunsItsHandlerWhileALineIsTypedInBothModes) {
+	const std::string rc = std::string{kRc}
+	                       + "W=wait; setopt promptsubst; PS1='$W-lesh-test> '\n"
+	                         "cb() { local l; IFS= read -r -u $1 l; W=\"got:$l\"; ZF=$#; zle -F $1; exec {zfd}<&-;"
+	                         " zle .reset-prompt; zle -R; }\n"
+	                         "go() { mkfifo $HOME/ff; exec {zfd}<>$HOME/ff; zle -F $zfd cb; }\n";
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{rc};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for("wait-lesh-test>")) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("go; echo \"w=$(zle -FL | grep -c 'cb$')\"\r");
+		ASSERT_TRUE(shell.wait_for("w=1")) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("echo ty");
+		ASSERT_TRUE(shell.wait_for_uncoloured("echo ty")) << mode_name(execution) << ": saw: " << shell.seen();
+		{
+			std::ofstream into{home.path() + "/ff"};
+			into << "news\n";
+		}
+		ASSERT_TRUE(shell.wait_for("got:news-lesh-test>")) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("ped-$ZF-$((1 + 1))\r");
+		EXPECT_TRUE(shell.wait_for("typed-1-2")) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("zle -FL; zle -F 77; echo \"none-$?\"\r");
+		EXPECT_TRUE(shell.wait_for("No handler installed for fd 77")) << mode_name(execution) << ": saw: " << shell.seen();
+		EXPECT_TRUE(shell.wait_for("none-1")) << mode_name(execution) << ": saw: " << shell.seen();
+	}
+}
+
+// A descriptor closed behind the editor's back costs one call, not a spin.
+TEST(UiPtyExecution, AClosedDescriptorOfZleDashFIsCalledOnceInBothModes) {
+	const std::string rc = std::string{kRc} + "N=0; cb() { (( ++N )); echo \"call-$N-$2\"; }\n";
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{rc};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("zle -F 77 cb\r");
+		EXPECT_TRUE(shell.wait_for("call-1-nval")) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("echo \"calls=$N\"\r");
+		EXPECT_TRUE(shell.wait_for("calls=1")) << mode_name(execution) << ": saw: " << shell.seen();
+	}
+}
+
+// Shift-Tab as a terminal without the kitty protocol sends it.
+TEST(UiPtyExecution, ShiftTabInItsLegacyFormRunsWhatItIsBoundTo) {
+	const std::string rc = std::string{kRc} + "back() { BUFFER='echo back-$((3 + 4))'; }; zle -N back; bindkey '^[[Z' back\n";
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{rc};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("\x1b[Z");
+		ASSERT_TRUE(shell.wait_for_uncoloured("echo back-")) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("\r");
+		EXPECT_TRUE(shell.wait_for("back-7")) << mode_name(execution) << ": saw: " << shell.seen();
+	}
+}
+
 // bash's $PROMPT_COMMAND (#469): before every prompt, the first one included,
 // each element a command of its own, with the line's `$?` and leaving it. One
 // that fails or will not parse costs its own output; one that exits ends the

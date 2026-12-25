@@ -525,7 +525,7 @@ int start_shell(int argc, char** argv, const char* own_path) {
 		state.untie_specials();
 	if (state.like_zsh()) {
 		state.step_shell_level(1);
-		state.start_as_zsh();
+		state.start_as_zsh(interactive);
 	}
 	{
 		const auto& table = lesh::runtime::shell_state::option_table();

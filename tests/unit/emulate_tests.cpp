@@ -263,7 +263,7 @@ TEST_F(Emulate, TheVersionsAreSetInTheZshLikePresetsOnly) {
 TEST_F(Emulate, AnInheritedZshVersionIsReplacedAndStaysExported) {
 	ASSERT_TRUE(state.set("ZSH_VERSION", "4.3"));
 	state.mark_exported("ZSH_VERSION");
-	state.start_as_zsh();
+	state.start_as_zsh(false);
 	EXPECT_EQ(capture("echo $ZSH_VERSION; typeset -p ZSH_VERSION"), "5.9\nexport ZSH_VERSION=5.9\n");
 }
 

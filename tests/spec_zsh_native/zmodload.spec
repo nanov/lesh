@@ -49,6 +49,9 @@ zmodload zsh/langinfo; print ${#langinfo} ${(t)langinfo} $langinfo[MON_1] $langi
 --- $terminfo
 TERM=xterm; print ${#terminfo} ${(t)terminfo} ${+terminfo[nope]} $terminfo[am] $terminfo[hs] $terminfo[colors] ${(qqqq)terminfo[khome]} ${(qqqq)terminfo[kcuu1]} ${(qqqq)terminfo[kUP5]} ${(qqqq)terminfo[flash]}; (terminfo[x]=1; print no)
 
+--- echotc (#486)
+TERM=xterm-256color; echotc cm 3 4 | od -c; echotc UP 2 | od -c; echotc cl | od -c; echotc me | od -c; echotc Co; echotc am; echotc hs; echotc zz; print $?; echotc; print $?; echotc cm 1; print $?; echotc cl 1; print $?; whence -v echotc
+
 --- echoti
 TERM=xterm-256color; echoti cup 3 4 | od -c; echoti setaf 1 | od -c; echoti setaf 200 | od -c; echoti sgr 0 1 0 0 0 1 | od -c; echoti colors; echoti am; echoti hs; echoti nope; print $?; echoti; print $?; echoti flash | od -c; echoti cup | od -c; echoti cup a b | od -c; echoti ech 5 | od -c; echoti rep x 4 | od -c
 

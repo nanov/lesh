@@ -21,3 +21,6 @@ is() { autoload -Uz is-at-least; is-at-least $1 && echo yes || echo no; }; is 5.
 
 --- an assignment before a command reaches only the command
 ZSH_VERSION=4 env | grep '^ZSH_V'; echo $ZSH_VERSION
+
+--- a script has no prompt (#486)
+echo "[$PS1][$PS2][$PROMPT]" ${+PS1} ${+PROMPT}; PS1=x; echo $PROMPT

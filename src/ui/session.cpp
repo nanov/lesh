@@ -1991,6 +1991,13 @@ std::int32_t session::run_function(std::string_view name) {
 	if (_providers.own_history != nullptr)
 		_providers.own_history->settle_vacuum();
 
+	std::string_view arguments;
+	if (name.starts_with(kDescriptorHandler)) {
+		name.remove_prefix(kDescriptorHandler.size());
+		const std::size_t end = name.find('\n');
+		arguments = name.substr(0, end);
+		name.remove_prefix(end + 1);
+	}
 	std::int32_t status = 127;
 	// A user's own `zi` function - zoxide's init script defines one - wins, as
 	// it does at the prompt; the builtin is what runs otherwise.
@@ -2021,6 +2028,8 @@ std::int32_t session::run_function(std::string_view name) {
 				call += c;
 		}
 		call += '\'';
+		if (!arguments.empty())
+			call.append(" ").append(arguments);
 		_executor.begin_line();
 		status = _executor.run_input(call);
 	}

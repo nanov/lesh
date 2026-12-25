@@ -586,6 +586,9 @@ public:
 			return _fatal_error ? expansion_status::expansion_error : expansion_status::ok;
 		return expand_one(text, expand_context{}, false, out);
 	}
+	// A function definition's name, expanded as a command's word is.
+	expansion_status expand_name_word(const syntax::token& word, std::string_view text,
+	                                  tl::arena_array<std::string_view>& out) noexcept;
 	// zsh's cshnullglob (#338): when every pattern a command held matched
 	// nothing, `no match`, as nomatch's failure.
 	// Whether any word was globbed, which is when the checks above apply.

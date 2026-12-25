@@ -112,6 +112,17 @@ bool lexer::starts_a_word(uint32_t p, uint32_t begin) const noexcept {
 	}
 }
 
+// True for the `#` of a glob flag, `(#i)` or `(#c1,2)`: letters, digits and
+// commas up to the `)`, and not after the `(` of a `$(`.
+bool lexer::starts_a_glob_flag(uint32_t p) const noexcept {
+	if (p == 0 || _source[p - 1] != '(' || (p >= 2 && _source[p - 2] == '$'))
+		return false;
+	uint32_t q = p + 1;
+	while (is_name_char(char_at(q)) || char_at(q) == ',')
+		++q;
+	return q > p + 1 && char_at(q) == ')';
+}
+
 // True where a COMMAND could begin at `p`, which is the only place `case` and
 // `esac` are RESERVED rather than ordinary words - `echo case` prints a word.
 // `begin` is where the scanned region started, so its first byte counts.
@@ -773,7 +784,8 @@ uint32_t lexer::skip_quoted_or_expansion(uint32_t at, bool inside_double_quotes,
 		// text. `$(\n echo a # ) comment \n)` closed at the paren in the comment and
 		// ran `echo a #` (cmdsub-p.tst's 'comment in command substitution').
 		// Not in arithmetic, where `#` is zsh's character code: `$(( ##A ))`.
-		if (c == '#' && command_list && starts_a_word(p, at)) {
+		// Nor is zsh's `(#i)` inside a word a comment (#486).
+		if (c == '#' && command_list && starts_a_word(p, at) && !starts_a_glob_flag(p)) {
 			while (p < _source.size() && _source[p] != '\n')
 				++p;
 			continue;
@@ -788,7 +800,12 @@ uint32_t lexer::skip_quoted_or_expansion(uint32_t at, bool inside_double_quotes,
 		// The scan is DELIMITING a construct it was handed, and it has to walk these
 		// bytes either way to find the paren. Every body it steps over is collected
 		// again, properly, when the parser parses the substitution's text.
-		if (command_list && c == '<' && char_at(p + 1) == '<' && char_at(p + 2) != '<') {
+		// `<<<` has no body: its last two bytes are no `<<` (#486).
+		if (command_list && c == '<' && char_at(p + 1) == '<' && char_at(p + 2) == '<') {
+			p += 3;
+			continue;
+		}
+		if (command_list && c == '<' && char_at(p + 1) == '<') {
 			uint32_t d = past_continuations(p + 2);
 			bool strip_tabs = false;
 			if (char_at(d) == '-') {

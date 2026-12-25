@@ -1923,7 +1923,7 @@ public:
 	// script none at all.
 	[[gnu::cold]] void start_as_bash(bool prompts_on_pipe);
 	// In the presets like zsh: the parameters zsh sets over an inherited value.
-	void start_as_zsh();
+	void start_as_zsh(bool interactive);
 	[[nodiscard]] bool shopt_on(size_t row) const noexcept;
 	// The value alone; whether it may change is the builtin's question.
 	void set_shopt(size_t row, bool on) noexcept;

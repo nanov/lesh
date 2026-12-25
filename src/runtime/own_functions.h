@@ -3,8 +3,9 @@
 // THE FUNCTIONS LESH BRINGS ITSELF (#418): is-at-least, add-zsh-hook, zmv and
 // the like, which a .zshrc autoloads and zsh ships as files. Written for lesh,
 // not copied from zsh, in src/runtime/functions. `autoload` looks here for a
-// name no directory of $fpath has, so a file of the user's or an installed
-// zsh's comes first, and nothing here is read before that.
+// name no directory of $fpath has, so a file of the user's comes first, and
+// nothing here is read before that. A name that is not here either comes from
+// the functions folder of an installed zsh, which then joins $fpath (find_function_file).
 
 #include <cstddef>
 #include <string_view>

@@ -1399,6 +1399,15 @@ turn_result event_loop::turn(int timeout_ms) {
 		}
 	if (_aside.active() && _aside.out_fd() >= 0)
 		(void)poll_on(_aside.out_fd());
+	// `zle -F`'s (#486), at the prompt only, and not in the middle of a key
+	// sequence, which the handler's run would drop.
+	const int descriptors_at = at;
+	if (const auto watched = _editor_console.watches(); !watched.empty()) [[unlikely]]
+		if (_phase == phase::editing && !_picking && !_decoder.pasting()
+		    && !_decoder.deadline().has_value() && _events.empty())
+			for (std::size_t i = 0; i < std::min(watched.size(), kMaxDescriptorWatches); ++i)
+				(void)poll_on(watched[i].fd);
+	int descriptors = at - descriptors_at;
 	// AND A POLL THAT HAS ALREADY FAILED KEEPS ONLY THE SIGNAL TOPIC (#211 §4.1).
 	// One of the descriptors in the set has gone and the kernel does not say which;
 	// the self-pipe is this process's own, and the SIGCHLD byte on it is the one
@@ -1406,6 +1415,7 @@ turn_result event_loop::turn(int timeout_ms) {
 	// what lets the turns go on until the command has finished.
 	if (_poll_failed) {
 		at = 0;
+		descriptors = 0;
 		tty_at = -1;
 		watch_at.fill(-1);
 		signal_at = _signals != nullptr ? poll_on(_signals->wakeup_fd()) : -1;
@@ -1537,6 +1547,12 @@ turn_result event_loop::turn(int timeout_ms) {
 		if (polled >= 0 && revents_of(_poll[static_cast<std::size_t>(polled)]) != 0)
 			drain_watch_topic(i, _poll[static_cast<std::size_t>(polled)].fd, result);
 	}
+
+	// Before the walk, and only with nothing to walk: the handler's turns clear
+	// `_events`. What was typed is walked first and the descriptor is still
+	// readable then.
+	if (descriptors != 0 && _events.empty() && !_exiting) [[unlikely]]
+		run_descriptor_handlers(descriptors_at, descriptors);
 
 	// SWAPPED OUT BEFORE THE WALK, the way `drain_registry_effects` does it
 	// (#162). `handle` PUSHES onto `_events` - the shell reactor's `worker_result`
@@ -4243,6 +4259,45 @@ void event_loop::run_bound_function(const leshper::run_shell_function& request) 
 	// whatever the function left. The prompt in it is fresh too, which is the
 	// whole of `leshper reset-prompt`: `run_function` re-evaluated it on its way
 	// out, `cd` and all.
+}
+
+void event_loop::run_descriptor_handlers(int first, int count) {
+	// Copied first: a handler's own turns use the poll set, and it may add and
+	// remove watches.
+	struct ready {
+		int fd;
+		short what;
+		const char* trouble;  // zsh's second argument
+	};
+	std::array<ready, kMaxDescriptorWatches> found{};
+	std::size_t n = 0;
+	for (int i = first; i < first + count; ++i) {
+		struct pollfd& one = _poll[static_cast<std::size_t>(i)];
+		if (one.revents == 0)
+			continue;
+		// `select` in `ready_now` says "readable" for all of them.
+		(void)::poll(&one, 1, 0);
+		found[n++] = {one.fd, one.revents,
+		              (one.revents & POLLERR) != 0    ? " err"
+		              : (one.revents & POLLHUP) != 0  ? " hup"
+		              : (one.revents & POLLNVAL) != 0 ? " nval"
+		                                              : ""};
+	}
+	for (std::size_t i = 0; i < n && !_exiting && _events.empty(); ++i) {
+		tl::small_string call;
+		for (const runtime::editor_console::descriptor_watch& one : _editor_console.watches())
+			if (one.fd == found[i].fd) {
+				call.append(kDescriptorHandler).append(tl::decimal{one.fd});
+				call.append(found[i].trouble).push_back('\n');
+				call.append(one.function);
+			}
+		if (call.empty())
+			continue;
+		run_bound_function(leshper::run_shell_function{std::move(call), _state.gen});
+		// One that is closed is "ready" for ever: a single call, not a spin.
+		if ((found[i].what & POLLIN) == 0)
+			(void)_editor_console.unwatch(found[i].fd);
+	}
 }
 
 void event_loop::take_walk_tail(tl::vector<leshper::event>& into) {

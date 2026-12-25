@@ -339,7 +339,8 @@ runtime::binding_console::outcome leshper_binding_console::list_bytes(
 				// A key class, or a chord only the kitty protocol reports, has
 				// no bytes of its own; zsh could not have bound it.
 				spelled = leshper::decode_key(one.keys, at, key)
-				          && leshper::legacy_spelling(key) == key
+				          && (leshper::legacy_spelling(key) == key
+				              || (!key.named && key.codepoint == U'\t' && !key.modifiers.ctrl))
 				          && leshper::append_legacy_bytes(key, bytes);
 				named = named || key.named;
 			}
@@ -582,6 +583,20 @@ runtime::editor_console::outcome buffer_console::queue_action(std::string_view a
 	if (std::find(_actions.begin(), _actions.end(), action) == _actions.end())
 		_actions.emplace_back(action);
 	return outcome::ok;
+}
+
+void buffer_console::watch(descriptor_watch&& one) {
+	(void)unwatch(one.fd);
+	_watches.push_back(std::move(one));
+}
+
+bool buffer_console::unwatch(int fd) {
+	for (auto it = _watches.begin(); it != _watches.end(); ++it)
+		if (it->fd == fd) {
+			_watches.erase(it);
+			return true;
+		}
+	return false;
 }
 
 void buffer_console::take_actions(tl::vector<tl::small_string>& out) {

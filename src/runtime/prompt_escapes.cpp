@@ -265,6 +265,7 @@ public:
 		: _text(text), _facts(facts), _flags(flags) {}
 
 	void run(tl::string& out) { walk(true, '\0', false, out); }
+	[[nodiscard]] prompt_attributes& attributes() noexcept { return _on; }
 
 private:
 	// THE ONE LOOP, zsh's putpromptchar: up to `end` at this level (the end of a
@@ -362,21 +363,21 @@ private:
 				if (_at < _text.size() && _text[_at] == '{') {
 					const std::string_view spec = braced();
 					if (print)
-						put_color(spec, fg, out);
+						set_color(spec, fg, out);
 				} else if (print) {
 					const tl::decimal number{static_cast<std::int64_t>(arg)};
-					put_color(number.view(), fg, out);
+					set_color(number.view(), fg, out);
 				}
 				return true;
 			}
-			case 'f': if (print) out.append("\x1b[39m"); return true;
-			case 'k': if (print) out.append("\x1b[49m"); return true;
-			case 'B': if (print) out.append("\x1b[1m"); return true;
-			case 'b': if (print) out.append("\x1b[22m"); return true;
-			case 'U': if (print) out.append("\x1b[4m"); return true;
-			case 'u': if (print) out.append("\x1b[24m"); return true;
-			case 'S': if (print) out.append("\x1b[7m"); return true;
-			case 's': if (print) out.append("\x1b[27m"); return true;
+			case 'f': if (print) set_color({}, true, out); return true;
+			case 'k': if (print) set_color({}, false, out); return true;
+			case 'B': if (print) out.append("\x1b[1m"), _on.bold = true, repeat(false, out); return true;
+			case 'b': if (print) out.append("\x1b[0m"), _on.bold = false, repeat(false, out); return true;
+			case 'U': if (print) out.append("\x1b[4m"), _on.underline = true; return true;
+			case 'u': if (print) out.append("\x1b[24m"), _on.underline = false, repeat(true, out); return true;
+			case 'S': if (print) out.append("\x1b[7m"), _on.standout = true; return true;
+			case 's': if (print) out.append("\x1b[27m"), _on.standout = false, repeat(true, out); return true;
 			case 'E': if (print) out.append("\x1b[K"); return true;
 			case '%': if (print) out.push_back('%'); return true;
 			case ')': if (print) out.push_back(')'); return true;
@@ -399,6 +400,32 @@ private:
 			default:
 				return true;   // unknown: nothing, as in zsh
 		}
+	}
+
+	// `%F` and `%K`, and with no spec `%f` and `%k`, remembered for `%b`.
+	void set_color(std::string_view spec, bool foreground, tl::string& out) {
+		const std::size_t from = out.size();
+		put_color(spec, foreground, out);
+		prompt_attributes::color& now = foreground ? _on.foreground : _on.background;
+		now.size = 0;
+		if (!spec.empty() && out.size() - from <= sizeof now.bytes) {
+			now.size = static_cast<std::uint8_t>(out.size() - from);
+			std::memcpy(now.bytes, out.data() + from, now.size);
+		}
+	}
+
+	// zsh sets what `%` escapes have on again after `%b`, a reset, and also
+	// after `%B`, `%u` and `%s`. It shows where a theme wrote a colour raw,
+	// `%{$fg[red]%}`: the escapes' own wins from there on (#486).
+	void repeat(bool bold, tl::string& out) const {
+		if (bold && _on.bold)
+			out.append("\x1b[1m");
+		if (_on.standout)
+			out.append("\x1b[7m");
+		if (_on.underline)
+			out.append("\x1b[4m");
+		out.append({_on.foreground.bytes, _on.foreground.size});
+		out.append({_on.background.bytes, _on.background.size});
 	}
 
 	[[nodiscard]] bool read_number(int& out) noexcept {
@@ -618,6 +645,7 @@ private:
 	const prompt_facts& _facts;
 	prompt_flags _flags;
 	std::size_t _at = 0;
+	prompt_attributes _on;
 	int _euid = -1;
 	bool _have_clock = false;
 	std::tm _tm{};
@@ -783,12 +811,17 @@ void decode_bash_prompt(const shell_state& state, std::string_view text, bool ex
 } // namespace
 
 void render_prompt(std::string_view text, const prompt_facts& facts, prompt_flags flags,
-                   tl::string& out) {
-	renderer{text, facts, flags}.run(out);
+                   tl::string& out, prompt_attributes* carried) {
+	renderer r{text, facts, flags};
+	if (carried != nullptr)
+		r.attributes() = *carried;
+	r.run(out);
+	if (carried != nullptr)
+		*carried = r.attributes();
 }
 
 void expand_prompt(const shell_state& state, std::string_view text, prompt_expansion how,
-                   tl::string& out) {
+                   tl::string& out, prompt_attributes* carried) {
 	prompt_flags flags;
 	tl::string substituted;
 	if (how == prompt_expansion::full && state.current_emulation().shell == emulation::bash) {
@@ -860,7 +893,7 @@ void expand_prompt(const shell_state& state, std::string_view text, prompt_expan
 			facts.psvar_ctx = &psvar.scalar;
 		}
 	}
-	render_prompt(text, facts, flags, out);
+	render_prompt(text, facts, flags, out, carried);
 }
 
 } // namespace lesh::runtime

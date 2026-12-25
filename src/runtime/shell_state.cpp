@@ -1552,7 +1552,14 @@ bool shell_state::lookup_computed(std::string_view name, std::string_view& value
 
 // zsh sets $ZSH_VERSION itself: an exported one of a parent keeps the export
 // and gets this shell's value.
-void shell_state::start_as_zsh() {
+void shell_state::start_as_zsh(bool interactive) {
+	// A script has no prompt: `[[ -z $PS1 ]]` is how some ask (#486).
+	if (!interactive)
+		for (const std::string_view name : {std::string_view{"PS1"}, std::string_view{"PROMPT"},
+		                                    std::string_view{"PS2"}, std::string_view{"PROMPT2"}})
+			if (variable* const prompt = _vars.find(name);
+			    prompt != nullptr && (prompt->value.view() == "$ " || prompt->value.view() == "> "))
+				prompt->value.clear();
 	for (const auto& [name, value] : {std::pair{std::string_view{"ZSH_VERSION"}, kZshVersion},
 	                                  std::pair{std::string_view{"LESH_VERSION"}, std::string_view{LESH_VERSION}}})
 		if (const variable* const inherited = _vars.find(name);

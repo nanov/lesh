@@ -11,10 +11,10 @@
 // link `lesh_ui`.
 //
 // THE ORACLE IS `zsh -f`, zsh 5.9: tests/spec_zsh_native/prompt.spec holds the
-// cases. Where zsh's bytes depend on terminfo - `%b` is `sgr0` and a replay of
-// every other attribute under xterm, nothing at all under `dumb` - this writes
-// the plain SGR an xterm-family terminal reads, whatever `$TERM` says:
-// `ESC[22m` for `%b`, `ESC[9Xm` for colours 8-15, `ESC[38;5;Nm` above them.
+// cases. Where zsh's bytes depend on terminfo this writes the plain SGR an
+// xterm-family terminal reads, whatever `$TERM` says: `ESC[9Xm` for colours
+// 8-15, `ESC[38;5;Nm` above them, and `ESC[0m` for `%b`, after which what
+// other escapes have on is written again.
 // The screen is the same; the bytes are fewer and do not depend on a database
 // lesh does not read.
 //
@@ -81,9 +81,22 @@ struct prompt_flags {
 	bool bang = false;     // PROMPT_BANG: `!` is the history number, `!!` a `!`
 };
 
-// The escapes of `text`, appended to `out`.
+// What `%F`, `%K`, `%B`, `%U` and `%S` have on, as a text leaves it.
+struct prompt_attributes {
+	struct color {
+		char bytes[20];  // the longest is `ESC[38;2;255;255;255m`
+		std::uint8_t size = 0;
+	};
+	color foreground, background;
+	bool bold = false;
+	bool underline = false;
+	bool standout = false;
+};
+
+// The escapes of `text`, appended to `out`. `carried` holds what is on where
+// the text begins, and then where it ends: `print -P`'s operands are one text.
 void render_prompt(std::string_view text, const prompt_facts& facts, prompt_flags flags,
-                   lesh::tl::string& out);
+                   lesh::tl::string& out, prompt_attributes* carried = nullptr);
 
 // How much of zsh's prompt expansion a caller wants.
 enum class prompt_expansion : std::uint8_t {
@@ -98,6 +111,6 @@ enum class prompt_expansion : std::uint8_t {
 // session last recorded (`shell_state::history_event`); a script's is 0, as
 // zsh's is.
 void expand_prompt(const shell_state& state, std::string_view text, prompt_expansion how,
-                   lesh::tl::string& out);
+                   lesh::tl::string& out, prompt_attributes* carried = nullptr);
 
 } // namespace lesh::runtime

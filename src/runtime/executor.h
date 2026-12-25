@@ -679,6 +679,9 @@ private:
 		return _last_tree == t.serial() && _last_node == n;
 	}
 	int run_function_definition(const syntax::tree& t, syntax::node_index n);
+	// The functions a definition whose name is no plain word makes.
+	[[nodiscard]] bool define_expanded_functions(const syntax::tree& t, syntax::node_index n,
+	                                             const syntax::token& word, std::string_view text);
 	[[nodiscard]] bool names_a_file(std::string_view target) const noexcept;
 	bool redirect_both(syntax::token_kind op, int fd, std::string_view target,
 	                   tl::arena_array<saved_fd>* restore, redirect_walk& walk);
