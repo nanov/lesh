@@ -756,7 +756,12 @@ bool tree_walking_executor::apply_redirection(const tree& t, node_index n,
 	                    !_state.opts().on(zsh_opt::opt::ignorebraces);
 	// zsh globs a file operator's target too; under nomatch (#338) one that
 	// matches nothing is an error, and one that matches is the file it names.
-	const bool globbed = !braced && self.children_count == 1 && may_glob_target(target_text) &&
+	// And bash's `>"$@"` is as many targets as it has fields.
+	const bool globbed = !braced && self.children_count == 1 &&
+	                     (may_glob_target(target_text) ||
+	                      (_state.opts().on(zsh_opt::opt::basharrays) &&
+	                       target_text.find('@') != std::string_view::npos &&
+	                       target_text.find('$') != std::string_view::npos)) &&
 	                     (op_token.kind == token_kind::great || op_token.kind == token_kind::dgreat ||
 	                      op_token.kind == token_kind::clobber || op_token.kind == token_kind::less ||
 	                      _state.opts().on(zsh_opt::opt::basharrays));
@@ -9796,6 +9801,10 @@ tree_walking_executor::take_command_prefix(tl::arena_array<char*>& argv) {
 		opts.present = true;
 		if (argv.empty() || argv[0] == nullptr)
 			return opts;
+		// bash's `command builtin NAME`.
+		if (argv.size() > 2 && argv[0][0] == 'b' &&
+		    _state.current_emulation().shell == emulation::bash) [[unlikely]]
+			take_zsh_modifiers(argv, opts);
 	}
 	return opts;
 }
@@ -9810,6 +9819,13 @@ tree_walking_executor::take_command_prefix(tl::arena_array<char*>& argv) {
 			return;
 		if (word == "-" && _state.current_emulation().shell == emulation::bash)
 			return;
+		if (word == "builtin" && _state.current_emulation().shell == emulation::bash &&
+		    std::strcmp(argv[1], "--") == 0) {
+			for (size_t i = 1; i + 1 < argv.size(); ++i)
+				argv[i] = argv[i + 1];
+			argv.truncate(argv.size() - 1);
+			continue;
+		}
 		// `builtin NAME` naming no builtin is left for the `builtin` builtin to
 		// refuse, through this command's redirections.
 		if (word == "builtin" && classify_builtin(_state, argv[1]) == builtin_kind::none)

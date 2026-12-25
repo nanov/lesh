@@ -1344,9 +1344,191 @@ void print_stack(shell_state& state, bool full) {
 	out.put('\n');
 }
 
+// --- bash's, which print the stack after every move -----------------------------
+
+constexpr char kDirsUsage[] = "dirs: usage: dirs [-clpv] [+N] [-N]\n";
+constexpr char kPushdUsage[] = "pushd: usage: pushd [-n] [+N | -N | dir]\n";
+constexpr char kPopdUsage[] = "popd: usage: popd [-n] [+N | -N]\n";
+
+builtin_result refuse_stack_word(const char* who, const char* word, const char* why,
+                                 const char* usage) {
+	report("%s: %s: %s", who, word, why);
+	std::fputs(usage, stderr);
+	return {2};
+}
+
+// `+N` counts from the top and `-N` from the bottom, of `count` entries. False
+// when it is no number; `at` is `count` when there is no such entry.
+bool read_stack_index(std::string_view word, size_t count, size_t& at) {
+	const lesh::digit_run digits = lesh::scan_digits(word.substr(1), 10, INT32_MAX);
+	if (word.size() < 2 || digits.consumed != word.size() - 1)
+		return false;
+	const auto n = static_cast<size_t>(digits.value);
+	at = n >= count ? count : word[0] == '+' ? n : count - 1 - n;
+	return true;
+}
+
+builtin_result no_stack_entry(const shell_state& state, const char* who, const char* word) {
+	if (state.directory_stack().empty())
+		report("%s: directory stack empty", who);
+	else
+		report("%s: %s: directory stack index out of range", who, word);
+	return {1};
+}
+
+builtin_result moved_in_bash(shell_state& state) {
+	print_stack(state, false);
+	return {0};
+}
+
+builtin_result bash_dirs(shell_state& state, char** argv) {
+	bool full = false, lines = false, numbered = false;
+	const size_t count = state.directory_stack().size() + 1;
+	size_t only = count;
+	const char* asked = nullptr;
+	for (size_t i = 1; argv[i] != nullptr; ++i) {
+		const std::string_view word{argv[i]};
+		if (word == "--")
+			break;
+		if (word == "-c") {
+			state.directory_stack().clear();
+			return {0};
+		}
+		if (word == "-l")
+			full = true;
+		else if (word == "-p")
+			lines = true;
+		else if (word == "-v")
+			lines = numbered = true;
+		else if (word[0] != '+' && word[0] != '-')
+			return refuse_stack_word("dirs", argv[i], "invalid option", kDirsUsage);
+		else if (!read_stack_index(word, count, only))
+			return refuse_stack_word("dirs", argv[i], "invalid number", kDirsUsage);
+		else
+			asked = argv[i];
+	}
+	if (asked != nullptr && only == count)
+		return no_stack_entry(state, "dirs", asked + 1);
+	if (asked == nullptr && !lines) {
+		print_stack(state, full);
+		return {0};
+	}
+	output_sink out{state.captured_output()};
+	for (size_t n = asked != nullptr ? only : 0; n < count; ++n) {
+		if (numbered) {
+			const tl::decimal digits{n};
+			if (digits.view().size() < 2)
+				out.put(' ');
+			out.put(digits.view());
+			out.put("  ");
+		}
+		put_directory(out, n == 0 ? std::string_view{state.logical_working_directory()}
+		                          : state.directory_stack()[n - 1].view(), state, full);
+		out.put('\n');
+		if (asked != nullptr)
+			break;
+	}
+	return {0};
+}
+
+builtin_result bash_pushd(shell_state& state, char** argv) {
+	bool stay = false;
+	size_t i = 1;
+	const size_t count = state.directory_stack().size() + 1;
+	size_t at = count;
+	bool rotates = false;
+	for (; argv[i] != nullptr; ++i) {
+		const std::string_view word{argv[i]};
+		if (word == "-n") {
+			stay = true;
+			continue;
+		}
+		if (word == "--") {
+			++i;
+		} else if (word.size() > 1 && (word[0] == '+' || word[0] == '-')) {
+			if (!read_stack_index(word, count, at))
+				return refuse_stack_word("pushd", argv[i], "invalid number", kPushdUsage);
+			rotates = true;
+		}
+		break;
+	}
+	auto& stack = state.directory_stack();
+	const tl::string here = state.logical_working_directory();
+	if (argv[i] != nullptr && argv[i + 1] != nullptr) {
+		report("pushd: too many arguments");
+		return {1};
+	}
+	if (rotates && at == count)
+		return no_stack_entry(state, "pushd", argv[i]);
+	if (argv[i] == nullptr && stack.empty()) {
+		report("pushd: no other directory");
+		return {1};
+	}
+	if (rotates || argv[i] == nullptr) {
+		tl::vector<tl::string> whole;
+		whole.reserve(count);
+		whole.push_back(here);
+		for (const tl::string& dir : stack)
+			whole.push_back(dir);
+		if (rotates)
+			std::rotate(whole.begin(), whole.begin() + static_cast<ptrdiff_t>(at), whole.end());
+		else
+			std::swap(whole[0], whole[1]);
+		if (!stay)
+			if (const builtin_result moved = change_directory(state, whole[0]); moved.status != 0)
+				return moved;
+		for (size_t k = 1; k < whole.size(); ++k)
+			stack[k - 1] = std::move(whole[k]);
+		return moved_in_bash(state);
+	}
+	const tl::string target{argv[i]};
+	if (stay) {
+		stack.insert(stack.begin(), target);
+		return moved_in_bash(state);
+	}
+	if (const builtin_result moved = change_directory(state, target); moved.status != 0)
+		return moved;
+	stack.insert(stack.begin(), here);
+	return moved_in_bash(state);
+}
+
+builtin_result bash_popd(shell_state& state, char** argv) {
+	bool stay = false;
+	const size_t count = state.directory_stack().size() + 1;
+	size_t at = 0;
+	const char* asked = nullptr;
+	for (size_t i = 1; argv[i] != nullptr; ++i) {
+		const std::string_view word{argv[i]};
+		if (word == "--")
+			break;
+		if (word == "-n")
+			stay = true;
+		else if (word[0] != '+' && word[0] != '-')
+			return refuse_stack_word("popd", argv[i], "invalid argument", kPopdUsage);
+		else if (!read_stack_index(word, count, at))
+			return refuse_stack_word("popd", argv[i], "invalid number", kPopdUsage);
+		else
+			asked = argv[i];
+	}
+	auto& stack = state.directory_stack();
+	if (stack.empty() || at == count)
+		return no_stack_entry(state, "popd", asked);
+	if (at == 0) {
+		if (!stay)
+			if (const builtin_result moved = change_directory(state, tl::string{stack.front()});
+			    moved.status != 0)
+				return moved;
+		at = 1;
+	}
+	stack.erase(stack.begin() + static_cast<ptrdiff_t>(at - 1));
+	return moved_in_bash(state);
+}
+
 } // namespace
 
 builtin_result builtin_dirs(shell_state& state, char** argv) {
+	if (state.current_emulation().shell == emulation::bash)
+		return bash_dirs(state, argv);
 	bool full = false, lines = false, numbered = false;
 	size_t i = 1;
 	for (; argv[i] != nullptr && argv[i][0] == '-' && argv[i][1] != '\0'; ++i) {
@@ -1399,6 +1581,8 @@ builtin_result builtin_dirs(shell_state& state, char** argv) {
 }
 
 builtin_result builtin_pushd(shell_state& state, char** argv) {
+	if (state.current_emulation().shell == emulation::bash)
+		return bash_pushd(state, argv);
 	size_t i = 1;
 	if (argv[i] != nullptr && std::strcmp(argv[i], "--") == 0)
 		++i;
@@ -1470,6 +1654,8 @@ builtin_result builtin_pushd(shell_state& state, char** argv) {
 }
 
 builtin_result builtin_popd(shell_state& state, char** argv) {
+	if (state.current_emulation().shell == emulation::bash)
+		return bash_popd(state, argv);
 	size_t i = 1;
 	if (argv[i] != nullptr && std::strcmp(argv[i], "--") == 0)
 		++i;
@@ -1978,9 +2164,18 @@ static builtin_result unset_by_pattern(shell_state& state, char** operands, bool
 	return {status};
 }
 
-static builtin_result builtin_builtin(shell_state&, char** argv) {
+static builtin_result builtin_builtin(shell_state& state, char** argv) {
 	if (argv[1] == nullptr)
 		return {0};
+	if (state.current_emulation().shell == emulation::bash) {
+		if (argv[1][0] != '-' || argv[1][1] == '\0') {
+			report("builtin: %s: not a shell builtin", argv[1]);
+			return {1};
+		}
+		report("builtin: -%c: invalid option", argv[1][1]);
+		std::fputs("builtin: usage: builtin [shell-builtin [arg ...]]\n", stderr);
+		return {2};
+	}
 	report("builtin: no such builtin: %s", argv[1]);
 	return {1};
 }
