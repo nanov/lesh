@@ -15,7 +15,6 @@ namespace {
 // that "unset" and "set to nothing" compare equal here - which is what they are
 // to `newlocale`, and comparing pointers would rebuild the locale on every call.
 constexpr const char* kKeys[] = {"LC_ALL", "LC_COLLATE", "LC_CTYPE", "LANG"};
-inline constexpr std::size_t kKeyCount = sizeof kKeys / sizeof kKeys[0];
 
 [[nodiscard]] const char* value_of(const char* name) noexcept {
 	const char* const value = std::getenv(name);
@@ -25,25 +24,19 @@ inline constexpr std::size_t kKeyCount = sizeof kKeys / sizeof kKeys[0];
 // The one owner. A function-local static rather than a namespace-scope object so
 // that nothing depends on static initialization order, and so the strings are
 // built on the first `ls` rather than on every process that links the substrate.
+template <std::size_t N>
 struct cache {
 	::locale_t resolved = nullptr;
-	lesh::tl::small_string key[kKeyCount];
+	lesh::tl::small_string key[N];
 	bool filled = false;
 };
 
-[[nodiscard]] cache& held() noexcept {
-	static cache one;
-	return one;
-}
-
-} // namespace
-
-::locale_t locale() noexcept {
-	cache& c = held();
-	const char* current[kKeyCount];
+template <std::size_t N>
+[[nodiscard]] ::locale_t resolve(cache<N>& c, const char* const (&keys)[N], int mask) noexcept {
+	const char* current[N];
 	bool same = c.filled;
-	for (std::size_t i = 0; i < kKeyCount; ++i) {
-		current[i] = value_of(kKeys[i]);
+	for (std::size_t i = 0; i < N; ++i) {
+		current[i] = value_of(keys[i]);
 		same = same && c.key[i] == current[i];
 	}
 	if (same)
@@ -55,18 +48,32 @@ struct cache {
 	// moment the second one was built.
 	if (c.resolved != nullptr)
 		::freelocale(c.resolved);
-	// LC_CTYPE travels with LC_COLLATE because Darwin's `strcoll_l` decodes
-	// through it; see the header. `(locale_t)0` as the base means "start from the
-	// C locale", so every category this mask does NOT name stays C - which is the
-	// containment the whole design rests on.
-	c.resolved = ::newlocale(LC_COLLATE_MASK | LC_CTYPE_MASK, "",
-	                         static_cast<::locale_t>(nullptr));
-	for (std::size_t i = 0; i < kKeyCount; ++i)
+	// `(locale_t)0` as the base means "start from the C locale", so every
+	// category this mask does NOT name stays C - which is the containment the
+	// whole design rests on.
+	c.resolved = ::newlocale(mask, "", static_cast<::locale_t>(nullptr));
+	for (std::size_t i = 0; i < N; ++i)
 		c.key[i].assign(current[i]);
 	c.filled = true;
 	// Null when the environment names a locale this system does not have. The
 	// caller branches; see the header.
 	return c.resolved;
+}
+
+} // namespace
+
+::locale_t locale() noexcept {
+	static cache<sizeof kKeys / sizeof kKeys[0]> held;
+	// LC_CTYPE travels with LC_COLLATE because Darwin's `strcoll_l` decodes
+	// through it; see the header.
+	return resolve(held, kKeys, LC_COLLATE_MASK | LC_CTYPE_MASK);
+}
+
+::locale_t whole_locale() noexcept {
+	static constexpr const char* kAll[] = {"LC_ALL",      "LC_COLLATE", "LC_CTYPE", "LC_MESSAGES",
+	                                       "LC_MONETARY", "LC_NUMERIC", "LC_TIME",  "LANG"};
+	static cache<sizeof kAll / sizeof kAll[0]> held;
+	return resolve(held, kAll, LC_ALL_MASK);
 }
 
 ::locale_t named(std::string_view name) noexcept {

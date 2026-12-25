@@ -1480,6 +1480,9 @@ private:
 	// spawn attributes cannot, or a thing this process must not do itself.
 	[[nodiscard]] bool spawn_lane_fits(bool found, const spawn_context& ctx, const syntax::tree& t,
 	                                   syntax::node_index command) const;
+	// The two halves about a terminal to hand over (#417).
+	[[nodiscard]] bool spawns_with_terminal() const noexcept;
+	[[nodiscard]] static bool opens_nothing_but_null(const syntax::tree& t, syntax::node_index command);
 	// The half of `spawn_lane_fits` about the command's own redirections: each
 	// one is a thing this process may do around a spawn and put back after.
 	[[nodiscard]] bool redirections_fit_spawn(const syntax::tree& t,

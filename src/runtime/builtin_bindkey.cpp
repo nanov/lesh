@@ -22,6 +22,7 @@
 
 #include "runtime/builtins.h"
 #include "runtime/diagnostic.h"
+#include "runtime/output_sink.h"
 #include "runtime/shell_state.h"
 #include "runtime/zle.h"
 #include "substrate/args.h"
@@ -74,9 +75,9 @@ builtin_result failed(int status = 1) {
 	return {status, control_flow::normal, status, failure_kind::operational};
 }
 
-void flush(const tl::small_string& out) {
+void flush(const shell_state& state, const tl::small_string& out) {
 	if (!out.empty())
-		std::fwrite(out.data(), 1, out.size(), stdout);
+		output_sink{state.captured_output()}.put(out.view());
 }
 
 // `main` is whichever of emacs and viins `set -o vi` selects.
@@ -333,7 +334,7 @@ builtin_result bindkey_keymaps(shell_state& state, const binding_console& consol
 				line(lesh);
 			}
 		}
-		flush(out);
+		flush(state, out);
 		return status == 0 ? builtin_result{0} : failed();
 	}
 	tl::vector<tl::small_string> lesh_names;
@@ -351,7 +352,7 @@ builtin_result bindkey_keymaps(shell_state& state, const binding_console& consol
 		else
 			out.append(one).push_back('\n');
 	}
-	flush(out);
+	flush(state, out);
 	return {0};
 }
 
@@ -490,7 +491,7 @@ builtin_result builtin_bindkey(shell_state& state, char** argv) {
 				if (bytes.size() > under.size() && bytes.view().starts_with(under))
 					(void)console->bind_bytes(keymap, bytes, {});
 		}
-		flush(out);
+		flush(state, out);
 		return {0};
 	}
 
@@ -531,7 +532,7 @@ builtin_result builtin_bindkey(shell_state& state, char** argv) {
 	if (count == 0) {
 		tl::small_string out;
 		list_keymap(*console, keymap, how, out);
-		flush(out);
+		flush(state, out);
 		return {0};
 	}
 
@@ -546,7 +547,7 @@ builtin_result builtin_bindkey(shell_state& state, char** argv) {
 		}
 		tl::small_string out;
 		how.line(out, bytes, {}, show_action(*console, action, keymap));
-		flush(out);
+		flush(state, out);
 		return {0};
 	}
 
@@ -603,7 +604,7 @@ builtin_result zle_descriptors(shell_state& state, binding_console* console,
 				out.append(one.widget ? "zle -F -w " : "zle -F ").append(tl::decimal{one.fd});
 				out.append(" ").append(one.name).push_back('\n');
 			}
-		flush(out);
+		flush(state, out);
 		return {fd < 0 || found ? 0 : 1};
 	}
 	if (at[1] == nullptr) {
@@ -721,7 +722,7 @@ builtin_result builtin_zle(shell_state& state, char** argv) {
 				out += '\n';
 			}
 		}
-		flush(out);
+		flush(state, out);
 		return {status};
 	}
 	if (first == "-l" || first == "-lL" || first == "-L" || first == "-la" || first == "-al") {
@@ -743,7 +744,7 @@ builtin_result builtin_zle(shell_state& state, char** argv) {
 			}
 			out += '\n';
 		}
-		flush(out);
+		flush(state, out);
 		return {0};
 	}
 

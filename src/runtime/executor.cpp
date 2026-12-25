@@ -438,11 +438,19 @@ struct spawn_attempt {
 	const sigset_t& mask;
 	bool set_group;
 	pid_t group;
+	// The terminal its new group is given, or -1. The command then starts
+	// suspended (spawn_without_fork), so it cannot look before it has it.
+	int tty = -1;
 
 	bool start(const char* file, char** args) const {
 		const int rc = ::posix_spawn(&pid, file, nullptr, &attr, args, envp);
-		if (rc == 0)
+		if (rc == 0) {
+			if (tty >= 0) {
+				(void)::tcsetpgrp(tty, pid);
+				(void)::kill(pid, SIGCONT);
+			}
 			return true;
+		}
 		errno = rc;
 		return false;
 	}
@@ -453,6 +461,9 @@ struct spawn_attempt {
 		if (child == 0) {
 			if (set_group)
 				(void)::setpgid(0, group);
+			// Before SIGTTOU is at its default again.
+			if (tty >= 0)
+				(void)::tcsetpgrp(tty, ::getpgrp());
 			struct sigaction dfl{};
 			dfl.sa_handler = SIG_DFL;
 			sigemptyset(&dfl.sa_mask);
@@ -5644,21 +5655,31 @@ private:
 
 } // namespace
 
-// Out of line, for its buffer: see read_whole.
-[[gnu::noinline]] static bool read_function_file(const char* file, tl::string& text) {
-	const int fd = ::open(file, O_RDONLY | O_CLOEXEC);
-	if (fd < 0)
-		return false;
-	char chunk[4096];
+// What `fd` holds, and closes it: straight into the string, in one read for a
+// regular file and one more that finds its end.
+static void read_whole(int fd, const struct stat* st, tl::string& out) {
+	size_t have = 0;
+	out.resize(st != nullptr && S_ISREG(st->st_mode) ? static_cast<size_t>(st->st_size) + 1 : 4096);
 	for (;;) {
-		const ssize_t got = ::read(fd, chunk, sizeof chunk);
+		const ssize_t got = ::read(fd, out.data() + have, out.size() - have);
 		if (got < 0 && errno == EINTR)
 			continue;
 		if (got <= 0)
 			break;
-		text.append(chunk, static_cast<size_t>(got));
+		have += static_cast<size_t>(got);
+		if (have == out.size())
+			out.resize(have + have / 2 + 4096);
 	}
+	out.resize(have);
 	::close(fd);
+}
+
+static bool read_function_file(const char* file, tl::string& text) {
+	const int fd = ::open(file, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return false;
+	struct stat st {};
+	read_whole(fd, ::fstat(fd, &st) == 0 ? &st : nullptr, text);
 	return true;
 }
 
@@ -6027,6 +6048,10 @@ int tree_walking_executor::run_source(std::string_view source, bool echo_as_read
 		report("job table full or recursion limit exceeded");
 		return 1;
 	}
+	// As for a function: an `eval`'s or a trap's text that asks (#417).
+	if (lazy_layer() && _state.names_own_pid(source) &&
+	    fork_out_of_layer(shell_state::unscoped::process)) [[unlikely]]
+		return _state.last_status();
 	keep_last_argument(source);
 	// What a command before this one left behind is nobody's.
 	if (_source_depth == 0)
@@ -6234,16 +6259,6 @@ bool tree_walking_executor::search_path_for_dot(std::string_view name,
 	return true;
 }
 
-// What `f` holds, and closes it. Out of line: the buffer would be on the stack
-// for as long as the script runs, and a dot script can run a dot script.
-[[gnu::noinline]] static void read_whole(std::FILE* f, tl::string& out) {
-	char buffer[4096];
-	size_t got;
-	while ((got = std::fread(buffer, 1, sizeof(buffer), f)) > 0)
-		out.append(buffer, got);
-	std::fclose(f);
-}
-
 [[gnu::noinline]] bool tree_walking_executor::run_dot_script(std::string_view operand, int& status,
                                                                char* const* args, bool here_first) {
 	tl::string path;
@@ -6268,8 +6283,8 @@ bool tree_walking_executor::search_path_for_dot(std::string_view name,
 			return false;
 		}
 	}
-	std::FILE* f = std::fopen(path.c_str(), "rb");
-	if (f == nullptr) {
+	const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+	if (fd == -1) {
 		// Not fatal to a bash script, `.` being special only in posix mode.
 		if (_state.current_emulation().shell == emulation::bash) {
 			report("%s: %s", path.c_str(), std::strerror(errno));
@@ -6282,15 +6297,17 @@ bool tree_walking_executor::search_path_for_dot(std::string_view name,
 		status = kDotNotFound;
 		return false;
 	}
-	if (struct stat st; _state.current_emulation().shell == emulation::bash &&
-	                    ::fstat(::fileno(f), &st) == 0 && S_ISDIR(st.st_mode)) [[unlikely]] {
-		std::fclose(f);
+	struct stat st {};
+	const bool known = ::fstat(fd, &st) == 0;
+	if (known && S_ISDIR(st.st_mode) && _state.current_emulation().shell == emulation::bash)
+		[[unlikely]] {
+		::close(fd);
 		report(".: %.*s: is a directory", static_cast<int>(operand.size()), operand.data());
 		status = 1;
 		return true;
 	}
 	tl::string source;
-	read_whole(f, source);
+	read_whole(fd, known ? &st : nullptr, source);
 	// A diagnostic inside the script names the SCRIPT, not `$0`, because the line
 	// it carries is counted in the script (#61). bash and zsh both do this; dash
 	// names $0 and then appends the path, which says the same thing at more length.
@@ -6602,6 +6619,13 @@ bool tree_walking_executor::try_run_function(const tree& t, tl::arena_array<char
 	// while f's old body is still running, and this is what keeps that body alive
 	// until the call is done with it. An increment, not an allocation.
 	const shell_state::function_definition target = *found;
+	// A body that asks which process it is in gets one, from a `$( )` or a
+	// `( )` that has none (#417).
+	if ((target.flags & shell_state::function_reads_pid) != 0 && lazy_layer() &&
+	    fork_out_of_layer(shell_state::unscoped::process)) [[unlikely]] {
+		status = _state.last_status();
+		return true;
+	}
 	const shell_state::command_origin caller = _state.command_origin_now();
 	// `f <(ls)`: the body's commands hold the fd (#400), and the list that
 	// called f finishes it once f is over. Only a tree with one in it - the
@@ -7463,8 +7487,7 @@ bool literal_subscripts(std::string_view text, size_t& i) noexcept {
 // A name whose value there is the subshell's own.
 [[gnu::cold, gnu::noinline]] bool differs_in_subshell(std::string_view name) noexcept {
 	return name == "LINENO" || name == "RANDOM" || name == "BASH_SUBSHELL" ||
-	       name.starts_with("ZSH_") ||
-	       name == "zsh_eval_context";
+	       name == "ZSH_SUBSHELL" || name == "ZSH_EVAL_CONTEXT" || name == "zsh_eval_context";
 }
 
 // Whether expanding `text` in this process, rather than in a process forked
@@ -7575,13 +7598,10 @@ bool tree_walking_executor::spawn_lane_fits(bool found, const spawn_context& ctx
                                             node_index command) const {
 	if (!_state.spawns_without_fork())
 		return false;
-	// A TERMINAL. The handoff is a `tcsetpgrp` the child makes from inside its
-	// new group, and the stop-signal reset is owed exactly when there is a tty
-	// to have ignored them for; `posix_spawn` can do neither. Every interactive
-	// foreground command stays on the fork lane, and so does everything inside
-	// a foreground `( )`, which keeps the fd. A background job and a `$( )`
-	// dropped it at `enter_subshell`.
-	if (_state.tty_fd() >= 0)
+	// A TERMINAL to hand over. A background job and a `$( )` dropped it at
+	// `enter_subshell`; a foreground `( )` keeps it.
+	const bool terminal = _state.tty_fd() >= 0;
+	if (terminal && !(ctx.foreground && spawns_with_terminal()))
 		return false;
 	// Fds moved before the redirections are applied. No caller asks for this
 	// today - `run_simple_command` takes the defaults - but the order between
@@ -7589,9 +7609,42 @@ bool tree_walking_executor::spawn_lane_fits(bool found, const spawn_context& ctx
 	if (ctx.input_fd != STDIN_FILENO || ctx.output_fd != STDOUT_FILENO)
 		return false;
 	// A command not found runs the handler, which is shell code: the fork's.
-	if (!found && _state.not_found_handler() != nullptr) [[unlikely]]
+	if (!found && (terminal || _state.not_found_handler() != nullptr)) [[unlikely]]
 		return false;
-	return redirections_fit_spawn(t, command);
+	return (!terminal || opens_nothing_but_null(t, command)) && redirections_fit_spawn(t, command);
+}
+
+// THE TERMINAL HANDED OVER WITHOUT A FORK (#417): a startup file's command and
+// a hook's. Darwin starts the command suspended in its own group, the shell
+// gives that group the terminal and lets it go on (spawn_attempt::start).
+//
+// NOT A TYPED LINE'S. The SIGCONT that lets it go on takes a Ctrl-Z back that
+// came between the two calls, and a key typed at a job must reach it (#483).
+// Nor a `( )`'s, whose child gives the terminal up when the shell above it has
+// died (take_terminal_in_child).
+bool tree_walking_executor::spawns_with_terminal() const noexcept {
+#if defined(__APPLE__)
+	return _state.forms_process_groups() && !_state.in_subshell() && !line_open_for_keys();
+#else
+	return false;
+#endif
+}
+
+// Whether every redirection is a copy of an fd, a here-document or /dev/null.
+// An open can wait - for a FIFO's other end - and the command's own process,
+// which has the terminal, can be interrupted and stopped there. The shell cannot.
+bool tree_walking_executor::opens_nothing_but_null(const tree& t, node_index command) {
+	const node& self = t[command];
+	for (uint32_t i = 0; i < self.children_count; ++i) {
+		const node& r = t[t.child_of(self, i)];
+		if (r.kind != node_kind::redirect)
+			continue;
+		const token_kind op = syntax::redirect_operator(t, r).kind;
+		if (op != token_kind::great_and && op != token_kind::less_and && op != token_kind::tless &&
+		    t.text_of_token(t.token_at(r.last_token)) != "/dev/null")
+			return false;
+	}
+	return true;
 }
 
 // A word as written that may be a pattern (#338): an unquoted `*` or `?`, or a
@@ -7794,6 +7847,8 @@ bool tree_walking_executor::redirections_fit_spawn(const tree& t, node_index com
 				break;
 			case token_kind::dgreat:
 			case token_kind::great:
+			case token_kind::amp_great:
+			case token_kind::amp_dgreat:
 				// noclobber's O_EXCL-then-stat dance, and its `>>` that creates no
 				// file, stay where they have always run.
 				if (_state.opts().no_clobber)
@@ -7871,6 +7926,15 @@ tree_walking_executor::spawn_without_fork(tl::arena_array<char*>& argv, const sp
 	short flags = POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK;
 	sigset_t defaults;
 	_state.signals().command_defaults(defaults);
+	// The terminal's own three as well (reset_job_control_signals).
+	const int tty = ctx.foreground ? _state.tty_fd() : -1;
+#if defined(__APPLE__)
+	if (tty >= 0) {
+		for (const int signo : {SIGTTOU, SIGTTIN, SIGTSTP})
+			sigaddset(&defaults, signo);
+		flags |= POSIX_SPAWN_START_SUSPENDED;
+	}
+#endif
 	::posix_spawnattr_setsigdefault(&attr, &defaults);
 	sigset_t mask;
 	(void)::sigprocmask(SIG_BLOCK, nullptr, &mask);
@@ -7893,7 +7957,8 @@ tree_walking_executor::spawn_without_fork(tl::arena_array<char*>& argv, const sp
 	                    .defaults = defaults,
 	                    .mask = mask,
 	                    .set_group = (flags & POSIX_SPAWN_SETPGROUP) != 0,
-	                    .group = ctx.group};
+	                    .group = ctx.group,
+	                    .tty = tty};
 	int failure = 0;
 	{
 		const stop_ignored_for_spawn stops;
@@ -10194,14 +10259,15 @@ inline int tree_walking_executor::run_eval_operands(char* const* argv) {
 	// compares of the name on every command that is none of them. The caller
 	// has already asked whether it is one at all.
 	const executor_builtin which = builtin.in_executor;
-	// Inside a layered `$( )` (#331 phase 4): `eval`, `.`, `functions` and
-	// `emulate` run in the layer and their commands are asked one by one;
+	// Inside a layered `$( )` (#331 phase 4): `eval`, `.`, `functions`,
+	// `autoload` and `emulate` run in the layer and their commands are asked one by one;
 	// `exec` decides for itself; the rest - `wait` for the parent's jobs,
-	// `command -v` and `fc` writing fd 1 directly, `autoload` - fork here.
+	// `command -v` and `fc` writing fd 1 directly - fork here.
 	// `command -v` misses nothing where no capture is open (#439): its fd 1
 	// is the forked child's. zsh's form writes into the capture.
 	if (lazy_layer() && which != executor_builtin::exec && which != executor_builtin::eval &&
 	    which != executor_builtin::dot && which != executor_builtin::functions &&
+	    which != executor_builtin::autoload &&
 	    which != executor_builtin::emulate && which != executor_builtin::mapfile &&
 	    which != executor_builtin::jobs &&
 	    !(which == executor_builtin::command &&
@@ -11367,7 +11433,7 @@ int tree_walking_executor::run_found_command(const tree& t, node_index n, tl::ar
 	// The spawn lane's command that never ran: not found, not executable, or a
 	// redirection that failed. Reported already, with the status the fork
 	// lane's child would have exited with - and there is no terminal to take
-	// back, since the spawn lane is never taken with one.
+	// back, since only a command that started was given it.
 	if (child.pid == 0)
 		return child.status;
 	const pid_t pid = child.pid;
@@ -13871,6 +13937,19 @@ bool tree_walking_executor::builtin_fits_layer(const builtin_lookup& builtin,
 	}
 	if (name == "umask")
 		return argv[1] != nullptr && argv[1][0] != '-';
+	// Asking what a key does, or listing: `bindkey [-M keymap] [-lL] [key]`.
+	// The keymaps are the editor's, which a layer does not put back.
+	if (name == "bindkey") {
+		char* const* a = argv + 1;
+		for (; *a != nullptr && **a == '-'; ++a) {
+			const std::string_view arg{*a};
+			if (arg == "-M" && a[1] != nullptr)
+				++a;
+			else if (!options_among(arg, "lL"))
+				return false;
+		}
+		return *a == nullptr || a[1] == nullptr;
+	}
 	// The zsh modules' own, but those that read, write or open a descriptor.
 	return name == "zmodload" || name == "zstyle" || name == "zparseopts" || name == "zformat" ||
 	       name == "strftime" || name == "zstat" || name == "stat" || name == "syserror" ||

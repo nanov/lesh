@@ -40,22 +40,52 @@ struct extent {
 	uint32_t first_token = kNone;
 	uint32_t last_token = 0;
 	tl::vector<uint32_t> here_docs;  // the source tree's records, by index
+	node_index first = no_node;      // the subtree is the nodes [first, root]
 };
 
-extent measure(const tree& from, node_index root) {
-	extent e;
-	tl::vector<node_index> pending{root};
-	while (!pending.empty()) {
-		const node& n = from[pending.back()];
-		pending.pop_back();
-		++e.sizes.nodes;
+// The parser adds a node after its children, so a subtree is usually one run of
+// nodes that starts at the leftmost leaf (#417). It is when every child is in
+// the run and each node but the root is one's child: a node the parser gave up
+// on is nobody's.
+bool measure_run(const tree& from, node_index root, extent& e) {
+	node_index first = root;
+	while (from[first].children_count != 0)
+		first = from.child_of(from[first], 0);
+	if (first > root)
+		return false;
+	for (node_index at = first; at <= root; ++at) {
+		const node& n = from[at];
 		e.sizes.children += n.children_count;
 		e.first_token = std::min(e.first_token, n.first_token);
 		e.last_token = std::max(e.last_token, std::max(n.first_token, n.last_token));
 		if (n.kind == node_kind::here_doc)
 			e.here_docs.push_back(n.aux);
 		for (uint32_t i = 0; i < n.children_count; ++i)
-			pending.push_back(from.child_of(n, i));
+			if (const node_index child = from.child_of(n, i); child < first || child >= at)
+				return false;
+	}
+	e.sizes.nodes = root - first + 1;
+	e.first = first;
+	return e.sizes.children == e.sizes.nodes - 1;
+}
+
+extent measure(const tree& from, node_index root) {
+	extent e;
+	if (!measure_run(from, root, e)) {
+		e = extent{};
+		tl::vector<node_index> pending{root};
+		while (!pending.empty()) {
+			const node& n = from[pending.back()];
+			pending.pop_back();
+			++e.sizes.nodes;
+			e.sizes.children += n.children_count;
+			e.first_token = std::min(e.first_token, n.first_token);
+			e.last_token = std::max(e.last_token, std::max(n.first_token, n.last_token));
+			if (n.kind == node_kind::here_doc)
+				e.here_docs.push_back(n.aux);
+			for (uint32_t i = 0; i < n.children_count; ++i)
+				pending.push_back(from.child_of(n, i));
+		}
 	}
 	e.sizes.here_docs = static_cast<uint32_t>(e.here_docs.size());
 	e.sizes.regions = static_cast<uint32_t>(from.region_count());
@@ -112,6 +142,19 @@ public:
 				return made;
 			_scratch.push_back(made);
 		}
+	}
+
+	// The nodes [first, root] in the order they are in (measure_run).
+	node_index copy_run(node_index first, node_index root) {
+		node_index made = no_node;
+		for (node_index at = first; at <= root; ++at) {
+			const node& n = _from[at];
+			_scratch.clear();
+			for (uint32_t i = 0; i < n.children_count; ++i)
+				_scratch.push_back(_from.child_of(n, i) - first);
+			made = emit(at, 0);
+		}
+		return made;
 	}
 
 private:
@@ -265,7 +308,7 @@ owned_subtree* owned_subtree::copy(const syntax::tree& from, node_index root, co
 	}
 
 	copier nodes{from, into, e.first_token == kNone ? 0 : e.first_token, bytes};
-	into.set_root(nodes.copy(root));
+	into.set_root(e.first != no_node ? nodes.copy_run(e.first, root) : nodes.copy(root));
 	into.set_first_line(first_line);
 	self->_root = into.root();
 	return self;

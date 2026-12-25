@@ -64,6 +64,9 @@ public:
 
 	[[nodiscard]] const syntax::tree& tree() const noexcept { return _tree; }
 	[[nodiscard]] node_index root() const noexcept { return _root; }
+	// Everything the body may read as text: its lines, the here-documents after
+	// it and the aliases it was read with.
+	[[nodiscard]] std::string_view text() const noexcept { return _text; }
 	// What this body holds on the heap, for the tests that assert a shell's memory
 	// is proportional to the functions it defined.
 	[[nodiscard]] size_t bytes() const noexcept;
