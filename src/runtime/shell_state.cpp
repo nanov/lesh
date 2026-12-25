@@ -428,7 +428,7 @@ shell_state::shell_state() {
 	// IFS was the one that mattered: splitting read shell_state::ifs(), which falls
 	// back to the default, so the MECHANISM was right while `echo "[$IFS]"` printed
 	// nothing and `${IFS+set}` said unset. The variable and the mechanism disagreed.
-	_vars.insert_or_assign("IFS", variable{" \t\n", false});
+	_vars.insert_or_assign("IFS", variable{kZshIfsDefault, false});
 	// PS1, PS2 and PS4 have POSIX-specified defaults. PS4 is the one with a test:
 	// option-p.tst's '$PS4' assigns it and expects `set -x` to use the assigned
 	// value, and trace_command already reads the variable - it only lacked a
@@ -1677,7 +1677,7 @@ std::string_view shell_state::ifs() const {
 	if (_ifs_entry == nullptr) {
 		const auto it = _vars.find("IFS");
 		if (it == nullptr)
-			return kIfsDefault;
+			return ifs_default();
 		_ifs_entry = it;
 	}
 	// POSIX: when IFS is unset, splitting behaves as if it were space-tab-newline.
@@ -1686,7 +1686,18 @@ std::string_view shell_state::ifs() const {
 	// readonly-only entry is unset and an Array is not a scalar.
 	if (_ifs_entry->assigned && _ifs_entry->array_slot == 0)
 		return _ifs_entry->value;
-	return kIfsDefault;
+	return ifs_default();
+}
+
+std::string_view shell_state::ifs_default() const noexcept {
+	return _special_ties ? kZshIfsDefault : kIfsDefault;
+}
+
+std::string_view shell_state::nul_argument(const char* word) const noexcept {
+	for (const std::string_view known : _nul_words)
+		if (known.data() == word)
+			return known;
+	return std::string_view{word};
 }
 
 namespace {
@@ -5392,6 +5403,8 @@ void shell_state::untie_specials() noexcept {
 	if (!_special_ties)
 		return;
 	_special_ties = false;
+	if (const auto v = _vars.find("IFS"); v != nullptr && v->value.view() == kZshIfsDefault)
+		v->value = kIfsDefault;
 	for (const std::string_view name : {"NULLCMD", "READNULLCMD", "PROMPT", "PROMPT2", "PROMPT4"})
 		if (const auto v = _vars.find(name); v != nullptr && !v->exported)
 			erase_variable(v);

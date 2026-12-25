@@ -12,6 +12,7 @@
 #include "runtime/diagnostic.h"
 #include "runtime/errno_names.h"
 #include "runtime/letter_options.h"
+#include "runtime/nul_values.h"
 #include "runtime/shell_state.h"
 #include "runtime/signals.h"
 #include "runtime/zsh_tables.h"
@@ -373,6 +374,7 @@ builtin_result builtin_sysread(shell_state& state, char** argv) {
 		return count == nullptr ? builtin_result{2} : give_scalar(state, count, "-1", 2);
 	}
 	const std::string_view data{buffer.data(), static_cast<std::size_t>(got)};
+	note_value(data);
 	if (out >= 0 && got > 0) {
 		std::fflush(stdout);
 		const std::size_t written = write_all(state, out, data);
@@ -406,7 +408,7 @@ builtin_result builtin_syswrite(shell_state& state, char** argv) {
 		return {fail(kWho, "too many arguments")};
 	if (!names_parameter(kWho, given.value('c')))
 		return {1};
-	const std::string_view data{*at};
+	const std::string_view data = state.argument(*at);
 	std::fflush(stdout);
 	const std::size_t written = write_all(state, out, data);
 	const int status = written == data.size() ? 0 : 2;

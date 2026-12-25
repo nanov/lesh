@@ -28,6 +28,7 @@
 #include "runtime/builtins.h"
 
 #include "runtime/diagnostic.h"
+#include "runtime/executor.h"
 #include "runtime/modifiers.h"
 #include "runtime/output_sink.h"
 #include "runtime/pattern.h"
@@ -419,11 +420,23 @@ void put_quoted(output_sink& out, std::string_view text) {
 		return;
 	}
 	bool plain = true;
+	bool odd = false;
 	for (const char c : text) {
 		const auto u = static_cast<unsigned char>(c);
-		if (u < 0x20 || u == 0x7f || std::strchr("#$^*()=|{}[]`<>?~;&!\t \\'\"", c) != nullptr) {
+		if (u < 0x20 || u >= 0x7f) {
+			odd = true;
+		} else if (std::strchr("#$^*()=|{}[]`<>?~;&! \\'\"", c) != nullptr) {
 			plain = false;
-			break;
+		}
+	}
+	if (odd) [[unlikely]] {
+		// A byte that does not print makes it `$'...'`; put_trace_word tells one
+		// from a character that does.
+		tl::string whole;
+		put_trace_word(whole, text, emulation::zsh);
+		if (whole.view().starts_with("$'")) {
+			out.put(whole.view());
+			return;
 		}
 	}
 	if (plain) {
@@ -910,7 +923,7 @@ int declare_tie(shell_state& state, std::string_view who, char** argv, char** fi
 	side sides[2];
 	for (int i = 0; i < 2; ++i) {
 		side& one = sides[i];
-		const std::string_view arg{first[i]};
+		const std::string_view arg = state.argument(first[i]);
 		one.name = arg;
 		one.op = operand_for(first + i);
 		one.has_value = one.op != nullptr;
@@ -1364,7 +1377,8 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 	if (o.match || o.match_names || (!any_operand && !o.changes())) {
 		const listing how = o.print         ? listing::declaration
 		                    : o.match_names ? listing::names
-		                    : any_operand || readonly_builtin || export_builtin ? listing::value
+		                    : any_operand || readonly_builtin || export_builtin || who == "set"
+		                        ? listing::value
 		                                                      : listing::full;
 		const auto rows = state.variables();
 		if (!any_operand) {
@@ -1489,7 +1503,7 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 	for (char** p = first; *p != nullptr; ++p) {
 		const auto index = static_cast<size_t>(p - argv);
 		const shell_state::declaration_operand* op = operand_for(index);
-		const std::string_view arg{*p};
+		const std::string_view arg = state.argument(*p);
 		std::string_view name = arg;
 		std::string_view value;
 		bool has_value = op != nullptr;

@@ -952,8 +952,13 @@ TEST_F(ExpanderTest, CommandSubstitutionStripsTrailingNewlines) {
 TEST_F(ExpanderTest, CommandSubstitutionDropsNulBytes) {
 	// #273 B-17: `x=$(printf 'a\0b')` kept the NUL, so ${#x} was 3 and every C
 	// string the value later became stopped at `a`. bash and dash drop it: `ab`.
+	// zsh keeps it, a byte of the value inside quotes and in the default IFS
+	// outside them (#347).
 	FakeRunner runner;
 	runner.reply = std::string("a\0b\0\n", 5);
+	EXPECT_EQ(expand("echo \"$(x)\"", &runner),
+	          (std::vector<std::string>{"echo", std::string("a\0b\0", 4)}));
+	install_sh();
 	EXPECT_EQ(expand("echo $(x)", &runner), (std::vector<std::string>{"echo", "ab"}));
 	EXPECT_EQ(expand("echo \"$(x)\"", &runner), (std::vector<std::string>{"echo", "ab"}));
 	runner.reply = std::string("\0\0", 2);
@@ -1380,12 +1385,13 @@ TEST_F(ExpanderTest, DollarSingleQuoteHexTakesAtMostTwoDigits) {
 	EXPECT_EQ(expand("echo $'\\x4'"), (std::vector<std::string>{"echo", "\x04"}));
 	EXPECT_EQ(expand("echo $'\\xaF'"), (std::vector<std::string>{"echo", "\xaf"}));
 	EXPECT_EQ(expand("echo $'\\x414243'"), (std::vector<std::string>{"echo", "A4243"}));
-	// An incomplete `\x` keeps both bytes, which is bash's answer and the same
-	// rule an unrecognised escape follows. zsh emits a NUL here instead.
-	EXPECT_EQ(expand("echo $'\\xZ'"), (std::vector<std::string>{"echo", "\\xZ"}));
-	EXPECT_EQ(expand("echo $'a\\x'"), (std::vector<std::string>{"echo", "a\\x"}));
 	EXPECT_EQ(expand("echo $'\\XA'"), (std::vector<std::string>{"echo", "XA"}))
 		<< "an uppercase X is not the escape at all";
+	// An incomplete `\x` is a NUL in zsh and keeps both bytes in bash.
+	EXPECT_EQ(expand("echo $'\\xZ'"), (std::vector<std::string>{"echo", std::string("\0Z", 2)}));
+	install_sh();
+	EXPECT_EQ(expand("echo $'\\xZ'"), (std::vector<std::string>{"echo", "\\xZ"}));
+	EXPECT_EQ(expand("echo $'a\\x'"), (std::vector<std::string>{"echo", "a\\x"}));
 }
 
 TEST_F(ExpanderTest, DollarSingleQuoteOctalTakesAtMostThreeDigits) {
@@ -1399,16 +1405,20 @@ TEST_F(ExpanderTest, DollarSingleQuoteOctalTakesAtMostThreeDigits) {
 	EXPECT_EQ(expand("echo $'\\0377'"), (std::vector<std::string>{"echo", "\x1f" "7"}));
 	EXPECT_EQ(expand("echo $'\\377'"), (std::vector<std::string>{"echo", "\xff"}));
 	EXPECT_EQ(expand("echo $'\\7'"), (std::vector<std::string>{"echo", "\a"}));
+	EXPECT_EQ(expand("echo $'\\08'"), (std::vector<std::string>{"echo", std::string("\0" "8", 2)}));
+	install_sh();
 	EXPECT_EQ(expand("echo $'\\08'"), (std::vector<std::string>{"echo", ""}))
 		<< "`\\0` is the value zero, which truncates - `8` is not an octal digit";
 }
 
 TEST_F(ExpanderTest, DollarSingleQuoteTruncatesAtANulByte) {
-	// bash truncates; zsh embeds the NUL. lesh follows bash, because a field here
-	// is a view into an arena: an embedded NUL survives inside the shell and is
-	// then truncated by execve on the way out, so the same word would mean one
-	// thing to a builtin and another to an external command. Truncating at decode
-	// is the honest version of a limit that exists either way.
+	// zsh keeps the NUL (#347): a builtin or a function gets the whole word, and
+	// a program's argument ends at it. bash truncates, and the sh and bash
+	// presets with it.
+	EXPECT_EQ(expand("echo x$'a\\0b'y"),
+	          (std::vector<std::string>{"echo", std::string("xa\0by", 5)}));
+	EXPECT_EQ(expand("echo $'\\400'"), (std::vector<std::string>{"echo", std::string(1, '\0')}));
+	install_sh();
 	EXPECT_EQ(expand("echo $'a\\0bc'"), (std::vector<std::string>{"echo", "a"}));
 	EXPECT_EQ(expand("echo $'a\\x00bc'"), (std::vector<std::string>{"echo", "a"}));
 	EXPECT_EQ(expand("echo $'\\400'"), (std::vector<std::string>{"echo", ""}))
@@ -1423,13 +1433,16 @@ TEST_F(ExpanderTest, DollarSingleQuoteTruncatesAtANulByte) {
 TEST_F(ExpanderTest, DollarSingleQuoteDropsTheBackslashOfAnUnrecognisedEscape) {
 	// zsh's answer; bash keeps the backslash.
 	EXPECT_EQ(expand("echo $'a\\qb'"), (std::vector<std::string>{"echo", "aqb"}));
-	// `\u` and `\U` with no hex digit stay as written, as `\x` does: zsh has a
-	// NUL there, which no value holds here.
-	EXPECT_EQ(expand("echo $'\\u' $'\\uZ' $'\\U'"),
-	          (std::vector<std::string>{"echo", "\\u", "\\uZ", "\\U"}));
 	// A backslash-newline is not a line continuation in here either: it is an
 	// unrecognised escape like any other, and the newline survives.
 	EXPECT_EQ(expand("echo $'a\\\nb'"), (std::vector<std::string>{"echo", "a\nb"}));
+	// `\u` and `\U` with no hex digit are a NUL, as `\x` is; bash keeps the text.
+	const std::string nul(1, '\0');
+	EXPECT_EQ(expand("echo $'\\u' $'\\uZ' $'\\U'"),
+	          (std::vector<std::string>{"echo", nul, nul + "Z", nul}));
+	install_sh();
+	EXPECT_EQ(expand("echo $'\\u' $'\\uZ' $'\\U'"),
+	          (std::vector<std::string>{"echo", "\\u", "\\uZ", "\\U"}));
 }
 
 // `\u` and `\U` (#430): a code point of up to four or eight hex digits, in
@@ -1449,6 +1462,8 @@ TEST_F(ExpanderTest, DollarSingleQuoteDecodesACodePoint) {
 	EXPECT_EQ(expand("echo $'\\U" "7fffffff' $'a\\U" "ffffffffb'"),
 	          (v{"echo", "\xfd\xbf\xbf\xbf\xbf\xbf", "ab"}))
 		<< "six bytes at most; past 31 bits, nothing - bash's";
+	EXPECT_EQ(expand("echo $'a\\u" "0000b'"), (v{"echo", std::string("a\0b", 3)})) << "zsh's";
+	install_sh();
 	EXPECT_EQ(expand("echo $'a\\u" "0000b'"), (v{"echo", "a"})) << "a NUL truncates";
 	EXPECT_EQ(expand("echo $'\\u{41}'"), (v{"echo", "\\u{41}"})) << "no braced form";
 }

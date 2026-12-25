@@ -220,7 +220,7 @@ std::string_view expander::substitution_operand(std::string_view raw, char delim
 			built.push('\\');
 		built.push(c);
 	};
-	lexer lx{raw};
+	lexer lx = word_lexer(raw);
 	for (;;) {
 		const token seg = lx.next(lex_mode::word_interior);
 		if (seg.kind == token_kind::end)

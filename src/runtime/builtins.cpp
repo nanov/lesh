@@ -4,6 +4,7 @@
 #include "runtime/arithmetic.h"
 
 #include "runtime/diagnostic.h"
+#include "runtime/nul_values.h"
 #include "runtime/option_word.h"
 #include "runtime/escape.h"
 #include "runtime/output_sink.h"
@@ -954,8 +955,13 @@ bool test_integer(std::string_view text, int64_t& out) {
 	return true;
 }
 
+// An operand's text, NULs in it included (#471); the sh preset's has none.
+std::string_view test_text(const char* word) noexcept {
+	return t_test_shell != nullptr ? t_test_shell->argument(word) : std::string_view{word};
+}
+
 bool test_unary(std::string_view op, const char* operand, test_failure& fail) {
-	const std::string_view text{operand};
+	const std::string_view text = test_text(operand);
 	if (op == "-n")
 		return !text.empty();
 	if (op == "-z")
@@ -1031,8 +1037,8 @@ bool test_unary(std::string_view op, const char* operand, test_failure& fail) {
 
 bool test_binary(const char* left, std::string_view op, const char* right,
                  bool newer_than_missing, test_failure& fail) {
-	const std::string_view a{left};
-	const std::string_view b{right};
+	const std::string_view a = test_text(left);
+	const std::string_view b = test_text(right);
 	if (op.size() < 3) {
 		if (op == "=" || op == "==")
 			return a == b;
@@ -1103,7 +1109,7 @@ bool test_binary(const char* left, std::string_view op, const char* right,
 // The POSIX count rules for one and two arguments, used by the three- and
 // four-argument rules too - which is why they are functions rather than inline
 // branches: `test ! ! ""` is the two-argument rule applied inside the three.
-bool test_one(const char* arg) { return std::string_view{arg}.size() != 0; }
+bool test_one(const char* arg) { return !test_text(arg).empty(); }
 
 bool test_two(char** args, test_failure& fail) {
 	const std::string_view op{args[0]};
@@ -2030,6 +2036,11 @@ bool wants_typeset(shell_state& state, char** argv) {
 	const emulation shell = state.current_emulation().shell;
 	if (shell == emulation::sh)
 		return false;
+	// zsh's `export` alone lists `name=value`, as its typeset does.
+	// `-p` adds the `export`.
+	if (state.like_zsh() &&
+	    (argv[1] == nullptr || (std::strcmp(argv[1], "-p") == 0 && argv[2] == nullptr)))
+		return true;
 	for (const auto& op : state.declaration_operands())
 		for (size_t i = 1; argv[i] != nullptr; ++i)
 			if (op.text == argv[i])
@@ -2097,7 +2108,7 @@ builtin_result run_declaration(shell_state& state, char** argv, bool make_readon
 	}
 
 	for (; argv[i] != nullptr; ++i) {
-		const std::string_view arg{argv[i]};
+		const std::string_view arg = state.argument(argv[i]);
 		const size_t eq = arg.find('=');
 		const std::string_view name = arg.substr(0, eq);
 		if (!is_name(name))
@@ -2764,8 +2775,11 @@ builtin_result builtin_set(shell_state& state, char** argv) {
 			list_bash_variables(state, out);
 			return {0};
 		}
-		print_variables(state);
-		return {0};
+		if (!state.like_zsh()) {
+			print_variables(state);
+			return {0};
+		}
+		return builtin_typeset(state, argv);  // zsh's listing, `name=value`
 	}
 	// zsh's `set -A name [value...]` and `set +A name [value...]` (#368):
 	// assign an Array, or with `+` overwrite only its first elements.
@@ -4700,6 +4714,7 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 			first_name.empty() ? std::string_view{"REPLY"} : first_name;
 		const bool yes = got.view() == "y" || got.view() == "Y";
 		const std::string_view value = !parsed.opts.query ? got.view() : yes ? "y" : "n";
+		note_value(value);
 		if (!state.set(target, value)) {
 			shell_state::report_readonly("read", target);
 			return {2};
@@ -4725,6 +4740,7 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 	const tl::small_string ifs{state.ifs()};
 	read_input_line(state, fd, delimiter, !escapes, like_zsh, scratch->line);
 	const input_line& line = scratch->line;
+	note_value(line.text);
 	// INTERRUPTED: nothing assigned, 130, and the SIGINT left pending for the
 	// boundary, which abandons the rest of the line (#242). bash leaves the
 	// variables as they were too; zsh empties them. LEFT by a trap: its status.
@@ -7567,7 +7583,8 @@ public:
 				at += got;
 			}
 		}
-		if (_kept && ::ftruncate(_file, 0) == 0) {
+		// Emptied and rewound: a write at the old offset would leave a hole of NULs.
+		if (_kept && ::ftruncate(_file, 0) == 0 && ::lseek(_file, 0, SEEK_SET) == 0) {
 			g_kept_fd1.busy = false;
 		} else {
 			if (_kept)

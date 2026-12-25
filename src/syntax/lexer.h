@@ -160,6 +160,11 @@ public:
 		_process_subs = on;
 		_equals_subs = on && equals;
 	}
+	// zsh's rule for a bare `{` inside an unquoted `${...}`: it nests, so
+	// `${(%):-%F{red}x%f}` is one expansion. dash and bash close at the first
+	// unquoted `}`, so there `${x#{}` trims a brace (#272 B-15); the sh and bash
+	// presets turn this off.
+	constexpr void nest_braces(bool on) noexcept { _nest_braces = on; }
 	// The word that begins with the `(` or `((` at the cursor, where the parser
 	// knows a word belongs: `ls (a|b)*`. A zero-length token when it opens no
 	// group.
@@ -183,6 +188,7 @@ private:
 	bool _zsh_operators = false;
 	bool _process_subs = false;
 	bool _equals_subs = false;
+	bool _nest_braces = true;
 	// Process substitution's (#400), out of line, all four, so a lexer that was
 	// not told pays one test. lex_word_segment's, and the `<(` it starts with.
 	[[gnu::cold, gnu::noinline]] token lex_segment_with_process_subs(lex_mode mode) noexcept;
@@ -398,18 +404,20 @@ struct ansi_c_step {
 	uint8_t bytes[6] = {0, 0, 0, 0, 0, 0};
 	uint8_t count = 0;      // how many of `bytes` are output
 	uint8_t consumed = 0;   // source bytes the step used; never 0, so a loop ends
-	// The decoded byte is NUL, so the STRING ENDS HERE and `count` is 0. bash
-	// truncates at a NUL and zsh embeds one; lesh follows bash, because a field is
-	// a view into an arena and an embedded NUL would survive inside the shell only
-	// to be truncated by execve on the way to an external command - the same word
-	// meaning one thing to a builtin and another to /bin/cat. Truncating at decode
-	// is the honest version of a limit that exists either way.
+	// The decoded byte is NUL, so the STRING ENDS HERE and `count` is 0, as in
+	// bash. decode_zsh_escape keeps the NUL instead and says so here.
 	bool truncates = false;
 };
 
 // `body` is the text BETWEEN the quotes, `at` an index into it. Never returns a
 // zero `consumed`.
 [[nodiscard]] ansi_c_step decode_ansi_c_escape(std::string_view body, size_t at) noexcept;
+
+// The same as zsh reads it (#471): a NUL is a byte of the value (`count` is 1
+// and `truncates` marks it), `\x`, `\u` and `\U` without a digit are a NUL,
+// `\C-x` and `\M-x` are a control and a high-bit byte, and an escape it does not
+// know loses its backslash. `\cX` stays bash's and POSIX's.
+[[nodiscard]] ansi_c_step decode_zsh_escape(std::string_view body, size_t at) noexcept;
 
 // True for bytes that end an unquoted word in command position.
 [[nodiscard, gnu::always_inline]] constexpr bool is_word_terminator(char c) noexcept {

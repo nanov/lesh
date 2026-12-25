@@ -746,6 +746,15 @@ private:
 	[[nodiscard]] std::string_view append_value_tilde(std::string_view value,
 	                                                  expand_context ctx) noexcept;
 	void push_byte(char c) noexcept;
+	// The lexer of a word's text, with this preset's rule for a brace in
+	// `${...}` - the one the parser read the word by.
+	[[nodiscard]] syntax::lexer word_lexer(std::string_view text) const noexcept {
+		syntax::lexer lx{text};
+		if (!_options.on(zsh_opt::opt::zsharithmetic)) [[unlikely]]
+			lx.nest_braces(false);  // the sh and bash presets
+		return lx;
+	}
+	[[nodiscard]] syntax::ansi_c_step decode_escape(std::string_view body, size_t at) const noexcept;
 	// The same context, marked as the interior of a `${...}`.
 	[[nodiscard]] static expand_context brace_ctx(expand_context ctx) noexcept;
 	// A segment body with its line continuations removed. See the definition.

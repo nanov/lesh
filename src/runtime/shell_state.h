@@ -163,6 +163,7 @@ public:
 	[[nodiscard]] bool stacked_directory(char sign, std::string_view digits,
 	                                     std::string_view& out) const;
 	[[nodiscard]] std::string_view ifs() const override;
+	[[nodiscard]] std::string_view ifs_default() const noexcept;
 	[[nodiscard]] int last_status_value() const override { return _last_status; }
 	[[nodiscard]] int process_id_value() const override { return _pid; }
 	[[nodiscard]] size_t positional_count() const override { return _positional.size(); }
@@ -994,6 +995,20 @@ public:
 		return _declaration_operands;
 	}
 
+	// A VALUE MAY HOLD A NUL, as in zsh (#471), and an argv is C strings. So the
+	// words of the running command that hold one are noted here with their
+	// length: build_argv notes them, `operand_scope` drops them, and a builtin
+	// whose operand is text reads it through argument(). An external command
+	// gets the word up to the NUL, as it does from zsh.
+	[[nodiscard]] std::string_view argument(const char* word) const noexcept {
+		if (_nul_words.empty()) [[likely]]
+			return std::string_view{word};
+		return nul_argument(word);
+	}
+	[[nodiscard]] bool has_nul_words() const noexcept { return !_nul_words.empty(); }
+	[[nodiscard]] std::string_view nul_argument(const char* word) const noexcept;
+	[[nodiscard]] lesh::tl::vector<std::string_view>& nul_words() noexcept { return _nul_words; }
+
 	// --- the working directory, logical and physical --------------------------
 	//
 	// THE SHELL REMEMBERS WHERE IT WENT (#334), as zsh, bash and dash do: the name
@@ -1202,6 +1217,10 @@ public:
 	[[nodiscard]] bool assign_positional(std::string_view name, std::string_view value, bool append);
 	void set_positional(char* const* argv) {
 		note_positional_write();
+		if (!_nul_words.empty()) [[unlikely]] {
+			_positional.replace(argv_count(argv), [this, argv](size_t i) { return argument(argv[i]); });
+			return;
+		}
 		_positional.replace(argv_count(argv),
 		                    [argv](size_t i) { return std::string_view{argv[i]}; });
 	}
@@ -1210,6 +1229,10 @@ public:
 		_positional.replace(args.size(), [args](size_t i) { return args[i]; });
 	}
 	void push_positional(char* const* argv) {
+		if (!_nul_words.empty()) [[unlikely]] {
+			_positional.push(argv_count(argv), [this, argv](size_t i) { return argument(argv[i]); });
+			return;
+		}
 		_positional.push(argv_count(argv),
 		                 [argv](size_t i) { return std::string_view{argv[i]}; });
 	}
@@ -3358,7 +3381,9 @@ private:
 	                                size_t still_to_come);
 
 	// _vars, the variable table, is the LAST member: see the end of the class.
+	// zsh's ends in a NUL, so `$(find . -print0)` splits (#471).
 	static constexpr std::string_view kIfsDefault = " \t\n";
+	static constexpr std::string_view kZshIfsDefault{" \t\n\0", 4};
 	// IFS's entry in _vars, or null for "not looked up yet" (#327). See ifs();
 	// erase_variable is the one way an entry leaves _vars, and it clears this.
 	mutable const variable* _ifs_entry = nullptr;
@@ -3981,6 +4006,7 @@ private:
 	mutable lesh::tl::vector<uint32_t> _argument_ends;
 	// The name `cd` moved to (#334). Here, where it moves no hot field.
 	lesh::tl::string _working_directory;
+	lesh::tl::vector<std::string_view> _nul_words;  // see argument()
 };
 
 } // namespace lesh::runtime

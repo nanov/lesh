@@ -350,6 +350,23 @@ bool put_decoded(output_sink& sink, const char* text, escape_set set) {
 	}
 }
 
+bool put_decoded_word(const shell_state& state, output_sink& sink, const char* word,
+                      escape_set set) {
+	if (!state.has_nul_words()) [[likely]]
+		return put_decoded(sink, word, set);
+	const std::string_view text = state.argument(word);
+	// Each piece ends in a NUL, the word's own or one in the value (#471).
+	for (;;) {
+		if (!put_decoded(sink, word, set))
+			return false;
+		word += std::strlen(word);
+		if (word == text.data() + text.size()) [[likely]]
+			return true;
+		sink.put('\0');
+		++word;
+	}
+}
+
 namespace {
 
 // -c and -C: the words in `columns` columns of the widest word's width plus
@@ -419,13 +436,13 @@ int print_slow(shell_state& state, const print_opts& o, char** args, output_sink
 		tl::string expanded;
 		const std::string_view home = o.directories ? state.home_directory() : std::string_view{};
 		for (char** a = args; *a != nullptr && !truncated; ++a) {
-			if (pattern != nullptr && !pattern_match(std::string_view{pattern}, std::string_view{*a}))
+			if (pattern != nullptr && !pattern_match(std::string_view{pattern}, state.argument(*a)))
 				continue;
-			std::string_view word{*a};
+			std::string_view word = state.argument(*a);
 			if (o.format == nullptr && o.decodes()) {
 				decoded.clear();
 				output_sink into{&decoded};
-				truncated = !put_decoded(into, *a, escape_set::print);
+				truncated = !put_decoded_word(state, into, *a, escape_set::print);
 				word = decoded.view();
 			}
 			if (o.prompt) {
@@ -569,8 +586,8 @@ builtin_result zsh_echo(shell_state& state, char** argv, bool bsd) {
 		if (a != operand)
 			out.put(' ');
 		if (!decode)
-			out.put(*a);
-		else if (!put_decoded(out, *a, state.current_emulation().shell == emulation::bash
+			out.put(state.argument(*a));
+		else if (!put_decoded_word(state, out, *a, state.current_emulation().shell == emulation::bash
 		                                   ? escape_set::bash_echo
 		                                   : escape_set::echo))
 			return {0};   // `\c`: nothing more, not even the newline
@@ -709,9 +726,9 @@ builtin_result builtin_print(shell_state& state, char** argv) {
 				output_sink into{&decoded};
 				bool more = true;
 				if (!decode)
-					into.put(*a);
+					into.put(state.argument(*a));
 				else
-					more = put_decoded(into, *a, escape_set::print);
+					more = put_decoded_word(state, into, *a, escape_set::print);
 				expanded.clear();
 				expand_prompt(state, decoded.view(), prompt_expansion::full, expanded);
 				out.put(expanded.view());
@@ -720,8 +737,8 @@ builtin_result builtin_print(shell_state& state, char** argv) {
 					break;
 				}
 			} else if (!decode) {
-				out.put(*a);
-			} else if (!put_decoded(out, *a, escape_set::print)) {
+				out.put(state.argument(*a));
+			} else if (!put_decoded_word(state, out, *a, escape_set::print)) {
 				terminate = false;   // `\c`: nothing more, not even the terminator
 				break;
 			}

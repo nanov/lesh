@@ -7,6 +7,7 @@
 #include "runtime/modifiers.h"
 #include "runtime/arithmetic.h"
 #include "runtime/glob.h"
+#include "runtime/nul_values.h"
 #include "runtime/pattern.h"
 #include "runtime/unique.h"
 #include "runtime/zpattern.h"
@@ -4222,9 +4223,9 @@ std::string_view expander::join_words(const word_list& words, std::string_view s
 
 // One delimited argument of a flag, `at` on its opening delimiter and left
 // past its closing one. Any byte delimits, and the four brackets pair. A
-// string argument (`escapes`) has print's escapes read in it, as zsh reads
-// them with or without `p`; `p` before it (`dollar_name`) also takes a lone
-// `$name` as that parameter's value.
+// string argument (`escapes`) with a `p` before it (`dollar_name`) has print's
+// escapes read in it, or is a lone `$name`, that parameter's value; without `p`
+// it is taken as it stands, as in zsh.
 bool expander::flag_argument(std::string_view body, size_t& at, bool dollar_name, bool escapes,
                              std::string_view& arg) noexcept {
 	if (at >= body.size())
@@ -4245,9 +4246,9 @@ bool expander::flag_argument(std::string_view body, size_t& at, bool dollar_name
 		arg = body.substr(at + 1, end - at - 1);
 		at = end + 1;
 	}
-	if (!escapes)
+	if (!escapes || !dollar_name)
 		return true;
-	if (dollar_name && arg.size() > 1 && arg[0] == '$' &&
+	if (arg.size() > 1 && arg[0] == '$' &&
 	    parameter_name_length(arg.substr(1)) == arg.size() - 1) {
 		std::string_view value;
 		bool is_array = false;
@@ -4261,7 +4262,7 @@ bool expander::flag_argument(std::string_view body, size_t& at, bool dollar_name
 	char* const block = _blocks.take(arg.size(), 1);
 	size_t n = 0;
 	for (size_t i = 0; i < arg.size();) {
-		const syntax::ansi_c_step step = syntax::decode_ansi_c_escape(arg, i);
+		const syntax::ansi_c_step step = decode_escape(arg, i);
 		if (step.truncates)
 			break;
 		for (uint8_t k = 0; k < step.count; ++k)
@@ -4270,6 +4271,19 @@ bool expander::flag_argument(std::string_view body, size_t& at, bool dollar_name
 	}
 	arg = {block, n};
 	return true;
+}
+
+// One step of `$'...'`, as this preset reads it. `truncates` is left on only
+// where the string ends at a NUL.
+syntax::ansi_c_step expander::decode_escape(std::string_view body, size_t at) const noexcept {
+	if (!modifiers_on())
+		return syntax::decode_ansi_c_escape(body, at);
+	syntax::ansi_c_step step = syntax::decode_zsh_escape(body, at);
+	if (step.truncates) {
+		nul_in_values = true;
+		step.truncates = false;
+	}
+	return step;
 }
 
 // Reads the flags of `${(flags)...}` into `f`, leaving `at` on the closing
@@ -5054,7 +5068,8 @@ namespace {
 
 // How `$'...'` spells a byte it cannot show: the C escapes zsh names, else
 // octal. `control` is `(q+)`'s spelling, `\C-x`, for all but tab and newline.
-void dollar_escape(unsigned char c, bool control, tl::arena_array<char>& out) {
+// A NUL is `\0`, or `\000` where a digit follows it.
+void dollar_escape(unsigned char c, bool control, bool digit_next, tl::arena_array<char>& out) {
 	const char* named = nullptr;
 	switch (c) {
 		case '\n': named = "\\n"; break;
@@ -5073,7 +5088,7 @@ void dollar_escape(unsigned char c, bool control, tl::arena_array<char>& out) {
 	else if (control && (c < 0x20 || c == 0x7f))
 		n = std::snprintf(buf, sizeof(buf), "\\C-%c", c == 0x7f ? '?' : static_cast<char>(c + '@'));
 	else
-		n = std::snprintf(buf, sizeof(buf), "\\%03o", c);
+		n = std::snprintf(buf, sizeof(buf), c == 0 && !digit_next ? "\\%o" : "\\%03o", c);
 	copy_bytes(out.extend(static_cast<size_t>(n)), buf, static_cast<size_t>(n));
 }
 
@@ -5100,7 +5115,7 @@ void quote_backslashes(std::string_view w, tl::arena_array<char>& out) {
 		if (!is_printable(c) || c >= 0x80) {
 			out.push('$');
 			out.push('\'');
-			dollar_escape(c, false, out);
+			dollar_escape(c, false, i + 1 < w.size() && w[i + 1] >= '0' && w[i + 1] <= '7', out);
 			out.push('\'');
 			continue;
 		}
@@ -5136,13 +5151,14 @@ void quote_double(std::string_view w, tl::arena_array<char>& out) {
 void quote_dollar(std::string_view w, bool control, tl::arena_array<char>& out) {
 	out.push('$');
 	out.push('\'');
-	for (const char ch : w) {
+	for (size_t i = 0; i < w.size(); ++i) {
+		const char ch = w[i];
 		const auto c = static_cast<unsigned char>(ch);
 		if (c == '\\' || c == '\'') {
 			out.push('\\');
 			out.push(ch);
 		} else if (!is_printable(c)) {
-			dollar_escape(c, control, out);
+			dollar_escape(c, control, i + 1 < w.size() && w[i + 1] >= '0' && w[i + 1] <= '7', out);
 		} else {
 			out.push(ch);
 		}
@@ -5222,9 +5238,8 @@ bool remove_quotes(std::string_view w, tl::arena_array<char>& out, char& unmatch
 			}
 			const std::string_view in = w.substr(i + 2, j - i - 2);
 			for (size_t k = 0; k < in.size();) {
-				const syntax::ansi_c_step step = syntax::decode_ansi_c_escape(in, k);
-				if (step.truncates)
-					break;
+				const syntax::ansi_c_step step = syntax::decode_zsh_escape(in, k);
+				nul_in_values = nul_in_values || step.truncates;
 				for (uint8_t b = 0; b < step.count; ++b)
 					out.push(static_cast<char>(step.bytes[b]));
 				k += step.consumed;
@@ -5667,7 +5682,7 @@ bool expander::expand_with_flags(const flag_spec& f, std::string_view rest, expa
 	if (!rest.empty() && (rest[0] == '"' || rest[0] == '`' ||
 	                      (rest[0] == '$' && rest.size() > 1 &&
 	                       (rest[1] == '{' || rest[1] == '(' || rest[1] == '\'')))) {
-		lexer lx{rest};
+		lexer lx = word_lexer(rest);
 		const token seg = lx.next(lex_mode::word_interior);
 		if (seg.offset != 0 || seg.error != token_error::none)
 			return false;
@@ -7383,7 +7398,7 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 	++_depth;
 
 	expansion_status status = expansion_status::ok;
-	lexer lx{text};
+	lexer lx = word_lexer(text);
 	if (ctx.process_subs) [[unlikely]]
 		lx.allow_process_subs(true, true);
 	// Where the last single-quoted segment ended: under rcquotes a second one
@@ -7521,16 +7536,10 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 				if (body.size() >= 3) {
 					const std::string_view inner = body.substr(2, body.size() - 3);
 					for (size_t i = 0; i < inner.size();) {
-						const syntax::ansi_c_step step = syntax::decode_ansi_c_escape(inner, i);
+						const syntax::ansi_c_step step = decode_escape(inner, i);
 						if (step.truncates)
 							break;  // a NUL ends the string, as in bash
-						// zsh drops the backslash of an escape it does not know. `\x`,
-						// `\u` and `\U` without a digit are a NUL there, which no value
-						// holds here: they stay as written.
-						const bool unknown = step.count == 2 && step.bytes[0] == '\\' &&
-						                     step.bytes[1] != 'x' && step.bytes[1] != 'u' &&
-						                     step.bytes[1] != 'U' && modifiers_on();
-						for (uint8_t k = unknown ? 1 : 0; k < step.count; ++k) {
+						for (uint8_t k = 0; k < step.count; ++k) {
 							const char decoded = static_cast<char>(step.bytes[k]);
 							append_quoted(std::string_view(&decoded, 1), ctx);
 						}
@@ -8178,12 +8187,14 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 
 					case substitution_result::ok: {
 						std::string_view result{captured.data(), captured.size()};
-						// A NUL cannot live in a value that becomes a C string, and keeping
-						// it truncated `$(printf 'a\0b')` to `a` downstream. bash and dash
-						// drop the byte and keep the rest (#273 B-17), before the newline
-						// strip, so `a\n\0` loses its newline too. Compacted in place: the
-						// capture is this frame's own.
-						if (!result.empty() && std::memchr(result.data(), '\0', result.size()) != nullptr) {
+						// bash and dash drop a NUL and keep the rest (#273 B-17), before
+						// the newline strip, so `a\n\0` loses its newline too. Compacted
+						// in place: the capture is this frame's own.
+						// zsh keeps it, and splits at it (#471).
+						if (!holds_nul(result)) [[likely]] {
+						} else if (modifiers_on()) {
+							nul_in_values = true;
+						} else {
 							char* const bytes = captured.data();
 							size_t kept = 0;
 							for (size_t at = 0; at < result.size(); ++at)
@@ -9152,7 +9163,7 @@ expansion_status expander::expand_braces(std::string_view text, expand_context c
 	// run or an expansion is a segment of its own and holds none.
 	tl::arena_array<brace_mark> marks{_pool, 16};
 	{
-		lexer lx{text};
+		lexer lx = word_lexer(text);
 		for (;;) {
 			const token seg = lx.next(lex_mode::word_interior);
 			if (seg.kind == token_kind::end)

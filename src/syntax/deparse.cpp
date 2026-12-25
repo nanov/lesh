@@ -852,6 +852,10 @@ private:
 					word(self.first_token);
 				_out.push_back(' ');
 				word(operand);
+				for (uint32_t i = 1; i < self.children_count; ++i) {
+					_out.push_back(' ');
+					word(at(child(self, i)).first_token);
+				}
 				return;
 			}
 			case node_kind::cond_binary: {

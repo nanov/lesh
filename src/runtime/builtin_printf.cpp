@@ -69,6 +69,7 @@
 #include "runtime/diagnostic.h"
 #include "runtime/escape.h"
 #include "runtime/modifiers.h"
+#include "runtime/nul_values.h"
 #include "runtime/output_sink.h"
 #include "runtime/print_engine.h"
 #include "runtime/shell_state.h"
@@ -579,7 +580,7 @@ const char* put_simple(engine& e, const char* f, sink& out) {
 	// `%05s` pads with zeros in the C library dash calls, with blanks in zsh.
 	if (conversion == 's' && (!zero || e.zsh)) {
 		const char* text = e.take();
-		std::string_view bytes{text != nullptr ? text : ""};
+		std::string_view bytes = text != nullptr ? e.state.argument(text) : std::string_view{""};
 		// zsh counts both in characters: `%4.3s` of `főobar` is ` főo`.
 		size_t length = bytes.size();
 		if (e.zsh && grapheme::ascii_prefix(bytes) != bytes.size()) [[unlikely]] {
@@ -739,7 +740,7 @@ pass run_format(engine& e, const char* format, sink& out) {
 			++f;
 			const char* text = e.take();
 			if (text != nullptr)
-				out.put(text);
+				out.put(e.state.argument(text));
 			continue;
 		}
 		// `%5s`, `%-10s`, `%.3s`, `%05d`, `%-4i`: formatted here, padding and
@@ -847,7 +848,8 @@ pass run_format(engine& e, const char* format, sink& out) {
 				bool stop = false;
 				if (e.zsh) {
 					output_sink into{&s.bytes};
-					stop = !put_decoded(into, text != nullptr ? text : "", escape_set::printf_b);
+					stop = text != nullptr &&
+					       !put_decoded_word(e.state, into, text, escape_set::printf_b);
 				} else {
 					stop = expand_b(text != nullptr ? text : "", s.bytes, e.bash);
 				}
@@ -947,7 +949,7 @@ pass run_format(engine& e, const char* format, sink& out) {
 					// A missing argument is nothing, not the `''` of an empty one.
 					const char* text = argument();
 					if (text != nullptr)
-						quote_q(text, s.bytes);
+						quote_q(e.state.argument(text), s.bytes);
 					spec.data()[spec.size() - 1] = 's';
 					formatted = out.format(spec.c_str(), stars, count, s.bytes.c_str());
 					break;
@@ -1053,6 +1055,7 @@ printf_status run_printf(shell_state& state, std::string_view who, bool zsh, con
 
 bool assign_printed(shell_state& state, std::string_view who, std::string_view name,
                     const tl::string& text, const tl::vector<size_t>* pass_ends, bool zsh) {
+	note_value(text.view());
 	if (!is_variable_name(name)) {
 		if (state.opts().on(zsh_opt::opt::zshdiagnostics))
 			report_zsh({}, "not an identifier: %.*s", static_cast<int>(name.size()), name.data());

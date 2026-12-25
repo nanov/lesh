@@ -292,7 +292,8 @@ TEST_F(ReadTest, AnAssignmentPrefixIsVisibleToTheBuiltinAndDoesNotOutliveIt) {
 	// The default rather than unset: POSIX makes IFS a variable the shell SETS at
 	// startup, so there is a previous value to restore to (#42). Before that it was
 	// genuinely unset, and this line read "<unset>".
-	EXPECT_EQ(value_of("IFS"), " \t\n") << "restored to what it was: the default";
+	EXPECT_EQ(value_of("IFS"), std::string_view(" \t\n\0", 4))
+		<< "restored to what it was: the default";
 
 	feed("A-B\n");
 	EXPECT_EQ(run("IFS=:; IFS=' -' read c d"), 0);

@@ -9,6 +9,7 @@
 #include "runtime/modifiers.h"
 #include "runtime/name_filter.h"
 #include "runtime/builtins.h"
+#include "runtime/nul_values.h"
 #include "runtime/own_functions.h"
 #include "runtime/pattern.h"
 #include "runtime/prompt_escapes.h"
@@ -7051,6 +7052,10 @@ public:
 	operand_scope(const operand_scope&) = delete;
 	operand_scope& operator=(const operand_scope&) = delete;
 	~operand_scope() {
+		if (!_state.nul_words().empty()) [[unlikely]]
+			tl::erase_if(_state.nul_words(), [&](std::string_view word) {
+				return std::find(_argv.begin(), _argv.end(), word.data()) != _argv.end();
+			});
 		auto& operands = _state.declaration_operands();
 		if (operands.empty()) [[likely]]
 			return;
@@ -7241,6 +7246,11 @@ bool tree_walking_executor::build_argv(const tree& t, node_index n,
 	for (const auto& f : fields)
 		argv.push(const_cast<char*>(f.data()));
 	argv.push(nullptr);
+	if (nul_in_values) [[unlikely]] {
+		for (const auto& f : fields)
+			if (holds_nul(f))
+				_state.nul_words().push_back(f);
+	}
 	// Each operand is told by the very string argv holds its name in, so a
 	// builtin can only ever take its own command's - and the command's
 	// operand_scope drops them when it is over, whether it ran or not.

@@ -222,7 +222,9 @@ TEST(ShellState, OnlyExportedVariablesReachTheEnvironmentBlock) {
 TEST(ShellState, IfsDefaultsToSpaceTabNewlineWhenUnset) {
 	shell_state state;
 	std::ignore = state.unset("IFS");
-	EXPECT_EQ(state.ifs(), " \t\n");
+	EXPECT_EQ(state.ifs(), std::string_view(" \t\n\0", 4)) << "zsh's default ends in a NUL";
+	state.untie_specials();
+	EXPECT_EQ(state.ifs(), " \t\n") << "started as sh";
 }
 
 TEST(ShellState, IfsSetToEmptyMeansNoSplitting) {
@@ -3082,7 +3084,8 @@ TEST_F(ExecutorTest, ADollarDoubleParenThatIsNotArithmeticRunsAsACommand) {
 }
 
 TEST_F(ExecutorTest, ABraceInsideAParameterExpansionIsAnOrdinaryByte) {
-	// B-15, as dash and bash read it.
+	// B-15, as dash and bash read it; zsh nests it (nested_braces.spec).
+	state.install_emulation({emulation::sh, true});
 	EXPECT_EQ(capture("x=\"{a\"; echo ${x#{}"), "a\n");
 	EXPECT_EQ(capture("x=; echo ${x:-{a}b}"), "{ab}\n");
 	EXPECT_EQ(capture("x=; echo \"${x:-{a}b}\""), "{ab}\n");

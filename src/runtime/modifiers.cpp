@@ -1,5 +1,7 @@
 #include "runtime/modifiers.h"
 
+#include "runtime/nul_values.h"
+
 #include "substrate/grapheme.h"
 #include "substrate/unicode_ctype.h"
 #include "syntax/lexer.h"
@@ -29,7 +31,12 @@ constexpr bool is_quoted_special(char c) noexcept {
 	}
 }
 
-void put_octal(tl::arena_array<char>& out, unsigned char byte) noexcept {
+void put_octal(tl::arena_array<char>& out, unsigned char byte, char next = '0') noexcept {
+	// zsh spells a NUL `\0` unless an octal digit follows it.
+	if (byte == 0 && (next < '0' || next > '7')) {
+		put(out, "$'\\0'");
+		return;
+	}
 	const char text[] = {'$', '\'', '\\', static_cast<char>('0' + (byte >> 6)),
 	                     static_cast<char>('0' + ((byte >> 3) & 7)),
 	                     static_cast<char>('0' + (byte & 7)), '\''};
@@ -141,7 +148,7 @@ void quote(std::string_view text, tl::arena_array<char>& out) noexcept {
 			if (named != nullptr)
 				put(out, named);
 			else
-				put_octal(out, byte);
+				put_octal(out, byte, i < text.size() ? text[i] : '\\');
 			continue;
 		}
 		if (is_quoted_special(c) || (i == 1 && (c == '=' || c == '~')))
@@ -182,9 +189,8 @@ void unquote(std::string_view text, tl::arena_array<char>& out) noexcept {
 				j += text[j] == '\\' ? 2 : 1;
 			const std::string_view inner = text.substr(i + 2, (j < n ? j : n) - i - 2);
 			for (size_t k = 0; k < inner.size();) {
-				const syntax::ansi_c_step step = syntax::decode_ansi_c_escape(inner, k);
-				if (step.truncates)
-					break;
+				const syntax::ansi_c_step step = syntax::decode_zsh_escape(inner, k);
+				nul_in_values = nul_in_values || step.truncates;
 				for (uint8_t b = 0; b < step.count; ++b)
 					out.push(static_cast<char>(step.bytes[b]));
 				k += step.consumed;

@@ -251,13 +251,13 @@ TEST(ShellStateIfs, FollowsALocalAndComesBack) {
 
 TEST(ShellStateIfs, UnsetFallsBackAndAReSetIsSeen) {
 	shell_state state;
-	EXPECT_EQ(state.ifs(), " \t\n");
+	EXPECT_EQ(state.ifs(), std::string_view(" \t\n\0", 4));
 	ASSERT_TRUE(state.unset("IFS"));
-	EXPECT_EQ(state.ifs(), " \t\n") << "unset splits as the default";
+	EXPECT_EQ(state.ifs(), std::string_view(" \t\n\0", 4)) << "unset splits as the default";
 	ASSERT_TRUE(state.set("IFS", "-"));
 	EXPECT_EQ(state.ifs(), "-") << "the entry the cache had was erased";
 	ASSERT_TRUE(state.unset("IFS"));
-	EXPECT_EQ(state.ifs(), " \t\n");
+	EXPECT_EQ(state.ifs(), std::string_view(" \t\n\0", 4));
 }
 
 TEST(ShellStateIfs, ALocalOfAnUnsetIfsIsGoneAfterTheCall) {
@@ -268,7 +268,7 @@ TEST(ShellStateIfs, ALocalOfAnUnsetIfsIsGoneAfterTheCall) {
 	ASSERT_TRUE(state.set("IFS", ":"));
 	EXPECT_EQ(state.ifs(), ":");
 	state.leave_function_scope();
-	EXPECT_EQ(state.ifs(), " \t\n") << "the local's entry was erased on return";
+	EXPECT_EQ(state.ifs(), std::string_view(" \t\n\0", 4)) << "the local's entry was erased on return";
 	ASSERT_TRUE(state.set("IFS", "/"));
 	EXPECT_EQ(state.ifs(), "/");
 }
@@ -286,13 +286,13 @@ TEST(ShellStateIfs, SaveAndRestoreAroundAPrefix) {
 
 TEST(ShellStateIfs, AnArrayOrAReadonlyOnlyEntryIsNotAValue) {
 	shell_state state;
-	EXPECT_EQ(state.ifs(), " \t\n");
+	EXPECT_EQ(state.ifs(), std::string_view(" \t\n\0", 4));
 	const std::string_view in[] = {":"};
 	ASSERT_TRUE(state.set_array("IFS", in));
-	EXPECT_EQ(state.ifs(), " \t\n");
+	EXPECT_EQ(state.ifs(), std::string_view(" \t\n\0", 4));
 	ASSERT_TRUE(state.unset("IFS"));
 	state.mark_readonly("IFS");
-	EXPECT_EQ(state.ifs(), " \t\n");
+	EXPECT_EQ(state.ifs(), std::string_view(" \t\n\0", 4));
 }
 
 TEST(ShellStateWriteHooks, OrdinaryNamesStoreAndSpecialNamesStillHook) {

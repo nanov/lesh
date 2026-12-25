@@ -266,6 +266,7 @@ public:
 		_process_subs = (grammar & alias_source::process_substitution) != 0;
 		_equals_subs = (grammar & alias_source::equals_substitution) != 0;
 		_lexer.allow_process_subs(_process_subs, _equals_subs);
+		_lexer.nest_braces(_zsh_grammar);
 		fill();
 	}
 
@@ -1833,9 +1834,18 @@ private:
 			// `-X word`. A `-X` zsh has no test for still parses, and fails when it
 			// runs; so does a two-byte one with nothing after it (`[[ -f ]]`).
 			if (at_cond_word()) {
-				_scratch.push(word_node(advance_as(lex_mode::conditional), node_kind::word,
-				                        word_role::cond_operand));
-				return cond_node(node_kind::cond_unary, first, unary_op_of(text1), mark);
+				const cond_op unary = unary_op_of(text1);
+				// A module's test takes as many words as are there, patterns among
+				// them, such as zsh's completion conditions: `[[ -prefix 1 (a|b): ]]`.
+				const lex_mode then = unary == cond_op::unknown ? lex_mode::conditional_operand
+				                                                : lex_mode::conditional;
+				_scratch.push(word_node(advance_as(then), node_kind::word, word_role::cond_operand));
+				if (!at_cond_word()) [[likely]]
+					return cond_node(node_kind::cond_unary, first, unary, mark);
+				while (at_cond_word())
+					_scratch.push(word_node(advance_as(then), node_kind::word,
+					                        word_role::cond_operand));
+				return cond_node(node_kind::cond_unary, first, cond_op::unknown, mark);
 			}
 			if (text1.size() == 2)
 				return cond_node(node_kind::cond_unary, first, cond_op::unknown, mark);
@@ -2656,6 +2666,7 @@ private:
 		l.allow_amp_redirects(_amp_redirects);
 		l.allow_zsh_operators(_zsh_grammar);
 		l.allow_process_subs(_process_subs, _equals_subs);
+		l.nest_braces(_zsh_grammar);
 		return l;
 	}
 
@@ -3461,6 +3472,7 @@ private:
 		// A `<(...)` interior is shell input too (#400).
 		scan.allow_process_subs((_tree.token_at(word_token).flags & flag_process_sub) != 0,
 		                        true);
+		scan.nest_braces(_zsh_grammar);
 		for (;;) {
 			const token s = scan.next(mode);
 			if (s.kind == token_kind::end || s.length == 0)

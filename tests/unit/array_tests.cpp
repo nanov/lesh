@@ -302,7 +302,7 @@ TEST_F(ExecutorArray, AReadonlyArrayRefusesTheWriteAndTheShellGoesOn) {
 TEST_F(ExecutorArray, TheListingsSayAnArrayInAFormTheShellReadsBack) {
 	state.install_emulation({emulation::sh, true});  // POSIX's answer (#329, D11)
 	ASSERT_EQ(run("f=(a 'b c' ''); readonly f"), 0);
-	EXPECT_EQ(capture("set | grep '^f='"), "f=('a' 'b c' '')\n");
+	EXPECT_EQ(capture("set | grep -a '^f='"), "f=('a' 'b c' '')\n");
 	EXPECT_EQ(capture("readonly -p | grep -A1 '^f='"), "f=('a' 'b c' '')\nreadonly f\n");
 	EXPECT_EQ(capture("export f; export -p | grep -c ' f'"), "0\n");
 }

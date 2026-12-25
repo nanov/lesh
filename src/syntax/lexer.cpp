@@ -548,6 +548,50 @@ ansi_c_step decode_ansi_c_escape(std::string_view body, size_t at) noexcept {
 	return two('\\', e);
 }
 
+ansi_c_step decode_zsh_escape(std::string_view body, size_t at) noexcept {
+	const char letter = body[at] == '\\' && at + 1 < body.size() ? body[at + 1] : '\0';
+	if (letter == 'C' || letter == 'M') [[unlikely]] {
+		// zsh's getkeystring: `meta` is 2 when `\C` came first, so the high bit
+		// is set before the control mask.
+		int meta = 0;
+		bool control = false;
+		size_t p = at;
+		while (p + 1 < body.size() && body[p] == '\\' && (body[p + 1] == 'C' || body[p + 1] == 'M')) {
+			if (body[p + 1] == 'C')
+				control = true;
+			else
+				meta = control ? 2 : 1;
+			p += p + 2 < body.size() && body[p + 2] == '-' ? 3 : 2;
+		}
+		ansi_c_step step;
+		if (p < body.size() && p - at < 200) {
+			step = decode_zsh_escape(body, p);
+			uint8_t& byte = step.bytes[0];
+			if (meta == 2)
+				byte |= 0x80;
+			if (control)
+				byte = byte == '?' ? 0x7f : static_cast<uint8_t>(byte & 0x9f);
+			if (meta == 1)
+				byte |= 0x80;
+			step.truncates = step.count == 1 && byte == 0;
+		}
+		step.consumed = static_cast<uint8_t>(step.consumed + (p - at));
+		return step;
+	}
+	ansi_c_step step = decode_ansi_c_escape(body, at);
+	if (step.count == 2 && step.bytes[0] == '\\') {
+		step.count = 1;
+		step.bytes[0] = step.bytes[1];
+		if (letter == 'x' || letter == 'u' || letter == 'U') {
+			step.bytes[0] = 0;
+			step.truncates = true;
+		}
+	} else if (step.truncates) {
+		step.count = 1;
+	}
+	return step;
+}
+
 uint32_t lexer::skip_dollar_single_quote(uint32_t at, bool* terminated) const noexcept {
 	if (terminated != nullptr)
 		*terminated = false;
@@ -910,8 +954,11 @@ uint32_t lexer::skip_quoted_or_expansion(uint32_t at, bool inside_double_quotes,
 			open(')', 1, cur.ordinary_single, cur.arithmetic);
 			continue;
 		}
-		// A bare BRACE does not: `${x#{}` trims a `{`, and dash and bash both close
-		// `${...}` at its first unquoted `}` (#272 B-15). Only a `${` nests, above.
+		// A bare BRACE nests only in zsh, outside double quotes; see nest_braces.
+		if (c == '{' && cur.closer == '}' && !cur.ordinary_single && _nest_braces) {
+			open('}', 1, /*single_is_ordinary=*/false);
+			continue;
+		}
 		++p;
 	}
 	if (terminated != nullptr)
@@ -1275,9 +1322,11 @@ token lexer::lex_word(lex_mode mode) noexcept {
 						continue;
 					}
 				}
-				// A bare `{` does not nest: dash and bash close at the first unquoted
-				// `}`, so `${x#{}` trims a brace (#272 B-15).
-				if (peek() == '}') --depth;
+				// A bare `{` nests in zsh; see nest_braces.
+				if (peek() == '}')
+					--depth;
+				else if (peek() == '{' && _nest_braces)
+					++depth;
 				++_position;
 			}
 			if (depth > 0) {
@@ -1633,9 +1682,11 @@ token lexer::lex_word_segment(lex_mode mode) noexcept {
 						continue;
 					}
 				}
-				// A bare `{` does not nest: dash and bash close at the first unquoted
-				// `}`, so `${x#{}` trims a brace (#272 B-15).
-				if (peek() == '}') --depth;
+				// A bare `{` nests in zsh, outside double quotes; see nest_braces.
+				if (peek() == '}')
+					--depth;
+				else if (peek() == '{' && _nest_braces && !quotes_are_bytes)
+					++depth;
 				++_position;
 			}
 			if (depth > 0) {
