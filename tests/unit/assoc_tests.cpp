@@ -100,7 +100,7 @@ namespace {
 strings values_of(const shell_state& state, std::string_view name) {
 	parameter_value v;
 	array_view keys;
-	if (!state.lookup_value(name, v) || !v.is_hash() || !state.lookup_keys(name, keys))
+	if (!state.lookup_value(name, v) || !v.is_hash() || !state.lookup_keys(name, v.elements, keys))
 		return {"<not a hash>"};
 	strings out;
 	for (uint32_t i = 0; i < v.elements.count; ++i)
@@ -164,7 +164,7 @@ TEST(ShellStateHash, AListMayReadTheHashItReplaces) {
 	parameter_value v;
 	array_view keys;
 	ASSERT_TRUE(state.lookup_value("h", v));
-	ASSERT_TRUE(state.lookup_keys("h", keys));
+	ASSERT_TRUE(state.lookup_keys("h", {}, keys));
 	// h=(b ${h[a]} c ${h[b]}): the pairs view the listing being replaced.
 	const std::string_view pairs[] = {keys[1], v.elements[0], "c", v.elements[1]};
 	ASSERT_TRUE(state.set_array("h", pairs));

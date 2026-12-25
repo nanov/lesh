@@ -8,6 +8,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <ctime>
 #include "leshtl/function_ref.h"
 #include "leshtl/small_string.h"
 #include "leshtl/vector.h"
@@ -257,7 +258,7 @@ struct builtin_descriptor {
 // `getopts` is regular and not special: POSIX 2.14 lists it nowhere in the
 // special set, so its failure must not exit a non-interactive shell - `getopts`
 // with too few operands has to report and carry on, the way dash does.
-inline constexpr std::array<builtin_descriptor, 95> kBuiltinTable = {{
+inline constexpr std::array<builtin_descriptor, 99> kBuiltinTable = {{
 	// POSIX XCU 2.14, the special builtins. The list is closed and the membership
 	// matters: a failure in one of these exits a non-interactive shell, and
 	// assignments preceding one persist.
@@ -519,12 +520,22 @@ inline constexpr std::array<builtin_descriptor, 95> kBuiltinTable = {{
 	 "[-c quantum] [array]", builtin_output::silent},
 	{"caller", builtin_kind::regular, builtin_home::table, builtin_report::name, "caller [expr]"},
 	{"suspend", builtin_kind::regular, builtin_home::table, builtin_report::name, "suspend [-f]"},
+	{"complete", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "complete [-abcdefgjksuv] [-pr] [-DEI] [-o option] [-A action] [-G globpat] [-W wordlist] "
+	 "[-F function] [-C command] [-X filterpat] [-P prefix] [-S suffix] [name ...]"},
+	{"compgen", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "compgen [-V varname] [-abcdefgjksuv] [-o option] [-A action] [-G globpat] [-W wordlist] "
+	 "[-F function] [-C command] [-X filterpat] [-P prefix] [-S suffix] [word]"},
+	{"compopt", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "compopt [-o|+o option] [-DEI] [name ...]"},
+	{"history", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "history [-c] [-d offset] [n] | -anrw [filename] | -ps arg [arg...]"},
 }};
 // The rows only some presets have: zsh's alone, then `enable`, zsh's and
 // bash's, then bash's alone.
 inline constexpr size_t kZshBuiltins = 23;
 inline constexpr size_t kModuleBuiltins = 17;  // the last of them
-inline constexpr size_t kBashBuiltins = 5;
+inline constexpr size_t kBashBuiltins = 9;
 // The table without bash's own rows: what `help`, the completer and a shell in
 // any other preset see.
 inline constexpr std::span<const builtin_descriptor, kBuiltinTable.size() - kBashBuiltins>
@@ -958,8 +969,15 @@ int describe_names(shell_state& state, const char* who, char* const* names);
 builtin_result hash(shell_state& state, char** argv);
 } // namespace utility
 
+// Whether bash's $HISTIGNORE or `set +o history` keeps a line typed at the
+// prompt out of the history (#469, builtin_history.cpp).
+[[nodiscard]] bool bash_history_refuses(const shell_state& state, std::string_view line);
+
 // `printf` (#299), defined in builtin_printf.cpp.
 builtin_result builtin_printf(shell_state& state, char** argv);
+// strftime's text for `when`, under the shell's exported $TZ.
+void put_strftime(const shell_state& state, std::string_view format, std::time_t when,
+                  lesh::tl::string& out);
 
 // `sound` (#416), defined in builtin_sound.cpp.
 builtin_result builtin_sound(shell_state& state, char** argv);
@@ -984,6 +1002,11 @@ void list_bash_variables(const shell_state& state, output_sink& out);
 builtin_result builtin_setopt(shell_state& state, char** argv);
 // bash's `shopt` (#469), builtin_shopt.cpp.
 builtin_result builtin_shopt(shell_state& state, char** argv);
+// Completions as bash's scripts keep them (builtin_complete.cpp).
+builtin_result builtin_complete(shell_state& state, char** argv);
+builtin_result builtin_compgen(shell_state& state, char** argv);
+builtin_result builtin_compopt(shell_state& state, char** argv);
+builtin_result builtin_history(shell_state& state, char** argv);  // builtin_history.cpp
 // Whether the option `word` names is on, as `[[ -o word ]]` asks (#320).
 enum class option_query { off, on, unknown };
 [[nodiscard]] option_query query_option(const shell_state& state, std::string_view word);
@@ -995,6 +1018,13 @@ enum class option_query { off, on, unknown };
 enum class option_change { applied, unknown, refused };
 [[nodiscard]] option_change change_option_word(shell_state& state, std::string_view word,
                                                bool enable);
+// builtin_bash_bind.cpp: bash's forms of `bind`, and a key of `bind -x` pressed.
+// False when `name` is not such a command but a function's name.
+// Whether a command line of `bind` is lesh's own form and not bash's.
+[[nodiscard]] bool is_lesh_bind(char* const* argv) noexcept;
+builtin_result run_bash_bind(shell_state& state, char** argv);
+bool run_bash_key_command(shell_state& state, std::string_view name,
+                          int (*run)(void* self, std::string_view source), void* self);
 // bash's names for `set -o` (#469, builtin_shopt.cpp): one set, and the
 // listing, `reusable` as the commands that set them.
 [[nodiscard]] option_change set_bash_option(shell_state& state, std::string_view name, bool enable);
@@ -1011,6 +1041,13 @@ void join_bash_flags(const shell_state& state, lesh::tl::string& out);
 // Which of them are on, a bit each, and that put back: `local -`.
 [[nodiscard]] uint32_t bash_set_options(const shell_state& state) noexcept;
 void restore_bash_set_options(shell_state& state, uint32_t on);
+// The names in order, for `compgen -A setopt`; empty past the last.
+[[nodiscard]] std::string_view bash_option_name_at(size_t row) noexcept;
+// What `enable` lists in the bash preset, in its order.
+enum class builtin_choice : uint8_t { all, enabled, disabled };
+void list_bash_builtins(const shell_state& state, builtin_choice which,
+                        lesh::tl::vector<std::string_view>& into);
+[[nodiscard]] bool names_a_variable(std::string_view text) noexcept;
 // $SHELLOPTS or $BASHOPTS as the environment brought it: each name turned on.
 void take_bash_option_list(shell_state& state, bool set_names, std::string_view list);
 // One shopt option (a row of shopt::kTable), and the listing of all.

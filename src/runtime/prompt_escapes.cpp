@@ -1,6 +1,7 @@
 #include "runtime/prompt_escapes.h"
 
 #include "leshtl/decimal.h"
+#include "runtime/bash_tables.h"
 #include "runtime/expander.h"
 #include "runtime/shell_state.h"
 #include "runtime/zsh_options.h"
@@ -693,7 +694,7 @@ void decode_bash_prompt(const shell_state& state, std::string_view text, bool ex
 	const auto directory = [&](bool last_only) {
 		std::string_view pwd;
 		std::string_view home;
-		if (!state.lookup("PWD", pwd))
+		if (pwd = state.working_directory(); pwd.empty())
 			return;
 		(void)state.lookup("HOME", home);
 		const bool under = home.size() > 1 && under_directory(pwd, home);
@@ -852,7 +853,7 @@ void expand_prompt(const shell_state& state, std::string_view text, prompt_expan
 
 	prompt_facts facts;
 	std::string_view value;
-	facts.pwd = state.lookup("PWD", value) ? value : std::string_view{};
+	facts.pwd = state.working_directory();
 	const directory_base base =
 		state.directory_base_of(facts.pwd, state.lookup("HOME", value) ? value : std::string_view{});
 	facts.home = base.path;
@@ -874,7 +875,8 @@ void expand_prompt(const shell_state& state, std::string_view text, prompt_expan
 	facts.file_line = line;
 	facts.lineno = frame.relative(line);
 	facts.seconds = number_of(state, "SECONDS");
-	facts.history = state.history_event();
+	facts.history = state.current_emulation().shell == emulation::bash ? bash_history_number(state)
+	                                                                   : state.history_event();
 	facts.columns = number_of(state, "COLUMNS");
 	if (facts.columns <= 0)
 		facts.columns = 80;

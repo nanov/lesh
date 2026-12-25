@@ -494,6 +494,8 @@ public:
 	// the cursor's own, not the store's, because a cursor lives across reactor
 	// slices that run walks of their own.
 	[[nodiscard]] tl::unique<history_cursor> open_cursor() const override;
+	// The file's records and its size, which is more than their texts.
+	[[nodiscard]] extent about_how_much() const override;
 
 	// A kept index's questions (#378). `layout` moves when a view's tiers
 	// change (a sibling's frames, a reload, a vacuum, a re-`open`) and when an

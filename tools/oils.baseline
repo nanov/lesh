@@ -471,7 +471,7 @@ pass	bash-specific	array-sparse:988	${!a[0]}
 pass	bash-specific	array-sparse:1004	${!a[@]}
 pass	bash-specific	array-sparse:1020	"${a[*]}"
 pass	zsh-specific	array-sparse:1020	"${a[*]}"
-FAIL	bash-specific	array-sparse:1037	compgen -F _set_COMPREPLY
+pass	bash-specific	array-sparse:1037	compgen -F _set_COMPREPLY
 pass	bash-specific	array-sparse:1198	Regression: a[-1]=1
 pass	bash-specific	array-sparse:1218	Initializing indexed array with ([index]=value)
 pass	common	assign:4	Env value doesn't persist
@@ -556,8 +556,8 @@ pass	zsh-specific	assign-extended:20	declare -a
 pass	zsh-specific	assign-extended:28	declare -f exit code indicates function existence
 pass	bash-specific	assign-extended:51	declare -F prints function names
 pass	zsh-specific	assign-extended:51	declare -F prints function names
-FAIL	bash-specific	assign-extended:69	declare -F with shopt -s extdebug prints more info
-FAIL	bash-specific	assign-extended:95	declare -F with shopt -s extdebug and main file
+pass	bash-specific	assign-extended:69	declare -F with shopt -s extdebug prints more info
+pass	bash-specific	assign-extended:95	declare -F with shopt -s extdebug and main file
 pass	bash-specific	assign-extended:110	declare -p var (exit status)
 FAIL	bash-specific	assign-extended:132	declare
 FAIL	bash-specific	assign-extended:351	declare -p arr
@@ -868,15 +868,15 @@ pass	bash-specific	builtin-bash:147	mapfile -t bugs (ble.sh)
 pass	bash-specific	builtin-bash:170	mapfile (store position): -O start
 pass	bash-specific	builtin-bash:189	mapfile (input range): -s start -n count
 pass	bash-specific	builtin-bash:205	mapfile / readarray stdin  TODO: Fix me.
-FAIL	bash-specific	builtin-bind:8	bind -l should report readline functions
-FAIL	bash-specific	builtin-bind:23	bind -p -P to print function names and key bindings
-FAIL	bash-specific	builtin-bind:37	bind -s -S accepted
-FAIL	bash-specific	builtin-bind:47	bind -v -V accepted
-FAIL	bash-specific	builtin-bind:61	bind -q
-FAIL	bash-specific	builtin-bind:83	bind -X
-FAIL	bash-specific	builtin-bind:100	bind -m with bind -x/-X
-FAIL	bash-specific	builtin-bind:121	bind -r
-FAIL	bash-specific	builtin-bind:141	bind -r of bind -x commands
+pass	bash-specific	builtin-bind:8	bind -l should report readline functions
+pass	bash-specific	builtin-bind:23	bind -p -P to print function names and key bindings
+pass	bash-specific	builtin-bind:37	bind -s -S accepted
+pass	bash-specific	builtin-bind:47	bind -v -V accepted
+pass	bash-specific	builtin-bind:61	bind -q
+pass	bash-specific	builtin-bind:83	bind -X
+pass	bash-specific	builtin-bind:100	bind -m with bind -x/-X
+pass	bash-specific	builtin-bind:121	bind -r
+pass	bash-specific	builtin-bind:141	bind -r of bind -x commands
 pass	common	builtin-bracket:4	zero args: [ ]
 pass	common	builtin-bracket:8	one arg: [ x ] where x is one of '=' '!' '(' ']'
 pass	common	builtin-bracket:24	one arg: empty string is false.  Equivalent to -n.
@@ -961,63 +961,63 @@ pass	common	builtin-cd:467	Survey of getcwd() syscall
 FAIL	sh-specific	builtin-cd:488	chdir is a synonym for cd - busybox ash
 pass	sh-specific	builtin-cd:511	arguments to pwd
 pass	zsh-specific	builtin-cd:511	arguments to pwd
-FAIL	bash-specific	builtin-completion:4	complete with no args and complete -p both print completion spec
-FAIL	bash-specific	builtin-completion:24	complete -F f is usage error
-FAIL	bash-specific	builtin-completion:53	-A function prints functions
-FAIL	bash-specific	builtin-completion:74	Invalid syntax
-FAIL	bash-specific	builtin-completion:79	how compgen calls completion functions
-FAIL	bash-specific	builtin-completion:102	complete -o -F (git)
-FAIL	bash-specific	builtin-completion:108	compopt with invalid syntax
-FAIL	bash-specific	builtin-completion:113	compopt fails when not in completion function
-FAIL	bash-specific	builtin-completion:118	compgen -f on invalid  dir
-FAIL	bash-specific	builtin-completion:123	compgen -f
-FAIL	bash-specific	builtin-completion:139	compgen -v with local vars
-FAIL	bash-specific	builtin-completion:151	compgen -v on unknown var
-FAIL	bash-specific	builtin-completion:156	compgen -v P
-FAIL	bash-specific	builtin-completion:164	compgen -e with global/local exported vars
-FAIL	bash-specific	builtin-completion:177	compgen -e on known, but unexported, var
-FAIL	bash-specific	builtin-completion:183	compgen -e on unknown var
-FAIL	bash-specific	builtin-completion:188	compgen -e P
-FAIL	bash-specific	builtin-completion:196	compgen with actions: function / variable / file
-FAIL	bash-specific	builtin-completion:209	compgen with actions: alias, setopt
-FAIL	bash-specific	builtin-completion:221	compgen with actions: shopt
-FAIL	bash-specific	builtin-completion:227	compgen with action and suffix: helptopic
-FAIL	bash-specific	builtin-completion:233	compgen -A directory
-FAIL	bash-specific	builtin-completion:242	compgen -A file
-FAIL	bash-specific	builtin-completion:251	compgen -A user
-FAIL	bash-specific	builtin-completion:256	compgen -A command completes external commands
-FAIL	bash-specific	builtin-completion:265	compgen -A command completes functions and aliases
-FAIL	bash-specific	builtin-completion:292	compgen -A command completes builtins and keywords
-FAIL	bash-specific	builtin-completion:304	compgen -k shows the same keywords as bash
-FAIL	bash-specific	builtin-completion:370	compgen -k completes reserved shell keywords
-FAIL	bash-specific	builtin-completion:384	-o filenames and -o nospace have no effect with compgen
-FAIL	bash-specific	builtin-completion:392	-o plusdirs and -o dirnames with compgen
-FAIL	bash-specific	builtin-completion:411	compgen -o default completes files and dirs
-FAIL	bash-specific	builtin-completion:423	compgen doesn't respect -X for user-defined functions
+pass	bash-specific	builtin-completion:4	complete with no args and complete -p both print completion spec
+pass	bash-specific	builtin-completion:24	complete -F f is usage error
+pass	bash-specific	builtin-completion:53	-A function prints functions
+pass	bash-specific	builtin-completion:74	Invalid syntax
+pass	bash-specific	builtin-completion:79	how compgen calls completion functions
+pass	bash-specific	builtin-completion:102	complete -o -F (git)
+pass	bash-specific	builtin-completion:108	compopt with invalid syntax
+pass	bash-specific	builtin-completion:113	compopt fails when not in completion function
+pass	bash-specific	builtin-completion:118	compgen -f on invalid  dir
+pass	bash-specific	builtin-completion:123	compgen -f
+pass	bash-specific	builtin-completion:139	compgen -v with local vars
+pass	bash-specific	builtin-completion:151	compgen -v on unknown var
+pass	bash-specific	builtin-completion:156	compgen -v P
+pass	bash-specific	builtin-completion:164	compgen -e with global/local exported vars
+pass	bash-specific	builtin-completion:177	compgen -e on known, but unexported, var
+pass	bash-specific	builtin-completion:183	compgen -e on unknown var
+pass	bash-specific	builtin-completion:188	compgen -e P
+pass	bash-specific	builtin-completion:196	compgen with actions: function / variable / file
+pass	bash-specific	builtin-completion:209	compgen with actions: alias, setopt
+pass	bash-specific	builtin-completion:221	compgen with actions: shopt
+pass	bash-specific	builtin-completion:227	compgen with action and suffix: helptopic
+pass	bash-specific	builtin-completion:233	compgen -A directory
+pass	bash-specific	builtin-completion:242	compgen -A file
+pass	bash-specific	builtin-completion:251	compgen -A user
+pass	bash-specific	builtin-completion:256	compgen -A command completes external commands
+pass	bash-specific	builtin-completion:265	compgen -A command completes functions and aliases
+pass	bash-specific	builtin-completion:292	compgen -A command completes builtins and keywords
+pass	bash-specific	builtin-completion:304	compgen -k shows the same keywords as bash
+pass	bash-specific	builtin-completion:370	compgen -k completes reserved shell keywords
+pass	bash-specific	builtin-completion:384	-o filenames and -o nospace have no effect with compgen
+pass	bash-specific	builtin-completion:392	-o plusdirs and -o dirnames with compgen
+pass	bash-specific	builtin-completion:411	compgen -o default completes files and dirs
+pass	bash-specific	builtin-completion:423	compgen doesn't respect -X for user-defined functions
 pass	sh-specific	builtin-completion:423	compgen doesn't respect -X for user-defined functions
-FAIL	bash-specific	builtin-completion:446	compgen -W words -X filter
+pass	bash-specific	builtin-completion:446	compgen -W words -X filter
 pass	sh-specific	builtin-completion:446	compgen -W words -X filter
-FAIL	bash-specific	builtin-completion:458	compgen -f -X filter -- $cur
-FAIL	bash-specific	builtin-completion:476	compgen doesn't need shell quoting
-FAIL	bash-specific	builtin-completion:488	compgen -W 'one two three'
-FAIL	bash-specific	builtin-completion:509	compgen -W evaluates code in $()
-FAIL	bash-specific	builtin-completion:518	compgen -W uses IFS, and delimiters are escaped with \
-FAIL	bash-specific	builtin-completion:542	Runtime errors for compgen -W
-FAIL	bash-specific	builtin-completion:549	Runtime errors for compgen -F func
-FAIL	bash-specific	builtin-completion:560	compgen -W '' cmd is not a usage error
-FAIL	bash-specific	builtin-completion:566	compgen -A builtin
-FAIL	bash-specific	builtin-completion:572	complete -C vs. compgen -C
-FAIL	bash-specific	builtin-completion:631	compgen -F with scalar COMPREPLY
-FAIL	bash-specific	builtin-dirs:5	pushd/popd
+pass	bash-specific	builtin-completion:458	compgen -f -X filter -- $cur
+pass	bash-specific	builtin-completion:476	compgen doesn't need shell quoting
+pass	bash-specific	builtin-completion:488	compgen -W 'one two three'
+pass	bash-specific	builtin-completion:509	compgen -W evaluates code in $()
+pass	bash-specific	builtin-completion:518	compgen -W uses IFS, and delimiters are escaped with \
+pass	bash-specific	builtin-completion:542	Runtime errors for compgen -W
+pass	bash-specific	builtin-completion:549	Runtime errors for compgen -F func
+pass	bash-specific	builtin-completion:560	compgen -W '' cmd is not a usage error
+pass	bash-specific	builtin-completion:566	compgen -A builtin
+pass	bash-specific	builtin-completion:572	complete -C vs. compgen -C
+pass	bash-specific	builtin-completion:631	compgen -F with scalar COMPREPLY
+pass	bash-specific	builtin-dirs:5	pushd/popd
 pass	zsh-specific	builtin-dirs:5	pushd/popd
-FAIL	bash-specific	builtin-dirs:26	pushd usage
+pass	bash-specific	builtin-dirs:26	pushd usage
 pass	zsh-specific	builtin-dirs:26	pushd usage
-FAIL	bash-specific	builtin-dirs:44	popd usage error
+pass	bash-specific	builtin-dirs:44	popd usage error
 FAIL	zsh-specific	builtin-dirs:44	popd usage error
 pass	zsh-specific	builtin-dirs:65	popd returns error on empty directory stack
 pass	zsh-specific	builtin-dirs:107	dirs builtin
 pass	zsh-specific	builtin-dirs:115	dirs -c to clear the stack
-FAIL	bash-specific	builtin-dirs:132	dirs -v to print numbered stack, one entry per line
+pass	bash-specific	builtin-dirs:132	dirs -v to print numbered stack, one entry per line
 pass	zsh-specific	builtin-dirs:132	dirs -v to print numbered stack, one entry per line
 pass	zsh-specific	builtin-dirs:155	dirs -p to print one entry per line
 pass	zsh-specific	builtin-dirs:174	dirs -l to print in long format, no tilde prefix
@@ -1026,7 +1026,7 @@ pass	zsh-specific	builtin-dirs:198	dirs test converting true home directory to t
 pass	zsh-specific	builtin-dirs:231	dirs test of path alias `..`
 pass	zsh-specific	builtin-dirs:238	dirs test of path alias `.`
 pass	bash-specific	builtin-dirs:245	pushd does not take more than one argument
-FAIL	bash-specific	builtin-dirs:253	dirs does not take arguments
+pass	bash-specific	builtin-dirs:253	dirs does not take arguments
 pass	zsh-specific	builtin-dirs:253	dirs does not take arguments
 pass	sh-specific	builtin-echo:6	echo dashes
 pass	zsh-specific	builtin-echo:6	echo dashes
@@ -1094,17 +1094,17 @@ pass	common	builtin-eval-source:334	source works for files in subdirectory
 pass	bash-specific	builtin-eval-source:343	source doesn't crash when targeting a directory
 pass	sh-specific	builtin-eval-source:343	source doesn't crash when targeting a directory
 pass	common	builtin-eval-source:351	sourcing along PATH should ignore directories
-FAIL	bash-specific	builtin-fc:5	fc -l lists history commands
-FAIL	bash-specific	builtin-fc:27	fc -ln lists history commands without numbers
-FAIL	bash-specific	builtin-fc:49	fc -lr lists history commands in reverse order
-FAIL	bash-specific	builtin-fc:71	fc -lnr lists history commands without numbers in reverse order
-FAIL	bash-specific	builtin-fc:93	fc -l lists history commands with default page size
-FAIL	bash-specific	builtin-fc:127	fc -l [first] where first is an index
-FAIL	bash-specific	builtin-fc:148	fc -l [first] where first is an offset from current command
-FAIL	bash-specific	builtin-fc:169	fc -l [first] [last] where first and last are indexes
-FAIL	bash-specific	builtin-fc:189	fc -l [first] [last] where first and last are offsets from current command
-FAIL	bash-specific	builtin-fc:209	fc -l [first] [last] where first and last are reversed indexes
-FAIL	bash-specific	builtin-fc:229	fc -lr [first] [last] where first and last are reversed indexes does not undo reverse
+pass	bash-specific	builtin-fc:5	fc -l lists history commands
+pass	bash-specific	builtin-fc:27	fc -ln lists history commands without numbers
+pass	bash-specific	builtin-fc:49	fc -lr lists history commands in reverse order
+pass	bash-specific	builtin-fc:71	fc -lnr lists history commands without numbers in reverse order
+pass	bash-specific	builtin-fc:93	fc -l lists history commands with default page size
+pass	bash-specific	builtin-fc:127	fc -l [first] where first is an index
+pass	bash-specific	builtin-fc:148	fc -l [first] where first is an offset from current command
+pass	bash-specific	builtin-fc:169	fc -l [first] [last] where first and last are indexes
+pass	bash-specific	builtin-fc:189	fc -l [first] [last] where first and last are offsets from current command
+pass	bash-specific	builtin-fc:209	fc -l [first] [last] where first and last are reversed indexes
+pass	bash-specific	builtin-fc:229	fc -lr [first] [last] where first and last are reversed indexes does not undo reverse
 FAIL	sh-specific	builtin-fc:249	fc ignores too many args
 pass	sh-specific	builtin-fc:262	fc -l when no history is present
 pass	sh-specific	builtin-getopts:4	getopts empty
@@ -1152,25 +1152,25 @@ pass	common	builtin-getopts:440	getopts normal mode - missing required argument 
 pass	sh-specific	builtin-getopts:448	getopts handles '--' #2579
 pass	zsh-specific	builtin-getopts:448	getopts handles '--' #2579
 pass	common	builtin-getopts:468	getopts leaves all args after '--' as operands #2579
-FAIL	bash-specific	builtin-history:6	history -a
-FAIL	bash-specific	builtin-history:38	history -w writes out the in-memory history to the history file
-FAIL	bash-specific	builtin-history:57	history -r reads from the history file, and appends it to the current history
-FAIL	bash-specific	builtin-history:75	history -n reads *new* commands from the history file, and appends them to the current history
-FAIL	bash-specific	builtin-history:97	history -c clears in-memory history
-FAIL	bash-specific	builtin-history:114	history -d to delete 1 item
-FAIL	bash-specific	builtin-history:130	history -d to delete history from end
+pass	bash-specific	builtin-history:6	history -a
+pass	bash-specific	builtin-history:38	history -w writes out the in-memory history to the history file
+pass	bash-specific	builtin-history:57	history -r reads from the history file, and appends it to the current history
+pass	bash-specific	builtin-history:75	history -n reads *new* commands from the history file, and appends them to the current history
+pass	bash-specific	builtin-history:97	history -c clears in-memory history
+pass	bash-specific	builtin-history:114	history -d to delete 1 item
+pass	bash-specific	builtin-history:130	history -d to delete history from end
 pass	bash-specific	builtin-history:184	HISTFILE is defined initially
-FAIL	bash-specific	builtin-history:197	HISTFILE must point to a file
-FAIL	bash-specific	builtin-history:215	HISTFILE set to array
-FAIL	bash-specific	builtin-history:237	HISTFILE unset
-FAIL	bash-specific	builtin-history:253	history usage
-FAIL	bash-specific	builtin-history:272	HISTSIZE shrinks the in-memory history when changed
-FAIL	bash-specific	builtin-history:289	HISTFILESIZE shrinks the history file when changed
+pass	bash-specific	builtin-history:197	HISTFILE must point to a file
+pass	bash-specific	builtin-history:215	HISTFILE set to array
+pass	bash-specific	builtin-history:237	HISTFILE unset
+pass	bash-specific	builtin-history:253	history usage
+pass	bash-specific	builtin-history:272	HISTSIZE shrinks the in-memory history when changed
+pass	bash-specific	builtin-history:289	HISTFILESIZE shrinks the history file when changed
 pass	sh-specific	builtin-history:289	HISTFILESIZE shrinks the history file when changed
 pass	zsh-specific	builtin-history:289	HISTFILESIZE shrinks the history file when changed
-FAIL	bash-specific	builtin-history:302	recording history can be toggled with set -o/+o history
+pass	bash-specific	builtin-history:302	recording history can be toggled with set -o/+o history
 pass	bash-specific	builtin-history:327	shopt histappend toggle check
-FAIL	bash-specific	builtin-history:348	shopt histappend - osh ignores shopt and appends, bash sometimes overwrites
+pass	bash-specific	builtin-history:348	shopt histappend - osh ignores shopt and appends, bash sometimes overwrites
 FAIL	sh-specific	builtin-kill:7	kill -15 kills the process with SIGTERM
 pass	zsh-specific	builtin-kill:7	kill -15 kills the process with SIGTERM
 FAIL	sh-specific	builtin-kill:24	kill -KILL kills the process with SIGKILL
@@ -1218,18 +1218,18 @@ pass	common	builtin-meta:319	command -p (find hidden tool in default path)
 pass	common	builtin-meta:325	$(command type ls)
 pass	zsh-specific	builtin-meta:343	builtin
 pass	zsh-specific	builtin-meta:356	builtin ls not found
-FAIL	bash-specific	builtin-meta:361	builtin usage
+pass	bash-specific	builtin-meta:361	builtin usage
 pass	zsh-specific	builtin-meta:361	builtin usage
 pass	zsh-specific	builtin-meta:390	builtin command echo hi
 pass	sh-specific	builtin-meta-assign:38	command export,readonly
 pass	bash-specific	builtin-meta-assign:67	command local
 pass	zsh-specific	builtin-meta-assign:88	export, builtin export
 pass	zsh-specific	builtin-meta-assign:118	\builtin declare - ble.sh relies on it
-FAIL	bash-specific	builtin-meta-assign:239	static builtin command ASSIGN, command builtin ASSIGN
-FAIL	bash-specific	builtin-meta-assign:268	dynamic builtin command ASSIGN, command builtin ASSIGN
+pass	bash-specific	builtin-meta-assign:239	static builtin command ASSIGN, command builtin ASSIGN
+pass	bash-specific	builtin-meta-assign:268	dynamic builtin command ASSIGN, command builtin ASSIGN
 pass	zsh-specific	builtin-meta-assign:322	builtin typeset, export,readonly
 pass	zsh-specific	builtin-meta-assign:357	builtin declare,local
-FAIL	bash-specific	builtin-misc:4	history builtin usage
+pass	bash-specific	builtin-misc:4	history builtin usage
 FAIL	zsh-specific	builtin-misc:4	history builtin usage
 pass	bash-specific	builtin-misc:46	Print shell strings with weird chars: set and printf %q and ${x@Q}
 pass	bash-specific	builtin-misc:93	Print shell strings with normal chars: set and printf %q and ${x@Q}
@@ -2205,10 +2205,10 @@ pass	bash-specific	interactive:208	Error message with bad oshrc file (currently 
 pass	sh-specific	interactive:225	PROMPT_COMMAND can see $?, like bash
 pass	bash-specific	interactive:254	PROMPT_COMMAND that writes to BASH_REMATCH
 pass	sh-specific	interactive:254	PROMPT_COMMAND that writes to BASH_REMATCH
-FAIL	bash-specific	interactive:327	HISTFILE is written in interactive shell
+pass	bash-specific	interactive:327	HISTFILE is written in interactive shell
 FAIL	bash-specific	interactive:348	HISTFILE default value
-FAIL	bash-specific	interactive:358	HISTFILE=my-history loads history from that file, and writes back to it
-FAIL	bash-specific	interactive:382	HISTFILE=my-history with history -a
+pass	bash-specific	interactive:358	HISTFILE=my-history loads history from that file, and writes back to it
+pass	bash-specific	interactive:382	HISTFILE=my-history with history -a
 FAIL	sh-specific	interactive-parse:7	parse if
 pass	bash-specific	introspect:28	${FUNCNAME[@]} array
 pass	zsh-specific	introspect:28	${FUNCNAME[@]} array
@@ -2275,7 +2275,7 @@ pass	common	loop:404	multi-level break with argument
 pass	common	loop:433	multi-level continue
 pass	common	loop:465	$b break, $c continue, $r return, $e exit
 pass	common	loop:518	\break \continue \return \exit
-FAIL	bash-specific	loop:564	builtin,command break,continue,return,exit
+pass	bash-specific	loop:564	builtin,command break,continue,return,exit
 pass	bash-specific	nameref:4	pass array by reference
 pass	bash-specific	nameref:14	mutate array by reference
 pass	bash-specific	nameref:27	pass assoc array by reference
@@ -2471,7 +2471,7 @@ pass	bash-specific	prompt:233	\D{} for locale specific strftime
 pass	bash-specific	prompt:245	\s for shell, \v for major.minor version, and \V for full version
 FAIL	bash-specific	prompt:265	\j for number of jobs
 pass	bash-specific	prompt:285	\l for TTY device basename
-FAIL	bash-specific	prompt:301	\! for history number
+pass	bash-specific	prompt:301	\! for history number
 FAIL	bash-specific	prompt:315	\# for command number
 pass	bash-specific	prompt:325	@P with array
 pass	bash-specific	prompt:341	default PS1
@@ -3163,7 +3163,7 @@ pass	common	var-sub:14	Braced block inside ${}
 pass	common	var-sub:19	Nested ${}
 pass	bash-specific	var-sub:24	Filename redirect with "$@"
 pass	sh-specific	var-sub:24	Filename redirect with "$@"
-FAIL	bash-specific	var-sub:37	Descriptor redirect to bad "$@"
+pass	bash-specific	var-sub:37	Descriptor redirect to bad "$@"
 pass	sh-specific	var-sub:37	Descriptor redirect to bad "$@"
 pass	sh-specific	var-sub:47	Here doc with bad "$@" delimiter
 pass	common	var-sub-quote:17	"${empty:-}"

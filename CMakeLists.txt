@@ -418,6 +418,10 @@ add_library(lesh_runtime STATIC
 	src/runtime/builtin_print.cpp
 	src/runtime/builtin_printf.cpp
 	src/runtime/builtin_shopt.cpp
+	src/runtime/builtin_complete.cpp
+	src/runtime/builtin_bash_bind.cpp
+	src/runtime/builtin_history.cpp
+	src/runtime/bash_tables.h
 	src/runtime/nameref.cpp
 	src/runtime/builtin_sound.cpp
 	src/runtime/builtin_functions.cpp

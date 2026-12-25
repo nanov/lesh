@@ -172,6 +172,7 @@ struct typeset_opts {
 	bool untie = false;        // +T
 	bool reference = false;    // -n: bash's nameref (#469)
 	bool unreference = false;  // +n
+	bool inherit = false;      // -I: bash's, a local that begins as the caller's
 	// -E, -F and -i: the numeric form attr_integer is given, with -E's or
 	// -F's precision. `numeric` says one of them was written.
 	bool numeric = false;
@@ -368,6 +369,11 @@ char** parse_options(const shell_state& state, std::string_view who, char** argv
 					}
 					[[fallthrough]];
 				case 'f':
+				case 'I':
+					if (*letter == 'I' && state.current_emulation().shell == emulation::bash) {
+						o.inherit = minus;
+						break;
+					}
 					complain(state, who, "%c%c: option not supported", minus ? '-' : '+',
 					         *letter);
 					status = 2;
@@ -1025,6 +1031,8 @@ int declare_tie(shell_state& state, std::string_view who, char** argv, char** fi
 	                 state.lookup(name, now);
 	if (set)
 		outer.assign(now);
+	const bool exported =
+		state.current_emulation().shell == emulation::bash && state.is_exported(name);
 	if (state.is_array(name) || !state.make_local(name))
 		return false;
 	if (set)
@@ -1033,6 +1041,8 @@ int declare_tie(shell_state& state, std::string_view who, char** argv, char** fi
 		state.mark_exported(name);
 	else if (!set)
 		(void)state.unset(name);
+	if (exported)
+		state.mark_exported(name);
 	return true;
 }
 
@@ -1690,9 +1700,17 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 
 		bool created = false;
 		if (make_local) {
-			if (bare_differs && !has_value && bare_local(state, name)) [[unlikely]]
+			if (bare_differs && !has_value && !o.inherit &&
+			    (state.opts().shopts & shopt::kInheritLocal) == 0 && bare_local(state, name)) [[unlikely]]
 				continue;
+			const bool inherits =
+				(o.inherit || (state.opts().shopts & shopt::kInheritLocal) != 0) && in_bash &&
+				state.binding_level(name) != state.scope_level();
 			created = state.make_local(name, (o.show & shell_state::hidden) != 0);
+			if (inherits && state.inherit_hidden(name)) [[unlikely]]
+				created = false;
+			else if (created && in_bash && state.hid_exported(name)) [[unlikely]]
+				state.mark_exported(name);  // bash's local of an exported name is too
 		} else if (state.attributes(name) == 0 && !state.is_array(name)) {
 			std::string_view ignored;
 			if (!state.lookup(name, ignored) && !state.is_readonly(name)) {

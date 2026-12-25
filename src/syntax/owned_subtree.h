@@ -76,6 +76,9 @@ public:
 	// interned file names); 0 for nowhere.
 	[[nodiscard]] uint32_t file() const noexcept { return _tree.file(); }
 	void set_file(uint32_t file) noexcept { _tree.set_file(file); }
+	// How many lines above the body a function's name was, for `declare -F`.
+	[[nodiscard]] uint32_t name_above() const noexcept { return _name_above; }
+	void set_name_above(uint32_t lines) noexcept { _name_above = lines; }
 
 	void retain() noexcept { ++_refs; }
 	// Deletes this object when the last reference goes.
@@ -96,6 +99,7 @@ private:
 	syntax::tree _tree;
 	node_index _root = no_node;
 	uint32_t _refs = 1;
+	uint32_t _name_above = 0;
 
 	static inline std::atomic<size_t> _live{0};
 };

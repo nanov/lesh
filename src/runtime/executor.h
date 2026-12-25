@@ -734,7 +734,7 @@ private:
 	// PROMPT_SUBST and %j (#370), for `runtime/prompt_escapes.cpp`.
 	bool substitute_prompt(std::string_view text, lesh::tl::string& out) override;
 	bool expand_subscript(std::string_view text, lesh::tl::string& out) override;
-	bool run_in_builtin(std::string_view code) override;
+	bool run_in_builtin(std::string_view code, int* status) override;
 	shell_state::list_text assign_list_text(std::string_view name, std::string_view text,
 	                                        bool append) override;
 	void list_jobs(tl::vector<shell_state::job_row>& out) const override;
@@ -869,7 +869,9 @@ private:
 	// reported why not); variable_fd_opened stores it; close_variable_fd is
 	// `{name}>&-`. The descriptor outlives the command, as in both shells.
 	[[gnu::noinline]] int variable_fd(const syntax::tree& t, const syntax::node& r);
-	bool variable_fd_opened(const syntax::tree& t, const syntax::node& r, int fd);
+	// `restore`: the command's saves, null for `exec`'s.
+	bool variable_fd_opened(const syntax::tree& t, const syntax::node& r, int fd,
+	                        tl::arena_array<saved_fd>* restore);
 	[[gnu::noinline]] bool close_variable_fd(const syntax::tree& t, const syntax::node& r,
 	                                          tl::arena_array<saved_fd>* restore, redirect_walk& walk);
 
@@ -2248,6 +2250,10 @@ private:
 	};
 	bool _disowns_job = false;  // `a | b &|`, while it starts
 	bool _holds_rest = false;  // this process is a job's rest: see hold_rest
+	// The source depth whose text does not stop an abort: a completion function's
+	// error ends the line `compgen` is on, where an `eval`'s ends the `eval`.
+	int _abort_passes = -1;
+	tl::vector<uint32_t> _outer_quiet;  // hide_call_traps's, of _debug_quiet
 };
 
 } // namespace lesh::runtime

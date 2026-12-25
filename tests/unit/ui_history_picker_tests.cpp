@@ -306,6 +306,29 @@ TEST_F(UiHistoryPickerStore, GlobalRanksOwnFirstSessionIsOwnOnlyDirectoryIsThePw
 	EXPECT_EQ(ask(picker, "", 3).filter, history_picker::global) << "the fourth filter is the first";
 }
 
+// The index takes its room once, from what the store says it holds (#334). Too
+// little would grow it by doubling again, which nothing on the screen shows.
+TEST_F(UiHistoryPickerStore, TheStoreSaysHowMuchAnIndexOfItHolds) {
+	store history;
+	history.set_automatic_vacuum(false);
+	(void)history.open(_temp.dir());
+	EXPECT_EQ(history.about_how_much().entries, 0u) << "no file yet";
+	std::size_t bytes = 0;
+	for (int i = 0; i < 300; ++i) {
+		const std::string line = "echo a line of its own, number " + std::to_string(i);
+		bytes += line.size() + 1;
+		run(history, line, "/src");
+	}
+	(void)history.vacuum_now();
+	const lesh::ui::history_source::extent about = history.about_how_much();
+	EXPECT_EQ(about.entries, 300u);
+	EXPECT_GE(about.bytes, bytes);
+	history_picker picker;
+	picker.open(history, {});
+	EXPECT_EQ(picker.entries(), 300u);
+	EXPECT_EQ(ask(picker, "number").total, 300u);
+}
+
 TEST_F(UiHistoryPickerStore, EveryEntryCarriesItsTimeStatusAndDurationWhenAsked) {
 	// ADR-0023 step 5 (B8): the index keeps when, exit status and duration per
 	// entry, and a question that asks for them gets them for its window. One

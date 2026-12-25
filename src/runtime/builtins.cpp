@@ -203,13 +203,29 @@ constexpr auto kPwd = args::spec<directory_opts>(
 	args::option{'P', args::field<&directory_opts::mode>, cd_mode::physical}
 		.help("report the physical working directory"));
 
-// POSIX `pwd`. -L reports the LOGICAL working directory - $PWD, but only while it
-// still names the directory the shell is in - and -P reports the physical one.
+namespace {
+// `pwd -P`. zsh still says the name it went to when the directory is gone. bash
+// forgets that name here when nothing has it any more: a renamed directory.
+tl::string physical_for_pwd(shell_state& state) {
+	tl::string here = shell_state::physical_working_directory();
+	if (here.empty()) {
+		if (state.like_zsh())
+			here.assign(state.working_directory());
+	} else if (state.current_emulation().shell == emulation::bash &&
+	           ::access(tl::nul_terminated{state.working_directory()}.c_str(), F_OK) != 0) {
+		state.set_working_directory(here.view());
+	}
+	return here;
+}
+} // namespace
+
+// POSIX `pwd`. -L reports the LOGICAL working directory, the name `cd` moved to,
+// and -P reports the physical one.
 //
 // Both halves were missing. The options were not read at all, so `pwd -P` printed
-// the logical answer; and the stored value was never verified, so after `readonly
-// PWD; cd sub` - a cd that moved the shell and could not record it - `pwd` kept
-// printing the directory the shell had left (#51).
+// the logical answer; and it printed $PWD, so after `readonly PWD; cd sub` - a cd
+// that moved the shell and could not record it - `pwd` kept printing the directory
+// the shell had left (#51).
 builtin_result builtin_pwd(shell_state& state, char** argv) {
 	const auto parsed = args::parse(kPwd, argv);
 	if (parsed.err)
@@ -225,7 +241,7 @@ builtin_result builtin_pwd(shell_state& state, char** argv) {
 
 	const tl::string here = mode == cd_mode::logical
 		? state.logical_working_directory()
-		: shell_state::physical_working_directory();
+		: physical_for_pwd(state);
 	if (here.empty()) {
 		// getcwd could not answer: the directory has been removed under the shell.
 		// dash reports and fails here too, and printing nothing at status zero would
@@ -613,12 +629,21 @@ builtin_result cd_to(shell_state& state, char** argv, bool stack_move) {
 	// onto the LOGICAL PWD rather than onto the real path, which is what makes `cd
 	// link` then `cd ..` return where the user came from.
 	//
-	// It is shell_state's answer rather than a reading of $PWD, and #51 is why: a
-	// $PWD that no longer names the current directory - what `readonly PWD; cd sub`
-	// leaves behind, and what a lie in the environment used to leave at startup -
-	// would make every relative operand resolve against a directory the shell is not
-	// in. `pwd` falls back by the same rule, so the two cannot disagree.
+	// It is the name shell_state remembers rather than a reading of $PWD, and #51 is
+	// why: a $PWD that does not name the current directory - what `readonly PWD; cd
+	// sub` leaves behind - would make every relative operand resolve against a
+	// directory the shell is not in.
+	const emulation shell = state.current_emulation().shell;
 	const tl::string previous_pwd = state.logical_working_directory();
+	// bash alone makes OLDPWD of whatever $PWD holds.
+	tl::string old_pwd;
+	if (shell == emulation::bash) {
+		std::string_view pwd;
+		(void)state.lookup("PWD", pwd);
+		old_pwd.assign(pwd);
+	} else {
+		old_pwd = previous_pwd;
+	}
 	if (previous_pwd.empty() && (curpath.empty() || curpath[0] != '/')) {
 		// No directory to extend a relative operand onto: getcwd failed (the
 		// directory was removed) and PWD offers no absolute name. Joining onto ""
@@ -627,8 +652,10 @@ builtin_result cd_to(shell_state& state, char** argv, bool stack_move) {
 		return failed(operand, errno ? errno : ENOENT);
 	}
 	size_t trusted = 0;
+	tl::string given;  // a relative path, before it is joined
 	if (curpath.empty() || curpath[0] != '/') {
 		trusted = previous_pwd.size();
+		given = curpath;
 		tl::string joined = previous_pwd;
 		joined += '/';
 		joined += curpath;
@@ -650,6 +677,18 @@ builtin_result cd_to(shell_state& state, char** argv, bool stack_move) {
 
 	tl::string next_pwd;
 	bool pwd_unknown = false;
+	// A directory renamed while the shell stands in it: the joined path leads
+	// nowhere, and zsh and bash then take the operand as the kernel does. dash's
+	// `cd` fails, but its -P never joins.
+	const bool dash = shell == emulation::sh;
+	const auto move_as_given = [&] {
+		if (given.empty() || dash || ::chdir(given.c_str()) != 0)
+			return false;
+		next_pwd = shell_state::physical_working_directory();
+		if (next_pwd.empty())
+			next_pwd = shell == emulation::bash ? curpath : previous_pwd;
+		return true;
+	};
 	if (mode == cd_mode::physical) {
 		// -P: the kernel does the resolving, and PWD is read BACK from it. That is
 		// the whole difference - by the time getcwd answers, every symlink in curpath
@@ -660,28 +699,36 @@ builtin_result cd_to(shell_state& state, char** argv, bool stack_move) {
 		// same call behind an error_code and a libc++ import (#357).
 		if (state.note_cwd_change())
 			return {0};
-		if (::chdir(curpath.c_str()) != 0)
-			return failed(operand, errno);
-		next_pwd = shell_state::physical_working_directory();
+		if (::chdir(dash && !given.empty() ? given.c_str() : curpath.c_str()) != 0) {
+			if (const int error = errno; !move_as_given())
+				return failed(operand, error);
+		} else {
+			next_pwd = shell_state::physical_working_directory();
+		}
 		if (next_pwd.empty()) {
 			// The directory DID change and only its name is unknown, so this is not a
 			// failed cd: PWD gets the best answer available and the status is decided at
 			// the end, where -e is honoured.
-			next_pwd = curpath;
+			next_pwd = dash && !given.empty() ? previous_pwd : curpath;
 			pwd_unknown = true;
 		}
 	} else {
 		tl::string offender;
-		if (!canonicalize_logical(curpath, next_pwd, offender, trusted))
-			return failed(zsh_words ? std::string_view{operand} : std::string_view{offender}, errno);
+		const bool walks = canonicalize_logical(curpath, next_pwd, offender, trusted);
+		const int why = errno;
 		// The CANONICAL path is what gets chdir'd, not the operand: under -L the two
 		// name different directories whenever a symlink and a `..` meet, and PWD has
 		// to describe the one the shell actually moved to.
 		if (state.note_cwd_change())
 			return {0};
-		if (::chdir(next_pwd.c_str()) != 0)
-			return failed(operand, errno);
+		if (!walks || ::chdir(next_pwd.c_str()) != 0) {
+			const int error = walks ? errno : why;
+			if (!move_as_given())
+				return failed(walks || zsh_words ? std::string_view{operand}
+				                                 : std::string_view{offender}, error);
+		}
 	}
+	state.set_working_directory(next_pwd);
 
 	// POSIX: `cd -`, and a cd resolved through a NON-EMPTY CDPATH entry, write the
 	// new working directory to standard output. `pwd` is not enough for a script to
@@ -699,7 +746,7 @@ builtin_result cd_to(shell_state& state, char** argv, bool stack_move) {
 	// is what dash does too - the chdir is not undone, but the shell says that the
 	// variable no longer describes where it is.
 	int status = 0;
-	if (!previous_pwd.empty() && !state.set_exported("OLDPWD", previous_pwd)) {
+	if ((!old_pwd.empty() || shell == emulation::bash) && !state.set_exported("OLDPWD", old_pwd)) {
 		shell_state::report_readonly("cd", "OLDPWD");
 		status = 2;
 	}
@@ -1344,9 +1391,191 @@ void print_stack(shell_state& state, bool full) {
 	out.put('\n');
 }
 
+// --- bash's, which print the stack after every move -----------------------------
+
+constexpr char kDirsUsage[] = "dirs: usage: dirs [-clpv] [+N] [-N]\n";
+constexpr char kPushdUsage[] = "pushd: usage: pushd [-n] [+N | -N | dir]\n";
+constexpr char kPopdUsage[] = "popd: usage: popd [-n] [+N | -N]\n";
+
+builtin_result refuse_stack_word(const char* who, const char* word, const char* why,
+                                 const char* usage) {
+	report("%s: %s: %s", who, word, why);
+	std::fputs(usage, stderr);
+	return {2};
+}
+
+// `+N` counts from the top and `-N` from the bottom, of `count` entries. False
+// when it is no number; `at` is `count` when there is no such entry.
+bool read_stack_index(std::string_view word, size_t count, size_t& at) {
+	const lesh::digit_run digits = lesh::scan_digits(word.substr(1), 10, INT32_MAX);
+	if (word.size() < 2 || digits.consumed != word.size() - 1)
+		return false;
+	const auto n = static_cast<size_t>(digits.value);
+	at = n >= count ? count : word[0] == '+' ? n : count - 1 - n;
+	return true;
+}
+
+builtin_result no_stack_entry(const shell_state& state, const char* who, const char* word) {
+	if (state.directory_stack().empty())
+		report("%s: directory stack empty", who);
+	else
+		report("%s: %s: directory stack index out of range", who, word);
+	return {1};
+}
+
+builtin_result moved_in_bash(shell_state& state) {
+	print_stack(state, false);
+	return {0};
+}
+
+builtin_result bash_dirs(shell_state& state, char** argv) {
+	bool full = false, lines = false, numbered = false;
+	const size_t count = state.directory_stack().size() + 1;
+	size_t only = count;
+	const char* asked = nullptr;
+	for (size_t i = 1; argv[i] != nullptr; ++i) {
+		const std::string_view word{argv[i]};
+		if (word == "--")
+			break;
+		if (word == "-c") {
+			state.directory_stack().clear();
+			return {0};
+		}
+		if (word == "-l")
+			full = true;
+		else if (word == "-p")
+			lines = true;
+		else if (word == "-v")
+			lines = numbered = true;
+		else if (word[0] != '+' && word[0] != '-')
+			return refuse_stack_word("dirs", argv[i], "invalid option", kDirsUsage);
+		else if (!read_stack_index(word, count, only))
+			return refuse_stack_word("dirs", argv[i], "invalid number", kDirsUsage);
+		else
+			asked = argv[i];
+	}
+	if (asked != nullptr && only == count)
+		return no_stack_entry(state, "dirs", asked + 1);
+	if (asked == nullptr && !lines) {
+		print_stack(state, full);
+		return {0};
+	}
+	output_sink out{state.captured_output()};
+	for (size_t n = asked != nullptr ? only : 0; n < count; ++n) {
+		if (numbered) {
+			const tl::decimal digits{n};
+			if (digits.view().size() < 2)
+				out.put(' ');
+			out.put(digits.view());
+			out.put("  ");
+		}
+		put_directory(out, n == 0 ? std::string_view{state.logical_working_directory()}
+		                          : state.directory_stack()[n - 1].view(), state, full);
+		out.put('\n');
+		if (asked != nullptr)
+			break;
+	}
+	return {0};
+}
+
+builtin_result bash_pushd(shell_state& state, char** argv) {
+	bool stay = false;
+	size_t i = 1;
+	const size_t count = state.directory_stack().size() + 1;
+	size_t at = count;
+	bool rotates = false;
+	for (; argv[i] != nullptr; ++i) {
+		const std::string_view word{argv[i]};
+		if (word == "-n") {
+			stay = true;
+			continue;
+		}
+		if (word == "--") {
+			++i;
+		} else if (word.size() > 1 && (word[0] == '+' || word[0] == '-')) {
+			if (!read_stack_index(word, count, at))
+				return refuse_stack_word("pushd", argv[i], "invalid number", kPushdUsage);
+			rotates = true;
+		}
+		break;
+	}
+	auto& stack = state.directory_stack();
+	const tl::string here = state.logical_working_directory();
+	if (argv[i] != nullptr && argv[i + 1] != nullptr) {
+		report("pushd: too many arguments");
+		return {1};
+	}
+	if (rotates && at == count)
+		return no_stack_entry(state, "pushd", argv[i]);
+	if (argv[i] == nullptr && stack.empty()) {
+		report("pushd: no other directory");
+		return {1};
+	}
+	if (rotates || argv[i] == nullptr) {
+		tl::vector<tl::string> whole;
+		whole.reserve(count);
+		whole.push_back(here);
+		for (const tl::string& dir : stack)
+			whole.push_back(dir);
+		if (rotates)
+			std::rotate(whole.begin(), whole.begin() + static_cast<ptrdiff_t>(at), whole.end());
+		else
+			std::swap(whole[0], whole[1]);
+		if (!stay)
+			if (const builtin_result moved = change_directory(state, whole[0]); moved.status != 0)
+				return moved;
+		for (size_t k = 1; k < whole.size(); ++k)
+			stack[k - 1] = std::move(whole[k]);
+		return moved_in_bash(state);
+	}
+	const tl::string target{argv[i]};
+	if (stay) {
+		stack.insert(stack.begin(), target);
+		return moved_in_bash(state);
+	}
+	if (const builtin_result moved = change_directory(state, target); moved.status != 0)
+		return moved;
+	stack.insert(stack.begin(), here);
+	return moved_in_bash(state);
+}
+
+builtin_result bash_popd(shell_state& state, char** argv) {
+	bool stay = false;
+	const size_t count = state.directory_stack().size() + 1;
+	size_t at = 0;
+	const char* asked = nullptr;
+	for (size_t i = 1; argv[i] != nullptr; ++i) {
+		const std::string_view word{argv[i]};
+		if (word == "--")
+			break;
+		if (word == "-n")
+			stay = true;
+		else if (word[0] != '+' && word[0] != '-')
+			return refuse_stack_word("popd", argv[i], "invalid argument", kPopdUsage);
+		else if (!read_stack_index(word, count, at))
+			return refuse_stack_word("popd", argv[i], "invalid number", kPopdUsage);
+		else
+			asked = argv[i];
+	}
+	auto& stack = state.directory_stack();
+	if (stack.empty() || at == count)
+		return no_stack_entry(state, "popd", asked);
+	if (at == 0) {
+		if (!stay)
+			if (const builtin_result moved = change_directory(state, tl::string{stack.front()});
+			    moved.status != 0)
+				return moved;
+		at = 1;
+	}
+	stack.erase(stack.begin() + static_cast<ptrdiff_t>(at - 1));
+	return moved_in_bash(state);
+}
+
 } // namespace
 
 builtin_result builtin_dirs(shell_state& state, char** argv) {
+	if (state.current_emulation().shell == emulation::bash)
+		return bash_dirs(state, argv);
 	bool full = false, lines = false, numbered = false;
 	size_t i = 1;
 	for (; argv[i] != nullptr && argv[i][0] == '-' && argv[i][1] != '\0'; ++i) {
@@ -1399,6 +1628,8 @@ builtin_result builtin_dirs(shell_state& state, char** argv) {
 }
 
 builtin_result builtin_pushd(shell_state& state, char** argv) {
+	if (state.current_emulation().shell == emulation::bash)
+		return bash_pushd(state, argv);
 	size_t i = 1;
 	if (argv[i] != nullptr && std::strcmp(argv[i], "--") == 0)
 		++i;
@@ -1470,6 +1701,8 @@ builtin_result builtin_pushd(shell_state& state, char** argv) {
 }
 
 builtin_result builtin_popd(shell_state& state, char** argv) {
+	if (state.current_emulation().shell == emulation::bash)
+		return bash_popd(state, argv);
 	size_t i = 1;
 	if (argv[i] != nullptr && std::strcmp(argv[i], "--") == 0)
 		++i;
@@ -1978,9 +2211,18 @@ static builtin_result unset_by_pattern(shell_state& state, char** operands, bool
 	return {status};
 }
 
-static builtin_result builtin_builtin(shell_state&, char** argv) {
+static builtin_result builtin_builtin(shell_state& state, char** argv) {
 	if (argv[1] == nullptr)
 		return {0};
+	if (state.current_emulation().shell == emulation::bash) {
+		if (argv[1][0] != '-' || argv[1][1] == '\0') {
+			report("builtin: %s: not a shell builtin", argv[1]);
+			return {1};
+		}
+		report("builtin: -%c: invalid option", argv[1][1]);
+		std::fputs("builtin: usage: builtin [shell-builtin [arg ...]]\n", stderr);
+		return {2};
+	}
 	report("builtin: no such builtin: %s", argv[1]);
 	return {1};
 }
@@ -5391,6 +5633,8 @@ void print_binding(const binding_console& console, std::string_view keys,
 }
 
 builtin_result builtin_bind(shell_state& state, char** argv) {
+	if (state.current_emulation().shell == emulation::bash && !is_lesh_bind(argv))
+		return run_bash_bind(state, argv);
 	binding_console* console = state.console();
 
 	// Options first, POSIX-style, and `--` ends them. Read before the console is
@@ -6409,6 +6653,8 @@ constexpr entry kBuiltins[] = {
 	{"float", builtin_typeset}, {"let", builtin_let},
 	{"shopt", builtin_shopt},
 	{"caller", builtin_caller}, {"enable", builtin_enable}, {"suspend", builtin_suspend},
+	{"complete", builtin_complete}, {"compgen", builtin_compgen}, {"compopt", builtin_compopt},
+	{"history", builtin_history},
 	{"setopt", builtin_setopt}, {"unsetopt", builtin_unsetopt},
 	{"whence", builtin_whence}, {"which", builtin_whence},
 	{"where", builtin_whence},
@@ -6699,6 +6945,11 @@ static_assert(find_core("unfunction") == kFirstOfSome && find_core("enable") == 
 	return core;
 }
 
+// Bash's own table: without the rows only zsh's grammar has.
+[[nodiscard]] bool bash_has(const builtin_descriptor* d) noexcept {
+	return d != nullptr && (d < kFirstOfSome || d >= kEnable);
+}
+
 // bash's `enable` (#469). The names are listed in its order, the byte order,
 // a disabled one with -n. A builtin loaded from a file is not something lesh
 // has, so -f and -d are refused as a bash built without them refuses them.
@@ -6728,14 +6979,10 @@ builtin_result builtin_enable(shell_state& state, char** argv) {
 	const auto row_of = [](const builtin_descriptor& d) {
 		return static_cast<size_t>(&d - kBuiltinTable.data());
 	};
-	// Bash's own table: without the rows only zsh's grammar has.
-	const auto has = [](const builtin_descriptor* d) {
-		return d != nullptr && (d < kFirstOfSome || d >= kEnable);
-	};
 	if (*at == nullptr || print) {
 		tl::vector<const builtin_descriptor*> rows;
 		for (const auto& d : kBuiltinTable)
-			if (has(&d) && (!special || d.kind == builtin_kind::special) &&
+			if (bash_has(&d) && (!special || d.kind == builtin_kind::special) &&
 			    (all || state.builtin_disabled(row_of(d)) == off))
 				rows.push_back(&d);
 		std::sort(rows.begin(), rows.end(), [](const auto* a, const auto* b) { return a->name < b->name; });
@@ -6750,7 +6997,7 @@ builtin_result builtin_enable(shell_state& state, char** argv) {
 	int status = 0;
 	for (; *at != nullptr; ++at) {
 		const builtin_descriptor* const d = find_core(*at);
-		if (!has(d)) {
+		if (!bash_has(d)) {
 			report("enable: %s: not a shell builtin", *at);
 			status = 1;
 			continue;
@@ -7587,6 +7834,19 @@ bool run_builtin(shell_state& state, const builtin_lookup& found, char** argv,
 		return true;
 	}
 	return false;
+}
+
+bool names_a_variable(std::string_view text) noexcept { return is_name(text); }
+
+void list_bash_builtins(const shell_state& state, builtin_choice which,
+                        tl::vector<std::string_view>& into) {
+	for (const auto& d : kBuiltinTable)
+		if (bash_has(&d) &&
+		    (which == builtin_choice::all ||
+		     state.builtin_disabled(static_cast<size_t>(&d - kBuiltinTable.data())) ==
+		         (which == builtin_choice::disabled)))
+			into.push_back(d.name);
+	std::sort(into.begin(), into.end());
 }
 
 } // namespace lesh::runtime

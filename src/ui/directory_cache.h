@@ -158,8 +158,9 @@ private:
 	friend class directory_cache;
 
 	// Reads `path` (empty is the working directory). False when it cannot be
-	// opened. Keeps its capacity across reads.
-	bool read(std::string_view path);
+	// opened. Keeps its capacity across reads. `with_kinds` when every kind will be
+	// asked for: macOS says them with the names, in one read (#334).
+	bool read(std::string_view path, bool with_kinds = false);
 	void clear() noexcept;
 	void release() noexcept;
 	void sort();
@@ -261,8 +262,8 @@ public:
 
 	// `directory`'s listing (empty is the working directory), null when it cannot
 	// be read, or not yet (`slow_paths::pending`). Valid until the next call into
-	// the cache.
-	[[nodiscard]] const directory_listing* listing(std::string_view directory);
+	// the cache. `with_kinds` as for a listing's `read`, should there be one.
+	[[nodiscard]] const directory_listing* listing(std::string_view directory, bool with_kinds = false);
 	// Whether `listing(directory)` answers without a directory read, right now
 	// (#457).
 	[[nodiscard]] bool listing_held(std::string_view directory);
@@ -306,12 +307,12 @@ private:
 	// Brings the element up to date; whether its listing is one that is kept.
 	bool keep(path_element& one);
 	[[nodiscard]] bool open_watch(file_watch& watch);
-	[[nodiscard]] bool load(directory_listing& listing, std::string_view directory);
+	[[nodiscard]] bool load(directory_listing& listing, std::string_view directory, bool with_kinds = false);
 	[[nodiscard]] bool fits(std::size_t more) const noexcept;
 	void drain_listings() noexcept;
 	void check_working_directory() noexcept;
 	void drop_listings() noexcept;
-	[[nodiscard]] const directory_listing* read_uncached(std::string_view directory);
+	[[nodiscard]] const directory_listing* read_uncached(std::string_view directory, bool with_kinds = false);
 	// The listing of one that `slow_paths` says may not answer.
 	[[nodiscard]] const directory_listing* read_slow(std::string_view directory, bool named);
 

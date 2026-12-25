@@ -214,7 +214,7 @@ TEST(UiPromptZsh, PromptBangIsTheHistoryNumber) {
 
 TEST(UiPromptZsh, TheShellsFactsReachTheRenderer) {
 	lesh::runtime::shell_state state;
-	ASSERT_TRUE(state.set("PWD", "/tmp/x"));
+	state.set_working_directory("/tmp/x");
 	ASSERT_TRUE(state.set("HOME", "/tmp"));
 	ASSERT_TRUE(state.set("USERNAME", "who"));
 	ASSERT_TRUE(state.set("SHLVL", "4"));

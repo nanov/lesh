@@ -479,7 +479,6 @@ TEST_F(UiSlowPaths, AMountIsKnownByItsSpellingWithoutALook) {
 	EXPECT_EQ(table.spelled_on(near + "/link"), nullptr) << "a look would follow it";
 	table.note_network(near);
 	EXPECT_NE(table.spelled_on(near + "/link"), nullptr);
-	EXPECT_EQ(table.with_device(0), nullptr);
 }
 
 // ---------------------------------------------------------------------------

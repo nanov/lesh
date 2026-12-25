@@ -770,8 +770,6 @@ private:
 	// so the loop, and the registry with it, has to go first.
 	ui::prompt::engine _prompt_engine;
 	prompt_facts _prompt_facts;
-	dev_t _pwd_device = 0;
-	bool _pwd_on_network = false;
 	// AND THE LOOP LAST OF THE BIG THREE (#201). The actor used to be declared on
 	// the line above this one, because `~event_loop` recycled the pooled messages
 	// back into the channel the actor owned; there is no channel and no actor, and
@@ -1325,19 +1323,9 @@ void session::fill_prompt_facts() {
 	// (§6.10: "shell facts reach modules through the provider seam"); it is handed
 	// a snapshot that has already been taken.
 	//
-	// NOT ASKED TWICE OF A SERVER (#477): the answer is two `stat`s, and one that is
-	// gone would hold every prompt of a shell that stands there.
-	std::string_view pwd;
-	if (!_pwd_on_network || !_state.lookup(std::string_view{"PWD"}, pwd)
-	    || pwd != std::string_view{_prompt_facts.pwd}) {
-		dev_t device = 0;
-		_prompt_facts.pwd = _state.logical_working_directory(&device).view();
-		if (device != _pwd_device) {
-			_pwd_device = device;
-			const local_paths::mount* const on = _slow.table().with_device(device);
-			_pwd_on_network = on != nullptr && on->network;
-		}
-	}
+	// THE NAME THE SHELL REMEMBERS (#334), which asks no disk: a server that is gone
+	// would hold every prompt of a shell that stands there (#477).
+	_prompt_facts.pwd = _state.logical_working_directory().view();
 
 	std::string_view home;
 	_prompt_facts.home.assign(_state.lookup(std::string_view{"HOME"}, home)
@@ -1880,7 +1868,7 @@ std::int32_t session::execute(std::string_view line) {
 		// typed, and a history that silently resolved it would be recording
 		// somewhere they have never been.
 		bool recorded = false;
-		if (_providers.recorder != nullptr) {
+		if (_providers.recorder != nullptr && !runtime::bash_history_refuses(_state, line)) {
 			std::string_view pwd;
 			if (!_state.lookup(std::string_view{"PWD"}, pwd))
 				pwd = {};
@@ -2010,6 +1998,12 @@ std::int32_t session::run_function(std::string_view name) {
 		if (!stays_for_jobs())
 			_loop.request_stop();
 		status = 0;
+	} else if (runtime::run_bash_key_command(_state, name, [](void* self, std::string_view text) {
+		           auto& executor = *static_cast<runtime::tree_walking_executor*>(self);
+		           executor.begin_line();
+		           return executor.run_input(text);
+	           }, &_executor)) {
+		status = _state.last_status();
 	} else if (!_state.has_function(name) && name != kDirectoryPickerCommand) {
 		// ONLY A FUNCTION, and checked HERE rather than at `bind -x` time: bash
 		// and zsh both take a name nothing defines yet - an rc file binds before

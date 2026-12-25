@@ -1193,7 +1193,7 @@ bool expander::lookup_parameter(std::string_view name, std::string_view& out,
 	// as `lookup` was; an Array's elements are read again by the caller's slow
 	// path, so a scalar carries nothing of them.
 	parameter_value v;
-	if (!_params.lookup_value(name, v))
+	if (!_params.peek_value(name, v))
 		return false;
 	is_array = v.is_array;
 	out = v.scalar;
@@ -1261,6 +1261,7 @@ struct expander::flag_spec {
 	bool eval = false;             // e
 	pad left;   // l:expr::fill::first:
 	pad right;  // r:expr::fill::first:
+	bool operator_only = false;  // no flag written: `${a[@]#x}` on an Array
 };
 
 bool expander::emit_elements(array_view elements, uint32_t first, uint32_t last, bool as_fields,
@@ -2367,7 +2368,7 @@ expansion_status expander::select_hash(std::string_view name, std::string_view s
 
 array_view expander::keys_of(std::string_view name, const parameter_value& v) const noexcept {
 	array_view keys;
-	if (!_params.lookup_keys(name, keys) || keys.count != v.elements.count)
+	if (!_params.lookup_keys(name, v.elements, keys) || keys.count != v.elements.count)
 		return {};
 	return keys;
 }
@@ -2673,6 +2674,7 @@ expander::array_step expander::expand_array_parameter(
 		// flags.
 		bool nothing = false;
 		flag_spec flags{};
+		flags.operator_only = true;
 		if (ctx.double_quoted && !sel.as_fields && _options.on(zsh_opt::opt::basharrays)) {
 			// bash's "${a[*]#x}": the operator on each, joined after.
 			const std::string_view sep = _params.ifs();
@@ -6221,6 +6223,22 @@ operated:
 	bool split_done = operand_split;
 	const bool shell_split = !f.has_split && split_switch != 0 && !ctx.double_quoted &&
 	                         (split_switch == 1 || _options.on(zsh_opt::opt::shwordsplit));
+	if (shell_split && f.operator_only && split_switch != 1 && !_keep_elements) {
+		// Laid out as `${a[@]}` is: an IFS that is no white space keeps an
+		// empty element, and the empty field in `a::b`.
+		const bool glob = glob_switch == 1 ||
+		                  (glob_switch != 0 && _options.on(zsh_opt::opt::globsubst));
+		for (size_t i = 0; i < words.size(); ++i) {
+			if (i > 0)
+				next_split_element(out);
+			if (glob && has_pattern_characters(words[i], glob_characters()))
+				_field_globbable = true;
+			append_split(words[i], out);
+		}
+		end_split();
+		no_content = words.size() == 0;
+		return true;
+	}
 	if (f.has_split || shell_split) {
 		word_list split{_pool, 16};
 		for (const std::string_view w : words) {
@@ -8915,7 +8933,7 @@ bool expander::expand_bare_variable(std::string_view text, bool one_value,
 		return false;
 	// The same lookup the general path makes for a name (lookup_parameter).
 	parameter_value v;
-	const bool found = _params.lookup_value(name, v);
+	const bool found = _params.peek_value(name, v);
 	if (v.is_array || (!found && _unset_is_error))
 		return false;
 	// Unquoted in a field list, the value is split under shwordsplit and globbed

@@ -122,12 +122,15 @@ public:
 	// DEBUG, ERR and RETURN that have an action. 0 in every other preset and
 	// in a script that sets none, so a call pays one test on its way in and
 	// one, for a RETURN the body set, on its way out.
-	static constexpr uint8_t kCallDebug = 1, kCallErr = 2, kCallReturn = 4;
+	// kCallArguments is no trap: `shopt -s extdebug` has a call write its
+	// arguments down for $BASH_ARGV.
+	static constexpr uint8_t kCallDebug = 1, kCallErr = 2, kCallReturn = 4, kCallArguments = 8;
 	[[nodiscard]] uint8_t call_traps() const noexcept { return _call_traps; }
 	static constexpr int call_trap_condition(uint8_t bit) noexcept {
 		return bit == kCallDebug ? kDebugTrap : bit == kCallErr ? kZerrTrap : kReturnTrap;
 	}
 	// `set -E` and `set -T`: which of the three a function and a subshell keep.
+	// kCallArguments among them says a call has that to do.
 	void set_inherited_call_traps(uint8_t which) noexcept {
 		_inherited = which;
 		sync_debug();
@@ -449,7 +452,7 @@ private:
 		         : !_debug_bash                                   ? kDebugList | kDebugSubshell
 		         : (_inherited & kCallDebug) != 0                 ? kDebugNode | kDebugSubshell
 		                                                          : kDebugNode;
-		_call_traps = 0;
+		_call_traps = _debug_bash ? _inherited & kCallArguments : 0;
 		if (_debug_bash)
 			for (const uint8_t bit : {kCallDebug, kCallErr, kCallReturn})
 				if (_entries[call_trap_condition(bit)].how == disposition::handler)

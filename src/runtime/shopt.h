@@ -49,7 +49,7 @@ inline constexpr std::array kTable = {
 	descriptor{"checkhash", kind::inert, false},
 	descriptor{"checkjobs", kind::option, false, "checkjobs"},
 	descriptor{"checkwinsize", kind::inert, true},
-	descriptor{"cmdhist", kind::inert, true},
+	descriptor{"cmdhist", kind::own, true},
 	descriptor{"compat31", kind::fixed, false},
 	descriptor{"compat32", kind::fixed, false},
 	descriptor{"compat40", kind::fixed, false},
@@ -63,7 +63,7 @@ inline constexpr std::array kTable = {
 	descriptor{"dotglob", kind::option, false, "globdots"},
 	descriptor{"execfail", kind::own, false},
 	descriptor{"expand_aliases", kind::option, false, "aliases"},
-	descriptor{"extdebug", kind::fixed, false},
+	descriptor{"extdebug", kind::own, false},
 	descriptor{"extglob", kind::option, false, "kshglob"},
 	descriptor{"extquote", kind::fixed, true},
 	descriptor{"failglob", kind::option, false, "nomatch"},
@@ -80,8 +80,8 @@ inline constexpr std::array kTable = {
 	descriptor{"inherit_errexit", kind::own, false},
 	descriptor{"interactive_comments", kind::option, true, "interactivecomments"},
 	descriptor{"lastpipe", kind::option, false, "lastpipe"},
-	descriptor{"lithist", kind::inert, false},
-	descriptor{"localvar_inherit", kind::fixed, false},
+	descriptor{"lithist", kind::own, false},
+	descriptor{"localvar_inherit", kind::own, false},
 	descriptor{"localvar_unset", kind::fixed, false},
 	descriptor{"login_shell", kind::state, false},
 	descriptor{"mailwarn", kind::option, false, "mailwarning"},
@@ -97,7 +97,7 @@ inline constexpr std::array kTable = {
 	descriptor{"restricted_shell", kind::state, false},
 	descriptor{"shift_verbose", kind::own, false},
 	descriptor{"sourcepath", kind::own, true},
-	descriptor{"varredir_close", kind::fixed, false},
+	descriptor{"varredir_close", kind::own, false},
 	descriptor{"xpg_echo", kind::option, false, "bsdecho", true},
 };
 // Three bits past the rows: bash's `set -o` names that no option of zsh's says.
@@ -128,11 +128,16 @@ void not_a_shopt_lesh_reads();  // never defined: calling it is the error below
 	return uint64_t{1} << r;
 }
 inline constexpr uint64_t kExecFail = changed("execfail");
+inline constexpr uint64_t kExtDebug = changed("extdebug");
+inline constexpr uint64_t kInheritLocal = changed("localvar_inherit");
+inline constexpr uint64_t kLitHist = changed("lithist");
+inline constexpr uint64_t kNoCmdHist = changed("cmdhist");
 inline constexpr uint64_t kShowDots = changed("globskipdots");
 inline constexpr uint64_t kGlobStar = changed("globstar");
 inline constexpr uint64_t kInheritErrexit = changed("inherit_errexit");
 inline constexpr uint64_t kPlainReplacement = changed("patsub_replacement");
 inline constexpr uint64_t kShiftVerbose = changed("shift_verbose");
 inline constexpr uint64_t kNoSourcePath = changed("sourcepath");
+inline constexpr uint64_t kCloseVariableFds = changed("varredir_close");
 
 } // namespace lesh::runtime::shopt
