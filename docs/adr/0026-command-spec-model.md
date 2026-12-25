@@ -475,8 +475,6 @@ in 0.3 to 0.4 ms. After that a Tab takes 1 us for `git commit --am`, 3 us for
 `git commit --` and 8 us for the 122 options of `git log --`. A letter typed into
 the open list takes under 1 us. The binary grew by 55 KB, 27 KB of it the text.
 
-Not done: aliases from git's own configuration.
-
 ## The files that changed (#475)
 
 `git add ` and Tab offers `.` first and then the files that changed, each with a
@@ -488,7 +486,7 @@ answer; `git_completion::offer_changes` decides what each subcommand takes:
 | `add` | `.`, changes in the working tree, new files, conflicts |
 | `restore` | `.`, changes in the working tree; with `--staged` the staged ones |
 | `checkout --` | as `restore`, without `.` |
-| `diff` | branches, tags and changes; with `--cached` the staged ones |
+| `diff` | changes, then branches and tags; with `--cached` the staged ones |
 | `stash push`, `commit` | changes to tracked files, staged or not |
 | `rm` | the ordinary files, and the deleted ones |
 
@@ -520,6 +518,57 @@ Tab takes 1 to 2 ms from the key to the row on the screen. A Tab typed together
 with the line takes 37 to 44 ms in a small repository and 105 to 141 ms in one of
 50,000 files (361 ms on the first run). A space on a line that is not git's costs
 under 0.1 us.
+
+## The names in a repository and a project (#407)
+
+**A repository's names** come from `src/ui/git_refs.cpp`, which reads the files
+below `.git` and never runs git. It finds the directory that `-C` names, follows
+the `.git` file of a worktree or a submodule, and reads `HEAD`, `refs/`,
+`packed-refs`, `config` and two reflogs.
+
+Local branches come first, in the order they were last used: `checkout: moving
+from A to B` in HEAD's reflog says so, for up to 64 branches. The rest follow by
+name, then remote branches, then tags. #461's rule, at most five used rows above an
+alphabetical list, does not apply to these names.
+
+| Line | Offered |
+|---|---|
+| `checkout`, `merge`, `rebase` | branches, remote branches, tags; `checkout` files too |
+| `switch` | branches, and the remote ones as `git switch` takes them: `topic` for `origin/topic`, unless two remotes have one |
+| `branch -d`, `branch -r -d` | local branches; remote ones |
+| `tag -d` | tags |
+| `push`, `fetch`, `pull` | remotes with their URL, without the password or token in it |
+| `push origin` | branches and tags |
+| `push --delete origin`, `fetch origin`, `pull origin` | the branches of `origin` |
+| `stash pop`, `apply`, `drop`, `show` | `stash@{n}` with its message, the newest first |
+
+Git's own aliases stand among the subcommands with their expansion as the
+description, and `git co ` completes as `git checkout `. One that starts with `!`
+is offered and not followed.
+
+A Tab compares the size, times and inode of the files with those it has read, so
+only what changed is read again. The key reads up to 1 MiB of `packed-refs` and
+4096 directory entries. The rest is read in pieces of 512 KiB in the loop's idle
+time, while the list waits as it does for `git status` (#475). A list has at most
+5000 names; with more in the repository, the ones that match the word are taken, and
+each letter asks again. On a network or external disk the child of #474 looks first,
+and nothing is read in idle time.
+
+Not read: a repository with reftables, `includeIf`, the system's configuration and
+`GIT_CONFIG_GLOBAL`. With `--git-dir`, `--work-tree` or `--bare`, no names are
+offered.
+
+**A project's names** come from `src/ui/project_completion.cpp`. `npm run`, `yarn`,
+`pnpm` and `bun` take the scripts of the nearest `package.json`, each with its
+command. `make` takes the targets of the makefile that make would read, with
+`-C`, `-f` and literal `include`s followed and `## text` as the description.
+Neither program is run. Patterns and names with a variable in them are left out. A
+file above 1 MiB is not read.
+
+**Names from files are not trusted.** A name with a control character, a character
+that reverses the direction of text, or a `-` in front is not offered. In a
+description such characters become blanks. What goes into the line is quoted as every
+candidate is.
 
 ## Consequences
 
