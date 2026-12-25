@@ -69,6 +69,8 @@ struct run_spec {
 	// shell itself once the host has handed the terminal over, as `tty = true`
 	// is. `argv` is empty then.
 	std::optional<tl::small_string> command;
+	// `lesh.source` from a task: `command` is a file's path.
+	bool command_is_file = false;
 
 	void clear() {
 		argv.clear();
@@ -83,6 +85,7 @@ struct run_spec {
 		max_bytes = kDefaultMaxBytes;
 		tty = false;
 		command.reset();
+		command_is_file = false;
 	}
 };
 

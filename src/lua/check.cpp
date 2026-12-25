@@ -30,6 +30,7 @@ tl::small_string check_counts::summary() const {
 		{timers, "timer (not started)", "timers (not started)"},
 		{jobs, "job (not started)", "jobs (not started)"},
 		{commands, "lesh.cmd (not run)", "lesh.cmd (not run)"},
+		{sources, "lesh.source (not run)", "lesh.source (not run)"},
 		{programs, "lesh.run (not run)", "lesh.run (not run)"},
 	};
 	tl::small_string out;

@@ -4458,6 +4458,9 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 			first_name.empty() ? std::string_view{"REPLY"} : first_name;
 		const bool yes = got.view() == "y" || got.view() == "Y";
 		const std::string_view value = !parsed.opts.query ? got.view() : yes ? "y" : "n";
+		if (like_zsh && !is_name(target))
+			return give_scalar(state, target, value,
+			                   parsed.opts.query ? (yes ? 0 : 1) : (read == want ? 0 : 1));
 		if (!state.set(target, value)) {
 			shell_state::report_readonly("read", target);
 			return {2};
@@ -4553,6 +4556,10 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 				return {status};
 		}
 		const std::string_view target = first_name.empty() ? std::string_view{"reply"} : first_name;
+		if (like_zsh)
+			return give_array(state, target,
+			                  std::span<const std::string_view>{elements.data(), elements.size()},
+			                  status);
 		if (!state.set_array(target, std::span<const std::string_view>{elements.data(), elements.size()})) {
 			shell_state::report_readonly("read", target);
 			return {2};
@@ -4588,10 +4595,12 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 		if (assign_none && like_zsh) [[unlikely]]
 			continue;
 		if (!is_name(name)) {
-			// zsh's `read 2`: a positional parameter.
-			if (like_zsh && state.assign_positional(name, value, false))
-				continue;
-			return refuse_name(state, "read", name);
+			if (!like_zsh)
+				return refuse_name(state, "read", name);
+			// zsh's `read 2`, `read 'a[3]'` and `read 'h[key]'`.
+			if (const builtin_result given = give_scalar(state, name, value); given.status != 0)
+				return given;
+			continue;
 		}
 		// Fewer fields than variables: the surplus variables are assigned the empty
 		// string rather than left alone.
@@ -4873,6 +4882,10 @@ constexpr int kGetoptsAborts = -1;  // a name zsh's error abort refused
 int getopts_step(shell_state& state, char** argv, bool& refused) {
 	const auto write = [&state, &refused](std::string_view name, std::string_view value) {
 		const bool named = is_name(name);
+		if (!named && state.like_zsh()) {
+			refused = give_scalar(state, name, value).status != 0 || refused;
+			return;
+		}
 		if (!named || !(name == "OPTARG" ? state.set_for_getopts(name, value)
 		                                 : state.set(name, value))) {
 			if (named)
@@ -4903,7 +4916,7 @@ int getopts_step(shell_state& state, char** argv, bool& refused) {
 		return 2;
 	}
 	const std::string_view name{argv[2]};
-	if (!is_name(name)) {
+	if (!is_name(name) && !(state.like_zsh() && is_parameter_place(name))) {
 		if (state.like_zsh()) {
 			// zsh minds the name when it has an option to put there.
 			const getopts_arguments args{state, argv};

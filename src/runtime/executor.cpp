@@ -3311,6 +3311,16 @@ void tree_walking_executor::run_startup_file(std::string_view path) {
 	_state.set_last_status(status);
 }
 
+bool tree_walking_executor::run_named_file(std::string_view path, int& status) {
+	const callback_scope callback{*this};
+	// `./` on a relative path, so neither $PATH nor pathdirs is asked.
+	const bool rooted = path.starts_with('/') || path.starts_with("./") || path.starts_with("../");
+	const tl::string here = rooted ? tl::string{path} : tl::concat("./", path);
+	const bool found = run_dot_script(here, status, nullptr);
+	_state.set_last_status(status);
+	return found && !std::exchange(_dot_script_aborted, false);
+}
+
 // bash runs $PROMPT_COMMAND, or each element of the Array of that name, as
 // commands of its own; an error in one is reported and the next line is read.
 [[gnu::cold, gnu::noinline]] void tree_walking_executor::run_prompt_command() {
@@ -6205,12 +6215,10 @@ bool tree_walking_executor::search_path_for_dot(std::string_view name,
 	}
 	// zsh's error abort stops at a dot script too, which returns 126: zsh's
 	// `.` answers 128 minus SOURCE_ERROR (abort_to_eval). bash's subshell ends.
-	if (_state.current_emulation().shell == emulation::bash) {
-		if (abandons_line() && contain_abort())
-			status = 1;
-	} else if (contain_abort()) {
-		status = 126;
-	}
+	const bool in_bash = _state.current_emulation().shell == emulation::bash;
+	_dot_script_aborted = (!in_bash || abandons_line()) && contain_abort();
+	if (_dot_script_aborted)
+		status = in_bash ? 1 : 126;
 	// A dot script is a RETURN BOUNDARY. POSIX XCU `return`: it returns from the
 	// function OR the dot script that invoked it, whichever is innermost - so the
 	// unwind stops at this one call and whatever invoked it carries on. dash and

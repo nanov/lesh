@@ -64,7 +64,10 @@ void event_loop::run_lua_on_tty(std::uint32_t slot, const lua::run_spec& spec) {
 		// `lesh.cmd` (#316): the shell runs it, with the terminal it now has.
 		outcome.clear();
 		outcome.started = true;
-		outcome.code = _lua->run_command(*spec.command);
+		if (spec.command_is_file)
+			outcome.started = _lua->source_file(*spec.command, outcome.error);
+		else
+			outcome.code = _lua->run_command(*spec.command);
 	} else
 		lua::run_blocking(spec, bindings->shell(), outcome);
 	// THE CHILD SHARED THE SHELL'S GROUP, so a Ctrl-C typed at it reached the

@@ -1052,10 +1052,14 @@ void use_shell_time_zone(const shell_state& state);
 // Whether `name`, a null one included, is a parameter's; said in `who`'s name
 // if not.
 [[nodiscard]] bool names_parameter(std::string_view who, const char* name);
+// The question alone: a name, `name[subscript]` or a positional parameter.
+[[nodiscard]] bool is_parameter_place(std::string_view name) noexcept;
 // A module builtin's answer in the parameter its caller named - `name` or
 // `name[subscript]` - as zsh assigns it: `status`, or the refusal reported.
 builtin_result give_scalar(shell_state& state, std::string_view name, std::string_view value,
                            int status = 0);
+builtin_result give_array(shell_state& state, std::string_view name,
+                          std::span<const std::string_view> values, int status = 0);
 builtin_result give_array(shell_state& state, std::string_view name,
                           std::span<const tl::small_string> values, int status = 0);
 // `name` becomes a hash of these keys and values, by turns.

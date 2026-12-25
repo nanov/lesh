@@ -69,4 +69,19 @@ struct cache {
 	return c.resolved;
 }
 
+::locale_t named(std::string_view name) noexcept {
+	if (name.empty() || name == "C" || name == "POSIX" || name.starts_with("C."))
+		return nullptr;
+	static lesh::tl::small_string held_name;
+	static ::locale_t resolved = nullptr;
+	if (held_name == name)
+		return resolved;
+	if (resolved != nullptr)
+		::freelocale(resolved);
+	held_name.assign(name);
+	resolved = ::newlocale(LC_COLLATE_MASK | LC_CTYPE_MASK, held_name.c_str(),
+	                       static_cast<::locale_t>(nullptr));
+	return resolved;
+}
+
 } // namespace lesh::collate

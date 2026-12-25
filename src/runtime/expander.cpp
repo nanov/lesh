@@ -13,6 +13,7 @@
 
 #include "substrate/assert.h"
 #include "substrate/char_utils.h"
+#include "substrate/collate.h"
 #include "substrate/grapheme.h"
 #include "substrate/unicode_ctype.h"
 
@@ -4110,8 +4111,9 @@ bool is_digit(char c) noexcept {
 // difference, the runs compare as numbers, and of two equal numbers the one
 // with more leading zeros sorts first. `signed_numbers` is `(-)`: a `-` before
 // a run makes it negative. Byte order everywhere else, case-folded under (i).
+// `by_number` says that numbers decided it.
 int compare_numeric(std::string_view a, std::string_view b, bool fold,
-                    bool signed_numbers) noexcept {
+                    bool signed_numbers, bool& by_number) noexcept {
 	size_t i = 0;
 	size_t j = 0;
 	while (i < a.size() && j < b.size()) {
@@ -4146,11 +4148,13 @@ int compare_numeric(std::string_view a, std::string_view b, bool fold,
 				order = neg_a ? -1 : 1;
 			else
 				order = neg_a ? -magnitude : magnitude;
+			by_number = true;
 			if (order != 0)
 				return order;
 			// Equal numbers: more leading zeros first.
 			if (za - sa != zb - sb)
 				return za - sa > zb - sb ? -1 : 1;
+			by_number = false;
 			i = ea;
 			j = eb;
 			continue;
@@ -4275,8 +4279,13 @@ bool expander::flag_argument(std::string_view body, size_t& at, bool dollar_name
 // not close - a bad substitution.
 bool expander::parse_parameter_flags(std::string_view body, flag_spec& f, size_t& at) noexcept {
 	bool print_escapes = false;  // p
+	// zsh's: nothing is 0, and a minus sign is dropped.
 	const auto arithmetic = [&](std::string_view expr, int64_t& value) {
-		return evaluate_arithmetic(expr, value) == expansion_status::ok;
+		if (evaluate_arithmetic(expr, value, true, arith_blank_zero) != expansion_status::ok)
+			return false;
+		if (value < 0)
+			value = value == INT64_MIN ? INT64_MAX : -value;
+		return true;
 	};
 	at = 1;
 	while (at < body.size() && body[at] != ')') {
@@ -4386,7 +4395,7 @@ bool expander::parse_parameter_flags(std::string_view body, flag_spec& f, size_t
 				std::string_view expr;
 				if (!flag_argument(body, at, false, false, expr) || !arithmetic(expr, p.width))
 					return false;
-				p.on = true;
+				p.on = p.width != 0;
 				p.fill = {};
 				p.has_first = false;
 				if (at < body.size() && opens()) {
@@ -4848,8 +4857,9 @@ void expander::emit_flag_words(const word_list& words, bool is_array, bool separ
 		// one is gone already (Rule 24 applies at every level).
 		_list_is_array = is_array || words.size() != 1;
 		size_t emitted = 0;
+		const bool drops_empty = !ctx.double_quoted && !_rc_elements && words.size() != 1;
 		for (const std::string_view w : words) {
-			if (!ctx.double_quoted && w.empty() && words.size() != 1)
+			if (drops_empty && w.empty())
 				continue;
 			if (emitted++ > 0)
 				finish_field(out, true);
@@ -5611,6 +5621,8 @@ void lex_words(std::string_view text, bool keep_comments, bool strip_comments,
 bool expander::expand_with_flags(const flag_spec& f, std::string_view rest, expand_context ctx,
                                  tl::arena_array<std::string_view>& out, expansion_status& status,
                                  bool& no_content) noexcept {
+	// For the words of this level alone, and not for one nested in it.
+	const bool rc_elements = std::exchange(_rc_elements, false);
 	// The switches zsh reads after the flags.
 	bool length = false;
 	bool set_test = false;
@@ -6400,7 +6412,8 @@ operated:
 		}
 		words.truncate(kept);
 	}
-	// 19: ordering. Byte order - zsh's under LANG=C - and words that compare
+	// 19: ordering. The locale's order (#486), which is byte order without one
+	// and under C, and words that compare
 	// equal keep their order, as zsh's do: std::sort over (word, index)
 	// pairs, the index breaking ties, so the order is total and nothing
 	// allocates (std::stable_sort would, and the release link has no
@@ -6413,18 +6426,36 @@ operated:
 			struct ranked {
 				std::string_view word;
 				size_t index;
+				const char* key;  // for the locale: NUL-terminated, lowered under (i)
 			};
+			const ::locale_t locale = collate::named(collate::sorting_name(
+				[this](std::string_view name, std::string_view& value) { return _params.lookup(name, value); }));
 			tl::arena_array<ranked> order{_pool, words.size()};
-			for (size_t i = 0; i < words.size(); ++i)
-				order.push(ranked{words[i], i});
+			for (size_t i = 0; i < words.size(); ++i) {
+				const std::string_view word = words[i];
+				char* key = nullptr;
+				if (locale != nullptr) {
+					key = _blocks.take(word.size() + 1, 1);
+					copy_bytes(key, word.data(), word.size());
+					key[word.size()] = '\0';
+					if (f.sort_fold)
+						for (size_t k = 0; k < word.size(); ++k)
+							key[k] = ascii_lower(key[k]);
+				}
+				order.push(ranked{word, i, key});
+			}
 			const bool numeric = f.sort_numeric;
 			const bool fold = f.sort_fold;
 			const bool signed_numbers = f.sort_signed;
 			const bool descending = f.sort_descending;
 			std::sort(order.begin(), order.end(), [&](const ranked& a, const ranked& b) {
-				int c = numeric ? compare_numeric(a.word, b.word, fold, signed_numbers)
+				bool by_number = false;
+				int c = numeric ? compare_numeric(a.word, b.word, fold, signed_numbers, by_number)
+				        : locale != nullptr ? 0
 				        : fold  ? compare_folded(a.word, b.word)
 				                : a.word.compare(b.word);
+				if (locale != nullptr && !by_number)
+					c = ::strcoll_l(a.key, b.key, locale);
 				if (c == 0)
 					return a.index < b.index;
 				return descending ? c > 0 : c < 0;
@@ -6524,7 +6555,9 @@ operated:
 	if (f.quote != 0 && !ctx.double_quoted) {
 		// A quoted empty word is `''`, which is content.
 	}
+	_rc_elements = rc_elements;
 	emit_flag_words(words, is_array, separate, glob, ctx, out, no_content);
+	_rc_elements = false;
 	if (_fatal_error && status == expansion_status::ok)
 		status = expansion_status::expansion_error;
 	return true;
@@ -7282,11 +7315,12 @@ expander::refused_step expander::expand_refused_body(std::string_view text, size
                                                      std::string_view pbody, expand_context ctx,
                                                      tl::arena_array<std::string_view>& out,
                                                      expansion_status& status) noexcept {
-	// `"${(@)^a}"` is a field each too.
-	if (ctx.double_quoted && ctx.fields && pbody[0] == '(' &&
-	    expand_flagged_rc(text, end, pbody, ctx, out, status)) {
-		_saw_empty_at = true;
-		_saw_other_content = false;  // each field is finished
+	// `${(o)^a}`, and in quotes `"${(@)^a}"`, is a field each too.
+	if (ctx.fields && pbody[0] == '(' && expand_flagged_rc(text, end, pbody, ctx, out, status)) {
+		if (ctx.double_quoted) {
+			_saw_empty_at = true;
+			_saw_other_content = false;  // each field is finished
+		}
 		return refused_step::took_the_rest;
 	}
 	// zsh's `${^a}`: an element per word; `${^^a}` turns
@@ -8358,12 +8392,37 @@ std::string_view expander::expand_value(std::string_view text,
 bool expander::expand_flagged_rc(std::string_view text, size_t end, std::string_view pbody,
                                  expand_context ctx, tl::arena_array<std::string_view>& out,
                                  expansion_status& status) noexcept {
-	const size_t close = pbody.find(")^");
-	if (close == std::string_view::npos || pbody.substr(close + 2, 1) == "^" ||
-	    pbody.substr(0, close).find('@') == std::string_view::npos)
+	if (pbody.find('^') == std::string_view::npos)
 		return false;
-	tl::string spec{pbody.substr(0, close + 1)};
-	spec.append(pbody.substr(close + 2));
+	// The parenthesis that closes the flags, past their arguments, which may
+	// hold one.
+	size_t close = 1;
+	bool at_flag = false;
+	for (; close < pbody.size() && pbody[close] != ')'; ++close) {
+		const char c = pbody[close];
+		at_flag = at_flag || c == '@';
+		if (std::string_view{"gjsZ_Ilr"}.find(c) == std::string_view::npos)
+			continue;
+		size_t next = close + 1;
+		std::string_view argument;
+		if (!flag_argument(pbody, next, false, false, argument))
+			return false;
+		if (c == 'l' || c == 'r')
+			for (int more = 0; more < 2 && next < pbody.size() && pbody[next] == pbody[close + 1]; ++more)
+				if (!flag_argument(pbody, next, false, false, argument))
+					return false;
+		close = next - 1;
+	}
+	// `^` among the switches behind them; `^^` turns it off, and `~` needs the
+	// words as patterns.
+	size_t caret = close + 1;
+	while (caret < pbody.size() && pbody[caret] == '=')
+		++caret;
+	if (caret >= pbody.size() || pbody[caret] != '^' || pbody.substr(caret + 1, 1) == "^" ||
+	    pbody.substr(caret + 1, 1) == "~" || (ctx.double_quoted && !at_flag))
+		return false;
+	tl::string spec{pbody.substr(0, caret)};
+	spec.append(pbody.substr(caret + 1));
 	expand_rc(text, end, spec.view(), ctx, out, status);
 	return true;
 }
@@ -8458,18 +8517,29 @@ void expander::expand_isolated(std::string_view text, expand_context ctx,
 void expander::expand_rc(std::string_view text, size_t end, std::string_view elements,
                          expand_context ctx, tl::arena_array<std::string_view>& out,
                          expansion_status& status) noexcept {
-	// The elements, empty ones kept: `"${(@)spec}"`, the flags joined.
+	// The elements, empty ones kept: `"${(@)spec}"`, the flags joined. Flags and
+	// a nested `$` outside quotes are evaluated there, as a list.
 	const bool flagged = !elements.empty() && elements[0] == '(';
-	const std::string_view open = flagged ? "\"${(@" : "\"${(@)";
-	const std::string_view spec = flagged ? elements.substr(1) : elements;
-	const size_t n = open.size() + spec.size() + 2;
-	char* const quoted = _blocks.take(n, 1);
-	copy_bytes(quoted, open.data(), open.size());
-	copy_bytes(quoted + open.size(), spec.data(), spec.size());
-	quoted[n - 2] = '}';
-	quoted[n - 1] = '"';
+	const bool as_list = !ctx.double_quoted && (flagged || elements.starts_with('$') || elements.starts_with('"'));
+	const std::string_view open = as_list ? "${" : flagged ? "\"${(@" : "\"${(@)";
+	const std::string_view close = as_list ? "}" : "}\"";
+	const std::string_view spec = flagged && !as_list ? elements.substr(1) : elements;
+	const size_t n = open.size() + spec.size() + close.size();
+	char* const written = _blocks.take(n, 1);
+	copy_bytes(written, open.data(), open.size());
+	copy_bytes(written + open.size(), spec.data(), spec.size());
+	copy_bytes(written + open.size() + spec.size(), close.data(), close.size());
 	tl::arena_array<std::string_view> values{_pool, 8};
-	expand_isolated(std::string_view{quoted, n}, ctx, values, status);
+	if (as_list) {
+		bool is_array = false;
+		_rc_elements = flagged;  // `x${(o)^a}` keeps an empty element
+		const expansion_status s = expand_to_list(std::string_view{written, n}, ctx, values, is_array);
+		_rc_elements = false;
+		if (s != expansion_status::ok)
+			status = s;
+	} else {
+		expand_isolated(std::string_view{written, n}, ctx, values, status);
+	}
 	if (_fatal_error)
 		return;
 

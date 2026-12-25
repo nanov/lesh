@@ -193,6 +193,10 @@ public:
 	// A STARTUP FILE (#469): `.` on `path`, saying nothing when it is not
 	// there. The caller asks exit_requested() before it goes on.
 	void run_startup_file(std::string_view path);
+	// Lua's `lesh.source` (#486): `.` on exactly the file `path` names, which the
+	// caller found readable, with no search of $PATH. False when an error ended
+	// it early, which was reported.
+	[[nodiscard]] bool run_named_file(std::string_view path, int& status);
 	// bash's interactive shell on input that is not a terminal: before each
 	// command `run_input` reads, $PROMPT_COMMAND runs and $PS1 goes to stderr.
 	void set_prompts_on_pipe(bool on) noexcept { _prompts_on_pipe = on; }
@@ -205,7 +209,9 @@ public:
 	// nesting like any other, and counts against the same limit.
 	[[nodiscard]] int run_eval(std::string_view source) {
 		const callback_scope callback{*this};
-		return run_source(source);
+		const int status = run_source(source);
+		// An error's abort ends the text, as it ends an `eval`, and not the shell.
+		return contain_abort() ? _state.last_status() : status;
 	}
 
 	// --- The interactive caller (#134) ---------------------------------------
@@ -218,6 +224,11 @@ public:
 	// Whether `exit` has been asked for. The interactive session ends when it
 	// answers true; a script's `run_input` has already stopped by then.
 	[[nodiscard]] bool exit_requested() const noexcept { return _exit_requested; }
+
+	// zsh's error abort - a refused write, a bad expansion - ends what was
+	// running and never an interactive shell (#486). A line contains its own; the
+	// session calls this after what it runs between two lines: a hook.
+	void end_abort() noexcept { (void)contain_abort(); }
 
 	// The EXIT trap belongs to the SESSION, not to any one line.
 	//
@@ -1975,6 +1986,8 @@ private:
 	// Set with `_exit_requested` by abort_to_eval: the unwind is zsh's error
 	// abort, which an `eval` or a dot script stops, not an `exit`.
 	bool _aborting = false;
+	// The last dot script ended in such an abort.
+	bool _dot_script_aborted = false;
 	// Set with `_exit_requested` by the `exit` builtin itself, so an always
 	// block can tell an exit from an error (run_try_always).
 	bool _exit_called = false;

@@ -109,6 +109,8 @@ public:
 
 	// `lesh.reload`'s phase 2 (#361): `reload` with the error kept here, so the
 	// binding pushes it with nothing alive in its own frame.
+	bool source_for_lua(std::string_view path) noexcept { return source_file(path, _source_error); }
+	[[nodiscard]] const tl::small_string& source_error() const noexcept { return _source_error; }
 	int reload_for_lua() { return reload(_reload_error, false); }
 	[[nodiscard]] const tl::small_string& reload_error() const noexcept { return _reload_error; }
 
@@ -182,6 +184,10 @@ public:
 	// status, which is answered. Phase 2: every entry the shell makes back into
 	// Lua is protected, so nothing raises out of it (#361).
 	int run_command(std::string_view source) noexcept;
+	// `lesh.source`'s body (#486): `path` run as `.` runs a file, with a `~` at
+	// its start expanded and nothing else read into it. False with the reason in
+	// `error`; a file that cannot be read is also reported.
+	bool source_file(std::string_view path, tl::small_string& error) noexcept;
 
 private:
 	lua_State* state();
@@ -207,6 +213,7 @@ private:
 	std::uint32_t _generation = 0;
 	tl::small_string _last_error;
 	tl::small_string _reload_error;
+	tl::small_string _source_error;
 	tl::small_string _module_search;
 	bool _report = true;
 };

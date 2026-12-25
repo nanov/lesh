@@ -41,6 +41,25 @@ Both run before the first prompt, after lesh has taken the terminal. Keymaps,
 actions and the prompt are already set up when they run, so either file can
 change them.
 
+## Coming from zsh
+
+lesh never reads `~/.zshrc` or the other zsh files by itself. There are three
+ways to have it run yours, oh-my-zsh and all:
+
+| Where | What to write | When |
+|---|---|---|
+| `init.lua` | `lesh.source("~/.zshrc")` | You move over and want your lesh settings in Lua. |
+| `~/.leshrc` | `. ~/.zshrc` | You keep everything in shell code. |
+| a terminal | `ENV=~/.zshrc lesh` | You want to try it once and change no file. |
+
+All three run the file as `. ~/.zshrc` does: its aliases, functions, options and
+variables stay. `$ZSH_VERSION` is `5.9` in lesh, so code that tests for zsh takes
+its zsh branch. A line only lesh should run can test `$LESH_VERSION`:
+
+```sh
+[ -n "$LESH_VERSION" ] && alias reload='leshper lua reload'
+```
+
 ## Errors
 
 lesh sorts failures by their cause.

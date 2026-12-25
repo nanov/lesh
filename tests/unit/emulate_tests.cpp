@@ -249,7 +249,22 @@ protected:
 TEST_F(Emulate, WithNoOperandItNamesTheEmulation) {
 	EXPECT_EQ(capture("emulate; emulate sh; emulate; emulate -R ksh; emulate; emulate bash; emulate; "
 	                  "emulate zsh; emulate"),
-	          "lesh\nsh\nksh\nbash\nzsh\n");
+	          "zsh\nsh\nksh\nbash\nzsh\n");
+}
+
+// #486: a file tells lesh from zsh by $LESH_VERSION; sh and bash have neither.
+TEST_F(Emulate, TheVersionsAreSetInTheZshLikePresetsOnly) {
+	EXPECT_EQ(capture("echo $ZSH_VERSION ${+LESH_VERSION}; emulate zsh; echo $ZSH_VERSION ${+LESH_VERSION}; "
+	                  "emulate sh; echo x${ZSH_VERSION-}x${LESH_VERSION-}x; emulate bash; "
+	                  "echo x${ZSH_VERSION-}x${LESH_VERSION-}x"),
+	          "5.9 1\n5.9 1\nxxx\nxxx\n");
+}
+
+TEST_F(Emulate, AnInheritedZshVersionIsReplacedAndStaysExported) {
+	ASSERT_TRUE(state.set("ZSH_VERSION", "4.3"));
+	state.mark_exported("ZSH_VERSION");
+	state.start_as_zsh();
+	EXPECT_EQ(capture("echo $ZSH_VERSION; typeset -p ZSH_VERSION"), "5.9\nexport ZSH_VERSION=5.9\n");
 }
 
 TEST_F(Emulate, ItSwitchesLeshsZshReadings) {
@@ -302,7 +317,7 @@ TEST_F(Emulate, AnySwitchIntoBashSetsBanghistAndBashrematch) {
 }
 
 TEST_F(Emulate, DashCPutsEverythingBack) {
-	EXPECT_EQ(capture("emulate -R sh -o cbases -c 'emulate; set -o noglob'; emulate"), "sh\nlesh\n");
+	EXPECT_EQ(capture("emulate -R sh -o cbases -c 'emulate; set -o noglob'; emulate"), "sh\nzsh\n");
 	EXPECT_FALSE(state.opts().no_glob);
 	EXPECT_FALSE(on(state, "cbases"));
 	EXPECT_TRUE(on(state, "banghist"));
@@ -311,7 +326,7 @@ TEST_F(Emulate, DashCPutsEverythingBack) {
 
 TEST_F(Emulate, AFunctionDefinedUnderDashCIsSticky) {
 	EXPECT_EQ(capture("emulate -R sh -c 'f() { emulate; setopt | grep -c nobanghist; }'; f; emulate"),
-	          "sh\n0\nlesh\n");
+	          "sh\n0\nzsh\n");
 	// Not listed under sh, where off is the default; and back on afterwards.
 	EXPECT_TRUE(on(state, "banghist"));
 	EXPECT_NE(state.lookup_function("f")->sticky, 0u);

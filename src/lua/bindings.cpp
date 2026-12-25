@@ -1,3 +1,4 @@
+#include "substrate/version.h"
 #include "lua/bindings.h"
 #include "leshtl/small_string.h"
 
@@ -25,9 +26,6 @@ extern "C" {
 #include <iterator>
 #include <string_view>
 
-#ifndef LESH_VERSION
-#define LESH_VERSION "dev"
-#endif
 
 namespace lesh::lua {
 
@@ -43,7 +41,8 @@ namespace {
 // 8: lesh.reload (#277).
 // 9: one handle shape, :close() and :alive(), on hooks, timers, jobs, builtins
 //    and reactors; :off, :stop and :running are gone (#316).
-constexpr int kApiLevel = 9;
+// 10: lesh.source (#486).
+constexpr int kApiLevel = 10;
 
 runtime& owner(lua_State* L) {
 	return *static_cast<runtime*>(lua_touserdata(L, lua_upvalueindex(1)));
@@ -81,6 +80,35 @@ int cmd(lua_State* L) {
 		return lua_yield(L, 0);
 	lua_pushinteger(L, self.run_command(source));
 	return 1;
+}
+
+// --- lesh.source (#486) -------------------------------------------------------
+//
+// `source(path) -> true` or `false, reason`: a shell file, run at the shell's
+// top level. `lesh.cmd`'s rules and its suspension.
+
+int source(lua_State* L) {
+	const std::string_view path = check_string(L, 1);
+	runtime& self = owner(L);
+	if (self.bindings() != nullptr) {
+		refuse_unless_allowed(L, self.bindings()->current(), needs::fork, "lesh.source");
+		if (check_counts* const counts = self.bindings()->check(); counts != nullptr) {
+			++counts->sources;
+			lua_pushboolean(L, 1);
+			return 1;
+		}
+		if (self.bindings()->suspend_command(L, path, true))
+			return lua_yield(L, 0);
+	}
+	// The reason from the runtime's buffer: nothing in this frame has a
+	// destructor.
+	const bool ran = self.source_for_lua(path);
+	lua_pushboolean(L, static_cast<int>(ran));
+	if (ran)
+		return 1;
+	const tl::small_string& error = self.source_error();
+	lua_pushlstring(L, error.data(), error.size());
+	return 2;
 }
 
 // --- lesh.in_subshell (#433) -------------------------------------------------
@@ -160,6 +188,9 @@ int lesh_index(lua_State* L) {
 	if (key == "cmd") {
 		lua_pushlightuserdata(L, &self);
 		lua_pushcclosure(L, cmd, 1);
+	} else if (key == "source") {
+		lua_pushlightuserdata(L, &self);
+		lua_pushcclosure(L, source, 1);
 	} else if (key == "reload") {
 		lua_pushlightuserdata(L, &self);
 		lua_pushcclosure(L, reload, 1);

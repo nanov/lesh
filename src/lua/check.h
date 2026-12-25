@@ -36,6 +36,7 @@ struct check_counts {
 	std::size_t reactors = 0;
 	std::size_t lazy = 0;
 	std::size_t commands = 0;   // `lesh.cmd`, not run
+	std::size_t sources = 0;    // `lesh.source`, not run
 	std::size_t programs = 0;   // `lesh.run`, not run
 	// Every warning, as `lesh.api.report` was handed it (no `lesh: ` prefix).
 	tl::vector<tl::small_string> warnings;

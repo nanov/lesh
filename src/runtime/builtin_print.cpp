@@ -77,6 +77,7 @@
 #include "runtime/pattern.h"
 #include "runtime/print_engine.h"
 #include "runtime/prompt_escapes.h"
+#include "substrate/collate.h"
 #include "substrate/grapheme.h"
 #include "substrate/numeric.h"
 
@@ -456,8 +457,19 @@ int print_slow(shell_state& state, const print_opts& o, char** args, output_sink
 		tl::vector<size_t> order;
 		for (size_t i = 0; i < words.size(); ++i)
 			order.push_back(i);
+		// The locale's order, as for `${(o)...}`. Each word ends in a NUL in
+		// `text`; folded, in a copy of it.
+		const ::locale_t locale = collate::named(collate::sorting_name(
+			[&](std::string_view name, std::string_view& value) { return state.lookup(name, value); }));
+		tl::string folded;
+		if (locale != nullptr && o.fold) {
+			for (const char c : text)
+				folded.push_back(c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c);
+		}
+		const char* const keys = folded.empty() ? text.data() : folded.data();
 		std::sort(order.begin(), order.end(), [&](size_t x, size_t y) {
-			const int c = compare_bytes(words[x], words[y], o.fold);
+			const int c = locale != nullptr ? ::strcoll_l(keys + starts[x], keys + starts[y], locale)
+			                                : compare_bytes(words[x], words[y], o.fold);
 			if (c == 0)
 				return x < y;
 			return o.descending ? c > 0 : c < 0;
@@ -688,6 +700,8 @@ builtin_result builtin_print(shell_state& state, char** argv) {
 		status = print_slow(state, o, operand, out, &other,
 		                    o.var != nullptr && o.format != nullptr ? &pass_ends : nullptr);
 		if (o.var != nullptr) {
+			if (status == 0 && state.like_zsh() && !state.is_array(o.var))
+				return give_scalar(state, o.var, other.view());
 			if (status == 0 &&
 			    !assign_printed(state, "print", o.var, other, &pass_ends, true))
 				return {1};

@@ -1922,6 +1922,8 @@ public:
 	// over and stay exported, and the prompts are the environment's, or in a
 	// script none at all.
 	[[gnu::cold]] void start_as_bash(bool prompts_on_pipe);
+	// In the presets like zsh: the parameters zsh sets over an inherited value.
+	void start_as_zsh();
 	[[nodiscard]] bool shopt_on(size_t row) const noexcept;
 	// The value alone; whether it may change is the builtin's question.
 	void set_shopt(size_t row, bool on) noexcept;
@@ -3438,6 +3440,7 @@ private:
 	[[gnu::noinline]] bool lookup_missing(std::string_view name, std::string_view& value) const;
 	[[gnu::cold, gnu::noinline]] bool lookup_computed(std::string_view name,
 	                                                  std::string_view& value) const;
+	[[gnu::cold]] bool hold_constant(std::string_view name);
 	[[gnu::cold, gnu::noinline]] bool assign_computed(std::string_view name, std::string_view value);
 	// The record behind $pipestatus / $PIPESTATUS (#421); its members are last.
 	[[nodiscard]] const int* status_data() const noexcept {

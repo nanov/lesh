@@ -611,6 +611,13 @@ private:
 	// `periodic` and `periodic_functions` (#368): before a prompt, once $PERIOD
 	// seconds have passed since they last ran.
 	void run_periodic();
+	// A zsh hook function and its Array. An error in one ends the hooks after it,
+	// as in zsh, and never the session.
+	void run_hook(runtime::shell_state::hook_function which,
+	              std::span<const std::string_view> args = {}) {
+		_state.run_hook(which, args);
+		_executor.end_abort();
+	}
 	// `precmd`: the function, its Array, then the Lua subscribers, before a prompt.
 	void before_prompt(int status, std::uint64_t duration_ms);
 	// bash's $PROMPT_COMMAND (#469), in its preset only.
@@ -1705,7 +1712,7 @@ void session::run_periodic() {
 	const auto now = static_cast<std::int64_t>(unix_seconds());
 	if (period <= 0 || now - _periodic_at <= period)
 		return;
-	_state.run_hook(runtime::shell_state::hook_function::periodic);
+	run_hook(runtime::shell_state::hook_function::periodic);
 	_periodic_at = now;
 }
 
@@ -1719,7 +1726,7 @@ void session::before_prompt(int status, std::uint64_t duration_ms) {
 		_executor.run_prompt_command();
 	// zsh's preprompt order: `precmd`, then `periodic` (#368). Each is one
 	// flag test when nothing is defined.
-	_state.run_hook(runtime::shell_state::hook_function::precmd);
+	run_hook(runtime::shell_state::hook_function::precmd);
 	if (_state.has_hook(runtime::shell_state::hook_function::periodic)) [[unlikely]]
 		run_periodic();
 	if (!_state.hooked(LESH_HOOK_PRECMD))
@@ -1807,6 +1814,7 @@ bool session::job_news(tl::string& out) {
 bool session::leaves() {
 	if (runtime::hung_up())
 		return true;
+	_executor.end_abort();  // whatever failed since the last line, a trap or a widget
 	if (!_executor.exit_requested())
 		return false;
 	if (!_executor.exit_called() || !stays_for_jobs())
@@ -1892,7 +1900,7 @@ std::int32_t session::execute(std::string_view line) {
 		// the full text; lesh passes the line as typed for all three.
 		if (_state.has_hook(runtime::shell_state::hook_function::preexec)) [[unlikely]] {
 			const std::string_view args[] = {line, line, line};
-			_state.run_hook(runtime::shell_state::hook_function::preexec, args);
+			run_hook(runtime::shell_state::hook_function::preexec, args);
 		}
 		if (_state.hooked(LESH_HOOK_PREEXEC)) {
 			lesh_hook_event ev{};

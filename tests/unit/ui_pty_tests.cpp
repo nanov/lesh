@@ -8554,6 +8554,29 @@ TEST(UiPtyExecution, LeshCmdFromABindingGetsTheTerminalInBothModes) {
 	}
 }
 
+// #486: `lesh.source` from a key binding suspends as `lesh.cmd` does.
+TEST(UiPtyExecution, LeshSourceFromABindingAnswersInBothModes) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		std::ofstream{home.path() + "/a file"} << "SOURCED=in-$((1 + 1))\necho ran-$((2 + 1))\n";
+		home.write_config("init.lua",
+		                  "lesh.keymap.set('emacs', 'ctrl+g', function(buf)\n"
+		                  "  local a, b = lesh.source('~/a file')\n"
+		                  "  local c, d = lesh.source('~/nosuch')\n"
+		                  "  buf:insert(tostring(a) .. tostring(b) .. tostring(c) .. #d)\n"
+		                  "end)\n");
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("echo $SOURCED-");
+		ASSERT_TRUE(shell.wait_for_uncoloured("echo $SOURCED-")) << mode_name(execution);
+		shell.type("\x07");
+		ASSERT_TRUE(shell.wait_for("ran-3")) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("\r");
+		EXPECT_TRUE(shell.wait_for("in-2-truenilfalse")) << mode_name(execution) << ": saw: " << shell.seen();
+	}
+}
+
 TEST(UiPtyExecution, ControlCCancelsALeshRunAndKillsTheChildInBothModes) {
 	for (const char* execution : kExecutionModes) {
 		const scratch_home home{kRc};
@@ -8801,6 +8824,35 @@ TEST(UiPtyExecution, ZshStyleHookFunctionsRunInBothModes) {
 		// The hook functions leave `$?` as the line left it.
 		shell.type("echo \"status-$?\"\r");
 		EXPECT_TRUE(shell.wait_for("status-4")) << mode_name(execution) << ": saw: " << shell.seen();
+	}
+}
+
+// #486: an error that ends the line ends the hook it happens in, not the shell.
+// oh-my-zsh's git prompt had one before the first prompt, and lesh was gone.
+TEST(UiPtyExecution, AFailingHookNeverEndsTheSessionInBothModes) {
+	const std::string rc = std::string{kRc}
+	                       + "typeset -r fixed=1\n"
+	                         "precmd() { echo \"PRE-$((1 + 1))\"; fixed=2; echo not-here; }\n"
+	                         "preexec() { fixed=2; echo not-here; }\n"
+	                         "chpwd() { fixed=2; echo not-here; }\n"
+	                         "PERIOD=1; periodic() { fixed=2; echo not-here; }\n";
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{rc};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for("PRE-2")) << mode_name(execution) << ": saw: " << shell.seen();
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("cd /\r");
+		shell.type("echo \"still-$((2 + 2))\"\r");
+		EXPECT_TRUE(shell.wait_for("still-4")) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("trap 'fixed=2' USR1; kill -USR1 $$; true\r");
+		shell.type("echo \"after-$((3 + 3))\"\r");
+		EXPECT_TRUE(shell.wait_for("after-6")) << mode_name(execution) << ": saw: " << shell.seen();
+		EXPECT_EQ(shell.seen().find("\nnot-here"), std::string::npos) << mode_name(execution);
+		shell.type("exit 5\r");
+		const std::optional<int> status = shell.reap();
+		ASSERT_TRUE(status.has_value()) << mode_name(execution);
+		EXPECT_TRUE(WIFEXITED(*status) && WEXITSTATUS(*status) == 5) << mode_name(execution);
 	}
 }
 

@@ -1,13 +1,11 @@
 #include "leshper/banner.h"
+#include "substrate/version.h"
 
 #include <cerrno>
 #include <cstdint>
 #include <string_view>
 #include <unistd.h>
 
-#ifndef LESH_VERSION
-#define LESH_VERSION "dev"
-#endif
 
 namespace lesh::leshper {
 

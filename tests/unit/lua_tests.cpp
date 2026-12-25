@@ -573,6 +573,45 @@ TEST_F(LuaBindings, CmdWantsAString) {
 	EXPECT_NE(lua.last_error().find("bad argument #1"), std::string::npos) << lua.last_error();
 }
 
+TEST_F(LuaBindings, SourceRunsAShellFileAtTheTopLevel) {
+	write(dir.file("my rc"), "alias hi='echo hi'\nsaid=yes\ntypeset -A H=(a b)\nf() { return 7; }\nfalse\n");
+	ASSERT_TRUE(state.set("HOME", dir.file("")));
+	const std::string home{state.home_directory()};
+	ASSERT_TRUE(run("local ok, why = lesh.source('~/my rc')\n"
+	                "assert(ok == true and why == nil, why)\n"
+	                "assert(lesh.alias.hi == 'echo hi')\n"
+	                "assert(lesh.cmd('f') == 7)\n"
+	                "assert(lesh.source('" + dir.file("my rc") + "') == true)"))
+		<< lua.last_error();
+	EXPECT_EQ(var("said"), "yes");
+}
+
+TEST_F(LuaBindings, SourceAnswersFalseAndTheReason) {
+	write(dir.file("syntax"), "one=1\nif ( ; }\n");
+	write(dir.file("aborts"), "typeset -r q=1\nq=2\nnever=1\n");
+	// Only a file here: `.` would find this name on $PATH.
+	write(dir.file("bin/onpath"), "never=1\n");
+	ASSERT_TRUE(state.set("PATH", dir.file("bin")));
+	ASSERT_TRUE(run("local function no(path, want)\n"
+	                "  local ok, why = lesh.source(path)\n"
+	                "  assert(ok == false and why:find(want, 1, true), path .. ': ' .. tostring(why))\n"
+	                "end\n"
+	                "no('" + dir.file("nosuch") + "', 'No such file or directory')\n"
+	                "no('" + dir.file("bin") + "', 'Is a directory')\n"
+	                "no('onpath', 'No such file or directory')\n"
+	                "no('$HOME/x', '$HOME/x: No such file')\n"
+	                "no('" + dir.file("syntax") + "', 'stopped by an error')\n"
+	                "no('" + dir.file("aborts") + "', 'stopped by an error')\n"
+	                "went_on = true"))
+		<< lua.last_error();
+	EXPECT_TRUE(run("assert(went_on)")) << lua.last_error();
+	EXPECT_EQ(var("one"), "1");
+	EXPECT_EQ(var("never"), "<unset>");
+	EXPECT_FALSE(executor.exit_requested());
+	EXPECT_FALSE(run("lesh.source({})"));
+	EXPECT_NE(lua.last_error().find("bad argument #1"), std::string::npos) << lua.last_error();
+}
+
 TEST_F(LuaBindings, VarReadsAndWritesShellVariablesWithoutExporting) {
 	ASSERT_TRUE(state.set("existing", "value"));
 	EXPECT_TRUE(run("assert(lesh.var.existing == 'value')\n"
@@ -650,7 +689,7 @@ TEST_F(LuaBindings, OptRaisesForANonBooleanAndAppliesNothing) {
 TEST_F(LuaBindings, VersionNamesLeshLuaJitAndTheApiLevel) {
 	EXPECT_TRUE(run("assert(type(lesh.version.lesh) == 'string')\n"
 	                "assert(lesh.version.luajit:match('^LuaJIT 2%.1%.'))\n"
-	                "assert(lesh.version.api == 9)"))
+	                "assert(lesh.version.api == 10)"))
 		<< lua.last_error();
 }
 

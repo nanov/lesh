@@ -1414,6 +1414,8 @@ private:
 	bool _rc_used = false;
 	// Set while a `${^^a}` expands its parameter, which rcexpandparam leaves alone.
 	bool _rc_off = false;
+	// The next flagged expansion is `${(flags)^x}`'s: empty words stay.
+	bool _rc_elements = false;
 
 	// Whether the text just expanded held a `"$@"` with no positional parameters,
 	// and whether it held anything else. POSIX: `"$@"` with nothing to expand

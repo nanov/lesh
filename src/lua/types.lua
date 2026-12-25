@@ -235,6 +235,13 @@ lesh.version = {}
 ---@return integer status
 function lesh.cmd(source) end
 
+---Runs a shell file as `. path` does: its aliases, functions, options and
+---variables stay. A `~` at the start is expanded and `$PATH` is never searched.
+---@param path string
+---@return boolean ok
+---@return string? reason
+function lesh.source(path) end
+
 ---Runs init.lua again. A file that raises changes nothing.
 ---@return true? ok
 ---@return string? err
