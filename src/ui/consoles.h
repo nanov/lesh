@@ -60,6 +60,10 @@ public:
 	leshper_binding_console() noexcept;
 	~leshper_binding_console() override;
 
+	// The shell whose styles and aliases url-quote-magic reads; without one,
+	// as in a script, it stays off.
+	void read_shell(const runtime::shell_state& shell) noexcept { _shell = &shell; }
+
 	void keymap_names(tl::vector<tl::small_string>& into) const override;
 	void action_names(tl::vector<tl::small_string>& into) const override;
 	outcome create_keymap(std::string_view name, std::string_view from) override;
@@ -120,6 +124,13 @@ private:
 		tl::small_string action;
 	};
 
+	// zsh's url-quote-magic and its pastes (#418), which are lesh's own code:
+	// `zle -N self-insert` and `zle -N bracketed-paste` name them, and any
+	// other function there turns them off again.
+	void take_magic(std::string_view widget, std::string_view function);
+	static std::int32_t run_url_insert(lesh_editor* editor, const lesh_invocation* how,
+	                                   void* record);
+
 	// An action name no other action has: `stem` folded to snake_case, and a
 	// suffix when that is taken.
 	void fresh_action(std::string_view prefix, std::string_view stem, tl::small_string& into);
@@ -137,6 +148,10 @@ private:
 	tl::vector<tl::unique<bound_function>> _functions;
 	tl::vector<tl::unique<user_widget>> _widgets;
 	tl::vector<tl::unique<macro>> _macros;
+	const runtime::shell_state* _shell = nullptr;
+	bool _typed_magic = false;
+	bool _paste_magic = false;
+	bool _paste_url_magic = false;
 };
 
 // The line being edited, as `$BUFFER`, `$LBUFFER`, `$RBUFFER` and `$CURSOR`

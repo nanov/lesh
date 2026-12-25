@@ -7804,6 +7804,10 @@ void tree_walking_executor::become_command(tl::arena_array<char*>& argv, exec_pl
 	// `spawn` for a simple command, in `run_pipeline` for a stage - and every path
 	// to here passes through one of those first.
 	reset_job_control_signals(_state.tty_fd());
+	// But a `trap '' TSTP` in a `( )` is the command's to inherit, as in bash.
+	if (_state.in_subshell() &&
+	    _state.signals().disposition_of(SIGTSTP) == disposition::ignore) [[unlikely]]
+		(void)::signal(SIGTSTP, SIG_IGN);
 	// And SIGPIPE, by #37's rule rather than the always-drop one above: a user's
 	// `trap '' PIPE` and an ignore inherited on entry reach the command, the
 	// host's own ignore does not. Per process that execs, for the same reason.
@@ -13368,8 +13372,10 @@ bool tree_walking_executor::builtin_fits_layer(const builtin_lookup& builtin,
 				return false;
 		return true;
 	}
+	if (name == "rehash" || name == "zcompile")
+		return true;
 	if (name == "hash") {
-		if (hash_names_directories(_state, argv))
+		if (hash_is_zshs(_state, argv))
 			return true;
 		if (argv[1] == nullptr)
 			return false;

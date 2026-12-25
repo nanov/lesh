@@ -263,6 +263,15 @@ builtin_result usage(const char* why) {
 
 } // namespace
 
+const style_values* style_row(const shell_state& state, std::string_view context,
+                              std::string_view name) noexcept {
+	if (const zsh_style* const style = find_style(state, name))
+		for (const style_values& row : style->patterns)
+			if (matches(state, row.pattern.view(), context))
+				return &row;
+	return nullptr;
+}
+
 builtin_result builtin_zstyle(shell_state& state, char** argv) {
 	char** at = argv + 1;
 	char letter = 0;

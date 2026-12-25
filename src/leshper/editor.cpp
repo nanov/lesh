@@ -813,8 +813,14 @@ effects step(state& current, const event& incoming,
 		if (current.picker.active) {
 			paste_into_picker(current, pasted->text, out);
 		} else {
+			std::string_view text = pasted->text;
+			tl::small_string rewritten;
+			const lesh_registry& actions = context_of(current).actions();
+			if (actions.rewrite_paste != nullptr &&
+			    actions.rewrite_paste(actions.rewrite_paste_data, text, rewritten))
+				text = rewritten;
 			current.undo.break_coalescing();
-			apply_edit(current, current.cursor, current.cursor, pasted->text);
+			apply_edit(current, current.cursor, current.cursor, text);
 			current.undo.break_coalescing();
 			// Mirrors what a mutating action's commit emits (loop_harness::invoke):
 			// a redraw, plus a worker request tagged with the generation the

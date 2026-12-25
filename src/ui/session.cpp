@@ -1030,6 +1030,7 @@ session::session(runtime::shell_state& state, tl::buffer_pool& pool,
 	context.actions().host_prompt = &_prompt_engine;
 
 	_console.emplace(context);
+	_console->read_shell(_state);
 	// `bind` reaches the keymaps through here and by no other route, and only for
 	// as long as this session lives (#118, #134).
 	_state.set_binding_console(&*_console);
@@ -2025,12 +2026,14 @@ std::int32_t session::edit_command_line() {
 	}
 
 	// The editor's words, split on blanks as `${=...}` splits and each quoted,
-	// then the file: `code --wait` is two words and a name, never `eval`'d.
+	// then the file: `code --wait` is two words and a name, never `eval`'d. A
+	// Ctrl-Z does nothing in it: once the editor stopped, its file would be gone
+	// and nothing would read what is saved later.
 	std::string_view editor;
 	if (!_state.lookup(std::string_view{"VISUAL"}, editor) || editor.empty())
 		if (!_state.lookup(std::string_view{"EDITOR"}, editor) || editor.empty())
 			editor = "vi";
-	tl::small_string command;
+	tl::small_string command{"(trap '' TSTP; "};
 	const auto quoted = [&command](std::string_view word) {
 		command += '\'';
 		for (const char c : word) {
@@ -2054,6 +2057,7 @@ std::int32_t session::edit_command_line() {
 		at = end;
 	}
 	quoted(path.view());
+	command += ')';
 	const std::int32_t status = _executor.run_input(command);
 
 	tl::small_string edited;

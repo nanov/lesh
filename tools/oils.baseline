@@ -1781,7 +1781,7 @@ pass	zsh-specific	command_:101	filling $PATH cache, then deleting command
 pass	common	command_:133	Non-executable on $PATH
 pass	bash-specific	command_:154	hash without args prints the cache
 FAIL	sh-specific	command_:154	hash without args prints the cache
-FAIL	zsh-specific	command_:154	hash without args prints the cache
+pass	zsh-specific	command_:154	hash without args prints the cache
 pass	common	command_:171	hash with args
 pass	zsh-specific	command_:190	hash -r doesn't allow additional args
 pass	common	command_:197	Executing command with same name as directory in PATH (#2429)

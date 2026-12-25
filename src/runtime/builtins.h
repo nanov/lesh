@@ -17,6 +17,8 @@
 
 namespace lesh::runtime {
 
+struct style_values;
+
 // The POSIX builtin set. See issue #24.
 //
 // A builtin runs in THIS process, which is the whole point: `cd` in a forked
@@ -252,7 +254,7 @@ struct builtin_descriptor {
 // `getopts` is regular and not special: POSIX 2.14 lists it nowhere in the
 // special set, so its failure must not exit a non-interactive shell - `getopts`
 // with too few operands has to report and carry on, the way dash does.
-inline constexpr std::array<builtin_descriptor, 91> kBuiltinTable = {{
+inline constexpr std::array<builtin_descriptor, 93> kBuiltinTable = {{
 	// POSIX XCU 2.14, the special builtins. The list is closed and the membership
 	// matters: a failure in one of these exits a non-interactive shell, and
 	// assignments preceding one persist.
@@ -455,6 +457,10 @@ inline constexpr std::array<builtin_descriptor, 91> kBuiltinTable = {{
 	// functions or the aliases.
 	{"unhash", builtin_kind::regular, builtin_home::table, builtin_report::name,
 	 "unhash [-adfm] name..."},
+	{"rehash", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "rehash [-df]"},
+	{"zcompile", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "zcompile [-URMzkcatm] file [name...]"},
 	{"disable", builtin_kind::regular, builtin_home::table, builtin_report::name,
 	 "disable [-afrsm] [name...]"},
 	{"zmodload", builtin_kind::regular, builtin_home::table, builtin_report::name,
@@ -509,7 +515,7 @@ inline constexpr std::array<builtin_descriptor, 91> kBuiltinTable = {{
 }};
 // The rows only some presets have: zsh's alone, then `enable`, zsh's and
 // bash's, then bash's alone.
-inline constexpr size_t kZshBuiltins = 19;
+inline constexpr size_t kZshBuiltins = 21;
 inline constexpr size_t kModuleBuiltins = 15;  // the last of them
 inline constexpr size_t kBashBuiltins = 5;
 // The table without bash's own rows: what `help`, the completer and a shell in
@@ -1011,11 +1017,11 @@ using source_runner = int (*)(void* self, std::string_view source);
 // `typeset -f`/`+f`, `declare -f`/`-F`: builtin_typeset hands an option list
 // with an `f` or `F` in it here.
 builtin_result typeset_functions(shell_state& state, char** argv);
-// zsh's named directories (#444), named_directories.cpp. `hash` with a `-d`
-// among its options is hash_directories in a preset that has them; bash's
-// `hash -d name` forgets a command.
-[[nodiscard]] bool hash_names_directories(const shell_state& state, char* const* argv) noexcept;
-builtin_result hash_directories(shell_state& state, char** argv);
+// zsh's `hash` and `rehash` (#444, #418), named_directories.cpp. `hash` is
+// zsh's in the lesh and zsh presets, but for bash's `-l`, `-p` and `-t`.
+[[nodiscard]] bool hash_is_zshs(const shell_state& state, char* const* argv) noexcept;
+builtin_result zsh_hash_builtin(shell_state& state, char** argv);
+builtin_result builtin_zcompile(shell_state& state, char** argv);
 builtin_result builtin_unhash(shell_state& state, char** argv);
 // `functions -M` and `+M` (#444), math_functions.cpp: `string` is `-s`, `match`
 // `-m`. The status.
@@ -1023,6 +1029,9 @@ int math_functions(shell_state& state, char** operands, bool remove, bool string
 // zsh's modules (#347), over runtime/zsh_modules.h.
 builtin_result builtin_zmodload(shell_state& state, char** argv);
 builtin_result builtin_zstyle(shell_state& state, char** argv);
+// The values `zstyle` holds for style `name` in `context`, or null.
+[[nodiscard]] const style_values* style_row(const shell_state& state, std::string_view context,
+                                            std::string_view name) noexcept;
 builtin_result builtin_zparseopts(shell_state& state, char** argv);
 builtin_result builtin_zformat(shell_state& state, char** argv);
 builtin_result builtin_strftime(shell_state& state, char** argv);

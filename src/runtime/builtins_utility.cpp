@@ -660,9 +660,10 @@ builtin_result operational(int status) {
 namespace utility {
 
 // `hash [-lr] [-p pathname] [-dt] [name...]`, bash's, over the table the
-// command search fills (runtime/command_hash.h).
+// command search fills (runtime/command_hash.h). The lesh and zsh presets have
+// zsh's, and of bash's what `-l`, `-p` and `-t` ask for.
 //
-// THE SAME IN EVERY SHELL MODE. #254 asked whether a non-interactive shell
+// THE SAME INTERACTIVE OR NOT. #254 asked whether a non-interactive shell
 // should answer differently; it does not have to, because the table is the
 // runtime's and is filled by every external command any shell runs - the
 // interactive host's directory cache (#249) is a different thing, flushed at
@@ -674,8 +675,8 @@ namespace utility {
 // error, as bash. `hash -l` writes `hash -p ...`, not bash's `builtin hash
 // -p ...`: lesh has no `builtin`.
 builtin_result hash(shell_state& state, char** argv) {
-	if (hash_names_directories(state, argv))
-		return hash_directories(state, argv);
+	if (hash_is_zshs(state, argv))
+		return zsh_hash_builtin(state, argv);
 	auto parsed = args::parse(kHash, argv);
 	if (parsed.err)
 		return {report_option_error("hash", parsed.err)};
@@ -738,9 +739,6 @@ builtin_result hash(shell_state& state, char** argv) {
 		const std::string_view name{*at};
 		if (assign) {
 			table.assign(name, o.path, path);
-		} else if (const size_t eq = name.find('='); eq != std::string_view::npos && eq != 0 &&
-		                                             !o.forget && !o.show && state.like_zsh()) {
-			table.assign(name.substr(0, eq), name.substr(eq + 1), path);  // zsh's `hash foo=/x/y`
 		} else if (o.forget) {
 			if (!table.forget(name, path)) {
 				report_after_output("hash: %s: not found", *at);

@@ -465,7 +465,7 @@ void put_links(output_sink& out, const char* path, char links) {
 		return;
 	char now[PATH_MAX];
 	if (links == 's') {
-		if (::realpath(path, now) != nullptr) {
+		if (::realpath(path, now) != nullptr && std::string_view{now} != path) {
 			out.put(" -> ");
 			out.put(now);
 		}
@@ -595,15 +595,15 @@ builtin_result whence_names(shell_state& state, const whence_options& o, char* c
 			}
 		}
 		if ((!found || o.all) && !name.empty()) {
-			const auto say = [&](const char* path) {
+			const auto say = [&](const char* path, bool hashed) {
 				found = true;
 				if (mode == 'w') {
-					line(name, ": command", {});
+					line(name, hashed ? ": hashed" : ": command", {});
 					return;
 				}
 				if (mode == 'v') {
 					out.put(name);
-					out.put(" is ");
+					out.put(hashed ? " is hashed to " : " is ");
 					put_zsh_quoted(out, path);
 				} else {
 					out.put(path);
@@ -616,15 +616,20 @@ builtin_result whence_names(shell_state& state, const whence_options& o, char* c
 				const tl::nul_terminated given{name};
 				tl::string below;
 				if (is_executable_file(given.c_str()))
-					say(given.c_str());
+					say(given.c_str(), false);
 				else if (path_dirs_find(state, name, X_OK, below))
-					say(below.c_str());
+					say(below.c_str(), false);
 			} else {
 				const std::string_view path = o.path.data() != nullptr ? o.path : state.search_path();
-				for_each_on_path(name, path, [&](const char* hit) {
-					say(hit);
-					return o.all;
-				});
+				// `hash name=path` comes before the directories.
+				if (o.path.data() == nullptr)
+					if (const char* const given = state.commands().find_given(name, path))
+						say(given, !o.path_only);
+				if (!found || o.all)
+					for_each_on_path(name, path, [&](const char* hit) {
+						say(hit, false);
+						return o.all;
+					});
 			}
 		}
 		if (!found) {

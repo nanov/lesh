@@ -6177,6 +6177,77 @@ TEST(UiPty, EditCommandLineRunsTheEditorOnTheLineAndTakesBackWhatItWrote) {
 	EXPECT_TRUE(shell.wait_for("visual-10")) << shell.seen();
 }
 
+// #418: the same from a .zshrc's lines, and the temporary file is private and
+// gone on every way out: an editor that fails, one that removes it, a Ctrl-C
+// and a SIGHUP to the shell. The editor does not feel a Ctrl-Z.
+TEST(UiPty, EditCommandLineLeavesNoFileBehind) {
+	const scratch_home home{kRc};
+	const std::string files = home.path() + "/files";
+	ASSERT_EQ(::mkdir(files.c_str(), 0700), 0);
+	const std::string editor = home.path() + "/editor.sh";
+	{
+		std::ofstream script{editor};
+		script << "#!/bin/sh\n"
+		          "read line < \"$1\"\n"
+		          "case $line in\n"
+		          "*slow*) echo editing-$((40 + 2)); n=0; while [ $n -lt 600 ]; do sleep 0.05; n=$((n + 1)); done ;;\n"
+		          "*fail*) echo 'echo failed-$((3 + 4))' > \"$1\"; exit 3 ;;\n"
+		          "*stop*) echo stopping-$((40 + 2)); read go; echo 'echo went-$((2 + 3))' > \"$1\" ;;\n"
+		          "*gone*) rm \"$1\" ;;\n"
+		          "*) echo \"echo mode-$(ls -l \"$1\" | cut -c1-10)\" > \"$1\" ;;\n"
+		          "esac\n";
+	}
+	ASSERT_EQ(::chmod(editor.c_str(), 0755), 0);
+	{
+		std::ofstream rc{home.path() + "/.leshrc", std::ios::app};
+		rc << "unset VISUAL\nEDITOR='" << editor << "'\nTMPDIR='" << files
+		   << "'\nautoload -Uz edit-command-line; zle -N edit-command-line; "
+		      "bindkey '^X^Y' edit-command-line\n";
+	}
+	const auto left = [&] {
+		std::size_t count = 0;
+		for ([[maybe_unused]] const auto& one : std::filesystem::directory_iterator{files})
+			++count;
+		return count;
+	};
+	const auto emptied = [&] {
+		for (int tries = 0; tries < 600 && left() != 0; ++tries)
+			std::this_thread::sleep_for(std::chrono::milliseconds{50});
+		return left() == 0;
+	};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt));
+	const std::string key = "\x18\x19";
+
+	shell.type("line" + key);
+	ASSERT_TRUE(shell.wait_for_uncoloured("echo mode--rw-------")) << shell.seen();
+	EXPECT_EQ(left(), 0u);
+	shell.type("\x15" "fail" + key);
+	ASSERT_TRUE(shell.wait_for_uncoloured("echo failed-$((3 + 4))")) << shell.seen();
+	EXPECT_EQ(left(), 0u);
+	shell.type("\x15" "stop" + key);
+	ASSERT_TRUE(shell.wait_for("stopping-42")) << shell.seen();
+	shell.type("\x1a" "\r");
+	ASSERT_TRUE(shell.wait_for_uncoloured("echo went-$((2 + 3))")) << shell.seen();
+	EXPECT_EQ(left(), 0u);
+	shell.type("\x15" "gone" + key);
+	// The fifth prompt: the shell has the terminal again, so the Ctrl-U is its key.
+	ASSERT_TRUE(shell.wait_for(kPrompt, 5)) << shell.seen();
+	shell.type("\x15" "echo after-$((4 + 4))\r");
+	ASSERT_TRUE(shell.wait_for("after-8")) << shell.seen();
+	EXPECT_EQ(left(), 0u);
+	shell.type("slow" + key);
+	ASSERT_TRUE(shell.wait_for("editing-42")) << shell.seen();
+	EXPECT_EQ(left(), 1u);
+	shell.type("\x03");
+	ASSERT_TRUE(emptied());
+	shell.type("\x15" "slow" + key);
+	ASSERT_TRUE(shell.wait_for("editing-42", 2)) << shell.seen();
+	ASSERT_EQ(::kill(shell.child(), SIGHUP), 0);
+	EXPECT_TRUE(emptied());
+}
+
 // `$WORDCHARS` is pushed to the editor when the shell writes it (#374): Alt-b
 // stops where the value says from the next line on, and unset is the default.
 // The `$((7))` makes what the line prints differ from what was typed.

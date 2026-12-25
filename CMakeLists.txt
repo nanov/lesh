@@ -450,6 +450,8 @@ add_library(lesh_runtime STATIC
 	src/runtime/builtin_disable.cpp
 	src/runtime/builtin_datetime.cpp
 	src/runtime/builtin_echoti.cpp
+	src/runtime/builtin_zcompile.cpp
+	src/runtime/url_quote.cpp
 	src/runtime/builtin_zselect.cpp
 	src/runtime/terminfo.cpp
 	src/runtime/builtin_stat.cpp
