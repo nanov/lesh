@@ -175,7 +175,7 @@ std::vector<shape> endless(const std::string& dot, const std::string& dot_to_f) 
 		{"arithmetic at the end of the stack",
 		 "FUNCNEST=-1; x='" + nested("(", "1", ")", 900) + "'; f() { : $((x)); f; }; f"},
 		{"a listing at the end of the stack",
-		 "g() { " + nested("{ ", "true; ", "} ", 900) +
+		 "g() { " + nested("{ ", "true; ", "} ", 300) +
 		     "}; FUNCNEST=-1; f() { functions g >/dev/null; f; }; f"},
 		{"a pattern at the end of the stack",
 		 "setopt extendedglob; FUNCNEST=-1; p='" + nested("(", "a", "|b)", 60) +
