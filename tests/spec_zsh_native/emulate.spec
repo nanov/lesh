@@ -1,6 +1,5 @@
-# `emulate` (#286), in the lesh preset (#329), against `zsh -f`. A case that
-# ends by printing the emulation starts with `emulate zsh`, since a plain lesh
-# says `lesh` where zsh says `zsh` (D10). These cases predate
+# `emulate` (#286), in the lesh preset (#329), against `zsh -f`. A plain
+# lesh answers `zsh`, as zsh does (#486). These cases predate
 # `[[` (#320), so an option is read off `setopt`'s listing, which zsh measures from
 # the defaults of the emulation in force: after `emulate sh`, an on `banghist`
 # is listed and an on `shwordsplit` is not. `opts` filters the listing to the
@@ -9,21 +8,15 @@
 
 # --- the emulation in force -----------------------------------------------------
 
---- emulate with no operand names the emulation [divergence: zsh prints zsh first; a plain lesh is in the lesh preset and says so (#329, D10)]
+--- emulate with no operand names the emulation
 emulate; emulate sh; emulate; emulate ksh; emulate; emulate csh; emulate; emulate zsh; emulate
-=== expect
-lesh
-sh
-ksh
-csh
-zsh
 
---- a name is read as zsh reads a shell's name [divergence: zsh reads bash as sh and an unknown name as zsh; lesh has a bash preset and reads an unknown name as lesh (#329, D3)]
+--- a name is read as zsh reads a shell's name [divergence: zsh reads bash as sh; lesh has a bash preset (#329, D3)]
 emulate bash; emulate; emulate rksh; emulate; emulate whatever; emulate
 === expect
 bash
 ksh
-lesh
+zsh
 
 --- a name zsh's letter rule knows is read the same
 emulate rksh; emulate; emulate sh5; emulate; emulate csh; emulate; emulate zsh; emulate

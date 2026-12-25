@@ -124,3 +124,15 @@ setopt shwordsplit; f() { print $#: "$@" }; foo2='bar bar'; f x${:- foo }y; f x$
 
 --- an unknown flag is an error in flags
 (print ${(Y)a}); print after
+
+--- a padding width that is empty is 0, and a minus sign is dropped (#486)
+f() { :; }; e=; a=xyz; echo "[${(l.$(f)..-.)a}]" "[${(l.$e..-.)a}]" "[${(l..)a}]" "[${(r. ..-.)a}]" "[${(l.-5..-.)a}]" "[${(l.0..-.)a}]"; a=xyzxx; echo "[${(I..)a#x}]"
+
+--- ^ behind the flags gives every element the text around it (#486)
+typeset -A H=(b 1 a 2 c 3); print -l F\ ${(ok)^H}; a=(b a); print -l F${(o)^a}x; b=(1 2); print -l ${(o)^a}-${(O)^b}; print -l F\ ${^${(ok)H}}; print -l q${(kv)^H}q | sort
+
+--- ^ behind the flags keeps an empty element, and an empty Array takes the word
+a=(x '' y); print -l F${(o)^a}G F${(@)^a}G "F${(@)^a}"; a=(); print -l q${(o)^a}q z
+
+--- ^ behind flags with arguments that hold one
+a=(x y); print -l q${(j:^:)a}q q${(j:)^:)a}q q${(U)a:#(X|Y)^x}q q${(l:5::^:)^a}q ${(r:3::-:)^a}q; s=a,,b; print -l q${(s:,:)^s}q q${(@s:,:)^s}q; s="a b"; print -l q${(U)=^s}q q${(U)^=s}q

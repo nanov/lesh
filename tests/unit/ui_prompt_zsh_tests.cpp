@@ -132,7 +132,13 @@ TEST(UiPromptZsh, ColoursAreXtermSgr) {
 TEST(UiPromptZsh, AttributesAndClearing) {
 	const fixture f;
 	EXPECT_EQ(f.render("%B%b%U%u%S%s%E"),
-	          "\x1b[1m\x1b[22m\x1b[4m\x1b[24m\x1b[7m\x1b[27m\x1b[K");
+	          "\x1b[1m\x1b[0m\x1b[4m\x1b[24m\x1b[7m\x1b[27m\x1b[K");
+	// `%b` resets, and sets again what the other escapes have on (#486).
+	EXPECT_EQ(f.render("%F{red}%K{4}%S%U%Ba%bb"),
+	          "\x1b[31m\x1b[44m\x1b[7m\x1b[4m\x1b[1m\x1b[7m\x1b[4m\x1b[31m\x1b[44ma"
+	          "\x1b[0m\x1b[7m\x1b[4m\x1b[31m\x1b[44mb");
+	EXPECT_EQ(f.render("%Ba%Ub%uc"), "\x1b[1ma\x1b[4mb\x1b[24m\x1b[1mc");
+	EXPECT_EQ(f.render("%F{red}%f%U%u%Ba%bb"), "\x1b[31m\x1b[39m\x1b[4m\x1b[24m\x1b[1ma\x1b[0mb");
 }
 
 TEST(UiPromptZsh, LiteralsAndZeroWidthMarkers) {

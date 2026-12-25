@@ -279,7 +279,8 @@ public:
 	// runs on the terminal - the frame erased and the editor parked, as for
 	// `bind -x` - and answers with its status. False, and the caller runs it in
 	// place, with no host, outside a task, or where the coroutine cannot yield.
-	bool suspend_command(lua_State* L, std::string_view source);
+	// With `is_file`, `source` is `lesh.source`'s path.
+	bool suspend_command(lua_State* L, std::string_view source, bool is_file = false);
 	// `lesh.api.run` with no host to suspend to (#361): reads the spec at
 	// arguments 1 and 2 and runs it to its end, into a buffer this keeps. Phase
 	// 2 of the binding: never raises, and nothing it makes outlives it but the

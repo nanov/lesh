@@ -809,6 +809,15 @@ private:
 			++pairs;
 			return zsh_if_step::closed;
 		}
+		// A word that closes something else leaves the body empty: in `if a; then
+		// b; else if c; d; fi` the one `fi` is the outer `if`'s, and `d` part of
+		// the inner test (#486, oh-my-zsh's gallois theme).
+		if (_short_loops && peek_reserved() != reserved::kw_then &&
+		    peek().kind == token_kind::word && at_list_terminator()) {
+			_scratch.push(if_body(defect));
+			++pairs;
+			return zsh_if_step::closed;
+		}
 		return zsh_if_step::none;
 	}
 

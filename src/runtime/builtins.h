@@ -258,7 +258,7 @@ struct builtin_descriptor {
 // `getopts` is regular and not special: POSIX 2.14 lists it nowhere in the
 // special set, so its failure must not exit a non-interactive shell - `getopts`
 // with too few operands has to report and carry on, the way dash does.
-inline constexpr std::array<builtin_descriptor, 104> kBuiltinTable = {{
+inline constexpr std::array<builtin_descriptor, 106> kBuiltinTable = {{
 	// POSIX XCU 2.14, the special builtins. The list is closed and the membership
 	// matters: a failure in one of these exits a non-interactive shell, and
 	// assignments preceding one persist.
@@ -510,6 +510,10 @@ inline constexpr std::array<builtin_descriptor, 104> kBuiltinTable = {{
 	 "zsystem flock [-er] [-t seconds] [-i seconds] [-f name] file | flock -u fd | supports name"},
 	{"echoti", builtin_kind::regular, builtin_home::table, builtin_report::name,
 	 "echoti capability [parameter...]"},
+	{"compctl", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "compctl [option...] [command...]"},
+	{"echotc", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "echotc capability [parameter...]"},
 	{"zselect", builtin_kind::regular, builtin_home::table, builtin_report::name,
 	 "zselect [-rwe] [-t hundredths] [-a array] [-A assoc] [fd...]"},
 	{"private", builtin_kind::regular, builtin_home::table, builtin_report::name,
@@ -542,8 +546,8 @@ inline constexpr std::array<builtin_descriptor, 104> kBuiltinTable = {{
 }};
 // The rows only some presets have: zsh's alone, then `enable` and `history`,
 // zsh's and bash's, then bash's alone.
-inline constexpr size_t kZshBuiltins = 28;
-inline constexpr size_t kModuleBuiltins = 15;  // the last of them
+inline constexpr size_t kZshBuiltins = 30;
+inline constexpr size_t kModuleBuiltins = 17;  // the last of them
 inline constexpr size_t kSharedBuiltins = 2;
 inline constexpr size_t kBashBuiltins = 8;
 // The table without bash's own rows: what `help`, the completer and a shell in
@@ -903,6 +907,20 @@ public:
 	virtual void push_line(std::string_view text) = 0;
 	virtual bool pop_line(tl::string& out) = 0;
 
+	// `zle -F fd handler` (#486): while the line is edited and `fd` has
+	// something to read, `function` runs with the descriptor as its argument.
+	struct descriptor_watch {
+		int fd = -1;
+		bool widget = false;  // -w: `name` is a widget
+		tl::small_string name;
+		tl::small_string function;
+	};
+	// One of the same descriptor replaces it.
+	virtual void watch(descriptor_watch&& one) = 0;
+	// False when nothing watched it.
+	virtual bool unwatch(int fd) = 0;
+	[[nodiscard]] virtual std::span<const descriptor_watch> watches() const noexcept = 0;
+
 protected:
 	editor_console() = default;
 };
@@ -1125,6 +1143,8 @@ builtin_result builtin_syswrite(shell_state& state, char** argv);
 builtin_result builtin_sysopen(shell_state& state, char** argv);
 builtin_result builtin_sysseek(shell_state& state, char** argv);
 builtin_result builtin_echoti(shell_state& state, char** argv);
+builtin_result builtin_echotc(shell_state& state, char** argv);
+builtin_result builtin_compctl(shell_state& state, char** argv);
 builtin_result builtin_zselect(shell_state& state, char** argv);
 builtin_result builtin_zsystem(shell_state& state, char** argv);
 // The C library reads $TZ from the process; a script may have set the shell's.
@@ -1132,10 +1152,14 @@ void use_shell_time_zone(const shell_state& state);
 // Whether `name`, a null one included, is a parameter's; said in `who`'s name
 // if not.
 [[nodiscard]] bool names_parameter(std::string_view who, const char* name);
+// The question alone: a name, `name[subscript]` or a positional parameter.
+[[nodiscard]] bool is_parameter_place(std::string_view name) noexcept;
 // A module builtin's answer in the parameter its caller named - `name` or
 // `name[subscript]` - as zsh assigns it: `status`, or the refusal reported.
 builtin_result give_scalar(shell_state& state, std::string_view name, std::string_view value,
                            int status = 0);
+builtin_result give_array(shell_state& state, std::string_view name,
+                          std::span<const std::string_view> values, int status = 0);
 builtin_result give_array(shell_state& state, std::string_view name,
                           std::span<const tl::small_string> values, int status = 0);
 // `name` becomes a hash of these keys and values, by turns.

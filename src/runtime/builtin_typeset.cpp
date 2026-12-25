@@ -1401,14 +1401,16 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 				continue;
 			}
 			// bash declares what nothing has assigned too: $SECONDS, $SHELLOPTS.
-			if (std::string_view value; bash_shell && (row == nullptr || !row->assigned) &&
+			if (std::string_view value; (row == nullptr || !row->assigned) &&
+			                            (bash_shell || state.like_zsh()) &&
 			                            state.computed_value(name, value)) {
 				const shell_state::variable_row computed{
 					.name = name, .value = value, .assigned = true,
 					.exported = row != nullptr && row->exported,
 					.readonly = state.is_bash_option_list(name)};
 				described d = describe(state, computed);
-				if (name == "RANDOM" || name == "SECONDS" || name == "SRANDOM" || name == "BASHPID")
+				if (name == "RANDOM" || name == "SECONDS" || name == "SRANDOM" || name == "BASHPID" ||
+				    name == "COLUMNS" || name == "LINES")
 					d.attrs |= attr::attr_integer;
 				put_declaration(out, state, d, o.print_style);
 				continue;
@@ -1584,6 +1586,9 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 				return refuse_scalar(state, who, name);
 			}
 		}
+		// `typeset -g BUFFER`: the editor's own name, declared and not written (#486).
+		if (!has_value && op == nullptr && !make_local && state.answered_by_editor(name)) [[unlikely]]
+			continue;
 		const bool hides = o.is_private && make_local;
 		if (hides && (op == nullptr || !op->subscripted) &&
 		    (state.binding_level(name) == state.scope_level() ||
@@ -2362,7 +2367,7 @@ int option_row_named(std::string_view word, bool& enable) {
 //
 // NAME is read by zsh_opt::emulation_named (#329, D3): lesh, zsh, bash, sh,
 // ksh and csh by name, `dash` as sh, then zsh's first letter, and anything
-// else is lesh - which `emulate` alone then prints. The single-letter invocation flags zsh also takes
+// else is lesh, for which `emulate` alone prints zsh. The single-letter invocation flags zsh also takes
 // here (`-x`, `-e`, ...) are refused: zsh's letters are not sh's, and lesh's
 // command line reads sh's.
 int run_emulate(shell_state& state, char** argv, source_runner run, void* self) {
@@ -2389,7 +2394,10 @@ int run_emulate(shell_state& state, char** argv, source_runner run, void* self) 
 	}
 	if (*word == nullptr) {
 		output_sink out{state.captured_output()};
-		out.put(zsh_opt::emulation_name(state.current_emulation().shell));
+		// The lesh preset runs scripts as zsh does, and says so (#486): plugins go
+		// on only for zsh. $LESH_VERSION tells the two apart.
+		const emulation shell = state.current_emulation().shell;
+		out.put(zsh_opt::emulation_name(shell == emulation::lesh ? emulation::zsh : shell));
 		out.put('\n');
 		return 0;
 	}

@@ -66,3 +66,7 @@ repeat 2 echo x
 
 --- the sh emulation takes the short forms once shortloops is set
 emulate sh -c 'setopt shortloops; eval "for x in a b; echo \$x"; eval "repeat 2 echo r"'
+
+--- an else followed by a short if shares one fi (#486)
+f() { if [[ 1 -le 0 ]]; then echo a; else if true; echo b; fi; }; f
+g() { if false; then echo a; else if false; echo b; fi; echo "after $?" }; g

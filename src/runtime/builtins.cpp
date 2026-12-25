@@ -2338,47 +2338,6 @@ static builtin_result builtin_builtin(shell_state& state, char** argv) {
 	return {1};
 }
 
-static builtin_result builtin_unfunction(shell_state& state, char** argv) {
-	int status = 0;
-	size_t i = 1;
-	bool match = false;
-	for (; argv[i] != nullptr && argv[i][0] == '-' && argv[i][1] != '\0'; ++i) {
-		if (std::strcmp(argv[i], "--") == 0) {
-			++i;
-			break;
-		}
-		for (const char* c = argv[i] + 1; *c != '\0'; ++c) {
-			if (*c != 'm') {
-				report_zsh("unfunction", "bad option: -%c", *c);
-				return kZshRefused;
-			}
-			match = true;
-		}
-	}
-	if (argv[i] == nullptr) {
-		report_zsh("unfunction", "not enough arguments");
-		return kZshRefused;
-	}
-	for (; match && argv[i] != nullptr; ++i) {
-		// The names first: taking one away changes the list.
-		tl::vector<tl::string> gone;
-		for (const std::string_view name : state.function_names())
-			if (state.name_matches(argv[i], name))
-				gone.emplace_back(name);
-		for (const tl::string& name : gone)
-			state.unset_function(name.view());
-	}
-	for (; argv[i] != nullptr; ++i) {
-		if (!state.has_function(argv[i])) {
-			report_zsh("unfunction", "no such hash table element: %s", argv[i]);
-			status = 1;
-			continue;
-		}
-		state.unset_function(argv[i]);
-	}
-	return {status};
-}
-
 // zsh's `unset 'name[subscript]'`: an Array's element becomes the empty string,
 // a range one empty element, a string loses the characters. Nothing there is no
 // error; a subscript of 0, or no number, is. `$i` reads as `i`, which is what
@@ -4857,6 +4816,9 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 		const bool yes = got.view() == "y" || got.view() == "Y";
 		const std::string_view value = !parsed.opts.query ? got.view() : yes ? "y" : "n";
 		note_value(value);
+		if (like_zsh && !is_name(target))
+			return give_scalar(state, target, value,
+			                   parsed.opts.query ? (yes ? 0 : 1) : (read == want ? 0 : 1));
 		if (!state.set(target, value)) {
 			shell_state::report_readonly("read", target);
 			return {2};
@@ -4953,6 +4915,10 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 				return {status};
 		}
 		const std::string_view target = first_name.empty() ? std::string_view{"reply"} : first_name;
+		if (like_zsh)
+			return give_array(state, target,
+			                  std::span<const std::string_view>{elements.data(), elements.size()},
+			                  status);
 		if (!state.set_array(target, std::span<const std::string_view>{elements.data(), elements.size()})) {
 			shell_state::report_readonly("read", target);
 			return {2};
@@ -4988,10 +4954,12 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 		if (assign_none && like_zsh) [[unlikely]]
 			continue;
 		if (!is_name(name)) {
-			// zsh's `read 2`: a positional parameter.
-			if (like_zsh && state.assign_positional(name, value, false))
-				continue;
-			return refuse_name(state, "read", name);
+			if (!like_zsh)
+				return refuse_name(state, "read", name);
+			// zsh's `read 2`, `read 'a[3]'` and `read 'h[key]'`.
+			if (const builtin_result given = give_scalar(state, name, value); given.status != 0)
+				return given;
+			continue;
 		}
 		// Fewer fields than variables: the surplus variables are assigned the empty
 		// string rather than left alone.
@@ -5273,6 +5241,10 @@ constexpr int kGetoptsAborts = -1;  // a name zsh's error abort refused
 int getopts_step(shell_state& state, char** argv, bool& refused) {
 	const auto write = [&state, &refused](std::string_view name, std::string_view value) {
 		const bool named = is_name(name);
+		if (!named && state.like_zsh()) {
+			refused = give_scalar(state, name, value).status != 0 || refused;
+			return;
+		}
 		if (!named || !(name == "OPTARG" ? state.set_for_getopts(name, value)
 		                                 : state.set(name, value))) {
 			if (named)
@@ -5303,7 +5275,7 @@ int getopts_step(shell_state& state, char** argv, bool& refused) {
 		return 2;
 	}
 	const std::string_view name{argv[2]};
-	if (!is_name(name)) {
+	if (!is_name(name) && !(state.like_zsh() && is_parameter_place(name))) {
 		if (state.like_zsh()) {
 			// zsh minds the name when it has an option to put there.
 			const getopts_arguments args{state, argv};
@@ -6785,7 +6757,7 @@ constexpr entry kBuiltins[] = {
 	{"continue", builtin_continue},
 	{"return", builtin_return}, {"shift", builtin_shift},
 	{"alias", builtin_alias}, {"unalias", builtin_unalias, kUnalias.view()},
-	{"unfunction", builtin_unfunction}, {"builtin", builtin_builtin},
+	{"unfunction", builtin_unhash}, {"builtin", builtin_builtin},
 	{"bind", builtin_bind, kBind.view()}, {"prompt", builtin_prompt, kPrompt.view()},
 	{"leshper", builtin_leshper}, {"bindkey", builtin_bindkey}, {"zle", builtin_zle},
 	{"read", builtin_read, kRead.view()}, {"times", builtin_times},
@@ -6801,7 +6773,8 @@ constexpr entry kBuiltins[] = {
 	{"strftime", builtin_strftime}, {"zstat", builtin_zstat}, {"stat", builtin_zstat},
 	{"syserror", builtin_syserror}, {"sysread", builtin_sysread}, {"syswrite", builtin_syswrite},
 	{"sysopen", builtin_sysopen}, {"sysseek", builtin_sysseek}, {"zsystem", builtin_zsystem},
-	{"echoti", builtin_echoti}, {"zselect", builtin_zselect}, {"private", builtin_typeset},
+	{"echoti", builtin_echoti}, {"echotc", builtin_echotc},
+	{"compctl", builtin_compctl}, {"zselect", builtin_zselect}, {"private", builtin_typeset},
 	{"type", utility::type},
 	{"ulimit", utility::ulimit}, {"umask", utility::umask},
 	{"print", builtin_print}, {"printf", builtin_printf},

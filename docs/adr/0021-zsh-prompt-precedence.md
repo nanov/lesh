@@ -71,8 +71,10 @@ from `> `) is the choice. A set `PROMPT` alone no longer counts, because the
 seeding sets it.
 
 **Bytes.** Colours and attributes are written as xterm SGR, independent of
-`$TERM`: `%b` is `ESC[22m` where zsh writes terminfo's `sgr0` and replays the
-remaining attributes. Width is lesh's grapheme width, escape sequences
+`$TERM`. `%b` is `ESC[0m` and then the attributes and colours other `%`
+escapes still have on, as in zsh (#486; it was `ESC[22m`, which kept a colour a
+theme had written raw as `%{$fg[red]%}`). Those are written again after `%B`,
+`%u` and `%s` too. Width is lesh's grapheme width, escape sequences
 counting zero, so `%{...%}` is accepted and changes nothing.
 
 **The right prompt's placement** follows zsh's defaults: it ends one column

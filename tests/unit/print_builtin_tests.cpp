@@ -126,7 +126,7 @@ TEST_F(PrintTest, DashUWritesToTheDescriptorItNames) {
 TEST_F(PrintTest, TheSlowPathOptions) {
 	EXPECT_EQ(capture("print -R -n a -r 'b\\t'; print -R -e 'c\\t'"), "a -r b\\tc\t\n");
 	EXPECT_EQ(capture("print -m '[0-9]' one 2 three 4"), "2 4\n");
-	EXPECT_EQ(capture("print -o b C a; print -O b C a; print -io b C a"), "C a b\nb a C\na b C\n");
+	EXPECT_EQ(capture("LC_ALL=C; print -o b C a; print -O b C a; print -io b C a"), "C a b\nb a C\na b C\n");
 	EXPECT_EQ(capture("print -C2 a b c; print -aC2 a b c"), "a  c\nb\na  b\nc  \n")
 		<< "across pads every cell outside the last column, as zsh does";
 	EXPECT_EQ(capture("print -X4 'a\\tb'"), "a   b\n");

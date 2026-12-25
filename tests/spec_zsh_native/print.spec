@@ -118,3 +118,6 @@ printf '%b|' '\0123' '\101' '\x41' '\q' 'é'; echo; printf '%s!%5b!\n' abc
 for f in '%5s|' '%-5s|' '%.2s|' '%5.2s|' '%010s|' '%05d|' '%-5d|' '%5d|' '%-05d|' '%5i|'; do
   printf "$f" abc 2>/dev/null; printf "$f" 42; printf "$f" -42; printf "$f" ''; printf "$f"; echo
 done
+
+--- print -P's operands are one text for the attributes (#486)
+TERM=xterm-256color; print -P '%F{yellow}a' '%Bb%bc%f' | od -An -c | tr -d ' \n'

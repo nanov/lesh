@@ -11,6 +11,7 @@
 #include "syntax/parser.h"
 #include "substrate/grapheme.h"
 #include "substrate/high_fd.h"
+#include "substrate/version.h"
 #include "substrate/environ.h"
 #include "substrate/lazy_symbol.h"
 #include "substrate/numeric.h"
@@ -42,6 +43,7 @@
 #include <climits>
 #include <pwd.h>
 #include <fcntl.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/random.h>
 #include <sys/utsname.h>
@@ -1229,8 +1231,9 @@ enum class computed : uint8_t {
 	none, random, seconds, ostype, host, machtype, vendor, cputype, username, logname, status,
 	argc, oldpwd, epochseconds, epochrealtime, home, shellopts, bashopts,
 	shell, bash_command, eval_context, subshell, bash_path, bash_pid, bash_argv0, srandom,
-	bash_version, bash_machtype, histcmd
+	bash_version, bash_machtype, zsh_version, lesh_version, columns, lines, histcmd
 };
+static_assert(static_cast<unsigned>(computed::histcmd) < 64);  // a bit each in computed_parameters::unset
 
 struct computed_row { std::string_view name; computed what; uint8_t shells; };
 constexpr uint8_t kZshHas = 1, kBashHas = 2;
@@ -1239,6 +1242,9 @@ constexpr uint8_t kZshHas = 1, kBashHas = 2;
 // release whose features scripts may ask for by number, and `lesh` where bash
 // has `release`. $BASH_VERSION is the same as one text.
 constexpr std::string_view kBashVersion[] = {"5", "2", "0", "1", "lesh"};
+// The zsh whose features lesh has (#486). $LESH_VERSION beside it tells a file
+// that this is lesh.
+constexpr std::string_view kZshVersion = "5.9";
 constexpr computed_row kComputedRows[] = {
 	{"RANDOM", computed::random, kZshHas | kBashHas}, {"SECONDS", computed::seconds, kZshHas | kBashHas},
 	{"OSTYPE", computed::ostype, kZshHas | kBashHas}, {"HOST", computed::host, kZshHas},
@@ -1257,6 +1263,8 @@ constexpr computed_row kComputedRows[] = {
 	{"BASH_SUBSHELL", computed::subshell, kBashHas}, {"BASH_ARGV0", computed::bash_argv0, kBashHas},
 	{"SRANDOM", computed::srandom, kBashHas}, {"BASH_VERSION", computed::bash_version, kBashHas},
 	{"MACHTYPE", computed::bash_machtype, kBashHas}, {"HISTCMD", computed::histcmd, kZshHas | kBashHas},
+	{"ZSH_VERSION", computed::zsh_version, kZshHas}, {"LESH_VERSION", computed::lesh_version, kZshHas},
+	{"COLUMNS", computed::columns, kZshHas}, {"LINES", computed::lines, kZshHas},
 };
 constexpr name_filter kComputedNames = [] {
 	name_filter names;
@@ -1351,6 +1359,21 @@ bool shell_state::lookup_missing(std::string_view name, std::string_view& value)
 	return kComputedNames.may_have(name) && lookup_computed(name, value);
 }
 
+// The terminal's columns and rows, zeros without one: a terminal on 0 to 2, or
+// the one the process belongs to, as zsh asks.
+[[gnu::cold, gnu::noinline]] static std::pair<unsigned, unsigned> terminal_measure() noexcept {
+	winsize size{};
+	for (const int fd : {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO})
+		if (::ioctl(fd, TIOCGWINSZ, &size) == 0)
+			return {size.ws_col, size.ws_row};
+	const int fd = ::open("/dev/tty", O_RDONLY | O_NOCTTY | O_CLOEXEC);
+	if (fd < 0)
+		return {0, 0};
+	(void)::ioctl(fd, TIOCGWINSZ, &size);
+	(void)::close(fd);
+	return {size.ws_col, size.ws_row};
+}
+
 bool shell_state::lookup_computed(std::string_view name, std::string_view& value) const {
 	const computed what = computed_named(name, current_emulation().shell);
 	if (what == computed::none || (_computed.unset >> static_cast<unsigned>(what) & 1u) != 0)
@@ -1386,6 +1409,14 @@ bool shell_state::lookup_computed(std::string_view name, std::string_view& value
 			                             static_cast<long long>(passed / 1'000'000'000))
 			             : std::snprintf(text, room, "%.*f", _computed.seconds_digits,
 			                             static_cast<double>(passed) / 1e9);
+			break;
+		}
+		case computed::zsh_version: value = kZshVersion; return true;
+		case computed::lesh_version: value = LESH_VERSION; return true;
+		case computed::columns:
+		case computed::lines: {
+			const auto [columns, lines] = terminal_measure();
+			length = std::snprintf(text, room, "%u", what == computed::columns ? columns : lines);
 			break;
 		}
 		case computed::bash_version:
@@ -1540,6 +1571,45 @@ bool shell_state::lookup_computed(std::string_view name, std::string_view& value
 	if (length < 0)
 		return false;
 	value = std::string_view{text, std::min(static_cast<size_t>(length), room - 1)};
+	return true;
+}
+
+// zsh sets $ZSH_VERSION itself: an exported one of a parent keeps the export
+// and gets this shell's value.
+void shell_state::start_as_zsh(bool interactive) {
+	// A script has no prompt: `[[ -z $PS1 ]]` is how some ask (#486).
+	if (!interactive)
+		for (const std::string_view name : {std::string_view{"PS1"}, std::string_view{"PROMPT"},
+		                                    std::string_view{"PS2"}, std::string_view{"PROMPT2"}})
+			if (variable* const prompt = _vars.find(name);
+			    prompt != nullptr && (prompt->value.view() == "$ " || prompt->value.view() == "> "))
+				prompt->value.clear();
+	for (const auto& [name, value] : {std::pair{std::string_view{"ZSH_VERSION"}, kZshVersion},
+	                                  std::pair{std::string_view{"LESH_VERSION"}, std::string_view{LESH_VERSION}}})
+		if (const variable* const inherited = _vars.find(name);
+		    inherited != nullptr && inherited->value.view() != value)
+			_vars.insert_or_assign(name, variable{value, true});
+}
+
+// `export` and `readonly` of a parameter that is computed but never changes: it
+// becomes a variable with that value.
+[[gnu::cold]] bool shell_state::hold_constant(std::string_view name) {
+	if (!kComputedNames.may_have(name) || !like_zsh())
+		return false;
+	switch (computed_named(name, _emulation.shell)) {
+		case computed::zsh_version:
+		case computed::lesh_version:
+		case computed::ostype:
+		case computed::machtype:
+		case computed::cputype:
+		case computed::vendor:
+		case computed::host: break;
+		default: return false;
+	}
+	std::string_view value;
+	if (!lookup_computed(name, value))
+		return false;
+	_vars.try_emplace(name, value, false);
 	return true;
 }
 
@@ -2284,7 +2354,7 @@ bool shell_state::special_parameter(std::string_view name) const {
 	std::string_view array;
 	return write_hooks::special_tie(name, scalar, array) || name == "IFS" || name == "HOME" ||
 	       name == "OPTIND" || name == "LINENO" || name == "RANDOM" || name == "SECONDS" ||
-	       name == "PS1" || name == "OPTARG" || zsh_array_named(name) != zsh_array::none ||
+	       name == "COLUMNS" || name == "LINES" || name == "PS1" || name == "OPTARG" || zsh_array_named(name) != zsh_array::none ||
 	       computed_hash(name);
 }
 
@@ -2318,7 +2388,7 @@ size_t shell_state::describe_parameter(std::string_view name, char* out,
 	std::string_view array;
 	const bool special_pair = write_hooks::special_tie(name, scalar, array);
 	const bool integer = (attrs & attr_integer) != 0 || name == "OPTIND" || name == "LINENO" ||
-	                     name == "RANDOM" || name == "SECONDS";
+	                     name == "RANDOM" || name == "SECONDS" || name == "COLUMNS" || name == "LINES";
 	put(v.is_hash() ? "association" : v.is_array ? "array" : !integer ? "scalar" : numeric_kind(name) != 0 ? "float" : "integer");
 	if (is_local(name))
 		put("local");
@@ -2554,6 +2624,8 @@ void shell_state::mark_exported(std::string_view name) {
 		note_write(in_environment(*it));
 		return;
 	}
+	if (hold_constant(name)) [[unlikely]]
+		return mark_exported(name);
 	// Exported and UNSET, which is the whole of POSIX's "the export attribute is
 	// set for the given name whether or not it is set". The entry exists to hold
 	// the flag, exactly as mark_readonly's does, and `assigned` false is what keeps
@@ -2578,6 +2650,8 @@ void shell_state::mark_readonly(std::string_view name) {
 		it->readonly = true;
 		return;
 	}
+	if (hold_constant(name)) [[unlikely]]
+		return mark_readonly(name);
 	// Readonly and UNSET: the entry exists only to hold the flag, so lookup() and
 	// the environment block both skip it until something assigns.
 	_vars.try_emplace(name, std::string_view{}, false, true, false);
@@ -2693,7 +2767,7 @@ bool shell_state::unset(std::string_view name) {
 	if (kComputedNames.may_have(name)) [[unlikely]]
 		if (const computed what = computed_named(name, current_emulation().shell);
 		    what != computed::none && !is_readonly(name))
-			_computed.unset |= 1u << static_cast<unsigned>(what);
+			_computed.unset |= uint64_t{1} << static_cast<unsigned>(what);
 	// POSIX: unsetting a readonly variable is an error. Checked before the OPTIND
 	// hook, so a refused `unset OPTIND` does not restart getopts as a side effect
 	// of failing.

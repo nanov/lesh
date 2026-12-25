@@ -65,12 +65,27 @@ builtin_result refused(std::string_view name) {
 	return {1};
 }
 
-bool named_well(std::string_view name, std::string_view who = {}) {
+bool is_plain_name(std::string_view name) noexcept {
 	bool ok = !name.empty() &&
 	          string_utils::is_valid_var_name_first_char(static_cast<unsigned char>(name[0]));
 	for (const char c : name)
 		ok = ok && string_utils::is_valid_var_name_non_first_char(static_cast<unsigned char>(c));
-	if (ok)
+	return ok;
+}
+
+bool is_positional(std::string_view name) noexcept {
+	return !name.empty() && name.find_first_not_of("0123456789") == std::string_view::npos;
+}
+
+// Where the `[` of `name[subscript]` is, or npos.
+std::size_t subscript_start(std::string_view name) noexcept {
+	const std::size_t at = name.ends_with(']') ? name.find('[') : std::string_view::npos;
+	return at != std::string_view::npos && at + 2 < name.size() && is_plain_name(name.substr(0, at))
+	           ? at : std::string_view::npos;
+}
+
+bool named_well(std::string_view name, std::string_view who = {}) {
+	if (is_plain_name(name))
 		return true;
 	report_zsh(who, "not an identifier: %.*s", static_cast<int>(name.size()), name.data());
 	return false;
@@ -78,62 +93,107 @@ bool named_well(std::string_view name, std::string_view who = {}) {
 
 } // namespace
 
+bool is_parameter_place(std::string_view name) noexcept {
+	return is_positional(name) || is_plain_name(name.substr(0, subscript_start(name)));
+}
+
 bool names_parameter(std::string_view who, const char* name) {
 	if (name == nullptr)
 		return true;
 	const std::string_view all{name};
-	if (!all.empty() && all.find_first_not_of("0123456789") == std::string_view::npos)
-		return true;
-	const std::size_t bracket = all.ends_with(']') ? all.find('[') : std::string_view::npos;
-	return named_well(all.substr(0, bracket), who);
+	return is_parameter_place(all) || named_well(all, who);
 }
+
+namespace {
+
+constexpr builtin_result kAborts{1, control_flow::exit_shell, 1, failure_kind::aborts};
+
+// `base[subscript]` gets `values`: a hash's key, an element, or with a comma or
+// a `list` the elements the subscript spans, as `base[subscript]=...` writes it.
+builtin_result give_element(shell_state& state, std::string_view base, std::string_view subscript,
+                            std::span<const std::string_view> values, bool list, int status) {
+	const tl::string text = state.subscript_text(subscript);
+	const auto refuse = [&] {
+		shell_state::report_readonly({}, base);
+		return kAborts;
+	};
+	if (state.is_hash(base)) {
+		if (list) {
+			report_zsh({}, "%.*s: attempt to set slice of associative array",
+			           static_cast<int>(base.size()), base.data());
+			return kAborts;
+		}
+		return state.set_key(base, text.view(), values[0]) ? builtin_result{status} : refuse();
+	}
+	if (text.view() == "@" || text.view() == "*")
+		return (list ? state.set_array(base, values) : state.set(base, values[0]))
+		           ? builtin_result{status} : refuse();
+	// A comma outside brackets makes it a range.
+	std::size_t comma = 0;
+	for (int depth = 0; comma < text.size() && (depth != 0 || text[comma] != ','); ++comma)
+		depth += (text[comma] == '(' || text[comma] == '[') - (text[comma] == ')' || text[comma] == ']');
+	const bool range = comma != text.size();
+	const bool ksh = state.opts().on(zsh_opt::opt::ksharrays);
+	std::int64_t side[2] = {};
+	for (int i = 0; i <= static_cast<int>(range); ++i) {
+		const arithmetic_result r =
+			evaluate(i == 0 ? text.view().substr(0, comma) : text.view().substr(comma + 1), state);
+		if (!r.ok) {
+			report_zsh({}, "%s", r.zsh_error != nullptr ? r.zsh_error : "bad math expression");
+			return kAborts;
+		}
+		side[i] = zsh_opt::subscript_index(r.value, ksh);
+	}
+	if (range && side[0] == 0 && side[1] != 0 && !ksh)
+		side[0] = 1;
+	const bool ok = list || range
+	                    ? state.splice(base, side[0], range ? side[1] : side[0], values)
+	                    : state.set_element(base, side[0], values[0]);
+	return ok ? builtin_result{status} : refuse();
+}
+
+} // namespace
 
 builtin_result give_scalar(shell_state& state, std::string_view name, std::string_view value,
                            int status) {
-	constexpr builtin_result kAborts{1, control_flow::exit_shell, 1, failure_kind::aborts};
-	const std::size_t bracket = name.find('[');
-	if (bracket == std::string_view::npos || !name.ends_with(']')) {
-		if (!name.empty() && name.find_first_not_of("0123456789") == std::string_view::npos)
-			return {state.assign_positional(name, value, false) ? status : 1};
-		if (!named_well(name))
-			return kAborts;
-		return state.set(name, value) ? builtin_result{status} : refused(name);
-	}
-	const std::string_view base = name.substr(0, bracket);
-	if (!named_well(base))
+	const std::size_t bracket = subscript_start(name);
+	if (bracket != std::string_view::npos)
+		return give_element(state, name.substr(0, bracket),
+		                    name.substr(bracket + 1, name.size() - bracket - 2), {&value, 1}, false,
+		                    status);
+	if (is_positional(name))
+		return {state.assign_positional(name, value, false) ? status : 1};
+	if (!named_well(name))
 		return kAborts;
-	const tl::string subscript =
-		state.subscript_text(name.substr(bracket + 1, name.size() - bracket - 2));
-	if (state.is_hash(base))
-		return state.set_key(base, subscript.view(), value) ? builtin_result{status} : refused(base);
-	const arithmetic_result r = evaluate(subscript.view(), state);
-	if (!r.ok) {
-		report_zsh({}, "%s", r.zsh_error != nullptr ? r.zsh_error : "bad math expression");
+	return state.set(name, value) ? builtin_result{status} : refused(name);
+}
+
+builtin_result give_array(shell_state& state, std::string_view name,
+                          std::span<const std::string_view> values, int status) {
+	const std::size_t bracket = subscript_start(name);
+	if (bracket != std::string_view::npos)
+		return give_element(state, name.substr(0, bracket),
+		                    name.substr(bracket + 1, name.size() - bracket - 2), values, true,
+		                    status);
+	if (!named_well(name))
 		return kAborts;
-	}
-	const std::int64_t index =
-		zsh_opt::subscript_index(r.value, state.opts().on(zsh_opt::opt::ksharrays));
-	return state.set_element(base, index, value) ? builtin_result{status} : refused(base);
+	return state.set_array(name, values) ? builtin_result{status} : refused(name);
 }
 
 builtin_result give_array(shell_state& state, std::string_view name,
                           std::span<const tl::small_string> values, int status) {
-	if (values.size() == 1 && name.ends_with(']'))
-		return give_scalar(state, name, values[0].view(), status);
-	if (!named_well(name))
-		return {1, control_flow::exit_shell, 1, failure_kind::aborts};
 	tl::vector<std::string_view> views;
 	views.reserve(values.size());
 	for (const tl::small_string& value : values)
 		views.push_back(value.view());
-	return state.set_array(name, {views.data(), views.size()}) ? builtin_result{status}
-	                                                            : refused(name);
+	return give_array(state, name, std::span<const std::string_view>{views.data(), views.size()},
+	                  status);
 }
 
 builtin_result give_hash(shell_state& state, std::string_view name,
                          std::span<const tl::small_string> pairs, int status) {
 	if (!named_well(name))
-		return {1, control_flow::exit_shell, 1, failure_kind::aborts};
+		return kAborts;
 	if (!state.unset(name) || !state.make_hash(name))
 		return refused(name);
 	for (std::size_t i = 0; i + 1 < pairs.size(); i += 2)

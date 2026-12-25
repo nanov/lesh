@@ -60,7 +60,7 @@ struct key_bindings::slot {
 	enum class phase : std::uint8_t { idle, running, requested, waiting, ready, sleeping, joining };
 	// What a `ready` slot is resumed with: `lesh.run`'s answer, nothing, or a
 	// job's (`job:wait`).
-	enum class answer : std::uint8_t { run, none, job, status };
+	enum class answer : std::uint8_t { run, none, job, status, sourced };
 	phase at = phase::idle;
 	answer owed = answer::run;
 	std::uint32_t index = 0;
@@ -524,6 +524,14 @@ std::int32_t key_bindings::resume_action(lesh_editor* editor, const lesh_invocat
 		lua_pushinteger(s.thread, s.outcome.code);
 		answers = 1;
 	}
+	else if (s.owed == slot::answer::sourced) {
+		lua_pushboolean(s.thread, static_cast<int>(s.outcome.started));
+		answers = 1;
+		if (!s.outcome.started) {
+			lua_pushlstring(s.thread, s.outcome.error.data(), s.outcome.error.size());
+			answers = 2;
+		}
+	}
 	else if (s.owed == slot::answer::job) {
 		answers = jobs::push_wait_answer(s.thread, s.handle_ref, s.timed_out);
 		luaL_unref(self._L, LUA_REGISTRYINDEX, s.handle_ref);
@@ -812,17 +820,18 @@ const run_outcome& key_bindings::run_now(lua_State* L) noexcept {
 	return _blocking_outcome;
 }
 
-bool key_bindings::suspend_command(lua_State* L, std::string_view source) {
+bool key_bindings::suspend_command(lua_State* L, std::string_view source, bool is_file) {
 	if (_host == nullptr || lua_isyieldable(L) == 0)
 		return false;
 	slot* const each = running_slot(L);
 	if (each == nullptr)
 		return false;
 	each->at = slot::phase::requested;
-	each->owed = slot::answer::status;
+	each->owed = is_file ? slot::answer::sourced : slot::answer::status;
 	each->spec.clear();
 	each->spec.tty = true;
 	each->spec.command.emplace(source);
+	each->spec.command_is_file = is_file;
 	return true;
 }
 

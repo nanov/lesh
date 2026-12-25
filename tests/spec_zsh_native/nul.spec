@@ -99,3 +99,6 @@ setopt posixstrings; print -r a$'b\0c'd | od -c | head -1; x=$'b\0c'; print $#x;
 
 --- posixstrings ends with the function that set it
 f() { setopt localoptions posixstrings; print -r $'a\0b' | od -An -c }; f; print -r $'a\0b' | od -An -c
+
+--- sorting with a NUL in every place, folded and in reverse
+a=($'b\0a' b $'a\0z' $'b\0' B $'B\0a' $'b\0A' bb a $'\0'); print -r -- ${(qqqq)${(o)a}}; print -r -- ${(qqqq)${(O)a}}; b=($'B\0b' $'b\0A' $'a\0z' $'A'); print -r -- ${(qqqq)${(oi)b}}; print -r -- ${(qqqq)${(on)a}}; print -oN -- $a | od -c

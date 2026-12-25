@@ -154,3 +154,15 @@ autoload lazy; print -r -- "[$functions[lazy]]"
 --- functions: an assignment before a declaration is taken back whole
 v=0; v=1 readonly v; v=2; echo $v; x=0; x=5 export x; typeset -p x; u=1 readonly u; echo ${u-none}
 z=0; z=1 typeset -i z; typeset -p z; f() { local l=0; l=1 readonly l; l=4; echo $l; }; f
+
+--- a function of zsh's own that lesh does not bring loads from the installed zsh (#486)
+[[ -n $LESH_VERSION ]] && fpath=(); cd /; autoload -Uz vcs_info; vcs_info; print "[$vcs_info_msg_0_]" $+functions[VCS_INFO_get_cmd]; print ${(M)fpath:#/usr/share/zsh/5.9/functions}
+
+--- a definition's name is expanded like a command's word (#486)
+function {pp,is}_x() { echo $0; }; pp_x; is_x; W="a1 b1"; function ${=W} { echo "n $0"; }; a1; b1
+"q w"() { echo qw; }; 'q w'; e\ f() { echo ef; }; "e f"; n=(a b); function x$^n { echo $0; }; xa; xb
+function "x"y { echo $0; }; xy; (function a* { :; }; echo not here) 2>/dev/null; echo $?
+
+--- unfunction -m, -- and its errors (#486)
+f1() { :; }; f2() { :; }; g() { :; }; unfunction -m 'f*'; echo $? ${(ok)functions}; unfunction -m "zz*"; echo $?
+unfunction -- g; echo $? ${#functions}; unfunction; echo $?; unfunction -m; echo $?; unfunction -x f1; echo $?; unfunction no; echo $?

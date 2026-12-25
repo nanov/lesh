@@ -279,6 +279,7 @@ TEST_F(LuaCheck, CountsAndStubsWhatReachesOutsideTheProcess) {
 	ASSERT_TRUE(run("lesh.opt.noclobber = true\n"
 	                "lesh.alias{ ll = 'ls -l' }\n"
 	                "assert(lesh.cmd('touch " + marker + "') == 0)\n"
+	                "assert(lesh.source('/no/such/file') == true)\n"
 	                "local job, why = lesh.job{ 'touch', '" + marker + "' }\n"
 	                "assert(job == nil and why:find('not started'))\n"
 	                "local t = lesh.timer(5, function() end)\n"
@@ -291,11 +292,12 @@ TEST_F(LuaCheck, CountsAndStubsWhatReachesOutsideTheProcess) {
 	EXPECT_EQ(counts.options, 1u);
 	EXPECT_EQ(counts.aliases, 1u);
 	EXPECT_EQ(counts.commands, 1u);
+	EXPECT_EQ(counts.sources, 1u);
 	EXPECT_EQ(counts.jobs, 1u);
 	EXPECT_EQ(counts.timers, 2u);
 	EXPECT_EQ(counts.keys, 1u);
 	EXPECT_EQ(counts.summary(), "1 option, 1 alias, 1 key, 2 timers (not started), "
-	                            "1 job (not started), 1 lesh.cmd (not run)");
+	                            "1 job (not started), 1 lesh.cmd (not run), 1 lesh.source (not run)");
 }
 
 TEST_F(LuaCheck, LeshRunAnswersWithoutRunning) {

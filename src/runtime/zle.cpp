@@ -285,6 +285,7 @@ constexpr widget_row kLine[] = {
 	{"digit-argument", "vi_digit_argument"},
 	// editing
 	{"self-insert", "self_insert"},
+	{"magic-space", "self_insert"},  // a space; no history expansion on it
 	{"backward-delete-char", "delete_backward_char"},
 	{"vi-backward-delete-char", "delete_backward_char"},
 	{"backward-kill-word", "delete_backward_word"},

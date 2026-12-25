@@ -63,7 +63,7 @@ the guard already clears around every `req:superseded()` park, so a reactor
 costs no extra write per slice.
 
 What a kind may do is one table, `refusal(context, needs)`, with four needs:
-`fork` (`lesh.cmd`, `lesh.run`, `lesh.job`), `wait` (`lesh.sleep`,
+`fork` (`lesh.cmd`, `lesh.source`, `lesh.run`, `lesh.job`), `wait` (`lesh.sleep`,
 `lesh.async`, `job:wait`), `replace` (`lesh.prompt.set` inside the render it
 would replace) and `reload`. A verb asks `refuse_unless_allowed(L, current,
 need, "lesh.x")`, which raises `"lesh.x is not available in a reactor: it must

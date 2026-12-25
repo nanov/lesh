@@ -523,8 +523,10 @@ int start_shell(int argc, char** argv, const char* own_path) {
 	    preset == lesh::runtime::emulation::sh || preset == lesh::runtime::emulation::ksh ||
 	    preset == lesh::runtime::emulation::bash)
 		state.untie_specials();
-	if (state.like_zsh())
+	if (state.like_zsh()) {
 		state.step_shell_level(1);
+		state.start_as_zsh(interactive);
+	}
 	{
 		const auto& table = lesh::runtime::shell_state::option_table();
 		for (size_t i = 0; i < table.size(); ++i)
@@ -583,6 +585,12 @@ int start_shell(int argc, char** argv, const char* own_path) {
 	// one the command line named.
 	if (interactive && state.current_emulation().shell == lesh::runtime::emulation::lesh)
 		lesh::runtime::apply_interactive_defaults(state, inv.zsh_options);
+	// The two aliases zsh starts with, which a .zshrc takes away with `unalias
+	// run-help` (#486). A script does without: it would pay for them.
+	if (interactive && state.like_zsh()) {
+		state.set_alias("run-help", "man");
+		state.set_alias("which-command", "whence");
+	}
 	// `leshper import` (#251), in both modes for the same reason: what it writes
 	// is lesh's history file, and a script may write it as well as a prompt.
 	// The data directory is the one an interactive session's store opens.

@@ -275,7 +275,7 @@ TEST_F(ScriptInPlaceEquivalence, FromTheLeshPreset) {
 	expect_fresh(r.out);
 	// The no-shebang script runs as what started the re-exec: the lesh preset.
 	EXPECT_NE(r.out.find("==== p_nb\nargv0=../p_nb argc=3 args=a b c\n"), std::string::npos);
-	EXPECT_NE(r.out.find("-- emulate\nlesh\n"), std::string::npos);
+	EXPECT_NE(r.out.find("-- emulate\nzsh\n"), std::string::npos);
 }
 
 TEST_F(ScriptInPlaceEquivalence, FromTheShPreset) {

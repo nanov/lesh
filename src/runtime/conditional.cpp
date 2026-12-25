@@ -181,6 +181,11 @@ bool tree_walking_executor::condition_operand(const tree& t, node_index word, ex
 int tree_walking_executor::condition_integer(std::string_view text, int64_t& out) {
 	if (plain_decimal(text, out))
 		return 0;
+	// No text is 0, as in zsh and bash: `[[ $unset -eq 1 ]]` (#486).
+	if (text.find_first_not_of(" \t\n") == std::string_view::npos) {
+		out = 0;
+		return 0;
+	}
 	const arithmetic_result r = evaluate(text, _state);
 	if (!r.ok) {
 		if (r.assignment_refused)

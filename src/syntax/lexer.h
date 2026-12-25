@@ -289,6 +289,7 @@ private:
 	                                                bool* terminated = nullptr) const noexcept;
 	// True where a word could begin, which is where a `#` opens a comment.
 	[[nodiscard]] bool starts_a_word(uint32_t p, uint32_t begin) const noexcept;
+	[[nodiscard]] bool starts_a_glob_flag(uint32_t p) const noexcept;
 	// True where a COMMAND could begin, which is where `case` and `esac` are
 	// reserved words rather than ordinary ones. Narrower than starts_a_word: a
 	// BLANK separates two words and does not end a command, so `echo case` is an

@@ -3327,6 +3327,16 @@ void tree_walking_executor::run_startup_file(std::string_view path) {
 	_state.set_last_status(status);
 }
 
+bool tree_walking_executor::run_named_file(std::string_view path, int& status) {
+	const callback_scope callback{*this};
+	// `./` on a relative path, so neither $PATH nor pathdirs is asked.
+	const bool rooted = path.starts_with('/') || path.starts_with("./") || path.starts_with("../");
+	const tl::string here = rooted ? tl::string{path} : tl::concat("./", path);
+	const bool found = run_dot_script(here, status, nullptr);
+	_state.set_last_status(status);
+	return found && !std::exchange(_dot_script_aborted, false);
+}
+
 // bash runs $PROMPT_COMMAND, or each element of the Array of that name, as
 // commands of its own; an error in one is reported and the next line is read.
 [[gnu::cold, gnu::noinline]] void tree_walking_executor::run_prompt_command() {
@@ -5645,6 +5655,19 @@ int tree_walking_executor::load_function(std::string_view name, const tl::string
 	return run_source(wrapped, false, own.empty() ? file.view() : kOwnFunctionFile);
 }
 
+constexpr std::string_view kZshFunctionFolders[] = {
+	"/usr/share/zsh/5.9/functions/", "/usr/share/zsh/functions/",
+	"/opt/homebrew/share/zsh/functions/", "/usr/local/share/zsh/functions/"};
+
+// `.../share/zsh/5.9/functions` or `.../share/zsh/functions`; not site-functions.
+bool is_zsh_function_folder(std::string_view folder) noexcept {
+	while (folder.ends_with('/'))
+		folder.remove_suffix(1);
+	const size_t at = folder.rfind("/share/zsh/");
+	return at != std::string_view::npos && folder.ends_with("/functions")
+	       && folder.find('/', at + 11) >= folder.size() - 10;
+}
+
 // The file `name` loads from: `dir/name` for the first directory that has one,
 // `dirs` being the given directory when there is one and $fpath otherwise (or
 // after it, with `-d`). Empty when none does.
@@ -5669,7 +5692,13 @@ tl::string tree_walking_executor::find_function_file(std::string_view name, std:
 			}
 		}
 	}
+	// The folder of zsh's own functions does not go before lesh's own of the same
+	// name, which stand for them: a shell started from zsh may inherit $FPATH, and
+	// zsh's compinit or add-zle-hook-widget needs what lesh does not have (#486).
+	const bool own = _state.like_zsh() && !own_function_text(name).empty();
 	for (const tl::string& d : dirs) {
+		if (own && &d >= dirs.data() + (dir.empty() ? 0 : 1) && is_zsh_function_folder(d.view()))
+			continue;
 		tl::string file = d.empty() ? tl::string{"."} : d;
 		file += '/';
 		file.append(name);
@@ -5677,6 +5706,21 @@ tl::string tree_walking_executor::find_function_file(std::string_view name, std:
 		if (::stat(file.c_str(), &info) == 0 && S_ISREG(info.st_mode))
 			return file;
 	}
+	// zsh starts with its own functions in $fpath, and themes count on it:
+	// vcs_info (#486). lesh starts with an empty one, brings the common ones
+	// itself and takes the rest from an installed zsh, last of all. The folder
+	// joins $fpath then: vcs_info looks for its parts there.
+	if ((dir.empty() || fpath_too) && _state.like_zsh() && !own)
+		for (const std::string_view folder : kZshFunctionFolders) {
+			tl::string file{folder};
+			file.append(name);
+			struct stat info{};
+			if (::stat(file.c_str(), &info) == 0 && S_ISREG(info.st_mode)) {
+				const std::string_view added[] = {folder.substr(0, folder.size() - 1)};
+				(void)_state.append_array("fpath", added);
+				return file;
+			}
+		}
 	return {};
 }
 
@@ -6268,12 +6312,10 @@ bool tree_walking_executor::search_path_for_dot(std::string_view name,
 	}
 	// zsh's error abort stops at a dot script too, which returns 126: zsh's
 	// `.` answers 128 minus SOURCE_ERROR (abort_to_eval). bash's subshell ends.
-	if (_state.current_emulation().shell == emulation::bash) {
-		if (abandons_line() && contain_abort())
-			status = 1;
-	} else if (contain_abort()) {
-		status = 126;
-	}
+	const bool in_bash = _state.current_emulation().shell == emulation::bash;
+	_dot_script_aborted = (!in_bash || abandons_line()) && contain_abort();
+	if (_dot_script_aborted)
+		status = in_bash ? 1 : 126;
 	// A dot script is a RETURN BOUNDARY. POSIX XCU `return`: it returns from the
 	// function OR the dot script that invoked it, whichever is innermost - so the
 	// unwind stops at this one call and whatever invoked it carries on. dash and
@@ -6373,7 +6415,16 @@ int tree_walking_executor::run_function_definition(const tree& t, node_index n) 
 		// backslash and a newline, so calling `func` reported "No such file or
 		// directory" (quote-p.tst's 'line continuation in function definition').
 		tl::arena_blocks blocks{_pool};
-		tl::string name{joined_text(t.text_of_token(t.token_at(i)), blocks)};
+		const token& word = t.token_at(i);
+		tl::string name{joined_text(t.text_of_token(word), blocks)};
+		// zsh's name is a word like a command's: `function {a,b}_x {`, quoted
+		// names, and `function ${=names} {` (#486).
+		if ((word.flags & (syntax::flag_literal | syntax::flag_brace)) != syntax::flag_literal &&
+		    _state.like_zsh()) [[unlikely]] {
+			if (!define_expanded_functions(t, n, word, name.view()))
+				return 1;
+			continue;
+		}
 		// zsh expands the name: `function f$$ () { }` defines f and the pid.
 		if (name.view().find_first_of("$`") != std::string_view::npos &&
 		    _state.current_emulation().shell != emulation::sh) [[unlikely]] {
@@ -6412,6 +6463,23 @@ int tree_walking_executor::run_function_definition(const tree& t, node_index n) 
 		}
 	}
 	return 0;
+}
+
+[[gnu::cold, gnu::noinline]] bool tree_walking_executor::define_expanded_functions(
+	const tree& t, node_index n, const token& word, std::string_view text) {
+	expander ex = make_expander(!_state.opts().no_glob);
+	tl::arena_array<std::string_view> names{_pool, 8};
+	if (ex.expand_name_word(word, text, names) != expansion_status::ok || expansion_failed(ex))
+		return false;
+	const node& self = t[n];
+	for (const std::string_view name : names) {
+		_state.define_function(name, t, t.child_of(self, 0), _state.current_sticky());
+		if (!special_builtins_fatal() && classify_builtin(_state, name) == builtin_kind::special)
+			_special_shadowed = true;
+		if ((self.aux & syntax::kFunctionTraced) != 0)
+			(void)_state.set_function_flags(name, shell_state::function_traced_local, 0);
+	}
+	return true;
 }
 
 // No stack for another level, whatever mix of functions, `eval`s, dot scripts,
@@ -13776,7 +13844,8 @@ bool tree_walking_executor::builtin_fits_layer(const builtin_lookup& builtin,
 	// The zsh modules' own, but those that read, write or open a descriptor.
 	return name == "zmodload" || name == "zstyle" || name == "zparseopts" || name == "zformat" ||
 	       name == "strftime" || name == "zstat" || name == "stat" || name == "syserror" ||
-	       name == "sysseek" || name == "echoti" || name == "zselect";
+	       name == "sysseek" || name == "echoti" || name == "echotc" ||
+	       name == "zselect";
 }
 
 bool tree_walking_executor::redirections_reach_stdout(const tree& t, node_index command) const {

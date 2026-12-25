@@ -95,3 +95,21 @@ echo pipe | cat <<< hs
 --- a large file and a large here-string
 d=$(mktemp -d); cd $d; head -c 100000 /dev/zero >a
 big=$(head -c 200000 /dev/zero | tr '\0' a); cat <a <<< "$big" | wc -c; rm -r $d
+
+--- a here-string before a newline in $( ) opens no here-document (#486)
+b=$(cat <<< "hi"
+); echo "[$b]"
+c="$(
+  cat <<< "${1:-$(echo a/trunk)}" | sed 's#.*/##'
+)"; echo "[$c]"
+d=$(cat <<< one
+echo two
+); echo "$d"
+
+--- (#i) in $( ) is a pattern's flag, not a comment (#486)
+cd /; setopt extendedglob; x=(${(f)"$(
+  for d in USR Bin; do
+    false && print no || print -r -- (#i)$d
+  done
+)"}); echo $#x $x; echo $(echo a # ) comment
+)

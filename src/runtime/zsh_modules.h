@@ -65,6 +65,8 @@ inline constexpr module_feature kSystem[] = {
 	{'b', "zsystem"}, {'f', "systell"}, {'p', "errnos"}, {'p', "sysparams"}};
 inline constexpr module_feature kLanguage[] = {{'p', "langinfo"}};
 inline constexpr module_feature kTerminal[] = {{'b', "echoti"}, {'p', "terminfo"}};
+inline constexpr module_feature kCompctl[] = {{'b', "compctl"}};
+inline constexpr module_feature kTermcap[] = {{'b', "echotc"}};
 inline constexpr module_feature kSelect[] = {{'b', "zselect"}};
 inline constexpr module_feature kZle[] = {{'b', "bindkey"}, {'b', "zle"}};
 inline constexpr module_feature kUtilities[] = {
@@ -73,6 +75,9 @@ inline constexpr module_feature kUtilities[] = {
 
 // Sorted by name, the order `zmodload` lists.
 inline constexpr zsh_module kZshModules[] = {
+	{"zsh/compctl", module_features::kCompctl, true},
+	// Its keymap, `menuselect`, is lesh's own completion menu, always there.
+	{"zsh/complist", {}},
 	{"zsh/datetime", module_features::kDateTime},
 	{"zsh/langinfo", module_features::kLanguage},
 	{"zsh/main", {}, false, true},
@@ -82,6 +87,7 @@ inline constexpr zsh_module kZshModules[] = {
 	{"zsh/rlimits", module_features::kLimits, true},
 	{"zsh/stat", module_features::kStat},
 	{"zsh/system", module_features::kSystem},
+	{"zsh/termcap", module_features::kTermcap, true},
 	{"zsh/terminfo", module_features::kTerminal, true},
 	{"zsh/zle", module_features::kZle, true},
 	{"zsh/zselect", module_features::kSelect},

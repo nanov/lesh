@@ -1092,6 +1092,8 @@ public:
 	void mark_readonly(std::string_view name);
 	// zsh's `typeset +r` (#285): the name is writable again.
 	void unmark_readonly(std::string_view name);
+	// Whether the line editor, and not the table, answers for `name`.
+	[[nodiscard]] bool answered_by_editor(std::string_view name) const noexcept;
 	[[nodiscard]] bool is_readonly(std::string_view name) const;
 
 	// The one wording for a refused write. `who` is the builtin that refused, or
@@ -1988,6 +1990,8 @@ public:
 	// over and stay exported, and the prompts are the environment's, or in a
 	// script none at all.
 	[[gnu::cold]] void start_as_bash(bool prompts_on_pipe);
+	// In the presets like zsh: the parameters zsh sets over an inherited value.
+	void start_as_zsh(bool interactive);
 	[[nodiscard]] bool shopt_on(size_t row) const noexcept;
 	// The value alone; whether it may change is the builtin's question.
 	void set_shopt(size_t row, bool on) noexcept;
@@ -3293,8 +3297,6 @@ private:
 	// One key written; the totals checked first.
 	[[nodiscard]] static bool put_key(hash_storage& h, std::string_view key, std::string_view value,
 	                                  bool append);
-	// Whether the line editor, and not the table, answers for `name`.
-	[[nodiscard]] bool answered_by_editor(std::string_view name) const noexcept;
 	// lookup_value's body; `Whole` lists a hash. A template so lookup_value
 	// is one function again, as it was before hashes.
 	template <bool Whole>
@@ -3489,9 +3491,9 @@ private:
 	// (#467). A write to one but the first two is an ordinary variable.
 	struct computed_parameters {
 		uint32_t random = 0;       // the generator, 0 until it is first asked
-		int64_t started = 0;       // $SECONDS is 0 here, in nanoseconds
 		int8_t seconds_digits = -1;  // the decimals after `typeset -F SECONDS`
-		uint32_t unset = 0;        // the ones `unset` made ordinary names
+		int64_t started = 0;       // $SECONDS is 0 here, in nanoseconds
+		uint64_t unset = 0;        // the ones `unset` made ordinary names
 		int64_t subshells = 0;     // what a script's BASH_SUBSHELL=n adds to the count
 	};
 	mutable computed_parameters _computed;
@@ -3529,6 +3531,7 @@ private:
 	[[gnu::noinline]] bool lookup_missing(std::string_view name, std::string_view& value) const;
 	[[gnu::cold, gnu::noinline]] bool lookup_computed(std::string_view name,
 	                                                  std::string_view& value) const;
+	[[gnu::cold]] bool hold_constant(std::string_view name);
 	[[gnu::cold, gnu::noinline]] bool assign_computed(std::string_view name, std::string_view value);
 	// The record behind $pipestatus / $PIPESTATUS (#421); its members are last.
 	[[nodiscard]] const int* status_data() const noexcept {

@@ -51,10 +51,8 @@ TERM=xterm-256color; print -P '%3Fa%5Kb%Fc%f%k' | od -An -c
 --- %B %U %u %S %s %E
 TERM=xterm-256color; print -P '%Ba' | od -An -c; print -P '%Ub%uc%Sd%se%E' | od -An -c
 
---- %b ends bold [divergence: lesh writes ESC[22m; zsh writes terminfo's sgr0 and replays every other attribute and colour]
-TERM=xterm-256color; print -P '%Ba%bb' | od -An -c | tr -d ' \n'; echo
-=== expect
-033[1ma033[22mb\n
+--- %b resets, and sets again the colours that are on
+TERM=xterm-256color; print -P '%Ba%bb' | od -An -c | tr -d ' \n'; print -P '%F{red}x%f%Ba%bb' | od -An -c | tr -d ' \n'; echo; print -P '%F{red}%K{4}%Sa%Bb%bc%sd%f%k' | od -An -c | tr -d ' \n'; echo
 
 --- %% %) and unknown escapes
 print -P '100%%|%)|[%Q]|[%z]|a%'; print -P '%5'

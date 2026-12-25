@@ -76,3 +76,14 @@ bindkey -e; bindkey '^Xb' emacs-backward-word; echo $?; bindkey '^Xp' push-input
 
 --- zle -l with names says whether there are such widgets
 zmodload zsh/zle; f() { :; }; zle -N ww f; zle -l ww; print $?; zle -l nope; print $?; zle -l ww nope; print $?; zle -lL ww; zle -la up-line-or-history; print $?; zle -l up-line-or-history; print $?
+
+--- Shift-Tab, and widgets lesh has no equivalent for, say nothing in a file (#486)
+f=$(mktemp); echo 'bindkey "^[[Z" reverse-menu-complete; echo $?; for w in kill-region copy-prev-shell-word magic-space; do bindkey "^Xq" $w; echo $?; done; bindkey -M menuselect "^o" accept-and-infer-next-history 2>&1' > $f
+zmodload zsh/complist; echo $?; . $f; bindkey '^[[Z'; bindkey | grep '\[Z'; rm -f $f
+
+--- zle -F without a line editor
+f() { :; }; zmodload zsh/zle; zle -F 0 f; echo $?; zle -F x f 2>/dev/null; echo $?; zle -F 0 f g 2>/dev/null; echo $?
+
+--- zle alone asks, and -N takes -- (#486)
+zmodload zsh/zle; zle; echo $?; f() { :; }; zle -N -- fwid f; echo $?; zle -l fwid; echo $?
+bindkey "\e[3D" fwid; echo $?

@@ -23,8 +23,12 @@ extern "C" {
 #include "luajit.h"
 }
 
+#include <algorithm>
+#include <cerrno>
 #include <cstdio>
+#include <cstring>
 #include <sys/stat.h>
+#include <unistd.h>
 
 // THE LUA HEAP (#350, ADR-0019): system malloc behind lesh's own lua_Alloc,
 // except on aarch64 Linux, where LuaJIT keeps its lj_alloc (see below).
@@ -368,6 +372,38 @@ int runtime::run_command(std::string_view source) noexcept {
 	const int status = _executor.run_eval(source);
 	_state.set_last_status(status);
 	return status;
+}
+
+bool runtime::source_file(std::string_view path, tl::small_string& error) noexcept {
+	const no_raise phase_two;
+	tl::small_string file;
+	if (path.starts_with('~')) {
+		const std::size_t slash = std::min(path.find('/'), path.size());
+		std::string_view home;
+		if (slash == 1)
+			home = _state.home_directory();
+		if (slash == 1 || _state.home_directory_of(path.substr(1, slash - 1), home)) {
+			file.assign(home);
+			path.remove_prefix(slash);
+		}
+	}
+	file += path;
+	struct stat st{};
+	int failed = 0;
+	if (::stat(file.c_str(), &st) != 0 || ::access(file.c_str(), R_OK) != 0)
+		failed = errno;
+	else if (S_ISDIR(st.st_mode))
+		failed = EISDIR;
+	if (failed != 0) {
+		error = file + ": " + std::strerror(failed);
+		(void)lesh_report(lesh::runtime::abi_handle(_state), error.data(), error.size());
+		return false;
+	}
+	int status = 0;
+	if (_executor.run_named_file(file, status))
+		return true;
+	error = file + ": stopped by an error";
+	return false;
 }
 
 int runtime::reload(tl::small_string& error, bool report) {

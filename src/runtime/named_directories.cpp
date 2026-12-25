@@ -395,8 +395,10 @@ builtin_result zsh_hash_builtin(shell_state& state, char** argv) {
 // with -d the named directories, -f the functions, -a the aliases. With -m each
 // operand is a pattern, and it is an error when none matches anything.
 builtin_result builtin_unhash(shell_state& state, char** argv) {
-	constexpr std::string_view who{"unhash"};
-	char table = 'c';
+	// `unfunction` is `unhash -f`, with -m its only option.
+	const std::string_view who{argv[0]};
+	const bool functions = who == "unfunction";
+	char table = functions ? 'f' : 'c';
 	bool match = false;
 	size_t i = 1;
 	for (; argv[i] != nullptr && argv[i][0] == '-' && argv[i][1] != '\0'; ++i) {
@@ -406,7 +408,7 @@ builtin_result builtin_unhash(shell_state& state, char** argv) {
 			break;
 		}
 		for (const char c : word.substr(1)) {
-			switch (c) {
+			switch (functions && c != 'm' ? '\0' : c) {
 				case 'a':
 				case 'd':
 				case 'f': table = c; break;

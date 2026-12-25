@@ -81,7 +81,16 @@ and `dash` as sh; after a leading `r`, the exact names again; then zsh's first
 letter, `c` csh, `k` ksh, `s` sh, `b` bash and `z` zsh; anything else is lesh.
 A shell started under any other name, `lesh` included, is the lesh preset, at
 the prompt, in a script and under `-c`. `emulate` alone prints the preset in
-force, so a plain lesh says `lesh` (D10).
+force, and for the lesh preset that is `zsh` (D10, changed by #486): oh-my-zsh
+and other zsh code compare it with `zsh` and stop on anything else. For the same
+reason `$ZSH_VERSION` is `5.9` in the lesh and zsh presets. `$LESH_VERSION` is
+set beside it, and tells lesh from zsh.
+
+**Where the lesh and zsh presets differ.** In a script and under `-c`, nowhere:
+every option row is equal (the `static_assert` above), and no code asks which of
+the two is in force. At a prompt a plain lesh starts with `autocd`,
+`autopushd`, `pushdignoredups` and `pushdminus` on (#415), and `--emulate zsh`
+does not.
 
 **`set -o zsh` is kept as an alias.** `set -o zsh` is `emulate zsh` and
 `set +o zsh` is `emulate sh`, the same on the command line. It is no longer an

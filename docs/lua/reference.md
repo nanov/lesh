@@ -38,7 +38,8 @@ digits and underscores.
 | Name | Signature | Cost | Errors | Status |
 |---|---|---|---|---|
 | `lesh.cmd` | `lesh.cmd(source) -> status` | command | raises on a non-string `source`, and inside a prompt module. A failing command is not an error: its status is returned and set as `$?`. Counts against the 500-deep nesting limit `eval` and `.` share. | available |
-| `lesh.version` | `{ lesh = string, luajit = string, api = integer }` | config | none | available (`api = 2` since #276, `3` since #259, `4` since #260, `5` since #261, `6` since #262, `7` and `8` since #277, `9` since #316) |
+| `lesh.source` | `lesh.source(path) -> true` or `false, reason` | command | raises on a non-string `path`, and inside a prompt module or a reactor. A file that is missing or cannot be read prints one line and answers `false` with the reason. So does a file an error stopped, such as a syntax error. The code after the call still runs. | available (since `api = 10`) |
+| `lesh.version` | `{ lesh = string, luajit = string, api = integer }` | config | none | available (`api = 2` since #276, `3` since #259, `4` since #260, `5` since #261, `6` since #262, `7` and `8` since #277, `9` since #316, `10` since #486) |
 | `lesh.run` | `lesh.run(argv[, opts]) -> result` or `nil, err` | config waits; from a key binding it suspends the binding and the line stays live | raises for a non-list `argv`, an empty one, a non-string element, or an option of the wrong type; an unknown option warns with did-you-mean. `nil, err` only when the program could not start. A non-zero exit is a result with `ok = false`. | available |
 | `lesh.lazy` | `lesh.lazy{ module = name, keys = {...}, commands = {...}, events = {...} }` | config; each trigger costs what one binding, builtin or hook of its kind costs until it fires | raises on a bad spec (no trigger, a bad key, an unknown event with did-you-mean, a core builtin's name as a command), or when called after config time; an unknown field warns | available |
 | `lesh.reload` | `lesh.reload() -> true` or `nil, err` | config | `nil, err` (`"init.lua:12: msg"`) when the file raised or is missing; every table is then as it was before the reload. Raises while a config is loading, in a prompt module and in a reactor. | available |
@@ -108,6 +109,19 @@ as for a `bind -x` function, and the task resumes with the status on a
 repainted line. Anywhere else (config time, a hook, a Lua builtin) it runs in
 place and waits. Either way it holds the line while it runs; to run a program
 without holding it, use `lesh.run` or `lesh.job`.
+
+`lesh.source(path)` runs a shell file as `. path` does at the top level, so its
+aliases, functions, options and variables stay. A `~` or `~name` at the start is
+expanded. The rest of the path is taken as written: blanks need no quotes, and
+`$HOME` is not expanded. Unlike `.`, it never searches `$PATH`: a bare name is a
+file in the current directory. It yields from a task as `lesh.cmd` does.
+
+```lua
+lesh.source("~/.zshrc")
+if not lesh.source("~/work/env.sh") then
+  -- the reason is already printed
+end
+```
 
 ## `lesh.run` — run a program
 
