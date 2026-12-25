@@ -37,3 +37,8 @@ unsetopt promptcr; setopt noglob nobeep interactivecomments ksharrays; print ${-
 
 --- $- and the options of the command line
 set -eu; o=${-//[flZ]/}; print $o; [[ $o == *e* && $o == *u* ]]; echo yes; (set +e; print ${-//[flZ]/})
+
+--- $- read again after every way an option can change
+a() { print ${-//[flZ]/} }; a; a; set -e; a; set +e; a; setopt nullglob; a; b() { emulate -L zsh; setopt autocd; a }; b; a
+b2() { setopt localoptions noglob; a }; b2; a; (setopt nobeep; a); a; x=$(setopt allexport; a); print $x; a; emulate zsh -c 'a'; a
+emulate ksh; print ${-//[flZ]/}; emulate zsh; a; [[ $- == *i* ]] || print none

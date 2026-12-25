@@ -3740,7 +3740,7 @@ private:
 	// Backing store for option_flags(). Rebuilt on demand and mutable because
 	// parameter_source::option_flags() is const, for the same reason
 	// environment_block() owns its strings: the returned view must outlive the call.
-	void join_zsh_flags(lesh::tl::string& to) const;
+	[[nodiscard]] std::string_view zsh_flags() const;
 	mutable lesh::tl::string _option_flags;
 
 	// THE ENVIRONMENT CACHE (#288). `_env_bytes` holds every `name=value\0`
@@ -4084,6 +4084,15 @@ private:
 	lesh::tl::vector<std::string_view> _nul_words;  // see argument()
 	lesh::tl::vector<lesh::tl::string> _set_aside;  // push_buffer's, in a script
 	bool _pid_by_other_name = false;                // see note_pid_name
+	// zsh's `$-` and the options it was made from; `shell` is 0 before the first.
+	struct zsh_flags_kept {
+		options opts;
+		std::array<uint64_t, kRecordedOptionWords> recorded;
+		char text[80];
+		uint8_t size;
+		uint8_t shell;
+	};
+	mutable zsh_flags_kept _zsh_flags{};
 };
 
 } // namespace lesh::runtime

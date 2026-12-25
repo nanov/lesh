@@ -3106,23 +3106,56 @@ bool shell_state::apply_option_name(options& o, std::string_view name, bool enab
 }
 
 // zsh's `$-`: its own letters (zsh_opt::kLetters) and those it shares with
-// `set`, in the order of the characters.
-void shell_state::join_zsh_flags(tl::string& to) const {
+// `set`, in the order of the characters. Worked out at compile time, since rc
+// files ask `$-` for its `i`.
+struct flag_letter {
+	char letter;
+	bool own;     // a row of zsh_opt, on when it equals `on`; else one of kOptionTable
+	bool on;
+	uint8_t row;  // kInteractive for `i`
+};
+constexpr uint8_t kInteractive = 255;
+constexpr auto kFlagLetters = [] {
+	std::array<flag_letter, 'y' - '0' + 1> all{};
 	for (char letter = '0'; letter <= 'y'; ++letter) {
+		flag_letter& to = all[static_cast<size_t>(letter - '0')];
 		bool on = true;
 		if (const std::string_view name = zsh_opt::option_of_letter(letter, on); !name.empty()) {
-			if (zsh_option_on(static_cast<size_t>(zsh_opt::row(name))) == on)
-				to.push_back(letter);
-			continue;
+			to = {letter, true, on, static_cast<uint8_t>(zsh_opt::row(name))};
+		} else if (letter == 'i') {
+			to = {letter, false, true, kInteractive};
+		} else if (letter != 'b') {  // `notify`, which is `5`
+			for (size_t row = 0; row < kOptionTable.size(); ++row)
+				if (kOptionTable[row].letter == letter)
+					to = {letter, false, true, static_cast<uint8_t>(row)};
 		}
-		if (letter == 'i' && _interactive)
-			to.push_back(letter);
-		if (letter == 'b')  // `notify`, which is `5`
-			continue;
-		for (const auto& row : option_table())
-			if (row.letter == letter && _options.*row.field)
-				to.push_back(letter);
 	}
+	return all;
+}();
+static_assert(zsh_opt::kLeshTable.size() + zsh_opt::kTable.size() < kInteractive);
+
+// Kept until an option changes: the same options give the same letters.
+std::string_view shell_state::zsh_flags() const {
+	zsh_flags_kept& kept = _zsh_flags;
+	const uint8_t shell = _interactive ? 2 : 1;
+	if (kept.shell == shell && kept.recorded == _recorded_options &&
+	    std::memcmp(&kept.opts, &_options, sizeof _options) == 0) [[likely]]
+		return {kept.text, kept.size};
+	kept.size = 0;
+	for (const flag_letter& flag : kFlagLetters) {
+		if (flag.letter == '\0')
+			continue;
+		const bool on = flag.own ? zsh_option_on(flag.row) == flag.on
+		              : flag.row == kInteractive ? _interactive
+		                                         : _options.*kOptionTable[flag.row].field;
+		if (on)
+			kept.text[kept.size++] = flag.letter;
+	}
+	static_assert(kFlagLetters.size() <= sizeof kept.text);
+	kept.shell = shell;
+	kept.recorded = _recorded_options;
+	std::memcpy(static_cast<void*>(&kept.opts), &_options, sizeof _options);
+	return {kept.text, kept.size};
 }
 
 // `$-`: the letters of the options currently on.
@@ -3134,13 +3167,11 @@ void shell_state::join_zsh_flags(tl::string& to) const {
 // `i` is not in the table: interactive is not a `set` option, but POSIX lists it
 // among the flags `$-` reports and dash prints it, so it is appended here.
 std::string_view shell_state::option_flags() const {
+	if (like_zsh())
+		return zsh_flags();
 	_option_flags.clear();
 	if (current_emulation().shell == emulation::bash) {
 		join_bash_flags(*this, _option_flags);
-		return _option_flags;
-	}
-	if (like_zsh()) {
-		join_zsh_flags(_option_flags);
 		return _option_flags;
 	}
 	for (const auto& row : option_table())
