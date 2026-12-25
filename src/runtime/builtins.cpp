@@ -4736,7 +4736,7 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 	// `-k 3`: the count stands before the options while they are parsed.
 	if (apart != 0) [[unlikely]]
 		std::rotate(argv + 1, argv + apart, argv + apart + 1);
-	const auto parsed = args::parse(kRead, apart != 0 ? argv + 1 : argv);
+	auto parsed = args::parse(kRead, apart != 0 ? argv + 1 : argv);
 	if (apart != 0) [[unlikely]]
 		std::rotate(argv + 1, argv + 2, argv + apart + 1);
 	if (timeout_letter != nullptr) [[unlikely]]
@@ -4754,8 +4754,9 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 		                                                parsed.opts.nothing     ? 'n'
 		                                                : parsed.opts.set_aside ? 'z' : 's'})};
 	}
-	const bool getln = argv[0][0] == 'g';
-	const bool raw = parsed.opts.raw || getln;
+	if (argv[0][0] == 'g') [[unlikely]]  // `getln` is `read -zr`
+		parsed.opts.set_aside = parsed.opts.raw = true;
+	const bool raw = parsed.opts.raw;
 	// The delimiter is the rest of the word (`-d:`) or the next one (`-d :`) - the
 	// table takes both, as XBD 12.2 Guideline 7 requires and as this loop already
 	// did. An EMPTY one means NUL, as it does in bash. Its first CHARACTER, which
@@ -4888,7 +4889,7 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 	// and a trap may assign it, but the line is split by what `read` began with.
 	// Three bytes by default, so the small-string buffer holds it.
 	const tl::small_string ifs{state.ifs()};
-	if (parsed.opts.set_aside || getln) [[unlikely]]
+	if (parsed.opts.set_aside) [[unlikely]]
 		read_set_aside(state, !escapes, scratch->line);
 	else
 		read_input_line(state, fd, delimiter, !escapes, like_zsh, scratch->line);
