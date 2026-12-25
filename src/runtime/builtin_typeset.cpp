@@ -1607,6 +1607,9 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 				return kAborts;
 			}
 		}
+		// `typeset -g BUFFER`: the editor's own name, declared and not written (#486).
+		if (!has_value && op == nullptr && !make_local && state.answered_by_editor(name)) [[unlikely]]
+			continue;
 		const bool hides = o.is_private && make_local;
 		if (hides && (op == nullptr || !op->subscripted) &&
 		    (state.binding_level(name) == state.scope_level() ||

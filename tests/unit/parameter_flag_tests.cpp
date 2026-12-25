@@ -70,6 +70,7 @@ TEST_F(ExpanderFlags, ArraysJoinInDoubleQuotesWithoutAt) {
 }
 
 TEST_F(ExpanderFlags, SortingIsByteOrderAndTiesKeepTheirOrder) {
+	set("LC_ALL", "C");  // elsewhere by the locale (#486)
 	set("a", {"A", "b", "a", "B"});
 	EXPECT_EQ(expand("echo ${(o)a} ${(i)a} ${(Oi)a} ${(Oa)a}"),
 	          (strings{"echo", "A", "B", "a", "b", "A", "a", "b", "B", "b", "B", "A", "a", "B",

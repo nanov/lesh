@@ -314,8 +314,15 @@ void handle_key(state& current, const key_event& key,
 		// The deadline is the LOOP's instant plus the configured timeout, never a
 		// clock read here (F-5). A caller with no instant to give leaves the hold
 		// unarmed, and the next key resolves it.
+		// Only what is bound by itself waits for a time: Esc, where `<Esc><Left>`
+		// is bound too. A bare prefix, `<C-x>`, waits for its key, as in zsh.
 		current.keymaps.hold_deadline =
-			now.has_value() ? std::optional{*now + context.key_timeout} : std::nullopt;
+			now.has_value()
+					&& resolve_expired_keys(context.keymaps(), current.keymaps,
+			                                current.keymaps.pending).what
+			               == resolution::kind::dispatch
+				? std::optional{*now + context.key_timeout}
+				: std::nullopt;
 		return;
 	}
 
@@ -765,7 +772,10 @@ effects step(state& current, const event& incoming,
 		// #98 settled the behaviour - Ctrl-C while typing runs the rebindable
 		// `cancel-line` action AND fires the INT trap, the zsh way - but a signal
 		// binding is keymap data like any other, and keymaps are #93's.
-	} else if (const auto* timer = std::get_if<timer_fired>(&incoming)) {
+	} else if (const auto* timer = std::get_if<timer_fired>(&incoming);
+	           timer != nullptr && timer->id == k_keys_waited) {
+		out = keymap_expire(current, now.value_or(std::chrono::steady_clock::time_point::max()));
+	} else if (timer != nullptr) {
 		// #168: THE HOST SAID WHEN, AND THE DISPATCH IS HERE. The driver owns the
 		// clock, the due instants and the table of armed timers, so it is the only
 		// side that can notice one came due; running the action is dispatch by

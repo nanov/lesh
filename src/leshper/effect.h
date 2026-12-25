@@ -393,6 +393,9 @@ struct completion_wait {
 	}
 };
 inline constexpr std::uint64_t k_completion_waited = ~std::uint64_t{0};
+// The id of the `timer_fired` that says a held key sequence's time is over
+// (`keymap_deadline`).
+inline constexpr std::uint64_t k_keys_waited = ~std::uint64_t{1};
 
 static_assert(std::is_trivially_copyable_v<popup_pause>);
 static_assert(std::is_trivially_copyable_v<completion_wait>);

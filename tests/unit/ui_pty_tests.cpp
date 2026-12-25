@@ -8916,6 +8916,23 @@ TEST(UiPtyExecution, ShiftTabInItsLegacyFormRunsWhatItIsBoundTo) {
 	}
 }
 
+// A key bound by itself and as the start of a longer binding runs after zsh's
+// KEYTIMEOUT, with no other key typed (#486).
+TEST(UiPtyExecution, AKeyThatAlsoStartsALongerBindingRunsWhenNothingFollows) {
+	const std::string rc = std::string{kRc} +
+	                       "one() { BUFFER='echo one-$((3 + 4))'; }; zle -N one; bindkey '^[' one; bindkey '^[^[[D' undo\n";
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{rc};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("\x1b");
+		ASSERT_TRUE(shell.wait_for_uncoloured("echo one-")) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("\r");
+		EXPECT_TRUE(shell.wait_for("one-7")) << mode_name(execution) << ": saw: " << shell.seen();
+	}
+}
+
 // bash's $PROMPT_COMMAND (#469): before every prompt, the first one included,
 // each element a command of its own, with the line's `$?` and leaving it. One
 // that fails or will not parse costs its own output; one that exits ends the

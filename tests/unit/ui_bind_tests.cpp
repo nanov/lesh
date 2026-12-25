@@ -569,6 +569,10 @@ TEST_F(UiEditorVariables, OutsideABoundFunctionTheyAreUnsetAndWritesAreRefused) 
 	EXPECT_NE(err.find("BUFFER: not editing"), std::string::npos) << err;
 	EXPECT_EQ(err.find("read only"), std::string::npos) << err;
 
+	// A plugin's `typeset -g BUFFER CURSOR` writes nothing (#486).
+	EXPECT_EQ(run_for_stderr("typeset -g BUFFER CURSOR", status), "");
+	EXPECT_EQ(status, 0);
+
 	// And a real readonly refusal afterwards is still worded as one.
 	const std::string ro = run_for_stderr("readonly k=1; k=2", status);
 	EXPECT_NE(ro.find("read-only variable: k"), std::string::npos) << ro;  // zsh's words (#329)

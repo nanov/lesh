@@ -2005,13 +2005,15 @@ private:
 // place a builtin can do better than the command it replaces: the variable is
 // the shell's own, `/bin/ls` sees it only when it has been exported, and this
 // runs inside the shell that owns it. It is decoded as `-w` is, so `COLUMNS=0`
-// is no limit, as in gls. A value that is not a width is ignored - coreutils
+// is no limit, as in gls - if it is exported: without a terminal the shell's own
+// $COLUMNS is 0, as in zsh, and says nothing (#486). A value that is not a width is ignored - coreutils
 // says so out loud and this stays quiet, because a diagnostic on every `ls` in
 // a session whose COLUMNS is junk is worse than the 80 it falls back to.
 std::size_t lister::terminal_width(runtime::shell_state& state) const {
 	std::size_t width = 80;
 	std::string_view value;
-	if (state.lookup("COLUMNS", value) && !value.empty()) {
+	if (state.lookup("COLUMNS", value) && !value.empty()
+	    && (value != "0" || state.is_exported("COLUMNS"))) {
 		const std::ptrdiff_t read = decode_line_length(value);
 		if (read >= 0)
 			width = static_cast<std::size_t>(read);

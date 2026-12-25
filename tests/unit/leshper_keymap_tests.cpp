@@ -781,6 +781,33 @@ TEST(LeshperKeymapDispatch, ALonePrintableHeldOnlyByALongerBindingTypesItselfOnT
 	EXPECT_EQ(text_of(s), "echog");
 }
 
+TEST(LeshperKeymapDispatch, OnlyAPrefixWithABindingOfItsOwnGetsATime) {
+	// zsh waits for ever after `^X`, and KEYTIMEOUT after an Esc that is bound
+	// while `^[^[[D` is too (#486: vi mode with oh-my-zsh's dirhistory).
+	using clock = std::chrono::steady_clock;
+	state s;
+	keymap* emacs = context_of(s).keymaps().find(keymap_registry::emacs);
+	emacs->bind(keys("<C-x><C-e>"), "beginning_of_line");
+	emacs->bind(keys("<Esc>"), "beginning_of_line");
+	emacs->bind(keys("<Esc><Left>"), "end_of_line");
+	type(s, "echo");
+
+	const clock::time_point at = clock::now();
+	step(s, key_event::of(control_x), at);
+	EXPECT_TRUE(s.keymaps.holding());
+	EXPECT_FALSE(keymap_deadline(s).has_value());
+	step(s, key_event::of(U'q'), at);
+	ASSERT_FALSE(s.keymaps.holding());
+
+	step(s, key_event::of(char32_t{0x1B}), at);
+	ASSERT_TRUE(keymap_deadline(s).has_value());
+	step(s, timer_fired{k_keys_waited, 0}, at);
+	EXPECT_TRUE(s.keymaps.holding());  // too early
+	step(s, timer_fired{k_keys_waited, 0}, *keymap_deadline(s));
+	EXPECT_FALSE(s.keymaps.holding());
+	EXPECT_EQ(cursor_of(s), 0u);
+}
+
 TEST(LeshperKeymapDispatch, AHoldThatMatchesNothingIsDroppedRatherThanTyped) {
 	// The recovery from a mistake. Typing the `q` out of an abandoned `<C-x>q`
 	// would put a character in the line the user never asked for, so an unmatched

@@ -1060,6 +1060,8 @@ public:
 	void mark_readonly(std::string_view name);
 	// zsh's `typeset +r` (#285): the name is writable again.
 	void unmark_readonly(std::string_view name);
+	// Whether the line editor, and not the table, answers for `name`.
+	[[nodiscard]] bool answered_by_editor(std::string_view name) const noexcept;
 	[[nodiscard]] bool is_readonly(std::string_view name) const;
 
 	// The one wording for a refused write. `who` is the builtin that refused, or
@@ -3207,8 +3209,6 @@ private:
 	// One key written; the totals checked first.
 	[[nodiscard]] static bool put_key(hash_storage& h, std::string_view key, std::string_view value,
 	                                  bool append);
-	// Whether the line editor, and not the table, answers for `name`.
-	[[nodiscard]] bool answered_by_editor(std::string_view name) const noexcept;
 	// lookup_value's body; `Whole` lists a hash. A template so lookup_value
 	// is one function again, as it was before hashes.
 	template <bool Whole>

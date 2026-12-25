@@ -1241,6 +1241,9 @@ int event_loop::poll_timeout_ms() const noexcept {
 	// THE REACTORS' RERUNS (#424), at the prompt only, as a timer: ONE deadline
 	// for all of them, and none at all - not a comparison more - when no reactor
 	// asked. A `lesh_reactor_wake` not yet taken is work for this turn.
+	if (const auto due = leshper::keymap_deadline(_state);
+	    due.has_value() && _phase == phase::editing && !_picking && (!soonest || *due < *soonest))
+		soonest = due;
 	if (_phase == phase::editing && !_picking) {
 		// Half a key puts the popup off until the decoder's own deadline, above.
 		if (_popup_due.has_value() && !_decoder.deadline().has_value()
@@ -1404,7 +1407,7 @@ turn_result event_loop::turn(int timeout_ms) {
 	const int descriptors_at = at;
 	if (const auto watched = _editor_console.watches(); !watched.empty()) [[unlikely]]
 		if (_phase == phase::editing && !_picking && !_decoder.pasting()
-		    && !_decoder.deadline().has_value() && _events.empty())
+		    && !_decoder.deadline().has_value() && !_state.keymaps.holding() && _events.empty())
 			for (std::size_t i = 0; i < std::min(watched.size(), kMaxDescriptorWatches); ++i)
 				(void)poll_on(watched[i].fd);
 	int descriptors = at - descriptors_at;
@@ -1527,6 +1530,10 @@ turn_result event_loop::turn(int timeout_ms) {
 	// AND THE REACTORS' RERUNS (#424), at the prompt only. A send here wakes the
 	// fiber, and the trailing slice below runs it: the frame lands in this turn.
 	if (_phase == phase::editing && !_picking) {
+		// A key sequence nothing more came for (#486), after the keys.
+		if (const auto due = leshper::keymap_deadline(_state);
+		    due.has_value() && *due <= now && _events.empty() && !keys_waiting())
+			_events.push_back(leshper::timer_fired{leshper::k_keys_waited, 0});
 		fire_reactor_wakes(now);
 		if (_popup_due.has_value())
 			fire_popup_pause(now, result);
@@ -2351,7 +2358,7 @@ void event_loop::handle(const leshper::event& incoming, turn_result& result) {
 	// `step` logs the event itself, at #109's `event` category and into the
 	// replay file - the one event serialization, and the reason this loop does
 	// not write a second one for the events that reach the editor.
-	const leshper::effects produced = step(_state, incoming);
+	const leshper::effects produced = step(_state, incoming, clock::now());
 
 	std::uint32_t kinds = 0;
 	if (!(_state.gen == before_gen))
