@@ -32,23 +32,31 @@ constexpr std::string_view kSubjects[] = {
 
 [[nodiscard]] bool is_digit(char c) noexcept { return c >= '0' && c <= '9'; }
 
+// The digits at the start of TEXT without leading zeros, taken off it.
+[[nodiscard]] std::string_view take_digits(std::string_view& text) noexcept {
+	std::size_t end = 0;
+	while (end < text.size() && is_digit(text[end]))
+		++end;
+	std::string_view digits = text.substr(0, end);
+	text.remove_prefix(end);
+	while (digits.size() > 1 && digits[0] == '0')
+		digits.remove_prefix(1);
+	return digits;
+}
+
 // 5.10 is newer than 5.9.
 [[nodiscard]] bool newer(std::string_view a, std::string_view b) noexcept {
 	while (!a.empty() && !b.empty()) {
-		std::size_t in_a = 0;
-		std::size_t in_b = 0;
-		unsigned x = 0;
-		unsigned y = 0;
-		while (in_a < a.size() && in_a < 6 && is_digit(a[in_a]))
-			x = x * 10 + static_cast<unsigned>(a[in_a++] - '0');
-		while (in_b < b.size() && in_b < 6 && is_digit(b[in_b]))
-			y = y * 10 + static_cast<unsigned>(b[in_b++] - '0');
-		if (x != y)
-			return x > y;
-		if (in_a == 0 && in_b == 0 && a[0] != b[0])
+		const std::string_view x = take_digits(a);
+		const std::string_view y = take_digits(b);
+		if (x != y)  // of two numbers the longer one is the larger
+			return x.size() != y.size() ? x.size() > y.size() : x > y;
+		if (a.empty() || b.empty())
+			break;
+		if (a[0] != b[0])
 			return a[0] > b[0];
-		a.remove_prefix(std::max<std::size_t>(in_a, 1));
-		b.remove_prefix(std::max<std::size_t>(in_b, 1));
+		a.remove_prefix(1);
+		b.remove_prefix(1);
 	}
 	return a.size() > b.size();
 }
