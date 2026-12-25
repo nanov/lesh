@@ -10067,9 +10067,7 @@ int tree_walking_executor::wait_for_operand(const char* operand, int& signo) {
 				return one->status();
 			}
 			(void)::kill(-one->group, SIGCONT);
-			for (job_process& p : one->processes)
-				if (p.now == job_phase::stopped)
-					p.now = job_phase::running;
+			one->goes_on();
 		}
 		return wait_for_job(*table, *one, signo, /*by_pid=*/false);
 	}

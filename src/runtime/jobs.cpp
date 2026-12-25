@@ -101,6 +101,14 @@ bool job::note(pid_t pid, int wait_status) noexcept {
 	return true;
 }
 
+void job::goes_on() noexcept {
+	for (job_process& p : processes)
+		if (p.now == job_phase::stopped) {
+			p.now = job_phase::running;
+			p.status = 0;
+		}
+}
+
 job& job_table::add(bool lowest) {
 	uint32_t number = 1;
 	size_t at = 0;
