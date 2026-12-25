@@ -3740,6 +3740,7 @@ private:
 	// Backing store for option_flags(). Rebuilt on demand and mutable because
 	// parameter_source::option_flags() is const, for the same reason
 	// environment_block() owns its strings: the returned view must outlive the call.
+	void join_zsh_flags(lesh::tl::string& to) const;
 	mutable lesh::tl::string _option_flags;
 
 	// THE ENVIRONMENT CACHE (#288). `_env_bytes` holds every `name=value\0`

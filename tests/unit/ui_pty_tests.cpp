@@ -5059,7 +5059,7 @@ TEST(UiPtyExecution, InitLuaSetsAVariableAndAnOptionAndTheShellSeesBothInBothMod
 			ASSERT_TRUE(shell.alive()) << mode_name(execution);
 			ASSERT_TRUE(shell.wait_for(kPrompt))
 				<< mode_name(execution) << " start " << start << ": saw: " << shell.seen();
-			shell.type("echo \"got=$FROM_LUA\"; case $- in *f*) echo noglob-on-$((1 + 1));; esac\r");
+			shell.type("echo \"got=$FROM_LUA\"; case $- in *F*) echo noglob-on-$((1 + 1));; esac\r");
 			EXPECT_TRUE(shell.wait_for("got=lua-2"))
 				<< mode_name(execution) << ": saw: " << shell.seen();
 			EXPECT_TRUE(shell.wait_for("noglob-on-2"))
@@ -5142,7 +5142,7 @@ TEST(UiPtyExecution, InitLuaTableFormsAndAnUnknownOptionWarningInBothModes) {
 				"lesh: init.lua:2: unknown option 'noclober' (did you mean 'noclobber'?)", 1,
 				std::chrono::milliseconds{0}))
 				<< mode_name(execution) << ": saw: " << shell.seen();
-			shell.type("hi; echo \"[$FROM_TABLE/$plain_var]\"; case $- in *f*) echo glob-$((1 + 1))-off;; esac\r");
+			shell.type("hi; echo \"[$FROM_TABLE/$plain_var]\"; case $- in *F*) echo glob-$((1 + 1))-off;; esac\r");
 			EXPECT_TRUE(shell.wait_for("alias-says-hi"))
 				<< mode_name(execution) << " start " << start << ": saw: " << shell.seen();
 			EXPECT_TRUE(shell.wait_for("[env-ok/var-ok]"))

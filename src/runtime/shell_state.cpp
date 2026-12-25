@@ -3105,6 +3105,26 @@ bool shell_state::apply_option_name(options& o, std::string_view name, bool enab
 	return false;
 }
 
+// zsh's `$-`: its own letters (zsh_opt::kLetters) and those it shares with
+// `set`, in the order of the characters.
+void shell_state::join_zsh_flags(tl::string& to) const {
+	for (char letter = '0'; letter <= 'y'; ++letter) {
+		bool on = true;
+		if (const std::string_view name = zsh_opt::option_of_letter(letter, on); !name.empty()) {
+			if (zsh_option_on(static_cast<size_t>(zsh_opt::row(name))) == on)
+				to.push_back(letter);
+			continue;
+		}
+		if (letter == 'i' && _interactive)
+			to.push_back(letter);
+		if (letter == 'b')  // `notify`, which is `5`
+			continue;
+		for (const auto& row : option_table())
+			if (row.letter == letter && _options.*row.field)
+				to.push_back(letter);
+	}
+}
+
 // `$-`: the letters of the options currently on.
 //
 // POSIX leaves the order unspecified, so the table's order is used - stable rather
@@ -3117,6 +3137,10 @@ std::string_view shell_state::option_flags() const {
 	_option_flags.clear();
 	if (current_emulation().shell == emulation::bash) {
 		join_bash_flags(*this, _option_flags);
+		return _option_flags;
+	}
+	if (like_zsh()) {
+		join_zsh_flags(_option_flags);
 		return _option_flags;
 	}
 	for (const auto& row : option_table())

@@ -30,3 +30,10 @@ setopt -m 'auto*'; print $? $options[autocd] $options[autopushd]; setopt -m; pri
 
 --- emulate
 emulate zsh -J; print $options[autocd]; emulate zsh -Jo autopushd -F -c 'print $options[autocd] $options[autopushd] $options[glob]'
+
+--- $- lists zsh's letters
+for o in '' a C e u x h k p y w g F G 0 E; do [[ -n $o ]] && set -$o; a=$-; [[ -n $o ]] && set +$o; print "$o: ${a//[flbZ]/} ${-//[flbZ]/}"; done 2>/dev/null
+unsetopt promptcr; setopt noglob nobeep interactivecomments ksharrays; print ${-//[flZ]/}; [[ $- == *F* ]] && echo noglob; f() { setopt localoptions nullglob; print ${-//[flZ]/} }; f; print ${-//[flZ]/}; emulate sh -c 'echo ${-}' | tr -d 'fl'
+
+--- $- and the options of the command line
+set -eu; o=${-//[flZ]/}; print $o; [[ $o == *e* && $o == *u* ]]; echo yes; (set +e; print ${-//[flZ]/})
