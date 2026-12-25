@@ -164,7 +164,7 @@ public:
 	// `${(%):-%F{red}x%f}` is one expansion. dash and bash close at the first
 	// unquoted `}`, so there `${x#{}` trims a brace (#272 B-15); the sh and bash
 	// presets turn this off.
-	constexpr void nest_braces(bool on) noexcept { _nest_braces = on; }
+	constexpr void nest_braces(bool on) noexcept { _flat_braces = !on; }
 	// The word that begins with the `(` or `((` at the cursor, where the parser
 	// knows a word belongs: `ls (a|b)*`. A zero-length token when it opens no
 	// group.
@@ -188,7 +188,7 @@ private:
 	bool _zsh_operators = false;
 	bool _process_subs = false;
 	bool _equals_subs = false;
-	bool _nest_braces = true;
+	bool _flat_braces = false;
 	// Process substitution's (#400), out of line, all four, so a lexer that was
 	// not told pays one test. lex_word_segment's, and the `<(` it starts with.
 	[[gnu::cold, gnu::noinline]] token lex_segment_with_process_subs(lex_mode mode) noexcept;

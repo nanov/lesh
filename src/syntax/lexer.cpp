@@ -955,7 +955,7 @@ uint32_t lexer::skip_quoted_or_expansion(uint32_t at, bool inside_double_quotes,
 			continue;
 		}
 		// A bare BRACE nests only in zsh, outside double quotes; see nest_braces.
-		if (c == '{' && cur.closer == '}' && !cur.ordinary_single && _nest_braces) {
+		if (c == '{' && cur.closer == '}' && !cur.ordinary_single && !_flat_braces) {
 			open('}', 1, /*single_is_ordinary=*/false);
 			continue;
 		}
@@ -1305,6 +1305,10 @@ token lexer::lex_word(lex_mode mode) noexcept {
 			_position = past_continuations(_position + 1) + 1;
 			int depth = 1;
 			while (!at_end() && depth > 0) {
+				if (!kScanStop[static_cast<unsigned char>(peek())]) [[likely]] {
+					++_position;
+					continue;
+				}
 				// A quote inside the braces is a quote, so a `}` inside it does NOT
 				// close the expansion: `${e=a"b"c}` ends at the last brace and
 				// `${a+\}}` at the second. Counted braces alone stopped at the first.
@@ -1325,7 +1329,7 @@ token lexer::lex_word(lex_mode mode) noexcept {
 				// A bare `{` nests in zsh; see nest_braces.
 				if (peek() == '}')
 					--depth;
-				else if (peek() == '{' && _nest_braces)
+				else if (peek() == '{' && !_flat_braces)
 					++depth;
 				++_position;
 			}
@@ -1669,6 +1673,10 @@ token lexer::lex_word_segment(lex_mode mode) noexcept {
 			_position = at_next + 1;
 			int depth = 1;
 			while (!at_end() && depth > 0) {
+				if (!kScanStop[static_cast<unsigned char>(peek())]) [[likely]] {
+					++_position;
+					continue;
+				}
 				if (peek() == '\\' && _position + 1 < _source.size()) {
 					_position += 2;
 					continue;
@@ -1685,7 +1693,7 @@ token lexer::lex_word_segment(lex_mode mode) noexcept {
 				// A bare `{` nests in zsh, outside double quotes; see nest_braces.
 				if (peek() == '}')
 					--depth;
-				else if (peek() == '{' && _nest_braces && !quotes_are_bytes)
+				else if (peek() == '{' && !_flat_braces && !quotes_are_bytes)
 					++depth;
 				++_position;
 			}
