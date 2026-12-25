@@ -135,6 +135,9 @@ runtime::editor_console::outcome event_loop::line_console::run_action(
 	// `zle .up-line-or-history` what the key does.
 	if (!call.stands_for.empty() && action == runtime::zle::widget(call.widget, runtime::zle::family::line).action)
 		action = call.stands_for;
+	if (action == "delete_backward_char" && call.widget == "vi-backward-delete-char"
+	    && state.keymaps.mode() == keymap_registry::vi_command)
+		action = "vi_backward_delete_char";
 	const bool region = state.selection_active();
 	if (action == "vi_command_mode" && state.keymaps.mode() == keymap_registry::vi_command)
 		return outcome::not_editing;  // it is on: no step to the left, and status 1

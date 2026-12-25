@@ -117,6 +117,8 @@ public:
 
 	// A CHILD CHANGED STATE WHILE THE LINE IS EDITED (#275): what to say of the
 	// shell's jobs, above the line, under `notify`. False when there is nothing.
+	// The line that is being cancelled was given up by a trap, not by Ctrl-C.
+	[[nodiscard]] virtual bool line_given_up() const noexcept { return false; }
 	virtual bool job_news(tl::string& out) {
 		(void)out;
 		return false;

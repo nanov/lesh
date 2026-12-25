@@ -618,6 +618,7 @@ public:
 	// Set by the `cancel_line` action, read and cleared by `execute` - which the
 	// loop calls the moment the action returns, on this thread.
 	void note_cancel() noexcept { _cancelled = true; }
+	[[nodiscard]] bool line_given_up() const noexcept override { return _given_up != 0; }
 
 private:
 	void register_line_actions();
@@ -823,6 +824,7 @@ private:
 	std::int64_t _periodic_at = 0;
 
 	bool _cancelled = false;
+	int _given_up = 0;  // the status of a trap that gave the line up
 	// Scratch for the accept action, and scratch for the prompt. Members so
 	// neither path allocates once the session is warm.
 	//
@@ -1872,6 +1874,9 @@ std::int32_t session::execute(std::string_view line) {
 	// it is for.
 	if (std::exchange(_cancelled, false))
 		_executor.interrupt_at_prompt();
+	// Or a trap gave the line up, with a status of its own.
+	else if (const int given_up = std::exchange(_given_up, 0); given_up != 0) [[unlikely]]
+		_state.set_last_status(given_up), _state.cooperation().on_command_boundary();
 	// The idle work has opened the history by now (#356); this is the floor
 	// under that, one flag, for a caller that drives `execute` without turns.
 	ensure_history_open();
@@ -2054,7 +2059,7 @@ std::int32_t session::run_function(std::string_view name) {
 	// A user's own `zi` function - zoxide's init script defines one - wins, as
 	// it does at the prompt; the builtin is what runs otherwise.
 	if (name == kTraps) {
-		if (!_executor.traps_at_prompt())
+		if (_given_up = _executor.traps_at_prompt(); _given_up != 0)
 			(void)_loop.editor_console().run_action("cancel_line", std::nullopt);
 		status = 0;
 	} else if (name == kEditCommandLine) {
@@ -2287,7 +2292,9 @@ std::int32_t session::cancel_line(lesh_editor* editor, const lesh_invocation*, v
 	// this adds is the shell half: `$?` = 130 and the user's INT trap, fired at
 	// the prompt, the zsh way (#98 decision 3). The flag is read by `execute`,
 	// which the loop posts as an empty line the moment this returns.
-	static_cast<session*>(self)->note_cancel();
+	session& me = *static_cast<session*>(self);
+	if (me._given_up == 0)
+		me.note_cancel();
 	return lesh_cancel_line(editor);
 }
 

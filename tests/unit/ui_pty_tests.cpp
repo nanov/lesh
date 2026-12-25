@@ -9308,6 +9308,59 @@ TEST(UiPtyExecution, DotAfterARedefinedKeyRepeatsTheLastChangeInBothModes) {
 		}
 }
 
+// Esc and the next key in one read are two keys where the pair is not bound and Esc
+// is (#490), as zle has it; and an unknown key under an operator or behind `vi`
+// ends that and no more.
+TEST(UiPtyExecution, EscAndAKeyInOneReadAreTwoKeysInViInBothModes) {
+	const struct {
+		const char* rc;
+		const char* first;  // typed behind the line in insert mode, in one write
+		const char* then;
+		const char* line;
+	} cases[] = {
+		{"", "\x1bx", "", "<abc de> 5 vicmd"},
+		{"", "\x1b" "db", "", "<abc f> 4 vicmd"},
+		{"", "\x1b" "0x", "", "<bc def> 0 vicmd"},
+		{"", "\x1b", "f\x1bx", "<abc de> 5 vicmd"},
+		{"", "\x1b", "d\x1bx", "<abc de> 5 vicmd"},
+		{"", "\x1b", "di\x1bx", "<abc de> 5 vicmd"},
+		{"", "\x1b", "dizx", "<abc de> 5 vicmd"},
+		{"", "\x1b", "dqx", "<abc de> 5 vicmd"},
+		{"", "\x1b", "vizd", "<abc de> 5 vicmd"},
+		{"", "\x1b", "0viwd", "< def> 0 vicmd"},
+		{"", "\x1b", "2X", "<abc f> 4 vicmd"},
+		{"", "\x1b", "9Xp", "<fabc de> 6 vicmd"},
+		{"", "\x1b", "X.u", "<abc df> 5 vicmd"},
+		{"w() { CURSOR=0; }; zle -N w; bindkey '^[x' w; bindkey -M vicmd '^[x' w\n", "\x1bx", "\x1b", "<abc def> 0 vicmd"},
+	};
+	for (const auto& one : cases)
+		for (const char* execution : kExecutionModes) {
+			const scratch_home home{std::string{kRc} + kLogTo + "bindkey -v; KEYTIMEOUT=1\n" + one.rc +
+			                        "ask() { lg \"<$BUFFER> $CURSOR $KEYMAP\"; }; zle -N ask; bindkey -M vicmd Q ask\n"};
+			shell_on_a_pty shell{home, "xterm-256color", execution};
+			ASSERT_TRUE(shell.alive()) << mode_name(execution);
+			ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": saw: " << shell.seen();
+			shell.type("abc def");
+			ASSERT_TRUE(shell.wait_for_uncoloured("abc def")) << mode_name(execution) << ": saw: " << shell.seen();
+			shell.type(one.first);
+			::usleep(300'000);
+			if (*one.then != '\0')
+				shell.type(one.then);
+			::usleep(300'000);
+			shell.type("Q");
+			EXPECT_EQ(log_until(shell, home, "\n"), std::string{one.line} + "\n")
+				<< mode_name(execution) << one.rc << one.first << one.then;
+		}
+	// Emacs mode's pairs stay pairs, and one that is not bound types nothing.
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{std::string{kRc} + kLogTo + "ask() { lg \"<$BUFFER>\"; }; zle -N ask; bindkey '^T' ask\n"};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("abc def\x1b" "b\x1b" "d\x1b" "j!\x14");
+		EXPECT_EQ(log_until(shell, home, "\n"), "<abc !>\n") << mode_name(execution);
+	}
+}
+
 // Esc instead of a motion leaves no region, and the next command's cursor is on a
 // character.
 TEST(UiPtyExecution, AnOperatorGivenUpLeavesNoRegionInBothModes) {
@@ -9340,7 +9393,7 @@ TEST(UiPtyExecution, ATrapRunsWhileThePromptWaitsAndHasTheTerminalInBothModes) {
 	                       "r() { [[ -t 0 ]] || HOOK=none; lg \"hook <$BUFFER>\"; }; zle -N zle-line-pre-redraw r\n"
 	                       "TRAPUSR1() { tty \"usr1 $HOOK <$BUFFER> $KEYMAP\"; BUFFER=no; false; }\n"
 	                       "trap 'tty usr2; /bin/sh -c \"[ -t 0 ] && echo sh tty\" >>$HOME/log' USR2\n"
-	                       "TRAPWINCH() { lg winch; return 1; }\n"
+	                       "TRAPWINCH() { lg winch; return 3; }\n"
 	                       "TRAPCHLD() { /usr/bin/true; lg \"chld <$BUFFER>\"; }\n"
 	                       "ask() { lg \"line <$BUFFER>\"; }; zle -N ask; bindkey '^T' ask\n";
 	for (const char* execution : kExecutionModes) {
@@ -9366,6 +9419,9 @@ TEST(UiPtyExecution, ATrapRunsWhileThePromptWaitsAndHasTheTerminalInBothModes) {
 		::usleep(200'000);
 		shell.type("d\x14");
 		EXPECT_TRUE(in_order(log_until(shell, home, "line <d>"), {"winch\n", "line <d>\n"})) << mode_name(execution);
+		EXPECT_EQ(shell.seen().find("^C"), std::string::npos) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("\x15lg given-$?\r");
+		EXPECT_NE(log_until(shell, home, "\ngiven-").find("\ngiven-3\n"), std::string::npos) << mode_name(execution);
 		// `sched` is the same.
 		shell.type("\x15sched +2 'tty sched'\r");
 		shell.type("gh");

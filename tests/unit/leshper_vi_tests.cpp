@@ -583,7 +583,7 @@ TEST(LeshperViObject, TheSameObjectWorksInVisualModeWithNoExtraMachinery) {
 	const auto region = s.selection_range();
 	ASSERT_TRUE(region.has_value());
 	EXPECT_EQ(region->from.byte_offset(), 5u);
-	EXPECT_EQ(region->to.byte_offset(), 10u);
+	EXPECT_EQ(region->to.byte_offset(), 9u);
 }
 
 // ---------------------------------------------------------------------------

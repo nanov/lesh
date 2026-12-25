@@ -230,6 +230,10 @@ public:
 	// held prefix that went nowhere is a mistake, and feeding its last key to
 	// the pager's default would type the `<C-x>` the user was in the middle of.
 	tl::small_string default_action;
+	// The default is for a sequence too, and the prefix it began with waits as
+	// long as it takes: under an operator `iz` is one unknown command and not `i`
+	// and `z`.
+	bool default_ends_sequences = false;
 
 	// F-40's mode indicator, empty when this keymap does not claim one.
 	tl::small_string indicator;
@@ -391,6 +395,7 @@ struct resolution {
 
 	kind what = kind::unbound;
 	tl::small_string action;   // set for `dispatch`, and for `unbound` never
+	bool by_default = false;   // a keymap's `default_action`, not a binding of the keys
 };
 
 // Walks the stack top-down against `candidate` (an encoded sequence).

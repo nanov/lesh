@@ -3239,16 +3239,16 @@ void tree_walking_executor::abandon_line(int status) {
 	_abandoned_with = status;
 }
 
-bool tree_walking_executor::traps_at_prompt() {
+int tree_walking_executor::traps_at_prompt() {
 	const int status = _state.last_status();
 	run_pending_traps();
-	const bool goes_on = _flow != control_flow::interrupted;
+	const int given_up = _flow == control_flow::interrupted ? _trap_interrupts : 0;
 	if (!_exit_requested) {
 		_flow = control_flow::normal;
 		_state.set_last_status(status);
 	}
 	_abandoned_with.reset();
-	return goes_on;
+	return given_up;
 }
 
 void tree_walking_executor::interrupt_at_prompt() {
@@ -3999,7 +3999,7 @@ int tree_walking_executor::run_command_list(const tree& t, node_index list,
 	if (_flow == control_flow::return_from)
 		return;
 	// A TRAPZERR that returns non-zero is an interrupt, with its status.
-	if (function && _trap_interrupts) {
+	if (function && _trap_interrupts != 0) {
 		_state.set_last_status(in_trap);
 		if (_state.interactive())
 			abandon_line(in_trap);
@@ -4067,7 +4067,7 @@ int tree_walking_executor::run_command_list(const tree& t, node_index list,
 	if (_exit_requested || _flow != control_flow::normal)
 		return true;
 	// A TRAPDEBUG that returns non-zero is an interrupt, with its status.
-	if (function && _trap_interrupts) {
+	if (function && _trap_interrupts != 0) {
 		_state.set_last_status(in_trap);
 		if (_state.interactive())
 			abandon_line(in_trap);
@@ -4301,7 +4301,7 @@ int tree_walking_executor::run_command_list(const tree& t, node_index list,
 	const std::string_view arg{digits, static_cast<size_t>(end - digits)};
 	const int outer = std::exchange(_returned_depth, -1);
 	const int status = call_hook_function(name.view(), std::span<const std::string_view>{&arg, 1});
-	_trap_interrupts = status != 0 && _returned_depth == _function_depth;
+	_trap_interrupts = _returned_depth == _function_depth ? status : 0;
 	if (signo != kExitTrap)
 		_returned_depth = outer;
 	return status;
@@ -4483,7 +4483,7 @@ void tree_walking_executor::run_pending_traps() {
 			_state.signals().discard_pending(SIGCHLD);
 		_state.set_trap_entry_status(outer);
 		// zsh: a TRAPxxx that returns non-zero is an interrupt.
-		if (function && _trap_interrupts && !_exit_requested && _flow == control_flow::normal) {
+		if (function && _trap_interrupts != 0 && !_exit_requested && _flow == control_flow::normal) {
 			if (_state.interactive())
 				abandon_line(saved);
 			else

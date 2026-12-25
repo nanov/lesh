@@ -342,9 +342,44 @@ bool run_longest_start(state& current, std::string_view keys, std::size_t most, 
 	return true;
 }
 
+// Alt+key is `ESC key` on the wire, and so is Esc typed right in front of a key
+// (#490). zle asks what is bound: where the pair is not, but Esc is, as in vi's
+// keymaps, they are two keys. Emacs mode's own Esc only closes an overlay and
+// splits nothing.
+bool is_esc_and_a_key(editing_context& context, const state& current, const key_event& key) {
+	if (key.named || key.modifiers.ctrl)
+		return false;
+	const keymap* const mode = context.keymaps().find(current.keymaps.mode());
+	tl::small_string encoded;
+	encode_key(key_event::of(U'\x1b'), encoded);
+	const tl::small_string* const esc = mode != nullptr ? mode->action_for(encoded) : nullptr;
+	if (esc == nullptr || *esc == "dismiss_overlay")
+		return false;
+	encoded = current.keymaps.pending;
+	encode_key(key, encoded);
+	const resolution pair = resolve_keys(context.keymaps(), current.keymaps, encoded, false);
+	return pair.what == resolution::kind::unbound || pair.by_default;
+}
+
 void handle_key(state& current, const key_event& key,
                 std::optional<std::chrono::steady_clock::time_point> now, effects& out) {
 	editing_context& context = context_of(current);
+
+	if (key.modifiers.alt && is_esc_and_a_key(context, current, key)) [[unlikely]] {
+		key_event second = key;
+		second.modifiers.alt = false;
+		tl::small_string again;
+		encode_key(second, again);
+		out.push_back(type_again{std::move(again)});
+		handle_key(current, key_event::of(U'\x1b'), now, out);
+		// Esc is not the start of anything any more.
+		if (current.keymaps.holding()) {
+			const tl::small_string held = std::exchange(current.keymaps.pending, {});
+			current.keymaps.clear_hold();
+			run_longest_start(current, held, held.size(), out);
+		}
+		return;
+	}
 
 	// The candidate is what is held plus what was just pressed. Short by
 	// construction - six bytes a key - so the copy stays inside the string's

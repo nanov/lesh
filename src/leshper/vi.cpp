@@ -531,6 +531,9 @@ std::int32_t vi_yank(lesh_editor* editor, const lesh_invocation*, void* u) {
 // for free (`viw`).
 
 std::int32_t set_object(lesh_editor* editor, std::size_t from, std::size_t to) {
+	// A visual region's end is its last character, an operator's is behind it.
+	if (to > from && !operator_is_pending(editor))
+		to = moved(editor, to, LESH_MOTION_PREV_CLUSTER);
 	return lesh_selection_set(editor, from, to);
 }
 
@@ -687,6 +690,20 @@ std::int32_t vi_delete_char(lesh_editor* editor, const lesh_invocation* how, voi
 		return LESH_OK;
 	kill_span(editor, self, at, to, LESH_KILL_CHARWISE);
 	return lesh_buffer_replace(editor, at, to, nullptr, 0);
+}
+
+// `X`: `x` to the left, and no further than the line.
+std::int32_t vi_backward_delete_char(lesh_editor* editor, const lesh_invocation* how, void* u) {
+	vi_context& self = context_of(u);
+	const std::size_t at = cursor_now(editor);
+	const std::size_t line_begin = moved(editor, at, LESH_MOTION_LINE_START);
+	std::size_t from = at;
+	for (std::int64_t i = 0; i < count_of(how) && from > line_begin; ++i)
+		from = moved(editor, from, LESH_MOTION_PREV_CLUSTER);
+	if (from == at)
+		return LESH_OK;
+	kill_span(editor, self, from, at, LESH_KILL_CHARWISE);
+	return lesh_buffer_replace(editor, from, at, nullptr, 0);
 }
 
 std::int32_t vi_substitute_char(lesh_editor* editor, const lesh_invocation* how, void* u) {
@@ -1083,6 +1100,7 @@ constexpr entry actions[] = {
 	{"vi_line_object", vi_line_object},
 	// the single-key edits
 	{"vi_delete_char", vi_delete_char},
+	{"vi_backward_delete_char", vi_backward_delete_char},
 	{"vi_substitute_char", vi_substitute_char},
 	{"vi_replace_char", vi_replace_char},
 	{"vi_replace_char_with", vi_replace_char_with},

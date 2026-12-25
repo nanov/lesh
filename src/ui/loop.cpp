@@ -2546,7 +2546,7 @@ void event_loop::carry_out(const leshper::effects& produced) {
 				if (_have_previous)
 					settle_line(false);
 				if (_options.manage_terminal || _fds.output >= 0)
-					write_all(_fds.output, "^C\r\n");
+					write_all(_fds.output, _shell != nullptr && _shell->line_given_up() ? "\r\n" : "^C\r\n");
 				apply_edit(_state, leshper::position{}, _state.buffer.end_position(), "");
 				// A line `push-line` set aside comes back now (#374), as zsh
 				// pops its buffer stack at the next prompt.
