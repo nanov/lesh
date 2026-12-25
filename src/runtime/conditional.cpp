@@ -531,7 +531,7 @@ int tree_walking_executor::condition_regex(std::string_view subject, std::string
 // matcher. (#b) and (#m) publish what a successful match recorded.
 //
 // 0 matched, 1 not, 2 a bad pattern - reported, as zsh's "bad pattern: ...".
-int tree_walking_executor::condition_match(expander& ex, std::string_view pattern, std::string_view text) {
+[[gnu::always_inline]] inline int tree_walking_executor::condition_match(expander& ex, std::string_view pattern, std::string_view text) {
 	uint8_t dialect = zsh_opt::pattern_dialect(_state.opts().flags);
 	if (!_state.opts().on(zsh_opt::opt::shglob)) {
 		if (pattern.find('<') != std::string_view::npos)

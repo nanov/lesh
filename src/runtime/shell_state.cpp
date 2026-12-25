@@ -7170,10 +7170,12 @@ void shell_state::put_option_state(const option_state& saved) noexcept {
 	_options = saved.opts;
 	_recorded_options = saved.recorded;
 	zsh_opt::patterns_off = saved.patterns_off;
+	if (_emulation.shell != saved.mode.shell) {
+		_status_style = statuses_style_of(saved.mode.shell);
+		_records_mask = records_mask_of(_status_style);
+		_signals.set_debug_style(saved.mode.shell == emulation::bash);
+	}
 	_emulation = saved.mode;
-	_status_style = statuses_style_of(saved.mode.shell);
-	_records_mask = records_mask_of(_status_style);
-	_signals.set_debug_style(saved.mode.shell == emulation::bash);
 	note_trace_options();
 	refresh_recorded_mode();
 }

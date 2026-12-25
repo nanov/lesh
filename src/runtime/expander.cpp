@@ -1543,8 +1543,13 @@ expansion_status expander::subscript_pattern(std::string_view text, search_text 
 		return expansion_status::expansion_error;
 	if (kind != search_text::pattern)
 		return expansion_status::ok;
-	if (out.find('|') != std::string_view::npos && !_options.on(zsh_opt::opt::shglob) &&
-	    has_alternatives(out)) {
+	bool bar = false;
+	bool escaped = false;
+	for (const char c : out) {
+		bar |= c == '|';
+		escaped |= c == '\\';
+	}
+	if (bar && !_options.on(zsh_opt::opt::shglob) && has_alternatives(out)) {
 		char* const bytes = _blocks.take(out.size() + 2, 1);
 		bytes[0] = '(';
 		copy_bytes(bytes + 1, out.data(), out.size());
@@ -1553,7 +1558,7 @@ expansion_status expander::subscript_pattern(std::string_view text, search_text 
 	}
 	// A bad pattern finds nothing here, and zsh says nothing of it.
 	_search_text = out.data();
-	if (out.find('\\') == std::string_view::npos)
+	if (!escaped)
 		return expansion_status::ok;
 	char* const bytes = _blocks.take(out.size() * 2, 1);
 	size_t n = 0;
