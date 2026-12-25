@@ -820,7 +820,8 @@ void expand_prompt(const shell_state& state, std::string_view text, prompt_expan
 		state.directory_base_of(facts.pwd, state.lookup("HOME", value) ? value : std::string_view{});
 	facts.home = base.path;
 	facts.home_name = base.name;
-	if (state.lookup("USERNAME", value))
+	// Only for a text that can say %n: the first answer costs 0.3 ms (#354).
+	if (text.find('n') != std::string_view::npos && state.lookup("USERNAME", value))
 		facts.user = value;
 	// zsh's `scriptname` and its `lineno`: a function's name with its lines
 	// counted from the definition, `(eval)`, a dot script's path, the shell's

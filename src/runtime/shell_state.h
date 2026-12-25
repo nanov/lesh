@@ -3373,6 +3373,8 @@ private:
 		int64_t subshells = 0;     // what a script's BASH_SUBSHELL=n adds to the count
 	};
 	mutable computed_parameters _computed;
+	mutable lesh::tl::small_string _user_name;  // $USERNAME, once asked, for this id
+	mutable uid_t _user_name_of = 0;
 	const lesh::tl::string* _command_pin = nullptr;
 	mutable lesh::tl::string _command_text;
 	uint32_t _dot_depth = 0;

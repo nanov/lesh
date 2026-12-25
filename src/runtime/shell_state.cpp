@@ -1422,11 +1422,19 @@ bool shell_state::lookup_computed(std::string_view name, std::string_view& value
 			break;
 		case computed::username:
 		case computed::logname: {
-			const passwd* const user = ::getpwuid(::geteuid());
-			if (user == nullptr || user->pw_name == nullptr)
-				return false;
-			length = std::snprintf(text, room, "%s", user->pw_name);
-			break;
+			// Kept per user id, as zsh keeps it: each question goes to another
+			// process and back, 0.3 ms on macOS. And in a string of its own, for
+			// a prompt holds the name while it asks for $SECONDS (#354).
+			const uid_t id = ::geteuid();
+			if (_user_name.empty() || _user_name_of != id) {
+				const passwd* const user = ::getpwuid(id);
+				if (user == nullptr || user->pw_name == nullptr)
+					return false;
+				_user_name.assign(user->pw_name);
+				_user_name_of = id;
+			}
+			value = _user_name;
+			return true;
 		}
 		case computed::home: {
 			// Only where the environment has none.
