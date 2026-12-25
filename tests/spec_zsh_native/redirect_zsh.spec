@@ -82,3 +82,6 @@ sleep 0.1 &!; wait $!; echo $?
 
 --- assignments with a redirection are made and complain under it
 readonly x=1; (x=2 2>/dev/null; print no); print $?; (x=(2) 2>/dev/null; print no); print $?; y=$(print a; print b >&2) 2>/dev/null; print $y; z=1 >/nonexistent/f 2>/dev/null; print $? "[$z]"; integer i; (i=1+ 2>/dev/null); print $?; set -x; w=1 2>/dev/null
+
+--- a positional parameter names the descriptor (#488)
+f() { exec {1}<&-; print $?; }; exec {fd}</dev/null; f fd; { : <&$fd } 2>/dev/null || print closed

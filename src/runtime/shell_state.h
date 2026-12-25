@@ -537,6 +537,7 @@ public:
 		jobstates, jobtexts, jobdirs, history, function_files,
 		// what `disable` put away
 		dis_functions, dis_function_files, dis_aliases, dis_galiases, dis_saliases, dis_builtins,
+		widgets, termcap,
 		// from here on, only with their module loaded
 		sysparams, terminfo, langinfo, none
 	};
@@ -2104,6 +2105,11 @@ public:
 	void note_module_used(char kind, std::string_view name);
 	// The tables above, for a write: made at the first one, saved by a layer.
 	zsh_tables& writable_zsh_tables();
+	// WHAT `print -P` LEFT ON (#488): zsh keeps the colours between two of them
+	// and `${(%)x}`, so `%b` puts back the colour the one before set. The next
+	// prompt starts from none.
+	[[nodiscard]] prompt_attributes shown_attributes() const noexcept;
+	void leave_attributes(const prompt_attributes& now);
 	void note_modules_changed() noexcept { refresh_recorded_mode(); }
 	// A module's parameter: read-only, hidden and without a value of its own, so
 	// a read goes on to the computed ones. `kind` is a float's form or 'i' for
@@ -2853,6 +2859,15 @@ public:
 			(void)status;
 			return true;
 		}
+		// A function a builtin calls (#488: `zle WIDGET`), with the status it
+		// returned. False when the line is over: `exit`, an interrupt, FUNCNEST.
+		virtual bool call_function(std::string_view name, std::span<const std::string_view> args,
+		                           int& status) {
+			(void)name;
+			(void)args;
+			(void)status;
+			return true;
+		}
 		// zsh's %j (#370): jobs that have not ended.
 		[[nodiscard]] virtual std::size_t live_jobs() const { return 0; }
 		// Those jobs (#275), for `$jobstates` and its like and for what `kill`,
@@ -2905,6 +2920,9 @@ public:
 	}
 	bool run_in_builtin(std::string_view code, int* status = nullptr) {
 		return _hook_runner != nullptr && _hook_runner->run_in_builtin(code, status);
+	}
+	bool call_function(std::string_view name, std::span<const std::string_view> args, int& status) {
+		return _hook_runner != nullptr && _hook_runner->call_function(name, args, status);
 	}
 	[[nodiscard]] std::size_t live_jobs() const {
 		return _hook_runner != nullptr ? _hook_runner->live_jobs() : 0;

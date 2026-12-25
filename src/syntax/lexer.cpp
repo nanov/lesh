@@ -2026,8 +2026,12 @@ token lexer::next(lex_mode mode) noexcept {
 	// in. Not in sh, where dash reads a word `{name}`.
 	if (mode == lex_mode::command && c == '{' && _amp_redirects) [[unlikely]] {
 		uint32_t ahead = _position + 1;
-		if (ahead < _source.size() && (is_name_start(_source[ahead]))) {
-			while (ahead < _source.size() && is_name_char(_source[ahead]))
+		if (ahead < _source.size() && (_zsh_operators ? is_name_char(_source[ahead])
+		                                                : is_name_start(_source[ahead]))) {
+			// A name, or in zsh a positional parameter's number.
+			const bool digits = !is_name_start(_source[ahead]);
+			while (ahead < _source.size() && is_name_char(_source[ahead]) &&
+			       (!digits || !is_name_start(_source[ahead])))
 				++ahead;
 			if (ahead + 1 < _source.size() && _source[ahead] == '}' &&
 			    (_source[ahead + 1] == '<' || _source[ahead + 1] == '>')) {

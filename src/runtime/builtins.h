@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <ctime>
+#include <optional>
 #include "leshtl/function_ref.h"
 #include "leshtl/small_string.h"
 #include "leshtl/vector.h"
@@ -258,7 +259,7 @@ struct builtin_descriptor {
 // `getopts` is regular and not special: POSIX 2.14 lists it nowhere in the
 // special set, so its failure must not exit a non-interactive shell - `getopts`
 // with too few operands has to report and carry on, the way dash does.
-inline constexpr std::array<builtin_descriptor, 113> kBuiltinTable = {{
+inline constexpr std::array<builtin_descriptor, 114> kBuiltinTable = {{
 	// POSIX XCU 2.14, the special builtins. The list is closed and the membership
 	// matters: a failure in one of these exits a non-interactive shell, and
 	// assignments preceding one persist.
@@ -303,9 +304,13 @@ inline constexpr std::array<builtin_descriptor, 113> kBuiltinTable = {{
 	{"bind", builtin_kind::regular, builtin_home::table},
 	// zsh's spellings of the same surface (#369), by name for `bind`'s reason.
 	{"bindkey", builtin_kind::regular, builtin_home::table, builtin_report::name,
-	 "bindkey [-evaR] [-M keymap] [-lLrsAN] [key [widget]]..."},
+	 "bindkey [-evaRp] [-M keymap] [-lLrsAN] [key [widget]]..."},
+	{"vared", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "vared [-Aacghe] [-p prompt] [-r rprompt] [-M keymap] [-m keymap] name"},
 	{"zle", builtin_kind::regular, builtin_home::table, builtin_report::name,
-	 "zle -N widget [function] | -l [-L] | -D widget... | widget"},
+	 "zle -N widget [function] | -A old new | -l [-L] | -D widget... | -F [-Lw] [fd [handler]] | "
+	 "-R [-c] [text [string]...] | -M text | -U string | -K keymap | -I | "
+	 "widget [-n num] [-Nw] [arg]..."},
 	{"cd", builtin_kind::regular, builtin_home::table},
 	// zsh's directory stack (#347), reported by name for `cd`'s reason: each
 	// exists to move the shell it runs in.
@@ -695,6 +700,17 @@ public:
 	// Whether `zle -N` defined NAME.
 	[[nodiscard]] virtual bool widget_defined(std::string_view name) const = 0;
 
+	// The function of the widget NAME, empty for one that is no function. False
+	// when there is no such widget.
+	[[nodiscard]] virtual bool widget_function(std::string_view name,
+	                                           tl::small_string& function_out) const = 0;
+
+	// `zle -A OLD NEW` for an OLD that is lesh's own: NEW runs the action, as
+	// zsh's `_orig-widget` names do. An empty ACTION takes NEW away.
+	virtual bool alias_widget(std::string_view name, std::string_view action) = 0;
+	// The action such a widget runs, empty for any other.
+	[[nodiscard]] virtual std::string_view widget_alias(std::string_view name) const = 0;
+
 	// `zle -l`: every defined widget and its function, sorted by name.
 	virtual void widgets(
 		tl::vector<std::pair<tl::small_string, tl::small_string>>& into) const = 0;
@@ -936,8 +952,93 @@ public:
 	virtual bool unwatch(int fd) = 0;
 	[[nodiscard]] virtual std::span<const descriptor_watch> watches() const noexcept = 0;
 
+	// THE WIDGET A FUNCTION RUNS FOR (#488), and what its parameters say. A
+	// console with no editor behind it keeps the defaults.
+	struct widget_call {
+		tl::small_string widget;    // $WIDGET
+		tl::small_string function;  // $WIDGETFUNC
+		tl::small_string argument;  // the one zsh gives some hooks
+		bool has_argument = false;
+		tl::small_string keys;      // $KEYS
+		std::optional<std::uint32_t> numeric;
+	};
+	struct widget_facts {
+		std::string_view keymap = "main";
+		std::string_view cut;         // $CUTBUFFER
+		std::string_view suggestion;  // $POSTDISPLAY: what is drawn after the line
+		std::size_t mark = 0;         // in characters, as $CURSOR
+		bool region_active = false;
+		std::size_t pending = 0;      // keys typed and not read yet
+		std::size_t history_back = 0; // entries between the line and the newest
+	};
+	[[nodiscard]] virtual widget_facts facts();
+	virtual void set_region(std::size_t mark, bool active);
+	virtual void set_cut(std::string_view text);
+
+	// `zle WIDGET` for an action of lesh's own: runs it now, on the text as the
+	// function left it, and the next read sees what it did. What ends the line
+	// or opens a list waits for the function's end, as `queue_action` does.
+	virtual outcome run_action(std::string_view action, std::optional<std::uint32_t> numeric);
+	// `zle -K`: false when there is no such keymap.
+	virtual bool use_keymap(std::string_view zsh_name);
+	virtual void type(std::string_view bytes);             // `zle -U`
+	// `read -k` in a widget: the next character already typed, appended to OUT.
+	// False when the terminal has to be asked.
+	virtual bool next_typed(tl::string& out);
+	virtual void show_message(std::string_view text);      // `zle -M`
+	// `zle -R`: the line painted now, with TEXT below it until the next one.
+	virtual void redisplay(std::string_view text = {});
+	virtual void reset_prompt();                           // `zle reset-prompt`
+	// `zle -I`, and before a complaint: what is written next stands where the
+	// line is, and the line is painted again below it.
+	virtual void make_room();
+	// `vared`: TEXT edited on a line of its own under PROMPT. `ended` is Ctrl-D,
+	// `unavailable` says there is no terminal to do it on.
+	enum class edited : std::uint8_t { accepted, interrupted, ended, unavailable };
+	virtual edited edit_value(tl::small_string& text, std::string_view prompt,
+	                          std::string_view right_prompt, std::string_view keymap,
+	                          bool eof_ends);
+
+	// $LASTWIDGET, and the scope of the parameters of the call that runs.
+	tl::small_string last_widget;
+	// `visual-line-mode`'s region: $REGION_ACTIVE is 2. lesh draws it as any
+	// other; a plugin works out the lines itself.
+	bool region_of_lines = false;
+	class widget_scope* scope = nullptr;
+
 protected:
 	editor_console() = default;
+};
+
+// The parameters zsh gives a widget's function - $WIDGET, $KEYMAP, $KEYS and
+// the rest - as locals round the call (#488), so they are gone after it and no
+// variable lookup asks for them. `take` hands what the function wrote to $MARK,
+// $REGION_ACTIVE and $CUTBUFFER to the editor, `show` reads the editor again:
+// before and after each `zle` that runs something.
+class widget_scope {
+public:
+	widget_scope(shell_state& state, editor_console& editor,
+	             const editor_console::widget_call& call);
+	~widget_scope();
+	widget_scope(const widget_scope&) = delete;
+	widget_scope& operator=(const widget_scope&) = delete;
+
+	void take();
+	void show();
+	void count_pending();
+	[[nodiscard]] const editor_console::widget_call& call() const noexcept { return _call; }
+
+private:
+	void set(std::string_view name, std::string_view value);
+	void set(std::string_view name, std::size_t value);
+
+	shell_state& _state;
+	editor_console& _editor;
+	const editor_console::widget_call& _call;
+	widget_scope* const _outer;
+	tl::small_string _cut;  // as `show` gave them
+	std::size_t _mark = 0;
+	bool _region = false;
 };
 
 // Installed like the other two: `state.set_editor_console(&c)` by the session,
@@ -1037,6 +1138,13 @@ builtin_result builtin_sound(shell_state& state, char** argv);
 
 // zsh's `bindkey` and `zle` (#369), defined in builtin_bindkey.cpp.
 builtin_result builtin_bindkey(shell_state& state, char** argv);
+// $termcap (#488), by echotc's names; builtin_echoti.cpp's.
+[[nodiscard]] bool termcap_value(const shell_state& state, std::string_view name, tl::string& out);
+void for_each_termcap_name(tl::function_ref<void(std::string_view)> visit);
+// `vared` (#488).
+builtin_result builtin_vared(shell_state& state, char** argv);
+// The `zle` words that need a line being edited (#488), builtin_zle_call.cpp's.
+builtin_result zle_in_widget(shell_state& state, char** at);
 builtin_result builtin_zle(shell_state& state, char** argv);
 
 // `print` (#294), zsh's, defined in builtin_print.cpp.

@@ -83,3 +83,9 @@ f() { : ${3:=x}; print $# "[$2]" $3; : ${1::=q}; print $1; : ${4:-no}; print $#;
 
 --- $#a[2] is the length of an element or of a range
 a=(aa bbb c); s=hello; typeset -A h=(k val); n=2; print $#a[2] $#a[n] $#a[2,3] $#s[2,3] $#h[k] $#a[-1] "$#a[1]"; (( $#a[2] > 2 )); print $?; print $(( $#a[2] + 1 ))
+
+--- a pattern from a value has alternatives without a group (#488)
+l=(aa bb cc 'a|b'); i=(aa 'b*'); p='aa|b*'; print -r ${l:#${~p}}; print -r ${l:#${(j:|:)~i}}; print -r ${l:#${~${(j:|:)i}}}; print -r ${l:#${(j:|:)i}}; print -r ${l:#$p}; print -r ${l:#x${~p}}; print -r ${${:-aabbcc}//${~p}/X} ${${:-aabbcc}#${~p}} ${(M)l:#${~p}}; [[ bb == ${(j:|:)~i} ]] && print yes; [[ bb == $p ]] || print no; case bb in ${~p}) print case;; esac; q='(aa|bb)'; print -r ${l:#${~q}}; f() { local w; for w in ${${(f)"$(print -rl aa .x _y)"}:#${(j:|:)~k}}; do print w $w; done; }; k=( .\* _\* zz ); f
+
+--- and none in the sh emulation (#488)
+emulate sh; p='a|b'; case a in $p) echo yes;; *) echo no;; esac; x='a|bc'; echo ${x#$p}

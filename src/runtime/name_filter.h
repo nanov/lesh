@@ -35,7 +35,7 @@ inline constexpr name_filter kZshHashNames = [] {
 	     {"functions", "options", "commands", "aliases", "galiases", "saliases", "builtins", "parameters",
 	      "nameddirs", "modules", "sysparams", "jobstates", "jobtexts", "jobdirs", "terminfo", "langinfo",
 	      "history", "functions_source", "dis_functions", "dis_functions_source", "dis_aliases",
-	      "dis_galiases", "dis_saliases", "dis_builtins"})
+	      "dis_galiases", "dis_saliases", "dis_builtins", "widgets", "termcap"})
 		names.add(name);
 	return names;
 }();

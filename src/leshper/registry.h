@@ -379,6 +379,9 @@ struct lesh_registry {
 	// `clear-screen` asked for a cleared terminal (#374): the host clears it,
 	// and this, when it carries out the turn's effects, and repaints.
 	bool clear_screen_pending = false;
+	// The key sequence whose action runs, in the keymap's encoding (#488): a
+	// widget's $KEYS. Good only inside the action.
+	std::string_view running_keys;
 	// THE WORD ESCAPE CLOSED THE AUTOMATIC POPUP ON (#453), by where it starts;
 	// `no_word` when none. Read only while `completion.auto_open` is on.
 	static constexpr std::size_t no_word = static_cast<std::size_t>(-1);

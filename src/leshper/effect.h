@@ -322,6 +322,20 @@ struct want_panel {
 	bool accepted = false;
 };
 
+// The keys a held sequence did not use (#488).
+//
+// `j` is bound and `jk` is, and `j` `x` was typed: `j` runs, and `x` is a key of
+// its own, as in zle. An effect because what `j` runs may be a shell function,
+// which the host calls after `step` - and which may read that `x` itself. It
+// comes before what the held keys raised.
+struct type_again {
+	tl::small_string keys;  // `encode_key`'s
+
+	friend bool operator==(const type_again& a, const type_again& b) noexcept {
+		return a.keys == b.keys;
+	}
+};
+
 // Run a shell function with the terminal, mid-edit (#186).
 //
 // `bind -x KEY FUNCTION`'s whole effect. The editor knows nothing about shell
@@ -419,7 +433,7 @@ static_assert(std::is_trivially_copyable_v<want_panel>);
 // and a callback would have to be intercepted to be observed.
 using effect = std::variant<render_request, worker_request, spawn_request, line_accepted,
                             line_cancelled, end_of_file, recursive_edit_request, arm_timer,
-                            disarm_timer, run_shell_function, popup_pause, completion_wait>;
+                            disarm_timer, run_shell_function, popup_pause, completion_wait, type_again>;
 
 // EIGHT INLINE, THEN THE HEAP (the reorg cleanup). This was a `std::vector`, and
 // since `step` returns it by value that was one malloc and one free per

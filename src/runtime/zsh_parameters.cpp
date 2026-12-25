@@ -14,6 +14,7 @@
 #include "runtime/expander.h"
 #include "runtime/shell_state.h"
 #include "runtime/terminfo.h"
+#include "runtime/zle.h"
 #include "substrate/collate.h"
 #include "substrate/numeric.h"
 
@@ -233,6 +234,7 @@ constexpr struct { std::string_view name; zsh_hash what; } kHashes[] = {
 	{"dis_aliases", zsh_hash::dis_aliases}, {"dis_galiases", zsh_hash::dis_galiases},
 	{"dis_saliases", zsh_hash::dis_saliases}, {"dis_builtins", zsh_hash::dis_builtins},
 	{"terminfo", zsh_hash::terminfo}, {"langinfo", zsh_hash::langinfo},
+	{"widgets", zsh_hash::widgets}, {"termcap", zsh_hash::termcap},
 };
 
 // zsh/langinfo's $langinfo.
@@ -412,6 +414,24 @@ bool shell_state::lookup_table_key(zsh_hash which, std::string_view key,
 				return false;
 			tl::decimal room{0};
 			_table_value.assign(found.shown(room));
+			out = _table_value.view();
+			return true;
+		}
+		case zsh_hash::termcap:
+			return termcap_value(*this, key, _table_value) && (out = _table_value.view(), true);
+		case zsh_hash::widgets: {
+			// `user:` and the function, or `builtin`.
+			binding_console* const editor = _binding_console;
+			tl::small_string function;
+			if (editor != nullptr && editor->widget_function(key, function) && !function.empty()) {
+				_table_value.assign("user:");
+				_table_value.append(function);
+			} else if ((editor != nullptr && !editor->widget_alias(key).empty()) ||
+			           zle::widget(key, zle::family::line).what != zle::widget_answer::kind::unknown) {
+				_table_value.assign("builtin");
+			} else {
+				return false;
+			}
 			out = _table_value.view();
 			return true;
 		}
@@ -650,6 +670,41 @@ const shell_state::function_listing& shell_state::computed_listing(std::string_v
 				add(key, one.shown(room));
 			});
 			break;
+		case zsh_hash::termcap:
+			for_each_termcap_name([&](std::string_view key) {
+				if (std::string_view value; lookup_table_key(which, key, value))
+					add(key, value);
+			});
+			break;
+		case zsh_hash::widgets: {
+			tl::vector<std::pair<tl::small_string, tl::small_string>> own;
+			if (_binding_console != nullptr)
+				_binding_console->widgets(own);
+			for (const auto& [name, function] : own) {
+				tl::small_string value{"user:"};
+				value.append(function);
+				add(name, value);
+			}
+			const auto shipped = [&](std::string_view name) {
+				for (const auto& row : own)
+					if (row.first == name)
+						return;
+				add(name, "builtin");
+				tl::small_string plain{"."};
+				plain.append(name);
+				add(plain, "builtin");
+			};
+			const zle::widget_row* rows = nullptr;
+			const std::size_t mapped = zle::widget_rows(zle::family::line, rows);
+			for (std::size_t i = 0; i < mapped; ++i)
+				shipped(rows[i].widget);
+			const std::string_view* names = nullptr;
+			const std::size_t known = zle::known_widgets(names);
+			for (std::size_t i = 0; i < known; ++i)
+				if (zle::widget(names[i], zle::family::line).what == zle::widget_answer::kind::unmapped)
+					shipped(names[i]);
+			break;
+		}
 		case zsh_hash::langinfo:
 			for (const auto& row : kLanguageItems)
 				if (std::string_view value; lookup_table_key(which, row.name, value))

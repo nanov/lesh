@@ -36,6 +36,8 @@ namespace lesh::ui {
 
 // What `run_function` gets for a `zle -F` handler (#486), before its arguments.
 inline constexpr std::string_view kDescriptorHandler = "\x01lesh descriptor ";
+// A widget (#488): what runs is in the line console's `call`.
+inline constexpr std::string_view kWidgetCall = "\x01lesh widget";
 
 struct terminal_caps;
 
@@ -89,6 +91,9 @@ public:
 	// closed. The session hands the host and the colour depth to the builtin
 	// context (#433). Called from the loop's turn, at most a few times a
 	// session; the default ignores it, as every fake in the loop's tests does.
+	// `zle reset-prompt` (#488): the prompts made again, now.
+	virtual void render_prompt() {}
+
 	virtual void terminal_probed(const terminal_caps& caps) { (void)caps; }
 
 	// THE TERMINAL'S EVENTS (#410): `LESH_HOOK_TERM_CAPS` once the probe has

@@ -54,6 +54,7 @@ struct bindkey_opts {
 	bool range = false;          // -R
 	bool link = false;           // -A
 	bool create = false;         // -N
+	bool prefix = false;         // -p
 };
 
 constexpr auto kBindkey = args::spec<bindkey_opts>(
@@ -67,7 +68,8 @@ constexpr auto kBindkey = args::spec<bindkey_opts>(
 	args::option{'s', args::field<&bindkey_opts::string>},
 	args::option{'R', args::field<&bindkey_opts::range>},
 	args::option{'A', args::field<&bindkey_opts::link>},
-	args::option{'N', args::field<&bindkey_opts::create>});
+	args::option{'N', args::field<&bindkey_opts::create>},
+	args::option{'p', args::field<&bindkey_opts::prefix>});
 
 builtin_result failed(int status = 1) {
 	return {status, control_flow::normal, status, failure_kind::operational};
@@ -109,12 +111,15 @@ void flush(const shell_state& state, const tl::small_string& out) {
 // a `bind -x` function's name, zsh's widget for the action, or lesh's name.
 struct shown {
 	bool macro = false;
+	bool unbound = false;  // as zsh has it: undefined-key, and in no list
 	tl::small_string text;
 };
 
-shown show_action(const binding_console& console, std::string_view action, zle::family in) {
+shown show_action(const binding_console& console, std::string_view action,
+                  std::string_view keymap) {
 	shown out;
 	if (action.empty()) {
+		out.unbound = true;
 		out.text = "undefined-key";
 		return out;
 	}
@@ -125,7 +130,15 @@ shown show_action(const binding_console& console, std::string_view action, zle::
 	}
 	if (console.function_of(action, out.text))
 		return out;
-	const std::string_view widget = zle::widget_for(action, in);
+	const std::string_view widget = zle::listed_widget(action, zle::family_of(keymap));
+	// A MOTION IS NOT IN zsh's viopp: it falls through to vicmd there. zsh-vi-mode
+	// takes whatever stands in that map for a motion of the user's own (#488).
+	if (keymap == "vi_operator_pending" && !widget.starts_with("select-") &&
+	    widget != "up-line" && widget != "down-line" && widget != "vi-cmd-mode") {
+		out.unbound = true;
+		out.text = "undefined-key";
+		return out;
+	}
 	out.text.assign(widget.empty() ? action : widget);
 	return out;
 }
@@ -170,12 +183,22 @@ struct listing {
 };
 
 // Every binding of `keymap`, zsh's way: sorted by the bytes, and a run of
-// single keys one after another bound alike written as a range.
+// single keys one after another bound alike written as a range. With `under`,
+// `-p`'s: only what begins with it and is longer.
 void list_keymap(const binding_console& console, std::string_view keymap,
-                 const listing& how, tl::small_string& out) {
+                 const listing& how, tl::small_string& out, std::string_view under = {}) {
 	tl::vector<std::pair<tl::small_string, tl::small_string>> rows;
 	(void)console.list_bytes(keymap, rows);
-	const zle::family in = zle::family_of(keymap);
+	if (!under.empty()) {
+		std::size_t kept = 0;
+		for (std::size_t i = 0; i < rows.size(); ++i)
+			if (rows[i].first.size() > under.size() && rows[i].first.view().starts_with(under)) {
+				if (kept != i)
+					rows[kept] = std::move(rows[i]);
+				++kept;
+			}
+		rows.resize(kept);
+	}
 	for (std::size_t i = 0; i < rows.size();) {
 		std::size_t last = i;
 		if (rows[i].first.size() == 1)
@@ -184,9 +207,9 @@ void list_keymap(const binding_console& console, std::string_view keymap,
 			              == static_cast<unsigned char>(rows[last].first[0]) + 1
 			       && rows[last + 1].second == rows[i].second)
 				++last;
-		const shown what = show_action(console, rows[i].second, in);
-		how.line(out, rows[i].first, last == i ? std::string_view{} : rows[last].first.view(),
-		         what);
+		if (const shown what = show_action(console, rows[i].second, keymap); !what.unbound)
+			how.line(out, rows[i].first, last == i ? std::string_view{} : rows[last].first.view(),
+			         what);
 		i = last + 1;
 	}
 }
@@ -447,6 +470,31 @@ builtin_result builtin_bindkey(shell_state& state, char** argv) {
 	}
 	const zle::family in = zle::family_of(keymap);
 
+	// `-p PREFIX`: the bindings that begin with it; `-rp` removes them.
+	if (o.prefix) {
+		if (count == 0) {
+			report_zsh("bindkey", "option -p requires a prefix string");
+			return failed();
+		}
+		const listing how{o.as_commands, flag.view()};
+		tl::small_string out;
+		for (std::size_t i = 0; i < count; ++i) {
+			tl::small_string under;
+			zle::parse_keys(operands[i], under);
+			if (!o.remove) {
+				list_keymap(*console, keymap, how, out, under);
+				continue;
+			}
+			tl::vector<std::pair<tl::small_string, tl::small_string>> rows;
+			(void)console->list_bytes(keymap, rows);
+			for (const auto& [bytes, action] : rows)
+				if (bytes.size() > under.size() && bytes.view().starts_with(under))
+					(void)console->bind_bytes(keymap, bytes, {});
+		}
+		flush(state, out);
+		return {0};
+	}
+
 	if (o.remove) {
 		if (count == 0) {
 			report("bindkey: not enough arguments for -r");
@@ -498,7 +546,7 @@ builtin_result builtin_bindkey(shell_state& state, char** argv) {
 			return failed();
 		}
 		tl::small_string out;
-		how.line(out, bytes, {}, show_action(*console, action, in));
+		how.line(out, bytes, {}, show_action(*console, action, keymap));
 		flush(state, out);
 		return {0};
 	}
@@ -580,14 +628,32 @@ builtin_result zle_descriptors(shell_state& state, binding_console* console,
 	return {0};
 }
 
+// `zle -A OLD NEW`: NEW is what OLD is now. False, and said, when OLD is nothing.
+bool copy_widget(binding_console& console, std::string_view old, std::string_view name) {
+	tl::small_string function;
+	const bool own = old.starts_with('.');
+	if (!own && console.widget_function(old, function)) {
+		if (function.empty()) {
+			const tl::small_string action{console.widget_alias(old)};
+			return console.alias_widget(name, action);
+		}
+		return console.define_widget(name, function);
+	}
+	const zle::widget_answer answer = zle::widget(old, zle::family::line);
+	if (answer.what == zle::widget_answer::kind::unknown) {
+		report_zsh("zle", "no such widget `%.*s'", static_cast<int>(old.size()), old.data());
+		return false;
+	}
+	// Its own name back: `zle -A .accept-line accept-line`.
+	const std::string_view bare = own ? old.substr(1) : old;
+	return console.alias_widget(name, bare == name ? std::string_view{} : answer.action);
+}
+
 // --- `zle` -------------------------------------------------------------------
 //
-// The three things a zshrc does with it: `zle -N NAME [FUNCTION]` makes a
-// widget, `zle -l` lists them, and inside a widget's function `zle WIDGET`
-// runs another - which here QUEUES the action to run when the function
-// returns, after its `$BUFFER` writes land (the `leshper accept-line` door,
-// #186). `zle -R`, `zle -I`, `reset-prompt` and `redisplay` ask for a repaint
-// the host makes after every widget anyway, and answer 0 inside one.
+// `zle -N NAME [FUNCTION]` makes a widget, `-A` another name for one, `-l`
+// lists them and `-F` watches a descriptor. Inside a widget's function the rest
+// is builtin_zle_call.cpp's.
 builtin_result builtin_zle(shell_state& state, char** argv) {
 	char** at = argv + 1;
 	const std::string_view first = *at != nullptr ? std::string_view{*at} : std::string_view{};
@@ -614,6 +680,16 @@ builtin_result builtin_zle(shell_state& state, char** argv) {
 			return failed();
 		}
 		return {0};
+	}
+	if (first == "-A") {
+		if (at[1] == nullptr || at[2] == nullptr || at[3] != nullptr) {
+			report_zsh("zle", at[1] == nullptr || at[2] == nullptr ? "not enough arguments for -A"
+			                                                       : "too many arguments for -A");
+			return failed();
+		}
+		if (console == nullptr)
+			return {0};
+		return copy_widget(*console, at[1], at[2]) ? builtin_result{0} : failed();
 	}
 	if (first == "-D") {
 		if (console != nullptr)
@@ -675,25 +751,7 @@ builtin_result builtin_zle(shell_state& state, char** argv) {
 	if (first.starts_with("-F") && first.find_first_not_of("FLw", 1) == std::string_view::npos)
 		return zle_descriptors(state, console, first, at + 1);
 
-	editor_console* const editor = state.editor();
-	if (editor == nullptr || !editor->editing()) {
-		// Alone it is a question: whether the line editor is on.
-		if (first.empty() || first.starts_with('-'))
-			return failed();
-		report("zle: widgets can only be called when ZLE is active");
-		return failed();
-	}
-	if (first.empty() || first == "-R" || first == "-I" || first == "reset-prompt"
-	    || first == ".reset-prompt" || first == "redisplay" || first == ".redisplay")
-		return {0};
-	const zle::widget_answer answer = zle::widget(first, zle::family::line);
-	if (answer.what != zle::widget_answer::kind::mapped || answer.action.empty()) {
-		report("zle: %.*s: no lesh equivalent for this widget", static_cast<int>(first.size()),
-		       first.data());
-		return failed();
-	}
-	return editor->queue_action(answer.action) == editor_console::outcome::ok ? builtin_result{0}
-	                                                                         : failed();
+	return zle_in_widget(state, at);
 }
 
 // zsh's completion rules from before `compdef`. lesh does not use them; a

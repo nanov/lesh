@@ -1315,6 +1315,18 @@ turn_result event_loop::turn(int timeout_ms) {
 		timeout_ms = 0;
 	}
 	_needs_render = false;
+	// A NEW LINE'S `zle-line-init` (#488): after its first frame, before a key.
+	if (_init_hook_owed && _phase == phase::editing) [[unlikely]] {
+		_init_hook_owed = false;
+		if (has_line_hook(hook_line_init)) {
+			tl::vector<leshper::event> typed;
+			typed.swap(_events);
+			(void)run_line_hook(hook_line_init, {}, false);
+			_events.insert(_events.end(), std::make_move_iterator(typed.begin()),
+			               std::make_move_iterator(typed.end()));
+			timeout_ms = 0;
+		}
+	}
 	drain_registry_effects();
 
 	// THE SIGNALS A COMMAND'S TURNS HELD BACK (#208), FIRST THING. Replayed here
@@ -1598,7 +1610,7 @@ turn_result event_loop::turn(int timeout_ms) {
 				// events after it were typed for the prompt `zi` returns to, so
 				// they wait for it in `_typeahead`, in order, unhandled - with
 				// whatever this walk's handling pushed behind them.
-				if (_picking && (!_state.picker.active || _pick_interrupted)) {
+				if (_picking && (nested_read_over() || _pick_interrupted)) {
 					_typeahead.insert(_typeahead.end(),
 					                  std::make_move_iterator(carried.begin() + static_cast<std::ptrdiff_t>(at)),
 					                  std::make_move_iterator(carried.end()));
@@ -1622,6 +1634,10 @@ turn_result event_loop::turn(int timeout_ms) {
 		if (sliced || _exiting)
 			break;
 		sliced = true;
+		// `zle-line-pre-redraw` (#488), before the slices, so that the colours are
+		// worked out once and for the line it leaves.
+		if (_redraw_hook_owed) [[unlikely]]
+			run_redraw_hook();
 		// THE PICK'S WAIT IS ANSWERED BY AN EVENT, not by a descriptor: the key
 		// that closed the picker was walked just now. Asked here, so the fiber
 		// waiting in `pick` gets its slice below rather than after a poll that
@@ -2332,6 +2348,8 @@ void event_loop::handle(const leshper::event& incoming, turn_result& result) {
 	// Cancelling for it painted `^C` and a prompt twice and set `$?` to 130 over
 	// a trap's line. A Ctrl-C typed at the prompt is still pending in the shell.
 	//
+	// Or one that a hook of the line was ended by (#488).
+	//
 	// UNLESS A LUA BINDING IS WAITING ON A PROGRAM (#259). Then Ctrl-C is for
 	// the program: each one is interrupted, its binding abandoned, and the line
 	// the user was typing meanwhile stays.
@@ -2341,7 +2359,8 @@ void event_loop::handle(const leshper::event& incoming, turn_result& result) {
 	if (const auto* signal = std::get_if<leshper::signal_event>(&incoming);
 	    !for_lua && signal != nullptr && signal->signal_number == SIGINT
 	    && !_options.interrupt_action.empty()
-	    && interrupt_owed()) {
+	    && (interrupt_owed() || _hook_interrupted)) {
+		_hook_interrupted = false;
 		leshper::editing_context& context = context_of(_state);
 		leshper::action_result what =
 			context.loop().invoke(_state, _options.interrupt_action, leshper::invocation{});
@@ -2354,6 +2373,15 @@ void event_loop::handle(const leshper::event& incoming, turn_result& result) {
 			// rebindable `cancel_line`, and what it asks for arrives the way every
 			// other request does now rather than through a latch (#168).
 			interrupted = std::move(what.produced);
+	}
+
+	// What two of zsh's hooks are about (#488), kept only while one is defined.
+	const bool hooked = *_line_hooks != 0;
+	tl::small_string keymap_before;
+	std::size_t entry_before = 0;
+	if (hooked) [[unlikely]] {
+		keymap_before.assign(zsh_keymap());
+		entry_before = _state.walk.active ? _state.walk.index : 0;
 	}
 
 	// `step` logs the event itself, at #109's `event` category and into the
@@ -2376,6 +2404,8 @@ void event_loop::handle(const leshper::event& incoming, turn_result& result) {
 	// what a pick does to the state is put back when it ends.
 	if (kinds != 0 && !_picking)
 		notify_reactors(kinds);
+	if (hooked) [[unlikely]]
+		run_hooks_after(incoming, keymap_before, entry_before);
 
 	// EVERYTHING THE TURN ASKED FOR, IN ORDER (#168). What an action requested -
 	// accept, cancel, exit - is an effect in this list now, so there is no second
@@ -2438,14 +2468,20 @@ void event_loop::carry_out(const leshper::effects& produced) {
 			case effect_index<leshper::line_accepted>:
 				// A PICK'S ENTER (#251) accepts the pick, not a line: the line is
 				// the one running. The same for the three below.
-				if (_picking)
+				if (_picking) {
+					if (_editing_value)
+						_value_end = value_end::accepted;
 					break;
+				}
 				accept_current_line();
 				break;
 
 			case effect_index<leshper::line_cancelled>:
-				if (_picking)
+				if (_picking) {
+					if (_editing_value)
+						_pick_interrupted = true;
 					break;
+				}
 				// #98 decision 2: discard the buffer, paint the indicator, fresh
 				// prompt. `$?` = 130 and the user's INT trap are the SHELL's, and
 				// `finish_cancelled_line` is how they are asked for - the loop still
@@ -2479,15 +2515,31 @@ void event_loop::carry_out(const leshper::effects& produced) {
 				_needs_render = true;
 				finish_cancelled_line();
 				begin_prompt_integration();
+				owe_init_hook();
 				break;
 
 			case effect_index<leshper::end_of_file>:
-				if (_picking)
+				if (_picking) {
+					if (_editing_value && _value_eof_ends)
+						_value_end = value_end::ended;
 					break;
+				}
 				_exiting = true;
 				_exit_status = std::get_if<leshper::end_of_file>(&one)->status;
 				break;
 
+			case effect_index<leshper::type_again>: {
+				// In front of what was typed since; the next turn reads them.
+				tl::vector<leshper::event> again;
+				const std::string_view keys{std::get_if<leshper::type_again>(&one)->keys};
+				std::size_t at = 0;
+				for (leshper::key_event key; leshper::decode_key(keys, at, key);)
+					again.push_back(key);
+				take_walk_tail(_typeahead);
+				_typeahead.insert(_typeahead.begin(), std::make_move_iterator(again.begin()),
+				                  std::make_move_iterator(again.end()));
+				break;
+			}
 			case effect_index<leshper::run_shell_function>:
 				if (_picking)
 					break;
@@ -2661,6 +2713,18 @@ void event_loop::send_to_lane(reactor_lane& lane, std::uint32_t kinds, bool host
 	lane.superseded.store(true, std::memory_order_relaxed);
 	lane.owes = true;
 	lane.inbox.send(kinds);
+}
+
+void event_loop::supersede_reactors() noexcept {
+	for (const tl::unique<reactor_lane>& each : _lanes)
+		if (each->owes)
+			each->superseded.store(true, std::memory_order_relaxed);
+}
+
+void event_loop::ask_reactors_again() {
+	for (const tl::unique<reactor_lane>& each : _lanes)
+		if (each->owes && each->fn != nullptr)
+			send_to_lane(*each, LESH_EVENT_BUFFER_CHANGED, each->host_stamped, tick_now());
 }
 
 void event_loop::notify_reactors(std::uint32_t kinds) {
@@ -3032,6 +3096,36 @@ std::size_t event_loop::reactor_superseded_sends(std::string_view reactor) const
 // Rendering
 // ---------------------------------------------------------------------------
 
+// THE CURSOR'S SHAPE (#405): a block in vi command mode, a bar in every other,
+// written when it changes - a keystroke that keeps the mode adds nothing - and
+// the terminal's own again when the setting goes off.
+void event_loop::append_cursor_shape(tl::small_string& out) {
+	if (!_integrate)
+		return;
+	std::uint8_t shape = 0;
+	if (_options.terminal.cursor)
+		shape = terminal_integration::cursor_shape(
+			_state.keymaps.mode() == leshper::keymap_registry::vi_command, _options.terminal.steady);
+	if (shape != _terminal.modes().cursor_shape()) {
+		terminal_integration::append_cursor_shape(out, shape);
+		_terminal.cursor_shape_written(shape);
+	}
+}
+
+void event_loop::write_cursor_shape() {
+	tl::small_string out;
+	append_cursor_shape(out);
+	if (!out.empty() && _fds.output >= 0)
+		write_all(_fds.output, out);
+}
+
+void event_loop::owe_init_hook() {
+	_init_hook_owed = true;
+	// The keys typed behind the line are for after it.
+	if (has_line_hook(hook_line_init)) [[unlikely]]
+		take_walk_tail(_typeahead);
+}
+
 void event_loop::render() {
 	if (_state.columns == 0 || _state.rows == 0) {
 		// "There is no honest picture of a screen whose size is unknown"
@@ -3144,6 +3238,8 @@ void event_loop::render() {
 		}
 		in.pager_pen = _menu_pens;
 	}
+	if (!_last_frame)
+		in.message = _message;
 	in.reserve_rows = _line_reserve;
 	in.frame_top = _frame_top;
 	in.save_under_rows = _save_under ? _save_under->rows_above() : 0;
@@ -3306,20 +3402,7 @@ void event_loop::render() {
 		_blitter.paint_into(desired.screen, _out, marks);
 	}
 
-	// THE CURSOR'S SHAPE (#405): a block in vi command mode, a bar in every
-	// other, written when it changes - a keystroke that keeps the mode adds
-	// nothing - and the terminal's own again when the setting goes off.
-	if (_integrate) {
-		std::uint8_t shape = 0;
-		if (_options.terminal.cursor)
-			shape = terminal_integration::cursor_shape(
-				_state.keymaps.mode() == leshper::keymap_registry::vi_command,
-				_options.terminal.steady);
-		if (shape != _terminal.modes().cursor_shape()) {
-			terminal_integration::append_cursor_shape(_out, shape);
-			_terminal.cursor_shape_written(shape);
-		}
-	}
+	append_cursor_shape(_out);
 	sync.close(_out, opened);
 
 	if (!_out.empty() && _fds.output >= 0) {
@@ -3774,6 +3857,9 @@ void event_loop::settle_line(bool accepted) {
 }
 
 std::optional<std::int32_t> event_loop::accept_current_line() {
+	// `zle-line-finish` (#488), which may still change the line and its prompt.
+	if (*_line_hooks != 0 && !run_finish_hooks()) [[unlikely]]
+		return std::nullopt;
 	_position_asked = false;
 	_accepted.assign(_state.buffer.text());
 
@@ -3897,6 +3983,7 @@ std::optional<std::int32_t> event_loop::accept_current_line() {
 	begin_prompt_integration();
 	_needs_render = true;
 	render();
+	owe_init_hook();
 	return status;
 }
 
@@ -4164,6 +4251,7 @@ void event_loop::start_line_mode() {
 	_position_tried = _ask_position;
 	if (!_options.line_mode.empty() && _state.keymaps.mode() != _options.line_mode)
 		_state.keymaps.set_mode(_options.line_mode);
+	_message.clear();
 }
 
 void event_loop::finish_cancelled_line() {
@@ -4210,18 +4298,26 @@ void event_loop::run_bound_function(const leshper::run_shell_function& request) 
 	// host's job. Up to the frame's top row, then erase to the end of the screen.
 	erase_frame();
 
+	// AN ESC THAT CAME WITH THE KEY AND STILL WAITED FOR MORE is a key by now
+	// (#488): handing the terminal over forgets a decoder's half sequence.
+	if (_decoder.deadline().has_value() && !_decoder.pasting()) {
+		take_walk_tail(_typeahead);
+		_decoder.expire(clock::now() + std::chrono::hours{1}, _typeahead);
+	}
+
 	// THE ACCEPT PATH'S ORDER, for the accept path's reason: the function may
 	// fork, so the emitters are parked and the terminal handed back first.
 	quiesce();
 	assert_quiesced();
 
 	// The window `$BUFFER` and friends mean something in: exactly the call.
-	_editor_console.begin(_state.buffer.text(), _state.cursor.byte_offset());
+	const line_mark before = mark_of_line();
+	open_line_console();
 	(void)run_the_line(request.name, true);
-	std::size_t cursor = 0;
-	const bool written = _editor_console.end(_function_text, cursor);
-	tl::vector<tl::small_string> then;
-	_editor_console.take_actions(then);
+	// What `zle -R` painted on the way.
+	if (_have_previous)
+		erase_frame();
+	function_answer left = close_line_console(before);
 
 	// THE SAME QUESTION `accept_current_line` ASKS: the function may have run
 	// `exit`, and the poll may have failed while it ran.
@@ -4231,6 +4327,14 @@ void event_loop::run_bound_function(const leshper::run_shell_function& request) 
 		_exiting = true;
 		return;
 	}
+	if (!_function_effects.empty()) {
+		leshper::effects made;
+		made.swap(_function_effects);
+		carry_out(made);
+	}
+	// What its `zle WIDGET`s did to the line is done; the rest is below.
+	if (left.moved != 0)
+		notify_reactors(left.moved);
 
 	// AN EVENT, FOR `step`, and not an edit made here. The buffer is the
 	// editor's, and `step` is the one place it changes - so the writes land as
@@ -4245,18 +4349,18 @@ void event_loop::run_bound_function(const leshper::run_shell_function& request) 
 	// `zle accept-line` does. A function that wrote nothing but asked for an
 	// action answers with the buffer it was given, which `step` applies as no
 	// change at all.
-	if (!written && !then.empty()) {
+	if (!left.written && !left.then.empty()) {
 		_function_text.assign(_state.buffer.text());
-		cursor = _state.cursor.byte_offset();
+		left.cursor = _state.cursor.byte_offset();
 	}
-	if (written || !then.empty()) {
-		leshper::set_buffer answer{request.computed_against, _function_text, cursor};
+	note_last_widget();
+	if (left.written || !left.then.empty()) {
+		leshper::set_buffer answer{_state.gen, _function_text, left.cursor};
 		_function_text.clear();
-		answer.then.reserve(then.size());
-		for (const tl::small_string& name : then)
-			answer.then.emplace_back(name);
+		answer.then = std::move(left.then);
 		_events.push_back(std::move(answer));
 	}
+	take_typed_by_function(_events);
 	// AND THE KEYS TYPED AFTER THE BOUND KEY COME AFTER ITS ANSWER (#251's
 	// review). They were decoded in the same read and are still in the outer
 	// walk, which would type them into the line the answer replaces - moving
@@ -4370,8 +4474,7 @@ event_loop::pick_end event_loop::pick(std::uint32_t source, std::string_view que
 	// when it manages one; a forked child - `$(zi)`, `zi | cat` - has a copy of
 	// this object and no business with the tty its parent is reading; and a pick
 	// opened from inside a pick would be a second frame over the first.
-	if (!_options.manage_terminal || _fds.input < 0 || _fds.output < 0 || _picking
-	    || _registry == nullptr || ::getpid() != g_main_pid || _phase != phase::executing)
+	if (!may_read_nested())
 		return pick_end::unavailable;
 
 	// THE SHELL IS STOPPED IN `zi` FOR THE LENGTH OF THIS, so ADR-0009's
@@ -4383,9 +4486,7 @@ event_loop::pick_end event_loop::pick(std::uint32_t source, std::string_view que
 	// The emitters stay parked and the phase stays `executing` - this is a
 	// command's own read, like `read`'s, and everything a turn gates on the phase
 	// stays gated except what `_picking` lets back in.
-	ignore_background_write_signals();
-	(void)_terminal.reclaim();
-	_terminal.enter_raw();
+	open_nested_read();
 
 	// THE EDITOR STATE, WHOLE. The picker's accept stages its row into the
 	// buffer and Enter asks for `accept_line`; neither is wanted here, and the
@@ -4412,37 +4513,7 @@ event_loop::pick_end event_loop::pick(std::uint32_t source, std::string_view que
 	if (context_of(_state).loop().open_picker(_state, source, query) != LESH_OK) {
 		ended = pick_end::unavailable;
 	} else {
-		_picking = true;
-		_pick_interrupted = false;
-		_have_previous = false;
-		render();
-
-		const auto over = [this] {
-			return !_state.picker.active || _pick_interrupted || _exiting || _poll_failed;
-		};
-		struct pick_frame {
-			event_loop* loop;
-		} frame{this};
-		awaiter waiting{[](void* self, std::intptr_t& answer) noexcept {
-			                event_loop& me = *static_cast<pick_frame*>(self)->loop;
-			                answer = 0;
-			                return !me._state.picker.active || me._pick_interrupted
-			                       || me._exiting || me._poll_failed;
-		                },
-		                &frame,
-		                {-1, -1},
-		                {}};
-		(void)_sched.block_or_park(
-			waiting.slot,
-			// INLINE: this frame turns the loop itself, as `run_the_line` does
-			// for the fiber.
-			[&] {
-				while (!over())
-					(void)turn();
-				return 0;
-			},
-			[&] { enlist(waiting); });
-		_picking = false;
+		turn_nested();
 		if (_pick_interrupted)
 			ended = pick_end::interrupted;
 
@@ -4457,9 +4528,62 @@ event_loop::pick_end event_loop::pick(std::uint32_t source, std::string_view que
 	_needs_render = false;
 	// THE COMMAND GETS ITS TERMINAL BACK as `quiesce` left it: cooked, and the
 	// decoder's held bytes dropped.
-	_terminal.leave_raw();
-	_decoder.reset();
+	close_nested_read();
 	return ended;
+}
+
+bool event_loop::may_read_nested() const noexcept {
+	return _options.manage_terminal && _fds.input >= 0 && _fds.output >= 0 && !_picking
+	       && _registry != nullptr && ::getpid() == g_main_pid && _phase == phase::executing;
+}
+
+void event_loop::open_nested_read() {
+	ignore_background_write_signals();
+	(void)_terminal.reclaim();
+	_nested_was_raw = _terminal.raw();
+	_terminal.enter_raw();
+}
+
+// Turns the loop until the nested read is over, painting as at a prompt.
+void event_loop::turn_nested() {
+	_picking = true;
+	_pick_interrupted = false;
+	_have_previous = false;
+	render();
+
+	const auto over = [this] {
+		return nested_read_over() || _pick_interrupted || _exiting || _poll_failed;
+	};
+	struct pick_frame {
+		event_loop* loop;
+	} frame{this};
+	awaiter waiting{[](void* self, std::intptr_t& answer) noexcept {
+		                event_loop& me = *static_cast<pick_frame*>(self)->loop;
+		                answer = 0;
+		                return me.nested_read_over() || me._pick_interrupted
+		                       || me._exiting || me._poll_failed;
+	                },
+	                &frame,
+	                {-1, -1},
+	                {}};
+	(void)_sched.block_or_park(
+		waiting.slot,
+		// INLINE: this frame turns the loop itself, as `run_the_line` does
+		// for the fiber.
+		[&] {
+			while (!over())
+				(void)turn();
+			return 0;
+		},
+		[&] { enlist(waiting); });
+	_picking = false;
+}
+
+void event_loop::close_nested_read() {
+	// A hook's own terminal is the editor's (#488).
+	if (!_nested_was_raw)
+		_terminal.leave_raw();
+	_decoder.reset();
 }
 
 // ---------------------------------------------------------------------------
@@ -4861,6 +4985,7 @@ void event_loop::run() {
 	// born with SIGINT blocked ignores the `kill -INT` meant for it (#142, #143).
 	// The handler runs here, and the poll below takes the EINTR it always could.
 	enter_read();
+	_init_hook_owed = true;
 	// THE PROMPT IS PAINTED BEFORE THE FIRST POLL. `enter_read` asks for a
 	// render, but a turn clears that flag before it polls and the first poll
 	// blocks until a key arrives - so without this the prompt would appear only

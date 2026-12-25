@@ -85,7 +85,14 @@ inline void unbind_diagnostics(const shell_state* state) noexcept {
 //
 // Exposed for a caller that has to write its message some other way; every
 // ordinary one goes through report() below.
+// Told before a complaint is written, while a hook of the line editor runs with
+// the line on the screen (#488); null otherwise.
+inline void (*g_before_diagnostic)(void*) = nullptr;
+inline void* g_before_diagnostic_data = nullptr;
+
 inline void write_diagnostic_prefix(std::FILE* out) {
+	if (g_before_diagnostic != nullptr) [[unlikely]]
+		g_before_diagnostic(g_before_diagnostic_data);
 	const shell_state* state = g_diagnostic_state;
 	if (state == nullptr) {
 		// Before a shell exists at all. Only the harness and a test can see this.
@@ -146,6 +153,8 @@ inline void vreport(const char* fmt, std::va_list args) {
 // function and sourced file, an `eval` there included (SHINSTDIN). No column,
 // and no alias chain: zsh has neither.
 inline void write_zsh_prefix(std::FILE* out, std::string_view cmd) {
+	if (g_before_diagnostic != nullptr) [[unlikely]]
+		g_before_diagnostic(g_before_diagnostic_data);
 	const shell_state* state = g_diagnostic_state;
 	if (state == nullptr) {
 		std::fputs("lesh: ", out);

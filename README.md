@@ -50,6 +50,11 @@ widget names, and maps each widget to a lesh action when the binding is made.
 function. A zsh widget lesh has no action for is refused with a message, and the
 key keeps its binding. `bind` accepts the same widget names.
 
+A widget calls another one with `zle name`, on the same line. The widgets zsh
+runs by name run in lesh too: `zle-line-init`, `zle-line-finish`,
+`zle-line-pre-redraw`, `zle-keymap-select` and `zle-history-line-set`. vi-mode,
+zsh-vi-mode and zsh-autosuggestions work from their stock files.
+
 A key can also run a shell function mid-edit (`bind -x`). Inside it, `$BUFFER`,
 `$LBUFFER`, `$RBUFFER` and `$CURSOR` read and write the line, and `leshper
 accept-line` / `leshper reset-prompt` do what zsh's `zle accept-line` /

@@ -18,6 +18,7 @@
 #include "leshtl/heap.h"
 #include "leshtl/small_string.h"
 #include "leshtl/vector.h"
+#include "runtime/prompt_escapes.h"
 #include "runtime/zsh_modules.h"
 
 #include <cstdint>
@@ -84,6 +85,7 @@ struct zsh_tables {
 	tl::vector<module_autoload> autoloads;
 	tl::vector<zsh_style> styles;  // sorted by name
 	tl::vector<int> locks;         // `zsystem flock`'s descriptors
+	prompt_attributes shown;       // on where the last `print -P` ended
 	std::array<uint16_t, 3> random_seed{};  // rand48()'s, all zero before the first
 };
 

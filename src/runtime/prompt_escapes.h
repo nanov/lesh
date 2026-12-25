@@ -91,6 +91,9 @@ struct prompt_attributes {
 	bool bold = false;
 	bool underline = false;
 	bool standout = false;
+	[[nodiscard]] bool any() const noexcept {
+		return foreground.size != 0 || background.size != 0 || bold || underline || standout;
+	}
 };
 
 // The escapes of `text`, appended to `out`. `carried` holds what is on where

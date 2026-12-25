@@ -943,7 +943,45 @@ void expander::append_value(std::string_view bytes, expand_context ctx) noexcept
 	if (!bytes.empty() && bytes[0] == '~' && _current->empty() &&
 	    _options.on(zsh_opt::opt::globsubst)) [[unlikely]]
 		bytes = append_value_tilde(bytes, ctx);
+	note_alternatives(bytes, ctx);
 	append(bytes);
+}
+
+inline void expander::note_alternatives(std::string_view value, expand_context ctx) noexcept {
+	if (ctx.pattern && !_options.on(zsh_opt::opt::shglob) &&
+	    value.find('|') != std::string_view::npos) [[unlikely]]
+		_alternatives = _alternatives || has_alternatives(value);
+}
+
+// A `|` of the value outside its groups, which source text cannot have there.
+[[gnu::cold, gnu::noinline]] bool expander::has_alternatives(std::string_view pattern) const noexcept {
+	if (_options.on(zsh_opt::opt::basharrays) || pattern.find("(#") != std::string_view::npos)
+		return false;
+	int depth = 0;
+	bool found = false;
+	for (size_t i = 0; i < pattern.size(); ++i) {
+		const char c = pattern[i];
+		if (c == '\\')
+			++i;
+		else if (c == '(')
+			++depth;
+		else if (c == ')' && --depth < 0)
+			return false;
+		else if (c == '|' && depth == 0)
+			found = true;
+	}
+	return found && depth == 0;
+}
+
+// `a|b` is a pattern of two alternatives in zsh. The matcher reads them in a
+// group, so the whole pattern becomes one.
+[[gnu::cold, gnu::noinline]] void expander::group_alternatives(tl::arena_array<char>& pattern) noexcept {
+	const size_t n = pattern.size();
+	pattern.push(')');
+	pattern.push(')');
+	for (size_t i = n; i > 0; --i)
+		pattern[i] = pattern[i - 1];
+	pattern[0] = '(';
 }
 
 // The interior of an expansion with its LINE CONTINUATIONS removed - except inside
@@ -4941,6 +4979,7 @@ void expander::emit_flag_words(const word_list& words, bool is_array, bool separ
 		if (glob && !ctx.double_quoted) {
 			if (has_pattern_characters(joined, glob_characters()))
 				_field_globbable = true;
+			note_alternatives(joined, ctx);
 			append(joined);
 		} else {
 			append_value(joined, ctx);
@@ -8765,7 +8804,11 @@ std::string_view expander::expand_to_value(std::string_view text,
 	_run = split_run::none;
 	_run_closed_a_field = false;
 
+	const bool outer_alternatives = std::exchange(_alternatives, false);
 	std::ignore = expand_text(text, ctx, discard);
+	if (_alternatives) [[unlikely]]
+		group_alternatives(accumulator);
+	_alternatives = outer_alternatives;
 
 	const size_t n = accumulator.size();
 	char* block = _blocks.take(n == 0 ? 1 : n, 1);
@@ -9128,6 +9171,10 @@ expansion_status expander::expand_one(std::string_view text, expand_context ctx,
 		status = static_cast<int64_t>(_options.bits) >= 0 || one_value
 		             ? expand_text(text, ctx, out)
 		             : expand_magic_equal(text, ctx, out);
+	if (_alternatives) [[unlikely]] {
+		group_alternatives(accumulator);
+		_alternatives = false;
+	}
 	finish_field(out, /*even_if_empty=*/one_value);
 
 	// `build_pattern` rather than `_glob_enabled` alone, which is the same test:

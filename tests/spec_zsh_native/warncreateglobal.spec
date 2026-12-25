@@ -11,3 +11,6 @@ top=1; f 2>&1; print $top $g2 $ee
 
 --- off outside a function and by default
 f() { a=1; }; f; setopt warncreateglobal; b=2; print $a $b; () { c=1; } 2>&1; g() { h() { d=1; }; h; }; g 2>&1
+
+--- an always list's own parameters are not new (#488)
+setopt warncreateglobal; f() { { false; } always { (( TRY_BLOCK_ERROR = 0 )); TRY_BLOCK_INTERRUPT=0; }; x=1; }; f 2>&1

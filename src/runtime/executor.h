@@ -737,6 +737,8 @@ private:
 	bool substitute_prompt(std::string_view text, lesh::tl::string& out) override;
 	bool expand_subscript(std::string_view text, lesh::tl::string& out) override;
 	bool run_in_builtin(std::string_view code, int* status) override;
+	bool call_function(std::string_view name, std::span<const std::string_view> args,
+	                   int& status) override;
 	shell_state::list_text assign_list_text(std::string_view name, std::string_view text,
 	                                        bool append) override;
 	void list_jobs(tl::vector<shell_state::job_row>& out) const override;

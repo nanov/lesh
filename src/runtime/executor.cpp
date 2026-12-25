@@ -16,6 +16,7 @@
 #include "runtime/zpattern.h"
 #include "runtime/script_host.h"
 #include "runtime/signals.h"
+#include "runtime/zsh_function_folders.h"
 #include "leshtl/decimal.h"
 #include "leshtl/nul_terminated.h"
 #include "substrate/assert.h"
@@ -1108,7 +1109,15 @@ bool tree_walking_executor::close_variable_fd(const tree& t, const node& r,
 		return false;
 	}
 	std::string_view held;
-	const int fd = _state.lookup(name, held) ? recorded_fd(held) : -1;
+	bool has = false;
+	if (name[0] >= '0' && name[0] <= '9') {
+		const numeric_result nth = parse_integer(name, numeric_site::redirection_target_fd);
+		has = nth.status == numeric_parse::ok && nth.value > 0 &&
+		      _state.positional_at(static_cast<size_t>(nth.value), held);
+	} else {
+		has = _state.lookup(name, held);
+	}
+	const int fd = has ? recorded_fd(held) : -1;
 	const bool bash = _state.current_emulation().shell == emulation::bash;
 	if (fd < 0 && bash) {
 		report("%.*s: ambiguous redirect", static_cast<int>(name.size()), name.data());
@@ -3148,6 +3157,40 @@ bool tree_walking_executor::run_hook(shell_state::hook_function which,
 		return false;
 	_state.set_last_status(status_before);
 	return true;
+}
+
+[[gnu::cold, gnu::noinline]] bool tree_walking_executor::call_function(
+	std::string_view name, std::span<const std::string_view> args, int& status) {
+	const shell_state::function_definition* const found = _state.lookup_function(name);
+	if (found == nullptr)
+		return true;
+	const shell_state::function_definition target = *found;
+	tl::vector<tl::small_string> words;
+	words.reserve(args.size() + 1);
+	words.emplace_back(name);
+	for (const std::string_view arg : args)
+		words.emplace_back(arg);
+	tl::arena_array<char*> argv{_pool, words.size() + 1};
+	for (tl::small_string& word : words)
+		argv.push(const_cast<char*>(word.c_str()));
+	argv.push(nullptr);
+
+	const shell_state::command_origin caller = _state.command_origin_now();
+	const auto tested = _status_tested;
+	const auto substitutions = _substitutions;
+	const bool expansion_error = _expansion_error;
+	const bool no_match = _no_match;
+	const bool saw_extended = _saw_extended_assignment;
+	(void)try_run_function(*target.tree, argv, status, &target);
+	_status_tested = tested;
+	_substitutions = substitutions;
+	_expansion_error = expansion_error;
+	_no_match = no_match;
+	_saw_extended_assignment = saw_extended;
+	if (target.last_reference())
+		_state.forget_source(target.tree->source());
+	_state.restore_command_origin(caller);
+	return !_exit_requested && _flow != control_flow::interrupted;
 }
 
 int tree_walking_executor::call_hook_function(std::string_view name,
@@ -5685,19 +5728,6 @@ int tree_walking_executor::load_function(std::string_view name, const tl::string
 	return run_source(wrapped, false, own.empty() ? file.view() : kOwnFunctionFile);
 }
 
-constexpr std::string_view kZshFunctionFolders[] = {
-	"/usr/share/zsh/5.9/functions/", "/usr/share/zsh/functions/",
-	"/opt/homebrew/share/zsh/functions/", "/usr/local/share/zsh/functions/"};
-
-// `.../share/zsh/5.9/functions` or `.../share/zsh/functions`; not site-functions.
-bool is_zsh_function_folder(std::string_view folder) noexcept {
-	while (folder.ends_with('/'))
-		folder.remove_suffix(1);
-	const size_t at = folder.rfind("/share/zsh/");
-	return at != std::string_view::npos && folder.ends_with("/functions")
-	       && folder.find('/', at + 11) >= folder.size() - 10;
-}
-
 // The file `name` loads from: `dir/name` for the first directory that has one,
 // `dirs` being the given directory when there is one and $fpath otherwise (or
 // after it, with `-d`). Empty when none does.
@@ -5740,17 +5770,17 @@ tl::string tree_walking_executor::find_function_file(std::string_view name, std:
 	// vcs_info (#486). lesh starts with an empty one, brings the common ones
 	// itself and takes the rest from an installed zsh, last of all. The folder
 	// joins $fpath then: vcs_info looks for its parts there.
-	if ((dir.empty() || fpath_too) && _state.like_zsh() && !own)
-		for (const std::string_view folder : kZshFunctionFolders) {
-			tl::string file{folder};
-			file.append(name);
-			struct stat info{};
-			if (::stat(file.c_str(), &info) == 0 && S_ISREG(info.st_mode)) {
-				const std::string_view added[] = {folder.substr(0, folder.size() - 1)};
-				(void)_state.append_array("fpath", added);
-				return file;
-			}
+	if ((dir.empty() || fpath_too) && _state.like_zsh() && !own) {
+		tl::vector<tl::string> folders;
+		tl::string file = find_installed_function(kZshHomes, name, folders);
+		if (!file.empty()) {
+			tl::vector<std::string_view> added;
+			for (const tl::string& folder : folders)
+				added.push_back(folder.view());
+			(void)_state.append_array("fpath", {added.data(), added.size()});
+			return file;
 		}
+	}
 	return {};
 }
 

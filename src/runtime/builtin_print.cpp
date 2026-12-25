@@ -438,7 +438,7 @@ int print_slow(shell_state& state, const print_opts& o, char** args, output_sink
 	{
 		tl::string decoded;
 		tl::string expanded;
-		prompt_attributes attributes;
+		prompt_attributes attributes = o.prompt ? state.shown_attributes() : prompt_attributes{};
 		const std::string_view home = o.directories ? state.home_directory() : std::string_view{};
 		for (char** a = args; *a != nullptr && !truncated; ++a) {
 			if (pattern != nullptr && !state.name_matches(pattern, state.argument(*a)))
@@ -453,6 +453,7 @@ int print_slow(shell_state& state, const print_opts& o, char** args, output_sink
 			if (o.prompt) {
 				expanded.clear();
 				expand_prompt(state, word, prompt_expansion::full, expanded, &attributes);
+				state.leave_attributes(attributes);
 				word = expanded.view();
 			}
 			starts.push_back(text.size());
@@ -770,7 +771,7 @@ builtin_result builtin_print(shell_state& state, char** argv) {
 		// the user name. Into a string first, then through runtime/prompt_escapes.h.
 		tl::string decoded;
 		tl::string expanded;
-		prompt_attributes attributes;
+		prompt_attributes attributes = o.prompt ? state.shown_attributes() : prompt_attributes{};
 		for (char** a = operand; *a != nullptr; ++a) {
 			if (a != operand)
 				out.put(separator);
@@ -784,6 +785,7 @@ builtin_result builtin_print(shell_state& state, char** argv) {
 					more = put_decoded_word(state, into, *a, escape_set::print);
 				expanded.clear();
 				expand_prompt(state, decoded.view(), prompt_expansion::full, expanded, &attributes);
+				state.leave_attributes(attributes);
 				out.put(expanded.view());
 				if (!more) {
 					terminate = false;

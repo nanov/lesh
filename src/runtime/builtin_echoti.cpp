@@ -90,6 +90,35 @@ constexpr termcap_name kTermcapFlags[] = {
 
 } // namespace
 
+bool termcap_value(const shell_state& state, std::string_view name, tl::string& out) {
+	for (const termcap_name& row : kTermcapFlags)
+		if (row.name == name) {
+			if (!state.terminal())
+				return false;
+			const terminal_capability found = state.terminal_capability_named(row.terminfo);
+			out.assign(found && found.number != 0 ? "yes" : "no");
+			return true;
+		}
+	for (const termcap_name& row : kTermcapNames)
+		if (row.name == name) {
+			const terminal_capability found = state.terminal_capability_named(row.terminfo);
+			if (!found)
+				return false;
+			tl::decimal room{0};
+			// termcap's `me` does not leave the drawing characters, as sgr0 does.
+			out.assign(name == "me" ? std::string_view{"\x1b[0m"} : found.shown(room));
+			return true;
+		}
+	return false;
+}
+
+void for_each_termcap_name(tl::function_ref<void(std::string_view)> visit) {
+	for (const termcap_name& row : kTermcapFlags)
+		visit(row.name);
+	for (const termcap_name& row : kTermcapNames)
+		visit(row.name);
+}
+
 builtin_result builtin_echotc(shell_state& state, char** argv) {
 	constexpr std::string_view kWho{"echotc"};
 	char** at = argv + 1;
