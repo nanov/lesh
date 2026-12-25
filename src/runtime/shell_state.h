@@ -530,8 +530,10 @@ public:
 	// `$builtins`, `$parameters` (a name's type, as `(t)` says it) and
 	// `$nameddirs`. One key is looked up, never found in a listing of all.
 	enum class zsh_hash : uint8_t {
-		functions, options, commands, aliases, galiases, saliases, builtins, parameters, nameddirs, modules, sysparams,
-		jobstates, jobtexts, jobdirs, terminfo, langinfo, none
+		functions, options, commands, aliases, galiases, saliases, builtins, parameters, nameddirs, modules,
+		jobstates, jobtexts, jobdirs,
+		// from here on, only with their module loaded
+		sysparams, terminfo, langinfo, none
 	};
 	// One test of length and first letter on every variable read; the names and
 	// the emulation are asked out of line.
