@@ -591,9 +591,54 @@ void flush_command_streams() {
 // A command not found that came through aliases gets #61's chain after zsh's
 // words (owner, 2026-12-23): `command not found: x (via alias a → b)`. zsh has
 // no chain, so without an alias the line is zsh's to the byte.
+// A script whose `#!` names a program that will not run is there, and says so:
+// `./x: bad interpreter: /nosuch: no such file or directory`. The search passes
+// one over, so a name it did not find is looked for again.
+bool report_bad_interpreter(const shell_state& state, const char* name, int failure) {
+	const auto refuses = [failure](const char* file) {
+		const int fd = ::open(file, O_RDONLY | O_CLOEXEC);
+		if (fd < 0)
+			return false;
+		char head[256];
+		const ssize_t n = ::access(file, X_OK) == 0 ? ::read(fd, head, sizeof head) : 0;
+		::close(fd);
+		std::string_view text{head, n > 0 ? static_cast<size_t>(n) : 0};
+		if (!text.starts_with("#!"))
+			return false;
+		text = text.substr(2, text.find('\n') - 2);
+		text.remove_prefix(std::min(text.find_first_not_of(" \t"), text.size()));
+		text = text.substr(0, text.find_first_of(" \t"));
+		if (text.empty())
+			return false;
+		const char* const reason = std::strerror(failure);
+		report_zsh({}, "%s: bad interpreter: %.*s: %c%s", file, static_cast<int>(text.size()),
+		           text.data(), reason[0] | 0x20, reason + 1);
+		return true;
+	};
+	if (failure != ENOENT && failure != ENOEXEC)
+		return false;
+	if (std::strchr(name, '/') != nullptr)
+		return refuses(name);
+	std::string_view path;
+	if (!state.lookup("PATH", path))
+		return false;
+	while (!path.empty()) {
+		const std::string_view dir = path.substr(0, path.find(':'));
+		path.remove_prefix(std::min(dir.size() + 1, path.size()));
+		tl::string file{dir.empty() ? std::string_view{"."} : dir};
+		file += '/';
+		file.append(name);
+		if (refuses(file.c_str()))
+			return true;
+	}
+	return false;
+}
+
 int report_exec_failure(const char* name, int failure) {
 	const shell_state* state = g_diagnostic_state;
 	if (state != nullptr && state->opts().on(zsh_opt::opt::zshdiagnostics)) {
+		if (report_bad_interpreter(*state, name, failure))
+			return failure == ENOENT ? 127 : 126;
 		if (failure == ENOENT && std::strchr(name, '/') == nullptr) {
 			write_zsh_prefix(stderr, {});
 			std::fprintf(stderr, "command not found: %s", name);
@@ -5990,8 +6035,15 @@ tl::string tree_walking_executor::find_function_file(std::string_view name, std:
 		file += '/';
 		file.append(name);
 		struct stat info{};
-		if (::stat(file.c_str(), &info) == 0 && S_ISREG(info.st_mode))
-			return file;
+		if (::stat(file.c_str(), &info) != 0 || !S_ISREG(info.st_mode))
+			continue;
+		// zsh names the file by its whole path: `whence -v`, $functions_source.
+		if (file[0] != '/' && _state.like_zsh()) {
+			tl::arena_array<char> whole{_pool, file.size() + 64};
+			modifier::absolute(file.view(), _state.working_directory(), whole);
+			return tl::string{std::string_view{whole.data(), whole.size()}};
+		}
+		return file;
 	}
 	// zsh starts with its own functions in $fpath, and themes count on it:
 	// vcs_info (#486). lesh starts with an empty one, brings the common ones

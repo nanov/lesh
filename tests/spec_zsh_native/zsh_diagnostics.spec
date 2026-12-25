@@ -83,3 +83,19 @@ eval '(kill -INT a "")' 2>&1; echo $?
 --- a signal with no pid is not enough arguments, status 1
 eval '(kill)' 2>&1; echo $?
 eval '(kill -INT)' 2>&1; echo $?
+
+--- a script whose interpreter is not there says so
+(
+d=$(mktemp -d); cd $d
+printf '#!/nosuch/interp foo\n' >a; printf '#! nosuch\n' >b; printf '#!/etc/passwd\n' >e; printf '#!/nosuch/interp\r\n' >f; printf 'echo plain\n' >g; chmod +x a b e f g
+for x in a b e f g nofile; do ./$x; echo $?; done
+( PATH=$PATH:$d; a; echo $?; nosuch; echo $? ) 2>&1 | sed "s,[^ ]*/a:,A:,"
+cd /; rm -r $d
+) 2>&1 | sed -E 's/^([+]?)(zsh|lesh):/\1X:/'
+
+--- an autoloaded function names its file by the whole path
+(
+d=$(mktemp -d); cd $d; echo 'echo hi' >oops; fpath=(.); autoload oops; oops
+whence -v oops | sed 's, /.*/, D/,'; echo ${functions_source[oops]} | sed 's,^/.*/,D/,'
+cd /; rm -r $d
+) 2>&1 | sed -E 's/^([+]?)(zsh|lesh):/\1X:/'
