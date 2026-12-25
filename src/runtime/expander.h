@@ -747,6 +747,9 @@ private:
 	// `ends` false: more of the same value follows, and the caller ends the split.
 	void append_unquoted(std::string_view value, expand_context ctx, bool split,
 	                     tl::arena_array<std::string_view>& out, bool ends = true) noexcept;
+	void note_alternatives(std::string_view value, expand_context ctx) noexcept;
+	[[nodiscard]] bool has_alternatives(std::string_view pattern) const noexcept;
+	static void group_alternatives(tl::arena_array<char>& pattern) noexcept;
 	[[nodiscard]] std::string_view append_value_tilde(std::string_view value,
 	                                                  expand_context ctx) noexcept;
 	void push_byte(char c) noexcept;
@@ -1445,6 +1448,8 @@ private:
 	size_t _pattern_first_field = 0;
 	// Whether _pattern holds this field. False means "the field IS its pattern".
 	bool _field_escaped = false;
+	// The pattern under construction got a value with a `|` outside its groups.
+	bool _alternatives = false;
 	// Whether an rc expansion (`${^a}`) took place in the text just expanded.
 	bool _rc_used = false;
 	// Set while a `${^^a}` expands its parameter, which rcexpandparam leaves alone.
