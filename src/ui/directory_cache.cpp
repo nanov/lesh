@@ -8,6 +8,7 @@
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
+#include <optional>
 #include <sys/stat.h>
 #include <unistd.h>
 #ifdef __APPLE__
@@ -60,39 +61,128 @@ constexpr std::uint32_t kThisRead = UINT32_MAX;
 	return true;
 }
 
+#ifdef __APPLE__
+// `getattrlistbulk` answers `access` for each entry it lists. One `access` costs
+// 150 thousand instructions here and one row of this 8 thousand, so a directory
+// of 10000 files takes 8 ms where asking for each took 65. (In /usr/bin a row
+// costs 20 thousand and an `access` 70, hence `expect`'s quarter.)
+//
+// Calls `each(name, d_type, may_run)`; `may_run` has no value where this is not
+// `access`'s question: a mount that runs nothing, and a set-uid shell, whose
+// `access` asks for the other user. False when the directory was not read whole.
+template <typename Each>
+[[nodiscard]] bool read_in_bulk(const char* path, Each&& each) {
+	const int fd = ::open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (fd < 0)
+		return false;
+	struct ::statfs mount {};
+	const bool same_question = ::getuid() == ::geteuid() && ::fstatfs(fd, &mount) == 0
+	                           && (mount.f_flags & MNT_NOEXEC) == 0;
+	struct ::attrlist want {};
+	want.bitmapcount = ATTR_BIT_MAP_COUNT;
+	want.commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_OBJTYPE | ATTR_CMN_USERACCESS;
+	// The kernel packs them in this order, four bytes aligned.
+	struct entry {
+		std::uint32_t length;
+		::attribute_set_t returned;
+		::attrreference_t name;
+		::fsobj_type_t type;
+		std::uint32_t access;
+	};
+	tl::small_string buffer;
+	buffer.resize(32u * 1024u);
+	int count = 0;
+	bool whole = true;
+	while (whole && (count = ::getattrlistbulk(fd, &want, buffer.data(), buffer.size(), 0)) > 0) {
+		const char* at = buffer.data();
+		for (int i = 0; i < count; ++i) {
+			std::uint32_t length = 0;
+			std::memcpy(&length, at, sizeof(length));
+			entry one {};
+			std::memcpy(&one, at, std::min<std::size_t>(length, sizeof(one)));
+			const char* const name = at + offsetof(entry, name) + one.name.attr_dataoffset;
+			at += length;
+			// An entry the filesystem would not describe: whoever wants every name
+			// has to ask otherwise.
+			if ((one.returned.commonattr & want.commonattr) != want.commonattr
+			    || one.name.attr_length == 0) {
+				whole = false;
+				continue;
+			}
+			const std::uint8_t type = one.type == VREG    ? DT_REG
+			                          : one.type == VDIR  ? DT_DIR
+			                          : one.type == VLNK  ? DT_LNK
+			                          : one.type == VBLK  ? DT_BLK
+			                          : one.type == VCHR  ? DT_CHR
+			                          : one.type == VSOCK ? DT_SOCK
+			                          : one.type == VFIFO ? DT_FIFO
+			                                              : DT_UNKNOWN;
+			each(std::string_view{name, one.name.attr_length - 1}, type,
+			     same_question ? std::optional<bool>{(one.access & X_OK) != 0} : std::nullopt);
+		}
+	}
+	::close(fd);
+	return whole && count == 0;
+}
+#endif
+
 } // namespace
 
 // ---------------------------------------------------------------------------
 // One directory
 // ---------------------------------------------------------------------------
 
-bool directory_listing::read(std::string_view path) {
+bool directory_listing::read(std::string_view path, bool with_kinds) {
 	clear();
 	_path.assign(path);
-	// `opendir` needs a NUL; `_path` is that copy, and it keeps its capacity.
-	DIR* dir = ::opendir(_path.empty() ? "." : _path.c_str());
-	if (dir == nullptr)
-		return false;
-	if (!_path.empty() && _path.back() != '/')
-		_path.push_back('/');
-	for (;;) {
-		const dirent* found = ::readdir(dir);
-		if (found == nullptr)
-			break;
-		const std::string_view name{found->d_name};
+	const auto add = [this](std::string_view name, std::uint8_t type) -> row* {
 		// `.` and `..` are never candidates - see `posix_reader`.
 		if (name == "." || name == ".." || name.size() > UINT16_MAX)
-			continue;
+			return nullptr;
 		row one;
 		one.offset = static_cast<std::uint32_t>(_names.size());
 		one.length = static_cast<std::uint16_t>(name.size());
-#ifdef DT_UNKNOWN
-		one.type = found->d_type;
-#endif
+		one.type = type;
 		_names.append(name);
 		_rows.push_back(one);
+		return &_rows.back();
+	};
+	bool done = false;
+#ifdef __APPLE__
+	if (with_kinds) {
+		done = read_in_bulk(_path.empty() ? "." : _path.c_str(),
+		                    [&](std::string_view name, std::uint8_t type, std::optional<bool> may_run) {
+			                    row* const one = add(name, type);
+			                    if (one == nullptr || type != DT_REG || !may_run.has_value())
+				                    return;
+			                    one->kind = *may_run ? entry_executable : std::uint8_t{0};
+			                    one->epoch = epoch();
+		                    });
+		if (done) {
+			_learned = epoch();
+		} else {
+			clear();
+		}
 	}
-	::closedir(dir);
+#else
+	(void)with_kinds;
+#endif
+	if (!done) {
+		// `opendir` needs a NUL; `_path` is that copy, and it keeps its capacity.
+		DIR* dir = ::opendir(_path.empty() ? "." : _path.c_str());
+		if (dir == nullptr)
+			return false;
+		while (const dirent* found = ::readdir(dir)) {
+#ifdef DT_UNKNOWN
+			(void)add(found->d_name, found->d_type);
+#else
+			(void)add(found->d_name, 0);
+#endif
+		}
+		::closedir(dir);
+	}
+	if (!_path.empty() && _path.back() != '/')
+		_path.push_back('/');
 	sort();
 	return true;
 }
@@ -285,62 +375,20 @@ std::uint8_t directory_listing::kind_of(const row& one) const noexcept {
 }
 
 #ifdef __APPLE__
-// `getattrlistbulk` answers `access` for each entry it lists. One `access` costs
-// 150 thousand instructions here and one row of this 8 thousand, so a directory
-// of 10000 files takes 8 ms where asking for each took 65. (In /usr/bin a row
-// costs 20 thousand and an `access` 70, hence `expect`'s quarter.)
-//
 // Only what `d_type` called a regular file, by the name it was listed under. The
-// rest - a link, a file made since - `kind_of` asks for itself, and so does it
-// all where this fails or is not the same question: a mount that runs nothing,
-// and a set-uid shell, whose `access` asks for the other user.
+// rest - a link, a file made since - `kind_of` asks for itself.
 void directory_listing::learn_kinds() const noexcept {
 	_learned = epoch();
-	const int fd = ::open(_path.empty() ? "." : _path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-	if (fd < 0)
-		return;
-	struct ::statfs mount {};
-	if (::getuid() != ::geteuid() || ::fstatfs(fd, &mount) != 0
-	    || (mount.f_flags & MNT_NOEXEC) != 0) {
-		::close(fd);
-		return;
-	}
-	struct ::attrlist want {};
-	want.bitmapcount = ATTR_BIT_MAP_COUNT;
-	want.commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_OBJTYPE | ATTR_CMN_USERACCESS;
-	// The kernel packs them in this order, four bytes aligned.
-	struct entry {
-		std::uint32_t length;
-		::attribute_set_t returned;
-		::attrreference_t name;
-		::fsobj_type_t type;
-		std::uint32_t access;
-	};
-	tl::small_string buffer;
-	buffer.resize(32u * 1024u);
-	for (;;) {
-		const int count = ::getattrlistbulk(fd, &want, buffer.data(), buffer.size(), 0);
-		if (count <= 0)
-			break;
-		const char* at = buffer.data();
-		for (int i = 0; i < count; ++i) {
-			std::uint32_t length = 0;
-			std::memcpy(&length, at, sizeof(length));
-			entry one {};
-			std::memcpy(&one, at, std::min<std::size_t>(length, sizeof(one)));
-			const char* const name = at + offsetof(entry, name) + one.name.attr_dataoffset;
-			at += length;
-			if ((one.returned.commonattr & want.commonattr) != want.commonattr || one.type != VREG
-			    || one.name.attr_length == 0)
-				continue;
-			const row* const found = find({name, one.name.attr_length - 1});
-			if (found == nullptr || found->type != DT_REG)
-				continue;
-			found->kind = (one.access & X_OK) != 0 ? entry_executable : std::uint8_t{0};
-			found->epoch = _learned;
-		}
-	}
-	::close(fd);
+	(void)read_in_bulk(_path.empty() ? "." : _path.c_str(),
+	                   [this](std::string_view name, std::uint8_t type, std::optional<bool> may_run) {
+		                   if (type != DT_REG || !may_run.has_value())
+			                   return;
+		                   const row* const found = find(name);
+		                   if (found == nullptr || found->type != DT_REG)
+			                   return;
+		                   found->kind = *may_run ? entry_executable : std::uint8_t{0};
+		                   found->epoch = _learned;
+	                   });
 }
 #endif
 
@@ -388,9 +436,9 @@ bool directory_cache::fits(std::size_t more) const noexcept {
 	return total <= kMaxTotalRows;
 }
 
-bool directory_cache::load(directory_listing& listing, std::string_view directory) {
+bool directory_cache::load(directory_listing& listing, std::string_view directory, bool with_kinds) {
 	++_reads;
-	if (!listing.read(directory))
+	if (!listing.read(directory, with_kinds))
 		return false;
 	// Measured against everything ELSE that is loaded.
 	listing._loaded = false;
@@ -402,11 +450,11 @@ bool directory_cache::load(directory_listing& listing, std::string_view director
 	return true;
 }
 
-const directory_listing* directory_cache::read_uncached(std::string_view directory) {
+const directory_listing* directory_cache::read_uncached(std::string_view directory, bool with_kinds) {
 	if (_scratch._rows.capacity() > kMaxRows)
 		_scratch.release();
 	++_reads;
-	if (!_scratch.read(directory))
+	if (!_scratch.read(directory, with_kinds))
 		return nullptr;
 	return &_scratch;
 }
@@ -691,7 +739,7 @@ bool directory_cache::listing_held(std::string_view directory) {
 	});
 }
 
-const directory_listing* directory_cache::listing(std::string_view directory) {
+const directory_listing* directory_cache::listing(std::string_view directory, bool with_kinds) {
 	drain_listings();
 	if (!local(directory))
 		return read_slow(directory, true);
@@ -699,41 +747,41 @@ const directory_listing* directory_cache::listing(std::string_view directory) {
 	if (relative)
 		check_working_directory();
 	if (!_watch_allowed)
-		return read_uncached(directory);
+		return read_uncached(directory, with_kinds);
 
 	for (auto& one : _listings) {
 		if (one->directory != directory)
 			continue;
 		if (one->uncached)
-			return read_uncached(directory);
+			return read_uncached(directory, with_kinds);
 		if (one->listing._loaded)
 			return &one->listing;
-		if (load(one->listing, directory))
+		if (load(one->listing, directory, with_kinds))
 			return &one->listing;
 		one->uncached = true;
-		return read_uncached(directory);
+		return read_uncached(directory, with_kinds);
 	}
 
 	if (_listings.size() >= kMaxListings)
 		drop_listings();
 	if (!open_watch(_listing_watch))
-		return read_uncached(directory);
+		return read_uncached(directory, with_kinds);
 	auto slot = tl::make_unique<listing_slot>();
 	slot->directory.assign(directory);
 	slot->relative = relative;
 	slot->listing._epoch = &_epoch;
 	slot->listing._slow = &_slow;
 	if (!_listing_watch.add_directory(directory.empty() ? "." : slot->directory.c_str()))
-		return read_uncached(directory);
+		return read_uncached(directory, with_kinds);
 	listing_slot& added = *slot;
 	_listings.push_back(std::move(slot));
-	if (load(added.listing, directory))
+	if (load(added.listing, directory, with_kinds))
 		return &added.listing;
 	// Too big to keep, or gone between the watch and the read: remembered as an
 	// uncached slot, so the next Tab reads it without adding it to the watch a
 	// second time.
 	added.uncached = true;
-	return read_uncached(directory);
+	return read_uncached(directory, with_kinds);
 }
 
 } // namespace lesh::ui

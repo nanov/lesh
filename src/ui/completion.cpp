@@ -1718,10 +1718,10 @@ void shell_completer::gather_cached_commands(const gather_pass& pass,
 
 void shell_completer::gather_cached_paths(std::string_view where, const gather_pass& pass,
                                           tl::vector<candidate>& out, bool dirs_only) const {
-	const directory_listing* listing = _cache->listing(where);
+	const std::string_view typed = pass.match.typed;
+	const directory_listing* listing = _cache->listing(where, typed.empty() && !dirs_only);
 	if (listing == nullptr)
 		return;
-	const std::string_view typed = pass.match.typed;
 	const bool wants_hidden = !typed.empty() && typed.front() == '.';
 	const auto offer = [&](const directory_listing::row& one) {
 		const std::string_view name = listing->name(one);
