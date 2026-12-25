@@ -741,6 +741,8 @@ event_loop::~event_loop() {
 	give_stdin_back();
 	if (_null_input >= 0)
 		(void)::close(_null_input);
+	if (_said >= 0)
+		(void)::close(_said);
 	if (_own_input >= 0) {
 		// The terminal's own destructor still has modes to put back.
 		_terminal.go_through(STDIN_FILENO);
@@ -2468,6 +2470,12 @@ void event_loop::handle(const leshper::event& incoming, turn_result& result) {
 	// are carried out in the order they were produced.
 	carry_out(interrupted);
 	carry_out(produced);
+	// A COMPLETION FUNCTION RUNS NOW (#487), not in the next turn: the keys read
+	// together with the Tab are for the line it leaves.
+	if (_registry != nullptr && !_registry->pending.empty()) [[unlikely]]
+		if (const auto* const wait = std::get_if<leshper::completion_wait>(&_registry->pending.back());
+		    wait != nullptr && wait->runs_function)
+			drain_registry_effects();
 	// A LUA BINDING YIELDED IN `lesh.run` (#259): its first half is committed,
 	// and its program starts now, against the generation it left.
 	if (_lua_requested)
@@ -2639,6 +2647,10 @@ void event_loop::carry_out(const leshper::effects& produced) {
 
 			case effect_index<leshper::completion_wait>: {
 				const auto& wait = *std::get_if<leshper::completion_wait>(&one);
+				if (wait.runs_function) {
+					run_completion_function(wait);
+					break;
+				}
 				const bool same = _completion_due.has_value()
 				                  && wait.computed_against == _completion_for.computed_against
 				                  && wait.cursor == _completion_for.cursor;
@@ -4523,6 +4535,19 @@ void event_loop::take_this_walks_tail(tl::vector<leshper::event>& into) {
 	_nested_events.erase(from, _nested_events.end());
 }
 
+void event_loop::append_frame_erase(tl::small_string& out) {
+	if (!_have_previous)
+		return;
+	const replaced_frame frame = frame_top_above_cursor();
+	out += '\r';
+	if (frame.top.row > 0) {
+		out += "\x1b[";
+		out += tl::decimal{frame.top.row};
+		out += 'A';
+	}
+	out += "\x1b[J";
+}
+
 void event_loop::erase_frame() {
 	settle_save_under();
 	// A frame like any other (#411): the erase is bracketed too. What the next
@@ -4534,16 +4559,7 @@ void event_loop::erase_frame() {
 		const std::size_t opened = sync.open(erase);
 		erase.append(_integration_owed);
 		_integration_owed.clear();
-		if (_have_previous) {
-			const replaced_frame frame = frame_top_above_cursor();
-			erase += '\r';
-			if (frame.top.row > 0) {
-				erase += "\x1b[";
-				erase += tl::decimal{frame.top.row};
-				erase += 'A';
-			}
-			erase += "\x1b[J";
-		}
+		append_frame_erase(erase);
 		sync.close(erase, opened);
 		write_all(_fds.output, erase);
 	}

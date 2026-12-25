@@ -574,6 +574,44 @@ candidate is. `stash@{0}` needs no quotes: a pair of braces behind some other by
 with no comma, `..` or brace in it, is plain text to lesh, zsh and bash. With zsh's
 `braceccl` on it is not, and is quoted.
 
+## Completion functions of the shell (#487)
+
+bash's completion files register functions with `complete`, and Tab asks them. A
+command with a registration of its own, or any command once `complete -D` is
+there, is answered by it and not by lesh's sources, as in bash. Every other
+command keeps the sources above.
+
+The completer never runs shell code. It is called in the middle of an editor's
+step, so the first question finds the registration and waits, as for a program
+that has not answered (#475), but without the clock. The loop then runs the
+function the way it runs a widget's (`event_loop::run_in_place`): reactors
+parked, the frame standing, the terminal in the editor's modes. The action that
+asked runs again and finds the answer in `function_completions`.
+
+- **One door.** `runtime/shell_completion.h` has two calls: is anything
+  registered for this command, and run it. zsh's `compdef` functions, once lesh
+  has the builtins they need, are a second table behind the same two.
+- **Only a key asks.** A pause in the typing shows nothing for such a word. A
+  letter typed into the open list filters it, and closes it where the answer does
+  not cover the longer word.
+- **No time limit**, as bash and zsh have none. Ctrl-C ends the function and
+  leaves the line as it was.
+- **Output.** What the function and its commands write to descriptors 1 and 2
+  goes to a file without a name and is put above the line afterwards, without
+  control sequences. A program that opens the terminal itself, as fzf does, draws
+  on it, and the frame is drawn anew. Descriptor 0 stays the terminal.
+- **State.** The function runs in the shell: variables and the working directory
+  stay changed, `$?` does not. The `COMP_` names and `$COMPREPLY` are unset
+  afterwards, as in bash.
+- **`$COMP_TYPE` is 37**, what readline's `menu-complete` says. A row chosen in
+  lesh's menu goes into the line as it is, and cobra's files (gh, kubectl, helm)
+  write a description behind each match for 9.
+- **Cost.** Without a registration a Tab pays one load and one test, and a key
+  nothing.
+
+lesh differs from bash where it knows the line better: after `if`, `!` and inside
+`$(` the function runs, and a redirection's target is always a file.
+
 ## Consequences
 
 - One reader serves every source. Fish's files compile into it (phase 3).

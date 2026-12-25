@@ -22,6 +22,11 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+namespace lesh {
+struct completion_question;
+struct completion_reply;
+}
+
 namespace lesh::runtime {
 
 // How much of its own input the shell is allowed to keep. See issue #67.
@@ -255,6 +260,8 @@ public:
 	// The traps of the signals that came while a line is edited, `$?` left alone.
 	// Not 0 when one of them gave the line up: the N of a TRAPxxx's `return N`.
 	[[nodiscard]] int traps_at_prompt();
+	// Tab's question to a completion function (#487), between two commands.
+	void complete_at_prompt(const completion_question& asked, completion_reply& into);
 
 	// How many commands started with `posix_spawn` rather than a fork (#290).
 	[[nodiscard]] uint64_t spawned_without_fork() const noexcept { return _spawned_without_fork; }

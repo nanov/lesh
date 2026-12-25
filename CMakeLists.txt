@@ -833,6 +833,8 @@ add_library(lesh_ui STATIC
 	src/ui/completion_provider.h
 	src/ui/fish_completion.cpp
 	src/ui/fish_completion.h
+	src/ui/function_completion.cpp
+	src/ui/function_completion.h
 	src/ui/spec_cache.cpp
 	src/ui/spec_cache.h
 	src/ui/spec_completion.cpp

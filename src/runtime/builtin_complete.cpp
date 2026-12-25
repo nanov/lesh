@@ -1,6 +1,7 @@
 // bash's `complete`, `compgen` and `compopt` (#469): the specifications a
 // script or a completion file gives, and the matches `compgen` makes from one.
-// lesh's own Tab does not read them.
+// And what Tab makes from one (#487, shell_completion.h): the same generator, told
+// the line.
 //
 // `compgen` is written so that the call completion files make for every key,
 // `COMPREPLY=($(compgen -W "$words" -- "$cur"))`, runs in the shell: it is a
@@ -15,8 +16,10 @@
 #include "runtime/glob.h"
 #include "runtime/output_sink.h"
 #include "runtime/pattern.h"
+#include "runtime/shell_completion.h"
 #include "runtime/shell_state.h"
 #include "runtime/shopt.h"
+#include "substrate/grapheme.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -49,7 +52,9 @@ constexpr std::string_view kCompletionOptions[] = {
 	"bashdefault", "default", "dirnames", "filenames", "fullquote", "noquote", "nosort", "nospace",
 	"plusdirs"};
 enum completion_option : uint16_t {
-	opt_bashdefault = 1u << 0, opt_default = 1u << 1, opt_dirnames = 1u << 2, opt_plusdirs = 1u << 8,
+	opt_bashdefault = 1u << 0, opt_default = 1u << 1, opt_dirnames = 1u << 2,
+	opt_filenames = 1u << 3, opt_fullquote = 1u << 4, opt_noquote = 1u << 5, opt_nosort = 1u << 6,
+	opt_nospace = 1u << 7, opt_plusdirs = 1u << 8,
 };
 
 // `-A`'s names, and the letter some have. In the order a listing writes them,
@@ -369,8 +374,7 @@ builtin_result builtin_complete(shell_state& state, char** argv) {
 	});
 }
 
-// Only a completion function that Tab runs may ask without a name, and lesh's
-// Tab runs none.
+// Without a name it speaks of the completion that Tab runs now, and for this once.
 builtin_result builtin_compopt(shell_state& state, char** argv) {
 	request asked;
 	uint16_t on = 0, off = 0;
@@ -407,16 +411,10 @@ builtin_result builtin_compopt(shell_state& state, char** argv) {
 		}
 	}
 	asked.operands = at;
-	if (*at == nullptr && !asked.by_default && !asked.empty_line && !asked.first_word) {
-		report("compopt: not currently executing completion function");
-		return failed();
-	}
 	output_sink out{state.captured_output()};
-	return for_each_subject(asked, [&](completion_spec::subject of, std::string_view name,
-	                                   const char* shown) {
-		completion_spec* const found = find_spec(state, of, name);
-		if (found == nullptr)
-			return no_spec("compopt", shown);
+	const auto change = [&](completion_spec* found) {
+		const completion_spec::subject of = found->of;
+		const std::string_view name = found->name.view();
 		if ((on | off) != 0) {
 			found->options = static_cast<uint16_t>((found->options | on) & ~off);
 			return true;
@@ -439,6 +437,20 @@ builtin_result builtin_compopt(shell_state& state, char** argv) {
 		line.push_back('\n');
 		out.put(line.view());
 		return true;
+	};
+	if (*at == nullptr && !asked.by_default && !asked.empty_line && !asked.first_word) {
+		const bash_tables* const tables = state.bash_tables_or_null();
+		if (tables == nullptr || tables->running == nullptr) {
+			report("compopt: not currently executing completion function");
+			return failed();
+		}
+		(void)change(tables->running);
+		return {0};
+	}
+	return for_each_subject(asked, [&](completion_spec::subject of, std::string_view name,
+	                                   const char* shown) {
+		completion_spec* const found = find_spec(state, of, name);
+		return found == nullptr ? no_spec("compopt", shown) : change(found);
 	});
 }
 
@@ -899,34 +911,57 @@ void append_quoted(tl::string& out, std::string_view text) {
 	put_quoted(out, text);
 }
 
-// What a completion function or command is told. No line is being edited, so
-// bash says there is none, and takes the names away afterwards.
+// What a completion function or command is told. `compgen` has no line, and
+// neither have its words a number.
+struct told {
+	std::string_view command = "compgen", word, previous;
+	bool line_edited = false;
+	std::string_view line;
+	size_t cursor = 0;
+	std::span<const std::string_view> words;
+	size_t current = 0;
+};
+
+// The names it is told by, which bash takes away afterwards.
 class completion_variables {
 public:
-	completion_variables(shell_state& state, bool exported) : _state(state) {
-		for (const auto& [name, value] : kValues) {
+	completion_variables(shell_state& state, const told& what, bool exported) : _state(state) {
+		const auto say = [&](std::string_view name, std::string_view value) {
 			(void)state.set(name, value);
 			if (exported)
 				state.mark_exported(name);
-		}
+		};
+		say(kNames[0], what.line);
+		say(kNames[1], tl::decimal{grapheme::characters(what.line.substr(0, what.cursor))});
+		// A chosen match goes into the line as it is, which is what readline's
+		// `menu-complete` does, `%`: functions that would write a description
+		// behind each match for Tab's list leave it out for this one.
+		say(kNames[2], what.line_edited ? "37" : "0");
+		say(kNames[3], what.line_edited ? "9" : "0");
 	}
 	~completion_variables() {
-		for (const auto& one : kValues)
-			(void)_state.unset(one.name);
+		for (const std::string_view one : kNames)
+			(void)_state.unset(one);
 	}
 	completion_variables(const completion_variables&) = delete;
 	completion_variables& operator=(const completion_variables&) = delete;
 
 private:
-	struct value { std::string_view name, text; };
-	static constexpr value kValues[] = {
-		{"COMP_LINE", ""}, {"COMP_POINT", "0"}, {"COMP_TYPE", "0"}, {"COMP_KEY", "0"}};
+	static constexpr std::string_view kNames[] = {"COMP_LINE", "COMP_POINT", "COMP_TYPE", "COMP_KEY"};
 	shell_state& _state;
 };
 
-// -F: the function's $COMPREPLY. False when the shell is leaving.
-bool run_function(shell_state& state, std::string_view function, std::string_view word,
-                  match_list& to) {
+// `name command word previous`, as a function and a command are called.
+void append_call(tl::string& line, const told& what) {
+	append_quoted(line, what.command);
+	append_quoted(line, what.word);
+	append_quoted(line, what.previous);
+}
+
+// -F: the function's $COMPREPLY. False when the shell is leaving. `again`: it said
+// 124, which asks Tab to start again with a new specification.
+bool run_function(shell_state& state, std::string_view function, const told& what, match_list& to,
+                  bool& again) {
 	int status = 0;
 	if (!state.has_function(function)) {
 		report("completion: function `%.*s' not found", static_cast<int>(function.size()),
@@ -934,26 +969,25 @@ bool run_function(shell_state& state, std::string_view function, std::string_vie
 		return true;
 	}
 	{
-		const completion_variables told{state, false};
-		(void)state.set("COMP_CWORD", "-1");
-		if (!state.is_array("COMP_WORDS"))
-			(void)state.set_array("COMP_WORDS", {});
+		const completion_variables names{state, what, false};
+		(void)state.set("COMP_CWORD", what.words.empty() ? std::string_view{"-1"}
+		                                                 : std::string_view{tl::decimal{what.current}});
+		if (what.line_edited || !state.is_array("COMP_WORDS"))
+			(void)state.set_array("COMP_WORDS", what.words);
 		tl::string line;
 		put_quoted(line, function);
-		append_quoted(line, "compgen");
-		append_quoted(line, word);
-		append_quoted(line, "");
+		append_call(line, what);
 		if (!state.run_in_builtin(line.view(), &status))
 			return false;
 	}
 	(void)state.unset("COMP_CWORD");
 	(void)state.unset("COMP_WORDS");
 	parameter_value made;
-	// 124 asks Tab to start again with a new specification: no answer yet.
+	again = status == 124;
 	if (!state.lookup_value("COMPREPLY", made))
 		return true;
-	if (status == 124)
-		;
+	if (again)
+		;  // no answer yet
 	else if (!made.is_array)
 		to.add(made.scalar);
 	else if (!state.is_hash("COMPREPLY"))
@@ -964,15 +998,12 @@ bool run_function(shell_state& state, std::string_view function, std::string_vie
 }
 
 // -C: a match per line the command writes. A backslash keeps a newline.
-void run_command(shell_state& state, std::string_view command, std::string_view word,
-                 match_list& to) {
-	const completion_variables told{state, true};
+void run_command(shell_state& state, std::string_view command, const told& what, match_list& to) {
+	const completion_variables names{state, what, true};
 	tl::string line;
 	line.append("$(");
 	line.append(command);
-	append_quoted(line, "compgen");
-	append_quoted(line, word);
-	append_quoted(line, "");
+	append_call(line, what);
 	line.append("\n)");
 	tl::string said;
 	if (!state.substitute_prompt(line.view(), said))
@@ -1046,7 +1077,240 @@ private:
 	tl::small_string _pattern;
 };
 
+enum class generated : uint8_t { done, failed, leaving, again };
+
+// Every match `spec` makes for the word, in bash's order. The options are read
+// last: a function may have changed them.
+generated generate(shell_state& state, const completion_spec& spec, const told& what, match_list& out) {
+	const std::string_view word = what.word;
+	match_list found;
+	bool again = false;
+	if (spec.actions != 0)
+		run_actions(state, spec.actions, word, found);
+	if ((spec.given & completion_spec::has_glob) != 0)
+		run_glob(state, spec.glob.view(), found);
+	if ((spec.given & completion_spec::has_words) != 0) {
+		const tl::small_string plain = without_backslashes(word);
+		if (!expand_word_list(state, spec.words.view(),
+		                      [&](std::string_view one) { found.add_if(one, plain.view()); }))
+			return generated::failed;
+	}
+	if ((spec.given & completion_spec::has_function) != 0 &&
+	    !run_function(state, spec.function.view(), what, found, again))
+		return generated::leaving;
+	if (again && what.line_edited)
+		return generated::again;
+	if ((spec.given & completion_spec::has_command) != 0)
+		run_command(state, spec.command.view(), what, found);
+
+	tl::string whole;
+	const match_filter filter{state, spec, word};
+	for (size_t i = 0; i < found.size(); ++i) {
+		if (filter.drops(found[i]))
+			continue;
+		if ((spec.given & (completion_spec::has_prefix | completion_spec::has_suffix)) == 0) {
+			out.add(found[i]);
+			continue;
+		}
+		whole.assign(spec.prefix.view());
+		whole.append(found[i]);
+		whole.append(spec.suffix.view());
+		out.add(whole.view());
+	}
+	if ((spec.options & opt_plusdirs) != 0 || (out.size() == 0 && (spec.options & opt_dirnames) != 0))
+		files_starting(state, word, wanted::directories, [&out](std::string_view one) { out.add(one); });
+	return generated::done;
+}
+
+// --- the line, as bash cuts it ------------------------------------------------------
+
+[[nodiscard]] constexpr bool blank(char c) noexcept { return c == ' ' || c == '\t' || c == '\n'; }
+
+// The end of the word at `i`: the first of `breaks` outside quotes.
+size_t end_of_word(std::string_view line, size_t i, std::string_view breaks) {
+	while (i < line.size()) {
+		const char c = line[i];
+		if (c == '\\' || c == '\'' || c == '"' || c == '`' || c == '$') {
+			const size_t end = end_of_quoted(line, i);
+			if (end == std::string_view::npos)
+				return line.size();
+			i = end;
+		} else if (breaks.find(c) != std::string_view::npos) {
+			return i;
+		} else {
+			++i;
+		}
+	}
+	return i;
+}
+
+// $COMP_WORDS and $COMP_CWORD: a run of break characters that are no blanks is a
+// word of its own, and a cursor between two words stands in an empty one.
+size_t split_line(std::string_view line, size_t cursor, std::string_view breaks,
+                  tl::vector<std::string_view>& words) {
+	constexpr size_t none = static_cast<size_t>(-1);
+	size_t current = none;
+	size_t i = 0;
+	while (i < line.size() && blank(line[i]))
+		++i;
+	size_t end = i;
+	while (i < line.size()) {
+		end = end_of_word(line, i, breaks);
+		if (end == i)
+			for (++end; end < line.size() && !blank(line[end]) && breaks.find(line[end]) != std::string_view::npos;)
+				++end;
+		if (current == none && cursor < i) {
+			words.push_back(line.substr(cursor, 0));
+			current = words.size() - 1;
+		} else if (cursor >= i && cursor <= end) {
+			current = words.size();  // of two that touch there, the second
+		}
+		words.push_back(line.substr(i, end - i));
+		for (i = end; i < line.size() && blank(line[i]) && breaks.find(line[i]) != std::string_view::npos;)
+			++i;
+	}
+	if (current == none) {
+		words.push_back(line.substr(line.size()));
+		current = words.size() - 1;
+	}
+	return current;
+}
+
+// Where the word begins that readline completes, and the quote open in front of it.
+size_t begin_of_word(std::string_view line, size_t cursor, std::string_view breaks, char& quote) {
+	size_t begin = 0, behind_quote = 0;
+	char open = '\0';
+	for (size_t i = 0; i < cursor; ++i) {
+		const char c = line[i];
+		if (c == '\\' && open != '\'') {
+			++i;
+			continue;
+		}
+		if (open != '\0') {
+			if (c == open)
+				open = '\0';
+			continue;
+		}
+		if (c == '\'' || c == '"') {
+			open = c;
+			behind_quote = i + 1;
+		}
+		// `@` begins a host's name.
+		if (breaks.find(c) != std::string_view::npos)
+			begin = c == '@' ? i : i + 1;
+	}
+	quote = open;
+	return open != '\0' ? behind_quote : begin;
+}
+
+struct found_spec {
+	completion_spec* spec = nullptr;
+	std::string_view name;
+};
+
+// The specification for the question: the command's as it is written, then by its
+// last part, then -D's; -I's for a name, -E's for an empty line.
+found_spec spec_for(const shell_state& state, const completion_question& asked) noexcept {
+	using subject = completion_spec::subject;
+	if (asked.at == completion_question::place::empty_line)
+		return {find_spec(state, subject::empty_line, {}), kSubjects[1].name};
+	if (asked.at == completion_question::place::command_name)
+		return {find_spec(state, subject::first_word, {}), kSubjects[2].name};
+	const std::string_view name = asked.line.substr(0, asked.line.find_first_of(" \t\n"));
+	completion_spec* spec = find_spec(state, subject::command, name);
+	if (const size_t slash = name.rfind('/'); spec == nullptr && slash != std::string_view::npos)
+		spec = find_spec(state, subject::command, name.substr(slash + 1));
+	if (spec == nullptr)
+		spec = find_spec(state, subject::by_default, {});
+	return {spec, name};
+}
+
 } // namespace
+
+bool finds_completion(const shell_state& state, const completion_question& asked) noexcept {
+	return spec_for(state, asked).spec != nullptr;
+}
+
+void run_completion(shell_state& state, const completion_question& asked, completion_reply& into) {
+	into.clear();
+	std::string_view breaks;
+	if (!state.lookup("COMP_WORDBREAKS", breaks))
+		breaks = kWordBreaks;
+	const tl::small_string own_breaks{breaks};  // the function may set it
+	tl::vector<std::string_view> words;
+	told what;
+	what.line_edited = true;
+	what.line = asked.line;
+	what.cursor = std::min(asked.cursor, asked.line.size());
+	what.current = split_line(asked.line, what.cursor, own_breaks.view(), words);
+	what.words = {words.data(), words.size()};
+	into.from = begin_of_word(asked.line, what.cursor, own_breaks.view(), into.quote);
+	const std::string_view word = asked.line.substr(into.from, what.cursor - into.from);
+	what.word = word;
+	switch (asked.at) {
+		case completion_question::place::argument:
+			what.previous = what.current != 0 ? words[what.current - 1] : std::string_view{};
+			break;
+		case completion_question::place::command_name: what.previous = word; break;
+		case completion_question::place::empty_line:
+			words.clear();
+			what.words = {};
+			break;
+	}
+
+	match_list out;
+	uint16_t options = 0;
+	completion_spec last;
+	// 124 STARTS OVER, with what the function registered meanwhile. The same
+	// function again would say the same, and a chain of new ones has to end.
+	for (int turns = 0;; ++turns) {
+		const found_spec found = spec_for(state, asked);
+		if (found.spec == nullptr ||
+		    (turns != 0 && (turns == 32 || (found.spec->of == last.of && found.spec->name == last.name &&
+		                                    found.spec->function == last.function))))
+			return;
+		// A copy: the function may register others, and `compopt` changes this one.
+		last = *found.spec;
+		what.command = found.name;
+		out = match_list{};
+		bash_tables& tables = state.writable_bash_tables();
+		completion_spec* const outer = std::exchange(tables.running, &last);
+		const generated how = generate(state, last, what, out);
+		if (bash_tables* const now = state.bash_tables_or_null())
+			now->running = outer;
+		if (how == generated::again)
+			continue;
+		if (how == generated::leaving)
+			into.interrupted = true;
+		if (how != generated::done)
+			return;
+		options = last.options;
+		break;
+	}
+
+	into.filenames = (options & (opt_filenames | opt_fullquote)) != 0 ||
+	                 (last.actions & (action("file") | action("directory"))) != 0 ||
+	                 (last.given & completion_spec::has_glob) != 0 ||
+	                 (out.size() != 0 && (options & (opt_dirnames | opt_plusdirs)) != 0);
+	into.verbatim = (options & opt_noquote) != 0;
+	into.no_space = (options & opt_nospace) != 0;
+	into.keep_order = (options & opt_nosort) != 0;
+	if (out.size() == 0)
+		into.then = (options & (opt_default | opt_bashdefault)) != 0 && word.starts_with('$')
+		                ? completion_reply::otherwise::variables
+		            : (options & opt_default) != 0 ? completion_reply::otherwise::files
+		                                           : completion_reply::otherwise::nothing;
+	for (size_t i = 0; i < out.size(); ++i) {
+		completion_reply::match one;
+		one.at = static_cast<uint32_t>(into.text.size());
+		one.length = static_cast<uint32_t>(out[i].size());
+		if (into.filenames)
+			one.is = is_directory(directory_of(state, out[i]).c_str()) ? completion_reply::kind::directory
+			                                                           : completion_reply::kind::file;
+		into.text.insert(into.text.end(), out[i].data(), out[i].data() + out[i].size());
+		into.matches.push_back(one);
+	}
+}
 
 builtin_result builtin_compgen(shell_state& state, char** argv) {
 	request asked;
@@ -1077,42 +1341,16 @@ builtin_result builtin_compgen(shell_state& state, char** argv) {
 	if ((spec.given & completion_spec::has_command) != 0)
 		report("compgen: warning: -C option may not work as you expect");
 
-	match_list found;
-	if (spec.actions != 0)
-		run_actions(state, spec.actions, word, found);
-	if ((spec.given & completion_spec::has_glob) != 0)
-		run_glob(state, spec.glob.view(), found);
-	if ((spec.given & completion_spec::has_words) != 0) {
-		const tl::small_string plain = without_backslashes(word);
-		if (!expand_word_list(state, spec.words.view(),
-		                      [&](std::string_view one) { found.add_if(one, plain.view()); }))
-			return failed();
-	}
-	if ((spec.given & completion_spec::has_function) != 0 &&
-	    !run_function(state, spec.function.view(), word, found))
-		return {state.last_status()};
-	if ((spec.given & completion_spec::has_command) != 0)
-		run_command(state, spec.command.view(), word, found);
-
 	match_list out;
-	tl::string whole;
-	const match_filter filter{state, spec, word};
-	for (size_t i = 0; i < found.size(); ++i) {
-		if (filter.drops(found[i]))
-			continue;
-		if ((spec.given & (completion_spec::has_prefix | completion_spec::has_suffix)) == 0) {
-			out.add(found[i]);
-			continue;
-		}
-		whole.assign(spec.prefix.view());
-		whole.append(found[i]);
-		whole.append(spec.suffix.view());
-		out.add(whole.view());
+	switch (generate(state, spec, told{.word = word}, out)) {
+		case generated::failed: return failed();
+		case generated::leaving: return {state.last_status()};
+		case generated::done:
+		case generated::again: break;
 	}
-	// The options that look further: more directories, or something at all.
+	// And something at all.
+	tl::string whole;
 	const auto take = [&out](std::string_view one) { out.add(one); };
-	if ((spec.options & opt_plusdirs) != 0 || (out.size() == 0 && (spec.options & opt_dirnames) != 0))
-		files_starting(state, word, wanted::directories, take);
 	if (out.size() == 0 && (spec.options & opt_bashdefault) != 0 && word.starts_with('$'))
 		variables_starting(state, word.substr(word.starts_with("${") ? 2 : 1), action("variable"),
 		                   [&](std::string_view one) {

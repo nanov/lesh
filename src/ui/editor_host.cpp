@@ -177,6 +177,7 @@ bool editor_host::carry_out(const leshper::want_completion& what,
 	}
 
 	answer.waiting = _answer.waiting;
+	answer.runs_function = _answer.runs_function;
 	answer.computed_against = what.computed_against;
 	answer.items = _answer.candidates.empty() ? nullptr : _answer.candidates.data();
 	answer.count = _answer.candidates.size();

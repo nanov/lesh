@@ -42,6 +42,8 @@ inline constexpr std::string_view kDescriptorHandler = "\x01lesh descriptor ";
 inline constexpr std::string_view kWidgetCall = "\x01lesh widget";
 // The traps of the signals that came while the line was edited.
 inline constexpr std::string_view kTraps = "\x01lesh traps";
+// The completion function a Tab asked for (#487).
+inline constexpr std::string_view kCompletion = "\x01lesh completion";
 
 struct terminal_caps;
 
@@ -115,10 +117,11 @@ public:
 		(void)status;
 	}
 
-	// A CHILD CHANGED STATE WHILE THE LINE IS EDITED (#275): what to say of the
-	// shell's jobs, above the line, under `notify`. False when there is nothing.
 	// The line that is being cancelled was given up by a trap, not by Ctrl-C.
 	[[nodiscard]] virtual bool line_given_up() const noexcept { return false; }
+
+	// A CHILD CHANGED STATE WHILE THE LINE IS EDITED (#275): what to say of the
+	// shell's jobs, above the line, under `notify`. False when there is nothing.
 	virtual bool job_news(tl::string& out) {
 		(void)out;
 		return false;

@@ -461,23 +461,37 @@ void event_loop::run_in_place(in_place what) {
 	held.swap(_events);
 
 	const line_mark before = mark_of_line();
-	_in_hook = what != in_place::key;
+	const bool completes = what == in_place::completion;
+	_in_hook = what != in_place::key && !completes;
 	open_line_console();
 	_in_hook = true;
 	// A trap that waits runs with the function's first command, and the terminal is
-	// its input: `vared` cannot run it before.
-	if (_shell_knowledge != nullptr && _shell_knowledge->trap_owed(true)) [[unlikely]]
+	// its input: `vared` cannot run it before. And so it is bash's functions':
+	// fzf looks for files itself only when nothing is piped to it.
+	if (completes)
+		give_stdin_back();
+	else if (_shell_knowledge != nullptr && _shell_knowledge->trap_owed(true)) [[unlikely]]
 		give_stdin_back();
 	else
 		set_stdin_aside();
-	const auto complaint = std::exchange(runtime::g_before_diagnostic, +[](void* self) {
-		static_cast<event_loop*>(self)->_editor_console.make_room();
-	});
+	const auto complaint = runtime::g_before_diagnostic;
+	if (completes)
+		set_output_aside();
+	else
+		runtime::g_before_diagnostic = +[](void* self) {
+			static_cast<event_loop*>(self)->_editor_console.make_room();
+		};
 	void* const complaint_of = std::exchange(runtime::g_before_diagnostic_data, this);
-	const std::int32_t status = run_the_line(kWidgetCall, true);
+	const std::int32_t status = run_the_line(completes ? kCompletion : kWidgetCall, true);
 	runtime::g_before_diagnostic = complaint;
 	runtime::g_before_diagnostic_data = complaint_of;
 	function_answer left = close_line_console(before);
+	if (completes) {
+		take_output_back();
+		// The line is the editor's to change, by the answer.
+		left = {};
+		_editor_console.call.reads_only = false;
+	}
 
 	held.insert(held.end(), std::make_move_iterator(_events.begin()),
 	            std::make_move_iterator(_events.end()));
@@ -506,6 +520,8 @@ void event_loop::run_in_place(in_place what) {
 		const auto at = std::find(_deferred_signals.begin(), _deferred_signals.end(), SIGINT);
 		if (at != _deferred_signals.end())
 			_deferred_signals.erase(at);
+		if (completes)
+			return;  // that was all it ended
 		if (nested) {
 			// The command that waits in `vared` ends as well, with its line.
 			_pick_interrupted = true;
@@ -542,6 +558,120 @@ void event_loop::run_in_place(in_place what) {
 	// The keys behind this one come after what it asked for.
 	if (what == in_place::key && !_events.empty())
 		take_this_walks_tail(_events);
+}
+
+// ---------------------------------------------------------------------------
+// A completion function (#487)
+// ---------------------------------------------------------------------------
+
+void event_loop::set_output_aside() noexcept {
+	if (_said < 0) {
+		std::string_view directory;
+		if (_shell_knowledge == nullptr || !_shell_knowledge->variable("TMPDIR", directory)
+		    || directory.empty())
+			directory = "/tmp";
+		tl::small_string name{directory};
+		name += "/lesh-said.XXXXXX";
+		const int fd = ::mkstemp(name.data());
+		if (fd < 0)
+			return;
+		(void)::unlink(name.c_str());
+		(void)::fcntl(fd, F_SETFD, FD_CLOEXEC);
+		// Two descriptors, and children of theirs, write at its end.
+		(void)::fcntl(fd, F_SETFL, O_RDWR | O_APPEND);
+		_said = move_high(fd);
+	}
+	std::fflush(stdout);
+	std::fflush(stderr);
+	(void)::ftruncate(_said, 0);
+	_saved_stdout = ::fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 10);
+	_saved_stderr = ::fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, 10);
+	if (_saved_stdout >= 0)
+		(void)::dup2(_said, STDOUT_FILENO);
+	if (_saved_stderr >= 0)
+		(void)::dup2(_said, STDERR_FILENO);
+	_output_was_stdout = _fds.output == STDOUT_FILENO && _saved_stdout >= 0;
+	if (_output_was_stdout)
+		_fds.output = _saved_stdout;
+}
+
+namespace {
+
+// `said` as text for the screen: no control sequence, no control character but
+// a newline and a tab. Empty when nothing of it can be seen.
+void append_plain(std::string_view said, tl::small_string& out) {
+	bool seen = false;
+	for (std::size_t i = 0; i < said.size(); ++i) {
+		const auto c = static_cast<unsigned char>(said[i]);
+		if (c == 0x1b && i + 1 < said.size()) {
+			const char kind = said[++i];
+			if (kind == '[')
+				while (i + 1 < said.size() && !(said[++i] >= '@' && said[i] <= '~')) {}
+			else if (kind == ']')
+				while (i + 1 < said.size() && said[++i] != '\a' && said[i] != '\x1b') {}
+			continue;
+		}
+		if (c == '\n')
+			out += "\r\n";
+		else if (c == '\t' || (c >= 0x20 && c != 0x7f))
+			out.push_back(said[i]);
+		seen = seen || (c > 0x20 && c != 0x7f);
+	}
+	if (!seen)
+		out.clear();
+	else if (!std::string_view{out}.ends_with('\n'))
+		out += "\r\n";
+}
+
+} // namespace
+
+void event_loop::take_output_back() {
+	if (_said < 0)
+		return;
+	std::fflush(stdout);
+	std::fflush(stderr);
+	if (_output_was_stdout)
+		_fds.output = STDOUT_FILENO;
+	for (const auto& [saved, fd] : {std::pair{&_saved_stdout, STDOUT_FILENO}, {&_saved_stderr, STDERR_FILENO}})
+		if (*saved >= 0) {
+			(void)::dup2(*saved, fd);
+			(void)::close(std::exchange(*saved, -1));
+		}
+	tl::small_string shown;
+	if (const ::off_t length = ::lseek(_said, 0, SEEK_END); length > 0) {
+		tl::vector<char> bytes;
+		bytes.resize(static_cast<std::size_t>(std::min<::off_t>(length, 64 * 1024)));
+		const ::ssize_t got = ::pread(_said, bytes.data(), bytes.size(), 0);
+		if (got > 0)
+			append_plain({bytes.data(), static_cast<std::size_t>(got)}, shown);
+	}
+	if (!shown.empty() && _fds.output >= 0) {
+		erase_frame();
+		write_all(_fds.output, shown);
+		return;
+	}
+	// A program that draws on the terminal itself, as fzf does, leaves the cursor
+	// where it was and not always what stood below. The frame is drawn anew, over
+	// what the next one erases first: nothing flickers.
+	settle_save_under();
+	append_frame_erase(_integration_owed);
+	_have_previous = false;
+}
+
+void event_loop::run_completion_function(const leshper::completion_wait& wait) {
+	_completion_due.reset();
+	if (may_run_in_place()) {
+		_editor_console.call = {};
+		_editor_console.call.widget.assign("complete-word");
+		_editor_console.call.reads_only = true;
+		run_in_place(in_place::completion);
+	}
+	// The action again, now that there is an answer - and with none, the other
+	// sources'. In front of the keys typed behind the Tab. A turn has to come
+	// even when the function left the shell: it is the one that ends the loop.
+	take_this_walks_tail(_typeahead);
+	_typeahead.insert(_typeahead.begin(),
+	                  leshper::timer_fired{leshper::k_completion_waited, wait.action});
 }
 
 event_loop::line_mark event_loop::mark_of_line() const noexcept {

@@ -9679,6 +9679,109 @@ TEST(UiPty, SuspendStopsTheShellUntilItIsContinued) {
 	EXPECT_TRUE(shell.wait_for("back-0")) << "saw: " << shell.seen();
 }
 
+const std::string kBashLogTo = "lg() { printf '%s\\n' \"$*\" >>$HOME/log; }\n";
+
+// Tab and bash's completion functions (#487). bash 5.3 gives each of these lines,
+// but where a list opens: readline leaves the line and prints it.
+TEST(UiPtyExecution, TabRunsBashsCompletionFunctionsInBothModes) {
+	const struct {
+		const char* rc;
+		const char* typed;
+		const char* log;
+	} cases[] = {
+		// What a function is told.
+		{"complete -F told t\n", "t --color=al", "1=t 2=al 3== W=t~--color~=~al C=3 L=<t --color=al> P=12 K=9\n"},
+		{"complete -F told t\n", "A=1 t 'x y", "1=t 2=x y 3=t W=t~'x y C=1 L=<t 'x y> P=6 K=9\n"},
+		{"complete -F told t\n", "echo; t a::b  c\x02", "1=t 2= 3=b W=t~a~::~b~c C=4 L=<t a::b  c> P=8 K=9\n"},
+		{"complete -F told t\n", "t a@\xC3\xBC", "1=t 2=@\xC3\xBC 3=@ W=t~a~@~\xC3\xBC C=3 L=<t a@\xC3\xBC> P=5 K=9\n"},
+		// What becomes of the answer.
+		{"f() { COMPREPLY=(alpha); }; complete -F f t\n", "t al", "<t alpha > 8\n"},
+		{"f() { COMPREPLY=(alpha); }; complete -o nospace -F f t\n", "t al", "<t alpha> 7\n"},
+		{"f() { COMPREPLY=(alpha); compopt -o nospace; }; complete -F f t\n", "t al", "<t alpha> 7\n"},
+		{"f() { COMPREPLY=('a b'); }; complete -F f t\n", "t a", "<t a b > 6\n"},
+		{"f() { COMPREPLY=('a b'); }; complete -o filenames -F f t\n", "t a", "<t a\\ b > 7\n"},
+		{"f() { COMPREPLY=('a b'); }; complete -o filenames -F f t\n", "t \"a", "<t \"a b\" > 8\n"},
+		{"f() { COMPREPLY=(xyz); }; complete -F f t\n", "t a", "<t xyz > 6\n"},
+		{"f() { COMPREPLY=(always); }; complete -F f t\n", "t --color=al", "<t --color=always > 17\n"},
+		{"mkdir ~/dir; f() { COMPREPLY=('~/dir'); }; complete -o filenames -F f t\n", "t ~/", "<t ~/dir/> 8\n"},
+		{"f() { :; }; complete -F f t\n", "t al", "<t al> 4\n"},
+		{"touch ~/alone; cd; f() { :; }; complete -o default -F f t\n", "t alo", "<t alone > 8\n"},
+		{"f() { X=5; echo \"$1 $2 $3\"; COMPREPLY=(b$X); }; complete -F f t\n", "t b", "<t b5 > 5\n"},
+		// The others.
+		{"complete -W 'alpha beta' t\n", "t be", "<t beta > 7\n"},
+		{"complete -P x- -S y -W 'alpha beta' t\n", "t al", "<t x-alphay > 11\n"},
+		{"complete -A shopt t\n", "t extgl", "<t extglob > 10\n"},
+		{"complete -C 'echo c$COMP_POINT; :' t\n", "t c", "<t c3 > 5\n"},
+		{"g() { COMPREPLY=(loaded); }; f() { complete -F g $1; return 124; }; complete -D -F f\n", "t l", "<t loaded > 9\n"},
+		{"f() { let n++; return 124; }; complete -D -F f\n", "t l", "<t l> 3\n"},
+		{"f() { COMPREPLY=($1); }; complete -E -F f\n", "", "<_EmptycmD_ > 11\n"},
+	};
+	const std::string told =
+		"told() { local IFS='~'; lg \"1=$1 2=$2 3=$3 W=${COMP_WORDS[*]} C=$COMP_CWORD L=<$COMP_LINE> P=$COMP_POINT K=$COMP_KEY\"; }\n";
+	for (const auto& one : cases)
+		for (const char* execution : kExecutionModes) {
+			const scratch_home home{std::string{kRc} + kBashLogTo + "emulate bash\n" + told + one.rc +
+			                        "ask() { lg \"<$READLINE_LINE> $READLINE_POINT\"; }; bind -x '\"\\C-g\": ask'\n"};
+			shell_on_a_pty shell{home, "xterm-256color", execution};
+			ASSERT_TRUE(shell.alive()) << mode_name(execution);
+			ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": saw: " << shell.seen();
+			// The keys behind the Tab come after the answer.
+			shell.type(std::string{one.typed} + "\t\x07");
+			const std::string log = log_until(shell, home, "> ");
+			EXPECT_TRUE(log.starts_with(one.log)) << mode_name(execution) << ": " << one.rc << one.typed << ": " << log;
+		}
+}
+
+// What such a function writes stands above the line, and Ctrl-C ends it and
+// leaves the line; what it assigned stays and $? does not change. A list it made
+// is filtered by the next letters without another call.
+TEST(UiPtyExecution, ACompletionFunctionLeavesTheLineAndTheScreenAloneInBothModes) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{std::string{kRc} + kBashLogTo +
+			"emulate bash\n"
+			"p() { N=$((N + 1)); printf 'one\\033[31m\\ntwo'; /bin/sh -c 'echo err >&2'; COMPREPLY=(alpha); return 9; }; complete -F p p\n"
+			"s() { lg waits; sleep 20; COMPREPLY=(alpha); }; complete -F s s\n"
+			"m() { lg asked; COMPREPLY=($(compgen -W 'red1 red2 rows' -- \"$2\")); }; complete -F m m\n"
+			"ask() { lg \"<$READLINE_LINE> $READLINE_POINT\"; }; bind -x '\"\\C-g\": ask'\n"};
+		home.write_config("init.lua", "lesh.complete{ menu = 'popup' }\n");
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("(exit 3)\r");
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("p al\t\x07");
+		EXPECT_NE(log_until(shell, home, "> 8\n").find("<p alpha > 8\n"), std::string::npos) << mode_name(execution);
+		EXPECT_TRUE(shell.wait_for("one\r\r\ntwoerr\r\r\n")) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("\x15lg \"$? $N ${COMP_LINE-u}\"\r");
+		EXPECT_NE(log_until(shell, home, " u\n").find("3 1 u\n"), std::string::npos) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("s al\t");
+		EXPECT_NE(log_until(shell, home, "waits\n").find("waits"), std::string::npos) << mode_name(execution);
+		shell.type("\x03");
+		::usleep(200'000);
+		shell.type("\x07");
+		EXPECT_NE(log_until(shell, home, "<s al> 4\n").find("<s al> 4\n"), std::string::npos) << mode_name(execution);
+		shell.type("\x15m r\t");
+		EXPECT_TRUE(shell.wait_for_uncoloured("rows")) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("o\t\r\x07");
+		const std::string log = log_until(shell, home, "<m ro");
+		EXPECT_NE(log.find("asked\n<m rows > 7\n"), std::string::npos) << mode_name(execution) << ": " << log;
+	}
+}
+
+// `exit` in one ends the shell then, with its status.
+TEST(UiPtyExecution, ExitInACompletionFunctionEndsTheShellInBothModes) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{std::string{kRc} + "emulate bash\nf() { exit 3; }; complete -F f t\n"};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("t a\t");
+		const std::optional<int> status = shell.reap();
+		ASSERT_TRUE(status.has_value()) << mode_name(execution) << ": saw: " << shell.seen();
+		EXPECT_TRUE(WIFEXITED(*status) && WEXITSTATUS(*status) == 3) << mode_name(execution) << *status;
+	}
+}
+
 // The directory zsh's own add-zsh-hook lives in, from the zsh on $PATH, or
 // empty when there is none (#368).
 std::string zsh_add_zsh_hook_directory() {

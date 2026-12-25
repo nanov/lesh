@@ -17,6 +17,7 @@
 #include "ui/consoles.h"
 #include "ui/directory_cache.h"
 #include "ui/editor_host.h"
+#include "ui/function_completion.h"
 #include "ui/git_completion.h"
 #include "ui/history/directories.h"
 #include "ui/history/store.h"
@@ -762,6 +763,7 @@ private:
 	// and `_executing` above is what says so out loud if that ever stops being
 	// true.
 	shell_completer _completer;
+	function_completions _functions{_state, _executor};
 	// What is used most, for the order it lists things in (#461). Empty until the
 	// first completion.
 	completion_usage _usage;
@@ -1039,6 +1041,7 @@ session::session(runtime::shell_state& state, tl::buffer_pool& pool,
 	_completer.set_lines(&_lines);
 	_completer.set_usage(&_usage);
 	_completer.set_slow(&_slow);
+	_completer.set_functions(&_functions);
 	_directories.set_slow(&_slow);
 	_host.set_slow(&_slow);
 	_usage.attach(providers.history, providers.directories);
@@ -2062,6 +2065,9 @@ std::int32_t session::run_function(std::string_view name) {
 		if (_given_up = _executor.traps_at_prompt(); _given_up != 0)
 			(void)_loop.editor_console().run_action("cancel_line", std::nullopt);
 		status = 0;
+	} else if (name == kCompletion) {
+		_executor.begin_line();
+		status = _functions.run() ? 0 : 128 + SIGINT;
 	} else if (name == kEditCommandLine) {
 		status = edit_command_line();
 	} else if (name == kIgnoredEof) {

@@ -1233,9 +1233,9 @@ enum class computed : uint8_t {
 	argc, oldpwd, epochseconds, epochrealtime, home, shellopts, bashopts,
 	shell, bash_command, eval_context, subshell, bash_path, bash_pid, bash_argv0, srandom,
 	bash_version, bash_machtype, zsh_version, lesh_version, columns, lines, histcmd,
-	zsh_name, zsh_patchlevel
+	zsh_name, zsh_patchlevel, comp_wordbreaks
 };
-static_assert(static_cast<unsigned>(computed::zsh_patchlevel) < 64);  // a bit each in computed_parameters::unset
+static_assert(static_cast<unsigned>(computed::comp_wordbreaks) < 64);  // a bit each in computed_parameters::unset
 
 struct computed_row { std::string_view name; computed what; uint8_t shells; };
 constexpr uint8_t kZshHas = 1, kBashHas = 2;
@@ -1268,6 +1268,7 @@ constexpr computed_row kComputedRows[] = {
 	{"ZSH_VERSION", computed::zsh_version, kZshHas}, {"LESH_VERSION", computed::lesh_version, kZshHas},
 	{"ZSH_NAME", computed::zsh_name, kZshHas}, {"ZSH_PATCHLEVEL", computed::zsh_patchlevel, kZshHas},
 	{"COLUMNS", computed::columns, kZshHas}, {"LINES", computed::lines, kZshHas},
+	{"COMP_WORDBREAKS", computed::comp_wordbreaks, kBashHas},
 };
 constexpr name_filter kComputedNames = [] {
 	name_filter names;
@@ -1417,6 +1418,7 @@ bool shell_state::lookup_computed(std::string_view name, std::string_view& value
 		case computed::zsh_version: value = kZshVersion; return true;
 		case computed::lesh_version: value = LESH_VERSION; return true;
 		case computed::zsh_name: value = "zsh"; return true;
+		case computed::comp_wordbreaks: value = kWordBreaks; return true;
 		// A zsh built from a release says `zsh-5.9-0-g` and its commit.
 		case computed::zsh_patchlevel: value = "zsh-5.9-0-g73d3173"; return true;
 		case computed::columns:

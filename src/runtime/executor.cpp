@@ -15,6 +15,7 @@
 #include "runtime/prompt_escapes.h"
 #include "runtime/zpattern.h"
 #include "runtime/script_host.h"
+#include "runtime/shell_completion.h"
 #include "runtime/signals.h"
 #include "runtime/zsh_function_folders.h"
 #include "leshtl/decimal.h"
@@ -3249,6 +3250,14 @@ int tree_walking_executor::traps_at_prompt() {
 	}
 	_abandoned_with.reset();
 	return given_up;
+}
+
+void tree_walking_executor::complete_at_prompt(const completion_question& asked,
+                                               completion_reply& into) {
+	run_completion(_state, asked, into);
+	if (!_exit_requested)
+		_flow = control_flow::normal;
+	_abandoned_with.reset();
 }
 
 void tree_walking_executor::interrupt_at_prompt() {

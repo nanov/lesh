@@ -73,6 +73,7 @@ namespace lesh::ui {
 class completer_sink;
 class completion_usage;
 class directory_cache;
+class function_completions;
 
 // ---------------------------------------------------------------------------
 // What a candidate is (#94's `Completer` contract, spoken in the pager's words)
@@ -140,6 +141,7 @@ struct completion_result {
 	// A source is still being asked, and there are no candidates until it has
 	// answered (#475). Only for a query that `may_wait`.
 	bool waiting = false;
+	bool runs_function = false;  // and it is a shell function (#487)
 
 	void clear() noexcept {
 		replace_from = 0;
@@ -150,7 +152,7 @@ struct completion_result {
 		descriptions.clear();
 		source = provider_source::none;
 		link_directory.clear();
-		waiting = false;
+		waiting = runs_function = false;
 	}
 };
 
@@ -375,6 +377,9 @@ public:
 	// WHAT MAY NOT ANSWER (#474), borrowed; null, and every file is asked.
 	void set_slow(slow_paths* slow) noexcept { _slow = slow; }
 
+	// THE SHELL'S COMPLETION FUNCTIONS (#487), borrowed; null, and none is asked.
+	void set_functions(function_completions* functions) noexcept { _functions = functions; }
+
 	// WHAT IS USED MOST (#461), borrowed; null, and nothing is moved.
 	void set_usage(completion_usage* usage) noexcept { _usage = usage; }
 
@@ -422,6 +427,7 @@ private:
 	line_context* _lines = nullptr;
 	completion_usage* _usage = nullptr;
 	slow_paths* _slow = nullptr;
+	function_completions* _functions = nullptr;
 	// The last question waited for a disk: what it finds there may wait again.
 	mutable bool _waited_for_disk = false;
 	mutable tl::unique<line_context> _own_lines;
@@ -484,6 +490,9 @@ private:
 		bool want_commands = false;
 		bool only_programs = false;
 		bool files_if_nothing = false;
+		// A shell function made the rows for the word it was asked on, and has none
+		// for a shorter one.
+		bool from_function = false;
 		std::string_view first;  // `put_first`'s literal
 		bool subcommands = false;
 		std::size_t narrowed_by = 0;
