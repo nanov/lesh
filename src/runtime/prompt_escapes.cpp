@@ -877,7 +877,10 @@ void expand_prompt(const shell_state& state, std::string_view text, prompt_expan
 	facts.seconds = number_of(state, "SECONDS");
 	facts.history = state.current_emulation().shell == emulation::bash ? bash_history_number(state)
 	                                                                   : state.history_event();
-	facts.columns = number_of(state, "COLUMNS");
+	// Only for a text that can say %(-20l..): without a terminal the answer
+	// costs an open of /dev/tty (#486).
+	if (text.find('(') != std::string_view::npos && text.find('-') != std::string_view::npos)
+		facts.columns = number_of(state, "COLUMNS");
 	if (facts.columns <= 0)
 		facts.columns = 80;
 	parameter_value psvar;
