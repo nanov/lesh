@@ -653,13 +653,18 @@ void put_bash_listed(output_sink& out, std::string_view text) {
 }
 
 // `typeset -p`: a declaration that reads back.
-void put_declaration(output_sink& out, const shell_state& state, const described& d, int style) {
+// `posix_readonly` is `readonly -p`'s under posixbuiltins, which names itself.
+void put_declaration(output_sink& out, const shell_state& state, const described& d, int style,
+                     bool posix_readonly = false) {
 	if (state.opts().on(zsh_opt::opt::basharrays)) [[unlikely]] {
 		put_bash_declaration(out, d);
 		return;
 	}
 	const uint32_t current = state.scope_level();
-	if (current > 0 && d.level >= current)
+	posix_readonly = posix_readonly && !(d.exported && !d.is_array);
+	if (posix_readonly)
+		out.put("readonly");
+	else if (current > 0 && d.level >= current)
 		out.put("typeset");
 	else if (d.exported && !d.is_array)
 		out.put("export");
@@ -697,7 +702,7 @@ void put_declaration(output_sink& out, const shell_state& state, const described
 		letter('l', 0);
 	if ((d.attrs & attr::attr_upper) != 0)
 		letter('u', 0);
-	if (d.readonly)
+	if (d.readonly && !posix_readonly)
 		letter('r', 0);
 	if ((d.display & shell_state::tagged) != 0)
 		letter('t', 0);
@@ -782,10 +787,10 @@ void put_attribute_words(output_sink& out, const described& d) {
 enum class listing : uint8_t { declaration, value, names, full };
 
 void put_listing(output_sink& out, const shell_state& state, const described& d, listing how,
-                 int style) {
+                 int style, bool posix_readonly = false) {
 	switch (how) {
 		case listing::declaration:
-			put_declaration(out, state, d, style);
+			put_declaration(out, state, d, style, posix_readonly);
 			return;
 		case listing::value:
 			out.put(d.name);
@@ -1316,7 +1321,9 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 		if (!any_operand) {
 			for (const auto& row : rows)
 				if ((row.assigned || o.print) && listed(row))
-					put_listing(out, state, describe(state, row), how, o.print_style);
+					put_listing(out, state, describe(state, row), how, o.print_style,
+					            readonly_builtin && state.like_zsh() &&
+					                state.opts().on(zsh_opt::opt::posixbuiltins));
 			return {0};
 		}
 		for (char** p = first; *p != nullptr; ++p) {

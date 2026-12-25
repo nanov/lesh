@@ -1,5 +1,6 @@
 #pragma once
 
+#include "runtime/nul_values.h"
 #include "runtime/abi.h"
 #include "runtime/builtin_context.h"
 #include "substrate/unwind_canary.h"
@@ -1803,9 +1804,12 @@ public:
 	}
 	// forcefloat and cbases as arithmetic reads them: recorded options
 	// whose bits arithmetic_variables::recorded_mode() hands the expander.
+	// posixstrings goes to the reader of `$'...'` the same way.
 	void refresh_recorded_mode() noexcept {
 		static constexpr auto kForceFloat = static_cast<size_t>(zsh_opt::row("forcefloat"));
 		static constexpr auto kCBases = static_cast<size_t>(zsh_opt::row("cbases"));
+		static constexpr auto kStrings = static_cast<size_t>(zsh_opt::row("posixstrings"));
+		strings_end_at_nul = recorded_option_flipped(kStrings);
 		_recorded_mode = static_cast<uint8_t>(
 			(recorded_option_flipped(kForceFloat) ? arith_force_float : 0) |
 			(recorded_option_flipped(kCBases) ? arith_c_bases : 0) |

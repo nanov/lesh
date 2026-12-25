@@ -93,3 +93,9 @@ x="$(printf 'k\0v\0k2\0v 2\0')"; typeset -A h; h=("${(@0)${x%$'\0'}}"); print ${
 x=$'a\0b'; cat <<E | od -An -c
 $x
 E
+
+--- posixstrings ends $'...' at one
+setopt posixstrings; print -r a$'b\0c'd | od -c | head -1; x=$'b\0c'; print $#x; print $'a\x00b'z$'c'
+
+--- posixstrings ends with the function that set it
+f() { setopt localoptions posixstrings; print -r $'a\0b' | od -An -c }; f; print -r $'a\0b' | od -An -c

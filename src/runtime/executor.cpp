@@ -7052,7 +7052,7 @@ public:
 	operand_scope(const operand_scope&) = delete;
 	operand_scope& operator=(const operand_scope&) = delete;
 	~operand_scope() {
-		if (!_state.nul_words().empty()) [[unlikely]]
+		if (nul_in_values) [[unlikely]]
 			tl::erase_if(_state.nul_words(), [&](std::string_view word) {
 				return std::find(_argv.begin(), _argv.end(), word.data()) != _argv.end();
 			});

@@ -31,3 +31,6 @@ f() { local -x L=1; export -p | grep ' L='; export | grep '^L=' }; f
 
 --- (#x) in arithmetic
 x=hello; print $(( #x[2] )) $(( #x[2] + 1 )) $(( #x[1] )); i=2; print $(( #i )) $((#i==50))
+
+--- readonly -p under posixbuiltins
+setopt posixbuiltins; readonly p; readonly q=1 r='a b'; readonly -p | command grep ' [pqr]'; typeset -p q; readonly -a A; readonly -p | command grep 'A$'
