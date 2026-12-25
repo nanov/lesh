@@ -1009,7 +1009,11 @@ public:
 	}
 	[[nodiscard]] bool has_nul_words() const noexcept { return !_nul_words.empty(); }
 	[[nodiscard]] std::string_view nul_argument(const char* word) const noexcept;
-	[[nodiscard]] lesh::tl::vector<std::string_view>& nul_words() noexcept { return _nul_words; }
+	void note_nul_word(std::string_view word);
+	// A command is over: its operands and its words with a NUL go. While such a
+	// word waits, declaration_operands() holds one entry with no text, so the
+	// one test of it is all a command pays for both.
+	[[gnu::cold]] void drop_operands(std::span<char* const> argv) noexcept;
 
 	// --- the working directory, logical and physical --------------------------
 	//
@@ -1219,10 +1223,8 @@ public:
 	[[nodiscard]] bool assign_positional(std::string_view name, std::string_view value, bool append);
 	void set_positional(char* const* argv) {
 		note_positional_write();
-		if (!_nul_words.empty()) [[unlikely]] {
-			_positional.replace(argv_count(argv), [this, argv](size_t i) { return argument(argv[i]); });
-			return;
-		}
+		if (!_nul_words.empty()) [[unlikely]]
+			return set_nul_positional(argv);
 		_positional.replace(argv_count(argv),
 		                    [argv](size_t i) { return std::string_view{argv[i]}; });
 	}
@@ -1231,13 +1233,12 @@ public:
 		_positional.replace(args.size(), [args](size_t i) { return args[i]; });
 	}
 	void push_positional(char* const* argv) {
-		if (!_nul_words.empty()) [[unlikely]] {
-			_positional.push(argv_count(argv), [this, argv](size_t i) { return argument(argv[i]); });
-			return;
-		}
 		_positional.push(argv_count(argv),
 		                 [argv](size_t i) { return std::string_view{argv[i]}; });
 	}
+	// set_positional where a word holds a NUL (#471). A call pushes its frame as
+	// ever and its executor calls this when it has noted one.
+	[[gnu::cold, gnu::noinline]] void set_nul_positional(char* const* argv);
 	// A dot script's arguments. Its own form, so the argv one keeps a single
 	// caller, the function call, and stays inlined there.
 	void push_positional(std::span<const std::string_view> args) {
@@ -3448,7 +3449,6 @@ private:
 	lesh::tl::name_table<alias_entry> _aliases;
 	bool _suffix_aliases = false;  // `alias -s` was used, ever
 	uint16_t _rare_grammar = 0;    // words_disabled and suffix_aliases, while in use
-	lesh::tl::vector<lesh::tl::string> _set_aside;  // push_buffer's, in a script
 	disabled_tables* _disabled = nullptr;  // null until `disable` is used
 	static void drop_disabled(disabled_tables* tables) noexcept;
 	// Interned origin file names (#276); an origin's `file` is an index + 1.
@@ -4039,6 +4039,7 @@ private:
 	// The name `cd` moved to (#334). Here, where it moves no hot field.
 	lesh::tl::string _working_directory;
 	lesh::tl::vector<std::string_view> _nul_words;  // see argument()
+	lesh::tl::vector<lesh::tl::string> _set_aside;  // push_buffer's, in a script
 };
 
 } // namespace lesh::runtime

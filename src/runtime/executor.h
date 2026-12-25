@@ -1282,6 +1282,11 @@ private:
 	bool build_argv(const syntax::tree& t, syntax::node_index n,
 	                tl::arena_array<char*>& argv, tl::arena_blocks& blocks,
 	                tl::arena_array<std::string_view>* assignments = nullptr);
+	// build_argv's words with a NUL in them, and a call's way of taking them.
+	[[gnu::cold, gnu::noinline]] void publish_operands(
+		tl::vector<shell_state::declaration_operand>& operands, const tl::arena_array<char*>& argv,
+		std::span<const std::string_view> fields);
+	[[gnu::cold, gnu::noinline]] void take_call_notes(const tl::arena_array<char*>& argv);
 	[[nodiscard]] bool apply_assignment(std::string_view text);
 
 	// Applies an assignment PREFIX, remembering what to put back.
@@ -1318,7 +1323,10 @@ private:
 	// makes a binding (shell_state::make_temporary), which end_prefix drops.
 	// The caller has called begin_prefix.
 	[[nodiscard]] bool bind_prefix(const tl::arena_array<std::string_view>& assignments);
-	bool _function_has_prefix = false;  // the call about to start takes them
+	// What the call about to start has to see to first: bash's prefix variables,
+	// and arguments that hold a NUL (#471), which stay noted while any wait.
+	enum call_note : uint8_t { call_prefix = 1, call_nuls = 2 };
+	uint8_t _call_notes = 0;
 	// Whether a special builtin's prefix outlives it: POSIX's rule, which zsh has
 	// behind posixbuiltins and bash behind its posix mode.
 	[[nodiscard]] bool prefix_persists(bool special, const command_prefix& cmd) const noexcept;

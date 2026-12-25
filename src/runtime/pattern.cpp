@@ -62,7 +62,12 @@ namespace {
 // An unknown name matches NOTHING rather than being an error. POSIX leaves it
 // undefined; dash matches nothing, including the bytes the construct is spelled
 // with, so `[[:nosuch:]]` matches neither `a` nor `[` nor `:`.
-[[nodiscard, gnu::cold, gnu::noinline]] bool in_shell_class(std::string_view name, char c) {
+//
+// zsh's classes that depend on the shell: [:IFS:], [:IFSSPACE:] and [:WORD:].
+// `pure` is what keeps the matcher fast: with a call the compiler must take for
+// a write, every byte of every match reads the pattern again (## cost 23% more).
+[[nodiscard, gnu::cold, gnu::noinline, gnu::pure]] bool in_shell_class(std::string_view name,
+                                                                        char c) noexcept {
 	const shell_state* const state = g_diagnostic_state;
 	if (state == nullptr)
 		return false;

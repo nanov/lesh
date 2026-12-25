@@ -747,6 +747,55 @@ uint32_t lexer::skip_quoted_or_expansion(uint32_t at, bool inside_double_quotes,
 		// a `${...}` or an arithmetic expression they are ordinary text.
 		const bool command_list = cur.closer == ')' && !cur.arithmetic;
 		const char c = _source[p];
+		// `case` and `esac` are reserved WHERE A COMMAND COULD BEGIN and nowhere
+		// else, so this reads a whole word and asks the position - `$(echo case)` is
+		// one word today and has to stay one. The `in` is required before a `)` is
+		// treated as a pattern's: without it `$(echo $(echo a) case)`, where `case`
+		// is an ARGUMENT that happens to follow a paren, would lose its own closer.
+		//
+		// Only where a word BEGINS, and only as far as four letters. Every `c`, `i`
+		// and `e` used to read to the end of its word, so a long word of them made
+		// the scan quadratic - `x=$(echo eeee...)` took five seconds at 100,000
+		// bytes (#272 B-18) - and `xcase` was read as `case`.
+		//
+		// Asked first: of the bytes the table stops at, only these are letters, and
+		// no other test below is about one.
+		if (c >= 'c' && c <= 'i') {
+			if (command_list && (p == at || is_word_terminator(_source[p - 1]))) {
+				uint32_t w = p;
+				while (w < _source.size() && w - p <= 4 && _source[w] >= 'a' && _source[w] <= 'z')
+					++w;
+				const bool whole = w >= _source.size() || is_word_terminator(_source[w]);
+				const std::string_view word = whole ? _source.substr(p, w - p) : std::string_view{};
+				if (word == "case" && starts_a_command(p, at)) {
+					// Saturating rather than wrapping. A count that wrapped to zero would
+					// hand a pattern's paren back to the substitution and mis-scan; stuck at
+					// the ceiling the construct is reported UNTERMINATED instead, which is
+					// the same answer kMaxScanNesting gives to input this will not follow.
+					if (cur.awaiting_in < 255)
+						++cur.awaiting_in;
+					p = w;
+					continue;
+				}
+				if (word == "in" && cur.awaiting_in > 0) {
+					--cur.awaiting_in;
+					if (cur.open_cases < 255)
+						++cur.open_cases;
+					p = w;
+					continue;
+				}
+				if (word == "esac" && starts_a_command(p, at)) {
+					if (cur.open_cases > 0)
+						--cur.open_cases;
+					else if (cur.awaiting_in > 0)
+						--cur.awaiting_in;
+					p = w;
+					continue;
+				}
+			}
+			++p;
+			continue;
+		}
 		// A backslash consumes the next byte for DELIMITING purposes wherever it
 		// appears, which is what makes `\`` not close a backquote and `\"` not close
 		// a quoted string. What it MEANS is the expander's business.
@@ -901,49 +950,6 @@ uint32_t lexer::skip_quoted_or_expansion(uint32_t at, bool inside_double_quotes,
 			}
 			pending_count = first;
 			continue;
-		}
-		// `case` and `esac` are reserved WHERE A COMMAND COULD BEGIN and nowhere
-		// else, so this reads a whole word and asks the position - `$(echo case)` is
-		// one word today and has to stay one. The `in` is required before a `)` is
-		// treated as a pattern's: without it `$(echo $(echo a) case)`, where `case`
-		// is an ARGUMENT that happens to follow a paren, would lose its own closer.
-		//
-		// Only where a word BEGINS, and only as far as four letters. Every `c`, `i`
-		// and `e` used to read to the end of its word, so a long word of them made
-		// the scan quadratic - `x=$(echo eeee...)` took five seconds at 100,000
-		// bytes (#272 B-18) - and `xcase` was read as `case`.
-		if (command_list && (c == 'c' || c == 'i' || c == 'e') &&
-		    (p == at || is_word_terminator(_source[p - 1]))) {
-			uint32_t w = p;
-			while (w < _source.size() && w - p <= 4 && _source[w] >= 'a' && _source[w] <= 'z')
-				++w;
-			const bool whole = w >= _source.size() || is_word_terminator(_source[w]);
-			const std::string_view word = whole ? _source.substr(p, w - p) : std::string_view{};
-			if (word == "case" && starts_a_command(p, at)) {
-				// Saturating rather than wrapping. A count that wrapped to zero would
-				// hand a pattern's paren back to the substitution and mis-scan; stuck at
-				// the ceiling the construct is reported UNTERMINATED instead, which is
-				// the same answer kMaxScanNesting gives to input this will not follow.
-				if (cur.awaiting_in < 255)
-					++cur.awaiting_in;
-				p = w;
-				continue;
-			}
-			if (word == "in" && cur.awaiting_in > 0) {
-				--cur.awaiting_in;
-				if (cur.open_cases < 255)
-					++cur.open_cases;
-				p = w;
-				continue;
-			}
-			if (word == "esac" && starts_a_command(p, at)) {
-				if (cur.open_cases > 0)
-					--cur.open_cases;
-				else if (cur.awaiting_in > 0)
-					--cur.awaiting_in;
-				p = w;
-				continue;
-			}
 		}
 		// A bare paren or brace nests the construct it belongs to, which is how
 		// `$(a $(b) c)` and `${x-${y}}` were counted before there was a stack.

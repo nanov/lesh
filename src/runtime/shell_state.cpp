@@ -1711,6 +1711,26 @@ std::string_view shell_state::ifs_default() const noexcept {
 	return _special_ties ? kZshIfsDefault : kIfsDefault;
 }
 
+void shell_state::set_nul_positional(char* const* argv) {
+	_positional.replace(argv_count(argv), [this, argv](size_t i) { return argument(argv[i]); });
+}
+
+void shell_state::note_nul_word(std::string_view word) {
+	if (_nul_words.empty())
+		_declaration_operands.push_back(declaration_operand{});
+	_nul_words.push_back(word);
+}
+
+void shell_state::drop_operands(std::span<char* const> argv) noexcept {
+	tl::erase_if(_nul_words, [&](std::string_view word) {
+		return std::find(argv.begin(), argv.end(), word.data()) != argv.end();
+	});
+	tl::erase_if(_declaration_operands, [&](const declaration_operand& op) {
+		return op.text == nullptr ? _nul_words.empty()
+		                          : op.index < argv.size() && argv[op.index] == op.text;
+	});
+}
+
 std::string_view shell_state::nul_argument(const char* word) const noexcept {
 	for (const std::string_view known : _nul_words)
 		if (known.data() == word)
