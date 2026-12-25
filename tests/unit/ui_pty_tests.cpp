@@ -419,6 +419,26 @@ public:
 		return read_until([&] { return count_of(needle) >= times; }, budget);
 	}
 
+	// The editor has the terminal: what is typed now is typed at a prompt.
+	[[nodiscard]] bool wait_until_editing() {
+		struct termios now {};
+		return read_until([&] { return modes(now) && (now.c_lflag & ICANON) == 0; },
+		                  std::chrono::seconds{10});
+	}
+
+	// TYPED AHEAD OF A SHELL THAT IS NOT RUNNING (#483): it is stopped while the
+	// keys arrive, one write each, and finds them all together. The slowest
+	// machine there is, and no clock in it.
+	[[nodiscard]] bool type_while_held(std::initializer_list<std::string_view> keys) {
+		int status = 0;
+		if (!wait_until_editing() || ::kill(_child, SIGSTOP) != 0 ||
+		    ::waitpid(_child, &status, WUNTRACED) != _child || !WIFSTOPPED(status))
+			return false;
+		for (const std::string_view key : keys)
+			type(key);
+		return ::kill(_child, SIGCONT) == 0;
+	}
+
 	// `times` commands spelled with `announced` or `kSayUp` are running.
 	[[nodiscard]] bool wait_until_up(std::size_t times = 1) { return wait_for("up-2", times); }
 
@@ -3650,6 +3670,139 @@ TEST_P(UiPtyJobs, ABuiltinThatWaitsStops) {
 	ASSERT_TRUE(prompt()) << seen();
 	ASSERT_TRUE(run("jobs; echo none-$((3 + 5))")) << seen();
 	EXPECT_EQ(shell->count_of("[1]  + suspended"), 0u) << seen();
+}
+
+// ===========================================================================
+// SIGNAL KEYS TYPED AHEAD (#483)
+// ===========================================================================
+//
+// Read back per byte or pushed back, on the fiber or inline: what a key does
+// is decided by what was typed before it, and never by when the shell got to it.
+
+class UiPtyTypedAhead : public UiPtyJobs {
+protected:
+	// Every case with both ways to read. `body` starts at a fresh prompt.
+	template <typename Body>
+	void both_ways(Body body) {
+		for (const char* how : {static_cast<const char*>(nullptr), "bytes"}) {
+			SCOPED_TRACE(how == nullptr ? "pushed back" : "per byte");
+			const typeahead_scope reads{how};
+			start();
+			if (!HasFatalFailure())
+				body();
+			shell.reset();
+		}
+	}
+};
+
+INSTANTIATE_TEST_SUITE_P(Execution, UiPtyTypedAhead, ::testing::Values(nullptr, "inline"),
+                         [](const auto& mode) { return mode.param == nullptr ? "Fiber" : "Inline"; });
+
+TEST_P(UiPtyTypedAhead, ControlZStopsTheCommandItsEnterStarted) {
+	both_ways([this] {
+		ASSERT_TRUE(shell->type_while_held({"/bin/sleep 1000\r", "\x1a", "echo then-$((3 * 3))\r"}));
+		ASSERT_TRUE(shell->wait_for("lesh: suspended  /bin/sleep 1000")) << seen();
+		EXPECT_TRUE(shell->wait_for("then-9")) << seen();
+		// It can be ended before it has gone on, and it can go on.
+		ASSERT_TRUE(run("kill %1; wait %1; echo st-$?")) << seen();
+		EXPECT_TRUE(shell->wait_for("st-143")) << seen();
+		ASSERT_TRUE(shell->type_while_held({"/bin/sh -c 'echo up-$((1 + 1))' | cat\r", "\x1a"}));
+		ASSERT_TRUE(shell->wait_for("lesh: suspended  /bin/sh -c") && prompt()) << seen();
+		EXPECT_EQ(shell->count_of("up-2"), 0u) << seen();
+		shell->type("fg\r");
+		EXPECT_TRUE(shell->wait_until_up() && prompt()) << seen();
+	});
+}
+
+TEST_P(UiPtyTypedAhead, ControlZWithNoJobToStopLosesNothing) {
+	both_ways([this] {
+		// A builtin's line, and the job of the line after it is not its own.
+		ASSERT_TRUE(shell->type_while_held({"echo ran-$((1 + 1))\r", "\x1a",
+		                                    "/bin/sh -c 'echo later-$((3 * 3))'\r"}));
+		EXPECT_TRUE(shell->wait_for("ran-2") && shell->wait_for("later-9") && prompt()) << seen();
+		// In the middle of a line, with Ctrl-\\ and Ctrl-Y, which are keys too.
+		ASSERT_TRUE(shell->type_while_held({"echo ab", "\x1a", "c", "\x1c", "d-$((1 + 1))\r"}));
+		EXPECT_TRUE(shell->wait_for("abcd-2") && prompt()) << seen();
+		EXPECT_EQ(shell->count_of("suspended"), 0u) << seen();
+	});
+}
+
+TEST_P(UiPtyTypedAhead, WhatIsTypedBeforeAControlZComesToThePrompt) {
+	// The job stops before it reads, so the keys are nobody's yet. (Per byte the
+	// driver throws them away with the Ctrl-Z, as it does under any command.)
+	if (!lesh::ui::input_push_back_permitted())
+		GTEST_SKIP() << "TIOCSTI is refused here";
+	ASSERT_TRUE(shell->type_while_held({"/bin/sleep 1000\r", "echo one-$((1 + 1))\r", "\x1a",
+	                                    "/bin/sleep 999\r", "\x1a", "jobs | sed s/^/row/\r"}));
+	ASSERT_TRUE(shell->wait_for("row[2]  + suspended  /bin/sleep 999")) << seen();
+	EXPECT_EQ(shell->count_of("row[1]  - suspended  /bin/sleep 1000"), 1u) << seen();
+	EXPECT_EQ(shell->count_of("one-2"), 1u) << seen();
+}
+
+TEST_P(UiPtyTypedAhead, ControlCCancelsWhatCameBeforeItAndNothingBehindIt) {
+	both_ways([this] {
+		ASSERT_TRUE(shell->type_while_held({"echo no-$((1 + 1))", "\x03", "echo yes-$((1 + 1))-$?\r"}));
+		EXPECT_TRUE(shell->wait_for("yes-2-130") && prompt()) << seen();
+		// Behind an Enter nobody has read: the driver threw both away, and a
+		// command that was cancelled does not run.
+		ASSERT_TRUE(shell->type_while_held({"echo no-$((1 + 1))\r", "\x03"}));
+		ASSERT_TRUE(run("echo st-$?")) << seen();
+		EXPECT_TRUE(shell->wait_for("st-130")) << seen();
+		EXPECT_EQ(shell->count_of("no-2"), 0u) << seen();
+		// Behind one that was read, it is the command's.
+		shell->type("trap 'echo TRAPPED' INT; /bin/sh -c 'echo up-$((1 + 1)); exec sleep 1000'\r");
+		ASSERT_TRUE(shell->wait_until_up()) << seen();
+		shell->type("\x03");
+		ASSERT_TRUE(run("echo after-$?")) << seen();
+		EXPECT_TRUE(shell->wait_for("after-130")) << seen();
+	});
+}
+
+TEST_P(UiPtyTypedAhead, UnderTheKittyProtocolTheKeysSayTheirOrder) {
+	if (!lesh::ui::input_push_back_permitted())
+		GTEST_SKIP() << "TIOCSTI is refused here; the per-byte reads cannot re-encode";
+	shell->type("\x1b[?0u\x1b[?62;22c");  // kitty's answers
+	ASSERT_TRUE(run("true") && shell->wait_until_editing()) << seen();
+	ASSERT_TRUE(shell->type_while_held({"/bin/sleep 1000\r", "\x1b[122;5u", "echo then-$((3 * 3))\r"}));
+	ASSERT_TRUE(shell->wait_for("lesh: suspended  /bin/sleep 1000") && shell->wait_for("then-9")) << seen();
+	ASSERT_TRUE(run("kill %1; wait")) << seen();
+	ASSERT_TRUE(shell->type_while_held({"echo no-$((1 + 1))", "\x1b[99;5u", "bad", "\x1b[99;5u",
+	                                    "echo yes-$((1 + 1))\r"}));
+	EXPECT_TRUE(shell->wait_for("yes-2") && prompt()) << seen();
+	EXPECT_EQ(shell->count_of("no-2"), 0u) << seen();
+	// The Enter is known to be before it, so its command runs and is interrupted.
+	ASSERT_TRUE(shell->type_while_held({"/bin/sleep 1000\r", "\x1b[99;5u", "echo st-$?\r"}));
+	EXPECT_TRUE(shell->wait_for("st-130")) << seen();
+}
+
+TEST_P(UiPtyTypedAhead, ACommandFindsTheKeysAsTheUserHadThem) {
+	// A command, a bound function's, and one in a job that stopped and went on.
+	const std::string modes = "stty -a | tr ';\\n' '  ' | grep -oE 'susp = [^ ]*|quit = [^ ]*|.noflsh'"
+	                          " | tr -d ' \\n'; echo";
+	ASSERT_TRUE(run("f() { " + modes + "; }; bind -x '<C-t>' f")) << seen();
+	const auto kept = [&](std::size_t times) {
+		return shell->wait_for("susp=^Z", times) && shell->wait_for("quit=^\\", times)
+		       && shell->wait_for("-noflsh", times);
+	};
+	ASSERT_TRUE(run("f")) << seen();
+	EXPECT_TRUE(kept(1)) << seen();
+	ASSERT_TRUE(shell->wait_until_editing());
+	shell->type("\x14");
+	EXPECT_TRUE(kept(2) && prompt()) << seen();
+	ASSERT_TRUE(shell->type_while_held({"(f)\r", "\x1a"}));
+	ASSERT_TRUE(shell->wait_for("suspended") && prompt()) << seen();
+	ASSERT_TRUE(run("f")) << seen();
+	EXPECT_TRUE(kept(3)) << seen();
+	ASSERT_TRUE(run("fg")) << seen();
+	EXPECT_TRUE(kept(4)) << seen();
+	// And the parent shell, when this one is gone.
+	shell->type("exit\r");
+	ASSERT_TRUE(shell->reap().has_value()) << seen();
+	struct termios left {};
+	ASSERT_TRUE(shell->modes(left));
+	EXPECT_EQ(left.c_cc[VSUSP], 0x1a);
+	EXPECT_EQ(left.c_cc[VQUIT], 0x1c);
+	EXPECT_EQ(left.c_lflag & NOFLSH, 0u);
 }
 
 // `tail -f` ON THE REAL BINARY, IN BOTH MODES (#179).
@@ -6954,6 +7107,26 @@ TEST(UiPtyExecution, KeysAfterThePickersClosingKeyReachThePromptInBothModes) {
 		// Never painted onto the picker's query line either.
 		EXPECT_EQ(shell.count_of_uncoloured("beta-projecho"), 0u)
 			<< mode_name(execution) << ": saw: " << shell.seen();
+	}
+}
+
+// And a Ctrl-C ends the pick with what was typed for it (#483); a Ctrl-Z in it
+// is the picker's key, and stops nothing later.
+TEST(UiPtyExecution, KeysBehindAControlCInThePickerReachThePromptInBothModes) {
+	for (const char* execution : kExecutionModes) {
+		SCOPED_TRACE(mode_name(execution));
+		const scratch_home home{kRc};
+		make_three(home);
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive() && shell.wait_for(kPrompt));
+		(void)visit_three(shell, execution);
+		shell.type("zi\r");
+		ASSERT_TRUE(shell.wait_for_uncoloured("dirs  1/3")) << shell.seen();
+		ASSERT_TRUE(shell.type_while_held(
+			{"be", "\x1a", "\x03", "/bin/sh -c 'echo out-$((1 + 1))'; echo at-$PWD-\r"}));
+		EXPECT_TRUE(shell.wait_for("out-2") && shell.wait_for("at-" + home.path() + "/other-"))
+			<< shell.seen();
+		EXPECT_EQ(shell.count_of("suspended"), 0u) << shell.seen();
 	}
 }
 

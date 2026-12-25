@@ -172,6 +172,8 @@ public:
 	void set_restart(bool on);
 
 	[[nodiscard]] disposition disposition_of(int signo) const;
+	// Ignored by this shell for itself: a command starts with the default.
+	[[nodiscard]] bool ignored_for_itself(int signo) const noexcept;
 	// Whether any trap, EXIT included, has a command to run: the one thing that
 	// keeps a subshell alive past its last command (#306). An ignore does not,
 	// since SIG_IGN crosses exec.
@@ -873,6 +875,21 @@ void pass_missed_interrupt(const pid_t* children, size_t count) noexcept;
 [[nodiscard]] bool relay_interrupt(const siginfo_t* info) noexcept;
 // Ctrl-C read as a key (the kitty protocol), about to be raised by the shell.
 void note_interrupt_key() noexcept;
+
+// A CTRL-Z TYPED AHEAD (#483), behind the Enter that starts a command: the
+// editor takes VSUSP from the driver, so the shell has to deliver it. Asked for
+// by the host before the line runs, done by the first keyboard_relay after it -
+// the line's first job with the terminal - and forgotten when the line is over,
+// so it never reaches a later line's job. The job stops before it reads a key.
+//
+// `note_` is for one the host has read. `look_for_` is for one that may still
+// be on the terminal's queue: Darwin takes what was typed in raw mode again,
+// signals and all, when a cooked terminal is asked how much there is. Linux
+// never does, and the byte stays input there.
+void note_stop_key() noexcept;
+void look_for_stop_key() noexcept;
+// True when one was noted and no job took it.
+bool forget_stop_key() noexcept;
 // The plain recorder behind a disposition this file installed with a siginfo,
 // for the host's chain; null for any other.
 [[nodiscard]] void (*recorder_behind(const struct sigaction& current) noexcept)(int);

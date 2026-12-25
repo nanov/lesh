@@ -323,6 +323,8 @@ public:
 	// SIGWINCH is NOT among them - it is the counter, and a queue of resizes
 	// would be a queue of stale sizes.
 	std::size_t drain(tl::vector<int>& out) noexcept;
+	// Whether `signo` is waiting, and it no longer is. One load when it is not.
+	bool take(int signo) noexcept;
 
 private:
 	// The body `install` and `reassert` share: ask the kernel, then catch,
@@ -1330,7 +1332,16 @@ private:
 	[[nodiscard]] bool theme_follows_scheme() const noexcept;
 	void scheme_switched() noexcept;
 	void settle_keyboard_query();
-	void interrupt_from_keys(tl::vector<leshper::event>& events, std::size_t from) noexcept;
+	void interrupt_from_keys(tl::vector<leshper::event>& events, std::size_t from,
+	                         bool ahead = false) noexcept;
+	// Whether a SIGINT that has arrived still has something to interrupt.
+	[[nodiscard]] bool interrupt_owed() const;
+	// A SIGINT behind the keys in hand: the pick is over, and they are nobody's.
+	void interrupt_the_pick() noexcept;
+	// Drops the keys read for the command when a Ctrl-C has come since.
+	void drop_keys_if_interrupted();
+	// Takes the Ctrl-Z out of keys nobody can put back, for the job (#483).
+	void note_stop_among(tl::vector<leshper::event>& keys, std::size_t from);
 	void drain_signal_topic(turn_result& result);
 	void drain_watch_topic(std::size_t slot, int polled_fd, turn_result& result);
 	void fire_timers(leshper::input_instant now, turn_result& result);
@@ -1944,6 +1955,10 @@ private:
 	tl::small_string _push_bytes;
 	tl::small_string _push_one;
 	bool _keys_owed = false;
+	// HOW MANY BYTES WERE PUSHED AHEAD OF A CTRL-Z (#483) that was not. The line
+	// may have had no job to stop: then a later one of those keys' lines may, and
+	// the Ctrl-Z goes back to its place when they are read again. 0 is none.
+	std::size_t _stop_behind = 0;
 	// READ THE TERMINAL ONE BYTE AT A TIME (#264) instead of pushing back:
 	// `loop_options::per_byte_reads`, a kernel that refuses TIOCSTI at startup
 	// (`input_push_back_permitted`), or one that refused a push since.

@@ -1171,6 +1171,21 @@ for at most 50 ms after the query; no other line waits.
 _Avoid_: "CSI u mode" for the whole protocol; CSI u is the key encoding,
 and the mode is the pushed flags.
 
+**Type-ahead** _[lesh]_:
+Keys typed before the shell reads them. They mean what they would have meant to
+a shell that was waiting for them, however late it reads them. Keys behind an
+accepted line's Enter go to the command (#264). While the editor reads, VSUSP and
+VQUIT are off, so Ctrl-Z and Ctrl-\ are keys that lose no input (#483), and a
+Ctrl-Z behind an Enter stops the first job of that line, before it has read
+anything; the other keys stay for the next prompt. Ctrl-C keeps its signal and
+the driver's flush: what was typed before it is cancelled, and what is typed
+behind it is kept. That includes an Enter the shell had not read yet, whose
+command never runs, with `$?` 130. `NOFLSH` would keep those bytes but not where
+the Ctrl-C stood among them, and the shell could no longer tell `foo^Cbar` Enter
+from `foobar` Enter Ctrl-C. Under the keyboard protocol the order is in the
+keys, so there the command runs and is interrupted.
+_Avoid_: "input queue" for it; part of it is already read.
+
 **Capability probe** _[lesh]_:
 The one write of terminal queries at the first interactive prompt (#410):
 OSC 10/11, XTVERSION `CSI > 0 q`, DA2 `CSI > c`, DECRQM for 2027, 2031, 1004,

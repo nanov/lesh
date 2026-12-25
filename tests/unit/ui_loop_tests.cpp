@@ -2146,6 +2146,11 @@ TEST(UiLoopTerminal, RawModeIsEnteredAndRestoredWithoutEchoInBetween) {
 		// ISIG STAYS ON: Ctrl-C must reach us as SIGINT so #98's `cancel-line`
 		// runs off a signal event.
 		EXPECT_NE(during.c_lflag & ISIG, 0u);
+		EXPECT_EQ(during.c_lflag & NOFLSH, before.c_lflag & NOFLSH);
+		// And Ctrl-Z and Ctrl-\\ as keys (#483).
+		EXPECT_EQ(during.c_cc[VINTR], before.c_cc[VINTR]);
+		EXPECT_EQ(during.c_cc[VSUSP], static_cast<cc_t>(_POSIX_VDISABLE));
+		EXPECT_EQ(during.c_cc[VQUIT], static_cast<cc_t>(_POSIX_VDISABLE));
 	}
 
 	// The destructor restored: the failure this guards against is an early
@@ -2155,6 +2160,8 @@ TEST(UiLoopTerminal, RawModeIsEnteredAndRestoredWithoutEchoInBetween) {
 	EXPECT_NE(after.c_lflag & ICANON, 0u);
 	EXPECT_NE(after.c_lflag & ECHO, 0u);
 	EXPECT_EQ(after.c_lflag & ICANON, before.c_lflag & ICANON);
+	EXPECT_EQ(after.c_cc[VSUSP], before.c_cc[VSUSP]);
+	EXPECT_EQ(after.c_cc[VQUIT], before.c_cc[VQUIT]);
 }
 
 TEST(UiLoopTerminal, EnteringRawKeepsWhateverAChildLeftBehind) {
