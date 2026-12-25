@@ -30,6 +30,7 @@
 // reactors.
 
 #include "leshper/abi.h"
+#include "leshper/keymap.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -434,7 +435,8 @@ struct fallthrough {
 // True when the accept half should run.
 //
 // THREE QUESTIONS, and each is load-bearing. Something is proposed; the cursor
-// is at the END of the buffer, because that is where a suggestion is a
+// is at the END of the buffer - in vi's command mode on its last character, which
+// is as far as it goes there - because that is where a suggestion is a
 // continuation of what you typed and anywhere else `<Right>` means what
 // `<Right>` means; and the proposal is LONGER than the buffer, so a key never
 // disappears into an accept that had nothing left to accept.
@@ -459,7 +461,14 @@ bool suggestion_is_acceptable(lesh_editor* editor) {
 	size_t cursor = 0;
 	if (lesh_cursor_get(editor, &cursor) != LESH_OK)
 		return false;
-	return cursor == typed;
+	if (cursor == typed)
+		return true;
+	size_t next = 0;
+	char mode[32];
+	size_t mode_length = 0;
+	return lesh_position_move(editor, cursor, LESH_MOTION_NEXT_CLUSTER, &next) == LESH_OK
+	       && next == typed && lesh_mode_get(editor, mode, sizeof(mode), &mode_length) == LESH_OK
+	       && std::string_view{mode, mode_length} == lesh::leshper::keymap_registry::vi_command;
 }
 
 int32_t accept_suggestion_or(lesh_editor* editor, const lesh_invocation* invocation,

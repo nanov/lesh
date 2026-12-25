@@ -255,7 +255,7 @@ TEST(LeshperViMotion, WordMotionsAreClassAwareAndBlankSeparatedInTwoFamilies) {
 	press(big, U'W');
 	EXPECT_EQ(cursor_of(big), 11u);
 	press(big, U'W');
-	EXPECT_EQ(cursor_of(big), 16u);
+	EXPECT_EQ(cursor_of(big), 15u);  // on the last character, as far as it goes
 }
 
 TEST(LeshperViMotion, EndOfWordLandsOnTheLastCharacterAndBackwardLandsOnTheFirst) {
@@ -286,7 +286,7 @@ TEST(LeshperViMotion, CaretIsTheFirstNonBlankAndDollarIsTheLineEnd) {
 	press(s, U'^');
 	EXPECT_EQ(cursor_of(s), 3u);
 	press(s, U'$');
-	EXPECT_EQ(cursor_of(s), 11u);
+	EXPECT_EQ(cursor_of(s), 10u);
 	press(s, U'0');
 	EXPECT_EQ(cursor_of(s), 0u);
 }
@@ -304,7 +304,7 @@ TEST(LeshperViMotion, TheBufferIsTwoDimensionalSoJAndKAreReal) {
 	// The column clamps to a shorter line rather than running past its end.
 	state ragged = vi_state("longer line\nab", 8);
 	press(ragged, U'j');
-	EXPECT_EQ(cursor_of(ragged), 14u);
+	EXPECT_EQ(cursor_of(ragged), 13u);
 }
 
 TEST(LeshperViMotion, TheFindFamilyTakesItsTargetFromTheNextKey) {
@@ -1198,19 +1198,21 @@ TEST(LeshperViOperator, AnOperatorsMotionCannotAcceptASuggestion) {
 	ASSERT_FALSE(s.proposals.empty());
 	press(s, U'd');
 	press(s, U'$');
-	EXPECT_EQ(text_of(s), "git") << "d$ accepted the suggestion while deleting";
+	EXPECT_EQ(text_of(s), "gi") << "d$ accepted the suggestion while deleting";
 
 	// `cw` and `yw` for completeness - all three verbs push the same map, so a
 	// regression would take all three, but a reader should not have to know that.
 	history.show(s);
 	press(s, U'c');
 	press(s, U'w');
-	EXPECT_EQ(text_of(s), "git") << "cw accepted the suggestion";
+	EXPECT_EQ(text_of(s), "g") << "cw accepted the suggestion";
 	press(s, escape_key);
 
 	// THE POSITIVE CONTROL, and the reason this is one test rather than two: the
 	// same `w`, dispatched from command mode instead of from under an operator,
 	// takes a word of the suggestion. One key, two keymaps, two meanings.
+	s = vi_state("git", 3);
+	history.into(s);
 	s.keymaps.set_mode(keymap_registry::vi_command);
 	s.cursor = s.buffer.end_position();
 	history.show(s);
@@ -1229,7 +1231,25 @@ TEST(LeshperViMotion, WAndEAcceptAWordAtTheEndAndAreTheirOwnMotionsAnywhereElse)
 		history.show(s);
 		press(s, U'w');
 		EXPECT_EQ(text_of(s), "git status");
-		EXPECT_EQ(cursor_of(s), 10u);
+		EXPECT_EQ(cursor_of(s), 9u);
+	}
+	{
+		// From the last character too, where Escape leaves the cursor.
+		suggests history{{"git status --short"}};
+		state s = vi_state("git", 2);
+		history.into(s);
+		history.show(s);
+		press(s, U'w');
+		EXPECT_EQ(text_of(s), "git status");
+	}
+	{
+		// And from nowhere else.
+		suggests history{{"git status --short"}};
+		state s = vi_state("git", 1);
+		history.into(s);
+		history.show(s);
+		press(s, U'w');
+		EXPECT_EQ(text_of(s), "git");
 	}
 	{
 		suggests history{{"git status --short"}};

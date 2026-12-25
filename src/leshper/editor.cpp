@@ -255,9 +255,14 @@ void run_binding(state& current, std::string_view name, std::string_view candida
 		current.set_anchor(current.cursor);
 	}
 
+	const std::size_t so_far = out.size();
 	invoke_action(current, name, candidate, out);
-	// What it does to the line is not done yet: `settle_change` ends the record.
-	if (given_away) [[unlikely]]
+	// A function's changes are still to come, and `settle_change` ends the record
+	// behind them. An action that ran here, under another name, is done.
+	if (given_away && std::any_of(out.begin() + static_cast<std::ptrdiff_t>(so_far), out.end(),
+	                              [](const effect& one) {
+		                              return std::holds_alternative<run_shell_function>(one);
+	                              })) [[unlikely]]
 		return;
 
 	// Consume the pending operator unless the machine is still asking for input.
@@ -293,6 +298,21 @@ void run_binding(state& current, std::string_view name, std::string_view candida
 		record.abandon();
 }
 
+// vi's command mode has no place behind a line's last character: after every
+// command there the cursor steps back onto it, as zle does, unless a region is
+// open or the command wants more keys.
+void stay_on_a_character(state& current) {
+	const keymap_stack& keys = current.keymaps;
+	if (keys.mode() != keymap_registry::vi_command || current.selection_active()
+	    || !keys.pending_operator.empty())
+		return;
+	const std::string_view text = current.buffer.text();
+	const std::size_t at = current.cursor.byte_offset();
+	if (at == 0 || text[at - 1] == '\n' || (at < text.size() && text[at] != '\n'))
+		return;
+	current.cursor = position::from_byte_offset(grapheme::prev_boundary(text, at));
+}
+
 // How much of `keys` runs once nothing longer can come: the longest start of it
 // that is bound, `most` at most. 0 when none is.
 std::size_t longest_start(editing_context& context, const state& current,
@@ -318,6 +338,7 @@ bool run_longest_start(state& current, std::string_view keys, std::size_t most, 
 		out.push_back(type_again{tl::small_string{keys.substr(used)}});
 	context.actions().running_keys = keys.substr(0, used);
 	run_binding(current, what.action, keys.substr(0, used), out);
+	stay_on_a_character(current);
 	return true;
 }
 
@@ -375,6 +396,7 @@ void handle_key(state& current, const key_event& key,
 	if (what.what == resolution::kind::dispatch) {
 		context.actions().running_keys = candidate;
 		run_binding(current, what.action, candidate, out);
+		stay_on_a_character(current);
 	}
 }
 

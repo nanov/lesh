@@ -102,6 +102,8 @@ void abort_operator(lesh_editor* editor) {
 		return;
 	lesh_pending_operator_set(editor, nullptr);
 	lesh_keymap_pop(editor);
+	// The region dispatch opened for the motion that did not come.
+	lesh_selection_clear(editor);
 }
 
 std::size_t cursor_now(lesh_editor* editor) {
