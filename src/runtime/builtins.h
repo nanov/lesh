@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <ctime>
+#include <optional>
 #include "leshtl/function_ref.h"
 #include "leshtl/small_string.h"
 #include "leshtl/vector.h"
@@ -976,9 +977,8 @@ public:
 	// `zle -I`, and before a complaint: what is written next stands where the
 	// line is, and the line is painted again below it.
 	virtual void make_room();
-	// `vared`: TEXT edited on a line of its own under PROMPT. False when it was
-	// interrupted; `ended` when Ctrl-D left it. `not_editing` semantics are the
-	// caller's: `unavailable` says there is no terminal to do it on.
+	// `vared`: TEXT edited on a line of its own under PROMPT. `ended` is Ctrl-D,
+	// `unavailable` says there is no terminal to do it on.
 	enum class edited : std::uint8_t { accepted, interrupted, ended, unavailable };
 	virtual edited edit_value(tl::small_string& text, std::string_view prompt,
 	                          std::string_view right_prompt, std::string_view keymap,

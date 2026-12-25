@@ -814,10 +814,11 @@ void decode_bash_prompt(const shell_state& state, std::string_view text, bool ex
 void render_prompt(std::string_view text, const prompt_facts& facts, prompt_flags flags,
                    tl::string& out, prompt_attributes* carried) {
 	renderer r{text, facts, flags};
-	if (carried != nullptr)
+	const bool had = carried != nullptr && carried->any();
+	if (had)
 		r.attributes() = *carried;
 	r.run(out);
-	if (carried != nullptr)
+	if (carried != nullptr && (had || r.attributes().any()))
 		*carried = r.attributes();
 }
 

@@ -275,6 +275,19 @@ event_loop::function_answer event_loop::close_line_console(const line_mark& befo
 	function_answer left;
 	left.written = _editor_console.end(_function_text, left.cursor);
 	_editor_console.take_actions(left.then);
+	// vi's command mode has no place behind the last character, and a function
+	// may leave the cursor there.
+	if (_state.keymaps.mode() == keymap_registry::vi_command && !_state.selection_active()) {
+		const std::string_view text = left.written ? std::string_view{_function_text}
+		                                           : std::string_view{_state.buffer.text()};
+		const std::size_t at = left.written ? left.cursor : _state.cursor.byte_offset();
+		if (at > 0 && text[at - 1] != '\n' && (at == text.size() || text[at] == '\n')) {
+			if (!left.written)
+				_function_text.assign(text);
+			left.cursor = grapheme::prev_boundary(_function_text, at);
+			left.written = true;
+		}
+	}
 	std::uint32_t kinds = 0;
 	if (!(_state.gen == before.gen))
 		kinds |= LESH_EVENT_BUFFER_CHANGED;

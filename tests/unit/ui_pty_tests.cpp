@@ -9087,6 +9087,30 @@ TEST(UiPtyExecution, ASequenceThatGoesNowhereRunsItsLongestStartInBothModes) {
 	}
 }
 
+// vi's command mode has no place behind the last character, and the region a
+// function opens is still there for the next key.
+TEST(UiPtyExecution, AWidgetInViCommandModeLeavesCursorAndRegionAsInZshInBothModes) {
+	const std::string rc = std::string{kRc} + kLogTo +
+	                       "bindkey -v\n"
+	                       "ask() { lg \"at $CURSOR $MARK $REGION_ACTIVE $KEYMAP\"; }; zle -N ask; bindkey -M vicmd Q ask; bindkey -M visual Q ask\n"
+	                       "far() { CURSOR=$#BUFFER; }; zle -N far; bindkey -M vicmd Z far\n"
+	                       "sel() { zle visual-mode; }; zle -N sel; bindkey -M vicmd S sel\n";
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{rc};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("aa bb cc");
+		ASSERT_TRUE(shell.wait_for_uncoloured("aa bb cc")) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("\x1b");
+		::usleep(600'000);
+		shell.type("0QZQSQbQ");
+		EXPECT_TRUE(in_order(log_until(shell, home, "at 6 "), {"at 0 0 0 vicmd\n", "at 7 0 0 vicmd\n",
+		                                                       "at 7 7 1 vicmd\n", "at 6 7 1 vicmd\n"}))
+			<< mode_name(execution);
+	}
+}
+
 TEST(UiPtyExecution, VaredEditsAVariableInBothModes) {
 	const std::string rc = std::string{kRc} + "v='one two'; a=('p q' r); typeset -A h; h=(k1 v1)\n";
 	for (const char* execution : kExecutionModes) {

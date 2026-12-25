@@ -2601,7 +2601,8 @@ void shell_state::warn_created(std::string_view name, creation as) const {
 	if (!zsh_option_on(warns) || _creates == creation::quiet || !like_zsh())
 		return;
 	// The shell's own.
-	if (name == "!" || name == "OPTARG" || name == "MATCH" || name == "MBEGIN" || name == "MEND")
+	if (name == "!" || name == "OPTARG" || name == "MATCH" || name == "MBEGIN" || name == "MEND" ||
+	    name == "TRY_BLOCK_ERROR" || name == "TRY_BLOCK_INTERRUPT")
 		return;
 	for (const shadowed& s : _shadowed)
 		if (!s.layer && name_of(s) == name)
@@ -3900,7 +3901,9 @@ void shell_state::names_starting(std::string_view prefix, tl::string& names) con
 }
 
 bool shell_state::expand_prompt(std::string_view text, bool full, lesh::tl::string& out) const {
-	prompt_attributes on = shown_attributes();
+	prompt_attributes on;
+	if (_zsh_tables != nullptr && _zsh_tables->shown.any())
+		on = _zsh_tables->shown;
 	runtime::expand_prompt(*this, text, full ? prompt_expansion::full : prompt_expansion::escapes,
 	                       out, &on);
 	// The expander reads through a const door; this is no variable of the script's.
@@ -3916,7 +3919,7 @@ void shell_state::leave_attributes(const prompt_attributes& now) {
 	// The one builtin of a `$( )` that runs in the shell stands for a subshell.
 	if (captured_output() != nullptr && layer_depth() == 0)
 		return;
-	if (_zsh_tables != nullptr ? !(_zsh_tables->shown == now) : !(now == prompt_attributes{}))
+	if (now.any() || (_zsh_tables != nullptr && _zsh_tables->shown.any()))
 		writable_zsh_tables().shown = now;
 }
 
