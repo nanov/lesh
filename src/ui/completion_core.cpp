@@ -13,6 +13,7 @@
 #include "ui/completion.h"
 #include "ui/foreign_files.h"
 #include "ui/git_refs.h"
+#include "ui/project_completion.h"
 #include "ui/spec_completion.h"
 #include "leshper/abi.h"
 #include "runtime/builtins.h"
@@ -652,6 +653,7 @@ void register_core_providers(provider_registry& into) {
 		into.set_core(name, &kCommandNames);
 	for (const std::string_view name : {"ssh", "scp", "sftp", "rsync", "mosh"})
 		into.set_core(name, &kHosts);
+	register_project_providers(into);
 }
 
 } // namespace lesh::ui

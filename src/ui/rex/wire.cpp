@@ -160,33 +160,37 @@ std::string_view trim(std::string_view s) noexcept {
 
 } // namespace
 
+bool json_next_member(std::string_view object, std::size_t& at, std::string_view& key,
+                      std::string_view& value) noexcept {
+	std::size_t i = skip_ws(object, at);
+	if (i >= object.size() || object[i] != (at == 0 ? '{' : ','))
+		return false;
+	i = skip_ws(object, i + 1);
+	if (i >= object.size() || object[i] != '"')
+		return false;
+	const std::size_t key_end = skip_string(object, i);
+	if (key_end == std::string_view::npos)
+		return false;
+	key = object.substr(i + 1, key_end - i - 2);
+	i = skip_ws(object, key_end);
+	if (i >= object.size() || object[i] != ':')
+		return false;
+	i = skip_ws(object, i + 1);
+	const std::size_t end = skip_value(object, i);
+	if (end == std::string_view::npos)
+		return false;
+	value = object.substr(i, end - i);
+	at = end;
+	return true;
+}
+
 std::string_view json_member(std::string_view object, std::string_view key) noexcept {
-	object = trim(object);
-	if (object.size() < 2 || object.front() != '{')
-		return {};
-	std::size_t i = 1;
-	for (;;) {
-		i = skip_ws(object, i);
-		if (i >= object.size() || object[i] != '"')
-			return {};
-		const std::size_t key_end = skip_string(object, i);
-		if (key_end == std::string_view::npos)
-			return {};
-		const std::string_view name = object.substr(i + 1, key_end - i - 2);
-		i = skip_ws(object, key_end);
-		if (i >= object.size() || object[i] != ':')
-			return {};
-		const std::size_t value_at = skip_ws(object, i + 1);
-		const std::size_t value_end = skip_value(object, value_at);
-		if (value_end == std::string_view::npos)
-			return {};
+	std::string_view name;
+	std::string_view value;
+	for (std::size_t at = 0; json_next_member(object, at, name, value);)
 		if (name == key)
-			return object.substr(value_at, value_end - value_at);
-		i = skip_ws(object, value_end);
-		if (i >= object.size() || object[i] != ',')
-			return {};
-		++i;
-	}
+			return value;
+	return {};
 }
 
 std::string_view json_element(std::string_view array, std::size_t index) noexcept {
