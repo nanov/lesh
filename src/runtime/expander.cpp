@@ -7334,7 +7334,7 @@ expander::refused_step expander::expand_refused_body(std::string_view text, size
                                                      tl::arena_array<std::string_view>& out,
                                                      expansion_status& status) noexcept {
 	// `${(o)^a}`, and in quotes `"${(@)^a}"`, is a field each too.
-	if (ctx.fields && pbody[0] == '(' && expand_flagged_rc(text, end, pbody, ctx, out, status)) {
+	if (ctx.fields && pbody.starts_with('(') && expand_flagged_rc(text, end, pbody, ctx, out, status)) {
 		if (ctx.double_quoted) {
 			_saw_empty_at = true;
 			_saw_other_content = false;  // each field is finished
