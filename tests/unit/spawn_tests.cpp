@@ -415,8 +415,8 @@ TEST_F(ExecutorSpawnEquivalence, ACommandThatIsNotFoundRunsTheHandler) {
 	const std::string body = "() { echo \"h $* $A\"; /bin/echo ext; return 5; }\n"
 	                         "A=1 nosuch a; echo $?; nosuch b | cat; x=$(nosuch c); echo \"$? $x\"\n"
 	                         "nosuch d & wait $!; echo $?; (nosuch e; echo $?) >f; cat f; nosuch g\n";
-	const std::string expected = "h a 1\next\n5\nh b \next\n5 h c \next\nh d \next\n5\n"
-	                             "h e \next\n5\nh g \next\n";
+	const std::string expected = "h nosuch a 1\next\n5\nh nosuch b \next\n5 h nosuch c \next\nh nosuch d \next\n5\n"
+	                             "h nosuch e \next\n5\nh nosuch g \next\n";
 	const outcome zsh = run("command_not_found_handler" + body);
 	EXPECT_EQ(zsh.out, expected);
 	EXPECT_EQ(zsh.status, 5);
