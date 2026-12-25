@@ -814,7 +814,8 @@ public:
 	keyboard_relay& operator=(const keyboard_relay&) = delete;
 	// Before the job's first fork: what arrives from here on is held. `tty` is
 	// the shell's terminal. SIGTSTP, which the shell ignores, is caught for as
-	// long as the relay lives, and no child inherits that: fork_for_keys,
+	// long as the relay lives, or the line it is in (open_line_for_keys), and no
+	// child inherits that: fork_for_keys,
 	// reset_job_control_signals and relay_ends_in_child put it back in a forked
 	// one, stop_ignored_for_spawn around a posix_spawn.
 	void begin(const signal_state& signals, int tty) noexcept;
@@ -862,7 +863,7 @@ private:
 // In a forked child that goes on as a shell: the parent's relay is not its own,
 // and SIGTSTP is ignored again. False where the child has defaulted it for the
 // command it becomes.
-void relay_ends_in_child(bool ignore_stops = true) noexcept;
+void relay_ends_in_child(bool goes_on = true) noexcept;
 
 // The same for a command in the SHELL'S OWN GROUP, a `$( )`'s: it shares the
 // terminal's signals from its first instant, so only one that arrived before it
@@ -890,6 +891,19 @@ void note_stop_key() noexcept;
 void look_for_stop_key() noexcept;
 // True when one was noted and no job took it.
 bool forget_stop_key() noexcept;
+
+// A KEY BETWEEN THE ENTER AND THE JOB (#483). A line typed at the prompt has a
+// cooked terminal before its first job is begun, and between two jobs, and a
+// Ctrl-Z or Ctrl-\\ there goes to the shell alone: it is held, and the next
+// keyboard_relay sends it to its job. (A Ctrl-C needs none of this: the shell
+// always catches it.) `open_` comes before the terminal is cooked; `close_`
+// when the line's last command is done, so that no hook's job gets the key;
+// `end_` once the terminal is raw again. SIGTSTP is caught once for the line and
+// not once for each of its jobs: two calls a line. SIGQUIT is caught for good
+// by the session's first line.
+void open_line_for_keys() noexcept;
+void close_line_for_keys() noexcept;
+void end_line_for_keys() noexcept;
 // The plain recorder behind a disposition this file installed with a siginfo,
 // for the host's chain; null for any other.
 [[nodiscard]] void (*recorder_behind(const struct sigaction& current) noexcept)(int);

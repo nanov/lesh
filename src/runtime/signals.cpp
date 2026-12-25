@@ -62,6 +62,15 @@ volatile sig_atomic_t g_relay_holds = 0;
 bool g_stop_noted = false;
 bool g_stop_sought = false;
 volatile sig_atomic_t g_stop_asking = 0;
+// The same for a Ctrl-\\. And whether a line typed at the prompt is running, so
+// that a key no job has yet is the next one's; whether SIGTSTP is caught for
+// that line; and whether SIGTSTP is the shell's to change (no trap, no ignore).
+volatile sig_atomic_t g_key_quit = 0;
+volatile sig_atomic_t g_line_open = 0;
+bool g_line_stops = false;
+bool g_stop_is_ours = true;
+// SIGQUIT is ignored for the shell alone, and not caught yet.
+bool g_quit_is_ours = false;
 // Which signals the shell ignores for itself alone, as g_caught has them: what
 // a child that stops before it has reset them must not keep (stop_before_start).
 uint64_t g_shells_ignores = 0;
@@ -195,6 +204,11 @@ void forget_pending_signals() noexcept {
 	g_relay_above = 0;
 	g_key_interrupt = 0;
 	g_key_stop = 0;
+	g_key_quit = 0;
+	g_line_open = 0;
+	g_line_stops = false;
+	g_stop_is_ours = true;
+	g_quit_is_ours = false;
 	g_relay_holds = 0;
 	g_relay_to = 0;
 	g_relay_stops = 0;
@@ -376,16 +390,33 @@ extern "C" void relay_or_die(int signo, siginfo_t* info, void*) {
 	errno = saved;
 }
 
-// Caught only while a keyboard_relay lives; the shell itself never stops.
-extern "C" void relay_stop(int signo, siginfo_t* info, void*) {
+// A Ctrl-Z or Ctrl-\\ that came to the shell: the job's, or the next one's of
+// the line. With neither it is ignored, and so it is in a fork that is no
+// foreground job: `cmd &` before its own group.
+void relay_key(int signo, const siginfo_t* info, volatile sig_atomic_t& held) noexcept {
+	if (g_relay_holds == 0 && (g_line_open == 0 || ::getpid() != g_handlers_of))
+		return;
 	const int saved = errno;
-	if (!default_in_fork(signo) && (g_stop_asking != 0 || from_the_keyboard(info))) {
+	if (!default_in_fork(signo) &&
+	    ((signo == SIGTSTP && g_stop_asking != 0) || from_the_keyboard(info))) {
 		if (g_relay_to != 0)
 			(void)::kill(static_cast<pid_t>(g_relay_to), signo);
 		else
-			g_key_stop = 1;
+			held = 1;
 	}
 	errno = saved;
+}
+
+// Caught while a keyboard_relay lives or a line runs; the shell itself never
+// stops.
+extern "C" void relay_stop(int signo, siginfo_t* info, void*) {
+	relay_key(signo, info, g_key_stop);
+}
+
+// In place of an interactive shell's own ignore, from the first line typed at a
+// prompt: every child has SIGQUIT at its default, so none has to be told.
+extern "C" void relay_quit(int signo, siginfo_t* info, void*) {
+	relay_key(signo, info, g_key_quit);
 }
 
 // SIGPIPE's DEFAULT ACTION, kept answerable (#233): see g_pipe_owned. Outside a
@@ -775,6 +806,13 @@ void signal_state::install(int signo) {
 		// tree_walking_executor::run_pending_traps.
 		effective = signo == SIGINT || signo == SIGHUP ? disposition::handler
 		                                               : disposition::ignore;
+	if (signo == SIGQUIT)
+		g_quit_is_ours = effective == disposition::ignore &&
+		                 _entries[signo].how == disposition::default_action;
+	if (signo == SIGTSTP) {
+		g_stop_is_ours = effective == disposition::default_action;
+		g_relay_stops = 0;  // the handler, if it stood, is gone
+	}
 	const bool hangup = signo == SIGHUP && effective == disposition::handler &&
 	                    _entries[signo].how == disposition::default_action;
 
@@ -1309,6 +1347,62 @@ bool forget_stop_key() noexcept {
 	return std::exchange(g_stop_noted, false);
 }
 
+namespace {
+
+// `was` may be null. False when the kernel refused.
+bool catch_stops(struct sigaction* was) noexcept {
+	struct sigaction stop {};
+	stop.sa_sigaction = relay_stop;
+	sigemptyset(&stop.sa_mask);
+	stop.sa_flags = SA_SIGINFO | SA_RESTART;
+	g_relay_stops = 1;
+	if (::sigaction(SIGTSTP, &stop, was) == 0)
+		return true;
+	g_relay_stops = 0;
+	return false;
+}
+
+void ignore_stops() noexcept {
+	g_relay_stops = 0;
+	struct sigaction ignore {};
+	ignore.sa_handler = SIG_IGN;
+	sigemptyset(&ignore.sa_mask);
+	(void)::sigaction(SIGTSTP, &ignore, nullptr);
+}
+
+} // namespace
+
+void open_line_for_keys() noexcept {
+	g_handlers_of = ::getpid();
+#if defined(__APPLE__)
+	(void)find_sysctl();
+#endif
+	g_key_stop = 0;
+	g_key_quit = 0;
+	g_line_open = 1;
+	if (g_stop_is_ours && g_relay_stops == 0)
+		g_line_stops = catch_stops(nullptr);
+	if (std::exchange(g_quit_is_ours, false)) [[unlikely]] {
+		struct sigaction quit {};
+		quit.sa_sigaction = relay_quit;
+		sigemptyset(&quit.sa_mask);
+		quit.sa_flags = SA_SIGINFO | SA_RESTART;
+		(void)::sigaction(SIGQUIT, &quit, nullptr);
+	}
+}
+
+void close_line_for_keys() noexcept {
+	g_line_open = 0;
+	g_key_stop = 0;
+	g_key_quit = 0;
+}
+
+void end_line_for_keys() noexcept {
+	close_line_for_keys();
+	if (std::exchange(g_line_stops, false) && g_relay_stops != 0)
+		ignore_stops();
+}
+
 void (*recorder_behind(const struct sigaction& current) noexcept)(int) {
 	return (current.sa_flags & SA_SIGINFO) != 0 && current.sa_sigaction == record_interrupt
 	           ? record_signal
@@ -1320,7 +1414,10 @@ void keyboard_relay::begin(const signal_state& signals, int tty) noexcept {
 		return;
 	_on = true;
 	g_handlers_of = ::getpid();
-	g_key_stop = 0;
+	if (g_line_open == 0) {
+		g_key_stop = 0;
+		g_key_quit = 0;
+	}
 #if defined(__APPLE__)
 	// The editor's SIGINT handler asks for the sender too, and it installs no
 	// handler here.
@@ -1344,22 +1441,20 @@ void keyboard_relay::begin(const signal_state& signals, int tty) noexcept {
 	if (g_key_interrupt != 0)
 		g_pending[SIGINT] = 0;
 	// A user's trap or ignore of SIGTSTP is not the shell's ignore.
-	if (signals.disposition_of(SIGTSTP) == disposition::default_action) {
-		struct sigaction stop {};
-		stop.sa_sigaction = relay_stop;
-		sigemptyset(&stop.sa_mask);
-		stop.sa_flags = SA_SIGINFO | SA_RESTART;
-		g_relay_stops = 1;
-		_stops = ::sigaction(SIGTSTP, &stop, &_stop_was) == 0;
-	}
+	// Caught already for a line typed at the prompt.
+	if (g_relay_stops == 0 && signals.disposition_of(SIGTSTP) == disposition::default_action)
+		_stops = catch_stops(&_stop_was);
 	g_shells_ignores = 0;
 	for (const int signo : {SIGQUIT, SIGTERM})
 		if (signals.ignored_for_itself(signo))
 			g_shells_ignores |= caught_bit(signo);
+	// The line is over: a hook's job is not what it was typed behind.
+	if (g_line_open == 0)
+		return;
 	if (g_stop_noted)
 		g_key_stop = 1;
 #if defined(__APPLE__)
-	else if (g_stop_sought && _stops) {
+	else if (g_stop_sought && g_relay_stops != 0) {
 		int queued = 0;
 		g_stop_asking = 1;
 		(void)::ioctl(tty, FIONREAD, &queued);
@@ -1383,6 +1478,10 @@ void keyboard_relay::to(pid_t group) noexcept {
 		g_key_stop = 0;
 		(void)::kill(-group, SIGTSTP);
 	}
+	if (g_key_quit != 0) {
+		g_key_quit = 0;
+		(void)::kill(-group, SIGQUIT);
+	}
 }
 
 void keyboard_relay::end() noexcept {
@@ -1391,9 +1490,10 @@ void keyboard_relay::end() noexcept {
 	_on = false;
 	g_relay_to = 0;
 	g_relay_holds = 0;
-	if (_stops)
+	if (std::exchange(_stops, false) && g_relay_stops != 0) {
+		g_relay_stops = 0;
 		(void)::sigaction(SIGTSTP, &_stop_was, nullptr);
-	g_relay_stops = 0;
+	}
 	if (_dies) {
 		_dies = false;
 		// Held across the change, as in fork_for_keys.
@@ -1524,7 +1624,9 @@ pid_t fork_for_keys() noexcept {
 		// nothing sent to that group finds the later ones.
 		if (g_key_interrupt != 0)
 			(void)::raise(SIGINT);
-		if (g_relay_stops != 0) {
+		if (g_relay_stops != 0 && g_relay_holds == 0) {
+			ignore_stops();  // caught for the line: this child is no job of it
+		} else if (g_relay_stops != 0) {
 			(void)::sigaction(SIGTSTP, &dfl, nullptr);
 			if (g_key_stop != 0)
 				stop_before_start();
@@ -1561,22 +1663,16 @@ stop_ignored_for_spawn::~stop_ignored_for_spawn() {
 		(void)::sigaction(SIGTSTP, &_was, nullptr);
 }
 
-void relay_ends_in_child(bool ignore_stops) noexcept {
+void relay_ends_in_child(bool goes_on) noexcept {
 	g_relay_to = 0;
 	g_relay_holds = 0;
 	g_key_interrupt = 0;
-	g_key_stop = 0;
-	g_relay_above = ignore_stops ? ::getppid() : 0;
+	g_line_stops = false;
+	close_line_for_keys();
+	g_relay_above = goes_on ? ::getppid() : 0;
 	(void)forget_stop_key();
-	if (g_relay_stops == 0)
-		return;
-	g_relay_stops = 0;
-	if (!ignore_stops)
-		return;
-	struct sigaction ignore {};
-	ignore.sa_handler = SIG_IGN;
-	sigemptyset(&ignore.sa_mask);
-	(void)::sigaction(SIGTSTP, &ignore, nullptr);
+	if (std::exchange(g_relay_stops, 0) != 0 && goes_on)
+		ignore_stops();
 }
 
 void pass_missed_interrupt(const pid_t* children, size_t count) noexcept {

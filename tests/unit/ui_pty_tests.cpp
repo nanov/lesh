@@ -38,6 +38,7 @@
 #if defined(__APPLE__)
 #include <libproc.h>
 #include <util.h>
+#include <sys/proc.h>
 #else
 #include <pty.h>
 #include <utmp.h> // login_tty: glibc declares it here, macOS in <util.h>
@@ -137,6 +138,21 @@ struct awake_clock {
 #endif
 	std::erase_if(all, [&](pid_t pid) { return pid <= 0 || ::getsid(pid) != leader; });
 	return all;
+}
+
+// Whether the kernel holds `pid` stopped.
+[[nodiscard]] bool is_stopped(pid_t pid) {
+#if defined(__APPLE__)
+	struct proc_bsdinfo info {};
+	return ::proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, sizeof info) == sizeof info &&
+	       info.pbi_status == SSTOP;
+#else
+	std::ifstream in{"/proc/" + std::to_string(pid) + "/stat"};
+	std::string line;
+	std::getline(in, line);
+	const std::size_t name_ends = line.rfind(')');
+	return name_ends != std::string::npos && line.compare(name_ends, 3, ") T") == 0;
+#endif
 }
 
 // WHEN THE TEST THAT IS RUNNING IS OVER, WHATEVER IT WAITS FOR (#443). Every
@@ -423,6 +439,13 @@ public:
 	[[nodiscard]] bool wait_until_editing() {
 		struct termios now {};
 		return read_until([&] { return modes(now) && (now.c_lflag & ICANON) == 0; },
+		                  std::chrono::seconds{10});
+	}
+
+	// A process of the session has stopped: `kill -STOP $$` was run, and not only
+	// what stands before it.
+	[[nodiscard]] bool wait_until_one_stopped() {
+		return read_until([&] { return std::ranges::any_of(session_members(_session), is_stopped); },
 		                  std::chrono::seconds{10});
 	}
 
@@ -3491,7 +3514,7 @@ TEST_P(UiPtyJobs, AStoppedCommandIsAJobThatFgAndBgContinue) {
 TEST_P(UiPtyJobs, AStoppedMiddleStageReturnsThePrompt) {
 	// ADR-0011's hang: the stage that stopped stood behind one that never would.
 	shell->type("/bin/sleep 1000 | /bin/sh -c 'echo up-$((1 + 1)) >&2; kill -STOP $$; echo woke-$((1 + 1))' | cat\r");
-	ASSERT_TRUE(shell->wait_until_up()) << seen();
+	ASSERT_TRUE(shell->wait_until_up() && shell->wait_until_one_stopped()) << seen();
 	shell->type("\x1a");
 	ASSERT_TRUE(shell->wait_for("suspended") && run("echo st-$?")) << seen();
 	EXPECT_TRUE(shell->wait_for("st-146")) << seen();
@@ -3643,6 +3666,97 @@ TEST_P(UiPtyJobs, TheBashAndShPresetsSayItTheirWay) {
 
 // `cat` and `tail -f` are builtins, and jobs all the same. No PATH, so that no
 // external can answer. Each writes before Ctrl-Z, so that it is known to run.
+// THE TERMINAL IS COOKED AND NO JOB HAS IT: between the Enter and the job, or
+// between the last job and the prompt. The shell is held there by a loop that
+// ends with a file, so a key typed meanwhile cannot come at another time.
+class UiPtyKeyBetween : public UiPtyJobs {
+protected:
+	std::size_t held = 0;
+
+	[[nodiscard]] std::string gate() const { return home.path() + "/go" + std::to_string(held); }
+	// Types `before` + the hold + `after`, and `key` while the shell is held.
+	[[nodiscard]] bool key_while_held(const std::string& before, const std::string& after, char key) {
+		++held;
+		const std::string shown = std::string{"^"} + static_cast<char>(key + 0x40);
+		const std::size_t up = shell->count_of("up-2") + 1;
+		const std::size_t echoed = shell->count_of(shown) + 1;
+		shell->type(before + "echo up-$((1 + 1)); while [[ ! -e " + gate() + " ]]; do :; done" + after + "\r");
+		if (!shell->wait_until_up(up))
+			return false;
+		shell->type(std::string(1, key));
+		// The driver shows it once it has sent the signal.
+		if (!shell->wait_for(shown, echoed))
+			return false;
+		std::ofstream{gate()} << "go";
+		return true;
+	}
+};
+
+INSTANTIATE_TEST_SUITE_P(Execution, UiPtyKeyBetween, ::testing::Values(nullptr, "inline"),
+                         [](const auto& mode) { return mode.param == nullptr ? "Fiber" : "Inline"; });
+
+TEST_P(UiPtyKeyBetween, BeforeTheFirstJobIsTheJobs) {
+	ASSERT_TRUE(key_while_held("", "; /bin/sleep 1000", '\x1a')) << seen();
+	ASSERT_TRUE(shell->wait_for("lesh: suspended  /bin/sleep 1000") && prompt()) << seen();
+	ASSERT_TRUE(run("kill -9 %1; wait %1")) << seen();
+	ASSERT_TRUE(key_while_held("", "; /bin/sleep 1001 | cat", '\x1a')) << seen();
+	ASSERT_TRUE(shell->wait_for("lesh: suspended  /bin/sleep 1001") && prompt()) << seen();
+	ASSERT_TRUE(run("kill -9 %1; wait %1")) << seen();
+	ASSERT_TRUE(key_while_held("", "; /bin/sleep 1000; echo st-$?", '\x1c')) << seen();
+	EXPECT_TRUE(shell->wait_for("st-131") && prompt()) << seen();
+	// The line's own: it is dropped, and no job of the next one hears of it.
+	ASSERT_TRUE(key_while_held("", "; /bin/sh -c 'echo no-$((1 + 1))'", '\x03')) << seen();
+	ASSERT_TRUE(run("/bin/sh -c \"echo yes-$((1 + 1))-$?\"")) << seen();
+	EXPECT_TRUE(shell->wait_for("yes-2-130")) << seen();
+	EXPECT_EQ(shell->count_of("no-2"), 0u) << seen();
+}
+
+TEST_P(UiPtyKeyBetween, BetweenTwoJobsIsTheSecondOnes) {
+	ASSERT_TRUE(key_while_held("/bin/sleep 0; ", "; /bin/sleep 1000", '\x1a')) << seen();
+	ASSERT_TRUE(shell->wait_for("lesh: suspended  /bin/sleep 1000") && prompt()) << seen();
+	ASSERT_TRUE(key_while_held("/bin/sleep 0; ", "; /bin/sleep 1000; echo st-$?", '\x1c')) << seen();
+	EXPECT_TRUE(shell->wait_for("st-131") && prompt()) << seen();
+}
+
+TEST_P(UiPtyKeyBetween, WithNoJobLeftIsForgotten) {
+	// Not by a hook's job either.
+	ASSERT_TRUE(run("precmd() { /bin/sh -c 'echo hook-$((1 + 1))'; }")) << seen();
+	for (const char key : {'\x1a', '\x1c', '\x03'}) {
+		SCOPED_TRACE(static_cast<int>(key));
+		const std::size_t later = shell->count_of("later-9") + 1;
+		const std::size_t hooks = shell->count_of("hook-2") + 1;
+		ASSERT_TRUE(key_while_held("/bin/sleep 0; ", "", key)) << seen();
+		EXPECT_TRUE(shell->wait_for("hook-2", hooks)) << seen();
+		ASSERT_TRUE(run("/bin/sh -c 'echo later-$((3 * 3))'")) << seen();
+		EXPECT_TRUE(shell->wait_for("later-9", later)) << seen();
+	}
+	EXPECT_EQ(shell->count_of("suspended"), 0u) << seen();
+	EXPECT_EQ(shell->count_of("quit"), 0u) << seen();
+}
+
+TEST_P(UiPtyKeyBetween, OnlyTheForegroundJobTakesIt) {
+	// Neither a `$( )`, spawned or forked, nor a job in the background.
+	ASSERT_TRUE(key_while_held("", "; echo a-$(/bin/echo $((1 + 1)))-$(/bin/echo $((2 + 1)); :)-; "
+	                               "/bin/sh -c 'echo bg-$((3 * 3))' & wait; /bin/sleep 1000", '\x1a')) << seen();
+	ASSERT_TRUE(shell->wait_for("lesh: suspended  /bin/sleep 1000") && prompt()) << seen();
+	EXPECT_EQ(shell->count_of("a-2-3-"), 1u) << seen();
+	EXPECT_EQ(shell->count_of("bg-9"), 1u) << seen();
+	// And a `$( )`'s command cannot be stopped, as anywhere at a prompt.
+	ASSERT_TRUE(run("echo k-$(/bin/sh -c 'kill -TSTP $$; echo $((3 + 3))')-"
+	                "$(/bin/sh -c 'kill -TSTP $$; echo $((3 + 4))'; :)-")) << seen();
+	EXPECT_EQ(shell->count_of("k-6-7-"), 1u) << seen();
+}
+
+TEST_P(UiPtyKeyBetween, ATrapOnTheLineStands) {
+	ASSERT_TRUE(run("trap '' TSTP; (trap '' TSTP; /bin/sh -c 'kill -TSTP $$; echo ign-$((1 + 1))'; :)")) << seen();
+	EXPECT_EQ(shell->count_of("ign-2"), 1u) << seen();
+	ASSERT_TRUE(key_while_held("", "; /bin/sh -c 'echo ran-$((1 + 1))'", '\x1a')) << seen();
+	EXPECT_TRUE(shell->wait_for("ran-2") && prompt()) << seen();
+	ASSERT_TRUE(run("trap - TSTP")) << seen();
+	ASSERT_TRUE(key_while_held("", "; /bin/sleep 1000", '\x1a')) << seen();
+	EXPECT_TRUE(shell->wait_for("lesh: suspended  /bin/sleep 1000") && prompt()) << seen();
+}
+
 TEST_P(UiPtyJobs, ABuiltinThatWaitsStops) {
 	const std::string log = home.path() + "/log";
 	ASSERT_TRUE(run("echo up-$((1 + 1)) > " + log)) << seen();
