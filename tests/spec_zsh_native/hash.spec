@@ -35,4 +35,4 @@ print : > a; mkdir d; zcompile; print $?; zcompile -t; print $?; zcompile nosuch
 print : > a; f() { :; }; zcompile -c o nosuchf; print $?; zcompile -a o f; print $?; zcompile -cU o f; print $?; autoload nosuchfile; zcompile -c o nosuchfile; print $?; zcompile -a o nosuchfile; print $?; zcompile -cm o 'zz*'; print $?; zcompile /nosuch/x a; print $?
 
 --- zrecompile
-[[ -n $ZSH_VERSION ]] || fpath=(); autoload -Uz zrecompile; print : > a; print : > b; zrecompile; print $?; zrecompile -t; print $?; zrecompile -pq a; print $?; zrecompile -q -p b -- -R a --; print $?; zrecompile -pq nosuch -- a 2>/dev/null; print $?; zrecompile -x; print $?
+[[ -z $LESH_VERSION ]] || fpath=(); autoload -Uz zrecompile; print : > a; print : > b; zrecompile; print $?; zrecompile -t; print $?; zrecompile -pq a; print $?; zrecompile -q -p b -- -R a --; print $?; zrecompile -pq nosuch -- a 2>/dev/null; print $?; zrecompile -x; print $?

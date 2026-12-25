@@ -5658,6 +5658,15 @@ constexpr std::string_view kZshFunctionFolders[] = {
 	"/usr/share/zsh/5.9/functions/", "/usr/share/zsh/functions/",
 	"/opt/homebrew/share/zsh/functions/", "/usr/local/share/zsh/functions/"};
 
+// `.../share/zsh/5.9/functions` or `.../share/zsh/functions`; not site-functions.
+bool is_zsh_function_folder(std::string_view folder) noexcept {
+	while (folder.ends_with('/'))
+		folder.remove_suffix(1);
+	const size_t at = folder.rfind("/share/zsh/");
+	return at != std::string_view::npos && folder.ends_with("/functions")
+	       && folder.find('/', at + 11) >= folder.size() - 10;
+}
+
 // The file `name` loads from: `dir/name` for the first directory that has one,
 // `dirs` being the given directory when there is one and $fpath otherwise (or
 // after it, with `-d`). Empty when none does.
@@ -5682,7 +5691,13 @@ tl::string tree_walking_executor::find_function_file(std::string_view name, std:
 			}
 		}
 	}
+	// The folder of zsh's own functions does not go before lesh's own of the same
+	// name, which stand for them: a shell started from zsh may inherit $FPATH, and
+	// zsh's compinit or add-zle-hook-widget needs what lesh does not have (#486).
+	const bool own = _state.like_zsh() && !own_function_text(name).empty();
 	for (const tl::string& d : dirs) {
+		if (own && &d >= dirs.data() + (dir.empty() ? 0 : 1) && is_zsh_function_folder(d.view()))
+			continue;
 		tl::string file = d.empty() ? tl::string{"."} : d;
 		file += '/';
 		file.append(name);
@@ -5694,7 +5709,7 @@ tl::string tree_walking_executor::find_function_file(std::string_view name, std:
 	// vcs_info (#486). lesh starts with an empty one, brings the common ones
 	// itself and takes the rest from an installed zsh, last of all. The folder
 	// joins $fpath then: vcs_info looks for its parts there.
-	if ((dir.empty() || fpath_too) && _state.like_zsh() && own_function_text(name).empty())
+	if ((dir.empty() || fpath_too) && _state.like_zsh() && !own)
 		for (const std::string_view folder : kZshFunctionFolders) {
 			tl::string file{folder};
 			file.append(name);
