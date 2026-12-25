@@ -390,28 +390,32 @@ bool event_loop::run_line_hook(line_hook which, std::string_view argument, bool 
 	return true;
 }
 
-int event_loop::set_stdin_aside() noexcept {
+void event_loop::set_stdin_aside() noexcept {
+	if (_saved_stdin >= 0)
+		return;
 	if (_own_input < 0) {
 		if (_fds.input != STDIN_FILENO)
-			return -1;
+			return;
 		_own_input = ::fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 10);
 		_null_input = move_high(::open("/dev/null", O_RDONLY | O_CLOEXEC));
 		if (_own_input < 0)
-			return -1;
+			return;
 		_fds.input = _own_input;
 		_terminal.go_through(_own_input);
 	}
-	const int saved = _null_input < 0 ? -1 : ::fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 10);
-	if (saved >= 0)
+	if (_null_input < 0)
+		return;
+	_saved_stdin = ::fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 10);
+	if (_saved_stdin >= 0)
 		(void)::dup2(_null_input, STDIN_FILENO);
-	return saved;
 }
 
-void event_loop::give_stdin_back(int saved) noexcept {
-	if (saved < 0)
+void event_loop::give_stdin_back() noexcept {
+	if (_saved_stdin < 0)
 		return;
-	(void)::dup2(saved, STDIN_FILENO);
-	(void)::close(saved);
+	(void)::dup2(_saved_stdin, STDIN_FILENO);
+	(void)::close(_saved_stdin);
+	_saved_stdin = -1;
 }
 
 void event_loop::run_in_place(in_place what) {
@@ -441,7 +445,7 @@ void event_loop::run_in_place(in_place what) {
 	_in_hook = what != in_place::key;
 	open_line_console();
 	_in_hook = true;
-	const int saved_stdin = set_stdin_aside();
+	set_stdin_aside();
 	const auto complaint = std::exchange(runtime::g_before_diagnostic, +[](void* self) {
 		static_cast<event_loop*>(self)->_editor_console.make_room();
 	});
@@ -449,7 +453,6 @@ void event_loop::run_in_place(in_place what) {
 	const std::int32_t status = run_the_line(kWidgetCall, true);
 	runtime::g_before_diagnostic = complaint;
 	runtime::g_before_diagnostic_data = complaint_of;
-	give_stdin_back(saved_stdin);
 	function_answer left = close_line_console(before);
 
 	held.insert(held.end(), std::make_move_iterator(_events.begin()),
@@ -615,6 +618,9 @@ runtime::editor_console::edited event_loop::edit_value(tl::small_string& text,
 	_editor_console.commands_stay = true;
 	turn_nested();
 	_editor_console.commands_stay = false;
+	// The command goes on, unless `vared` ran in a hook.
+	if (!_in_hook)
+		give_stdin_back();
 	_init_hook_owed = line_waits;
 	_redraw_hook_owed = false;
 	_hook_interrupted = false;

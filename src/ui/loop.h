@@ -1926,10 +1926,11 @@ private:
 	enum class in_place : std::uint8_t { hook, finish, key };
 	void run_in_place(in_place what);
 	// zsh gives such a function no terminal to read: descriptor 0 is /dev/null
-	// while it runs, and the editor reads the terminal through one of its own.
-	// Answers what `give_stdin_back` wants.
-	[[nodiscard]] int set_stdin_aside() noexcept;
-	void give_stdin_back(int saved) noexcept;
+	// from the first one until the shell runs something else, and the editor
+	// reads the terminal through a descriptor of its own. Not put back behind
+	// every hook: closing a terminal's descriptor costs 48k instructions on macOS.
+	void set_stdin_aside() noexcept;
+	void give_stdin_back() noexcept;
 	void run_hooks_after(const leshper::event& incoming, std::string_view keymap_before,
 	                     std::size_t entry_before);
 	void run_redraw_hook();
@@ -1972,6 +1973,7 @@ private:
 	std::int32_t run_in_read(std::string_view function);
 	int _own_input = -1;   // the terminal, once `set_stdin_aside` was asked
 	int _null_input = -1;
+	int _saved_stdin = -1; // descriptor 0, while /dev/null is there
 	[[nodiscard]] bool may_read_nested() const noexcept;
 	void open_nested_read();
 	void turn_nested();

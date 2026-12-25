@@ -735,6 +735,7 @@ event_loop::event_loop(loop_fds fds, loop_options options)
 }
 
 event_loop::~event_loop() {
+	give_stdin_back();
 	if (_null_input >= 0)
 		(void)::close(_null_input);
 	if (_own_input >= 0) {
@@ -4706,6 +4707,8 @@ void event_loop::execution_body(fiber::scheduler& on, void* userdata) {
 std::int32_t event_loop::run_the_line(std::string_view line, bool as_function) {
 	if (_picking)
 		return run_in_read(line);
+	if (!_in_hook)
+		give_stdin_back();
 	if (_options.execution == execution_mode::inline_) {
 		// THE DIRECT CALL, KEPT FIRST-CLASS. `execute` runs on this stack,
 		// `scheduler::current()` is null throughout, and every `wait_child` under
@@ -5063,6 +5066,7 @@ void event_loop::run() {
 	render();
 	while (!_exiting && !_stopping)
 		turn();
+	give_stdin_back();
 	leave_read();
 	// THE USER ENDED THE SHELL (#409): its status and resume records go
 	// with it. A hangup keeps them - they are what a restored pane reads.
