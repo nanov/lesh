@@ -1598,6 +1598,12 @@ tl::unique<history_cursor> store::open_cursor() const {
 	return tl::make_unique<held_cursor>(*this, _view);
 }
 
+history_source::extent store::about_how_much() const {
+	if (_view.blob == nullptr)
+		return {};
+	return extent{_view.blob->blob.records().size(), _view.blob->blob.size_bytes()};
+}
+
 // The rows a view can see are below `own_end`; a pending row is always the
 // back and is in no view yet, so the position stops short of it and the next
 // question, after `resolve_pending`, reads it.

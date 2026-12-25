@@ -441,11 +441,13 @@ aliases when the definition is READ, and a here-document body can sit past the
 closing brace, outside the body's own text.
 
 **Logical working directory** _[floor]_:
-Where the shell BELIEVES it is: `$PWD`, maintained by `cd` out of the pathnames it
-was given, with `.` and `..` resolved lexically. A symlink followed on the way in is
-unfollowed on the way out, so `cd link` then `cd ..` returns to the link's parent
-rather than the target's. What `cd -L` - the default - maintains, and what `pwd`
-prints.
+Where the shell BELIEVES it is: a name it remembers, made by `cd` out of the
+pathnames it was given, with `.` and `..` resolved lexically. A symlink followed on
+the way in is unfollowed on the way out, so `cd link` then `cd ..` returns to the
+link's parent rather than the target's. What `cd -L` - the default - maintains, and
+what `pwd` prints. `$PWD` is a copy: assigning it moves nothing, and a directory
+renamed under the shell keeps the name it was entered by until the next `cd`. The
+disk is asked once, at startup, whether the inherited `$PWD` is true (#334).
 _Avoid_: calling it a cache of the physical one, or stale. It is not an optimisation
 of anything: the two name different directories deliberately, and #24 chose this one.
 

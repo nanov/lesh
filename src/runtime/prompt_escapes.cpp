@@ -666,7 +666,7 @@ void decode_bash_prompt(const shell_state& state, std::string_view text, bool ex
 	const auto directory = [&](bool last_only) {
 		std::string_view pwd;
 		std::string_view home;
-		if (!state.lookup("PWD", pwd))
+		if (pwd = state.working_directory(); pwd.empty())
 			return;
 		(void)state.lookup("HOME", home);
 		const bool under = home.size() > 1 && under_directory(pwd, home);
@@ -820,7 +820,7 @@ void expand_prompt(const shell_state& state, std::string_view text, prompt_expan
 
 	prompt_facts facts;
 	std::string_view value;
-	facts.pwd = state.lookup("PWD", value) ? value : std::string_view{};
+	facts.pwd = state.working_directory();
 	const directory_base base =
 		state.directory_base_of(facts.pwd, state.lookup("HOME", value) ? value : std::string_view{});
 	facts.home = base.path;

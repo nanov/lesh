@@ -138,6 +138,12 @@ public:
 		out.is_array = false;
 		return lookup(name, out.scalar);
 	}
+	// lookup_value for who asks only whether it is an Array and reads `scalar`:
+	// a hash's `elements` are left empty, since `$commands` would list every
+	// directory of PATH for them (#334).
+	[[nodiscard]] virtual bool peek_value(std::string_view name, parameter_value& out) const {
+		return lookup_value(name, out);
+	}
 	// zsh's prompt expansion, for the `(%)` flag (#370): `full` is `(%%)`,
 	// which honours PROMPT_SUBST, PROMPT_PERCENT and PROMPT_BANG. False when
 	// this source has no shell behind it, and `%%` is then all the flag reads.
@@ -155,10 +161,13 @@ public:
 		(void)name;
 		return false;
 	}
-	// A hash's keys, in the order lookup_value lists its values (#365).
+	// The keys of the hash whose `values` lookup_value listed, in their order
+	// (#365): `$commands` lists PATH's directories for the two of them once (#334).
 	// False when `name` is not a hash. Valid until the next write.
-	[[nodiscard]] virtual bool lookup_keys(std::string_view name, array_view& out) const {
+	[[nodiscard]] virtual bool lookup_keys(std::string_view name, const array_view& values,
+	                                       array_view& out) const {
 		(void)name;
+		(void)values;
 		(void)out;
 		return false;
 	}

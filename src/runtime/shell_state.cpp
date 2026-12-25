@@ -475,11 +475,7 @@ shell_state::shell_state() {
 	// When getcwd cannot answer - the directory removed under the shell - nothing is
 	// written: there is no better value than the inherited one, and replacing a
 	// plausible pathname with an empty string would lose the last thing known.
-	if (std::string_view inherited;
-	    !lookup("PWD", inherited) || !names_current_directory(inherited)) {
-		if (const tl::string here = physical_working_directory(); !here.empty())
-			_vars.insert_or_assign("PWD", variable{here, true});
-	}
+	find_working_directory();
 
 	//
 	// LINENO is still deliberately NOT here, and now for a reason it can be proud
@@ -1649,9 +1645,13 @@ bool shell_state::home_directory_of(std::string_view user, std::string_view& out
 // directory of the stack counted from its top or, for the last, from its end.
 bool shell_state::stacked_directory(char sign, std::string_view digits,
                                     std::string_view& out) const {
+	// zsh's is the directory itself, whatever was assigned to $PWD.
+	const auto here = [&] {
+		out = working_directory();
+		return (like_zsh() && !out.empty()) || lookup("PWD", out);
+	};
 	if (digits.empty())
-		return (sign == '-' && lookup("OLDPWD", out)) ||
-		       ((sign == '+' || like_zsh()) && lookup("PWD", out));
+		return (sign == '-' && lookup("OLDPWD", out)) || ((sign == '+' || like_zsh()) && here());
 	const auto& stack = directory_stack();
 	const numeric_result n = parse_integer(digits, numeric_site::dir_stack_index);
 	const size_t count = stack.size() + 1;  // the working directory is the first
@@ -1661,7 +1661,7 @@ bool shell_state::stacked_directory(char sign, std::string_view digits,
 	if (sign == (_options.on(zsh_opt::opt::pushdminus) ? '+' : '-'))
 		at = count - 1 - at;
 	if (at == 0)
-		return lookup("PWD", out);
+		return here();
 	out = stack[at - 1].view();
 	return true;
 }
@@ -1726,7 +1726,7 @@ bool is_canonical_absolute(std::string_view path) {
 
 } // namespace
 
-bool shell_state::names_current_directory(std::string_view path, dev_t* device) {
+bool shell_state::names_current_directory(std::string_view path) {
 	if (!is_canonical_absolute(path))
 		return false;
 
@@ -1739,8 +1739,6 @@ bool shell_state::names_current_directory(std::string_view path, dev_t* device) 
 	const tl::nul_terminated terminated{path};   // stat needs a NUL, string_view has none
 	if (::stat(terminated.c_str(), &named) != 0 || ::stat(".", &here) != 0)
 		return false;
-	if (device != nullptr)
-		*device = here.st_dev;
 	return named.st_dev == here.st_dev && named.st_ino == here.st_ino;
 }
 
@@ -1755,20 +1753,26 @@ tl::string shell_state::physical_working_directory() {
 	return tl::string{std::string_view{buffer}};
 }
 
-tl::string shell_state::logical_working_directory(dev_t* device) const {
-	std::string_view pwd;
-	const bool has_pwd = lookup("PWD", pwd);
-	if (has_pwd && names_current_directory(pwd, device))
-		return tl::string{pwd};
-	tl::string here = physical_working_directory();
-	// getcwd cannot answer once the directory is REMOVED under the shell, and
-	// PWD cannot be stat()ed either - but it is still the last place the shell
-	// knowingly went. Answering "" there made `cd ..` join `..` onto nothing and
-	// land in `/` (#273 B-9). bash, dash and zsh all keep the text: `pwd` prints
-	// it and `cd ..` lands in the surviving parent, or fails when that is gone too.
-	if (here.empty() && has_pwd && is_canonical_absolute(pwd))
-		return tl::string{pwd};
-	return here;
+tl::string shell_state::logical_working_directory() const {
+	return _working_directory.empty() ? physical_working_directory()
+	                                  : tl::string{_working_directory.view()};
+}
+
+void shell_state::find_working_directory() {
+	std::string_view inherited;
+	const bool has_pwd = lookup("PWD", inherited);
+	if (has_pwd && names_current_directory(inherited)) {
+		_working_directory.assign(inherited);
+		return;
+	}
+	if (const tl::string here = physical_working_directory(); !here.empty()) {
+		_working_directory.assign(here.view());
+		_vars.insert_or_assign("PWD", variable{here, true});
+	} else if (has_pwd && is_canonical_absolute(inherited)) {
+		// Started in a directory that is gone: the last name anybody had, so that
+		// `cd ..` is its parent and never `/` (#273 B-9).
+		_working_directory.assign(inherited);
+	}
 }
 
 namespace {
@@ -3786,9 +3790,11 @@ template <bool Whole>
 		}
 		if (name != "LINENO") {
 			if (computed_hash(name)) [[unlikely]] {
-				const function_listing& l = computed_listing(name);
 				out.is_array = true;
 				out.shape = array_shape::hash;
+				if constexpr (!Whole)
+					return true;
+				const function_listing& l = computed_listing(name);
 				out.elements = {l.values.data(), l.value_ends.data(),
 				                static_cast<uint32_t>(l.value_ends.size())};
 				return true;
@@ -3814,9 +3820,11 @@ template <bool Whole>
 		return true;
 	const auto it = _vars.find(name);
 	if ((it == nullptr || !it->assigned) && computed_hash(name)) [[unlikely]] {
-		const function_listing& l = computed_listing(name);
 		out.is_array = true;
 		out.shape = array_shape::hash;
+		if constexpr (!Whole)
+			return true;
+		const function_listing& l = computed_listing(name);
 		out.elements = {l.values.data(), l.value_ends.data(),
 		                static_cast<uint32_t>(l.value_ends.size())};
 		return true;
@@ -4503,11 +4511,12 @@ bool shell_state::unset_key(std::string_view name, std::string_view key) {
 	return true;
 }
 
-bool shell_state::lookup_keys(std::string_view name, array_view& out) const {
+bool shell_state::lookup_keys(std::string_view name, const array_view& values,
+                              array_view& out) const {
 	name = read_name(name);
 	const auto it = _vars.find(name);
 	if ((it == nullptr || !it->assigned) && computed_hash(name)) [[unlikely]] {
-		const function_listing& l = computed_listing(name);
+		const function_listing& l = computed_listing(name, values.bytes);
 		out = {l.keys.data(), l.key_ends.data(), static_cast<uint32_t>(l.key_ends.size())};
 		return true;
 	}
@@ -6266,6 +6275,7 @@ shell_state::layer_exit shell_state::leave_layer() noexcept {
 		if (!lazy_fchdir(f.cwd_fd))
 			result = layer_exit::cwd_lost;
 		::close(f.cwd_fd);
+		_working_directory = std::move(f.working_directory);
 	}
 	_layers.pop_back();
 	_vars.set_layers(static_cast<uint32_t>(_layers.size()));
@@ -6505,6 +6515,7 @@ bool shell_state::save_cwd() {
 		return leave_layer_for(unscoped::cwd);
 	// Above the descriptors shell code names, as every saved fd is.
 	f.cwd_fd = lesh::move_high(fd);
+	f.working_directory.assign(_working_directory.view());
 	return false;
 }
 

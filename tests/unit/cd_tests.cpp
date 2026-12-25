@@ -54,11 +54,12 @@ protected:
 		std::filesystem::create_directories(root + "/first/wanted");
 		std::filesystem::create_directories(root + "/second/wanted");
 		std::filesystem::create_directories(root + "/here");
-		// The shell starts where the tree is, and BELIEVES it is there: PWD is what
+		// The shell starts where the tree is, and BELIEVES it is there.
 		// cd extends a relative operand onto, and a stale one would make every
 		// logical answer below wrong in the same direction.
 		std::filesystem::current_path(root);
 		ASSERT_TRUE(state.set_exported("PWD", root));
+		state.find_working_directory();
 	}
 
 	void TearDown() override {
@@ -283,12 +284,11 @@ TEST_F(CdTest, TheLastOfPwdsLAndPWins) {
 	EXPECT_EQ(capture("pwd -LP"), root + "/real\n");
 }
 
-TEST_F(CdTest, PwdFallsBackToTheRealDirectoryWhenPwdHasGoneStale) {
+TEST_F(CdTest, PwdIsWhereTheShellWentWhateverPwdHolds) {
 	state.install_emulation({emulation::sh, true});  // POSIX's answer (#329, D11)
 	// `readonly PWD` then a cd is the one state that produces a stale PWD without
 	// the script having written a wrong one: the directory changed and the variable
-	// could not follow. POSIX `pwd -L` falls back when PWD does not name the current
-	// directory, and printing the stored value there is a wrong answer a user acts on.
+	// could not follow. Printing the variable there is a wrong answer a user acts on.
 	EXPECT_EQ(run("readonly PWD; cd real 2>/dev/null"), 2);
 	EXPECT_EQ(value_of("PWD"), root) << "the refused assignment left PWD alone";
 	EXPECT_EQ(capture("pwd"), root + "/real\n");
@@ -297,9 +297,8 @@ TEST_F(CdTest, PwdFallsBackToTheRealDirectoryWhenPwdHasGoneStale) {
 
 TEST_F(CdTest, AStalePwdDoesNotSteerALaterRelativeCd) {
 	state.install_emulation({emulation::sh, true});  // POSIX's answer (#329, D11)
-	// The other half of the same fallback, and the reason it is one rule rather than
-	// two: `cd` extends a relative operand onto the logical directory, so believing
-	// a stale PWD would resolve `inner` against a directory the shell has left.
+	// `cd` extends a relative operand onto the remembered directory: believing $PWD
+	// would resolve `inner` against a directory the shell has left.
 	EXPECT_EQ(run("readonly PWD; cd real 2>/dev/null"), 2);
 	EXPECT_EQ(run("cd inner 2>/dev/null"), 2) << "readonly PWD still refuses the write";
 	EXPECT_EQ(std::filesystem::current_path(), root + "/real/inner")
@@ -321,7 +320,9 @@ TEST_F(CdTest, PwdRejectsAnIllegalOptionAndIgnoresOperands) {
 // getcwd fails there and PWD no longer stat()s, so the stale-PWD fallback
 // answered "" - `..` was joined onto nothing and canonicalized to the root, where
 // a following `rm -rf ./*` would run. bash, dash and zsh all extend `..` onto the
-// stored PWD text and land in the surviving parent.
+// name they remember and land in the surviving parent.
+// (The specs hold the rest of the remembered name (#334): a renamed directory, a
+// replaced one and a link that moved, against zsh, bash and dash.)
 TEST_F(CdTest, DotDotFromARemovedDirectoryLandsInItsParent) {
 	std::filesystem::create_directories(root + "/gone/a/b");
 	ASSERT_EQ(run("cd gone/a/b"), 0);
@@ -350,11 +351,21 @@ TEST_F(CdTest, DotDotFailsRatherThanLandInTheRootWhenTheParentIsGoneToo) {
 	EXPECT_NE(std::filesystem::current_path(ec), std::filesystem::path{"/"});
 }
 
-TEST_F(CdTest, DotDotFailsRatherThanLandInTheRootWithNoPwdToExtend) {
+TEST_F(CdTest, DotDotFromARemovedDirectoryNeedsNoPwdVariable) {
+	// The name is the shell's, not the variable's.
 	std::filesystem::create_directories(root + "/gone/a");
 	ASSERT_EQ(run("cd gone/a"), 0);
 	ASSERT_EQ(run("unset PWD"), 0);
 	std::filesystem::remove(root + "/gone/a");
+	EXPECT_EQ(run("cd .."), 0);
+	EXPECT_EQ(std::filesystem::current_path(), root + "/gone");
+}
+
+TEST_F(CdTest, DotDotFailsRatherThanLandInTheRootInAShellThatNeverHadAName) {
+	std::filesystem::create_directories(root + "/gone/a");
+	ASSERT_EQ(run("cd gone/a"), 0);
+	std::filesystem::remove(root + "/gone/a");
+	state.set_working_directory({});  // started here, with no PWD to inherit
 	EXPECT_NE(run("cd .. 2>/dev/null"), 0);
 	std::error_code ec;
 	EXPECT_NE(std::filesystem::current_path(ec), std::filesystem::path{"/"});

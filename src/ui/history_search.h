@@ -166,6 +166,15 @@ public:
 	// immutable view that copies nothing.
 	[[nodiscard]] virtual tl::unique<history_cursor> open_cursor() const;
 
+	// About how much `open_cursor` yields, for whoever keeps all of it: arrays
+	// that grow to a large history by doubling copy it over and leave the old
+	// copies in the heap (#334). Zero when the source cannot say.
+	struct extent {
+		std::size_t entries = 0;
+		std::size_t bytes = 0;
+	};
+	[[nodiscard]] virtual extent about_how_much() const { return {}; }
+
 	// Up with text typed (#374) is not a question for the source any more: since
 	// #378 the host answers it from Ctrl-R's index (`history_picker::open_walk`),
 	// which ranks what `open_cursor` yields - so a user's provider is ranked

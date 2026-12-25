@@ -28,6 +28,7 @@
 #include <string_view>
 #include <vector>
 
+#include <dirent.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -619,8 +620,9 @@ TEST_F(UiDirectoryCache, TheKindsOfAWholeDirectoryAreWhatAccessAnswers) {
 	                        "/bin/chmod +a 'everyone deny execute' '" + where + "/f0'";
 	ASSERT_EQ(std::system(acl.c_str()), 0);
 #endif
+	bool with_kinds = false;
 	const auto check = [&](const char* when) {
-		const directory_listing* const listing = cache.listing(where);
+		const directory_listing* const listing = cache.listing(where, with_kinds);
 		ASSERT_NE(listing, nullptr);
 		EXPECT_EQ(listing->size(), 305u);
 		listing->expect(listing->size());
@@ -648,4 +650,74 @@ TEST_F(UiDirectoryCache, TheKindsOfAWholeDirectoryAreWhatAccessAnswers) {
 	check("not kept");
 	ASSERT_EQ(::chmod((where + "/f7").c_str(), 0755), 0);
 	check("not kept, changed");
+	with_kinds = true;
+	check("with the names, not kept");
+	cache.allow_watch(true);
+	check("with the names, kept");
+	ASSERT_EQ(::chmod((where + "/f7").c_str(), 0644), 0);
+	std::filesystem::remove(where + "/f8");
+	make_executable(where + "/f8");
+	cache.command_boundary();
+	check("with the names, after a command");
+}
+
+// One read for the names and the kinds (#334) lists what `readdir` lists, as
+// `d_type` calls it, on every filesystem there is here.
+TEST_F(UiDirectoryCache, NamesReadWithTheirKindsAreTheNamesReadAlone) {
+	const std::string where = dir("one-read");
+	make_executable(where + "/.hidden");
+	std::filesystem::create_symlink("nowhere", where + "/dead");
+	ASSERT_EQ(::mkfifo((where + "/fifo").c_str(), 0600), 0);
+	(void)dir("one-read/none");
+	directory_cache other;
+	other.allow_watch(false);
+	cache.allow_watch(false);
+	for (const std::string& path : {where, where + "/none", where + "/fifo", where + "/absent",
+	                                std::string{"/"}, std::string{"/dev"}, std::string{"/usr/bin"},
+	                                std::string{"/etc"}, std::string{"/usr"}, std::string{"/Volumes"},
+	                                std::string{"/System/Volumes/Data"},
+	                                std::string{"/System/Volumes/VM"}}) {  // mounted noexec
+		const directory_listing* const alone = cache.listing(path);
+		const directory_listing* const both = other.listing(path, true);
+		ASSERT_EQ(alone == nullptr, both == nullptr) << path;
+		if (alone == nullptr)
+			continue;
+		ASSERT_EQ(alone->size(), both->size()) << path;
+		for (std::size_t i = 0; i < alone->size(); ++i) {
+			const directory_listing::row& a = alone->begin()[i];
+			const directory_listing::row& b = both->begin()[i];
+			EXPECT_EQ(alone->name(a), both->name(b)) << path;
+			if (a.type != DT_UNKNOWN) {  // `/dev/fd`, which the one read does know
+				EXPECT_EQ(a.type, b.type) << path << ' ' << alone->name(a);
+			}
+			EXPECT_EQ(alone->kind_of(a), both->kind_of(b)) << path << ' ' << alone->name(a);
+		}
+	}
+}
+
+// What a child said of a slow directory (#477) is all that is known of it: nobody
+// opens anything for the kinds. The child's are wrong here on purpose.
+TEST_F(UiDirectoryCache, AListingAChildToldIsNeverReadForItsKinds) {
+	const std::string where = dir("told");
+	std::string names;
+	std::string kinds;
+	for (int i = 0; i < 40; ++i) {
+		const std::string name = "f" + std::to_string(i);
+		make_plain(where + "/" + name);
+		names += where + "/" + name + '\0';
+		kinds += i % 2 == 0 ? 'x' : '?';
+	}
+	directory_listing listing;
+	listing.told(names, kinds);
+	ASSERT_EQ(listing.size(), 40u);
+	EXPECT_FALSE(listing.wants_count());
+	listing.expect(listing.size());
+	std::size_t executable = 0;
+	std::size_t unsaid = 0;
+	for (const directory_listing::row* one = listing.begin(); one != listing.end(); ++one) {
+		executable += listing.kind_of(*one) == lesh::ui::entry_executable;
+		unsaid += listing.kind_of(*one) == lesh::ui::entry_unsaid;
+	}
+	EXPECT_EQ(executable, 20u);
+	EXPECT_EQ(unsaid, 20u);
 }

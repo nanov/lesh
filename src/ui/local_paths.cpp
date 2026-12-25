@@ -8,9 +8,7 @@
 #include <unistd.h>
 
 #if defined(__linux__)
-#include "substrate/numeric.h"
 #include "substrate/read_file.h"
-#include <sys/sysmacros.h>
 #else
 #include <sys/mount.h>
 #include <sys/param.h>
@@ -63,14 +61,6 @@ constexpr std::string_view kDataVolume = "/System/Volumes/Data/";
 	return false;
 }
 
-// `98:0 ...`
-[[nodiscard]] dev_t device_of(std::string_view field) noexcept {
-	const digit_run major = scan_digits(field, 10, UINT32_MAX);
-	field.remove_prefix(std::min(field.size(), major.consumed + 1));
-	const digit_run minor = scan_digits(field, 10, UINT32_MAX);
-	return makedev(static_cast<unsigned>(major.value), static_cast<unsigned>(minor.value));
-}
-
 #else
 
 // `/dev/disk3s1s1` is `disk3`.
@@ -90,9 +80,9 @@ constexpr std::string_view kDataVolume = "/System/Volumes/Data/";
 
 namespace {
 
-void add(tl::vector<local_paths::mount>& into, std::string_view point, bool network, dev_t device) {
+void add(tl::vector<local_paths::mount>& into, std::string_view point, bool network) {
 	if (point.size() > 1)
-		into.push_back(local_paths::mount{tl::small_string{as_seen(point)}, network, device});
+		into.push_back(local_paths::mount{tl::small_string{as_seen(point)}, network});
 }
 
 void read_mounts(tl::vector<local_paths::mount>& into) {
@@ -110,12 +100,8 @@ void read_mounts(tl::vector<local_paths::mount>& into) {
 		if (dash == std::string_view::npos || !may_wait(line.substr(dash + 3)))
 			continue;
 		std::string_view field = line;
-		dev_t device = 0;
-		for (int skipped = 0; skipped < 4; ++skipped) {
-			if (skipped == 2)
-				device = device_of(field);
+		for (int skipped = 0; skipped < 4; ++skipped)
 			field.remove_prefix(std::min(field.size(), field.find(' ') + 1));
-		}
 		field = field.substr(0, field.find(' '));
 		tl::small_string point;
 		for (std::size_t i = 0; i < field.size(); ++i) {
@@ -127,7 +113,7 @@ void read_mounts(tl::vector<local_paths::mount>& into) {
 				point.push_back(field[i]);
 			}
 		}
-		add(into, point, true, device);
+		add(into, point, true);
 	}
 #else
 	// MNT_NOWAIT: what the kernel holds, no server asked. A few more than the
@@ -148,7 +134,7 @@ void read_mounts(tl::vector<local_paths::mount>& into) {
 		const std::string_view point{one.f_mntonname};
 		const bool network = (one.f_flags & MNT_LOCAL) == 0;
 		if (network || (point.starts_with("/Volumes/") && disk_of(one.f_mntfromname) != system))
-			add(into, point, network, one.f_fsid.val[0]);
+			add(into, point, network);
 	}
 #endif
 }
@@ -171,13 +157,13 @@ struct mount_table {
 
 void local_paths::refuse(std::string_view point, bool network) {
 	_refused.resize(_kept);
-	add(_refused, point, network, 0);
+	add(_refused, point, network);
 	_kept = _refused.size();
 	_read = false;
 }
 
 void local_paths::note_network(std::string_view directory) {
-	add(_noted, directory, true, 0);
+	add(_noted, directory, true);
 }
 
 void local_paths::command_boundary() noexcept {
@@ -225,14 +211,6 @@ const local_paths::mount* local_paths::spelled_on(std::string_view path) {
 			if (path.size() >= one.point.size() && same_path(path.substr(0, one.point.size()), one.point)
 			    && (path.size() == one.point.size() || path[one.point.size()] == '/'))
 				return &one;
-	return nullptr;
-}
-
-const local_paths::mount* local_paths::with_device(dev_t device) {
-	settle();
-	for (const mount& one : _refused)
-		if (device != 0 && one.device == device)
-			return &one;
 	return nullptr;
 }
 

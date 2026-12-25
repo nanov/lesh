@@ -401,7 +401,7 @@ public:
 	                                 lesh::tl::string& out) const override;
 	// lookup_value without listing a hash (#365): its `elements` are left
 	// empty, since listing costs a pass over it the first time after a write.
-	[[nodiscard]] bool peek_value(std::string_view name, parameter_value& out) const;
+	[[nodiscard]] bool peek_value(std::string_view name, parameter_value& out) const override;
 
 	// --- every stage's status: $pipestatus and $PIPESTATUS (#421) ---------------
 	//
@@ -564,7 +564,8 @@ public:
 	[[nodiscard]] bool names_hash(std::string_view name) const override {
 		return find_hash(name) || computed_hash(name);
 	}
-	[[nodiscard]] bool lookup_keys(std::string_view name, array_view& out) const override;
+	[[nodiscard]] bool lookup_keys(std::string_view name, const array_view& values,
+	                               array_view& out) const override;
 	[[nodiscard]] array_indices lookup_indices(std::string_view name) const override;
 
 	// A NAME'S WHOLE VALUE, put aside and put back - what an assignment that
@@ -995,34 +996,35 @@ public:
 
 	// --- the working directory, logical and physical --------------------------
 	//
-	// POSIX gives `cd`, `pwd` and the shell's own initialization ONE rule, and it
-	// lives here rather than in the two builtins because a shell whose `cd` and
-	// `pwd` disagree about which directory it is in is worse than one that is wrong
-	// in both. #46 gave `cd` its -L/-P pair; #51 gave `pwd` the same pair and made
-	// the constructor decide the starting value, and all three ask this question.
+	// THE SHELL REMEMBERS WHERE IT WENT (#334), as zsh, bash and dash do: the name
+	// `cd` moved to, in no variable. `pwd`, `dirs`, OLDPWD, the prompt and the base
+	// a relative `cd` is joined onto are all this name, so they cannot disagree and
+	// `cd /` asks nothing of a directory whose server is gone. $PWD is the copy a
+	// script may assign, make readonly or unset, and none of that moves the shell
+	// (#51). A directory renamed under the shell keeps the name it was entered by.
 
-	// Whether `path` may be believed as a LOGICAL pathname of the current working
-	// directory: absolute, no component that is dot or dot-dot, and naming the
-	// directory the process is actually in.
-	//
-	// The last test is DEVICE AND INODE, not text. Comparing against getcwd's answer
-	// would reject `/tmp` on a system where /tmp is a symlink to /private/tmp - and
-	// that value is precisely what the logical working directory is for, so a string
-	// comparison here would undo #46 at startup and again on every `pwd`.
-	// `device` gets the current directory's, when it does.
-	[[nodiscard]] static bool names_current_directory(std::string_view path,
-	                                                  dev_t* device = nullptr);
+	// The remembered name; empty when no name was ever known.
+	[[nodiscard]] std::string_view working_directory() const noexcept {
+		return _working_directory;
+	}
+	// The same, or getcwd's answer while there is none.
+	[[nodiscard]] lesh::tl::string logical_working_directory() const;
+	// `cd` moved here. $PWD is the caller's to write.
+	void set_working_directory(std::string_view path) { _working_directory.assign(path); }
+	// POSIX 2.5.3, once at startup and the only time the disk is asked: an
+	// inherited $PWD is kept when it names the current directory, and is getcwd's
+	// answer otherwise.
+	void find_working_directory();
+
+	// Whether `path` is absolute, has no component that is dot or dot-dot, and
+	// names the directory the process is in: by DEVICE AND INODE, not text, since
+	// `/tmp` and `/private/tmp` are one directory.
+	[[nodiscard]] static bool names_current_directory(std::string_view path);
 
 	// getcwd, as a string. Empty when the kernel cannot say - a directory that has
 	// been removed under the shell, which is a state `pwd -P` and `cd -e` both have
 	// to report rather than paper over.
 	[[nodiscard]] static lesh::tl::string physical_working_directory();
-
-	// The LOGICAL working directory: $PWD when it still names the current directory,
-	// and the physical one otherwise. `pwd` prints it and `cd` extends a relative
-	// operand onto it, which is why a stale $PWD - what `readonly PWD; cd sub` leaves
-	// behind - must not be believed by either.
-	[[nodiscard]] lesh::tl::string logical_working_directory(dev_t* device = nullptr) const;
 
 	// zsh's directory stack (#347): the entries BELOW the top, which is always
 	// the working directory itself, nearest first. `pushd`, `popd` and `dirs`
@@ -3222,8 +3224,10 @@ private:
 	};
 	const function_listing& functions_listing() const;
 	const function_listing& options_listing() const;
-	// The listing a computed_hash name reads.
-	const function_listing& computed_listing(std::string_view name) const;
+	// The listing a computed_hash name reads: made anew, unless `beside` is the
+	// values of the one that is held.
+	const function_listing& computed_listing(std::string_view name,
+	                                         const char* beside = nullptr) const;
 	bool set_function_text(std::string_view name, std::string_view body, bool append);
 	[[nodiscard]] bool holds_hash(const variable& v) const noexcept {
 		return v.array_slot != 0 && storage_of(v).hash() != nullptr;
@@ -3855,6 +3859,7 @@ private:
 		// The lazy ones: -1 or false until the first write in this layer.
 		int umask = -1;
 		int cwd_fd = -1;
+		lesh::tl::string working_directory;  // with `cwd_fd`
 		bool cwd_tried = false;
 		bool positional_saved = false;
 		bool dir_stack_saved = false;
@@ -3974,6 +3979,8 @@ private:
 	char* const* _script_arguments = nullptr;
 	mutable lesh::tl::vector<char> _argument_bytes;
 	mutable lesh::tl::vector<uint32_t> _argument_ends;
+	// The name `cd` moved to (#334). Here, where it moves no hot field.
+	lesh::tl::string _working_directory;
 };
 
 } // namespace lesh::runtime
