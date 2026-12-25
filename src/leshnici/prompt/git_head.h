@@ -103,7 +103,8 @@ struct git_probe_options {
 // THE CACHE OVER IT (#247): the same answer, read again only when the disk says
 // it may have changed.
 //
-// A miss resolves as `read_git_head` does and, when the answer came from the
+// A miss resolves as `read_git_head` does and, from the second read of a
+// directory on (#354: the first prompt does not wait for it), when the answer came from the
 // fast path (a branch, a detached head, an unborn branch, or no repository at
 // all), puts a `file_watch` on every directory that answer depends on: each
 // directory the discovery walk looked for `.git` in, the gitdir, the common dir

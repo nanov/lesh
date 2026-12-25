@@ -74,6 +74,12 @@ protected:
 		return cached;
 	}
 
+	// The second read of a place sets the watch (#354).
+	[[nodiscard]] git_head settled(git_head_cache& cache, const std::string& dir) {
+		(void)read(cache, dir);
+		return read(cache, dir);
+	}
+
 	lesh::testing::temp_path _tmp;
 };
 
@@ -112,7 +118,7 @@ TEST_F(LeshniciGitCache, AnUnchangedRepositoryIsAnsweredWithoutAWalk) {
 	const std::string repo = make_repo("plain");
 	git_head_cache cache;
 
-	EXPECT_EQ(read(cache, repo).branch, "main");
+	EXPECT_EQ(settled(cache, repo).branch, "main");
 	ASSERT_TRUE(cache.watching()) << "this filesystem gave no watch";
 	const std::size_t walked = cache.resolves();
 
@@ -122,10 +128,23 @@ TEST_F(LeshniciGitCache, AnUnchangedRepositoryIsAnsweredWithoutAWalk) {
 	EXPECT_EQ(cache.hits(), 10u);
 }
 
+TEST_F(LeshniciGitCache, TheFirstReadOfAPlaceSetsNoWatch) {
+	const std::string one = make_repo("one");
+	const std::string two = make_repo("two");
+	git_head_cache cache;
+	EXPECT_EQ(read(cache, one).branch, "main");
+	EXPECT_EQ(read(cache, two).branch, "main");
+	EXPECT_EQ(cache.resolves(), 2u);
+	EXPECT_EQ(cache.watches_opened(), 0u);
+	ASSERT_EQ(git(two, "checkout -q -b topic"), 0);
+	EXPECT_EQ(read(cache, two).branch, "topic");
+	EXPECT_TRUE(cache.watching());
+}
+
 TEST_F(LeshniciGitCache, ACheckoutInAnotherProcessIsSeenOnTheNextRead) {
 	const std::string repo = make_repo("checkout");
 	git_head_cache cache;
-	EXPECT_EQ(read(cache, repo).branch, "main");
+	EXPECT_EQ(settled(cache, repo).branch, "main");
 
 	ASSERT_EQ(git(repo, "checkout -q -b topic"), 0);
 	EXPECT_EQ(read(cache, repo).branch, "topic");
@@ -141,7 +160,7 @@ TEST_F(LeshniciGitCache, ACheckoutInAnotherProcessIsSeenOnTheNextRead) {
 TEST_F(LeshniciGitCache, ACommitMovesTheShortSha) {
 	const std::string repo = make_repo("commit");
 	git_head_cache cache;
-	const std::string before = read(cache, repo).short_sha;
+	const std::string before = settled(cache, repo).short_sha;
 
 	ASSERT_EQ(git(repo, "commit -q --allow-empty -m two"), 0);
 	const git_head after = read(cache, repo);
@@ -152,7 +171,7 @@ TEST_F(LeshniciGitCache, ACommitMovesTheShortSha) {
 TEST_F(LeshniciGitCache, CreatingABranchIsHeardAndChangesNothing) {
 	const std::string repo = make_repo("branch");
 	git_head_cache cache;
-	EXPECT_EQ(read(cache, repo).branch, "main");
+	EXPECT_EQ(settled(cache, repo).branch, "main");
 
 	ASSERT_EQ(git(repo, "branch side"), 0);
 	EXPECT_EQ(read(cache, repo).branch, "main");
@@ -167,7 +186,7 @@ TEST_F(LeshniciGitCache, CreatingABranchIsHeardAndChangesNothing) {
 TEST_F(LeshniciGitCache, ADetachedHeadAndBack) {
 	const std::string repo = make_repo("detach");
 	git_head_cache cache;
-	const std::string sha = read(cache, repo).short_sha;
+	const std::string sha = settled(cache, repo).short_sha;
 
 	ASSERT_EQ(git(repo, "checkout -q --detach"), 0);
 	const git_head detached = read(cache, repo);
@@ -189,7 +208,7 @@ TEST_F(LeshniciGitCache, APackedBranchThatMovesIsSeen) {
 	ASSERT_EQ(git(repo, "checkout -q -b feature/x"), 0);
 	ASSERT_EQ(git(repo, "pack-refs --all --prune"), 0);
 	git_head_cache cache;
-	const std::string packed = read(cache, repo).short_sha;
+	const std::string packed = settled(cache, repo).short_sha;
 	EXPECT_EQ(read(cache, repo).branch, "feature/x");
 
 	ASSERT_EQ(git(repo, "commit -q --allow-empty -m after-pack"), 0);
@@ -202,8 +221,8 @@ TEST_F(LeshniciGitCache, ALinkedWorktreeHasItsOwnHead) {
 	ASSERT_EQ(git(main_root, "worktree add -q -b side '" + linked + "'"), 0);
 
 	git_head_cache in_main, in_linked;
-	EXPECT_EQ(read(in_main, main_root).branch, "main");
-	EXPECT_EQ(read(in_linked, linked).branch, "side");
+	EXPECT_EQ(settled(in_main, main_root).branch, "main");
+	EXPECT_EQ(settled(in_linked, linked).branch, "side");
 
 	// The main worktree moving does not move the linked one, and the other way.
 	ASSERT_EQ(git(main_root, "checkout -q -b other"), 0);
@@ -224,7 +243,7 @@ TEST_F(LeshniciGitCache, AGitdirFileIsFollowedAndWatchedWhereItPoints) {
 	write_file(repo + "/.git", "gitdir: " + elsewhere + "\n");
 
 	git_head_cache cache;
-	EXPECT_EQ(read(cache, repo).branch, "main");
+	EXPECT_EQ(settled(cache, repo).branch, "main");
 	ASSERT_EQ(git(repo, "checkout -q -b moved"), 0);
 	EXPECT_EQ(read(cache, repo).branch, "moved");
 }
@@ -235,7 +254,7 @@ TEST_F(LeshniciGitCache, ASubdirectoryOfTheRepositoryReadsTheSameHead) {
 	std::filesystem::create_directories(sub);
 
 	git_head_cache cache;
-	EXPECT_EQ(read(cache, sub).branch, "main");
+	EXPECT_EQ(settled(cache, sub).branch, "main");
 	ASSERT_EQ(git(repo, "checkout -q -b from-below"), 0);
 	EXPECT_EQ(read(cache, sub).branch, "from-below");
 
@@ -256,7 +275,7 @@ TEST_F(LeshniciGitCache, LeavingTheRepositoryAndEnteringAnother) {
 	std::filesystem::create_directories(nowhere);
 
 	git_head_cache cache;
-	EXPECT_EQ(read(cache, one).branch, "main");
+	EXPECT_EQ(settled(cache, one).branch, "main");
 	EXPECT_FALSE(read(cache, nowhere).found);
 	EXPECT_EQ(read(cache, two).branch, "second");
 	EXPECT_EQ(read(cache, one).branch, "main");
@@ -284,7 +303,7 @@ TEST_F(LeshniciGitCache, AHandWrittenHeadIsSeenEvenInPlace) {
 	const std::string repo = make_repo("inplace");
 	ASSERT_EQ(git(repo, "branch other"), 0);
 	git_head_cache cache;
-	EXPECT_EQ(read(cache, repo).branch, "main");
+	EXPECT_EQ(settled(cache, repo).branch, "main");
 
 	{
 		std::fstream head{repo + "/.git/HEAD", std::ios::in | std::ios::out | std::ios::binary};
