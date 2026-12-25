@@ -2037,6 +2037,11 @@ public:
 	void note_module_used(char kind, std::string_view name);
 	// The tables above, for a write: made at the first one, saved by a layer.
 	zsh_tables& writable_zsh_tables();
+	// WHAT `print -P` LEFT ON (#488): zsh keeps the colours between two of them
+	// and `${(%)x}`, so `%b` puts back the colour the one before set. The next
+	// prompt starts from none.
+	[[nodiscard]] prompt_attributes shown_attributes() const noexcept;
+	void leave_attributes(const prompt_attributes& now);
 	void note_modules_changed() noexcept { refresh_recorded_mode(); }
 	// A module's parameter: read-only, hidden and without a value of its own, so
 	// a read goes on to the computed ones. `kind` is a float's form or 'i' for

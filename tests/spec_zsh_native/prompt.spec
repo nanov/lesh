@@ -113,3 +113,6 @@ setopt nopromptpercent; print -P 'a%%b%~'; y='%%'; print ${(%)y} ${(%%)y}
 
 --- PROMPT_BANG: ! is the history number and !! a !
 setopt promptbang; print -P '!|!!|%%'; print ${(%%):-'x!!'}
+
+--- print -P goes on with the colours of the one before (#488)
+print -P '%F{red}a' | cat -v; print -Pn '%F{red}a'; print -P '%Bb%bc'; x=$(print -P '%F{green}x%Bb%bc'); print -r $x; (print -P '%F{blue}y%Bb%bc'); print -P '%Bb%bc'; y=%Bz%b; print ${(%)y}; print -P '%f'; print -P '%Bb%bc'

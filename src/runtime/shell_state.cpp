@@ -3834,6 +3834,7 @@ template <bool Whole>
 		if (a.extra != nullptr) [[unlikely]] {
 			out.shape = a.extra->shape;
 			if (hash_storage* const h = a.hash(); h != nullptr) {
+	prompt_attributes on = shown_attributes();
 				if constexpr (Whole)
 					out.elements = hash_values(*h);
 				return;
@@ -3841,6 +3842,18 @@ template <bool Whole>
 		} else {
 			out.shape = array_shape::dense;
 		}
+prompt_attributes shell_state::shown_attributes() const noexcept {
+	return _zsh_tables != nullptr ? _zsh_tables->shown : prompt_attributes{};
+}
+
+void shell_state::leave_attributes(const prompt_attributes& now) {
+	// The one builtin of a `$( )` that runs in the shell stands for a subshell.
+	if (captured_output() != nullptr && layer_depth() == 0)
+		return;
+	if (_zsh_tables != nullptr ? !(_zsh_tables->shown == now) : !(now == prompt_attributes{}))
+		writable_zsh_tables().shown = now;
+}
+
 		out.elements = {a.bytes.data(), a.ends.data(), static_cast<uint32_t>(a.ends.size())};
 	};
 	if (!answered_by_editor(name)) {

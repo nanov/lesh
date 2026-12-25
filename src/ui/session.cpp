@@ -1431,6 +1431,10 @@ void session::refresh_prompt() {
 	// `PS1='$ '` and `PS2='> '` because POSIX says those are the defaults, so
 	// every session starts holding bytes nobody typed; `chosen` is false for
 	// exactly those. `PS1='$ '` TYPED DELIBERATELY reads the same way, which is
+}
+
+void session::render_prompt() {
+	_state.leave_attributes({});
 	// #157's accepted imprecision and still the cheaper side of it.
 	//
 	// BOTH LEFT SURFACES TOGETHER, never one each: a user prompt and a native

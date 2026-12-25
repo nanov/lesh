@@ -86,11 +86,15 @@ struct prompt_attributes {
 	struct color {
 		char bytes[20];  // the longest is `ESC[38;2;255;255;255m`
 		std::uint8_t size = 0;
+		[[nodiscard]] bool operator==(const color& other) const noexcept {
+			return std::string_view{bytes, size} == std::string_view{other.bytes, other.size};
+		}
 	};
 	color foreground, background;
 	bool bold = false;
 	bool underline = false;
 	bool standout = false;
+	[[nodiscard]] bool operator==(const prompt_attributes&) const noexcept = default;
 };
 
 // The escapes of `text`, appended to `out`. `carried` holds what is on where
