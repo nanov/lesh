@@ -360,7 +360,6 @@ builtin-trap-bash:20	zsh	listings
 builtin-trap-bash:38	zsh	listings
 builtin-umask:109	zsh	too-many
 command-sub:123	zsh	grammar
-command_:154	zsh	listings
 dbracket:332	zsh	grammar
 fatal-errors:83	zsh	fatal-status
 fatal-errors:161	zsh	fatal-status
