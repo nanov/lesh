@@ -1373,6 +1373,9 @@ private:
 	                                                    std::string_view text,
 	                                                    uint8_t flags) noexcept;
 public:
+	// parameter_source::leaves_to_read, with the word given up.
+	[[nodiscard, gnu::noinline]] bool left_to_read(std::string_view name,
+	                                               expansion_status& status) noexcept;
 	// zsh's `bad pattern: X`, an error abort; `check_pattern` asks first.
 	[[gnu::noinline, gnu::cold]] void refuse_pattern(std::string_view pattern) noexcept;
 	[[gnu::noinline, gnu::cold]] void check_pattern(std::string_view pattern,
@@ -1459,14 +1462,12 @@ private:
 	// Where this word's fields begin in `out`: _pattern_fields[k] is the
 	// pattern of out[_pattern_first_field + k], once it holds any.
 	size_t _pattern_first_field = 0;
+	// The text of the last subscript search's pattern.
+	const char* _search_text = nullptr;
 	// Whether _pattern holds this field. False means "the field IS its pattern".
 	bool _field_escaped = false;
 	// The pattern under construction got a value with a `|` outside its groups.
 	bool _alternatives = false;
-	// A pattern here was given the group, which a message leaves out.
-	bool _grouped = false;
-	// The text of the last subscript search's pattern.
-	const char* _search_text = nullptr;
 	// Whether an rc expansion (`${^a}`) took place in the text just expanded.
 	bool _rc_used = false;
 	// Set while a `${^^a}` expands its parameter, which rcexpandparam leaves alone.
@@ -1482,6 +1483,8 @@ private:
 	// not. Two flags rather than one, because `""` must still start a field.
 	bool _saw_empty_at = false;
 	bool _saw_other_content = false;
+	// A pattern here was given the group, which a message leaves out.
+	bool _grouped = false;
 
 	// --- zsh's modifiers (#372) ---------------------------------------------
 	// expander_modifiers.cpp. All of it is out of line: a plain `$x`, `${x}`,

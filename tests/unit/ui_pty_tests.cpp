@@ -8960,6 +8960,31 @@ TEST(UiPtyExecution, ZleDashFRunsItsHandlerWhileALineIsTypedInBothModes) {
 	}
 }
 
+// #347: `sched` runs its command while a line is being typed; the line stays, and
+// what is due while a command runs comes after it.
+TEST(UiPtyExecution, SchedRunsItsCommandAtThePromptInBothModes) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for("lesh-test>")) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("later() { print due-$1-$#; W=$1 }; sched +1 'later one; false'; sched +1 false\r");
+		shell.type("echo ty");
+		ASSERT_TRUE(shell.wait_for("due-one-1")) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("ped-$W-$((1 + 1))-$?\r");
+		EXPECT_TRUE(shell.wait_for("typed-one-2-0")) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("sched +1 'print mark$(( 40 + 2 ))'; sleep 2; echo slept-$#zsh_scheduled_events-$((3 + 3))\r");
+		ASSERT_TRUE(shell.wait_for("slept-1-6")) << mode_name(execution) << ": saw: " << shell.seen();
+		EXPECT_TRUE(shell.wait_for("mark42")) << mode_name(execution) << ": saw: " << shell.seen();
+		EXPECT_GT(shell.seen().find("mark42"), shell.seen().find("slept-1-6")) << mode_name(execution);
+		shell.type("echo left-$#zsh_scheduled_events-$((3 + 4)); sched +0 exit 7\r");
+		EXPECT_TRUE(shell.wait_for("left-0-7")) << mode_name(execution) << ": saw: " << shell.seen();
+		const std::optional<int> status = shell.reap();
+		ASSERT_TRUE(status.has_value()) << mode_name(execution);
+		EXPECT_TRUE(WIFEXITED(*status) && WEXITSTATUS(*status) == 7) << mode_name(execution);
+	}
+}
+
 // #488. What the hooks of the line write into $HOME/log, once `last` is in it.
 // The terminal is read meanwhile: a shell that changes its modes waits for that.
 std::string log_until(shell_on_a_pty& shell, const scratch_home& home, std::string_view last) {

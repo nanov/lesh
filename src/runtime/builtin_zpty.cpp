@@ -341,6 +341,10 @@ void list(shell_state& state, bool as_commands) {
 
 } // namespace
 
+void forget_ptys() noexcept {
+	g_ptys = nullptr;
+}
+
 int run_zpty(shell_state& state, char** argv, void (*child)(void*, std::string_view), void* ctx) {
 	zpty_options o;
 	char** args = argv + 1;

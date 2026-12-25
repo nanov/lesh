@@ -12,6 +12,7 @@
 #include "runtime/shell_state.h"
 #include "syntax/deparse.h"
 
+#include <cstring>
 #include <algorithm>
 #include <string_view>
 
@@ -280,7 +281,7 @@ builtin_result disable_patterns(shell_state& state, std::string_view who, char**
 	if (*names == nullptr) {
 		output_sink out{state.captured_output()};
 		const char* before = "";
-		for (size_t row = 0; row < zsh_opt::kPatternNames.size(); ++row)
+		for (size_t row = 0; row < std::size(zsh_opt::kPatternNames); ++row)
 			if ((off >> row & 1u) == (disables ? 1u : 0u)) {
 				out.put(before);
 				out.put('\'');
@@ -294,13 +295,14 @@ builtin_result disable_patterns(shell_state& state, std::string_view who, char**
 	}
 	for (; *names != nullptr; ++names) {
 		const auto* const row =
-			std::find(zsh_opt::kPatternNames.begin(), zsh_opt::kPatternNames.end(), *names);
-		if (row == zsh_opt::kPatternNames.end()) {
+			std::find_if(std::begin(zsh_opt::kPatternNames), std::end(zsh_opt::kPatternNames),
+		                 [&](const char* name) { return std::strcmp(name, *names) == 0; });
+		if (row == std::end(zsh_opt::kPatternNames)) {
 			state.set_patterns_off(off);
 			report_zsh(who, "invalid pattern: %s", *names);
 			return {1, control_flow::exit_shell, 1, failure_kind::aborts};
 		}
-		const auto bit = static_cast<uint16_t>(1u << (row - zsh_opt::kPatternNames.begin()));
+		const auto bit = static_cast<uint16_t>(1u << (row - std::begin(zsh_opt::kPatternNames)));
 		off = static_cast<uint16_t>(disables ? off | bit : off & ~bit);
 	}
 	state.set_patterns_off(off);

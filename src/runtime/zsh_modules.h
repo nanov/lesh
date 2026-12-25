@@ -63,6 +63,7 @@ inline constexpr module_feature kPty[] = {{'b', "zpty"}};
 inline constexpr module_feature kRegex[] = {{'C', "regex-match"}};
 inline constexpr module_feature kPrivate[] = {{'b', "private"}};
 inline constexpr module_feature kLimits[] = {{'b', "ulimit"}};
+inline constexpr module_feature kSchedule[] = {{'b', "sched"}, {'p', "zsh_scheduled_events"}};
 inline constexpr module_feature kStat[] = {{'b', "stat"}, {'b', "zstat"}};
 inline constexpr module_feature kSystem[] = {
 	{'b', "syserror"}, {'b', "sysread"}, {'b', "syswrite"}, {'b', "sysopen"}, {'b', "sysseek"},
@@ -92,6 +93,7 @@ inline constexpr zsh_module kZshModules[] = {
 	{"zsh/pcre", module_features::kPcre},
 	{"zsh/regex", module_features::kRegex},
 	{"zsh/rlimits", module_features::kLimits, true},
+	{"zsh/sched", module_features::kSchedule, true},
 	{"zsh/stat", module_features::kStat},
 	{"zsh/system", module_features::kSystem},
 	{"zsh/termcap", module_features::kTermcap, true},

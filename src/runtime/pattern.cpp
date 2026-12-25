@@ -12,6 +12,7 @@
 
 #include "leshtl/string.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -259,6 +260,15 @@ byte_element read_byte_element(std::string_view pattern, size_t& at, unsigned ch
 	return negated ? !matched : matched;
 }
 
+// The bytes that are not themselves in a pattern, so an ordinary one costs one
+// test in the loop below.
+constexpr std::array<bool, 256> kSpecialByte = [] {
+	std::array<bool, 256> special{};
+	for (const char c : {'*', '?', '[', '(', '\\'})
+		special[static_cast<unsigned char>(c)] = true;
+	return special;
+}();
+
 // Iterative backtracking match. Recursion on `*` would be O(2^n) on pathological
 // patterns and can blow the stack on input a user can type; this remembers the
 // last `*` and resumes there instead, which is linear in practice.
@@ -277,12 +287,16 @@ byte_element read_byte_element(std::string_view pattern, size_t& at, unsigned ch
 		if (p < pattern.size()) {
 			const char pc = pattern[p];
 
-			if (pc == '\\' && p + 1 < pattern.size()) {
-				if (pattern[p + 1] == text[t]) {
-					p += 2;
+			if (!kSpecialByte[static_cast<unsigned char>(pc)]) {
+				if (pc == text[t]) {
+					++p;
 					++t;
 					continue;
 				}
+			} else if (pc == '*') {
+				star_p = p++;
+				star_t = t;
+				continue;
 			} else if (pc == '?') {
 				++p;
 				++t;
@@ -302,13 +316,15 @@ byte_element read_byte_element(std::string_view pattern, size_t& at, unsigned ch
 					++t;
 					continue;
 				}
-			} else if ((pc & ~2) == '(') {  // `(` or `*`, for one test
-				if (pc == '(') [[unlikely]]
-					return match_groups(pattern, text, period_is_special);
-				star_p = p++;
-				star_t = t;
-				continue;
-			} else if (pc == text[t]) {
+			} else if (pc == '(') {
+				return match_groups(pattern, text, period_is_special);
+			} else if (p + 1 < pattern.size()) {  // a backslash
+				if (pattern[p + 1] == text[t]) {
+					p += 2;
+					++t;
+					continue;
+				}
+			} else if (text[t] == '\\') {
 				++p;
 				++t;
 				continue;

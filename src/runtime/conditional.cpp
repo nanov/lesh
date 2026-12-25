@@ -64,7 +64,7 @@ private:
 
 } // namespace
 
-const regex_t* regex_cache::get(std::string_view pattern, int flags, ::locale_t locale,
+[[gnu::always_inline]] const regex_t* regex_cache::get(std::string_view pattern, int flags, ::locale_t locale,
                                 char* error, size_t error_size) {
 	++_clock;
 	entry* victim = &_entries[0];
@@ -434,16 +434,7 @@ int tree_walking_executor::condition_files(cond_op op, std::string_view left,
 // zsh's $MATCH, $MBEGIN, $MEND and, with groups, $match, $mbegin, $mend; or
 // bash's BASH_REMATCH with bashrematch set (the bash preset; #329 took away
 // the sh and ksh emulations' own claim, which zsh 5.9 does not make).
-int tree_walking_executor::condition_regex(std::string_view subject, std::string_view pattern) {
-	static constexpr auto perl = static_cast<size_t>(zsh_opt::row("rematchpcre"));
-	if (_state.recorded_option_flipped(perl) && _state.like_zsh()) [[unlikely]] {
-		_state.note_module_used('C', "pcre-match");
-		return match_pcre_condition(_state, subject, pattern);
-	}
-	return condition_posix_regex(subject, pattern);
-}
-
-int tree_walking_executor::condition_posix_regex(std::string_view subject,
+[[gnu::always_inline]] inline int tree_walking_executor::condition_posix_regex(std::string_view subject,
                                                  std::string_view pattern) {
 	int flags = REG_EXTENDED;
 	if (!_state.opts().on(zsh_opt::opt::casematch))
@@ -522,6 +513,15 @@ int tree_walking_executor::condition_posix_regex(std::string_view subject,
 		(void)_state.set_array("mend", std::span<const std::string_view>{ends, groups});
 	}
 	return 0;
+}
+
+int tree_walking_executor::condition_regex(std::string_view subject, std::string_view pattern) {
+	static constexpr auto perl = static_cast<size_t>(zsh_opt::row("rematchpcre"));
+	if (_state.recorded_option_flipped(perl) && _state.like_zsh()) [[unlikely]] {
+		_state.note_module_used('C', "pcre-match");
+		return match_pcre_condition(_state, subject, pattern);
+	}
+	return condition_posix_regex(subject, pattern);
 }
 
 // `==`'s pattern, with zsh's numeric ranges outside shglob (#347) and the

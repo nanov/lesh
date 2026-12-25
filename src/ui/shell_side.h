@@ -35,6 +35,8 @@
 namespace lesh::ui {
 
 // What `run_function` gets for a `zle -F` handler (#486), before its arguments.
+// A command of `sched` (#347); its text follows.
+inline constexpr std::string_view kScheduledCommand = "\x01lesh scheduled ";
 inline constexpr std::string_view kDescriptorHandler = "\x01lesh descriptor ";
 // A widget (#488): what runs is in the line console's `call`.
 inline constexpr std::string_view kWidgetCall = "\x01lesh widget";

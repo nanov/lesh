@@ -42,6 +42,7 @@ constexpr struct { std::string_view name; zsh_array what; } kArrays[] = {
 	{"funcsourcetrace", zsh_array::funcsourcetrace},
 	{"zsh_eval_context", zsh_array::eval_context},
 	{"epochtime", zsh_array::epochtime}, {"errnos", zsh_array::errnos},
+	{"zsh_scheduled_events", zsh_array::scheduled},
 	{"historywords", zsh_array::history_words}, {"reswords", zsh_array::reserved_words},
 	{"dis_reswords", zsh_array::dis_reserved_words},
 };
@@ -136,6 +137,11 @@ array_view shell_state::zsh_array_view(zsh_array which) const {
 			add(tl::decimal{now.tv_nsec});
 			break;
 		}
+		case zsh_array::scheduled:
+			each_scheduled([](void* to, std::string_view entry) {
+				(*static_cast<decltype(add)*>(to))(entry);
+			}, const_cast<void*>(static_cast<const void*>(&add)));
+			break;
 		case zsh_array::errnos:
 			each_errno_name([&](std::string_view name) {
 				add(name);

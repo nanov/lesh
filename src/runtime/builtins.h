@@ -259,7 +259,7 @@ struct builtin_descriptor {
 // `getopts` is regular and not special: POSIX 2.14 lists it nowhere in the
 // special set, so its failure must not exit a non-interactive shell - `getopts`
 // with too few operands has to report and carry on, the way dash does.
-inline constexpr std::array<builtin_descriptor, 114> kBuiltinTable = {{
+inline constexpr std::array<builtin_descriptor, 115> kBuiltinTable = {{
 	// POSIX XCU 2.14, the special builtins. The list is closed and the membership
 	// matters: a failure in one of these exits a non-interactive shell, and
 	// assignments preceding one persist.
@@ -500,6 +500,8 @@ inline constexpr std::array<builtin_descriptor, 114> kBuiltinTable = {{
 	 "zparseopts [-D] [-E] [-F] [-K] [-M] [-a array] [-A assoc] [-] spec..."},
 	{"zformat", builtin_kind::regular, builtin_home::table, builtin_report::name,
 	 "zformat -f|-F name format char:text... | -a array separator name:text..."},
+	{"sched", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "sched [-o] [+]time command... | -item"},
 	{"strftime", builtin_kind::regular, builtin_home::table, builtin_report::name,
 	 "strftime [-s name | -n] format [seconds [nanoseconds]] | -r [-q] [-s name | -n] format text"},
 	{"zstat", builtin_kind::regular, builtin_home::table, builtin_report::name,
@@ -566,8 +568,8 @@ inline constexpr std::array<builtin_descriptor, 114> kBuiltinTable = {{
 }};
 // The rows only some presets have: zsh's alone, then `enable` and `history`,
 // zsh's and bash's, then bash's alone.
-inline constexpr size_t kZshBuiltins = 37;
-inline constexpr size_t kModuleBuiltins = 22;  // the last of them
+inline constexpr size_t kZshBuiltins = 38;
+inline constexpr size_t kModuleBuiltins = 23;  // the last of them
 inline constexpr size_t kSharedBuiltins = 2;
 inline constexpr size_t kBashBuiltins = 8;
 // The table without bash's own rows: what `help`, the completer and a shell in
@@ -1264,6 +1266,17 @@ builtin_result builtin_zstyle(shell_state& state, char** argv);
 builtin_result builtin_zparseopts(shell_state& state, char** argv);
 builtin_result builtin_zformat(shell_state& state, char** argv);
 builtin_result builtin_strftime(shell_state& state, char** argv);
+// zsh/sched. When the first command is due, in seconds since the epoch; zero
+// without one, which is all the line editor looks at.
+inline std::time_t next_scheduled = 0;
+builtin_result builtin_sched(shell_state& state, char** argv);
+// Takes the first command off the list if its time has come.
+[[nodiscard]] bool take_scheduled(tl::small_string& command);
+void forget_scheduled() noexcept;
+// Each entry of $zsh_scheduled_events.
+void each_scheduled(void (*see)(void*, std::string_view), void* ctx);
+// `zpty`'s commands belong to the shell that made them.
+void forget_ptys() noexcept;
 builtin_result builtin_zstat(shell_state& state, char** argv);
 builtin_result builtin_syserror(shell_state& state, char** argv);
 builtin_result builtin_sysread(shell_state& state, char** argv);

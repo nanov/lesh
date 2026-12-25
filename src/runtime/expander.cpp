@@ -4708,6 +4708,14 @@ bool expander::fetch_parameter(std::string_view name, std::string_view subscript
 	return true;
 }
 
+bool expander::left_to_read(std::string_view name, expansion_status& status) noexcept {
+	if (!_params.leaves_to_read(name))
+		return false;
+	_fatal_error = true;
+	status = expansion_status::expansion_error;
+	return true;
+}
+
 // zsh's `bad pattern: #a`, the error abort of `${x#pat}`, `case` and the
 // others. The other presets match nothing with one, as they did.
 void expander::refuse_pattern(std::string_view pattern) noexcept {
@@ -5318,7 +5326,7 @@ void quote_dollar(std::string_view w, bool control, tl::arena_array<char>& out) 
 // is quoted when it holds a special byte, and each `'` is `\'` - the most
 // readable spelling, as zsh's own. `(q+)` spells an unprintable byte as
 // `$'...'` instead.
-void quote_minimal(std::string_view w, bool extended, bool rc, tl::arena_array<char>& out) {
+[[gnu::noinline]] void quote_minimal(std::string_view w, bool extended, bool rc, tl::arena_array<char>& out) {
 	if (w.empty()) {
 		out.push('\'');
 		out.push('\'');
@@ -5903,11 +5911,8 @@ bool expander::expand_with_flags(const flag_spec& f, std::string_view rest, expa
 			// Rule 25: the value names the parameter.
 			const std::string_view joined = pin(join_words(words, " "));
 			words.truncate(0);
-			if (_params.leaves_to_read(joined)) [[unlikely]] {
-				_fatal_error = true;
-				status = expansion_status::expansion_error;
+			if (left_to_read(joined, status)) [[unlikely]]
 				return true;
-			}
 			is_array = false;
 			found = false;
 			const size_t n = joined.empty() ? 0 : parameter_name_length(joined);
@@ -5947,11 +5952,8 @@ bool expander::expand_with_flags(const flag_spec& f, std::string_view rest, expa
 					return true;
 				if (held_found && !held_array && held.size() == 1) {
 					const std::string_view v = held[0];
-					if (_params.leaves_to_read(v)) [[unlikely]] {
-						_fatal_error = true;
-						status = expansion_status::expansion_error;
+					if (left_to_read(v, status)) [[unlikely]]
 						return true;
-					}
 					const size_t k = v.empty() ? 0 : parameter_name_length(v);
 					if (k != 0 && (k == v.size() || (is_assignable_name(v.substr(0, k)) &&
 					                                 subscript_run(v, k, false) == v.size() &&
@@ -7243,11 +7245,8 @@ bool expander::expand_indirect(std::string_view spec, expand_context ctx,
 		status = expansion_status::expansion_error;
 		return true;
 	}
-	if (_params.leaves_to_read(target)) [[unlikely]] {
-		_fatal_error = true;
-		status = expansion_status::expansion_error;
+	if (left_to_read(target, status)) [[unlikely]]
 		return true;
-	}
 	status = expand_rebuilt({}, target, rest, ctx, out);
 	no_content = _saw_empty_at;  // `"${!r}"` with r='a[@]' and no element: no field
 	return true;

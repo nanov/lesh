@@ -464,6 +464,7 @@ add_library(lesh_runtime STATIC
 	src/runtime/url_quote.cpp
 	src/runtime/builtin_zselect.cpp
 	src/runtime/builtin_pcre.cpp
+	src/runtime/builtin_sched.cpp
 	src/runtime/builtin_zpty.cpp
 	src/runtime/builtin_zregexparse.cpp
 	src/runtime/terminfo.cpp

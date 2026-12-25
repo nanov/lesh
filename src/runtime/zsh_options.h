@@ -213,7 +213,7 @@ inline constexpr size_t kRowCount = kTable.size() + kLeshTable.size();
 // no restricted shell to promise.
 struct option_letter {
 	char letter;
-	std::string_view name;
+	char name[21];  // the text itself: a pointer is a relocation at startup
 };
 inline constexpr option_letter kLetters[] = {
 	{'0', "correct"}, {'1', "printexitvalue"}, {'2', "!badpattern"}, {'3', "!nomatch"},
@@ -233,10 +233,10 @@ inline constexpr option_letter kLetters[] = {
 [[nodiscard]] constexpr std::string_view option_of_letter(char letter, bool& on) noexcept {
 	for (const option_letter& row : kLetters)
 		if (row.letter == letter) {
-			if (!row.name.starts_with('!'))
+			if (row.name[0] != '!')
 				return row.name;
 			on = !on;
-			return row.name.substr(1);
+			return row.name + 1;
 		}
 	return {};
 }
@@ -432,7 +432,7 @@ inline uint16_t patterns_off = 0;
 // The option bits of this process's shell, for the plain matcher: a `(` that
 // came from a value is no group under shglob. Null without a shell.
 inline constinit const uint64_t* shell_flags = nullptr;
-inline constexpr std::array<std::string_view, 15> kPatternNames = {
+inline constexpr char kPatternNames[][4] = {
 	"|", "~", "(", "?", "*", "[", "<", "^", "#", "?(", "*(", "+(", "!(", "\\!(", "@("};
 
 // The options pattern_dialect reads, as a mask of the word, and their values

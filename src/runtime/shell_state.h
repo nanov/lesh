@@ -1395,7 +1395,7 @@ public:
 		argv, dirstack, funcstack, functrace, funcfiletrace, funcsourcetrace, eval_context,
 		history_words, reserved_words, dis_reserved_words,
 		// from here on, only with their module loaded
-		epochtime, errnos, none
+		scheduled, epochtime, errnos, none
 	};
 	[[nodiscard]] zsh_array zsh_array_named(std::string_view name) const {
 		return kZshArrayNames.may_have(name) && has_no_value(name) ? find_zsh_array(name)
@@ -3351,6 +3351,7 @@ private:
 		names.add("dirstack");
 		for (const std::string_view name :
 		     {"funcstack", "functrace", "funcfiletrace", "funcsourcetrace", "zsh_eval_context", "epochtime", "errnos",
+		      "zsh_scheduled_events",
 		      "historywords", "reswords", "dis_reswords"})
 			names.add(name);
 		return names;

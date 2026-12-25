@@ -10259,9 +10259,10 @@ bool tree_walking_executor::search_path_for(std::string_view name, bool standard
 // build's stack: see run_found_command.
 inline int tree_walking_executor::run_eval_operands(char* const* argv) {
 	size_t operand = first_operand(argv);
+	const char* const first = argv[operand];
 	// zsh drops a lone `-` before the operands.
-	if (argv[operand] != nullptr && std::string_view{argv[operand]} == "-" &&
-	    (operand == 1) && _state.like_zsh()) [[unlikely]]
+	if (operand == 1 && first != nullptr && first[0] == '-' && first[1] == '\0' &&
+	    _state.like_zsh()) [[unlikely]]
 		++operand;
 	tl::string joined;
 	for (size_t i = operand; argv[i] != nullptr; ++i) {
@@ -10269,8 +10270,7 @@ inline int tree_walking_executor::run_eval_operands(char* const* argv) {
 			joined += ' ';
 		joined += argv[i];
 	}
-	if (const char* const first = argv[first_operand(argv)];
-	    first != nullptr && first[0] == '-' && first[1] != '\0' && first[1] != '-' &&
+	if (first != nullptr && first[0] == '-' && first[1] != '\0' && first[1] != '-' &&
 	    _state.current_emulation().shell == emulation::bash) [[unlikely]] {
 		report("eval: -%c: invalid option", first[1]);
 		return 2;

@@ -215,7 +215,7 @@ protected:
 		write_executable(scratch.file("p_env"), "#!/usr/bin/env lesh\n" + body);
 		write_executable(scratch.file("p_abs"), "#!" + lesh + " -e\n" + body);
 		write_executable(scratch.file("p_sh"), "#!" + scratch.file("bin/sh") + "\n" + body);
-		write_executable(scratch.file("p_bad"), "#!" + lesh + " -Z\n" + body);
+		write_executable(scratch.file("p_bad"), "#!" + lesh + " -j\n" + body);
 		write_executable(scratch.file("p_nest"), "echo nested; ../p_nb \"$@\"\n");
 #if defined(__APPLE__)
 		// Shebang arguments past the first are macOS's: Linux passes the rest
@@ -264,7 +264,7 @@ protected:
 		// descriptors under -j) is in both reports alike.
 		EXPECT_NE(out.find(" 7 \n"), std::string::npos) << out;
 		EXPECT_NE(out.find("ppid=parent\npid=new\n"), std::string::npos);
-		EXPECT_NE(out.find("invalid option: -Z"), std::string::npos);
+		EXPECT_NE(out.find("invalid option: -j"), std::string::npos);
 	}
 };
 
@@ -316,6 +316,19 @@ TEST_F(ScriptInPlaceEquivalence, AStaleVerdictIsExeced) {
 // The whole point, asserted rather than assumed: the script's process shows
 // the parent's command line, because nothing exec'd. Under LESH_SCRIPT=exec
 // it shows its own.
+// `disable -p`, the commands of `sched` and those of `zpty` are the shell's own
+// (#347).
+TEST_F(ScriptInPlaceEquivalence, WhatThePatternsAndTheScheduleWere) {
+	write_executable(scratch.file("p_own"), "[[ ab == a* ]]; echo $?; sched; zmodload zsh/zpty; zpty; echo end\n");
+	write_executable(scratch.file("driver"),
+	                 "disable -p '*'; sched 1798222694000 far; zmodload zsh/zpty; zpty p sleep 1\n"
+	                 "./p_own; [[ ab == a* ]]; echo $?; sched -1; echo $?; zpty -d p # marker-330\n");
+	const report in_place = run_in("lesh", "", true, false);
+	const report exec = run_in("lesh", "", true, true);
+	EXPECT_EQ(in_place.out, exec.out);
+	EXPECT_NE(in_place.out.find("0\nend\n1\n0\n"), std::string::npos) << in_place.out;
+}
+
 TEST_F(ScriptInPlaceEquivalence, NothingIsExeced) {
 	write_executable(scratch.file("p_ps"), "ps -o args= -p $$\n");
 	write_executable(scratch.file("driver"), "./p_ps; v=$(./p_ps); echo \"$v\" # marker-330\n");

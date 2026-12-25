@@ -1273,6 +1273,18 @@ int event_loop::poll_timeout_ms() const noexcept {
 		if (due != clock::time_point::max() && (!soonest.has_value() || due < *soonest))
 			soonest = due;
 	}
+	if (runtime::next_scheduled != 0 && may_run_scheduled()) [[unlikely]] {
+		timespec wall{};
+		(void)::clock_gettime(CLOCK_REALTIME, &wall);
+		constexpr std::time_t kDay = 24 * 3600;
+		const std::time_t seconds =
+			std::clamp<std::time_t>(runtime::next_scheduled - wall.tv_sec, 0, kDay);
+		auto at = clock::now() + std::chrono::seconds{seconds};
+		if (seconds != 0)
+			at -= std::chrono::duration_cast<clock::duration>(std::chrono::nanoseconds{wall.tv_nsec});
+		if (!soonest.has_value() || at < *soonest)
+			soonest = at;
+	}
 	if (!soonest.has_value())
 		return -1;  // nothing waits on time; block until a topic speaks
 
@@ -1573,6 +1585,8 @@ turn_result event_loop::turn(int timeout_ms) {
 	// readable then.
 	if (descriptors != 0 && _events.empty() && !_exiting) [[unlikely]]
 		run_descriptor_handlers(descriptors_at, descriptors);
+	if (runtime::next_scheduled != 0 && _events.empty() && !_exiting && may_run_scheduled()) [[unlikely]]
+		run_scheduled();
 
 	// SWAPPED OUT BEFORE THE WALK, the way `drain_registry_effects` does it
 	// (#162). `handle` PUSHES onto `_events` - the shell reactor's `worker_result`
@@ -4371,6 +4385,20 @@ void event_loop::run_bound_function(const leshper::run_shell_function& request) 
 	// whatever the function left. The prompt in it is fresh too, which is the
 	// whole of `leshper reset-prompt`: `run_function` re-evaluated it on its way
 	// out, `cd` and all.
+}
+
+bool event_loop::may_run_scheduled() const noexcept {
+	return _phase == phase::editing && !_picking && !_decoder.pasting()
+	       && !_decoder.deadline().has_value() && !_state.keymaps.holding();
+}
+
+void event_loop::run_scheduled() {
+	tl::small_string command;
+	if (!runtime::take_scheduled(command))
+		return;
+	tl::small_string call{kScheduledCommand};
+	call.append(command.view());
+	run_bound_function(leshper::run_shell_function{std::move(call), _state.gen});
 }
 
 void event_loop::run_descriptor_handlers(int first, int count) {

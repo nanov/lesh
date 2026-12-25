@@ -1,6 +1,8 @@
 #include "runtime/script_host.h"
 
+#include "runtime/builtins.h"
 #include "runtime/signals.h"
+#include "runtime/zsh_options.h"
 #include "substrate/numeric.h"
 
 #include <cerrno>
@@ -301,6 +303,9 @@ void reset_process_for_fresh_image() noexcept {
 		(void)::sigaction(signo, &dfl, nullptr);
 	}
 	forget_pending_signals();
+	forget_scheduled();
+	forget_ptys();
+	zsh_opt::patterns_off = 0;
 
 	// stdio: whatever the parent left in a buffer was flushed before the fork,
 	// so a purge loses nothing an exec would have kept, and an input buffer (a

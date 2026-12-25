@@ -2055,6 +2055,9 @@ std::int32_t session::run_function(std::string_view name) {
 		if (!stays_for_jobs())
 			_loop.request_stop();
 		status = 0;
+	} else if (name.starts_with(kScheduledCommand)) {
+		_executor.begin_line();
+		status = _executor.run_input(name.substr(kScheduledCommand.size()));
 	} else if (runtime::run_bash_key_command(_state, name, [](void* self, std::string_view text) {
 		           auto& executor = *static_cast<runtime::tree_walking_executor*>(self);
 		           executor.begin_line();
@@ -2094,7 +2097,8 @@ std::int32_t session::run_function(std::string_view name) {
 	}
 	if (leaves())
 		_loop.request_stop();
-	_state.set_last_status(status_before);
+	else
+		_state.set_last_status(status_before);
 	// A hook makes the prompt again only when it asks, and what it asked for is
 	// what it had set at that moment (`PROMPT=x; zle reset-prompt; PROMPT=$old`).
 	if (!hook)

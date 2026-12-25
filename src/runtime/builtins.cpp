@@ -6820,7 +6820,7 @@ constexpr entry kBuiltins[] = {
 	{"rehash", zsh_hash_builtin}, {"zcompile", builtin_zcompile},
 	{"disable", builtin_disable}, {"zmodload", builtin_zmodload}, {"zstyle", builtin_zstyle},
 	{"zparseopts", builtin_zparseopts}, {"zformat", builtin_zformat},
-	{"strftime", builtin_strftime}, {"zstat", builtin_zstat}, {"stat", builtin_zstat},
+	{"sched", builtin_sched}, {"strftime", builtin_strftime}, {"zstat", builtin_zstat}, {"stat", builtin_zstat},
 	{"syserror", builtin_syserror}, {"sysread", builtin_sysread}, {"syswrite", builtin_syswrite},
 	{"sysopen", builtin_sysopen}, {"sysseek", builtin_sysseek}, {"zsystem", builtin_zsystem},
 	{"echoti", builtin_echoti}, {"echotc", builtin_echotc}, {"vared", builtin_vared},

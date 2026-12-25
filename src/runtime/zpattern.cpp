@@ -865,7 +865,7 @@ extended_pattern::ends extended_pattern::match_ends(std::string_view text, size_
 }
 
 size_t escape_disabled_patterns(std::string_view p, char* out) noexcept {
-	static_assert(zsh_opt::kPatternNames.size() == 15);
+	static_assert(std::size(zsh_opt::kPatternNames) == 15);
 	constexpr std::string_view kSingles = "|~(?*[<^#";
 	const uint16_t off = zsh_opt::patterns_off;
 	const auto is_off = [off](size_t row) { return (off >> row & 1u) != 0; };
