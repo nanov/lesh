@@ -5970,6 +5970,7 @@ bool shell_state::enter_layer() {
 	f.alias_mark = static_cast<uint32_t>(_layer_aliases.size());
 	f.positional_depth = _positional.depth();
 	f.options = option_state_now();
+	monitor_is_the_shells();
 	f.sticky = _sticky;
 	f.getopts_offset = _getopts_offset;
 	f.optind_writes = _optind_writes;

@@ -3672,6 +3672,34 @@ TEST_P(UiPtyJobs, ABuiltinThatWaitsStops) {
 	EXPECT_EQ(shell->count_of("[1]  + suspended"), 0u) << seen();
 }
 
+TEST_P(UiPtyJobs, MonitorIsOnAtAPromptAndTurnsOffWhereItMay) {
+	// `row-<name>:<$->:<set -o>:<whether a job leads a group>`.
+	const std::string say =
+		"say() { /bin/sleep 1000 & set -o > \"$HOME/o\"; [ $(ps -o pgid= -p $!) = $! ]; group=$?; "
+		"case $- in *m*) flag=m;; *) flag=no;; esac; "
+		"echo row-$1:$flag:$(grep monitor \"$HOME/o\" | tr -d ' \\t'):$group-; kill -9 $!; }";
+	const auto row = [&](std::string_view name, bool on) {
+		return shell->wait_for("row-" + std::string{name} + (on ? ":m:monitoron:0-" : ":no:monitoroff:1-"));
+	};
+	ASSERT_TRUE(run(say)) << seen();
+	ASSERT_TRUE(run("say a; set +m; say b; set +o monitor; say c; (echo sub-$-+)")) << seen();
+	// The editor's job control is not a line's to end (ADR-0015). A subshell has
+	// none, and zsh says so.
+	EXPECT_TRUE(row("a", true) && row("b", true) && row("c", true)) << seen();
+	EXPECT_TRUE(shell->wait_for("sub-bi+")) << seen();
+	for (const char* preset : {"bash", "sh"}) {
+		SCOPED_TRACE(preset);
+		start(preset);
+		ASSERT_TRUE(run(say)) << seen();
+		ASSERT_TRUE(run("say a; set +m; say b; set -m; say c; (set +e; say d)")) << seen();
+		EXPECT_TRUE(row("a", true) && row("b", false) && row("c", true)) << seen();
+		// Told from its parent, whose job control it does not have.
+		EXPECT_TRUE(shell->wait_for("row-d:m:monitoron:1-")) << seen();
+		ASSERT_TRUE(run("(set -m; say e)")) << seen();
+		EXPECT_TRUE(row("e", true)) << seen();
+	}
+}
+
 // ===========================================================================
 // SIGNAL KEYS TYPED AHEAD (#483)
 // ===========================================================================
@@ -3870,7 +3898,7 @@ TEST(UiPtyExecution, TailFollowOnAWatchWritesTheLineLongBeforeTheIntervalInBothM
 		shell_on_a_pty shell{home, "xterm-256color", execution};
 		ASSERT_TRUE(shell.alive()) << mode_name(execution);
 		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
-		shell.type("emulate bash; set -m; set +m; PS1='lesh''-test>'\r");
+		shell.type("emulate bash; set +m; PS1='lesh''-test>'\r");
 		ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << mode_name(execution);
 
 		shell.type("PATH=/nonexistent tail -f -s 60 " + log + "\r");

@@ -165,7 +165,10 @@ and singlecommand is never on, as lesh has no `-t`. Turning zle or monitor off
 is accepted as zsh accepts it and changes nothing, since a script cannot turn
 lesh's editor or job control off; the listing still shows them on. `set -m` and
 `set -o monitor` are POSIX's: in the bash and sh presets they turn job control
-on and off, in a script too (#275), as bash and dash do.
+on and off, in a script too (#275), as bash and dash do. At a prompt it starts
+on, in `$-` and in `set -o` as well, so `set +m` there works at once. A subshell
+shows it off in the zsh and lesh presets and as its parent has it in the other
+two, as each shell does.
 
 **zsh's alternative option names are aliases.** The twelve in zshoptions(1)'s
 OPTION ALIASES: `braceexpand` (`noignorebraces`), `dotglob`, `hashall`,
