@@ -517,7 +517,15 @@ private:
 	}
 
 	[[nodiscard]] reserved peek_reserved() const noexcept {
-		const reserved r = peek_reserved_word();
+		const token& t = peek();
+		if (t.kind != token_kind::word || t.is_error())
+			return reserved::none;
+		// A quoted or expanded word is never a keyword: `"if"` and `$x` are
+		// arguments however they spell out. flag_literal is exactly that test, and
+		// the lexer already computed it.
+		const reserved r = (t.flags & syntax::flag_literal) != 0
+		                       ? reserved_of(text_of_token(_index))
+		                       : reserved_without_flag();
 		if (r >= reserved::kw_end) [[unlikely]]
 			return gated_reserved(r);
 		return r;
@@ -532,19 +540,12 @@ private:
 		}
 	}
 
-	[[nodiscard]] reserved peek_reserved_word() const noexcept {
-		const token& t = peek();
-		if (t.kind != token_kind::word || t.is_error())
-			return reserved::none;
-		// A quoted or expanded word is never a keyword: `"if"` and `$x` are
-		// arguments however they spell out. flag_literal is exactly that test, and
-		// the lexer already computed it.
-		if ((t.flags & syntax::flag_literal) != 0)
-			return reserved_of(text_of_token(_index));
+	// Out of line: its buffer would cost every word asked a stack check.
+	[[nodiscard, gnu::noinline]] reserved reserved_without_flag() const noexcept {
 		// zsh's `disable -r`: unreserve took the flag away.
 		if ((_rare & rare_words_disabled) != 0 && _words->reserved_word_disabled(text_of_token(_index))) [[unlikely]]
 			return reserved::none;
-		// `[[` is flag_literal since #326 and takes the line above. Read by its
+		// `[[` is flag_literal since #326 and does not come here. Read by its
 		// text here as well, which any quoting at all makes something else.
 		if (text_of_token(_index) == "[[")
 			return reserved::kw_dlbracket;

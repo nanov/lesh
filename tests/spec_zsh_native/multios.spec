@@ -299,3 +299,11 @@ x=(a b); echo hi 2>$x; ls
 r=$?; cd /; rm -r $d; exit $r'
 echo "= $?"
 ) 2>&1 | sed -E 's/^([+]?)(zsh|lesh):/\1X:/'
+
+--- a target of one variable is that value, whatever its type
+(
+d=$(mktemp -d); cd $d; typeset -u U=ab; typeset -L4 l=abcdef; typeset -Z5 z=12; s='a b*'
+echo 1 >$U; echo 2 >$l; echo 3 >$z; echo 4 >$s; echo 5 >>$s; ls; cat <$s; x=$(<$U); echo $x
+f() { echo f >$1; }; f n; cat n; echo no >$nope; echo $?
+cd /; rm -r $d
+) 2>&1 | sed -E 's/^([+]?)(zsh|lesh):/\1X:/'

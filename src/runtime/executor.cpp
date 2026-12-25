@@ -610,9 +610,12 @@ bool report_bad_interpreter(const shell_state& state, const char* name, int fail
 		text = text.substr(0, text.find_first_of(" \t"));
 		if (text.empty())
 			return false;
+		// The usual unseen byte is a file's `\r`.
+		const bool cr = text.ends_with('\r');
+		text.remove_suffix(cr ? 1 : 0);
 		const char* const reason = std::strerror(failure);
-		report_zsh({}, "%s: bad interpreter: %.*s: %c%s", file, static_cast<int>(text.size()),
-		           text.data(), reason[0] | 0x20, reason + 1);
+		report_zsh({}, "%s: bad interpreter: %.*s%s: %c%s", file, static_cast<int>(text.size()),
+		           text.data(), cr ? "^M" : "", reason[0] | 0x20, reason + 1);
 		return true;
 	};
 	if (failure != ENOENT && failure != ENOEXEC)
@@ -786,42 +789,6 @@ bool tree_walking_executor::save_fd(int fd, tl::arena_array<saved_fd>* restore) 
 //
 // Called after fork and before exec for external commands, and around the call
 // for builtins - which run in this process and therefore need their fds put back.
-[[gnu::noinline]] bool tree_walking_executor::target_gives_fields(std::string_view text) const {
-	bool quoted = false;
-	for (size_t i = 0; i < text.size(); ++i) {
-		const char c = text[i];
-		if (c == '\\') {
-			++i;
-		} else if (c == '"') {
-			quoted = !quoted;
-		} else if (c == '\'' && !quoted) {
-			i = std::min(text.find('\'', i + 1), text.size());
-		} else if (c == '$' && i + 1 < text.size()) {
-			if (quoted) {
-				if (text.find('@', i) != std::string_view::npos)
-					return true;
-				continue;
-			}
-			const bool brace = text[i + 1] == '{';
-			const size_t from = i + (brace ? 2 : 1);
-			size_t length = 0;
-			while (from + length < text.size() && lesh::string_utils::is_valid_var_name_non_first_char( static_cast<unsigned char>(text[from + length])))
-				++length;
-			const char after = from + length < text.size() ? text[from + length] : '\0';
-			if (length == 0) {
-				if (brace || std::string_view{"@*=~^("}.find(after) != std::string_view::npos)
-					return true;
-				continue;
-			}
-			if ((brace && after != '}') || after == '[' || _state.opts().on(zsh_opt::opt::shwordsplit) ||
-			    _state.is_array(text.substr(from, length)))
-				return true;
-			i = from + length - 1;
-		}
-	}
-	return false;
-}
-
 bool tree_walking_executor::apply_redirection(const tree& t, node_index n,
                                               tl::arena_array<saved_fd>* restore,
                                               redirect_walk& walk) {
@@ -849,11 +816,15 @@ bool tree_walking_executor::apply_redirection(const tree& t, node_index n,
 	                    (op_token.kind == token_kind::great || op_token.kind == token_kind::dgreat ||
 	                     op_token.kind == token_kind::clobber || op_token.kind == token_kind::less) &&
 	                    !_state.opts().on(zsh_opt::opt::ignorebraces);
+	// The usual `>$log`: a scalar is the target as it stands.
+	std::string_view scalar;
+	const bool is_scalar = target_text.size() > 1 && target_text[0] == '$' &&
+	                       self.children_count == 1 && scalar_target(target_text.substr(1), scalar);
 	// zsh globs a file operator's target too; under nomatch (#338) one that
 	// matches nothing is an error, and one that matches is the file it names.
 	// And bash's `>"$@"` is as many targets as it has fields.
-	const bool globbed = !braced && self.children_count == 1 &&
-	                     (may_glob_target(target_text) ||
+	const bool globbed = !braced && !is_scalar && self.children_count == 1 &&
+	                     (may_glob_target(target_text, word_splits::any) ||
 	                      (_state.opts().on(zsh_opt::opt::basharrays) &&
 	                       target_text.find('@') != std::string_view::npos &&
 	                       target_text.find('$') != std::string_view::npos)) &&
@@ -872,6 +843,8 @@ bool tree_walking_executor::apply_redirection(const tree& t, node_index n,
 	}
 	if (!fields.empty()) [[unlikely]] {
 		// Started before the fork: the operand as the shell expanded it.
+	} else if (is_scalar) {
+		fields.push(scalar);
 	} else if (braced || process_sub) [[unlikely]] {
 		(void)ex.expand_word(t, t.child_of(self, 0), fields);
 	} else if (globbed) [[unlikely]] {
@@ -8003,7 +7976,33 @@ bool tree_walking_executor::bash_target_may_split(std::string_view text) const {
 	return false;
 }
 
-bool tree_walking_executor::may_glob(std::string_view text, bool splits) const noexcept {
+bool tree_walking_executor::scalar_target(std::string_view name, std::string_view& value) const {
+	if (!string_utils::is_valid_var_name_first_char(static_cast<unsigned char>(name[0])) ||
+	    _state.opts().on(zsh_opt::opt::globsubst) || _state.opts().on(zsh_opt::opt::shwordsplit))
+		return false;
+	for (const char c : name)
+		if (!string_utils::is_valid_var_name_non_first_char(static_cast<unsigned char>(c)))
+			return false;
+	return _state.lookup(name, value);
+}
+
+// `text[at]` is an unquoted `$`: whether it can give several words.
+[[gnu::noinline]] bool tree_walking_executor::gives_fields(std::string_view text,
+                                                           size_t at) const noexcept {
+	const bool brace = text[at + 1] == '{';
+	const size_t from = at + (brace ? 2 : 1);
+	size_t end = from;
+	while (end < text.size() && string_utils::is_valid_var_name_non_first_char(
+	                                static_cast<unsigned char>(text[end])))
+		++end;
+	const char after = end < text.size() ? text[end] : '\0';
+	if (end == from)
+		return brace || std::string_view{"@*=~^("}.find(after) != std::string_view::npos;
+	return (brace && after != '}') || after == '[' || _state.opts().on(zsh_opt::opt::shwordsplit) ||
+	       _state.is_array(text.substr(from, end - from));
+}
+
+bool tree_walking_executor::may_glob(std::string_view text, word_splits splits) const noexcept {
 	const bool values = _state.opts().on(zsh_opt::opt::globsubst);
 	for (size_t i = 0; i < text.size(); ++i) {
 		switch (text[i]) {
@@ -8019,6 +8018,8 @@ bool tree_walking_executor::may_glob(std::string_view text, bool splits) const n
 				for (++i; i < text.size() && text[i] != '"'; ++i)
 					if (text[i] == '\\')
 						++i;
+					else if (text[i] == '@' && splits != word_splits::none)
+						return true;  // `"${a[@]}"`
 				break;
 			case '`':
 				return true;
@@ -8028,6 +8029,9 @@ bool tree_walking_executor::may_glob(std::string_view text, bool splits) const n
 				if (i + 1 >= text.size())
 					break;
 				const char open = text[i + 1];
+				if (splits != word_splits::none && text.substr(i + 1, 2) != "((" &&
+				    (splits == word_splits::any || gives_fields(text, i)))
+					return true;
 				if (open != '{' && open != '(') {
 					++i;   // `$?`, `$#`, `$*`, or the first byte of a name
 					if (!string_utils::is_valid_var_name_first_char(static_cast<unsigned char>(open)))
@@ -8045,8 +8049,6 @@ bool tree_walking_executor::may_glob(std::string_view text, bool splits) const n
 					}
 					break;
 				}
-				if (splits && open == '(' && text.substr(i + 1, 2) != "((")
-					return true;
 				const char close = open == '{' ? '}' : ')';
 				int depth = 0;
 				for (++i; i < text.size(); ++i) {

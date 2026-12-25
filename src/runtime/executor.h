@@ -1022,21 +1022,25 @@ private:
 	}
 	// Whether a file redirection's target is globbed: where may_fail_to_match
 	// says so, and in bash wherever a pattern is written in it (#469).
-	[[nodiscard]] bool may_glob_target(std::string_view text) const noexcept {
+	// `any` takes every expansion for one that may give several words, `exact`
+	// asks whether the variable is an array.
+	enum class word_splits : uint8_t { none, any, exact };
+	[[nodiscard]] bool may_glob_target(std::string_view text,
+	                                   word_splits splits = word_splits::exact) const noexcept {
 		if (text.size() > 1 && text[0] == '=' && _state.opts().on(zsh_opt::opt::equals))
 			[[unlikely]]
 			return true;
 		// An unquoted `$(cmd)` splits into as many files as it names, and so does
 		// an array. zsh does neither, nor globs, without multios.
-		return (_state.opts().on(zsh_opt::opt::multios) &&
-		        ((_state.opts().on(zsh_opt::opt::nomatch) && may_glob(text, true)) ||
-		         (text.find('$') != std::string_view::npos && target_gives_fields(text)))) ||
+		return (_state.opts().on(zsh_opt::opt::multios) && may_glob(text, splits)) ||
 		       (_state.opts().on(zsh_opt::opt::basharrays) && bash_target_may_split(text));
 	}
-	// Whether an operand with a `$` can expand to several words.
-	[[nodiscard]] bool target_gives_fields(std::string_view text) const;
 	[[nodiscard]] bool bash_target_may_split(std::string_view text) const;
-	[[nodiscard]] bool may_glob(std::string_view text, bool splits = false) const noexcept;
+	[[nodiscard]] bool may_glob(std::string_view text,
+	                            word_splits splits = word_splits::none) const noexcept;
+	[[nodiscard]] bool gives_fields(std::string_view text, size_t at) const noexcept;
+	// Whether `$name` is one word whatever it holds, and that word.
+	[[nodiscard]] bool scalar_target(std::string_view name, std::string_view& value) const;
 	// zsh's cshnullglob (#338): a command, `for` list or array whose patterns
 	// all matched nothing fails as nomatch does, worded `no match`.
 	void check_csh_null_glob(expander& ex) noexcept {
