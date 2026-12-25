@@ -5876,7 +5876,7 @@ public:
 	[[nodiscard]] tl::buffer_pool& operator*() const noexcept { return *_pool; }
 
 private:
-	tl::unique<tl::buffer_pool>& _kept;
+	[[maybe_unused]] tl::unique<tl::buffer_pool>& _kept;
 	tl::unique<tl::buffer_pool> _pool;
 	[[maybe_unused]] char* _start;
 };
