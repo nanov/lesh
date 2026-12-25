@@ -428,7 +428,8 @@ void shell_state::unset_table_key(zsh_hash which, std::string_view key) {
 	}
 }
 
-const shell_state::function_listing& shell_state::computed_listing(std::string_view name) const {
+const shell_state::function_listing& shell_state::computed_listing(std::string_view name,
+                                                                 const char* beside) const {
 	const zsh_hash which = computed_hash_named(name);
 	if (which == zsh_hash::functions)
 		return functions_listing();
@@ -437,6 +438,8 @@ const shell_state::function_listing& shell_state::computed_listing(std::string_v
 	if (_table_listings == nullptr)
 		_table_listings = new table_listings;
 	function_listing& l = _table_listings->of[static_cast<size_t>(which)];
+	if (beside != nullptr && beside == l.values.data())
+		return l;
 	l.keys.clear();
 	l.key_ends.clear();
 	l.values.clear();

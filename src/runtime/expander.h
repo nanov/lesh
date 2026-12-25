@@ -115,6 +115,9 @@ struct parameter_value {
 	array_view elements;
 	bool is_array = false;
 	array_shape shape = array_shape::dense;
+	// THE ASKER'S: false when only `is_array` and `scalar` are read, so that
+	// `$commands` does not list every directory of PATH to say "an array" (#334).
+	bool wants_elements = true;
 	[[nodiscard]] bool is_hash() const noexcept { return shape == array_shape::hash; }
 };
 
@@ -155,10 +158,13 @@ public:
 		(void)name;
 		return false;
 	}
-	// A hash's keys, in the order lookup_value lists its values (#365).
+	// The keys of the hash whose `values` lookup_value listed, in their order
+	// (#365): `$commands` lists PATH's directories for the two of them once (#334).
 	// False when `name` is not a hash. Valid until the next write.
-	[[nodiscard]] virtual bool lookup_keys(std::string_view name, array_view& out) const {
+	[[nodiscard]] virtual bool lookup_keys(std::string_view name, const array_view& values,
+	                                       array_view& out) const {
 		(void)name;
+		(void)values;
 		(void)out;
 		return false;
 	}

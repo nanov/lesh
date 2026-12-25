@@ -3765,9 +3765,11 @@ template <bool Whole>
 		}
 		if (name != "LINENO") {
 			if (computed_hash(name)) [[unlikely]] {
-				const function_listing& l = computed_listing(name);
 				out.is_array = true;
 				out.shape = array_shape::hash;
+				if (!out.wants_elements)
+					return true;
+				const function_listing& l = computed_listing(name);
 				out.elements = {l.values.data(), l.value_ends.data(),
 				                static_cast<uint32_t>(l.value_ends.size())};
 				return true;
@@ -3793,9 +3795,11 @@ template <bool Whole>
 		return true;
 	const auto it = _vars.find(name);
 	if ((it == nullptr || !it->assigned) && computed_hash(name)) [[unlikely]] {
-		const function_listing& l = computed_listing(name);
 		out.is_array = true;
 		out.shape = array_shape::hash;
+		if (!out.wants_elements)
+			return true;
+		const function_listing& l = computed_listing(name);
 		out.elements = {l.values.data(), l.value_ends.data(),
 		                static_cast<uint32_t>(l.value_ends.size())};
 		return true;
@@ -4427,11 +4431,12 @@ bool shell_state::unset_key(std::string_view name, std::string_view key) {
 	return true;
 }
 
-bool shell_state::lookup_keys(std::string_view name, array_view& out) const {
+bool shell_state::lookup_keys(std::string_view name, const array_view& values,
+                              array_view& out) const {
 	name = read_name(name);
 	const auto it = _vars.find(name);
 	if ((it == nullptr || !it->assigned) && computed_hash(name)) [[unlikely]] {
-		const function_listing& l = computed_listing(name);
+		const function_listing& l = computed_listing(name, values.bytes);
 		out = {l.keys.data(), l.key_ends.data(), static_cast<uint32_t>(l.key_ends.size())};
 		return true;
 	}

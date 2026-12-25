@@ -563,7 +563,8 @@ public:
 	[[nodiscard]] bool names_hash(std::string_view name) const override {
 		return find_hash(name) || computed_hash(name);
 	}
-	[[nodiscard]] bool lookup_keys(std::string_view name, array_view& out) const override;
+	[[nodiscard]] bool lookup_keys(std::string_view name, const array_view& values,
+	                               array_view& out) const override;
 	[[nodiscard]] array_indices lookup_indices(std::string_view name) const override;
 
 	// A NAME'S WHOLE VALUE, put aside and put back - what an assignment that
@@ -3193,8 +3194,10 @@ private:
 	};
 	const function_listing& functions_listing() const;
 	const function_listing& options_listing() const;
-	// The listing a computed_hash name reads.
-	const function_listing& computed_listing(std::string_view name) const;
+	// The listing a computed_hash name reads: made anew, unless `beside` is the
+	// values of the one that is held.
+	const function_listing& computed_listing(std::string_view name,
+	                                         const char* beside = nullptr) const;
 	bool set_function_text(std::string_view name, std::string_view body, bool append);
 	[[nodiscard]] bool holds_hash(const variable& v) const noexcept {
 		return v.array_slot != 0 && storage_of(v).hash() != nullptr;
