@@ -9873,7 +9873,7 @@ expansion_status expander::expand_fields_then_braces(std::string_view text,
 			marked.push(text[from]);
 		put_mark(marks[k].c);
 		from = at + (marks[k].c == '.' ? 2 : 1);
-		if (marks[k].c == '{' || marks[k].c == ',')
+		if (marks[k].c != '.')
 			from = word_start(from);
 	}
 	for (; from < text.size(); ++from)
@@ -9918,6 +9918,7 @@ expansion_status expander::expand_fields_then_braces(std::string_view text,
 			continue;
 		}
 		tl::arena_array<char> word{_pool, static_cast<uint32_t>(field.size() + 16)};
+		size_t quoting = 0;  // backslashes of `field` that are not in fields[i]
 		for (size_t at = 0; at < field.size(); ++at) {
 			const char c = field[at];
 			if (at_brace_mark(field, at)) {
@@ -9935,8 +9936,19 @@ expansion_status expander::expand_fields_then_braces(std::string_view text,
 				continue;
 			}
 			char byte = c;
-			if (globs && c == '\\' && at + 1 < field.size() && !at_brace_mark(field, at + 1))
+			if (globs && c == '\\' && at + 1 < field.size() && !at_brace_mark(field, at + 1)) {
+				// Put there by quoting, or a value's own byte? The field has only the
+				// second: as many in a row there as here.
+				const std::string_view shown = fields[i].substr(std::min(at - quoting, fields[i].size()));
+				const auto run = [](std::string_view t) { return std::min(t.find_first_not_of('\\'), t.size()); };
+				if (run(shown) == run(field.substr(at))) {
+					word.push('\\');
+					word.push('\\');
+				} else {
+					++quoting;
+				}
 				byte = field[++at];
+			}
 			if (byte == '\n' || byte == '\0') {
 				for (const char q : byte == '\n' ? std::string_view{"$'\\n'"} : std::string_view{"$'\\0'"})
 					word.push(q);

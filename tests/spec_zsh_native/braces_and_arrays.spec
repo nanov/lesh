@@ -95,8 +95,8 @@ a=(1 2); s=xyz; print -r -- "$#a"{h,c} .$a[1]{h,c} .$#a[1]{h,c} $#a{,h} ${#a}{h,
 --- setopt nonomatch; a=(1 2); s=xyz; print -r -- .$#s{h,c} $#a{1..2} {$#a
 setopt nonomatch; a=(1 2); s=xyz; print -r -- .$#s{h,c} $#a{1..2} {$#a,b}x {$+a,b}x .$+a{h,c} .$+s{h,c} $#{h,c} $#a{[1],[2]} \$#a{h,c}
 
---- a=(1 2); print -r -- $$$#a{h,c} | tr -d 013-9
-a=(1 2); print -r -- $$$#a{h,c} | tr -d 013-9
+--- a=(1 2); x=($$$#a{h,c}); print -r -- ${x(@)#$$}
+a=(1 2); x=($$$#a{h,c}); print -r -- ${x[@]#$$}
 
 --- a=(1 2); print -r -- $$a{h,c} | tr -d 0-9
 a=(1 2); print -r -- $$a{h,c} | tr -d 0-9
@@ -193,3 +193,27 @@ setopt shwordsplit; a=(1 2); b=(p q); e=(); print -rl -- 1 x${^e}$b 2 x${^e}y 3 
 
 --- setopt globsubst nonomatch; : >x1; a=('*' '?'); print -r -- ${^a}"${^a
 setopt globsubst nonomatch; : >x1; a=('*' '?'); print -r -- ${^a}"${^a[@]}" ${^a}
+
+--- a=(ls); s=ls; e=(); print -rl -- {,x}=$a {,x}=$(echo ls) {,x}=ls$a(9) 
+a=(ls); s=ls; e=(); print -rl -- {,x}=$a {,x}=$(echo ls) {,x}=ls$a[9] {x=,}=$a; print -rl -- y{,x}=$a y{,x}~$a
+
+--- HOME=/hh; a=(ls); print -rl -- {,x}~$(echo) {,x}~/$a {,x}~$a(9)
+HOME=/hh; a=(ls); print -rl -- {,x}~$(echo) {,x}~/$a {,x}~$a[9]
+
+--- setopt shwordsplit; s='{m,n}'; print -rl -- {,x}=$s
+setopt shwordsplit; s='{m,n}'; print -rl -- {,x}=$s
+
+--- setopt globsubst nonomatch; a=('\' "'"); print -rl -- (ab)*{1..2}$bx${
+setopt globsubst nonomatch; a=('\' "'"); print -rl -- [ab]*{1..2}$bx${(j:,:)a}
+
+--- setopt globsubst nonomatch; a=('\*' 'a*'); print -rl -- ${^${(o)a}}$a{
+setopt globsubst nonomatch; a=('\*' 'a*'); print -rl -- ${^${(o)a}}$a{x} ${^a}{1,2}'*' "${a[1]}"*$a{1,2}
+
+--- setopt nonomatch; a=('\*' 'a\\*' '\'); print -rl -- $a*{1,2} "$a"*{1,2
+setopt nonomatch; a=('\*' 'a\\*' '\'); print -rl -- $a*{1,2} "$a"*{1,2} ${^a}{1,2}'\'* *'\*'$a{1,2}'\\'
+
+--- setopt globsubst nonomatch; a=('\*' 'a\\*' '\'); print -rl -- $a*{1,2}
+setopt globsubst nonomatch; a=('\*' 'a\\*' '\'); print -rl -- $a*{1,2} "$a"*{1,2} ${^a}{1,2}'\'* *'\*'${^a}{1,2}'\\'
+
+--- setopt globsubst nonomatch; : >'*1' >ab1; a=('\*'); print -rl -- $a{1,
+setopt globsubst nonomatch; : >'*1' >ab1; a=('\*'); print -rl -- $a{1,2} ${^a}{1,2}
