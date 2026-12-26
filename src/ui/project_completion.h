@@ -1,7 +1,8 @@
 #pragma once
 
 // WHAT A PROJECT'S OWN FILE NAMES (#407): the scripts of the nearest
-// `package.json`, for npm, yarn, pnpm and bun, each with the command it runs, and
+// `package.json`, for npm, yarn, pnpm and bun, each with the command it runs, the
+// packages it asks for, for `npm uninstall` and `update`, each with the version, and
 // the targets of the Makefile that make would read, each with its `## text`.
 //
 // READ, NEVER RUN: no npm and no make. A target that make only knows after working

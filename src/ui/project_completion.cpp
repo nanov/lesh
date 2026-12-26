@@ -44,6 +44,12 @@ public:
 		}
 	}
 	[[nodiscard]] bool empty() const noexcept { return _rows.empty(); }
+	// Without those that the line has already.
+	void offer(provider_sink& sink, const provider_request& request, std::size_t first) const {
+		for (const row& one : _rows)
+			if (!given_already(request, first, view(one.name)))
+				sink.add(view(one.name), pager_kind::word, view(one.description), one.origin);
+	}
 	void offer(provider_sink& sink) const {
 		std::uint32_t title = 0;
 		for (const row& one : _rows) {
@@ -92,10 +98,20 @@ private:
 
 // --- package.json --------------------------------------------------------------
 
-class package_scripts {
+struct package_names {
+	described_names scripts;
+	described_names packages;  // each with the version asked for
+
+	void clear() noexcept {
+		scripts.clear();
+		packages.clear();
+	}
+};
+
+class package_file {
 public:
-	// Those of the first `package.json` from `directory` upwards.
-	const described_names& in(std::string_view directory, const provider_request& request) {
+	// What the first `package.json` from `directory` upwards names.
+	const package_names& in(std::string_view directory, const provider_request& request) {
 		for (std::string_view at = directory;;) {
 			_path.assign(at == "/" ? std::string_view{} : at).append("/package.json");
 			if (!request.may_read(_path, true))
@@ -104,7 +120,7 @@ public:
 			if (now.exists()) {
 				if (_path != _read || !(now == _stamp))
 					read();
-				return _scripts;
+				return _names;
 			}
 			if (at.size() <= 1)
 				break;
@@ -112,60 +128,71 @@ public:
 			at = slash == 0 ? std::string_view{"/"} : at.substr(0, slash);
 		}
 		_read.clear();
-		_scripts.clear();
-		return _scripts;
+		_names.clear();
+		return _names;
 	}
 
 private:
 	void read() {
 		_read.assign(_path);
-		_scripts.clear();
+		_names.clear();
 		tl::small_string text;
 		if (!read_regular(_path, text, k_most_text, _stamp))
 			return;
 		std::string_view all{text};
 		if (all.starts_with("\xEF\xBB\xBF"))
 			all.remove_prefix(3);
-		const std::string_view scripts = rex::json_member(all, "scripts");
+		take(all, "scripts", _names.scripts);
+		for (const std::string_view one :
+		     {"dependencies", "devDependencies", "optionalDependencies", "peerDependencies"})
+			take(all, one, _names.packages);
+	}
+
+	// The members of `all`'s object `which` that are strings.
+	static void take(std::string_view all, std::string_view which, described_names& into) {
+		const std::string_view object = rex::json_member(all, which);
 		tl::small_string name;
-		tl::small_string command;
+		tl::small_string text;
 		std::string_view key;
 		std::string_view value;
-		for (std::size_t at = 0; rex::json_next_member(scripts, at, key, value);) {
+		for (std::size_t at = 0; rex::json_next_member(object, at, key, value);) {
 			name.clear();
-			command.clear();
-			// The quotes of the key stand around it in `scripts`.
-			if (rex::json_string({key.data() - 1, key.size() + 2}, name)
-			    && rex::json_string(value, command))
-				_scripts.add(name, command);
+			text.clear();
+			// The quotes of the key stand around it in `object`.
+			if (rex::json_string({key.data() - 1, key.size() + 2}, name) && rex::json_string(value, text))
+				into.add(name, text);
 		}
 	}
 
 	tl::small_string _path;
 	tl::small_string _read;
 	file_stamp _stamp;
-	described_names _scripts;
+	package_names _names;
 };
 
 struct manager_row {
 	std::string_view name;
 	std::string_view runs;         // the subcommands that take a script
+	std::string_view packages;     // and those that take packages the project has
 	std::string_view directories;  // the options whose value is where to look
 	std::string_view values;       // those that take another one
 	bool bare = false;             // a script is a command of its own
 };
 
 constexpr manager_row kManagers[] = {
-	{"npm", " run run-script rum urn ", " --prefix -C ", " -w --workspace ", false},
-	{"yarn", " run ", " --cwd ", " ", true},
-	{"pnpm", " run run-script ", " -C --dir ", " -F --filter ", true},
-	{"bun", " run ", " --cwd ", " -F --filter ", true},
+	{"npm", " run run-script rum urn ",
+	 " uninstall remove rm r un unlink update up upgrade udpate outdated ls list la ll explain why ",
+	 " --prefix -C ", " -w --workspace ", false},
+	{"yarn", " run ", " remove upgrade upgrade-interactive up why outdated ", " --cwd ", " ", true},
+	{"pnpm", " run run-script ",
+	 " remove rm uninstall un update up upgrade outdated list ls la ll why patch ", " -C --dir ", " -F --filter ", true},
+	{"bun", " run ", " remove rm update outdated why patch ", " --cwd ", " -F --filter ", true},
 };
 
 class scripts_provider final : public completion_provider {
 public:
 	bool complete(const provider_request& request, provider_sink& sink) const override {
-		static package_scripts scripts;
+		static package_file file;
 		const std::string_view command = request.command();
 		const manager_row* const row = std::find_if(
 			std::begin(kManagers), std::end(kManagers),
@@ -176,9 +203,11 @@ public:
 		if (!start_directory(request, where))
 			return false;
 		bool runs = false;
+		std::size_t packages = 0;  // where they begin
 		for (std::size_t i = 1; i < request.current; ++i) {
 			const std::string_view word = request.words[i];
-			if (word == "--")
+			// What is installed for every project is in no file of this one.
+			if (word == "--" || word == "-g" || word == "--global")
 				return false;
 			if (is_option(word)) {
 				const std::size_t equals = word.find('=');
@@ -195,13 +224,24 @@ public:
 					return false;
 				continue;
 			}
+			if (packages != 0)
+				continue;
+			if (!runs && listed(row->packages, word)) {
+				packages = i + 1;
+				continue;
+			}
 			if (runs || !listed(row->runs, word))
 				return false;
 			runs = true;
 		}
+		if (packages != 0) {
+			const described_names& found = file.in(where, request).packages;
+			found.offer(sink, request, packages);
+			return !found.empty();
+		}
 		if (!runs && !row->bare)
 			return false;
-		const described_names& found = scripts.in(where, request);
+		const described_names& found = file.in(where, request).scripts;
 		found.offer(sink);
 		if (runs) {
 			// `bun run` takes a file as well.

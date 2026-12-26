@@ -671,10 +671,14 @@ versions, `untap` the taps. They are the folders below `$HOMEBREW_PREFIX`, or be
 place brew has by default. `install` offers nothing: what could be installed is not in
 those folders.
 
-These lists are `background_names`: never read
+The lists of processes and of Homebrew are `background_names`: never read
 on a key but by the idle work in small pieces, while the Tab waits up to 400 ms as for
 git (#475); good for two seconds and until the next command; in no cache and no log; and
 nothing of them exists before the first Tab behind one of their commands.
+
+**A project's packages** (`src/ui/project_completion.cpp`): `npm uninstall`, `update`,
+`outdated` and their like, and those of yarn, pnpm and bun, offer what the nearest
+`package.json` asks for, with the version. Not with `-g`.
 
 ## An answer that comes after the list (#407)
 
