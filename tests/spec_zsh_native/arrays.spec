@@ -112,3 +112,6 @@ f=(a b c d e) g=(abc def); echo "${f[2,4]:1}|${f[2]:0:1}|${g[2]:1}|${g[-1]: -2:1
 --- a slice in a list, a loop and the positional parameters
 f=(a b c d e); g=("${f[@]:1:3}" "${f[@]:0:1}"); echo ${#g} $g
 for x in "${f[@]: -2}"; do echo $x; done; set -- "${f[@]:3}"; echo $# $1
+
+--- a star or an at sign after an array is text beside it
+a=(x y); echo "$a*" "$a@" $a@; touch y1 y2; echo $a*; f() { echo $a@$# $#@ $#*; }; f 1 2 3

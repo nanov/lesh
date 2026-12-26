@@ -2620,14 +2620,20 @@ expander::unbraced_tail expander::take_unbraced_tail(std::string_view text, size
 	}
 	// zsh's `$#*` and `$#@` count the positional parameters: `$(( $#*3 ))` is
 	// `${#*}3`. Not `$#-`, which zsh reads the same way, `$(( $#-1 ))` being
-	// the length of `$-` and a 1 - lesh keeps the count there.
-	if ((text[end] == '*' || text[end] == '@') && !_options.on(zsh_opt::opt::posixidentifiers)) {
+	// the length of `$-` and a 1 - lesh keeps the count there, and before a `?`,
+	// which arithmetic uses too. `$#$` is the length of `$$`, not before what
+	// makes the second `$` an expansion with brackets of its own.
+	const bool count = name == "#";
+	const bool pid = text[end] == '$' && (end + 1 >= text.size() ||
+	                                      (text[end + 1] != '(' && text[end + 1] != '{'));
+	if (count && (text[end] == '*' || text[end] == '@' || pid) &&
+	    !_options.on(zsh_opt::opt::posixidentifiers)) {
 		out.counted = text.substr(end, 1);
 		out.resume = static_cast<uint32_t>(end + 1);
 		return out;
 	}
 	const auto digit = [&](size_t at) { return text[at] >= '0' && text[at] <= '9'; };
-	const bool number = digit(end) && name == "#";  // `$#1`, `$#12`
+	const bool number = digit(end) && count;  // `$#1`, `$#12`
 	if (!number && !lesh::string_utils::is_valid_var_name_first_char(static_cast<unsigned char>(text[end])))
 		return out;
 	size_t e = end + 1;
