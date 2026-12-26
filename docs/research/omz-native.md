@@ -84,7 +84,7 @@ Most use for the least work first.
    used all day and did nothing. Built.
 2. **`take` and `extract`** (S, free). Built.
 3. **The `sudo` action** (S, free, no key by default). Built.
-4. `copypath`, `copyfile`, `clipcopy`, `clippaste` (S, free).
+4. `copypath`, `copyfile`, `clipcopy`, `clippaste` (S, free). Built.
 5. History expansion in the line editor: `!!`, `!$`, `!:s`, then `magic-space`
    and `hist_verify` (M, free: #347 wrote the expansion, the editor has to call
    it). The largest gap in daily use; `sudo !!` is what people know.

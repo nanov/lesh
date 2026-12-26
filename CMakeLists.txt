@@ -1155,6 +1155,7 @@ add_executable(lesh_tests
 	tests/unit/leshnici_builtins_tests.cpp
 	tests/unit/leshnici_git_tests.cpp
 	tests/unit/leshnici_function_tests.cpp
+	tests/unit/leshnici_clipboard_tests.cpp
 	tests/unit/leshnici_grep_tests.cpp
 	tests/unit/leshnici_git_cache_tests.cpp
 	tests/unit/leshtl_tests.cpp
