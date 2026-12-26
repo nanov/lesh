@@ -210,7 +210,8 @@ async_job w 'sleep .3; echo late'; async_job w 'echo early'; wait_for 10
 print -rl -- ${${(o)got}//|[01]$/|N}
 async_job w 'sleep 3; echo never'; sleep .1; async_flush_jobs w; sleep .1; n=0; got=()
 async_job w 'echo after flush'; wait_for 1; print -rl -- $got
-async_job w 'kill -TERM $$ 2>/dev/null; echo survived $(( $$ != '$$' ))'; sleep .3
+async_job w 'kill -TERM $$ 2>/dev/null; echo survived $(( $$ != '$$' ))'
+n=0; while zpty -t w && (( n++ < 500 )); do sleep .02; done
 zpty -t w; echo "alive $?"
 zpty -d w; echo "del $?"; zpty -t w 2>/dev/null; echo "gone $?"
 
