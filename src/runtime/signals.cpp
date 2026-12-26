@@ -1005,12 +1005,19 @@ bool signal_state::cannot_be_trapped(int signo) const {
 	// sigurg6-p.tst runs the testee as `sh -i` with SIGURG already ignored and
 	// requires `trap 'echo trapped' URG` to FIRE. Dropping this term would trade
 	// the four sig*2 files for the four sig*6 ones.
-	return _entries[signo].ignored_on_entry && !_interactive;
+	// An ignore the shell replaced while zsh's rule held is gone, and with it
+	// the reason to refuse.
+	return _entry_ignores_stay && _entries[signo].inherited_ignore_stands && !_interactive;
 }
 
 void signal_state::set_trap(int signo, std::string_view command) {
-	if (signo < 0 || signo >= kTrapConditions || cannot_be_trapped(signo))
+	if (signo < 0 || signo >= kTrapConditions)
 		return;
+	if (cannot_be_trapped(signo)) {
+		_entries[signo].command.assign(command);
+		_entries[signo].refused_ignore = false;
+		return;
+	}
 	_entries[signo].how = disposition::handler;
 	_entries[signo].hidden = false;
 	_entries[signo].command.assign(command);
@@ -1074,11 +1081,15 @@ void signal_state::set_restart(bool on) {
 }
 
 void signal_state::set_ignore(int signo) {
-	// `trap '' SIG` asks for the state such a signal is already in, so refusing it
-	// changes no behaviour - only what `trap` lists afterwards, which is the point:
-	// the listing must not name a disposition this shell set, because it did not.
-	if (signo < 0 || signo >= kTrapConditions || cannot_be_trapped(signo))
+	if (signo < 0 || signo >= kTrapConditions)
 		return;
+	// `trap '' SIG` asks for the state such a signal is already in, so refusing it
+	// changes only what `trap` lists.
+	if (cannot_be_trapped(signo)) {
+		_entries[signo].command.clear();
+		_entries[signo].refused_ignore = true;
+		return;
+	}
 	_entries[signo].how = disposition::ignore;
 	_entries[signo].command.clear();
 	_entries[signo].function = false;
@@ -1093,8 +1104,13 @@ void signal_state::reset(int signo) {
 	// script whose parent ignored SIGINT restored the default action, so the next
 	// `kill -s INT $$` - or a keyboard interrupt aimed at the parent's whole
 	// process group - terminated a shell POSIX says must survive.
-	if (signo < 0 || signo >= kTrapConditions || cannot_be_trapped(signo))
+	if (signo < 0 || signo >= kTrapConditions)
 		return;
+	if (cannot_be_trapped(signo)) {
+		_entries[signo].command.clear();
+		_entries[signo].refused_ignore = false;
+		return;
+	}
 	_entries[signo].how = disposition::default_action;
 	_entries[signo].command.clear();
 	_entries[signo].function = false;
@@ -1210,10 +1226,11 @@ void signal_state::reset_for_subshell(bool pipeline_stage) {
 	// requires it - while the actions themselves must no longer be taken. dash
 	// reports nothing here and is behind the standard on it.
 	//
-	// A signal ignored on entry needs nothing here and gets nothing: set_trap can
-	// never have made it a handler, so the loop below cannot reach it, and the
-	// kernel disposition it arrived with is still SIG_IGN. That is also how a CHILD
-	// shell learns the same fact - SIG_IGN survives execve, so the child's own
+	// A signal ignored on entry and never trapped needs nothing here and gets
+	// nothing: the kernel disposition it arrived with is still SIG_IGN. (zsh's
+	// `( )` and `$( )` put such signals back at their defaults, so a hangup ends a
+	// subshell of a script nohup started; lesh keeps the ignore.) That is also how
+	// a CHILD shell learns the same fact - SIG_IGN survives execve, so the child's own
 	// constructor rediscovers it rather than being told (issue #37).
 	//
 	// ISSUE #52, and it is the whole reason the interactive default is a separate

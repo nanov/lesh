@@ -69,12 +69,13 @@ assertion that settles it, which is the source to write them up from.
   `kill -s SIGURG` work; dash recognises only the unprefixed spellings POSIX lists
   and rejects both. bash, ksh, yash and zsh all accept the prefix, POSIX does not
   forbid the wider set, and no case in the conformance suite asserts rejection.
-- **`trap` lists nothing for a signal it cannot trap** (issue #37). A signal ignored
-  on entry to a non-interactive shell cannot be trapped or reset. dash and zsh
-  nevertheless accept the trap command, list it back, and then never run it; bash
-  records nothing and lists nothing, and lesh follows bash. A listing that names an
-  action the shell will not take is the same defect as a builtin that succeeds
-  without doing anything, and the listing is required to be re-inputtable.
+- **A signal ignored on entry cannot be trapped or reset in the sh and bash
+  presets** (issues #37, #495). That is POSIX's rule, and `trap` lists there what
+  dash and bash list: dash the action the script asked for, though it never runs,
+  bash every such signal as ignored. bash 5.3 lets `trap - SIG` end the ignore
+  while it goes on listing it; lesh keeps it. In the lesh and zsh presets a trap
+  on such a signal takes effect, as in zsh. zsh's `( )` and `$( )` also put an
+  untouched one back at its default; lesh leaves it ignored there.
 - **The "ignored on entry" rule applies only to a NON-interactive shell** (issue
   #37). POSIX XCU 2.11 scopes it that way; dash and bash both apply it to an
   interactive shell as well. The conformance suite agrees with POSIX rather than

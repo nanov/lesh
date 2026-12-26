@@ -67,3 +67,14 @@ echo 'false && true' >s
 (set -e; eval 'false && true'; echo no); echo $?
 (set -e; . ./s; echo no); echo $?
 (set -e; eval 'false && true' || echo yes)
+
+--- a signal ignored when the shell started cannot be trapped, and trap lists it so
+ln -s "$TESTEE" bash; trap '' INT USR1
+./bash -c 'trap; trap "echo got" INT; trap; kill -INT $$; echo end; trap -p INT; trap -P INT; trap "" INT; trap -p INT TERM'
+./bash -c '(trap "echo got" INT; trap; kill -INT $BASHPID; echo on); echo $(trap "echo got" USR1; kill -USR1 $BASHPID; echo on)'
+./bash -c 'trap "echo got" INT; ./bash -c "kill -INT \$\$; echo kept"; trap - INT; ./bash -c "kill -INT \$\$; echo kept"'
+
+--- trap - of a signal ignored at the start changes nothing [divergence: bash 5.3 then dies of the signal, which POSIX says must stay ignored, while it goes on listing it as ignored]
+ln -s "$TESTEE" bash; trap '' INT; ./bash -c 'trap - INT; kill -INT $$; echo alive'
+=== expect
+alive

@@ -245,3 +245,39 @@ TRAPDEBUG() { false; }; echo in; echo after
 
 --- a CHLD trap that starts a program ends
 TRAPCHLD() { /usr/bin/true; }; /usr/bin/true; echo end
+
+# A SIGNAL IGNORED WHEN THE SHELL STARTED (#495). POSIX's shells leave it alone
+# whatever `trap` says; zsh takes the trap like any other. `trap '' SIG` and a
+# second shell set it up.
+
+--- a trap on a signal that was ignored at the start takes effect
+trap '' INT HUP TERM; for s in INT HUP TERM; do "$TESTEE" -fc "trap 'echo got' $s; trap; kill -$s \$\$; echo end"; done
+trap '' USR1; "$TESTEE" -fc "trap '' USR1; trap; kill -USR1 \$\$; trap 'echo now' USR1; kill -USR1 \$\$; echo end"
+
+--- a TRAPxxx function does too
+trap '' INT TERM; "$TESTEE" -fc 'TRAPINT() { echo fn $1 }; trap; kill -INT $$; echo end'
+"$TESTEE" -fc 'zmodload zsh/system; (TRAPTERM() { echo fn $1; return 0 }; trap; kill -TERM $sysparams[pid]; echo on); echo end'
+
+--- trap - gives it the default action, which ends the shell
+trap '' INT; "$TESTEE" -fc 'trap - INT; kill -INT $$; echo no' 2>/dev/null; echo $?
+"$TESTEE" -fc 'trap "echo x" INT; trap - INT; trap; kill -INT $$; echo no' 2>/dev/null; echo $?
+"$TESTEE" -fc 'TRAPINT() { echo x }; unfunction TRAPINT; kill -INT $$; echo no' 2>/dev/null; echo $?
+"$TESTEE" -fc 'trap "echo x" INT; trap -; kill -INT $$; echo no' 2>/dev/null; echo $?
+
+--- a command inherits what the trap left
+trap '' INT; c='"$TESTEE" -fc "kill -INT \$\$; echo ignored"; echo $?'; export c
+"$TESTEE" -fc 'eval $c'; "$TESTEE" -fc "trap '' INT; eval \$c"; "$TESTEE" -fc 'trap "echo x" INT; eval $c' 2>/dev/null
+"$TESTEE" -fc 'trap - INT; eval $c' 2>/dev/null
+
+--- a subshell of such a trap has the default action, and may set its own
+trap '' INT; "$TESTEE" -fc 'zmodload zsh/system; trap "echo x" INT; (kill -INT $sysparams[pid]; echo no) 2>/dev/null; echo $?'
+"$TESTEE" -fc 'zmodload zsh/system; (trap "echo sub" INT; trap; kill -INT $sysparams[pid]; echo on); echo $(trap "echo cs" INT; trap; kill -INT $sysparams[pid]; echo on)'
+
+--- a trap set before emulate sh stays, and can still be changed
+trap '' INT; "$TESTEE" -fc 'trap "echo x" INT; emulate sh; trap; kill -INT $$; trap - INT; kill -INT $$; echo no' 2>/dev/null; echo $?
+
+--- the ignore of a signal nobody trapped goes on in a subshell [divergence: zsh's `( )` and `$( )` put it back at its default, so a hangup ends the subshells of a script that nohup started; lesh keeps it, as sh and bash do]
+trap '' HUP; "$TESTEE" -fc 'zmodload zsh/system; (kill -HUP $sysparams[pid]; echo kept); echo $(kill -HUP $sysparams[pid]; echo kept)'
+=== expect
+kept
+kept

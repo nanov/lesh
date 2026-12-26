@@ -3147,17 +3147,25 @@ void print_trap(const shell_state& state, int signo, bool include_default) {
 			print_single_quoted(action);
 		}
 	};
-	// A signal ignored on entry to a non-interactive shell prints NOTHING, with or
-	// without -p: there is no trap to report and nothing a caller could restore,
-	// since the condition cannot be changed. `trap -- - INT` would be worse than
-	// silence, because it names the default action for a signal that is ignored.
-	//
-	// This is a recorded divergence (ADR-0001). dash and zsh accept the trap
-	// command, list it, and then never run it; bash lists nothing and so does this.
-	// A listing that names an action the shell will not take is the same failure as
-	// a builtin that succeeds without doing anything.
-	if (sigs.cannot_be_trapped(signo))
+	// bash lists a signal with its SIG.
+	const bool prefix = signo != kExitTrap && signo < kMaxSignal &&
+	                    state.current_emulation().shell == emulation::bash;
+	const auto put_name = [&] {
+		std::printf(" %s%.*s\n", prefix ? "SIG" : "", static_cast<int>(name.size()), name.data());
+	};
+	// A signal ignored on entry, in a preset where that stands (#495). bash lists
+	// every one of them as ignored, whether or not a trap was asked for; dash lists
+	// what was asked for, though it has no effect. -p has nothing to add: the
+	// condition cannot be changed, so there is nothing to restore.
+	if (sigs.cannot_be_trapped(signo)) {
+		const std::string_view asked = prefix ? std::string_view{} : sigs.trap_command(signo);
+		if (!prefix && asked.empty() && !sigs.refused_ignore(signo))
+			return;
+		std::fputs("trap -- ", stdout);
+		put_action(asked);
+		put_name();
 		return;
+	}
 	switch (sigs.disposition_of(signo)) {
 		case disposition::ignore:
 			std::fputs("trap -- ", stdout);
@@ -3184,10 +3192,7 @@ void print_trap(const shell_state& state, int signo, bool include_default) {
 			break;
 		}
 	}
-	// bash lists a signal with its SIG.
-	const bool prefix = signo != kExitTrap && signo < kMaxSignal &&
-	                    state.current_emulation().shell == emulation::bash;
-	std::printf(" %s%.*s\n", prefix ? "SIG" : "", static_cast<int>(name.size()), name.data());
+	put_name();
 }
 
 // True for an unsigned decimal integer. POSIX: when `trap`'s first operand is one,
@@ -3302,7 +3307,9 @@ void list_signals() {
 			status = 1;
 		} else if (!actions) {
 			print_trap(state, signo, false);
-		} else if (const std::string_view command = state.signals().trap_command(signo);
+		} else if (const std::string_view command = state.signals().cannot_be_trapped(signo)
+		                                                ? std::string_view{}
+		                                                : state.signals().trap_command(signo);
 		           !command.empty() || state.signals().disposition_of(signo) == disposition::ignore) {
 			std::fwrite(command.data(), 1, command.size(), stdout);
 			std::fputc('\n', stdout);

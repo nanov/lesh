@@ -275,23 +275,55 @@ TEST(Signals, ASignalIgnoredOnEntryCannotBeTrappedOrReset) {
 	const saved_disposition guard{SIGUSR1};
 	guard.ignore();
 	signal_state s;  // its constructor is what reads "how the process started"
+	s.set_entry_ignores_stay(true);  // the sh and bash presets
 
 	ASSERT_TRUE(s.cannot_be_trapped(SIGUSR1));
 
 	s.set_trap(SIGUSR1, "echo handler");
 	EXPECT_EQ(s.disposition_of(SIGUSR1), disposition::default_action);
-	EXPECT_EQ(s.trap_command(SIGUSR1), "")
-		<< "nothing may be recorded, because nothing may be reported by `trap`";
+	EXPECT_EQ(s.trap_command(SIGUSR1), "echo handler") << "what dash lists";
 
 	s.set_ignore(SIGUSR1);
 	EXPECT_EQ(s.disposition_of(SIGUSR1), disposition::default_action);
+	EXPECT_TRUE(s.refused_ignore(SIGUSR1));
 
 	s.reset(SIGUSR1);
+	EXPECT_EQ(s.trap_command(SIGUSR1), "");
+	EXPECT_FALSE(s.refused_ignore(SIGUSR1));
 	// The assertion that actually matters. The kernel disposition is what a CHILD
 	// shell inherits across fork and execve, and it is how that child discovers the
 	// same fact about itself - so if reset() had reached sigaction here, every
 	// `target=child` and `target=exec` case in the sig*2 files would still fail.
 	EXPECT_EQ(guard.installed(), reinterpret_cast<void*>(SIG_IGN));
+}
+
+TEST(Signals, InZshATrapReplacesAnIgnoreGivenOnEntry) {
+	// #495. The default is the lesh preset's rule, which is zsh's.
+	const saved_disposition guard{SIGUSR1};
+	guard.ignore();
+	signal_state s;
+
+	EXPECT_FALSE(s.cannot_be_trapped(SIGUSR1));
+	EXPECT_TRUE(s.ignore_reaches_command(SIGUSR1));
+	s.set_trap(SIGUSR1, "echo handler");
+	EXPECT_EQ(s.disposition_of(SIGUSR1), disposition::handler);
+	EXPECT_NE(guard.installed(), reinterpret_cast<void*>(SIG_IGN));
+	EXPECT_FALSE(s.ignore_reaches_command(SIGUSR1));
+
+	// `emulate sh` after it: the ignore is gone, so the trap can still go.
+	s.set_entry_ignores_stay(true);
+	EXPECT_FALSE(s.cannot_be_trapped(SIGUSR1));
+	s.reset(SIGUSR1);
+	EXPECT_EQ(guard.installed(), reinterpret_cast<void*>(SIG_DFL));
+}
+
+TEST(Signals, InZshAnUntouchedIgnoreGoesOnInASubshell) {
+	const saved_disposition guard{SIGUSR1};
+	guard.ignore();
+	signal_state s;
+	s.reset_for_subshell();
+	EXPECT_EQ(guard.installed(), reinterpret_cast<void*>(SIG_IGN));
+	EXPECT_TRUE(s.ignore_reaches_command(SIGUSR1));
 }
 
 TEST(Signals, AnInteractiveShellMayStillTrapASignalIgnoredOnEntry) {
@@ -303,6 +335,7 @@ TEST(Signals, AnInteractiveShellMayStillTrapASignalIgnoredOnEntry) {
 	const saved_disposition guard{SIGUSR1};
 	guard.ignore();
 	signal_state s;
+	s.set_entry_ignores_stay(true);
 	s.set_interactive(true);
 
 	EXPECT_FALSE(s.cannot_be_trapped(SIGUSR1));
@@ -330,6 +363,7 @@ TEST(Signals, IgnoredOnEntrySurvivesASubshell) {
 	const saved_disposition guard{SIGUSR1};
 	guard.ignore();
 	signal_state s;
+	s.set_entry_ignores_stay(true);
 
 	s.reset_for_subshell();
 
@@ -345,6 +379,7 @@ TEST(Signals, TheEXITConditionIsNeverLockedByTheRule) {
 	// must keep working. An off-by-one that let 0 test as "ignored on entry" would
 	// disable every EXIT trap in the shell.
 	signal_state s;
+	s.set_entry_ignores_stay(true);
 	EXPECT_FALSE(s.cannot_be_trapped(kExitTrap));
 	s.set_trap(kExitTrap, "echo bye");
 	EXPECT_EQ(s.disposition_of(kExitTrap), disposition::handler);
@@ -460,6 +495,7 @@ TEST(Signals, ASubshellTakesTheDefaultActionBackButKeepsTheRightToTrap) {
 	const saved_disposition usr1{SIGUSR1};
 	usr1.ignore();
 	signal_state s;
+	s.set_entry_ignores_stay(true);
 	s.set_interactive(true);
 	ASSERT_EQ(guard.terminate().installed(), reinterpret_cast<void*>(SIG_IGN));
 

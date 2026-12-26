@@ -7269,6 +7269,7 @@ void shell_state::set_patterns_off(uint16_t off) noexcept {
 // the preset is lesh's, not zsh's bash = sh. `banghist` at a prompt only, as
 // bash's histexpand (#469).
 void shell_state::install_emulation(emulation_mode mode) {
+	_signals.set_entry_ignores_stay(mode.shell == emulation::sh || mode.shell == emulation::bash);
 	note_option_write();
 	note_context_change();
 	static constexpr auto banghist = static_cast<size_t>(zsh_opt::row("banghist"));

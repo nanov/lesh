@@ -107,6 +107,12 @@ public:
 	// Whether ZERR was last set under bash's spelling, `ERR`, which is the name
 	// `trap` lists it under then.
 	void set_err_spelling(bool err) noexcept { _err_spelling = err; }
+	// Whether a signal ignored when the shell started stays so whatever `trap`
+	// says, as POSIX has it: the sh and bash presets. In zsh and its presets a
+	// trap takes effect like any other (#495).
+	void set_entry_ignores_stay(bool stay) noexcept { _entry_ignores_stay = stay; }
+	// `trap '' SIG` was asked for where it cannot have an effect.
+	[[nodiscard]] bool refused_ignore(int signo) const noexcept { return _entries[signo].refused_ignore; }
 
 	// THE DEBUG TRAP'S BYTE (#428): 0 unless DEBUG has an action, and then
 	// which shell's reading of it the executor takes. zsh runs it before each
@@ -394,6 +400,9 @@ private:
 		bool inherited_ignore_stands = false;
 		// A TRAPxxx function's trap: see set_function_trap.
 		bool function = false;
+		// `trap '' SIG` was refused (cannot_be_trapped). With `command`, what the
+		// script asked for, which dash lists though it has no effect.
+		bool refused_ignore = false;
 		// EXIT only: see exit_level.
 		uint32_t level = 0;
 	};
@@ -444,6 +453,7 @@ private:
 	bool _interactive_defaults = false;
 	bool _catches_hangup = false;
 	bool _err_spelling = false;
+	bool _entry_ignores_stay = false;
 	bool _restart_off = false;
 	// Inside a layer: a trap changes the table and never the kernel (see
 	// saved_table).

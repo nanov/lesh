@@ -85,7 +85,8 @@ trap : STOP TSTP TTIN TTOU; echo $?
 # SIGURG is ALREADY ignored, which no `sh -c` snippet can create for itself - so
 # the case ignores the signal and then re-invokes `$TESTEE`, and the comparison
 # stays honest because dash does the same to dash. Without $TESTEE (#41) this rule
-# cannot be expressed differentially at all.
+# cannot be expressed differentially at all. It is run as `sh`: the rule is the sh
+# and bash presets', and a plain lesh traps the signal, as zsh does (#495).
 #
 # The interactive half of the rule is deliberately NOT here. dash applies the rule
 # to `sh -i` as well and POSIX does not, so a differential case would only assert
@@ -93,33 +94,37 @@ trap : STOP TSTP TTIN TTOU; echo $?
 # interactively with SIGURG ignored and requires the trap to fire.
 
 --- a signal ignored on entry cannot be RESET, which is the half that killed the shell
-trap '' INT; "$TESTEE" -c 'trap - INT; kill -s INT $$; echo survived-reset'; echo "status=$?"
+ln -s "$TESTEE" sh; trap '' INT; ./sh -c 'trap - INT; kill -s INT $$; echo survived-reset'; echo "status=$?"
 
 --- a signal ignored on entry cannot be TRAPPED, so the handler never runs
-trap '' INT; "$TESTEE" -c 'trap "echo trapped" INT; kill -s INT $$; echo after'
+ln -s "$TESTEE" sh; trap '' INT; ./sh -c 'trap "echo trapped" INT; kill -s INT $$; echo after'
 
 --- trap on such a signal still reports success, because POSIX asks for no error
-trap '' URG; "$TESTEE" -c 'trap "echo x" URG; echo $?; trap - URG; echo $?'
+ln -s "$TESTEE" sh; trap '' URG; ./sh -c 'trap "echo x" URG; echo $?; trap - URG; echo $?'
 
 --- the rule survives a subshell, where an ordinary handler would not
-trap '' URG; "$TESTEE" -c '( trap "echo trapped" URG; kill -s URG $$; echo after )'
+ln -s "$TESTEE" sh; trap '' URG; ./sh -c '( trap "echo trapped" URG; kill -s URG $$; echo after )'
 
 --- a child shell inherits SIG_IGN and so discovers the rule for itself
-trap '' URG; "$TESTEE" -c '"$TESTEE" -c "trap \"echo trapped\" URG; kill -s URG \$\$; echo after"'
+ln -s "$TESTEE" sh; trap '' URG; ./sh -c './sh -c "trap \"echo trapped\" URG; kill -s URG \$\$; echo after"'
 
 --- exec carries it, because SIG_IGN survives execve
-trap '' INT; "$TESTEE" -c 'exec "$TESTEE" -c "trap - INT; kill -s INT \$\$; echo survived-exec"'
+ln -s "$TESTEE" sh; trap '' INT; ./sh -c 'exec ./sh -c "trap - INT; kill -s INT \$\$; echo survived-exec"'
 
 --- the rule is per signal: another signal in the same shell traps normally
-trap '' URG; "$TESTEE" -c 'trap "echo trapped" USR1; kill -s USR1 $$; echo after'
+ln -s "$TESTEE" sh; trap '' URG; ./sh -c 'trap "echo trapped" USR1; kill -s USR1 $$; echo after'
 
 --- an EXIT trap is unaffected, since EXIT has no inherited disposition
-trap '' INT; "$TESTEE" -c 'trap "echo bye" EXIT; echo hi'
+ln -s "$TESTEE" sh; trap '' INT; ./sh -c 'trap "echo bye" EXIT; echo hi'
 
---- trap lists nothing for a signal it cannot trap [divergence: dash and zsh accept the trap command, list it back, and then never run it; bash lists nothing and lesh follows bash, because a listing that names an action the shell will not take is the same defect as a builtin that succeeds without doing anything. See ADR-0001.]
-trap '' URG; "$TESTEE" -c 'trap "echo x" URG; trap; echo end'
-=== expect
-end
+--- trap lists what was asked for, though it has no effect
+ln -s "$TESTEE" sh; trap '' INT URG
+./sh -c 'trap "echo x" INT; trap; kill -s INT $$; echo end; trap "" INT; trap; trap - INT; trap; echo gone'
+./sh -c '(trap "echo x" INT; trap); echo $(trap "echo y" URG; trap)'
+
+--- a child of such a shell is still ignoring the signal
+ln -s "$TESTEE" sh; trap '' INT
+./sh -c 'trap "echo x" INT; ./sh -c "kill -s INT \$\$; echo kept"; trap - INT; ./sh -c "kill -s INT \$\$; echo kept"; echo end'
 
 # ISSUE #52. POSIX XCU 2.11's third rule: an INTERACTIVE shell ignores SIGQUIT and
 # SIGTERM and catches SIGINT, so a keyboard interrupt or a stray `kill` abandons the
