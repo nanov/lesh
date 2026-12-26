@@ -137,6 +137,10 @@ std::size_t in_use() noexcept {
 std::size_t in_use() noexcept { return SIZE_MAX; }
 #endif
 
+// So much of what malloc keeps is not counted. Past it the freed blocks count as
+// held, whatever malloc does with them.
+constexpr std::size_t kKept = std::size_t{512} << 20;
+
 struct standing {
 	std::size_t most;
 	std::size_t held;
@@ -144,7 +148,7 @@ struct standing {
 standing measure() noexcept {
 	std::size_t now = held();
 	if (now > (g_given != 0 ? g_base + g_given / 2 : share_of(g_installed, true) / 2))
-		now = std::min(now, in_use());
+		now = std::max(std::min(now, in_use()), now - std::min(now, kKept));
 	if (g_given != 0)
 		return {g_given, now > g_base ? now - g_base : 0};
 	// The system is asked only where its answer matters.
