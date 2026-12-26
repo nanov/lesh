@@ -36,6 +36,8 @@ import sys
 import tempfile
 import time
 
+import memory_guard
+
 MARK = b"\x1b[?2004h"  # the editor enables bracketed paste when the prompt is up
 
 
@@ -172,7 +174,7 @@ def read_until(fd, marker, timeout=10.0):
 
 
 def stop(pid, fd):
-    os.kill(pid, 9)
+    memory_guard.kill_session(pid)
     os.waitpid(pid, 0)
     os.close(fd)
 
@@ -180,10 +182,11 @@ def stop(pid, fd):
 def start_once(lesh, root, case):
     t0 = time.perf_counter()
     pid, fd = spawn(lesh, root, case)
-    read_until(fd, MARK)
-    elapsed = (time.perf_counter() - t0) * 1000
-    stop(pid, fd)
-    return elapsed
+    try:
+        read_until(fd, MARK)
+        return (time.perf_counter() - t0) * 1000
+    finally:
+        stop(pid, fd)
 
 
 # Each listing is filtered to the generated names and summarised as a line
@@ -256,6 +259,7 @@ def main():
                         help="time setting the README's prompt SETS times (default 1,000): "
                              "`prompt` in .leshrc against `P.set` in init.lua (#284)")
     args = parser.parse_args()
+    memory_guard.start()
 
     lesh = os.path.abspath(args.lesh)
     if not os.access(lesh, os.X_OK):

@@ -20,11 +20,12 @@ import concurrent.futures
 import os
 import random
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+import memory_guard
 
 ROOT = Path(__file__).resolve().parent.parent
 UTF8, C = "en_US.UTF-8", "C"
@@ -291,10 +292,7 @@ def run_group(command, timeout, **how):
     try:
         out, err = child.communicate(timeout=timeout)
     finally:
-        try:
-            os.killpg(child.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):  # nothing left of it
-            pass
+        memory_guard.kill_session(child.pid)
         child.wait()
     return subprocess.CompletedProcess(command, child.returncode, out, err)
 
@@ -355,6 +353,7 @@ def main():
     parser.add_argument("--only", help="cases whose line holds this text")
     parser.add_argument("--no-fixed", action="store_true")
     options = parser.parse_args()
+    memory_guard.start()
     lesh = str(Path(options.lesh).resolve())
 
     greps = {}

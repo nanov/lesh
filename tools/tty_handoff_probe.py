@@ -50,6 +50,8 @@ import tempfile
 import termios
 import time
 
+import memory_guard
+
 TIMEOUT = 20.0
 
 
@@ -134,10 +136,7 @@ class Shell:
 			self.pump(0.5)
 		except OSError:
 			pass
-		try:
-			os.kill(self.pid, signal.SIGKILL)
-		except ProcessLookupError:
-			pass
+		memory_guard.kill_session(self.pid)
 		try:
 			os.waitpid(self.pid, 0)
 		except ChildProcessError:
@@ -155,6 +154,7 @@ def check(name, ok, detail=""):
 
 
 def main():
+	memory_guard.start()
 	path = sys.argv[1] if len(sys.argv) > 1 else "./build/release/lesh"
 	path = os.path.abspath(path)
 	py = sys.executable

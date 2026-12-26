@@ -1302,12 +1302,22 @@ target_compile_definitions(lesh_tests PRIVATE LESH_IDLE_PROCESS="$<TARGET_FILE:l
 add_dependencies(lesh_tests lesh_idle_process)
 add_dependencies(lesh_tests lesh)
 
-add_test(NAME lesh_tests COMMAND lesh_tests)
+# WITH A LIMIT ON THE MEMORY OF ALL IT STARTS (#493): one shell that reads output
+# without an end takes the machine down before any timeout.
+find_package(Python3 COMPONENTS Interpreter)
+set(LESH_GUARDED "")
+if(Python3_Interpreter_FOUND)
+	set(LESH_GUARDED ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tools/memory_guard.py run)
+	add_test(NAME memory_guard
+		COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tools/memory_guard_test.py)
+endif()
+
+add_test(NAME lesh_tests COMMAND ${LESH_GUARDED} $<TARGET_FILE:lesh_tests>)
 
 # The cases that nest, once more on the stack a user has (#485): ctest raises its
 # own limit to the maximum, 64 MB on macOS, and what it starts inherits that.
 add_test(NAME lesh_tests_users_stack
-	COMMAND /bin/sh -c "ulimit -S -s 8176 && exec \"$1\" \"$2\"" sh $<TARGET_FILE:lesh_tests>
+	COMMAND ${LESH_GUARDED} /bin/sh -c "ulimit -S -s 8176 && exec \"$1\" \"$2\"" sh $<TARGET_FILE:lesh_tests>
 		"--gtest_filter=LuaBindings.Cmd*:ExecutorTest.FunctionNest*:ExecutorTest.EvalRecursion*:ExecutorTest.CompoundCommandsNested*:ConditionalParse.*:ArithmeticTest.*Nesting*:ArithmeticRecursion.*:ParserTest.Nesting*:ParserTest.ACopied*")
 
 # THE LSan POSITIVE CONTROL (#198). `FiberLsan.ABlockHeldOnlyByAParkedFiberStackIsNotReported`
@@ -1380,7 +1390,6 @@ target_link_libraries(lesh_header_self_containment PRIVATE lesh_leshnici lesh_lu
 # generator emits from the vendored UCD (#108). The 766 conformance cases prove
 # the rules agree with the table; only this proves the table agrees with Unicode.
 # A hand-edited or half-regenerated table is a wrong answer that still compiles.
-find_package(Python3 COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
 	add_test(NAME unicode_tables_current
 		COMMAND ${Python3_EXECUTABLE}

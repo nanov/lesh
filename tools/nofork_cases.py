@@ -36,6 +36,8 @@ import sys
 import tempfile
 import time
 
+import memory_guard
+
 CASES = [
     ("1 $(echo | sed)", "s=abc", 'x=$(echo "$s" | sed \'s/a/b/\')', 'printf "%s\\n" "$x"'),
     ("2 $(printf|grep|cut)", "", "x=$(printf '%s\\n' a b c | grep b | cut -c1)", 'printf "%s\\n" "$x"'),
@@ -74,8 +76,8 @@ def process_cap(spare):
 
 
 def run(argv, env, script, cwd, cap):
-    return subprocess.run(argv + ["-c", script], env=env, cwd=cwd, capture_output=True,
-                          stdin=subprocess.DEVNULL, preexec_fn=cap, timeout=600)
+    return memory_guard.run(argv + ["-c", script], 600, env=env, cwd=cwd, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, preexec_fn=cap)
 
 
 def check(args, env_file, cwd, cap):
@@ -187,6 +189,7 @@ def main():
     p.add_argument("--spare", type=int, default=256, help="processes allowed above the current count")
     p.add_argument("--check-only", action="store_true")
     args = p.parse_args()
+    memory_guard.start()
     for path in (args.lesh, args.zsh):
         if not os.access(path, os.X_OK):
             print(f"nofork_cases: {path} is not executable"

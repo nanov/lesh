@@ -49,6 +49,8 @@ import time
 from fcntl import ioctl
 from pathlib import Path
 
+import memory_guard
+
 HERE = Path(__file__).resolve().parent
 BASELINE = HERE / "vitals.baseline"
 CONFIG = HERE / "vitals_init.lua"
@@ -305,6 +307,7 @@ def main():
 	ap.add_argument("binary", nargs="?", default=str(DEFAULT_BINARY))
 	ap.add_argument("--update", action="store_true", help="write what was measured as this machine's baseline")
 	args = ap.parse_args()
+	memory_guard.start()
 
 	if sys.platform != "darwin":
 		print("vitals: skipped (not macOS)")

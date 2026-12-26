@@ -35,7 +35,6 @@ import pty
 import re
 import select
 import shutil
-import signal
 import struct
 import subprocess
 import sys
@@ -43,8 +42,10 @@ import tempfile
 import termios
 import time
 
+import memory_guard
+
 TIMEOUT = 20.0
-ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[()][A-Za-z0-9]|\x1b[=>]|\r")
+ANSI = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?<=>]*[ -/]*[@-~]|\x1b[()][A-Za-z0-9]|\x1b[=>]|\r")
 
 
 def find_tool(name, extra=()):
@@ -171,10 +172,7 @@ class Shell:
 			self.pump(0.5)
 		except OSError:
 			pass
-		try:
-			os.kill(self.pid, signal.SIGKILL)
-		except ProcessLookupError:
-			pass
+		memory_guard.kill_session(self.pid)
 		try:
 			os.waitpid(self.pid, 0)
 		except ChildProcessError:
@@ -231,6 +229,7 @@ def seed_atuin(env, command):
 
 
 def main():
+	memory_guard.start()
 	path = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "./build/debug/lesh")
 	if not os.access(path, os.X_OK):
 		print(f"no lesh binary at {path}; build it first")

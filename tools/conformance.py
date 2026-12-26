@@ -41,12 +41,13 @@ SCOREBOARD, not a gate; the gate is still sanitized.
 
 import argparse
 import os
-import signal
 import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
+
+import memory_guard
 
 # Signal-related tests hang against a shell without job control or trap. Listed
 # by prefix rather than by name so the exclusion survives suite updates.
@@ -128,12 +129,10 @@ def run_case(runner: Path, shell: str, case: Path,
     try:
         out, _ = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
-        # Kill the GROUP. Killing the child alone is what orphans a hung
-        # grandchild to init, which is the failure this whole file exists for.
-        try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            proc.kill()
+        # Kill the SESSION. Killing the child alone is what orphans a hung
+        # grandchild to init, which is the failure this whole file exists for, and
+        # its group has not the commands lesh gave groups of their own.
+        memory_guard.kill_session(proc.pid)
         proc.communicate()
         return "timeout", "", time.monotonic() - started
 
@@ -166,6 +165,7 @@ def main() -> int:
                     help="run the job-control tests too; they hang without terminal ownership")
     ap.add_argument("--verbose", "-v", action="store_true")
     args = ap.parse_args()
+    memory_guard.start()
 
     suite = Path(args.suite)
     runner = suite / "run-test.sh"
