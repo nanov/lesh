@@ -9926,7 +9926,7 @@ bool tree_walking_executor::expand_prefix(const tl::arena_array<std::string_view
 		_arithmetic_abort = false;
 		return abort_to_eval();
 	}
-	if (!_state.interactive())
+	if (!_state.interactive() || _state.is_command_string())
 		_exit_requested = true;
 	return kExpansionError;
 }

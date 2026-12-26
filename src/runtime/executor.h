@@ -943,7 +943,8 @@ private:
 			_arithmetic_abort = ex.arithmetic_error();
 			return true;
 		}
-		if (!_state.interactive())
+		// `sh -i -c`'s string ends here as well: it is no prompt to go back to.
+		if (!_state.interactive() || _state.is_command_string())
 			_exit_requested = true;
 		return true;
 	}

@@ -621,6 +621,13 @@ int start_shell(int argc, char** argv, const char* own_path) {
 		state.keep_script_arguments(argv + i);
 
 	lesh::tl::vector<lesh::tl::string> startup;
+	if (state.current_emulation().shell == lesh::runtime::emulation::sh && inv.login) [[unlikely]] {
+		std::string_view home;
+		state.set_login_shell(true);
+		startup.push_back(lesh::tl::string{"/etc/profile"});
+		if (state.lookup("HOME", home) && !home.empty())
+			startup.push_back(lesh::tl::concat(home, "/.profile"));
+	}
 	if (bash) {
 		bash_startup_files(state, inv, interactive, startup);
 		if (interactive && !controls_a_terminal())

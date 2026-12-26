@@ -6,6 +6,7 @@
 #include "runtime/output_sink.h"
 #include "runtime/shopt.h"
 
+#include <cstring>
 #include <string_view>
 
 namespace lesh::runtime {
@@ -25,6 +26,7 @@ struct invocation_scan : shell_state::options {
 	bool command_string = false;  // -c
 	bool interactive = false;     // -i / +i
 	bool read_stdin = false;      // -s / +s
+	bool login = false;           // -l / +l, dash's
 };
 
 // `shell_option<&shell_state::options::trace>` - the same trick `set`'s table
@@ -57,12 +59,14 @@ constexpr auto kInvocation = args::spec<invocation_scan>(
 		.help("echo input lines as they are read"),
 	args::option{'x', shell_option<&shell_state::options::trace>, args::toggle}
 		.help("trace commands as they are executed"),
-	// POSIX spells the command string `-c`; `+c` is not an option at all, so the
-	// row declares no `+` sigil and the parser refuses one.
+	// POSIX spells the command string `-c`; every shell takes `+c` for it too,
+	// and the parser below turns that into `-c`.
 	args::option{'c', args::field<&invocation_scan::command_string>}
 		.help("read the commands from the first operand"),
 	args::option{'i', args::field<&invocation_scan::interactive>, args::toggle}
 		.help("run interactively"),
+	args::option{'l', args::field<&invocation_scan::login>, args::toggle}
+		.help("read the login files first"),
 	args::option{'s', args::field<&invocation_scan::read_stdin>, args::toggle}
 		.help("read the commands from standard input"),
 	args::option{'o', args::field<&invocation_scan::name>, args::value("NAME")}
@@ -184,6 +188,14 @@ int parse_bash_options(int at, int argc, char** argv, invocation& inv, bool& com
 	return at;
 }
 
+// zsh's words for an option it does not have, and its status.
+invocation& refuse_zsh_name(invocation& inv, const char* name) {
+	inv.error = name == nullptr ? "string expected after -o" : "no such option";
+	inv.error_operand = name;
+	inv.error_status = 1;
+	return inv;
+}
+
 } // namespace
 
 emulation started_as(const char* argv0) noexcept {
@@ -300,6 +312,28 @@ invocation parse_invocation(int argc, char** argv) {
 		zsh_option("login", true);
 	// Under every other preset, the table.
 	for (; !bash;) {
+		// Every shell reads `+c` as `-c`.
+		if (cur[1] != nullptr && std::string_view{cur[1]} == "+c") {
+			scan.command_string = probe.command_string = true;
+			++cur;
+			continue;
+		}
+		// zsh's `--NAME`, `--help` and `--login` among them.
+		if (zsh && cur[1] != nullptr && std::strncmp(cur[1], "--", 2) == 0 && cur[1][2] != '\0' &&
+		    std::string_view{cur[1]} != "--emulate") {
+			const std::string_view name{cur[1] + 2};
+			bool enable = true;
+			if (name == "help") {
+				inv.help = true;
+				return inv;
+			}
+			const int row = option_row_named(name, enable);
+			if (row < 0)
+				return refuse_zsh_name(inv, name.data());
+			zsh_option(zsh_opt::at(static_cast<size_t>(row)).name, enable);
+			++cur;
+			continue;
+		}
 		// A word with a letter only zsh has, `-lc` or `-df`.
 		if (zsh && zsh_opt::has_zsh_letter(cur[1])) {
 			const char* const word = cur[1];
@@ -310,11 +344,8 @@ invocation parse_invocation(int argc, char** argv) {
 				if (*c == 'o') {
 					const char* const name = c[1] != '\0' ? c + 1 : cur[2];
 					const int row = name == nullptr ? -1 : option_row_named(name, enable);
-					if (row < 0) {
-						inv.error = name == nullptr ? "-o requires an option name" : "invalid option name";
-						inv.error_operand = name;
-						return inv;
-					}
+					if (row < 0)
+						return refuse_zsh_name(inv, name);
 					zsh_option(zsh_opt::at(static_cast<size_t>(row)).name, enable);
 					taken = c[1] != '\0' ? 1 : 2;
 					break;
@@ -387,6 +418,8 @@ invocation parse_invocation(int argc, char** argv) {
 			} else if (row = option_row_named(scan.name, row_enable); row >= 0) {
 				// zsh's names (#319 item 8): `lesh -o shwordsplit +o nomatch`.
 				zsh_option(zsh_opt::at(static_cast<size_t>(row)).name, row_enable);
+			} else if (zsh) {
+				return refuse_zsh_name(inv, scan.name.data());
 			} else {
 				inv.error = "invalid option name";
 				inv.error_operand = scan.name.data();
@@ -417,6 +450,7 @@ invocation parse_invocation(int argc, char** argv) {
 			if (scan.*table[i].field == probe.*table[i].field)
 				inv.options_named |= uint32_t{1} << i;
 		inv.read_stdin = scan.read_stdin;
+		inv.login = scan.login;
 		// Written by either sigil, or by neither - see the two seeds above.
 		if (scan.interactive == probe.interactive)
 			inv.interactive = scan.interactive;
