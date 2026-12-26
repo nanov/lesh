@@ -1074,6 +1074,7 @@ panel_item_kind popup_kind(const pager_candidate& one) noexcept {
 		case pager_origin::variable: return panel_item_kind::variable;
 		case pager_origin::option: return panel_item_kind::option;
 		case pager_origin::branch: return panel_item_kind::branch;
+		case pager_origin::danger:
 		case pager_origin::none: break;
 	}
 	switch (one.kind) {
@@ -1108,6 +1109,7 @@ std::string_view popup_source(const pager_candidate& one) noexcept {
 		case pager_origin::variable: return "variable";
 		case pager_origin::option: return "option";
 		case pager_origin::branch: return "branch";
+		case pager_origin::danger:
 		case pager_origin::none: break;
 	}
 	switch (one.kind) {
@@ -1550,7 +1552,11 @@ void fill_popup(popup_scratch& scratch, const popup_shape& shape, const pager_st
 			const bool kind_pen = item.role == row_role_kind
 			                      || (item.role == row_role_own && !item.literal()
 			                          && static_cast<popup_field>(item.field) == popup_field::kind);
-			const std::uint8_t role = kind_pen ? static_cast<std::uint8_t>(kind_role(kind)) : no_role;
+			const bool warns = one.origin == static_cast<std::uint8_t>(pager_origin::danger) && !item.literal()
+			                   && static_cast<popup_field>(item.field) == popup_field::label;
+			const std::uint8_t role = kind_pen ? static_cast<std::uint8_t>(kind_role(kind))
+			                          : warns  ? static_cast<std::uint8_t>(panel_role::danger)
+			                                   : no_role;
 			if (item.literal()) {
 				(void)window.add_cell(program.text(item), 0, role);
 				continue;

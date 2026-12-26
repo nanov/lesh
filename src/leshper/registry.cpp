@@ -504,6 +504,7 @@ static_assert(static_cast<std::uint32_t>(lesh::leshper::pager_origin::alias) == 
 static_assert(static_cast<std::uint32_t>(lesh::leshper::pager_origin::variable) == LESH_PAGER_ORIGIN_VARIABLE);
 static_assert(static_cast<std::uint32_t>(lesh::leshper::pager_origin::option) == LESH_PAGER_ORIGIN_OPTION);
 static_assert(static_cast<std::uint32_t>(lesh::leshper::pager_origin::branch) == LESH_PAGER_ORIGIN_BRANCH);
+static_assert(static_cast<std::uint32_t>(lesh::leshper::pager_origin::danger) == LESH_PAGER_ORIGIN_DANGER);
 
 // The keymap `commit` pushes and `close` pops, by the ONE name that is its
 // identity (#117 decision 3). Reached through keymap.h rather than spelled again
@@ -515,9 +516,10 @@ constexpr std::string_view pager_keymap_name = lesh::leshper::keymap_registry::p
 // The low byte is the kind, bits 8-15 the group (#371), bits 16-23 the origin
 // (#381), nothing above.
 bool kind_is_known(std::uint32_t kind) noexcept {
+	const std::uint32_t group = (kind >> LESH_PAGER_GROUP_SHIFT) & 0xFFu;
 	return (kind & 0xFFu) <= LESH_PAGER_FILE
-	       && ((kind >> LESH_PAGER_GROUP_SHIFT) & 0xFFu) <= LESH_PAGER_GROUP_FILES
-	       && (kind >> LESH_PAGER_ORIGIN_SHIFT) <= LESH_PAGER_ORIGIN_BRANCH;
+	       && (group <= LESH_PAGER_GROUP_FILES || group >= LESH_PAGER_GROUP_OWN)
+	       && (kind >> LESH_PAGER_ORIGIN_SHIFT) <= LESH_PAGER_ORIGIN_DANGER;
 }
 
 // The grid the CURRENT terminal size implies. The row question a binding cannot
@@ -2968,6 +2970,9 @@ int32_t lesh_pager_link_completion(lesh_editor* editor) {
 	pager.answer = editor->completion_ran ? answer.serial : 0;
 	if (editor->completion_ran && answer.link_directory != nullptr)
 		pager.link_directory.assign(std::string_view{answer.link_directory, answer.link_directory_size});
+	pager.group_titles.clear();
+	if (editor->completion_ran && answer.group_titles != nullptr)
+		pager.group_titles.assign(std::string_view{answer.group_titles, answer.group_titles_size});
 	return LESH_OK;
 }
 

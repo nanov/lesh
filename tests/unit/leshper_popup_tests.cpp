@@ -325,6 +325,18 @@ TEST(LeshperPopupPlacement, WhenNeitherSideFitsTheLargerOneTakesItShrunk) {
 	EXPECT_EQ(g.made.screen.cursor().row, 5u);
 }
 
+TEST(LeshperPopupPens, ANameToTakeCareWithWearsItsRole) {
+	framed f;
+	state s = popup_state("echo g", 5, g_commands());
+	s.pager.candidates[1].origin = static_cast<std::uint8_t>(pager_origin::danger);
+	draw(f, s, 5, 0, wide());
+	const panel_pens& pens = default_panel_pens();
+	EXPECT_EQ(pens[panel_role::danger].fg, color::of_index(1));
+	EXPECT_EQ(f.made.screen.at(2, 8).pen, layer_pen(pens[panel_role::danger], pens[panel_role::panel]))
+		<< dump(f.grid);
+	EXPECT_EQ(f.made.screen.at(3, 8).pen, pens[panel_role::panel]);
+}
+
 TEST(LeshperPopupPens, MatchedLettersWearTheMatchPenAndTheSelectionIsABand) {
 	framed f;
 	draw(f, popup_state("echo g", 5, g_commands()), 5, 0, wide());

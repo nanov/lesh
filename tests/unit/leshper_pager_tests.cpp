@@ -1254,6 +1254,28 @@ TEST(LeshperPagerGroups, TheSelectionsRowCountsTheHeadersAboveIt) {
 	EXPECT_EQ(grid.first_row, 4u) << "rows 4-7 are `files`, f1, f2, f3";
 }
 
+TEST(LeshperPagerGroups, AProvidersOwnTitlesAndTheNameToTakeCareWith) {
+	cluster_pool pool;
+	state s = sized_state(40, 20);
+	feed what;
+	what.candidates = {{"all", LESH_PAGER_WORD},
+	                   {"deploy", grouped_kind(LESH_PAGER_WORD, LESH_PAGER_GROUP_OWN)
+	                                  | (LESH_PAGER_ORIGIN_DANGER << LESH_PAGER_ORIGIN_SHIFT)},
+	                   {"wipe", grouped_kind(LESH_PAGER_WORD, LESH_PAGER_GROUP_OWN + 1)},
+	                   {"zap", grouped_kind(LESH_PAGER_WORD, LESH_PAGER_GROUP_OWN + 2)}};
+	ASSERT_EQ(fill(s, what), LESH_PAGER_OPENED);
+	s.pager.group_titles.assign("Shipping\nCleaning\n");
+	const surface painted = render_pager(pool, s.pager, grid_of(s));
+	const std::vector<std::string> rows = rows_of(pool, painted);
+	ASSERT_EQ(rows.size(), 7u);
+	EXPECT_EQ(rows[1], padded("Shipping", painted));
+	EXPECT_EQ(rows[2], padded("deploy", painted));
+	EXPECT_EQ(rows[3], padded("Cleaning", painted));
+	EXPECT_EQ(rows[5], padded("", painted)) << "no title came for it";
+	EXPECT_EQ(painted.at(2, 0).pen, pager_pens{}.danger);
+	EXPECT_EQ(painted.at(4, 0).pen, style{});
+}
+
 TEST(LeshperPagerGroups, AKindWithAGroupBeyondTheLastIsRefused) {
 	state s = sized_state();
 	feed what;

@@ -84,7 +84,13 @@ std::size_t walk_rows(const pager_state& pager, std::size_t columns, Visit&& vis
 
 } // namespace
 
-std::string_view pager_group_title(std::uint8_t group) noexcept {
+std::string_view pager_group_title(const pager_state& pager, std::uint8_t group) noexcept {
+	if (group >= LESH_PAGER_GROUP_OWN) {
+		std::string_view left{pager.group_titles};
+		for (std::uint8_t at = LESH_PAGER_GROUP_OWN; at < group && !left.empty(); ++at)
+			left.remove_prefix(std::min(left.find('\n'), left.size() - 1) + 1);
+		return left.substr(0, left.find('\n'));
+	}
 	switch (group) {
 		case LESH_PAGER_GROUP_COMMANDS: return "commands";
 		case LESH_PAGER_GROUP_BUILTINS: return "builtins";
@@ -130,7 +136,7 @@ pager_grid measure_pager(const pager_state& pager, std::uint16_t columns,
 		// A header is drawn across the page, so the page is at least as wide
 		// as the widest header it holds (#371).
 		if (one.group != 0)
-			widest = std::max(widest, grapheme::string_width(pager_group_title(one.group), policy));
+			widest = std::max(widest, grapheme::string_width(pager_group_title(pager, one.group), policy));
 	}
 	// A candidate wider than the screen gets the screen and is clipped by the
 	// surface's own rule; it does not get to make the column width meaningless.
@@ -242,7 +248,7 @@ void render_pager(surface& page, cluster_pool& pool, const pager_state& pager,
 	const auto draw_row = [&](std::uint16_t row, std::uint8_t header, std::size_t first,
 	                          std::size_t end) {
 		if (header != 0) {
-			(void)page.write(pool, row, 0, pager_group_title(header), pens.header, policy);
+			(void)page.write(pool, row, 0, pager_group_title(pager, header), pens.header, policy);
 			return;
 		}
 		for (std::size_t at = first; at < end; ++at) {
@@ -305,7 +311,9 @@ void render_pager(surface& page, cluster_pool& pool, const pager_state& pager,
 					name_pen.bg = text.bg;
 				name_pen.attrs |= text.attrs;
 			}
-			if (!is_selected && colors != nullptr) {
+			if (!is_selected && one.origin == static_cast<std::uint8_t>(pager_origin::danger))
+				name_pen.fg = pens.danger.fg;
+			else if (!is_selected && colors != nullptr) {
 				const std::string_view seq =
 					pager_file_sequence(*colors, one.kind, one.text);
 				if (file_palette::sequence_colors(seq))

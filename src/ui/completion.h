@@ -138,6 +138,9 @@ struct completion_result {
 	// (CDPATH, a provider's own paths) or when it cannot be known.
 	tl::small_string link_directory;
 
+	// The titles of the providers' own groups (#407), `pager_state::group_titles`.
+	tl::small_string group_titles;
+
 	// A source is still being asked, and there are no candidates until it has
 	// answered (#475). Only for a query that `may_wait`.
 	bool waiting = false;
@@ -152,6 +155,7 @@ struct completion_result {
 		descriptions.clear();
 		source = provider_source::none;
 		link_directory.clear();
+		group_titles.clear();
 		waiting = runs_function = false;
 	}
 };
@@ -446,6 +450,7 @@ private:
 		leshper::pager_kind kind = leshper::pager_kind::word;
 		std::uint8_t origin = 0;
 		bool replacement = false;
+		std::uint8_t group = 0;   // `section`'s
 		std::uint32_t order = 0;  // its place, for a provider that has one (#407)
 	};
 	// The words of the command `at` belongs to with its aliases in place, `word`
@@ -458,6 +463,7 @@ private:
 	mutable word_list _meant_words;  // with the aliases in place (#456)
 	mutable tl::vector<std::string_view> _words;
 	mutable tl::small_string _staged_text;
+	mutable tl::small_string _sections;  // their titles, a line each
 	mutable tl::vector<staged_candidate> _staged;
 	mutable bool _left_to_key = false;  // a provider's answer to a pause (#453)
 	mutable tl::small_string _cdpath;

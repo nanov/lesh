@@ -176,10 +176,12 @@ inline constexpr theme_alias default_theme_aliases[] = {
 	{"panel.scale.1", "command.builtin"},
 	{"panel.scale.3", "string.single"},
 	{"panel.scale.5", "command.unknown"},
+	{"panel.danger", "command.unknown"},
 	// The menu below the line.
 	{"menu.selection", "ui.menu.selection"},
 	{"menu.selection.text", "ui.menu.selection.text"},
 	{"menu.header", "ui.header"},
+	{"menu.danger", "command.unknown"},
 };
 
 // ===========================================================================
@@ -223,6 +225,7 @@ enum class panel_role : std::uint8_t {
 	scale_3,
 	scale_4,
 	scale_5,
+	danger,
 	count,
 };
 
@@ -271,6 +274,8 @@ inline constexpr std::array<panel_role_info, panel_role_count> panel_roles{{
 	{"panel.scale.3", panel_role::panel},
 	{"panel.scale.4", panel_role::scale_5},
 	{"panel.scale.5", panel_role::panel},
+	// A name its own text marks as one to take care with (#407).
+	{"panel.danger", panel_role::panel},
 }};
 
 // ===========================================================================

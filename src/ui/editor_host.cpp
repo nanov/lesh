@@ -192,6 +192,8 @@ bool editor_host::carry_out(const leshper::want_completion& what,
 	answer.descriptions_size = _answer.descriptions.size();
 	answer.link_directory = _answer.link_directory.empty() ? nullptr : _answer.link_directory.data();
 	answer.link_directory_size = _answer.link_directory.size();
+	answer.group_titles = _answer.group_titles.empty() ? nullptr : _answer.group_titles.data();
+	answer.group_titles_size = _answer.group_titles.size();
 	return true;
 }
 

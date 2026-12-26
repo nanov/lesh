@@ -3295,7 +3295,7 @@ void event_loop::render() {
 		}
 		in.panel_pen = in.component_pen[0];
 	}
-	// THE MENU BELOW THE LINE (`menu.*`): its three pens, interned the first
+	// THE MENU BELOW THE LINE (`menu.*`): its pens, interned the first
 	// time it shows and resolved when the theme changes, copied per paint.
 	if (in.pager != nullptr && in.pager->showing() && !popup && _registry != nullptr) {
 		if (_menu_ids[0] == 0) {
@@ -3303,6 +3303,7 @@ void event_loop::render() {
 			(void)lesh_style_intern(_registry, "menu.selection", &_menu_ids[1]);
 			(void)lesh_style_intern(_registry, "menu.header", &_menu_ids[2]);
 			(void)lesh_style_intern(_registry, "menu.selection.text", &_menu_ids[3]);
+			(void)lesh_style_intern(_registry, "menu.danger", &_menu_ids[4]);
 			_theme.sync(_registry->styles, _registry->literal_pens);
 			apply_theme_overrides(_registry->styles);
 		}
@@ -3312,6 +3313,7 @@ void event_loop::render() {
 			_menu_pens.selected = _theme.over(_menu_ids[1], plain.selected);
 			_menu_pens.header = _theme.over(_menu_ids[2], plain.header);
 			_menu_pens.selected_text = _theme.over(_menu_ids[3], plain.selected_text);
+			_menu_pens.danger = _theme.over(_menu_ids[4], plain.entry);
 			_menu_pens_generation = _theme.generation();
 		}
 		in.pager_pen = _menu_pens;

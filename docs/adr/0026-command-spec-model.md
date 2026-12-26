@@ -574,6 +574,18 @@ candidate is. `stash@{0}` needs no quotes: a pair of braces behind some other by
 with no comma, `..` or brace in it, is plain text to lesh, zsh and bash. With zsh's
 `braceccl` on it is not, and is quoted.
 
+### make's sections and its marked targets
+
+A `##@ Text` line opens a section, and `##@` alone closes it. With
+`lesh.complete{ groups = true }` the menu below the line lists the targets under
+these titles, in the file's order: a group's number from `LESH_PAGER_GROUP_OWN`
+(128) on stands for a title that comes with the answer. The popup has no header
+rows for any group, and none for these.
+
+A target whose text has `[prod]` or `[danger]` in it, in any case, wears the role
+`popup.danger` (`panel.danger` for every panel, `menu.danger` below the line). It
+links to `command.unknown`, which is red. The selected row keeps the colour.
+
 ## The files that suit a command (#407)
 
 `tsc` takes `.ts` files and `tar xf` an archive. They stand first in the list, by

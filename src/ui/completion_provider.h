@@ -206,6 +206,9 @@ public:
 	// What was added is an answer although this provider passes the question on
 	// (#407): the scripts of `yarn`, beside whatever a spec says of its commands.
 	virtual void answers_in_part() {}
+	// The rows from here on are listed under `title` where the list shows groups
+	// (`lesh.complete{ groups = true }`), or under none (#407).
+	virtual void section(std::string_view title) { (void)title; }
 	// The files that `suits` names (`spec::suits_a`) stand in front of the others.
 	virtual void suitable(std::string_view suits) { (void)suits; }
 	virtual void directories() = 0;

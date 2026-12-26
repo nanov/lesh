@@ -748,6 +748,7 @@ public:
 		_cursor = cursor;
 		o._staged.clear();
 		o._staged_text.clear();
+		o._sections.clear();
 		o._cdpath.clear();
 		o._cdpath_bounds.clear();
 		// A word with no command before it is a command's name - `./scr<Tab>` is a
@@ -815,6 +816,7 @@ public:
 		_cursor = cursor;
 		o._staged.clear();
 		o._staged_text.clear();
+		o._sections.clear();
 		o._cdpath.clear();
 		o._cdpath_bounds.clear();
 		_from_function = _narrowed = true;
@@ -954,6 +956,7 @@ public:
 			candidate one;
 			one.kind = row.kind;
 			one.origin = row.origin;
+			one.group = pass.groups ? row.group : LESH_PAGER_GROUP_NONE;
 			one.first_span = row.order;
 			_ordered |= row.order != 0;
 			if (_from_function && (!_quotes || _quote != '\0'))
@@ -968,6 +971,8 @@ public:
 					std::string_view{o._staged_text.data() + row.description_at, length});
 			_into.candidates.push_back(std::move(one));
 		}
+		if (pass.groups)
+			_into.group_titles.assign(o._sections);
 		const std::size_t files_at = _into.candidates.size();
 		if (_want_files || _want_directories || _fell_back)
 			o.gather_paths(_found.directory, pass, _into.candidates, !_want_files && !_fell_back);
@@ -1044,6 +1049,24 @@ public:
 
 	void files() override { _want_files = true; }
 	void suitable(std::string_view suits) override { _suits = suits; }
+	void section(std::string_view title) override {
+		_section = LESH_PAGER_GROUP_NONE;
+		if (title.empty())
+			return;
+		// The same title twice is one section.
+		std::uint8_t at = LESH_PAGER_GROUP_OWN;
+		for (std::string_view left{_owner._sections}; !left.empty(); ++at) {
+			const std::string_view one = left.substr(0, left.find('\n'));
+			if (one == title || at == 0xFF) {
+				_section = at;
+				return;
+			}
+			left.remove_prefix(one.size() + 1);
+		}
+		append_clean(title, _owner._sections);
+		_owner._sections.push_back('\n');
+		_section = at;
+	}
 	void wait() override { _waiting = true; }
 	void files_if_nothing() override { _files_if_nothing = true; }
 	void put_first(std::string_view label) override { _first = label; }
@@ -1126,6 +1149,7 @@ private:
 		row.kind = kind;
 		row.origin = static_cast<std::uint8_t>(origin);
 		row.replacement = replacement;
+		row.group = _section;
 		row.order = _next == 0 ? 0 : _next++;
 		o._staged.push_back(row);
 	}
@@ -1153,6 +1177,7 @@ private:
 	std::string_view _first;
 	bool _subcommands = false;
 	std::string_view _suits;
+	std::uint8_t _section = LESH_PAGER_GROUP_NONE;
 	provider_request _about;  // the innermost command that was asked about
 	bool _from_function = false;
 	bool _quotes = false;  // its matches are names, and quoted

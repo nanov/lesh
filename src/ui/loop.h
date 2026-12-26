@@ -1704,7 +1704,7 @@ private:
 	bool _chrome_seen_valid = false;
 	std::size_t _chrome_parses = 0;
 	// The menu below the line's (`menu`, `menu.selection`, `menu.header`).
-	std::array<std::uint32_t, 4> _menu_ids{};
+	std::array<std::uint32_t, 5> _menu_ids{};
 	leshper::pager_pens _menu_pens{};
 	std::uint64_t _menu_pens_generation = ~std::uint64_t{0};
 	std::array<std::uint64_t, leshper::ui_component_count> _component_pens_generation = [] {
