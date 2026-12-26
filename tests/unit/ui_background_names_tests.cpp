@@ -3,6 +3,7 @@
 
 #include "project_fixture.h"
 
+#include "ui/account_names.h"
 #include "ui/background_names.h"
 
 #include <signal.h>
@@ -246,6 +247,61 @@ TEST_F(UiBackground, ManOffersThePagesOfTheManual) {
 	shell.values.erase("MANPATH");
 	EXPECT_EQ(names("man leshzz"), (strings{"leshzz-way", "leshzz.conf"}));
 	EXPECT_GT(work(), -1);
+}
+
+TEST_F(UiBackground, ChownTakesAUserAndAGroupAndThenFiles) {
+	shell.values["USER"] = "leshzz-me";
+	put("wide", "");
+	// The one who sits here is no line of a file that is read.
+	EXPECT_EQ(names("chown leshzz"), (strings{"leshzz-me"}));
+	EXPECT_EQ(names("chown -R root"), (strings{"root"}));
+	std::ifstream in{"/etc/group"};
+	std::string first;
+	for (std::string line; std::getline(in, line);)
+		if (!line.starts_with('#') && line.find(":0:") != std::string::npos)
+			first = line.substr(0, line.find(':'));
+	for (const std::string line : {"chown root:", "chown :", "chgrp ", "chgrp -R -- "})
+		EXPECT_TRUE(has(names(line + first), first)) << line;
+	EXPECT_FALSE(has(names("chown "), first + ":"));
+	for (const char* line : {"chown root w", "chown -R root:x w", "chgrp x w", "chown --reference=a w", "chown --reference a w"})
+		EXPECT_EQ(names(line), (strings{"wide"})) << line;
+	// A name goes in without a blank, for a group may follow it.
+	EXPECT_EQ(ask("chown leshzz", source_patience::waited).candidates.front().kind, lesh::leshper::pager_kind::plain);
+}
+
+namespace {
+
+struct offered_accounts final : lesh::ui::provider_sink {
+	void add(std::string_view label, lesh::leshper::pager_kind, std::string_view about, lesh::leshper::pager_origin) override {
+		rows.push_back(std::string{label} + ": " + std::string{about});
+	}
+	void add_replacement(std::string_view, lesh::leshper::pager_kind, std::string_view) override {}
+	void narrow(std::size_t) override {}
+	void files() override {}
+	void leave_to_key() override {}
+	void answer_depends_on_word() override {}
+	void directories() override {}
+	void directories_in(std::string_view) override {}
+	void commands() override {}
+	void delegate(const provider_request&, std::size_t) override {}
+	[[nodiscard]] lesh_registry* editor_registry() const noexcept override { return nullptr; }
+	strings rows;
+};
+
+} // namespace
+
+TEST(UiAccounts, PeopleComeFirstAndServicesLast) {
+	account_names names;
+	names.take("# a comment\n_www:*:70:70:World Wide Web Server:/Library:/usr/bin/false\nroot:*:0:0:System Administrator:/:/bin/sh\n"
+	           "ann:x:1000:1000:Ann,Room 1,:/home/ann:/bin/sh\n-odd:x:1001:1:::\nnobody:x:65534:1::/:\nbad\x1b:x:1:1:::\nshort",
+	           false);
+	names.take("wheel:*:0:root\n_ssh:*:1:\n", true);
+	offered_accounts sink;
+	names.offer(false, lesh::leshper::pager_kind::plain, sink);
+	EXPECT_EQ(sink.rows, (strings{"ann: Ann", "root: System Administrator", "nobody: ", "short: ", "_www: World Wide Web Server"}));
+	sink.rows.clear();
+	names.offer(true, lesh::leshper::pager_kind::word, sink);
+	EXPECT_EQ(sink.rows, (strings{"wheel: ", "_ssh: "}));
 }
 
 namespace {

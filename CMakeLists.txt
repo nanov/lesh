@@ -845,6 +845,7 @@ add_library(lesh_ui STATIC
 	src/ui/git_changes.cpp
 	src/ui/git_completion.cpp
 	src/ui/git_refs.cpp
+	src/ui/account_names.cpp
 	src/ui/background_names.cpp
 	src/ui/brew_names.cpp
 	src/ui/docker_names.cpp

@@ -686,6 +686,12 @@ system's own, the developer tools' among them. Behind a name stand its sections,
 is offered too. `man -k` and `-f`, and a system without
 pages, have the command names, as before.
 
+**Users and groups** (`src/ui/account_names.cpp`) for `chown` and `chgrp`: from
+`/etc/passwd` and `/etc/group`, and with them `$USER` and those who have a home in
+`/Users` or `/home`. The calls that would know them all (`getpwent`) ask a directory
+service, which may wait for a server, so they are not made. People stand first and the
+system's `_names` last. Behind `user:` stand the groups.
+
 The lists that are made this way are `background_names`: never read
 on a key but by the idle work in small pieces, while the Tab waits up to 400 ms as for
 git (#475); good for two seconds and until the next command; in no cache and no log; and
