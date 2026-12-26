@@ -406,10 +406,11 @@ bool fresh_accepts(char** argv) {
 //
 // `apple` is macOS's fourth argument, strings the kernel put at the very top of
 // the stack. Linux passes three; its top is the program's name.
-int main(int argc, char** argv, char** /*envp*/, [[maybe_unused]] char** apple) {
 #if defined(__APPLE__)
+int main(int argc, char** argv, char** /*envp*/, char** apple) {
 	lesh::stack_room::start_main(lesh::stack_room::highest_of(apple));
 #else
+int main(int argc, char** argv) {
 	lesh::stack_room::start_main(reinterpret_cast<const char*>(::getauxval(AT_EXECFN)));
 #endif
 	g_stack_top = static_cast<char*>(__builtin_frame_address(0));

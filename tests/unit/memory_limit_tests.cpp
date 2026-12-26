@@ -86,16 +86,18 @@ TEST_F(MemoryLimit, ABlockThatShrinksIsNoGrowth) {
 
 // What the parent holds is not the child's, and what the child takes is.
 TEST_F(MemoryLimit, AForkedChildHasAWholeOneAndNothingToReport) {
-	void* const inherited = lesh::tl::alloc(5 * kMiB);
-	std::memset(inherited, 1, 5 * kMiB);
-	EXPECT_FALSE(limit::has_room(6 * kMiB));
+	// Larger than what malloc keeps from the cases before.
+	limit::set_for_test(24 * kMiB);
+	void* const inherited = lesh::tl::alloc(15 * kMiB);
+	std::memset(inherited, 1, 15 * kMiB);
+	EXPECT_FALSE(limit::has_room(18 * kMiB));
 	limit::pass();
 	limit::forked();
 	EXPECT_FALSE(limit::passed());
-	EXPECT_TRUE(limit::has_room(6 * kMiB));
-	void* const own = lesh::tl::alloc(5 * kMiB);
-	std::memset(own, 1, 5 * kMiB);
-	EXPECT_FALSE(limit::has_room(6 * kMiB));
+	EXPECT_TRUE(limit::has_room(18 * kMiB));
+	void* const own = lesh::tl::alloc(15 * kMiB);
+	std::memset(own, 1, 15 * kMiB);
+	EXPECT_FALSE(limit::has_room(18 * kMiB));
 	lesh::tl::free(own);
 	lesh::tl::free(inherited);
 }
