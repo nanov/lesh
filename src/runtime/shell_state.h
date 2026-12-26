@@ -2297,6 +2297,9 @@ public:
 	// Sets and clears `function_flag` bits on `name`'s definition; false when
 	// there is no such function.
 	bool set_function_flags(std::string_view name, uint16_t set, uint16_t clear);
+	// Says which file `name` came from, empty for none: a stub's to come, and
+	// what `functions -c` copied.
+	void set_function_file(std::string_view name, std::string_view file);
 	static_assert(sizeof(function_definition) == 3 * sizeof(void*));
 
 	// A redefinition replaces the previous body, which is what POSIX requires and

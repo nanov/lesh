@@ -6299,6 +6299,13 @@ int tree_walking_executor::run_autoload(char** argv) {
 				status = 1;
 				continue;
 			}
+			tl::string from;
+			if (!dir.empty()) {
+				from.append(dir);
+				from += '/';
+				from.append(name);
+			}
+			_state.set_function_file(name, from.view());
 			uint16_t flags = shell_state::function_undefined;
 			if (letters.view().find('t') != std::string_view::npos)
 				flags |= shell_state::function_traced;
