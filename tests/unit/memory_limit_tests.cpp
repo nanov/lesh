@@ -74,6 +74,32 @@ TEST_F(MemoryLimit, AllocServesTheBlockAndNotesTheLimit) {
 	lesh::tl::free(block);
 }
 
+// A block that gets smaller asks for nothing, and passes no limit.
+TEST_F(MemoryLimit, ABlockThatShrinksIsNoGrowth) {
+	void* block = lesh::tl::alloc(5 * kMiB);
+	std::memset(block, 1, 5 * kMiB);
+	block = lesh::tl::realloc(block, 4 * kMiB);
+	EXPECT_FALSE(limit::passed());
+	EXPECT_TRUE(limit::has_room(3 * kMiB));
+	lesh::tl::free(block);
+}
+
+// What the parent holds is not the child's, and what the child takes is.
+TEST_F(MemoryLimit, AForkedChildHasAWholeOneAndNothingToReport) {
+	void* const inherited = lesh::tl::alloc(5 * kMiB);
+	std::memset(inherited, 1, 5 * kMiB);
+	EXPECT_FALSE(limit::has_room(6 * kMiB));
+	limit::pass();
+	limit::forked();
+	EXPECT_FALSE(limit::passed());
+	EXPECT_TRUE(limit::has_room(6 * kMiB));
+	void* const own = lesh::tl::alloc(5 * kMiB);
+	std::memset(own, 1, 5 * kMiB);
+	EXPECT_FALSE(limit::has_room(6 * kMiB));
+	lesh::tl::free(own);
+	lesh::tl::free(inherited);
+}
+
 TEST_F(MemoryLimit, AStringSaysWhetherItCanHold) {
 	const lesh::tl::small_string s{"abc"};
 	EXPECT_TRUE(s.can_hold(100));
@@ -288,6 +314,34 @@ TEST(MemoryLimitShell, TheUtilitiesInTheShellEnd) {
 		EXPECT_EQ(r.status, 1) << utility << "\n" << r.out;
 		EXPECT_NE(r.out.find("too large"), std::string::npos) << utility << "\n" << r.out;
 	}
+}
+
+// The shell holds most of what it may, and each child has room for as much again:
+// a subshell, a job, a layer that forks, a script run in place and an exec'd one.
+TEST(MemoryLimitShell, AChildHasALimitOfItsOwn) {
+	const lesh::testing::temp_path scratch;
+	const std::string script = scratch.file("child");
+	const std::string value = "$(head -c 1900000 /dev/zero | tr '\\0' a)";
+	std::ofstream{script} << "x=" << value << "; y=" << value << "; echo $? ${#x} ${#y}\n";
+	ASSERT_EQ(lesh::testing::run_in_session("chmod +x " + script).status, 0);
+	const std::string fill = "x=" + value + "; y=" + value + "\n";
+	const std::string again = "v=" + value + "; w=" + value + "; echo $? ${#v} ${#w}";
+	// `ulimit` is what a layer cannot carry: without it there is no child.
+	for (const char* variable : {"", "LESH_SCRIPT=exec ", "LESH_SUBSHELL=fork ", "LESH_SPAWN=fork "}) {
+		for (const std::string& child :
+		     {"( ulimit -c 0; " + again + " ); :", "{ " + again + "; } & wait", "{ " + again + "; } | cat",
+		      "echo $(ulimit -c 0; " + again + ")", script}) {
+			SCOPED_TRACE(std::string{variable} + child);
+			const auto r = run_limited("zsh", fill + child + "\n", variable);
+			EXPECT_EQ(r.out, "0 1900000 1900000\n");
+			EXPECT_EQ(r.status, 0);
+		}
+	}
+	// And one that is a limit.
+	const auto r = run_limited("zsh", fill + "( x=$(" + kProducer + "); echo went-on ); echo $?\n");
+	EXPECT_NE(r.out.find("too large"), std::string::npos) << r.out;
+	EXPECT_EQ(r.out.find("went-on"), std::string::npos) << r.out;
+	EXPECT_NE(r.out.find("\n1\n"), std::string::npos) << r.out;
 }
 
 TEST(MemoryLimitShell, WhatFitsIsUntouched) {

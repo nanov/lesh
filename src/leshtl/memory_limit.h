@@ -63,6 +63,12 @@ inline bool take() noexcept {
 	return was;
 }
 
+// In a forked child that runs shell code: a whole limit of its own, and nothing
+// of the parent's to report. Three stores; the process is measured when it asks.
+void forked() noexcept;
+// In one that becomes a fresh lesh (#330): LESH_MEMORY_LIMIT is read again too.
+void start_over() noexcept;
+
 // Set by pass(): the runtime's "something is pending at the next boundary".
 extern constinit volatile std::sig_atomic_t* g_wake;
 

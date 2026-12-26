@@ -21,7 +21,9 @@
 #include <dirent.h>
 #include <langinfo.h>
 #include <locale.h>
+#if defined(__APPLE__)
 #include <xlocale.h>
+#endif
 
 #include <cstdint>
 #include <span>

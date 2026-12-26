@@ -6824,6 +6824,7 @@ void shell_state::become_layer_child() noexcept {
 	// enter_subshell's other facts; its trap reset the layer made already.
 	_cooperation = &noop_cooperation();
 	_in_subshell = true;
+	tl::memory_limit::forked();
 	if (_parent_fd_count != 0)
 		close_parent_fds();
 }

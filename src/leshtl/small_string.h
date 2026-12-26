@@ -150,7 +150,8 @@ public:
 	[[nodiscard]] bool empty() const noexcept { return size() == 0; }
 	// Whether the shell has the memory (#493) for a value of `n` bytes here.
 	[[nodiscard]] bool can_hold(size_type n) const noexcept {
-		return !memory_limit::passed() && (n <= capacity() || memory_limit::has_room(grown(n)));
+		return n < memory_limit::kCounted ||
+		       (!memory_limit::passed() && (n <= capacity() || memory_limit::has_room(grown(n))));
 	}
 
 	[[nodiscard]] const char* data() const noexcept {

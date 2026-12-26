@@ -1075,6 +1075,8 @@ constexpr std::string_view kBannedNames[] = {
 
 constexpr std::string_view kRawAllocators[] = {
 	"malloc", "calloc", "realloc", "free", "strdup", "strndup",
+	// A large tl:: block is a mapping on macOS (#493), which these do not know.
+	"reallocf", "malloc_size", "malloc_usable_size", "aligned_alloc", "posix_memalign",
 };
 
 bool is_name_byte(char c) {
@@ -1153,7 +1155,10 @@ std::string_view raw_allocator_call(std::string_view code) {
 				continue;
 			while (end < code.size() && (code[end] == ' ' || code[end] == '\t'))
 				++end;
-			if (end >= code.size() || code[end] != '(')
+			// `std::free` handed on as a deleter is a call as well.
+			const bool named = (at >= 5 && code.substr(at - 5, 5) == "std::") ||
+			                   (at >= 1 && code[at - 1] == '&');
+			if ((end >= code.size() || code[end] != '(') && !named)
 				continue;
 			size_t before = at;
 			if (before >= 5 && code.substr(before - 5, 5) == "std::")

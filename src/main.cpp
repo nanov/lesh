@@ -391,6 +391,7 @@ bool fresh_accepts(char** argv) {
 	lesh::forget_forked_child();
 	lesh::unwind_canary::reset_to_fresh_image();
 	lesh::runtime::reset_process_for_fresh_image();
+	lesh::tl::memory_limit::start_over();
 	lesh::process_environ() = envp;
 	const int status = start_shell(count_of(argv), argv, own_path);
 	std::fflush(nullptr);

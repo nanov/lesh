@@ -35,7 +35,10 @@ namespace {
 
 constinit std::size_t g_installed = 0;  // 0 until the first large block
 constinit std::size_t g_given = 0;      // a test's limit
-constinit std::size_t g_base = 0;       // what the process held when it was given
+// What does not count: what was held when a test gave its limit, or when this
+// process was forked. On Linux a child is charged for every page it shares.
+constinit std::size_t g_base = 0;
+constinit bool g_forked = false;  // g_base is to be taken at the next question
 // Asked for since the process was last measured, and how much of that may go by
 // before it is again: a loop over values of 100 KB makes no call for each.
 constinit std::size_t g_since = 0;
@@ -147,13 +150,14 @@ struct standing {
 };
 standing measure() noexcept {
 	std::size_t now = held();
-	if (now > (g_given != 0 ? g_base + g_given / 2 : share_of(g_installed, true) / 2))
+	const std::size_t half = (g_given != 0 ? g_given : share_of(g_installed, true)) / 2;
+	if (now > g_base + half)
 		now = std::max(std::min(now, in_use()), now - std::min(now, kKept));
+	const std::size_t own = now > g_base ? now - g_base : 0;
 	if (g_given != 0)
-		return {g_given, now > g_base ? now - g_base : 0};
+		return {g_given, own};
 	// The system is asked only where its answer matters.
-	const bool is_short = now >= share_of(g_installed, true) / 2 && memory_is_short();
-	return {share_of(g_installed, is_short), now};
+	return {share_of(g_installed, own >= half && memory_is_short()), own};
 }
 
 } // namespace
@@ -166,6 +170,10 @@ bool ask(std::size_t more) noexcept {
 	g_since = 0;
 	if (g_installed == 0)
 		set_up();
+	if (g_forked) {
+		g_forked = false;
+		g_base = held();
+	}
 	const auto fits = [more] {
 		const standing s = measure();
 		return s.held <= s.most && more <= s.most - s.held;
@@ -247,9 +255,10 @@ void unmap(mapping& m) noexcept {
 }
 
 [[gnu::cold, gnu::noinline]] void* large_realloc(void* block, std::size_t size) noexcept {
-	if (size >= kCounted)
-		count(size);
 	mapping* const m = block != nullptr ? find(block) : nullptr;
+	const std::size_t had = m != nullptr ? m->size : ::malloc_size(block);
+	if (size >= kCounted && size > had)
+		count(size);
 	if (m == nullptr && size < kMapped)
 		return std::realloc(block, size);
 	void* at = map(size);
@@ -261,7 +270,6 @@ void unmap(mapping& m) noexcept {
 			return nullptr;
 	}
 	if (block != nullptr) {
-		const std::size_t had = m != nullptr ? m->size : ::malloc_size(block);
 		std::memcpy(at, block, std::min(had, size));
 		large_free(block);
 	}
@@ -283,7 +291,15 @@ void unmap(mapping& m) noexcept {
 	return std::malloc(size);
 }
 [[gnu::cold, gnu::noinline]] void* large_realloc(void* block, std::size_t size) noexcept {
-	count(size);
+#if defined(__GLIBC__)
+	const std::size_t had = ::malloc_usable_size(block);
+#elif defined(__APPLE__)
+	const std::size_t had = ::malloc_size(block);
+#else
+	const std::size_t had = 0;
+#endif
+	if (size > had)
+		count(size);
 	return std::realloc(block, size);
 }
 [[gnu::cold, gnu::noinline]] void large_free(void* block) noexcept { std::free(block); }
@@ -316,6 +332,19 @@ void pass() noexcept {
 		*g_wake = 1;
 }
 
+void forked() noexcept {
+	g_passed = false;
+	g_since = 0;
+	g_forked = true;
+}
+
+void start_over() noexcept {
+	forked();
+	g_installed = 0;
+	g_given = 0;
+	g_batch = kBatch;
+}
+
 unsigned long long mebibytes() noexcept {
 	return measure().most >> 20;
 }
@@ -325,6 +354,7 @@ void set_for_test(std::size_t bytes) noexcept {
 	g_base = bytes != 0 ? held() : 0;
 	g_since = 0;
 	g_passed = false;
+	g_forked = false;
 	set_up();
 }
 

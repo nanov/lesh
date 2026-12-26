@@ -2425,6 +2425,7 @@ public:
 		// A FIFTH (#368): the child is not the main shell, whose exit is the one
 		// that runs `zshexit`.
 		_in_subshell = true;
+		tl::memory_limit::forked();
 		// A SIXTH (#316): the parent's own write ends - a Lua job's stdin pipe -
 		// are closed, or a subshell that never execs would keep them open and
 		// the job's program would see no EOF until it ended.
