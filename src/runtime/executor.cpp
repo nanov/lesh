@@ -12435,6 +12435,11 @@ bool tree_walking_executor::last_stage_in_shell(const tree& t, node_index stage)
 // forks nothing, and x is what it was. Where a `( )` could not be a layer
 // neither can a stage, and it forks. Nothing here with a terminal to hand over:
 // the callers ask that.
+//
+// Under pipefail they do not take a layer when an earlier stage is a process: a
+// layer is over, and the pipe closed, before that process has written its few
+// lines, and `f | { read v; }` would be 141 nearly every time. A forked last
+// stage takes about as long to start as the first, as in bash.
 auto tree_walking_executor::last_stage_place(const tree& t, node_index stage) const -> stage_place {
 	if (!last_stage_in_shell(t, stage))
 		return stage_place::process;
@@ -12708,6 +12713,10 @@ int tree_walking_executor::run_pipeline_without_fork(const tree& t, node_index n
 	if (!runs_last_here && capture == nullptr && _state.captured_output() != nullptr &&
 	    !stages[count - 1].pure) [[unlikely]]
 		runs_last_here = true;
+	if (runs_last_here && place == stage_place::layer && _state.opts().pipefail)
+		for (uint32_t i = 0; i + 1 < count; ++i)
+			if (!stages[i].pure)
+				return kLaneRefused;  // see last_stage_place
 
 	// A STREAMED FIRST STAGE (#433) runs in the shell AFTER every later stage
 	// has started, writing into the first pipe while they read it - so every
@@ -13156,7 +13165,9 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool backgr
 
 		const node_index stage = t.child_of(self, i);
 		if (is_last && shell_may_run_last) {
-			if (const stage_place place = last_stage_place(t, stage); place != stage_place::process) {
+			if (const stage_place place = last_stage_place(t, stage);
+			    place == stage_place::shell ||
+			    (place == stage_place::layer && !_state.opts().pipefail)) {
 				in_shell_status = run_last_stage_in_shell(t, stage, input_fd, place);
 				break;
 			}

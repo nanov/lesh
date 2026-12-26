@@ -280,6 +280,22 @@ TEST_F(ExecutorPipelineLane, ALastStageOfShellCodeTakesIt) {
 		EXPECT_EQ(ex.pipelines_without_fork(), 0u);
 		EXPECT_EQ(ex.stages_layered(), 1u);
 	}
+	// Under pipefail a layer would be over, and the pipe closed, before a stage
+	// that is a process has written: 141 for `f | { read v; }`. It forks there.
+	state.mutable_opts().pipefail = true;
+	for (const auto& [shape, layers] : {std::pair{"echo a | read v", 1u},
+	                                    std::pair{"echo a | /usr/bin/tr a b | read v", 0u},
+	                                    std::pair{"/bin/echo a | { read v; }", 0u},
+	                                    std::pair{"g() { echo a; }; g | read v", 0u},
+	                                    std::pair{"x=$(g | { read v; echo $v; })", 0u}}) {
+		tree_walking_executor ex{pool, state};
+		const auto parsed = parse(pool, shape);
+		EXPECT_EQ(ex.run(parsed), 0) << shape;
+		EXPECT_EQ(ex.stages_layered(), layers) << shape;
+		EXPECT_EQ(value_of("v"), "out") << shape;
+	}
+	EXPECT_EQ(value_of("x"), "a");
+	state.mutable_opts().pipefail = false;
 	state.set_subshells_in_layer(false);
 	EXPECT_EQ(laned("echo a | read v"), 0u);
 	EXPECT_EQ(value_of("v"), "out");
