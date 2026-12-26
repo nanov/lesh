@@ -74,7 +74,7 @@ private:
 };
 
 // `count` of them; `none` for a command that no source here knows.
-enum class background_kind : std::uint8_t { processes, brew, count, none = count };
+enum class background_kind : std::uint8_t { processes, brew, kube, count, none = count };
 [[nodiscard]] background_kind background_kind_of(std::string_view command) noexcept;
 [[nodiscard]] tl::unique<background_names> make_background(background_kind kind);
 

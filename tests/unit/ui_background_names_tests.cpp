@@ -202,3 +202,72 @@ TEST_F(UiBackground, BrewOffersWhatIsInstalled) {
 	shell.values["HOMEBREW_PREFIX"] = scratch.file("nowhere");
 	EXPECT_EQ(names("brew uninstall w"), (strings{"wide"}));
 }
+
+namespace {
+
+constexpr std::string_view kKubeconfig = R"(apiVersion: v1
+clusters:
+- cluster:
+    server: https://10.0.0.1
+  name: not-this
+contexts:
+- context:
+    cluster: arn:aws:eks:eu:1:cluster/prod
+    namespace: shop
+    user: me
+  name: prod
+- context:
+    cluster: "dev"
+    user: me
+    extensions:
+    - name: not-this-either
+      extension: {}
+  name: "dev"
+- name: 'odd one'   # first here
+  context:
+    cluster: far
+- context: {}
+  name: "bad\x1b"
+- context: {}
+  name: -rf
+current-context: prod
+kind: Config
+users:
+- name: nor-me
+  user:
+    token: secret-token
+)";
+
+} // namespace
+
+TEST_F(UiBackground, KubectlsContextsAndNamespaces) {
+	put(scratch.file("home") + "/.kube/config", kKubeconfig);
+	const strings contexts{"dev: ", "odd\\ one: cluster far", "prod: current, namespace shop"};
+	for (const char* line : {"kubectl --context ", "kubectl config use-context ", "kubectl -n x config delete-context ",
+	                         "helm --kube-context ", "kubectx ", "k9s --context "})
+		EXPECT_EQ(settled(line), contexts) << line;
+	EXPECT_EQ(names("kubectl --context=pr"), (strings{"prod"}));
+	for (const char* line : {"kubectl -n ", "kubectl get pods --namespace ", "kubens ", "helm -n sh"})
+		EXPECT_EQ(settled(line), (strings{"shop: of prod"})) << line;
+	put("wide", "");
+	for (const char* line : {"kubectl w", "kubectl get w", "kubectl config use-context prod w", "kubectx prod w",
+	                         "kubectl exec pod -- head -n w"})
+		EXPECT_EQ(names(line), (strings{"wide"})) << line;
+}
+
+TEST_F(UiBackground, WhichKubeconfig) {
+	put(scratch.file("home") + "/.kube/config", kKubeconfig);
+	put("one", "contexts:\n  - name: a\n    context:\n      namespace: x\n  - name: b\ncurrent-context: b\n");
+	put("two", "current-context: a\ncontexts:\r\n- context:\r\n    namespace: y\r\n  name: c\r\n- name: a\r\n");
+	put("json", R"({"contexts": [{"name": "j"}]})");
+	fifo("pipe");
+	shell.values["KUBECONFIG"] = "one::" + root + "/two:pipe:missing:json";
+	EXPECT_EQ(settled("kubectl --context "), (strings{"a: namespace x", "b: current", "c: namespace y"}));
+	EXPECT_EQ(names("kubectl -n "), (strings{"x", "y"}));
+	EXPECT_EQ(names("kubectl --kubeconfig two --context "), (strings{"a", "c"}));
+	EXPECT_EQ(names("kubectl --kubeconfig=one --context "), (strings{"a", "b"}));
+	put("wide", "");
+	shell.values["KUBECONFIG"] = "missing";
+	EXPECT_EQ(names("kubectl --context w"), (strings{"wide"}));
+	EXPECT_EQ(names("kubectl --kubeconfig w"), (strings{"wide"}));
+}

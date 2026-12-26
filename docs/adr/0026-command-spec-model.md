@@ -671,7 +671,14 @@ versions, `untap` the taps. They are the folders below `$HOMEBREW_PREFIX`, or be
 place brew has by default. `install` offers nothing: what could be installed is not in
 those folders.
 
-The lists of processes and of Homebrew are `background_names`: never read
+**Contexts and namespaces** (`src/ui/kube_names.cpp`) for `kubectl --context`, `-n` and
+`config use-context`, for helm, flux, k9s and stern, and for kubectx and kubens. They
+come from the files of `--kubeconfig`, `$KUBECONFIG` or `~/.kube/config`. No cluster is
+asked, so a namespace that no context has is not offered. The file holds keys and tokens
+as well: only its `contexts` and `current-context` are looked at, and the text is
+overwritten after that.
+
+The lists of processes, Homebrew and Kubernetes are `background_names`: never read
 on a key but by the idle work in small pieces, while the Tab waits up to 400 ms as for
 git (#475); good for two seconds and until the next command; in no cache and no log; and
 nothing of them exists before the first Tab behind one of their commands.
