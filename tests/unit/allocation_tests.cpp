@@ -4113,18 +4113,25 @@ TEST_F(AllocationTest, AWarmTabOnAProjectsNamesCostsNoHeap) {
 	f.put(".git/logs/HEAD", hash + " " + hash + " A <a@b> 1 +0\tcheckout: moving from side to main\n");
 	f.put(".git/logs/refs/stash", hash + " " + hash + " A <a@b> 1 +0\tOn main: something\n");
 	f.put(".git/config", "[remote \"origin\"]\nurl = https://example.org/x\n[alias]\ndel = branch -d\n");
-	f.put("package.json", R"({"scripts": {"build": "tsc -p .", "test": "vitest"}})");
+	f.put("package.json", R"({"scripts": {"build": "tsc -p .", "test": "vitest"}, "dependencies": {"a": "1"}})");
+	f.put("brew/Cellar/jq/1.8/INSTALL_RECEIPT.json", "{}");
+	f.shell.values["HOMEBREW_PREFIX"] = f.root + "/brew";
+	f.put(".kube/config", "contexts:\n- context:\n    namespace: shop\n  name: prod\n");
 	f.put("Makefile", "all: lib ## Build everything\nlib:\n\techo\n");
 	f.put(".ssh/config", "Host alpha beta\n");
 	f.shell.values["HOME"] = f.root;
 	(void)f.ask("ls ");
 	for (const char* line : {"git merge ", "git switch ", "git push ", "git push --delete origin ",
 	                         "git stash pop ", "git del si", "git -C . branch -d ", "npm run ", "make ",
-	                         "make -C . al", "ssh me@"}) {
+	                         "make -C . al", "ssh me@", "npm uninstall ", "brew upgrade ", "kill ",
+	                         "kubectl --context "}) {
 		ui::completion_result result;
 		const ui::completion_query query{line, std::string_view{line}.size()};
-		for (int i = 0; i < 4; ++i)
+		for (int i = 0; i < 4; ++i) {
 			f.completer.complete(query, result);
+			while (f.providers.read_step()) {
+			}
+		}
 		ASSERT_FALSE(result.candidates.empty()) << line;
 		const size_t counted = mallocs_during([&] {
 			for (int i = 0; i < 100; ++i)

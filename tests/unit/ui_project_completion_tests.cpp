@@ -51,6 +51,26 @@ TEST_F(UiProjectCompletion, TheNearestPackageJsonsScriptsWithWhatTheyRun) {
 	EXPECT_EQ(offered("npm run "), (strings{"other"}));
 }
 
+TEST_F(UiProjectCompletion, ThePackagesAProjectHas) {
+	put("package.json", R"({
+		"dependencies": {"react": "^19.0.0", "@types/node": "~22"}, "scripts": {"re": "x"},
+		"devDependencies": {"vite": "npm:rolldown-vite@7", "react": "18"}, "optionalDependencies": {"fsevents": "2"},
+		"peerDependencies": {"-rf": "1", "b\u001b[2J": "1", "odd": 3}, "overrides": {"not": "this"}
+	})");
+	put("wide", "");
+	const strings expected{"@types/node: ~22", "fsevents: 2", "react: ^19.0.0", "vite: npm:rolldown-vite@7"};
+	for (const char* line : {"npm uninstall ", "npm rm --save-dev ", "npm update ", "npm -w ui outdated ",
+	                         "yarn remove ", "yarn upgrade ", "pnpm remove ", "pnpm --dir . up ", "bun remove "})
+		EXPECT_EQ(told(line), expected) << line;
+	EXPECT_EQ(offered("npm uninstall react v"), (strings{"vite"}));
+	EXPECT_EQ(offered("npm uninstall @ty"), (strings{"@types/node"}));
+	// What no file of the project names.
+	for (const char* line : {"npm uninstall -g w", "npm --global update w", "npm install w", "yarn add w"})
+		EXPECT_EQ(offered(line), (strings{"wide"})) << line;
+	put("package.json", "{}");
+	EXPECT_EQ(offered("npm uninstall w"), (strings{"wide"}));
+}
+
 TEST_F(UiProjectCompletion, TheScriptsOfYarnStandBesideWhatFishSays) {
 	const std::string fish = scratch.file("fish");
 	put(fish + "/yarn.fish", "complete -c yarn -f -a 'add' -d 'Add a package'\n");

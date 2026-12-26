@@ -648,6 +648,45 @@ use. The docker program does not run. Only two requests exist:
 - What stands behind the container of `exec` or the image of `run` is not docker's, and
   is answered as before.
 
+## The names everyday commands take (#407)
+
+**Hosts** (`ssh`, `scp`, `sftp`, `rsync`, `mosh`, and the value of `-J`;
+`src/ui/ssh_hosts.cpp`). They come from `~/.ssh/config` or the file of `-F`, from what
+it includes, and from the names in `known_hosts` that are not hashed. The description is
+`User@HostName` where the configuration has them. At most 64 files and 1 MiB of
+configuration are read, and only again when a size or a time changed. A key is never
+opened: `Include ~/.ssh/*` finds them too, so a file that a pattern found is left out
+when it has a name keys have (`id_*`, `*.pem`) or a `NAME.pub` beside it. `Match` lines
+and names with `%` or `$` in them are not worked out.
+
+**Processes** (`kill`, `pkill`, `pgrep`, `killall`; `src/ui/process_names.cpp`). The kernel
+is asked, not `ps`: `sysctl` on macOS, `/proc` on Linux. Offered are the user's own, or all
+for root, first those that were started from a terminal, and the newest before the others.
+The description is the command line. `kill node` offers the numbers of the processes with
+a word that begins like that, as zsh does. `sudo kill` still lists the user's own only.
+
+**Homebrew's packages** (`src/ui/brew_names.cpp`): `uninstall`, `upgrade`, `reinstall`,
+`info`, `services start` and their like offer the installed formulae and casks with their
+versions, `untap` the taps. They are the folders below `$HOMEBREW_PREFIX`, or below the
+place brew has by default. `install` offers nothing: what could be installed is not in
+those folders.
+
+**Contexts and namespaces** (`src/ui/kube_names.cpp`) for `kubectl --context`, `-n` and
+`config use-context`, for helm, flux, k9s and stern, and for kubectx and kubens. They
+come from the files of `--kubeconfig`, `$KUBECONFIG` or `~/.kube/config`. No cluster is
+asked, so a namespace that no context has is not offered. The file holds keys and tokens
+as well: only its `contexts` and `current-context` are looked at, and the text is
+overwritten after that.
+
+The lists of processes, Homebrew and Kubernetes are `background_names`: never read
+on a key but by the idle work in small pieces, while the Tab waits up to 400 ms as for
+git (#475); good for two seconds and until the next command; in no cache and no log; and
+nothing of them exists before the first Tab behind one of their commands.
+
+**A project's packages** (`src/ui/project_completion.cpp`): `npm uninstall`, `update`,
+`outdated` and their like, and those of yarn, pnpm and bun, offer what the nearest
+`package.json` asks for, with the version. Not with `-g`.
+
 ## An answer that comes after the list (#407)
 
 When the 400 ms are over the list is made without the source. If the source answers

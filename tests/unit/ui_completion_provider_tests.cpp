@@ -468,7 +468,8 @@ TEST(UiCompleteProviders, SshAndScpOfferHostsFromTheConfigAndKnownHosts) {
 	const completion_result hosts = f.run("ssh ");
 	EXPECT_EQ(fixture::texts(hosts), (std::vector<std::string>{"10.0.0.1", "alpha", "beta", "delta",
 	                                                           "epsilon", "gamma", "zeta"}));
-	EXPECT_EQ(fixture::description_of(hosts, "alpha"), "host");
+	EXPECT_EQ(fixture::description_of(hosts, "alpha"), "10.0.0.9");
+	EXPECT_EQ(fixture::description_of(hosts, "gamma"), "host");
 	EXPECT_EQ(fixture::texts(f.run("ssh me@al")), (std::vector<std::string>{"me@alpha"}));
 	// scp: `host:` and the local files beside it.
 	const std::vector<std::string> copies = fixture::texts(f.run("scp al"));
