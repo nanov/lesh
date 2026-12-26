@@ -55,6 +55,7 @@ class fish_completions;
 class git_completion;
 class git_refs;
 class provider_sink;
+class suitable_files;
 
 using source_patience = leshper::want_completion::patience;
 
@@ -205,6 +206,8 @@ public:
 	// What was added is an answer although this provider passes the question on
 	// (#407): the scripts of `yarn`, beside whatever a spec says of its commands.
 	virtual void answers_in_part() {}
+	// The files that `suits` names (`spec::suits_a`) stand in front of the others.
+	virtual void suitable(std::string_view suits) { (void)suits; }
 	virtual void directories() = 0;
 	virtual void directories_in(std::string_view base) = 0;
 	virtual void commands() = 0;
@@ -303,6 +306,9 @@ public:
 	// `ready` is called when a source that a completion waits for has its answer.
 	void on_source_done(owe_fn ready, void* userdata) noexcept;
 
+	// Which files suit the word, where the source that answered did not say (#407).
+	[[nodiscard]] std::string_view suitable_for(const provider_request& request);
+
 	// Asks the tiers for `request`, in order. True when one answered, and
 	// `source` says which.
 	bool dispatch(const provider_request& request, provider_sink& sink, provider_source& source);
@@ -335,6 +341,7 @@ private:
 	tl::unique<fish_completions> _fish;
 	tl::unique<git_completion> _git;
 	tl::unique<git_refs> _refs;
+	tl::unique<suitable_files> _suitable;  // made by the first list of files
 	owe_fn _owe = nullptr;
 	void* _owe_userdata = nullptr;
 	lesh_registry* _editor = nullptr;

@@ -280,6 +280,10 @@ builder::value_id builder::value(sources from, std::string_view placeholder) {
 	return id;
 }
 
+void builder::suits(value_id to, std::string_view names) {
+	_values[to].suits = intern(names);
+}
+
 void builder::choice(value_id to, std::string_view label, std::string_view description) {
 	if (!label.empty())
 		_choices.push_back(pending_choice{to, spec::choice{intern(label), intern(description)}});
@@ -487,6 +491,29 @@ tl::unique<command_spec> builder::finish() {
 	}
 	out.seal();
 	return std::move(_spec);
+}
+
+bool suits_a(std::string_view name, std::string_view suits) noexcept {
+	const auto fold = [](char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c + ('a' - 'A')) : c; };
+	while (!suits.empty()) {
+		const std::string_view one = suits.substr(0, suits.find(' '));
+		suits.remove_prefix(std::min(one.size() + 1, suits.size()));
+		if (one.empty())
+			continue;
+		if (one.front() != '.') {
+			if (name == one)
+				return true;
+			continue;
+		}
+		if (name.size() <= one.size())
+			continue;
+		std::size_t at = 0;
+		while (at < one.size() && fold(name[name.size() - one.size() + at]) == fold(one[at]))
+			++at;
+		if (at == one.size())
+			return true;
+	}
+	return false;
 }
 
 // ---------------------------------------------------------------------------

@@ -91,7 +91,14 @@ struct value {
 	std::uint32_t dynamic = kNone;
 	// What the help calls it (`FILE`), for #422.
 	text placeholder;
+	// Which files stand first in the list (#407), for `suits_a`: words, one that
+	// starts with a dot the end of a name (`.ts`), any other a whole one
+	// (`Makefile`). The others are listed behind them.
+	text suits;
 };
+
+// Whether the file `name` is one that `suits` names; `.JPG` ends as `.jpg` does.
+[[nodiscard]] bool suits_a(std::string_view name, std::string_view suits) noexcept;
 
 // Option flags.
 enum : std::uint8_t {
@@ -331,6 +338,8 @@ public:
 	[[nodiscard]] std::size_t option_count() const noexcept { return _options.size(); }
 
 	value_id value(sources from = 0, std::string_view placeholder = {});
+	// The files that suit it (`value::suits`).
+	void suits(value_id to, std::string_view names);
 	void choice(value_id to, std::string_view label, std::string_view description = {});
 	void dynamic(value_id to, std::uint32_t id);
 

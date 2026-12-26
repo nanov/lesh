@@ -786,11 +786,19 @@ public:
 		request.slow = o._slow;
 		request.refs = &o._providers->refs();
 		provider_source source = provider_source::none;
-		if (!o._providers->dispatch(request, *this, source)) {
-			if (!_in_part)
+		_about = request;
+		const bool said = o._providers->dispatch(request, *this, source) || _in_part;
+		// THE FILES THAT SUIT THE COMMAND (#407), for a list of files whose source has
+		// no word on it. A user's own provider is left as it is.
+		if (source != provider_source::user && _suits.empty() && !_waiting && (_want_files || !said))
+			_suits = o._providers->suitable_for(_about);
+		if (!said) {
+			if (_suits.empty())
 				return false;
-			source = provider_source::core;
+			_want_files = true;
 		}
+		if (source == provider_source::none)
+			source = provider_source::core;
 		_into.source = source;
 		return true;
 	}
@@ -879,6 +887,7 @@ public:
 		_first = held.first;
 		_from_function = held.from_function;
 		_subcommands = held.subcommands;
+		_suits = held.suits;
 		narrow(held.narrowed_by);
 		_into.source = held.tier;
 	}
@@ -894,6 +903,7 @@ public:
 		held.first = _first;
 		held.from_function = _from_function;
 		held.subcommands = _subcommands;
+		held.suits.assign(_suits);
 		held.narrowed_by = _narrowed_by;
 		held.tier = _into.source;
 	}
@@ -969,9 +979,24 @@ public:
 			tl::vector<tl::small_string> names;
 			o.gather_commands(pass, _into.candidates, names, _only_programs);
 		}
-		if (_ordered)
+		if (!_ordered && _suits.empty())
+			return;
+		// Behind what was added in an order; and the files that suit in front of the
+		// others, if there are any.
+		const bool ordered = std::exchange(_ordered, true);
+		std::size_t suited = 0;
+		for (std::size_t i = files_at; i < _into.candidates.size(); ++i) {
+			candidate& one = _into.candidates[i];
+			const bool suits = !_suits.empty() && one.kind != leshper::pager_kind::directory
+			                   && spec::suits_a(one.text, _suits);
+			suited += suits ? 1 : 0;
+			one.first_span = suits ? UINT32_MAX - 1 : UINT32_MAX;
+		}
+		if (!ordered && suited == 0) {
+			_ordered = false;
 			for (std::size_t i = files_at; i < _into.candidates.size(); ++i)
-				_into.candidates[i].first_span = UINT32_MAX;
+				_into.candidates[i].first_span = 0;
+		}
 	}
 	// Whether rows carry a place of their own (`tidy`).
 	[[nodiscard]] bool ordered() const noexcept { return _ordered; }
@@ -1018,6 +1043,7 @@ public:
 	}
 
 	void files() override { _want_files = true; }
+	void suitable(std::string_view suits) override { _suits = suits; }
 	void wait() override { _waiting = true; }
 	void files_if_nothing() override { _files_if_nothing = true; }
 	void put_first(std::string_view label) override { _first = label; }
@@ -1052,6 +1078,7 @@ public:
 			commands();
 			return;
 		}
+		_about = inner;
 		++_depth;
 		provider_source source = provider_source::none;
 		const bool answered = _owner._providers->dispatch(inner, *this, source);
@@ -1125,6 +1152,8 @@ private:
 	bool _fell_back = false;
 	std::string_view _first;
 	bool _subcommands = false;
+	std::string_view _suits;
+	provider_request _about;  // the innermost command that was asked about
 	bool _from_function = false;
 	bool _quotes = false;  // its matches are names, and quoted
 	char _quote = '\0';    // the quote that is open in front of them
@@ -1587,6 +1616,7 @@ void shell_completer::hold(const completion_query& query, const token_under_curs
 	held.changes_at = {};
 	held.want_files = held.want_directories = held.want_commands = held.subcommands = false;
 	held.only_programs = false;
+	held.suits.clear();
 	held.files_if_nothing = false;
 	held.first = {};
 	held.from_function = false;

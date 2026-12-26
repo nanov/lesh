@@ -96,7 +96,7 @@ namespace lesh::ui {
 // What `compile_fish_completions` makes of a file. BUMP IT whenever the same
 // file would compile to a different spec: it is part of every cached entry's
 // key, so the entries the old compiler wrote are recompiled.
-inline constexpr std::uint32_t kFishCompilerVersion = 2;
+inline constexpr std::uint32_t kFishCompilerVersion = 3;
 
 // What the compiler understands beyond phase 1's plain lines, as bits: each
 // can be turned off, so a test can prove a later one changed nothing an

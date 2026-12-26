@@ -4,6 +4,7 @@
 #include "ui/git_completion.h"
 #include "ui/git_refs.h"
 #include "ui/spec_completion.h"
+#include "ui/suitable_files.h"
 
 #include <algorithm>
 
@@ -164,6 +165,12 @@ void provider_registry::on_work(owe_fn owe, void* userdata) noexcept {
 void provider_registry::on_source_done(owe_fn ready, void* userdata) noexcept {
 	_git->on_changes(ready, userdata);
 	_refs->on_read(ready, userdata);
+}
+
+std::string_view provider_registry::suitable_for(const provider_request& request) {
+	if (_suitable == nullptr)
+		_suitable = tl::make_unique<suitable_files>();
+	return _suitable->for_word(request);
 }
 
 bool provider_registry::read_step() { return _refs->step(); }

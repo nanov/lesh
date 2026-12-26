@@ -495,6 +495,7 @@ private:
 		bool from_function = false;
 		std::string_view first;  // `put_first`'s literal
 		bool subcommands = false;
+		tl::small_string suits;  // `suitable`'s, when `want_files`
 		std::size_t narrowed_by = 0;
 		provider_source tier = provider_source::none;
 	};

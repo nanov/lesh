@@ -574,6 +574,25 @@ candidate is. `stash@{0}` needs no quotes: a pair of braces behind some other by
 with no comma, `..` or brace in it, is plain text to lesh, zsh and bash. With zsh's
 `braceccl` on it is not, and is quoted.
 
+## The files that suit a command (#407)
+
+`tsc` takes `.ts` files and `tar xf` an archive. They stand first in the list, by
+name; every other file and directory follows, by name. When none of the files
+suits, the list is as it was.
+
+A value of the spec model says which: `suits`, a list of words. A word with a dot in
+front is the end of a name, whatever its case; any other is a whole name
+(`Dockerfile`). The image of a cached spec holds it, so its format is version 3.
+
+- A fish file says it with `__fish_complete_suffix`, whose endings go into `suits`.
+- For a command whose own source says nothing there is a table in
+  `src/ui/suitable_files.cpp`. The first Tab that lists files for a command makes a
+  small spec from its rows. That spec orders files and offers nothing.
+- An operand's row may hold for the first operand only: what follows
+  `python x.py` is the program's own.
+- A provider the user wrote is left alone, and so is a shell function's answer.
+- There is no field for it in the Lua table yet.
+
 ## Completion functions of the shell (#487)
 
 bash's completion files register functions with `complete`, and Tab asks them. A
