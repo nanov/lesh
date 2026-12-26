@@ -3202,48 +3202,6 @@ TEST(UiPtyExecution, ALineDeeperThanTheEditorsLimitTypesAndRunsInBothModes) {
 	}
 }
 
-TEST(UiPtyExecution, RemovingEverythingInADirectoryAsksFirstInBothModes) {
-	// #347: zsh's question before `rm *` and `rm dir/*`. The `rm` here is a
-	// script that says what it was given and removes nothing.
-	for (const char* execution : kExecutionModes) {
-		const scratch_home home{kRc};
-		std::filesystem::create_directories(home.path() + "/bin");
-		std::filesystem::create_directories(home.path() + "/full");
-		for (const char* name : {"/full/a", "/full/b", "/full/.c"})
-			std::ofstream{home.path() + name} << "x";
-		{
-			std::ofstream script{home.path() + "/bin/rm"};
-			script << "#!/bin/sh\necho \"given:$#\"\n";
-		}
-		std::filesystem::permissions(home.path() + "/bin/rm", std::filesystem::perms::owner_all);
-		shell_on_a_pty shell{home, "xterm-256color", execution};
-		ASSERT_TRUE(shell.alive()) << mode_name(execution);
-		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
-		std::size_t prompts = 1;
-		const auto run = [&](const std::string& line) {
-			shell.type(line + "\r");
-			ASSERT_TRUE(shell.wait_for(kPrompt, ++prompts)) << mode_name(execution) << shell.seen();
-		};
-		run("PATH=" + home.path() + "/bin:$PATH; D=" + home.path() + "/full");
-		const std::string asked = "sure you want to delete all 2 files in " + home.path() + "/full [yn]? ";
-		const auto answer = [&](const std::string& line, const char* key, std::size_t times) {
-			shell.type(line + "\r");
-			ASSERT_TRUE(shell.wait_for(asked, times)) << mode_name(execution) << line << shell.seen();
-			shell.type(key);
-			ASSERT_TRUE(shell.wait_for(kPrompt, ++prompts)) << mode_name(execution) << shell.seen();
-		};
-		answer("rm $D/*; echo st$?.", "n", 1);
-		EXPECT_NE(shell.seen().find("st1."), std::string::npos) << mode_name(execution) << shell.seen();
-		EXPECT_EQ(shell.seen().find("given:"), std::string::npos) << mode_name(execution);
-		answer("rm -f $D/*", "xy", 2);
-		EXPECT_NE(shell.seen().find("given:3"), std::string::npos) << mode_name(execution) << shell.seen();
-		run("rm '*' $D/a*");
-		EXPECT_NE(shell.seen().find("given:2"), std::string::npos) << mode_name(execution) << shell.seen();
-		run("setopt rmstarsilent; rm $D/* x y");
-		EXPECT_NE(shell.seen().find("given:4"), std::string::npos) << mode_name(execution) << shell.seen();
-	}
-}
-
 TEST(UiPtyExecution, ControlCAtThePromptYields130InBothModes) {
 	for (const char* execution : kExecutionModes) {
 		const scratch_home home{kRc};

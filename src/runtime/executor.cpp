@@ -12153,11 +12153,8 @@ int tree_walking_executor::run_found_command(const tree& t, node_index n, tl::ar
 		               cmd.standard_path);
 	}
 	keyboard_relay relay;
-	if (hands_over_terminal()) {
-		if (std::strcmp(argv[0], "rm") == 0 && !confirms_rm(t, n, blocks)) [[unlikely]]
-			return 1;
+	if (hands_over_terminal())
 		relay.begin(_state.signals(), _state.tty_fd());
-	}
 	const spawned child = spawn(argv, {.foreground = true}, &expanded, &t, n,
 	                            cmd.standard_path);
 	if (child.pid > 0) {
@@ -12199,29 +12196,6 @@ int tree_walking_executor::run_found_command(const tree& t, node_index n, tl::ar
 	// WIFSIGNALED is false for a stop.
 	note_interrupt_after_handoff(wait_status);
 	return foreground_result(t, n, pid, wait_status);
-}
-
-// `rm *` and `rm dir/*` typed at a prompt ask first, as in zsh, unless
-// rmstarsilent is on (#347). One `n` and nothing is removed: zsh takes out the
-// word it asked about and runs `rm` with the others.
-bool tree_walking_executor::confirms_rm(const tree& t, node_index n, tl::arena_blocks& blocks) {
-	static constexpr auto silent = static_cast<size_t>(zsh_opt::row("rmstarsilent"));
-	if (!_state.interactive() || !_state.like_zsh() || _state.recorded_option_flipped(silent))
-		return true;
-	const node& self = t[n];
-	for (uint32_t i = 0; i < self.children_count; ++i) {
-		const node& word = t[t.child_of(self, i)];
-		const std::string_view text = t.text_of(word);
-		if (word.kind != node_kind::word || (text != "*" && !text.ends_with("/*")) ||
-		    text.find("$(") != std::string_view::npos || text.find('`') != std::string_view::npos)
-			continue;
-		tl::string directory{"_="};
-		if (text.size() > 1)
-			directory += text.size() == 2 ? text.substr(0, 1) : text.substr(0, text.size() - 2);
-		if (!confirms_rm_star(_state, expand_assignment(directory.view(), blocks).substr(2)))
-			return false;
-	}
-	return true;
 }
 
 // One simple-command pipeline stage, in the process forked for it, with the pipe

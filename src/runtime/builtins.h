@@ -123,9 +123,6 @@ enum class byte_read { byte, end, interrupted, trapped, left };
 // One read(2) of up to `size` bytes, a signal answered as read_byte does it.
 // `got` is what it returned.
 [[nodiscard]] byte_read read_some(shell_state& state, int fd, char* into, size_t size, ssize_t& got);
-// zsh's question before `rm *` at a prompt; `directory` is what stands before the
-// `/*`, empty for a lone `*`. True for a `y`.
-[[nodiscard]] bool confirms_rm_star(shell_state& state, std::string_view directory);
 // `read -t`: `byte` when `fd` has something to say in time, else `end`.
 [[nodiscard]] byte_read readable_within(shell_state& state, int fd, double seconds);
 // bash's `mapfile` and `readarray` (#469). `run` runs a callback's text.

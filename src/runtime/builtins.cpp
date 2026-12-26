@@ -23,7 +23,6 @@
 #include <charconv>
 #include <cerrno>
 #include <cstdlib>
-#include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <cstdint>
@@ -4604,62 +4603,6 @@ byte_read read_one_character(shell_state& state, int fd, tl::string& out) {
 	}
 	return byte_read::byte;
 }
-
-} // namespace
-
-bool confirms_rm_star(shell_state& state, std::string_view directory) {
-	const int fd = state.tty_fd();
-	tl::string path;
-	if (!directory.starts_with('/')) {
-		path += state.get("PWD");
-		if (!directory.empty() && !path.view().ends_with('/'))
-			path += '/';
-	}
-	path += directory;
-	constexpr int kMost = 100;
-	int count = 0;
-	if (DIR* const open = ::opendir(path.c_str()); open != nullptr) {
-		const bool dots = state.opts().on(zsh_opt::opt::globdots);
-		while (const dirent* const entry = ::readdir(open)) {
-			const std::string_view name{entry->d_name};
-			if (name == "." || name == ".." || (!dots && name.starts_with('.')))
-				continue;
-			if (++count > kMost)
-				break;
-		}
-		(void)::closedir(open);
-	}
-	tl::string ask{"lesh: sure you want to delete "};
-	if (count > kMost)
-		ask += "more than 100 files in ";
-	else if (count == 1)
-		ask += "the only file in ";
-	else if (count == 0)
-		ask += "all the files in ";
-	else
-		ask.append("all ").append(tl::decimal{count}.view()).append(" files in ");
-	ask += path.view();
-	ask += " [yn]? \a";
-	std::fflush(stdout);
-	(void)::write(fd, ask.data(), ask.size());
-	const echo_off quiet{fd, true, true};
-	for (;;) {
-		tl::string key;
-		if (read_one_character(state, fd, key) != byte_read::byte) {
-			(void)::write(fd, "\n", 1);
-			return false;
-		}
-		const char c = key.view()[0];
-		const bool yes = c == 'y' || c == 'Y';
-		if (yes || c == 'n' || c == 'N' || c == '\n' || c == '\r') {
-			(void)::write(fd, yes ? "y\n" : "n\n", 2);
-			return yes;
-		}
-		(void)::write(fd, "\a", 1);
-	}
-}
-
-namespace {
 
 // A `break` that bash holds while a `read` waits is due when the `read` is over.
 struct held_flow : unwind_canary::guard {
