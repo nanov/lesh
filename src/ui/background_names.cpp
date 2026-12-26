@@ -5,6 +5,7 @@
 #include "ui/cargo_names.h"
 #include "ui/kube_names.h"
 #include "ui/manual_names.h"
+#include "ui/pip_names.h"
 #include "ui/process_names.h"
 
 namespace lesh::ui {
@@ -25,7 +26,7 @@ background_kind background_kind_of(std::string_view command) noexcept {
 	for (const row& one : kRows)
 		if (listed(one.names, command))
 			return one.kind;
-	return background_kind::none;
+	return is_pip(command) ? background_kind::pip : background_kind::none;
 }
 
 tl::unique<background_names> make_background(background_kind kind) {
@@ -36,6 +37,7 @@ tl::unique<background_names> make_background(background_kind kind) {
 		case background_kind::manual: return tl::make_unique<manual_names>();
 		case background_kind::accounts: return tl::make_unique<account_names>();
 		case background_kind::cargo: return tl::make_unique<cargo_names>();
+		case background_kind::pip: return tl::make_unique<pip_names>();
 		case background_kind::none: break;
 	}
 	return nullptr;

@@ -701,6 +701,11 @@ those of its members, with the file names in `src/bin`, `examples`, `tests` and
 the package the shell stands in, unless `-p` or `--workspace` says otherwise. A member
 that only a path in a dependency makes one is not found.
 
+**Python's packages** (`src/ui/pip_names.cpp`) for `pip uninstall`, `show` and
+`install -U`: the names of the `*.dist-info` folders with their versions, for the `pip`
+that the command would run, of an environment too. Its first line says which Python.
+Apple's `/usr/bin/pip3` is no script and offers nothing.
+
 The lists that are made this way are `background_names`: never read
 on a key but by the idle work in small pieces, while the Tab waits up to 400 ms as for
 git (#475); good for two seconds and until the next command; in no cache and no log; and

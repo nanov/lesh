@@ -375,6 +375,38 @@ TEST_F(UiBackground, CargoReadsABrokenManifestToItsEnd) {
 	EXPECT_TRUE(names("cargo run --bin zz").empty());
 }
 
+TEST_F(UiBackground, PipOffersWhatIsInstalled) {
+	const auto site = [](std::string_view prefix, std::string_view python, std::string_view one) {
+		return std::string{prefix} + "/lib/" + std::string{python} + "/site-packages/" + std::string{one} + "/METADATA";
+	};
+	put("bin/pip3", "#!" + root + "/real/bin/python3.12\nimport sys\n");
+	put(site("real", "python3.12", "requests-2.32.0.dist-info"), "");
+	put(site("real", "python3.12", "future-0.18.2-py3.9.egg-info"), "");
+	put(site("real", "python3.12", "typing_extensions-4.12.dist-info"), "");
+	put(site("real", "python3.12", "requests"), "");
+	put(site("real", "python3.12", "~equests-2.0.dist-info"), "");
+	put(site(".", "python3.12", "black-24.1.dist-info"), "");
+	put(site(".", "python3.11", "older-1.0.dist-info"), "");
+	put(site(scratch.file("home") + "/.local", "python3.12", "mine-1.dist-info"), "");
+	shell.values["PATH"] = root + "/none:" + root + "/bin";
+	const strings all{"black: 24.1", "future: 0.18.2", "mine: 1", "requests: 2.32.0", "typing_extensions: 4.12"};
+	EXPECT_EQ(settled("pip3 uninstall "), all);
+	EXPECT_EQ(names("pip3 uninstall -y black mine re"), (strings{"requests"}));
+	EXPECT_EQ(names("pip3 show bl"), (strings{"black"}));
+	EXPECT_EQ(names("pip3 install -U bl"), (strings{"black"}));
+	// An environment by its path; it does not see the user's own.
+	put("env/bin/pip", "#!" + root + "/env/bin/python\n");
+	put("env/pyvenv.cfg", "");
+	put(site("env", "python3.13", "flask-3.0.dist-info"), "");
+	EXPECT_EQ(settled("env/bin/pip uninstall "), (strings{"flask: 3.0"}));
+	// Apple's is a program and no script, and these are about other packages.
+	put("bin/pip", "\xca\xfe\xba\xbe");
+	for (const char* line : {"pip uninstall bl", "pip3 install bl", "pip3 --python x uninstall bl", "pip3 uninstall -r bl", "pip3 bl"})
+		EXPECT_TRUE(names(line).empty()) << line;
+	EXPECT_EQ(background_kind_of("pip3.14"), background_kind::pip);
+	EXPECT_EQ(background_kind_of("pipx"), background_kind::none);
+}
+
 namespace {
 
 struct offered_accounts final : lesh::ui::provider_sink {

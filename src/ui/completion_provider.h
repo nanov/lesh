@@ -355,7 +355,7 @@ private:
 	tl::unique<git_completion> _git;
 	tl::unique<git_refs> _refs;
 	tl::unique<docker_names> _docker;
-	static constexpr std::size_t k_backgrounds = 6;
+	static constexpr std::size_t k_backgrounds = 7;
 	tl::unique<background_names> _backgrounds[k_backgrounds];
 	tl::unique<man_options> _man;            // made by the first `-` nobody else knows
 	tl::unique<suitable_files> _suitable;  // made by the first list of files
