@@ -749,13 +749,14 @@ void expander::append(std::string_view bytes) noexcept {
 	// bytes and nothing else.
 	// One copy per run rather than a push per byte: `s=$s.x` hands this the
 	// whole of `s` every time.
-	// Where the text grows is out of line, and asks the memory limit (#493).
-	if (_current->size() + bytes.size() <= _current->capacity()) [[likely]] {
+	// Empty and large in one compare: the memory limit's question (#493) is only
+	// for the second.
+	if (bytes.size() - 1 < tl::memory_limit::kCounted - 1) [[likely]] {
 		if (_field_escaped)
 			copy_bytes(_pattern->extend(bytes.size()), bytes.data(), bytes.size());
 		copy_bytes(_current->extend(bytes.size()), bytes.data(), bytes.size());
-	} else {
-		append_grown(bytes);
+	} else if (!bytes.empty()) {
+		append_large(bytes);
 	}
 	// Content, so any separator run is over even when `bytes` is empty: `''` after
 	// a separator starts a field, which is what makes `bracket ''$b''` two fields
@@ -772,15 +773,14 @@ void expander::too_large(const char* what) noexcept {
 	fail("%s: too large: the shell may hold %llu MiB of memory", what, tl::memory_limit::mebibytes());
 }
 
-void expander::append_grown(std::string_view bytes) noexcept {
+void expander::append_large(std::string_view bytes) noexcept {
+	if (_fatal_error)
+		return;
 	const size_t wanted = _current->size() + bytes.size();
-	if (wanted >= tl::memory_limit::kCounted) {
-		if (_fatal_error)
-			return;
-		if (!tl::memory_limit::has_room(std::max(wanted, _current->capacity() * 2))) {
-			too_large("expansion");
-			return;
-		}
+	if (wanted > _current->capacity() &&
+	    !tl::memory_limit::has_room(std::max(wanted, _current->capacity() * 2))) {
+		too_large("expansion");
+		return;
 	}
 	if (_field_escaped)
 		copy_bytes(_pattern->extend(bytes.size()), bytes.data(), bytes.size());
@@ -4178,12 +4178,20 @@ std::string_view expander::substitute_captured(std::string_view value,
 	if (ctx.split) {
 		const bool split = _options.on(zsh_opt::opt::shwordsplit);
 		substitute(value, search, kind, with, [&](std::string_view piece) {
-			append_unquoted(piece, ctx, split, out, false);
+			if (!tl::memory_limit::passed()) [[likely]]
+				append_unquoted(piece, ctx, split, out, false);
 		});
 		end_split();
 	} else {
-		substitute(value, search, kind, with,
-		           [&](std::string_view piece) { append_value(piece, ctx); });
+		// Many short pieces come to any size, and `append` asks about large ones.
+		substitute(value, search, kind, with, [&](std::string_view piece) {
+			if (!tl::memory_limit::passed()) [[likely]]
+				append_value(piece, ctx);
+		});
+	}
+	if (tl::memory_limit::passed()) [[unlikely]] {
+		too_large("expansion");
+		return expansion_status::expansion_error;
 	}
 	return expansion_status::ok;
 }
@@ -4537,13 +4545,6 @@ bool is_printable(unsigned char c) noexcept {
 }  // namespace
 
 std::string_view expander::pin(std::string_view bytes) noexcept {
-	// Where the operators and flags that build a value put it: one that grew past
-	// the memory limit fails here.
-	if (bytes.size() >= tl::memory_limit::kCounted && !tl::memory_limit::has_room(bytes.size()))
-		[[unlikely]] {
-		too_large("expansion");
-		bytes = {};
-	}
 	char* const block = _blocks.take(bytes.empty() ? 1 : bytes.size(), 1);
 	if (!bytes.empty())
 		copy_bytes(block, bytes.data(), bytes.size());

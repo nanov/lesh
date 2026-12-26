@@ -10,6 +10,9 @@ __GLOBAL__sub_I_tty.cpp
 __GLOBAL__sub_I_zpattern.cpp
 __GLOBAL__sub_I_file_palette.cpp
 _main
+__ZN4lesh2tl12memory_limit10take_blockEm
+__ZN4lesh2tl12memory_limit10give_blockEPv
+__ZN4lesh2tl12memory_limit12resize_blockEPvm
 _getrlimit
 __ZN12_GLOBAL__N_111start_shellEiPPcPKc
 _strlen

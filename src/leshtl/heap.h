@@ -29,15 +29,11 @@
 namespace lesh::tl {
 
 [[nodiscard]] inline void* alloc(std::size_t size) noexcept {
-	if (size >= memory_limit::kCounted) [[unlikely]]
-		return memory_limit::large_alloc(size);
-	return std::malloc(size);
+	return memory_limit::take_block(size);
 }
 
 [[nodiscard]] inline void* realloc(void* block, std::size_t size) noexcept {
-	if (size >= memory_limit::kCounted || memory_limit::g_mapped != 0) [[unlikely]]
-		return memory_limit::large_realloc(block, size);
-	return std::realloc(block, size);
+	return memory_limit::resize_block(block, size);
 }
 
 // A null block is tested here, inline, rather than handed to the allocator: an
@@ -47,9 +43,7 @@ namespace lesh::tl {
 inline void free(void* block) noexcept {
 	if (block == nullptr)
 		return;
-	if (memory_limit::g_mapped != 0) [[unlikely]]
-		return memory_limit::large_free(block);
-	std::free(block);
+	memory_limit::give_block(block);
 }
 
 // ALLOCATION FAILURE IS FATAL (#357, #350 stage 6d). lesh builds without

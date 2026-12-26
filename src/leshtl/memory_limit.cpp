@@ -39,9 +39,11 @@ constinit std::size_t g_base = 0;       // what the process held when it was giv
 // Asked for since the process was last measured, and how much of that may go by
 // before it is again: a loop over values of 100 KB makes no call for each.
 constinit std::size_t g_since = 0;
-constinit std::size_t g_batch = 0;
-constinit std::size_t g_mapped_bytes = 0;
+[[maybe_unused]] constinit std::size_t g_mapped_bytes = 0;
+// The first batch goes by before the machine is asked anything: a prompt takes a
+// few blocks of 100 KB for itself.
 constexpr std::size_t kBatch = std::size_t{4} << 20;
+constinit std::size_t g_batch = kBatch;
 
 #if !defined(__APPLE__)
 // The number after `label` in a small file of /proc or /sys, or at its start.
@@ -232,15 +234,15 @@ void unmap(mapping& m) noexcept {
 	m = {};
 }
 
-} // namespace
+[[gnu::cold, gnu::noinline]] void large_free(void* block) noexcept;
 
-void* large_alloc(std::size_t size) noexcept {
+[[gnu::cold, gnu::noinline]] void* large_alloc(std::size_t size) noexcept {
 	count(size);
 	void* const at = map(size);
 	return at != nullptr ? at : std::malloc(size);
 }
 
-void* large_realloc(void* block, std::size_t size) noexcept {
+[[gnu::cold, gnu::noinline]] void* large_realloc(void* block, std::size_t size) noexcept {
 	if (size >= kCounted)
 		count(size);
 	mapping* const m = block != nullptr ? find(block) : nullptr;
@@ -262,7 +264,7 @@ void* large_realloc(void* block, std::size_t size) noexcept {
 	return at;
 }
 
-void large_free(void* block) noexcept {
+[[gnu::cold, gnu::noinline]] void large_free(void* block) noexcept {
 	if (mapping* const m = find(block); m != nullptr)
 		unmap(*m);
 	else
@@ -271,20 +273,38 @@ void large_free(void* block) noexcept {
 
 #else
 
-} // namespace
-
 // glibc's malloc maps large blocks itself; the sanitizer wants to see every one.
-void* large_alloc(std::size_t size) noexcept {
+[[gnu::cold, gnu::noinline]] void* large_alloc(std::size_t size) noexcept {
 	count(size);
 	return std::malloc(size);
 }
-void* large_realloc(void* block, std::size_t size) noexcept {
+[[gnu::cold, gnu::noinline]] void* large_realloc(void* block, std::size_t size) noexcept {
 	count(size);
 	return std::realloc(block, size);
 }
-void large_free(void* block) noexcept { std::free(block); }
+[[gnu::cold, gnu::noinline]] void large_free(void* block) noexcept { std::free(block); }
 
 #endif
+
+} // namespace
+
+void* take_block(std::size_t size) noexcept {
+	if (size >= kCounted) [[unlikely]]
+		return large_alloc(size);
+	return std::malloc(size);
+}
+
+void* resize_block(void* block, std::size_t size) noexcept {
+	if (size >= kCounted || g_mapped != 0) [[unlikely]]
+		return large_realloc(block, size);
+	return std::realloc(block, size);
+}
+
+void give_block(void* block) noexcept {
+	if (g_mapped != 0) [[unlikely]]
+		return large_free(block);
+	std::free(block);
+}
 
 void pass() noexcept {
 	g_passed = true;

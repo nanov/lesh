@@ -3386,6 +3386,8 @@ private:
 	// The entry an array write lands in: refused (null) when readonly, created
 	// when absent. The hooks every write runs - PATH, OPTIND, FUNCNEST - run here.
 	[[nodiscard]] variable* array_target(std::string_view name, bool& created);
+	// Whether the string `now`, or a new one, may come to `size` bytes. Refuses.
+	[[gnu::cold, gnu::noinline]] static bool takes_large(const tl::small_string* now, size_t size);
 	[[nodiscard]] static bool has_room_for(const array_storage* now, size_t bytes,
 	                                       size_t entries) noexcept;
 	[[nodiscard]] bool fill_array(variable& v, std::span<const std::string_view> elements,

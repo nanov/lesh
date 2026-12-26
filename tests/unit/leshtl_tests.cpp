@@ -1053,6 +1053,7 @@ constexpr std::string_view kExempt[] = {
 
 // The one file that may call the C library's allocator by name.
 constexpr std::string_view kEntryPoint = "src/leshtl/heap.h";
+constexpr std::string_view kEntryPointLarge = "src/leshtl/memory_limit.cpp";
 
 constexpr std::string_view kBannedHeaders[] = {
 	"string", "vector", "unordered_map", "map", "deque", "functional",
@@ -1241,7 +1242,7 @@ TEST(LeshtlGuard, NoBannedHeaderOrNameInAMigratedPath) {
 TEST(LeshtlGuard, NoRawAllocatorCallOutsideTheEntryPoint) {
 	std::vector<std::string> offences;
 	for_each_source_line([&](const std::string& file, int number, const std::string& code) {
-		if (file == kEntryPoint)
+		if (file == kEntryPoint || file == kEntryPointLarge)
 			return;
 		if (const std::string_view name = raw_allocator_call(code); !name.empty())
 			offences.emplace_back(file + ":" + std::to_string(number) + ": " + std::string(name) +

@@ -1103,6 +1103,7 @@ add_executable(lesh_tests
 	tests/unit/gapped_array_tests.cpp
 	tests/unit/typeset_tests.cpp
 	tests/unit/layer_tests.cpp
+	tests/unit/memory_limit_tests.cpp
 	tests/unit/subshell_layer_tests.cpp
 	tests/unit/debug_trap_tests.cpp
 	tests/unit/emulate_tests.cpp

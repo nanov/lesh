@@ -7,14 +7,15 @@
 // memory with many values as well as with one, and one value exists several
 // times while it is expanded and assigned. It is a quarter of the machine's
 // memory, and a sixteenth while the system itself says that memory is short,
-// which is what several shells at once come to. A value may be about a quarter
-// of the limit: 1.5 GB on a machine with 24 GB, 375 MB on it when memory is
-// short.
+// which is what several shells at once come to. A value may be a quarter to a
+// half of the limit: with 24 GB 1.5 GB at least, and 375 MB when memory is short.
 //
 // ONLY A BLOCK OF kCounted BYTES OR MORE ASKS. Anything that grows without end
 // comes to such a block: a string of its own, the array or the table of the
 // small ones. So a small value pays one compare in `tl::alloc`, and the
-// machine is asked how much memory it has when the first large block is.
+// machine is asked how much memory it has once 4 MB of large ones were taken.
+// A table asks when it doubles, so many small values can come to twice the
+// limit.
 //
 // TWO WAYS TO MEET IT:
 //   - code that can refuse asks `has_room` before it grows - a capture, an
@@ -41,14 +42,15 @@ inline constexpr std::size_t kCounted = std::size_t{64} * 1024;
 	return more < kCounted || ask(more);
 }
 
-// `tl::alloc`'s way for a block of kCounted bytes or more, and the other two's
-// while there is a mapped one. macOS's malloc keeps what is freed, so there a
-// block of 8 MB or more is a mapping of its own: freed, it is the system's again.
-// `g_mapped` counts those.
+// Behind `tl::alloc`, `tl::realloc` and `tl::free`: the C library's, with the question for
+// a block of kCounted bytes or more. macOS's malloc keeps what is freed, so there
+// a block of 8 MB or more is a mapping of its own: freed, it is the system's
+// again. `g_mapped` counts those. Never inline: a compare and a second call at
+// each of the thousands of places that take a block cost 90 KB of code.
 extern constinit std::size_t g_mapped;
-[[gnu::cold, gnu::noinline]] void* large_alloc(std::size_t size) noexcept;
-[[gnu::cold, gnu::noinline]] void* large_realloc(void* block, std::size_t size) noexcept;
-[[gnu::cold, gnu::noinline]] void large_free(void* block) noexcept;
+[[gnu::noinline, gnu::malloc, gnu::alloc_size(1)]] void* take_block(std::size_t size) noexcept;
+[[gnu::noinline]] void* resize_block(void* block, std::size_t size) noexcept;
+[[gnu::noinline]] void give_block(void* block) noexcept;
 
 // The limit was passed and nobody has reported it yet.
 extern constinit bool g_passed;

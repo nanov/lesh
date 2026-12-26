@@ -1347,7 +1347,7 @@ private:
 	[[gnu::cold]] void bad_substitution(std::string_view body) noexcept;
 	// `what` would take the shell past its memory limit (#493).
 	[[gnu::cold, gnu::noinline]] void too_large(const char* what) noexcept;
-	[[gnu::cold, gnu::noinline]] void append_grown(std::string_view bytes) noexcept;
+	[[gnu::cold, gnu::noinline]] void append_large(std::string_view bytes) noexcept;
 	void put_replaced(tl::arena_array<char>& built, std::string_view piece) noexcept;
 	template <bool Literal>
 	[[gnu::cold, gnu::noinline]] void split_large(std::string_view bytes,

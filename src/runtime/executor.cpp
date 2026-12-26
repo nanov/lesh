@@ -702,7 +702,9 @@ template <class Text>
 // The text of a sink into the word. A sink that met the limit has lost some of
 // it, and its substitution fails (runner_adapter).
 void take_text(tl::string& text, tl::arena_array<char>& out) {
-	if (!text.empty() && !tl::memory_limit::passed())
+	if (text.size() - 1 < tl::memory_limit::kCounted - 1) [[likely]]
+		copy_bytes(out.extend(text.size()), text.data(), text.size());
+	else if (!text.empty() && !tl::memory_limit::passed())
 		(void)capture_takes(out, text.data(), text.size());
 	// The sinks keep their storage between substitutions, but not that of a
 	// large one.
@@ -6038,7 +6040,14 @@ private:
 [[nodiscard]] static bool read_whole(int fd, const struct stat* st, tl::string& out) {
 	const ended_by_a_child wakes{st != nullptr && S_ISFIFO(st->st_mode)};
 	size_t have = 0;
-	out.resize(st != nullptr && S_ISREG(st->st_mode) ? static_cast<size_t>(st->st_size) + 1 : 4096);
+	const size_t room =
+		st != nullptr && S_ISREG(st->st_mode) ? static_cast<size_t>(st->st_size) + 1 : 4096;
+	if (!tl::memory_limit::has_room(room)) [[unlikely]] {
+		tl::memory_limit::pass();
+		::close(fd);
+		return false;
+	}
+	out.resize(room);
 	for (;;) {
 		const ssize_t got = ::read(fd, out.data() + have, out.size() - have);
 		if (got < 0 && errno == EINTR)
