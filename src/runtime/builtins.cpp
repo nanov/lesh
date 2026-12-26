@@ -1154,6 +1154,10 @@ bool test_two(char** args, test_failure& fail) {
 	return false;
 }
 
+[[nodiscard]] bool joins_tests(std::string_view word) noexcept {
+	return word == "-a" || word == "-o";
+}
+
 // How deep `(` may nest in a `test` expression (#271 B-4). Each level is four
 // frames - expression, and, negation, primary - measured at 176 bytes in release
 // and 2,656 under ASan, so 1,024 levels is 0.2 MB and 2.7 MB against the 8 MB
@@ -1210,6 +1214,9 @@ struct test_parser {
 	bool parse_negation() {
 		bool negate = false;
 		while (peek() == "!") {
+			// zsh: with nothing behind it to negate, it is a string (#347).
+			if (t_test_zsh && (at + 1 >= count || joins_tests(args[at + 1])))
+				break;
 			++at;
 			negate = !negate;
 		}
@@ -1279,6 +1286,11 @@ struct test_parser {
 bool test_three(char** args, bool newer_than_missing, test_failure& fail) {
 	if (is_test_binary(args[1]))
 		return test_binary(args[0], args[1], args[2], newer_than_missing, fail);
+	// zsh: `! -a !` is two strings, whatever they say (#347).
+	if (t_test_zsh && joins_tests(args[1])) {
+		const bool left = test_one(args[0]), right = test_one(args[2]);
+		return args[1][1] == 'a' ? left && right : left || right;
+	}
 	if (std::string_view{args[0]} == "!")
 		return !test_two(args + 1, fail);
 	if (std::string_view{args[0]} == "(" && std::string_view{args[2]} == ")")
