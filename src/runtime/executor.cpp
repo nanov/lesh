@@ -10441,7 +10441,10 @@ void tree_walking_executor::trace_command(const tl::arena_array<std::string_view
 	struct sigaction pipe_was{};
 	const bool pipe_dropped = default_pipe_for_command(_state.signals(), pipe_was);
 	char* empty_environment[] = {nullptr};
-	const bool leaves = _state.like_zsh() && !_state.in_subshell();
+	// The process of the shell itself, `( )` in it or not, is a level less; a
+	// fork is not. bash counts its `exec` the same.
+	const bool leaves = (_state.like_zsh() || _state.current_emulation().shell == emulation::bash) &&
+	                    ::getpid() == _state.process_id_value();
 	if (leaves)
 		_state.step_shell_level(-1);
 	char* const argv0 = renamed_argv0(argv[0], opts);
@@ -12113,7 +12116,8 @@ int tree_walking_executor::run_found_command(const tree& t, node_index n, tl::ar
 		if (const int resumed = resume_by_name(argv.data()); resumed >= 0)
 			return resumed;
 	if (may_replace_child(t, n)) {
-		if (!_state.in_subshell() && _state.like_zsh())
+		if ((_state.like_zsh() || _state.current_emulation().shell == emulation::bash) &&
+		    ::getpid() == _state.process_id_value())
 			_state.step_shell_level(-1);
 		std::fflush(nullptr);
 		become_command(argv, plan_exec(argv[0], &expanded, cmd.standard_path), &expanded, &t, n,
