@@ -565,7 +565,7 @@ pass	zsh-specific	assign-extended:351	declare -p arr
 pass	bash-specific	assign-extended:382	declare -p foo=bar doesn't make sense
 pass	bash-specific	assign-extended:399	declare -pnrx
 pass	bash-specific	assign-extended:438	declare -paA
-FAIL	zsh-specific	assign-extended:438	declare -paA
+pass	zsh-specific	assign-extended:438	declare -paA
 pass	zsh-specific	assign-extended:518	declare -pg
 pass	zsh-specific	assign-extended:536	declare -pg var
 pass	bash-specific	assign-extended:554	ble.sh: eval -- "$(declare -p var arr)"
@@ -652,7 +652,7 @@ pass	zsh-specific	ble-idioms:309	Issue #1069 [40] BUG: a=(declare v); "${a[@]}" 
 pass	zsh-specific	ble-idioms:323	Issue #1069 [40] BUG: a=declare; "$a" v=1 fails
 pass	common	ble-idioms:336	Issue #1069 [49] BUG: \return 0 does not work
 pass	bash-specific	ble-idioms:347	Issue #1069 [49] BUG: \return 0 does not work (other variations)
-FAIL	zsh-specific	ble-idioms:347	Issue #1069 [49] BUG: \return 0 does not work (other variations)
+pass	zsh-specific	ble-idioms:347	Issue #1069 [49] BUG: \return 0 does not work (other variations)
 pass	zsh-specific	ble-idioms:376	Issue #1069 [52] BUG: \builtin local v=1 fails
 pass	bash-specific	ble-idioms:394	Issue #1069 [53] BUG: a[1 + 1]=2, etc. fails
 pass	zsh-specific	ble-idioms:394	Issue #1069 [53] BUG: a[1 + 1]=2, etc. fails
@@ -836,7 +836,7 @@ pass	sh-specific	bugs:74	First word like foo$x() and foo$[1+2] (regression)
 pass	zsh-specific	bugs:74	First word like foo$x() and foo$[1+2] (regression)
 pass	sh-specific	bugs:88	Function names
 FAIL	zsh-specific	bugs:88	Function names
-FAIL	bash-specific	bugs:105	file with NUL byte
+pass	bash-specific	bugs:105	file with NUL byte
 FAIL	zsh-specific	bugs:105	file with NUL byte
 pass	common	bugs:176	subshell while running a script (regression)
 pass	zsh-specific	bugs:190	for loop (issue #1446)
@@ -891,7 +891,7 @@ pass	common	builtin-bracket:129	! -a
 pass	common	builtin-bracket:134	-o
 pass	common	builtin-bracket:139	( )
 pass	sh-specific	builtin-bracket:144	( ) ! -a -o with system version of [
-FAIL	zsh-specific	builtin-bracket:144	( ) ! -a -o with system version of [
+pass	zsh-specific	builtin-bracket:144	( ) ! -a -o with system version of [
 pass	bash-specific	builtin-bracket:149	== is alias for =
 pass	bash-specific	builtin-bracket:161	== and = does not do glob
 pass	common	builtin-bracket:175	[ with op variable
@@ -1433,7 +1433,7 @@ pass	common	builtin-set:32	set -u -- clears argv
 pass	common	builtin-set:38	set -u -- x y z
 pass	common	builtin-set:44	set -u with undefined variable exits the interpreter
 pass	bash-specific	builtin-set:65	set -u with undefined var in interactive shell does NOT exit the interpreter
-FAIL	zsh-specific	builtin-set:65	set -u with undefined var in interactive shell does NOT exit the interpreter
+pass	zsh-specific	builtin-set:65	set -u with undefined var in interactive shell does NOT exit the interpreter
 pass	sh-specific	builtin-set:99	set -u error can break out of nested evals
 pass	zsh-specific	builtin-set:99	set -u error can break out of nested evals
 pass	common	builtin-set:127	reset option with long flag
@@ -1638,7 +1638,7 @@ pass	common	builtin-umask:82	symbolic syntax error: empty clause u-r,,u-r
 pass	common	builtin-umask:99	usage: invalid octal digits
 pass	bash-specific	builtin-umask:109	usage: large octal number
 pass	sh-specific	builtin-umask:109	usage: large octal number
-FAIL	zsh-specific	builtin-umask:109	usage: large octal number
+pass	zsh-specific	builtin-umask:109	usage: large octal number
 pass	common	builtin-umask:128	'umask' without args prints the umask
 pass	common	builtin-umask:137	'umask -S' prints symbolic umask
 pass	bash-specific	builtin-umask:146	'umask -p' prints a form that can be eval'd
@@ -1920,9 +1920,9 @@ pass	sh-specific	exit-status:10	Truncating 'exit' status
 pass	bash-specific	exit-status:46	Truncating 'return' status
 pass	sh-specific	exit-status:46	Truncating 'return' status
 pass	bash-specific	exit-status:83	subshell OverflowError https://github.com/oilshell/oil/issues/996
-FAIL	sh-specific	exit-status:83	subshell OverflowError https://github.com/oilshell/oil/issues/996
+pass	sh-specific	exit-status:83	subshell OverflowError https://github.com/oilshell/oil/issues/996
 pass	zsh-specific	exit-status:83	subshell OverflowError https://github.com/oilshell/oil/issues/996
-FAIL	sh-specific	exit-status:189	func subshell OverflowError https://github.com/oilshell/oil/issues/996
+pass	sh-specific	exit-status:189	func subshell OverflowError https://github.com/oilshell/oil/issues/996
 pass	zsh-specific	exit-status:189	func subshell OverflowError https://github.com/oilshell/oil/issues/996
 pass	common	exit-status:257	If empty command
 pass	common	exit-status:262	If subshell true
@@ -2025,7 +2025,7 @@ pass	zsh-specific	for-expr:155	Condition that's greater than 32 bits
 pass	sh-specific	func-parsing:3	Incomplete Function
 pass	sh-specific	func-parsing:8	Incomplete Function 2
 pass	sh-specific	func-parsing:13	Bad function
-FAIL	bash-specific	func-parsing:18	Unbraced function body.
+pass	bash-specific	func-parsing:18	Unbraced function body.
 pass	sh-specific	func-parsing:18	Unbraced function body.
 pass	sh-specific	func-parsing:27	Function with spaces, to see if ( and ) are separate tokens.
 pass	common	func-parsing:32	subshell function
@@ -2034,10 +2034,10 @@ pass	bash-specific	func-parsing:47	. in function name
 FAIL	sh-specific	func-parsing:47	. in function name
 pass	bash-specific	func-parsing:55	= in function name
 FAIL	sh-specific	func-parsing:55	= in function name
-FAIL	bash-specific	func-parsing:66	Function name with $
-FAIL	sh-specific	func-parsing:66	Function name with $
-FAIL	bash-specific	func-parsing:71	Function name with command sub
-FAIL	sh-specific	func-parsing:71	Function name with command sub
+pass	bash-specific	func-parsing:66	Function name with $
+pass	sh-specific	func-parsing:66	Function name with $
+pass	bash-specific	func-parsing:71	Function name with command sub
+pass	sh-specific	func-parsing:71	Function name with command sub
 pass	zsh-specific	func-parsing:76	Function name with !
 pass	zsh-specific	func-parsing:82	Function name with -
 pass	sh-specific	func-parsing:88	Break after ) is OK.
@@ -2235,14 +2235,14 @@ pass	bash-specific	introspect:271	Sourcing inside function grows the debug stack
 pass	zsh-specific	introspect:271	Sourcing inside function grows the debug stack
 pass	sh-specific	known-differences:11	`set` output format - ifupdown-ng
 pass	zsh-specific	known-differences:11	`set` output format - ifupdown-ng
-FAIL	bash-specific	known-differences:23	nested function declaration - xcb-util-renderutil
+pass	bash-specific	known-differences:23	nested function declaration - xcb-util-renderutil
 pass	sh-specific	known-differences:23	nested function declaration - xcb-util-renderutil
 pass	bash-specific	let:4	let
 pass	zsh-specific	let:4	let
 FAIL	bash-specific	let:15	let with ()
 pass	common	loop:4	implicit for loop
 pass	common	loop:20	empty for loop (has "in")
-FAIL	sh-specific	loop:28	for loop with invalid identifier
+pass	sh-specific	loop:28	for loop with invalid identifier
 pass	zsh-specific	loop:28	for loop with invalid identifier
 pass	common	loop:39	the word 'in' can be the loop variable
 FAIL	bash-specific	loop:52	Tilde expansion within for loop
@@ -2369,7 +2369,7 @@ pass	sh-specific	parse-errors:65	do unexpected
 pass	sh-specific	parse-errors:71	} is a parse error
 pass	sh-specific	parse-errors:78	{ is its own word, needs a space
 pass	sh-specific	parse-errors:87	} on the second line
-FAIL	sh-specific	parse-errors:93	Invalid for loop variable name
+pass	sh-specific	parse-errors:93	Invalid for loop variable name
 pass	common	parse-errors:104	bad var name globally isn't parsed like an assignment
 pass	bash-specific	parse-errors:109	bad var name in export
 pass	sh-specific	parse-errors:109	bad var name in export
@@ -2513,7 +2513,7 @@ pass	bash-specific	quote:222	$"" is a synonym for ""
 pass	zsh-specific	quote:222	$"" is a synonym for ""
 pass	common	quote:235	printf supports tabs
 pass	bash-specific	quote:240	$'' supports \cA escape for Ctrl-A - mask with 0x1f
-FAIL	zsh-specific	quote:240	$'' supports \cA escape for Ctrl-A - mask with 0x1f
+pass	zsh-specific	quote:240	$'' supports \cA escape for Ctrl-A - mask with 0x1f
 pass	common	redir-order:3	echo `cat OSCFLAGS` "world" > OSCFLAGS (from Alpine imap)
 pass	common	redir-order:14	subshell + redirect order
 pass	common	redir-order:24	for word + redirect order
@@ -2869,7 +2869,7 @@ pass	sh-specific	tilde:25	No tilde expansion in word that looks like assignment 
 FAIL	bash-specific	tilde:34	tilde expansion of word after redirect
 pass	sh-specific	tilde:34	tilde expansion of word after redirect
 pass	sh-specific	tilde:41	other user
-FAIL	zsh-specific	tilde:41	other user
+pass	zsh-specific	tilde:41	other user
 FAIL	bash-specific	tilde:48	${undef:-~}
 pass	sh-specific	tilde:48	${undef:-~}
 FAIL	bash-specific	tilde:61	${x//~/~root}
@@ -3368,7 +3368,7 @@ FAIL	sh-specific	word-split:765	IFS=x and '' and $@ (#3)
 pass	zsh-specific	word-split:765	IFS=x and '' and $@ (#3)
 pass	sh-specific	word-split:813	""$A"" - empty string on both sides - derived from spec/toysh-posix #15
 pass	bash-specific	word-split:866	Regression: "${!v*}"x should not be split
-FAIL	sh-specific	word-split:881	Regression: ${!v} should be split
+pass	sh-specific	word-split:881	Regression: ${!v} should be split
 pass	zsh-specific	word-split:881	Regression: ${!v} should be split
 pass	sh-specific	word-split:892	Regression: "${v:-AxBxC}"x should not be split
 pass	zsh-specific	word-split:892	Regression: "${v:-AxBxC}"x should not be split

@@ -1346,15 +1346,16 @@ TEST_F(ExpanderTest, DollarSingleQuoteDecodesTheNamedEscapes) {
 
 TEST_F(ExpanderTest, DollarSingleQuoteDecodesControlEscapes) {
 	// `\cX` is toupper(X) XOR 0x40, which is why `\cA` and `\ca` agree and `\c?`
-	// is DEL. zsh does not implement `\cX` at all; this follows bash and POSIX
-	// Issue 8.
+	// is DEL, in bash and POSIX Issue 8. zsh has no `\cX` (#471).
+	EXPECT_EQ(expand("echo $'\\cA\\c'"), (std::vector<std::string>{"echo", "cAc"}));
+	install_sh();
 	EXPECT_EQ(expand("echo $'\\cA'"), (std::vector<std::string>{"echo", "\x01"}));
 	EXPECT_EQ(expand("echo $'\\ca'"), (std::vector<std::string>{"echo", "\x01"}));
 	EXPECT_EQ(expand("echo $'\\cM'"), (std::vector<std::string>{"echo", "\r"}));
 	EXPECT_EQ(expand("echo $'\\c?'"), (std::vector<std::string>{"echo", "\x7f"}));
 	EXPECT_EQ(expand("echo $'\\c^'"), (std::vector<std::string>{"echo", "\x1e"}));
-	EXPECT_EQ(expand("echo $'a\\c'"), (std::vector<std::string>{"echo", "ac"}))
-		<< "a `\\c` with nothing after it is not an escape: zsh drops its backslash";
+	EXPECT_EQ(expand("echo $'a\\c'"), (std::vector<std::string>{"echo", "a\\c"}))
+		<< "a `\\c` with nothing after it is not an escape";
 	// `\e` and `\E` are ESC. Not in POSIX Issue 8's list, and left out on that
 	// reading until quote-p.tst:402 - the assertion this ticket exists to move -
 	// turned out to require it. bash and zsh both produce 033 as well.
@@ -1371,8 +1372,8 @@ TEST_F(ExpanderTest, DollarSingleQuoteControlEscapeReadsItsArgumentAsAnEscape) {
 	// `\c` and therefore prints `\c?` as three stray bytes here. bash FAILS
 	// quote-p.tst:402 for exactly this; yash's reading is the one the POSIX
 	// conformance suite asserts, and the only one under which control-backslash
-	// has an unambiguous spelling at all. zsh implements no `\cX` and casts no
-	// vote.
+	// has an unambiguous spelling at all.
+	install_sh();
 	EXPECT_EQ(expand("echo $'\\cA\\ca\\c^\\c\\\\\\c?'"),
 	          (std::vector<std::string>{"echo", "\x01\x01\x1e\x1c\x7f"}));
 	EXPECT_EQ(expand("echo $'\\c\\\\'"), (std::vector<std::string>{"echo", "\x1c"}));

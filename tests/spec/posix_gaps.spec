@@ -1031,10 +1031,8 @@ done
 === expect [stderr]
 status=2
 
---- duplicating a write-only descriptor onto an input fd is an error [divergence: dash does not check the access mode; POSIX 2.7.5 requires it]
+--- a write-only descriptor as standard input fails where it is read, as in dash, bash and zsh (#471)
 cat 3>/dev/null <&3; echo "status=$?"
-=== expect [stderr]
-status=2
 
 --- nounset applies inside arithmetic [divergence: dash expands $((x)) on an unset x to zero; POSIX requires the error, and dash fails option-p.tst for it]
 set -u; echo "[$((x))]"; echo after

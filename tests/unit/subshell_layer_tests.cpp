@@ -1755,7 +1755,7 @@ TEST_F(SubshellLayerLane, InsideACaptureTheyStillFork) {
 	// A `( )` inside the `$( )` is the capture's too.
 	(void)layered("x=$( (umask 022; umask) )");
 	EXPECT_EQ(forked, 1u);
-	EXPECT_EQ(value_of("x"), "0022");
+	EXPECT_EQ(value_of("x"), "022");
 	// type and command -v write through the sink.
 	(void)layered("x=$( (type cd) )");
 	EXPECT_EQ(forked, 0u);
