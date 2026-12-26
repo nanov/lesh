@@ -664,6 +664,7 @@ is asked, not `ps`: `sysctl` on macOS, `/proc` on Linux. Offered are the user's 
 for root, first those that were started from a terminal, and the newest before the others.
 The description is the command line. `kill node` offers the numbers of the processes with
 a word that begins like that, as zsh does. `sudo kill` still lists the user's own only.
+`pkill -` and `killall -` offer the signals beside the options.
 
 **Homebrew's packages** (`src/ui/brew_names.cpp`): `uninstall`, `upgrade`, `reinstall`,
 `info`, `services start` and their like offer the installed formulae and casks with their
@@ -678,7 +679,34 @@ asked, so a namespace that no context has is not offered. The file holds keys an
 as well: only its `contexts` and `current-context` are looked at, and the text is
 overwritten after that.
 
-The lists of processes, Homebrew and Kubernetes are `background_names`: never read
+**Pages of the manual** (`src/ui/manual_names.cpp`) for `man`: the names of the files in
+the folders of `$MANPATH`, or else in those that `man` finds from `$PATH` and the
+system's own, the developer tools' among them. Behind a name stand its sections, and
+`man 3` or `-S 3` leaves those of that section. No page is opened, so a compressed one
+is offered too. `man -k` and `-f`, and a system without
+pages, have the command names, as before.
+
+**Users and groups** (`src/ui/account_names.cpp`) for `chown` and `chgrp`: from
+`/etc/passwd` and `/etc/group`, and with them `$USER` and those who have a home in
+`/Users` or `/home`. The calls that would know them all (`getpwent`) ask a directory
+service, which may wait for a server, so they are not made. People stand first and the
+system's `_names` last. Behind `user:` stand the groups.
+
+**The parts of a cargo project** (`src/ui/cargo_names.cpp`): `--bin`, `--example`,
+`--test` and `--bench` offer the targets, `-F` the features and optional dependencies,
+`-p` the packages of the workspace, and `cargo remove` the dependencies, or with `--dev`
+those for tests. They are read from the nearest `Cargo.toml`, the workspace's above it and
+those of its members, with the file names in `src/bin`, `examples`, `tests` and
+`benches`; `cargo metadata` is not run. As for cargo itself, the targets are those of
+the package the shell stands in, unless `-p` or `--workspace` says otherwise. A member
+that only a path in a dependency makes one is not found.
+
+**Python's packages** (`src/ui/pip_names.cpp`) for `pip uninstall`, `show` and
+`install -U`: the names of the `*.dist-info` folders with their versions, for the `pip`
+that the command would run, of an environment too. Its first line says which Python.
+Apple's `/usr/bin/pip3` is no script and offers nothing.
+
+The lists that are made this way are `background_names`: never read
 on a key but by the idle work in small pieces, while the Tab waits up to 400 ms as for
 git (#475); good for two seconds and until the next command; in no cache and no log; and
 nothing of them exists before the first Tab behind one of their commands.

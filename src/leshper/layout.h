@@ -523,6 +523,9 @@ struct layout {
 	bool popup_over = false;
 	popup_stands popup_stood = popup_stands::nowhere;
 	std::uint8_t popup_slot = 0;
+	// The completion list hides text from the cursor on: the popup lies over it,
+	// or the menu left no rows for its end. False with no list open.
+	bool rest_hidden = false;
 
 	// Where the semantic prompt marks go, in `screen` coordinates (#405):
 	// empty unless `layout_input::semantic_marks` asked. A mark the view
@@ -584,6 +587,7 @@ struct layout {
 		swap(a.popup_over, b.popup_over);
 		swap(a.popup_stood, b.popup_stood);
 		swap(a.popup_slot, b.popup_slot);
+		swap(a.rest_hidden, b.rest_hidden);
 		const std::uint8_t used = a.panel_count > b.panel_count ? a.panel_count : b.panel_count;
 		for (std::uint8_t i = 0; i < used; ++i) {
 			swap(a.panels[i], b.panels[i]);

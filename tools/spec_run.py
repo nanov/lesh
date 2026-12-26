@@ -93,12 +93,13 @@ import argparse
 import os
 import re
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+
+import memory_guard
 
 # A case header is `--- name` followed by any number of bracketed directives:
 #
@@ -323,10 +324,7 @@ def run_shell(shell: str, testee: str, code: str, timeout: float, on_stdin: bool
                                         timeout=timeout)
             return Run(out, err, proc.returncode, False)
         except subprocess.TimeoutExpired:
-            try:
-                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                proc.kill()
+            memory_guard.kill_session(proc.pid)
             out, err = proc.communicate()
             return Run(out, err, -1, True)
 
@@ -361,6 +359,7 @@ def main() -> int:
     ap.add_argument("--verbose", "-v", action="store_true", help="show diffs for expected failures too")
     ap.add_argument("paths", nargs="*", default=["tests/spec"])
     args = ap.parse_args()
+    memory_guard.start()
 
     files: list[Path] = []
     for p in map(Path, args.paths):
@@ -383,6 +382,7 @@ def main() -> int:
         tries = RACY_TRIES if RACY_RE.search(path.read_text()) else 0
         for case in parse_spec(path):
             label = f"{case.name} [stdin]" if case.on_stdin else case.name
+            memory_guard.case(f"{label} ({path}:{case.line})")
 
             # A DIVERGENCE IS NOT COMPARED. Its own expectation stands in for the
             # reference shell, which is not run at all here.

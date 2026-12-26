@@ -85,6 +85,8 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import memory_guard
+
 DEFAULT_FILES = ["D05array", "D06subscript", "D09brace",
                  "B07emulate", "B02typeset", "D04parameter"]
 
@@ -601,6 +603,7 @@ def main() -> int:
     ap.add_argument("--output", "-o", help="also write the report to this file")
     ap.add_argument("--keep", action="store_true", help="keep the work directory")
     args = ap.parse_args()
+    memory_guard.start()
 
     suite = Path(args.suite)
     if not suite.is_dir():

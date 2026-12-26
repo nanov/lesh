@@ -5,8 +5,10 @@ Same process-group reaping as tools/conformance.py: a hung case previously spun
 a core for nineteen minutes, so the child gets its own session and is killed by
 group on timeout.
 """
-import argparse, os, signal, subprocess, sys
+import argparse, os, subprocess
 from pathlib import Path
+
+import memory_guard
 
 ap = argparse.ArgumentParser()
 ap.add_argument("case")
@@ -14,6 +16,7 @@ ap.add_argument("--suite", default="third_party/yash-tests")
 ap.add_argument("--shell", default="./build/debug/lesh")
 ap.add_argument("--timeout", type=float, default=20.0)
 a = ap.parse_args()
+memory_guard.start()
 
 suite = Path(a.suite)
 case = suite / a.case
@@ -32,7 +35,7 @@ try:
     out, _ = proc.communicate(timeout=a.timeout)
     print(out, end="")
 except subprocess.TimeoutExpired:
-    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    memory_guard.kill_session(proc.pid)
     proc.communicate()
     print("=== TIMED OUT ===")
 

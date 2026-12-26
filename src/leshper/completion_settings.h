@@ -47,7 +47,7 @@ enum class complete_menu : std::uint8_t {
 
 // What Enter does in the completion popup (#381, ADR-0023 B6).
 enum class complete_enter : std::uint8_t {
-	moved = 0,   // inserts only after the user moved the highlight, else runs the line
+	moved = 0,   // inserts the row a key opened it on or moved to, else runs the line
 	accept = 1,  // inserts the highlighted row if any, else runs the line
 	line = 2,    // always closes the popup and runs the line as typed
 };

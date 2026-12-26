@@ -519,7 +519,7 @@ TEST_F(UiPopupRefilter, ThePopupTabOpenedFollowsTheKeysToo) {
 			tab();
 			ASSERT_EQ(line(), head.empty() ? filled : head + "beta") << ::testing::PrintToString(shown().rows);
 			ASSERT_TRUE(s.pager.showing()) << line() << automatic;
-			EXPECT_TRUE(s.pager.unselected);
+			EXPECT_FALSE(s.pager.unselected) << "Tab is in the first row";
 			ASSERT_EQ(shown(), fresh()) << line();
 			type(then);
 			EXPECT_FALSE(s.pager.stale) << line();

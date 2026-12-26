@@ -663,7 +663,8 @@ void note_accepted(lesh_editor* editor) noexcept {
 
 // `lesh_pager_show` for the automatic popup (#453): a popup whatever `menu`
 // says, on no row whatever `preselect` says, and nothing at all when the one
-// name left is the word as typed.
+// name left is the word as typed. One that a completion key opens is entered at
+// once instead, as `preselect` says.
 int32_t show_automatically(lesh_editor* editor) {
 	pager_state& pager = editor->target->pager;
 	if (lesh::leshper::offers_nothing(pager, editor->staged)) {
@@ -692,6 +693,11 @@ int32_t show_automatically(lesh_editor* editor) {
 	if (pager.by_key) {
 		pager.opening = !pager.stays;
 		lesh::leshper::give_automatic_popup_its_keys(*editor->target);
+		if (pager.opening && preselects(editor) && waits_to_be_entered(*editor->target)) {
+			editor->target->keymaps.layers.back() = pager_keymap_name;
+			pager.unselected = false;
+			pager.moved = true;
+		}
 	}
 	return LESH_OK;
 }
@@ -2002,6 +2008,16 @@ int32_t lesh_push_input(lesh_editor* editor, const char* bytes, size_t length) {
 	return LESH_OK;
 }
 
+int32_t lesh_push_running_keys(lesh_editor* editor) {
+	LESH_EDITOR_HANDLE(editor);
+	lesh_registry* const registry = editor->registry;
+	if (registry == nullptr || registry->running_keys.empty())
+		return LESH_ERR_NOTFOUND;
+	registry->pending.push_back(
+		lesh::leshper::type_again{lesh::tl::small_string{registry->running_keys}});
+	return LESH_OK;
+}
+
 // --- Modes, the keymap stack, and the operator slot (#119) ------------------
 //
 // WRITTEN THROUGH TO THE STATE, not staged. See the note in abi.h: a mode is
@@ -2349,6 +2365,9 @@ int32_t lesh_proposal_read(lesh_editor* editor, uint32_t kind, size_t index, cha
 	// order the reactor proposed in - is `applied_proposals::find`, so the rule
 	// abi.h documents has one implementation and the pager's 0, 1, 2 and the
 	// autosuggester's single candidate at 0 come out of the same code.
+	// A suggestion an open list hides is not on it (#492), until the next frame.
+	if (kind == LESH_PROPOSAL_AUTOSUGGESTION && editor->target->suggestion_hidden)
+		return LESH_ERR_NOTFOUND;
 	const proposal* const found = editor->target->proposals.find(kind, index);
 	if (found == nullptr)
 		return LESH_ERR_NOTFOUND;
@@ -3113,7 +3132,9 @@ int32_t lesh_pager_commit(lesh_editor* editor, uint32_t* outcome_out) {
 			pager.unselected = pager.menu == lesh::leshper::complete_menu::list
 			                   || (pager.menu == lesh::leshper::complete_menu::popup
 			                       && !preselects(editor));
-			pager.moved = false;
+			// The key that opened the popup is the first move into it, so Enter
+			// takes the row it is on. A re-list after typing starts over.
+			pager.moved = pager.menu == lesh::leshper::complete_menu::popup && !pager.unselected;
 			pager.enter = enter_for(editor);
 			if (pager.menu == lesh::leshper::complete_menu::popup)
 				intern_panel_roles(editor->registry, lesh::leshper::ui_component::popup);

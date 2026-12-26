@@ -5489,10 +5489,17 @@ TEST(UiPtyCompletion, ThePopupOpensMovesFiltersAndKeepsEntersRuleInBothModes) {
 				<< mode_name(execution) << ": no prompt; saw: " << shell.seen();
 		};
 
-		// Enter before any move: the line runs as typed.
+		// Tab is in the first row: Enter takes it, the second one runs it.
 		open_popup();
 		shell.type("\r");
-		ran("al: No such file");
+		shell.type("\r");
+		ran("content-of-album");
+
+		// After another letter Enter runs the line as typed.
+		open_popup();
+		shell.type("p");
+		shell.type("\r");
+		ran("alp: No such file");
 
 		// `album.txt` opens highlighted; Down moves to `alpha.txt`, Enter
 		// takes it and the second Enter runs it.
@@ -5502,11 +5509,11 @@ TEST(UiPtyCompletion, ThePopupOpensMovesFiltersAndKeepsEntersRuleInBothModes) {
 		shell.type("\r");
 		ran("content-of-alpha");
 
-		// Ctrl-E aborts after a move: the line is as typed, so Enter runs it.
+		// A key the list has no use for closes it after a move, and Enter is the
+		// line's.
 		open_popup();
 		shell.type("\x1b[B");
-		shell.type("\x05");
-		shell.type("\r");
+		shell.type("\x15" "cat al\r");
 		ran("al: No such file");
 
 		// Typing narrows it to one, Tab moves onto it (it does not take it),
@@ -5842,6 +5849,53 @@ TEST(UiPtyCompletion, BackspaceOverTheMenuWidensItAndShortensTheBuffer) {
 	shell.type("\x07\r");
 	EXPECT_TRUE(shell.wait_for_uncoloured("cat: al: No such file"))
 		<< "the buffer did not hold `cat al`; saw: " << shell.seen();
+}
+
+// #492: a key the list does not bind closes it and does what it does without one,
+// a bound function and a sequence included, in every menu and in both keymaps.
+TEST(UiPtyCompletion, AKeyTheListDoesNotBindClosesItAndDoesItsOwnWork) {
+	struct row {
+		const char* keys;
+		const char* runs;   // what the line then prints
+	};
+	for (const char* execution : kExecutionModes)
+		for (const char* menu : {"select", "cycle", "list", "popup"})
+			for (const char* keymap : {"-e", "-v"}) {
+				const scratch_home home{
+					std::string{kRc} + "bindkey " + keymap
+					+ "\nput() { BUFFER='echo widget=1'; CURSOR=$#BUFFER; }\nzle -N put\n"
+					  "bindkey '^X^P' put\nbindkey ',' put\n"};
+				make_al_files(home);
+				home.write_config("init.lua",
+				                  std::string{"lesh.complete{ menu = '"} + menu
+				                      + "' }\nfor _, map in ipairs{ 'emacs', 'vi_insert' } do lesh.keymap.set(map, 'ctrl+o',\n"
+				                        "  function(buf) buf:replace(1, buf:len(), 'echo lua=1') end) end\n");
+				shell_on_a_pty shell{home, "xterm-256color", execution};
+				ASSERT_TRUE(shell.alive());
+				ASSERT_TRUE(shell.wait_for(kPrompt)) << "saw: " << shell.seen();
+				shell.type("cd \"$HOME\"\r");
+				ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << "saw: " << shell.seen();
+				std::size_t prompts = 2;
+				for (const row& one : std::initializer_list<row>{
+						 {"\x15" "echo all=$((1+1))", "all=2"},
+						 {"\x17\x17" "echo word=$((1+2))", "word=3"},
+						 {"\x1b[Hecho home=$((2+2)) ", "home=4 cat al"},
+						 {"\x1b[H\x05; echo end=$((2+3))", "end=5"},
+						 {"\x18\x10", "widget=1"},
+						 {",", "widget=1"},
+						 {"\x0f", "lua=1"}}) {
+					shell.type("cat al");
+					const std::size_t lists = shell.count_of_uncoloured("alpha.txt");
+					shell.type("\t");
+					ASSERT_TRUE(shell.wait_for_uncoloured("alpha.txt", lists + 1))
+						<< menu << keymap << " saw: " << shell.seen();
+					const std::size_t times = shell.count_of_uncoloured(one.runs);
+					shell.type(std::string{one.keys} + "\r");
+					EXPECT_TRUE(shell.wait_for_uncoloured(one.runs, times + 1))
+						<< menu << keymap << " " << one.runs << " saw: " << shell.seen();
+					ASSERT_TRUE(shell.wait_for(kPrompt, ++prompts)) << "saw: " << shell.seen();
+				}
+			}
 }
 
 TEST(UiPtyCompletion, APrintableMatchingNothingKeepsTheCharacterAndClosesTheMenu) {
@@ -11759,9 +11813,9 @@ constexpr std::string_view kReadEntry = "\x1b[?2004h";
 	return shell.wait_for_uncoloured("album.txt") && shell.wait_for_uncoloured("alpha.txt");
 }
 
-// Enter over the untouched popup runs `cat al` (`enter = "moved"`).
+// Ctrl-U closes the popup, and `cat al` runs.
 [[nodiscard]] bool run_past_the_popup(shell_on_a_pty& shell, std::size_t entries) {
-	shell.type("\r");
+	shell.type("\x15" "cat al\r");
 	return shell.wait_for("No such file") && shell.wait_for(kReadEntry, entries);
 }
 
@@ -12021,6 +12075,63 @@ TEST(UiPtyAutoPopup, UpIsHistoryUntilThePopupIsEntered) {
 	EXPECT_TRUE(t.line("cat alpha.txt")) << t.dump();
 }
 
+// Ctrl-E ends the list and takes the suggestion, but not one the popup lies on:
+// then the first Ctrl-E only closes it, and the second takes what is now to see.
+TEST(UiPtyAutoPopup, CtrlETakesTheSuggestionOnlyWhenTheListLeftItOnTheScreen) {
+	struct look {
+		const char* init;
+		const char* opens;
+		bool hides;
+	};
+	constexpr const char* kPopup = "lesh.complete{ menu = 'popup' }\n";
+	for (const look& one : std::initializer_list<look>{{"", "\t", false},
+	                                                   {kPopup, "\t", true},
+	                                                   {auto_popup_shell::kAuto, "", true},
+	                                                   {auto_popup_shell::kAuto, "\t", true}}) {
+		for (const std::uint16_t columns : {std::uint16_t{80}, std::uint16_t{30}}) {
+			auto_popup_shell t{one.init, nullptr, columns};
+			t.run("cat album.txt alpha.txt other.txt");
+			t.run("clear");
+			const std::string tail = columns == 80 ? "cat album.txt alpha.txt other.txt" : "txt other.txt";
+			const bool hides = one.hides && columns == 30;
+			// The row the suggestion ends on, and the names' rows are gone.
+			const auto plain = [&](std::string_view after) {
+				return t.until([&](const replayed_screen& s) {
+					const int row = columns == 80 ? 0 : 1;
+					const std::string text = s.row(static_cast<std::uint16_t>(row));
+					return text.ends_with(tail + std::string{after})
+					       && s.row(static_cast<std::uint16_t>(row + 1)).empty();
+				});
+			};
+			t.shell.type("cat al");
+			if (std::string_view{one.opens}.empty())
+				ASSERT_TRUE(t.popup(2)) << t.dump();
+			else {
+				if (one.init == auto_popup_shell::kAuto)
+					ASSERT_TRUE(t.popup(2)) << t.dump();
+				else
+					ASSERT_TRUE(plain("")) << t.dump();
+				t.shell.type(one.opens);
+				ASSERT_TRUE(t.until([&](const replayed_screen& s) {
+					return s.row_holding("alpha.txt") >= 0 && !s.row(columns == 80 ? 1 : 2).empty();
+				})) << t.dump();
+				t.shell.drain_for(std::chrono::milliseconds{50});
+			}
+			t.shell.type("\x05");
+			ASSERT_TRUE(plain("")) << one.init << one.opens << columns << t.dump();
+			const replayed_screen now = t.screen();
+			const auto at_the_end = [&](const replayed_screen& s) {
+				return s.row(s.cursor_row()).size() == s.cursor_column() && s.row(s.cursor_row()).ends_with("other.txt");
+			};
+			if (hides) {
+				EXPECT_FALSE(at_the_end(now)) << "it took what nobody could read: " << now.dump();
+				t.shell.type("\x05");
+			}
+			EXPECT_TRUE(t.until(at_the_end)) << one.init << one.opens << columns << t.dump();
+		}
+	}
+}
+
 TEST(UiPtyAutoPopup, EscapeClosesItUntilTheNextWord) {
 	auto_popup_shell t{auto_popup_shell::kAuto};
 	t.shell.type("cat al");
@@ -12145,9 +12256,11 @@ TEST(UiPtyAutoPopup, OneTabFillsInAndOpensThePopup) {
 		t.shell.type("cat le\t");
 		ASSERT_TRUE(t.line("cat lesh")) << init << t.dump();
 		ASSERT_TRUE(t.until(names_up)) << init << t.dump();
-		t.run("");   // Enter runs the line as it is
-		EXPECT_TRUE(t.shell.wait_for("lesh: No such file")) << init << t.dump();
+		t.shell.type("\r");   // it is in the first row
+		ASSERT_TRUE(t.line("cat leshnici.txt")) << init << t.dump();
 		EXPECT_FALSE(names_up(t.screen())) << init << t.dump();
+		t.run("");
+		EXPECT_TRUE(t.shell.wait_for("in-leshnici")) << init << t.dump();
 		// Closed for the word by Escape, and Tab all the same. Another command, so
 		// that no suggestion draws the letters Backspace takes.
 		t.run("clear");
@@ -12162,11 +12275,11 @@ TEST(UiPtyAutoPopup, OneTabFillsInAndOpensThePopup) {
 		t.shell.type("\t");
 		ASSERT_TRUE(t.until(names_up)) << init << t.dump();
 		ASSERT_TRUE(t.line("wc lesh")) << init << t.dump();
-		t.shell.type("\t\r");
+		t.shell.type("\r");
 		EXPECT_TRUE(t.line("wc leshnici.txt")) << init << t.dump();
 		t.shell.type("\x05\x15");
 		// All in one write: the same, however the machine slices it.
-		t.shell.type("wc le\t\t\t\r");
+		t.shell.type("wc le\t\t\r");
 		EXPECT_TRUE(t.line("wc leshper.txt")) << init << t.dump();
 	}
 	// zsh's two steps, where the popup is not what Tab opens.
@@ -12295,6 +12408,36 @@ TEST(UiPty, AnAcceptedLineIsWholeAndColouredHoweverFastItWasTyped) {
 	shell.type("ec");
 	ASSERT_TRUE(suggested());
 	ASSERT_TRUE(leaves("\x1b[C\r", {"lesh-test>{2}echo {}5", "5"}));
+}
+
+// A suggestion that wraps, taken: the line is on the screen once. The frame that
+// shows it is as high as the one before or lower, and is painted over it.
+TEST(UiPty, ASuggestionThatWrapsLeavesNoCopyOfTheLineWhenItIsTaken) {
+	for (const char* taken : {"\x1b[C", "\x05"}) {
+		const scratch_home home{kRc};
+		shell_on_a_pty shell{home, "xterm-256color", nullptr, 30, 24};
+		ASSERT_TRUE(shell.alive());
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << "saw: " << shell.seen();
+		const auto shows = [&](std::initializer_list<std::string_view> rows) {
+			const bool settled = screen_reaches(shell, 30, 24, [&](const replayed_screen& screen) {
+				std::uint16_t at = 0;
+				for (const std::string_view row : rows)
+					if (screen.row(at++) != row)
+						return false;
+				return screen.row(at).empty();
+			});
+			EXPECT_TRUE(settled) << replayed_screen{shell.seen(), 30, 24}.dump();
+			return settled;
+		};
+		shell.type(": one two three four five six\r");
+		ASSERT_TRUE(shows({"lesh-test>: one two three four", " five six", "lesh-test>"}));
+		shell.type(": on");
+		ASSERT_TRUE(shows({"lesh-test>: one two three four", " five six",
+		                   "lesh-test>: one two three four", " five six"}));
+		shell.type(std::string{taken} + "!");
+		ASSERT_TRUE(shows({"lesh-test>: one two three four", " five six",
+		                   "lesh-test>: one two three four", " five six!"}));
+	}
 }
 
 // A suggestion nobody took is not part of the line, at Enter or at Ctrl-C.

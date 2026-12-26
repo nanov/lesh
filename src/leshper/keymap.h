@@ -225,6 +225,11 @@ public:
 	// swallows them, which is what vi does.
 	bool opaque = false;
 
+	// A LIST ON THE SCREEN (#492): a key this map does not bind ends it and does
+	// what it does without one. The maps below are asked then, and dispatch closes
+	// the list first. What is left for `default_action` is a printable nobody bound.
+	bool yields = false;
+
 	// What an unmatched SINGLE key runs, if anything. Topmost declaring keymap
 	// wins. Deliberately not consulted for an unmatched multi-key sequence: a
 	// held prefix that went nowhere is a mistake, and feeding its last key to
@@ -412,6 +417,7 @@ struct resolution {
 	kind what = kind::unbound;
 	tl::small_string action;   // set for `dispatch`, and for `unbound` never
 	bool by_default = false;   // a keymap's `default_action`, not a binding of the keys
+	bool leaves = false;       // no key of the list on top (`keymap::yields`)
 };
 
 // Walks the stack top-down against `candidate` (an encoded sequence).

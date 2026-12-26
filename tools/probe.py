@@ -10,14 +10,17 @@ such dependency: once the direct child is gone, the result is readable.
 This is the same reaping problem tools/conformance.py has, and the reason a hung
 case can outlive its runner.
 """
-import os, pathlib, signal, subprocess, sys, tempfile
+import os, pathlib, subprocess, sys, tempfile
 from pathlib import Path
+
+import memory_guard
 
 # Absolute, because the child runs in a fresh temp directory: a relative
 # "./build/debug/lesh" would be resolved against that instead of the repo.
 shell, code = str(pathlib.Path(sys.argv[1]).resolve()), sys.argv[2]
 timeout = float(sys.argv[3]) if len(sys.argv) > 3 else 5.0
 
+memory_guard.start()
 work = Path(tempfile.mkdtemp(prefix="probe."))
 (work / "script").write_text(code)
 out_path = work / "out"
@@ -31,11 +34,7 @@ with out_path.open("wb") as sink:
         proc.wait(timeout=timeout)
         verdict = f"rc={proc.returncode}"
     except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)   # pgid == pid: start_new_session
-        except (ProcessLookupError, PermissionError):
-            pass
-        proc.kill()
+        memory_guard.kill_session(proc.pid)
         proc.wait()
         verdict = "HANG"
 text = out_path.read_text(errors="replace").replace("\n", "|")

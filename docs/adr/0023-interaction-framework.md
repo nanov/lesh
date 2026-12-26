@@ -740,8 +740,10 @@ section left open:
 - **Keys** are the `pager` layer's, which is unrenamed. Up and Down move.
   Tab and Shift-Tab move, wrapping, and count as a move; with one candidate
   no popup opens, because the completion inserts it. Enter takes
-  the selection by the `enter` setting (B6). Esc and Ctrl-E abort and leave
-  the line as it was; Ctrl-Y takes the highlighted row (Tab never accepts). Typing re-lists, and
+  the selection by the `enter` setting (B6). Esc closes and leaves the
+  line as it was. Ctrl-E is not the list's: it closes the list and goes to the
+  end of the line, or takes the suggestion if the list did not hide it (owner,
+  2026-12-26, as zsh and fish do); Ctrl-Y takes the highlighted row (Tab never accepts). Typing re-lists, and
   a re-list forgets the move and follows `preselect`. "Esc closes
   until the next word" is `auto`'s (#453).
 - **The selection band** covers the list area. The popup's one-cell
@@ -1287,11 +1289,13 @@ B6. **Popup as-you-type details.** *Recommend:*
       whether the first row is highlighted on open; false is cmp's
       `select = false`: Down or Tab highlights the first entry, Up the last,
       and a typed re-list goes back to nothing. `enter` (default `moved`):
-      `moved` inserts only after the user moved the highlight, `accept`
+      `moved` inserts only after the user moved the highlight, and a Tab or
+      `complete_popup` that opened the popup on its first row is that move
+      (owner, 2026-12-26; a re-list after typing is not), `accept`
       inserts the highlighted row if any, `line` always runs the line. With
       nothing highlighted Enter runs the line in every mode, so a habitual
       Enter never inserts an unseen candidate;
-    - abort: Esc and Ctrl-E close the popup and leave the line as it was
+    - abort: Esc closes the popup and leaves the line as it was
       when it opened (the popup writes nothing while moving); Ctrl-Y takes
       the highlighted row; an inserted candidate is undone in one step;
     - Tab accepts or cycles, and Esc closes until the next word.

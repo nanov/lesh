@@ -313,6 +313,36 @@ void stay_on_a_character(state& current) {
 	current.cursor = position::from_byte_offset(grapheme::prev_boundary(text, at));
 }
 
+// A key the open list does not bind (#492): the list goes before the key does
+// anything. When the key then changed nothing, an answer still on its way must
+// not open the list again: it stays closed for this word, as behind Escape.
+class leaving_the_list {
+public:
+	leaving_the_list(state& current, bool leaves, effects& out) : _current(leaves ? &current : nullptr) {
+		if (leaves) [[unlikely]] {
+			_was_open = current.pager.open;
+			_gen = current.gen;
+			_at = current.cursor;
+			close_completion(current);
+			if (_was_open)
+				out.push_back(render_request{});
+		}
+	}
+	~leaving_the_list() {
+		if (_current != nullptr && _was_open && _current->gen == _gen && _current->cursor == _at)
+			context_of(*_current).actions().popup_dismissed =
+				typed_word_start(_current->buffer.text(), _at.byte_offset());
+	}
+	leaving_the_list(const leaving_the_list&) = delete;
+	leaving_the_list& operator=(const leaving_the_list&) = delete;
+
+private:
+	state* _current;
+	bool _was_open = false;
+	generation _gen{};
+	position _at{};
+};
+
 // How much of `keys` runs once nothing longer can come: the longest start of it
 // that is bound, `most` at most. 0 when none is.
 std::size_t longest_start(editing_context& context, const state& current,
@@ -332,6 +362,7 @@ bool run_longest_start(state& current, std::string_view keys, std::size_t most, 
 	editing_context& context = context_of(current);
 	resolution what;
 	const std::size_t used = longest_start(context, current, keys, most, what);
+	const leaving_the_list left{current, what.leaves, out};
 	if (used == 0)
 		return false;
 	if (used != keys.size())
@@ -442,6 +473,7 @@ void handle_key(state& current, const key_event& key,
 	}
 
 	current.keymaps.clear_hold();
+	const leaving_the_list left{current, what.leaves, out};
 	if (what.what == resolution::kind::dispatch) {
 		context.actions().running_keys = candidate;
 		run_binding(current, what.action, candidate, out);
@@ -756,6 +788,7 @@ struct line_before {
 	generation gen;
 	position cursor;
 	std::size_t length;
+	bool waiting_popup;   // one that opened by itself, with its keys and nobody in it
 };
 
 // THE AUTOMATIC POPUP'S TURN (#453), after everything the event did. Two jobs:
@@ -803,6 +836,13 @@ void follow_typing(state& current, const event& incoming, const line_before& bef
 		            && (top == keymap_registry::pager_auto || top == keymap_registry::pager
 		                || (current.keymaps.layers.size() == 1 && top != keymap_registry::vi_command))
 		            && (edited ? in_word : at == was);
+		// A key the popup has no use for ends it when it changed nothing too, as it
+		// ends one that was entered (#492), and for this word.
+		if (keep && key != nullptr && !edited && at == was && before.waiting_popup
+		    && top == keymap_registry::pager_auto && !current.keymaps.holding()) {
+			keep = false;
+			reg.popup_dismissed = typed_word_start(text, at);
+		}
 		// Enter, Ctrl-C, a bound function: whatever writes below the line wants
 		// the popup's rows back first.
 		for (const effect& one : out)
@@ -888,7 +928,8 @@ effects step(state& current, const event& incoming,
              std::optional<std::chrono::steady_clock::time_point> now) {
 	log_event(incoming);   // #109's `event` category, and N-3's replay file
 	effects out;
-	const line_before before{current.gen, current.cursor, current.buffer.text().size()};
+	const line_before before{current.gen, current.cursor, current.buffer.text().size(),
+	                         current.pager.automatic && current.keymaps.layers.back() == keymap_registry::pager_auto};
 
 	if (const auto* key = std::get_if<key_event>(&incoming)) {
 		handle_key(current, *key, now, out);
@@ -971,6 +1012,10 @@ effects step(state& current, const event& incoming,
 		std::string_view runs = kPaste;
 		if (reg.on_binding != nullptr) [[unlikely]]
 			runs = reg.on_binding(reg.on_binding_data, current, kPaste);
+		// No key of a list's either (#492): it ends, and the text goes in.
+		const leaving_the_list left{
+			current, !current.picker.active && current.pager.open
+						 && current.keymaps.layers.back() == keymap_registry::pager, out};
 		if (current.picker.active) {
 			paste_into_picker(current, pasted->text, out);
 		} else if (runs != kPaste) {

@@ -3533,6 +3533,7 @@ void event_loop::render() {
 	// A swap of two layouts trades their vectors' storage, and allocates nothing.
 	swap(_previous, _next);  // layout's own: the used panel slots only
 	_have_previous = true;
+	_state.suggestion_hidden = _previous.rest_hidden;
 	// The popup over the output, or off it, and a snapshot owed (#406).
 	if (_save_under) {
 		paint_save_under(_previous);
@@ -3547,6 +3548,7 @@ void event_loop::render() {
 	_previous_input.buffer.assign(in.buffer);
 	_previous_input.cursor = in.cursor;
 	_previous_input.width = in.width;
+	_previous_input.rows = in.rows;
 	_previous_input.prompt_pen = in.prompt_pen;
 	_previous_input.text_pen = in.text_pen;
 	LESH_LOG_TRACE(log::category::render, "rendered %zu bytes", _out.size());
@@ -3737,6 +3739,13 @@ event_loop::replaced_frame event_loop::frame_top_above_cursor() {
 	// is as many rows up as it was before the resize - which is what the picture
 	// we painted already says - and so is its height.
 	if (!_options.assume_reflow)
+		return {_previous.screen.cursor(), _previous.screen.rows()};
+
+	// AND NOTHING WAS REWRAPPED WHEN THE SIZE IS THE SAME: a frame that only
+	// changed height, as a menu or a suggestion that wraps makes it. The picture
+	// is what is on the screen, with the text drawn into the line (a suggestion)
+	// that the re-layout below does not know.
+	if (_previous.screen.columns() == _state.columns && _previous_input.rows == _state.rows)
 		return {_previous.screen.cursor(), _previous.screen.rows()};
 
 	// A REFLOWING ONE REWRAPPED THEM, and the honest answer is the same input

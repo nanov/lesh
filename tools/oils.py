@@ -97,6 +97,8 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import memory_guard
+
 ROOT = Path(__file__).resolve().parent.parent
 SUITE = ROOT / "third_party" / "oils-tests"
 SHIMS = ROOT / "tools" / "oils_bin"
@@ -620,6 +622,7 @@ def main() -> int:
     ap.add_argument("--json", help="write everything measured to this file")
     ap.add_argument("--update", action="store_true", help=f"store the result as {BASELINE.name}")
     args = ap.parse_args()
+    memory_guard.start()
 
     if not SUITE.is_dir():
         print(f"Oils spec tests not vendored at {SUITE}", file=sys.stderr)

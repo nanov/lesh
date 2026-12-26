@@ -48,6 +48,8 @@ import tempfile
 import time
 from pathlib import Path
 
+import memory_guard
+
 ROOT = Path(__file__).resolve().parent.parent
 TABLE = ROOT / "tools" / "operations.tsv"
 GROWTH = ROOT / "tools" / "operations.growth.tsv"
@@ -90,7 +92,7 @@ def run(argv, env, cwd, out_path, timeout=60) -> sample:
         begin = time.perf_counter()
         child = subprocess.Popen(argv, env=env, cwd=cwd, stdin=null, stdout=out,
                                  stderr=subprocess.STDOUT, start_new_session=True)
-        killer = signal.signal(signal.SIGALRM, lambda *_: os.killpg(child.pid, signal.SIGKILL))
+        killer = signal.signal(signal.SIGALRM, lambda *_: memory_guard.kill_session(child.pid))
         signal.alarm(timeout)
         os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
         wall = time.perf_counter() - begin
@@ -615,6 +617,7 @@ def main():
     parser.add_argument("--script", help="print the script of one operation and stop")
     parser.add_argument("--no-write", action="store_true")
     args = parser.parse_args()
+    memory_guard.start()
     if not Path(args.shell).exists():
         sys.exit(f"no {args.shell}: cmake --preset release && cmake --build --preset release -j8")
     kinds = args.pair.split(",")
