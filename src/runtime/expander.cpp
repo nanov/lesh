@@ -28,6 +28,9 @@
 #include <cstring>
 #include <tuple>
 
+#include <sys/random.h>
+#include <unistd.h>
+
 namespace lesh::runtime {
 
 // `${x?}`'s default message, and `${x:?}`'s where a shell has another for it.
@@ -9762,13 +9765,33 @@ expansion_status expander::brace_word(std::string_view prefix, std::string_view 
 
 namespace {
 
-// How a structural byte crosses the expansions: two bytes no UTF-8 text holds,
-// then the byte. `{ , } .` are the braces', `~` and `=` an unquoted one that may
-// begin a word once the braces are gone.
-constexpr char kBraceMark[] = {'\xff', '\xfe'};
+// How a structural byte crosses the expansions: a 0xff, ten bytes drawn at
+// random when a process first needs them, then the byte. A value may hold any
+// bytes and must stay as it is, so no fixed text would do; the marks stand
+// outside every expansion, so nothing in the word can learn them either. The ten
+// are never 0xff: a value that ends in one does not hide the mark after it.
+// `{ , } .` are the braces', `~` and `=` an unquoted one that may begin a word
+// once the braces are gone.
+constexpr size_t kMarkSize = 11;
+constinit char brace_mark_text[kMarkSize] = {};
+
+void make_brace_mark() noexcept {
+	if (brace_mark_text[0] != '\0')
+		return;
+	unsigned char random[kMarkSize];
+	if (::getentropy(random, sizeof random) != 0) {
+		uint64_t x = static_cast<uint64_t>(::getpid()) ^ reinterpret_cast<uintptr_t>(&random);
+		for (unsigned char& byte : random)
+			byte = static_cast<unsigned char>((x = x * 6364136223846793005u + 1442695040888963407u) >> 56);
+	}
+	for (size_t i = 1; i < kMarkSize; ++i)
+		brace_mark_text[i] = static_cast<char>(0x80 | (random[i] % 127));
+	brace_mark_text[0] = '\xff';
+}
 
 bool at_brace_mark(std::string_view text, size_t at) noexcept {
-	return at + 2 < text.size() && text[at] == kBraceMark[0] && text[at + 1] == kBraceMark[1];
+	return at + kMarkSize < text.size() && text[at] == '\xff' &&
+	       std::memcmp(text.data() + at, brace_mark_text, kMarkSize) == 0;
 }
 
 } // namespace
@@ -9818,10 +9841,10 @@ expansion_status expander::expand_fields_then_braces(std::string_view text,
                                                      const tl::arena_array<brace_mark>& marks,
                                                      expand_context ctx,
                                                      tl::arena_array<std::string_view>& out) noexcept {
-	tl::arena_array<char> marked{_pool, static_cast<uint32_t>(text.size() + marks.size() * 4 + 4)};
+	tl::arena_array<char> marked{_pool, static_cast<uint32_t>(text.size() + (marks.size() * 2 + 1) * (kMarkSize + 1))};
+	make_brace_mark();
 	const auto put_mark = [&](char c) {
-		marked.push(kBraceMark[0]);
-		marked.push(kBraceMark[1]);
+		copy_bytes(marked.extend(kMarkSize), brace_mark_text, kMarkSize);
 		marked.push(c);
 	};
 	const auto word_start = [&](size_t at) {
@@ -9887,7 +9910,7 @@ expansion_status expander::expand_fields_then_braces(std::string_view text,
 		for (size_t at = 0; at < field.size(); ++at) {
 			const char c = field[at];
 			if (at_brace_mark(field, at)) {
-				at += 2;
+				at += kMarkSize;
 				word.push(field[at]);
 				if (field[at] == '.')
 					word.push('.');
@@ -9896,7 +9919,7 @@ expansion_status expander::expand_fields_then_braces(std::string_view text,
 			if (is_name_byte(c) || c == '/' || c == '-' || static_cast<unsigned char>(c) >= 0x80 ||
 			    (c == '.' && (at + 1 == field.size() || field[at + 1] != '.')) ||
 			    (globs && c != '\\' && std::string_view{"*?[]()|<>^#!:"}.find(c) != std::string_view::npos) ||
-			    (globs && c == '~' && at != 0 && !at_brace_mark(field, at - std::min<size_t>(at, 3)))) {
+			    (globs && c == '~' && at != 0 && !at_brace_mark(field, at - std::min(at, kMarkSize + 1)))) {
 				word.push(c);
 				continue;
 			}
