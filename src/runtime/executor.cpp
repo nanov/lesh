@@ -2278,6 +2278,15 @@ bool tree_walking_executor::has_redirections(const tree& t, node_index command) 
 	return false;
 }
 
+static bool is_plain_name(std::string_view name) noexcept {
+	const auto letter = [](char c) {
+		return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+	};
+	return !name.empty() && letter(name[0]) &&
+	       std::all_of(name.begin(), name.end(),
+	                   [&](char c) { return letter(c) || (c >= '0' && c <= '9'); });
+}
+
 static bool has_assignment_child(const tree& t, node_index command) noexcept {
 	const node& self = t[command];
 	for (uint32_t i = 0; i < self.children_count; ++i)
@@ -5146,6 +5155,12 @@ int tree_walking_executor::run_for(const tree& t, node_index n) {
 	const std::string_view var =
 		joined_text(t.text_of_token(t.token_at(name_token)), blocks);
 
+	// bash finds out only here; the other presets' grammar refuses such a name.
+	if (_state.current_emulation().shell == emulation::bash && !is_plain_name(var)) [[unlikely]] {
+		report("`%.*s': not a valid identifier", static_cast<int>(var.size()), var.data());
+		return 1;
+	}
+
 	// Every child but the last is a word to iterate; the last is the body.
 	const uint32_t word_count = self.children_count - 1;
 	// bash's `for` over a nameref gives it a new target each time (#469).
@@ -6804,8 +6819,14 @@ int tree_walking_executor::run_function_definition(const tree& t, node_index n) 
 			continue;
 		}
 		// zsh expands the name: `function f$$ () { }` defines f and the pid.
-		if (name.view().find_first_of("$`") != std::string_view::npos &&
-		    _state.current_emulation().shell != emulation::sh) [[unlikely]] {
+		if (name.view().find_first_of("$`'\"\\") != std::string_view::npos) [[unlikely]] {
+			if (!_state.like_zsh()) {
+				const bool sh = _state.current_emulation().shell == emulation::sh;
+				report(sh ? "%s: bad function name" : "`%s': not a valid identifier", name.c_str());
+				if (sh && (!_state.interactive() || _state.is_command_string()))
+					_exit_requested = true;  // a syntax error in dash
+				return sh ? 2 : 1;
+			}
 			expander ex = make_expander();
 			const std::string_view expanded = ex.expand_value(name.view(), value_context::assignment);
 			if (expansion_failed(ex))

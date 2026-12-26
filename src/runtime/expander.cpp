@@ -838,6 +838,18 @@ void expander::next_split_element(tl::arena_array<std::string_view>& out) noexce
 // its caller passes `split` - and globsubst makes its bytes a pattern. Without
 // globsubst a metacharacter in it is DATA to a glob the rest of the word may
 // still be: `q='*'; echo f$q*` matches names that begin `f*`.
+// A length, split like any other result: `$((708))` below has the same rule.
+void expander::append_length(size_t length, expand_context ctx,
+                             tl::arena_array<std::string_view>& out) noexcept {
+	char digits[24];
+	const std::string_view text{digits, static_cast<size_t>(
+	                                        std::to_chars(digits, digits + sizeof digits, length).ptr - digits)};
+	if (ctx.split && _options.on(zsh_opt::opt::shwordsplit))
+		append_unquoted(text, ctx, true, out);
+	else
+		append(text);
+}
+
 void expander::append_unquoted(std::string_view value, expand_context ctx, bool split,
                                tl::arena_array<std::string_view>& out, bool ends) noexcept {
 	if (_options.on(zsh_opt::opt::globsubst)) {
@@ -2745,9 +2757,7 @@ expander::array_step expander::expand_array_parameter(
 		return step;
 	}
 	if (op == param_op::length) {
-		char digits[24];
-		const int written = std::snprintf(digits, sizeof(digits), "%u", sel.last - sel.first);
-		append(std::string_view(digits, written > 0 ? static_cast<size_t>(written) : 0));
+		append_length(sel.last - sel.first, ctx, out);
 		return step;
 	}
 	if (op == param_op::substring && modifiers.empty()) {
@@ -4079,8 +4089,13 @@ bool expander::expand_unnamed(std::string_view pbody, expand_context ctx,
 	if (_options.on(zsh_opt::opt::basharrays)) {
 		// `${!!x}` and `${!#x}`: one prefix is all bash reads.
 		if (pbody.size() > 2 && pbody[0] == '!' && (pbody[1] == '!' || pbody[1] == '#') &&
-		    lesh::string_utils::is_valid_var_name_first_char(static_cast<unsigned char>(pbody[2])))
-			return false;
+		    lesh::string_utils::is_valid_var_name_first_char(static_cast<unsigned char>(pbody[2]))) {
+			if (pbody[1] == '!')
+				return false;
+			status = expansion_status::expansion_error;
+			bad_substitution(pbody);
+			return true;
+		}
 		if (pbody.size() > 1 && pbody[0] == '!')
 			return expand_indirect(pbody.substr(1), ctx, out, status, no_content);
 		if (expand_transformed(pbody, ctx, out, status, no_content))
@@ -8138,9 +8153,7 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 						status = expansion_status::parameter_unset;
 						break;
 					}
-					char digits[24];
-					const int written = std::snprintf(digits, sizeof(digits), "%zu", n);
-					append(std::string_view(digits, written > 0 ? static_cast<size_t>(written) : 0));
+					append_length(n, ctx, out);
 					break;
 				}
 

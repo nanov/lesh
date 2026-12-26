@@ -531,7 +531,7 @@ pass	zsh-specific	assign:578	local a=loc $var c=loc
 pass	sh-specific	assign:596	redirect after assignment builtin (eval redirects after evaluating arguments)
 FAIL	zsh-specific	assign:596	redirect after assignment builtin (eval redirects after evaluating arguments)
 pass	common	assign:611	redirect after command sub (like case above but without assignment builtin)
-FAIL	sh-specific	assign:620	redirect after bare assignment
+pass	sh-specific	assign:620	redirect after bare assignment
 pass	zsh-specific	assign:631	redirect after declare -p
 pass	zsh-specific	assign:651	declare -a arr does not remove existing arrays (OSH regression)
 pass	zsh-specific	assign:664	declare -A dict does not remove existing arrays (OSH regression)
@@ -673,11 +673,11 @@ pass	sh-specific	ble-unset:134	[bash_unset] dynamic-unset for nested tempenvs
 pass	bash-specific	ble-unset:190	[bash_unset] local-unset for nested tempenvs
 pass	sh-specific	ble-unset:190	[bash_unset] local-unset for nested tempenvs
 pass	bash-specific	blog-other1:10	Blog Post Example
-FAIL	sh-specific	blog-other1:10	Blog Post Example
+pass	sh-specific	blog-other1:10	Blog Post Example
 pass	common	blog-other1:19	Blog Post Example Fix
 pass	common	blog-other1:32	Rewrite of Blog Post Example
 pass	bash-specific	blog-other1:46	Simpler example
-FAIL	sh-specific	blog-other1:46	Simpler example
+pass	sh-specific	blog-other1:46	Simpler example
 pass	common	blog-other1:53	` after here doc delimiter
 pass	common	blog-other1:60	` on its own line
 pass	common	blog1:8	${##}
@@ -958,7 +958,7 @@ pass	common	builtin-cd:305	cd to relative path with -L and -P
 pass	common	builtin-cd:334	unset PWD; cd /tmp is allowed (regression)
 pass	common	builtin-cd:366	Change directory in non-shell parent process (make or Python)
 pass	common	builtin-cd:467	Survey of getcwd() syscall
-FAIL	sh-specific	builtin-cd:488	chdir is a synonym for cd - busybox ash
+pass	sh-specific	builtin-cd:488	chdir is a synonym for cd - busybox ash
 pass	sh-specific	builtin-cd:511	arguments to pwd
 pass	zsh-specific	builtin-cd:511	arguments to pwd
 pass	bash-specific	builtin-completion:4	complete with no args and complete -p both print completion spec
@@ -1431,7 +1431,7 @@ pass	common	builtin-set:18	set with both options and argv
 pass	common	builtin-set:26	nounset with "$@"
 pass	common	builtin-set:32	set -u -- clears argv
 pass	common	builtin-set:38	set -u -- x y z
-FAIL	common	builtin-set:44	set -u with undefined variable exits the interpreter
+pass	common	builtin-set:44	set -u with undefined variable exits the interpreter
 pass	bash-specific	builtin-set:65	set -u with undefined var in interactive shell does NOT exit the interpreter
 FAIL	zsh-specific	builtin-set:65	set -u with undefined var in interactive shell does NOT exit the interpreter
 pass	sh-specific	builtin-set:99	set -u error can break out of nested evals
@@ -1447,9 +1447,9 @@ pass	zsh-specific	builtin-set:199	set - - and so forth
 pass	sh-specific	builtin-set:238	set - leading single dash is ignored, turns off xtrace verbose (#2364)
 pass	zsh-specific	builtin-set:238	set - leading single dash is ignored, turns off xtrace verbose (#2364)
 pass	sh-specific	builtin-set:282	set - stops option processing like set --
-FAIL	sh-specific	builtin-set:306	A single + is an ignored flag; not an argument
-FAIL	sh-specific	builtin-set:341	set - + and + -
-FAIL	zsh-specific	builtin-set:341	set - + and + -
+pass	sh-specific	builtin-set:306	A single + is an ignored flag; not an argument
+pass	sh-specific	builtin-set:341	set - + and + -
+pass	zsh-specific	builtin-set:341	set - + and + -
 pass	common	builtin-set:363	set -a exports variables
 pass	common	builtin-set:373	set +a stops exporting
 pass	common	builtin-set:384	set -o allexport (long form)
@@ -1475,7 +1475,7 @@ pass	common	builtin-times:3	times shows two formatted lines
 FAIL	sh-specific	builtin-trap:4	traps are not active inside subshells $() ()  trap | cat
 pass	common	builtin-trap:51	trap accepts/ignores --
 pass	common	builtin-trap:59	Register invalid trap, remove invalid trap
-FAIL	sh-specific	builtin-trap:75	trap foo gives non-zero error
+pass	sh-specific	builtin-trap:75	trap foo gives non-zero error
 pass	zsh-specific	builtin-trap:75	trap foo gives non-zero error
 pass	zsh-specific	builtin-trap:86	SIGINT and INT are aliases
 pass	common	builtin-trap:100	trap without args prints traps
@@ -1486,7 +1486,7 @@ pass	bash-specific	builtin-trap:134	trap -p is like trap: it prints the handlers
 FAIL	zsh-specific	builtin-trap:134	trap -p is like trap: it prints the handlers and full signal names
 pass	bash-specific	builtin-trap:152	Register the same handler for multiple signals
 pass	sh-specific	builtin-trap:152	Register the same handler for multiple signals
-FAIL	sh-specific	builtin-trap:168	Remove multiple handlers with trap -
+pass	sh-specific	builtin-trap:168	Remove multiple handlers with trap -
 pass	bash-specific	builtin-trap:186	trap EXIT clears the EXIT trap
 pass	sh-specific	builtin-trap:186	trap EXIT clears the EXIT trap
 pass	bash-specific	builtin-trap:222	trap 0 is equivalent to trap EXIT
@@ -1591,7 +1591,7 @@ pass	bash-specific	builtin-type:52	type of relative path
 pass	zsh-specific	builtin-type:52	type of relative path
 pass	bash-specific	builtin-type:79	type -> not found
 pass	zsh-specific	builtin-type:79	type -> not found
-FAIL	sh-specific	builtin-type:109	special builtins are called out
+pass	sh-specific	builtin-type:109	special builtins are called out
 pass	bash-specific	builtin-type-bash:5	type -t -> function
 pass	bash-specific	builtin-type-bash:10	type -t -> alias
 pass	bash-specific	builtin-type-bash:16	type -t -> builtin
@@ -1637,7 +1637,7 @@ pass	common	builtin-umask:57	symbolic syntax error: start with -
 pass	common	builtin-umask:82	symbolic syntax error: empty clause u-r,,u-r
 pass	common	builtin-umask:99	usage: invalid octal digits
 pass	bash-specific	builtin-umask:109	usage: large octal number
-FAIL	sh-specific	builtin-umask:109	usage: large octal number
+pass	sh-specific	builtin-umask:109	usage: large octal number
 FAIL	zsh-specific	builtin-umask:109	usage: large octal number
 pass	common	builtin-umask:128	'umask' without args prints the umask
 pass	common	builtin-umask:137	'umask -S' prints symbolic umask
@@ -1654,7 +1654,7 @@ pass	zsh-specific	builtin-umask:404	umask default who
 pass	sh-specific	builtin-umask:435	umask bare op
 pass	zsh-specific	builtin-umask:435	umask bare op
 pass	sh-specific	builtin-umask:462	umask permcopy
-FAIL	sh-specific	builtin-umask:486	umask permcopy running value
+pass	sh-specific	builtin-umask:486	umask permcopy running value
 pass	sh-specific	builtin-umask:505	umask sequential actions
 pass	common	builtin-vars:8	Export sets a global variable
 pass	bash-specific	builtin-vars:19	Export sets a global variable that persists after export -n
@@ -1705,7 +1705,7 @@ pass	zsh-specific	builtin-vars:595	Use local twice
 pass	bash-specific	builtin-vars:608	Local without variable is still unset!
 pass	sh-specific	builtin-vars:608	Local without variable is still unset!
 pass	zsh-specific	builtin-vars:608	Local without variable is still unset!
-FAIL	sh-specific	builtin-vars:622	local after readonly
+pass	sh-specific	builtin-vars:622	local after readonly
 pass	zsh-specific	builtin-vars:622	local after readonly
 pass	bash-specific	builtin-vars:647	unset a[-1] (bf.bash regression)
 pass	bash-specific	builtin-vars:676	unset a[-1] in sparse array (bf.bash regression)
@@ -1768,7 +1768,7 @@ pass	zsh-specific	command_:5	Command block
 pass	common	command_:11	Permission denied
 pass	common	command_:16	Not a dir
 pass	bash-specific	command_:20	Name too long
-FAIL	sh-specific	command_:20	Name too long
+pass	sh-specific	command_:20	Name too long
 pass	common	command_:26	External programs don't have _OVM in environment
 pass	common	command_:32	File with no shebang is executed
 pass	common	command_:40	File with relative path and no shebang is executed
@@ -1780,7 +1780,7 @@ FAIL	sh-specific	command_:101	filling $PATH cache, then deleting command
 pass	zsh-specific	command_:101	filling $PATH cache, then deleting command
 pass	common	command_:133	Non-executable on $PATH
 pass	bash-specific	command_:154	hash without args prints the cache
-FAIL	sh-specific	command_:154	hash without args prints the cache
+pass	sh-specific	command_:154	hash without args prints the cache
 pass	zsh-specific	command_:154	hash without args prints the cache
 pass	common	command_:171	hash with args
 pass	zsh-specific	command_:190	hash -r doesn't allow additional args
@@ -1916,9 +1916,9 @@ pass	bash-specific	errexit-osh:565	if pipeline doesn't fail fatally
 pass	bash-specific	errexit-osh:697	OLD: command sub in conditional, with inherit_errexit
 pass	common	errexit-osh:716	OLD: command sub in redirect in conditional
 pass	bash-specific	exit-status:10	Truncating 'exit' status
-FAIL	sh-specific	exit-status:10	Truncating 'exit' status
+pass	sh-specific	exit-status:10	Truncating 'exit' status
 pass	bash-specific	exit-status:46	Truncating 'return' status
-FAIL	sh-specific	exit-status:46	Truncating 'return' status
+pass	sh-specific	exit-status:46	Truncating 'return' status
 pass	bash-specific	exit-status:83	subshell OverflowError https://github.com/oilshell/oil/issues/996
 FAIL	sh-specific	exit-status:83	subshell OverflowError https://github.com/oilshell/oil/issues/996
 pass	zsh-specific	exit-status:83	subshell OverflowError https://github.com/oilshell/oil/issues/996
@@ -2233,7 +2233,7 @@ pass	bash-specific	introspect:249	Locations when sourcing
 pass	zsh-specific	introspect:249	Locations when sourcing
 pass	bash-specific	introspect:271	Sourcing inside function grows the debug stack
 pass	zsh-specific	introspect:271	Sourcing inside function grows the debug stack
-FAIL	sh-specific	known-differences:11	`set` output format - ifupdown-ng
+pass	sh-specific	known-differences:11	`set` output format - ifupdown-ng
 pass	zsh-specific	known-differences:11	`set` output format - ifupdown-ng
 FAIL	bash-specific	known-differences:23	nested function declaration - xcb-util-renderutil
 pass	sh-specific	known-differences:23	nested function declaration - xcb-util-renderutil
@@ -2333,7 +2333,7 @@ pass	zsh-specific	nul-bytes:206	NUL bytes with ${#s} (OSH and zsh agree)
 FAIL	bash-specific	nul-bytes:230	Compare \x00 byte versus \x01 byte - command sub
 pass	sh-specific	nul-bytes:230	Compare \x00 byte versus \x01 byte - command sub
 pass	zsh-specific	nul-bytes:230	Compare \x00 byte versus \x01 byte - command sub
-FAIL	sh-specific	nul-bytes:268	Compare \x00 byte versus \x01 byte - read builtin
+pass	sh-specific	nul-bytes:268	Compare \x00 byte versus \x01 byte - read builtin
 pass	zsh-specific	nul-bytes:268	Compare \x00 byte versus \x01 byte - read builtin
 pass	bash-specific	nul-bytes:301	Compare \x00 byte versus \x01 byte - read -n
 pass	zsh-specific	nul-bytes:301	Compare \x00 byte versus \x01 byte - read -n
@@ -2374,7 +2374,7 @@ pass	common	parse-errors:104	bad var name globally isn't parsed like an assignme
 pass	bash-specific	parse-errors:109	bad var name in export
 pass	sh-specific	parse-errors:109	bad var name in export
 pass	bash-specific	parse-errors:115	bad var name in local
-FAIL	sh-specific	parse-errors:115	bad var name in local
+pass	sh-specific	parse-errors:115	bad var name in local
 pass	sh-specific	parse-errors:124	misplaced parentheses are not a subshell
 pass	sh-specific	parse-errors:129	incomplete command sub
 pass	sh-specific	parse-errors:134	incomplete backticks
@@ -2519,7 +2519,7 @@ pass	common	redir-order:14	subshell + redirect order
 pass	common	redir-order:24	for word + redirect order
 pass	common	redir-order:36	case word + redirect order
 pass	zsh-specific	redir-order:53	[[ + redirect order
-FAIL	common	redirect:4	>& and <& are the same
+pass	common	redirect:4	>& and <& are the same
 pass	common	redirect:16	<&
 pass	common	redirect:26	2>&1 with no command
 pass	bash-specific	redirect:38	2&>1 (is it a redirect or is it like a&>1)
@@ -2535,7 +2535,7 @@ pass	common	redirect:92	Redirect echo to stderr, and then redirect all of stdout
 pass	zsh-specific	redirect:98	Named file descriptor
 pass	bash-specific	redirect:107	Double digit fd (20> file)
 pass	common	redirect:115	: 9> fdleak (OSH regression)
-FAIL	sh-specific	redirect:121	: 3>&3 (OSH regression)
+pass	sh-specific	redirect:121	: 3>&3 (OSH regression)
 pass	zsh-specific	redirect:133	: 3>&3-
 pass	common	redirect:141	3>&- << EOF (OSH regression: fail to restore fds)
 pass	common	redirect:153	Open file on descriptor 3 and write to it many times
@@ -2579,7 +2579,7 @@ pass	common	redirect-command:119	Leading redirect in a simple command
 pass	common	redirect-command:124	Redirect in the middle of a simple command
 pass	common	redirect-command:138	Redirect in command sub
 pass	common	redirect-command:144	Redirect in the middle of two assignments
-FAIL	sh-specific	redirect-command:154	Redirect in assignment
+pass	sh-specific	redirect-command:154	Redirect in assignment
 pass	common	redirect-command:175	Redirect in function body
 pass	zsh-specific	redirect-command:184	Redirect in function body is evaluated multiple times
 pass	common	redirect-command:204	Redirect in function body AND function call
@@ -2723,7 +2723,7 @@ pass	zsh-specific	sh-options:308	noclobber on <>
 pass	sh-specific	sh-options:323	noclobber on >>
 pass	bash-specific	sh-options:336	noclobber on &> >
 pass	bash-specific	sh-options:366	noclobber on &>> >>
-FAIL	sh-specific	sh-options:399	set without args lists variables
+pass	sh-specific	sh-options:399	set without args lists variables
 pass	zsh-specific	sh-options:399	set without args lists variables
 pass	bash-specific	sh-options:432	set without args and array variables
 pass	zsh-specific	sh-options:432	set without args and array variables
@@ -2756,17 +2756,17 @@ pass	common	sh-options-bash:102	OSH calling bash with SHELLOPTS does not change 
 pass	bash-specific	sh-options-bash:142	shopt -s progcomp hostcomplete are stubs (bash-completion)
 pass	common	sh-usage:5	sh -c
 pass	common	sh-usage:10	empty -c input
-FAIL	common	sh-usage:16	sh +c is accepted
+pass	common	sh-usage:16	sh +c is accepted
 pass	common	sh-usage:23	empty stdin
 pass	sh-specific	sh-usage:29	sh - and sh -- stop flag processing
-FAIL	zsh-specific	sh-usage:73	shell obeys --help (regression for OSH)
+pass	zsh-specific	sh-usage:73	shell obeys --help (regression for OSH)
 pass	common	sh-usage:83	args are passed
 pass	common	sh-usage:87	args that look like flags are passed after script
 pass	common	sh-usage:94	args that look like flags are passed after -c
 pass	common	sh-usage:98	exit with explicit arg
 pass	common	sh-usage:102	exit with no args
-FAIL	common	sh-usage:129	accepts -l flag
-FAIL	zsh-specific	sh-usage:134	accepts --login flag (dash and mksh don't accept long flags)
+pass	common	sh-usage:129	accepts -l flag
+pass	zsh-specific	sh-usage:134	accepts --login flag (dash and mksh don't accept long flags)
 FAIL	bash-specific	sh-usage:171	Set LC_ALL LC_CTYPE LC_COLLATE LANG - affects glob ?
 FAIL	zsh-specific	sh-usage:171	Set LC_ALL LC_CTYPE LC_COLLATE LANG - affects glob ?
 FAIL	bash-specific	sh-usage:222	LC_CTYPE=invalid
@@ -2775,7 +2775,7 @@ pass	common	sh-usage:309	sh -c with multiple -- args
 pass	common	sh-usage:330	sh -c with no arg after --
 pass	zsh-specific	sh-usage:349	Other flag parsers are not affected by - rule
 FAIL	sh-specific	sh-usage:362	weird flag parsing -oo errexit noglob
-FAIL	zsh-specific	sh-usage:362	weird flag parsing -oo errexit noglob
+pass	zsh-specific	sh-usage:362	weird flag parsing -oo errexit noglob
 pass	common	sh-usage:398	'sh -c -z' does not try to run -z
 pass	sh-specific	sh-usage:421	sh -c -x 'echo hi' - order is reversed
 pass	common	shell-bugs:17	./configure idiom
@@ -2901,7 +2901,7 @@ pass	sh-specific	toysh-posix:26	readonly with temp binding
 pass	zsh-specific	toysh-posix:26	readonly with temp binding
 pass	sh-specific	toysh-posix:46	Failed redirect in assignment, vs. export
 pass	zsh-specific	toysh-posix:46	Failed redirect in assignment, vs. export
-FAIL	bash-specific	toysh-posix:69	Evaluation order of redirect and ${undef?error}
+pass	bash-specific	toysh-posix:69	Evaluation order of redirect and ${undef?error}
 pass	sh-specific	toysh-posix:69	Evaluation order of redirect and ${undef?error}
 pass	common	toysh-posix:85	Function def in pipeline
 pass	sh-specific	toysh-posix:94	dynamic glob - http://landley.net/notes.html#08-05-2020
