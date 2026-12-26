@@ -78,13 +78,13 @@ a=(b c); print $a/{~,y}; print x{a,b}{c,d}$a $a{a} {$a} {a,b}"{c,d}"$a
 set -- p q; print $@{1,2} "$@"{1,2} $*{1,2} "$*"{1,2} ${^@}{1,2} {$1,$2}/x
 
 --- a=($'\xff\xfe{' b); print -r -- {x}${a}
-a=($'\xff\xfe{' b); print -r -- {x}${a}
+{ a=($'\xff\xfe{' b); print -r -- {x}${a}; } | od -An -tx1
 
 --- a=($'\xff\xfe{' $'\xff'); print -r -- ${^a}{x,y}$'\xff'
-a=($'\xff\xfe{' $'\xff'); print -r -- ${^a}{x,y}$'\xff'
+{ a=($'\xff\xfe{' $'\xff'); print -r -- ${^a}{x,y}$'\xff'; } | od -An -tx1
 
 --- a=($'\xff\xfe' $'\xff\xfe{1,2}' $'\xff\xfe,' $'\xff'); s=$'\xff\xfe}';
-a=($'\xff\xfe' $'\xff\xfe{1,2}' $'\xff\xfe,' $'\xff'); s=$'\xff\xfe}'; print -rl -- ${a}{1,2} {x,$s}$a "$s"{a,b}${^a}
+{ a=($'\xff\xfe' $'\xff\xfe{1,2}' $'\xff\xfe,' $'\xff'); s=$'\xff\xfe}'; print -rl -- ${a}{1,2} {x,$s}$a "$s"{a,b}${^a}; } | od -An -tx1
 
 --- a=(1 2); print -r -- .$#a{h,c}
 a=(1 2); print -r -- .$#a{h,c}
