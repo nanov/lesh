@@ -1154,8 +1154,8 @@ bool test_two(char** args, test_failure& fail) {
 	return false;
 }
 
-[[nodiscard]] bool joins_tests(std::string_view word) noexcept {
-	return word == "-a" || word == "-o";
+[[nodiscard]] bool joins_tests(const char* word) noexcept {
+	return word[0] == '-' && (word[1] == 'a' || word[1] == 'o') && word[2] == '\0';
 }
 
 // How deep `(` may nest in a `test` expression (#271 B-4). Each level is four
@@ -1209,13 +1209,17 @@ struct test_parser {
 		return value;
 	}
 
+	// zsh: a `!` with nothing behind it to negate is a string (#347).
+	[[nodiscard, gnu::noinline]] bool negates_nothing() const {
+		return t_test_zsh && (at + 1 >= count || joins_tests(args[at + 1]));
+	}
+
 	// A run of `!` is a PARITY, counted rather than recursed on (#271 B-4): one
 	// frame per `!` let 300,000 of them overflow the stack.
 	bool parse_negation() {
 		bool negate = false;
 		while (peek() == "!") {
-			// zsh: with nothing behind it to negate, it is a string (#347).
-			if (t_test_zsh && (at + 1 >= count || joins_tests(args[at + 1])))
+			if (negates_nothing())
 				break;
 			++at;
 			negate = !negate;
@@ -1286,13 +1290,12 @@ struct test_parser {
 bool test_three(char** args, bool newer_than_missing, test_failure& fail) {
 	if (is_test_binary(args[1]))
 		return test_binary(args[0], args[1], args[2], newer_than_missing, fail);
-	// zsh: `! -a !` is two strings, whatever they say (#347).
-	if (t_test_zsh && joins_tests(args[1])) {
-		const bool left = test_one(args[0]), right = test_one(args[2]);
-		return args[1][1] == 'a' ? left && right : left || right;
-	}
-	if (std::string_view{args[0]} == "!")
+	if (args[0][0] == '!' && args[0][1] == '\0') {
+		// zsh: `! -a !` is two strings (#347), and the first says something.
+		if (joins_tests(args[1]) && t_test_zsh) [[unlikely]]
+			return args[1][1] == 'o' || test_one(args[2]);
 		return !test_two(args + 1, fail);
+	}
 	if (std::string_view{args[0]} == "(" && std::string_view{args[2]} == ")")
 		return test_one(args[1]);
 	// POSIX calls the rest of this case unspecified. The expression grammar is the

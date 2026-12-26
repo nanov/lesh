@@ -2644,24 +2644,28 @@ expander::unbraced_tail expander::take_unbraced_tail(std::string_view text, size
 			out.resume = close;
 		return out;
 	}
-	// zsh's `$#*` and `$#@` count the positional parameters: `$(( $#*3 ))` is
-	// `${#*}3`. Not `$#-`, which zsh reads the same way, `$(( $#-1 ))` being
-	// the length of `$-` and a 1 - lesh keeps the count there, and before a `?`,
-	// which arithmetic uses too. `$#$` is the length of `$$`, not before what
-	// makes the second `$` an expansion with brackets of its own.
-	const bool count = name == "#";
-	const bool pid = text[end] == '$' && (end + 1 >= text.size() ||
-	                                      (text[end + 1] != '(' && text[end + 1] != '{'));
-	if (count && (text[end] == '*' || text[end] == '@' || pid) &&
-	    !_options.on(zsh_opt::opt::posixidentifiers)) {
-		out.counted = text.substr(end, 1);
-		out.resume = static_cast<uint32_t>(end + 1);
-		return out;
+	bool number = false;
+	if (!lesh::string_utils::is_valid_var_name_first_char(static_cast<unsigned char>(text[end]))) {
+		if (name != "#")
+			return out;
+		// zsh's `$#*` and `$#@` count the positional parameters: `$(( $#*3 ))` is
+		// `${#*}3`. Not `$#-`, which zsh reads the same way, `$(( $#-1 ))` being
+		// the length of `$-` and a 1 - lesh keeps the count there, and before a `?`,
+		// which arithmetic uses too. `$#$` is the length of `$$`, not before what
+		// makes the second `$` an expansion with brackets of its own.
+		if ((text[end] == '*' || text[end] == '@' ||
+		     (text[end] == '$' && (end + 1 >= text.size() ||
+		                           (text[end + 1] != '(' && text[end + 1] != '{')))) &&
+		    !_options.on(zsh_opt::opt::posixidentifiers)) {
+			out.counted = text.substr(end, 1);
+			out.resume = static_cast<uint32_t>(end + 1);
+			return out;
+		}
+		number = text[end] >= '0' && text[end] <= '9';  // `$#1`, `$#12`
+		if (!number)
+			return out;
 	}
 	const auto digit = [&](size_t at) { return text[at] >= '0' && text[at] <= '9'; };
-	const bool number = digit(end) && count;  // `$#1`, `$#12`
-	if (!number && !lesh::string_utils::is_valid_var_name_first_char(static_cast<unsigned char>(text[end])))
-		return out;
 	size_t e = end + 1;
 	while (e < text.size() &&
 	       (number ? digit(e)
@@ -4128,9 +4132,11 @@ bool expander::expand_unnamed(std::string_view pbody, expand_context ctx,
 	// `${=x}`, `${~x}` and their doubles (#351); the inner expansion says
 	// whether there was content.
 	// `${=:-word}` has no name: the flagged path, as `${:-word}` below.
-	if (pbody.size() > 1 && (pbody[0] == '=' || pbody[0] == '~') &&
-	    pbody.find_first_not_of("=~") != std::string_view::npos) {
-		if (pbody[pbody.find_first_not_of("=~")] == ':' &&
+	size_t switches = 0;
+	while (switches < pbody.size() && (pbody[switches] == '=' || pbody[switches] == '~'))
+		++switches;
+	if (switches != 0 && switches < pbody.size()) {
+		if (pbody[switches] == ':' &&
 		    !_options.on(zsh_opt::opt::posixidentifiers)) [[unlikely]]
 			return expand_with_flags(flag_spec{}, pbody, ctx, out, status, no_content);
 		const expansion_status switched = expand_switched(pbody, true, ctx, out);
@@ -6229,13 +6235,16 @@ bool expander::expand_with_flags(const flag_spec& f, std::string_view rest, expa
 	if (!found && words.size() == 0)
 		words.push(std::string_view{});
 
-	const std::string_view ifs = _params.ifs();
-	const std::string_view ifs_first = ifs.substr(0, ifs.empty() ? 0 : 1);
+	// Read only where a word is joined or split by it.
+	const auto ifs_first = [this] {
+		const std::string_view ifs = _params.ifs();
+		return ifs.substr(0, ifs.empty() ? 0 : 1);
+	};
 
 	// 5: double-quoted joining - by `(j)`'s string when there is one.
 	bool joined = false;
 	if (ctx.double_quoted && !at_flag && !length && is_array) {
-		const std::string_view w = join_words(words, f.has_join ? f.join : ifs_first);
+		const std::string_view w = join_words(words, f.has_join ? f.join : ifs_first());
 		words.truncate(0);
 		words.push(w);
 		is_array = false;
@@ -6476,7 +6485,7 @@ bool expander::expand_with_flags(const flag_spec& f, std::string_view rest, expa
 						}
 						is_array = true;
 						if (joined) {
-							const std::string_view w = join_words(words, f.has_join ? f.join : ifs_first);
+							const std::string_view w = join_words(words, f.has_join ? f.join : ifs_first());
 							words.truncate(0);
 							words.push(w);
 							is_array = false;
@@ -6562,7 +6571,7 @@ operated:
 						from = hit + (f.split.empty() ? 0 : f.split.size());
 					}
 				} else {
-					split_on_ifs(w, ifs, [&](std::string_view piece) {
+					split_on_ifs(w, _params.ifs(), [&](std::string_view piece) {
 						if (f.count_empty_words || !piece.empty())
 							++n;
 					});
@@ -6593,7 +6602,7 @@ operated:
 		f.join_is_pattern && is_array && !ctx.double_quoted && !_keep_elements && !splitting && !f.lex &&
 		!f.eval && !(glob_switch == 1 || (glob_switch != 0 && _options.on(zsh_opt::opt::globsubst)));
 	if (!pattern_join && !joined && is_array && (one_string || f.has_join || (splitting && !f.at))) {
-		const std::string_view w = join_words(words, f.has_join ? f.join : ifs_first);
+		const std::string_view w = join_words(words, f.has_join ? f.join : ifs_first());
 		words.truncate(0);
 		words.push(w);
 		is_array = false;
@@ -6624,7 +6633,7 @@ operated:
 		word_list split{_pool, 16};
 		for (const std::string_view w : words) {
 			if (!f.has_split) {
-				split_on_ifs(w, ifs, [&](std::string_view piece) { split.push(piece); }, true);
+				split_on_ifs(w, _params.ifs(), [&](std::string_view piece) { split.push(piece); }, true);
 				continue;
 			}
 			if (f.split.empty()) {
@@ -7507,6 +7516,25 @@ bool expander::expand_indices(std::string_view spec, expand_context ctx,
 //
 // Inside double quotes `=` still splits, where a field list is being made: one
 // value, then split_quoted. A quoted `~` is data, as in zsh.
+// `${~x+"$y"}`: what the word gives is a pattern, its quoted parts too (#347),
+// as `${~:-${x+"$y"}}` makes the whole one.
+[[gnu::cold, gnu::noinline]] std::string_view
+expander::with_pattern_operand(std::string_view rest) noexcept {
+	size_t end = 0;
+	while (end < rest.size() &&
+	       lesh::string_utils::is_valid_var_name_non_first_char(static_cast<unsigned char>(rest[end])))
+		++end;
+	const std::string_view op = rest.substr(end);
+	const size_t colon = op.starts_with(':') ? 1 : 0;
+	if (end == 0 || op.size() <= colon || (op[colon] != '+' && op[colon] != '-'))
+		return rest;
+	char* const whole = _blocks.take(rest.size() + 5, 1);
+	copy_bytes(whole, ":-${", 4);
+	copy_bytes(whole + 4, rest.data(), rest.size());
+	whole[rest.size() + 4] = '}';
+	return {whole, rest.size() + 5};
+}
+
 expansion_status expander::expand_switched(std::string_view spec, bool braced,
                                            expand_context ctx,
                                            tl::arena_array<std::string_view>& out) noexcept {
@@ -7520,24 +7548,12 @@ expansion_status expander::expand_switched(std::string_view spec, bool braced,
 		at += doubled ? 2 : 1;
 	}
 	std::string_view rest = spec.substr(at);
-	if (glob == 1 && braced && !ctx.double_quoted) {
-		// `${~x+"$y"}`: what the word gives is a pattern, its quoted parts too
-		// (#347), as `${~:-...}` of the whole is.
-		size_t end = 0;
-		while (end < rest.size() &&
-		       lesh::string_utils::is_valid_var_name_non_first_char(static_cast<unsigned char>(rest[end])))
-			++end;
-		const std::string_view op = rest.substr(end);
-		const size_t colon = op.starts_with(':') ? 1 : 0;
-		if (end != 0 && op.size() > colon && (op[colon] == '+' || op[colon] == '-') &&
-		    op.find_first_of("\"'\\") != std::string_view::npos) [[unlikely]] {
-			char* const whole = _blocks.take(rest.size() + 5, 1);
-			copy_bytes(whole, ":-${", 4);
-			copy_bytes(whole + 4, rest.data(), rest.size());
-			whole[rest.size() + 4] = '}';
-			rest = {whole, rest.size() + 5};
-		}
-	}
+	if (glob == 1 && braced && !ctx.double_quoted)
+		for (const char c : rest)
+			if (c == '"' || c == '\'' || c == '\\') [[unlikely]] {
+				rest = with_pattern_operand(rest);
+				break;
+			}
 	const size_t n = rest.size() + (braced ? 3 : 1);
 	char* const block = _blocks.take(n, 1);
 	block[0] = '$';

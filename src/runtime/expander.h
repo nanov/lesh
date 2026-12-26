@@ -781,6 +781,7 @@ private:
 	void append_unquoted(std::string_view value, expand_context ctx, bool split,
 	                     tl::arena_array<std::string_view>& out, bool ends = true) noexcept;
 	[[nodiscard]] bool refuses_tilde(std::string_view name) noexcept;
+	[[nodiscard]] std::string_view with_pattern_operand(std::string_view rest) noexcept;
 	[[nodiscard]] expansion_status append_named_by_function(std::string_view body,
 	                                                        expand_context ctx) noexcept;
 	void append_length(size_t length, expand_context ctx,
