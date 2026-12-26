@@ -1536,8 +1536,7 @@ struct extension_builtin {
 	builtin_result (*fn)(shell_state&, const builtin_context&, char**);
 	void (*usage)(const args::sink& out) = nullptr;
 	int write_failure = 1;
-	lesh_builtin_fn abi_fn = nullptr;
-	void* userdata = nullptr;
+	// The two flags stand here because the four bytes after the int are free.
 	// A READER (#433): it changes nothing in the shell - no variable, no
 	// directory, no Lua state - and only reads its operands and stdin and
 	// writes stdout. `cat`, `head`, `tail` and `ls`. Such a builtin may run in
@@ -1545,6 +1544,13 @@ struct extension_builtin {
 	// later stages run (run_pipeline_without_fork): a fork would have scoped
 	// nothing it does. Never set for a row registered through the ABI.
 	bool reader = false;
+	// A FUNCTION OF LESH'S OWN (#418, own_functions.h) under a builtin's name:
+	// there is nothing to run here, and the first call reads the function in and
+	// calls it, as one that `autoload` declared. Until then the row is all there
+	// is of it, so a shell that never calls it pays for a line of a table.
+	bool own_function = false;
+	lesh_builtin_fn abi_fn = nullptr;
+	void* userdata = nullptr;
 	// What `help NAME` asks of a row registered through the ABI (#422,
 	// `lesh_builtin_set_help`); null for none.
 	lesh_builtin_help_fn abi_help = nullptr;
@@ -1565,11 +1571,6 @@ struct extension_builtin {
 	// job control such a call of a reader runs in a child, a job as the external
 	// would be. Asked of the words alone.
 	waits_for (*waits)(char** argv) = nullptr;
-	// A FUNCTION OF LESH'S OWN (#418, own_functions.h) under a builtin's name:
-	// there is nothing to run here, and the first call reads the function in and
-	// calls it, as one that `autoload` declared. Until then the row is all there
-	// is of it, so a shell that never calls it pays for a line of a table.
-	bool own_function = false;
 };
 
 // The row's answer for one call; false for a name with no such row.

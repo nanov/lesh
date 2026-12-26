@@ -35,8 +35,8 @@ constexpr std::array<runtime::extension_builtin, 9> kExtensionBuiltins = {{
 	// so one may stream as a pipeline's first stage without a fork.
 	{.name = "cat", .fn = &coreutils::builtin_cat, .usage = &coreutils::usage_cat, .reader = true,
 	 .waits = &coreutils::cat_waits},
-	{.name = "extract", .fn = &only_a_function, .usage = &usage_extract,
-	 .declines = &program_comes_first, .own_function = true},
+	{.name = "extract", .fn = &only_a_function, .usage = &usage_extract, .own_function = true,
+	 .declines = &program_comes_first},
 	// 2: both greps' status for trouble. The one row that may be left to the
 	// binary in PATH (#436).
 	{.name = "grep", .fn = &coreutils::builtin_grep, .usage = &coreutils::usage_grep,
@@ -45,11 +45,12 @@ constexpr std::array<runtime::extension_builtin, 9> kExtensionBuiltins = {{
 	 .waits = &coreutils::head_waits},
 	// 2: GNU ls's LS_FAILURE for a write that failed (#233), where the other
 	// three exit 1.
-	{"ls", &coreutils::builtin_ls, &coreutils::usage_ls, 2, nullptr, nullptr, true},
+	{.name = "ls", .fn = &coreutils::builtin_ls, .usage = &coreutils::usage_ls, .write_failure = 2,
+	 .reader = true},
 	{.name = "tail", .fn = &coreutils::builtin_tail, .usage = &coreutils::usage_tail, .reader = true,
 	 .waits = &coreutils::tail_waits},
-	{.name = "take", .fn = &only_a_function, .usage = &usage_take,
-	 .declines = &program_comes_first, .own_function = true},
+	{.name = "take", .fn = &only_a_function, .usage = &usage_take, .own_function = true,
+	 .declines = &program_comes_first},
 	// zoxide's jump (#251). Not a coreutils clone, but an interactive builtin
 	// with the same visibility rule, so the same table.
 	{"z", &builtin_z, &usage_z},
