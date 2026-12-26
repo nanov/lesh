@@ -1132,6 +1132,17 @@ pages of code. `tools/order_file.py` rewrites the list from the release binary.
 The linker ignores a name that is gone, so a stale list costs page faults and
 nothing else.
 
+Since #418 the constants of a start are laid the same way. `lesh -c true` read
+strings from nine pages and tables from eight, and how many of them it hit
+changed with the size of anything before them: relinked with 0 to 14 KB of code
+that never runs, one source gave 212.6 to 215.9 page faults a start. The tables
+are in `src/lesh.order` too. The linker cannot order string literals, so
+`src/start_strings.cpp`, written by the same script and first in the link, says
+them once more and the linker keeps those copies; a string that ThinLTO shares
+between files has a name and stays where it was. Both sections begin a page. The
+same relinks give 209.6 to 210.3 faults, and a start 0.5 to 0.9% fewer
+instructions.
+
 ### Measured
 
 Release, one directory, instructions and maximum RSS, min and median of 300. The

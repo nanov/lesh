@@ -7,12 +7,20 @@ The order file puts them side by side. The list is what the scripts below reach,
 in the order they first reach it, and after them what a prompt reaches: a start
 with a small init.lua, a few keys, one command (#354).
 
+The constants that `lesh -c true` reads go side by side too, first in their
+sections (#418): spread over the file, they cost a page fault each, and how many
+changed with every few KB of code added anywhere. The tables go into the order
+file by name. The linker orders no string literals, but it keeps equal ones once,
+where the first object has them: src/start_strings.cpp, first in the release
+link, says each of them. That part takes about a minute.
+
   cmake --build --preset release && python3 tools/order_file.py
 
 needs lldb (`xcrun lldb`) and a release binary with its symbols. A name that no
 longer exists is ignored by the linker, so a stale list costs page faults and
 nothing else: run this when startup has moved, not on every change.
 """
+import bisect
 import os
 import subprocess
 import sys
@@ -22,6 +30,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 BINARY = ROOT / "build" / "release" / "lesh"
 ORDER = ROOT / "src" / "lesh.order"
+STRINGS = ROOT / "src" / "start_strings.cpp"
 
 # First what every start does, then what ordinary scripts do.
 SCRIPTS = [
@@ -77,9 +86,9 @@ return {}
 """
 KEYS = b"true\recho hi\x7f\x7fx\rexit\r"
 
-# Tables of pointers that every start reads (#347). A page of them is copied and
-# fixed up when it is first read, which costs more than a page of code, so they
-# go side by side too.
+# Tables of pointers that scripts read (#347), after the ones the trace finds. A
+# page of them is copied and fixed up when it is first read, which costs more
+# than a page of code, so they go side by side too.
 DATA = """
 __ZN4lesh7runtime7zsh_opt6kTableE
 __ZN4lesh7runtime13kBuiltinTableE
@@ -130,6 +139,133 @@ def functions(debugger, argument, result, internal):
 			process.Continue()
 '''
 
+# The address of every constant that a run reads: the pages of constants are made
+# unreadable, and each read is let through by one step.
+LLDB_CONSTANTS = r'''
+import lldb
+import re
+
+PAGE = 16384
+WANTED = {("__TEXT", "__const"), ("__TEXT", "__cstring"), ("__DATA_CONST", "__const")}
+
+def constants(debugger, argument, result, internal):
+	debugger.SetAsync(False)
+	target = debugger.GetSelectedTarget()
+	target.BreakpointCreateByName("main", target.GetExecutable().GetFilename())
+	error = lldb.SBError()
+	info = lldb.SBLaunchInfo(["-c", "true"])
+	info.SetEnvironmentEntries(open(argument + ".env").read().split("\0"), False)
+	process = target.Launch(info, error)
+	options = lldb.SBExpressionOptions()
+	options.SetIgnoreBreakpoints(True)
+	options.SetTryAllThreads(False)
+
+	def protect(page, how):
+		frame = process.GetSelectedThread().GetFrameAtIndex(0)
+		call = f"(int)mprotect((void*){page * PAGE}ul, {PAGE}ul, {how})"
+		if frame.EvaluateExpression(call, options).GetValueAsSigned(-1) != 0:
+			raise RuntimeError(call)
+
+	pages = set()
+	for segment in target.GetModuleAtIndex(0).section_iter():
+		for index in range(segment.GetNumSubSections()):
+			section = segment.GetSubSectionAtIndex(index)
+			if (segment.GetName(), section.GetName()) in WANTED:
+				start = section.GetLoadAddress(target)
+				end = start + section.GetByteSize()
+				# No code on these pages: the release link aligns the sections.
+				if start % PAGE:
+					raise RuntimeError(f"{section.GetName()} starts inside a page")
+				pages.update(range(start // PAGE, (end - 1) // PAGE + 1))
+	for page in pages:
+		protect(page, 0)
+	seen = {}
+	while True:
+		process.Continue()
+		if process.GetState() != lldb.eStateStopped:
+			break
+		thread = process.GetSelectedThread()
+		at = re.search(r"address=0x([0-9a-f]+)", thread.GetStopDescription(200))
+		if not at or int(at.group(1), 16) // PAGE not in pages:
+			raise RuntimeError(thread.GetStopDescription(200))
+		address = int(at.group(1), 16)
+		seen[target.ResolveLoadAddress(address).GetFileAddress()] = None
+		protect(address // PAGE, 1)
+		thread.StepInstruction(False)
+		protect(address // PAGE, 0)
+	if process.GetExitStatus() != 0:
+		raise RuntimeError(f"lesh -c true exited with {process.GetExitStatus()}")
+	with open(argument, "w") as out:
+		out.write("\n".join(map(str, seen)))
+'''
+
+
+def sections():
+	"""Address, size and file offset of the sections with constants."""
+	found, now = {}, {}
+	for line in subprocess.run(["otool", "-l", str(BINARY)], check=True, capture_output=True,
+			text=True).stdout.splitlines():
+		word, _, value = line.strip().partition(" ")
+		now[word] = value.strip()
+		if word == "offset" and "sectname" in now:
+			found[now["segname"], now["sectname"]] = (
+				int(now["addr"], 16), int(now["size"], 16), int(value))
+	return found
+
+
+def constants(tmp):
+	"""The tables, by symbol, and the strings that `lesh -c true` reads."""
+	module, reads = tmp / "constants.py", tmp / "reads"
+	module.write_text(LLDB_CONSTANTS)
+	(tmp / "reads.env").write_text(f"PATH=/usr/bin:/bin\0HOME={tmp}")
+	reads.unlink(missing_ok=True)
+	subprocess.run(["xcrun", "lldb", "-b",
+		"-o", f"command script import {module}",
+		"-o", "command script add -f constants.constants constants",
+		"-o", f"constants {reads}", str(BINARY)],
+		check=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+	symbols = []
+	for line in subprocess.run(["nm", "-n", str(BINARY)], check=True, capture_output=True,
+			text=True).stdout.splitlines():
+		address, _, name = line.split(" ", 2)
+		if address:
+			symbols.append((int(address, 16), name))
+	addresses = [address for address, _ in symbols]
+	base, size, offset = sections()["__TEXT", "__cstring"]
+	text = BINARY.read_bytes()[offset:offset + size]
+	tables, strings = {}, {}
+	for address in map(int, reads.read_text().split()):
+		if not base <= address < base + size:
+			tables[symbols[bisect.bisect_right(addresses, address) - 1][1]] = None
+			continue
+		# strlen and its like read 16 bytes at once, from before the string.
+		at = address - base
+		start = text.rfind(b"\0", 0, at) + 1
+		while start < min(at + 16, size):
+			end = text.index(b"\0", start)
+			if end > start:
+				strings[text[start:end]] = None
+			start = end + 1
+	return tables, strings
+
+
+def literal(text):
+	return '"' + "".join(
+		chr(byte) if 32 <= byte < 127 and byte not in b'"\\?' else f"\\{byte:03o}" for byte in text) + '"'
+
+
+def write_strings(strings):
+	STRINGS.write_text(
+		"// Written by tools/order_file.py (#418). Do not edit.\n"
+		"//\n"
+		"// The strings a start reads. This file is first in the release link, and the\n"
+		"// linker keeps equal strings once, where it meets the first: so these lie on\n"
+		"// one page and not on nine. Nothing reads the table itself.\n\n"
+		"namespace {\n\n"
+		"[[gnu::used]] const char* const start_strings[] = {\n"
+		+ "".join(f"\t{literal(text)},\n" for text in strings)
+		+ "};\n\n} // namespace\n")
+
 
 def reached(arguments, tmp, terminal=""):
 	module, names = tmp / "functions.py", tmp / "names"
@@ -170,11 +306,14 @@ def main():
 		for script in SCRIPTS:
 			order.update(dict.fromkeys(reached(["-c", script], Path(tmp))))
 		order.update(dict.fromkeys(reached_at_a_prompt(Path(tmp))))
+		tables, strings = constants(Path(tmp))
 	if len(order) < 100:
 		print(f"order_file: only {len(order)} functions seen; is {BINARY} stripped?")
 		return 1
-	ORDER.write_text("# Written by tools/order_file.py (#435).\n" + "\n".join([*order, *DATA]) + "\n")
-	print(f"{ORDER}: {len(order)} functions, {len(DATA)} tables")
+	tables.update(dict.fromkeys(DATA))
+	ORDER.write_text("# Written by tools/order_file.py (#435).\n" + "\n".join([*order, *tables]) + "\n")
+	write_strings(strings)
+	print(f"{ORDER}: {len(order)} functions, {len(tables)} tables; {STRINGS.name}: {len(strings)} strings")
 	return 0
 
 

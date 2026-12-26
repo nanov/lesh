@@ -1027,7 +1027,12 @@ add_subdirectory("tools")
 # executable names only the top of it. Listing the whole stack here as well
 # handed every archive to the linker twice ("ld: warning: ignoring duplicate
 # libraries"), and said nothing the libraries had not already said.
-add_executable(lesh src/main.cpp)
+# THE STRINGS A START READS, on one page (#418): the linker keeps equal strings
+# once, where the first object has them, so this file comes before all others.
+# tools/order_file.py writes it, with src/lesh.order.
+add_executable(lesh
+	$<$<AND:$<CONFIG:Release>,$<PLATFORM_ID:Darwin>>:src/start_strings.cpp>
+	src/main.cpp)
 target_link_libraries(lesh PRIVATE lesh_leshnici)
 # NO EXPORTED SYMBOLS (#356, ADR-0019 "Exported symbols"). The list is empty on
 # purpose: nothing loads a native module into lesh, and every symbol exported by
@@ -1048,6 +1053,12 @@ if(APPLE)
 		"$<$<CONFIG:Release>:LINKER:-order_file,${CMAKE_CURRENT_SOURCE_DIR}/src/lesh.order>")
 	set_property(TARGET lesh APPEND PROPERTY LINK_DEPENDS
 		"${CMAKE_CURRENT_SOURCE_DIR}/src/lesh.order")
+	# The tables and the strings of a start come first in their sections (#418).
+	# Each section begins a page, so that what comes before it, longer or shorter,
+	# never cuts them in two.
+	target_link_options(lesh PRIVATE
+		"$<$<CONFIG:Release>:LINKER:-sectalign,__TEXT,__const,0x4000>"
+		"$<$<CONFIG:Release>:LINKER:-sectalign,__TEXT,__cstring,0x4000>")
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 	target_link_options(lesh PRIVATE "LINKER:--exclude-libs,ALL")
 endif()
