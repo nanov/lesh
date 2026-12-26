@@ -692,6 +692,15 @@ pages, have the command names, as before.
 service, which may wait for a server, so they are not made. People stand first and the
 system's `_names` last. Behind `user:` stand the groups.
 
+**The parts of a cargo project** (`src/ui/cargo_names.cpp`): `--bin`, `--example`,
+`--test` and `--bench` offer the targets, `-F` the features and optional dependencies,
+`-p` the packages of the workspace, and `cargo remove` the dependencies, or with `--dev`
+those for tests. They are read from the nearest `Cargo.toml`, the workspace's above it and
+those of its members, with the file names in `src/bin`, `examples`, `tests` and
+`benches`; `cargo metadata` is not run. As for cargo itself, the targets are those of
+the package the shell stands in, unless `-p` or `--workspace` says otherwise. A member
+that only a path in a dependency makes one is not found.
+
 The lists that are made this way are `background_names`: never read
 on a key but by the idle work in small pieces, while the Tab waits up to 400 ms as for
 git (#475); good for two seconds and until the next command; in no cache and no log; and

@@ -2,6 +2,7 @@
 
 #include "ui/account_names.h"
 #include "ui/brew_names.h"
+#include "ui/cargo_names.h"
 #include "ui/kube_names.h"
 #include "ui/manual_names.h"
 #include "ui/process_names.h"
@@ -19,6 +20,7 @@ background_kind background_kind_of(std::string_view command) noexcept {
 		{" kubectl kubecolor oc helm flux k9s stern kubectx kubens ", background_kind::kube},
 		{" man ", background_kind::manual},
 		{" chown chgrp ", background_kind::accounts},
+		{" cargo ", background_kind::cargo},
 	};
 	for (const row& one : kRows)
 		if (listed(one.names, command))
@@ -33,6 +35,7 @@ tl::unique<background_names> make_background(background_kind kind) {
 		case background_kind::kube: return tl::make_unique<kube_names>();
 		case background_kind::manual: return tl::make_unique<manual_names>();
 		case background_kind::accounts: return tl::make_unique<account_names>();
+		case background_kind::cargo: return tl::make_unique<cargo_names>();
 		case background_kind::none: break;
 	}
 	return nullptr;

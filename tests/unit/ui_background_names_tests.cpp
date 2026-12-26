@@ -269,6 +269,112 @@ TEST_F(UiBackground, ChownTakesAUserAndAGroupAndThenFiles) {
 	EXPECT_EQ(ask("chown leshzz", source_patience::waited).candidates.front().kind, lesh::leshper::pager_kind::plain);
 }
 
+TEST_F(UiBackground, CargoOffersWhatOnePackageHas) {
+	for (const char* one : {"src/main.rs", "src/lib.rs", "src/bin/one.rs", "src/bin/two/main.rs", "src/bin/none/x.txt", "examples/e1.rs",
+	                        "examples/deep/main.rs", "examples/e.txt", "tests/t1.rs", "tests/.hid.rs", "tests/common/mod.rs", "benches/b1.rs"})
+		put(one, "");
+	// Cargo itself names these targets for this file: a table with a path takes the
+	// file's own name away.
+	put("Cargo.toml", R"(# [package]
+package.name = "top" # not "bottom"
+[package.metadata]
+name = "other"
+[[bin]]
+name = "renamed"
+path = 'src/main.rs'
+[[bin]]
+path = "src/bin/one.rs"
+name = "uno"
+[[example]]
+name = "e1"
+[dependencies]
+serde = { version = "1.2", features = ["a", "}"], optional = true }
+"log" = "0.4"
+zip.version = "3"
+[dependencies.rand]
+version = "0.8"
+optional = true
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+[dev-dependencies]
+criterion = "0.5"
+[features]
+default = [ "fast", # why
+  "dep:rand",
+]
+fast = []
+"od\u001bd" = []
+)");
+	EXPECT_EQ(settled("cargo run --bin "), (strings{"renamed: ", "two: ", "uno: "}));
+	EXPECT_EQ(names("cargo +nightly -C . r --bin="), (strings{"renamed", "two", "uno"}));
+	EXPECT_EQ(names("cargo run --example "), (strings{"deep", "e1"}));
+	EXPECT_EQ(names("cargo test --test "), (strings{"t1"}));
+	EXPECT_EQ(names("cargo bench --bench "), (strings{"b1"}));
+	const strings features{"default: fast, dep:rand", "fast: ", "od\\u001bd: ", "serde: optional dependency"};
+	EXPECT_EQ(names("cargo build -F fa"), (strings{"fast"}));
+	EXPECT_EQ(names("cargo build --features=serde,fa"), (strings{"fast"}));
+	EXPECT_EQ(settled("cargo build -F ").size(), features.size());
+	EXPECT_EQ(settled("cargo build -F def"), (strings{features[0]}));
+	EXPECT_EQ(settled("cargo remove "), (strings{"libc: 0.2", "log: 0.4", "rand: 0.8", "serde: 1.2", "zip: 3"}));
+	EXPECT_EQ(names("cargo rm --dev "), (strings{"criterion"}));
+	EXPECT_EQ(names("cargo rm log l"), (strings{"libc"}));
+	EXPECT_EQ(names("cargo build -p "), (strings{"top"}));
+	// From a folder inside of it, and for another manifest.
+	shell.values["PWD"] = root + "/src/bin";
+	EXPECT_EQ(names("cargo run --example "), (strings{"deep", "e1"}));
+	put("else/Cargo.toml", "[package]\nname='else'\nautobins=false\n[[bin]]\nname='only'\npath='x.rs'\n");
+	put("else/src/main.rs", "");
+	EXPECT_EQ(names("cargo run --manifest-path ../../else/Cargo.toml --bin "), (strings{"only"}));
+	// What is no name, or one of another project.
+	providers.command_boundary();
+	owed = 0;
+	for (const char* line : {"cargo new --bin ", "cargo add -F ", "cargo install --bin ", "cargo run -- --bin ", "cargo --bin "})
+		EXPECT_FALSE(has(names(line), "only")) << line;
+	EXPECT_EQ(owed, 0);
+}
+
+TEST_F(UiBackground, CargoOffersThePackagesOfAWorkspace) {
+	put("Cargo.toml", "[workspace]\nresolver = \"2\"\nmembers = [\n  \"crates/*\", # all\n  './tool',\n]\nexclude = [\"crates/old\"]\n");
+	put("crates/alpha/Cargo.toml", "[package]\nname = \"alpha\"\ndescription = \"\"\"The first\nof them\"\"\"\n[features]\nfa = []\n");
+	put("crates/alpha/src/main.rs", "");
+	put("crates/beta/Cargo.toml", "[package]\nname = \"beta\"\nversion = \"0.3.0\"\n[features]\nfb = []\n");
+	put("crates/beta/src/main.rs", "");
+	put("crates/old/Cargo.toml", "[package]\nname = \"old\"\n");
+	put("crates/old/src/main.rs", "");
+	put("crates/none/x", "");
+	put("tool/Cargo.toml", "[package]\nname = \"tool\"\nversion.workspace = true\n[workspace]\nmembers = [\"no\"]\n");
+	const strings all{"alpha: The first of them", "beta: 0.3.0", "tool: "};
+	EXPECT_EQ(settled("cargo build -p "), all);
+	EXPECT_EQ(names("cargo build --workspace --exclude=b"), (strings{"beta"}));
+	EXPECT_EQ(settled("cargo run --bin "), (strings{"alpha: alpha", "beta: beta"}));
+	EXPECT_EQ(names("cargo run -p beta --bin "), (strings{"beta"}));
+	EXPECT_EQ(names("cargo build -p beta@0.3.0 -F "), (strings{"fb"}));
+	// In a member: its own, and the packages of all.
+	shell.values["PWD"] = root + "/crates/alpha/src";
+	EXPECT_EQ(names("cargo run --bin "), (strings{"alpha"}));
+	EXPECT_EQ(names("cargo build -F "), (strings{"fa"}));
+	EXPECT_EQ(names("cargo build --workspace -F "), (strings{"fa", "fb"}));
+	EXPECT_EQ(settled("cargo test --package "), all);
+	shell.values["PWD"] = root + "/crates/old";
+	EXPECT_EQ(names("cargo build -p "), (strings{"old"}));
+}
+
+TEST_F(UiBackground, CargoReadsABrokenManifestToItsEnd) {
+	for (const std::string text :
+	     {"[", "[[", "[package", "name", "name =", "[package]\nname = \"a", "[package]\nname = \"\"\"a", "[features]\na = [\"b",
+	      "[package]\nname = \"a\"\n[dependencies]\nb = { c = [", "a.b.c.d.e.f.g.h.i.j = 1", "= = =\n]]]\n}\n\\", "\"", "\'\'\'", "[package]\nname = \"\\",
+	      "[workspace]\nmembers = [\"*/*/*\", \"\", \"/\", \"..\"]", "[package]\nname=''\n[[bin]]"}) {
+		providers.command_boundary();
+		put("Cargo.toml", text);
+		(void)names("cargo run --bin ");
+		(void)names("cargo build -F ");
+	}
+	std::filesystem::remove(root + "/Cargo.toml");
+	fifo("Cargo.toml");
+	providers.command_boundary();
+	EXPECT_TRUE(names("cargo run --bin zz").empty());
+}
+
 namespace {
 
 struct offered_accounts final : lesh::ui::provider_sink {
