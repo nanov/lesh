@@ -1244,6 +1244,15 @@ TEST_F(SubshellLayerInterrupt, ControlCDuringAPipelineRunsTheTrap) {
 	}
 }
 
+TEST_F(SubshellLayerInterrupt, ControlCInALastStageRunsTheTrap) {
+	// #347: the stage a pipeline ends with, in the layer sh gives it.
+	const outcome got = both("emulate sh; trap 'echo caught' INT\n"
+	                         "echo a | { read x; " + std::string{kReadyLoop} +
+	                         "; echo no; }; echo \"after $? [$x]\"\n");
+	EXPECT_EQ(got.out, "ready\ncaught\nafter 130 []\n");
+	EXPECT_EQ(got.status, 0);
+}
+
 TEST_F(SubshellLayerInterrupt, NestedBodiesAllEnd) {
 	const outcome got = both("trap 'echo caught' INT\n"
 	                         "x=$(y=$(" + std::string{kReadyLoop} + "); echo inner-after);"

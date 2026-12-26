@@ -12397,6 +12397,40 @@ bool tree_walking_executor::last_stage_in_shell(const tree& t, node_index stage)
 	return !named;
 }
 
+// And with lastpipe off - sh and bash - the same stages run in the shell too, in
+// a LAYER (#331) that is the subshell POSIX gives them (#347): `echo a | read x`
+// forks nothing, and x is what it was. Where a `( )` could not be a layer
+// neither can a stage, and it forks. Nothing here with a terminal to hand over:
+// the callers ask that.
+auto tree_walking_executor::last_stage_place(const tree& t, node_index stage) const -> stage_place {
+	if (!last_stage_in_shell(t, stage))
+		return stage_place::process;
+	if (_state.opts().on(zsh_opt::opt::lastpipe))
+		return stage_place::shell;
+	if (!_state.room_for_a_layer())
+		return stage_place::process;
+	if (_capture_layers != 0 || lazy_layer())
+		return stage_place::layer;
+	return subshell_fits_layer() && !_state.needs_own_process(t.text_of(t[stage]))
+	           ? stage_place::layer
+	           : stage_place::process;
+}
+
+int tree_walking_executor::run_stage_in_layer(const tree& t, node_index stage) {
+	// `echo a | ( ... )` is one subshell, not two: the `( )` makes its own.
+	if (is_plain_subshell(t, stage))
+		return run_node(t, stage);
+	layer_entry entry;
+	[[maybe_unused]] const bool entered = enter_layer(entry);
+	LESH_ASSERT(entered);  // last_stage_place asked for the room
+	entry.lazy = true;
+	entry.sink = _state.captured_output();
+	if (!_state.like_zsh())
+		_outer_jobs = nullptr;
+	++_stages_layered;
+	return leave_layer(entry, run_layered_body(t, stage));
+}
+
 // The last stage, run in the shell with the pipe on its fd 0 (#399). The pipe
 // is connected BEFORE the stage's words expand, as for a forked stage (#50), so
 // `echo a | echo $(cat)` reads the pipe; zsh expands first and reads the
@@ -12406,7 +12440,8 @@ bool tree_walking_executor::last_stage_in_shell(const tree& t, node_index stage)
 // the pipe, so `yes | read v` ends on the SIGPIPE that close gives `yes`. An
 // `exec 0<f` in the stage is undone with it, where zsh is left reading a
 // stray pipe.
-int tree_walking_executor::run_last_stage_in_shell(const tree& t, node_index stage, int input_fd) {
+int tree_walking_executor::run_last_stage_in_shell(const tree& t, node_index stage, int input_fd,
+                                                   stage_place place) {
 	// A shell started with fd 0 closed may have been handed the pipe there.
 	const bool pipe_on_stdin = input_fd == STDIN_FILENO;
 	const int saved = pipe_on_stdin ? -1 : fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 10);
@@ -12423,7 +12458,8 @@ int tree_walking_executor::run_last_stage_in_shell(const tree& t, node_index sta
 	_stage_tree = &t;
 	_stage_command = stage;
 	_stage_pipes = 1u;
-	const int status = run_node(t, stage);
+	const int status =
+		place == stage_place::layer ? run_stage_in_layer(t, stage) : run_node(t, stage);
 	_stage_tree = outer_tree;
 	_stage_command = outer_command;
 	_stage_pipes = outer_pipes;
@@ -12535,9 +12571,24 @@ int tree_walking_executor::run_pipeline_without_fork(const tree& t, node_index n
 	if (_state.needs_own_process(t.text_of(self))) [[unlikely]]
 		return kLaneRefused;
 	const uint32_t count = self.children_count;
-	for (uint32_t i = 0; i < count; ++i)
-		if (!stage_fits_lane(t, t.child_of(self, i), i, count))
-			return kLaneRefused;
+	// THE LAST STAGE THE SHELL RUNS ITSELF (#399), in a layer when lastpipe is
+	// off: nothing is asked of it below, whatever it is - `echo x | read v`,
+	// `ls | while read l; do ...; done`. A `$( )` whose whole body is the
+	// pipeline has no layer yet and refuses; the layer it then opens comes
+	// back here. Not while the window holds signals: shell code would run with
+	// a Ctrl-C it should hear waiting for the window's end.
+	const node_index last = t.child_of(self, count - 1);
+	const stage_place place =
+		capture == nullptr && caught == 0 ? last_stage_place(t, last) : stage_place::process;
+	// Under lastpipe always, as in the fork lane; in a layer only when the
+	// stage is not one of the lane's own, which need none.
+	bool runs_last_here = place == stage_place::shell;
+	for (uint32_t i = 0; i + (runs_last_here ? 1 : 0) < count; ++i)
+		if (!stage_fits_lane(t, t.child_of(self, i), i, count)) {
+			if (i + 1 < count || place == stage_place::process)
+				return kLaneRefused;
+			runs_last_here = true;
+		}
 	// A closed fd 0 or 1 would be where pipe(2) puts a stage's end.
 	if (::fcntl(STDIN_FILENO, F_GETFD) == -1 || ::fcntl(STDOUT_FILENO, F_GETFD) == -1)
 		return kLaneRefused;
@@ -12557,7 +12608,8 @@ int tree_walking_executor::run_pipeline_without_fork(const tree& t, node_index n
 	tl::arena_array<std::string_view> assigns{_pool, 4};
 	tl::arena_array<lane_stage> stages{_pool, count};
 	_expansion_error = false;
-	for (uint32_t i = 0; i < count; ++i) {
+	// False when the lane does not take the stage.
+	const auto classify = [&](uint32_t i) -> bool {
 		const node_index stage = t.child_of(self, i);
 		const auto at = static_cast<uint32_t>(words.size());
 		const auto assign_at = static_cast<uint32_t>(assigns.size());
@@ -12565,12 +12617,12 @@ int tree_walking_executor::run_pipeline_without_fork(const tree& t, node_index n
 		// stage assigns or redirects with no command: the subshell's.
 		if (!build_argv(t, stage, words, blocks, &assigns) || _expansion_error ||
 		    _saw_extended_assignment || words.size() == at || words[at] == nullptr)
-			return kLaneRefused;
+			return false;
 		const char* name = words[at];
 		const bool redirected = has_redirections(t, stage);
 		const auto assign_end = static_cast<uint32_t>(assigns.size());
 		if (_state.has_function(name))
-			return kLaneRefused;
+			return false;
 		bool pure = false;
 		bool streamed = false;
 		if (classify_builtin(_state, name) != builtin_kind::none) {
@@ -12587,33 +12639,42 @@ int tree_walking_executor::run_pipeline_without_fork(const tree& t, node_index n
 			else if (bare && builtin_fits_capture(&words[at]))
 				pure = true;
 			else if (!declined())
-				return kLaneRefused;
+				return false;
 		}
 		if (!pure && !streamed) {
 			for (uint32_t a = assign_at; a < assign_end; ++a) {
 				const size_t eq = assigns[a].find('=');
 				if (eq == std::string_view::npos || _state.is_readonly(assigns[a].substr(0, eq)))
-					return kLaneRefused;
+					return false;
 			}
 			if (redirected && !redirections_fit_spawn(t, stage))
-				return kLaneRefused;
+				return false;
 			const char* found = nullptr;
 			if (handler) [[unlikely]] {
 				tl::arena_array<std::string_view> prefix{_pool, 1};
 				for (uint32_t a = assign_at; a < assign_end; ++a)
 					prefix.push(assigns[a]);
 				if (!search_finds(name, prefix, found))
-					return kLaneRefused;
+					return false;
 			}
 		}
 		stages.push({.argv_at = at, .assign_at = assign_at, .assign_end = assign_end, .pure = pure,
 		             .streamed = streamed});
-	}
+		return true;
+	};
+	for (uint32_t i = 0; i + (runs_last_here ? 1 : 0) < count; ++i)
+		if (!classify(i)) {
+			if (i + 1 < count || place == stage_place::process)
+				return kLaneRefused;
+			runs_last_here = true;
+			_expansion_error = false;
+		}
 
-	// Under lastpipe (#399) the last stage is the shell's own in both lanes when
-	// #399 says so; it runs through #399's runner, here as there.
-	const bool shell_runs_last = capture == nullptr && _state.opts().on(zsh_opt::opt::lastpipe) &&
-	                             last_stage_in_shell(t, t.child_of(self, count - 1));
+	// `$( ... | $cmd )`, a name only its expansion told: an external here writes
+	// fd 1, and the bytes belong to the capture around this layer.
+	if (!runs_last_here && capture == nullptr && _state.captured_output() != nullptr &&
+	    !stages[count - 1].pure) [[unlikely]]
+		runs_last_here = true;
 
 	// A STREAMED FIRST STAGE (#433) runs in the shell AFTER every later stage
 	// has started, writing into the first pipe while they read it - so every
@@ -12621,7 +12682,7 @@ int tree_walking_executor::run_pipeline_without_fork(const tree& t, node_index n
 	// a byte reached it, and a lastpipe stage would wait on the shell itself.
 	const bool streams_first = stages[0].streamed;
 	if (streams_first) {
-		if (shell_runs_last)
+		if (runs_last_here)
 			return kLaneRefused;
 		for (uint32_t i = 1; i < count; ++i)
 			if (stages[i].pure)
@@ -12679,8 +12740,8 @@ int tree_walking_executor::run_pipeline_without_fork(const tree& t, node_index n
 		const lane_stage& s = stages[i];
 		char** const argv = words.data() + s.argv_at;
 
-		if (is_last && shell_runs_last) {
-			const int status = run_last_stage_in_shell(t, stage, input);
+		if (is_last && runs_last_here) {
+			const int status = run_last_stage_in_shell(t, t.child_of(self, i), input, place);
 			input = -1;
 			pids.push(0);
 			statuses.push(status);
@@ -12871,7 +12932,7 @@ int tree_walking_executor::run_pipeline_without_fork(const tree& t, node_index n
 	if (reaped && capture != nullptr)
 		await_reaped_sigchld();
 	record_pipeline(t, n, statuses.data(), static_cast<uint32_t>(statuses.size()),
-	                shell_runs_last);
+	                runs_last_here && place == stage_place::shell);
 	return _state.opts().pipefail ? rightmost_failure : last_status;
 }
 
@@ -13038,8 +13099,8 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool backgr
 	// there the stages own the terminal while the shell runs, and a command the
 	// stage starts, a Ctrl-Z or a Ctrl-C would each need the shell's part of
 	// the job to be part of the job - which is how bash's lastpipe is gated too.
-	const bool lastpipe =
-		!background && _state.tty_fd() < 0 && _state.opts().on(zsh_opt::opt::lastpipe);
+	// In sh and bash the stage gets a layer (last_stage_place).
+	const bool shell_may_run_last = !background && _state.tty_fd() < 0;
 	int in_shell_status = -1;  // the last stage's, when the shell ran it
 	keyboard_relay relay;
 	if (!background && hands_over_terminal())
@@ -13061,9 +13122,11 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool backgr
 		}
 
 		const node_index stage = t.child_of(self, i);
-		if (is_last && lastpipe && last_stage_in_shell(t, stage)) {
-			in_shell_status = run_last_stage_in_shell(t, stage, input_fd);
-			break;
+		if (is_last && shell_may_run_last) {
+			if (const stage_place place = last_stage_place(t, stage); place != stage_place::process) {
+				in_shell_status = run_last_stage_in_shell(t, stage, input_fd, place);
+				break;
+			}
 		}
 
 		// The fork comes FIRST, before anything in the stage is evaluated. POSIX
@@ -13284,7 +13347,7 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool backgr
 		}
 	}
 	record_pipeline(t, n, statuses.data(), static_cast<uint32_t>(statuses.size()),
-	                in_shell_status >= 0);
+	                in_shell_status >= 0 && _state.opts().on(zsh_opt::opt::lastpipe));
 	// The option is read AFTER the pipeline ran. Under sh every stage is its own
 	// process, so a stage that turns it on cannot change the status of the
 	// pipeline it belongs to - pipeline-p.tst's 'pipeline enabling pipefail does
@@ -14344,12 +14407,15 @@ int tree_walking_executor::pipeline_in_layer(const tree& t, node_index n) {
 		return kLaneRefused;
 	tl::arena_array<char> out{_pool, 256};
 	int ended_by = 0;
-	const int status = run_pipeline_without_fork(t, n, sink != nullptr ? &out : nullptr,
+	// A last stage the shell runs writes to the sink itself.
+	const node_index last = t.child_of(t[n], t[n].children_count - 1);
+	const bool collects = sink != nullptr && last_stage_place(t, last) == stage_place::process;
+	const int status = run_pipeline_without_fork(t, n, collects ? &out : nullptr,
 	                                             _state.signals_a_subshell_resets(), &ended_by);
 	if (status == kLaneRefused)
 		return status;
 	++_spawned_in_layer;
-	if (sink != nullptr)
+	if (collects)
 		sink->append(std::string_view{out.data(), out.size()});
 	if (ended_by != 0) [[unlikely]]
 		return end_layer_by_signal(ended_by);
@@ -14393,13 +14459,15 @@ int tree_walking_executor::run_subshell_in_layer(const tree& t, node_index n) {
 // in the layer itself execs - an external is spawned or forks first - and
 // the claim this shell had is put back afterwards.
 int tree_walking_executor::run_layered_subshell_body(const tree& t, node_index n) {
-	if (t[n].children_count == 0)
-		return 0;
+	return t[n].children_count == 0 ? 0 : run_layered_body(t, t.child_of(t[n], 0));
+}
+
+int tree_walking_executor::run_layered_body(const tree& t, node_index body) {
 	const uint64_t claimed_tree = _last_tree;
 	const node_index claimed_node = _last_node;
 	const bool claimed_shells = _claim_is_shells;
-	claim_last_command(t, t.child_of(t[n], 0));
-	const int status = run_node(t, t.child_of(t[n], 0));
+	claim_last_command(t, body);
+	const int status = run_node(t, body);
 	_last_tree = claimed_tree;
 	_last_node = claimed_node;
 	_claim_is_shells = claimed_shells;

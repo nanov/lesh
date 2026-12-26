@@ -755,6 +755,8 @@ public:
 	static constexpr uint32_t kMaxLayerDepth = 64;
 	// False at the cap, having entered nothing.
 	[[nodiscard]] bool enter_layer();
+	// Whether enter_layer would open one more.
+	[[nodiscard]] bool room_for_a_layer() const noexcept { return _layers.size() < kMaxLayerDepth; }
 	enum class layer_exit : uint8_t {
 		restored,
 		// The working directory could not be put back: the caller must not let
