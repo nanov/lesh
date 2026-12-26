@@ -606,6 +606,9 @@ and `head -c -N` for all but the last N, the `b kB K KiB M MiB G T P E` multipli
 suffixes, `-q`/`-v` header control, `-z` for a NUL delimiter and the obsolete
 `head -5` / `tail +5c` forms; `-f` is #179's. A count they cannot READ exits 1
 (coreutils' `EXIT_FAILURE`) where an option they cannot read exits 2.
+`take` and `extract` (#418) are rows whose body is a shell function of lesh's
+own (`own_function`; the text is in `src/runtime/functions`): the first call
+defines it, and a function, an alias or a program in PATH of that name wins.
 _Avoid_: calling a leshnici prompt module a built-in; a template naming one on an
 engine without leshnici is refused as an unknown module, like any other name.
 Assuming a leshnici builtin runs in a script: it does not until the option is on.

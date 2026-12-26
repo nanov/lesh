@@ -37,6 +37,11 @@ constexpr suits_row kRows[] = {
 	{"tar gtar bsdtar",
 	 "x xf xvf xfv xzf xvzf xzvf xjf xvjf xjvf xJf xvJf xJvf t tf tvf tzf tvzf tzvf tjf tvjf tJf tvJf",
 	 "", kArchives, true},
+	{"extract", "", "",
+	 ".tar .gz .tgz .taz .Z .bz2 .tbz .tbz2 .xz .txz .lzma .zst .tzst .lz .lz4 .br .lrz .zip .jar .war .ear "
+	 ".aar .apk .ipa .ipsw .xpi .crx .vsix .whl .epub .nupkg .rar .7z .cab .exe .iso .xar .pkg .cpio .rpm "
+	 ".deb .crate .gem"},
+	{"extract", "", "-t --to-directory -r --remove", ""},
 	{"unzip zipinfo", "", "", ".zip .jar .war .apk .ipa .xpi .whl .epub", true},
 	{"gunzip gzcat zcat gzless zless zgrep", "", "", ".gz .tgz .Z .taz"},
 	{"bunzip2 bzcat bzless bzgrep", "", "", ".bz2 .tbz .tbz2"},

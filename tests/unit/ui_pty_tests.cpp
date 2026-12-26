@@ -12426,3 +12426,25 @@ TEST(UiPty, AConfigsOwnKeyWinsOverTheLastWordKey) {
 	shell.type("echo t-\x18t\r");
 	ASSERT_TRUE(shell.wait_for("t-newest")) << shell.seen();
 }
+
+// #418: `take` and `extract` at a prompt: the directory is the shell's, a Ctrl-C
+// ends the program under `extract` and leaves the shell where it was.
+TEST(UiPtyExecution, TakeAndExtractAreTheShellsOwn) {
+	for (const char* execution : kExecutionModes) {
+		const std::string where = mode_name(execution);
+		const scratch_home home{std::string{kRc}
+		                        + "cd \"$HOME\"; mkdir -p bin; echo x >slow.tar; echo ${#functions}-functions\n"
+		                          "print '#!/bin/sh\\n[ \"$1\" = --version ] && exit\\necho up-$((1 + 1))\\nexec sleep 30' >bin/tar\n"
+		                          "chmod +x bin/tar; path=($HOME/bin $path)\n"};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << where << shell.seen();
+		EXPECT_NE(shell.seen().find("0-functions"), std::string::npos) << where << shell.seen();
+		shell.type("take new/deep; echo in-${PWD#$HOME/}\r");
+		ASSERT_TRUE(shell.wait_for("in-new/deep")) << where << shell.seen();
+		shell.type("cd ~; extract slow.tar; echo not-reached\r");
+		ASSERT_TRUE(shell.wait_for("up-2")) << where << shell.seen();
+		shell.type("\x03");
+		shell.type("echo st=$? at-${PWD#$HOME}-$((1 + 1))\r");
+		ASSERT_TRUE(shell.wait_for("st=130 at--2")) << where << shell.seen();
+	}
+}

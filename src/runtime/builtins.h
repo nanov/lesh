@@ -1562,6 +1562,11 @@ struct extension_builtin {
 	// job control such a call of a reader runs in a child, a job as the external
 	// would be. Asked of the words alone.
 	waits_for (*waits)(char** argv) = nullptr;
+	// A FUNCTION OF LESH'S OWN (#418, own_functions.h) under a builtin's name:
+	// there is nothing to run here, and the first call reads the function in and
+	// calls it, as one that `autoload` declared. Until then the row is all there
+	// is of it, so a shell that never calls it pays for a line of a table.
+	bool own_function = false;
 };
 
 // The row's answer for one call; false for a name with no such row.
@@ -1569,6 +1574,10 @@ struct extension_builtin {
 [[nodiscard]] bool extension_declines(const shell_state& state, char** argv,
                                       std::span<const std::string_view> assignments,
                                       bool standard_path = false);
+
+// Whether `name` is a visible row that says `own_function`.
+[[nodiscard]] bool extension_is_own_function(const shell_state& state,
+                                             std::string_view name) noexcept;
 
 // The row's `waits` for one call; nothing for a name without one.
 [[nodiscard]] waits_for extension_waits(const shell_state& state, char** argv);

@@ -1,6 +1,7 @@
 #include "leshnici/leshnici.h"
 
 #include "leshnici/coreutils/builtins.h"
+#include "leshnici/functions/functions.h"
 #include "leshnici/jump/z.h"
 #include "runtime/builtins.h"
 #include "runtime/shell_state.h"
@@ -26,14 +27,16 @@ namespace {
 // the human-readable index.
 //
 // ORDER IS ALPHABETICAL AND MEANS NOTHING ELSE. Lookup is a linear scan over
-// four rows, which is cheaper than any structure that would make the order
+// nine rows, which is cheaper than any structure that would make the order
 // matter; when this list is long enough for that to be false it wants a sorted
 // table and a binary search, not a rearrangement.
-constexpr std::array<runtime::extension_builtin, 7> kExtensionBuiltins = {{
+constexpr std::array<runtime::extension_builtin, 9> kExtensionBuiltins = {{
 	// The coreutils and grep are READERS (#433): they change nothing in the shell,
 	// so one may stream as a pipeline's first stage without a fork.
 	{.name = "cat", .fn = &coreutils::builtin_cat, .usage = &coreutils::usage_cat, .reader = true,
 	 .waits = &coreutils::cat_waits},
+	{.name = "extract", .fn = &only_a_function, .usage = &usage_extract,
+	 .declines = &program_comes_first, .own_function = true},
 	// 2: both greps' status for trouble. The one row that may be left to the
 	// binary in PATH (#436).
 	{.name = "grep", .fn = &coreutils::builtin_grep, .usage = &coreutils::usage_grep,
@@ -45,6 +48,8 @@ constexpr std::array<runtime::extension_builtin, 7> kExtensionBuiltins = {{
 	{"ls", &coreutils::builtin_ls, &coreutils::usage_ls, 2, nullptr, nullptr, true},
 	{.name = "tail", .fn = &coreutils::builtin_tail, .usage = &coreutils::usage_tail, .reader = true,
 	 .waits = &coreutils::tail_waits},
+	{.name = "take", .fn = &only_a_function, .usage = &usage_take,
+	 .declines = &program_comes_first, .own_function = true},
 	// zoxide's jump (#251). Not a coreutils clone, but an interactive builtin
 	// with the same visibility rule, so the same table.
 	{"z", &builtin_z, &usage_z},

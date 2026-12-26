@@ -990,6 +990,8 @@ add_library(lesh_leshnici STATIC
 	src/leshnici/coreutils/head_tail.h
 	src/leshnici/coreutils/ls.cpp
 	src/leshnici/coreutils/tail.cpp
+	src/leshnici/functions/functions.cpp
+	src/leshnici/functions/functions.h
 	src/leshnici/jump/z.cpp
 	src/leshnici/jump/z.h
 	src/leshnici/leshnici.h
@@ -1139,6 +1141,7 @@ add_executable(lesh_tests
 	tests/unit/leshper_row_template_tests.cpp
 	tests/unit/leshnici_builtins_tests.cpp
 	tests/unit/leshnici_git_tests.cpp
+	tests/unit/leshnici_function_tests.cpp
 	tests/unit/leshnici_grep_tests.cpp
 	tests/unit/leshnici_git_cache_tests.cpp
 	tests/unit/leshtl_tests.cpp
