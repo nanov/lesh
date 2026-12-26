@@ -2002,6 +2002,16 @@ int32_t lesh_push_input(lesh_editor* editor, const char* bytes, size_t length) {
 	return LESH_OK;
 }
 
+int32_t lesh_push_running_keys(lesh_editor* editor) {
+	LESH_EDITOR_HANDLE(editor);
+	lesh_registry* const registry = editor->registry;
+	if (registry == nullptr || registry->running_keys.empty())
+		return LESH_ERR_NOTFOUND;
+	registry->pending.push_back(
+		lesh::leshper::type_again{lesh::tl::small_string{registry->running_keys}});
+	return LESH_OK;
+}
+
 // --- Modes, the keymap stack, and the operator slot (#119) ------------------
 //
 // WRITTEN THROUGH TO THE STATE, not staged. See the note in abi.h: a mode is

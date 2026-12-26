@@ -773,6 +773,40 @@ TEST_F(LeshperAutoPopup, TurningItOffWithAKeyClosesItInThatKeysTurn) {
 	EXPECT_EQ(shown(), "alpha");
 }
 
+// #492: a key a popup that was entered does not bind closes it, and an answer
+// still on its way does not bring it back.
+TEST_F(LeshperAutoPopup, AKeyAnEnteredPopupDoesNotBindClosesItForGood) {
+	for (const char32_t key : {U'\x0c', U'\x11'}) {   // Ctrl-L, and one nobody bound
+		s = state{};
+		context_of(s).actions().host = &names;
+		context_of(s).actions().completion.auto_open = true;
+		type("cat al");
+		ASSERT_TRUE(rest());
+		press(named_key::down);
+		ASSERT_EQ(top(), keymap_registry::pager);
+		press(key);
+		EXPECT_EQ(shown(), "closed");
+		EXPECT_EQ(s.keymaps.layers.size(), 1u);
+		EXPECT_EQ(line(), "cat al");
+		take(step(s, timer_fired{k_completion_late, intern_timer_action(context_of(s).actions(),
+		                                                               "popup_open_automatically")}));
+		EXPECT_EQ(shown(), "closed");
+	}
+}
+
+TEST_F(LeshperAutoPopup, CtrlWInAnEnteredPopupClosesItAndTakesTheWord) {
+	type("cat al");
+	ASSERT_TRUE(rest());
+	press(named_key::down);
+	press(U'\x17');
+	EXPECT_EQ(shown(), "closed");
+	EXPECT_EQ(line(), "cat ");
+	EXPECT_FALSE(pause.has_value() && rest());
+	type("be");
+	ASSERT_TRUE(rest()) << "another word, another popup";
+	EXPECT_EQ(shown(), "beta");
+}
+
 TEST(LeshperAutoPopupWord, AWordStartsAfterABlankOrAnOperatorNoBackslashEscapes) {
 	EXPECT_EQ(typed_word_start("", 0), 0u);
 	EXPECT_EQ(typed_word_start("git", 3), 0u);

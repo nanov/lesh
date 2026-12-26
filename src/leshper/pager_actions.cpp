@@ -42,8 +42,12 @@ constexpr size_t kCandidateBytes = 4096;
 // cursor, and Tab completes again (which lists again, bash's second Tab).
 int32_t give_the_key_back(lesh_editor* editor, const lesh_invocation* how) {
 	const int32_t status = lesh_pager_close(editor);
-	if (status != LESH_OK || how == nullptr || how->keys == nullptr || how->keys_length == 0)
+	if (status != LESH_OK || how == nullptr)
 		return status;
+	if (how->keys == nullptr || how->keys_length == 0) {
+		(void)lesh_push_running_keys(editor);   // an arrow
+		return LESH_OK;
+	}
 	return lesh_push_input(editor, how->keys, how->keys_length);
 }
 
@@ -255,16 +259,8 @@ int32_t relist_completions(lesh_editor* editor) {
 // so it is the same staged write with the same F-4 coalescing a bare keystroke
 // gets - and then the menu is re-listed over the grown token.
 //
-// `keys` is the text the sequence would have typed - a named key contributes
-// nothing, so `<F5>` bound to nothing types nothing and the menu stays put.
-//
-// ONLY A PRINTABLE TYPES, restated here because a default action fires for
-// ANY lone key where the `self_insert` floor fires only for printables
-// (`is_self_inserting`): an unbound C0 control - Ctrl-L, say - arrives as
-// one raw byte of "text", and writing it into the buffer would hand a
-// control character to a rule that only ever moved PRINTABLES (#230's scope:
-// unbound printables and Backspace, nothing else). Swallowed instead, which
-// is what opaque did with it before and what the floor would do below.
+// ONLY A PRINTABLE TYPES. Dispatch sends nothing else here since #492, but a
+// user may bind this name to any key, and a control byte is not text.
 int32_t pager_self_insert(lesh_editor* editor, const lesh_invocation* how, void*) {
 	if (how == nullptr || how->keys == nullptr || how->keys_length == 0)
 		return LESH_OK;

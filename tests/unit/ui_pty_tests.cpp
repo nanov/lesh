@@ -5828,6 +5828,52 @@ TEST(UiPtyCompletion, BackspaceOverTheMenuWidensItAndShortensTheBuffer) {
 		<< "the buffer did not hold `cat al`; saw: " << shell.seen();
 }
 
+// #492: a key the list does not bind closes it and does what it does without one,
+// a bound function and a sequence included, in every menu and in both keymaps.
+TEST(UiPtyCompletion, AKeyTheListDoesNotBindClosesItAndDoesItsOwnWork) {
+	struct row {
+		const char* keys;
+		const char* runs;   // what the line then prints
+	};
+	for (const char* execution : kExecutionModes)
+		for (const char* menu : {"select", "cycle", "list", "popup"})
+			for (const char* keymap : {"-e", "-v"}) {
+				const scratch_home home{
+					std::string{kRc} + "bindkey " + keymap
+					+ "\nput() { BUFFER='echo widget=1'; CURSOR=$#BUFFER; }\nzle -N put\n"
+					  "bindkey '^X^P' put\nbindkey ',' put\n"};
+				make_al_files(home);
+				home.write_config("init.lua",
+				                  std::string{"lesh.complete{ menu = '"} + menu
+				                      + "' }\nfor _, map in ipairs{ 'emacs', 'vi_insert' } do lesh.keymap.set(map, 'ctrl+o',\n"
+				                        "  function(buf) buf:replace(1, buf:len(), 'echo lua=1') end) end\n");
+				shell_on_a_pty shell{home, "xterm-256color", execution};
+				ASSERT_TRUE(shell.alive());
+				ASSERT_TRUE(shell.wait_for(kPrompt)) << "saw: " << shell.seen();
+				shell.type("cd \"$HOME\"\r");
+				ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << "saw: " << shell.seen();
+				std::size_t prompts = 2;
+				for (const row& one : std::initializer_list<row>{
+						 {"\x15" "echo all=$((1+1))", "all=2"},
+						 {"\x17\x17" "echo word=$((1+2))", "word=3"},
+						 {"\x1b[Hecho home=$((2+2)) ", "home=4 cat al"},
+						 {"\x18\x10", "widget=1"},
+						 {",", "widget=1"},
+						 {"\x0f", "lua=1"}}) {
+					shell.type("cat al");
+					const std::size_t lists = shell.count_of_uncoloured("alpha.txt");
+					shell.type("\t");
+					ASSERT_TRUE(shell.wait_for_uncoloured("alpha.txt", lists + 1))
+						<< menu << keymap << " saw: " << shell.seen();
+					const std::size_t times = shell.count_of_uncoloured(one.runs);
+					shell.type(std::string{one.keys} + "\r");
+					EXPECT_TRUE(shell.wait_for_uncoloured(one.runs, times + 1))
+						<< menu << keymap << " " << one.runs << " saw: " << shell.seen();
+					ASSERT_TRUE(shell.wait_for(kPrompt, ++prompts)) << "saw: " << shell.seen();
+				}
+			}
+}
+
 TEST(UiPtyCompletion, APrintableMatchingNothingKeepsTheCharacterAndClosesTheMenu) {
 	const scratch_home home{kRc};
 	make_al_files(home);

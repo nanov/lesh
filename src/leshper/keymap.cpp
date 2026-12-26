@@ -729,6 +729,9 @@ void fill_emacs(keymap& into) {
 	bind_notation(into, "<C-h>", "delete_backward_char");
 	bind_notation(into, "<BSKey>", "delete_backward_char");
 	bind_notation(into, "<C-w>", "delete_backward_word");
+	bind_notation(into, "<A-BS>", "delete_backward_word");
+	bind_notation(into, "<A-C-h>", "delete_backward_word");
+	bind_notation(into, "<A-BSKey>", "delete_backward_word");
 	// #207: readline/zsh's `unix-line-discard` and `kill-line`, into the same
 	// store `C-w` feeds. `C-y` below reads either back.
 	bind_notation(into, "<C-u>", "unix_line_discard");
@@ -996,10 +999,11 @@ void fill_vi_replace_char(keymap& into) {
 // because the token grew - what you type is in your buffer, which both
 // reference shells agree on (fish inserts and re-runs; zsh's `menu-select`
 // ends menu selection on a self-insert). Opaque STAYS: the floor would type
-// the character but nothing would re-run the completer, and every other
-// unbound key must still stop here rather than fall through to the maps
-// below - only unbound printables and Backspace changed hands.
-// editor.cpp has no branch for any of it.
+// the character but nothing would re-run the completer.
+//
+// EVERY OTHER KEY ENDS THE LIST (#492, `yields`) and does what it does without
+// one, as in zsh and fish: Ctrl-U clears the line, Ctrl-X Ctrl-E edits it, and a
+// printable the user bound runs what it is bound to.
 //
 // NO INDICATOR, deliberately. F-40's indicator reads the topmost keymap that
 // declares one, and a pager is a thing you can SEE - it is on the screen
@@ -1007,6 +1011,7 @@ void fill_vi_replace_char(keymap& into) {
 // over visual mode, which is the case keymap.h's note about this map names.
 void fill_pager(keymap& into) {
 	into.opaque = true;
+	into.yields = true;
 	into.default_action = "pager_self_insert";
 	// Tab cycles, which is what Tab has meant in a menu since tcsh. `<S-Tab>`
 	// parses today and the decoder does not read CSI Z yet (keymap.h says so);
@@ -1295,6 +1300,7 @@ struct found {
 	bool ends_sequences = false;  // the fallback's keymap says so
 	bool prefix = false;
 	bool floored = true;
+	bool leaves = false;          // found below a map that yields, or nowhere
 };
 
 // The candidate with its last key rewritten as that key's class, into `room`;
@@ -1355,6 +1361,13 @@ found walk_stack(const keymap_registry& maps, const keymap_stack& stack,
 		// What a sequence of this map begins with is not a key of a map below.
 		if (map->default_ends_sequences && seen.exact == nullptr && seen.prefix)
 			break;
+		// What a list binds, or begins, is the list's alone: a user's `<Esc><Esc>`
+		// must not make its Escape wait.
+		if (map->yields && seen.exact == nullptr && seen.by_class == nullptr && !seen.prefix) {
+			seen.leaves = true;
+			seen.floored = false;
+			continue;
+		}
 		if (map->opaque) {
 			// Nothing below is consulted, and that includes the floor: the floor
 			// is conceptually the bottom of the stack, and a keymap that stops
@@ -1375,6 +1388,15 @@ found walk_stack(const keymap_registry& maps, const keymap_stack& stack,
 // zle's answer, not vim's: vim replays an unmatched prefix as literal input,
 // which needs dispatch to re-enter itself, and zsh is the lineage F-11 names.
 resolution settle(const found& seen, std::string_view candidate, bool printable) {
+	if (seen.leaves) [[unlikely]] {
+		const tl::small_string* const bound = seen.exact != nullptr ? seen.exact : seen.by_class;
+		if (printable && seen.fallback != nullptr && candidate.size() == encoded_key_size
+		    && (bound == nullptr || *bound == "self_insert"))
+			return resolution{resolution::kind::dispatch, *seen.fallback, true};
+		if (bound == nullptr)
+			return resolution{resolution::kind::unbound, {}, false, true};
+		return resolution{resolution::kind::dispatch, *bound, false, true};
+	}
 	if (seen.exact != nullptr)
 		return resolution{resolution::kind::dispatch, *seen.exact};
 	if (seen.by_class != nullptr)

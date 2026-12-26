@@ -473,31 +473,224 @@ TEST(LeshperPagerTyping, ATypedCharacterCoalescesWithTheTypingThatFollows) {
 	EXPECT_EQ(text_of(s), "ls ") << "one typing run, one undo entry";
 }
 
-TEST(LeshperPagerTyping, ANamedKeyContributesNoTextAndTheMenuStaysPut) {
-	// `<F5>` bound to nothing reaches the default action with no typable text:
-	// nothing to insert, nothing to re-run, and the menu must not flinch.
+// ---------------------------------------------------------------------------
+// #492: a key the list does not bind ends it and does what it does without one.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// `cat al` with a list open on its last word.
+state over_a_list(feed& what, std::string_view line = "cat al") {
 	state s = sized_state();
-	feed what = words({"alpha", "beta"});
-	ASSERT_EQ(fill(s, what), LESH_PAGER_OPENED);
-	press(s, named_key::f5);
-	EXPECT_EQ(text_of(s), "");
-	EXPECT_TRUE(s.pager.open);
-	EXPECT_EQ(s.pager.candidates.size(), 2u);
+	type(s, line);
+	what = words({"album", "alpha"});
+	what.from = line.rfind(' ') + 1;
+	what.to = line.size();
+	EXPECT_EQ(fill(s, what), LESH_PAGER_OPENED);
+	return s;
 }
 
-TEST(LeshperPagerTyping, AnUnboundControlCharacterIsSwallowedNotTyped) {
-	// #230's scope is unbound PRINTABLES and Backspace, nothing else. The
-	// default action fires for any lone key, so it must restate the floor's
-	// printable rule itself: an unbound Ctrl-L over the menu neither writes a
-	// control byte into the buffer nor disturbs the list.
-	state s = sized_state();
-	feed what = words({"alpha", "beta"});
-	ASSERT_EQ(fill(s, what), LESH_PAGER_OPENED);
-	press(s, static_cast<char32_t>(0x0C));   // Ctrl-L, unbound in the pager map
-	EXPECT_EQ(text_of(s), "");
+void bind_key(state& s, std::string_view map, std::string_view notation, std::string_view action) {
+	std::string encoded;
+	ASSERT_TRUE(parse_key_notation(notation, encoded));
+	context_of(s).keymaps().find(map)->bind(encoded, action);
+}
+
+bool repaints(const effects& out) {
+	for (const effect& one : out)
+		if (std::holds_alternative<render_request>(one))
+			return true;
+	return false;
+}
+
+} // namespace
+
+TEST(LeshperPagerLeaving, AnEditingKeyClosesTheListAndEdits) {
+	struct row {
+		std::string_view key;
+		std::string_view text;
+		std::size_t cursor;
+	};
+	for (const row& one : std::initializer_list<row>{{"<C-u>", "", 0},
+	                                                 {"<C-w>", "cat ", 4},
+	                                                 {"<A-BS>", "cat ", 4},
+	                                                 {"<C-a>", "cat al", 0},
+	                                                 {"<Home>", "cat al", 0},
+	                                                 {"<C-b>", "cat al", 5},
+	                                                 {"<A-b>", "cat al", 4},
+	                                                 {"<C-k>", "cat al", 6},
+	                                                 {"<Del>", "cat al", 6},
+	                                                 {"<F5>", "cat al", 6},
+	                                                 {"<A-x>", "cat al", 6}}) {
+		feed what;
+		state s = over_a_list(what);
+		std::string encoded;
+		ASSERT_TRUE(parse_key_notation(one.key, encoded)) << one.key;
+		std::size_t at = 0;
+		key_event key;
+		ASSERT_TRUE(decode_key(encoded, at, key));
+		EXPECT_TRUE(repaints(step(s, key))) << one.key;
+		EXPECT_EQ(text_of(s), one.text) << one.key;
+		EXPECT_EQ(cursor_of(s), one.cursor) << one.key;
+		EXPECT_FALSE(s.pager.open) << one.key;
+		EXPECT_TRUE(s.pager.candidates.empty()) << one.key;
+		EXPECT_EQ(s.keymaps.layers.size(), 1u) << one.key;
+	}
+}
+
+TEST(LeshperPagerLeaving, OneUndoBringsBackTheLineAsItWasBeforeTheKey) {
+	feed what;
+	state s = over_a_list(what);
+	press(s, U'\x17');
+	EXPECT_EQ(text_of(s), "cat ");
+	EXPECT_TRUE(s.undo_one());
+	EXPECT_EQ(text_of(s), "cat al");
+	EXPECT_EQ(cursor_of(s), 6u);
+}
+
+TEST(LeshperPagerLeaving, TheKeysBehindItInTheSameReadAreTheLines) {
+	feed what;
+	state s = over_a_list(what);
+	type(s, "\x15ls");
+	EXPECT_EQ(text_of(s), "ls");
+	EXPECT_EQ(s.keymaps.layers.size(), 1u);
+}
+
+TEST(LeshperPagerLeaving, ASequenceOfTheUsersRunsWhole) {
+	feed what;
+	state s = over_a_list(what);
+	bind_key(s, "emacs", "<C-x><C-e>", "beginning_of_line");
+	press(s, U'\x18');
+	EXPECT_TRUE(s.pager.open) << "it may still be a key of the list's";
+	press(s, U'\x05');
+	EXPECT_FALSE(s.pager.open);
+	EXPECT_EQ(cursor_of(s), 0u);
+	EXPECT_EQ(s.keymaps.layers.size(), 1u);
+}
+
+TEST(LeshperPagerLeaving, AnUnfinishedSequenceClosesTheListAndDoesNothing) {
+	feed what;
+	state s = over_a_list(what);
+	bind_key(s, "emacs", "<C-x><C-e>", "beginning_of_line");
+	press(s, U'\x18');
+	press(s, U'q');
+	EXPECT_FALSE(s.pager.open);
+	EXPECT_EQ(text_of(s), "cat al");
+	EXPECT_EQ(cursor_of(s), 6u);
+}
+
+TEST(LeshperPagerLeaving, AKeyHeldForALongerOneRunsWhenTheTimeIsUp) {
+	feed what;
+	state s = over_a_list(what);
+	bind_key(s, "emacs", "<C-a>x", "end_of_line");
+	const auto now = std::chrono::steady_clock::time_point{};
+	step(s, key_event::of(U'\x01'), now);
+	ASSERT_TRUE(keymap_deadline(s).has_value());
+	(void)keymap_expire(s, *keymap_deadline(s));
+	EXPECT_FALSE(s.pager.open);
+	EXPECT_EQ(cursor_of(s), 0u);
+}
+
+TEST(LeshperPagerLeaving, EscapeOnlyClosesAndWaitsForNothing) {
+	// `<Esc><Esc>` bound below, as the sudo plugin does.
+	for (const std::string_view map : {"emacs", "vi_insert"}) {
+		feed what;
+		state s = over_a_list(what);
+		s.keymaps.layers.front().assign(map);
+		bind_key(s, map, "<Esc><Esc>", "beginning_of_line");
+		press(s, escape_key);
+		EXPECT_FALSE(s.pager.open) << map;
+		EXPECT_FALSE(s.keymaps.holding()) << map;
+		EXPECT_EQ(text_of(s), "cat al");
+		EXPECT_EQ(s.keymaps.mode(), map) << "Escape is the list's, not vi's";
+	}
+}
+
+TEST(LeshperPagerLeaving, APrintableTheUserBoundRunsWhatItIsBoundTo) {
+	feed what;
+	state s = over_a_list(what);
+	bind_key(s, "emacs", "+", "beginning_of_line");
+	bind_key(s, "emacs", "-", "self_insert");
+	press(s, U'-');
+	EXPECT_EQ(text_of(s), "cat al-") << "bound to typing is typing";
+	EXPECT_TRUE(s.keymaps.layers.size() == 1u);
+	s = over_a_list(what);
+	bind_key(s, "emacs", "+", "beginning_of_line");
+	press(s, U'+');
+	EXPECT_EQ(text_of(s), "cat al");
+	EXPECT_EQ(cursor_of(s), 0u);
+	EXPECT_FALSE(s.pager.open);
+}
+
+TEST(LeshperPagerLeaving, AUsersKeyInTheListsOwnMapStaysTheLists) {
+	feed what;
+	state s = over_a_list(what);
+	bind_key(s, "pager", "<C-n>", "pager_next");
+	bind_key(s, "pager", "<C-x>n", "pager_next");
+	press(s, U'\x0e');
 	EXPECT_TRUE(s.pager.open);
-	EXPECT_EQ(s.pager.candidates.size(), 2u);
-	EXPECT_EQ(s.keymaps.layers.back(), "pager");
+	EXPECT_EQ(s.pager.selected, 1u);
+	press(s, U'\x18');
+	press(s, U'n');
+	EXPECT_TRUE(s.pager.open);
+	EXPECT_EQ(s.pager.selected, 0u);
+}
+
+TEST(LeshperPagerLeaving, AChordOfTheKittyProtocolIsItsLegacyKeyFirst) {
+	key_modifiers ctrl;
+	ctrl.ctrl = true;
+	feed what;
+	state s = over_a_list(what);
+	press(s, U'\t', ctrl);   // Ctrl-I, which is Tab
+	EXPECT_TRUE(s.pager.open);
+	EXPECT_EQ(s.pager.selected, 1u);
+	key_modifiers both = ctrl;
+	both.shift = true;
+	press(s, U'\x15', both);   // Ctrl-Shift-U, which is Ctrl-U
+	EXPECT_FALSE(s.pager.open);
+	EXPECT_EQ(text_of(s), "");
+}
+
+TEST(LeshperPagerLeaving, APasteClosesTheListAndGoesIn) {
+	feed what;
+	state s = over_a_list(what);
+	(void)step(s, paste_event{"x y"});
+	EXPECT_FALSE(s.pager.open) << "Enter would replace a span that is not there any more";
+	EXPECT_EQ(s.keymaps.layers.size(), 1u);
+	EXPECT_EQ(text_of(s), "cat alx y");
+}
+
+TEST(LeshperPagerLeaving, AMarkedRowDoesNotGoIn) {
+	feed what;
+	state s = over_a_list(what);
+	press(s, tab_key);
+	press(s, U'\x01');
+	EXPECT_EQ(text_of(s), "cat al");
+}
+
+TEST(LeshperPagerLeaving, ACtrlLetterNobodyBoundWritesNoControlByte) {
+	feed what;
+	state s = over_a_list(what);
+	press(s, U'\x11');
+	EXPECT_EQ(text_of(s), "cat al");
+	EXPECT_FALSE(s.pager.open);
+}
+
+TEST(LeshperPagerLeaving, AnArrowThatClosesAListMenuIsTypedAgain) {
+	feed what;
+	state s = over_a_list(what);
+	s.pager.menu = complete_menu::list;
+	s.pager.unselected = true;
+	press(s, named_key::left);
+	EXPECT_FALSE(s.pager.open);
+	// The host puts it in front of what is typed next.
+	std::string again;
+	for (const effect& one : context_of(s).actions().pending)
+		if (const auto* keys = std::get_if<type_again>(&one))
+			again.append(std::string_view{keys->keys});
+	std::string left;
+	ASSERT_TRUE(parse_key_notation("<Left>", left));
+	EXPECT_EQ(again, left);
 }
 
 // ---------------------------------------------------------------------------

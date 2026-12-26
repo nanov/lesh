@@ -368,6 +368,11 @@ int32_t lesh_redo(lesh_editor* editor);
  * `zle -U`) - through the keymap, not around it. */
 int32_t lesh_push_input(lesh_editor* editor, const char* bytes, size_t length);
 
+/* Has the keys that run this action typed once more, when the turn is over: an
+ * arrow has no bytes for `lesh_push_input` (#492). LESH_ERR_NOTFOUND when no key
+ * runs it. */
+int32_t lesh_push_running_keys(lesh_editor* editor);
+
 /* ------------------------------------------------------------------------- */
 /* Reactors                                                                   */
 /* ------------------------------------------------------------------------- */
