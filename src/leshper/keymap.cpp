@@ -578,17 +578,32 @@ keymap* keymap_registry::create(std::string_view name, std::string_view copy_fro
 		// Copied by value, because a keymap is data (F-11): `bind -N vi_visual
 		// vi_command` produces a second table that then diverges freely.
 		keymap copied = *source;
-		return &_maps.insert_or_assign(name, std::move(copied));
+		return &_maps.insert_or_assign(name, slot{std::move(copied)}).map;
 	}
-	return &_maps.insert_or_assign(name, keymap{});
-}
-
-keymap* keymap_registry::find(std::string_view name) noexcept {
-	return _maps.find(name);
+	return &_maps.insert_or_assign(name, slot{}).map;
 }
 
 const keymap* keymap_registry::find(std::string_view name) const noexcept {
-	return _maps.find(name);
+	slot* const found = _maps.find(name);
+	if (found == nullptr)
+		return nullptr;
+	if (found->fill != nullptr) [[unlikely]] {
+		std::exchange(found->fill, nullptr)(found->map);
+		if (_host_keys != nullptr)
+			_host_keys(name, found->map);
+	}
+	return &found->map;
+}
+
+keymap* keymap_registry::find(std::string_view name) noexcept {
+	return const_cast<keymap*>(std::as_const(*this).find(name));
+}
+
+void keymap_registry::set_host_keys(host_keys keys) {
+	_host_keys = keys;
+	for (const auto& [name, one] : _maps)
+		if (one.is_default && one.fill == nullptr)
+			keys(name, one.map);
 }
 
 bool keymap_registry::erase(std::string_view name) {
@@ -688,159 +703,162 @@ void bind_vi_objects(keymap& into) {
 
 } // namespace
 
-void keymap_registry::install_defaults() {
-	// --- emacs: #107's hardcoded switch, moved in and not rewritten ---------
-	//
-	// The bindings are the same ones editor.cpp's `binding_for` returned, key for
-	// key. Two spellings of Backspace, because terminals disagree about which one
-	// they send and event.h binds both. Enter is deliberately absent: F-35 makes
-	// it a decision the parser takes part in, and binding it to self_insert here
-	// would answer that question wrongly and quietly. `redo` is deliberately
-	// unbound - emacs has no second key for it and inventing one is not this
-	// ticket's call.
-	keymap* emacs_map = create(emacs);
-	bind_notation(*emacs_map, "<BS>", "delete_backward_char");
-	bind_notation(*emacs_map, "<C-h>", "delete_backward_char");
-	bind_notation(*emacs_map, "<BSKey>", "delete_backward_char");
-	bind_notation(*emacs_map, "<C-w>", "delete_backward_word");
+namespace {
+
+// --- emacs: #107's hardcoded switch, moved in and not rewritten ---------
+//
+// The bindings are the same ones editor.cpp's `binding_for` returned, key for
+// key. Two spellings of Backspace, because terminals disagree about which one
+// they send and event.h binds both. Enter is deliberately absent: F-35 makes
+// it a decision the parser takes part in, and binding it to self_insert here
+// would answer that question wrongly and quietly. `redo` is deliberately
+// unbound - emacs has no second key for it and inventing one is not this
+// ticket's call.
+void fill_emacs(keymap& into) {
+	bind_notation(into, "<BS>", "delete_backward_char");
+	bind_notation(into, "<C-h>", "delete_backward_char");
+	bind_notation(into, "<BSKey>", "delete_backward_char");
+	bind_notation(into, "<C-w>", "delete_backward_word");
 	// #207: readline/zsh's `unix-line-discard` and `kill-line`, into the same
 	// store `C-w` feeds. `C-y` below reads either back.
-	bind_notation(*emacs_map, "<C-u>", "unix_line_discard");
-	bind_notation(*emacs_map, "<C-k>", "kill_line");
-	bind_notation(*emacs_map, "<C-a>", "beginning_of_line");
-	bind_notation(*emacs_map, "<C-b>", "backward_char");
-	bind_notation(*emacs_map, "<C-_>", "undo");
-	bind_notation(*emacs_map, "<Left>", "backward_char");
-	bind_notation(*emacs_map, "<Home>", "beginning_of_line");
+	bind_notation(into, "<C-u>", "unix_line_discard");
+	bind_notation(into, "<C-k>", "kill_line");
+	bind_notation(into, "<C-a>", "beginning_of_line");
+	bind_notation(into, "<C-b>", "backward_char");
+	bind_notation(into, "<C-_>", "undo");
+	bind_notation(into, "<Left>", "backward_char");
+	bind_notation(into, "<Home>", "beginning_of_line");
 	// The four forward keys and the two word keys are #140's, and they are the
 	// same six in vi_insert: see `bind_accept_by_fallthrough`.
-	bind_accept_by_fallthrough(*emacs_map);
+	bind_accept_by_fallthrough(into);
 
 	// The emacs side of the ONE kill store (#99 answer 3): `C-y` reads what a
 	// kill wrote, which is the same table vi's `p` reads.
-	bind_notation(*emacs_map, "<C-y>", "yank");
+	bind_notation(into, "<C-y>", "yank");
 
 	// #253: zsh's emacs keymap binds the arrows AND `^P`/`^N` to
 	// `up-line-or-history` / `down-line-or-history` (verified against zsh 5.9's
 	// `bindkey -M emacs`); fish binds `ctrl-p`/`ctrl-n` to the same pair.
 	// The ARROWS are lesh's own since #374 (owner, 2026-12-20): with text
 	// typed they search for it, prefix matches first, then substring ones.
-	bind_notation(*emacs_map, "<Up>", "up_line_or_search");
-	bind_notation(*emacs_map, "<Down>", "down_line_or_search");
-	bind_notation(*emacs_map, "<C-p>", "up_line_or_history");
-	bind_notation(*emacs_map, "<C-n>", "down_line_or_history");
+	bind_notation(into, "<Up>", "up_line_or_search");
+	bind_notation(into, "<Down>", "down_line_or_search");
+	bind_notation(into, "<C-p>", "up_line_or_history");
+	bind_notation(into, "<C-n>", "down_line_or_history");
 	// #251: Ctrl-R opens the history picker - zsh 5.9's emacs `^R` is
 	// `history-incremental-search-backward`, fish 4.9's `ctrl-r` is
 	// `history-pager`. EMACS ONLY: zsh's `viins` `^R` is `redisplay` and fish's
 	// vi insert mode leaves `ctrl-r` unbound (both checked over a pty), and vi
 	// command mode's `<C-r>` is `redo` in all three.
-	bind_notation(*emacs_map, "<C-r>", "history_search");
+	bind_notation(into, "<C-r>", "history_search");
 	// #270: Escape dismisses an overlay box. A bare Escape had no emacs binding;
 	// Alt-x arrives from the decoder as a modified key, not as Escape then x, so
 	// the meta prefix is untouched.
-	bind_notation(*emacs_map, "<Esc>", "dismiss_overlay");
+	bind_notation(into, "<Esc>", "dismiss_overlay");
 	// #374: the keys zsh 5.9's emacs keymap and fish 4 both give these, none of
 	// which had a lesh binding. `<A-f>` stays #140's accept-or-forward-word;
 	// `<A-b>` is its backward half. `<C-x><C-e>` and `<A-e>` reach
 	// `edit_command_line`, which needs a shell and is bound by the session.
-	bind_notation(*emacs_map, "<Del>", "delete_char");
-	bind_notation(*emacs_map, "<A-b>", "backward_word");
-	bind_notation(*emacs_map, "<A-d>", "kill_word");
-	bind_notation(*emacs_map, "<C-l>", "clear_screen");
-	bind_notation(*emacs_map, "<C-t>", "transpose_chars");
-	bind_notation(*emacs_map, "<A-c>", "capitalize_word");
-	bind_notation(*emacs_map, "<A-u>", "up_case_word");
-	bind_notation(*emacs_map, "<A-l>", "down_case_word");
-	bind_notation(*emacs_map, "<A-q>", "push_line");
+	bind_notation(into, "<Del>", "delete_char");
+	bind_notation(into, "<A-b>", "backward_word");
+	bind_notation(into, "<A-d>", "kill_word");
+	bind_notation(into, "<C-l>", "clear_screen");
+	bind_notation(into, "<C-t>", "transpose_chars");
+	bind_notation(into, "<A-c>", "capitalize_word");
+	bind_notation(into, "<A-u>", "up_case_word");
+	bind_notation(into, "<A-l>", "down_case_word");
+	bind_notation(into, "<A-q>", "push_line");
 	// zsh's `digit-argument`: a count for the next key (#488).
 	static constexpr std::string_view counts[] = {"<A-0>", "<A-1>", "<A-2>", "<A-3>", "<A-4>",
 	                                              "<A-5>", "<A-6>", "<A-7>", "<A-8>", "<A-9>"};
 	for (const std::string_view one : counts)
-		bind_notation(*emacs_map, one, "vi_digit_argument");
+		bind_notation(into, one, "vi_digit_argument");
+}
 
-	// --- vi_insert ---------------------------------------------------------
-	//
-	// The editing keys that work the same in every mode, plus F-40's indicator,
-	// plus the one key that makes it a mode: Escape back to command.
-	keymap* insert_map = create(vi_insert);
-	insert_map->indicator = "INSERT";
-	bind_notation(*insert_map, "<BS>", "delete_backward_char");
-	bind_notation(*insert_map, "<C-h>", "delete_backward_char");
-	bind_notation(*insert_map, "<BSKey>", "delete_backward_char");
-	bind_notation(*insert_map, "<C-w>", "delete_backward_word");
+// --- vi_insert ---------------------------------------------------------
+//
+// The editing keys that work the same in every mode, plus F-40's indicator,
+// plus the one key that makes it a mode: Escape back to command.
+void fill_vi_insert(keymap& into) {
+	into.indicator = "INSERT";
+	bind_notation(into, "<BS>", "delete_backward_char");
+	bind_notation(into, "<C-h>", "delete_backward_char");
+	bind_notation(into, "<BSKey>", "delete_backward_char");
+	bind_notation(into, "<C-w>", "delete_backward_word");
 	// #207: zsh's compiled-in `viins` keymap binds `^U` to `vi-kill-line`
 	// (verified against zsh 5.9's `bindkey -v; bindkey -M viins`) - the same
 	// unix-line-discard `C-w`'s neighbour is in emacs. `^K` and `^Y` are
 	// `self-insert` there, so neither joins this map: vi tradition reaches
 	// them through command mode's `D`/`dd` and `p`, not through insert-mode
 	// keys of their own.
-	bind_notation(*insert_map, "<C-u>", "unix_line_discard");
-	bind_notation(*insert_map, "<Left>", "backward_char");
-	bind_notation(*insert_map, "<Home>", "beginning_of_line");
-	bind_notation(*insert_map, "<Esc>", "vi_command_mode");
+	bind_notation(into, "<C-u>", "unix_line_discard");
+	bind_notation(into, "<Left>", "backward_char");
+	bind_notation(into, "<Home>", "beginning_of_line");
+	bind_notation(into, "<Esc>", "vi_command_mode");
 	// #253: zsh's `viins` binds the arrows to `up-line-or-history` too.
-	bind_notation(*insert_map, "<Up>", "up_line_or_search");
-	bind_notation(*insert_map, "<Down>", "down_line_or_search");
+	bind_notation(into, "<Up>", "up_line_or_search");
+	bind_notation(into, "<Down>", "down_line_or_search");
 	// #374: Delete deletes forward, and zsh's `viins` binds `^L` to
 	// `clear-screen` as its emacs map does. The Alt keys stay emacs's: in
 	// insert mode a quick Escape-then-letter is a vi command.
-	bind_notation(*insert_map, "<Del>", "delete_char");
-	bind_notation(*insert_map, "<C-l>", "clear_screen");
+	bind_notation(into, "<Del>", "delete_char");
+	bind_notation(into, "<C-l>", "clear_screen");
 	// The same six as emacs (#140: "same four, same two"). Insert mode is where
 	// a suggestion is being typed into, so it is the mode the table matters most
 	// in - and the four emacs keys are what a vi user's fingers reach for there
 	// anyway, which is why zsh's `viins` carries them too.
-	bind_accept_by_fallthrough(*insert_map);
+	bind_accept_by_fallthrough(into);
+}
 
-	// --- vi_command: the repertoire (#99, #119, spec §6.5) ------------------
-	//
-	// Opaque is what makes command mode command mode. The `self_insert` floor is
-	// the bottom of the stack, and a mode where an unbound `z` types a `z` is not
-	// vi - so the map that must swallow unbound printables says exactly that,
-	// through the same flag the completion pager uses, with no default action to
-	// catch them.
-	keymap* command_map = create(vi_command);
-	command_map->indicator = "NORMAL";
-	command_map->opaque = true;
-	bind_vi_motions(*command_map);
-	bind_notation(*command_map, "0", "vi_digit_or_line_start");
-	bind_notation(*command_map, "1", "vi_digit_argument");
-	bind_notation(*command_map, "2", "vi_digit_argument");
-	bind_notation(*command_map, "3", "vi_digit_argument");
-	bind_notation(*command_map, "4", "vi_digit_argument");
-	bind_notation(*command_map, "5", "vi_digit_argument");
-	bind_notation(*command_map, "6", "vi_digit_argument");
-	bind_notation(*command_map, "7", "vi_digit_argument");
-	bind_notation(*command_map, "8", "vi_digit_argument");
-	bind_notation(*command_map, "9", "vi_digit_argument");
-	bind_notation(*command_map, "d", "vi_delete_operator");
-	bind_notation(*command_map, "c", "vi_change_operator");
-	bind_notation(*command_map, "y", "vi_yank_operator");
-	bind_notation(*command_map, "x", "vi_delete_char");
-	bind_notation(*command_map, "X", "vi_backward_delete_char");
-	bind_notation(*command_map, "s", "vi_substitute_char");
-	bind_notation(*command_map, "r", "vi_replace_char");
-	bind_notation(*command_map, "~", "vi_toggle_case");
-	bind_notation(*command_map, "D", "vi_delete_to_line_end");
-	bind_notation(*command_map, "C", "vi_change_to_line_end");
-	bind_notation(*command_map, "Y", "vi_yank_line");
-	bind_notation(*command_map, "p", "vi_put_after");
-	bind_notation(*command_map, "P", "vi_put_before");
-	bind_notation(*command_map, "i", "vi_insert_mode");
-	bind_notation(*command_map, "I", "vi_insert_at_line_start");
-	bind_notation(*command_map, "a", "vi_append");
-	bind_notation(*command_map, "A", "vi_append_at_line_end");
-	bind_notation(*command_map, "o", "vi_open_below");
-	bind_notation(*command_map, "O", "vi_open_above");
-	bind_notation(*command_map, "v", "vi_visual_mode");
-	bind_notation(*command_map, ".", "vi_repeat");
-	bind_notation(*command_map, "<Esc>", "vi_normal_reset");
-	bind_notation(*command_map, "u", "undo");
-	bind_notation(*command_map, "<C-r>", "redo");
-	bind_notation(*command_map, "<Home>", "beginning_of_line");
-	bind_notation(*command_map, "<End>", "end_of_line");
+// --- vi_command: the repertoire (#99, #119, spec §6.5) ------------------
+//
+// Opaque is what makes command mode command mode. The `self_insert` floor is
+// the bottom of the stack, and a mode where an unbound `z` types a `z` is not
+// vi - so the map that must swallow unbound printables says exactly that,
+// through the same flag the completion pager uses, with no default action to
+// catch them.
+void fill_vi_command(keymap& into) {
+	into.indicator = "NORMAL";
+	into.opaque = true;
+	bind_vi_motions(into);
+	bind_notation(into, "0", "vi_digit_or_line_start");
+	bind_notation(into, "1", "vi_digit_argument");
+	bind_notation(into, "2", "vi_digit_argument");
+	bind_notation(into, "3", "vi_digit_argument");
+	bind_notation(into, "4", "vi_digit_argument");
+	bind_notation(into, "5", "vi_digit_argument");
+	bind_notation(into, "6", "vi_digit_argument");
+	bind_notation(into, "7", "vi_digit_argument");
+	bind_notation(into, "8", "vi_digit_argument");
+	bind_notation(into, "9", "vi_digit_argument");
+	bind_notation(into, "d", "vi_delete_operator");
+	bind_notation(into, "c", "vi_change_operator");
+	bind_notation(into, "y", "vi_yank_operator");
+	bind_notation(into, "x", "vi_delete_char");
+	bind_notation(into, "X", "vi_backward_delete_char");
+	bind_notation(into, "s", "vi_substitute_char");
+	bind_notation(into, "r", "vi_replace_char");
+	bind_notation(into, "~", "vi_toggle_case");
+	bind_notation(into, "D", "vi_delete_to_line_end");
+	bind_notation(into, "C", "vi_change_to_line_end");
+	bind_notation(into, "Y", "vi_yank_line");
+	bind_notation(into, "p", "vi_put_after");
+	bind_notation(into, "P", "vi_put_before");
+	bind_notation(into, "i", "vi_insert_mode");
+	bind_notation(into, "I", "vi_insert_at_line_start");
+	bind_notation(into, "a", "vi_append");
+	bind_notation(into, "A", "vi_append_at_line_end");
+	bind_notation(into, "o", "vi_open_below");
+	bind_notation(into, "O", "vi_open_above");
+	bind_notation(into, "v", "vi_visual_mode");
+	bind_notation(into, ".", "vi_repeat");
+	bind_notation(into, "<Esc>", "vi_normal_reset");
+	bind_notation(into, "u", "undo");
+	bind_notation(into, "<C-r>", "redo");
+	bind_notation(into, "<Home>", "beginning_of_line");
+	bind_notation(into, "<End>", "end_of_line");
 	// #374: zsh's `vicmd` `^L` is `clear-screen` too.
-	bind_notation(*command_map, "<C-l>", "clear_screen");
+	bind_notation(into, "<C-l>", "clear_screen");
 
 	// #140's vi row, and it is deliberately the SHORT one: the two partial
 	// accepts zsh-autosuggestions binds, and no whole-line accept at all.
@@ -857,8 +875,8 @@ void keymap_registry::install_defaults() {
 	//
 	// `b` is untouched: a suggestion is forward of the cursor, so backward has
 	// nothing to accept.
-	bind_notation(*command_map, "w", "accept_suggestion_or_word_start_next");
-	bind_notation(*command_map, "e", "accept_suggestion_or_word_end_next");
+	bind_notation(into, "w", "accept_suggestion_or_word_start_next");
+	bind_notation(into, "e", "accept_suggestion_or_word_end_next");
 
 	// #253, the same AFTER-the-motions rebinding: in command mode `k`/`j` and
 	// the arrows are zsh's `up-line-or-history` (`bindkey -M vicmd k` in zsh
@@ -867,215 +885,246 @@ void keymap_registry::install_defaults() {
 	// binds them back below, as zsh's `visual` keymap does (`k` is `up-line`).
 	// `<C-r>` above stays `redo`: Ctrl-R as history search is #251's, and in
 	// zsh's `vicmd` it is `redo` too.
-	bind_notation(*command_map, "k", "vi_up_line_or_history");
-	bind_notation(*command_map, "j", "vi_down_line_or_history");
-	bind_notation(*command_map, "<Up>", "vi_up_line_or_history");
-	bind_notation(*command_map, "<Down>", "vi_down_line_or_history");
+	bind_notation(into, "k", "vi_up_line_or_history");
+	bind_notation(into, "j", "vi_down_line_or_history");
+	bind_notation(into, "<Up>", "vi_up_line_or_history");
+	bind_notation(into, "<Down>", "vi_down_line_or_history");
+}
 
-	// --- vi_operator_pending: zle's `viopp` ---------------------------------
-	//
-	// OPAQUE, and that is the decision worth naming. Non-opaque would have let
-	// the motions fall through to vi_command for free - and would have let `p`
-	// and `i` fall through with them, so `dp` would paste and `di` would enter
-	// insert mode with a delete still pending. A map that is the whole vocabulary
-	// of what may follow an operator is what vi means by operator-pending, and it
-	// costs one call to the shared motion table.
-	keymap* pending_map = create("vi_operator_pending");
-	pending_map->indicator = "PENDING";
-	pending_map->opaque = true;
+// --- vi_operator_pending: zle's `viopp` ---------------------------------
+//
+// OPAQUE, and that is the decision worth naming. Non-opaque would have let
+// the motions fall through to vi_command for free - and would have let `p`
+// and `i` fall through with them, so `dp` would paste and `di` would enter
+// insert mode with a delete still pending. A map that is the whole vocabulary
+// of what may follow an operator is what vi means by operator-pending, and it
+// costs one call to the shared motion table.
+void fill_vi_operator_pending(keymap& into) {
+	into.indicator = "PENDING";
+	into.opaque = true;
 	// What is no motion ends the operator, as in zle, and the keys behind it are
 	// commands again.
-	pending_map->default_action = "vi_operator_abort";
-	pending_map->default_ends_sequences = true;
-	bind_vi_motions(*pending_map);
-	bind_vi_objects(*pending_map);
-	bind_notation(*pending_map, "0", "vi_digit_or_line_start");
-	bind_notation(*pending_map, "1", "vi_digit_argument");
-	bind_notation(*pending_map, "2", "vi_digit_argument");
-	bind_notation(*pending_map, "3", "vi_digit_argument");
-	bind_notation(*pending_map, "4", "vi_digit_argument");
-	bind_notation(*pending_map, "5", "vi_digit_argument");
-	bind_notation(*pending_map, "6", "vi_digit_argument");
-	bind_notation(*pending_map, "7", "vi_digit_argument");
-	bind_notation(*pending_map, "8", "vi_digit_argument");
-	bind_notation(*pending_map, "9", "vi_digit_argument");
+	into.default_action = "vi_operator_abort";
+	into.default_ends_sequences = true;
+	bind_vi_motions(into);
+	bind_vi_objects(into);
+	bind_notation(into, "0", "vi_digit_or_line_start");
+	bind_notation(into, "1", "vi_digit_argument");
+	bind_notation(into, "2", "vi_digit_argument");
+	bind_notation(into, "3", "vi_digit_argument");
+	bind_notation(into, "4", "vi_digit_argument");
+	bind_notation(into, "5", "vi_digit_argument");
+	bind_notation(into, "6", "vi_digit_argument");
+	bind_notation(into, "7", "vi_digit_argument");
+	bind_notation(into, "8", "vi_digit_argument");
+	bind_notation(into, "9", "vi_digit_argument");
 	// The doubled forms. All three name one action, which refuses a mismatched
 	// pair - `dc` is not `dd`, and vi says so.
-	bind_notation(*pending_map, "d", "vi_line_object");
-	bind_notation(*pending_map, "c", "vi_line_object");
-	bind_notation(*pending_map, "y", "vi_line_object");
-	bind_notation(*pending_map, "<Esc>", "vi_operator_abort");
+	bind_notation(into, "d", "vi_line_object");
+	bind_notation(into, "c", "vi_line_object");
+	bind_notation(into, "y", "vi_line_object");
+	bind_notation(into, "<Esc>", "vi_operator_abort");
+}
 
-	// --- vi_visual ----------------------------------------------------------
-	//
-	// NOT opaque: the motions below it in vi_command move the head, and a
-	// selection whose head is the cursor follows for free (#96). What is bound
-	// here is only what visual mode means DIFFERENTLY - the verbs, which act on
-	// the region instead of starting an operator, and `o`, which flips it.
-	keymap* visual_map = create("vi_visual");
-	visual_map->indicator = "VISUAL";
-	visual_map->default_action = "vi_operator_abort";  // nothing, with no operator
-	visual_map->default_ends_sequences = true;
-	bind_vi_objects(*visual_map);
-	bind_notation(*visual_map, "d", "vi_visual_delete");
-	bind_notation(*visual_map, "x", "vi_visual_delete");
-	bind_notation(*visual_map, "c", "vi_visual_change");
-	bind_notation(*visual_map, "s", "vi_visual_change");
-	bind_notation(*visual_map, "y", "vi_visual_yank");
-	bind_notation(*visual_map, "o", "vi_visual_swap_ends");
-	bind_notation(*visual_map, "v", "vi_visual_exit");
-	bind_notation(*visual_map, "<Esc>", "vi_visual_exit");
+// --- vi_visual ----------------------------------------------------------
+//
+// NOT opaque: the motions below it in vi_command move the head, and a
+// selection whose head is the cursor follows for free (#96). What is bound
+// here is only what visual mode means DIFFERENTLY - the verbs, which act on
+// the region instead of starting an operator, and `o`, which flips it.
+void fill_vi_visual(keymap& into) {
+	into.indicator = "VISUAL";
+	into.default_action = "vi_operator_abort";  // nothing, with no operator
+	into.default_ends_sequences = true;
+	bind_vi_objects(into);
+	bind_notation(into, "d", "vi_visual_delete");
+	bind_notation(into, "x", "vi_visual_delete");
+	bind_notation(into, "c", "vi_visual_change");
+	bind_notation(into, "s", "vi_visual_change");
+	bind_notation(into, "y", "vi_visual_yank");
+	bind_notation(into, "o", "vi_visual_swap_ends");
+	bind_notation(into, "v", "vi_visual_exit");
+	bind_notation(into, "<Esc>", "vi_visual_exit");
 	// #253: command mode's `k`/`j` recall history now, and a selection is not a
 	// thing to recall over - zsh's `visual` keymap binds all four to
 	// `up-line`/`down-line`.
-	bind_notation(*visual_map, "k", "vi_line_up");
-	bind_notation(*visual_map, "j", "vi_line_down");
-	bind_notation(*visual_map, "<Up>", "vi_line_up");
-	bind_notation(*visual_map, "<Down>", "vi_line_down");
+	bind_notation(into, "k", "vi_line_up");
+	bind_notation(into, "j", "vi_line_down");
+	bind_notation(into, "<Up>", "vi_line_up");
+	bind_notation(into, "<Down>", "vi_line_down");
+}
 
-	// --- The two one-shot maps ----------------------------------------------
-	//
-	// `f`, `F`, `t`, `T` and `r` all need the NEXT key as an argument rather than
-	// as a binding, and #117 already built the shape for it: an opaque keymap
-	// whose default action catches whatever arrives. No second input mode, no
-	// "read a character" call anywhere - the same machinery the completion pager
-	// uses to route unbound printables into the buffer (#230).
-	keymap* find_map = create("vi_find_char");
-	find_map->opaque = true;
-	find_map->default_action = "vi_find_char_target";
+// --- The two one-shot maps ----------------------------------------------
+//
+// `f`, `F`, `t`, `T` and `r` all need the NEXT key as an argument rather than
+// as a binding, and #117 already built the shape for it: an opaque keymap
+// whose default action catches whatever arrives. No second input mode, no
+// "read a character" call anywhere - the same machinery the completion pager
+// uses to route unbound printables into the buffer (#230).
+void fill_vi_find_char(keymap& into) {
+	into.opaque = true;
+	into.default_action = "vi_find_char_target";
+}
 
-	keymap* replace_map = create("vi_replace_char");
-	replace_map->opaque = true;
-	replace_map->default_action = "vi_replace_char_with";
+void fill_vi_replace_char(keymap& into) {
+	into.opaque = true;
+	into.default_action = "vi_replace_char_with";
+}
 
-	// --- pager: the map #117 was shaped for (#138; #230 retired F-29) --------
-	//
-	// OPAQUE WITH A DEFAULT ACTION, which is the whole of the pager's dispatch -
-	// #117 decision 4 promised "the pager needs zero special dispatch" and this
-	// still cashes it. What the default DOES reversed in #230: F-29 routed a
-	// printable to an invisible side-channel filter, so the menu narrowed while
-	// the input line and the buffer silently read something else until an
-	// accept. Now `pager_self_insert` puts the character IN THE BUFFER through
-	// the ordinary `self_insert` and re-runs completion, so the menu narrows
-	// because the token grew - what you type is in your buffer, which both
-	// reference shells agree on (fish inserts and re-runs; zsh's `menu-select`
-	// ends menu selection on a self-insert). Opaque STAYS: the floor would type
-	// the character but nothing would re-run the completer, and every other
-	// unbound key must still stop here rather than fall through to the maps
-	// below - only unbound printables and Backspace changed hands.
-	// editor.cpp has no branch for any of it.
-	//
-	// NO INDICATOR, deliberately. F-40's indicator reads the topmost keymap that
-	// declares one, and a pager is a thing you can SEE - it is on the screen
-	// under the line. Declaring one would blank VISUAL while a pager was open
-	// over visual mode, which is the case keymap.h's note about this map names.
-	keymap* pager_map = create(pager);
-	pager_map->opaque = true;
-	pager_map->default_action = "pager_self_insert";
+// --- pager: the map #117 was shaped for (#138; #230 retired F-29) --------
+//
+// OPAQUE WITH A DEFAULT ACTION, which is the whole of the pager's dispatch -
+// #117 decision 4 promised "the pager needs zero special dispatch" and this
+// still cashes it. What the default DOES reversed in #230: F-29 routed a
+// printable to an invisible side-channel filter, so the menu narrowed while
+// the input line and the buffer silently read something else until an
+// accept. Now `pager_self_insert` puts the character IN THE BUFFER through
+// the ordinary `self_insert` and re-runs completion, so the menu narrows
+// because the token grew - what you type is in your buffer, which both
+// reference shells agree on (fish inserts and re-runs; zsh's `menu-select`
+// ends menu selection on a self-insert). Opaque STAYS: the floor would type
+// the character but nothing would re-run the completer, and every other
+// unbound key must still stop here rather than fall through to the maps
+// below - only unbound printables and Backspace changed hands.
+// editor.cpp has no branch for any of it.
+//
+// NO INDICATOR, deliberately. F-40's indicator reads the topmost keymap that
+// declares one, and a pager is a thing you can SEE - it is on the screen
+// under the line. Declaring one would blank VISUAL while a pager was open
+// over visual mode, which is the case keymap.h's note about this map names.
+void fill_pager(keymap& into) {
+	into.opaque = true;
+	into.default_action = "pager_self_insert";
 	// Tab cycles, which is what Tab has meant in a menu since tcsh. `<S-Tab>`
 	// parses today and the decoder does not read CSI Z yet (keymap.h says so);
 	// binding it is the notation and the decoder growing into each other.
-	bind_notation(*pager_map, "<Tab>", "pager_next");
-	bind_notation(*pager_map, "<S-Tab>", "pager_previous");
+	bind_notation(into, "<Tab>", "pager_next");
+	bind_notation(into, "<S-Tab>", "pager_previous");
 	// Left and Right walk the row, Up and Down walk the column. The grid is
 	// row-major - candidates fill across then down - so a row step is the grid's
 	// width, which is a question about the terminal that `lesh_pager_move`'s
 	// axis argument asks the editor rather than guessing here.
-	bind_notation(*pager_map, "<Right>", "pager_next");
-	bind_notation(*pager_map, "<Left>", "pager_previous");
-	bind_notation(*pager_map, "<Down>", "pager_next_row");
-	bind_notation(*pager_map, "<Up>", "pager_previous_row");
+	bind_notation(into, "<Right>", "pager_next");
+	bind_notation(into, "<Left>", "pager_previous");
+	bind_notation(into, "<Down>", "pager_next_row");
+	bind_notation(into, "<Up>", "pager_previous_row");
 	// Enter accepts, and BOTH spellings of it, for the reason `ui/session.cpp`'s
 	// `bind_line_keys` gives: the key sends U+000D and a raw-mode terminal may
 	// hand back either. This is not F-35's question - there is no line to decide
 	// about, only a candidate to take - so binding it here answers nothing
 	// quietly.
-	bind_notation(*pager_map, "<C-m>", "pager_accept");
-	bind_notation(*pager_map, "<C-j>", "pager_accept");
-	bind_notation(*pager_map, "<Esc>", "pager_close");
-	bind_notation(*pager_map, "<C-g>", "pager_close");
+	bind_notation(into, "<C-m>", "pager_accept");
+	bind_notation(into, "<C-j>", "pager_accept");
+	bind_notation(into, "<Esc>", "pager_close");
+	bind_notation(into, "<C-g>", "pager_close");
 	// nvim-cmp's abort and confirm (#381): Ctrl-E closes the popup with the line
 	// as it was, Ctrl-Y takes the highlighted row whatever Enter would do.
-	bind_notation(*pager_map, "<C-e>", "pager_close");
-	bind_notation(*pager_map, "<C-y>", "pager_confirm");
+	bind_notation(into, "<C-e>", "pager_close");
+	bind_notation(into, "<C-y>", "pager_confirm");
 	// Three spellings of Backspace, the same three every other default table
 	// carries. An ordinary buffer backspace plus the re-run since #230 - the
 	// filter-drop it used to mean went with the filter.
-	bind_notation(*pager_map, "<BS>", "pager_backspace");
-	bind_notation(*pager_map, "<C-h>", "pager_backspace");
-	bind_notation(*pager_map, "<BSKey>", "pager_backspace");
+	bind_notation(into, "<BS>", "pager_backspace");
+	bind_notation(into, "<C-h>", "pager_backspace");
+	bind_notation(into, "<BSKey>", "pager_backspace");
+}
 
-	// --- pager_auto: the popup that opened by itself (#453) -------------------
-	//
-	// NOT OPAQUE, which is the whole difference. The user is typing a line and
-	// has asked for nothing, so Enter, Up, Right and every printable must mean
-	// what they mean with no popup on the screen. These four enter it or close
-	// it; entering swaps this layer for `pager` above.
-	keymap* auto_map = create(pager_auto);
-	bind_notation(*auto_map, "<Tab>", "pager_next");
-	bind_notation(*auto_map, "<S-Tab>", "pager_previous");
-	bind_notation(*auto_map, "<Down>", "pager_next_row");
-	bind_notation(*auto_map, "<Esc>", "popup_dismiss");
+// --- pager_auto: the popup that opened by itself (#453) -------------------
+//
+// NOT OPAQUE, which is the whole difference. The user is typing a line and
+// has asked for nothing, so Enter, Up, Right and every printable must mean
+// what they mean with no popup on the screen. These four enter it or close
+// it; entering swaps this layer for `pager` above.
+void fill_pager_auto(keymap& into) {
+	bind_notation(into, "<Tab>", "pager_next");
+	bind_notation(into, "<S-Tab>", "pager_previous");
+	bind_notation(into, "<Down>", "pager_next_row");
+	bind_notation(into, "<Esc>", "popup_dismiss");
+}
 
-	// --- picker: Ctrl-R's list (#251) -----------------------------------------
-	//
-	// THE PAGER'S SHAPE: opaque, with a default action that types. What it types
-	// INTO is the difference - the picker's own query line, never the buffer, so
-	// a key this map does not bind is swallowed here and the line the picker
-	// opened over is exactly as it was when Esc closes it.
-	//
-	// The owner's keys: Enter RUNS the selection (atuin's `enter_accept`), Tab
-	// and Right put it on the line to edit, Esc and Ctrl-G cancel, Ctrl-R again
-	// cycles the filter. Up/Down and Ctrl-P/Ctrl-N move the selection. The rest
-	// is the editing a one-line query wants, emacs-spelled.
-	keymap* picker_map = create(picker);
-	picker_map->opaque = true;
-	picker_map->default_action = "picker_self_insert";
-	bind_notation(*picker_map, "<C-m>", "picker_accept_line");
-	bind_notation(*picker_map, "<C-j>", "picker_accept_line");
-	bind_notation(*picker_map, "<Tab>", "picker_accept");
-	bind_notation(*picker_map, "<Right>", "picker_accept");
-	bind_notation(*picker_map, "<Esc>", "picker_cancel");
-	bind_notation(*picker_map, "<C-g>", "picker_cancel");
-	bind_notation(*picker_map, "<C-r>", "picker_cycle_filter");
-	bind_notation(*picker_map, "<Up>", "picker_previous");
-	bind_notation(*picker_map, "<C-p>", "picker_previous");
-	bind_notation(*picker_map, "<Down>", "picker_next");
-	bind_notation(*picker_map, "<C-n>", "picker_next");
-	bind_notation(*picker_map, "<PageUp>", "picker_previous_page");
-	bind_notation(*picker_map, "<PageDown>", "picker_next_page");
-	bind_notation(*picker_map, "<BS>", "picker_backward_delete_char");
-	bind_notation(*picker_map, "<C-h>", "picker_backward_delete_char");
-	bind_notation(*picker_map, "<BSKey>", "picker_backward_delete_char");
-	bind_notation(*picker_map, "<Del>", "picker_delete_char");
-	bind_notation(*picker_map, "<C-d>", "picker_delete_char");
-	bind_notation(*picker_map, "<C-w>", "picker_backward_kill_word");
-	bind_notation(*picker_map, "<C-u>", "picker_kill_to_start");
-	bind_notation(*picker_map, "<C-k>", "picker_kill_to_end");
-	bind_notation(*picker_map, "<Left>", "picker_backward_char");
-	bind_notation(*picker_map, "<C-b>", "picker_backward_char");
-	bind_notation(*picker_map, "<C-f>", "picker_forward_char");
-	bind_notation(*picker_map, "<Home>", "picker_beginning_of_line");
-	bind_notation(*picker_map, "<C-a>", "picker_beginning_of_line");
-	bind_notation(*picker_map, "<End>", "picker_end_of_line");
-	bind_notation(*picker_map, "<C-e>", "picker_end_of_line");
+// --- picker: Ctrl-R's list (#251) -----------------------------------------
+//
+// THE PAGER'S SHAPE: opaque, with a default action that types. What it types
+// INTO is the difference - the picker's own query line, never the buffer, so
+// a key this map does not bind is swallowed here and the line the picker
+// opened over is exactly as it was when Esc closes it.
+//
+// The owner's keys: Enter RUNS the selection (atuin's `enter_accept`), Tab
+// and Right put it on the line to edit, Esc and Ctrl-G cancel, Ctrl-R again
+// cycles the filter. Up/Down and Ctrl-P/Ctrl-N move the selection. The rest
+// is the editing a one-line query wants, emacs-spelled.
+void fill_picker(keymap& into) {
+	into.opaque = true;
+	into.default_action = "picker_self_insert";
+	bind_notation(into, "<C-m>", "picker_accept_line");
+	bind_notation(into, "<C-j>", "picker_accept_line");
+	bind_notation(into, "<Tab>", "picker_accept");
+	bind_notation(into, "<Right>", "picker_accept");
+	bind_notation(into, "<Esc>", "picker_cancel");
+	bind_notation(into, "<C-g>", "picker_cancel");
+	bind_notation(into, "<C-r>", "picker_cycle_filter");
+	bind_notation(into, "<Up>", "picker_previous");
+	bind_notation(into, "<C-p>", "picker_previous");
+	bind_notation(into, "<Down>", "picker_next");
+	bind_notation(into, "<C-n>", "picker_next");
+	bind_notation(into, "<PageUp>", "picker_previous_page");
+	bind_notation(into, "<PageDown>", "picker_next_page");
+	bind_notation(into, "<BS>", "picker_backward_delete_char");
+	bind_notation(into, "<C-h>", "picker_backward_delete_char");
+	bind_notation(into, "<BSKey>", "picker_backward_delete_char");
+	bind_notation(into, "<Del>", "picker_delete_char");
+	bind_notation(into, "<C-d>", "picker_delete_char");
+	bind_notation(into, "<C-w>", "picker_backward_kill_word");
+	bind_notation(into, "<C-u>", "picker_kill_to_start");
+	bind_notation(into, "<C-k>", "picker_kill_to_end");
+	bind_notation(into, "<Left>", "picker_backward_char");
+	bind_notation(into, "<C-b>", "picker_backward_char");
+	bind_notation(into, "<C-f>", "picker_forward_char");
+	bind_notation(into, "<Home>", "picker_beginning_of_line");
+	bind_notation(into, "<C-a>", "picker_beginning_of_line");
+	bind_notation(into, "<End>", "picker_end_of_line");
+	bind_notation(into, "<C-e>", "picker_end_of_line");
+}
 
-	// --- history: Ctrl-R's panel (ADR-0023 step 4, #381) ----------------------
-	//
-	// A COPY of `picker`, made here, so the history panel starts with every
-	// key Ctrl-R had and a binding added to it later does not reach `zi`,
-	// which keeps `picker`.
-	keymap* history_map = create(history, picker);
+// --- history: Ctrl-R's panel (ADR-0023 step 4, #381) ----------------------
+//
+// A COPY of `picker`, made here, so the history panel starts with every
+// key Ctrl-R had and a binding added to it later does not reach `zi`,
+// which keeps `picker`.
+void fill_history(keymap& into) {
+	fill_picker(into);
 	// ADR-0023 step 5: Ctrl-O shows the next view (Search, Inspect), and
 	// Alt-1..9 take the numbered row (B12) - only in this layer, so only
 	// while the panel is focused, and a set without numbers refuses them.
-	if (history_map != nullptr) {
-		bind_notation(*history_map, "<C-o>", "panel_view_next");
-		constexpr std::string_view digits[] = {"<M-1>", "<M-2>", "<M-3>", "<M-4>", "<M-5>",
-		                                       "<M-6>", "<M-7>", "<M-8>", "<M-9>"};
-		for (const std::string_view one : digits)
-			bind_notation(*history_map, one, "panel_pick");
-	}
+	bind_notation(into, "<C-o>", "panel_view_next");
+	constexpr std::string_view digits[] = {"<M-1>", "<M-2>", "<M-3>", "<M-4>", "<M-5>",
+	                                       "<M-6>", "<M-7>", "<M-8>", "<M-9>"};
+	for (const std::string_view one : digits)
+		bind_notation(into, one, "panel_pick");
+}
+
+} // namespace
+
+void keymap_registry::install_defaults() {
+	struct one {
+		std::string_view name;
+		void (*fill)(keymap& into);
+	};
+	static constexpr one defaults[] = {
+		{emacs, fill_emacs},
+		{vi_insert, fill_vi_insert},
+		{vi_command, fill_vi_command},
+		{vi_operator_pending, fill_vi_operator_pending},
+		{vi_visual, fill_vi_visual},
+		{vi_find_char, fill_vi_find_char},
+		{vi_replace_char, fill_vi_replace_char},
+		{pager, fill_pager},
+		{pager_auto, fill_pager_auto},
+		{picker, fill_picker},
+		{history, fill_history},
+	};
+	for (const one& map : defaults)
+		_maps.insert_or_assign(map.name, slot{{}, map.fill, true});
 }
 
 // ---------------------------------------------------------------------------

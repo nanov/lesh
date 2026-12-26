@@ -10,6 +10,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <string>
@@ -912,4 +913,62 @@ TEST(LeshperKeymapDispatch, TwoStatesShareNothingAndAContextIsSharedByCopy) {
 	const state copied = first;
 	EXPECT_TRUE(copied == first);
 	EXPECT_EQ(copied.context, first.context);
+}
+
+// --- the default keymaps are filled when they are first asked for (#354) ---------
+
+namespace {
+std::string_view action_on(const keymap* map, std::string_view notation) {
+	for (const keymap::entry& one : map->entries())
+		if (std::string_view{one.keys} == keys(notation))
+			return one.action;
+	return {};
+}
+
+int g_host_calls = 0;
+void host_keys_for_test(std::string_view name, keymap& into) {
+	++g_host_calls;
+	if (name == keymap_registry::vi_insert)
+		into.bind(keys("<C-m>"), "accept_line");
+	if (name == keymap_registry::picker)
+		into.bind(keys("<C-m>"), "accept_line");
+}
+} // namespace
+
+TEST(LeshperKeymapDefaults, TheHostsKeysJoinADefaultMapAtItsFirstUseAndNoOther) {
+	g_host_calls = 0;
+	keymap_registry maps;
+	maps.install_defaults();
+	ASSERT_NE(maps.find(keymap_registry::vi_insert), nullptr);   // filled before the host came
+	maps.set_host_keys(&host_keys_for_test);
+	EXPECT_EQ(g_host_calls, 1);
+	EXPECT_EQ(action_on(maps.find(keymap_registry::vi_insert), "<C-m>"), "accept_line");
+
+	// Listing the names fills nothing.
+	std::vector<std::string> names;
+	maps.names(names);
+	EXPECT_EQ(names.size(), 11u);
+	EXPECT_EQ(g_host_calls, 1);
+
+	// A first use fills once; a user's own map gets no host keys.
+	ASSERT_NE(maps.find(keymap_registry::emacs), nullptr);
+	ASSERT_NE(maps.find(keymap_registry::emacs), nullptr);
+	ASSERT_NE(maps.create("mine"), nullptr);
+	ASSERT_NE(maps.find("mine"), nullptr);
+	EXPECT_EQ(g_host_calls, 2);
+	EXPECT_TRUE(maps.find("mine")->empty());
+}
+
+TEST(LeshperKeymapDefaults, AMapMadeFromAnotherDoesNotSeeKeysBoundThereLater) {
+	keymap_registry maps;
+	maps.install_defaults();
+	// `history` has the picker's table as lesh ships it, not a user's changes.
+	maps.find(keymap_registry::picker)->bind(keys("<C-x>"), "undo");
+	EXPECT_EQ(action_on(maps.find(keymap_registry::history), "<C-x>"), "");
+	EXPECT_EQ(action_on(maps.find(keymap_registry::history), "<C-o>"), "panel_view_next");
+	// A copy of a map nobody used yet is a copy of its full table.
+	const keymap* const copy = maps.create("mine", keymap_registry::vi_command);
+	ASSERT_NE(copy, nullptr);
+	EXPECT_EQ(copy->entries().size(), maps.find(keymap_registry::vi_command)->entries().size());
+	EXPECT_FALSE(copy->empty());
 }
