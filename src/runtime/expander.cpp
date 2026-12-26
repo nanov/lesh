@@ -6236,9 +6236,12 @@ bool expander::expand_with_flags(const flag_spec& f, std::string_view rest, expa
 		words.push(std::string_view{});
 
 	// Read only where a word is joined or split by it.
-	const auto ifs_first = [this] {
+	const auto ifs_first = [&] {
 		const std::string_view ifs = _params.ifs();
-		return ifs.substr(0, ifs.empty() ? 0 : 1);
+		// bash's `x=${a[@]%b}` under an empty IFS is joined by a space.
+		if (ifs.empty())
+			return as_fields && _options.on(zsh_opt::opt::basharrays) ? std::string_view{" "} : ifs;
+		return ifs.substr(0, 1);
 	};
 
 	// 5: double-quoted joining - by `(j)`'s string when there is one.

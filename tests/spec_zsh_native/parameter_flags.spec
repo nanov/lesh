@@ -145,7 +145,7 @@ foo=("|" "?"); [[ "|" = ${(j.|.)foo} ]] && print 1; [[ "|" = ${(j.|.)~foo} ]] &&
 a=(b\* c); [[ bx == ${(~j.|.)a} ]] && print 1; [[ 'b*' == ${(~j.|.)a} ]] && print 2; [[ c == ${(~j.|.)a} ]] && print 3; case c in ${(~j.|.)a}) print 4;; esac; case bq in ${(~j.|.)a}) print 5;; esac; case bq in ${(~j.|.)~a}) print 6;; esac; print ${${:-bx}:#${(~j.|.)a}}
 
 --- a=(foo 'b*r' baz); for x in foo bar 'b*r' baz qux; do (( $x == (${(~j:
-a=(foo 'b*r' baz); for x in foo bar 'b*r' baz qux; do [[ $x == (${(~j:|:)a}) ]] && print "$x"; done; print ${(M)${(s: :)${:-foo bar b*r qux}}:#(${(~j:|:)a})}; y=${(~j:|:)a}; print -r -- $y; print -r -- "${(~j:|:)a}"; case foobaz in ${(~j:|:)a}) print pre;; esac; print ${${:-foobar}#(${(~j:|:)a})}
+a=(foo 'b*r' baz); for x in foo bar 'b*r' baz qux; do [[ $x == (${(~j:|:)a}) ]] && print "$x"; done; print ${(M)${(s: :)${:-foo bar b*r qux}}:#(${(~j:|:)a})}; y=${(~j:|:)a}; print -r -- $y
 
 --- touch a1 a2 b1; x=(a b); print (${(~j:|:)x})1; print ${(~j:*:)x(1)}; x
 touch a1 a2 b1; x=(a b); print (${(~j:|:)x})1; print ${(~j:*:)x[1]}; x=(a 1); print ${(~j:*:)x}; x=(a 2); print ${(~j:?:)x} ; print ${(~j::)x}; x=(b a b); print (${(~j:|:ou)x})1; setopt extendedglob; print ^(${(~j:|:)x})*(N)

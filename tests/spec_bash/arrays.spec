@@ -148,3 +148,9 @@ declare -a d; declare -p d; [[ -v d ]] || echo "unset ${d-none}"; unset 'd[3]'; 
 --- what goes between "$@" as one value, and unquoted fields with a visible $IFS (#469)
 p() { printf '<%s>' "$@"; echo; }; IFS=,; set -- a "" c; v="$@"; p "$v"; v=$@; p "$v"; v="$*"; p "$v"; v="${@:2}"; p "$v"; v="${@#a}"; p "$v"; b=(1 2); v="${b[@]}"; p "$v"; v="${b[@]:0}"; p "$v"
 p $@; p $*; p =$@=; for i in "${@:-x}"; do echo "[$i]"; done; v="${@-x}"; p "$v"; set --; for i in "${@:-x y}"; do echo "[$i]"; done; p "${*+set}"; set -- "${@+z}"; echo $#
+
+--- an operator on every element where one string is wanted (#347)
+a=(ab cb d); x=${a[@]#a}; echo "$x"; IFS=:; x=${a[@]#a}; echo "$x"; x=${a[*]%b}; echo "$x"
+
+--- the same in a test, a here-string and under an empty IFS
+a=(ab cb d); [[ ${a[@]%b} == 'a c d' ]] && echo same; cat <<< ${a[@]%b}; IFS=; x=${a[@]%b}; echo "$x"; x=${a[*]%b}; echo "$x"; declare y=${a[@]%b}; echo "$y"
