@@ -47,14 +47,33 @@ command -v ls; read -r line </etc/shells
 	"/usr/bin/true; /usr/bin/true && /bin/echo x | /bin/cat >/dev/null; y=$(/bin/echo z); /bin/ls / >/dev/null 2>&1; /usr/bin/true & wait",
 ]
 
-# A prompt: the calls most configurations make, then keys typed at it.
+# A prompt: the calls most configurations make, then keys typed at it. A function
+# that is left out sits among code no start needs, so its first call is a page
+# fault of its own.
 INIT_LUA = r"""
-lesh.keymap.set("emacs", "<A-x>", "undo")
+lesh.keymap.set("emacs", "alt+x", "undo")
 lesh.prompt.set("{path:cyan.bold} {git:magenta.bold} {char:blue.bold:» #} ")
 lesh.complete{ menu = "popup", auto = true }
 lesh.theme.set{ suggestion = "240", keyword = "4" }
 lesh.alias{ ll = "ls -l" }
 lesh.opt.autosuggest = true
+lesh.env.EDITOR = "vi"
+require("extra")
+"""
+EXTRA_LUA = r"""
+local S = lesh.styles
+local glow = S(S.hex(0xb8c4ff), S.bold)
+lesh.action{ name = "say_hi", desc = "says hi", run = function() lesh.cmd("true") end }
+lesh.keymap.set("emacs", "ctrl+g", lesh.actions.say_hi)
+lesh.builtin{ name = "hello", run = function() return 0 end }
+lesh.lazy{ module = "later", commands = { "later" }, keys = { "alt+l" } }
+lesh.reactor{
+	name = "mark", events = { "buffer_changed" }, priority = 10,
+	run = function(req)
+		if req:text() == "true" then req:span(1, 4, glow) end
+	end,
+}
+return {}
 """
 KEYS = b"true\recho hi\x7f\x7fx\rexit\r"
 
@@ -131,6 +150,8 @@ def reached(arguments, tmp, terminal=""):
 def reached_at_a_prompt(tmp):
 	(tmp / "lesh").mkdir(exist_ok=True)
 	(tmp / "lesh" / "init.lua").write_text(INIT_LUA)
+	(tmp / "lesh" / "lua").mkdir(exist_ok=True)
+	(tmp / "lesh" / "lua" / "extra.lua").write_text(EXTRA_LUA)
 	ours, theirs = os.openpty()
 	os.write(ours, KEYS)
 	drain = subprocess.Popen(["/bin/cat"], stdin=ours, stdout=subprocess.DEVNULL)

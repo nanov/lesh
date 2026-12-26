@@ -124,6 +124,32 @@ the Lua collector stopped while init.lua runs.
 | a key typed in the first 1.4 ms waits for one `$PATH` directory | up to 0.4 ms | nobody types that fast, and a key typed before the prompt waits for the history only |
 | binding libSystem | 0 | 6 imports are left |
 
+### Looked at again on 26 December
+
+Main aad0a4bf, 400 runs each, load 4 to 6, in a linked worktree. The owner's init.lua now has its two real modules.
+
+| prompt | instructions | system calls | page faults | p10 | p50 | CPU time |
+|---|---|---|---|---|---|---|
+| no config, main | 16.18 M | 259 | 395 | 2.74 | 2.97 | 1.66 |
+| no config, with the changes below | 15.13 M | 259 | 387 | 2.62 | 2.89 | 1.54 |
+| the owner's init.lua, main | 21.74 M | 312 | 494 | 3.40 | 3.68 | 2.31 |
+| the owner's init.lua, with the changes below | 20.75 M | 312 | 480 | 3.28 | 3.55 | 2.18 |
+
+What changed: lesh's own actions are constant tables, and a default keymap is filled when it is first asked for.
+Together they save 1.0 M instructions and about 0.1 ms. The order file now covers `require`, `lesh.action`,
+`lesh.builtin`, `lesh.lazy` and `lesh.reactor`: 7 to 10 page faults fewer with a config, no difference in time.
+`-c true` did not move. Main had not grown since 49d2145b by more than 0.1 M instructions and 5 to 8 page faults.
+
+The rest of the list above, measured with throwaway builds and not built:
+
+| what | the most it could save | why not |
+|---|---|---|
+| `prelude.lua` in parts | with the owner's init.lua 0.04 ms, 0.6 M, 14 page faults; a config of one alias pays 0.18 ms for the whole file | the owner's config uses most of it, and the sections share their local helpers |
+| one cache file for init.lua and its modules | 0.07 ms, 12 system calls (the two modules pasted into init.lua) | a design question |
+| a private heap for Lua, never freed | 0.05 ms, 0.6 M | it keeps what a config throws away |
+| git's HEAD in a linked worktree | 0.06 to 0.08 ms over a plain repository | it is opening and reading the files git keeps there |
+| the built-in panels | under 0.01 ms | |
+
 ## 6. Lua heap, measured 2026-12-19
 
 mimalloc has been removed since (ADR-0019). This is the measurement the decision rests on.
