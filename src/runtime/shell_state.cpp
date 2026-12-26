@@ -444,8 +444,9 @@ shell_state::shell_state() {
 	// zsh's PROMPT, PROMPT2 and PROMPT4 are PS1, PS2 and PS4 by other names
 	// (prompt_partner), which the sh, ksh and bash presets take away again. An
 	// inherited PROMPT names the prompt, as it does in zsh.
-	for (const std::string_view posix : {std::string_view{"PS1"}, std::string_view{"PS2"},
-	                                     std::string_view{"PS4"}}) {
+	// Named, so that the order file can lay it with a start's other tables (#418).
+	static constexpr std::string_view kPosixPrompts[] = {"PS1", "PS2", "PS4"};
+	for (const std::string_view posix : kPosixPrompts) {
 		std::string_view zsh;
 		(void)write_hooks::prompt_partner(posix, zsh);
 		if (const variable* inherited = _vars.find(zsh); inherited != nullptr) {

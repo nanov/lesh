@@ -180,7 +180,10 @@ static const struct {
 };
 
 static void* fill(const char* name, void** slot) {
-	void* found = dlsym(RTLD_NEXT, name);
+	/* Through the pointer table and not a stub: the one stub would be alone on a
+	 * page that a start reads for nothing else (#418). */
+	void* (*volatile find)(void*, const char*) = dlsym;
+	void* found = find(RTLD_NEXT, name);
 	if (found == NULL) {
 		/* dyld's own answer to a missing symbol, given later. */
 		static int failed;

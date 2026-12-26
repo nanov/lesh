@@ -1,7 +1,8 @@
 #pragma once
 
-// THE COMMANDS THAT ARE SHELL FUNCTIONS (#418): `take` and `extract`, as
-// oh-my-zsh has them, written for lesh in src/runtime/functions. Their rows in
+// THE COMMANDS THAT ARE SHELL FUNCTIONS (#418): `take`, `extract`,
+// `clipcopy`, `clippaste`, `copyfile` and `copypath`, as oh-my-zsh has them,
+// written for lesh in src/runtime/functions. Their rows in
 // the extension table say `own_function`, so the first call reads the function
 // in, and before it there is only the row. A function or an alias of the
 // config's comes first, as before any builtin, and so does a program in PATH:
@@ -24,6 +25,10 @@ namespace lesh::leshnici {
 [[nodiscard]] runtime::builtin_result only_a_function(runtime::shell_state& state,
                                                       const runtime::builtin_context& ctx,
                                                       char** argv);
+void usage_clipcopy(const args::sink& out);
+void usage_clippaste(const args::sink& out);
+void usage_copyfile(const args::sink& out);
+void usage_copypath(const args::sink& out);
 void usage_extract(const args::sink& out);
 void usage_take(const args::sink& out);
 

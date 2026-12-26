@@ -27,14 +27,22 @@ namespace {
 // the human-readable index.
 //
 // ORDER IS ALPHABETICAL AND MEANS NOTHING ELSE. Lookup is a linear scan over
-// nine rows, which is cheaper than any structure that would make the order
+// thirteen rows, which is cheaper than any structure that would make the order
 // matter; when this list is long enough for that to be false it wants a sorted
 // table and a binary search, not a rearrangement.
-constexpr std::array<runtime::extension_builtin, 9> kExtensionBuiltins = {{
+constexpr std::array<runtime::extension_builtin, 13> kExtensionBuiltins = {{
 	// The coreutils and grep are READERS (#433): they change nothing in the shell,
 	// so one may stream as a pipeline's first stage without a fork.
 	{.name = "cat", .fn = &coreutils::builtin_cat, .usage = &coreutils::usage_cat, .reader = true,
 	 .waits = &coreutils::cat_waits},
+	{.name = "clipcopy", .fn = &only_a_function, .usage = &usage_clipcopy, .own_function = true,
+	 .declines = &program_comes_first},
+	{.name = "clippaste", .fn = &only_a_function, .usage = &usage_clippaste, .own_function = true,
+	 .declines = &program_comes_first},
+	{.name = "copyfile", .fn = &only_a_function, .usage = &usage_copyfile, .own_function = true,
+	 .declines = &program_comes_first},
+	{.name = "copypath", .fn = &only_a_function, .usage = &usage_copypath, .own_function = true,
+	 .declines = &program_comes_first},
 	{.name = "extract", .fn = &only_a_function, .usage = &usage_extract, .own_function = true,
 	 .declines = &program_comes_first},
 	// 2: both greps' status for trouble. The one row that may be left to the

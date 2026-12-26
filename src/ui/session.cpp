@@ -844,7 +844,6 @@ private:
 		tl::small_string text;
 		std::size_t end = 0;        // the cursor it left
 		std::size_t entries = 0;    // how far back it went
-		std::uint64_t generation = 0;
 	};
 	last_word _last_word;
 	int _given_up = 0;  // the status of a trap that gave the line up
@@ -1914,6 +1913,8 @@ bool session::leave_jobs() {
 }
 
 std::int32_t session::execute(std::string_view line) {
+	// The next line's first Alt-. puts a word in and takes none away.
+	_last_word.text.clear();
 	// A CANCEL ARRIVES AS AN EMPTY LINE (see event_loop::finish_cancelled_line):
 	// nothing to run, at a command boundary. `$?` = 130 and the INT trap are what
 	// it is for.
@@ -2346,13 +2347,12 @@ std::int32_t session::insert_last_word(lesh_editor* editor, const lesh_invocatio
 	if (lesh_cursor_get(editor, &cursor) != LESH_OK)
 		return LESH_ERR_INVAL;
 
-	// THE NEXT PRESS IS KNOWN BY THE LINE: the word is still there, before the
-	// cursor, and nothing but the write that put it there has changed the buffer.
-	const std::uint64_t now = me._loop.editor().gen.value();
+	// THE NEXT PRESS IS KNOWN BY THE LINE, as in zsh: the word is still there,
+	// before the cursor and in its place, whatever was typed and deleted since.
 	std::size_t from = cursor;
 	std::size_t entries = 0;
 	const std::size_t size = last.text.size();
-	if (size != 0 && last.end == cursor && now - last.generation <= 1) {
+	if (size != 0 && last.end == cursor) {
 		me._accept_scratch.resize(size);
 		std::size_t copied = 0;
 		if (lesh_buffer_read(editor, cursor - size, cursor, me._accept_scratch.data(), size,
@@ -2377,7 +2377,6 @@ std::int32_t session::insert_last_word(lesh_editor* editor, const lesh_invocatio
 	}
 	last.end = from + last.text.size();
 	last.entries = entries + 1;
-	last.generation = now;
 	const std::int32_t status =
 		lesh_buffer_replace(editor, from, cursor, last.text.data(), last.text.size());
 	return status == LESH_OK ? lesh_cursor_set(editor, last.end) : status;

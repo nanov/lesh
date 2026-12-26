@@ -1035,6 +1035,8 @@ constexpr std::string_view kMigrated[] = {
 	// The three operators FlatBuffers names, over tl::alloc (#350 stage 6d).
 	"src/flatbuffers_operators.cpp",
 	"src/lazy_libsystem.c",
+	// tools/order_file.py's list of the strings a start reads (#418).
+	"src/start_strings.cpp",
 };
 
 // Files under a migrated directory that are not the shell's own code.

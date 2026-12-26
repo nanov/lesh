@@ -80,8 +80,12 @@ TEST(UiWordActions, ThePreviousShellWordIsTheOneBeforeTheCursor) {
 	EXPECT_EQ(before("ab |^"), "ab");
 	EXPECT_EQ(before("^"), "<none>");
 	EXPECT_EQ(before("  ^"), "<none>");
-	// zsh says `ab` here, and `b c` with the quote lost.
+	// zsh says `ab` here, but `fo` for `ab>fo` and `cd` for `ab|cd`: it counts one
+	// character too few, and loses a word of one letter. And it says `b c` for the
+	// last one, with the quote lost.
 	EXPECT_EQ(before("ab>f^"), "f");
+	EXPECT_EQ(before("ab>fo^"), "fo");
+	EXPECT_EQ(before("ab|c^"), "c");
 	EXPECT_EQ(before("a \"b c^"), "\"b c");
 }
 

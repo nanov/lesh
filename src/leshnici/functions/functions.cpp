@@ -35,6 +35,28 @@ runtime::builtin_result only_a_function(runtime::shell_state&, const runtime::bu
 	return {1, runtime::control_flow::normal, 1, runtime::failure_kind::operational};
 }
 
+void usage_clipcopy(const args::sink& out) {
+	out("usage: clipcopy [file ...]\n"
+	    "Puts the files, or what comes in, on the system clipboard. Over ssh the terminal\n"
+	    "is asked to do it, for 75000 bytes at most.\n");
+}
+
+void usage_clippaste(const args::sink& out) {
+	out("usage: clippaste [-h]\n"
+	    "Writes what is on the system clipboard.\n");
+}
+
+void usage_copyfile(const args::sink& out) {
+	out("usage: copyfile [-h] file\n"
+	    "Puts what the file holds on the clipboard, as clipcopy does.\n");
+}
+
+void usage_copypath(const args::sink& out) {
+	out("usage: copypath [path]\n"
+	    "Puts the whole path, or the current directory's, on the clipboard, as clipcopy\n"
+	    "does.\n");
+}
+
 void usage_extract(const args::sink& out) {
 	out("usage: extract [-r] [-t directory] archive ...\n"
 	    "  -r, --remove              remove an archive once it is unpacked\n"
