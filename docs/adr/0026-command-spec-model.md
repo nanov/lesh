@@ -664,6 +664,7 @@ is asked, not `ps`: `sysctl` on macOS, `/proc` on Linux. Offered are the user's 
 for root, first those that were started from a terminal, and the newest before the others.
 The description is the command line. `kill node` offers the numbers of the processes with
 a word that begins like that, as zsh does. `sudo kill` still lists the user's own only.
+`pkill -` and `killall -` offer the signals beside the options.
 
 **Homebrew's packages** (`src/ui/brew_names.cpp`): `uninstall`, `upgrade`, `reinstall`,
 `info`, `services start` and their like offer the installed formulae and casks with their

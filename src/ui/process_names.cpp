@@ -1,5 +1,6 @@
 #include "ui/process_names.h"
 
+#include "runtime/signals.h"
 #include "substrate/lazy_symbol.h"
 #include "substrate/numeric.h"
 #include "ui/foreign_files.h"
@@ -54,7 +55,9 @@ int ask_kernel(int* mib, unsigned int length, void* into, std::size_t* size) {
 } // namespace
 
 bool process_names::complete(const provider_request& request, provider_sink& sink) const {
-	if (is_option(request.prefix))
+	if (request.command() != "kill" && signals(request, sink))
+		return true;
+	if (request.prefix.starts_with('-'))
 		return false;
 	return request.command() == "kill" ? numbers(request, sink) : names(request, sink);
 }
@@ -87,6 +90,28 @@ bool process_names::numbers(const provider_request& request, provider_sink& sink
 			sink.add_replacement(number, leshper::pager_kind::word, about);
 	}
 	return true;
+}
+
+// `pkill -TERM`, once and in front of the names; beside the options that whoever
+// answers next knows. Linux has the longer spelling too.
+bool process_names::signals(const provider_request& request, provider_sink& sink) const {
+#ifdef __APPLE__
+	constexpr std::string_view kValue = "  ";
+#else
+	const std::string_view kValue = request.command() == "killall" ? " -s --signal " : " --signal ";
+#endif
+	if (listed(kValue, request.previous())) {
+		offer_sources(spec::signal, request, sink);
+		return true;
+	}
+	if (!request.prefix.starts_with('-') || request.prefix.starts_with("--") || request.command() == "pgrep")
+		return false;
+	for (std::size_t i = 1; i < request.current; ++i)
+		if (!is_option(request.words[i]) || request.words[i] == "--" || runtime::signal_state::signal_number(request.words[i].substr(1)) > 0)
+			return false;
+	offer_signal_options(sink);
+	sink.answers_in_part();
+	return false;
 }
 
 bool process_names::names(const provider_request& request, provider_sink& sink) const {

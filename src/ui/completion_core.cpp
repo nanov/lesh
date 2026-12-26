@@ -160,6 +160,13 @@ constexpr signal_row kSignals[] = {
 #endif
 };
 
+template <typename Each>
+void each_signal_option(Each&& each) {
+	tl::small_string spelled;
+	for (const signal_row& one : kSignals)
+		each(std::string_view{spelled.assign("-").append(one.name)}, one.description);
+}
+
 // A SPEC (#407): `-s`/`-n` take a signal, every `-NAME` is one, the operands
 // are jobs.
 tl::unique<spec::command_spec> build_kill() {
@@ -168,13 +175,9 @@ tl::unique<spec::command_spec> build_kill() {
 	b.option(spec::builder::root, {"-s"}, "send the signal named next", signal);
 	b.option(spec::builder::root, {"-n"}, "send the signal numbered next", signal);
 	b.option(spec::builder::root, {"-l"}, "list the signal names");
-	char spelled[16] = {'-'};
-	for (const signal_row& one : kSignals) {
-		const std::size_t n = one.name.size() < sizeof spelled - 1 ? one.name.size() : sizeof spelled - 1;
-		for (std::size_t i = 0; i < n; ++i)
-			spelled[i + 1] = one.name[i];
-		b.option(spec::builder::root, {std::string_view{spelled, n + 1}}, one.description);
-	}
+	each_signal_option([&](std::string_view spelled, std::string_view description) {
+		b.option(spec::builder::root, {spelled}, description);
+	});
 	b.rest(spec::builder::root, b.value(spec::job, "JOB"));
 	return b.finish();
 }
@@ -504,6 +507,12 @@ void offer_sources(spec::sources from, const provider_request& request, provider
 		spec::branch | spec::remote_branch | spec::remote | spec::tag | spec::stash;
 	if ((from & kRepository) != 0 && request.refs != nullptr)
 		request.refs->offer(from, request, sink);
+}
+
+void offer_signal_options(provider_sink& sink) {
+	each_signal_option([&](std::string_view spelled, std::string_view description) {
+		sink.add(spelled, pager_kind::word, description, pager_origin::option);
+	});
 }
 
 std::size_t wrapped_command(std::span<const std::string_view> words) noexcept {

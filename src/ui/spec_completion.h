@@ -28,6 +28,8 @@ bool complete_from_spec(const spec::command_spec& spec, const provider_request& 
 // Every candidate the named `sources` list for `request` (completion_core.cpp:
 // signals, jobs, hosts, branches and the rest are the core's).
 void offer_sources(spec::sources from, const provider_request& request, provider_sink& sink);
+// The signals as options, `-TERM`, each with what it is.
+void offer_signal_options(provider_sink& sink);
 
 // A hand-written spec as a core provider: built by `build` on its command's
 // first Tab, read on every one after.

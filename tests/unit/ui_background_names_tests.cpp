@@ -135,6 +135,20 @@ TEST_F(UiBackground, TheNameWholeAndOnce) {
 		EXPECT_TRUE(names(line).empty()) << line;
 }
 
+TEST_F(UiBackground, PkillAndKillallTakeASignal) {
+	for (const char* line : {"pkill -TER", "killall -TER", "pkill -f -TER"})
+		EXPECT_EQ(told(line), (strings{"-TERM: terminate"})) << line;
+	EXPECT_TRUE(has(names("killall -"), "-HUP"));
+	// One is enough, and pgrep sends none.
+	for (const char* line : {"pkill -9 -TER", "pkill -KILL -TER", "killall -SIGHUP -TER", "pgrep -TER", "pkill x -TER",
+	                         "pkill -- -TER"})
+		EXPECT_TRUE(names(line).empty()) << line;
+#ifndef __APPLE__
+	EXPECT_EQ(names("killall -s TER"), (strings{"TERM"}));
+	EXPECT_EQ(names("pkill --signal TER"), (strings{"TERM"}));
+#endif
+}
+
 TEST_F(UiBackground, NoEnvironmentIsShown) {
 	const std::string program = scratch.file("leshzz-env");
 	::setenv("LESHZZ_SECRET", "leshzz-hidden", 1);

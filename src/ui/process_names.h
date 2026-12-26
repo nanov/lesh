@@ -55,6 +55,7 @@ private:
 		return std::string_view{_text}.substr(one.at, one.length);
 	}
 	[[nodiscard]] bool numbers(const provider_request& request, provider_sink& sink) const;
+	[[nodiscard]] bool signals(const provider_request& request, provider_sink& sink) const;
 	[[nodiscard]] bool names(const provider_request& request, provider_sink& sink) const;
 
 	tl::small_string _text;
