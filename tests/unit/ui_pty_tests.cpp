@@ -5473,10 +5473,17 @@ TEST(UiPtyCompletion, ThePopupOpensMovesFiltersAndKeepsEntersRuleInBothModes) {
 				<< mode_name(execution) << ": no prompt; saw: " << shell.seen();
 		};
 
-		// Enter before any move: the line runs as typed.
+		// Tab is in the first row: Enter takes it, the second one runs it.
 		open_popup();
 		shell.type("\r");
-		ran("al: No such file");
+		shell.type("\r");
+		ran("content-of-album");
+
+		// After another letter Enter runs the line as typed.
+		open_popup();
+		shell.type("p");
+		shell.type("\r");
+		ran("alp: No such file");
 
 		// `album.txt` opens highlighted; Down moves to `alpha.txt`, Enter
 		// takes it and the second Enter runs it.
@@ -11728,9 +11735,9 @@ constexpr std::string_view kReadEntry = "\x1b[?2004h";
 	return shell.wait_for_uncoloured("album.txt") && shell.wait_for_uncoloured("alpha.txt");
 }
 
-// Enter over the untouched popup runs `cat al` (`enter = "moved"`).
+// Ctrl-U closes the popup, and `cat al` runs.
 [[nodiscard]] bool run_past_the_popup(shell_on_a_pty& shell, std::size_t entries) {
-	shell.type("\r");
+	shell.type("\x15" "cat al\r");
 	return shell.wait_for("No such file") && shell.wait_for(kReadEntry, entries);
 }
 
@@ -12114,9 +12121,11 @@ TEST(UiPtyAutoPopup, OneTabFillsInAndOpensThePopup) {
 		t.shell.type("cat le\t");
 		ASSERT_TRUE(t.line("cat lesh")) << init << t.dump();
 		ASSERT_TRUE(t.until(names_up)) << init << t.dump();
-		t.run("");   // Enter runs the line as it is
-		EXPECT_TRUE(t.shell.wait_for("lesh: No such file")) << init << t.dump();
+		t.shell.type("\r");   // it is in the first row
+		ASSERT_TRUE(t.line("cat leshnici.txt")) << init << t.dump();
 		EXPECT_FALSE(names_up(t.screen())) << init << t.dump();
+		t.run("");
+		EXPECT_TRUE(t.shell.wait_for("in-leshnici")) << init << t.dump();
 		// Closed for the word by Escape, and Tab all the same. Another command, so
 		// that no suggestion draws the letters Backspace takes.
 		t.run("clear");
@@ -12131,11 +12140,11 @@ TEST(UiPtyAutoPopup, OneTabFillsInAndOpensThePopup) {
 		t.shell.type("\t");
 		ASSERT_TRUE(t.until(names_up)) << init << t.dump();
 		ASSERT_TRUE(t.line("wc lesh")) << init << t.dump();
-		t.shell.type("\t\r");
+		t.shell.type("\r");
 		EXPECT_TRUE(t.line("wc leshnici.txt")) << init << t.dump();
 		t.shell.type("\x05\x15");
 		// All in one write: the same, however the machine slices it.
-		t.shell.type("wc le\t\t\t\r");
+		t.shell.type("wc le\t\t\r");
 		EXPECT_TRUE(t.line("wc leshper.txt")) << init << t.dump();
 	}
 	// zsh's two steps, where the popup is not what Tab opens.

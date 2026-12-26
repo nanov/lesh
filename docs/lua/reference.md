@@ -395,9 +395,9 @@ load: no Lua runs and no variable is looked up while completing.
 | `colors` | `"ls"`, `"none"` | `"ls"` | `ls` paints file names from `LS_COLORS` or `LSCOLORS`, or from the defaults `ls` uses when neither is set, the same palette lesh's `ls` builtin resolves and caches. `none` paints nothing. |
 | `groups` | `true`, `false` | `false` | A header row above each kind: `commands`, `builtins`, `functions`, `aliases`, `variables`, `directories`, `files`, in that order (zsh's `group-name ''` with a `format`). Directories therefore come before files. |
 | `dirs_first` | `true`, `false` | `false` | Directories before everything else, each half sorted (zsh's `list-dirs-first`). With `groups` on, the groups already order them. |
-| `preselect` | `true`, `false` | `true` | Only for `menu = "popup"`. Whether the first row is highlighted when the popup opens, and again after typing re-lists it. `false` opens on nothing (nvim-cmp's `select = false`): Down or Tab highlights the first entry, Up the last. |
+| `preselect` | `true`, `false` | `true` | Only for `menu = "popup"`. Whether the first row is highlighted when Tab or `complete_popup` opens the popup, and again after typing re-lists it. The key that opened it counts as the move into it, so Enter takes that row. `false` opens on nothing (nvim-cmp's `select = false`): Down or Tab highlights the first entry, Up the last. |
 | `popup` | a table, below | | The popup's look. A call changes only the fields it names. |
-| `enter` | `"moved"`, `"accept"`, `"line"` | `"moved"` | Only for `menu = "popup"`. What Enter does. `moved` inserts the highlighted row only after you moved the highlight, and otherwise runs the line. `accept` inserts the highlighted row if there is one, and otherwise runs the line. `line` always closes the popup and runs the line as typed. |
+| `enter` | `"moved"`, `"accept"`, `"line"` | `"moved"` | Only for `menu = "popup"`. What Enter does. `moved` inserts the highlighted row when Tab or `complete_popup` opened the popup on it or you moved to it, and otherwise runs the line. After more letters it runs the line until you move again. `accept` inserts the highlighted row if there is one, and otherwise runs the line. `line` always closes the popup and runs the line as typed. |
 
 **What you use most comes first** (#461). Up to five candidates you have used
 move to the top, and the others keep their order. `cd pr` starts with the
@@ -587,9 +587,10 @@ lesh.keymap.set("viins", "ctrl+k", "complete_popup")
 With `menu = "popup"`, Tab opens the same popup.
 
 **One Tab fills in and opens.** Often all names share more letters than you
-typed. Tab then inserts those letters and opens the popup in the same step, with
-nothing selected. Enter still runs the line, and Up is still history. The next
-Tab moves into the popup and selects the first row. This happens with
+typed. Tab then inserts those letters and opens the popup in the same step, on
+the first row: Enter takes it, and the next Enter runs the line. With
+`preselect = false` nothing is selected, Enter runs the line, Up is still
+history, and the next Tab selects the first row. This happens with
 `menu = "popup"`, with `complete_popup`, and with any `menu` while `auto` is on.
 In all other cases `select`, `cycle` and `list` keep zsh's two steps: the first
 Tab inserts, and the second opens.

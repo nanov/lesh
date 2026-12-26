@@ -1287,7 +1287,9 @@ B6. **Popup as-you-type details.** *Recommend:*
       whether the first row is highlighted on open; false is cmp's
       `select = false`: Down or Tab highlights the first entry, Up the last,
       and a typed re-list goes back to nothing. `enter` (default `moved`):
-      `moved` inserts only after the user moved the highlight, `accept`
+      `moved` inserts only after the user moved the highlight, and a Tab or
+      `complete_popup` that opened the popup on its first row is that move
+      (owner, 2026-12-26; a re-list after typing is not), `accept`
       inserts the highlighted row if any, `line` always runs the line. With
       nothing highlighted Enter runs the line in every mode, so a habitual
       Enter never inserts an unseen candidate;

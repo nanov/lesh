@@ -663,7 +663,8 @@ void note_accepted(lesh_editor* editor) noexcept {
 
 // `lesh_pager_show` for the automatic popup (#453): a popup whatever `menu`
 // says, on no row whatever `preselect` says, and nothing at all when the one
-// name left is the word as typed.
+// name left is the word as typed. One that a completion key opens is entered at
+// once instead, as `preselect` says.
 int32_t show_automatically(lesh_editor* editor) {
 	pager_state& pager = editor->target->pager;
 	if (lesh::leshper::offers_nothing(pager, editor->staged)) {
@@ -692,6 +693,11 @@ int32_t show_automatically(lesh_editor* editor) {
 	if (pager.by_key) {
 		pager.opening = !pager.stays;
 		lesh::leshper::give_automatic_popup_its_keys(*editor->target);
+		if (pager.opening && preselects(editor) && waits_to_be_entered(*editor->target)) {
+			editor->target->keymaps.layers.back() = pager_keymap_name;
+			pager.unselected = false;
+			pager.moved = true;
+		}
 	}
 	return LESH_OK;
 }
@@ -3123,7 +3129,9 @@ int32_t lesh_pager_commit(lesh_editor* editor, uint32_t* outcome_out) {
 			pager.unselected = pager.menu == lesh::leshper::complete_menu::list
 			                   || (pager.menu == lesh::leshper::complete_menu::popup
 			                       && !preselects(editor));
-			pager.moved = false;
+			// The key that opened the popup is the first move into it, so Enter
+			// takes the row it is on. A re-list after typing starts over.
+			pager.moved = pager.menu == lesh::leshper::complete_menu::popup && !pager.unselected;
 			pager.enter = enter_for(editor);
 			if (pager.menu == lesh::leshper::complete_menu::popup)
 				intern_panel_roles(editor->registry, lesh::leshper::ui_component::popup);

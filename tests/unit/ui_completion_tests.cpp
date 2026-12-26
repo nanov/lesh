@@ -1719,7 +1719,7 @@ int32_t key(action_fixture& fixture, lesh::leshper::state& s, const char* action
 
 } // namespace
 
-TEST(UiCompletePopup, DefaultsOpenOnTheFirstEntryAndEnterWaitsForAMove) {
+TEST(UiCompletePopup, DefaultsOpenInTheFirstEntryAndEnterTakesIt) {
 	action_fixture fixture;
 	with_re_files(fixture);
 	lesh::leshper::state s = popup_over(fixture, "cat re");
@@ -1727,13 +1727,13 @@ TEST(UiCompletePopup, DefaultsOpenOnTheFirstEntryAndEnterWaitsForAMove) {
 	EXPECT_EQ(s.pager.menu, complete_menu::popup);
 	EXPECT_FALSE(s.pager.unselected);
 	EXPECT_EQ(s.pager.selected, 0u);
-	EXPECT_FALSE(s.pager.moved);
+	EXPECT_TRUE(s.pager.moved) << "the key that opened it is the move into it";
 	EXPECT_EQ(s.keymaps.layers.back(), "pager") << "the completion panel's layer, unrenamed";
 	EXPECT_EQ(s.buffer.text(), "cat re") << "opening writes nothing";
 	ASSERT_EQ(key(fixture, s, "pager_accept", "\r"), LESH_OK);
 	EXPECT_FALSE(s.pager.open);
-	EXPECT_EQ(s.buffer.text(), "cat re") << "nothing inserted";
-	EXPECT_EQ(s.pending.injected, "\r") << "the line's Enter gets the key";
+	EXPECT_EQ(s.buffer.text(), "cat readme ");
+	EXPECT_TRUE(s.pending.injected.empty()) << "the next Enter is the line's";
 }
 
 TEST(UiCompletePopup, EnterMovedTakesTheRowAfterAMove) {

@@ -559,7 +559,8 @@ struct pager_state {
 	// move picks an entry.
 	bool unselected = false;
 
-	// THE POPUP'S ENTER RULE (#381, ADR-0023 B6): set by the first move. Under
+	// THE POPUP'S ENTER RULE (#381, ADR-0023 B6): set by the first move, and by
+	// the completion key that opened it on a row. Under
 	// `enter = "moved"` an Enter on a popup nobody moved in runs the line.
 	bool moved = false;
 
@@ -573,8 +574,9 @@ struct pager_state {
 	// through; entered, it holds `pager`, as a popup Tab opened does.
 	bool automatic = false;
 	// It is a KEY'S all the same (#457): Tab put in what the names have in common
-	// and opened it. So it lives with `auto` off, holds `pager_auto` from the
-	// start, and is asked about again as Tab asks.
+	// and opened it. So it lives with `auto` off, has its keys from the start -
+	// `pager`'s, or `pager_auto`'s with `preselect` off and after typing - and is
+	// asked about again as Tab asks.
 	bool by_key = false;
 	// Opened by this very event, whose edit is not the word moving on.
 	bool opening = false;

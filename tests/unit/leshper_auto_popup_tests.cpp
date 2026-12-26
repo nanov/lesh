@@ -356,8 +356,9 @@ TEST_F(LeshperAutoPopup, AnAnswerHeldInMemoryIsAskedForInTheKeysTurn) {
 
 // --- One Tab fills in and opens (#457) ---------------------------------------
 
-TEST_F(LeshperAutoPopup, OneTabFillsInTheCommonPartAndOpensOnNoRow) {
+TEST_F(LeshperAutoPopup, WithPreselectOffOneTabFillsInTheCommonPartAndOpensOnNoRow) {
 	names.names = {"lesh", "leshper", "leshnici", "other"};
+	settings().preselect = false;
 	for (const bool automatic : {true, false}) {
 		for (const complete_menu menu : {complete_menu::select, complete_menu::cycle, complete_menu::list,
 		                                 complete_menu::popup}) {
@@ -403,6 +404,97 @@ TEST_F(LeshperAutoPopup, OneTabFillsInTheCommonPartAndOpensOnNoRow) {
 				EXPECT_FALSE(accepted);
 				EXPECT_EQ(line(), "cat leshper ");
 				EXPECT_EQ(s.keymaps.layers.size(), 1u);
+			}
+		}
+	}
+}
+
+// After Tab one is IN the first row, whether or not there was something to fill
+// in: Enter takes it, and the next Enter runs the line.
+TEST_F(LeshperAutoPopup, ATabThatOpensThePopupIsInTheFirstRow) {
+	names.names = {"leshper", "leshnici", "other"};
+	settings().menu = complete_menu::popup;
+	for (const bool automatic : {true, false}) {
+		for (const std::string_view typed : {"cat le", "cat lesh"}) {
+			for (const bool on_a_key : {false, true}) {
+				settings().auto_open = automatic;
+				press(U'\x15');
+				type(typed);
+				pause.reset();
+				press(on_a_key ? U'\x0b' : kTab);
+				ASSERT_EQ(line(), "cat lesh") << "only the common part goes in";
+				ASSERT_EQ(shown(), "leshper leshnici");
+				EXPECT_EQ(top(), keymap_registry::pager);
+				EXPECT_FALSE(s.pager.unselected);
+				EXPECT_EQ(s.pager.selected, 0u);
+				press(kEnter);
+				EXPECT_FALSE(accepted);
+				EXPECT_EQ(line(), "cat leshper ");
+				EXPECT_EQ(shown(), "closed");
+				EXPECT_EQ(s.keymaps.layers.size(), 1u);
+				press(kEnter);
+				EXPECT_TRUE(accepted);
+				EXPECT_EQ(line(), "cat leshper ");
+			}
+		}
+	}
+}
+
+TEST_F(LeshperAutoPopup, TheNextTabGoesToTheSecondRow) {
+	names.names = {"leshper", "leshnici", "other"};
+	settings().menu = complete_menu::popup;
+	for (const std::string_view typed : {"cat le", "cat lesh"}) {
+		press(U'\x15');
+		type(typed);
+		pause.reset();
+		press(kTab);
+		press(kTab);
+		EXPECT_EQ(s.pager.selected, 1u);
+		press(kEnter);
+		EXPECT_EQ(line(), "cat leshnici ");
+	}
+}
+
+TEST_F(LeshperAutoPopup, LettersAfterATabGiveEnterBackToTheLine) {
+	names.names = {"leshper", "leshnici", "other"};
+	settings().menu = complete_menu::popup;
+	for (const bool follows : {true, false}) {
+		names.follows = follows;
+		for (const std::string_view typed : {"cat le", "cat lesh"}) {
+			press(U'\x15');
+			type(typed);
+			pause.reset();
+			press(kTab);
+			press(U'n');
+			(void)rest();
+			ASSERT_EQ(shown(), "leshnici");
+			press(kEnter);
+			EXPECT_TRUE(accepted);
+			EXPECT_EQ(line(), "cat leshn");
+			EXPECT_EQ(shown(), "closed");
+		}
+	}
+}
+
+TEST_F(LeshperAutoPopup, TheOtherEnterRulesHoldForAPopupTabOpened) {
+	names.names = {"leshper", "leshnici", "other"};
+	settings().menu = complete_menu::popup;
+	for (const std::string_view typed : {"cat le", "cat lesh"}) {
+		for (const bool preselect : {true, false}) {
+			for (const complete_enter rule : {complete_enter::moved, complete_enter::accept, complete_enter::line}) {
+				settings().preselect = preselect;
+				settings().enter = rule;
+				press(U'\x15');
+				type(typed);
+				pause.reset();
+				press(kTab);
+				ASSERT_TRUE(s.pager.showing());
+				EXPECT_EQ(s.pager.unselected, !preselect);
+				press(kEnter);
+				const bool takes = preselect && rule != complete_enter::line;
+				EXPECT_EQ(line(), takes ? "cat leshper " : "cat lesh");
+				EXPECT_EQ(accepted, !takes);
+				EXPECT_EQ(shown(), "closed");
 			}
 		}
 	}

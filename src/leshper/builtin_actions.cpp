@@ -663,7 +663,8 @@ constexpr const char* completion_action(bool as_popup) noexcept {
 }
 
 // ONE TAB, BOTH STEPS (#457): what the names have in common went in, and where
-// the menu is the popup it opens on them at once, on no row. True when it did.
+// the menu is the popup it opens on them at once, on the row `preselect` says.
+// True when it did.
 bool open_popup_on_the_rest(lesh_editor* editor, bool as_popup, uint32_t outcome, size_t offered,
                             int32_t* status) {
 	if (outcome != LESH_PAGER_INSERTED || offered < 2)
