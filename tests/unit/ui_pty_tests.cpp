@@ -9569,7 +9569,8 @@ TEST(UiPtyExecution, UpRunsTheFunctionOfUpLineOrHistoryUnlessItIsBoundInBothMode
 			shell.type("true two\r");
 			::usleep(200'000);
 			shell.type("\x1b[A\x1b[A\x1b[B\x14");
-			EXPECT_EQ(log_until(shell, home, "line"), one.log) << mode_name(execution) << one.rc;
+			// `line` alone is in `up-line-or-history` too.
+			EXPECT_EQ(log_until(shell, home, "line <"), one.log) << mode_name(execution) << one.rc;
 		}
 }
 
