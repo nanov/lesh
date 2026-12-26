@@ -1,0 +1,8 @@
+# What the release lesh costs to start (tools/vitals.py --update).
+# start: instructions faults syscalls
+
+[Apple M4 Pro, macOS 27]
+-c true: 11141347 209 156
+script: 11807541 240 163
+prompt: 15571868 307 321
+prompt, configured: 18856901 383 352
