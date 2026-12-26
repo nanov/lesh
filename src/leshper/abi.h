@@ -1506,6 +1506,9 @@ int32_t lesh_last_change_replayable(lesh_editor* editor, int32_t* out);
 #define LESH_PAGER_GROUP_VARIABLES 5u
 #define LESH_PAGER_GROUP_DIRECTORIES 6u
 #define LESH_PAGER_GROUP_FILES 7u
+/* From here to 255: a group of the completer's own, whose title it gave with the
+ * answer (#407). A list another client fills has no title for one. */
+#define LESH_PAGER_GROUP_OWN 128u
 
 /* WHERE A NAME CAME FROM (#381), in bits 16-23 of the same `kind` word. The
  * completer sets it whatever the settings; the completion popup reads it for
@@ -1521,6 +1524,7 @@ int32_t lesh_last_change_replayable(lesh_editor* editor, int32_t* out);
 #define LESH_PAGER_ORIGIN_VARIABLE 5u
 #define LESH_PAGER_ORIGIN_OPTION 6u    /* an option of the command (#308) */
 #define LESH_PAGER_ORIGIN_BRANCH 7u    /* a git branch or remote (#308) */
+#define LESH_PAGER_ORIGIN_DANGER 8u    /* marked as one to take care with (#407) */
 
 /* What `lesh_pager_commit` did. */
 #define LESH_PAGER_NOTHING 0u   /* no candidates; nothing changed */

@@ -184,6 +184,21 @@ bool json_next_member(std::string_view object, std::size_t& at, std::string_view
 	return true;
 }
 
+bool json_next_element(std::string_view array, std::size_t& at, std::string_view& value) noexcept {
+	std::size_t i = skip_ws(array, at);
+	if (i >= array.size() || array[i] != (at == 0 ? '[' : ','))
+		return false;
+	i = skip_ws(array, i + 1);
+	if (i >= array.size() || array[i] == ']')
+		return false;
+	const std::size_t end = skip_value(array, i);
+	if (end == std::string_view::npos)
+		return false;
+	value = array.substr(i, end - i);
+	at = end;
+	return true;
+}
+
 std::string_view json_member(std::string_view object, std::string_view key) noexcept {
 	std::string_view name;
 	std::string_view value;

@@ -12,6 +12,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <chrono>
@@ -28,6 +29,8 @@
 #include <string_view>
 #include <sys/ioctl.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <system_error>
@@ -5237,6 +5240,87 @@ TEST(UiPtyCompletion, GitsOptionsFromLeshAndFromGitItself) {
 		ASSERT_TRUE(shell.wait_for("bra-crossing")) << "saw: " << shell.seen();
 		shell.type("\r");
 		EXPECT_TRUE(shell.wait_for("ran<commit --zebra-crossing>")) << "saw: " << shell.seen();
+	}
+}
+
+// #407: Docker's containers come over its socket, here one of the test's own that
+// answers when the test lets it. The popup opens on the files meanwhile, and the
+// containers come into it by themselves.
+TEST(UiPtyCompletion, DockerAnswersIntoTheOpenPopup) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		home.write_config("init.lua", "lesh.complete{ menu = 'popup', auto = true }\n");
+		std::ofstream{home.path() + "/weary"} << "";
+		std::ofstream{home.path() + "/worn"} << "";
+		const std::string at = home.path() + "/d";
+		struct sockaddr_un address {};
+		address.sun_family = AF_UNIX;
+		ASSERT_LT(at.size(), sizeof address.sun_path);
+		std::copy(at.begin(), at.end(), address.sun_path);
+		const int listening = ::socket(AF_UNIX, SOCK_STREAM, 0);
+		ASSERT_EQ(::bind(listening, reinterpret_cast<const struct sockaddr*>(&address), sizeof address), 0);
+		ASSERT_EQ(::listen(listening, 8), 0);
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive());
+		std::atomic<bool> answers{false};
+		std::atomic<bool> over{false};
+		std::thread docker{[&] {
+			while (!over) {
+				const int with = ::accept(listening, nullptr, nullptr);
+				if (with < 0)
+					return;
+				char asked[256];
+				(void)!::read(with, asked, sizeof asked);
+				while (!answers && !over)
+					::usleep(5'000);
+				constexpr std::string_view said =
+					"HTTP/1.0 200 OK\r\n\r\n[{\"Names\":[\"/wharf\"],\"Image\":\"nginx\","
+					"\"State\":\"running\",\"Status\":\"Up 1 hour\"}]";
+				(void)!::write(with, said.data(), said.size());
+				::close(with);
+			}
+		}};
+		const auto rows = [&] {
+			ASSERT_TRUE(shell.wait_for(kPrompt)) << "no prompt; saw: " << shell.seen();
+			shell.type("cd \"$HOME\"; export DOCKER_HOST=unix://$HOME/d\r");
+			ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << "saw: " << shell.seen();
+			shell.type("docker stop w");
+			ASSERT_TRUE(shell.wait_for_uncoloured("f worn")) << "no files; saw: " << shell.seen();
+			EXPECT_EQ(shell.seen().find("nginx"), std::string::npos);
+			answers = true;
+			EXPECT_TRUE(shell.wait_for_uncoloured("nginx, Up 1 hour")) << "saw: " << shell.seen();
+		};
+		rows();
+		// The listener is asked once more so that the thread sees the end.
+		over = true;
+		const int last = ::socket(AF_UNIX, SOCK_STREAM, 0);
+		(void)::connect(last, reinterpret_cast<const struct sockaddr*>(&address), sizeof address);
+		(void)!::write(last, "x", 1);
+		docker.join();
+		::close(last);
+		::close(listening);
+	}
+}
+
+// #407: the files a command takes come first, and the others are there.
+TEST(UiPtyCompletion, TheFilesThatSuitTheCommandComeFirst) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		for (const char* name : {"/aa.txt", "/zz.ts", "/mm.md"})
+			std::ofstream{home.path() + name} << "";
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive());
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << "no prompt; saw: " << shell.seen();
+		shell.type("cd \"$HOME\"\r");
+		ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << "saw: " << shell.seen();
+		shell.type("tsc \t");
+		ASSERT_TRUE(shell.wait_for_uncoloured("mm.md")) << "saw: " << shell.seen();
+		const std::string seen = shell.seen();
+		const std::size_t suits = seen.rfind("zz.ts");
+		const std::size_t other = seen.rfind("aa.txt");
+		ASSERT_NE(suits, std::string::npos);
+		ASSERT_NE(other, std::string::npos);
+		EXPECT_LT(suits, other) << "saw: " << seen;
 	}
 }
 

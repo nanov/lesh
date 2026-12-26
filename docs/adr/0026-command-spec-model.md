@@ -511,7 +511,8 @@ seconds or 2 MiB, and that directory is not asked about again for a minute.
 A Tab that comes before the answer shows nothing for up to 400 ms. The
 `completion_wait` effect tells the loop which action to run again when the answer
 comes, if the line and the cursor are the same. After 400 ms the ordinary files
-open. A list that is open keeps its rows whatever git says later.
+open. An open popup takes a later answer (#407, below); a menu below
+the line keeps its rows.
 
 Measured in release on 2026-12-24, on a loaded machine. Once the answer is there, a
 Tab takes 1 to 2 ms from the key to the row on the screen. A Tab typed together
@@ -573,6 +574,95 @@ description such characters become blanks. What goes into the line is quoted as 
 candidate is. `stash@{0}` needs no quotes: a pair of braces behind some other byte,
 with no comma, `..` or brace in it, is plain text to lesh, zsh and bash. With zsh's
 `braceccl` on it is not, and is quoted.
+
+### make's sections and its marked targets
+
+A `##@ Text` line opens a section, and `##@` alone closes it. With
+`lesh.complete{ groups = true }` the menu below the line lists the targets under
+these titles, in the file's order: a group's number from `LESH_PAGER_GROUP_OWN`
+(128) on stands for a title that comes with the answer. The popup has no header
+rows for any group, and none for these.
+
+A target whose text has `[prod]` or `[danger]` in it, in any case, wears the role
+`popup.danger` (`panel.danger` for every panel, `menu.danger` below the line). It
+links to `command.unknown`, which is red. The selected row keeps the colour.
+
+## The files that suit a command (#407)
+
+`tsc` takes `.ts` files and `tar xf` an archive. They stand first in the list, by
+name; every other file and directory follows, by name. When none of the files
+suits, the list is as it was.
+
+A value of the spec model says which: `suits`, a list of words. A word with a dot in
+front is the end of a name, whatever its case; any other is a whole name
+(`Dockerfile`). The image of a cached spec holds it, so its format is version 3.
+
+- A fish file says it with `__fish_complete_suffix`, whose endings go into `suits`.
+- For a command whose own source says nothing there is a table in
+  `src/ui/suitable_files.cpp`. The first Tab that lists files for a command makes a
+  small spec from its rows. That spec orders files and offers nothing.
+- An operand's row may hold for the first operand only: what follows
+  `python x.py` is the program's own.
+- A provider the user wrote is left alone, and so is a shell function's answer.
+- There is no field for it in the Lua table yet.
+
+## Options from the manual page (#407)
+
+`foo -` and Tab, where no provider and no fish file knows `foo`: the options are read
+from its manual page. No program runs for it, neither `foo --help` nor `man`: an
+unknown program asked for its help may do something else. The source of the page is
+read as text (`src/ui/man_options.cpp`); mdoc, the man macros and what pandoc,
+docbook, pod2man and go-md2man write are understood. Each option comes with the first
+sentence about it. On the machine it was written on, 1821 of 3189 pages gave
+options; most of the others are about formats, functions and subcommands without any.
+
+- **Which page.** `$PATH` finds the file, and `share/man` beside its `bin` has the
+  page, or beside the `bin` a link leads to. So it is the page of the program that
+  would run. `cargo build -` looks for `cargo-build` first.
+- **When.** Never on a key. The Tab waits as it does for git (#475), the idle work
+  finds and reads the page, and the list opens. A page is kept for the session and in
+  the spec cache as `<command>.man`. One that was missing is looked for again after
+  the next command.
+- **Not read:** compressed pages, pages over 2 MiB, and pages on a disk that may not
+  answer. The command then has no options, as before.
+- git is left out: its own source has said what it knows.
+
+## Docker's containers and images (#407)
+
+`docker stop`, `exec`, `logs`, `rm`, `run`, `rmi` and the others that take a container
+or an image get their names from Docker itself, over the Unix socket the program would
+use. The docker program does not run. Only two requests exist:
+`GET /containers/json?all=1` and `GET /images/json`.
+
+- **Which socket:** `DOCKER_HOST`, else the context of `DOCKER_CONTEXT` or
+  `config.json`, else `/var/run/docker.sock`. A `tcp:` or `ssh:` address is not asked,
+  and a line with `-H` or `--context` in it gets nothing.
+- **When:** the idle work connects and asks, and the loop's poll reads the answer. A
+  Tab waits up to 400 ms, as for git (#475). An answer is good for two seconds and
+  until the next command.
+- **No socket** means no names and no wait. A Docker that takes the question and says
+  nothing for a second is not asked again for half a minute.
+- `stop`, `kill`, `pause`, `exec`, `attach`, `top`, `port` and `stats` offer the running
+  containers, `start` those that are not, `unpause` the paused ones. A name that is on
+  the line already is left out. The description is the image and the state.
+- What stands behind the container of `exec` or the image of `run` is not docker's, and
+  is answered as before.
+
+## An answer that comes after the list (#407)
+
+When the 400 ms are over the list is made without the source. If the source answers
+later, the completion runs once more (`k_completion_late`):
+
+- **Popup open:** the new rows replace the old ones. The row the user is on stays
+  selected and stays on its line of the screen. If that row is not among the new ones,
+  the popup keeps its old rows. The selection never moves by itself.
+- **Letters typed meanwhile** filter the open popup, and the late answer is for the
+  word as it is now.
+- **Nothing open:** the popup opens, if the line and the cursor are where they were and
+  the popup is what completion uses (`auto`, or `menu = "popup"`).
+- **Closed with Esc:** it stays closed. That lasts until another word begins, as for
+  every popup (#453).
+- **A menu below the line** keeps its rows. Its grid would move under the user.
 
 ## Completion functions of the shell (#487)
 

@@ -110,7 +110,8 @@ struct layout {
 			return false;
 	for (std::uint32_t v = 0; v < r.counts[command_spec::kValues]; ++v) {
 		const value& one = r.values[v];
-		if (!run_ok(one.first_choice, one.choice_count, command_spec::kChoices) || !text_ok(one.placeholder))
+		if (!run_ok(one.first_choice, one.choice_count, command_spec::kChoices) || !text_ok(one.placeholder)
+		    || !text_ok(one.suits))
 			return false;
 	}
 	for (std::uint32_t c = 0; c < r.counts[command_spec::kChoices]; ++c)

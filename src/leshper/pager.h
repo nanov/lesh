@@ -98,8 +98,9 @@ namespace lesh::leshper {
 }
 
 // The header a `LESH_PAGER_GROUP_*` is listed under ("directories", "files",
-// ...), or empty for none (#371).
-[[nodiscard]] std::string_view pager_group_title(std::uint8_t group) noexcept;
+// ...), or empty for none (#371); a group of the completer's own under the title
+// that came with it (#407).
+[[nodiscard]] std::string_view pager_group_title(const pager_state& pager, std::uint8_t group) noexcept;
 
 // The bytes an accepted candidate replaces its span with: the text, then the
 // kind's trailer. Appended to `into`, which is cleared first.
@@ -177,6 +178,8 @@ struct pager_pens {
 	// The selected entry's name over `selected` (`menu.selection.text`):
 	// nothing of its own by default.
 	style selected_text{};
+	// The name of an entry whose origin is `danger` (#407), over `entry`.
+	style danger{style{color::of_index(1)}};
 
 	friend bool operator==(const pager_pens&, const pager_pens&) noexcept = default;
 };

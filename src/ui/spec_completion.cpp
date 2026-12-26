@@ -16,6 +16,8 @@ void offer_value(const spec::command_spec& spec, spec::index v, const provider_r
 		sink.add(spec.view(c.label), pager_kind::word, spec.view(c.description));
 	if (one.from != 0)
 		offer_sources(one.from, request, sink);
+	if (!one.suits.empty())
+		sink.suitable(spec.view(one.suits));
 	if (one.dynamic != spec::kNone && hooks != nullptr && hooks->dynamic != nullptr) {
 		sink.answer_depends_on_word();
 		provider_call call{&request, &sink};

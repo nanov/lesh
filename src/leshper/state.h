@@ -513,6 +513,7 @@ enum class pager_origin : std::uint8_t {
 	variable = 5,
 	option = 6,    // an option of the command being completed (#308)
 	branch = 7,    // a git branch or remote (#308)
+	danger = 8,    // marked as one to take care with, a make target (#407)
 };
 
 // The pager's whole state (F-28: candidates, selection, scroll).
@@ -609,6 +610,9 @@ struct pager_state {
 	// empty for no links.
 	tl::small_string link_directory;
 
+	// The titles of the groups from LESH_PAGER_GROUP_OWN on (#407), a line each.
+	tl::small_string group_titles;
+
 	// How the selection behaves, copied from the completion settings when a
 	// COMPLETION fills the pager; every other client gets `select`.
 	complete_menu menu = complete_menu::select;
@@ -646,6 +650,7 @@ struct pager_state {
 		spans.clear();
 		descriptions.clear();
 		link_directory.clear();
+		group_titles.clear();
 		menu = complete_menu::select;
 		forced_menu = 0;
 		replace_from = position{};

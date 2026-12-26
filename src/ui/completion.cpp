@@ -748,6 +748,7 @@ public:
 		_cursor = cursor;
 		o._staged.clear();
 		o._staged_text.clear();
+		o._sections.clear();
 		o._cdpath.clear();
 		o._cdpath_bounds.clear();
 		// A word with no command before it is a command's name - `./scr<Tab>` is a
@@ -779,18 +780,26 @@ public:
 		request.context = context_for(request.words, request.current);
 		request.knowledge = o._knowledge;
 		request.automatic = query.automatic;
-		request.open = query.open;
+		request.open = query.open && !query.late;
 		request.waits = o._waited_for_disk && query.waits == source_patience::waited
 		                    ? source_patience::may_wait
 		                    : query.waits;
 		request.slow = o._slow;
 		request.refs = &o._providers->refs();
 		provider_source source = provider_source::none;
-		if (!o._providers->dispatch(request, *this, source)) {
-			if (!_in_part)
+		_about = request;
+		const bool said = o._providers->dispatch(request, *this, source) || _in_part;
+		// THE FILES THAT SUIT THE COMMAND (#407), for a list of files whose source has
+		// no word on it. A user's own provider is left as it is.
+		if (source != provider_source::user && _suits.empty() && !_waiting && (_want_files || !said))
+			_suits = o._providers->suitable_for(_about);
+		if (!said) {
+			if (_suits.empty())
 				return false;
-			source = provider_source::core;
+			_want_files = true;
 		}
+		if (source == provider_source::none)
+			source = provider_source::core;
 		_into.source = source;
 		return true;
 	}
@@ -807,6 +816,7 @@ public:
 		_cursor = cursor;
 		o._staged.clear();
 		o._staged_text.clear();
+		o._sections.clear();
 		o._cdpath.clear();
 		o._cdpath_bounds.clear();
 		_from_function = _narrowed = true;
@@ -879,6 +889,7 @@ public:
 		_first = held.first;
 		_from_function = held.from_function;
 		_subcommands = held.subcommands;
+		_suits = held.suits;
 		narrow(held.narrowed_by);
 		_into.source = held.tier;
 	}
@@ -894,6 +905,7 @@ public:
 		held.first = _first;
 		held.from_function = _from_function;
 		held.subcommands = _subcommands;
+		held.suits.assign(_suits);
 		held.narrowed_by = _narrowed_by;
 		held.tier = _into.source;
 	}
@@ -944,6 +956,7 @@ public:
 			candidate one;
 			one.kind = row.kind;
 			one.origin = row.origin;
+			one.group = pass.groups ? row.group : LESH_PAGER_GROUP_NONE;
 			one.first_span = row.order;
 			_ordered |= row.order != 0;
 			if (_from_function && (!_quotes || _quote != '\0'))
@@ -958,6 +971,8 @@ public:
 					std::string_view{o._staged_text.data() + row.description_at, length});
 			_into.candidates.push_back(std::move(one));
 		}
+		if (pass.groups)
+			_into.group_titles.assign(o._sections);
 		const std::size_t files_at = _into.candidates.size();
 		if (_want_files || _want_directories || _fell_back)
 			o.gather_paths(_found.directory, pass, _into.candidates, !_want_files && !_fell_back);
@@ -969,9 +984,24 @@ public:
 			tl::vector<tl::small_string> names;
 			o.gather_commands(pass, _into.candidates, names, _only_programs);
 		}
-		if (_ordered)
+		if (!_ordered && _suits.empty())
+			return;
+		// Behind what was added in an order; and the files that suit in front of the
+		// others, if there are any.
+		const bool ordered = std::exchange(_ordered, true);
+		std::size_t suited = 0;
+		for (std::size_t i = files_at; i < _into.candidates.size(); ++i) {
+			candidate& one = _into.candidates[i];
+			const bool suits = !_suits.empty() && one.kind != leshper::pager_kind::directory
+			                   && spec::suits_a(one.text, _suits);
+			suited += suits ? 1 : 0;
+			one.first_span = suits ? UINT32_MAX - 1 : UINT32_MAX;
+		}
+		if (!ordered && suited == 0) {
+			_ordered = false;
 			for (std::size_t i = files_at; i < _into.candidates.size(); ++i)
-				_into.candidates[i].first_span = UINT32_MAX;
+				_into.candidates[i].first_span = 0;
+		}
 	}
 	// Whether rows carry a place of their own (`tidy`).
 	[[nodiscard]] bool ordered() const noexcept { return _ordered; }
@@ -1018,6 +1048,25 @@ public:
 	}
 
 	void files() override { _want_files = true; }
+	void suitable(std::string_view suits) override { _suits = suits; }
+	void section(std::string_view title) override {
+		_section = LESH_PAGER_GROUP_NONE;
+		if (title.empty())
+			return;
+		// The same title twice is one section.
+		std::uint8_t at = LESH_PAGER_GROUP_OWN;
+		for (std::string_view left{_owner._sections}; !left.empty(); ++at) {
+			const std::string_view one = left.substr(0, left.find('\n'));
+			if (one == title || at == 0xFF) {
+				_section = at;
+				return;
+			}
+			left.remove_prefix(one.size() + 1);
+		}
+		append_clean(title, _owner._sections);
+		_owner._sections.push_back('\n');
+		_section = at;
+	}
 	void wait() override { _waiting = true; }
 	void files_if_nothing() override { _files_if_nothing = true; }
 	void put_first(std::string_view label) override { _first = label; }
@@ -1052,6 +1101,7 @@ public:
 			commands();
 			return;
 		}
+		_about = inner;
 		++_depth;
 		provider_source source = provider_source::none;
 		const bool answered = _owner._providers->dispatch(inner, *this, source);
@@ -1099,6 +1149,7 @@ private:
 		row.kind = kind;
 		row.origin = static_cast<std::uint8_t>(origin);
 		row.replacement = replacement;
+		row.group = _section;
 		row.order = _next == 0 ? 0 : _next++;
 		o._staged.push_back(row);
 	}
@@ -1125,6 +1176,9 @@ private:
 	bool _fell_back = false;
 	std::string_view _first;
 	bool _subcommands = false;
+	std::string_view _suits;
+	std::uint8_t _section = LESH_PAGER_GROUP_NONE;
+	provider_request _about;  // the innermost command that was asked about
 	bool _from_function = false;
 	bool _quotes = false;  // its matches are names, and quoted
 	char _quote = '\0';    // the quote that is open in front of them
@@ -1396,7 +1450,7 @@ void shell_completer::complete(const completion_query& query, completion_result&
 	const token_under_cursor word = found;  // before a provider narrows it
 	_left_to_key = false;
 	if (_slow != nullptr)
-		_slow->begin(!query.automatic, !query.open && !query.held, query.waits);
+		_slow->begin(!query.automatic, (!query.open || query.late) && !query.held, query.waits);
 	// THE SAME QUESTION COMES AGAIN when the child has said, and finds the
 	// directory read just now.
 	const auto wait_for_disk = [&] {
@@ -1587,6 +1641,7 @@ void shell_completer::hold(const completion_query& query, const token_under_curs
 	held.changes_at = {};
 	held.want_files = held.want_directories = held.want_commands = held.subcommands = false;
 	held.only_programs = false;
+	held.suits.clear();
 	held.files_if_nothing = false;
 	held.first = {};
 	held.from_function = false;

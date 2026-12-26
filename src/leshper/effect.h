@@ -202,7 +202,9 @@ struct want_completion {
 	bool open = false;
 	// WHAT TO DO ABOUT A SOURCE THAT IS NOT DONE YET (#475): make the list without
 	// it, say so and be asked again, or - that second time - take what is there.
-	enum class patience : std::uint8_t { none, may_wait, waited };
+	// `late` is a source that answered after that (#407): `waited`, and an open
+	// list takes it too.
+	enum class patience : std::uint8_t { none, may_wait, waited, late };
 	patience waits = patience::none;
 
 	friend bool operator==(const want_completion& a, const want_completion& b) noexcept {
@@ -409,6 +411,8 @@ struct completion_wait {
 	}
 };
 inline constexpr std::uint64_t k_completion_waited = ~std::uint64_t{0};
+// A source answered after that (#407).
+inline constexpr std::uint64_t k_completion_late = ~std::uint64_t{2};
 // The id of the `timer_fired` that says a held key sequence's time is over
 // (`keymap_deadline`).
 inline constexpr std::uint64_t k_keys_waited = ~std::uint64_t{1};

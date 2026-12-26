@@ -926,9 +926,10 @@ effects step(state& current, const event& incoming,
 			timer_action_name(context_of(current).actions(), timer->action);
 		registry& reg = context_of(current).actions();
 		reg.completion_waited = timer->id == k_completion_waited;
+		reg.completion_late = timer->id == k_completion_late;
 		if (!named.empty())
 			invoke_action(current, named, {}, out);
-		reg.completion_waited = false;
+		reg.completion_waited = reg.completion_late = false;
 	} else if (const auto* written = std::get_if<set_buffer>(&incoming)) {
 		// The writes, then what the function asked for (#186 step 2) - by name,
 		// through `invoke_action`, a timer's reasoning: no keys were typed. So

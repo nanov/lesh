@@ -842,7 +842,10 @@ add_library(lesh_ui STATIC
 	src/ui/git_changes.cpp
 	src/ui/git_completion.cpp
 	src/ui/git_refs.cpp
+	src/ui/docker_names.cpp
+	src/ui/man_options.cpp
 	src/ui/project_completion.cpp
+	src/ui/suitable_files.cpp
 	src/ui/git_options.cpp
 	src/ui/spec_completion.h
 	src/ui/directory_cache.cpp
@@ -1126,6 +1129,10 @@ add_executable(lesh_tests
 	tests/unit/ui_git_completion_tests.cpp
 	tests/unit/ui_git_refs_tests.cpp
 	tests/unit/ui_project_completion_tests.cpp
+	tests/unit/ui_suitable_files_tests.cpp
+	tests/unit/ui_man_options_tests.cpp
+	tests/unit/ui_docker_names_tests.cpp
+	tests/unit/ui_late_answer_tests.cpp
 	tests/unit/ui_usage_tests.cpp
 	tests/unit/leshper_hyperlink_tests.cpp
 	tests/unit/leshper_row_template_tests.cpp

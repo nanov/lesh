@@ -599,6 +599,7 @@ public:
 		_sources = 0;
 		_first_sources = 0;
 		_helped = false;
+		_suits.clear();
 		_inlined = false;
 		read_invocation(words, _line);
 		if (_line.erase || _line.path) {
@@ -646,6 +647,7 @@ public:
 						declare(at, view(one.label), view(one.description));
 					_nodes[at].before_no_files = _nodes[at].before_no_files || no_files;
 					_nodes[at].before_sources |= _sources | _first_sources;
+					suit(_nodes[at].before_suits);
 				} else {
 					for (const item& one : _items)
 						_operands.push_back(operand{at, one});
@@ -659,6 +661,7 @@ public:
 						here.no_files = here.no_files || no_files;
 					here.sources |= _sources;
 					here.first_sources |= _first_sources;
+					suit(here.suits);
 				}
 			}
 		}
@@ -704,9 +707,11 @@ public:
 			bool no_files = false;
 			// A helper's sources hold below, as the line's words do.
 			spec::sources helped = 0;
+			tl::small_string suits;
 			for (node_id m = n; m != spec::kNone; m = _nodes[m].parent) {
 				no_files = no_files || _nodes[m].no_files;
 				helped |= _nodes[m].sources;
+				append_suits(suits, view(_nodes[m].suits));
 			}
 			const auto fill_value = [&](spec::index v) {
 				for (node_id m = n; m != spec::kNone; m = _nodes[m].parent)
@@ -715,6 +720,7 @@ public:
 			};
 			const spec::sources rest_from = (no_files ? 0 : spec::file) | helped;
 			const spec::index rest = _b.value(rest_from);
+			_b.suits(rest, suits);
 			fill_value(rest);
 			_b.rest(n, rest);
 			// Where a subcommand may be named, the operands are offered beside
@@ -728,8 +734,10 @@ public:
 				if (first_no_files)
 					first_from &= ~spec::sources{spec::file};
 				first_from |= first_extra;
-				if (first_from != rest_from) {
+				if (first_from != rest_from || here.before_suits.length != 0) {
 					at_first = _b.value(first_from);
+					append_suits(suits, view(here.before_suits));
+					_b.suits(at_first, suits);
 					fill_value(at_first);
 				}
 				_b.positional(n, at_first);
@@ -761,6 +769,9 @@ private:
 		spec::sources sources = 0;
 		spec::sources before_sources = 0;
 		spec::sources first_sources = 0;
+		// The files that suit (`__fish_complete_suffix`), as `spec::value::suits`.
+		spec::text suits;
+		spec::text before_suits;
 		bool first_no_files = false;
 	};
 	struct level {
@@ -776,6 +787,22 @@ private:
 		                   static_cast<std::uint32_t>(s.size())};
 		_strings.append(s);
 		return t;
+	}
+
+	static void append_suits(tl::small_string& into, std::string_view more) {
+		if (more.empty())
+			return;
+		if (!into.empty())
+			into.push_back(' ');
+		into.append(more);
+	}
+	// The line's, behind what `into` has.
+	void suit(spec::text& into) {
+		if (_suits.empty())
+			return;
+		tl::small_string all{view(into)};
+		append_suits(all, _suits);
+		into = keep(all);
 	}
 
 	// The child of `parent` named `name`, made hidden if there is none.
@@ -866,6 +893,7 @@ private:
 	void forget_helpers() noexcept {
 		_sources = 0;
 		_first_sources = 0;
+		_suits.clear();
 		_helped = false;
 	}
 
@@ -946,6 +974,14 @@ private:
 			if (inner.substr(end).find_first_of(";|&") != std::string_view::npos)
 				return false;
 			(row->first ? _first_sources : _sources) |= row->from;
+			// `.ts`, `{.ts,.tsx}`; the word being typed may stand before it.
+			if (head == "__fish_complete_suffix")
+				for (std::string_view left = inner.substr(end); !left.empty();) {
+					const std::string_view one = left.substr(0, left.find_first_of(" \t{},'\""));
+					left.remove_prefix(std::min(one.size() + 1, left.size()));
+					if (one.size() > 1 && one.front() == '.' && one.find_first_of("$*?(\\/") == std::string_view::npos)
+						append_suits(_suits, one);
+				}
 			_helped = true;
 			_unhelped.push_back(' ');
 			i = close;
@@ -965,6 +1001,7 @@ private:
 			// besides them.
 			const spec::sources helped = _sources | _first_sources;
 			takes = _b.value((_items.empty() && helped == 0 && !no_files ? spec::file : 0) | helped);
+			_b.suits(takes, _suits);
 			for (const item& one : _items)
 				_b.choice(takes, view(one.label), view(one.description));
 		}
@@ -1422,6 +1459,7 @@ private:
 	// Phase 5: helpers, loops, functions, option presence.
 	spec::sources _sources = 0;        // the `-a` list's helpers, every operand
 	spec::sources _first_sources = 0;  // ... the first operand only
+	tl::small_string _suits;           // `__fish_complete_suffix`'s names
 	bool _helped = false;
 	tl::small_string _unhelped;
 	bool _looping = false;    // a loop's body is being kept

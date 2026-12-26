@@ -46,6 +46,9 @@ void base64_encode(std::string_view bytes, tl::small_string& out);
 // quotes, and the raw value. False at the end, and where it is malformed.
 [[nodiscard]] bool json_next_member(std::string_view object, std::size_t& at, std::string_view& key,
                                     std::string_view& value) noexcept;
+// The elements the same way, from `at` 0.
+[[nodiscard]] bool json_next_element(std::string_view array, std::size_t& at,
+                                     std::string_view& value) noexcept;
 // Element `index` of the array `array`, or empty.
 [[nodiscard]] std::string_view json_element(std::string_view array, std::size_t index) noexcept;
 // A string value, unescaped (`\uXXXX` and surrogate pairs included) into `out`.

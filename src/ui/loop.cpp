@@ -2306,9 +2306,20 @@ void event_loop::fire_waiting_completion(clock::time_point now, turn_result& res
 	if (*_completion_due > now || !_events.empty() || keys_waiting())
 		return;
 	_completion_due.reset();
-	if (!(_completion_for.computed_against == _state.gen) || !(_completion_for.cursor == _state.cursor))
+	const bool moved_on = !(_completion_for.computed_against == _state.gen)
+	                      || !(_completion_for.cursor == _state.cursor);
+	// A popup that is open followed the line there.
+	const bool late = _completion_late;
+	_completion_late = !moved_on || (late && _state.pager.open);
+	if (!_completion_late)
 		return;
 	++result.topics_drained;
+	if (late) {
+		_events.push_back(leshper::timer_fired{
+			leshper::k_completion_late,
+			leshper::intern_timer_action(*_registry, "popup_open_automatically")});
+		return;
+	}
 	_events.push_back(leshper::timer_fired{leshper::k_completion_waited, _completion_for.action});
 }
 
@@ -2656,8 +2667,10 @@ void event_loop::carry_out(const leshper::effects& produced) {
 				                  && wait.cursor == _completion_for.cursor;
 				// One wait for one line, from the first who asked; and a key's list is
 				// not turned into the popup of a pause.
-				if (!same)
+				if (!same) {
 					_completion_due = clock::now() + _completion_patience;
+					_completion_late = false;
+				}
 				if (!same || !wait.automatic)
 					_completion_for = wait;
 				// Such a Tab changed nothing on the screen, and no frame starts what it owes.
@@ -3295,7 +3308,7 @@ void event_loop::render() {
 		}
 		in.panel_pen = in.component_pen[0];
 	}
-	// THE MENU BELOW THE LINE (`menu.*`): its three pens, interned the first
+	// THE MENU BELOW THE LINE (`menu.*`): its pens, interned the first
 	// time it shows and resolved when the theme changes, copied per paint.
 	if (in.pager != nullptr && in.pager->showing() && !popup && _registry != nullptr) {
 		if (_menu_ids[0] == 0) {
@@ -3303,6 +3316,7 @@ void event_loop::render() {
 			(void)lesh_style_intern(_registry, "menu.selection", &_menu_ids[1]);
 			(void)lesh_style_intern(_registry, "menu.header", &_menu_ids[2]);
 			(void)lesh_style_intern(_registry, "menu.selection.text", &_menu_ids[3]);
+			(void)lesh_style_intern(_registry, "menu.danger", &_menu_ids[4]);
 			_theme.sync(_registry->styles, _registry->literal_pens);
 			apply_theme_overrides(_registry->styles);
 		}
@@ -3312,6 +3326,7 @@ void event_loop::render() {
 			_menu_pens.selected = _theme.over(_menu_ids[1], plain.selected);
 			_menu_pens.header = _theme.over(_menu_ids[2], plain.header);
 			_menu_pens.selected_text = _theme.over(_menu_ids[3], plain.selected_text);
+			_menu_pens.danger = _theme.over(_menu_ids[4], plain.entry);
 			_menu_pens_generation = _theme.generation();
 		}
 		in.pager_pen = _menu_pens;

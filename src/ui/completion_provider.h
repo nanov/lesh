@@ -51,10 +51,13 @@ typedef struct lesh_registry lesh_registry;
 
 namespace lesh::ui {
 
+class docker_names;
 class fish_completions;
 class git_completion;
 class git_refs;
+class man_options;
 class provider_sink;
+class suitable_files;
 
 using source_patience = leshper::want_completion::patience;
 
@@ -81,6 +84,7 @@ enum class provider_source : std::uint8_t {
 	core = 2,      // hand-written, shipped
 	fish = 3,      // a fish completion file
 	fallback = 4,  // the user's `*` provider
+	man = 5,       // the options of its manual page (#407)
 };
 
 // What a provider is asked.
@@ -205,6 +209,11 @@ public:
 	// What was added is an answer although this provider passes the question on
 	// (#407): the scripts of `yarn`, beside whatever a spec says of its commands.
 	virtual void answers_in_part() {}
+	// The rows from here on are listed under `title` where the list shows groups
+	// (`lesh.complete{ groups = true }`), or under none (#407).
+	virtual void section(std::string_view title) { (void)title; }
+	// The files that `suits` names (`spec::suits_a`) stand in front of the others.
+	virtual void suitable(std::string_view suits) { (void)suits; }
 	virtual void directories() = 0;
 	virtual void directories_in(std::string_view base) = 0;
 	virtual void commands() = 0;
@@ -279,6 +288,8 @@ public:
 	[[nodiscard]] fish_completions* fish() noexcept { return _fish.get(); }
 	// Git's own (git_completion.h), which may want a program run.
 	[[nodiscard]] git_completion& git() noexcept { return *_git; }
+	// Docker's containers and images (#407), which want the loop's poll.
+	[[nodiscard]] docker_names& docker() noexcept { return *_docker; }
 	// The names in repositories (#407). Reads nothing until it is asked.
 	[[nodiscard]] git_refs& refs() noexcept { return *_refs; }
 
@@ -297,11 +308,15 @@ public:
 	using owe_fn = void (*)(void* userdata) noexcept;
 	void on_work(owe_fn owe, void* userdata) noexcept;
 	bool idle_step();
-	// Reads one more piece of a large repository (#407), false when none is owed.
+	// Reads one more piece of a large repository or a manual page, or asks Docker
+	// (#407); false when none is owed.
 	// It starts no program, so it need not wait for one that runs.
 	bool read_step();
 	// `ready` is called when a source that a completion waits for has its answer.
 	void on_source_done(owe_fn ready, void* userdata) noexcept;
+
+	// Which files suit the word, where the source that answered did not say (#407).
+	[[nodiscard]] std::string_view suitable_for(const provider_request& request);
 
 	// Asks the tiers for `request`, in order. True when one answered, and
 	// `source` says which.
@@ -335,8 +350,13 @@ private:
 	tl::unique<fish_completions> _fish;
 	tl::unique<git_completion> _git;
 	tl::unique<git_refs> _refs;
+	tl::unique<docker_names> _docker;
+	tl::unique<man_options> _man;            // made by the first `-` nobody else knows
+	tl::unique<suitable_files> _suitable;  // made by the first list of files
 	owe_fn _owe = nullptr;
 	void* _owe_userdata = nullptr;
+	owe_fn _source_done = nullptr;
+	void* _source_done_userdata = nullptr;
 	lesh_registry* _editor = nullptr;
 	std::size_t _lookups = 0;
 };

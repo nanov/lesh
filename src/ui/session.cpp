@@ -16,6 +16,7 @@
 #include "ui/lua_complete_verbs.h"
 #include "ui/consoles.h"
 #include "ui/directory_cache.h"
+#include "ui/docker_names.h"
 #include "ui/editor_host.h"
 #include "ui/function_completion.h"
 #include "ui/git_completion.h"
@@ -1126,6 +1127,15 @@ session::session(runtime::shell_state& state, tl::buffer_pool& pool,
 		[](void* self, const lua::run_spec& spec, git_completion::done_fn done, void* userdata) {
 			session& me = *static_cast<session*>(self);
 			return me._loop.run_aside(spec, me._state, done, userdata);
+		},
+		this);
+	_completion_providers.docker().set_watch(
+		[](void* self, int fd, void (*readable)(void*), void* userdata) {
+			event_loop& loop = static_cast<session*>(self)->_loop;
+			if (fd >= 0)
+				return loop.attach_watch(fd, readable, userdata);
+			loop.detach_watch(userdata);
+			return true;
 		},
 		this);
 	_completion_providers.on_source_done(

@@ -3,7 +3,10 @@
 #include "ui/fish_completion.h"
 #include "ui/git_completion.h"
 #include "ui/git_refs.h"
+#include "ui/docker_names.h"
+#include "ui/man_options.h"
 #include "ui/spec_completion.h"
+#include "ui/suitable_files.h"
 
 #include <algorithm>
 
@@ -69,10 +72,11 @@ bool go_to(const provider_request& request, std::string_view value, tl::small_st
 
 provider_registry::provider_registry() noexcept
 	: _fish(tl::make_unique<fish_completions>()), _git(tl::make_unique<git_completion>()),
-	  _refs(tl::make_unique<git_refs>()) {
+	  _refs(tl::make_unique<git_refs>()), _docker(tl::make_unique<docker_names>()) {
 	register_core_providers(*this);
 	_git->set_fish(_fish.get());
 	set_core("git", _git.get());
+	set_core("docker", _docker.get());
 }
 
 provider_registry::~provider_registry() = default;
@@ -159,14 +163,24 @@ void provider_registry::on_work(owe_fn owe, void* userdata) noexcept {
 		_fish->defer_stores(owe, userdata);
 	_git->on_work(owe, userdata);
 	_refs->on_work(owe, userdata);
+	_docker->on_work(owe, userdata);
 }
 
 void provider_registry::on_source_done(owe_fn ready, void* userdata) noexcept {
 	_git->on_changes(ready, userdata);
 	_refs->on_read(ready, userdata);
+	_docker->on_read(ready, userdata);
+	_source_done = ready;
+	_source_done_userdata = userdata;
 }
 
-bool provider_registry::read_step() { return _refs->step(); }
+std::string_view provider_registry::suitable_for(const provider_request& request) {
+	if (_suitable == nullptr)
+		_suitable = tl::make_unique<suitable_files>();
+	return _suitable->for_word(request);
+}
+
+bool provider_registry::read_step() { return _refs->step() || _docker->step() || (_man != nullptr && _man->step()); }
 
 void provider_registry::word_begins(const provider_request& request) {
 	if (request.command() == "git")
@@ -182,6 +196,9 @@ void provider_registry::command_boundary() noexcept {
 		_fish->command_boundary();
 	_git->command_boundary();
 	_refs->command_boundary();
+	_docker->command_boundary();
+	if (_man != nullptr)
+		_man->command_boundary();
 }
 
 bool provider_registry::dispatch(const provider_request& request, provider_sink& sink,
@@ -216,6 +233,19 @@ bool provider_registry::dispatch(const provider_request& request, provider_sink&
 	if (_fallback.live() && _fallback.ask(request, sink)) {
 		source = provider_source::fallback;
 		return true;
+	}
+	// THE MANUAL PAGE, for an option of a command nobody knows (#407). Git's own
+	// source has said what there is to say of git.
+	if (request.prefix.starts_with('-') && _owe != nullptr && command != "git") {
+		if (_man == nullptr) {
+			_man = tl::make_unique<man_options>();
+			_man->on_work(_owe, _owe_userdata);
+			_man->on_read(_source_done, _source_done_userdata);
+		}
+		if (_man->complete(request, sink)) {
+			source = provider_source::man;
+			return true;
+		}
 	}
 	return false;
 }

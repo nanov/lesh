@@ -122,6 +122,37 @@ TEST_F(UiProjectCompletion, TargetsWithTheirText) {
 	EXPECT_EQ(offered("make clear"), (strings{"clear.c"})) << "nothing named so: perhaps a file";
 }
 
+TEST_F(UiProjectCompletion, TheSectionsOfAMakefileAndTheTargetsToTakeCareWith) {
+	put("Makefile",
+	    "first: x ## No section\n"
+	    "##@ Shipping\ndeploy: x ## Push it [prod]\ncheck: x ## Look at it\n"
+	    "##@ Cleaning \x1b[31m\nwipe: x ## Everything goes [DANGER]\nprod: x ## prod] [prod\n"
+	    "##@ Shipping\nannounce: x ## Tell them\n"
+	    "##@\nafter: x\ncheck: more\n");
+	EXPECT_EQ(offered("make "),
+	          (strings{"after", "announce", "check", "deploy", "first", "prod", "wipe"}));
+	const auto danger = static_cast<std::uint8_t>(lesh::leshper::pager_origin::danger);
+	const completion_result plain = ask("make ");
+	EXPECT_TRUE(plain.group_titles.empty());
+	for (const candidate& one : plain.candidates) {
+		EXPECT_EQ(one.group, 0) << std::string_view{one.text};
+		EXPECT_EQ(one.origin == danger, one.text == "deploy" || one.text == "wipe") << std::string_view{one.text};
+	}
+	// With the groups on, by section in the file's order.
+	lesh::leshper::completion_settings settings;
+	settings.groups = true;
+	completion_query query{"make ", 5};
+	query.settings = &settings;
+	completion_result result;
+	completer.complete(query, result);
+	strings rows;
+	for (const candidate& one : result.candidates)
+		rows.push_back(std::to_string(one.group) + " " + std::string{one.text});
+	EXPECT_EQ(rows, (strings{"0 after", "0 first", "128 announce", "128 check", "128 deploy", "129 prod",
+	                         "129 wipe"}));
+	EXPECT_EQ(result.group_titles, "Shipping\nCleaning  [31m\n");
+}
+
 TEST_F(UiProjectCompletion, TheMakefileThatMakeWouldRead) {
 	std::filesystem::create_directories(root + "/sub");
 	EXPECT_EQ(offered("make al"), strings{});

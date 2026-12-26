@@ -14,30 +14,46 @@ namespace lesh::ui {
 namespace {
 
 using leshper::pager_kind;
+using leshper::pager_origin;
 
-// Names with a text each, in the order of the file.
+// Names with a text each, in the order of the file, under the titles it has.
 class described_names {
 public:
 	void clear() noexcept {
-		_text.clear();
+		_text.assign("\n");
 		_rows.clear();
 		_places.clear();
+		_title = {};
 	}
-	void add(std::string_view name, std::string_view description) {
+	// The names from here on stand under `title`.
+	void under(std::string_view title) { _title = title.empty() ? run{} : keep(title); }
+	void add(std::string_view name, std::string_view description,
+	         pager_origin origin = pager_origin::none) {
 		if (!usable_name(name))
 			return;
 		std::uint32_t& place = _places[name];
 		if (place == 0) {
-			_rows.push_back({keep(name), {}});
+			_rows.push_back({keep(name), {}, _title, origin});
 			place = static_cast<std::uint32_t>(_rows.size());
 		}
-		if (row& one = _rows[place - 1]; one.description.length == 0)
+		if (row& one = _rows[place - 1]; one.description.length == 0 && !description.empty()) {
 			one.description = keep(description);
+			one.origin = origin;
+			one.title = _title;  // where it is explained is where it belongs
+		}
 	}
 	[[nodiscard]] bool empty() const noexcept { return _rows.empty(); }
 	void offer(provider_sink& sink) const {
-		for (const row& one : _rows)
-			sink.add(view(one.name), pager_kind::word, view(one.description));
+		std::uint32_t title = 0;
+		for (const row& one : _rows) {
+			if (one.title.at != title) {
+				title = one.title.at;
+				sink.section(view(one.title));
+			}
+			sink.add(view(one.name), pager_kind::word, view(one.description), one.origin);
+		}
+		if (title != 0)
+			sink.section({});
 	}
 
 private:
@@ -48,6 +64,8 @@ private:
 	struct row {
 		run name;
 		run description;
+		run title;
+		pager_origin origin = pager_origin::none;
 	};
 	run keep(std::string_view text) {
 		const run one{static_cast<std::uint32_t>(_text.size()), static_cast<std::uint32_t>(text.size())};
@@ -58,7 +76,8 @@ private:
 		return std::string_view{_text}.substr(one.at, one.length);
 	}
 
-	tl::small_string _text;
+	tl::small_string _text{"\n"};  // so that no run begins at 0, which is none
+	run _title;
 	tl::vector<row> _rows;
 	tl::name_table<std::uint32_t> _places;  // one more than the row
 };
@@ -315,7 +334,9 @@ private:
 			if (defining != 0)
 				continue;
 			if (line.starts_with('#')) {
-				// `##@ Build` is a heading.
+				// `##@ Build` is a heading, and an empty one ends the last.
+				if (whole && line.starts_with("##@"))
+					_targets.under(trimmed(line.substr(3)));
 				above = whole && line.starts_with("##") && !line.starts_with("##@")
 				            ? trimmed(line.substr(2))
 				            : std::string_view{};
@@ -338,6 +359,19 @@ private:
 			if (one.find_first_of("$*?[%~") == std::string_view::npos)
 				read(directory, one, request);
 		}
+	}
+
+	// `[prod]` or `[danger]` in a target's text.
+	[[nodiscard]] static bool marked(std::string_view text) noexcept {
+		for (std::size_t at = 0; (at = text.find('[', at)) != std::string_view::npos; ++at)
+			for (const std::string_view one : {"prod]", "danger]"})
+				if (text.size() - at > one.size()
+				    && std::equal(one.begin(), one.end(), text.begin() + static_cast<std::ptrdiff_t>(at) + 1,
+				                  [](char want, char c) {
+					                  return want == (c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c);
+				                  }))
+					return true;
+		return false;
 	}
 
 	// `one two: three ## text`.
@@ -373,7 +407,7 @@ private:
 			if (one.starts_with('.') && one.find('/') == std::string_view::npos)
 				continue;
 			if (one.find_first_of("$%()*?[\\") == std::string_view::npos)
-				_targets.add(one, text);
+				_targets.add(one, text, marked(text) ? pager_origin::danger : pager_origin::none);
 		}
 	}
 
