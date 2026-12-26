@@ -6604,7 +6604,7 @@ operated:
 	const bool pattern_join =
 		f.join_is_pattern && is_array && !ctx.double_quoted && !_keep_elements && !splitting && !f.lex &&
 		!f.eval && !(glob_switch == 1 || (glob_switch != 0 && _options.on(zsh_opt::opt::globsubst)));
-	if (!pattern_join && !joined && is_array && (one_string || f.has_join || (splitting && !f.at))) {
+	if (!pattern_join && !joined && is_array && (f.has_join || ((one_string || splitting) && !f.at))) {
 		const std::string_view w = join_words(words, f.has_join ? f.join : ifs_first());
 		words.truncate(0);
 		words.push(w);
@@ -6813,7 +6813,7 @@ operated:
 		split_done = true;
 	}
 	// 18: unique - the first of equal words kept.
-	if (f.unique && !pattern_join && words.size() > 1) {
+	if (f.unique && !pattern_join && !one_string && words.size() > 1) {
 		const auto count = static_cast<uint32_t>(words.size());
 		tl::vector<uint32_t> repeats;
 		find_repeats(count, 0, count, [&words](uint32_t i) { return words[i]; }, repeats);
@@ -6833,7 +6833,7 @@ operated:
 	// pairs, the index breaking ties, so the order is total and nothing
 	// allocates (std::stable_sort would, and the release link has no
 	// operator new for it).
-	if (f.sort && !pattern_join && is_array && words.size() > 1) {
+	if (f.sort && !pattern_join && !one_string && is_array && words.size() > 1) {
 		if (f.sort_index) {
 			if (f.sort_descending)
 				std::reverse(words.begin(), words.end());
