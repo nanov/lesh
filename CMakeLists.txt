@@ -227,6 +227,7 @@ add_library(lesh_leshtl INTERFACE
 	src/leshtl/arena_blocks.h
 	src/leshtl/clock.h
 	src/leshtl/decimal.h
+	src/leshtl/find_byte.h
 	src/leshtl/function_ref.h
 	src/leshtl/hash.h
 	src/leshtl/heap.h

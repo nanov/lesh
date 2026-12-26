@@ -20,6 +20,7 @@
 #include "runtime/signals.h"
 #include "runtime/zsh_function_folders.h"
 #include "leshtl/decimal.h"
+#include "leshtl/find_byte.h"
 #include "leshtl/nul_terminated.h"
 #include "substrate/assert.h"
 #include "substrate/char_utils.h"
@@ -8934,7 +8935,7 @@ tree_walking_executor::expand_assignment_parts_of(const tree& t, node_index word
 
 tree_walking_executor::assignment_parts
 tree_walking_executor::expand_assignment_parts(std::string_view text, tl::arena_blocks& blocks) {
-	const size_t eq = text.find('=');
+	const size_t eq = tl::find_byte(text, '=');
 	if (eq == std::string_view::npos)
 		return {};
 	assignment_parts parts;
@@ -8955,7 +8956,7 @@ tree_walking_executor::expand_assignment_parts(std::string_view text, tl::arena_
 	// to `foo`, and copying the name verbatim created a variable whose name held a
 	// backslash and a newline (quote-p.tst's 'line continuation in assignment').
 	const std::string_view raw_name = text.substr(0, eq);
-	if (raw_name.find('\\') == std::string_view::npos) {
+	if (tl::find_byte(raw_name, '\\') == std::string_view::npos) {
 		parts.name = raw_name;
 		return parts;
 	}

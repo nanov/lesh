@@ -7,8 +7,10 @@
 
 #include <gtest/gtest.h>
 
+#include <cstring>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -2468,4 +2470,21 @@ TEST_F(SubstringTest, NestedExpansionOperatesOnTheInnerResult) {
 		<< "the length of what the modifiers made";
 	EXPECT_TRUE(refused("echo ${$x}"));
 	EXPECT_TRUE(refused("echo ${${x}x}"));
+}
+
+// Every size on both sides of where copy_bytes hands over to memcpy, with the
+// bytes around the run left alone.
+TEST(ExpanderCopyBytes, CopiesTheRunAndNothingElse) {
+	for (size_t size = 0; size <= 40; ++size) {
+		std::string from(size, '\0');
+		for (size_t i = 0; i < size; ++i)
+			from[i] = static_cast<char>('A' + i);
+		// On the heap at its exact size, so that a read past it is seen.
+		const std::unique_ptr<char[]> exact{new char[size == 0 ? 1 : size]};
+		std::memcpy(exact.get(), from.data(), size);
+		std::string to(size + 2, '.');
+		lesh::runtime::copy_bytes(to.data() + 1, exact.get(), size);
+		EXPECT_EQ(to, "." + from + ".") << size;
+	}
+	lesh::runtime::copy_bytes(nullptr, nullptr, 0);
 }

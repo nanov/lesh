@@ -31,9 +31,32 @@ namespace lesh::runtime {
 // an empty view's data() may be null - a default string_view, or an empty
 // arena_array's extend(0) - and glibc declares memcpy's pointers nonnull even
 // for a size of zero, so Linux's UBSan stops on it where macOS's libc does not.
+// A run of up to sixteen bytes, which most are, is moved here, by two loads that
+// may overlap: the call cost more than the copy (#334).
 [[gnu::always_inline]] inline void copy_bytes(void* to, const void* from, size_t n) noexcept {
-	if (n != 0)
+	auto* const out = static_cast<char*>(to);
+	const auto* const in = static_cast<const char*>(from);
+	const auto two = [&]<typename word>(word) {
+		word first;
+		word last;
+		std::memcpy(&first, in, sizeof first);
+		std::memcpy(&last, in + n - sizeof last, sizeof last);
+		std::memcpy(out, &first, sizeof first);
+		std::memcpy(out + n - sizeof last, &last, sizeof last);
+	};
+	if (n > 16)
 		std::memcpy(to, from, n);
+	else if (n >= 8)
+		two(uint64_t{});
+	else if (n >= 4)
+		two(uint32_t{});
+	else if (n != 0) {
+		const char middle = in[n / 2];
+		const char last = in[n - 1];
+		out[0] = in[0];
+		out[n / 2] = middle;
+		out[n - 1] = last;
+	}
 }
 
 // Which occurrences ${x/pat/rep} replaces (#240).
