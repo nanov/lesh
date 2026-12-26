@@ -1103,11 +1103,22 @@ private:
 	[[nodiscard]] expansion_status expand_braces(std::string_view text, expand_context ctx,
 	                                             tl::arena_array<std::string_view>& out,
 	                                             uint32_t depth) noexcept;
-	// One generated word: counted against the cap, then expanded on.
+	// zsh's order for a word whose braces stand beside an array or a command
+	// substitution (#347): the expansions once, then the braces of each field.
+	struct brace_mark {
+		uint32_t at;
+		char c;  // `{`, `,`, `}`, or `.` for the first byte of a `..`
+	};
+	[[nodiscard]] bool braces_after_values(syntax::token_kind kind, std::string_view segment) const noexcept;
+	[[nodiscard, gnu::cold, gnu::noinline]] expansion_status expand_fields_then_braces(
+		std::string_view text, const tl::arena_array<brace_mark>& marks, expand_context ctx,
+		tl::arena_array<std::string_view>& out) noexcept;
+	// One generated word: counted against the cap, then expanded on; `last` when
+	// no other group is in the word it came from.
 	[[nodiscard]] expansion_status brace_word(std::string_view prefix, std::string_view middle,
 	                                          std::string_view suffix, expand_context ctx,
 	                                          tl::arena_array<std::string_view>& out,
-	                                          uint32_t depth) noexcept;
+	                                          uint32_t depth, bool last) noexcept;
 	// Words brace expansion has made for the current word; capped (#283).
 	size_t _brace_words = 0;
 	// The word of `${x:-{a,b}}` in zsh: braces in it make words of their own.
@@ -1213,9 +1224,11 @@ private:
 		std::string_view pbody, expand_context ctx, tl::arena_array<std::string_view>& out,
 		expansion_status& status) noexcept;
 	// Expands `text` to finished fields in `out` with the caller's field put
-	// aside, as expand_to_value does for one value.
+	// aside, as expand_to_value does for one value. `patterns` takes their
+	// pattern forms, or nothing when every field is its own.
 	void expand_isolated(std::string_view text, expand_context ctx,
 	                     tl::arena_array<std::string_view>& out,
+	                     tl::arena_array<std::string_view>& patterns,
 	                     expansion_status& status) noexcept;
 	// A `${...}` body the parse refused that is one of the forms not opening
 	// with a name: the switches (#351) and the index list (#348). False when
