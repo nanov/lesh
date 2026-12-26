@@ -310,7 +310,11 @@ TEST(MemoryLimitShell, AScriptOnStandardInputIsRefused) {
 }
 
 TEST(MemoryLimitShell, TheUtilitiesInTheShellEnd) {
-	for (const char* utility : {"grep b", "tail -n 2", "head -n -1", "tail -c 30000000"}) {
+	for (const char* utility : {
+#if defined(__APPLE__)
+			 "grep b",  // elsewhere it is the system's that runs, a process of its own
+#endif
+			 "tail -n 2", "head -n -1", "tail -c 30000000"}) {
 		const auto r = run_limited("zsh", std::string{"set -o leshnici\n"} + kProducer + " | " +
 		                                      utility + " >/dev/null\necho went-on\n");
 		EXPECT_EQ(r.status, 1) << utility << "\n" << r.out;
