@@ -665,6 +665,16 @@ void bind_accept_by_fallthrough(keymap& into) {
 	bind_notation(into, "<A-Right>", "accept_suggestion_or_forward_word");
 }
 
+// The keys of the terminal's own that zsh leaves alone and oh-my-zsh binds
+// (#418): the word keys with Ctrl, and PageUp and PageDown as `^P` and `^N`.
+void bind_terminal_keys(keymap& into) {
+	bind_notation(into, "<C-Right>", "accept_suggestion_or_forward_word");
+	bind_notation(into, "<C-Left>", "backward_word");
+	bind_notation(into, "<C-Del>", "kill_word");
+	bind_notation(into, "<PageUp>", "up_line_or_history");
+	bind_notation(into, "<PageDown>", "down_line_or_history");
+}
+
 // The text objects (#99 answer 2), in one place because operator-pending and
 // visual both want them: `diw` and `viw` are the same action reached from two
 // stacks, which is exactly what "an object is one action that sets the
@@ -715,6 +725,8 @@ void keymap_registry::install_defaults() {
 	// The four forward keys and the two word keys are #140's, and they are the
 	// same six in vi_insert: see `bind_accept_by_fallthrough`.
 	bind_accept_by_fallthrough(*emacs_map);
+	bind_terminal_keys(*emacs_map);
+	bind_notation(*emacs_map, "<A-Left>", "backward_word");  // zsh's, `<A-Right>`'s other half
 
 	// The emacs side of the ONE kill store (#99 answer 3): `C-y` reads what a
 	// kill wrote, which is the same table vi's `p` reads.
@@ -791,6 +803,7 @@ void keymap_registry::install_defaults() {
 	// in - and the four emacs keys are what a vi user's fingers reach for there
 	// anyway, which is why zsh's `viins` carries them too.
 	bind_accept_by_fallthrough(*insert_map);
+	bind_terminal_keys(*insert_map);
 
 	// --- vi_command: the repertoire (#99, #119, spec §6.5) ------------------
 	//

@@ -139,6 +139,8 @@ constexpr function_action kActions[] = {
 	{"vi-undo", "undo"},
 	{"upcase-word", "up_case_word"},
 	{"yank", "yank"},
+	{"yank-last-arg", "insert_last_word"},
+	{"insert-last-argument", "insert_last_word"},
 	{"vi-append-eol", "vi_append_at_line_end"},
 	{"vi-append-mode", "vi_append"},
 	{"vi-arg-digit", "vi_digit_argument"},

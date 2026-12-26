@@ -29,6 +29,7 @@
 #include "ui/shell_side.h"
 #include "ui/shell_state_knowledge.h"
 #include "ui/usage.h"
+#include "ui/word_actions.h"
 #include "ui/tty.h"
 #include "runtime/builtins.h"
 #include "runtime/diagnostic.h"
@@ -703,6 +704,13 @@ private:
 	static std::int32_t copy_kill_to_clipboard(lesh_editor* editor, const lesh_invocation* how,
 	                                           void* self);
 
+	// zsh's `insert-last-word` and `copy-prev-shell-word` (#418). Here because a
+	// word is the shell's, and the first reads the history.
+	static std::int32_t insert_last_word(lesh_editor* editor, const lesh_invocation* how,
+	                                     void* self);
+	static std::int32_t copy_previous_shell_word(lesh_editor* editor, const lesh_invocation* how,
+	                                             void* self);
+
 	// The prompt's own wake, dispatched by the loop's timer topic (#129's
 	// `lesh_timer_start`, §6.10's tick). A fourth action for the same reason the
 	// three above are here: it needs the session.
@@ -827,6 +835,15 @@ private:
 	std::int64_t _periodic_at = 0;
 
 	bool _cancelled = false;
+	// What `insert_last_word` put into the line, for the press after it: that one
+	// takes the word away again and goes a command further back.
+	struct last_word {
+		tl::small_string text;
+		std::size_t end = 0;        // the cursor it left
+		std::size_t entries = 0;    // how far back it went
+		std::uint64_t generation = 0;
+	};
+	last_word _last_word;
 	int _given_up = 0;  // the status of a trap that gave the line up
 	// Scratch for the accept action, and scratch for the prompt. Members so
 	// neither path allocates once the session is warm.
@@ -1283,6 +1300,8 @@ void session::register_line_actions() {
 		// is. Kill and yank never reach the system clipboard by themselves.
 		&session::copy_to_clipboard,
 		&session::copy_kill_to_clipboard,
+		&session::insert_last_word,
+		&session::copy_previous_shell_word,
 	};
 	static_assert(std::size(bodies) == std::size(session_action_names),
 	              "one body per name in session_action_names");
@@ -1346,11 +1365,18 @@ void session::bind_line_keys() {
 	// entered.
 	bind(leshper::keymap_registry::emacs, "<Tab>", "complete_word");
 	bind(leshper::keymap_registry::vi_insert, "<Tab>", "complete_word");
+	bind(leshper::keymap_registry::emacs, "<S-Tab>", "reverse_menu_complete");
+	bind(leshper::keymap_registry::vi_insert, "<S-Tab>", "reverse_menu_complete");
 
 	// zsh's `edit-command-line` has no default key; bash's `C-x C-e` and fish's
 	// Alt-e are what a hand reaches for, and both are free here.
 	bind(leshper::keymap_registry::emacs, "<C-x><C-e>", "edit_command_line");
 	bind(leshper::keymap_registry::emacs, "<A-e>", "edit_command_line");
+
+	// zsh's two keys for `insert-last-word`, and oh-my-zsh's for the other (#418).
+	bind(leshper::keymap_registry::emacs, "<A-.>", "insert_last_word");
+	bind(leshper::keymap_registry::emacs, "<A-_>", "insert_last_word");
+	bind(leshper::keymap_registry::emacs, "<A-m>", "copy_previous_shell_word");
 }
 
 bool session::prompt_variable(const void* ctx, std::string_view name, std::string_view& out) {
@@ -2301,6 +2327,73 @@ std::int32_t session::copy_kill_to_clipboard(lesh_editor* editor, const lesh_inv
 		return LESH_ERR_INVAL;
 	(void)me._loop.write_clipboard(me._accept_scratch.view());
 	return LESH_OK;
+}
+
+std::int32_t session::insert_last_word(lesh_editor* editor, const lesh_invocation* how,
+                                       void* self) {
+	session& me = *static_cast<session*>(self);
+	if (me._providers.history == nullptr)
+		return LESH_OK;
+	me.ensure_history_open();
+	last_word& last = me._last_word;
+	std::size_t cursor = 0;
+	if (lesh_cursor_get(editor, &cursor) != LESH_OK)
+		return LESH_ERR_INVAL;
+
+	// THE NEXT PRESS IS KNOWN BY THE LINE: the word is still there, before the
+	// cursor, and nothing but the write that put it there has changed the buffer.
+	const std::uint64_t now = me._loop.editor().gen.value();
+	std::size_t from = cursor;
+	std::size_t entries = 0;
+	const std::size_t size = last.text.size();
+	if (size != 0 && last.end == cursor && now - last.generation <= 1) {
+		me._accept_scratch.resize(size);
+		std::size_t copied = 0;
+		if (lesh_buffer_read(editor, cursor - size, cursor, me._accept_scratch.data(), size,
+		                     &copied) == LESH_OK
+		    && copied == size && me._accept_scratch == last.text) {
+			from = cursor - size;
+			entries = last.entries;
+		}
+	}
+
+	const tl::unique<history_cursor> walk = me._providers.history->open_cursor();
+	std::string_view entry;
+	for (std::size_t i = 0; i <= entries; ++i)
+		if (walk == nullptr || !walk->next(entry))
+			return LESH_OK;
+	const bool counted = how != nullptr && how->has_numeric_argument != 0;
+	// No such word in that command: the line stays, and the next press asks the
+	// same command again, as in zsh.
+	if (!history_word(entry, counted ? how->numeric_argument : 1, last.text)) {
+		last.text.clear();
+		return LESH_OK;
+	}
+	last.end = from + last.text.size();
+	last.entries = entries + 1;
+	last.generation = now;
+	const std::int32_t status =
+		lesh_buffer_replace(editor, from, cursor, last.text.data(), last.text.size());
+	return status == LESH_OK ? lesh_cursor_set(editor, last.end) : status;
+}
+
+std::int32_t session::copy_previous_shell_word(lesh_editor* editor, const lesh_invocation* how,
+                                               void* self) {
+	session& me = *static_cast<session*>(self);
+	std::size_t length = 0;
+	std::size_t cursor = 0;
+	if (lesh_buffer_length(editor, &length) != LESH_OK || lesh_cursor_get(editor, &cursor) != LESH_OK)
+		return LESH_ERR_INVAL;
+	me._accept_scratch.resize(length);
+	if (lesh_buffer_get(editor, me._accept_scratch.data(), length, &length) != LESH_OK)
+		return LESH_ERR_INVAL;
+	const bool counted = how != nullptr && how->has_numeric_argument != 0;
+	tl::small_string word;
+	if (!previous_shell_word(me._accept_scratch, cursor, counted ? how->numeric_argument : 1, word))
+		return LESH_OK;
+	const std::int32_t status =
+		lesh_buffer_replace(editor, cursor, cursor, word.data(), word.size());
+	return status == LESH_OK ? lesh_cursor_set(editor, cursor + word.size()) : status;
 }
 
 std::int32_t session::cancel_line(lesh_editor* editor, const lesh_invocation*, void* self) {

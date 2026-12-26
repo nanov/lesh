@@ -308,6 +308,8 @@ constexpr widget_row kLine[] = {
 	{"push-input", "push_line"},
 	{"vi-kill-eol", "vi_delete_to_line_end"},
 	{"yank", "yank"},
+	{"insert-last-word", "insert_last_word"},
+	{"copy-prev-shell-word", "copy_previous_shell_word"},
 	{"undo", "undo"},
 	{"vi-undo-change", "undo"},
 	{"redo", "redo"},

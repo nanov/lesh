@@ -861,6 +861,8 @@ add_library(lesh_ui STATIC
 	src/ui/editor_host.h
 	src/ui/usage.cpp
 	src/ui/usage.h
+	src/ui/word_actions.cpp
+	src/ui/word_actions.h
 	src/ui/history_picker.cpp
 	src/ui/history_picker.h
 	src/ui/history_search.cpp
@@ -1193,6 +1195,7 @@ add_executable(lesh_tests
 	tests/unit/fish_reference.cpp
 	tests/unit/ui_fish_spec_tests.cpp
 	tests/unit/ui_spec_cache_tests.cpp
+	tests/unit/ui_word_action_tests.cpp
 	tests/unit/ui_completion_spec_tests.cpp
 	tests/unit/ui_directory_cache_tests.cpp
 	tests/unit/ui_slow_paths_tests.cpp

@@ -49,7 +49,7 @@ the last column means it needs no new Lua function and no new setting.
 | `dirhistory` | Alt-Left/Right go back and forward, Alt-Up to the parent | `cd -N`, and a picker of visited folders | a list of places to go back to, and four keys. Alt-Right is `forward-word` in lesh and should stay | M | yes, as actions without keys |
 | `web-search` | `google words` opens the browser; 36 sites | nothing | one command with a table of sites | S | no: many new names |
 | `macos` | `ofd`, `cdf`, `pfd`, `tab`, `quick-look`, `rmdsstore` and others | nothing | `ofd`, `pfd` and `cdf` are used most; `tab` and `split` drive one terminal each | S, M | no: new names |
-| `vi-mode` | vi keys, a mode sign, the cursor's shape | `set -o vi` (`src/leshper/vi.cpp`), prompt module `mode`, the cursor's shape (`src/ui/terminal_integration.h`) | | | |
+| `vi-mode` | vi keys, a mode sign, the cursor's shape | `set -o vi` (`src/leshper/vi.cpp`), prompt module `mode`, the cursor's shape with `lesh.terminal{ cursor = true }` | | | |
 | `fzf` | Ctrl-T files, Ctrl-R history, Alt-C folders | Ctrl-R (`src/ui/history_picker.cpp`), `directory_picker` | a picker for files (M). `eval "$(fzf --zsh)"` is meant to keep working | M | yes, as an action without a key |
 | `zsh-autosuggestions` | the grey suggestion | `src/ui/reactors.cpp`, on by default | | | |
 | `zsh-syntax-highlighting` | colour as you type | `src/ui/reactors.cpp`, on by default | the `brackets` and `pattern` highlighters | M | brackets yes, patterns no |
