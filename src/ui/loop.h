@@ -1671,6 +1671,7 @@ private:
 		grapheme::width_policy width{};
 		leshper::style prompt_pen{};
 		leshper::style text_pen{};
+		std::uint16_t rows = 0;
 	};
 	retained_input _previous_input;
 

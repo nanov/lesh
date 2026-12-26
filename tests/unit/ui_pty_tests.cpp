@@ -12275,6 +12275,36 @@ TEST(UiPty, AnAcceptedLineIsWholeAndColouredHoweverFastItWasTyped) {
 	ASSERT_TRUE(leaves("\x1b[C\r", {"lesh-test>{2}echo {}5", "5"}));
 }
 
+// A suggestion that wraps, taken: the line is on the screen once. The frame that
+// shows it is as high as the one before or lower, and is painted over it.
+TEST(UiPty, ASuggestionThatWrapsLeavesNoCopyOfTheLineWhenItIsTaken) {
+	for (const char* taken : {"\x1b[C", "\x05"}) {
+		const scratch_home home{kRc};
+		shell_on_a_pty shell{home, "xterm-256color", nullptr, 30, 24};
+		ASSERT_TRUE(shell.alive());
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << "saw: " << shell.seen();
+		const auto shows = [&](std::initializer_list<std::string_view> rows) {
+			const bool settled = screen_reaches(shell, 30, 24, [&](const replayed_screen& screen) {
+				std::uint16_t at = 0;
+				for (const std::string_view row : rows)
+					if (screen.row(at++) != row)
+						return false;
+				return screen.row(at).empty();
+			});
+			EXPECT_TRUE(settled) << replayed_screen{shell.seen(), 30, 24}.dump();
+			return settled;
+		};
+		shell.type(": one two three four five six\r");
+		ASSERT_TRUE(shows({"lesh-test>: one two three four", " five six", "lesh-test>"}));
+		shell.type(": on");
+		ASSERT_TRUE(shows({"lesh-test>: one two three four", " five six",
+		                   "lesh-test>: one two three four", " five six"}));
+		shell.type(std::string{taken} + "!");
+		ASSERT_TRUE(shows({"lesh-test>: one two three four", " five six",
+		                   "lesh-test>: one two three four", " five six!"}));
+	}
+}
+
 // A suggestion nobody took is not part of the line, at Enter or at Ctrl-C.
 TEST(UiPty, ASuggestionThatWasNotTakenLeavesWithTheLine) {
 	const scratch_home home{kRc};
