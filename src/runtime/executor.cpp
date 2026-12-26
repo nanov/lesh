@@ -5937,9 +5937,43 @@ private:
 
 } // namespace
 
+// THE LAST CLOSE OF A FIFO DOES NOT ALWAYS WAKE ITS READER ON macOS (#491): a
+// `read` asleep when the writer closes can sleep on for good, though the next
+// `read` says end of file at once. dash, zsh and bash never see it, because
+// they catch SIGCHLD without SA_RESTART: the writer's exit ends the read, which
+// is then made again. This has the same done while a FIFO is read. A child that
+// ends between two reads has closed before the second begins, so none is missed.
+class ended_by_a_child : unwind_canary::guard {
+public:
+	explicit ended_by_a_child(bool fifo) noexcept {
+		if (!fifo || ::sigaction(SIGCHLD, nullptr, &_was) != 0)
+			return;
+		struct sigaction now = _was;
+		if ((_was.sa_flags & SA_SIGINFO) == 0) {
+			if (_was.sa_handler == SIG_IGN)
+				return;
+			if (_was.sa_handler == SIG_DFL)
+				now.sa_handler = [](int) {};
+		}
+		now.sa_flags &= ~SA_RESTART;
+		_changed = ::sigaction(SIGCHLD, &now, nullptr) == 0;
+	}
+	ended_by_a_child(const ended_by_a_child&) = delete;
+	ended_by_a_child& operator=(const ended_by_a_child&) = delete;
+	~ended_by_a_child() {
+		if (_changed)
+			(void)::sigaction(SIGCHLD, &_was, nullptr);
+	}
+
+private:
+	struct sigaction _was {};
+	bool _changed = false;
+};
+
 // What `fd` holds, and closes it: straight into the string, in one read for a
 // regular file and one more that finds its end.
 static void read_whole(int fd, const struct stat* st, tl::string& out) {
+	const ended_by_a_child wakes{st != nullptr && S_ISFIFO(st->st_mode)};
 	size_t have = 0;
 	out.resize(st != nullptr && S_ISREG(st->st_mode) ? static_cast<size_t>(st->st_size) + 1 : 4096);
 	for (;;) {
@@ -13417,6 +13451,8 @@ int tree_walking_executor::read_capture_file(const tree& inner, node_index redir
 		}
 		fd = moved;
 	}
+	struct stat st {};
+	const ended_by_a_child wakes{has_jobs() && ::fstat(fd, &st) == 0 && S_ISFIFO(st.st_mode)};
 	int status = 0;
 	char buffer[16384];
 	// A Ctrl-C at a prompt stops the read where a fork's child would have died
