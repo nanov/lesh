@@ -25,7 +25,7 @@ the last column means it needs no new Lua function and no new setting.
 | | Ctrl-Left/Right, Ctrl-Delete, PageUp/Down, Shift-Tab | the actions, on no key | the keys: Ctrl-Left/Right did nothing | S | yes |
 | | Esc-m `copy-prev-shell-word`, Esc-w `kill-region`, zsh's own Alt-. `insert-last-word` | nothing; `bindkey` names the widget and refuses | the two word widgets (S); a mark and region widgets for emacs mode (M) | S, M | yes |
 | | Esc-l runs `ls` | `bindkey -s`; Alt-l is `down_case_word`, as in zsh | nothing worth a default | | |
-| | Space as `magic-space` | binds, and types a space | **history expansion itself**: `!!`, `!$` and `!:s` are left as they are at the prompt | L | yes |
+| | Space as `magic-space` | binds, and types a space | **history expansion in the line editor**: `!!`, `!$` and `!:s` are left as they are there. The code is in `src/runtime/history_expand.cpp` (#347), and only a shell without the line editor calls it | M | yes |
 | `history` | 50,000 entries, dates, one history for all shells, duplicates and lines that begin with a space | `src/ui/history/`, on by default; `history` and `fc` with `-i -E -f -t` (`src/runtime/builtin_history.cpp`) | `HIST_STAMPS` (`history -i` does it), `history -c`; `hist_verify` has nothing to do without history expansion | S | yes |
 | `completion` | menu, either case, matches in the middle of a word, colours | `src/ui/completion*.cpp`, `lesh.complete`; `case = "smart"`, `fuzzy` and `menu = "select"` are the defaults | `-` and `_` as one letter, the waiting dots (lesh does not block, so not needed) | S | no: it needs a value for `case` |
 | `theme-and-appearance` | colour for `ls` and `diff`, `LS_COLORS` | lesh's `ls` and completion read `LS_COLORS` and `LSCOLORS`; `colors` is one of lesh's own functions | colour is off until asked: `ls` at a prompt is plain | S | no: a default changes |
@@ -85,8 +85,9 @@ Most use for the least work first.
 2. **`take` and `extract`** (S, free). Built.
 3. **The `sudo` action** (S, free, no key by default). Built.
 4. `copypath`, `copyfile`, `clipcopy`, `clippaste` (S, free).
-5. History expansion: `!!`, `!$`, `!:s`, then `magic-space` and `hist_verify`
-   (L, free). The largest gap in daily use; `sudo !!` is what people know.
+5. History expansion in the line editor: `!!`, `!$`, `!:s`, then `magic-space`
+   and `hist_verify` (M, free: #347 wrote the expansion, the editor has to call
+   it). The largest gap in daily use; `sudo !!` is what people know.
 6. Git's state, user and host in lesh's prompt (M).
 7. Alias packs: git first, then docker, kubectl, npm, brew (M, needs the shape).
 8. Default aliases, colour for `ls` and `grep`, coloured manual pages (S, each
