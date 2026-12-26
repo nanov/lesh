@@ -146,11 +146,11 @@ void leshper_binding_console::keymap_names(tl::vector<tl::small_string>& into) c
 }
 
 void leshper_binding_console::action_names(tl::vector<tl::small_string>& into) const {
-	// The registry's map is already ordered by name.
+	const tl::vector<std::string_view>& names = context().actions().actions.names();
 	into.clear();
-	into.reserve(context().actions().actions.size());
-	for (const auto& one : context().actions().actions)
-		into.emplace_back(one.first);
+	into.reserve(names.size());
+	for (const std::string_view one : names)
+		into.emplace_back(one);
 }
 
 runtime::binding_console::outcome

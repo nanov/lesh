@@ -19,6 +19,7 @@
 #include "leshper/vi.h"
 
 #include "leshper/abi.h"
+#include "leshper/default_actions.h"
 #include "substrate/numeric.h"
 #include "leshtl/heap.h"
 #include "leshtl/small_string.h"
@@ -1052,84 +1053,82 @@ std::int32_t vi_repeat(lesh_editor* editor, const lesh_invocation*, void* u) {
 
 // --- The table ---------------------------------------------------------------
 
-struct entry {
-	const char* name;
-	lesh_action_fn fn;
-};
-
-constexpr entry actions[] = {
+constexpr lesh::leshper::default_action actions[] = {
 	// motions
-	{"vi_backward_char", vi_backward_char},
-	{"vi_forward_char", vi_forward_char},
-	{"vi_line_up", vi_line_up},
-	{"vi_line_down", vi_line_down},
-	{"vi_up_line_or_history", vi_up_line_or_history},
-	{"vi_down_line_or_history", vi_down_line_or_history},
-	{"vi_first_nonblank", vi_first_nonblank},
-	{"vi_word_next", vi_word_next},
-	{"vi_word_prev", vi_word_prev},
-	{"vi_word_end", vi_word_end},
-	{"vi_blank_word_next", vi_blank_word_next},
-	{"vi_blank_word_prev", vi_blank_word_prev},
-	{"vi_blank_word_end", vi_blank_word_end},
-	{"vi_find_forward", vi_find_forward},
-	{"vi_find_backward", vi_find_backward},
-	{"vi_till_forward", vi_till_forward},
-	{"vi_till_backward", vi_till_backward},
-	{"vi_find_char_target", vi_find_char_target},
-	{"vi_find_repeat", vi_find_repeat},
-	{"vi_find_repeat_reverse", vi_find_repeat_reverse},
+	{".vi_backward_char", vi_backward_char},
+	{".vi_forward_char", vi_forward_char},
+	{".vi_line_up", vi_line_up},
+	{".vi_line_down", vi_line_down},
+	{".vi_up_line_or_history", vi_up_line_or_history},
+	{".vi_down_line_or_history", vi_down_line_or_history},
+	{".vi_first_nonblank", vi_first_nonblank},
+	{".vi_word_next", vi_word_next},
+	{".vi_word_prev", vi_word_prev},
+	{".vi_word_end", vi_word_end},
+	{".vi_blank_word_next", vi_blank_word_next},
+	{".vi_blank_word_prev", vi_blank_word_prev},
+	{".vi_blank_word_end", vi_blank_word_end},
+	{".vi_find_forward", vi_find_forward},
+	{".vi_find_backward", vi_find_backward},
+	{".vi_till_forward", vi_till_forward},
+	{".vi_till_backward", vi_till_backward},
+	{".vi_find_char_target", vi_find_char_target},
+	{".vi_find_repeat", vi_find_repeat},
+	{".vi_find_repeat_reverse", vi_find_repeat_reverse},
 	// counts
-	{"vi_digit_argument", vi_digit_argument},
-	{"vi_digit_or_line_start", vi_digit_or_line_start},
+	{".vi_digit_argument", vi_digit_argument},
+	{".vi_digit_or_line_start", vi_digit_or_line_start},
 	// operators and their verbs
-	{"vi_delete_operator", vi_delete_operator},
-	{"vi_change_operator", vi_change_operator},
-	{"vi_yank_operator", vi_yank_operator},
-	{"vi_operator_abort", vi_operator_abort},
-	{"vi_delete", vi_delete},
-	{"vi_change", vi_change},
-	{"vi_yank", vi_yank},
+	{".vi_delete_operator", vi_delete_operator},
+	{".vi_change_operator", vi_change_operator},
+	{".vi_yank_operator", vi_yank_operator},
+	{".vi_operator_abort", vi_operator_abort},
+	{".vi_delete", vi_delete},
+	{".vi_change", vi_change},
+	{".vi_yank", vi_yank},
 	// text objects
-	{"vi_object_inner_word", vi_object_inner_word},
-	{"vi_object_a_word", vi_object_a_word},
-	{"vi_object_inner_blank_word", vi_object_inner_blank_word},
-	{"vi_object_a_blank_word", vi_object_a_blank_word},
-	{"vi_object_inner_pair", vi_object_inner_pair},
-	{"vi_object_a_pair", vi_object_a_pair},
-	{"vi_line_object", vi_line_object},
+	{".vi_object_inner_word", vi_object_inner_word},
+	{".vi_object_a_word", vi_object_a_word},
+	{".vi_object_inner_blank_word", vi_object_inner_blank_word},
+	{".vi_object_a_blank_word", vi_object_a_blank_word},
+	{".vi_object_inner_pair", vi_object_inner_pair},
+	{".vi_object_a_pair", vi_object_a_pair},
+	{".vi_line_object", vi_line_object},
 	// the single-key edits
-	{"vi_delete_char", vi_delete_char},
-	{"vi_backward_delete_char", vi_backward_delete_char},
-	{"vi_substitute_char", vi_substitute_char},
-	{"vi_replace_char", vi_replace_char},
-	{"vi_replace_char_with", vi_replace_char_with},
-	{"vi_toggle_case", vi_toggle_case},
-	{"vi_delete_to_line_end", vi_delete_to_line_end},
-	{"vi_change_to_line_end", vi_change_to_line_end},
-	{"vi_yank_line", vi_yank_line},
-	{"vi_put_after", vi_put_after},
-	{"vi_put_before", vi_put_before},
+	{".vi_delete_char", vi_delete_char},
+	{".vi_backward_delete_char", vi_backward_delete_char},
+	{".vi_substitute_char", vi_substitute_char},
+	{".vi_replace_char", vi_replace_char},
+	{".vi_replace_char_with", vi_replace_char_with},
+	{".vi_toggle_case", vi_toggle_case},
+	{".vi_delete_to_line_end", vi_delete_to_line_end},
+	{".vi_change_to_line_end", vi_change_to_line_end},
+	{".vi_yank_line", vi_yank_line},
+	{".vi_put_after", vi_put_after},
+	{".vi_put_before", vi_put_before},
 	// mode entries
-	{"vi_insert_mode", vi_insert_mode},
-	{"vi_insert_at_line_start", vi_insert_at_line_start},
-	{"vi_append", vi_append},
-	{"vi_append_at_line_end", vi_append_at_line_end},
-	{"vi_open_below", vi_open_below},
-	{"vi_open_above", vi_open_above},
-	{"vi_command_mode", vi_command_mode},
-	{"vi_normal_reset", vi_normal_reset},
-	{"vi_visual_mode", vi_visual_mode},
-	{"vi_visual_exit", vi_visual_exit},
-	{"vi_visual_swap_ends", vi_visual_swap_ends},
-	{"vi_visual_delete", vi_visual_delete},
-	{"vi_visual_change", vi_visual_change},
-	{"vi_visual_yank", vi_visual_yank},
+	{".vi_insert_mode", vi_insert_mode},
+	{".vi_insert_at_line_start", vi_insert_at_line_start},
+	{".vi_append", vi_append},
+	{".vi_append_at_line_end", vi_append_at_line_end},
+	{".vi_open_below", vi_open_below},
+	{".vi_open_above", vi_open_above},
+	{".vi_command_mode", vi_command_mode},
+	{".vi_normal_reset", vi_normal_reset},
+	{".vi_visual_mode", vi_visual_mode},
+	{".vi_visual_exit", vi_visual_exit},
+	{".vi_visual_swap_ends", vi_visual_swap_ends},
+	{".vi_visual_delete", vi_visual_delete},
+	{".vi_visual_change", vi_visual_change},
+	{".vi_visual_yank", vi_visual_yank},
 	// repeat
-	{"vi_repeat", vi_repeat},
+	{".vi_repeat", vi_repeat},
 	// the emacs side of the one store
-	{"yank", yank},
+	{".yank", yank},
 };
+constexpr auto actions_index = lesh::leshper::index_default_actions(actions);
+constexpr lesh::leshper::default_action_set actions_set =
+	lesh::leshper::default_actions_of(actions, actions_index);
 
 } // namespace
 
@@ -1140,12 +1139,7 @@ vi_context* vi_context_create() { return tl::make<vi_context>(); }
 void vi_context_destroy(vi_context* self) noexcept { tl::destroy(self); }
 
 std::size_t register_vi_actions(::lesh_registry& reg, vi_context& self) {
-	std::size_t registered = 0;
-	for (const entry& one : actions) {
-		if (lesh_action_register(&reg, one.name, one.fn, &self) == LESH_OK)
-			++registered;
-	}
-	return registered;
+	return add_default_actions(reg, actions_set, &self);
 }
 
 } // namespace lesh::leshper

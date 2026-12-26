@@ -1256,39 +1256,41 @@ void session::register_line_actions() {
 	// check or a console registers as no-ops, and these are the bodies, in its
 	// order - a name added there without a body here, or here without a name
 	// there, fails the assertions below rather than a check warning later.
-	const lesh_action_fn bodies[] = {
-		&session::accept_line,
-		&session::cancel_line,
-		&session::end_of_file,
+	static constexpr leshper::default_action bodies[] = {
+		{".accept_line", &session::accept_line},
+		{".cancel_line", &session::cancel_line},
+		{".end_of_file", &session::end_of_file},
 		// BY NAME, resolved at expiry (see `lesh_timer_start`) - so this
 		// registration and the arming are independent, and a user who rebinds
 		// `prompt_tick` to their own action gets their own action ticked. That
 		// is the same rule a key follows, which is the point of routing the
 		// prompt's wake through the action table at all.
-		&session::prompt_tick,
+		{".prompt_tick", &session::prompt_tick},
 		// `zi` as a key (#251), bound to nothing: `bind '<M-c>' directory_picker`.
 		// It runs `zi` through `bind -x`'s door, so the line under it is kept,
 		// the prompt comes back in the new directory and nothing enters the
 		// history - fish's Alt-C, and zoxide's own advice for a key.
-		[](lesh_editor* editor, const lesh_invocation*, void*) -> std::int32_t {
+		{".directory_picker", [](lesh_editor* editor, const lesh_invocation*, void*) -> std::int32_t {
 			return lesh_run_shell_function(editor, kDirectoryPickerCommand);
-		},
+		}},
 		// zsh's `edit-command-line` (#374), through the same door: the editor
 		// runs with the terminal, and what it leaves in the file lands as one edit.
-		[](lesh_editor* editor, const lesh_invocation*, void*) -> std::int32_t {
+		{".edit_command_line", [](lesh_editor* editor, const lesh_invocation*, void*) -> std::int32_t {
 			return lesh_run_shell_function(editor, kEditCommandLine.data());
-		},
+		}},
 		// #410's opt-in copies, bound to nothing: OSC 52 through the loop's
 		// `write_clipboard`, framed, gated and capped as `lesh.term.clipboard`
 		// is. Kill and yank never reach the system clipboard by themselves.
-		&session::copy_to_clipboard,
-		&session::copy_kill_to_clipboard,
+		{".copy_to_clipboard", &session::copy_to_clipboard},
+		{".copy_kill_to_clipboard", &session::copy_kill_to_clipboard},
 	};
-	static_assert(std::size(bodies) == std::size(session_action_names),
+	static_assert(std::ranges::equal(bodies, session_action_names, [](const leshper::default_action& one, const char* name) {
+		              return std::string_view{one.name()} == name;
+	              }),
 	              "one body per name in session_action_names");
-	leshper::registry& actions = context_of(_loop.editor()).actions();
-	for (std::size_t i = 0; i < std::size(bodies); ++i)
-		lesh_action_register(&actions, session_action_names[i], bodies[i], this);
+	static constexpr auto index = leshper::index_default_actions(bodies);
+	static constexpr leshper::default_action_set set = leshper::default_actions_of(bodies, index);
+	leshper::add_default_actions(context_of(_loop.editor()).actions(), set, this);
 }
 
 // Called for each default keymap when it is first used (#354).
