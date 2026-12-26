@@ -275,7 +275,10 @@ TEST_F(StackRoom, ARaisedLimitGivesTheShellMoreRoom) {
 	EXPECT_GT(usual, 0);
 	EXPECT_GT(depth("ulimit -S -s 4096; "), 3 * usual);
 #if defined(__APPLE__)
-	EXPECT_EQ(depth("ulimit -S -s 512; "), usual);
+	// One level either way: the kernel puts random hex strings of its own above
+	// the stack, a leading zero makes one shorter, and where a level ends just
+	// there the same script gets one more or one less.
+	EXPECT_NEAR(depth("ulimit -S -s 512; "), usual, 1);
 #endif
 }
 
