@@ -2941,10 +2941,13 @@ builtin_result builtin_set(shell_state& state, char** argv) {
 			++cur;
 			if (!state.like_zsh())
 				continue;
-			if (cur[1] == nullptr)
-				return builtin_typeset(state, argv);
+			// For none the positional parameters are emptied too, and after another
+			// option, `set -e +`, that is all.
+			builtin_result listed{0};
+			if (cur[1] == nullptr && cur == argv + 1)
+				listed = builtin_typeset(state, argv);
 			state.set_positional(cur + 1);
-			return {0};
+			return listed;
 		}
 		if (has_bash_letter(cur[1]) && state.current_emulation().shell == emulation::bash) [[unlikely]] {
 			const size_t taken = apply_bash_word(state, cur + 1);
@@ -3065,12 +3068,14 @@ builtin_result builtin_set(shell_state& state, char** argv) {
 	// A lone `-` is not an operand: bash and dash end the options there and turn
 	// -x and -v off, POSIX's obsolescent spelling of `set +xv --` (#273 B-13).
 	// Alone it keeps the positional parameters, as `set --` does not.
-	// zsh ends the options and leaves the two on.
+	// zsh ends the options, leaves the two on and takes what follows, nothing
+	// included, as the operands.
 	if (!separator && argv[i] != nullptr && argv[i][0] == '-' && argv[i][1] == '\0') {
 		if (!state.like_zsh()) {
 			state.mutable_opts().trace = false;
 			state.mutable_opts().verbose = false;
 		}
+		separator = state.like_zsh();
 		++i;
 	}
 	if (argv[i] != nullptr || separator)

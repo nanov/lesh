@@ -76,3 +76,9 @@ v='a* b*'; n ${=~v}; n ${~=v}; n $=~v; n $~=v; n ${=v}
 n(){ echo "argc=$#"; printf '<%s>' "$@"; echo; }
 v='a b'; a=('x y' z); n $=v[1,3]; n $=a[1]; n "$=a[1]"; n $=#a; n ${=#a}
 
+
+--- set -- a b c; set + > /dev/null; print $#; set -- a b; set + c d; prin
+set -- a b c; set + > /dev/null; print $#; set -- a b; set + c d; print $# $1; set -- a b; set -e +; print $#
+
+--- set -- a b c; set -; print $#; set -- a b; set -u -; print $#; set -- 
+set -- a b c; set -; print $#; set -- a b; set -u -; print $#; set -- a b; set - x; print $# $1; set -- a b; set -e; print $#
