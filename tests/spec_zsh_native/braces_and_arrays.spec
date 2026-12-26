@@ -85,3 +85,18 @@ a=($'\xff\xfe{' $'\xff'); print -r -- ${^a}{x,y}$'\xff'
 
 --- a=($'\xff\xfe' $'\xff\xfe{1,2}' $'\xff\xfe,' $'\xff'); s=$'\xff\xfe}';
 a=($'\xff\xfe' $'\xff\xfe{1,2}' $'\xff\xfe,' $'\xff'); s=$'\xff\xfe}'; print -rl -- ${a}{1,2} {x,$s}$a "$s"{a,b}${^a}
+
+--- a=(1 2); print -r -- .$#a{h,c}
+a=(1 2); print -r -- .$#a{h,c}
+
+--- a=(1 2); s=xyz; print -r -- "$#a"{h,c} .$a(1){h,c} .$#a(1){h,c} $#a{,h
+a=(1 2); s=xyz; print -r -- "$#a"{h,c} .$a[1]{h,c} .$#a[1]{h,c} $#a{,h} ${#a}{h,c} $~s{h,c} $=s{h,c} $^a{h,c} x#a{h,c} x#s{h,c}
+
+--- setopt nonomatch; a=(1 2); s=xyz; print -r -- .$#s{h,c} $#a{1..2} {$#a
+setopt nonomatch; a=(1 2); s=xyz; print -r -- .$#s{h,c} $#a{1..2} {$#a,b}x {$+a,b}x .$+a{h,c} .$+s{h,c} $#{h,c} $#a{[1],[2]} \$#a{h,c}
+
+--- a=(1 2); print -r -- $$$#a{h,c} | tr -d 013-9
+a=(1 2); print -r -- $$$#a{h,c} | tr -d 013-9
+
+--- a=(1 2); print -r -- $$a{h,c} | tr -d 0-9
+a=(1 2); print -r -- $$a{h,c} | tr -d 0-9

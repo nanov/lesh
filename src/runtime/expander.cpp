@@ -9724,12 +9724,18 @@ expansion_status expander::brace_word(std::string_view prefix, std::string_view 
 		size_t at = before.size();
 		while (at > 0 && lesh::string_utils::is_valid_var_name_non_first_char(static_cast<unsigned char>(before[at - 1])))
 			--at;
-		if (at == 0 || at == before.size() || before[at - 1] != '$')
-			return std::string_view::npos;
+		if (at > 1 && (before[at - 1] == '#' || (before[at - 1] == '+' && at < before.size())) &&
+		    !_options.on(zsh_opt::opt::posixidentifiers))
+			--at;  // `$#a{h,c}`, and `$#{h,c}`
+		size_t dollars = 0;  // `$$a` is the process id and an `a`
+		while (dollars < at && before[at - 1 - dollars] == '$')
+			++dollars;
 		size_t escapes = 0;
-		while (escapes + 1 < at && before[at - 2 - escapes] == '\\')
+		while (escapes + dollars < at && before[at - 1 - dollars - escapes] == '\\')
 			++escapes;
-		return escapes % 2 == 0 ? at : std::string_view::npos;
+		return at < before.size() && dollars != 0 && (dollars - escapes % 2) % 2 == 1
+		           ? at
+		           : std::string_view::npos;
 	};
 	const auto wrapped = [this](std::string_view before, size_t at) {
 		char* const block = _blocks.take(before.size() + 2, 1);
