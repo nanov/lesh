@@ -3,6 +3,8 @@
 #include "runtime/glob.h"
 #include "runtime/zpattern.h"
 
+#include "substrate/grapheme.h"
+
 #include "temp_path.h"
 
 #include <gtest/gtest.h>
@@ -257,6 +259,41 @@ TEST(Pattern, PrefixMatchShortestAndLongest) {
 	// ${x#*/} versus ${x##*/} on "/a/b/c"
 	EXPECT_EQ(match_prefix("*/", "/a/b/c", /*longest=*/false), 1u);
 	EXPECT_EQ(match_prefix("*/", "/a/b/c", /*longest=*/true), 5u);
+}
+
+// The trims search for a plain text beside a `*` (#334): the answer is what
+// trying every split point gives.
+TEST(Pattern, APlainTrimIsWhatEverySplitPointGives) {
+	const char* const texts[] = {"", "a", "ab", "aab", "abab", "/a/b//c", "x.tar.gz", "\u00e9a/\u00e9b/",
+	                             "a*b*", "[a]", "a\\b", "\xc3", "a\xe2\x82"};
+	const char* const patterns[] = {"", "*", "a", "ab", "*a", "a*", "*a*", "*/", "/*", "*//*", ".*", "*.",
+	                                "*ab", "ab*", "**a", "a**", "*a*b", "\\*", "*\\*", "\\**", "a\\*b\\**",
+	                                "\\[*", "*\\]", "\\\\*", "?*", "*[a]", "\u00e9*", "*\u00e9", "zz*", "*zz"};
+	for (const std::string_view text : texts)
+		for (const std::string_view pattern : patterns) {
+			size_t prefix[2] = {no_match, no_match};
+			size_t suffix[2] = {no_match, no_match};
+			for (size_t at = 0;; at += lesh::grapheme::character_length(text, at)) {
+				if (pattern_match(pattern, text.substr(0, at))) {
+					prefix[1] = at;
+					if (prefix[0] == no_match)
+						prefix[0] = at;
+				}
+				if (pattern_match(pattern, text.substr(at))) {
+					suffix[0] = text.size() - at;
+					if (suffix[1] == no_match)
+						suffix[1] = text.size() - at;
+				}
+				if (at == text.size())
+					break;
+			}
+			for (const bool longest : {false, true}) {
+				EXPECT_EQ(match_prefix(pattern, text, longest), prefix[longest])
+					<< text << " # " << pattern << ' ' << longest;
+				EXPECT_EQ(match_suffix(pattern, text, longest), suffix[longest])
+					<< text << " % " << pattern << ' ' << longest;
+			}
+		}
 }
 
 TEST(Pattern, SuffixMatchShortestAndLongest) {
