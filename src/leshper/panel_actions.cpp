@@ -8,6 +8,7 @@
 // not an error.
 
 #include "leshper/abi.h"
+#include "leshper/default_actions.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -94,41 +95,34 @@ int32_t panel_forward_char(lesh_editor* e, const lesh_invocation*, void*) {
 	return panel_edit(e, LESH_PICKER_CURSOR_RIGHT);
 }
 
-struct builtin {
-	const char* name;
-	lesh_action_fn fn;
-};
-
 // Unbound outside a panel's own layer: a built-in panel's keymap binds them
 // (from step 4 on, ADR-0023 section 7); nothing in a mode's keymap does.
-constexpr builtin builtins[] = {
-	{"panel_next", panel_next},
-	{"panel_previous", panel_previous},
-	{"panel_next_page", panel_next_page},
-	{"panel_previous_page", panel_previous_page},
-	{"panel_accept", panel_accept},
-	{"panel_accept_line", panel_accept_line},
-	{"panel_pick", panel_pick},
-	{"panel_close", panel_close},
-	{"panel_view_next", panel_view_next},
-	{"panel_cycle_filter", panel_cycle_filter},
-	{"panel_self_insert", panel_self_insert},
-	{"panel_backward_delete_char", panel_backward_delete_char},
-	{"panel_backward_char", panel_backward_char},
-	{"panel_forward_char", panel_forward_char},
+constexpr lesh::leshper::default_action builtins[] = {
+	{".panel_next", panel_next},
+	{".panel_previous", panel_previous},
+	{".panel_next_page", panel_next_page},
+	{".panel_previous_page", panel_previous_page},
+	{".panel_accept", panel_accept},
+	{".panel_accept_line", panel_accept_line},
+	{".panel_pick", panel_pick},
+	{".panel_close", panel_close},
+	{".panel_view_next", panel_view_next},
+	{".panel_cycle_filter", panel_cycle_filter},
+	{".panel_self_insert", panel_self_insert},
+	{".panel_backward_delete_char", panel_backward_delete_char},
+	{".panel_backward_char", panel_backward_char},
+	{".panel_forward_char", panel_forward_char},
 };
+constexpr auto builtins_index = lesh::leshper::index_default_actions(builtins);
+constexpr lesh::leshper::default_action_set builtins_set =
+	lesh::leshper::default_actions_of(builtins, builtins_index);
 
 } // namespace
 
 namespace lesh::leshper {
 
 std::size_t register_panel_actions(lesh_registry& reg) {
-	std::size_t registered = 0;
-	for (const builtin& one : builtins) {
-		if (lesh_action_register(&reg, one.name, one.fn, nullptr) == LESH_OK)
-			++registered;
-	}
-	return registered;
+	return add_default_actions(reg, builtins_set);
 }
 
 } // namespace lesh::leshper

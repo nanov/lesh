@@ -322,10 +322,26 @@ public:
 	// (#119): `vi_command` and `vi_insert` as modes, and `vi_operator_pending`,
 	// `vi_visual`, `vi_find_char` and `vi_replace_char` as the four sub-modes
 	// pushed above them.
+	//
+	// Only the NAMES are made here (#354). A default keymap is filled the first
+	// time `find` is asked for it: a start needs none of them, and most sessions
+	// never use vi's.
 	void install_defaults();
 
+	// The host's own keys for the default keymaps: called with each one's name
+	// when it is filled, after its table, and at once for those that already are.
+	using host_keys = void (*)(std::string_view name, keymap& into);
+	void set_host_keys(host_keys keys);
+
 private:
-	tl::ordered_name_table<keymap> _maps;
+	struct slot {
+		keymap map;
+		void (*fill)(keymap& into) = nullptr;   // null once it ran, and for a user's
+		bool is_default = false;
+	};
+	// Mutable for the fill alone: what `find` answers is the same before and after.
+	mutable tl::ordered_name_table<slot> _maps;
+	host_keys _host_keys = nullptr;
 };
 
 // ---------------------------------------------------------------------------

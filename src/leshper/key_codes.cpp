@@ -246,7 +246,7 @@ int32_t lesh_action_id(lesh_registry* registry, const char* name, size_t name_le
 	if (registry == nullptr || (name == nullptr && name_len != 0) || out == nullptr)
 		return LESH_ERR_INVAL;
 	const std::string_view given{name, name_len};
-	if (registry->actions.find(given) == nullptr)
+	if (!registry->actions.find(given))
 		return LESH_ERR_NOTFOUND;
 	*out = intern(registry->action_ids, given);
 	return LESH_OK;
@@ -258,7 +258,7 @@ int32_t lesh_action_name(lesh_registry* registry, size_t index, char* out, size_
 		return LESH_ERR_INVAL;
 	if (index >= registry->actions.size())
 		return LESH_ERR_NOTFOUND;
-	return copy_name(registry->actions.at(index).first, out, capacity, length_out);
+	return copy_name(registry->actions.names()[index], out, capacity, length_out);
 }
 
 int32_t lesh_keymap_id(lesh_registry* registry, const char* name, size_t name_len, uint32_t* out) {

@@ -21,6 +21,7 @@
 // that hands `f` its target character in vi.
 
 #include "leshper/abi.h"
+#include "leshper/default_actions.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -514,54 +515,52 @@ int32_t picker_cancel(lesh_editor* editor, const lesh_invocation*, void*) {
 	return lesh_picker_close(editor);
 }
 
-struct builtin {
-	const char* name;
-	lesh_action_fn fn;
-};
-
 // snake_case, per #93.
 //
 // NOT BOUND OUTSIDE THE PAGER'S OWN KEYMAP, and deliberately. The keys that
 // OPEN a pager belong to the completer (#139) and to the suggestion-binding
 // ticket (#140); what is decided here is only what the keys inside one mean.
-constexpr builtin builtins[] = {
-	{"pager_next", pager_next},
-	{"pager_previous", pager_previous},
-	{"pager_next_row", pager_next_row},
-	{"pager_previous_row", pager_previous_row},
-	{"pager_accept", pager_accept},
-	{"pager_close", pager_close},
-	{"pager_confirm", pager_confirm},
-	{"pager_self_insert", pager_self_insert},
-	{"pager_backspace", pager_backspace},
-	{"popup_open_automatically", popup_open_automatically},
-	{"popup_dismiss", popup_dismiss},
-	{"pager_show_completions", pager_show_completions},
-	{"pager_show_history_matches", pager_show_history_matches},
-	{"pager_show_suggestions", pager_show_suggestions},
+constexpr lesh::leshper::default_action builtins[] = {
+	{".pager_next", pager_next},
+	{".pager_previous", pager_previous},
+	{".pager_next_row", pager_next_row},
+	{".pager_previous_row", pager_previous_row},
+	{".pager_accept", pager_accept},
+	{".pager_close", pager_close},
+	{".pager_confirm", pager_confirm},
+	{".pager_self_insert", pager_self_insert},
+	{".pager_backspace", pager_backspace},
+	{".popup_open_automatically", popup_open_automatically},
+	{".popup_dismiss", popup_dismiss},
+	{".pager_show_completions", pager_show_completions},
+	{".pager_show_history_matches", pager_show_history_matches},
+	{".pager_show_suggestions", pager_show_suggestions},
 	// #251's. `history_search` is what emacs's `<C-r>` opens; the rest are the
 	// picker keymap's.
-	{"history_search", history_search},
-	{"history_up", history_up},
-	{"picker_self_insert", picker_self_insert},
-	{"picker_backward_delete_char", picker_backward_delete_char},
-	{"picker_delete_char", picker_delete_char},
-	{"picker_backward_kill_word", picker_backward_kill_word},
-	{"picker_kill_to_start", picker_kill_to_start},
-	{"picker_kill_to_end", picker_kill_to_end},
-	{"picker_backward_char", picker_backward_char},
-	{"picker_forward_char", picker_forward_char},
-	{"picker_beginning_of_line", picker_beginning_of_line},
-	{"picker_end_of_line", picker_end_of_line},
-	{"picker_next", picker_next},
-	{"picker_previous", picker_previous},
-	{"picker_next_page", picker_next_page},
-	{"picker_previous_page", picker_previous_page},
-	{"picker_cycle_filter", picker_cycle_filter},
-	{"picker_accept", picker_accept},
-	{"picker_accept_line", picker_accept_line},
-	{"picker_cancel", picker_cancel},
+	{".history_search", history_search},
+	{".history_up", history_up},
+	{".picker_self_insert", picker_self_insert},
+	{".picker_backward_delete_char", picker_backward_delete_char},
+	{".picker_delete_char", picker_delete_char},
+	{".picker_backward_kill_word", picker_backward_kill_word},
+	{".picker_kill_to_start", picker_kill_to_start},
+	{".picker_kill_to_end", picker_kill_to_end},
+	{".picker_backward_char", picker_backward_char},
+	{".picker_forward_char", picker_forward_char},
+	{".picker_beginning_of_line", picker_beginning_of_line},
+	{".picker_end_of_line", picker_end_of_line},
+	{".picker_next", picker_next},
+	{".picker_previous", picker_previous},
+	{".picker_next_page", picker_next_page},
+	{".picker_previous_page", picker_previous_page},
+	{".picker_cycle_filter", picker_cycle_filter},
+	{".picker_accept", picker_accept},
+	{".picker_accept_line", picker_accept_line},
+	{".picker_cancel", picker_cancel},
 };
+constexpr auto builtins_index = lesh::leshper::index_default_actions(builtins);
+constexpr lesh::leshper::default_action_set builtins_set =
+	lesh::leshper::default_actions_of(builtins, builtins_index);
 
 } // namespace
 
@@ -570,12 +569,7 @@ constexpr builtin builtins[] = {
 namespace lesh::leshper {
 
 std::size_t register_pager_actions(lesh_registry& reg) {
-	std::size_t registered = 0;
-	for (const builtin& one : builtins) {
-		if (lesh_action_register(&reg, one.name, one.fn, nullptr) == LESH_OK)
-			++registered;
-	}
-	return registered;
+	return add_default_actions(reg, builtins_set);
 }
 
 } // namespace lesh::leshper

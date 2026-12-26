@@ -10,6 +10,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <string>
@@ -912,4 +913,118 @@ TEST(LeshperKeymapDispatch, TwoStatesShareNothingAndAContextIsSharedByCopy) {
 	const state copied = first;
 	EXPECT_TRUE(copied == first);
 	EXPECT_EQ(copied.context, first.context);
+}
+
+// --- the default keymaps are filled when they are first asked for (#354) ---------
+
+namespace {
+std::string_view action_on(const keymap* map, std::string_view notation) {
+	for (const keymap::entry& one : map->entries())
+		if (std::string_view{one.keys} == keys(notation))
+			return one.action;
+	return {};
+}
+
+int g_host_calls = 0;
+void host_keys_for_test(std::string_view name, keymap& into) {
+	++g_host_calls;
+	if (name == keymap_registry::vi_insert)
+		into.bind(keys("<C-m>"), "accept_line");
+	if (name == keymap_registry::picker)
+		into.bind(keys("<C-m>"), "accept_line");
+}
+} // namespace
+
+TEST(LeshperKeymapDefaults, TheHostsKeysJoinADefaultMapAtItsFirstUseAndNoOther) {
+	g_host_calls = 0;
+	keymap_registry maps;
+	maps.install_defaults();
+	ASSERT_NE(maps.find(keymap_registry::vi_insert), nullptr);   // filled before the host came
+	maps.set_host_keys(&host_keys_for_test);
+	EXPECT_EQ(g_host_calls, 1);
+	EXPECT_EQ(action_on(maps.find(keymap_registry::vi_insert), "<C-m>"), "accept_line");
+
+	// Listing the names fills nothing.
+	std::vector<std::string> names;
+	maps.names(names);
+	EXPECT_EQ(names.size(), 11u);
+	EXPECT_EQ(g_host_calls, 1);
+
+	// A first use fills once; a user's own map gets no host keys.
+	ASSERT_NE(maps.find(keymap_registry::emacs), nullptr);
+	ASSERT_NE(maps.find(keymap_registry::emacs), nullptr);
+	ASSERT_NE(maps.create("mine"), nullptr);
+	ASSERT_NE(maps.find("mine"), nullptr);
+	EXPECT_EQ(g_host_calls, 2);
+	EXPECT_TRUE(maps.find("mine")->empty());
+}
+
+TEST(LeshperKeymapDefaults, AMapMadeFromAnotherDoesNotSeeKeysBoundThereLater) {
+	keymap_registry maps;
+	maps.install_defaults();
+	// `history` has the picker's table as lesh ships it, not a user's changes.
+	maps.find(keymap_registry::picker)->bind(keys("<C-x>"), "undo");
+	EXPECT_EQ(action_on(maps.find(keymap_registry::history), "<C-x>"), "");
+	EXPECT_EQ(action_on(maps.find(keymap_registry::history), "<C-o>"), "panel_view_next");
+	// A copy of a map nobody used yet is a copy of its full table.
+	const keymap* const copy = maps.create("mine", keymap_registry::vi_command);
+	ASSERT_NE(copy, nullptr);
+	EXPECT_EQ(copy->entries().size(), maps.find(keymap_registry::vi_command)->entries().size());
+	EXPECT_FALSE(copy->empty());
+}
+
+// --- lesh's own actions are constant tables (#354) ----------------------------------
+
+namespace {
+int32_t replaced_action(lesh_editor*, const lesh_invocation*, void*) { return LESH_OK; }
+} // namespace
+
+TEST(LeshperActionTable, AReplacedDefaultKeepsItsOriginalBehindTheDot) {
+	registry reg;
+	register_builtin_actions(reg);
+	const auto kill = reg.actions.find("kill_line");
+	ASSERT_TRUE(kill);
+	EXPECT_STREQ(kill->name, "kill_line");
+	const std::size_t all = reg.actions.size();
+
+	int own = 0;
+	ASSERT_EQ(lesh_action_register(&reg, "kill_line", &replaced_action, &own), LESH_OK);
+	EXPECT_EQ(reg.actions.find("kill_line")->fn, &replaced_action);
+	EXPECT_EQ(reg.actions.find("kill_line")->userdata, &own);
+	EXPECT_EQ(reg.actions.find(".kill_line")->fn, kill->fn);
+	EXPECT_STREQ(reg.actions.find(".kill_line")->name, ".kill_line");
+	EXPECT_EQ(reg.actions.size(), all);   // one name, listed once
+}
+
+TEST(LeshperActionTable, ARemovedDefaultIsGoneWithItsOriginalUntilItIsMadeAgain) {
+	registry reg;
+	register_builtin_actions(reg);
+	const std::size_t all = reg.actions.size();
+	ASSERT_EQ(lesh_action_unregister(&reg, "undo"), LESH_OK);
+	EXPECT_FALSE(reg.actions.find("undo"));
+	EXPECT_FALSE(reg.actions.find(".undo"));
+	EXPECT_EQ(reg.actions.size(), all - 2);
+	EXPECT_EQ(lesh_action_unregister(&reg, "undo"), LESH_ERR_NOTFOUND);
+
+	// The first definition after that is the original again.
+	ASSERT_EQ(lesh_action_register(&reg, "undo", &replaced_action, nullptr), LESH_OK);
+	EXPECT_EQ(reg.actions.find(".undo")->fn, &replaced_action);
+	EXPECT_EQ(reg.actions.size(), all);
+}
+
+TEST(LeshperActionTable, EveryShippedActionIsFoundAndListedInNameOrder) {
+	state s;
+	const action_table& actions = context_of(s).actions().actions;
+	const auto& names = actions.names();
+	EXPECT_EQ(names.size(), 328u);   // 164 and their originals
+	EXPECT_TRUE(std::is_sorted(names.begin(), names.end()));
+	EXPECT_EQ(std::adjacent_find(names.begin(), names.end()), names.end());
+	for (const std::string_view name : names) {
+		const auto found = actions.find(name);
+		ASSERT_TRUE(found) << std::string{name};
+		EXPECT_EQ(std::string_view{found->name}, name);
+		EXPECT_NE(found->fn, nullptr);
+	}
+	for (const std::string_view none : {"", ".", "..undo", "und", "undoo"})
+		EXPECT_FALSE(actions.find(none)) << std::string{none};
 }

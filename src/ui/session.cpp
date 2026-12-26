@@ -625,7 +625,7 @@ public:
 
 private:
 	void register_line_actions();
-	void bind_line_keys();
+	static void bind_line_keys(std::string_view name, leshper::keymap& into);
 	void refresh_prompt();
 	// Its two halves: what every way out of a command settles, and the prompts.
 	void command_boundary();
@@ -1050,7 +1050,7 @@ session::session(runtime::shell_state& state, tl::buffer_pool& pool,
 	// boundary so the order is the one it was: below everything a binding registers.
 	apply_editor_settings();
 	register_line_actions();
-	bind_line_keys();
+	context_of(_loop.editor()).keymaps().set_host_keys(&bind_line_keys);
 	// THE HOST, LENT TO THE REGISTRY (#135, #139, re-seated by #168 Phase B).
 	// `knowledge` and `completion` were two borrowed pointers here; they are one
 	// now, on the same terms - null would be "no host attached", the owner
@@ -1276,55 +1276,60 @@ void session::register_line_actions() {
 	// check or a console registers as no-ops, and these are the bodies, in its
 	// order - a name added there without a body here, or here without a name
 	// there, fails the assertions below rather than a check warning later.
-	const lesh_action_fn bodies[] = {
-		&session::accept_line,
-		&session::cancel_line,
-		&session::end_of_file,
+	static constexpr leshper::default_action bodies[] = {
+		{".accept_line", &session::accept_line},
+		{".cancel_line", &session::cancel_line},
+		{".end_of_file", &session::end_of_file},
 		// BY NAME, resolved at expiry (see `lesh_timer_start`) - so this
 		// registration and the arming are independent, and a user who rebinds
 		// `prompt_tick` to their own action gets their own action ticked. That
 		// is the same rule a key follows, which is the point of routing the
 		// prompt's wake through the action table at all.
-		&session::prompt_tick,
+		{".prompt_tick", &session::prompt_tick},
 		// `zi` as a key (#251), bound to nothing: `bind '<M-c>' directory_picker`.
 		// It runs `zi` through `bind -x`'s door, so the line under it is kept,
 		// the prompt comes back in the new directory and nothing enters the
 		// history - fish's Alt-C, and zoxide's own advice for a key.
-		[](lesh_editor* editor, const lesh_invocation*, void*) -> std::int32_t {
+		{".directory_picker", [](lesh_editor* editor, const lesh_invocation*, void*) -> std::int32_t {
 			return lesh_run_shell_function(editor, kDirectoryPickerCommand);
-		},
+		}},
 		// zsh's `edit-command-line` (#374), through the same door: the editor
 		// runs with the terminal, and what it leaves in the file lands as one edit.
-		[](lesh_editor* editor, const lesh_invocation*, void*) -> std::int32_t {
+		{".edit_command_line", [](lesh_editor* editor, const lesh_invocation*, void*) -> std::int32_t {
 			return lesh_run_shell_function(editor, kEditCommandLine.data());
-		},
+		}},
 		// #410's opt-in copies, bound to nothing: OSC 52 through the loop's
 		// `write_clipboard`, framed, gated and capped as `lesh.term.clipboard`
 		// is. Kill and yank never reach the system clipboard by themselves.
-		&session::copy_to_clipboard,
-		&session::copy_kill_to_clipboard,
-		&session::insert_last_word,
-		&session::copy_previous_shell_word,
-		&session::toggle_sudo,
+		{".copy_to_clipboard", &session::copy_to_clipboard},
+		{".copy_kill_to_clipboard", &session::copy_kill_to_clipboard},
+		{".insert_last_word", &session::insert_last_word},
+		{".copy_previous_shell_word", &session::copy_previous_shell_word},
+		{".toggle_sudo", &session::toggle_sudo},
 	};
-	static_assert(std::size(bodies) == std::size(session_action_names),
+	static_assert(std::ranges::equal(bodies, session_action_names, [](const leshper::default_action& one, const char* name) {
+		              return std::string_view{one.name()} == name;
+	              }),
 	              "one body per name in session_action_names");
-	leshper::registry& actions = context_of(_loop.editor()).actions();
-	for (std::size_t i = 0; i < std::size(bodies); ++i)
-		lesh_action_register(&actions, session_action_names[i], bodies[i], this);
+	static constexpr auto index = leshper::index_default_actions(bodies);
+	static constexpr leshper::default_action_set set = leshper::default_actions_of(bodies, index);
+	leshper::add_default_actions(context_of(_loop.editor()).actions(), set, this);
 }
 
-void session::bind_line_keys() {
-	leshper::keymap_registry& maps = context_of(_loop.editor()).keymaps();
-	const auto bind = [&](std::string_view map_name, const char* notation,
-	                      std::string_view action) {
-		leshper::keymap* map = maps.find(map_name);
+// Called for each default keymap when it is first used (#354).
+void session::bind_line_keys(std::string_view name, leshper::keymap& into) {
+	using leshper::keymap_registry;
+	const bool emacs = name == keymap_registry::emacs;
+	const bool insert = name == keymap_registry::vi_insert;
+	if (!emacs && !insert && name != keymap_registry::vi_command)
+		return;
+	const auto bind = [&](const char* notation, std::string_view action) {
 		tl::small_string encoded;
-		if (map == nullptr || !leshper::parse_key_notation(notation, encoded)) {
+		if (!leshper::parse_key_notation(notation, encoded)) {
 			LESH_ASSERT(false && "a default binding does not parse");
 			return;
 		}
-		map->bind(encoded, action);
+		into.bind(encoded, action);
 	};
 
 	// ENTER IS BOTH `<C-m>` AND `<C-j>`, and both are required. The key sends
@@ -1345,17 +1350,14 @@ void session::bind_line_keys() {
 	// The autosuggestion accept keys are #140's and UNDECIDED, so nothing is bound
 	// to `accept_autosuggestion` - a registered name with no key, which is exactly
 	// what an rc file binds.
-	for (const std::string_view map_name : {leshper::keymap_registry::emacs,
-	                                        leshper::keymap_registry::vi_insert,
-	                                        leshper::keymap_registry::vi_command}) {
-		bind(map_name, "<C-m>", "accept_line");
-		bind(map_name, "<C-j>", "accept_line");
-	}
+	bind("<C-m>", "accept_line");
+	bind("<C-j>", "accept_line");
+	if (!emacs && !insert)
+		return;
 	// Ctrl-D is zsh's `delete-char-or-list` (owner, 2026-12-20): the character
 	// under the cursor, the list at the end of the line, and `end_of_file` - with
 	// its ignoreeof rule - on an empty one.
-	bind(leshper::keymap_registry::emacs, "<C-d>", "delete_char_or_list");
-	bind(leshper::keymap_registry::vi_insert, "<C-d>", "delete_char_or_list");
+	bind("<C-d>", "delete_char_or_list");
 
 	// TAB COMPLETES, and it is bound HERE rather than in keymap.cpp's default
 	// tables for the same reason `accept_line` is: a completion needs a
@@ -1367,20 +1369,20 @@ void session::bind_line_keys() {
 	// NOT IN `vi_command`: Tab there is not an insertion, and vi's own repertoire
 	// has no completion verb. Insert mode has it, which is where text is being
 	// entered.
-	bind(leshper::keymap_registry::emacs, "<Tab>", "complete_word");
-	bind(leshper::keymap_registry::vi_insert, "<Tab>", "complete_word");
-	bind(leshper::keymap_registry::emacs, "<S-Tab>", "reverse_menu_complete");
-	bind(leshper::keymap_registry::vi_insert, "<S-Tab>", "reverse_menu_complete");
+	bind("<Tab>", "complete_word");
+	bind("<S-Tab>", "reverse_menu_complete");
 
 	// zsh's `edit-command-line` has no default key; bash's `C-x C-e` and fish's
 	// Alt-e are what a hand reaches for, and both are free here.
-	bind(leshper::keymap_registry::emacs, "<C-x><C-e>", "edit_command_line");
-	bind(leshper::keymap_registry::emacs, "<A-e>", "edit_command_line");
+	if (emacs) {
+		bind("<C-x><C-e>", "edit_command_line");
+		bind("<A-e>", "edit_command_line");
 
-	// zsh's two keys for `insert-last-word`, and oh-my-zsh's for the other (#418).
-	bind(leshper::keymap_registry::emacs, "<A-.>", "insert_last_word");
-	bind(leshper::keymap_registry::emacs, "<A-_>", "insert_last_word");
-	bind(leshper::keymap_registry::emacs, "<A-m>", "copy_previous_shell_word");
+		// zsh's two keys for `insert-last-word`, and oh-my-zsh's for the other (#418).
+		bind("<A-.>", "insert_last_word");
+		bind("<A-_>", "insert_last_word");
+		bind("<A-m>", "copy_previous_shell_word");
+	}
 }
 
 bool session::prompt_variable(const void* ctx, std::string_view name, std::string_view& out) {

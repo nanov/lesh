@@ -552,6 +552,7 @@ add_library(lesh_leshper STATIC
 	src/leshper/banner.h
 	src/leshper/completion_settings.h
 	src/leshper/abi.h
+	src/leshper/default_actions.h
 	src/leshper/builtin_actions.cpp
 	src/leshper/decoration.cpp
 	src/leshper/decoration.h

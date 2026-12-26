@@ -30,6 +30,7 @@
 
 #include "leshper/completion_settings.h"
 #include "leshper/abi.h"
+#include "leshper/default_actions.h"
 #include "leshper/effect.h"
 #include "leshper/event.h"
 #include "leshper/host.h"
@@ -44,6 +45,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string_view>
 
 namespace lesh::leshper {
@@ -126,6 +128,49 @@ struct pushed_line {
 	std::size_t cursor = 0;
 };
 
+// The actions by name: lesh's own from their constant tables, and in front of
+// those what a user or the host registered, replaced or removed (#354).
+class action_table {
+public:
+	struct action {
+		lesh_action_fn fn = nullptr;
+		void* userdata = nullptr;
+		// NUL-terminated, as an invocation hands it to the action.
+		const char* name = nullptr;
+	};
+
+	[[nodiscard]] std::optional<action> find(std::string_view name) const noexcept;
+	// `name` has no dot. The first definition is `.name` too, for good.
+	void define(std::string_view name, lesh_action_fn fn, void* userdata);
+	// With its original. False when there is none.
+	bool remove(std::string_view name);
+	void add_defaults(const default_action_set& set, void* userdata);
+
+	// All of them in name order, the originals too. For a listing: the first call
+	// after a change sorts.
+	[[nodiscard]] std::size_t size() const { return names().size(); }
+	[[nodiscard]] const tl::vector<std::string_view>& names() const;
+
+private:
+	struct entry {
+		lesh_action_fn fn = nullptr;   // null for one of lesh's own that was removed
+		void* userdata = nullptr;
+		tl::small_string name;
+	};
+	struct defaults {
+		default_action_set set;
+		void* userdata = nullptr;
+	};
+
+	[[nodiscard]] std::optional<action> find_default(std::string_view name) const noexcept;
+
+	std::array<defaults, 5> _defaults{};
+	std::size_t _default_sets = 0;
+	tl::name_table<entry> _own;
+	mutable tl::vector<std::string_view> _names;
+	mutable bool _listed = false;
+};
+
 } // namespace lesh::leshper
 
 // ---------------------------------------------------------------------------
@@ -144,15 +189,6 @@ struct pushed_line {
 // belongs to whoever registered it - the binding, which outlives the registry
 // or takes it down with it.
 struct lesh_registry {
-	struct action_entry {
-		lesh_action_fn fn = nullptr;
-		void* userdata = nullptr;
-		// The name it is filed under, again, NUL-terminated: what an invocation
-		// hands the action as `action_name`. The table's own copy of a name is
-		// bytes with no terminator.
-		lesh::tl::small_string name;
-	};
-
 	struct reactor_entry {
 		lesh_reactor_fn fn = nullptr;
 		void* userdata = nullptr;
@@ -181,7 +217,7 @@ struct lesh_registry {
 	// Looked up by `std::string_view` and listed in name order (#350 stage 6b:
 	// they were `std::map`s with `std::less<>`). Dispatch happens once per
 	// keystroke and has no business allocating; a lookup hashes the name.
-	lesh::tl::ordered_name_table<action_entry> actions;
+	lesh::leshper::action_table actions;
 	lesh::tl::ordered_name_table<reactor_entry> reactors;
 
 	// Bumped whenever `reactors` changes shape or content.
@@ -812,7 +848,8 @@ private:
 [[nodiscard]] bool handle_is_live(const editor_handle* handle) noexcept;
 [[nodiscard]] bool token_is_live(const request_token* token) noexcept;
 
-// Registers the built-in actions (F-13), through the ABI and by no other route.
+// Hands the registry the built-in actions (F-13), a constant table of functions
+// that reach the editor through the ABI and by no other route (default_actions.h).
 //
 // Defined in builtin_actions.cpp, which includes abi.h and nothing else from
 // this module. Answers how many were registered.

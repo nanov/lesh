@@ -1328,26 +1328,15 @@ int32_t lesh_action_register(lesh_registry* registry, const char* name,
 	if (!lesh::is_snake_case(given))
 		return LESH_ERR_INVAL;
 
-	const auto found = registry->actions.find(given);
-	if (found == nullptr) {
-		// First definition: it is also the unshadowable original, forever.
-		registry->actions.try_emplace(given, lesh_registry::action_entry{fn, userdata, given});
-		lesh::tl::small_string original{"."};
-		original.append(given);
-		registry->actions.try_emplace(original,
-		                              lesh_registry::action_entry{fn, userdata, original});
-		return LESH_OK;
-	}
 	// #101: re-sourcing an rc file replaces, idempotently.
-	found->fn = fn;
-	found->userdata = userdata;
+	registry->actions.define(given, fn, userdata);
 	return LESH_OK;
 }
 
 int32_t lesh_action_exists(lesh_registry* registry, const char* name, int32_t* out) {
 	if (registry == nullptr || name == nullptr || out == nullptr)
 		return LESH_ERR_INVAL;
-	*out = registry->actions.find(std::string_view{name}) != nullptr ? 1 : 0;
+	*out = registry->actions.find(std::string_view{name}) ? 1 : 0;
 	return LESH_OK;
 }
 
@@ -1356,7 +1345,7 @@ int32_t lesh_action_lookup(lesh_registry* registry, const char* name, lesh_actio
 	if (registry == nullptr || name == nullptr || fn_out == nullptr || userdata_out == nullptr)
 		return LESH_ERR_INVAL;
 	const auto found = registry->actions.find(std::string_view{name});
-	if (found == nullptr)
+	if (!found)
 		return LESH_ERR_NOTFOUND;
 	*fn_out = found->fn;
 	*userdata_out = found->userdata;
@@ -1369,14 +1358,7 @@ int32_t lesh_action_unregister(lesh_registry* registry, const char* name) {
 	const std::string_view given{name};
 	if (!given.empty() && given[0] == '.')
 		return LESH_ERR_REFUSED;
-	const auto found = registry->actions.find(given);
-	if (found == nullptr)
-		return LESH_ERR_NOTFOUND;
-	registry->actions.erase(given);
-	lesh::tl::small_string original{"."};
-	original.append(given);
-	registry->actions.erase(original);
-	return LESH_OK;
+	return registry->actions.remove(given) ? LESH_OK : LESH_ERR_NOTFOUND;
 }
 
 int32_t lesh_action_invoke(lesh_editor* editor, const char* name,
@@ -1391,7 +1373,7 @@ int32_t lesh_action_invoke(lesh_editor* editor, const char* name,
 		return LESH_ERR_RECURSION;
 
 	const auto found = editor->registry->actions.find(std::string_view{name});
-	if (found == nullptr)
+	if (!found)
 		return LESH_ERR_NOTFOUND;
 
 	// The SAME handle, so the callee stages into the caller's staging area: a
@@ -4195,7 +4177,7 @@ action_result loop_harness::invoke(state& target, std::string_view name,
 	action_result result;
 
 	const auto found = _registry->actions.find(name);
-	if (found == nullptr) {
+	if (!found) {
 		result.status = LESH_ERR_NOTFOUND;
 		return result;
 	}
@@ -4254,7 +4236,7 @@ action_result loop_harness::invoke(state& target, std::string_view name,
 	lesh_invocation crossing{};
 	// The registry's own key: already NUL-terminated, stable for the call, and
 	// not a copy that could disagree with the name dispatch actually matched.
-	crossing.action_name = found->name.c_str();
+	crossing.action_name = found->name;
 	crossing.keys = how.keys.empty() ? nullptr : how.keys.data();
 	crossing.keys_length = how.keys.size();
 	crossing.numeric_argument = how.numeric_argument;
@@ -4570,6 +4552,93 @@ void install_builtin_panels(registry& reg) {
 		}
 		def.resolve_options();
 	}
+}
+
+// ---------------------------------------------------------------------------
+// action_table
+// ---------------------------------------------------------------------------
+
+std::optional<action_table::action> action_table::find_default(std::string_view name) const noexcept {
+	const bool original = name.starts_with('.');
+	if (original)
+		name.remove_prefix(1);
+	const std::uint32_t hash = default_action_hash(name);
+	for (std::size_t i = 0; i < _default_sets; ++i)
+		if (const default_action* const row = _defaults[i].set.find(name, hash))
+			return action{row->fn, row->userdata != nullptr ? row->userdata : _defaults[i].userdata,
+			              original ? row->dotted : row->name()};
+	return std::nullopt;
+}
+
+std::optional<action_table::action> action_table::find(std::string_view name) const noexcept {
+	if (_own.size() != 0)
+		if (const entry* const own = _own.find(name))
+			return own->fn != nullptr ? std::optional{action{own->fn, own->userdata, own->name.c_str()}}
+			                          : std::nullopt;
+	return find_default(name);
+}
+
+void action_table::define(std::string_view name, lesh_action_fn fn, void* userdata) {
+	const auto put = [&](std::string_view as) {
+		entry& own = *_own.try_emplace(as).first;
+		own.fn = fn;
+		own.userdata = userdata;
+		own.name.assign(as);
+	};
+	if (!find(name)) {
+		// First definition: it is also the unshadowable original.
+		tl::small_string original{"."};
+		original.append(name);
+		put(original);
+		_listed = false;
+	}
+	put(name);
+}
+
+bool action_table::remove(std::string_view name) {
+	if (!find(name))
+		return false;
+	tl::small_string original{"."};
+	original.append(name);
+	for (const std::string_view one : {name, std::string_view{original}}) {
+		if (find_default(one))
+			_own.insert_or_assign(one, entry{});
+		else if (entry* const own = _own.find(one))
+			_own.erase(own);
+	}
+	_listed = false;
+	return true;
+}
+
+void action_table::add_defaults(const default_action_set& set, void* userdata) {
+	LESH_ASSERT(_default_sets < _defaults.size());
+	_defaults[_default_sets++] = {set, userdata};
+	_listed = false;
+}
+
+const tl::vector<std::string_view>& action_table::names() const {
+	if (_listed)
+		return _names;
+	_names.clear();
+	for (std::size_t i = 0; i < _default_sets; ++i)
+		for (std::size_t row = 0; row < _defaults[i].set.count; ++row) {
+			const default_action& one = _defaults[i].set.rows[row];
+			for (const std::string_view name : {std::string_view{one.dotted}, std::string_view{one.name()}})
+				if (_own.find(name) == nullptr)
+					_names.push_back(name);
+		}
+	_own.for_each([&](std::string_view name, const entry& own) {
+		if (own.fn != nullptr)
+			_names.push_back(name);
+	});
+	std::sort(_names.begin(), _names.end());
+	_listed = true;
+	return _names;
+}
+
+std::size_t add_default_actions(lesh_registry& reg, const default_action_set& set, void* userdata) {
+	reg.actions.add_defaults(set, userdata);
+	return set.count;
 }
 
 } // namespace lesh::leshper

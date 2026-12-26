@@ -285,7 +285,8 @@ TEST_F(ExecutorSpawnLane, AnOperandWithoutEffectsSpawns) {
 	EXPECT_EQ(spawned("out='" + d + "/a b'; /bin/echo q >\"$out\"; /bin/cat <$out >/dev/null"), 2u);
 	EXPECT_EQ(spawned("o=" + d + "/o; /usr/bin/true >${o} 2>${o}e <${o:-x} 3>>${u-$o}"), 1u);
 	EXPECT_EQ(spawned("/usr/bin/true >${u:+x}" + d + "/p 3>" + d + "/${#HOME}"), 1u);
-	EXPECT_EQ(spawned("a=(x y); /usr/bin/true 2>/dev/null >" + d + "/${a}z"), 0u) << "two files";
+	// Two words, so two files: `d/x` and `yz`.
+	EXPECT_EQ(spawned("a=(x y); cd " + d + "; /usr/bin/true 2>/dev/null >" + d + "/${a}z; cd \"$OLDPWD\""), 0u);
 	EXPECT_EQ(spawned("o=" + d + "/q.txt; /usr/bin/true >${o%.*} 3>${o%%.txt}r "
 	                  "4>${o%/*}/s${o##*/} 5>/${o#/}x 6>${u:-${o}}"),
 	          1u);

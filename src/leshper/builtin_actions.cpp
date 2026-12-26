@@ -1,7 +1,8 @@
 // The built-in actions, registered through the ABI and reachable by no other
 // route (#93, ADR-0008).
 //
-// LOOK AT THE INCLUDES. This file sees `leshper/abi.h` and nothing else from
+// LOOK AT THE INCLUDES. This file sees `leshper/abi.h`, and headers over it
+// alone (default_actions.h, keymap.h), and nothing else from
 // leshper - not state.h, not text.h, not registry.h. It cannot reach the buffer
 // except by copying it out, cannot move the cursor except by staging a write,
 // and cannot ask where a grapheme cluster ends except by asking the editor. It
@@ -30,6 +31,7 @@
 // reactors.
 
 #include "leshper/abi.h"
+#include "leshper/default_actions.h"
 #include "leshper/keymap.h"
 
 #include <cstddef>
@@ -1270,94 +1272,89 @@ int32_t reverse_menu_complete(lesh_editor* editor, const lesh_invocation*, void*
 	return moved == LESH_ERR_REFUSED ? LESH_OK : moved;
 }
 
-struct builtin {
-	const char* name;
-	lesh_action_fn fn;
-	// The registration-time context. Null for all but the fallthrough wrappers,
-	// which are one function registered five times and told apart by it.
-	void* userdata = nullptr;
-};
-
 // snake_case, per #93. The names are what a user types into a binding, what an
 // rc file re-sources idempotently, and what `.name` shadows.
-constexpr builtin builtins[] = {
-	{"self_insert", self_insert},
-	{"delete_backward_char", delete_backward_char},
-	{"delete_backward_word", delete_backward_word},
-	{"unix_line_discard", unix_line_discard},
-	{"kill_line", kill_line},
-	{"backward_char", backward_char},
-	{"forward_char", forward_char},
-	{"beginning_of_line", beginning_of_line},
-	{"end_of_line", end_of_line},
-	{"forward_word", forward_word},
-	{"undo", undo_action},
-	{"redo", redo_action},
+constexpr lesh::leshper::default_action builtins[] = {
+	{".self_insert", self_insert},
+	{".delete_backward_char", delete_backward_char},
+	{".delete_backward_word", delete_backward_word},
+	{".unix_line_discard", unix_line_discard},
+	{".kill_line", kill_line},
+	{".backward_char", backward_char},
+	{".forward_char", forward_char},
+	{".beginning_of_line", beginning_of_line},
+	{".end_of_line", end_of_line},
+	{".forward_word", forward_word},
+	{".undo", undo_action},
+	{".redo", redo_action},
 	// #253's. The first two are what Up and Down are bound to; the second two
 	// are their history halves, bound to nothing.
-	{"up_line_or_history", up_line_or_history},
-	{"down_line_or_history", down_line_or_history},
-	{"up_line_or_search", up_line_or_search},
-	{"down_line_or_search", down_line_or_search},
-	{"previous_history", previous_history},
-	{"next_history", next_history},
+	{".up_line_or_history", up_line_or_history},
+	{".down_line_or_history", down_line_or_history},
+	{".up_line_or_search", up_line_or_search},
+	{".down_line_or_search", down_line_or_search},
+	{".previous_history", previous_history},
+	{".next_history", next_history},
 	// #256's: the line halves, also bound to nothing.
-	{"up_line", up_line},
-	{"down_line", down_line},
+	{".up_line", up_line},
+	{".down_line", down_line},
 	// F-25's three, plus #149's. THE ACCEPTS ARE STILL BOUND TO NO KEY
 	// THEMSELVES, and that is unchanged by #140: what the default table binds is
 	// the five wrappers below, which compose these. A user who wants a key that
 	// accepts and does nothing else binds one of these names, and a user who
 	// wants no dismissal key gets that for free - see the note above the action.
-	{"accept_autosuggestion", accept_autosuggestion},
-	{"accept_autosuggestion_word", accept_autosuggestion_word},
+	{".accept_autosuggestion", accept_autosuggestion},
+	{".accept_autosuggestion_word", accept_autosuggestion_word},
 	// #149's per-character accept, fish's `forward-single-char`. Bound to no key
 	// here and to none through a wrapper either - see the note above the action.
-	{"accept_autosuggestion_char", accept_autosuggestion_char},
-	{"dismiss_autosuggestion", dismiss_autosuggestion},
-	{"dismiss_overlay", dismiss_overlay},
+	{".accept_autosuggestion_char", accept_autosuggestion_char},
+	{".dismiss_autosuggestion", dismiss_autosuggestion},
+	{".dismiss_overlay", dismiss_overlay},
 	// #140's table, five thin names over one implementation, and #149's sixth
 	// beside them with no key. Which accept each composes is in the userdata
 	// beside it, not in the name - the fallback is what tells them apart to a
 	// reader, and `bind -m emacs` shows the name a key really runs, which was the
 	// argument for wrappers over overloading.
-	{"accept_suggestion_or_forward_char", accept_suggestion_or, &to_forward_char},
-	{"accept_suggestion_or_end_of_line", accept_suggestion_or, &to_end_of_line},
-	{"accept_suggestion_or_forward_word", accept_suggestion_or, &to_forward_word},
-	{"accept_suggestion_or_word_start_next", accept_suggestion_or, &to_vi_word_next},
-	{"accept_suggestion_or_word_end_next", accept_suggestion_or, &to_vi_word_end},
+	{".accept_suggestion_or_forward_char", accept_suggestion_or, &to_forward_char},
+	{".accept_suggestion_or_end_of_line", accept_suggestion_or, &to_end_of_line},
+	{".accept_suggestion_or_forward_word", accept_suggestion_or, &to_forward_word},
+	{".accept_suggestion_or_word_start_next", accept_suggestion_or, &to_vi_word_next},
+	{".accept_suggestion_or_word_end_next", accept_suggestion_or, &to_vi_word_end},
 	// #149's sixth row. Registered like the other five, bound like none of them.
-	{"accept_suggestion_char_or_forward_char", accept_suggestion_or, &to_forward_char_by_one},
+	{".accept_suggestion_char_or_forward_char", accept_suggestion_or, &to_forward_char_by_one},
 	// #139's. Bound to Tab in the ui layer (`ui/session.cpp`) rather than in
 	// keymap.cpp's default tables, because it is only in a session that a
 	// completer exists to complete WITH - the same reason `accept_line` is bound
 	// there. zsh calls it `expand-or-complete`, readline `complete`, fish
 	// `complete`; `complete_word` says which of the two things Tab could mean.
-	{"complete_word", complete_word},
-	{"complete_popup", complete_popup},
+	{".complete_word", complete_word},
+	{".complete_popup", complete_popup},
 	// #374's: the zsh widgets a .zshrc binds, as lesh actions. zle.cpp maps the
 	// widget names; keymap.cpp binds the ones fish and zsh give keys.
-	{"backward_word", backward_word},
-	{"kill_word", kill_word},
-	{"kill_whole_line", kill_whole_line},
-	{"delete_char", delete_char},
-	{"delete_char_or_list", delete_char_or_list},
-	{"clear_screen", clear_screen},
-	{"history_search_backward", history_search_backward},
-	{"history_search_forward", history_search_forward},
-	{"history_beginning_search_backward", history_beginning_search_backward},
-	{"history_beginning_search_forward", history_beginning_search_forward},
-	{"up_line_or_beginning_search", up_line_or_beginning_search},
-	{"down_line_or_beginning_search", down_line_or_beginning_search},
-	{"transpose_chars", transpose_chars},
-	{"transpose_words", transpose_words},
-	{"capitalize_word", capitalize_word},
-	{"up_case_word", up_case_word},
-	{"down_case_word", down_case_word},
-	{"push_line", push_line},
-	{"execute_autosuggestion", execute_autosuggestion},
-	{"reverse_menu_complete", reverse_menu_complete},
+	{".backward_word", backward_word},
+	{".kill_word", kill_word},
+	{".kill_whole_line", kill_whole_line},
+	{".delete_char", delete_char},
+	{".delete_char_or_list", delete_char_or_list},
+	{".clear_screen", clear_screen},
+	{".history_search_backward", history_search_backward},
+	{".history_search_forward", history_search_forward},
+	{".history_beginning_search_backward", history_beginning_search_backward},
+	{".history_beginning_search_forward", history_beginning_search_forward},
+	{".up_line_or_beginning_search", up_line_or_beginning_search},
+	{".down_line_or_beginning_search", down_line_or_beginning_search},
+	{".transpose_chars", transpose_chars},
+	{".transpose_words", transpose_words},
+	{".capitalize_word", capitalize_word},
+	{".up_case_word", up_case_word},
+	{".down_case_word", down_case_word},
+	{".push_line", push_line},
+	{".execute_autosuggestion", execute_autosuggestion},
+	{".reverse_menu_complete", reverse_menu_complete},
 };
+constexpr auto builtins_index = lesh::leshper::index_default_actions(builtins);
+constexpr lesh::leshper::default_action_set builtins_set =
+	lesh::leshper::default_actions_of(builtins, builtins_index);
 
 } // namespace
 
@@ -1366,12 +1363,7 @@ constexpr builtin builtins[] = {
 namespace lesh::leshper {
 
 std::size_t register_builtin_actions(lesh_registry& reg) {
-	std::size_t registered = 0;
-	for (const builtin& one : builtins) {
-		if (lesh_action_register(&reg, one.name, one.fn, one.userdata) == LESH_OK)
-			++registered;
-	}
-	return registered;
+	return add_default_actions(reg, builtins_set);
 }
 
 } // namespace lesh::leshper
