@@ -1991,7 +1991,7 @@ builtin_result builtin_colon(shell_state&, char**) { return {0}; }
 // is reported and counts as 0, which is the status zsh then leaves with.
 [[nodiscard]] int zsh_status_operand(shell_state& state, const char* operand) {
 	arithmetic_result r;
-	evaluate_into(operand, state, static_cast<uint8_t>(state.arithmetic_mode() | arith_blank_zero), r);
+	evaluate_into(operand, state, static_cast<arith_modes>(state.arithmetic_mode() | arith_blank_zero), r);
 	if (!r.ok) {
 		if (!r.assignment_refused)
 			report_zsh({}, "%s", r.zsh_error != nullptr ? r.zsh_error : "bad math expression");
@@ -5759,7 +5759,7 @@ builtin_result builtin_let(shell_state& state, char** argv) {
 		const std::string_view expression{argv[i]};
 		r = {};
 		evaluate_into(expression, state,
-		              static_cast<uint8_t>(state.arithmetic_mode() | arith_blank_zero), r, &format);
+		              static_cast<arith_modes>(state.arithmetic_mode() | arith_blank_zero), r, &format);
 		if (!r.ok) {
 			if (!r.assignment_refused) {
 				if (zsh_words)
@@ -6669,7 +6669,7 @@ constexpr builtin_result kShiftRefused{1, control_flow::normal, 1, failure_kind:
 	if (argv[at] != nullptr && !(state.is_array(argv[at]) && !state.is_hash(argv[at]))) {
 		arithmetic_result r;
 		evaluate_into(argv[at], state,
-		              static_cast<uint8_t>(state.arithmetic_mode() | arith_blank_zero), r);
+		              static_cast<arith_modes>(state.arithmetic_mode() | arith_blank_zero), r);
 		if (!r.ok) {
 			if (!r.assignment_refused)
 				report_zsh("shift", "%s", r.zsh_error != nullptr ? r.zsh_error : "bad math expression");

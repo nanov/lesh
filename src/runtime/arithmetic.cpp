@@ -452,7 +452,7 @@ class evaluator {
 	using V = std::conditional_t<Wide, arith_value, narrow_value>;
 
 public:
-	evaluator(std::string_view text, arithmetic_variables& vars, uint8_t mode,
+	evaluator(std::string_view text, arithmetic_variables& vars, arith_modes mode,
 	          int depth = 0, int16_t recursion = 0, int16_t frames = 0) noexcept
 		: _p(text.data()), _end(text.data() + text.size()), _begin(text.data()), _vars(vars),
 		  _mode(mode),
@@ -547,7 +547,7 @@ private:
 	const char* _end;
 	const char* _begin;
 	arithmetic_variables& _vars;
-	uint8_t _mode;
+	arith_modes _mode;
 	const uint8_t* _precedence;
 	bool _failed = false;
 	bool _refused = false;
@@ -623,7 +623,7 @@ private:
 	                                   V value) const noexcept {
 		if constexpr (Wide) {
 			if (value.is_float)
-				r.value = value.as_integer();
+				r.value = (_mode & arith_truth) != 0 ? value.truth() : value.as_integer();
 		}
 		if (f == nullptr)
 			return;
@@ -1996,7 +1996,7 @@ arithmetic_result evaluate(std::string_view expression,
 }
 
 arithmetic_result evaluate(std::string_view expression, arithmetic_variables& vars,
-                           uint8_t mode) noexcept {
+                           arith_modes mode) noexcept {
 	arithmetic_result r;
 	evaluate_into(expression, vars, mode, r);
 	return r;
@@ -2008,12 +2008,12 @@ namespace {
 // Each pass in a frame of its own, so the integer one pays for none of the
 // wide one's registers and evaluate_into keeps only what a retry needs.
 [[gnu::noinline]] bool run_wide(std::string_view expression, arithmetic_variables& vars,
-                                uint8_t mode, arithmetic_result& out,
+                                arith_modes mode, arithmetic_result& out,
                                 arithmetic_format* format) noexcept {
 	return evaluator<true>{expression, vars, mode}.run(out, format);
 }
 [[gnu::noinline]] bool run_narrow(std::string_view expression, arithmetic_variables& vars,
-                                  uint8_t mode, arithmetic_result& out,
+                                  arith_modes mode, arithmetic_result& out,
                                   arithmetic_format* format) noexcept {
 	return evaluator<false>{expression, vars, mode}.run(out, format);
 }
@@ -2023,7 +2023,7 @@ namespace {
 // may assign to it - with the answer recorded for the function this evaluation
 // may itself be in.
 [[gnu::cold, gnu::noinline]] void evaluate_with_calls(std::string_view expression,
-                                                      arithmetic_variables& vars, uint8_t mode,
+                                                      arithmetic_variables& vars, arith_modes mode,
                                                       arithmetic_result& out,
                                                       arithmetic_format* format) noexcept {
 	if (t_open_evaluations >= kMaxEvaluations) {
@@ -2036,7 +2036,7 @@ namespace {
 	arithmetic_format own;
 	arithmetic_format* const form = format != nullptr ? format : &own;
 	++t_open_evaluations;
-	if ((mode & arith_force_float) != 0 || !run_narrow(expression, vars, mode, out, form)) {
+	if ((mode & (arith_force_float | arith_no_narrow)) != 0 || !run_narrow(expression, vars, mode, out, form)) {
 		const tl::small_string text{expression};
 		(void)run_wide(text.view(), vars, mode, out, form);
 		if (!out.unset_name.empty()) {
@@ -2055,9 +2055,9 @@ namespace {
 void note_math_value(int64_t value) noexcept { t_last_value = arith_value{value}; }
 void note_math_value(double value) noexcept { t_last_value = arith_value::real(value); }
 
-void evaluate_into(std::string_view expression, arithmetic_variables& vars, uint8_t mode,
+void evaluate_into(std::string_view expression, arithmetic_variables& vars, arith_modes mode,
                    arithmetic_result& out, arithmetic_format* format) noexcept {
-	if ((mode & (arith_force_float | arith_calls)) != 0) [[unlikely]] {
+	if ((mode & (arith_force_float | arith_calls | arith_no_narrow)) != 0) [[unlikely]] {
 		if ((mode & arith_calls) != 0)
 			evaluate_with_calls(expression, vars, mode, out, format);
 		else

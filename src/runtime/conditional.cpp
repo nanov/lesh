@@ -184,12 +184,22 @@ bool tree_walking_executor::condition_operand(const tree& t, node_index word, ex
 int tree_walking_executor::condition_integer(std::string_view text, int64_t& out) {
 	if (plain_decimal(text, out))
 		return 0;
+	arith_value value;
+	const int status = condition_number(text, value);
+	out = value.as_integer();
+	return status;
+}
+
+// An operand that is not a plain integer.
+int tree_walking_executor::condition_number(std::string_view text, arith_value& out) {
 	// No text is 0, as in zsh and bash: `[[ $unset -eq 1 ]]` (#486).
 	if (text.find_first_not_of(" \t\n") == std::string_view::npos) {
-		out = 0;
+		out = {};
 		return 0;
 	}
-	const arithmetic_result r = evaluate(text, _state);
+	arithmetic_result r;
+	arithmetic_format format;
+	evaluate_into(text, _state, _state.arithmetic_mode(), r, &format);
 	if (!r.ok) {
 		if (r.assignment_refused)
 			return 1;
@@ -201,7 +211,7 @@ int tree_walking_executor::condition_integer(std::string_view text, int64_t& out
 			       static_cast<int>(text.size()), text.data());
 		return 1;
 	}
-	out = r.value;
+	out = r.formatted && format.is_float ? arith_value::real(format.real) : arith_value{r.value};
 	return 0;
 }
 
@@ -599,21 +609,35 @@ int tree_walking_executor::condition_binary(const tree& t, const node& self, exp
 			return condition_files(op, left, right);
 		default: break;
 	}
-	int64_t x = 0;
-	int64_t y = 0;
-	if (const int s = condition_integer(left, x); s != 0)
-		return s;
-	if (const int s = condition_integer(right, y); s != 0)
-		return s;
-	switch (op) {
-		case cond_op::int_eq: return truth(x == y);
-		case cond_op::int_ne: return truth(x != y);
-		case cond_op::int_lt: return truth(x < y);
-		case cond_op::int_le: return truth(x <= y);
-		case cond_op::int_gt: return truth(x > y);
-		case cond_op::int_ge: return truth(x >= y);
-		default: return 2;
-	}
+	const auto compare = [&](auto a, auto b) {
+		switch (op) {
+			case cond_op::int_eq: return truth(a == b);
+			case cond_op::int_ne: return truth(a != b);
+			case cond_op::int_lt: return truth(a < b);
+			case cond_op::int_le: return truth(a <= b);
+			case cond_op::int_gt: return truth(a > b);
+			case cond_op::int_ge: return truth(a >= b);
+			default: return 2;
+		}
+	};
+	int64_t a = 0;
+	int64_t b = 0;
+	const bool plain_left = plain_decimal(left, a);
+	const bool plain_right = plain_decimal(right, b);
+	if (plain_left && plain_right) [[likely]]
+		return compare(a, b);
+	arith_value x{a};
+	arith_value y{b};
+	if (!plain_left)
+		if (const int s = condition_number(left, x); s != 0)
+			return s;
+	if (!plain_right)
+		if (const int s = condition_number(right, y); s != 0)
+			return s;
+	// zsh compares two floats, and a float with an integer, as floats.
+	if (x.is_float || y.is_float) [[unlikely]]
+		return compare(x.as_double(), y.as_double());
+	return compare(x.i, y.i);
 }
 
 // 0 true, 1 false, anything else an error status that stops the evaluation.

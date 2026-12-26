@@ -658,8 +658,10 @@ public:
 	// has it for a `for (( ))` clause: `for (( $(true); ; ))`.
 	[[nodiscard]] expansion_status evaluate_arithmetic_command(std::string_view text,
 	                                                           int64_t& value,
-	                                                           bool blank_is_zero = false) noexcept {
-		return evaluate_arithmetic(text, value, blank_is_zero, arith_blank_zero);
+	                                                           bool blank_is_zero = false,
+	                                                           arith_modes extra_mode = 0) noexcept {
+		return evaluate_arithmetic(text, value, blank_is_zero,
+		                           static_cast<arith_modes>(arith_blank_zero | extra_mode));
 	}
 
 private:
@@ -907,12 +909,12 @@ private:
 	[[nodiscard]] expansion_status evaluate_arithmetic(std::string_view text,
 	                                                   int64_t& value,
 	                                                   bool blank_is_zero = false,
-	                                                   uint8_t extra_mode = 0) noexcept;
+	                                                   arith_modes extra_mode = 0) noexcept;
 	// The same with the whole result, for `$((...))`, which prints a float or a
 	// `[#16]` answer. Inlined into its two callers.
 	[[nodiscard, gnu::always_inline]] expansion_status
 	evaluate_arithmetic(std::string_view text, arithmetic_result& out,
-	                    bool blank_is_zero = false, uint8_t extra_mode = 0,
+	                    bool blank_is_zero = false, arith_modes extra_mode = 0,
 	                    arithmetic_format* format = nullptr) noexcept;
 
 	// `${x:offset:length}` (#239), its operands evaluated.

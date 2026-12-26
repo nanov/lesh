@@ -3495,7 +3495,7 @@ bool has_arithmetic_expansions(std::string_view text) noexcept {
 } // namespace
 
 expansion_status expander::evaluate_arithmetic(std::string_view text, arithmetic_result& out,
-                                               bool blank_is_zero, uint8_t extra_mode,
+                                               bool blank_is_zero, arith_modes extra_mode,
                                                arithmetic_format* format) noexcept {
 	if (_options.on(zsh_opt::opt::basharrays) && has_bare_single_quote(text)) [[unlikely]] {
 		out.ok = false;
@@ -3530,7 +3530,7 @@ expansion_status expander::evaluate_arithmetic(std::string_view text, arithmetic
 		return expansion_status::unsupported_construct;
 	}
 	// The mode from the snapshot, not through a virtual call per evaluation.
-	const auto mode = static_cast<uint8_t>(
+	const auto mode = static_cast<arith_modes>(
 		(_options.on(zsh_opt::opt::octalzeroes) ? arith_octal_zeroes : 0) |
 		(_options.on(zsh_opt::opt::cprecedences) ? arith_c_precedences : 0) |
 		(_options.on(zsh_opt::opt::basharrays) ? arith_bash : 0) |
@@ -3570,7 +3570,7 @@ expansion_status expander::evaluate_arithmetic(std::string_view text, arithmetic
 }
 
 expansion_status expander::evaluate_arithmetic(std::string_view text, int64_t& value,
-                                               bool blank_is_zero, uint8_t extra_mode) noexcept {
+                                               bool blank_is_zero, arith_modes extra_mode) noexcept {
 	arithmetic_result r;
 	const expansion_status s = evaluate_arithmetic(text, r, blank_is_zero, extra_mode);
 	if (s == expansion_status::ok)

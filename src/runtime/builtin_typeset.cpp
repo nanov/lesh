@@ -290,8 +290,13 @@ char** parse_options(const shell_state& state, std::string_view who, char** argv
 					if (minus) {
 						o.numeric = true;
 						o.numeric_kind = *letter == 'E' ? 'e' : 'f';
+						const char* const at = letter;
+						char** const in = word;
 						const uint32_t precision = letter_number(letter, word);
 						o.precision = static_cast<uint8_t>(precision > 99 ? 99 : precision);
+						// A written 0 is ten digits, where none keeps what the variable has.
+						if (precision == 0 && (letter != at || word != in))
+							o.precision = 10;
 					}
 					break;
 				}
@@ -465,13 +470,15 @@ described describe(const shell_state& state, const shell_state::variable_row& ro
 		d.value = row.value;
 	} else if (d.numeric_kind != 0) [[unlikely]] {
 		// A float lists the value in its form, not every digit it keeps.
-		char text[400];
-		const uint8_t precision = state.numeric_precision(row.name);
-		const size_t n = format_float(std::strtod(tl::string{d.value}.c_str(), nullptr),
-		                              d.numeric_kind, precision != 0 ? precision : 10, text,
-		                              sizeof text);
-		d.float_text.assign(std::string_view{text, n});
-		d.value = d.float_text.view();
+		// Without the width: `typeset -FL1 f=3.70`.
+		if (double real = 0; state.float_value(row.name, real)) {
+			char text[shell_state::kFloatTextMax];
+			const uint8_t precision = state.numeric_precision(row.name);
+			const size_t n = format_float(real, d.numeric_kind, precision != 0 ? precision : 10, text,
+			                              sizeof text);
+			d.float_text.assign(std::string_view{text, n});
+			d.value = d.float_text.view();
+		}
 	}
 	if (shell_state::tie_view t; state.tie_of(row.name, t)) [[unlikely]] {
 		d.tied = true;

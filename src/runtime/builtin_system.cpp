@@ -59,7 +59,7 @@ bool read_descriptor(std::string_view who, const char* text, int& fd) {
 bool read_expression(shell_state& state, std::string_view text, double& out) {
 	arithmetic_result r;
 	arithmetic_format format{};
-	evaluate_into(text, state, static_cast<std::uint8_t>(state.arithmetic_mode() | arith_blank_zero), r,
+	evaluate_into(text, state, static_cast<arith_modes>(state.arithmetic_mode() | arith_blank_zero), r,
 	              &format);
 	if (!r.ok) {
 		if (!r.assignment_refused)

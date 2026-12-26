@@ -16,7 +16,7 @@ public:
 	// Names that refuse a write, standing in for a readonly variable.
 	std::set<std::string> refusing;
 	uint8_t mode = arith_octal_zeroes | arith_c_precedences;
-	uint8_t arithmetic_mode() const noexcept override { return mode; }
+	arith_modes arithmetic_mode() const noexcept override { return mode; }
 	int64_t get(std::string_view name) const override {
 		const auto it = values.find(std::string(name));
 		return it == values.end() ? 0 : it->second;

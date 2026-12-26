@@ -5578,7 +5578,7 @@ int tree_walking_executor::arith_clause(std::string_view text, int empty_status,
 [[gnu::always_inline]] inline int tree_walking_executor::evaluate_clause(expander& ex, std::string_view text,
                                                                          bool blank_is_zero) {
 	int64_t value = 0;
-	if (ex.evaluate_arithmetic_command(text, value, blank_is_zero) != expansion_status::ok) {
+	if (ex.evaluate_arithmetic_command(text, value, blank_is_zero, arith_truth) != expansion_status::ok) {
 		if (!_state.opts().on(zsh_opt::opt::basharrays))
 			return 2;
 		// bash's is 1, and `set -u` ends the shell from in here too.
@@ -9919,9 +9919,14 @@ int tree_walking_executor::apply_assignments_in_order(const tree& t, node_index 
 		return {};
 	const bool integer = (_state.attributes(name) & shell_state::attr_integer) != 0;
 	tl::string text{name};
+	// By name, so a float adds its double; nothing when it is unset.
 	text += integer ? "=$((${" : "=${";
 	text.append(name);
-	text += integer ? "-0}+(" : "-}";
+	if (integer) {
+		text += "+";
+		text.append(name);
+	}
+	text += integer ? "}+(" : "-}";
 	text.append(head.substr(name.size() + 2));
 	if (integer)
 		text += ")))";

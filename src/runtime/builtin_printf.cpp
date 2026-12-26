@@ -198,7 +198,7 @@ arith_value evaluate_operand(engine& e, const char* text) {
 	arithmetic_result r;
 	arithmetic_format format{};
 	evaluate_into(std::string_view{text}, e.state,
-	              static_cast<uint8_t>(e.state.arithmetic_mode() | arith_blank_zero), r, &format);
+	              static_cast<arith_modes>(e.state.arithmetic_mode() | arith_blank_zero), r, &format);
 	if (!r.ok) {
 		if (!r.assignment_refused)
 			warn(e, false, "%s", r.zsh_error != nullptr ? r.zsh_error : "bad math expression");

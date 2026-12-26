@@ -2024,7 +2024,35 @@ arith_value shell_state::read_value(std::string_view name, bool& is_set,
                                     std::string_view& expression) const {
 	std::string_view text;
 	is_set = lookup(name, text);
-	return is_set ? number_of(text, expression) : read_array_value(name, is_set, expression);
+	if (!is_set)
+		return read_array_value(name, is_set, expression);
+	arith_value value = number_of(text, expression);
+	if (_numbers_apart && (!expression.empty() || _numbers_cut)) [[unlikely]]
+		read_kept_number(name, value, expression);
+	return value;
+}
+
+[[gnu::noinline]] void shell_state::read_kept_number(std::string_view name, arith_value& value,
+                                                     std::string_view& expression) const {
+	if (!_options.on(zsh_opt::opt::zsharithmetic))
+		return;
+	name = read_name(name);
+	const variable* const v = _vars.find(name);
+	if (v == nullptr) {
+		// `typeset -F SECONDS`: the live one, not its decimals.
+		if (name == "SECONDS" && _computed.seconds_digits >= 0) {
+			value = arith_value::real(static_cast<double>(monotonic_nanoseconds() - _computed.started) / 1e9);
+			expression = {};
+		}
+		return;
+	}
+	if ((v->attrs & attr_integer) == 0 || !v->assigned || v->array_slot != 0)
+		return;
+	const attribute_extra* const extra = _attribute_extras.find(name);
+	if (extra == nullptr)
+		return;
+	expression = {};
+	value = extra->holds_real ? arith_value::real(extra->real()) : number_of(extra->raw, expression);
 }
 
 // read_value for a name that is no scalar: an Array, or unset.
@@ -2145,6 +2173,8 @@ std::string_view shown_value(const arith_value& value, char* text, size_t size) 
 // path for a name with no hook, no attribute and no array; everything else goes
 // through set() and then reads back what was stored.
 bool shell_state::set_value(std::string_view name, arith_value& value) {
+	if (_numbers_apart && store_float(name, value)) [[unlikely]]
+		return true;
 	char text[kArithmeticTextMax];
 	const std::string_view shown = shown_value(value, text, sizeof text);
 	const auto it = _vars.find(name);
@@ -2169,7 +2199,7 @@ void shell_state::assign_integer(std::string_view name, int64_t value) {
 		if (extra != nullptr && extra->width == 0 && extra->numeric_kind == 0 &&
 		    extra->base == 0) [[likely]] {
 			const tl::decimal digits{value};
-			extra->raw = std::string_view{digits};
+			extra->keep(std::string_view{digits});
 			it->value = std::string_view{digits};
 			note_write(false);
 			return;
@@ -2376,11 +2406,30 @@ element_write shell_state::set_element_value(std::string_view name, int64_t inde
 	return element_write::refused;
 }
 
+bool shell_state::store_float(std::string_view name, arith_value& value) {
+	variable* const v = _vars.find(name);
+	if (v == nullptr || (v->attrs & attr_integer) == 0 || !v->assigned || v->array_slot != 0 ||
+	    v->readonly || has_write_hook(name) || _vars.references())
+		return false;
+	attribute_extra* const extra = _attribute_extras.find(name);
+	if (extra == nullptr || !extra->holds_real || extra->numeric_kind == 0)
+		return false;
+	t_refusal = nullptr;
+	const double real = value.as_double();
+	extra->keep(real);
+	show_float(*v, *extra);
+	value = arith_value::real(real);
+	return true;
+}
+
 void shell_state::set_numeric_format(std::string_view name, char kind, uint8_t precision,
                                      uint8_t base) {
 	name = read_name(name);
 	_vars.touch(name);
 	attribute_extra& extra = _attribute_extras[name];
+	// zsh: an integer made a float is a new variable, with no form of its own yet.
+	if ((extra.numeric_kind != 0) != (kind != 0))
+		extra.precision = extra.base = 0;
 	extra.numeric_kind = kind;
 	// zsh: `float -F f` after `float -E3 f` keeps the precision 3.
 	if (precision != 0)
@@ -2629,7 +2678,7 @@ bool shell_state::set_variable(std::string_view name, std::string_view value, co
 			// $CURSOR is an integer: what is written is an expression (#488).
 			tl::small_string number;
 			if (which == editor_console::variable::cursor && _editor_console->editing()) {
-				if (!derive_value(attr_integer, 0, value, number, true, 0, 0, 0))
+				if (!derive_value(attr_integer, 0, value, number, true))
 					return false;
 				value = number;
 			}
@@ -3359,7 +3408,7 @@ template <typename Write>
 		values.emplace_back(e);
 	for (size_t i = pairs ? 1 : 0; i < values.size(); i += pairs ? 2 : 1) {
 		const tl::small_string raw{values[i].view()};
-		if (!derive_value(attrs, 0, raw, values[i], true, 0, 0, 10))
+		if (!derive_value(attrs, 0, raw, values[i], true, 10))
 			return false;
 	}
 	tl::vector<std::string_view> derived;
@@ -4559,6 +4608,10 @@ shell_state::saved_value shell_state::save_value(std::string_view name) const {
 	saved.was_set = lookup(name, previous);
 	if (saved.was_set)
 		saved.value.assign(previous);
+	// A number goes back whole, not as it was shown (#494).
+	if ((saved.attrs & attr_integer) != 0) [[unlikely]]
+		if (const attribute_extra* const extra = _attribute_extras.find(name); extra != nullptr)
+			saved.value.assign(extra->number_text().view());
 	return saved;
 }
 
@@ -5224,49 +5277,47 @@ void justify_right(tl::small_string& value, uint32_t width, bool zeros, bool num
 
 } // namespace
 
+bool shell_state::evaluate_number(std::string_view text, arith_value& out) {
+	out = {};
+	// Blank is zero, as `$((  ))` is.
+	size_t first = 0;
+	while (first < text.size() && (is_blank(text[first]) || text[first] == '\n'))
+		++first;
+	if (first == text.size())
+		return true;
+	arithmetic_result r;
+	arithmetic_format format;
+	evaluate_into(text, *this, arithmetic_mode(), r, &format);
+	if (!r.ok && r.assignment_refused) {
+		t_refusal = "";  // reported where it happened
+		return false;
+	}
+	if (!r.ok) {
+		const char* const why = (arithmetic_mode() & arith_zsh) != 0 ? r.zsh_error : r.error;
+		t_refusal_text.assign(why != nullptr ? why : "bad math expression");
+		t_refusal = t_refusal_text.c_str();
+		return false;
+	}
+	out = r.formatted && format.is_float ? arith_value::real(format.real) : arith_value{r.value};
+	return true;
+}
+
+tl::small_string shell_state::attribute_extra::number_text() const {
+	if (!holds_real)
+		return raw;
+	char text[kArithmeticTextMax];
+	return tl::small_string{std::string_view{text, format_float(real(), 0, 0, text, sizeof text)}};
+}
+
 bool shell_state::derive_value(uint8_t attrs, uint32_t width, std::string_view raw,
-                               tl::small_string& out, bool evaluate_integer, char numeric_kind,
-                               uint8_t precision, uint8_t base) {
-	out.assign(raw);
+                               tl::small_string& out, bool evaluate_integer, uint8_t base) {
 	if (evaluate_integer && (attrs & attr_integer) != 0) {
-		// Blank is zero, as `$((  ))` is.
-		size_t first = 0;
-		while (first < raw.size() && (is_blank(raw[first]) || raw[first] == '\n'))
-			++first;
-		int64_t number = 0;
-		double real = 0;
-		bool is_float = false;
-		if (first < raw.size()) {
-			arithmetic_result r;
-			arithmetic_format format;
-			evaluate_into(raw, *this, arithmetic_mode(), r, &format);
-			if (!r.ok && r.assignment_refused) {
-				t_refusal = "";  // reported where it happened
-				return false;
-			}
-			if (!r.ok) {
-				const char* const why = (arithmetic_mode() & arith_zsh) != 0 ? r.zsh_error : r.error;
-				t_refusal_text.assign(why != nullptr ? why : "bad math expression");
-				t_refusal = t_refusal_text.c_str();
-				return false;
-			}
-			number = r.value;
-			if (r.formatted && format.is_float) {
-				real = format.real;
-				is_float = true;
-			}
-		}
-		if (numeric_kind != 0) [[unlikely]] {
-			// `typeset -E` and `-F`: the value in its float form - or, for
-			// 'g', every digit of it, which is what the variable keeps.
-			char text[400];
-			const size_t n = format_float(is_float ? real : static_cast<double>(number),
-			                              numeric_kind == 'g' ? 0 : numeric_kind,
-			                              precision != 0 ? precision : 10, text, sizeof text);
-			out.assign(std::string_view{text, n});
-		} else {
-			out.assign(tl::decimal{number});
-		}
+		arith_value number;
+		if (!evaluate_number(raw, number))
+			return false;
+		out.assign(tl::decimal{number.as_integer()});
+	} else {
+		out.assign(raw);
 	}
 	if (base > 1 && base != 10 && (attrs & attr_integer) != 0) [[unlikely]] {
 		// `typeset -i 16`: the number in its base, as `$(( [#16] x ))`
@@ -5313,41 +5364,78 @@ bool shell_state::set_with_attributes(variable& v, std::string_view name, std::s
 	if (found == nullptr)
 		found = _attribute_extras.try_emplace(name).first;
 	attribute_extra& extra = *found;
-	tl::small_string number;
-	tl::small_string shown_number;
-	std::string_view to_show;
+	// zsh: a -L, -R or -Z with no width takes the length of the first text assigned.
+	const auto settle_width = [&] {
+		if (extra.width == 0 && (v.attrs & (attr_left | attr_right | attr_zero)) != 0)
+			extra.width = static_cast<uint32_t>(characters(value));
+	};
 	if ((v.attrs & attr_integer) != 0) {
-		// A float keeps every digit, and shows them in its form: `float -E3
-		// f=3.14159; float -F f` is 3.142, as zsh's double gives it.
-		if (!derive_value(attr_integer, 0, value, number, true,
-		                  extra.numeric_kind != 0 ? 'g' : 0, 0))
+		arith_value number;
+		if (!evaluate_number(value, number))
 			return false;
 		// A math function the value called (#444) may have moved or unset the
 		// variable; the number then goes in as a write of its own.
 		if ((_recorded_mode & arith_calls) != 0 &&
-		    (_vars.find(name) != &v || _attribute_extras.find(name) != &extra)) [[unlikely]]
-			return set(name, number.view());
-		value = number;
-		if (extra.numeric_kind != 0) [[unlikely]] {
-			char text[400];
-			const size_t n = format_float(std::strtod(number.c_str(), nullptr), extra.numeric_kind,
-			                              extra.precision != 0 ? extra.precision : 10, text,
-			                              sizeof text);
-			shown_number.assign(std::string_view{text, n});
-			to_show = shown_number;
+		    (_vars.find(name) != &v || _attribute_extras.find(name) != &extra)) [[unlikely]] {
+			char text[kArithmeticTextMax];
+			return set(name, shown_value(number, text, sizeof text));
 		}
+		settle_width();
+		if (extra.numeric_kind != 0) [[unlikely]] {
+			extra.keep(number.as_double());
+			_numbers_apart = true;
+			show_float(v, extra);
+			return true;
+		}
+		// The number it came to is kept, so `typeset -p` prints `i=3` for
+		// `i=1+2`, as zsh does.
+		extra.keep(std::string_view{tl::decimal{number.as_integer()}});
+		show(v, extra, extra.raw.view());
+		return true;
 	}
-	// The text as assigned is kept; an integer keeps the number it came to, so
-	// `typeset -p` prints `i=3` for `i=1+2`, as zsh does.
+	settle_width();
+	// The text as assigned is kept. `value` may view what `extra` holds.
 	tl::small_string raw{value};
-	// zsh: a -L, -R or -Z with no width takes the first value's.
-	if (extra.width == 0 && (v.attrs & (attr_left | attr_right | attr_zero)) != 0)
-		extra.width = static_cast<uint32_t>(characters(raw));
-	tl::small_string shown;
-	if (!derive_value(v.attrs, extra.width, to_show.data() != nullptr ? to_show : raw.view(),
-	                  shown, false, 0, 0, extra.numeric_kind == 0 ? extra.base : 0))
-		return false;
 	extra.raw = std::move(raw);
+	extra.holds_real = false;
+	show(v, extra, extra.raw.view());
+	return true;
+}
+
+std::string_view shell_state::attribute_extra::float_form(std::span<char> text) const noexcept {
+	const size_t n = format_float(real(), numeric_kind, precision != 0 ? precision : 10, text.data(),
+	                              text.size());
+	return {text.data(), n};
+}
+
+void shell_state::show_float(variable& v, attribute_extra& extra) {
+	char text[kFloatTextMax];
+	show(v, extra, extra.float_form(text));
+}
+
+// A number as its variable shows it without a width: `1.23`, `16#FF`.
+tl::small_string shell_state::plain_form(const attribute_extra& extra) {
+	tl::small_string out;
+	(void)derive_value(attr_integer, 0, extra.raw, out, false, extra.base);
+	if (extra.holds_real) {
+		attribute_extra shown = extra;
+		// set_numeric_format may have taken the form away already.
+		if (shown.numeric_kind == 0)
+			shown.numeric_kind = 'f';
+		char text[kFloatTextMax];
+		out.assign(shown.float_form(text));
+	}
+	return out;
+}
+
+void shell_state::show(variable& v, attribute_extra& extra, std::string_view text) {
+	tl::small_string shown;
+	(void)derive_value(v.attrs, extra.width, text, shown, false,
+	                   extra.numeric_kind == 0 ? extra.base : 0);
+	if ((v.attrs & attr_integer) != 0 && shown.size() < text.size() && !_numbers_cut) [[unlikely]] {
+		_numbers_apart = _numbers_cut = true;
+		refresh_recorded_mode();
+	}
 	const bool unchanged = in_environment(v) && v.value == shown;
 	if (v.array_slot != 0)
 		release_array(v);
@@ -5355,7 +5443,6 @@ bool shell_state::set_with_attributes(variable& v, std::string_view name, std::s
 	v.exported = v.exported || _options.all_export;
 	v.assigned = true;
 	note_write(v.exported && !unchanged);
-	return true;
 }
 
 void shell_state::refusal_was_reported() noexcept { t_refusal = ""; }
@@ -5847,12 +5934,22 @@ bool shell_state::assigned_text(std::string_view name, std::string_view& out) co
 		return false;
 	if ((it->attrs & kValueAttributes) != 0) {
 		const auto extra = _attribute_extras.find(name);
-		if (extra != nullptr) {
+		if (extra != nullptr && !extra->holds_real) {
 			out = extra->raw;
 			return true;
 		}
 	}
 	out = it->value;
+	return true;
+}
+
+bool shell_state::float_value(std::string_view name, double& out) const noexcept {
+	if (numeric_kind(name) == 0)
+		return false;
+	const attribute_extra* const extra = _attribute_extras.find(read_name(name));
+	if (extra == nullptr || !extra->holds_real)
+		return false;
+	out = extra->real();
 	return true;
 }
 
@@ -5865,11 +5962,14 @@ bool shell_state::change_attributes(std::string_view name, uint8_t on, uint8_t o
 	if ((_recorded_mode & arith_calls) != 0 && (on & attr_integer) != 0) [[unlikely]] {
 		std::string_view text;
 		const auto was = _vars.find(name);
+		// A numeric variable holds a number, which calls nothing.
 		if (was != nullptr && was->assigned && was->array_slot == 0 && !was->readonly &&
-		    lookup(name, text)) {
-			tl::small_string number;
-			if (!derive_value(attr_integer, 0, text, number, true, numeric_kind(name) != 0 ? 'g' : 0, 0) ||
-			    !set(name, number.view()))
+		    (was->attrs & attr_integer) == 0 && lookup(name, text)) {
+			arith_value number;
+			if (!evaluate_number(text, number))
+				return false;
+			char digits[kArithmeticTextMax];
+			if (!set(name, shown_value(number, digits, sizeof digits)))
 				return false;
 		}
 	}
@@ -5916,7 +6016,7 @@ bool shell_state::change_attributes(std::string_view name, uint8_t on, uint8_t o
 			was &= static_cast<uint8_t>(~(attr_lower | attr_upper));
 		const auto now = static_cast<uint8_t>((was | on) & ~off);
 		if (((v.attrs | now) & kValueAttributes) != 0)
-			_attribute_extras[name].raw = v.value;
+			_attribute_extras[name].keep(v.value.view());
 		if ((now & kValueAttributes) == 0)
 			clear_attributes(v, name);
 		v.attrs = now;
@@ -5928,16 +6028,36 @@ bool shell_state::change_attributes(std::string_view name, uint8_t on, uint8_t o
 		if (tie_view t; (hooked || (v.attrs & attr_tied) != 0) && tie_for(name, &v, hooked, t))
 			sync_array_from_scalar(t, v.value);
 	};
-	const auto now = static_cast<uint8_t>((v.attrs | on) & ~off);
+	auto now = static_cast<uint8_t>((v.attrs | on) & ~off);
+	attribute_extra* const had = (v.attrs & kValueAttributes) != 0 ? _attribute_extras.find(name) : nullptr;
+	// zsh makes a variable whose type changes - a scalar, an integer, a float -
+	// anew: it has the attributes the change named and no others, and a number
+	// made a scalar is the text its form gives, `16#FF` or `1.23` (#494).
+	const attribute_extra before = had != nullptr ? *had : attribute_extra{};
+	const attribute_extra* const form = (now & attr_integer) != 0 ? _attribute_extras.find(name) : nullptr;
+	const auto type_of = [](bool numeric, bool real) { return !numeric ? 0 : real ? 2 : 1; };
+	const bool retyped = v.assigned &&
+	                     type_of((v.attrs & attr_integer) != 0, had != nullptr && had->holds_real) !=
+	                         type_of((now & attr_integer) != 0, form != nullptr && form->numeric_kind != 0);
+	if (retyped) {
+		now &= static_cast<uint8_t>(on | attr_integer | ~kValueAttributes);
+		if (had != nullptr) {
+			had->width = 0;
+			if ((now & attr_integer) == 0) {
+				had->keep(plain_form(*had).view());
+				had->numeric_kind = 0;
+				had->precision = had->base = 0;
+			}
+		}
+	}
 	if ((now & kValueAttributes) == 0) {
 		// The last value attribute gone: the value is the text as assigned again.
 		const bool rewritten = (v.attrs & kValueAttributes) != 0;
 		if (rewritten) {
-			const auto extra = _attribute_extras.find(name);
-			if (extra != nullptr) {
+			if (had != nullptr) {
 				if (v.assigned)
-					v.value = std::move(extra->raw);
-				_attribute_extras.erase(extra);
+					v.value = std::move(had->raw);
+				_attribute_extras.erase(had);
 			}
 			note_write(in_environment(v));
 		}
@@ -5948,20 +6068,27 @@ bool shell_state::change_attributes(std::string_view name, uint8_t on, uint8_t o
 	}
 	tl::small_string raw;
 	if ((v.attrs & kValueAttributes) != 0) {
-		const auto extra = _attribute_extras.find(name);
-		if (extra != nullptr)
-			raw = extra->raw;
+		if (had != nullptr)
+			raw = had->number_text();
 	} else {
 		raw = v.value;
 	}
 	const uint8_t was = v.attrs;
 	attribute_extra& extra = _attribute_extras[name];
-	const uint32_t was_width = extra.width;
 	if (width != 0)
 		extra.width = width;
 	v.attrs = now;
 	if (!v.assigned) {
-		extra.raw = std::move(raw);
+		extra.keep(raw.view());
+		return true;
+	}
+	// A number that stays one only shows itself again.
+	if (!retyped && (was & attr_integer) != 0) {
+		if (extra.holds_real)
+			show_float(v, extra);
+		else
+			show(v, extra, extra.raw.view());
+		follow();
 		return true;
 	}
 	// Re-derived as if assigned again, which also evaluates an integer.
@@ -5970,8 +6097,7 @@ bool shell_state::change_attributes(std::string_view name, uint8_t on, uint8_t o
 		if ((was & kValueAttributes) == 0) {
 			_attribute_extras.erase(name);
 		} else {
-			extra.raw = std::move(raw);
-			extra.width = was_width;
+			extra = before;
 		}
 		return false;
 	}
@@ -5987,11 +6113,15 @@ bool shell_state::append_scalar(std::string_view name, std::string_view value) {
 		if (it != nullptr && it->assigned && (it->attrs & kValueAttributes) != 0) [[unlikely]] {
 			name = read_name(name);
 			const auto extra = _attribute_extras.find(name);
-			std::string_view was = extra != nullptr ? extra->raw.view() : it->value.view();
+			const tl::small_string number = extra != nullptr ? extra->number_text() : it->value;
+			std::string_view was = number;
 			if (it->array_slot != 0 && !lookup(name, was))
 				was = (it->attrs & attr_integer) != 0 ? "0" : "";
+			// zsh: `+=` on a number adds, and nothing is zero.
+			if ((it->attrs & attr_integer) != 0 &&
+			    value.find_first_not_of(" \t\n") == std::string_view::npos)
+				value = "0";
 			tl::string joined;
-			// zsh: `+=` on an integer adds.
 			if ((it->attrs & attr_integer) != 0) {
 				joined.push_back('(');
 				joined.append(was);

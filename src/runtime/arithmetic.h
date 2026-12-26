@@ -33,7 +33,10 @@ inline std::atomic<uint32_t> g_hashes_alive{0};
 // them. The first two are on for a port that says nothing, which is C's
 // reading and POSIX's: the sh and bash presets set both, the lesh and zsh
 // presets neither.
-enum arithmetic_mode : uint8_t {
+using arith_modes = uint16_t;  // a set of these
+// The bits evaluate_into tests together - force_float, calls, no_narrow - are
+// neighbours, so the test is one instruction.
+enum arithmetic_mode : arith_modes {
 	// A leading `0` makes a constant octal (#339). Off, `010` is ten.
 	arith_octal_zeroes = 1u << 0,
 	// C's precedence table (#340). Off, zsh's own, which binds the shifts and
@@ -47,20 +50,26 @@ enum arithmetic_mode : uint8_t {
 	// read as an EXPRESSION. Off - the sh and bash presets - none of it parses.
 	arith_zsh = 1u << 2,
 	// zsh's forcefloat: constants and integer variables read as floating point.
-	arith_force_float = 1u << 3,
+	arith_force_float = 1u << 6,
 	// zsh's cbases: `[#16]` prints `0xFF` rather than `16#FF`.
-	arith_c_bases = 1u << 4,
+	arith_c_bases = 1u << 3,
 	// `$(( ))` and `(( ))` with nothing in them are zero under arith_zsh, as in
 	// zsh; a subscript or any other operand that is blank stays an error.
-	arith_blank_zero = 1u << 5,
+	arith_blank_zero = 1u << 4,
 	// `functions -M` has named a math function (#444), so `name(args)` may run
 	// shell code: evaluate_into keeps the text it reads and records each answer
 	// for the function's own. Without the bit every call is an unknown one.
-	arith_calls = 1u << 6,
+	arith_calls = 1u << 7,
 	// BASH'S ARITHMETIC (#469): a variable's text is read as an expression, as
 	// under arith_zsh but without floats; bases run to 64; and a digit past a
 	// constant's base, `08` or `16#g`, is an error.
-	arith_bash = 1u << 7,
+	arith_bash = 1u << 5,
+	// Some number shows fewer characters than it has (`integer -Z 2 i=123`), so
+	// the integer pass, which reads a variable's text, may not run.
+	arith_no_narrow = 1u << 8,
+	// The caller asks only whether the answer is zero, as `(( ))` does: a float's
+	// is 1 or 0, not its integer part, which `(( 0.5 ))` has none of.
+	arith_truth = 1u << 9,
 };
 
 // ONE ARITHMETIC VALUE: an integer or, under zsh's reading, a double. Sixteen
@@ -112,7 +121,7 @@ public:
 	virtual ~arithmetic_variables() = default;
 	LESH_TL_CLASS_HEAP
 	// Read once per evaluation.
-	[[nodiscard]] virtual uint8_t arithmetic_mode() const noexcept {
+	[[nodiscard]] virtual arith_modes arithmetic_mode() const noexcept {
 		return arith_octal_zeroes | arith_c_precedences;
 	}
 	// An unset or non-numeric variable evaluates to 0 rather than erroring, which
@@ -237,12 +246,12 @@ public:
 	// The mode bits that come from zsh options lesh RECORDS rather than reads
 	// from its option word - forcefloat and cbases - and arith_calls, kept current by the table
 	// that owns them, so a reader takes them with one load and no call.
-	[[nodiscard]] uint8_t recorded_mode() const noexcept { return _recorded_mode; }
+	[[nodiscard]] arith_modes recorded_mode() const noexcept { return _recorded_mode; }
 	// zsh's posixstrings, recorded like the two above: a `$'...'` ends at a NUL.
 	[[nodiscard]] bool strings_end_at_nul() const noexcept { return _strings_end_at_nul; }
 
 protected:
-	uint8_t _recorded_mode = 0;
+	arith_modes _recorded_mode = 0;
 	bool _strings_end_at_nul = false;
 };
 
@@ -306,12 +315,12 @@ struct arithmetic_format {
 // The same with the mode given, for a caller that already holds the options
 // (the expander's snapshot) and so need not ask `vars` for it.
 [[nodiscard]] arithmetic_result evaluate(std::string_view expression, arithmetic_variables& vars,
-                                         uint8_t mode) noexcept;
+                                         arith_modes mode) noexcept;
 // The same into a result the caller holds, default-constructed: the path
 // `$(( ))` and `(( ))` take, which writes only the fields an answer sets.
 // `format`, when given, receives a float or `[#base]` answer's form; without
 // one such an answer is its integer part.
-void evaluate_into(std::string_view expression, arithmetic_variables& vars, uint8_t mode,
+void evaluate_into(std::string_view expression, arithmetic_variables& vars, arith_modes mode,
                    arithmetic_result& out, arithmetic_format* format = nullptr) noexcept;
 
 // What a math function answers (#444): the last expression evaluated, `return`'s

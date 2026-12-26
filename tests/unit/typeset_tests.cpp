@@ -196,8 +196,90 @@ TEST(ShellStateAttributes, JustificationFollowsZsh) {
 	EXPECT_EQ(value_of(state, "z"), " 00043");
 	ASSERT_TRUE(state.set("z", "-43"));
 	EXPECT_EQ(value_of(state, "z"), "   -43");
+	// A scalar made an integer is a new variable, without the width (#494).
 	ASSERT_TRUE(state.change_attributes("z", shell_state::attr_integer, 0, 0));
+	EXPECT_EQ(value_of(state, "z"), "-43");
+	ASSERT_TRUE(state.change_attributes("z", shell_state::attr_zero, 0, 6));
 	EXPECT_EQ(value_of(state, "z"), "-00043");
+}
+
+// #494: the double is kept, and its text shows only the digits asked for.
+namespace {
+double float_of(const shell_state& state, std::string_view name) {
+	double out = -1;
+	EXPECT_TRUE(state.float_value(name, out)) << name;
+	return out;
+}
+void make_float(shell_state& state, std::string_view name, char kind, uint8_t precision) {
+	state.set_numeric_format(name, kind, precision);
+	ASSERT_TRUE(state.change_attributes(name, shell_state::attr_integer, 0, 0));
+}
+} // namespace
+
+TEST(ShellStateAttributes, AFloatKeepsItsDouble) {
+	shell_state state;
+	ASSERT_TRUE(state.set("f", "1.23456"));
+	make_float(state, "f", 'f', 2);
+	EXPECT_EQ(value_of(state, "f"), "1.23");
+	EXPECT_EQ(float_of(state, "f"), 1.23456);
+
+	bool is_set = false;
+	std::string_view expression;
+	const arith_value read = state.read_value("f", is_set, expression);
+	EXPECT_TRUE(is_set);
+	EXPECT_TRUE(expression.empty());
+	ASSERT_TRUE(read.is_float);
+	EXPECT_EQ(read.d, 1.23456);
+
+	arith_value third = arith_value::real(1.0 / 3);
+	ASSERT_TRUE(state.set_value("f", third));
+	EXPECT_EQ(float_of(state, "f"), 1.0 / 3);
+	EXPECT_EQ(value_of(state, "f"), "0.33");
+	arith_value whole{4};
+	ASSERT_TRUE(state.set_value("f", whole));
+	EXPECT_TRUE(whole.is_float) << "the assignment answers what was stored";
+	EXPECT_EQ(value_of(state, "f"), "4.00");
+
+	ASSERT_TRUE(state.set("f", "1/3."));
+	ASSERT_TRUE(state.append_scalar("f", "1"));
+	EXPECT_EQ(float_of(state, "f"), 1.0 / 3 + 1);
+	make_float(state, "f", 'f', 6);
+	EXPECT_EQ(value_of(state, "f"), "1.333333");
+	ASSERT_TRUE(state.change_attributes("f", 0, shell_state::attr_integer, 0));
+	EXPECT_EQ(value_of(state, "f"), "1.333333");
+	double none = 0;
+	EXPECT_FALSE(state.float_value("f", none));
+}
+
+TEST(ShellStateAttributes, AFloatSurvivesAScopeALayerAndAPrefix) {
+	shell_state state;
+	ASSERT_TRUE(state.set("f", "1.23456"));
+	make_float(state, "f", 'f', 1);
+	state.enter_function_scope();
+	ASSERT_TRUE(state.make_local("f"));
+	ASSERT_TRUE(state.set("f", "9.87654"));
+	double none = 0;
+	EXPECT_FALSE(state.float_value("f", none)) << "a local starts plain";
+	state.leave_function_scope();
+	EXPECT_EQ(float_of(state, "f"), 1.23456);
+
+	auto saved = state.save_value("f");
+	ASSERT_TRUE(state.set("f", "2.5"));
+	state.restore_value(std::move(saved));
+	EXPECT_EQ(float_of(state, "f"), 1.23456);
+}
+
+TEST(ShellStateAttributes, AWidthCutsTheTextAndNotTheNumber) {
+	shell_state state;
+	ASSERT_TRUE(state.set("i", ""));
+	ASSERT_TRUE(state.change_attributes("i", shell_state::attr_integer | shell_state::attr_zero, 0, 2));
+	EXPECT_EQ(state.recorded_mode() & arith_no_narrow, 0) << "nothing is cut yet";
+	ASSERT_TRUE(state.set("i", "1234"));
+	EXPECT_EQ(value_of(state, "i"), "34");
+	EXPECT_NE(state.recorded_mode() & arith_no_narrow, 0);
+	bool is_set = false;
+	std::string_view expression;
+	EXPECT_EQ(state.read_value("i", is_set, expression).i, 1234);
 }
 
 TEST(ShellStateAttributes, UniqueKeepsTheFirstOfEqualElements) {

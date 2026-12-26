@@ -211,8 +211,8 @@ public:
 	                                             int64_t i, std::string_view& expression) const;
 	[[nodiscard]] element_write set_element_value(std::string_view name, int64_t index,
 	                                              arith_value& value) override;
-	[[nodiscard]] uint8_t arithmetic_mode() const noexcept override {
-		return static_cast<uint8_t>(
+	[[nodiscard]] arith_modes arithmetic_mode() const noexcept override {
+		return static_cast<arith_modes>(
 			(_options.on(zsh_opt::opt::octalzeroes) ? arith_octal_zeroes : 0) |
 			(_options.on(zsh_opt::opt::cprecedences) ? arith_c_precedences : 0) |
 			(_options.on(zsh_opt::opt::basharrays) ? arith_bash : 0) |
@@ -592,7 +592,10 @@ public:
 		lesh::tl::vector<int64_t> indices;  // a gapped Array's (#349)
 	};
 	// `typeset -F SECONDS`: how many decimals it answers with, or -1.
-	void set_seconds_digits(int digits) noexcept { _computed.seconds_digits = static_cast<int8_t>(digits); }
+	void set_seconds_digits(int digits) noexcept {
+		_computed.seconds_digits = static_cast<int8_t>(digits);
+		_numbers_apart = true;
+	}
 	// Whether the table holds the name at all, with or without a value.
 	[[nodiscard]] bool has_entry(std::string_view name) const { return _vars.find(name) != nullptr; }
 	[[nodiscard]] bool is_computed(std::string_view name) const {
@@ -896,6 +899,8 @@ public:
 	// assignment is evaluated arithmetically" - with a float form kept beside
 	// it: `kind` 'e' or 'f', 0 for an integer, and the precision, 0 for zsh's
 	// ten. Set before change_attributes, which derives the value in that form.
+	// The variable keeps the double and shows it in the form (#494): arithmetic
+	// reads the double, everything else the text.
 	// `base`, from `-i N`, is the integer's output base; 0 keeps the one it
 	// has, which starts at ten.
 	void set_numeric_format(std::string_view name, char kind, uint8_t precision,
@@ -906,8 +911,13 @@ public:
 	[[nodiscard]] char numeric_kind(std::string_view name) const noexcept;
 	// A float's precision, `typeset -F N`; 0 is zsh's ten.
 	[[nodiscard]] uint8_t numeric_precision(std::string_view name) const noexcept;
+	// The longest double in any form: DBL_MAX has 309 digits, and 99 decimals.
+	static constexpr size_t kFloatTextMax = 416;
+	// The double a float keeps; false for a variable that is not one.
+	[[nodiscard]] bool float_value(std::string_view name, double& out) const noexcept;
 	// The value as ASSIGNED, before the attributes made it what readers see:
-	// what `typeset -p` prints. The plain value when there are none.
+	// what `typeset -p` prints. The plain value when there are none, and the
+	// shown one for a float (see float_value).
 	[[nodiscard]] bool assigned_text(std::string_view name, std::string_view& out) const;
 	// Whether `name` is local to some running call.
 	[[nodiscard]] bool is_local(std::string_view name) const noexcept {
@@ -1821,10 +1831,11 @@ public:
 		static constexpr auto kCBases = static_cast<size_t>(zsh_opt::row("cbases"));
 		static constexpr auto kStrings = static_cast<size_t>(zsh_opt::row("posixstrings"));
 		_strings_end_at_nul = recorded_option_flipped(kStrings);
-		_recorded_mode = static_cast<uint8_t>(
+		_recorded_mode = static_cast<arith_modes>(
 			(recorded_option_flipped(kForceFloat) ? arith_force_float : 0) |
 			(recorded_option_flipped(kCBases) ? arith_c_bases : 0) |
-			(_zsh_tables != nullptr && _zsh_tables->has_math() ? arith_calls : 0));
+			(_zsh_tables != nullptr && _zsh_tables->has_math() ? arith_calls : 0) |
+			(_numbers_cut ? arith_no_narrow : 0));
 	}
 
 	// --- emulation (#286) -------------------------------------------------------
@@ -3061,7 +3072,44 @@ private:
 		uint8_t precision = 0;
 		// An integer's output base, `typeset -i N`; 0 is ten.
 		uint8_t base = 0;
+		// A FLOAT'S `raw` IS THE EIGHT BYTES OF ITS DOUBLE (#494), not text: they
+		// fit in the string itself, so no other variable's entry is larger for it.
+		bool holds_real = false;
+		void keep(std::string_view text) {
+			raw.assign(text);
+			holds_real = false;
+		}
+		void keep(double value) {
+			char bytes[sizeof value];
+			std::memcpy(bytes, &value, sizeof value);
+			raw.assign(std::string_view{bytes, sizeof bytes});
+			holds_real = true;
+		}
+		[[nodiscard]] double real() const noexcept {
+			double value;
+			std::memcpy(&value, raw.data(), sizeof value);
+			return value;
+		}
+		// The number as text that evaluates to it again: every digit of a double.
+		[[nodiscard]] lesh::tl::small_string number_text() const;
+		// A float's number in its form, before any width.
+		[[nodiscard]] std::string_view float_form(std::span<char> text) const noexcept;
 	};
+	// A number is not what its variable's text reads as: a float was written
+	// once, `$SECONDS` is one, or a width cut an integer. And the last of those,
+	// arith_no_narrow. Neither is ever taken back.
+	bool _numbers_apart = false;
+	bool _numbers_cut = false;
+	// read_value's answer for a variable that keeps its number beside its text.
+	void read_kept_number(std::string_view name, arith_value& value,
+	                      std::string_view& expression) const;
+	// Arithmetic's write to a float; false for anything else, unwritten.
+	[[nodiscard]] bool store_float(std::string_view name, arith_value& value);
+	// A variable with value attributes shows `text`, which is `extra`'s number or
+	// raw text in its form, justified and in its case.
+	void show(variable& v, attribute_extra& extra, std::string_view text);
+	void show_float(variable& v, attribute_extra& extra);
+	[[nodiscard]] lesh::tl::small_string plain_form(const attribute_extra& extra);
 	lesh::tl::name_table<attribute_extra> _attribute_extras;
 	// The value readers see, from the text as assigned. False with the
 	// refusal worded when an integer's expression does not evaluate.
@@ -3074,8 +3122,10 @@ private:
 	                                    std::string_view shown);
 	[[nodiscard]] bool derive_value(uint8_t attrs, uint32_t width, std::string_view raw,
 	                                lesh::tl::small_string& out, bool evaluate_integer,
-	                                char numeric_kind = 0, uint8_t precision = 0,
 	                                uint8_t base = 0);
+	// The number an assignment to a numeric variable gives; blank is zero. False
+	// with the refusal worded when the expression does not evaluate.
+	[[nodiscard]] bool evaluate_number(std::string_view text, arith_value& out);
 	// The write a variable with value attributes takes instead of the plain one.
 	[[nodiscard]] bool set_with_attributes(variable& v, std::string_view name,
 	                                       std::string_view value);
