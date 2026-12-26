@@ -23,6 +23,7 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <map>
 #include <optional>
 #include <string>
@@ -634,13 +635,28 @@ private:
 				_seen.append(chunk, static_cast<std::size_t>(n));
 				continue;
 			}
-			if (n == 0)
-				break;  // the slave side is gone
-			if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+			// The slave side is gone.
+			if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+				if (_seen.empty())
+					tell_how_it_ended(n == 0 ? 0 : errno);
 				break;
+			}
 			std::this_thread::sleep_for(std::chrono::milliseconds{5});
 		}
 		return done();
+	}
+
+	// A shell that is gone without a byte: the failure that follows says only
+	// that no prompt came, so this says what became of it. It stays unreaped.
+	void tell_how_it_ended(int error) const {
+		siginfo_t info{};
+		const auto limit = awake_clock::now() + std::chrono::seconds{1};
+		while (::waitid(P_PID, static_cast<id_t>(_child), &info, WEXITED | WNOHANG | WNOWAIT) == 0 &&
+		       info.si_pid == 0 && awake_clock::now() < limit)
+			std::this_thread::sleep_for(std::chrono::milliseconds{5});
+		std::cerr << "the pty closed (errno " << error << ") before the shell wrote anything; the shell "
+		          << (info.si_pid == 0 ? "still runs" : info.si_code == CLD_EXITED ? "exited with " : "died of signal ")
+		          << (info.si_pid == 0 ? std::string{} : std::to_string(info.si_status)) << '\n';
 	}
 
 	// Fails the test the first time it is so. See `test_deadline`.
