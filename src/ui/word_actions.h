@@ -1,6 +1,6 @@
 #pragma once
 
-// WHAT TWO ZSH KEYS COPY (#418), as text in and text out: `insert-last-word`
+// WHAT A FEW ZSH KEYS DO TO THE LINE (#418), as text in and text out: `insert-last-word`
 // (Alt-.) and `copy-prev-shell-word` (Alt-m in oh-my-zsh). A word is the shell's
 // here, `"a b"` and `$(date +%s)` being one each, so this is the session's and
 // not the editor's. The actions are in session.cpp.
@@ -24,5 +24,14 @@ namespace lesh::ui {
 // passed over. False when there is no such word.
 [[nodiscard]] bool previous_shell_word(std::string_view line, std::size_t cursor,
                                        std::int64_t count, tl::small_string& out);
+
+// oh-my-zsh's sudo key: `line` with `sudo` before it, or without it when it is
+// there. A line that edits a file with `editor` (`$EDITOR`'s words) becomes
+// `sudo -e` and the file, and comes back. `alias` is what the line's first word
+// stands for, or empty. Blanks at the start stay. `cursor` moves with its text.
+void toggle_sudo(std::string_view line, std::string_view editor, std::string_view alias,
+                 tl::small_string& out, std::size_t& cursor);
+// The first word of `line` as `toggle_sudo` takes it.
+[[nodiscard]] std::string_view first_word(std::string_view line) noexcept;
 
 } // namespace lesh::ui

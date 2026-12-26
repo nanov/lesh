@@ -1516,6 +1516,18 @@ are in vi insert mode too:
 `bindkey` knows the last two as `insert-last-word` and `copy-prev-shell-word`,
 and `bind` in bash mode the first of them as `yank-last-arg`.
 
+`toggle_sudo` puts `sudo` before the line, or takes it away. On an empty line it
+takes the command before. With `$SUDO_EDITOR`, `$VISUAL` or `$EDITOR` set,
+`vim file` becomes `sudo -e file` and back. It has no key: with one that begins
+with Esc, a single Esc waits 400 ms for the next key.
+
+```lua
+lesh.keymap.set("emacs", "escape escape", "toggle_sudo")
+```
+
+`bindkey '\e\e' sudo-command-line` does the same, and oh-my-zsh's plugin of that
+name is used instead when it is loaded.
+
 `action` is an action id (`lesh.actions.x`), an action name, or a Lua function.
 A keymap is an id or a name. What crosses into the editor is integers only: key
 codes, keymap ids and action ids. The row it writes is the one `bind` writes, so

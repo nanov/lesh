@@ -26,6 +26,16 @@ std::string before(std::string text, std::int64_t count = 1) {
 	                                                               : "<none>";
 }
 
+// The line after the key, `^` for the cursor on both sides.
+std::string sudo(std::string text, std::string_view editor = "", std::string_view alias = "") {
+	std::size_t cursor = text.rfind('^');
+	text.erase(cursor, 1);
+	lesh::tl::small_string out;
+	lesh::ui::toggle_sudo(text, editor, alias, out, cursor);
+	std::string got{out.view()};
+	return got.insert(cursor, "^");
+}
+
 } // namespace
 
 TEST(UiWordActions, TheLastWordOfACommandIsTheShellsWord) {
@@ -79,4 +89,32 @@ TEST(UiWordActions, ACountGoesFurtherBack) {
 	EXPECT_EQ(before("ab 'c d' $(e f)^", 2), "'c d'");
 	EXPECT_EQ(before("ab cd^", 3), "<none>");
 	EXPECT_EQ(before("ab cd^", 0), "<none>");
+}
+
+TEST(UiWordActions, SudoGoesBeforeTheLineAndAwayAgain) {
+	EXPECT_EQ(sudo("apt install x^"), "sudo apt install x^");
+	EXPECT_EQ(sudo("sudo apt install x^"), "apt install x^");
+	EXPECT_EQ(sudo("apt ins^tall"), "sudo apt ins^tall");
+	EXPECT_EQ(sudo("sudo apt ins^tall"), "apt ins^tall");
+	EXPECT_EQ(sudo("^ls"), "sudo ^ls");
+	EXPECT_EQ(sudo("su^do ls"), "^ls") << "the cursor was in what went";
+	EXPECT_EQ(sudo("  ls^"), "  sudo ls^") << "a blank keeps a line out of the history";
+	EXPECT_EQ(sudo("  sudo ls^"), "  ls^");
+	EXPECT_EQ(sudo("sudo^"), "^");
+	EXPECT_EQ(sudo("sudoku^"), "sudo sudoku^");
+	EXPECT_EQ(sudo("a\nb^"), "sudo a\nb^");
+}
+
+TEST(UiWordActions, SudoOfAnEditorEditsAsRootAndComesBack) {
+	EXPECT_EQ(sudo("vim /etc/hosts^", "vim"), "sudo -e /etc/hosts^");
+	EXPECT_EQ(sudo("sudo -e /etc/hosts^", "vim"), "vim /etc/hosts^");
+	EXPECT_EQ(sudo("sudo -e /etc/hosts^"), "/etc/hosts^");
+	EXPECT_EQ(sudo("vim f^", "/usr/bin/vim -p"), "sudo -e f^");
+	EXPECT_EQ(sudo("/opt/vim f^", "/usr/bin/vim"), "sudo /opt/vim f^") << "another vim";
+	EXPECT_EQ(sudo("sudo -e f^", "code --wait"), "code --wait f^");
+	EXPECT_EQ(sudo("v f^", "vim", "vim -p"), "sudo -e f^") << "an alias of the editor";
+	EXPECT_EQ(sudo("$EDITOR f^", "vim"), "sudo -e f^");
+	EXPECT_EQ(sudo("vim^", "vim"), "sudo vim^") << "no file to edit";
+	EXPECT_EQ(sudo("vi f^", "vim"), "sudo vi f^");
+	EXPECT_EQ(sudo("ls f^", "vim", ""), "sudo ls f^");
 }

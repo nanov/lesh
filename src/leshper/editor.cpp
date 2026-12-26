@@ -346,19 +346,33 @@ bool run_longest_start(state& current, std::string_view keys, std::size_t most, 
 // (#490). zle asks what is bound: where the pair is not, but Esc is, as in vi's
 // keymaps, they are two keys. Emacs mode's own Esc only closes an overlay and
 // splits nothing.
+//
+// Nor is it Alt+key when the ESC ends something bound: `<Esc><Esc>` and an `x`
+// that came in one read are ESC, Alt-x to the decoder (#418).
 bool is_esc_and_a_key(editing_context& context, const state& current, const key_event& key) {
 	if (key.named || key.modifiers.ctrl)
 		return false;
 	const keymap* const mode = context.keymaps().find(current.keymaps.mode());
 	tl::small_string encoded;
+	const auto pair_is_free = [&] {
+		encoded = current.keymaps.pending;
+		encode_key(key, encoded);
+		const resolution pair = resolve_keys(context.keymaps(), current.keymaps, encoded, false);
+		return pair.what == resolution::kind::unbound || pair.by_default;
+	};
+	if (current.keymaps.holding()) {
+		encoded = current.keymaps.pending;
+		encode_key(key_event::of(U'\x1b'), encoded);
+		const resolution ended = resolve_keys(context.keymaps(), current.keymaps, encoded, false);
+		if (ended.what == resolution::kind::dispatch && !ended.by_default)
+			return pair_is_free();
+		encoded.clear();
+	}
 	encode_key(key_event::of(U'\x1b'), encoded);
 	const tl::small_string* const esc = mode != nullptr ? mode->action_for(encoded) : nullptr;
 	if (esc == nullptr || *esc == "dismiss_overlay")
 		return false;
-	encoded = current.keymaps.pending;
-	encode_key(key, encoded);
-	const resolution pair = resolve_keys(context.keymaps(), current.keymaps, encoded, false);
-	return pair.what == resolution::kind::unbound || pair.by_default;
+	return pair_is_free();
 }
 
 void handle_key(state& current, const key_event& key,

@@ -710,6 +710,9 @@ private:
 	                                     void* self);
 	static std::int32_t copy_previous_shell_word(lesh_editor* editor, const lesh_invocation* how,
 	                                             void* self);
+	// `sudo` before the line or away from it (#418), on no key: Esc Esc would
+	// make every lone Esc wait for a second one.
+	static std::int32_t toggle_sudo(lesh_editor* editor, const lesh_invocation* how, void* self);
 
 	// The prompt's own wake, dispatched by the loop's timer topic (#129's
 	// `lesh_timer_start`, §6.10's tick). A fourth action for the same reason the
@@ -1302,6 +1305,7 @@ void session::register_line_actions() {
 		&session::copy_kill_to_clipboard,
 		&session::insert_last_word,
 		&session::copy_previous_shell_word,
+		&session::toggle_sudo,
 	};
 	static_assert(std::size(bodies) == std::size(session_action_names),
 	              "one body per name in session_action_names");
@@ -2394,6 +2398,43 @@ std::int32_t session::copy_previous_shell_word(lesh_editor* editor, const lesh_i
 	const std::int32_t status =
 		lesh_buffer_replace(editor, cursor, cursor, word.data(), word.size());
 	return status == LESH_OK ? lesh_cursor_set(editor, cursor + word.size()) : status;
+}
+
+std::int32_t session::toggle_sudo(lesh_editor* editor, const lesh_invocation*, void* self) {
+	session& me = *static_cast<session*>(self);
+	std::size_t length = 0;
+	std::size_t cursor = 0;
+	if (lesh_buffer_length(editor, &length) != LESH_OK || lesh_cursor_get(editor, &cursor) != LESH_OK)
+		return LESH_ERR_INVAL;
+	tl::small_string& line = me._accept_scratch;
+	line.resize(length);
+	if (lesh_buffer_get(editor, line.data(), length, &length) != LESH_OK)
+		return LESH_ERR_INVAL;
+	if (line.empty()) {
+		// Nothing typed: the command before, which most often is the one that
+		// wanted it.
+		if (me._providers.history == nullptr)
+			return LESH_OK;
+		me.ensure_history_open();
+		const tl::unique<history_cursor> walk = me._providers.history->open_cursor();
+		std::string_view entry;
+		if (walk == nullptr || !walk->next(entry))
+			return LESH_OK;
+		line.assign(entry);
+		cursor = line.size();
+	}
+	std::string_view program;
+	for (const std::string_view name : {"SUDO_EDITOR", "VISUAL", "EDITOR"})
+		if (me._knowledge.variable(name, program) && !program.empty())
+			break;
+	std::string_view alias;
+	if (!me._knowledge.aliases()->lookup_alias(first_word(line), alias))
+		alias = {};
+	tl::small_string changed;
+	ui::toggle_sudo(line, program, alias, changed, cursor);
+	const std::int32_t status =
+		lesh_buffer_replace(editor, 0, length, changed.data(), changed.size());
+	return status == LESH_OK ? lesh_cursor_set(editor, cursor) : status;
 }
 
 std::int32_t session::cancel_line(lesh_editor* editor, const lesh_invocation*, void* self) {

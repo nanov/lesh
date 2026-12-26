@@ -12448,3 +12448,36 @@ TEST(UiPtyExecution, TakeAndExtractAreTheShellsOwn) {
 		ASSERT_TRUE(shell.wait_for("st=130 at--2")) << where << shell.seen();
 	}
 }
+
+// #418: oh-my-zsh's sudo key, bound to its own widget name without the plugin.
+// `sudo` is a program of the test's, which says what it was asked to run.
+TEST(UiPtyExecution, TheSudoKeyTakesTheLineOrTheCommandBefore) {
+	for (const char* execution : kExecutionModes) {
+		const std::string where = mode_name(execution);
+		const scratch_home home{std::string{kRc}
+		                        + "mkdir -p \"$HOME/bin\"; path=($HOME/bin $path)\n"
+		                          "print '#!/bin/sh\\necho \"root:$*:\"' >$HOME/bin/sudo; chmod +x $HOME/bin/sudo\n"
+		                          "EDITOR='ed -s'; bindkey '\\e\\e' sudo-command-line\n"};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << where << shell.seen();
+		shell.type("echo hi\x1b\x1b there\r");
+		ASSERT_TRUE(shell.wait_for("root:echo hi there:")) << where << shell.seen();
+		shell.type("echo plain-$((1 + 1))\r");
+		ASSERT_TRUE(shell.wait_for("plain-2")) << where << shell.seen();
+		shell.type("\x1b\x1b\r");
+		ASSERT_TRUE(shell.wait_for("root:echo plain-2:")) << where << shell.seen();
+		shell.type("ed /x\x1b\x1b\r");
+		ASSERT_TRUE(shell.wait_for("root:-e /x:")) << where << shell.seen();
+	}
+}
+
+// The plugin itself, or any widget of that name, is the one the key runs.
+TEST(UiPty, AConfigsOwnSudoWidgetWins) {
+	const scratch_home home{std::string{kRc}
+	                        + "sudo-command-line() { LBUFFER=\"echo own $LBUFFER\"; }\n"
+	                          "zle -N sudo-command-line; bindkey '\\e\\e' sudo-command-line\n"};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.wait_for(kPrompt)) << shell.seen();
+	shell.type("word\x1b\x1b\r");
+	ASSERT_TRUE(shell.wait_for("own word")) << shell.seen();
+}
