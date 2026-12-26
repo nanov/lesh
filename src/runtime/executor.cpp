@@ -8533,7 +8533,7 @@ tree_walking_executor::spawn_without_fork(tl::arena_array<char*>& argv, const sp
 	{
 		const stop_ignored_for_spawn stops;
 		failure = search_and_run_as(start, argv.data(), plan.path, _state.own_path(),
-		                            plan.remembered, _argv0_override);
+		                            plan.remembered, plan.argv0 != nullptr ? plan.argv0 : _argv0_override);
 	}
 	::posix_spawnattr_destroy(&attr);
 
@@ -8727,16 +8727,38 @@ static bool default_pipe_for_command(const signal_state& signals, struct sigacti
 	return ::sigaction(SIGPIPE, &dfl, &was) == 0;
 }
 
+// zsh's `ARGV0=name cmd` (#347): the name is the command's argv[0] and stays out
+// of its environment. Null, with nothing in `kept`, for any other prefix.
+[[gnu::noinline]] char* tree_walking_executor::take_argv0(
+	std::span<const std::string_view> prefix, tl::vector<std::string_view>& kept) {
+	static constexpr std::string_view kName = "ARGV0=";
+	const auto names = [](std::string_view a) { return a.starts_with(kName); };
+	if (std::none_of(prefix.begin(), prefix.end(), names) || !_state.like_zsh()) [[likely]]
+		return nullptr;
+	for (const std::string_view a : prefix)
+		if (!names(a))
+			kept.push_back(a);
+		else if (_argv0_override == nullptr)  // not `ARGV0=a exec -a b cmd`
+			_argv0_text.assign(a.substr(kName.size()));
+	return const_cast<char*>(_argv0_text.c_str());
+}
+
 tree_walking_executor::exec_plan
 tree_walking_executor::plan_exec(const char* name,
                                  const tl::arena_array<std::string_view>* assignments,
                                  bool standard_path_wanted) {
 	exec_plan plan;
 	plan.written = _state.variable_generation();
-	const std::span<const std::string_view> prefix =
+	std::span<const std::string_view> prefix =
 		assignments != nullptr
 			? std::span<const std::string_view>{assignments->data(), assignments->size()}
 			: std::span<const std::string_view>{};
+	tl::vector<std::string_view> kept;
+	if (!prefix.empty()) {
+		plan.argv0 = take_argv0(prefix, kept);
+		if (plan.argv0 != nullptr) [[unlikely]]
+			prefix = {kept.data(), kept.size()};
+	}
 	// `x=1 cmd` exports x to cmd only, laid over the block rather than written to
 	// the table, so the shell's own state is untouched by construction - and the
 	// cache with it: a prefix costs an overlay, never a rebuild.
@@ -8868,7 +8890,7 @@ void tree_walking_executor::become_command(tl::arena_array<char*>& argv, exec_pl
 	if (const shell_state::function_definition* handler = _state.not_found_handler();
 	    handler != nullptr && std::strchr(argv[0], '/') == nullptr) [[unlikely]] {
 		const int failure = search_and_exec(argv.data(), plan.envp, plan.path, _state.own_path(),
-		                                    plan.remembered, &_state, _argv0_override);
+		                                    plan.remembered, &_state, plan.argv0 != nullptr ? plan.argv0 : _argv0_override);
 		// bash finds no command with an empty name, and runs it for one.
 		if (failure != ENOENT && (argv[0][0] != '\0' ||
 		                          _state.current_emulation().shell != emulation::bash))
@@ -8896,7 +8918,7 @@ void tree_walking_executor::become_command(tl::arena_array<char*>& argv, exec_pl
 		_exit(status);
 	}
 	exec_or_die(argv.data(), plan.envp, plan.path, _state.own_path(), plan.remembered, &_state,
-	            _argv0_override);
+	            plan.argv0 != nullptr ? plan.argv0 : _argv0_override);
 }
 
 // Expands the value of a NAME=value assignment, returning the whole thing with

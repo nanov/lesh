@@ -1746,6 +1746,7 @@ private:
 		char** envp = nullptr;
 		std::string_view path;
 		const char* remembered = nullptr;
+		char* argv0 = nullptr;  // zsh's `ARGV0=name cmd`, else null
 		// The state's variable generation the plan was read at, so a child whose
 		// redirection operand assigned (`cmd >${x=f}`) knows to read it again.
 		uint64_t written = 0;
@@ -1758,6 +1759,8 @@ private:
 	[[nodiscard]] exec_plan plan_exec(const char* name,
 	                                  const tl::arena_array<std::string_view>* assignments,
 	                                  bool standard_path);
+	[[nodiscard]] char* take_argv0(std::span<const std::string_view> prefix,
+	                               tl::vector<std::string_view>& kept);
 	// Fills `not_lesh_scripts` for the file a plan is about to run (#330).
 	void learn_script_verdict(const char* file, char** envp);
 
