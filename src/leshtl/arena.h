@@ -163,6 +163,8 @@ class buffer_pool {
 			return reinterpret_cast<size_t>(_end) - reinterpret_cast<size_t>(_data);
 		}
 	private:
+		friend class fresh_room;
+
 		char* _data;
 		char* _current;
 		const char* _end;
@@ -199,6 +201,55 @@ private:
 #ifdef LESH_ENABLE_ASSERTS
 	buffer_pool& _pool;
 #endif
+};
+
+// A NEARLY FULL POOL IS SET ASIDE FOR A SCOPE (#334), and the scope has a new
+// one of the same size. A loop over a few hundred words leaves the pool full of
+// them, and every request of every command in its body was a malloc and a free:
+// twice the cost of the same loop over fewer words. The rules are a
+// rewind_scope's: nothing taken inside outlives the scope, and no array from
+// before it grows in it. A scope that finds room costs one comparison.
+class fresh_room {
+public:
+	explicit fresh_room(buffer_pool& pool) : _pool(pool) {
+		if (pool._end - pool._current < kEnough) [[unlikely]]
+			set_aside();
+	}
+	~fresh_room() {
+		if (_data != nullptr) [[unlikely]]
+			put_back();
+	}
+	fresh_room(const fresh_room&) = delete;
+	fresh_room& operator=(const fresh_room&) = delete;
+
+private:
+	static constexpr ptrdiff_t kEnough = BUFFER_POOL_SIZE / 4;
+
+	[[gnu::noinline]] void set_aside() {
+		_data = _pool._data;
+		_current = _pool._current;
+		_end = _pool._end;
+		const size_t size = _pool.pool_size();
+		_pool._data = _pool._current = static_cast<char*>(tl::alloc_or_die(size));
+		_pool._end = _pool._data + size;
+#ifdef LESH_ENABLE_ASSERTS
+		_pool.enter_rewind_scope();
+#endif
+	}
+	[[gnu::noinline]] void put_back() noexcept {
+#ifdef LESH_ENABLE_ASSERTS
+		_pool.leave_rewind_scope();
+#endif
+		tl::free(_pool._data);
+		_pool._data = _data;
+		_pool._current = _current;
+		_pool._end = _end;
+	}
+
+	buffer_pool& _pool;
+	char* _data = nullptr;
+	char* _current;  // these two only with _data
+	const char* _end;
 };
 
 } // namespace lesh::tl

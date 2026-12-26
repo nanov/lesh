@@ -1160,7 +1160,7 @@ private:
 	class loop_scope : private unwind_canary::guard {
 	public:
 		explicit loop_scope(tree_walking_executor& owner) noexcept
-			: _owner(owner), _process_subs_mark(owner._process_subs.size()) {
+			: _owner(owner), _process_subs_mark(owner._process_subs.size()), _room(owner._pool) {
 			++_owner._loop_depth;
 		}
 		~loop_scope() { --_owner._loop_depth; }
@@ -1177,6 +1177,7 @@ private:
 	private:
 		tree_walking_executor& _owner;
 		size_t _process_subs_mark;
+		const tl::fresh_room _room;  // for the body, after the word list
 	};
 	void run_pending_traps();
 	void abandon_line(int status);

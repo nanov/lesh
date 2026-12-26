@@ -139,6 +139,27 @@ TEST_F(AllocationTest, TheHighlightParseUnderTheShellsGrammarNeverFallsBackToThe
 	}
 }
 
+// The words of a long `for` list fill the pool; the commands of its body still
+// have one to run in (#334).
+TEST_F(AllocationTest, ALongWordListLeavesTheLoopsBodyOffTheHeap) {
+	std::string words;
+	for (int i = 0; i < 1000; ++i)
+		words += " word" + std::to_string(i);
+	const auto cost_of = [&](std::string_view body) {
+		const std::string source = "y=abc; for i in" + words + "; do " + std::string{body} + "; done";
+		tl::buffer_pool fresh{BUFFER_POOL_SIZE};
+		runtime::shell_state state;
+		runtime::tree_walking_executor ex{fresh, state};
+		const syntax::tree t = syntax::parse(fresh, source);
+		tl::metrics::allocations().reset();
+		EXPECT_EQ(ex.run(t), 0);
+		return heap();
+	};
+	const size_t one = cost_of("x=$y");
+	EXPECT_LT(cost_of("x=$y; x=$y$i; : \"$x\"; x=${y%c}"), one + 100);
+	EXPECT_LT(cost_of("for j in 1 2; do x=$y; done"), one + 100);
+}
+
 TEST_F(AllocationTest, ParseCostIsFlatInInputComplexity) {
 	// Four blocks - nodes, children, tokens, scratch - regardless of what is being
 	// parsed. If this grows, growth is no longer amortised and the arena is being
@@ -4023,7 +4044,11 @@ warm_loop_cost warm_loop(tl::buffer_pool& pool, const char* body) {
 TEST_F(AllocationTest, AWarmLoopReachesNoMallocHoweverManyTimesItTurns) {
 	// A brace group's saved-fd array and a function call's frame are the two that
 	// refilled the pool when only the simple command was scoped.
+	char* const start = pool.at();
 	for (const char* body : {":", "{ :; }", "f", "{ f; }"}) {
+		// Rewound as the shell rewinds it between commands: a loop that finds
+		// the pool nearly full takes one block for a new one (#334).
+		pool.reset(start);
 		const warm_loop_cost cost = warm_loop(pool, body);
 		EXPECT_EQ(cost.heap_fallbacks, 0u) << "`" << body << "` in a loop overflowed the arena";
 		EXPECT_EQ(cost.mallocs, 0u) << "`" << body << "` in a warm loop reached malloc";
