@@ -1197,6 +1197,11 @@ void list_bash_variables(const shell_state& state, output_sink& out) {
 
 namespace {
 
+// What dash does after a word `local` cannot take: a script ends.
+[[gnu::cold]] builtin_result ends_script(const shell_state& state) {
+	return {2, state.interactive() ? control_flow::normal : control_flow::exit_shell};
+}
+
 [[gnu::cold, gnu::noinline]] builtin_result refuse_scalar(const shell_state& state, std::string_view who,
                                                           std::string_view name) {
 	complain(state, who, "%.*s: inconsistent type for assignment", static_cast<int>(name.size()),
@@ -1568,10 +1573,17 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 				return refuse_name(state, who, name);
 			if (takes_or_refuses_word(state, who, name, arg))
 				continue;
+			if (shell == emulation::sh && make_local)
+				return ends_script(state);
 			status = 1;
 			continue;
 		}
 
+		// dash minds a readonly name wherever it is from, once a value is given.
+		if (make_local && has_value && shell == emulation::sh && state.is_readonly(name)) [[unlikely]] {
+			shell_state::report_readonly(who, name);
+			return ends_script(state);
+		}
 		// bash makes no local over a readonly of the global scope.
 		if (make_local && in_bash && !state.is_local(name) && state.is_readonly(name)) [[unlikely]] {
 			shell_state::report_readonly(who, name);

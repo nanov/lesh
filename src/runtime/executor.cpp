@@ -644,6 +644,12 @@ bool report_bad_interpreter(const shell_state& state, const char* name, int fail
 
 int report_exec_failure(const char* name, int failure) {
 	const shell_state* state = g_diagnostic_state;
+	// A name too long for the system is no command there is; bash says so only
+	// of one it had to search for.
+	const bool absent =
+	    failure == ENOENT || (failure == ENAMETOOLONG && state != nullptr &&
+	                          (state->current_emulation().shell != emulation::bash ||
+	                           std::strchr(name, '/') == nullptr));
 	if (state != nullptr && state->opts().on(zsh_opt::opt::zshdiagnostics)) {
 		if (report_bad_interpreter(*state, name, failure))
 			return failure == ENOENT ? 127 : 126;
@@ -654,7 +660,7 @@ int report_exec_failure(const char* name, int failure) {
 			std::fputc('\n', stderr);
 		} else
 			report_zsh_errno({}, failure, name);
-		return failure == ENOENT ? 127 : 126;
+		return absent ? 127 : 126;
 	}
 	// bash looks for a command with an empty name and finds none.
 	if (name[0] == '\0' && state != nullptr &&
@@ -664,7 +670,7 @@ int report_exec_failure(const char* name, int failure) {
 	    report_bad_interpreter(*state, name, failure))
 		return 126;
 	report("%s: %s", name, failure == ENOENT ? "not found" : std::strerror(failure));
-	return failure == ENOENT ? 127 : 126;
+	return failure == ENOENT || absent ? 127 : 126;
 }
 
 [[noreturn]] void exec_or_die(char** argv, char** env, std::string_view path_value,
@@ -1460,12 +1466,13 @@ bool tree_walking_executor::open_onto(token_kind op, int fd, std::string_view ta
 				return false;
 			}
 			const int source = static_cast<int>(parsed.value);
-			// POSIX 2.7.5/2.7.6: `>&n` is an error unless n is open for OUTPUT and
-			// `<&n` unless n is open for INPUT, so the access mode is checked before
-			// anything is displaced. dup2 alone cannot tell - it happily aims a
-			// read-only fd at stdout, which is why `3</dev/null >&3` succeeded here
-			// and in dash, and why both fail redir-p.tst's 'output duplication,
-			// failure (unreadable file descriptor)'.
+			// `3>&3` copies nothing, so sh and bash do not mind 3 being closed.
+			if (source == fd && !_state.like_zsh())
+				return true;
+			// `>&n` on an n not open for output is refused before anything is
+			// displaced: redir-p.tst's 'output duplication, failure (unreadable
+			// file descriptor)'. `<&n` is the same copy and no shell looks at the
+			// mode there, so `1<&2` works and a reader finds out by itself (#471).
 			// `>&10` with 10 closed: a copy the shell keeps under that number is
 			// no descriptor the script opened.
 			const bool own = source >= 10 && source < 74 &&
@@ -1478,11 +1485,8 @@ bool tree_walking_executor::open_onto(token_kind op, int fd, std::string_view ta
 			}
 			const int access = flags & O_ACCMODE;
 			const bool writable = access == O_WRONLY || access == O_RDWR;
-			const bool readable = access == O_RDONLY || access == O_RDWR;
-			if (op == token_kind::great_and ? !writable : !readable) {
-				report("%d: %s", source,
-				       op == token_kind::great_and
-				           ? "not open for output" : "not open for input");
+			if (op == token_kind::great_and && !writable) {
+				report("%d: not open for output", source);
 				return false;
 			}
 			if (dup2(source, fd) == -1) {
@@ -2271,6 +2275,14 @@ bool tree_walking_executor::has_redirections(const tree& t, node_index command) 
 		if (kind == node_kind::redirect || kind == node_kind::here_doc)
 			return true;
 	}
+	return false;
+}
+
+static bool has_assignment_child(const tree& t, node_index command) noexcept {
+	const node& self = t[command];
+	for (uint32_t i = 0; i < self.children_count; ++i)
+		if (t[t.child_of(self, i)].kind == node_kind::assignment)
+			return true;
 	return false;
 }
 
@@ -11550,9 +11562,16 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 		// through: dash leaves x UNSET after `x=1 </missing` and sets it after
 		// `x=1 </dev/null`. Forking is skipped when there is nothing to redirect,
 		// because a bare `x=1` is the most common command in any script.
-		if (redirected_only && _state.like_zsh() && t[t.child_of(t[n], 0)].kind != node_kind::redirect)
+		//
+		// The values expand with the redirections in place in dash, so a here-doc
+		// is `x=$(cat)`'s input, and in zsh when an assignment comes first. bash
+		// assigns first, and keeps that when a redirection fails (#471).
+		const bool bash = redirected_only && _state.current_emulation().shell == emulation::bash;
+		if (redirected_only && !bash &&
+		    (_state.like_zsh() ? t[t.child_of(t[n], 0)].kind != node_kind::redirect
+		                       : has_assignment_child(t, n)))
 			return assign_redirected(t, n, blocks, substitutions_before);
-		if (redirected_only) {
+		if (redirected_only && !bash) {
 			const int status = run_redirections_only(t, n);
 			if (status != 0)
 				return status;
@@ -11570,6 +11589,11 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 		tl::arena_array<std::string_view> traced{_pool, 4};
 		if (const int refused = apply_assignments_in_order(t, n, blocks, traced); refused != 0)
 			return refused;
+		if (bash) [[unlikely]] {
+			const int status = run_redirections_only(t, n);
+			if (status != 0)
+				return status;
+		}
 		if (_state.opts().trace)
 			trace_command(traced, nullptr);
 		if (_keeps_last_argument) [[unlikely]]

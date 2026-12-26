@@ -113,6 +113,7 @@ tl::string symbolic_mask(mode_t mask) {
 // fit, with that byte in `bad`.
 bool apply_symbolic(std::string_view text, mode_t& allowed, char& bad) {
 	std::size_t i = 0;
+	const mode_t before = allowed;
 	for (;;) {
 		mode_t who = 0;
 		for (; i < text.size(); ++i) {
@@ -137,10 +138,11 @@ bool apply_symbolic(std::string_view text, mode_t& allowed, char& bad) {
 		while (i < text.size() && (text[i] == '+' || text[i] == '-' || text[i] == '=')) {
 			const char op = text[i++];
 			mode_t perm = 0;
-			// A permcopy: one of `ugo`, standing for what that class has now.
+			// A permcopy: one of `ugo`, standing for what that class had before
+			// this umask, as in dash and bash.
 			if (i < text.size() && (text[i] == 'u' || text[i] == 'g' || text[i] == 'o')) {
 				const int shift = text[i] == 'u' ? 6 : text[i] == 'g' ? 3 : 0;
-				const mode_t bits = (allowed >> shift) & 7;
+				const mode_t bits = (before >> shift) & 7;
 				perm = bits << 6 | bits << 3 | bits;
 				++i;
 			} else {
@@ -213,13 +215,16 @@ builtin_result umask(shell_state& state, char** argv) {
 	if (!text.empty() && text[0] >= '0' && text[0] <= '9') {
 		const digit_run run = scan_digits(
 			text, 8, numeric_limit(policy_for(numeric_site::umask_octal), false));
-		if (run.consumed != text.size() || (run.overflowed && !state.like_zsh())) {
+		if (run.consumed != text.size() || (run.overflowed && state.current_emulation().shell == emulation::bash)) {
 			// bash's wording and status; dash says `Illegal number` and answers 2.
 			report("umask: %s: octal number out of range", operand);
 			return {1, control_flow::normal, 1, failure_kind::operational};
 		}
 		state.note_umask_change();
-		(void)::umask(static_cast<mode_t>(run.value));
+		mode_t mask = 0;
+		for (const char digit : text)  // the low bits of a number too large
+			mask = (mask << 3 | static_cast<mode_t>(digit - '0')) & 07777;
+		(void)::umask(mask);
 		return {0};
 	}
 
@@ -534,7 +539,10 @@ size_t describe(shell_state& state, const type_opts& o, const char* who, char* c
 			}
 			if ((!found || o.all) && classify_builtin(state, name) != builtin_kind::none) {
 				found = true;
-				say(o, name, "builtin", "is a shell builtin");
+				const bool special = state.current_emulation().shell == emulation::sh &&
+				                     classify_builtin(state, name) == builtin_kind::special;
+				say(o, name, "builtin",
+				    special ? "is a special shell builtin" : "is a shell builtin");
 			}
 		}
 		if (!found || o.all) {
@@ -612,7 +620,8 @@ builtin_result type(shell_state& state, char** argv) {
 	const auto parsed = args::parse(kType, argv);
 	if (parsed.err)
 		return {report_option_error("type", parsed.err)};
-	return {describe(state, parsed.opts, "type", parsed.rest) == 0 ? 0 : 1, control_flow::normal, 1,
+	const int missing = state.current_emulation().shell == emulation::sh ? 127 : 1;  // dash's
+	return {describe(state, parsed.opts, "type", parsed.rest) == 0 ? 0 : missing, control_flow::normal, 1,
 	        failure_kind::operational};
 }
 
@@ -721,16 +730,19 @@ builtin_result hash(shell_state& state, char** argv) {
 		});
 		std::sort(rows.begin(), rows.end(),
 		          [](const row& a, const row& b) { return a.name < b.name; });
+		const bool paths_alone = state.current_emulation().shell == emulation::sh && !o.reusable;
 		if (rows.empty()) {
-			if (!state.like_zsh())
+			if (!state.like_zsh() && !paths_alone)
 				std::printf("hash: hash table empty\n");
 			return {0};
 		}
-		if (!o.reusable)
+		if (!o.reusable && !paths_alone)
 			std::printf("hits\tcommand\n");
 		for (const auto& [name, one] : rows) {
 			if (o.reusable)
 				print_reusable(name, one->path.c_str());
+			else if (paths_alone)
+				std::printf("%s\n", one->path.c_str());
 			else
 				std::printf("%4u\t%s\n", static_cast<unsigned>(one->hits), one->path.c_str());
 		}
