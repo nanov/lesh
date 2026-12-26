@@ -1,6 +1,7 @@
 #include "leshtl/memory_limit.h"
 
 #include "leshtl/heap.h"
+#include "substrate/numeric.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -48,6 +49,12 @@ constinit std::size_t g_since = 0;
 constexpr std::size_t kBatch = std::size_t{4} << 20;
 constinit std::size_t g_batch = kBatch;
 
+std::size_t leading_number(const char* text) noexcept {
+	while (*text == ' ' || *text == '\t')
+		++text;
+	return static_cast<std::size_t>(scan_digits(text, 10, SIZE_MAX).value);
+}
+
 #if !defined(__APPLE__)
 // The number after `label` in a small file of /proc or /sys, or at its start.
 std::size_t number_in(const char* path, const char* label) noexcept {
@@ -70,7 +77,7 @@ std::size_t number_in(const char* path, const char* label) noexcept {
 		at += std::strlen(label);
 	}
 	// `max`, a cgroup without a limit, is no number and comes out as 0.
-	return std::strtoull(at, nullptr, 10);
+	return leading_number(at);
 }
 #endif
 
@@ -117,17 +124,6 @@ bool memory_is_short() noexcept {
 #endif
 }
 
-void set_up() noexcept {
-	g_installed = installed_memory();
-	if (g_given == 0) {
-		if (const char* const text = std::getenv("LESH_MEMORY_LIMIT"); text != nullptr) {
-			g_given = std::strtoull(text, nullptr, 10);
-			g_base = held();
-		}
-	}
-	g_batch = std::min(kBatch, (g_given != 0 ? g_given : g_installed / 4) / 16);
-}
-
 #if defined(__APPLE__) && !defined(LESH_MEMORY_LIMIT_ASAN)
 // Without the freed blocks malloc keeps, which the footprint has. It takes 70 us
 // where the footprint takes one.
@@ -144,20 +140,36 @@ std::size_t in_use() noexcept { return SIZE_MAX; }
 // held, whatever malloc does with them.
 constexpr std::size_t kKept = std::size_t{512} << 20;
 
+// `now` without what malloc keeps. Both what is held and what does not count are
+// read through this, or a base full of freed blocks would hide what is taken.
+std::size_t settled(std::size_t now) noexcept {
+	return std::max(std::min(now, in_use()), now - std::min(now, kKept));
+}
+
+void set_up() noexcept {
+	g_installed = installed_memory();
+	if (g_given == 0) {
+		if (const char* const text = std::getenv("LESH_MEMORY_LIMIT"); text != nullptr) {
+			g_given = leading_number(text);
+			g_base = settled(held());
+		}
+	}
+	g_batch = std::min(kBatch, (g_given != 0 ? g_given : g_installed / 4) / 16);
+}
+
 struct standing {
 	std::size_t most;
 	std::size_t held;
 };
-standing measure() noexcept {
-	std::size_t now = held();
-	const std::size_t half = (g_given != 0 ? g_given : share_of(g_installed, true)) / 2;
-	if (now > g_base + half)
-		now = std::max(std::min(now, in_use()), now - std::min(now, kKept));
+// Not `exactly`: what malloc keeps is counted too, which is one cheap call and
+// enough for a yes.
+standing measure(bool exactly) noexcept {
+	const std::size_t now = exactly ? settled(held()) : held();
 	const std::size_t own = now > g_base ? now - g_base : 0;
 	if (g_given != 0)
 		return {g_given, own};
 	// The system is asked only where its answer matters.
-	return {share_of(g_installed, own >= half && memory_is_short()), own};
+	return {share_of(g_installed, own >= share_of(g_installed, true) / 2 && memory_is_short()), own};
 }
 
 } // namespace
@@ -172,33 +184,29 @@ bool ask(std::size_t more) noexcept {
 		set_up();
 	if (g_forked) {
 		g_forked = false;
-		g_base = held();
+		g_base = settled(held());
 	}
-	const auto fits = [more] {
-		const standing s = measure();
+	const auto fits = [more](bool exactly) {
+		const standing s = measure(exactly);
 		return s.held <= s.most && more <= s.most - s.held;
 	};
-	if (fits())
+	if (fits(false))
 		return true;
 #if defined(__GLIBC__) && !defined(LESH_MEMORY_LIMIT_ASAN)
 	// What was freed and malloc still keeps.
 	(void)::malloc_trim(0);
-	return fits();
-#else
-	return false;
 #endif
+	return fits(true);
 }
 
 namespace {
 
-// Notes that the shell is about to take `size` bytes more, whoever asks.
-void count(std::size_t size) noexcept {
-	if (ask(size))
-		return;
+// The shell takes `size` bytes more although they are past the limit.
+[[gnu::cold, gnu::noinline]] void take_past(std::size_t size) noexcept {
 	// Not of the share while memory is short: what was fine a moment ago must not
 	// end the shell now.
 	const std::size_t end = 3 * (g_given != 0 ? g_given : share_of(g_installed, false));
-	const std::size_t now = measure().held;
+	const std::size_t now = measure(true).held;
 	if (now > end || size > end - now)
 		out_of_memory();
 	pass();
@@ -214,9 +222,7 @@ struct mapping {
 };
 constinit mapping g_mappings[32] = {};  // full: malloc's
 
-void* map(std::size_t size) noexcept {
-	if (size < kMapped)
-		return nullptr;
+[[gnu::noinline]] void* map(std::size_t size) noexcept {
 	for (mapping& m : g_mappings) {
 		if (m.at != nullptr)
 			continue;
@@ -249,19 +255,21 @@ void unmap(mapping& m) noexcept {
 [[gnu::cold, gnu::noinline]] void large_free(void* block) noexcept;
 
 [[gnu::cold, gnu::noinline]] void* large_alloc(std::size_t size) noexcept {
-	count(size);
-	void* const at = map(size);
+	if (!ask(size)) [[unlikely]]
+		take_past(size);
+	void* const at = size >= kMapped ? map(size) : nullptr;
 	return at != nullptr ? at : std::malloc(size);
 }
 
 [[gnu::cold, gnu::noinline]] void* large_realloc(void* block, std::size_t size) noexcept {
-	mapping* const m = block != nullptr ? find(block) : nullptr;
-	const std::size_t had = m != nullptr ? m->size : ::malloc_size(block);
-	if (size >= kCounted && size > had)
-		count(size);
+	mapping* const m = g_mapped != 0 && block != nullptr ? find(block) : nullptr;
+	const auto had = [&] { return m != nullptr ? m->size : ::malloc_size(block); };
+	// A block that shrinks is none more.
+	if (size >= kCounted && !ask(size) && size > had()) [[unlikely]]
+		take_past(size);
 	if (m == nullptr && size < kMapped)
 		return std::realloc(block, size);
-	void* at = map(size);
+	void* at = size >= kMapped ? map(size) : nullptr;
 	if (at == nullptr) {
 		if (m == nullptr)
 			return std::realloc(block, size);
@@ -270,7 +278,7 @@ void unmap(mapping& m) noexcept {
 			return nullptr;
 	}
 	if (block != nullptr) {
-		std::memcpy(at, block, std::min(had, size));
+		std::memcpy(at, block, std::min(had(), size));
 		large_free(block);
 	}
 	return at;
@@ -287,19 +295,22 @@ void unmap(mapping& m) noexcept {
 
 // glibc's malloc maps large blocks itself; the sanitizer wants to see every one.
 [[gnu::cold, gnu::noinline]] void* large_alloc(std::size_t size) noexcept {
-	count(size);
+	if (!ask(size)) [[unlikely]]
+		take_past(size);
 	return std::malloc(size);
 }
 [[gnu::cold, gnu::noinline]] void* large_realloc(void* block, std::size_t size) noexcept {
+	const auto had = [block]() -> std::size_t {
 #if defined(__GLIBC__)
-	const std::size_t had = ::malloc_usable_size(block);
+		return ::malloc_usable_size(block);
 #elif defined(__APPLE__)
-	const std::size_t had = ::malloc_size(block);
+		return ::malloc_size(block);
 #else
-	const std::size_t had = 0;
+		return 0;
 #endif
-	if (size > had)
-		count(size);
+	};
+	if (!ask(size) && size > had()) [[unlikely]]
+		take_past(size);
 	return std::realloc(block, size);
 }
 [[gnu::cold, gnu::noinline]] void large_free(void* block) noexcept { std::free(block); }
@@ -346,12 +357,12 @@ void start_over() noexcept {
 }
 
 unsigned long long mebibytes() noexcept {
-	return measure().most >> 20;
+	return measure(true).most >> 20;
 }
 
 void set_for_test(std::size_t bytes) noexcept {
 	g_given = bytes;
-	g_base = bytes != 0 ? held() : 0;
+	g_base = bytes != 0 ? settled(held()) : 0;
 	g_since = 0;
 	g_passed = false;
 	g_forked = false;
