@@ -592,6 +592,8 @@ private:
 	// A pipeline's last stage under lastpipe (#399): whether the shell runs it
 	// itself, and running it there with the pipe on fd 0.
 	[[nodiscard]] bool last_stage_in_shell(const syntax::tree& t, syntax::node_index stage) const;
+	[[nodiscard, gnu::cold]] bool confirms_rm(const syntax::tree& t, syntax::node_index n,
+	                                          tl::arena_blocks& blocks);
 	enum class stage_place : uint8_t { process, shell, layer };
 	[[nodiscard]] stage_place last_stage_place(const syntax::tree& t, syntax::node_index stage) const;
 	int run_last_stage_in_shell(const syntax::tree& t, syntax::node_index stage, int input_fd,
