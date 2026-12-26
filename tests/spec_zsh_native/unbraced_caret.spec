@@ -16,3 +16,9 @@ a=(x/b y/c); print $~a:t $=a:t $=a[1]:t; echo "$a[1]:t $=a[1]:t"
 
 --- the flag (*) is extendedglob for one expansion
 print -r -- ${(*)=${(@s.+.):-A+B}/(#b)(?)/-${(L)match[1]} ${match[1]}}; x=aaab; print ${(*)x##a#} ${x##a#}
+
+--- (( $#$ -gt 1 && $#$ = ${#$} )) && print pid; x="a$#$b"; (( $x = a${#$}
+[[ $#$ -gt 1 && $#$ = ${#$} ]] && print pid; x="a$#$b"; [[ $x = a${#$}b ]] && print quoted
+
+--- set -- a b; print $#$x > /dev/null; print $# $#1 $#x; setopt posixiden
+set -- a b; print $#$x > /dev/null; print $# $#1 $#x; setopt posixidentifiers; print $#$

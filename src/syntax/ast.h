@@ -323,6 +323,8 @@ enum class parse_error : uint8_t {
 	// `f() { }` where f is an alias, without zsh's aliasfuncdef (#347). Carried
 	// by an ERROR node whose `aux` is the token the alias left.
 	function_of_alias,
+	// dash's: `a-b() { }`, where the name could not be a variable's.
+	bad_function_name,
 };
 
 // What a compound command with a piece missing is CALLED in a diagnostic. The
@@ -1122,6 +1124,8 @@ public:
 				return phrase;
 		if (n.error == parse_error::nested_too_deeply)
 			return "nested too deeply";
+		if (n.error == parse_error::bad_function_name)
+			return "bad function name";
 		for (uint32_t i = n.first_token; i <= n.last_token && i < _tokens.size(); ++i)
 			if (const char* phrase = error_phrase(_tokens[i].error))
 				return phrase;

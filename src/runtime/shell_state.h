@@ -755,6 +755,8 @@ public:
 	static constexpr uint32_t kMaxLayerDepth = 64;
 	// False at the cap, having entered nothing.
 	[[nodiscard]] bool enter_layer();
+	// Whether enter_layer would open one more.
+	[[nodiscard]] bool room_for_a_layer() const noexcept { return _layers.size() < kMaxLayerDepth; }
 	enum class layer_exit : uint8_t {
 		restored,
 		// The working directory could not be put back: the caller must not let
@@ -2295,6 +2297,9 @@ public:
 	// Sets and clears `function_flag` bits on `name`'s definition; false when
 	// there is no such function.
 	bool set_function_flags(std::string_view name, uint16_t set, uint16_t clear);
+	// Says which file `name` came from, empty for none: a stub's to come, and
+	// what `functions -c` copied.
+	void set_function_file(std::string_view name, std::string_view file);
 	static_assert(sizeof(function_definition) == 3 * sizeof(void*));
 
 	// A redefinition replaces the previous body, which is what POSIX requires and

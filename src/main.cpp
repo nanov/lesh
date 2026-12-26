@@ -528,6 +528,8 @@ int start_shell(int argc, char** argv, const char* own_path) {
 	if (state.like_zsh()) {
 		state.step_shell_level(1);
 		state.start_as_zsh(interactive);
+	} else if (state.current_emulation().shell == lesh::runtime::emulation::bash) {
+		state.step_shell_level(1);
 	}
 	{
 		const auto& table = lesh::runtime::shell_state::option_table();

@@ -284,6 +284,8 @@ public:
 	// How many `( )` ran in a layer of their own rather than a fork (#331
 	// phase 6); one inside a layered `$( )` or `( )` counts nowhere.
 	[[nodiscard]] uint64_t subshells_layered() const noexcept { return _subshells_layered; }
+	// How many last stages of a pipeline ran in a layer (#347).
+	[[nodiscard]] uint64_t stages_layered() const noexcept { return _stages_layered; }
 
 	// --- the layer's executor half (#331 phase 2) -----------------------------
 	//
@@ -590,7 +592,11 @@ private:
 	// A pipeline's last stage under lastpipe (#399): whether the shell runs it
 	// itself, and running it there with the pipe on fd 0.
 	[[nodiscard]] bool last_stage_in_shell(const syntax::tree& t, syntax::node_index stage) const;
-	int run_last_stage_in_shell(const syntax::tree& t, syntax::node_index stage, int input_fd);
+	enum class stage_place : uint8_t { process, shell, layer };
+	[[nodiscard]] stage_place last_stage_place(const syntax::tree& t, syntax::node_index stage) const;
+	int run_last_stage_in_shell(const syntax::tree& t, syntax::node_index stage, int input_fd,
+	                            stage_place place);
+	int run_stage_in_layer(const syntax::tree& t, syntax::node_index stage);
 	// The pipeline lane (never-fork phase 1): a pipeline of externals and pure
 	// builtins run with no fork, at top level or as a whole `$( )` body
 	// (`capture`). kLaneRefused, having done nothing, when the fork path must run.
@@ -1738,6 +1744,7 @@ private:
 		char** envp = nullptr;
 		std::string_view path;
 		const char* remembered = nullptr;
+		char* argv0 = nullptr;  // zsh's `ARGV0=name cmd`, else null
 		// The state's variable generation the plan was read at, so a child whose
 		// redirection operand assigned (`cmd >${x=f}`) knows to read it again.
 		uint64_t written = 0;
@@ -1750,6 +1757,8 @@ private:
 	[[nodiscard]] exec_plan plan_exec(const char* name,
 	                                  const tl::arena_array<std::string_view>* assignments,
 	                                  bool standard_path);
+	[[nodiscard]] char* take_argv0(std::span<const std::string_view> prefix,
+	                               tl::vector<std::string_view>& kept);
 	// Fills `not_lesh_scripts` for the file a plan is about to run (#330).
 	void learn_script_verdict(const char* file, char** envp);
 
@@ -1945,6 +1954,7 @@ private:
 	[[gnu::cold]] syntax::tree next_typed(std::string_view source, size_t& at, tl::string& typed);
 	// Both's body, its last command claimed for a lazy fork's child (#306).
 	int run_layered_subshell_body(const syntax::tree& t, syntax::node_index n);
+	int run_layered_body(const syntax::tree& t, syntax::node_index body);
 
 	// Adapts this executor to the expander's port. A member rather than a global,
 	// so nesting works: `$(a $(b) c)` needs the inner capture to reach the same
@@ -2010,6 +2020,7 @@ private:
 	uint64_t _spawned_in_layer = 0;
 	// See subshells_layered.
 	uint64_t _subshells_layered = 0;
+	uint64_t _stages_layered = 0;
 	// The layered body's last command was spawned where the forked body would
 	// have exec'd it (#438): a SIGINT the shell then has is its own, not one
 	// that killed a subshell. Cleared at every layer boundary.

@@ -68,9 +68,12 @@ something in POSIX are decided by type or by option:
 is read from the word as written: an unquoted, unescaped `{`, `,`, `..` or `}`
 outside every expansion. A range's endpoints are expanded when the group is
 read. Each generated word is prefix + alternative + suffix, expanded on from the
-start, so a substitution in the prefix runs once per alternative, as in bash.
-Doing it zsh's way, once, means carrying brace marks through `expand_text`, and
-the owner turned that down. A word may make at most 2^20 words. The lexer sets
+start, as in bash. zsh expands the word once and reads the braces of each field
+after that. The owner turned down carrying brace marks through `expand_text` for
+it. Since #347 the zsh presets get zsh's answer without them: only a word with an
+array, a `$(cmd)` or the like beside its braces is expanded first, with each brace
+written as a mark of random bytes, so that no value can hold one, and its fields
+are then read as words (`expand_fields_then_braces`). A word may make at most 2^20 words. The lexer sets
 `flag_brace` on a word with an unquoted `{`, so a word without one pays a single
 bit test and a literal word keeps its fast path.
 

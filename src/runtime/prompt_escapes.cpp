@@ -868,7 +868,8 @@ void expand_prompt(const shell_state& state, std::string_view text, prompt_expan
 	// (shell_state::call_frame).
 	const shell_state::call_frame& frame = state.naming_frame();
 	facts.script = !frame.name.empty() ? frame.name : state.zsh_origin_file();
-	facts.file = state.origin_file();
+	// A function's file is the one it was defined in, whoever calls it.
+	facts.file = frame.function != nullptr ? state.function_file(*frame.function) : state.origin_file();
 	facts.status = state.last_status();
 	facts.jobs = state.live_jobs();
 	facts.shlvl = number_of(state, "SHLVL");

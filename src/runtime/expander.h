@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <cstring>
 #include <span>
+#include <optional>
 #include <string_view>
 
 namespace lesh::runtime {
@@ -780,6 +781,9 @@ private:
 	void append_unquoted(std::string_view value, expand_context ctx, bool split,
 	                     tl::arena_array<std::string_view>& out, bool ends = true) noexcept;
 	[[nodiscard]] bool refuses_tilde(std::string_view name) noexcept;
+	[[nodiscard]] std::string_view with_pattern_operand(std::string_view rest) noexcept;
+	[[nodiscard]] expansion_status append_named_by_function(std::string_view body,
+	                                                        expand_context ctx) noexcept;
 	void append_length(size_t length, expand_context ctx,
 	                   tl::arena_array<std::string_view>& out) noexcept;
 	void note_alternatives(std::string_view value, expand_context ctx) noexcept;
@@ -977,16 +981,16 @@ private:
 	// are: `each(arg, sink)` puts what the operator makes of `arg` into `sink`.
 	// Shared by the replacement and the trims.
 	template <class Each>
-	void each_argument(char joiner, expand_context ctx, tl::arena_array<std::string_view>& out,
+	void each_argument(std::optional<char> joiner, expand_context ctx, tl::arena_array<std::string_view>& out,
 	                   bool& nothing, Each&& each) noexcept;
 	// What goes between arguments or elements that become one value: $IFS's
 	// first character, or in bash a space for `$@` and `${a[@]}` (`at`), but
 	// not for one with an operator inside double quotes.
 	// '\0' for nothing.
-	[[nodiscard]] char value_joiner(bool at) const noexcept;
+	[[nodiscard]] std::optional<char> value_joiner(bool at) const noexcept;
 	void settle_arguments_operator(std::string_view name, param_op& op, bool& colon,
 	                               expand_context ctx) noexcept;
-	[[nodiscard]] char arguments_joiner(std::string_view name, param_op op,
+	[[nodiscard]] std::optional<char> arguments_joiner(std::string_view name, param_op op,
 	                                    expand_context ctx) const noexcept;
 	[[nodiscard]] size_t square_arithmetic(std::string_view text, size_t at, expand_context ctx,
 	                                       tl::arena_array<std::string_view>& out,
@@ -1103,11 +1107,22 @@ private:
 	[[nodiscard]] expansion_status expand_braces(std::string_view text, expand_context ctx,
 	                                             tl::arena_array<std::string_view>& out,
 	                                             uint32_t depth) noexcept;
-	// One generated word: counted against the cap, then expanded on.
+	// zsh's order for a word whose braces stand beside an array or a command
+	// substitution (#347): the expansions once, then the braces of each field.
+	struct brace_mark {
+		uint32_t at;
+		char c;  // `{`, `,`, `}`, or `.` for the first byte of a `..`
+	};
+	[[nodiscard]] bool braces_after_values(syntax::token_kind kind, std::string_view segment) const noexcept;
+	[[nodiscard, gnu::cold, gnu::noinline]] expansion_status expand_fields_then_braces(
+		std::string_view text, const tl::arena_array<brace_mark>& marks, expand_context ctx,
+		tl::arena_array<std::string_view>& out) noexcept;
+	// One generated word: counted against the cap, then expanded on; `last` when
+	// no other group is in the word it came from.
 	[[nodiscard]] expansion_status brace_word(std::string_view prefix, std::string_view middle,
 	                                          std::string_view suffix, expand_context ctx,
 	                                          tl::arena_array<std::string_view>& out,
-	                                          uint32_t depth) noexcept;
+	                                          uint32_t depth, bool last) noexcept;
 	// Words brace expansion has made for the current word; capped (#283).
 	size_t _brace_words = 0;
 	// The word of `${x:-{a,b}}` in zsh: braces in it make words of their own.
@@ -1213,9 +1228,11 @@ private:
 		std::string_view pbody, expand_context ctx, tl::arena_array<std::string_view>& out,
 		expansion_status& status) noexcept;
 	// Expands `text` to finished fields in `out` with the caller's field put
-	// aside, as expand_to_value does for one value.
+	// aside, as expand_to_value does for one value. `patterns` takes their
+	// pattern forms, or nothing when every field is its own.
 	void expand_isolated(std::string_view text, expand_context ctx,
 	                     tl::arena_array<std::string_view>& out,
+	                     tl::arena_array<std::string_view>& patterns,
 	                     expansion_status& status) noexcept;
 	// A `${...}` body the parse refused that is one of the forms not opening
 	// with a name: the switches (#351) and the index list (#348). False when
@@ -1500,8 +1517,12 @@ private:
 	bool _field_escaped = false;
 	// What the values of the pattern being built brought: the two bits above.
 	uint8_t _value_notes = 0;
-	// Whether an rc expansion (`${^a}`) took place in the text just expanded.
-	bool _rc_used = false;
+	// How many fields a `${^a}` in the first field of the text just expanded made:
+	// each belongs to every element of a `${^b}` before it. kNoRc without one.
+	static constexpr size_t kNoRc = ~size_t{0};
+	size_t _rc_heads = kNoRc;
+	// Set while what follows a `${^b}` is expanded.
+	bool _rc_inside = false;
 	// Set while a `${^^a}` expands its parameter, which rcexpandparam leaves alone.
 	bool _rc_off = false;
 	// The next flagged expansion is `${(flags)^x}`'s: empty words stay.

@@ -1,6 +1,6 @@
 # #334 everyday operations: is lesh the fastest shell?
 
-2026-12-26, main 8c563996 and the fixes of #334 on top of it. macOS on arm64, 12 cores, release build. zsh 5.9 (`-f`),
+2026-12-26, main 8c563996 and the fixes of #334 and #347 on top of it. macOS on arm64, 12 cores, release build. zsh 5.9 (`-f`),
 bash 5.3.20 (Homebrew), the system's dash.
 
 `tools/operations.py` makes both tables again: 121 operations in `tools/operations.tsv` (five minutes) and the same
@@ -12,11 +12,11 @@ presets against bash and dash where they have it. All results were the same in e
 
 | pair | operations | median time ratio | half the time or less | faster | level (within 3%) | slower |
 |---|---|---|---|---|---|---|
-| lesh, zsh | 121 | 0.26 | 91 | 119 | 2 | 0 |
-| lesh `--emulate bash`, bash | 117 | 0.16 | 89 | 117 | 0 | 0 |
-| lesh `--emulate sh`, dash | 77 | 0.23 | 50 | 75 | 0 | 2 |
+| lesh, zsh | 121 | 0.25 | 92 | 119 | 2 | 0 |
+| lesh `--emulate bash`, bash | 117 | 0.16 | 91 | 115 | 2 | 0 |
+| lesh `--emulate sh`, dash | 78 | 0.22 | 51 | 74 | 3 | 1 |
 
-A ratio of 0.25 means lesh takes a quarter of the time. One row, `echo a b c` against dash, was too noisy to count.
+A ratio of 0.25 means lesh takes a quarter of the time.
 
 Per turn, lesh first:
 
@@ -32,11 +32,11 @@ Per turn, lesh first:
 | `f a b, two locals` | 413 ns / 3.91 us | 432 ns / 2.84 us | 416 ns / 1.63 us |
 | `while read, 1,000 lines` | 1.27 ms / 12 ms | 1.27 ms / 3.21 ms | 1.27 ms / 11.9 ms |
 | `cat file \| while read, 1,000 lines` | 8.77 ms / 10.3 ms | 9.3 ms / 11 ms | 9.21 ms / 10.3 ms |
-| `echo \| read` | 742 us / 763 us | 1.2 ms / 1.3 ms | 1.18 ms / 1.05 ms |
+| `echo \| read` | 10.8 us / 764 us | 11.2 us / 1.14 ms | 9.6 us / 1.02 ms |
 | `$(echo a)` | 252 ns / 501 us | 246 ns / 537 us | 240 ns / 422 us |
 | `$(cat file)` | 1.23 ms / 2.08 ms | 1.33 ms / 2.22 ms | 1.21 ms / 1.97 ms |
 | `an external` | 1.04 ms / 1.85 ms | 1.04 ms / 1.9 ms | 1.1 ms / 1.81 ms |
-| `external & wait` | 1.81 ms / 1.84 ms | 1.83 ms / 1.98 ms | 1.85 ms / 1.71 ms |
+| `external & wait` | 1.87 ms / 1.86 ms | 1.89 ms / 1.95 ms | 1.89 ms / 1.79 ms |
 | `glob, 1,000 files` | 350 us / 2.46 ms | 349 us / 2.38 ms | 351 us / 429 us |
 | `split 1,000 words` | 34.4 us / 234 us | 36.9 us / 156 us | 36.6 us / 67.7 us |
 | `build 100 KB by append` | 764 us / 24.8 ms | 722 us / 13.7 ms | 41.5 ms / 304 ms |
@@ -49,13 +49,10 @@ external command is ahead because lesh starts it with `posix_spawn`.
 
 | operation | against | lesh | other | ratio | why |
 |---|---|---|---|---|---|
-| `echo \| read` | dash | 1.18 ms | 1.05 ms | 1.13 | a fork, below |
-| `external & wait` | dash | 1.85 ms | 1.71 ms | 1.08 | a fork, below |
+| `external & wait` | dash | 1.89 ms | 1.79 ms | 1.05 | a fork, below |
 
-`echo | read` under sh: dash forks both stages and so does lesh, since POSIX's `read` must not set the shell's
-variable there. The work is the fork, and dash is the smaller process. In the lesh preset the `read` runs in the
-shell. The builtin stage could be fed as a here-string is, as `run_pipeline_without_fork` does before an external,
-with the last stage in a layer. That is a change to pipelines and not to this operation, so it is not done here.
+`echo | read` was the other row until #347, at 1.18 ms against 1.05 ms. It no longer forks: the builtin stage writes
+into a pipe, and the last stage runs in a layer of the shell under sh and bash, so what it sets does not come out.
 
 `external & wait` forks on purpose: `posix_spawn` cannot set the SIGINT and SIGQUIT ignore that POSIX requires for `&`
 without job control.
@@ -132,7 +129,7 @@ over a literal list of up to 20,000 words, whose own quadratic cost in bash and 
 
 ## 5. Differences seen on the way
 
-Not fixed, all small:
+Both were small, and both are fixed (#347):
 
-- `$#$9` in zsh is the length of `$$` and then `9`. In lesh it is `$#` and then `$9`.
-- `x=${(o)a}` does not sort in zsh, since the value is a scalar. It sorts in lesh.
+- `$#$9` in zsh is the length of `$$` and then `9`. In lesh it was `$#` and then `$9`.
+- `x=${(o)a}` does not sort in zsh, since the value is a scalar. It sorted in lesh.

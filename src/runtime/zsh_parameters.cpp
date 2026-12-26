@@ -482,10 +482,7 @@ bool shell_state::lookup_table_key(zsh_hash which, std::string_view key,
 		}
 		case zsh_hash::function_files:
 			if (const function_definition* const def = _functions.find(key)) {
-				// A stub's file is not known before it loads.
-				out = (def->flags & function_undefined) != 0 && function_file(*def) == script_name()
-				          ? std::string_view{}
-				          : function_file(*def);
+				out = function_file(*def);
 				return true;
 			}
 			return false;

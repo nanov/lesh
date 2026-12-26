@@ -71,3 +71,15 @@ mkdir d; cd d; : > a; : > b; : > 1.n; : > 25.n; x='(a|b)'; print $~x ${~x}; x='<
 
 --- under globsubst without the ~
 setopt globsubst; mkdir d; cd d; : > a; : > b; x='(a|b)'; print $x ${x}; y='<x>'; print "$x"
+
+--- touch f1 f2; foo='f*'; print ${~:-${foo+"$foo"}} ${~foo:-"$foo"}; prin
+touch f1 f2; foo='f*'; print ${~:-${foo+"$foo"}} ${~foo:-"$foo"}; print ${~bar:-"f*"} ${~bar-'f*'}
+
+--- touch f1 f2; foo='f*'; setopt globsubst; print ${~foo+"$foo"} ; print 
+touch f1 f2; foo='f*'; setopt globsubst; print ${~foo+"$foo"} ; print ${foo+"$foo"}; unsetopt globsubst; print ${~foo+"$foo"} ${~foo:+"$foo"}; print ${~foo+$foo}; print ${~foo+'f*'} ${~foo:+f*}; print ${~foo+"a b"}x x${~bar+f*}; print "${~foo+f*}"; [[ f7 == ${~foo+"f*"} ]] && print pat; [[ f7 == ${foo+"f*"} ]] || print no; case f7 in ${~foo+"f*"}) print c;; esac; x=${~foo+"f*"}; print -r -- $x; print ${~foo+\f*}
+
+--- a=(f1 'f*'); touch f1 f2; print ${~a+"$a"}; print ${~a+"$a(@)"}; print
+a=(f1 'f*'); touch f1 f2; print ${~a+"$a"}; print ${~a+"$a[@]"}; print ${~a:+$a}; print ${~a+"${a[@]}"}x; print ${~~a+f*}
+
+--- touch f1 f2; b='f*'; print ${~x:-$b} ${~x:-"$b"y} ${~b:-"q"} ${~x-\f*}
+touch f1 f2; b='f*'; print ${~x:-$b} ${~x:-"$b"y} ${~b:-"q"} ${~x-\f*} ${~x:-'f'*}; x=(a 'f*'); print -l ${~x:-"q r"} ${~z:-"q r"}; print ${~x[2]+"$b"}
