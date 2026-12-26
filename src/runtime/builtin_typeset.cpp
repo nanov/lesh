@@ -1227,6 +1227,13 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 		report("local: can only be used in a function");
 		return {1};
 	}
+	if (state.current_emulation().shell == emulation::sh && who == "local" &&
+	    state.scope_level() == 0) [[unlikely]] {
+		report("local: not in a function");
+		// The end of a script, dot script or not, and of the line at a prompt.
+		return {2, control_flow::exit_shell, 1,
+		        state.interactive() ? failure_kind::aborts : failure_kind::usage};
+	}
 	for (size_t i = 1; argv[i] != nullptr && (argv[i][0] == '-' || argv[i][0] == '+') &&
 	                   argv[i][1] != '\0' && std::strcmp(argv[i], "--") != 0;
 	     ++i)

@@ -814,7 +814,7 @@ pass	zsh-specific	brace-expansion:444	comma and invalid range (adjacent and nest
 pass	sh-specific	brace-expansion:461	OSH provides an alternative to invalid syntax
 pass	zsh-specific	brace-expansion:461	OSH provides an alternative to invalid syntax
 pass	bash-specific	brace-expansion:471	Side effect in expansion
-FAIL	zsh-specific	brace-expansion:471	Side effect in expansion
+pass	zsh-specific	brace-expansion:471	Side effect in expansion
 pass	common	brace-expansion:479	Invalid brace expansions don't expand
 pass	sh-specific	brace-expansion:489	Invalid brace expansions mixing characters and numbers
 pass	common	bugs:4	echo keyword
@@ -2031,9 +2031,9 @@ pass	sh-specific	func-parsing:27	Function with spaces, to see if ( and ) are sep
 pass	common	func-parsing:32	subshell function
 pass	sh-specific	func-parsing:43	Hard case, function with } token in it
 pass	bash-specific	func-parsing:47	. in function name
-FAIL	sh-specific	func-parsing:47	. in function name
+pass	sh-specific	func-parsing:47	. in function name
 pass	bash-specific	func-parsing:55	= in function name
-FAIL	sh-specific	func-parsing:55	= in function name
+pass	sh-specific	func-parsing:55	= in function name
 pass	bash-specific	func-parsing:66	Function name with $
 pass	sh-specific	func-parsing:66	Function name with $
 pass	bash-specific	func-parsing:71	Function name with command sub

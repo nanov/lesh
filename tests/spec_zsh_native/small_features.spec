@@ -299,3 +299,15 @@ setopt histsubstpattern extendedglob; touch tmpfile1 tmpfile2 tmpcd; print *(#q:
 
 --- disable -p '(' leaves kshglob's groups
 setopt kshglob; disable -p '('; for p in '@(a|b)' '(a|b)' '+(a|b)' '@(c)'; do for s in b '(a|b)' ab; do [[ $s == $~p ]]; print -n "$? "; done; print $p; done; disable -p '@('; [[ b == @(a|b) ]]; print $?; [[ '@(a|b)' == @(a|b) ]]; print $?
+
+--- ARGV0=foo sh -c 'echo $0'; ARGV0=foo /bin/sh -c 'echo ${ARGV0-unset}';
+ARGV0=foo sh -c 'echo $0'; ARGV0=foo /bin/sh -c 'echo ${ARGV0-unset}'; echo ${ARGV0-gone}
+
+--- ARGV0= sh -c 'echo "($0)"'; f() { ARGV0=q sh -c 'echo $0'; }; f; ARGV0
+ARGV0= sh -c 'echo "[$0]"'; f() { ARGV0=q sh -c 'echo $0'; }; f; ARGV0=y nosuch-cmd; echo $?
+
+--- ARGV0=p sh -c 'echo $0' | cat; ARGV0=p sh -c 'echo $0' & wait; x=$(ARG
+ARGV0=p sh -c 'echo $0' | cat; ARGV0=p sh -c 'echo $0' & wait; x=$(ARGV0=s sh -c 'echo $0'); echo $x; ARGV0=z eval "sh -c 'echo \$0'"; A=1 ARGV0=t B=2 sh -c 'echo $0 $A $B'
+
+--- A=1 ARGV0=t B=2 /bin/sh -c 'echo $0 $A $B ${ARGV0-unset}'; ARGV0= sh -
+A=1 ARGV0=t B=2 /bin/sh -c 'echo $0 $A $B ${ARGV0-unset}'; ARGV0= sh -c 'echo "[$0]"'; ARGV0=y nosuch-cmd; echo $?

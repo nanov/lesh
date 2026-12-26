@@ -964,6 +964,11 @@ void shell_state::define_function(std::string_view name, const syntax::tree& t,
 	}
 }
 
+void shell_state::set_function_file(std::string_view name, std::string_view file) {
+	if (function_definition* const found = _functions.find(name); found != nullptr)
+		found->owner->set_file(file.empty() ? 0 : make_origin(file, 0).file);
+}
+
 bool shell_state::set_function_flags(std::string_view name, uint16_t set, uint16_t clear) {
 	note_function_write(name);
 	function_definition* const found = _functions.find(name);
@@ -1107,6 +1112,7 @@ bool shell_state::set_function_text(std::string_view name, std::string_view body
 		return true;
 	}
 	define_function(name, t, t.child_of(t[at], 0), _sticky);
+	set_function_file(name, {});  // zsh: from no file
 	return true;
 }
 

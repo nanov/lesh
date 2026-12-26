@@ -150,3 +150,6 @@ done
 
 --- no text is 0 in an integer comparison (#486)
 [[ $x -eq 0 ]]; echo $?; [[ "" -eq 1 ]]; echo $?; [[ " " -lt 1 && 0 -le $x ]]; echo $?; x=; [[ $x -ne 0 ]]; echo $?
+
+--- test ! -a !; echo $?; test ! -o !; echo $?; test ! -a ! -a !; echo $?;
+test ! -a !; echo $?; test ! -o !; echo $?; test ! -a ! -a !; echo $?; test ! -a ''; echo $?; test '' -o !; echo $?; [ ! = ! ]; echo $?; [ ! ! ]; echo $?; [ ! '' -a ! '' ]; echo $?; [ ! -a -f ]; echo $?; [ ! -f ]; echo $?

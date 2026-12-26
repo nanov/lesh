@@ -7,319 +7,319 @@
 # lesh --emulate sh: lesh (Release)
 # dash: names no version
 operation	often	pair	lesh instructions	other instructions	lesh ns	other ns	time ratio	noise	result
-the empty loop	5	zsh	998	9098	36	494	0.07	0.05	same
-the empty loop	5	bash	998	9149	37	389	0.10	0.03	same
-the empty loop	5	sh	993	7142	37	421	0.09	0.03	same
-x=abc	5	zsh	929	1688	34	65	0.52	0.03	same
-x=abc	5	bash	934	6752	35	272	0.13	0.05	same
-x=abc	5	sh	929	7589	34	442	0.08	0.02	same
-x=$y	5	zsh	1754	3071	63	124	0.51	0.05	same
-x=$y	5	bash	1761	9984	63	402	0.16	0.04	same
-x=$y	5	sh	1756	8055	64	456	0.14	0.03	same
-x="$y/$z.txt"	5	zsh	3344	4955	130	235	0.55	0.03	same
-x="$y/$z.txt"	5	bash	3353	17729	128	740	0.17	0.06	same
-x="$y/$z.txt"	5	sh	3347	9227	128	510	0.25	0.04	same
-x+=c	3	zsh	1880	3738	67	145	0.46	0.03	same
-x+=c	3	bash	1894	12636	69	539	0.13	0.05	same
-local/typeset x=1	4	zsh	2791	11227	108	574	0.19	0.05	same
-local/typeset x=1	4	bash	2889	16367	106	682	0.16	0.03	same
-export x=1	2	zsh	3985	12937	158	666	0.24	0.04	same
-export x=1	2	bash	4104	16193	159	673	0.24	0.06	same
-export x=1	2	sh	3962	8792	158	485	0.33	0.03	same
-unset x	2	zsh	4513	12672	173	646	0.27	0.04	same
-unset x	2	bash	4644	23042	179	1019	0.18	0.04	same
-unset x	2	sh	4508	16592	173	953	0.18	0.05	same
-set -- a b c	3	zsh	4099	16203	154	806	0.19	0.04	same
-set -- a b c	3	bash	4093	21243	155	878	0.18	0.04	same
-set -- a b c	3	sh	4089	10947	155	583	0.27	0.03	same
-"$@" to a command	4	zsh	4711	19109	181	1006	0.18	0.04	same
-"$@" to a command	4	bash	4752	27532	180	1148	0.16	0.04	same
-"$@" to a command	4	sh	4712	15170	183	805	0.23	0.06	same
-: a b c	3	zsh	1570	9681	55	498	0.11	0.05	same
-: a b c	3	bash	1570	16147	54	661	0.08	0.07	same
-: a b c	3	sh	1565	8704	54	475	0.11	0.03	same
-true && true || false	4	zsh	2111	17842	73	912	0.08	0.04	same
-true && true || false	4	bash	2111	23219	74	987	0.08	0.05	same
-true && true || false	4	sh	2101	15369	75	894	0.08	0.02	same
-x=$((i*3+1))	5	zsh	2894	6194	101	256	0.39	0.03	same
-x=$((i*3+1))	5	bash	2935	15547	105	667	0.16	0.04	same
-x=$((i*3+1))	5	sh	2890	9952	102	529	0.19	0.03	same
-n=$((n+1))	5	zsh	2659	5455	94	228	0.41	0.05	same
-n=$((n+1))	5	bash	2698	15048	95	642	0.15	0.05	same
-n=$((n+1))	5	sh	2656	9729	93	520	0.18	0.03	same
-((n++))	4	zsh	1212	3308	44	130	0.33	0.03	same
-((n++))	4	bash	1252	9729	42	405	0.10	0.06	same
-(( n < 5 && i > 2 ))	3	zsh	1891	5534	68	211	0.32	0.03	same
-(( n < 5 && i > 2 ))	3	bash	1936	11806	69	482	0.14	0.04	same
-${x:-d}, set	5	zsh	1946	3324	76	137	0.55	0.08	same
-${x:-d}, set	5	bash	1954	11499	71	464	0.15	0.11	same
-${x:-d}, set	5	sh	1949	8200	77	464	0.17	0.05	same
-${x:-d}, unset	5	zsh	2187	3509	82	142	0.58	0.07	same
-${x:-d}, unset	5	bash	2197	13484	85	543	0.16	0.04	same
-${x:-d}, unset	5	sh	2191	8086	85	459	0.18	0.04	same
-${x:+a}	3	zsh	2210	3682	91	150	0.61	0.07	same
-${x:+a}	3	bash	2219	13772	87	552	0.16	0.06	same
-${x:+a}	3	sh	2214	8303	93	467	0.20	0.04	same
-${#x}	4	zsh	1950	4596	71	206	0.34	0.04	same
-${#x}	4	bash	1957	11139	72	450	0.16	0.05	same
-${#x}	4	sh	1952	9003	71	497	0.14	0.04	same
-${x##*/}	5	zsh	2747	11499	99	523	0.19	0.06	same
-${x##*/}	5	bash	2755	34070	100	1688	0.06	0.04	same
-${x##*/}	5	sh	2750	59256	98	2552	0.04	0.04	same
-${x#*/}	4	zsh	2809	13237	107	625	0.17	0.05	same
-${x#*/}	4	bash	2818	22269	110	939	0.12	0.03	same
-${x#*/}	4	sh	2813	10007	109	547	0.20	0.05	same
-${x%/*}	5	zsh	2752	25237	108	1113	0.10	0.04	same
-${x%/*}	5	bash	2762	23178	110	995	0.11	0.04	same
-${x%/*}	5	sh	2756	11420	106	621	0.17	0.06	same
-${x%%.*}	4	zsh	2753	19737	107	799	0.13	0.08	same
-${x%%.*}	4	bash	2763	26805	103	1209	0.09	0.04	same
-${x%%.*}	4	sh	2757	13372	102	705	0.15	0.03	same
-${x#literal}	4	zsh	3010	9596	108	485	0.22	0.08	same
-${x#literal}	4	bash	3019	24197	110	1028	0.11	0.05	same
-${x#literal}	4	sh	3014	11583	110	605	0.18	0.04	same
-${x/a/b}	4	zsh	3401	11405	139	549	0.25	0.06	same
-${x/a/b}	4	bash	3540	26677	142	1117	0.13	0.12	same
-${x//a/b}	4	zsh	4511	16023	165	822	0.20	0.07	same
-${x//a/b}	4	bash	4616	31088	177	1329	0.13	0.06	same
-${x:2:3}	4	zsh	2331	17040	88	670	0.13	0.05	same
-${x:2:3}	4	bash	2462	19293	92	820	0.11	0.09	same
-upper case	2	zsh	3690	7426	129	363	0.36	0.03	same
-upper case	2	bash	4024	21793	161	892	0.18	0.05	same
-indirect	2	zsh	3052	3608	113	151	0.75	0.07	same
-indirect	2	bash	3942	12911	148	531	0.28	0.07	same
-quote a value	2	zsh	3318	9272	125	416	0.30	0.02	same
-quote a value	2	bash	3237	16161	156	683	0.23	0.09	same
-a=(five words)	4	zsh	1793	10766	63	520	0.12	0.03	same
-a=(five words)	4	bash	1786	33770	63	1361	0.05	0.07	same
-x=${a[3]}	4	zsh	2749	6684	96	265	0.36	0.07	same
-x=${a[3]}	4	bash	2886	15690	100	651	0.15	0.04	same
-a[3]=x	3	zsh	2210	8153	82	312	0.26	0.09	same
-a[3]=x	3	bash	2202	10236	83	411	0.20	0.04	same
-a+=(x)	4	zsh	1157	9608	42	514	0.08	0.03	same
-a+=(x)	4	bash	1150	15614	42	633	0.07	0.06	same
-${#a[@]}	3	zsh	2472	6645	88	278	0.31	0.04	same
-${#a[@]}	3	bash	2571	11648	90	462	0.20	0.06	same
-a slice	2	zsh	4330	30129	171	1382	0.12	0.06	same
-a slice	2	bash	4544	62149	180	2625	0.07	0.04	same
-copy an array	2	zsh	6089	24659	261	1200	0.22	0.04	same
-copy an array	2	bash	6180	82217	262	3462	0.08	0.08	same
-for over an array of 10	5	zsh	17618	127534	691	6579	0.11	0.04	same
-for over an array of 10	5	bash	17761	165290	691	6878	0.10	0.03	same
-join an array	3	zsh	3802	6297	142	294	0.48	0.06	same
-join an array	3	bash	5428	36548	210	1709	0.12	0.08	same
-split a string	3	zsh	4929	17553	193	830	0.23	0.02	same
-split a string	3	bash	148305	207172	10792	13846	0.78	0.06	same
-x=${h[key]}	4	zsh	2991	7074	101	308	0.33	0.05	same
-x=${h[key]}	4	bash	3745	17819	139	725	0.19	0.06	same
-h[key]=x	4	zsh	2092	9136	73	369	0.20	0.05	same
-h[key]=x	4	bash	2689	11592	97	463	0.21	0.04	same
-keys of a hash	3	zsh	11197	71350	447	3707	0.12	0.04	same
-keys of a hash	3	bash	9807	94210	376	4161	0.09	0.06	same
-is a key there	3	zsh	2889	7029	102	304	0.33	0.06	same
-is a key there	3	bash	3664	17480	139	724	0.19	0.05	same
-sort an array	1	zsh	33626	68341	1379	3077	0.45	0.03	same
-(( a[3]++ ))	2	zsh	3096	7232	114	286	0.40	0.03	same
-(( a[3]++ ))	2	bash	3120	19601	116	823	0.14	0.03	same
-(( h[key]++ ))	3	zsh	3111	14858	105	574	0.18	0.05	same
-(( h[key]++ ))	3	bash	3167	21123	113	895	0.13	0.03	same
-[[ $x == abc ]]	5	zsh	1073	3298	39	146	0.27	0.03	same
-[[ $x == abc ]]	5	bash	1079	10719	39	436	0.09	0.05	same
-[[ $x == *.gz ]]	5	zsh	1963	7435	75	390	0.19	0.03	same
-[[ $x == *.gz ]]	5	bash	1972	14241	73	586	0.12	0.07	same
-[[ $x =~ re ]]	4	zsh	23229	76495	1002	4019	0.25	0.03	same
-[[ $x =~ re ]]	4	bash	17486	64961	762	3126	0.24	0.06	same
-[[ -n $x && -z $y ]]	5	zsh	1329	4558	49	210	0.24	0.06	same
-[[ -n $x && -z $y ]]	5	bash	1334	10854	48	435	0.11	0.05	same
-[[ -f file ]]	5	zsh	10492	10530	482	500	0.96	0.06	same
-[[ -f file ]]	5	bash	10501	18122	487	868	0.56	0.04	same
-[[ $i -lt 5 ]]	4	zsh	1080	3466	40	140	0.29	0.02	same
-[[ $i -lt 5 ]]	4	bash	1085	12158	39	472	0.08	0.05	same
-[[ ( a || b ) && c ]]	3	zsh	3847	12034	141	532	0.26	0.04	same
-[[ ( a || b ) && c ]]	3	bash	3861	23319	145	955	0.15	0.07	same
-[ -n "$x" ] && y	5	zsh	3840	19294	143	980	0.15	0.02	same
-[ -n "$x" ] && y	5	bash	3884	30775	142	1280	0.11	0.05	same
-[ -n "$x" ] && y	5	sh	3835	20061	143	1125	0.13	0.02	same
-if ! [ -e none ]	4	zsh	8221	30799	404	1677	0.24	0.03	same
-if ! [ -e none ]	4	bash	8261	30250	406	1421	0.29	0.04	same
-if ! [ -e none ]	4	sh	8178	23640	400	1367	0.29	0.03	same
-[ "$x" = abc ]	5	zsh	2335	17832	83	883	0.09	0.03	same
-[ "$x" = abc ]	5	bash	2334	23065	84	972	0.09	0.04	same
-[ "$x" = abc ]	5	sh	2328	13582	84	709	0.12	0.03	same
-[ "$i" -lt 5 ]	5	zsh	2539	17197	91	856	0.11	0.03	same
-[ "$i" -lt 5 ]	5	bash	2538	23431	91	962	0.10	0.06	same
-[ "$i" -lt 5 ]	5	sh	2532	15000	89	801	0.11	0.04	same
-[ -f file ]	5	zsh	11808	25342	534	1316	0.41	0.05	same
-[ -f file ]	5	bash	11836	28987	528	1393	0.38	0.04	same
-[ -f file ]	5	sh	11800	20865	540	1079	0.50	0.03	same
-case, 5 words	5	zsh	2382	7427	86	347	0.25	0.04	same
-case, 5 words	5	bash	2387	22207	87	914	0.09	0.04	same
-case, 5 words	5	sh	2382	11652	86	608	0.14	0.03	same
-case, patterns	5	zsh	7337	27977	288	1477	0.20	0.04	same
-case, patterns	5	bash	7354	32345	291	1426	0.20	0.04	same
-case, patterns	5	sh	7349	30884	288	1418	0.20	0.06	same
-if elif else	5	zsh	5946	46011	216	2350	0.09	0.03	same
-if elif else	5	bash	5943	50382	215	2084	0.10	0.06	same
-if elif else	5	sh	5925	34154	214	1893	0.11	0.04	same
-for over 10 words	5	zsh	14283	115981	545	6102	0.09	0.03	same
-for over 10 words	5	bash	14301	167557	518	7373	0.07	0.06	same
-for over 10 words	5	sh	14226	82182	525	4520	0.12	0.06	same
-while [ ] of 10	5	zsh	55791	266551	1967	13625	0.14	0.03	same
-while [ ] of 10	5	bash	56160	395857	2012	16940	0.12	0.03	same
-while [ ] of 10	5	sh	55668	260342	1949	14672	0.13	0.03	same
-for (( )) of 10	3	zsh	55511	143156	1999	7135	0.28	0.03	same
-for (( )) of 10	3	bash	32719	223037	1209	9087	0.13	0.04	same
-f	5	zsh	2459	41092	92	3181	0.03	0.02	same
-f	5	bash	2406	28825	91	1238	0.07	0.06	same
-f	5	sh	2390	14552	91	819	0.11	0.05	same
-f a b, two locals	5	zsh	10841	54970	413	3909	0.11	0.04	same
-f a b, two locals	5	bash	11471	62369	432	2840	0.15	0.04	same
-f a b, two locals	5	sh	11016	31210	416	1632	0.25	0.05	same
-f with 10 arguments	3	zsh	7361	46248	276	3528	0.08	0.05	same
-f with 10 arguments	3	bash	7315	68888	275	2965	0.09	0.07	same
-f with 10 arguments	3	sh	7300	24402	282	1313	0.21	0.05	same
-shift through 10	3	zsh	74003	374734	2819	20820	0.14	0.03	same
-shift through 10	3	bash	75619	479177	2890	20836	0.14	0.05	same
-shift through 10	3	sh	75042	335212	2894	18821	0.15	0.03	same
-f && return 1	4	zsh	5192	45219	198	3382	0.06	0.05	same
-f && return 1	4	bash	5235	41033	197	1823	0.11	0.05	same
-f && return 1	4	sh	5212	24139	202	1393	0.15	0.03	same
-getopts, 3 options	3	zsh	37405	122091	1582	7677	0.21	0.04	same
-getopts, 3 options	3	bash	40077	175406	1769	7798	0.23	0.06	same
-getopts, 3 options	3	sh	39652	98991	1804	5454	0.33	0.02	same
-eval 'x=$y'	3	zsh	8234	20352	321	1003	0.32	0.03	same
-eval 'x=$y'	3	bash	8400	36115	319	1622	0.20	0.04	same
-eval 'x=$y'	3	sh	8265	19099	318	1078	0.29	0.05	same
-trap 'x' INT; trap - INT	1	zsh	17782	34180	919	1833	0.50	0.03	same
-trap 'x' INT; trap - INT	1	bash	18600	47586	958	2153	0.44	0.03	same
-trap 'x' INT; trap - INT	1	sh	18555	18234	971	1017	0.95	0.03	same
-cd, twice	3	zsh	31837	140754	1541	7258	0.21	0.05	same
-cd, twice	3	bash	30962	85815	1536	4337	0.35	0.03	same
-cd, twice	3	sh	31667	38822	1546	2174	0.71	0.02	same
-command -v	3	zsh	485364	557770	38671	45381	0.85	0.05	same
-command -v	3	bash	442906	485048	35824	38495	0.93	0.06	same
-command -v	3	sh	443523	455234	35088	37015	0.95	0.04	same
-echo a b c	5	zsh	51141	58318	4380	5095	0.86	0.05	same
-echo a b c	5	bash	51036	67242	4571	5683	0.80	0.07	same
-echo a b c	5	sh	50972	55428	2835	3870	0.73	0.73	same, unsure
-printf '%s\n'	5	zsh	50564	63521	3048	3883	0.78	0.10	same
-printf '%s\n'	5	bash	50721	73249	3264	4378	0.75	0.11	same
-printf '%s\n'	5	sh	50587	58750	2532	3136	0.81	0.24	same
-printf, 3 fields	4	zsh	55060	66550	2782	3626	0.77	0.05	same
-printf, 3 fields	4	bash	55360	76853	2794	4020	0.70	0.05	same
-printf, 3 fields	4	sh	55020	61185	2766	3293	0.84	0.04	same
-printf -v	2	zsh	5151	19844	186	991	0.19	0.06	same
-printf -v	2	bash	5424	25666	203	1091	0.19	0.09	same
-echo >file	4	zsh	651702	719251	43092	48302	0.89	0.03	same
-echo >file	4	bash	646761	677774	43117	45049	0.96	0.04	same
-echo >file	4	sh	729132	792524	46369	50914	0.91	0.03	same
-echo >>file	4	zsh	536079	611492	34241	38810	0.88	0.06	same
-echo >>file	4	bash	535603	567549	33164	37597	0.88	0.07	same
-echo >>file	4	sh	574387	644673	35402	39788	0.89	0.06	same
-while read, a line	5	zsh	20522020	178218511	1266644	12019000	0.11	0.04	same
-while read, a line	5	bash	20591646	56420615	1269847	3205111	0.40	0.01	same
-while read, a line	5	sh	20592313	175935570	1266797	11902667	0.11	0.02	same
-while IFS=: read, a line	5	zsh	21819332	224314850	1297576	14618000	0.09	0.10	same
-while IFS=: read, a line	5	bash	21729073	67739766	1244720	3545750	0.35	0.05	same
-while IFS=: read, a line	5	sh	21606091	198640968	1276542	13705000	0.09	0.03	same
-cat file | while read, 1,000 lines	4	zsh	92783932	115111096	8767986	10257500	0.85	0.14	same
-cat file | while read, 1,000 lines	4	bash	2938761	3284617	9302111	10999833	0.85	0.17	same
-cat file | while read, 1,000 lines	4	sh	2905121	3172670	9207014	10253458	0.90	0.10	same
-read -ra from a line	2	zsh	384568	651360	22232	41178	0.54	0.04	same
-read -ra from a line	2	bash	384452	435797	22247	25636	0.87	0.04	same
-read <<< string	3	zsh	199965	1771686	13120	178832	0.07	0.09	same
-read <<< string	3	bash	199822	256662	13251	17599	0.75	0.07	same
-read << here-document	3	zsh	224350	1809342	15621	198242	0.08	0.13	same
-read << here-document	3	bash	224398	282637	15322	19532	0.78	0.11	same
-read << here-document	3	sh	224360	254670	15528	17845	0.87	0.12	same
-x=$(<file), 40 bytes	3	zsh	244253	280466	14764	17265	0.86	0.07	same
-x=$(<file), 40 bytes	3	bash	244438	294355	15545	17634	0.88	0.09	same
-lines of a file to an array	3	zsh	2073838	9312781	106772	574102	0.19	0.03	same
-lines of a file to an array	3	bash	2111200	3245215	100926	151714	0.67	0.04	same
-$(echo a)	5	zsh	6675	1811880	252	500850	0.00	0.05	same
-$(echo a)	5	bash	6471	1847939	246	537133	0.00	0.05	same
-$(echo a)	5	sh	6371	1663152	240	421543	0.00	0.05	same
-$(f)	5	zsh	10983	1811078	449	507180	0.00	0.03	same
-$(f)	5	bash	10877	1846804	432	545425	0.00	0.08	same
-$(f)	5	sh	10744	1661178	430	424967	0.00	0.04	same
-$(printf ...)	4	zsh	10697	1808384	423	500125	0.00	0.07	same
-$(printf ...)	4	bash	10062	1864550	399	555300	0.00	0.08	same
-$(printf ...)	4	sh	9719	1664716	377	422820	0.00	0.05	same
-$(cd dir && pwd)	4	zsh	184192	1809840	11643	805076	0.01	0.04	same
-$(cd dir && pwd)	4	bash	184618	1850052	11557	817757	0.01	0.12	same
-$(cd dir && pwd)	4	sh	183986	1662212	11355	701029	0.02	0.04	same
-$(cat file)	4	zsh	876855	1837197	1231539	2083360	0.59	0.08	same
-$(cat file)	4	bash	875225	1838063	1326745	2215611	0.60	0.04	same
-$(cat file)	4	sh	874074	1649159	1214316	1967323	0.62	0.07	same
-$(external)	5	zsh	894264	1806796	1344349	2146947	0.63	0.12	same
-$(external)	5	bash	894020	1816136	1364741	2239875	0.61	0.11	same
-$(external)	5	sh	888134	1656200	1371282	2174898	0.63	0.08	same
-( x=1 )	3	zsh	3319	1718952	131	717522	0.00	0.11	same
-( x=1 )	3	bash	3570	1814871	137	820481	0.00	0.09	same
-( x=1 )	3	sh	3282	1615704	131	688667	0.00	0.05	same
-an external	5	zsh	676142	1725255	1035510	1850507	0.56	0.07	same
-an external	5	bash	672839	1838264	1037124	1904776	0.54	0.08	same
-an external	5	sh	674571	1639384	1095776	1806362	0.61	0.06	same
-an external from PATH	5	zsh	710980	1711084	1370995	2124274	0.65	0.13	same
-an external from PATH	5	bash	713386	1843854	1412144	2305295	0.61	0.04	same
-an external from PATH	5	sh	713166	1625619	1370635	2145868	0.64	0.11	same
-echo | read	3	zsh	1706163	2033573	741925	762567	0.97	0.05	same
-echo | read	3	bash	2988731	3532478	1196647	1296247	0.92	0.03	same
-echo | read	3	sh	2998420	3162918	1184504	1046187	1.13	0.04	same
-echo | external	5	zsh	853776	3420396	1293219	2721420	0.48	0.07	same
-echo | external	5	bash	856262	3494001	1288785	2547658	0.51	0.10	same
-echo | external	5	sh	853263	3120551	1248471	2325627	0.54	0.12	same
-$(echo | sed)	5	zsh	1064211	1816381	1395509	3092802	0.45	0.05	same
-$(echo | sed)	5	bash	1066034	1836301	1400522	3278385	0.43	0.03	same
-$(echo | sed)	5	sh	1060992	1661566	1282801	2741699	0.47	0.14	same
-two externals in a pipe	4	zsh	1719850	3450189	1452670	2682736	0.54	0.05	same
-two externals in a pipe	4	bash	1715759	3517212	1432644	2630056	0.54	0.08	same
-two externals in a pipe	4	sh	1711202	3171207	1455098	2487482	0.58	0.04	same
-echo $x | grep -q	5	zsh	944221	3451040	1580706	3082725	0.51	0.04	same
-echo $x | grep -q	5	bash	943022	3467860	1590004	2947775	0.54	0.07	same
-echo $x | grep -q	5	sh	942116	3129940	1628070	2730942	0.60	0.05	same
-if grep -q; then	5	zsh	787063	1754916	1618589	2449754	0.66	0.07	same
-if grep -q; then	5	bash	782273	1869209	1564256	2456268	0.64	0.06	same
-if grep -q; then	5	sh	789417	1634188	1555201	2240727	0.69	0.11	same
-external >file 2>&1	5	zsh	1439462	1713441	1135829	1951005	0.58	0.07	same
-external >file 2>&1	5	bash	1443008	1861144	1127788	2054398	0.55	0.14	same
-external >file 2>&1	5	sh	1439752	2450181	1181934	1768077	0.67	0.15	same
-cat <<EOF >file	4	zsh	1375754	1724217	1232762	2514258	0.49	0.05	same
-cat <<EOF >file	4	bash	1383641	1859002	1259413	2141759	0.59	0.12	same
-cat <<EOF >file	4	sh	1377075	2419252	1241157	1994003	0.62	0.09	same
-external & wait	2	zsh	1566338	1792724	1810412	1837701	0.99	0.08	same
-external & wait	2	bash	1569778	1844338	1831537	1975379	0.93	0.16	same
-external & wait	2	sh	1569419	1628285	1847725	1709172	1.08	0.07	same
-glob, 10 files	5	zsh	371320	567571	20444	30993	0.66	0.04	same
-glob, 10 files	5	bash	370735	551929	21933	31481	0.70	0.05	same
-glob, 10 files	5	sh	370723	419757	21741	24874	0.87	0.05	same
-glob, 1,000 files	4	zsh	7391791	54022084	350237	2459938	0.14	0.05	same
-glob, 1,000 files	4	bash	7394017	53237028	348712	2378091	0.15	0.18	same
-glob, 1,000 files	4	sh	7390467	9019154	350644	428559	0.82	0.09	same
-glob, 10,000 files	2	zsh	74897650	713206820	3845222	29521000	0.13	0.13	same
-glob, 10,000 files	2	bash	74916652	706045182	3801875	32341000	0.12	0.10	same
-glob, 10,000 files	2	sh	74879350	90804201	3821909	5048000	0.76	0.04	same
-glob, one of 1,000	3	zsh	6451986	11150832	283661	489644	0.58	0.04	same
-glob, one of 1,000	3	bash	6454077	10719556	293237	483373	0.61	0.06	same
-glob, one of 1,000	3	sh	6451544	6744174	311085	323390	0.96	0.13	same
-**/*.txt, 1,000 files	2	zsh	30996106	125657211	1950421	7456750	0.26	0.08	same
-*(.), 1,000 files	2	zsh	7338553	64055695	341169	3084600	0.11	0.11	same
-*(om[1]), 1,000 files	2	zsh	17557019	22922828	949525	1261000	0.75	0.10	same
-split 1,000 words	3	zsh	816026	4829328	34405	234186	0.15	0.17	same
-split 1,000 words	3	bash	908243	3816523	36868	156303	0.24	0.10	same
-split 1,000 words	3	sh	893936	1410033	36562	67702	0.54	0.11	same
-build 10 KB by append	3	zsh	1701591	9143519	63354	462186	0.14	0.08	same
-build 10 KB by append	3	bash	1709580	13391712	63469	592559	0.11	0.09	same
-build 10 KB by append	3	sh	12160411	71150690	544932	5418714	0.10	0.05	same
-build 100 KB by append	1	zsh	19526532	493667789	763780	24833000	0.03	0.29	same
-build 100 KB by append	1	bash	19602614	251454996	722034	13737000	0.05	0.17	same
-build 100 KB by append	1	sh	497551682	4179955830	41460000	303636000	0.14	0.06	same
-source 1,000 lines	4	zsh	5899262	14908620	241339	761339	0.32	0.05	same
-source 1,000 lines	4	bash	5949755	19276266	241644	903949	0.27	0.03	same
-source 1,000 lines	4	sh	5815565	11721745	232051	701508	0.33	0.04	same
-source 4,500 lines of functions	4	zsh	24869970	57017846	1146000	3065600	0.37	0.06	same
-source 4,500 lines of functions	4	bash	24748436	60104295	1115286	2823500	0.40	0.10	same
-source 4,500 lines of functions	4	sh	24383684	22958076	1109864	1292237	0.86	0.05	same
-eval 100 lines	3	zsh	440434	846162	18051	48659	0.37	0.02	same
-eval 100 lines	3	bash	556178	2139879	22292	103705	0.21	0.05	same
-eval 100 lines	3	sh	542906	1140983	22426	68526	0.33	0.03	same
+the empty loop	5	zsh	998	9099	35	468	0.08	0.04	same
+the empty loop	5	bash	998	9281	36	383	0.09	0.04	same
+the empty loop	5	sh	993	7143	35	411	0.09	0.05	same
+x=abc	5	zsh	929	1688	33	64	0.51	0.02	same
+x=abc	5	bash	934	6758	33	272	0.12	0.04	same
+x=abc	5	sh	929	8088	33	455	0.07	0.02	same
+x=$y	5	zsh	1754	3071	63	124	0.51	0.02	same
+x=$y	5	bash	1761	10029	62	398	0.16	0.03	same
+x=$y	5	sh	1756	8532	62	485	0.13	0.02	same
+x="$y/$z.txt"	5	zsh	3344	4960	129	236	0.55	0.03	same
+x="$y/$z.txt"	5	bash	3353	17751	128	712	0.18	0.06	same
+x="$y/$z.txt"	5	sh	3348	9203	130	505	0.26	0.03	same
+x+=c	3	zsh	1880	3755	67	143	0.47	0.02	same
+x+=c	3	bash	1895	12723	67	536	0.13	0.03	same
+local/typeset x=1	4	zsh	2795	11232	109	561	0.19	0.03	same
+local/typeset x=1	4	bash	2891	16290	111	667	0.17	0.05	same
+export x=1	2	zsh	3985	12902	159	668	0.24	0.03	same
+export x=1	2	bash	4103	16274	163	695	0.23	0.04	same
+export x=1	2	sh	3960	9237	160	508	0.32	0.04	same
+unset x	2	zsh	4514	12671	175	651	0.27	0.02	same
+unset x	2	bash	4645	22882	177	1010	0.18	0.06	same
+unset x	2	sh	4507	16528	172	949	0.18	0.04	same
+set -- a b c	3	zsh	4097	16200	158	812	0.19	0.05	same
+set -- a b c	3	bash	4091	21339	158	867	0.18	0.06	same
+set -- a b c	3	sh	4085	10922	157	577	0.27	0.06	same
+"$@" to a command	4	zsh	4712	19108	182	1006	0.18	0.04	same
+"$@" to a command	4	bash	4752	27687	189	1128	0.17	0.07	same
+"$@" to a command	4	sh	4709	15167	189	821	0.23	0.04	same
+: a b c	3	zsh	1570	9682	55	516	0.11	0.05	same
+: a b c	3	bash	1570	16143	54	657	0.08	0.04	same
+: a b c	3	sh	1565	8707	53	471	0.11	0.02	same
+true && true || false	4	zsh	2110	17830	74	923	0.08	0.03	same
+true && true || false	4	bash	2111	23291	74	961	0.08	0.04	same
+true && true || false	4	sh	2101	15406	73	860	0.08	0.02	same
+x=$((i*3+1))	5	zsh	2894	6230	103	252	0.41	0.05	same
+x=$((i*3+1))	5	bash	2935	15495	103	670	0.15	0.07	same
+x=$((i*3+1))	5	sh	2890	10436	101	552	0.18	0.02	same
+n=$((n+1))	5	zsh	2659	5451	93	228	0.41	0.05	same
+n=$((n+1))	5	bash	2697	15138	95	651	0.15	0.03	same
+n=$((n+1))	5	sh	2656	9739	95	523	0.18	0.03	same
+((n++))	4	zsh	1212	3307	45	131	0.34	0.03	same
+((n++))	4	bash	1252	9751	43	411	0.10	0.06	same
+(( n < 5 && i > 2 ))	3	zsh	1891	5527	68	211	0.32	0.01	same
+(( n < 5 && i > 2 ))	3	bash	1935	11806	68	486	0.14	0.05	same
+${x:-d}, set	5	zsh	1946	3308	80	139	0.58	0.02	same
+${x:-d}, set	5	bash	1953	11564	78	476	0.16	0.02	same
+${x:-d}, set	5	sh	1948	8163	80	456	0.17	0.02	same
+${x:-d}, unset	5	zsh	2188	3493	81	146	0.56	0.04	same
+${x:-d}, unset	5	bash	2196	13468	83	526	0.16	0.02	same
+${x:-d}, unset	5	sh	2192	8086	83	451	0.18	0.03	same
+${x:+a}	3	zsh	2210	3681	91	149	0.61	0.06	same
+${x:+a}	3	bash	2219	13742	88	545	0.16	0.06	same
+${x:+a}	3	sh	2214	8282	92	470	0.20	0.04	same
+${#x}	4	zsh	1950	4598	70	203	0.35	0.04	same
+${#x}	4	bash	1957	11122	69	426	0.16	0.10	same
+${#x}	4	sh	1952	8986	71	499	0.14	0.02	same
+${x##*/}	5	zsh	2746	11473	100	548	0.18	0.03	same
+${x##*/}	5	bash	2755	34078	99	1678	0.06	0.06	same
+${x##*/}	5	sh	2750	59279	99	2532	0.04	0.03	same
+${x#*/}	4	zsh	2809	13265	110	619	0.18	0.04	same
+${x#*/}	4	bash	2819	22449	108	918	0.12	0.06	same
+${x#*/}	4	sh	2813	9435	110	521	0.21	0.03	same
+${x%/*}	5	zsh	2752	25236	101	1112	0.09	0.10	same
+${x%/*}	5	bash	2762	23214	107	981	0.11	0.05	same
+${x%/*}	5	sh	2757	11423	109	613	0.18	0.03	same
+${x%%.*}	4	zsh	2753	19746	103	823	0.12	0.03	same
+${x%%.*}	4	bash	2762	26811	104	1181	0.09	0.05	same
+${x%%.*}	4	sh	2757	12834	100	691	0.15	0.04	same
+${x#literal}	4	zsh	3010	9493	110	466	0.23	0.04	same
+${x#literal}	4	bash	3020	24205	110	1029	0.11	0.04	same
+${x#literal}	4	sh	3015	11580	111	618	0.18	0.04	same
+${x/a/b}	4	zsh	3400	11444	137	555	0.25	0.02	same
+${x/a/b}	4	bash	3542	26471	141	1119	0.13	0.04	same
+${x//a/b}	4	zsh	4510	16020	165	816	0.20	0.04	same
+${x//a/b}	4	bash	4616	31150	179	1328	0.13	0.03	same
+${x:2:3}	4	zsh	2331	16956	86	661	0.13	0.04	same
+${x:2:3}	4	bash	2456	19356	94	811	0.12	0.05	same
+upper case	2	zsh	3675	7395	136	355	0.38	0.01	same
+upper case	2	bash	4024	21973	156	922	0.17	0.03	same
+indirect	2	zsh	3036	3593	112	157	0.71	0.03	same
+indirect	2	bash	3950	12911	154	530	0.29	0.03	same
+quote a value	2	zsh	3306	9256	124	406	0.31	0.03	same
+quote a value	2	bash	3240	16165	157	673	0.23	0.03	same
+a=(five words)	4	zsh	1793	10857	65	527	0.12	0.03	same
+a=(five words)	4	bash	1787	33971	62	1384	0.05	0.03	same
+x=${a[3]}	4	zsh	2749	6684	96	256	0.38	0.08	same
+x=${a[3]}	4	bash	2886	15643	104	645	0.16	0.05	same
+a[3]=x	3	zsh	2210	8187	81	324	0.25	0.03	same
+a[3]=x	3	bash	2203	10325	80	415	0.19	0.02	same
+a+=(x)	4	zsh	1157	9618	42	509	0.08	0.07	same
+a+=(x)	4	bash	1150	15624	42	619	0.07	0.04	same
+${#a[@]}	3	zsh	2472	6650	84	280	0.30	0.03	same
+${#a[@]}	3	bash	2571	11675	89	457	0.19	0.05	same
+a slice	2	zsh	4329	30133	176	1394	0.13	0.04	same
+a slice	2	bash	4538	62206	181	2545	0.07	0.06	same
+copy an array	2	zsh	6087	24675	256	1228	0.21	0.04	same
+copy an array	2	bash	6183	82227	261	3294	0.08	0.03	same
+for over an array of 10	5	zsh	17617	127160	672	6554	0.10	0.02	same
+for over an array of 10	5	bash	17762	166232	685	6823	0.10	0.07	same
+join an array	3	zsh	3779	6219	143	299	0.48	0.04	same
+join an array	3	bash	5431	36446	209	1610	0.13	0.04	same
+split a string	3	zsh	4912	17623	195	826	0.24	0.01	same
+split a string	3	bash	148302	208118	11081	14559	0.76	0.05	same
+x=${h[key]}	4	zsh	2991	7091	102	308	0.33	0.05	same
+x=${h[key]}	4	bash	3744	17814	135	706	0.19	0.05	same
+h[key]=x	4	zsh	2092	9096	73	376	0.19	0.05	same
+h[key]=x	4	bash	2689	11550	101	483	0.21	0.05	same
+keys of a hash	3	zsh	11190	71445	447	3752	0.12	0.03	same
+keys of a hash	3	bash	9813	93960	384	4236	0.09	0.07	same
+is a key there	3	zsh	2888	7028	101	307	0.33	0.01	same
+is a key there	3	bash	3664	17479	138	729	0.19	0.04	same
+sort an array	1	zsh	33813	68335	1359	3038	0.45	0.03	same
+(( a[3]++ ))	2	zsh	3095	7247	114	285	0.40	0.09	same
+(( a[3]++ ))	2	bash	3119	19681	117	818	0.14	0.04	same
+(( h[key]++ ))	3	zsh	3111	14834	108	583	0.19	0.02	same
+(( h[key]++ ))	3	bash	3168	21190	112	892	0.13	0.05	same
+[[ $x == abc ]]	5	zsh	1073	3295	39	145	0.27	0.04	same
+[[ $x == abc ]]	5	bash	1079	10714	38	449	0.08	0.04	same
+[[ $x == *.gz ]]	5	zsh	1964	7439	74	375	0.20	0.02	same
+[[ $x == *.gz ]]	5	bash	1971	14157	73	594	0.12	0.05	same
+[[ $x =~ re ]]	4	zsh	23237	76503	1032	3982	0.26	0.03	same
+[[ $x =~ re ]]	4	bash	17512	64968	760	3119	0.24	0.03	same
+[[ -n $x && -z $y ]]	5	zsh	1329	4558	48	206	0.23	0.05	same
+[[ -n $x && -z $y ]]	5	bash	1334	10887	49	429	0.11	0.04	same
+[[ -f file ]]	5	zsh	10486	10521	496	499	1.00	0.03	same
+[[ -f file ]]	5	bash	10489	18179	489	856	0.57	0.03	same
+[[ $i -lt 5 ]]	4	zsh	1080	3466	38	135	0.28	0.04	same
+[[ $i -lt 5 ]]	4	bash	1085	12156	39	465	0.08	0.02	same
+[[ ( a || b ) && c ]]	3	zsh	3847	12032	134	532	0.25	0.02	same
+[[ ( a || b ) && c ]]	3	bash	3862	23383	153	957	0.16	0.02	same
+[ -n "$x" ] && y	5	zsh	3841	19295	140	987	0.14	0.02	same
+[ -n "$x" ] && y	5	bash	3884	30517	141	1284	0.11	0.04	same
+[ -n "$x" ] && y	5	sh	3836	20196	139	1133	0.12	0.03	same
+if ! [ -e none ]	4	zsh	8221	30804	402	1707	0.24	0.04	same
+if ! [ -e none ]	4	bash	8263	30269	410	1422	0.29	0.04	same
+if ! [ -e none ]	4	sh	8174	23649	400	1408	0.28	0.04	same
+[ "$x" = abc ]	5	zsh	2335	17875	81	907	0.09	0.06	same
+[ "$x" = abc ]	5	bash	2334	23086	83	935	0.09	0.06	same
+[ "$x" = abc ]	5	sh	2329	13656	84	725	0.12	0.02	same
+[ "$i" -lt 5 ]	5	zsh	2539	17237	90	892	0.10	0.02	same
+[ "$i" -lt 5 ]	5	bash	2538	23451	91	1006	0.09	0.07	same
+[ "$i" -lt 5 ]	5	sh	2532	15000	92	806	0.11	0.02	same
+[ -f file ]	5	zsh	11802	25327	567	1401	0.40	0.02	same
+[ -f file ]	5	bash	11838	29233	541	1339	0.40	0.09	same
+[ -f file ]	5	sh	11792	20853	536	1113	0.48	0.04	same
+case, 5 words	5	zsh	2382	7463	84	342	0.25	0.05	same
+case, 5 words	5	bash	2387	22108	85	943	0.09	0.06	same
+case, 5 words	5	sh	2382	11676	84	612	0.14	0.04	same
+case, patterns	5	zsh	7337	27979	287	1474	0.19	0.04	same
+case, patterns	5	bash	7353	32657	291	1390	0.21	0.04	same
+case, patterns	5	sh	7350	30891	289	1427	0.20	0.06	same
+if elif else	5	zsh	5944	45986	219	2336	0.09	0.04	same
+if elif else	5	bash	5943	50431	218	2099	0.10	0.04	same
+if elif else	5	sh	5928	34174	216	1878	0.12	0.09	same
+for over 10 words	5	zsh	14284	115847	547	6009	0.09	0.02	same
+for over 10 words	5	bash	14297	166487	539	7610	0.07	0.03	same
+for over 10 words	5	sh	14228	82272	531	4541	0.12	0.03	same
+while [ ] of 10	5	zsh	55796	266633	1937	13521	0.14	0.08	same
+while [ ] of 10	5	bash	56107	394989	2010	16901	0.12	0.03	same
+while [ ] of 10	5	sh	55672	271680	1994	14621	0.14	0.03	same
+for (( )) of 10	3	zsh	55539	143182	1964	7022	0.28	0.04	same
+for (( )) of 10	3	bash	32722	222928	1171	9032	0.13	0.09	same
+f	5	zsh	2459	41041	90	3156	0.03	0.10	same
+f	5	bash	2406	28808	89	1229	0.07	0.03	same
+f	5	sh	2390	14566	90	824	0.11	0.06	same
+f a b, two locals	5	zsh	10844	54962	401	3941	0.10	0.03	same
+f a b, two locals	5	bash	11471	62429	440	2824	0.16	0.03	same
+f a b, two locals	5	sh	11027	31207	410	1656	0.25	0.02	same
+f with 10 arguments	3	zsh	7360	46247	278	3438	0.08	0.06	same
+f with 10 arguments	3	bash	7315	68875	276	2894	0.10	0.04	same
+f with 10 arguments	3	sh	7298	24390	273	1299	0.21	0.03	same
+shift through 10	3	zsh	73924	375048	2799	21692	0.13	0.06	same
+shift through 10	3	bash	75619	478296	2904	19753	0.15	0.10	same
+shift through 10	3	sh	74475	335395	2765	18949	0.15	0.04	same
+f && return 1	4	zsh	5192	45243	192	3427	0.06	0.04	same
+f && return 1	4	bash	5234	41262	192	1834	0.10	0.05	same
+f && return 1	4	sh	5213	24140	197	1403	0.14	0.02	same
+getopts, 3 options	3	zsh	37424	122171	1518	7501	0.20	0.04	same
+getopts, 3 options	3	bash	40085	175527	1755	7815	0.22	0.04	same
+getopts, 3 options	3	sh	39668	99012	1708	5459	0.31	0.04	same
+eval 'x=$y'	3	zsh	8239	20354	319	1009	0.32	0.03	same
+eval 'x=$y'	3	bash	8406	36285	321	1619	0.20	0.02	same
+eval 'x=$y'	3	sh	8241	19175	323	1109	0.29	0.03	same
+trap 'x' INT; trap - INT	1	zsh	17782	34169	909	1824	0.50	0.03	same
+trap 'x' INT; trap - INT	1	bash	18594	47595	971	2137	0.45	0.03	same
+trap 'x' INT; trap - INT	1	sh	18557	18240	979	1012	0.97	0.02	same
+cd, twice	3	zsh	31889	140643	1603	7220	0.22	0.01	same
+cd, twice	3	bash	31453	85530	1579	4264	0.37	0.03	same
+cd, twice	3	sh	32164	38731	1588	2175	0.73	0.04	same
+command -v	3	zsh	484191	557581	34732	39942	0.87	0.04	same
+command -v	3	bash	440663	484097	27480	33097	0.83	0.21	same
+command -v	3	sh	441596	453733	33673	34524	0.98	0.03	same
+echo a b c	5	zsh	51378	58547	4121	5150	0.80	0.21	same
+echo a b c	5	bash	51488	67671	4453	6057	0.74	0.11	same
+echo a b c	5	sh	51371	55866	5255	5726	0.92	0.08	same
+printf '%s\n'	5	zsh	51126	64131	4504	5699	0.79	0.07	same
+printf '%s\n'	5	bash	50933	73568	3384	4543	0.74	0.25	same
+printf '%s\n'	5	sh	50776	58980	3162	3798	0.83	0.05	same
+printf, 3 fields	4	zsh	55288	66780	3517	4388	0.80	0.02	same
+printf, 3 fields	4	bash	55626	77089	3704	5118	0.72	0.17	same
+printf, 3 fields	4	sh	55288	61426	3353	3853	0.87	0.10	same
+printf -v	2	zsh	5150	19918	196	999	0.20	0.04	same
+printf -v	2	bash	5426	25542	211	1062	0.20	0.05	same
+echo >file	4	zsh	700076	765188	53737	64063	0.84	0.08	same
+echo >file	4	bash	677057	709891	56647	59710	0.95	0.09	same
+echo >file	4	sh	671100	735763	53014	56973	0.93	0.10	same
+echo >>file	4	zsh	526082	600628	42542	47014	0.90	0.05	same
+echo >>file	4	bash	524085	557083	42446	42964	0.99	0.05	same
+echo >>file	4	sh	525376	595582	39439	48766	0.81	0.14	same
+while read, a line	5	zsh	20526082	178269844	1224237	11507333	0.11	0.02	same
+while read, a line	5	bash	20591358	56673677	1207621	3131091	0.39	0.01	same
+while read, a line	5	sh	20588148	175964654	1217414	11518000	0.11	0.02	same
+while IFS=: read, a line	5	zsh	21826428	224405912	1258931	14504000	0.09	0.03	same
+while IFS=: read, a line	5	bash	21730872	67900627	1224475	3523273	0.35	0.03	same
+while IFS=: read, a line	5	sh	21610415	200469210	1247559	13111000	0.10	0.03	same
+cat file | while read, 1,000 lines	4	zsh	92027006	115034562	8613597	10518458	0.82	0.07	same
+cat file | while read, 1,000 lines	4	bash	92445374	3346025	8540583	11745042	0.73	0.14	same
+cat file | while read, 1,000 lines	4	sh	92599744	3186095	8994208	10762986	0.84	0.05	same
+read -ra from a line	2	zsh	384545	651452	24232	42186	0.57	0.03	same
+read -ra from a line	2	bash	384405	436165	23922	27390	0.87	0.06	same
+read <<< string	3	zsh	199923	1769177	14248	184729	0.08	0.13	same
+read <<< string	3	bash	199792	256720	13862	16875	0.82	0.04	same
+read << here-document	3	zsh	224209	1805246	15589	193390	0.08	0.09	same
+read << here-document	3	bash	224132	281248	15766	20279	0.78	0.04	same
+read << here-document	3	sh	224391	254619	15855	19093	0.83	0.07	same
+x=$(<file), 40 bytes	3	zsh	244334	280367	15308	18173	0.84	0.09	same
+x=$(<file), 40 bytes	3	bash	244296	294663	17171	20196	0.85	0.10	same
+lines of a file to an array	3	zsh	2075646	9311403	112261	585339	0.19	0.03	same
+lines of a file to an array	3	bash	2111504	3255509	107067	163719	0.65	0.06	same
+$(echo a)	5	zsh	6683	1825329	244	499375	0.00	0.05	same
+$(echo a)	5	bash	6481	1886471	240	573900	0.00	0.08	same
+$(echo a)	5	sh	6377	1659052	241	472125	0.00	0.04	same
+$(f)	5	zsh	10990	1837576	438	489400	0.00	0.11	same
+$(f)	5	bash	10886	1849231	439	573700	0.00	0.10	same
+$(f)	5	sh	10751	1684954	427	444275	0.00	0.10	same
+$(printf ...)	4	zsh	10703	1830691	424	521675	0.00	0.13	same
+$(printf ...)	4	bash	10069	1884062	409	546700	0.00	0.10	same
+$(printf ...)	4	sh	9728	1662328	382	422825	0.00	0.18	same
+$(cd dir && pwd)	4	zsh	184253	1808500	12355	807554	0.02	0.07	same
+$(cd dir && pwd)	4	bash	184567	1891336	10934	844626	0.01	0.17	same
+$(cd dir && pwd)	4	sh	183860	1654645	11687	690280	0.02	0.09	same
+$(cat file)	4	zsh	876837	1856526	1311268	2148726	0.61	0.02	same
+$(cat file)	4	bash	872845	1859040	1282118	2317348	0.55	0.13	same
+$(cat file)	4	sh	874905	1650911	1295954	1998134	0.65	0.24	same
+$(external)	5	zsh	893892	1798698	1373356	2240039	0.61	0.15	same
+$(external)	5	bash	891063	1835995	1346366	2171024	0.62	0.10	same
+$(external)	5	sh	887898	1645968	1498427	2101979	0.71	0.08	same
+( x=1 )	3	zsh	3312	1754574	129	778552	0.00	0.14	same
+( x=1 )	3	bash	3563	1833883	137	788599	0.00	0.11	same
+( x=1 )	3	sh	3276	1617969	128	661474	0.00	0.09	same
+an external	5	zsh	671466	1713766	1078402	1752521	0.62	0.13	same
+an external	5	bash	674005	1856630	1074142	1766323	0.61	0.07	same
+an external	5	sh	676035	1602904	1101743	1701805	0.65	0.14	same
+an external from PATH	5	zsh	708010	1722422	1337288	2166031	0.62	0.06	same
+an external from PATH	5	bash	711057	1868716	1406803	2406760	0.58	0.11	same
+an external from PATH	5	sh	707110	1632943	1334559	2071226	0.64	0.11	same
+echo | read	3	zsh	137182	2048564	10815	763512	0.01	0.06	same
+echo | read	3	bash	142051	3481741	11228	1140357	0.01	0.06	same
+echo | read	3	sh	139898	3144173	9644	1023494	0.01	0.18	same
+echo | external	5	zsh	855606	3439199	1229949	2613958	0.47	0.04	same
+echo | external	5	bash	855915	3489182	1259721	2519483	0.50	0.05	same
+echo | external	5	sh	859645	3131237	1245549	2374426	0.52	0.05	same
+$(echo | sed)	5	zsh	1064662	1836522	1491805	2983146	0.50	0.10	same
+$(echo | sed)	5	bash	1066210	1899395	1420023	3233946	0.44	0.09	same
+$(echo | sed)	5	sh	1063150	1663363	1450665	2886087	0.50	0.04	same
+two externals in a pipe	4	zsh	1718202	3452449	1495173	2594663	0.58	0.05	same
+two externals in a pipe	4	bash	1718647	3455751	1559507	2629308	0.59	0.11	same
+two externals in a pipe	4	sh	1714098	3181523	1518758	2540357	0.60	0.06	same
+echo $x | grep -q	5	zsh	940602	3488014	1532637	3178958	0.48	0.07	same
+echo $x | grep -q	5	bash	942588	3477956	1492042	2738000	0.54	0.05	same
+echo $x | grep -q	5	sh	943545	3152463	1487415	2654885	0.56	0.02	same
+if grep -q; then	5	zsh	785125	1765850	1493729	2308083	0.65	0.06	same
+if grep -q; then	5	bash	788010	1856085	1479242	2322479	0.64	0.04	same
+if grep -q; then	5	sh	788296	1637140	1468260	2179031	0.67	0.04	same
+external >file 2>&1	5	zsh	1444207	1727091	1123801	1858062	0.60	0.07	same
+external >file 2>&1	5	bash	1439491	1848746	1164011	1961474	0.59	0.06	same
+external >file 2>&1	5	sh	1436255	2456809	1104855	1830988	0.60	0.10	same
+cat <<EOF >file	4	zsh	1384504	1752329	1269591	2308504	0.55	0.09	same
+cat <<EOF >file	4	bash	1380640	1857710	1207749	2090154	0.58	0.09	same
+cat <<EOF >file	4	sh	1375461	2406052	1257048	2048354	0.61	0.05	same
+external & wait	2	zsh	1580101	1786036	1873453	1857125	1.01	0.10	same
+external & wait	2	bash	1577916	1866709	1894716	1951259	0.97	0.07	same
+external & wait	2	sh	1587243	1636977	1886905	1789253	1.05	0.07	same
+glob, 10 files	5	zsh	349566	546170	20385	30681	0.66	0.05	same
+glob, 10 files	5	bash	349213	530332	20690	29503	0.70	0.05	same
+glob, 10 files	5	sh	349035	398217	21201	24555	0.86	0.02	same
+glob, 1,000 files	4	zsh	7376556	53992471	341068	2316154	0.15	0.01	same
+glob, 1,000 files	4	bash	7376174	53323053	344492	2247375	0.15	0.03	same
+glob, 1,000 files	4	sh	7374981	9000481	342966	420932	0.81	0.03	same
+glob, 10,000 files	2	zsh	74988106	713203102	3694125	31688000	0.12	0.06	same
+glob, 10,000 files	2	bash	74977975	706281837	3727444	29646000	0.13	0.04	same
+glob, 10,000 files	2	sh	74977035	90916271	3729000	4990667	0.75	0.05	same
+glob, one of 1,000	3	zsh	6433868	11134317	281949	489424	0.58	0.05	same
+glob, one of 1,000	3	bash	6435903	10696620	280593	473085	0.59	0.05	same
+glob, one of 1,000	3	sh	6432785	6728295	288237	297356	0.97	0.03	same
+**/*.txt, 1,000 files	2	zsh	30702426	125428032	1854696	6829667	0.27	0.04	same
+*(.), 1,000 files	2	zsh	7320885	64022263	341780	3000333	0.11	0.02	same
+*(om[1]), 1,000 files	2	zsh	17539896	22916176	886034	1159085	0.76	0.01	same
+split 1,000 words	3	zsh	829412	4828646	35502	235627	0.15	0.03	same
+split 1,000 words	3	bash	897010	3813716	37596	157180	0.24	0.05	same
+split 1,000 words	3	sh	894338	1409956	38902	69177	0.56	0.07	same
+build 10 KB by append	3	zsh	1702550	9142993	60459	438136	0.14	0.09	same
+build 10 KB by append	3	bash	1712203	13393024	62230	620864	0.10	0.05	same
+build 10 KB by append	3	sh	12157514	71140795	512305	5126571	0.10	0.01	same
+build 100 KB by append	1	zsh	19530531	493833590	703797	23065000	0.03	0.12	same
+build 100 KB by append	1	bash	19620674	251474136	711390	13849000	0.05	0.32	same
+build 100 KB by append	1	sh	497226060	4179730866	39075000	299985000	0.13	0.04	same
+source 1,000 lines	4	zsh	5905071	14907678	232424	743898	0.31	0.06	same
+source 1,000 lines	4	bash	5957367	19300084	244034	893508	0.27	0.04	same
+source 1,000 lines	4	sh	5823164	11720009	234644	697525	0.34	0.02	same
+source 4,500 lines of functions	4	zsh	24885238	57022157	1144136	3141400	0.36	0.03	same
+source 4,500 lines of functions	4	bash	24752092	60087824	1118169	2940250	0.38	0.03	same
+source 4,500 lines of functions	4	sh	24397043	22957666	1117288	1260305	0.89	0.03	same
+eval 100 lines	3	zsh	440541	849921	17721	45404	0.39	0.02	same
+eval 100 lines	3	bash	556768	2139041	21911	100611	0.22	0.03	same
+eval 100 lines	3	sh	543605	1140907	21051	65871	0.32	0.03	same

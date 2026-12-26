@@ -166,3 +166,12 @@ function "x"y { echo $0; }; xy; (function a* { :; }; echo not here) 2>/dev/null;
 --- unfunction -m, -- and its errors (#486)
 f1() { :; }; f2() { :; }; g() { :; }; unfunction -m 'f*'; echo $? ${(ok)functions}; unfunction -m "zz*"; echo $?
 unfunction -- g; echo $? ${#functions}; unfunction; echo $?; unfunction -m; echo $?; unfunction -x f1; echo $?; unfunction no; echo $?
+
+--- mkdir d; print 'f() { print ${(%):-%x %I}; }' > d/src; . d/src; f; fun
+mkdir d; print 'f() { print ${(%):-%x %I}; }' > d/src; . d/src; f; functions -c f g; g; k() { f; print ${(%):-%N}; }; k; print ${functions_source[f]} ${functions_source[g]}
+
+--- mkdir d; print 'print hi' > d/h; autoload -Uz $PWD/d/h; print ${${func
+mkdir d; print 'print hi' > d/h; autoload -Uz $PWD/d/h; print ${${functions_source[h]}#$PWD/}; h; print ${${functions_source[h]}#$PWD/}; autoload -Uz nope; print "[${functions_source[nope]}]"
+
+--- functions(z)='print "(${(%):-%x})"'; z; print "(${functions_source(z)}
+functions[z]='print "[${(%):-%x}]"'; z; print "[${functions_source[z]}]"

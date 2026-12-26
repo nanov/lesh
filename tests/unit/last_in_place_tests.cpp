@@ -220,3 +220,25 @@ TEST_F(LastInPlaceEquivalence, ASubshellsExitTrapRunsInsideItsRedirections) {
 		expect("if true; then trap \"echo foo\" EXIT; fi >/dev/null", "foo\n", 0);
 	}
 }
+
+// #347: the shell's process that becomes a command is a level less, in a `( )`
+// or not; a fork is not. As zsh -f 5.9 and bash 5.3 count.
+TEST_F(LastInPlace, TheShellLevelGoesDownWithTheShell) {
+	const auto level = [&](const std::string& text, const char* preset) {
+		return run_in("SHLVL=5; " + text, false, preset).out;
+	};
+	const std::string env = "/usr/bin/printenv SHLVL";
+	for (const char* preset : {"", "--emulate bash"}) {
+		EXPECT_EQ(level(env, preset), "4\n") << preset;
+		EXPECT_EQ(level("exec " + env, preset), "4\n") << preset;
+		EXPECT_EQ(level(env + "; :", preset), "5\n") << preset;
+		EXPECT_EQ(level("(" + env + "); :", preset), "5\n") << preset;
+		EXPECT_EQ(level(env + " | cat", preset), "5\n") << preset;
+	}
+	EXPECT_EQ(level("(" + env + ")", ""), "4\n");
+	EXPECT_EQ(level("( (" + env + ") )", ""), "4\n");
+	EXPECT_EQ(level(env, "--emulate sh"), "5\n");
+	const std::string lesh = LESH_BINARY;
+	EXPECT_EQ(level(lesh + " --emulate bash -c 'echo $SHLVL'; :", ""), "6\n");
+	EXPECT_EQ(level(lesh + " --emulate sh -c 'echo $SHLVL'; :", ""), "5\n");
+}

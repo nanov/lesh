@@ -235,6 +235,7 @@ int run_functions(shell_state& state, char** argv, source_runner run, void* self
 		}
 		const shell_state::function_definition source = *def;
 		state.define_function(operands[1], *source.tree, source.body, source.sticky);
+		state.set_function_file(operands[1], state.function_file(source));
 		return 0;
 	}
 

@@ -75,7 +75,7 @@ TEST_F(ExecutorPipelineLane, ExternalsAndPureBuiltinsTakeIt) {
 	EXPECT_EQ(last_status, 0);
 	EXPECT_EQ(laned("printf '%s\\n' a b | /usr/bin/grep -q c"), 1u);
 	EXPECT_EQ(last_status, 1);
-	EXPECT_EQ(laned("/bin/echo a | : | test -n x | [ a = a ] | pwd >/dev/null"), 0u)
+	EXPECT_EQ(laned("/bin/echo a | : | test -n x | pwd >/dev/null | [ a = a ]"), 0u)
 		<< "a pure stage with a redirection is the fork's";
 	EXPECT_EQ(laned("/bin/echo a | : | test -n x | [ a = a ] | /usr/bin/true"), 1u);
 	EXPECT_EQ(laned("o=" + scratch.file("o") + "; /bin/echo a | /usr/bin/tr a b 2>/dev/null >$o"), 1u);
@@ -213,7 +213,6 @@ TEST_F(ExecutorPipelineLane, ShapesThatKeepTheirFork) {
 	EXPECT_EQ(laned("f() { :; }; f | /usr/bin/true"), 0u);
 	EXPECT_EQ(laned("{ :; } | /usr/bin/true"), 0u);
 	EXPECT_EQ(laned("cd . | /usr/bin/true"), 0u);
-	EXPECT_EQ(laned("/usr/bin/true | read v"), 0u);
 	EXPECT_EQ(laned("a=1 | /usr/bin/true"), 0u);
 	EXPECT_EQ(laned("printf -v v x | /usr/bin/true"), 0u);
 	EXPECT_EQ(laned("test -t 1 | /usr/bin/true"), 0u);
@@ -238,6 +237,68 @@ TEST_F(ExecutorPipelineLane, ShapesThatKeepTheirFork) {
 	state.set_spawns_without_fork(false);
 	EXPECT_EQ(laned("/usr/bin/true | /usr/bin/true"), 0u);
 	EXPECT_EQ(laned("x=$(/usr/bin/true | /usr/bin/true)"), 0u);
+}
+
+// The last stage may be any shell code: the shell runs it, under lastpipe as it
+// is and otherwise in a layer (#347).
+TEST_F(ExecutorPipelineLane, ALastStageOfShellCodeTakesIt) {
+	const char* const shapes[] = {
+		"echo a | read v",
+		"/bin/echo a | while read v; do w=$v; done",
+		"echo a | { read v; }",
+		"f() { read v; }; echo a | f",
+		"echo a | /usr/bin/tr a b | read v",
+	};
+	for (const char* shape : shapes) {
+		EXPECT_EQ(laned(shape), 1u) << shape;
+		EXPECT_EQ(last_status, 0) << shape;
+	}
+	EXPECT_EQ(value_of("v"), "b");
+	state.install_emulation({emulation::sh, true});
+	(void)state.set("v", "out");
+	for (const char* shape : shapes) {
+		tree_walking_executor ex{pool, state};
+		const auto parsed = parse(pool, shape);
+		EXPECT_EQ(ex.run(parsed), 0) << shape;
+		EXPECT_EQ(ex.pipelines_without_fork(), 1u) << shape;
+		EXPECT_EQ(ex.stages_layered(), 1u) << shape;
+		EXPECT_EQ(value_of("v"), "out") << shape;
+	}
+	// One of the lane's own needs no layer, and a `( )` makes its own.
+	for (const char* shape : {"echo a | :", "echo a | (read v)"}) {
+		tree_walking_executor ex{pool, state};
+		const auto parsed = parse(pool, shape);
+		EXPECT_EQ(ex.run(parsed), 0) << shape;
+		EXPECT_EQ(ex.pipelines_without_fork(), 1u) << shape;
+		EXPECT_EQ(ex.stages_layered(), 0u) << shape;
+	}
+	// The first stage is a fork's; the last is still a layer.
+	{
+		tree_walking_executor ex{pool, state};
+		const auto parsed = parse(pool, "g() { echo a; }; g | read v");
+		EXPECT_EQ(ex.run(parsed), 0);
+		EXPECT_EQ(ex.pipelines_without_fork(), 0u);
+		EXPECT_EQ(ex.stages_layered(), 1u);
+	}
+	// Under pipefail a layer would be over, and the pipe closed, before a stage
+	// that is a process has written: 141 for `f | { read v; }`. It forks there.
+	state.mutable_opts().pipefail = true;
+	for (const auto& [shape, layers] : {std::pair{"echo a | read v", 1u},
+	                                    std::pair{"echo a | /usr/bin/tr a b | read v", 0u},
+	                                    std::pair{"/bin/echo a | { read v; }", 0u},
+	                                    std::pair{"g() { echo a; }; g | read v", 0u},
+	                                    std::pair{"x=$(g | { read v; echo $v; })", 0u}}) {
+		tree_walking_executor ex{pool, state};
+		const auto parsed = parse(pool, shape);
+		EXPECT_EQ(ex.run(parsed), 0) << shape;
+		EXPECT_EQ(ex.stages_layered(), layers) << shape;
+		EXPECT_EQ(value_of("v"), "out") << shape;
+	}
+	EXPECT_EQ(value_of("x"), "a");
+	state.mutable_opts().pipefail = false;
+	state.set_subshells_in_layer(false);
+	EXPECT_EQ(laned("echo a | read v"), 0u);
+	EXPECT_EQ(value_of("v"), "out");
 }
 
 TEST_F(ExecutorPipelineLane, MultiosOnAStagePipeKeepsTheFork) {
@@ -270,12 +331,13 @@ protected:
 			(void)std::signal(signo, SIG_DFL);
 	}
 
-	outcome run_in(const std::string& script, bool fork_lane, const std::string& options) const {
+	outcome run_in(const std::string& script, bool fork_lane, const std::string& options,
+	               const std::string& variables = "") const {
 		const std::string path = scratch.file("script.sh");
 		std::ofstream{path} << script;
 		const std::string err = scratch.file("stderr");
 		const std::string command = "cd '" + scratch.dir() + "' && " +
-		                            (fork_lane ? "LESH_SPAWN=fork " : "") + "'" LESH_BINARY "' " +
+		                            (fork_lane ? "LESH_SPAWN=fork " : "") + variables + "'" LESH_BINARY "' " +
 		                            options + " script.sh 2>'" + err + "' </dev/null";
 		outcome result;
 		lesh::testing::session_output ran = lesh::testing::run_in_session(command);
@@ -387,6 +449,42 @@ TEST_F(ExecutorPipelineEquivalence, ShellsWhereTheLaneStepsAside) {
 	run("f() { echo f; }; f | cat; /bin/echo a | f\n");
 	run("command_not_found_handler() { echo cnf \"$1\"; return 3; }\nnosuch_399 | cat; echo $?\n");
 	run("rm -f nc; set -C; /bin/echo a >nc | cat; /bin/echo b >nc | cat; echo $?\n");
+}
+
+// The last stage in a layer against the same stage in a process (#347): each
+// switch alone and both, in the three presets.
+TEST_F(ExecutorPipelineEquivalence, ALastStageInALayer) {
+	const char* const scripts[] = {
+		"x=1; echo a b | while read x y; do echo $y$x; cd /; z=5; done; echo \"$x [$z]\"\n",
+		"echo a | { read x; exit 4; }; echo $?; echo a | (exit 3); echo $?\n",
+		"set -o pipefail; { exit 6; } | read x; echo $?; test 1 = 2 | read x; echo $?\n",
+		"f() { echo a | { read q; return 5; }; echo st $?; }; f; echo after\n",
+		"for i in 1 2; do echo a | break; echo in $i; done\n",
+		"set -e; echo a | { read x; false; echo no; }; echo reached\n",
+		"trap 'echo bye' EXIT; echo a | { read x; trap 'echo inner' EXIT; }; echo b\n",
+		"seq 1 3 | while read n; do /bin/echo \"n $n\"; done; echo done\n",
+		"printf '%s\\n' 1 2 3 | { read a; cat; read b; echo \"$a [$b]\"; }\n",
+		"x=$(echo a b | while read p q; do echo $q $p; /bin/echo ext; done; echo tail); echo \"$x\"\n",
+		"c=cat; x=$(:; echo hi | $c); echo \"[$x]\"; echo hi | $c\n",
+		"yes | { read a; echo $a; }; echo $?\n",
+		"s=$(seq 1 20000); echo \"$s\" | { n=0; while read a; do n=$((n+1)); done; echo $n $a; }\n",
+		"s=$(seq 1 20000); echo \"$s\" | read q; echo $?\n",
+		"sleep 0.05 & p=$!; echo a | read x; [ $p = $! ] && echo same; wait $p; echo $?\n",
+		"echo a | { sleep 0.05 & wait $!; echo $?; }\n",
+		"echo a | exec cat; echo after; echo zz | read v </dev/null; echo $?\n",
+		"exec <&-; echo a | read x; echo $?; echo a | { read x; echo $x; }\n",
+	};
+	for (const char* const script : scripts)
+		for (const char* options : {"", "--emulate sh", "--emulate bash"}) {
+			const outcome base = run_in(script, true, options, "LESH_SUBSHELL=fork ");
+			for (const bool fork_lane : {true, false})
+				for (const char* variables : {"", "LESH_SUBSHELL=fork "}) {
+					const outcome got = run_in(script, fork_lane, options, variables);
+					EXPECT_EQ(got.out, base.out) << options << variables << fork_lane << script;
+					EXPECT_EQ(got.err, base.err) << options << variables << fork_lane << script;
+					EXPECT_EQ(got.status, base.status) << options << variables << fork_lane << script;
+				}
+		}
 }
 
 TEST_F(ExecutorPipelineEquivalence, EveryStageIsTraced) {

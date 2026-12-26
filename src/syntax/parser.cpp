@@ -258,6 +258,7 @@ public:
 		// Of the presets that take `export a=(1)`, bash is the one without
 		// zsh's grammar.
 		_bash_grammar = _posix_declarations && !_zsh_grammar;
+		_dash_grammar = aliases != nullptr && !_posix_declarations && !_zsh_grammar;
 		_lexer.allow_word_groups(_word_groups);
 		_ksh_groups = (grammar & alias_source::ksh_groups_in_words) != 0;
 		_lexer.allow_ksh_groups(_ksh_groups);
@@ -2147,9 +2148,26 @@ private:
 		return no_node;
 	}
 
+	// dash takes only a variable's name for a function's (#347). One with quotes
+	// or a `$` is the executor's to refuse, and `:` and `.` are left alone: they
+	// go on being the builtins.
+	[[nodiscard]] bool dash_refuses_function(uint32_t name_token) const noexcept {
+		if ((_tree.token_at(name_token).flags & flag_literal) == 0)
+			return false;
+		const std::string_view name = text_of_token(name_token);
+		if (name == ":" || name == ".")
+			return false;
+		bool good = !name.empty() && !(name[0] >= '0' && name[0] <= '9');
+		for (const char c : name)
+			good = good && string_utils::is_valid_var_name_non_first_char(static_cast<unsigned char>(c));
+		return !good;
+	}
+
 	node_index parse_function_definition() noexcept {
 		const uint32_t first = _index;
 		const uint32_t name_token = advance();  // the name
+		if (_dash_grammar && dash_refuses_function(name_token)) [[unlikely]]
+			return error_node(first, parse_error::bad_function_name);
 		if (_tree.region_count() != 0) [[unlikely]]
 			if (const node_index refused = function_of_alias(name_token); refused != no_node)
 				return refused;
@@ -3728,6 +3746,7 @@ private:
 	bool _zsh_grammar = false;
 	bool _amp_redirects = false;
 	bool _posix_declarations = false;
+	bool _dash_grammar = false;  // the sh preset
 	bool _bash_grammar = false;
 	bool _process_subs = false;  // `<(...)` and `>(...)` (#400)
 	bool _equals_subs = false;   // zsh's `=(...)`
