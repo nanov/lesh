@@ -817,6 +817,7 @@ void keymap_registry::install_defaults() {
 	bind_notation(*command_map, "c", "vi_change_operator");
 	bind_notation(*command_map, "y", "vi_yank_operator");
 	bind_notation(*command_map, "x", "vi_delete_char");
+	bind_notation(*command_map, "X", "vi_backward_delete_char");
 	bind_notation(*command_map, "s", "vi_substitute_char");
 	bind_notation(*command_map, "r", "vi_replace_char");
 	bind_notation(*command_map, "~", "vi_toggle_case");
@@ -882,6 +883,10 @@ void keymap_registry::install_defaults() {
 	keymap* pending_map = create("vi_operator_pending");
 	pending_map->indicator = "PENDING";
 	pending_map->opaque = true;
+	// What is no motion ends the operator, as in zle, and the keys behind it are
+	// commands again.
+	pending_map->default_action = "vi_operator_abort";
+	pending_map->default_ends_sequences = true;
 	bind_vi_motions(*pending_map);
 	bind_vi_objects(*pending_map);
 	bind_notation(*pending_map, "0", "vi_digit_or_line_start");
@@ -909,6 +914,8 @@ void keymap_registry::install_defaults() {
 	// the region instead of starting an operator, and `o`, which flips it.
 	keymap* visual_map = create("vi_visual");
 	visual_map->indicator = "VISUAL";
+	visual_map->default_action = "vi_operator_abort";  // nothing, with no operator
+	visual_map->default_ends_sequences = true;
 	bind_vi_objects(*visual_map);
 	bind_notation(*visual_map, "d", "vi_visual_delete");
 	bind_notation(*visual_map, "x", "vi_visual_delete");
@@ -1223,6 +1230,7 @@ struct found {
 	const tl::small_string* exact = nullptr;
 	const tl::small_string* by_class = nullptr;
 	const tl::small_string* fallback = nullptr;
+	bool ends_sequences = false;  // the fallback's keymap says so
 	bool prefix = false;
 	bool floored = true;
 };
@@ -1278,8 +1286,13 @@ found walk_stack(const keymap_registry& maps, const keymap_stack& stack,
 		}
 		if (!seen.prefix)
 			seen.prefix = map->has_longer(candidate);
-		if (seen.fallback == nullptr && !map->default_action.empty())
+		if (seen.fallback == nullptr && !map->default_action.empty()) {
 			seen.fallback = &map->default_action;
+			seen.ends_sequences = map->default_ends_sequences;
+		}
+		// What a sequence of this map begins with is not a key of a map below.
+		if (map->default_ends_sequences && seen.exact == nullptr && seen.prefix)
+			break;
 		if (map->opaque) {
 			// Nothing below is consulted, and that includes the floor: the floor
 			// is conceptually the bottom of the stack, and a keymap that stops
@@ -1304,10 +1317,12 @@ resolution settle(const found& seen, std::string_view candidate, bool printable)
 		return resolution{resolution::kind::dispatch, *seen.exact};
 	if (seen.by_class != nullptr)
 		return resolution{resolution::kind::dispatch, *seen.by_class};
+	if (seen.ends_sequences)
+		return seen.prefix ? resolution{} : resolution{resolution::kind::dispatch, *seen.fallback, true};
 	if (candidate.size() != encoded_key_size)
 		return resolution{};
 	if (seen.fallback != nullptr)
-		return resolution{resolution::kind::dispatch, *seen.fallback};
+		return resolution{resolution::kind::dispatch, *seen.fallback, true};
 	if (seen.floored && printable)
 		return resolution{resolution::kind::dispatch, tl::small_string("self_insert")};
 	return resolution{};

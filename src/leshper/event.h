@@ -288,6 +288,8 @@ struct completion_candidates {
 	// A source is not done yet and there are no candidates (#475); only for a
 	// question that `may_wait`.
 	bool waiting = false;
+	// And it is a shell function, which the host runs before it asks again (#487).
+	bool runs_function = false;
 	// WHICH ANSWER THIS IS (#457), never 0 from a host that can filter it again
 	// (`want_refilter`).
 	std::uint64_t serial = 0;

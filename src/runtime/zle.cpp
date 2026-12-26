@@ -290,6 +290,7 @@ constexpr widget_row kLine[] = {
 	{"magic-space", "self_insert"},  // a space; no history expansion on it
 	{"backward-delete-char", "delete_backward_char"},
 	{"vi-backward-delete-char", "delete_backward_char"},
+	{"vi-backward-delete-char", "vi_backward_delete_char"},  // `X`, which cuts
 	{"backward-kill-word", "delete_backward_word"},
 	{"vi-backward-kill-word", "delete_backward_word"},
 	{"backward-kill-line", "unix_line_discard"},

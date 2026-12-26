@@ -2407,7 +2407,8 @@ int32_t lesh_complete_or_wait(lesh_editor* editor, size_t* count_out, const char
 	*waiting_out = 1;
 	reg->pending.push_back(lesh::leshper::completion_wait{
 		editor->target->gen, editor->target->cursor,
-		lesh::leshper::intern_timer_action(*reg, action), editor->automatic && !editor->by_key});
+		lesh::leshper::intern_timer_action(*reg, action), editor->automatic && !editor->by_key,
+		editor->completion.runs_function});
 	return LESH_OK;
 }
 

@@ -81,9 +81,13 @@ struct call_arguments {
 	tl::vector<uint32_t> counts;
 };
 
+// $COMP_WORDBREAKS until somebody sets it.
+inline constexpr std::string_view kWordBreaks = " \t\n\"'@><=;|&(:";
+
 struct bash_tables {
 	LESH_TL_CLASS_HEAP
 	tl::vector<completion_spec> completions;
+	completion_spec* running = nullptr;  // what Tab runs now, `compopt`'s without a name
 	bash_history history;
 	call_arguments arguments;
 	tl::vector<bash_binding> commands;

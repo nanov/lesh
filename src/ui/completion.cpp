@@ -1,6 +1,7 @@
 #include "ui/completion.h"
 
 #include "ui/directory_cache.h"
+#include "ui/function_completion.h"
 #include "ui/foreign_files.h"
 #include "ui/usage.h"
 #include "leshper/abi.h"
@@ -794,6 +795,75 @@ public:
 		return true;
 	}
 
+	// WHAT A SHELL FUNCTION SAID (#487), in readline's terms: a match takes the
+	// place of the word from the last break character on, whatever was typed of it,
+	// and goes in as it is unless it names a file. `typed_on`: the word has grown
+	// since, and only the matches that begin with it are left.
+	void take(const completion_reply& told, std::size_t begin, std::string_view buffer,
+	          std::size_t cursor, bool typed_on) {
+		using kind = completion_reply::kind;
+		const shell_completer& o = _owner;
+		_buffer = buffer;
+		_cursor = cursor;
+		o._staged.clear();
+		o._staged_text.clear();
+		o._cdpath.clear();
+		o._cdpath_bounds.clear();
+		_from_function = _narrowed = true;
+		_quotes = told.filenames && !told.verbatim;
+		_quote = told.quote;
+		_found.source = completion_source::path;
+		_found.redirect_target = false;
+		_found.directory = {};
+		_found.from = begin + told.from;
+
+		// NAMES IN THE DIRECTORY THAT WAS TYPED are listed without it, and it stays
+		// in the line as it is spelled there: `~/`, `$HOME/`.
+		std::string_view raw = buffer.substr(_found.from, cursor - _found.from);
+		std::size_t cut = 0;
+		if (const std::size_t slash = raw.rfind('/');
+		    told.filenames && _quote == '\0' && slash != std::string_view::npos) {
+			_directory.clear();
+			unquote_into(raw.substr(0, slash + 1), _directory);
+			bool all = true;
+			for (std::size_t i = 0; i < told.matches.size() && all; ++i)
+				all = told[i].size() > _directory.size() && told[i].starts_with(_directory);
+			if (all) {
+				cut = _directory.size();
+				_found.directory = raw.substr(0, slash + 1);
+				_found.from += slash + 1;
+				raw.remove_prefix(slash + 1);
+			}
+		}
+		tl::small_string typed;
+		if (_quote != '\0')
+			typed.assign(raw), --_found.from;  // the quote is written with the match
+		else
+			unquote_into(raw, typed);
+		// One that does not begin with what was typed is offered all the same, and
+		// then none can be filtered by what is typed next.
+		bool begins = true;
+		for (std::size_t i = 0; i < told.matches.size() && begins; ++i)
+			begins = told[i].substr(cut).starts_with(typed);
+		_depends_on_word = !begins;
+		if (told.keep_order)
+			in_order();
+		for (std::size_t i = 0; i < told.matches.size(); ++i) {
+			leshper::pager_kind as = told.no_space ? leshper::pager_kind::plain
+			                         : told.filenames ? leshper::pager_kind::file
+			                                          : leshper::pager_kind::word;
+			std::string_view name = told[i].substr(cut);
+			if (typed_on && !name.starts_with(typed))
+				continue;
+			if (told.matches[i].is == kind::directory) {
+				as = leshper::pager_kind::directory;
+				if (name.size() > 1 && name.ends_with('/'))
+					name.remove_suffix(1);  // the kind writes it
+			}
+			stage(name, as, {}, leshper::pager_origin::none, !begins);
+		}
+	}
+
 	// THE ANSWER `ask` GOT LAST TIME (#457), for the same word a letter longer
 	// or shorter: the rows are still staged, and this puts back the rest.
 	void recall(std::string_view buffer, std::size_t cursor) {
@@ -807,6 +877,7 @@ public:
 		_changes_at = held.changes_at;
 		_files_if_nothing = held.files_if_nothing;
 		_first = held.first;
+		_from_function = held.from_function;
 		_subcommands = held.subcommands;
 		narrow(held.narrowed_by);
 		_into.source = held.tier;
@@ -821,6 +892,7 @@ public:
 		held.only_programs = _only_programs;
 		held.files_if_nothing = _files_if_nothing;
 		held.first = _first;
+		held.from_function = _from_function;
 		held.subcommands = _subcommands;
 		held.narrowed_by = _narrowed_by;
 		held.tier = _into.source;
@@ -874,7 +946,9 @@ public:
 			one.origin = row.origin;
 			one.first_span = row.order;
 			_ordered |= row.order != 0;
-			if (needs_quoting(label, pass.braceccl))
+			if (_from_function && (!_quotes || _quote != '\0'))
+				write_match(label, row.kind, one.text);
+			else if (needs_quoting(label, pass.braceccl))
 				quote_into(label, one.text, pass.braceccl);
 			else
 				one.text.assign(label);
@@ -991,6 +1065,25 @@ public:
 	}
 
 private:
+	// A match of a function's as it goes into the line: behind the quote that is
+	// open there, which is closed unless a directory's name goes on.
+	void write_match(std::string_view label, leshper::pager_kind kind, tl::small_string& into) const {
+		if (_quote == '\0') {
+			into.assign(label);
+			return;
+		}
+		into.push_back(_quote);
+		for (const char c : label) {
+			if (_quotes && _quote == '\'' && c == '\'')
+				into += "'\\'";
+			else if (_quotes && _quote == '"' && (c == '"' || c == '$' || c == '`' || c == '\\'))
+				into.push_back('\\');
+			into.push_back(c);
+		}
+		if (kind != leshper::pager_kind::directory)
+			into.push_back(_quote);
+	}
+
 	void stage(std::string_view label, leshper::pager_kind kind, std::string_view description,
 	           leshper::pager_origin origin, bool replacement) {
 		if (label.empty())
@@ -1032,6 +1125,9 @@ private:
 	bool _fell_back = false;
 	std::string_view _first;
 	bool _subcommands = false;
+	bool _from_function = false;
+	bool _quotes = false;  // its matches are names, and quoted
+	char _quote = '\0';    // the quote that is open in front of them
 	std::uint8_t _depth = 0;
 };
 
@@ -1199,6 +1295,8 @@ completion_refilter::verdict shell_completer::refilter(const completion_query& q
 		        && !_held.files_if_nothing))
 			return verdict::rows;
 	}
+	if (_held.from_function)
+		return verdict::later;
 	// FEWER LETTERS THAN IT WAS GATHERED FOR, or the fuzzy fallback: rows that
 	// were never gathered. The sources' own copies have them.
 	return listings_held(found) ? verdict::at_once : verdict::later;
@@ -1265,6 +1363,34 @@ void shell_completer::complete(const completion_query& query, completion_result&
 	into.replace_from = found.from;
 	into.replace_to = cursor;
 	_held.live = false;
+	const completion_reply* told = nullptr;
+	if (_functions != nullptr && at) {
+		switch (_functions->ask(query, *at)) {
+			case function_completions::says::nothing: break;
+			case function_completions::says::left_to_key: return;
+			case function_completions::says::run_first:
+				into.waiting = into.runs_function = true;
+				return;
+			case function_completions::says::answered: told = &_functions->answer(); break;
+		}
+	}
+	std::optional<completer_sink> sink;
+	bool answered = false;
+	// Nothing from it: whether the other sources may answer, and with what.
+	bool only_files = false;
+	if (told != nullptr) {
+		using otherwise = completion_reply::otherwise;
+		if (!told->matches.empty()) {
+			sink.emplace(*this, found, into);
+			sink->take(*told, _functions->begin(), query.buffer, cursor, cursor != _functions->cursor());
+			answered = true;
+		} else if (told->then == otherwise::nothing ||
+		           (told->then == otherwise::files && found.source != completion_source::path)) {
+			return;
+		} else {
+			only_files = true;
+		}
+	}
 	if (found.source == completion_source::none || (query.automatic && found.in_text))
 		return;
 	const token_under_cursor word = found;  // before a provider narrows it
@@ -1310,8 +1436,6 @@ void shell_completer::complete(const completion_query& query, completion_result&
 	// into the sink is filtered below by the same stages as everything else.
 	// A command name, a variable and a redirection's target never get here, and
 	// pay nothing: not the sink, not the word split.
-	std::optional<completer_sink> sink;
-	bool answered = false;
 	if (_usage != nullptr) {
 		std::string_view here;
 		if (_knowledge != nullptr)
@@ -1319,7 +1443,8 @@ void shell_completer::complete(const completion_query& query, completion_result&
 		_usage->begin(query.buffer.substr(0, word.from - word.directory.size()), query.open, here,
 		              _knowledge != nullptr ? _knowledge->aliases() : nullptr);
 	}
-	if (_providers != nullptr && found.source == completion_source::path && !found.redirect_target) {
+	if (!answered && !only_files && _providers != nullptr && found.source == completion_source::path
+	    && !found.redirect_target) {
 		sink.emplace(*this, found, into);
 		if (recalled)
 			sink->recall(query.buffer, cursor);
@@ -1334,14 +1459,14 @@ void shell_completer::complete(const completion_query& query, completion_result&
 			into.waiting = true;
 			return;
 		}
-		// `--color=al`: what is matched and replaced is `al` (#407).
-		if (answered && sink->narrowed()) {
-			into.replace_from = found.from;
-			typed.clear();
-			unquote_into(query.buffer.substr(found.from, cursor - found.from), typed);
-			pass.match.typed = typed;
-			pass.match.fold_case = folds_case(settings.match_case, typed);
-		}
+	}
+	// `--color=al`: what is matched and replaced is `al` (#407).
+	if (answered && sink->narrowed()) {
+		into.replace_from = found.from;
+		typed.clear();
+		unquote_into(query.buffer.substr(found.from, cursor - found.from), typed);
+		pass.match.typed = typed;
+		pass.match.fold_case = folds_case(settings.match_case, typed);
 	}
 
 	// PREFIX FIRST, AND THE FALLBACKS ONLY WHEN IT FOUND NOTHING (#371): fish's
@@ -1464,6 +1589,7 @@ void shell_completer::hold(const completion_query& query, const token_under_curs
 	held.only_programs = false;
 	held.files_if_nothing = false;
 	held.first = {};
+	held.from_function = false;
 	held.narrowed_by = 0;
 	held.tier = provider_source::none;
 	if (sink != nullptr)

@@ -1568,6 +1568,7 @@ private:
 	// screen, and nothing left to diff against. What a bound function (#186) and
 	// a pick (#251) do before and after they draw over where the prompt was.
 	void erase_frame();
+	void append_frame_erase(tl::small_string& out);
 	// A job's `[1]  + done  make` above the line being typed (#275).
 	void tell_of_jobs();
 	// THE TERMINAL INTEGRATION (#405). `begin_prompt_integration` stages what
@@ -1933,7 +1934,7 @@ private:
 	[[nodiscard]] bool may_run_in_place() const noexcept;
 	// The console's `call`, with the frame standing: a hook, or a key whose widget
 	// is one of zsh's own (#488).
-	enum class in_place : std::uint8_t { hook, finish, key };
+	enum class in_place : std::uint8_t { hook, finish, key, completion };
 	void run_in_place(in_place what);
 	// zsh gives such a function no terminal to read: descriptor 0 is /dev/null
 	// from the first one until the shell runs something else, and the editor
@@ -1941,6 +1942,14 @@ private:
 	// every hook: closing a terminal's descriptor costs 48k instructions on macOS.
 	void set_stdin_aside() noexcept;
 	void give_stdin_back() noexcept;
+	// A completion function writes to a file meanwhile (#487), and what it said is
+	// put above the line afterwards.
+	void set_output_aside() noexcept;
+	void take_output_back();
+	int _said = -1;  // the file, without a name
+	int _saved_stdout = -1, _saved_stderr = -1;
+	bool _output_was_stdout = false;
+	void run_completion_function(const leshper::completion_wait& wait);
 	void run_hooks_after(const leshper::event& incoming, std::string_view keymap_before,
 	                     std::size_t entry_before);
 	void run_redraw_hook();

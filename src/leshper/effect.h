@@ -400,10 +400,12 @@ struct completion_wait {
 	position cursor;
 	std::uint32_t action = 0;  // `intern_timer_action`'s
 	bool automatic = false;    // no key asked
+	bool runs_function = false;  // the source is a shell function, for the host to run now
 
 	friend bool operator==(const completion_wait& a, const completion_wait& b) noexcept {
 		return a.computed_against == b.computed_against && a.cursor == b.cursor
-		       && a.action == b.action && a.automatic == b.automatic;
+		       && a.action == b.action && a.automatic == b.automatic
+		       && a.runs_function == b.runs_function;
 	}
 };
 inline constexpr std::uint64_t k_completion_waited = ~std::uint64_t{0};

@@ -205,7 +205,7 @@ lesh preset; a unit test asserting POSIX's answer installs sh.
   refused. A function lists in lesh's own layout, as in every preset.
 - **bash's `complete`, `compgen`, `compopt`, `history`, `fc` and `bind`** (#469)
   are commands of the bash preset. `complete` keeps its specs in a table that
-  `compgen` and scripts read; Tab at lesh's prompt does not ask it. `history`
+  `compgen`, scripts and Tab read (#487, ADR-0026). `history`
   is a list of its own beside lesh's store, which `history -c` and `-d` never
   touch, and `$HISTFILE` is read and written only where a script or the user
   sets it. `bind` reads and writes lesh's keymaps: a readline function lesh has
