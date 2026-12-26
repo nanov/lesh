@@ -648,6 +648,17 @@ use. The docker program does not run. Only two requests exist:
 - What stands behind the container of `exec` or the image of `run` is not docker's, and
   is answered as before.
 
+## The names everyday commands take (#407)
+
+**Hosts** (`ssh`, `scp`, `sftp`, `rsync`, `mosh`, and the value of `-J`;
+`src/ui/ssh_hosts.cpp`). They come from `~/.ssh/config` or the file of `-F`, from what
+it includes, and from the names in `known_hosts` that are not hashed. The description is
+`User@HostName` where the configuration has them. At most 64 files and 1 MiB of
+configuration are read, and only again when a size or a time changed. A key is never
+opened: `Include ~/.ssh/*` finds them too, so a file that a pattern found is left out
+when it has a name keys have (`id_*`, `*.pem`) or a `NAME.pub` beside it. `Match` lines
+and names with `%` or `$` in them are not worked out.
+
 ## An answer that comes after the list (#407)
 
 When the 400 ms are over the list is made without the source. If the source answers

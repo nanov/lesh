@@ -840,6 +840,7 @@ add_library(lesh_ui STATIC
 	src/ui/spec_cache.cpp
 	src/ui/spec_cache.h
 	src/ui/spec_completion.cpp
+	src/ui/ssh_hosts.cpp
 	src/ui/git_changes.cpp
 	src/ui/git_completion.cpp
 	src/ui/git_refs.cpp
@@ -1148,6 +1149,7 @@ add_executable(lesh_tests
 	tests/unit/ui_suitable_files_tests.cpp
 	tests/unit/ui_man_options_tests.cpp
 	tests/unit/ui_docker_names_tests.cpp
+	tests/unit/ui_ssh_hosts_tests.cpp
 	tests/unit/ui_late_answer_tests.cpp
 	tests/unit/ui_usage_tests.cpp
 	tests/unit/leshper_hyperlink_tests.cpp

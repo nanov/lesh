@@ -11,13 +11,12 @@
 #include "ui/completion_provider.h"
 
 #include "ui/completion.h"
-#include "ui/foreign_files.h"
 #include "ui/git_refs.h"
 #include "ui/project_completion.h"
 #include "ui/spec_completion.h"
+#include "ui/ssh_hosts.h"
 #include "leshper/abi.h"
 #include "runtime/builtins.h"
-#include "leshtl/name_table.h"
 #include "leshtl/small_string.h"
 #include "leshtl/vector.h"
 
@@ -407,126 +406,9 @@ public:
 
 // --- ssh, scp, sftp, rsync: hosts --------------------------------------------------
 
-// The hosts `~/.ssh/config` names and `~/.ssh/known_hosts` remembers, read
-// again only when either file's size or modification time moved.
-class host_list {
-public:
-	const tl::vector<tl::small_string>& hosts(const provider_request& request) {
-		const shell_knowledge* const knowledge = request.knowledge;
-		std::string_view home;
-		if (knowledge == nullptr || !knowledge->variable("HOME", home) || home.empty())
-			return _hosts;
-		_config.assign(home);
-		_config.append("/.ssh/config");
-		_known.assign(home);
-		_known.append("/.ssh/known_hosts");
-		if (!request.may_read(_config) || !request.may_read(_known))
-			return _hosts;
-		file_stamp config = file_stamp::of(_config);
-		file_stamp known = file_stamp::of(_known);
-		if (_read && config == _config_stamp && known == _known_stamp)
-			return _hosts;
-		_read = true;
-		_hosts.clear();
-		_seen.clear();
-		if (read_regular(_config, _text, k_most, config))
-			read_config(_text);
-		if (read_regular(_known, _text, k_most, known))
-			read_known(_text);
-		_config_stamp = config;
-		_known_stamp = known;
-		return _hosts;
-	}
-
-private:
-	static constexpr std::size_t k_most = std::size_t{4} * 1024 * 1024;
-
-	void add(std::string_view host) {
-		if (!usable_name(host) || host.find_first_of("*?!") != std::string_view::npos
-		    || _seen.find(host) != nullptr)
-			return;
-		_seen[host] = true;
-		_hosts.emplace_back(host);
-	}
-
-	template <typename Each>
-	static void each_line(std::string_view text, Each&& each) {
-		for (std::size_t at = 0; at < text.size();) {
-			std::size_t end = text.find('\n', at);
-			if (end == std::string_view::npos)
-				end = text.size();
-			each(text.substr(at, end - at));
-			at = end + 1;
-		}
-	}
-
-	template <typename Each>
-	static void each_field(std::string_view line, std::string_view separators, Each&& each) {
-		for (std::size_t at = 0; at < line.size();) {
-			at = line.find_first_not_of(separators, at);
-			if (at == std::string_view::npos)
-				return;
-			std::size_t end = line.find_first_of(separators, at);
-			if (end == std::string_view::npos)
-				end = line.size();
-			each(line.substr(at, end - at));
-			at = end;
-		}
-	}
-
-	void read_config(std::string_view text) {
-		each_line(text, [&](std::string_view line) {
-			std::size_t at = line.find_first_not_of(" \t");
-			if (at == std::string_view::npos)
-				return;
-			line.remove_prefix(at);
-			if (line.size() < 5)
-				return;
-			const auto lower = [](char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c + 32) : c; };
-			if (lower(line[0]) != 'h' || lower(line[1]) != 'o' || lower(line[2]) != 's'
-			    || lower(line[3]) != 't' || (line[4] != ' ' && line[4] != '\t' && line[4] != '='))
-				return;
-			each_field(line.substr(5), " \t=", [&](std::string_view host) { add(host); });
-		});
-	}
-
-	void read_known(std::string_view text) {
-		each_line(text, [&](std::string_view line) {
-			if (line.empty() || line.front() == '#' || line.front() == '|')
-				return;
-			// `@cert-authority host,... key`: the hosts are the second field.
-			if (line.front() == '@') {
-				const std::size_t space = line.find(' ');
-				if (space == std::string_view::npos)
-					return;
-				line.remove_prefix(space + 1);
-			}
-			const std::size_t space = line.find_first_of(" \t");
-			const std::string_view hosts = line.substr(0, space);
-			each_field(hosts, ",", [&](std::string_view host) {
-				// `[host]:port`
-				if (!host.empty() && host.front() == '[') {
-					const std::size_t close = host.find(']');
-					host = close == std::string_view::npos ? std::string_view{} : host.substr(1, close - 1);
-				}
-				add(host);
-			});
-		});
-	}
-
-	tl::vector<tl::small_string> _hosts;
-	tl::small_string _config;
-	tl::small_string _known;
-	tl::small_string _text;
-	tl::name_table<bool> _seen;
-	file_stamp _config_stamp;
-	file_stamp _known_stamp;
-	bool _read = false;
-};
-
 // One list for the ssh family and for a spec's `host` source.
-host_list& shared_hosts() {
-	static host_list one;
+ssh_hosts& shared_hosts() {
+	static ssh_hosts one;
 	return one;
 }
 
@@ -536,9 +418,9 @@ void offer_hosts(const provider_request& request, provider_sink& sink, std::stri
 	const std::size_t sign = is_option(request.prefix) ? std::string_view::npos : request.prefix.find('@');
 	const std::string_view user = request.prefix.substr(0, sign == std::string_view::npos ? 0 : sign + 1);
 	static tl::small_string label;  // one thread; kept for its capacity
-	for (const tl::small_string& host : shared_hosts().hosts(request)) {
-		label.assign(user).append(host).append(after);
-		sink.add(label, kind, "host");
+	for (const ssh_hosts::host& one : shared_hosts().of(request)) {
+		label.assign(user).append(one.name).append(after);
+		sink.add(label, kind, one.about.empty() ? std::string_view{"host"} : std::string_view{one.about});
 	}
 }
 
@@ -550,7 +432,12 @@ public:
 		if (is_option(prefix))
 			return false;
 		const std::string_view before = request.previous();
-		// An option's value (`-i key`, `-p 22`, `-F config`) is not a host.
+		// `-J one,two` goes through hosts.
+		if (before == "-J") {
+			offer_hosts(request, sink, {}, pager_kind::word);
+			return true;
+		}
+		// Another option's value (`-i key`, `-p 22`, `-F config`) is not a host.
 		if (before.size() == 2 && before.front() == '-'
 		    && std::string_view{"bcDEeFIiJLlmOoPpQRSWw"}.find(before[1]) != std::string_view::npos)
 			return false;
