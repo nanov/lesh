@@ -894,6 +894,31 @@ expander::append_value_tilde(std::string_view value, expand_context ctx) noexcep
 	return value.substr(end);
 }
 
+// zsh's `~[name]`: the directory zsh_directory_name, or a function that
+// $zsh_directory_name_functions lists, leaves in `reply` when it is called with
+// `n` and the name (#347).
+[[gnu::cold, gnu::noinline]] expansion_status
+expander::append_named_by_function(std::string_view body, expand_context ctx) noexcept {
+	static constexpr std::string_view kAsk =
+		"() { local f; for f in zsh_directory_name $zsh_directory_name_functions; do "
+		"(( $+functions[$f] )) && $f n \"$1\" && return; done; return 1 } \"$REPLY\"";
+	tl::vector<tl::small_string> replies;
+	const glob_reply answer =
+		_runner->run_glob_code(kAsk, body.substr(2, body.size() - 3), "globqual", replies);
+	if (answer == glob_reply::leaving)
+		return expansion_status::expansion_error;
+	if (answer == glob_reply::keep && !replies.empty()) {
+		append_quoted(replies[0].view(), ctx);
+		return expansion_status::ok;
+	}
+	if (_options.on(zsh_opt::opt::nomatch)) {
+		fail("no directory expansion: %.*s", static_cast<int>(body.size()), body.data());
+		return expansion_status::expansion_error;
+	}
+	append(body);
+	return expansion_status::ok;
+}
+
 // zsh under nomatch: `~nosuch` is an error, as a pattern without a match is
 // (#471). Not where nothing may run, which is completion looking at a word.
 [[gnu::cold, gnu::noinline]] bool expander::refuses_tilde(std::string_view name) noexcept {
@@ -8517,6 +8542,9 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 				std::string_view home;
 				if (_params.home_directory_of(body.substr(1), home))
 					append_quoted(home, ctx);
+				else if (body.size() > 3 && body[1] == '[' && body.back() == ']' && _runner != nullptr &&
+				         modifiers_on()) [[unlikely]]
+					status = append_named_by_function(body, ctx);
 				else if (refuses_tilde(body.substr(1))) [[unlikely]]
 					status = expansion_status::expansion_error;
 				else
