@@ -1,0 +1,294 @@
+# tools/operations.py --growth writes this file: nanoseconds of one run at each size,
+# and the power of the size the last step grew by (1 is linear, 2 quadratic).
+# 2026-12-26, arm64
+# lesh: lesh (Release)
+# zsh -f: zsh 5.9 (arm64-apple-darwin26.0)
+# lesh --emulate bash: lesh (Release)
+# bash: GNU bash, version 5.3.20(1)-release (aarch64-apple-darwin27.0.0)
+# lesh --emulate sh: lesh (Release)
+# dash: 
+operation	pair	shell	10	100	1000	10000	power	result
+append to a string	zsh	lesh	694	5913	59381	669525	1.05	same
+append to a string	zsh	other	2091	22327	292288	8346333	1.46	same
+append to a string	bash	lesh	661	5907	58820	674169	1.06	same
+append to a string	bash	other	5381	46955	538508	8107250	1.18	same
+append to a string	sh	lesh	3109	30784	359644	11173000	1.49	same
+append to a string	sh	other	20019	196652	2768267	103389000	1.57	same
+prepend to a string	zsh	lesh	1175	11195	120261	2552375	1.33	same
+prepend to a string	zsh	other	2556	29964	657593	39372000	1.78	same
+prepend to a string	bash	lesh	1143	11272	120008	2541385	1.33	same
+prepend to a string	bash	other	6704	73067	1406000	70877000	1.70	same
+${#s}	zsh	lesh	79	77	123	412	0.53	same
+${#s}	zsh	other	234	315	1030	10324	1.00	same
+${#s}	bash	lesh	81	90	130	417	0.51	same
+${#s}	bash	other	1001	1080	1534	6123	0.60	same
+${#s}	sh	lesh	74	93	136	415	0.49	same
+${#s}	sh	other	547	614	1143	5960	0.72	same
+x=$s	zsh	lesh	66	73	110	408	0.57	same
+x=$s	zsh	other	203	360	1991	17801	0.95	same
+x=$s	bash	lesh	70	78	117	421	0.56	same
+x=$s	bash	other	976	1123	2391	13865	0.76	same
+x=$s	sh	lesh	71	75	117	441	0.58	same
+x=$s	sh	other	512	571	1138	6149	0.73	same
+${s#*/}, first	zsh	lesh	105	113	141	460	0.51	same
+${s#*/}, first	zsh	other	582	1199	6596	65609	1.00	same
+${s#*/}, first	bash	lesh	109	123	152	480	0.50	same
+${s#*/}, first	bash	other	1402	1872	6014	44719	0.87	same
+${s#*/}, first	sh	lesh	111	112	153	466	0.48	same, unsure
+${s#*/}, first	sh	other	646	748	1233	6686	0.73	same, unsure
+${s##*/}, last	zsh	lesh	120	110	115	113	-0.01	same
+${s##*/}, last	zsh	other	506	916	4839	45322	0.97	same
+${s##*/}, last	bash	lesh	106	120	102	110	0.03	same
+${s##*/}, last	bash	other	1478	2199	16908	80163	0.68	same
+${s##*/}, last	sh	lesh	100	109	107	119	0.05	same
+${s##*/}, last	sh	other	920	2350	42682	182202	0.63	same
+${s%/*}, last	zsh	lesh	124	118	145	451	0.49	same
+${s%/*}, last	zsh	other	606	4034	196022	18986000	1.99	same
+${s%/*}, last	bash	lesh	116	108	149	450	0.48	same
+${s%/*}, last	bash	other	1386	1858	5823	44483	0.88	same
+${s%/*}, last	sh	lesh	110	113	147	452	0.49	same, unsure
+${s%/*}, last	sh	other	586	616	1205	6211	0.71	same, unsure
+${s%%/*}, first	zsh	lesh	111	106	116	116	-0.00	same
+${s%%/*}, first	zsh	other	514	928	4668	45859	0.99	same
+${s%%/*}, first	bash	lesh	110	123	103	107	0.02	same
+${s%%/*}, first	bash	other	1373	1729	4743	33854	0.85	same
+${s%%/*}, first	sh	lesh	113	95	112	115	0.01	same
+${s%%/*}, first	sh	other	570	613	1154	5901	0.71	same
+${s#*nothing}	zsh	lesh	115	113	167	659	0.60	same
+${s#*nothing}	zsh	other	521	1260	7969	78603	0.99	same
+${s#*nothing}	bash	lesh	108	115	161	654	0.61	same
+${s#*nothing}	bash	other	1509	9977	730424	57324000	1.89	same
+${s#*nothing}	sh	lesh	114	110	154	645	0.62	same
+${s#*nothing}	sh	other	1006	29012	2812500	281861000	2.00	same
+${s%nothing*}	zsh	lesh	116	140	402	3008	0.87	same
+${s%nothing*}	zsh	other	633	2086	16079	162809	1.01	same
+${s%nothing*}	bash	lesh	114	130	411	3007	0.86	same
+${s%nothing*}	bash	other	1405	3908	154067	12723000	1.92	same
+${s%nothing*}	sh	lesh	114	140	415	3036	0.86	same
+${s%nothing*}	sh	other	625	1371	8106	72660	0.95	same
+${s//a/b}	zsh	lesh	109	288	2328	22195	0.98	same
+${s//a/b}	zsh	other	498	2030	39653	2699071	1.83	same
+${s//a/b}	bash	lesh	112	314	2362	22582	0.98	same
+${s//a/b}	bash	other	1423	3660	78193	5275000	1.83	same
+${s//[0-9]/}	zsh	lesh	222	962	8476	80307	0.98	same
+${s//[0-9]/}	zsh	other	685	2726	27971	834559	1.47	same
+${s//[0-9]/}	bash	lesh	230	973	8502	81053	0.98	same
+${s//[0-9]/}	bash	other	1493	5281	56689	1685000	1.47	same
+${s/nothing/b}	zsh	lesh	108	117	164	613	0.57	same
+${s/nothing/b}	zsh	other	484	1529	10957	109752	1.00	same
+${s/nothing/b}	bash	lesh	109	115	156	636	0.61	same
+${s/nothing/b}	bash	other	1349	1796	5166	36862	0.85	same
+${s: -3:2}	zsh	lesh	100	102	188	788	0.62	same
+${s: -3:2}	zsh	other	784	1249	5351	27650	0.71	same
+${s: -3:2}	bash	lesh	115	116	193	788	0.61	same
+${s: -3:2}	bash	other	1334	1570	3592	22642	0.80	same
+each character	zsh	lesh	3152	29444	364339	4977833	1.14	same
+each character	zsh	other	9369	101922	2144000	101517000	1.68	same
+each character	bash	lesh	2309	23743	283847	5008000	1.25	same
+each character	bash	other	14851	163607	3334200	210858000	1.80	same
+eat a string by ${s#?}	zsh	lesh	2119	20823	240169		1.06	same
+eat a string by ${s#?}	zsh	other	15421	179753	5107000		1.45	same
+eat a string by ${s#?}	bash	lesh	2081	21099	248932		1.07	same
+eat a string by ${s#?}	bash	other	18025	242678	7462250		1.49	same
+eat a string by ${s#?}	sh	lesh	2055	20680	252000		1.09	same
+eat a string by ${s#?}	sh	other	12854	141151	3047833		1.33	same
+[[ $s == *x* ]]	zsh	lesh	71	99	393	3047	0.89	same
+[[ $s == *x* ]]	zsh	other	348	969	6133	55814	0.96	same
+[[ $s == *x* ]]	bash	lesh	75	100	385	3128	0.91	same
+[[ $s == *x* ]]	bash	other	1096	1682	7227	65126	0.95	same
+[[ $s =~ re ]]	zsh	lesh	303	1410	11854	115008	0.99	same
+[[ $s =~ re ]]	zsh	other	2495	3822	16372	141252	0.94	same
+[[ $s =~ re ]]	bash	lesh	323	1353	11641	116087	1.00	same
+[[ $s =~ re ]]	bash	other	2717	4003	16315	127983	0.89	same
+case $s in *x*)	zsh	lesh	118	158	489	3429	0.85	same
+case $s in *x*)	zsh	other	509	1462	8491	84039	1.00	same
+case $s in *x*)	bash	lesh	119	155	472	3450	0.86	same
+case $s in *x*)	bash	other	1232	1465	3659	24695	0.83	same
+case $s in *x*)	sh	lesh	119	153	483	3488	0.86	same
+case $s in *x*)	sh	other	650	1237	6508	59823	0.96	same
+upper case	zsh	lesh	124	192	917	8291	0.96	same
+upper case	zsh	other	256	865	6975	64976	0.97	same
+upper case	bash	lesh	105	381	3130	29535	0.97	same
+upper case	bash	other	1206	2217	11313	100275	0.95	same
+split into words	zsh	lesh	532	3427	34838	468780	1.13	same
+split into words	zsh	other	3029	24962	246881	2478400	1.00	same
+split into words	bash	lesh	542	3602	36343	476983	1.12	same
+split into words	bash	other	2277	12794	156910	1707308	1.04	same
+split into words	sh	lesh	544	3682	35837	488847	1.13	same
+split into words	sh	other	1219	7076	65612	705237	1.03	same
+for over split words	zsh	lesh	830	7812	74622	883051	1.07	same
+for over split words	zsh	other	8216	81431	785576	7708667	0.99	same
+for over split words	bash	lesh	837	7817	77464	889458	1.06	same
+for over split words	bash	other	6149	54948	542068	5641167	1.02	same
+for over split words	sh	lesh	833	7718	79512	913186	1.06	same
+for over split words	sh	other	4990	47928	503576	4954333	0.99	same
+shift through all	zsh	lesh	2405	21005	207458	2335786	1.05	same
+shift through all	zsh	other	19650	183494	2090200	52046000	1.40	same
+shift through all	bash	lesh	2570	21986	223305	2522105	1.05	same
+shift through all	bash	other	16388	139270	1452600	15204000	1.02	same
+shift through all	sh	lesh	2551	21606	224831	2427800	1.03	same
+shift through all	sh	other	14478	136337	1507000	29087000	1.29	same
+f "$@"	zsh	lesh	369	1982	23115	285085	1.09	same
+f "$@"	zsh	other	4271	11406	82560	822678	1.00	same
+f "$@"	bash	lesh	374	2024	23530	287034	1.09	same
+f "$@"	bash	other	3184	17429	227797	2329615	1.01	same
+f "$@"	sh	lesh	373	2060	23886	285186	1.08	same
+f "$@"	sh	other	1585	6743	57937	573068	1.00	same
+append to an array	zsh	lesh	732	6233	61285	697508	1.06	same
+append to an array	zsh	other	7290	65728	881271	31792000	1.56	same
+append to an array	bash	lesh	687	6128	59909	694102	1.06	same
+append to an array	bash	other	8805	79587	832525	8159333	0.99	same
+a[i]=x, all	zsh	lesh	1209	10937	109866	1195966	1.04	same
+a[i]=x, all	zsh	other	5922	53331	656525	18522000	1.45	same
+a[i]=x, all	bash	lesh	1295	11540	112328	1258881	1.05	same
+a[i]=x, all	bash	other	7274	64742	707051	7241000	1.01	same
+read every element	zsh	lesh	2490	26900	273746	2819917	1.01	same
+read every element	zsh	other	4407	48736	782864	30139000	1.59	same
+read every element	bash	lesh	1801	19151	196472	2024071	1.01	same
+read every element	bash	other	12365	121546	1220305	11836000	0.99	same
+for over an array	zsh	lesh	708	6228	61192	712339	1.07	same
+for over an array	zsh	other	7112	61381	615407	6212600	1.00	same
+for over an array	bash	lesh	705	6297	63268	709288	1.05	same
+for over an array	bash	other	7747	69866	754847	7429333	0.99	same
+copy an array	zsh	lesh	278	1787	21342	251695	1.07	same
+copy an array	zsh	other	1517	8333	84285	835119	1.00	same
+copy an array	bash	lesh	283	1785	20625	257169	1.10	same
+copy an array	bash	other	4205	28361	357034	3695455	1.01	same
+${#a[@]}	zsh	lesh	97	93	100	94	-0.03	same
+${#a[@]}	zsh	other	331	364	621	3058	0.69	same
+${#a[@]}	bash	lesh	104	95	100	103	0.01	same
+${#a[@]}	bash	other	1013	1045	1009	1014	0.00	same
+pop from the front	zsh	lesh	2270	21472	275492		1.11	same
+pop from the front	zsh	other	12417	177955	8636667		1.69	same
+pop from the front	bash	lesh	3410	108503	8757333		1.91	same
+pop from the front	bash	other	38174	1879136	228945000		2.09	same
+join an array	zsh	lesh	147	484	8939	134445	1.18	same
+join an array	zsh	other	431	2339	20864	214932	1.01	same
+join an array	bash	lesh	374	999	6911	65130	0.97	same
+join an array	bash	other	3178	9402	88775	902915	1.01	same
+${a[@]#w}	zsh	lesh	451	2905	33895	432288	1.11	same
+${a[@]#w}	zsh	other	1989	12108	124445	1232305	1.00	same
+${a[@]#w}	bash	lesh	470	2852	33578	454017	1.13	same
+${a[@]#w}	bash	other	5952	44783	533881	5472600	1.01	same
+sort an array	zsh	lesh	3723	81101	1315322	19140000	1.16	same
+sort an array	zsh	other	4644	78163	1249746	17196000	1.14	same
+unique an array	zsh	lesh	307	2137	29633	382814	1.11	same
+unique an array	zsh	other	1613	10387	119529	1092870	0.96	same
+fill a hash	zsh	lesh	1821	17183	171753	1824905	1.03	same
+fill a hash	zsh	other	7899	71627	760169	7663333	1.00	same
+fill a hash	bash	lesh	1715	16025	166202	1766391	1.03	same
+fill a hash	bash	other	8328	66347	721966	7405750	1.01	same
+read a full hash	zsh	lesh	1771	17155	168753	1909864	1.05	same
+read a full hash	zsh	other	5777	57442	593102	5906200	1.00	same
+read a full hash	bash	lesh	1713	16775	174360	1884556	1.03	same
+read a full hash	bash	other	9235	85087	946051	9518667	1.00	same
+keys of a hash	zsh	lesh	698	6001	64540	786814	1.09	same
+keys of a hash	zsh	other	6603	61565	624627	6032400	0.98	same
+keys of a hash	bash	lesh	644	5671	54004	641119	1.07	same
+keys of a hash	bash	other	8026	64574	700576	6949500	1.00	same
+while read	zsh	lesh	35188	129966	1114288	10805000	0.99	same
+while read	zsh	other	68138	441322	4484875	47572000	1.03	same
+while read	bash	lesh	35039	129387	1098424	10476333	0.98	same
+while read	bash	other	55711	288305	2641455	27131000	1.01	same
+while read	sh	lesh	35461	130101	1108797	10689000	0.98	same
+while read	sh	other	63574	367814	3953444	43020000	1.04	same
+x=$(<file)	zsh	lesh	14624	14347	15112	20838	0.14	same
+x=$(<file)	zsh	other	17015	16876	23234	88363	0.58	same
+x=$(<file)	bash	lesh	14208	14509	15089	21010	0.14	same
+x=$(<file)	bash	other	17691	17889	20515	44171	0.33	same
+$(cat file)	zsh	lesh	927600	948276	922222	959750	0.02	same
+$(cat file)	zsh	other	1399500	1408188	1377571	1464000	0.03	same
+$(cat file)	bash	lesh	943679	953529	946458	986880	0.02	same
+$(cat file)	bash	other	1483364	1432765	1430353	1531950	0.03	same
+$(cat file)	sh	lesh	970898	949390	1024105	975797	-0.02	same
+$(cat file)	sh	other	1350520	1334867	1384900	1389385	0.00	same
+lines to an array	zsh	lesh	15174	18404	53509	432525	0.91	same
+lines to an array	zsh	other	19765	35200	216475	2153056	1.00	same
+lines to an array	bash	lesh	24530	26582	53502	282017	0.72	same
+lines to an array	bash	other	26759	32722	97913	815305	0.92	same
+here-string	zsh	lesh	10146	26530	197955	1980167	1.00	same
+here-string	zsh	other	203539	221763	478288	3299231	0.84	same
+here-string	bash	lesh	9737	28148	206640	2024818	0.99	same
+here-string	bash	other	12465	32398	229390	2192789	0.98	same
+echo $s	zsh	lesh	2559	2574	2994	9729	0.51	same
+echo $s	zsh	other	3399	3888	7926	50651	0.81	same
+echo $s	bash	lesh	2541	2594	2746	7091	0.41	same
+echo $s	bash	other	4032	4907	10834	82569	0.88	same
+echo $s	sh	lesh	2587	2629	3086	9720	0.50	same
+echo $s	sh	other	3080	3473	7101	42292	0.77	same
+printf '%s\n' of many	zsh	lesh	3440	9748	78431	904814	1.06	same
+printf '%s\n' of many	zsh	other	6352	33199	322559	3190727	1.00	same
+printf '%s\n' of many	bash	lesh	3432	9975	81855	908763	1.05	same
+printf '%s\n' of many	bash	other	26907	262017	2615167	25175000	0.98	same
+printf '%s\n' of many	sh	lesh	3454	10028	80447	870407	1.03	same
+printf '%s\n' of many	sh	other	4169	13093	121000	1240763	1.01	same
+glob	zsh	lesh	21205	46210	347136	3844889	1.04	same
+glob	zsh	other	31535	194899	2401786	29888000	1.09	same
+glob	bash	lesh	20530	47386	343661	3865857	1.05	same
+glob	bash	other	30103	190449	2451650	33566000	1.14	same
+glob	sh	lesh	21809	47124	340322	3716625	1.04	same
+glob	sh	other	24098	53977	371831	4498000	1.08	same
+glob, none matches	zsh	lesh	21773	47826	346661	3832917	1.04	same
+glob, none matches	zsh	other	32475	184640	2415412	31599000	1.12	same
+glob, none matches	bash	lesh	21045	47883	325678	3883100	1.08	same
+glob, none matches	bash	other	31512	193051	2387400	32238000	1.13	same
+glob, none matches	sh	lesh	21098	47839	337729	3967889	1.07	same
+glob, none matches	sh	other	24797	57014	403475	5018833	1.09	same
+source assignments	zsh	lesh	17795	37666	244949	2439000	1.00	same
+source assignments	zsh	other	32523	95832	786458	7671000	0.99	same
+source assignments	bash	lesh	17896	38198	241915	2452235	1.01	same
+source assignments	bash	other	28347	110309	902441	9528333	1.02	same
+source assignments	sh	lesh	18043	37752	237237	2388538	1.00	same
+source assignments	sh	other	27766	88503	743864	14453000	1.29	same
+source functions	zsh	lesh	30843	38954	262983	2641917	1.00	same
+source functions	zsh	other	64931	84291	718983	7138000	1.00	same
+source functions	bash	lesh	31260	38792	271169	2593100	0.98	same
+source functions	bash	other	55018	74592	682424	6817400	1.00	same
+source functions	sh	lesh	30646	37265	258712	2414286	0.97	same
+source functions	sh	other	38790	46271	293203	2846625	0.99	same
+call one of N functions	zsh	lesh	151	153	153	153	-0.00	same
+call one of N functions	zsh	other	3325	3420	3236	3508	0.04	same
+call one of N functions	bash	lesh	141	145	139	142	0.01	same
+call one of N functions	bash	other	1815	1793	1771	1857	0.02	same
+call one of N functions	sh	lesh	97	99	97	100	0.01	same
+call one of N functions	sh	other	896	900	879	925	0.02	same
+read a variable among N	zsh	lesh	79	81	76	70	-0.03	same
+read a variable among N	zsh	other	182	197	202	221	0.04	same
+read a variable among N	bash	lesh	74	68	78	74	-0.03	same
+read a variable among N	bash	other	985	963	988	961	-0.01	same
+read a variable among N	sh	lesh	73	76	75	72	-0.02	same
+read a variable among N	sh	other	521	516	570	1536	0.43	same
+$(echo) among N variables	zsh	lesh	254	260	269	266	-0.00	same
+$(echo) among N variables	zsh	other	491085	494458	492915	530898	0.03	same
+$(echo) among N variables	bash	lesh	242	252	251	256	0.01	same
+$(echo) among N variables	bash	other	549153	552763	548593	577136	0.02	same
+$(echo) among N variables	sh	lesh	254	246	253	251	-0.00	same
+$(echo) among N variables	sh	other	426085	427542	440780	457898	0.02	same
+( ) among N variables	zsh	lesh	142	148	141	150	0.03	same
+( ) among N variables	zsh	other	488407	507102	506424	526000	0.02	same
+( ) among N variables	bash	lesh	144	161	146	152	0.02	same
+( ) among N variables	bash	other	516186	506695	528305	552525	0.02	same
+( ) among N variables	sh	lesh	139	148	140	143	0.01	same
+( ) among N variables	sh	other	411576	414593	425220	443068	0.02	same
+an external among N variables	zsh	lesh	817692	809464	816960	817780	0.00	same
+an external among N variables	zsh	other	1311708	1283778	1279067	1300875	0.01	same
+an external among N variables	bash	lesh	817169	808237	816600	859190	0.02	same
+an external among N variables	bash	other	1224000	1269214	1338800	1281100	-0.02	same
+an external among N variables	sh	lesh	804441	790373	806508	820154	0.01	same
+an external among N variables	sh	other	1182654	1173850	1194125	1355667	0.06	same
+a function of N lines	zsh	lesh	741	7064	71751	759305	1.02	same
+a function of N lines	zsh	other	4416	17162	160685	1361915	0.93	same
+a function of N lines	bash	lesh	749	7106	73636	758237	1.01	same
+a function of N lines	bash	other	8595	76498	781136	7938333	1.01	same
+a function of N lines	sh	lesh	774	7315	73584	775000	1.02	same
+a function of N lines	sh	other	5426	52098	588746	13873000	1.37	same
+nested calls	zsh	lesh	3109	49640			1.20	same
+nested calls	zsh	other	42138	392864			0.97	same
+nested calls	bash	lesh	3310	50561			1.18	same
+nested calls	bash	other	29831	436254			1.17	same
+nested calls	sh	lesh	3225	50883			1.20	same
+nested calls	sh	other	14843	139773			0.97	same
+{1..N}	zsh	lesh	652	5675	55483	658797	1.07	same
+{1..N}	zsh	other	6856	60833	626847	6317600	1.00	same
+{1..N}	bash	lesh	606	5841	57439	663864	1.06	same
+{1..N}	bash	other	6129	55691	607153	6288667	1.02	same
