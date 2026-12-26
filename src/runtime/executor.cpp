@@ -644,6 +644,12 @@ bool report_bad_interpreter(const shell_state& state, const char* name, int fail
 
 int report_exec_failure(const char* name, int failure) {
 	const shell_state* state = g_diagnostic_state;
+	// A name too long for the system is no command there is; bash says so only
+	// of one it had to search for.
+	const bool absent =
+	    failure == ENOENT || (failure == ENAMETOOLONG && state != nullptr &&
+	                          (state->current_emulation().shell != emulation::bash ||
+	                           std::strchr(name, '/') == nullptr));
 	if (state != nullptr && state->opts().on(zsh_opt::opt::zshdiagnostics)) {
 		if (report_bad_interpreter(*state, name, failure))
 			return failure == ENOENT ? 127 : 126;
@@ -654,7 +660,7 @@ int report_exec_failure(const char* name, int failure) {
 			std::fputc('\n', stderr);
 		} else
 			report_zsh_errno({}, failure, name);
-		return failure == ENOENT ? 127 : 126;
+		return absent ? 127 : 126;
 	}
 	// bash looks for a command with an empty name and finds none.
 	if (name[0] == '\0' && state != nullptr &&
@@ -664,7 +670,7 @@ int report_exec_failure(const char* name, int failure) {
 	    report_bad_interpreter(*state, name, failure))
 		return 126;
 	report("%s: %s", name, failure == ENOENT ? "not found" : std::strerror(failure));
-	return failure == ENOENT ? 127 : 126;
+	return failure == ENOENT || absent ? 127 : 126;
 }
 
 [[noreturn]] void exec_or_die(char** argv, char** env, std::string_view path_value,
@@ -1460,12 +1466,13 @@ bool tree_walking_executor::open_onto(token_kind op, int fd, std::string_view ta
 				return false;
 			}
 			const int source = static_cast<int>(parsed.value);
-			// POSIX 2.7.5/2.7.6: `>&n` is an error unless n is open for OUTPUT and
-			// `<&n` unless n is open for INPUT, so the access mode is checked before
-			// anything is displaced. dup2 alone cannot tell - it happily aims a
-			// read-only fd at stdout, which is why `3</dev/null >&3` succeeded here
-			// and in dash, and why both fail redir-p.tst's 'output duplication,
-			// failure (unreadable file descriptor)'.
+			// `3>&3` copies nothing, so sh and bash do not mind 3 being closed.
+			if (source == fd && !_state.like_zsh())
+				return true;
+			// `>&n` on an n not open for output is refused before anything is
+			// displaced: redir-p.tst's 'output duplication, failure (unreadable
+			// file descriptor)'. `<&n` is the same copy and no shell looks at the
+			// mode there, so `1<&2` works and a reader finds out by itself (#471).
 			// `>&10` with 10 closed: a copy the shell keeps under that number is
 			// no descriptor the script opened.
 			const bool own = source >= 10 && source < 74 &&
@@ -1478,11 +1485,8 @@ bool tree_walking_executor::open_onto(token_kind op, int fd, std::string_view ta
 			}
 			const int access = flags & O_ACCMODE;
 			const bool writable = access == O_WRONLY || access == O_RDWR;
-			const bool readable = access == O_RDONLY || access == O_RDWR;
-			if (op == token_kind::great_and ? !writable : !readable) {
-				report("%d: %s", source,
-				       op == token_kind::great_and
-				           ? "not open for output" : "not open for input");
+			if (op == token_kind::great_and && !writable) {
+				report("%d: not open for output", source);
 				return false;
 			}
 			if (dup2(source, fd) == -1) {
@@ -2271,6 +2275,23 @@ bool tree_walking_executor::has_redirections(const tree& t, node_index command) 
 		if (kind == node_kind::redirect || kind == node_kind::here_doc)
 			return true;
 	}
+	return false;
+}
+
+static bool is_plain_name(std::string_view name) noexcept {
+	const auto letter = [](char c) {
+		return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+	};
+	return !name.empty() && letter(name[0]) &&
+	       std::all_of(name.begin(), name.end(),
+	                   [&](char c) { return letter(c) || (c >= '0' && c <= '9'); });
+}
+
+static bool has_assignment_child(const tree& t, node_index command) noexcept {
+	const node& self = t[command];
+	for (uint32_t i = 0; i < self.children_count; ++i)
+		if (t[t.child_of(self, i)].kind == node_kind::assignment)
+			return true;
 	return false;
 }
 
@@ -3636,7 +3657,11 @@ int tree_walking_executor::run_input(std::string_view source, bool echo_when_ver
 		}
 		// zsh's error abort abandons the LINE of an interactive shell, which
 		// reads on; a script exits 1 below (abort_to_eval).
-		if (_aborting && (_state.interactive() || abandons_line()) && contain_abort())
+		// The string of `zsh -i -c` is one input, and ends whole (#471).
+		if (_aborting &&
+		    ((_state.interactive() && !(_state.is_command_string() && _state.like_zsh())) ||
+		     abandons_line()) &&
+		    contain_abort())
 			status = _state.last_status();
 		// `_input_ended` is a `return` outside any function or dot script, which
 		// dash and zsh both answer by ending the input. Not folded into
@@ -5134,6 +5159,12 @@ int tree_walking_executor::run_for(const tree& t, node_index n) {
 	const std::string_view var =
 		joined_text(t.text_of_token(t.token_at(name_token)), blocks);
 
+	// bash finds out only here; the other presets' grammar refuses such a name.
+	if (_state.current_emulation().shell == emulation::bash && !is_plain_name(var)) [[unlikely]] {
+		report("`%.*s': not a valid identifier", static_cast<int>(var.size()), var.data());
+		return 1;
+	}
+
 	// Every child but the last is a word to iterate; the last is the body.
 	const uint32_t word_count = self.children_count - 1;
 	// bash's `for` over a nameref gives it a new target each time (#469).
@@ -5925,9 +5956,43 @@ private:
 
 } // namespace
 
+// THE LAST CLOSE OF A FIFO DOES NOT ALWAYS WAKE ITS READER ON macOS (#491): a
+// `read` asleep when the writer closes can sleep on for good, though the next
+// `read` says end of file at once. dash, zsh and bash never see it, because
+// they catch SIGCHLD without SA_RESTART: the writer's exit ends the read, which
+// is then made again. This has the same done while a FIFO is read. A child that
+// ends between two reads has closed before the second begins, so none is missed.
+class ended_by_a_child : unwind_canary::guard {
+public:
+	explicit ended_by_a_child(bool fifo) noexcept {
+		if (!fifo || ::sigaction(SIGCHLD, nullptr, &_was) != 0)
+			return;
+		struct sigaction now = _was;
+		if ((_was.sa_flags & SA_SIGINFO) == 0) {
+			if (_was.sa_handler == SIG_IGN)
+				return;
+			if (_was.sa_handler == SIG_DFL)
+				now.sa_handler = [](int) {};
+		}
+		now.sa_flags &= ~SA_RESTART;
+		_changed = ::sigaction(SIGCHLD, &now, nullptr) == 0;
+	}
+	ended_by_a_child(const ended_by_a_child&) = delete;
+	ended_by_a_child& operator=(const ended_by_a_child&) = delete;
+	~ended_by_a_child() {
+		if (_changed)
+			(void)::sigaction(SIGCHLD, &_was, nullptr);
+	}
+
+private:
+	struct sigaction _was {};
+	bool _changed = false;
+};
+
 // What `fd` holds, and closes it: straight into the string, in one read for a
 // regular file and one more that finds its end.
 static void read_whole(int fd, const struct stat* st, tl::string& out) {
+	const ended_by_a_child wakes{st != nullptr && S_ISFIFO(st->st_mode)};
 	size_t have = 0;
 	out.resize(st != nullptr && S_ISREG(st->st_mode) ? static_cast<size_t>(st->st_size) + 1 : 4096);
 	for (;;) {
@@ -6593,6 +6658,8 @@ bool tree_walking_executor::search_path_for_dot(std::string_view name,
 	}
 	tl::string source;
 	read_whole(fd, known ? &st : nullptr, source);
+	if (!_state.like_zsh())
+		drop_nul_bytes(source);
 	// A diagnostic inside the script names the SCRIPT, not `$0`, because the line
 	// it carries is counted in the script (#61). bash and zsh both do this; dash
 	// names $0 and then appends the path, which says the same thing at more length.
@@ -6758,8 +6825,14 @@ int tree_walking_executor::run_function_definition(const tree& t, node_index n) 
 			continue;
 		}
 		// zsh expands the name: `function f$$ () { }` defines f and the pid.
-		if (name.view().find_first_of("$`") != std::string_view::npos &&
-		    _state.current_emulation().shell != emulation::sh) [[unlikely]] {
+		if (name.view().find_first_of("$`'\"\\") != std::string_view::npos) [[unlikely]] {
+			if (!_state.like_zsh()) {
+				const bool sh = _state.current_emulation().shell == emulation::sh;
+				report(sh ? "%s: bad function name" : "`%s': not a valid identifier", name.c_str());
+				if (sh && (!_state.interactive() || _state.is_command_string()))
+					_exit_requested = true;  // a syntax error in dash
+				return sh ? 2 : 1;
+			}
 			expander ex = make_expander();
 			const std::string_view expanded = ex.expand_value(name.view(), value_context::assignment);
 			if (expansion_failed(ex))
@@ -9914,7 +9987,7 @@ bool tree_walking_executor::expand_prefix(const tl::arena_array<std::string_view
 		_arithmetic_abort = false;
 		return abort_to_eval();
 	}
-	if (!_state.interactive())
+	if (!_state.interactive() || _state.is_command_string())
 		_exit_requested = true;
 	return kExpansionError;
 }
@@ -10552,6 +10625,7 @@ tree_walking_executor::take_command_prefix(tl::arena_array<char*>& argv) {
 			argv[i] = argv[i + here.operand];
 		argv.truncate(argv.size() - here.operand);
 		opts.present = true;
+		opts.external = _state.like_zsh() && !_state.opts().on(zsh_opt::opt::posixbuiltins);
 		if (argv.empty() || argv[0] == nullptr)
 			return opts;
 		// bash's `command builtin NAME`.
@@ -11135,7 +11209,7 @@ int tree_walking_executor::wait_for_operand(const char* operand, int& signo) {
 			report("wait: `%s': not a pid or valid job spec", operand);
 			return 1;
 		}
-		return report_bad_number("wait", operand, parsed.status);
+		return report_bad_number(_state, "wait", operand, parsed.status);
 	}
 	const pid_t target = static_cast<pid_t>(parsed.value);
 	if (table != nullptr) {
@@ -11550,9 +11624,16 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 		// through: dash leaves x UNSET after `x=1 </missing` and sets it after
 		// `x=1 </dev/null`. Forking is skipped when there is nothing to redirect,
 		// because a bare `x=1` is the most common command in any script.
-		if (redirected_only && _state.like_zsh() && t[t.child_of(t[n], 0)].kind != node_kind::redirect)
+		//
+		// The values expand with the redirections in place in dash, so a here-doc
+		// is `x=$(cat)`'s input, and in zsh when an assignment comes first. bash
+		// assigns first, and keeps that when a redirection fails (#471).
+		const bool bash = redirected_only && _state.current_emulation().shell == emulation::bash;
+		if (redirected_only && !bash &&
+		    (_state.like_zsh() ? t[t.child_of(t[n], 0)].kind != node_kind::redirect
+		                       : has_assignment_child(t, n)))
 			return assign_redirected(t, n, blocks, substitutions_before);
-		if (redirected_only) {
+		if (redirected_only && !bash) {
 			const int status = run_redirections_only(t, n);
 			if (status != 0)
 				return status;
@@ -11570,6 +11651,11 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 		tl::arena_array<std::string_view> traced{_pool, 4};
 		if (const int refused = apply_assignments_in_order(t, n, blocks, traced); refused != 0)
 			return refused;
+		if (bash) [[unlikely]] {
+			const int status = run_redirections_only(t, n);
+			if (status != 0)
+				return status;
+		}
 		if (_state.opts().trace)
 			trace_command(traced, nullptr);
 		if (_keeps_last_argument) [[unlikely]]
@@ -11673,7 +11759,9 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 	// whether it is special, whether it is a builtin at all, which executor
 	// builtin it is, whether it writes and which handler runs it.
 	builtin_lookup builtin = find_builtin(_state, argv[0]);
-	if (builtin.extension) [[unlikely]]
+	if (cmd.external) [[unlikely]]
+		builtin = {};
+	else if (builtin.extension) [[unlikely]]
 		settle_extension(builtin, argv.data(), {assignments.data(), assignments.size()}, cmd);
 
 	// `set -x` traces the command once, HERE - before the search order decides
@@ -12170,7 +12258,9 @@ int tree_walking_executor::run_pipeline_stage(const tree& t, node_index stage, b
 	// written `command f` where f is only a function is an external command that
 	// will not be found - which is what dash reports for it.
 	builtin_lookup builtin = find_builtin(_state, argv[0]);
-	if (builtin.extension) [[unlikely]]
+	if (cmd.external) [[unlikely]]
+		builtin = {};
+	else if (builtin.extension) [[unlikely]]
 		settle_extension(builtin, argv.data(), {assignments.data(), assignments.size()}, cmd);
 	// Looked up ONCE and carried to the call, as run_simple_command does.
 	const shell_state::function_definition* const function =
@@ -13406,6 +13496,8 @@ int tree_walking_executor::read_capture_file(const tree& inner, node_index redir
 		}
 		fd = moved;
 	}
+	struct stat st {};
+	const ended_by_a_child wakes{has_jobs() && ::fstat(fd, &st) == 0 && S_ISFIFO(st.st_mode)};
 	int status = 0;
 	char buffer[16384];
 	// A Ctrl-C at a prompt stops the read where a fork's child would have died

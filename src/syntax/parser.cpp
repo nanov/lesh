@@ -979,7 +979,8 @@ private:
 		// name - `for 1 in a` - is a different refusal dash spells `Bad for loop
 		// variable`, and is not this one.
 		uint32_t name_token = _index;
-		if (peek().kind == token_kind::word && _zsh_grammar && !loop_name(text_of_token(_index)))
+		if (peek().kind == token_kind::word && !_bash_grammar && _aliases != nullptr &&
+		    !loop_name(text_of_token(_index)))
 			[[unlikely]]
 			_scratch.push(error_node(name_token = advance(), parse_error::unexpected_operator));
 		else if (peek().kind == token_kind::word)
@@ -2161,8 +2162,14 @@ private:
 
 		const uint32_t mark = mark_scratch();
 		// The body is a compound command - in practice a brace group, but POSIX
-		// permits any of them.
+		// permits any of them. dash and zsh take any command, bash does not.
+		const uint32_t body = _index;
 		_scratch.push(parse_command_or_compound());
+		if (_bash_grammar) [[unlikely]] {
+			const node_kind kind = _tree[_scratch[_scratch.size() - 1]].kind;
+			if (kind == node_kind::simple_command || kind == node_kind::function_definition)
+				_scratch.push(error_node(body, parse_error::unexpected_operator));
+		}
 
 		node n;
 		n.kind = node_kind::function_definition;

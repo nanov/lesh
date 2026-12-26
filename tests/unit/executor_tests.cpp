@@ -1004,11 +1004,12 @@ TEST_F(ExecutorTest, ATextLargerThanAPipeGoesThroughAFile) {
 
 TEST_F(ExecutorTest, DuplicatingADescriptorChecksItsAccessMode) {
 	state.install_emulation({emulation::sh, true});  // POSIX's answer
-	// POSIX 2.7.5/2.7.6: `>&n` requires n open for output and `<&n` for input.
-	// dup2 cannot tell, so `3</dev/null >&3` aimed a read-only fd at stdout and
-	// succeeded - in lesh and in dash, which fails redir-p.tst for it.
+	// POSIX 2.7.6: `>&n` requires n open for output. dup2 cannot tell, so
+	// `3</dev/null >&3` aimed a read-only fd at stdout and succeeded - in lesh
+	// and in dash, which fails redir-p.tst for it. `<&n` is not checked: dash,
+	// bash and zsh all leave it to the command that reads (#471).
 	EXPECT_EQ(run("{ :; } 3</dev/null >&3"), 2);
-	EXPECT_EQ(run("{ :; } 3>/dev/null <&3"), 2);
+	EXPECT_EQ(run("{ :; } 3>/dev/null <&3"), 0);
 	EXPECT_EQ(run("{ :; } 3</dev/null <&3"), 0);
 	EXPECT_EQ(run("{ :; } 3>/dev/null >&3"), 0);
 }
@@ -1178,6 +1179,10 @@ TEST_F(ExecutorTest, APrefixOnEvalAndDotIsVisibleAndPersists) {
 }
 
 TEST_F(ExecutorTest, CommandDemotesASpecialBuiltinSoItsPrefixIsRestored) {
+	// zsh's `command` runs only externals unless posixbuiltins is on (#471).
+	EXPECT_EQ(run("command eval : 2>/dev/null"), 127);
+	EXPECT_EQ(run("command eval : 2>/dev/null | cat; (exit ${pipestatus[1]})"), 127);
+	state.install_emulation({emulation::sh, true});
 	// `command` makes a special builtin behave like a regular one, and the
 	// assignment follows the demotion: command-p.tst's 'assignment on special
 	// built-in is temporary' is `a=a; a=b command :; echo $a` expecting `a`.

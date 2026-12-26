@@ -1996,6 +1996,18 @@ int status_without_operand(const shell_state& state) {
 	return state.like_zsh() ? state.last_status()
 	                        : state.trap_entry_status().value_or(state.last_status());
 }
+
+// The operand of `exit` and `return` without the blanks before it, which
+// dash's and bash's strtoimax steps over.
+std::string_view status_operand(const shell_state& state, const char* word) {
+	const std::string_view text{word};
+	return state.like_zsh() ? text : text.substr(std::strspn(word, " \t\n\v\f\r"));
+}
+
+// dash takes no negative status.
+bool negative_in_sh(const shell_state& state, intmax_t value) {
+	return value < 0 && state.current_emulation().shell == emulation::sh;
+}
 } // namespace
 
 builtin_result builtin_exit(shell_state& state, char** argv) {
@@ -2024,11 +2036,12 @@ builtin_result builtin_exit(shell_state& state, char** argv) {
 	// representable int, and it is the KERNEL that truncates it. Conflating the two
 	// is how `return 99999999999999999999` came to report -1: a number too large to
 	// be an int is refused here, and a number that fits is passed through whole.
-	const numeric_result parsed = parse_integer(argv[operand], numeric_site::exit_status);
-	if (parsed.status != numeric_parse::ok) {
+	const numeric_result parsed = parse_integer(status_operand(state, argv[operand]),
+	                                            numeric_site::exit_status);
+	if (parsed.status != numeric_parse::ok || negative_in_sh(state, parsed.value)) {
 		if (zsh_reads_status_as_math(state))
 			return {zsh_status_operand(state, argv[operand]), control_flow::exit_shell};
-		return {report_bad_number("exit", argv[operand], parsed.status)};
+		return {report_bad_number(state, "exit", argv[operand], parsed.status)};
 	}
 	return {static_cast<int>(parsed.value), control_flow::exit_shell};
 }
@@ -2750,7 +2763,8 @@ void print_variables(const shell_state& state) {
 			std::fputc('\n', stdout);
 			continue;
 		}
-		bool bare = !row.value.empty();
+		// dash quotes every value.
+		bool bare = !row.value.empty() && state.current_emulation().shell != emulation::sh;
 		for (const char c : row.value)
 			bare = bare && plain(static_cast<unsigned char>(c));
 		if (bare)
@@ -2920,6 +2934,17 @@ builtin_result builtin_set(shell_state& state, char** argv) {
 	bool separator = false;
 	for (;;) {
 		scan.name = {};
+		// A lone `+` is no option and no operand. sh and bash read on after it,
+		// zsh takes what follows as the operands and lists the names for none.
+		if (cur[1] != nullptr && cur[1][0] == '+' && cur[1][1] == '\0') [[unlikely]] {
+			++cur;
+			if (!state.like_zsh())
+				continue;
+			if (cur[1] == nullptr)
+				return builtin_typeset(state, argv);
+			state.set_positional(cur + 1);
+			return {0};
+		}
 		if (has_bash_letter(cur[1]) && state.current_emulation().shell == emulation::bash) [[unlikely]] {
 			const size_t taken = apply_bash_word(state, cur + 1);
 			if (taken == 0)
@@ -3183,17 +3208,19 @@ bool is_unsigned_integer(std::string_view text) {
 }
 
 // The condition a word names in this preset, or -1. The sh preset is dash's,
-// which has no DEBUG trap (#428). bash has RETURN and not ZERR, and reads a
+// which has no DEBUG trap (#428). bash has RETURN and not ZERR, and both read a
 // name in either case.
 [[nodiscard]] int condition_named(const shell_state& state, const char* word) {
 	const emulation shell = state.current_emulation().shell;
-	if (shell != emulation::bash) {
-		const int signo = signal_state::trap_condition_number(word);
-		return signo == kDebugTrap && shell == emulation::sh ? -1 : signo;
-	}
+	if (shell != emulation::bash && shell != emulation::sh)
+		return signal_state::trap_condition_number(word);
 	tl::string name;
 	for (const char* c = word; *c != '\0'; ++c)
 		name.push_back(*c >= 'a' && *c <= 'z' ? static_cast<char>(*c - 'a' + 'A') : *c);
+	if (shell == emulation::sh) {
+		const int signo = signal_state::trap_condition_number(name.view());
+		return signo == kDebugTrap ? -1 : signo;
+	}
 	if (name.view() == "RETURN")
 		return kReturnTrap;
 	return name.view() == "ZERR" ? -1 : signal_state::trap_condition_number(name.view());
@@ -3346,8 +3373,8 @@ builtin_result builtin_trap(shell_state& state, char** argv) {
 		// The POSIX rule: a numeric first operand makes every operand a condition.
 		reset_only = true;
 		first_signal = i;
-	} else if (bash ? argv[i + 1] == nullptr
-	                : signal_state::trap_condition_number(action) >= 0 && argv[i + 1] == nullptr) {
+	} else if (argv[i + 1] == nullptr &&
+	           (!state.like_zsh() || signal_state::trap_condition_number(action) >= 0)) {
 		if (bash && condition_named(state, argv[i]) < 0)
 			return trap_usage();
 		// `trap INT` with nothing after it. POSIX specifies only the numeric form,
@@ -4065,6 +4092,21 @@ void read_input_line(shell_state& state, int fd, std::string_view delimiter, boo
 	}
 }
 
+// dash and bash drop a NUL that does not end the line.
+void drop_nuls(input_line& line) {
+	if (line.text.view().find('\0') == std::string_view::npos) [[likely]]
+		return;
+	size_t kept = 0;
+	for (size_t i = 0; i < line.text.size(); ++i) {
+		if (line.text[i] == '\0')
+			continue;
+		line.escaped.data()[kept] = line.escaped[i];
+		line.text.data()[kept++] = line.text[i];
+	}
+	line.text.resize(kept);
+	line.escaped.resize(kept);
+}
+
 // The same from the newest line of zsh's buffer stack; an empty stack is the end
 // of the input.
 [[gnu::noinline]] void read_set_aside(shell_state& state, bool raw, input_line& line) {
@@ -4629,18 +4671,7 @@ builtin_result bash_read(shell_state& state, char** argv) {
 	bool gave_up = false;
 	if (limit < 0 && seconds < 0) [[likely]] {
 		read_input_line(state, fd, {&delimiter, 1}, o.raw, false, line);
-		// bash drops a NUL that does not end the line.
-		if (line.text.view().find('\0') != std::string_view::npos) [[unlikely]] {
-			size_t kept = 0;
-			for (size_t i = 0; i < line.text.size(); ++i) {
-				if (line.text[i] == '\0')
-					continue;
-				line.escaped.data()[kept] = line.escaped[i];
-				line.text.data()[kept++] = line.text[i];
-			}
-			line.text.resize(kept);
-			line.escaped.resize(kept);
-		}
+		drop_nuls(line);
 	} else {
 		tl::steady_clock::time_point due{};
 		if (seconds > 0)
@@ -4908,6 +4939,8 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 		read_set_aside(state, !escapes, scratch->line);
 	else
 		read_input_line(state, fd, delimiter, !escapes, like_zsh, scratch->line);
+	if (!like_zsh)
+		drop_nuls(scratch->line);
 	const input_line& line = scratch->line;
 	note_value(line.text);
 	// INTERRUPTED: nothing assigned, 130, and the SIGINT left pending for the
@@ -6611,7 +6644,7 @@ builtin_result builtin_shift(shell_state& state, char** argv) {
 				report("shift: %s: shift count out of range", argv[operand]);
 				return {1, control_flow::normal, 1, failure_kind::operational};
 			}
-			return {report_bad_number("shift", argv[operand], parsed.status)};
+			return {report_bad_number(state, "shift", argv[operand], parsed.status)};
 		}
 		count = static_cast<size_t>(parsed.value);
 	}
@@ -6691,7 +6724,9 @@ bool read_flow_level(const shell_state& state, std::string_view name, char* cons
 			report_zsh(name, "argument is not positive: %.*s", static_cast<int>(shown.size()),
 			           shown.data());
 		} else {
-			report("%.*s: %.*s: not a positive integer",
+			report(state.current_emulation().shell == emulation::sh
+			           ? "%.*s: Illegal number: %.*s"
+			           : "%.*s: %.*s: not a positive integer",
 			       static_cast<int>(name.size()), name.data(),
 			       static_cast<int>(text.size()), text.data());
 		}
@@ -6779,12 +6814,13 @@ builtin_result builtin_return(shell_state& state, char** argv) {
 	// A status that FITS is passed through unchanged, negative or over 255 alike:
 	// `return 300` is 300 and `return -1` is -1 here, which is what dash and zsh
 	// both answer; bash masks both to a byte, and so does its preset (#469).
-	const numeric_result parsed = parse_integer(argv[operand], numeric_site::return_status);
-	if (parsed.status != numeric_parse::ok) {
+	const numeric_result parsed = parse_integer(status_operand(state, argv[operand]),
+	                                            numeric_site::return_status);
+	if (parsed.status != numeric_parse::ok || negative_in_sh(state, parsed.value)) {
 		if (zsh_reads_status_as_math(state))
 			return {zsh_status_operand(state, argv[operand]), control_flow::return_from};
 		// bash returns all the same.
-		return {report_bad_number("return", argv[operand], parsed.status),
+		return {report_bad_number(state, "return", argv[operand], parsed.status),
 		        bash ? control_flow::return_from : control_flow::normal};
 	}
 	// zsh evaluates the operand, so it is a math function's answer (#444).
@@ -7126,7 +7162,9 @@ static_assert(find_core("unfunction") == kFirstOfSome && find_core("enable") == 
 		return shell != emulation::sh;
 	if (core > kEnable)
 		return shell == emulation::bash;
-	return shell != emulation::sh && shell != emulation::bash &&
+	if (shell == emulation::sh)  // dash has it too
+		return core->name == "chdir";
+	return shell != emulation::bash &&
 	       (core < kFirstOfModules || state.module_has('b', core->name));
 }
 
@@ -7409,13 +7447,19 @@ bool editor_console::variable_named(std::string_view name, variable& out) noexce
 	return false;
 }
 
-int report_bad_number(std::string_view builtin, std::string_view operand,
-                      numeric_parse why) {
-	// Worded the way lesh's other builtins word an operand they refuse -
-	// `lesh: kill: notanumber: not a process id` - rather than copied from dash,
-	// which prefixes a line number lesh does not track. The two failures are named
-	// apart because they are different mistakes to make: `exit 3x` is a typo in the
-	// operand and `exit 99999999999999999999` is a number the shell cannot hold.
+int report_bad_number(const shell_state& state, std::string_view builtin,
+                      std::string_view operand, numeric_parse why) {
+	const emulation shell = state.current_emulation().shell;
+	if (shell == emulation::sh || shell == emulation::bash) {  // dash's words, or bash's
+		report(shell == emulation::sh ? "%.*s: Illegal number: %.*s"
+		                              : "%.*s: %.*s: numeric argument required",
+		       static_cast<int>(builtin.size()), builtin.data(),
+		       static_cast<int>(operand.size()), operand.data());
+		return 2;
+	}
+	// The two failures are named apart because they are different mistakes to
+	// make: `exit 3x` is a typo in the operand and `exit 99999999999999999999`
+	// is a number the shell cannot hold.
 	report("%.*s: %.*s: %s",
 	       static_cast<int>(builtin.size()), builtin.data(),
 	       static_cast<int>(operand.size()), operand.data(),

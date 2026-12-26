@@ -838,6 +838,18 @@ void expander::next_split_element(tl::arena_array<std::string_view>& out) noexce
 // its caller passes `split` - and globsubst makes its bytes a pattern. Without
 // globsubst a metacharacter in it is DATA to a glob the rest of the word may
 // still be: `q='*'; echo f$q*` matches names that begin `f*`.
+// A length, split like any other result: `$((708))` below has the same rule.
+void expander::append_length(size_t length, expand_context ctx,
+                             tl::arena_array<std::string_view>& out) noexcept {
+	char digits[24];
+	const std::string_view text{digits, static_cast<size_t>(
+	                                        std::to_chars(digits, digits + sizeof digits, length).ptr - digits)};
+	if (ctx.split && _options.on(zsh_opt::opt::shwordsplit))
+		append_unquoted(text, ctx, true, out);
+	else
+		append(text);
+}
+
 void expander::append_unquoted(std::string_view value, expand_context ctx, bool split,
                                tl::arena_array<std::string_view>& out, bool ends) noexcept {
 	if (_options.on(zsh_opt::opt::globsubst)) {
@@ -873,10 +885,30 @@ expander::append_value_tilde(std::string_view value, expand_context ctx) noexcep
 		return value;
 	const size_t end = std::min(value.find('/'), value.size());
 	std::string_view home = _params.home_directory();
-	if (end > 1 && !_params.home_directory_of(value.substr(1, end - 1), home))
+	if (end > 1 && !_params.home_directory_of(value.substr(1, end - 1), home)) {
+		(void)refuses_tilde(value.substr(1, end - 1));
 		return value;
+	}
 	append_quoted(home, ctx);
 	return value.substr(end);
+}
+
+// zsh under nomatch: `~nosuch` is an error, as a pattern without a match is
+// (#471). Not where nothing may run, which is completion looking at a word.
+[[gnu::cold, gnu::noinline]] bool expander::refuses_tilde(std::string_view name) noexcept {
+	if (_runner == nullptr || !_options.on(zsh_opt::opt::nomatch))
+		return false;
+	const std::string_view digits = name.substr(name[0] == '+' || name[0] == '-' ? 1 : 0);
+	if (!digits.empty() && digits.find_first_not_of("0123456789") == std::string_view::npos) {
+		fail("not enough directory stack entries.");
+		return true;
+	}
+	for (const char c : name)  // `~=` and `~@x` name no user
+		if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+		      c == '_' || c == '.' || c == '-' || static_cast<unsigned char>(c) >= 0x80))
+			return false;
+	fail("no such user or named directory: %.*s", static_cast<int>(name.size()), name.data());
+	return true;
 }
 
 // Bytes a pattern matcher must read as DATA. Escaping rather than removing the
@@ -2745,9 +2777,7 @@ expander::array_step expander::expand_array_parameter(
 		return step;
 	}
 	if (op == param_op::length) {
-		char digits[24];
-		const int written = std::snprintf(digits, sizeof(digits), "%u", sel.last - sel.first);
-		append(std::string_view(digits, written > 0 ? static_cast<size_t>(written) : 0));
+		append_length(sel.last - sel.first, ctx, out);
 		return step;
 	}
 	if (op == param_op::substring && modifiers.empty()) {
@@ -8138,9 +8168,7 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 						status = expansion_status::parameter_unset;
 						break;
 					}
-					char digits[24];
-					const int written = std::snprintf(digits, sizeof(digits), "%zu", n);
-					append(std::string_view(digits, written > 0 ? static_cast<size_t>(written) : 0));
+					append_length(n, ctx, out);
 					break;
 				}
 
@@ -8470,9 +8498,11 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 				std::string_view home;
 				if (_params.home_directory_of(body.substr(1), home))
 					append_quoted(home, ctx);
+				else if (refuses_tilde(body.substr(1))) [[unlikely]]
+					status = expansion_status::expansion_error;
 				else
-					// No such user. dash leaves the word alone at status zero rather
-					// than reporting anything, and POSIX leaves it unspecified.
+					// No such user. dash and bash leave the word alone at status zero
+					// rather than reporting anything, and POSIX leaves it unspecified.
 					append(body);
 			} break;
 

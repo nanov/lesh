@@ -427,6 +427,7 @@ private:
 		bool standard_path = false;  // -p: search the standard path, not $PATH
 		char describe = '\0';        // -v or -V, or neither
 		char bad_option = '\0';
+		bool external = false;       // zsh's `command`: a builtin is not looked at
 		size_t operand = 1;          // where the operands begin in argv
 	};
 
@@ -945,7 +946,8 @@ private:
 			_arithmetic_abort = ex.arithmetic_error();
 			return true;
 		}
-		if (!_state.interactive())
+		// `sh -i -c`'s string ends here as well: it is no prompt to go back to.
+		if (!_state.interactive() || _state.is_command_string())
 			_exit_requested = true;
 		return true;
 	}

@@ -55,10 +55,9 @@ hash -d u=/usr; setopt cdablevars; cd u; pwd; cd u/lib; pwd
 --- a subshell's names are its own
 hash -d a=/x; x=$(hash -d a=/y b=/z; echo ~a ~b; unhash -d a; hash -d); echo $x; (hash -dr; hash -d c=/c; hash -d); hash -d; x=$(hash -d); echo $x
 
---- a name nobody has [divergence: zsh aborts with `no such user or named directory`; lesh leaves the word as dash and bash do]
-echo ~nosuch444
-=== expect
-~nosuch444
+--- a name nobody has
+eval 'echo ~nosuch444'; echo $?; eval 'x=a:~nosuch444'; echo $?; eval 'echo ~99'; echo $?
+echo ~= ~@x a=~nosuch444; setopt nonomatch; echo ~nosuch444
 
 --- ~+, ~- and the entries of the directory stack
 cd /tmp; cd /usr; echo ~- ~+ ~-/x ~+/y; pushd /; echo ~1 ~+1 ~-0 ~0/x ~-1; x=~-:~+; echo $x; a='~-/x'; echo $~a ${~a}; cd ~-; echo $PWD; setopt pushdminus; echo ~1 ~+1 ~-1 ~0; echo "~-" a~-

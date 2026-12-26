@@ -621,6 +621,13 @@ int start_shell(int argc, char** argv, const char* own_path) {
 		state.keep_script_arguments(argv + i);
 
 	lesh::tl::vector<lesh::tl::string> startup;
+	if (state.current_emulation().shell == lesh::runtime::emulation::sh && inv.login) [[unlikely]] {
+		std::string_view home;
+		state.set_login_shell(true);
+		startup.push_back(lesh::tl::string{"/etc/profile"});
+		if (state.lookup("HOME", home) && !home.empty())
+			startup.push_back(lesh::tl::concat(home, "/.profile"));
+	}
 	if (bash) {
 		bash_startup_files(state, inv, interactive, startup);
 		if (interactive && !controls_a_terminal())
@@ -672,10 +679,19 @@ int start_shell(int argc, char** argv, const char* own_path) {
 				std::fprintf(stderr, "lesh: %s: cannot open\n", script_path);
 			return 127;
 		}
-		const lesh::tl::string source = read_all(script);
+		lesh::tl::string source = read_all(script);
 		// Closed before the first command runs: held open, it reached every
 		// command the script ran as an fd 3 the user never opened (#302).
 		::close(script);
+		if (!state.like_zsh()) {
+			// bash runs no file with a NUL in its first line.
+			const std::string_view line = source.view().substr(0, source.view().find('\n'));
+			if (bash && line.find('\0') != std::string_view::npos) {
+				std::fprintf(stderr, "%s: %s: cannot execute binary file\n", script_path, script_path);
+				return 126;
+			}
+			lesh::runtime::drop_nul_bytes(source);
+		}
 		return run_shell(source, pool, state, true, nullptr, false, startup);
 	}
 	// `-i` with input that is not a terminal is an ordinary POSIX invocation:

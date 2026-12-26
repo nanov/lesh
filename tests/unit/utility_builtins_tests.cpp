@@ -85,8 +85,11 @@ using UtilityFc = Utility;
 // child, so the shell's mask never changed and this printed 0022.
 TEST_F(UtilityUmask, AnOctalMaskIsTheShellsOwn) {
 	const outcome r = run("umask 077; umask");
-	EXPECT_EQ(r.out, "0077\n");
+	EXPECT_EQ(r.out, "077\n");
 	EXPECT_EQ(r.status, 0);
+	// zsh writes the zero of the first digit once, the others four digits.
+	EXPECT_EQ(run("umask 0; umask; umask 277; umask").out, "000\n0277\n");
+	EXPECT_EQ(run_bash("umask 77; umask").out, "0077\n");
 }
 
 TEST_F(UtilityUmask, TheMaskReachesTheFilesTheShellCreates) {
@@ -103,24 +106,24 @@ TEST_F(UtilityUmask, SymbolicModesAreAppliedToTheCurrentMask) {
 	const outcome r = run("umask 022; umask u=rwx,g=rx,o=; umask; umask g+w; umask; "
 	                      "umask o-x,a+r; umask; umask a=; umask; "
 	                      "umask 022; umask g=u; umask; umask 0777; umask +x; umask");
-	EXPECT_EQ(r.out, "0027\n0007\n0003\n0777\n0002\n0666\n");
+	EXPECT_EQ(r.out, "027\n007\n003\n0777\n002\n0666\n");
 	EXPECT_EQ(r.status, 0);
 }
 
 TEST_F(UtilityUmask, DashPWritesACommandThatRestoresTheMask) {
 	EXPECT_EQ(run("umask 0; umask -p; umask -S -p").out,
-	          "umask 0000\numask -S u=rwx,g=rwx,o=rwx\n");
+	          "umask 000\numask -S u=rwx,g=rwx,o=rwx\n");
 }
 
 // dash, zsh and POSIX: `-S` describes the no-operand form's output, so setting
 // with it prints nothing. bash prints `u=rwx,g=rx,o=rx` here.
 TEST_F(UtilityUmask, SettingUnderDashSIsSilent) {
-	EXPECT_EQ(run("umask -S 022; umask").out, "0022\n");
+	EXPECT_EQ(run("umask -S 022; umask").out, "022\n");
 }
 
 TEST_F(UtilityUmask, ABadModeFailsWithStatusOneAndLeavesTheMask) {
 	const outcome r = run("umask 022; umask 999; echo $?; umask u=q; echo $?; umask");
-	EXPECT_EQ(r.out, "1\n1\n0022\n");
+	EXPECT_EQ(r.out, "1\n1\n022\n");
 	EXPECT_NE(r.err.find("umask: 999: octal number out of range"), std::string::npos) << r.err;
 	EXPECT_NE(r.err.find("umask: `q': invalid symbolic mode character"), std::string::npos)
 		<< r.err;

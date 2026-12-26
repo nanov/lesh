@@ -22,6 +22,17 @@
 
 namespace lesh::runtime {
 
+void drop_nul_bytes(tl::string& script) {
+	const size_t first = script.view().find('\0');
+	if (first == std::string_view::npos) [[likely]]
+		return;
+	size_t kept = first;
+	for (size_t i = first; i < script.size(); ++i)
+		if (script[i] != '\0')
+			script.data()[kept++] = script[i];
+	script.resize(kept);
+}
+
 namespace {
 
 // The longest shebang line read. The kernels differ - macOS reads 512 bytes

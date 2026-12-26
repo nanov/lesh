@@ -281,7 +281,7 @@ TEST_F(ExecutorArray, AnArrayAssignmentCannotPrefixACommand) {
 
 TEST_F(ExecutorArray, AScalarPrefixPutsAnArrayBack) {
 	ASSERT_EQ(run("f=(a b)"), 0);
-	EXPECT_EQ(capture("f=x command eval 'echo $f'; g() { echo $f; }; f=y g; echo $f"), "x\ny\na b\n");
+	EXPECT_EQ(capture("f=x builtin eval 'echo $f'; g() { echo $f; }; f=y g; echo $f"), "x\ny\na b\n");
 	EXPECT_EQ(elements_of(state, "f"), (strings{"a", "b"}));
 }
 

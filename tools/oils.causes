@@ -1,17 +1,15 @@
 # Why lesh misses the Oils cases it misses (#465). Read by tools/oils.py.
 # cause, key, known as ("-": not tracked), what it is
-cause	nul	ztst B02typeset:288	a NUL byte in a string is dropped, or ends it (sh and bash presets; in zsh's a value keeps it, what is left is other detail)
-cause	lineno	-	$LINENO in a function or in a for (( )) header
+cause	nul	ztst B02typeset:288	a NUL byte in a string is dropped, or ends it (sh and bash presets); in the zsh preset $(...) drops none, printf's format ends at one
 cause	underscore	ztst D04parameter:1910	$_ is not set to the last word of the previous command
-cause	read-options	-	read: options -n, -N, -s, -a, -p
+cause	read-options	-	read: options
 cause	read-split	-	read: backslash and IFS details, bad arguments
-cause	getopts	#319, ztst B10getopts:100	getopts: the name at the end, OPTIND inside a cluster, OPTARG
-cause	usage-status	-	a builtin used wrongly: status 2 (or 127) where the real shell gives 1
-cause	too-many	-	a builtin accepts extra arguments the real shell refuses, or the reverse
-cause	describe	-	command -v/-V, type, which: wording, several names, status
-cause	fatal-status	-	status after a fatal expansion or arithmetic error
+cause	getopts	deliberate	OPTARG is unset without an argument and OPTIND moves only after a whole cluster, as POSIX and the yash suite ask; dash does neither
+cause	usage-status	not a gap, mostly	sh keeps source and help, which dash does not have; the rest is a status after a syntax error or dirs with an operand
+cause	too-many	deliberate	cd, fc and exit refuse an operand too many, where dash or zsh ignores it
+cause	describe	deliberate	command -v and type name the file of a utility such as echo or true, as POSIX and the yash suite ask
+cause	fatal-status	not a gap, mostly	zsh answers 0 for an error in the word of a case or in [[ ]]; ((x++)) and s[0] are no error in sh, which has them
 cause	kill-forms	-	kill -n, -L, -l 0, SIG names, ranges
-cause	special-builtins	-	special builtins cannot be redefined as functions, and an assignment before one stays
 cause	test-edges	-	[ ] with operators as operands, -t with a bad number, ==, -a and -o as unary
 cause	subscripts	ztst D04parameter:1414, in part	subscripts below, above or far outside an array; odd subscript text
 cause	assoc-arith	-	associative arrays and scalars with a subscript inside (( ))
@@ -20,278 +18,216 @@ cause	printf-v	-	printf -v into an array element
 cause	empty-fields	-	unquoted $@ and $* with an IFS that is not white space: empty fields are lost
 cause	var-ops	-	${ } operators on arrays and "$@": default values, slices, patterns
 cause	braces	spec_zsh/braces divergences, in part	brace expansion details
-cause	locale	-	LC_ALL and LC_CTYPE changed inside the script have no effect
-cause	listings	-	how set, declare, trap, hash and alias print their state
-cause	special-vars	-	$RANDOM, $SECONDS, $OSTYPE, $HOSTNAME, $BASHPID, UID and similar are not there in a script
-cause	dollar-dash	-	$- does not name the options that are on
-cause	fd-move	-	redirections: n>&m-, a file name after >&, a closed or large descriptor
+cause	locale	for the owner	lesh always reads UTF-8 and sorts by bytes: LC_ALL, LC_CTYPE and LC_COLLATE have no effect
+cause	listings	-	trap -p: zsh sets a trap with the text -p; a trap of nothing but a comment
+cause	dollar-dash	not a gap	the judge is started with zsh -f, and $- shows it
+cause	fd-move	-	sh reads a descriptor of several digits; zsh reads 2&>1 as 2 & and >1
 cause	regex	-	=~ : how the pattern is read, and errors
 cause	grammar	ztst A05execution:415, in part	the parser accepts or refuses something the real shell does not
 cause	printf-range	-	printf: numbers out of range, %q, %( )T
-cause	invocation	-	options on the command line: --help, --login, -l, +c, -oo, -O, --rcfile, --norc
+cause	invocation	-	-oo NAME NAME
 cause	temp-env	-	a variable set only for one command, and local or unset inside it
 cause	int-trap	-	a trap on SIGINT in a shell started with & (SIGINT ignored at the start): zsh sets it, lesh does not
-cause	tilde	-	tilde expansion
 cause	misc	-	one of a kind
-cause	sh-extension	deliberate	the sh preset keeps more than dash has: [[ ]], (( )), setopt, odd function names
-cause	echo-escapes	-	echo does not read backslash escapes, or -e and -n
-cause	hash	-	the remembered path of a command is used after PATH now finds another
-cause	subshell-traps	-	trap in $( ) and ( )
+cause	sh-extension	deliberate	the sh preset keeps more than dash has: [[ ]], (( )), $'...', source, setopt, odd function names
+cause	hash	deliberate	a command found through a relative entry of PATH is not remembered
+cause	subshell-traps	deliberate	trap in ( ) prints the traps of the shell above, as POSIX has it
 cause	messages	not a gap	only dash prints a line on stderr (killed job, no tty)
-cause	exit-range	-	exit and return with a number below 0 or above 255
 cause	at-ops	-	${x@Q} ${x@P} ${x@a} ${x@u} and the like
 cause	nameref	-	declare -n, local -n, typeset -n
-cause	history	-	history in zsh, $HISTFILE's default, ! expansion
+cause	history	for the owner	the default $HISTFILE and ! expansion in the bash preset
 cause	syntax-status	-	a syntax error in a script or in [[ ]] gives 1; bash gives 2
 cause	help	-	the text of help, which is bash's own
 cause	bash-home	not a gap	this bash 5.3 keeps the HOME it was started with for ~; lesh gives the recorded answer
 cause	bash-warnings	not a gap	only bash prints a warning
-cause	quoting	-	$"...", $'\c?' and quotes inside ${ }
 cause	function-text	deliberate	declare -f and type print a function in lesh's one layout
-cause	funsub	-	${ cmd; }, new in bash 5.3
+cause	funsub	own issue	${ cmd; }, new in bash 5.3
 cause	unsafe-arith	deliberate	a $( ) inside a variable's value is not run when arithmetic reads the variable
 cause	zsh-names	deliberate	the case calls setopt, which lesh keeps in its bash preset; bash prints "command not found"
+cause	dash-quirk	not a gap	an answer of dash that POSIX does not ask for and no other shell gives
 # case, pair, cause
-array:479	bash	bash-home
-array-assign:64	bash	bash-home
+alias:287	zsh	misc
+arith:1021	sh	fatal-status
+arith:234	sh	fatal-status
+arith:789	zsh	grammar
 array-assign:122	bash	unsafe-arith
+array-assign:267	zsh	subscripts
+array-assign:64	bash	bash-home
+array-assoc:159	zsh	assoc-order
+array-assoc:336	zsh	assoc-order
+array-assoc:540	zsh	printf-v
 array-assoc:772	bash	assoc-order
 array-literal:3	bash	bash-home
+array-sparse:187	zsh	subscripts
+array-sparse:208	zsh	subscripts
+array-sparse:791	zsh	subscripts
+array:479	bash	bash-home
 assign-extended:132	bash	function-text
 assign-extended:351	bash	assoc-order
+assign-extended:617	sh	sh-extension
+assign:596	zsh	misc
 ble-idioms:549	bash	assoc-order
+ble-idioms:70	zsh	assoc-arith
+bool-parse:44	zsh	test-edges
 brace-expansion:147	bash	bash-home
 brace-expansion:157	bash	bash-home
 brace-expansion:199	bash	bash-home
+brace-expansion:22	zsh	braces
 brace-expansion:236	bash	bash-home
-bugs:105	bash	echo-escapes
+brace-expansion:280	zsh	braces
+brace-expansion:471	zsh	braces
+bugs:105	zsh	nul
+bugs:276	zsh	assoc-arith
+bugs:298	sh	sh-extension
+bugs:323	zsh	subscripts
+bugs:88	zsh	grammar
+builtin-bash:18	sh	usage-status
 builtin-bash:5	bash	help
+builtin-bracket:709	sh	dash-quirk
+builtin-cd:54	sh	too-many
+builtin-dirs:44	zsh	usage-status
+builtin-eval-source:164	sh	usage-status
+builtin-fc:249	sh	too-many
+builtin-getopts:240	sh	getopts
+builtin-getopts:304	sh	getopts
+builtin-getopts:332	sh	getopts
+builtin-getopts:350	sh	getopts
+builtin-getopts:43	sh	getopts
+builtin-getopts:74	sh	getopts
+builtin-kill:24	sh	messages
 builtin-kill:37	bash	kill-forms
+builtin-kill:60	sh	messages
+builtin-kill:7	sh	messages
 builtin-meta:146	bash	function-text
+builtin-meta:146	sh	describe
+builtin-meta:3	sh	describe
+builtin-meta:40	sh	describe
 builtin-printf:1054	bash	printf-range
+builtin-printf:1111	zsh	printf-range
+builtin-printf:1192	zsh	printf-range
+builtin-printf:557	zsh	printf-range
+builtin-process:143	zsh	too-many
+builtin-process:218	zsh	too-many
 builtin-process:335	bash	misc
+builtin-process:35	zsh	misc
+builtin-process:363	zsh	misc
+builtin-process:455	sh	messages
+builtin-read:1010	sh	dash-quirk
+builtin-read:1168	sh	dash-quirk
+builtin-read:619	zsh	read-split
+builtin-read:736	zsh	read-options
+builtin-set:156	sh	listings
+builtin-special:130	sh	sh-extension
+builtin-trap-bash:20	zsh	listings
+builtin-trap-bash:38	zsh	listings
+builtin-trap:134	zsh	listings
+builtin-trap:286	zsh	listings
+builtin-trap:4	sh	subshell-traps
+builtin-trap:529	zsh	int-trap
 builtin-type-bash:179	bash	function-text
-command-sub:266	bash	syntax-status
+builtin-type-bash:179	sh	sh-extension
+builtin-type-bash:79	sh	sh-extension
+command-parsing:9	sh	temp-env
 command-sub-ksh:86	bash	funsub
+command-sub:123	sh	sh-extension
+command-sub:123	zsh	grammar
+command-sub:266	bash	syntax-status
+command_:101	sh	hash
+command_:5	sh	sh-extension
+command_:70	sh	hash
+dbracket:332	zsh	grammar
 dbracket:347	bash	bash-home
 dbracket:364	bash	bash-home
 dbracket:390	bash	bash-home
-func-parsing:18	bash	grammar
-func-parsing:66	bash	grammar
-func-parsing:71	bash	grammar
+divergence:10	sh	dash-quirk
+dparen:148	sh	sh-extension
+fatal-errors:161	zsh	fatal-status
+fatal-errors:83	zsh	fatal-status
+for-expr:96	zsh	grammar
+func-parsing:47	sh	sh-extension
+func-parsing:55	sh	sh-extension
+glob:116	sh	dash-quirk
+glob:260	zsh	locale
 glob:69	bash	bash-home
 history-expand:3	bash	history
+if_:17	sh	messages
+if_:27	sh	sh-extension
+interactive-parse:7	sh	messages
 interactive:348	bash	history
-known-differences:23	bash	grammar
 let:15	bash	grammar
 loop:52	bash	bash-home
 nameref:556	bash	nameref
 nul-bytes:116	bash	nul
 nul-bytes:230	bash	bash-warnings
+nul-bytes:27	zsh	nul
 nul-bytes:371	bash	bash-warnings
 nul-bytes:423	bash	bash-warnings
+nul-bytes:5	zsh	nul
+paren-ambiguity:36	sh	sh-extension
+paren-ambiguity:4	sh	sh-extension
 prompt:265	bash	bash-warnings
 prompt:315	bash	at-ops
+redirect:38	zsh	fd-move
+redirect:421	sh	fd-move
 regex:116	bash	regex
+regex:397	zsh	regex
+regex:477	zsh	regex
+regex:611	zsh	regex
+serialize:159	sh	listings
+sh-options:15	zsh	dollar-dash
+sh-options:41	sh	messages
 sh-options:453	bash	assoc-order
 sh-usage:171	bash	locale
+sh-usage:171	zsh	locale
 sh-usage:222	bash	locale
+sh-usage:362	sh	invocation
+tilde:105	bash	bash-home
+tilde:123	bash	bash-home
+tilde:137	bash	bash-home
 tilde:3	bash	bash-home
-tilde:9	bash	bash-home
 tilde:34	bash	bash-home
 tilde:48	bash	bash-home
 tilde:61	bash	bash-home
 tilde:80	bash	bash-home
-tilde:105	bash	bash-home
-tilde:123	bash	bash-home
-tilde:137	bash	bash-home
-toysh:93	bash	bash-home
-toysh-posix:69	bash	misc
+tilde:9	bash	bash-home
 toysh-posix:202	bash	zsh-names
-type-compat:122	bash	assoc-order
-var-op-bash:458	bash	assoc-order
-var-op-bash:488	bash	assoc-order
-var-ref:200	bash	at-ops
-vars-special:96	bash	history
-vars-special:576	bash	zsh-names
-word-eval:18	bash	bash-home
-word-split:18	bash	bash-home
-word-split:519	bash	zsh-names
-word-split:668	bash	zsh-names
-word-split:712	bash	zsh-names
-word-split:765	bash	zsh-names
-zsh-assoc:21	bash	assoc-order
-arith:234	sh	fatal-status
-arith:1021	sh	fatal-status
-assign:620	sh	fd-move
-assign-extended:617	sh	sh-extension
-blog-other1:10	sh	var-ops
-blog-other1:46	sh	var-ops
-bugs:298	sh	sh-extension
-builtin-bash:18	sh	usage-status
-builtin-bracket:709	sh	sh-extension
-builtin-cd:54	sh	too-many
-builtin-cd:488	sh	misc
-builtin-eval-source:164	sh	usage-status
-builtin-fc:249	sh	too-many
-builtin-getopts:43	sh	getopts
-builtin-getopts:74	sh	getopts
-builtin-getopts:240	sh	getopts
-builtin-getopts:304	sh	getopts
-builtin-getopts:332	sh	getopts
-builtin-getopts:350	sh	getopts
-builtin-kill:7	sh	messages
-builtin-kill:24	sh	messages
-builtin-kill:60	sh	messages
-builtin-meta:3	sh	describe
-builtin-meta:40	sh	describe
-builtin-meta:146	sh	describe
-builtin-process:455	sh	messages
-builtin-read:1010	sh	read-split
-builtin-read:1168	sh	read-split
-builtin-set:44	sh	fatal-status
-builtin-set:156	sh	listings
-builtin-set:306	sh	dollar-dash
-builtin-set:341	sh	dollar-dash
-builtin-special:130	sh	sh-extension
-builtin-trap:4	sh	subshell-traps
-builtin-trap:75	sh	listings
-builtin-trap:168	sh	listings
-builtin-type:109	sh	describe
-builtin-type-bash:79	sh	sh-extension
-builtin-type-bash:179	sh	sh-extension
-builtin-umask:109	sh	too-many
-builtin-umask:486	sh	misc
-builtin-vars:622	sh	temp-env
-command-parsing:9	sh	temp-env
-command-sub:123	sh	sh-extension
-command_:5	sh	sh-extension
-command_:20	sh	usage-status
-command_:70	sh	hash
-command_:101	sh	hash
-command_:154	sh	listings
-divergence:10	sh	var-ops
-dparen:148	sh	sh-extension
-exit-status:10	sh	exit-range
-exit-status:46	sh	exit-range
-exit-status:83	sh	exit-range
-exit-status:189	sh	exit-range
-func-parsing:47	sh	sh-extension
-func-parsing:55	sh	sh-extension
-func-parsing:66	sh	sh-extension
-func-parsing:71	sh	sh-extension
-glob:116	sh	var-ops
-if_:17	sh	messages
-if_:27	sh	sh-extension
-interactive-parse:7	sh	messages
-known-differences:11	sh	listings
-loop:28	sh	sh-extension
-nul-bytes:268	sh	nul
-paren-ambiguity:4	sh	sh-extension
-paren-ambiguity:36	sh	sh-extension
-parse-errors:93	sh	sh-extension
-parse-errors:115	sh	fatal-status
-redirect:4	sh	fd-move
-redirect:121	sh	fd-move
-redirect:421	sh	fd-move
-redirect:465	sh	fd-move
-redirect-command:154	sh	fd-move
-serialize:159	sh	listings
-sh-options:41	sh	messages
-sh-options:399	sh	listings
-sh-usage:16	sh	invocation
-sh-usage:129	sh	invocation
-sh-usage:362	sh	invocation
 toysh-posix:304	sh	sh-extension
-var-num:27	sh	messages
-var-op-strip:158	sh	var-ops
-var-op-strip:180	sh	var-ops
-var-op-strip:342	sh	var-ops
-var-op-test:450	sh	var-ops
-var-sub-quote:178	sh	sh-extension
-vars-special:73	sh	messages
-word-split:540	sh	sh-extension
-word-split:621	sh	sh-extension
-word-split:668	sh	sh-extension
-word-split:712	sh	sh-extension
-word-split:765	sh	sh-extension
-word-split:881	sh	sh-extension
-alias:287	zsh	misc
-arith:789	zsh	grammar
-array-assign:267	zsh	subscripts
-array-assoc:159	zsh	assoc-order
-array-assoc:336	zsh	assoc-order
-array-assoc:540	zsh	printf-v
-array-sparse:187	zsh	subscripts
-array-sparse:208	zsh	subscripts
-array-sparse:791	zsh	subscripts
-assign:596	zsh	misc
-assign-extended:438	zsh	listings
-ble-idioms:70	zsh	assoc-arith
-ble-idioms:347	zsh	grammar
-bool-parse:44	zsh	test-edges
-brace-expansion:22	zsh	braces
-brace-expansion:280	zsh	braces
-brace-expansion:471	zsh	braces
-bugs:88	zsh	grammar
-bugs:105	zsh	nul
-bugs:276	zsh	assoc-arith
-bugs:323	zsh	subscripts
-builtin-bracket:144	zsh	test-edges
-builtin-dirs:44	zsh	usage-status
-builtin-printf:557	zsh	printf-range
-builtin-printf:1111	zsh	printf-range
-builtin-printf:1192	zsh	printf-range
-builtin-process:35	zsh	misc
-builtin-process:143	zsh	too-many
-builtin-process:218	zsh	too-many
-builtin-process:363	zsh	misc
-builtin-read:619	zsh	read-split
-builtin-read:736	zsh	read-options
-builtin-set:65	zsh	fatal-status
-builtin-set:341	zsh	dollar-dash
-builtin-special:286	zsh	special-builtins
-builtin-trap:134	zsh	listings
-builtin-trap:286	zsh	listings
-builtin-trap:529	zsh	int-trap
-builtin-trap-bash:20	zsh	listings
-builtin-trap-bash:38	zsh	listings
-builtin-umask:109	zsh	too-many
-command-sub:123	zsh	grammar
-dbracket:332	zsh	grammar
-fatal-errors:83	zsh	fatal-status
-fatal-errors:161	zsh	fatal-status
-for-expr:96	zsh	grammar
-glob:260	zsh	locale
-nul-bytes:5	zsh	nul
-nul-bytes:27	zsh	nul
-quote:240	zsh	quoting
-redirect:38	zsh	fd-move
-regex:116	zsh	regex
-regex:397	zsh	regex
-regex:477	zsh	regex
-regex:611	zsh	regex
-sh-options:7	zsh	dollar-dash
-sh-options:15	zsh	dollar-dash
-sh-usage:73	zsh	invocation
-sh-usage:134	zsh	invocation
-sh-usage:171	zsh	locale
-sh-usage:362	zsh	fatal-status
-tilde:41	zsh	tilde
-toysh:93	zsh	braces
 toysh-posix:304	zsh	empty-fields
 toysh-posix:374	zsh	usage-status
+toysh:93	bash	bash-home
+toysh:93	zsh	braces
+type-compat:122	bash	assoc-order
+var-num:27	sh	messages
+var-op-bash:458	bash	assoc-order
+var-op-bash:488	bash	assoc-order
 var-op-len:223	zsh	locale
 var-op-patsub:104	zsh	var-ops
 var-op-patsub:127	zsh	braces
 var-op-patsub:245	zsh	locale
+var-op-strip:158	sh	dash-quirk
 var-op-strip:158	zsh	var-ops
-vars-special:110	zsh	special-vars
-vars-special:180	zsh	special-vars
-vars-special:506	zsh	lineno
+var-op-strip:180	sh	dash-quirk
+var-op-strip:342	sh	dash-quirk
+var-op-test:450	sh	dash-quirk
+var-ref:200	bash	at-ops
+var-sub-quote:178	sh	sh-extension
+vars-special:576	bash	zsh-names
 vars-special:590	zsh	underscore
 vars-special:662	zsh	underscore
 vars-special:715	zsh	underscore
+vars-special:73	sh	messages
+vars-special:96	bash	history
+word-eval:18	bash	bash-home
+word-split:18	bash	bash-home
+word-split:519	bash	zsh-names
+word-split:540	sh	sh-extension
+word-split:621	sh	sh-extension
+word-split:668	bash	zsh-names
+word-split:668	sh	sh-extension
+word-split:712	bash	zsh-names
+word-split:712	sh	sh-extension
 word-split:712	zsh	empty-fields
-xtrace:49	zsh	nul
+word-split:765	bash	zsh-names
+word-split:765	sh	sh-extension
+zsh-assoc:21	bash	assoc-order
 zsh-assoc:21	zsh	assoc-order
