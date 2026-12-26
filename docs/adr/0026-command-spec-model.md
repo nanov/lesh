@@ -605,6 +605,27 @@ front is the end of a name, whatever its case; any other is a whole name
 - A provider the user wrote is left alone, and so is a shell function's answer.
 - There is no field for it in the Lua table yet.
 
+## Options from the manual page (#407)
+
+`foo -` and Tab, where no provider and no fish file knows `foo`: the options are read
+from its manual page. No program runs for it, neither `foo --help` nor `man`: an
+unknown program asked for its help may do something else. The source of the page is
+read as text (`src/ui/man_options.cpp`); mdoc, the man macros and what pandoc,
+docbook, pod2man and go-md2man write are understood. Each option comes with the first
+sentence about it. On the machine it was written on, 1821 of 3189 pages gave
+options; most of the others are about formats, functions and subcommands without any.
+
+- **Which page.** `$PATH` finds the file, and `share/man` beside its `bin` has the
+  page, or beside the `bin` a link leads to. So it is the page of the program that
+  would run. `cargo build -` looks for `cargo-build` first.
+- **When.** Never on a key. The Tab waits as it does for git (#475), the idle work
+  finds and reads the page, and the list opens. A page is kept for the session and in
+  the spec cache as `<command>.man`. One that was missing is looked for again after
+  the next command.
+- **Not read:** compressed pages, pages over 2 MiB, and pages on a disk that may not
+  answer. The command then has no options, as before.
+- git is left out: its own source has said what it knows.
+
 ## Completion functions of the shell (#487)
 
 bash's completion files register functions with `complete`, and Tab asks them. A

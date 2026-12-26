@@ -54,6 +54,7 @@ namespace lesh::ui {
 class fish_completions;
 class git_completion;
 class git_refs;
+class man_options;
 class provider_sink;
 class suitable_files;
 
@@ -82,6 +83,7 @@ enum class provider_source : std::uint8_t {
 	core = 2,      // hand-written, shipped
 	fish = 3,      // a fish completion file
 	fallback = 4,  // the user's `*` provider
+	man = 5,       // the options of its manual page (#407)
 };
 
 // What a provider is asked.
@@ -303,7 +305,8 @@ public:
 	using owe_fn = void (*)(void* userdata) noexcept;
 	void on_work(owe_fn owe, void* userdata) noexcept;
 	bool idle_step();
-	// Reads one more piece of a large repository (#407), false when none is owed.
+	// Reads one more piece of a large repository or a manual page (#407), false when
+	// none is owed.
 	// It starts no program, so it need not wait for one that runs.
 	bool read_step();
 	// `ready` is called when a source that a completion waits for has its answer.
@@ -344,9 +347,12 @@ private:
 	tl::unique<fish_completions> _fish;
 	tl::unique<git_completion> _git;
 	tl::unique<git_refs> _refs;
+	tl::unique<man_options> _man;            // made by the first `-` nobody else knows
 	tl::unique<suitable_files> _suitable;  // made by the first list of files
 	owe_fn _owe = nullptr;
 	void* _owe_userdata = nullptr;
+	owe_fn _source_done = nullptr;
+	void* _source_done_userdata = nullptr;
 	lesh_registry* _editor = nullptr;
 	std::size_t _lookups = 0;
 };

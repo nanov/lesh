@@ -3,6 +3,7 @@
 #include "ui/fish_completion.h"
 #include "ui/git_completion.h"
 #include "ui/git_refs.h"
+#include "ui/man_options.h"
 #include "ui/spec_completion.h"
 #include "ui/suitable_files.h"
 
@@ -165,6 +166,8 @@ void provider_registry::on_work(owe_fn owe, void* userdata) noexcept {
 void provider_registry::on_source_done(owe_fn ready, void* userdata) noexcept {
 	_git->on_changes(ready, userdata);
 	_refs->on_read(ready, userdata);
+	_source_done = ready;
+	_source_done_userdata = userdata;
 }
 
 std::string_view provider_registry::suitable_for(const provider_request& request) {
@@ -173,7 +176,7 @@ std::string_view provider_registry::suitable_for(const provider_request& request
 	return _suitable->for_word(request);
 }
 
-bool provider_registry::read_step() { return _refs->step(); }
+bool provider_registry::read_step() { return _refs->step() || (_man != nullptr && _man->step()); }
 
 void provider_registry::word_begins(const provider_request& request) {
 	if (request.command() == "git")
@@ -189,6 +192,8 @@ void provider_registry::command_boundary() noexcept {
 		_fish->command_boundary();
 	_git->command_boundary();
 	_refs->command_boundary();
+	if (_man != nullptr)
+		_man->command_boundary();
 }
 
 bool provider_registry::dispatch(const provider_request& request, provider_sink& sink,
@@ -223,6 +228,19 @@ bool provider_registry::dispatch(const provider_request& request, provider_sink&
 	if (_fallback.live() && _fallback.ask(request, sink)) {
 		source = provider_source::fallback;
 		return true;
+	}
+	// THE MANUAL PAGE, for an option of a command nobody knows (#407). Git's own
+	// source has said what there is to say of git.
+	if (request.prefix.starts_with('-') && _owe != nullptr && command != "git") {
+		if (_man == nullptr) {
+			_man = tl::make_unique<man_options>();
+			_man->on_work(_owe, _owe_userdata);
+			_man->on_read(_source_done, _source_done_userdata);
+		}
+		if (_man->complete(request, sink)) {
+			source = provider_source::man;
+			return true;
+		}
 	}
 	return false;
 }
