@@ -1384,6 +1384,7 @@ struct expander::flag_spec {
 	bool extended_glob = false;  // *
 	// Joining and splitting.
 	bool has_join = false;
+	bool join_is_pattern = false;  // (~j.|.)
 	std::string_view join;
 	bool has_split = false;
 	std::string_view split;
@@ -4563,6 +4564,7 @@ syntax::ansi_c_step expander::decode_escape(std::string_view body, size_t at) co
 // not close - a bad substitution.
 bool expander::parse_parameter_flags(std::string_view body, flag_spec& f, size_t& at) noexcept {
 	bool print_escapes = false;  // p
+	bool pattern_arguments = false;  // ~; only (j)'s is built
 	// zsh's: nothing is 0, and a minus sign is dropped.
 	const auto arithmetic = [&](std::string_view expr, int64_t& value) {
 		if (evaluate_arithmetic(expr, value, true, arith_blank_zero) != expansion_status::ok)
@@ -4617,7 +4619,7 @@ bool expander::parse_parameter_flags(std::string_view body, flag_spec& f, size_t
 			case '*': f.extended_glob = true; break;
 			case 'm': break;  // widths: every character is one wide here
 			case 'p': print_escapes = true; break;
-			case '~': break;  // pattern arguments: not built, read as text
+			case '~': pattern_arguments = !pattern_arguments; break;
 			case 'z': f.lex = true; break;
 			case 'f': f.has_split = true; f.split = "\n"; break;
 			case 'F': f.has_join = true; f.join = "\n"; break;
@@ -4626,6 +4628,7 @@ bool expander::parse_parameter_flags(std::string_view body, flag_spec& f, size_t
 				if (!flag_argument(body, at, print_escapes, true, f.join))
 					return false;
 				f.has_join = true;
+				f.join_is_pattern = pattern_arguments;
 				break;
 			case 's':
 				if (!flag_argument(body, at, print_escapes, true, f.split))
@@ -6584,7 +6587,12 @@ operated:
 	// `x=${(f)y}` keeps the newlines (#347). A level inside it is a list.
 	const bool one_string = !ctx.fields && !ctx.in_braces;
 	const bool splitting = !one_string && (f.has_split || split_switch == 1);
-	if (!joined && is_array && (one_string || f.has_join || (splitting && !f.at))) {
+	// `${(~j.|.)a}`: the string between the words is a pattern and the words are
+	// not (#347), so they are kept apart until they are written.
+	const bool pattern_join =
+		f.join_is_pattern && is_array && !ctx.double_quoted && !_keep_elements && !splitting && !f.lex &&
+		!f.eval && !(glob_switch == 1 || (glob_switch != 0 && _options.on(zsh_opt::opt::globsubst)));
+	if (!pattern_join && !joined && is_array && (one_string || f.has_join || (splitting && !f.at))) {
 		const std::string_view w = join_words(words, f.has_join ? f.join : ifs_first);
 		words.truncate(0);
 		words.push(w);
@@ -6793,7 +6801,7 @@ operated:
 		split_done = true;
 	}
 	// 18: unique - the first of equal words kept.
-	if (f.unique && words.size() > 1) {
+	if (f.unique && !pattern_join && words.size() > 1) {
 		const auto count = static_cast<uint32_t>(words.size());
 		tl::vector<uint32_t> repeats;
 		find_repeats(count, 0, count, [&words](uint32_t i) { return words[i]; }, repeats);
@@ -6813,7 +6821,7 @@ operated:
 	// pairs, the index breaking ties, so the order is total and nothing
 	// allocates (std::stable_sort would, and the release link has no
 	// operator new for it).
-	if (f.sort && is_array && words.size() > 1) {
+	if (f.sort && !pattern_join && is_array && words.size() > 1) {
 		if (f.sort_index) {
 			if (f.sort_descending)
 				std::reverse(words.begin(), words.end());
@@ -6945,6 +6953,19 @@ operated:
 		});
 	}
 
+	if (pattern_join) [[unlikely]] {
+		if (has_pattern_characters(f.join, glob_characters()))
+			_field_globbable = true;
+		for (size_t i = 0; i < words.size(); ++i) {
+			if (i > 0) {
+				note_alternatives(f.join, ctx);
+				append(f.join);
+			}
+			append_quoted(words[i], ctx);
+		}
+		_field_started = true;
+		return true;
+	}
 	const bool glob = glob_switch == 1 || (glob_switch != 0 && _options.on(zsh_opt::opt::globsubst));
 	const bool separate = at_flag || split_done || (f.eval && words.size() != 1 && !ctx.double_quoted);
 	if (f.quote != 0 && !ctx.double_quoted) {

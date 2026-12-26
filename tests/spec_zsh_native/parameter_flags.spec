@@ -136,3 +136,19 @@ a=(x '' y); print -l F${(o)^a}G F${(@)^a}G "F${(@)^a}"; a=(); print -l q${(o)^a}
 
 --- ^ behind flags with arguments that hold one
 a=(x y); print -l q${(j:^:)a}q q${(j:)^:)a}q q${(U)a:#(X|Y)^x}q q${(l:5::^:)^a}q ${(r:3::-:)^a}q; s=a,,b; print -l q${(s:,:)^s}q q${(@s:,:)^s}q; s="a b"; print -l q${(U)=^s}q q${(U)^=s}q
+
+--- foo=("|" "?"); (( "|" = ${(j.|.)foo} )) && print 1; (( "|" = ${(j.|.)~
+foo=("|" "?"); [[ "|" = ${(j.|.)foo} ]] && print 1; [[ "|" = ${(j.|.)~foo} ]] && print 2; [[ "|" = ${(~j.|.)foo} ]] && print 3; [[ "|" = ${(~~j.|.)foo} ]] && print 4; [[ "|" = ${(j.|.~)foo} ]] && print 5
+[[ "x" = ${(j.|.)foo} ]] && print 6; [[ "x" = ${(j.|.)~foo} ]] && print 7; [[ "x" = ${(~j.|.)foo} ]] && print 8;  [[ "x" = ${(~~j.|.)foo} ]] && print 9; [[ "x" = ${(j.|.~)foo} ]] && print 10
+
+--- a=(b\* c); (( bx == ${(~j.|.)a} )) && print 1; (( 'b*' == ${(~j.|.)a} 
+a=(b\* c); [[ bx == ${(~j.|.)a} ]] && print 1; [[ 'b*' == ${(~j.|.)a} ]] && print 2; [[ c == ${(~j.|.)a} ]] && print 3; case c in ${(~j.|.)a}) print 4;; esac; case bq in ${(~j.|.)a}) print 5;; esac; case bq in ${(~j.|.)~a}) print 6;; esac; print ${${:-bx}:#${(~j.|.)a}}
+
+--- a=(foo 'b*r' baz); for x in foo bar 'b*r' baz qux; do (( $x == (${(~j:
+a=(foo 'b*r' baz); for x in foo bar 'b*r' baz qux; do [[ $x == (${(~j:|:)a}) ]] && print "$x"; done; print ${(M)${(s: :)${:-foo bar b*r qux}}:#(${(~j:|:)a})}; y=${(~j:|:)a}; print -r -- $y; print -r -- "${(~j:|:)a}"; case foobaz in ${(~j:|:)a}) print pre;; esac; print ${${:-foobar}#(${(~j:|:)a})}
+
+--- touch a1 a2 b1; x=(a b); print (${(~j:|:)x})1; print ${(~j:*:)x(1)}; x
+touch a1 a2 b1; x=(a b); print (${(~j:|:)x})1; print ${(~j:*:)x[1]}; x=(a 1); print ${(~j:*:)x}; x=(a 2); print ${(~j:?:)x} ; print ${(~j::)x}; x=(b a b); print (${(~j:|:ou)x})1; setopt extendedglob; print ^(${(~j:|:)x})*(N)
+
+--- x=(); (( '' == ${(~j:|:)x} )) && print e; x=(one); (( one == ${(~j:|:)
+x=(); [[ '' == ${(~j:|:)x} ]] && print e; x=(one); [[ one == ${(~j:|:)x} ]] && print o; set -- p q; [[ q == ${(~j:|:)@} ]] && print q; [[ Q == ${(U~j:|:)@} ]] && print Q; s=u,v; [[ v == ${(~j:|:s:,:)s} ]] && print v; typeset -A h=(k 1 l 2); [[ l == ${(k~j:|:)h} ]] && print l
