@@ -1432,10 +1432,10 @@ bool expander::emit_elements(array_view elements, uint32_t first, uint32_t last,
 	if (!ctx.split) {
 		// One value: "$f", x=$f, x="$f[@]" - joined by IFS's first character, as
 		// "$*" is, so `IFS=:; echo "$f"` prints `a:b`. bash's `[@]` by a space.
-		const char joiner = value_joiner(as_fields);
+		const std::optional<char> joiner = value_joiner(as_fields);
 		for (uint32_t i = first; i < last; ++i) {
-			if (i > first && joiner != '\0')
-				append_value(std::string_view(&joiner, 1), ctx);
+			if (i > first && joiner)
+				append_value(std::string_view(&*joiner, 1), ctx);
 			append_value(elements[i], ctx);
 		}
 		_field_started = true;
@@ -3724,15 +3724,15 @@ bool expander::slice_arguments(const substring_bounds& b, size_t& first,
 // where there is one value to make (`x=${@...}`, `x="${@...}"`), and split
 // unquoted, and glob-eligible unquoted as any value is (#213, #245). "${@...}"
 // with no parameters is no field at all, as "$@" is.
-char expander::value_joiner(bool at) const noexcept {
+std::optional<char> expander::value_joiner(bool at) const noexcept {
 	if (at && _options.on(zsh_opt::opt::basharrays))
 		return ' ';
 	const std::string_view ifs = _params.ifs();
-	return ifs.empty() ? '\0' : ifs[0];
+	return ifs.empty() ? std::nullopt : std::optional{ifs[0]};
 }
 
 template <class Each>
-void expander::each_argument(char joiner, expand_context ctx, tl::arena_array<std::string_view>& out,
+void expander::each_argument(std::optional<char> joiner, expand_context ctx, tl::arena_array<std::string_view>& out,
                              bool& nothing, Each&& each) noexcept {
 	const size_t count = _params.positional_count();
 	if (ctx.double_quoted && ctx.fields && count == 0) {
@@ -3756,8 +3756,8 @@ void expander::each_argument(char joiner, expand_context ctx, tl::arena_array<st
 				finish_field(out);  // one field each
 			each(arg, into_field);
 		} else if (!ctx.split) {
-			if (i > 1 && joiner != '\0')
-				append_value(std::string_view(&joiner, 1), ctx);
+			if (i > 1 && joiner)
+				append_value(std::string_view(&*joiner, 1), ctx);
 			each(arg, into_field);
 		} else {
 			if (i > 1) {
@@ -8086,13 +8086,13 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 						// joins - the field list `"$@"` would make has nowhere to go, and
 						// keeping only the last field is what the old flag did (`x=$@`
 						// assigned `c`).
-						const char joiner = arguments_joiner(p.name, p.op, ctx);
+						const std::optional<char> joiner = arguments_joiner(p.name, p.op, ctx);
 						for (size_t i = first; i < last; ++i) {
 							std::string_view arg;
 							if (!argument(i, arg))
 								continue;
-							if (i > first && joiner != '\0')
-								append_value(std::string_view(&joiner, 1), ctx);
+							if (i > first && joiner)
+								append_value(std::string_view(&*joiner, 1), ctx);
 							append_value(arg, ctx);
 						}
 						_field_started = true;
@@ -9141,7 +9141,7 @@ std::string_view expander::expand_to_value(std::string_view text,
 		op = param_op::none;
 }
 
-[[gnu::noinline]] char expander::arguments_joiner(std::string_view name, param_op op,
+[[gnu::noinline]] std::optional<char> expander::arguments_joiner(std::string_view name, param_op op,
                                                   expand_context ctx) const noexcept {
 	return value_joiner(name == "@" && (op == param_op::none || !ctx.double_quoted));
 }

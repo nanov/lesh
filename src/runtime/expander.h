@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <cstring>
 #include <span>
+#include <optional>
 #include <string_view>
 
 namespace lesh::runtime {
@@ -977,16 +978,16 @@ private:
 	// are: `each(arg, sink)` puts what the operator makes of `arg` into `sink`.
 	// Shared by the replacement and the trims.
 	template <class Each>
-	void each_argument(char joiner, expand_context ctx, tl::arena_array<std::string_view>& out,
+	void each_argument(std::optional<char> joiner, expand_context ctx, tl::arena_array<std::string_view>& out,
 	                   bool& nothing, Each&& each) noexcept;
 	// What goes between arguments or elements that become one value: $IFS's
 	// first character, or in bash a space for `$@` and `${a[@]}` (`at`), but
 	// not for one with an operator inside double quotes.
 	// '\0' for nothing.
-	[[nodiscard]] char value_joiner(bool at) const noexcept;
+	[[nodiscard]] std::optional<char> value_joiner(bool at) const noexcept;
 	void settle_arguments_operator(std::string_view name, param_op& op, bool& colon,
 	                               expand_context ctx) noexcept;
-	[[nodiscard]] char arguments_joiner(std::string_view name, param_op op,
+	[[nodiscard]] std::optional<char> arguments_joiner(std::string_view name, param_op op,
 	                                    expand_context ctx) const noexcept;
 	[[nodiscard]] size_t square_arithmetic(std::string_view text, size_t at, expand_context ctx,
 	                                       tl::arena_array<std::string_view>& out,
