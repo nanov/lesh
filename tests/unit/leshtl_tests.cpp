@@ -1010,6 +1010,8 @@ constexpr std::string_view kMigrated[] = {
 	// leshnici's builtins, prompt modules and jump as whole directories since
 	// #350 stage 6c; their files that were clean on 2026-12-19 were listed here.
 	"src/leshnici/coreutils/",
+	// take and extract (#418), clean from its first commit.
+	"src/leshnici/functions/",
 	"src/leshnici/jump/",
 	"src/leshnici/prompt/",
 	// Clean on 2026-12-19, when stage 1 measured the tree file by file.

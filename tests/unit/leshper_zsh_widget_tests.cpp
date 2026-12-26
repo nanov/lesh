@@ -523,6 +523,26 @@ TEST(LeshperUpSearch, TheArrowsAreTheQueryWalkAndControlPNIsThePlainOne) {
 	EXPECT_EQ(action(*emacs, "<C-p>"), "up_line_or_history");
 }
 
+// #418: what oh-my-zsh's lib/key-bindings binds and lesh had no key for.
+TEST(LeshperZshWidgets, TheTerminalsOwnKeysAreBoundInBothInsertingKeymaps) {
+	state s;
+	const auto action = [&](std::string_view map, std::string_view notation) -> std::string {
+		std::string keys;
+		EXPECT_TRUE(parse_key_notation(notation, keys));
+		const lesh::tl::small_string* bound = context_of(s).keymaps().find(map)->action_for(keys);
+		return bound == nullptr ? std::string{"<unbound>"} : std::string{bound->view()};
+	};
+	for (const std::string_view map : {keymap_registry::emacs, keymap_registry::vi_insert}) {
+		EXPECT_EQ(action(map, "<C-Right>"), "accept_suggestion_or_forward_word");
+		EXPECT_EQ(action(map, "<C-Left>"), "backward_word");
+		EXPECT_EQ(action(map, "<C-Del>"), "kill_word");
+		EXPECT_EQ(action(map, "<PageUp>"), "up_line_or_history");
+		EXPECT_EQ(action(map, "<PageDown>"), "down_line_or_history");
+	}
+	EXPECT_EQ(action(keymap_registry::emacs, "<A-Left>"), "backward_word");
+	EXPECT_EQ(action(keymap_registry::vi_insert, "<A-Left>"), "<unbound>");
+}
+
 TEST(LeshperUpSearch, TheTypedTextGoesOnceWithTheQuestionThatStartsTheWalk) {
 	widget_host door;
 	door.history = {"git status", "ls", "make git", "git commit"};

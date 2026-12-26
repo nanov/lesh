@@ -771,6 +771,8 @@ private:
 	// there is neither.
 	int load_function(std::string_view name, const tl::string& file, bool ksh_style,
 	                  bool no_aliases);
+	void settle_extension(builtin_lookup& found, char** argv,
+	                      std::span<const std::string_view> assignments, const command_prefix& cmd);
 	// The file `name` loads from (`dir`, then $fpath when `fpath_too` or no
 	// `dir`), or empty; and the directory an autoload stub was given.
 	tl::string find_function_file(std::string_view name, std::string_view dir, bool fpath_too);

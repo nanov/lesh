@@ -308,6 +308,8 @@ constexpr widget_row kLine[] = {
 	{"push-input", "push_line"},
 	{"vi-kill-eol", "vi_delete_to_line_end"},
 	{"yank", "yank"},
+	{"insert-last-word", "insert_last_word"},
+	{"copy-prev-shell-word", "copy_previous_shell_word"},
 	{"undo", "undo"},
 	{"vi-undo-change", "undo"},
 	{"redo", "redo"},
@@ -341,6 +343,7 @@ constexpr widget_row kLine[] = {
 	{"reverse-menu-complete", "reverse_menu_complete"},
 	{"clear-screen", "clear_screen"},
 	{"edit-command-line", "edit_command_line"},
+	{"sudo-command-line", "toggle_sudo"},  // oh-my-zsh's
 	// zsh-autosuggestions' widgets, which lesh's native suggestion answers
 	{"autosuggest-accept", "accept_autosuggestion"},
 	{"autosuggest-clear", "dismiss_autosuggestion"},
@@ -430,7 +433,7 @@ constexpr std::string_view kKnown[] = {
 	"reverse-menu-complete", "run-help", "select-a-blank-word", "select-a-shell-word",
 	"select-a-word", "select-in-blank-word", "select-in-shell-word", "select-in-word",
 	"self-insert", "self-insert-unmeta", "send-break", "set-local-history",
-	"set-mark-command", "spell-word", "split-undo", "transpose-chars", "transpose-words",
+	"set-mark-command", "spell-word", "split-undo", "sudo-command-line", "transpose-chars", "transpose-words",
 	"undefined-key", "undo", "universal-argument", "up-case-word", "up-history", "up-line",
 	"up-line-or-beginning-search", "up-line-or-history", "up-line-or-search", "vi-add-eol",
 	"vi-add-next", "vi-backward-blank-word", "vi-backward-blank-word-end",

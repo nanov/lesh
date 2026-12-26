@@ -12373,3 +12373,112 @@ TEST(UiPty, BindkeyInACommandSubstitution) {
 	                             "four:\"^I\" expand-or-complete", "five:bindkey -A emacs main", "no such keymap"})
 		EXPECT_NE(shell.seen().find(expected), std::string::npos) << expected << ": saw: " << shell.seen();
 }
+
+// #418: the keys oh-my-zsh's lib/key-bindings gives, as a terminal sends them.
+TEST(UiPtyExecution, TheWordKeysAndTheLastWordOfTheCommandBefore) {
+	for (const char* execution : kExecutionModes) {
+		const std::string where = mode_name(execution);
+		const scratch_home home{kRc};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << where;
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << where << shell.seen();
+		shell.type("true first 'second word'; echo ran-$((1 + 1))\r");
+		ASSERT_TRUE(shell.wait_for("ran-2")) << where << shell.seen();
+		shell.type("echo a 'b c' >/dev/null; true 'last one'; echo $((1 + 2))-ran\r");
+		ASSERT_TRUE(shell.wait_for("3-ran")) << where << shell.seen();
+		shell.type("true x 'y z'\r");
+		// Once, twice, and with a count.
+		shell.type("echo \"[\"\x1b.\"]\"\r");
+		ASSERT_TRUE(shell.wait_for("[y z]")) << where << shell.seen();
+		shell.type("echo two \x1b.\x1b.\x1b.\r");
+		ASSERT_TRUE(shell.wait_for("two 3-ran")) << where << shell.seen();
+		// The key after something else was typed starts from the newest again.
+		shell.type("echo at \x1b.- \x1b.\r");
+		ASSERT_TRUE(shell.wait_for("at 3-ran- 3-ran"))
+			<< where << shell.seen();
+		// A shell word again, and Ctrl-Left over it, Ctrl-Delete, Ctrl-Right.
+		shell.type("echo 'p q'\x1bm\r");
+		ASSERT_TRUE(shell.wait_for("p qp q")) << where << shell.seen();
+		shell.type("echo k1 k2 k3\x1b[1;5D\x1b[1;5DX\x1b[1;5CY\x1b[3;5~\r");
+		ASSERT_TRUE(shell.wait_for("k1 Xk2Y")) << where << shell.seen();
+		EXPECT_EQ(shell.count_of("Xk2Y k3"), 0u) << where << shell.seen();
+		shell.type("zzz\x15\x1b[5~\x1b[5~\r");   // PageUp twice: the echo of 'p q'
+		ASSERT_TRUE(shell.wait_for("p qp q", 2)) << where << shell.seen();
+	}
+}
+
+// What the user binds or defines wins over these, a key and a widget alike.
+TEST(UiPty, AConfigsOwnKeyWinsOverTheLastWordKey) {
+	const scratch_home home{std::string{kRc}
+	                        + "mine() { LBUFFER+=mine; }; zle -N mine; bindkey '^[.' mine\n"
+	                          "twice() { zle insert-last-word; zle insert-last-word; }\n"
+	                          "zle -N twice; bindkey '^Xt' twice\n"
+	                          "bindkey '^Xw' insert-last-word; bindkey '^[m' copy-prev-shell-word\n"};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.wait_for(kPrompt)) << shell.seen();
+	EXPECT_EQ(shell.count_of("no lesh equivalent"), 0u) << shell.seen();
+	shell.type("true older\r");
+	shell.type("true newer\r");
+	shell.type("echo is-\x1b.\r");
+	ASSERT_TRUE(shell.wait_for("is-mine")) << shell.seen();
+	shell.type("true newest\r");
+	shell.type("echo w-\x18w\r");
+	ASSERT_TRUE(shell.wait_for("w-newest")) << shell.seen();
+	shell.type("echo t-\x18t\r");
+	ASSERT_TRUE(shell.wait_for("t-newest")) << shell.seen();
+}
+
+// #418: `take` and `extract` at a prompt: the directory is the shell's, a Ctrl-C
+// ends the program under `extract` and leaves the shell where it was.
+TEST(UiPtyExecution, TakeAndExtractAreTheShellsOwn) {
+	for (const char* execution : kExecutionModes) {
+		const std::string where = mode_name(execution);
+		const scratch_home home{std::string{kRc}
+		                        + "cd \"$HOME\"; mkdir -p bin; echo x >slow.tar; echo ${#functions}-functions\n"
+		                          "print '#!/bin/sh\\n[ \"$1\" = --version ] && exit\\necho up-$((1 + 1))\\nexec sleep 30' >bin/tar\n"
+		                          "chmod +x bin/tar; path=($HOME/bin $path)\n"};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << where << shell.seen();
+		EXPECT_NE(shell.seen().find("0-functions"), std::string::npos) << where << shell.seen();
+		shell.type("take new/deep; echo in-${PWD#$HOME/}\r");
+		ASSERT_TRUE(shell.wait_for("in-new/deep")) << where << shell.seen();
+		shell.type("cd ~; extract slow.tar; echo not-reached\r");
+		ASSERT_TRUE(shell.wait_for("up-2")) << where << shell.seen();
+		shell.type("\x03");
+		shell.type("echo st=$? at-${PWD#$HOME}-$((1 + 1))\r");
+		ASSERT_TRUE(shell.wait_for("st=130 at--2")) << where << shell.seen();
+	}
+}
+
+// #418: oh-my-zsh's sudo key, bound to its own widget name without the plugin.
+// `sudo` is a program of the test's, which says what it was asked to run.
+TEST(UiPtyExecution, TheSudoKeyTakesTheLineOrTheCommandBefore) {
+	for (const char* execution : kExecutionModes) {
+		const std::string where = mode_name(execution);
+		const scratch_home home{std::string{kRc}
+		                        + "mkdir -p \"$HOME/bin\"; path=($HOME/bin $path)\n"
+		                          "print '#!/bin/sh\\necho \"root:$*:\"' >$HOME/bin/sudo; chmod +x $HOME/bin/sudo\n"
+		                          "EDITOR='ed -s'; bindkey '\\e\\e' sudo-command-line\n"};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << where << shell.seen();
+		shell.type("echo hi\x1b\x1b there\r");
+		ASSERT_TRUE(shell.wait_for("root:echo hi there:")) << where << shell.seen();
+		shell.type("echo plain-$((1 + 1))\r");
+		ASSERT_TRUE(shell.wait_for("plain-2")) << where << shell.seen();
+		shell.type("\x1b\x1b\r");
+		ASSERT_TRUE(shell.wait_for("root:echo plain-2:")) << where << shell.seen();
+		shell.type("ed /x\x1b\x1b\r");
+		ASSERT_TRUE(shell.wait_for("root:-e /x:")) << where << shell.seen();
+	}
+}
+
+// The plugin itself, or any widget of that name, is the one the key runs.
+TEST(UiPty, AConfigsOwnSudoWidgetWins) {
+	const scratch_home home{std::string{kRc}
+	                        + "sudo-command-line() { LBUFFER=\"echo own $LBUFFER\"; }\n"
+	                          "zle -N sudo-command-line; bindkey '\\e\\e' sudo-command-line\n"};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.wait_for(kPrompt)) << shell.seen();
+	shell.type("word\x1b\x1b\r");
+	ASSERT_TRUE(shell.wait_for("own word")) << shell.seen();
+}

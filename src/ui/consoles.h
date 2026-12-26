@@ -39,6 +39,7 @@ namespace lesh::ui {
 inline constexpr const char* session_action_names[] = {
 	"accept_line", "cancel_line", "end_of_file", "prompt_tick", "directory_picker",
 	"edit_command_line", "copy_to_clipboard", "copy_kill_to_clipboard",
+	"insert_last_word", "copy_previous_shell_word", "toggle_sudo",
 };
 
 // The widgets zsh's editor runs by itself (#488), a bit each in this order.

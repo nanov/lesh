@@ -11759,12 +11759,10 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 	// whether it is special, whether it is a builtin at all, which executor
 	// builtin it is, whether it writes and which handler runs it.
 	builtin_lookup builtin = find_builtin(_state, argv[0]);
-	if (builtin.extension &&
-	    extension_declines(_state, argv.data(), {assignments.data(), assignments.size()},
-	                       cmd.standard_path)) [[unlikely]]
-		builtin = {};  // the external's to answer (#436)
 	if (cmd.external) [[unlikely]]
 		builtin = {};
+	else if (builtin.extension) [[unlikely]]
+		settle_extension(builtin, argv.data(), {assignments.data(), assignments.size()}, cmd);
 
 	// `set -x` traces the command once, HERE - before the search order decides
 	// whether this is a function, a builtin or a PATH lookup, so every one of them
@@ -12016,6 +12014,23 @@ int tree_walking_executor::run_found_command(const tree& t, node_index n, tl::ar
 	return run_external_command(t, n, blocks, argv, assignments, cmd);
 }
 
+// What an extension builtin's name is for this call: the external's to answer
+// (#436), or a function of lesh's own (#418), defined here unless the shell has
+// one of that name. `command` runs no function, so to it the name is an external.
+[[gnu::noinline]] void tree_walking_executor::settle_extension(
+	builtin_lookup& found, char** argv, std::span<const std::string_view> assignments,
+	const command_prefix& cmd) {
+	if (extension_declines(_state, argv, assignments, cmd.standard_path)) {
+		found = {};
+		return;
+	}
+	if (!extension_is_own_function(_state, argv[0]))
+		return;
+	found = {};
+	if (!cmd.present && !_state.has_function(argv[0]))
+		(void)load_function(argv[0], {}, false, true);
+}
+
 [[gnu::noinline]] int tree_walking_executor::run_external_command(
 	const tree& t, node_index n, tl::arena_blocks& blocks, tl::arena_array<char*>& argv,
 	tl::arena_array<std::string_view>& assignments, const command_prefix& cmd) {
@@ -12243,12 +12258,10 @@ int tree_walking_executor::run_pipeline_stage(const tree& t, node_index stage, b
 	// written `command f` where f is only a function is an external command that
 	// will not be found - which is what dash reports for it.
 	builtin_lookup builtin = find_builtin(_state, argv[0]);
-	if (builtin.extension &&
-	    extension_declines(_state, argv.data(), {assignments.data(), assignments.size()},
-	                       cmd.standard_path)) [[unlikely]]
-		builtin = {};
 	if (cmd.external) [[unlikely]]
 		builtin = {};
+	else if (builtin.extension) [[unlikely]]
+		settle_extension(builtin, argv.data(), {assignments.data(), assignments.size()}, cmd);
 	// Looked up ONCE and carried to the call, as run_simple_command does.
 	const shell_state::function_definition* const function =
 		cmd.present ? nullptr : _state.lookup_function(argv[0]);

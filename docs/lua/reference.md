@@ -1501,6 +1501,33 @@ lesh.keymap.set("emacs", A.edit_command_line, K(K.ctrl, K.x), K(K.ctrl, K.e))
 `file` and `line` are where `lesh.keymap` bound it; a shipped binding or one
 `bind` made has neither. Rebinding a key from shell code keeps the origin it had.
 
+Keys that carry over from oh-my-zsh (#418), in emacs mode; the first three rows
+are in vi insert mode too:
+
+| Key | Action |
+|---|---|
+| Ctrl-Right, Ctrl-Left, Ctrl-Delete | `accept_suggestion_or_forward_word`, `backward_word`, `kill_word` |
+| PageUp, PageDown | `up_line_or_history`, `down_line_or_history` |
+| Shift-Tab | `reverse_menu_complete` |
+| Alt-Left | `backward_word` |
+| Alt-. and Alt-_ | `insert_last_word`: the last word of the command before; again, and it is the one of the command before that. A count takes another word: Alt-2 Alt-. the second from the end, Alt-0 Alt-. the first |
+| Alt-m | `copy_previous_shell_word`: the word before the cursor once more, `"a b"` being one word |
+
+`bindkey` knows the last two as `insert-last-word` and `copy-prev-shell-word`,
+and `bind` in bash mode the first of them as `yank-last-arg`.
+
+`toggle_sudo` puts `sudo` before the line, or takes it away. On an empty line it
+takes the command before. With `$SUDO_EDITOR`, `$VISUAL` or `$EDITOR` set,
+`vim file` becomes `sudo -e file` and back. It has no key: with one that begins
+with Esc, a single Esc waits 400 ms for the next key.
+
+```lua
+lesh.keymap.set("emacs", "escape escape", "toggle_sudo")
+```
+
+`bindkey '\e\e' sudo-command-line` does the same, and oh-my-zsh's plugin of that
+name is used instead when it is loaded.
+
 `action` is an action id (`lesh.actions.x`), an action name, or a Lua function.
 A keymap is an id or a name. What crosses into the editor is integers only: key
 codes, keymap ids and action ids. The row it writes is the one `bind` writes, so
