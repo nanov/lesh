@@ -1898,18 +1898,16 @@ TEST(UiCompletePopup, ALoneCandidateIsInsertedAndNoPopupOpens) {
 	EXPECT_EQ(s.buffer.text(), "cat readme ");
 }
 
-TEST(UiCompletePopup, EscAndCtrlEAbortLeavingTheLineAsItWasEvenAfterMoves) {
-	for (const char* abort_key : {"\x1b", "\x05"}) {
-		action_fixture fixture;
-		lesh::leshper::state s = popup_with(fixture, true, complete_enter::accept);
-		ASSERT_EQ(key(fixture, s, "pager_next", "\t"), LESH_OK);
-		ASSERT_EQ(key(fixture, s, "pager_next", "\t"), LESH_OK);
-		ASSERT_EQ(key(fixture, s, "pager_close", abort_key), LESH_OK);
-		EXPECT_FALSE(s.pager.open);
-		EXPECT_EQ(s.buffer.text(), "cat re");
-		EXPECT_NE(s.keymaps.layers.back(), "pager");
-		EXPECT_TRUE(s.pending.injected.empty()) << "abort does not run the line";
-	}
+TEST(UiCompletePopup, EscClosesLeavingTheLineAsItWasEvenAfterMoves) {
+	action_fixture fixture;
+	lesh::leshper::state s = popup_with(fixture, true, complete_enter::accept);
+	ASSERT_EQ(key(fixture, s, "pager_next", "\t"), LESH_OK);
+	ASSERT_EQ(key(fixture, s, "pager_next", "\t"), LESH_OK);
+	ASSERT_EQ(key(fixture, s, "pager_close", "\x1b"), LESH_OK);
+	EXPECT_FALSE(s.pager.open);
+	EXPECT_EQ(s.buffer.text(), "cat re");
+	EXPECT_NE(s.keymaps.layers.back(), "pager");
+	EXPECT_TRUE(s.pending.injected.empty()) << "closing does not run the line";
 }
 
 TEST(UiCompletePopup, AnInsertedCandidateIsOneUndoStep) {

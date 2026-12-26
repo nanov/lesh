@@ -1696,6 +1696,7 @@ void lay_out(cluster_pool& pool, const layout_input& in, layout& made) {
 	made.popup_over = false;
 	made.popup_stood = popup_stands::nowhere;
 	made.popup_slot = 0;
+	made.rest_hidden = false;
 	made.doc_rect = rect{};
 	made.prompt_marks.clear();
 	made.prompt_marks.aid = in.mark_aid;
@@ -2231,6 +2232,23 @@ void lay_out(cluster_pool& pool, const layout_input& in, layout& made) {
 
 	for (; next < ordered; ++next)
 		paint_float(order[next]);
+
+	// WHAT THE LIST HIDES (#492), asked before the popup is painted over it: a
+	// suggestion the user cannot read whole is not taken by a key.
+	if (in.pager != nullptr && in.pager->showing()) [[unlikely]] {
+		const int row = made.cursor_row - top + above;
+		const auto lies_over_text = [&](const rect& at) {
+			for (int y = std::max<int>(row, at.row); y < std::min<int>(above + shown, at.bottom()); ++y)
+				for (int x = std::max<int>(y == row ? made.cursor_column : 0, at.column);
+				     x < std::min<int>(in.columns, at.right()); ++x)
+					if (!(screen.at(static_cast<std::uint16_t>(y), static_cast<std::uint16_t>(x)) == blank_cell))
+						return true;
+			return false;
+		};
+		made.rest_hidden = content.content_rows - top > shown
+		                   || (!made.popup_over && lies_over_text(made.popup_rect))
+		                   || lies_over_text(made.doc_rect);
+	}
 
 	// The popup over everything, zindex 100: nothing else is open with it.
 	// Over the output (#406), it is the host's to paint, outside the frame.

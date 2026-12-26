@@ -5493,11 +5493,11 @@ TEST(UiPtyCompletion, ThePopupOpensMovesFiltersAndKeepsEntersRuleInBothModes) {
 		shell.type("\r");
 		ran("content-of-alpha");
 
-		// Ctrl-E aborts after a move: the line is as typed, so Enter runs it.
+		// A key the list has no use for closes it after a move, and Enter is the
+		// line's.
 		open_popup();
 		shell.type("\x1b[B");
-		shell.type("\x05");
-		shell.type("\r");
+		shell.type("\x15" "cat al\r");
 		ran("al: No such file");
 
 		// Typing narrows it to one, Tab moves onto it (it does not take it),
@@ -5864,6 +5864,7 @@ TEST(UiPtyCompletion, AKeyTheListDoesNotBindClosesItAndDoesItsOwnWork) {
 						 {"\x15" "echo all=$((1+1))", "all=2"},
 						 {"\x17\x17" "echo word=$((1+2))", "word=3"},
 						 {"\x1b[Hecho home=$((2+2)) ", "home=4 cat al"},
+						 {"\x1b[H\x05; echo end=$((2+3))", "end=5"},
 						 {"\x18\x10", "widget=1"},
 						 {",", "widget=1"},
 						 {"\x0f", "lua=1"}}) {
@@ -11995,6 +11996,63 @@ TEST(UiPtyAutoPopup, UpIsHistoryUntilThePopupIsEntered) {
 	ASSERT_TRUE(t.popup(2)) << t.dump();
 	t.shell.type("\x1b[B\x1b[A\r");   // in, around to the last row, take it
 	EXPECT_TRUE(t.line("cat alpha.txt")) << t.dump();
+}
+
+// Ctrl-E ends the list and takes the suggestion, but not one the popup lies on:
+// then the first Ctrl-E only closes it, and the second takes what is now to see.
+TEST(UiPtyAutoPopup, CtrlETakesTheSuggestionOnlyWhenTheListLeftItOnTheScreen) {
+	struct look {
+		const char* init;
+		const char* opens;
+		bool hides;
+	};
+	constexpr const char* kPopup = "lesh.complete{ menu = 'popup' }\n";
+	for (const look& one : std::initializer_list<look>{{"", "\t", false},
+	                                                   {kPopup, "\t", true},
+	                                                   {auto_popup_shell::kAuto, "", true},
+	                                                   {auto_popup_shell::kAuto, "\t", true}}) {
+		for (const std::uint16_t columns : {std::uint16_t{80}, std::uint16_t{30}}) {
+			auto_popup_shell t{one.init, nullptr, columns};
+			t.run("cat album.txt alpha.txt other.txt");
+			t.run("clear");
+			const std::string tail = columns == 80 ? "cat album.txt alpha.txt other.txt" : "txt other.txt";
+			const bool hides = one.hides && columns == 30;
+			// The row the suggestion ends on, and the names' rows are gone.
+			const auto plain = [&](std::string_view after) {
+				return t.until([&](const replayed_screen& s) {
+					const int row = columns == 80 ? 0 : 1;
+					const std::string text = s.row(static_cast<std::uint16_t>(row));
+					return text.ends_with(tail + std::string{after})
+					       && s.row(static_cast<std::uint16_t>(row + 1)).empty();
+				});
+			};
+			t.shell.type("cat al");
+			if (std::string_view{one.opens}.empty())
+				ASSERT_TRUE(t.popup(2)) << t.dump();
+			else {
+				if (one.init == auto_popup_shell::kAuto)
+					ASSERT_TRUE(t.popup(2)) << t.dump();
+				else
+					ASSERT_TRUE(plain("")) << t.dump();
+				t.shell.type(one.opens);
+				ASSERT_TRUE(t.until([&](const replayed_screen& s) {
+					return s.row_holding("alpha.txt") >= 0 && !s.row(columns == 80 ? 1 : 2).empty();
+				})) << t.dump();
+				t.shell.drain_for(std::chrono::milliseconds{50});
+			}
+			t.shell.type("\x05");
+			ASSERT_TRUE(plain("")) << one.init << one.opens << columns << t.dump();
+			const replayed_screen now = t.screen();
+			const auto at_the_end = [&](const replayed_screen& s) {
+				return s.row(s.cursor_row()).size() == s.cursor_column() && s.row(s.cursor_row()).ends_with("other.txt");
+			};
+			if (hides) {
+				EXPECT_FALSE(at_the_end(now)) << "it took what nobody could read: " << now.dump();
+				t.shell.type("\x05");
+			}
+			EXPECT_TRUE(t.until(at_the_end)) << one.init << one.opens << columns << t.dump();
+		}
+	}
 }
 
 TEST(UiPtyAutoPopup, EscapeClosesItUntilTheNextWord) {

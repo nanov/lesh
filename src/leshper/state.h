@@ -883,6 +883,9 @@ struct state {
 	// the line boundary - they are two halves of one thing and giving them two
 	// owners is how they drift apart. Out of `operator==` for `marks`'s reason.
 	applied_proposals proposals;
+	// The last frame did not show the whole suggestion, because an open list hid
+	// some of it (`layout::rest_hidden`). The loop's, and out of `operator==`.
+	bool suggestion_hidden = false;
 	pending_input pending;
 	pager_state pager; // #138
 	generation gen;

@@ -2365,6 +2365,9 @@ int32_t lesh_proposal_read(lesh_editor* editor, uint32_t kind, size_t index, cha
 	// order the reactor proposed in - is `applied_proposals::find`, so the rule
 	// abi.h documents has one implementation and the pager's 0, 1, 2 and the
 	// autosuggester's single candidate at 0 come out of the same code.
+	// A suggestion an open list hides is not on it (#492), until the next frame.
+	if (kind == LESH_PROPOSAL_AUTOSUGGESTION && editor->target->suggestion_hidden)
+		return LESH_ERR_NOTFOUND;
 	const proposal* const found = editor->target->proposals.find(kind, index);
 	if (found == nullptr)
 		return LESH_ERR_NOTFOUND;

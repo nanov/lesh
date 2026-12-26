@@ -3533,6 +3533,7 @@ void event_loop::render() {
 	// A swap of two layouts trades their vectors' storage, and allocates nothing.
 	swap(_previous, _next);  // layout's own: the used panel slots only
 	_have_previous = true;
+	_state.suggestion_hidden = _previous.rest_hidden;
 	// The popup over the output, or off it, and a snapshot owed (#406).
 	if (_save_under) {
 		paint_save_under(_previous);

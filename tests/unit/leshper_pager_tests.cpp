@@ -519,6 +519,7 @@ TEST(LeshperPagerLeaving, AnEditingKeyClosesTheListAndEdits) {
 	                                                 {"<C-b>", "cat al", 5},
 	                                                 {"<A-b>", "cat al", 4},
 	                                                 {"<C-k>", "cat al", 6},
+	                                                 {"<C-e>", "cat al", 6},
 	                                                 {"<Del>", "cat al", 6},
 	                                                 {"<F5>", "cat al", 6},
 	                                                 {"<A-x>", "cat al", 6}}) {
@@ -535,6 +536,47 @@ TEST(LeshperPagerLeaving, AnEditingKeyClosesTheListAndEdits) {
 		EXPECT_FALSE(s.pager.open) << one.key;
 		EXPECT_TRUE(s.pager.candidates.empty()) << one.key;
 		EXPECT_EQ(s.keymaps.layers.size(), 1u) << one.key;
+	}
+}
+
+TEST(LeshperPagerLeaving, CtrlEGoesToTheEndOfTheLineInEmacsAndViInsert) {
+	for (const std::string_view map : {"emacs", "vi_insert"}) {
+		feed what;
+		state s = over_a_list(what, "cat al zz");
+		s.keymaps.layers.front().assign(map);
+		s.cursor = position::from_byte_offset(6);
+		press(s, U'\x05');
+		EXPECT_FALSE(s.pager.open) << map;
+		EXPECT_EQ(text_of(s), "cat al zz") << map;
+		EXPECT_EQ(cursor_of(s), 9u) << map;
+		EXPECT_EQ(s.keymaps.mode(), map);
+	}
+	feed what;
+	state s = over_a_list(what);
+	bind_key(s, "emacs", "<C-e>", "beginning_of_line");
+	press(s, U'\x05');
+	EXPECT_FALSE(s.pager.open);
+	EXPECT_EQ(cursor_of(s), 0u) << "the user's own binding runs";
+}
+
+TEST(LeshperPagerLeaving, TheSuggestionIsTakenOnlyWhenTheListDidNotHideIt) {
+	for (const bool hidden : {false, true}) {
+		for (const std::string_view key : {"<C-e>", "<End>"}) {
+			feed what;
+			state s = over_a_list(what);
+			lesh::tl::vector<proposal> offer;
+			offer.push_back(proposal{LESH_PROPOSAL_AUTOSUGGESTION, lesh::tl::small_string{"cat album.txt"}});
+			s.proposals.apply("test", offer);
+			s.suggestion_hidden = hidden;   // the loop's word after a frame
+			std::string encoded;
+			ASSERT_TRUE(parse_key_notation(key, encoded));
+			std::size_t at = 0;
+			key_event pressed;
+			ASSERT_TRUE(decode_key(encoded, at, pressed));
+			step(s, pressed);
+			EXPECT_EQ(text_of(s), hidden ? "cat al" : "cat album.txt") << key;
+			EXPECT_EQ(cursor_of(s), text_of(s).size()) << key;
+		}
 	}
 }
 

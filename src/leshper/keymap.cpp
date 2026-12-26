@@ -1035,9 +1035,9 @@ void fill_pager(keymap& into) {
 	bind_notation(into, "<C-j>", "pager_accept");
 	bind_notation(into, "<Esc>", "pager_close");
 	bind_notation(into, "<C-g>", "pager_close");
-	// nvim-cmp's abort and confirm (#381): Ctrl-E closes the popup with the line
-	// as it was, Ctrl-Y takes the highlighted row whatever Enter would do.
-	bind_notation(into, "<C-e>", "pager_close");
+	// nvim-cmp's confirm (#381): Ctrl-Y takes the highlighted row whatever Enter
+	// would do. Its abort, Ctrl-E, is not here: that key ends the list like any
+	// other and goes to the end of the line, as in zsh and fish (#492).
 	bind_notation(into, "<C-y>", "pager_confirm");
 	// Three spellings of Backspace, the same three every other default table
 	// carries. An ordinary buffer backspace plus the re-run since #230 - the

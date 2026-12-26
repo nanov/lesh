@@ -788,6 +788,7 @@ struct line_before {
 	generation gen;
 	position cursor;
 	std::size_t length;
+	bool waiting_popup;   // one that opened by itself, with its keys and nobody in it
 };
 
 // THE AUTOMATIC POPUP'S TURN (#453), after everything the event did. Two jobs:
@@ -835,6 +836,13 @@ void follow_typing(state& current, const event& incoming, const line_before& bef
 		            && (top == keymap_registry::pager_auto || top == keymap_registry::pager
 		                || (current.keymaps.layers.size() == 1 && top != keymap_registry::vi_command))
 		            && (edited ? in_word : at == was);
+		// A key the popup has no use for ends it when it changed nothing too, as it
+		// ends one that was entered (#492), and for this word.
+		if (keep && key != nullptr && !edited && at == was && before.waiting_popup
+		    && top == keymap_registry::pager_auto && !current.keymaps.holding()) {
+			keep = false;
+			reg.popup_dismissed = typed_word_start(text, at);
+		}
 		// Enter, Ctrl-C, a bound function: whatever writes below the line wants
 		// the popup's rows back first.
 		for (const effect& one : out)
@@ -920,7 +928,8 @@ effects step(state& current, const event& incoming,
              std::optional<std::chrono::steady_clock::time_point> now) {
 	log_event(incoming);   // #109's `event` category, and N-3's replay file
 	effects out;
-	const line_before before{current.gen, current.cursor, current.buffer.text().size()};
+	const line_before before{current.gen, current.cursor, current.buffer.text().size(),
+	                         current.pager.automatic && current.keymaps.layers.back() == keymap_registry::pager_auto};
 
 	if (const auto* key = std::get_if<key_event>(&incoming)) {
 		handle_key(current, *key, now, out);

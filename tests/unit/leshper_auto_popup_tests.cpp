@@ -253,7 +253,10 @@ TEST_F(LeshperAutoPopup, DownEntersAndUpIsTheLinesUntilThen) {
 	ASSERT_TRUE(rest());
 	press(named_key::up);   // no history here: nothing changes, nothing is entered
 	EXPECT_NE(top(), keymap_registry::pager);
-	EXPECT_TRUE(!s.pager.open || s.pager.unselected);
+	EXPECT_EQ(shown(), "closed");
+	press(U'\x15');
+	type("cat al");
+	ASSERT_TRUE(rest());
 	press(named_key::down);
 	ASSERT_EQ(top(), keymap_registry::pager);
 	EXPECT_EQ(s.pager.selected, 0u);
@@ -776,6 +779,32 @@ TEST_F(LeshperAutoPopup, NothingOpensInTheMiddleOfAWordOrOnAnEmptyLine) {
 	pause.reset();
 	press(U'l');
 	EXPECT_FALSE(pause.has_value());
+}
+
+// #492: the key ends the popup when it has nothing to do on the line, too.
+TEST_F(LeshperAutoPopup, AKeyThatChangesNothingClosesItForTheWord) {
+	for (const char32_t key : {U'\x05', U'\x0c'}) {
+		press(U'\x15');
+		type("cat al");
+		ASSERT_TRUE(rest());
+		ASSERT_EQ(top(), keymap_registry::pager_auto);
+		press(key);
+		EXPECT_EQ(shown(), "closed");
+		EXPECT_EQ(line(), "cat al");
+		EXPECT_EQ(s.cursor.byte_offset(), 6u);
+		EXPECT_EQ(s.keymaps.layers.size(), 1u);
+		EXPECT_FALSE(pause.has_value());
+	}
+	// The first half of a sequence is no key yet.
+	bind(keymap_registry::emacs, "<C-x><C-e>", "beginning_of_line");
+	press(U'\x15');
+	type("cat al");
+	ASSERT_TRUE(rest());
+	press(U'\x18');
+	EXPECT_EQ(shown(), "alpha album");
+	press(U'\x05');
+	EXPECT_EQ(shown(), "closed");
+	EXPECT_EQ(s.cursor.byte_offset(), 0u);
 }
 
 TEST_F(LeshperAutoPopup, AMenuAKeyOpenedIsLeftAlone) {
