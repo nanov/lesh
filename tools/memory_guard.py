@@ -10,7 +10,7 @@ no process group holds everything, so memory is watched itself:
 
 or around a command that knows nothing of it, as ctest does with lesh_tests:
 
-    python3 tools/memory_guard.py run build/debug/lesh_tests
+    python3 tools/memory_guard.py run [--own MB] build/debug/lesh_tests
 
 A PROCESS OF ITS OWN WATCHES, so a tool that is busy, or dead, is watched as well.
 Twice a second, and ten times when something is large, it looks at every process that
@@ -24,9 +24,11 @@ case it was, and ends with status 99 whatever it would have ended with. What the
 tool leaves behind is ended when it ends.
 
 THE LIMITS are 2 GB for one and 6 GB for all, and never more than an eighth and a
-quarter of the machine's memory. A sanitized lesh_tests is the largest that a run
-needs (MEMORY_GUARD_REPORT=1 prints what was reached). MEMORY_GUARD_MB="one all"
-sets other ones.
+quarter of the machine's memory. MEMORY_GUARD_MB="one all" sets other ones, and
+MEMORY_GUARD_REPORT=1 prints what was reached. `run --own MB` gives the command
+itself another limit, and what it starts keeps the usual one: a sanitized lesh_tests
+comes to over 2 GB, nearly all of it freed blocks that ASan keeps back to find a use
+after free (150 MB instead of 1,100 for 1,582 tests with quarantine_size_mb=1).
 
 WHAT IS COUNTED is the physical footprint on macOS, the number Activity Monitor
 shows. The resident size leaves out what was compressed, and memory that fills up
@@ -148,14 +150,16 @@ def limits() -> tuple[int, int]:
     return min(2048, machine // 8), min(6144, machine // 4)
 
 
-def start() -> None:
+def start(own: int = 0) -> None:
+    """`own`: in MB, for what the tool itself starts, and not for what that starts."""
     global _watcher, _owner
     if _watcher is not None:
         return
     one, together = limits()
     _owner = os.getpid()
     _watcher = subprocess.Popen(
-        [sys.executable, os.path.abspath(__file__), "watch", str(_owner), str(one), str(together)],
+        [sys.executable, os.path.abspath(__file__), "watch", str(_owner), str(one), str(together),
+         str(own or one)],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, start_new_session=True)
     if not select.select([_watcher.stdout], [], [], 30)[0] or _watcher.stdout.readline() != b"ready\n":
         raise SystemExit("memory guard: it did not start, so nothing is run")
@@ -201,8 +205,8 @@ def _finish() -> None:
 # --- the watcher --------------------------------------------------------------------
 
 class Watch:
-    def __init__(self, tool: int, one: int, together: int):
-        self.tool, self.one, self.together = tool, one * MB, together * MB
+    def __init__(self, tool: int, one: int, together: int, own: int):
+        self.tool, self.one, self.together, self.own = tool, one * MB, together * MB, own * MB
         known = about(tool)
         self.group, self.began = (known[1], known[2]) if known else (-1, (0, 0))
         self.session = session_of(tool)
@@ -293,6 +297,9 @@ class Watch:
             grew = bool(more)
         return victims
 
+    def limit(self, pid: int) -> int:
+        return self.own if self.parents[pid] == self.tool else self.one
+
     def step(self) -> float:
         """One look. The seconds to the next."""
         self.look()
@@ -305,9 +312,12 @@ class Watch:
             self.most = sizes[worst]
             self.most_name = self.case or (command(worst) if REPORT else "")
         self.most_together = max(self.most_together, together)
-        if sizes[worst] > self.one:
-            self.kill(self.with_its_own(worst),
-                      f"pid {worst} had {sizes[worst] // MB} MB, more than the {self.one // MB} for one process", worst)
+        # Not only the largest: it may be below its own limit and another over the usual.
+        over = [pid for pid in sizes if sizes[pid] > self.limit(pid)]
+        if over:
+            one = max(over, key=sizes.get)
+            self.kill(self.with_its_own(one),
+                      f"pid {one} had {sizes[one] // MB} MB, more than the {self.limit(one) // MB} for one process", one)
             return 0.01
         if together > self.together:
             sure = {pid for pid in sizes if self.seen[pid][2]}
@@ -342,11 +352,11 @@ def command(pid: int) -> str:
     return (text[:400] + " ..." if len(text) > 400 else text) or f"pid {pid}, which has ended"
 
 
-def watch(tool: int, one: int, together: int) -> int:
+def watch(tool: int, one: int, together: int, own: int) -> int:
     # The tool ends this by closing the pipe, and nothing else should.
     for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(number, signal.SIG_IGN)
-    guard = Watch(tool, one, together)
+    guard = Watch(tool, one, together, own)
     guard.look()
     os.write(1, b"ready\n")
     pending = b""
@@ -365,7 +375,8 @@ def watch(tool: int, one: int, together: int) -> int:
     guard.end_the_rest()
     if REPORT:
         print(f"memory guard: at most {guard.most // MB} MB in one process ({guard.most_name}) and "
-              f"{guard.most_together // MB} MB in all, of {one} and {together}", file=sys.stderr)
+              f"{guard.most_together // MB} MB in all, of {one} and {together}"
+              + (f", {own} for the command itself" if own != one else ""), file=sys.stderr)
     try:
         os.write(1, b"1\n" if guard.killed else b"0\n")
     except OSError:
@@ -373,8 +384,8 @@ def watch(tool: int, one: int, together: int) -> int:
     return 0
 
 
-def run_guarded(argv: list[str]) -> int:
-    start()
+def run_guarded(argv: list[str], own: int) -> int:
+    start(own)
     child = subprocess.Popen(argv)
     for number in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(number, lambda got, _: send(child.pid, got))
@@ -387,8 +398,10 @@ def run_guarded(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 5 and sys.argv[1] == "watch":
+    if len(sys.argv) == 6 and sys.argv[1] == "watch":
         sys.exit(watch(*map(int, sys.argv[2:])))
-    if len(sys.argv) > 2 and sys.argv[1] == "run":
-        sys.exit(run_guarded(sys.argv[2:]))
-    sys.exit("usage: memory_guard.py run COMMAND [ARGUMENT ...]")
+    if len(sys.argv) > 4 and sys.argv[1:3] == ["run", "--own"] and sys.argv[3].isdigit():
+        sys.exit(run_guarded(sys.argv[4:], int(sys.argv[3])))
+    if len(sys.argv) > 2 and sys.argv[1] == "run" and not sys.argv[2].startswith("-"):
+        sys.exit(run_guarded(sys.argv[2:], 0))
+    sys.exit("usage: memory_guard.py run [--own MB] COMMAND [ARGUMENT ...]")

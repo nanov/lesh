@@ -1306,13 +1306,17 @@ add_dependencies(lesh_tests lesh)
 # without an end takes the machine down before any timeout.
 find_package(Python3 COMPONENTS Interpreter)
 set(LESH_GUARDED "")
+set(LESH_GUARDED_TESTS "")
 if(Python3_Interpreter_FOUND)
 	set(LESH_GUARDED ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tools/memory_guard.py run)
+	# A full sanitized run comes to over 2 GB, in blocks ASan keeps back after they
+	# are freed. What the tests start keeps the usual limit.
+	set(LESH_GUARDED_TESTS ${LESH_GUARDED} --own 4096)
 	add_test(NAME memory_guard
 		COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tools/memory_guard_test.py)
 endif()
 
-add_test(NAME lesh_tests COMMAND ${LESH_GUARDED} $<TARGET_FILE:lesh_tests>)
+add_test(NAME lesh_tests COMMAND ${LESH_GUARDED_TESTS} $<TARGET_FILE:lesh_tests>)
 
 # The cases that nest, once more on the stack a user has (#485): ctest raises its
 # own limit to the maximum, 64 MB on macOS, and what it starts inherits that.

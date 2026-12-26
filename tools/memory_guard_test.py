@@ -56,6 +56,22 @@ class Guard(unittest.TestCase):
         self.assertEqual((got.stdout, got.returncode), ("", 99))
         self.assertIn("more than the 100 for all", got.stderr)
 
+    def test_the_command_has_a_limit_of_its_own_and_what_it_starts_the_usual_one(self):
+        # The command holds more than the child that is killed, and lives.
+        def run(own: str) -> subprocess.CompletedProcess:
+            script = ("import subprocess,sys\nkept=bytearray(b'x')*(110<<20)\n"
+                      "print(subprocess.run([sys.executable,'-c',sys.argv[1],'90','0','4']).returncode,flush=True)\n")
+            return subprocess.run([sys.executable, GUARD, "run", "--own", own, sys.executable, "-c", script, GROW],
+                                  capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60,
+                                  env=environment("60 400"))
+        got = run("200")
+        self.assertEqual((got.stdout, got.returncode), ("-9\n", 99))
+        self.assertIn("more than the 60 for one process; killed\n", got.stderr)
+        self.assertEqual(got.stderr.count("; killed"), 1)
+        got = run("100")
+        self.assertEqual((got.stdout, got.returncode), ("", 99))
+        self.assertIn("more than the 100 for one process", got.stderr)
+
     def test_an_orphan_in_a_session_of_its_own(self):
         # Its parent is gone long before it grows.
         leave = ("import os,sys,time\n"
