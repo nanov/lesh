@@ -665,7 +665,13 @@ for root, first those that were started from a terminal, and the newest before t
 The description is the command line. `kill node` offers the numbers of the processes with
 a word that begins like that, as zsh does. `sudo kill` still lists the user's own only.
 
-These lists, and those below that name the same base, are `background_names`: never read
+**Homebrew's packages** (`src/ui/brew_names.cpp`): `uninstall`, `upgrade`, `reinstall`,
+`info`, `services start` and their like offer the installed formulae and casks with their
+versions, `untap` the taps. They are the folders below `$HOMEBREW_PREFIX`, or below the
+place brew has by default. `install` offers nothing: what could be installed is not in
+those folders.
+
+These lists are `background_names`: never read
 on a key but by the idle work in small pieces, while the Tab waits up to 400 ms as for
 git (#475); good for two seconds and until the next command; in no cache and no log; and
 nothing of them exists before the first Tab behind one of their commands.

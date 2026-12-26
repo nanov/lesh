@@ -176,3 +176,29 @@ TEST_F(UiBackground, AUsersProviderWinsAndNothingIsMade) {
 	EXPECT_EQ(owed, 0);
 	EXPECT_FALSE(providers.read_step());
 }
+
+TEST_F(UiBackground, BrewOffersWhatIsInstalled) {
+	const std::string brew = scratch.file("brew");
+	shell.values["HOMEBREW_PREFIX"] = brew;
+	for (const char* one : {"Cellar/jq/1.7", "Cellar/jq/1.8", "Cellar/node@22/22.1", "Cellar/half", "Cellar/.keep",
+	                        "Cellar/bad\x1b[2J/1", "Caskroom/firefox/140.0", "Caskroom/firefox/.metadata", "opt",
+	                        "Library/Taps/me/homebrew-tools", "Library/Taps/you/homebrew-tap"})
+		std::filesystem::create_directories(brew + "/" + one);
+	std::filesystem::create_symlink("../Cellar/jq/1.8", brew + "/opt/jq");
+	std::filesystem::create_symlink("../Cellar/node@22/22.1", brew + "/opt/node@22");
+
+	EXPECT_EQ(settled("brew uninstall "), (strings{"firefox: cask 140.0", "half: ", "jq: 1.8", "node@22: 22.1"}));
+	EXPECT_EQ(names("brew upgrade jq f"), (strings{"firefox"}));
+	EXPECT_EQ(names("brew -v rm --cask "), (strings{"firefox"}));
+	EXPECT_EQ(names("brew info --formula jq "), (strings{"half", "node@22"}));
+	EXPECT_EQ(names("brew pin "), (strings{"half", "jq", "node@22"}));
+	EXPECT_EQ(names("brew services restart j"), (strings{"jq"}));
+	EXPECT_EQ(settled("brew untap "), (strings{"me/tools: ", "you/tap: "}));
+	// What takes no package that is installed: whoever knows more.
+	put("wide", "");
+	for (const char* line : {"brew w", "brew install w", "brew services w", "brew tap w"})
+		EXPECT_EQ(names(line), (strings{"wide"})) << line;
+	// Another place, and none at all.
+	shell.values["HOMEBREW_PREFIX"] = scratch.file("nowhere");
+	EXPECT_EQ(names("brew uninstall w"), (strings{"wide"}));
+}

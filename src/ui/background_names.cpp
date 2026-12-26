@@ -1,5 +1,6 @@
 #include "ui/background_names.h"
 
+#include "ui/brew_names.h"
 #include "ui/process_names.h"
 
 namespace lesh::ui {
@@ -11,6 +12,7 @@ background_kind background_kind_of(std::string_view command) noexcept {
 	};
 	static constexpr row kRows[] = {
 		{" kill pkill pgrep killall ", background_kind::processes},
+		{" brew ", background_kind::brew},
 	};
 	for (const row& one : kRows)
 		if (listed(one.names, command))
@@ -21,6 +23,7 @@ background_kind background_kind_of(std::string_view command) noexcept {
 tl::unique<background_names> make_background(background_kind kind) {
 	switch (kind) {
 		case background_kind::processes: return tl::make_unique<process_names>();
+		case background_kind::brew: return tl::make_unique<brew_names>();
 		case background_kind::none: break;
 	}
 	return nullptr;
