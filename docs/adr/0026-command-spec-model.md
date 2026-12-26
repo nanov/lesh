@@ -659,6 +659,17 @@ opened: `Include ~/.ssh/*` finds them too, so a file that a pattern found is lef
 when it has a name keys have (`id_*`, `*.pem`) or a `NAME.pub` beside it. `Match` lines
 and names with `%` or `$` in them are not worked out.
 
+**Processes** (`kill`, `pkill`, `pgrep`, `killall`; `src/ui/process_names.cpp`). The kernel
+is asked, not `ps`: `sysctl` on macOS, `/proc` on Linux. Offered are the user's own, or all
+for root, first those that were started from a terminal, and the newest before the others.
+The description is the command line. `kill node` offers the numbers of the processes with
+a word that begins like that, as zsh does. `sudo kill` still lists the user's own only.
+
+These lists, and those below that name the same base, are `background_names`: never read
+on a key but by the idle work in small pieces, while the Tab waits up to 400 ms as for
+git (#475); good for two seconds and until the next command; in no cache and no log; and
+nothing of them exists before the first Tab behind one of their commands.
+
 ## An answer that comes after the list (#407)
 
 When the 400 ms are over the list is made without the source. If the source answers

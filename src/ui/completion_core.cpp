@@ -10,6 +10,7 @@
 
 #include "ui/completion_provider.h"
 
+#include "ui/background_names.h"
 #include "ui/completion.h"
 #include "ui/git_refs.h"
 #include "ui/project_completion.h"
@@ -36,9 +37,6 @@ using leshper::pager_origin;
 	return text.size() >= head.size() && text.substr(0, head.size()) == head;
 }
 
-[[nodiscard]] bool is_option(std::string_view word) noexcept {
-	return word.size() > 1 && word.front() == '-';
-}
 
 // One domain of the shell's tables, described, into the sink.
 void offer_domain(const provider_request& request, provider_sink& sink, name_domain which,

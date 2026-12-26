@@ -52,6 +52,7 @@ typedef struct lesh_registry lesh_registry;
 namespace lesh::ui {
 
 class docker_names;
+class background_names;
 class fish_completions;
 class git_completion;
 class git_refs;
@@ -290,6 +291,9 @@ public:
 	[[nodiscard]] git_completion& git() noexcept { return *_git; }
 	// Docker's containers and images (#407), which want the loop's poll.
 	[[nodiscard]] docker_names& docker() noexcept { return *_docker; }
+	// What an everyday command takes and the machine knows (background_names.h): the
+	// source for `command`, made by the first question to it, or null.
+	[[nodiscard]] background_names* background(std::string_view command);
 	// The names in repositories (#407). Reads nothing until it is asked.
 	[[nodiscard]] git_refs& refs() noexcept { return *_refs; }
 
@@ -308,8 +312,8 @@ public:
 	using owe_fn = void (*)(void* userdata) noexcept;
 	void on_work(owe_fn owe, void* userdata) noexcept;
 	bool idle_step();
-	// Reads one more piece of a large repository or a manual page, or asks Docker
-	// (#407); false when none is owed.
+	// Reads one more piece of a large repository, a manual page or a background
+	// source, or asks Docker (#407); false when none is owed.
 	// It starts no program, so it need not wait for one that runs.
 	bool read_step();
 	// `ready` is called when a source that a completion waits for has its answer.
@@ -351,6 +355,8 @@ private:
 	tl::unique<git_completion> _git;
 	tl::unique<git_refs> _refs;
 	tl::unique<docker_names> _docker;
+	static constexpr std::size_t k_backgrounds = 1;
+	tl::unique<background_names> _backgrounds[k_backgrounds];
 	tl::unique<man_options> _man;            // made by the first `-` nobody else knows
 	tl::unique<suitable_files> _suitable;  // made by the first list of files
 	owe_fn _owe = nullptr;

@@ -1,5 +1,6 @@
 #include "ui/project_completion.h"
 
+#include "ui/background_names.h"
 #include "ui/foreign_files.h"
 #include "ui/rex/wire.h"
 #include "leshtl/name_table.h"
@@ -81,19 +82,6 @@ private:
 	tl::vector<row> _rows;
 	tl::name_table<std::uint32_t> _places;  // one more than the row
 };
-
-// Whether `word` is one of `words`, which have a blank around each.
-[[nodiscard]] bool listed(std::string_view words, std::string_view word) noexcept {
-	for (std::size_t at = 0; !word.empty() && (at = words.find(word, at)) != std::string_view::npos; ++at)
-		if (at != 0 && words[at - 1] == ' ' && at + word.size() < words.size()
-		    && words[at + word.size()] == ' ')
-			return true;
-	return false;
-}
-
-[[nodiscard]] bool is_option(std::string_view word) noexcept {
-	return word.size() > 1 && word.front() == '-';
-}
 
 [[nodiscard]] std::string_view trimmed(std::string_view text) noexcept {
 	const std::size_t from = text.find_first_not_of(" \t\r");

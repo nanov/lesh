@@ -1,5 +1,6 @@
 #include "ui/completion_provider.h"
 
+#include "ui/background_names.h"
 #include "ui/fish_completion.h"
 #include "ui/git_completion.h"
 #include "ui/git_refs.h"
@@ -9,6 +10,7 @@
 #include "ui/suitable_files.h"
 
 #include <algorithm>
+#include <iterator>
 
 namespace lesh::ui {
 
@@ -180,7 +182,26 @@ std::string_view provider_registry::suitable_for(const provider_request& request
 	return _suitable->for_word(request);
 }
 
-bool provider_registry::read_step() { return _refs->step() || _docker->step() || (_man != nullptr && _man->step()); }
+background_names* provider_registry::background(std::string_view command) {
+	static_assert(k_backgrounds == static_cast<std::size_t>(background_kind::count));
+	const background_kind kind = background_kind_of(command);
+	if (kind == background_kind::none || _owe == nullptr)
+		return nullptr;
+	tl::unique<background_names>& one = _backgrounds[static_cast<std::size_t>(kind)];
+	if (one == nullptr) {
+		one = make_background(kind);
+		one->on_work(_owe, _owe_userdata);
+		one->on_read(_source_done, _source_done_userdata);
+	}
+	return one.get();
+}
+
+bool provider_registry::read_step() {
+	if (_refs->step() || _docker->step() || (_man != nullptr && _man->step()))
+		return true;
+	return std::any_of(std::begin(_backgrounds), std::end(_backgrounds),
+	                   [](const tl::unique<background_names>& one) { return one != nullptr && one->step(); });
+}
 
 void provider_registry::word_begins(const provider_request& request) {
 	if (request.command() == "git")
@@ -199,13 +220,17 @@ void provider_registry::command_boundary() noexcept {
 	_docker->command_boundary();
 	if (_man != nullptr)
 		_man->command_boundary();
+	for (const tl::unique<background_names>& one : _backgrounds)
+		if (one != nullptr)
+			one->command_boundary();
 }
 
 bool provider_registry::dispatch(const provider_request& request, provider_sink& sink,
                                  provider_source& source) {
 	const std::string_view command = request.command();
 	// ONE LOOKUP for the two tiers this table holds.
-	if (const entry* found = _entries.find(command); found != nullptr) {
+	const entry* const found = _entries.find(command);
+	if (found != nullptr) {
 		if (found->user.live() && found->user.ask(request, sink)) {
 			source = provider_source::user;
 			return true;
@@ -214,12 +239,15 @@ bool provider_registry::dispatch(const provider_request& request, provider_sink&
 			source = provider_source::user;
 			return true;
 		}
-		if (found->core != nullptr && found->core->complete(request, sink)) {
-			source = provider_source::core;
-			return true;
-		}
 	} else {
 		++_lookups;
+	}
+	// The names the machine knows, and then what is known of the command itself.
+	if (const background_names* names = background(command);
+	    (names != nullptr && names->complete(request, sink))
+	    || (found != nullptr && found->core != nullptr && found->core->complete(request, sink))) {
+		source = provider_source::core;
+		return true;
 	}
 	if (_fish != nullptr) {
 		// A FISH FILE THAT SAYS ANYTHING answers for its command, as #308's

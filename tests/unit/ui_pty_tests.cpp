@@ -5302,6 +5302,34 @@ TEST(UiPtyCompletion, DockerAnswersIntoTheOpenPopup) {
 	}
 }
 
+// #407: `kill` and a part of the name puts the number there, and it is the right one.
+TEST(UiPtyCompletion, KillByNameTakesTheProcessesNumber) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		std::filesystem::copy_file(LESH_IDLE_PROCESS, home.path() + "/leshzz-pty");
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive());
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << "no prompt; saw: " << shell.seen();
+		shell.type("$HOME/leshzz-pty & echo number=$!.\r");
+		ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << "saw: " << shell.seen();
+		const std::string& seen = shell.seen();
+		const std::size_t at = seen.rfind("number=") + 7;
+		const std::string number = seen.substr(at, seen.find('.', at) - at);
+		ASSERT_FALSE(number.empty());
+		ASSERT_EQ(number.find_first_not_of("0123456789"), std::string::npos) << number;
+		// The answer may come behind the list on a machine that is slow enough.
+		bool there = false;
+		for (int i = 0; i < 20 && !there; ++i) {
+			shell.type("\x15kill leshzz-p\t");
+			// Behind the job's line and the one `echo` wrote.
+			there = shell.wait_for(number, 3, std::chrono::seconds{2});
+		}
+		ASSERT_TRUE(there) << "saw: " << shell.seen();
+		shell.type("; wait $!; echo ended=$?\r");
+		EXPECT_TRUE(shell.wait_for("ended=143")) << "saw: " << shell.seen();
+	}
+}
+
 // #407: the files a command takes come first, and the others are there.
 TEST(UiPtyCompletion, TheFilesThatSuitTheCommandComeFirst) {
 	for (const char* execution : kExecutionModes) {

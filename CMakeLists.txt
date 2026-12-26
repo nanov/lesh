@@ -844,7 +844,9 @@ add_library(lesh_ui STATIC
 	src/ui/git_changes.cpp
 	src/ui/git_completion.cpp
 	src/ui/git_refs.cpp
+	src/ui/background_names.cpp
 	src/ui/docker_names.cpp
+	src/ui/process_names.cpp
 	src/ui/man_options.cpp
 	src/ui/project_completion.cpp
 	src/ui/suitable_files.cpp
@@ -1149,6 +1151,7 @@ add_executable(lesh_tests
 	tests/unit/ui_suitable_files_tests.cpp
 	tests/unit/ui_man_options_tests.cpp
 	tests/unit/ui_docker_names_tests.cpp
+	tests/unit/ui_background_names_tests.cpp
 	tests/unit/ui_ssh_hosts_tests.cpp
 	tests/unit/ui_late_answer_tests.cpp
 	tests/unit/ui_usage_tests.cpp
@@ -1287,6 +1290,9 @@ target_include_directories(lesh_name_table_bench SYSTEM PRIVATE
 # and re-raises it. Exec'ing the shell is also the honest test - main.cpp's floor
 # check, its rc lookup and its logging setup are all on the path.
 target_compile_definitions(lesh_tests PRIVATE LESH_BINARY="$<TARGET_FILE:lesh>")
+add_executable(lesh_idle_process tests/fixtures/idle_process.c)
+target_compile_definitions(lesh_tests PRIVATE LESH_IDLE_PROCESS="$<TARGET_FILE:lesh_idle_process>")
+add_dependencies(lesh_tests lesh_idle_process)
 add_dependencies(lesh_tests lesh)
 
 add_test(NAME lesh_tests COMMAND lesh_tests)
