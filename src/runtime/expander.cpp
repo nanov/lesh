@@ -7498,7 +7498,25 @@ expansion_status expander::expand_switched(std::string_view spec, bool braced,
 		(c == '=' ? split : glob) = doubled ? 0 : 1;
 		at += doubled ? 2 : 1;
 	}
-	const std::string_view rest = spec.substr(at);
+	std::string_view rest = spec.substr(at);
+	if (glob == 1 && braced && !ctx.double_quoted) {
+		// `${~x+"$y"}`: what the word gives is a pattern, its quoted parts too
+		// (#347), as `${~:-...}` of the whole is.
+		size_t end = 0;
+		while (end < rest.size() &&
+		       lesh::string_utils::is_valid_var_name_non_first_char(static_cast<unsigned char>(rest[end])))
+			++end;
+		const std::string_view op = rest.substr(end);
+		const size_t colon = op.starts_with(':') ? 1 : 0;
+		if (end != 0 && op.size() > colon && (op[colon] == '+' || op[colon] == '-') &&
+		    op.find_first_of("\"'\\") != std::string_view::npos) [[unlikely]] {
+			char* const whole = _blocks.take(rest.size() + 5, 1);
+			copy_bytes(whole, ":-${", 4);
+			copy_bytes(whole + 4, rest.data(), rest.size());
+			whole[rest.size() + 4] = '}';
+			rest = {whole, rest.size() + 5};
+		}
+	}
 	const size_t n = rest.size() + (braced ? 3 : 1);
 	char* const block = _blocks.take(n, 1);
 	block[0] = '$';
