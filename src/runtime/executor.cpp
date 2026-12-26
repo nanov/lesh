@@ -9547,8 +9547,10 @@ bool tree_walking_executor::apply_extended_assignment(const tree& t, node_index 
 		return true;
 	}
 	// `NAME+=value`: one more element of an Array, or more text on a scalar.
-	const std::string_view value =
-		ex.expand_value(head.substr(eq + 1), value_context::assignment);
+	const std::string_view written = head.substr(eq + 1);
+	const std::string_view value = is_plain_assignment_value(written)
+	                                   ? written
+	                                   : ex.expand_value(written, value_context::assignment);
 	if (expansion_failed(ex))
 		return true;
 	bool ok = false;
