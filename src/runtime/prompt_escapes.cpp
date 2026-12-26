@@ -874,7 +874,7 @@ void expand_prompt(const shell_state& state, std::string_view text, prompt_expan
 	facts.shlvl = number_of(state, "SHLVL");
 	const std::uint32_t line = state.where().line;
 	facts.file_line = line;
-	facts.lineno = frame.relative(line);
+	facts.lineno = state.like_zsh() ? state.lineno() : frame.relative(line);
 	facts.seconds = number_of(state, "SECONDS");
 	facts.history = state.current_emulation().shell == emulation::bash ? bash_history_number(state)
 	                                                                   : state.history_event();

@@ -114,6 +114,7 @@ void note_shell_started() noexcept;
 
 // One word of a `set -x` line, quoted as zsh's and bash's xtrace quote it.
 void put_trace_word(tl::string& out, std::string_view word, emulation shell);
+void append_traced_pattern(tl::string& to, std::string_view pattern, bool zsh);
 
 // Whether this child has not ended. Reaps nothing.
 [[nodiscard]] bool still_running(pid_t pid, int until = WEXITED) noexcept;
@@ -205,6 +206,9 @@ public:
 	// bash's interactive shell on input that is not a terminal: before each
 	// command `run_input` reads, $PROMPT_COMMAND runs and $PS1 goes to stderr.
 	void set_prompts_on_pipe(bool on) noexcept { _prompts_on_pipe = on; }
+	// zsh's interactive shell on such input (#347): each line `run_input` reads
+	// goes into the history, its `!` expanded first.
+	void set_typed_on_pipe(bool on) noexcept { _typed_on_pipe = on; }
 	// $PROMPT_COMMAND on its own: the terminal session's, before each prompt.
 	void run_prompt_command();
 
@@ -642,6 +646,8 @@ private:
 	// One clause of an arithmetic command: 0 for non-zero, 1 for zero, 2 for
 	// an expression the evaluator refused. A blank clause is `empty_status`.
 	int arith_clause(std::string_view text, int empty_status, bool blank_is_zero = false);
+	int arith_clause_traced(std::string_view text, int empty_status, bool blank_is_zero);
+	int evaluate_clause(expander& ex, std::string_view text, bool blank_is_zero);
 	int run_case(const syntax::tree& t, syntax::node_index n);
 	// `[[ ... ]]` (#320), in conditional.cpp. Each helper answers 0 for true, 1
 	// for false and anything else for an error that ends the evaluation.
@@ -1025,16 +1031,26 @@ private:
 	}
 	// Whether a file redirection's target is globbed: where may_fail_to_match
 	// says so, and in bash wherever a pattern is written in it (#469).
-	[[nodiscard]] bool may_glob_target(std::string_view text) const noexcept {
+	// `any` takes every expansion for one that may give several words, `exact`
+	// asks whether the variable is an array.
+	enum class word_splits : uint8_t { none, any, exact };
+	[[nodiscard]] bool may_glob_target(std::string_view text,
+	                                   word_splits splits = word_splits::exact) const noexcept {
 		if (text.size() > 1 && text[0] == '=' && _state.opts().on(zsh_opt::opt::equals))
 			[[unlikely]]
 			return true;
-		// An unquoted `$(cmd)` splits into as many files as it names.
-		return (_state.opts().on(zsh_opt::opt::nomatch) && may_glob(text, true)) ||
+		// An unquoted `$(cmd)` splits into as many files as it names, and so does
+		// an array. zsh does neither, nor globs, without multios.
+		return (_state.opts().on(zsh_opt::opt::multios) && may_glob(text, splits)) ||
 		       (_state.opts().on(zsh_opt::opt::basharrays) && bash_target_may_split(text));
 	}
 	[[nodiscard]] bool bash_target_may_split(std::string_view text) const;
-	[[nodiscard]] bool may_glob(std::string_view text, bool splits = false) const noexcept;
+	[[nodiscard]] bool may_glob(std::string_view text,
+	                            word_splits splits = word_splits::none) const noexcept;
+	[[nodiscard]] bool gives_fields(std::string_view text, size_t at) const noexcept;
+	// A target that is one word and needs no expander: that word.
+	[[nodiscard]] bool read_simple_target(std::string_view text, tl::arena_array<char>& joined,
+	                                      std::string_view& value) const;
 	// zsh's cshnullglob (#338): a command, `for` list or array whose patterns
 	// all matched nothing fails as nomatch does, worded `no match`.
 	void check_csh_null_glob(expander& ex) noexcept {
@@ -1091,9 +1107,22 @@ private:
 	}
 	// One `set -x` trace line: the expanded PS4, then the command as it will run.
 	void trace_command(const tl::arena_array<std::string_view>& prefix,
-	                   char* const* argv);
+	                   char* const* argv, const syntax::tree* t = nullptr,
+	                   syntax::node_index n = 0);
+	// `y='a b'` or `q=( 1 'b c' )`, an operand of a declaration spelled as zsh's
+	// reserved word; false for any other word.
+	[[nodiscard]] bool trace_assignment(tl::string& line, const char* word, size_t index,
+	                                    const syntax::tree& t, syntax::node_index n);
 	// The expanded PS4 a trace line starts with, appended to `line`.
 	void trace_prefix(tl::string& line);
+	[[nodiscard]] bool traces_syntax() const noexcept;
+	void trace_line(std::string_view text);
+	void trace_for(const syntax::tree& t, syntax::node_index n, std::string_view name,
+	               std::string_view value);
+	[[nodiscard]] std::string_view trace_arithmetic(std::string_view text, expander& ex,
+	                                                bool clause);
+	int run_case_traced(const syntax::tree& t, syntax::node_index n, expander& ex,
+	                    std::string_view text, bool last);
 	// A whole trace line, onto `_xtrace_fd`.
 	void write_trace(std::string_view line);
 
@@ -1909,6 +1938,8 @@ private:
 	// and running it there - kLayerRefused, having run nothing, at the cap.
 	[[nodiscard]] bool subshell_fits_layer() const noexcept;
 	int run_subshell_as_layer(const syntax::tree& t, syntax::node_index n);
+	// The next line under set_typed_on_pipe; `typed` holds it when it changed.
+	[[gnu::cold]] syntax::tree next_typed(std::string_view source, size_t& at, tl::string& typed);
 	// Both's body, its last command claimed for a lazy fork's child (#306).
 	int run_layered_subshell_body(const syntax::tree& t, syntax::node_index n);
 
@@ -2110,6 +2141,7 @@ private:
 	// Set by main for `-c`: see set_last_in_place.
 	bool _input_is_the_shell = false;
 	bool _prompts_on_pipe = false;
+	bool _typed_on_pipe = false;
 	void prompt_on_pipe();
 	// Set by break, continue and return; consumed by the enclosing loop or
 	// function. _flow_level implements `break 2`.
@@ -2288,6 +2320,7 @@ private:
 	// error ends the line `compgen` is on, where an `eval`'s ends the `eval`.
 	int _abort_passes = -1;
 	tl::vector<uint32_t> _outer_quiet;  // hide_call_traps's, of _debug_quiet
+	tl::string* _case_trace = nullptr;  // `case a`, while its patterns are traced
 };
 
 } // namespace lesh::runtime

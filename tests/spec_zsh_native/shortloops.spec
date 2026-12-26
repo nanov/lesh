@@ -70,3 +70,112 @@ emulate sh -c 'setopt shortloops; eval "for x in a b; echo \$x"; eval "repeat 2 
 --- an else followed by a short if shares one fi (#486)
 f() { if [[ 1 -le 0 ]]; then echo a; else if true; echo b; fi; }; f
 g() { if false; then echo a; else if false; echo b; fi; echo "after $?" }; g
+
+--- cshjunkieloops 1
+(
+$TESTEE -fc 'setopt cshjunkieloops
+eval '\''for f in a b; print $f; end'\'''
+echo "= $?"
+$TESTEE -fc 'setopt cshjunkieloops
+eval '\''for f in a b
+print $f
+echo x
+end'\'''
+echo "= $?"
+$TESTEE -fc 'setopt cshjunkieloops
+eval '\''for f in a b; do print $f; done'\'''
+echo "= $?"
+$TESTEE -fc 'setopt cshjunkieloops
+eval '\''for f in a b; { print $f }'\'''
+echo "= $?"
+$TESTEE -fc 'setopt cshjunkieloops
+eval '\''for f (a b) print $f; end'\'''
+echo "= $?"
+$TESTEE -fc 'setopt cshjunkieloops
+eval '\''repeat 2; print x; end'\'''
+echo "= $?"
+$TESTEE -fc 'setopt cshjunkieloops
+eval '\''repeat 2 print x; end'\'''
+echo "= $?"
+$TESTEE -fc 'setopt cshjunkieloops
+eval '\''for ((i=0;i<2;i++)) print $i; end'\'''
+echo "= $?"
+) 2>&1 | sed -E 's/^([+]?)(zsh|lesh):/\1X:/'
+
+--- cshjunkieloops 2
+(
+$TESTEE -fc 'setopt cshjunkieloops
+eval '\''for f in a b; print $f'\'''
+echo "= $?"
+$TESTEE -fc 'setopt cshjunkieloops
+eval '\''if true; then for f in a b; print $f; end; fi; echo end'\'''
+echo "= $?"
+$TESTEE -fc 'setopt cshjunkieloops
+eval '\''end'\'''
+echo "= $?"
+$TESTEE -fc 'setopt cshjunkieloops
+eval '\''for f in a b; for g in c d; print $f$g; end; end'\'''
+echo "= $?"
+$TESTEE -fc 'setopt cshjunkieloops
+eval '\''foreach f (a b); print $f; end'\'''
+echo "= $?"
+$TESTEE -fc 'eval '\''for f in a b; print $f; end'\'''
+echo "= $?"
+) 2>&1 | sed -E 's/^([+]?)(zsh|lesh):/\1X:/'
+
+--- end and the names after function 1
+(
+$TESTEE -fc 'end'
+echo "= $?"
+$TESTEE -fc 'end x'
+echo "= $?"
+$TESTEE -fc 'echo end; foreach x (1 2); echo $x end; end'
+echo "= $?"
+$TESTEE -fc 'end() { echo x; }'
+echo "= $?"
+$TESTEE -fc 'function end { echo x; }; \end'
+echo "= $?"
+$TESTEE -fc 'for x in a; print $x; end'
+echo "= $?"
+$TESTEE -fc 'alias end=done; for x in a; do echo $x; end'
+echo "= $?"
+$TESTEE -fc 'a=(1); print end; case x in end) ;; esac'
+echo "= $?"
+) 2>&1 | sed -E 's/^([+]?)(zsh|lesh):/\1X:/'
+
+--- end and the names after function 2
+(
+$TESTEE -fc '[[ x = end ]]; echo $?'
+echo "= $?"
+$TESTEE -fc 'unset u; echo "<${(t)u}>" ${(t)HOME}'
+echo "= $?"
+$TESTEE -fc 'typeset x; unset x; echo "<${(t)x}>"'
+echo "= $?"
+$TESTEE -fc 'function if { echo x; }; \if'
+echo "= $?"
+$TESTEE -fc 'function a if b { echo x; }; a; \if; b'
+echo "= $?"
+$TESTEE -fc 'function a () { echo x; }; a'
+echo "= $?"
+$TESTEE -fc 'function do() { echo x; }; \do'
+echo "= $?"
+$TESTEE -fc 'if() { echo x; }'
+echo "= $?"
+) 2>&1 | sed -E 's/^([+]?)(zsh|lesh):/\1X:/'
+
+--- end and the names after function 3
+(
+$TESTEE -fc 'function a { echo 1 }; function a b do { echo 2 }; b'
+echo "= $?"
+) 2>&1 | sed -E 's/^([+]?)(zsh|lesh):/\1X:/'
+
+--- where a missing loop body is reported
+(
+unsetopt shortloops shortrepeat
+( eval 'for f in a b; print $f' )
+( eval 'for f (a b) print $f' )
+( eval 'repeat 2 print x' )
+( eval 'while true; print x' )
+( eval 'for f in a b;' )
+( eval 'for ((;;)) print x' )
+) 2>&1 | sed -E 's/^([+]?)(zsh|lesh):/\1X:/'

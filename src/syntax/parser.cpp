@@ -517,7 +517,15 @@ private:
 	}
 
 	[[nodiscard]] reserved peek_reserved() const noexcept {
-		const reserved r = peek_reserved_word();
+		const token& t = peek();
+		if (t.kind != token_kind::word || t.is_error())
+			return reserved::none;
+		// A quoted or expanded word is never a keyword: `"if"` and `$x` are
+		// arguments however they spell out. flag_literal is exactly that test, and
+		// the lexer already computed it.
+		const reserved r = (t.flags & syntax::flag_literal) != 0
+		                       ? reserved_of(text_of_token(_index))
+		                       : reserved_without_flag();
 		if (r >= reserved::kw_end) [[unlikely]]
 			return gated_reserved(r);
 		return r;
@@ -526,26 +534,21 @@ private:
 	// A word reserved only in some grammars: none where this one lacks it.
 	[[nodiscard]] reserved gated_reserved(reserved r) const noexcept {
 		switch (r) {
-			case reserved::kw_end: return _foreach_depth != 0 ? r : reserved::none;
 			case reserved::kw_time:
 			case reserved::kw_coproc: return _amp_redirects ? r : reserved::none;
+			// Everywhere in zsh; elsewhere only where a `foreach` waits for it.
+			case reserved::kw_end:
+				return _zsh_grammar || _foreach_depth != 0 ? r : reserved::none;
 			default: return _zsh_loops ? r : reserved::none;
 		}
 	}
 
-	[[nodiscard]] reserved peek_reserved_word() const noexcept {
-		const token& t = peek();
-		if (t.kind != token_kind::word || t.is_error())
-			return reserved::none;
-		// A quoted or expanded word is never a keyword: `"if"` and `$x` are
-		// arguments however they spell out. flag_literal is exactly that test, and
-		// the lexer already computed it.
-		if ((t.flags & syntax::flag_literal) != 0)
-			return reserved_of(text_of_token(_index));
+	// Out of line: its buffer would cost every word asked a stack check.
+	[[nodiscard, gnu::noinline]] reserved reserved_without_flag() const noexcept {
 		// zsh's `disable -r`: unreserve took the flag away.
 		if ((_rare & rare_words_disabled) != 0 && _words->reserved_word_disabled(text_of_token(_index))) [[unlikely]]
 			return reserved::none;
-		// `[[` is flag_literal since #326 and takes the line above. Read by its
+		// `[[` is flag_literal since #326 and does not come here. Read by its
 		// text here as well, which any quoting at all makes something else.
 		if (text_of_token(_index) == "[[")
 			return reserved::kw_dlbracket;
@@ -943,6 +946,9 @@ private:
 			skip_newlines();
 			if (peek_reserved() == reserved::kw_lbrace) {
 				_scratch.push(parse_brace_group());
+			} else if (peek_reserved() != reserved::kw_do && _aliases != nullptr &&
+			           _aliases->loops_end_with_end()) [[unlikely]] {
+				end_body(defect);
 			} else if (peek_reserved() != reserved::kw_do && peek().kind == token_kind::word &&
 			           (_short_loops || !_zsh_loops)) {
 				// zsh's short form, `for (( ... )) command`.
@@ -1160,11 +1166,21 @@ private:
 			require(reserved::kw_done, defect);
 		} else if (peek_reserved() == reserved::kw_lbrace) {
 			_scratch.push(parse_brace_group());
+		} else if (_aliases != nullptr && _aliases->loops_end_with_end()) [[unlikely]] {
+			end_body(defect);
 		} else if (short_ok && starts_short_body()) {
 			_scratch.push(parse_and_or());
 		} else {
 			record_missing(defect, parse_error::missing_terminator);
 		}
+	}
+
+	// A loop's body up to `end`: foreach's, and every loop's under cshjunkieloops.
+	[[gnu::noinline]] void end_body(parse_error& defect) noexcept {
+		++_foreach_depth;
+		_scratch.push(do_body(defect));
+		require(reserved::kw_end, defect);
+		--_foreach_depth;
 	}
 
 	// zsh's `repeat word body` (#344): a do-group or a brace group, and under
@@ -1214,10 +1230,7 @@ private:
 		if (peek_reserved() == reserved::kw_do || peek_reserved() == reserved::kw_lbrace) {
 			zsh_body(defect, false);
 		} else {
-			++_foreach_depth;
-			_scratch.push(do_body(defect));
-			require(reserved::kw_end, defect);
-			--_foreach_depth;
+			end_body(defect);
 		}
 		return finish_for(first, mark, defect, name_token, true);
 	}
@@ -2112,9 +2125,33 @@ private:
 		}
 	}
 
+	// zsh refuses `f() { }` whose `f` came from an alias and whose `()` did not,
+	// unless aliasfuncdef is set. The parser stands on the `(`; no_node when the
+	// definition is one.
+	[[gnu::noinline]] node_index function_of_alias(uint32_t first) noexcept {
+		if (!_zsh_grammar || _aliases == nullptr || _aliases->aliases_name_functions())
+			return no_node;
+		const tree::text_region* const here = _tree.region_of(peek().offset);
+		for (uint32_t i = first; i < _index; ++i) {
+			const tree::text_region* const from = _tree.region_of(_tree.token_at(i).offset);
+			if (from != nullptr && from != here) {
+				node n;
+				n.kind = node_kind::error;
+				n.error = parse_error::function_of_alias;
+				n.aux = i;
+				n.first_token = n.last_token = _index;
+				return _tree.add_node(n);
+			}
+		}
+		return no_node;
+	}
+
 	node_index parse_function_definition() noexcept {
 		const uint32_t first = _index;
 		const uint32_t name_token = advance();  // the name
+		if (_tree.region_count() != 0) [[unlikely]]
+			if (const node_index refused = function_of_alias(name_token); refused != no_node)
+				return refused;
 		advance();  // (
 		advance();  // )
 		// `fname '(' ')' linebreak function_body`: newlines may stand here and
@@ -2174,13 +2211,19 @@ private:
 			_scratch.truncate(mark);
 			return parse_anonymous_function(first, 2, traced);
 		}
-		if (peek().kind == token_kind::word && peek_reserved() == reserved::none)
+		// In zsh any word but the `{` is a name there, a reserved one too.
+		const auto at_name = [this] {
+			return peek().kind == token_kind::word &&
+			       (peek_reserved() == reserved::none ||
+			        (_zsh_grammar && peek_reserved() != reserved::kw_lbrace));
+		};
+		if (at_name())
 			name_token = advance();
 		else
 			record_missing(defect, parse_error::missing_operand);
 		// zsh's several names, `function a b { }`: each is defined.
 		if (_zsh_grammar && defect == parse_error::none) [[unlikely]]
-			while (peek().kind == token_kind::word && peek_reserved() == reserved::none) {
+			while (at_name()) {
 				advance();
 				name_token |= kFunctionSeveralNames;
 			}
@@ -2318,6 +2361,11 @@ private:
 		if (after[0].kind != token_kind::rparen)
 			return no_node;
 		const uint32_t name_token = _tree[_scratch[mark]].first_token;
+		if (_tree.region_count() != 0) [[unlikely]]
+			if (const node_index refused = function_of_alias(name_token); refused != no_node) {
+				_scratch.truncate(mark);
+				return refused;
+			}
 		_scratch.truncate(mark);
 		advance();  // (
 		advance();  // )
@@ -2700,17 +2748,31 @@ private:
 		if ((_rare & rare_global_aliases) != 0)
 			substitute_global();
 	}
-	void substitute_global() noexcept {
-		if (_aliases == nullptr || peek().kind != token_kind::word || peek().is_error() ||
-		    (peek().flags & syntax::flag_literal) == 0 ||
-		    _alias_stack.size() >= static_cast<size_t>(kMaxAliasDepth))
-			return;
+	// An alias of a reserved word, or with `anywhere` a global one of an
+	// operator. A `{` is read out of `{word` first, as the shell reads it.
+	[[gnu::noinline, gnu::cold]] bool substitute_token(bool anywhere) noexcept {
+		if (_aliases == nullptr || peek().is_error() || peek().kind == token_kind::newline ||
+		    peek().kind == token_kind::end)
+			return false;
+		const bool word = peek().kind == token_kind::word;
 		std::string_view value;
-		if (!_aliases->lookup_global_alias(text_of_token(_index), value))
-			return;
+		if (anywhere == word)
+			return false;
+		if (word && _brace_words && (peek().flags & flag_brace) != 0 && peek().length > 1 &&
+		    _aliases->lookup_token_alias("{", value, false))
+			split_opening_brace();
+		if ((word && (_plain_word_position || peek_reserved() == reserved::none)) ||
+		    !_aliases->lookup_token_alias(text_of_token(_index), value, anywhere))
+			return false;
+		return push_alias(value);
+	}
+	// The alias's text in place of the token, unless it is being read already.
+	bool push_alias(std::string_view value) noexcept {
+		if (_alias_stack.size() >= static_cast<size_t>(kMaxAliasDepth))
+			return false;
 		for (const auto& frame : _alias_stack)
 			if (frame.text == value)
-				return;
+				return false;
 		const uint32_t invoked_at = peek().offset;
 		const std::string_view spelled = text_of_token(_index);
 		const bool trailing_blank =
@@ -2719,6 +2781,21 @@ private:
 			{word_lexer(value), value, _tree.add_text_region(value, spelled, invoked_at), trailing_blank});
 		_alias_depth = _alias_stack.size();
 		fill();
+		return true;
+	}
+	void substitute_global() noexcept {
+		if ((_rare & rare_token_aliases) != 0 && peek().kind != token_kind::word) [[unlikely]] {
+			(void)substitute_token(/*anywhere=*/true);
+			return;
+		}
+		if (_aliases == nullptr || peek().kind != token_kind::word || peek().is_error() ||
+		    (peek().flags & syntax::flag_literal) == 0 ||
+		    _alias_stack.size() >= static_cast<size_t>(kMaxAliasDepth))
+			return;
+		std::string_view value;
+		if (!_aliases->lookup_global_alias(text_of_token(_index), value))
+			return;
+		(void)push_alias(value);
 	}
 
 	[[nodiscard]] const token& peek() const noexcept { return _tree.token_at(_index); }
@@ -3226,6 +3303,10 @@ private:
 				return;
 			// A reserved word blocks substitution only where the grammar could accept
 			// one. See _plain_word_position: `in` after `for` is a NAME, not a keyword.
+			if ((_rare & rare_token_aliases) != 0) [[unlikely]] {
+				if (substitute_token(/*anywhere=*/false))
+					continue;
+			}
 			if (!_plain_word_position && peek_reserved() != reserved::none)
 				return;
 			// A quoted word is never an alias: `\ls` and `'ls'` are how you bypass
@@ -3620,7 +3701,8 @@ private:
 	// _words, the other two's _aliases.
 	static constexpr uint8_t rare_words_disabled = 1u << 0;  // zsh's `disable -r`
 	static constexpr uint8_t rare_suffix_aliases = alias_source::suffix_aliases / alias_source::words_disabled;
-	static constexpr uint8_t rare_global_aliases = 1u << 2;
+	static constexpr uint8_t rare_token_aliases = alias_source::token_aliases / alias_source::words_disabled;
+	static constexpr uint8_t rare_global_aliases = 1u << 3;
 	uint8_t _rare = 0;
 	// A sole `}` ends the simple command it stands in (#347). See
 	// alias_source::close_brace_ends_command.
@@ -3631,6 +3713,7 @@ private:
 	bool _ksh_groups = false;
 	// zsh's loop forms and their short bodies (#344). See alias_source.
 	bool _zsh_loops = false;
+	uint32_t _foreach_depth = 0;
 	bool _short_loops = false;
 	bool _short_repeat = false;
 	// zsh's grammar past its loop forms, and `&>` (alias_source::zsh_grammar,
@@ -3646,8 +3729,6 @@ private:
 	bool _brace_words = false;
 	// Brace groups open around the word being drawn.
 	uint32_t _brace_depth = 0;
-	// How many `foreach` lists are open: only inside one is `end` reserved.
-	uint32_t _foreach_depth = 0;
 	// The _depth whose compound list is an if's or a loop's test (#344), or
 	// none. See parse_condition.
 	static constexpr uint32_t kNoCondition = 0xFFFFFFFFu;

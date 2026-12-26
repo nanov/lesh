@@ -320,6 +320,9 @@ enum class parse_error : uint8_t {
 	// carried by an ERROR node standing where the next level would have begun
 	// (#271 B-2).
 	nested_too_deeply,
+	// `f() { }` where f is an alias, without zsh's aliasfuncdef (#347). Carried
+	// by an ERROR node whose `aux` is the token the alias left.
+	function_of_alias,
 };
 
 // What a compound command with a piece missing is CALLED in a diagnostic. The

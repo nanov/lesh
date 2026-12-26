@@ -33,3 +33,8 @@ export Q=1; typeset -x | grep Q=; readonly R=2; typeset -r | grep R=
 (readonly -T VAR var=(a b); readonly -T VAR var +)
 (typeset -T tied1 tied2 +;  typeset -T tied2 tied1 +)
 typeset -T MANPATH manpath +
+
+--- typeset +g -m makes locals
+y=2 a=(1 2); typeset -i i=4
+f() { typeset +g -m "[yai]"; echo "$y|$a|$i|${(t)y} ${(t)a} ${(t)i}"; y=5 a=(9) i=8; echo $y $a $i }; f; echo $y $a $i
+f() { typeset -h -m y; y=6; echo ${(t)y} }; f; echo $y

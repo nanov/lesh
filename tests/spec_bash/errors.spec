@@ -59,3 +59,19 @@ kill -l nosuch; echo $?; wait %9; echo $?; exec -Z; echo $?; eval -z; echo $?
 cd ''; echo $?; shift -1; echo $?; command -v nosuch; echo $?
 declare -A m; m[]=1; echo no
 echo $?
+
+--- `end` is an ordinary word
+shopt -s expand_aliases
+end() { echo "x$1"; }
+end 1; { end 2; }; ( end 3 ); if true; then end 4; fi
+for end in 1 2; do end $end; done
+while end 5; do break; done
+case end in end) echo c;; esac
+end=7; echo $end; echo end; end | cat
+unset -f end
+alias end='echo aliased'
+end 8
+
+--- a script whose interpreter is not there
+printf '#!/nosuch/interp\n' >s; printf '#!/nosuch/interp\r\n' >r; chmod +x s r
+{ ./s; echo $?; ./r; echo $?; } 2>&1 | sed 's,.*: \./,./,'

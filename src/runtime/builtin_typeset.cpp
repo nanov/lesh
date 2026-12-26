@@ -359,7 +359,8 @@ void put_quoted(output_sink& out, std::string_view text) {
 		const auto u = static_cast<unsigned char>(c);
 		if (u < 0x20 || u >= 0x7f) {
 			odd = true;
-		} else if (std::strchr("#$^*()=|{}[]`<>?~;&! \\'\"", c) != nullptr) {
+		} else if (std::strchr("#$^*()=|{}[]`<>?~;& \\'\"", c) != nullptr ||
+		           (c == '!' && zsh_opt::bang_is_special())) {
 			plain = false;
 		}
 	}
@@ -379,19 +380,20 @@ void put_quoted(output_sink& out, std::string_view text) {
 	}
 	// Single quotes, each quote inside as `'\\''` - and, as zsh writes it, no
 	// empty `''` left at either end by a quote there: `'a'` is `\''a'\'`.
+	const bool rc = zsh_opt::rc_quotes();
 	tl::string quoted;
 	quoted.push_back('\'');
 	for (const char c : text) {
 		if (c == '\'')
-			quoted.append("'\\''");
+			quoted.append(rc ? "''" : "'\\''");
 		else
 			quoted.push_back(c);
 	}
 	quoted.push_back('\'');
 	std::string_view shown = quoted.view();
-	if (shown.starts_with("''"))
+	if (!rc && shown.starts_with("''"))
 		shown.remove_prefix(2);
-	if (shown.ends_with("''") && shown.size() >= 2 && text.back() == '\'')
+	if (!rc && shown.ends_with("''") && shown.size() >= 2 && text.back() == '\'')
 		shown.remove_suffix(2);
 	out.put(shown);
 }
@@ -785,6 +787,12 @@ void put_attribute_words(output_sink& out, const described& d) {
 		word("tied");
 		word(d.partner);
 	}
+}
+
+// zsh's typesettounset: a name declared without a value has none.
+bool declares_unset(const shell_state& state) noexcept {
+	static constexpr auto row = static_cast<size_t>(zsh_opt::row("typesettounset"));
+	return state.zsh_option_on(row) && state.like_zsh();
 }
 
 enum class listing : uint8_t { declaration, value, names, full };
@@ -1275,7 +1283,9 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 			       (!o.export_on || row.exported) && (!o.array || (row.is_array && !row.is_hash)) &&
 			       (!o.assoc || row.is_hash) &&
 			       (o.on == 0 || (!row.is_reference && (state.attributes(row.name) & o.on) == o.on));
-		return (!readonly_builtin || row.readonly) && (!export_builtin || row.exported);
+		// zsh's `readonly -p` leaves out what the shell itself keeps read-only.
+		return (!readonly_builtin || (row.readonly && (row.name != "PPID" || !state.like_zsh()))) &&
+		       (!export_builtin || row.exported);
 	};
 
 	output_sink out{state.captured_output()};
@@ -1350,7 +1360,10 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 			for (const auto& row : rows) {
 				if (!row.assigned || !listed(row) || !state.name_matches(pattern, row.name))
 					continue;
-				if (o.changes()) {
+				if (o.changes() || o.not_global) {
+					// zsh's `typeset +g -m`: each of them becomes a local without a value.
+					if (o.not_global && state.like_zsh() && state.scope_level() > 0)
+						(void)state.make_local(row.name, (o.show & shell_state::hidden) != 0);
 					if ((o.show | o.show_off) != 0)
 						state.change_display_flags(row.name, o.show, o.show_off);
 					if (o.numeric && (o.on & attr::attr_integer) != 0)
@@ -1420,7 +1433,8 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 			if (row != nullptr && (state.display_flags(name) & shell_state::is_private) != 0) [[unlikely]]
 				continue;  // zsh's -p has no way to write one
 			if (row != nullptr && (row->assigned || row->readonly || row->exported ||
-			                       state.current_emulation().shell == emulation::bash)) {
+			                       state.current_emulation().shell == emulation::bash ||
+			                       declares_unset(state))) {
 				put_declaration(out, state, describe(state, *row), o.print_style);
 				continue;
 			}
@@ -1922,7 +1936,7 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 				status = 1;
 				continue;
 			}
-		} else if (unassigned || (bash && created && !o.array && !o.assoc)) {
+		} else if (unassigned || (created && (bash ? !o.array && !o.assoc : declares_unset(state)))) {
 			state.leave_unassigned(name);
 		}
 		if (o.readonly_on)

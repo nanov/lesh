@@ -759,6 +759,11 @@ private:
 	void note_alternatives(std::string_view value, expand_context ctx) noexcept;
 	[[nodiscard]] bool has_alternatives(std::string_view pattern) const noexcept;
 	void group_alternatives(tl::arena_array<char>& pattern) noexcept;
+	// What an unquoted value brought into a pattern, for settle_pattern.
+	static constexpr uint8_t value_alternatives = 1, value_brackets = 2;
+	void note_pattern_value(std::string_view value) noexcept;
+	void settle_pattern(tl::arena_array<char>& pattern) noexcept;
+	[[nodiscard]] bool is_unbalanced(std::string_view pattern) const noexcept;
 	[[nodiscard]] std::string_view append_value_tilde(std::string_view value,
 	                                                  expand_context ctx) noexcept;
 	void push_byte(char c) noexcept;
@@ -1378,6 +1383,7 @@ public:
 	                                               expansion_status& status) noexcept;
 	// zsh's `bad pattern: X`, an error abort; `check_pattern` asks first.
 	[[gnu::noinline, gnu::cold]] void refuse_pattern(std::string_view pattern) noexcept;
+	[[nodiscard]] bool refused_pattern() const noexcept { return _refused; }
 	[[gnu::noinline, gnu::cold]] void check_pattern(std::string_view pattern,
 	                                                uint8_t dialect) noexcept;
 	// `[[ -n *.zwc(#qN) ]]`: a condition's operand that ends in `(#q...)` is the
@@ -1466,8 +1472,8 @@ private:
 	const char* _search_text = nullptr;
 	// Whether _pattern holds this field. False means "the field IS its pattern".
 	bool _field_escaped = false;
-	// The pattern under construction got a value with a `|` outside its groups.
-	bool _alternatives = false;
+	// What the values of the pattern being built brought: the two bits above.
+	uint8_t _value_notes = 0;
 	// Whether an rc expansion (`${^a}`) took place in the text just expanded.
 	bool _rc_used = false;
 	// Set while a `${^^a}` expands its parameter, which rcexpandparam leaves alone.
@@ -1485,6 +1491,7 @@ private:
 	bool _saw_other_content = false;
 	// A pattern here was given the group, which a message leaves out.
 	bool _grouped = false;
+	bool _refused = false;  // refuse_pattern spoke
 
 	// --- zsh's modifiers (#372) ---------------------------------------------
 	// expander_modifiers.cpp. All of it is out of line: a plain `$x`, `${x}`,

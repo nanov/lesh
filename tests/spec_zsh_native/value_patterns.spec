@@ -51,3 +51,41 @@ case x in x) echo fine;; $~p) ;; esac
 {
 setopt extendedglob; p='a#|b'; x=(aa b c); [[ aa == $~p ]]; echo $? ${x:#$~p} ${x[(i)$~p]} ${x[(I)$~p]} ${x[1]#$~p}
 } 2>&1 | sed -E 's/^(zsh|lesh):/X:/'
+
+--- half a bracket or a parenthesis from a value is a bad pattern
+(
+( p='['; [[ '[' == $~p ]]; echo $? ); echo =1 $?
+( p=')'; [[ ')' == $~p ]]; echo $? ); echo =2 $?
+( p='a)'; [[ 'a)' == $~p ]]; echo $? ); echo =3 $?
+( p='a)'; [[ 'b)' == $~p ]]; echo $? ); echo =4 $?
+( p='a|b)'; [[ 'a' == $~p ]]; echo $? ); echo =5 $?
+( p='b|a['; [[ 'b' == $~p ]]; echo $? ); echo =6 $?
+( p='[]a'; [[ ']' == $~p ]]; echo $? ); echo =7 $?
+( p='[[:alpha:]'; [[ 'b' == $~p ]]; echo $? ); echo =8 $?
+( p='[[:alpha:'; [[ 'b' == $~p ]]; echo $? ); echo =9 $?
+( p='x[a'; [[ 'b' == $~p ]]; echo $? ); echo =10 $?
+( p='<a'; [[ '<a' == $~p ]]; echo $? ); echo =11 $?
+( p='<-'; [[ '<-' == $~p ]]; echo $? ); echo =12 $?
+( x='a[b'; p='[*'; echo ${x%%$~p}; echo no ); echo =13 $?
+( x='a(b'; p='(*'; echo ${x%%$~p}; echo no ); echo =14 $?
+( l=('a[' b); p='a['; echo ${l:#$~p}; echo no ); echo =15 $?
+( l=('a[' b); p='a['; echo ${(M)l:#$~p}; echo no ); echo =16 $?
+( l=('a[' b); p='a['; echo ${l[(r)$~p]} ${l[(i)$~p]}; echo no ); echo =17 $?
+( setopt nobadpattern; p='('; [[ '(' == $~p ]]; echo $? ); echo =18 $?
+( setopt nobadpattern; p='('; echo ${p#$~p}; echo $? ); echo =19 $?
+( setopt nobadpattern; p='['; echo ${p#$~p}; echo $? ); echo =20 $?
+( setopt shglob; p='('; [[ '(' == $~p ]]; echo $? ); echo =21 $?
+( setopt shglob; p='a['; [[ 'a[' == $~p ]]; echo $? ); echo =22 $?
+( setopt extendedglob; p='a#('; [[ x == $~p ]]; echo $? ); echo =23 $?
+( setopt extendedglob; p='(#i'; [[ x == $~p ]]; echo $? ); echo =24 $?
+( setopt kshglob; p='@(a'; [[ x == $~p ]]; echo $? ); echo =25 $?
+( p='a['; echo $~p; echo $? ); echo =26 $?
+( p='a[*'; echo $~p; echo $? ); echo =27 $?
+( setopt noglob; p='a['; [[ x == $~p ]]; echo $? ); echo =28 $?
+( x=ab; p='(a'; echo ${x/$~p/X}; echo no ); echo =29 $?
+) 2>&1 | sed -E 's/^([+]?)(zsh|lesh):/\1X:/'
+
+--- a search for half a bracket finds nothing
+(
+l=('a[' b); p='a['; print -r -- ${l[(r)$~p]} ${l[(i)$~p]} ${l[(I)$~p]} ${l[(I)$p]}
+) 2>&1 | sed -E 's/^([+]?)(zsh|lesh):/\1X:/'

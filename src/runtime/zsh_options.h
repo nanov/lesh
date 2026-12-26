@@ -432,6 +432,13 @@ inline uint16_t patterns_off = 0;
 // The option bits of this process's shell, for the plain matcher: a `(` that
 // came from a value is no group under shglob. Null without a shell.
 inline constinit const uint64_t* shell_flags = nullptr;
+// Whether the shell writes a `'` in single quotes as `''`, for what it lists.
+[[nodiscard]] inline bool rc_quotes() noexcept {
+	return shell_flags != nullptr && (*shell_flags & flag(opt::rcquotes)) != 0;
+}
+// Whether `!` starts a history expansion here, so that what is quoted for
+// the shell to read again quotes it: at a prompt with banghist.
+[[nodiscard]] bool bang_is_special() noexcept;
 inline constexpr char kPatternNames[][4] = {
 	"|", "~", "(", "?", "*", "[", "<", "^", "#", "?(", "*(", "+(", "!(", "\\!(", "@("};
 

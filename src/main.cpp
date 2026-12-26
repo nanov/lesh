@@ -96,7 +96,8 @@ int run_shell(std::string_view source, lesh::tl::buffer_pool& pool,
               lesh::runtime::shell_state& state,
               bool echo_when_verbose = true,
               lesh::runtime::script_input* input = nullptr, bool last_in_place = false,
-              std::span<const lesh::tl::string> startup = {}, bool prompts = false) {
+              std::span<const lesh::tl::string> startup = {}, bool prompts = false,
+              bool typed = false) {
 	lesh::runtime::tree_walking_executor executor{pool, state};
 	for (const lesh::tl::string& file : startup) {
 		// $BASH_ENV, whose value is expanded first.
@@ -108,6 +109,7 @@ int run_shell(std::string_view source, lesh::tl::buffer_pool& pool,
 			return executor.finish(state.last_status());
 	}
 	executor.set_prompts_on_pipe(prompts);
+	executor.set_typed_on_pipe(typed);
 	executor.set_last_in_place(last_in_place);
 	return executor.run_input(source, echo_when_verbose, input);
 }
@@ -689,7 +691,8 @@ int start_shell(int argc, char** argv, const char* own_path) {
 		// A pipe or a terminal leaves it inert and nothing below changes (#67).
 		lesh::runtime::script_input input{STDIN_FILENO};
 		const lesh::tl::string source = read_all(STDIN_FILENO);
-		return run_shell(source, pool, state, true, &input, false, startup, prompts_on_pipe);
+		return run_shell(source, pool, state, true, &input, false, startup, prompts_on_pipe,
+		                 interactive && state.like_zsh());
 	}
 	// A login shell's files first, as a script's: the terminal is the
 	// session's to take.

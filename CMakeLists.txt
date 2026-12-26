@@ -424,6 +424,7 @@ add_library(lesh_runtime STATIC
 	src/runtime/builtin_bash_bind.cpp
 	src/runtime/builtin_fc.cpp
 	src/runtime/builtin_history.cpp
+	src/runtime/history_expand.cpp
 	src/runtime/builtin_limit.cpp
 	src/runtime/bash_tables.h
 	src/runtime/nameref.cpp

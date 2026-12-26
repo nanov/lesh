@@ -285,6 +285,7 @@ TEST_F(ExecutorSpawnLane, AnOperandWithoutEffectsSpawns) {
 	EXPECT_EQ(spawned("out='" + d + "/a b'; /bin/echo q >\"$out\"; /bin/cat <$out >/dev/null"), 2u);
 	EXPECT_EQ(spawned("o=" + d + "/o; /usr/bin/true >${o} 2>${o}e <${o:-x} 3>>${u-$o}"), 1u);
 	EXPECT_EQ(spawned("/usr/bin/true >${u:+x}" + d + "/p 3>" + d + "/${#HOME}"), 1u);
+	EXPECT_EQ(spawned("a=(x y); /usr/bin/true 2>/dev/null >" + d + "/${a}z"), 0u) << "two files";
 	EXPECT_EQ(spawned("o=" + d + "/q.txt; /usr/bin/true >${o%.*} 3>${o%%.txt}r "
 	                  "4>${o%/*}/s${o##*/} 5>/${o#/}x 6>${u:-${o}}"),
 	          1u);
@@ -315,7 +316,8 @@ TEST_F(ExecutorSpawnLane, OnlyALiteralSubscriptSpawns) {
 	EXPECT_EQ(spawned("set -o zsh; f=(a b); i=1; /usr/bin/true >" + d + "/$f[i++]"), 0u);
 	EXPECT_EQ(value_of("i"), "1");
 	EXPECT_EQ(spawned("/usr/bin/true >" + d + "/${f[i]}"), 0u);
-	EXPECT_EQ(spawned("/usr/bin/true >" + d + "/$f[1,2]"), 0u);
+	// Two words, so two files: `d/a` and `b`.
+	EXPECT_EQ(spawned("cd " + d + "; /usr/bin/true >" + d + "/$f[1,2]; cd \"$OLDPWD\""), 0u);
 	EXPECT_EQ(spawned("/usr/bin/true >" + d + "/$f[1] 3>" + d + "/${f[2]}"), 1u);
 }
 
@@ -1462,6 +1464,31 @@ TEST_F(ExecutorSpawnEquivalence, BothOutputsToAFile) {
 	              "/bin/sh -c 'echo o; echo e >&2' &>/dev/null; echo $?; /usr/bin/true &>/nonexistent/x; echo $?\n")
 	              .out.substr(0, 12),
 	          "o\ne\no\ne\no\ne\n");
+}
+
+// #347: the computed parameters share one buffer, so a target made of two of
+// them, or a second target, must not write over the first.
+TEST_F(ExecutorSpawnEquivalence, TargetsMadeOfComputedParameters) {
+	EXPECT_EQ(run("names=(CPUTYPE OSTYPE MACHTYPE VENDOR HOST LOGNAME USERNAME ZSH_VERSION ZSH_NAME ZSH_SUBSHELL ARGC\n"
+	              "  HISTCMD COLUMNS LINES status LINENO SHLVL)\n"
+	              "mkdir d$$; cd d$$\n"
+	              "for a in $names; do for b in $names; do\n"
+	              "  eval \"/bin/echo 1 >1-\\$$a\\$$b; w=1-\\$$a\\$$b; [[ -s \\$w ]] || echo \\\"$a $b: no \\$w\\\"\"\n"
+	              "done; done; echo done\n")
+	              .out,
+	          "done\n");
+	EXPECT_EQ(run("c=$CPUTYPE o=$OSTYPE\n"
+	              "/bin/echo 1 >$CPUTYPE$OSTYPE; cat $c$o\n"
+	              "/bin/echo 2 >\"$OSTYPE$CPUTYPE\"; cat $o$c\n"
+	              "/bin/echo 3 >${CPUTYPE%64}${OSTYPE#darwin}; cat ${c%64}${o#darwin}\n"
+	              "/bin/echo 4 >${CPUTYPE:-w}-${OSTYPE:-w}-${nope:-w}; cat $c-$o-w\n"
+	              "/bin/sh -c 'echo 5; echo 6 >&2' >$OSTYPE 2>$CPUTYPE; cat $o $c\n"
+	              "/bin/cat <$CPUTYPE$OSTYPE >$OSTYPE$OSTYPE; cat $o$o\n"
+	              "x=$(/bin/echo 7 >$CPUTYPE$OSTYPE); cat $c$o\n"
+	              "/bin/echo 8 >$CPUTYPE$OSTYPE & wait; cat $c$o\n"
+	              "set -C; /bin/echo 9 >$CPUTYPE$OSTYPE; echo $?; cat $c$o\n")
+	              .out.substr(0, 18),
+	          "1\n2\n3\n4\n5\n6\n1\n7\n8\n");
 }
 
 // #417: a sourced file and a function's file are read whole, whatever they are.

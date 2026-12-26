@@ -166,6 +166,9 @@ public:
 	[[nodiscard]] std::string_view ifs_default() const noexcept;
 	[[nodiscard]] int last_status_value() const override { return _last_status; }
 	[[nodiscard]] int process_id_value() const override { return _pid; }
+	void become_a_shell();
+	// Whether `name` is one zsh shows and refuses to have written.
+	[[nodiscard]] bool refuses_write(std::string_view name) const;
 	[[nodiscard]] size_t positional_count() const override { return _positional.size(); }
 	[[nodiscard]] bool positional_at(size_t index, std::string_view& out) const override;
 	[[nodiscard]] std::string_view script_name_value() const override {
@@ -2173,6 +2176,10 @@ public:
 	// The suffix alias `word` ends in, and what the command becomes.
 	[[nodiscard]] bool suffix_alias_of(std::string_view word, std::string_view& suffix,
 	                                   std::string_view& value) const;
+	[[nodiscard]] bool lookup_token_alias(std::string_view name, std::string_view& value,
+	                                      bool anywhere) const override;
+	[[nodiscard]] bool aliases_name_functions() const noexcept override;
+	[[nodiscard]] bool loops_end_with_end() const noexcept override;
 	[[nodiscard]] bool lookup_suffix_alias(std::string_view word,
 	                                       std::string_view& text) const override;
 
@@ -3493,7 +3500,7 @@ private:
 	[[nodiscard]] directory_base named_base_of(std::string_view path, std::string_view home) const;
 	lesh::tl::name_table<alias_entry> _aliases;
 	bool _suffix_aliases = false;  // `alias -s` was used, ever
-	uint16_t _rare_grammar = 0;    // words_disabled and suffix_aliases, while in use
+	uint16_t _rare_grammar = 0;    // words_disabled, suffix_aliases and token_aliases
 	disabled_tables* _disabled = nullptr;  // null until `disable` is used
 	static void drop_disabled(disabled_tables* tables) noexcept;
 	// Interned origin file names (#276); an origin's `file` is an index + 1.

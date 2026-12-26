@@ -344,3 +344,41 @@ a=(1)
 (export a+=(2); echo on) 2>/dev/null; echo $?; (readonly a[1]=x; echo on) 2>/dev/null; echo $?
 (export -A h=(k v); echo $?) 2>/dev/null; (readonly a=(2); a=(3); echo on) 2>/dev/null; echo $?
 (readonly a=(2); readonly a=(3); echo on) 2>/dev/null; echo $?
+
+--- typesettounset 1
+(
+$TESTEE -fc 'setopt typesettounset; x=1; f() { local x; echo ${x-unset}; x=2; echo $x; }; f; echo $x'
+echo "= $?"
+$TESTEE -fc 'setopt typesettounset; f() { local -i i; echo ${i-unset}; i=3+4; echo $i; local -F f; echo ${f-u}; (( f=1.5 )); echo $f; }; f'
+echo "= $?"
+$TESTEE -fc 'setopt typesettounset; f() { local -A h; echo ${h-unset} ${#h}; h[a]=b; echo $h ${(k)h}; }; f'
+echo "= $?"
+$TESTEE -fc 'setopt typesettounset; f() { local -a a; echo ${+a} ${a-unset}; a+=(x y); echo $a; }; f'
+echo "= $?"
+$TESTEE -fc 'setopt typesettounset; f() { local -a a; a[3]=x; typeset -p a; }; f'
+echo "= $?"
+$TESTEE -fc 'setopt typesettounset; f() { local -U a; echo ${a-u}; }; f'
+echo "= $?"
+$TESTEE -fc 'setopt typesettounset; typeset -x E; echo ${E-u}; typeset -p E; env | grep '\''^E='\''; E=1; env | grep '\''^E='\'''
+echo "= $?"
+$TESTEE -fc 'setopt typesettounset; readonly r; echo ${r-u}; r=1; echo no'
+echo "= $?"
+) 2>&1 | sed -E 's/^([+]?)(zsh|lesh):/\1X:/'
+
+--- typesettounset 2
+(
+$TESTEE -fc 'setopt typesettounset; typeset x=; echo ${x-u}'
+echo "= $?"
+$TESTEE -fc 'setopt typesettounset; typeset -A h; for k in ${(k)h}; do echo no; done; h=(a b); echo $h'
+echo "= $?"
+$TESTEE -fc 'setopt typesettounset; typeset -a a; for k in $a; do echo no; done; a=(a b); echo $a; echo ${(t)a}'
+echo "= $?"
+$TESTEE -fc 'setopt typesettounset; typeset -A h; h+=(a b); echo $h; typeset -a a; print -l "${a[@]}" | wc -l'
+echo "= $?"
+$TESTEE -fc 'setopt typesettounset; typeset -A h; echo ${(t)h}; typeset -a a; echo ${(t)a}; typeset s; echo ${(t)s}'
+echo "= $?"
+$TESTEE -fc 'f() { local x; echo ${x-unset}; typeset -p x; }; f'
+echo "= $?"
+$TESTEE -fc 'setopt typesettounset nounset; f() { local x; echo $x; }; f'
+echo "= $?"
+) 2>&1 | sed -E 's/^([+]?)(zsh|lesh):/\1X:/'
