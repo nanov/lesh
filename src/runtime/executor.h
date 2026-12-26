@@ -427,6 +427,7 @@ private:
 		bool standard_path = false;  // -p: search the standard path, not $PATH
 		char describe = '\0';        // -v or -V, or neither
 		char bad_option = '\0';
+		bool external = false;       // zsh's `command`: a builtin is not looked at
 		size_t operand = 1;          // where the operands begin in argv
 	};
 

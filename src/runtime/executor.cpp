@@ -3657,7 +3657,11 @@ int tree_walking_executor::run_input(std::string_view source, bool echo_when_ver
 		}
 		// zsh's error abort abandons the LINE of an interactive shell, which
 		// reads on; a script exits 1 below (abort_to_eval).
-		if (_aborting && (_state.interactive() || abandons_line()) && contain_abort())
+		// The string of `zsh -i -c` is one input, and ends whole (#471).
+		if (_aborting &&
+		    ((_state.interactive() && !(_state.is_command_string() && _state.like_zsh())) ||
+		     abandons_line()) &&
+		    contain_abort())
 			status = _state.last_status();
 		// `_input_ended` is a `return` outside any function or dot script, which
 		// dash and zsh both answer by ending the input. Not folded into
@@ -10621,6 +10625,7 @@ tree_walking_executor::take_command_prefix(tl::arena_array<char*>& argv) {
 			argv[i] = argv[i + here.operand];
 		argv.truncate(argv.size() - here.operand);
 		opts.present = true;
+		opts.external = _state.like_zsh() && !_state.opts().on(zsh_opt::opt::posixbuiltins);
 		if (argv.empty() || argv[0] == nullptr)
 			return opts;
 		// bash's `command builtin NAME`.
@@ -11204,7 +11209,7 @@ int tree_walking_executor::wait_for_operand(const char* operand, int& signo) {
 			report("wait: `%s': not a pid or valid job spec", operand);
 			return 1;
 		}
-		return report_bad_number("wait", operand, parsed.status);
+		return report_bad_number(_state, "wait", operand, parsed.status);
 	}
 	const pid_t target = static_cast<pid_t>(parsed.value);
 	if (table != nullptr) {
@@ -11758,6 +11763,8 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 	    extension_declines(_state, argv.data(), {assignments.data(), assignments.size()},
 	                       cmd.standard_path)) [[unlikely]]
 		builtin = {};  // the external's to answer (#436)
+	if (cmd.external) [[unlikely]]
+		builtin = {};
 
 	// `set -x` traces the command once, HERE - before the search order decides
 	// whether this is a function, a builtin or a PATH lookup, so every one of them
@@ -12239,6 +12246,8 @@ int tree_walking_executor::run_pipeline_stage(const tree& t, node_index stage, b
 	if (builtin.extension &&
 	    extension_declines(_state, argv.data(), {assignments.data(), assignments.size()},
 	                       cmd.standard_path)) [[unlikely]]
+		builtin = {};
+	if (cmd.external) [[unlikely]]
 		builtin = {};
 	// Looked up ONCE and carried to the call, as run_simple_command does.
 	const shell_state::function_definition* const function =

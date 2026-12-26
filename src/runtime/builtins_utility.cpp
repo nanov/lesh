@@ -206,7 +206,10 @@ builtin_result umask(shell_state& state, char** argv) {
 			put(symbolic_mask(mask));
 			put("\n");
 		} else {
-			std::printf("%04o\n", static_cast<unsigned>(mask));
+			// zsh writes the first zero of a mask that has bits for the owner.
+			const bool three = state.like_zsh() && (mask & 0700) == 0;
+			std::printf(three ? "%03o\n" : state.like_zsh() ? "0%03o\n" : "%04o\n",
+			            static_cast<unsigned>(mask));
 		}
 		return {0};
 	}
@@ -216,7 +219,11 @@ builtin_result umask(shell_state& state, char** argv) {
 		const digit_run run = scan_digits(
 			text, 8, numeric_limit(policy_for(numeric_site::umask_octal), false));
 		if (run.consumed != text.size() || (run.overflowed && state.current_emulation().shell == emulation::bash)) {
-			// bash's wording and status; dash says `Illegal number` and answers 2.
+			if (state.current_emulation().shell == emulation::sh) {
+				report("umask: Illegal number: %s", operand);
+				return {2};
+			}
+			// bash's wording and status.
 			report("umask: %s: octal number out of range", operand);
 			return {1, control_flow::normal, 1, failure_kind::operational};
 		}

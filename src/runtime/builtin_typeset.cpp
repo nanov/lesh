@@ -1385,8 +1385,9 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 		}
 		return {status};
 	}
-	// zsh's `typeset -x`: the variables that have what the letters say.
-	if (!any_operand && !o.print && state.like_zsh() && !o.reference) {
+	// zsh's `typeset -x`, and -p with it: the variables that have what the
+	// letters say.
+	if (!any_operand && state.like_zsh() && !o.reference) {
 		for (const auto& row : state.variables()) {
 			if (!row.assigned || !listed(row))
 				continue;
@@ -1395,7 +1396,8 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 			    (o.array && d.is_array && !d.is_hash) || (o.assoc && d.is_hash) ||
 			    ((d.attrs & o.on) != 0 && (d.numeric_kind == 0 || o.numeric_kind != 0) &&
 			     (o.numeric_kind == 0 || d.numeric_kind != 0)) || (d.display & o.show) != 0)
-				put_listing(out, state, d, listing::value, 0);
+				put_listing(out, state, d, o.print ? listing::declaration : listing::value,
+				            o.print_style);
 		}
 		return {0};
 	}

@@ -756,6 +756,7 @@ private:
 	// `ends` false: more of the same value follows, and the caller ends the split.
 	void append_unquoted(std::string_view value, expand_context ctx, bool split,
 	                     tl::arena_array<std::string_view>& out, bool ends = true) noexcept;
+	[[nodiscard]] bool refuses_tilde(std::string_view name) noexcept;
 	void append_length(size_t length, expand_context ctx,
 	                   tl::arena_array<std::string_view>& out) noexcept;
 	void note_alternatives(std::string_view value, expand_context ctx) noexcept;

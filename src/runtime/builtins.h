@@ -1716,11 +1716,11 @@ struct builtin_lookup {
 // dash does too; `wait` is regular and merely reports.
 //
 // ONE WORDING for the four, because four wordings for one refusal is how four
-// calls to `std::atoi` came to answer four different ways to begin with. dash
-// writes `Illegal number` for both failures; saying WHICH WAY it failed is the
-// whole content of numeric_parse, so the two are told apart here.
-[[nodiscard]] int report_bad_number(std::string_view builtin, std::string_view operand,
-                                    numeric_parse why);
+// calls to `std::atoi` came to answer four different ways to begin with. The sh
+// and bash presets use dash's and bash's words; the rest tell the two failures
+// of numeric_parse apart.
+[[nodiscard]] int report_bad_number(const shell_state& state, std::string_view builtin,
+                                    std::string_view operand, numeric_parse why);
 
 // argv is NUL-terminated, as for exec. Returns false when the name is not
 // implemented HERE - either it is no builtin at all, or the registry says the

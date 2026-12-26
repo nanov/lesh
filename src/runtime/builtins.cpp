@@ -2041,7 +2041,7 @@ builtin_result builtin_exit(shell_state& state, char** argv) {
 	if (parsed.status != numeric_parse::ok || negative_in_sh(state, parsed.value)) {
 		if (zsh_reads_status_as_math(state))
 			return {zsh_status_operand(state, argv[operand]), control_flow::exit_shell};
-		return {report_bad_number("exit", argv[operand], parsed.status)};
+		return {report_bad_number(state, "exit", argv[operand], parsed.status)};
 	}
 	return {static_cast<int>(parsed.value), control_flow::exit_shell};
 }
@@ -6644,7 +6644,7 @@ builtin_result builtin_shift(shell_state& state, char** argv) {
 				report("shift: %s: shift count out of range", argv[operand]);
 				return {1, control_flow::normal, 1, failure_kind::operational};
 			}
-			return {report_bad_number("shift", argv[operand], parsed.status)};
+			return {report_bad_number(state, "shift", argv[operand], parsed.status)};
 		}
 		count = static_cast<size_t>(parsed.value);
 	}
@@ -6724,7 +6724,9 @@ bool read_flow_level(const shell_state& state, std::string_view name, char* cons
 			report_zsh(name, "argument is not positive: %.*s", static_cast<int>(shown.size()),
 			           shown.data());
 		} else {
-			report("%.*s: %.*s: not a positive integer",
+			report(state.current_emulation().shell == emulation::sh
+			           ? "%.*s: Illegal number: %.*s"
+			           : "%.*s: %.*s: not a positive integer",
 			       static_cast<int>(name.size()), name.data(),
 			       static_cast<int>(text.size()), text.data());
 		}
@@ -6818,7 +6820,7 @@ builtin_result builtin_return(shell_state& state, char** argv) {
 		if (zsh_reads_status_as_math(state))
 			return {zsh_status_operand(state, argv[operand]), control_flow::return_from};
 		// bash returns all the same.
-		return {report_bad_number("return", argv[operand], parsed.status),
+		return {report_bad_number(state, "return", argv[operand], parsed.status),
 		        bash ? control_flow::return_from : control_flow::normal};
 	}
 	// zsh evaluates the operand, so it is a math function's answer (#444).
@@ -7445,13 +7447,19 @@ bool editor_console::variable_named(std::string_view name, variable& out) noexce
 	return false;
 }
 
-int report_bad_number(std::string_view builtin, std::string_view operand,
-                      numeric_parse why) {
-	// Worded the way lesh's other builtins word an operand they refuse -
-	// `lesh: kill: notanumber: not a process id` - rather than copied from dash,
-	// which prefixes a line number lesh does not track. The two failures are named
-	// apart because they are different mistakes to make: `exit 3x` is a typo in the
-	// operand and `exit 99999999999999999999` is a number the shell cannot hold.
+int report_bad_number(const shell_state& state, std::string_view builtin,
+                      std::string_view operand, numeric_parse why) {
+	const emulation shell = state.current_emulation().shell;
+	if (shell == emulation::sh || shell == emulation::bash) {  // dash's words, or bash's
+		report(shell == emulation::sh ? "%.*s: Illegal number: %.*s"
+		                              : "%.*s: %.*s: numeric argument required",
+		       static_cast<int>(builtin.size()), builtin.data(),
+		       static_cast<int>(operand.size()), operand.data());
+		return 2;
+	}
+	// The two failures are named apart because they are different mistakes to
+	// make: `exit 3x` is a typo in the operand and `exit 99999999999999999999`
+	// is a number the shell cannot hold.
 	report("%.*s: %.*s: %s",
 	       static_cast<int>(builtin.size()), builtin.data(),
 	       static_cast<int>(operand.size()), operand.data(),

@@ -589,6 +589,13 @@ ansi_c_step decode_zsh_escape(std::string_view body, size_t at) noexcept {
 		step.consumed = static_cast<uint8_t>(step.consumed + (p - at));
 		return step;
 	}
+	if (letter == 'c') {  // no escape in zsh: `$'\cA'` is cA
+		ansi_c_step plain;
+		plain.bytes[0] = 'c';
+		plain.count = 1;
+		plain.consumed = 2;
+		return plain;
+	}
 	ansi_c_step step = decode_ansi_c_escape(body, at);
 	if (step.count == 2 && step.bytes[0] == '\\') {
 		step.count = 1;
