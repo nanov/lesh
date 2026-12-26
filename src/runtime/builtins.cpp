@@ -4041,21 +4041,107 @@ struct input_line {
 	byte_read over = byte_read::byte;  // what ended it, when no delimiter did
 };
 
+// WHERE A LINE'S BYTES COME FROM. Another process may read on after `read`, so no
+// byte past the line may stay taken: from a pipe or a terminal they come one at a
+// time (byte_source), and from a regular file in blocks (block_source), the
+// offset put back after the delimiter, as bash does (#334).
+struct byte_source {
+	shell_state& state;
+	int fd;
+	byte_read next(char& c) noexcept { return read_byte(state, fd, c); }
+	static constexpr std::string_view plain(char, bool) noexcept { return {}; }
+};
+
+class block_source : private unwind_canary::guard {
+public:
+	block_source(shell_state& state, int fd) noexcept : _state(state), _fd(fd) {}
+	block_source(const block_source&) = delete;
+	block_source& operator=(const block_source&) = delete;
+	~block_source() {
+		if (_at < _end)
+			(void)::lseek(_fd, static_cast<off_t>(_at) - static_cast<off_t>(_end), SEEK_CUR);
+	}
+
+	byte_read next(char& c) noexcept {
+		if (_at < _end) {
+			c = _block[_at++];
+			return byte_read::byte;
+		}
+		return fill(c);
+	}
+	// What the block still holds before `stop`, and before a backslash when
+	// that is not `raw`: the plain part of the line, taken at once.
+	std::string_view plain(char stop, bool raw) noexcept {
+		std::string_view held{_block + _at, _end - _at};
+		held = held.substr(0, held.find(stop));
+		if (!raw)
+			held = held.substr(0, held.find('\\'));
+		_at += static_cast<uint32_t>(held.size());
+		return held;
+	}
+
+private:
+	byte_read fill(char& c) noexcept {
+		if (g_caught != 0 || g_any_pending != 0)
+			return read_byte(_state, _fd, c);
+		_state.cooperation().await_readable(_fd);
+		ssize_t n = 0;
+		while ((n = ::read(_fd, _block, _size)) < 0 && errno == EINTR) {
+		}
+		if (n <= 0)
+			return byte_read::end;
+		_at = 1;
+		_end = static_cast<uint32_t>(n);
+		_size = sizeof _block;  // a long line
+		c = _block[0];
+		return byte_read::byte;
+	}
+
+	shell_state& _state;
+	int _fd;
+	uint32_t _at = 0;
+	uint32_t _end = 0;
+	uint32_t _size = 256;
+	char _block[4096];  // written before it is read
+};
+
+// A pipe costs the question only once in so many lines: an answer that has gone
+// stale makes the next lines slower, never wrong.
+bool reads_in_blocks(int fd) noexcept {
+	static int asked = -1;
+	static int skipped = 0;
+	if (fd == asked && ++skipped < 64)
+		return false;
+	struct stat st {};
+	if (::fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+		asked = -1;
+		return true;
+	}
+	asked = fd;
+	skipped = 0;
+	return false;
+}
+
 // Into `line`, emptied first: the caller's buffers, kept between reads (#350).
 // `delimiter` is one character, of one byte or (zsh's `-d £`) several: a
 // multibyte one ends the line when its last byte completes it.
 // `zsh`: a backslash before the delimiter, whatever it is, joins the lines, and
 // before a newline that is not the delimiter only takes itself away.
-void read_input_line(shell_state& state, int fd, std::string_view delimiter, bool raw, bool zsh,
-                     input_line& line) {
+template <typename Source>
+void read_line_from(Source& source, std::string_view delimiter, bool raw, bool zsh, input_line& line) {
 	line.text.clear();
 	line.escaped.clear();
 	line.at_eof = false;
 	line.over = byte_read::byte;
 	const char last = delimiter.back();
 	for (;;) {
+		if (const std::string_view plain = source.plain(last, raw); !plain.empty()) {
+			line.text += plain;
+			line.escaped.reserve(line.text.capacity());
+			line.escaped.resize(line.text.size());
+		}
 		char c = '\0';
-		if (const byte_read got = read_byte(state, fd, c); got != byte_read::byte) {
+		if (const byte_read got = source.next(c); got != byte_read::byte) {
 			line.at_eof = true;
 			line.over = got;
 			break;
@@ -4074,7 +4160,7 @@ void read_input_line(shell_state& state, int fd, std::string_view delimiter, boo
 		}
 		if (!raw && c == '\\') {
 			char next = '\0';
-			if (const byte_read got = read_byte(state, fd, next); got != byte_read::byte) {
+			if (const byte_read got = source.next(next); got != byte_read::byte) {
 				// "orphan backslash is ignored": a trailing backslash at end of input
 				// contributes nothing rather than being kept as a literal.
 				line.at_eof = true;
@@ -4089,6 +4175,17 @@ void read_input_line(shell_state& state, int fd, std::string_view delimiter, boo
 		}
 		line.text += c;
 		line.escaped += '\0';
+	}
+}
+
+void read_input_line(shell_state& state, int fd, std::string_view delimiter, bool raw, bool zsh,
+                     input_line& line) {
+	if (reads_in_blocks(fd)) {
+		block_source source{state, fd};
+		read_line_from(source, delimiter, raw, zsh, line);
+	} else {
+		byte_source source{state, fd};
+		read_line_from(source, delimiter, raw, zsh, line);
 	}
 }
 

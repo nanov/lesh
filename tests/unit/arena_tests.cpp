@@ -289,3 +289,33 @@ TEST(ArenaArray, GrowingAcrossAnOpenRewindScopeIsCaughtInDebug) {
 	EXPECT_DEATH(grow_an_array_inside_a_scope_it_predates(), "assertion failed");
 }
 #endif
+
+// A nearly full pool is set aside for the scope and comes back as it was; one
+// with room is left alone (#334).
+TEST(Arena, AFreshRoomIsTakenOnlyWhenThePoolIsNearlyFull) {
+	lesh::tl::buffer_pool pool{BUFFER_POOL_SIZE};
+	char* const start = pool.at();
+	{
+		const lesh::tl::fresh_room room{pool};
+		EXPECT_EQ(pool.at(), start);
+	}
+	char* taken = nullptr;
+	ASSERT_TRUE(pool.allocate(BUFFER_POOL_SIZE - 64, taken));
+	std::memset(taken, 'x', BUFFER_POOL_SIZE - 64);
+	char* const before = pool.at();
+	{
+		const lesh::tl::fresh_room room{pool};
+		EXPECT_NE(pool.at(), before);
+		EXPECT_EQ(pool.pool_size(), size_t{BUFFER_POOL_SIZE});
+		char* inside = nullptr;
+		EXPECT_TRUE(pool.allocate(BUFFER_POOL_SIZE - 64, inside));
+		std::memset(inside, 'y', BUFFER_POOL_SIZE - 64);
+		const lesh::tl::fresh_room nested{pool};
+		EXPECT_TRUE(pool.allocate(1024, inside));
+	}
+	EXPECT_EQ(pool.at(), before);
+	EXPECT_EQ(taken[0], 'x');
+	EXPECT_EQ(taken[BUFFER_POOL_SIZE - 65], 'x');
+	EXPECT_FALSE(pool.allocate(1024, taken));
+	lesh::tl::free(taken);
+}

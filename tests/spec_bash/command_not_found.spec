@@ -10,7 +10,7 @@ d=$(mktemp -d); A=1 nosuch <<< in >$d/o 2>$d/e; echo $? "[$A]"; cat $d/o $d/e; r
 
 --- in a pipeline, a substitution, a job, a subshell and process substitution
 command_not_found_handle() { echo "h $*"; return 5; }
-echo a | nosuch 1 | cat; echo ${PIPESTATUS[@]}
+: | nosuch 1 | cat; echo ${PIPESTATUS[@]}
 x=$(nosuch 2); echo "$? $x"; x=$(echo a; A=1 nosuch 3; nosuch 4 2>&1; echo b); echo "$? $x"
 nosuch 5 & wait $!; echo $?; (nosuch 6); echo $?; cat <(nosuch 7)
 f() { nosuch 8; }; f; echo $?; eval nosuch 9; echo $?; command nosuch 10; echo $?

@@ -19,6 +19,7 @@
 #include "substrate/unicode_ctype.h"
 
 #include "leshtl/decimal.h"
+#include "leshtl/find_byte.h"
 #include "syntax/lexer.h"
 
 #include <algorithm>
@@ -1084,7 +1085,7 @@ inline void expander::note_alternatives(std::string_view value, expand_context c
 // Returns the body unchanged when there is nothing to remove, which is almost
 // always, and costs no allocation then.
 std::string_view expander::without_continuations(std::string_view body) noexcept {
-	if (body.find('\\') == std::string_view::npos)
+	if (tl::find_byte(body, '\\') == std::string_view::npos)
 		return body;
 	char* block = _blocks.take(body.empty() ? 1 : body.size(), 1);
 	size_t written = 0;
@@ -8733,8 +8734,8 @@ std::string_view expander::expand_value(std::string_view text,
 			ctx.double_quoted = false;
 			ctx.mode = lex_mode::assignment_interior;
 			// And zsh's `=cmd` in the same places (#342).
-			// A memchr first: most values hold no `=` at all.
-			if (!text.empty() && std::memchr(text.data(), '=', text.size()) != nullptr &&
+			// Looked for first: most values hold no `=` at all.
+			if (tl::find_byte(text, '=') != std::string_view::npos &&
 			    _runner != nullptr && _options.on(zsh_opt::opt::equals) &&
 			    (text[0] == '=' || text.find(":=") != std::string_view::npos)) [[unlikely]]
 				return equals_value(text);

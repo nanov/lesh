@@ -5998,6 +5998,16 @@ bool shell_state::append_scalar(std::string_view name, std::string_view value) {
 			}
 			return set(name, joined);
 		}
+		// A variable with nothing on it grows in place, or a string built by
+		// `x+=` in a loop is copied whole at every turn (#334).
+		if (it != nullptr && it->assigned && !it->readonly && !it->exported && it->array_slot == 0 &&
+		    (it->attrs & kSlowWriteAttributes) == 0 && _vars.unwatched() && !_options.all_export &&
+		    !has_write_hook(name)) [[likely]] {
+			t_refusal = nullptr;
+			it->value.append(value);
+			note_write(false);
+			return true;
+		}
 	}
 	std::string_view previous;
 	if (lookup(name, previous)) {

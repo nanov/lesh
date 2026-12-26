@@ -968,6 +968,58 @@ size_t match_affix_dialect(std::string_view pattern, std::string_view text, bool
 	}
 }
 
+namespace {
+
+// The patterns trims are written with: text, or text with a `*` before or after
+// it. They are searched for, where the loops below match the whole pattern at
+// every split point - for a text that is not there, the square of the value's
+// length (#334). ASCII only, whose bytes are characters wherever they stand.
+struct plain_affix {
+	bool star_before = false;
+	bool star_after = false;
+	std::string_view body;
+	char bytes[64];  // written before it is read
+
+	[[nodiscard]] bool read(std::string_view pattern) noexcept {
+		if (!pattern.empty() && pattern.front() == '*') {
+			star_before = true;
+			pattern.remove_prefix(1);
+		}
+		size_t i = 0;
+		while (i < pattern.size() && plain(pattern[i]))
+			++i;
+		body = pattern.substr(0, i);
+		if (i == pattern.size())
+			return true;
+		if (pattern[i] == '\\') {
+			if (pattern.size() > sizeof bytes)
+				return false;
+			size_t n = i;
+			std::memcpy(bytes, pattern.data(), i);
+			for (; i < pattern.size() && pattern[i] != '*'; ++i) {
+				if (pattern[i] == '\\') {
+					if (++i == pattern.size() || static_cast<unsigned char>(pattern[i]) >= 0x80)
+						return false;
+				} else if (!plain(pattern[i])) {
+					return false;
+				}
+				bytes[n++] = pattern[i];
+			}
+			body = {bytes, n};
+			if (i == pattern.size())
+				return true;
+		}
+		star_after = true;
+		return pattern[i] == '*' && i + 1 == pattern.size() && !body.empty();
+	}
+	static bool plain(char c) noexcept {
+		const auto byte = static_cast<unsigned char>(c);
+		return byte < 0x80 && !kSpecialByte[byte];
+	}
+};
+
+} // namespace
+
 // Both trims try every split point - shortest wants the first hit, longest the
 // last, and both must consider zero length because `*` matches empty. On ASCII
 // every byte is a split point; otherwise only character boundaries are, found
@@ -975,6 +1027,18 @@ size_t match_affix_dialect(std::string_view pattern, std::string_view text, bool
 // result never ends or starts inside a character.
 
 size_t match_prefix(std::string_view pattern, std::string_view text, bool longest) noexcept {
+	if (plain_affix p; p.read(pattern)) {
+		size_t at = 0;
+		if (!p.star_before)
+			at = text.starts_with(p.body) ? 0 : no_match;
+		else if (!longest || p.star_after)
+			at = text.find(p.body);
+		else
+			at = text.rfind(p.body);
+		if (at == std::string_view::npos)
+			return no_match;
+		return p.star_after && longest ? text.size() : at + p.body.size();
+	}
 	if (both_ascii(pattern, text)) {
 		for (size_t n = 0; n <= text.size(); ++n) {
 			const size_t len = longest ? text.size() - n : n;
@@ -1001,6 +1065,18 @@ size_t match_prefix(std::string_view pattern, std::string_view text, bool longes
 }
 
 size_t match_suffix(std::string_view pattern, std::string_view text, bool longest) noexcept {
+	if (plain_affix p; p.read(pattern)) {
+		size_t at = 0;
+		if (!p.star_after)
+			at = text.ends_with(p.body) ? text.size() - p.body.size() : no_match;
+		else if (!longest || p.star_before)
+			at = text.rfind(p.body);
+		else
+			at = text.find(p.body);
+		if (at == std::string_view::npos)
+			return no_match;
+		return p.star_before && longest ? text.size() : text.size() - at;
+	}
 	if (both_ascii(pattern, text)) {
 		for (size_t n = 0; n <= text.size(); ++n) {
 			const size_t len = longest ? text.size() - n : n;

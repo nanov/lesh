@@ -3877,6 +3877,8 @@ private:
 				name = _owner.before_write(name);
 			return _table.find(name);
 		}
+		// No layer to save a binding for, and no nameref: a name is itself.
+		[[nodiscard]] bool unwatched() const noexcept { return _watch == 0; }
 		// The entry of `name` itself, a nameref too, where find() gives the
 		// variable the nameref names.
 		[[nodiscard]] variable* find_own(std::string_view name) noexcept {

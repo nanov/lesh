@@ -1,6 +1,7 @@
 #include "leshtl/argument_stack.h"
 #include "leshtl/clock.h"
 #include "leshtl/decimal.h"
+#include "leshtl/find_byte.h"
 #include "leshtl/nul_terminated.h"
 #include "leshtl/function.h"
 #include "leshtl/function_ref.h"
@@ -1279,4 +1280,20 @@ TEST(LeshtlGuard, RemainingPerDirectory) {
 		            left.files);
 	for (const auto& [file, uses] : by_file)
 		EXPECT_GT(uses, 0u) << file << " is clean: add it to kMigrated, where the guard holds it";
+}
+
+// The short scan and the memchr behind it answer as string_view::find does, on
+// both sides of the sixteen bytes between them.
+TEST(LeshtlFindByte, AnswersAsFindDoes) {
+	for (size_t size = 0; size <= 40; ++size) {
+		const std::string without(size, 'a');
+		EXPECT_EQ(lesh::tl::find_byte(without, '='), std::string_view::npos) << size;
+		for (size_t at = 0; at < size; ++at) {
+			std::string text = without;
+			text[at] = '=';
+			text.back() = '=';
+			EXPECT_EQ(lesh::tl::find_byte(text, '='), at) << size;
+		}
+	}
+	EXPECT_EQ(lesh::tl::find_byte({}, 'a'), std::string_view::npos);
 }
