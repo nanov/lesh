@@ -337,3 +337,28 @@ cd /; rm -r $d
 ( mkdir tq11; cd tq11; unset u; e=; s=S; a=(p q); echo 1 >1${u:-w}; echo 2 >2${e:-w}; echo 3 >3${e-w}; echo 4 >4${s:-w}; echo 5 >5${u-w}; echo 6 >6${u:-}; echo 7 >7${a:-w}; echo 8 >"8${u:-w x}"; echo 9 >9${s:-~}; b=(); echo 0 >0${b:-w}; ls )
 ( mkdir tq12; cd tq12; emulate ksh; a=(p q); echo 1 >${a:-w}; echo 2 >$a; ls; emulate zsh; setopt ksharrays; echo 3 >${a:-w}z; ls )
 ) 2>&1 | sed -E 's/^([+]?)(zsh|lesh):/\1X:/'
+
+--- targets made of computed parameters, which share one buffer
+(
+( mkdir tc11; cd tc11; c=$CPUTYPE; o=$OSTYPE; v=$VENDOR; m=$MACHTYPE
+  k=0; mkdir d0; cd d0
+  same() { local f=(*(DN)); [[ "$f" == "$*" ]] && echo same || echo "got $f, want $*"; mkdir ../d$((++k)); cd ../d$k; }
+  echo 1 >$CPUTYPE$OSTYPE; same $c$o
+  echo 1 >"$CPUTYPE$OSTYPE"; same $c$o
+  /bin/echo 1 >$CPUTYPE$OSTYPE$VENDOR; same $c$o$v
+  /bin/echo 1 >${CPUTYPE}-${OSTYPE%%[0-9]*}-$MACHTYPE; same $c-${o%%[0-9]*}-$m
+  /bin/echo 1 >${CPUTYPE%64}${OSTYPE#darwin}; same ${c%64}${o#darwin}
+  /bin/echo 1 >${CPUTYPE:-w}${nope:-$OSTYPE}${nope:-w}$VENDOR; same $c${o}w$v
+  /bin/echo 1 >${nope:-w}$CPUTYPE${OSTYPE:-w}; same w$c$o
+  /bin/ls nosuch >$OSTYPE 2>$CPUTYPE; same $c $o
+  /bin/echo 1 >$OSTYPE >$CPUTYPE >$VENDOR; same $v $c $o
+  /bin/echo 1 >{$OSTYPE,$CPUTYPE}; same $c $o
+  /bin/echo 1 &>$CPUTYPE$OSTYPE; same $c$o
+  x=$(/bin/echo 1 >$CPUTYPE$OSTYPE); same $c$o
+  { /bin/echo 1; } >$CPUTYPE$OSTYPE; same $c$o
+  ( /bin/echo 1 ) >$CPUTYPE$OSTYPE; same $c$o )
+( mkdir tc12; cd tc12; setopt noclobber; c=$CPUTYPE; o=$OSTYPE
+  echo 1 >$CPUTYPE$OSTYPE; { echo 2 >$CPUTYPE$OSTYPE } 2>err; echo $?; [[ "$(<err)" == *"file exists: $c$o" ]] && echo named; cat <$CPUTYPE$OSTYPE
+  { /bin/echo 2 >$OSTYPE >$CPUTYPE$OSTYPE } 2>err2; [[ "$(<err2)" == *"file exists: $c$o" ]] && echo named )
+( mkdir tc13; cd tc13; c=$CPUTYPE; o=$OSTYPE; PS4='$VENDOR$MACHTYPE '; { set -x; /bin/echo 1 >$CPUTYPE$OSTYPE 2>$OSTYPE$CPUTYPE; set +x } 2>/dev/null; [[ -s $c$o && -e $o$c ]] && echo both; ls | wc -l | tr -d ' ' )
+) 2>&1 | sed -E 's/^([+]?)(zsh|lesh):/\1X:/'

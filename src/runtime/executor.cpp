@@ -8037,9 +8037,13 @@ bool tree_walking_executor::read_simple_target(std::string_view text, tl::arena_
                                                std::string_view& value) const {
 	const bool values_split = _state.opts().on(zsh_opt::opt::globsubst) ||
 	                          _state.opts().on(zsh_opt::opt::shwordsplit);
-	value = {};
-	const auto add = [&](std::string_view piece) {
-		if (value.empty()) {
+	value = text.substr(0, 0);
+	// A looked-up piece is copied at once: the computed parameters ($CPUTYPE,
+	// $OSTYPE) share one buffer, which the next lookup writes again.
+	const auto add = [&](std::string_view piece, bool looked_up) {
+		if (piece.empty())
+			return;
+		if (value.empty() && !looked_up) {
 			value = piece;
 			return;
 		}
@@ -8056,7 +8060,7 @@ bool tree_walking_executor::read_simple_target(std::string_view text, tl::arena_
 		while (i < text.size() && is_plain(text[i]))
 			++i;
 		if (i != start) {
-			add(text.substr(start, i - start));
+			add(text.substr(start, i - start), false);
 			continue;
 		}
 		if (text[i] == '"') {
@@ -8069,7 +8073,7 @@ bool tree_walking_executor::read_simple_target(std::string_view text, tl::arena_
 			// `'a''b'` holds a quote under rcquotes.
 			if (end == std::string_view::npos || (end + 1 < text.size() && text[end + 1] == '\''))
 				return false;
-			add(text.substr(i + 1, end - i - 1));
+			add(text.substr(i + 1, end - i - 1), false);
 			i = end + 1;
 			continue;
 		}
@@ -8100,7 +8104,7 @@ bool tree_walking_executor::read_simple_target(std::string_view text, tl::arena_
 			const std::string_view word = text.substr(i + 1, end - i - 1);
 			if (!std::all_of(word.begin(), word.end(), is_plain))
 				return false;
-			add(set && !(colon && piece.empty()) ? piece : word);
+			add(set && !(colon && piece.empty()) ? piece : word, true);
 			i = end + 1;
 			continue;
 		}
@@ -8118,7 +8122,7 @@ bool tree_walking_executor::read_simple_target(std::string_view text, tl::arena_
 				return false;
 			i = end + 1;
 		}
-		add(piece);
+		add(piece, true);
 	}
 	return !quoted;
 }
