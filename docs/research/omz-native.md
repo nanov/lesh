@@ -5,8 +5,12 @@ and lesh at 8ff76557, tried on a terminal with an empty home folder.
 
 The rules this follows: lesh's own code, nothing copied; nothing runs or loads
 until it is used; a plugin the user loads wins over what lesh has. The last one
-needs no work for commands and keys. A function or an alias is found before a
+needs no work for commands and keys: a function or an alias is found before a
 builtin, and a later `bindkey` replaces a default key.
+
+The tables show lesh before this work. The first three points of the order are
+built since: the keys and the two word widgets, `take` and `extract`, and the
+sudo action.
 
 Sizes: **S** is up to a day, **M** a few days, **L** a week or more. "Free" in
 the last column means it needs no new Lua function and no new setting.
@@ -77,9 +81,9 @@ after them.
 Most use for the least work first.
 
 1. **The missing keys and the two word widgets** (S, free). Ctrl-Left/Right is
-   used all day and does nothing now.
-2. **`take` and `extract`** (S, free).
-3. **The `sudo` action** (S, free, no key by default).
+   used all day and did nothing. Built.
+2. **`take` and `extract`** (S, free). Built.
+3. **The `sudo` action** (S, free, no key by default). Built.
 4. `copypath`, `copyfile`, `clipcopy`, `clippaste` (S, free).
 5. History expansion: `!!`, `!$`, `!:s`, then `magic-space` and `hist_verify`
    (L, free). The largest gap in daily use; `sudo !!` is what people know.
@@ -94,7 +98,7 @@ Most use for the least work first.
 
 ## What a user can write today
 
-Each line was tried in lesh at 8ff76557.
+Each line was tried in lesh at 8ff76557, but for the one that says otherwise.
 
 ```lua
 -- lib/directories
@@ -106,13 +110,15 @@ for i = 1, 9 do lesh.alias[tostring(i)] = "cd -" .. i end
 -- colour
 lesh.alias{ ls = "ls --color=auto", grep = "grep --color=auto" }
 
--- lib/functions
+-- lib/functions; no longer needed, `take` is built in
 lesh.cmd[[take() { mkdir -p -- "$@" && cd -- "${@[-1]}" }]]
 
 -- keys
 lesh.keymap.set("emacs", "ctrl+o", "copy_to_clipboard")
 lesh.keymap.set("emacs", "alt+z", "directory_picker")
 lesh.keymap.set("emacs", "escape escape", function(buf) buf:set("sudo " .. buf:text()) end)
+-- and with the third commit of this work, the whole rule:
+lesh.keymap.set("emacs", "escape escape", "toggle_sudo")
 
 -- the plugins' aliases, the ones you use
 lesh.alias{ gst = "git status", k = "kubectl" }
