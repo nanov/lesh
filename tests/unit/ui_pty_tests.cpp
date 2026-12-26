@@ -12396,6 +12396,14 @@ TEST(UiPtyExecution, TheWordKeysAndTheLastWordOfTheCommandBefore) {
 		shell.type("echo at \x1b.- \x1b.\r");
 		ASSERT_TRUE(shell.wait_for("at 3-ran- 3-ran"))
 			<< where << shell.seen();
+		// But not after something typed and deleted, the word itself killed and put
+		// back, or the cursor gone and come again: zsh 5.9 goes on from there.
+		shell.type("true w1\rtrue w2\rtrue w3\rtrue w4\r");
+		shell.type("echo go \x1b.q\x7f\x1b.\x17\x19\x1b.\x02\x06\x1b.-on\r");
+		ASSERT_TRUE(shell.wait_for("go w1-on")) << where << shell.seen();
+		// The next line starts anew, with the same word in the same place too.
+		shell.type("true u1\recho no \x1b.\recho no u1\x1b.-new\r");
+		ASSERT_TRUE(shell.wait_for("no u1u1-new")) << where << shell.seen();
 		// A shell word again, and Ctrl-Left over it, Ctrl-Delete, Ctrl-Right.
 		shell.type("echo 'p q'\x1bm\r");
 		ASSERT_TRUE(shell.wait_for("p qp q")) << where << shell.seen();
