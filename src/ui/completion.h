@@ -183,6 +183,9 @@ struct completion_query {
 	bool open = false;
 	// What a source that is not done yet may do (#475).
 	source_patience waits = source_patience::none;
+	// It came after the list was made (#407): `waits` is `waited`, and the list on
+	// the screen takes what the sources say now.
+	bool late = false;
 };
 
 // THE HELD ANSWER, FOR THE WORD AS IT IS NOW (#457): what `completer::refilter`

@@ -780,7 +780,7 @@ public:
 		request.context = context_for(request.words, request.current);
 		request.knowledge = o._knowledge;
 		request.automatic = query.automatic;
-		request.open = query.open;
+		request.open = query.open && !query.late;
 		request.waits = o._waited_for_disk && query.waits == source_patience::waited
 		                    ? source_patience::may_wait
 		                    : query.waits;
@@ -1450,7 +1450,7 @@ void shell_completer::complete(const completion_query& query, completion_result&
 	const token_under_cursor word = found;  // before a provider narrows it
 	_left_to_key = false;
 	if (_slow != nullptr)
-		_slow->begin(!query.automatic, !query.open && !query.held, query.waits);
+		_slow->begin(!query.automatic, (!query.open || query.late) && !query.held, query.waits);
 	// THE SAME QUESTION COMES AGAIN when the child has said, and finds the
 	// directory read just now.
 	const auto wait_for_disk = [&] {

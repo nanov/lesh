@@ -2306,9 +2306,20 @@ void event_loop::fire_waiting_completion(clock::time_point now, turn_result& res
 	if (*_completion_due > now || !_events.empty() || keys_waiting())
 		return;
 	_completion_due.reset();
-	if (!(_completion_for.computed_against == _state.gen) || !(_completion_for.cursor == _state.cursor))
+	const bool moved_on = !(_completion_for.computed_against == _state.gen)
+	                      || !(_completion_for.cursor == _state.cursor);
+	// A popup that is open followed the line there.
+	const bool late = _completion_late;
+	_completion_late = !moved_on || (late && _state.pager.open);
+	if (!_completion_late)
 		return;
 	++result.topics_drained;
+	if (late) {
+		_events.push_back(leshper::timer_fired{
+			leshper::k_completion_late,
+			leshper::intern_timer_action(*_registry, "popup_open_automatically")});
+		return;
+	}
 	_events.push_back(leshper::timer_fired{leshper::k_completion_waited, _completion_for.action});
 }
 
@@ -2656,8 +2667,10 @@ void event_loop::carry_out(const leshper::effects& produced) {
 				                  && wait.cursor == _completion_for.cursor;
 				// One wait for one line, from the first who asked; and a key's list is
 				// not turned into the popup of a pause.
-				if (!same)
+				if (!same) {
 					_completion_due = clock::now() + _completion_patience;
+					_completion_late = false;
+				}
 				if (!same || !wait.automatic)
 					_completion_for = wait;
 				// Such a Tab changed nothing on the screen, and no frame starts what it owes.

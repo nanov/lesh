@@ -406,6 +406,10 @@ struct lesh_registry {
 	bool popup_from_held = false;
 	// The action being run has waited for its completion already (#475).
 	bool completion_waited = false;
+	// Or runs for a source that answered after that (#407). The popup on the screen
+	// as it was, while its rows are gathered again.
+	bool completion_late = false;
+	lesh::leshper::pager_state popup_before;
 };
 
 // The editor, for the duration of one action call.

@@ -165,7 +165,8 @@ bool editor_host::carry_out(const leshper::want_completion& what,
 	query.follows = what.follows;
 	query.held = what.held;
 	query.open = what.open;
-	query.waits = what.waits;
+	query.late = what.waits == source_patience::late;
+	query.waits = query.late ? source_patience::waited : what.waits;
 	_completion->complete(query, _answer);
 	answer.serial = ++_answer_serial;
 	if (what.follows) {

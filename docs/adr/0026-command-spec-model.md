@@ -511,7 +511,8 @@ seconds or 2 MiB, and that directory is not asked about again for a minute.
 A Tab that comes before the answer shows nothing for up to 400 ms. The
 `completion_wait` effect tells the loop which action to run again when the answer
 comes, if the line and the cursor are the same. After 400 ms the ordinary files
-open. A list that is open keeps its rows whatever git says later.
+open. An open popup takes a later answer (#407, below); a menu below
+the line keeps its rows.
 
 Measured in release on 2026-12-24, on a loaded machine. Once the answer is there, a
 Tab takes 1 to 2 ms from the key to the row on the screen. A Tab typed together
@@ -646,6 +647,22 @@ use. The docker program does not run. Only two requests exist:
   the line already is left out. The description is the image and the state.
 - What stands behind the container of `exec` or the image of `run` is not docker's, and
   is answered as before.
+
+## An answer that comes after the list (#407)
+
+When the 400 ms are over the list is made without the source. If the source answers
+later, the completion runs once more (`k_completion_late`):
+
+- **Popup open:** the new rows replace the old ones. The row the user is on stays
+  selected and stays on its line of the screen. If that row is not among the new ones,
+  the popup keeps its old rows. The selection never moves by itself.
+- **Letters typed meanwhile** filter the open popup, and the late answer is for the
+  word as it is now.
+- **Nothing open:** the popup opens, if the line and the cursor are where they were and
+  the popup is what completion uses (`auto`, or `menu = "popup"`).
+- **Closed with Esc:** it stays closed. That lasts until another word begins, as for
+  every popup (#453).
+- **A menu below the line** keeps its rows. Its grid would move under the user.
 
 ## Completion functions of the shell (#487)
 

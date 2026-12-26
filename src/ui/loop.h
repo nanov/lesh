@@ -1096,7 +1096,7 @@ public:
 	[[nodiscard]] bool aside_active() const noexcept { return _aside.active(); }
 	// The source a completion waits for is done (#475).
 	void completion_source_done() noexcept {
-		if (_completion_due.has_value())
+		if (_completion_due.has_value() || _completion_late)
 			_completion_due = clock::time_point::min();
 	}
 	void set_completion_patience_for_tests(std::chrono::milliseconds patience) noexcept {
@@ -2075,6 +2075,8 @@ private:
 	std::optional<clock::time_point> _completion_due;
 	leshper::completion_wait _completion_for;
 	std::chrono::milliseconds _completion_patience = completion_patience;
+	// It ran without waiting any longer (#407): what a source says from here on is late.
+	bool _completion_late = false;
 	void fire_waiting_completion(clock::time_point now, turn_result& result);
 	[[nodiscard]] bool keys_waiting() const noexcept;
 
