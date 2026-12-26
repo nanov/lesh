@@ -16,6 +16,8 @@
 // goes in here and nowhere else. So a `tl::alloc` block still goes back
 // through `tl::free`, never `std::free`, although today both are the same call.
 
+#include "leshtl/memory_limit.h"
+
 #include <cstddef>
 #include <cstdlib>
 #include <new>
@@ -27,10 +29,14 @@
 namespace lesh::tl {
 
 [[nodiscard]] inline void* alloc(std::size_t size) noexcept {
+	if (size >= memory_limit::kCounted) [[unlikely]]
+		return memory_limit::large_alloc(size);
 	return std::malloc(size);
 }
 
 [[nodiscard]] inline void* realloc(void* block, std::size_t size) noexcept {
+	if (size >= memory_limit::kCounted || memory_limit::g_mapped != 0) [[unlikely]]
+		return memory_limit::large_realloc(block, size);
 	return std::realloc(block, size);
 }
 
@@ -41,6 +47,8 @@ namespace lesh::tl {
 inline void free(void* block) noexcept {
 	if (block == nullptr)
 		return;
+	if (memory_limit::g_mapped != 0) [[unlikely]]
+		return memory_limit::large_free(block);
 	std::free(block);
 }
 

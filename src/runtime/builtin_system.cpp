@@ -361,6 +361,10 @@ builtin_result builtin_sysread(shell_state& state, char** argv) {
 			case byte_read::interrupted: return {128 + SIGINT};
 			default: return {4};
 		}
+	if (!tl::memory_limit::has_room(static_cast<std::size_t>(room))) {
+		tl::memory_limit::pass();
+		return {1};
+	}
 	tl::string buffer;
 	buffer.resize(static_cast<std::size_t>(room));
 	ssize_t got = 0;

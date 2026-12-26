@@ -67,6 +67,12 @@ public:
 		const int n = write_into(nullptr, 0, spec, stars, count, value);
 		if (n <= 0)
 			return n == 0;
+		// A width the shell has no memory for (#493) is not written, and whoever
+		// takes the text finds the limit passed.
+		if (!lesh::tl::memory_limit::has_room(static_cast<size_t>(n))) [[unlikely]] {
+			lesh::tl::memory_limit::pass();
+			return true;
+		}
 		const size_t at = to.size();
 		to.resize(at + static_cast<size_t>(n) + 1);
 		(void)write_into(to.data() + at, static_cast<size_t>(n) + 1, spec, stars, count, value);

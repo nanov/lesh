@@ -333,6 +333,8 @@ enum class substitution_result {
 	// after the command abandons the rest of the line and sets `$?` to 130, as
 	// zsh and bash do after a Ctrl-C in `$( )`.
 	interrupted,
+	// The output is more than the shell may hold (#493). Not reported yet.
+	too_large,
 };
 
 // The port that breaks the cycle.
@@ -1326,6 +1328,13 @@ private:
 	// POSIX's fatal expansion error. Either way fatal_error() is true after.
 	[[gnu::cold]] void fail(const char* fmt, ...) noexcept __attribute__((format(printf, 2, 3)));
 	[[gnu::cold]] void bad_substitution(std::string_view body) noexcept;
+	// `what` would take the shell past its memory limit (#493).
+	[[gnu::cold, gnu::noinline]] void too_large(const char* what) noexcept;
+	[[gnu::cold, gnu::noinline]] void append_grown(std::string_view bytes) noexcept;
+	void put_replaced(tl::arena_array<char>& built, std::string_view piece) noexcept;
+	template <bool Literal>
+	[[gnu::cold, gnu::noinline]] void split_large(std::string_view bytes,
+	                                              tl::arena_array<std::string_view>& out) noexcept;
 	[[gnu::cold]] void report_unset_message(std::string_view name, std::string_view message) noexcept;
 	[[nodiscard]] bool flag_argument(std::string_view body, size_t& at, bool dollar_name, bool escapes,
 	                                 std::string_view& arg) noexcept;

@@ -2679,6 +2679,9 @@ bool shell_state::set_variable(std::string_view name, std::string_view value, co
 				return holds_hash(*it) ? set_key(name, "0", value) : set_element(name, 1, value);
 			release_array(*it);
 		}
+		if (value.size() >= tl::memory_limit::kCounted && !it->value.can_hold(value.size()))
+			[[unlikely]]
+			return refuse_large();
 		// Assigned into the string it has: a value that fits reuses its storage,
 		// so a re-set allocates nothing (#276).
 		it->value = value;
@@ -2699,6 +2702,9 @@ bool shell_state::set_variable(std::string_view name, std::string_view value, co
 	if (kReadonlyShown.may_have(name) && refuses_write(name)) [[unlikely]]
 		return false;
 	// Key and value built in the node, each copied once from the caller's bytes.
+	if (value.size() >= tl::memory_limit::kCounted && !tl::memory_limit::has_room(value.size()))
+		[[unlikely]]
+		return refuse_large();
 	if (still_to_come > 1)
 		_vars.reserve(_vars.size() + still_to_come);
 	variable* const placed = _vars.try_emplace(name, value, exported).first;
@@ -2833,6 +2839,15 @@ void shell_state::report_readonly(std::string_view who, std::string_view name) {
 	report("%.*s: %.*s: %s",
 	       static_cast<int>(who.size()), who.data(),
 	       static_cast<int>(name.size()), name.data(), why);
+}
+
+bool shell_state::refuse_large() {
+	(void)tl::memory_limit::take();
+	t_refusal_text.assign("too large: the shell may hold ");
+	t_refusal_text.append(tl::decimal{static_cast<int64_t>(tl::memory_limit::mebibytes())});
+	t_refusal_text.append(" MiB of memory");
+	t_refusal = t_refusal_text.c_str();
+	return false;
 }
 
 bool shell_state::take_readonly_report() noexcept {
@@ -3455,6 +3470,17 @@ shell_state::variable* shell_state::array_target(std::string_view name, bool& cr
 	return placed;
 }
 
+// Whether the shell has the memory (#493) for an Array to come to `bytes` bytes in
+// `entries` elements, whose storage grows as `tl::vector`'s does.
+bool shell_state::has_room_for(const array_storage* now, size_t bytes, size_t entries) noexcept {
+	const auto grows = [](size_t wanted, size_t capacity) {
+		return wanted <= capacity ? 0 : std::max(wanted, capacity * 2);
+	};
+	return tl::memory_limit::has_room(
+		grows(bytes, now != nullptr ? now->bytes.capacity() : 0) +
+		sizeof(uint32_t) * grows(entries, now != nullptr ? now->ends.capacity() : 0));
+}
+
 bool shell_state::fill_array(variable& v, std::span<const std::string_view> elements,
                              bool append) {
 	// The size is checked before anything is written, so a refusal leaves the
@@ -3477,9 +3503,13 @@ bool shell_state::fill_array(variable& v, std::span<const std::string_view> elem
 	}
 	for (const std::string_view e : elements)
 		total += e.size();
-	if (total > UINT32_MAX) {
-		t_refusal = "array too large";
-		return false;
+	if (total + count * sizeof(uint32_t) >= tl::memory_limit::kCounted) [[unlikely]] {
+		if (total > UINT32_MAX) {
+			t_refusal = "array too large";
+			return false;
+		}
+		if (!has_room_for(onto_array ? &storage_of(v) : nullptr, total, count))
+			return refuse_large();
 	}
 	array_storage* a = nullptr;
 	if (onto_array) {
@@ -3619,9 +3649,14 @@ bool shell_state::replace_elements(array_storage& a, size_t first, size_t last,
 	for (const std::string_view e : with)
 		inserted += e.size();
 	const size_t total = a.bytes.size() - (end - begin) + inserted;
-	if (total > UINT32_MAX) {
-		t_refusal = "array too large";
-		return false;
+	if (const size_t entries = count - removed + added;
+	    total + entries * sizeof(uint32_t) >= tl::memory_limit::kCounted) [[unlikely]] {
+		if (total > UINT32_MAX) {
+			t_refusal = "array too large";
+			return false;
+		}
+		if (!has_room_for(&a, total, entries))
+			return refuse_large();
 	}
 	// A value read out of this very Array - `f[1]=$f[2]` - views the bytes the
 	// move below shifts, so it is copied out first. Rare, and the one case that
@@ -4713,6 +4748,9 @@ bool shell_state::put_key(hash_storage& h, std::string_view key, std::string_vie
 		t_refusal = "array too large";
 		return false;
 	}
+	if (now >= tl::memory_limit::kCounted &&
+	    !(at != nullptr ? at->can_hold(now) : tl::memory_limit::has_room(now))) [[unlikely]]
+		return refuse_large();
 	tl::small_string* const slot = at != nullptr ? at : h.map.try_emplace(key).first;
 	if (append)
 		slot->append(value);
@@ -6004,6 +6042,10 @@ bool shell_state::append_scalar(std::string_view name, std::string_view value) {
 		    (it->attrs & kSlowWriteAttributes) == 0 && _vars.unwatched() && !_options.all_export &&
 		    !has_write_hook(name)) [[likely]] {
 			t_refusal = nullptr;
+			// In small steps too: a value reaches any size by them.
+			if (const size_t n = it->value.size() + value.size();
+			    n >= tl::memory_limit::kCounted && !it->value.can_hold(n)) [[unlikely]]
+				return refuse_large();
 			it->value.append(value);
 			note_write(false);
 			return true;

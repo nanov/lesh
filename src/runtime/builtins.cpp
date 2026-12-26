@@ -3939,6 +3939,10 @@ wait_answer answer_to_signals(const shell_state& state) {
 		return wait_answer::interrupted;
 	if (!signals.any_pending()) [[likely]]
 		return wait_answer::none;
+	// What was read is more than the shell may hold (#493): the boundary's work
+	// reports it, and the command goes with it.
+	if (tl::memory_limit::passed()) [[unlikely]]
+		return wait_answer::run;
 	const bool layered = state.layer_depth() != 0;
 	if (signals.pending(SIGINT) && signals.interrupts_command(SIGINT))
 		return wait_answer::interrupted;
@@ -4308,6 +4312,15 @@ struct read_scratch {
 	input_line line;
 	tl::vector<line_field> fields;
 	bool busy = false;
+
+	void release() noexcept {
+		busy = false;
+		if (line.text.capacity() < size_t{1} << 20) [[likely]]
+			return;
+		// Not a large line's storage.
+		line = input_line{};
+		fields = tl::vector<line_field>{};
+	}
 };
 read_scratch& shared_read_scratch() {
 	static read_scratch scratch;
@@ -4761,7 +4774,7 @@ builtin_result bash_read(shell_state& state, char** argv) {
 	scratch->busy = true;
 	struct release_scratch : unwind_canary::guard {
 		read_scratch* held;
-		~release_scratch() { held->busy = false; }
+		~release_scratch() { held->release(); }
 	} const release{{}, scratch};
 	const tl::small_string ifs{state.ifs()};  // from before the wait; see builtin_read
 	input_line& line = scratch->line;
@@ -5023,7 +5036,7 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 	scratch->busy = true;
 	struct release_scratch : unwind_canary::guard {
 		read_scratch* held;
-		~release_scratch() { held->busy = false; }
+		~release_scratch() { held->release(); }
 	} const release{{}, scratch};
 	// An IFS with a backslash splits at it, so nothing is escaped (zsh).
 	const bool escapes =
