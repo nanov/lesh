@@ -626,6 +626,27 @@ options; most of the others are about formats, functions and subcommands without
   answer. The command then has no options, as before.
 - git is left out: its own source has said what it knows.
 
+## Docker's containers and images (#407)
+
+`docker stop`, `exec`, `logs`, `rm`, `run`, `rmi` and the others that take a container
+or an image get their names from Docker itself, over the Unix socket the program would
+use. The docker program does not run. Only two requests exist:
+`GET /containers/json?all=1` and `GET /images/json`.
+
+- **Which socket:** `DOCKER_HOST`, else the context of `DOCKER_CONTEXT` or
+  `config.json`, else `/var/run/docker.sock`. A `tcp:` or `ssh:` address is not asked,
+  and a line with `-H` or `--context` in it gets nothing.
+- **When:** the idle work connects and asks, and the loop's poll reads the answer. A
+  Tab waits up to 400 ms, as for git (#475). An answer is good for two seconds and
+  until the next command.
+- **No socket** means no names and no wait. A Docker that takes the question and says
+  nothing for a second is not asked again for half a minute.
+- `stop`, `kill`, `pause`, `exec`, `attach`, `top`, `port` and `stats` offer the running
+  containers, `start` those that are not, `unpause` the paused ones. A name that is on
+  the line already is left out. The description is the image and the state.
+- What stands behind the container of `exec` or the image of `run` is not docker's, and
+  is answered as before.
+
 ## Completion functions of the shell (#487)
 
 bash's completion files register functions with `complete`, and Tab asks them. A
