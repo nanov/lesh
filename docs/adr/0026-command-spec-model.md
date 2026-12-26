@@ -679,7 +679,14 @@ asked, so a namespace that no context has is not offered. The file holds keys an
 as well: only its `contexts` and `current-context` are looked at, and the text is
 overwritten after that.
 
-The lists of processes, Homebrew and Kubernetes are `background_names`: never read
+**Pages of the manual** (`src/ui/manual_names.cpp`) for `man`: the names of the files in
+the folders of `$MANPATH`, or else in those that `man` finds from `$PATH` and the
+system's own, the developer tools' among them. Behind a name stand its sections, and
+`man 3` or `-S 3` leaves those of that section. No page is opened, so a compressed one
+is offered too. `man -k` and `-f`, and a system without
+pages, have the command names, as before.
+
+The lists that are made this way are `background_names`: never read
 on a key but by the idle work in small pieces, while the Tab waits up to 400 ms as for
 git (#475); good for two seconds and until the next command; in no cache and no log; and
 nothing of them exists before the first Tab behind one of their commands.

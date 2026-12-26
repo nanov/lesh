@@ -849,6 +849,7 @@ add_library(lesh_ui STATIC
 	src/ui/brew_names.cpp
 	src/ui/docker_names.cpp
 	src/ui/kube_names.cpp
+	src/ui/manual_names.cpp
 	src/ui/process_names.cpp
 	src/ui/man_options.cpp
 	src/ui/project_completion.cpp

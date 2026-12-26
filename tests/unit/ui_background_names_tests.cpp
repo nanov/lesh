@@ -217,6 +217,37 @@ TEST_F(UiBackground, BrewOffersWhatIsInstalled) {
 	EXPECT_EQ(names("brew uninstall w"), (strings{"wide"}));
 }
 
+TEST_F(UiBackground, ManOffersThePagesOfTheManual) {
+	for (const char* one : {"m/man1/leshzz-log.1", "m/man1/leshzz-print.1.gz", "m/man3/leshzz-print.3", "m/man3/leshzz-new.3ssl.zst",
+	                        "m/man1/.leshzz-no.1", "m/man1/leshzz-none", "m/man1/-leshzz.1", "m/man1/leshzz\x1b.1",
+	                        "m/cat1/leshzz-cat.1", "m/leshzz-file.1", "n/man8/leshzz-log.8", "n/man1/leshzz-log.1",
+	                        "p/share/man/man7/leshzz-way.7", "p/man/man5/leshzz.conf.5"})
+		put(one, "");
+	const std::string manuals = root + "/m:" + root + "/n";
+	shell.values["MANPATH"] = manuals;
+	EXPECT_EQ(settled("man leshzz"),
+	          (strings{"leshzz-log: 1, 8", "leshzz-new: 3ssl", "leshzz-print: 1, 3"}));
+	for (const char* line : {"man 3 leshzz", "man -S 3 leshzz", "man -a 3 leshzz"})
+		EXPECT_EQ(names(line), (strings{"leshzz-new", "leshzz-print"})) << line;
+	EXPECT_EQ(names("man 8 leshzz"), (strings{"leshzz-log"}));
+	EXPECT_TRUE(names("man 2 leshzz").empty());
+	EXPECT_EQ(names("man leshzz-new leshzz-l"), (strings{"leshzz-log"}));
+	EXPECT_EQ(names("man ./m/leshzz"), (strings{"leshzz-file.1"})) << "a page may be a file";
+	// What is no name of a page, and nothing is read for it.
+	providers.command_boundary();
+	owed = 0;
+	for (const char* line : {"man -k leshzz", "man -P leshzz"})
+		EXPECT_TRUE(names(line).empty()) << line;
+	EXPECT_EQ(owed, 0);
+	// Without the variable, or with an empty part in it, from $PATH.
+	shell.values["PATH"] = root + "/p/bin:" + root + "/p";
+	shell.values["MANPATH"] = ":" + root + "/n";
+	EXPECT_EQ(names("man leshzz"), (strings{"leshzz-log", "leshzz-way", "leshzz.conf"}));
+	shell.values.erase("MANPATH");
+	EXPECT_EQ(names("man leshzz"), (strings{"leshzz-way", "leshzz.conf"}));
+	EXPECT_GT(work(), -1);
+}
+
 namespace {
 
 constexpr std::string_view kKubeconfig = R"(apiVersion: v1

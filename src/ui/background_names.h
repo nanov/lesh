@@ -1,8 +1,8 @@
 #pragma once
 
 // NAMES THAT ARE READ BEHIND A TAB (#407): what one of the everyday commands takes and
-// the machine knows, its processes, the packages of Homebrew, the contexts of a
-// kubeconfig.
+// the machine knows: its processes, the packages of Homebrew, the contexts of a
+// kubeconfig, the pages of the manual.
 //
 // NEVER ON A KEY, as with Docker's (docker_names.h). The completion writes the question
 // down, the session's idle work reads the answer in small pieces, and the Tab waits for
@@ -74,7 +74,7 @@ private:
 };
 
 // `count` of them; `none` for a command that no source here knows.
-enum class background_kind : std::uint8_t { processes, brew, kube, count, none = count };
+enum class background_kind : std::uint8_t { processes, brew, kube, manual, count, none = count };
 [[nodiscard]] background_kind background_kind_of(std::string_view command) noexcept;
 [[nodiscard]] tl::unique<background_names> make_background(background_kind kind);
 
