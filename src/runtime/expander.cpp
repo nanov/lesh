@@ -6554,8 +6554,12 @@ operated:
 	}
 
 	// 10: forced joining - `(j)`, or a split to come without `(@)`.
-	const bool splitting = f.has_split || split_switch == 1;
-	if (!joined && is_array && (f.has_join || (splitting && !f.at))) {
+	// Where one string is wanted - an assignment, a side of `[[ ]]`, a case
+	// subject, a here-string - zsh joins now and neither splits nor sorts:
+	// `x=${(f)y}` keeps the newlines (#347). A level inside it is a list.
+	const bool one_string = !ctx.fields && !ctx.in_braces;
+	const bool splitting = !one_string && (f.has_split || split_switch == 1);
+	if (!joined && is_array && (one_string || f.has_join || (splitting && !f.at))) {
 		const std::string_view w = join_words(words, f.has_join ? f.join : ifs_first);
 		words.truncate(0);
 		words.push(w);
@@ -6565,7 +6569,7 @@ operated:
 	// 11: splitting - on `(s)`'s string, on IFS for `=`, or under shwordsplit
 	// unquoted.
 	bool split_done = operand_split;
-	const bool shell_split = !f.has_split && split_switch != 0 && !ctx.double_quoted &&
+	const bool shell_split = !one_string && !f.has_split && split_switch != 0 && !ctx.double_quoted &&
 	                         (split_switch == 1 || _options.on(zsh_opt::opt::shwordsplit));
 	if (shell_split && f.operator_only && split_switch != 1 && !_keep_elements) {
 		// Laid out as `${a[@]}` is: an IFS that is no white space keeps an
@@ -6583,7 +6587,7 @@ operated:
 		no_content = words.size() == 0;
 		return true;
 	}
-	if (f.has_split || shell_split) {
+	if ((f.has_split && !one_string) || shell_split) {
 		word_list split{_pool, 16};
 		for (const std::string_view w : words) {
 			if (!f.has_split) {
