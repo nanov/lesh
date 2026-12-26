@@ -37,6 +37,9 @@ namespace lesh::runtime {
 
 class shell_state;
 
+// A script's text without its NUL bytes: dash and bash step over them (#471).
+void drop_nul_bytes(tl::string& script);
+
 // The two entry points main lends the executor.
 struct fresh_shell {
 	// Whether a lesh started with `argv` would run non-interactively, with an

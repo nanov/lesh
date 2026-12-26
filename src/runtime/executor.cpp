@@ -6654,6 +6654,8 @@ bool tree_walking_executor::search_path_for_dot(std::string_view name,
 	}
 	tl::string source;
 	read_whole(fd, known ? &st : nullptr, source);
+	if (!_state.like_zsh())
+		drop_nul_bytes(source);
 	// A diagnostic inside the script names the SCRIPT, not `$0`, because the line
 	// it carries is counted in the script (#61). bash and zsh both do this; dash
 	// names $0 and then appends the path, which says the same thing at more length.

@@ -4089,13 +4089,8 @@ bool expander::expand_unnamed(std::string_view pbody, expand_context ctx,
 	if (_options.on(zsh_opt::opt::basharrays)) {
 		// `${!!x}` and `${!#x}`: one prefix is all bash reads.
 		if (pbody.size() > 2 && pbody[0] == '!' && (pbody[1] == '!' || pbody[1] == '#') &&
-		    lesh::string_utils::is_valid_var_name_first_char(static_cast<unsigned char>(pbody[2]))) {
-			if (pbody[1] == '!')
-				return false;
-			status = expansion_status::expansion_error;
-			bad_substitution(pbody);
-			return true;
-		}
+		    lesh::string_utils::is_valid_var_name_first_char(static_cast<unsigned char>(pbody[2])))
+			return false;
 		if (pbody.size() > 1 && pbody[0] == '!')
 			return expand_indirect(pbody.substr(1), ctx, out, status, no_content);
 		if (expand_transformed(pbody, ctx, out, status, no_content))
