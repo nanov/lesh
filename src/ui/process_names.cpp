@@ -1,6 +1,7 @@
 #include "ui/process_names.h"
 
 #include "substrate/lazy_symbol.h"
+#include "substrate/numeric.h"
 #include "ui/foreign_files.h"
 #include "ui/spec_completion.h"
 
@@ -275,11 +276,9 @@ void process_names::put_in_order() {
 	while (const struct ::dirent* const entry = ::readdir(all)) {
 		const std::string_view name{entry->d_name};
 		process one;
-		for (const char c : name) {
-			one.pid = c >= '0' && c <= '9' && one.pid < 100000000 ? one.pid * 10 + (c - '0') : -1;
-			if (one.pid < 0)
-				break;
-		}
+		const digit_run number = scan_digits(name, 10, INT32_MAX);
+		if (number.consumed == name.size() && !number.overflowed)
+			one.pid = static_cast<::pid_t>(number.value);
 		struct ::stat info {};
 		path.assign("/proc/").append(name);
 		if (one.pid > 0 && one.pid != self && ::stat(path.c_str(), &info) == 0
@@ -320,8 +319,7 @@ void process_names::put_in_order() {
 		if (i == 4)
 			one.terminal = field != "0";
 		if (i == 19)
-			for (const char c : field)
-				one.started = one.started * 10 + (c - '0');
+			one.started = static_cast<std::int64_t>(scan_digits(field, 10, INT64_MAX).value);
 	}
 	if (!usable_name(name))
 		return;
