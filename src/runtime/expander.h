@@ -1517,8 +1517,12 @@ private:
 	bool _field_escaped = false;
 	// What the values of the pattern being built brought: the two bits above.
 	uint8_t _value_notes = 0;
-	// Whether an rc expansion (`${^a}`) took place in the text just expanded.
-	bool _rc_used = false;
+	// How many fields a `${^a}` in the first field of the text just expanded made:
+	// each belongs to every element of a `${^b}` before it. kNoRc without one.
+	static constexpr size_t kNoRc = ~size_t{0};
+	size_t _rc_heads = kNoRc;
+	// Set while what follows a `${^b}` is expanded.
+	bool _rc_inside = false;
 	// Set while a `${^^a}` expands its parameter, which rcexpandparam leaves alone.
 	bool _rc_off = false;
 	// The next flagged expansion is `${(flags)^x}`'s: empty words stay.

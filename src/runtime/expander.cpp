@@ -7621,9 +7621,10 @@ size_t expander::expand_unbraced_switch(std::string_view text, size_t at, expand
 			status = expansion_status::expansion_error;
 		return e;
 	}
-	if (text[at] == '^') {
+	if (text[at] == '^' || (text[at] == '~' && ctx.fields && !ctx.double_quoted && !_rc_off &&
+	                        _options.on(zsh_opt::opt::rcexpandparam))) {
 		// `$^name`: the text from here on, as `${^name}` writes it.
-		const size_t name = at + (at + 1 < text.size() && text[at + 1] == '^' ? 2 : 1);
+		const size_t name = text[at] == '~' ? at : at + (at + 1 < text.size() && text[at + 1] == '^' ? 2 : 1);
 		const size_t e = switched_unbraced_end(text, name, ctx.double_quoted);
 		if (e == 0)
 			return 0;
@@ -8948,9 +8949,10 @@ bool expander::expand_rc_option(std::string_view text, size_t at, size_t length,
 	std::string_view spec;
 	size_t end = at + length;
 	if (body.size() > 1 && body[1] == '{') {
-		if (pbody.empty() || (pbody[0] != '(' && !pbody.starts_with("${") &&
-		                      !lesh::string_utils::is_valid_var_name_first_char(
-		                          static_cast<unsigned char>(pbody[0]))))
+		const size_t name = pbody.starts_with('~') ? 1 : 0;  // `${~a}`: patterns too
+		if (pbody.size() <= name || (pbody[name] != '(' && !pbody.substr(name).starts_with("${") &&
+		                             !lesh::string_utils::is_valid_var_name_first_char(
+		                                 static_cast<unsigned char>(pbody[name]))))
 			return false;
 		// `${(q)^^a}` turns it off.
 		if (const size_t flags = pbody[0] == '(' ? pbody.find(')') : std::string_view::npos;
@@ -8977,7 +8979,6 @@ void expander::expand_isolated(std::string_view text, expand_context ctx,
                                expansion_status& status) noexcept {
 	tl::arena_array<char>* const outer_current = _current;
 	const bool outer_started = _field_started;
-	const bool outer_globbable = _field_globbable;
 	tl::arena_array<char>* const outer_pattern = _pattern;
 	tl::arena_array<std::string_view>* const outer_pattern_fields = _pattern_fields;
 	const size_t outer_first_field = _pattern_first_field;
@@ -8989,7 +8990,9 @@ void expander::expand_isolated(std::string_view text, expand_context ctx,
 	tl::arena_array<char> pattern_accumulator{_pool, 0};
 	_current = &accumulator;
 	_field_started = false;
-	_field_globbable = false;
+	// _field_globbable stays: what is read here is told that the word is a pattern
+	// already, so that a `${^b}` in it keeps the pattern forms (#347).
+	_pattern_fields = nullptr;
 	if (outer_pattern != nullptr) {
 		_pattern = &pattern_accumulator;
 		_pattern_fields = &patterns;
@@ -9003,11 +9006,9 @@ void expander::expand_isolated(std::string_view text, expand_context ctx,
 	if (s != expansion_status::ok)
 		status = s;
 	std::ignore = finish_field(out);
-	const bool globbable = _field_globbable;
 
 	_current = outer_current;
 	_field_started = outer_started;
-	_field_globbable = outer_globbable || globbable;
 	_pattern = outer_pattern;
 	_pattern_fields = outer_pattern_fields;
 	_pattern_first_field = outer_first_field;
@@ -9019,7 +9020,7 @@ void expander::expand_isolated(std::string_view text, expand_context ctx,
 // zsh's rule: every element takes the field being built before it and the
 // first field of what follows, and the rest of what follows stands alone -
 // unless what follows is itself rc-expanded, and then the two multiply.
-// An empty element list takes the whole word with it.
+// An empty element list takes that field with it.
 void expander::expand_rc(std::string_view text, size_t end, std::string_view elements,
                          expand_context ctx, tl::arena_array<std::string_view>& out,
                          expansion_status& status) noexcept {
@@ -9042,6 +9043,7 @@ void expander::expand_rc(std::string_view text, size_t end, std::string_view ele
 	tl::arena_array<std::string_view> values{_pool, 8};
 	const bool outer_globbable = std::exchange(_field_globbable, false);
 	const bool outer_off = std::exchange(_rc_off, true);  // the option asks once
+	const bool outer_inside = std::exchange(_rc_inside, false);
 	if (as_list) {
 		bool is_array = false;
 		_rc_elements = flagged || nested;  // `x${(o)^a}` keeps an empty element
@@ -9056,29 +9058,34 @@ void expander::expand_rc(std::string_view text, size_t end, std::string_view ele
 		_pattern = outer_pattern;
 	}
 	_rc_off = outer_off;
+	_rc_inside = outer_inside;
 	const bool patterns = live || _field_globbable ||  // `${^${~a}}`
-	                      _options.on(zsh_opt::opt::globsubst);
+	                      (!ctx.double_quoted && _options.on(zsh_opt::opt::globsubst));
 	_field_globbable = outer_globbable || patterns;
 	if (_fatal_error)
 		return;
 
-	const std::string_view rest = text.substr(end);
+	if (values.empty() && !ctx.double_quoted && _options.on(zsh_opt::opt::shwordsplit))
+		values.push({});  // where words are split, an empty list is an empty value
+	std::string_view rest = text.substr(end);
+	if (rest.starts_with('~') && !ctx.double_quoted) {  // `${^a}~`: no word begins here
+		char* const literal = _blocks.take(rest.size() + 2, 1);
+		literal[0] = literal[1] = '\'';
+		copy_bytes(literal + 2, rest.data(), rest.size());
+		rest = {literal, rest.size() + 2};
+	}
 	tl::arena_array<std::string_view> after{_pool, 4};
 	tl::arena_array<std::string_view> after_patterns{_pool, 0};
-	_rc_used = false;
+	const size_t outer_heads = std::exchange(_rc_heads, kNoRc);
+	// An empty element of a `${^b}` that follows is an end to put on each of ours.
+	const bool keep_empty = std::exchange(_rc_inside, true) && out.size() == 0;
 	if (!rest.empty())
 		expand_isolated(rest, ctx, after, after_patterns, status);
-	const bool multiply = _rc_used;
-	_rc_used = true;
-
-	if (values.empty()) {
-		_current->truncate(0);
-		if (_pattern != nullptr)
-			_pattern->truncate(0);
-		_field_started = false;
-		_field_escaped = false;
-		return;
-	}
+	_rc_inside = false;
+	// The fields of what follows that each element takes: one, or all that a
+	// `${^b}` in the first of them made.
+	const size_t heads = _rc_heads != kNoRc ? _rc_heads : 1;
+	const size_t before_fields = out.size();
 	const size_t p = _current->size();
 	char* const prefix = _blocks.take(p == 0 ? 1 : p, 1);
 	copy_bytes(prefix, _current->data(), p);
@@ -9107,7 +9114,7 @@ void expander::expand_rc(std::string_view text, size_t end, std::string_view ele
 			const std::string_view m = v < values.size() ? values[v] : std::string_view{};
 			const std::string_view t = a < after.size() ? after[a] : std::string_view{};
 			const size_t n = h.size() + m.size() + t.size();
-			if (n == 0 && !ctx.double_quoted)
+			if (n == 0 && !ctx.double_quoted && !keep_empty)
 				return;
 			char* const field = _blocks.take(n + 1, 1);
 			copy_bytes(field, h.data(), h.size());
@@ -9127,18 +9134,18 @@ void expander::expand_rc(std::string_view text, size_t end, std::string_view ele
 				append_quoted(values[v], ctx);  // data to the glob elsewhere in the word
 		}
 		if (a < after.size())
-			add(after[a], after_patterns.empty() ? after[a] : after_patterns[a]);
-		if (_current->empty() && !ctx.double_quoted)
+			add(after[a], a < after_patterns.size() ? after_patterns[a] : after[a]);
+		if (_current->empty() && !ctx.double_quoted && !keep_empty)
 			return;
 		_field_started = true;
 		std::ignore = finish_field(out);
 	};
 	for (size_t v = 0; v < values.size(); ++v)
-		for (size_t a = 0; a < (multiply && !after.empty() ? after.size() : 1); ++a)
+		for (size_t a = 0; a < heads; ++a)
 			emit(true, v, a);
-	if (!multiply)
-		for (size_t a = 1; a < after.size(); ++a)
-			emit(false, values.size(), a);
+	_rc_heads = before_fields == 0 ? out.size() : outer_heads;
+	for (size_t a = heads; a < after.size(); ++a)
+		emit(false, values.size(), a);
 	_current->truncate(0);
 	_field_started = false;
 }
@@ -9558,11 +9565,9 @@ expansion_status expander::expand_one(std::string_view text, expand_context ctx,
 	// however that changes.
 	if (build_pattern && _field_globbable) {
 		// finish_field pushed one pattern form per field, in the same order, so the
-		// two arrays are indexed together - or none at all, when every field is its
-		// own pattern. Nothing between the two loops emits a field, which is what
-		// makes that an invariant rather than a hope.
-		const bool own_patterns = pattern_fields.empty();
-		LESH_ASSERT(own_patterns || pattern_fields.size() == out.size() - before_fields);
+		// two arrays are indexed together. A field past the end of the patterns is
+		// its own pattern, and so are all of them when there are none.
+		const size_t escaped_fields = pattern_fields.size();
 		tl::arena_array<std::string_view> globbed{_pool, out.size() - before_fields + 4};
 		bool any = false;
 		// zsh's nullglob drops an unmatched pattern and its nomatch reports one
@@ -9584,7 +9589,7 @@ expansion_status expander::expand_one(std::string_view text, expand_context ctx,
 			// matches the file literally called `a*b` and nothing else, and `echo
 			// a\*b*` with no such file prints `a*b` (#210).
 			const std::string_view pattern =
-				own_patterns ? out[i] : pattern_fields[i - before_fields];
+				i - before_fields < escaped_fields ? pattern_fields[i - before_fields] : out[i];
 			const size_t mark = globbed.size();
 			// zsh's patterns past POSIX's: groups, `<N-M>`, `**/`, qualifiers and
 			// extendedglob - out of line, so the walk below is the plain one.
@@ -9907,7 +9912,7 @@ expansion_status expander::expand_fields_then_braces(std::string_view text,
 	const bool globs = _field_globbable;
 	ctx.process_subs = false;
 	for (size_t i = 0; i < fields.size() && !_fatal_error; ++i) {
-		const std::string_view field = globs && !patterns.empty() ? patterns[i] : fields[i];
+		const std::string_view field = globs && i < patterns.size() ? patterns[i] : fields[i];
 		if (field.empty()) {
 			out.push(fields[i]);
 			continue;

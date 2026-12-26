@@ -100,3 +100,96 @@ a=(1 2); print -r -- $$$#a{h,c} | tr -d 013-9
 
 --- a=(1 2); print -r -- $$a{h,c} | tr -d 0-9
 a=(1 2); print -r -- $$a{h,c} | tr -d 0-9
+
+--- : >a.h; : >a.c; : >b.h; setopt nullglob; a=('=ls' '#c'); print -rl -- 
+: >a.h; : >a.c; : >b.h; setopt nullglob; a=('=ls' '#c'); print -rl -- [ab]*${(j:,:)a}${(o)a}${^a}
+
+--- setopt nonomatch; a=('*' '?'); print -r -- *Q${^a}${^a}
+setopt nonomatch; a=('*' '?'); print -r -- *Q${^a}${^a}
+
+--- setopt nonomatch; a=('*' '?'); b=(p q); print -r -- '*'$b${^a}${^a}*
+setopt nonomatch; a=('*' '?'); b=(p q); print -r -- '*'$b${^a}${^a}*
+
+--- setopt nonomatch; a=('*' '?'); b=(p q); print -r -- ${^a}'*'$b${^a}
+setopt nonomatch; a=('*' '?'); b=(p q); print -r -- ${^a}'*'$b${^a}
+
+--- setopt nonomatch; a=('*' '?'); b=(p q); print -r -- *${^a}'*'$b${^a}
+setopt nonomatch; a=('*' '?'); b=(p q); print -r -- *${^a}'*'$b${^a}
+
+--- setopt nonomatch; a=('*' x); b=(p q); print -r -- *${^a}'*'$b${^a}.h
+setopt nonomatch; a=('*' x); b=(p q); print -r -- *${^a}'*'$b${^a}.h
+
+--- a=(1 2); b=(p q); print -r -- ${^a}${^a}$b
+a=(1 2); b=(p q); print -r -- ${^a}${^a}$b
+
+--- a=(1 2); b=(p q); print -r -- $b${^a}${^a}$b
+a=(1 2); b=(p q); print -r -- $b${^a}${^a}$b
+
+--- a=(1 2); b=(p q); print -r -- ${^a}$b${^a}
+a=(1 2); b=(p q); print -r -- ${^a}$b${^a}
+
+--- a=(1 2); b=(p q); print -r -- ${^a}$b${^a}$b${^a}
+a=(1 2); b=(p q); print -r -- ${^a}$b${^a}$b${^a}
+
+--- a=(1 2); b=(p q); print -r -- ${^a}${^b}$b${^a}{x,y}
+a=(1 2); b=(p q); print -r -- ${^a}${^b}$b${^a}{x,y}
+
+--- a=(1 2); b=(p q); print -r -- ${^a}"${b(@)}"${^a}
+a=(1 2); b=(p q); print -r -- ${^a}"${b[@]}"${^a}
+
+--- a=(1 2); b=(p q); print -r -- "${^a(@)}$b(@)${^a(@)}"
+a=(1 2); b=(p q); print -r -- "${^a[@]}$b[@]${^a[@]}"
+
+--- a=(1 2); b=(p q); print -r -- "${^a(@)}${^b(@)}$b(@)"
+a=(1 2); b=(p q); print -r -- "${^a[@]}${^b[@]}$b[@]"
+
+--- a=(1 2); print -r -- ${^a}~ ${^a}~/x ${^a}=ls x${^a}~
+a=(1 2); print -r -- ${^a}~ ${^a}~/x ${^a}=ls x${^a}~
+
+--- a=(1 2); print -r -- ${^a}~{a,b} ${^a}{~,=ls}
+a=(1 2); print -r -- ${^a}~{a,b} ${^a}{~,=ls}
+
+--- setopt rcexpandparam nonomatch; s='*.h'; b=(p q); print -rl -- x$~s${^
+setopt rcexpandparam nonomatch; s='*.h'; b=(p q); print -rl -- x$~s${^b}
+
+--- setopt nonomatch; s='*.h'; b=(p q); print -rl -- x$~s${^b}
+setopt nonomatch; s='*.h'; b=(p q); print -rl -- x$~s${^b}
+
+--- setopt nonomatch; s='*.h'; b=(p q); print -rl -- x$b$~s${^b}
+setopt nonomatch; s='*.h'; b=(p q); print -rl -- x$b$~s${^b}
+
+--- setopt rcexpandparam nonomatch; s='*.h'; b=(p q); print -rl -- x$b$~s
+setopt rcexpandparam nonomatch; s='*.h'; b=(p q); print -rl -- x$b$~s
+
+--- setopt rcexpandparam nonomatch; s='*.h'; b=(p q); print -rl -- x$b${~s
+setopt rcexpandparam nonomatch; s='*.h'; b=(p q); print -rl -- x$b${~s}y
+
+--- print -r -- {,x}='{q,r}'
+print -r -- {,x}='{q,r}'
+
+--- setopt extendedglob nonomatch; b=(p q); print -r -- *${^b}~x
+setopt extendedglob nonomatch;  b=(p q); print -r -- *${^b}~x
+
+--- a=(a '' b); print -rl -- ${^a}${^a} . x${^a}${^a} . ${^a}${^~a}; setop
+a=(a '' b); print -rl -- ${^a}${^a} . x${^a}${^a} . ${^a}${^~a}; setopt nonomatch; print -rl -- *${^a}${^a} ${^a}${^a}*
+
+--- setopt rcexpandparam nonomatch; a=('*' x); print -rl -- x${~a}y $~a z$
+setopt rcexpandparam nonomatch; a=('*' x); print -rl -- x${~a}y $~a z$~a[1]z w$a$~a
+
+--- a=('=ls' '#c'); print -r -- ,${(j:,:)a}{a,{b,c}}
+a=('=ls' '#c'); print -r -- ,${(j:,:)a}{a,{b,c}}
+
+--- setopt extendedglob nonomatch; : >pa >pb >pax; b=(p); print -r -- ${^b
+setopt extendedglob nonomatch; : >pa >pb >pax; b=(p); print -r -- ${^b}*~pa ${^b}~x*
+
+--- a=(1 2); print -r -- a${^a}~*b{x,y}
+a=(1 2); print -r -- a${^a}~*b{x,y}
+
+--- a=(1 2); b=(p q); e=(); print -rl -- 1 x${^e}$b 2 x${^e}y 3 ${^a}${^e}
+a=(1 2); b=(p q); e=(); print -rl -- 1 x${^e}$b 2 x${^e}y 3 ${^a}${^e} 4 ${^a}${^e}$b 5 ${^e}${^a} 6 $b${^e}$b 7 ${^a}x${^e}y$b 8 "x${^e[@]}$b[@]"
+
+--- setopt shwordsplit; a=(1 2); b=(p q); e=(); print -rl -- 1 x${^e}$b 2 
+setopt shwordsplit; a=(1 2); b=(p q); e=(); print -rl -- 1 x${^e}$b 2 x${^e}y 3 ${^a}${^e} 4 ${^a}${^e}$b 5 ${^e}${^a} 6 $b${^e}$b 7 "x${^e[@]}y"
+
+--- setopt globsubst nonomatch; : >x1; a=('*' '?'); print -r -- ${^a}"${^a
+setopt globsubst nonomatch; : >x1; a=('*' '?'); print -r -- ${^a}"${^a[@]}" ${^a}
