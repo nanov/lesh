@@ -228,6 +228,33 @@ int tree_walking_executor::condition_number(std::string_view text, arith_value& 
 // rather than an error; a scalar's characters are never "set"; and an Array
 // index found by `(i)` or `(I)` is set only when it is within the Array. -1 when
 // `${NAME[...]+1}` answers as zsh does.
+// Whether `[[ -v text ]]` can be true at all: a name, a number, a sign that is a
+// parameter, or a name, `@` or `*` with a subscript. `@` alone is not set in zsh, and
+// in bash no sign is.
+[[gnu::cold]] static bool may_be_set(std::string_view text, bool bash) noexcept {
+	if (text.empty())
+		return false;
+	if (text[0] >= '0' && text[0] <= '9')
+		return text.find_first_not_of("0123456789") == std::string_view::npos;
+	size_t end = shell_name::take(text);
+	if (end == 0) {
+		if (bash)
+			return false;
+		if (text.size() == 1)
+			return std::string_view{"*?$-!#"}.find(text[0]) != std::string_view::npos;
+		if (text[0] != '@' && text[0] != '*')
+			return false;
+		end = 1;
+	}
+	if (end == text.size())
+		return true;
+	if (text[end] != '[')
+		return false;
+	// zsh's subscripts are condition_subscript_set's.
+	return !bash || (text.size() > end + 2 &&
+	                 syntax::subscript_end(text, static_cast<uint32_t>(end), false) == text.size());
+}
+
 [[gnu::cold]] int tree_walking_executor::condition_subscript_set(std::string_view operand,
                                                                  expander& ex) {
 	const size_t open = operand.find('[');
@@ -353,16 +380,16 @@ int tree_walking_executor::condition_unary(const tree& t, const node& self, expa
 			}
 			return 1;
 		case cond_op::variable: {
+			const bool bash = _state.opts().on(zsh_opt::opt::basharrays);
+			// What names no parameter is not set, rather than a bad substitution.
+			if (!may_be_set(operand, bash))
+				return 1;
+			if (operand == "_")
+				return 0;  // from the start, as in zsh and bash
 			// zsh's issetvar where it is stricter than `${NAME+1}` (C02cond).
-			if (!_state.opts().on(zsh_opt::opt::basharrays) && operand.find('[') != std::string_view::npos)
+			if (!bash && operand.find('[') != std::string_view::npos)
 				if (const int answer = condition_subscript_set(operand, ex); answer >= 0)
 					return answer;
-			// What names no parameter is not set, rather than a bad substitution.
-			if (operand.size() > 1 && operand.find_first_not_of("0123456789") != std::string_view::npos) {
-				const size_t end = shell_name::end(operand);
-				if (!shell_name::starts(operand) || (end != operand.size() && operand[end] != '['))
-					return 1;
-			}
 			// `${NAME+1}`, which knows Arrays, elements and the special parameters.
 			tl::string text;
 			text.reserve(operand.size() + 5);
