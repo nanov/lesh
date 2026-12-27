@@ -170,6 +170,19 @@ using lesh::testing::session_members;
 #endif
 }
 
+// The program `pid` runs, by its short name.
+[[nodiscard]] std::string program_of(pid_t pid) {
+#if defined(__APPLE__)
+	char name[2 * MAXCOMLEN + 1] = {};
+	return {name, static_cast<std::size_t>(std::max(::proc_name(pid, name, sizeof name), 0))};
+#else
+	std::ifstream in{"/proc/" + std::to_string(pid) + "/comm"};
+	std::string name;
+	std::getline(in, name);
+	return name;
+#endif
+}
+
 // WHEN THE TEST THAT IS RUNNING IS OVER, WHATEVER IT WAITS FOR (#443). Every
 // wait has a budget, but a test with many of them, each running out, still
 // took minutes. Past this no wait waits: the harness fails the test with the
@@ -505,6 +518,17 @@ public:
 	[[nodiscard]] bool wait_until_one_stopped() {
 		return read_until([&] { return std::ranges::any_of(session_members(_session), is_stopped); },
 		                  std::chrono::seconds{10});
+	}
+
+	// `times` processes of the session run `program`: they are through exec, where
+	// macOS loses a SIGTSTP (see `announced_to_stop`).
+	[[nodiscard]] bool wait_until_running(std::string_view program, std::ptrdiff_t times = 1) {
+		return read_until(
+			[&] {
+				return std::ranges::count_if(session_members(_session),
+				                             [&](pid_t pid) { return program_of(pid) == program; }) >= times;
+			},
+			std::chrono::seconds{10});
 	}
 
 	// Something is stopped, and it is the shell's own code.
@@ -3686,12 +3710,13 @@ protected:
 		shell->type("echo m-$((" + mark + " + 5000))\r");
 		return shell->wait_for("m-" + std::to_string(6000 + prompts) + "\r\n");
 	}
-	// Runs `line`, whose command says `up-2`, and stops it with Ctrl-Z.
-	[[nodiscard]] bool stop(const std::string& line) {
+	// Runs `line`, whose command says `up-2`, and stops it with Ctrl-Z. A line that
+	// execs `sleep` says how many: the mark comes before the exec.
+	[[nodiscard]] bool stop(const std::string& line, std::ptrdiff_t sleeps = 0) {
 		const std::size_t up = shell->count_of("up-2") + 1;
 		const std::size_t reports = shell->count_of("suspended") + 1;
 		shell->type(line + "\r");
-		if (!shell->wait_until_up(up))
+		if (!shell->wait_until_up(up) || !shell->wait_until_running("sleep", sleeps))
 			return false;
 		shell->type("\x1a");
 		return shell->wait_for("suspended", reports) && prompt();
@@ -3733,6 +3758,7 @@ TEST_P(UiPtyJobs, AStoppedMiddleStageReturnsThePrompt) {
 	// ADR-0011's hang: the stage that stopped stood behind one that never would.
 	shell->type("/bin/sleep 1000 | /bin/sh -c 'echo up-$((1 + 1)) >&2; kill -STOP $$; echo woke-$((1 + 1))' | cat\r");
 	ASSERT_TRUE(shell->wait_until_up() && shell->wait_until_one_stopped()) << seen();
+	ASSERT_TRUE(shell->wait_until_running("sleep")) << seen();
 	shell->type("\x1a");
 	ASSERT_TRUE(shell->wait_for("suspended") && run("echo st-$?")) << seen();
 	EXPECT_TRUE(shell->wait_for("st-" + std::to_string(128 + SIGTSTP))) << seen();
@@ -4256,10 +4282,10 @@ TEST_P(UiPtyJobs, ABuiltinThatWaitsStops) {
 TEST_P(UiPtyJobs, AStoppedJobThatIsKilledIsWaitedFor) {
 	ASSERT_TRUE(run("bg 2>&1 | sed s/^/none-/; bg")) << seen();
 	EXPECT_TRUE(shell->wait_for("bg: no current job")) << seen();
-	ASSERT_TRUE(stop("/bin/sh -c 'echo up-$((1 + 1)); exec /bin/sleep 1000'")) << seen();
+	ASSERT_TRUE(stop("/bin/sh -c 'echo up-$((1 + 1)); exec /bin/sleep 1000'", 1)) << seen();
 	ASSERT_TRUE(run("kill %1; wait; echo first-${#jobstates}-")) << seen();
 	EXPECT_TRUE(shell->wait_for("[1]  + terminated") && shell->wait_for("first-0-")) << seen();
-	ASSERT_TRUE(stop("/bin/sleep 1000 | /bin/sh -c 'echo up-$((1 + 1)); exec /bin/sleep 1000'")) << seen();
+	ASSERT_TRUE(stop("/bin/sleep 1000 | /bin/sh -c 'echo up-$((1 + 1)); exec /bin/sleep 1000'", 2)) << seen();
 	ASSERT_TRUE(run("kill -HUP %1; wait; echo second-${#jobstates}-")) << seen();
 	EXPECT_TRUE(shell->wait_for("[1]  + hangup") && shell->wait_for("second-0-")) << seen();
 }
