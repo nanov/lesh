@@ -158,20 +158,35 @@ int start(shell_state& state, std::string_view name, char** words, const zpty_op
 		return 1;
 	}
 	int slave = -1;
-	const int master = open_terminal(o.echo, slave);
+	int master = open_terminal(o.echo, slave);
+	// Under load macOS now and then has no such device (-6, ENXIO negated) for the
+	// terminal it has just made. The next one is fine.
+	for (int i = 0; i < 10 && master < 0 && (errno == ENXIO || errno == -ENXIO); ++i)
+		master = open_terminal(o.echo, slave);
 	if (master < 0) {
 		report_zsh_reason(kWho, "can't open pseudo terminal", errno);
 		return 1;
 	}
+	// Whoever closes the terminal last waits, on macOS, up to 0.6 s for its output
+	// to be read and then drops it. A command that ended before this shell closed
+	// its end left that to the shell, which was to do the reading: so the command
+	// starts when the pipe `closed` says the shell's end is gone.
+	int closed[2] = {-1, -1};
 	std::fflush(nullptr);
-	const pid_t pid = ::fork();
+	const pid_t pid = ::pipe(closed) == 0 ? ::fork() : -1;
 	if (pid < 0) {
 		report_zsh_reason(kWho, "can't create pty command", errno);
-		(void)::close(master);
-		(void)::close(slave);
+		for (const int fd : {master, slave, closed[0], closed[1]})
+			if (fd >= 0)
+				(void)::close(fd);
 		return 1;
 	}
 	if (pid == 0) {
+		(void)::close(closed[1]);
+		char none = '\0';
+		while (::read(closed[0], &none, 1) < 0 && errno == EINTR) {
+		}
+		(void)::close(closed[0]);
 		(void)::setsid();
 		(void)::ioctl(slave, TIOCSCTTY, 0);
 		for (const int fd : {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO})
@@ -196,6 +211,8 @@ int start(shell_state& state, std::string_view name, char** words, const zpty_op
 		_exit(1);  // `child` does not return
 	}
 	(void)::close(slave);
+	(void)::close(closed[0]);
+	(void)::close(closed[1]);
 	if (o.nonblocking)
 		(void)::fcntl(master, F_SETFL, O_NONBLOCK);
 	if (g_ptys == nullptr)

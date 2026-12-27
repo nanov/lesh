@@ -1,4 +1,7 @@
 # zsh/zpty (#347): commands on terminals of their own. Against `zsh -f`.
+#
+# The cases wait for what they expect and not for a time. macOS also drops what a
+# command wrote when nobody has read it 0.6 s after its end, in every shell.
 
 --- the module
 {
@@ -12,13 +15,22 @@ zmodload zsh/zpty; zpty cat cat; echo $? ${REPLY//[0-9]/N}; zpty -w cat a line; 
 
 --- every line, and the status after the last
 {
-zmodload zsh/zpty; zpty p 'echo one; echo two; echo three; exit 3'; sleep 0.5; while zpty -r p l; do print -r -- ${(qqqq)l}; done; echo $?; sleep 0.5; zpty -t p; echo $?; zpty -r p; echo $?; zpty; zpty -d p; echo $?
+zmodload zsh/zpty; zpty p 'echo one; echo two; echo three; exit 3'; while zpty -r p l; do print -r -- ${(qqqq)l}; done; echo $?; while zpty -t p; do sleep .01; done; zpty -t p; echo $?; zpty -r p; echo $?; zpty; zpty -d p; echo $?
 } 2>&1 | sed -E 's/^(zsh|lesh):/X:/'
+
+--- commands that end at once, and every line of them
+zmodload zsh/zpty; for i in {1..40}; do zpty p "echo $i"; zpty -r p l || echo lost $i; [[ $l == $i$'\r\n' ]] || echo "$i: ${(qqqq)l}"; zpty -d p; done; echo end
 
 --- without waiting
 {
-zmodload zsh/zpty; zpty -b p 'read x; echo got $x; read y'; zpty -r p l; echo $?; zpty -rt p l; echo $? "[$l]"; zpty -w p hello; sleep 0.3; zpty -rt p l; echo $? ${(qqqq)l}; zpty -t p; echo $?; zpty -w p x; sleep 0.3; zpty -t p; echo $?; zpty -r p l; echo $?
+zmodload zsh/zpty; zpty -b p 'read x; echo got $x; read y'; zpty -r p l; echo $?; zpty -rt p l; echo $?; zpty -w p hello; until zpty -rt p l; do sleep .01; done; echo $? ${(qqqq)l}; zpty -t p; echo $?; zpty -w p x; while zpty -t p; do sleep .01; done; zpty -t p; echo $?; zpty -r p l; echo $?
 } 2>&1 | sed -E 's/^(zsh|lesh):/X:/'
+
+--- a read that finds nothing leaves the parameter empty [divergence: zsh may leave bytes of its own memory in it, pieces of the environment among them, so what it prints is not the same twice]
+zmodload zsh/zpty; l=before; zpty -b p 'read x'; zpty -rt p l; echo $? "[$l]"; l=before; zpty -r p l; echo $? "[$l]"
+=== expect
+1 []
+1 []
 
 --- wrong calls
 {
@@ -48,21 +60,21 @@ zmodload zsh/zpty; zpty p 'sleep 5'; zpty -b q sleep 6; zpty | sed 's/[0-9][0-9]
 (
 zmodload zsh/zpty zsh/system; p=$$
 zpty a 'print -r -- $$ $sysparams[pid] $PPID $ZSH_SUBSHELL'; zpty -r a l; x=(${=l%$'\r\n'}); print -r -- $(( x[1] == x[2] )) $(( x[1] == p )) $(( x[3] == p )) $x[4]
-zpty b 'kill -INT $$; echo no'; sleep .2; zpty -r b l; echo $? "$l"; echo alive
+l=; zpty b 'kill -TERM $$; echo no'; while zpty -t b; do sleep .01; done; zpty -r b l; echo $? "$l"; echo alive
 ) 2>&1 | sed -E 's/^([+]?)(zsh|lesh):/\1X:/'
 
 --- the end of a command that is not waited for
 (
-zmodload zsh/zpty; zpty -b a 'sleep .1; echo done'; zpty -t a; echo $?; sleep .5; zpty -r a x; echo $? ${(qqqq)x}; sleep .2; zpty -r a x; echo $?; zpty -t a; echo $?
+zmodload zsh/zpty; zpty -b a 'sleep .1; echo done'; zpty -t a; echo $?; until zpty -r a x; do sleep .01; done; echo $? ${(qqqq)x}; while zpty -t a; do sleep .01; done; zpty -r a x; echo $?; zpty -t a; echo $?
 ) 2>&1 | sed -E 's/^([+]?)(zsh|lesh):/\1X:/'
 
 --- a word with a NUL, both ways
 (
 zmodload zsh/zpty
 s() { print start; while IFS= read -r -d $'\0' q; do echo -nE "<$q>"$'\0'; done; }
-zpty -b a s; sleep .2; zpty -r a l '*'$'\n'; echo $? ${(qqqq)l}
-zpty -w -n a "one two"$'\0'; sleep .3; zpty -rt a l '*'$'\0'; echo $? ${(qqqq)l}
-zpty -w -n a "x"$'\0'; sleep .3; zpty -rt a l '*'$'\0'; echo $? ${(qqqq)l}
+zpty -b a s; until zpty -r a l '*'$'\n'; do sleep .01; done; echo $? ${(qqqq)l}
+zpty -w -n a "one two"$'\0'; until zpty -rt a l '*'$'\0'; do sleep .01; done; echo $? ${(qqqq)l}
+zpty -w -n a "x"$'\0'; until zpty -rt a l '*'$'\0'; do sleep .01; done; echo $? ${(qqqq)l}
 ) 2>&1 | sed -E 's/^([+]?)(zsh|lesh):/\1X:/'
 
 --- jobs in a worker, as zsh-async runs them
@@ -209,7 +221,11 @@ for i in 1 2 3 4 5; do async_job w "echo job$i"; done; wait_for 8
 async_job w 'sleep .3; echo late'; async_job w 'echo early'; wait_for 10
 print -rl -- ${${(o)got}//|[01]$/|N}
 async_job w 'sleep 3; echo never'; sleep .1; async_flush_jobs w; sleep .1; n=0; got=()
-async_job w 'echo after flush'; wait_for 1; print -rl -- $got
+async_job w 'echo after flush'
+# A signal reaches the members of a group one after another, so parts of the
+# killed job may outlive its `sleep` and answer still, in zsh too.
+integer i=0; while [[ ${(j::)got} != *after* ]] && (( i++ < 300 )); do async_process_results w cb; sleep .02; done
+print -rl -- ${got:#*sleep*}
 async_job w 'kill -TERM $$ 2>/dev/null; echo survived $(( $$ != '$$' ))'
 n=0; while zpty -t w && (( n++ < 500 )); do sleep .02; done
 zpty -t w; echo "alive $?"
