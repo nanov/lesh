@@ -7292,8 +7292,13 @@ static_assert(find_core("unfunction") == kFirstOfSome && find_core("enable") == 
 
 [[nodiscard, gnu::cold, gnu::noinline]] bool gate_opens(const shell_state& state,
                                                        const builtin_descriptor* core) noexcept {
-	if (state.builtin_disabled(static_cast<size_t>(core - kBuiltinTable.data())))
-		return false;
+	if (state.builtin_disabled(static_cast<size_t>(core - kBuiltinTable.data()))) {
+		// zsh's reserved word of the name stays, until `disable -r` takes it.
+		static constexpr std::string_view kWords[] = {"declare", "export", "float",   "integer",
+		                                              "local",   "readonly", "typeset"};
+		return state.like_zsh() && std::ranges::find(kWords, core->name) != std::end(kWords) &&
+		       !state.reserved_word_disabled(core->name);
+	}
 	if (core < kFirstOfSome)
 		return true;
 	const emulation shell = state.current_emulation().shell;
