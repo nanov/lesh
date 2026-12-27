@@ -412,6 +412,10 @@ public:
 	void mark_reference(std::string_view name, bool readonly, bool exported);
 	// A subscript that came as text, its quotes and expansions done.
 	[[nodiscard]] lesh::tl::string subscript_text(std::string_view subscript) const;
+	[[nodiscard]] bool find_subscript(std::string_view name, std::string_view text, int64_t& first,
+	                                  int64_t& last, bool& range) {
+		return _hook_runner != nullptr && _hook_runner->find_subscript(name, text, first, last, range);
+	}
 	[[nodiscard]] bool attribute_letters(std::string_view name, tl::string& out) const override;
 	void declaration_of(std::string_view name, tl::string& out) const override;
 	void names_starting(std::string_view prefix, tl::string& names) const override;
@@ -2961,6 +2965,13 @@ public:
 		// held until end_wait.
 		virtual trap_in_wait run_traps_in_wait() { return trap_in_wait::goes_on; }
 		virtual void end_wait() {}
+		// The elements a subscript with search flags names, as an assignment to it
+		// would find them. False when it was refused, and reported.
+		virtual bool find_subscript(std::string_view name, std::string_view text, int64_t& first,
+		                            int64_t& last, bool& range) {
+			(void)name, (void)text, (void)first, (void)last, (void)range;
+			return false;
+		}
 		// A subscript a builtin or a nameref holds as text, expanded as the word
 		// of an assignment. False when the expansion failed.
 		virtual bool expand_subscript(std::string_view text, lesh::tl::string& out) {

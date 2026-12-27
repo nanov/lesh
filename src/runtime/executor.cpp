@@ -3182,6 +3182,12 @@ bool tree_walking_executor::expand_subscript(std::string_view text, lesh::tl::st
 	return true;
 }
 
+bool tree_walking_executor::find_subscript(std::string_view name, std::string_view text,
+                                           int64_t& first, int64_t& last, bool& range) {
+	expander ex = make_expander(false);
+	return ex.flagged_write_subscript(name, text, first, last, range) == expansion_status::ok;
+}
+
 // Parsed as the assignment it stands for; `(a); (b)` is a syntax error, as in bash.
 shell_state::list_text tree_walking_executor::assign_list_text(std::string_view name,
                                                                std::string_view text, bool append) {

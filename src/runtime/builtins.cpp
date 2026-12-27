@@ -2397,12 +2397,18 @@ static builtin_result builtin_builtin(shell_state& state, char** argv) {
 	};
 	const bool whole = subscript == "@" || subscript == "*";
 	const size_t comma = subscript.find(',');
-	const bool range = whole || comma != std::string_view::npos;
-	int64_t first = whole ? 1 : index(subscript.substr(0, comma));
-	const int64_t last = whole ? -1 : range ? index(subscript.substr(comma + 1)) : first;
+	bool range = whole || comma != std::string_view::npos;
+	int64_t first = 1;
+	int64_t last = -1;
+	if (subscript.starts_with('(') || subscript.find(",(") != std::string_view::npos) {
+		failed = !state.find_subscript(name, subscript, first, last, range);  // `a[(r)x]`
+	} else if (!whole) {
+		first = index(subscript.substr(0, comma));
+		last = range ? index(subscript.substr(comma + 1)) : first;
+	}
 	if (failed)
 		return false;
-	if (first == 0 && last != 0)
+	if (range && first == 0 && last != 0)
 		first = 1;
 	if (first == 0) {
 		report_zsh({}, "%.*s: assignment to invalid subscript range", static_cast<int>(name.size()),

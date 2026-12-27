@@ -2,6 +2,7 @@
 """Random array and subscript snippets, lesh against zsh and bash (#297).
 
     python3 tools/array_fuzz.py [--seed N] [--count N] [--mode MODE] [--show N]
+    python3 tools/array_fuzz.py --against BASE [...]
     python3 tools/array_fuzz.py --replay SEED:INDEX
 
 Snippet INDEX of a seed is always the same one, whatever --count and --mode were.
@@ -17,6 +18,10 @@ A DIFFERENCE is asked for three times, then made small: lines go, then words and
 signs, then values become `a`, as long as the same things differ (output, status,
 error) and the judge's status stays. Differences whose small forms are alike but for
 their values and numbers are one group. KNOWN lists the ones that are decided.
+
+WITH --against, only what the older binary BASE has right and lesh has wrong counts:
+what a change broke, which must be nothing (exit 0). A snippet both have wrong is made
+small first, since one mistake can hide another.
 
 NOTHING HERE CAN GROW. No loop, fork, pipeline, redirection or large index is ever
 written, and no value holds a sign that would be one when a quote is cut off. The
@@ -269,9 +274,10 @@ def snippet(seed: int, index: int) -> tuple[str, list[str]]:
 # --- the shells ---------------------------------------------------------------------
 
 class Shells:
-    def __init__(self, lesh: str, scratch: str):
-        self.argv = {"zsh": (["/bin/zsh", "-f"], [lesh]), "bash": ([BASH, "--norc"], [lesh, "--emulate", "bash"]),
-                     "ksh": (["/bin/zsh", "-f", "-o", "ksharrays"], [lesh, "-o", "ksharrays"])}
+    def __init__(self, lesh: str, scratch: str, base: str | None = None):
+        self.judges = {"zsh": ["/bin/zsh", "-f"], "bash": [BASH, "--norc"], "ksh": ["/bin/zsh", "-f", "-o", "ksharrays"]}
+        self.options = {"zsh": [], "bash": ["--emulate", "bash"], "ksh": ["-o", "ksharrays"]}
+        self.lesh, self.base = lesh, base
         self.started = 0
         for name in ("home", "bin", "work"):
             os.mkdir(f"{scratch}/{name}")
@@ -312,20 +318,25 @@ class Shells:
         child.stderr.close()
         return output, child.returncode if ended else "stopped", bool(error), error
 
+    def ask(self, judge: str, lines: list[str], lesh: str | None = None) -> tuple:
+        return self.run([lesh or self.lesh, *self.options[judge]], lines)
+
     def both(self, judge: str, lines: list[str]) -> tuple:
-        return tuple(self.run(argv, lines) for argv in self.argv[judge])
+        return self.run(self.judges[judge], lines), self.ask(judge, lines)
 
     def differs(self, judge: str, lines: list[str]) -> tuple | None:
         """What differs and the judge's status, or None."""
+        return unlike(lines, *self.both(judge, lines))
+
+    def worse(self, judge: str, lines: list[str]) -> tuple | None:
+        """The same, when BASE has it right."""
         want, got = self.both(judge, lines)
-        if "typeset -A" in "\n".join(lines) and sorted(want[0]) == sorted(got[0]):
-            got = (want[0], *got[1:])  # keys that a cut told apart, in another order
-        parts = tuple(one != other for one, other in zip(want[:3], got[:3]))
-        return (parts, want[1], want[2]) if any(parts) else None
+        kind = unlike(lines, want, got)
+        return kind if kind and not unlike(lines, want, self.ask(judge, lines, self.base)) else None
 
     # --- making it small ---
 
-    def small(self, judge: str, lines: list[str], kind: tuple) -> list[str]:
+    def small(self, judge: str, lines: list[str], kind: tuple, differs) -> list[str]:
         most = max(map(int, re.findall(r"\d+", "\n".join(lines))), default=0)
 
         words = {first_word(line) for line in lines}
@@ -334,7 +345,7 @@ class Shells:
             # Two numbers that a cut joined must not make a large index.
             text = "\n".join(shorter)
             return max(map(int, re.findall(r"\d+", text)), default=0) <= most and sound(shorter, words) and \
-                self.differs(judge, shorter) == kind
+                differs(judge, shorter) == kind
 
         while True:
             before = lines
@@ -353,6 +364,13 @@ class Shells:
                 lines = put(parts)
             if lines == before:
                 return lines
+
+
+def unlike(lines: list[str], want: tuple, got: tuple) -> tuple | None:
+    if "typeset -A" in "\n".join(lines) and sorted(want[0]) == sorted(got[0]):
+        got = (want[0], *got[1:])  # keys that a cut told apart, in another order
+    parts = tuple(one != other for one, other in zip(want[:3], got[:3]))
+    return (parts, want[1], want[2]) if any(parts) else None
 
 
 def first_word(line: str) -> str:
@@ -433,16 +451,20 @@ def known(shells: Shells, judge: str, lines: list[str]) -> str | None:
     return None
 
 
-def show(shells: Shells, judge: str, lines: list[str], indent="") -> None:
+def show(shells: Shells, judge: str, lines: list[str]) -> None:
     for line in lines:
-        print(f"{indent}  {line}")
-    for name, (output, status, _, error) in zip(("bash" if judge == "bash" else "zsh", "lesh"), shells.both(judge, lines)):
-        print(f"{indent}  {name:4} {status}  {output!r}" + (f"  error {error.strip()!r}" if error else ""))
+        print(f"  {line}")
+    answers = [*zip(("bash" if judge == "bash" else "zsh", "lesh"), shells.both(judge, lines))]
+    if shells.base:
+        answers.append(("base", shells.ask(judge, lines, shells.base)))
+    for name, (output, status, _, error) in answers:
+        print(f"  {name:4} {status}  {output!r}" + (f"  error {error.strip()!r}" if error else ""))
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--lesh", default=str(ROOT / "build/release/lesh"))
+    ap.add_argument("--against", metavar="BASE", help="count only what this older binary has right")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--count", type=int, default=200)
     ap.add_argument("--first", type=int, default=0, help="the first index")
@@ -451,17 +473,18 @@ def main() -> int:
     ap.add_argument("--show", type=int, default=40, help="how many groups")
     ap.add_argument("--jobs", type=int, default=4)
     args = ap.parse_args()
-    lesh = os.path.abspath(args.lesh)
-    if not os.access(lesh, os.X_OK):
-        ap.error(f"no {lesh}: cmake --preset release && cmake --build --preset release -j4")
-    if b"__asan_init" in Path(lesh).read_bytes():
-        ap.error(f"{lesh} is sanitized; only a release binary is run here")
+    lesh, base = os.path.abspath(args.lesh), args.against and os.path.abspath(args.against)
+    for binary in (lesh, base) if base else (lesh,):
+        if not os.access(binary, os.X_OK):
+            ap.error(f"no {binary}: cmake --preset release && cmake --build --preset release -j4")
+        if b"__asan_init" in Path(binary).read_bytes():
+            ap.error(f"{binary} is sanitized; only a release binary is run here")
     if args.mode and not any(args.mode in name for name in MODES):
         ap.error(f"no mode {args.mode}: {' '.join(MODES)}")
     memory_guard.start()
 
     with tempfile.TemporaryDirectory(prefix="array_fuzz.") as scratch:
-        shells = Shells(lesh, scratch)
+        shells = Shells(lesh, scratch, base)
         try:
             if args.replay:
                 seed, index = map(int, args.replay.split(":"))
@@ -486,11 +509,16 @@ def fuzz(shells: Shells, args) -> int:
     def one(index: int):
         judge, lines = snippet(args.seed, index)
         kind = shells.differs(judge, lines)
-        if kind is None:
+        if kind is None or (shells.base and shells.ask(judge, lines) == shells.ask(judge, lines, shells.base)):
             return None
         if any(shells.differs(judge, lines) != kind for _ in range(2)):
             return index, judge, lines, "unsteady"
-        return index, judge, shells.small(judge, lines, kind), "differs"
+        if shells.base:
+            if worse := shells.worse(judge, lines):
+                return index, judge, shells.small(judge, lines, worse, shells.worse), "differs"
+            lines = shells.small(judge, lines, kind, shells.differs)
+            return (index, judge, lines, "differs") if shells.worse(judge, lines) else None
+        return index, judge, shells.small(judge, lines, kind, shells.differs), "differs"
 
     began = time.monotonic()
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
@@ -511,7 +539,7 @@ def fuzz(shells: Shells, args) -> int:
         show(shells, judge, lines)
     for reason, times in decided.most_common():
         print(f"\nknown, {times} x: {reason}")
-    print(f"\n{len(indexes)} snippets, {len(found)} differ in {len(groups)} groups besides the known; "
+    print(f"\n{len(indexes)} snippets, {len(found)} {'are worse than the base' if shells.base else 'differ'} in {len(groups)} groups besides the known; "
           f"{took:.0f} s, {shells.started} shells, {shells.started / took:.0f} a second")
     return 1 if groups else 0
 
