@@ -23,7 +23,7 @@ zmodload zsh/zpty; for i in {1..40}; do zpty p "echo $i"; zpty -r p l || echo lo
 
 --- without waiting
 {
-zmodload zsh/zpty; zpty -b p 'read x; echo got $x; read y'; zpty -r p l; echo $?; zpty -rt p l; echo $?; zpty -w p hello; until zpty -rt p l; do sleep .01; done; echo $? ${(qqqq)l}; zpty -t p; echo $?; zpty -w p x; while zpty -t p; do sleep .01; done; zpty -t p; echo $?; zpty -r p l; echo $?
+zmodload zsh/zpty; zpty -b p 'read x; echo got $x; read y'; zpty -r p l; echo $?; zpty -rt p l; echo $?; zpty -w p hello; a=; until [[ $a == *$'\n' ]]; do zpty -rt p l && a+=$l || sleep .01; done; echo ${(qqqq)a}; zpty -t p; echo $?; zpty -w p x; while zpty -t p; do sleep .01; done; zpty -t p; echo $?; zpty -r p l; echo $?
 } 2>&1 | sed -E 's/^(zsh|lesh):/X:/'
 
 --- a read that finds nothing leaves the parameter empty [divergence: zsh may leave bytes of its own memory in it, pieces of the environment among them, so what it prints is not the same twice]
