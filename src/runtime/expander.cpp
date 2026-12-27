@@ -4219,8 +4219,7 @@ bool expander::expand_unnamed(std::string_view pbody, expand_context ctx,
 	while (switches < pbody.size() && (pbody[switches] == '=' || pbody[switches] == '~'))
 		++switches;
 	if (switches != 0 && switches < pbody.size()) {
-		if (pbody[switches] == ':' &&
-		    !_options.on(zsh_opt::opt::posixidentifiers)) [[unlikely]]
+		if (pbody[switches] == ':' && zsh_bodies()) [[unlikely]]
 			return expand_with_flags(flag_spec{}, pbody, ctx, out, status, no_content);
 		const expansion_status switched = expand_switched(pbody, true, ctx, out);
 		if (switched != expansion_status::ok)
@@ -4249,7 +4248,7 @@ bool expander::expand_unnamed(std::string_view pbody, expand_context ctx,
 	// Neither is the sh, ksh or bash presets': there both stay a bad
 	// substitution, as in dash and bash (posixidentifiers is the option the
 	// three presets set and zsh's does not).
-	const bool zsh_forms = !_options.on(zsh_opt::opt::posixidentifiers);
+	const bool zsh_forms = zsh_bodies();
 	if (pbody.size() > 2 && pbody[0] == '(' && zsh_forms)
 		return expand_flagged(pbody, ctx, out, status, no_content);
 	// zsh's `${:-word}` and its kin: no name, so unset - evaluated as a
@@ -7877,6 +7876,24 @@ expansion_status expander::evaluate_arithmetic_segment(std::string_view inner, i
 
 // A `${...}` whose body parse_parameter refused, `end` one past it in `text`:
 // one of the forms that do not open with a name, or a bad substitution.
+// Whether a parameter in double quotes is a field each: `${a[@]...}`, `$a[@]`,
+// `$@`, `${@}` and `${(@)a}`.
+static bool quoted_list(std::string_view body, std::string_view pbody,
+                        std::string_view after) noexcept {
+	size_t name = 0;
+	if (body.size() > 1 && body[1] == '{') {
+		if (pbody.starts_with('('))
+			return pbody.substr(0, pbody.find(')')).find('@') != std::string_view::npos;
+		if (pbody == "@")
+			return true;
+		while (name < pbody.size() && lesh::string_utils::is_valid_var_name_non_first_char(
+		                                  static_cast<unsigned char>(pbody[name])))
+			++name;
+		return name != 0 && pbody.substr(name).starts_with("[@]");
+	}
+	return body == "$@" ? !after.starts_with('[') && !after.starts_with(':') : after.starts_with("[@]");
+}
+
 expander::refused_step expander::expand_refused_body(std::string_view text, size_t end,
                                                      std::string_view body,
                                                      std::string_view pbody, expand_context ctx,
@@ -7894,18 +7911,17 @@ expander::refused_step expander::expand_refused_body(std::string_view text, size
 	// rcexpandparam off for the one expansion, and in quotes
 	// neither does anything.
 	if (ctx.fields && !ctx.double_quoted && (pbody.starts_with("~^") || pbody.starts_with("=^")) &&
-	    pbody.size() > 2 && pbody[2] != '^' && !_options.on(zsh_opt::opt::posixidentifiers)) {
+	    pbody.size() > 2 && pbody[2] != '^' && zsh_bodies()) {
 		char* const switches = _blocks.take(pbody.size() - 1, 1);  // `${~^a}` is `${^~a}`
 		switches[0] = pbody[0];
 		copy_bytes(switches + 1, pbody.data() + 2, pbody.size() - 2);
 		expand_rc(text, end, {switches, pbody.size() - 1}, ctx, out, status);
 		return refused_step::took_the_rest;
 	}
-	if (pbody.size() > 1 && pbody[0] == '^' &&
-	    !_options.on(zsh_opt::opt::posixidentifiers)) {
+	if (pbody.size() > 1 && pbody[0] == '^' && zsh_bodies()) {
 		// In quotes it is for `"$^@"` and `"${^a[@]}"`, a field each.
 		if (pbody[1] != '^' && ctx.fields &&
-		    (!ctx.double_quoted || pbody == "^@" || pbody.ends_with("[@]"))) {
+		    (!ctx.double_quoted || quoted_list(body, pbody.substr(1), {}))) {
 			expand_rc(text, end, pbody.substr(1), ctx, out,
 			          status);
 			if (ctx.double_quoted) {
@@ -8162,10 +8178,15 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 					_saw_empty_at && !_saw_other_content;
 				_saw_empty_at = outer_empty_at;
 				_saw_other_content = outer_other;
-				if (!quotes_hold_only_an_absent_at)
+				if (!quotes_hold_only_an_absent_at) {
 					_field_started = true;
-				else
+				} else {
 					segment_is_content = false;
+					if (_rc_quoted != kNoRc) [[unlikely]] {
+						join_after_quotes(text.substr(seg.offset + seg.length), ctx, out, status);
+						lx.seek(static_cast<uint32_t>(text.size()));
+					}
+				}
 			} break;
 
 			case token_kind::seg_parameter: {
@@ -8176,6 +8197,10 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 					                     status)) {
 						lx.seek(static_cast<uint32_t>(text.size()));
 						segment_is_content = false;
+						if (ctx.double_quoted) {
+							_saw_empty_at = true;
+							_saw_other_content = false;  // each field is finished
+						}
 						break;
 					}
 				}
@@ -9084,13 +9109,14 @@ bool expander::expand_rc_option(std::string_view text, size_t at, size_t length,
                                 std::string_view body, std::string_view pbody, expand_context ctx,
                                 tl::arena_array<std::string_view>& out,
                                 expansion_status& status) noexcept {
-	if (!ctx.fields || ctx.double_quoted || _rc_off)
+	if (!ctx.fields || _rc_off || (ctx.double_quoted && !quoted_list(body, pbody, text.substr(at + length))))
 		return false;
 	std::string_view spec;
 	size_t end = at + length;
 	if (body.size() > 1 && body[1] == '{') {
 		const size_t name = pbody.starts_with('~') ? 1 : 0;  // `${~a}`: patterns too
-		if (pbody.size() <= name || (pbody[name] != '(' && !pbody.substr(name).starts_with("${") &&
+		if (pbody.size() <= name || (pbody[name] != '(' && !(ctx.double_quoted && pbody == "@") &&
+		                             !pbody.substr(name).starts_with("${") &&
 		                             !lesh::string_utils::is_valid_var_name_first_char(
 		                                 static_cast<unsigned char>(pbody[name]))))
 			return false;
@@ -9099,6 +9125,8 @@ bool expander::expand_rc_option(std::string_view text, size_t at, size_t length,
 		    flags != std::string_view::npos && pbody.substr(flags + 1, 2) == "^^")
 			return false;
 		spec = pbody;
+	} else if (ctx.double_quoted && body.size() == 2 && body[1] == '@') {
+		spec = body.substr(1);
 	} else {
 		if (body.size() < 2 ||
 		    !lesh::string_utils::is_valid_var_name_first_char(static_cast<unsigned char>(body[1])))
@@ -9286,6 +9314,74 @@ void expander::expand_rc(std::string_view text, size_t end, std::string_view ele
 	_rc_heads = before_fields == 0 ? out.size() : outer_heads;
 	for (size_t a = heads; a < after.size(); ++a)
 		emit(false, values.size(), a);
+	if (ctx.double_quoted)
+		_rc_quoted = after.size() > heads ? 1 : out.size() - before_fields;
+	_current->truncate(0);
+	_field_started = false;
+}
+
+// The fields a `"${^a[@]}"` made take the text after the quotes as elements do:
+// each its first field, or all that a `${^b}` there made.
+void expander::join_after_quotes(std::string_view rest, expand_context ctx,
+                                 tl::arena_array<std::string_view>& out,
+                                 expansion_status& status) noexcept {
+	const size_t count = std::exchange(_rc_quoted, kNoRc);
+	if (rest.empty() || _fatal_error)
+		return;
+	const size_t base = out.size() - count;
+	tl::arena_array<std::string_view> fields{_pool, 8};
+	tl::arena_array<std::string_view> patterns{_pool, 8};
+	for (size_t i = base; i < out.size(); ++i) {
+		const size_t k = i - _pattern_first_field;
+		fields.push(out[i]);
+		// Without a pattern form of its own all of it was quoted, so data.
+		patterns.push(_pattern_fields != nullptr && k < _pattern_fields->size()
+		                  ? (*_pattern_fields)[k]
+		                  : std::string_view{});
+	}
+	out.truncate(base);
+	if (_pattern_fields != nullptr && _pattern_fields->size() > base - _pattern_first_field)
+		_pattern_fields->truncate(base - _pattern_first_field);
+
+	tl::arena_array<std::string_view> after{_pool, 4};
+	tl::arena_array<std::string_view> after_patterns{_pool, 0};
+	const size_t outer_heads = std::exchange(_rc_heads, kNoRc);
+	const bool outer_inside = std::exchange(_rc_inside, true);
+	expand_isolated(rest, ctx, after, after_patterns, status);
+	_rc_inside = outer_inside;
+	const size_t heads = _rc_heads != kNoRc ? _rc_heads : 1;
+	const auto emit = [&](size_t f, size_t a) {
+		_current->truncate(0);
+		if (f < fields.size()) {
+			if (patterns[f].data() == nullptr || _pattern == nullptr) {
+				append_quoted(fields[f], ctx);
+			} else {
+				copy_bytes(_current->extend(fields[f].size()), fields[f].data(), fields[f].size());
+				_pattern->truncate(0);
+				copy_bytes(_pattern->extend(patterns[f].size()), patterns[f].data(), patterns[f].size());
+				_field_escaped = true;
+			}
+		}
+		if (a < after.size()) {
+			const std::string_view tail = after[a];
+			const std::string_view form = a < after_patterns.size() ? after_patterns[a] : tail;
+			if (_pattern != nullptr && (_field_escaped || form.data() != tail.data())) {
+				if (!_field_escaped)
+					copy_bytes(_pattern->extend(_current->size()), _current->data(), _current->size());
+				_field_escaped = true;
+				copy_bytes(_pattern->extend(form.size()), form.data(), form.size());
+			}
+			copy_bytes(_current->extend(tail.size()), tail.data(), tail.size());
+		}
+		_field_started = true;
+		std::ignore = finish_field(out);
+	};
+	for (size_t f = 0; f < fields.size(); ++f)
+		for (size_t a = 0; a < heads; ++a)
+			emit(f, a);
+	_rc_heads = base == 0 ? out.size() : outer_heads;
+	for (size_t a = heads; a < after.size(); ++a)
+		emit(fields.size(), a);
 	_current->truncate(0);
 	_field_started = false;
 }

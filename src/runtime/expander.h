@@ -1250,6 +1250,9 @@ private:
 	// value, in a word of its own with the text around it. `elements` is the
 	// parameter's spec (`name`, `name[sub]`, `(flags)name`), `end` where the
 	// segment stops in `text`; the rest of `text` is consumed. Out of line.
+	[[gnu::cold, gnu::noinline]] void join_after_quotes(std::string_view rest, expand_context ctx,
+	                                                    tl::arena_array<std::string_view>& out,
+	                                                    expansion_status& status) noexcept;
 	[[gnu::noinline, gnu::cold]] void expand_rc(std::string_view text, size_t end,
 	                                            std::string_view elements, expand_context ctx,
 	                                            tl::arena_array<std::string_view>& out,
@@ -1559,6 +1562,9 @@ private:
 	// each belongs to every element of a `${^b}` before it. kNoRc without one.
 	static constexpr size_t kNoRc = ~size_t{0};
 	size_t _rc_heads = kNoRc;
+	// How many of the last fields a `"...${^a[@]}..."` made, for the text after the
+	// quotes; its segment takes it back to kNoRc.
+	size_t _rc_quoted = kNoRc;
 	// Set while what follows a `${^b}` is expanded.
 	bool _rc_inside = false;
 	// Set while a `${^^a}` expands its parameter, which rcexpandparam leaves alone.
@@ -1674,6 +1680,12 @@ private:
 	                                                  expansion_status& status) noexcept;
 	// Whether a `${x:letter}` is a modifier here: not under posixidentifiers,
 	// whose presets read it as bash's arithmetic or dash's bad substitution.
+	// zsh's own bodies of `${...}` - `${(t)x}`, `${^a}`, `${:-w}`: the sh, ksh and
+	// bash presets have posixidentifiers and not these, but a zsh that sets it
+	// loses the unbraced forms alone.
+	[[nodiscard]] bool zsh_bodies() const noexcept {
+		return modifiers_on() || _options.on(zsh_opt::opt::zshdiagnostics);
+	}
 	[[nodiscard]] bool modifiers_on() const noexcept {
 		return !_options.on(zsh_opt::opt::posixidentifiers);
 	}
