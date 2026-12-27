@@ -115,6 +115,9 @@ f() { print -r -- $# $*; }; r='f a 2>/dev/null'; w=("${(z)r}"); eval "$w"
 for r in 'a <1-5>' 'a <1-5>x <->' 'a<5->y' '2<-5>;b' '<1-5>>b' '<1-5' '<a-5>' 'a <<<1-5>' 'x=(<1-2> b)' '<1-2><3-4>'; do w=("${(z)r}"); print -r -- "${(j:|:)w}"; done
 for r in 'a 2>!f' 'a >>!f' 'a &>>f' 'a >>&f' 'a >&|f' 'a &>!f' 'a 2>&|f' 'a &>>!f' 'a 2&>f' 'a &! b' 'a &>f ((1))'; do w=("${(z)r}"); print -r -- "${(j:|:)w}"; done
 
+--- (z) takes a parenthesis in an argument for a pattern, and one where a command starts for a subshell
+for r in 'a (b|c d)e (f)' 'a ((1)) ((2)' '((1) )' 'a ( (1))' 'x=((1) b) (c)' 'a (b)((1))' '>f (a) (b)' 'if ((1)) (a)' 'a >f ((1))' 'for ((i=0;i<1;i++)) (a)' 'for x (a (b)) (c)' 'for x in (a|b); do (c); done' 'f() { a (b) }' '[[ (a) && b = (c|d) ]] (e)' 'case x in (a|b) c (d);; esac' 'a (b;c)' 'a$((1)) ((2))'; do w=("${(z)r}"); print -r -- "${(j:~:)w}"; done
+
 --- (Z) keeps or drops comments, and reads a newline as a blank
 l=$'one # two\nthree'; print -rl -- ${(Z+c+)l} -- ${(Z+C+)l} -- ${(Z+n+)l}
 
