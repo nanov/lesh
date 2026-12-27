@@ -916,6 +916,7 @@ private:
 	// fatal error. Worded exactly as the parser words it, because which layer
 	// caught it is lesh's business and not the user's.
 	void report_malformed(syntax::token_error error) noexcept;
+	[[gnu::cold]] void refuse_assignment() noexcept;
 
 	// zsh's `=cmd` (#342). See expander.cpp.
 	[[gnu::cold]] bool expand_equals(std::string_view rest,

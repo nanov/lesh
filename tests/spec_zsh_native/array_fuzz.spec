@@ -60,3 +60,7 @@ print ${(t)@} ${(t)*} ${(t)?} ${(t)1} ${(t)0} ${(t)-} ${(t)$}
 
 --- character 0 of a scalar is unset
 s=x; print -r -- ${s[0]-a} ${+s[0]} ${s[2]-a} ${+s[2]} ${+s[-2]} ${s[0]:-b}; s=; print -r -- ${s[0]-a} ${s[1]-a}; set -u; print $s[0]; print not reached
+
+--- a refused ${name=word} is an error that eval contains, status 1
+eval ': ${a[0]=x}'; print $?; readonly r; eval ': ${r:=x}'; print $?; s=ab; eval ': ${s[0]=x}'; print $? $s
+f() { : ${r:=x}; print in; }; f; print not reached

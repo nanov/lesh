@@ -2426,9 +2426,9 @@ expansion_status expander::select_subscripts(std::string_view name, std::string_
 			b = from_end(b, n);
 		}
 		if (g.kind == group_kind::index && a < 1) {
-			// `$s[0]` and before the start: empty, still set - or, under
-			// kshzerosubscript, `$s[0]` is `$s[1]`.
-			if (a == 0 && zero_is_first())
+			// `$s[0]` is unset, or `$s[1]` under kshzerosubscript; before the
+			// start, or of an element's text, is empty and set.
+			if (g.a == 0 && zero_is_first())
 				a = b = 1;
 			else {
 				if (g.a == 0 && k == 0 && given == nullptr)
@@ -3091,6 +3091,12 @@ bool expander::report_unset(std::string_view name, bool arithmetic) noexcept {
 	}
 	fail("%.*s: parameter not set", static_cast<int>(name.size()), name.data());
 	return true;
+}
+
+// `${x=word}` refused, and said so already: zsh's error abort, which `eval` contains.
+void expander::refuse_assignment() noexcept {
+	_fatal_error = true;
+	_zsh_error = _zsh_error || _options.on(zsh_opt::opt::zshdiagnostics);
 }
 
 // The word scan could not see this one, so the expander is where it is reported.
@@ -6576,10 +6582,10 @@ bool expander::expand_with_flags(const flag_spec& f, std::string_view rest, expa
 						if (f.array != 0) {
 							if (split_switch == 1)
 								split_switch = 0;  // split already, as it was assigned
-							if (_assign == nullptr ||
+							if (_assign != nullptr &&
 							    !_assign->assign_array(name, std::span<const std::string_view>{
 							                                     words.data(), words.size()}))
-								_fatal_error = _assign != nullptr;
+								refuse_assignment();
 							is_array = true;
 						} else {
 							const std::string_view v = join_words(words, " ");
@@ -6589,9 +6595,9 @@ bool expander::expand_with_flags(const flag_spec& f, std::string_view rest, expa
 							if (!assign_subscripts.empty()) [[unlikely]] {
 								if (!assign_subscripted(name, assign_subscripts, v,
 								                        ctx.double_quoted))
-									_fatal_error = true;
+									refuse_assignment();
 							} else if (_assign != nullptr && !_assign->assign_parameter(name, v)) {
-								_fatal_error = true;
+								refuse_assignment();
 							}
 						}
 					}
@@ -8634,9 +8640,9 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 							// cannot do is stop the command, so the flag is set here.
 							if (!p.subscripts.empty()) [[unlikely]] {
 								if (!assign_subscripted(p.name, p.subscripts, d, ctx.double_quoted))
-									_fatal_error = true;
+									refuse_assignment();
 							} else if (_assign != nullptr && !_assign->assign_parameter(p.name, d)) {
-								_fatal_error = true;
+								refuse_assignment();
 							}
 							// The value like any other: glob-eligible unquoted, data quoted
 							// (#273) - `"${u=*x}"*` matched every file, `${u=*1}` none.
