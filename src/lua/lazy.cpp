@@ -512,11 +512,22 @@ std::int32_t lazy::on_command(const lesh_builtin_context* ctx, char** argv, void
 	if (s.at == spec::phase::waiting)
 		if (const std::int32_t gated = self._callbacks.spec_gate(ctx, argv); gated >= 0)
 			return gated;
+	lesh::runtime::shell_state& shell = self._owner.shell();
+	const bool private_input = shell.take_private_input();
 	self.load(s);
 	// A command that fired while its own module was loading - the module ran
 	// it at load time - has nothing to hand on to yet.
 	if (s.at == spec::phase::loading)
 		return 127;
+	// A PIPE OF ITS OWN (#388) is still its own for the builtin the module
+	// registered, which `eval` below could not say: its command is no stage. In
+	// `cat log | mycmd | head` a forked child loads the module every time.
+	if (std::string_view alias;
+	    private_input && self._callbacks.has_builtin(c.name) && !shell.has_function(argv[0]) &&
+	    !shell.find_alias(argv[0], alias)) {
+		shell.set_private_input(true);
+		return callbacks::on_builtin(ctx, argv, &self._callbacks);
+	}
 	// Run again by its argv, the placeholder gone: the command search finds
 	// what the module made of the name.
 	tl::small_string line;

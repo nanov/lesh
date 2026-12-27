@@ -762,6 +762,8 @@ add_library(lesh_lua STATIC
 	src/lua/api.h
 	src/lua/bindings.cpp
 	src/lua/bindings.h
+	src/lua/builtin_input.cpp
+	src/lua/builtin_input.h
 	src/lua/cache.cpp
 	src/lua/callbacks.cpp
 	src/lua/callbacks.h
@@ -1141,6 +1143,8 @@ add_executable(lesh_tests
 	tests/unit/log_tests.cpp
 	tests/unit/lua_tests.cpp
 	tests/unit/lua_builtin_spec_tests.cpp
+	tests/unit/lua_builtin_input_tests.cpp
+	tests/unit/lua_input_pty_tests.cpp
 	tests/unit/lua_hooks_tests.cpp
 	tests/unit/lua_term_tests.cpp
 	tests/unit/lua_keys_tests.cpp

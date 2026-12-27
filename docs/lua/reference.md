@@ -192,9 +192,11 @@ finds a function and not nil:
 |---|---|
 | `os.execute`, `io.popen` | use `lesh.run{...}` |
 | `os.exit` | use `lesh.cmd('exit')` |
-| `io.read`, `io.lines()`, `io.stdin:read()` | reading stdin is not available: it is the terminal the editor owns |
+| `io.read`, `io.lines()`, `io.stdin:read()`, outside a `lesh.builtin` | reading stdin is not available: it is the terminal the editor owns |
 
-`io.open` and `io.lines(path)` still read and write files.
+`io.open` and `io.lines(path)` still read and write files. While a
+`lesh.builtin` runs, the three names in the last row read
+[its standard input](#a-builtins-standard-input-388).
 
 ## Standard libraries
 
@@ -210,7 +212,7 @@ functions lesh has no other use for, such as `popen`, `system`, `mktime` and
 | Library | What is there |
 |---|---|
 | `os` | `getenv`, `time` (no argument, or a date table), `date` (a format, `!` for UTC, `*t`), `clock`, `difftime`, `rename`, `remove` (files only, not directories) |
-| `io` | `open`, `lines(path)`, `write`, `flush`, `close`, `type`, `stdout`, `stderr` |
+| `io` | `open`, `lines(path)`, `write`, `flush`, `close`, `type`, `stdout`, `stderr`; in a `lesh.builtin` also `read`, `lines()` and `stdin` |
 | file handles | `read`, `write`, `lines`, `flush`, `close` |
 | `package` | `loaded`, `preload`, `loaders`, `path` |
 | `require` | `package.preload`, then the config directory's `lua/` through the bytecode cache, in `package.loaders` order |
@@ -1964,6 +1966,42 @@ as a subshell's would be. What it changes in Lua itself (a global, a table, an
 upvalue) stays: the Lua state belongs to the shell, not to the subshell. In a
 pipeline stage the builtin still runs in a forked child, and nothing it
 changes in Lua reaches the parent. `lesh.in_subshell()` tells the two apart.
+
+### A builtin's standard input (#388)
+
+While a builtin runs, `io.read(...)`, `io.lines()`, `io.stdin:read(...)` and
+`io.stdin:lines()` read its file descriptor 0: a pipe, a file, a here-string or
+the terminal. So it works as a stage of a pipeline:
+
+```lua
+lesh.builtin("shout", function()
+  for line in io.lines() do print(line:upper()) end
+end)
+-- cat log | shout | head
+```
+
+The formats are Lua's: `"*l"` (the default), `"*L"`, `"*n"`, `"*a"` and a byte
+count, with or without the `*`. A read that fails answers `nil`, a message and
+an error number (`mycmd <&-`), and `io.lines()` raises instead.
+
+- **The call that is running decides**, not where a function was written. Any
+  function a builtin calls may read, in a coroutine too. The same function
+  called from a key binding or a hook raises, and so does an iterator kept from
+  a builtin that has returned.
+- **What it does not read is left.** In `{ mycmd; cat; } < file` and
+  `cmd | { mycmd; cat; }`, `cat` goes on after the last line `mycmd` read. The
+  exception is `"*n"` on a pipe, which also takes the character after the number.
+- **`io.lines()` is the way to read much.** Reading lines from a pipe that
+  another command may go on reading takes a system call for each byte. When the
+  builtin is itself a stage (`cat log | mycmd`), nothing reads the pipe after it
+  and `io.lines()` reads blocks. A command started with `lesh.cmd` in such a loop
+  then misses what was read ahead. `io.read` never reads ahead on a pipe.
+- **At the terminal**, Ctrl-D ends the input. Ctrl-C ends the read and the
+  builtin with status 130; a `pcall` sees the error `interrupted`, and every
+  later read of the call raises it again.
+- **A trap** runs at once and the read goes on. Under `emulate sh` it ends the
+  builtin with status 1, as it ends `read`.
+- With `&` and no job control the input is empty, as for any command.
 
 ### A builtin's spec (#422)
 

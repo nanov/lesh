@@ -1,5 +1,6 @@
 #include "substrate/version.h"
 #include "lua/bindings.h"
+#include "lua/builtin_input.h"
 #include "leshtl/small_string.h"
 
 #include "lua/api.h"
@@ -78,6 +79,7 @@ int cmd(lua_State* L) {
 	// with the status. Elsewhere it runs here.
 	if (self.bindings() != nullptr && self.bindings()->suspend_command(L, source))
 		return lua_yield(L, 0);
+	builtin_input::release_here();
 	lua_pushinteger(L, self.run_command(source));
 	return 1;
 }
@@ -102,6 +104,7 @@ int source(lua_State* L) {
 	}
 	// The reason from the runtime's buffer: nothing in this frame has a
 	// destructor.
+	builtin_input::release_here();
 	const bool ran = self.source_for_lua(path);
 	lua_pushboolean(L, static_cast<int>(ran));
 	if (ran)

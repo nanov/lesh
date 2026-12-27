@@ -1,4 +1,5 @@
 #include "lua/callbacks.h"
+#include "lua/builtin_input.h"
 #include "lua/protected.h"
 #include "leshtl/small_string.h"
 
@@ -10,6 +11,7 @@
 #include "lua/stdlib.h"
 #include "lua/term.h"
 #include "runtime/abi.h"
+#include "runtime/shell_state.h"
 
 extern "C" {
 #include "lauxlib.h"
@@ -720,16 +722,24 @@ std::int32_t callbacks::on_builtin(const lesh_builtin_context* ctx, char** argv,
 		args = 2;
 	++self._builtin_depth;
 	const std::uint64_t scope = self._tasks->new_scope();
+	// Its standard input (#388), and what ended it when a signal did in a read.
+	lesh::runtime::shell_state& shell = self._tasks->shell();
+	int cut_status = -1;
 	int rc = 0;
 	{
+		const builtin_input input{shell, *self._tasks, shell.take_private_input()};
 		const entered in{*self._tasks, entry::builtin, scope};
 		rc = protected_call(L, args, 1);
+		if (input.was_cut())
+			cut_status = input.cut_status();
 	}
 	if (self._jobs != nullptr)
 		self._jobs->end_scope(scope);
 	--self._builtin_depth;
 	std::int32_t status = 0;
-	if (rc != 0) {
+	if (rc != 0 && cut_status >= 0) {
+		status = cut_status; // nothing is said, as when `read` is interrupted
+	} else if (rc != 0) {
 		const char* const message = lua_tostring(L, -1);
 		self.report(message != nullptr ? message : "(error object is not a string)");
 		status = 1;
