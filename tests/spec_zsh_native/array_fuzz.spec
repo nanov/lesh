@@ -69,3 +69,7 @@ f() { : ${r:=x}; print in; }; f; print not reached
 a=(a b c); s=abc
 for w in '${a[(i)b,3]}' '$a[(Ie)b,-1]' '${#a[(i)b,(r)c]}' '${s[(i)b,3]}'; do eval "print $w"; print $?; done
 print ${a[1,(i)b]} ${s[1,(I)b]} ${a[(r)b,3]}
+
+--- unset of a range that starts outside the elements, from 0, and of the whole name
+for s in -5,-1 -5,2 7,9 -5 7; do a=(a b c); unset "a[$s]"; print $?; typeset -p a; done
+a=(a b c); unset 'a[0,2]'; typeset -p a; unset 'a[@]'; typeset -p a; s=abc; unset 's[-5,1]'; print $s; unset 's[*]'; print -r -- "<$s>"

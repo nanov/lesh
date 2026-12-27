@@ -2391,13 +2391,23 @@ static builtin_result builtin_builtin(shell_state& state, char** argv) {
 		const arithmetic_result r = evaluate(plain.view(), state);
 		return !r.ok ? 0 : zsh_opt::subscript_index(r.value, state.opts().on(zsh_opt::opt::ksharrays));
 	};
+	const bool whole = subscript == "@" || subscript == "*";
 	const size_t comma = subscript.find(',');
-	const int64_t first = index(subscript.substr(0, comma));
-	const int64_t last = comma == std::string_view::npos ? first : index(subscript.substr(comma + 1));
+	const bool range = whole || comma != std::string_view::npos;
+	int64_t first = whole ? 1 : index(subscript.substr(0, comma));
+	const int64_t last = whole ? -1 : range ? index(subscript.substr(comma + 1)) : first;
+	if (first == 0 && last != 0)
+		first = 1;
 	if (first == 0) {
 		report_zsh({}, "%.*s: assignment to invalid subscript range", static_cast<int>(name.size()),
 		           name.data());
 		return false;
+	}
+	// A range that starts outside the elements names none.
+	if (parameter_value now; range && state.lookup_value(name, now) && now.is_array) {
+		const auto count = static_cast<int64_t>(now.elements.count);
+		if (first > count || first < -count)
+			return true;
 	}
 	const std::string_view blank[] = {std::string_view{}};
 	const bool ok = first == last && state.is_array(name) ? state.clear_element(name, first)
