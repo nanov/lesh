@@ -111,6 +111,10 @@ c="foo=(1 2) && echo 'a b' \$(x y)|wc"; print -rl -- ${(z)c}
 for r in 'a 2>b' 'a 12>b' '2<<<b' 'a 2>&1' '2>&-' 'a 2 >b' 'a2>b' '2>>b;c' '2&>b' '3<<-E' 'a >(x)|b' 'a <(x y) c' '2<(x)y' '2'; do w=("${(z)r}"); print -r -- "${(j:|:)w}"; done
 f() { print -r -- $# $*; }; r='f a 2>/dev/null'; w=("${(z)r}"); eval "$w"
 
+--- (z) keeps a numeric pattern in its word, and spells redirections as zsh does
+for r in 'a <1-5>' 'a <1-5>x <->' 'a<5->y' '2<-5>;b' '<1-5>>b' '<1-5' '<a-5>' 'a <<<1-5>' 'x=(<1-2> b)' '<1-2><3-4>'; do w=("${(z)r}"); print -r -- "${(j:|:)w}"; done
+for r in 'a 2>!f' 'a >>!f' 'a &>>f' 'a >>&f' 'a >&|f' 'a &>!f' 'a 2>&|f' 'a &>>!f' 'a 2&>f' 'a &! b' 'a &>f ((1))'; do w=("${(z)r}"); print -r -- "${(j:|:)w}"; done
+
 --- (Z) keeps or drops comments, and reads a newline as a blank
 l=$'one # two\nthree'; print -rl -- ${(Z+c+)l} -- ${(Z+C+)l} -- ${(Z+n+)l}
 
