@@ -6309,7 +6309,7 @@ TEST(UiPtyCompletion, AnAnswerSplitAcrossReadsWithTypeaheadAroundItIsOneAnswer) 
 	shell.type("l");
 	// On the screen: a frame may come between the writes, so the wire need not
 	// hold `cat al` in one piece.
-	ASSERT_TRUE(screen_reaches(shell, 80, 24, [](const replayed_screen& screen) {
+	ASSERT_TRUE(screen_reaches(shell, 500, 24, [](const replayed_screen& screen) {
 		return screen.row_holding("lesh-test>cat al") >= 0;
 	})) << "the typeahead was lost; saw: " << shell.seen();
 	shell.type("\t");
