@@ -15,6 +15,7 @@
 #include "leshtl/vector.h"
 #include <span>
 #include <string_view>
+#include <sys/stat.h>
 #include <utility>
 
 namespace lesh::runtime {
@@ -1785,5 +1786,10 @@ void print_alias(const shell_state& state, std::string_view name, std::string_vi
 // registry does not hold: an extension builtin (`ls`, `cat`) writes, and a wrong
 // `writes` costs a flush where a wrong `silent` loses output.
 [[nodiscard]] builtin_output builtin_output_of(std::string_view name) noexcept;
+
+// The file a test's operand names: false when there is none. `/dev/fd/N` is
+// asked of the descriptor, as zsh asks it: macOS fails a stat of that
+// name, N open, while another process looks the same one up (#497).
+[[nodiscard]] bool stat_operand(const char* path, struct stat& into) noexcept;
 
 } // namespace lesh::runtime

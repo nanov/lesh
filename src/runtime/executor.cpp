@@ -1540,20 +1540,30 @@ bool tree_walking_executor::open_onto(token_kind op, int fd, std::string_view ta
 			// how that is done without a window between the test and the open.
 			//
 			// An existing file that is NOT REGULAR is still fair game - `>/dev/null`
-			// has to keep working, and redir-p.tst checks exactly that - so EEXIST is
-			// retried without O_EXCL once stat says the path is not a regular file.
+			// has to keep working, and redir-p.tst checks exactly that - and so is
+			// an empty one under zsh's clobberempty. The file is opened and the
+			// DESCRIPTOR asked, as zsh does: on macOS a stat of `/dev/fd/N` fails
+			// with EBADF, N open, while another process looks the same name up, and
+			// `2> >(cmd)` was refused at random (#497).
 			if (_state.opts().no_clobber) {
 				opened = open_target(path, O_WRONLY | O_CREAT | O_EXCL);
 				if (opened == -1 && errno == EEXIST) {
 					struct stat st{};
-					if (stat(path, &st) == 0 && !S_ISREG(st.st_mode))
-						opened = open_target(path, O_WRONLY);
-					// zsh's clobberempty: an empty regular file may be overwritten.
-					else if (st.st_size == 0 && S_ISREG(st.st_mode) &&
-					         _state.opts().on(zsh_opt::opt::clobberempty)) [[unlikely]]
-						opened = open_target(path, O_WRONLY | O_TRUNC);
-					else
-						errno = EEXIST;
+					opened = open_target(path, O_WRONLY);
+					if (opened >= 0) {
+						if (::fstat(opened, &st) != 0 ||
+						    (S_ISREG(st.st_mode) &&
+						     (st.st_size != 0 ||
+						      !_state.opts().on(zsh_opt::opt::clobberempty)))) {
+							::close(opened);
+							opened = -1;
+							errno = EEXIST;
+						}
+					} else if (opened == -1) {
+						// A directory or a device says why; a file is one that exists.
+						const int why = errno;
+						errno = ::stat(path, &st) == 0 && !S_ISREG(st.st_mode) ? why : EEXIST;
+					}
 				}
 				break;
 			}

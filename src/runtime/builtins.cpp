@@ -49,6 +49,18 @@
 
 namespace lesh::runtime {
 
+bool stat_operand(const char* path, struct stat& into) noexcept {
+	if (std::strncmp(path, "/dev/fd/", 8) == 0) [[unlikely]] {
+		const char* const digits = path + 8;
+		const std::string_view text{digits};
+		int fd = -1;
+		const auto [end, error] = std::from_chars(digits, digits + text.size(), fd);
+		if (error == std::errc{} && *end == '\0' && fd >= 0)
+			return ::fstat(fd, &into) == 0;
+	}
+	return ::stat(path, &into) == 0;
+}
+
 namespace {
 
 size_t argc_of(char** argv) noexcept {
@@ -1020,7 +1032,7 @@ bool test_unary(std::string_view op, const char* operand, test_failure& fail) {
 		return access(operand, W_OK) == 0;
 	if (op == "-x")
 		return access(operand, X_OK) == 0;
-	if (stat(operand, &info) != 0)
+	if (!stat_operand(operand, info))
 		return false;
 	if (op == "-e" || op == "-a")
 		return true;
@@ -1075,8 +1087,8 @@ bool test_binary(const char* left, std::string_view op, const char* right,
 	if (op == "-nt" || op == "-ot" || op == "-ef") {
 		struct stat first {};
 		struct stat second {};
-		const bool have_first = stat(left, &first) == 0;
-		const bool have_second = stat(right, &second) == 0;
+		const bool have_first = stat_operand(left, first);
+		const bool have_second = stat_operand(right, second);
 		// `-ef` asks whether two pathnames name the SAME file, and a pathname that
 		// names nothing names nothing in common with anything.
 		if (op == "-ef")

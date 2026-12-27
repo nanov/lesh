@@ -10,6 +10,7 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
 #include <csignal>
 #include <cstdio>
@@ -18,7 +19,9 @@
 #include <iterator>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <tuple>
+#include <vector>
 
 #include <climits>
 #include <functional>
@@ -577,6 +580,66 @@ TEST_F(ExecutorTest, TheSavedCopyIsOutOfReachOfALaterRedirection) {
 	std::string first;
 	std::getline(written, first);
 	EXPECT_EQ(first, "outer") << "the saved copy of fd 3 was clobbered by 4>&3";
+	std::remove(path.c_str());
+}
+
+#ifdef __APPLE__
+TEST_F(ExecutorTest, ADevFdNameIsItsDescriptorWhateverStatSays) {
+	// macOS answers EBADF to a stat of an OPEN `/dev/fd/N` while somebody else
+	// looks the same name up (#497). `2> >(cmd)` is such a name, so under
+	// noclobber a command lost its redirection, and did not run, at random; and
+	// a test of one said there was no such file.
+	// The threads make the race; the stat here counts that it is there.
+	int ends[2];
+	ASSERT_EQ(::pipe(ends), 0);
+	const std::string name = "/dev/fd/" + std::to_string(ends[1]);
+	std::atomic<bool> stop{false};
+	std::vector<std::thread> lookers;
+	for (int i = 0; i < 3; ++i)
+		lookers.emplace_back([&] {
+			struct stat st;
+			while (!stop.load(std::memory_order_relaxed))
+				(void)::stat(name.c_str(), &st);
+		});
+	const std::string line = "set -C; { :; } 2> " + name;
+	const std::string tests = "[[ -e " + name + " && -p " + name + " ]] && [ -p " + name +
+	                          " ] && [ " + name + " -ef " + name + " ]";
+	int raced = 0;
+	int refused = 0;
+	int missed = 0;
+	for (int i = 0; i < 20000 && (raced < 200 || i < 500); ++i) {
+		struct stat st;
+		raced += ::stat(name.c_str(), &st) != 0;
+		refused += run(line) != 0;
+		missed += run(tests) != 0;
+	}
+	stop = true;
+	for (std::thread& t : lookers)
+		t.join();
+	::close(ends[0]);
+	::close(ends[1]);
+	EXPECT_EQ(refused, 0) << "with " << raced << " stats refused beside them";
+	EXPECT_EQ(missed, 0) << "with " << raced << " stats refused beside them";
+	if (raced == 0)
+		GTEST_SKIP() << "this kernel's stat of /dev/fd/N does not race";
+}
+#endif
+
+TEST_F(ExecutorTest, NoclobberKeepsAFileAndSaysWhyItCannotOpenOtherThings) {
+	const std::string path = scratch.file("noclobber.txt");
+	ASSERT_EQ(run("echo kept > " + path + "; set -C"), 0);
+	EXPECT_NE(run("echo lost > " + path), 0);
+	std::string first;
+	std::getline(std::ifstream{path} >> std::ws, first);
+	EXPECT_EQ(first, "kept");
+	EXPECT_EQ(run(": > /dev/null"), 0);
+	EXPECT_NE(run(": > /"), 0);
+	// An empty file is one that exists, unless clobberempty.
+	EXPECT_EQ(run(": >| " + path), 0);
+	EXPECT_NE(run("echo lost > " + path), 0);
+	EXPECT_EQ(run("setopt clobberempty; echo taken > " + path), 0);
+	std::getline(std::ifstream{path} >> std::ws, first);
+	EXPECT_EQ(first, "taken");
 	std::remove(path.c_str());
 }
 
