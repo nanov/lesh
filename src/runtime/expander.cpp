@@ -2081,9 +2081,7 @@ expansion_status expander::read_subscript_side(std::string_view text, subscript_
 	// bash's comma is arithmetic's: `${a[1,3]}` is `${a[3]}` (#349).
 	if (end == std::string_view::npos || _options.on(zsh_opt::opt::basharrays))
 		end = text.size();
-	const expansion_status s = _options.on(zsh_opt::opt::basharrays)
-		? bash_index(text, value)
-		: evaluate_arithmetic(text.substr(0, end), value);
+	const expansion_status s = evaluate_arithmetic(text.substr(0, end), value);
 	// Without ksharrays a side is what was written, INT64_MIN included.
 	if (ksh) [[unlikely]]
 		value = zsh_opt::subscript_index(value, true);
@@ -2709,18 +2707,12 @@ std::string_view expander::hash_key(std::string_view interior, bool double_quote
 	return key;
 }
 
-expansion_status expander::bash_index(std::string_view text, int64_t& value) noexcept {
-	return evaluate_arithmetic(text, value, false, text.empty() ? arith_modes{} : arith_blank_zero);
-}
-
 expansion_status expander::evaluate_subscript(std::string_view interior, int64_t& first,
                                               int64_t& last, bool& range) noexcept {
 	const size_t comma = _options.on(zsh_opt::opt::basharrays) ? std::string_view::npos
 	                                                          : unnested(interior, ',', true);
 	range = comma != std::string_view::npos;
-	expansion_status s = _options.on(zsh_opt::opt::basharrays)
-		? bash_index(interior, first)
-		: evaluate_arithmetic(interior.substr(0, comma), first);
+	expansion_status s = evaluate_arithmetic(interior.substr(0, comma), first);
 	if (s == expansion_status::ok && range)
 		s = evaluate_arithmetic(interior.substr(comma + 1), last);
 	if (s != expansion_status::ok)
@@ -3650,12 +3642,6 @@ expansion_status expander::evaluate_arithmetic(std::string_view text, arithmetic
 	// `${x:1:$unset}` is empty. `$(( ))` is not an operand, and keeps its refusal.
 	if (blank_is_zero && plain_integer(resolved, out.value))
 		return expansion_status::ok;
-	if (extra_mode != 0 && (resolved.empty() || resolved[0] <= ' ') &&
-	    _options.on(zsh_opt::opt::basharrays) &&
-	    resolved.find_first_not_of(" \t\n") == std::string_view::npos) [[unlikely]] {
-		out.value = 0;
-		return expansion_status::ok;
-	}
 
 	if (_vars == nullptr) {
 		// No mutable state - completion's mode. Evaluating would still be safe for
@@ -3672,6 +3658,13 @@ expansion_status expander::evaluate_arithmetic(std::string_view text, arithmetic
 	evaluate_into(resolved, *_vars, mode, out, format);
 	const arithmetic_result& r = out;
 	if (!r.ok) {
+		// bash: what expands to nothing is 0 - `$(( ))`, `${a[$i]}` with no `i` -
+		// and `a[]` is refused. Asked here, where a blank has failed already.
+		if (!text.empty() && _options.on(zsh_opt::opt::basharrays) &&
+		    resolved.find_first_not_of(" \t\n") == std::string_view::npos) {
+			out = {};
+			return expansion_status::ok;
+		}
 		// A refused assignment - `readonly x; echo $((x=1))` - is a variable
 		// assignment error rather than a malformed expression, and POSIX makes it
 		// fatal to a non-interactive shell. shell_state has already named the
