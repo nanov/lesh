@@ -2425,8 +2425,13 @@ static builtin_result builtin_builtin(shell_state& state, char** argv) {
 			return true;
 	}
 	const std::string_view blank[] = {std::string_view{}};
-	const bool ok = first == last && state.is_array(name) ? state.clear_element(name, first)
-	                                                      : state.splice(name, first, last, blank);
+	parameter_value now;
+	const bool element = first == last && state.lookup_value(name, now) && now.is_array;
+	// `a[-1]` of an empty Array makes it one empty element, as in zsh.
+	const bool ok = element && first == -1 && now.elements.count == 0 && !now.is_hash()
+	                    ? state.set_array(name, blank)
+	                : element ? state.clear_element(name, first)
+	                          : state.splice(name, first, last, blank);
 	if (!ok)
 		shell_state::report_readonly("unset", name);
 	return ok;

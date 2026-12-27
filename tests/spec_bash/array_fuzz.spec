@@ -67,3 +67,6 @@ echo $? "$a"
 
 --- an element counted back from the end of an unset name is a bad subscript, and empty
 u() { echo "${u[-1]}" "${u[-1]-d}" $?; }; u 2>&1 | sed 's/.*: u: /u: /'; echo "${u[-1]}" 2>/dev/null; echo $?
+
+--- the length of an element of an unset name does not look at the subscript
+echo ${#u[-1]} ${#u[i=3]} "$i"

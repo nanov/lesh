@@ -165,3 +165,9 @@ a=(x y x z x); n=2; print $a[(in:n:)x] $a[(in:n+1:)x] $a[(rn:n:)[xy]] $((a[(in:n
 
 --- under ksharrays set -A takes a -- after the name
 setopt ksharrays; set -A a -- b -c; print $#a "${a[@]}"; set -A a -; print $#a "${a[@]}"; set -A a -- --; print "${a[@]}"; setopt noksharrays; set -A a -- b; print $a
+
+--- a replacement in a joined Array of thousands of elements does not try every end
+a=(1); a[9999]='xé'; b="${a//x/y}"; print ${#b} ${b[-2,-1]}; b="${(U)a//(1|x)}"; print ${#b} ${b[-1]}
+
+--- unset 'a[-1]' of an empty Array makes one empty element
+a=(); unset 'a[-1]'; print $#a; a=(x y); unset 'a[-1]'; print $#a "$a[1]"

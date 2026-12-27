@@ -1077,6 +1077,7 @@ private:
 	// exit zsh makes of it in a script, status 1, which no `eval` contains.
 	[[gnu::cold]] void zsh_expansion_failed(bool exit_script) noexcept {
 		if (shell_state::take_integer_report()) {  // `${i:=1+}`
+			_no_match = true;  // the status is 1
 			(void)discard_to_top(1);
 			return;
 		}

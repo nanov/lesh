@@ -2892,11 +2892,16 @@ expander::array_step expander::expand_array_parameter(
 		return step;
 	}
 	selection sel;
-	const expansion_status selected = select_subscripts(name, subscripts, subscripts_quoted, sel);
-	if (selected != expansion_status::ok) {
-		step.status = selected;
-		step.handled = true;
-		return step;
+	// bash does not look at the subscript of an unset name it counts: `${#u[-1]}`.
+	parameter_value counted;
+	if (op != param_op::length || !_options.on(zsh_opt::opt::basharrays) ||
+	    _params.lookup_value(name, counted)) [[likely]] {
+		const expansion_status selected = select_subscripts(name, subscripts, subscripts_quoted, sel);
+		if (selected != expansion_status::ok) {
+			step.status = selected;
+			step.handled = true;
+			return step;
+		}
 	}
 	// Every message from here names the selection as written, `f[5]: parameter
 	// not set`, and `${f[9]=x}` is refused as a name that cannot be assigned.
@@ -6918,6 +6923,22 @@ bool expander::expand_with_flags(const flag_spec& f, std::string_view rest, expa
 						lazy.ampersand = bash.active;
 					} else if (!captured && !is_plain_text(p.replacement)) {
 						with = expand_to_value(p.replacement, word);
+					}
+					if (!captured && !lazy.ampersand && !f.substring && f.nth <= 1) {
+						// As without flags. replace_flagged tries every end at every
+						// start: 10 s for 10 KB.
+						char* const scratch =
+							pat.find('\\') != std::string_view::npos ? _blocks.take(pat.size(), 1) : nullptr;
+						const search_pattern search = prepare_search(
+							pat, scratch,
+							static_cast<uint8_t>(dialect | (_options.on(zsh_opt::opt::shglob) ? 0 : pattern_groups)));
+						for (std::string_view& w : words) {
+							tl::arena_array<char> built{_pool, 64};
+							substitute(w, search, p.kind, with,
+							           [&](std::string_view piece) { put_replaced(built, piece); });
+							w = pin(std::string_view{built.data(), built.size()});
+						}
+						break;
 					}
 					for (size_t i = 0; i < words.size(); ++i)
 						words[i] = replace_flagged(words[i], pat, p.kind, with, f,
