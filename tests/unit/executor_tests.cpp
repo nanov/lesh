@@ -2832,12 +2832,13 @@ TEST_F(ExecutorTest, ZshBreakWithALevelThatIsNotPositiveAbortsTheEval) {
 	          "2\n");
 }
 
+// `(i)` counts from 1 and issetvar from 0, so the last element is not set.
 TEST_F(ExecutorTest, ZshVOfASubscriptIsIssetvar) {
 	grammar_from_state = true;
 	EXPECT_EQ(capture("s=abc; [[ -v s[2] ]]; echo $?; a=(1 2 3); [[ -v a[2] ]]; echo $?; "
-	                  "[[ -v a[(i)9] ]]; echo $?; [[ -v a[(i)3] ]]; echo $?; [[ -v a[1]x ]]; echo $?; "
+	                  "[[ -v a[(i)9] ]]; echo $?; [[ -v a[(i)2] ]]; echo $?; [[ -v a[(i)3] ]]; echo $?; [[ -v a[1]x ]]; echo $?; "
 	                  "[[ -v a[1][1] ]]; echo $?; [[ -v a[4] ]]; echo $?"),
-	          "1\n0\n1\n0\n1\n1\n1\n");
+	          "1\n0\n1\n0\n1\n1\n1\n1\n");
 }
 
 // zsh's rcquotes (A03quoting, E01options): `''` inside single quotes is one quote.

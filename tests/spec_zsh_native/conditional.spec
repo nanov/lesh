@@ -160,3 +160,25 @@ test ! -a !; echo $?; test ! -o !; echo $?; test ! -a ! -a !; echo $?; test ! -a
 --- [[ -v ]] of signs, numbers and the empty text (#499)
 for x in '' @ '*' '?' '$' - '!' '#' _ % ' ' . = '~' '^' + 0 1 2 01 1a '${a}' a=b '(P)a'; do [[ -v $x ]]; print -r -- "$x $?"; done
 set -- x y; for x in @ '*' 1 2 3 '1[1]' '@[2]' '@[3]' '@[-1]' '@[1,2]' '*[1]' 'argv[2]'; do [[ -v $x ]]; print -r -- "$x $?"; done
+
+--- [[ -v ]] of whole arrays, hashes and scalars (#347)
+a=(x y z) e=() s=str; typeset -A h=(k v) g; set -- p q
+for x in 'a[@]' 'a[*]' 'e[@]' 'e[*]' 'h[@]' 'h[*]' 'g[@]' 'g[*]' 's[@]' 's[*]' '@[@]' '@[*]' '*[@]' '*[*]' 's[1]' 's[1,2]'; do [[ -v $x ]]; print -r -- "$x $?"; done
+
+--- [[ -v ]] of a range asks for its end
+a=(x y z); set -- p q
+for x in 'a[1,2]' 'a[5,6]' 'a[2,1]' 'a[-1,1]' 'a[1,0]' 'a[1,-3]' 'a[1,-4]' 'a[1,(r)q]' '@[5,6]' '@[2,1]' '*[1,2]' '*[1,3]'; do [[ -v $x ]]; print -r -- "$x $?"; done
+setopt ksharrays; for x in 'a[0,2]' 'a[1,3]' 'a[1,-1]'; do [[ -v $x ]]; print -r -- "$x $?"; done
+
+--- [[ -v ]] of an index a search gives
+for o in '' ksharrays; do [[ -n $o ]] && setopt $o; a=(p q r); set -- p q r
+for x in 'a[(i)p]' 'a[(i)r]' 'a[(i)z]' 'a[(I)z]' 'a[(r)z]' '@[(i)q]' '@[(i)r]' '@[(i)z]' '@[(I)z]' '*[(i)z]'; do [[ -v $x ]]; print -r -- "$x $?"; done; done
+
+--- [[ -v ]] of a hash's search is whether it found a key
+typeset -A h=(k v 'a*' w); for x in 'h[(r)v]' 'h[(r)q]' 'h[(R)w*]' 'h[(R)q]' 'h[(i)k]' 'h[(I)q]' 'h[(k)abc]' 'h[(k)b]' 'h[(K)abc]' 'h[(e)k]' 'h[(e)q]' 'h[(ie)a*]'; do [[ -v $x ]]; print -r -- "$x $?"; done
+
+--- [[ -v ]] of brackets that do not close: an error of a set name only
+{
+a=(x y) s=str; typeset -A h=(k v)
+for x in 'nope[' 'nope[]' 'nope[1' 'a[' 'a[1' 'a[]' 'a[]]' 's[' 'h[k' '@[1' 'a[1,]' 's[1+]'; do ( [[ -v $x ]]; print -r -- "$x $?" ); done
+} 2>&1 | sed -E 's/^(zsh|lesh):/X:/'

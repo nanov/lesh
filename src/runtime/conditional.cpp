@@ -250,11 +250,25 @@ int tree_walking_executor::condition_number(std::string_view text, arith_value& 
 	                 syntax::subscript_end(text, static_cast<uint32_t>(end), false) == text.size());
 }
 
+// The digits of bash's `[[ -v ' +1 ' ]]`, which it reads as a number.
+[[gnu::cold]] static std::string_view bash_number(std::string_view text) noexcept {
+	constexpr std::string_view kSpace{" \t\n\v\f\r"};
+	std::string_view digits = text;
+	digits.remove_prefix(std::min(digits.find_first_not_of(kSpace), digits.size()));
+	if (digits.starts_with('+'))
+		digits.remove_prefix(1);
+	digits = digits.substr(0, digits.find_last_not_of(kSpace) + 1);
+	return !digits.empty() && digits.find_first_not_of("0123456789") == std::string_view::npos ? digits
+	                                                                                           : text;
+}
+
 // `-v NAME[SUBSCRIPT]` as zsh's issetvar answers it where `${NAME[...]+1}`
-// would not: anything after the subscript, a second one included, is false
-// rather than an error; a scalar's characters are never "set"; and an Array
-// index found by `(i)` or `(I)` is set only when it is within the Array. -1 when
-// `${NAME[...]+1}` answers as zsh does.
+// would not. Of an unset NAME nothing is set and nothing is an error. A subscript
+// that is empty or does not end is one, and anything after it, a second one
+// included, is false. `[*]` is set, `[@]` only of a scalar, whose characters
+// never are. A range is set when its end is within the Array, an index found by
+// `(i)` or `(I)` when it is below the count, and a hash's search when it finds a
+// key. -1 when `${NAME[...]+1}` answers as zsh does.
 [[gnu::cold]] int tree_walking_executor::condition_subscript_set(std::string_view operand,
                                                                  expander& ex) {
 	const size_t open = operand.find('[');
@@ -268,13 +282,81 @@ int tree_walking_executor::condition_number(std::string_view text, arith_value& 
 			break;
 		}
 	}
+	const std::string_view name = operand.substr(0, open);
+	// The common ones, `a[2]` and `h[key]`.
+	if (close != std::string_view::npos && close > open + 1 && close == operand.size() - 1) {
+		bool number = true;
+		bool word = operand[open + 1] < '0' || operand[open + 1] > '9';
+		for (size_t i = open + 1; i < close; ++i) {
+			const char c = operand[i];
+			const bool digit = c >= '0' && c <= '9';
+			number = number && digit;
+			word = word && (digit || c == '_' || ((c | 0x20) >= 'a' && (c | 0x20) <= 'z'));
+		}
+		if (number || word) {
+			std::string_view scalar;
+			return _state.lookup(name, scalar) && !_state.is_array(name) ? 1 : -1;
+		}
+	}
+	const bool positional = name == "@" || name == "*";
+	const auto value_of = [&](std::initializer_list<std::string_view> parts) {
+		tl::string text;
+		for (const std::string_view part : parts)
+			text.append(part);
+		return ex.expand_value(text, value_context::assignment);
+	};
+	const bool hash = !positional && _state.is_hash(name);
+	const bool array = !positional && !hash && _state.is_array(name);
+	const bool scalar = !positional && !hash && !array;
+	if (std::string_view value;
+	    scalar && !_state.lookup(name, value) && value_of({"${", name, "+1}"}).empty())
+		return 1;
+	if (close == std::string_view::npos || close == open + 1) {
+		report_zsh({}, "invalid subscript");
+		(void)abort_to_eval();
+		return 1;
+	}
 	if (close != operand.size() - 1)
 		return 1;
-	const std::string_view name = operand.substr(0, open);
-	if (std::string_view scalar; _state.lookup(name, scalar) && !_state.is_array(name))
-		return 1;
 	const std::string_view subscript = operand.substr(open + 1, close - open - 1);
-	if (!subscript.starts_with('(') || !_state.is_array(name) || _state.is_hash(name))
+	if (subscript == "*")
+		return name == "@" ? 1 : 0;
+	if (subscript == "@")
+		return scalar ? 0 : 1;
+	if (scalar) {
+		// Read for its errors, as an Array's.
+		if (!subscript.starts_with('('))
+			(void)value_of({"${@[", subscript, "]+1}"});
+		return expansion_failed(ex) ? kExpansionError : 1;
+	}
+	if (hash) {
+		if (!subscript.starts_with('('))
+			return -1;
+		const std::string_view key = value_of({"${(k)", operand, "}"});
+		return expansion_failed(ex) ? kExpansionError : key.empty() ? 1 : 0;
+	}
+	const auto count = static_cast<int64_t>(positional ? _state.positional_count()
+	                                                   : _state.array_length(name));
+	if (const size_t comma = subscript.find(',');
+	    comma != std::string_view::npos && comma != 0 && comma + 1 != subscript.size() &&
+	    subscript.find_first_of("([,", comma + 1) == std::string_view::npos &&
+	    subscript.find_first_of("([") == std::string_view::npos) {
+		(void)value_of({"$((", subscript.substr(0, comma), "))"});
+		if (expansion_failed(ex))
+			return kExpansionError;
+		std::string_view last = value_of({"$((", subscript.substr(comma + 1), "))"});
+		if (expansion_failed(ex))
+			return kExpansionError;
+		const bool from_end = last.starts_with('-');
+		last.remove_prefix(from_end ? 1 : 0);
+		int64_t end = parse_integer(last, numeric_site::arithmetic_literal).value;
+		if (name == "@")
+			return end > 1 && !from_end ? 0 : 1;
+		if (!from_end && _state.opts().on(zsh_opt::opt::ksharrays))
+			++end;
+		return end != 0 && end <= count ? 0 : 1;
+	}
+	if (!subscript.starts_with('('))
 		return -1;
 	const size_t flags_end = subscript.find(')');
 	if (flags_end == std::string_view::npos)
@@ -282,17 +364,13 @@ int tree_walking_executor::condition_number(std::string_view text, arith_value& 
 	const std::string_view flags = subscript.substr(1, flags_end - 1);
 	if (flags.find_first_of("iI") == std::string_view::npos)
 		return -1;
-	tl::string text;
-	text.append("${").append(operand).append("}");
-	const std::string_view index = ex.expand_value(text, value_context::assignment);
+	const std::string_view index = value_of({"${", operand, "}"});
 	if (expansion_failed(ex))
 		return kExpansionError;
-	// `(I)`'s 0 for nothing found reads as the first element, as in zsh.
+	// As in zsh, which counts from 0 here and from 1 there: `(I)` that finds
+	// nothing is set, and `(i)` that finds the last element is not.
 	const numeric_result n = parse_integer(index, numeric_site::arithmetic_literal);
-	return n.status == numeric_parse::ok &&
-	               _state.has_element(name, n.value == 0 ? 0 : n.value - 1)
-	           ? 0
-	           : 1;
+	return n.status == numeric_parse::ok && count != 0 && n.value < count ? 0 : 1;
 }
 
 int tree_walking_executor::condition_unary(const tree& t, const node& self, expander& ex,
@@ -381,6 +459,16 @@ int tree_walking_executor::condition_unary(const tree& t, const node& self, expa
 			return 1;
 		case cond_op::variable: {
 			const bool bash = _state.opts().on(zsh_opt::opt::basharrays);
+			if (bash) {
+				operand = bash_number(operand);
+				// The key `@` or `*`, not every key.
+				if (operand.ends_with("[@]") || operand.ends_with("[*]"))
+					if (const std::string_view name = operand.substr(0, operand.size() - 3);
+					    _state.is_hash(name)) {
+						std::string_view value;
+						return truth(_state.lookup_key(name, operand.substr(operand.size() - 2, 1), value));
+					}
+			}
 			// What names no parameter is not set, rather than a bad substitution.
 			if (!may_be_set(operand, bash))
 				return 1;
