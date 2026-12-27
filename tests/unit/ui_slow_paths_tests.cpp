@@ -574,6 +574,7 @@ TEST_F(UiSlowPaths, ALateAnswerIsForItsOwnLineAndNoChildIsLeft) {
 		event_loop& loop;
 		std::string go;
 		bool real = true;
+		std::vector<pid_t> children{};
 	} wired{*this, loop, go};
 	slow.set_runner(
 		[](void* self, const lesh::lua::run_spec& asked, slow_paths::done_fn then, void* data) {
@@ -582,13 +583,16 @@ TEST_F(UiSlowPaths, ALateAnswerIsForItsOwnLineAndNoChildIsLeft) {
 			lesh::lua::run_spec late;
 			for (const std::string& word :
 			     {std::string{"/bin/sh"}, std::string{"-c"},
-			      "echo $$ >>'" + me.go + ".pids'; until [ -e '" + me.go + "' ]; do sleep 0.01; done; exec \"$0\" \"$@\""})
+			      "until [ -e '" + me.go + "' ]; do sleep 0.01; done; exec \"$0\" \"$@\""})
 				late.argv.emplace_back(word);
 			for (const auto& word : asked.argv)
 				late.argv.emplace_back(word);
 			late.own_group = true;
 			late.timeout = me.real ? 0 : 0.05;
-			return me.loop.run_aside(late, me.test.state, then, data);
+			if (!me.loop.run_aside(late, me.test.state, then, data))
+				return false;
+			me.children.push_back(me.loop.aside_pid());
+			return true;
 		},
 		&wired);
 	slow.on_work([](void* self) noexcept { static_cast<wiring*>(self)->loop.owe_idle_work(); }, &wired);
@@ -652,14 +656,13 @@ TEST_F(UiSlowPaths, ALateAnswerIsForItsOwnLineAndNoChildIsLeft) {
 	tty.type("\x15" "cat " + far + "/te\t");
 	ASSERT_TRUE(turn_until([&] { return answers == before + 2 && !loop.aside_active(); }));
 	EXPECT_EQ(line(), "cat " + far + "/te");
-	// By their pids: other suites in this process have children of their own.
-	std::ifstream pids{go + ".pids"};
-	int children = 0;
-	for (pid_t pid = 0; pids >> pid; ++children) {
+	// By their pids: other suites in this process have children of their own. The
+	// loop says them, as one stopped early may not have run a command yet.
+	for (const pid_t pid : wired.children) {
 		EXPECT_EQ(::waitpid(pid, nullptr, WNOHANG), -1);
 		EXPECT_EQ(errno, ECHILD);
 	}
-	EXPECT_EQ(children, 3);
+	EXPECT_EQ(wired.children.size(), 3u);
 }
 
 } // namespace

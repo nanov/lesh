@@ -5705,29 +5705,6 @@ TEST(UiPtyCompletion, MidScreenThePopupOpensBelowAndNothingScrolls) {
 	EXPECT_EQ(shell.uncoloured().find("╭"), std::string::npos) << "saw: " << shell.seen();
 }
 
-TEST(UiPtyCompletion, AnAnswerSplitAcrossReadsWithTypeaheadAroundItIsOneAnswer) {
-	const scratch_home home{kRc};
-	home.write_config("init.lua",
-	                  "lesh.complete{ menu = 'popup', popup = { placement = 'above' } }\n");
-	with_al_files(home);
-	shell_on_a_pty shell{home};
-	ASSERT_TRUE(shell.wait_for(kPrompt));
-	shell.type("cd \"$HOME\"\r");
-	ASSERT_TRUE(shell.wait_for(kPrompt, 2));
-	ASSERT_TRUE(shell.wait_for(kPositionQuery, 2)) << "saw: " << shell.seen();
-	// Keys before, between the halves of, and after the answer.
-	shell.type("cat a");
-	shell.type("\x1b[?2");
-	shell.type("4;1R");
-	shell.type("l");
-	ASSERT_TRUE(shell.wait_for_uncoloured("cat al")) << "the typeahead was lost; saw: "
-	                                                 << shell.seen();
-	shell.type("\t");
-	EXPECT_TRUE(shell.wait_for(kReserveOfTwo)) << "the answer was not read; saw: " << shell.seen();
-	EXPECT_TRUE(shell.wait_for_uncoloured("f album.txt")) << "saw: " << shell.seen();
-	EXPECT_EQ(shell.seen().find("4;1R"), std::string::npos) << "the answer was typed";
-}
-
 // #431: a row template built from typed parts, with a width rule and a group,
 // drawn by the real binary: the label cut to six cells with its `…`, the
 // source behind a `·` that shows with it.
@@ -6314,6 +6291,32 @@ template <typename Predicate>
 }
 
 } // namespace
+
+TEST(UiPtyCompletion, AnAnswerSplitAcrossReadsWithTypeaheadAroundItIsOneAnswer) {
+	const scratch_home home{kRc};
+	home.write_config("init.lua",
+	                  "lesh.complete{ menu = 'popup', popup = { placement = 'above' } }\n");
+	with_al_files(home);
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.wait_for(kPrompt));
+	shell.type("cd \"$HOME\"\r");
+	ASSERT_TRUE(shell.wait_for(kPrompt, 2));
+	ASSERT_TRUE(shell.wait_for(kPositionQuery, 2)) << "saw: " << shell.seen();
+	// Keys before, between the halves of, and after the answer.
+	shell.type("cat a");
+	shell.type("\x1b[?2");
+	shell.type("4;1R");
+	shell.type("l");
+	// On the screen: a frame may come between the writes, so the wire need not
+	// hold `cat al` in one piece.
+	ASSERT_TRUE(screen_reaches(shell, 80, 24, [](const replayed_screen& screen) {
+		return screen.row_holding("lesh-test>cat al") >= 0;
+	})) << "the typeahead was lost; saw: " << shell.seen();
+	shell.type("\t");
+	EXPECT_TRUE(shell.wait_for(kReserveOfTwo)) << "the answer was not read; saw: " << shell.seen();
+	EXPECT_TRUE(shell.wait_for_uncoloured("f album.txt")) << "saw: " << shell.seen();
+	EXPECT_EQ(shell.seen().find("4;1R"), std::string::npos) << "the answer was typed";
+}
 
 TEST(UiPtyCompletion, AMenuOpeningOnTheScreensLastRowScrollsInsteadOfClimbing) {
 	// The reproduction, exactly as reported: a 6x40 screen, filler output until
