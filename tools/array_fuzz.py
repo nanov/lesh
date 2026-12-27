@@ -56,6 +56,8 @@ KNOWN = [
      "an element write before a command: lesh refuses (owner, spec_zsh/arrays.spec)"),
     ("zsh ksh", r"\bprintf .*-v", "assignment to invalid subscript range", "assignment to invalid subscript range",
      "printf -v to element 0: zsh says the error and ends with 0, lesh with 1"),
+    ("zsh ksh", r"^unset 'a\[(-[1-9]|\$?i\b)", "^$", "^$",
+     "unset of an element counted from the end: zsh leaves some alone ('a[-2]' of three), lesh clears it"),
 ]
 
 
