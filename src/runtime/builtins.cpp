@@ -2835,7 +2835,12 @@ builtin_result set_array_operand(shell_state& state, char** argv) {
 	}
 	tl::vector<std::string_view> values;
 	size_t given = 0;
-	for (char** v = argv + 3; *v != nullptr; ++v, ++given)
+	char** v = argv + 3;
+	// ksh's reading: options go on after the name, and `--` or `-` ends them.
+	if (*v != nullptr && state.opts().on(zsh_opt::opt::ksharrays))
+		if (const std::string_view word{*v}; word == "--" || word == "-" || word == "+")
+			++v;
+	for (; *v != nullptr; ++v, ++given)
 		values.emplace_back(*v);
 	for (size_t i = given; i < kept.size(); ++i)
 		values.emplace_back(kept[i]);

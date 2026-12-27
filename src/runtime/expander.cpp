@@ -1638,10 +1638,11 @@ expansion_status expander::parse_subscript_flags(std::string_view inner, subscri
 		case 'n': {
 			if (!argument(arg))
 				return expansion_status::ok;
-			int64_t count = 0;
+			int64_t count = 0;  // arithmetic too
 			const auto parsed = std::from_chars(arg.data(), arg.data() + arg.size(), count);
-			if (parsed.ec != std::errc{} || parsed.ptr != arg.data() + arg.size())
-				return expansion_status::ok;
+			if ((parsed.ec != std::errc{} || parsed.ptr != arg.data() + arg.size()) &&
+			    evaluate_arithmetic(arg, count) != expansion_status::ok)
+				return expansion_status::expansion_error;
 			f.nth = count == 0 ? 1 : count;
 			break;
 		}

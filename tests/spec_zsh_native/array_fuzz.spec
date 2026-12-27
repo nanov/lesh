@@ -159,3 +159,9 @@ s='a\b \n \$x \\ \"'; print -r -- ${(e)s}; print -r -- "${(e)s}"; a=('\a' b); pr
 
 --- typeset takes a lone - as the end of the options
 typeset - s=1; typeset -i - n=1+1; f() { local - t=3; print $t; }; f; integer - m=4; print $s $n "$t" $m ${(t)n}
+
+--- (n:expr:) counts by arithmetic
+a=(x y x z x); n=2; print $a[(in:n:)x] $a[(in:n+1:)x] $a[(rn:n:)[xy]] $((a[(in:n:)x])); a[(in:n:)x]=q; print $a
+
+--- under ksharrays set -A takes a -- after the name
+setopt ksharrays; set -A a -- b -c; print $#a "${a[@]}"; set -A a -; print $#a "${a[@]}"; set -A a -- --; print "${a[@]}"; setopt noksharrays; set -A a -- b; print $a
