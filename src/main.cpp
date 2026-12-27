@@ -650,13 +650,10 @@ int start_shell(int argc, char** argv, const char* own_path) {
 			std::fputs("bash: no job control in this shell\n", stderr);
 	}
 
+	if (script_path == nullptr && argc > 0 && argv[0] != nullptr)
+		state.set_own_name(argv[0]);
 	if (command_string) {
-		if (argc > 0 && argv[0] != nullptr) {
-			const std::string_view zero{argv[0]};
-			const size_t slash = zero.rfind('/');
-			state.set_command_string_name(slash == std::string_view::npos ? zero
-			                                                              : zero.substr(slash + 1));
-		}
+		state.set_command_string();
 		// `-c` does not echo under `set -v`; see run_shell. Its last command may
 		// replace the shell, as in dash, bash and zsh (#420) - a script's does
 		// not, in any of the three, and does not here.

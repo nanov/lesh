@@ -1510,13 +1510,18 @@ public:
 	[[nodiscard]] std::string_view origin_file() const noexcept {
 		return _origin_file.empty() ? std::string_view{_script_name} : _origin_file;
 	}
-	// zsh's name for `-c` text in a diagnostic: the shell's own, whatever $0
-	// is - `zsh:1:`. lesh's is the last component of argv[0].
-	void set_command_string_name(std::string_view name) { _command_string_name.assign(name); }
-	[[nodiscard]] bool is_command_string() const noexcept { return !_command_string_name.empty(); }
+	// zsh's name in a diagnostic for text that is in no file - `-c`, standard input,
+	// a prompt: the shell's own, whatever $0 is. lesh's is the last component of
+	// argv[0], and a login shell's has no `-`.
+	void set_own_name(std::string_view zero) {
+		zero.remove_prefix(zero.rfind('/') + 1);
+		_own_name.assign(zero.substr(zero.starts_with('-') ? 1 : 0));
+	}
+	void set_command_string() noexcept { _is_command_string = true; }
+	[[nodiscard]] bool is_command_string() const noexcept { return _is_command_string; }
 	[[nodiscard]] std::string_view zsh_origin_file() const noexcept {
-		return _origin_file.empty() && !_command_string_name.empty()
-		           ? std::string_view{_command_string_name}
+		return _origin_file.empty() && !_own_name.empty()
+		           ? std::string_view{_own_name}
 		           : origin_file();
 	}
 
@@ -3584,7 +3589,8 @@ private:
 	// this literal is never what a running shell reports. It WAS, for every
 	// invocation that named no command_file, which is issue #43.
 	lesh::tl::string _script_name{std::string_view{"lesh"}};
-	lesh::tl::string _command_string_name;
+	lesh::tl::string _own_name;
+	bool _is_command_string = false;
 	std::string_view _argzero;
 	// Where the running command begins. See set_command_origin.
 	const syntax::tree* _origin = nullptr;

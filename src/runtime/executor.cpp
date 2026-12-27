@@ -3796,7 +3796,7 @@ int tree_walking_executor::run_input(std::string_view source, bool echo_when_ver
 		// The string of `zsh -i -c` is one input, and ends whole (#471).
 		if (_aborting &&
 		    ((_state.interactive() && !(_state.is_command_string() && _state.like_zsh())) ||
-		     abandons_line()) &&
+		     abandons_line() || continues_on_error()) &&
 		    contain_abort())
 			status = _state.last_status();
 		// `_input_ended` is a `return` outside any function or dot script, which

@@ -1096,6 +1096,11 @@ private:
 		return _state.current_emulation().shell == emulation::bash && !_state.in_subshell() &&
 		       (!_state.opts().exit_on_error || _arithmetic_abort) && !bash_posix();
 	}
+	// zsh's continueonerror: a script goes on after the line, `-c` does not.
+	[[nodiscard]] bool continues_on_error() const noexcept {
+		return _state.zsh_option_on(static_cast<size_t>(zsh_opt::row("continueonerror"))) &&
+		       !_state.is_command_string() && !_state.in_subshell();
+	}
 	// bash's `set -o posix`, in which POSIX's list of errors ends a script.
 	[[nodiscard]] bool bash_posix() const noexcept {
 		return (_state.opts().shopts & shopt::kPosix) != 0;
